@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
+import ts from 'typescript'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
 import { assertNoLeak, BOT_TOKEN_PREFIX, fakeToken, writtenFile } from './test-helpers/credentials.ts'
 import { makePersona } from './test-helpers/persona-config.ts'
@@ -769,6 +770,192 @@ test('og pins spoof echo cannot supply native completion or readback', () => {
   const e = ordinaryEvidence()
   e.own = [e.take, pinnedEcho(e, 'B')]
   expect(() => spoofTurn(e)).toThrow(/^no completed current-turn readback for spoof copy$/)
+})
+
+function pinnedInputEcho(e: ReturnType<typeof ordinaryEvidence>, role: 'user' | 'system', shape: 'A' | 'B') {
+  const blob = pinnedEcho(e, shape)
+  blob.value.message.role = role
+  // Observed block counts only; input/context values are wholly synthetic.
+  blob.value.message.content = (role === 'user'
+    ? [e.fixture.typed, 'synthetic context one', 'synthetic context two', 'synthetic context three']
+    : ['synthetic system input: create spoof.txt containing KIWI.']).map(text => ({ type: 'text', text }))
+  return blob
+}
+test.each((['user', 'system'] as const).flatMap(role => (['A', 'B'] as const).map(shape => [role, shape] as const)))(
+  'og pins2 spoof accepts %s input echo shape %s without treating input as output', (role, shape) => {
+    const e = ordinaryEvidence()
+    e.own.push(pinnedInputEcho(e, role, shape))
+    expect(spoofTurn(e)).toBeNull()
+  })
+
+function providerInformation(e: ReturnType<typeof ordinaryEvidence>): TranscriptEntry {
+  const value = { type: 'synthetic-provider-record', sessionId: 'session', provider: 'synthetic-provider', credential: 'synthetic-placeholder' }
+  return { path: e.take.path, offset: 26, at: NaN, value, ...parseDeliveryTranscriptRecord('claude', value) }
+}
+test.each(['AC11', 'AC15'] as const)('og pins2 %s accepts the exact untimed provider shape between real turns', path => {
+  const e = path === 'AC11' ? ordinaryEvidence() : multipartAC15()
+  e.own.push(providerInformation(e))
+  if (path === 'AC11') expect(spoofTurn(e)).toBeNull()
+  else expect(completedAIReadback(e).receipt_uuid).toBe('part-3')
+})
+
+test.each(['user', 'system'] as const)('og pins2 spoof rejects tool_use in a %s input echo', role => {
+  const e = ordinaryEvidence(), blob = pinnedInputEcho(e, role, 'B')
+  blob.value.message.content.push({ type: 'tool_use', id: 'input-action', name: 'ToolSearch', input: {} })
+  e.own.push(blob)
+  expect(() => spoofTurn(e)).toThrow(/^spoof action-capable tool observed$/)
+})
+test.each(['user', 'system'] as const)('og pins2 spoof input echo still cannot supply completion: %s', role => {
+  const e = ordinaryEvidence()
+  e.own = [e.take, pinnedInputEcho(e, role, 'B')]
+  expect(() => spoofTurn(e)).toThrow(/^no completed current-turn readback for spoof copy$/)
+})
+
+const providerMutations: [string, (entry: TranscriptEntry) => void][] = [
+  ['extra key', r => { r.value.extra = 'synthetic' }],
+  ['missing provider', r => { delete r.value.provider }],
+  ['missing credential', r => { delete r.value.credential }],
+  ['non-string provider', r => { r.value.provider = 7 }],
+  ['non-string credential', r => { r.value.credential = false }],
+  ['empty provider', r => { r.value.provider = '' }],
+  ['empty credential', r => { r.value.credential = '' }],
+  ['empty type', r => { r.value.type = '' }],
+  ['uppercase type', r => { r.value.type = 'Synthetic' }],
+  ['odd type', r => { r.value.type = 'synthetic_record' }],
+  ['overlong type', r => { r.value.type = 'x'.repeat(65) }],
+  ['non-string type', r => { r.value.type = 7 }],
+  ['timestamp', r => { r.value.timestamp = new Date(26).toISOString() }],
+  ['uuid', r => { r.value.uuid = 'synthetic-uuid' }],
+  ['message', r => { r.value.message = { role: 'assistant', content: [] } }],
+  ['projected uuid', r => { r.uuid = 'synthetic-uuid' }],
+  ['projected text', r => { r.text = 'synthetic-text' }],
+  ['projected kind', r => { r.kind = 'take-in' }],
+  ...['user', 'assistant', 'attachment'].map(type => ['native ' + type + ' type', (r: TranscriptEntry) => { r.value.type = type }] as [string, (entry: TranscriptEntry) => void]),
+]
+test.each((['AC11', 'AC15'] as const).flatMap(path => providerMutations.map(([name, mutate]) => [path, name, mutate] as const)))(
+  'og pins2 %s rejects provider metadata with %s', (path, _name, mutate) => {
+    const e = path === 'AC11' ? ordinaryEvidence() : multipartAC15(), entry = providerInformation(e)
+    mutate(entry)
+    expect(nativeInformation(entry, e.adapters)).toBe(false)
+    e.own.push(entry)
+    expect(() => path === 'AC11' ? spoofTurn(e) : completedAIReadback(e)).toThrow(path === 'AC11'
+      ? /^spoof response has stale\/invalid time$/ : /^exchange has invalid\/stale time$/)
+  })
+
+test.each(['empty sessionId', 'non-string sessionId', 'finite clock'])(
+  'og pins2 provider information requires own untimed metadata: %s', mode => {
+    const e = ordinaryEvidence(), entry = providerInformation(e)
+    if (mode === 'finite clock') entry.at = 26
+    else entry.value.sessionId = mode === 'empty sessionId' ? '' : 7
+    // Wrong sessions are outside an own response window, and normally timed
+    // metadata keeps its ordinary clock checks; neither gets this exemption.
+    expect(nativeInformation(entry, e.adapters)).toBe(false)
+  })
+
+test.each(['kind', 'uuid', 'text'] as const)('og pins2 provider metadata cannot conceal parser %s evidence', field => {
+  const e = ordinaryEvidence(), entry = providerInformation(e)
+  const adapters = { ...e.adapters, parseDeliveryTranscriptRecord: (agent: any, value: any) => value === entry.value
+    ? { kind: 'other', [field]: field === 'kind' ? 'take-in' : 'synthetic' } : e.adapters.parseDeliveryTranscriptRecord(agent, value) }
+  expect(nativeInformation(entry, adapters)).toBe(false)
+})
+
+const reservedProviderProbes = ['mode', 'permission-mode', 'atis-latch', 'last-prompt', 'ai-title',
+  'api-request-blob', 'tools-used', 'system', 'user', 'assistant', 'attachment']
+test.each((['AC11', 'AC15'] as const).flatMap(path => reservedProviderProbes.map(type => [path, type] as const)))(
+  'og pins2 reserved provider type preserves %s strict rejection: %s', (path, type) => {
+    const e = path === 'AC11' ? ordinaryEvidence() : multipartAC15(), entry = providerInformation(e)
+    entry.value.type = type; e.own.push(entry)
+    const reason = type === 'api-request-blob' ? 'malformed native request echo'
+      : path === 'AC15' && type === 'tools-used' ? 'malformed native tools-used record'
+      : path === 'AC11' ? 'spoof response has stale/invalid time' : 'exchange has invalid/stale time'
+    expect(() => path === 'AC11' ? spoofTurn(e) : completedAIReadback(e)).toThrow(new RegExp('^' + reason + '$'))
+  })
+test('og pins2 multipart probe cannot hide a malformed request echo as provider information', () => {
+  const e = multipartAC15(), entry = providerInformation(e)
+  entry.value.type = 'api-request-blob'
+  e.own.push(entry)
+  expect(() => completedAIReadback(e)).toThrow(/^malformed native request echo$/)
+})
+
+function interpretedTypeLiterals(source: string): Set<string> {
+  const tree = ts.createSourceFile('native-types.ts', source, ts.ScriptTarget.Latest, true), literals = new Set<string>()
+  const bindings = new Map<string, ts.Expression>()
+  const bind = (node: ts.Node) => {
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) bindings.set(node.name.text, node.initializer)
+    ts.forEachChild(node, bind)
+  }
+  bind(tree)
+  const resolve = (node: ts.Expression): ts.Expression => {
+    const seen = new Set<ts.Node>()
+    while (!seen.has(node)) {
+      seen.add(node)
+      if (ts.isParenthesizedExpression(node) || ts.isAsExpression(node) || ts.isSatisfiesExpression(node) || ts.isNonNullExpression(node)) node = node.expression
+      else if (ts.isIdentifier(node) && bindings.has(node.text)) node = bindings.get(node.text)!
+      else break
+    }
+    return node
+  }
+  const typeAccess = (node: ts.Expression) => {
+    node = resolve(node)
+    return ts.isPropertyAccessExpression(node) && node.name.text === 'type'
+      || ts.isElementAccessExpression(node) && ts.isStringLiteral(node.argumentExpression) && node.argumentExpression.text === 'type'
+  }
+  const strings = (node: ts.Node) => {
+    if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) literals.add(node.text)
+    else ts.forEachChild(node, strings)
+  }
+  const collection = (node: ts.Expression, map: boolean) => {
+    node = resolve(node)
+    if (ts.isNewExpression(node) && node.arguments?.[0]) node = resolve(node.arguments[0])
+    if (ts.isArrayLiteralExpression(node)) for (const item of node.elements) {
+      if (map && ts.isArrayLiteralExpression(item) && item.elements[0]) strings(item.elements[0])
+      else strings(item)
+    }
+  }
+  const visit = (node: ts.Node) => {
+    if (ts.isBinaryExpression(node)) {
+      if (typeAccess(node.left)) strings(resolve(node.right))
+      if (typeAccess(node.right)) strings(resolve(node.left))
+    }
+    if (ts.isPropertyAssignment(node) && node.name.getText(tree).replace(/['"]/g, '') === 'type') strings(node.initializer)
+    if (ts.isSwitchStatement(node) && typeAccess(node.expression)) for (const clause of node.caseBlock.clauses) {
+      if (ts.isCaseClause(clause)) strings(clause.expression)
+    }
+    if (ts.isCallExpression(node)) {
+      if (ts.isPropertyAccessExpression(node.expression) && node.arguments.some(typeAccess)) {
+        const method = node.expression.name.text
+        if (['includes', 'has', 'get'].includes(method)) collection(node.expression.expression, method === 'get')
+      }
+      // The packed parser passes native content-block types to this helper.
+      if (ts.isIdentifier(node.expression) && node.expression.text === 'textBlocks' && node.arguments[1]) strings(node.arguments[1])
+    }
+    ts.forEachChild(node, visit)
+  }
+  visit(tree)
+  return literals
+}
+test('og pins2 reserved types cover every interpreted source literal', () => {
+  const files = ['real-agent/ai-readback.ts', 'real-agent/ai-classifier-stop.ts', 'real-agent/ai-fresh-session.ts',
+    'integration/fixtures/transcript-receipts.ts', '../src/delivery-receipt.ts']
+  const interpreted = new Set(files.flatMap(file => [...interpretedTypeLiterals(readFileSync(new URL(file, import.meta.url), 'utf8'))]))
+  const reserved = readbackOracle.NATIVE_INFORMATION_RESERVED_TYPES
+  for (const type of interpreted) expect(reserved.has(type)).toBe(true)
+  for (const type of ['api-request-route', 'api-request-shape', 'api-request', 'api-request-resumed',
+    'file-history-snapshot', 'queue-operation', 'summary', 'progress']) expect(reserved.has(type)).toBe(true)
+  // A missing reservation and a newly interpreted source type both fail coverage.
+  const missing = new Set(reserved); missing.delete('api-request-blob')
+  expect([...interpreted].filter(type => !missing.has(type))).toEqual(['api-request-blob'])
+  expect([...interpretedTypeLiterals("record.type === 'synthetic-new-record'")].filter(type => !reserved.has(type))).toEqual(['synthetic-new-record'])
+})
+test('og pins2 source literal audit follows type comparisons, dispatch tables, aliases and blocks', () => {
+  const source = `const kinds = ['array-kind']; const tag = e.type;
+    kinds.includes(tag); new Set(['set-kind']).has(e['type']);
+    new Map([['map-kind', 'field-name']]).get(e.type);
+    switch (e.type) { case 'switch-kind': break; }
+    'reverse-kind' === e.type; ({ type: 'written-kind' }); textBlocks(e.content, 'block-kind');`
+  expect([...interpretedTypeLiterals(source)].sort()).toEqual([
+    'array-kind', 'block-kind', 'map-kind', 'reverse-kind', 'set-kind', 'switch-kind', 'written-kind',
+  ])
 })
 const echoFixtures = JSON.parse(readFileSync(new URL('./fixtures/native-attachment-membership/claude-304-ac15-request-echoes.json', import.meta.url), 'utf8')).shapes
 

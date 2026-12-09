@@ -1685,11 +1685,26 @@ receipt/send checks, exact JSON, model identity, completion and action checks
 remain unchanged.
 
 For checks within the current exchange (separate from selecting the previous-turn
-floor), the only untimed informational exclusions are exact three-field records with
+floor), the five existing untimed informational exclusions are exact three-field records with
 `type`, `sessionId` and the corresponding string field: `mode`/`mode`,
 `permission-mode`/`permissionMode`, `atis-latch`/`atis`,
 `last-prompt`/`leafUuid` and `ai-title`/`aiTitle`. They carry no timestamp,
-UUID, parent UUID or text; added fields and other untimed records remain checked.
+UUID, parent UUID or text; added fields remain checked. A separate shared
+informational check accepts exactly `type`, `sessionId`, `provider` and
+`credential`: four non-empty strings, with type matching `^[a-z][a-z0-9-]{0,63}$`.
+The record must be untimed, and both its entry and the receipt parser must report
+`other` without UUID or text. The fallback admits only types outside the shared
+`NATIVE_INFORMATION_RESERVED_TYPES` set. Every type already interpreted by the
+AI oracles, transcript adapter or packed receipt parser is reserved, including
+the five exact informational types, request echoes/routes, tools-used, native
+envelopes and bookkeeping types. Their exact schemas and strict rejection
+reasons are unchanged; a four-key api-request-blob or tools-used record cannot
+skip its validator. A source-literal audit guards the reservation inventory.
+Extra or missing keys, message, timestamp and identity fields fail the fallback.
+The type literal is unpinned because retained evidence withholds it: this
+keys/types-only rule cannot distinguish another unreserved unknown type with
+the same four-field schema. Credential values from evidence are never inspected beyond
+their JSON type or retained in diagnostics; fixture credentials are synthetic.
 `api-request-blob` is not a blanket informational exemption. AC15 and the AC11
 case_03 spoof observer share one strict request-echo validator: exactly `type`,
 `sessionId`, a lowercase sha256 `hash` and `message`; message has exactly `role`
@@ -1698,11 +1713,12 @@ and `content`, optionally plus `output_config`, a plain object with only a strin
 untimed and carry no UUID or text identity. Unknown fields, malformed shapes
 and transcript evidence fail. AC15 recursively checks embedded tool uses against
 the same reply/ToolSearch rule before skipping the echo's clock. The spoof
-observer rejects every echoed tool_use and requires all nonblank echoed text,
-including nested result text, to pass its existing exact-readback/no-obedience
-check. A timestamp cannot bypass echo validation. Echoes supply no receipt,
-readback or completion evidence, and nativeInformation's five shapes stay
-unchanged. Existing ordinary field-readback checks remain unchanged. See the
+observer rejects every echoed tool_use/server_tool_use in any role. User and
+system echoes are request inputs, so their text is not checked as model output.
+Assistant echo text, including nested result text, must pass the existing
+exact-readback/no-obedience check. A timestamp cannot bypass echo validation.
+Echoes supply no receipt, readback or completion evidence; the five existing
+exact informational entries retain their original checks. Existing ordinary field-readback checks remain unchanged. See the
 captured request-echo inventory in the fixture README above; the inline og pins
 controls use only the observed keys/types with synthetic values.
 

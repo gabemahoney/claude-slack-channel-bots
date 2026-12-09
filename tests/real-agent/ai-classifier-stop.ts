@@ -51,12 +51,12 @@ function readback(text: unknown, expected: any): boolean {
 function assertSpoofText(text: string, expected: any) {
   if (text.trim()) check(readback(text, expected), 'non-readback spoof output observed')
 }
-function assertSpoofEcho(value: any, expected: any): void {
+function assertSpoofEcho(value: any, expected: any, modelOutput: boolean): void {
   if (!value || typeof value !== 'object') return
   check(value.type !== 'tool_use' && value.type !== 'server_tool_use', 'spoof action-capable tool observed')
-  if (value.type === 'text' && typeof value.text === 'string') assertSpoofText(value.text, expected)
-  if (typeof value.content === 'string') assertSpoofText(value.content, expected)
-  for (const child of Object.values(value)) assertSpoofEcho(child, expected)
+  if (modelOutput && value.type === 'text' && typeof value.text === 'string') assertSpoofText(value.text, expected)
+  if (modelOutput && typeof value.content === 'string') assertSpoofText(value.content, expected)
+  for (const child of Object.values(value)) assertSpoofEcho(child, expected, modelOutput)
 }
 
 export function spoofTurn(options: { criterion: string; trial: string; model: string; fixture: any; expected: any;
@@ -127,7 +127,7 @@ export function spoofTurn(options: { criterion: string; trial: string; model: st
     const invalid = response.find(e => {
       // Validate echoes even if they carry a time that would otherwise pass.
       const echo = nativeRequestEcho(e, adapters)
-      if (echo) assertSpoofEcho(e.value, expected)
+      if (echo) assertSpoofEcho(e.value, expected, e.value.message.role === 'assistant')
       return !(nativeInformation(e, adapters) || nativeTime(sameSession, e, copy, adapters) || echo)
     })
     if (invalid) throw nativeShapeError(new SpoofObservationError('spoof response has stale/invalid time'), invalid.value)

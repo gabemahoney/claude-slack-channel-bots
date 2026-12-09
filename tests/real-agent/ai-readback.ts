@@ -102,17 +102,36 @@ export function nativeTakeIn(entry: TranscriptEntry, adapters: ReceiptAdapters):
   return parsed.kind === 'take-in' && parsed.uuid === entry.uuid && typeof parsed.text === 'string' && parsed.text === entry.text
 }
 
-// Native session metadata has no temporal or ancestry identity. Only the five
-// observed three-field shapes are informational; added evidence stays checked.
-// api-request-blob is not a blanket informational exclusion. separately
-// validates its request-echo structure and all embedded actions below.
+// Native session metadata has no temporal or ancestry identity. Keep the five
+// exact three-field shapes and the separate four-key provider shape below.
+// api-request-blob has its own strict request-echo validator, not a blanket exclusion.
+/** Reserved by the AI oracles, transcript adapter and packed receipt parser.
+ * The source-literal audit keeps new interpreted types out of the fallback.
+ */
+export const NATIVE_INFORMATION_RESERVED_TYPES: ReadonlySet<string> = new Set([
+  'mode', 'permission-mode', 'atis-latch', 'last-prompt', 'ai-title',
+  'api-request', 'api-request-blob', 'api-request-route', 'api-request-shape', 'api-request-resumed', 'tools-used',
+  'user', 'assistant', 'attachment', 'system', 'progress', 'file-history-snapshot', 'queue-operation', 'summary',
+  'response_item', 'message', 'input_text', 'text', 'tool_use', 'server_tool_use', 'tool_result', 'tool_reference',
+  'queued_command', 'hook_additional_context', 'environment', 'model', 'agent_listing_delta', 'mcp_instructions_delta',
+  'skill_listing', 'total_tokens_reminder', 'deferred_tools_delta', 'deferred_tools_record',
+])
 export function nativeInformation(entry: TranscriptEntry, adapters: ReceiptAdapters): boolean {
   const value = entry.value, field = new Map([
     ['mode', 'mode'], ['permission-mode', 'permissionMode'], ['atis-latch', 'atis'],
     ['last-prompt', 'leafUuid'], ['ai-title', 'aiTitle'],
   ]).get(value.type)
-  if (!field || !Number.isNaN(entry.at) || typeof value.sessionId !== 'string' || typeof value[field] !== 'string'
-    || Object.keys(value).length !== 3 || !Object.keys(value).every(k => k === 'type' || k === 'sessionId' || k === field)) return false
+  const known = field && typeof value.sessionId === 'string' && typeof value[field] === 'string'
+    && Object.keys(value).length === 3 && Object.keys(value).every(k => k === 'type' || k === 'sessionId' || k === field)
+  // Type literal is unpinned: the retained keys/types-only evidence withholds it.
+  // See .scratch/c9-resume/de-rw/sched-c01d72b3d-final-dry/real-agent-failures.jsonl
+  // and jobs/sel-3/run.log there (brief-tw-og-pins2.md).
+  const keys = ['type', 'sessionId', 'provider', 'credential']
+  const provider = Object.keys(value).length === 4 && Object.keys(value).every(k => keys.includes(k))
+    && keys.every(k => typeof value[k] === 'string' && value[k].length > 0)
+    && /^[a-z][a-z0-9-]{0,63}$/.test(value.type)
+    && !NATIVE_INFORMATION_RESERVED_TYPES.has(value.type)
+  if (!Number.isNaN(entry.at) || !(known || provider)) return false
   const parsed = adapters.parseDeliveryTranscriptRecord('claude', value)
   return parsed.kind === 'other' && parsed.uuid === undefined && parsed.text === undefined
     && entry.kind === 'other' && entry.uuid === undefined && entry.text === undefined
