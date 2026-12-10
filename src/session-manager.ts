@@ -2993,8 +2993,8 @@ export async function handleDeliveryReadError(key: string, error: unknown, verb:
 export function applyDeliveryOwnRowRead(key: string, row: GetResult, observation = captureOwnRowObservation(key)): boolean {
   const at: OwnRowReadSite = { site: 'delivery engine', what: 'get', observation }
   if (!ownRowActGoes(key, at)) return false
-  // The engine owns custody with its pre-request snapshot. This callback
-  // runs before custody awaits and must not apply that observation itself.
+  // The engine already applied custody with its pre-request snapshot. This
+  // callback must not reapply it; `observation` is frozen at response time.
   busySendNoticeCoverage.set(key, isCoveredRow(row))
   endKillFailureEpisodeOnRead(key, { state: row.state })
   endStuckLaunchEpisodeOnRead(key, row.state)

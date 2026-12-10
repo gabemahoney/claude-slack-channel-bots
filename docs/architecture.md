@@ -725,7 +725,7 @@ Agent-director owns readiness. First sends, retypes, recovery Enter and reconnec
 | `delivery-ad-scope.ts` | Persona client and before-call budget hook across shared reconnect awaits. |
 | `agent-director-startup.ts` | Lazy isolated persona clients through `createDeliveryClientFactory`, common options/version checks and retryable construction. |
 
-**Own-row reads.** Before caching or custody/lifecycle effects, the engine qualifies an ambiguous own `get` through `own-row-settle.ts`, preserving the same persona client, outage wrapper and per-call budget. `onRow(key, row, observation)` receives the request-time latch ownership before custody awaits.
+**Own-row reads.** Before caching or custody/lifecycle effects, the engine qualifies an ambiguous own `get` through `own-row-settle.ts`, preserving the same persona client, outage wrapper and per-call budget. After qualification, custody bookkeeping, `observeRow` and an ended or missing row's restart run first, and `onRow(key, row, observation)` runs after them. Its observation is the request-time latch ownership frozen when the qualified answer arrives: an episode begun after that answer, including one begun during custody awaits, is never the answer's own.
 
 The server's reply-reminder get uses the same qualification/ownership contract. Each logical get follows the [shared settle qualification budget](#reads-of-a-personas-own-row); normal row and empty-queue budgets remain unchanged.
 
@@ -2402,7 +2402,7 @@ The launch-start-not-recorded notice (`launchStartNotRecordedNoticeText`, from t
 
 `own-row-observation.ts` captures the installed latch, its per-persona lifecycle identity token and the episode number within that lifecycle. A read begun with a hold may clear only that episode; one begun unlatched may clear its first newly created hold while outstanding, but never a later replacement or forget/recreate episode. Same-case sets and probe bookkeeping preserve the episode; a new case advances it, `forget` removes the lifecycle even without a latch record, and service replacement invalidates the snapshot.
 
-No historical episode tombstone survives teardown, and reusing a key cannot restore old ownership. Startup retains the original snapshot through its barrier, and delivery forwards it through `onRow` rather than recapturing on response.
+No historical episode tombstone survives teardown, and reusing a key cannot restore old ownership. Startup retains the original snapshot through its barrier, and delivery forwards it through `onRow`, frozen when the qualified answer arrives, rather than recapturing on response.
 
 A custom latch without lifecycle support requires the original record identity.
 

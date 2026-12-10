@@ -787,6 +787,38 @@ describe('ordinary reported-in observations clear an existing hold (P0)', () => 
     expect(covered.sendKeysCalls).toHaveLength(1)
     expect(e.keyCalls(key)).toEqual([])
   })
+
+  test.each(SETTINGS)('settle %p: a delivery get never clears a hold first set after its answer arrived, before its row callback', async settleMs => {
+    const h = rig(settleMs, { latchRecheck: true }), key = h.keys[0]!, e = await deliveryRig(h)
+    h.setConnected(key, true)
+    recordFailure(key)
+    const covered = coveredDelivery(e, key)
+    e.p(key).row = { ...e.p(key).row, state: 'working' }
+    h.script({ getResult: personaRow(h, key, { state: 'working' }), statusResult: cannedStatusResult({ state: 'working' }) })
+    // The engine's own lifecycle observation runs after the answer and its
+    // custody bookkeeping, before onRow: a hold begun there is newer than it.
+    const life = e.lifecycle, observeRow = life.observeRow.bind(life)
+    let seeded = false
+    life.observeRow = (k, row) => { if (!seeded) { seeded = true; seedHold(h, key) } observeRow(k, row) }
+    await e.accept('answer predates the hold', key)
+    await e.tick(key)
+    await h.settle()
+    expect(seeded).toBe(true)
+    expect(h.latch.isLatched(key)).toBe(true)
+    expect(h.episodeNotices.filter(notice => notice.text.startsWith(HOLD_RECOVERY_HEAD))).toHaveLength(0)
+    expect(handoffs(h, key)).toHaveLength(0)
+    expect(covered.sendKeysCalls).toHaveLength(0)
+    expect(e.queue.openCount(key)).toBe(1)
+    // A reading that postdates the hold still clears it and delivers.
+    await observe(h, key, 'shared get', 'working')
+    await h.clock.flush()
+    await h.settle()
+    expect(h.latch.isLatched(key)).toBe(false)
+    expect(handoffs(h, key)).toHaveLength(1)
+    await e.until(() => e.queue.openCount(key) === 0, 15000)
+    expect(covered.sendKeysCalls).toHaveLength(1)
+    expect(getFailureCount(key)).toBe(1)
+  })
 })
 
 describe('observation-clear boundaries', () => {

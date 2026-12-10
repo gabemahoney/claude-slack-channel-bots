@@ -392,8 +392,10 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
       })
       check()
       if (stopped || s.stopped) return false
-      if (deps.onRow?.(key, row, observation)) { check(); wait(key, s, 'held'); return false }
-      check()
+      // Freeze latch ownership at response time: onRow runs after custody
+      // awaits, and an episode begun after this answer is never its own.
+      const ownedAtAnswer = observation.ownsCurrent()
+      const answered: OwnRowObservation = { ownsCurrent: () => ownedAtAnswer && observation.ownsCurrent() }
       const partialLaunch = JSON.stringify([row.session_id, row.launch_started_at])
       if (s.partialLaunch !== undefined && s.partialLaunch !== partialLaunch) resetPartialLaunch(key, s)
       s.partialLaunch = partialLaunch
@@ -418,6 +420,8 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
       if (row.state !== 'waiting' || !row.unproven_requests?.length || row.unproven_requests.some(r => r.decision === null)) s.dialogHold = false
       life.observeRow(key, row)
       if ((row.state === 'ended' || row.state === 'missing') && !life.coveredReconnectRun(key)) restart(key, s)
+      if (deps.onRow?.(key, row, answered)) { check(); wait(key, s, 'held'); return false }
+      check()
       const markerMissing = row.labels?.tag_prompt !== '1'
       // this fresh own-row get already proves the current
       // marker. Independent send-gate reads still recheck it before keys.
