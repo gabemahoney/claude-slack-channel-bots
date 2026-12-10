@@ -56,8 +56,10 @@ For every script whose `TEST_NAME` carries `-fmk-` (see `tests/README.md`'s "Rul
 - [ ] Audit every direct and helper-backed `test_timer_overrides` writer. The current entrypoints are:
   `test-23-fmk-latch-recheck.sh`, `test-26-fmk-timing-settings.sh`,
   `test-32-fmk-real-order.sh` (through `lib/real-scenario.sh` and `fixtures/sr8-evidence.ts`),
+  `test-42-fmk-displayed-current.sh` (held-idle legs through `lib/covered-regressions.sh`),
   `test-44-fmk-thread-burst.sh` (through `fixtures/sr8-evidence.ts`),
-  `tests/real-agent/test-101-fmk-real-busy.sh`, and these membership entrypoints through
+  `tests/real-agent/test-101-fmk-real-busy.sh`,
+  `tests/real-agent/test-108-fmk-real-idle-wake.sh`, and these membership entrypoints through
   `lib/membership-load.sh` and `fixtures/sr8-evidence.ts`:
   `test-45-fmk-membership-load.sh`, `test-48-fmk-membership-load-open.sh`,
   `test-51-fmk-membership-load-transient.sh`, `test-52-fmk-membership-load-rate.sh`,

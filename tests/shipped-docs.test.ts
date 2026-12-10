@@ -9744,10 +9744,18 @@ describe('shipped delivery and MCP guidance', () => {
     for (const fragment of fragments) expect(flat(section)).toContain(fragment)
     expect(['Meaning', 'Cause', 'Fix'].filter(part => !new RegExp(`^- \\*\\*${part}:\\*\\*\\s+\\S`, 'm').test(section))).toEqual([])
   })
-  test.each(['relay-off', 'mcp', 'refused', 'transcript', 'queue-unwritable', 'not-taken-in', 'dialog-hold'] as const)(
-    'Delivery stuck documents the fixed %s remedy', (reason: DeliveryStuckReason) => {
+  test.each(['relay-off', 'mcp', 'refused', 'transcript', 'queue-unwritable', 'not-taken-in', 'dialog-hold', 'covered-held'] as const)(
+    'Delivery stuck documents the fixed %s remedy', (reason: DeliveryStuckReason | 'covered-held') => {
       const section = requiredSection(delivery(), '### Delivery stuck', DEBUG_SKILL_FILE)
-      const remedy = deliveryStuckRemedy(reason, '<key>', 3).replace(/(?<=typed it )3(?= times)/, 'PLACEHOLDER_COUNT')
+      // Keep the regression red on missing documentation before the new API lands.
+      // Existing remedies retain their original three-argument call and checks.
+      if (reason === 'covered-held') expect(section).toContain('`covered-held`')
+      const rendered = reason === 'covered-held'
+        ? Reflect.apply(deliveryStuckRemedy, undefined, [reason, '<key>', 3, 'readiness_unknown'])
+        : deliveryStuckRemedy(reason, '<key>', 3)
+      expect(typeof rendered).toBe('string')
+      assertNoLeak(rendered)
+      const remedy = rendered.replace(/(?<=typed it )3(?= times)/, 'PLACEHOLDER_COUNT')
       for (const fragment of remedy.split('PLACEHOLDER_COUNT').map(flat).filter(Boolean)) expect(flat(section)).toContain(fragment)
     },
   )

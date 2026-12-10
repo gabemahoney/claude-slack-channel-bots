@@ -528,6 +528,8 @@
  *   PERSONA_CHANNEL_DELIVERY_SET                 src/persona-diagnostics.ts, the class label
  *   MESSAGE_RECEIVED, MESSAGE_DELIVERED          src/persona-diagnostics.ts, delivery evidence labels
  *   MESSAGE_NOT_TAKEN_IN, MESSAGE_RETYPED, MESSAGE_ABANDONED   test-69 delivery evidence labels
+ *   DELIVERY_STUCK                             src/persona-diagnostics.ts, stuck episode class
+ *   deliveryStuckNoticeHead                     common title prefix from buildDeliveryStuckNotice
  *   buildMessageAbandonedNotice <persona-ref> <sender>       test-69 notice body
  *   abandonMessageReport <status> <json-body>                test-69 exact CLI result line
  *   THREAD_MEMORY_LOOKUP_DEADLINE_MS, THREAD_MEMORY_RETRY_MIN_MS, THREAD_MEMORY_RETRY_MAX_MS
@@ -5548,6 +5550,22 @@ const sharedSuccessfulPost: Entry = {
     })
   },
 }
+/** Title/head from the notice builder, ending just before its changing count.
+ * Use an existing reason so the pre-fix regression reaches the missing-alert
+ * assertion without depending on the new covered-held remedy already existing.
+ */
+const deliveryStuckNoticeHead: Entry = {
+  synopsis: '',
+  async print(args, context) {
+    const entry = 'deliveryStuckNoticeHead'
+    expectArguments(entry, args, [])
+    const build = await packageFunction<typeof import('../../../src/delivery-notices.ts').buildDeliveryStuckNotice>(context, 'delivery-notices.ts', 'buildDeliveryStuckNotice')
+    const forms = [1, 2].map(count => builtString(entry, build('fixture', 'fixture', count, 0, 'mcp', 1)))
+    const head = commonHead(forms)
+    if (!head || forms.some(form => form === head)) fail(PRINTER_FAIL_EXIT, `${entry}: notice count span unavailable`)
+    return head
+  },
+}
 const sharedMessagesWaitingPost: Entry = {
   synopsis: '<stub-record> <label> <channel> <after-seq> <name> <key> <count>',
   async print(args, context) {
@@ -6130,6 +6148,8 @@ const ENTRIES: Readonly<Record<string, Entry>> = joinEntryTables({
   MESSAGE_NOT_TAKEN_IN: constantEntry('persona-diagnostics.ts', 'MESSAGE_NOT_TAKEN_IN'),
   MESSAGE_RETYPED: constantEntry('persona-diagnostics.ts', 'MESSAGE_RETYPED'),
   MESSAGE_ABANDONED: constantEntry('persona-diagnostics.ts', 'MESSAGE_ABANDONED'),
+  DELIVERY_STUCK: constantEntry('persona-diagnostics.ts', 'DELIVERY_STUCK'),
+  deliveryStuckNoticeHead,
   buildSharedStateUnresolvedNotice,
   buildSharedStateUnresolvedLine,
   buildSharedStateRecoveredNotice,

@@ -129,6 +129,67 @@ const REPO_ROOT = join(import.meta.dir, '..')
 const SRC_DIR = join(REPO_ROOT, 'src')
 const PRINTER_PATH = join(REPO_ROOT, 'tests', 'integration', 'fixtures', 'fmk-texts.ts')
 
+describe('Test 42 stuck class/title printer', () => {
+  // Extract declarations and the actual registered constant entry, never the
+  // image-only main. Production modules arrive through the printer context.
+  const source = ts.createSourceFile('printer.ts', readFileSync(PRINTER_PATH, 'utf8'), ts.ScriptTarget.Latest, true)
+  const names = ['expectArguments', 'packageExport', 'packageFunction', 'builtString', 'constantEntry', 'commonHead', 'deliveryStuckNoticeHead']
+  const selected = source.statements.filter(s => ts.isFunctionDeclaration(s) ? names.includes(s.name?.text ?? '') :
+    ts.isVariableStatement(s) && s.declarationList.declarations.some(d => names.includes(d.name.getText(source))))
+  const declaration = source.statements.flatMap(s => ts.isVariableStatement(s) ? [...s.declarationList.declarations] : [])
+    .find(d => d.name.getText(source) === 'ENTRIES')!
+  const table = (declaration.initializer as ts.CallExpression).arguments[0] as ts.ObjectLiteralExpression
+  const classEntry = table.properties.find(p => p.name?.getText(source) === 'DELIVERY_STUCK') as ts.PropertyAssignment
+  const titleEntry = table.properties.find(p => p.name?.getText(source) === 'deliveryStuckNoticeHead')!
+  const js = ts.transpileModule(selected.map(s => s.getText(source)).join('\n'), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText
+  const fail = (...args: unknown[]) => { throw new Error(args.join(' ')) }
+  const entries = new Function('usageFail', 'fail', 'PRINTER_FAIL_EXIT', js +
+    `; return {DELIVERY_STUCK: ${classEntry.initializer.getText(source)}, deliveryStuckNoticeHead};`)(fail, fail, 1)
+  const context = { importPackageModule: async (name: string) => name === 'persona-diagnostics.ts' ? personaDiagnostics : deliveryNotices }
+
+  test('registered entries derive the current production class and title before the new remedy exists', async () => {
+    expect(selected).toHaveLength(names.length)
+    expect(ts.isShorthandPropertyAssignment(titleEntry)).toBe(true)
+    const label = await entries.DELIVERY_STUCK.print([], context)
+    const head = await entries.deliveryStuckNoticeHead.print([], context)
+    expect(label).toBe(personaDiagnostics.DELIVERY_STUCK)
+    expect(head.length).toBeGreaterThan(0)
+    // The common head ends exactly where the changing count begins, so it
+    // includes the title without copying its wording into the printer/test.
+    for (const count of [1, 2, 9]) {
+      expect(deliveryNotices.buildDeliveryStuckNotice('fixture', 'fixture', count, 0, 'mcp', 1)).toStartWith(head + count)
+    }
+    expect(head).not.toContain('fixture')
+    assertNoLeak({ label, head })
+  })
+
+  test('changed package class/title flow through instead of a fixture-owned phrase', async () => {
+    const changed = { importPackageModule: async (name: string) => name === 'persona-diagnostics.ts' ? { DELIVERY_STUCK: 'changed-class' } : {
+      buildDeliveryStuckNotice: (_persona: string, _key: string, count: number) => `changed header | ${count} body`,
+    } }
+    const label = await entries.DELIVERY_STUCK.print([], changed)
+    const head = await entries.deliveryStuckNoticeHead.print([], changed)
+    expect(label).toBe('changed-class')
+    expect(head).toBe('changed header | ')
+    assertNoLeak({ label, head })
+  })
+
+  test.each(['DELIVERY_STUCK', 'deliveryStuckNoticeHead'])('%s rejects arguments before reading a package', async name => {
+    let reads = 0
+    const unread = { importPackageModule: async () => { reads++; return {} } }
+    await expect(entries[name].print(['unexpected'], unread)).rejects.toThrow('takes no argument')
+    expect(reads).toBe(0)
+  })
+
+  test.each(['constant', 'empty', 'non-string'])('title refuses an unusable production count span: %s', async mode => {
+    const malformed = { importPackageModule: async () => ({
+      buildDeliveryStuckNotice: () => mode === 'constant' ? 'unchanging notice' : mode === 'empty' ? '' : null,
+    }) }
+    await expect(entries.deliveryStuckNoticeHead.print([], malformed)).rejects.toThrow(
+      mode === 'non-string' ? 'not a string' : 'notice count span unavailable')
+  })
+})
+
 test('covered rename resolves its case once and both actual printer call shapes accept it', async () => {
   const source = ts.createSourceFile('printer.ts', readFileSync(PRINTER_PATH, 'utf8'), ts.ScriptTarget.Latest, true)
   const names = ['expectArguments', 'packageExport', 'packageFunction', 'packageString', 'builtString', 'latchStrings',

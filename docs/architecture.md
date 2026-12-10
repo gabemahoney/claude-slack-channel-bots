@@ -171,7 +171,7 @@ Real scenarios register a `scenario.sh` before-start observer that captures raw 
 
 Test 101 polls its native busy-turn evidence predicate within the existing 180 s bound for its independent output assertion; operational readiness still comes only from AD. Timeout diagnostics retain the exact assertion snapshot through the shared failure projector. Test 104 injects one uncertain AD text outcome (`unknown-untyped`), queues three messages, and requires their exact receipts in order. It tests durable recovery without native idle/compaction capability detection or capability skips.
 
-The heavy coordinator `scripts/real-agent-matrix.ts` stages the package/tests/docker context and runs three sequential local Docker version jobs. Each includes Test 104 and moved native Tests 105/106; Test 107 runs on 2.1.296 and runtime latest but is excluded on 2.1.280, where its legacy AD 0.17.0 typed input is not qualified. With a qualified runtime-latest that produces 14/37/15 Claude invocations (66 total, plus 15 Codex = 81 full-matrix invocations); seven AI criteria still run three times and the 100-DM step runs once on 2.1.296. See `tests/README.md` for inventory, mandatory final-build/release heavy gates, evidence limits and reporting contracts; these interfaces do not establish a paid CI or heavy acceptance result.
+The heavy coordinator `scripts/real-agent-matrix.ts` stages the package/tests/docker context and runs three sequential local Docker version jobs. Each includes Test 104, moved native Tests 105/106 and idle-wake Test 108; Test 107 runs on 2.1.296 and runtime latest but is excluded on 2.1.280, where its legacy AD 0.17.0 typed input is not qualified. Invocation counts derive from the commit's matrix inventory and qualifications; seven AI criteria still run three times and the 100-DM step runs once on 2.1.296. See `tests/README.md` for inventory, mandatory final-build/release heavy gates, evidence limits and reporting contracts; these interfaces do not establish a paid CI or heavy acceptance result.
 
 Diagnostic `--keep-going` continues remaining Claude invocations and version jobs
 after scenario failures, then reaches the existing local Codex leg. It retains
@@ -704,7 +704,7 @@ When a run awaits preparation and the head's fixed parts become durable, both tr
 
 `DeliveryStatus` exposes the target's `seq`, `ageMs` (from `itemOpenedAt`, so a released hold ages from its release) and `retypeCount`, beside `count`, every open accepted item, excluding abandoned items and unresolved and withdrawn holds. A `waiting` event carries that `seq` and `ageMs`, its reason and the status. Neither exposes the target's part.
 
-Status uses the selected part only to choose optional `partialReceipt` evidence, which it reports only when the evidence is for that item and part. With no selectable target (work blocked behind a Post Hold), status reports the first open item and matches evidence against that item's first undelivered part.
+Status uses the selected part to choose optional `partialReceipt` evidence and `adWait`; each is reported only for that item and part. `adWait` additionally matches the current unrefused, undelivered caller/request pair. With no selectable target (work blocked behind a Post Hold), status reports the first open item and matches evidence against that item's first undelivered part.
 
 Agent-director owns readiness. First sends, retypes, recovery Enter and reconnect text/Enter require a fresh AD `waiting` row. Existing non-screen guards remain: applied/up persona, lifecycle lease, latch/holds, relay, `tag_prompt=1`, launch/session identity, and connected MCP for normal delivery text; recovery Enter may run while MCP is disconnected. A `working` row never gains typing permission from a transcript, elapsed time or pane. Launch settle delay, separate text-to-Enter delay and queue retry timing remain transport policy.
 
@@ -846,6 +846,14 @@ Each distinct `(class, reason, wait_reason)` logs once per persona/caller/reques
 pair within the current head lifetime; head change, forget or adapter/process
 recreation resets deduplication.
 
+Covered waiting emits engine reason `covered-held`; blocked outcomes retain
+`held`. The adapter keeps the latest non-final `wait.reason` (falling back to
+Result `reason`) as reporting-only `DeliveryStatus.adWait` between polls.
+It clears that fact before a new poll, on target/submission changes, blocked
+paths or forget, so an unknown, refused or final outcome cannot retain a stale
+wait. This cache is transient: after restart, `getDelivery` reconstructs it
+from the durable submission's caller/request pair; no new queue field is stored.
+
 For a covered Bot (`agent_delivery: busy_send`, own AD row `busy_send: covered`), [local operator abandonment](#operator-abandonment) cannot cancel a head AD already holds or whose admission is unknown: AD has no cancel operation. Its retained copy may still arrive once in the agent, including across pause/resume; CSCB will not retype the abandoned item.
 
 Final `not_started` permits a new ID only with `resend_safe: true` and `retry_with: new_id`, after 60 s. Other Final outcomes append `submission-blocked` and notify.
@@ -918,7 +926,7 @@ Before the gate spawns in the observation's workdir, the harness stops its engin
 
 The dedicated shard has test-1 plus test 41 and one read-write login-file mount; the private scratch home represents the login only by an auth symlink to it. See [Codex admission, login and scratch lifecycle](../docker/README.md#codex-admission-login-and-scratch-lifecycle) for ownership, lock, retirement, token-scan and resource checks, and [Codex gate and heavy AI](../tests/README.md#codex-gate-and-heavy-ai) for the separate receipt-only gate and completed-answer criteria.
 
-The local heavy coordinator's explicit `--codex-only` selection runs just the 15 Codex trials through the same guarded lifecycle, with distinct `REAL-AGENT-CODEX-VERDICT` output. Its default full selection runs 81 invocations with a qualified runtime-latest and retains `REAL-AGENT-VERDICT`; focused results cannot certify the Claude matrix. The explicit `--heavy-scripts` Claude selector likewise has its own selected-heavy verdict and cannot certify the full matrix; see [heavy inventory and invocation](../tests/README.md#heavy-inventory-and-invocation).
+The local heavy coordinator's explicit `--codex-only` selection runs just the 15 Codex trials through the same guarded lifecycle, with distinct `REAL-AGENT-CODEX-VERDICT` output. Its default full selection uses the commit-derived invocation count and retains `REAL-AGENT-VERDICT`; focused results cannot certify the Claude matrix. The explicit `--heavy-scripts` Claude selector likewise has its own selected-heavy verdict and cannot certify the full matrix; see [heavy inventory and invocation](../tests/README.md#heavy-inventory-and-invocation).
 
 ### Operator abandonment
 
@@ -940,7 +948,7 @@ CSCB never checks or clears the bot's composer. The operator must first inspect 
 
 ### Delivery reporting and reactions
 
-`src/delivery-notices.ts` consumes queue and engine events wired by `server.ts`; it never grants a lease or removes accepted work. `DeliveryStatus` carries the engine's current target's `seq`, age, retype count and optional partial-receipt evidence ([Per-persona delivery engine](#per-persona-delivery-engine)), the open count, AD row, marker/relay/connection, holds and receipt/refusal facts.
+`src/delivery-notices.ts` consumes queue and engine events wired by `server.ts`; it never grants a lease or removes accepted work. `DeliveryStatus` carries the engine's current target's `seq`, age, retype count, optional partial-receipt evidence and covered `adWait` ([Per-persona delivery engine](#per-persona-delivery-engine)), the open count, AD row, marker/relay/connection, holds and receipt/refusal facts.
 
 `createDeliveryReporting` writes text-free `message-received`, `message-delivered`, `message-abandoned`, `message-retyped`, `message-not-taken-in`, `message-partial-receipt`, `delivery-stuck` and queue diagnostics through exported builders. Metadata is explicitly selected; raw errors, message text and file contents cannot enter those diagnostics. Existing RAW, injected-message and first Slack dispatch excerpts are separate surfaces.
 
@@ -989,6 +997,18 @@ An edit's `reason=timeout` instead has `outcome=failed` and permits the one fall
 There is no deadline for a later exact-message recovery while its warning is retained. Reporting `forget`, episode `whenForgotten` cleanup and shutdown `close` dispose retained identities, cancel waits and clear their timers/listeners; lifecycle cancellation emits no recovery outcome and cannot start a fallback. This tracking is in memory only and does not survive persona teardown or server restart; a never-stored message's warning stays unchanged.
 
 *Messages waiting* takes precedence for down, latched, held, old-life or upgrade-replacement states. Delivery-stuck reporting uses the reported item's age, AD row/refusal state and existing outage/notice episodes; no screen classification or screen-blocked interval contributes.
+
+For covered delivery, `covered-held` is reportable only with an AD `waiting`
+row and `adWait` of `readiness_unknown`, `handover_in_progress`, `awaiting_proof`,
+`input_unresolved`, `earlier_message` or `route_unavailable`. Past the unchanged
+300-second threshold, the onset `delivery-stuck` line appends `ad_wait=<wait>`
+after `reason=covered-held age_ms=<ms>`, and the human-only notice goes to the
+persona's notification destination with the
+[fixed covered-held remedy](../skills/debug-slack-channel-bots/SKILL.md#delivery-stuck-1).
+Both Busy Send timings share the same eligibility and existing per-target
+episode lifetime. Working, permission/dialog and lifecycle waits do not qualify;
+typed delivery's initial `receipt` wait stays silent, while an unconfirmed
+retype can report `not-taken-in`.
 
 Queue replay preserves `record-unreadable` findings before reporting exists. The server passes `startupFindings()` into reporting, which groups alertable quarantined records and posts *Queue record unreadable* once per persona per server start; observer replay cannot duplicate the alert. Intact accepted records retain FIFO order. A post-accept append failure retains the pending continuation and blocks further keys until durability returns; an initial store failure has not accepted an item.
 

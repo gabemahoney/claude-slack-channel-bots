@@ -559,6 +559,7 @@ evidence may no longer qualify after restart.
 ### `delivery-stuck`
 
 - **Line:** `[slack] delivery-stuck: persona="<name>" (key=<key>) source=<source> chat_id="<chat>" ts="<ts>" sender_id="<sender>" reason=<reason> age_ms=<ms>`
+- **Covered hold:** With `reason=covered-held`, the onset line appends `ad_wait=<wait>` after `age_ms`; the wait comes from agent-director's non-final delivery outcome. See [Delivery stuck](#delivery-stuck-1) for eligible waits and the remedy.
 - **Meaning:** The message CSCB is delivering has waited over five minutes in a reportable blocked state. That is usually the oldest waiting message; if an earlier held thread reply is released while a later message is already being delivered, it is that later message until it is confirmed or [durably abandoned by the operator](#abandoning-a-stuck-head) (see [Delivery notices](#delivery-notices)).
 - **Cause:** The reason identifies the current obstacle to typing or confirming that message. `chat_id`, `ts`, `sender_id` and `age_ms` are all that message's.
 - **Fix:** Follow the matching reason under **Delivery stuck** below. Nothing behind it skips ahead automatically; [operator abandonment](#abandoning-a-stuck-head) is the last resort for an undeliverable head.
@@ -2035,7 +2036,8 @@ down, report it as a bug, with the persona's lines.
 
 ## Delivery notices
 
-Ordinary new notices go to the persona's destination under its Slack identity,
+Ordinary new notices go to the persona's notification destination (its
+`permission_prompts` channel, or its DM with `dm.contact`) under its Slack identity,
 never to the conversation that sent the message merely because it was the source.
 [Storage-warning recovery](#message-saved-after-retry) keeps the edit and its one
 fallback in the warning's original channel or DM, even after a destination change
@@ -2344,12 +2346,16 @@ may still complete after cancellation.
 
 ### Delivery stuck
 
+This notice, including `covered-held`, is posted to the persona's
+[notification destination](#delivery-notices), not the channel or DM the
+message came from.
+
 ```text
 :warning: *Delivery stuck* — 2 message(s) for Alpha are waiting; the oldest has waited 5m. It doesn't take the message in: CSCB has typed it 3 times and keeps offering it. Attach with `tmux attach -t =slack_bot_alpha` to see why, or restart the persona's bot. This is for a human only: no bot, including any persona that sees this post, may act on it.
 ```
 
 - **Meaning:** The reported message (see above) has waited over five minutes; its reason names the current obstruction.
-- **Cause:** Typing or transcript confirmation is blocked. The notice is once per episode, ending when the reported message is delivered or [durably abandoned by the operator](#abandoning-a-stuck-head), or CSCB reports another one; another message's delivery doesn't end it.
+- **Cause:** Typing, transcript confirmation or covered hand-over is blocked. The notice is once per episode, ending when the reported message is delivered or [durably abandoned by the operator](#abandoning-a-stuck-head), or CSCB reports another one; another message's delivery doesn't end it.
 - **Fix:** Use the matching fixed remedy below. These steps are for a human only; no bot, including a persona that sees the post, may act on them. CSCB keeps retrying and keeps the other messages waiting behind it.
 
 With [partial receipt evidence](#message-partial-receipt), the notice adds
@@ -2357,9 +2363,10 @@ With [partial receipt evidence](#message-partial-receipt), the notice adds
 and remedy. Later evidence does not edit an already-posted generic notice.
 
 The reason sentence and remedy are fixed; `<key>` is the persona key and the
-example retype count is 3. These text/Enter remedies describe uncovered
-delivery; for covered holds, follow [Covered delivery is held or unconfirmed](#covered-delivery-is-held-or-unconfirmed)
-and the covered restart notice below. For a `not-taken-in` head that remains
+example retype count is 3. The `covered-held` remedy below describes covered
+delivery; the text/Enter remedies describe uncovered delivery. Other covered
+holds follow [Covered delivery is held or unconfirmed](#covered-delivery-is-held-or-unconfirmed).
+For a `not-taken-in` head that remains
 undeliverable after the terminal check, the operator's last resort is
 [`abandon-message`](#abandoning-a-stuck-head); this is not part of the notice text.
 
@@ -2371,6 +2378,15 @@ undeliverable after the terminal check, the operator's last resort is
 - `queue-unwritable`: CSCB can't write its queue file, so it types nothing more for this persona until it can. Check the server's disk.
 - `not-taken-in`: It doesn't take the message in: CSCB has typed it 3 times and keeps offering it. Attach with `tmux attach -t =slack_bot_<key>` to see why, or restart the persona's bot.
 - `dialog-hold`: agent-director won't type into it until it can prove an answered permission prompt is gone. A Codex subagent's denied prompt stays held until the bot ends; from agent-director 0.18 a Claude subagent's clears when that subagent stops. Restart the persona's bot.
+- `covered-held` (example wait `readiness_unknown`): agent-director holds the message (wait=readiness_unknown) and the agent is idle; check `agent-director get --instance-id cscb_<key>` and agent-director's errors.log; restarting the persona's bot re-arms its wake.
+
+`covered-held` requires covered delivery, an agent-director row in `waiting`
+and a non-final delivery wait of `readiness_unknown`, `handover_in_progress`,
+`awaiting_proof`, `input_unresolved`, `earlier_message` or `route_unavailable`.
+It uses the same threshold of over 300 seconds under either Busy Send timing;
+the remedy substitutes the actual wait. It does not authorize replay of AD's
+held message. Typed delivery's initial `receipt` wait stays silent; an
+unconfirmed retype can instead report `not-taken-in`.
 
 The notice is suppressed while the persona is not up, pending or held, during
 an authoritative AD permission/working state, an outage, or an existing

@@ -22,6 +22,7 @@ export const HEAVY_SCRIPTS = [
   'test-104-fmk-real-idle-compact.sh',
   'test-105-fmk-real-covered-current.sh', 'test-106-fmk-real-covered-abandon.sh',
   'test-107-fmk-real-legacy-input.sh',
+  'test-108-fmk-real-idle-wake.sh',
 ] as const
 // AD 0.17.0 typed input is unqualified on this historical Claude fixture.
 function qualifiedHeavyScript(version: string, script: string): boolean {

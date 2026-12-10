@@ -802,7 +802,7 @@ test('late AD transcript references retain their identity in redacted diagnostic
 })
 
 // The sole literal wording pin for this notice module; behavior uses its builders.
-test('delivery notices and all nine fixed remedies keep their required wording', () => {
+test('delivery notices and all ten fixed remedies keep their required wording', () => {
   expect(reasons.map(([reason]) => deliveryStuckRemedy(reason, 'alpha', 3))).toEqual([
     "Its permission relay is off. Restart the persona's bot.",
     "It is not connected to this server over MCP. Type `/mcp reconnect slack-channel-router` in its terminal, or restart the persona's bot.",
@@ -812,6 +812,10 @@ test('delivery notices and all nine fixed remedies keep their required wording',
     "It doesn't take the message in: CSCB has typed it 3 times and keeps offering it. Attach with `tmux attach -t =slack_bot_alpha` to see why, or restart the persona's bot.",
     "agent-director won't type into it until it can prove an answered permission prompt is gone. A Codex subagent's denied prompt stays held until the bot ends; from agent-director 0.18 a Claude subagent's clears when that subagent stops. Restart the persona's bot.",
   ])
+  // Runtime invocation keeps this a behavioral red until the public reason and
+  // optional fourth AD-wait argument are added, without weakening existing pins.
+  expect(Reflect.apply(deliveryStuckRemedy, undefined, ['covered-held', 'alpha', 3, 'readiness_unknown'])).toBe(
+    "agent-director holds the message (wait=readiness_unknown) and the agent is idle; check `agent-director get --instance-id cscb_alpha` and agent-director's errors.log; restarting the persona's bot re-arms its wake.")
   expect(buildDeliveryStuckNotice('Alpha', 'alpha', 2, DELIVERY_STUCK_AFTER_MS, 'refused', 3)).toBe(
     ':warning: *Delivery stuck* — 2 message(s) for Alpha are waiting; the oldest has waited 5m. ' + deliveryStuckRemedy('refused', 'alpha', 3) + ' ' + CONFLICT_NOTICE_HUMAN_ONLY_LINE)
   expect(buildDeliveryStuckNotice('Alpha', 'alpha', 2, DELIVERY_STUCK_AFTER_MS, 'refused', 3, true)).toBe(
