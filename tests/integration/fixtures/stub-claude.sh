@@ -309,7 +309,7 @@ SENTINEL="__CSCB_TEST_EXIT__"
 # Runs each argv as a direct child of this process, one after another, with
 # HOOK_FILE on stdin. A hook's exit status is not acted on.
 fire_hooks() {
-    local n watch_delay=-1 hook_started='' hook_exited='' delay_seconds registered
+    local n watch_delay=-1 hook_started='' hook_exited='' delay_seconds registered hook_rc
     while (( $# > 0 )); do
         n="$1"
         shift
@@ -326,6 +326,7 @@ fire_hooks() {
                 hook_started="${EPOCHREALTIME}"
             fi
             "${@:1:n}" < "${HOOK_FILE}" > "${HOOK_FILE}.out" 2>/dev/null
+            hook_rc=$?
             hook_exited="${EPOCHREALTIME}"
             # SessionStart can refire. Merge its paths without resetting mtime
             # observations, so a refire cannot deliver the same wake twice.
@@ -352,7 +353,9 @@ fire_hooks() {
             rm -f "${HOOK_FILE}.out"
         else
             "${@:1:n}" < "${HOOK_FILE}" >/dev/null 2>&1
+            hook_rc=$?
         fi
+        if (( ${REPORT_BARRIER_ACTIVE:-0} && hook_rc != 0 )); then stub_self_exit report-barrier-hook 1; fi
         shift "${n}"
     done
 }
@@ -818,9 +821,33 @@ stub_native_ready() {
 REPORT_DUE_MS=0
 
 report_in() {
+    # Opt-in, launch-owned SessionStart barrier for the settle-window case.
+    # Other modes/scenarios take the original path. A resumed conversation
+    # gets a different PID, so it cannot replay its predecessor's release.
+    local report_barrier=""
+    if [[ "${MODE}" == "${MODE_AT_ONCE}" && -f "${STUB_DIR}/stub-claude-report-barrier" ]]; then
+        (( ${#START_HOOKS[@]} > 0 )) || stub_self_exit report-barrier-hook 1
+        report_barrier="${STUB_DIR}/stub-claude-report-barrier.$$"
+        [[ ! -L "${report_barrier}.ready" && ! -e "${report_barrier}.ready" && ! -e "${report_barrier}.release" ]] \
+            || stub_self_exit report-barrier 1
+        jq -nc --arg instance "${AGENT_DIRECTOR_INSTANCE_ID:-}" --arg session "${SESSION_ID}" --argjson pid "$$" \
+            '{instance_id:$instance,session_id:$session,pid:$pid}' > "${report_barrier}.ready.tmp" || stub_self_exit report-barrier 1
+        mv "${report_barrier}.ready.tmp" "${report_barrier}.ready" || stub_self_exit report-barrier 1
+        local report_deadline=$(( SECONDS + 30 ))
+        until [[ -f "${report_barrier}.release" && ! -L "${report_barrier}.release" ]]; do
+            (( SECONDS < report_deadline )) || stub_self_exit report-barrier-timeout 1
+            sleep 0.02
+        done
+    fi
     REPORTED=1
     AWAITING_ENTER=0
+    REPORT_BARRIER_ACTIVE=0
+    [[ -z "${report_barrier}" ]] || REPORT_BARRIER_ACTIVE=1
     fire_session_start
+    REPORT_BARRIER_ACTIVE=0
+    if [[ -n "${report_barrier}" ]]; then
+        printf 'reported\n' > "${report_barrier}.reported" || stub_self_exit report-barrier 1
+    fi
     draw_composer
     open_mcp_session
     start_refire

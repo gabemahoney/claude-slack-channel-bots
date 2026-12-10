@@ -158,6 +158,7 @@ import {
   UNAVAILABLE_RETRY_ROW_PENDING,
   isInsideAttempt,
   isInsideLatchRecheck,
+  ownRowRetryReadGoes,
   reportAttemptCause,
   reportAttemptError,
   unavailableRetryCauseFor,
@@ -330,10 +331,10 @@ export interface OutageDetectionOptions {
   readonly deferUnavailableReport?: boolean
 }
 
-/** A stopped startup call must neither raise nor clear outages, nor report its error. */
-function outageCallStopped(options: OutageDetectionOptions | undefined): boolean {
+/** A stopped caller must neither raise nor clear outages, nor report its error. */
+function outageCallStopped(key: string, options: OutageDetectionOptions | undefined): boolean {
   try {
-    return options?.isShuttingDown?.() === true
+    return !ownRowRetryReadGoes(key) || options?.isShuttingDown?.() === true
   } catch {
     return true
   }
@@ -848,7 +849,7 @@ export async function withOutageDetection<T>(
     )
   }
   const authorized = oldLifeAuthorized(key, call, options)
-  if (!authorized && !serviceEligible(key)) throw new PersonaEligibilityChanged()
+  if (!ownRowRetryReadGoes(key) || (!authorized && !serviceEligible(key))) throw new PersonaEligibilityChanged()
   const scoped = deps.deliveryScope?.current(key)
   // Budget exhaustion is a local scheduling decision, never an AD outage.
   scoped?.beforeCall()
@@ -859,7 +860,7 @@ export async function withOutageDetection<T>(
       if (authorized) return answer
       throw new PersonaEligibilityChanged()
     }
-    if (outageCallStopped(options)) return answer
+    if (outageCallStopped(key, options)) return answer
     clearOutageFlag(key, 'ad-unreachable')
     clearOutageFlag(key, AD_CONFIG_MALFORMED)
     if (isTmuxTouchingCall(call)) {
@@ -875,7 +876,7 @@ export async function withOutageDetection<T>(
       if (authorized) throw err
       throw new PersonaEligibilityChanged()
     }
-    if (outageCallStopped(options)) throw err
+    if (outageCallStopped(key, options)) throw err
     const { errorClass } = classifyAdError(err)
     const armsNothing = effectiveOptions?.armsNothing
     // (design A3): a call that arms nothing raises an
@@ -1211,7 +1212,7 @@ export async function withSpawnDetection<T>(
   fn: (client: Client) => Promise<T>,
 ): Promise<T> {
   const result = await withOutageDetection(key, workingDirectory, call, fn)
-  if (!serviceEligible(key)) throw new PersonaEligibilityChanged()
+  if (!ownRowRetryReadGoes(key) || !serviceEligible(key)) throw new PersonaEligibilityChanged()
   clearOutageFlag(key, 'cwd-unreachable')
   return result
 }

@@ -14,6 +14,7 @@ import { COVERED_RECONNECT_RECONCILE_MS, NOT_NOW_RETRY_MS } from './delivery-con
 import { meetsAdFeatureVersion } from './ad-version-gate.ts'
 import { renderPersonaRef } from './persona-identity.ts'
 import { isLegacyInputCustodyReason, unresolvedInputBlocks } from './ad-input-custody.ts'
+import { OwnRowSettleCancelled } from './own-row-settle.ts'
 
 /** Conditional pause additionally requires the matching client and binary. */
 export const COVERED_RECONNECT_ONLY_IF_WAITING = true
@@ -77,6 +78,8 @@ export interface CoveredDeliveryStep {
   key: string; row: GetResult; item: QueueItem; part: number
   readRow(): Promise<GetResult | undefined>
   ready(): boolean
+  /** Exact awaited operation lifetime, separate from permission to send keys. */
+  current?(): boolean
   call<T>(verb: 'send-keys' | 'get-delivery', run: (client: CoveredClient) => Promise<T>): Promise<T>
   /** Capability check before journalling or sending with the older client. */
   client(): Promise<CoveredClient>
@@ -86,6 +89,10 @@ export interface CoveredDeliveryStep {
 export interface CoveredDelivery {
   step(input: CoveredDeliveryStep): Promise<CoveredDeliveryAction>
   forget(key: string): void
+}
+
+function checkDeliveryCurrent(input: CoveredDeliveryStep): void {
+  if (input.current?.() === false) throw new OwnRowSettleCancelled()
 }
 
 /** Timing is needed only when issuing input, never when reconciling custody. */
@@ -140,24 +147,31 @@ export function createCoveredDelivery(deps: {
     return true
   }
   async function blocked(input: CoveredDeliveryStep, submitted: SubmittedRecord, reason: string): Promise<CoveredDeliveryAction> {
+    checkDeliveryCurrent(input)
     log(input.key, submitted.delivery_request_id, reason)
-    await deps.queue.append(input.key, { v: 1, kind: 'submission-blocked', seq: submitted.seq, attempt: submitted.attempt, at: deps.now(), reason })
+    await deps.queue.append(input.key, { v: 1, kind: 'submission-blocked', seq: submitted.seq, attempt: submitted.attempt, at: deps.now(), reason }, input.current)
+    checkDeliveryCurrent(input)
     notifyOnce(input, submitted, reason)
     return 'blocked'
   }
   async function refused(input: CoveredDeliveryStep, submitted: SubmittedRecord): Promise<void> {
-    await deps.queue.append(input.key, { v: 1, kind: 'refused', seq: submitted.seq, attempt: submitted.attempt, at: deps.now() })
+    checkDeliveryCurrent(input)
+    await deps.queue.append(input.key, { v: 1, kind: 'refused', seq: submitted.seq, attempt: submitted.attempt, at: deps.now() }, input.current)
+    checkDeliveryCurrent(input)
   }
   async function result(input: CoveredDeliveryStep, submitted: SubmittedRecord, r: BusyDeliveryResult): Promise<CoveredDeliveryAction> {
+    checkDeliveryCurrent(input)
     const handover = r.class === 'sent_unconfirmed' && ['handed_over_not_proven', 'wait_turn_raced'].includes(r.reason)
     if (r.final && (r.class === 'delivered_confirmed' || handover)) {
       if (r.reason === 'wait_turn_raced') log(input.key, submitted.delivery_request_id, 'wait_turn_raced: AD completed the hand-over with its documented turn-boundary race', 'info')
-      await deps.queue.append(input.key, { v: 1, kind: 'delivered', seq: submitted.seq, part: submitted.part, at: deps.now(), receipt: { path: 'agent-director:get-delivery', uuid: submitted.delivery_request_id }, ad: { launch_token: r.launch_token, session_id: r.session_id ?? submitted.session_id, evidence_kind: r.evidence_kind ?? null } })
+      await deps.queue.append(input.key, { v: 1, kind: 'delivered', seq: submitted.seq, part: submitted.part, at: deps.now(), receipt: { path: 'agent-director:get-delivery', uuid: submitted.delivery_request_id }, ad: { launch_token: r.launch_token, session_id: r.session_id ?? submitted.session_id, evidence_kind: r.evidence_kind ?? null } }, input.current)
+      checkDeliveryCurrent(input)
       input.delivered()
       return 'delivered'
     }
     if (r.class === 'not_started' && r.final && r.resend_safe && r.retry_with === 'new_id') {
       await refused(input, submitted)
+      checkDeliveryCurrent(input)
       after.set(input.key, deps.now() + COVERED_DELIVERY_RETRY_MS)
       return 'waiting'
     }
@@ -173,6 +187,7 @@ export function createCoveredDelivery(deps: {
     return 'waiting'
   }
   function holdUnknown(input: CoveredDeliveryStep, submitted: SubmittedRecord, reason?: string): CoveredDeliveryAction {
+    checkDeliveryCurrent(input)
     after.set(input.key, deps.now() + COVERED_DELIVERY_RETRY_MS)
     if (reason !== undefined) {
       unknownRepeats.get(input.key)!.set(pairId(submitted), COVERED_UNKNOWN_REPEAT_LIMIT)
@@ -201,10 +216,12 @@ export function createCoveredDelivery(deps: {
           text: input.item.fixed!.parts[submitted.part - 1]!, send_mode, confirmed_delivery: true,
           caller_uuid: submitted.caller_uuid, delivery_request_id: submitted.delivery_request_id })
       })
+      checkDeliveryCurrent(input)
       const r = deliveryResult(answer)
       after.set(key, deps.now() + (r ? COVERED_DELIVERY_POLL_MS : delay))
       return r ? result(input, submitted, r) : 'waiting'
     } catch (error) {
+      checkDeliveryCurrent(input)
       if (!dispatched) throw error
       after.set(key, deps.now() + delay)
       if (isInvalidFlagsError(error)) return blocked(input, submitted, 'CSCB bug: malformed covered send-keys; automatic retry disabled')
@@ -218,6 +235,7 @@ export function createCoveredDelivery(deps: {
   }
   return {
     async step(input) {
+      checkDeliveryCurrent(input)
       const { key, item, part, row } = input
       const headId = queueItemId(item)
       if (heads.get(key) !== headId) { clearHead(key); heads.set(key, headId); retrySteps.delete(key); unknownRepeats.set(key, new Map()) }
@@ -228,6 +246,7 @@ export function createCoveredDelivery(deps: {
       if ((after.get(key) ?? 0) > deps.now()) return 'waiting'
       after.set(key, deps.now() + COVERED_DELIVERY_POLL_MS)
       const client = await input.client()
+      checkDeliveryCurrent(input)
       if (typeof client.getDelivery !== 'function') {
         const reason = 'CSCB compatibility bug: covered delivery requires AD E2 client getDelivery; install the matching client'
         if (submitted) holdUnknown(input, submitted, reason)
@@ -240,7 +259,9 @@ export function createCoveredDelivery(deps: {
         let lookup: BusyDeliveryLookup
         try {
           lookup = await input.call('get-delivery', c => c.getDelivery!({ caller_uuid: submitted.caller_uuid, delivery_request_id: submitted.delivery_request_id }))
+          checkDeliveryCurrent(input)
         } catch (error) {
+          checkDeliveryCurrent(input)
           if (isInvalidFlagsError(error)) return blocked(input, submitted, 'CSCB bug: malformed covered get-delivery')
           throw error
         }
@@ -280,7 +301,8 @@ export function createCoveredDelivery(deps: {
       const earlier = item.records.some(r => r.kind === 'submitted' && r.part === part)
       const id = `cscb/${key}/${queueItemId(item)}/${part}${earlier ? `/retry-${attempt}` : ''}`
       const intent: SubmittedRecord = { v: 1, kind: 'submitted', seq: item.accepted.seq, attempt, part, at: deps.now(), caller_uuid: caller, delivery_request_id: id, instance_id: fresh.instance_id, session_id: fresh.session_id }
-      await deps.queue.append(key, intent)
+      await deps.queue.append(key, intent, input.current)
+      checkDeliveryCurrent(input)
       // This live caller can prove it has not invoked send-keys yet. Retire
       // that intent if a guard/read/budget refuses before dispatch. A crash
       // here instead leaves the durable intent for lookup/same-pair recovery.
@@ -298,10 +320,12 @@ export function createCoveredDelivery(deps: {
           dispatched = true
           return c.sendKeys({ instance_id: intent.instance_id, text: item.fixed!.parts[part - 1]!, send_mode, confirmed_delivery: true, caller_uuid: caller, delivery_request_id: id })
         })
+        checkDeliveryCurrent(input)
         retrySteps.delete(key)
         const r = deliveryResult(answer)
         return r ? result(input, intent, r) : 'waiting'
       } catch (error) {
+        checkDeliveryCurrent(input)
         if (!dispatched) { await refused(input, intent); throw error }
         if (isInvalidFlagsError(error)) return blocked(input, intent, 'CSCB bug: malformed covered send-keys; automatic retry disabled')
         const details = cantSendDetailsOf(error)
@@ -310,7 +334,9 @@ export function createCoveredDelivery(deps: {
         if (action === 'blocked') return blocked(input, intent, `cant_send:${details.reason}`)
         if (action === 'reread') {
           await refused(input, intent)
+          checkDeliveryCurrent(input)
           const current = await input.readRow()
+          checkDeliveryCurrent(input)
           if (!current || isCoveredRow(current)) {
             log(key, id, 'agent_not_covered: waiting for a fresh uncovered row before fallback')
             after.set(key, deps.now() + COVERED_DELIVERY_RETRY_MS)
@@ -319,6 +345,7 @@ export function createCoveredDelivery(deps: {
           return 'legacy'
         }
         await refused(input, intent)
+        checkDeliveryCurrent(input)
         const step = retrySteps.get(key) ?? 0
         retrySteps.set(key, step + 1)
         after.set(key, deps.now() + NOT_NOW_RETRY_MS[Math.min(step, NOT_NOW_RETRY_MS.length - 1)]!)
@@ -343,6 +370,8 @@ export function createCoveredReconnect(options: { onlyIfWaiting?: boolean } = {}
     definiteResumeFailure?(error: unknown): boolean
     connection?(): { connected: boolean } | undefined
     pause(): Promise<unknown>; resume(): Promise<unknown>; ready(): boolean
+    /** The initiating operation's lifetime, independent of a newer route request. */
+    current?(): boolean
     onPauseRefused?(cause: string): void
     onPauseAccepted?(): void
     log(reason: string): void; notify(text: string): void
@@ -413,12 +442,14 @@ export function createCoveredReconnect(options: { onlyIfWaiting?: boolean } = {}
       pausedAt: row.ended_at ?? row.state_changed_at, connection: continuation.priorConnection, unknown: true }
     try { await input.resume() }
     catch (error) {
+      if (input.current?.() === false) return 'deferred'
       // A definite create failure permits a later checked resume; the caller
       // handles definite no-transcript refusals. Other errors stay unknown.
       if (classifyAdError(error).errorClass === AD_ERROR_CLASS_LAUNCH_FAILURE || input.definiteResumeFailure?.(error)) continuation.resumeAttempt.unknown = false
       else continuation.resumeAttempt.reconcileBy = (input.now?.() ?? Date.now()) + COVERED_RECONNECT_RECONCILE_MS
       throw error
     }
+    if (input.current?.() === false) return 'deferred'
     continuation.resumePending = false
     continuation.resumeAttempt = undefined
     return 'ok'

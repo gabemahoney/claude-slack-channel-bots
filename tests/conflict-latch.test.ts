@@ -1,3 +1,4 @@
+import { confirmedPendingReads } from './test-helpers/confirmed-pending-reads.ts'
 import { noticePost } from './test-helpers/server-post.ts'
 import type { RecoveryStubVerb } from './test-helpers/recovery-harness.ts'
 import { CLEAR_LATCH_ROUTE, handleClearLatch } from '../src/clear-latch.ts'
@@ -3429,7 +3430,7 @@ const LAUNCH_START_ROWS = LAUNCH_START_CASE_ROWS.map((row) => [row.name, row] as
 const PENDING = latchRowStateRead(AGENT_DIRECTOR_PENDING_STATE)
 
 /** The launch-start decision over `row` read for persona `key` (the one configured persona). */
-const launchStartDecision = (row: LaunchStartCaseRow, key = KEY) => decideOwnRowRead(row.decisionInput(launchStartPersona(key), launchStartHome()))
+const launchStartDecision = (row: LaunchStartCaseRow, key = KEY) => decideOwnRowRead({ ...row.decisionInput(launchStartPersona(key), launchStartHome()), launchStartQualified: true })
 
 /** The latching row of `shape` for P's current life, its launch start absent. */
 function currentLifeRow(shape: LaunchStartCaseRow['shape']): LaunchStartCaseRow {
@@ -3476,7 +3477,7 @@ describe('notice for a launch start not recorded', () => {
   test('text for one persona: the builder gives it word for word, on one line', () => {
     // The file's only literal block for this text: as written.
     const TEMPLATE =
-      ':no_entry: *Held: launch start not recorded* — this persona\'s agent-director row reads pending but records no launch start, so it was written by an agent-director process older than the install, and agent-director will not act on its session <session>. A human should look: follow the "Operator actions" section of agent-director\'s README. CSCB takes no action for this persona until the row reads ended or missing, or is removed, and messages sent to it meanwhile are lost. This is for a human only: no bot, including any persona that sees this post, may act on it.'
+      ':no_entry: *Held: launch start not recorded* — CSCB could not confirm a launch start after agent-director\'s settle time for this persona\'s pending row; session <session>. A human should look: follow the "Operator actions" section of agent-director\'s README. Automatic recovery and delivery are paused. The hold clears when the row reads waiting, working, ask_user, check_permission, ended or missing, or is gone. Messages stay queued and are delivered after the hold clears. This is for a human only: no bot, including any persona that sees this post, may act on it.'
     const expected = TEMPLATE.replace('<session>', () => JSON.stringify(`slack_bot_${KEY}`))
     expect(launchStartNotRecordedNoticeText(KEY)).toBe(expected)
     expect(expected.includes(CONFLICT_NOTICE_LINE_SEPARATOR)).toBe(false)
@@ -3653,7 +3654,7 @@ const LAUNCH_START_ORIGINS: ReadonlyArray<readonly [string, (run: AutomatedPaths
   [
     'the lost-message read',
     async ({ h }, p) => {
-      await expectLostMessageReports(h, p, 'held-for-human', { calls: { statusCalls: 1 } })
+      await expectLostMessageReports(h, p, 'held-for-human', { calls: { statusCalls: 2 } })
     },
   ],
 ]
@@ -3733,7 +3734,7 @@ describe('a pending row with no launch start holds P for a human on every automa
     await expectLostMessageReports(h, p, 'held-for-human')
 
     // Only the sweep's Full Row get addresses P; the latched start/lost-message paths make no call.
-    expect(personaCallCounts(h, p)).toEqual({ getCalls: 1 })
+    expect(personaCallCounts(h, p)).toEqual({ getCalls: 2 })
     expect(tmuxTouchingCallsIn(h.stub.calls)).toEqual([])
     expect(h.stub.calls.deleteCalls).toEqual([])
     expect(h.episodeNotices).toEqual([{ key: p, text: launchStartNotRecordedNoticeText(p) }])
@@ -3819,7 +3820,7 @@ describe(', A2: a CONFLICT or an UNUSABLE NAME whose latch-time status read find
     expect(harnessSetOutcomes(h)).toEqual([[p, CONFLICT_LATCH_SET_LATCHED]])
     expect(latchSteps(h)).toEqual(oneLatch(p))
     expect(h.episodeNotices).toEqual([{ key: p, text: launchStartNotRecordedNoticeText(p) }])
-    expect(personaCallCounts(h, p)).toEqual({ spawnCalls: 1, statusCalls: 1 })
+    expect(personaCallCounts(h, p)).toEqual({ spawnCalls: 1, statusCalls: 2 })
     expect([h.notices, getFailureCount(p), h.latch.isLatched(q)]).toEqual([[], 0, false])
   })
 })
@@ -3944,7 +3945,7 @@ describe('a message lost for P whose row reads pending with no launch start (rec
 
   test('with nothing latched, the message\'s one status read latches P and the accepted message stays queued with no intake notice or restart; one episode post; Q makes its own row read', async () => {
     const { h, p, q } = makeLostRun(pNoLaunchStartStatus)
-    await expectLostMessageReports(h, p, 'held-for-human', { calls: { statusCalls: 1 } })
+    await expectLostMessageReports(h, p, 'held-for-human', { calls: { statusCalls: 2 } })
     expect(posts(h.slack(p))).toEqual([])
     expect(h.latch.record(p)).toEqual(launchStartRecord(p))
     expect(h.episodeNotices).toEqual([{ key: p, text: launchStartNotRecordedNoticeText(p) }])
@@ -4173,10 +4174,10 @@ describe('the live-row sequence\'s own latches: a kill CONFLICT or UNUSABLE NAME
   ] as const)('a provenance_conflict note at %s: P latches "conflicting labels" with the note latch\'s refused operation, one post; the sequence stops for the latch with no further call and nothing armed', async (_label, before, calls) => {
     const { h, p } = makeSequenceRun()
     h.script({
-      getQueue: [
+      getQueue: confirmedPendingReads([
         ...Array.from({ length: before }, () => cannedOk<GetResult>(personaRow(h, p))),
         cannedOk<GetResult>(personaRow(h, p, { liveness_note: provenanceNote })),
-      ],
+      ]),
     })
     const order = recordCallOrder(h)
 
@@ -4207,7 +4208,7 @@ describe('the live-row sequence\'s own latches: a kill CONFLICT or UNUSABLE NAME
 
     const outcome = await h.runSequence(p, { lastReadState: AGENT_DIRECTOR_PENDING_STATE, entryStep: LIVE_ROW_SEQUENCE_ENTRY_GET })
 
-    expect(order).toEqual(['get'])
+    expect(order).toEqual(['get', 'get'])
     expect(outcome).toEqual({ kind: LIVE_ROW_OUTCOME_STOPPED, reason: LIVE_ROW_STOP_LATCHED, runs: 0, kills: 0, judgedRuns: 0 })
     // No wait was armed: no timer fired or is pending on the clock.
     expect([h.clock.firedCount(), h.clock.pendingCount()]).toEqual([0, 0])
@@ -4486,7 +4487,7 @@ describe('the not-resumable step\'s re-read latches (recovery harness)', () => {
 
     expect(await h.launch(p)).toEqual({ key: p, action: 'latched' })
 
-    expect(order).toEqual(LADDER_TO_REREAD)
+    expect(order).toEqual([...LADDER_TO_REREAD, 'get'])
     expectLatchedOnce(h, p, q, launchStartRecord(p), launchStartNotRecordedNoticeText(p))
   })
 })
@@ -4860,7 +4861,7 @@ describe('the latch re-check by row of the case table: one read, then exactly th
       const round = await recheckRound(h, p)
       const label = `${entry.name}${answer === undefined ? '' : `, ${answer.name}`}`
       // One interval after the previous round (or the latch); its read, then exactly its call.
-      expect([label, round.at - previous, round.verbs]).toEqual([label, LATCH_RECHECK_INTERVAL_MS, [row.recheck.readVerb, ...recheckCallMethods(entry)]])
+      expect([label, round.at - previous, round.verbs]).toEqual([label, LATCH_RECHECK_INTERVAL_MS, [row.recheck.readVerb, ...(row.noLaunchStart && entry.reading.kind === RECHECK_READING_STATE && entry.reading.state === AGENT_DIRECTOR_PENDING_STATE ? [row.recheck.readVerb] : []), ...recheckCallMethods(entry)]])
       const params = recheckCallParams(entry, p)
       if (params !== undefined) expect([label, model.calls.at(-1)?.params]).toEqual([label, params])
       if (launch === RECHECK_CALL_REUSE_SPAWN || launch === RECHECK_CALL_PLAIN_SPAWN) {
@@ -5326,7 +5327,7 @@ describe('an answer that gives a re-check no information keeps the latch and sta
     const { h, p } = latchForRecheck(rowOf(), { state: AGENT_DIRECTOR_PENDING_STATE, launchStartedAt: SAMPLE_LAUNCH_START_NONE })
     const readVerb = h.latch.record(p)?.latchCase === LATCH_CASE_CONFLICTING_LABELS ? 'get' : 'status'
     const round = await recheckRound(h, p)
-    expect(round.verbs).toEqual([readVerb])
+    expect(round.verbs).toEqual([readVerb, readVerb])
     expect(h.latch.record(p)).toEqual(launchStartRecord(p))
     expect(h.episodeNotices.map((notice) => notice.text).slice(1)).toEqual([launchStartNotRecordedNoticeText(p)])
   })
@@ -5389,7 +5390,7 @@ describe('the round line names step 1\'s outcome and the call: a spawn latch\'s 
   test('a step-1 read that relatches P with another case: one round line naming the case it had, step=not-decided and no call', async () => {
     const { h, p, record } = latchForRecheck(statusOnlyRow(), { state: AGENT_DIRECTOR_PENDING_STATE, launchStartedAt: SAMPLE_LAUNCH_START_NONE })
     const round = await recheckRound(h, p)
-    expect(round.verbs).toEqual(['status'])
+    expect(round.verbs).toEqual(['status', 'status'])
     expect(h.latch.record(p)).toEqual(launchStartRecord(p))
     const lines = roundLinesOf(h, p)
     expect(lines).toHaveLength(1)
@@ -7088,3 +7089,29 @@ function watchCalls(h: RecoveryHarness, key: string, verbs: readonly RecoveryStu
   }
   return seen
 }
+
+
+describe('ordinary observation latch ownership', () => {
+  test.each(['get', 'status'] as const)('%s cannot clear a replacement launch-start episode', async via => {
+    const h = makeRecheckHarness(), key = h.keys[0]!
+    h.latchSet.setLaunchStartNotRecorded(key, PENDING)
+    const first = h.latch.record(key)
+    const replaceEpisode = (): void => {
+      h.latchSet.set(key, { latchCase: LATCH_CASE_CONFLICTING_LABELS, refusedOperation: REFUSED_OPERATION_NONE,
+        rowState: PENDING, sessionName: personaTmuxSessionName(key) })
+      h.latchSet.setLaunchStartNotRecorded(key, PENDING)
+    }
+    h.script(via === 'get'
+      ? { getFn: () => { replaceEpisode(); return personaRow(h, key, { state: 'working' }) } }
+      : { statusFn: () => { replaceEpisode(); return cannedStatusResult({ state: 'working' }) } })
+    if (via === 'get') await readPersonaOwnRow(key, { site: 'episode ownership', what: via })
+    else await readPersonaOwnRowStatus(key, { site: 'episode ownership', what: via })
+    await h.clock.flush()
+    expect(h.latch.record(key)).not.toBe(first)
+    expect(h.latch.record(key)?.latchCase).toBe(LATCH_CASE_LAUNCH_START_NOT_RECORDED)
+    expect(h.latchRecheck.isArmed(key)).toBe(true)
+    expect(h.episodeNotices).toHaveLength(3)
+    expect(h.episodeNotices.at(-1)?.text).toBe(launchStartNotRecordedNoticeText(key))
+    expect(h.stub.callCount()).toBe(1)
+  })
+})

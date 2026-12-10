@@ -308,6 +308,8 @@
  */
 
 import { AsyncLocalStorage } from 'node:async_hooks'
+import { runOutsideOperationScopes } from './operation-scope.ts'
+import { cancelOwnRowSettles } from './own-row-settle.ts'
 
 import {
   AD_ERROR_CLASS_CONFIG,
@@ -325,6 +327,22 @@ import { AGENT_DIRECTOR_LIVE_STATES, LIVENESS_LIVE } from './liveness-reading.ts
 import { describeThrownValue, describeThrownValueWithoutStack } from './persona-connection-errors.ts'
 import { SYSTEM_PERSONA_CONNECTION_CLOCK, type PersonaConnectionClock } from './persona-connections.ts'
 import type { RestartRetryOutcome } from './restart.ts'
+
+/** Authority follows a retry entry or an independently owned recovery across awaits. */
+const ownRowRetryContext = new AsyncLocalStorage<{ readonly key: string; readonly goes: () => boolean; readonly owner: object }>()
+/** Install lifecycle authority after leaving the initiating attempt/retry. Accepted detached work leaves this scope too. */
+export function runWithOwnRowRecoveryScope<T>(key: string, scope: { readonly owner: object; readonly goes: () => boolean }, fn: () => T): T {
+  return ownRowRetryContext.run({ key, ...scope }, fn)
+}
+/** The retry's cancellation owner, captured before a read's initial await. */
+export function ownRowRetryReadScope(key: string): { readonly owner: object; readonly goes: () => boolean } | undefined {
+  const frame = ownRowRetryContext.getStore()
+  return frame?.key === key ? frame : undefined
+}
+export function ownRowRetryReadGoes(key: string): boolean {
+  const owner = ownRowRetryContext.getStore()
+  try { return owner === undefined || owner.key !== key || owner.goes() } catch { return false }
+}
 
 // ---------------------------------------------------------------------------
 // constants
@@ -1327,10 +1345,10 @@ export function createUnavailableRetryController(deps: UnavailableRetryDeps): Un
   function schedule(entry: RetryEntry, waitMs: number): void {
     const dueAt = clock.now() + waitMs
     const box: TimerBox = { handle: undefined }
-    box.handle = clock.setTimeout(() => {
+    box.handle = runOutsideAttempts(() => clock.setTimeout(() => {
       if (!isCurrent(entry) || entry.timer !== box) return
       fire(entry)
-    }, waitMs)
+    }, waitMs))
     entry.timer = box
     entry.waitMs = waitMs
     entry.dueAt = dueAt
@@ -1340,6 +1358,7 @@ export function createUnavailableRetryController(deps: UnavailableRetryDeps): Un
   function forget(entry: RetryEntry): boolean {
     if (!isCurrent(entry)) return false
     entries.delete(entry.key)
+    cancelOwnRowSettles(entry)
     try {
       clearTimer(entry)
     } catch {
@@ -1376,13 +1395,13 @@ export function createUnavailableRetryController(deps: UnavailableRetryDeps): Un
   function fire(entry: RetryEntry): void {
     clearTimer(entry)
     const prior = runs.get(entry.key)
-    const run = (prior ?? Promise.resolve())
+    const run = runOutsideAttempts(() => (prior ?? Promise.resolve())
       .then(() => runRetry(entry))
       .catch((err) => {
         const wasCurrent = forget(entry)
         log(`[slack] unavailable-retry: persona=${entry.key} retry run failed: ${describeThrownValue(err)}`)
         if (wasCurrent) stopped(entry.key, UNAVAILABLE_RETRY_STOP_RUN_FAILED)
-      })
+      }))
     runs.set(entry.key, run)
     void run.then(() => {
       if (runs.get(entry.key) === run) runs.delete(entry.key)
@@ -1406,7 +1425,7 @@ export function createUnavailableRetryController(deps: UnavailableRetryDeps): Un
     let outcome: UnavailableRetryOutcome | undefined
     let failure: string | undefined
     try {
-      outcome = await deps.action(entry.key, { retry, causes: [...entry.causes], mode })
+      outcome = await ownRowRetryContext.run({ key: entry.key, goes: () => isCurrent(entry), owner: entry }, () => deps.action(entry.key, { retry, causes: [...entry.causes], mode }))
     } catch (err) {
       failure = `the retry failed: ${describeThrownValue(err)}`
     }
@@ -1532,7 +1551,7 @@ export function createUnavailableRetryController(deps: UnavailableRetryDeps): Un
   /** Run a stop's hand-off once; a throw or rejection is logged. Never rejects. */
   async function runHandOff(key: string, handOff: () => Promise<unknown>): Promise<void> {
     try {
-      await handOff()
+      await runOutsideAttempts(handOff)
     } catch (err) {
       log(`[slack] unavailable-retry: persona=${key} hand-off after the stop failed: ${describeThrownValue(err)}`)
     }
@@ -1545,6 +1564,7 @@ export function createUnavailableRetryController(deps: UnavailableRetryDeps): Un
   function stopEntry(entry: RetryEntry, reason: string, row?: string): void {
     clearTimer(entry)
     entries.delete(entry.key)
+    cancelOwnRowSettles(entry)
     log(unavailableRetryStoppedLine(entry.key, entry.mode === UNAVAILABLE_RETRY_MODE_PENDING_ONLY, row, reason))
     stopped(entry.key, reason)
   }
@@ -1574,6 +1594,7 @@ export function createUnavailableRetryController(deps: UnavailableRetryDeps): Un
    * timer to fire into a no-op, since the run now replaces it.
    */
   function runNowFor(key: string, cause: UnavailableRetryCause, why: string): UnavailableRetryRunNowResult {
+    if (!ownRowRetryReadGoes(key)) return UNAVAILABLE_RETRY_RUN_NOW_CLOSED
     if (closedReason !== undefined) {
       log(unavailableRetryRunNowLine(key, why, { result: UNAVAILABLE_RETRY_RUN_NOW_CLOSED, closedReason }))
       return UNAVAILABLE_RETRY_RUN_NOW_CLOSED
@@ -1612,6 +1633,8 @@ export function createUnavailableRetryController(deps: UnavailableRetryDeps): Un
    * throws.
    */
   function armIn(key: string, cause: UnavailableRetryCause, mode: UnavailableRetryMode): boolean {
+    // A late continuation of a stopped run cannot create or modify its replacement.
+    if (!ownRowRetryReadGoes(key)) return false
     if (closedReason !== undefined) {
       log(unavailableRetryNotArmedClosedLine(key, describeCause(cause), closedReason))
       return false
@@ -1947,7 +1970,7 @@ async function retryActionRun(
       return { kind: 'again', reason, row: UNAVAILABLE_RETRY_ROW_PENDING }
     }
     const row = await runInAttempt(key, 'recovery', () => deps.readRow(key))
-    if (row.skipped) return stopWith(UNAVAILABLE_RETRY_STOP_NOT_UP)
+    if (!ownRowRetryReadGoes(key) || row.skipped) return stopWith(UNAVAILABLE_RETRY_STOP_NOT_UP)
     // a row read that latched the persona
     // stops the timer with the latch's reason; nothing is handed to the
     // restart path. A configured persona's own `pending` row with no launch
@@ -1965,11 +1988,13 @@ async function retryActionRun(
     if (row.state === UNAVAILABLE_RETRY_ROW_PENDING && deps.stepPendingRow !== undefined) {
       const stepPendingRow = deps.stepPendingRow
       const step = await runInAttempt(key, 'recovery', () => stepPendingRow(key))
+      if (!ownRowRetryReadGoes(key)) return stopWith(UNAVAILABLE_RETRY_STOP_NOT_UP)
       return pendingStepAnswer(key, step, deps.isLatched, restart)
     }
     return pendingOnlyAnswer(row.state, restart)
   }
   const outcome = await deps.retry(key, cwd, deps.isInFlight, deps.retryBlockCause)
+  if (!ownRowRetryReadGoes(key)) return stopWith(UNAVAILABLE_RETRY_STOP_NOT_UP)
   // `already-connected` is answered only for a `live`
   // reading (never `pending`) whose session is connected.
   if (outcome === 'already-connected') endCondition(key, LIVENESS_LIVE, deps.endTmuxUnresponsive)
@@ -2439,7 +2464,7 @@ export function runOutsideAttempts<T>(fn: () => T): T {
   // dialog approver, a live-row sequence) is no retry of the timer. And
   // outside every latch re-check: such work is no part of the re-check, so
   // it gets no re-check scope and no re-check permit.
-  return attemptContext.exit(() => timerRetryContext.exit(() => latchRecheckContext.exit(fn)))
+  return runOutsideOperationScopes(() => ownRowRetryContext.exit(() => attemptContext.exit(() => timerRetryContext.exit(() => latchRecheckContext.exit(fn)))))
 }
 
 /**
@@ -2771,7 +2796,7 @@ export function reportAttemptCause(
     const frame = innermostFrame(key)
     // inside a latch re-check of a latched persona an answer
     // gives no information, so no cause arms its timer, in any context.
-    const noInformation = isInsideLatchRecheck(key)
+    const noInformation = isInsideLatchRecheck(key) || !ownRowRetryReadGoes(key)
     if (frame === undefined && (noInformation || cause === undefined || !UNAVAILABLE_RETRY_ANY_CONTEXT_CAUSES.has(cause.kind))) return false
     let armed = false
     if (cause !== undefined && sink !== undefined && !noInformation) {

@@ -1,3 +1,6 @@
+import { ownRowRetryReadGoes, ownRowRetryReadScope, runWithOwnRowRecoveryScope } from './unavailable-retry.ts'
+import { qualifyOwnRowRead, launchStartQualified, OwnRowSettleCancelled, cancelOwnRowSettles, cancelAllOwnRowSettles, beginOwnRowRead, openOwnRowReads, closeOwnRowReads, onOwnRowReadCancelled, type OwnRowReadOwnership } from './own-row-settle.ts'
+import { captureOwnRowObservation, setOwnRowObservationLatch, type OwnRowObservation } from './own-row-observation.ts'
 import { launchWithBusySendTiming } from './busy-send-timing.ts'
 import { submissionUnconfirmedFactsOf, type SubmissionUnconfirmedFacts } from './ad-error-class.ts'
 import type { AdInputHoldReading, AdInputHoldStore } from './ad-input-holds.ts'
@@ -664,6 +667,7 @@ import {
   RECHECK_READING_NO_ROW,
   RECHECK_READING_NO_ROW_VALUE,
   RECHECK_READING_STATE,
+  RECHECK_STEP_CLEAR_REPORTED_IN,
   RECHECK_STEP_NO_INFORMATION,
   RECHECK_STEP_TABLE,
   RECHECK_VERDICT_CLEARED,
@@ -1478,9 +1482,22 @@ export type SessionConflictLatch = Pick<ConflictLatch, 'isLatched' | 'record' | 
  * query counts the key.
  */
 let conflictLatch: SessionConflictLatch | undefined
+let observationClear: { readonly latch: object; readonly stop: () => void; readonly observe: (key: string, row: RowReadRow, at: OwnRowReadSite) => void } | undefined
+function clearLaunchStartHoldOnObservation(key: string, row: RowReadRow, at: OwnRowReadSite): void {
+  const observer = observationClear
+  if (observer && observer.latch === conflictLatch && row.instance_id === personaInstanceId(key) && ownRowActGoes(key, at) && !isInsideLatchRecheck(key)) {
+    observer.observe(key, row, at)
+  }
+}
 
 export function setConflictLatch(latch: SessionConflictLatch | undefined): void {
+  if (observationClear && observationClear.latch !== latch) observationClear.stop()
+  if (latch === undefined) { observationClear = undefined; cancelAllOwnRowSettles() }
+  // Installing (or explicitly uninstalling) the service starts a new
+  // composition. Shutdown stays closed until this lifecycle boundary.
+  openOwnRowReads()
   conflictLatch = latch
+  setOwnRowObservationLatch(latch)
   syncSequenceLatchObserver()
 }
 
@@ -2777,6 +2794,8 @@ export type OwnRowRead =
 
 /** Who reads, for `readPersonaOwnRow`'s log lines: `[slack] <site>: <what> for <ref>: …`. */
 export interface OwnRowReadSite {
+  readonly observation?: OwnRowObservation
+  readonly readOwnership?: OwnRowReadOwnership
   /** Explicit ordinary teardown/old-life read; only this row may supply hold evidence. */
   readonly oldLifeInstanceId?: string
   readonly site: string
@@ -2810,7 +2829,8 @@ export interface OwnRowReadSite {
  * Never throws.
  */
 function ownRowActGoes(key: string, at: OwnRowReadSite): boolean {
-  if (!personaEligibleNow(key)) return false
+  if (at.readOwnership && !at.readOwnership.current()) return false
+  if (!personaEligibleNow(key) || !ownRowRetryReadGoes(key)) return false
   if (at.actGoes === undefined) return true
   let goes: boolean
   try {
@@ -2826,7 +2846,8 @@ function ownRowActGoes(key: string, at: OwnRowReadSite): boolean {
 
 /**
  * The one read of persona `key`'s own row (`cscb_<key>`) at the contract sites
- * one `get` through `withOutageDetection`, then the
+ * one `get` through `withOutageDetection`, plus exactly one qualified fresh
+ * read after AD's effective settle wait for a pending/no-start response, then the
  * row-read rule (`decideOwnRowRead`, `src/row-read-rules.ts`) through the
  * act step the start sweep's `list` rows share (`actOnOwnRowRead`). Answers:
  *
@@ -2969,11 +2990,12 @@ export async function handleDeliveryReadError(key: string, error: unknown, verb:
 }
 
 /** Apply own-row rules and record upgrade provenance from a fresh delivery-client reading. */
-export function applyDeliveryOwnRowRead(key: string, row: GetResult): boolean {
-  // The engine already applied custody with its pre-request snapshot. This
-  // callback has no request provenance and must not reapply the observation.
+export function applyDeliveryOwnRowRead(key: string, row: GetResult, observation = captureOwnRowObservation(key)): boolean {
+  const at: OwnRowReadSite = { site: 'delivery engine', what: 'get', observation }
+  if (!ownRowActGoes(key, at)) return false
+  // The engine owns custody with its pre-request snapshot. This callback
+  // runs before custody awaits and must not apply that observation itself.
   busySendNoticeCoverage.set(key, isCoveredRow(row))
-  const at = { site: 'delivery engine', what: 'get' }
   endKillFailureEpisodeOnRead(key, { state: row.state })
   endStuckLaunchEpisodeOnRead(key, row.state)
   settleResumeOnRead(key, { state: row.state }, at)
@@ -3009,18 +3031,47 @@ export function recoverDeliveryGone(key: string, row: GetResult): boolean {
   return startAnswer === LIVE_ROW_START_STARTED || startAnswer === LIVE_ROW_START_ALREADY_RUNNING
 }
 
+/** Capture an existing latch episode before an asynchronous own-row read. */
+export function ownRowObservationAt(key: string, at: OwnRowReadSite): OwnRowReadSite {
+  const retry = ownRowRetryReadScope(key)
+  const ownership = beginOwnRowRead(key, retry === undefined ? [] : [retry.owner])
+  const current = () => {
+    try { return ownership.current() && (retry === undefined || retry.goes()) }
+    catch { return false }
+  }
+  return { ...at, observation: captureOwnRowObservation(key), readOwnership: {
+    owners: ownership.owners, current,
+    check: () => { if (!current()) throw new OwnRowSettleCancelled() },
+  } }
+}
+
+/** Preserve the caller's client, outage path and call-budget hook across qualification. */
+export async function qualifyPersonaOwnRowRead<T extends PendingRowFields>(key: string, initial: T, read: () => Promise<T>, at: OwnRowReadSite): Promise<T> {
+  at.readOwnership?.check()
+  if (!configuredReadingOf(key).configured) return initial
+  return qualifyOwnRowRead(initial, read, { owner: key, goes: () => ownRowActGoes(key, at), ownership: at.readOwnership })
+}
+
 export async function readPersonaOwnRow(key: string, at: OwnRowReadSite): Promise<OwnRowRead> {
+  at = ownRowObservationAt(key, at)
+  if (!at.readOwnership!.current()) return { kind: OWN_ROW_READ_SKIPPED }
   const oldLife = at.oldLifeInstanceId === personaInstanceId(key)
   if (!oldLife && !personaEligibleNow(key)) return { kind: OWN_ROW_READ_SKIPPED }
   const launchWindow = launchCallWindowOf(key)
   const inputHoldBeforeRead = personaEligibleNow(key) ? submissionInputServices?.holds.get(key) : undefined
   let row: GetResult
   try {
-    row = await withOutageDetection(key, undefined, 'get', (client) =>
-      client.get({ instance_id: personaInstanceId(key) }),
-      oldLife ? { oldLifeInstanceId: at.oldLifeInstanceId } : undefined,
-    )
+    let readClient: Client | undefined
+    const read = () => withOutageDetection(key, undefined, 'get', (client) => {
+      readClient = client
+      return client.get({ instance_id: personaInstanceId(key) })
+    }, { ...(oldLife ? { oldLifeInstanceId: at.oldLifeInstanceId } : {}), ...(readClient ? { client: readClient } : {}),
+      isShuttingDown: () => !at.readOwnership!.current() || !ownRowRetryReadGoes(key) || (at.actGoes !== undefined && at.actGoes() !== true) })
+    row = await read()
+    at.readOwnership!.check()
+    if (row?.instance_id === personaInstanceId(key) && personaEligibleNow(key)) row = await qualifyPersonaOwnRowRead(key, row, read, at)
   } catch (err) {
+    if (err instanceof OwnRowSettleCancelled || !at.readOwnership!.current()) return { kind: OWN_ROW_READ_SKIPPED }
     if (oldLife && !personaEligibleNow(key)) {
       if (isAdErrorInstance(err, ErrSpawnNotFound)) noteOldLifeRowRead(personaInstanceId(key), { kind: OLD_LIFE_ROW_READ_NO_ROW }, oldLifeReadName(at))
       return isAdErrorInstance(err, ErrSpawnNotFound) ? { kind: OWN_ROW_READ_ABSENT } : { kind: OWN_ROW_READ_REFUSED, error: err }
@@ -3050,6 +3101,7 @@ export async function readPersonaOwnRow(key: string, at: OwnRowReadSite): Promis
     if (latchOnUnusableNameRead(key, err, at)) return { kind: OWN_ROW_READ_LATCHED }
     return { kind: OWN_ROW_READ_REFUSED, error: err }
   }
+  if (!at.readOwnership!.current()) return { kind: OWN_ROW_READ_SKIPPED }
   if (oldLife && !personaEligibleNow(key)) {
     noteOldLifeRowRead(personaInstanceId(key), { kind: OLD_LIFE_ROW_READ_STATE, state: row.state, cwd: row.cwd }, oldLifeReadName(at))
     return { kind: OWN_ROW_READ_ROW, row, latched: false }
@@ -3094,6 +3146,7 @@ export async function readPersonaOwnRow(key: string, at: OwnRowReadSite): Promis
  * installed or a `set` that threw), else undefined. Never throws.
  */
 function actOnOwnRowRead(key: string, row: RowReadRow, at: OwnRowReadSite, clearRetiredEntry: boolean): RowReadLatchDecision | undefined {
+  if (!ownRowActGoes(key, at)) return undefined
   try {
     return applyOwnRowRules(key, row, at, clearRetiredEntry)
   } catch (err) {
@@ -3151,6 +3204,7 @@ function applyOwnRowRules(key: string, row: RowReadRow, at: OwnRowReadSite, clea
     key,
     row,
     configured: configured.configured,
+    launchStartQualified: launchStartQualified(row) || qualifiedSweepRows.has(row),
     retiredMarked: clear ? retiredMarkOf(key) : false,
   })
   // the clear applies beside any latch this read decides, and changes nothing the read answers.
@@ -3165,6 +3219,7 @@ function applyOwnRowRules(key: string, row: RowReadRow, at: OwnRowReadSite, clea
     )
     return decision.latch
   }
+  clearLaunchStartHoldOnObservation(key, row, at)
   if (!hasNote) return undefined
   if (!isLatchingLivenessNote(note)) {
     const noteText = String(note)
@@ -3289,6 +3344,7 @@ export type OwnRowStatusAnswer =
 
 
 export function applyOwnRowStatusStep(key: string, answer: OwnRowStatusAnswer, at: OwnRowReadSite, inputHoldBeforeRead?: AdInputHoldReading): boolean {
+  if (!ownRowActGoes(key, at)) return false
   try {
     if (!('thrown' in answer)) {
       // Status has no row/session identity. With request provenance it can
@@ -3321,6 +3377,7 @@ export function applyOwnRowStatusStep(key: string, answer: OwnRowStatusAnswer, a
       key,
       row,
       configured: configuredReadingOf(key).configured,
+      launchStartQualified: launchStartQualified(answer.result),
       retiredMarked: retiredMarkOf(key),
     })
     // the clear applies beside any latch this read decides, and changes nothing the step answers.
@@ -3332,7 +3389,7 @@ export function applyOwnRowStatusStep(key: string, answer: OwnRowStatusAnswer, a
       decision.latch !== undefined,
       at,
     )
-    if (decision.latch === undefined) return false
+    if (decision.latch === undefined) { clearLaunchStartHoldOnObservation(key, row, at); return false }
     const outcome = latchFromRowRead(key, decision.latch)
     console.error(
       `${ownRowReadHead(key, at)}: its row read latches the persona (case=${decision.latch.latchCase}, state=${describeLatchRowState(decision.latch.rowState)}) — ${outcome}; nothing more is called for it`,
@@ -3366,22 +3423,27 @@ export type OwnRowStatusRead =
 
 
 export async function readPersonaOwnRowStatus(key: string, at: OwnRowReadSite): Promise<OwnRowStatusRead> {
+  at = ownRowObservationAt(key, at)
+  if (!at.readOwnership!.current()) return { kind: OWN_ROW_STATUS_SKIPPED }
   if (!personaEligibleNow(key)) return { kind: OWN_ROW_STATUS_SKIPPED }
   // The result whole, so the step reads its launch start.
   const inputHoldBeforeRead = submissionInputServices?.holds.get(key)
   let result: StatusResult
   try {
-    result = await withOutageDetection(key, undefined, 'status', (client) =>
-      client.status({ instance_id: personaInstanceId(key) }),
-    )
+    let readClient: Client | undefined
+    const read = () => withOutageDetection(key, undefined, 'status', (client) => {
+      readClient = client
+      return client.status({ instance_id: personaInstanceId(key) })
+    }, { ...(readClient ? { client: readClient } : {}), isShuttingDown: () => !at.readOwnership!.current() || !ownRowRetryReadGoes(key) })
+    result = await qualifyPersonaOwnRowRead(key, await read(), read, at)
   } catch (err) {
-    if (err instanceof PersonaEligibilityChanged || !personaEligibleNow(key)) return { kind: OWN_ROW_STATUS_SKIPPED }
+    if (err instanceof OwnRowSettleCancelled || !at.readOwnership!.current() || err instanceof PersonaEligibilityChanged || !personaEligibleNow(key)) return { kind: OWN_ROW_STATUS_SKIPPED }
     if (applyOwnRowStatusStep(key, { thrown: err }, at)) return { kind: OWN_ROW_STATUS_LATCHED, rowState: LATCH_ROW_STATE_UNREADABLE }
     return isAdErrorInstance(err, ErrSpawnNotFound)
       ? { kind: OWN_ROW_STATUS_ABSENT }
       : { kind: OWN_ROW_STATUS_REFUSED, error: err }
   }
-  if (!personaEligibleNow(key)) return { kind: OWN_ROW_STATUS_SKIPPED }
+  if (!ownRowActGoes(key, at)) return { kind: OWN_ROW_STATUS_SKIPPED }
   if (applyOwnRowStatusStep(key, { result }, at, inputHoldBeforeRead)) {
     return { kind: OWN_ROW_STATUS_LATCHED, rowState: latchRowStateRead(result.state) }
   }
@@ -3418,7 +3480,8 @@ export type OwnPaneReadOutcome = Exclude<PaneReadOutcome, PaneReadConflict | Pan
 
 
 export async function readPersonaOwnPane(key: string, request: PersonaPaneReadRequest): Promise<OwnPaneReadOutcome> {
-  if (!personaEligibleNow(key)) return { kind: 'skipped' }
+  const current = () => ownRowRetryReadGoes(key) && personaEligibleNow(key)
+  if (!current()) return { kind: 'skipped' }
   if (personaLatchedNow(key)) return PANE_READ_NOT_READ_LATCHED
   let failure: PaneReadFailure | { kind: 'skipped' }
   try {
@@ -3428,12 +3491,12 @@ export async function readPersonaOwnPane(key: string, request: PersonaPaneReadRe
         { instance_id, n_lines: request.nLines },
       ),
     )
-    return personaEligibleNow(key) ? { kind: PANE_READ_PANE } : { kind: 'skipped' }
+    return current() ? { kind: PANE_READ_PANE } : { kind: 'skipped' }
   } catch (err) {
-    if (err instanceof PersonaEligibilityChanged || !personaEligibleNow(key)) return { kind: 'skipped' }
+    if (err instanceof PersonaEligibilityChanged || !current()) return { kind: 'skipped' }
     failure = isInvalidFlagsError(err) ? await paneReadInvalidFlagsFailure(key, request, err) : paneReadFailureOf(err)
   }
-  if (!personaEligibleNow(key)) return { kind: 'skipped' }
+  if (!current()) return { kind: 'skipped' }
   if (failure.kind === PANE_READ_CONFLICT) {
     logPaneReadLatch(key, request, failure, latchOnConflict(key, failure.error, REFUSED_OPERATION_NEXT_CHECK_OR_RECOVERY, request.lastRead))
     return { kind: PANE_READ_LATCHED, cause: failure }
@@ -3471,7 +3534,7 @@ async function paneReadInvalidFlagsFailure(
   err: InvalidFlagsError,
 ): Promise<PaneReadUnclassified | { kind: 'skipped' }> {
   const step = await classifyWithInvalidFlagsRecheck(err)
-  if (!personaEligibleNow(key)) return { kind: 'skipped' }
+  if (!ownRowRetryReadGoes(key) || !personaEligibleNow(key)) return { kind: 'skipped' }
   const stopping = step.recheck.kind === RECHECK_OUTCOME_STOP
   if (!stopping) reportUnclassifiedAtSite(key, err, 'read-pane', step.classification)
   console.error(
@@ -3914,7 +3977,8 @@ export async function reconnectMcpWithCause(
   ref: string = keyRef(key),
   options: { isStartup?: boolean } = {},
 ): Promise<ReconnectResult> {
-  if (!personaEligibleNow(key)) return { outcome: 'transient' }
+  const current = () => ownRowRetryReadGoes(key) && personaEligibleNow(key)
+  if (!current()) return { outcome: 'transient' }
   if (stopExpiredCoveredReconnect(key)) return { outcome: 'transient', retryDisabled: true }
   prepareSubmissionInput(key)
   const life = deliveryLifecycle
@@ -3924,7 +3988,7 @@ export async function reconnectMcpWithCause(
   const clearInput = () => { if (life) life.clearReconnectInput(key); else standaloneReconnectInputs.delete(key) }
   if (life?.deferred(key)) life.defer(key)
   const defer = (): ReconnectResult => {
-    if (!personaEligibleNow(key)) return { outcome: 'transient' }
+    if (!current()) return { outcome: 'transient' }
     const held = heldInputAnswer(key)
     if (held) return held
     if (!isLiveRowSequenceRunning(key)) life?.defer(key)
@@ -3945,10 +4009,11 @@ export async function reconnectMcpWithCause(
   // Recovery owns old in-flight text before even a launch's reconnect,
   // including while MCP is disconnected.
   if (life && !await life.recoverBeforeReconnect(key)) return defer()
-  if (!personaEligibleNow(key)) return { outcome: 'transient' }
+  if (!current()) return { outcome: 'transient' }
   if (personaLatchedNow(key)) { life?.defer(key); return { outcome: 'transient', latched: true } }
   if (isOwnRowOldLifeHeld(key) || heldGateReadingOf(key) !== undefined || waitsOnKillFailedHold(key) || hasOpenKillFailureAlert(key)) return defer()
   const read = await readPersonaOwnRow(key, { site: 'reconnect', what: 'fresh get' })
+  if (!current()) return { outcome: 'transient' }
   if (read.kind === OWN_ROW_READ_SKIPPED) return { outcome: 'transient' }
   if (read.kind === OWN_ROW_READ_ABSENT) { clearInput(); life?.clearDeferred(key); return { outcome: 'dead-session', deadCause: DEAD_SESSION_CAUSE_ROW_ABSENT } }
   if (read.kind !== OWN_ROW_READ_ROW || read.latched) return defer()
@@ -3986,7 +4051,7 @@ export async function reconnectMcpWithCause(
     return defer()
   }
   if (life && !await life.recoverBeforeReconnect(key)) return defer()
-  if (!personaEligibleNow(key)) return { outcome: 'transient' }
+  if (!current()) return { outcome: 'transient' }
   if (hasOpenKillFailureAlert(key)) return defer()
   if (AGENT_DIRECTOR_DEAD_STATES.has(row.state) && !routeRequest && !pendingRun) { clearInput(); life?.clearDeferred(key); return { outcome: 'dead-session', deadCause: DEAD_SESSION_CAUSE_ROW_NOT_INTERACTIVE } }
   if (isCoveredRow(row)) {
@@ -3995,7 +4060,7 @@ export async function reconnectMcpWithCause(
     const reconnectRun = life?.beginCoveredReconnect(key, row.session_id)
     let release = life?.acquire(key, 'reconnect'), coveredState = row.state
     if (life && !release) return defer()
-    const ready = () => personaEligibleNow(key) && (!reconnectRun || life?.coveredReconnectRun(key) === reconnectRun) && (!routeRequest || life?.coveredReconnect(key) === routeRequest) && !personaLatchedNow(key) && !isOwnRowOldLifeHeld(key) && heldGateReadingOf(key) === undefined && !waitsOnKillFailedHold(key) && !hasOpenKillFailureAlert(key) && (!life || (life.active(key) && (life.owner(key) === 'reconnect' || (life.owner(key) === 'free' && AGENT_DIRECTOR_DEAD_STATES.has(coveredState)))))
+    const ready = () => current() && (!reconnectRun || life?.coveredReconnectRun(key) === reconnectRun) && (!routeRequest || life?.coveredReconnect(key) === routeRequest) && !personaLatchedNow(key) && !isOwnRowOldLifeHeld(key) && heldGateReadingOf(key) === undefined && !waitsOnKillFailedHold(key) && !hasOpenKillFailureAlert(key) && (!life || (life.active(key) && (life.owner(key) === 'reconnect' || (life.owner(key) === 'free' && AGENT_DIRECTOR_DEAD_STATES.has(coveredState)))))
     const finish = () => {
       if (routeRequest) life?.finishCoveredReconnect(key, routeRequest)
       if (reconnectRun) life?.finishCoveredReconnectRun(key, reconnectRun)
@@ -4012,6 +4077,7 @@ export async function reconnectMcpWithCause(
         return { outcome: 'transient', retryDisabled: true }
       }
       const handoff = await reuseCoveredWithoutTranscript(key, error, coveredState, ready, options.isStartup === true)
+      if (!current()) return { outcome: 'transient' }
       if (handoff) {
         const { reused, attempted } = handoff
         if (!isReuseSpawnCollided(reused) && LIVE_ROW_LAUNCH_SUCCESS_ACTIONS.has(reused.action)) {
@@ -4035,7 +4101,7 @@ export async function reconnectMcpWithCause(
     let pauseRefusalObserved = false
     try {
       if (isNoTranscriptResumeError(reconnectRun?.resumeRefused)) return await reuse(reconnectRun.resumeRefused)
-      const answer = await reconnectCovered({ key, row, client, continuation: reconnectRun, now: _now,
+      const answer = await reconnectCovered({ key, row, client, continuation: reconnectRun, now: _now, current,
         onPauseRefused: cause => {
           if (!reconnectRun || !coveredReconnectRefusals || !ready()) return
           reconnectRun.retryDelayMs = coveredReconnectRefusals.noteRefused(key, reconnectRun, cause)
@@ -4050,6 +4116,7 @@ export async function reconnectMcpWithCause(
         ready,
         readRow: async () => {
           const fresh = await readPersonaOwnRow(key, { site: 'reconnect', what: 'covered reconnect' })
+          if (!current()) return undefined
           if (fresh.kind !== OWN_ROW_READ_ROW || fresh.latched) return undefined
           coveredState = fresh.row.state
           return fresh.row
@@ -4065,7 +4132,7 @@ export async function reconnectMcpWithCause(
         log: reason => console.error(`[slack] reconnect persona=${key}: ${reason}`),
         notify: () => { notifyPersonaNotConnected(key, { reason: 'auto-restart-disabled', cause: 'covered reconnect unavailable', covered: true }) },
       })
-      if (!personaEligibleNow(key)) return { outcome: 'transient' }
+      if (!current()) return { outcome: 'transient' }
       if (answer === 'ok') {
         finish()
         return { outcome: 'ok' }
@@ -4077,7 +4144,8 @@ export async function reconnectMcpWithCause(
       }
       return defer()
     } catch (error) {
-      if (error instanceof PersonaEligibilityChanged || !personaEligibleNow(key)) {
+      if (!ownRowRetryReadGoes(key)) return { outcome: 'transient' }
+      if (error instanceof PersonaEligibilityChanged || !current()) {
         finish()
         return { outcome: 'transient', retryDisabled: true }
       }
@@ -4087,6 +4155,7 @@ export async function reconnectMcpWithCause(
       }
       if (deliveryLaunchFailureNameOf(error) !== undefined) {
         await failCoveredResumeLaunch(key, error, coveredState, ready, options.isStartup === true)
+        if (!current()) return { outcome: 'transient' }
         finish()
         return { outcome: 'transient', retryDisabled: true }
       }
@@ -4115,6 +4184,7 @@ export async function reconnectMcpWithCause(
   const clearRecord = (): boolean => !holds || (holdRevision !== undefined && holds.clear(key, holdRevision).ok)
   try {
     const textRow = await readPersonaOwnRow(key, { site: 'reconnect', what: 'before text' })
+    if (!current()) return { outcome: 'transient' }
     if (textRow.kind === OWN_ROW_READ_SKIPPED) return { outcome: 'transient' }
     if (textRow.kind !== OWN_ROW_READ_ROW || textRow.latched || textRow.row.labels?.tag_prompt !== '1' || textRow.row.relay_mode !== 'on' ||
         isCoveredRow(textRow.row) ||
@@ -4138,14 +4208,16 @@ export async function reconnectMcpWithCause(
       textCall = true
       await withOutageDetection(key, undefined, 'send-keys', client => client.sendKeys({ instance_id: personaInstanceId(key), text: `/mcp reconnect ${MCP_SERVER_NAME}`, no_enter: true }))
       textCall = false
-      if (!personaEligibleNow(key)) return { outcome: 'transient' }
+      if (!current()) return { outcome: 'transient' }
       if (!saveStep('text-ready')) return holdSubmissionInput(key, unknownInputFacts())
       if (life) await life.pause(ENTER_DELAY_MS)
       else await new Promise(resolve => setTimeout(resolve, ENTER_DELAY_MS))
     }
+    if (!current()) return { outcome: 'transient' }
     if (life && (!life.active(key) || !life.ownsLease(key, release))) return { outcome: 'transient' }
     if (personaLatchedNow(key) || isOwnRowOldLifeHeld(key) || hasOpenKillFailureAlert(key)) return defer()
     const enterRow = await readPersonaOwnRow(key, { site: 'reconnect', what: 'before Enter' })
+    if (!current()) return { outcome: 'transient' }
     if (enterRow.kind === OWN_ROW_READ_SKIPPED) return { outcome: 'transient' }
     // the final read is awaited; a teardown, shutdown or
     // concurrent latch/hold during it must still prevent the control key.
@@ -4163,10 +4235,10 @@ export async function reconnectMcpWithCause(
     admission = observeNotUpSessionAdmission(key)
     await withOutageDetection(key, undefined, 'send-keys', client => client.sendKeys({ instance_id: personaInstanceId(key), key: 'Enter' }))
     const confirmBy = _now() + TYPED_RECONNECT_CONFIRM_MS
-    if (!personaEligibleNow(key)) return { outcome: 'transient' }
+    if (!current()) return { outcome: 'transient' }
     if (!clearRecord()) return holdSubmissionInput(key, unknownInputFacts())
     if (getInput() === input) clearInput()
-    const ready = () => personaEligibleNow(key) && deliveryLifecycle === life &&
+    const ready = () => current() && deliveryLifecycle === life &&
       (!life || (life.active(key) && !life.inputHeld(key) && life.ownsLease(key, release)))
     const confirmed = await confirmTypedReconnect(key, priorConnection, confirmBy, ready,
       () => personaUpNow(key) && admission?.refused !== true,
@@ -4179,7 +4251,7 @@ export async function reconnectMcpWithCause(
     life?.clearDeferred(key)
     return { outcome: 'ok' }
   } catch (err) {
-    if (err instanceof PersonaEligibilityChanged || !personaEligibleNow(key)) return { outcome: 'transient' }
+    if (err instanceof PersonaEligibilityChanged || !current()) return { outcome: 'transient' }
     const facts = submissionUnconfirmedFactsOf(err, textCall ? 'text' : 'enter')
     if (facts) {
       if (facts.kind !== 'not_started') {
@@ -4190,7 +4262,7 @@ export async function reconnectMcpWithCause(
         holdSubmissionInput(key, facts)
       }
       const fresh = await readPersonaOwnRow(key, { site: 'reconnect', what: 'submission outcome' })
-      if (fresh.kind === OWN_ROW_READ_SKIPPED || !personaEligibleNow(key)) return { outcome: 'transient' }
+      if (fresh.kind === OWN_ROW_READ_SKIPPED || !current()) return { outcome: 'transient' }
       const submissionOutcomeLine = redactSlackLogText(buildAdInputOutcomeLine({ personaRef: ref, site: 'reconnect', facts, state: fresh.kind === OWN_ROW_READ_ROW ? fresh.row.state : undefined }))
       if (submissionInputServices) submissionInputServices.log(submissionOutcomeLine); else console.error(submissionOutcomeLine)
       if (facts.kind !== 'not_started') return { outcome: 'input-unconfirmed', facts }
@@ -4201,7 +4273,7 @@ export async function reconnectMcpWithCause(
     if (textCall && deliveryTextWasRefused(err) && !clearRecord()) return holdSubmissionInput(key, unknownInputFacts())
     if (textCall && deliveryTextWasRefused(err) && getInput() === input) clearInput()
     const deliveryKeyFailureOutcome = await reconnectAnswerTo(key, lastRead, ref, err)
-    if (!personaEligibleNow(key)) return { outcome: 'transient' }
+    if (!current()) return { outcome: 'transient' }
     if (deliveryKeyFailureOutcome.outcome === 'dead-session') { if (getInput() === input) clearInput(); life?.clearDeferred(key) }
     else life?.defer(key)
     return deliveryKeyFailureOutcome
@@ -4235,7 +4307,7 @@ async function confirmTypedReconnect(
  * for the table). Logs its one line. Never throws.
  */
 async function reconnectAnswerTo(key: string, lastRead: LatchRowState, ref: string, err: unknown): Promise<ReconnectResult> {
-  if (err instanceof PersonaEligibilityChanged || !personaEligibleNow(key)) return { outcome: 'transient' }
+  if (err instanceof PersonaEligibilityChanged || !ownRowRetryReadGoes(key) || !personaEligibleNow(key)) return { outcome: 'transient' }
   if (submissionUnconfirmedFactsOf(err, 'text')) return { outcome: 'input-unconfirmed', facts: submissionUnconfirmedFactsOf(err, 'text')! }
   if (isInvalidFlagsError(err)) return reconnectInvalidFlagsAnswer(key, ref, err)
   const { errorClass } = classifyAdError(err)
@@ -4281,6 +4353,7 @@ async function reconnectAnswerTo(key: string, lastRead: LatchRowState, ref: stri
     // Use the bounded shared sweep (including AD's pending grace), then let
     // AD's fresh row alone route the caller into its existing resume path.
     const sweep = await reconcileMissingSweep(key, 'reconnect dialog hold', ref, { nextStepGetKey: key })
+    if (!ownRowRetryReadGoes(key)) return { outcome: 'transient' }
     if (sweep === FIND_MISSING_LATCHED) return { outcome: 'transient', latched: true }
     if (sweep === FIND_MISSING_REFUSED) return { outcome: 'transient' }
     const read = await readPersonaOwnRow(key, { site: 'reconnect', what: 'get after dialog-held sweep', ref })
@@ -4309,7 +4382,7 @@ async function reconnectAnswerTo(key: string, lastRead: LatchRowState, ref: stri
  */
 async function reconnectInvalidFlagsAnswer(key: string, ref: string, err: InvalidFlagsError): Promise<ReconnectResult> {
   const step = await classifyWithInvalidFlagsRecheck(err)
-  if (!personaEligibleNow(key)) return { outcome: 'transient' }
+  if (!ownRowRetryReadGoes(key) || !personaEligibleNow(key)) return { outcome: 'transient' }
   const stopping = step.recheck.kind === RECHECK_OUTCOME_STOP
   if (!stopping) reportUnclassifiedAtSite(key, err, 'send-keys', step.classification)
   console.error(reconnectInvalidFlagsLine(ref, describeAdErrorClassification(step.classification), step.recheck.kind))
@@ -4550,6 +4623,7 @@ const cancelledLaunchWaits = new Set<string>()
  * persona is in flight or its wait was already cancelled.
  */
 export function cancelWorkingRowWait(key: string): boolean {
+  cancelOwnRowSettles(key)
   const wait = workingRowWaits.get(key)
   if (wait !== undefined) {
     if (wait.cancelled) return false
@@ -4815,6 +4889,8 @@ type FindMissingRunKind = typeof FIND_MISSING_RUN_ORDINARY | typeof FIND_MISSING
 
 /** What a findMissing run is asked for (`reconcileMissingSweep`, `sharedFindMissingSweep`). */
 interface FindMissingSweepOptions {
+  /** Authority for the entire continuation, including errors and memoization. */
+  readonly goes?: () => boolean
   readonly protectedIds?: ReadonlySet<string>
   readonly oldLifeInstanceId?: string
   /** The run kind; ordinary when absent. */
@@ -4973,12 +5049,18 @@ async function reconcileMissingSweep(
   opts: FindMissingSweepOptions = {},
   call: FindMissingCallOptions = {},
 ): Promise<FindMissingSweepAnswer> {
+  const scope = ownRowRetryReadScope(key), callerGoes = opts.goes
+  opts = { ...opts, goes: () => (scope === undefined || scope.goes()) && (callerGoes === undefined || callerGoes()) }
+  const goes = () => findMissingGoes(opts)
   return sharedFindMissingSweep(
     async () => {
       try {
-        return await withOutageDetection(key, undefined, 'find-missing', (client) => client.findMissing({}), call.outage)
+        if (!goes()) throw new OwnRowSettleCancelled()
+        return await withOutageDetection(key, undefined, 'find-missing', (client) => client.findMissing({}), {
+          ...call.outage, isShuttingDown: () => !goes() || call.outage?.isShuttingDown?.() === true,
+        })
       } catch (err) {
-        noteFindMissingFailure(call, err)
+        if (goes()) noteFindMissingFailure(call, err)
         throw err
       }
     },
@@ -4991,11 +5073,12 @@ async function reconcileMissingSweep(
 
 /** AD owns provisional transcript discovery. Share the existing sweep and
  * its refusal/latch handling; the delivery engine reads its own row next. */
-export async function refreshDeliveryTranscript(key: string): Promise<boolean> {
-  const canRead = () => personaEligibleNow(key) && (!deliveryLifecycle || deliveryLifecycle.active(key)) && !personaLatchedNow(key)
+export async function refreshDeliveryTranscript(key: string, current: () => boolean = () => true): Promise<boolean> {
+  const ownership = ownRowObservationAt(key, { site: 'delivery-transcript', what: 'find-missing' }).readOwnership!
+  const canRead = () => current() && ownership.current() && personaEligibleNow(key) && (!deliveryLifecycle || deliveryLifecycle.active(key)) && !personaLatchedNow(key)
   if (!canRead()) return false
   const answer = await reconcileMissingSweep(key, 'delivery-transcript', keyRef(key), {
-    nextStepGetKey: key, postRunGetsGo: canRead,
+    nextStepGetKey: key, goes: canRead, postRunGetsGo: canRead,
   })
   return typeof answer === 'object' && answer !== null && canRead()
 }
@@ -5008,6 +5091,8 @@ export async function refreshDeliveryTranscript(key: string): Promise<boolean> {
  * defaults, no sink.
  */
 export interface FindMissingCallOptions {
+  /** Current lifecycle of a detached caller; checked across the whole sweep. */
+  readonly goes?: () => boolean
   readonly oldLifeInstanceId?: string
   readonly outage?: OutageDetectionOptions
   readonly onFailure?: (err: unknown) => void
@@ -5143,6 +5228,7 @@ async function sharedFindMissingSweep(
   key?: string,
   opts: FindMissingSweepOptions = {},
 ): Promise<FindMissingSweepAnswer> {
+  if (!findMissingGoes(opts)) return FIND_MISSING_REFUSED
   if (key !== undefined && !opts.oldLifeInstanceId && !personaEligibleNow(key)) return FIND_MISSING_REFUSED
   const kind = opts.kind ?? FIND_MISSING_RUN_ORDINARY
 
@@ -5168,8 +5254,10 @@ async function sharedFindMissingSweep(
   let outcome: FindMissingRunOutcome
   try {
     outcome = await run.promise
+    if (!findMissingGoes(opts)) return FIND_MISSING_REFUSED
     if (key !== undefined && !opts.oldLifeInstanceId && !personaEligibleNow(key)) return FIND_MISSING_REFUSED
   } catch (err) {
+    if (!findMissingGoes(opts)) return FIND_MISSING_REFUSED
     if (err instanceof PersonaEligibilityChanged || (key !== undefined && !personaEligibleNow(key))) return FIND_MISSING_REFUSED
     // A joiner's failure is its own: raise and report it under its key, as the
     // starter's wrapper did under the starter's.
@@ -5310,6 +5398,10 @@ function startFindMissingRun(
       if (_findMissingInFlight === run) _findMissingInFlight = null
       throw err
     }
+    if (!findMissingGoes(opts)) {
+      if (_findMissingInFlight === run) _findMissingInFlight = null
+      return { result, latchedKeys: NO_LATCHED_KEYS, refusedReads: new Map(), readStates: new Map() }
+    }
     const at = _now()
     const words = findMissingSweepWords(kind)
     console.error(
@@ -5334,7 +5426,7 @@ function startFindMissingRun(
           opts.protectedIds,
         )
       : noPostRunReads(logPrefix, `${words} for ${ref}`)
-    if (_findMissingLast === null || _findMissingLast.seq < seq) _findMissingLast = { result, at, seq }
+    if (findMissingGoes(opts) && (_findMissingLast === null || _findMissingLast.seq < seq)) _findMissingLast = { result, at, seq }
     if (_findMissingInFlight === run) _findMissingInFlight = null
     return { result, latchedKeys: reads.latchedKeys, refusedReads: reads.refusedReads, readStates: reads.readStates }
   })()
@@ -5344,12 +5436,18 @@ function startFindMissingRun(
 
 /** The starter's `postRunGetsGo` answer: true when absent, false for any other answer than true or a throw. Never throws. */
 function postRunGetsGo(opts: FindMissingSweepOptions): boolean {
+  if (!findMissingGoes(opts)) return false
   if (opts.postRunGetsGo === undefined) return true
   try {
     return opts.postRunGetsGo() === true
   } catch {
     return false
   }
+}
+
+/** A missing continuation guard preserves ordinary callers' behavior. */
+function findMissingGoes(opts: FindMissingSweepOptions): boolean {
+  try { return opts.goes === undefined || opts.goes() === true } catch { return false }
 }
 
 /**
@@ -5571,7 +5669,8 @@ export async function bypassingFindMissingSweep(
   call?: FindMissingCallOptions,
 ): Promise<FindMissingSweepAnswer> {
   try {
-    return await reconcileMissingSweep(key, logPrefix, keyRef(key), { kind: FIND_MISSING_RUN_BYPASSING, nextStepGetKey, oldLifeInstanceId: call?.oldLifeInstanceId === call?.outage?.oldLifeInstanceId ? call?.oldLifeInstanceId : undefined }, call)
+    return await reconcileMissingSweep(key, logPrefix, keyRef(key), { kind: FIND_MISSING_RUN_BYPASSING, nextStepGetKey, goes: call?.goes,
+      postRunGetsGo: call?.goes, oldLifeInstanceId: call?.oldLifeInstanceId === call?.outage?.oldLifeInstanceId ? call?.oldLifeInstanceId : undefined }, call)
   } catch (err) {
     // Not reached (`reconcileMissingSweep` never throws).
     console.error(`[slack] ${logPrefix}: bypassing findMissing sweep failed for ${keyRef(key)}: ${describeThrownValue(err)} — proceeding`)
@@ -5695,6 +5794,7 @@ export async function sweepDeadTmuxChannel(key: string, verdict: EscalateDeadVer
  * further agent-director call.
  */
 export async function sweepDeadTmuxChannelWithCause(key: string, verdict: EscalateDeadVerdict): Promise<{ refused?: true }> {
+  if (!ownRowRetryReadGoes(key)) return { refused: true }
   console.error(escalateDeadSweepLine(key, verdict))
   return (await reconcileMissingSweep(key, 'escalate-dead')) === FIND_MISSING_REFUSED ? { refused: true } : {}
 }
@@ -6113,6 +6213,7 @@ async function reconcileAndReadRowState(
   ref: string,
 ): Promise<string | typeof FIND_MISSING_REFUSED | typeof FIND_MISSING_LATCHED | undefined> {
   const sweep = await reconcileMissingSweep(key, logPrefix, ref)
+  if (!ownRowRetryReadGoes(key)) return FIND_MISSING_REFUSED
   if (sweep === FIND_MISSING_REFUSED) return FIND_MISSING_REFUSED
   if (sweep === FIND_MISSING_LATCHED) {
     console.error(
@@ -6206,10 +6307,12 @@ export async function readPersonaRowState(key: string): Promise<UnavailableRetry
  * Never throws.
  */
 export async function checkPromptRowDeferral(key: string, state: string): Promise<'escalate' | 'defer' | 'refused' | 'latched'> {
+  if (!ownRowRetryReadGoes(key)) return 'refused'
   const heldMs = noteDeferralRun(promptRowDeferredSince, key)
   if (heldMs < PROMPT_ROW_SWEEP_AFTER_MS) return 'defer'
   const ref = keyRef(key)
   const after = await reconcileAndReadRowState(key, 'reconnectSession: prompt row', ref)
+  if (!ownRowRetryReadGoes(key)) return 'refused'
   if (after === FIND_MISSING_REFUSED) return 'refused'
   // a persona latched after the sweep is never escalated, and
   // gets no not-connected notice.
@@ -10037,6 +10140,7 @@ function pendingRowNotCoveredWhy(reason: PendingRowNotCoveredReason): string {
 
 /** The undecided-row line's words for each reason a `pending` row's cover is undecided. */
 const PENDING_ROW_UNDECIDED_WHY: Readonly<Record<PendingRowUndecidedReason, string>> = {
+  'launch-start-unqualified': 'its launch start has not been qualified by a fresh read',
   [PENDING_ROW_REASON_CWD_UNRESOLVED]: 'its working_directory does not resolve to a real path now',
   [PENDING_ROW_REASON_CONFIG_DIR_UNRESOLVED]: 'its claude_config_dir cannot be resolved now',
 }
@@ -10122,6 +10226,7 @@ function pendingRowCoverOf(
   return decidePendingRowCover({
     row,
     ownConfigured: configuredReadingOf(persona.key).configured,
+    launchStartQualified: launchStartQualified(row),
     retired: retiredKeyReadingOf(persona.key),
     comparison: statusOnlySite ? pendingRowComparisonFor(comparison) : comparison,
     statusOnlySite,
@@ -11178,12 +11283,14 @@ export function inspectPersonaUpgrade(
   persona: Persona | undefined = configuredPersonaForDelivery(key),
   withinOwnLaunch = false,
 ): Promise<TagUpgradeInspection> {
+  if (!ownRowRetryReadGoes(key)) return Promise.resolve('unreadable')
   const running = tagUpgradeReads.get(key)
   if (running) return running
   const promise = (async (): Promise<TagUpgradeInspection> => {
     if (personaLatchedNow(key) || heldGateReadingOf(key) !== undefined || isKnownUnapplied(key)) return 'unreadable'
     if ((!withinOwnLaunch && isLaunchInFlight(key)) || isLiveRowSequenceRunning(key)) return 'deferred'
     const read = await readPersonaOwnRow(key, { site: 'tag upgrade', what: 'fresh get' })
+    if (!ownRowRetryReadGoes(key)) return 'unreadable'
     if (read.kind !== OWN_ROW_READ_ROW || read.latched) return 'unreadable'
     if (!noteTagPromptReading(key, read.row)) return 'current'
     if (AGENT_DIRECTOR_DEAD_STATES.has(read.row.state)) return 'current'
@@ -11404,7 +11511,7 @@ async function launchCallWithWindow<T>(
   verb: 'spawn' | 'resume',
   call: (client: Client) => Promise<T>,
 ): Promise<T> {
-  if (!personaEligibleNow(key)) throw new PersonaEligibilityChanged()
+  if (!ownRowRetryReadGoes(key) || !personaEligibleNow(key)) throw new PersonaEligibilityChanged()
   try {
     systemPromptPreparer?.(key)
   } catch (err) {
@@ -11423,13 +11530,13 @@ async function launchCallWithWindow<T>(
   try {
     result = await withSpawnDetection(key, workingDirectory, verb, call)
   } catch (err) {
-    if (err instanceof PersonaEligibilityChanged || !personaEligibleNow(key)) throw new PersonaEligibilityChanged()
+    if (err instanceof PersonaEligibilityChanged || !ownRowRetryReadGoes(key) || !personaEligibleNow(key)) throw new PersonaEligibilityChanged()
     tellForcedLaunchObserver(key, { threw: true, error: err })
     if (isLaunchTimeoutError(err, verb)) endLaunchCallWindow(key, started, LAUNCH_CALL_END_LAUNCH_TIMEOUT)
     if (isAdErrorInstance(err, ErrInstanceIdCollision)) restoreLaunchRecords(key, started, keptThisLaunchRow, keptOwnLaunch)
     throw err
   }
-  if (!personaEligibleNow(key)) throw new PersonaEligibilityChanged()
+  if (!ownRowRetryReadGoes(key) || !personaEligibleNow(key)) throw new PersonaEligibilityChanged()
   tellForcedLaunchObserver(key, { threw: false })
   endLaunchCallWindow(key, started, LAUNCH_CALL_END_RETURNED)
   return result
@@ -11554,6 +11661,7 @@ const inFlightLaunches = new Map<string, Promise<SpawnPersonaResult>>()
 
 
 export function _resetInFlightLaunches(): void {
+  cancelAllOwnRowSettles()
   inFlightLaunches.clear()
   tagUpgradeCandidates.clear()
   tagUpgradeReads.clear()
@@ -12906,7 +13014,9 @@ export interface OldLifeHoldEndRetryDeps {
  * Makes no agent-director call itself; never throws.
  */
 export function createOldLifeHoldEndRetry(deps: OldLifeHoldEndRetryDeps): OldLifeHoldEndObserver {
-  return (hold) => {
+  // The accepted hold-end event owns both its immediate retries and the
+  // continuation after a stopped wait; neither belongs to its observer's retry.
+  return (hold) => runOutsideAttempts(() => {
     try {
       const retried: string[] = []
       const deferred: string[] = []
@@ -12927,7 +13037,7 @@ export function createOldLifeHoldEndRetry(deps: OldLifeHoldEndRetryDeps): OldLif
       // Not reached: every step above is guarded.
       console.error(`${OLD_LIFE_HOLD_LOG_PREFIX} retrying the waiting personas of instanceId=${hold.instanceId} failed: ${describeThrownValue(err)}`)
     }
-  }
+  })
 }
 
 /** Why a waiting persona was not retried at a hold's end: it is no longer in the applied configuration. */
@@ -14118,7 +14228,7 @@ export function buildOldLifeWaitDeps(input: OldLifeWaitDepsInput): LiveRowSequen
         runKillRetry({
           instanceId,
           kill: () => tryOldLifeKill(target, record, call),
-          read: () => readOldLifeKillRow(target, record, options.ref),
+          read: () => readOldLifeKillRow(target, record, options.ref, options.keepGoing),
           wait: options.wait,
           lastRead: seed,
           keepGoing: options.keepGoing,
@@ -14263,16 +14373,31 @@ async function readOldLifeRow(target: OldLifeWaitTarget, record: OldLifeWaitReco
  * entry only. A failed read's class is recorded (`noteOldLifeWaitAnswer`).
  * Never throws.
  */
-async function readOldLifeKillRow(target: OldLifeWaitTarget, record: OldLifeWaitRecord, ref: string): Promise<KillRetryRead> {
+async function readOldLifeKillRow(target: OldLifeWaitTarget, record: OldLifeWaitRecord, ref: string, actGoes?: () => boolean): Promise<KillRetryRead> {
   const { instanceId, oldKey } = target
   const own = isConfiguredOwnRow(target) && personaEligibleNow(oldKey)
   const inputHoldBeforeRead = own ? submissionInputServices?.holds.get(oldKey) : undefined
-  const at: OwnRowReadSite = { site: OLD_LIFE_WAIT_SITE, what: OLD_LIFE_WAIT_STATUS_WHAT, ref }
+  const site = { site: OLD_LIFE_WAIT_SITE, what: OLD_LIFE_WAIT_STATUS_WHAT, ref, actGoes }
+  // Removed/stray identities have no persona lifecycle to forget later. Their
+  // operation owns this read weakly; it needs no latch-observation authority.
+  const at: OwnRowReadSite = own ? ownRowObservationAt(oldKey, site) : { ...site, readOwnership: beginOwnRowRead({}) }
+  const callerGoes = () => { try { return actGoes === undefined || actGoes() === true } catch { return false } }
+  const check = () => { at.readOwnership!.check(); if (!callerGoes()) throw new OwnRowSettleCancelled() }
   let result: StatusResult
   try {
-    result = await withOutageDetection(oldKey, undefined, 'status', (client) => client.status({ instance_id: instanceId }), oldLifeWaitCallOptions(target))
+    check()
+    let readClient: Client | undefined
+    const read = () => withOutageDetection(oldKey, undefined, 'status', (client) => {
+      readClient = client
+      return client.status({ instance_id: instanceId })
+    }, { ...oldLifeWaitCallOptions(target), ...(readClient ? { client: readClient } : {}), isShuttingDown: () => !at.readOwnership!.current() || !callerGoes() })
+    result = await read()
+    check()
+    if (own) result = await qualifyPersonaOwnRowRead(oldKey, result, read, at)
+    check()
     clearOldLifeWaitConfigOutage(target)
   } catch (err) {
+    if (err instanceof OwnRowSettleCancelled || !at.readOwnership!.current() || !callerGoes()) return { kind: KILL_RETRY_READ_FAILED, error: err }
     if (isAdErrorInstance(err, ErrSpawnNotFound)) {
       if (own && personaEligibleNow(oldKey)) applyOwnRowStatusStep(oldKey, { thrown: err }, at)
       else noteOldLifeRowRead(instanceId, { kind: OLD_LIFE_ROW_READ_NO_ROW }, oldLifeReadName(at))
@@ -15191,14 +15316,15 @@ export function startSweepStoppedKillLine(
  * its `orphan-cleanup` entry with no alert text, and nothing more. Nothing is posted, no retry timer is armed and
  * nothing latches.
  */
-async function killStartSweepRow(pass: SweepPass, row: SweepRow, target: StartSweepKillTarget): Promise<KillRetryResult> {
+async function killStartSweepRow(pass: SweepPass, row: SweepRow, target: StartSweepKillTarget, goes: () => boolean): Promise<KillRetryResult> {
   const id = row.instance_id
   const name = startSweepRowName(id, target.persona)
   console.error(
     `${SWEEP_LOG_PREFIX}: killing ${name} state=${row.state} tmux_session=${row.tmux_session_name ?? 'unknown'}; the row is kept whatever the outcome`,
   )
-  const retried = await sweepKill(pass, id, row.state, target.configuredKey)
+  const retried = await sweepKill(pass, id, row.state, target.configuredKey, goes)
   const { outcome, alert } = retried
+  if (!goes()) return retried
   if (killLetsNextStepRun(outcome)) {
     console.error(startSweepKillSucceededLine(id, target.persona, outcome))
     recordSweepSurvivorAlert(row, alert)
@@ -15384,7 +15510,8 @@ function logSweepOutageNotRaised(key: string, errorClass: string, call: string):
  * which every later kill in the pass is made once. Each try is one
  * checked kill (`sweepKillTry`); before each further try, one bare `status`
  * read of the row (`sweepKillRead`). The keep-going check is the sweep's
- * shutdown query (`sweepShuttingDown`): once the server has begun shutting
+ * shutdown query (`sweepShuttingDown`) and original enrichment ownership:
+ * once that ownership ends or the server has begun shutting
  * down, no further try or read is made and the last try's outcome stands
  * Each try and read is logged with the sweep's
  * prefix. Answers the retry's result; its caller writes the alert
@@ -15415,20 +15542,22 @@ async function sweepKill(
   instanceId: string,
   listedState: string,
   configuredKey: string | undefined,
+  goes: () => boolean,
 ): Promise<KillRetryResult> {
   const result = await runKillRetry({
     instanceId,
     kill: () => sweepKillTry(pass.client, instanceId),
-    read: () => sweepKillRead(pass, instanceId, configuredKey),
+    read: () => sweepKillRead(pass, instanceId, configuredKey, goes),
     wait: pass.clock,
     lastRead: killRetrySeedOfState(listedState),
-    keepGoing: () => !sweepShuttingDown(pass),
+    keepGoing: () => goes() && !sweepShuttingDown(pass),
     budget: pass.budget,
     log: (line) => console.error(line),
     logPrefix: SWEEP_LOG_PREFIX,
   })
   const { outcome } = result
   if (killOutcomeStopsServer(outcome)) pass.stop.stopping = true
+  if (!goes()) return result
   if (
     configuredKey !== undefined &&
     outcome.kind === KILL_OUTCOME_NOT_KILLED &&
@@ -15482,10 +15611,10 @@ export const START_SWEEP_KILL_STATUS_SITE: OwnRowReadSite = Object.freeze({ site
  * What it answers is the same whatever the clear did. Never
  * throws.
  */
-async function sweepKillRead(pass: SweepPass, instanceId: string, configuredKey: string | undefined): Promise<KillRetryRead> {
+async function sweepKillRead(pass: SweepPass, instanceId: string, configuredKey: string | undefined, goes: () => boolean): Promise<KillRetryRead> {
   try {
     const result = await pass.client.status({ instance_id: instanceId })
-    if (!sweepStopped(pass)) {
+    if (goes() && !sweepStopped(pass)) {
       clearOnSweepKillRead(instanceId, result)
       // a row read `ended` or `missing` ends an old-life hold on it.
       noteOldLifeRowRead(instanceId, { kind: OLD_LIFE_ROW_READ_STATE, state: result.state }, oldLifeReadName(START_SWEEP_KILL_STATUS_SITE))
@@ -15494,12 +15623,12 @@ async function sweepKillRead(pass: SweepPass, instanceId: string, configuredKey:
   } catch (err) {
     if (isAdErrorInstance(err, ErrSpawnNotFound)) {
       // no row ends an old-life hold on it.
-      if (!sweepStopped(pass)) {
+      if (goes() && !sweepStopped(pass)) {
         noteOldLifeRowRead(instanceId, { kind: OLD_LIFE_ROW_READ_NO_ROW }, oldLifeReadName(START_SWEEP_KILL_STATUS_SITE))
       }
       return { kind: KILL_RETRY_READ_NO_ROW }
     }
-    if (classifyAdError(err).errorClass === AD_ERROR_CLASS_CONFIG) sweepReadConfigAnswer(pass, instanceId, configuredKey, err)
+    if (goes() && classifyAdError(err).errorClass === AD_ERROR_CLASS_CONFIG) sweepReadConfigAnswer(pass, instanceId, configuredKey, err)
     return { kind: KILL_RETRY_READ_FAILED, error: err }
   }
 }
@@ -15635,11 +15764,11 @@ export function startSweepPostKillFailedLine(killedCount: number): string {
  * when the run fails, its failure line and `startSweepPostKillFailedLine`.
  * The start sweep's kill decisions do not depend on these lines.
  */
-async function runStartSweepPostKillFindMissing(pass: SweepPass, killed: readonly SweepRowRecord[], protectedIds: ReadonlySet<string>): Promise<void> {
+async function runStartSweepPostKillFindMissing(pass: SweepPass, killed: readonly SweepRowRecord[], protectedIds: ReadonlySet<string>, refreshProtectedIds: () => void): Promise<void> {
   const r = await sharedFindMissingSweep(() => pass.client.findMissing({}), 'reconcileOrphans', 'the rows the start sweep killed', undefined, {
     startSweepRun: true,
     protectedIds,
-    postRunGetsGo: () => !sweepStopsAtShutdown(pass),
+    postRunGetsGo: () => { refreshProtectedIds(); return !sweepStopsAtShutdown(pass) },
   })
   if (!r) {
     console.error(startSweepPostKillFailedLine(killed.length))
@@ -15689,34 +15818,59 @@ function reportStartSweepHoldUnavailable(pass: SweepPass, instanceId: string): v
 }
 
 /** Read only applied personas' own rows up front, including finished rows for their note/cwd verdicts. */
+const qualifiedSweepRows = new WeakSet<object>()
+const sweepRowObservations = new WeakMap<object, OwnRowReadSite>()
+/** Enrichment remains evidence only while its original operation is current. */
+function startSweepRowCurrent(row: SweepRow): boolean {
+  const at = sweepRowObservations.get(row), key = ownRowKeyOfRowId(row.instance_id)
+  return at === undefined || (key !== undefined && ownRowActGoes(key, at))
+}
 async function readStartSweepRows(pass: SweepPass, listed: readonly SweepLightRow[], personasByKey: ReadonlyMap<string, Persona>): Promise<SweepRow[]> {
-  const rows: SweepRow[] = []
-  for (const light of listed) {
-    // Explicit projection also discards full fields older binaries still put in list.
-    const row: SweepRow = { instance_id: light.instance_id, state: light.state, parent_id: light.parent_id, labels: light.labels, agent: light.agent }
-    rows.push(row)
+  const rows: SweepRow[] = listed.map(light => ({ instance_id: light.instance_id, state: light.state, parent_id: light.parent_id, labels: light.labels, agent: light.agent }))
+  const pending: Promise<SweepRow>[] = []
+  for (const row of rows) {
     const ownKey = ownRowKeyOfRowId(row.instance_id)
-    if (ownKey !== undefined && personasByKey.has(ownKey)) rows[rows.length - 1] = await readStartSweepRow(pass, row)
+    if (ownKey === undefined || !personasByKey.has(ownKey)) { pending.push(Promise.resolve(row)); continue }
+    // Finish only the initial read before starting the next one. Its settle
+    // timer runs independently, outside the client's command queue.
+    let initialDone!: () => void
+    const initial = new Promise<void>(resolve => { initialDone = resolve })
+    const work = readStartSweepRow(pass, row, ownKey, initialDone)
+    pending.push(work)
+    await initial
   }
-  return rows
+  const settled = await Promise.allSettled(pending)
+  return settled.map((result, index) => result.status === 'fulfilled' ? result.value : { ...rows[index]!, fullRowRead: 'failed' })
 }
 
 /** One required Full Row read; absence is uncertainty, never authorization to kill a persona row. */
-async function readStartSweepRow(pass: SweepPass, row: SweepRow): Promise<SweepRow> {
-  if (sweepStopped(pass)) return row
+async function readStartSweepRow(pass: SweepPass, row: SweepRow, ownKey?: string, initialDone?: () => void): Promise<SweepRow> {
+  if (sweepStopped(pass)) { initialDone?.(); return row }
+  const at = ownKey === undefined ? undefined : ownRowObservationAt(ownKey, START_SWEEP_LIST_SITE)
+  const remember = (result: SweepRow): SweepRow => { if (at) sweepRowObservations.set(result, at); return result }
   let result: SweepRow
   let reason: string
   try {
-    const full = await pass.client.get({ instance_id: row.instance_id })
-    if (sweepStopped(pass)) return row
+    const goes = () => !sweepStopped(pass) && (ownKey === undefined || personaEligibleNow(ownKey))
+    const read = () => pass.client.get({ instance_id: row.instance_id })
+    at?.readOwnership?.check()
+    let full = await read()
+    initialDone?.()
+    at?.readOwnership?.check()
+    if (ownKey !== undefined && full.instance_id === row.instance_id) full = await qualifyOwnRowRead(full, read, { owner: ownKey, goes, ownership: at?.readOwnership })
+    at?.readOwnership?.check()
+    if (!goes()) return remember({ ...row, fullRowRead: 'failed' })
     result = {
       ...row, state: full.state, cwd: full.cwd, tmux_session_name: full.tmux_session_name,
       launch_started_at: full.launch_started_at, liveness_note: full.liveness_note, fullRowRead: 'ready',
     }
+    if (launchStartQualified(full)) qualifiedSweepRows.add(result)
+    remember(result)
     if (typeof full.cwd === 'string' && full.cwd !== '') return result
     reason = 'get returned an empty cwd'
   } catch (err) {
-    if (sweepStopped(pass)) return row
+    initialDone?.()
+    if (err instanceof OwnRowSettleCancelled || at?.readOwnership?.current() === false || sweepStopped(pass)) return remember({ ...row, fullRowRead: 'failed' })
     const gone = isAdErrorInstance(err, ErrSpawnNotFound)
     result = { ...row, fullRowRead: gone ? 'gone' : 'failed' }
     reason = gone ? 'get found no row (it vanished since list)' : `get failed: ${describeAdFailureForLog(err)}`
@@ -15724,7 +15878,7 @@ async function readStartSweepRow(pass: SweepPass, row: SweepRow): Promise<SweepR
   const entry = startSweepReadFailedLine(row.instance_id, reason)
   console.error(`${SWEEP_LOG_PREFIX}: ${redactSlackLogText(entry)}`)
   recordStartupError(ORPHAN_CLEANUP_READ_FAILED_LABEL, redactSlackLogText(entry))
-  return result
+  return remember(result)
 }
 
 /**
@@ -15766,12 +15920,13 @@ function latchFromListedRows(
   for (const row of rows) {
     // Failed persona reads carry no latch evidence. Unconfigured keys need
     // only light identity/state facts for the independent entry-clear rule.
-    if (row.fullRowRead === 'failed' || row.fullRowRead === 'gone') continue
+    if (!startSweepRowCurrent(row) || row.fullRowRead === 'failed' || row.fullRowRead === 'gone') continue
     const key = ownRowKeyOfRowId(row.instance_id)
     if (key === undefined) continue
     const persona = personasByKey.get(key)
     const ref = persona === undefined ? keyRef(key) : personaRef(persona)
-    const at: OwnRowReadSite = persona === undefined ? START_SWEEP_LIST_SITE : { ...START_SWEEP_LIST_SITE, ref }
+    const at: OwnRowReadSite = { ...(sweepRowObservations.get(row) ?? START_SWEEP_LIST_SITE), ref }
+    if (at.readOwnership?.current() === false) continue
     const decision = actOnOwnRowRead(key, row, at, !recordedKeys.has(key))
     if (decision === undefined || latched.has(key)) continue
     latched.add(key)
@@ -16044,17 +16199,28 @@ export async function reconcileOrphans(
   // whole list before the first kill.
   const absentKeys = absentPersonaKeysOf(rows, configuredByKey)
   const latched = latchFromListedRows(rows, personasByKey, new Set(absentKeys))
+  const uncertain = new Set<string>()
+  for (const row of rows) {
+    const key = ownRowKeyOfRowId(row.instance_id)
+    if (key !== undefined && personasByKey.has(key) && (!startSweepRowCurrent(row) || row.fullRowRead === 'failed' || row.fullRowRead === 'gone')) uncertain.add(key)
+  }
+  const ownedRows = new Map(rows.flatMap(row => {
+    const key = ownRowKeyOfRowId(row.instance_id)
+    return key !== undefined && personasByKey.has(key) ? [[key, row] as const] : []
+  }))
+  const context: StartSweepRowContext = { latched, uncertain, ownedRows, personasByKey, home: spawnHomeDir(), deferredLogged: new Set<string>() }
   const recordedAsRetired = recordAbsentPersonaKeys(absentKeys)
   // Begin known persona holds after recording. Strays' listing holds begin
   // beside their lazy Full Row read just before their own kill. Kept latched
   // strays with an eligible hold report the unknown directory without a get.
-  beginStartSweepListingHolds(pass, rows.filter((row) => row.fullRowRead !== undefined || startSweepLatchOf(row, latched) !== undefined))
+  beginStartSweepListingHolds(pass, rows.filter((row) => startSweepContextGoes(row, context) && (row.fullRowRead !== undefined || startSweepLatchOf(row, latched) !== undefined)))
   // then each listed row is a read of it, through the
   // one read entry: a finished one ends an old-life hold on it, and a live
   // one's state seeds the hold's first wait (so a row listed `pending` gets
   // its wait seeded `pending`, and rule applies) and its `cwd` is
   // the held directory.
   for (const row of rows) {
+    if (!startSweepContextGoes(row, context)) continue
     noteOldLifeRowRead(
       row.instance_id,
       row.fullRowRead === 'gone' ? { kind: OLD_LIFE_ROW_READ_NO_ROW } : { kind: OLD_LIFE_ROW_READ_STATE, state: row.state, cwd: row.cwd },
@@ -16062,19 +16228,22 @@ export async function reconcileOrphans(
     )
   }
 
-  const context: StartSweepRowContext = { latched, personasByKey, home: spawnHomeDir(), deferredLogged: new Set<string>() }
   for (const row of rows) {
     const record = await sweepListedRow(pass, row, context)
     records.push(record)
     // a kill that did not succeed holds the row's directory,
     // before the post-kill findMissing run, which can end the hold.
-    beginStartSweepKillHold(pass, record)
+    if (startSweepContextGoes(row, context)) beginStartSweepKillHold(pass, record)
   }
 
   // one findMissing run over every row given a kill.
-  const killed = records.filter((record) => record.kill !== undefined)
+  const killed = records.filter((record) => record.kill !== undefined && startSweepContextGoes(record.row, context))
   if (killed.length > 0 && !pass.stop.stopping && !sweepStopsAtShutdown(pass)) {
-    await runStartSweepPostKillFindMissing(pass, killed, protectedIds)
+    const refreshProtectedIds = () => {
+      for (const row of rows) if (!startSweepContextGoes(row, context)) protectedIds.add(row.instance_id)
+    }
+    refreshProtectedIds()
+    await runStartSweepPostKillFindMissing(pass, killed, protectedIds, refreshProtectedIds)
   }
   return endStartSweep(pass, records, recordedAsRetired)
 }
@@ -16106,7 +16275,7 @@ function beginStartSweepListingHolds(pass: SweepPass, rows: readonly SweepRow[])
   if (holds === undefined || sweepStopped(pass)) return
   for (const row of rows) {
     try {
-      if (!AGENT_DIRECTOR_LIVE_STATES.has(row.state)) continue
+      if (!startSweepRowCurrent(row) || !AGENT_DIRECTOR_LIVE_STATES.has(row.state)) continue
       if (row.fullRowRead === 'gone') continue
       const label = row.labels?.[PERSONA_LABEL_KEY]
       if (typeof label !== 'string' || label === '') continue
@@ -16152,6 +16321,7 @@ function beginStartSweepKillHold(pass: SweepPass, record: SweepRowRecord): void 
   if (holds === undefined || record.disposition !== SWEEP_ROW_KILL_FAILED || record.kill === undefined) return
   if (sweepStopped(pass)) return
   const { row } = record
+  if (!startSweepRowCurrent(row)) return
   const id = row.instance_id
   try {
     if (holds.holdOf(id) === undefined) {
@@ -16194,6 +16364,8 @@ function noteOldLifeHoldSession(instanceId: string, session: unknown): void {
 
 /** What the start sweep decides each listed row by, once its latch pass is done. */
 interface StartSweepRowContext {
+  readonly ownedRows: ReadonlyMap<string, SweepRow>
+  readonly uncertain: ReadonlySet<string>
   /** The personas whose rows are left for their latch (`latchFromListedRows`). */
   readonly latched: ReadonlySet<string>
   /** The applied configuration's personas by key. */
@@ -16202,6 +16374,17 @@ interface StartSweepRowContext {
   readonly home: string
   /** The directory-broken personas whose deferral line has been logged. */
   readonly deferredLogged: Set<string>
+}
+
+/** Associated rows cannot use an invalidated persona enrichment either. */
+function startSweepContextGoes(row: SweepRow, context: StartSweepRowContext): boolean {
+  if (!startSweepRowCurrent(row)) return false
+  const keys = [ownRowKeyOfRowId(row.instance_id), row.labels?.[PERSONA_LABEL_KEY]]
+  return keys.every(key => {
+    if (typeof key !== 'string' || !context.personasByKey.has(key)) return true
+    const owned = context.ownedRows.get(key)
+    return personaEligibleNow(key) && (owned === undefined || startSweepRowCurrent(owned))
+  })
 }
 
 /**
@@ -16214,23 +16397,24 @@ interface StartSweepRowContext {
  * stands. Never throws.
  */
 async function sweepListedRow(pass: SweepPass, row: SweepRow, context: StartSweepRowContext): Promise<SweepRowRecord> {
-  if (row.fullRowRead === 'gone') return { row, disposition: SWEEP_ROW_KEPT }
+  if (!startSweepContextGoes(row, context) || row.fullRowRead === 'gone') return { row, disposition: SWEEP_ROW_KEPT }
   // a latched persona's rows are left as they are.
   if (startSweepLatchOf(row, context.latched) !== undefined) return { row, disposition: SWEEP_ROW_LEFT_FOR_LATCH }
+  if (startSweepLatchOf(row, context.uncertain) !== undefined) return { row, disposition: SWEEP_ROW_KEPT }
   // after a stop the sweep makes no further call.
   if (pass.stop.stopping || sweepStopsAtShutdown(pass)) return { row, disposition: SWEEP_ROW_KEPT }
   // After the latch pass, any unread live row is a stray on light facts.
   // Its Full Row is needed only if the imminent kill can need a directory hold.
   if (row.fullRowRead === undefined && AGENT_DIRECTOR_LIVE_STATES.has(row.state) && oldLifeHolds !== undefined) {
     row = await readStartSweepRow(pass, row)
-    if (sweepStopped(pass)) return { row, disposition: SWEEP_ROW_KEPT }
+    if (sweepStopped(pass) || !startSweepContextGoes(row, context)) return { row, disposition: SWEEP_ROW_KEPT }
     beginStartSweepListingHolds(pass, [row])
     noteOldLifeRowRead(
       row.instance_id,
       row.fullRowRead === 'gone' ? { kind: OLD_LIFE_ROW_READ_NO_ROW } : { kind: OLD_LIFE_ROW_READ_STATE, state: row.state, cwd: row.cwd },
       oldLifeReadName(START_SWEEP_LIST_SITE),
     )
-    if (row.fullRowRead === 'gone') return { row, disposition: SWEEP_ROW_KEPT }
+    if (!startSweepContextGoes(row, context) || row.fullRowRead === 'gone') return { row, disposition: SWEEP_ROW_KEPT }
   }
   const live = AGENT_DIRECTOR_LIVE_STATES.has(row.state)
   const personaLabel = row.labels?.[PERSONA_LABEL_KEY]
@@ -16266,7 +16450,9 @@ async function sweepListedRow(pass: SweepPass, row: SweepRow, context: StartSwee
   }
   // a finished row is never killed.
   if (!live) return { row, disposition: SWEEP_ROW_KEPT }
-  const kill = await killStartSweepRow(pass, row, target)
+  const goes = () => startSweepContextGoes(row, context)
+  if (!goes()) return { row, disposition: SWEEP_ROW_KEPT }
+  const kill = await killStartSweepRow(pass, row, target, goes)
   return { row, disposition: killLetsNextStepRun(kill.outcome) ? SWEEP_ROW_KILLED : SWEEP_ROW_KILL_FAILED, kill }
 }
 
@@ -18028,6 +18214,8 @@ export const LATCH_CLEAR_SEQUENCE_RELATCHED = 'relatched'
 export const LATCH_CLEAR_SEQUENCE_RETRIED = 'retried'
 /** The retry rejected (an unguarded dependency threw), or the run could not be submitted or rejected in the serializer. */
 export const LATCH_CLEAR_SEQUENCE_RETRY_FAILED = 'retry-failed'
+/** The observation's lifecycle ended before its next effect. */
+export const LATCH_CLEAR_SEQUENCE_CANCELLED = 'cancelled'
 
 /** What one after-clear sequence did. */
 export type LatchClearSequenceOutcome =
@@ -18038,11 +18226,14 @@ export type LatchClearSequenceOutcome =
         | typeof LATCH_CLEAR_SEQUENCE_FIND_MISSING_REFUSED
         | typeof LATCH_CLEAR_SEQUENCE_RELATCHED
         | typeof LATCH_CLEAR_SEQUENCE_RETRY_FAILED
+        | typeof LATCH_CLEAR_SEQUENCE_CANCELLED
     }
   | { readonly kind: typeof LATCH_CLEAR_SEQUENCE_RETRIED; readonly outcome: RestartRetryOutcome }
 
 /** What the after-clear sequence needs. */
 export interface LatchClearSequenceDeps {
+  /** Detached observation recovery retains persona/observer lifecycle authority. */
+  readonly goes?: () => boolean
   /** The one clear entry (`createLatchClear`, `src/conflict-latch.ts`). */
   readonly clear: LatchClear
   /** The applied configuration now. */
@@ -18132,11 +18323,14 @@ function clearForSequence(key: string, reason: LatchRecoveryReason, deps: LatchC
  * answered, unstarted. Synchronous.
  */
 function holdForSequence(key: string, deps: LatchClearSequenceDeps, findMissingFirst: boolean): LatchClearRun {
-  const release = holdRestartActive(key)
+  const releaseHold = holdRestartActive(key), owner = {}
+  const lifetime = beginOwnRowRead(owner)
+  const release = (): void => { cancelOwnRowSettles(owner); releaseHold() }
   let ran: Promise<LatchClearSequenceOutcome> | undefined
   return {
     run: () => {
-      ran ??= runOutsideAttempts(() => afterLatchCleared(key, deps, findMissingFirst)).finally(release)
+      ran ??= runOutsideAttempts(() => deps.goes === undefined ? afterLatchCleared(key, deps, findMissingFirst)
+        : runWithOwnRowRecoveryScope(key, { owner, goes: () => lifetime.current() && deps.goes!() }, () => afterLatchCleared(key, deps, findMissingFirst))).finally(release)
       return ran
     },
     release,
@@ -18338,6 +18532,7 @@ export function clearByHandOf(recheck: Pick<LatchRecheck, 'clearAndRecover'>): (
 
 /** The after-clear sequence's run (`runLatchClearSequence`'s steps 1 to 3), in the persona's serializer turn. Never rejects. */
 async function afterLatchCleared(key: string, deps: LatchClearSequenceDeps, findMissingFirst: boolean): Promise<LatchClearSequenceOutcome> {
+  if (deps.goes?.() === false) return { kind: LATCH_CLEAR_SEQUENCE_CANCELLED }
   const found = appliedPersonaOf(deps.appliedConfig, key)
   if (found === undefined) {
     logLatchClear(deps, latchClearNotAppliedLine(keyRef(key)))
@@ -18349,7 +18544,8 @@ async function afterLatchCleared(key: string, deps: LatchClearSequenceDeps, find
     return { kind: LATCH_CLEAR_SEQUENCE_RELATCHED }
   }
   if (findMissingFirst) {
-    const sweep = await runInAttempt(key, 'recovery', () => bypassingFindMissingSweep(key, LATCH_CLEAR_SITE))
+    const sweep = await runInAttempt(key, 'recovery', () => bypassingFindMissingSweep(key, LATCH_CLEAR_SITE, undefined, { goes: deps.goes }))
+    if (deps.goes?.() === false) return { kind: LATCH_CLEAR_SEQUENCE_CANCELLED }
     if (sweep === FIND_MISSING_REFUSED) {
       logLatchClear(deps, latchClearFindMissingRefusedLine(ref))
       return { kind: LATCH_CLEAR_SEQUENCE_FIND_MISSING_REFUSED }
@@ -18361,9 +18557,11 @@ async function afterLatchCleared(key: string, deps: LatchClearSequenceDeps, find
   }
   try {
     const outcome = await (deps.retryAtOnce ?? retryPersonaInTurn)(key, found.persona.working_directory)
+    if (deps.goes?.() === false) return { kind: LATCH_CLEAR_SEQUENCE_CANCELLED }
     logLatchClear(deps, latchClearRetryAnsweredLine(ref, outcome))
     return { kind: LATCH_CLEAR_SEQUENCE_RETRIED, outcome }
   } catch (thrown) {
+    if (deps.goes?.() === false) return { kind: LATCH_CLEAR_SEQUENCE_CANCELLED }
     logLatchClear(deps, latchClearRetryFailedLine(ref, describeThrownValue(thrown)))
     return { kind: LATCH_CLEAR_SEQUENCE_RETRY_FAILED }
   }
@@ -18433,6 +18631,8 @@ async function runLatchRecheckRoundThenOwed(key: string, input: LatchRecheckInpu
 
 /** What `buildLatchRecheck` composes the re-check from. */
 export interface LatchRecheckInput {
+  /** Wake retained delivery work after an automatic observation handoff. */
+  readonly wakeDelivery?: (key: string) => void
   /** The server's one latch. */
   readonly latch: Pick<ConflictLatch, 'isLatched' | 'record' | 'forget' | 'addSetObserver' | 'setProbeDropped'>
   /** The re-check timers' clock (the system clock in production). */
@@ -18531,6 +18731,9 @@ export interface LatchRecheck extends LatchRecheckController {
  */
 export function buildLatchRecheck(input: LatchRecheckInput): LatchRecheck {
   let controller: LatchRecheckController | undefined
+  let stopped = false
+  const handoffs = new Set<() => void>()
+  const stopObservations = (): void => { stopped = true; for (const release of [...handoffs]) release() }
   const clear = createLatchClear({
     latch: input.latch,
     episodes: input.episodes,
@@ -18540,6 +18743,37 @@ export function buildLatchRecheck(input: LatchRecheckInput): LatchRecheck {
     log: input.log,
   })
   const sequenceDeps: LatchClearSequenceDeps = { clear, appliedConfig: input.appliedConfig, serialize: input.serialize, log: input.log }
+  const observer = { latch: input.latch, stop: stopObservations, observe: (key: string, row: RowReadRow, at: OwnRowReadSite): void => {
+    const record = input.latch.record(key)
+    if (!record || record.latchCase !== LATCH_CASE_LAUNCH_START_NOT_RECORDED || !at.observation?.ownsCurrent()) return
+    const decision = decideLatchRecheck({ record, reading: { kind: RECHECK_READING_STATE, state: row.state }, retiredKeyRecorded: retiredKeyReadingOf(key).recorded })
+    if (decision.step !== RECHECK_STEP_CLEAR_REPORTED_IN || !decision.clear || !ownRowActGoes(key, at) || input.latch.record(key) !== record) return
+    // The detached handoff leaves the caller's attempt/retry scope, but must
+    // keep this persona lifecycle and this installed observer's authority.
+    const lifecycle = beginOwnRowRead(key)
+    const goes = () => !stopped && observationClear === observer && (conflictLatch as object | undefined) === input.latch && lifecycle.current() && personaEligibleNow(key)
+    const run = clearForSequence(key, decision.clear.reason, { ...sequenceDeps, goes }, true)
+    if (!run) return
+    let detach = (): void => {}
+    const release = (): void => { detach(); handoffs.delete(release); run.release() }
+    handoffs.add(release)
+    detach = onOwnRowReadCancelled(lifecycle, release)
+    // Clear now; never await a job queued behind the caller's serializer turn.
+    // Register completion outside the caller too: it owns the delivery wake.
+    try {
+      void runOutsideAttempts(() => input.serialize(key, () => run.run())
+        .catch(thrown => { if (goes()) logLatchClear(sequenceDeps, latchClearNotRunInTurnLine(keyRef(key), describeThrownValue(thrown))) })
+        .finally(() => {
+          release()
+          if (goes() && !personaLatchedNow(key)) input.wakeDelivery?.(key)
+        }).catch(() => {}))
+    } catch (thrown) {
+      release()
+      if (goes()) logLatchClear(sequenceDeps, latchClearNotRunInTurnLine(keyRef(key), describeThrownValue(thrown)))
+    }
+  } }
+  observationClear?.stop()
+  observationClear = observer
   // Only the clear by hand resets the restart failure count: the re-check's
   // own clears get `sequenceDeps`, which carries no reset.
   const byHandDeps: LatchClearSequenceDeps =
@@ -18554,6 +18788,7 @@ export function buildLatchRecheck(input: LatchRecheckInput): LatchRecheck {
   })
   return {
     ...controller,
+    stopAll: () => { stopObservations(); controller?.stopAll(); if (observationClear === observer) { observationClear = undefined; closeOwnRowReads() } },
     clear,
     clearAndRecover: (key, reason) => runLatchClearSequence(key, reason, byHandDeps),
   }

@@ -1,3 +1,5 @@
+import { readPersonaOwnRow, readPersonaOwnRowStatus } from '../src/session-manager.ts'
+import { setOwnRowSettleServices } from '../src/own-row-settle.ts'
 import { isSupportedPersona } from '../src/config.ts'
 import { useImmediateTypingLifecycle } from './test-helpers/legacy-typing.ts'
 useImmediateTypingLifecycle()
@@ -2647,14 +2649,33 @@ describe('unavailable retry: the stop rules that exist now on the recovery harne
     expect(h.clock.pending().map((t) => t.dueAt)).toEqual([otherDue])
   })
 
-  test('shutdown stops every persona’s timer and arms none again: nothing fires however far the clock goes', async () => {
+  test('shutdown stops every persona’s timer and refuses later own-row reads before any AD call', async () => {
+    const h = (harness = makeRecoveryHarness())
+    const [key, other] = h.keys as [string, string]
+    await armBoth(h, key, other)
+    h.shutdown()
+    expect(await readPersonaOwnRow(key, { site: 'shutdown regression', what: 'get' })).toEqual({ kind: 'skipped' })
+    expect(await readPersonaOwnRowStatus(key, { site: 'shutdown regression', what: 'status' })).toEqual({ kind: 'skipped' })
+    await h.advance(waitMs(refusalsToCeiling()) * (RESTART_FAILURE_CAP + 2))
+    expect(h.attempts).toEqual([])
+    expect(h.controller.armedKeys()).toEqual([])
+    expect(h.clock.pendingCount()).toBe(0)
+    expect(h.stub.callCount()).toBe(0)
+    expect(h.episodeNotices).toEqual([])
+    expect(h.lines).toEqual(expect.arrayContaining([
+      stoppedLine(key, UNAVAILABLE_RETRY_STOP_SHUTDOWN),
+      stoppedLine(other, UNAVAILABLE_RETRY_STOP_SHUTDOWN),
+    ]))
+  })
+
+  test('a closed retry controller refuses later arms: a standalone failed launch cannot restart its timers', async () => {
     const h = (harness = makeRecoveryHarness())
     const [key, other] = h.keys as [string, string]
     await armBoth(h, key, other)
     const refusal = errTmuxUnresponsive('spawn')
     h.script({ spawnError: refusal })
 
-    h.shutdown()
+    h.controller.close(UNAVAILABLE_RETRY_STOP_SHUTDOWN)
     // The closed controller refuses the arm (its sink answers false), so the
     // launch is a plain failure, not retrying.
     expect(await h.launch(key)).toEqual({ key, action: 'failed' })
@@ -6884,7 +6905,7 @@ function expectRetryStoppedByLaunchStartLatch(h: RecoveryHarness, key: string): 
 }
 
 describe('unavailable retry: a retry whose row read finds P’s own pending row with no launch start latches P and stops', () => {
-  test.each([...NO_LAUNCH_START_FORM_NAMES])('pending-only, launch start %s: the retry’s one row read latches P once and stops the timer with the latch’s reason; no call follows the read; nothing fires for P past several waits', async (form) => {
+  test.each([...NO_LAUNCH_START_FORM_NAMES])('pending-only, launch start %s: the retry’s qualified row read latches P once and stops the timer with the latch’s reason; no call follows the read; nothing fires for P past several waits', async (form) => {
     const h = (harness = makeRecoveryHarness())
     expect([h.config.session_restart_delay, h.config.health_check_interval]).toEqual([0, 0])
     const [key, other] = h.keys as [string, string]
@@ -6893,8 +6914,8 @@ describe('unavailable retry: a retry whose row read finds P’s own pending row 
 
     await retryNow(h, key)
 
-    expect(callCounts(h)).toEqual({ statusCalls: 1 })
-    expect(h.stub.calls.statusCalls).toEqual([{ instance_id: personaInstanceId(key) }])
+    expect(callCounts(h)).toEqual({ statusCalls: 2 })
+    expect(h.stub.calls.statusCalls).toEqual([{ instance_id: personaInstanceId(key) }, { instance_id: personaInstanceId(key) }])
     expectRetryStoppedByLaunchStartLatch(h, key)
     expectNeverDestructive(h, key)
     expect(retryLinesOf(h, key)).toEqual([
@@ -6906,7 +6927,7 @@ describe('unavailable retry: a retry whose row read finds P’s own pending row 
 
     await h.advance(waitMs(0) + waitMs(1) + waitMs(2) + waitMs(3))
     expect(h.attempts).toHaveLength(1)
-    expect(callCounts(h)).toEqual({ statusCalls: 1 })
+    expect(callCounts(h)).toEqual({ statusCalls: 2 })
     expect(h.episodeNotices).toHaveLength(1)
     expect(h.clock.pendingCount()).toBe(0)
     expectUntouchedEpisode(h, other)
@@ -6927,7 +6948,7 @@ describe('unavailable retry: a retry whose row read finds P’s own pending row 
     await retryNow(h, key)
 
     expect(h.attempts.map((a) => [a.key, a.mode])).toEqual([[key, UNAVAILABLE_RETRY_MODE_FULL]])
-    expect(callsSince(h, before)).toEqual({ statusCalls: 1 })
+    expect(callsSince(h, before)).toEqual({ statusCalls: 2 })
     expect(h.stub.calls.statusCalls.at(-1)).toEqual({ instance_id: personaInstanceId(key) })
     expectRetryStoppedByLaunchStartLatch(h, key)
     // The launch's UNAVAILABLE spawn started the tmux-unresponsive condition; the latch's hold ended it.
@@ -8902,4 +8923,29 @@ describe('unavailable retry: nothing arms a persona\'s timer inside its latch re
     expect(h.controller.view(key)?.causes).toContain(UNAVAILABLE_RETRY_CAUSE_READ_ERROR)
     expectUntouched(h, other)
   })
+})
+
+
+test('a stopped retry owns no delayed missing-start confirmation or latch', async () => {
+  const h = makeRecoveryHarness({ harnessNow: true })
+  const key = h.keys[0]!
+  setOwnRowSettleServices({ clock: h.clock, effectiveWaitMs: () => 1500 })
+  try {
+    h.script({ statusResult: cannedStatusResult({ state: 'pending', launch_started_at: undefined }) })
+    h.controller.armPendingOnly(key)
+    await h.clock.advanceTo(h.controller.view(key)!.dueAt!)
+    expect(h.stub.calls.statusCalls).toHaveLength(1)
+    h.controller.stop(key, 'test caller stopped')
+    await h.clock.advance(1500)
+    await h.settle()
+    expect(h.stub.calls.statusCalls).toHaveLength(1)
+    expect(h.latch.isLatched(key)).toBe(false)
+    expect(h.episodeNotices).toEqual([])
+    expect(h.stub.calls.killCalls).toEqual([])
+    expect(h.stub.calls.spawnCalls).toEqual([])
+    expect(h.stub.calls.sendKeysCalls).toEqual([])
+  } finally {
+    setOwnRowSettleServices()
+    try { assertNoLeak(h.captured()) } finally { h.cleanup() }
+  }
 })

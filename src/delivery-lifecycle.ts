@@ -1,5 +1,6 @@
 /** Shared ownership of every automatic keystroke. */
 import { NOT_NOW_RETRY_MS } from './delivery-constants.ts'
+import { ownRowRetryReadGoes, runDetachedRecoveryAttempt, runOutsideAttempts } from './unavailable-retry.ts'
 
 export { NOT_NOW_RETRY_MS } from './delivery-constants.ts'
 export interface DeliveryClock {
@@ -91,15 +92,22 @@ export function createDeliveryLifecycle(options: {
     retire?.()
   }
   function arm(key: string, s: State): void {
+    if (!ownRowRetryReadGoes(key)) return
     cancel(s)
     // A retained control draft owns its continuation even if MCP connects
     // before Enter. The engine cannot append delivery text to that draft.
     if (stopped || s.disabled || s.coveredRun?.exhausted || s.inputHeld || !s.deferred || (s.running && !s.reconnectInput) || !reconnect) return
-    s.timer = clock.setTimeout(() => { s.timer = undefined; void api.retryReconnect(key).catch(error => options.onError?.(error)).finally(() => arm(key, s)) }, Math.max(1, s.deferred.dueAt - clock.now()))
+    // Accepted recovery belongs to this lifecycle. Native timers must not
+    // retain the initiating retry's authority after that retry stops.
+    const delayMs = Math.max(1, s.deferred.dueAt - clock.now())
+    s.timer = runOutsideAttempts(() => clock.setTimeout(() => {
+      s.timer = undefined
+      void api.retryReconnect(key).catch(error => options.onError?.(error)).finally(() => arm(key, s))
+    }, delayMs))
   }
   const api: DeliveryLifecycle = {
     beginCoveredReconnect(key, session) {
-      if (!api.active(key)) return undefined
+      if (!ownRowRetryReadGoes(key) || !api.active(key)) return undefined
       const s = state(key)
       if (!s.coveredRun || s.coveredRun.session !== session) { retireRun(s); s.coveredRun = { session, request: api.coveredReconnect(key) } }
       return s.coveredRun
@@ -112,7 +120,7 @@ export function createDeliveryLifecycle(options: {
       if (!api.coveredReconnect(key)) api.clearDeferred(key)
     },
     requestCoveredReconnect(key, identity, session) {
-      if (!api.active(key)) return
+      if (!ownRowRetryReadGoes(key) || !api.active(key)) return
       const s = state(key)
       if (s.coveredRun?.exhausted) return
       if (s.session !== undefined && s.session !== session) return
@@ -193,7 +201,7 @@ export function createDeliveryLifecycle(options: {
     clearReconnectInput(key) { state(key).reconnectInput = undefined },
     deferred(key) { const d = state(key).deferred; return d ? { due: clock.now() >= d.dueAt } : undefined },
     defer(key) {
-      if (stopped || state(key).disabled || state(key).coveredRun?.exhausted) return
+      if (!ownRowRetryReadGoes(key) || stopped || state(key).disabled || state(key).coveredRun?.exhausted) return
       const s = state(key)
       s.deferred = { dueAt: clock.now() + (s.coveredRun?.retryDelayMs ?? NOT_NOW_RETRY_MS[0]) }
       arm(key, s)
@@ -202,11 +210,12 @@ export function createDeliveryLifecycle(options: {
     engineRunning(key, running) { const s = state(key); s.running = running; if (running) s.disabled = false; arm(key, s) },
     setReconnect(callback) { reconnect = callback; for (const [key, s] of states) arm(key, s) },
     async retryReconnect(key) {
+      if (!ownRowRetryReadGoes(key)) return
       const s = state(key)
       if (stopped || s.disabled || s.coveredRun?.exhausted || s.inputHeld || !s.deferred || s.deferred.dueAt > clock.now() || !reconnect) return
       if (s.reconnecting) return s.reconnecting
       s.deferred.dueAt = clock.now() + (s.coveredRun?.retryDelayMs ?? NOT_NOW_RETRY_MS[0])
-      s.reconnecting = Promise.resolve().then(() => reconnect!(key)).finally(() => { s.reconnecting = undefined })
+      s.reconnecting = runDetachedRecoveryAttempt(key, () => Promise.resolve().then(() => reconnect!(key))).finally(() => { s.reconnecting = undefined })
       await s.reconnecting
     },
     setRecovery(callback) { recovery = callback },

@@ -1,4 +1,6 @@
 #!/usr/bin/env bun
+import { qualifyPersonaOwnRowRead, ownRowObservationAt } from './session-manager.ts'
+import { OwnRowSettleCancelled, closeOwnRowReads } from './own-row-settle.ts'
 import { openBusySendTimingStore, setBusySendTimingStore, launchedBusySendTiming } from './busy-send-timing.ts'
 import { createAdInputHoldStore, createAdInputHoldIo, type AdInputHoldStore } from './ad-input-holds.ts'
 import { clearDeliveredInputHold } from './ad-input-custody.ts'
@@ -326,6 +328,7 @@ import {
   createUnavailableRetryController,
   holdsLatchRecheckPermit,
   isInsideTimerRetry,
+  ownRowRetryReadGoes,
   runDetachedRecoveryAttempt,
   runOutsideAttempts,
   UNAVAILABLE_RETRY_CAUSE_ENVIRONMENT,
@@ -1611,6 +1614,7 @@ async function shutdown(reason: string, exitCode = 0): Promise<void> {
   // every latched persona's re-check timer stops and none is
   // armed again, so no re-check round is due after this; a round already in
   // its turn finishes and schedules nothing. Before the client is released.
+  closeOwnRowReads()
   latchRecheckTimers?.stopAll()
   // every persona's notice episodes end silently, which
   // cancels every tmux-unresponsive alert check and ends every
@@ -1876,8 +1880,13 @@ export function _buildIsSessionAliveAdapter(
     if (!persona) return LIVENESS_READING_DEAD
     if (!isSupportedPersona(persona)) return LIVENESS_READING_UNKNOWN
     const instance_id = personaInstanceId(key)
+    const at = ownRowObservationAt(key, { ...LIVENESS_STATUS_SITE, actGoes: () => getPersonaConfig()?.personas.some(p => p.key === key && isSupportedPersona(p)) === true })
     try {
-      const r = await getClient().status({ instance_id })
+      at.readOwnership!.check()
+      const client = getClient()
+      const read = () => client.status({ instance_id })
+      const r = await qualifyPersonaOwnRowRead(key, await read(), read, at)
+      at.readOwnership!.check()
       if (!getPersonaConfig()?.personas.some(p => p.key === key && isSupportedPersona(p))) return LIVENESS_READING_UNKNOWN
       // a `status` is not tmux-touching, so its success never
       // clears `tmux-unavailable`. It reads agent-director's store, so it
@@ -1888,13 +1897,14 @@ export function _buildIsSessionAliveAdapter(
       // latched the persona reads `unknown`. the same step
       // ends an old-life hold on cscb_<key> when the row reads `ended` or
       // `missing`; a live reading, `pending` included, keeps it.
-      if (applyOwnRowStatusStep(key, { result: r }, LIVENESS_STATUS_SITE)) return livenessLatchedReading()
+      if (applyOwnRowStatusStep(key, { result: r }, at)) return livenessLatchedReading()
       const reading = livenessReadingForStatus(r)
       if (reading.kind === LIVENESS_UNKNOWN) {
         console.error(`[slack] isSessionAlive: status answered a state CSCB does not know for persona=${key} — read as unknown, not dead`)
       }
       return reading
     } catch (err) {
+      if (err instanceof OwnRowSettleCancelled || !at.readOwnership!.current()) return LIVENESS_READING_UNKNOWN
       if (!getPersonaConfig()?.personas.some(p => p.key === key && isSupportedPersona(p))) return LIVENESS_READING_UNKNOWN
       // inside a restart run (a recovery attempt) a status
       // error arms the persona's retry timer, whatever the reading below.
@@ -1908,7 +1918,7 @@ export function _buildIsSessionAliveAdapter(
       // (the own-row `status` step) and reads `unknown`, never `dead`.
       // the same step ends an old-life hold on cscb_<key> on
       // `ErrSpawnNotFound` (no row); any other error keeps it.
-      if (applyOwnRowStatusStep(key, { thrown: err }, LIVENESS_STATUS_SITE)) return livenessLatchedReading()
+      if (applyOwnRowStatusStep(key, { thrown: err }, at)) return livenessLatchedReading()
       return statusErrorReading(key, err)
     }
   }
@@ -2100,34 +2110,45 @@ export function _buildReconnectSessionAdapter(
 ):(key: string) => Promise<'success' | ReconnectEscalateDead | 'transient' | 'pending'> {
   // `key` is the persona key.
   const run: (key: string) => Promise<'success' | ReconnectEscalateDead | 'transient' | 'pending' | 'retry-disabled' | 'confirmation-cancelled'> = async (key: string) => {
+    if (!ownRowRetryReadGoes(key)) return 'confirmation-cancelled'
     if (stopExpiredCoveredReconnect(key)) return 'retry-disabled'
     prepareSubmissionInput(key)
     const upgrade = await inspectPersonaUpgrade(key, getPersona?.(key) ?? appliedPersona(key))
+    if (!ownRowRetryReadGoes(key)) return 'confirmation-cancelled'
     if (upgrade !== 'current') { if (!isLiveRowSequenceRunning(key)) deliveryLifecycle?.defer(key); return 'transient' }
     if (getSessionByPersona(key)?.connected === true && !deliveryLifecycle?.reconnectInput(key) && !deliveryLifecycle?.inputHeld(key) && !deliveryLifecycle?.coveredReconnect(key) && !deliveryLifecycle?.coveredReconnectRun(key)) { deliveryLifecycle?.clearDeferred(key); return 'success' }
     if (deliveryLifecycle?.owner(key) !== undefined && deliveryLifecycle.owner(key) !== 'free') { deliveryLifecycle.defer(key); return 'transient' }
-    if (deliveryLifecycle && !await deliveryLifecycle.recoverBeforeReconnect(key)) { if (!isLiveRowSequenceRunning(key)) deliveryLifecycle.defer(key); return 'transient' }
+    const recovered = !deliveryLifecycle || await deliveryLifecycle.recoverBeforeReconnect(key)
+    if (!ownRowRetryReadGoes(key)) return 'confirmation-cancelled'
+    if (!recovered) { if (!isLiveRowSequenceRunning(key)) deliveryLifecycle?.defer(key); return 'transient' }
     let state: string
     // a `pending` row's raw launch start, for `deferPendingRow`.
     let launchStartedAt: string | undefined
+    const at = ownRowObservationAt(key, RECONNECT_STATUS_SITE)
     try {
+      at.readOwnership!.check()
       const instance_id = personaInstanceId(key)
-      const st = await withOutageDetection(key, undefined, 'status', (client) =>
-        client.status({ instance_id }),
-      )
+      let readClient: ReturnType<typeof getClient> | undefined
+      const read = () => withOutageDetection(key, undefined, 'status', (client) => {
+        readClient = client
+        return client.status({ instance_id })
+      }, { ...(readClient ? { client: readClient } : {}), isShuttingDown: () => !at.readOwnership!.current() })
+      const st = await qualifyPersonaOwnRowRead(key, await read(), read, at)
+      at.readOwnership!.check()
       // the own-row rules over this answer; a read that
       // latched the persona types nothing. the same step ends
       // an old-life hold on cscb_<key> when the row reads `ended` or
       // `missing`; a live reading, `pending` included, keeps it.
-      if (applyOwnRowStatusStep(key, { result: st }, RECONNECT_STATUS_SITE)) return reconnectLatchedByRead()
+      if (applyOwnRowStatusStep(key, { result: st }, at)) return reconnectLatchedByRead()
       state = st.state
       launchStartedAt = pendingLaunchStartOf(st)
     } catch (err) {
+      if (err instanceof OwnRowSettleCancelled || !at.readOwnership!.current()) return 'transient'
       // an UNUSABLE NAME answer latches the persona
       // (the own-row `status` step); nothing is typed. the
       // same step ends an old-life hold on cscb_<key> on `ErrSpawnNotFound`
       // (no row); any other error keeps it.
-      if (applyOwnRowStatusStep(key, { thrown: err }, RECONNECT_STATUS_SITE)) return reconnectLatchedByRead()
+      if (applyOwnRowStatusStep(key, { thrown: err }, at)) return reconnectLatchedByRead()
       // nothing is known about the session, so nothing is typed.
       console.error(reconnectStatusCheckFailedLine(key, describeAdFailureForLog(err)))
       return 'transient'
@@ -2203,6 +2224,7 @@ export function _buildReconnectSessionAdapter(
     // the reconnect's last read is this adapter's
     // `status` read; the fresh waiting row still decides before keys.
     const result = await reconnectMcpWithCause(key, latchRowStateRead(state))
+    if (!ownRowRetryReadGoes(key)) return 'confirmation-cancelled'
     if (result.outcome === 'ok') return 'success'
     if (result.outcome === 'connection-unconfirmed') return result.cancelled ? 'confirmation-cancelled' : 'transient'
     if (result.outcome === 'transient' && result.retryDisabled) return 'retry-disabled'
@@ -2227,6 +2249,7 @@ export function _buildReconnectSessionAdapter(
       // so no re-probe, kill or relaunch follows.
       const verdict = escalateDeadVerdictOfCause(result.deadCause)
       const sweep = await sweepDeadTmuxChannelWithCause(key, verdict)
+      if (!ownRowRetryReadGoes(key)) return 'confirmation-cancelled'
       if (sweep.refused) return 'transient'
       // the answer carries the verdict swept with;
       // only `dead-session` (`tmux-gone`) is dead evidence. A refusal as not
@@ -2238,8 +2261,10 @@ export function _buildReconnectSessionAdapter(
     return 'transient'
   }
   return async key => {
+    if (!ownRowRetryReadGoes(key)) return 'transient'
     if (deliveryLifecycle?.deferred(key)) deliveryLifecycle.defer(key)
     const result = await run(key)
+    if (!ownRowRetryReadGoes(key)) return 'transient'
     // An invalidated typed waiter owns neither an old nor a newer deferral.
     if (result === 'confirmation-cancelled') return 'transient'
     if (result === 'retry-disabled') { if (!deliveryLifecycle?.coveredReconnect(key) && !deliveryLifecycle?.coveredReconnectRun(key)) deliveryLifecycle?.clearDeferred(key); return 'transient' }
@@ -2523,6 +2548,7 @@ async function promptRowReconnectVerdict(
     lastRead: latchRowStateRead(state),
     site: PROMPT_ROW_PANE_READ_SITE,
   })
+  if (!ownRowRetryReadGoes(key)) return 'transient'
   if (read.kind === 'skipped') return 'transient'
   if (read.kind === PANE_READ_LATCHED) {
     console.error(promptRowLatchedLine(key, state))
@@ -2579,6 +2605,7 @@ async function promptRowDeferral(
   noNotice = false,
 ): Promise<ReconnectEscalateDead | 'transient'> {
   const deferral = await checkPromptRowDeferral(key, state)
+  if (!ownRowRetryReadGoes(key)) return 'transient'
   if (deferral === 'escalate') return escalateDeadWith(DEAD_SESSION_CAUSE_ROW_READ_FINISHED)
   if (deferral === 'refused') return 'transient'
   // latched after the sweep (its line is logged there): no notice.
@@ -2856,6 +2883,7 @@ async function escalateRowWithNoPane(
   verdict: EscalateDeadVerdict,
   latchedNow: () => boolean,
 ): Promise<ReconnectEscalateDead | 'transient'> {
+  if (!ownRowRetryReadGoes(key)) return 'transient'
   if (latchedNow()) return 'transient'
   const sweep = await sweepDeadTmuxChannelWithCause(key, verdict)
   return sweep.refused ? 'transient' : escalateDeadWith(verdict)
@@ -3591,6 +3619,7 @@ export async function main(): Promise<void> {
   // bound below), and shutdown() stops every timer. The health tick is not
   // handed it.
   const latchRecheck = buildLatchRecheck({
+    wakeDelivery: key => deliveryQueueWake.wake(key),
     latch: conflictLatch,
     clock: SYSTEM_PERSONA_CONNECTION_CLOCK,
     intervalMs: testTimers.latchRecheckIntervalMs,
@@ -4019,7 +4048,7 @@ export async function main(): Promise<void> {
   deliveryEngines = createDeliveryEngines({
     queue: deliveryQueue!, lifecycle: deliveryLifecycle, inputHolds,
     clientFor: key => { prepareInputHold(key); return deliveryClients!.clientFor(key) },
-    call: (key, verb, client, run) => withOutageDetection(key, undefined, verb, c => run(c), { client: client as Client, armsNothing: { personaConfigured: () => !!getAppliedPersona(key) } }),
+    call: (key, verb, client, run, current) => withOutageDetection(key, undefined, verb, c => run(c), { client: client as Client, isShuttingDown: () => shuttingDown || current?.() === false, armsNothing: { personaConfigured: () => !!getAppliedPersona(key) } }),
     instanceId: personaInstanceId,
     busySendTiming: launchedBusySendTiming,
     persona: key => { const p = getAppliedPersona(key); return p ? { cwd: p.working_directory } : undefined },
@@ -4031,13 +4060,13 @@ export async function main(): Promise<void> {
     // is still acknowledging it. Only post-ack intake/recovery may start
     // name lookups; an unfixed head waits for that owner's durable wake.
     prepare: (key, item) => deliveryPreparation!.owns(key, item.accepted.seq) ? deliveryPreparation!.prepare(key, item) : Promise.resolve(),
-    onRow: (key, row) => {
-      const held = applyDeliveryOwnRowRead(key, row)
-      if (!held) void replyReminders?.observe(key, row)
+    onRow: (key, row, observation) => {
+      const held = applyDeliveryOwnRowRead(key, row, observation)
+      if (!held && ownRowRetryReadGoes(key)) void replyReminders?.observe(key, row)
       return held
     },
     inspectUpgrade: (key, _row, client, beforeCall) => deliveryScope.run(key, client as Client, beforeCall, async () => { await inspectPersonaUpgrade(key, getAppliedPersona(key)) }),
-    refreshTranscript: (key, client, beforeCall) => deliveryScope.run(key, client as Client, beforeCall, () => refreshDeliveryTranscript(key)),
+    refreshTranscript: (key, client, beforeCall, current) => deliveryScope.run(key, client as Client, beforeCall, () => refreshDeliveryTranscript(key, current)),
     onKeyError: handleDeliveryKeyError,
     onSubmissionUnconfirmed: (key, facts, row) => {
       console.error(buildAdInputOutcomeLine({ personaRef: key, site: 'delivery', facts, state: row.state }))
@@ -4072,13 +4101,19 @@ export async function main(): Promise<void> {
   replyReminders = createReplyReminders({
     queue: deliveryQueue!,
     getRow: async (key, current) => {
+      const at = ownRowObservationAt(key, { site: 'reply reminder', what: 'get', actGoes: current })
       try {
+        at.readOwnership!.check()
         const client = await deliveryClients!.clientFor(key)
         if (!current()) return undefined
-        const row = await withOutageDetection(key, undefined, 'get', c => c.get({ instance_id: personaInstanceId(key) }), { client: client as Client, armsNothing: { personaConfigured: () => !!getAppliedPersona(key) } })
+        at.readOwnership!.check()
+        const read = () => withOutageDetection(key, undefined, 'get', c => c.get({ instance_id: personaInstanceId(key) }), { client: client as Client, isShuttingDown: () => !at.readOwnership!.current() || !current(), armsNothing: { personaConfigured: () => !!getAppliedPersona(key) } })
+        const row = await qualifyPersonaOwnRowRead(key, await read(), read, at)
+        at.readOwnership!.check()
         if (!current()) return undefined
-        return applyDeliveryOwnRowRead(key, row) ? undefined : row
+        return applyDeliveryOwnRowRead(key, row, at.observation) ? undefined : row
       } catch (error) {
+        if (error instanceof OwnRowSettleCancelled || !at.readOwnership!.current()) return undefined
         if (!current()) return undefined
         await handleDeliveryReadError(key, error, 'get')
         throw error

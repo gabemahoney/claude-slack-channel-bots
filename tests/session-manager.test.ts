@@ -1,3 +1,4 @@
+import { confirmedPendingReads } from './test-helpers/confirmed-pending-reads.ts'
 import { createBusySendTimingStore, setBusySendTimingStore, launchedBusySendTiming } from '../src/busy-send-timing.ts'
 import { errDeliveryMissing, errDeliveryUnsupported } from './test-helpers/agent-director-stub.ts'
 import { deliveryLaunchFailureNameOf } from '../src/ad-error-class.ts'
@@ -4475,7 +4476,7 @@ describe('reconcileOrphans: the start sweep by persona kills its live strays wit
       ['answers a survivor-naming ErrTmuxKillFailed, then a read of ended ends the tries', () => {
         const survivor = survivorNaming('sweep-survivor-then-ended')
         return {
-          script: { killQueue: [cannedErr(survivor)], statusQueue: [cannedOk(cannedStatusResult({ state: 'ended' }))] },
+          script: { killQueue: [cannedErr(survivor)], statusQueue: confirmedPendingReads([cannedOk(cannedStatusResult({ state: 'ended' }))]) },
           standing: { kind: KILL_OUTCOME_ROW_FINISHED, read: KILL_ROW_FINISHED_ENDED },
           tries: 1,
           reads: 1,
@@ -5735,7 +5736,7 @@ describe('reconcileOrphans: the start sweep by persona kills its live strays wit
         ],
         [
           'the status read between the tries answers CONFIG, the shutdown begun as it was made',
-          () => ({ killQueue: [cannedErr(errTmuxUnresponsive('kill')), cannedOk(cannedKillResult(true))], statusQueue: [cannedErr(errConfigMalformed())] }),
+          () => ({ killQueue: [cannedErr(errTmuxUnresponsive('kill')), cannedOk(cannedKillResult(true))], statusQueue: confirmedPendingReads([cannedErr(errConfigMalformed())]) }),
           (h) => h.stub.calls.statusCalls.length > 0,
           AD_ERROR_CLASS_CONFIG,
           'status read between kill tries',
@@ -7169,7 +7170,7 @@ describe('ErrTmuxSendKeys at the reconnect + reconnect outcome', () => {
         cannedErr<import('agent-director').SpawnResult>(errInstanceIdCollision()),
         cannedOk<StubSpawnResult>({ instance_id: 'cscb_C' } as import('agent-director').SpawnResult),
       ],
-      getQueue: [cannedOk(personaRow(cfg, 'C', { state: 'waiting' })), cannedOk(personaRow(cfg, 'C', { state: 'waiting' })), cannedOk(personaRow(cfg, 'C', { state: 'waiting' }))],
+      getQueue: confirmedPendingReads([cannedOk(personaRow(cfg, 'C', { state: 'waiting' })), cannedOk(personaRow(cfg, 'C', { state: 'waiting' })), cannedOk(personaRow(cfg, 'C', { state: 'waiting' }))]),
       getResult: personaRow(cfg, 'C', { state: LIVENESS_DEAD_ROW_ENDED }),
       sendKeysError: errTmuxSendKeys(),
       resumeError: errSpawnNotResumable(), // stale `waiting` row rejects resume
@@ -7809,7 +7810,7 @@ describe('findMissing-before-resume on dead-session recovery', () => {
         cannedErr<import('agent-director').SpawnResult>(errInstanceIdCollision()),
         cannedOk<StubSpawnResult>({ instance_id: 'cscb_C' } as import('agent-director').SpawnResult),
       ],
-      getQueue: [cannedOk(personaRow(cfg, 'C', { state: 'waiting' }))],
+      getQueue: confirmedPendingReads([cannedOk(personaRow(cfg, 'C', { state: 'waiting' }))]),
       getResult: personaRow(cfg, 'C', { state: LIVENESS_DEAD_ROW_ENDED }),
       sendKeysError: errTmuxSendKeys(),
       findMissingError: errUnusableName(),
@@ -7949,10 +7950,10 @@ describe('waitForWaitingAndReconnect up-front findMissing sweep → fast dead-se
     installStub({
       findMissingCalls,
       findMissingError: errUnusableName(),
-      statusQueue: [
+      statusQueue: confirmedPendingReads([
         cannedOk(cannedStatusResult({ state: 'working' })),
         cannedOk(cannedStatusResult({ state: 'waiting' })),
-      ],
+      ]),
     })
     const cfg = applyFixtureConfig(makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 }))
     confirmAcceptedTypedEnter('C', personaOf(cfg, 'C').working_directory)
@@ -8015,10 +8016,10 @@ describe('waitForWaitingAndReconnect up-front findMissing sweep → fast dead-se
     installStub({
       findMissingCalls,
       findMissingError: errUnusableName(),
-      statusQueue: [
+      statusQueue: confirmedPendingReads([
         cannedOk(cannedStatusResult({ state: 'working' })),
         cannedOk(cannedStatusResult({ state: 'waiting' })),
-      ],
+      ]),
     })
     const cfg = applyFixtureConfig(makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 }))
 
@@ -9686,7 +9687,7 @@ describe('ErrJsonlMissing amnesia diagnostic + honest counters', () => {
     const readLog = captureStartupErrors()
     const cfg = applyFixtureConfig(makeStandInPersonaConfig({ [CH]: { working_directory: CWD } }, fixtureDir)), calls = newLadderCalls()
     installStub({ ...calls, spawnQueue: [cannedErr(errInstanceIdCollision()), cannedOk({ instance_id: personaInstanceId(CH) })],
-      getQueue: [cannedOk(personaRow(cfg, CH, { state: 'ended' })), cannedErr(errSpawnNotFound())], resumeError: errJsonlMissing() })
+      getQueue: confirmedPendingReads([cannedOk(personaRow(cfg, CH, { state: 'ended' })), cannedErr(errSpawnNotFound())]), resumeError: errJsonlMissing() })
     expect(await spawnForPersona(personaOf(cfg, CH), cfg, true)).toEqual({ key: CH, action: 'fresh-after-inconclusive-amnesia' })
     expect(countStartupEntries(readLog(), JSONL_DIAGNOSIS_INCONCLUSIVE_ENTRY_CLASS)).toBe(1)
     expect(calls.deleteCalls).toEqual([])
@@ -10750,7 +10751,7 @@ describe('killPersonaInstanceForTeardown: the persona teardown\'s bounded, check
     ['ErrSpawnNotFound', cannedErr(errSpawnNotFound()), KILL_ROW_FINISHED_NO_ROW],
   ])('a read between tries answering %s ends the tries as the row-finished success, with no further kill', async (_what, read, finished) => {
     const { h, p, b } = buildRecoveryCase()
-    h.script({ killError: errTmuxUnresponsive('kill'), statusQueue: [read] })
+    h.script({ killError: errTmuxUnresponsive('kill'), statusQueue: confirmedPendingReads([read]) })
 
     const result = await teardownKill(h, p, b, 1, 1)
 
@@ -10795,7 +10796,7 @@ describe('killPersonaInstanceForTeardown: the persona teardown\'s bounded, check
     const { h, p, b } = buildRecoveryCase()
     const err = make()
     const unavailable = errTmuxUnresponsive('kill')
-    h.script({ killError: unavailable, statusQueue: [cannedErr(err)] })
+    h.script({ killError: unavailable, statusQueue: confirmedPendingReads([cannedErr(err)]) })
 
     const result = await teardownKill(h, p, b, KILL_RETRY_TRIES, KILL_RETRY_TRIES - 1)
 
@@ -10815,7 +10816,7 @@ describe('killPersonaInstanceForTeardown: the persona teardown\'s bounded, check
     const { h, p, b } = buildRecoveryCase()
     const configErr = errConfigMalformed()
     const unavailable = errTmuxUnresponsive('kill')
-    h.script({ killError: unavailable, statusQueue: [cannedErr(configErr)] })
+    h.script({ killError: unavailable, statusQueue: confirmedPendingReads([cannedErr(configErr)]) })
     if (!configured) h.remove(p)
 
     const result = await teardownKill(h, p, b, KILL_RETRY_TRIES, KILL_RETRY_TRIES - 1)
@@ -10835,7 +10836,7 @@ describe('killPersonaInstanceForTeardown: the persona teardown\'s bounded, check
     const { h, p, b } = buildRecoveryCase()
     const configErr = errConfigMalformed()
     const unavailable = errTmuxUnresponsive('kill')
-    h.script({ killError: unavailable, statusQueue: [cannedOk(cannedStatusResult({ state: 'pending' })), cannedErr(configErr)] })
+    h.script({ killError: unavailable, statusQueue: confirmedPendingReads([cannedOk(cannedStatusResult({ state: 'pending' })), cannedErr(configErr)]) })
 
     const result = await teardownKill(h, p, b, 2, 2)
 
@@ -11697,7 +11698,7 @@ const RECONNECT_SITES: readonly LadderSite[] = [
     name: 'the reconnect of a working row once its wait reads it waiting',
     verb: 'send-keys',
     setup: fastPolls,
-    script: (h, p, err) => ({ ...collided(h, p, { state: 'waiting' }), getQueue: [cannedOk(harnessRow(h, p, { state: 'working' }))], statusResult: cannedStatusResult({ state: 'waiting' }), sendKeysError: err }),
+    script: (h, p, err) => ({ ...collided(h, p, { state: 'waiting' }), getQueue: confirmedPendingReads([cannedOk(harnessRow(h, p, { state: 'working' }))]), statusResult: cannedStatusResult({ state: 'waiting' }), sendKeysError: err }),
     calls: ladderCallsOf({ spawn: 1, sendKeys: 1 }),
     reconnectBranch: 'working',
   },
@@ -11714,7 +11715,7 @@ function jsonlMissingDiagnosisGets(
 ): RecoveryStubScript {
   return {
     spawnQueue: [cannedErr(errInstanceIdCollision())],
-    getQueue: [cannedOk(harnessRow(h, persona, { state: 'ended' })), diagnosis],
+    getQueue: confirmedPendingReads([cannedOk(harnessRow(h, persona, { state: 'ended' })), diagnosis]),
     resumeError: errJsonlMissing(),
   }
 }
@@ -12066,12 +12067,12 @@ describe('the live-row sequence\'s kill of a row read live at a replacement site
     ['P\'s own row pending with no launch start', cannedOk(cannedStatusResult({ state: 'pending', launch_started_at: SAMPLE_LAUNCH_START_NONE })), { latchCase: LATCH_CASE_LAUNCH_START_NOT_RECORDED, rowState: latchRowStateRead('pending') }],
   ])('a read between tries answering %s latches P and ends the tries with no further kill: the sequence stops for the latch; no get, launch or delete, nothing armed', async (_label, read, record) => {
     const { h, p } = buildRecoveryCase()
-    scriptLiveRowElsewhere(h, p, { killError: errTmuxUnresponsive('kill'), statusQueue: [read] })
+    scriptLiveRowElsewhere(h, p, { killError: errTmuxUnresponsive('kill'), statusQueue: confirmedPendingReads([read]) })
 
     expect(await launchThroughSequence(h, p)).toMatchObject({ kind: LIVE_ROW_OUTCOME_STOPPED, reason: LIVE_ROW_STOP_LATCHED })
 
     expect(ladderCallsMade(h)).toEqual(ladderCallsOf({ spawn: 1, kill: 1 }))
-    expect(h.stub.calls.statusCalls).toHaveLength(1)
+    expect(h.stub.calls.statusCalls).toHaveLength(read.kind === 'resolve' ? 2 : 1)
     expect(h.stub.calls.getCalls).toHaveLength(1)
     expect(h.latch.record(p)).toMatchObject(record)
     expect(h.triggers.filter((t) => t.kind === UNAVAILABLE_RETRY_CAUSE_UNAVAILABLE)).toEqual([])
@@ -12191,11 +12192,11 @@ describe('the kill-failure alert at the live-row sequence\'s kill of a row read 
   // cause (a read inside the sequence's attempt) and the reuse
   // spawn's pending-only watch.
   test.each<[string, RecoveryStubScript, number, readonly string[]]>([
-    ['a read of ended', { statusQueue: [cannedOk(cannedStatusResult({ state: 'ended' }))] }, 1, []],
-    ['a read of missing', { statusQueue: [cannedOk(cannedStatusResult({ state: 'missing' }))] }, 1, []],
-    ['a read answering ErrSpawnNotFound', { statusQueue: [cannedErr(errSpawnNotFound())] }, 1, []],
+    ['a read of ended', { statusQueue: confirmedPendingReads([cannedOk(cannedStatusResult({ state: 'ended' }))]) }, 1, []],
+    ['a read of missing', { statusQueue: confirmedPendingReads([cannedOk(cannedStatusResult({ state: 'missing' }))]) }, 1, []],
+    ['a read answering ErrSpawnNotFound', { statusQueue: confirmedPendingReads([cannedErr(errSpawnNotFound())]) }, 1, []],
     ['a second try\'s success with kill_sent true after a live read', { killQueue: [cannedErr(survivorErr()), cannedOk(cannedKillResult(true))] }, 2, []],
-    ['a second try\'s success with kill_sent true after a failed read', { killQueue: [cannedErr(survivorErr()), cannedOk(cannedKillResult(true))], statusQueue: [cannedErr(errCallTimeout('status'))] }, 2, [UNAVAILABLE_RETRY_CAUSE_UNAVAILABLE]],
+    ['a second try\'s success with kill_sent true after a failed read', { killQueue: [cannedErr(survivorErr()), cannedOk(cannedKillResult(true))], statusQueue: confirmedPendingReads([cannedErr(errCallTimeout('status'))]) }, 2, [UNAVAILABLE_RETRY_CAUSE_UNAVAILABLE]],
     ['a second try\'s success with kill_sent false', { killQueue: [cannedErr(survivorErr()), cannedOk(cannedKillResult(false))] }, 2, []],
     ['a second try answering ErrSpawnNotFound', { killQueue: [cannedErr(survivorErr()), cannedErr(errSpawnNotFound())] }, 2, []],
   ])('a survivor-naming ErrTmuxKillFailed, then %s: one survivor version at P\'s destination quoting it, posted before the sequence\'s reuse spawn, which follows; no kill-failure episode opens', async (_label, script, kills, armed) => {
@@ -12220,12 +12221,12 @@ describe('the kill-failure alert at the live-row sequence\'s kill of a row read 
   test('after the survivor version, a later ordinary kill failure for P still posts its alert', async () => {
     const { h, p } = buildRecoveryCase()
     const survivor = survivorErr()
-    scriptLiveRowElsewhere(h, p, { killQueue: [cannedErr(survivor)], statusQueue: [cannedOk(cannedStatusResult({ state: 'ended' }))] })
+    scriptLiveRowElsewhere(h, p, { killQueue: [cannedErr(survivor)], statusQueue: confirmedPendingReads([cannedOk(cannedStatusResult({ state: 'ended' }))]) })
     await launchThroughSequence(h, p)
 
     const err = errTmuxKillFailed(undefined, 'no-session-no-kill')
     // An authoritative live-row replacement still performs its own checked kill.
-    scriptLiveRowElsewhere(h, p, { killQueue: [], killError: err, statusQueue: [], statusError: undefined })
+    scriptLiveRowElsewhere(h, p, { killQueue: [], killError: err, statusQueue: confirmedPendingReads([]), statusError: undefined })
     await launchThroughSequence(h, p)
 
     expect(h.episodeNotices).toEqual([killFailureNotice(p, survivorAlertContent(p, survivor)), killFailureNotice(p, ordinaryAlertContent(p, { last: err }))])
@@ -12243,7 +12244,7 @@ describe('the kill-failure alert at the live-row sequence\'s kill of a row read 
   ])('%s, then a read between tries that latches P: no second kill; P\'s hold post, then one ordinary alert quoting that description with the latched closing; no retry timer for P', async (_label, makeErr, read) => {
     const { h, p } = buildRecoveryCase()
     const err = makeErr()
-    scriptLiveRowElsewhere(h, p, { killQueue: [cannedErr(err)], statusQueue: [read] })
+    scriptLiveRowElsewhere(h, p, { killQueue: [cannedErr(err)], statusQueue: confirmedPendingReads([read]) })
 
     expect(await launchThroughSequence(h, p)).toMatchObject({ kind: LIVE_ROW_OUTCOME_STOPPED, reason: LIVE_ROW_STOP_LATCHED })
 
@@ -12257,7 +12258,7 @@ describe('the kill-failure alert at the live-row sequence\'s kill of a row read 
   // than ErrTmuxKillFailed calls for no alert.
   test('an ErrTmuxUnresponsive first try with no survivor-naming failure, then a read that latches P: no second kill and no alert of either version; P latched with its own post only', async () => {
     const { h, p } = buildRecoveryCase()
-    scriptLiveRowElsewhere(h, p, { killQueue: [cannedErr(errTmuxUnresponsive('kill'))], statusQueue: [cannedErr(errUnusableName())] })
+    scriptLiveRowElsewhere(h, p, { killQueue: [cannedErr(errTmuxUnresponsive('kill'))], statusQueue: confirmedPendingReads([cannedErr(errUnusableName())]) })
 
     expect(await launchThroughSequence(h, p)).toMatchObject({ kind: LIVE_ROW_OUTCOME_STOPPED, reason: LIVE_ROW_STOP_LATCHED })
 
@@ -12273,7 +12274,7 @@ describe('the kill-failure alert at the live-row sequence\'s kill of a row read 
   test('a survivor-naming ErrTmuxKillFailed, then a read of ended with P removed from the applied configuration meanwhile: one persona-kill-survivor entry with the recovery context; nothing posted', async () => {
     const { h, p } = buildRecoveryCase()
     const survivor = survivorErr()
-    scriptLiveRowElsewhere(h, p, { killQueue: [cannedErr(survivor)], statusQueue: [cannedOk(cannedStatusResult({ state: 'ended' }))] })
+    scriptLiveRowElsewhere(h, p, { killQueue: [cannedErr(survivor)], statusQueue: confirmedPendingReads([cannedOk(cannedStatusResult({ state: 'ended' }))]) })
     const status = h.stub.client.status.bind(h.stub.client)
     h.stub.client.status = async (params) => {
       try {
@@ -12635,7 +12636,7 @@ describe('the shared own-row status and get reads end P\'s kill-failure episode,
     const alert = killFailureNotice(p, ordinaryAlertContent(p, { last: err }))
     expect(h.episodeNotices).toEqual([alert])
     expect(h.killFailureOpen(p)).toBe(true)
-    h.script({ statusQueue: [], killError: undefined })
+    h.script({ statusQueue: confirmedPendingReads([]), killError: undefined })
     return alert
   }
 
@@ -13230,7 +13231,7 @@ const LATCH_SPAWN_SITES: readonly LatchSite[] = [
     verb: 'spawn',
     script: (h, p, err) => ({
       spawnQueue: [cannedErr(errInstanceIdCollision()), cannedErr(err)],
-      getQueue: [cannedOk(harnessRow(h, p, { state: 'ended' })), cannedOk(harnessRow(h, p, { state: 'missing' }))],
+      getQueue: confirmedPendingReads([cannedOk(harnessRow(h, p, { state: 'ended' })), cannedOk(harnessRow(h, p, { state: 'missing' }))]),
       resumeError: errJsonlMissing(),
     }),
     calls: ladderCallsOf({ spawn: 2, resume: 1 }),
@@ -13556,7 +13557,7 @@ describe('a CONFLICT at any spawn or resume of the collision ladder latches the 
     const row = reuseSpawnScanRows()[0]!
     const script: RecoveryStubScript = {
       spawnQueue: [cannedErr(errInstanceIdCollision()), cannedErr(row.build())],
-      getQueue: [cannedOk(harnessRow(h, harnessPersona(h, p), { state: 'ended' })), cannedErr(errSpawnNotFound())],
+      getQueue: confirmedPendingReads([cannedOk(harnessRow(h, harnessPersona(h, p), { state: 'ended' })), cannedErr(errSpawnNotFound())]),
       resumeError: errJsonlMissing(),
     }
     h.script(script)
@@ -15052,7 +15053,7 @@ describe('after a run the server makes, one get of each configured persona\'s ow
 
     await reconcileOrphans(h.config)
 
-    expect(getIds(h)).toEqual([SWEPT_OLD_ID, personaInstanceId(p)])
+    expect(getIds(h)).toEqual([SWEPT_OLD_ID, personaInstanceId(p), personaInstanceId(p)])
     expect(postRunReadsOf(h)).toBe(`persona=${p} latched`)
     expectLatchedOnce(h, p, launchStartLatch(p, row))
     expect(sweptRowBuckets(h.errors)).toEqual(['missing'])
@@ -15070,12 +15071,12 @@ describe('a persona latched by a run\'s get stops its caller\'s path', () => {
     const persona = harnessPersona(h, p)
     h.script({
       spawnQueue: [cannedErr(errInstanceIdCollision())],
-      getQueue: [
+      getQueue: confirmedPendingReads([
         cannedOk(harnessRow(h, persona, { state: 'waiting' })),
         cannedOk(harnessRow(h, persona, { state: 'waiting' })),
         cannedOk(harnessRow(h, persona, { state: 'waiting' })),
         cannedOk(harnessRow(h, persona, { state: 'waiting', liveness_note: provenanceNote })),
-      ],
+      ]),
       sendKeysError: errTmuxSendKeys(),
       findMissingResult: unverifiedRowsOf(p),
     })
@@ -15095,10 +15096,10 @@ describe('a persona latched by a run\'s get stops its caller\'s path', () => {
     const persona = harnessPersona(h, p)
     h.script({
       spawnQueue: [cannedErr(errInstanceIdCollision())],
-      getQueue: [
+      getQueue: confirmedPendingReads([
         cannedOk(harnessRow(h, persona, { state: 'check_permission' })),
         cannedOk(harnessRow(h, persona, { state: 'check_permission', liveness_note: provenanceNote })),
-      ],
+      ]),
       findMissingResult: unverifiedRowsOf(p),
     })
     const order = recordCallOrder(h)
@@ -15159,7 +15160,7 @@ describe('a failed post-run get of the caller\'s own row stops the caller\'s att
   function b4dkPostRunGet(h: RecoveryHarness, p: string, err: Error): RecoveryStubScript {
     return {
       spawnQueue: [cannedErr(errInstanceIdCollision())],
-      getQueue: [cannedOk(harnessRow(h, harnessPersona(h, p), { state: 'waiting' })), cannedOk(harnessRow(h, harnessPersona(h, p), { state: 'waiting' })), cannedOk(harnessRow(h, harnessPersona(h, p), { state: 'waiting' })), cannedErr(err)],
+      getQueue: confirmedPendingReads([cannedOk(harnessRow(h, harnessPersona(h, p), { state: 'waiting' })), cannedOk(harnessRow(h, harnessPersona(h, p), { state: 'waiting' })), cannedOk(harnessRow(h, harnessPersona(h, p), { state: 'waiting' })), cannedErr(err)]),
       sendKeysError: errTmuxSendKeys(),
       findMissingResult: unverifiedRowsOf(p),
     }
@@ -16401,18 +16402,18 @@ const LAUNCH_START_GET_SITES: readonly LaunchStartGetSite[] = [
   {
     name: 'the collision get',
     script: (_h, _p, row) => ({ spawnQueue: [cannedErr(errInstanceIdCollision())], getResult: row }),
-    order: ['spawn', 'get'],
+    order: ['spawn', 'get', 'get'],
     whole: true,
     calls: ladderCallsOf({ spawn: 1 }),
-    gets: 1,
+    gets: 2,
   },
   {
     name: 'the ErrJsonlMissing diagnosis get (the collision get read ended)',
     script: (h, p, row) => jsonlMissingDiagnosisGets(h, p, cannedOk(row)),
-    order: ['spawn', 'get', 'resume', 'get'],
+    order: ['spawn', 'get', 'resume', 'get', 'get'],
     whole: true,
     calls: ladderCallsOf({ spawn: 1, resume: 1 }),
-    gets: 2,
+    gets: 3,
   },
 
   {
@@ -16421,14 +16422,14 @@ const LAUNCH_START_GET_SITES: readonly LaunchStartGetSite[] = [
     name: 'the get after unverified_ids (the sweep before resume)',
     script: (h, p, row) => ({
       spawnQueue: [cannedErr(errInstanceIdCollision())],
-      getQueue: [cannedOk(harnessRow(h, p, { state: 'waiting' })), cannedOk(harnessRow(h, p, { state: 'waiting' })), cannedOk(harnessRow(h, p, { state: 'waiting' })), cannedOk(row)],
+      getQueue: confirmedPendingReads([cannedOk(harnessRow(h, p, { state: 'waiting' })), cannedOk(harnessRow(h, p, { state: 'waiting' })), cannedOk(harnessRow(h, p, { state: 'waiting' })), cannedOk(row)]),
       sendKeysError: errTmuxSendKeys(),
       findMissingResult: unverifiedRowsOf(p.key),
     }),
-    order: ['findMissing', 'get'],
+    order: ['findMissing', 'get', 'get'],
     whole: false,
     calls: ladderCallsOf({ spawn: 1, sendKeys: 1 }),
-    gets: 4,
+    gets: 5,
   },
 ]
 
@@ -16474,7 +16475,7 @@ describe('a configured persona\'s own pending row with no launch start latches i
 
     expect(await h.launch(p)).toStrictEqual({ key: p, action: 'latched' })
 
-    expect(order).toEqual(['spawn', 'get'])
+    expect(order).toEqual(['spawn', 'get', 'get'])
     expect(h.errors.filter((line) => line.includes(`: its row carries the liveness note ${provenanceNote}`))).toEqual([])
     expectLatchedOnce(h, p, launchStartLatch(p, row))
 
@@ -16489,7 +16490,7 @@ describe('a configured persona\'s own pending row with no launch start latches i
     h.script({
       spawnQueue: [cannedErr(errInstanceIdCollision())],
       getFn: (params) =>
-        params.instance_id !== pId ? errSpawnNotFound() : ++pGets === 2 ? row.build(persona, h.home) : harnessRow(h, persona, { state: 'ended' }),
+        params.instance_id !== pId ? errSpawnNotFound() : ++pGets >= 2 ? row.build(persona, h.home) : harnessRow(h, persona, { state: 'ended' }),
       resumeError: errJsonlMissing(),
     })
 
@@ -16518,7 +16519,7 @@ describe('a configured persona\'s own pending row with no launch start latches i
 
     expect(await bypassingFindMissingSweep(p, BYPASS_SITE)).toBe(FIND_MISSING_LATCHED)
 
-    expect([...getIds(h)].sort()).toEqual([pId, personaInstanceId(b)].sort())
+    expect([...getIds(h)].sort()).toEqual([pId, pId, personaInstanceId(b)].sort())
     expect(postRunReadsOf(h)).toBe(`persona=${p} latched, persona=${b} read`)
     expect(h.latch.isLatched(b)).toBe(false)
     expectLatchedOnce(h, p, launchStartLatch(p, row))
@@ -16580,14 +16581,14 @@ const LAUNCH_START_STATUS_SITES: readonly LaunchStartStatusSite[] = [
 describe('a configured persona\'s own pending row with no launch start latches it at each of the session manager\'s status sites', () => {
   afterEach(recoveryAfterEach)
 
-  test.each(byName(launchStartRowsOf('status')))('the shared own-row status read, %s: latched with pending, from one status call; P latched once, one post', async (_name, row) => {
+  test.each(byName(launchStartRowsOf('status')))('the shared own-row status read, %s: latched with pending, from two qualified status calls; P latched once, one post', async (_name, row) => {
     const { h, p } = buildRecoveryCase()
     h.script({ statusResult: row.build(harnessPersona(h, p), h.home) })
 
     expect(await readPersonaOwnRowStatus(p, STATUS_READ_SITE)).toStrictEqual({ kind: OWN_ROW_STATUS_LATCHED, rowState: row.rowState })
 
-    expect(h.stub.calls.statusCalls).toEqual([{ instance_id: personaInstanceId(p) }])
-    expect(h.stub.callCount()).toBe(1)
+    expect(h.stub.calls.statusCalls).toEqual([{ instance_id: personaInstanceId(p) }, { instance_id: personaInstanceId(p) }])
+    expect(h.stub.callCount()).toBe(2)
     expectLatchedOnce(h, p, launchStartLatch(p, row))
   })
 
@@ -16622,15 +16623,15 @@ describe('a configured persona\'s own pending row with no launch start latches i
     await expectLaunchedByNoPath(h, p, b, script)
   })
 
-  test.each(byName(launchStartCurrentLifeOf('status')))('the retry timer\'s row read (readPersonaRowState), %s: P latched with pending; a pending-only retry makes that one call and stops with the latch\'s reason, handing nothing to the restart path', async (_name, row) => {
+  test.each(byName(launchStartCurrentLifeOf('status')))('the retry timer\'s row read (readPersonaRowState), %s: P latched with pending; a pending-only retry makes those two calls and stops with the latch\'s reason, handing nothing to the restart path', async (_name, row) => {
     const { h, p } = buildRecoveryCase()
     h.script({ statusResult: row.build(harnessPersona(h, p), h.home) })
     h.controller.armPendingOnly(p)
 
     await retryNow(h, p)
 
-    expect(h.stub.calls.statusCalls).toEqual([{ instance_id: personaInstanceId(p) }])
-    expect(h.stub.callCount()).toBe(1)
+    expect(h.stub.calls.statusCalls).toEqual([{ instance_id: personaInstanceId(p) }, { instance_id: personaInstanceId(p) }])
+    expect(h.stub.callCount()).toBe(2)
     expect(h.stops.filter((stop) => stop.key === p).map((stop) => stop.reason)).toEqual([UNAVAILABLE_RETRY_STOP_LATCHED])
     expect(h.restartAsks).toEqual([])
     expectLatchedOnce(h, p, launchStartLatch(p, row))
@@ -16651,7 +16652,7 @@ describe('a configured persona\'s own pending row with no launch start latches i
 
     expect(await h.launch(p)).toStrictEqual({ key: p, action: 'latched' })
 
-    expect(order).toEqual(['spawn', 'status'])
+    expect(order).toEqual(['spawn', 'status', 'status'])
     const conflictLines = conflictLinesIn(h.errors, p)
     expect(conflictLines).toHaveLength(1)
     expect(conflictLines[0]).toContain(' — CONFLICT: the latch-time status read latched the persona, so that latch stands; ')
@@ -16668,7 +16669,7 @@ describe('a configured persona\'s own pending row with no launch start latches i
 
     expect(await h.launch(p)).toStrictEqual({ key: p, action: 'latched' })
 
-    expect(order).toEqual(['spawn', 'status'])
+    expect(order).toEqual(['spawn', 'status', 'status'])
     const lines = unusableNameLinesOf(h, p)
     expect(lines).toHaveLength(1)
     expect(lines[0]).toContain(' — UNUSABLE NAME: the latch-time status read latched the persona, so that latch stands; ')
@@ -17058,7 +17059,7 @@ const HOLD_READ_SITES: ReadonlyArray<readonly [string, HoldReadSite]> = [
   ['the persona teardown kill\'s status read between tries', {
     read: holdReadName(TEARDOWN_KILL_STATUS_SITE),
     run: (h, p, answer) => {
-      h.script({ killError: errTmuxUnresponsive('kill'), statusQueue: [holdStatusAnswer(answer)] })
+      h.script({ killError: errTmuxUnresponsive('kill'), statusQueue: confirmedPendingReads([holdStatusAnswer(answer)]) })
       return h.drive(killPersonaInstanceForTeardown(p, { clock: h.killRetryClock }))
     },
     directory: (h, p) => harnessPersona(h, p).working_directory,
@@ -17069,7 +17070,7 @@ const HOLD_READ_SITES: ReadonlyArray<readonly [string, HoldReadSite]> = [
       h.script({
         listResult: { spawns: [cannedListRow({ cwd: h.home }, harnessPersona(h, p), h.home)] },
         killQueue: [cannedErr(errTmuxUnresponsive('kill')), cannedOk(cannedKillResult(true))],
-        statusQueue: [holdStatusAnswer(answer)],
+        statusQueue: confirmedPendingReads([holdStatusAnswer(answer)]),
       })
       return h.startSweep()
     },
@@ -17709,7 +17710,7 @@ describe('dead evidence, the launch wait\'s dead-session cause and the verdict a
   async function launchCarrying(h: RecoveryHarness, p: string, reach: RecoveryStubScript, carried: CarriedDeadEvidence | undefined) {
     h.script({
       ...reach,
-      getQueue: [cannedOk(reach.getResult!), ...(reach.sendKeysError ? [cannedOk(reach.getResult!), cannedOk(reach.getResult!)] : [])],
+      getQueue: confirmedPendingReads([cannedOk(reach.getResult!), ...(reach.sendKeysError ? [cannedOk(reach.getResult!), cannedOk(reach.getResult!)] : [])]),
       getResult: harnessRow(h, harnessPersona(h, p), { state: LIVENESS_DEAD_ROW_ENDED }),
       resumeError: errSpawnNotResumable(),
     })
@@ -17805,7 +17806,7 @@ describe('the ladder\'s waiting and working branches map the reconnect\'s answer
   /** The ladder branch, with the stub answers that reach its reconnect (the working branch through its wait's poll reading `waiting`). */
   const BRANCHES: ReadonlyArray<readonly [string, (h: RecoveryHarness, p: Persona) => RecoveryStubScript, ((h: RecoveryHarness) => void) | undefined]> = [
     ['waiting', (h, p) => collided(h, p, { state: 'waiting', relay_mode: 'on', busy_send: 'not_covered' }), undefined],
-    ['working (the wait\'s poll reads waiting)', (h, p) => ({ ...collided(h, p, { state: 'waiting', relay_mode: 'on', busy_send: 'not_covered' }), getQueue: [cannedOk(harnessRow(h, p, { state: 'working', relay_mode: 'on', busy_send: 'not_covered' }))], statusResult: cannedStatusResult({ state: 'waiting' }) }), fastPolls],
+    ['working (the wait\'s poll reads waiting)', (h, p) => ({ ...collided(h, p, { state: 'waiting', relay_mode: 'on', busy_send: 'not_covered' }), getQueue: confirmedPendingReads([cannedOk(harnessRow(h, p, { state: 'working', relay_mode: 'on', busy_send: 'not_covered' }))]), statusResult: cannedStatusResult({ state: 'waiting' }) }), fastPolls],
   ]
 
   test.each(BRANCHES)('%s: ok → reconnected, after one send-keys', async (_branch, reach, setup) => {
@@ -18544,7 +18545,7 @@ describe('step 6, the sequence-launch entry, its reuse spawn and the sequence\'s
     const { h, p } = buildRecoveryCase()
     const persona = harnessPersona(h, p)
     const row = cannedGetResult({}, persona, h.home)
-    h.script({ getQueue: [cannedOk(row), cannedOk(cannedGetResult({ liveness_note: provenanceNote }, persona, h.home))] })
+    h.script({ getQueue: confirmedPendingReads([cannedOk(row), cannedOk(cannedGetResult({ liveness_note: provenanceNote }, persona, h.home))]) })
 
     expect(await h.sequenceDeps.readRow(p, renderPersonaRef(p, p))).toEqual({ kind: LIVE_ROW_READ_ROW, row })
     expect(await h.sequenceDeps.readRow(p, renderPersonaRef(p, p))).toEqual({ kind: LIVE_ROW_READ_LATCHED })
@@ -19262,7 +19263,7 @@ describe('each replacement site replaces P\'s row with no delete: a finished row
     site.setup?.(h)
     h.script({
       spawnQueue: [cannedErr(errInstanceIdCollision())],
-      getQueue: [cannedOk<GetResult>(harnessRow(h, harnessPersona(h, p), site.row(h, p))), ...(site.script?.sendKeysError ? [cannedOk<GetResult>(harnessRow(h, harnessPersona(h, p), site.row(h, p))), cannedOk<GetResult>(harnessRow(h, harnessPersona(h, p), site.row(h, p)))] : [])],
+      getQueue: confirmedPendingReads([cannedOk<GetResult>(harnessRow(h, harnessPersona(h, p), site.row(h, p))), ...(site.script?.sendKeysError ? [cannedOk<GetResult>(harnessRow(h, harnessPersona(h, p), site.row(h, p))), cannedOk<GetResult>(harnessRow(h, harnessPersona(h, p), site.row(h, p)))] : [])]),
       getResult: site.finished === undefined ? endedWithSession(h, p) : harnessRow(h, harnessPersona(h, p), site.finished(h, p)),
       ...site.script,
       ...extra,
@@ -19325,7 +19326,7 @@ describe('each replacement site replaces P\'s row with no delete: a finished row
     const persona = harnessPersona(h, p)
     h.script({
       spawnQueue: [cannedErr(errInstanceIdCollision())],
-      getQueue: [cannedOk<GetResult>(harnessRow(h, persona, route.row(h, p, LIVE))), cannedOk<GetResult>(harnessRow(h, persona, route.row(h, p, LIVE))), cannedOk<GetResult>(harnessRow(h, persona, route.row(h, p, LIVE))), cannedOk<GetResult>(harnessRow(h, persona, route.row(h, p, reread)))],
+      getQueue: confirmedPendingReads([cannedOk<GetResult>(harnessRow(h, persona, route.row(h, p, LIVE))), cannedOk<GetResult>(harnessRow(h, persona, route.row(h, p, LIVE))), cannedOk<GetResult>(harnessRow(h, persona, route.row(h, p, LIVE))), cannedOk<GetResult>(harnessRow(h, persona, route.row(h, p, reread)))]),
       getResult: endedWithSession(h, p),
       ...NOT_INTERACTIVE_WAITING,
     })
@@ -19411,7 +19412,7 @@ describe('each replacement site replaces P\'s row with no delete: a finished row
     const err = unavailableAt('get')
     h.script({
       spawnQueue: [cannedErr(errInstanceIdCollision())],
-      getQueue: [cannedOk<GetResult>(harnessRow(h, persona, route.row(h, p, LIVE))), cannedOk<GetResult>(harnessRow(h, persona, route.row(h, p, LIVE))), cannedOk<GetResult>(harnessRow(h, persona, route.row(h, p, LIVE))), cannedErr<GetResult>(err)],
+      getQueue: confirmedPendingReads([cannedOk<GetResult>(harnessRow(h, persona, route.row(h, p, LIVE))), cannedOk<GetResult>(harnessRow(h, persona, route.row(h, p, LIVE))), cannedOk<GetResult>(harnessRow(h, persona, route.row(h, p, LIVE))), cannedErr<GetResult>(err)]),
       ...NOT_INTERACTIVE_WAITING,
     })
     const order = recordCallOrder(h)
@@ -19658,7 +19659,7 @@ describe('each replacement site replaces P\'s row with no delete: a finished row
     const persona = harnessPersona(h, p)
     h.script({
       ...collided(h, persona, { state }),
-      getQueue: [cannedOk<GetResult>(harnessRow(h, persona, { state })), ...(script.sendKeysError ? [cannedOk<GetResult>(harnessRow(h, persona, { state })), cannedOk<GetResult>(harnessRow(h, persona, { state }))] : [])],
+      getQueue: confirmedPendingReads([cannedOk<GetResult>(harnessRow(h, persona, { state })), ...(script.sendKeysError ? [cannedOk<GetResult>(harnessRow(h, persona, { state })), cannedOk<GetResult>(harnessRow(h, persona, { state }))] : [])]),
       getResult: harnessRow(h, persona, { state: LIVENESS_DEAD_ROW_ENDED }),
       ...script,
       resumeError: errSpawnNotResumable(),
@@ -20112,7 +20113,7 @@ describe('resume\'s outcome table at resumeOrFreshSpawn, one case per row; HO re
     const row = CONFLICT_CASE_ROWS.find((caseRow) => caseRow.site === 'plain spawn' && caseRow.stubCase === 'scan-leftover')!
     h.script({
       spawnQueue: [cannedErr(errInstanceIdCollision()), cannedErr(row.build())],
-      getQueue: [cannedOk<GetResult>(harnessRow(h, harnessPersona(h, p), ENDED_WITH_SESSION))],
+      getQueue: confirmedPendingReads([cannedOk<GetResult>(harnessRow(h, harnessPersona(h, p), ENDED_WITH_SESSION))]),
       getError: errSpawnNotFound(),
       resumeError: errSpawnNotFound(),
     })
@@ -20244,7 +20245,7 @@ describe('ErrSpawnNotResumable\'s one re-read through the shared own-row read de
     const persona = harnessPersona(h, p)
     h.script({
       spawnQueue: [cannedErr(errInstanceIdCollision())],
-      getQueue: [cannedOk<GetResult>(harnessRow(h, persona, { state: path === 'dead evidence' ? 'waiting' : LIVENESS_DEAD_ROW_ENDED })), ...(path === 'dead evidence' ? [cannedOk<GetResult>(harnessRow(h, persona, { state: 'waiting' })), cannedOk<GetResult>(harnessRow(h, persona, { state: 'waiting' }))] : []), reread],
+      getQueue: confirmedPendingReads([cannedOk<GetResult>(harnessRow(h, persona, { state: path === 'dead evidence' ? 'waiting' : LIVENESS_DEAD_ROW_ENDED })), ...(path === 'dead evidence' ? [cannedOk<GetResult>(harnessRow(h, persona, { state: 'waiting' })), cannedOk<GetResult>(harnessRow(h, persona, { state: 'waiting' }))] : []), reread]),
       getResult: harnessRow(h, persona, ENDED_WITH_SESSION),
       resumeQueue: [cannedErr(errSpawnNotResumable())],
       ...(path === 'dead evidence' ? { sendKeysError: errTmuxSendKeys() } : {}),
@@ -20321,7 +20322,7 @@ describe('ErrSpawnNotResumable\'s one re-read through the shared own-row read de
 
     expect(await h.launch(p)).toStrictEqual({ key: p, action: 'latched' })
 
-    expect(order).toEqual(['spawn', 'get', 'get', 'get', 'sendKeys', 'findMissing', 'resume', 'get'])
+    expect(order).toEqual(['spawn', 'get', 'get', 'get', 'sendKeys', 'findMissing', 'resume', 'get', ...(_name.startsWith('a pending row') ? ['get'] : [])])
     expect(h.latch.isLatched(p)).toBe(true)
     expect([h.sequenceRunning(p), getFailureCount(p), h.notices]).toEqual([false, 0, []])
     expect(notResumableLines(h, p)).toEqual([expect.stringContaining(` — re-read: ${describePersonaRowReread({ kind: ROW_REREAD_LATCHED })}; `)])
@@ -20554,7 +20555,7 @@ describe('an ErrSpawnNotResumable on a row re-read waiting starts the live-row s
     const persona = harnessPersona(h, p)
     h.script({
       spawnQueue: [cannedErr(errInstanceIdCollision())],
-      getQueue: [cannedOk<GetResult>(harnessRow(h, persona, { state: path.collision })), ...(path.collision === 'working' && !path.script.statusError ? [cannedOk<GetResult>(harnessRow(h, persona, { state: path.script.statusResult?.state ?? 'waiting' }))] : []), ...(path.script.sendKeysError ? [cannedOk<GetResult>(harnessRow(h, persona, { state: 'waiting' })), cannedOk<GetResult>(harnessRow(h, persona, { state: 'waiting' }))] : []), cannedOk<GetResult>(harnessRow(h, persona, { state: rereadState }))],
+      getQueue: confirmedPendingReads([cannedOk<GetResult>(harnessRow(h, persona, { state: path.collision })), ...(path.collision === 'working' && !path.script.statusError ? [cannedOk<GetResult>(harnessRow(h, persona, { state: path.script.statusResult?.state ?? 'waiting' }))] : []), ...(path.script.sendKeysError ? [cannedOk<GetResult>(harnessRow(h, persona, { state: 'waiting' })), cannedOk<GetResult>(harnessRow(h, persona, { state: 'waiting' }))] : []), cannedOk<GetResult>(harnessRow(h, persona, { state: rereadState }))]),
       getResult: harnessRow(h, persona, ENDED_WITH_SESSION),
       resumeQueue: [cannedErr(errSpawnNotResumable())],
       ...path.script,
@@ -20651,7 +20652,7 @@ describe('an ErrSpawnNotResumable on a row re-read waiting starts the live-row s
     const ended = cannedOk<GetResult>(harnessRow(h, persona, ENDED_WITH_SESSION))
     // The collision get, the ladder's re-read, the sequence's two gets, then step 6's re-read.
     scriptPath(h, p, PATH_CAUSES[0]!, {
-      getQueue: [cannedOk<GetResult>(harnessRow(h, persona, { state: 'waiting' })), cannedOk<GetResult>(harnessRow(h, persona, { state: 'waiting' })), cannedOk<GetResult>(harnessRow(h, persona, { state: 'waiting' })), cannedOk<GetResult>(harnessRow(h, persona, { state: 'waiting' })), ended, ended, cannedOk<GetResult>(harnessRow(h, persona, { state }))],
+      getQueue: confirmedPendingReads([cannedOk<GetResult>(harnessRow(h, persona, { state: 'waiting' })), cannedOk<GetResult>(harnessRow(h, persona, { state: 'waiting' })), cannedOk<GetResult>(harnessRow(h, persona, { state: 'waiting' })), cannedOk<GetResult>(harnessRow(h, persona, { state: 'waiting' })), ended, ended, cannedOk<GetResult>(harnessRow(h, persona, { state }))]),
       resumeQueue: [cannedErr(errSpawnNotResumable()), cannedErr(errSpawnNotResumable())],
     })
     const order = recordCallOrder(h)
@@ -20788,7 +20789,7 @@ describe('an ErrSpawnNotResumable on a row re-read waiting starts the live-row s
     {
       // the collision get found no row; the plain spawn after it collides.
       name: 'the collision get answers ErrSpawnNotFound and the plain spawn after it collides',
-      script: (h, p) => ({ spawnQueue: [collides(), collides()], getQueue: [cannedErr<GetResult>(errSpawnNotFound()), waitingOf(h, p), waitingOf(h, p), waitingOf(h, p), waitingOf(h, p)] }),
+      script: (h, p) => ({ spawnQueue: [collides(), collides()], getQueue: confirmedPendingReads([cannedErr<GetResult>(errSpawnNotFound()), waitingOf(h, p), waitingOf(h, p), waitingOf(h, p), waitingOf(h, p)]) }),
       calls: ['spawn', 'get', 'spawn', 'get', 'get', 'get', 'resume', 'get'],
       voided: { pieces: [CARRIED_GONE], by: deadEvidenceVoidingRead(DEAD_EVIDENCE_READ_BY_COLLISION_GET, LATCH_ROW_STATE_NO_ROW) },
     },
@@ -20797,7 +20798,7 @@ describe('an ErrSpawnNotResumable on a row re-read waiting starts the live-row s
       name: 'the reconnect answers GONE, resume answers ErrSpawnNotFound and the plain spawn after it collides',
       script: (h, p) => ({
         spawnQueue: [collides(), collides()],
-        getQueue: [waitingOf(h, p), waitingOf(h, p), waitingOf(h, p), waitingOf(h, p), waitingOf(h, p), waitingOf(h, p), waitingOf(h, p)],
+        getQueue: confirmedPendingReads([waitingOf(h, p), waitingOf(h, p), waitingOf(h, p), waitingOf(h, p), waitingOf(h, p), waitingOf(h, p), waitingOf(h, p)]),
         sendKeysQueue: [cannedErr(errTmuxSendKeys())],
         resumeQueue: [cannedErr(errSpawnNotFound()), cannedErr(errSpawnNotResumable())],
       }),
@@ -20809,7 +20810,7 @@ describe('an ErrSpawnNotResumable on a row re-read waiting starts the live-row s
       name: 'the collision get reads ended, resume answers ErrNoSessionId and the reuse spawn after it collides',
       script: (h, p) => ({
         spawnQueue: [collides(), collides()],
-        getQueue: [endedOf(h, p), waitingOf(h, p), waitingOf(h, p), waitingOf(h, p), waitingOf(h, p)],
+        getQueue: confirmedPendingReads([endedOf(h, p), waitingOf(h, p), waitingOf(h, p), waitingOf(h, p), waitingOf(h, p)]),
         resumeQueue: [cannedErr(errNoSessionId()), cannedErr(errSpawnNotResumable())],
       }),
       calls: ['spawn', 'get', 'resume', 'spawn', 'get', 'get', 'get', 'resume', 'get'],
@@ -20820,7 +20821,7 @@ describe('an ErrSpawnNotResumable on a row re-read waiting starts the live-row s
       name: 'the reconnect answers GONE, resume answers ErrNoSessionId and the reuse spawn after it collides',
       script: (h, p) => ({
         spawnQueue: [collides(), collides()],
-        getQueue: [waitingOf(h, p), waitingOf(h, p), waitingOf(h, p), waitingOf(h, p), waitingOf(h, p), waitingOf(h, p), waitingOf(h, p)],
+        getQueue: confirmedPendingReads([waitingOf(h, p), waitingOf(h, p), waitingOf(h, p), waitingOf(h, p), waitingOf(h, p), waitingOf(h, p), waitingOf(h, p)]),
         sendKeysQueue: [cannedErr(errTmuxSendKeys())],
         resumeQueue: [cannedErr(errNoSessionId()), cannedErr(errSpawnNotResumable())],
       }),
@@ -20880,7 +20881,7 @@ describe('an ErrSpawnNotResumable on a row re-read waiting starts the live-row s
     h.retireKey(p, { mark: true })
     h.script({
       spawnQueue: [collides()],
-      getQueue: [waitingOf(h, p), waitingOf(h, p), waitingOf(h, p), waitingOf(h, p)],
+      getQueue: confirmedPendingReads([waitingOf(h, p), waitingOf(h, p), waitingOf(h, p), waitingOf(h, p)]),
       getResult: harnessRow(h, harnessPersona(h, p), ENDED_WITH_SESSION),
       sendKeysError: errSpawnNotInteractive('send-keys'),
       resumeQueue: [cannedErr(errSpawnNotResumable())],
@@ -20916,7 +20917,7 @@ describe('an ErrSpawnNotResumable on a row re-read waiting starts the live-row s
     const { h, p } = buildRecoveryCase()
     h.script({
       spawnQueue: [collides()],
-      getQueue: [waitingOf(h, p), waitingOf(h, p), waitingOf(h, p), read(h, p), waitingOf(h, p)],
+      getQueue: confirmedPendingReads([waitingOf(h, p), waitingOf(h, p), waitingOf(h, p), read(h, p), waitingOf(h, p)]),
       getResult: harnessRow(h, harnessPersona(h, p), ENDED_WITH_SESSION),
       sendKeysError: errTmuxSendKeys(),
       findMissingResult: listing(p, 'unverified_ids'),
@@ -20945,7 +20946,7 @@ describe('an ErrSpawnNotResumable on a row re-read waiting starts the live-row s
     const sweeps = h.stub.calls.findMissingCalls.length
     h.script({
       spawnQueue: [collides()],
-      getQueue: [waitingOf(h, p), waitingOf(h, p), waitingOf(h, p), waitingOf(h, p)],
+      getQueue: confirmedPendingReads([waitingOf(h, p), waitingOf(h, p), waitingOf(h, p), waitingOf(h, p)]),
       getResult: harnessRow(h, harnessPersona(h, p), ENDED_WITH_SESSION),
       sendKeysError: errTmuxSendKeys(),
       resumeQueue: [cannedErr(errSpawnNotResumable())],
@@ -20972,7 +20973,7 @@ describe('an ErrSpawnNotResumable on a row re-read waiting starts the live-row s
     const persona = harnessPersona(h, p)
     h.script({
       spawnQueue: [collides()],
-      getQueue: [cannedOk<GetResult>(harnessRow(h, persona, relabelledRow(h, persona, 'waiting'))), cannedOk<GetResult>(harnessRow(h, persona, relabelledRow(h, persona, 'waiting'))), cannedOk<GetResult>(harnessRow(h, persona, relabelledRow(h, persona, 'waiting'))), endedOf(h, p)],
+      getQueue: confirmedPendingReads([cannedOk<GetResult>(harnessRow(h, persona, relabelledRow(h, persona, 'waiting'))), cannedOk<GetResult>(harnessRow(h, persona, relabelledRow(h, persona, 'waiting'))), cannedOk<GetResult>(harnessRow(h, persona, relabelledRow(h, persona, 'waiting'))), endedOf(h, p)]),
       sendKeysError: errTmuxSendKeys(),
       findMissingResult: listing(p, 'unverified_ids'),
     })
@@ -20992,7 +20993,7 @@ describe('an ErrSpawnNotResumable on a row re-read waiting starts the live-row s
     const err = conflictRowsFor('resume').find((row) => row.latchCase === LATCH_CASE_LEFTOVER)!.build()
     h.script({
       spawnQueue: [collides()],
-      getQueue: [waitingOf(h, p), waitingOf(h, p), waitingOf(h, p), endedOf(h, p)],
+      getQueue: confirmedPendingReads([waitingOf(h, p), waitingOf(h, p), waitingOf(h, p), endedOf(h, p)]),
       sendKeysError: errTmuxSendKeys(),
       findMissingResult: listing(p, 'unverified_ids'),
       resumeError: err,
@@ -21015,7 +21016,7 @@ describe('an ErrSpawnNotResumable on a row re-read waiting starts the live-row s
   ])('resume_enabled false, the collision get reading ended, %s: one reuse spawn of the same id, no re-read, sequence or kill', async (_label, carried) => {
     const { h, p } = buildRecoveryCase()
     noResume(h)
-    h.script({ spawnQueue: [collides()], getQueue: [endedOf(h, p)] })
+    h.script({ spawnQueue: [collides()], getQueue: confirmedPendingReads([endedOf(h, p)]) })
     const order = recordCallOrder(h)
     const ref = renderPersonaRef(p, p)
 
@@ -22167,7 +22168,7 @@ const START_RESULT_ROWS: ReadonlyArray<readonly [string, StartResultRow]> = [
         const persona = harnessPersona(h, p)
         h.script({
           spawnQueue: [cannedErr(errInstanceIdCollision())],
-          getQueue: [cannedOk<GetResult>(harnessRow(h, persona, ENDED_WITH_SESSION)), cannedOk<GetResult>(harnessRow(h, persona, { state: 'waiting' }))],
+          getQueue: confirmedPendingReads([cannedOk<GetResult>(harnessRow(h, persona, ENDED_WITH_SESSION)), cannedOk<GetResult>(harnessRow(h, persona, { state: 'waiting' }))]),
           resumeQueue: [cannedErr(errSpawnNotResumable())],
         })
       },
@@ -23013,7 +23014,7 @@ const PLAIN_SPAWN_SITES: Readonly<Record<PlainSpawnSiteKey, PlainSpawnSite>> = {
   first: {
     key: 'first',
     name: 'the ladder\'s first spawn',
-    script: (_h, _p, answer, after) => ({ spawnQueue: plainSpawnAnswer(answer), getQueue: [...after] }),
+    script: (_h, _p, answer, after) => ({ spawnQueue: plainSpawnAnswer(answer), getQueue: confirmedPendingReads([...after]) }),
     launch: (h, p) => h.launch(p),
     calls: ['spawn'],
   },
@@ -23022,7 +23023,7 @@ const PLAIN_SPAWN_SITES: Readonly<Record<PlainSpawnSiteKey, PlainSpawnSite>> = {
     name: 'the retry spawn after the collision get answers ErrSpawnNotFound',
     script: (_h, _p, answer, after) => ({
       spawnQueue: [cannedErr(errInstanceIdCollision()), ...plainSpawnAnswer(answer)],
-      getQueue: [cannedErr(errSpawnNotFound()), ...after],
+      getQueue: confirmedPendingReads([cannedErr(errSpawnNotFound()), ...after]),
     }),
     launch: (h, p) => h.launch(p),
     calls: ['spawn', 'get', 'spawn'],
@@ -23032,7 +23033,7 @@ const PLAIN_SPAWN_SITES: Readonly<Record<PlainSpawnSiteKey, PlainSpawnSite>> = {
     name: 'the spawn after resume answers ErrSpawnNotFound (resumeOrFreshSpawn)',
     script: (h, p, answer, after) => ({
       spawnQueue: [cannedErr(errInstanceIdCollision()), ...plainSpawnAnswer(answer)],
-      getQueue: [cannedOk<GetResult>(harnessRow(h, harnessPersona(h, p), ENDED_WITH_SESSION)), ...after],
+      getQueue: confirmedPendingReads([cannedOk<GetResult>(harnessRow(h, harnessPersona(h, p), ENDED_WITH_SESSION)), ...after]),
       resumeError: errSpawnNotFound(),
     }),
     launch: (h, p) => h.launch(p),
@@ -23041,7 +23042,7 @@ const PLAIN_SPAWN_SITES: Readonly<Record<PlainSpawnSiteKey, PlainSpawnSite>> = {
   entry: {
     key: 'entry',
     name: 'the spawn after the live-row sequence\'s launch entry\'s resume answers ErrSpawnNotFound',
-    script: (_h, _p, answer, after) => ({ spawnQueue: plainSpawnAnswer(answer), getQueue: [...after], resumeError: errSpawnNotFound() }),
+    script: (_h, _p, answer, after) => ({ spawnQueue: plainSpawnAnswer(answer), getQueue: confirmedPendingReads([...after]), resumeError: errSpawnNotFound() }),
     launch: (h, p) => launchForLiveRowSequence(harnessPersona(h, p), h.config, { kind: LIVE_ROW_LAUNCH_RESUME, lastRead: ENDED_READ }),
     calls: ['resume', 'spawn'],
   },
@@ -23176,7 +23177,7 @@ describe('the ladder\'s pending step on P\'s covered row runs the rule once only
   test.each(RULE_GETS)('inside a retry, the rule\'s get reading %s: the ladder answers %s, with one retrying line for a gone row; nothing launched, killed, counted or posted; no arm beyond the step\'s', async (_what, ruleGet, action, gone) => {
     const { h, p } = buildRecoveryCase()
     await pastSampleGrace(h)
-    h.script({ ...collided(h, harnessPersona(h, p), { state: AGENT_DIRECTOR_PENDING_STATE }), getQueue: [cannedOk<GetResult>(pendingRowOf(h, p)), ruleGet(h, p)] })
+    h.script({ ...collided(h, harnessPersona(h, p), { state: AGENT_DIRECTOR_PENDING_STATE }), getQueue: confirmedPendingReads([cannedOk<GetResult>(pendingRowOf(h, p)), ruleGet(h, p)]) })
     const order = recordCallOrder(h)
 
     expect(await runInTimerRetry(p, () => h.launch(p))).toStrictEqual({ key: p, action })
@@ -23194,7 +23195,7 @@ describe('the ladder\'s pending step on P\'s covered row runs the rule once only
     const { h, p } = buildRecoveryCase()
     await pastSampleGrace(h)
     const err = unavailableAt('get')
-    h.script({ ...collided(h, harnessPersona(h, p), { state: AGENT_DIRECTOR_PENDING_STATE }), getQueue: [cannedOk<GetResult>(pendingRowOf(h, p)), cannedErr<GetResult>(err)] })
+    h.script({ ...collided(h, harnessPersona(h, p), { state: AGENT_DIRECTOR_PENDING_STATE }), getQueue: confirmedPendingReads([cannedOk<GetResult>(pendingRowOf(h, p)), cannedErr<GetResult>(err)]) })
 
     expect(await runInTimerRetry(p, () => h.launch(p))).toStrictEqual({ key: p, action: SPAWN_ACTION_RETRYING })
 
@@ -23225,7 +23226,7 @@ describe('the ladder\'s pending step on P\'s covered row runs the rule once only
     const persona = harnessPersona(h, p)
     h.script({
       spawnQueue: [cannedErr(errInstanceIdCollision())],
-      getQueue: [cannedOk<GetResult>(harnessRow(h, persona, ENDED_WITH_SESSION)), cannedOk<GetResult>(pendingRowOf(h, p))],
+      getQueue: confirmedPendingReads([cannedOk<GetResult>(harnessRow(h, persona, ENDED_WITH_SESSION)), cannedOk<GetResult>(pendingRowOf(h, p))]),
       getResult: pendingRowOf(h, p),
       resumeQueue: [cannedErr(errSpawnNotResumable())],
     })
@@ -23482,7 +23483,7 @@ describe('the abort kill of CSCB\'s own stuck launch (abortKillOwnStuckLaunch) a
 
   test.each<[string, RecoveryStubScript, number, Parameters<typeof describeKillOutcome>[0]]>([
     ['the row already gone (ErrSpawnNotFound)', { killError: errSpawnNotFound() }, 0, { kind: KILL_OUTCOME_ROW_GONE }],
-    ['ErrTmuxUnresponsive, then a read of ended', { killError: errTmuxUnresponsive('kill'), statusQueue: [cannedOk(cannedStatusResult({ state: 'ended' }))] }, 1, { kind: KILL_OUTCOME_ROW_FINISHED, read: KILL_ROW_FINISHED_ENDED }],
+    ['ErrTmuxUnresponsive, then a read of ended', { killError: errTmuxUnresponsive('kill'), statusQueue: confirmedPendingReads([cannedOk(cannedStatusResult({ state: 'ended' }))]) }, 1, { kind: KILL_OUTCOME_ROW_FINISHED, read: KILL_ROW_FINISHED_ENDED }],
   ])('%s: succeeded with no kill_sent; no alert, nothing latched', async (_label, script, reads, outcome) => {
     const { h, p } = buildRecoveryCase()
     h.script(script)
@@ -23529,7 +23530,7 @@ describe('the abort kill of CSCB\'s own stuck launch (abortKillOwnStuckLaunch) a
     const { h, p } = buildRecoveryCase()
     const err = make()
     const configErr = errConfigMalformed()
-    h.script({ killError: err, statusQueue: [cannedErr(configErr)] })
+    h.script({ killError: err, statusQueue: confirmedPendingReads([cannedErr(configErr)]) })
 
     expect(await abortKill(h, p, 1, 1, { armed: [UNAVAILABLE_RETRY_CAUSE_CONFIG] })).toEqual(answer(err))
 

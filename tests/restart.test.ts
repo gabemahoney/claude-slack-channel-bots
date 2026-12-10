@@ -8236,7 +8236,7 @@ describe('a restart run whose own liveness read latches P stops there', () => {
       harness = rig.h
 
       await expectLatchedThenOtherRelaunched(rig, run, {
-        calls: { statusCalls: 1 },
+        calls: { statusCalls: 2 },
         record: launchStartRecord,
         notice: launchStartNotRecordedNoticeText,
       })

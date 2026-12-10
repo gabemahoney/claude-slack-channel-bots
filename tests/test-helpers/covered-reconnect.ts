@@ -15,6 +15,7 @@ import { isNoTranscriptResumeError, OWN_ROW_READ_ROW, type ReconnectResult } fro
 import { personaInstanceId } from '../../src/persona-identity.ts'
 import { getSessionByPersona } from '../../src/registry.ts'
 import { makeStubClient } from './agent-director-stub.ts'
+import { ownRowRetryReadGoes } from '../../src/unavailable-retry.ts'
 import { balancedAfter, stripComments } from './source-audit.ts'
 
 export async function runEnabledReconnectBranch(options: {
@@ -32,6 +33,7 @@ export async function runEnabledReconnectBranch(options: {
   const { key, row, life, client } = options
   const deps = {
     PersonaEligibilityChanged, isSupportedPersona, deliveryLaunchFailureNameOf, launchWithBusySendTiming, isLaunchTimeoutError,
+    ownRowRetryReadGoes, current: () => ownRowRetryReadGoes(key) && options.appliedPersona(key) !== undefined,
     configuredPersonaForDelivery: options.appliedPersona,
     key, row, life, routeRequest: undefined, coveredReconnectRefusals: undefined, outageClientFor: () => client, reconnectCovered: createCoveredReconnect(), getSessionByPersona, _now: Date.now, isNoTranscriptResumeError,
     clearInput: () => life.clearReconnectInput(key),

@@ -5369,7 +5369,7 @@ async function sharedReceiptView(context: EntryContext, key: string, log: string
     return (fixed[0]?.parts ?? []).flatMap((text, index) => rows.flatMap(receipt => {
       if (receipt.kind !== 'delivered' || receipt.seq !== item.seq || receipt.part !== index + 1 ||
         !coveredPart(rows, item.seq, index + 1, receipt)) return []
-      const intents = rows.filter(r => r.kind === 'submitted' && r.seq === item.seq && r.part === index + 1 &&
+      const intents = rows.filter((r): r is import('../../../src/delivery-queue.ts').SubmittedRecord => r.kind === 'submitted' && r.seq === item.seq && r.part === index + 1 &&
         r.instance_id === `cscb_${key}` && r.delivery_request_id === receipt.receipt.uuid && Number.isFinite(r.at) &&
         !rows.some(other => other.kind === 'refused' && other.seq === r.seq && other.attempt === r.attempt))
       return intents.map(intent => ({ item, text, receipt, intent }))
@@ -6320,6 +6320,7 @@ const ENTRIES: Readonly<Record<string, Entry>> = joinEntryTables({
   meetsPhase1Floor: phase1Floor,
   // Scenario 24 (test-26-fmk-timing-settings.sh).
   AD_SETTINGS_LOG_PREFIX: constantEntry('ad-settings.ts', 'AD_SETTINGS_LOG_PREFIX'),
+  AD_STATE_SETTLE_MAX_MS: constantEntry('ad-settings.ts', 'AD_STATE_SETTLE_MAX_MS'),
   buildAdSettingsValuesLine: adSettingsValuesLine,
   AD_TMUX_KEYS: adTmuxKeys,
   pendingGraceMinimumSeconds: graceMinimum,

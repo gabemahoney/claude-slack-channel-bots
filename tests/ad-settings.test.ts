@@ -50,6 +50,7 @@ import {
   AD_PAUSE_TABLE,
   AD_PAUSE_TIMEOUT_KEY,
   AD_SETTING_INTEGER_MAX,
+  AD_STATE_SETTLE_MAX_MS,
   AD_SETTING_MINIMUMS as SRC_AD_SETTING_MINIMUMS,
   AD_SETTINGS_LOG_PREFIX,
   AD_SETTINGS_RELATIVE_PATH,
@@ -64,6 +65,8 @@ import {
   adLaunchBoundMs,
   adLaunchBoundMsInEffect,
   adSettingsInEffect,
+  adSettleMsInEffect,
+  adSettleWaitMsInEffect,
   adVerbCeilingsMs,
   adTmuxKeyUnit,
   armNeverEarlyWait,
@@ -143,11 +146,18 @@ const tempDirs: string[] = []
 /** Fake clocks made in the running test; each case ends with no timer pending (it disposes the re-check, or the re-check stopped). */
 const clocks: FakeClock[] = []
 
+/** Every tracked reader run is checked before its temp HOME is removed, even on failure. */
+const readerCaptures: Array<() => unknown> = []
+
 afterEach(() => {
   const leftPending = clocks.splice(0).map((clock) => clock.pendingCount())
-  resetAdSettingsForTests()
-  resetAdVersionRecheckForTests()
-  for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true })
+  try {
+    assertNoLeak(readerCaptures.splice(0).map(captured => captured()))
+  } finally {
+    resetAdSettingsForTests()
+    resetAdVersionRecheckForTests()
+    for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true })
+  }
   expect(leftPending.filter((count) => count !== 0)).toEqual([])
 })
 
@@ -171,6 +181,7 @@ interface ReaderRig {
 
 function makeReaderRig(fs?: Partial<PersonaConfigFs>, home = makeHome()): ReaderRig {
   const lines: string[] = []
+  const outcomes: AdSettingsReadOutcome[] = []
   let reads = 0
   const reader = createAdSettingsReader({
     home: () => {
@@ -180,13 +191,18 @@ function makeReaderRig(fs?: Partial<PersonaConfigFs>, home = makeHome()): Reader
     fs,
     log: (line) => { lines.push(line) },
   })
+  readerCaptures.push(() => ({ lines, outcomes, values: reader.valuesInEffect() }))
   return {
     home,
     path: join(home, AD_SETTINGS_RELATIVE_PATH),
     lines,
     reader,
     write: (input) => { writeAgentDirectorConfig(home, input) },
-    read: () => reader.read(),
+    read: () => {
+      const outcome = reader.read()
+      outcomes.push(outcome)
+      return outcome
+    },
     readCount: () => reads,
   }
 }
@@ -218,8 +234,11 @@ function tmuxWith(overrides: Partial<Record<AdTmuxKey, bigint>>): AdTmuxValues {
 
 /** Values in effect with `[pause] timeout_seconds` used. */
 function inEffect(tmux: AdTmuxValues, pauseSeconds: bigint = DEFAULT_PAUSE_SECONDS): AdSettingsInEffect {
-  return { tmux, pauseTimeout: { kind: 'used', seconds: pauseSeconds } }
+  return { tmux, pauseTimeout: { kind: 'used', seconds: pauseSeconds }, settleMs: 0 }
 }
+
+/** No accepted read yet: tmux/pause defaults, but settling remains unknown. */
+const INITIAL_IN_EFFECT = { ...DEFAULT_AD_SETTINGS_IN_EFFECT, settleMs: undefined }
 
 /** The changed values, with a changed pause, as a file and as the values in effect it gives. */
 const CHANGED_FILE: AdConfigInput = { tmux: CHANGED_TMUX, pauseTimeout: CHANGED_PAUSE_SECONDS }
@@ -369,7 +388,7 @@ describe('ad settings: refused reads', () => {
     const rig = makeReaderRig()
     rig.write(form.input)
     const reason = refusedReason(rig.read())
-    expect(rig.reader.valuesInEffect()).toEqual(DEFAULT_AD_SETTINGS_IN_EFFECT)
+    expect(rig.reader.valuesInEffect()).toEqual(INITIAL_IN_EFFECT)
     expect(rig.lines).toEqual([buildAdSettingsRefusedReadLine(rig.path, reason, false)])
   })
 
@@ -396,7 +415,7 @@ describe('ad settings: refused reads', () => {
     const rig = makeReaderRig()
     rig.write({ extra: { tmux: CHANGED_TMUX.pending_grace_seconds } })
     expect(refusedReason(rig.read())).toContain('[tmux]')
-    expect(rig.reader.valuesInEffect()).toEqual(DEFAULT_AD_SETTINGS_IN_EFFECT)
+    expect(rig.reader.valuesInEffect()).toEqual(INITIAL_IN_EFFECT)
     expect(rig.lines).toHaveLength(1)
   })
 })
@@ -452,7 +471,7 @@ describe('ad settings: read failures', () => {
     const reason = refusedReason(outcome)
     expect(reason).toContain(cause)
     expect(rig.lines[0]).toContain(cause)
-    expect(rig.reader.valuesInEffect()).toEqual(DEFAULT_AD_SETTINGS_IN_EFFECT)
+    expect(rig.reader.valuesInEffect()).toEqual(INITIAL_IN_EFFECT)
     expect(rig.lines).toEqual([buildAdSettingsRefusedReadLine(rig.path, reason, false)])
     expect(rig.lines[0]).not.toContain('stub fs failure')
     assertNoLeak({ lines: rig.lines, outcome })
@@ -755,6 +774,86 @@ describe('ad settings: [pause] timeout_seconds', () => {
 })
 
 // ---------------------------------------------------------------------------
+// [state] settle_ms: invalid values are unknown, without refusing tmux/pause.
+// ---------------------------------------------------------------------------
+
+describe('ad settings: [state] settle_ms', () => {
+  test('the documented upper bound is 60000 milliseconds', () => {
+    expect(AD_STATE_SETTLE_MAX_MS).toBe(60000)
+  })
+  test.each<[string, AdConfigInput | undefined]>([
+    ['missing file', undefined],
+    ['missing table', {}],
+    ['missing key', { extra: { state: { other_key: 1n } } }],
+  ])('%s means settling is disabled', (_label, input) => {
+    const rig = makeReaderRig()
+    if (input !== undefined) rig.write(input)
+    expect(rig.read()).toEqual({ kind: 'accepted', values: inEffect(DEFAULT_TMUX) })
+    expect(rig.reader.valuesInEffect().settleMs).toBe(0)
+    expect(rig.readCount()).toBe(1)
+  })
+
+  test.each([0n, 1n, 1500n, BigInt(AD_STATE_SETTLE_MAX_MS)])('%p milliseconds is accepted exactly', value => {
+    const rig = makeReaderRig()
+    rig.write({ ...CHANGED_FILE, extra: { state: { settle_ms: value } } })
+    expect(rig.read()).toEqual({ kind: 'accepted', values: { ...CHANGED_IN_EFFECT, settleMs: Number(value) } })
+    expect(rig.lines).toEqual([valuesLine(rig, CHANGED_TMUX)])
+  })
+
+  test.each<[string, AdConfigValue]>([
+    ['negative', -1n], ['above the bound', BigInt(AD_STATE_SETTLE_MAX_MS) + 1n],
+    ['string', '1500'], ['integer-valued float', 1500], ['fraction', 1.5],
+  ])('%s is unknown while valid tmux/pause values still take effect', (_label, value) => {
+    const rig = makeReaderRig()
+    rig.write({ ...CHANGED_FILE, extra: { state: { settle_ms: value } } })
+    expect(rig.read()).toEqual({ kind: 'accepted', values: { ...CHANGED_IN_EFFECT, settleMs: undefined } })
+    expect(rig.lines).toEqual([valuesLine(rig, CHANGED_TMUX)])
+  })
+
+  test('a non-table state is unknown without refusing tmux/pause', () => {
+    const rig = makeReaderRig()
+    rig.write({ ...CHANGED_FILE, extra: { state: 'not a table' } })
+    expect(rig.read()).toEqual({ kind: 'accepted', values: { ...CHANGED_IN_EFFECT, settleMs: undefined } })
+    expect(rig.lines).toEqual([valuesLine(rig, CHANGED_TMUX)])
+  })
+
+  test.each([undefined, 1500] as const)('a refused read keeps the preceding settle value %p', value => {
+    const rig = makeReaderRig()
+    if (value !== undefined) {
+      rig.write({ ...CHANGED_FILE, extra: { state: { settle_ms: BigInt(value) } } })
+      rig.read()
+    }
+    const before = rig.reader.valuesInEffect()
+    rig.write({ notToml: true })
+    const reason = refusedReason(rig.read())
+    expect(rig.reader.valuesInEffect()).toEqual(before)
+    expect(rig.reader.valuesInEffect().settleMs).toBe(value)
+    expect(rig.lines.at(-1)).toBe(buildAdSettingsRefusedReadLine(rig.path, reason, value !== undefined))
+    expect(rig.readCount()).toBe(value === undefined ? 1 : 2)
+  })
+
+  test('installed accessors read only the cached snapshot and use the documented maximum when unknown', () => {
+    const home = makeHome()
+    writeAgentDirectorConfig(home, { notToml: true })
+    let reads = 0
+    const lines: string[] = []
+    const outcomes: AdSettingsReadOutcome[] = []
+    const reader = installAdSettings({ home: () => { reads++; return home }, log: line => { lines.push(line) } })
+    const initialValues = reader.valuesInEffect()
+    readerCaptures.push(() => ({ lines, outcomes, initialValues, values: reader.valuesInEffect() }))
+    expect(adSettleMsInEffect()).toBeUndefined()
+    expect(adSettleWaitMsInEffect()).toBe(AD_STATE_SETTLE_MAX_MS)
+    writeAgentDirectorConfig(home, { extra: { state: { settle_ms: 1500n } } })
+    expect(adSettleWaitMsInEffect()).toBe(AD_STATE_SETTLE_MAX_MS)
+    expect(reads).toBe(1)
+    outcomes.push(reader.read())
+    expect(adSettleMsInEffect()).toBe(1500)
+    expect(adSettleWaitMsInEffect()).toBe(1500)
+    expect(reads).toBe(2)
+  })
+})
+
+// ---------------------------------------------------------------------------
 // The install and the re-read at the version re-check's ticks
 // ---------------------------------------------------------------------------
 
@@ -810,8 +909,10 @@ function tickValuesLine(rig: Pick<TickRig, 'home'>, tmux: AdTmuxValues): string 
 }
 
 describe('ad settings: install and the re-read at each 120 s re-check tick', () => {
-  test('with nothing installed the accessor answers the defaults', () => {
-    expect(adSettingsInEffect()).toEqual(DEFAULT_AD_SETTINGS_IN_EFFECT)
+  test('with nothing installed the accessor answers tmux/pause defaults and unknown settling', () => {
+    const values = adSettingsInEffect()
+    expect(values).toEqual(INITIAL_IN_EFFECT)
+    assertNoLeak({ values })
   })
 
   test("the production home getter answers process.env.HOME, not Bun's launch-time os.homedir()", () => {

@@ -1651,7 +1651,7 @@ describe('durable FIFO and send sequence', () => {
     const scope = createDeliveryAdScope()
     const recovery = makeRecoveryHarness({ personas: [{ name: 'alpha' }], harnessNow: true, deliveryScope: scope })
     const h = await harness({
-      refreshTranscript: (key, client, beforeCall) => scope.run(key, client as Client, beforeCall, () => refreshDeliveryTranscript(key)),
+      refreshTranscript: (key, client, beforeCall, current) => scope.run(key, client as Client, beforeCall, () => refreshDeliveryTranscript(key, current)),
     })
     setDeliveryLifecycle(h.lifecycle)
     const p = h.p()
