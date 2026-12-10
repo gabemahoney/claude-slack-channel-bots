@@ -199,6 +199,8 @@ export const PENDING_ROW_COVERED = 'covered'
 export const PENDING_ROW_NOT_COVERED = 'not-covered'
 /** {@link decidePendingRowCover}: a directory the decision needs could not be resolved, so there is no verdict yet. */
 export const PENDING_ROW_UNDECIDED = 'undecided'
+/** An ambiguous first read supplies no coverage or replacement evidence. */
+export const PENDING_ROW_REASON_LAUNCH_START_UNQUALIFIED = 'launch-start-unqualified'
 
 /** Not covered: a retired key's old life, read before its new life has begun. */
 export const PENDING_ROW_REASON_RETIRED_OLD_LIFE = 'retired-key-old-life'
@@ -229,7 +231,7 @@ export type PendingRowNotCoveredReason =
   | typeof PENDING_ROW_REASON_TAG_PROMPT_MISSING
 
 /** Why a `pending` row's cover is undecided. */
-export type PendingRowUndecidedReason = typeof PENDING_ROW_REASON_CWD_UNRESOLVED | typeof PENDING_ROW_REASON_CONFIG_DIR_UNRESOLVED
+export type PendingRowUndecidedReason = typeof PENDING_ROW_REASON_LAUNCH_START_UNQUALIFIED | typeof PENDING_ROW_REASON_CWD_UNRESOLVED | typeof PENDING_ROW_REASON_CONFIG_DIR_UNRESOLVED
 
 /** What {@link decidePendingRowCover} answers. */
 export type PendingRowCover =
@@ -258,6 +260,8 @@ export interface PendingRowComparison {
 
 /** What {@link decidePendingRowCover} decides on. */
 export interface PendingRowCoverInput {
+  /** This exact ambiguous response is the fresh read after the settle wait. */
+  readonly launchStartQualified?: boolean
   /** The row as read: its state (`pending`) and its raw launch start. */
   readonly row: PendingRowFields
   /** Whether the row is a configured persona's own (`cscb_<key>` of a persona of the applied configuration). */
@@ -285,7 +289,8 @@ export interface PendingRowCoverInput {
  * Whether a `pending` row is the persona's current life, decided in this order:
  *   1. a configured persona's own row with no launch start
  *      ({@link isPendingWithNoLaunchStart}): {@link PENDING_ROW_NO_LAUNCH_START},
- *      whatever else is true, so it is never exempted from its latch;
+ *      after qualification, whatever else is true; an unqualified first read
+ *      is undecided with `launch-start-unqualified`, before any mismatch rule;
  *   2. a `cwd` that resolves elsewhere: not covered,
  *      {@link PENDING_ROW_REASON_CWD_MISMATCH};
  *   3. a `cwd` that cannot be compared now: undecided,
@@ -307,7 +312,9 @@ export interface PendingRowCoverInput {
  */
 export function decidePendingRowCover(input: PendingRowCoverInput): PendingRowCover {
   const { row, ownConfigured, retired, comparison } = input
-  if (ownConfigured && isPendingWithNoLaunchStart(row)) return { answer: PENDING_ROW_NO_LAUNCH_START }
+  if (ownConfigured && isPendingWithNoLaunchStart(row)) return input.launchStartQualified === true
+    ? { answer: PENDING_ROW_NO_LAUNCH_START }
+    : { answer: PENDING_ROW_UNDECIDED, reason: PENDING_ROW_REASON_LAUNCH_START_UNQUALIFIED }
   const cwdUnresolved = !comparison.cwdMatches && comparison.cwdCheckDeferred
   if (input.statusOnlySite === true) {
     if (cwdUnresolved) return { answer: PENDING_ROW_UNDECIDED, reason: PENDING_ROW_REASON_CWD_UNRESOLVED }

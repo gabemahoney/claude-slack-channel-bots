@@ -1,3 +1,4 @@
+import { isPendingWithNoLaunchStart } from '../../src/pending-row.ts'
 /**
  * test-helpers/old-life.ts — The fixtures and line helpers the old-life hold
  * and wait cases share, over the recovery
@@ -107,12 +108,14 @@ export interface SweepRun {
 export function scriptSweepFullRows(h: RecoveryHarness, rows: readonly ListRow[]): void {
   const beforeGet = (h.stub.calls as StubClientOptions).getFn
   const full = new Map(rows.filter((row) => AGENT_DIRECTOR_LIVE_STATES.has(row.state) || (row.instance_id.startsWith(PERSONA_INSTANCE_ID_PREFIX) && row.instance_id.length > PERSONA_INSTANCE_ID_PREFIX.length)).map((row) => [row.instance_id, row]))
+  const confirmed = new Set<string>()
   h.script({
     listResult: { spawns: rows.map((row) => cannedListRow(row, 'light')) },
     getFn: (params) => {
       const row = full.get(params.instance_id)
       if (row === undefined) return beforeGet?.(params)
-      full.delete(params.instance_id)
+      if (isPendingWithNoLaunchStart(row) && h.keys.some(key => personaInstanceId(key) === params.instance_id) && !confirmed.has(params.instance_id)) confirmed.add(params.instance_id)
+      else full.delete(params.instance_id)
       return cannedGetResult({ ...row, launch_started_at: row.launch_started_at })
     },
   })

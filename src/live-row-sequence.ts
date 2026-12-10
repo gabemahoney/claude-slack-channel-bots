@@ -1930,9 +1930,9 @@ export function createLiveRowSequenceRegistry(options: LiveRowSequenceRegistryOp
       // Always awaited, so the sequence's first call comes after the start entry answered.
       await Promise.resolve()
       const run = (): Promise<LiveRowSequenceOutcome> => runLiveRowSequence(request, sequenceDeps, entry.stop)
-      // a no-launch request runs outside every attempt, so
-      // nothing it meets is taken as an attempt's for its old key.
-      outcome = entry.launches ? await runAttempt(entry.key, run) : await runOutside(run)
+      // The registry detached the entire operation, including its completion.
+      // Launches get a fresh attempt; old-life waits keep the outside scope.
+      outcome = entry.launches ? await runAttempt(entry.key, run) : await run()
     } catch (err) {
       // Not reached: the sequence never rejects; the runners only wrap it.
       log(liveRowSequenceFailedLine(entry.ref, 'the sequence', describeThrownValue(err)))
@@ -1977,7 +1977,7 @@ export function createLiveRowSequenceRegistry(options: LiveRowSequenceRegistryOp
       }
       running.set(request.instanceId, entry)
       const onSettled = startOptions?.onSettled
-      void runEntry(entry, request, startOptions?.deps ?? deps).then((outcome) => {
+      void runOutside(() => runEntry(entry, request, startOptions?.deps ?? deps).then((outcome) => {
         resolveSettled(outcome)
         if (onSettled !== undefined) {
           try {
@@ -1986,7 +1986,7 @@ export function createLiveRowSequenceRegistry(options: LiveRowSequenceRegistryOp
             /* a failing end handler changes nothing about the registry */
           }
         }
-      })
+      }))
       return LIVE_ROW_START_STARTED
     },
     stop(key, reason) {

@@ -125,6 +125,8 @@ export interface RowReadRow {
 
 /** One read of persona `key`'s own row. */
 export interface OwnRowReadInput {
+  /** This exact ambiguous response is the fresh read after the settle wait. */
+  readonly launchStartQualified?: boolean
   /** The persona key the read addressed (its own row is `cscb_<key>`). */
   readonly key: string
   /** The row as the client returned it. */
@@ -209,7 +211,7 @@ export function decideRetiredEntryClear(input: OwnRowReadInput): RowReadClearDec
 function decideOwnRowLatch(input: OwnRowReadInput): RowReadLatchDecision | undefined {
   const { key, row, configured } = input
   if (!configured || !isPersonaOwnRow(row, key)) return undefined
-  if (isPendingWithNoLaunchStart(row)) return ROW_READ_LAUNCH_START_NOT_RECORDED.latch
+  if (isPendingWithNoLaunchStart(row)) return input.launchStartQualified === true ? ROW_READ_LAUNCH_START_NOT_RECORDED.latch : undefined
   if (!isLatchingLivenessNote(row.liveness_note)) return undefined
   return Object.freeze({
     latchCase: LATCH_CASE_CONFLICTING_LABELS,
@@ -226,7 +228,8 @@ function decideOwnRowLatch(input: OwnRowReadInput): RowReadLatchDecision | undef
  * first that holds deciding:
  *
  *   1. the row reads `pending` with no launch start
- *      (`isPendingWithNoLaunchStart`): {@link ROW_READ_LAUNCH_START_NOT_RECORDED}
+ *      (`isPendingWithNoLaunchStart`) and this exact response is qualified:
+ *      {@link ROW_READ_LAUNCH_START_NOT_RECORDED}; an unqualified ambiguous read decides no latch
  * , also for a row that carries the latching note and
  *      whatever the key's retired mark;
  *   2. the row carries exactly the latching note: a latch decision with the

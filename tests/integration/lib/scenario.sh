@@ -4275,7 +4275,7 @@ _scenario_ad_settings_value() {
 
 # Deliberate pre-0.12 contract: settings live beside the real old binary until migration.
 write_ad_settings() {
-    local step="write_ad_settings $*" pause="" have_pause=0 pairs=() state_pairs=() seen=" " key value path dir real_root real_dir content
+    local step="write_ad_settings $*" pause="" have_pause=0 pairs=() state_pairs=() seen=" " key value path dir real_root real_dir content settle_max
     require_ci_image "${step}"
     require_scenario_home "${step}"
     [[ "${SCENARIO_FMK}" == 1 ]] || fail "${step}: the scenario HOME's agent-director settings are for fmk scripts only"
@@ -4286,11 +4286,20 @@ write_ad_settings() {
                 key="${2%%=*}"
                 value="${2#*=}"
                 case "${key}" in
-                    needs_intelligence_timeout_seconds | idle_screen_timeout_seconds) ;;
+                    needs_intelligence_timeout_seconds | idle_screen_timeout_seconds)
+                        [[ "${value}" =~ ^[1-9][0-9]{0,9}$ ]] && (( value <= 9223372036 )) \
+                            || fail "${step}: state timeout must be an integer from 1 to 9223372036 seconds"
+                        ;;
+                    settle_ms)
+                        # Test 26 alone opts in; keep the shared harness default
+                        # and the AD release-gate filter configuration unchanged.
+                        settle_max="$(bun "${SCENARIO_FIXTURES}/fmk-texts.ts" AD_STATE_SETTLE_MAX_MS)" \
+                            || fail "${step}: cannot read AD_STATE_SETTLE_MAX_MS"
+                        [[ "${settle_max}" =~ ^[1-9][0-9]{0,8}$ && "${value}" =~ ^(0|[1-9][0-9]{0,8})$ ]] && (( value <= settle_max )) \
+                            || fail "${step}: settle_ms must be integer milliseconds within AD_STATE_SETTLE_MAX_MS"
+                        ;;
                     *) fail "${step}: unsupported state timeout key" ;;
                 esac
-                [[ "${value}" =~ ^[1-9][0-9]{0,9}$ ]] && (( value <= 9223372036 )) \
-                    || fail "${step}: state timeout must be an integer from 1 to 9223372036 seconds"
                 [[ "${seen}" != *" state:${key} "* ]] || fail "${step}: state timeout ${key} is given twice"
                 seen+=" state:${key} "
                 state_pairs+=("${key} = ${value}")

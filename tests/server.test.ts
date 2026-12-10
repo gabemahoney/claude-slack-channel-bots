@@ -1,3 +1,6 @@
+import { setOwnRowSettleServices } from '../src/own-row-settle.ts'
+beforeEach(() => setOwnRowSettleServices({ effectiveWaitMs: () => 0 }))
+afterEach(() => setOwnRowSettleServices())
 import { isSupportedPersona } from '../src/config.ts'
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { cannedReadPaneResult } from './test-helpers/ad-results.ts'
@@ -2975,8 +2978,8 @@ describe('a latching own-row status at the liveness and reconnect adapters', () 
 
       expect([first, ...later].map((p) => p.result)).toEqual([LIVENESS_READING_UNKNOWN, LIVENESS_READING_UNKNOWN, LIVENESS_READING_UNKNOWN])
       expect(other.result).toEqual(LIVENESS_READING_LIVE)
-      expect(log.statusCalls.map((c) => c.instance_id)).toEqual(['cscb_C1', 'cscb_C2', 'cscb_C1', 'cscb_C1'])
-      expect(stubCallCount(log)).toBe(4)
+      expect(log.statusCalls.map((c) => c.instance_id)).toEqual(c.record('C1').latchCase === 'launch-start-not-recorded' ? ['cscb_C1', 'cscb_C1', 'cscb_C2', 'cscb_C1', 'cscb_C1', 'cscb_C1', 'cscb_C1'] : ['cscb_C1', 'cscb_C2', 'cscb_C1', 'cscb_C1'])
+      expect(stubCallCount(log)).toBe(c.record('C1').latchCase === 'launch-start-not-recorded' ? 7 : 4)
       expectLatchedOnce(c)
       expect(first.lines).toEqual([c.stepLine(LIVENESS_SITE, answer, 'the persona latched')])
       for (const p of later) {
@@ -2998,9 +3001,9 @@ describe('a latching own-row status at the liveness and reconnect adapters', () 
       const again = await run(() => runInAttempt('C1', 'recovery', () => adapter('C1')))
 
       expect([c1.result, again.result]).toEqual(['transient', 'transient'])
-      expect(log.statusCalls.map((c) => c.instance_id)).toEqual(['cscb_C1'])
+      expect(log.statusCalls.map((c) => c.instance_id)).toEqual(c.record('C1').latchCase === 'launch-start-not-recorded' ? ['cscb_C1', 'cscb_C1'] : ['cscb_C1'])
       expect(log.getCalls.map((c) => c.instance_id)).toEqual(['cscb_C1'])
-      expect(stubCallCount(log)).toBe(2)
+      expect(stubCallCount(log)).toBe(c.record('C1').latchCase === 'launch-start-not-recorded' ? 3 : 2)
       expect(tmuxTouchingCallsIn(log)).toEqual([])
       expectLatchedOnce(c)
       expect(c1.lines).toEqual([c.stepLine(RECONNECT_SITE, answer, 'the persona latched')])
@@ -3076,8 +3079,8 @@ describe('a latching own-row status at the liveness and reconnect adapters', () 
       expect(latchLines.filter((line) => line.startsWith('[slack] conflict-latch: persona=C1 relatched'))).toHaveLength(1)
       expect(first.lines).toEqual([c.stepLine(site, answer, 'the persona relatched')])
       expect(again.lines).toEqual([c.stepLine(site, answer, 'the persona was already latched with this case')])
-      expect(log.statusCalls.map((s) => s.instance_id)).toEqual(['cscb_C1', 'cscb_C1'])
-      expect(stubCallCount(log)).toBe(2)
+      expect(log.statusCalls.map((s) => s.instance_id)).toEqual(c.record('C1').latchCase === 'launch-start-not-recorded' ? ['cscb_C1', 'cscb_C1', 'cscb_C1', 'cscb_C1'] : ['cscb_C1', 'cscb_C1'])
+      expect(stubCallCount(log)).toBe(c.record('C1').latchCase === 'launch-start-not-recorded' ? 4 : 2)
       expect(tmuxTouchingCallsIn(log)).toEqual([])
       expect(raised).toEqual([])
     },
@@ -3974,7 +3977,7 @@ describe('deferPendingRow runs the pending-row rule only at a retry of the perso
 
     expect(await defer(h, p, true)).toBe('pending')
 
-    expect(ruleVerbCalls(h, p)).toEqual([0, 0, 1])
+    expect(ruleVerbCalls(h, p)).toEqual([0, 0, h.latch.isLatched(p) ? 2 : 1])
     expect(ruleLinesOf(h, p)).toEqual([])
     expect(goneLinesOf(h, p)).toEqual([])
     check(h, p, starts)

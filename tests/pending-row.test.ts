@@ -1,3 +1,4 @@
+import { qualifyOwnRowRead, cancelOwnRowSettles, OwnRowSettleCancelled } from '../src/own-row-settle.ts'
 import { useImmediateTypingLifecycle } from './test-helpers/legacy-typing.ts'
 useImmediateTypingLifecycle()
 
@@ -641,7 +642,7 @@ describe('a configured persona\'s own pending row with no launch start latches t
 
   test.each(OWN_ROWS)('%s', async (_name, row) => {
     const { persona, home } = personaP()
-    expect(decideOwnRowRead(row.decisionInput(persona, home))).toEqual(ROW_READ_LAUNCH_START_NOT_RECORDED)
+    expect(decideOwnRowRead({ ...row.decisionInput(persona, home), launchStartQualified: true })).toEqual(ROW_READ_LAUNCH_START_NOT_RECORDED)
 
     const raw = row.build(persona, home).launch_started_at
     expect(isPendingRowAged(raw, 0, Number.MAX_SAFE_INTEGER)).toBe(false)
@@ -693,6 +694,7 @@ function coverInput(
   const launch = 'launch' in options ? options.launch : SAMPLE_LAUNCH_START_WHOLE
   const [, getRow] = ROW_FORMS.find(([form]) => form === 'get row')!
   return {
+    launchStartQualified: true,
     row: getRow({ state: AGENT_DIRECTOR_PENDING_STATE, launch_started_at: launch }),
     ownConfigured: options.ownConfigured ?? true,
     retired: options.retired ?? NOT_RECORDED,
@@ -1983,7 +1985,7 @@ describe('the pending-row rule on the recovery harness', () => {
     expect(h.controller.isArmed(p)).toBe(false)
     await h.advance(2 * adLaunchBoundMsInEffect())
     await h.settle()
-    expect(row.calls.map((call) => call.verb)).toEqual(['spawn', 'get'])
+    expect(row.calls.map((call) => call.verb)).toEqual(['spawn', 'get', 'get'])
     expect([h.stub.calls.readPaneCalls, h.callTimes('findMissing'), heldPostsOf(h, p)]).toEqual([[], [], []])
   })
 
@@ -2572,5 +2574,28 @@ describe('a failed launch\'s pending row, never CSCB\'s own, waited out through 
     expect([row.getRow().session_id, h.reuseSpawns(), row.callTimes('kill')]).toEqual([OWN_SESSION_ID, [], []])
     expect([heldPostsOf(h, p), relaunchingPostsOf(h, p), getFailureCount(p)]).toEqual([[], [], 0])
     expect(dispatcherBugWordingIn(h)).toEqual([])
+  })
+})
+
+
+describe('own-row qualification cancellation', () => {
+  test.each(['while waiting', 'during the fresh read'] as const)('%s discards the candidate and cancels its timer', async phase => {
+    const clock = createFakeClock(), owner = {}
+    let reads = 0, release: () => void = () => {}
+    const fresh = new Promise<void>(resolve => { release = resolve })
+    const work = qualifyOwnRowRead({ state: 'pending', launch_started_at: undefined }, async () => {
+      reads++
+      await fresh
+      return { state: 'waiting', launch_started_at: undefined }
+    }, { owner, goes: () => true, services: { clock, effectiveWaitMs: () => 1500 } })
+    // Attach the rejection assertion before cancellation can settle the work.
+    const rejected = work.then(() => undefined, error => error)
+    await clock.flush()
+    if (phase === 'during the fresh read') await clock.advance(1500)
+    cancelOwnRowSettles(owner)
+    release()
+    expect(await rejected).toBeInstanceOf(OwnRowSettleCancelled)
+    expect(reads).toBe(phase === 'while waiting' ? 0 : 1)
+    expect(clock.pendingCount()).toBe(0)
   })
 })

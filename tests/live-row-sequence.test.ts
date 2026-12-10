@@ -2874,12 +2874,16 @@ describe('started at the ladder\'s ErrSpawnNotResumable with dead evidence: the 
 
   test('step 6\'s resume answering ErrSpawnNotResumable, its re-read latching P (its own pending row with no launch start): the sequence stops for the latch with nothing armed and no further call', async () => {
     const { h, p } = build()
-
-    const { outcome, order } = await runToStep6Resume(h, p, errSpawnNotResumable(), personaRow(h, p, { state: PENDING, launch_started_at: SAMPLE_LAUNCH_START_NONE }))
+    const pending = personaRow(h, p, { state: PENDING, launch_started_at: SAMPLE_LAUNCH_START_NONE })
+    // Keep the evidence pending through the shared reader's qualification.
+    // runToStep6Resume otherwise falls back to its earlier ended row.
+    let gets = 0
+    h.script({ getFn: () => ++gets > 3 ? pending : undefined })
+    const { outcome, order } = await runToStep6Resume(h, p, errSpawnNotResumable(), pending)
 
     expect(outcome).toMatchObject({ kind: LIVE_ROW_OUTCOME_STOPPED, reason: LIVE_ROW_STOP_LATCHED })
     expect(outcome.armed).toBeUndefined()
-    expect(order).toEqual([...SEQUENCE_CALLS, 'get'])
+    expect(order).toEqual([...SEQUENCE_CALLS, 'get', 'get'])
     expect(h.latch.isLatched(p)).toBe(true)
     expect(h.errors.filter((line) => line.includes(` on resume for ${renderPersonaRef(p, p)} — re-read: `))).toEqual([
       spawnNotResumableLine(LIVE_ROW_SEQUENCE_LOG_PREFIX, renderPersonaRef(p, p), describeAgentDirectorFailure(errSpawnNotResumable()), { kind: ROW_REREAD_LATCHED }, undefined, SEQUENCE_NOT_RESUMABLE_LATCHED_OUTCOME),
