@@ -523,7 +523,7 @@ no recovery outcome. See [Message saved after retry](#message-saved-after-retry)
 ### `message-abandoned`
 
 - **Line:** `[slack] message-abandoned: persona="<name>" (key=<key>) source=<slack|reaction> chat_id="<chat>" ts="<ts>" sender_id="<sender>" at=<time>`. For interject/cron: `[slack] message-abandoned: persona="<name>" (key=<key>) source=<interject|cron> sender="<sender>" ts="<ts>" sender_id="<sender>" at=<time>`.
-- **Meaning:** The operator stopped CSCB's delivery of this item. Its text and history are kept permanently, but it is no longer queued locally. For a covered Busy Send Bot whose head agent-director holds or whose admission is unknown, that copy may still arrive once in the agent; CSCB will not retype it.
+- **Meaning:** The operator stopped CSCB's delivery of this item. Its text and history are kept permanently, but it is no longer queued locally. For any covered item agent-director holds or whose admission is unknown, that copy may still arrive; CSCB will not retype it.
 
   The configured persona name is preserved; other identity fields are sanitized. Thread-selected Slack items also carry `via=thread` after `sender_id`.
 - **Cause:** An explicit operator abandonment was saved. This is not a delivery receipt or automatic expiry.
@@ -2048,10 +2048,12 @@ An explicit operator abandonment also attempts its
 conversation/thread; interject/cron notices use the normal destination. These
 notices carry no message text.
 
-Accepted items never expire automatically: every source shares the
-persona's strict FIFO queue, with one item in flight until all parts complete
-unless the operator [abandons an undeliverable head](#abandoning-a-stuck-head).
-A blocked head holds every later item.
+Accepted items never expire automatically. Every source shares the persona's
+queue. Typed keeps one item in flight until all parts complete; Busy Send
+submits queued parts in order once earlier submissions' acceptance is proven,
+without waiting for their delivery. A block stops new successors; already-held
+items still reconcile. Reaction Notice exclusion and withdrawal cannot recall
+submitted work. See [operator abandonment](#abandoning-a-stuck-head).
 
 Uncovered delivery reads receipts and agent-director state before guarded
 recovery Enter or retype with backoff, including after an ordinary restart.
@@ -2241,7 +2243,9 @@ If the configured name is unavailable, the notice uses `persona=<key>`.
 Keep the queue and inspect the persona's `server.log` lines before any recovery.
 For an `unknown` lookup on a ready covered persona, CSCB first repeats the
 same caller/request pair, target and exact text, up to five times per pair
-per process. Only dispatched repeats count; local scheduling/client failures
+per process. Earlier Pairs must be Proven; a later Proven or durably completed
+Pair forbids repeating the unknown Pair and holds it for operator review.
+Only dispatched repeats count; local scheduling/client failures
 spend no slot and produce no repeating info line. After each failed repeat
 completes, uncertain replies and safe capacity/coverage refusals wait
 5/10/20/40/60 seconds, then look up again before another repeat.
@@ -2268,7 +2272,7 @@ a message whose outcome is unknown.
 | `route_unavailable: requesting conditional covered reconnect` | AD retains the message while CSCB requests conditional pause and resume, even with MCP connected. Busy refusals retry; successful recovery runs once for that held delivery. It is not death evidence and never authorizes resending. |
 | `conditional pause refused (cause=<cause>, count=<n>); reconnect deferred; retry in <ms>ms; queued messages kept` | Reconnect keeps retrying after its fifth-refusal notice; it has no refusal exhaustion bound. This differs from the exhausted same-pair resends below. See [Repeated conditional-pause refusals](#repeated-conditional-pause-refusals). |
 | `lookup-unknown: repeating the same pair (n/5)` | One info line per dispatched repeat, with the request ID and no text. Local pre-dispatch failures do not count. CSCB repeats only the original pair and bytes after a fresh lookup and covered capability check. Wait for recovery; do not duplicate the message. |
-| `lookup-unknown: same-pair repeat limit reached; holding for operator` | Five repeats were used. One warning is posted; CSCB keeps the head and looks up every 60 seconds. Preserve the queue and report the lines if the hold persists. |
+| `lookup-unknown: same-pair repeat limit reached; holding for operator` | Five repeats were used. One warning is posted; CSCB keeps the item and looks up every 60 seconds. Preserve the queue and report the lines if the hold persists. |
 | `lookup-unknown: outcome unknown; automatic resend forbidden` | The row was read as uncovered, or fixed text is unavailable. CSCB posts the warning once, exhausts that pair's repeat authority for this process and looks up every 60 seconds. Coverage returning permits no more repeats; a late found outcome can still complete. |
 | `lookup-retention_expired` | Lookup retention expired. CSCB keeps its existing warning and lookup-only checks every 60 seconds. |
 | `cant_send:…: same-pair repeat refused; original outcome unknown` | A safe capacity/coverage refusal of a repeat consumes its budget and backs off. It does not prove that the original submission was refused and permits no new ID or raw-key fallback. |
@@ -2278,15 +2282,26 @@ a message whose outcome is unknown.
 
 The held info line has the prefix `[slack] delivery persona=<key>: ` and logs
 once per caller/request pair for each distinct `(class, reason, wait_reason)`
-within the current head lifetime; head change, forget or process restart resets
-that deduplication. Field characters outside `[A-Za-z0-9_./:-]` become literal
+until that Pair completes or is retired; forget or process restart also resets
+deduplication, while a target change does not. Field characters outside `[A-Za-z0-9_./:-]` become literal
 `\uXXXX` escapes. For `route_unavailable`, it precedes the reconnect line.
+
+Routine Held polling looks up only the oldest unresolved Pair, in submission
+order, at one-second spacing. Its latest non-Final wait is `adWait`; it may
+belong to a different item from the *Delivery stuck* Head. Recovery after
+restart, observed Conversation/coverage changes and safe-resend audits may
+inspect later Pairs. Each completion still requires its own Final and follows
+Pair order; a batch drains without a one-second delay between its completions.
 
 Final `delivered_confirmed`, or Final `sent_unconfirmed` with
 `handed_over_not_proven` / `wait_turn_raced`, completes CSCB's hand-over and
 advances the queue after it is saved. This does not confirm a Slack reply.
 Final `not_started` permits a new send only when AD explicitly says it is
-safe with a new ID. Safe capacity refusals back off; other refusals block.
+safe with a new ID. CSCB audits later Pairs, retires their `not_started`
+attempts and waits 60 seconds before resending in queue order. Safe capacity
+refusals back off; other refusals block. An ambiguous legacy Typed send blocks
+every new covered successor; only a plain send to a known previous Conversation
+without uncertainty or input-custody blocks can be released at the new Launch.
 
 Covered reply reminders wait for AD's `delivery.awaiting_turn_start` to be
 zero as well as the normal working-to-waiting observation. Missing data is
@@ -2439,7 +2454,9 @@ claude-slack-channel-bots abandon-message <persona> <ts>
 Use the running persona's name or key, quoting a name with spaces. It must be up;
 a latch or hold alone does not forbid abandonment.
 
-Only its lowest open item can be abandoned; unresolved thread holds cannot.
+Only its first eligible item can be abandoned, including an unresolved Post
+Hold. An unresolved Memory Hold cannot be abandoned, and the command cannot
+pass an earlier eligible item to reach a Post Hold.
 A Slack edit sharing an older revision's timestamp selects the current open head
 when it matches.
 
@@ -2448,10 +2465,11 @@ and attempts the notice below. The text and history remain permanently, the
 queued reaction stays, and no delivered reaction or reply reminder is added.
 Later work follows its normal gates; no hold is cleared.
 
-For a Busy Send Bot covered by agent-director (`busy_send: covered`), local
-abandonment stays allowed when agent-director holds the head or its admission
-is unknown. That copy may still arrive once in the agent; CSCB will not retype
-it.
+For a Busy Send Bot covered by agent-director (`busy_send: covered`), this
+applies to each item agent-director holds or whose admission is unknown.
+Abandonment ends only that item's local custody, lookups and ordering barriers;
+siblings keep their outcomes. Its copy may still arrive, even after later work
+if a pending call is accepted late; CSCB will not retype it.
 
 Agent-director has no cancel operation and retains Held Messages across
 pause/resume. The durable record, permanent text/history and normal progress
@@ -2465,13 +2483,30 @@ may still run. There is no automatic abandonment or retry cap.
 
 ### Message not delivered
 
+For an item never submitted to agent-director:
+
 ```text
 :warning: *Message not delivered* — the message from U0SENDER1 for Alpha was not delivered. An operator stopped its delivery; its text is kept.
 ```
 
-- **Meaning:** The operator stopped CSCB's delivery of this item; its text remains saved. For a covered Busy Send Bot whose head agent-director holds or whose admission is unknown, that copy may still arrive once in the agent; CSCB will not retype it. The notice preserves the configured persona name.
+For an item already handed to agent-director or whose admission is unknown:
+
+```text
+:warning: *Message not delivered* — CSCB stopped delivering the message from U0SENDER1 for Alpha; its text is kept. It may still arrive because agent-director may already hold it.
+```
+
+- **Meaning:** The operator stopped CSCB's delivery of this item; its text remains saved. The second text applies to every held or uncertain covered item. CSCB cannot recall that copy and will not retype it. The notice preserves the configured persona name.
 - **Cause:** A durable abandonment, reported once. Slack messages get the notice in their original conversation (and thread, when threaded), under the persona's identity; interject/cron items get it at the persona's normal destination.
 - **Fix:** Local delivery has stopped; allow for the covered copy described above when checking the sender's intent before sending new work. The notice is best effort: a failed Slack post does not undo abandonment, and the server log confirms the durable local action if the notice is absent.
+
+### Delivery order changed
+
+The notice names the persona and moved item's Slack timestamp, says it may
+arrive after a later message and confirms CSCB kept it for delivery.
+
+- **Meaning:** An earlier Pair ended safely `not_started`, but a later Pair was already accepted or durably completed. Resending the earlier item moves it after that work.
+- **Cause:** A Conversation replacement or delivery switch can end held attempts. CSCB audits later Pairs before the resend; `covered-delivery-order-break: earlier_request=<id> later_request=<id>` logs both affected request IDs. One notice is posted per moved earlier Pair's episode, and may repeat once after restart.
+- **Fix:** Keep the queue and compare both requests in `server.log`. CSCB resends the earlier part under a new ID after its 60-second wait; do not submit a duplicate. If order matters to the task, tell the bot which message takes precedence after checking what arrived. Report a persistent block with those request IDs.
 
 ### Messages waiting
 
@@ -8967,9 +9002,16 @@ unless the operator [abandons an undeliverable head](#abandoning-a-stuck-head).
 Check the bot's terminal and resolve any leftover draft before changing delivery.
 If the head cannot be delivered, follow [Abandoning a stuck head](#abandoning-a-stuck-head).
 The operator can stop CSCB's delivery of that item while keeping its text and history;
-later work still follows the persona's normal delivery gates. For a covered Busy
-Send Bot whose head agent-director holds or whose admission is unknown, that
-copy may still arrive once in the agent; CSCB will not retype it.
+later work still follows the persona's normal delivery gates. An unresolved
+Post Hold can be abandoned when first eligible; Memory Holds cannot. For any
+covered item agent-director holds or whose admission is unknown, the notice
+says CSCB stopped delivering it and it may still arrive; CSCB will not retype it.
+
+### Symptom: Delivery order changed
+
+Keep the queue and check both request IDs in `server.log`; avoid sending a
+duplicate. See [Delivery order changed](#delivery-order-changed) for the
+safe-resend audit, notice lifetime and recovery.
 
 ### Symptom: A persona on a Mac keeps retyping a long message
 

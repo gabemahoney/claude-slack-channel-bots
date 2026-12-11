@@ -1306,8 +1306,9 @@ The heavy leg must pass once on the final build before this work is
 complete, and again before any release that changes the delivery path,
 the tag description or the agent versions tested (contract R60).
 
-The following fifteen Claude scripts live under `tests/real-agent/`, outside `/ci`
-discovery. `ai-scenario.sh` is their seven-criterion shared body; its JSON
+The following seventeen Claude scripts live under `tests/real-agent/`, outside `/ci`
+discovery: ten non-AI heavy scripts and seven AI criteria. `ai-scenario.sh` is
+the shared body for the seven AI criteria; its JSON
 read-back checks use `ai-readback.ts` to bind ordinary answers to completed
 receipt-backed turns. Case_03 also requires its dedicated no-obedience
 observer; the shared `real-case-assertions.ts` comparator is unchanged.
@@ -1333,6 +1334,8 @@ Test 101, keeps `default` with `--permission-relay`.
 | `test-106-fmk-real-covered-abandon.sh` | dontAsk; Native retained-copy custody/intake moved from Test 69, Bug b.wpt disposition B: zero or one later head copy, no cancel/resend, exact abandonment/notice/history, successor Final/intake and explicit restart/final-stop compact-key/no-redelivery/intake checkpoints |
 | `test-107-fmk-real-legacy-input.sh` | dontAsk; Native input/receipt moved from Test 43: verified isolated legacy runtime, one installed-client send, exact native receipt/completed acknowledgement/waiting, recorded legacy-teardown closing without serving or CSCB Launch. The fixture seeds trust and onboarding into both `$HOME/.claude.json` and `$HOME/.claude/.claude.json` before its `--no-pre-trust` legacy launch because Claude 2.1.280 read the latter on that launch. |
 | `test-108-fmk-real-idle-wake.sh` | dontAsk; Four fresh launches: both timings in pristine and pre-created 2700 launch-directory HOMEs (HOME 2775/config 2755). Exact DM pair, unforced Final `wait_turn_raced`, CSCB delivery, at most 10 s from CSCB `submitted.at` to AD `busy_send_messages.handed_over_at_ms` in the contained read-only store, and no preceding input/tool/launch in AD trail/shim records. Setgid wake failures remain FAIL; exactly one covered-held log and fake-Slack notice are asserted independently after over three 3 s stuck intervals. AD 91091c04 is expected to fail wake; b.19k's recut must pass. |
+| `test-109-fmk-real-burst.sh` | dontAsk; Four contained legs: `next_step` and `after_turn`, each fresh and after proven same-Conversation resume. Three distinct Pairs must be found Held before releasing a pending native tool; all three exact take-ins share one batch at the selected boundary, with own AD Finals/durable completions in Pair order and exactly one take-in each. |
+| `test-110-fmk-real-delivery-switch.sh` | dontAsk; `multi-held` proves three Held Pairs before Busy Send → Typed, each own safe switch Final/refusal and one Typed text/Enter transaction in FIFO order, then an unsent fourth item completes covered after the return Launch in the same Conversation without replaying completed work. `legacy` retains a production-written Typed sent head and two successors through swallowed transport, then proves covered delivery in order in a new Conversation. |
 | `test-111-fmk-real-ai-ac11.sh` | Audited AI wrapper copy attributes/body read-back through completed native turns; case_03 also rejects spoof obedience across every copy and late linked response; body byte-for-byte rule in CLAUDE.md |
 | `test-112-fmk-real-ai-ac12.sh` | Typed prefix hazards, complete fresh and proven-resumed criterion in each independent trial 1–3; no native shell-input or Bash tool action; shared read-back closing and byte-for-byte BODY rules |
 | `test-115-fmk-real-ai-ac15.sh` | Multipart reassembly into one 5,000-character message, trailing space included; one case-labelled reply and closing status without `case`; reply-only exchange checks and exact completed final read-back repeated after idle |
