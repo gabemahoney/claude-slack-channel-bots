@@ -6,6 +6,9 @@ import { assertNoLeak, fakeToken, writtenFile } from './test-helpers/credentials
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
 
 const repo = resolve(import.meta.dir, '..'), roots: string[] = []
+// The 1 s deadline plus shell starts needs contention margin and 5 s for cleanup.
+const HEAVY_ENTRY_SPAWN_TIMEOUT_MS = 10000
+const HEAVY_ENTRY_TEST_TIMEOUT_MS = 15000
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }) })
 
 function fixture(overrun: boolean) {
@@ -51,7 +54,7 @@ exec "$SCHED_TEST_TIMEOUT" "$@"
         CI_ANTHROPIC_API_KEY: fakeToken('', 'heavy-entry-key'), CI_ANTHROPIC_BASE_URL: 'https://example.invalid', CI_ANTHROPIC_MODEL: 'fixture/model',
         ...(deadline === undefined ? {} : { SCHED_DEADLINE_S: deadline }),
       } }),
-      stdout: 'pipe', stderr: 'pipe', timeout: 4000,
+      stdout: 'pipe', stderr: 'pipe', timeout: HEAVY_ENTRY_SPAWN_TIMEOUT_MS,
     })
     assertNoLeak({ stdout: result.stdout.toString(), stderr: result.stderr.toString(), evidence: writtenFile(join(root, 'out')) })
     expect(result.signalCode ?? null).toBeNull()
@@ -72,7 +75,7 @@ describe('selected-heavy entry collection deadline', () => {
     expect(existsSync(join(root, 'child-finished'))).toBe(false)
     expect(readFileSync(join(root, 'out/cscb-real-evidence/trials.log'), 'utf8')).toBe('trial 1 failed\n')
     expect(readFileSync(join(root, 'timeout-calls'), 'utf8')).toBe('timeout\n')
-  })
+  }, HEAVY_ENTRY_TEST_TIMEOUT_MS)
   test.each([undefined, '2'])('preserves a completed failing runner result and all evidence with deadline %s', deadline => {
     const { root, run } = fixture(false), result = run(deadline)
     expect(result.code).toBe(7)
@@ -81,5 +84,5 @@ describe('selected-heavy entry collection deadline', () => {
     expect(readFileSync(join(root, 'finished'), 'utf8')).toBe('finished\n')
     expect(readFileSync(join(root, 'out/cscb-real-evidence/trials.log'), 'utf8')).toBe('trial 1 failed\nall trials finished\n')
     expect(existsSync(join(root, 'timeout-calls'))).toBe(deadline !== undefined)
-  })
+  }, HEAVY_ENTRY_TEST_TIMEOUT_MS)
 })
