@@ -8647,7 +8647,14 @@ describe('typed delivery reporting production wiring', () => {
     expect(props.get('queue')).toBe('deliveryQueue!')
     expect(props.get('episodes')).toBe(constOf('createPersonaEpisodes'))
     expect(props.get('persona')).toBe('getAppliedPersona')
-    expect(props.get('notify')).toMatch(/personaNotifier\.notify\(key, text\)/)
+    expect(props.get('notify')).toBe('(key, text, options) => personaNotifier.notify(key, text, options)')
+    const calls: unknown[][] = [], options = { tracking: { signal: new AbortController().signal } }
+    const notify = expression<(key: string, text: string, options?: unknown) => void>(props.get('notify')!, {
+      personaNotifier: { notify: (...args: unknown[]) => { calls.push(args) } },
+    })
+    notify('alpha', 'notice', options); notify('beta', 'plain notice')
+    expect(calls).toEqual([['alpha', 'notice', options], ['beta', 'plain notice', undefined]])
+    expect(calls[0]![2]).toBe(options)
     expect(props.get('stuckAfterMs')).toBe('testTimers.deliveryStuckAfterMs')
     const state = props.get('state')!
     for (const dependency of ['isPersonaUp', 'isLatched', 'isHeld', 'waitsOnKillFailedHold', 'isOwnRowOldLifeHeld', 'isTagUpgradePending', 'backoffIsAtCap', 'getOutageFlags', 'hasNotConnectedEpisode', 'hasNativePromptWarning', 'isLaunchInFlight']) expect(state).toContain(dependency + '(')
@@ -8955,12 +8962,20 @@ describe('shared-state reporting production wiring', () => {
     expect(calls).toEqual([...(activated ? [['repair', keys]] : []), ['check', keys]])
   })
 
-  test('every delivery forget site also forgets shared reporting, and shutdown stops and unsubscribes before closing episodes', () => {
+  test('delivery reporting is forgotten at routing and both stop adapters; shared shutdown ordering stays intact', () => {
     const routing = onlyCallProps('createPersonaLifecycle').get('routing')!
     const deliveryForget = callsOf('deliveryReporting\\?\\.forget')
     const sharedForget = callsOf('sharedStateReporting\\?\\.forget')
-    expect(deliveryForget).toHaveLength(1)
-    expect(sharedForget).toHaveLength(deliveryForget.length)
+    expect(deliveryForget).toHaveLength(3)
+    expect(sharedForget).toHaveLength(1)
+    for (const factory of ['createReloadController', 'createPersonaLifecycle']) {
+      const stopDelivery = onlyCallProps(factory).get('stopDelivery')!
+      const report = stopDelivery.indexOf('deliveryReporting?.forget(key)')
+      expect(report).toBeGreaterThan(stopDelivery.indexOf('deliveryEngines?.forget(key)'))
+      expect(report).toBeGreaterThan(stopDelivery.indexOf('reactHandoff?.forget(key)'))
+      expect(report).toBeLessThan(stopDelivery.indexOf('deliveryLifecycle?.forget(key)'))
+      expect(report).toBeLessThan(stopDelivery.indexOf('await Promise.all'))
+    }
     expect(routing).toContain('k => deliveryReporting?.forget(k), k => sharedStateReporting?.forget(k)')
     const [start, end] = shutdownBody(SERVER_CODE)
     const stop = onlyCallOf('sharedStateReporting\\?\\.stop')

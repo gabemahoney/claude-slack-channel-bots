@@ -11,6 +11,7 @@ import type { AcceptedInput, DeliveryQueue, DeliveryQueueOptions, QueueRecord } 
 import { createFakeClock } from './fake-clock.ts'
 import { makeQueue, injectedInput, readQueue } from './delivery-queue.ts'
 import { durableIo } from './durable-io.ts'
+import { closeDeliveryQueueReaders } from './delivery-reporting-lifetime.ts'
 import { cannedGetResult, makeStubClient, type CannedGetResult } from './agent-director-stub.ts'
 import { appendTranscript, codexPromptEntry, endedTurn, promptEntry, replyEntry, writeTranscript } from './working-row-panes.ts'
 
@@ -28,6 +29,8 @@ export async function makeEngineHarness(options: { busySendTiming?: DeliveryEngi
   ownRowSettle?: DeliveryEngineDeps['ownRowSettle']
   reconnect?: DeliveryEngineDeps['reconnect']
   call?: DeliveryEngineDeps['call']
+  /** Preparation fault/hold seam; ordinary consumers retain the real owner. */
+  prepare?: DeliveryEngineDeps['prepare']
   clock?: ReturnType<typeof createFakeClock>
   scheduleRestart?: DeliveryEngineDeps['scheduleRestart']
   /** Preparation's Slack client and name lookup, withdrawal time, log, persona and part limit; `clientFor` above is the engine's AD client. */
@@ -104,7 +107,7 @@ export async function makeEngineHarness(options: { busySendTiming?: DeliveryEngi
       // Composed controller tests bind the actual persona-up predicate here.
       isUp: options.isUp ?? (key => personas.get(key)?.state.up ?? false), isLatched: key => personas.get(key)?.state.latched ?? false,
       isHeld: options.isHeld ?? (key => personas.get(key)?.state.held ?? false), isConnected: key => personas.get(key)?.state.connected ?? false,
-      prepare: (key, item) => preparation.owns(key, item.accepted.seq) ? preparation.prepare(key, item) : Promise.resolve(),
+      prepare: options.prepare ?? ((key, item) => preparation.owns(key, item.accepted.seq) ? preparation.prepare(key, item) : Promise.resolve()),
       isRestartPendingOrActive: key => personas.get(key)?.state.restartPending ?? false, scheduleRestart: options.scheduleRestart ?? ((key, cwd) => restarts.push({ key, cwd })),
       reconnect: options.reconnect ?? (async (key, _client, beforeCall) => { beforeCall(); calls.push({ key, verb: 'reconnect', at: clock.now(), params: {} }) }),
       onInfo: options.onInfo, onCoveredBlocked: options.onCoveredBlocked, onCoveredOrderBreak: options.onCoveredOrderBreak, onSubmissionUnconfirmed: options.onSubmissionUnconfirmed, onRow: options.onRow, inspectUpgrade: options.inspectUpgrade, refreshTranscript: options.refreshTranscript, onEvent: event => { events.push(event); options.onEvent?.(event) }, onError: (_key, error) => errors.push(error),
@@ -140,6 +143,7 @@ export async function makeEngineHarness(options: { busySendTiming?: DeliveryEngi
     textCalls(key = 'alpha') { return h.keyCalls(key).filter(c => c.params.no_enter) },
     async restartServer() {
       if (options.queue) throw new Error('the caller owns external queue reopen')
+      closeDeliveryQueueReaders(queue)
       await engines.stop(); await realQueue.stop()
       realQueue = await makeQueue(root, { now: clock.now, fs: queueIo.fs, canMaintain: options.canMaintain, onEvent: options.queueOnEvent })
       const append = queue.append
@@ -147,7 +151,7 @@ export async function makeEngineHarness(options: { busySendTiming?: DeliveryEngi
       lifecycle = createDeliveryLifecycle({ clock }); build()
       for (const key of personas.keys()) engines.wake(key)
     },
-    async cleanup() { await engines.stop(); await preparation.stop(); if (!options.queue) await queue.stop(); if (!options.stateDir) rmSync(root, { recursive: true, force: true }) },
+    async cleanup() { closeDeliveryQueueReaders(queue); await engines.stop(); await preparation.stop(); if (!options.queue) await queue.stop(); if (!options.stateDir) rmSync(root, { recursive: true, force: true }) },
   }
   return h
 }

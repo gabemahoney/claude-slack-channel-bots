@@ -86,9 +86,7 @@ Covered reconnect handles a missing or never-written current transcript by bring
 
 **Reading the start summary** Each start logs one `[slack] startupSessionManager: complete — …` line counting its personas by outcome. `not reconnected` includes disabled reconnect attempts, which count as neither launch success, failure nor `retrying`. `latched`, `retrying`, `waiting on a live-row sequence`, `held on invalid flags` and `fresh as retired keys` are not failures. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-reading-the-start-summary).
 
-**Delivery notices or delivery diagnostic lines** For *Message not saved* or [`queue-unwritable`](../skills/debug-slack-channel-bots/SKILL.md#queue-unwritable), fix storage; for *Delivery stuck* or *Message not taken in*, follow the notice's remedy; for *Messages waiting*, resolve the persona's state; for *Queue record unreadable*, preserve its file and ask the senders to resend. Accepted messages stay queued in order unless an operator abandons the head; *Message not delivered* reports that action. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-delivery-notices-or-delivery-diagnostic-lines).
-
-For `reason=covered-held`, a covered message has waited over 300 seconds while agent-director reports `waiting` with an eligible wait; the onset log adds `ad_wait=<wait>`. The notice goes to the persona's notification destination. A human checks `agent-director get --instance-id cscb_<key>` and agent-director's errors.log; restarting the persona's bot re-arms its wake. [Eligible waits and exact remedy](../skills/debug-slack-channel-bots/SKILL.md#delivery-stuck-1).
+**Delivery notices or delivery diagnostic lines** For *Message not saved* or [`queue-unwritable`](../skills/debug-slack-channel-bots/SKILL.md#queue-unwritable), fix storage; for [Delivery stuck](#delivery-stuck), check the named stall reason; for [Held legacy input](#held-legacy-input), review the terminal before recovery; for *Message not taken in*, follow its remedy; for *Messages waiting*, resolve the persona's state; for *Queue record unreadable*, preserve its file and ask the senders to resend. Accepted messages stay queued unless an operator abandons the head; *Message not delivered* reports that action. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-delivery-notices-or-delivery-diagnostic-lines).
 
 **One stuck message blocks every later message** A human checks the terminal and resolves any draft first; the operator can stop CSCB's delivery of the head while retaining its text/history and letting later work proceed normally. For a covered Busy Send Bot whose head agent-director holds or whose admission is unknown, that copy may still arrive once in the agent; CSCB will not retype it. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-one-stuck-message-blocks-every-later-message).
 
@@ -182,6 +180,18 @@ A bot starts a new conversation when its session no longer matches the applied c
 
 **Session crashes on resume with "sandbox required but unavailable"**
 A regression in some Claude Code releases (for example v2.1.120). Set `resume_enabled: false` in `config.json`, confirm the change and restart the server; bots then always start a new conversation. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-session-crashes-on-resume-with-sandbox-required-but-unavailable).
+
+---
+
+## Delivery stuck
+
+A delivery head with no progress for 300 seconds gets a notice naming its Slack timestamp and reason, once per Stall and once more if still stalled after a CSCB restart. A human follows the [reason's recovery steps and reporting rules](../skills/debug-slack-channel-bots/SKILL.md#delivery-stuck-1); that entry covers notice precedence and durable blocked-notice replay. CSCB keeps the message; the notice grants no resend authority.
+
+---
+
+## Held legacy input
+
+A previous typed send may already have reached the bot; CSCB keeps it and will not resend automatically. Only a human operator may recover it: check the terminal and resolve any leftover draft first, then use `abandon-message` for the reviewed head if stopping local delivery is appropriate. Follow the [full procedure, command arguments and uncertain-answer checks](../skills/debug-slack-channel-bots/SKILL.md#abandoning-a-stuck-head); CSCB cannot check or clear the draft.
 
 ---
 

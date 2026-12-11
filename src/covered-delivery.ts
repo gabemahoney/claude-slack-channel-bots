@@ -16,7 +16,7 @@ import { renderPersonaRef } from './persona-identity.ts'
 import { isLegacyInputCustodyReason, unresolvedInputBlocks } from './ad-input-custody.ts'
 import { OwnRowSettleCancelled } from './own-row-settle.ts'
 import { CONFLICT_NOTICE_HUMAN_ONLY_LINE } from './conflict-latch.ts'
-import { coveredPairs, coveredPairId, coveredCanComplete, coveredFrontier, coveredSubmittedFor, coveredItemBlocked, pairHasCustody, pairNeedsCompletion } from './covered-delivery-view.ts'
+import { coveredPairs, coveredPairId, coveredCanComplete, coveredFrontier, coveredSubmittedFor, coveredBlock, coveredItemBlocked, pairHasCustody, pairNeedsCompletion } from './covered-delivery-view.ts'
 
 /** Conditional pause additionally requires the matching client and binary. */
 export const COVERED_RECONNECT_ONLY_IF_WAITING = true
@@ -53,7 +53,7 @@ export function buildCoveredRecoveryUnconfirmedNotice(persona: { key: string; na
 }
 export function buildCoveredDeliveryBlockedNotice(persona: { key: string; name?: string }, legacyTs?: string): string {
   const ref = persona.name === undefined ? `persona=${persona.key}` : renderPersonaRef(persona.name, persona.key)
-  if (legacyTs) return `:warning: Delivery to persona ${ref} is blocked by unresolved legacy input at Slack ts ${legacyTs}. CSCB has kept the queued message and will not resend it automatically. See the held-legacy entry in docs/troubleshooting.md for operator recovery. Abandonment does not confirm delivery. ${CONFLICT_NOTICE_HUMAN_ONLY_LINE}`
+  if (legacyTs) return `:warning: Delivery to persona ${ref} is blocked by unresolved legacy input at Slack ts ${legacyTs}. CSCB has kept the queued message and will not resend it automatically. The operator must check the bot terminal and any leftover draft. See the held-legacy entry in docs/troubleshooting.md for recovery. ${CONFLICT_NOTICE_HUMAN_ONLY_LINE}`
   return `:warning: Delivery to persona ${ref} is blocked or its hand-over is unconfirmed. CSCB has kept the queued message and will not resend it automatically. Check server.log before recovering the persona.`
 }
 export function buildCoveredLegacyHeldLog(item: QueueItem): string {
@@ -107,12 +107,16 @@ type CoveredLegacyObservation = Pick<CoveredDeliveryStep, 'key' | 'row' | 'item'
 export interface CoveredDelivery {
   /** Metadata-only hold reporting; never requires permission or capability to send. */
   reportLegacyHold(input: CoveredLegacyObservation): boolean
+  /** Replay an already-durable block without keys, queue writes or an AD call. */
+  reportDurableHold(input: Pick<CoveredDeliveryStep, 'key' | 'item' | 'current'> & { row?: GetResult }): boolean
   step(input: CoveredDeliveryStep): Promise<CoveredDeliveryAction>
   run(input: CoveredDeliveryRun): Promise<CoveredDeliveryAction>
   observeRow(key: string, row: GetResult): void
   abandon(key: string, seq: number): void
   /** Latest non-final AD wait for this target's current submission, reporting only. */
   adWait(key: string, item: QueueItem, part: number): string | undefined
+  /** Reporting only: this Head's own oldest Pair, never another item's wait. */
+  headAdWait(key: string, item: QueueItem): string | undefined
   forget(key: string): void
 }
 export interface CoveredDeliveryRun extends Omit<CoveredDeliveryStep, 'item' | 'part' | 'delivered'> {
@@ -165,8 +169,8 @@ export function createCoveredDelivery(deps: {
   queue: DeliveryQueue; now(): number
   log(key: string, reason: string): void
   info?(key: string, message: string): void
-  notify?(key: string, reason: string, legacyTs?: string): void
-  orderBreak?(key: string, ts: string): void
+  notify?(key: string, reason: string, legacyTs?: string, seq?: number): void
+  orderBreak?(key: string, ts: string, seq?: number): void
 }): CoveredDelivery {
   const states = new Map<string, CoveredPersonaState>()
   function state(key: string): CoveredPersonaState {
@@ -217,11 +221,11 @@ export function createCoveredDelivery(deps: {
     else deps.log(input.key, reason)
     return true
   }
-  function notifyOnce(input: CoveredDeliveryStep, intent: SubmittedRecord, reason: string): void {
+  function notifyOnce(input: Pick<CoveredDeliveryStep, 'key' | 'item'>, intent: SubmittedRecord, reason: string): void {
     const p = pairState(input.key, intent)
     if (p.notified) return
     p.notified = true
-    deps.notify?.(input.key, reason)
+    deps.notify?.(input.key, reason, undefined, input.item.accepted.seq)
   }
   function legacyHeld(input: Pick<CoveredDeliveryStep, 'item' | 'part'>, row: GetResult): boolean {
     const { item, part } = input
@@ -238,7 +242,7 @@ export function createCoveredDelivery(deps: {
       seen.add(id)
       const reason = buildCoveredLegacyHeldLog(input.item)
       deps.log(input.key, reason)
-      deps.notify?.(input.key, reason, input.item.accepted.ts)
+      deps.notify?.(input.key, reason, input.item.accepted.ts, input.item.accepted.seq)
     }
     return 'blocked'
   }
@@ -247,6 +251,23 @@ export function createCoveredDelivery(deps: {
     observeRow(input.key, input.row)
     if (!isCoveredRow(input.row) || input.item.abandoned || coveredSubmittedFor(input.item, input.part) || !legacyHeld(input, input.row)) return false
     holdLegacy(input)
+    return true
+  }
+  function reportDurableHold(input: Pick<CoveredDeliveryStep, 'key' | 'item' | 'current'> & { row?: GetResult }): boolean {
+    checkDeliveryCurrent(input)
+    const { item } = input, block = coveredBlock(item)
+    if (!block || item.abandoned || item.withdrawn || item.delivered) return false
+    // Legacy custody needs its fresh session comparison and its own notice.
+    const refused = new Set(item.records.flatMap(r => r.kind === 'refused' ? [r.attempt] : []))
+    const delivered = new Set(item.records.flatMap(r => r.kind === 'delivered' ? [r.part] : []))
+    const legacy = item.records.some(r => r.kind === 'sent' && !refused.has(r.attempt) && (!('part' in r) || !delivered.has(r.part)))
+    if (legacy && (!input.row || legacyHeld({ item, part: 1 }, input.row))) return false
+    const intent = item.records.find((r): r is SubmittedRecord => r.kind === 'submitted' && r.attempt === block.attempt)
+    if (intent) notifyOnce(input, intent, block.reason)
+    else {
+      const seen = state(input.key).legacy, id = 'block/' + queueItemId(item) + '/' + block.attempt
+      if (!seen.has(id)) { seen.add(id); deps.notify?.(input.key, block.reason, undefined, item.accepted.seq) }
+    }
     return true
   }
   async function blocked(input: CoveredDeliveryStep, intent: SubmittedRecord, reason: string): Promise<CoveredDeliveryAction> {
@@ -275,7 +296,7 @@ export function createCoveredDelivery(deps: {
     if (!item || item.abandoned) return
     audit.announced = true
     deps.log(key, buildCoveredOrderBreakLog(audit.intent.delivery_request_id, later.delivery_request_id))
-    deps.orderBreak?.(key, item.accepted.ts)
+    deps.orderBreak?.(key, item.accepted.ts, item.accepted.seq)
   }
   function beginAudit(key: string, intent: SubmittedRecord): void {
     const s = state(key), id = coveredPairId(intent), pairs = pairsFor(key)
@@ -423,13 +444,13 @@ export function createCoveredDelivery(deps: {
     if (found.lookup === 'found' && r) return result(input, intent, r)
     s.proven.delete(coveredPairId(intent))
     p.unknown = found.lookup === 'unknown'
-    if (control.lookupOnly) return 'waiting'
     if (found.lookup !== 'unknown') {
       const reason = 'lookup-' + found.lookup + ': outcome unknown; automatic resend forbidden'
-      if (log(input, intent, reason)) deps.notify?.(input.key, 'delivery lookup is unknown; automatic resend forbidden')
+      if (log(input, intent, reason)) deps.notify?.(input.key, 'delivery lookup is unknown; automatic resend forbidden', undefined, input.item.accepted.seq)
       p.after = deps.now() + COVERED_DELIVERY_RETRY_MS
       return 'waiting'
     }
+    if (control.lookupOnly) return 'waiting'
     return recoverUnknown(input, intent)
   }
   async function recoverUnknown(input: CoveredDeliveryStep, intent: SubmittedRecord): Promise<CoveredDeliveryAction> {
@@ -519,7 +540,7 @@ export function createCoveredDelivery(deps: {
     checkDeliveryCurrent(input); observeRow(key, row)
     const intent = coveredSubmittedFor(item, part)
     if (reportLegacyHold(input)) return 'blocked'
-    if (coveredItemBlocked(item) && !control.reconcileBlocked) return 'blocked'
+    if (coveredItemBlocked(item) && !control.reconcileBlocked) { reportDurableHold(input); return 'blocked' }
     if (!intent && !isCoveredRow(row)) return hasUnresolvedCoveredCustody(item) || unresolvedInputBlocks(item).length ? 'blocked' : 'legacy'
     if (!intent && !input.ready()) return 'waiting'
     const client = await input.client()
@@ -529,7 +550,7 @@ export function createCoveredDelivery(deps: {
       if (intent) holdUnknown(input, intent, reason)
       else {
         const seen = state(key).legacy, id = queueItemId(item) + '/client'
-        if (!seen.has(id)) { seen.add(id); deps.log(key, reason); deps.notify?.(key, 'matching AD client required') }
+        if (!seen.has(id)) { seen.add(id); deps.log(key, reason); deps.notify?.(key, 'matching AD client required', undefined, item.accepted.seq) }
       }
       return 'blocked'
     }
@@ -618,7 +639,7 @@ export function createCoveredDelivery(deps: {
       if (!allProven(input.key)) return outcome
       const frontier = coveredFrontier(deps.queue.items(input.key))
       if (!frontier) return outcome
-      if (frontier.stopped) return 'blocked'
+      if (frontier.stopped) { reportDurableHold({ ...input, item: frontier.item }); return 'blocked' }
       let { item, part } = frontier
       if (reportLegacyHold({ ...input, item, part })) return 'blocked'
       if (!item.fixed) {
@@ -642,10 +663,17 @@ export function createCoveredDelivery(deps: {
       deps.queue.items(input.key).some(hasUnresolvedCoveredCustody) ? 'blocked' : 'legacy'
   }
   return {
-    step, run, observeRow, reportLegacyHold,
+    step, run, observeRow, reportLegacyHold, reportDurableHold,
     adWait(key) {
       const pair = pairsFor(key).find(pairNeedsCompletion)
       return pair ? state(key).pairs.get(coveredPairId(pair.intent))?.wait : undefined
+    },
+    headAdWait(key, item) {
+      if (coveredItemBlocked(item)) return undefined
+      const refused = new Set(item.records.flatMap(r => r.kind === 'refused' ? [r.attempt] : []))
+      const delivered = new Set(item.records.flatMap(r => r.kind === 'delivered' ? [r.part] : []))
+      const intent = item.records.find((r): r is SubmittedRecord => r.kind === 'submitted' && !refused.has(r.attempt) && !delivered.has(r.part))
+      return intent ? state(key).pairs.get(coveredPairId(intent))?.wait : undefined
     },
     abandon(key, seq) {
       const s = states.get(key), item = deps.queue.item(key, seq)

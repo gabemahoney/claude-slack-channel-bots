@@ -3387,9 +3387,12 @@ describe('b.r6d covered factory custody', () => {
     if (verb === 'send-keys') h.script.sendKeysError = errInvalidFlags(verb)
     else { await h.step(); await h.advance(); h.script.getDeliveryError = errInvalidFlags(verb) }
     expect(await h.step()).toBe('blocked')
+    expect(h.notices).toHaveLength(1)
     h.resetAdapter(); await h.advance(600000); expect(await h.step()).toBe('blocked')
     expect(h.calls.sendKeysCalls).toHaveLength(1)
-    expect(h.notices).toHaveLength(1)
+    expect(h.notices).toHaveLength(2)
+    expect(h.notices[1]).toEqual(h.notices[0])
+    await h.step(); expect(h.notices).toHaveLength(2)
     expect(h.logs.join()).toContain('CSCB bug: malformed covered')
   })
   test.each(['unknown', 'retention_expired'] as const)('%s lookup remains lookup-only through restart and capability loss', async lookup => {
@@ -3976,6 +3979,31 @@ describe('b.cy9 legacy input at a covered Launch', () => {
 })
 
 
+test('b.sj1 a durable-only covered block reports the exact blocked notice once after restart', async () => {
+  const { buildCoveredDeliveryBlockedNotice } = await import('../src/covered-delivery.ts')
+  const notices: string[] = [], calls = makeStubCallLog()
+  let h!: EngineHarness
+  const client = makeStubClient({ ...calls, getFn: () => h.p().row })
+  h = await harness({ clientFor: async () => client,
+    onCoveredBlocked: (key, _reason, ts) => notices.push(buildCoveredDeliveryBlockedNotice({ key }, ts)) })
+  h.p().row.busy_send = 'covered'
+  const item = await h.accept('private durable block')
+  await h.queue.append('alpha', { v: 1, kind: 'submission-blocked', seq: item.accepted.seq, attempt: 1, at: h.clock.now(), reason: 'cant_send:text_bytes' })
+  await h.restartServer()
+  const before = h.records() // Reopen/compaction metadata precedes the reporting-only check.
+  await h.tick()
+  expect(notices).toEqual([buildCoveredDeliveryBlockedNotice({ key: 'alpha' })])
+  await h.advance(DELIVERY_STUCK_AFTER_MS * 2)
+  expect(notices).toEqual([buildCoveredDeliveryBlockedNotice({ key: 'alpha' })])
+  expect(h.records()).toEqual(before)
+  expect(h.queue.openCount('alpha')).toBe(1)
+  expect(calls.sendKeysCalls).toEqual([])
+  expect(calls.getDeliveryCalls).toEqual([])
+  expect(h.errors).toEqual([])
+  assertNoLeak({ notices, events: h.events })
+  expect(JSON.stringify(notices)).not.toContain(item.accepted.text)
+})
+
 describe('b.cy9 R1 covered legacy reporting through the production engine', () => {
   test.each(['retained custody', 'durable custody', 'durable plain', 'disconnected', 'missing marker', 'relay off', 'unfixed', 'missing client', 'onRow hold', 'covered block'] as const)(
     '%s reports once per head and process without send permission, including reopen', async mode => {
@@ -4019,6 +4047,7 @@ describe('b.cy9 R1 covered legacy reporting through the production engine', () =
           expect(notices).toEqual(Array.from({ length: run + 1 }, () => buildCoveredDeliveryBlockedNotice({ key: 'alpha' }, item.accepted.ts)))
           expect(notices.at(-1)).toContain(item.accepted.ts)
           expect(notices.at(-1)).not.toContain('abandon-message')
+          expect(notices.at(-1)).toContain('held-legacy entry in docs/troubleshooting.md')
           expect(calls.sendKeysCalls).toEqual([])
           expect(custodyRecords()).toEqual(history)
           expect(h.records().filter(r => ['submitted', 'delivered', 'refused'].includes(r.kind))).toEqual([])

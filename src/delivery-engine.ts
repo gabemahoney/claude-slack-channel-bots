@@ -4,15 +4,16 @@ import { createOperationScope } from './operation-scope.ts'
  * All environment access is injected; importing this module does no I/O. */
 import type { Client, GetResult, SendKeysParams } from 'agent-director'
 import type { AbandonResult, DeliveryQueue, QueueItem, QueueRecord, SentRecord } from './delivery-queue.ts'
-import { createQueueItemReader, isOpenItem, isQueueItemClosed, itemOpenedAt } from './delivery-queue.ts'
+import { createQueueItemReader, isDeliveryStallItem, isOpenItem, isQueueItemClosed, itemOpenedAt } from './delivery-queue.ts'
 import { createQueueDeliveryReceiptReader, effectiveSends, type DeliveryReceiptReader, type ReceiptObservation } from './delivery-receipt.ts'
 import { type DeliveryLifecycle, type DeliveryClock, systemDeliveryClock, NOT_NOW_RETRY_MS } from './delivery-lifecycle.ts'
 import { decideEngine, decideGate, firstSendGate, recoveryEnterGate, latestDeliveryAttempt, retypeGate, selectDeliveryTarget, NO_DELIVERY_PAIR, createDeliveryReading, createDeliveryPolicyState, type DeliveryPair, type DeliveryPolicyEngine, type DeliveryPolicyKnowledge, type DeliveryReading, type DeliveryTimer } from './delivery-policy.ts'
-import { submissionUnconfirmedFactsOf, type SubmissionUnconfirmedFacts, classifyAdError, isAdErrorInstance, classifyWithInvalidFlagsRecheck, type AdCall } from './ad-error-class.ts'
+import { deliveryStallErrorClassOf, type DeliveryStallErrorClass, submissionUnconfirmedFactsOf, type SubmissionUnconfirmedFacts, classifyAdError, isAdErrorInstance, classifyWithInvalidFlagsRecheck, type AdCall } from './ad-error-class.ts'
 import { ErrInvalidFlags, ErrSpawnNotFound, ErrSpawnNotInteractive, ErrSendKeysWhileRelayed, ErrRelayFallenBack, ErrDialogMaybeOpen, ErrPaneChanged, ErrSystemInstallDisappeared } from './agent-director-errors.ts'
 import { ENTER_DELAY_MS, RECEIPT_WAIT_MS, RETYPE_BACKOFF_MS, DELIVERY_MAX_AD_CALLS_PER_S, DELIVERY_ROW_POLL_MS } from './delivery-constants.ts'
 import type { DeliveryAgent } from './delivery-receipt.ts'
 import { createCoveredDelivery, isCoveredRow, hasUnresolvedCoveredCustody, type CoveredClient } from './covered-delivery.ts'
+import { coveredItemBlocked } from './covered-delivery-view.ts'
 import type { AdInputHoldStore } from './ad-input-holds.ts'
 import { AD_INPUT_UNCONFIRMED, captureQueuedInputLaunch, clearDeliveredInputHold, observeQueuedInputLaunch, unresolvedInputBlocks } from './ad-input-custody.ts'
 import { qualifyOwnRowRead, cancelOwnRowSettles, OwnRowSettleCancelled, beginOwnRowRead, type OwnRowSettleServices, type OwnRowReadOwnership } from './own-row-settle.ts'
@@ -25,6 +26,7 @@ export type { DeliveryLifecycle, DeliveryClock } from './delivery-lifecycle.ts'
 
 export * from './delivery-constants.ts'
 export type DeliveryReason = 'state' | 'marker' | 'mcp' | 'relay-off' | 'held' | 'covered-held' | 'dialog-hold' | 'transcript-unreadable' | 'queue-unwritable' | 'not-now' | 'receipt' | 'backoff'
+export type DeliveryStallDetail = 'prepare' | 'receipt-only' | 'gate' | 'poll'
 /** Reporting only; never an input to delivery policy or permission to type. */
 export interface PartialReceiptEvidence { part: number; expectedBytes: number; receivedBytes: number }
 /** Safe operational facts; never composer or message body text. */
@@ -40,6 +42,8 @@ export type DeliveryTextRefusal =
   | { readonly kind: 'not_started'; readonly facts: Extract<SubmissionUnconfirmedFacts, { kind: 'not_started' }> }
   | { readonly kind: 'not-interactive' | 'row-absent' | 'invalid-flags' }
 export type DeliveryEngineEvent =
+  | { type: 'poll'; key: string; seq: number; reason: DeliveryReason; detail?: DeliveryStallDetail; status?: DeliveryStatus }
+  | { type: 'error'; key: string; seq: number; errorClass: DeliveryStallErrorClass }
   | { type: 'input-target-changed'; key: string; seq: number; part: number }
   | { type: 'input-refused'; key: string; seq: number; part: number; refusal: DeliveryTextRefusal }
   | { type: 'input-call-succeeded'; key: string; seq: number; part: number }
@@ -77,10 +81,10 @@ export interface DeliveryEngineDeps {
   onReadError?(key: string, error: unknown, verb: 'get'): Promise<void>
   onError?(key: string, error: unknown): void
   onInfo?(key: string, message: string): void
-  onCoveredBlocked?(key: string, reason: string, legacyTs?: string): void
-  onCoveredOrderBreak?(key: string, ts: string): void
+  onCoveredBlocked?(key: string, reason: string, legacyTs?: string, seq?: number): void
+  onCoveredOrderBreak?(key: string, ts: string, seq?: number): void
   onEvent?(event: DeliveryEngineEvent): void
-  onSubmissionUnconfirmed?(key: string, facts: SubmissionUnconfirmedFacts, row: GetResult): void
+  onSubmissionUnconfirmed?(key: string, facts: SubmissionUnconfirmedFacts, row: GetResult, seq?: number): void
   onKeyError?(key: string, error: unknown, row: GetResult): Promise<void>
   isRestartPendingOrActive(key: string): boolean
   scheduleRestart(key: string, cwd: string): void
@@ -154,7 +158,7 @@ function setItemMember(values: number[], seq: number, present: boolean): void {
 }
 function createQueueSummary(queue: DeliveryQueue, key: string) {
   const read = createQueueItemReader(queue, key)
-  const items = new Map<number, QueueItem>(), open: number[] = [], custody = new Set<number>()
+  const items = new Map<number, QueueItem>(), open: number[] = [], stallOpen: number[] = [], custody = new Set<number>()
   const p = { accepted: [] as number[], fixed: [] as number[], sent: [] as DeliveryPolicyKnowledge['p']['sent'][number][], refused: [] as number[], delivered: [] as DeliveryPair[], withdrawn: [] as number[] }
   const parts: Record<number, number> = {}, holds: { item: number; kind: 'memory' | 'post' }[] = []
   // Immutable between membership changes, so a new executor can inherit the
@@ -165,6 +169,7 @@ function createQueueSummary(queue: DeliveryQueue, key: string) {
     items.set(seq, item)
     if (included && unresolvedInputBlocks(item).length) custody.add(seq); else custody.delete(seq)
     setItemMember(open, seq, isOpenItem(item))
+    setItemMember(stallOpen, seq, isDeliveryStallItem(item))
     setItemMember(p.accepted, seq, included)
     setItemMember(p.fixed, seq, included && !!item.fixed)
     setItemMember(p.withdrawn, seq, included && !!item.withdrawn)
@@ -203,7 +208,7 @@ function createQueueSummary(queue: DeliveryQueue, key: string) {
   function refresh(): number[] {
     const changed = read()
     if (changed.reset) {
-      items.clear(); open.length = 0; custody.clear()
+      items.clear(); open.length = 0; stallOpen.length = 0; custody.clear()
       for (const values of Object.values(p)) values.length = 0
       for (const seq of Object.keys(parts)) delete parts[Number(seq)]
       holds.length = 0; notices = []
@@ -224,12 +229,13 @@ function createQueueSummary(queue: DeliveryQueue, key: string) {
     }
     previousReceiptItem = target?.[0]
   }
-  return { p, parts, holds, items, open, custody, refresh, receiptOffsets, get notices() { return notices } }
+  return { p, parts, holds, items, open, stallOpen, custody, refresh, receiptOffsets, get notices() { return notices } }
 }
 export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines {
   const clock = deps.clock ?? systemDeliveryClock, life = deps.lifecycle, constants = deps.constants
   const ms = (name: 'ENTER_DELAY_MS' | 'RECEIPT_WAIT_MS', fallback: number): number => constants?.[name] ?? fallback
   interface State {
+    reportWait?: { reason: DeliveryReason; detail?: DeliveryStallDetail }; reportError?: DeliveryStallErrorClass; reportErrorSeq?: number; reportRunObserved?: boolean
     notifiedCustody: Set<string>; queueHeld?: boolean
     queue: ReturnType<typeof createQueueSummary>; noticesInitialized: boolean
     e: DeliveryPolicyEngine; reading: DeliveryReading; row?: GetResult; receipt?: ReceiptObservation
@@ -304,7 +310,7 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
     const id = `${s.e.target[0]}:${s.e.target[1]}`
     if (s.notifiedCustody.has(id) || !s.row) return
     s.notifiedCustody.add(id)
-    deps.onSubmissionUnconfirmed?.(key, facts, s.row)
+    deps.onSubmissionUnconfirmed?.(key, facts, s.row, s.e.target[0])
   }
   function release(s: State): void { s.lease?.(); s.lease = undefined; s.e.request = 'none' }
   function timers(s: State): void { for (const name of Object.keys(s.e.timers) as DeliveryTimer[]) s.e.timers[name] = Math.max(0, (s.deadlines[name] ?? 0) - clock.now()) }
@@ -330,13 +336,30 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
     const reported = reportedTarget(key, s)
     if (!reported) return undefined
     const { head, part } = reported
+    return itemStatus(key, s, head, part, covered.adWait(key, head, part))
+  }
+  function itemStatus(key: string, s: State, head: QueueItem, part: number, adWait?: string): DeliveryStatus {
     const deferred = life.deferred(key)
     const partial = s.partialReceipt
     const partialReceipt = partial?.seq === head.accepted.seq && partial.part === part
       ? { part: partial.part, expectedBytes: partial.expectedBytes, receivedBytes: partial.receivedBytes } : undefined
     return { key, seq: head.accepted.seq, count: s.queue.open.length, ageMs: Math.max(0, clock.now() - itemOpenedAt(head)), retypeCount: head.retypeCount,
       row: s.restarted === true ? (s.row?.state === 'ended' || s.row?.state === 'missing' ? s.row.state : 'absent') : s.row?.state, marker: s.row?.labels?.tag_prompt === '1', relay: s.row?.relay_mode === 'on', connected: deps.isConnected(key), up: deps.isUp(key),
-      latched: deps.isLatched(key), held: deps.isHeld(key), receiptWorking: s.receiptWorking, dialogMaybeOpen: s.dialogMaybeOpen, reconnectDeferred: !!deferred, adWait: covered.adWait(key, head, part), partialReceipt }
+      latched: deps.isLatched(key), held: deps.isHeld(key), receiptWorking: s.receiptWorking, dialogMaybeOpen: s.dialogMaybeOpen, reconnectDeferred: !!deferred, adWait, partialReceipt }
+  }
+  /** SR-16's Head is queue order, independent of the dispatch target and
+   * SR-15's oldest unfinished Pair. Report only this item's own AD wait. */
+  function stallStatus(key: string, s: State): DeliveryStatus | undefined {
+    refreshQueue(s)
+    const head = s.queue.items.get(s.queue.stallOpen[0]!)
+    if (!head) return undefined
+    const part = (head.fixed?.parts.findIndex((_, index) => !head.records.some(r => r.kind === 'delivered' && r.part === index + 1)) ?? -1) + 1
+    return itemStatus(key, s, head, part, covered.headAdWait(key, head))
+  }
+  function stallReason(s: State, facts: DeliveryStatus | undefined, reason: DeliveryReason): DeliveryReason {
+    const head = facts && s.queue.items.get(facts.seq)
+    if (head && coveredItemBlocked(head)) return 'held'
+    return facts?.adWait ? 'covered-held' : reason
   }
   function resetPartialLaunch(key: string, s: State): void {
     // AD's observed transition excludes earlier sends even when a resumed
@@ -353,7 +376,41 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
     reportedPartials.add(identity)
     emit({ type: 'partial-receipt', key, ...s.partialReceipt })
   }
-  function wait(key: string, s: State, reason: DeliveryReason): void { const facts = status(key, s); if (facts) emit({ type: 'waiting', key, seq: facts.seq, reason, ageMs: facts.ageMs, status: facts }) }
+  function wait(key: string, s: State, reason: DeliveryReason): void {
+    const facts = stallStatus(key, s)
+    reason = stallReason(s, facts, reason)
+    s.reportWait = { reason }; s.reportRunObserved = true
+    // An adapter cooldown is not evidence that a local dispatch failure has
+    // recovered. Retain its safe diagnosis until a substantive result/exit.
+    if (reason !== 'covered-held' || facts?.adWait || facts?.seq !== s.reportErrorSeq) s.reportError = undefined
+    if (facts) {
+      if (s.reportError) emit({ type: 'error', key, seq: facts.seq, errorClass: s.reportError })
+      else emit({ type: 'waiting', key, seq: facts.seq, reason, ageMs: facts.ageMs, status: facts })
+    }
+  }
+  function poll(key: string, s: State, reason?: DeliveryReason, detail?: DeliveryStallDetail): void {
+    s.reportRunObserved = true
+    if (reason) s.reportWait = { reason, ...(detail ? { detail } : {}) }
+    try {
+      refreshQueue(s)
+      const stallHead = s.queue.items.get(s.queue.stallOpen[0]!)
+      // No delivery executor exists behind a Post Hold. Reporting observes its
+      // local queue facts independently; do not invent an engine target for it.
+      if (stallHead?.hold?.kind === 'post' && stallHead.hold.state === 'unresolved') return
+      const facts = stallStatus(key, s), seq = facts?.seq ?? s.queue.stallOpen[0]
+      if (seq === undefined) return
+      const ownReason = stallReason(s, facts, s.reportWait?.reason ?? 'state')
+      if (seq !== s.reportErrorSeq || facts?.adWait || stallHead && coveredItemBlocked(stallHead)) s.reportError = undefined
+      if (s.reportError) emit({ type: 'error', key, seq, errorClass: s.reportError })
+      else emit({ type: 'poll', key, seq, reason: ownReason, ...(s.reportWait?.detail && ownReason === s.reportWait.reason ? { detail: s.reportWait.detail } : {}), ...(facts ? { status: facts } : {}) })
+    } catch { /* reporting cannot interrupt the delivery executor */ }
+  }
+  function reportError(key: string, s: State, error: unknown): void {
+    s.reportError = deliveryStallErrorClassOf(error)
+    try { s.reportErrorSeq = stallStatus(key, s)?.seq ?? s.queue.stallOpen[0] }
+    catch { s.reportErrorSeq = s.queue.stallOpen[0] }
+    poll(key, s)
+  }
   function schedule(key: string, s: State, delay = DELIVERY_ROW_POLL_MS): void {
     if (stopped || s.stopped || !operationCurrent(key)) return
     if (s.timer !== undefined) clock.clearTimeout(s.timer)
@@ -477,6 +534,7 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
         } else restart(key, s)
         wait(key, s, 'state')
       }
+      reportError(key, s, error)
       return false
     }
   }
@@ -541,7 +599,7 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
     checkOperation(key)
     // A fresh capability observation dispatches before any legacy transcript
     // receipt or retype can settle a covered submission.
-    if (isCoveredRow(s.row) || hasUnresolvedCoveredCustody(head)) return false
+    if (isCoveredRow(s.row) || hasUnresolvedCoveredCustody(head)) { poll(key, s, 'held', 'receipt-only'); return false }
     const persona = deps.persona(key)
     const agentOf = (row: GetResult): DeliveryAgent => row.agent === 'codex' ? 'codex' : persona?.agent ?? 'claude'
     let row = s.row
@@ -704,6 +762,7 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
     let nextDelay = DELIVERY_ROW_POLL_MS
     let observedPair: DeliveryPair | undefined, readyObserved = false, coveredChecked = false
     async function prepareHead(head: QueueItem): Promise<boolean> {
+      poll(key, s, 'state', 'prepare')
       await deps.prepare(key, head)
       ownership.check()
       // Preparation's wake arrives while this run is busy. Rebuild from
@@ -714,6 +773,10 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
     }
     try {
       ownership.check()
+      s.reportRunObserved = false
+      if (!s.reportWait) poll(key, s, 'state')
+      const stallHead = s.queue.items.get(s.queue.stallOpen[0]!)
+      if (stallHead) covered.reportDurableHold({ key, item: stallHead, current: ownership.current })
       // A concurrent local hold may have delayed the GONE handoff. This
       // engine retains it only for the launch whose key call failed.
       await refreshGone(key, s, s.recoveringReconnect)
@@ -755,6 +818,7 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
             if (life.owner(key) === 'free') s.lease = life.acquire(key, 'delivery')
             if (!s.lease || life.owner(key) !== 'delivery') { wait(key, s, 'held'); return }
             let coveredAction: Awaited<ReturnType<typeof covered.run>>
+            let headPreparationPending = false
             try {
               coveredAction = await covered.run({ key, row: s.row, busySendTiming: deps.busySendTiming ? () => deps.busySendTiming!(key) : undefined,
                 current: ownership.current,
@@ -769,7 +833,11 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
                   if (!s.lease || life.owner(key) !== 'delivery') throw new OwnRowSettleCancelled()
                   return ad(key, s, verb, run)
                 },
-                prepare: item => deps.prepare(key, item),
+                prepare: async item => {
+                  poll(key, s, 'state', 'prepare')
+                  await deps.prepare(key, item)
+                  headPreparationPending = s.queue.stallOpen[0] === item.accepted.seq && !deps.queue.item(key, item.accepted.seq)?.fixed
+                },
                 delivered: (completed, part) => {
                   emit({ type: 'delivered', key, seq: completed.accepted.seq, part })
                   const item = deps.queue.item(key, completed.accepted.seq)
@@ -781,6 +849,7 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
             if (coveredAction !== 'legacy') {
               if ((!deps.isConnected(key) || life.coveredReconnect(key) || life.coveredReconnectRun(key)) && life.deferred(key)?.due && !s.recoveringReconnect) await life.retryReconnect(key)
               ownership.check()
+              if (headPreparationPending && coveredAction === 'waiting') { poll(key, s, 'state', 'prepare'); return }
               wait(key, s, coveredAction === 'blocked' ? 'held' : coveredAction === 'waiting' ? 'covered-held' : 'receipt'); return
             }
             // Reconciliation may have completed several parts or retired
@@ -889,7 +958,7 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
             s.lease = life.acquire(key, 'delivery')
             if (s.lease) { s.e.request = 'granted'; s.e.keyReading = { ...s.reading }; continue }
           }
-          s.e.request = 'none'; break
+          s.e.request = 'none'; poll(key, s, 'state', 'gate'); break
         }
         if (action === 'recordSend' || action === 'recordRecoveryEnter') {
           const retype = (effectiveSends(head!, part).length > 0 || head!.unknownSend)
@@ -984,8 +1053,8 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
       if (error instanceof OwnRowSettleCancelled || !ownRowRetryReadGoes(key)) { release(s); return }
       // Typed text keeps its lease through a budget wait until its Enter.
       if (error instanceof DeliveryBudgetWait) { if (s.e.phase === 'enter' && life.owner(key) === 'delivery') s.e.request = 'none'; else release(s); nextDelay = error.delayMs }
-      else { release(s); deps.onError?.(key, error) }
-    } finally { if (ownership.current() && states.get(key) === s && !stopped && !s.stopped) schedule(key, s, nextDelay) }
+      else { release(s); reportError(key, s, error); deps.onError?.(key, error) }
+    } finally { if (ownership.current() && states.get(key) === s && !stopped && !s.stopped) { if (!s.reportRunObserved) poll(key, s); schedule(key, s, nextDelay) } }
   }
   const api: DeliveryEngines = {
     abandonHead(key, seq) {

@@ -1,6 +1,6 @@
 /** Journal-backed covered custody views. Queue position and Pair position are
  * different orders when a Memory Hold is released behind accepted Messages. */
-import type { DeliveryQueue, QueueItem, SubmittedRecord } from './delivery-queue.ts'
+import type { DeliveryQueue, QueueItem, SubmittedRecord, SubmissionBlockedRecord } from './delivery-queue.ts'
 import { isQueueItemClosed } from './delivery-queue.ts'
 import { isLegacyInputCustodyReason } from './ad-input-custody.ts'
 
@@ -14,24 +14,30 @@ export interface CoveredPair {
 export function coveredPairId(intent: SubmittedRecord): string {
   return JSON.stringify([intent.caller_uuid, intent.delivery_request_id])
 }
-export function coveredItemBlocked(item: QueueItem): boolean {
-  return item.records.some(r => r.kind === 'submission-blocked' && !isLegacyInputCustodyReason(r.reason) &&
+export function coveredBlock(item: QueueItem): SubmissionBlockedRecord | undefined {
+  return item.records.find((r): r is SubmissionBlockedRecord => r.kind === 'submission-blocked' && !isLegacyInputCustodyReason(r.reason) &&
     !item.records.some(done => done.kind === 'refused' && done.attempt === r.attempt) &&
     !item.records.some(intent => intent.kind === 'submitted' && intent.attempt === r.attempt &&
       item.records.some(done => done.kind === 'delivered' && done.part === intent.part)))
 }
+export function coveredItemBlocked(item: QueueItem): boolean { return coveredBlock(item) !== undefined }
 export function coveredPairs(queue: DeliveryQueue, key: string): CoveredPair[] {
-  const items = queue.items(key), bySeq = new Map(items.map(item => [item.accepted.seq, item]))
+  const items = queue.items(key), bySeq = new Map(items.map(item => [item.accepted.seq, {
+    item,
+    refused: new Set(item.records.flatMap(r => r.kind === 'refused' ? [r.attempt] : [])),
+    delivered: new Set(item.records.flatMap(r => r.kind === 'delivered' ? [r.part] : [])),
+    blocked: new Set(item.records.flatMap(r => r.kind === 'submission-blocked' ? [r.attempt] : [])),
+  }]))
   // Injected queues can provide this optional view. Real queues always do:
   // per-item snapshots alone cannot recover interleaved journal order.
   const intents = queue.submittedPairs?.(key) ?? items.flatMap(item => item.records.filter((r): r is SubmittedRecord => r.kind === 'submitted'))
   return intents.flatMap(intent => {
-    const item = bySeq.get(intent.seq)
-    if (!item || item.abandoned || item.withdrawn || item.hold?.state === 'withdrawn') return []
+    const facts = bySeq.get(intent.seq), item = facts?.item
+    if (!facts || !item || item.abandoned || item.withdrawn || item.hold?.state === 'withdrawn') return []
     return [{ intent, item,
-      refused: item.records.some(r => r.kind === 'refused' && r.attempt === intent.attempt),
-      completed: item.records.some(r => r.kind === 'delivered' && r.part === intent.part),
-      blocked: item.records.some(r => r.kind === 'submission-blocked' && r.attempt === intent.attempt),
+      refused: facts.refused.has(intent.attempt),
+      completed: facts.delivered.has(intent.part),
+      blocked: facts.blocked.has(intent.attempt),
     }]
   })
 }

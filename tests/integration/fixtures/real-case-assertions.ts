@@ -495,39 +495,58 @@ export function assertSubagentProvenGone(token: string, permission: any, row: an
   return { proven_gone_at: permission.proven_gone_at, decided_at: permission.decided_at ?? null }
 }
 
-/** Test 101's second no-stuck check only: an async main turn can queue a
- * reply reminder while the denied subagent still holds its dialog. That hold
- * can exceed the scenario's 3 s stuck interval. Every allowed item needs its
- * own exact acceptance identity and one delivery after AD's closeout proof. */
-function assertNoStuck(log: string, key: string, provenGoneAt?: string) {
-  const lines = log.split('\n'), notices = lines.filter(line => line.includes('delivery-stuck:'))
-  if (provenGoneAt === undefined) {
-    check(notices.length === 0, 'permission prompt raised Delivery stuck')
-    return
-  }
-  const proofAt = Date.parse(provenGoneAt)
-  check(Number.isFinite(proofAt), 'dialog-hold allowance has no readable AD proof time')
-  const events = lines.flatMap(line => {
-    const match = line.match(/^\[([^\]]+)\] \[slack\] (message-received|message-delivered): (.*)$/)
+/** SR-16: each report must name its Head, follow a full no-Progress Stall,
+ * and occur once in that Stall. Inputs accepted during the denied request's
+ * AD-reported open interval additionally require exact delivery after closeout.
+ * Earlier/later items retain the general checks, without inheriting that proof.
+ * `thresholdMs` comes from the package under test (or its explicit CI override).
+ */
+function assertNoStuck(log: string, key: string, thresholdMs: number, records: any[], deniedDialog?: { requestedAt: string; provenGoneAt: string }) {
+  const events = log.split('\n').flatMap(line => {
+    const match = line.match(/^\[([^\]]+)\] \[slack\] (message-received|message-delivered|delivery-stuck): (.*)$/)
     return match ? [{ at: Date.parse(match[1]!), kind: match[2], body: match[3]! }] : []
   })
-  for (const line of notices) {
-    const notice = line.match(/^\[([^\]]+)\] \[slack\] delivery-stuck: (.+) reason=dialog-hold age_ms=\d+$/)
-    check(notice, 'unexpected Delivery stuck outside the denied subagent dialog-hold allowance')
-    const identity = notice[2]!, noticedAt = Date.parse(notice[1]!)
-    const reminder = identity.match(/^persona=(.+) \(key=([^)]*)\) source=interject sender="reply-reminder" ts="(\d+\.\d+)" sender_id="reply-reminder"$/)
-    check(reminder && reminder[1] === JSON.stringify(key) && reminder[2] === key && Number.isFinite(noticedAt),
-      'Delivery stuck is not this persona\'s reply reminder')
-    const accepted = events.filter(event => event.kind === 'message-received' && event.body === identity)
-    check(accepted.length === 1 && Number.isFinite(accepted[0]!.at) && accepted[0]!.at < proofAt,
-      'dialog-hold item lacks one acceptance before the denied request was proven gone')
-    const delivered = events.filter(event => event.kind === 'message-delivered'
-      && (event.body === identity || event.body.startsWith(identity + ' ')))
-    check(delivered.length === 1, 'dialog-hold item was not delivered exactly once')
-    const completion = delivered[0]!, timing = completion.body.slice(identity.length).match(/^ at=(\d+) wait_ms=(\d+)$/)
-    check(timing && Number.isFinite(completion.at) && completion.at > proofAt
-      && Number.isSafeInteger(Number(timing[1])) && Number(timing[1]) > proofAt && completion.at >= noticedAt,
-      'dialog-hold item was not delivered after the denied request was proven gone')
+  const proofAt = deniedDialog === undefined ? undefined : Date.parse(deniedDialog.provenGoneAt)
+  const requestedAt = deniedDialog === undefined ? undefined : Date.parse(deniedDialog.requestedAt)
+  if (deniedDialog !== undefined) check(Number.isFinite(proofAt) && Number.isFinite(requestedAt) && requestedAt! < proofAt!,
+    'dialog-hold allowance has no readable AD request/proof interval')
+  const progress = records.filter(record => record.kind === 'delivered' && Number.isFinite(record.at))
+    .filter((record, index, all) => all.findIndex(other => other.seq === record.seq && other.part === record.part) === index)
+    .map(record => Number(record.at))
+  progress.push(...events.filter(event => event.kind === 'message-delivered' && event.body.includes(`(key=${key}) `)).map(event => event.at))
+  const noticed = new Set<string>()
+  const reasons = new Set(['held', 'state', 'marker', 'covered-held', 'receipt', 'backoff', 'not-now', 'relay-off', 'mcp',
+    'queue-unwritable', 'dialog-hold', 'transcript-unreadable', 'error'])
+  for (const event of events.filter(event => event.kind === 'delivery-stuck')) {
+    const notice = event.body.match(/^(persona=.+? sender_id="(?:[^"\\]|\\.)*") reason=([a-z-]+)(?: .*)?$/)
+    check(notice && reasons.has(notice[2]!) && Number.isFinite(event.at), 'Delivery stuck has no safe reason or exact item identity')
+    const identity = notice[1]!
+    check(identity.includes(`(key=${key}) `), 'Delivery stuck names another persona')
+    const accepted = events.filter(other => other.kind === 'message-received' && other.body === identity)
+    check(accepted.length === 1 && Number.isFinite(accepted[0]!.at), 'Delivery stuck item lacks one exact acceptance')
+    const receivedAt = accepted[0]!.at
+    // A successor's Stall starts when the earlier Head closes, not at its old acceptance.
+    const earlier = events.filter(other => other.kind === 'message-received' && (other.at < receivedAt || other.at === receivedAt && events.indexOf(other) < events.indexOf(accepted[0]!))
+      && other.body.includes(`(key=${key}) `))
+    const selectedAt = Math.max(receivedAt, ...earlier.map(other => {
+      const close = events.find(done => done.kind === 'message-delivered' && done.body.startsWith(other.body + ' '))
+      check(close && close.at <= event.at, 'Delivery stuck names an item behind an open Head')
+      return close.at
+    }))
+    const lastProgress = Math.max(selectedAt, ...progress.filter(at => at >= selectedAt && at <= event.at))
+    check(event.at - lastProgress >= thresholdMs, 'Delivery stuck before a full no-Progress Stall')
+    const stall = `${identity}\0${lastProgress}`
+    check(!noticed.has(stall), 'second Delivery stuck for the same item and Stall')
+    noticed.add(stall)
+    const delivered = events.filter(other => other.kind === 'message-delivered' && other.body.startsWith(identity + ' '))
+    check(delivered.every(other => other.at >= event.at), 'Delivery stuck names a closed item')
+    if (requestedAt !== undefined && proofAt !== undefined && receivedAt >= requestedAt && receivedAt < proofAt) {
+      check(delivered.length === 1, 'dialog-hold item was not delivered exactly once')
+      const completion = delivered[0]!, timing = completion.body.slice(identity.length).match(/^ at=(\d+) wait_ms=(\d+)$/)
+      check(timing && Number.isFinite(completion.at) && completion.at > proofAt
+        && Number.isSafeInteger(Number(timing[1])) && Number(timing[1]) > proofAt && completion.at >= event.at,
+        'dialog-hold item was not delivered after the denied request was proven gone')
+    }
   }
 }
 
@@ -1126,14 +1145,20 @@ try {
     const proof=assertSubagentProvenGone(token,read(arg2),read(arg3),'cscb_'+key)
     console.log('recorded: denied subagent request proven gone at turn end '+JSON.stringify(proof))
   } else if(command==='no-stuck') {
-    // No arguments keeps the earlier permission-hold proof strict. The second
-    // check reuses the very same recorded Deny and AD reads as its closeout proof.
-    let provenGoneAt: string | undefined
+    // Both checks enforce SR-16. The second also keeps the exact Deny/AD closeout proof.
+    let deniedDialog: { requestedAt: string; provenGoneAt: string } | undefined
     if(arg!==''||arg2!==''||arg3!=='') {
       const [click,request,row]=[arg,arg2,arg3].map(path=>JSON.parse(readFileSync(path,'utf8')))
-      provenGoneAt=assertSubagentProvenGone(denyClickToken(click,'cscb_'+key),request,row,'cscb_'+key).proven_gone_at
+      const proof=assertSubagentProvenGone(denyClickToken(click,'cscb_'+key),request,row,'cscb_'+key)
+      deniedDialog={requestedAt:request.requested_at,provenGoneAt:proof.proven_gone_at}
     }
-    assertNoStuck(readFileSync(join(state!,'server.log'),'utf8'),key!,provenGoneAt)
+    const {DELIVERY_STUCK_AFTER_MS}=await import(join(resolve(process.env.CSCB_PKG_DIR??'/test-repo/node_modules/claude-slack-channel-bots'),'src/delivery-constants.ts'))
+    const configPath=join(state!,'config.json')
+    const override=existsSync(configPath)?JSON.parse(readFileSync(configPath,'utf8')).test_timer_overrides?.delivery_stuck_after_ms:undefined
+    const threshold=override??DELIVERY_STUCK_AFTER_MS
+    check(Number.isSafeInteger(threshold)&&threshold>0,'invalid Delivery stuck threshold')
+    const records=existsSync(join(state!,'queue',`${key}.jsonl`))?cumulativeJournal():[]
+    assertNoStuck(readFileSync(join(state!,'server.log'),'utf8'),key!,threshold,records,deniedDialog)
   } else if(command==='mention-body') {
     const j=cumulativeJournal(), a=j.filter(r=>r.kind==='accepted'&&!r.compact), m=a.find(r=>r.text.includes('<!here>'))
     check(m,'mention not stored');const f=j.find(r=>r.kind==='fixed'&&r.seq===m.seq)

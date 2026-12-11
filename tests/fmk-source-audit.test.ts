@@ -265,6 +265,7 @@ import { renderInstallSkillInstructions } from '../src/install-skill-pointer.ts'
 import { AD_NS, AGENT_DIRECTOR_MODULE, agentDirectorNamespaceArguments, agentDirectorValueReads, finding, moduleLoadOf } from './test-helpers/ad-value-reads.ts'
 import { CLIENT_MIN_VERSION } from './test-helpers/agent-director-versions.ts'
 import {
+  balancedAfter,
   callArguments,
   DELETE_HELPERS,
   maskLiterals,
@@ -2217,16 +2218,21 @@ const AUDITED_ERROR_NAMES = [...PHASE1_NAMES, 'ErrCantSend']
 describe('b.r6d C5 C6 production notice and shutdown wiring', () => {
   test('blocked delivery renders the applied configured persona, with key fallback only if absent', async () => {
     const source = readFileSync(join(import.meta.dir, '../src/server.ts'), 'utf8')
-    const body = /onCoveredBlocked: (?:key|\([^)]*\)) => \{([^\n]*)\},/.exec(source)?.[1]
-    expect(body).toBeDefined()
+    const binding = source.indexOf('onCoveredBlocked:')
+    expect(binding).toBeGreaterThan(-1)
+    const body = source.slice(...balancedAfter(source, binding, '{', '}'))
     const { buildCoveredDeliveryBlockedNotice } = await import('../src/covered-delivery.ts')
-    const run = new Function('key', 'personaNotifier', 'buildCoveredDeliveryBlockedNotice', 'getAppliedPersona', 'legacyTs', body!)
+    const run = new Function('key', 'personaNotifier', 'buildCoveredDeliveryBlockedNotice', 'getAppliedPersona', 'legacyTs', 'seq', 'deliveryReporting', body)
     const configured = { key: 'support_key', name: 'Support "primary"' }
-    for (const persona of [configured, undefined]) for (const ts of [undefined, '1797000043.173039']) {
-      const posted: string[] = []
-      run(configured.key, { notify: (_key: string, text: string) => posted.push(text) }, buildCoveredDeliveryBlockedNotice, () => persona, ts)
+    for (const persona of [configured, undefined]) for (const ts of [undefined, '1797000043.173039']) for (const seq of [undefined, 37]) {
+      const posted: string[] = [], marked: unknown[][] = []
+      run(configured.key, { notify: (key: string, text: string) => { expect(key).toBe(configured.key); posted.push(text) } }, buildCoveredDeliveryBlockedNotice, () => persona, ts, seq,
+        { noticePosted: (...args: unknown[]) => marked.push(args) })
+      expect(marked).toEqual(seq === undefined ? [] : [[configured.key, seq, ts ? 'held-legacy' : 'covered-blocked']])
       expect(posted).toEqual([(buildCoveredDeliveryBlockedNotice as (p: { key: string; name?: string }, ts?: string) => string)(persona ?? { key: configured.key }, ts)])
-      if (ts) expect(posted[0]).toContain(`claude-slack-channel-bots abandon-message ${configured.key} ${ts}`)
+      if (ts) expect(posted[0]).toContain('held-legacy entry in docs/troubleshooting.md')
+      expect(posted[0]).not.toMatch(/abandon[-_\s]*message|clear[-_\s]*latch/i)
+      assertNoLeak({ posted, marked })
     }
   })
   test('shutdown clears episode state after joining stopped delivery and before closing clients', () => {

@@ -1649,6 +1649,7 @@ async function shutdown(reason: string, exitCode = 0): Promise<void> {
   // finish fixation and drain the shared writers after every
   // synchronous stop above, before closing the transports and clients.
   const remindersStopping = replyReminders?.stop()
+  deliveryReporting?.stop()
   const deliveryStopping = deliveryEngines?.stop()
   memoryHolds?.stop()
   postHolds?.stop()
@@ -3271,7 +3272,7 @@ export async function main(): Promise<void> {
     // set, once the last-applied rewrite has succeeded.
     oldLifeHolds,
     // A retired key's react hand-off is cancelled first, as at persona teardown.
-    stopDelivery: async (key) => { reactHandoff?.forget(key); const stopping = deliveryEngines?.forget(key); deliveryLifecycle?.forget(key); const remindersStopping = replyReminders?.forget(key); await Promise.all([stopping, remindersStopping]) },
+    stopDelivery: async (key) => { reactHandoff?.forget(key); const stopping = deliveryEngines?.forget(key); deliveryReporting?.forget(key); deliveryLifecycle?.forget(key); const remindersStopping = replyReminders?.forget(key); await Promise.all([stopping, remindersStopping]) },
     // Confirmed apply step 1 marks retiring keys through the shared-authority
     // adapter; the reviewed authority transaction applies choice changes.
     // Read the holder at call time. Applying before it is bound is unexpected
@@ -3994,7 +3995,7 @@ export async function main(): Promise<void> {
     }),
     stuckAfterMs: testTimers.deliveryStuckAfterMs,
     log: line => console.error(line),
-    notify: (key, text) => personaNotifier.notify(key, text),
+    notify: (key, text, options) => personaNotifier.notify(key, text, options),
     queued: createQueuedAckCallback({ getReaction: () => getReplySettings().queued_ack_reaction, clientFor, queue: deliveryQueue! }),
     delivered: createDeliveryAckCallback({ getReaction: () => getReplySettings().ack_reaction, clientFor, queue: deliveryQueue! }),
   })
@@ -4068,13 +4069,19 @@ export async function main(): Promise<void> {
     inspectUpgrade: (key, _row, client, beforeCall) => deliveryScope.run(key, client as Client, beforeCall, async () => { await inspectPersonaUpgrade(key, getAppliedPersona(key)) }),
     refreshTranscript: (key, client, beforeCall, current) => deliveryScope.run(key, client as Client, beforeCall, () => refreshDeliveryTranscript(key, current)),
     onKeyError: handleDeliveryKeyError,
-    onSubmissionUnconfirmed: (key, facts, row) => {
+    onSubmissionUnconfirmed: (key, facts, row, seq) => {
       console.error(buildAdInputOutcomeLine({ personaRef: key, site: 'delivery', facts, state: row.state }))
       noticeEpisodes.begin(key, 'ad-delivery-unconfirmed')
-      noticeEpisodes.post(key, 'ad-delivery-unconfirmed', buildAdDeliveryUnconfirmedNotice(getAppliedPersona(key) ?? { key }))
+      if (noticeEpisodes.post(key, 'ad-delivery-unconfirmed', buildAdDeliveryUnconfirmedNotice(getAppliedPersona(key) ?? { key })) && seq !== undefined) deliveryReporting?.noticePosted(key, seq, 'ad-delivery-unconfirmed')
     },
-    onCoveredBlocked: (key, _reason, legacyTs) => { void personaNotifier.notify(key, buildCoveredDeliveryBlockedNotice(getAppliedPersona(key) ?? { key }, legacyTs)) },
-    onCoveredOrderBreak: (key, ts) => { void personaNotifier.notify(key, buildCoveredOrderBreakNotice(getAppliedPersona(key) ?? { key }, ts)) },
+    onCoveredBlocked: (key, _reason, legacyTs, seq) => {
+      if (seq !== undefined) deliveryReporting?.noticePosted(key, seq, legacyTs ? 'held-legacy' : 'covered-blocked')
+      void personaNotifier.notify(key, buildCoveredDeliveryBlockedNotice(getAppliedPersona(key) ?? { key }, legacyTs))
+    },
+    onCoveredOrderBreak: (key, ts, seq) => {
+      if (seq !== undefined) deliveryReporting?.noticePosted(key, seq, 'order-break')
+      void personaNotifier.notify(key, buildCoveredOrderBreakNotice(getAppliedPersona(key) ?? { key }, ts))
+    },
     onReadError: handleDeliveryReadError,
     isRestartPendingOrActive, scheduleRestart,
     recoverGone: recoverDeliveryGone,
@@ -4266,7 +4273,7 @@ export async function main(): Promise<void> {
     log: (line) => console.error(line),
     whenLaunchSettled,
     // The react hand-off's cancel comes first: called at submission and again in the teardown's turn.
-    stopDelivery: async (key) => { reactHandoff?.forget(key); membershipScanner?.stop(key); membershipReadiness?.forget(key); const stopping = deliveryEngines?.forget(key); deliveryLifecycle?.forget(key); const remindersStopping = replyReminders?.forget(key); await Promise.all([stopping, remindersStopping]) },
+    stopDelivery: async (key) => { reactHandoff?.forget(key); membershipScanner?.stop(key); membershipReadiness?.forget(key); const stopping = deliveryEngines?.forget(key); deliveryReporting?.forget(key); deliveryLifecycle?.forget(key); const remindersStopping = replyReminders?.forget(key); await Promise.all([stopping, remindersStopping]) },
     stopLiveRowSequence: (key) => stopLiveRowSequence(key, LIVE_ROW_STOP_TEARDOWN),
     // a teardown cancels a launch's wait for a `working` row rather
     // than wait it out (up to 10 min).
