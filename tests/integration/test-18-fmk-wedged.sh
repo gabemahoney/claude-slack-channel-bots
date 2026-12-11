@@ -970,23 +970,52 @@ t18_cycle_receipted() {
     shared_queue_receipts "${key}" "${original}" "${history}" \
         > "${output}" 2> "${output}.err" || return 1
     jq -e --argjson expected "${expected}" '
-      .accepted == $expected and .complete == true and .progress == $expected and .incomplete == 0' "${output}" > /dev/null
+      .accepted == $expected and .complete == true and .progress == $expected and .incomplete == 0' "${output}" > /dev/null || return 1
+    # Receipts read the live journal after the snapshot. Keep polling until
+    # the judged history has every original's fixed record and delivered part.
+    # Start from originals so a missing fixed record cannot pass vacuously.
+    jq -es --slurpfile originals "${original}" '
+      . as $rows |
+      all($originals[] | select(.kind == "accepted" and .compact == null);
+        .seq as $seq |
+        [$rows[] | select(.kind == "fixed" and .seq == $seq)] as $fixed |
+        ($fixed | length) == 1 and
+        all($fixed[]; all(.parts | keys[];
+          (. + 1) as $part | any($rows[]; .kind == "delivered" and .seq == $seq and .part == $part))))' \
+        "${history}" > /dev/null
 }
 
 t18_cycle_fifo() {
-    local transcript
+    local transcript summary failed
+    CYCLE_FIFO_CALL=$(( ${CYCLE_FIFO_CALL:-0} + 1 ))
+    summary="${CYCLE_DIR}/r.fifo-${CYCLE_FIFO_CALL}.json"
     transcript="$(jq -r .jsonl_path "${CYCLE_DIR}/r.identity.json")"
     _scenario_scratch_file "${transcript}"
     cp -- "${transcript}" "${CYCLE_DIR}/r.transcript.jsonl"
-    jq -es --slurpfile history "${CYCLE_DIR}/r.history.jsonl" --slurpfile identity "${CYCLE_DIR}/r.identity.json" '
+    jq -s --slurpfile history "${CYCLE_DIR}/r.history.jsonl" --slurpfile identity "${CYCLE_DIR}/r.identity.json" '
       ([$history[] | select(.kind == "fixed")] | sort_by(.seq)) as $fixed |
       ($fixed | map(.parts[])) as $parts |
       [.[] | select(.type == "user")] as $takes |
-      ($fixed | length) == 2 and all($fixed[]; (.parts | length) == 1) and
-      ($takes | map(.message.content)) == $parts and
-      all($takes[]; .sessionId == $identity[0].session_id) and
-      ([$history[] | select(.kind == "delivered")] | map(.seq)) == ($fixed | map(.seq))' \
-        "${CYCLE_DIR}/r.transcript.jsonl" > /dev/null || fail 'cycle: receipts are out of FIFO order, foreign, missing or duplicated'
+      {c1_two_fixed: (($fixed | length) == 2),
+       c2_one_part_each: (all($fixed[]; (.parts | length) == 1)),
+       c3_takes_equal_parts: (($takes | map(.message.content)) == $parts),
+       c4_takes_own_session: (all($takes[]; .sessionId == $identity[0].session_id)),
+       c5_delivered_equal_fixed: (([$history[] | select(.kind == "delivered")] | map(.seq)) == ($fixed | map(.seq)))} as $clauses |
+      {fixed_seqs: ($fixed | map(.seq)), fixed_parts: ($fixed | map(.parts | length)),
+       takes: ($takes | length), parts: ($parts | length),
+       take_equals_part: [range(0; $takes | length) | . as $i | $takes[$i].message.content == $parts[$i]],
+       foreign_take_sessions: ([$takes[] | select(.sessionId != $identity[0].session_id)] | length),
+       delivered_seqs: ([$history[] | select(.kind == "delivered")] | map(.seq)), clauses: $clauses}' \
+        "${CYCLE_DIR}/r.transcript.jsonl" > "${summary}" 2> "${summary}.err" || {
+            t18_cycle_keep_fifo_evidence
+            fail 'cycle: receipts are out of FIFO order, foreign, missing or duplicated (summary_jq)'
+        }
+    if ! jq -e 'all(.clauses[]; . == true)' "${summary}" > /dev/null; then
+        failed="$(jq -r '[.clauses | to_entries[] | select(.value != true) | .key] | join(",")' "${summary}")" \
+            || failed=summary_jq
+        t18_cycle_keep_fifo_evidence
+        fail "cycle: receipts are out of FIFO order, foreign, missing or duplicated (${failed})"
+    fi
 }
 
 t18_cycle_leaks() {
@@ -1000,6 +1029,7 @@ t18_cycle_leaks() {
 
 t18_cycle_diagnostics() {
     t18_cycle_keep_restore_trace
+    t18_cycle_keep_fifo_evidence
     t18_cycle_leaks
     # Counts and validated receipt metadata only: never dump candidate/AD argv.
     echo "${TEST_NAME}: cycle diagnostics: target opens=$(slack_stub_record_count ws-open "label=${R_LABEL}") closes=$(slack_stub_record_count ws-close "label=${R_LABEL}")"
@@ -1007,6 +1037,22 @@ t18_cycle_diagnostics() {
     for file in "${CYCLE_DIR}/r.receipts.json" "${CYCLE_DIR}/s.receipts.json"; do
         [[ ! -s "${file}" ]] || jq '{accepted,complete,progress,incomplete,first_incomplete}' "${file}"
     done
+}
+
+t18_cycle_keep_fifo_evidence() {
+    require_ci_image t18_cycle_keep_fifo_evidence
+    require_scenario_home t18_cycle_keep_fifo_evidence
+    [[ -n "${CYCLE_DIR:-}" ]] || return 0
+    t18_cycle_leaks
+    local output=/test-results/test-18-cycle-fifo file
+    mkdir -p "${output}"
+    for file in r.history.jsonl r.transcript.jsonl r.identity.json r.original.jsonl r.receipts.json; do
+        [[ ! -f "${CYCLE_DIR}/${file}" ]] || cp -- "${CYCLE_DIR}/${file}" "${output}/${file}"
+    done
+    for file in "${CYCLE_DIR}"/r.fifo-*.json "${CYCLE_DIR}"/r.fifo-*.json.err; do
+        [[ ! -f "${file}" ]] || cp -- "${file}" "${output}/"
+    done
+    echo "${TEST_NAME}: cycle FIFO evidence retained in ${output}"
 }
 
 t18_cycle_keep_restore_trace() {

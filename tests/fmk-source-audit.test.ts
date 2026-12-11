@@ -2934,6 +2934,146 @@ describe('deliberate pre-0.12 integration contracts', () => {
     expect(result.status).toBe(0)
     return result.stdout.trim()
   }
+
+  const cycleSource = () => readFileSync(join(import.meta.dir, 'integration/test-18-fmk-wedged.sh'), 'utf8')
+  const cycleRows = () => [
+    { kind: 'accepted', seq: 1 }, { kind: 'accepted', seq: 2 },
+    { kind: 'fixed', seq: 1, parts: ['private first'] }, { kind: 'fixed', seq: 2, parts: ['private second'] },
+    { kind: 'delivered', seq: 1, part: 1 }, { kind: 'delivered', seq: 2, part: 1 },
+  ]
+  const cycleJsonl = (name: string, rows: unknown[]) => writeFileSync(join(home, name), rows.map(row => JSON.stringify(row)).join('\n') + '\n')
+  test('test-18 cycle receipts retry a straddled snapshot before accepting a fresh snapshot', () => {
+    const rows = cycleRows()
+    cycleJsonl('original', rows.filter(row => row.kind === 'accepted'))
+    cycleJsonl('stale', rows.slice(0, -1))
+    cycleJsonl('fresh', rows)
+    const output = shell(`${helper('t18_cycle_receipted', cycleSource())}
+shared_queue_snapshot() { cp -- "$LIVE" "$1"; }
+shared_queue_receipts() { printf '%s\\n' '{"accepted":2,"complete":true,"progress":2,"incomplete":0}'; }
+LIVE="$HOME/stale"
+t18_cycle_receipted target "$HOME/original" "$HOME/history" "$HOME/receipts" 2
+printf 'STALE=%s\\n' "$?"
+LIVE="$HOME/fresh"
+t18_cycle_receipted target "$HOME/original" "$HOME/history" "$HOME/receipts" 2
+printf 'FRESH=%s' "$?"`, ['jq', 'cp'])
+    expect(output).toBe('STALE=1\nFRESH=0')
+  })
+  test.each(['missing-fixed', 'missing-part', 'wrong-part', 'complete-multipart', 'peer-prior',
+    'peer-missing-prior-fixed', 'peer-missing-prior-delivered', 'incomplete-receipts'])(
+    'test-18 cycle completion requires every original fixed record and delivered part: %s', mode => {
+      const rows: Record<string, unknown>[] = cycleRows()
+      if (mode === 'missing-fixed') rows.splice(3, 1)
+      if (['missing-part', 'wrong-part', 'complete-multipart'].includes(mode)) rows[3]!.parts = ['private second', 'private third']
+      if (mode === 'wrong-part') rows.push({ kind: 'delivered', seq: 2, part: 3 })
+      if (mode === 'complete-multipart') rows.push({ kind: 'delivered', seq: 2, part: 2 })
+      if (mode === 'peer-prior') rows.push({ kind: 'accepted', seq: 0, compact: 'allocation' })
+      if (mode === 'peer-missing-prior-fixed') rows.splice(2, 1)
+      if (mode === 'peer-missing-prior-delivered') rows.splice(4, 1)
+      cycleJsonl('original', rows.filter(row => row.kind === 'accepted'))
+      cycleJsonl('live', rows)
+      const output = shell(`${helper('t18_cycle_receipted', cycleSource())}
+shared_queue_snapshot() { cp -- "$HOME/live" "$1"; }
+shared_queue_receipts() { printf '%s\\n' '{"accepted":2,"complete":${mode !== 'incomplete-receipts'},"progress":2,"incomplete":0}'; }
+t18_cycle_receipted peer "$HOME/original" "$HOME/history" "$HOME/receipts" 2
+printf 'RESULT=%s' "$?"`, ['jq', 'cp'])
+      expect(output).toBe(`RESULT=${['complete-multipart', 'peer-prior'].includes(mode) ? 0 : 1}`)
+    })
+
+  test('test-18 cycle peer keeps prior fixed/delivered evidence when the live journal compacted it', () => {
+    const rows = cycleRows()
+    // Like s.original/s.history, seed with the previous isolation snapshot
+    // plus the new acceptance; the live journal has compacted the old item.
+    const original = rows.filter(row => row.seq === 1 || row.kind === 'accepted')
+    cycleJsonl('original', original)
+    cycleJsonl('history', original)
+    cycleJsonl('live', [{ kind: 'accepted', seq: 1, compact: 'key' }, ...rows.filter(row => row.seq === 2)])
+    const output = shell(`${helper('t18_cycle_receipted', cycleSource())}
+shared_queue_snapshot() { cat "$3" "$HOME/live" > "$HOME/next"; cp -- "$HOME/next" "$1"; }
+shared_queue_receipts() { printf '%s\\n' '{"accepted":2,"complete":true,"progress":2,"incomplete":0}'; }
+t18_cycle_receipted peer "$HOME/original" "$HOME/history" "$HOME/receipts" 2
+printf 'RESULT=%s' "$?"`, ['jq', 'cp', 'cat'])
+    expect(output).toBe('RESULT=0')
+  })
+
+  test.each(['complete', 'c1', 'c2', 'c3', 'c4', 'c5', 'duplicate-delivered', 'invalid-history'])(
+    'test-18 cycle FIFO keeps its strict verdict and names failed clauses: %s', mode => {
+      const rows: Record<string, unknown>[] = cycleRows()
+      const takes = ['private first', 'private second'].map(content => ({ type: 'user', sessionId: 'own', message: { content } }))
+      if (mode === 'c1') rows.splice(3, 1)
+      if (mode === 'c2') { rows[2]!.parts = ['private first', 'private second']; rows[3]!.parts = [] }
+      if (mode === 'c3') takes.reverse()
+      if (mode === 'c4') takes[1]!.sessionId = 'foreign'
+      if (mode === 'c5') rows.pop()
+      if (mode === 'duplicate-delivered') rows.push({ kind: 'delivered', seq: 2, part: 1 })
+      cycleJsonl('r.history.jsonl', rows)
+      cycleJsonl('r.original.jsonl', cycleRows().filter(row => row.kind === 'accepted'))
+      cycleJsonl('transcript', [{ type: 'system' }, ...takes])
+      writeFileSync(join(home, 'r.identity.json'), JSON.stringify({ session_id: 'own', jsonl_path: join(home, 'transcript') }))
+      if (mode === 'invalid-history') writeFileSync(join(home, 'r.history.jsonl'), '{invalid\n')
+      const source = cycleSource()
+      const output = shell(`${helper('t18_cycle_fifo', source)}
+CYCLE_DIR="$HOME"
+_scenario_scratch_file() { :; }
+t18_cycle_keep_fifo_evidence() { printf 'RETAINED\\n'; }
+fail() { printf 'FAIL: %s\\n' "$*"; exit 1; }
+(${mode === 'complete' ? 't18_cycle_fifo\nt18_cycle_fifo' : 't18_cycle_fifo'})
+printf 'RESULT=%s' "$?"`, ['jq', 'cp'])
+      expect(output).toContain(`RESULT=${mode === 'complete' ? 0 : 1}`)
+      expect(output).not.toContain('private')
+      const summaryPath = join(home, 'r.fifo-1.json')
+      if (mode === 'invalid-history') {
+        expect(output).toContain('summary_jq')
+      } else {
+        const summaryText = readFileSync(summaryPath, 'utf8')
+        expect(summaryText).not.toContain('private')
+        const summary = JSON.parse(summaryText)
+        const failed = Object.entries(summary.clauses).filter(([, value]) => value !== true).map(([key]) => key)
+        if (mode === 'complete') {
+          expect(failed).toEqual([])
+          expect(summary.fixed_seqs).toEqual([1, 2])
+          expect(summary.delivered_seqs).toEqual([1, 2])
+          expect(readFileSync(join(home, 'r.fifo-2.json'), 'utf8')).toBe(summaryText)
+        } else {
+          expect(output).toContain('cycle: receipts are out of FIFO order, foreign, missing or duplicated')
+          expect(output).toContain('RETAINED')
+          const clause = mode === 'duplicate-delivered' ? 'c5' : mode
+          expect(failed.map(name => name.split('_')[0])).toEqual(clause === 'c1' ? ['c1', 'c3', 'c5'] : [clause])
+          for (const name of failed) expect(output).toContain(name)
+        }
+      }
+    })
+  test.each(['clean', 'leak', 'diagnostics'])(
+    'test-18 cycle retains FIFO inputs and summaries only after the leak gate: %s', mode => {
+      const files = ['r.history.jsonl', 'r.transcript.jsonl', 'r.identity.json', 'r.original.jsonl', 'r.receipts.json',
+        'r.fifo-1.json', 'r.fifo-1.json.err', 'r.fifo-2.json', 'r.fifo-2.json.err']
+      for (const file of files) writeFileSync(join(home, file), '{}\n')
+      const source = cycleSource()
+      // Substitute only the container's output location; all retention and
+      // leak-gate control flow is the actual helper, with inert CI boundaries.
+      const keep = helper('t18_cycle_keep_fifo_evidence', source)
+        .replace('local output=/test-results/test-18-cycle-fifo file', 'local output="$HOME/kept" file')
+      const output = shell(`${keep}
+${helper('t18_cycle_leaks', source)}
+${helper('t18_cycle_diagnostics', source)}
+CYCLE_DIR="$HOME" SCENARIO_STUB_DIR="$HOME" TEST_NAME=test-18 R_LABEL=target
+require_ci_image() { :; }
+require_scenario_home() { :; }
+t18_isolation_leaks() { :; }
+t18_cycle_keep_restore_trace() { :; }
+slack_stub_record_count() { printf '0'; }
+count_token_like() { printf '${mode === 'leak' ? 1 : 0}'; }
+fail() { printf 'FAIL: %s\\n' "$*"; exit 1; }
+(${mode === 'diagnostics' ? 't18_cycle_diagnostics' : 't18_cycle_keep_fifo_evidence'})
+printf 'RESULT=%s' "$?"`, ['jq', 'cp', 'mkdir'])
+      expect(output).toContain(`RESULT=${mode === 'leak' ? 1 : 0}`)
+      if (mode === 'leak') {
+        expect(existsSync(join(home, 'kept'))).toBe(false)
+        expect(output).toContain('captured evidence contains token-like text')
+      } else {
+        expect(readdirSync(join(home, 'kept')).sort()).toEqual(files.sort())
+        for (const file of files) expect(readFileSync(join(home, 'kept', file), 'utf8')).toBe('{}\n')
+      }
+    })
   test.each(['0.10.0', '0.11.0', '0.11.9', '0.12.0'])('install-stage contract for %s selects argv, SQL and result keys together', (version) => {
     const legacy = version.startsWith('0.10.') || version.startsWith('0.11.')
     const result = shell(`${helper('_scenario_ad_contract')}
