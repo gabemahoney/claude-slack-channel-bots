@@ -763,6 +763,15 @@ function notConnectedVariants(): readonly (readonly [label: string, notice: NotC
 }
 
 describe('b.r6d C5/T3 covered notice identity', () => {
+  test('b.cy9 legacy hold names the exact Slack ts and operator recovery without message text', () => {
+    const ts = '1797000043.173039'
+    const text = (buildCoveredDeliveryBlockedNotice as (p: typeof PERSONA, ts?: string) => string)(PERSONA, ts)
+    expect(text).toContain(ts)
+    expect(text).toContain(`claude-slack-channel-bots abandon-message ${KEY} ${ts}`)
+    expect(text).toContain('terminal')
+    expect(buildCoveredDeliveryBlockedNotice(PERSONA)).not.toContain('abandon-message')
+    assertNoLeak(text)
+  })
   test.each([buildCoveredRestartNotice, buildCoveredDeliveryBlockedNotice, buildCoveredRecoveryUnconfirmedNotice])('%s uses configured rendered identity and key-only fallback', builder => {
     const name = 'Support "primary"\nteam'
     const text = builder({ key: KEY, name })
@@ -1210,6 +1219,9 @@ const NOTICE_CATALOGUE: readonly NoticeEntry[] = Object.freeze([
     entry('common', builder.name, 'key-only persona', () => builder({ key: KEY })),
     entry('common', builder.name, 'quoted control-character name', () => builder({ key: KEY, name: 'Alpha "quoted"\nname' })),
   ]),
+  ...[PERSONA, { key: KEY }, { key: KEY, name: 'Alpha "quoted"\nname' }].map((persona, index) =>
+    entry('common', buildCoveredDeliveryBlockedNotice.name, `legacy hold persona ${index}`,
+      () => buildCoveredDeliveryBlockedNotice(persona, '1797000043.173039'))),
   ...deliveryEntries(),
   ...threadMemoryEntries(),
   ...sharedStateEntries(),
@@ -1618,13 +1630,14 @@ test.each([...RECONNECT_REFUSAL_NOTICE_CAUSES])('b.1w4 C %s refusal notice state
   assertNoLeak(text)
 })
 
-test('b.6cg abandonment builder is catalogued and never advertises the operator command', () => {
+test('operator abandonment is named only in the covered legacy hold recovery variant', () => {
   expect(typeof abandonmentNotices.buildMessageAbandonedNotice).toBe('function')
   const entries = NOTICE_CATALOGUE.filter(e => e.builder === 'buildMessageAbandonedNotice')
   expect(entries.map(e => e.variant)).toEqual(['operator abandonment', 'operator abandonment with untrusted sender', ...ABANDON_CONFIGURED_NAMES.map(n => n.label)])
   for (const notice of NOTICE_CATALOGUE) {
     const text = notice.render()
-    expect(text).not.toMatch(/abandon[-_ ]?message/i)
+    const legacyHold = notice.builder === buildCoveredDeliveryBlockedNotice.name && notice.variant.startsWith('legacy hold persona ')
+    expect(text.match(/abandon[-_ ]?message/gi) ?? []).toEqual(legacyHold ? ['abandon-message'] : [])
     assertNoLeak(withoutConfiguredSpans(text, notice.configuredSpans), titleOf(notice))
   }
 })

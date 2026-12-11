@@ -3839,6 +3839,144 @@ describe('b.r6d covered journal failure boundaries', () => {
   })
 })
 
+describe('b.cy9 legacy input at a covered Launch', () => {
+  async function legacy(session = 'old-session') {
+    const h = await busy({ input: slackInput() })
+    await h.queue.append('alpha', { v: 1, kind: 'sent', seq: h.seq, attempt: 1, part: 1, send_kind: 'text', at: 1000,
+      session_id: session, transcript_path: '', transcript_size: 0 })
+    return h
+  }
+  test('different-session plain sent is released through the durable covered intent', async () => {
+    const h = await legacy()
+    h.script.sendKeysFn = params => {
+      expect(h.intent()).toMatchObject({ attempt: 2, session_id: h.row.session_id, delivery_request_id: params.delivery_request_id })
+      return cannedBusyResult()
+    }
+    expect(await h.step()).toBe('waiting')
+    expect(h.calls.sendKeysCalls).toHaveLength(1)
+    expect(h.calls.sendKeysCalls[0]).toMatchObject({ send_mode: 'steer_turn', confirmed_delivery: true, delivery_request_id: h.intent().delivery_request_id })
+    expect(h.records().filter(r => r.kind === 'submitted')).toHaveLength(1)
+    expect(h.notices).toEqual([])
+  })
+  test.each(['same session', 'unknown outcome', 'legacy custody block', 'released legacy custody block', 'missing sent session', 'empty row session', 'item unknownSend'] as const)(
+    '%s is held, notices once per head, and makes the same decision after journal replay', async mode => {
+      const h = await legacy(mode === 'same session' ? 'session' : mode === 'missing sent session' ? '' : 'old-session')
+      if (mode === 'unknown outcome') await h.queue.append('alpha', { v: 1, kind: 'sent', seq: h.seq, attempt: 2, at: 1000, unknown_outcome: true, quarantine: { path: '/scratch/quarantine', line: 1 } })
+      if (mode.includes('custody block')) {
+        await h.queue.append('alpha', { v: 1, kind: 'submission-blocked', seq: h.seq, attempt: 1, at: 1000, reason: 'ad-input-unconfirmed' })
+        if (mode === 'released legacy custody block') await h.queue.append('alpha', { v: 1, kind: 'submission-blocked', seq: h.seq, attempt: 1, at: 1001, reason: 'ad-input-new-launch' })
+      }
+      if (mode === 'empty row session') h.row.session_id = ''
+      const step = () => h.step(mode === 'item unknownSend' ? { item: { ...h.queue.item('alpha', h.seq)!, unknownSend: true } } : {})
+      for (let run = 0; run < 2; run++) {
+        expect(await step()).toBe('blocked')
+        await h.advance()
+        expect(await step()).toBe('blocked')
+        expect(h.noticeDetails).toHaveLength(run + 1)
+        expect(h.noticeDetails.at(-1)).toMatchObject({ legacyTs: slackInput().ts })
+        expect(h.logs.at(-1)).toContain(slackInput().ts!)
+        expect(h.calls.sendKeysCalls).toEqual([])
+        expect(h.records().filter(r => r.kind === 'submitted')).toEqual([])
+        await h.restart()
+      }
+      assertNoLeak([h.logs, h.noticeDetails])
+    })
+  test.each(['before intent', 'before send'] as const)('fresh row reverting to the legacy session %s prevents dispatch', async boundary => {
+    const h = await legacy(); let reads = 0
+    h.read(async () => ++reads >= (boundary === 'before intent' ? 1 : 2) ? { ...h.row, session_id: 'old-session' } : h.row)
+    expect(await h.step()).toBe('blocked')
+    expect(h.calls.sendKeysCalls).toEqual([])
+    expect(h.noticeDetails).toHaveLength(1)
+    if (boundary === 'before intent') expect(h.records().filter(r => r.kind === 'submitted')).toEqual([])
+    else expect(h.records().filter(r => r.kind === 'refused')).toHaveLength(1)
+  })
+  test('crash after released intent replays the saved pair before any legacy decision or new ID', async () => {
+    const h = await legacy()
+    // Cancellation models process loss: the live catch cannot append refusal.
+    let current = true
+    h.read(async () => { if (h.intent()) { current = false; throw Error('simulated crash after intent') }; return h.row })
+    await expect(h.step({ current: () => current })).rejects.toThrow()
+    const intent = h.intent()
+    expect(intent).toBeDefined()
+    expect(h.calls.sendKeysCalls).toEqual([])
+    expect(h.records().filter(r => r.kind === 'refused')).toEqual([])
+    await h.restart()
+    // Even a same-session row now cannot re-evaluate the old legacy hold.
+    h.row.session_id = 'old-session'; h.read(async () => h.row)
+    h.script.getDeliveryResult = cannedDeliveryLookup(cannedBusyResult({ class: 'delivered_confirmed', final: true }))
+    expect(await h.step()).toBe('delivered')
+    expect(h.calls.getDeliveryCalls).toEqual([{ caller_uuid: intent.caller_uuid, delivery_request_id: intent.delivery_request_id }])
+    expect(h.records().filter(r => r.kind === 'submitted')).toEqual([intent])
+    expect(h.notices).toEqual([])
+    expect(h.calls.sendKeysCalls).toEqual([])
+  })
+})
+
+
+describe('b.cy9 R1 covered legacy reporting through the production engine', () => {
+  test.each(['retained custody', 'durable custody', 'durable plain', 'disconnected', 'missing marker', 'relay off', 'unfixed', 'missing client', 'onRow hold', 'covered block'] as const)(
+    '%s reports once per head and process without send permission, including reopen', async mode => {
+      const { makeInputHoldFixture } = await import('./test-helpers/ad-input-holds.ts')
+      const { buildCoveredDeliveryBlockedNotice } = await import('../src/covered-delivery.ts')
+      const root = fs.mkdtempSync(join(tmpdir(), 'legacy-hold-report-'))
+      const disk = await makeInputHoldFixture(root, () => 0)
+      const notices: string[] = [], custody: unknown[][] = [], calls = makeStubCallLog()
+      let h!: EngineHarness
+      const client = makeStubClient({ ...calls, getFn: () => h.p().row })
+      if (mode === 'missing client') Object.assign(client, { getDelivery: undefined })
+      const options: Parameters<typeof makeEngineHarness>[0] = {
+        clientFor: async () => client, inputHolds: disk.store,
+        onCoveredBlocked: (key, _reason, ts) => notices.push(buildCoveredDeliveryBlockedNotice({ key }, ts)),
+        onSubmissionUnconfirmed: (...args) => { custody.push(args) },
+        onRow: () => mode === 'onRow hold',
+      }
+      try {
+        h = await harness(options)
+        Object.assign(h.p().row, { busy_send: 'covered', started_at: '1970-01-01T00:00:00.000Z', launch_started_at: '1970-01-01T00:00:00.000Z' })
+        if (mode === 'disconnected') h.p().connected = false
+        if (mode === 'missing marker') h.p().row.labels = {}
+        if (mode === 'relay off') h.p().row.relay_mode = 'off'
+        const accepted = await h.queue.accept('alpha', slackInput())
+        if (accepted.status !== 'accepted') throw Error('fixture acceptance failed')
+        const { seq } = accepted, item = accepted.item!
+        if (mode !== 'unfixed') await h.queue.append('alpha', fixedRecord(seq, [item.accepted.text]))
+        await h.queue.append('alpha', sentRecord(seq, 1, 'text', { at: 0, session_id: h.p().row.session_id, transcript_path: '', transcript_size: 0 }))
+        if (mode !== 'durable plain') await h.queue.append('alpha', { v: 1, kind: 'submission-blocked', seq, attempt: 1, at: 0, reason: 'ad-input-unconfirmed' })
+        if (mode === 'covered block') await h.queue.append('alpha', { v: 1, kind: 'submission-blocked', seq, attempt: 1, at: 0, reason: 'damaged-submission' })
+        disk.store.load('alpha')
+        if (mode.startsWith('durable')) {
+          expect(disk.store.markUncertain('alpha', { instanceId: h.p().row.instance_id, sessionId: h.p().row.session_id,
+            rowStartedAt: h.p().row.started_at, launchStartedAt: h.p().row.launch_started_at ?? null },
+            'submission_unconfirmed', { seq, part: 1, attempt: 1 }).ok).toBe(true)
+        }
+        const custodyRecords = () => h.records().filter(r => r.kind === 'sent' || r.kind === 'submission-blocked')
+        const history = custodyRecords()
+        for (let run = 0; run < 2; run++) {
+          await h.tick(); await h.advance(3000)
+          expect(notices).toEqual(Array.from({ length: run + 1 }, () => buildCoveredDeliveryBlockedNotice({ key: 'alpha' }, item.accepted.ts)))
+          expect(notices.at(-1)).toContain(`claude-slack-channel-bots abandon-message alpha ${item.accepted.ts}`)
+          expect(calls.sendKeysCalls).toEqual([])
+          expect(custodyRecords()).toEqual(history)
+          expect(h.records().filter(r => ['submitted', 'delivered', 'refused'].includes(r.kind))).toEqual([])
+          expect(h.queue.openCount('alpha')).toBe(1)
+          expect(h.errors.filter(e => !(e instanceof Error && e.message.includes('unresolved legacy input')))).toEqual([])
+          if (mode.startsWith('durable')) expect(h.lifecycle.inputHeld('alpha')).toBe(true)
+          if (run === 0) {
+            options.inputHolds = disk.fresh()
+            options.inputHolds.load('alpha')
+            await h.restartServer()
+          }
+        }
+        expect(custody).toEqual([])
+        expect(await h.engine.abandonHead('alpha', seq)).toBe('abandoned')
+        expect(h.records().filter(r => r.kind === 'delivered' || r.kind === 'submitted')).toEqual([])
+        expect(calls.sendKeysCalls).toEqual([])
+        if (mode.startsWith('durable')) expect(options.inputHolds!.get('alpha').kind).toBe('record')
+        assertNoLeak([notices, custody, h.errors])
+      } finally { fs.rmSync(root, { recursive: true, force: true }) }
+    })
+})
+
 describe('b.r6d regression: covered production engine outcomes', () => {
   async function preparingCovered(resolveUserName: () => Promise<string>) {
     const calls = makeStubCallLog(), getAt: number[] = [], sendAt: number[] = []

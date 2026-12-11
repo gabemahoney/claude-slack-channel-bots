@@ -2273,7 +2273,8 @@ a message whose outcome is unknown.
 | `lookup-retention_expired` | Lookup retention expired. CSCB keeps its existing warning and lookup-only checks every 60 seconds. |
 | `cant_send:…: same-pair repeat refused; original outcome unknown` | A safe capacity/coverage refusal of a repeat consumes its budget and backs off. It does not prove that the original submission was refused and permits no new ID or raw-key fallback. |
 | `cant_send:…`, `final-…`, or `CSCB bug: malformed covered …` | The attempt is retained as blocked. Report repair-required or malformed calls with the log lines; unchanged retries are disabled. |
-| `unresolved legacy input` or `damaged-submission` | Previous input or submission identity is uncertain. Keep the journal and any quarantine file for investigation; do not replay it. |
+| `unresolved legacy input: covered delivery held for operator review seq=<seq> ts=<ts>` | A previous ordinary send is ambiguous: the same or a missing session, an unknown outcome, or a retained input-custody block. Keep the journal and quarantine files; do not replay it. The blocked notice names the Slack ts and the operator's exact [`abandon-message`](#abandoning-a-stuck-head) recovery after checking the terminal/composer. Once the covered row is observed, retained input custody, an input hold or lack of readiness to send does not suppress this notice. A plain send to another known session, with no unknown outcome or input-custody block, is released into covered delivery at the new Launch. |
+| `damaged-submission` | The submission identity is uncertain. Keep the journal and any quarantine file for investigation; do not replay it. |
 
 The held info line has the prefix `[slack] delivery persona=<key>: ` and logs
 once per caller/request pair for each distinct `(class, reason, wait_reason)`

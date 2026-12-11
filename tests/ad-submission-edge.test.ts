@@ -2,6 +2,7 @@ import { afterEach, expect, test } from 'bun:test'
 import { existsSync } from 'node:fs'
 import { createAdInputHoldIo, createAdInputHoldStore, type AdInputHoldRecord, type AdInputHoldResult } from '../src/ad-input-holds.ts'
 import { buildAdInputHoldNotice } from '../src/ad-input-notices.ts'
+import { buildCoveredDeliveryBlockedNotice, buildCoveredLegacyHeldLog } from '../src/covered-delivery.ts'
 import { createDeliveryLifecycle, ENTER_DELAY_MS, RECEIPT_WAIT_MS, RETYPE_BACKOFF_MS } from '../src/delivery-engine.ts'
 import { latchRowStateRead } from '../src/conflict-latch.ts'
 import { MCP_SERVER_NAME } from '../src/config.ts'
@@ -240,9 +241,9 @@ test.each(['saved clear', 'failed clear'] as const)('released ends the notice ep
 })
 
 test.each(['same engine', 'restarted engine'] as const)('new covered capability cannot replay a legacy uncertain submission (%s)', async mode => {
-  const coveredBlocks: unknown[] = []
-  const h = await makeEngineHarness({ onCoveredBlocked: (...args) => { coveredBlocks.push(args) } }); cleanups.push(() => h.cleanup())
-  await h.accept('legacy retained')
+  const coveredBlocks: string[] = []
+  const h = await makeEngineHarness({ onCoveredBlocked: (key, _reason, ts) => { coveredBlocks.push(buildCoveredDeliveryBlockedNotice({ key }, ts)) } }); cleanups.push(() => h.cleanup())
+  const item = await h.accept('legacy retained')
   h.p().autoReceipt = false
   let refused = false
   h.p().keyHook = params => { if (!refused && params.no_enter) { refused = true; return errSubmissionUnconfirmed(uncertain) }; return undefined }
@@ -257,7 +258,8 @@ test.each(['same engine', 'restarted engine'] as const)('new covered capability 
   expect(h.records().filter(r => r.kind === 'submitted' || r.kind === 'delivered')).toEqual([])
   expect(h.queue.openCount('alpha')).toBe(1)
   expect(h.restarts).toEqual([])
-  expect(h.errors).toEqual(errors)
-  expect(coveredBlocks).toEqual([])
+  expect(h.errors).toEqual([...errors, new Error(buildCoveredLegacyHeldLog(item))])
+  expect(coveredBlocks).toEqual([buildCoveredDeliveryBlockedNotice({ key: 'alpha' }, item.accepted.ts)])
+  expect(coveredBlocks[0]).toContain(`claude-slack-channel-bots abandon-message alpha ${item.accepted.ts}`)
   assertNoLeak([h.events, h.errors, h.records(), coveredBlocks])
 })

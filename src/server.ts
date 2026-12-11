@@ -4073,7 +4073,7 @@ export async function main(): Promise<void> {
       noticeEpisodes.begin(key, 'ad-delivery-unconfirmed')
       noticeEpisodes.post(key, 'ad-delivery-unconfirmed', buildAdDeliveryUnconfirmedNotice(getAppliedPersona(key) ?? { key }))
     },
-    onCoveredBlocked: key => { void personaNotifier.notify(key, buildCoveredDeliveryBlockedNotice(getAppliedPersona(key) ?? { key })) },
+    onCoveredBlocked: (key, _reason, legacyTs) => { void personaNotifier.notify(key, buildCoveredDeliveryBlockedNotice(getAppliedPersona(key) ?? { key }, legacyTs)) },
     onReadError: handleDeliveryReadError,
     isRestartPendingOrActive, scheduleRestart,
     recoverGone: recoverDeliveryGone,

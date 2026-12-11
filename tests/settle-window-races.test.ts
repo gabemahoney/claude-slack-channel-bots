@@ -457,7 +457,10 @@ describe('automatic observation handoff retains its authorizing lifecycle', () =
     if (stage === 'covered client') e.p(p).row.busy_send = 'covered'
     if (stage === 'transcript') e.p(p).row.jsonl_path = ''
     const retained = await e.accept('awaited recovery stage', p)
-    await e.queue.append(p, sentRecord(retained.accepted.seq, 1, 'text', { session_id: e.p(p).row.session_id!, transcript_path: e.p(p).path }))
+    // A same-session covered send now reports its hold before client acquisition.
+    // Use a releasable old-session send to exercise this actual awaited boundary.
+    const sentSession = stage === 'covered client' ? 'prior-covered-session' : e.p(p).row.session_id!
+    await e.queue.append(p, sentRecord(retained.accepted.seq, 1, 'text', { session_id: sentSession, transcript_path: e.p(p).path }))
     // Q is independently qualifying at the same time. Stopping P must leave
     // Q's timer and exact read ownership intact.
     await e.accept('peer qualification', q)

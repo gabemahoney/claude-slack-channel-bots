@@ -77,7 +77,7 @@ export interface DeliveryEngineDeps {
   onReadError?(key: string, error: unknown, verb: 'get'): Promise<void>
   onError?(key: string, error: unknown): void
   onInfo?(key: string, message: string): void
-  onCoveredBlocked?(key: string, reason: string): void
+  onCoveredBlocked?(key: string, reason: string, legacyTs?: string): void
   onEvent?(event: DeliveryEngineEvent): void
   onSubmissionUnconfirmed?(key: string, facts: SubmissionUnconfirmedFacts, row: GetResult): void
   onKeyError?(key: string, error: unknown, row: GetResult): Promise<void>
@@ -417,6 +417,11 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
           if (held.kind === 'blocked' || (held.kind === 'record' && held.record.step === 'uncertain')) life.holdInput(key)
         }
         if (released && s.queueHeld) releaseQueueHold(key, s)
+        // Receipt-only, input-held and unfixed heads still report covered
+        // legacy custody. Reporting grants no lease, keys or receipt authority.
+        refreshQueue(s)
+        const target = reportedTarget(key, s)
+        if (target) covered.reportLegacyHold({ key, row, item: target.head, part: target.part, current: ownership.current })
       }
       if (row.state !== 'waiting' || !row.unproven_requests?.length || row.unproven_requests.some(r => r.decision === null)) s.dialogHold = false
       life.observeRow(key, row)

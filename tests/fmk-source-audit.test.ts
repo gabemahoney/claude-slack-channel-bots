@@ -2217,15 +2217,16 @@ const AUDITED_ERROR_NAMES = [...PHASE1_NAMES, 'ErrCantSend']
 describe('b.r6d C5 C6 production notice and shutdown wiring', () => {
   test('blocked delivery renders the applied configured persona, with key fallback only if absent', async () => {
     const source = readFileSync(join(import.meta.dir, '../src/server.ts'), 'utf8')
-    const body = /onCoveredBlocked: key => \{([\s\S]*?)\},/.exec(source)?.[1]
+    const body = /onCoveredBlocked: (?:key|\([^)]*\)) => \{([^\n]*)\},/.exec(source)?.[1]
     expect(body).toBeDefined()
     const { buildCoveredDeliveryBlockedNotice } = await import('../src/covered-delivery.ts')
-    const run = new Function('key', 'personaNotifier', 'buildCoveredDeliveryBlockedNotice', 'getAppliedPersona', body!)
+    const run = new Function('key', 'personaNotifier', 'buildCoveredDeliveryBlockedNotice', 'getAppliedPersona', 'legacyTs', body!)
     const configured = { key: 'support_key', name: 'Support "primary"' }
-    for (const persona of [configured, undefined]) {
+    for (const persona of [configured, undefined]) for (const ts of [undefined, '1797000043.173039']) {
       const posted: string[] = []
-      run(configured.key, { notify: (_key: string, text: string) => posted.push(text) }, buildCoveredDeliveryBlockedNotice, () => persona)
-      expect(posted).toEqual([buildCoveredDeliveryBlockedNotice(persona ?? { key: configured.key })])
+      run(configured.key, { notify: (_key: string, text: string) => posted.push(text) }, buildCoveredDeliveryBlockedNotice, () => persona, ts)
+      expect(posted).toEqual([(buildCoveredDeliveryBlockedNotice as (p: { key: string; name?: string }, ts?: string) => string)(persona ?? { key: configured.key }, ts)])
+      if (ts) expect(posted[0]).toContain(`claude-slack-channel-bots abandon-message ${configured.key} ${ts}`)
     }
   })
   test('shutdown clears episode state after joining stopped delivery and before closing clients', () => {
