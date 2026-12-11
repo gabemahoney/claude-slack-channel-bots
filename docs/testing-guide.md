@@ -698,8 +698,8 @@ The script uses the existing queue snapshot and stub audits; it does not
 relax the native task-notification transcript oracle. Its containment,
 CSCB-parent call projections, three ordinary fmk closing assertions and EXIT
 leak scan remain mandatory. This is real-AD/fixture-worker transport proof,
-not native Claude/model certification. Runtime qualification runs on the
-frozen 0.19.0 RC and matching candidate client; record each run's identity
+not native Claude/model certification. Runtime qualification runs on an agent-director runtime at or above the
+Agent Delivery floor (including a prerelease of the floor) and matching candidate client; record each run's identity
 and verdict with the gate evidence, and refresh durations only from retained
 measurements. Candidate SELECTIVE results do not replace the Plan's
 published-client FULL gate, which remains outstanding. Host controls alone establish none of those runtime results.
@@ -708,7 +708,7 @@ Test 75 (`test-75-fmk-agent-delivery-upgrade.sh`, prerequisite `test-1`) is a
 Local-lane stub-worker scenario, counted exactly once in the planner's
 `otherLanes.local` and absent from Lane 1 and scheduled jobs. Run it separately
 in one network-capable disposable container with
-`/ci --ad-candidate-dist <frozen-0.19.0-dist> test-75`; retain its SELECTIVE
+`/ci --ad-candidate-dist <agent-delivery-capable-dist> test-75`; retain its SELECTIVE
 verdict and identities alongside the other lanes' same-commit evidence.
 The exact published bridge 0.19.4 with real,
 hash-verified AD 0.18.8 first starts all three Conversations and receipts its

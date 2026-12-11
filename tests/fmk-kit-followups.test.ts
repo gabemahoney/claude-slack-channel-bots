@@ -4,6 +4,10 @@ import { spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
+import {
+  AGENT_DELIVERY_VERSION, AGENT_DELIVERY_RC_VERSION, AGENT_DELIVERY_LATER_PATCH,
+  AGENT_DELIVERY_LATER_MINOR, PRE_AGENT_DELIVERY_AD_VERSION,
+} from './test-helpers/agent-director-versions.ts'
 import { assertNoLeak, BOT_TOKEN_PREFIX, fakeToken, sentinelInMessage, writtenFile } from './test-helpers/credentials.ts'
 import {
   conflictLatchSetLine, latchRowStateRead, LATCH_CASE_LAUNCH_START_NOT_RECORDED,
@@ -31,6 +35,29 @@ function run(script: string) {
     return result
   } finally { rmSync(root, { recursive: true, force: true }) }
 }
+
+const deliveryPatch = AGENT_DELIVERY_LATER_PATCH.split('.').map(Number)
+test.each([
+  [AGENT_DELIVERY_VERSION, 0],
+  [AGENT_DELIVERY_RC_VERSION, 0],
+  [AGENT_DELIVERY_LATER_PATCH, 0],
+  [[deliveryPatch[0], deliveryPatch[1], deliveryPatch[2]! + 1].join('.'), 0],
+  [AGENT_DELIVERY_LATER_MINOR, 0],
+  [PRE_AGENT_DELIVERY_AD_VERSION, 1],
+] as const)('test 75 runtime qualification on %s exits %s', (version, status) => {
+  const source = readFileSync(join(integration, 'test-75-fmk-agent-delivery-upgrade.sh'), 'utf8')
+  const check = source.match(/^CLIENT_RECORD=.*\n([^\n]+)/m)![1]!
+  const result = run([
+    declaration(scenario, 'ad_release_at_least'),
+    'CLIENT_RECORD="$SCENARIO_ROOT/release.json" SCENARIO_FIXTURES=fixtures',
+    `printf '%s\\n' ${quote(JSON.stringify({ version }))} > "$CLIENT_RECORD"`,
+    // Only the image-only value printer is substituted; run the actual
+    // qualification line and comparison helper with the exported floor.
+    `bun() { [[ "$#" == 2 && "$1" == "$SCENARIO_FIXTURES/fmk-texts.ts" && "$2" == AGENT_DELIVERY_FLOOR_VERSION ]] || return 1; printf '%s' ${quote(AGENT_DELIVERY_VERSION)}; }`,
+    check,
+  ].join('\n'))
+  expect(result.status, result.stderr).toBe(status)
+})
 
 test.each([
   { release: '0.18.0', count: 1, status: 0 },

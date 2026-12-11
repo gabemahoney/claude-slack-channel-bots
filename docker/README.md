@@ -2922,7 +2922,7 @@ to `otherLanes.local`, outside Lane 1; commits predating it have an empty Local
 list. The kit schedules only its burst/heavy/Codex jobs, not `otherLanes` entries.
 
 Run Local Test 75 separately in one network-capable disposable-container
-`/ci --ad-candidate-dist <frozen-0.19.0-dist> test-75` invocation during candidate
+`/ci --ad-candidate-dist <agent-delivery-capable-dist> test-75` invocation during candidate
 qualification. It requires the exact published 0.19.4 bridge and verified
 historical AD artifacts; retain its code/package/runtime/client identities,
 SELECTIVE verdict and evidence location alongside the other lanes at the same

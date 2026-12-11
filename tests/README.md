@@ -2897,7 +2897,7 @@ SELECTIVE qualification remains distinct from the published-client FULL gate.
 Test 75 (`test-75-fmk-agent-delivery-upgrade.sh`, prerequisite `test-1`) runs
 in one disposable Local-lane container because it retrieves the exact
 published bridge package and pinned historical AD artifacts. Invoke it through
-`/ci --ad-candidate-dist <frozen-0.19.0-dist> test-75`; no model calls or
+`/ci --ad-candidate-dist <agent-delivery-capable-dist> test-75`; no model calls or
 `-fmk-real-` leg is required. Its actual verdict stays SELECTIVE. The fixture's
 [README](fixtures/agent-delivery-upgrade/README.md) records producer commit,
 layout, generation, path relocations, package provenance, safety and receipt
