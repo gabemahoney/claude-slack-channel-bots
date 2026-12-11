@@ -24,7 +24,7 @@ import { cannedGetResult } from './test-helpers/agent-director-stub.ts'
 import { cannedDeliveryFacts } from './test-helpers/ad-results.ts'
 import { makeMultiPersonaConfig } from './test-helpers/persona-config.ts'
 import { promptEntry } from './test-helpers/working-row-panes.ts'
-import { auditReceipts, deliveryFailureEvidence, durableCoveredReceipt, lastDeliveredUserTurn, personaTranscripts, jsonLines, readTranscripts, readShimLog, receiptJournal, receiptProgress, receiptTakes, shimWords, shimCommand, threadLatency, threadSampleIntervals, THREAD_N2_MIN_SAMPLES, THREAD_N2_TYPING_MS, THREAD_N2_DELIVERY_MS, workloadItem, workloadItems, type ShimSend, type ThreadLatencyOptions } from './integration/fixtures/transcript-receipts.ts'
+import { auditReceipts, receiptAuditMode, deliveryFailureEvidence, durableCoveredReceipt, lastDeliveredUserTurn, personaTranscripts, jsonLines, readTranscripts, readShimLog, receiptJournal, receiptProgress, receiptTakes, shimWords, shimCommand, threadLatency, threadSampleIntervals, THREAD_N2_MIN_SAMPLES, THREAD_N2_TYPING_MS, THREAD_N2_DELIVERY_MS, workloadItem, workloadItems, type ShimSend, type ThreadLatencyOptions } from './integration/fixtures/transcript-receipts.ts'
 import { ADMISSION_ROW_MAX_REQUESTS, checkAc76Admission, connectionVersion, projectAdmissionRow, type AdmissionAdapters, type AdmissionOptions } from './integration/fixtures/ac76-admission.ts'
 import { callArgument } from './integration/fixtures/real-case-assertions.ts'
 import { runFixture, runRealSlice, runTest33Slice, SITE_SLICES, type RealSlice, type Site, type Test33Leg, type Test33Result } from './test-helpers/test33-receipt-boundary.ts'
@@ -611,6 +611,131 @@ async function coveredReceiptFixture(count = 2, batched = false, input = (i: num
   return { ...h, rows, takes, original, save }
 }
 
+/** Concurrent submissions with tied clocks: physical Pair order is independent
+ * of seq and timestamp. All take-ins belong to one native batch. */
+async function burstReceiptFixture(order = [1, 2, 3], multipart = false) {
+  const h = await coveredReceiptFixture(3)
+  const intents = h.rows.filter(r => r.kind === 'submitted')
+  const completions = h.rows.filter(r => r.kind === 'delivered')
+  for (const r of h.rows) {
+    if (r.kind === 'accepted') r.received_at = 1000
+    if (r.kind === 'submitted') r.at = 1010
+    if (r.kind === 'delivered') r.at = 1100
+  }
+  if (multipart) {
+    h.rows.find(r => r.kind === 'fixed' && r.seq === 1).parts.push(h.rows.find(r => r.kind === 'fixed' && r.seq === 2).parts[0])
+    for (const r of [...intents, ...completions]) if (r.seq === 2) { r.seq = 1; r.part = 2 }
+    h.rows.splice(0, h.rows.length, ...h.rows.filter(r => !(r.seq === 2 && ['accepted', 'fixed'].includes(r.kind))))
+    // Keep the allocated seq represented without inventing another input.
+    for (const r of h.rows) if (r.seq === 3) r.seq = 2
+    h.options.expectedCount = 2
+  }
+  const metadata = h.rows.filter(r => !['submitted', 'delivered'].includes(r.kind))
+  h.rows.splice(0, h.rows.length, ...metadata, ...order.map(i => intents[i - 1]), ...order.map(i => completions[i - 1]))
+  const texts = order.map(i => h.original[i - 1].message.content)
+  h.takes.splice(0, h.takes.length, { ...h.takes[0], timestamp: new Date(1050).toISOString(), message: { role: 'user',
+    content: wakePrefix + texts.map((text, i) => `[agent-director: message ${i + 1} of ${texts.length}]\n${text}`).join('\n\n') + wakeSuffix } })
+  const calls = readFileSync(h.shimLog, 'utf8').trimEnd().split('\n')
+  writeFileSync(h.shimLog, order.map(i => calls[i - 1]!.replace(/^call\t[^\t]+/, 'call\t1.01')).join('\n') + '\n')
+  const log = join(h.options.stateDir, 'server.log')
+  writeFileSync(log, readFileSync(log, 'utf8').split('\n')
+    .map(line => line.replace(/^\[[^\]]+\]/, `[${new Date(line.includes('message-received') ? 1000 : 1100).toISOString()}]`)).join('\n'))
+  h.save()
+  return h
+}
+
+test.each([false, true])('b.zww covered burst accepts all submissions before completion (multipart=%s)', async multipart => {
+  const h = await burstReceiptFixture([1, 2, 3], multipart)
+  expect(h.audit()).toMatchObject({ items: multipart ? 2 : 3, duplicates: 0 })
+  expect(receiptProgress(h.options, h.entries(), h.adapters)).toBe(3)
+})
+
+test('b.zww released Memory Hold audits B,C,A Pair order with tied clocks, including compaction', async () => {
+  const h = await burstReceiptFixture([2, 3, 1])
+  expect(h.audit()).toMatchObject({ items: 3, duplicates: 0 })
+  expect(receiptProgress(h.options, h.entries(), h.adapters)).toBe(3)
+  writeFileSync(h.journal, JSON.stringify({ v: 1, kind: 'accepted', compact: 'allocation', seq: 3 }) + '\n')
+  expect(receiptJournal(h.options.stateDir, 'alpha').filter(r => r.kind === 'submitted').map(r => r.seq)).toEqual([2, 3, 1])
+  expect(h.audit()).toMatchObject({ items: 3, duplicates: 0 })
+  expect(receiptProgress(h.options, h.entries(), h.adapters)).toBe(3)
+})
+
+test('b.zww same-Pair repeat allows one take-in while noRetype remains strict', async () => {
+  const h = await burstReceiptFixture()
+  appendFileSync(h.shimLog, readFileSync(h.shimLog, 'utf8').split('\n')[0] + '\n')
+  expect(auditReceipts({ ...h.options, exactOneTakeIn: true }, h.entries(), h.adapters)).toMatchObject({ items: 3, duplicates: 0 })
+  expect(() => auditReceipts({ ...h.options, noRetype: true }, h.entries(), h.adapters)).toThrow('Text fidelity case retyped')
+})
+
+test('b.zww completion orders by the successful attempt after earlier refused history', async () => {
+  const h = await burstReceiptFixture([2, 3, 1])
+  const success = h.rows.find(r => r.kind === 'submitted' && r.seq === 1)!
+  const old = { ...success, delivery_request_id: 'retired', attempt: 1 }
+  success.attempt = 2
+  const first = h.rows.findIndex(r => r.kind === 'submitted')
+  h.rows.splice(first, 0, old, { v: 1, kind: 'refused', seq: 1, attempt: 1, at: 1010 })
+  const call = readFileSync(h.shimLog, 'utf8').trimEnd().split('\n').find(line => line.includes('--delivery-request-id delivery-1'))!
+  appendFileSync(h.shimLog, call.replace('--delivery-request-id delivery-1', '--delivery-request-id retired') + '\n')
+  h.save()
+  expect(auditReceipts({ ...h.options, exactOneTakeIn: true }, h.entries(), h.adapters)).toMatchObject({ items: 3, duplicates: 0 })
+  expect(receiptProgress(h.options, h.entries(), h.adapters)).toBe(3)
+  expect(() => auditReceipts({ ...h.options, noRetype: true }, h.entries(), h.adapters)).toThrow('Text fidelity case retyped')
+  h.rows.find(r => r.kind === 'delivered' && r.seq === 1).receipt.uuid = 'retired'
+  h.save()
+  expect(h.audit).toThrow('Durable receipt does not identify matching take-in')
+})
+
+test('b.zww identical covered parts consume distinct exact batch slots', async () => {
+  const h = await burstReceiptFixture()
+  const texts = h.original.map(r => r.message.content), common = texts[0]!
+  for (const fixed of h.rows.filter(r => r.kind === 'fixed')) fixed.parts = [common]
+  h.takes[0].message.content = h.takes[0].message.content.replace(texts[1]!, common).replace(texts[2]!, common)
+  let calls = readFileSync(h.shimLog, 'utf8')
+  const quote = (text: string) => text.replace(/[^a-zA-Z0-9]/g, c => '\\' + c)
+  for (const text of texts.slice(1)) calls = calls.replace(quote(text), quote(common))
+  writeFileSync(h.shimLog, calls); h.save()
+  expect(auditReceipts({ ...h.options, exactOneTakeIn: true }, h.entries(), h.adapters)).toMatchObject({ items: 3, duplicates: 0 })
+  expect(receiptProgress(h.options, h.entries(), h.adapters)).toBe(3)
+  // A single exact slot cannot stand in for all three identical parts.
+  h.takes[0].message.content = wakePrefix + '[agent-director: message 1 of 1]\n' + common + wakeSuffix
+  h.save()
+  expect(h.audit).toThrow()
+  expect(receiptProgress(h.options, h.entries(), h.adapters)).toBe(1)
+})
+
+test.each(['audit', 'ready', 'diagnostic'])('b.zww exact-one-take-in CLI reaches %s without rejecting same-Pair repeats', async command => {
+  const h = await burstReceiptFixture()
+  appendFileSync(h.shimLog, readFileSync(h.shimLog, 'utf8').split('\n')[0] + '\n')
+  const run = () => runFixture('fixtures/transcript-receipts.ts', [command, h.options.stateDir, 'alpha', h.shimLog, h.options.stateDir, '3', 'exact-one-take-in'])
+  expect(await run()).toMatchObject({ code: 0, err: [] })
+  h.takes.push({ ...h.takes[0], uuid: 'extra' }); h.save()
+  const extra = await run()
+  if (command === 'diagnostic') {
+    expect(extra.code).toBe(0)
+    expect(extra.out.join(' ')).toContain('"reason":"duplicate-take-in"')
+  } else expect(extra.code).toBe(1)
+})
+
+test('b.zww receipt mode keeps defaults and explicit strictness distinct', () => {
+  expect(receiptAuditMode('')).toEqual({})
+  expect(receiptAuditMode('exact-one-take-in')).toEqual({ exactOneTakeIn: true })
+  expect(receiptAuditMode('no-retype')).toEqual({ noRetype: true })
+  expect(() => receiptAuditMode('unknown')).toThrow('Invalid receipt audit mode')
+})
+
+test.each(['swapped', 'foreign receipt', 'missing receipt', 'extra take-in', 'missing completion'])('b.zww covered burst rejects %s', async fault => {
+  const h = await burstReceiptFixture()
+  if (fault === 'swapped') h.takes[0].message.content = h.takes[0].message.content.replace(h.original[0].message.content, 'PLACEHOLDER')
+    .replace(h.original[1].message.content, h.original[0].message.content).replace('PLACEHOLDER', h.original[1].message.content)
+  if (fault === 'foreign receipt') h.rows.find(r => r.kind === 'delivered').receipt.uuid = 'foreign'
+  if (fault === 'missing receipt') h.takes.length = 0
+  if (fault === 'extra take-in') h.takes.push({ ...h.takes[0], uuid: 'extra', timestamp: new Date(1060).toISOString() })
+  if (fault === 'missing completion') h.rows.splice(h.rows.findIndex(r => r.kind === 'delivered'), 1)
+  h.save()
+  expect(() => auditReceipts({ ...h.options, exactOneTakeIn: true }, h.entries(), h.adapters)).toThrow()
+  if (fault === 'extra take-in') expect(h.audit()).toMatchObject({ duplicates: 3 })
+})
+
 // Binary-derived 2.1.332 layout, NOT YET NATIVELY MEASURED on the target versions.
 function postToolBatchTake(take: any) {
   const { message, origin, ...identity } = take
@@ -1021,6 +1146,9 @@ test('b.cny covered progress follows held intent order rather than seq order', a
   h.rows.find(r => r.kind === 'delivered' && r.seq === 1).at = later + 20
   h.takes[0].timestamp = later + 10
   h.takes.reverse()
+  // A released hold appends its Pair after the already-submitted successor.
+  const intent = h.rows.splice(h.rows.findIndex(r => r.kind === 'submitted' && r.seq === 1), 1)[0]
+  h.rows.push(intent)
   h.save()
   expect(receiptProgress(h.options, h.entries(), h.adapters)).toBe(2)
 })

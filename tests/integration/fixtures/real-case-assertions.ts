@@ -3,7 +3,7 @@ import { existsSync, readFileSync, mkdirSync, writeFileSync, rmSync } from 'node
 import { join, resolve } from 'node:path'
 import type { GetResult } from 'agent-director'
 import type { TranscriptEntry } from './transcript-receipts.ts'
-import { auditReceipts, captureReceiptJournal, durableCoveredReceipt, jsonLines, packedReceiptAdapters, personaTranscripts, readTranscripts, readShimLog, receiptJournal, receiptTakes, receiptsRecord, shimSends, shimWords, shimCommand, transcriptFiles, workloadItem, workloadItems } from './transcript-receipts.ts'
+import { auditReceipts, receiptAuditMode, captureReceiptJournal, durableCoveredReceipt, jsonLines, packedReceiptAdapters, personaTranscripts, readTranscripts, readShimLog, receiptJournal, receiptTakes, receiptsRecord, shimSends, shimWords, shimCommand, transcriptFiles, workloadItem, workloadItems } from './transcript-receipts.ts'
 import { assertBusyProof, emitBusyProofFailure, pollBusyProof, type BusyProofSnapshot } from './busy-proof.ts'
 function check(value: unknown, reason: string): asserts value { if (!value) throw new Error(reason) }
 /** Exit status for a case whose complete receipt audit does not pass yet; its
@@ -801,7 +801,7 @@ async function confirmReceipts(expectedCount?: number) {
   // fault or bounded time window; checks that later evidence can only make
   // fail, never pass (such as unknown-proof's no read-pane after the fault),
   // stay unscoped.
-  try { return { ...auditReceipts({ stateDir: state!, key: key!, shimLog: shim!, transcripts, expectedCount }, readTranscripts(transcripts, adapters), adapters), transcripts: transcripts.length } }
+  try { return { ...auditReceipts({ stateDir: state!, key: key!, shimLog: shim!, transcripts, expectedCount, ...receiptAuditMode() }, readTranscripts(transcripts, adapters), adapters), transcripts: transcripts.length } }
   catch (error) { throw new ReceiptsPending('receipts pending: '+(error instanceof Error?error.message:'unknown')) }
 }
 try {
@@ -1070,7 +1070,7 @@ try {
           check(sends.length>0&&sends.every(c=>callArgument(c,'--send-mode')===(timing==='after_turn'?'wait_turn':'steer_turn')), 'busy timing send mode differs from launched choice')
         }
         return assertBusyProof(snapshot,seq,
-        ()=>auditReceipts({stateDir:state!,key:key!,shimLog:shim!,transcripts:transcriptFiles(root!),expectedCount:Number(arg2)},latestAll,adapters),
+        ()=>auditReceipts({stateDir:state!,key:key!,shimLog:shim!,transcripts:transcriptFiles(root!),expectedCount:Number(arg2),...receiptAuditMode()},latestAll,adapters),
         adapters.receiptTextMatches)
       }
       const initial={selected:JSON.parse(readFileSync(arg,'utf8')),journal:j,own}

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ci-requires: test-1
-# Real AD, one fixture worker, one conversation: covered -> typed -> covered.
+# Real AD, fixture workers, one conversation: several Held Pairs -> typed -> covered.
 # Zero model calls. Gate evidence records each frozen-RC run's identity and verdict.
 set -euo pipefail
 TEST_NAME="test-74-fmk-agent-delivery-switch"
@@ -148,12 +148,14 @@ t74_wait held-before held pretyped
 t74_confirm busy_send typed
 t74_wait busy-confirmed unchanged held-before held pretyped
 t74_push posttyped 1740000000.000004 typed
-t74_wait before-typed unchanged held-before held pretyped posttyped
+t74_wait both-held held-many pretyped posttyped
+t74_wait before-typed unchanged both-held held pretyped posttyped
 # Last authoritative old-Launch observation immediately precedes real teardown.
 t74_restart
 t74_wait typed-launched switched before-typed typed
 t74_wait typed-fallback fallback held-before pretyped
 t74_release pretyped receipt
+t74_wait posttyped-fallback fallback both-held posttyped
 t74_release posttyped receipt
 t74_push opentyped 1740000000.000005 typed true
 t74_release opentyped receipt-only
@@ -172,7 +174,8 @@ t74_wait drained history
 DRAIN_MARK="$(ad_shim_mark)"
 wait_until 90 'no stable waiting/reconciliation closure' t74_reconciled
 # Audit the original Held pair and full mixed-route history again at closure.
-t74_adapter check closed fallback held-before pretyped
+t74_adapter check closed fallback both-held pretyped
+t74_adapter check closed fallback both-held posttyped
 stop_server --stop-bots
 assert_no_server_tmux
 assert_no_cscb_include_finished

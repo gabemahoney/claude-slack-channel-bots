@@ -137,6 +137,20 @@ export function assertWaitingItem(s: SwitchSnapshot, name: string, held: boolean
   assertCoveredCall(send, intent)
   need(sendOutcome(s, send).outcome === 'ok', 'held admission outcome')
 }
+export function assertHeldItems(s: SwitchSnapshot, names: string[]): void {
+  need(names.length >= 2 && new Set(names).size === names.length, 'several held items')
+  const intents = names.map(name => {
+    assertWaitingItem(s, name, true)
+    return only(item(s, name).facts.filter(r => r.kind === 'submitted'), 'held intent')
+  })
+  need(new Set(intents.map(r => JSON.stringify([r.caller_uuid, r.delivery_request_id]))).size === names.length, 'distinct held Pairs')
+  let previous = -1, previousSend = -1
+  for (const [index, intent] of intents.entries()) {
+    const position = s.queue.indexOf(intent), send = only(item(s, names[index]!).sends, 'held send')
+    need(position > previous && send.pos > previousSend, 'held Pair order')
+    previous = position; previousSend = send.pos
+  }
+}
 function assertCoveredCall(c: SwitchCall, intent: Fact): void {
   need(arg(c.args, '--send-mode') === 'steer_turn' && flag(c.args, '--confirmed-delivery') &&
     optionCount(c.args, '--text') === 1 && optionCount(c.args, '--send-mode') === 1 &&
@@ -151,7 +165,7 @@ export function assertUnlaunched(a: SwitchSnapshot, b: SwitchSnapshot, names: st
     b.launches.length === a.launches.length && b.row.state === 'working', 'configuration caused Launch or coverage change')
   const mark = Math.max(0, ...a.calls.map(c => c.pos))
   need(!b.calls.some(c => c.pos > mark && ['spawn', 'resume', 'send-keys'].includes(c.verb)), 'input or Launch before restart')
-  names.forEach((name, i) => assertWaitingItem(b, name, heldHead && i === 0))
+  names.forEach(name => assertWaitingItem(b, name, heldHead))
 }
 export function assertSwitched(a: SwitchSnapshot, b: SwitchSnapshot, delivery: 'typed' | 'busy_send'): void {
   sameConversation(a, b)
@@ -174,14 +188,17 @@ export function assertSwitched(a: SwitchSnapshot, b: SwitchSnapshot, delivery: '
 export function assertSafeFallback(before: SwitchSnapshot, after: SwitchSnapshot, name: string): void {
   assertWaitingItem(before, name, true)
   const old = only(item(before, name).facts.filter(r => r.kind === 'submitted'), 'original held intent')
-  const x = item(after, name), r = resultFor(after, old)
+  retiredBeforeTyped(after, old, item(after, name))
+}
+function retiredBeforeTyped(s: SwitchSnapshot, old: Fact, x: ReturnType<typeof item>): void {
+  const r = resultFor(s, old)
   need(r.class === 'not_started' && r.final === true && r.reason === 'delivery_switched' &&
     r.resend_safe === true && r.retry_with === 'new_id', 'safe final retirement')
   const refusal = only(x.facts.filter(f => f.kind === 'refused' && f.attempt === old.attempt), 'durable refusal')
   const typed = x.sends.filter(c => arg(c.args, '--send-mode') !== 'steer_turn')
-  need(typed.length > 0 && refusal.at <= typed[0]!.at &&
+  need(Number.isFinite(refusal.at) && typed.length > 0 && refusal.at <= typed[0]!.at &&
     x.facts.indexOf(refusal) < x.facts.findIndex(f => f.kind === 'sent'), 'refusal before typed fallback')
-  typedTransaction(after, x)
+  typedTransaction(s, x)
 }
 /** One actual text/Enter transaction; at most one proven, durably refused text
  * may precede it. An uncertain send or a retype is never erased by a receipt. */
@@ -251,10 +268,11 @@ export async function assertReceived(s: SwitchSnapshot, name: string, stop = tru
   } else {
     const prior = x.facts.filter(f => f.kind === 'submitted')
     const covered = x.sends.filter(c => arg(c.args, '--send-mode') === 'steer_turn')
-    need(prior.length === (name === 'pretyped' ? 1 : 0) && covered.length === prior.length, 'no extra original sends')
+    need(prior.length === (['pretyped', 'posttyped'].includes(name) ? 1 : 0) && covered.length === prior.length, 'no extra original sends')
     if (prior.length) {
       assertCoveredCall(covered[0]!, prior[0]!)
       need(sendOutcome(s, covered[0]!).outcome === 'ok', 'original admission outcome')
+      retiredBeforeTyped(s, prior[0]!, x)
     }
     need(delivered.receipt?.path === s.row.jsonl_path && delivered.receipt?.uuid === native.uuid, 'typed durable receipt')
     typedTransaction(s, x, Number(take.at) * 1000)
@@ -473,6 +491,7 @@ async function run(): Promise<void> {
     if (mode === 'state') need(s.row.state === rest[0] && s.row.busy_send === rest[1], 'state and coverage')
     else if (mode === 'accepted') item(s, rest[0]!)
     else if (mode === 'taken') need(item(s, rest[0]!).hooks.filter(h => h.command === 'submitted').length === 1, 'taken')
+    else if (mode === 'held-many') assertHeldItems(s, rest)
     else if (mode === 'held' || mode === 'queued') assertWaitingItem(s, rest[0]!, mode === 'held')
     else if (mode === 'received') await assertReceived(s, rest[0]!, rest[1] !== 'open')
     else if (mode === 'unchanged') assertUnlaunched(load(rest[0]!), s, rest.slice(2), rest[1] === 'held')

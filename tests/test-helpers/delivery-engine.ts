@@ -15,6 +15,7 @@ import { cannedGetResult, makeStubClient, type CannedGetResult } from './agent-d
 import { appendTranscript, codexPromptEntry, endedTurn, promptEntry, replyEntry, writeTranscript } from './working-row-panes.ts'
 
 export async function makeEngineHarness(options: { busySendTiming?: DeliveryEngineDeps['busySendTiming']; onInfo?(key: string, message: string): void; keys?: string[]; constants?: DeliveryEngineDeps['constants']; stateDir?: string; queue?: DeliveryQueue; queueFs?: DeliveryQueueOptions['fs']; configuredAgent?: 'claude' | 'codex'; clientFor?: DeliveryEngineDeps['clientFor']; isUp?: DeliveryEngineDeps['isUp']; isHeld?: DeliveryEngineDeps['isHeld']; onRow?: DeliveryEngineDeps['onRow']; inspectUpgrade?: DeliveryEngineDeps['inspectUpgrade']; refreshTranscript?: DeliveryEngineDeps['refreshTranscript']; onEvent?: DeliveryEngineDeps['onEvent']; onCoveredBlocked?: DeliveryEngineDeps['onCoveredBlocked']
+  onCoveredOrderBreak?: DeliveryEngineDeps['onCoveredOrderBreak']
   onSubmissionUnconfirmed?: DeliveryEngineDeps['onSubmissionUnconfirmed']
   canMaintain?: DeliveryQueueOptions['canMaintain']
   queueOnEvent?: DeliveryQueueOptions['onEvent']
@@ -106,7 +107,7 @@ export async function makeEngineHarness(options: { busySendTiming?: DeliveryEngi
       prepare: (key, item) => preparation.owns(key, item.accepted.seq) ? preparation.prepare(key, item) : Promise.resolve(),
       isRestartPendingOrActive: key => personas.get(key)?.state.restartPending ?? false, scheduleRestart: options.scheduleRestart ?? ((key, cwd) => restarts.push({ key, cwd })),
       reconnect: options.reconnect ?? (async (key, _client, beforeCall) => { beforeCall(); calls.push({ key, verb: 'reconnect', at: clock.now(), params: {} }) }),
-      onInfo: options.onInfo, onCoveredBlocked: options.onCoveredBlocked, onSubmissionUnconfirmed: options.onSubmissionUnconfirmed, onRow: options.onRow, inspectUpgrade: options.inspectUpgrade, refreshTranscript: options.refreshTranscript, onEvent: event => { events.push(event); options.onEvent?.(event) }, onError: (_key, error) => errors.push(error),
+      onInfo: options.onInfo, onCoveredBlocked: options.onCoveredBlocked, onCoveredOrderBreak: options.onCoveredOrderBreak, onSubmissionUnconfirmed: options.onSubmissionUnconfirmed, onRow: options.onRow, inspectUpgrade: options.inspectUpgrade, refreshTranscript: options.refreshTranscript, onEvent: event => { events.push(event); options.onEvent?.(event) }, onError: (_key, error) => errors.push(error),
       onReadError: options.onReadError,
       onKeyError: options.onKeyError ?? (async (_key, error) => { errors.push(error) }),
     })

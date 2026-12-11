@@ -8,6 +8,7 @@ import { createDeliveryCallBudget, DELIVERY_MAX_AD_CALLS_PER_S, DeliveryBudgetWa
 import { makeEngineHarness, type EngineHarness } from './test-helpers/delivery-engine.ts'
 import { durableIo } from './test-helpers/durable-io.ts'
 import type { FakeClock } from './test-helpers/fake-clock.ts'
+import { makeCoveredAdSim } from './test-helpers/covered-ad-sim.ts'
 
 const harnesses: EngineHarness[] = []
 afterEach(async () => { for (const h of harnesses.splice(0).reverse()) await h.cleanup() })
@@ -104,5 +105,50 @@ test('typed text keeps its lease through a budget wait until its Enter', async (
     expect(pause.every(s => s.phase === 'enter' && s.owner === 'delivery' && !s.reconnect)).toBe(true)
   }
   for (const step of steps) expect(step).toMatchObject({ enter: 'Enter', reads: 1 })
+  expect(h.errors).toEqual([])
+})
+
+test.each(['next_step', 'after_turn'] as const)('covered %s large burst obeys every-call budget and resumes from the Frontier', async timing => {
+  let h!: EngineHarness
+  const ad = makeCoveredAdSim({ row: () => h.p().row, now: () => h.clock.now() })
+  h = await harness({ clientFor: async () => ad.client, busySendTiming: () => timing })
+  h.p().row.busy_send = 'covered'; h.p().row.state = 'working'
+  const texts = Array.from({ length: 64 }, (_, n) => `budget ${n}`)
+  for (const text of texts) await h.accept(text)
+  await h.tick()
+  const frontier = ad.admissions.length
+  expect(frontier).toBeGreaterThanOrEqual(3)
+  expect(frontier).toBeLessThan(texts.length)
+  expect(ad.calls.length).toBeGreaterThan(0)
+  expect(h.lifecycle.owner('alpha')).toBe('free')
+  expect(h.records().filter(r => r.kind === 'delivered')).toEqual([])
+  await h.advance(WINDOW_MS - 1)
+  expect(ad.admissions).toHaveLength(frontier)
+  await h.until(() => ad.admissions.length === texts.length)
+  expect(ad.admissions.map(m => m.body)).toEqual(texts)
+  expect(ad.log.sendKeysCalls).toHaveLength(texts.length)
+  // A budget wait at a final fresh read may retire a proven-unsent intent.
+  // Only those durable refusals may add another Pair for that part.
+  const records = h.records()
+  const live = records.filter(r => r.kind === 'submitted' && !records.some(refused => refused.kind === 'refused' && refused.seq === r.seq && refused.attempt === r.attempt))
+  expect(live.map(r => r.seq)).toEqual(texts.map((_, n) => n + 1))
+  for (const intent of records.filter(r => r.kind === 'submitted')) {
+    const dispatched = ad.log.sendKeysCalls.some(p => p.caller_uuid === intent.caller_uuid && p.delivery_request_id === intent.delivery_request_id)
+    expect(dispatched).toBe(live.includes(intent))
+  }
+  expect(ad.log.getCalls).toHaveLength(ad.calls.filter(c => c.verb === 'get').length)
+  expect(ad.log.getDeliveryCalls).toHaveLength(ad.calls.filter(c => c.verb === 'get-delivery').length)
+  expect(ad.log.getCalls.length).toBeGreaterThanOrEqual(texts.length * 2)
+  if (timing === 'next_step') ad.boundary(); else ad.turnEnd()
+  await h.until(() => h.queue.openCount('alpha') === 0)
+  const windows = ad.calls.map(call => ad.calls.filter(c => c.at > call.at - WINDOW_MS && c.at <= call.at).length)
+  expect(Math.max(...windows)).toBeLessThanOrEqual(LIMIT)
+  expect(Math.max(...windows)).toBeGreaterThanOrEqual(LIMIT - 2)
+  expect(h.records().filter(r => r.kind === 'delivered').map(r => r.seq)).toEqual(texts.map((_, n) => n + 1))
+  expect(h.events.filter(e => e.type === 'item-delivered').map(e => e.seq)).toEqual(texts.map((_, n) => n + 1))
+  expect(ad.log.sendKeysCalls).toHaveLength(texts.length)
+  const calls = [...ad.calls]
+  h.engine.wake('alpha'); await h.advance(WINDOW_MS)
+  expect(ad.calls).toEqual(calls)
   expect(h.errors).toEqual([])
 })

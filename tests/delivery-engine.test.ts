@@ -17,6 +17,7 @@ import { KILL_RETRY_TRIES } from '../src/kill-retry.ts'
 import { UNAVAILABLE_RETRY_MODE_PENDING_ONLY, UNAVAILABLE_RETRY_RUN_NOW_ARMED, UNAVAILABLE_RETRY_RUN_NOW_CLOSED, UNAVAILABLE_RETRY_RUN_NOW_RAN, UNAVAILABLE_RETRY_RUN_NOW_RUNNING, UNAVAILABLE_RETRY_STOP_ROW_LIVE, type UnavailableRetryController, type UnavailableRetryRunNowResult } from '../src/unavailable-retry.ts'
 import { cannedFindMissing, cannedStatusResult, cannedPermissionRequest, errCallTimeout, errConfigMalformed, errDialogMaybeOpen, errInstanceIdCollision, errInternal, errInvalidFlags, errPaneChanged, errRelayFallenBack, errSendKeysWhileRelayed, errSpawnNotFound, errSpawnNotInteractive, errSubmissionUnconfirmed, errSystemInstallDisappeared, errTmuxNotAvailable, errTmuxSendKeys, errTmuxSessionConflict, errTmuxUnresponsive, errUnusableName } from './test-helpers/agent-director-stub.ts'
 import { makeEngineHarness, type EngineHarness } from './test-helpers/delivery-engine.ts'
+import { makeCoveredAdSim } from './test-helpers/covered-ad-sim.ts'
 import { partialReceiptText, partialReceiptSuffix } from './test-helpers/partial-receipt.ts'
 import { noticedRecord, sentRecord, refusedRecord, deliveredRecord, fixedRecord, heldSlackInput, HOLD_FIELDS, memoryHold, injectedInput, makeQueue, postHold, reactionInput, readQueue, seedQueue, slackInput, unknownRootPostHold } from './test-helpers/delivery-queue.ts'
 import type { AcceptedRecord, HoldField, HoldOutcome, QueueRecord, ReactionAcceptedInput } from '../src/delivery-queue.ts'
@@ -139,7 +140,7 @@ describe('b.6cg operator abandonment', () => {
     expect(h.queue.item('alpha', held.seq!)).toEqual(hold)
     expect(h.queue.item('alpha', held.seq!)!.hold?.state).toBe('unresolved')
     expect(h.calls).toEqual(calls)
-    expect(await h.engine.abandonHead('alpha', held.seq!)).toBe('not-head')
+    expect(await h.engine.abandonHead('alpha', held.seq!)).toBe(kind === 'post' ? 'abandoned' : 'not-head')
   })
 
   test('last-item abandonment retires on clock timers alone and releases deferred reconnect', async () => {
@@ -560,6 +561,42 @@ test('incremental policy inputs preserve ordered sends, refusal positions, unkno
   expect(h.errors).toEqual([])
   expect(h.calls).toEqual([])
   assertNoLeak([h.events, h.calls, h.errors, h.records(), h.records('beta')])
+})
+
+test('incremental policy projection includes each covered Pair, its refusal and completed part across rebuild', async () => {
+  const h = await harness()
+  h.p().up = false
+  const older = await hold(h)
+  const item = await h.accept('multipart', 'alpha', ['first', 'second'])
+  await h.accept('tail')
+  const submit = (part: number, attempt: number) => h.queue.append('alpha', { v: 1, kind: 'submitted', seq: item.accepted.seq,
+    part, attempt, at: h.clock.now(), caller_uuid: h.queue.callerUuid!(), delivery_request_id: `projection/${part}`,
+    instance_id: h.p().row.instance_id, session_id: h.p().row.session_id })
+  await submit(1, 1); await submit(2, 2); await h.tick()
+  const before = h.engine.snapshot('alpha')!
+  expect(before.p.sent).toHaveLength(2)
+  expect(before.p.sent).toMatchObject([{ item: 2, part: 1, attempt: 1 }, { item: 2, part: 2, attempt: 2 }])
+  expect(before.p.refused).toEqual([])
+  await h.queue.resolveHolds('alpha', [{ seq: older.accepted.seq, outcome: 'released', at: h.clock.now() }])
+  await h.tick()
+  expect(selectDeliveryTarget(h.engine.snapshot('alpha')!)).toEqual([2, 1])
+  await h.queue.append('alpha', { v: 1, kind: 'refused', seq: 2, attempt: 1, at: h.clock.now() })
+  await h.tick()
+  expect(h.engine.snapshot('alpha')!.p.sent).toMatchObject([{ item: 2, part: 2, attempt: 2 }])
+  expect(h.engine.snapshot('alpha')!.p.sent).toHaveLength(1)
+  expect(selectDeliveryTarget(h.engine.snapshot('alpha')!)).toEqual([2, 1])
+  await h.queue.append('alpha', { v: 1, kind: 'delivered', seq: 2, part: 2, at: h.clock.now(), receipt: { path: 'agent-director:get-delivery', uuid: 'projection/2' } })
+  await h.tick()
+  const final = h.engine.snapshot('alpha')!
+  expect(final.p.delivered).toEqual([[2, 2]])
+  expect(final.p.sent).toEqual([])
+  expect(selectDeliveryTarget(final)).toEqual([1, 1])
+  expect(before.p.refused).toEqual([])
+  await h.restartServer(); await h.tick()
+  expect(h.engine.snapshot('alpha')!.p).toEqual(final.p)
+  expect(h.calls).toEqual([])
+  expect(h.records().filter(r => r.kind === 'sent')).toEqual([])
+  expect(h.errors).toEqual([])
 })
 
 describe('Memory Hold delivery', () => {
@@ -3060,7 +3097,7 @@ describe('b.r6d covered factory custody', () => {
     await h.advance(1); expect(reconnects).toBe(1)
     await h.advance(NOT_NOW_RETRY_MS[0] * 3); expect(reconnects).toBe(1)
     expect(h.queue.openCount('alpha')).toBe(2)
-    expect(h.records().filter(r => r.kind === 'submitted')).toHaveLength(1)
+    expect(h.records().filter(r => r.kind === 'submitted')).toHaveLength(2)
   })
 
   test('b.6hj disconnected covered FIFO does not send until reconnect restores MCP', async () => {
@@ -3416,12 +3453,12 @@ describe('b.r6d regression: production engine path selection', () => {
         row.busy_send = 'not_covered'
         throw errCantSend({ reason: 'agent_not_covered', resend_safe: true, retry_with: 'new_send' })
       }
+      if (mode === 'coverage-change') row.busy_send = 'not_covered'
       return cannedBusyResult({ class: 'delivered_confirmed', final: true, reason: 'confirmed', wait: null })
     }
     const item = await h.accept('firstsecond', 'alpha', ['first', 'second'])
     await h.tick()
     expect(h.queue.item('alpha', item.accepted.seq)!.records.some(r => r.kind === 'delivered' && r.part === 1)).toBe(true)
-    if (mode === 'coverage-change') row.busy_send = 'not_covered'
     await h.until(() => h.queue.item('alpha', item.accepted.seq)!.delivered)
     expect(coveredTexts).toEqual(mode === 'safe-refusal' ? ['first', 'second'] : ['first'])
     expect(h.textCalls().map(call => call.params.text)).toEqual(['second'])
@@ -3432,7 +3469,7 @@ describe('b.r6d regression: production engine path selection', () => {
   test('b.r6d C2 unresolved covered custody still prevents raw replay and FIFO overtaking', async () => {
     const h = await harness(), client = h.client(), covered: string[] = []
     h.p().row.busy_send = 'covered'
-    client.sendKeys = async params => { covered.push(params.text!); return cannedBusyResult() }
+    client.sendKeys = async params => { covered.push(params.text!); throw errCallTimeout('send-keys') }
     client.getDelivery = async () => cannedDeliveryLookup(null, 'unknown')
     await h.accept('first'); await h.accept('second')
     await h.tick(); h.p().row.busy_send = 'not_covered'
@@ -3721,7 +3758,7 @@ describe('b.b7m unknown covered delivery recovery', () => {
     expect(h.calls.getDeliveryCalls).toHaveLength(2)
     expect(h.records().filter(r => r.kind === 'refused')).toEqual([])
   })
-  test('U7 a new head resets the same-pair repeat budget', async () => {
+  test('U7 a genuinely new Pair starts its own same-pair repeat allowance', async () => {
     const h = await uncertain()
     h.script.sendKeysError = errCallTimeout('send-keys')
     for (const delay of NOT_NOW_RETRY_MS) { await expect(h.step()).rejects.toThrow(); await h.advance(delay) }
@@ -3738,6 +3775,32 @@ describe('b.b7m unknown covered delivery recovery', () => {
     await h.advance(); expect(await stepNext()).toBe('delivered')
     expect(h.calls.sendKeysCalls.slice(-2).map(p => p.delivery_request_id)).toEqual(Array(2).fill(h.calls.sendKeysCalls.at(-1)!.delivery_request_id))
     expect(h.queue.openCount('alpha')).toBe(0)
+  })
+  test('U7 observing another gated target does not reset an unresolved Pair repeat deadline or spent allowance', async () => {
+    const h = await uncertain()
+    h.script.sendKeysError = errCallTimeout('send-keys')
+    const next = await h.queue.accept('alpha', injectedInput({ text: 'other target' }))
+    if (next.status !== 'accepted') throw new Error('accept failed')
+    await h.queue.append('alpha', { v: 1, kind: 'fixed', seq: next.seq, parts: ['other target'] })
+    const observeNext = () => h.step({ item: h.queue.item('alpha', next.seq)!, ready: () => false })
+    await expect(h.step()).rejects.toThrow()
+    const calls = h.calls.sendKeysCalls.length
+    await observeNext()
+    await h.advance(NOT_NOW_RETRY_MS[0] - 1)
+    expect(await h.step()).toBe('waiting')
+    expect(h.calls.sendKeysCalls).toHaveLength(calls)
+    await h.advance(1)
+    for (const delay of NOT_NOW_RETRY_MS.slice(1)) {
+      await expect(h.step()).rejects.toThrow()
+      await observeNext(); await h.advance(delay)
+    }
+    expect(await h.step()).toBe('waiting')
+    expect(h.calls.sendKeysCalls).toHaveLength(1 + h.module.COVERED_UNKNOWN_REPEAT_LIMIT)
+    await observeNext(); await h.advance(h.module.COVERED_DELIVERY_RETRY_MS)
+    expect(await h.step()).toBe('waiting')
+    expect(h.calls.sendKeysCalls).toHaveLength(1 + h.module.COVERED_UNKNOWN_REPEAT_LIMIT)
+    expect(h.notices).toHaveLength(1)
+    expect(h.calls.sendKeysCalls.every(p => p.delivery_request_id === h.intent().delivery_request_id)).toBe(true)
   })
 })
 
@@ -3954,7 +4017,8 @@ describe('b.cy9 R1 covered legacy reporting through the production engine', () =
         for (let run = 0; run < 2; run++) {
           await h.tick(); await h.advance(3000)
           expect(notices).toEqual(Array.from({ length: run + 1 }, () => buildCoveredDeliveryBlockedNotice({ key: 'alpha' }, item.accepted.ts)))
-          expect(notices.at(-1)).toContain(`claude-slack-channel-bots abandon-message alpha ${item.accepted.ts}`)
+          expect(notices.at(-1)).toContain(item.accepted.ts)
+          expect(notices.at(-1)).not.toContain('abandon-message')
           expect(calls.sendKeysCalls).toEqual([])
           expect(custodyRecords()).toEqual(history)
           expect(h.records().filter(r => ['submitted', 'delivered', 'refused'].includes(r.kind))).toEqual([])
@@ -4080,9 +4144,10 @@ describe('b.r6d regression: covered production engine outcomes', () => {
 
   test('b.9ty: same-run fixation preserves covered FIFO and one durable submission per item', async () => {
     const name = Promise.withResolvers<string>()
-    const { h, calls, script, terminal, item } = await preparingCovered(() => name.promise)
-    script.sendKeysResult = cannedBusyResult()
-    script.getDeliveryResult = cannedDeliveryLookup(cannedBusyResult())
+    const { h, calls, client, item } = await preparingCovered(() => name.promise)
+    const ad = makeCoveredAdSim({ row: () => ({ ...h.p().row, busy_send: 'covered' }), now: h.clock.now })
+    client.sendKeys = params => { calls.sendKeysCalls.push(params); return ad.client.sendKeys(params) }
+    client.getDelivery = params => { calls.getDeliveryCalls.push(params); return ad.client.getDelivery(params) }
     const successor = await h.accept('FIFO successor')
     const preparing = h.preparation.prepare('alpha', item)
     const ticking = h.tick()
@@ -4091,13 +4156,12 @@ describe('b.r6d regression: covered production engine outcomes', () => {
     await preparing; await ticking
     await h.clock.advance(DELIVERY_ROW_POLL_MS)
     const fixedHead = h.queue.item('alpha', item.accepted.seq)!.fixed!.parts[0]
-    expect(calls.sendKeysCalls.map(p => p.text)).toEqual([fixedHead])
-    expect(h.records().filter(r => r.kind === 'submitted').map(r => r.seq)).toEqual([item.accepted.seq])
+    expect(calls.sendKeysCalls.map(p => p.text)).toEqual([fixedHead, 'FIFO successor'])
+    expect(h.records().filter(r => r.kind === 'submitted').map(r => r.seq)).toEqual([item.accepted.seq, successor.accepted.seq])
     await h.clock.advance(DELIVERY_ROW_POLL_MS * 2)
-    expect(calls.sendKeysCalls.map(p => p.text)).toEqual([fixedHead])
+    expect(calls.sendKeysCalls.map(p => p.text)).toEqual([fixedHead, 'FIFO successor'])
     expect(h.queue.item('alpha', successor.accepted.seq)!.delivered).toBe(false)
-    script.getDeliveryResult = cannedDeliveryLookup(terminal)
-    script.sendKeysResult = terminal
+    expect(ad.boundary().map(m => m.body)).toEqual([fixedHead, 'FIFO successor'])
     await h.clock.advance(DELIVERY_ROW_POLL_MS * 3)
     expect(calls.sendKeysCalls.map(p => p.text)).toEqual([fixedHead, 'FIFO successor'])
     expect(h.records().filter(r => r.kind === 'submitted').map(r => r.seq)).toEqual([item.accepted.seq, successor.accepted.seq])
@@ -4188,8 +4252,8 @@ describe('b.r6d regression: covered production engine outcomes', () => {
     client.get = async () => ({ ...h.p().row, busy_send: 'covered' })
     await h.accept('two parts', 'alpha', ['first', 'second']); await h.tick()
     expect(calls.sendKeysCalls[0]).toMatchObject({ text: 'first', send_mode: 'steer_turn' })
-    expect(h.events.filter(e => e.type === 'delivered')).toHaveLength(1)
-    expect(h.events.filter(e => e.type === 'item-delivered')).toEqual([])
+    expect(h.events.filter(e => e.type === 'delivered')).toHaveLength(2)
+    expect(h.events.filter(e => e.type === 'item-delivered')).toHaveLength(1)
     await h.advance(DELIVERY_ROW_POLL_MS)
     expect(calls.sendKeysCalls.map(p => p.text)).toEqual(['first', 'second'])
     expect(h.records().filter(r => r.kind === 'delivered')).toHaveLength(2)

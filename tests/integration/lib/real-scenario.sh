@@ -469,7 +469,8 @@ _real_connected() {
     tail -n "+$((${3:-0}+1))" "${SLACK_STATE_DIR}/server.log" \
         | grep -F 'Session connected: persona ' | grep -qF "(key=$1)"
 }
-# real_wait_delivery <key> [count] [mode] [-- <case assertion...>]
+# real_wait_delivery <key> [count] [no-retype|exact-one-take-in] [-- <case assertion...>]
+# CSCB_RECEIPT_AUDIT_MODE supplies the scenario default, also read by case/admission helpers.
 real_wait_delivery() {
     _scenario_check_timeout "${REAL_DELIVERY_WAIT_S}" real_wait_delivery
     _scenario_check_timeout "${REAL_DELIVERY_MAX_WAIT_S}" real_wait_delivery
@@ -488,7 +489,7 @@ real_wait_delivery() {
     last_progress="${started}"
     while :; do
         # Progress never substitutes for the complete receipt/FIFO audit.
-        if bun "${REAL_RECEIPTS}" ready "${SLACK_STATE_DIR}" "$1" "${SCENARIO_AD_SHIM_LOG}" "${HOME}/.claude/projects" "${2:-}" "${3:-}"; then
+        if bun "${REAL_RECEIPTS}" ready "${SLACK_STATE_DIR}" "$1" "${SCENARIO_AD_SHIM_LOG}" "${HOME}/.claude/projects" "${2:-}" "${3:-${CSCB_RECEIPT_AUDIT_MODE:-}}"; then
             (( ${#assertion[@]} )) || return 0
             status=0
             "${assertion[@]}" || status=$?
@@ -497,7 +498,7 @@ real_wait_delivery() {
         fi
         now="$(_scenario_now_ms)"
         if (( now - started >= REAL_DELIVERY_MAX_WAIT_S * 1000 )); then reason=overall; break; fi
-        progress="$(bun "${REAL_RECEIPTS}" progress "${SLACK_STATE_DIR}" "$1" "${SCENARIO_AD_SHIM_LOG}" "${HOME}/.claude/projects" "${2:-}" "${3:-}")" || progress=''
+        progress="$(bun "${REAL_RECEIPTS}" progress "${SLACK_STATE_DIR}" "$1" "${SCENARIO_AD_SHIM_LOG}" "${HOME}/.claude/projects" "${2:-}" "${3:-${CSCB_RECEIPT_AUDIT_MODE:-}}")" || progress=''
         if [[ "${progress}" =~ ^[0-9]+$ ]] && (( progress > most )); then
             most="${progress}"
             last_progress="${now}"
@@ -512,7 +513,7 @@ real_wait_delivery() {
 _real_delivery_diagnostic() {
     local status="${SCENARIO_ROOT}/real-delivery-status.json"
     real_ad status --instance-id "$(real_instance "$1")" > "${status}" 2>/dev/null || printf '{}\n' > "${status}"
-    bun "${REAL_RECEIPTS}" diagnostic "${SLACK_STATE_DIR}" "$1" "${SCENARIO_AD_SHIM_LOG}" "${HOME}/.claude/projects" "${2:-}" "${3:-}" "${status}" \
+    bun "${REAL_RECEIPTS}" diagnostic "${SLACK_STATE_DIR}" "$1" "${SCENARIO_AD_SHIM_LOG}" "${HOME}/.claude/projects" "${2:-}" "${3:-${CSCB_RECEIPT_AUDIT_MODE:-}}" "${status}" \
         || echo 'recorded: delivery receipt diagnostic unavailable'
     bun "${SCENARIO_FIXTURES}/real-observations.ts" "${status}" \
         || echo 'recorded: delivery AD diagnostic unavailable'

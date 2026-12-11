@@ -78,6 +78,7 @@ export interface DeliveryEngineDeps {
   onError?(key: string, error: unknown): void
   onInfo?(key: string, message: string): void
   onCoveredBlocked?(key: string, reason: string, legacyTs?: string): void
+  onCoveredOrderBreak?(key: string, ts: string): void
   onEvent?(event: DeliveryEngineEvent): void
   onSubmissionUnconfirmed?(key: string, facts: SubmissionUnconfirmedFacts, row: GetResult): void
   onKeyError?(key: string, error: unknown, row: GetResult): Promise<void>
@@ -177,6 +178,10 @@ function createQueueSummary(queue: DeliveryQueue, key: string) {
           const part = 'part' in r ? r.part : Array.from({ length: parts[seq]! }, (_, n) => n + 1).find(part => !item.records.some(record => record.kind === 'delivered' && record.part === part)) ?? 1
           sends.push({ item: seq, part, offset: 0, how: 'send_kind' in r ? r.send_kind : 'unknown', attempt: r.attempt })
           if (noKeys.has(r.attempt)) refused.push(sends.length)
+        } else if (r.kind === 'submitted' && !noKeys.has(r.attempt) && !item.records.some(done => done.kind === 'delivered' && done.part === r.part)) {
+          // Custody pins Typed's in-flight target, but never authorizes its
+          // transcript/recovery-Enter machinery as an ordinary sent record.
+          sends.push({ item: seq, part: r.part, offset: 0, attempt: r.attempt, covered: true })
         } else if (r.kind === 'delivered') delivered.push([r.seq, r.part])
         else if (r.kind === 'noticed') noticed = true
       }
@@ -248,6 +253,7 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
     log: (key, reason) => deps.onError?.(key, new Error(reason)),
     info: deps.onInfo,
     notify: deps.onCoveredBlocked,
+    orderBreak: deps.onCoveredOrderBreak,
   })
   let stopped = false
   // A tick is awaited work, even when its caller entered through reconnect
@@ -401,6 +407,7 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
       if (s.partialLaunch !== undefined && s.partialLaunch !== partialLaunch) resetPartialLaunch(key, s)
       s.partialLaunch = partialLaunch
       s.row = row
+      covered.observeRow(key, row)
       if (row.instance_id === deps.instanceId(key)) {
         // Save queued release evidence before the control hold can be unlinked.
         refreshQueue(s)
@@ -722,8 +729,18 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
           release(s); states.delete(key); life.engineRunning(key, false); return
         }
         if (!s.pending && (!deps.isUp(key) || deps.isLatched(key) || deps.isHeld(key))) { release(s); wait(key, s, 'held'); break }
-        if (!s.pending && deps.queue.isWritable?.(key) === false) { release(s); wait(key, s, 'queue-unwritable'); nextDelay = RETYPE_BACKOFF_MS[0]; break }
-        // Covered dispatch takes the open FIFO head after the
+        if (!s.pending && deps.queue.isWritable?.(key) === false) {
+          // Covered Finals are re-fetched, never cached across runs. Repair
+          // a failed append's rollback first so the writability guard cannot
+          // prevent that fresh lookup and durable retry forever.
+          if (s.row && (isCoveredRow(s.row) || head && hasUnresolvedCoveredCustody(head)) && deps.queue.retryPendingWrites) {
+            await deps.queue.retryPendingWrites(key, ownership.current)
+            ownership.check()
+            if (deps.queue.isWritable?.(key) !== false) continue
+          }
+          release(s); wait(key, s, 'queue-unwritable'); nextDelay = RETYPE_BACKOFF_MS[0]; break
+        }
+        // Covered dispatch starts after the
         // held and writability gates, before any legacy observation. Typed
         // text keeps its Enter step; pressEnter refuses a covered row itself.
         const coveredHead = head
@@ -732,28 +749,30 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
           if (!await readRow(key, s) || !s.row) { release(s); return }
           ownership.check()
           if (isCoveredRow(s.row) || hasUnresolvedCoveredCustody(coveredHead)) {
-            if (!coveredHead.fixed) {
-              if (await prepareHead(coveredHead)) continue
-              return
-            }
-            const part = coveredHead.fixed.parts.findIndex((_, i) => !coveredHead.records.some(r => r.kind === 'delivered' && r.part === i + 1)) + 1
+            const part = (coveredHead.fixed?.parts.findIndex((_, i) => !coveredHead.records.some(r => r.kind === 'delivered' && r.part === i + 1)) ?? 0) + 1
             if (s.e.target[0] !== coveredHead.accepted.seq || s.e.target[1] !== part) emit({ type: 'input-target-changed', key, seq: coveredHead.accepted.seq, part })
             s.e.target = [coveredHead.accepted.seq, part]
             if (life.owner(key) === 'free') s.lease = life.acquire(key, 'delivery')
-            let coveredAction: Awaited<ReturnType<typeof covered.step>>
+            if (!s.lease || life.owner(key) !== 'delivery') { wait(key, s, 'held'); return }
+            let coveredAction: Awaited<ReturnType<typeof covered.run>>
             try {
-              coveredAction = await covered.step({ key, item: coveredHead, row: s.row, part, busySendTiming: deps.busySendTiming ? () => deps.busySendTiming!(key) : undefined,
+              coveredAction = await covered.run({ key, row: s.row, busySendTiming: deps.busySendTiming ? () => deps.busySendTiming!(key) : undefined,
                 current: ownership.current,
                 client: () => deps.clientFor(key),
+                cover: calls => s.budget.cover(calls),
                 requestReconnect: (identity, session) => {
                   if (ownership.current() && states.get(key) === s && life.active(key)) life.requestCoveredReconnect(key, identity, session)
                 },
                 readRow: async () => await readRow(key, s, true) ? s.row : undefined,
                 ready: () => ownership.current() && life.active(key) && life.owner(key) === 'delivery' && deps.isUp(key) && !deps.isLatched(key) && !deps.isHeld(key) && !life.inputHeld(key) && deps.isConnected(key) && s.row?.labels?.tag_prompt === '1' && s.row.relay_mode === 'on' && !['ended', 'missing', 'pending'].includes(s.row.state),
-                call: (verb, run) => ad(key, s, verb, run),
-                delivered: () => {
-                  emit({ type: 'delivered', key, seq: coveredHead.accepted.seq, part })
-                  const item = deps.queue.item(key, coveredHead.accepted.seq)
+                call: (verb, run) => {
+                  if (!s.lease || life.owner(key) !== 'delivery') throw new OwnRowSettleCancelled()
+                  return ad(key, s, verb, run)
+                },
+                prepare: item => deps.prepare(key, item),
+                delivered: (completed, part) => {
+                  emit({ type: 'delivered', key, seq: completed.accepted.seq, part })
+                  const item = deps.queue.item(key, completed.accepted.seq)
                   if (item?.delivered) emit({ type: 'item-delivered', key, seq: item.accepted.seq, at: clock.now(), waitMs: Math.max(0, clock.now() - item.accepted.received_at) })
                 },
               })
@@ -764,6 +783,9 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
               ownership.check()
               wait(key, s, coveredAction === 'blocked' ? 'held' : coveredAction === 'waiting' ? 'covered-held' : 'receipt'); return
             }
+            // Reconciliation may have completed several parts or retired
+            // switch intents. Rebuild Typed's target before it can type.
+            continue
           }
         }
         const observedItem = head
@@ -990,6 +1012,7 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
         try {
           const at = clock.now(), outcome = await deps.queue.abandon(key, seq, at)
           if (outcome !== 'abandoned') return outcome
+          covered.abandon(key, seq)
           // A released earlier Memory Hold can precede another item already
           // in flight. Abandoning it must not reset that other item's attempt.
           if (s && !s.stopped && (s.e.target[0] || s.lastSeq) === seq) {

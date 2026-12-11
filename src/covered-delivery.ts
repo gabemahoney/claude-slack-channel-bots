@@ -16,6 +16,7 @@ import { renderPersonaRef } from './persona-identity.ts'
 import { isLegacyInputCustodyReason, unresolvedInputBlocks } from './ad-input-custody.ts'
 import { OwnRowSettleCancelled } from './own-row-settle.ts'
 import { CONFLICT_NOTICE_HUMAN_ONLY_LINE } from './conflict-latch.ts'
+import { coveredPairs, coveredPairId, coveredCanComplete, coveredFrontier, coveredSubmittedFor, coveredItemBlocked, pairHasCustody, pairNeedsCompletion } from './covered-delivery-view.ts'
 
 /** Conditional pause additionally requires the matching client and binary. */
 export const COVERED_RECONNECT_ONLY_IF_WAITING = true
@@ -52,18 +53,27 @@ export function buildCoveredRecoveryUnconfirmedNotice(persona: { key: string; na
 }
 export function buildCoveredDeliveryBlockedNotice(persona: { key: string; name?: string }, legacyTs?: string): string {
   const ref = persona.name === undefined ? `persona=${persona.key}` : renderPersonaRef(persona.name, persona.key)
-  if (legacyTs) return `:warning: Delivery to persona ${ref} is blocked by unresolved legacy input at Slack ts ${legacyTs}. CSCB has kept the queued message and will not resend it automatically. The operator must check the bot terminal and resolve any leftover draft before running \`claude-slack-channel-bots abandon-message ${persona.key} ${legacyTs}\` to abandon this head. Abandonment does not confirm delivery. ${CONFLICT_NOTICE_HUMAN_ONLY_LINE}`
+  if (legacyTs) return `:warning: Delivery to persona ${ref} is blocked by unresolved legacy input at Slack ts ${legacyTs}. CSCB has kept the queued message and will not resend it automatically. See the held-legacy entry in docs/troubleshooting.md for operator recovery. Abandonment does not confirm delivery. ${CONFLICT_NOTICE_HUMAN_ONLY_LINE}`
   return `:warning: Delivery to persona ${ref} is blocked or its hand-over is unconfirmed. CSCB has kept the queued message and will not resend it automatically. Check server.log before recovering the persona.`
 }
 export function buildCoveredLegacyHeldLog(item: QueueItem): string {
   return `unresolved legacy input: covered delivery held for operator review seq=${item.accepted.seq} ts=${item.accepted.ts}`
 }
+export function buildCoveredOrderBreakLog(earlier: string, later: string): string {
+  const field = (value: string) => JSON.stringify(value).replace(/[\u007f-\uffff]/g, char => '\\u' + char.charCodeAt(0).toString(16).padStart(4, '0'))
+  return `covered-delivery-order-break: earlier_request=${field(earlier)} later_request=${field(later)}`
+}
+export function buildCoveredOrderBreakNotice(persona: { key: string; name?: string }, ts: string): string {
+  const ref = persona.name === undefined ? `persona=${persona.key}` : renderPersonaRef(persona.name, persona.key)
+  return `:warning: Delivery order changed for persona ${ref}. The message at Slack ts ${ts} may arrive after a later message. CSCB has kept it for delivery. Check server.log for the affected requests.`
+}
 
 /** Completed parts and definitely refused attempts no longer hold custody. */
 export function hasUnresolvedCoveredCustody(item: QueueItem): boolean {
+  if (item.abandoned || item.withdrawn) return false
   const refused = new Set(item.records.flatMap(r => r.kind === 'refused' ? [r.attempt] : []))
   const delivered = new Set(item.records.flatMap(r => r.kind === 'delivered' ? [r.part] : []))
-  return item.records.some(r => (r.kind === 'submission-blocked' && !isLegacyInputCustodyReason(r.reason)) || (r.kind === 'submitted' && !refused.has(r.attempt) && !delivered.has(r.part)))
+  return coveredItemBlocked(item) || item.records.some(r => r.kind === 'submitted' && !refused.has(r.attempt) && !delivered.has(r.part))
 }
 
 export function isCoveredRow(row: GetResult): boolean { return row.busy_send === 'covered' }
@@ -88,6 +98,8 @@ export interface CoveredDeliveryStep {
   call<T>(verb: 'send-keys' | 'get-delivery', run: (client: CoveredClient) => Promise<T>): Promise<T>
   /** Capability check before journalling or sending with the older client. */
   client(): Promise<CoveredClient>
+  /** Reserve room without spending calls, before durable unsent intent. */
+  cover?(calls: number): void
   delivered(): void
   requestReconnect?(identity: string, session: string): void
 }
@@ -96,9 +108,16 @@ export interface CoveredDelivery {
   /** Metadata-only hold reporting; never requires permission or capability to send. */
   reportLegacyHold(input: CoveredLegacyObservation): boolean
   step(input: CoveredDeliveryStep): Promise<CoveredDeliveryAction>
+  run(input: CoveredDeliveryRun): Promise<CoveredDeliveryAction>
+  observeRow(key: string, row: GetResult): void
+  abandon(key: string, seq: number): void
   /** Latest non-final AD wait for this target's current submission, reporting only. */
   adWait(key: string, item: QueueItem, part: number): string | undefined
   forget(key: string): void
+}
+export interface CoveredDeliveryRun extends Omit<CoveredDeliveryStep, 'item' | 'part' | 'delivered'> {
+  prepare(item: QueueItem): Promise<void>
+  delivered(item: QueueItem, part: number): void
 }
 
 function checkDeliveryCurrent(input: Pick<CoveredDeliveryStep, 'current'>): void {
@@ -129,41 +148,80 @@ function deliveryResult(value: unknown): BusyDeliveryResult | undefined {
     typeof r.final !== 'boolean' || typeof r.resend_safe !== 'boolean' || typeof r.reason !== 'string') return undefined
   return r
 }
+interface CoveredPartState { after: number; retry: number }
+interface CoveredPairState {
+  after: number; repeatAfter: number; unknown: boolean; repeats: number; checkedEpoch: number; repeatDisabled: boolean
+  wait?: string; logged: Set<string>; notified: boolean
+}
+interface ResendAudit { intent: SubmittedRecord; pending: Set<string>; announced: boolean }
+interface CoveredPersonaState {
+  epoch: number; observation?: { session: string; covered: boolean }
+  proven: Set<string>; parts: Map<string, CoveredPartState>; pairs: Map<string, CoveredPairState>
+  legacy: Set<string>; audits: Map<string, ResendAudit>; auditBuilt: Set<string>
+}
+interface CoveredStepControl { lookupOnly?: boolean; force?: boolean; reconcileBlocked?: boolean }
+
 export function createCoveredDelivery(deps: {
   queue: DeliveryQueue; now(): number
   log(key: string, reason: string): void
   info?(key: string, message: string): void
   notify?(key: string, reason: string, legacyTs?: string): void
+  orderBreak?(key: string, ts: string): void
 }): CoveredDelivery {
-  const after = new Map<string, number>(), logged = new Set<string>(), retrySteps = new Map<string, number>(), heads = new Map<string, string>()
-  const unknownRepeats = new Map<string, Map<string, number>>(), notified = new Set<string>()
-  const waits = new Map<string, { itemId: string; part: number; pair: string; reason: string }>()
-  const pairId = (submitted: SubmittedRecord) => JSON.stringify([submitted.caller_uuid, submitted.delivery_request_id])
-  const noticeId = (input: CoveredDeliveryStep, submitted: SubmittedRecord) => `${input.key}/${pairId(submitted)}`
-  function submittedFor(item: QueueItem, part: number, refusedAttempts = new Set(item.records.flatMap(r => r.kind === 'refused' ? [r.attempt] : []))): SubmittedRecord | undefined {
-    return item.records.filter((r): r is SubmittedRecord => r.kind === 'submitted' && r.part === part && !refusedAttempts.has(r.attempt) && !item.records.some(done => done.kind === 'delivered' && done.part === r.part)).at(-1)
+  const states = new Map<string, CoveredPersonaState>()
+  function state(key: string): CoveredPersonaState {
+    let s = states.get(key)
+    if (!s) {
+      s = { epoch: 0, proven: new Set(), parts: new Map(), pairs: new Map(), legacy: new Set(), audits: new Map(), auditBuilt: new Set() }
+      states.set(key, s)
+    }
+    return s
   }
-  function clearHead(key: string): void {
-    waits.delete(key)
-    for (const ids of [logged, notified]) for (const id of ids) if (id.startsWith(`${key}/`)) ids.delete(id)
+  const partId = (item: QueueItem, part: number) => queueItemId(item) + '/' + part
+  function partState(key: string, item: QueueItem, part: number): CoveredPartState {
+    const s = state(key), id = partId(item, part)
+    let p = s.parts.get(id)
+    if (!p) { p = { after: 0, retry: 0 }; s.parts.set(id, p) }
+    return p
   }
-  function notifyOnce(input: CoveredDeliveryStep, submitted: SubmittedRecord, reason: string): void {
-    const id = noticeId(input, submitted)
-    if (notified.has(id)) return
-    notified.add(id)
-    deps.notify?.(input.key, reason)
+  function pairState(key: string, intent: SubmittedRecord): CoveredPairState {
+    const s = state(key), id = coveredPairId(intent)
+    let p = s.pairs.get(id)
+    if (!p) { p = { after: 0, repeatAfter: 0, unknown: false, repeats: 0, checkedEpoch: -1, repeatDisabled: false, logged: new Set(), notified: false }; s.pairs.set(id, p) }
+    return p
   }
-  function log(key: string, identity: string, reason: string, level: 'error' | 'info' = 'error'): boolean {
-    const id = `${key}/${identity}/${reason}`
-    if (logged.has(id)) return false
-    logged.add(id)
-    if (level === 'info') deps.info?.(key, reason)
-    else deps.log(key, reason)
+  const pairsFor = (key: string) => coveredPairs(deps.queue, key)
+  function observeRow(key: string, row: GetResult): void {
+    const s = state(key), next = { session: row.session_id, covered: isCoveredRow(row) }, prior = s.observation
+    // Proof is re-established against an observation epoch, not compared with
+    // the immutable intent session forever after a replacement.
+    if (prior && (prior.session !== next.session || prior.covered !== next.covered)) { s.epoch++; s.proven.clear() }
+    s.observation = next
+  }
+  function liveInput(input: CoveredDeliveryStep): CoveredDeliveryStep {
+    const owner = state(input.key), current = input.current
+    return { ...input, current: () => states.get(input.key) === owner && current?.() !== false &&
+      !deps.queue.item(input.key, input.item.accepted.seq)?.abandoned }
+  }
+  async function readFresh(input: CoveredDeliveryStep): Promise<GetResult | undefined> {
+    const row = await input.readRow()
+    checkDeliveryCurrent(input)
+    if (row) observeRow(input.key, row)
+    return row
+  }
+  function log(input: CoveredDeliveryStep, intent: SubmittedRecord, reason: string, info = false): boolean {
+    const p = pairState(input.key, intent)
+    if (p.logged.has(reason)) return false
+    p.logged.add(reason)
+    if (info) deps.info?.(input.key, reason)
+    else deps.log(input.key, reason)
     return true
   }
-  function setHead(input: Pick<CoveredDeliveryStep, 'key' | 'item'>): void {
-    const { key, item } = input, headId = queueItemId(item)
-    if (heads.get(key) !== headId) { clearHead(key); heads.set(key, headId); retrySteps.delete(key); unknownRepeats.set(key, new Map()) }
+  function notifyOnce(input: CoveredDeliveryStep, intent: SubmittedRecord, reason: string): void {
+    const p = pairState(input.key, intent)
+    if (p.notified) return
+    p.notified = true
+    deps.notify?.(input.key, reason)
   }
   function legacyHeld(input: Pick<CoveredDeliveryStep, 'item' | 'part'>, row: GetResult): boolean {
     const { item, part } = input
@@ -173,251 +231,436 @@ export function createCoveredDelivery(deps: {
       (!('part' in r) || r.part === part) && ('unknown_outcome' in r || !r.session_id ||
         !row.session_id || r.session_id === row.session_id || blocks.has(r.attempt)))
   }
+  function holdLegacy(input: CoveredLegacyObservation): CoveredDeliveryAction {
+    checkDeliveryCurrent(input)
+    const seen = state(input.key).legacy, id = queueItemId(input.item)
+    if (!seen.has(id)) {
+      seen.add(id)
+      const reason = buildCoveredLegacyHeldLog(input.item)
+      deps.log(input.key, reason)
+      deps.notify?.(input.key, reason, input.item.accepted.ts)
+    }
+    return 'blocked'
+  }
   function reportLegacyHold(input: CoveredLegacyObservation): boolean {
     checkDeliveryCurrent(input)
-    // Saved covered custody always reconciles its pair before legacy history.
-    if (!isCoveredRow(input.row)) return false
-    setHead(input)
-    if (submittedFor(input.item, input.part) || !legacyHeld(input, input.row)) return false
+    observeRow(input.key, input.row)
+    if (!isCoveredRow(input.row) || input.item.abandoned || coveredSubmittedFor(input.item, input.part) || !legacyHeld(input, input.row)) return false
     holdLegacy(input)
     return true
   }
-  function holdLegacy(input: CoveredLegacyObservation): CoveredDeliveryAction {
+  async function blocked(input: CoveredDeliveryStep, intent: SubmittedRecord, reason: string): Promise<CoveredDeliveryAction> {
     checkDeliveryCurrent(input)
-    const reason = buildCoveredLegacyHeldLog(input.item)
-    log(input.key, queueItemId(input.item), reason)
-    const id = `${input.key}/legacy`
-    if (!notified.has(id)) { notified.add(id); deps.notify?.(input.key, reason, input.item.accepted.ts) }
+    log(input, intent, reason)
+    const item = deps.queue.item(input.key, intent.seq)!
+    if (!item.records.some(r => r.kind === 'submission-blocked' && r.attempt === intent.attempt)) {
+      await deps.queue.append(input.key, { v: 1, kind: 'submission-blocked', seq: intent.seq, attempt: intent.attempt, at: deps.now(), reason }, input.current)
+      checkDeliveryCurrent(input)
+    }
+    const p = pairState(input.key, intent)
+    p.wait = undefined; p.repeatDisabled = true; p.after = deps.now() + COVERED_DELIVERY_RETRY_MS
+    notifyOnce(input, intent, reason)
     return 'blocked'
   }
-  async function blocked(input: CoveredDeliveryStep, submitted: SubmittedRecord, reason: string): Promise<CoveredDeliveryAction> {
+  async function refused(input: CoveredDeliveryStep, intent: SubmittedRecord): Promise<void> {
     checkDeliveryCurrent(input)
-    log(input.key, submitted.delivery_request_id, reason)
-    await deps.queue.append(input.key, { v: 1, kind: 'submission-blocked', seq: submitted.seq, attempt: submitted.attempt, at: deps.now(), reason }, input.current)
+    await deps.queue.append(input.key, { v: 1, kind: 'refused', seq: intent.seq, attempt: intent.attempt, at: deps.now() }, input.current)
     checkDeliveryCurrent(input)
-    notifyOnce(input, submitted, reason)
-    return 'blocked'
+    const s = state(input.key), id = coveredPairId(intent)
+    s.proven.delete(id); s.pairs.delete(id); s.auditBuilt.add(id)
   }
-  async function refused(input: CoveredDeliveryStep, submitted: SubmittedRecord): Promise<void> {
-    checkDeliveryCurrent(input)
-    await deps.queue.append(input.key, { v: 1, kind: 'refused', seq: submitted.seq, attempt: submitted.attempt, at: deps.now() }, input.current)
-    checkDeliveryCurrent(input)
+  function orderBreak(key: string, audit: ResendAudit, later: SubmittedRecord): void {
+    if (audit.announced) return
+    const item = deps.queue.item(key, audit.intent.seq)
+    if (!item || item.abandoned) return
+    audit.announced = true
+    deps.log(key, buildCoveredOrderBreakLog(audit.intent.delivery_request_id, later.delivery_request_id))
+    deps.orderBreak?.(key, item.accepted.ts)
   }
-  async function result(input: CoveredDeliveryStep, submitted: SubmittedRecord, r: BusyDeliveryResult): Promise<CoveredDeliveryAction> {
+  function beginAudit(key: string, intent: SubmittedRecord): void {
+    const s = state(key), id = coveredPairId(intent), pairs = pairsFor(key)
+    if (s.audits.has(id)) return
+    const audit: ResendAudit = { intent, pending: new Set(), announced: false }
+    const at = pairs.findIndex(pair => coveredPairId(pair.intent) === id)
+    for (const later of pairs.slice(at + 1)) {
+      if (later.refused) continue
+      if (later.completed) orderBreak(key, audit, later.intent)
+      else audit.pending.add(coveredPairId(later.intent))
+    }
+    s.audits.set(id, audit); s.auditBuilt.add(id)
+  }
+  function observeAuditResult(key: string, intent: SubmittedRecord, notStarted: boolean): void {
+    const id = coveredPairId(intent)
+    for (const audit of state(key).audits.values()) if (audit.pending.has(id)) {
+      if (!notStarted) orderBreak(key, audit, intent)
+      audit.pending.delete(id)
+    }
+  }
+  function rebuildAudits(key: string): void {
+    const s = state(key), pairs = pairsFor(key)
+    for (const pair of pairs) {
+      const id = coveredPairId(pair.intent)
+      if (pair.refused && !pair.completed && !s.auditBuilt.has(id) &&
+          !pairs.some(next => next.intent.seq === pair.intent.seq && next.intent.part === pair.intent.part && pairHasCustody(next))) beginAudit(key, pair.intent)
+    }
+    const liveIds = new Set(pairs.filter(pairHasCustody).map(pair => coveredPairId(pair.intent)))
+    for (const [id, audit] of s.audits) {
+      const item = deps.queue.item(key, audit.intent.seq)
+      if (!item || item.abandoned || item.records.some(r => r.kind === 'delivered' && r.part === audit.intent.part)) { s.audits.delete(id); continue }
+      for (const pending of audit.pending) if (!liveIds.has(pending)) audit.pending.delete(pending)
+    }
+  }
+  function allProven(key: string, except?: SubmittedRecord): boolean {
+    const s = state(key), omitted = except && coveredPairId(except)
+    return pairsFor(key).filter(pairHasCustody).every(pair => coveredPairId(pair.intent) === omitted || s.proven.has(coveredPairId(pair.intent)))
+  }
+  function mayRepeat(key: string, intent: SubmittedRecord): 'yes' | 'wait' | 'block' {
+    const s = state(key), pairs = pairsFor(key), at = pairs.findIndex(pair => coveredPairId(pair.intent) === coveredPairId(intent))
+    if (pairs.slice(at + 1).some(pair => !pair.refused && (pair.completed || s.proven.has(coveredPairId(pair.intent))))) return 'block'
+    return pairs.slice(0, at).filter(pairHasCustody).every(pair => s.proven.has(coveredPairId(pair.intent))) ? 'yes' : 'wait'
+  }
+  async function result(input: CoveredDeliveryStep, intent: SubmittedRecord, r: BusyDeliveryResult): Promise<CoveredDeliveryAction> {
     checkDeliveryCurrent(input)
+    const s = state(input.key), id = coveredPairId(intent), p = pairState(input.key, intent)
+    s.proven.add(id); p.checkedEpoch = s.epoch
+    p.unknown = false; p.repeatAfter = 0
+    s.parts.delete(partId(input.item, intent.part))
+    const safeNotStarted = r.class === 'not_started' && r.final && r.resend_safe && r.retry_with === 'new_id'
+    observeAuditResult(input.key, intent, r.class === 'not_started')
     const handover = r.class === 'sent_unconfirmed' && ['handed_over_not_proven', 'wait_turn_raced'].includes(r.reason)
     if (r.final && (r.class === 'delivered_confirmed' || handover)) {
-      if (r.reason === 'wait_turn_raced') log(input.key, submitted.delivery_request_id, 'wait_turn_raced: AD completed the hand-over with its documented turn-boundary race', 'info')
-      await deps.queue.append(input.key, { v: 1, kind: 'delivered', seq: submitted.seq, part: submitted.part, at: deps.now(), receipt: { path: 'agent-director:get-delivery', uuid: submitted.delivery_request_id }, ad: { launch_token: r.launch_token, session_id: r.session_id ?? submitted.session_id, evidence_kind: r.evidence_kind ?? null } }, input.current)
+      p.wait = undefined
+      // A later Final is deliberately not cached. Re-fetch it when all earlier
+      // completion dependencies have resolved, even in this same engine run.
+      if (!coveredCanComplete(pairsFor(input.key), intent)) return 'waiting'
+      if (r.reason === 'wait_turn_raced') log(input, intent, 'wait_turn_raced: AD completed the hand-over with its documented turn-boundary race', true)
+      await deps.queue.append(input.key, { v: 1, kind: 'delivered', seq: intent.seq, part: intent.part, at: deps.now(),
+        receipt: { path: 'agent-director:get-delivery', uuid: intent.delivery_request_id },
+        ad: { launch_token: r.launch_token, session_id: r.session_id ?? intent.session_id, evidence_kind: r.evidence_kind ?? null } }, input.current)
       checkDeliveryCurrent(input)
+      s.pairs.delete(id); s.proven.delete(id)
       input.delivered()
       return 'delivered'
     }
-    if (r.class === 'not_started' && r.final && r.resend_safe && r.retry_with === 'new_id') {
-      await refused(input, submitted)
-      checkDeliveryCurrent(input)
-      after.set(input.key, deps.now() + COVERED_DELIVERY_RETRY_MS)
+    if (safeNotStarted) {
+      await refused(input, intent)
+      partState(input.key, input.item, intent.part).after = deps.now() + COVERED_DELIVERY_RETRY_MS
+      beginAudit(input.key, intent)
       return 'waiting'
     }
-    if (r.final) return blocked(input, submitted, `final-${r.class}`)
-    log(input.key, pairId(submitted), buildCoveredDeliveryHeldLog(submitted.delivery_request_id, r), 'info')
-    const reason = r.wait?.reason ?? r.reason
-    const itemId = queueItemId(input.item)
-    // An in-flight AD answer must not restore reporting facts after forget.
-    if (heads.get(input.key) === itemId) waits.set(input.key, { itemId, part: submitted.part, pair: pairId(submitted), reason })
-    if (reason === 'route_unavailable') {
-      log(input.key, submitted.delivery_request_id, COVERED_ROUTE_RECONNECT_LOG, 'info')
-      input.requestReconnect?.(JSON.stringify([submitted.caller_uuid, submitted.delivery_request_id]), submitted.session_id)
+    if (r.final) return blocked(input, intent, 'final-' + r.class)
+    p.wait = r.wait?.reason ?? r.reason
+    log(input, intent, buildCoveredDeliveryHeldLog(intent.delivery_request_id, r), true)
+    if (p.wait === 'route_unavailable') {
+      log(input, intent, COVERED_ROUTE_RECONNECT_LOG, true)
+      input.requestReconnect?.(id, intent.session_id)
     }
-    // Row reads, performed by the engine on every tick, alone drive recovery.
-    // launch_ended is a reason to read the row, never proof of agent death.
     return 'waiting'
   }
-  function holdUnknown(input: CoveredDeliveryStep, submitted: SubmittedRecord, reason?: string): CoveredDeliveryAction {
+  function holdUnknown(input: CoveredDeliveryStep, intent: SubmittedRecord, reason?: string): CoveredDeliveryAction {
     checkDeliveryCurrent(input)
-    after.set(input.key, deps.now() + COVERED_DELIVERY_RETRY_MS)
+    const p = pairState(input.key, intent)
+    p.wait = undefined; p.after = deps.now() + COVERED_DELIVERY_RETRY_MS
     if (reason !== undefined) {
-      unknownRepeats.get(input.key)!.set(pairId(submitted), COVERED_UNKNOWN_REPEAT_LIMIT)
-      if (!notified.has(noticeId(input, submitted))) {
-        log(input.key, submitted.delivery_request_id, reason)
-        notifyOnce(input, submitted, reason)
-      }
+      p.repeatDisabled = true
+      if (!p.notified) { log(input, intent, reason); notifyOnce(input, intent, reason) }
     }
     return 'waiting'
   }
-  async function repeatUnknown(input: CoveredDeliveryStep, submitted: SubmittedRecord): Promise<CoveredDeliveryAction> {
-    const { key } = input
-    const pair = pairId(submitted)
-    const counts = unknownRepeats.get(key)!
-    const count = counts.get(pair) ?? 0
-    if (count >= COVERED_UNKNOWN_REPEAT_LIMIT) return holdUnknown(input, submitted, buildCoveredUnknownRepeatLimitLog(submitted.delivery_request_id))
+  async function repeatUnknown(input: CoveredDeliveryStep, intent: SubmittedRecord): Promise<CoveredDeliveryAction> {
+    const p = pairState(input.key, intent), count = p.repeats
+    if (p.repeatDisabled || count >= COVERED_UNKNOWN_REPEAT_LIMIT) return holdUnknown(input, intent, buildCoveredUnknownRepeatLimitLog(intent.delivery_request_id))
+    const authority = mayRepeat(input.key, intent)
+    if (authority === 'block') return blocked(input, intent, 'lookup-unknown: later Pair accepted; automatic resend forbidden')
+    if (authority === 'wait') return holdUnknown(input, intent)
     const delay = NOT_NOW_RETRY_MS[Math.min(count, NOT_NOW_RETRY_MS.length - 1)]!
     let dispatched = false
     try {
       const answer = await input.call('send-keys', c => {
+        checkDeliveryCurrent(input)
+        if (!input.ready()) throw new OwnRowSettleCancelled()
+        // A pre-dispatch row observation may have revoked predecessor proof.
+        if (mayRepeat(input.key, intent) !== 'yes') throw new OwnRowSettleCancelled()
         const send_mode = coveredSendMode(input)
-        dispatched = true
-        counts.set(pair, count + 1)
-        log(key, submitted.delivery_request_id, buildCoveredUnknownRepeatLog(submitted.delivery_request_id, count + 1), 'info')
-        return c.sendKeys({ instance_id: submitted.instance_id,
-          text: input.item.fixed!.parts[submitted.part - 1]!, send_mode, confirmed_delivery: true,
-          caller_uuid: submitted.caller_uuid, delivery_request_id: submitted.delivery_request_id })
+        dispatched = true; p.repeats++
+        log(input, intent, buildCoveredUnknownRepeatLog(intent.delivery_request_id, p.repeats), true)
+        return c.sendKeys({ instance_id: intent.instance_id, text: input.item.fixed!.parts[intent.part - 1]!, send_mode,
+          confirmed_delivery: true, caller_uuid: intent.caller_uuid, delivery_request_id: intent.delivery_request_id })
       })
       checkDeliveryCurrent(input)
       const r = deliveryResult(answer)
-      after.set(key, deps.now() + (r ? COVERED_DELIVERY_POLL_MS : delay))
-      return r ? result(input, submitted, r) : 'waiting'
+      p.after = deps.now() + (r ? COVERED_DELIVERY_POLL_MS : delay)
+      if (!r) p.repeatAfter = p.after
+      return r ? result(input, intent, r) : 'waiting'
     } catch (error) {
       checkDeliveryCurrent(input)
       if (!dispatched) throw error
-      after.set(key, deps.now() + delay)
-      if (isInvalidFlagsError(error)) return blocked(input, submitted, 'CSCB bug: malformed covered send-keys; automatic retry disabled')
+      p.after = deps.now() + delay
+      p.repeatAfter = p.after
+      if (isInvalidFlagsError(error)) return blocked(input, intent, 'CSCB bug: malformed covered send-keys; automatic retry disabled')
       const details = cantSendDetailsOf(error)
-      if (!details) throw error // The original may still commit; retain its custody and backoff.
-      if (!details.resend_safe || !['held_count', 'held_bytes', 'agent_not_covered'].includes(details.reason)) return blocked(input, submitted, `cant_send:${details.reason}`)
-      log(key, submitted.delivery_request_id, buildCoveredRepeatRefusalLog(submitted.delivery_request_id, details.reason))
-      // A refused repeat cannot retire the original, mint a new ID or authorize legacy keys.
+      if (!details) throw error
+      if (!details.resend_safe || !['held_count', 'held_bytes', 'agent_not_covered'].includes(details.reason)) return blocked(input, intent, 'cant_send:' + details.reason)
+      log(input, intent, buildCoveredRepeatRefusalLog(intent.delivery_request_id, details.reason))
       return 'waiting'
     }
   }
+  async function lookup(input: CoveredDeliveryStep, intent: SubmittedRecord, control: CoveredStepControl): Promise<CoveredDeliveryAction> {
+    const s = state(input.key), p = pairState(input.key, intent)
+    if (!control.force && p.after > deps.now()) return 'waiting'
+    p.wait = undefined; p.after = deps.now() + COVERED_DELIVERY_POLL_MS
+    let found: BusyDeliveryLookup
+    try {
+      found = await input.call('get-delivery', c => c.getDelivery!({ caller_uuid: intent.caller_uuid, delivery_request_id: intent.delivery_request_id }))
+      checkDeliveryCurrent(input)
+    } catch (error) {
+      checkDeliveryCurrent(input)
+      if (isInvalidFlagsError(error)) return blocked(input, intent, 'CSCB bug: malformed covered get-delivery')
+      throw error
+    }
+    p.checkedEpoch = s.epoch
+    const r = deliveryResult(found.result)
+    if (found.lookup === 'found' && r) return result(input, intent, r)
+    s.proven.delete(coveredPairId(intent))
+    p.unknown = found.lookup === 'unknown'
+    if (control.lookupOnly) return 'waiting'
+    if (found.lookup !== 'unknown') {
+      const reason = 'lookup-' + found.lookup + ': outcome unknown; automatic resend forbidden'
+      if (log(input, intent, reason)) deps.notify?.(input.key, 'delivery lookup is unknown; automatic resend forbidden')
+      p.after = deps.now() + COVERED_DELIVERY_RETRY_MS
+      return 'waiting'
+    }
+    return recoverUnknown(input, intent)
+  }
+  async function recoverUnknown(input: CoveredDeliveryStep, intent: SubmittedRecord): Promise<CoveredDeliveryAction> {
+    const p = pairState(input.key, intent)
+    if (p.repeatAfter > deps.now()) { p.after = p.repeatAfter; return 'waiting' }
+    if (p.repeatDisabled || p.repeats >= COVERED_UNKNOWN_REPEAT_LIMIT) return holdUnknown(input, intent, buildCoveredUnknownRepeatLimitLog(intent.delivery_request_id))
+    const noRepeat = 'lookup-unknown: outcome unknown; automatic resend forbidden'
+    if (!input.item.fixed || !isCoveredRow(input.row)) return holdUnknown(input, intent, noRepeat)
+    if (!input.ready()) return holdUnknown(input, intent)
+    let fresh: GetResult | undefined
+    try { fresh = await readFresh(input) } catch (error) { checkDeliveryCurrent(input); return holdUnknown(input, intent) }
+    if (!fresh) return holdUnknown(input, intent)
+    if (!isCoveredRow(fresh)) return holdUnknown(input, intent, noRepeat)
+    if (!input.ready()) return holdUnknown(input, intent)
+    return repeatUnknown(input, intent)
+  }
+  async function submit(input: CoveredDeliveryStep): Promise<CoveredDeliveryAction> {
+    const { key, item, part } = input
+    if (!item.fixed || !input.ready() || !allProven(key)) return 'waiting'
+    const retry = partState(key, item, part)
+    if (retry.after > deps.now()) return 'waiting'
+    if ([...state(key).audits.values()].some(a => a.pending.size)) return 'waiting'
+    input.cover?.(3) // first fresh get, post-fsync get, send
+    const fresh = await readFresh(input)
+    if (!fresh || !input.ready()) return 'waiting'
+    if (!isCoveredRow(fresh)) return 'legacy'
+    if (!allProven(key)) return 'waiting'
+    if (legacyHeld(input, fresh)) return holdLegacy(input)
+    const caller = deps.queue.callerUuid?.()
+    if (!caller) {
+      const seen = state(key).legacy, id = queueItemId(item) + '/caller'
+      if (!seen.has(id)) { seen.add(id); deps.log(key, 'covered delivery held: durable caller UUID unavailable') }
+      return 'blocked'
+    }
+    const attempt = item.nextAttempt, earlier = item.records.some(r => r.kind === 'submitted' && r.part === part)
+    const id = 'cscb/' + key + '/' + queueItemId(item) + '/' + part + (earlier ? '/retry-' + attempt : '')
+    const intent: SubmittedRecord = { v: 1, kind: 'submitted', seq: item.accepted.seq, attempt, part, at: deps.now(),
+      caller_uuid: caller, delivery_request_id: id, instance_id: fresh.instance_id, session_id: fresh.session_id }
+    await deps.queue.append(key, intent, input.current)
+    checkDeliveryCurrent(input)
+    if (!input.ready()) { await refused(input, intent); return 'waiting' }
+    let beforeSend: GetResult | undefined
+    try { beforeSend = await readFresh(input) } catch (error) { await refused(input, intent); throw error }
+    if (!beforeSend || !input.ready() || !isCoveredRow(beforeSend) || !allProven(key, intent)) { await refused(input, intent); return 'waiting' }
+    if (legacyHeld(input, beforeSend)) { await refused(input, intent); return holdLegacy(input) }
+    return dispatch(input, intent, retry)
+  }
+  async function dispatch(input: CoveredDeliveryStep, intent: SubmittedRecord, retry: CoveredPartState): Promise<CoveredDeliveryAction> {
+    const { key, item, part } = input
+    let dispatched = false
+    try {
+      const answer = await input.call('send-keys', c => {
+        checkDeliveryCurrent(input)
+        if (!input.ready() || !allProven(key, intent)) throw new OwnRowSettleCancelled()
+        const send_mode = coveredSendMode(input)
+        dispatched = true
+        return c.sendKeys({ instance_id: intent.instance_id, text: item.fixed!.parts[part - 1]!, send_mode,
+          confirmed_delivery: true, caller_uuid: intent.caller_uuid, delivery_request_id: intent.delivery_request_id })
+      })
+      checkDeliveryCurrent(input)
+      pairState(key, intent).after = deps.now() + COVERED_DELIVERY_POLL_MS
+      const r = deliveryResult(answer)
+      return r ? result(input, intent, r) : 'waiting'
+    } catch (error) {
+      checkDeliveryCurrent(input)
+      if (!dispatched) { await refused(input, intent); throw error }
+      if (isInvalidFlagsError(error)) return blocked(input, intent, 'CSCB bug: malformed covered send-keys; automatic retry disabled')
+      const details = cantSendDetailsOf(error)
+      if (!details) throw error
+      const action = cantSendAction(details)
+      if (action === 'blocked') return blocked(input, intent, 'cant_send:' + details.reason)
+      await refused(input, intent)
+      if (action === 'reread') {
+        const current = await readFresh(input)
+        if (!current || isCoveredRow(current) || pairsFor(key).some(pair => pair.intent.seq < item.accepted.seq && pairHasCustody(pair))) {
+          retry.after = deps.now() + COVERED_DELIVERY_RETRY_MS
+          return 'waiting'
+        }
+        return 'legacy'
+      }
+      retry.after = deps.now() + NOT_NOW_RETRY_MS[Math.min(retry.retry++, NOT_NOW_RETRY_MS.length - 1)]!
+      return 'waiting'
+    }
+  }
+  async function step(raw: CoveredDeliveryStep, control: CoveredStepControl = {}): Promise<CoveredDeliveryAction> {
+    const input = liveInput(raw), { key, item, part, row } = input
+    checkDeliveryCurrent(input); observeRow(key, row)
+    const intent = coveredSubmittedFor(item, part)
+    if (reportLegacyHold(input)) return 'blocked'
+    if (coveredItemBlocked(item) && !control.reconcileBlocked) return 'blocked'
+    if (!intent && !isCoveredRow(row)) return hasUnresolvedCoveredCustody(item) || unresolvedInputBlocks(item).length ? 'blocked' : 'legacy'
+    if (!intent && !input.ready()) return 'waiting'
+    const client = await input.client()
+    checkDeliveryCurrent(input)
+    if (typeof client.getDelivery !== 'function') {
+      const reason = 'CSCB compatibility bug: covered delivery requires AD E2 client getDelivery; install the matching client'
+      if (intent) holdUnknown(input, intent, reason)
+      else {
+        const seen = state(key).legacy, id = queueItemId(item) + '/client'
+        if (!seen.has(id)) { seen.add(id); deps.log(key, reason); deps.notify?.(key, 'matching AD client required') }
+      }
+      return 'blocked'
+    }
+    return intent ? lookup(input, intent, control) : submit(input)
+  }
+  function inputFor(run: CoveredDeliveryRun, pair: { item: QueueItem; part: number }): CoveredDeliveryStep {
+    return { ...run, ...pair, delivered: () => run.delivered(pair.item, pair.part) }
+  }
+  async function reconcile(run: CoveredDeliveryRun, seen: Set<string>): Promise<void> {
+    const key = run.key
+    // Recovery and changed-observation sweeps are bounded by durable Pair
+    // membership and the AD budget, not the ordinary Held polling rule.
+    for (const pair of pairsFor(key).filter(pairHasCustody)) {
+      const p = pairState(key, pair.intent)
+      if (p.checkedEpoch === state(key).epoch) continue
+      await step(inputFor(run, { item: pair.item, part: pair.intent.part }), { force: true, lookupOnly: true, reconcileBlocked: true })
+      seen.add(coveredPairId(pair.intent))
+    }
+  }
+  async function auditResends(run: CoveredDeliveryRun, seen: Set<string>): Promise<boolean> {
+    const s = state(run.key)
+    rebuildAudits(run.key)
+    for (const audit of s.audits.values()) for (const id of [...audit.pending]) {
+      const pair = pairsFor(run.key).find(pair => coveredPairId(pair.intent) === id && pairHasCustody(pair))
+      if (!pair) { audit.pending.delete(id); continue }
+      if (seen.has(id) || pairState(run.key, pair.intent).after > deps.now()) continue
+      await step(inputFor(run, { item: pair.item, part: pair.intent.part }), { lookupOnly: true, reconcileBlocked: true })
+      seen.add(id)
+    }
+    return [...s.audits.values()].every(audit => audit.pending.size === 0)
+  }
+  async function poll(run: CoveredDeliveryRun, seen: Set<string>): Promise<CoveredDeliveryAction> {
+    let completed = false, flush = false
+    while (true) {
+      const pair = pairsFor(run.key).find(pairNeedsCompletion)
+      if (!pair) break
+      const id = coveredPairId(pair.intent)
+      if (seen.has(id) && !flush || !flush && pairState(run.key, pair.intent).after > deps.now()) break
+      const action = await step(inputFor(run, { item: pair.item, part: pair.intent.part }), { force: flush })
+      seen.add(id)
+      const remains = pairsFor(run.key).some(next => coveredPairId(next.intent) === id && pairNeedsCompletion(next))
+      if (remains) break
+      completed ||= action === 'delivered'; flush = true
+    }
+    // An Uncertain successor is recovery work, not routine Held polling.
+    // Its bounded same-Pair repeat may proceed once all predecessors are
+    // Proven, even when the oldest accepted Message is still Held.
+    for (const pair of pairsFor(run.key).filter(pair => pairNeedsCompletion(pair) && !state(run.key).proven.has(coveredPairId(pair.intent)))) {
+      const id = coveredPairId(pair.intent)
+      if (seen.has(id) || pairState(run.key, pair.intent).after > deps.now() || mayRepeat(run.key, pair.intent) === 'wait') continue
+      const action = await step(inputFor(run, { item: pair.item, part: pair.intent.part }))
+      completed ||= action === 'delivered'; seen.add(id)
+    }
+    // A blocked Uncertain Pair remains lookup-only custody, even though it no
+    // longer holds completion dependencies of already submitted successors.
+    for (const pair of pairsFor(run.key).filter(pair => pairHasCustody(pair) && pair.blocked && !state(run.key).proven.has(coveredPairId(pair.intent)))) {
+      if (seen.has(coveredPairId(pair.intent)) || pairState(run.key, pair.intent).after > deps.now()) continue
+      await step(inputFor(run, { item: pair.item, part: pair.intent.part }), { lookupOnly: true, reconcileBlocked: true })
+    }
+    return completed ? 'delivered' : 'waiting'
+  }
+  async function run(input: CoveredDeliveryRun): Promise<CoveredDeliveryAction> {
+    const readRow = input.readRow
+    input = { ...input, readRow: async () => {
+      const row = await readRow()
+      if (row) input.row = row
+      return row
+    } }
+    checkDeliveryCurrent(input); observeRow(input.key, input.row)
+    const seen = new Set<string>()
+    rebuildAudits(input.key)
+    await reconcile(input, seen)
+    // The mandatory sweep has checked every later Pair before granting any
+    // repeat. Reuse only this run's unknown observation, never a cached Final.
+    for (const pair of pairsFor(input.key).filter(pairNeedsCompletion)) {
+      const id = coveredPairId(pair.intent), p = pairState(input.key, pair.intent)
+      if (!seen.has(id) || !p.unknown || p.repeatAfter > deps.now() || mayRepeat(input.key, pair.intent) === 'wait') continue
+      await recoverUnknown(liveInput(inputFor(input, { item: pair.item, part: pair.intent.part })), pair.intent)
+    }
+    let outcome = await poll(input, seen)
+    if (!await auditResends(input, seen)) return 'waiting'
+    // No artificial covered window: durable progress advances the Frontier,
+    // while each external call still goes through the caller's AD budget.
+    while (isCoveredRow(input.row)) {
+      checkDeliveryCurrent(input)
+      if (!allProven(input.key)) return outcome
+      const frontier = coveredFrontier(deps.queue.items(input.key))
+      if (!frontier) return outcome
+      if (frontier.stopped) return 'blocked'
+      let { item, part } = frontier
+      if (reportLegacyHold({ ...input, item, part })) return 'blocked'
+      if (!item.fixed) {
+        await input.prepare(item); checkDeliveryCurrent(input)
+        const fresh = deps.queue.item(input.key, item.accepted.seq)
+        if (fresh?.withdrawn || fresh?.abandoned) continue
+        if (!fresh?.fixed) return 'waiting'
+        item = fresh
+      }
+      if (unresolvedInputBlocks(item).length) return holdLegacy({ ...input, item, part })
+      if (!input.ready() || partState(input.key, item, part).after > deps.now()) return outcome
+      const action = await step(inputFor(input, { item, part }))
+      if (action === 'legacy' || action === 'blocked') return action
+      outcome = action === 'delivered' ? 'delivered' : outcome
+      const fresh = deps.queue.item(input.key, item.accepted.seq)!
+      const intent = coveredSubmittedFor(fresh, part)
+      if (!fresh.records.some(r => r.kind === 'delivered' && r.part === part) && (!intent || !state(input.key).proven.has(coveredPairId(intent)))) return outcome
+      if (!await auditResends(input, seen)) return 'waiting'
+    }
+    return pairsFor(input.key).some(pairHasCustody) ? 'waiting' :
+      deps.queue.items(input.key).some(hasUnresolvedCoveredCustody) ? 'blocked' : 'legacy'
+  }
   return {
-    reportLegacyHold,
-    async step(input) {
-      checkDeliveryCurrent(input)
-      const { key, item, part, row } = input
-      const headId = queueItemId(item)
-      setHead(input)
-      if (reportLegacyHold(input)) return 'blocked'
-      if (item.records.some(r => r.kind === 'submission-blocked' && !isLegacyInputCustodyReason(r.reason))) { waits.delete(key); return 'blocked' }
-      const refusedAttempts = new Set(item.records.flatMap(r => r.kind === 'refused' ? [r.attempt] : []))
-      const submitted = submittedFor(item, part, refusedAttempts)
-      if (!submitted && !isCoveredRow(row) && unresolvedInputBlocks(item).length) { waits.delete(key); return 'blocked' }
-      const prior = waits.get(key)
-      if (prior && (prior.part !== part || !submitted || prior.pair !== pairId(submitted))) waits.delete(key)
-      if (!submitted && !isCoveredRow(row)) return hasUnresolvedCoveredCustody(item) ? 'blocked' : 'legacy'
-      if ((after.get(key) ?? 0) > deps.now()) return 'waiting'
-      // Preserve the wait between polls, but never reuse it after an unknown,
-      // refused or final answer. Only a new non-final Result can replace it.
-      waits.delete(key)
-      after.set(key, deps.now() + COVERED_DELIVERY_POLL_MS)
-      const client = await input.client()
-      checkDeliveryCurrent(input)
-      if (typeof client.getDelivery !== 'function') {
-        const reason = 'CSCB compatibility bug: covered delivery requires AD E2 client getDelivery; install the matching client'
-        if (submitted) holdUnknown(input, submitted, reason)
-        else if (log(key, headId, reason)) deps.notify?.(key, 'matching AD client required')
-        return 'blocked'
-      }
-      if (submitted) {
-        // Look up first, including after a crash between intent and send-keys.
-        // Unknown permits only bounded repeats of the identical pair and bytes.
-        let lookup: BusyDeliveryLookup
-        try {
-          lookup = await input.call('get-delivery', c => c.getDelivery!({ caller_uuid: submitted.caller_uuid, delivery_request_id: submitted.delivery_request_id }))
-          checkDeliveryCurrent(input)
-        } catch (error) {
-          checkDeliveryCurrent(input)
-          if (isInvalidFlagsError(error)) return blocked(input, submitted, 'CSCB bug: malformed covered get-delivery')
-          throw error
-        }
-        const r = deliveryResult(lookup.result)
-        if (lookup.lookup === 'found' && r) return result(input, submitted, r)
-        if (lookup.lookup === 'unknown') {
-          if ((unknownRepeats.get(key)!.get(pairId(submitted)) ?? 0) >= COVERED_UNKNOWN_REPEAT_LIMIT) return holdUnknown(input, submitted, buildCoveredUnknownRepeatLimitLog(submitted.delivery_request_id))
-          const noRepeat = 'lookup-unknown: outcome unknown; automatic resend forbidden'
-          if (!item.fixed || !isCoveredRow(row)) return holdUnknown(input, submitted, noRepeat)
-          if (!input.ready()) return holdUnknown(input, submitted)
-          let fresh: GetResult | undefined
-          try { fresh = await input.readRow() }
-          catch { return holdUnknown(input, submitted) } // The read/outage owner reports its failure.
-          if (!fresh) return holdUnknown(input, submitted)
-          if (!isCoveredRow(fresh)) return holdUnknown(input, submitted, noRepeat)
-          if (!input.ready()) return holdUnknown(input, submitted)
-          return repeatUnknown(input, submitted)
-        }
-        if (log(key, submitted.delivery_request_id, `lookup-${lookup.lookup}: outcome unknown; automatic resend forbidden`)) deps.notify?.(key, 'delivery lookup is unknown; automatic resend forbidden')
-        after.set(key, deps.now() + COVERED_DELIVERY_RETRY_MS)
-        return 'waiting'
-      }
-      if (!item.fixed || !input.ready()) return 'waiting'
-      const fresh = await input.readRow()
-      if (!fresh || !input.ready()) return 'waiting'
-      if (!isCoveredRow(fresh)) return 'legacy'
-      // The initial row can already hold legacy input. Recheck the intent's
-      // destination after awaits before releasing it into a covered send.
-      if (legacyHeld(input, fresh)) return holdLegacy(input)
-      // AD owns conversation custody across pause/resume. A waiting/working row has
-      // no launch identity; only a handed-over Result supplies launch_token.
-      const caller = deps.queue.callerUuid?.()
-      if (!caller) { log(key, headId, 'covered delivery held: durable caller UUID unavailable'); return 'blocked' }
-      const attempt = item.nextAttempt
-      const earlier = item.records.some(r => r.kind === 'submitted' && r.part === part)
-      const id = `cscb/${key}/${queueItemId(item)}/${part}${earlier ? `/retry-${attempt}` : ''}`
-      const intent: SubmittedRecord = { v: 1, kind: 'submitted', seq: item.accepted.seq, attempt, part, at: deps.now(), caller_uuid: caller, delivery_request_id: id, instance_id: fresh.instance_id, session_id: fresh.session_id }
-      await deps.queue.append(key, intent, input.current)
-      checkDeliveryCurrent(input)
-      // This live caller can prove it has not invoked send-keys yet. Retire
-      // that intent if a guard/read/budget refuses before dispatch. A crash
-      // here instead leaves the durable intent for lookup/same-pair recovery.
-      if (!input.ready()) { await refused(input, intent); return 'waiting' }
-      let beforeSend: GetResult | undefined
-      try { beforeSend = await input.readRow() }
-      catch (error) { await refused(input, intent); throw error }
-      if (!beforeSend || !input.ready() || !isCoveredRow(beforeSend)) {
-        await refused(input, intent); return 'waiting'
-      }
-      // A switch back to the legacy conversation after journalling still
-      // cannot receive this fresh send. This live caller has sent no keys.
-      if (legacyHeld(input, beforeSend)) { await refused(input, intent); return holdLegacy(input) }
-      let dispatched = false
-      try {
-        const answer = await input.call('send-keys', c => {
-          const send_mode = coveredSendMode(input)
-          dispatched = true
-          return c.sendKeys({ instance_id: intent.instance_id, text: item.fixed!.parts[part - 1]!, send_mode, confirmed_delivery: true, caller_uuid: caller, delivery_request_id: id })
-        })
-        checkDeliveryCurrent(input)
-        retrySteps.delete(key)
-        const r = deliveryResult(answer)
-        return r ? result(input, intent, r) : 'waiting'
-      } catch (error) {
-        checkDeliveryCurrent(input)
-        if (!dispatched) { await refused(input, intent); throw error }
-        if (isInvalidFlagsError(error)) return blocked(input, intent, 'CSCB bug: malformed covered send-keys; automatic retry disabled')
-        const details = cantSendDetailsOf(error)
-        if (!details) throw error // uncertain submission: next step looks up first
-        const action = cantSendAction(details)
-        if (action === 'blocked') return blocked(input, intent, `cant_send:${details.reason}`)
-        if (action === 'reread') {
-          await refused(input, intent)
-          checkDeliveryCurrent(input)
-          const current = await input.readRow()
-          checkDeliveryCurrent(input)
-          if (!current || isCoveredRow(current)) {
-            log(key, id, 'agent_not_covered: waiting for a fresh uncovered row before fallback')
-            after.set(key, deps.now() + COVERED_DELIVERY_RETRY_MS)
-            return 'waiting'
-          }
-          return 'legacy'
-        }
-        await refused(input, intent)
-        checkDeliveryCurrent(input)
-        const step = retrySteps.get(key) ?? 0
-        retrySteps.set(key, step + 1)
-        after.set(key, deps.now() + NOT_NOW_RETRY_MS[Math.min(step, NOT_NOW_RETRY_MS.length - 1)]!)
-        return 'waiting'
-      }
+    step, run, observeRow, reportLegacyHold,
+    adWait(key) {
+      const pair = pairsFor(key).find(pairNeedsCompletion)
+      return pair ? state(key).pairs.get(coveredPairId(pair.intent))?.wait : undefined
     },
-    adWait(key, item, part) {
-      const wait = waits.get(key)
-      if (!wait || wait.itemId !== queueItemId(item) || wait.part !== part) return undefined
-      const submitted = submittedFor(item, part)
-      return submitted && wait.pair === pairId(submitted) ? wait.reason : undefined
+    abandon(key, seq) {
+      const s = states.get(key), item = deps.queue.item(key, seq)
+      if (!s || !item) return
+      for (const record of item.records) if (record.kind === 'submitted') {
+        const id = coveredPairId(record)
+        s.proven.delete(id); s.pairs.delete(id); s.audits.delete(id)
+        for (const audit of s.audits.values()) audit.pending.delete(id)
+      }
+      for (let part = 1; part <= (item.fixed?.parts.length ?? 1); part++) s.parts.delete(partId(item, part))
+      s.legacy.delete(queueItemId(item))
     },
-    forget(key) { after.delete(key); retrySteps.delete(key); unknownRepeats.delete(key); heads.delete(key); clearHead(key) },
+    forget(key) { states.delete(key) },
   }
 }
-
 export type CoveredReconnectAction = 'legacy' | 'ok' | 'deferred' | 'restart-required'
 /** Session IDs guard conversation changes, not launches. A fresh finished
  * row permits resume; an unknown resume requires replacement-launch evidence.

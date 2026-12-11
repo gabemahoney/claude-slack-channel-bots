@@ -593,7 +593,7 @@ covered_regression_held_idle() {
     require_ci_image covered_regression_held_idle
     require_scenario_home covered_regression_held_idle
     local timing="$1" control="${SCENARIO_AD_ROOT}/bin/agent-director-busy-send.json"
-    local head='COVERED-IDLE-HELD-HEAD' next='COVERED-IDLE-QUEUED-NEXT' ts next_ts mark seq before now
+    local head='COVERED-IDLE-HELD-HEAD' next='COVERED-IDLE-HELD-NEXT' ts next_ts mark seq before now
     local overrides=(delivery_stuck_after_ms=8000)
     COV_IDLE_STUCK_CLASS="$(bun "${SCENARIO_FIXTURES}/fmk-texts.ts" DELIVERY_STUCK)"
     COV_IDLE_NOTICE_HEAD="$(bun "${SCENARIO_FIXTURES}/fmk-texts.ts" deliveryStuckNoticeHead)"
@@ -648,13 +648,21 @@ covered_regression_held_idle() {
             "${timing}" "$(count_log "${COV_IDLE_STUCK_CLASS}")" "$(covered_regression_idle_notice_count)"
     fi
     covered_regression_ready || fail 'covered idle row lost waiting/covered'
+    wait_until 15 'covered idle successor not held' jq -e '.message_count==2' "${control}"
     jq -es --argjson seq "${seq}" --slurpfile successor "${COV_DIR}/idle-next.json" '
         ([.[]|select(.seq==$seq and .kind=="submitted")]|length)==1 and
-        all(.[]; (.seq!=$successor[0].seq or .kind!="submitted") and .kind!="delivered")' \
-        "${COV_JOURNAL}" > /dev/null || fail 'covered idle successor escaped FIFO or held head completed'
-    jq -e '.message_count==1 and (.pairs|length)==1 and all(.pairs[];
-        .result.class=="held" and .result.final==false and .result.reason=="readiness_unknown" and
-        .result.wait.reason=="readiness_unknown")' "${control}" > /dev/null || fail 'covered idle lost the sole held Message'
+        ([.[]|select(.seq==$successor[0].seq and .kind=="submitted")]|length)==1 and
+        ([.[]|select(.kind=="submitted")]|length)==2 and
+        ([.[]|select(.kind=="submitted")|[.caller_uuid,.delivery_request_id]]|unique|length)==2 and
+        all(.[]; .kind!="delivered" and .kind!="sent" and .kind!="refused")' \
+        "${COV_JOURNAL}" > /dev/null || fail 'covered idle lost exact pending Pairs or delivered before release'
+    jq -e --slurpfile journal "${COV_JOURNAL}" --arg id "${COV_ID}" '.message_count==2 and (.pairs|length)==2 and
+        (.pairs as $pairs | all($journal[]|select(.kind=="submitted"); . as $intent |
+          $pairs[([$intent.caller_uuid,$intent.delivery_request_id]|tojson)] as $owned |
+          $owned.instance_id==$id and $owned.result.instance_id==$id and
+          $owned.result.caller_uuid==$intent.caller_uuid and $owned.result.request_id==$intent.delivery_request_id and
+          $owned.result.class=="held" and $owned.result.final==false and $owned.result.reason=="readiness_unknown" and
+          $owned.result.wait.reason=="readiness_unknown"))' "${control}" > /dev/null || fail 'covered idle lost an exact held Pair'
     covered_regression_idle_wire "${mark}"
     cp "${control}" "${COV_DIR}/idle-control.json"
     cp "${COV_JOURNAL}" "${COV_DIR}/head-history.json"
@@ -669,23 +677,35 @@ covered_regression_held_idle() {
 covered_regression_idle_wire() {
     require_ci_image covered_regression_idle_wire
     require_scenario_home covered_regression_idle_wire
-    local calls line at parent verb id words arg i sends=0 confirmations=0 args=()
+    local calls line at parent verb id words arg i caller request pair confirmed sends=0 confirmations=0 args=()
+    local -A seen=()
     calls="$(ad_cscb_calls "${COV_ID}" "$1" -)" || fail 'covered idle call projection failed'
     while IFS=$'\t' read -r line at parent verb id words; do
         [[ "${verb}" == send-keys ]] || continue
         sends=$(( sends + 1 ))
         _scenario_eval_words args "${words}" || fail 'covered idle call arguments do not decode'
+        caller=''; request=''; confirmed=0
         for (( i=0; i<${#args[@]}; i++ )); do
             arg="${args[i]}"
             case "${arg}" in
-                --instance-id|--text|--send-mode|--caller-uuid|--delivery-request-id) i=$(( i + 1 )) ;;
-                --confirmed-delivery=true) confirmations=$(( confirmations + 1 )) ;;
+                --caller-uuid) i=$(( i + 1 )); caller="${args[i]:-}" ;;
+                --delivery-request-id) i=$(( i + 1 )); request="${args[i]:-}" ;;
+                --instance-id|--text|--send-mode) i=$(( i + 1 )) ;;
+                --confirmed-delivery=true) confirmations=$(( confirmations + 1 )); confirmed=$(( confirmed + 1 )) ;;
                 --confirmed-delivery|--confirmed-delivery=*) fail 'covered idle serializer did not use explicit true confirmation' ;;
             esac
         done
+        (( confirmed == 1 )) || fail 'covered idle send lacks one native explicit confirmation flag'
+        [[ -n "${caller}" && -n "${request}" ]] || fail 'covered idle send lacks Pair identity'
+        pair="$(jq -nc --arg caller "${caller}" --arg request "${request}" '[$caller,$request]')"
+        [[ -z "${seen[${pair}]:-}" ]] || fail 'covered idle resent a held Pair'
+        seen["${pair}"]=1
+        jq -es --arg caller "${caller}" --arg request "${request}" \
+            '([.[]|select(.kind=="submitted" and .caller_uuid==$caller and .delivery_request_id==$request)]|length)==1' \
+            "${COV_JOURNAL}" > /dev/null || fail 'covered idle sent a foreign Pair'
     done <<< "${calls}"
-    (( sends == 1 )) || fail 'covered idle resent the head or sent the successor to AD'
-    (( confirmations == 1 )) || fail 'covered idle lacks one native explicit confirmation flag'
+    (( sends == 2 )) || fail 'covered idle resent a Pair or missed a held successor'
+    (( confirmations == 2 )) || fail 'covered idle lacks two native explicit confirmation flags'
     printf 'recorded: covered idle native serializer explicit confirmation verified persona=%s\n' "${COV_KEY}"
 }
 

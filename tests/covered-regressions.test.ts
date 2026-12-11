@@ -425,12 +425,17 @@ if [[ "$COV_HOLD_OUTCOME" == recovered ]]; then covered_regression_rename_recove
 
 // Execute the shell's actual jq programs: a weakened predicate must fail these
 // controls, rather than being hidden by a second implementation of the oracle.
-test.each(['valid', 'missing-intent', 'successor-sent', 'head-delivered'])('covered idle queue predicate: %s', mode => {
+test.each(['valid', 'missing-intent', 'missing-successor', 'duplicate-intent', 'same-pair', 'head-delivered', 'successor-delivered', 'typed'])('covered idle queue predicate: %s', mode => {
   const home = mkdtempSync(join(process.env.HOME!, 'covered-idle-queue-'))
   try {
-    const journal: object[] = mode === 'missing-intent' ? [] : [{ seq: 1, kind: 'submitted' }]
-    if (mode === 'successor-sent') journal.push({ seq: 2, kind: 'submitted' })
-    if (mode === 'head-delivered') journal.push({ seq: 1, kind: 'delivered' })
+    const journal = [{ seq: 1, kind: 'submitted', caller_uuid: 'caller', delivery_request_id: 'head' },
+      { seq: 2, kind: 'submitted', caller_uuid: 'caller', delivery_request_id: 'next' }]
+    if (mode === 'missing-intent') journal.shift()
+    if (mode === 'missing-successor') journal.pop()
+    if (mode === 'duplicate-intent') journal.push({ ...journal[0]! })
+    if (mode === 'same-pair') journal[1]!.delivery_request_id = 'head'
+    if (mode.endsWith('delivered')) journal.push({ ...journal[0]!, seq: mode === 'head-delivered' ? 1 : 2, kind: 'delivered' })
+    if (mode === 'typed') journal.push({ ...journal[0]!, kind: 'sent' })
     const successor = join(home, 'next.json')
     writeFileSync(successor, '{"seq":2}')
     const program = helper('covered_regression_held_idle').match(/jq -es --argjson seq [\s\S]*?'([\s\S]*?)'\s*\\\n\s*"\$\{COV_JOURNAL\}"/)![1]
@@ -444,15 +449,23 @@ test.each(['valid', 'missing-intent', 'successor-sent', 'head-delivered'])('cove
   } finally { rmSync(home, { recursive: true, force: true }) }
 })
 
-test.each(['valid', 'two-messages', 'two-pairs', 'final', 'wrong-wait'])('covered idle custody predicate: %s', mode => {
+test.each(['valid', 'one-message', 'extra-message', 'missing-pair', 'foreign-pair', 'foreign-instance', 'malformed', 'final', 'wrong-wait'])('covered idle custody predicate: %s', mode => {
   const home = mkdtempSync(join(process.env.HOME!, 'covered-idle-custody-'))
   try {
-    const pair = { result: { class: 'held', final: mode === 'final', reason: 'readiness_unknown',
-      wait: { reason: mode === 'wrong-wait' ? 'turn_running' : 'readiness_unknown' } } }
-    const config = { message_count: mode === 'two-messages' ? 2 : 1, pairs: mode === 'two-pairs' ? { a: pair, b: pair } : { a: pair } }
-    const program = helper('covered_regression_held_idle').match(/jq -e '(\.message_count[\s\S]*?)' "\$\{control\}"/)![1]
-    const run = spawnSync('jq', ['-e', program], { input: JSON.stringify(config), encoding: 'utf8',
-      env: hostSafeChildEnv(home, { tools: ['jq'] }) })
+    const journal = ['head', 'next'].map((request, i) => ({ kind: 'submitted', seq: i + 1, caller_uuid: 'caller', delivery_request_id: request }))
+    const pairs = Object.fromEntries(journal.map(intent => [JSON.stringify([intent.caller_uuid, intent.delivery_request_id]), {
+      instance_id: 'cscb_owned', result: { caller_uuid: intent.caller_uuid, request_id: intent.delivery_request_id,
+        instance_id: mode === 'foreign-instance' ? 'foreign' : 'cscb_owned', class: 'held', final: mode === 'final', reason: 'readiness_unknown',
+        wait: { reason: mode === 'wrong-wait' ? 'turn_running' : 'readiness_unknown' } },
+    }]))
+    if (mode === 'missing-pair') delete pairs[JSON.stringify(['caller', 'next'])]
+    if (mode === 'foreign-pair') pairs[JSON.stringify(['caller', 'next'])]!.result.request_id = 'foreign'
+    if (mode === 'malformed') delete (pairs[JSON.stringify(['caller', 'next'])]!.result as any).wait
+    writeFileSync(join(home, 'journal.jsonl'), journal.map(r => JSON.stringify(r)).join('\n') + '\n')
+    const config = { message_count: mode === 'one-message' ? 1 : mode === 'extra-message' ? 3 : 2, pairs }
+    const program = helper('covered_regression_held_idle').match(/jq -e --slurpfile journal [^\n]*'(\.message_count[\s\S]*?)' "\$\{control\}"/)![1]
+    const run = spawnSync('jq', ['-e', '--slurpfile', 'journal', join(home, 'journal.jsonl'), '--arg', 'id', 'cscb_owned', program], {
+      input: JSON.stringify(config), encoding: 'utf8', env: hostSafeChildEnv(home, { tools: ['jq'] }) })
     assertNoLeak({ stdout: run.stdout, stderr: run.stderr })
     expect(run.stderr).toBe('')
     expect(run.status).toBe(mode === 'valid' ? 0 : 1)
@@ -534,7 +547,7 @@ run_covered_regression() {
       const path = join(home, 'test-42-control.sh')
       writeFileSync(path, script)
       const run = spawnSync('bash', [path], { encoding: 'utf8', timeout: 1000,
-        env: hostSafeChildEnv(home, { tools: ['bash'] }) })
+        env: hostSafeChildEnv(home, { tools: ['bash', 'jq'] }) })
       assertNoLeak({ stdout: run.stdout, stderr: run.stderr })
       expect(run.error).toBeUndefined()
       expect(run.status).toBe(mode === 'pass' ? 0 : 1)
@@ -555,10 +568,11 @@ run_covered_regression() {
   })
 
 
-test.each(['explicit', 'bare', 'false', 'duplicate', 'text-only', 'none', 'two-sends'])(
-  'image wire observer requires one real confirmation argument: %s', mode => {
+test.each(['explicit', 'bare', 'false', 'duplicate', 'text-only', 'none', 'two-sends', 'missing-successor', 'foreign-pair'])(
+  'image wire observer requires two exact Pairs with native confirmations: %s', mode => {
     const home = mkdtempSync(join(process.env.HOME!, 'covered-idle-wire-'))
     try {
+      writeFileSync(join(home, 'journal.jsonl'), ['head', 'next'].map(request => JSON.stringify({ kind: 'submitted', caller_uuid: 'caller', delivery_request_id: request })).join('\n') + '\n')
       const decode = scenarioSource.match(/^_scenario_eval_words\(\) \{[\s\S]*?^\}/m)![0]
       const code = `set -euo pipefail
 mode="$1"
@@ -566,9 +580,9 @@ require_ci_image() { :; }; require_scenario_home() { :; }
 fail() { printf 'FAIL: %s\\n' "$1" >&2; exit 1; }
 ad_cscb_calls() {
     [[ "$mode" != none ]] || return 0
-    local words argv=(--instance-id own --text head --send-mode steer_turn)
+    local words argv=(--instance-id own --text head --send-mode steer_turn --caller-uuid caller --delivery-request-id head)
     case "$mode" in
-        explicit|two-sends) argv+=(--confirmed-delivery=true) ;;
+        explicit|two-sends|missing-successor|foreign-pair) argv+=(--confirmed-delivery=true) ;;
         bare) argv+=(--confirmed-delivery) ;;
         false) argv+=(--confirmed-delivery=false) ;;
         duplicate) argv+=(--confirmed-delivery=true --confirmed-delivery=true) ;;
@@ -577,15 +591,20 @@ ad_cscb_calls() {
     printf -v words '%q ' "\${argv[@]}"
     printf '1\\t1.0\\t123\\tget\\town\\t--instance-id own\\n'
     printf '2\\t2.0\\t123\\tsend-keys\\town\\t%s\\n' "\${words% }"
-    if [[ "$mode" == two-sends ]]; then printf '3\\t3.0\\t123\\tsend-keys\\town\\t%s\\n' "\${words% }"; fi
+    if [[ "$mode" != missing-successor ]]; then
+        if [[ "$mode" != two-sends ]]; then argv[9]=next; fi
+        if [[ "$mode" == foreign-pair ]]; then argv[9]=foreign; fi
+        printf -v words '%q ' "\${argv[@]}"
+        printf '3\\t3.0\\t123\\tsend-keys\\town\\t%s\\n' "\${words% }"
+    fi
 }
 ${decode}
 ${helper('covered_regression_idle_wire')}
-COV_ID=own; COV_KEY=own
+COV_ID=own; COV_KEY=own; COV_JOURNAL="$HOME/journal.jsonl"
 covered_regression_idle_wire 0
 `
       const run = spawnSync('bash', ['-c', code, 'wire-control', mode], { encoding: 'utf8', timeout: 1000,
-        env: hostSafeChildEnv(home, { tools: ['bash'] }) })
+        env: hostSafeChildEnv(home, { tools: ['bash', 'jq'] }) })
       assertNoLeak({ stdout: run.stdout, stderr: run.stderr })
       expect(run.error).toBeUndefined()
       expect(run.status).toBe(mode === 'explicit' ? 0 : 1)

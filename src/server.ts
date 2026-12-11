@@ -72,7 +72,7 @@ import { scrubProcessEnv } from './child-env.ts'
 import type { Client } from 'agent-director'
 import { createDeliveryEngines, createDeliveryLifecycle, type DeliveryEngines, type DeliveryLifecycle, type DeliveryEngineEvent } from './delivery-engine.ts'
 import { createDeliveryAdScope } from './delivery-ad-scope.ts'
-import { buildCoveredDeliveryBlockedNotice } from './covered-delivery.ts'
+import { buildCoveredDeliveryBlockedNotice, buildCoveredOrderBreakNotice } from './covered-delivery.ts'
 import { setDeliveryLifecycle, setDeliveryPersonaLookup, inspectPersonaUpgrade, isTagUpgradePending, hasNotConnectedEpisode, applyDeliveryOwnRowRead, handleDeliveryKeyError, handleDeliveryReadError, recoverDeliveryGone, refreshDeliveryTranscript } from './session-manager.ts'
 import type { WebClient } from '@slack/web-api'
 import { join, resolve } from 'path'
@@ -4074,6 +4074,7 @@ export async function main(): Promise<void> {
       noticeEpisodes.post(key, 'ad-delivery-unconfirmed', buildAdDeliveryUnconfirmedNotice(getAppliedPersona(key) ?? { key }))
     },
     onCoveredBlocked: (key, _reason, legacyTs) => { void personaNotifier.notify(key, buildCoveredDeliveryBlockedNotice(getAppliedPersona(key) ?? { key }, legacyTs)) },
+    onCoveredOrderBreak: (key, ts) => { void personaNotifier.notify(key, buildCoveredOrderBreakNotice(getAppliedPersona(key) ?? { key }, ts)) },
     onReadError: handleDeliveryReadError,
     isRestartPendingOrActive, scheduleRestart,
     recoverGone: recoverDeliveryGone,

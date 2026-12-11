@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { assertHistory, assertIdentity, assertReceived, assertSafeFallback, assertSwitched, assertUnlaunched, assertWaitingItem, selectRelease,
+import { assertHistory, assertHeldItems, assertIdentity, assertReceived, assertSafeFallback, assertSwitched, assertUnlaunched, assertWaitingItem, selectRelease,
   readLaunchOutcomes, sendOutcome, writeEvidence, publishControl, diagnoseSwitch, type SwitchSnapshot, type SwitchItem, type SwitchLife } from './integration/fixtures/agent-delivery-switch.ts'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
 import { runInFakeHome } from './test-helpers/fake-home-subprocess.ts'
@@ -59,21 +59,23 @@ function history(): SwitchSnapshot {
     const seq = i + 1, at = seq * 1000, text = `part ${expected.name}`, text_hash = hash(text)
     const common = { instance_id: s.row.instance_id, session_id: s.row.session_id, pid: life(seq < 3 ? 1 : seq < 6 ? 2 : 3).pid }
     const inputAt = expected.name === 'pretyped' || expected.name === 'prebusy' ? at + 200 : at + 1
-    s.queue.push({ kind: 'accepted', seq, channel: expected.channel, ts: expected.ts, received_at: at - 1 }, { kind: 'fixed', seq, parts: [text] })
-    const intent = { kind: 'submitted', seq, part: 1, attempt: 1, at, ...common, caller_uuid: `caller-${seq}`, delivery_request_id: `request-${seq}` }
-    if (expected.route === 'covered' || expected.name === 'pretyped') {
+    const switchedPair = ['pretyped', 'posttyped'].includes(expected.name)
+    const submittedAt = expected.name === 'posttyped' ? 3020 : at
+    s.queue.push({ kind: 'accepted', seq, channel: expected.channel, ts: expected.ts, received_at: submittedAt - 1 }, { kind: 'fixed', seq, parts: [text] })
+    const intent = { kind: 'submitted', seq, part: 1, attempt: 1, at: submittedAt, ...common, caller_uuid: `caller-${seq}`, delivery_request_id: `request-${seq}` }
+    if (expected.route === 'covered' || switchedPair) {
       s.queue.push(intent)
-      call(expected.name === 'pretyped' ? at + 1 : inputAt, ['--text', text, '--send-mode', 'steer_turn', '--confirmed-delivery=true', '--caller-uuid', intent.caller_uuid, '--delivery-request-id', intent.delivery_request_id])
+      call(switchedPair ? submittedAt + 1 : inputAt, ['--text', text, '--send-mode', 'steer_turn', '--confirmed-delivery=true', '--caller-uuid', intent.caller_uuid, '--delivery-request-id', intent.delivery_request_id])
       s.results.push({ ...intent, lookup: 'found', at: inputAt + 8, result: { caller_uuid: intent.caller_uuid, request_id: intent.delivery_request_id,
         ...common, class: 'delivered_confirmed', final: true, resend_safe: false, launch_token: `launch-${seq}` } })
     }
-    if (expected.name === 'pretyped') {
+    if (switchedPair) {
       const observation = s.results.at(-1)!
       observation.result = { ...observation.result, class: 'not_started', final: true, reason: 'delivery_switched', resend_safe: true, retry_with: 'new_id' }
       s.queue.push({ kind: 'refused', seq, attempt: 1, at: inputAt - 10 })
     }
     if (expected.route === 'typed') {
-      s.queue.push({ kind: 'sent', seq, part: 1, attempt: expected.name === 'pretyped' ? 2 : 1, send_kind: 'text', at: inputAt - 0.25,
+      s.queue.push({ kind: 'sent', seq, part: 1, attempt: switchedPair ? 2 : 1, send_kind: 'text', at: inputAt - 0.25,
         session_id: s.row.session_id, transcript_path: s.row.jsonl_path })
       call(inputAt, ['--text', text, '--no-enter=true'])
       call(inputAt + 1, ['--key', 'Enter'])
@@ -93,13 +95,15 @@ function held(): SwitchSnapshot {
   s.launchOutcomes = s.launchOutcomes.filter(o => o.at <= s.at)
   s.trail = s.trail.filter(t => Date.parse(t.ts) <= s.at)
   s.row.state = 'working'
-  s.items = s.items.slice(0, 3)
-  s.queue = s.queue.filter(r => r.seq < 3 || r.seq === 3 && ['accepted', 'fixed', 'submitted'].includes(r.kind))
-  s.hooks = s.hooks.filter(h => h.text_hash !== hash('part pretyped') && Number(h.at) < 4)
+  s.items = s.items.slice(0, 4)
+  s.queue = s.queue.filter(r => r.seq < 3 || [3, 4].includes(r.seq) && ['accepted', 'fixed', 'submitted'].includes(r.kind))
+  s.hooks = s.hooks.filter(h => ['part baseline', 'part openbusy'].map(hash).includes(h.text_hash))
   s.transcript = s.transcript.slice(0, 2)
-  s.results = s.results.slice(0, 3)
-  s.results[2]!.at = 3008
-  s.results[2]!.result = { ...s.results[2]!.result, class: 'held', final: false, resend_safe: false, launch_token: null }
+  s.results = s.results.slice(0, 4)
+  for (const [i, at] of [[2, 3008], [3, 3028]]) {
+    s.results[i]!.at = at
+    s.results[i]!.result = { ...s.results[i]!.result, class: 'held', final: false, resend_safe: false, launch_token: null }
+  }
   s.calls = s.calls.filter(c => c.at <= s.at)
   return s
 }
@@ -143,7 +147,9 @@ describe('Test 74 switch evidence', () => {
     await assertHistory(s)
     assertWaitingItem(held(), 'pretyped', true)
     assertSafeFallback(held(), s, 'pretyped')
-    assertUnlaunched(held(), held(), ['pretyped'], true)
+    assertUnlaunched(held(), held(), ['pretyped', 'posttyped'], true)
+    assertHeldItems(held(), ['pretyped', 'posttyped'])
+    assertSafeFallback(held(), s, 'posttyped')
   })
   test('independent reads can reverse sampled times without changing delivery or Launch proof', async () => {
     const s = history()
@@ -205,6 +211,29 @@ describe('Test 74 switch evidence', () => {
     else if (fault === 'order') s.queue.find(r => r.kind === 'refused')!.at = 9999
     else r[fault] = fault === 'final' || fault === 'resend_safe' ? false : 'wrong'
     expect(() => assertSafeFallback(held(), s, 'pretyped')).toThrow()
+  })
+  test.each(['unknown', 'foreign', 'missing-refusal', 'early-typed', 'missing-final'] as const)('second Held Pair retirement rejects %s', async fault => {
+    const before = held(), s = history()
+    const intent = s.queue.find(r => r.kind === 'submitted' && r.seq === 4)!
+    const observation = s.results.find(r => r.delivery_request_id === intent.delivery_request_id)!
+    if (fault === 'unknown') { observation.lookup = 'unknown'; delete observation.result }
+    if (fault === 'foreign') observation.result.request_id = 'foreign'
+    if (fault === 'missing-final') observation.result.final = false
+    if (fault === 'missing-refusal') s.queue = s.queue.filter(r => !(r.kind === 'refused' && r.seq === 4))
+    if (fault === 'early-typed') s.queue.find(r => r.kind === 'refused' && r.seq === 4)!.at = 5000
+    expect(() => assertSafeFallback(before, s, 'posttyped')).toThrow()
+    await expect(assertHistory(s)).rejects.toThrow()
+  })
+  test.each(['missing', 'unknown', 'foreign', 'same Pair', 'swapped order'] as const)('several Held Pairs rejects %s', fault => {
+    const s = held()
+    if (fault === 'missing') s.results.pop()
+    if (fault === 'unknown') s.results[3]!.lookup = 'unknown'
+    if (fault === 'foreign') s.results[3]!.result.instance_id = 'foreign'
+    if (fault === 'same Pair') {
+      const a = s.queue.find(r => r.kind === 'submitted' && r.seq === 3)!, b = s.queue.find(r => r.kind === 'submitted' && r.seq === 4)!
+      b.caller_uuid = a.caller_uuid; b.delivery_request_id = a.delivery_request_id
+    }
+    expect(() => assertHeldItems(s, fault === 'swapped order' ? ['posttyped', 'pretyped'] : ['pretyped', 'posttyped'])).toThrow()
   })
   test.each(['not-final-held', 'foreign-pair', 'worker-took-it'] as const)('waiting evidence rejects %s', fault => {
     const s = held()

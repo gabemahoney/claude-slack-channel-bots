@@ -29,7 +29,7 @@ test.each(['steer_turn', 'wait_turn'] as const)('%s busy-send shim drives held/F
   } finally { rmSync(home, { recursive: true, force: true }) }
 }, BUSY_SHIM_CONTROL_TEST_TIMEOUT_MS)
 
-test.each(['next_step', 'after_turn'] as const)('%s held-idle shim retains one Message through engine polls and keeps the successor queued', async timing => {
+test.each(['next_step', 'after_turn'] as const)('%s held-idle shim retains two Messages through engine polls without resubmitting either Pair', async timing => {
   const home = mkdtempSync('/tmp/busy-send-held-idle-home-')
   const captured: { stdout: string; stderr: string }[] = []
   let engine: Awaited<ReturnType<typeof makeEngineHarness>> | undefined
@@ -74,16 +74,20 @@ test.each(['next_step', 'after_turn'] as const)('%s held-idle shim retains one M
     expect(engine.errors).toEqual([])
     expect(engine.queue.openCount('alpha')).toBe(2)
     const config = JSON.parse(readFileSync(control, 'utf8'))
-    expect(config.message_count).toBe(1)
+    expect(config.message_count).toBe(2)
     expect(config.lookup_count).toBeGreaterThanOrEqual(2)
     const owned = Object.values(config.pairs) as { result: unknown }[]
-    expect(owned).toHaveLength(1)
-    expect(owned[0].result).toMatchObject({ class: 'held', final: false, reason: 'readiness_unknown', wait: { reason: 'readiness_unknown' } })
+    expect(owned).toHaveLength(2)
+    for (const pair of owned) expect(pair.result).toMatchObject({ class: 'held', final: false, reason: 'readiness_unknown', wait: { reason: 'readiness_unknown' } })
     expect((await client.get({ instance_id: 'cscb_alpha' })).state).toBe('waiting')
     const calls = readFileSync(join(home, 'agent-director-shim.log'), 'utf8').split('\n')
-    expect(calls.filter(line => line.includes('send-keys'))).toHaveLength(1)
+    const firstPair = engine.records().find(record => record.kind === 'submitted')!
+    const lookups = calls.filter(line => line.includes('get-delivery'))
+    expect(lookups.length).toBeGreaterThanOrEqual(2)
+    for (const lookup of lookups) expect(lookup).toContain(firstPair.delivery_request_id)
+    expect(calls.filter(line => line.includes('send-keys'))).toHaveLength(2)
     expect(calls.find(line => line.includes('send-keys'))).toContain('--confirmed-delivery=true')
-    expect(engine.records().filter(record => record.kind === 'submitted')).toHaveLength(1)
+    expect(engine.records().filter(record => record.kind === 'submitted')).toHaveLength(2)
     expect(engine.records().filter(record => record.kind === 'delivered')).toEqual([])
     // Fresh pairs keep these guards on the admission path (not idempotent
     // replay). Native true encoding must not admit false/malformed/missing
@@ -105,8 +109,8 @@ test.each(['next_step', 'after_turn'] as const)('%s held-idle shim retains one M
         ['missing-caller', 'missing-request'].includes(fault) ? 'missing custody identity' : 'missing confirmation')
     }
     const afterRefusals = JSON.parse(readFileSync(control, 'utf8'))
-    expect(afterRefusals.message_count).toBe(1)
-    expect(Object.keys(afterRefusals.pairs)).toHaveLength(1)
+    expect(afterRefusals.message_count).toBe(2)
+    expect(Object.keys(afterRefusals.pairs)).toHaveLength(2)
   } finally {
     await engine?.cleanup()
     assertNoLeak({ captured, errors: engine?.errors })

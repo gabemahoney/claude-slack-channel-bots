@@ -251,6 +251,8 @@ export interface DeliveryQueue {
   item(key: string, seq: number): QueueItem | undefined
   /** A fresh ordered array of deeply frozen per-item snapshots. */
   items(key: string): QueueItem[]
+  /** Covered intent order is journal order, independent of item sequence or time. */
+  submittedPairs?(key: string): readonly SubmittedRecord[]
   openCount(key: string): number
   /** A fresh ordered array of deeply frozen holds. Includes decisions whose
    * store is in progress, for stale-join retention. */
@@ -263,6 +265,8 @@ export interface DeliveryQueue {
     onCommitted?: (saved: readonly HoldResolution[]) => void): Promise<HoldResolution[]>
   /** Pending journal repair or an append storage failure suspends keys. Validation refusals preserve this state. */
   isWritable?(key: string): boolean
+  /** Retry a failed journal rollback without publishing a delivery outcome. */
+  retryPendingWrites?(key: string, current: () => boolean): Promise<void>
   /** A repaired replay is visible before its rewrite succeeds. Until then its
    * thread facts (`thread_join`, and holds judged against Thread Memory) are
    * not trusted; the loading turn that completes the repair recovers them. */
@@ -430,6 +434,7 @@ function microseconds(ts: string): bigint { const [s, f = ''] = ts.split('.'); r
 function formatMicros(us: bigint): string { return `${us / 1000000n}.${String(us % 1000000n).padStart(6, '0')}` }
 interface Journal extends AppendRollback {
   records: QueueRecord[]; nextSeq: number; lastInjected?: bigint; loaded: boolean; quarantineRollback?: AppendRollback
+  submitted: SubmittedRecord[]
   /** Captured once on disk replay, before any current-run acceptance. Not persisted. */
   recoveredThrough?: number
   /** Quarantine is durable; this replay must replace the source before writes. */
@@ -508,7 +513,7 @@ function acceptanceBlocked(dependencies: AcceptDependencies, member: AcceptMembe
     (member.reactionKey && dependencies.pendingReactions.has(reactionKeyString(member.reactionKey))) ||
     (member.decides && (member.thread ? dependencies.unknownThreads > 0 || dependencies.effectThreads.has(effectThreadKey(member.thread)) : dependencies.effects > 0)))
 }
-function emptyJournal(): Journal { return { records: [], nextSeq: 1, loaded: false, reminders: new Map(), items: new Map(), slackKeys: new Map(), reactionKeys: new Map(), holds: new Map(), openCount: 0, itemChanges: {} } }
+function emptyJournal(): Journal { return { records: [], submitted: [], nextSeq: 1, loaded: false, reminders: new Map(), items: new Map(), slackKeys: new Map(), reactionKeys: new Map(), holds: new Map(), openCount: 0, itemChanges: {} } }
 /** Queue snapshots contain only journal data (objects, arrays and scalars).
  * Freeze before descending so shared nested references are visited once. */
 function freezeSnapshot<T>(value: T): T {
@@ -575,6 +580,7 @@ export function createDeliveryQueue(options: DeliveryQueueOptions): ReplyReminde
   }
   function update(j: Journal, record: QueueRecord, replay = false): void {
     j.records.push(record); j.nextSeq = Math.max(j.nextSeq, record.seq + 1)
+    if (record.kind === 'submitted') j.submitted.push(record)
     if (!replay) indexRecord(j, record)
     if (record.kind === 'accepted') {
       const ts = 'compact' in record ? record.compact === 'allocation' ? record.injected_ts : undefined : injectedSource(record.source) ? record.ts : undefined
@@ -616,7 +622,7 @@ export function createDeliveryQueue(options: DeliveryQueueOptions): ReplyReminde
     return item
   }
   function indexHold(j: Journal, item: QueueItem): void {
-    if (item.hold?.state === 'unresolved') j.holds.set(item.accepted.seq, unresolvedEntry(item.hold.field, item.hold.kind, item.accepted.seq, item.accepted.channel!))
+    if (!isQueueItemClosed(item) && item.hold?.state === 'unresolved') j.holds.set(item.accepted.seq, unresolvedEntry(item.hold.field, item.hold.kind, item.accepted.seq, item.accepted.channel!))
     else j.holds.delete(item.accepted.seq)
   }
   function indexItem(j: Journal, item: QueueItem): void {
@@ -651,12 +657,13 @@ export function createDeliveryQueue(options: DeliveryQueueOptions): ReplyReminde
   }
   function rebuild(j: Journal): void {
     j.items = new Map(); j.itemChanges = {}; j.slackKeys = new Map(); j.reactionKeys = new Map(); j.reminders = new Map(); j.holds = new Map(); j.openCount = 0
+    j.submitted = j.records.filter((r): r is SubmittedRecord => r.kind === 'submitted')
     // Replay groups records once, rather than repeatedly copying a long
     // history of retypes for the same item.
-    for (const record of j.records) {
-      if (record.kind === 'accepted' || record.kind === 'reply-reminder') indexRecord(j, record)
-      else j.items.get(record.seq)?.records.push(record)
-    }
+    // Acceptances may follow their records in a recovered journal. Build the
+    // item index first without sorting the journal: submitted order is custody.
+    for (const record of j.records) if (record.kind === 'accepted' || record.kind === 'reply-reminder') indexRecord(j, record)
+    for (const record of j.records) if (record.kind !== 'accepted' && record.kind !== 'reply-reminder') j.items.get(record.seq)?.records.push(record)
     for (const [seq, previous] of j.items) {
       const item = summarize(previous.accepted, previous.records)
       indexItem(j, item)
@@ -715,8 +722,6 @@ export function createDeliveryQueue(options: DeliveryQueueOptions): ReplyReminde
       if (isAccepted(r)) seenAccept.add(r.seq)
       update(j, r, true)
     }
-    // Put accepted records first for recovery of valid out-of-order journal rows.
-    j.records.sort((a, b) => a.seq - b.seq || (isAccepted(a) ? -1 : isAccepted(b) ? 1 : 0))
     rebuild(j)
     j.recoveredThrough = j.nextSeq - 1
     if (damaged.length) {
@@ -836,6 +841,18 @@ export function createDeliveryQueue(options: DeliveryQueueOptions): ReplyReminde
       const threadJoinSaved = options.threadJoinSaved?.(key)
       const at = now(), retained: QueueRecord[] = []
       const retainedJoinItems = new Set<number>()
+      // A later completed Pair can still witness an Order Break when an
+      // earlier blocked/uncertain/refused part is recovered and resent. Keep
+      // that durable evidence until the earlier part finishes or is abandoned.
+      const retainedPairItems = new Set<number>()
+      let earlierUnfinishedPart = false
+      for (const intent of j.submitted) {
+        const item = j.items.get(intent.seq)
+        if (!item || item.abandoned || item.withdrawn) continue
+        const completed = item.records.some(r => r.kind === 'delivered' && r.part === intent.part)
+        if (!completed) earlierUnfinishedPart = true
+        else if (earlierUnfinishedPart && !item.records.some(r => r.kind === 'refused' && r.attempt === intent.attempt)) retainedPairItems.add(intent.seq)
+      }
       const queuedReminders = new Set(materialize(j).flatMap(item => item.accepted.reminder_for === undefined ? [] : [item.accepted.reminder_for]))
       for (const r of j.records) if (r.kind === 'accepted' && 'compact' in r && (r.compact === 'key' || r.compact === 'reaction-key') && at - r.received_at < QUEUE_KEY_KEEP_MS) retained.push(r)
       for (const item of materialize(j)) {
@@ -848,7 +865,7 @@ export function createDeliveryQueue(options: DeliveryQueueOptions): ReplyReminde
           // Closed content goes; only a fresh key fact stays, unless Thread Memory
           // still needs the join copy. Open items keep their full record, key included.
           const a = item.accepted
-          if (a.thread_join !== undefined && threadJoinSaved?.(a.channel!, a.thread_join) !== true) {
+          if (retainedPairItems.has(a.seq) || a.thread_join !== undefined && threadJoinSaved?.(a.channel!, a.thread_join) !== true) {
             retained.push(...item.records)
             retainedJoinItems.add(a.seq)
           } else if (at - a.received_at < QUEUE_KEY_KEEP_MS) {
@@ -885,6 +902,13 @@ export function createDeliveryQueue(options: DeliveryQueueOptions): ReplyReminde
       }
       // Preserve both sequence allocation and the injected microsecond watermark forever.
       retained.push({ v: 1, kind: 'accepted', seq: j.nextSeq - 1, compact: 'allocation', ...(j.lastInjected === undefined ? {} : { injected_ts: formatMicros(j.lastInjected) }) })
+      // Selection is per item, but rewriting must preserve physical intent
+      // order (a released Memory Hold can be submitted after later items).
+      const positions = new Map(j.records.map((record, index) => [record, index]))
+      const acceptPositions = new Map(j.records.flatMap((record, index) => isAccepted(record) ? [[record.seq, index] as const] : []))
+      const position = (record: QueueRecord): number => positions.get(record) ??
+        (record.kind === 'accepted' && !('compact' in record && record.compact === 'allocation') ? acceptPositions.get(record.seq) : undefined) ?? j.records.length
+      if (j.submitted.length) retained.sort((a, b) => position(a) - position(b))
       testSyncWorkEnd(selectionStart, 'queue-compact-selection', key)
       scope?.phase('queue-phase-stringify')
       const stringifyStart = testSyncWorkStart()
@@ -1293,7 +1317,9 @@ export function createDeliveryQueue(options: DeliveryQueueOptions): ReplyReminde
         if (!item) return 'unknown'
         if (item.delivered) return 'delivered'
         if (item.abandoned) return 'already-abandoned'
-        if (materialize(j).find(isOpenItem)?.accepted.seq !== seq) return 'not-head'
+        const abandonable = (candidate: QueueItem) => !isQueueItemClosed(candidate) &&
+          !(candidate.hold?.state === 'unresolved' && candidate.hold.kind === 'memory')
+        if (materialize(j).find(abandonable)?.accepted.seq !== seq) return 'not-head'
         const record: AbandonedRecord = { v: 1, kind: 'abandoned', seq, at }
         if (!isQueueRecord(record)) throw new Error('Invalid abandonment record')
         try { await durableAppend(path, Buffer.from(JSON.stringify(record) + '\n'), j) } catch (error) { storageFailed(error) }
@@ -1398,7 +1424,18 @@ export function createDeliveryQueue(options: DeliveryQueueOptions): ReplyReminde
       const item = journal(key).items.get(seq)
       return item ? snapshot(item) : undefined
     },
+    async retryPendingWrites(key, current) {
+      await serial(key, async () => {
+        if (!started || stopped || !current()) return
+        await load(key, undefined, current)
+        if (!current()) return
+        await reconcileRollback(pathFor(key), journal(key))
+        if (!current()) return
+        if (appendBlocked.delete(key)) event({ type: 'writable', key })
+      })
+    },
     items: key => materialize(journal(key)).map(snapshot),
+    submittedPairs: key => journal(key).submitted.map(record => Object.freeze({ ...record })),
     openCount: key => journal(key).openCount,
     unresolvedHolds(key) {
       const holds = new Map(journal(key).holds)

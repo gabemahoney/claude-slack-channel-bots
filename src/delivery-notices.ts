@@ -30,7 +30,8 @@ export function buildMessageNotSavedNotice(persona: string, sender: string): str
 export function buildMessageSavedAfterRetryNotice(persona: string, sender: string): string {
   return `:white_check_mark: *Message saved after retry* — the message from ${slack(sender)} for ${slack(persona)} was saved after a retry. No resend is needed.`
 }
-export function buildMessageAbandonedNotice(persona: string, sender: string): string {
+export function buildMessageAbandonedNotice(persona: string, sender: string, mayStillArrive = false): string {
+  if (mayStillArrive) return `:warning: *Message not delivered* — CSCB stopped delivering the message from ${slack(sender)} for ${escapeSlackControlCharacters(persona)}; its text is kept. It may still arrive because agent-director may already hold it.`
   return `:warning: *Message not delivered* — the message from ${slack(sender)} for ${escapeSlackControlCharacters(persona)} was not delivered. An operator stopped its delivery; its text is kept.`
 }
 export function buildStorageNoticeRecoveryLine(persona: string, identity: SlackKey, operation: 'edit' | 'correction', result: NoticeCorrectionOutcome): string {
@@ -304,7 +305,8 @@ export function createDeliveryReporting(deps: DeliveryReportingDeps) {
       protect(() => deps.log(buildMessageAbandonedLine(ref(key), item.accepted, event.at)))
       const head = heads.get(key), reported = head === undefined ? undefined : deps.queue.item(key, head)
       if (!reported || !isOpenItem(reported)) move(key)
-      const a = item.accepted, text = buildMessageAbandonedNotice(ref(key), a.user ?? a.bot_id ?? a.sender ?? 'unknown')
+      const mayStillArrive = item.records.some(r => r.kind === 'submitted' && !item.records.some(refusal => refusal.kind === 'refused' && refusal.attempt === r.attempt))
+      const a = item.accepted, text = buildMessageAbandonedNotice(ref(key), a.user ?? a.bot_id ?? a.sender ?? 'unknown', mayStillArrive)
       if (a.source === 'slack') protect(() => postAbandoned(key, a, text))
       else protect(() => deps.notify(key, text))
       return
