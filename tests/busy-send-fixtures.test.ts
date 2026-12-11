@@ -9,9 +9,10 @@ import { makeEngineHarness } from './test-helpers/delivery-engine.ts'
 import { makeStubClient } from './test-helpers/agent-director-stub.ts'
 import { AGENT_DELIVERY_VERSION } from './test-helpers/agent-director-versions.ts'
 
-// The complete shim/engine control took 1.1 s locally; the child's hang cap
-// leaves time for collection/cleanup within Bun's default 5 s test timeout.
-const BUSY_SHIM_CONTROL_TIMEOUT_MS = 4000
+// The 80 shim starts took up to 4.1 s on four contended CPUs; allow margin
+// in the child's hang guard and another 5 s for output and cleanup.
+const BUSY_SHIM_CONTROL_TIMEOUT_MS = 20000
+const BUSY_SHIM_CONTROL_TEST_TIMEOUT_MS = 25000
 test.each(['steer_turn', 'wait_turn'] as const)('%s busy-send shim drives held/Final, unknown recovery and the bounded hold through the production engine', sendMode => {
   const home = mkdtempSync('/tmp/busy-send-fixture-home-')
   try {
@@ -26,7 +27,7 @@ test.each(['steer_turn', 'wait_turn'] as const)('%s busy-send shim drives held/F
     expect(result.stdout).toContain('actual shim get from a legacy waiting row')
     expect(result.stdout).toContain(`wrong-mode refusal preserved empty custody (${sendMode})`)
   } finally { rmSync(home, { recursive: true, force: true }) }
-})
+}, BUSY_SHIM_CONTROL_TEST_TIMEOUT_MS)
 
 test.each(['next_step', 'after_turn'] as const)('%s held-idle shim retains one Message through engine polls and keeps the successor queued', async timing => {
   const home = mkdtempSync('/tmp/busy-send-held-idle-home-')
