@@ -13,7 +13,7 @@ import { jobContext, jobName, newState, placementProblem, recordedIsolation, run
 import { admitAndRun, collect, execute, hasRedaction, parseArgs, parseMergeArgs, runSchedLanes, writeVerdict } from '../scripts/sched-lanes/sched-lanes.ts'
 import { mergeVerdict, laneProblems, type Evidence } from '../scripts/sched-lanes/verdict.ts'
 import { burstIntegrityProblems } from '../scripts/sched-lanes/integrity.ts'
-import { CODEX_CI_ARGS, collectCollab, readCollabEvidence, proveCollabCommit, COLLAB_PROOF_PATHS, remoteDirectory, scanCopiedFiles, sshArgs, startCollab } from '../scripts/sched-lanes/collab1.ts'
+import { CODEX_CI_ARGS, collectCollab, readCollabEvidence, proveCollabCommit, COLLAB_PROOF_PATHS, remoteDirectory, scanCopiedFiles, sshArgs, stageCollabKit, startCollab } from '../scripts/sched-lanes/collab1.ts'
 import { buildBase, remoteFailureReason, requireKeylessEnvironment, verifyModel } from '../scripts/sched-lanes/collab1-remote.ts'
 import { runCollabPart } from '../scripts/sched-lanes/collab1-part.ts'
 import { makeResults } from './test-helpers/ci-run.ts'
@@ -33,6 +33,8 @@ const UNPINNED_ISOLATIONS: BurstIsolation[] = ['exclusive-parallel', 'exclusive-
 // Archive/pack/proof children allow 120 s; add 15 s (about 3x the measured max)
 // for remaining case work, scheduling, output and cleanup on a loaded host.
 const SLOW_DRIVER_CASE_TIMEOUT_MS = 120_000 + 15_000
+// Bound only a hung completion handshake; allow setup/launch their own guards.
+const COLLAB_LAUNCH_HANDSHAKE_TIMEOUT_MS = 10_000
 function scratch(): string { const root = mkdtempSync(join(tmpdir(), 'sched-lanes-test-')); roots.push(root); return root }
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }) })
 function plan(): Plan { return makePlan(repo, modules, { commit: sha, latest: '2.1.999', parts: [...PARTS], model: 'fixture/model', aiModel: 'fixture/ai', baseUrl: 'https://example.invalid' }) }
@@ -805,6 +807,17 @@ describe('scheduler evidence collection', () => {
 })
 
 describe('clean commit and collab1 operator boundary', () => {
+  test('collab1 staged real kit loads in a separate bun process', () => {
+    const root = scratch(), kit = join(root, 'kit')
+    stageCollabKit(repo, kit)
+    const loaded = Bun.spawnSync([process.execPath, '-e', 'await import(process.argv[1]); process.stdout.write("loaded\\n")', join(kit, 'collab1-remote.ts')], {
+      cwd: root, env: hostSafeChildEnv(root, { tools: [] }), stdout: 'pipe', stderr: 'pipe', timeout: 5000,
+    })
+    assertNoLeak({ stdout: loaded.stdout, stderr: loaded.stderr })
+    expect(loaded.exitCode).toBe(0)
+    expect(loaded.stdout.toString()).toBe('loaded\n')
+    expect(loaded.stderr.toString()).toBe('')
+  })
   test('archive imports and contexts use the commit, excluding uncommitted kit/source', async () => {
     const root = scratch()
     const commit = fixtureGit(repo, root, 'rev-parse', 'HEAD'), tree = archiveCommit(repo, commit, root)
@@ -877,7 +890,7 @@ describe('clean commit and collab1 operator boundary', () => {
     await startCollab({ async call(argv) { calls.push(argv); return { code: 0, text: '' } } }, remote, new Uint8Array(), '/fixture/kit', sha)
     const runner = `umask 022; export PATH="$HOME/.local/bin:$PATH"; exec bun "$HOME/${remote}/kit/collab1-remote.ts" "$HOME/${remote}" ${sha} ${CODEX_MODEL}`
     const launch = calls[2]![2]!
-    expect(launch).toBe(`chmod -R u=rwX,go=rX '${remote}/kit' && (nohup bash -lc '${runner}' >/dev/null 2>&1 </dev/null &)`)
+    expect(launch).toBe(`chmod -R u=rwX,go=rX '${remote}/kit' && (umask 077; nohup bash -lc '${runner}' >'${remote}/launch.log' 2>&1 </dev/null &)`)
     const syntax = Bun.spawnSync(['bash', '-n'], { stdin: Buffer.from(launch), env: hostSafeChildEnv(root, { tools: ['bash'] }), stdout: 'pipe', stderr: 'pipe', timeout: 5000 })
     expect(syntax.exitCode).toBe(0)
     // With no uploaded kit, permission preparation must fail before any launch.
@@ -910,6 +923,94 @@ describe('clean commit and collab1 operator boundary', () => {
     expect(source).toContain('mkdirSync(evidence, { recursive: true, mode: 0o700 })')
     expect(source).toContain("writeFileSync(join(root, 'manifest.json.tmp'), JSON.stringify(manifest) + '\\n', { mode: 0o600 })")
     assertNoLeak({ calls, observations: [syntax, missing, fixed, launched].map(r => ({ stdout: r.stdout, stderr: r.stderr })), mask: writtenFile(join(root, 'runner-mask')), args: writtenFile(join(root, 'runner-args')) })
+  })
+  test.skipIf(!mkfifoAvailable())('collab1 captured launch keeps failing bun output in a private remote launch.log (requires mkfifo)', async () => {
+    const root = scratch(), remote = remoteDirectory(sha, '1234567890abcdef'), calls: string[][] = []
+    const runDir = join(root, remote), bin = join(root, '.local/bin'), shims = join(root, 'shims')
+    mkdirSync(join(runDir, 'kit'), { recursive: true, mode: 0o700 })
+    mkdirSync(bin, { recursive: true }); mkdirSync(shims)
+    const finished = join(root, 'finished')
+    makeFifo(finished)
+    const token = fakeToken('', 'pre-start-failure')
+    writeFileSync(join(root, 'fake-output'), token, { mode: 0o600 })
+    writeFileSync(join(bin, 'bun'), '#!/bin/sh\ncat "$HOME/fake-output"\ncat "$HOME/fake-output" >&2\nprintf "finished\\n" > "$HOME/finished"\nexit 1\n', { mode: 0o755 })
+    // Preserve the scratch HOME instead of reading the host's login profiles.
+    writeFileSync(join(shims, 'bash'), '#!/bin/sh\n[ "$1" = "-lc" ] || exit 90\nexec /bin/bash -c "$2"\n', { mode: 0o755 })
+    await startCollab({ async call(argv) { calls.push(argv); return { code: 0, text: '' } } }, remote, new Uint8Array(), '/fixture/kit', sha)
+    const launched = Bun.spawnSync(['/bin/bash', '-c', calls[2]![2]!], {
+      cwd: root, env: hostSafeChildEnv(root, { tools: ['chmod', 'nohup', 'cat'], pathDirs: [shims] }), stdout: 'pipe', stderr: 'pipe', timeout: 5000,
+    })
+    expect(launched.exitCode).toBe(0)
+    const completed = Bun.spawnSync(['cat', finished], {
+      env: hostSafeChildEnv(root, { tools: ['cat'] }), stdout: 'pipe', stderr: 'pipe', timeout: COLLAB_LAUNCH_HANDSHAKE_TIMEOUT_MS,
+    })
+    assertNoLeak({ calls, stdout: launched.stdout, stderr: launched.stderr, completion: { stdout: completed.stdout, stderr: completed.stderr } })
+    expect(completed.exitCode).toBe(0)
+    expect(completed.stdout.toString()).toBe('finished\n')
+    expect(completed.stderr.toString()).toBe('')
+    const log = join(runDir, 'launch.log')
+    expect(existsSync(log)).toBe(true)
+    expect(statSync(runDir).mode & 0o777).toBe(0o700)
+    expect(statSync(log).mode & 0o777).toBe(0o600)
+    expect(readFileSync(log, 'utf8').split(token).length - 1).toBe(2)
+    expect(readdirSync(runDir).sort()).toEqual(['kit', 'launch.log'])
+  }, COLLAB_LAUNCH_HANDSHAKE_TIMEOUT_MS + 15_000)
+  test.each([
+    ['never started', false, null, 125, 8],
+    ['started and unfinished', true, null, 124, 1920],
+    ['started then completed', true, 10, 0, 10],
+    ['manifest at startup deadline', false, 8, 0, 8],
+    ['manifest already present', false, 0, 0, 0],
+  ] as const)('collab1 wait executes in bash: %s', async (_name, started, manifestAt, code, polls) => {
+    const root = scratch(), remote = remoteDirectory(sha, '1234567890abcdef'), calls: string[][] = []
+    const runDir = join(root, remote), manifest = '{"done":true}'
+    mkdirSync(runDir, { recursive: true })
+    if (started) writeFileSync(join(runDir, 'started'), '')
+    if (manifestAt === 0) writeFileSync(join(runDir, 'manifest.json'), manifest)
+    await expect(collectCollab({ async call(argv) { calls.push(argv); return { code: 255, text: '' } } }, remote, root)).rejects.toThrow()
+    // Only sleep is accelerated; execute the actual captured wait unchanged.
+    const sleep = `polls=0; sleep() { test "$1" = 15 || exit 99; polls=$((polls + 1)); printf '%s' "$polls" > polls; if test "$polls" = ${manifestAt ?? -1}; then printf '%s' '${manifest}' > '${remote}/manifest.json'; fi; }; `
+    const waited = Bun.spawnSync(['bash', '-c', sleep + calls[0]![2]!], {
+      cwd: root, env: hostSafeChildEnv(root, { tools: ['bash', 'seq', 'cat'] }), stdout: 'pipe', stderr: 'pipe', timeout: 5000,
+    })
+    assertNoLeak({ calls, stdout: waited.stdout, stderr: waited.stderr })
+    expect(waited.exitCode).toBe(code)
+    expect(waited.stdout.toString()).toBe(code === 0 ? manifest : '')
+    expect(waited.stderr.toString()).toBe('')
+    expect(existsSync(join(root, 'polls')) ? Number(readFileSync(join(root, 'polls'), 'utf8')) : 0).toBe(polls)
+    expect(calls).toHaveLength(1)
+    expect(calls[0]![2]).not.toContain('launch.log')
+  })
+  test.each([125, 124, 255, 1])('collab1 collection maps transport exit %s without returning remote text', async code => {
+    const root = scratch(), calls: string[][] = [], token = fakeToken('', 'wait-failure')
+    let caught: unknown
+    try { await collectCollab({ async call(argv) { calls.push(argv); return { code, text: token } } }, remoteDirectory(sha, '1234567890abcdef'), root) }
+    catch (error) { caught = error }
+    assertNoLeak({ caught, calls, output: writtenFile(root) })
+    expect(caught).toBeInstanceOf(Error)
+    expect((caught as Error).message).toBe(code === 125
+      ? 'collab1 runner never started; read launch.log in its run directory on collab1'
+      : 'collab1 unreachable or unfinished; verify operator SSH host key/bastion, then resume')
+    expect(calls).toHaveLength(1)
+    expect(readdirSync(root)).toEqual([])
+  })
+  test('collab1-part reports never-started refusal on stdout and failure.json without remote output', async () => {
+    const output = scratch(), tree = join(output, 'collab1-upload/tree'), calls: string[][] = []
+    mkdirSync(tree, { recursive: true })
+    const record = { commit: sha, remote: remoteDirectory(sha, '1234567890abcdef'), phase: 'started', treeHash: treeDigest(tree) }
+    saveJson(join(output, 'collab1-state.json'), record)
+    const token = fakeToken('', 'never-started-transport')
+    const result = await capturedDriver(output, () => runCollabPart([sha, '--output', output, '--resume'], {
+      async call(argv) { calls.push(argv); return { code: 125, text: token } },
+    }))
+    assertNoLeak({ result, calls, output: writtenFile(output) })
+    const reason = 'collab1 runner never started; read launch.log in its run directory on collab1'
+    expect(result).toEqual({ code: 1, stdout: `SCHED-LANES-COLLAB1 FAIL ${sha} ${reason}\n`, stderr: '' })
+    expect(JSON.parse(readFileSync(join(output, 'collab1-failure.json'), 'utf8'))).toEqual({ commit: sha, outcome: 'FAIL', reason })
+    expect(JSON.parse(readFileSync(join(output, 'collab1-state.json'), 'utf8'))).toEqual(record)
+    expect(calls).toHaveLength(1)
+    expect(calls[0]!.slice(0, 2)).toEqual(['ssh', 'gmahoney-collab1'])
+    expect(readdirSync(output).sort()).toEqual(['collab1-failure.json', 'collab1-state.json', 'collab1-upload'])
   })
   test('collection resumes the existing remote run without launching or copying an unsafe export', async () => {
     const root = scratch(), calls: string[][] = [], remote = remoteDirectory(sha, '1234567890abcdef')
@@ -2836,6 +2937,7 @@ describe('kit refusal literal reporting', () => {
     "collab1 SSH/archive failed; check operator host-key, bastion and reachability (no retry)",
     "collab1 SCP kit failed (no retry)",
     "collab1 launch unconfirmed; resume only, never relaunch",
+    "collab1 runner never started; read launch.log in its run directory on collab1",
     "collab1 unreachable or unfinished; verify operator SSH host key/bastion, then resume",
     "collab1 manifest missing or malformed",
     "collab1 manifest identity differs",

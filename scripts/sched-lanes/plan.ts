@@ -125,6 +125,7 @@ const PLANNING_REFUSALS = [
   'collab1 proof requires two commits', 'Invalid collab1 run identity',
   'collab1 SSH/archive failed; check operator host-key, bastion and reachability (no retry)',
   'collab1 SCP kit failed (no retry)', 'collab1 launch unconfirmed; resume only, never relaunch',
+  'collab1 runner never started; read launch.log in its run directory on collab1',
   'collab1 unreachable or unfinished; verify operator SSH host key/bastion, then resume',
   'collab1 manifest missing or malformed', 'collab1 manifest identity differs', 'collab1 export hash missing',
   'Existing collab1 evidence differs; never overlay it', 'collab1 SCP evidence failed', 'Incomplete collab1 evidence transfer',
