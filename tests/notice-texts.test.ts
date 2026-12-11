@@ -1,3 +1,4 @@
+import { CONFLICT_NOTICE_HUMAN_ONLY_LINE } from '../src/conflict-latch.ts'
 /**
  * notice-texts.test.ts — The notice catalogue: every exported catalogued notice
  * builder and every other server notice posted to Slack, rendered for every
@@ -125,6 +126,7 @@ import {
   teardownKillRefusalNoticeText,
   type KillFailure,
 } from '../src/checked-kill.ts'
+import * as deliveryErrors from '../src/ad-error-class.ts'
 import { CLEAR_LATCH_COMMAND, CLEAR_LATCH_ROUTE } from '../src/clear-latch.ts'
 import {
   cleanRestartNotRestartedAlert,
@@ -763,13 +765,18 @@ function notConnectedVariants(): readonly (readonly [label: string, notice: NotC
 }
 
 describe('b.r6d C5/T3 covered notice identity', () => {
-  test('b.cy9 legacy hold names the exact Slack ts and operator recovery without message text', () => {
+  test('b.sj1 legacy hold pins the Head identity and human recovery guide without a command', () => {
     const ts = '1797000043.173039'
-    const text = (buildCoveredDeliveryBlockedNotice as (p: typeof PERSONA, ts?: string) => string)(PERSONA, ts)
+    const text = buildCoveredDeliveryBlockedNotice(PERSONA, ts)
     expect(text).toContain(ts)
-    expect(text).toContain(`claude-slack-channel-bots abandon-message ${KEY} ${ts}`)
+    expect(text).toContain('CSCB')
+    expect(text).toContain('has kept the queued message')
+    expect(text).toMatch(/won['’]t resend|will not resend/i)
     expect(text).toContain('terminal')
-    expect(buildCoveredDeliveryBlockedNotice(PERSONA)).not.toContain('abandon-message')
+    expect(text).toContain('draft')
+    expect(text).toBe(`:warning: Delivery to persona ${renderPersonaRef(PERSONA.name, KEY)} is blocked by unresolved legacy input at Slack ts ${ts}. CSCB has kept the queued message and will not resend it automatically. The operator must check the bot terminal and any leftover draft. See the held-legacy entry in docs/troubleshooting.md for recovery. ${CONFLICT_NOTICE_HUMAN_ONLY_LINE}`)
+    expect(text).toMatch(HUMAN_ONLY_SENTENCE)
+    expect(text).not.toMatch(/abandon[-_ ]?message|clear[-_ ]?latch/i)
     assertNoLeak(text)
   })
   test.each([buildCoveredRestartNotice, buildCoveredDeliveryBlockedNotice, buildCoveredRecoveryUnconfirmedNotice])('%s uses configured rendered identity and key-only fallback', builder => {
@@ -797,8 +804,47 @@ const DELIVERY_STUCK_REASONS: readonly (DeliveryStuckReason | 'covered-held')[] 
   'relay-off', 'mcp', 'refused', 'transcript',
   'queue-unwritable', 'not-taken-in', 'dialog-hold', 'covered-held',
 ]
+// SR-16 reason families share the catalogue and all of its privacy/command audits.
+const STALL_TS = '1797000043.173039'
+const hostileStallError = () => Object.assign(new Error(`${sentinelInMessage('stall')} /private/stall/path`), {
+  name: `abandon-message ${LEAK_SENTINEL}`, stack: `/private/stall/stack ${LEAK_SENTINEL}`,
+})
+function stallErrorClass(error: unknown): string {
+  const classify = Reflect.get(deliveryErrors, 'deliveryStallErrorClassOf')
+  // Keep regression-first catalogue collection runnable before the export lands.
+  return typeof classify === 'function' ? classify(error) : 'unimplemented-error-class'
+}
+const STALL_REASON_CASES = [
+  { label: 'typed marker', reason: () => ({ kind: 'wait', engine: 'marker' }), token: 'marker' },
+  ...['readiness_unknown', 'turn_running', 'compaction', 'dialog', 'agent_starting', 'launch_ended'].map(adWait => ({
+    label: `covered ${adWait}`, reason: () => ({ kind: 'wait', engine: 'covered-held', adWait }), token: `covered-held; agent-director wait=${adWait}`,
+  })),
+  { label: 'covered none', reason: () => ({ kind: 'wait', engine: 'covered-held' }), token: 'covered-held; agent-director wait=none' },
+  { label: 'covered unknown', reason: () => ({ kind: 'wait', engine: 'covered-held', adWait: `hostile ${sentinelInMessage('wait')} /private/wait abandonMessage` }), token: 'covered-held; agent-director wait=unknown' },
+  { label: 'prepare', reason: () => ({ kind: 'wait', engine: 'state', detail: 'prepare' }), token: 'state (prepare)' },
+  { label: 'receipt-only', reason: () => ({ kind: 'wait', engine: 'held', detail: 'receipt-only' }), token: 'held (receipt-only)' },
+  ...[
+    ['Error', () => new Error(sentinelInMessage('error'))],
+    ['TypeError', () => new TypeError(sentinelInMessage('type'))],
+    ['RangeError', () => new RangeError(sentinelInMessage('range'))],
+    [AD_ERROR_CLASS_CONFLICT, () => errTmuxSessionConflict('spawn', 'leftover', 'safe-stall-session')],
+    [AD_ERROR_CLASS_UNAVAILABLE, () => errTmuxKillFailed('safe-stall-session', 'outlived-exit-wait', [])],
+    ['hostile Error', hostileStallError],
+    ['thrown string', () => sentinelInMessage('thrown')],
+  ].map(([label, make]) => ({ label: String(label),
+    reason: () => ({ kind: 'error', errorClass: stallErrorClass((make as () => unknown)()) }),
+    token: `error=${label === 'hostile Error' ? 'Error' : label === 'thrown string' ? 'unknown-error' : label}` })),
+]
+const STALL_VARIANTS = STALL_REASON_CASES.flatMap(reason => [false, true].flatMap(partial => [PERSONA, { key: KEY }].map((persona, index) => ({
+  variant: `SR-16 ${reason.label}, partial=${partial}, persona=${index}`, token: reason.token, partial,
+  render: () => Reflect.apply(buildDeliveryStuckNotice, undefined, [('name' in persona ? renderPersonaRef(persona.name, KEY) : `persona=${KEY}`), KEY,
+    2, DELIVERY_STUCK_AFTER_MS, 'covered-held', 3, partial, undefined,
+    { ts: STALL_TS, stallMs: DELIVERY_STUCK_AFTER_MS, reason: reason.reason() }]),
+}))))
+
 function deliveryEntries(): NoticeEntry[] {
   return [
+    ...STALL_VARIANTS.map(row => entry("common", buildDeliveryStuckNotice.name, row.variant, row.render)),
     entry("common", buildMessageNotSavedNotice.name, 'store failed', () => buildMessageNotSavedNotice(PERSONA.name, 'U0SENDER1')),
     entry("common", buildMessageSavedAfterRetryNotice.name, 'exact retry saved', () => buildMessageSavedAfterRetryNotice(PERSONA.name, 'U0SENDER1')),
     ...DELIVERY_STUCK_REASONS.map((reason) => entry("common", buildDeliveryStuckNotice.name, reason, () =>
@@ -1454,7 +1500,7 @@ describe('the notice catalogue is complete (to, and every named Slack notice)', 
     expect(variantsOf('ONSET_TEMPLATES')).toEqual(expect.arrayContaining(OUTAGE_CLASS_ORDER.map((outage) => `${outage} onset`)))
     expect(variantsOf(buildNotConnectedNotice.name)).toEqual(notConnectedVariants().map(([label]) => label))
     expect(new Set(notConnectedVariants().map(([, notice]) => notice.reason))).toEqual(new Set(['blocked-on-prompt', 'auto-restart-disabled']))
-    expect(variantsOf(buildDeliveryStuckNotice.name)).toEqual([...DELIVERY_STUCK_REASONS, ...DELIVERY_STUCK_REASONS.map(reason => `${reason} with partial receipt`)])
+    expect(variantsOf(buildDeliveryStuckNotice.name)).toEqual([...STALL_VARIANTS.map(row => row.variant), ...DELIVERY_STUCK_REASONS, ...DELIVERY_STUCK_REASONS.map(reason => `${reason} with partial receipt`)])
     expect(variantsOf(buildMessageNotTakenInNotice.name)).toEqual(['unconfirmed first retype', 'unconfirmed first retype with partial receipt'])
     expect(variantsOf(buildMessagesWaitingNotice.name)).toEqual([...MESSAGES_WAITING_STATES])
     expect(variantsOf(runPersonaStorageCheck.name, runJsonlPersistenceSafeguard.name)).toEqual([JSONL_NON_PERSISTENT, JSONL_ROTATED])
@@ -1630,14 +1676,29 @@ test.each([...RECONNECT_REFUSAL_NOTICE_CAUSES])('b.1w4 C %s refusal notice state
   assertNoLeak(text)
 })
 
-test('operator abandonment is named only in the covered legacy hold recovery variant', () => {
+test.each(STALL_VARIANTS)('$variant names the Head and safe structured reason', row => {
+  const text = row.render()
+  expect(text).toContain(STALL_TS)
+  expect(text).toContain(row.token)
+  expect(text.includes('The text arrived cut off; the full message is still queued.')).toBe(row.partial)
+  expect(text).not.toContain('/private/')
+  if (!row.variant.includes('covered readiness_unknown')) expect(text).toContain('CSCB has kept the queued message. See the Delivery stuck entry in docs/troubleshooting.md.')
+  assertNoLeak(text)
+})
+
+test.each(['abandon-message', 'abandon_message', 'abandon message', 'abandonMessage', '/abandon-message',
+  'clear-latch', 'clear_latch', 'clear latch', 'clearLatch', '/clear-latch'])(
+  'the blanket recovery-command rule catches %s', term => {
+    expect(term.match(/(?:abandon[-_\s]*message|clear[-_\s]*latch)/gi)).toHaveLength(1)
+  })
+
+test('no catalogued Slack notice spells either operator recovery command in any variant', () => {
   expect(typeof abandonmentNotices.buildMessageAbandonedNotice).toBe('function')
   const entries = NOTICE_CATALOGUE.filter(e => e.builder === 'buildMessageAbandonedNotice')
   expect(entries.map(e => e.variant)).toEqual(['operator abandonment', 'operator abandonment with untrusted sender', ...ABANDON_CONFIGURED_NAMES.map(n => n.label)])
   for (const notice of NOTICE_CATALOGUE) {
     const text = notice.render()
-    const legacyHold = notice.builder === buildCoveredDeliveryBlockedNotice.name && notice.variant.startsWith('legacy hold persona ')
-    expect(text.match(/abandon[-_ ]?message/gi) ?? []).toEqual(legacyHold ? ['abandon-message'] : [])
+    expect(text.match(/(?:abandon[-_\s]*message|clear[-_\s]*latch)/gi) ?? []).toEqual([])
     assertNoLeak(withoutConfiguredSpans(text, notice.configuredSpans), titleOf(notice))
   }
 })

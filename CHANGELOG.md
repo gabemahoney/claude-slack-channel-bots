@@ -21,7 +21,8 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
 
 ### Fixed
 
-- A covered message held while agent-director reports the bot idle now raises one *Delivery stuck* notice after five minutes for eligible waits. Its `covered-held` reason and `ad_wait` log field identify the wait; a human checks agent-director's state and errors.log, then restarts the persona's bot to re-arm its wake. See [eligible waits and remedy](skills/debug-slack-channel-bots/SKILL.md#delivery-stuck-1).
+- Every Typed or Busy Send head stalled for 300 seconds without delivery progress now raises one *Delivery stuck* notice naming the head's Slack timestamp and reason, including `turn_running`, preparation failures and safe error classes. Existing notices take precedence when they report that head first; later progress rearms reporting. A still-stalled head reports once more after a CSCB restart, with durable covered blocks repeating their blocked notice at the first check. See [Delivery stuck](docs/troubleshooting.md#delivery-stuck) (b.sj1).
+- The held-legacy blocked notice names the Slack timestamp and points to [Held legacy input](docs/troubleshooting.md#held-legacy-input) for the human terminal/draft check and recovery. It no longer spells the operator-only command; CSCB keeps the message without automatic resend (b.sj1).
 - Healthy launches and resumes no longer raise a false `Held: launch start not recorded` notice during agent-director's settle window. A reported-in row clears an existing hold immediately and wakes queued delivery; messages stay queued while held.
 
   The notice describes the confirmation and clear conditions without asserting an old-writer cause. The maintained [post-install check](docs/migration.md#step-10-start-the-new-cscb) explains the settle window.

@@ -183,6 +183,10 @@ export class QueueNotWithdrawable extends Error {}
 /** A preparation caller or its service eligibility ended before a write began. */
 export class QueueAppendCancelled extends Error {}
 export function isOpenItem(item: QueueItem): boolean { return !isQueueItemClosed(item) && (!item.hold || item.hold.state === 'released') }
+/** SR-16 reporting includes a blocking Post Hold, but passes unresolved Memory Holds. */
+export function isDeliveryStallItem(item: QueueItem): boolean {
+  return !isQueueItemClosed(item) && !(item.hold?.kind === 'memory' && item.hold.state !== 'released')
+}
 export function itemOpenedAt(item: QueueItem): number { return (item.hold?.state === 'released' ? item.hold.at : undefined) ?? item.accepted.released_at ?? item.accepted.received_at }
 /** The kind of a timed store: an ordinary acceptance or one holding on a Post or Memory Hold. */
 export type QueueStoreKind = 'accepted' | 'post-hold' | 'memory-hold'
@@ -438,13 +442,35 @@ interface Journal extends AppendRollback {
   reactionKeys: Map<string, AcceptedRecord | QueueReactionKeyRecord>; openCount: number
   holds: Map<number, UnresolvedHold>
   itemChanges: ItemChange
+  itemPublication: ItemPublication
 }
 /** Forward-only changes: the queue retains only the tail. A reader retains
  * changes since its last read, and dropping it requires no unsubscribe. */
 interface ItemChange { next?: ItemChange; seq?: number }
+/** A persona's listeners outlive replacement of its replayed journal. */
+interface ItemPublication { watchers: Set<() => void>; pending: boolean }
 // Key by the item reader so adapters that forward/copy the queue's methods
 // retain its index without extending the DeliveryQueue interface.
 const itemSources = new WeakMap<DeliveryQueue['item'], (key: string) => Journal>()
+/** Observe published local queue facts, coalesced outside the durable writer.
+ * Adapters preserving `item` preserve this seam, just like the change reader. */
+export function watchQueueItems(queue: DeliveryQueue, key: string, changed: () => void): (() => void) | undefined {
+  const watchers = itemSources.get(queue.item)?.(key).itemPublication.watchers
+  if (!watchers) return undefined
+  watchers.add(changed)
+  return () => { watchers.delete(changed) }
+}
+function notifyItemWatchers(journal: Journal): void {
+  const publication = journal.itemPublication
+  if (!publication.watchers.size || publication.pending) return
+  publication.pending = true
+  queueMicrotask(() => {
+    publication.pending = false
+    for (const changed of publication.watchers) {
+      try { changed() } catch { /* observers cannot change durable outcomes */ }
+    }
+  })
+}
 /** Internal incremental reader for the engine; DeliveryQueue's public read
  * contract stays unchanged. Injected queues without the index use full reads. */
 export function createQueueItemReader(queue: DeliveryQueue, key: string): () => { reset: boolean; items: QueueItem[] } {
@@ -508,7 +534,7 @@ function acceptanceBlocked(dependencies: AcceptDependencies, member: AcceptMembe
     (member.reactionKey && dependencies.pendingReactions.has(reactionKeyString(member.reactionKey))) ||
     (member.decides && (member.thread ? dependencies.unknownThreads > 0 || dependencies.effectThreads.has(effectThreadKey(member.thread)) : dependencies.effects > 0)))
 }
-function emptyJournal(): Journal { return { records: [], nextSeq: 1, loaded: false, reminders: new Map(), items: new Map(), slackKeys: new Map(), reactionKeys: new Map(), holds: new Map(), openCount: 0, itemChanges: {} } }
+function emptyJournal(): Journal { return { records: [], nextSeq: 1, loaded: false, reminders: new Map(), items: new Map(), slackKeys: new Map(), reactionKeys: new Map(), holds: new Map(), openCount: 0, itemChanges: {}, itemPublication: { watchers: new Set(), pending: false } } }
 /** Queue snapshots contain only journal data (objects, arrays and scalars).
  * Freeze before descending so shared nested references are visited once. */
 function freezeSnapshot<T>(value: T): T {
@@ -557,6 +583,13 @@ export function createDeliveryQueue(options: DeliveryQueueOptions): ReplyReminde
     let j = journals.get(key)
     if (!j) { j = emptyJournal(); journals.set(key, j) }
     return j
+  }
+  function publishJournal(key: string, j: Journal): void {
+    // Replay builds privately; subscribe only when its facts become readable.
+    // Keep both listeners and a queued notification across either recovery path.
+    j.itemPublication = journal(key).itemPublication
+    journals.set(key, j)
+    notifyItemWatchers(j)
   }
   function serial<T>(key: string, work: () => T | Promise<T>): Promise<T> {
     // Later acceptances must not join a group queued ahead of this work.
@@ -623,6 +656,7 @@ export function createDeliveryQueue(options: DeliveryQueueOptions): ReplyReminde
     j.items.set(item.accepted.seq, item)
     j.itemChanges.seq = item.accepted.seq
     j.itemChanges = j.itemChanges.next = {}
+    notifyItemWatchers(j)
   }
   function indexRecord(j: Journal, record: QueueRecord): void {
     if (record.kind === 'reply-reminder') { j.reminders.set(record.seq, record); return }
@@ -737,12 +771,12 @@ export function createDeliveryQueue(options: DeliveryQueueOptions): ReplyReminde
       // Rewriting also persists unknown-send markers atomically with removal of
       // the damage; truncating a torn send alone would lose that evidence.
       j.pendingRecovery = true
-      journals.set(key, j)
+      publishJournal(key, j)
       await finishRecovery(key, j, scope, current)
       return
     }
     j.loaded = true
-    journals.set(key, j)
+    publishJournal(key, j)
     if (current()) loadedAfterStart(key)
   }
   async function finishRecovery(key: string, stored: Journal, scope?: TestSyncWorkScope, current: () => boolean = () => true): Promise<void> {

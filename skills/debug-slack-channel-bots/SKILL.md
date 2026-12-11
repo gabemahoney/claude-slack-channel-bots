@@ -559,9 +559,9 @@ evidence may no longer qualify after restart.
 ### `delivery-stuck`
 
 - **Line:** `[slack] delivery-stuck: persona="<name>" (key=<key>) source=<source> chat_id="<chat>" ts="<ts>" sender_id="<sender>" reason=<reason> age_ms=<ms>`
-- **Covered hold:** With `reason=covered-held`, the onset line appends `ad_wait=<wait>` after `age_ms`; the wait comes from agent-director's non-final delivery outcome. See [Delivery stuck](#delivery-stuck-1) for eligible waits and the remedy.
-- **Meaning:** The message CSCB is delivering has waited over five minutes in a reportable blocked state. That is usually the oldest waiting message; if an earlier held thread reply is released while a later message is already being delivered, it is that later message until it is confirmed or [durably abandoned by the operator](#abandoning-a-stuck-head) (see [Delivery notices](#delivery-notices)).
-- **Cause:** The reason identifies the current obstacle to typing or confirming that message. `chat_id`, `ts`, `sender_id` and `age_ms` are all that message's.
+- **Covered hold:** With `reason=covered-held`, the onset line appends `ad_wait=<wait>` after `age_ms`; the wait comes from that Head's agent-director delivery outcome, including `turn_running`, or `none`/`unknown`. A thrown error instead logs `reason=error error_class=<class> age_ms=<ms>`. See [Delivery stuck](#delivery-stuck-1) for reasons and recovery.
+- **Meaning:** The first open message in queue order (the Head) has made no delivery progress for 300 seconds. The Head can differ from the item currently being typed; unresolved Memory Holds and closed items are excluded, while blocked items and unresolved Post Holds remain eligible.
+- **Cause:** The engine wait, safe detail or error class identifies the current obstacle. `chat_id`, `ts`, `sender_id` and `age_ms` belong to the Head; age is context, not the stall timer. A new durable delivered part anywhere in this persona's queue, or the Head closing, ends the Stall; changing waits or repeated errors do not.
 - **Fix:** Follow the matching reason under **Delivery stuck** below. Nothing behind it skips ahead automatically; [operator abandonment](#abandoning-a-stuck-head) is the last resort for an undeliverable head.
 
 ### `queue-record-unreadable`
@@ -2273,7 +2273,7 @@ a message whose outcome is unknown.
 | `lookup-retention_expired` | Lookup retention expired. CSCB keeps its existing warning and lookup-only checks every 60 seconds. |
 | `cant_send:…: same-pair repeat refused; original outcome unknown` | A safe capacity/coverage refusal of a repeat consumes its budget and backs off. It does not prove that the original submission was refused and permits no new ID or raw-key fallback. |
 | `cant_send:…`, `final-…`, or `CSCB bug: malformed covered …` | The attempt is retained as blocked. Report repair-required or malformed calls with the log lines; unchanged retries are disabled. |
-| `unresolved legacy input: covered delivery held for operator review seq=<seq> ts=<ts>` | A previous ordinary send is ambiguous: the same or a missing session, an unknown outcome, or a retained input-custody block. Keep the journal and quarantine files; do not replay it. The blocked notice names the Slack ts and the operator's exact [`abandon-message`](#abandoning-a-stuck-head) recovery after checking the terminal/composer. Once the covered row is observed, retained input custody, an input hold or lack of readiness to send does not suppress this notice. A plain send to another known session, with no unknown outcome or input-custody block, is released into covered delivery at the new Launch. |
+| `unresolved legacy input: covered delivery held for operator review seq=<seq> ts=<ts>` | A previous ordinary send is ambiguous: the same or a missing session, an unknown outcome, or a retained input-custody block. Keep the journal and quarantine files; do not replay it. The blocked notice names the Slack ts and points to [Held legacy input](../../docs/troubleshooting.md#held-legacy-input) for the human terminal/draft check and recovery; it names no operator command. Once the covered row is observed, retained input custody, an input hold or lack of readiness to send does not suppress this notice. A plain send to another known session, with no unknown outcome or input-custody block, is released into covered delivery at the new Launch. |
 | `damaged-submission` | The submission identity is uncertain. Keep the journal and any quarantine file for investigation; do not replay it. |
 
 The held info line has the prefix `[slack] delivery persona=<key>: ` and logs
@@ -2293,17 +2293,17 @@ zero as well as the normal working-to-waiting observation. Missing data is
 not zero. Once a release with `submitted` and `submission-blocked` queue
 records has run, going back to an older CSCB is unsupported.
 
-*Delivery stuck* and *Messages waiting* report on the message CSCB is
-delivering, or will deliver next: the age they show, and the typing count in a
-`not-taken-in` remedy, are that message's. Their count covers every accepted
-message waiting; held thread replies are not counted until released, and a
-released reply's age counts from its release.
+*Messages waiting* follows the item CSCB is delivering or will deliver next.
+Its age and count exclude unresolved thread holds; a released reply's age
+counts from release. If an earlier held reply is released during a later
+item's delivery, the notice continues to follow that in-flight item.
 
-The reported message is usually the oldest. But if an earlier held reply is
-released while a later message is already being delivered, CSCB continues that
-later message first, and the notices report it until it is confirmed or
-[durably abandoned by the operator](#abandoning-a-stuck-head); the released
-reply follows under the normal delivery gates.
+*Delivery stuck* names the first open item in queue order (the Head), even
+when the engine is finishing another item. It excludes unresolved Memory
+Holds and closed items, but includes unresolved Post Holds and operator-blocked
+items. Its queue age is context; the no-progress interval controls reporting.
+
+Neither notice changes delivery order or grants keys.
 
 ### Message not saved
 
@@ -2352,47 +2352,60 @@ This notice, including `covered-held`, is posted to the persona's
 message came from.
 
 ```text
-:warning: *Delivery stuck* — 2 message(s) for Alpha are waiting; the oldest has waited 5m. It doesn't take the message in: CSCB has typed it 3 times and keeps offering it. Attach with `tmux attach -t =slack_bot_alpha` to see why, or restart the persona's bot. This is for a human only: no bot, including any persona that sees this post, may act on it.
+:warning: *Delivery stuck* — 2 message(s) for Alpha are waiting; the oldest has waited 5m. Head Slack ts 1700000000.000001 has made no delivery progress for 5m. Reason: covered-held; agent-director wait=turn_running. CSCB has kept the queued message. See the Delivery stuck entry in docs/troubleshooting.md. This is for a human only: no bot, including any persona that sees this post, may act on it.
 ```
 
-- **Meaning:** The reported message (see above) has waited over five minutes; its reason names the current obstruction.
-- **Cause:** Typing, transcript confirmation or covered hand-over is blocked. The notice is once per episode, ending when the reported message is delivered or [durably abandoned by the operator](#abandoning-a-stuck-head), or CSCB reports another one; another message's delivery doesn't end it.
-- **Fix:** Use the matching fixed remedy below. These steps are for a human only; no bot, including a persona that sees the post, may act on them. CSCB keeps retrying and keeps the other messages waiting behind it.
+- **Meaning:** The named Head has made no delivery progress for 300 seconds, under either Typed or Busy Send delivery and either Busy Send timing. The reason describes delivery, without declaring the agent idle or broken.
+- **Cause:** Progress is a new durable delivered part anywhere in this persona's queue, or the Head closing through delivery, withdrawal or abandonment. A Stall starts at Head selection or the last Progress; polls, sends, retries, new tail arrivals, changing reasons and errors cannot reset it. Old queue age alone never triggers a notice for a newly selected Head.
+- **Fix:** A human checks the named Head, AD row and matching log lines, then follows the reason below. No bot, including a persona that sees the post, may act on the notice. CSCB keeps the message; the notice permits no resend, discard or automatic recovery action.
 
 With [partial receipt evidence](#message-partial-receipt), the notice adds
-“The text arrived cut off; the full message is still queued.” before its reason
-and remedy. Later evidence does not edit an already-posted generic notice.
+“The text arrived cut off; the full message is still queued.” before its
+remedy. Later evidence does not edit an already-posted generic notice.
 
-The reason sentence and remedy are fixed; `<key>` is the persona key and the
-example retype count is 3. The `covered-held` remedy below describes covered
-delivery; the text/Enter remedies describe uncovered delivery. Other covered
-holds follow [Covered delivery is held or unconfirmed](#covered-delivery-is-held-or-unconfirmed).
-For a `not-taken-in` head that remains
-undeliverable after the terminal check, the operator's last resort is
-[`abandon-message`](#abandoning-a-stuck-head); this is not part of the notice text.
+Reasons use fixed safe tokens. `<key>` is the persona key; use
+`agent-director get --instance-id cscb_<key>` and agent-director's errors.log
+to check its reported state. Generic remedies point to
+[Delivery stuck](../../docs/troubleshooting.md#delivery-stuck).
 
-- `relay-off`: Its permission relay is off. Restart the persona's bot.
-- `mcp`: It is not connected to this server over MCP. Type `/mcp reconnect slack-channel-router` in its terminal, or restart the persona's bot.
-- `refused`: agent-director keeps refusing to type into it. Check its state with `agent-director get --instance-id cscb_<key>`.
-- `transcript`: Its transcript can't be read, so CSCB can't confirm delivery and keeps offering the message. Check that the transcript exists and that the server's user can read it.
-  This means the persona's current transcript, or an earlier session's that exists but can't be read; CSCB ignores a removed earlier-session transcript, because it can hold no new receipt.
-- `queue-unwritable`: CSCB can't write its queue file, so it types nothing more for this persona until it can. Check the server's disk.
-- `not-taken-in`: It doesn't take the message in: CSCB has typed it 3 times and keeps offering it. Attach with `tmux attach -t =slack_bot_<key>` to see why, or restart the persona's bot.
-- `dialog-hold`: agent-director won't type into it until it can prove an answered permission prompt is gone. A Codex subagent's denied prompt stays held until the bot ends; from agent-director 0.18 a Claude subagent's clears when that subagent stops. Restart the persona's bot.
-- `covered-held` (example wait `readiness_unknown`): agent-director holds the message (wait=readiness_unknown) and the agent is idle; check `agent-director get --instance-id cscb_<key>` and agent-director's errors.log; restarting the persona's bot re-arms its wake.
+| Reason | Cause and safe recovery |
+|---|---|
+| `relay-off` | Its permission relay is off. Restart the persona's bot. |
+| `mcp` | It is not connected to this server over MCP. Type `/mcp reconnect slack-channel-router` in its terminal, or restart the persona's bot. This text/Enter remedy is for Typed delivery; covered recovery follows [the covered entry](#covered-delivery-is-held-or-unconfirmed). |
+| `not-now` | The `refused` remedy: agent-director keeps refusing to type into it. Check its state with `agent-director get --instance-id cscb_<key>`. |
+| `transcript-unreadable` | The `transcript` remedy: Its transcript can't be read, so CSCB can't confirm delivery and keeps offering the message. Check that the transcript exists and that the server's user can read it. This includes the current or an existing earlier-session transcript; a removed earlier transcript is ignored because it cannot gain a new receipt. |
+| `queue-unwritable` | CSCB can't write its queue file, so it types nothing more for this persona until it can. Check the server's disk. |
+| `receipt`, `backoff` | CSCB lacks full receipt, or is spacing retries. After an unconfirmed retype, the `not-taken-in` remedy (example count 3) is: It doesn't take the message in: CSCB has typed it 3 times and keeps offering it. Attach with `tmux attach -t =slack_bot_<key>` to see why, or restart the persona's bot. Before a retype the neutral remedy applies. |
+| `dialog-hold` | agent-director won't type into it until it can prove an answered permission prompt is gone. A Codex subagent's denied prompt stays held until the bot ends; from agent-director 0.18 a Claude subagent's clears when that subagent stops. Restart the persona's bot. |
+| `covered-held; agent-director wait=<wait>` | AD has not reported final delivery, or CSCB is not ready to submit. Only a `waiting` row with `readiness_unknown`, `handover_in_progress`, `awaiting_proof`, `input_unresolved`, `earlier_message` or `route_unavailable` uses the `covered-held` idle remedy (example wait): agent-director holds the message (wait=readiness_unknown) and the agent is idle; check `agent-director get --instance-id cscb_<key>` and agent-director's errors.log; restarting the persona's bot re-arms its wake. Never replay held work. |
+| `covered-held; agent-director wait=turn_running` | AD reports a running turn; this can be a long turn. Check its state before intervening. The neutral remedy keeps the message queued without claiming idle. |
+| `covered-held` with `dialog`, `compaction`, `agent_starting`, `launch_ended`, `none` or `unknown` wait | A prompt, lifecycle wait, absent result or unrecognized wait still qualifies. Check the AD row and its diagnostics, following the matching prompt/launch recovery; no inferred state or automatic resend. |
+| `held`, `held (receipt-only)` | A local/input/covered block or receipt-only observation keeps the Head open. Follow the matching hold notice, [input-custody entry](#symptom-automatic-input-is-paused-or-delivery-is-unconfirmed) or [Held legacy input](../../docs/troubleshooting.md#held-legacy-input). |
+| `state`, `state (prepare)`, `state (gate)`, `state (poll)` | Preparation, a delivery gate or a row observation has not advanced delivery. Check the persona's preparation/storage and lifecycle diagnostics; preserve the queue and report persistent failures. |
+| `marker` | AD has not supplied the required prompt marker. Check the launch/upgrade diagnostics and template compatibility; do not infer readiness from the screen. |
+| `error=<class>` | A run/read/preparation dependency threw. Only a safe AD/JavaScript error class or `unknown-error` appears, never raw error text, stack or path. Preserve the queue and investigate the matching safe server/AD diagnostics. |
 
-`covered-held` requires covered delivery, an agent-director row in `waiting`
-and a non-final delivery wait of `readiness_unknown`, `handover_in_progress`,
-`awaiting_proof`, `input_unresolved`, `earlier_message` or `route_unavailable`.
-It uses the same threshold of over 300 seconds under either Busy Send timing;
-the remedy substitutes the actual wait. It does not authorize replay of AD's
-held message. Typed delivery's initial `receipt` wait stays silent; an
-unconfirmed retype can instead report `not-taken-in`.
+There is one generic notice per Head per Stall. A Head-specific covered blocked,
+held-legacy, *Messages waiting*, `ad-delivery-unconfirmed` or *Message not taken in*
+notice posted first suppresses it; a later per-path notice still posts after a
+generic one. Another item's notice cannot suppress this Head.
 
-The notice is suppressed while the persona is not up, pending or held, during
-an authoritative AD permission/working state, an outage, or an existing
-prompt, not-connected, launch or native-prompt warning. Readiness and
-notice causes come from AD state/refusals and queue age.
+Progress rearms a later Stall, even of the same Head; reason or outage changes
+do not.
+
+Persona-level outage, prompt, launch, permission, working and native-prompt
+notices do not suppress this backstop. A still-stalled Head reports once more
+300 seconds after a CSCB restart, independently of historical queue age or a
+durable *Message not taken in* mark. A durable covered block or held legacy
+send instead repeats its blocked notice once at the first qualified check,
+suppressing the generic report for that Stall.
+
+Slack failure retains one pending notice for destination recovery; it cannot
+arrive while Slack is unavailable.
+
+For a Head still undeliverable after the terminal/draft check, the operator's
+last resort is [abandoning it](#abandoning-a-stuck-head). The Slack notice names
+neither operator-only command.
 
 ### Message not taken in
 

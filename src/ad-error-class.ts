@@ -334,6 +334,18 @@ export const AD_ERROR_CLASSES = [
 /** One class label. */
 export type AdErrorClass = (typeof AD_ERROR_CLASSES)[number]
 
+/** Slack-safe delivery diagnosis. Never reflect an error's mutable name or message. */
+export type DeliveryStallErrorClass = AdErrorClass | 'TypeError' | 'RangeError' | 'Error' | 'unknown-error'
+export function deliveryStallErrorClassOf(error: unknown): DeliveryStallErrorClass {
+  if (isAgentDirectorError(error)) return classifyAdError(error).errorClass
+  try {
+    if (error instanceof TypeError) return 'TypeError'
+    if (error instanceof RangeError) return 'RangeError'
+    if (error instanceof Error) return 'Error'
+  } catch { /* hostile thrown values have no diagnostic authority */ }
+  return 'unknown-error'
+}
+
 // ---------------------------------------------------------------------------
 // Classes and names
 // ---------------------------------------------------------------------------

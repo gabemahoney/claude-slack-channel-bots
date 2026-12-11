@@ -1,0 +1,552 @@
+/** SR-14.1 / SR-16 standing oracle. A new path that can stall delivery MUST
+ * join STALL_PATHS below (or have an explicit coverage exclusion in review).
+ * Real engine, journal, reporter, episodes and notifier; only AD/Slack stubbed. */
+import { afterEach, expect, test } from 'bun:test'
+import { DELIVERY_ROW_POLL_MS, DELIVERY_STUCK_AFTER_MS, RECEIPT_WAIT_MS, RETYPE_BACKOFF_MS, NOT_NOW_RETRY_MS } from '../src/delivery-constants.ts'
+import { buildDeliveryStuckNotice, buildMessagesWaitingNotice, buildMessageNotTakenInNotice } from '../src/delivery-notices.ts'
+import { buildCoveredDeliveryBlockedNotice, COVERED_DELIVERY_POLL_MS } from '../src/covered-delivery.ts'
+import { formatPersonaNotice } from '../src/persona-notifier.ts'
+import { buildAdDeliveryUnconfirmedNotice } from '../src/ad-input-notices.ts'
+import { makeStallOracleHarness, type StallOracleHarness } from './test-helpers/stall-oracle.ts'
+import { cannedBusyResult, cannedDeliveryLookup, cannedPermissionRequest, errCantSend, errDialogMaybeOpen, errPaneChanged, errSubmissionUnconfirmed, makeStubCallLog, makeStubClient } from './test-helpers/agent-director-stub.ts'
+import { deliveredRecord, fixedRecord, sentRecord, slackInput } from './test-helpers/delivery-queue.ts'
+import { assertNoLeak, LEAK_SENTINEL, sentinelInMessage } from './test-helpers/credentials.ts'
+import type { DeliveryClient, DeliveryReason } from '../src/delivery-engine.ts'
+import type { QueueItem, SubmittedRecord } from '../src/delivery-queue.ts'
+import { unresolvedInputBlocks } from '../src/ad-input-custody.ts'
+
+const runs: StallOracleHarness[] = []
+afterEach(async () => { for (const r of runs.splice(0).reverse()) await r.cleanup() })
+
+/** Fire every production timer on the shared clock, without adding the engine
+ * harness's manual half-poll ticks. The 30-minute horizons retain every actual
+ * engine poll, backoff and reporting deadline at their production cadence. */
+async function advance(r: StallOracleHarness, ms: number) {
+  await r.clock.advance(ms)
+  await r.n.flush()
+}
+
+type Path = {
+  name: string; mode: string; covered: boolean; wait?: string
+  reason: DeliveryReason; detail?: 'prepare' | 'receipt-only' | 'gate'; error?: 'Error'
+  immediate?: 'legacy' | 'blocked' | 'messages-waiting' | 'custody'
+  durableReplay?: boolean; successor?: boolean
+}
+const STALL_PATHS: Path[] = [
+  { name: '1a/C10 legacy-same-session', mode: 'legacy', covered: true, reason: 'held', immediate: 'legacy', durableReplay: true },
+  { name: '1b retained-ad-input', mode: 'retained', covered: true, reason: 'held', detail: 'receipt-only', immediate: 'legacy', durableReplay: true },
+  ...['relay-off', 'unmarked', 'mcp', 'input-held'].map(mode => ({ name: `1c/C9 ${mode}`, mode, covered: true, reason: 'covered-held' as const })),
+  { name: '1d/C11 no-caller-uuid', mode: 'no-uuid', covered: true, reason: 'held' },
+  { name: '1d/E17 caller-uuid-throws hostile Error', mode: 'uuid-throws', covered: true, reason: 'state', error: 'Error' },
+  { name: '1e/C1 durable covered block only', mode: 'durable', covered: true, reason: 'held', immediate: 'blocked', durableReplay: true },
+  { name: '1e/C1 durable covered block with successor', mode: 'durable', covered: true, reason: 'held', immediate: 'blocked', durableReplay: true, successor: true },
+  ...['turn_running', 'readiness_unknown', 'handover_in_progress', 'awaiting_proof', 'input_unresolved', 'earlier_message', 'route_unavailable', 'dialog', 'compaction', 'agent_starting', 'launch_ended'].map(wait => ({
+    name: `1f/E9/C5 ${wait}`, mode: 'ad-wait', covered: true, wait, reason: 'covered-held' as const,
+  })),
+  ...[false, true].flatMap(covered => [
+    { name: `E1 local hold (${covered ? 'Busy Send' : 'Typed'})`, mode: 'local-hold', covered, reason: 'held' as const },
+    { name: `E1 not up (${covered ? 'Busy Send' : 'Typed'})`, mode: 'not-up', covered, reason: 'held' as const },
+    { name: `E2 unwritable (${covered ? 'Busy Send' : 'Typed'})`, mode: 'unwritable', covered, reason: 'queue-unwritable' as const },
+    { name: `E1 Messages waiting (${covered ? 'Busy Send' : 'Typed'})`, mode: 'latched', covered, reason: 'held' as const, immediate: 'messages-waiting' as const },
+    { name: `E3/E6 onRow hold (${covered ? 'Busy Send' : 'Typed'})`, mode: 'on-row', covered, reason: 'held' as const },
+    { name: `E4 marker (${covered ? 'Busy Send' : 'Typed'})`, mode: 'marker', covered, reason: 'marker' as const },
+    { name: `E7 prepareHead false (${covered ? 'Busy Send' : 'Typed'})`, mode: 'prepare', covered, reason: 'state' as const, detail: 'prepare' as const },
+    { name: `E5/E17 get throws (${covered ? 'Busy Send' : 'Typed'})`, mode: 'read-error', covered, reason: 'state' as const, error: 'Error' as const },
+  ]),
+  { name: 'E10 receipt-only observe false (legacy notice first)', mode: 'receipt-only', covered: true, reason: 'held', detail: 'receipt-only', immediate: 'legacy', durableReplay: true },
+  { name: 'E11/E12 saved input uncertainty', mode: 'uncertain', covered: false, reason: 'held', immediate: 'custody' },
+  { name: 'E13 dialog hold', mode: 'dialog-hold', covered: false, reason: 'dialog-hold' },
+  { name: 'E13 not-now refusals', mode: 'not-now', covered: false, reason: 'not-now' },
+  { name: 'E14 receipt during working', mode: 'receipt', covered: false, reason: 'receipt' },
+  { name: 'E14 transcript unreadable', mode: 'transcript-unreadable', covered: false, reason: 'transcript-unreadable' },
+  { name: 'E16 held reconnect gate', mode: 'gate', covered: false, reason: 'state', detail: 'gate' },
+  ...['relay-off', 'mcp', 'state', 'input-held'].map(mode => ({ name: `E15 Typed ${mode}`, mode, covered: false, reason: (mode === 'input-held' ? 'held' : mode) as DeliveryReason })),
+  { name: 'C3 missing getDelivery', mode: 'no-lookup', covered: true, reason: 'held', immediate: 'blocked' },
+  { name: 'E8/C4 unsafe refusal', mode: 'unsafe', covered: true, reason: 'held', immediate: 'blocked', durableReplay: true },
+  { name: 'C6 unknown requiring repair', mode: 'unknown-repair', covered: true, reason: 'covered-held', immediate: 'blocked' },
+  { name: 'C7 unknown while not ready', mode: 'unknown-not-ready', covered: true, reason: 'covered-held' },
+  { name: 'C8 other lookup result', mode: 'lookup-other', covered: true, reason: 'covered-held', immediate: 'blocked' },
+  { name: 'C12 agent_not_covered reread', mode: 'reread', covered: true, reason: 'covered-held' },
+  ...['held_count', 'held_bytes'].map(mode => ({ name: `C2/C13 ${mode} backoff`, mode, covered: true, reason: 'covered-held' as const })),
+]
+
+async function stalled(path: Path, timing: 'next_step' | 'after_turn' = 'next_step') {
+  let r!: StallOracleHarness
+  let wait = path.wait ?? 'turn_running'
+  let result = () => cannedBusyResult({ class: 'queued', final: false, reason: 'agent_busy', wait: { reason: wait, since: '1970-01-01T00:00:00.000Z' } })
+  const calls = makeStubCallLog()
+  const sendAt: number[] = []
+  const script: Parameters<typeof makeStubClient>[0] = { ...calls,
+    getFn: () => {
+      if (path.mode === 'read-error') throw new Error('injected own-row read failure')
+      return r.e.p().row
+    },
+    sendKeysFn: () => {
+      sendAt.push(r.clock.now())
+      if (['held_count', 'held_bytes', 'reread', 'unsafe'].includes(path.mode))
+        throw errCantSend({ reason: path.mode === 'reread' ? 'agent_not_covered' : path.mode === 'unsafe' ? 'text_bytes' : path.mode,
+          resend_safe: path.mode !== 'unsafe', retry_with: 'new_send' })
+      return result()
+    },
+    getDeliveryFn: () => {
+      if (path.mode.startsWith('unknown')) return cannedDeliveryLookup(null, 'unknown')
+      if (path.mode === 'lookup-other') return cannedDeliveryLookup(null, 'retention_expired')
+      return cannedDeliveryLookup(result())
+    },
+  }
+  const client: DeliveryClient = makeStubClient(script)
+  if (path.mode === 'no-lookup') client.getDelivery = undefined
+  r = await makeStallOracleHarness({ busySendTiming: () => timing,
+    clientFor: async key => path.covered ? client : r.e.client(key),
+    onRow: path.mode === 'on-row' ? () => true : undefined,
+    inspectUpgrade: path.mode === 'marker' ? async () => {} : undefined,
+  })
+  runs.push(r)
+  const e = r.e, p = e.p()
+  Object.assign(p.row, { busy_send: path.covered ? 'covered' : 'not_covered', relay_mode: 'on', state: 'waiting' })
+  if (path.mode === 'local-hold') p.held = true
+  if (path.mode === 'not-up') p.up = false
+  if (path.mode === 'latched') p.latched = true
+  if (path.mode === 'relay-off') p.row.relay_mode = 'off'
+  if (path.mode === 'mcp') p.connected = false
+  if (path.mode === 'marker' || path.mode === 'unmarked') p.row.labels = {}
+  if (['state', 'receipt', 'transcript-unreadable'].includes(path.mode) || path.wait === 'turn_running') p.row.state = 'working'
+  if (path.mode === 'read-error' && !path.covered) p.getError = new Error('injected own-row read failure')
+  if (path.mode === 'transcript-unreadable') p.row.jsonl_path = `${e.root}/private-missing-transcript.jsonl`
+  if (path.mode === 'dialog-hold') {
+    p.row.unproven_requests = [cannedPermissionRequest({ decision: 'deny' })]
+    p.keyHook = () => errDialogMaybeOpen()
+  }
+  if (path.mode === 'not-now') p.keyHook = () => errPaneChanged()
+  if (path.mode === 'uncertain') p.keyHook = () => errSubmissionUnconfirmed({ outcome: 'submission_unconfirmed', keys_sent: true, submission_confirmed: false, enter_may_have_been_sent: true })
+  const body = 'private SR-16 queued message body'
+  const accepted = await e.queue.accept('alpha', slackInput({ text: body }))
+  if (accepted.status !== 'accepted') throw new Error('oracle acceptance failed')
+  const seq = accepted.seq
+  if (path.mode !== 'prepare') await e.queue.append('alpha', fixedRecord(seq, Array.from({ length: 4 }, (_, i) => `${body} part ${i + 1}`)))
+  if (['legacy', 'retained', 'receipt-only'].includes(path.mode)) {
+    await e.queue.append('alpha', sentRecord(seq, 1, 'text', { at: e.clock.now(), session_id: p.row.session_id, transcript_path: p.path, transcript_size: 0 }))
+    if (path.mode === 'retained') await e.queue.append('alpha', { v: 1, kind: 'submission-blocked', seq, attempt: 1, at: e.clock.now(), reason: 'ad-input-unconfirmed' })
+  }
+  if (['durable', 'ad-wait', 'unknown-repair', 'unknown-not-ready', 'lookup-other'].includes(path.mode)) {
+    await e.queue.append('alpha', { v: 1, kind: 'submitted', seq, attempt: 1, part: 1, at: e.clock.now(), caller_uuid: e.queue.callerUuid!(),
+      delivery_request_id: `cscb/alpha/oracle/${seq}`, instance_id: p.row.instance_id, session_id: p.row.session_id })
+    if (path.mode === 'durable') await e.queue.append('alpha', { v: 1, kind: 'submission-blocked', seq, attempt: 1, at: e.clock.now(), reason: 'cant_send:text_bytes' })
+    if (path.mode === 'unknown-repair') p.row.busy_send = 'not_covered'
+    if (path.mode === 'unknown-not-ready') p.row.relay_mode = 'off'
+  }
+  if (path.mode === 'receipt-only') await e.queue.append('alpha', { v: 1, kind: 'submission-blocked', seq, attempt: 1, at: e.clock.now(), reason: 'ad-input-unconfirmed' })
+  if (path.mode === 'input-held') e.lifecycle.holdInput('alpha')
+  if (path.mode === 'gate') e.lifecycle.acquire('alpha', 'reconnect')
+  if (path.mode === 'unwritable') e.queue.isWritable = () => false
+  if (['receipt', 'transcript-unreadable'].includes(path.mode)) {
+    await e.queue.append('alpha', sentRecord(seq, 1, 'text', { at: e.clock.now(), session_id: p.row.session_id,
+      transcript_path: path.mode === 'transcript-unreadable' ? p.row.jsonl_path! : p.path, transcript_size: 0 }))
+    p.autoReceipt = false
+  }
+  if (path.mode === 'no-uuid') e.queue.callerUuid = () => undefined as never
+  if (path.mode === 'uuid-throws') e.queue.callerUuid = () => { throw Object.assign(new Error(`${sentinelInMessage('uuid')} ${e.root}/private-error-path`), { name: LEAK_SENTINEL }) }
+  if (path.successor) await e.accept('private successor body')
+  r.n.states.get('alpha')!.up = p.up
+  await e.tick(); await r.n.flush()
+  if (path.mode === 'receipt-only') {
+    // A block without its sent attempt is not custody. Covered legacy notice
+    // precedes observe(), but the same run must still reach its no-wait exit.
+    expect(unresolvedInputBlocks(e.queue.item('alpha', seq)!, 1)).toMatchObject([
+      { sent: { attempt: 1, part: 1 }, block: { attempt: 1, reason: 'ad-input-unconfirmed' } },
+    ])
+    expect(e.events).toContainEqual(expect.objectContaining({ type: 'poll', key: 'alpha', seq, reason: 'held', detail: 'receipt-only' }))
+    expect(calls.sendKeysCalls).toEqual([])
+    expect(calls.getDeliveryCalls).toEqual([])
+  }
+  return { r, path, seq, body, calls, sendAt,
+    item: () => e.queue.item('alpha', seq)!,
+    changeReason() { wait = wait === 'turn_running' ? 'compaction' : 'turn_running' },
+    deliverCovered() {
+      let available = true
+      result = () => {
+        if (!available) return cannedBusyResult({ class: 'queued', final: false, reason: 'agent_busy', wait: { reason: wait, since: '1970-01-01T00:00:00.000Z' } })
+        available = false
+        return cannedBusyResult({ class: 'delivered_confirmed', final: true, reason: 'delivered', wait: null })
+      }
+    },
+    holdCovered() { result = () => cannedBusyResult({ class: 'queued', final: false, reason: 'agent_busy', wait: { reason: wait, since: '1970-01-01T00:00:00.000Z' } }) },
+  }
+}
+type Stalled = Awaited<ReturnType<typeof stalled>>
+
+function assertPrivate(s: Stalled) {
+  const { r, body } = s
+  const captured = { posts: r.n.h.allPosts(), logs: [...r.n.logs, ...r.n.h.logs, ...r.n.rig.lines], events: r.e.events }
+  assertNoLeak(captured)
+  // Dispatch has the separately documented first-typing excerpt; operational
+  // notices and stall diagnostics cannot copy it.
+  const text = JSON.stringify({ ...captured, logs: captured.logs.filter(line => !line.startsWith('[slack] dispatch:')) })
+  expect(text).not.toContain(body)
+  expect(text).not.toContain('private successor body')
+  // Operational logs may correctly name a transcript reference; Slack never does.
+  const posts = JSON.stringify(r.n.h.allPosts())
+  expect(posts).not.toContain(r.e.root)
+  expect(posts).not.toContain('private-error-path')
+  expect(posts).not.toMatch(/clear[-_ ]latch|abandon[-_ ]message/i)
+  expect(r.posts('beta')).toEqual([])
+  expect(r.posts().every(post => post.channel === 'C0ALPHA01')).toBe(true)
+}
+
+function immediateText(s: Stalled) {
+  const { r, path } = s, persona = r.n.config.personas.find(p => p.key === 'alpha')!
+  const body = path.immediate === 'messages-waiting'
+    ? buildMessagesWaitingNotice(r.n.ref(), r.e.queue.openCount('alpha'), r.clock.now() - s.item().accepted.received_at, 'latched')
+    : path.immediate === 'custody' ? buildAdDeliveryUnconfirmedNotice(persona)
+      : buildCoveredDeliveryBlockedNotice(persona, path.immediate === 'legacy' ? s.item().accepted.ts : undefined)
+  return formatPersonaNotice(persona, body)
+}
+
+function backstopText(s: Stalled, at: number, stallMs = DELIVERY_STUCK_AFTER_MS) {
+  const { r, path } = s, item = s.item(), status = r.e.engine.status('alpha')
+  // The current engine observation can legitimately differ from the first
+  // exit (e.g. not-now becomes backoff). Match that observation, never infer
+  // an AD state from time spent waiting or from another queue item.
+  const observation = r.e.events.filter(event => event.type === 'waiting' && event.seq === s.seq).at(-1)
+  const engineReason = path.error || path.detail ? path.reason : observation?.type === 'waiting' ? observation.reason : path.reason
+  const adWait = observation?.type === 'waiting' ? observation.status?.adWait : undefined
+  const reason = path.error ? { kind: 'error' as const, errorClass: path.error } : {
+    kind: 'wait' as const, engine: engineReason,
+    ...(engineReason === 'covered-held' && adWait ? { adWait } : {}),
+    ...(path.detail ? { detail: path.detail } : {}),
+  }
+  const remedy = engineReason === 'transcript-unreadable' ? 'transcript' as const : engineReason === 'not-now' ? 'refused' as const
+    : engineReason === 'relay-off' || engineReason === 'mcp' || engineReason === 'dialog-hold' || engineReason === 'queue-unwritable' ? engineReason
+    : engineReason === 'covered-held' && status?.row === 'waiting' && adWait && ['readiness_unknown', 'handover_in_progress', 'awaiting_proof', 'input_unresolved', 'earlier_message', 'route_unavailable'].includes(adWait) ? 'covered-held' as const : 'stalled' as const
+  const body = buildDeliveryStuckNotice(r.n.ref(), 'alpha', r.e.queue.openCount('alpha'), at - item.accepted.received_at,
+    remedy, (status?.retypeCount ?? 0) + 1, !!status?.partialReceipt, adWait,
+    { ts: item.accepted.ts!, stallMs, reason })
+  return formatPersonaNotice(r.n.config.personas.find(p => p.key === 'alpha')!, body)
+}
+
+function assertBackstop(s: Stalled, text: string, expected: string) {
+  expect(text).toBe(expected)
+  // The old builder ignores the trailing details; independent assertions keep
+  // fail-before evidence about the missing contract, not just builder parity.
+  expect(text).toContain(`Head Slack ts ${s.item().accepted.ts}`)
+  expect(text).toContain('Reason: ')
+  if (s.path.error) expect(text).toContain(`error=${s.path.error}`)
+}
+
+async function progress(s: Stalled) {
+  const { r, seq } = s
+  if (s.item().fixed) {
+    await r.e.queue.append('alpha', deliveredRecord(seq, r.clock.now(), { part: 4, receipt: { path: r.e.p().path, uuid: 'new-oracle-part' } }))
+  } else {
+    // SR-16 Progress also includes a later part completing behind the Head.
+    const tail = await r.e.accept('private progress tail')
+    await r.e.queue.append('alpha', deliveredRecord(tail.accepted.seq, r.clock.now(), { receipt: { path: r.e.p().path, uuid: 'tail-progress' } }))
+  }
+  await r.n.flush()
+  expect(s.item().delivered).toBe(false)
+}
+
+test.each(STALL_PATHS.flatMap(path => (path.covered ? ['next_step', 'after_turn'] as const : ['next_step'] as const)
+  .map(timing => ({ ...path, timing, name: `${path.name} (${timing})` }))))('$name: B300, dedup, restart, Progress and destination recovery', async path => {
+  const s = await stalled(path, path.timing), { r } = s
+  const immediate = path.immediate ? immediateText(s) : undefined
+  expect(r.posts().map(p => p.text)).toEqual(immediate ? [immediate] : [])
+  await advance(r, DELIVERY_STUCK_AFTER_MS - 1)
+  expect(r.posts().map(p => p.text)).toEqual(immediate ? [immediate] : [])
+  const expected = immediate ?? backstopText(s, r.clock.now() + 1)
+  await advance(r, 1)
+  await advance(r, DELIVERY_ROW_POLL_MS)
+  expect(r.posts().map(p => p.text)).toEqual([expected])
+  if (!immediate) assertBackstop(s, r.posts()[0]!.text, expected)
+  if (path.mode === 'ad-wait') {
+    // The timer-only driver must retain production polling through the bound,
+    // rather than accidentally running faster by leaving async ticks pending.
+    expect(s.calls.getDeliveryCalls.length).toBeGreaterThanOrEqual(Math.floor(DELIVERY_STUCK_AFTER_MS / Math.max(DELIVERY_ROW_POLL_MS, COVERED_DELIVERY_POLL_MS)))
+    expect(s.calls.sendKeysCalls).toEqual([]) // the seeded Pair is only looked up
+    expect(r.e.records().filter(record => record.kind === 'submitted')).toHaveLength(1)
+  }
+  if (['legacy', 'retained', 'receipt-only', 'durable', 'relay-off', 'unmarked', 'mcp', 'input-held', 'no-uuid', 'uuid-throws'].includes(path.mode) && path.covered)
+    expect(s.calls.sendKeysCalls).toEqual([])
+  if (['held_count', 'held_bytes'].includes(path.mode)) {
+    expect(s.sendAt.length).toBeGreaterThan(NOT_NOW_RETRY_MS.length)
+    for (let i = 1; i < s.sendAt.length; i++)
+      expect(s.sendAt[i]! - s.sendAt[i - 1]!).toBeGreaterThanOrEqual(NOT_NOW_RETRY_MS[Math.min(i - 1, NOT_NOW_RETRY_MS.length - 1)]!)
+    expect(s.calls.getDeliveryCalls).toEqual([]) // definitely refused intents are retired
+    expect(s.calls.sendKeysCalls.every(call => call.send_mode === (path.timing === 'next_step' ? 'steer_turn' : 'wait_turn'))).toBe(true)
+  }
+  s.changeReason()
+  await advance(r, 30 * 60_000 - r.clock.now())
+  expect(r.posts().map(p => p.text)).toEqual([expected])
+  assertPrivate(s)
+
+  // Fresh reporter, episodes, notifier, engine and reopened durable queue.
+  // Restore the AD wait so the restarted exact-text assertion is independent.
+  s.changeReason()
+  await r.restart(e => {
+    r.n.states.get('alpha')!.up = e.p().up
+    if (path.mode === 'input-held') e.lifecycle.holdInput('alpha')
+    if (path.mode === 'gate') e.lifecycle.acquire('alpha', 'reconnect')
+    if (path.mode === 'unwritable') e.queue.isWritable = () => false
+    if (path.mode === 'no-uuid') e.queue.callerUuid = () => undefined as never
+    if (path.mode === 'uuid-throws') e.queue.callerUuid = () => { throw Object.assign(new Error(`${sentinelInMessage('uuid')} ${e.root}/private-error-path`), { name: LEAK_SENTINEL }) }
+  })
+  const restart = r.clock.now()
+  const replay = path.durableReplay || path.immediate === 'messages-waiting' || path.immediate === 'custody' || ['no-lookup', 'unknown-repair', 'lookup-other'].includes(path.mode)
+  const restartText = replay ? immediateText(s) : undefined
+  expect(r.posts().map(p => p.text)).toEqual(restartText ? [restartText] : [])
+  await advance(r, DELIVERY_STUCK_AFTER_MS - 1)
+  expect(r.posts().map(p => p.text)).toEqual(restartText ? [restartText] : [])
+  const afterRestart = restartText ?? backstopText(s, restart + DELIVERY_STUCK_AFTER_MS)
+  await advance(r, 1)
+  await advance(r, DELIVERY_ROW_POLL_MS)
+  expect(r.posts().map(p => p.text)).toEqual([afterRestart])
+  await advance(r, DELIVERY_STUCK_AFTER_MS)
+  expect(r.posts().map(p => p.text)).toEqual([afterRestart])
+
+  // Live per-path reports from the old Stall must not suppress the next one.
+  // Keep the destination unavailable until well after the new deadline: one
+  // retained report, one eventual actual Slack call, no per-poll queue flood.
+  r.n.h.validated.delete('alpha')
+  await progress(s)
+  const progressedAt = r.clock.now()
+  await advance(r, DELIVERY_STUCK_AFTER_MS - 1)
+  expect(r.posts()).toHaveLength(1)
+  const afterProgress = backstopText(s, progressedAt + DELIVERY_STUCK_AFTER_MS)
+  await advance(r, 1)
+  await advance(r, DELIVERY_ROW_POLL_MS + 30 * 60_000)
+  expect(r.posts()).toHaveLength(1)
+  r.n.h.validate('alpha'); await r.n.h.notifier.flush('alpha'); await r.n.flush()
+  expect(r.posts().map(p => p.text)).toEqual([afterRestart, afterProgress])
+  await advance(r, DELIVERY_STUCK_AFTER_MS)
+  expect(r.posts()).toHaveLength(2)
+  assertPrivate(s)
+})
+
+test.each(['next_step', 'after_turn'] as const)('moving multipart Busy Send (%s) never posts', async timing => {
+  const s = await stalled({ name: 'moving', mode: 'ad-wait', covered: true, wait: 'turn_running', reason: 'covered-held' }, timing)
+  for (let part = 1; part <= 4; part++) {
+    await advance(s.r, DELIVERY_STUCK_AFTER_MS - DELIVERY_ROW_POLL_MS * 2)
+    expect(s.r.posts()).toEqual([])
+    s.deliverCovered()
+    await s.r.e.until(() => s.r.e.records().filter(record => record.kind === 'delivered').length >= part, DELIVERY_ROW_POLL_MS * 2)
+    s.holdCovered()
+    if (part < 4) {
+      // Each AD-confirmed part is real durable Progress. Keep the next part
+      // Held before the next poll (one covered completion per run at this base).
+      expect(s.r.e.records().filter(record => record.kind === 'delivered').length).toBeGreaterThanOrEqual(part)
+    }
+    if (s.item().delivered) break
+  }
+  await advance(s.r, DELIVERY_STUCK_AFTER_MS * 2)
+  expect(s.r.posts()).toEqual([])
+  expect(s.item().delivered).toBe(true)
+  assertPrivate(s)
+})
+
+test('old accepted successor gets a full new Stall when selected', async () => {
+  const s = await stalled({ name: 'successor', mode: 'local-hold', covered: false, reason: 'held' })
+  const tail = await s.r.e.queue.accept('alpha', slackInput({ text: 'private successor body', ts: '1700000000.000002', key: { chat_id: 'C0TEST001', ts: '1700000000.000002' } }))
+  if (tail.status !== 'accepted') throw new Error('successor acceptance failed')
+  await s.r.e.queue.append('alpha', fixedRecord(tail.seq))
+  await advance(s.r, 3 * 3600_000)
+  expect(s.r.posts()).toHaveLength(1)
+  expect(await s.r.e.queue.abandon('alpha', s.seq, s.r.clock.now())).toBe('abandoned')
+  expect(s.item().abandoned).toMatchObject({ at: s.r.clock.now() })
+  await advance(s.r, DELIVERY_ROW_POLL_MS)
+  const selectedAt = s.r.clock.now()
+  const before = s.r.posts().length
+  await advance(s.r, DELIVERY_STUCK_AFTER_MS - DELIVERY_ROW_POLL_MS - 1)
+  expect(s.r.posts()).toHaveLength(before)
+  await advance(s.r, DELIVERY_ROW_POLL_MS * 2)
+  expect(s.r.posts()).toHaveLength(before + 1)
+  expect(s.r.posts().at(-1)!.text).toContain(`Head Slack ts ${tail.item!.accepted.ts}`)
+  expect(s.r.clock.now() - selectedAt).toBeGreaterThanOrEqual(DELIVERY_STUCK_AFTER_MS)
+  assertPrivate(s)
+})
+
+test('a blocked covered Head alerts on its own reason only after later submitted completions stop', async () => {
+  const s = await stalled({ name: 'burst Progress', mode: 'durable', covered: true, reason: 'held', immediate: 'blocked' }), { r } = s
+  const initialNotice = immediateText(s)
+  expect(r.posts().map(post => post.text)).toEqual([initialNotice])
+  expect(s.item().records).toContainEqual(expect.objectContaining({ kind: 'submitted', part: 1, attempt: 1 }))
+  expect(s.item().records).toContainEqual(expect.objectContaining({ kind: 'submission-blocked', attempt: 1, reason: 'cant_send:text_bytes' }))
+
+  // The engine has exercised the real durable-block notice boundary. This
+  // remainder is the reporter oracle over queue facts/observations: b.zww owns
+  // dispatching and observing several live Pairs behind that blocked Head.
+  await r.e.engine.stop()
+  r.n.waiting(s.item(), 'held')
+  async function submit(item: QueueItem, part: number): Promise<SubmittedRecord> {
+    const record: SubmittedRecord = { v: 1, kind: 'submitted', seq: item.accepted.seq, attempt: part, part, at: r.clock.now(),
+      caller_uuid: r.e.queue.callerUuid!(), delivery_request_id: `cscb/alpha/burst-${item.accepted.seq}/${part}`,
+      instance_id: r.e.p().row.instance_id, session_id: r.e.p().row.session_id }
+    await r.e.queue.append('alpha', record)
+    return record
+  }
+  const burst = []
+  for (let i = 0; i < 6; i++) {
+    const item = await r.e.accept('private burst body', 'alpha', ['burst one', 'burst two'])
+    burst.push({ item, pairs: [await submit(item, 1), await submit(item, 2)] })
+  }
+  const later = await r.e.accept('private held Pair body')
+  const laterPair = await submit(later, 1)
+  r.n.waiting(later, 'covered-held', { row: 'working', adWait: 'turn_running' })
+  let lastProgressAt = r.clock.now()
+  for (const { item, pairs } of burst) {
+    await advance(r, DELIVERY_STUCK_AFTER_MS - DELIVERY_ROW_POLL_MS * 2)
+    expect(r.posts().map(post => post.text)).toEqual([initialNotice])
+    // Exact Pair-bound AD completion facts, in submission order, including
+    // distinct parts at one timestamp. No send or receipt policy is simulated.
+    for (const pair of pairs) await r.e.queue.append('alpha', {
+      ...deliveredRecord(pair.seq, r.clock.now(), { part: pair.part,
+        receipt: { path: 'agent-director:get-delivery', uuid: pair.delivery_request_id } }),
+      ad: { launch_token: null, session_id: pair.session_id, evidence_kind: null },
+    })
+    await r.n.flush()
+    lastProgressAt = r.clock.now()
+    expect(r.e.queue.item('alpha', item.accepted.seq)!.delivered).toBe(true)
+    // Keep a different, still-open Pair's wait current, including after each
+    // Progress. It must never become the blocked Head's reason or identity.
+    r.n.waiting(later, 'covered-held', { row: 'working', adWait: 'turn_running' })
+    await advance(r, DELIVERY_ROW_POLL_MS)
+    expect(s.item().delivered).toBe(false)
+    expect(r.posts().map(post => post.text)).toEqual([initialNotice])
+  }
+  const deadline = lastProgressAt + DELIVERY_STUCK_AFTER_MS
+  await advance(r, deadline - r.clock.now() - 1)
+  expect(r.posts().map(post => post.text)).toEqual([initialNotice])
+  expect(r.e.queue.openCount('alpha')).toBe(2)
+  expect(r.e.queue.item('alpha', laterPair.seq)!.delivered).toBe(false)
+  const expected = formatPersonaNotice(r.n.config.personas[0]!, buildDeliveryStuckNotice(r.n.ref(), 'alpha', 2,
+    deadline - s.item().accepted.received_at, 'stalled', 1, false, undefined,
+    { ts: s.item().accepted.ts!, stallMs: DELIVERY_STUCK_AFTER_MS, reason: { kind: 'wait', engine: 'held' } }))
+  await advance(r, 1 + DELIVERY_ROW_POLL_MS)
+  expect(r.posts().map(post => post.text)).toEqual([initialNotice, expected])
+  expect(r.posts()[1]!.text).toContain(`Head Slack ts ${s.item().accepted.ts}`)
+  expect(r.posts()[1]!.text).toContain('Reason: held.')
+  expect(r.posts()[1]!.text).not.toContain('turn_running')
+  expect(r.posts()[1]!.text).not.toContain('covered-held')
+  r.n.waiting(later, 'covered-held', { row: 'working', adWait: 'compaction' })
+  await advance(r, 30 * 60_000)
+  expect(r.posts().map(post => post.text)).toEqual([initialNotice, expected])
+  expect(s.calls.sendKeysCalls).toEqual([])
+  expect(s.calls.getDeliveryCalls).toEqual([])
+  expect(JSON.stringify(r.n.h.allPosts())).not.toContain('private burst body')
+  expect(JSON.stringify(r.n.h.allPosts())).not.toContain('private held Pair body')
+  assertPrivate(s)
+})
+
+test('a per-path notice for another item cannot suppress this Head', async () => {
+  const s = await stalled({ name: 'different item', mode: 'local-hold', covered: false, reason: 'held' })
+  const other = await s.r.e.accept('private successor body')
+  // Exercise the real first-retype reporting boundary for B, while A remains Head.
+  s.r.n.reporting.engineEvent({ type: 'first-unconfirmed-retype', key: 'alpha', seq: other.accepted.seq, part: 1, count: 1 })
+  await s.r.n.flush()
+  expect(s.r.posts()).toHaveLength(1)
+  expect(s.r.posts()[0]!.text).toBe(formatPersonaNotice(s.r.n.config.personas[0]!, buildMessageNotTakenInNotice(s.r.n.ref(), 'interject')))
+  await advance(s.r, DELIVERY_STUCK_AFTER_MS + DELIVERY_ROW_POLL_MS)
+  expect(s.r.posts()).toHaveLength(2)
+  expect(s.r.posts()[1]!.text).toContain(`Head Slack ts ${s.item().accepted.ts}`)
+  assertPrivate(s)
+})
+
+test('slow but moving Typed receipt waits never post', async () => {
+  const r = await makeStallOracleHarness(); runs.push(r)
+  const item = await r.e.accept('private receipt body', 'alpha', ['one', 'two', 'three', 'four'])
+  r.e.p().autoReceipt = false
+  // Working extends the receipt window; each exact native receipt is still
+  // credited through the production transcript adapter, never a fake wait.
+  const { appendTranscript, promptEntry } = await import('./test-helpers/working-row-panes.ts')
+  for (const part of item.fixed?.parts ?? r.e.queue.item('alpha', item.accepted.seq)!.fixed!.parts) {
+    r.e.p().row.state = 'waiting'; await r.e.tick()
+    await advance(r, DELIVERY_ROW_POLL_MS)
+    r.e.p().row.state = 'working'
+    await advance(r, DELIVERY_STUCK_AFTER_MS - DELIVERY_ROW_POLL_MS * 3)
+    expect(r.posts()).toEqual([])
+    appendTranscript(r.e.p().path, [promptEntry(part)])
+    await advance(r, DELIVERY_ROW_POLL_MS)
+  }
+  r.e.p().row.state = 'waiting'
+  await r.e.until(() => r.e.queue.openCount('alpha') === 0)
+  expect(r.posts()).toEqual([])
+  assertNoLeak(r.n.h.allPosts())
+})
+
+test.each(['prepare', 'own-row read'] as const)('a pending %s cannot stop the independent reporting deadline', async pending => {
+  let release!: () => void, entered = false
+  const blocked = new Promise<void>(resolve => { release = resolve })
+  let r!: StallOracleHarness
+  const adCalls = makeStubCallLog()
+  const client = makeStubClient(adCalls)
+  client.get = async params => { adCalls.getCalls.push(params); entered = true; await blocked; return r.e.p().row }
+  r = await makeStallOracleHarness(pending === 'prepare'
+    ? { prepare: async () => { entered = true; await blocked } }
+    : { clientFor: async () => client })
+  runs.push(r)
+  const accepted = await r.e.queue.accept('alpha', slackInput({ text: 'private pending body' }))
+  if (accepted.status !== 'accepted') throw new Error('pending fixture acceptance failed')
+  if (pending !== 'prepare') await r.e.queue.append('alpha', fixedRecord(accepted.seq))
+  const work = r.e.tick()
+  try {
+    await r.clock.flush()
+    expect(entered).toBe(true)
+    const calls = r.e.calls.length
+    const gets = adCalls.getCalls.length
+    await r.clock.advance(DELIVERY_STUCK_AFTER_MS - 1)
+    expect(r.posts()).toEqual([])
+    await r.clock.advance(1 + DELIVERY_ROW_POLL_MS)
+    expect(r.posts()).toHaveLength(1)
+    expect(r.posts()[0]!.text).toContain(`Head Slack ts ${accepted.item!.accepted.ts}`)
+    expect(r.posts()[0]!.text).toContain('Reason: state')
+    await r.clock.advance(30 * 60_000)
+    expect(r.posts()).toHaveLength(1)
+    expect(r.e.calls).toHaveLength(calls) // reporting cannot poll AD or type
+    expect(adCalls.getCalls).toHaveLength(gets)
+    expect(adCalls.sendKeysCalls).toEqual([])
+    expect(adCalls.readPaneCalls).toEqual([])
+    assertNoLeak({ posts: r.n.h.allPosts(), logs: r.n.logs })
+    expect(JSON.stringify(r.n.h.allPosts())).not.toContain('private pending body')
+  } finally {
+    r.e.p().held = true; release(); await work
+  }
+})
+
+test('a live first-retype notice wins; a historical noticed record after restart does not', async () => {
+  const r = await makeStallOracleHarness(); runs.push(r)
+  const item = await r.e.queue.accept('alpha', slackInput({ text: 'private unconfirmed body' }))
+  if (item.status !== 'accepted') throw new Error('retype fixture acceptance failed')
+  await r.e.queue.append('alpha', fixedRecord(item.seq))
+  r.e.p().autoReceipt = false
+  await r.e.tick()
+  await r.e.until(() => r.posts().length > 0, RECEIPT_WAIT_MS * 3 + RETYPE_BACKOFF_MS[0]! + DELIVERY_ROW_POLL_MS * 4)
+  expect(r.posts().map(p => p.text)).toEqual([formatPersonaNotice(r.n.config.personas[0]!, buildMessageNotTakenInNotice(r.n.ref(), 'U0TEST001'))])
+  expect(r.e.records().filter(record => record.kind === 'noticed')).toHaveLength(1)
+  // Keep the existing per-item notice, then prove it suppresses this Stall.
+  await advance(r, DELIVERY_STUCK_AFTER_MS * 2)
+  expect(r.posts()).toHaveLength(1)
+  r.e.p().held = true
+  await r.restart()
+  expect(r.posts()).toEqual([])
+  await advance(r, DELIVERY_STUCK_AFTER_MS - 1)
+  expect(r.posts()).toEqual([])
+  await advance(r, 1 + DELIVERY_ROW_POLL_MS)
+  expect(r.posts()).toHaveLength(1)
+  expect(r.posts()[0]!.text).toContain(`Head Slack ts ${item.item!.accepted.ts}`)
+  expect(r.e.records().filter(record => record.kind === 'noticed')).toHaveLength(1)
+  assertNoLeak({ posts: r.n.h.allPosts(), logs: r.n.logs })
+})
+
+test('a first-retype notice falling due after the backstop still posts', async () => {
+  const s = await stalled({ name: 'late per-path', mode: 'local-hold', covered: false, reason: 'held' }), { r } = s
+  await advance(r, DELIVERY_STUCK_AFTER_MS + DELIVERY_ROW_POLL_MS)
+  expect(r.posts()).toHaveLength(1)
+  r.e.p().autoReceipt = false; r.e.p().held = false
+  await r.e.tick()
+  await r.e.until(() => r.e.records().some(record => record.kind === 'noticed'), RECEIPT_WAIT_MS * 3 + RETYPE_BACKOFF_MS[0]! + DELIVERY_ROW_POLL_MS * 4)
+  await r.n.flush()
+  expect(r.posts()).toHaveLength(2)
+  expect(r.posts()[1]!.text).toBe(formatPersonaNotice(r.n.config.personas[0]!, buildMessageNotTakenInNotice(r.n.ref(), 'U0TEST001')))
+  await advance(r, 30 * 60_000)
+  expect(r.posts()).toHaveLength(2)
+  assertPrivate(s)
+})

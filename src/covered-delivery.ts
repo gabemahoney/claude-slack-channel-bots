@@ -52,7 +52,7 @@ export function buildCoveredRecoveryUnconfirmedNotice(persona: { key: string; na
 }
 export function buildCoveredDeliveryBlockedNotice(persona: { key: string; name?: string }, legacyTs?: string): string {
   const ref = persona.name === undefined ? `persona=${persona.key}` : renderPersonaRef(persona.name, persona.key)
-  if (legacyTs) return `:warning: Delivery to persona ${ref} is blocked by unresolved legacy input at Slack ts ${legacyTs}. CSCB has kept the queued message and will not resend it automatically. The operator must check the bot terminal and resolve any leftover draft before running \`claude-slack-channel-bots abandon-message ${persona.key} ${legacyTs}\` to abandon this head. Abandonment does not confirm delivery. ${CONFLICT_NOTICE_HUMAN_ONLY_LINE}`
+  if (legacyTs) return `:warning: Delivery to persona ${ref} is blocked by unresolved legacy input at Slack ts ${legacyTs}. CSCB has kept the queued message and will not resend it automatically. The operator must check the bot terminal and any leftover draft. See the held-legacy entry in docs/troubleshooting.md for recovery. ${CONFLICT_NOTICE_HUMAN_ONLY_LINE}`
   return `:warning: Delivery to persona ${ref} is blocked or its hand-over is unconfirmed. CSCB has kept the queued message and will not resend it automatically. Check server.log before recovering the persona.`
 }
 export function buildCoveredLegacyHeldLog(item: QueueItem): string {
@@ -95,6 +95,8 @@ type CoveredLegacyObservation = Pick<CoveredDeliveryStep, 'key' | 'row' | 'item'
 export interface CoveredDelivery {
   /** Metadata-only hold reporting; never requires permission or capability to send. */
   reportLegacyHold(input: CoveredLegacyObservation): boolean
+  /** Replay an already-durable block without keys, queue writes or an AD call. */
+  reportDurableHold(input: Pick<CoveredDeliveryStep, 'key' | 'item' | 'current'> & { row?: GetResult }): boolean
   step(input: CoveredDeliveryStep): Promise<CoveredDeliveryAction>
   /** Latest non-final AD wait for this target's current submission, reporting only. */
   adWait(key: string, item: QueueItem, part: number): string | undefined
@@ -133,13 +135,13 @@ export function createCoveredDelivery(deps: {
   queue: DeliveryQueue; now(): number
   log(key: string, reason: string): void
   info?(key: string, message: string): void
-  notify?(key: string, reason: string, legacyTs?: string): void
+  notify?(key: string, reason: string, legacyTs?: string, seq?: number): void
 }): CoveredDelivery {
   const after = new Map<string, number>(), logged = new Set<string>(), retrySteps = new Map<string, number>(), heads = new Map<string, string>()
   const unknownRepeats = new Map<string, Map<string, number>>(), notified = new Set<string>()
   const waits = new Map<string, { itemId: string; part: number; pair: string; reason: string }>()
   const pairId = (submitted: SubmittedRecord) => JSON.stringify([submitted.caller_uuid, submitted.delivery_request_id])
-  const noticeId = (input: CoveredDeliveryStep, submitted: SubmittedRecord) => `${input.key}/${pairId(submitted)}`
+  const noticeId = (input: Pick<CoveredDeliveryStep, 'key'>, submitted: SubmittedRecord) => `${input.key}/${pairId(submitted)}`
   function submittedFor(item: QueueItem, part: number, refusedAttempts = new Set(item.records.flatMap(r => r.kind === 'refused' ? [r.attempt] : []))): SubmittedRecord | undefined {
     return item.records.filter((r): r is SubmittedRecord => r.kind === 'submitted' && r.part === part && !refusedAttempts.has(r.attempt) && !item.records.some(done => done.kind === 'delivered' && done.part === r.part)).at(-1)
   }
@@ -147,11 +149,11 @@ export function createCoveredDelivery(deps: {
     waits.delete(key)
     for (const ids of [logged, notified]) for (const id of ids) if (id.startsWith(`${key}/`)) ids.delete(id)
   }
-  function notifyOnce(input: CoveredDeliveryStep, submitted: SubmittedRecord, reason: string): void {
+  function notifyOnce(input: Pick<CoveredDeliveryStep, 'key' | 'item'>, submitted: SubmittedRecord, reason: string): void {
     const id = noticeId(input, submitted)
     if (notified.has(id)) return
     notified.add(id)
-    deps.notify?.(input.key, reason)
+    deps.notify?.(input.key, reason, undefined, input.item.accepted.seq)
   }
   function log(key: string, identity: string, reason: string, level: 'error' | 'info' = 'error'): boolean {
     const id = `${key}/${identity}/${reason}`
@@ -187,8 +189,27 @@ export function createCoveredDelivery(deps: {
     const reason = buildCoveredLegacyHeldLog(input.item)
     log(input.key, queueItemId(input.item), reason)
     const id = `${input.key}/legacy`
-    if (!notified.has(id)) { notified.add(id); deps.notify?.(input.key, reason, input.item.accepted.ts) }
+    if (!notified.has(id)) { notified.add(id); deps.notify?.(input.key, reason, input.item.accepted.ts, input.item.accepted.seq) }
     return 'blocked'
+  }
+  function reportDurableHold(input: Pick<CoveredDeliveryStep, 'key' | 'item' | 'current'> & { row?: GetResult }): boolean {
+    checkDeliveryCurrent(input)
+    const { item } = input
+    const block = item.records.find(r => r.kind === 'submission-blocked' && !isLegacyInputCustodyReason(r.reason))
+    if (!block || block.kind !== 'submission-blocked') return false
+    // A legacy send needs the fresh row's session test and its own notice first.
+    const refused = new Set(item.records.flatMap(r => r.kind === 'refused' ? [r.attempt] : []))
+    const delivered = new Set(item.records.flatMap(r => r.kind === 'delivered' ? [r.part] : []))
+    const legacy = item.records.some(r => r.kind === 'sent' && !refused.has(r.attempt) && (!('part' in r) || !delivered.has(r.part)))
+    if (legacy && (!input.row || legacyHeld({ item, part: 1 }, input.row))) return false
+    setHead(input)
+    const submitted = item.records.find((r): r is SubmittedRecord => r.kind === 'submitted' && r.attempt === block.attempt)
+    if (submitted) notifyOnce(input, submitted, block.reason)
+    else {
+      const id = `${input.key}/block/${queueItemId(item)}/${block.attempt}`
+      if (!notified.has(id)) { notified.add(id); deps.notify?.(input.key, block.reason, undefined, item.accepted.seq) }
+    }
+    return true
   }
   async function blocked(input: CoveredDeliveryStep, submitted: SubmittedRecord, reason: string): Promise<CoveredDeliveryAction> {
     checkDeliveryCurrent(input)
@@ -282,13 +303,14 @@ export function createCoveredDelivery(deps: {
   }
   return {
     reportLegacyHold,
+    reportDurableHold,
     async step(input) {
       checkDeliveryCurrent(input)
       const { key, item, part, row } = input
       const headId = queueItemId(item)
       setHead(input)
       if (reportLegacyHold(input)) return 'blocked'
-      if (item.records.some(r => r.kind === 'submission-blocked' && !isLegacyInputCustodyReason(r.reason))) { waits.delete(key); return 'blocked' }
+      if (item.records.some(r => r.kind === 'submission-blocked' && !isLegacyInputCustodyReason(r.reason))) { reportDurableHold(input); waits.delete(key); return 'blocked' }
       const refusedAttempts = new Set(item.records.flatMap(r => r.kind === 'refused' ? [r.attempt] : []))
       const submitted = submittedFor(item, part, refusedAttempts)
       if (!submitted && !isCoveredRow(row) && unresolvedInputBlocks(item).length) { waits.delete(key); return 'blocked' }
@@ -305,7 +327,7 @@ export function createCoveredDelivery(deps: {
       if (typeof client.getDelivery !== 'function') {
         const reason = 'CSCB compatibility bug: covered delivery requires AD E2 client getDelivery; install the matching client'
         if (submitted) holdUnknown(input, submitted, reason)
-        else if (log(key, headId, reason)) deps.notify?.(key, 'matching AD client required')
+        else if (log(key, headId, reason)) deps.notify?.(key, 'matching AD client required', undefined, item.accepted.seq)
         return 'blocked'
       }
       if (submitted) {
@@ -335,7 +357,7 @@ export function createCoveredDelivery(deps: {
           if (!input.ready()) return holdUnknown(input, submitted)
           return repeatUnknown(input, submitted)
         }
-        if (log(key, submitted.delivery_request_id, `lookup-${lookup.lookup}: outcome unknown; automatic resend forbidden`)) deps.notify?.(key, 'delivery lookup is unknown; automatic resend forbidden')
+        if (log(key, submitted.delivery_request_id, `lookup-${lookup.lookup}: outcome unknown; automatic resend forbidden`)) deps.notify?.(key, 'delivery lookup is unknown; automatic resend forbidden', undefined, item.accepted.seq)
         after.set(key, deps.now() + COVERED_DELIVERY_RETRY_MS)
         return 'waiting'
       }

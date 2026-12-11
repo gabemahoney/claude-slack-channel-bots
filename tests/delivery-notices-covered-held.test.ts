@@ -1,6 +1,6 @@
 /** b.5vn: real engine/reporting over AD custody facts, with virtual time only. */
 import { afterEach, describe, expect, test } from 'bun:test'
-import { DELIVERY_STUCK_AFTER_MS } from '../src/delivery-constants.ts'
+import { DELIVERY_STUCK_AFTER_MS, DELIVERY_ROW_POLL_MS } from '../src/delivery-constants.ts'
 import { makeEngineHarness, type EngineHarness } from './test-helpers/delivery-engine.ts'
 import { makeDeliveryNoticeHarness, type DeliveryNoticeHarness } from './test-helpers/delivery-notices.ts'
 import { cannedBusyResult, cannedDeliveryLookup, makeStubCallLog, makeStubClient } from './test-helpers/agent-director-stub.ts'
@@ -18,7 +18,7 @@ async function heldRun(timing: 'next_step' | 'after_turn', wait = 'readiness_unk
   e = await makeEngineHarness({ clientFor: async () => client, busySendTiming: () => timing,
     onEvent: event => r?.reporting.engineEvent(event) })
   runs.push(e)
-  r = await makeDeliveryNoticeHarness({ queue: e.queue }); runs.push(r)
+  r = await makeDeliveryNoticeHarness({ queue: e.queue, clock: e.clock }); runs.push(r)
   e.p().row.busy_send = 'covered'; e.p().row.state = row
   const body = 'private covered-held regression body'
   const item = await e.accept(body)
@@ -41,7 +41,11 @@ async function heldRun(timing: 'next_step' | 'after_turn', wait = 'readiness_unk
 describe.each(['next_step', 'after_turn'] as const)('b.5vn covered-held (%s)', timing => {
   test.each(['readiness_unknown', 'handover_in_progress', 'awaiting_proof', 'input_unresolved', 'earlier_message', 'route_unavailable'])('%s on an idle row alerts once without resending', async wait => {
     const h = await heldRun(timing, wait)
-    await h.advance(DELIVERY_STUCK_AFTER_MS * 2)
+    await h.advance(DELIVERY_STUCK_AFTER_MS - 1)
+    expect(h.posts()).toEqual([])
+    await h.advance(1 + DELIVERY_ROW_POLL_MS)
+    expect(h.posts()).toHaveLength(1)
+    await h.advance(DELIVERY_STUCK_AFTER_MS)
     expect(h.e.queue.openCount('alpha')).toBe(1)
     expect(h.e.p().row.state).toBe('waiting')
     expect(h.calls.getDeliveryCalls.length).toBeGreaterThan(1)
@@ -59,13 +63,13 @@ describe.each(['next_step', 'after_turn'] as const)('b.5vn covered-held (%s)', t
     h.assertPrivate()
   })
 
-  test('no alert before or exactly at the stuck threshold', async () => {
+  test('no early alert; one by the Stall deadline plus one reporting poll', async () => {
     const h = await heldRun(timing)
     await h.advance(DELIVERY_STUCK_AFTER_MS - 1)
     expect(h.posts()).toEqual([]); expect(h.logs()).toEqual([])
-    await h.advance(1)
-    expect(h.posts()).toEqual([]); expect(h.logs()).toEqual([])
-    expect(h.e.events.filter(event => event.type === 'waiting').at(-1)?.status?.ageMs).toBe(DELIVERY_STUCK_AFTER_MS)
+    await h.advance(1 + DELIVERY_ROW_POLL_MS)
+    expect(h.posts()).toHaveLength(1); expect(h.logs()).toHaveLength(1)
+    expect(h.posts()[0]!.text).toContain(h.item.accepted.ts)
     expect(h.calls.sendKeysCalls).toHaveLength(1)
     expect(h.e.errors).toEqual([])
   })
@@ -73,13 +77,23 @@ describe.each(['next_step', 'after_turn'] as const)('b.5vn covered-held (%s)', t
   test.each([
     ['turn_running', 'working'], ['compaction', 'working'], ['readiness_unknown', 'working'],
     ['dialog', 'waiting'], ['agent_starting', 'waiting'], ['launch_ended', 'waiting'],
-  ] as const)('%s on a %s row stays silent', async (wait, row) => {
+  ] as const)('%s on a %s row reports once after a full Stall', async (wait, row) => {
     const h = await heldRun(timing, wait, row)
-    await h.advance(DELIVERY_STUCK_AFTER_MS * 2)
+    await h.advance(DELIVERY_STUCK_AFTER_MS - 1)
+    expect(h.posts()).toEqual([]); expect(h.logs()).toEqual([])
+    await h.advance(1 + DELIVERY_ROW_POLL_MS)
+    expect(h.posts()).toHaveLength(1); expect(h.logs()).toHaveLength(1)
+    await h.advance(DELIVERY_STUCK_AFTER_MS)
     expect(h.calls.getDeliveryCalls.length).toBeGreaterThan(1)
     expect(h.e.events.filter(event => event.type === 'waiting').at(-1)?.status?.ageMs).toBeGreaterThan(DELIVERY_STUCK_AFTER_MS)
     expect(h.e.queue.openCount('alpha')).toBe(1)
-    expect(h.posts()).toEqual([]); expect(h.logs()).toEqual([])
+    expect(h.posts()).toHaveLength(1); expect(h.logs()).toHaveLength(1)
+    expect(h.posts()[0]!.text).toContain(h.item.accepted.ts)
+    expect(h.posts()[0]!.text).toContain(`covered-held; agent-director wait=${wait}`)
+    expect(h.posts()[0]!.text).toContain('See the Delivery stuck entry in docs/troubleshooting.md.')
+    expect(h.posts()[0]!.text).not.toContain('agent is idle')
+    expect(h.r.h.posts(h.r.beta)).toEqual([])
+    h.assertPrivate()
     expect(h.calls.sendKeysCalls).toHaveLength(1)
     expect(h.e.errors).toEqual([])
   })
