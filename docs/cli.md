@@ -165,7 +165,9 @@ It needs no agent-director, reads no configuration file and writes or removes no
 
 ## `claude-slack-channel-bots abandon-message <persona> <ts>`
 
-Stops CSCB's delivery of the first eligible undelivered item for an up persona, keeping its text and history permanently and letting later work proceed under the normal delivery rules. An unresolved Post Hold is eligible; an unresolved Memory Hold is not. The command cannot pass an earlier eligible item to reach a Post Hold. This is an operator-only last resort; there is no automatic expiry or retry limit.
+Stops CSCB's delivery of the first eligible undelivered item for an up persona, keeping its text and history permanently and letting later work proceed under the normal delivery rules. This is an operator-only last resort; there is no automatic expiry or retry limit.
+
+An unresolved Post Hold is eligible, even when the queue holds only unresolved thread holds. Unresolved Memory Holds and withdrawn holds are ineligible. The command cannot pass an earlier eligible item to reach a Post Hold.
 
 **Busy Send limit:** For each eligible item agent-director already holds or whose admission is unknown, that copy may still arrive after local abandonment, even after later work. CSCB will not retype it. The durable abandonment, retained text/history and normal progress of later work still apply; abandonment does not cancel agent-director's copy.
 
@@ -175,9 +177,15 @@ Stops CSCB's delivery of the first eligible undelivered item for an up persona, 
 claude-slack-channel-bots abandon-message <persona> <ts>
 ```
 
-Use the persona's name or key in the running configuration (quote names with spaces). Copy `ts="<ts>"` from that item's `message-not-taken-in`, `message-retyped` or `delivery-stuck` line in `server.log`, for Slack, interject and cron items alike. The argument is the timestamp alone, with exactly six fractional digits. Edits can share a timestamp: a matching current open head takes precedence over retained older revisions.
+Use the persona's name or key in the running configuration (quote names with spaces). Copy `ts="<ts>"` from that item's `message-not-taken-in`, `message-retyped` or `delivery-stuck` line in `server.log`, for Slack, interject and cron items alike.
 
-The server records the abandonment before confirming success, logs `message-abandoned`, and attempts a *Message not delivered* notice. For an item already handed to agent-director or whose admission is unknown, it says CSCB stopped delivering it and it may still arrive; otherwise it says the item was not delivered and an operator stopped its delivery. Both texts say the text is kept. Slack items get the notice in their original conversation/thread; interject/cron items use the persona's normal destination. Notice posting is best effort.
+The argument is the timestamp alone, with exactly six fractional digits. Edits can share a timestamp: a matching current eligible head takes precedence over retained older revisions.
+
+The server records the abandonment before confirming success, logs `message-abandoned`, and attempts a *Message not delivered* notice. Both notice texts say the text is kept.
+
+If agent-director may still hold the item, including when its admission is unknown, the notice says CSCB stopped delivering it and it may still arrive. Otherwise, including when all covered submissions were definitively refused, it says the item was not delivered and an operator stopped its delivery.
+
+Slack items get the notice in their original conversation/thread; interject/cron items use the persona's normal destination. Notice posting is best effort.
 
 An existing queued reaction stays; abandonment adds no delivered reaction or reply reminder. A latched or held persona can be abandoned while up; the command does not clear its hold.
 
@@ -189,12 +197,13 @@ One line goes to stderr; the persona argument is never echoed. Successful output
 | `abandon-message: abandoned message <seq> for persona "<name>" (key=<key>); its text is kept` | `0` | Abandonment is durable. |
 | `abandon-message: no server is running` | `1` | PID file absent, unreadable, malformed or stale. |
 | `abandon-message: the server did not answer: <cause>` | `1` | Port-record, connection or response failure; causes below. |
+| `abandon-message: the server did not answer: HTTP 409` | `1` | No eligible head remains, such as when targeting an unresolved Memory Hold in a queue containing only unresolved Memory Holds. Nothing is abandoned. |
 | `abandon-message: the server did not confirm within 30 s; the request may still run. Check the server log before trying again.` | `1` | No answer within 30 seconds; check for `message-abandoned` before retrying. |
 | `abandon-message: no persona in the running configuration has that name or key` | `1` | Unknown persona. |
 | `abandon-message: the persona is not up; nothing abandoned` | `1` | Persona is down. |
 | `abandon-message: no queued message has that ts` | `1` | No retained item matches. |
 | `abandon-message: the message was already delivered; nothing abandoned` | `1` | Matching item is delivered. |
-| `abandon-message: the message is not the head; the head has ts <head_ts>` | `1` | The item is not first eligible for abandonment; unresolved Memory Holds are ineligible. |
+| `abandon-message: the message is not the head; the head has ts <head_ts>` | `1` | The item is not first eligible for abandonment. `<head_ts>` names the current eligible head, including an unresolved Post Hold. |
 | `abandon-message: the message was already abandoned; nothing changed` | `1` | Matching item was abandoned. |
 | `abandon-message: a key operation is in flight; retry after it finishes` | `1` | Delivery/lifecycle work makes the operation busy. |
 | `[slack] abandon-message: the request failed: <description>` | `1` | Unexpected CLI failure; description is sanitized. |

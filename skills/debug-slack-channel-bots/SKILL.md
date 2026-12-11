@@ -509,15 +509,15 @@ no recovery outcome. See [Message saved after retry](#message-saved-after-retry)
 ### `message-received`
 
 - **Line:** `[slack] message-received: persona="<name>" (key=<key>) source=<source> chat_id="<chat>" ts="<ts>" sender_id="<sender>"`
-- **Meaning:** The item was durably stored. It remains queued until its transcript confirms delivery or an [operator durably abandons it](#abandoning-a-stuck-head); abandonment is not a delivery receipt. A failed sibling store can still withhold the aggregate Slack envelope acknowledgement.
+- **Meaning:** The item was durably stored and remains queued until all parts complete or an [operator durably abandons it](#abandoning-a-stuck-head). Typed completion uses transcript receipts; Busy Send uses each part's own completing agent-director Result. Abandonment is not a delivery receipt; a failed sibling store can still withhold the aggregate Slack envelope acknowledgement.
 - **Cause:** An incoming Slack message, injected message or scheduled fire was accepted. Injected sources show sender instead of chat_id.
-- **Fix:** No action is needed. Accepted Slack work requests `queued_ack_reaction` (default `beehive`); find the corresponding message-delivered line to confirm take-in. See [Acknowledgement reaction missing or stuck](#symptom-acknowledgement-reaction-missing-or-stuck) if feedback is absent.
+- **Fix:** No action is needed. Accepted Slack work requests `queued_ack_reaction` (default `beehive`); find the corresponding message-delivered line for durable completion. See [Acknowledgement reaction missing or stuck](#symptom-acknowledgement-reaction-missing-or-stuck) if feedback is absent.
 
 ### `message-delivered`
 
 - **Line:** `[slack] message-delivered: persona="<name>" (key=<key>) source=<source> chat_id="<chat>" ts="<ts>" sender_id="<sender>" at=<time> wait_ms=<ms>`
-- **Meaning:** All parts have transcript receipts and the final delivery record is durable. The next item can proceed.
-- **Cause:** The bot took in the typed message; a successful typing call alone does not produce this line.
+- **Meaning:** All parts have durable delivery records, backed by transcript receipts for Typed or each part's own completing agent-director Result for Busy Send. Whole-item feedback follows those durable part completions. Typed can then advance; Busy Send successors may already be submitted.
+- **Cause:** Each part's transport-specific confirmation was durably recorded. A successful typing call or non-Final Busy Send Result alone does not produce this line.
 - **Fix:** No action is needed. For Slack work, this persona removes its original queued reaction before adding `ack_reaction` (default `spinthinking`), unless a tracked successful reply or reaction suppresses it. A failed queued removal can leave queued visible even after delivery; see [Acknowledgement reaction missing or stuck](#symptom-acknowledgement-reaction-missing-or-stuck).
 
 ### `message-abandoned`
@@ -562,7 +562,7 @@ evidence may no longer qualify after restart.
 - **Covered hold:** With `reason=covered-held`, the onset line appends `ad_wait=<wait>` after `age_ms`; the wait comes from that Head's agent-director delivery outcome, including `turn_running`, or `none`/`unknown`. A thrown error instead logs `reason=error error_class=<class> age_ms=<ms>`. See [Delivery stuck](#delivery-stuck-1) for reasons and recovery.
 - **Meaning:** The first open message in queue order (the Head) has made no delivery progress for 300 seconds. The Head can differ from the item currently being typed; unresolved Memory Holds and closed items are excluded, while blocked items and unresolved Post Holds remain eligible.
 - **Cause:** The engine wait, safe detail or error class identifies the current obstacle. `chat_id`, `ts`, `sender_id` and `age_ms` belong to the Head; age is context, not the stall timer. A new durable delivered part anywhere in this persona's queue, or the Head closing, ends the Stall; changing waits or repeated errors do not.
-- **Fix:** Follow the matching reason under **Delivery stuck** below. Nothing behind it skips ahead automatically; [operator abandonment](#abandoning-a-stuck-head) is the last resort for an undeliverable head.
+- **Fix:** Follow the matching reason under **Delivery stuck** below. A blocking item stops new submissions past it; already-submitted covered successors still reconcile their own Results and can complete. [Operator abandonment](#abandoning-a-stuck-head) is the last resort for an undeliverable head.
 
 ### `queue-record-unreadable`
 
@@ -2401,7 +2401,7 @@ to check its reported state. Generic remedies point to
 | `error=<class>` | A run/read/preparation dependency threw. Only a safe AD/JavaScript error class or `unknown-error` appears, never raw error text, stack or path. Preserve the queue and investigate the matching safe server/AD diagnostics. |
 
 There is one generic notice per Head per Stall. A Head-specific covered blocked,
-held-legacy, *Messages waiting*, `ad-delivery-unconfirmed` or *Message not taken in*
+held-legacy, Order Break, *Messages waiting*, `ad-delivery-unconfirmed` or *Message not taken in*
 notice posted first suppresses it; a later per-path notice still posts after a
 generic one. Another item's notice cannot suppress this Head.
 
@@ -2483,19 +2483,20 @@ may still run. There is no automatic abandonment or retry cap.
 
 ### Message not delivered
 
-For an item never submitted to agent-director:
+For an item never submitted to agent-director, or whose covered submissions
+were all definitively refused:
 
 ```text
 :warning: *Message not delivered* — the message from U0SENDER1 for Alpha was not delivered. An operator stopped its delivery; its text is kept.
 ```
 
-For an item already handed to agent-director or whose admission is unknown:
+For an item with an unrefused covered submission, including unknown admission:
 
 ```text
 :warning: *Message not delivered* — CSCB stopped delivering the message from U0SENDER1 for Alpha; its text is kept. It may still arrive because agent-director may already hold it.
 ```
 
-- **Meaning:** The operator stopped CSCB's delivery of this item; its text remains saved. The second text applies to every held or uncertain covered item. CSCB cannot recall that copy and will not retype it. The notice preserves the configured persona name.
+- **Meaning:** The operator stopped CSCB's delivery of this item; its text remains saved. Any unrefused covered submission selects the second text, including unknown admission; without one, the original text applies. CSCB cannot recall a held copy and will not retype it; the notice preserves the configured persona name.
 - **Cause:** A durable abandonment, reported once. Slack messages get the notice in their original conversation (and thread, when threaded), under the persona's identity; interject/cron items get it at the persona's normal destination.
 - **Fix:** Local delivery has stopped; allow for the covered copy described above when checking the sender's intent before sending new work. The notice is best effort: a failed Slack post does not undo abandonment, and the server log confirms the durable local action if the notice is absent.
 

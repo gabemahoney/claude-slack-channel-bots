@@ -317,7 +317,7 @@ interface NoticeEntry {
 }
 
 /** The persona the notices concern. */
-import { buildCoveredRestartNotice, buildCoveredDeliveryBlockedNotice, buildCoveredRecoveryUnconfirmedNotice } from '../src/covered-delivery.ts'
+import { buildCoveredRestartNotice, buildCoveredDeliveryBlockedNotice, buildCoveredRecoveryUnconfirmedNotice, buildCoveredOrderBreakNotice } from '../src/covered-delivery.ts'
 const KEY = 'alpha'
 const PERSONA = { name: 'Alpha', key: KEY } as const
 /** An old key's persona (a renamed persona's earlier key), for the kill-failure alert's instance id. */
@@ -1252,7 +1252,20 @@ const NOTICE_CATALOGUE: readonly NoticeEntry[] = Object.freeze([
         () => abandonmentNotices.buildMessageAbandonedNotice(ref, sentinelInMessage('sender <name> &')),
         [` for ${escaped} was not delivered.`])
     }),
+    entry('common', 'buildMessageAbandonedNotice', 'may still arrive', () => abandonmentNotices.buildMessageAbandonedNotice(PERSONA.name, 'U0SENDER1', true)),
+    entry('common', 'buildMessageAbandonedNotice', 'may still arrive with untrusted sender', () => abandonmentNotices.buildMessageAbandonedNotice(PERSONA.name, sentinelInMessage('sender <name> &'), true)),
+    ...ABANDON_CONFIGURED_NAMES.map(({ label, name }) => {
+      const ref = renderPersonaRef(name, KEY), escaped = escapeSlackControlCharacters(ref)
+      return entry('common', 'buildMessageAbandonedNotice', `may still arrive ${label}`,
+        () => abandonmentNotices.buildMessageAbandonedNotice(ref, sentinelInMessage('sender <name> &'), true),
+        [` for ${escaped}; its text is kept.`])
+    }),
   ] : [],
+  ...[PERSONA, { key: KEY }, { key: KEY, name: 'Alpha "quoted"\n<name>&' },
+    ...ABANDON_CONFIGURED_NAMES.map(({ name }) => ({ key: KEY, name }))].flatMap((persona, index) =>
+    ['0.000000', '1797000043.173039'].map(movedTs => entry('common', buildCoveredOrderBreakNotice.name, `order break persona ${index} ts ${movedTs}`,
+      () => buildCoveredOrderBreakNotice(persona, movedTs),
+      typeof persona.name === 'string' ? [`persona ${renderPersonaRef(persona.name, persona.key)}. The message`] : []))),
   ...[PERSONA, { key: KEY }, { key: KEY, name: 'Alpha "quoted"\nname' }].flatMap((persona, index) => [
     entry('common', buildAdInputHoldNotice.name, `input hold persona ${index}`, () => buildAdInputHoldNotice(persona, '/state/ad-input-holds/reviewed.json')),
     entry('common', buildAdDeliveryUnconfirmedNotice.name, `delivery hold persona ${index}`, () => buildAdDeliveryUnconfirmedNotice(persona)),
@@ -1323,6 +1336,7 @@ const NAMED_SLACK_NOTICES: readonly string[] = Object.freeze([
   buildCoveredRestartNotice.name,
   buildCoveredDeliveryBlockedNotice.name,
   buildCoveredRecoveryUnconfirmedNotice.name,
+  buildCoveredOrderBreakNotice.name,
   buildMessageNotSavedNotice.name,
   buildMessageSavedAfterRetryNotice.name,
   abandonmentNotices.buildMessageAbandonedNotice.name,
@@ -1695,12 +1709,25 @@ test.each(['abandon-message', 'abandon_message', 'abandon message', 'abandonMess
 test('no catalogued Slack notice spells either operator recovery command in any variant', () => {
   expect(typeof abandonmentNotices.buildMessageAbandonedNotice).toBe('function')
   const entries = NOTICE_CATALOGUE.filter(e => e.builder === 'buildMessageAbandonedNotice')
-  expect(entries.map(e => e.variant)).toEqual(['operator abandonment', 'operator abandonment with untrusted sender', ...ABANDON_CONFIGURED_NAMES.map(n => n.label)])
+  expect(entries.map(e => e.variant)).toEqual(['operator abandonment', 'operator abandonment with untrusted sender', ...ABANDON_CONFIGURED_NAMES.map(n => n.label),
+    'may still arrive', 'may still arrive with untrusted sender', ...ABANDON_CONFIGURED_NAMES.map(n => `may still arrive ${n.label}`)])
   for (const notice of NOTICE_CATALOGUE) {
     const text = notice.render()
     expect(text.match(/(?:abandon[-_\s]*message|clear[-_\s]*latch)/gi) ?? []).toEqual([])
     assertNoLeak(withoutConfiguredSpans(text, notice.configuredSpans), titleOf(notice))
   }
+})
+
+test('SR-15 notice catalogue includes the Order Break identities/timestamps and every may-still-arrive abandonment variant', () => {
+  const orderBreaks = NOTICE_CATALOGUE.filter(e => e.builder === buildCoveredOrderBreakNotice.name)
+  expect(orderBreaks).toHaveLength(10)
+  for (const notice of orderBreaks) {
+    expect(notice.render()).toMatch(/may arrive after a later message/)
+    expect(notice.render()).toMatch(/Slack ts (0\.000000|1797000043\.173039)/)
+  }
+  const abandoned = NOTICE_CATALOGUE.filter(e => e.builder === 'buildMessageAbandonedNotice' && e.variant.startsWith('may still arrive'))
+  expect(abandoned).toHaveLength(4)
+  for (const notice of abandoned) expect(notice.render()).toMatch(/CSCB stopped delivering.*may still arrive/)
 })
 
 test.each(ABANDON_CONFIGURED_NAMES)('b.6cg $label is preserved only in the configured span', ({ name }) => {

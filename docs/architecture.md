@@ -603,7 +603,7 @@ Each journal maintains item, Slack-key and reaction-key indexes and a constant-t
 
 The reaction key is the ordered six-part `reaction_key`: `chat_id`, `message_ts`, `reactor`, `emoji`, `change` and `event_ts`, each equal to the record's own field, with `reactor` the `user` when present, else the `bot_id`. It is indexed apart from Slack keys, even for a reaction on a queued message, and `origin`, `mode` and `reactor_persona_name` are outside it. `accept` and `lookupReactionKey` answer a key the persona's journal holds with its first acceptance, so a duplicate adds no item or sequence, before or after a restart or key-only compaction. A reaction's `ts` never advances the injected timestamp watermark that interjections and cron use.
 
-**Abandonment.** `queue.abandon(key, seq, at)` checks and closes the first non-closed item excluding unresolved Memory Holds, in the existing serialized writer turn. This includes an unresolved Post Hold without changing the general `isOpenItem` rule. It answers `unknown`, `delivered`, `not-head` or `already-abandoned` without writing; `abandoned` is returned only after the append and required fsyncs.
+**Abandonment.** `queue.abandon(key, seq, at)` checks and closes the first `isAbandonmentTarget` in the existing serialized writer turn: an open item or non-closed unresolved Post Hold. Unresolved Memory Holds and withdrawn holds are excluded; the general `isOpenItem` rule is unchanged. It answers `unknown`, `delivered`, `not-head` or `already-abandoned` without writing; `abandoned` is returned only after the append and required fsyncs.
 
 A failed write preserves the item and blocks the journal through the normal storage-failure path. An unresolved Memory Hold cannot be abandoned; a Post Hold remains undeliverable until release unless the operator abandons it.
 
@@ -975,9 +975,9 @@ The engine holds its receipt lease or a temporary delivery lease through the que
 
 Success clears only the abandoned item's target, receipt/partial evidence, deadlines and retry state, emits `item-abandoned` after durability and wakes normal delivery. An earlier released Memory Hold may be abandoned while another item is in flight; that other item's attempt and lease remain untouched. If no open item or pending continuation remains, the executor retires, releases its lease and calls `engineRunning(key, false)`, allowing deferred reconnect ownership without an AD call from abandonment.
 
-Selection reaches the first non-closed item excluding unresolved Memory Holds; it can select an unresolved Post Hold, without passing an earlier eligible item. The general open-item rule remains unchanged: a Post Hold cannot be delivered before release. Abandonment removes only that item's Pair/part/audit state, barriers, completion dependencies and lookup membership; siblings retain custody.
+Selection uses the same `isAbandonmentTarget` as the route: an open item or non-closed unresolved Post Hold, passing unresolved Memory Holds and withdrawn holds without selecting them. It cannot pass an earlier eligible item. The general open-item rule remains unchanged: a Post Hold cannot be delivered before release. Abandonment removes only that item's Pair/part/audit state, barriers, completion dependencies and lookup membership; siblings retain custody.
 
-This is local queue abandonment, permitted for each covered item AD holds or whose admission is Uncertain. The record is durable, text/history remain permanently and successor work proceeds under normal gates; CSCB will not retype the item. Such an item's *Message not delivered* notice says CSCB stopped delivering it and it may still arrive. Never-submitted items retain the notice saying they were not delivered. Neither text names an operator command.
+This is local queue abandonment, permitted for each covered item AD holds or whose admission is Uncertain. The record is durable, text/history remain permanently and successor work proceeds under normal gates; CSCB will not retype the item. Any unrefused covered submission selects the *Message not delivered* text saying CSCB stopped delivering it and it may still arrive. Without one, including when never submitted or when all covered submissions were definitively refused, the notice says the item was not delivered. Neither text names an operator command.
 
 AD may still deliver its copy: abandonment sends no cancellation, and pause/resume preserves Held Messages. An `unknown` lookup is not proof that AD has no copy. No order promise applies to an abandoned item; even a pending call can be accepted after later work.
 
@@ -1097,14 +1097,16 @@ Poller closure and click-handler verdict updates, storage-warning edits and `reg
 
 ### Delivery model code map
 
-[spec/tla/README.md](../spec/tla/README.md) describes the current AD-only model, checked properties and reproduction commands. Relaunch observations use AD row transitions and `session_id`. The verification scope distinguishes bounded exhaustive checks, sampled simulations and the supplemental finite pullback witness; local `certification: false` establishes no scheduler certificate or `/ci` verdict.
+**Typed model.** [spec/tla/README.md](../spec/tla/README.md) describes `PersonaDelivery.tla`, its checked properties and reproduction commands for Typed delivery using AD state. Relaunch observations use AD row transitions and `session_id`. The verification scope distinguishes bounded exhaustive checks, sampled simulations and the supplemental finite pullback witness; local `certification: false` establishes no scheduler certificate or `/ci` verdict.
+
+Covered ordering follows the separate [SR-15 contract](#dual-delivery-and-reconnect-paths). The model README points to its Formal Model, Model Doc `t1.ozt.ae`, `artifacts/BusySendBursts.tla`, and the ticket-held evidence; `PersonaDelivery.tla` does not verify multi-Pair covered custody.
 
 `DeliveryPolicyKnowledge.p` projects durable queue facts; `e` is volatile engine state; `r` is an AD/receipt observation separate from hidden agent state. The gate gets an independent reading; an owned key operation retains its saved reading until completion. Replay uses production policy and exact receipt inputs without a native screen renderer.
 
 | Boundary | Implementation and verification |
 |---|---|
 | Engine/gate choices | `delivery-policy.ts`; conformance replays both decisions and FIFO targets. |
-| Durable acceptance, sends, refusals and receipts | Queue/engine/receipt suites retain no-loss, one-in-flight and receipt-backed advance checks: FIFO passes unresolved Memory Holds, blocks at unresolved Post Holds, and delivers released holds from their original positions after any item already in flight. |
+| Durable acceptance, sends, refusals and receipts | Typed queue/engine/receipt suites retain no-loss, one-in-flight and receipt-backed advance checks: FIFO passes unresolved Memory Holds, blocks at unresolved Post Holds, and delivers released holds from their original positions after any Typed item already in flight. Covered burst/custody suites separately check submission behind Proven Pairs and each part's own completing AD Result; a released Memory Hold is handed over after every Pair already in AD. |
 | Recovery Enter | `recordRecoveryEnter`, durable `send_kind: enter`, AD waiting/backoff and a receipt wait before full retype. |
 | Relaunch observation | AD transitions into `pending`/`ended`/`missing` or changed `session_id`, through `delivery-lifecycle.ts`; no synthetic identity or settle timer. |
 | Typing guards | AD `waiting`, persona/lifecycle/marker/relay/MCP/holds and typed AD refusals. |
@@ -5386,7 +5388,9 @@ Operator-only loopback handler `handleAbandonMessage` in `src/abandon-message.ts
 
 It uses the applied configuration and `isPersonaUp`; an up but latched/held persona is permitted. No bot tool, instruction, notice or reply reminder advertises it.
 
-Timestamp lookup prefers the matching open head, then a matching open non-head, then a non-delivered/non-abandoned revision, then the latest closed revision. This lets an edited Slack head be selected despite a retained delivered or abandoned revision sharing its timestamp. The serialized engine/queue decision still validates that exact sequence; a `not-head` response reads the current `head_ts` after that decision.
+Queue selection, the route's preferred head and matching active revision, and its fresh `not-head` snapshot share `isAbandonmentTarget`: an open item or non-closed unresolved Post Hold. Unresolved Memory Holds and withdrawn holds are never eligible. Timestamp lookup prefers the matching eligible head, then another matching eligible item, then a non-delivered/non-abandoned revision, then the latest retained revision; the serialized engine/queue decision still validates that exact sequence.
+
+A `not-head` response reads the current eligible head's `head_ts` after the decision, including an unresolved Post Hold even when only unresolved holds remain. Such a Post Hold can itself be abandoned. If only unresolved Memory Holds remain, no eligible head exists: targeting a retained one returns `not-head` without `head_ts`, which the CLI reports as `the server did not answer: HTTP 409` (exit 1).
 
 | Status | Answer / condition |
 |---|---|
@@ -5394,7 +5398,7 @@ Timestamp lookup prefers the matching open head, then a matching open non-head, 
 | 403 | `{error: "Forbidden"}` for a non-loopback or unknown peer, through `isLocalAddress`. |
 | 400 | Body exceeds 32 KiB UTF-8 (`Request body too large (max 32KB)`), unreadable/malformed JSON or non-object body (`Invalid request body`), or invalid persona/timestamp (`Invalid persona or ts`). |
 | 404 | `{error: "Persona not found in the applied config"}`. |
-| 409 | `{reason}`: `persona-down`, `unknown-item`, `delivered`, `not-head` (with current `head_ts` when available), `already-abandoned` or `busy`. |
+| 409 | `{reason}`: `persona-down`, `unknown-item`, `delivered`, `not-head` (with the current eligible head's `head_ts` when one remains, including an unresolved Post Hold), `already-abandoned` or `busy`. A queue with only unresolved Memory Holds has no eligible `head_ts`. |
 | 500 | `{error: "Internal Server Error"}`; one sanitized request-failure line, never the request body. |
 | 200 | `{ok: true, persona: <configured name>, seq}`, only after durable abandonment. |
 

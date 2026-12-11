@@ -1,10 +1,12 @@
 /** Pure native-record oracles; no agent, client, Docker or model runs here. */
 import { expect, test } from 'bun:test'
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { spawnSync } from 'node:child_process'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
+import { runInFakeHome } from './test-helpers/fake-home-subprocess.ts'
+import { CLAUDE_COVERED_FORM_A_FIXTURE_VERSION } from './fixtures/claude-covered-versions.ts'
 import { assertHeldBurst, assertBurstFinal, type HeldBurst } from './real-agent/burst-proof.ts'
 import { assertTypedQueue, assertTypedSwitch, assertCoveredReturn, assertLegacySwitch, assertNoCompletedResend, type SwitchSnapshot } from './real-agent/burst-switch-proof.ts'
 import { CUSTODY_TOOL } from './real-agent/covered-custody-proof.ts'
@@ -27,7 +29,7 @@ function batch(timing: 'next_step' | 'after_turn', texts = [text(1), text(2), te
   const body = texts.map((t, i) => `[agent-director: message ${i + 1} of ${texts.length}]\n${t}`).join('\n\n')
   return native(offset, timing === 'next_step' ? 110 : 230, timing === 'next_step'
     ? { type: 'attachment', attachment: { type: 'hook_additional_context', content: [body], hookEvent: 'PostToolBatch', hookName: 'PostToolBatch' } }
-    : { type: 'user', origin: { kind: 'task-notification', producer: 'session-task' }, version: '2.1.296',
+    : { type: 'user', origin: { kind: 'task-notification', producer: 'session-task' }, version: CLAUDE_COVERED_FORM_A_FIXTURE_VERSION,
       message: { role: 'user', content: claudeWakePrefix + body + claudeWakeSuffix } })
 }
 function fixture(timing: 'next_step' | 'after_turn' = 'next_step') {
@@ -58,14 +60,84 @@ function fixture(timing: 'next_step' | 'after_turn' = 'next_step') {
   return { held, final }
 }
 const cleanAudit = () => ({ duplicates: 0 })
+function inertEntry(script: string, args: string[], imagePresent = false) {
+  const root = mkdtempSync(join(tmpdir(), 'burst-entry-guard-'))
+  try {
+    const bin = join(root, 'bin'), entry = join(root, script), marker = join(root, 'image-marker')
+    const evidence = join(root, 'evidence'), probe = join(root, 'processes')
+    mkdirSync(bin)
+    if (imagePresent) writeFileSync(marker, '')
+    // Redirect only the image observation in a scratch copy. Even inside the
+    // CI image this proves refusal with the marker absent. Every other byte
+    // of the actual entry is retained; its support file and PATH are inert.
+    writeFileSync(entry, readFileSync(join(import.meta.dir, 'real-agent', script), 'utf8')
+      .replaceAll('/etc/cscb-ci-image', marker))
+    writeFileSync(join(root, 'burst-scenario.sh'), 'printf "support-sourced\\n" >> "$PROBE_LOG"\nexit 91\n')
+    writeFileSync(join(bin, 'dirname'), '#!/bin/bash\nprintf "%s\\n" "$0" >> "$PROBE_LOG"\nprintf "%s\\n" "$ENTRY_SUPPORT_DIR"\n', { mode: 0o700 })
+    for (const tool of ['mktemp', 'mkdir', 'bash', 'bun', 'node', 'claude', 'codex', 'rm']) {
+      writeFileSync(join(bin, tool), '#!/bin/bash\nprintf "%s\\n" "$0" >> "$PROBE_LOG"\nexit 91\n', { mode: 0o700 })
+    }
+    const child = spawnSync('/bin/bash', [entry, ...args], {
+      env: hostSafeChildEnv(root, { tools: [], pathDirs: [bin], extras: {
+        REAL_AGENT_EVIDENCE_DIR: evidence, PROBE_LOG: probe, ENTRY_SUPPORT_DIR: root, TMPDIR: root,
+      } }), encoding: 'utf8', timeout: 5000,
+    })
+    return { child, evidenceCreated: existsSync(evidence), started: existsSync(probe) ? readFileSync(probe, 'utf8') : '' }
+  } finally { rmSync(root, { recursive: true, force: true }) }
+}
+test.each([
+  ['test-109-fmk-real-burst.sh', []],
+  ['test-109-fmk-real-burst.sh', ['next_step-fresh']],
+  ['test-110-fmk-real-delivery-switch.sh', []],
+  ['test-110-fmk-real-delivery-switch.sh', ['multi-held']],
+  ['test-110-fmk-real-delivery-switch.sh', ['legacy']],
+] as const)('entry %s args=%j refuses before sourcing, evidence writes or report/native processes', (script, args) => {
+  const result = inertEntry(script, [...args])
+  expect(result.child.error).toBeUndefined(); expect(result.child.status).toBe(2)
+  expect(result.child.stdout).toBe('')
+  expect(result.child.stderr).toBe('FAIL: ' + script.slice(0, -3) + ' requires the CI image\n')
+  expect(result.evidenceCreated).toBe(false); expect(result.started).toBe('')
+})
+test('entry refusal probe detects work when its scratch marker is present', () => {
+  const result = inertEntry('test-109-fmk-real-burst.sh', [], true)
+  expect(result.child.error).toBeUndefined()
+  expect(result.child.status).not.toBe(2)
+  expect(result.started).toContain('/bin/dirname')
+  expect(result.started).toContain('support-sourced')
+  expect(result.evidenceCreated).toBe(false)
+})
+test.each(['burst_ctl', 'burst_push', 'burst_prepare', 'burst_seed', 'burst_confirm', 'burst_restart'])(
+  '%s refuses before mutation when either image or scenario HOME guard fails', entry => {
+    const root = mkdtempSync(join(tmpdir(), 'burst-helper-guard-'))
+    try {
+      const source = readFileSync(join(import.meta.dir, 'real-agent/burst-scenario.sh'), 'utf8')
+      const functions = source.slice(source.indexOf('burst_matrix()'))
+      const guards = `
+require_ci_image() { printf 'image:%s\\n' "$1"; if [[ "$GUARD_FAILURE" == image ]]; then exit 71; fi; }
+require_scenario_home() { printf 'home:%s\\n' "$1"; exit 72; }
+`
+      for (const failure of ['image', 'home']) {
+        const child = spawnSync('/bin/bash', ['-c', 'set -euo pipefail\n' + guards + functions + '\n' + entry + ' value next_step'], {
+          env: hostSafeChildEnv(root, { tools: [], extras: {
+            GUARD_FAILURE: failure, SCENARIO_ROOT: root, SLACK_STATE_DIR: join(root, 'state'),
+          } }), encoding: 'utf8', timeout: 5000,
+        })
+        expect(child.error).toBeUndefined(); expect(child.status).toBe(failure === 'image' ? 71 : 72)
+        expect(child.stdout).toBe('image:' + entry + '\n' + (failure === 'home' ? 'home:' + entry + '\n' : ''))
+        expect(child.stderr).toBe('')
+        expect(existsSync(join(root, 'burst-config.json'))).toBe(false)
+        expect(existsSync(join(root, 'burst-restart.out'))).toBe(false)
+      }
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  })
 test.skipIf(existsSync('/etc/cscb-ci-image'))('image-only burst driver refuses on the host before loading package/config', () => {
   const home = mkdtempSync(join(tmpdir(), 'burst-guard-'))
   try {
-    const child = spawnSync(process.execPath, [join(import.meta.dir, 'real-agent/burst-driver.ts'), 'setup', 'unused'], {
-      env: hostSafeChildEnv(home, { tools: [] }), encoding: 'utf8', timeout: 5000,
+    const child = runInFakeHome({ scriptPath: join(import.meta.dir, 'real-agent/burst-driver.ts'), args: ['setup', 'unused'],
+      home, tools: [], timeoutMs: 5000,
     })
-    expect(child.error).toBeUndefined(); expect(child.status).toBe(2)
-    expect(child.stdout).toBe('')
+    expect(child.observedHomedir).toBe(home); expect(child.status).toBe(2)
+    expect(child.payloadStdout).toBe('')
     expect(child.stderr).toBe('FAIL: burst-driver requires the CI image\n')
   } finally { rmSync(home, { recursive: true, force: true }) }
 })
@@ -277,7 +349,10 @@ function dryLeg(script: string, leg: string) {
   try {
     // Execute the real entry body; replace only its sourced I/O boundary with
     // inert shell functions. No image, HOME, AD, native or model launch runs.
-    const source = readFileSync(join(import.meta.dir, 'real-agent', script), 'utf8').replace(/^source .*$/gm, ':')
+    const marker = join(root, 'ci-image')
+    writeFileSync(marker, '')
+    const source = readFileSync(join(import.meta.dir, 'real-agent', script), 'utf8')
+      .replaceAll('/etc/cscb-ci-image', marker).replace(/^source .*$/gm, ':')
     const stubs = `
 burst_prepare() { printf 'prepare %s %s\\n' "$1" "$2"; REAL_KEY=key; SERVER_PID=123; SCENARIO_AD_SHIM_LOG="$DRY_ROOT/ad.log"; }
 burst_matrix() { return 8; }

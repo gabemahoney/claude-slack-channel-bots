@@ -153,12 +153,15 @@ describe.each(['next_step', 'after_turn'] as const)('SR-15 per-Pair state (%s)',
     expect(newSends).toHaveLength(1)
     const afterChange = ad.calls.slice(changedAt)
     const sendAt = afterChange.findIndex(c => c.verb === 'send-keys' && (c.params as SendKeysParams).text === 'new part')
+    expect(afterChange.slice(0, sendAt).filter(c => c.verb === 'get-delivery').map(c => (c.params as CoveredPair).delivery_request_id)).toEqual(ad.admissions.slice(0, 2).map(m => m.pair.delivery_request_id))
     for (const earlier of ad.admissions.slice(0, 2)) {
       const lookupAt = afterChange.findIndex(c => c.verb === 'get-delivery' && (c.params as CoveredPair).delivery_request_id === earlier.pair.delivery_request_id)
       expect(lookupAt).toBeGreaterThanOrEqual(0)
       expect(sendAt).toBeGreaterThan(lookupAt)
     }
+    const afterSweep = ad.calls.length
     await h.advance(2000)
+    expect(ad.calls.slice(afterSweep).filter(c => c.verb === 'get-delivery').map(c => (c.params as CoveredPair).delivery_request_id)).toEqual(Array(2).fill(ad.admissions[0]!.pair.delivery_request_id))
     expect(ad.admissions.map(m => m.body)).toEqual(['earlier A', 'earlier B', 'new part', 'newest'])
     expect(sends).toHaveLength(2)
   })

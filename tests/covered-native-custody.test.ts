@@ -728,9 +728,9 @@ test('both custody legs occur in full jobs and in three-trial selected jobs with
   const heavy = [...HEAVY_SCRIPTS, ...AI_CRITERIA.map(ac => `test-${100 + ac}-fmk-real-ai-ac${ac}.sh`)]
   const scripts = ['test-105-fmk-real-covered-current.sh', 'test-106-fmk-real-covered-abandon.sh']
   const full = matrixPlan('2.1.999', gates, heavy)
-  // 9 gates + 7 non-latency heavy scripts; first pin excludes Test 107,
+  // 9 gates + 9 non-latency heavy scripts; first pin excludes Test 107,
   // second pin adds latency and 7 criteria x 3 AI trials.
-  expect(full.map(j => j.invocations.length)).toEqual([15, 38, 16])
+  expect(full.map(j => j.invocations.length)).toEqual([17, 40, 18])
   for (const job of full) for (const script of scripts) expect(job.invocations.filter(i => i.script === 'real-agent/' + script).length).toBe(1)
   for (const selected of [scripts, [...scripts, 'test-107-fmk-real-legacy-input.sh']]) {
     const [job] = selectedClaudePlan(['2.1.296'], gates, heavy, false, undefined, selected)
@@ -850,7 +850,8 @@ custody_disable_auto_background`], { encoding: 'utf8', timeout: 2000,
     expect(sites).toEqual(['covered-custody.sh'])
     const consumers = readdirSync(join(import.meta.dir, 'real-agent')).filter(f => f.endsWith('.sh'))
       .filter(f => readFileSync(join(import.meta.dir, 'real-agent', f), 'utf8').includes('/covered-custody.sh"'))
-    expect(consumers.sort()).toEqual(['test-105-fmk-real-covered-current.sh', 'test-106-fmk-real-covered-abandon.sh'])
+    expect(consumers.sort()).toEqual(['test-105-fmk-real-covered-current.sh', 'test-106-fmk-real-covered-abandon.sh',
+      'test-109-fmk-real-burst.sh', 'test-110-fmk-real-delivery-switch.sh'])
     expect(source.indexOf('    custody_disable_auto_background\n')).toBeGreaterThan(source.indexOf('    real_prepare '))
   } finally { rmSync(root, { recursive: true, force: true }) }
 })

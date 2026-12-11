@@ -2,6 +2,10 @@
 # SR-14.2: real-Claude multi-Held switch plus previous-session legacy sent head.
 set -euo pipefail
 TEST_NAME=test-110-fmk-real-delivery-switch
+if [[ ! -f /etc/cscb-ci-image ]]; then
+    printf 'FAIL: %s requires the CI image\n' "${TEST_NAME}" >&2
+    exit 2
+fi
 source "$(dirname "$0")/burst-scenario.sh"
 if [[ $# -eq 0 ]]; then burst_matrix switch; exit $?; fi
 [[ $# -eq 1 && ( "$1" == multi-held || "$1" == legacy ) ]] || exit 2

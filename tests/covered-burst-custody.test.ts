@@ -4,18 +4,48 @@ import { makeEngineHarness, type EngineHarness } from './test-helpers/delivery-e
 import { makeCoveredAdSim, type CoveredAdSim, type CoveredPair } from './test-helpers/covered-ad-sim.ts'
 import { cannedDeliveryLookup, makeStubClient } from './test-helpers/agent-director-stub.ts'
 import { heldSlackInput, memoryHold } from './test-helpers/delivery-queue.ts'
+import { readFileSync } from 'node:fs'
+import ts from 'typescript'
+import type { BusyDeliveryLookup } from '../src/ad-busy-send-types.ts'
+import { buildCoveredOrderBreakNotice } from '../src/covered-delivery.ts'
+import { makeNotifierHarness, type NotifierHarness } from './test-helpers/persona-notifier.ts'
+import { makeMultiPersonaConfig } from './test-helpers/persona-config.ts'
+import { formatPersonaNotice } from '../src/persona-notifier.ts'
+import { renderPersonaRef } from '../src/persona-identity.ts'
+import { assertNoLeak, sentinelInMessage } from './test-helpers/credentials.ts'
 
 const rigs: EngineHarness[] = []
-afterEach(async () => { await Promise.all(rigs.splice(0).map(h => h.cleanup())) })
+const notifiers: NotifierHarness[] = []
+afterEach(async () => { await Promise.all(rigs.splice(0).map(h => h.cleanup())); for (const n of notifiers.splice(0)) n.cleanup() })
 type Timing = 'next_step' | 'after_turn'
-async function rig(timing: Timing, typed = false) {
+// Importing the complete server would start unrelated services. Execute its
+// actual callback expression only, with real builder/notifier dependencies.
+function serverOrderBreak(n: NotifierHarness, posted: unknown[]) {
+  const source = ts.createSourceFile('server.ts', readFileSync(new URL('../src/server.ts', import.meta.url), 'utf8'), ts.ScriptTarget.Latest, true)
+  const callbacks: ts.Expression[] = []
+  function visit(node: ts.Node) {
+    if (ts.isPropertyAssignment(node) && node.name.getText(source) === 'onCoveredOrderBreak') callbacks.push(node.initializer)
+    ts.forEachChild(node, visit)
+  }
+  visit(source); expect(callbacks).toHaveLength(1)
+  const code = ts.transpile(`const callback = ${callbacks[0]!.getText(source)}`, { target: ts.ScriptTarget.ESNext })
+  return new Function('personaNotifier', 'getAppliedPersona', 'buildCoveredOrderBreakNotice', 'deliveryReporting', `${code}; return callback`)(
+    n.notifier, (key: string) => n.personas.find(p => p.key === key), buildCoveredOrderBreakNotice,
+    { noticePosted: (...args: unknown[]) => posted.push(args) },
+  ) as (key: string, movedTs: string, seq?: number) => void
+}
+async function rig(timing: Timing, typed = false, publish = false) {
   let h!: EngineHarness
   const notices: string[] = [], orderBreaks: string[] = [], info: string[] = [], typedTexts: string[] = []
+  const posted: unknown[] = []
+  let notify: ReturnType<typeof serverOrderBreak> | undefined, notifier: NotifierHarness | undefined
+  const hooks: { lookup?(pair: CoveredPair, answer: BusyDeliveryLookup | Error): Promise<BusyDeliveryLookup | Error | undefined> } = {}
   const ad = makeCoveredAdSim({ row: () => h.p().row, now: () => h.clock.now() })
-  const client = typed ? makeStubClient({
-    getFn: () => h.p().row, getDeliveryFn: ad.getDeliveryFn,
+  const client = makeStubClient({
+    getFn(params) { ad.calls.push({ verb: 'get', at: h.clock.now(), params: structuredClone(params) }); return h.p().row },
+    async getDeliveryFn(pair) { const answer = await ad.getDeliveryFn(pair); return await hooks.lookup?.(pair, answer) ?? answer },
     async sendKeysFn(params) {
-      if (params.confirmed_delivery) return ad.sendKeysFn(params)
+      if (!typed || params.confirmed_delivery) return ad.sendKeysFn(params)
       if (params.no_enter) {
         typedTexts.push(params.text ?? '')
         // Each old Pair must be retired durably before its part is typed.
@@ -25,12 +55,32 @@ async function rig(timing: Timing, typed = false) {
       }
       return h.client().sendKeys(params)
     },
-  }) : ad.client
+  })
   h = await makeEngineHarness({ busySendTiming: () => timing, clientFor: async () => client,
     onInfo: (_key, message) => info.push(message), onCoveredBlocked: (_key, message) => notices.push(message),
-    ...{ onCoveredOrderBreak: (_key: string, ts: string) => orderBreaks.push(ts) } })
+    onCoveredOrderBreak: (key, ts, seq) => { orderBreaks.push(ts); notify?.(key, ts, seq) } })
   rigs.push(h); h.p().row.busy_send = 'covered'; h.p().row.state = 'working'
-  return { h, ad, notices, orderBreaks, info, typedTexts }
+  if (publish) {
+    const config = makeMultiPersonaConfig([{ name: 'alpha', channels: [{ id: 'C0NOTICE1', delivery: 'all' }], permission_prompts: 'C0NOTICE1' }, { name: 'beta' }], h.root)
+    notifier = makeNotifierHarness(config, { clock: h.clock }); notifiers.push(notifier)
+    notify = serverOrderBreak(notifier, posted)
+  }
+  return { h, ad, notices, orderBreaks, info, typedTexts, hooks, notifier, posted }
+}
+function assertOrderBreakPosts(n: NotifierHarness, movedTs: string, count: number) {
+  const persona = n.personas.find(p => p.key === 'alpha')!
+  const posts = n.posts('alpha')
+  expect(posts).toHaveLength(count)
+  expect(n.posts('beta')).toEqual([])
+  for (const post of posts) {
+    expect(post.channel).toBe('C0NOTICE1')
+    expect(post.text).toBe(formatPersonaNotice(persona, buildCoveredOrderBreakNotice(persona, movedTs)))
+    expect(post.text).toContain(movedTs)
+    expect(post.text).toContain(renderPersonaRef(persona.name, persona.key))
+    expect(post.text).toMatch(/may arrive after a later message/i)
+    expect(post.text).not.toMatch(/PRIVATE|\/private\/|abandon[-_ ]?message|clear[-_ ]?latch/i)
+  }
+  assertNoLeak(n.allPosts())
 }
 const intents = (h: EngineHarness) => h.records().filter((r): r is SubmittedRecord => r.kind === 'submitted')
 const deliveries = (h: EngineHarness) => h.records().filter(r => r.kind === 'delivered')
@@ -57,13 +107,16 @@ describe.each(['next_step', 'after_turn'] as const)('SR-15 custody (%s)', timing
     if (compact) await h.queue.compact('alpha')
     ad.turnEnd()
     await h.restartServer(); await h.tick()
-    expect(lookupIds(ad).slice(0, 3)).toEqual([2, 3, 1].map(n => `cscb/alpha/recovered-${n}/1`))
+    expect(lookupIds(ad)).toEqual([2, 3, 1].map(n => `cscb/alpha/recovered-${n}/1`))
     expect(deliveries(h).map(r => r.seq)).toEqual([2, 3, 1])
     expect(h.events.filter(e => e.type === 'item-delivered').map(e => e.seq)).toEqual([2, 3, 1])
     expect(deliveries(h).map(r => r.kind === 'delivered' && r.ad?.launch_token)).toEqual(['sim-launch-1', 'sim-launch-2', 'sim-launch-3'])
     const firstNew = ad.calls.findIndex(c => c.verb === 'send-keys')
     expect(firstNew).toBeGreaterThan(ad.calls.findIndex(c => c.verb === 'get-delivery' && (c.params as CoveredPair).delivery_request_id.includes('recovered-1')))
     expect(ad.admissions.map(m => m.body)).toEqual(['B', 'C', 'A', 'new D'])
+    const afterRecovery = lookupIds(ad).length
+    await h.advance(3000)
+    expect(lookupIds(ad).slice(afterRecovery)).toEqual(Array(3).fill(ad.admissions[3]!.pair.delivery_request_id))
   })
 
   test('a live released Memory Hold joins behind B,C and completes B,C,A after restart', async () => {
@@ -116,33 +169,92 @@ describe.each(['next_step', 'after_turn'] as const)('SR-15 custody (%s)', timing
     for (const text of ['A', 'B', 'C']) await h.accept(text)
     await seed(h, ad, timing, [2, 3, 1]); await h.tick()
     const old = ad.admissions.map(m => m.pair.delivery_request_id)
+    const beforeAudit = lookupIds(ad).length
     ad.endConversation(change === 'replacement' ? 'conversation_replaced' : 'delivery_switched')
     if (change === 'replacement') h.p().row.session_id = 'new-conversation'
     await h.advance(1000)
     expect(h.records().filter(r => r.kind === 'refused').map(r => r.seq)).toEqual([2, 3, 1])
+    expect(lookupIds(ad).slice(beforeAudit)).toEqual(old)
     expect(ad.admissions).toHaveLength(3)
     await h.advance(59000)
     expect(ad.admissions).toHaveLength(3)
+    expect(lookupIds(ad).slice(beforeAudit)).toEqual(old)
     await h.advance(1000)
     expect(ad.admissions.slice(3).map(m => m.body)).toEqual(['A', 'B', 'C'])
     expect(ad.admissions.slice(3).every(m => !old.includes(m.pair.delivery_request_id))).toBe(true)
     expect(intents(h).slice(3).map(s => s.seq)).toEqual([1, 2, 3])
+    const afterAudit = lookupIds(ad).length
+    await h.advance(3000)
+    expect(lookupIds(ad).slice(afterAudit)).toEqual(Array(3).fill(ad.admissions[3]!.pair.delivery_request_id))
   })
 
   test.each(['replacement', 'unread switch round trip'] as const)('Q3: one notice for a moved Pair with several accepted successors: %s', async change => {
-    const { h, ad, orderBreaks } = await rig(timing)
-    for (const text of ['moved', 'later B', 'later C']) await h.accept(text)
+    const { h, ad, orderBreaks, notifier, posted } = await rig(timing, false, true)
+    const moved = sentinelInMessage('PRIVATE moved /private/order-break/body')
+    for (const text of [moved, 'later B', 'later C']) await h.accept(text)
     await seed(h, ad, timing, [1, 2, 3]); await h.tick()
     ad.notStarted(ad.admissions[0]!.pair, change === 'replacement' ? 'conversation_replaced' : 'delivery_switched')
     if (change === 'replacement') h.p().row.session_id = 'new-conversation'
     await h.advance(1000)
     expect(orderBreaks).toEqual([h.queue.item('alpha', 1)!.accepted.ts])
+    assertOrderBreakPosts(notifier!, h.queue.item('alpha', 1)!.accepted.ts, 1)
+    expect(posted).toEqual([['alpha', 1, 'order-break']])
     expect(h.errors.some(error => String(error).includes(ad.admissions[0]!.pair.delivery_request_id) && String(error).includes(ad.admissions[1]!.pair.delivery_request_id))).toBe(true)
     await h.advance(59000)
     expect(ad.admissions).toHaveLength(3)
     await h.advance(1000)
-    expect(ad.admissions.map(m => m.body)).toEqual(['moved', 'later B', 'later C', 'moved'])
+    expect(ad.admissions.map(m => m.body)).toEqual([moved, 'later B', 'later C', moved])
     expect(orderBreaks).toEqual([h.queue.item('alpha', 1)!.accepted.ts])
+    assertOrderBreakPosts(notifier!, h.queue.item('alpha', 1)!.accepted.ts, 1)
+  })
+
+  test('B2: restart after durable refusal reconstructs an unfinished later-Pair audit before any resend', async () => {
+    const { h, ad, hooks, notifier, posted } = await rig(timing, false, true)
+    const moved = sentinelInMessage('PRIVATE interrupted /private/audit/body')
+    for (const body of [moved, 'accepted B', 'accepted C']) await h.accept(body)
+    await seed(h, ad, timing, [1, 2, 3]); await h.tick()
+    const [a, b, c] = ad.admissions
+    ad.notStarted(a!.pair)
+    let release!: (answer: BusyDeliveryLookup) => void, entered = false
+    const deferred = new Promise<BusyDeliveryLookup>(resolve => { release = resolve })
+    hooks.lookup = async pair => {
+      if (pair.delivery_request_id === c!.pair.delivery_request_id) { entered = true; return deferred }
+      return undefined
+    }
+    const before = lookupIds(ad).length
+    await h.clock.advance(1000)
+    try {
+      expect(entered).toBe(true)
+      expect(h.records().filter(r => r.kind === 'refused').map(r => r.seq)).toEqual([1])
+      expect(lookupIds(ad).slice(before)).toEqual([a!, b!, c!].map(m => m.pair.delivery_request_id))
+      assertOrderBreakPosts(notifier!, h.queue.item('alpha', 1)!.accepted.ts, 1)
+    } finally {
+      // stop() cancels the caller before resolving the old network operation.
+      const restarting = h.restartServer()
+      release(cannedDeliveryLookup(ad.result(c!.pair)!))
+      await restarting
+      hooks.lookup = undefined
+    }
+    expect(ad.admissions).toHaveLength(3)
+    const recoveredAt = ad.calls.length
+    await h.tick()
+    const recovered = ad.calls.slice(recoveredAt)
+    expect(recovered.filter(call => call.verb === 'get-delivery').map(call => (call.params as CoveredPair).delivery_request_id)).toEqual([b!, c!].map(m => m.pair.delivery_request_id))
+    const firstSend = recovered.findIndex(call => call.verb === 'send-keys')
+    expect(firstSend).toBeGreaterThan(recovered.findIndex(call => call.verb === 'get-delivery' && (call.params as CoveredPair).delivery_request_id === c!.pair.delivery_request_id))
+    // SR-15.8 resets part retry/resend deadlines on process restart. There is
+    // no inherited 60-second timer, but the reconstructed audit is mandatory.
+    expect(ad.admissions.map(m => m.body)).toEqual([moved, 'accepted B', 'accepted C', moved])
+    expect(ad.admissions[3]!.pair.delivery_request_id).not.toBe(a!.pair.delivery_request_id)
+    assertOrderBreakPosts(notifier!, h.queue.item('alpha', 1)!.accepted.ts, 2)
+    expect(posted).toEqual([['alpha', 1, 'order-break'], ['alpha', 1, 'order-break']])
+    const errors = h.errors.filter(error => String(error).includes('covered-delivery-order-break'))
+    expect(errors).toHaveLength(2)
+    expect(errors.every(error => String(error).includes(a!.pair.delivery_request_id) && String(error).includes(b!.pair.delivery_request_id))).toBe(true)
+    const after = lookupIds(ad).length
+    await h.advance(3000)
+    expect(lookupIds(ad).slice(after)).toEqual(Array(3).fill(b!.pair.delivery_request_id))
+    assertOrderBreakPosts(notifier!, h.queue.item('alpha', 1)!.accepted.ts, 2)
   })
 
   test('Q4: an already completed later Pair is Order Break evidence', async () => {

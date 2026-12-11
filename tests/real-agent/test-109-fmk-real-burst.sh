@@ -2,6 +2,10 @@
 # SR-14.3: both timings, both fresh/resumed; native MCP barrier, three Held Pairs.
 set -euo pipefail
 TEST_NAME=test-109-fmk-real-burst
+if [[ ! -f /etc/cscb-ci-image ]]; then
+    printf 'FAIL: %s requires the CI image\n' "${TEST_NAME}" >&2
+    exit 2
+fi
 source "$(dirname "$0")/burst-scenario.sh"
 if [[ $# -eq 0 ]]; then burst_matrix burst; exit $?; fi
 [[ $# -eq 1 && "$1" =~ ^(next_step|after_turn)-(fresh|resume)$ ]] || exit 2

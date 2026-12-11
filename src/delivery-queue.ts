@@ -183,9 +183,14 @@ export class QueueNotWithdrawable extends Error {}
 /** A preparation caller or its service eligibility ended before a write began. */
 export class QueueAppendCancelled extends Error {}
 export function isOpenItem(item: QueueItem): boolean { return !isQueueItemClosed(item) && (!item.hold || item.hold.state === 'released') }
-/** SR-16 reporting includes a blocking Post Hold, but passes unresolved Memory Holds. */
+/** Operator abandonment also permits the unresolved Post Hold blocking delivery. */
+export function isAbandonmentTarget(item: QueueItem): boolean {
+  return isOpenItem(item) || !isQueueItemClosed(item) && item.hold?.kind === 'post' && item.hold.state === 'unresolved'
+}
+/** SR-16 reporting skips withdrawn holds and unresolved Memory Holds, but includes a blocking Post Hold. */
 export function isDeliveryStallItem(item: QueueItem): boolean {
-  return !isQueueItemClosed(item) && !(item.hold?.kind === 'memory' && item.hold.state !== 'released')
+  return !isQueueItemClosed(item) && item.hold?.state !== 'withdrawn' &&
+    !(item.hold?.kind === 'memory' && item.hold.state !== 'released')
 }
 export function itemOpenedAt(item: QueueItem): number { return (item.hold?.state === 'released' ? item.hold.at : undefined) ?? item.accepted.released_at ?? item.accepted.received_at }
 /** The kind of a timed store: an ordinary acceptance or one holding on a Post or Memory Hold. */
@@ -1351,9 +1356,7 @@ export function createDeliveryQueue(options: DeliveryQueueOptions): ReplyReminde
         if (!item) return 'unknown'
         if (item.delivered) return 'delivered'
         if (item.abandoned) return 'already-abandoned'
-        const abandonable = (candidate: QueueItem) => !isQueueItemClosed(candidate) &&
-          !(candidate.hold?.state === 'unresolved' && candidate.hold.kind === 'memory')
-        if (materialize(j).find(abandonable)?.accepted.seq !== seq) return 'not-head'
+        if (materialize(j).find(isAbandonmentTarget)?.accepted.seq !== seq) return 'not-head'
         const record: AbandonedRecord = { v: 1, kind: 'abandoned', seq, at }
         if (!isQueueRecord(record)) throw new Error('Invalid abandonment record')
         try { await durableAppend(path, Buffer.from(JSON.stringify(record) + '\n'), j) } catch (error) { storageFailed(error) }

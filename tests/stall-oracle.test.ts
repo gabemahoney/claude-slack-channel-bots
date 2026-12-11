@@ -346,6 +346,42 @@ test.each(['next_step', 'after_turn'] as const)('moving multipart Busy Send (%s)
   assertPrivate(s)
 })
 
+test.each(['post', 'memory'].flatMap(kind => [false, true].map(open => ({ kind, open }))))(
+  'withdrawn $kind hold never becomes a stall Head (open successor=$open)', async ({ kind, open }) => {
+    const { heldSlackInput, postHold, memoryHold } = await import('./test-helpers/delivery-queue.ts')
+    const r = await makeStallOracleHarness(); runs.push(r)
+    r.e.p().held = true
+    const input = heldSlackInput((kind === 'post' ? postHold : memoryHold)(r.clock.now()))
+    const held = await r.e.queue.acceptDecided('alpha', input.key, () => ({ store: input }), undefined)
+    if (held.status !== 'accepted') throw new Error('withdrawn-hold oracle acceptance failed')
+    await r.e.queue.resolveHolds('alpha', [{ seq: held.seq, outcome: 'withdrawn', at: r.clock.now() }])
+    expect(r.e.queue.item('alpha', held.seq)!.hold?.state).toBe('withdrawn')
+    const next = open ? await r.e.queue.accept('alpha', slackInput({ text: 'private open successor body' })) : undefined
+    if (next && next.status !== 'accepted') throw new Error('withdrawn-hold successor acceptance failed')
+    await r.e.tick(); await r.n.flush()
+    if (next?.status === 'accepted') expect(r.e.engine.status('alpha')?.seq).toBe(next.seq)
+    expect(r.e.queue.openCount('alpha')).toBe(open ? 1 : 0)
+    expect(r.posts()).toEqual([])
+    await advance(r, DELIVERY_STUCK_AFTER_MS - 1)
+    expect(r.posts()).toEqual([])
+    await advance(r, 1 + DELIVERY_ROW_POLL_MS)
+    if (next?.status === 'accepted') {
+      expect(r.posts()).toHaveLength(1)
+      expect(r.posts()[0]!.text).toContain(`Head Slack ts ${next.item!.accepted.ts}`)
+      expect(r.posts()[0]!.text).toContain('Reason: held')
+      expect(r.posts()[0]!.text).not.toContain(`Head Slack ts ${input.ts}`)
+    } else expect(r.posts()).toEqual([])
+    // Only withdrawn holds leave no Head; an unchanged open successor keeps
+    // its one existing Stall and cannot generate a duplicate backstop.
+    await advance(r, DELIVERY_STUCK_AFTER_MS * 2)
+    expect(r.e.queue.openCount('alpha')).toBe(open ? 1 : 0)
+    expect(r.posts()).toHaveLength(open ? 1 : 0)
+    expect(r.posts().every(post => !post.text.includes(`Head Slack ts ${input.ts}`))).toBe(true)
+    expect(r.posts('beta')).toEqual([])
+    assertNoLeak({ posts: r.n.h.allPosts(), logs: r.n.logs })
+    expect(JSON.stringify(r.n.h.allPosts())).not.toContain('private open successor body')
+  })
+
 test('old accepted successor gets a full new Stall when selected', async () => {
   const s = await stalled({ name: 'successor', mode: 'local-hold', covered: false, reason: 'held' })
   const tail = await s.r.e.queue.accept('alpha', slackInput({ text: 'private successor body', ts: '1700000000.000002', key: { chat_id: 'C0TEST001', ts: '1700000000.000002' } }))

@@ -4,11 +4,12 @@
  * is the injected fake clock's; disk steps settle before virtual time moves. */
 import { afterEach, expect, test } from 'bun:test'
 import type { SendKeysParams } from 'agent-director'
-import { createDeliveryCallBudget, DELIVERY_MAX_AD_CALLS_PER_S, DeliveryBudgetWait, ENTER_DELAY_MS } from '../src/delivery-engine.ts'
+import { createDeliveryCallBudget, DELIVERY_MAX_AD_CALLS_PER_S, DELIVERY_ROW_POLL_MS, DeliveryBudgetWait, ENTER_DELAY_MS } from '../src/delivery-engine.ts'
 import { makeEngineHarness, type EngineHarness } from './test-helpers/delivery-engine.ts'
 import { durableIo } from './test-helpers/durable-io.ts'
 import type { FakeClock } from './test-helpers/fake-clock.ts'
 import { makeCoveredAdSim } from './test-helpers/covered-ad-sim.ts'
+import { buildCoveredOrderBreakLog, COVERED_DELIVERY_RETRY_MS } from '../src/covered-delivery.ts'
 
 const harnesses: EngineHarness[] = []
 afterEach(async () => { for (const h of harnesses.splice(0).reverse()) await h.cleanup() })
@@ -151,4 +152,100 @@ test.each(['next_step', 'after_turn'] as const)('covered %s large burst obeys ev
   h.engine.wake('alpha'); await h.advance(WINDOW_MS)
   expect(ad.calls).toEqual(calls)
   expect(h.errors).toEqual([])
+})
+
+test.each(['next_step', 'after_turn'] as const)('covered %s recovery resumes a budget-interrupted Pair sweep exactly once before new work', async timing => {
+  let h!: EngineHarness
+  const ad = makeCoveredAdSim({ row: () => h.p().row, now: () => h.clock.now() })
+  h = await harness({ clientFor: async () => ad.client, busySendTiming: () => timing })
+  h.p().row.busy_send = 'covered'; h.p().row.state = 'working'
+  const count = LIMIT + 5
+  for (let n = 0; n < count; n++) await h.accept(`recovered ${n}`)
+  await h.tick(); await h.until(() => ad.admissions.length === count)
+  const pairs = ad.admissions.map(message => message.pair)
+  await h.accept('new Frontier')
+  const offset = ad.calls.length, lookupOffset = ad.log.getDeliveryCalls.length
+  // A new process has no proof or retained call budget. The AD inbox survives.
+  await h.restartServer(); await h.tick()
+  const firstSweep = ad.log.getDeliveryCalls.slice(lookupOffset)
+  expect(firstSweep).toEqual(pairs.slice(0, LIMIT - 1))
+  expect(ad.calls.slice(offset)).toHaveLength(LIMIT)
+  expect(ad.admissions).toHaveLength(count)
+  expect(h.lifecycle.owner('alpha')).toBe('free')
+  const paused = [...ad.calls]
+  await h.advance(WINDOW_MS - 1)
+  expect(ad.calls).toEqual(paused)
+  await h.advance(1)
+  // The resumed sweep visits each remaining Pair once. Its one ordinary
+  // poll then revisits only the oldest Held Pair, whose one-second timer is due.
+  expect(ad.log.getDeliveryCalls.slice(lookupOffset)).toEqual([...pairs, pairs[0]!])
+  expect(ad.admissions.map(message => message.body)).toEqual([...pairs.map((_, n) => `recovered ${n}`), 'new Frontier'])
+  const recovery = ad.calls.slice(offset)
+  const send = recovery.findIndex(call => call.verb === 'send-keys')
+  expect(recovery.slice(0, send).filter(call => call.verb === 'get-delivery').map(call => call.params)).toEqual([...pairs, pairs[0]!])
+  await h.advance(DELIVERY_ROW_POLL_MS)
+  expect(ad.log.getDeliveryCalls.slice(lookupOffset)).toEqual([...pairs, pairs[0]!, pairs[0]!])
+  if (timing === 'next_step') ad.boundary(); else ad.turnEnd()
+  await h.until(() => h.queue.openCount('alpha') === 0)
+  expect(h.records().filter(record => record.kind === 'delivered').map(record => record.seq)).toEqual(Array.from({ length: count + 1 }, (_, n) => n + 1))
+  expect(ad.log.sendKeysCalls).toHaveLength(count + 1)
+  const recoveryCalls = ad.calls.slice(offset)
+  expect(Math.max(...recoveryCalls.map(call => recoveryCalls.filter(c => c.at > call.at - WINDOW_MS && c.at <= call.at).length))).toBeLessThanOrEqual(LIMIT)
+  expect(h.errors).toEqual([])
+})
+
+test.each(['next_step', 'after_turn'] as const)('covered %s not_started audit resumes at its budget Frontier without repeating later-Pair lookups', async timing => {
+  let h!: EngineHarness
+  const notices: string[] = []
+  const ad = makeCoveredAdSim({ row: () => h.p().row, now: () => h.clock.now() })
+  h = await harness({ clientFor: async () => ad.client, busySendTiming: () => timing,
+    onCoveredOrderBreak: (_key, ts) => { notices.push(ts) },
+  })
+  h.p().row.busy_send = 'covered'; h.p().row.state = 'working'
+  const count = LIMIT + 5
+  for (let n = 0; n < count; n++) await h.accept(`audit ${n}`)
+  await h.tick(); await h.until(() => ad.admissions.length === count)
+  const pairs = ad.admissions.map(message => message.pair)
+  // Stop ordinary polling while aging the old call window out. Keep the
+  // engine's proof, so this exercises a live audit rather than crash recovery.
+  h.p().up = false; await h.advance(WINDOW_MS); h.p().up = true
+  ad.notStarted(pairs[0]!, 'delivery_switched')
+  await h.accept('after audit')
+  const offset = ad.calls.length, lookupOffset = ad.log.getDeliveryCalls.length, started = h.clock.now()
+  await h.tick()
+  expect(ad.log.getDeliveryCalls.slice(lookupOffset)).toEqual(pairs.slice(0, LIMIT - 1))
+  expect(ad.calls.slice(offset)).toHaveLength(LIMIT)
+  expect(h.records().filter(record => record.kind === 'refused').map(record => record.seq)).toEqual([1])
+  expect(ad.admissions).toHaveLength(count)
+  expect(h.lifecycle.owner('alpha')).toBe('free')
+  const paused = [...ad.calls]
+  await h.advance(WINDOW_MS - 1); expect(ad.calls).toEqual(paused)
+  await h.advance(1)
+  // Oldest unresolved Pair gets its due ordinary poll; the remaining audit
+  // continues at Pair LIMIT, not at Pair 2 or from the start of the inbox.
+  const pairOrder = ad.log.getDeliveryCalls.slice(lookupOffset).map(pair => pairs.findIndex(expected => expected.caller_uuid === pair.caller_uuid && expected.delivery_request_id === pair.delivery_request_id) + 1)
+  expect(pairOrder).toEqual([
+    ...Array.from({ length: LIMIT - 1 }, (_, n) => n + 1), 2, ...Array.from({ length: count - LIMIT + 1 }, (_, n) => n + LIMIT),
+  ])
+  expect(ad.admissions).toHaveLength(count)
+  expect(notices).toEqual([h.queue.item('alpha', 1)!.accepted.ts])
+  expect(h.errors).toEqual([new Error(buildCoveredOrderBreakLog(pairs[0]!.delivery_request_id, pairs[1]!.delivery_request_id))])
+  const pollsOffset = ad.log.getDeliveryCalls.length
+  await h.advance(COVERED_DELIVERY_RETRY_MS - WINDOW_MS - 1)
+  expect(ad.admissions).toHaveLength(count)
+  expect(ad.log.getDeliveryCalls.slice(pollsOffset)).toEqual(Array((COVERED_DELIVERY_RETRY_MS - WINDOW_MS) / DELIVERY_ROW_POLL_MS - 1).fill(pairs[1]!))
+  await h.advance(1)
+  expect(h.clock.now() - started).toBe(COVERED_DELIVERY_RETRY_MS)
+  expect(ad.admissions.map(message => message.body)).toEqual([...pairs.map((_, n) => `audit ${n}`), 'audit 0', 'after audit'])
+  expect(ad.admissions.at(-2)!.pair.delivery_request_id).not.toBe(pairs[0]!.delivery_request_id)
+  expect(ad.log.sendKeysCalls).toHaveLength(count + 2)
+  if (timing === 'next_step') ad.boundary(); else ad.turnEnd()
+  await h.until(() => h.queue.openCount('alpha') === 0)
+  expect(h.records().filter(record => record.kind === 'delivered').map(record => record.seq)).toEqual([
+    ...Array.from({ length: count - 1 }, (_, n) => n + 2), 1, count + 1,
+  ])
+  expect(notices).toHaveLength(1)
+  expect(ad.log.sendKeysCalls).toHaveLength(count + 2)
+  const auditCalls = ad.calls.slice(offset)
+  expect(Math.max(...auditCalls.map(call => auditCalls.filter(c => c.at > call.at - WINDOW_MS && c.at <= call.at).length))).toBeLessThanOrEqual(LIMIT)
 })

@@ -221,7 +221,23 @@ async function heldProducer(timing: 'next_step' | 'after_turn' = 'next_step') {
       class: 'held', final: false, resend_safe: false, retry_with: 'none', launch_token: null, reason: 'turn_running' }
     return durable
   } }
-  const adapter = createCoveredDelivery({ queue: { callerUuid: () => 'caller', async append(_key: string, r: any) { rows.push(r); item.records.push(r) } } as any, now: () => 1500, log() {} })
+  // The adapter checks current item lifetime and all existing Pair custody.
+  // Supply journal-derived snapshots, including the completed predecessor,
+  // rather than a write-only queue that bypasses those safety decisions.
+  const snapshot = (seq: number) => {
+    const accepted = rows.find(r => r.kind === 'accepted' && r.seq === seq)
+    if (!accepted) return undefined
+    const records = rows.filter(r => r.seq === seq)
+    return { accepted, fixed: records.find(r => r.kind === 'fixed'), records,
+      nextAttempt: Math.max(0, ...records.map(r => r.attempt ?? 0)) + 1,
+      delivered: records.some(r => r.kind === 'delivered'), abandoned: records.find(r => r.kind === 'abandoned') }
+  }
+  const adapter = createCoveredDelivery({ queue: { callerUuid: () => 'caller',
+    item: (_key: string, seq: number) => snapshot(seq),
+    items: () => rows.filter(r => r.kind === 'accepted').map(r => snapshot(r.seq)),
+    submittedPairs: () => rows.filter(r => r.kind === 'submitted'),
+    async append(_key: string, r: any) { rows.push(r); item.records.push(r) },
+  } as any, now: () => 1500, log() {} })
   expect(await adapter.step({ busySendTiming: timing, key: 'probe', row, item, part: 1, readRow: async () => row, ready: () => true,
     client: async () => client, call: async (_verb, run) => run(client), delivered() { throw Error('unexpected delivery') } })).toBe('waiting')
   expect(calls.map(c => c.send_mode)).toEqual([timing === 'after_turn' ? 'wait_turn' : 'steer_turn'])

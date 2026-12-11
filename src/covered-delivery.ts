@@ -272,22 +272,26 @@ export function createCoveredDelivery(deps: {
   }
   async function blocked(input: CoveredDeliveryStep, intent: SubmittedRecord, reason: string): Promise<CoveredDeliveryAction> {
     checkDeliveryCurrent(input)
+    const s = state(input.key), p = pairState(input.key, intent)
+    // A failed block append must leave uncertainty, never the old proof or a
+    // checked epoch that would hide the unfinished transition on the next run.
+    s.proven.delete(coveredPairId(intent)); p.checkedEpoch = -1; p.wait = undefined
     log(input, intent, reason)
     const item = deps.queue.item(input.key, intent.seq)!
     if (!item.records.some(r => r.kind === 'submission-blocked' && r.attempt === intent.attempt)) {
       await deps.queue.append(input.key, { v: 1, kind: 'submission-blocked', seq: intent.seq, attempt: intent.attempt, at: deps.now(), reason }, input.current)
       checkDeliveryCurrent(input)
     }
-    const p = pairState(input.key, intent)
-    p.wait = undefined; p.repeatDisabled = true; p.after = deps.now() + COVERED_DELIVERY_RETRY_MS
+    p.checkedEpoch = s.epoch; p.repeatDisabled = true; p.after = deps.now() + COVERED_DELIVERY_RETRY_MS
     notifyOnce(input, intent, reason)
     return 'blocked'
   }
   async function refused(input: CoveredDeliveryStep, intent: SubmittedRecord): Promise<void> {
     checkDeliveryCurrent(input)
+    const s = state(input.key), id = coveredPairId(intent), p = pairState(input.key, intent)
+    s.proven.delete(id); p.checkedEpoch = -1; p.wait = undefined
     await deps.queue.append(input.key, { v: 1, kind: 'refused', seq: intent.seq, attempt: intent.attempt, at: deps.now() }, input.current)
     checkDeliveryCurrent(input)
-    const s = state(input.key), id = coveredPairId(intent)
     s.proven.delete(id); s.pairs.delete(id); s.auditBuilt.add(id)
   }
   function orderBreak(key: string, audit: ResendAudit, later: SubmittedRecord): void {
@@ -343,13 +347,24 @@ export function createCoveredDelivery(deps: {
   async function result(input: CoveredDeliveryStep, intent: SubmittedRecord, r: BusyDeliveryResult): Promise<CoveredDeliveryAction> {
     checkDeliveryCurrent(input)
     const s = state(input.key), id = coveredPairId(intent), p = pairState(input.key, intent)
+    const safeNotStarted = r.class === 'not_started' && r.final && r.resend_safe && r.retry_with === 'new_id'
+    observeAuditResult(input.key, intent, r.class === 'not_started')
+    if (safeNotStarted) {
+      await refused(input, intent)
+      s.parts.delete(partId(input.item, intent.part))
+      partState(input.key, input.item, intent.part).after = deps.now() + COVERED_DELIVERY_RETRY_MS
+      beginAudit(input.key, intent)
+      return 'waiting'
+    }
+    const handover = r.class === 'sent_unconfirmed' && ['handed_over_not_proven', 'wait_turn_raced'].includes(r.reason)
+    const completes = r.final && (r.class === 'delivered_confirmed' || handover)
+    // Install acceptance proof only after the required Operator barrier is
+    // durable. A failed append forces a fresh lookup, without caching a Final.
+    if (r.final && !completes) await blocked(input, intent, 'final-' + r.class)
     s.proven.add(id); p.checkedEpoch = s.epoch
     p.unknown = false; p.repeatAfter = 0
     s.parts.delete(partId(input.item, intent.part))
-    const safeNotStarted = r.class === 'not_started' && r.final && r.resend_safe && r.retry_with === 'new_id'
-    observeAuditResult(input.key, intent, r.class === 'not_started')
-    const handover = r.class === 'sent_unconfirmed' && ['handed_over_not_proven', 'wait_turn_raced'].includes(r.reason)
-    if (r.final && (r.class === 'delivered_confirmed' || handover)) {
+    if (completes) {
       p.wait = undefined
       // A later Final is deliberately not cached. Re-fetch it when all earlier
       // completion dependencies have resolved, even in this same engine run.
@@ -363,13 +378,7 @@ export function createCoveredDelivery(deps: {
       input.delivered()
       return 'delivered'
     }
-    if (safeNotStarted) {
-      await refused(input, intent)
-      partState(input.key, input.item, intent.part).after = deps.now() + COVERED_DELIVERY_RETRY_MS
-      beginAudit(input.key, intent)
-      return 'waiting'
-    }
-    if (r.final) return blocked(input, intent, 'final-' + r.class)
+    if (r.final) return 'blocked'
     p.wait = r.wait?.reason ?? r.reason
     log(input, intent, buildCoveredDeliveryHeldLog(intent.delivery_request_id, r), true)
     if (p.wait === 'route_unavailable') {
@@ -390,9 +399,9 @@ export function createCoveredDelivery(deps: {
   }
   async function repeatUnknown(input: CoveredDeliveryStep, intent: SubmittedRecord): Promise<CoveredDeliveryAction> {
     const p = pairState(input.key, intent), count = p.repeats
-    if (p.repeatDisabled || count >= COVERED_UNKNOWN_REPEAT_LIMIT) return holdUnknown(input, intent, buildCoveredUnknownRepeatLimitLog(intent.delivery_request_id))
     const authority = mayRepeat(input.key, intent)
     if (authority === 'block') return blocked(input, intent, 'lookup-unknown: later Pair accepted; automatic resend forbidden')
+    if (p.repeatDisabled || count >= COVERED_UNKNOWN_REPEAT_LIMIT) return holdUnknown(input, intent, buildCoveredUnknownRepeatLimitLog(intent.delivery_request_id))
     if (authority === 'wait') return holdUnknown(input, intent)
     const delay = NOT_NOW_RETRY_MS[Math.min(count, NOT_NOW_RETRY_MS.length - 1)]!
     let dispatched = false
@@ -429,6 +438,10 @@ export function createCoveredDelivery(deps: {
   async function lookup(input: CoveredDeliveryStep, intent: SubmittedRecord, control: CoveredStepControl): Promise<CoveredDeliveryAction> {
     const s = state(input.key), p = pairState(input.key, intent)
     if (!control.force && p.after > deps.now()) return 'waiting'
+    input.cover?.(1) // A budget pause starts no observation and retains its place.
+    // The next attempted observation supersedes acceptance proof even if the
+    // call fails. The poll cooldown cannot authorize successor dispatch.
+    s.proven.delete(coveredPairId(intent))
     p.wait = undefined; p.after = deps.now() + COVERED_DELIVERY_POLL_MS
     let found: BusyDeliveryLookup
     try {
@@ -455,6 +468,7 @@ export function createCoveredDelivery(deps: {
   }
   async function recoverUnknown(input: CoveredDeliveryStep, intent: SubmittedRecord): Promise<CoveredDeliveryAction> {
     const p = pairState(input.key, intent)
+    if (mayRepeat(input.key, intent) === 'block') return blocked(input, intent, 'lookup-unknown: later Pair accepted; automatic resend forbidden')
     if (p.repeatAfter > deps.now()) { p.after = p.repeatAfter; return 'waiting' }
     if (p.repeatDisabled || p.repeats >= COVERED_UNKNOWN_REPEAT_LIMIT) return holdUnknown(input, intent, buildCoveredUnknownRepeatLimitLog(intent.delivery_request_id))
     const noRepeat = 'lookup-unknown: outcome unknown; automatic resend forbidden'

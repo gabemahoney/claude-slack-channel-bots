@@ -67,8 +67,8 @@ export function makeCoveredAdSim(options: { row(): GetResult; now?: () => number
     }
     const pair = pairOf(params), key = coveredPairKey(pair), known = message(pair)
     if (known) {
-      const canonical = (p: Readonly<SendKeysParams>) => JSON.stringify(Object.entries(p).filter(([, value]) => value !== undefined).sort(([a], [b]) => a.localeCompare(b)))
-      if (canonical(known.options) !== canonical(params)) return errCantSend({ reason: 'id_conflict' })
+      // AD repeats compare only target and exact text; the owner's options stand.
+      if (known.options.instance_id !== params.instance_id || known.body !== params.text) return errCantSend({ reason: 'id_conflict' })
       const fault = repeatFaults.shift()
       if (fault) { const answer = await fault(params); if (answer !== undefined) return answer }
       return clone(known.result)

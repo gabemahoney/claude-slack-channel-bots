@@ -3,7 +3,7 @@ import { errCantSend, errDeliveryMissing, errDeliveryUnsupported } from './test-
 import { sentinelInMessage } from './test-helpers/credentials.ts'
 import { refusedPersona } from './test-helpers/persona-config.ts'
 /** Production engine + server adapter, retained journals and authoritative AD facts. */
-import type { Client, SendKeysParams } from 'agent-director'
+import type { Client } from 'agent-director'
 import { describe, expect, test } from 'bun:test'
 import { _buildReconnectSessionAdapter, _setDeliveryLifecycle } from '../src/server.ts'
 import { applyDeliveryOwnRowRead, clearNotConnectedEpisodes, forgetNotConnectedEpisode, reconnectMcpWithCause, restartCapReachedNoticeText, setDeliveryPersonaLookup, startupSessionManager, launchSession, waitForWaitingAndReconnectWithCause, SPAWN_ACTION_RECONNECT_DISABLED } from '../src/session-manager.ts'
@@ -16,13 +16,23 @@ import { COVERED_RECONNECT_RECONCILE_MS } from '../src/delivery-constants.ts'
 import { buildCoveredRecoveryUnconfirmedNotice, COVERED_DELIVERY_RETRY_MS } from '../src/covered-delivery.ts'
 import { latchRowStateRead } from '../src/conflict-latch.ts'
 import { registerSession, unregisterSession } from '../src/registry.ts'
-import { makeEngineHarness } from './test-helpers/delivery-engine.ts'
+import { makeEngineHarness, type EngineHarness } from './test-helpers/delivery-engine.ts'
 import { expectPendingOnlyWatch, makeRecoveryHarness, personaOf, personaRow, retryNow, retryWaitMs } from './test-helpers/recovery-harness.ts'
 import { cannedBusyResult, cannedDeliveryLookup, cannedSpawnResult, cannedStatusResult, errCallTimeout, errCwdNotFound, errInstanceIdCollision, errInvalidFlags, errJsonlMissing, errJsonlNeverWritten, errNoSessionId, errSpawnNotPausableExitUncertain, errTmuxSessionConflict, errTmuxSessionCreate } from './test-helpers/agent-director-stub.ts'
 import { PRE_AGENT_DELIVERY_AD_VERSION, COVERED_AD_VERSION } from './test-helpers/agent-director-versions.ts'
 import { makeTransport, makeSessionServer } from './test-helpers/persona-routing-harness.ts'
 import { assertNoLeak, writtenFile } from './test-helpers/credentials.ts'
 import { heldStep, holdFirstSync } from './test-helpers/durable-io.ts'
+import { makeCoveredAdSim, type CoveredAdSim } from './test-helpers/covered-ad-sim.ts'
+
+function expectOwnPairReceipts(engine: EngineHarness, key: string, ad: CoveredAdSim) {
+  for (const message of ad.admissions.filter(message => message.result.class === 'delivered_confirmed')) {
+    const receipts = engine.records(key).filter(record => record.kind === 'delivered' && record.receipt.uuid === message.pair.delivery_request_id)
+    expect(receipts).toEqual([expect.objectContaining({ ad: {
+      launch_token: message.result.launch_token, session_id: message.result.session_id, evidence_kind: message.result.evidence_kind,
+    } })])
+  }
+}
 
 describe('Agent Delivery switches preserve queued custody', () => {
   // Compose the existing owners once; each case supplies its own AD answers,
@@ -69,8 +79,8 @@ describe('Agent Delivery switches preserve queued custody', () => {
     let row = personaRow(h, key, { busy_send: 'covered', session_id: 'delivery-switch-conversation' })
     let session = registerSession(persona.working_directory, key, makeTransport('before-switch'), makeSessionServer([]))
     let engine: Awaited<ReturnType<typeof makeEngineHarness>> | undefined
-    let switched = false, original: SendKeysParams | undefined
-    const held = () => cannedBusyResult({ instance_id: row.instance_id, session_id: row.session_id })
+    let switched = false
+    const ad = makeCoveredAdSim({ row: () => row, now: h.clock.now })
     const refusal = holdFirstSync(() => engine?.records(key).some(r => r.kind === 'refused') === true, { armed: false })
     h.script({ binaryVersion: COVERED_AD_VERSION,
       getFn: () => row, statusFn: () => cannedStatusResult({ state: row.state }),
@@ -82,45 +92,43 @@ describe('Agent Delivery switches preserve queued custody', () => {
       resumeFn: params => {
         expect(params).toEqual({ instance_id: row.instance_id, delivery: 'typed' })
         switched = true
+        const outstanding = ad.held()
+        ad.endConversation('delivery_switched')
+        if (outcome === 'unknown') for (const message of outstanding) ad.lookup(message.pair, cannedDeliveryLookup(null, 'unknown'))
         row = { ...row, state: 'waiting', busy_send: 'not_covered' }
         session = registerSession(persona.working_directory, key, makeTransport('after-switch'), makeSessionServer([]))
         engine!.p(key).connected = true
         return { instance_id: row.instance_id }
       },
-      sendKeysFn: params => {
+      sendKeysFn: async params => {
         if (params.send_mode) {
-          if (params.text === 'receipted part') return cannedBusyResult({ instance_id: row.instance_id, session_id: row.session_id,
-            class: 'delivered_confirmed', final: true, reason: 'delivered', wait: null })
-          original = params
-          return held()
+          const answer = await ad.sendKeysFn(params)
+          if (answer instanceof Error) return answer
+          if (params.text === 'receipted part') ad.boundary()
+          return ad.result({ caller_uuid: params.caller_uuid!, delivery_request_id: params.delivery_request_id! })!
         }
         // This assertion runs at the actual typed boundary, not after drain.
         expect(switched).toBe(true)
         expect(engine!.order).toContain('append:refused:1')
         expect(engine!.records(key).filter(r => r.kind === 'refused')).toEqual([
           expect.objectContaining({ seq: 1, attempt: 2 }),
+          expect.objectContaining({ seq: 2, attempt: 1 }),
         ])
         return engine!.client(key).sendKeys(params)
       },
-      getDeliveryFn: params => {
-        expect(params).toEqual({ caller_uuid: original!.caller_uuid!, delivery_request_id: original!.delivery_request_id! })
-        if (!switched) return cannedDeliveryLookup(held())
-        return outcome === 'unknown' ? cannedDeliveryLookup(null, 'unknown') : cannedDeliveryLookup(cannedBusyResult({
-          instance_id: row.instance_id, session_id: row.session_id, class: 'not_started', final: true,
-          reason: 'delivery_switched', resend_safe: true, retry_with: 'new_id', wait: null,
-        }))
-      },
+      getDeliveryFn: params => { expect(ad.message(params)).toBeDefined(); return ad.getDeliveryFn(params) },
     })
     try {
       ;({ engine, row } = await composition.start(row, { queueFs: refusal.io.fs, busySendTiming: launchedBusySendTiming }))
       const head = await engine.accept('multipart original', key, ['receipted part', 'pending part\n🙂'])
       await engine.accept('queued successor', key)
       await engine.tick(key)
-      await engine.until(() => original !== undefined)
+      expect(ad.admissions.map(message => message.body)).toEqual(['receipted part', 'pending part\n🙂', 'queued successor'])
+      expect(ad.held().map(message => message.body)).toEqual(['pending part\n🙂', 'queued successor'])
       expect(engine.records(key).filter(r => r.kind === 'delivered')).toEqual([
         expect.objectContaining({ seq: head.accepted.seq, part: 1, receipt: { path: 'agent-director:get-delivery', uuid: h.stub.calls.sendKeysCalls[0]!.delivery_request_id } }),
       ])
-      expect(engine.records(key).filter(r => r.kind === 'submitted').map(r => [r.seq, r.part])).toEqual([[1, 1], [1, 2]])
+      expect(engine.records(key).filter(r => r.kind === 'submitted').map(r => [r.seq, r.part])).toEqual([[1, 1], [1, 2], [2, 1]])
       expect(engine.queue.openCount(key)).toBe(2)
       const conversation = row.session_id
       if (timingIoFailure) { timingBroken = true; timingStore.begin(key, 'after_turn') }
@@ -138,7 +146,7 @@ describe('Agent Delivery switches preserve queued custody', () => {
         expect(h.stub.calls.getDeliveryCalls.length).toBeGreaterThan(0)
         expect(engine.records(key).filter(r => r.kind === 'refused')).toEqual([])
         expect(engine.records(key).filter(r => r.kind === 'delivered').map(r => [r.seq, r.part])).toEqual([[1, 1]])
-        expect(engine.records(key).filter(r => r.kind === 'submitted').map(r => [r.seq, r.part])).toEqual([[1, 1], [1, 2]])
+        expect(engine.records(key).filter(r => r.kind === 'submitted').map(r => [r.seq, r.part])).toEqual([[1, 1], [1, 2], [2, 1]])
         expect(engine.queue.openCount(key)).toBe(2)
       } else {
         refusal.state.armed = true
@@ -156,7 +164,7 @@ describe('Agent Delivery switches preserve queued custody', () => {
         await engine.until(() => engine!.queue.openCount(key) === 0)
         expect(engine.textCalls(key).map(c => c.params.text)).toEqual(['pending part\n🙂', 'queued successor'])
         expect(engine.keyCalls(key).map(c => c.params.key ?? c.params.text)).toEqual(['pending part\n🙂', 'Enter', 'queued successor', 'Enter'])
-        expect(h.stub.calls.sendKeysCalls.filter(p => p.send_mode).map(p => p.text)).toEqual(['receipted part', 'pending part\n🙂'])
+        expect(h.stub.calls.sendKeysCalls.filter(p => p.send_mode).map(p => p.text)).toEqual(['receipted part', 'pending part\n🙂', 'queued successor'])
         expect(engine.records(key).filter(r => r.kind === 'delivered').map(r => [r.seq, r.part])).toEqual([[1, 1], [1, 2], [2, 1]])
         expect(engine.events.filter(e => e.type === 'item-delivered').map(e => e.seq)).toEqual([1, 2])
         const afterDrain = structuredClone(h.stub.calls.sendKeysCalls)
@@ -164,10 +172,13 @@ describe('Agent Delivery switches preserve queued custody', () => {
         expect(h.stub.calls.sendKeysCalls).toEqual(afterDrain)
       }
       expect(h.stub.calls.pauseCalls).toHaveLength(1)
+      expectOwnPairReceipts(engine, key, ad)
       expect(h.stub.calls.spawnCalls).toEqual([])
       expect(h.stub.calls.readPaneCalls).toEqual([])
       // Unknown custody deliberately reports its hold through onError.
-      expect(engine.errors).toEqual(outcome === 'unknown' ? [new Error('lookup-unknown: outcome unknown; automatic resend forbidden')] : [])
+      expect(engine.errors).toEqual(outcome === 'unknown' ? [
+        new Error('lookup-unknown: outcome unknown; automatic resend forbidden'),
+      ] : [])
     } finally {
       refusal.gate.release()
       setBusySendTimingStore(undefined)
@@ -310,7 +321,7 @@ describe('Agent Delivery switches preserve queued custody', () => {
       ;({ engine, row } = await composition.start(row, { queueFs: refusal.io.fs }))
       await engine.accept('multipart original', key, ['earlier receipt', 'racing part\n🙂'])
       await engine.accept('racing successor', key)
-      await engine.tick(key)
+      const work = engine.tick(key)
       // Use timer turns while the AD answer is held; awaiting tick would wait
       // for the very reply this case is arranging to race with the Launch.
       await h.clock.advance(DELIVERY_ROW_POLL_MS * 4)
@@ -338,6 +349,7 @@ describe('Agent Delivery switches preserve queued custody', () => {
       await h.clock.advance(COVERED_DELIVERY_RETRY_MS)
       expect(h.stub.calls.sendKeysCalls).toEqual(heldCalls)
       refusal.gate.release()
+      await work
       await h.clock.flush()
       await engine.until(() => engine!.queue.openCount(key) === 0)
       expect(trace.slice(0, 4)).toEqual(['covered-dispatch', 'launch-typed', 'cant-send', 'fresh-uncovered'])
@@ -641,13 +653,13 @@ describe('b.6hj CR1 interrupted conditional reconnect', () => {
     const key = h.keys[0]!, persona = personaOf(h, key)
     const oldSession = 'cr-jsonl-old'
     let row = personaRow(h, key, { busy_send: 'covered', session_id: oldSession, transcript_status: 'never_written' })
-    let original: SendKeysParams | undefined, resumed = false, spawned = false, registered = false, diagnosisRefused = false, capRecorded = false
+    let resumed = false, spawned = false, registered = false, diagnosisRefused = false, capRecorded = false
     const order: string[] = []
     let engine: Awaited<ReturnType<typeof makeEngineHarness>> | undefined
     let session = registerSession(persona.working_directory, key, makeTransport('cr-jsonl-old'), makeSessionServer([]))
     const held = () => cannedBusyResult({ instance_id: row.instance_id, session_id: oldSession, class: 'held', final: false,
       reason: trigger === 'route' ? 'route_unavailable' : 'launch_ended', wait: { reason: trigger === 'route' ? 'route_unavailable' : 'launch_ended', since: '' } })
-    const delivered = () => cannedBusyResult({ instance_id: row.instance_id, session_id: row.session_id, class: 'delivered_confirmed', final: true, reason: 'delivered' })
+    const ad = makeCoveredAdSim({ row: () => row, now: h.clock.now })
     h.script({ binaryVersion: COVERED_AD_VERSION,
       getFn: () => {
         if (resumed && !spawned) {
@@ -681,21 +693,25 @@ describe('b.6hj CR1 interrupted conditional reconnect', () => {
           expect(order.filter(step => step === 'resume')).toHaveLength(1)
         } else expect(order).toEqual(refusal === errJsonlMissing ? ['pause', 'resume', 'diagnosis-get'] : ['pause', 'resume'])
         order.push('reuse'); spawned = true
+        ad.endConversation('conversation_replaced')
         row = { ...row, state: 'pending', session_id: '' }
         return cannedSpawnResult(row.instance_id)
       },
-      sendKeysFn: params => {
-        if (!original) { original = params; return held() }
+      sendKeysFn: async params => {
+        const answer = await ad.sendKeysFn(params)
+        if (answer instanceof Error) return answer
+        const pair = { caller_uuid: params.caller_uuid!, delivery_request_id: params.delivery_request_id! }
+        if (!spawned) return ad.setResult(pair, held())
         expect(registered).toBe(true)
-        expect(params.delivery_request_id).not.toBe(original.delivery_request_id)
-        return delivered()
+        expect(ad.admissions.slice(0, 2).map(message => message.pair.delivery_request_id)).not.toContain(params.delivery_request_id!)
+        ad.boundary()
+        return ad.result(pair)!
       },
       getDeliveryFn: params => {
-        expect(params).toEqual({ caller_uuid: original!.caller_uuid!, delivery_request_id: original!.delivery_request_id! })
+        expect(ad.message(params)).toBeDefined()
         // AD closes Held requests when reuse publishes a fresh conversation.
         // Only this explicit safe-new-id result allows the head to be offered anew.
-        return cannedDeliveryLookup(spawned ? cannedBusyResult({ instance_id: row.instance_id, session_id: oldSession,
-          class: 'not_started', final: true, reason: 'conversation_replaced', resend_safe: true, retry_with: 'new_id' }) : held())
+        return ad.getDeliveryFn(params)
       },
     })
     try {
@@ -706,6 +722,8 @@ describe('b.6hj CR1 interrupted conditional reconnect', () => {
       })
       _setDeliveryLifecycle(engine.lifecycle); setDeliveryPersonaLookup(k => personaOf(h, k), () => h.config)
       await engine.accept('head', key); await engine.accept('tail', key); await engine.tick(key)
+      expect(ad.admissions.map(message => message.body)).toEqual(['head', 'tail'])
+      const originals = ad.admissions.map(message => message.pair)
       if (trigger === 'startup') await reconnectMcpWithCause(key, latchRowStateRead('waiting'), undefined, { isStartup: true })
       if (guard === 'cap-during-diagnosis') {
         expect([h.stub.calls.pauseCalls.length, h.stub.calls.resumeCalls.length, h.stub.calls.spawnCalls.length]).toEqual([1, 1, 0])
@@ -733,7 +751,7 @@ describe('b.6hj CR1 interrupted conditional reconnect', () => {
       for (let elapsed = 0; elapsed < NOT_NOW_RETRY_MS[0] * 2; elapsed += DELIVERY_ROW_POLL_MS) await h.clock.advance(DELIVERY_ROW_POLL_MS)
       expect(h.stub.calls.spawnCalls).toHaveLength(1)
       expect(h.stub.calls.resumeCalls).toHaveLength(1); expect(h.stub.calls.pauseCalls).toHaveLength(1)
-      expect(h.stub.calls.sendKeysCalls).toHaveLength(1)
+      expect(h.stub.calls.sendKeysCalls).toHaveLength(2)
       expect(engine.lifecycle.coveredReconnectRun(key)).toBeUndefined()
       expect(engine.lifecycle.coveredReconnect(key)).toBeUndefined()
       expect(engine.lifecycle.deferred(key)).toBeUndefined()
@@ -741,10 +759,12 @@ describe('b.6hj CR1 interrupted conditional reconnect', () => {
       session = registerSession(persona.working_directory, key, makeTransport('cr-jsonl-new'), makeSessionServer([]))
       forgetNotConnectedEpisode(key); registered = true; engine.p(key).connected = true
       for (let elapsed = 0; elapsed < COVERED_DELIVERY_RETRY_MS * 2; elapsed += DELIVERY_ROW_POLL_MS) await h.clock.advance(DELIVERY_ROW_POLL_MS)
-      expect(h.stub.calls.sendKeysCalls.map(call => call.text)).toEqual(['head', 'head', 'tail'])
-      expect(h.stub.calls.sendKeysCalls.filter(call => call.delivery_request_id === original!.delivery_request_id)).toHaveLength(1)
+      expect(h.stub.calls.sendKeysCalls.map(call => call.text)).toEqual(['head', 'tail', 'head', 'tail'])
+      for (const original of originals) expect(h.stub.calls.sendKeysCalls.filter(call => call.caller_uuid === original.caller_uuid && call.delivery_request_id === original.delivery_request_id)).toHaveLength(1)
+      expect(engine.records(key).filter(record => record.kind === 'refused').map(record => record.seq)).toEqual([1, 2])
       expect(engine.events.filter(e => e.type === 'item-delivered').map(e => e.seq)).toEqual([1, 2])
       expect(engine.queue.openCount(key)).toBe(0)
+      expectOwnPairReceipts(engine, key, ad)
       expect(engine.lifecycle.coveredReconnectRun(key)).toBeUndefined()
       expect(engine.lifecycle.coveredReconnect(key)).toBeUndefined()
       expect(engine.lifecycle.deferred(key)).toBeUndefined()
@@ -770,12 +790,13 @@ describe('b.6hj CR1 interrupted conditional reconnect', () => {
     const h = makeRecoveryHarness({ deliveryScope: scope, sessionRestartDelay: 0, healthCheckInterval: 0, harnessNow: true })
     const key = h.keys[0]!, persona = personaOf(h, key)
     let row = personaRow(h, key, { busy_send: 'covered', session_id: 'cr1-missed-pending', state_changed_at: '2026-12-02T12:00:00Z' })
-    let intent: SendKeysParams | undefined, registered = false, releaseCustody = trigger !== 'route'
+    let registered = false, releaseCustody = trigger !== 'route'
     let engine: Awaited<ReturnType<typeof makeEngineHarness>> | undefined
     let session = registerSession(persona.working_directory, key, makeTransport('cr1-missed-old'), makeSessionServer([]))
     const result = (final = false) => cannedBusyResult({ instance_id: row.instance_id, session_id: row.session_id,
       class: final ? 'delivered_confirmed' : 'held', final, reason: final ? 'delivered' : trigger === 'route' ? 'route_unavailable' : 'launch_ended',
       wait: final ? null : { reason: trigger === 'route' ? 'route_unavailable' : 'launch_ended', since: '' } })
+    const ad = makeCoveredAdSim({ row: () => row, now: h.clock.now })
     h.script({ binaryVersion: COVERED_AD_VERSION,
       getFn: () => { expect(row.state).not.toBe('pending'); return row },
       statusFn: () => { if (registered && trigger === 'empty-unreadable') throw errCallTimeout('status'); return cannedStatusResult({ state: row.state }) },
@@ -792,16 +813,18 @@ describe('b.6hj CR1 interrupted conditional reconnect', () => {
         session = registerSession(persona.working_directory, key, makeTransport('cr1-missed-new'), makeSessionServer([]))
         forgetNotConnectedEpisode(key)
         registered = true; engine!.p(key).connected = true
+        if (releaseCustody) ad.boundary()
         throw errCallTimeout('resume')
       },
-      sendKeysFn: params => {
-        if (!intent) { intent = params; return result() }
-        expect(registered && releaseCustody).toBe(true)
-        return result(true)
+      sendKeysFn: async params => {
+        expect(registered).toBe(false)
+        const answer = await ad.sendKeysFn(params)
+        if (answer instanceof Error) return answer
+        return ad.setResult({ caller_uuid: params.caller_uuid!, delivery_request_id: params.delivery_request_id! }, result())
       },
       getDeliveryFn: params => {
-        expect(params).toEqual({ caller_uuid: intent!.caller_uuid!, delivery_request_id: intent!.delivery_request_id! })
-        return cannedDeliveryLookup(result(registered && releaseCustody))
+        expect(ad.message(params)).toBeDefined()
+        return ad.getDeliveryFn(params)
       },
     })
     try {
@@ -813,7 +836,8 @@ describe('b.6hj CR1 interrupted conditional reconnect', () => {
       _setDeliveryLifecycle(engine.lifecycle); setDeliveryPersonaLookup(k => personaOf(h, k))
       if (!empty) {
         await engine.accept('head', key); await engine.accept('tail', key); await engine.tick(key)
-        expect(h.stub.calls.sendKeysCalls).toHaveLength(1)
+        expect(h.stub.calls.sendKeysCalls).toHaveLength(2)
+        expect(ad.held().map(message => message.body)).toEqual(['head', 'tail'])
       }
       if (trigger !== 'route') expect(await reconnectMcpWithCause(key, latchRowStateRead('waiting'))).toEqual({ outcome: 'transient' })
       // A newer identity must survive the old operation's terminal cleanup.
@@ -832,15 +856,18 @@ describe('b.6hj CR1 interrupted conditional reconnect', () => {
       engine.lifecycle.finishCoveredReconnectRun(key, exhaustedRun)
       expect(engine.lifecycle.coveredReconnectRun(key)).toBe(exhaustedRun)
       releaseCustody = true
+      ad.boundary()
       for (let elapsed = 0; elapsed < NOT_NOW_RETRY_MS[0] * 2; elapsed += DELIVERY_ROW_POLL_MS) await h.clock.advance(DELIVERY_ROW_POLL_MS)
       expect([h.stub.calls.pauseCalls.length, h.stub.calls.resumeCalls.length]).toEqual([1, 1])
       expect(h.stub.calls.sendKeysCalls.map(call => call.text)).toEqual(empty ? [] : ['head', 'tail'])
+      expectOwnPairReceipts(engine, key, ad)
       expect(engine.events.filter(e => e.type === 'item-delivered').map(e => e.seq)).toEqual(empty ? [] : [1, 2])
       if (!empty) expect(engine.records(key).filter(r => r.kind === 'submitted')).toHaveLength(2)
       expect(engine.queue.openCount(key)).toBe(0)
       const calls = structuredClone(h.stub.calls)
       forgetNotConnectedEpisode(key)
-      if (intent) engine.lifecycle.requestCoveredReconnect(key, JSON.stringify([intent.caller_uuid, intent.delivery_request_id]), row.session_id)
+      const oldest = ad.admissions[0]?.pair
+      if (oldest) engine.lifecycle.requestCoveredReconnect(key, JSON.stringify([oldest.caller_uuid, oldest.delivery_request_id]), row.session_id)
       engine.lifecycle.defer(key); engine.lifecycle.engineRunning(key, false)
       expect(await adapter(key)).toBe('transient')
       for (let elapsed = 0; elapsed < COVERED_RECONNECT_RECONCILE_MS * 2; elapsed += DELIVERY_ROW_POLL_MS) await h.clock.advance(DELIVERY_ROW_POLL_MS)
@@ -861,12 +888,13 @@ describe('b.6hj CR1 interrupted conditional reconnect', () => {
     const h = makeRecoveryHarness({ deliveryScope: scope, sessionRestartDelay: 0, healthCheckInterval: 0 })
     const key = h.keys[0]!, persona = personaOf(h, key)
     let row = personaRow(h, key, { busy_send: 'covered', session_id: 'cr1-unknown', state_changed_at: '2026-12-02T12:00:00Z' })
-    let recovered = false, intent: SendKeysParams | undefined
+    let recovered = false
     let engine: Awaited<ReturnType<typeof makeEngineHarness>> | undefined
     let session = registerSession(persona.working_directory, key, makeTransport('cr1-old'), makeSessionServer([]))
     const result = (final = false) => cannedBusyResult({ instance_id: row.instance_id, session_id: row.session_id,
       class: final ? 'delivered_confirmed' : 'held', final, reason: final ? 'delivered' : trigger === 'route' ? 'route_unavailable' : 'launch_ended',
       wait: final ? null : { reason: trigger === 'route' ? 'route_unavailable' : 'launch_ended', since: '' } })
+    const ad = makeCoveredAdSim({ row: () => row, now: h.clock.now })
     const register = () => {
       recovered = true
       row = { ...row, state: 'waiting', launch_started_at: undefined, state_changed_at: '2026-12-02T12:00:03Z' }
@@ -874,6 +902,7 @@ describe('b.6hj CR1 interrupted conditional reconnect', () => {
       session = registerSession(persona.working_directory, key, makeTransport('cr1-new'), makeSessionServer([]))
       forgetNotConnectedEpisode(key)
       engine!.p(key).connected = true
+      ad.boundary()
     }
     h.script({ binaryVersion: COVERED_AD_VERSION,
       getFn: () => row, statusFn: () => cannedStatusResult({ state: row.state, launch_started_at: row.launch_started_at }),
@@ -890,14 +919,15 @@ describe('b.6hj CR1 interrupted conditional reconnect', () => {
         if (registration === 'before') register()
         throw errCallTimeout('resume')
       },
-      sendKeysFn: params => {
-        if (!intent) { intent = params; return result() }
-        expect(recovered).toBe(true)
-        return result(true)
+      sendKeysFn: async params => {
+        expect(recovered).toBe(false)
+        const answer = await ad.sendKeysFn(params)
+        if (answer instanceof Error) return answer
+        return ad.setResult({ caller_uuid: params.caller_uuid!, delivery_request_id: params.delivery_request_id! }, result())
       },
       getDeliveryFn: params => {
-        expect(params).toEqual({ caller_uuid: intent!.caller_uuid!, delivery_request_id: intent!.delivery_request_id! })
-        return cannedDeliveryLookup(result(recovered))
+        expect(ad.message(params)).toBeDefined()
+        return ad.getDeliveryFn(params)
       },
     })
     try {
@@ -908,7 +938,8 @@ describe('b.6hj CR1 interrupted conditional reconnect', () => {
       })
       _setDeliveryLifecycle(engine.lifecycle); setDeliveryPersonaLookup(k => personaOf(h, k))
       await engine.accept('head', key); await engine.accept('tail', key); await engine.tick(key)
-      expect(h.stub.calls.sendKeysCalls).toHaveLength(1)
+      expect(h.stub.calls.sendKeysCalls).toHaveLength(2)
+      expect(ad.held().map(message => message.body)).toEqual(['head', 'tail'])
       if (trigger === 'startup') {
         session.connected = false; engine.p(key).connected = false
         expect(await reconnectMcpWithCause(key, latchRowStateRead('waiting'))).toEqual({ outcome: 'transient' })
@@ -923,6 +954,7 @@ describe('b.6hj CR1 interrupted conditional reconnect', () => {
       expect(engine.lifecycle.coveredReconnect(key)).toBeUndefined()
       expect(engine.lifecycle.deferred(key)).toBeUndefined()
       expect(h.stub.calls.sendKeysCalls.map(call => call.text)).toEqual(['head', 'tail'])
+      expectOwnPairReceipts(engine, key, ad)
       expect(engine.records(key).filter(r => r.kind === 'submitted')).toHaveLength(2)
       expect(engine.events.filter(e => e.type === 'item-delivered').map(e => e.seq)).toEqual([1, 2])
       expect(engine.queue.openCount(key)).toBe(0)
@@ -942,11 +974,12 @@ describe('b.6hj CR1 interrupted conditional reconnect', () => {
     const recovery = makeRecoveryHarness({ deliveryScope: scope, sessionRestartDelay: 0, healthCheckInterval: 0 })
     const key = recovery.keys[0]!, persona = personaOf(recovery, key)
     let row = personaRow(recovery, key, { busy_send: 'covered', session_id: 'cr1-session' })
-    let attempts = 0, recovered = false, endedReads = 0, intent: SendKeysParams | undefined
+    let attempts = 0, recovered = false, endedReads = 0
     let engine: Awaited<ReturnType<typeof makeEngineHarness>> | undefined
     const session = registerSession(persona.working_directory, key, makeTransport('cr1-route'), makeSessionServer([]))
     const result = (why: string, final = false) => cannedBusyResult({ instance_id: row.instance_id, session_id: row.session_id,
       class: final ? 'delivered_confirmed' : 'held', final, reason: why, wait: final ? null : { reason: why, since: '' } })
+    const ad = makeCoveredAdSim({ row: () => row, now: recovery.clock.now })
     recovery.script({
       binaryVersion: COVERED_AD_VERSION,
       getFn: () => { if (attempts === 1 && row.state === 'ended') endedReads++; return row },
@@ -961,16 +994,19 @@ describe('b.6hj CR1 interrupted conditional reconnect', () => {
         if (++attempts === 1) return errTmuxSessionCreate()
         recovered = true; row = { ...row, state: 'waiting' }; session.connected = true
         engine!.p(key).connected = true
+        ad.boundary()
         return { instance_id: row.instance_id }
       },
-      sendKeysFn: params => {
-        if (!intent) { intent = params; return result('route_unavailable') }
-        expect(recovered).toBe(true)
-        return result('delivered', true)
+      sendKeysFn: async params => {
+        expect(recovered).toBe(false)
+        const answer = await ad.sendKeysFn(params)
+        if (answer instanceof Error) return answer
+        return ad.setResult({ caller_uuid: params.caller_uuid!, delivery_request_id: params.delivery_request_id! }, result('route_unavailable'))
       },
       getDeliveryFn: params => {
-        expect(params).toEqual({ caller_uuid: intent!.caller_uuid!, delivery_request_id: intent!.delivery_request_id! })
-        return cannedDeliveryLookup(result(recovered ? 'delivered' : attempts ? reason : 'route_unavailable', recovered))
+        expect(ad.message(params)).toBeDefined()
+        if (!ad.result(params)!.final) ad.setResult(params, result(attempts ? reason : 'route_unavailable'))
+        return ad.getDeliveryFn(params)
       },
     })
     try {
@@ -984,13 +1020,15 @@ describe('b.6hj CR1 interrupted conditional reconnect', () => {
       expect([recovery.config.session_restart_delay, recovery.config.health_check_interval]).toEqual([0, 0])
       await engine.accept('head', key); await engine.accept('tail', key)
       await engine.tick(key)
-      expect(recovery.stub.calls.sendKeysCalls).toHaveLength(1)
+      expect(recovery.stub.calls.sendKeysCalls).toHaveLength(2)
+      expect(ad.held().map(message => message.body)).toEqual(['head', 'tail'])
       // All further progress is driven by the injected timer, with no new message or health check.
       for (let elapsed = 0; elapsed < NOT_NOW_RETRY_MS[0] * 6; elapsed += DELIVERY_ROW_POLL_MS) await recovery.clock.advance(DELIVERY_ROW_POLL_MS)
       expect(attempts).toBe(2)
       expect(endedReads).toBeGreaterThanOrEqual(2)
       expect(recovery.stub.calls.pauseCalls).toEqual([{ instance_id: row.instance_id, only_if_waiting: true }])
       expect(recovery.stub.calls.sendKeysCalls.map(call => call.text)).toEqual(['head', 'tail'])
+      expectOwnPairReceipts(engine, key, ad)
       expect(engine.records(key).filter(r => r.kind === 'submitted')).toHaveLength(2)
       expect(engine.events.filter(e => e.type === 'item-delivered').map(e => e.seq)).toEqual([1, 2])
       expect(engine.queue.openCount(key)).toBe(0)

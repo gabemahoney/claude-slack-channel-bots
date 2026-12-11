@@ -107,11 +107,17 @@ A confirmed change between the two values begins at the Bot's next Launch, when 
 
 A message from Slack carries a `via` attribute that says how it reached the persona; an injected message (a scheduled prompt or an `/interject` message) carries no `via`. Its free-form `user` label, even one starting with `cscb-cron:`, cannot make it look like a Slack message. Which channels a persona serves, and at which delivery, depends on the channel mode (see [Channel modes](channel-modes.md#channel-modes)).
 
-A received item is durably stored. For Typed, delivered means its complete text is confirmed in the bot's transcript; Busy Send uses each part's own agent-director hand-over result. Neither establishes whether the bot is idle or has replied. Delivery is at-least-once: an unconfirmed item may be offered again, so the bot may see it more than once.
+A received item is durably stored. For Typed, delivered means its complete text is confirmed in the bot's transcript; Busy Send uses each part's own agent-director hand-over result. Neither establishes whether the bot is idle or has replied.
 
-Each persona queues Slack messages, Reaction Notices, `/interject` and scheduled prompts in arrival order. Typed Bots keep one item in flight until it is confirmed delivered. Busy Send Bots hand queued items to agent-director in order without waiting for earlier deliveries: a burst sent during a turn arrives together at the next main-agent tool boundary, or at turn end with `after_turn`, within agent-director's prompt-size limit. See [timing and delays](configuration.md#persona-fields).
+Delivery is at-least-once: an unconfirmed item may be offered again, so the bot may see it more than once.
 
-Reaction Notice exclusion and withdrawal apply before submission; they cannot recall an item agent-director already holds. Local operator abandonment keeps the item's text and attempts a *Message not delivered* notice; its queued reaction stays, with no delivered reaction or reply reminder. For any item already handed to agent-director or whose admission is unknown, the notice says CSCB stopped delivering it and it may still arrive. CSCB will not retype it. See the [local abandonment limit](cli.md#claude-slack-channel-bots-abandon-message-persona-ts).
+Each persona queues Slack messages, Reaction Notices, `/interject` and scheduled prompts in arrival order. Typed Bots keep one item in flight until it is confirmed delivered.
+
+Busy Send Bots hand queued items to agent-director in order without waiting for earlier deliveries: a burst sent during a turn arrives together at the next main-agent tool boundary, or at turn end with `after_turn`, within agent-director's prompt-size limit. See [timing and delays](configuration.md#persona-fields).
+
+Reaction Notice exclusion and withdrawal apply before submission; they cannot recall an item agent-director already holds. Local operator abandonment keeps the item's text and attempts a *Message not delivered* notice; its queued reaction stays, with no delivered reaction or reply reminder.
+
+If agent-director may still hold the item, including when its admission is unknown, the notice says CSCB stopped delivering it and it may still arrive. CSCB will not retype it; see the [local abandonment limit](cli.md#claude-slack-channel-bots-abandon-message-persona-ts).
 
 There is no age cutoff or automatic expiry; a thread reply can be held first, and gets its queued reaction only once released:
 

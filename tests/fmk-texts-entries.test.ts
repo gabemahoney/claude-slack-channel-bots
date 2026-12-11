@@ -2172,7 +2172,7 @@ test.each(['held-live', 'held-archived', 'form-a', 'form-b', 'late-form-a', 'lat
         `[${new Date(100 + i * 20 + j * 10).toISOString()}] [slack] ${kind}: persona="alpha" (key=alpha) source=${item.source} ${i ? 'sender' : 'chat_id'}=${JSON.stringify(i ? item.sender : item.channel)} ts=${JSON.stringify(item.ts)} sender_id=${JSON.stringify(i ? item.sender : item.user)}`))
       writeFileSync(join(state, 'server.log'), diagnostics.join('\n') + '\n')
       const shellWord = (text: string) => text.replace(/[^a-zA-Z0-9]/g, c => '\\' + c)
-      writeFileSync(shim, [parts[0], reminderParts[0]].map((text, i) => `call\t${(101 + i * 20) / 1000}\t${i + 1}\t1\tbun\tsend-keys --instance-id cscb_alpha --text ${shellWord(text)} --send-mode steer_turn`).join('\n') + '\n')
+      writeFileSync(shim, [parts[0], reminderParts[0]].map((text, i) => `call\t${(101 + i * 20) / 1000}\t${i + 1}\t1\tbun\tsend-keys --instance-id cscb_alpha --text ${shellWord(text)} --send-mode steer_turn --confirmed-delivery --caller-uuid caller --delivery-request-id request-${i + 1}`).join('\n') + '\n')
       const standard = audit.auditReceipts({ stateDir: state, key, shimLog: shim, transcripts: [path], expectedCount: 1 }, audit.readTranscripts([path], adapters), adapters)
       assert.equal(standard.items, 1); assert.equal(standard.reminders, 1)
       evidence.value(standard)
