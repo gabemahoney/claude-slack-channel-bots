@@ -45,6 +45,13 @@ try {
     }
     const identity = ['--instance-id', instance]
     const watches = () => rows(join(stubDir!, 'stub-claude-watches.jsonl')).filter(r => r.instance_id === instance)
+    function checkWatch(watch: any, expectedDelay: number) {
+      const args = rows(join(stubDir!, 'stub-claude-launches.jsonl')).filter(r => r.instance_id === instance).at(-1)?.argv
+      if (!Array.isArray(args)) throw new Error('launch settings evidence missing')
+      proof.assertKillResumeWatchRoute(watch, args)
+      if (watch.delay_ms !== expectedDelay) throw new Error('watch delay differs from requested sweep')
+      return watch
+    }
     const records = (session: string) => rows(join(stubDir!, `stub-claude-hooks.${session}.jsonl`)).filter(r => r.instance_id === instance)
     async function until(label: string, fn: () => Promise<any>) {
       const deadline = performance.now() + 30_000
@@ -77,7 +84,8 @@ try {
     }
     try {
       record('iteration', { instance, watch_delay_ms: delay, kill_offset_ms: proof.KILL_RESUME_KILL_OFFSET_MS, caller_uuid: caller })
-      // Fresh launches use D=0; the swept delay applies only to this resume.
+      // Fresh launches use D=0. On resume legacy watches register D ms after
+      // SessionStart; matcher watches register at setup and delay first poll D ms.
       writeFileSync(join(stubDir!, 'stub-claude-watch-delay-ms'), '0\n')
       await ad('spawn', [...identity, '--agent', 'claude', '--delivery', 'busy_send', '--cwd', work!,
         '--tmux-session-name', instance, '--no-pre-trust', '--relay-mode', 'on', '--label', 'tag_prompt=1'])
@@ -85,6 +93,7 @@ try {
         const row = (await ad('get', identity)).answer, watch = watches().at(-1)
         return row.state === 'waiting' && row.busy_send === 'covered' && row.session_id && watch?.session_id === row.session_id && watch
       })
+      checkWatch(initial, 0)
       const session = initial.session_id, control = join(stubDir!, `stub-claude-hooks.${session}`)
       const seed = `test-73 foreground turn ${iteration} ${randomUUID()}`
       await ad('send-keys', [...identity, '--text', seed, '--send-mode', 'wait_turn', '--confirmed-delivery=true',
@@ -123,6 +132,7 @@ try {
           lastAnswer = (await ad('get-delivery', ['--caller-uuid', caller, '--delivery-request-id', request])).answer
           newWatch ??= watches().find(r => r.pid !== initial.pid)
           if (newWatch) {
+            checkWatch(newWatch, delay)
             if (newWatch.session_id !== session || newWatch.path === initial.path
               || !resolve(newWatch.path).startsWith(join(process.env.HOME!, '.config/agent-director/launch') + '/')) throw new Error('resume did not own a new same-session wake path')
             if (!launch) {
@@ -166,7 +176,7 @@ try {
       observer = undefined
       await killAndReconcile()
       const detail = { class: beforeForceAnswer?.result?.class, reason: beforeForceAnswer?.result?.reason,
-        wait_reason: beforeForceAnswer?.result?.wait?.reason, launch,
+        wait_reason: beforeForceAnswer?.result?.wait?.reason, launch, watch_route: newWatch?.route,
         pre_force_consumed: proof.isConsumedKillResumeTake(beforeForceTakes, launch),
         post_force_consumed: proof.isConsumedKillResumeTake(postForceTakes, launch) }
       appendFileSync(summary, [iteration, delay, proof.KILL_RESUME_KILL_OFFSET_MS, actualKillOffset, acceptedClass,

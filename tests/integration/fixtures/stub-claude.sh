@@ -265,6 +265,36 @@ declare -A WAKE_PIDS=() WAKE_OFFSETS=() WAKE_FILES=()
 WAKE_SEQUENCE=0
 CAPTURE_START=0
 COVERED_TAKING=0
+MATCHER_POLL_DELAY_MS=-1
+# Test-73 opts into timing evidence for either watch registration route.
+record_wake_watch() {
+    local path="$1" route="$2" delay="$3" started="${4:-}" exited="${5:-}" registered="${EPOCHREALTIME}"
+    jq -nc --arg instance "${AGENT_DIRECTOR_INSTANCE_ID:-}" --arg session "${SESSION_ID}" \
+        --argjson pid "$$" --arg path "${path}" --arg route "${route}" --arg started "${started}" --arg exited "${exited}" \
+        --arg registered "${registered}" --argjson delay "${delay}" \
+        '{instance_id:$instance,session_id:$session,pid:$pid,path:$path,route:$route,delay_ms:$delay,
+          hook_start_ms:(if $started == "" then null else ($started|tonumber)*1000 end),
+          hook_exit_ms:(if $exited == "" then null else ($exited|tonumber)*1000 end),
+          watch_registered_ms:(($registered|tonumber)*1000)}' \
+        >> "${STUB_DIR}/stub-claude-watches.jsonl" || stub_self_exit fixture-io 1
+}
+register_matcher_wakes() {
+    local path
+    # AD's watch-only entries name literal absolute paths, not delivering
+    # commands. Observe them before SessionStart can make its single touch.
+    while IFS= read -r -d '' path; do
+        [[ ! -v 'WAKE_MTIMES[${path}]' ]] || continue
+        WAKE_PATHS+=("${path}")
+        WAKE_MTIMES["${path}"]="$(stat -c '%y' -- "${path}" 2>/dev/null)" || WAKE_MTIMES["${path}"]=""
+        if [[ -f "${STUB_DIR}/stub-claude-watch-delay-ms" ]]; then
+            IFS= read -r MATCHER_POLL_DELAY_MS < "${STUB_DIR}/stub-claude-watch-delay-ms" || stub_self_exit watch-delay 1
+            [[ "${MATCHER_POLL_DELAY_MS}" =~ ^(0|[1-9][0-9]{0,2})$ ]] && (( MATCHER_POLL_DELAY_MS <= 500 )) || stub_self_exit watch-delay 1
+            record_wake_watch "${path}" settings-matcher "${MATCHER_POLL_DELAY_MS}"
+        fi
+    done < <(jq -nj --argjson s "${SETTINGS_JSON}" '
+        [$s.hooks.FileChanged[]? | select(.hooks == []) | .matcher |
+          select(type == "string" and startswith("/"))] | unique[] | . + "\u0000"' 2>/dev/null)
+}
 if [[ -n "${SETTINGS_JSON}" ]]; then
     if jq -nj --argjson s "${SETTINGS_JSON}" --arg ev SessionStart \
         "${HOOK_ARGV_JQ}" > "${HOOK_FILE}" 2>/dev/null; then
@@ -280,6 +310,7 @@ if [[ -n "${SETTINGS_JSON}" ]]; then
     if (( ${#WAKE_HOOKS[@]} > 0 )); then
         COVERED=1
         stub_arm_exit_record
+        register_matcher_wakes
         for event in UserPromptSubmit Stop; do
             jq -nj --argjson s "${SETTINGS_JSON}" --arg ev "${event}" "${HOOK_ARGV_JQ}" > "${HOOK_FILE}" || stub_self_exit hook-settings 1
             case "${event}" in
@@ -309,7 +340,7 @@ SENTINEL="__CSCB_TEST_EXIT__"
 # Runs each argv as a direct child of this process, one after another, with
 # HOOK_FILE on stdin. A hook's exit status is not acted on.
 fire_hooks() {
-    local n watch_delay=-1 hook_started='' hook_exited='' delay_seconds registered hook_rc
+    local n watch_delay=-1 hook_started='' hook_exited='' delay_seconds hook_rc
     while (( $# > 0 )); do
         n="$1"
         shift
@@ -317,9 +348,9 @@ fire_hooks() {
             return 0
         fi
         if (( ${CAPTURE_START:-0} )); then
-            # Test-73 alone opts into real watch timing: capture hook exit,
-            # then delay registration and baseline mtime at that boundary.
-            # Every other scenario retains its original empty-mtime observer.
+            # Preserve the legacy test-73 delayed-registration/retry probe.
+            # Matcher watches already have their setup baseline and are never
+            # reset here, even if SessionStart also supplies the same path.
             if [[ -n "${STUB_DIR:-}" && -f "${STUB_DIR:-}/stub-claude-watch-delay-ms" ]]; then
                 IFS= read -r watch_delay < "${STUB_DIR}/stub-claude-watch-delay-ms" || stub_self_exit watch-delay 1
                 [[ "${watch_delay}" =~ ^(0|[1-9][0-9]{0,2})$ ]] && (( watch_delay <= 500 )) || stub_self_exit watch-delay 1
@@ -340,13 +371,7 @@ fire_hooks() {
                         printf -v delay_seconds '0.%03d' "${watch_delay}"
                         sleep "${delay_seconds}"
                         WAKE_MTIMES["${path}"]="$(stat -c '%y' -- "${path}" 2>/dev/null)" || stub_self_exit watch-stat 1
-                        registered="${EPOCHREALTIME}"
-                        jq -nc --arg instance "${AGENT_DIRECTOR_INSTANCE_ID:-}" --arg session "${SESSION_ID}" \
-                            --argjson pid "$$" --arg path "${path}" --arg started "${hook_started}" --arg exited "${hook_exited}" \
-                            --arg registered "${registered}" --argjson delay "${watch_delay}" \
-                            '{instance_id:$instance,session_id:$session,pid:$pid,path:$path,delay_ms:$delay,
-                              hook_start_ms:(($started|tonumber)*1000),hook_exit_ms:(($exited|tonumber)*1000),watch_registered_ms:(($registered|tonumber)*1000)}' \
-                            >> "${STUB_DIR}/stub-claude-watches.jsonl" || stub_self_exit fixture-io 1
+                        record_wake_watch "${path}" session-start "${watch_delay}" "${hook_started}" "${hook_exited}"
                     fi
                 fi
             done < <(jq -sj '[.[] | .hookSpecificOutput.watchPaths[]? | select(type == "string")] | unique[] | . + "\u0000"' "${HOOK_FILE}.out" 2>/dev/null)
@@ -1126,7 +1151,14 @@ reap_file_changed() {
     fi
 }
 poll_wakes() {
-    local path mtime
+    local path mtime delay_seconds
+    if (( ${MATCHER_POLL_DELAY_MS:--1} >= 0 )); then
+        # Test-73's matcher route delays the first poll, never registration
+        # or its baseline. No retry is needed for a touch in this window.
+        printf -v delay_seconds '0.%03d' "${MATCHER_POLL_DELAY_MS}"
+        sleep "${delay_seconds}"
+        MATCHER_POLL_DELAY_MS=-1
+    fi
     for path in "${WAKE_PATHS[@]}"; do
         reap_file_changed "${path}"
         # Do not acknowledge mtime changes until the previous firing's last

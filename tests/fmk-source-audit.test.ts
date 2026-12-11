@@ -6917,7 +6917,8 @@ describe('stub covered FileChanged transport', () => {
     rmSync(run.root, { recursive: true, force: true })
   }, COVERED_STUB_TEST_TIMEOUT_MS)
   async function fixture(root: string, covered = true, omit?: string, mode = 'at-once', resume?: string, fault?: string,
-    signalControl?: 'idle' | 'hook', wakeGroups = 1, native?: { equal?: boolean; config?: boolean }) {
+    signalControl?: 'idle' | 'hook', wakeGroups = 1, native?: { equal?: boolean; config?: boolean },
+    wake?: { route: 'matcher' | 'legacy' | 'both'; startupTouch?: boolean; delay?: number }) {
     const run = running
     if (run.root !== root || run.closing) throw new Error('covered stub fixture is closing')
     const worker = readFileSync(join(import.meta.dir, 'integration/fixtures/stub-claude.sh'), 'utf8')
@@ -6931,6 +6932,8 @@ describe('stub covered FileChanged transport', () => {
     writeFileSync(script, source)
     writeFileSync(join(root, 'stub-claude-modes'), `${mode}\t${root}\n`)
     writeFileSync(join(root, 'stub-claude-audit-submissions'), '')
+    if (wake?.route !== undefined && wake.route !== 'legacy') writeFileSync(join(root, 'wake'), 'setup baseline')
+    if (wake?.delay !== undefined) writeFileSync(join(root, 'stub-claude-watch-delay-ms'), `${wake.delay}\n`)
     const fake = join(root, 'hook.sh')
     writeFileSync(fake, `#!/bin/bash
 payload=$(cat)
@@ -6938,7 +6941,8 @@ printf '%s\\n' "$payload" >> "$2/$1.jsonl"
 case "$1" in
 SessionStart)
   ${signalControl === 'hook' ? 'printf \'%s\\n\' "$$" > "$2/sleeping-hook"; exec /bin/sleep 20' : ''}
-  printf '{"hookSpecificOutput":{"watchPaths":["%s/wake"]}}\\n' "$2" ;;
+  ${wake?.startupTouch ? 'printf \'[agent-director: message 1 of 1]\\nstartup wake\' > "$2/body"; printf touched > "$2/wake"' : ''}
+  ${wake?.route === 'matcher' ? ':' : 'printf \'{"hookSpecificOutput":{"watchPaths":["%s/wake"]}}\\n\' "$2"'} ;;
 UserPromptSubmit) cat "$2"/stub-claude-hooks.*.jsonl > "$2/at-ups" 2>/dev/null || : ;;
 FileChanged)
   ${fault === 'nonzero-hook' ? 'exit 3' : ''}
@@ -6967,6 +6971,10 @@ esac
     const hooks = Object.fromEntries(['SessionStart', 'SessionEnd', 'UserPromptSubmit', 'Stop', 'PermissionRequest', ...(covered ? ['FileChanged'] : [])]
       .filter(e => e !== omit).map(e => [e, Array.from({ length: e === 'FileChanged' ? wakeGroups : 1 }, (_, i) =>
         ({ hooks: [{ type: 'command', command: '/bin/bash', args: [fake, e, root, String(i + 1)] }] }))]))
+    if (wake && wake.route !== 'legacy') {
+      const watchOnly = { matcher: join(root, 'wake'), hooks: [] }
+      hooks.FileChanged!.push(watchOnly)
+    }
     const sid = '12345678-1234-4234-8234-123456789abc', debug = join(root, 'native-debug.log')
     const nativeArgs = native ? native.equal ? ['--session-id=' + sid, '--debug-file=' + debug]
       : ['--session-id', sid, '--debug-file', debug] : []
@@ -7280,8 +7288,8 @@ esac
       expect(f.rows('Stop')).toEqual([])
     } finally { f.child.kill(); await f.ended }
   }), COVERED_STUB_TEST_TIMEOUT_MS)
-  test('wake takes exact Messages once, sights the escaped AD wrapper, Stops, and ends on a sentinel', isolated(async (root) => {
-    const f = await fixture(root)
+  test.each(['legacy', 'matcher'] as const)('%s wake takes exact Messages once, sights the escaped AD wrapper, Stops, and ends on a sentinel', isolated(async (root, route) => {
+    const f = await fixture(root, true, undefined, 'at-once', undefined, undefined, undefined, 1, undefined, { route })
     try {
       await f.wait(() => f.rows('SessionStart').length === 1)
       const body = await f.send(['hello'])
@@ -7309,6 +7317,21 @@ esac
       await f.send(['__CSCB_TEST_EXIT__'])
       await f.wait(() => f.rows('SessionEnd').length === 1)
       expect(await f.ended).toBe(0)
+    } finally { f.child.kill(); await f.ended }
+  }), COVERED_STUB_TEST_TIMEOUT_MS)
+  test.each(['matcher', 'both'] as const)('%s setup baseline retains one SessionStart touch before the first delayed poll', isolated(async (root, route) => {
+    // SessionStart makes the sole touch synchronously before polling; elapsed time is irrelevant.
+    const f = await fixture(root, true, undefined, 'at-once', undefined, undefined, undefined, 1, undefined,
+      { route, startupTouch: true, delay: 40 })
+    try {
+      await f.wait(() => f.rows('Stop').length === 1)
+      expect(f.rows('SessionStart')).toHaveLength(1)
+      expect(f.rows('FileChanged')).toHaveLength(1)
+      expect(f.submissions().map(r => r.text_hash)).toEqual([createHash('sha256').update('startup wake').digest('hex')])
+      const watch = JSON.parse(readFileSync(join(root, 'stub-claude-watches.jsonl'), 'utf8').trim())
+      expect(watch).toMatchObject({ route: 'settings-matcher', path: join(root, 'wake'), delay_ms: 40, pid: f.child.pid })
+      expect(watch.hook_start_ms).toBeNull()
+      expect(watch.hook_exit_ms).toBeNull()
     } finally { f.child.kill(); await f.ended }
   }), COVERED_STUB_TEST_TIMEOUT_MS)
   test.each(['UserPromptSubmit', 'Stop'])('FileChanged without %s fails closed', isolated(async (root, omit) => {

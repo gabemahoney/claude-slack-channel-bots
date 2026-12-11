@@ -599,7 +599,7 @@ tests/
                                    # same native Conversation on resume, new MCP connection; named restart keeps peer MCP identity/count
                                    # and rejects peer spawn/resume/pause/kill/send-keys
                                    # at most one refused plain collision probe is separate from the actual worker Launch; reuse flags are rejected
-    test-73-fmk-busy-kill-resume.sh # AD-only covered busy kill/resume: 20 watch delays over 0–500 ms, fixed 200 ms kill; 10 ms wake stat, 30 s of verbatim lookup evidence;
+    test-73-fmk-busy-kill-resume.sh # AD-only covered busy kill/resume: 20 delays over 0–500 ms (legacy watch registration / matcher first poll), fixed 200 ms kill; 10 ms wake stat, 30 s of verbatim lookup evidence;
                                    # one force probe plus 20 s of lookups if non-final; fails missing delivery before force; no model/CSCB server, Leg B deferred
     test-74-fmk-agent-delivery-switch.sh # one real AD/stub-worker conversation across Busy Send -> Typed -> Busy Send;
                                    # pre/post-confirmation waiting items, actual named clean_restart, Held retirement,
@@ -5482,8 +5482,12 @@ these unit controls for Bug `b.tkg` perform no real timed read or native-input
 qualification and change no timer, retry or sleep contract.
 
 FileChanged in the launch settings enables the covered idle-wake fixture for both send modes:
-SessionStart (including refires) supplies wake paths, mtime changes run the
-registered FileChanged asynchronously as a direct child. The main loop reaps
+watch-only absolute matcher entries register wake paths and baseline mtimes at
+process setup, before SessionStart. SessionStart (including refires) also
+supplies wake paths through `hookSpecificOutput.watchPaths`; new paths merge
+without resetting an existing watch's baseline. Mtime changes run the
+registered FileChanged asynchronously as a direct child. A single touch
+between setup and the first poll remains observable. The main loop reaps
 its status and fully drained stderr, then splits exit-2 output into exact AD
 Messages. This mirrors asyncRewake so busy wake hooks cannot stall displayed
 controls. Groups remain sequential; mtime changes in flight refire after reap.
@@ -5496,6 +5500,15 @@ and `ordinary-stop` after Stop; neither is an input control. Displayed
 states retain their explicit receipt/Stop controls. Missing UPS/Stop fails
 closed. Without FileChanged the legacy typed-input path and hook I/O remain.
 PostToolBatch steer and the real Claude composer are outside this fixture.
+
+Test 73 records each opted-in watch in `stub-claude-watches.jsonl`, with route
+`settings-matcher` or `session-start`, and checks the route against that
+launch's recorded settings. Its legacy route retains registration 0–500 ms
+after SessionStart hook exit, sampling the baseline after that delay and
+requiring delivery before diagnostic force through AD's startup retry. Its
+matcher route baselines at setup and delays only the first poll by the same
+sweep, preserving a single startup touch without a retry. Both routes retain
+all custody, launch identity, receipt, observation and diagnostic-force checks.
 
 The route-aware observers read `busy_send` from the actual AD row. Covered
 completion needs a prior submitted request matching the delivered UUID and

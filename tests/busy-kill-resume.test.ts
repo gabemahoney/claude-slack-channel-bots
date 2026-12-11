@@ -13,7 +13,7 @@ const own = [{ command: 'submitted', event: 'UserPromptSubmit', instance_id: 'cs
   session_id: launch.session, pid: launch.pid, at: '1796684001.123456', text_hash: 'a'.repeat(64) }]
 const refused = { ...own[0]!, event: 'none' }
 const found = (result: any) => ({ lookup: 'found', result: { launch_token: launch.token, session_id: launch.session, ...result } })
-test('test-73 spans 20 watch delays, fixes the kill offset, and keeps both full observation windows', () => {
+test('test-73 spans 20 registration/poll delays by route, fixes the kill offset, and keeps both full observation windows', () => {
   expect([KILL_RESUME_ITERATIONS, KILL_RESUME_KILL_OFFSET_MS, KILL_RESUME_OBSERVE_MS, KILL_RESUME_FORCE_OBSERVE_MS, KILL_RESUME_POLL_MS])
     .toEqual([20, 200, 30000, 20000, 250])
   const delays = Array.from({ length: KILL_RESUME_ITERATIONS }, (_, i) => watchDelayMs(i))
@@ -69,6 +69,7 @@ test.each([
 
 const stub = readFileSync(join(import.meta.dir, 'integration/fixtures/stub-claude.sh'), 'utf8')
 const fire = stub.match(/^fire_hooks\(\) \{[\s\S]*?^\}/m)![0]
+const watchRecord = stub.match(/^record_wake_watch\(\) \{[\s\S]*?^\}/m)![0]
 test.each([-1, 0, 40])('test-73 watch timing is opt-in, after hook exit plus D=%i ms', delay => {
   const home = mkdtempSync('/tmp/t73-watch-')
   try {
@@ -76,7 +77,7 @@ test.each([-1, 0, 40])('test-73 watch timing is opt-in, after hook exit plus D=%
     writeFileSync(hook, 'printf \'{"hookSpecificOutput":{"watchPaths":["%s"]}}\\n\' "$1"\nprintf seed > "$1"\n')
     writeFileSync(payload, '{}\n')
     if (delay >= 0) writeFileSync(join(home, 'stub-claude-watch-delay-ms'), `${delay}\n`)
-    const script = ['set -euo pipefail', fire, 'stub_self_exit() { exit 90; }', 'CAPTURE_START=1',
+    const script = ['set -euo pipefail', watchRecord, fire, 'stub_self_exit() { exit 90; }', 'CAPTURE_START=1',
       'STUB_DIR="$1"', 'HOOK_FILE="$1/payload"', 'SESSION_ID=same-session', 'AGENT_DIRECTOR_INSTANCE_ID=own',
       'WAKE_PATHS=()', 'declare -A WAKE_MTIMES=()', 'fire_hooks 3 /bin/bash "$1/fake-hook.sh" "$1/busy-send-wake"',
       'printf "BASELINE=%s\\n" "${WAKE_MTIMES[$1/busy-send-wake]}"',
@@ -90,11 +91,63 @@ test.each([-1, 0, 40])('test-73 watch timing is opt-in, after hook exit plus D=%
     else {
       expect(baseline!.slice('BASELINE='.length)).toBe(actual!.slice('ACTUAL='.length))
       const event = JSON.parse(readFileSync(join(home, 'stub-claude-watches.jsonl'), 'utf8'))
-      expect(event).toMatchObject({ instance_id: 'own', session_id: 'same-session', delay_ms: delay, path: wake })
+      expect(event).toMatchObject({ instance_id: 'own', session_id: 'same-session', route: 'session-start', delay_ms: delay, path: wake })
       expect(event.hook_exit_ms).toBeGreaterThanOrEqual(event.hook_start_ms)
       expect(event.watch_registered_ms - event.hook_exit_ms).toBeGreaterThanOrEqual(delay)
     }
   } finally { rmSync(home, { recursive: true, force: true }) }
+})
+
+test.each([-1, 0, 40, 500])('test-73 matcher baseline precedes one touch and only its first poll delays D=%i ms', delay => {
+  const home = mkdtempSync('/tmp/t73-matcher-')
+  try {
+    const wake = join(home, 'busy-send-wake')
+    writeFileSync(wake, 'setup')
+    if (delay >= 0) writeFileSync(join(home, 'stub-claude-watch-delay-ms'), `${delay}\n`)
+    const settings = JSON.stringify({ hooks: { FileChanged: [
+      { hooks: [{ type: 'command', command: '/unused' }] }, { matcher: wake, hooks: [] },
+    ] } })
+    const declarations = ['record_wake_watch', 'register_matcher_wakes', 'poll_wakes']
+      .map(name => stub.match(new RegExp(`^${name}\\(\\) \\{[\\s\\S]*?^\\}`, 'm'))![0]).join('\n')
+    const script = ['set -euo pipefail', declarations, 'stub_self_exit() { exit 90; }',
+      'STUB_DIR="$1"; SETTINGS_JSON="$2"; SESSION_ID=same-session; AGENT_DIRECTOR_INSTANCE_ID=own',
+      'WAKE_PATHS=(); declare -A WAKE_MTIMES=() WAKE_PIDS=(); MATCHER_POLL_DELAY_MS=-1',
+      'register_matcher_wakes', '[[ "${WAKE_MTIMES[$1/busy-send-wake]}" == "$(stat -c %y -- "$1/busy-send-wake")" ]]',
+      // A deterministic timestamp change before any poll. No second touch.
+      'touch -d @1 -- "$1/busy-send-wake"',
+      'sleep() { printf "sleep:%s\\n" "$1"; }', 'reap_file_changed() { :; }',
+      'fire_file_changed() { printf "fired\\n"; }', 'poll_wakes', 'poll_wakes',
+    ].join('\n')
+    const child = spawnSync('bash', ['-c', script, 'matcher-control', home, settings], {
+      env: hostSafeChildEnv(home, { tools: ['bash', 'jq', 'stat', 'touch'] }), encoding: 'utf8', timeout: 3000,
+    })
+    expect(child.error).toBeUndefined(); expect(child.status).toBe(0); expect(child.stderr).toBe('')
+    expect(child.stdout).toBe((delay < 0 ? '' : `sleep:0.${String(delay).padStart(3, '0')}\n`) + 'fired\n')
+    if (delay >= 0) {
+      const event = JSON.parse(readFileSync(join(home, 'stub-claude-watches.jsonl'), 'utf8'))
+      expect(event).toMatchObject({ instance_id: 'own', session_id: 'same-session', route: 'settings-matcher',
+        path: wake, delay_ms: delay, hook_start_ms: null, hook_exit_ms: null })
+      expect(Number.isFinite(event.watch_registered_ms)).toBe(true)
+    }
+  } finally { rmSync(home, { recursive: true, force: true }) }
+})
+
+test.each(['session-start', 'settings-matcher'] as const)('test-73 validates %s watch evidence against actual launch settings', route => {
+  const path = '/scratch/launch/token/wake'
+  const entries: any[] = [{ hooks: [{ type: 'command', command: '/unused' }] }]
+  if (route === 'settings-matcher') entries.push({ matcher: path, hooks: [] })
+  const args = ['--settings', JSON.stringify({ hooks: { FileChanged: entries } })]
+  expect(proof.assertKillResumeWatchRoute({ route, path }, args)).toBe(route)
+  for (const wrong of ['unknown', route === 'session-start' ? 'settings-matcher' : 'session-start']) {
+    expect(() => proof.assertKillResumeWatchRoute({ route: wrong, path }, args)).toThrow('watch route does not match launch settings')
+  }
+  if (route === 'settings-matcher') expect(() => proof.assertKillResumeWatchRoute({ route, path: '/foreign' }, args)).toThrow()
+  expect(() => proof.assertKillResumeWatchRoute({ route, path }, [])).toThrow('launch has no settings')
+  expect(() => proof.assertKillResumeWatchRoute({ route, path }, ['--settings', '{}'])).toThrow('launch has no FileChanged command')
+  const driver = readFileSync(join(import.meta.dir, 'integration/fixtures/busy-kill-resume-driver.ts'), 'utf8')
+  expect(driver).toContain('proof.assertKillResumeWatchRoute(watch, args)')
+  expect(driver).toContain('checkWatch(initial, 0)')
+  expect(driver).toContain('checkWatch(newWatch, delay)')
 })
 
 test('test-73 resume states its current busy_send delivery explicitly', () => {
