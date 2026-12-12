@@ -728,9 +728,10 @@ covered_regression_abandon() {
     require_ci_image covered_regression_abandon
     require_scenario_home covered_regression_abandon
     covered_regression_setup abandon
-    local a='COVERED-ABANDONED-HEAD' b='COVERED-ABANDON-SUCCESSOR' ts next seq successor_seq NOTICE sender
+    local a='COVERED-ABANDONED-HEAD' b='COVERED-ABANDON-SUCCESSOR' ts next seq successor_seq NOTICE plain_notice sender
     ts="$(scenario_ts)"; next="$(scenario_ts)"; sender="$(scenario_id U covered-abandon)"
-    # Existing counted fault proves no AD admission; it makes no Held claim.
+    # The injected unknown fault leaves the head's admission Uncertain, so
+    # SR-15.11 requires the may-still-arrive notice; it makes no Held claim.
     { flock -x 8
       printf 'send-keys send_mode=steer_turn unknown-untyped 999999 %s:%s\n' "${COV_ID}" "${ts}" > "${SCENARIO_AD_SHIM_LOG%.log}.faults"
     } 8> "${SCENARIO_AD_SHIM_LOG%.log}.faults.lock"
@@ -741,12 +742,18 @@ covered_regression_abandon() {
     seq="$(cat "${COV_DIR}/seq")"
     jq -cs --argjson seq "${seq}" '[.[]|select(.seq==$seq)]' "${COV_JOURNAL}" > "${COV_DIR}/head-history.json"
     check_cli 0 "${COV_KEY}" "${ts}" 200 "$(jq -cn --arg p "${COV_NAME}" --argjson seq "${seq}" '{ok:true,persona:$p,seq:$seq}')"
-    NOTICE="$(value buildMessageAbandonedNotice "$(persona_ref "${COV_NAME}")" "${sender}")"
-    wait_until 15 'covered abandonment notice missing/duplicated' notice_seen
+    NOTICE="$(value buildMessageAbandonedNoticeMayStillArrive "$(persona_ref "${COV_NAME}")" "${sender}")"
+    plain_notice="$(value buildMessageAbandonedNotice "$(persona_ref "${COV_NAME}")" "${sender}")"
+    if ! _scenario_poll_until 15 notice_seen; then
+        fail "covered abandonment notice: expected 1, saw $(notice_count) (not within 15s)"
+    fi
     jq -es --arg text "${NOTICE}" --arg ch "${COV_CHANNEL}" --arg token_label "${COV_LABEL}" \
         '[.[]|select(.event=="api" and .method=="chat.postMessage" and .text==$text)] |
           length==1 and .[0].channel==$ch and .[0].label==$token_label and (.[0].thread_ts//"")==""' "${COV_SLACK_RECORD}" > /dev/null \
         || fail 'covered abandonment notice used the wrong conversation/client or claimed another outcome'
+    jq -es --arg text "${plain_notice}" \
+        '[.[]|select(.event=="api" and .method=="chat.postMessage" and .text==$text)]|length==0' "${COV_SLACK_RECORD}" > /dev/null \
+        || fail 'covered abandonment posted the plain not-delivered notice'
     wait_until 30 'covered abandonment successor not accepted' covered_regression_head "${b}"
     wait_until 60 'covered abandonment successor did not complete through AD' covered_regression_final completed
     successor_seq="$(cat "${COV_DIR}/seq")"

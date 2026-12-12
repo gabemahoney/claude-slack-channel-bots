@@ -531,6 +531,8 @@
  *   DELIVERY_STUCK                             src/persona-diagnostics.ts, stuck episode class
  *   deliveryStuckNoticeHead                     common title prefix from buildDeliveryStuckNotice
  *   buildMessageAbandonedNotice <persona-ref> <sender>       test-69 notice body
+ *   buildMessageAbandonedNoticeMayStillArrive <persona-ref> <sender>
+ *                                                test-69 covered uncertain-admission notice body
  *   abandonMessageReport <status> <json-body>                test-69 exact CLI result line
  *   THREAD_MEMORY_LOOKUP_DEADLINE_MS, THREAD_MEMORY_RETRY_MIN_MS, THREAD_MEMORY_RETRY_MAX_MS
  *                                                src/delivery-constants.ts: one metadata
@@ -6148,6 +6150,15 @@ const ENTRIES: Readonly<Record<string, Entry>> = joinEntryTables({
     },
   },
   buildMessageAbandonedNotice: builderEntry('delivery-notices.ts', 'buildMessageAbandonedNotice', ['persona-ref', 'sender']),
+  buildMessageAbandonedNoticeMayStillArrive: {
+    synopsis: '<persona-ref> <sender>',
+    async print(args, context) {
+      const entry = 'buildMessageAbandonedNoticeMayStillArrive'
+      expectArguments(entry, args, ['persona-ref', 'sender'])
+      const build = await packageFunction<typeof import('../../../src/delivery-notices.ts').buildMessageAbandonedNotice>(context, 'delivery-notices.ts', 'buildMessageAbandonedNotice')
+      return builtString(entry, build(args[0], args[1], true))
+    },
+  },
   MESSAGE_NOT_TAKEN_IN: constantEntry('persona-diagnostics.ts', 'MESSAGE_NOT_TAKEN_IN'),
   MESSAGE_RETYPED: constantEntry('persona-diagnostics.ts', 'MESSAGE_RETYPED'),
   MESSAGE_ABANDONED: constantEntry('persona-diagnostics.ts', 'MESSAGE_ABANDONED'),
