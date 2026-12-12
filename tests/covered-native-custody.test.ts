@@ -662,14 +662,17 @@ test('actual custody server checkpoint freezes pre-restart quiet for quiet/recon
   } finally { client.close(); rmSync(root, { recursive: true, force: true }) }
 })
 
-test.each(['valid', 'no-notice', 'duplicate-notice', 'channel', 'client', 'thread', 'no-queued', 'done', 'remove', 'reminder'])(
+test.each(['valid', 'no-notice', 'duplicate-notice', 'plain-only', 'plain-elsewhere', 'channel', 'client', 'thread', 'no-queued', 'done', 'remove', 'reminder'])(
   'abandonment Slack surface: %s', mutation => {
-    const expected = { notice: buildMessageAbandonedNotice(renderPersonaRef('alpha'), 'U-SENDER'), channel: 'D-TEST', ts: '1.000001', label: 'alpha' }
+    const expected = { notice: buildMessageAbandonedNotice(renderPersonaRef('alpha'), 'U-SENDER', true),
+      plainNotice: buildMessageAbandonedNotice(renderPersonaRef('alpha'), 'U-SENDER'), channel: 'D-TEST', ts: '1.000001', label: 'alpha' }
     const api: any[] = [{ event: 'api', method: 'chat.postMessage', text: expected.notice, channel: expected.channel, label: expected.label },
       { event: 'api', method: 'reactions.add', timestamp: expected.ts, channel: expected.channel, name: 'c8_queued' }]
     const journal = structuredClone(abandoned.journal)
     if (mutation === 'no-notice') api.shift()
     if (mutation === 'duplicate-notice') api.push(api[0])
+    if (mutation === 'plain-only') api[0].text = expected.plainNotice
+    if (mutation === 'plain-elsewhere') api.push({ ...api[0], text: expected.plainNotice, channel: 'OTHER', label: 'OTHER', thread_ts: 'OTHER' })
     if (mutation === 'channel') api[0].channel = 'OTHER'
     if (mutation === 'client') api[0].label = 'OTHER'
     if (mutation === 'thread') api[0].thread_ts = 'OTHER'
@@ -679,8 +682,38 @@ test.each(['valid', 'no-notice', 'duplicate-notice', 'channel', 'client', 'threa
     if (mutation === 'reminder') journal.push({ reminder_for: abandoned.seq })
     const run = () => abandonmentSurfaceProof(journal, api, abandoned.seq, expected)
     if (mutation === 'valid') expect(run).not.toThrow()
+    else if (mutation === 'no-notice' || mutation === 'plain-only') expect(run).toThrow('abandonment notice missing (observed count: 0)')
+    else if (mutation === 'duplicate-notice') expect(run).toThrow('abandonment notice duplicated (observed count: 2)')
+    else if (['channel', 'client', 'thread'].includes(mutation)) expect(run).toThrow('abandonment notice misrouted (observed count: 1)')
+    else if (mutation === 'plain-elsewhere') expect(run).toThrow('plain abandonment notice forbidden (observed count: 1)')
     else expect(run).toThrow()
   })
+
+test('actual abandonment surface expects may-still-arrive and retains the Slack record even on failure', async () => {
+  const root = mkdtempSync(join(process.env.HOME!, 'custody-surface-'))
+  const directory = join(root, 'custody'), state = join(root, 'state'), slack = join(root, 'slack.jsonl'), evidenceDirectory = join(root, 'evidence')
+  try {
+    mkdirSync(directory); mkdirSync(join(state, 'queue'), { recursive: true }); mkdirSync(evidenceDirectory)
+    const setup = { channel: 'D-TEST', head: { ts: '1.000001', text: 'held head' }, label: 'alpha', sender: 'U-SENDER' }
+    writeFileSync(join(directory, 'setup.json'), JSON.stringify(setup))
+    writeFileSync(join(state, 'queue/native.jsonl'), JSON.stringify({ kind: 'accepted', seq: 1, key: { chat_id: setup.channel, ts: setup.head.ts }, text: setup.head.text }) + '\n')
+    const api: any[] = [{ event: 'api', method: 'chat.postMessage', channel: setup.channel, label: setup.label,
+      text: buildMessageAbandonedNotice(renderPersonaRef('alpha'), setup.sender, true) },
+    { event: 'api', method: 'reactions.add', channel: setup.channel, timestamp: setup.head.ts, name: 'c8_queued' }]
+    const bytes = api.map(r => JSON.stringify(r)).join('\n') + '\n'
+    writeFileSync(slack, bytes)
+    const run = await nativeDriverControl(root, 'custody')
+    const context = { root, directory, state, slack, evidenceDirectory, home: process.env.HOME!, pkg: join(import.meta.dir, '..'), persona: { name: 'alpha' } }
+    await run('surface', context)
+    expect(readFileSync(join(evidenceDirectory, 'custody-slack.jsonl'), 'utf8')).toBe(bytes)
+    // A failing poll must preserve its whole observed record, including foreign posts.
+    api.push({ ...api[0], text: buildMessageAbandonedNotice(renderPersonaRef('alpha'), setup.sender), channel: 'OTHER', label: 'OTHER' })
+    const failedBytes = api.map(r => JSON.stringify(r)).join('\n') + '\n'
+    writeFileSync(slack, failedBytes)
+    await expect(run('surface', context)).rejects.toThrow('plain abandonment notice forbidden (observed count: 1)')
+    expect(readFileSync(join(evidenceDirectory, 'custody-slack.jsonl'), 'utf8')).toBe(failedBytes)
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})
 
 test.each(['release', 'abort', 'foreign-release', 'early-release', 'duplicate', 'pre-aborted'])(
   'MCP tool waits for its own one-shot release and cleans up: %s', async mode => {
