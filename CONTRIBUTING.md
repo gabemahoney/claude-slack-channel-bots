@@ -131,7 +131,7 @@ After all gates pass, the skill, in this order:
 7. Pushes the `v<version>` tag to `origin`, bringing GitHub and npm into agreement.
 8. Polls the npm registry every 5 seconds for up to 10 minutes until the new version is visible, printing a progress line every ~30 seconds. npm propagation commonly takes a few minutes, so a multi-minute wait here is normal.
 9. Sanitizes the bun-1.3.13 empty-string-dependency-key poison from the global `package.json` (see [Installing from a local worktree](#installing-from-a-local-worktree)), removes any pre-existing global install, then runs `bun install -g claude-slack-channel-bots@<version>` — the exact command an end user would run — and verifies the installed bin resolves under `~/.bun/install/global/` at the published version. If the `claude-slack-channel-bots` on PATH resolves somewhere else (an install in another bun prefix shadowing this one), the diagnostic names the shadowing path, the symlink chain, and the manual fix.
-10. Trusts the package if the global manifest does not already (`bun pm -g trust`) and checks that the postinstall's `config.json` in the state directory and `~/.claude/slack-mcp.json` exist. The state directory is `SLACK_STATE_DIR` when it is set, else `~/.config/claude-slack-channel-bots`, except that until the server's first start on the new default has moved the old directories the check looks in the old one that matters, `~/.config/cscb` first, then `~/.claude/channels/slack`: while a live server's `server.pid` is there, or while it holds the real `config.json` (or a `server.pid`) and `~/.config/claude-slack-channel-bots` holds none. A missing file is a warning, not a release failure.
+10. Attempts `bun pm -g trust` when the global manifest lacks the package's trust entry, then checks both postinstall files. A missing file is a warning, not a release failure; follow [Postinstall file recovery](#postinstall-file-recovery).
 11. Prints a success summary identifying the published version, npm URL, GitHub release tag URL, resolved local install path, and the next-operator-action command.
 
 ### After the skill exits
@@ -152,7 +152,26 @@ Push the release commit, publish the exact smoke-tested tarball, then push the t
 
 Promote's expected global prefix is `${BUN_INSTALL:-$HOME/.bun}/install/global`; it need not be the only prefix. Its shared shadow report warns before install (SR-7.0) and fails verification with exit 72 if another prefix still wins afterward (SR-7.4). That failure does not undo an already published release. Promote reports another prefix; it never deletes it. Remediation must preserve every `install/cache` and repoint the PATH shim rather than delete it. `sanitize-global.sh` is best-effort, canonical-prefix-only and always exits zero.
 
-Postinstall trust verification is non-fatal: trust when needed, then check the config and MCP scaffolds using the CLI-compatible state-directory resolver. Missing config prevents start; missing MCP config prevents default persona connections. Skill-link convenience is not a server prerequisite. Follow host-specific release guidance before any global reinstall or restart.
+Postinstall file verification is non-fatal during promotion; the script attempts trust, then checks the config and MCP scaffolds using the CLI-compatible state-directory resolver. Missing config prevents start; missing MCP config prevents default persona connections. For operator recovery, follow [Postinstall file recovery](#postinstall-file-recovery) and host-specific release guidance before any global reinstall or restart.
+
+### Postinstall file recovery
+
+The files on disk are the only pass criterion: `config.json` in the state directory and `~/.claude/slack-mcp.json`.
+Skill-link convenience is not a server prerequisite.
+
+The state directory is `SLACK_STATE_DIR` when it is set, else `~/.config/claude-slack-channel-bots`. Until the server's first start moves the old directories, the check may use an old one instead: `~/.config/cscb` first, then `~/.claude/channels/slack`. It uses that old directory while a live server's `server.pid` is there, or while it holds the real `config.json` (or a `server.pid`) and the new default holds none.
+
+On bun ≥ 1.1, run `bun pm -g untrusted` and run `bun pm -g trust claude-slack-channel-bots` only if it lists the package. Trust is optional; the files on disk are the only pass criterion.
+
+The `0 scripts ran … already trusted` exit 1 is harmless and never a rollback trigger. On bun 1.0.x, both subcommands report `unknown command`; skip them.
+
+If `config.json` or `~/.claude/slack-mcp.json` is missing, run:
+
+```sh
+(cd "${BUN_INSTALL:-$HOME/.bun}/install/global/node_modules/claude-slack-channel-bots" && bun run postinstall)
+```
+
+Re-check both files before proceeding. Both files present passes even if trust is unavailable or the global manifest has no trust entry.
 
 ### Diagnostic contract in the release scripts
 
@@ -201,6 +220,6 @@ Every failure path in `/publish` emits a diagnostic identifying the failing SR s
 | Registry not visible within 10 minutes | `SR-6.1 (registry verification)` | Propagation lag only; the release succeeded. Re-confirm with `npm view claude-slack-channel-bots@<version> version`, then proceed manually with `bun install -g` and, from a terminal (not from a bot's session), `clean_restart --server`. |
 | Post-publish install failure | `SR-7.3 (post-publish install)` | Dev box has no global install. Re-run `bun install -g claude-slack-channel-bots@<version>` manually until it succeeds, then, from a terminal (not from a bot's session), `clean_restart --server`. |
 | Post-publish verification failure — wrong version, or bin not on PATH | `SR-7.4 (post-publish verification)` | The release is published; only the local install is wrong. `bun remove -g claude-slack-channel-bots && bun install -g claude-slack-channel-bots@<version>`, then, from a terminal (not from a bot's session), `clean_restart --server`. |
-| Post-publish verification failure — the bin on PATH resolves **outside** `${BUN_INSTALL:-$HOME/.bun}/install/global/` (an install in another bun prefix, or a worktree symlink farm, shadowing this one) | `SR-7.4 (post-publish verification)`, exit 72 — preceded by an `SR-7.0` warning at the top of Phase 7 | The release is published **and correctly installed**; only PATH resolution is wrong, so reinstalling changes nothing. Follow the shadow report in the diagnostic verbatim: it names the shadowing path, the symlink chain, and the exact `rm -rf <stale-prefix>/install/global` + `ln -sfn` repoint + `bun pm -g trust` sequence. Never touch any `install/cache` directory; repoint the PATH shim rather than deleting it. Then, from a terminal (not from a bot's session), `clean_restart --server`, and delete the manifest. Do not rerun `/publish promote`. |
-| Postinstall did not run — `config.json` / `slack-mcp.json` still missing after install (fresh global prefix with no `trustedDependencies` entry) | `SR-7.4b (postinstall trust)` — **warning only, exit code unchanged** | The release is fully delivered. Run `bun pm -g trust claude-slack-channel-bots` and confirm a `✓ [postinstall]` line, then re-check the listed paths. `trust` swallows the postinstall's stdout, so the files existing on disk is the observable proof — not the script's log. |
+| Post-publish verification failure — the bin on PATH resolves **outside** `${BUN_INSTALL:-$HOME/.bun}/install/global/` (an install in another bun prefix, or a worktree symlink farm, shadowing this one) | `SR-7.4 (post-publish verification)`, exit 72 — preceded by an `SR-7.0` warning at the top of Phase 7 | The release is published **and correctly installed**; clear PATH shadowing using the report's exact `rm -rf <stale-prefix>/install/global` + `ln -sfn` sequence, preserving every `install/cache` directory and repointing the PATH shim rather than deleting it. Complete [Postinstall file recovery](#postinstall-file-recovery), then, from a terminal (not from a bot's session), `clean_restart --server`, and delete the manifest. Do not rerun `/publish promote`. |
+| Postinstall did not run — `config.json` / `slack-mcp.json` still missing after install (fresh global prefix with no `trustedDependencies` entry) | `SR-7.4b (postinstall trust)` — **warning only, exit code unchanged** | The release is fully delivered. Follow [Postinstall file recovery](#postinstall-file-recovery). |
 | A release script died at a site with no SR wrapper (backstop) | `SR-99.0 (uncaught)` | State of the release is indeterminate. Relay the trap output verbatim — it names the script and the failing command — and do not rerun `/publish` until a human has assessed. Wrap the identified site with a real SR-X.Y diagnostic before the next release. |

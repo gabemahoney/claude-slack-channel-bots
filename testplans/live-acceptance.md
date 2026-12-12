@@ -465,18 +465,30 @@ checks use them.
 
      ```sh
      bun install -g claude-slack-channel-bots@<VERSION_UNDER_TEST>
-     bun pm -g trust claude-slack-channel-bots
      ```
 
-   - **A local worktree** at the commit under test, with the README's "Installing from a local worktree" (read it in the worktree's `README.md`), then Quick Start step 2's `trust`:
+   - **A local worktree** at the commit under test, with the README's "Installing from a local worktree" (read it in the worktree's `README.md`), then Quick Start step 2's file check:
 
      ```sh
      cd <WORKTREE> && git rev-parse HEAD && git status --porcelain | wc -l   # record the commit; the count must be 0
      ./scripts/install-local.sh
-     bun pm -g trust claude-slack-channel-bots
      ```
 
      Bun runs this install's postinstall in the worktree itself, a git checkout, so it writes the config skeletons but leaves `~/.claude/skills/` alone: it neither links `debug-slack-channel-bots` nor removes the retired skill's link. Record the time of the install in the results; Check 14 step 1 judges the skill link against it.
+
+   For either source, finish the install in the operator's terminal.
+
+   On bun ≥ 1.1, run `bun pm -g untrusted` and run `bun pm -g trust claude-slack-channel-bots` only if it lists the package. Trust is optional; the files on disk are the only pass criterion.
+
+   The `0 scripts ran … already trusted` exit 1 is harmless and never a rollback trigger. On bun 1.0.x, both subcommands report `unknown command`; skip them.
+
+   If `config.json` or `~/.claude/slack-mcp.json` is missing, run:
+
+   ```sh
+   (cd "${BUN_INSTALL:-$HOME/.bun}/install/global/node_modules/claude-slack-channel-bots" && bun run postinstall)
+   ```
+
+   Re-check both files before proceeding. Both files present passes even if trust is unavailable or the global manifest has no trust entry.
 
    Then, for either source:
 

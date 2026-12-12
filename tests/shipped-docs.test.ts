@@ -11256,7 +11256,7 @@ const CURRENT_INSTALL_ROWS: readonly DocRow[] = [
   ]],
   ['first setup and Bot service precede enabling automation', agentDeliveryUpgradeStep(4), [
     ci('before a first server start'), '(../README.md#quick-start)', ci('steps 2–4 once'),
-    ci('trust the installed package to create skeleton files'), ci('configure personas with explicit delivery choices'),
+    ci("verify the installed package's two postinstall files exist"), ci('configure personas with explicit delivery choices'),
     ci("write credentials only through the operator's terminal command"),
     ci('Then run `claude-slack-channel-bots start`'), ci("every expected Bot's applied choice and actual service"),
     ci("comparing eligible existing Bots' `session_id`/Conversation with the bridge record"), ci('this path requires no new Conversation for those Bots'),
@@ -11278,7 +11278,7 @@ const CURRENT_INSTALL_ORDER = [
   /bun install -g claude-slack-channel-bots@<exact current version recorded in step 1>/i,
   ci(`its resolved binary must report the staged ${AGENT_DELIVERY_FLOOR_VERSION} identity`),
   /restart only compatible callers/i, /before a first server start/i,
-  /trust the installed package/i, /configure personas with explicit delivery choices/i,
+  /verify the installed package's two postinstall files exist/i, /configure personas with explicit delivery choices/i,
   /write credentials only through the operator's terminal command/i,
   /Then run `claude-slack-channel-bots start`/i,
   /check every expected Bot's applied choice and actual service/i,
@@ -11451,7 +11451,7 @@ describe('fresh-host installation entry and return', () => {
       ci('Install the exact current pair'), ci('follow steps 1–3'),
       '(docs/migration.md#upgrading-to-per-bot-agent-delivery)', ci('using its no-Bots branch'),
       ci('Return here at step 2 before the first server start'), ci('no second package installation is needed'),
-      ci("once package trust, configuration, every persona's explicit Agent Delivery choice and terminal-only credentials are complete"),
+      ci("once the postinstall file check, configuration, every persona's explicit Agent Delivery choice and terminal-only credentials are complete"),
       ci('continue at step 4'), ci('for the first start and service checks'),
     ]],
   ]
@@ -11461,9 +11461,9 @@ describe('fresh-host installation entry and return', () => {
     for (const item of items.map(resolveItem)) expect(docRowProblems(passage, [item], withItemCut(text, passage, item)).length).toBeGreaterThan(0)
     expect(passage(text)).not.toMatch(/bun install -g claude-slack-channel-bots(?:\s|`)/)
   })
-  test('trust and persona setup precede the return to current-install startup', () => {
+  test('postinstall file check and persona setup precede the return to current-install startup', () => {
     const text = requiredSection(operatorText('README.md'), '## Quick Start', 'README.md')
-    const order = [/Install the exact current pair/, /Trust the package/, /Run the setup skill/, /Or create your personas by hand/, /Start and verify/, /continue at step 4/]
+    const order = [/Install the exact current pair/, /Ensure the postinstall files exist/, /Run the setup skill/, /Or create your personas by hand/, /Start and verify/, /continue at step 4/]
     expect(orderedTextProblems(text, order)).toEqual([])
     for (let i = 0; i < order.length - 1; i++) {
       const earlier = text.match(order[i])![0], later = text.match(order[i + 1])![0]

@@ -120,7 +120,7 @@ you to reinstall by hand.
 
 1. **Sanitize + drop the `file:` entry from the global manifest.** The global
    manifest at `~/.bun/install/global/package.json` pins the
-   `file:` path and lists `claude-slack-channel-bots` in `trustedDependencies`.
+   `file:` path; it may also list `claude-slack-channel-bots` in `trustedDependencies`.
    `scripts/sanitize-global.sh` removes the stale `claude-slack-channel-bots`
    dependency entry (and any bun-1.3.13 empty-string poison key):
 
@@ -134,13 +134,12 @@ you to reinstall by hand.
    bun install -g claude-slack-channel-bots@<version>
    ```
 
-3. **Trust the package so postinstall runs.** Bun blocks lifecycle scripts of
-   untrusted packages, so the postinstall config scaffolding does not run until
-   the package is trusted. A **fresh** global prefix has no `trustedDependencies`
-   entry at all, so this step is required there; a prefix that has carried the
-   package before usually already lists it.
+3. **Ensure the two postinstall files exist.** Bun can block the installed
+   package's lifecycle scripts, leaving the skeleton files missing.
+   On bun ≥ 1.1, trust is an optional way to run a blocked postinstall;
+   the direct-run fallback below works on every supported bun.
 
-   Snapshot the two files the postinstall scaffolds **before** trusting, so you
+   Snapshot the two files the postinstall scaffolds **before** this check, so you
    can prove afterwards whether it created them and whether it left existing ones
    untouched:
 
@@ -158,20 +157,37 @@ you to reinstall by hand.
    scaffolds into whichever one holds it. Snapshot that file instead, and expect
    no new `~/.config/claude-slack-channel-bots/config.json` there.
 
-   Then trust:
+   On bun ≥ 1.1, check for blocked scripts:
 
    ```sh
-   bun pm -g untrusted        # confirm claude-slack-channel-bots is listed
+   bun pm -g untrusted
+   ```
+
+   Only if `untrusted` lists `claude-slack-channel-bots`, run:
+
+   ```sh
    bun pm -g trust claude-slack-channel-bots
    ```
+
+   An exit 1 with `0 scripts ran. The following packages are already trusted, don't have scripts to run, or don't exist:` is harmless: nothing was left to run. Its list also includes ` - trust` and ` - claude-slack-channel-bots`. On bun 1.0.x, both subcommands report `unknown command`; skip them and use the fallback below.
 
    The `-g` flag targets the global install; run from an arbitrary directory the
    non-`-g` form errors with `No package.json was found`. `bun pm -g trust` adds
    the package to `trustedDependencies` in the global manifest and runs the
    blocked postinstall, which scaffolds `~/.config/claude-slack-channel-bots/config.json`
    and `~/.claude/slack-mcp.json` and links the `debug-slack-channel-bots`
-   skill into `~/.claude/skills/`. Without this step, a later `start` fails
+   skill into `~/.claude/skills/`. Without the files, a later `start` fails
    with the cryptic `missing prerequisite: config.json`.
+
+   If `config.json` or `slack-mcp.json` is still absent, on any bun version run:
+
+   ```sh
+   (cd "${BUN_INSTALL:-$HOME/.bun}/install/global/node_modules/claude-slack-channel-bots" && bun run postinstall)
+   ```
+
+   The files on disk are the only pass criterion, never trust's exit code. A trust refusal or non-zero trust exit is **never a `## Rollback` trigger**.
+
+   Re-check the files after the direct run; if either is still missing, stop and investigate the direct postinstall's error. Do not switch to the `file:` rollback for this condition.
 
    Re-run the same two commands into a second file and diff:
 
@@ -188,18 +204,13 @@ you to reinstall by hand.
    | Before → after | Meaning |
    |---|---|
    | File absent → present | The postinstall ran and scaffolded it. Expected on a fresh prefix. |
-   | Hash and mtime unchanged | The postinstall ran and correctly left existing config alone — this is the idempotency proof. |
+   | Hash and mtime unchanged | Existing config is intact; both files present passes, even if no script needed to run. |
    | Hash or mtime changed | The postinstall **overwrote** live config. Stop and investigate before `start`. |
-   | Still absent afterwards | The postinstall did not run (trust did not take). Re-run the trust command; a later `start` will fail with `missing prerequisite: config.json`. |
+   | Still absent afterwards | Run the direct `bun run postinstall` fallback above and re-check. If still missing, investigate that direct run; do not use the `file:` rollback. |
 
-   Do not try to judge any of this from the command's output. `bun pm -g trust`
-   **swallows the postinstall's stdout** — it prints only a `✓ [postinstall]`
-   summary line, so the script's own `skipped:` / `created:` lines are never
-   visible. The files on disk are the only observable evidence.
+   `bun pm -g trust` swallows the postinstall's stdout. Its summary or exit status does not prove the files exist; check the files on disk.
 
-   `/publish promote` performs this same trust-and-verify automatically at
-  , warning (non-fatally) if either of the two files is still missing
-   after the install.
+   `/publish promote` attempts trust automatically when the global manifest lacks the entry, then checks both files, warning (non-fatally) if either is still missing after the install. Its warning gives the direct-run fallback for the operator.
 
 ---
 
@@ -308,16 +319,24 @@ not touch the running daemon).
    bun install -g file:/path/to/claude-slack-channel-bots
    ```
 
-2. **Restore trust** so the `file:` postinstall runs (the global manifest must
-   list the package in `trustedDependencies`):
+2. **Ensure the two postinstall files exist.** On bun ≥ 1.1, optionally check
+   for blocked scripts and run trust only if `untrusted` lists the package:
 
    ```sh
-   bun pm -g untrusted        # if claude-slack-channel-bots is listed:
+   bun pm -g untrusted        # bun ≥ 1.1; only if claude-slack-channel-bots is listed:
    bun pm -g trust claude-slack-channel-bots
    ```
 
    (The `-g` flag targets the global install; the non-`-g` form errors with
    `No package.json was found` when run from an arbitrary directory.)
+
+   The `0 scripts ran … already trusted` exit 1 (including the ` - trust` line) is harmless and never a `## Rollback` trigger. On bun 1.0.x, both subcommands report `unknown command`; skip them.
+
+   The files on disk are the only pass criterion. If `config.json` or `~/.claude/slack-mcp.json` is missing, run the fallback and re-check:
+
+   ```sh
+   (cd "${BUN_INSTALL:-$HOME/.bun}/install/global/node_modules/claude-slack-channel-bots" && bun run postinstall)
+   ```
 
    The `file:` postinstall runs in the checkout itself, so it scaffolds only
    missing config files and leaves `~/.claude/skills/` alone: the
@@ -331,7 +350,10 @@ not touch the running daemon).
    You can confirm the global manifest is back to the `file:` shape by checking
    that `~/.bun/install/global/package.json` pins
    `"claude-slack-channel-bots": "file:/path/to/claude-slack-channel-bots"`
-   and still carries `"trustedDependencies": ["claude-slack-channel-bots"]`.
+   as the dependency. Any `trustedDependencies` entry is informational, not a prerequisite.
+
+   Proceed when both postinstall files exist, including after the direct run,
+   regardless of trust availability or manifest membership.
 
 3. **Re-verify the binary resolves** back to the `file:` build:
 

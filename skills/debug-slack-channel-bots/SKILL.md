@@ -8804,13 +8804,21 @@ Install Bun before installing CSCB: its install and start scripts require
 Bun, including when the package is installed through npm. An npm install
 without Bun fails during postinstall.
 
-If a global Bun install created no skeleton configuration, run
-`bun pm -g untrusted` to check the package, then
-`bun pm -g trust claude-slack-channel-bots` in the operator's terminal.
-Bun blocks untrusted lifecycle scripts; trusting the package runs
-postinstall. Keep `-g`: without it, a command outside a project can report
-`No package.json was found`. See [config.json not found](#symptom-configjson-not-found)
-for the state directory and skeleton recovery.
+If a global Bun install created no skeleton configuration, have the operator follow this recovery in their terminal.
+
+On bun ≥ 1.1, run `bun pm -g untrusted` and run `bun pm -g trust claude-slack-channel-bots` only if it lists the package. Trust is optional; the files on disk are the only pass criterion.
+
+The `0 scripts ran … already trusted` exit 1 is harmless and never a rollback trigger. On bun 1.0.x, both subcommands report `unknown command`; skip them.
+
+If `config.json` or `~/.claude/slack-mcp.json` is missing, run:
+
+```sh
+(cd "${BUN_INSTALL:-$HOME/.bun}/install/global/node_modules/claude-slack-channel-bots" && bun run postinstall)
+```
+
+Re-check both files before proceeding. Both files present passes even if trust is unavailable or the global manifest has no trust entry.
+
+Keep `-g` for global trust commands. See [config.json not found](#symptom-configjson-not-found) for the state directory.
 
 Workers require Claude Code 2.1.280 or later. Versions older than 2.1.139
 ignore exec-form hooks and leave launches `pending`. The worker's `claude`
