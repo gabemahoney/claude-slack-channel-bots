@@ -1,6 +1,6 @@
 # agent-director
 
-CSCB requires agent-director CLI 0.19.0 or later for server start and Bot Launches; its exact client pin remains `agent-director@0.18.8`. This CSCB release and agent-director 0.19.0 install together: [Upgrading to per-Bot Agent Delivery](migration.md#upgrading-to-per-bot-agent-delivery). Covered busy-send instances have additional compatibility limits below. Workers require Claude Code 2.1.280 or later.
+CSCB requires agent-director CLI 0.19.0 or later for server start and Bot Launches; its exact client pin is `agent-director@0.19.1`. This CSCB release and agent-director 0.19.0 install together: [Upgrading to per-Bot Agent Delivery](migration.md#upgrading-to-per-bot-agent-delivery). Covered busy-send instances have additional compatibility limits below. Workers require Claude Code 2.1.280 or later.
 
 CSCB runs every bot through [agent-director](https://github.com/gabemahoney/agent-director), installed system-wide. This page covers checking that install, the `install-cscb` skill that walks you through a failed check, and the agent-director settings CSCB reads.
 
@@ -76,7 +76,7 @@ folder:
 
 The skill first names the current joint installation and
 [downgrade procedure](migration.md#downgrading-to-an-earlier-release), and the
-bundled client pin, `agent-director@0.18.8`. It runs no install or upgrade
+bundled client pin, `agent-director@0.19.1`. It runs no install or upgrade
 of the client or binary.
 
 The skill calls `bun run install-check` on each iteration and relays any

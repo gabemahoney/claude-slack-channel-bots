@@ -1626,10 +1626,10 @@ const preAgentDeliveryRelease: Entry = {
       return matches[0]![1]!
     }
     return JSON.stringify({ version: literal('PRE_AGENT_DELIVERY_AD_VERSION', /^\d+\.\d+\.\d+$/),
-      commit: literal('CI_AD_RUNTIME_COMMIT', /^[0-9a-f]{40}$/),
-      binary_sha256: literal('CI_AD_BINARY_SHA256', /^[0-9a-f]{64}$/),
-      admin_sha256: literal('CI_AD_ADMIN_SHA256', /^[0-9a-f]{64}$/),
-      installer_sha256: literal('CI_AD_INSTALLER_SHA256', /^[0-9a-f]{64}$/) })
+      commit: literal('PRE_AGENT_DELIVERY_AD_COMMIT', /^[0-9a-f]{40}$/),
+      binary_sha256: literal('PRE_AGENT_DELIVERY_AD_BINARY_SHA256', /^[0-9a-f]{64}$/),
+      admin_sha256: literal('PRE_AGENT_DELIVERY_AD_ADMIN_SHA256', /^[0-9a-f]{64}$/),
+      installer_sha256: literal('PRE_AGENT_DELIVERY_AD_INSTALLER_SHA256', /^[0-9a-f]{64}$/) })
   },
 }
 

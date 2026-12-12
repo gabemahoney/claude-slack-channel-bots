@@ -2851,12 +2851,12 @@ test.each(['valid', 'missing', 'expression', 'malformed', 'duplicate'])('histori
     ts.isInterfaceDeclaration(n) || ts.isTypeAliasDeclaration(n) || ts.isClassDeclaration(n)).map(n => n.getText(ast)).join('\n')
     .replace('process.exit(code)', 'throw new Error(reason)')
   const original = readFileSync(join(REPO_ROOT, 'tests/test-helpers/agent-director-versions.ts'), 'utf8')
-  const line = original.match(/^export const CI_AD_RUNTIME_COMMIT = .+$/m)![0]
+  const line = original.match(/^export const PRE_AGENT_DELIVERY_AD_COMMIT = .+$/m)![0]
   const literal = line.match(/'([^']+)'/)![1]!
   let versions = original
   if (mode === 'missing') versions = versions.replace(line, '')
-  if (mode === 'expression') versions = versions.replace(line, `export const CI_AD_RUNTIME_COMMIT = String('${literal}')`)
-  if (mode === 'malformed') versions = versions.replace(line, "export const CI_AD_RUNTIME_COMMIT = 'invalid'")
+  if (mode === 'expression') versions = versions.replace(line, `export const PRE_AGENT_DELIVERY_AD_COMMIT = String('${literal}')`)
+  if (mode === 'malformed') versions = versions.replace(line, "export const PRE_AGENT_DELIVERY_AD_COMMIT = 'invalid'")
   if (mode === 'duplicate') versions += '\n' + line + '\n'
   writeFileSync(join(helperDir, 'agent-director-versions.ts'), versions)
   const file = join(fixtureDir, 'printer.ts')
@@ -2867,8 +2867,8 @@ test.each(['valid', 'missing', 'expression', 'malformed', 'duplicate'])('histori
     if (mode === 'valid') {
       const actual = JSON.parse(await printer.entryValue('preAgentDeliveryRelease', []))
       const value = (name: string) => original.match(new RegExp(`^export const ${name} = '([^']+)'$`, 'm'))![1]
-      expect(actual).toEqual({ version: value('PRE_AGENT_DELIVERY_AD_VERSION'), commit: value('CI_AD_RUNTIME_COMMIT'),
-        binary_sha256: value('CI_AD_BINARY_SHA256'), admin_sha256: value('CI_AD_ADMIN_SHA256'), installer_sha256: value('CI_AD_INSTALLER_SHA256') })
-    } else await expect(printer.entryValue('preAgentDeliveryRelease', [])).rejects.toThrow('historical release metadata CI_AD_RUNTIME_COMMIT')
+      expect(actual).toEqual({ version: value('PRE_AGENT_DELIVERY_AD_VERSION'), commit: value('PRE_AGENT_DELIVERY_AD_COMMIT'),
+        binary_sha256: value('PRE_AGENT_DELIVERY_AD_BINARY_SHA256'), admin_sha256: value('PRE_AGENT_DELIVERY_AD_ADMIN_SHA256'), installer_sha256: value('PRE_AGENT_DELIVERY_AD_INSTALLER_SHA256') })
+    } else await expect(printer.entryValue('preAgentDeliveryRelease', [])).rejects.toThrow('historical release metadata PRE_AGENT_DELIVERY_AD_COMMIT')
   } finally { rmSync(root, { recursive: true, force: true }) }
 })

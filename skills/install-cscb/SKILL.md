@@ -46,7 +46,7 @@ agent-director Phase 1" and "The publishing host". Those are historical or
 preparation pointers leading to the current procedure; their 0.12.0
 installer does not install the current pair.
 
-The agent-director client CSCB pins is `agent-director@0.18.8`. It comes
+The agent-director client CSCB pins is `agent-director@0.19.1`. It comes
 installed with CSCB as its npm dependency. This skill runs no client
 install and names no package-manager command for it: the client changes
 only with CSCB itself.
@@ -217,7 +217,7 @@ user through fixing the agent-director npm package.
 Tell the user:
 
 > The agent-director npm package installed with CSCB, the client CSCB
-> pins at `agent-director@0.18.8`, could not be read.
+> pins at `agent-director@0.19.1`, could not be read.
 > Check the agent-director npm package installed with CSCB; see the docs/migration.md
 > section "Upgrading to per-Bot Agent Delivery".
 
@@ -275,7 +275,7 @@ lists its persona instances, named `cscb_<key>` after each persona's key.
   only through [Upgrading to per-Bot Agent Delivery](../../docs/migration.md#upgrading-to-per-bot-agent-delivery),
   and goes back through [Downgrading to an earlier release](../../docs/migration.md#downgrading-to-an-earlier-release).
 - This skill runs no install of the agent-director client. The client,
-  `agent-director@0.18.8`, comes installed with CSCB.
+  `agent-director@0.19.1`, comes installed with CSCB.
 - This skill does not touch the persona configuration
   (`~/.config/claude-slack-channel-bots/config.json`), the persona credentials
   files or the reload files beside the configuration. It only acts on

@@ -599,12 +599,12 @@ The test process imports no client value, changes no PATH, never sets its own `C
 
 ### Pinned-release and uncertain-input regressions
 
-The current base is `cscb-ci-base:v11`: runtime and exact client `0.18.8`,
-release commit `f2c9ce525e3c37e41e4884818354ffe8e793c8fb`. These committed pins
+The current base is `cscb-ci-base:v12`: runtime and exact client `0.19.1`,
+release commit `67c534c165e51c4a4255f7499be25e53ca16bf5c`. These committed pins
 are independent of the client minimum, retained `0.12.0` Phase 1 floor and
 additional `0.19.0` Agent Delivery serving floor. The legacy `0.17.0` fixture verifies its own installer.
 `ci-live-docker.test.ts` discovers every base consumer, the candidate included,
-and preserves stale v9/v10 negative controls. The [pinned-release gate](../docker/README.md#pinned-agent-director-release-check)
+and preserves stale v9/v10/v11 negative controls. The [pinned-release gate](../docker/README.md#pinned-agent-director-release-check)
 FAILs unresolved lookup failures and provenance/pin/base mismatches after
 the permitted anonymous-to-signed-in transition, with no validation bypass;
 pinned-release unit tests inject transport, clock and credential effects. `ci-run-lifecycle.test.ts` composes present,
@@ -636,12 +636,11 @@ The integration scripts and real-agent fixtures run inside the Docker CI harness
 
 Shell-script jq programs must run on jq 1.6. Never name a jq variable after a jq keyword (see `JQ_KEYWORDS` in `tests/fmk-source-audit.test.ts`); build evidence objects from CLI bindings with explicit `key: $variable` pairs, never `{name}` shorthand, which reads input fields. Cover extracted jq predicates with host-safe unit cases showing both true and false outcomes; `shell jq keyword audit and Test 18 executable programs` in that suite audits keyword variables and executes Test 18's jq programs.
 
-The `cscb-ci-base:v11` runtime is AD 0.18.8, independently pinned from CSCB's
-0.18.8 npm client, the installed client's minimum, the retained 0.12.0 Phase 1
-floor and additional 0.19.0 Agent Delivery serving floor. This branch's logical
-qualification runtime/client is the frozen AD RC through the candidate overlay;
-the committed base cannot serve this branch. Qualification of the revised scripts
-still requires the targeted RC run; these descriptions supply no runtime verdict.
+The `cscb-ci-base:v12` runtime is AD 0.19.1, independently pinned from CSCB's
+0.19.1 npm client, the installed client's minimum, the retained 0.12.0 Phase 1
+floor and additional 0.19.0 Agent Delivery serving floor. The published 0.19.1
+release replaced Epic 3's frozen-RC candidate overlay as the committed base at
+the Published-client gate; these descriptions supply no runtime verdict.
 
 Test 42 exercises the selected current runtime's serving startup, delivery-client
 normalization, receipt extension and permission-poller HTTP posts. Test 43 uses
@@ -740,15 +739,12 @@ successful own-value resume. Early EXIT scans cover success/failure output and
 every Slack API record's explicit `args_token_like=false` before releasing
 deferred diagnostics; intentional credential/package inputs are excluded.
 
-The committed runtime/client pins remain 0.18.8 and the base remains
-`cscb-ci-base:v11`. Epic 3 requires the frozen RC binary and matching client
-that satisfy the 0.19.0 Agent Delivery floor, installed only in disposable
-candidate images. Before freeze, Compile, Unit Tests, Lint (currently none)
-and commit checks use the separate uncommitted b.7ff client overlay; after
-freeze they use the exact RC client. The Main Agent records source, commit,
-installation and removal on Epic 3 Progress. From the Launch implementation
-commit until the Published-client gate, this branch cannot Compile against
-its committed lockfile alone. Never reinstall over or commit that overlay.
+The committed runtime/client pins are the published 0.19.1 and the base is
+`cscb-ci-base:v12`, moved at the Published-client gate. Before that gate,
+Epic 3 kept the pins at 0.18.8 on `cscb-ci-base:v11` and qualified on the
+frozen RC binary and matching client in disposable candidate images, with
+Compile, Unit Tests and commit checks on an uncommitted client overlay recorded
+on Epic 3 Progress. The branch now Compiles against its committed lockfile.
 
 `test-72-fmk-agent-delivery.sh` (test-1 prerequisite) runs one Typed and one
 Busy Send Bot on one server through fresh start, actual resume, CSCB reconnect,
