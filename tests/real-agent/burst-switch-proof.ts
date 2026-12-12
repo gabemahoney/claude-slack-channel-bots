@@ -1,7 +1,7 @@
 /** Import-safe switch evidence, sharing the native receipt reader. */
 import { callArgument } from '../integration/fixtures/real-case-assertions.ts'
 import { receiptTakes, shimCommand, type TranscriptEntry } from '../integration/fixtures/transcript-receipts.ts'
-import { CUSTODY_TOOL, ownNativeEntries, type CustodyCall, type ToolBarrier } from './covered-custody-proof.ts'
+import { CUSTODY_TOOL, ownNativeEntries, nativeToolBlocks, type CustodyCall, type ToolBarrier } from './covered-custody-proof.ts'
 import { assertHeldBurst, burstCheck as check, type HeldBurst, type BurstLookup } from './burst-proof.ts'
 
 export interface SwitchSnapshot {
@@ -34,11 +34,10 @@ export function assertTypedQueue(before: any, journal: any[], seq: number, barri
     && !rows.some(r => ['sent', 'submitted', 'delivered', 'abandoned', 'submission-blocked', 'refused'].includes(r.kind)),
   'Typed return message was not waiting at the switching Launch')
   const own = ownNativeEntries(barrier.after.row, barrier.entries)
-  const content = (e: TranscriptEntry): any[] => Array.isArray(e.value.message?.content) ? e.value.message.content : []
-  const calls = own.flatMap(e => content(e).filter(b => b.type === 'tool_use'
-    && b.name === CUSTODY_TOOL && b.input?.gate === 'head' && b.input?.nonce === barrier.nonce))
-  check(calls.length <= 1 && !own.some(e => content(e).some(b => b.type === 'tool_result'
-    && calls.some(c => c.id === b.tool_use_id))), 'Typed gate already returned')
+  const calls = own.flatMap(e => nativeToolBlocks(e, 'tool_use').filter(b =>
+    b.name === CUSTODY_TOOL && b.input?.gate === 'head' && b.input?.nonce === barrier.nonce))
+  check(calls.length <= 1 && !own.some(e => nativeToolBlocks(e, 'tool_result').some(b =>
+    calls.some(c => c.id === b.tool_use_id))), 'Typed gate already returned')
 }
 export function assertTypedSwitch(held: HeldBurst, snapshot: SwitchSnapshot, audit: () => { duplicates: number }) {
   const parts = assertHeldBurst(held)

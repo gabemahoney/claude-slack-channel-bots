@@ -691,6 +691,26 @@ test.each(['next_step', 'after_turn'] as const)('three Held parts arrive in one 
   expect(audits).toBe(1)
 })
 test.each([
+  ['start-echo', 'after_turn', 'tool-start'],
+  ['head-result-echo', 'next_step', 'tool-head'],
+  ['real-duplicate', 'after_turn', 'tool-start'],
+] as const)('burst conversation-record tool blocks: %s', (mode, timing, id) => {
+  const f = fixture(timing)
+  expect(assertBurstFinal(f.held, f.final, timing, cleanAudit)).toMatchObject({ parts: 3, timing })
+  const original = f.final.entries.find(e => e.value.message?.content?.some?.((b: any) =>
+    mode === 'head-result-echo' ? b.type === 'tool_result' && b.tool_use_id === id : b.type === 'tool_use' && b.id === id))!
+  const shape = JSON.parse(readFileSync(join(import.meta.dir, 'fixtures/native-attachment-membership/claude-304-api-request-blob.json'), 'utf8')).record
+  const value = mode === 'real-duplicate' ? structuredClone(original.value)
+    : { ...shape, sessionId: original.value.sessionId, message: { ...shape.message,
+      role: original.value.message.role, content: structuredClone(original.value.message.content) } }
+  if (mode === 'head-result-echo') expect(value.message.role).toBe('user')
+  f.final.entries.push({ ...original, offset: original.offset + 1, at: original.at + 1, value })
+  f.final.entries.sort((a, b) => a.offset - b.offset)
+  if (mode === 'real-duplicate') {
+    expect(() => assertBurstFinal(f.held, f.final, timing, cleanAudit)).toThrow('missing initial foreground tool step')
+  } else expect(assertBurstFinal(f.held, f.final, timing, cleanAudit)).toMatchObject({ parts: 3, timing })
+})
+test.each([
   ['one missing Held', (f: ReturnType<typeof fixture>) => { f.held.lookups.pop() }],
   ['one not found', (f: ReturnType<typeof fixture>) => { f.held.lookups[1]!.value.lookup = 'unknown' }],
   ['one already final', (f: ReturnType<typeof fixture>) => { f.held.lookups[2]!.value.result.final = true }],
