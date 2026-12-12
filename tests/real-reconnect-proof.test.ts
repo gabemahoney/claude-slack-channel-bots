@@ -7,10 +7,47 @@ import { assertCoveredLifecycle, assertCompletedResumeSeed, assertDeliveryLaunch
 import { runFixture } from './test-helpers/test33-receipt-boundary.ts'
 import { AGENT_DELIVERY_TEMPLATE_NAMES as names } from '../src/agent-director-client.ts'
 import { DEFAULT_STORE_PATH } from '../src/agent-director-startup.ts'
-import { shimCommand } from './integration/fixtures/transcript-receipts.ts'
+import { claudeWakePrefix, claudeWakeSuffix, shimCommand, type TranscriptEntry } from './integration/fixtures/transcript-receipts.ts'
+import { CLAUDE_COVERED_FORM_A_FIXTURE_VERSION } from './fixtures/claude-covered-versions.ts'
 import { cannedGetResult } from './test-helpers/agent-director-stub.ts'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
 import { makeFifo, mkfifoAvailable } from './test-helpers/fifo.ts'
+
+test.each(['covered', 'not_covered'])('resume seed accepts its exact %s take-in followed by completion', coverage => {
+  const h = resumeSeedFixture(coverage)
+  expect(() => h.prove()).not.toThrow()
+})
+function resumeSeedFixture(coverage = 'covered') {
+  const seed = 'Return {"status":"ready"} and finish this setup turn.'
+  const initial = cannedGetResult({ instance_id: 'cscb_seed', agent: 'claude', session_id: 'seed-session',
+    busy_send: coverage as 'covered' | 'not_covered', state: 'waiting', jsonl_path: null as unknown as string })
+  const current = cannedGetResult({ ...initial, jsonl_path: '/scratch/seed-session.jsonl' })
+  const input = (text: string, offset = 1): TranscriptEntry => ({ path: current.jsonl_path, offset, at: offset, kind: 'user', value: {
+    type: 'user', sessionId: initial.session_id, version: CLAUDE_COVERED_FORM_A_FIXTURE_VERSION,
+    origin: { kind: 'task-notification', producer: 'session-task' },
+    message: { role: 'user', content: claudeWakePrefix + '[agent-director: message 1 of 1]\n' + text + claudeWakeSuffix },
+  } })
+  const typed: TranscriptEntry = { path: current.jsonl_path, offset: 1, at: 1, kind: 'user', value: {
+    type: 'user', sessionId: initial.session_id, message: { role: 'user', content: seed },
+  } }
+  const answer: TranscriptEntry = { path: current.jsonl_path, offset: 3, at: 3, kind: 'assistant', value: {
+    type: 'assistant', sessionId: initial.session_id, message: { stop_reason: 'end_turn', content: [{ type: 'text', text: 'ready' }] },
+  } }
+  const h = { entries: [coverage === 'covered' ? input(seed) : typed, answer], input, typed, answer,
+    prove: () => assertCompletedResumeSeed(initial, current, h.entries, initial.instance_id, seed) }
+  return h
+}
+test.each(['wrong seed', 'two take-ins', 'seed plus different take-in', 'completion before input', 'missing completion', 'Typed for covered'])(
+  'covered resume seed rejects %s', fault => {
+    const h = resumeSeedFixture()
+    if (fault === 'wrong seed') h.entries[0] = h.input('a different setup prompt')
+    if (fault === 'two take-ins') h.entries.splice(1, 0, h.input('Return {"status":"ready"} and finish this setup turn.', 2))
+    if (fault === 'seed plus different take-in') h.entries.splice(1, 0, h.input('a different setup prompt', 2))
+    if (fault === 'completion before input') h.answer.offset = 0
+    if (fault === 'missing completion') h.entries.pop()
+    if (fault === 'Typed for covered') h.entries[0] = h.typed
+    expect(() => h.prove()).toThrow(fault.includes('completion') ? 'native setup turn incomplete' : 'native setup input missing or duplicated')
+  })
 
 // test-37's reconnect proofs. Case 4 (gate held) accepts the native client's
 // own MCP re-init as well as a typed reconnect: b.88t decision 7, a proof
@@ -670,7 +707,9 @@ describe('Agent Delivery lifecycle and scenario controls', () => {
     const current = { ...initial, jsonl_path: join(root, 'native.jsonl') }
     mkdirSync(join(root,'state'));writeFileSync(join(root,'state/server.log'),'')
     const seed = 'Return {"status":"ready"} and finish this setup turn.'
-    const user = { path: current.jsonl_path, offset: 1, at: 1, kind: 'user', value: { type: 'user', sessionId: initial.session_id, message: { content: seed } } }
+    const user = { path: current.jsonl_path, offset: 1, at: 1, kind: 'user', value: { type: 'user', sessionId: initial.session_id,
+      ...(delivery === 'busy_send' ? { origin: { kind: 'task-notification', producer: 'session-task' }, version: CLAUDE_COVERED_FORM_A_FIXTURE_VERSION } : {}),
+      message: { role: 'user', content: delivery === 'busy_send' ? claudeWakePrefix + '[agent-director: message 1 of 1]\n' + seed + claudeWakeSuffix : seed } } }
     const answer = { path: current.jsonl_path, offset: 2, at: 2, kind: 'assistant', value: { type: 'assistant', sessionId: initial.session_id,
       message: { stop_reason: 'end_turn', content: [{ type: 'text', text: 'ready' }] } } }
     const entries = mode === 'missing-seed' ? [answer] : mode === 'missing-completion' ? [user] : [user, answer]

@@ -26,6 +26,10 @@ burst_matrix() {
             mkdir -p "${REAL_AGENT_EVIDENCE_DIR}/${leg}"
             REAL_AGENT_EVIDENCE_DIR="${REAL_AGENT_EVIDENCE_DIR}/${leg}" bash "$0" "${leg}" > "${logs}/${leg}" 2>&1 || rc=$?
         else bash "$0" "${leg}" > "${logs}/${leg}" 2>&1 || rc=$?; fi
+        if [[ -n "${REAL_AGENT_EVIDENCE_DIR:-}" ]]; then
+            cp "${logs}/${leg}" "${REAL_AGENT_EVIDENCE_DIR}/${leg}/leg.log"
+        fi
+        grep '^FAIL:' "${logs}/${leg}" || true
         if [[ "${rc}" -ne 0 ]]; then result=1; fi
     done
     bun "${BURST_SUPPORT_DIR}/burst-reports.ts" "${mode}" "${paths[@]}" || result=1

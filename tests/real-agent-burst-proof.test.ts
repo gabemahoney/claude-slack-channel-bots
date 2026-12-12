@@ -1,17 +1,219 @@
 /** Pure native-record oracles; no agent, client, Docker or model runs here. */
 import { expect, test } from 'bun:test'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { join, resolve, sep } from 'node:path'
+import { strict as assert } from 'node:assert'
 import { tmpdir } from 'node:os'
 import { spawnSync } from 'node:child_process'
+import ts from 'typescript'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
 import { runInFakeHome } from './test-helpers/fake-home-subprocess.ts'
 import { CLAUDE_COVERED_FORM_A_FIXTURE_VERSION } from './fixtures/claude-covered-versions.ts'
-import { assertHeldBurst, assertBurstFinal, type HeldBurst } from './real-agent/burst-proof.ts'
+import { assertHeldBurst, assertBurstFinal, burstParts, type HeldBurst } from './real-agent/burst-proof.ts'
 import { assertTypedQueue, assertTypedSwitch, assertCoveredReturn, assertLegacySwitch, assertNoCompletedResend, type SwitchSnapshot } from './real-agent/burst-switch-proof.ts'
-import { CUSTODY_TOOL } from './real-agent/covered-custody-proof.ts'
-import { claudeWakePrefix, claudeWakeSuffix, type TranscriptEntry } from './integration/fixtures/transcript-receipts.ts'
+import { CUSTODY_TOOL, seedBindingProof } from './real-agent/covered-custody-proof.ts'
+import { auditReceipts, claudeWakePrefix, claudeWakeSuffix, type TranscriptEntry } from './integration/fixtures/transcript-receipts.ts'
+import * as receiptAdapters from '../src/delivery-receipt.ts'
+import { gatePaths, releaseGate } from './real-agent/custody-gate.ts'
 import { combineBurstReports } from './real-agent/burst-reports.ts'
+import { nativeInputAdmission } from './real-agent/native-input-proof.ts'
+import { cannedGetResult, makeStubClient } from './test-helpers/agent-director-stub.ts'
+
+const driverSource = readFileSync(join(import.meta.dir, 'real-agent/burst-driver.ts'), 'utf8')
+// Execute the driver's real row closure with an inert get. Importing the
+// image-only entry would run its containment guard and load a live client.
+function driverRow() {
+  const rowStart = driverSource.indexOf('    const row = async () => {')
+  const rowEnd = driverSource.indexOf('    const entries =', rowStart)
+  expect(rowStart).toBeGreaterThan(0); expect(rowEnd).toBeGreaterThan(rowStart)
+  return new Function('client', 'instance', 'work', 'phase', 'process', 'realpathSync', 'resolve', 'join', 'sep', 'assert',
+    new Bun.Transpiler({ loader: 'ts' }).transformSync('function observe() {\n' + driverSource.slice(rowStart, rowEnd)
+      + '\nreturn row()\n}') + '\nreturn observe()')
+}
+function burstRow(home: string, path: unknown) {
+  const candidate = cannedGetResult({ instance_id: 'cscb_burst', agent: 'claude', cwd: home, state: 'waiting',
+    session_id: 'session', busy_send: 'covered', jsonl_path: path as string })
+  if (path === undefined) delete (candidate as Partial<typeof candidate>).jsonl_path
+  return candidate
+}
+const admissionPhases = ['ready', 'seed', 'typed-seed']
+test.each(admissionPhases.flatMap(phase => [null, undefined, ''].map(path => [phase, path] as const)))(
+  'burst %s admits an own waiting row with transcript %j', async (phase, path) => {
+    const home = mkdtempSync(join(tmpdir(), 'burst-row-'))
+    try {
+      const candidate = burstRow(home, path)
+      if (path === undefined) expect(Object.hasOwn(candidate, 'jsonl_path')).toBe(false)
+      const result = await driverRow()(makeStubClient({ getQueue: [{ kind: 'resolve', value: candidate }] }), candidate.instance_id, home, phase,
+        { env: { HOME: home } }, realpathSync, resolve, join, sep, assert)
+      expect(result.row).toBe(candidate)
+      expect(() => nativeInputAdmission(result.row, { instance: candidate.instance_id, cwd: home, covered: true })).not.toThrow()
+    } finally { rmSync(home, { recursive: true, force: true }) }
+  })
+test.each([...admissionPhases, 'before', 'held', 'head', 'final', 'typed', 'typed-head', 'queued-return', 'return', 'legacy-before', 'legacy-final'])(
+  'burst %s keeps present transcript containment/existence checks', async phase => {
+    const home = realpathSync(mkdtempSync(join(tmpdir(), 'burst-row-path-')))
+    try {
+      const projects = join(home, '.claude/projects')
+      mkdirSync(projects, { recursive: true })
+      const inside = join(projects, 'session.jsonl'), outside = join(home, 'outside.jsonl')
+      writeFileSync(inside, ''); writeFileSync(outside, '')
+      const observe = driverRow()
+      const read = (path: unknown) => observe(makeStubClient({ getQueue: [{ kind: 'resolve', value: burstRow(home, path) }] }),
+        'cscb_burst', home, phase, { env: { HOME: home } }, realpathSync, resolve, join, sep, assert)
+      expect((await read(inside)).row.jsonl_path).toBe(inside)
+      for (const path of [outside, join(projects, 'missing.jsonl'), 17]) await expect(read(path)).rejects.toThrow()
+      if (!admissionPhases.includes(phase)) {
+        for (const path of [null, undefined, '']) await expect(read(path)).rejects.toThrow('foreign burst transcript')
+      }
+    } finally { rmSync(home, { recursive: true, force: true }) }
+  })
+function driverFailure(failure: unknown) {
+  const start = driverSource.lastIndexOf('\n} catch')
+  expect(start).toBeGreaterThan(0)
+  const diagnostic = new Function('failure', 'console', 'process',
+    'try { throw failure }' + driverSource.slice(start + 2))
+  const lines: unknown[][] = [], status = { exitCode: 0 }
+  diagnostic(failure, { error: (...args: unknown[]) => lines.push(args) }, status)
+  expect(status.exitCode).toBe(1)
+  return lines
+}
+test.each(['fixed', 'native-error', 'native-assertion'])('burst failure output retains only fixed assertion text: %s', mode => {
+  const native = 'private native/transcript/Slack contents'
+  const failure = mode === 'fixed' ? new assert.AssertionError({ message: 'foreign burst transcript', actual: native, expected: 'safe' })
+    : mode === 'native-error' ? new Error(native) : new assert.AssertionError({ message: native })
+  expect(driverFailure(failure)).toEqual([[mode === 'fixed' ? 'FAIL: burst-driver: foreign burst transcript'
+    : 'FAIL: burst-driver: burst evidence pending or invalid (see private burst snapshots)']])
+})
+test.each([
+  ['covered-custody-proof', 'seed lacks exact issued launch/session binding'],
+  ['burst-proof', 'burst needs at least three distinct items'],
+  ['burst-switch-proof', 'switch did not preserve the Conversation'],
+  ['custody-gate', 'native gate release lacks its pending call'],
+  ['transcript-receipts', 'Accepted item count differs'],
+] as const)('burst catch preserves actual %s failure', (module, reason) => {
+  const home = mkdtempSync(join(tmpdir(), 'burst-helper-failure-'))
+  try {
+    const before = burstRow(home, join(home, 'session.jsonl'))
+    let failure: unknown
+    try {
+      if (module === 'covered-custody-proof') seedBindingProof({}, { caller_uuid: 'caller', delivery_request_id: 'request' }, before)
+      if (module === 'burst-proof') burstParts([], [])
+      if (module === 'burst-switch-proof') assertNoCompletedResend({ row: before } as SwitchSnapshot,
+        { row: cannedGetResult({ ...before, session_id: 'foreign' }) } as SwitchSnapshot, [])
+      if (module === 'custody-gate') {
+        writeFileSync(gatePaths(home, 'seed').entered, JSON.stringify({ gate: 'seed', nonce: 'foreign', at: 1 }))
+        releaseGate(home, 'seed', 'expected', 2)
+      }
+      if (module === 'transcript-receipts') {
+        mkdirSync(join(home, 'queue')); writeFileSync(join(home, 'queue/burst.jsonl'), '')
+        auditReceipts({ stateDir: home, key: 'burst', shimLog: join(home, 'shim.log'), transcripts: [] }, [], receiptAdapters)
+      }
+    } catch (error) { failure = error }
+    expect(failure).toBeInstanceOf(Error)
+    expect((failure as Error).message).toBe(reason)
+    expect(driverFailure(failure)).toEqual([['FAIL: burst-driver: ' + reason]])
+  } finally { rmSync(home, { recursive: true, force: true }) }
+})
+// Assertion-bearing functions in the driver/helper graph. The packed config,
+// receipt adapters, client and filesystem remain external-error boundaries.
+function burstLiteralMessages() {
+  const sources: Record<string, string[] | null> = {
+    'real-agent/burst-driver.ts': null,
+    'real-agent/covered-custody-proof.ts': ['ownNativeEntries', 'pendingToolProof', 'seedBindingProof'],
+    'real-agent/burst-proof.ts': null,
+    'real-agent/burst-switch-proof.ts': null,
+    'real-agent/custody-gate.ts': ['gatePaths', 'read', 'create', 'releaseGate'],
+    'real-agent/native-input-proof.ts': ['check', 'identity', 'nativeInputContinuity', 'nativeInputAdmission'],
+    'integration/fixtures/real-case-assertions.ts': ['callArgument', 'trueCallFlag'],
+    'integration/fixtures/transcript-receipts.ts': ['packedReceiptAdapters', 'jsonLines', 'workloadItems', 'queuePath',
+      'captureReceiptJournal', 'receiptJournal', 'readTranscripts', 'transcriptTokens', 'shimWords', 'completeShimLog',
+      'readShimLog', 'argument', 'shimCommand', 'shimSends', 'personaTranscripts', 'diagnosticTime', 'receiptParts',
+      'coveredPart', 'coveredBatchTexts', 'coveredTexts', 'receiptTakes', 'textMatches', 'durableCoveredReceipt',
+      'coveredReceiptBindingFailure', 'coveredAuditError', 'refusedTextSends', 'auditReceipts'],
+  }
+  const literals = new Set<string>()
+  for (const [path, names] of Object.entries(sources)) {
+    const file = ts.createSourceFile(path, readFileSync(join(import.meta.dir, path), 'utf8'), ts.ScriptTarget.Latest, true)
+    const roots = names === null ? [file] : file.statements.flatMap(statement => {
+      if (ts.isFunctionDeclaration(statement) && statement.name && names.includes(statement.name.text)) return [statement as ts.Node]
+      return ts.isVariableStatement(statement) ? statement.declarationList.declarations
+        .filter(d => ts.isIdentifier(d.name) && names.includes(d.name.text)) : []
+    })
+    if (names) expect(roots).toHaveLength(names.length)
+    const visit = (node: ts.Node) => {
+      let reason: ts.Expression | undefined
+      if (ts.isNewExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'Error') reason = node.arguments?.[0]
+      if (ts.isCallExpression(node) && ts.isIdentifier(node.expression)) {
+        if (['assert', 'check', 'burstCheck', 'one'].includes(node.expression.text)) reason = node.arguments[1]
+        if (node.expression.text === 'fail') reason = node.arguments[0]
+      }
+      if (reason && ts.isStringLiteral(reason)) literals.add(reason.text)
+      ts.forEachChild(node, visit)
+    }
+    roots.forEach(visit)
+  }
+  return literals
+}
+test('burst allowlist contains exactly the reachable fixed assertion literals', () => {
+  const file = ts.createSourceFile('burst-driver.ts', driverSource, ts.ScriptTarget.Latest, true)
+  let elements: ts.NodeArray<ts.Expression> | undefined
+  const visit = (node: ts.Node) => {
+    if (ts.isVariableDeclaration(node) && node.name.getText(file) === 'fixedMessages') {
+      const initializer = node.initializer
+      expect(initializer && ts.isNewExpression(initializer)).toBe(true)
+      const array = (initializer as ts.NewExpression).arguments?.[0]
+      expect(array && ts.isArrayLiteralExpression(array)).toBe(true)
+      elements = (array as ts.ArrayLiteralExpression).elements
+    }
+    ts.forEachChild(node, visit)
+  }
+  visit(file)
+  expect(elements).toBeDefined()
+  expect(elements!.every(ts.isStringLiteral)).toBe(true)
+  const allowed = elements!.map(element => (element as ts.StringLiteral).text)
+  expect(allowed).toHaveLength(new Set(allowed).size)
+  expect(allowed.sort()).toEqual([...burstLiteralMessages()].sort())
+})
+test.each(['burst', 'switch'].flatMap(mode => [true, false].flatMap(evidence => ['leg-failure', 'success', 'aggregate-failure']
+  .map(outcome => [mode, evidence, outcome] as const))))(
+  'burst matrix %s evidence=%s outcome=%s retains logs, echoes failures and aggregates', (mode, keepEvidence, outcome) => {
+  const root = mkdtempSync(join(tmpdir(), 'burst-matrix-log-'))
+  try {
+    const source = readFileSync(join(import.meta.dir, 'real-agent/burst-scenario.sh'), 'utf8')
+    const matrix = source.match(/^burst_matrix\(\) \{[\s\S]*?^\}/m)![0]
+    const logs = join(root, 'logs'), evidence = join(root, 'evidence'), entry = join(root, 'matrix.sh')
+    mkdirSync(logs)
+    writeFileSync(entry, `set -euo pipefail
+if [[ "$#" -gt 0 ]]; then
+  printf 'private leg detail: %s\\n' "$1"
+  if [[ "$OUTCOME" == leg-failure && ( "$1" == *fresh || "$1" == legacy ) ]]; then printf 'FAIL: planted %s\\n' "$1"; exit 1; fi
+  printf 'recorded: successful leg %s\\n' "$1"
+  exit 0
+fi
+burst_require_image() { :; }
+mktemp() { printf '%s\\n' "$LOGS"; }
+bun() { printf '%s\\n' "$@" > "$HOME/aggregate-argv"; if [[ "$OUTCOME" == aggregate-failure ]]; then return 7; fi; }
+${matrix}
+burst_matrix ${mode}
+`)
+    const result = spawnSync('/bin/bash', [entry], { encoding: 'utf8', timeout: 5000,
+      env: hostSafeChildEnv(root, { tools: ['bash', 'mkdir', 'cp', 'grep', 'rm'], extras: {
+        LOGS: logs, ...(keepEvidence ? { REAL_AGENT_EVIDENCE_DIR: evidence } : {}),
+        OUTCOME: outcome, BURST_SUPPORT_DIR: root, TEST_NAME: 'matrix-control',
+      } }) })
+    expect(result.error).toBeUndefined(); expect(result.status).toBe(outcome === 'success' ? 0 : 1); expect(result.stderr).toBe('')
+    const legs = mode === 'burst' ? ['next_step-fresh', 'next_step-resume', 'after_turn-fresh', 'after_turn-resume'] : ['multi-held', 'legacy']
+    const failures = outcome === 'leg-failure' ? legs.filter(leg => leg.endsWith('fresh') || leg === 'legacy') : []
+    expect(result.stdout).toBe(failures.map(leg => 'FAIL: planted ' + leg + '\n').join('')
+      + (outcome === 'success' ? 'PASS: matrix-control\n' : ''))
+    expect(readFileSync(join(root, 'aggregate-argv'), 'utf8')).toBe(
+      [join(root, 'burst-reports.ts'), mode, ...legs.map(leg => join(logs, leg))].join('\n') + '\n')
+    expect(existsSync(logs)).toBe(false)
+    expect(existsSync(evidence)).toBe(keepEvidence)
+    if (keepEvidence) for (const leg of legs) expect(readFileSync(join(evidence, leg, 'leg.log'), 'utf8')).toBe(
+      'private leg detail: ' + leg + '\n' + (failures.includes(leg) ? 'FAIL: planted ' + leg : 'recorded: successful leg ' + leg) + '\n')
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})
 
 const nonce = '1bc432a0-4e81-4e00-a691-7fd1de155111'
 const row = { instance_id: 'cscb_burst', agent: 'claude', session_id: 'session', jsonl_path: '/scratch/session.jsonl',

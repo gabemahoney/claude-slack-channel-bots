@@ -93,8 +93,10 @@ export function assertCompletedResumeSeed(initial: any, row: any, all: Transcrip
     && row.busy_send === initial.busy_send && typeof row.jsonl_path === 'string' && row.jsonl_path.length > 0,
     'seed has no own same-session transcript/coverage')
   const native = all.filter(e => e.path === row.jsonl_path && e.value?.sessionId === row.session_id && e.value.isSidechain !== true)
-  const seeds = native.filter(e => e.value.type === 'user' && e.value.message?.content === seed)
-  check(seeds.length === 1, 'native setup input missing or duplicated')
+  const covered = initial.busy_send === 'covered'
+  const seeds = covered ? receiptTakes(native).filter(e => e.kind === 'covered-take-in')
+    : native.filter(e => e.value.type === 'user' && e.value.message?.content === seed)
+  check(seeds.length === 1 && (!covered || seeds[0]!.text === seed), 'native setup input missing or duplicated')
   check(native.some(e => e.offset > seeds[0]!.offset && e.value.type === 'assistant' && !e.value.isApiErrorMessage
     && ['end_turn', 'stop_sequence'].includes(e.value.message?.stop_reason)
     && Array.isArray(e.value.message?.content)

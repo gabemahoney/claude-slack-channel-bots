@@ -88,9 +88,13 @@ try {
     const row = async () => {
       const r = await client.get({ instance_id: instance })
       assert(r.instance_id === instance && r.agent === 'claude' && realpathSync(r.cwd) === work, 'foreign burst row')
-      assert(typeof r.session_id === 'string' && r.session_id.length && typeof r.jsonl_path === 'string'
-        && resolve(r.jsonl_path).startsWith(join(realpathSync(process.env.HOME!), '.claude/projects') + sep)
-        && realpathSync(r.jsonl_path) === resolve(r.jsonl_path), 'foreign burst transcript')
+      assert(typeof r.session_id === 'string' && r.session_id.length, 'foreign burst transcript')
+      const admission = ['ready', 'seed', 'typed-seed'].includes(phase!)
+      if (!admission || !(r.jsonl_path == null || r.jsonl_path === '')) {
+        assert(typeof r.jsonl_path === 'string'
+          && resolve(r.jsonl_path).startsWith(join(realpathSync(process.env.HOME!), '.claude/projects') + sep)
+          && realpathSync(r.jsonl_path) === resolve(r.jsonl_path), 'foreign burst transcript')
+      }
       return { row: r, at: Date.now() }
     }
     const entries = (r: any) => receipts.readTranscripts([r.jsonl_path], adapters, true)
@@ -193,9 +197,155 @@ try {
       save('legacy-final', s)
     } else throw new Error('invalid burst phase')
   } finally { client.close() }
-} catch {
+} catch (error) {
   // Full, masked structured snapshots are retained privately by save(). Never
   // stringify transport errors, native contents or credentials to the log.
-  console.error('burst evidence pending or invalid (see private burst snapshots)')
+  // Only these audited literals from the driver and reachable proof/gate/audit
+  // helpers may reach the log. Dynamic, filesystem and client errors stay masked.
+  const fixedMessages = new Set([
+    'Accepted item count differs',
+    'Durable receipt does not identify matching take-in',
+    'Held admission was outside the selected tool barrier',
+    'Held belongs to a foreign Conversation',
+    'Held burst already escaped custody',
+    'Invalid durable delivery timestamp',
+    'Invalid queue allocation evidence',
+    'Invalid quoted shim escape',
+    'Invalid receipt persona key',
+    'Invalid reminder acceptance timestamp',
+    'Invalid reply reminder provenance',
+    'Malformed shim record',
+    'Malformed shim word boundary',
+    'Missing valid state-start timestamp',
+    'Missing, invalid or negative typing measurement',
+    'Negative or inconsistent delivery measurement',
+    'Pair has no completing Final',
+    'Successor send preceded prior receipt/delivery log',
+    'Text fidelity case needed Enter-only recovery',
+    'Text fidelity case retyped',
+    'Text fidelity case taken in more than once',
+    'Trailing shim escape',
+    'Transcript is not a regular file',
+    'Typed gate already returned',
+    'Typed head gate is not pending',
+    'Typed queue lacks a pending native gate',
+    'Typed queue lacks actual working Typed coverage',
+    'Typed return message was not waiting at the switching Launch',
+    'Unclosed shim quote',
+    'Unquoted shell syntax in shim log',
+    'Unsupported quoted shim escape',
+    'after_turn was not one turn-end wake',
+    'barrier changed native conversation',
+    'barrier lacks own authoritative working row',
+    'barrier observations do not bracket lookup',
+    'burst Pair order changed or duplicated',
+    'burst acceptance order changed',
+    'burst changed Conversation',
+    'burst changed Pair after release',
+    'burst exceeds prompt limit or has ambiguous text',
+    'burst has invalid fixed text',
+    'burst lacks one acceptance, fixed part and Pair per item',
+    'burst needs at least three distinct items',
+    'burst path escaped scenario',
+    'burst split across two hand-overs',
+    'burst took an alternative route',
+    'completion lacks its own Pair binding',
+    'continuing tool did not complete',
+    'covered switch completion has foreign binding',
+    'covered switch completion order changed',
+    'covered switch dispatched more than once',
+    'covered switch intake missing, repeated or reordered',
+    'covered switch item is not one part',
+    'covered switch lacks own completing Final',
+    'covered switch missing completion',
+    'covered switch repeated submission',
+    'durable completions changed Pair order',
+    'foreign burst directory',
+    'foreign burst row',
+    'foreign burst setup',
+    'foreign burst transcript',
+    'foreign burst work directory',
+    'inherited tmux context',
+    'invalid burst gate',
+    'invalid burst phase',
+    'invalid burst setup',
+    'invalid native gate',
+    'invalid server PID',
+    'legacy case is not Typed',
+    'legacy head blocked or reordered its successors',
+    'legacy head is not in flight',
+    'legacy head is not pending Typed input',
+    'legacy precondition lacks one sent head',
+    'legacy sent does not belong to the previous session',
+    'legacy successor was not waiting',
+    'legacy successors escaped',
+    'legacy switch duplicated intake',
+    'legacy work used new typed keys after the switch',
+    'linked burst directory',
+    'missing Held before release',
+    'missing burst persona',
+    'missing completing Pair Result',
+    'missing exact waiting acceptance',
+    'missing fixed covered text',
+    'missing independent seed launch binding',
+    'missing initial foreground tool step',
+    'missing native conversation',
+    'missing or duplicate exact Slack acceptance',
+    'missing or foreign exact Pair Result',
+    'missing sequential native tool steps',
+    'missing, foreign or extra take-in',
+    'native gate already has a tool result',
+    'native gate auto-backgrounded',
+    'native gate entry conflicts with a custody tool call',
+    'native gate entry has a custody tool result',
+    'native gate entry has a foreign custody call',
+    'native gate entry has a sidechain conversation',
+    'native gate entry has an API-error or synthetic assistant',
+    'native gate entry has main-session delegation',
+    'native gate entry turn already ended',
+    'native gate is absent, foreign or no longer pending',
+    'native gate lacks timed tool identity',
+    'native gate release lacks its pending call',
+    'native gate tool call missing or duplicated',
+    'native gate turn already ended',
+    'native input agent is not waiting',
+    'native input changed known transcript',
+    'native input changed session',
+    'native input has foreign identity/session/cwd',
+    'native input lacks coverage',
+    'native input target is absent',
+    'next_step missed the selected boundary in the running turn',
+    'not every burst part has a durable Pair',
+    'old Held Pair lacks its safe switch Final',
+    'old Held Pair was also taken in covered',
+    'old Pair was dispatched again after switching',
+    'seed lacks exact issued launch/session binding',
+    'selected native tool boundary is missing',
+    'shared audit found extra take-in',
+    'shared switch audit found extra take-in',
+    'swapped order or foreign batch slot',
+    'switch back lacks actual Busy Send coverage',
+    'switch back reopened completed queue work',
+    'switch back repeated a completed part',
+    'switch back resent completed work',
+    'switch did not preserve the Conversation',
+    'switch has missing, extra or reordered typed receipt',
+    'switch lacks actual Typed coverage',
+    'switch lacks each durable refusal',
+    'switch lacks every old Pair Final',
+    'switch lacks exactly one typed completion',
+    'switch replaced the original Pair',
+    'switch resubmitted an old Pair',
+    'switch typed more than once or used recovery Enter',
+    'switch typed transaction missing or duplicated',
+    'transcript-receipts requires the CI image',
+    'typed completion lacks its own native receipt',
+    'typed send overtook its refusal or predecessor',
+    'typed transaction lacks exactly one Enter',
+  ])
+  const candidate = error instanceof Error ? error.message : undefined
+  const message = typeof candidate === 'string' && fixedMessages.has(candidate) ? candidate
+    : 'burst evidence pending or invalid (see private burst snapshots)'
+  console.error('FAIL: burst-driver: ' + message)
   process.exitCode = 1
 }
