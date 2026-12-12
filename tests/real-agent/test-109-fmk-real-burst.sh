@@ -15,7 +15,7 @@ source "${BURST_SUPPORT_DIR}/../integration/lib/real-scenario.sh"
 source "${BURST_SUPPORT_DIR}/covered-custody.sh"
 burst_prepare burst "${TIMING}"
 if [[ "${LAUNCH}" == resume ]]; then
-    real_prove_resume "${REAL_KEY}" busy_send
+    real_prove_resume "${REAL_KEY}" busy_send server-start
     burst_ctl server "${SERVER_PID}"
 fi
 burst_seed

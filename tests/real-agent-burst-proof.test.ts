@@ -27,7 +27,7 @@ function driverRow() {
   const rowEnd = driverSource.indexOf('    const entries =', rowStart)
   expect(rowStart).toBeGreaterThan(0); expect(rowEnd).toBeGreaterThan(rowStart)
   return new Function('client', 'instance', 'work', 'phase', 'process', 'realpathSync', 'resolve', 'join', 'sep', 'assert',
-    new Bun.Transpiler({ loader: 'ts' }).transformSync('function observe() {\n' + driverSource.slice(rowStart, rowEnd)
+    new Bun.Transpiler({ loader: 'ts' }).transformSync("function observe() {\nlet step = 'guards'\n" + driverSource.slice(rowStart, rowEnd)
       + '\nreturn row()\n}') + '\nreturn observe()')
 }
 function burstRow(home: string, path: unknown) {
@@ -67,13 +67,14 @@ test.each([...admissionPhases, 'before', 'held', 'head', 'final', 'typed', 'type
       }
     } finally { rmSync(home, { recursive: true, force: true }) }
   })
-function driverFailure(failure: unknown) {
+function driverFailure(failure: unknown, step = 'guards') {
   const start = driverSource.lastIndexOf('\n} catch')
   expect(start).toBeGreaterThan(0)
-  const diagnostic = new Function('failure', 'console', 'process',
-    'try { throw failure }' + driverSource.slice(start + 2))
+  const diagnostic = new Function('failure', 'step', 'console', 'process',
+    new Bun.Transpiler({ loader: 'ts' }).transformSync('function report() { try { throw failure }'
+      + driverSource.slice(start + 2) + '\n}') + '\nreturn report()')
   const lines: unknown[][] = [], status = { exitCode: 0 }
-  diagnostic(failure, { error: (...args: unknown[]) => lines.push(args) }, status)
+  diagnostic(failure, step, { error: (...args: unknown[]) => lines.push(args) }, status)
   expect(status.exitCode).toBe(1)
   return lines
 }
@@ -82,7 +83,147 @@ test.each(['fixed', 'native-error', 'native-assertion'])('burst failure output r
   const failure = mode === 'fixed' ? new assert.AssertionError({ message: 'foreign burst transcript', actual: native, expected: 'safe' })
     : mode === 'native-error' ? new Error(native) : new assert.AssertionError({ message: native })
   expect(driverFailure(failure)).toEqual([[mode === 'fixed' ? 'FAIL: burst-driver: foreign burst transcript'
-    : 'FAIL: burst-driver: burst evidence pending or invalid (see private burst snapshots)']])
+    : 'FAIL: burst-driver: burst evidence pending or invalid (see private burst snapshots) [step=guards name='
+      + (mode === 'native-error' ? 'Error code=none' : 'AssertionError code=ERR_ASSERTION') + ']']])
+})
+test.each([
+  ['default Error', undefined, undefined, 'Error', 'none'],
+  ['filesystem code', undefined, 'ENOENT', 'Error', 'ENOENT'],
+  ['unsafe space', 'unsafe name', 'unsafe code', 'other', 'other'],
+  ['unsafe slash', 'unsafe/name', 'unsafe/code', 'other', 'other'],
+  ['unsafe quote', 'unsafe"name', 'unsafe"code', 'other', 'other'],
+  ['too long', 'A'.repeat(65), 'B'.repeat(65), 'other', 'other'],
+  ['marker fields', 'private marker', 'private marker', 'other', 'other'],
+  ['absent fields', null, undefined, 'none', 'none'],
+] as const)('burst fallback classifier omits message/stack: %s', (_, name, code, expectedName, expectedCode) => {
+  const marker = 'private marker'
+  const failure = Object.assign(new Error(marker), { stack: marker, ...(name === undefined ? {} : { name }),
+    ...(code === undefined ? {} : { code }) })
+  if (name === null) delete (failure as Partial<Error>).name
+  // Shadow the inherited Error name as well for a truly absent field.
+  if (name === null) Object.defineProperty(failure, 'name', { value: undefined })
+  const lines = driverFailure(failure)
+  expect(lines).toEqual([['FAIL: burst-driver: burst evidence pending or invalid (see private burst snapshots) '
+    + '[step=guards name=' + expectedName + ' code=' + expectedCode + ']']])
+  expect(JSON.stringify(lines)).not.toContain(marker)
+})
+test('burst fallback records the actual throwing step setup:mcp-json', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'burst-step-'))
+  try {
+    const catchStart = driverSource.lastIndexOf('\n} catch')
+    const start = driverSource.indexOf("  if (phase === 'setup') {")
+    const end = driverSource.indexOf("  const setup = read('setup')", start)
+    expect(start).toBeGreaterThan(0); expect(end).toBeGreaterThan(start); expect(catchStart).toBeGreaterThan(end)
+    const failure = Object.assign(new Error('private step marker'), { code: 'ENOENT' })
+    const lines: unknown[][] = [], processState = { execPath: process.execPath, env: {}, exitCode: 0, exit() { throw Error('unexpected exit') } }
+    const code = "async function run() { let step = 'guards'; try {\n" + driverSource.slice(start, end)
+      .replaceAll('import.meta.dir', JSON.stringify(join(import.meta.dir, 'real-agent')))
+      + '}' + driverSource.slice(catchStart + 2) + '\n}'
+    const run = new Function('client', 'instance', 'work', 'phase', 'key', 'arg', 'timing', 'custody', 'randomUUID', 'save',
+      'writeFileSync', 'join', 'realpathSync', 'resolve', 'sep', 'assert', 'process', 'console', 'failure', 'root', 'directory', 'pkg',
+      new Bun.Transpiler({ loader: 'ts' }).transformSync(code) + '\nreturn run()')
+    await run(makeStubClient(), 'cscb_burst', home, 'setup',
+      'burst', 'legacy', 'next_step', { CUSTODY_TOOL }, () => 'nonce', () => {}, () => { throw failure },
+      join, realpathSync, resolve, sep, assert, processState, { error: (...args: unknown[]) => lines.push(args) }, failure, home, home, home)
+    expect(processState.exitCode).toBe(1)
+    expect(lines).toEqual([['FAIL: burst-driver: burst evidence pending or invalid (see private burst snapshots) [step='
+      + 'setup:mcp-json name=Error code=ENOENT]']])
+  } finally { rmSync(home, { recursive: true, force: true }) }
+})
+test.each([
+  ['get', 'ready', 'row:get', 'EGET'],
+  ['get-and-close', 'ready', 'row:get', 'EGET'],
+  ['close', 'ready', 'client:close', 'ECLOSE'],
+  ['read-after-save', 'return', 'read', 'EREAD'],
+  ['proof-after-save', 'final', 'proof:burst-final', 'EPROOF'],
+] as const)('burst client body/cleanup preserves the actual failure: %s', async (fault, phase, expectedStep, expectedCode) => {
+  const home = realpathSync(mkdtempSync(join(tmpdir(), 'burst-client-failure-')))
+  try {
+    const native = join(home, '.claude/projects/session.jsonl')
+    mkdirSync(join(home, '.claude/projects'), { recursive: true }); writeFileSync(native, '')
+    const row = burstRow(home, native), messages = [1, 2, 3, 4].map(seq => ({ text: 'input ' + seq, ts: String(seq) }))
+    const journal = messages.flatMap((message, index) => [{ kind: 'accepted', seq: index + 1, text: message.text,
+      key: { chat_id: 'D0BURST', ts: message.ts } }, { kind: 'submitted', seq: index + 1 }])
+    writeFileSync(join(home, 'held.json'), JSON.stringify({ seqs: [1, 2, 3], journal }))
+    writeFileSync(join(home, 'server.json'), JSON.stringify({ pid: '1' }))
+    const marker = 'private body and cleanup marker'
+    const error = (code: string) => Object.assign(new Error(marker), { code, stack: marker })
+    const client = makeStubClient({ getResult: row, ...(['get', 'get-and-close'].includes(fault) ? { getError: error('EGET') } : {}) })
+    let closeCalls = 0
+    client.close = () => { closeCalls++; if (['close', 'get-and-close'].includes(fault)) throw error('ECLOSE') }
+    const readStart = driverSource.indexOf('  const read ='), readEnd = driverSource.indexOf("  if (phase === 'setup') {", readStart)
+    const journalStart = driverSource.indexOf('  const journal ='), journalEnd = driverSource.indexOf("  step = 'client:imports'", journalStart)
+    const clientDeclaration = driverSource.indexOf('  const client = await Client.create')
+    const tryStart = driverSource.indexOf('  try {', clientDeclaration)
+    const failureDeclaration = driverSource.indexOf('  let bodyFailed', clientDeclaration)
+    const bodyStart = failureDeclaration >= 0 && failureDeclaration < tryStart ? failureDeclaration : tryStart
+    const catchStart = driverSource.lastIndexOf('\n} catch')
+    expect(readStart).toBeGreaterThan(0); expect(readEnd).toBeGreaterThan(readStart)
+    expect(journalStart).toBeGreaterThan(readEnd); expect(journalEnd).toBeGreaterThan(journalStart)
+    expect(bodyStart).toBeGreaterThan(journalEnd); expect(catchStart).toBeGreaterThan(bodyStart)
+    const code = "async function run() { let step = 'guards'; try {\n" + driverSource.slice(readStart, readEnd)
+      + driverSource.slice(journalStart, journalEnd) + driverSource.slice(bodyStart, catchStart)
+      + '}' + driverSource.slice(catchStart + 2) + '\n}'
+    const lines: unknown[][] = [], status = { env: { HOME: home }, exitCode: 0 }
+    const run = new Function('client', 'receipts', 'proof', 'switches', 'setup', 'directory', 'instance', 'work', 'phase', 'pkg',
+      'key', 'nativeInputAdmission', 'gatePaths', 'readFileSync', 'writeFileSync', 'existsSync', 'join', 'resolve', 'realpathSync',
+      'sep', 'assert', 'process', 'console', 'redact', new Bun.Transpiler({ loader: 'ts' }).transformSync(code) + '\nreturn run()')
+    await run(client, { packedReceiptAdapters: async () => receiptAdapters, receiptJournal: () => journal,
+      readTranscripts: () => [], readShimLog: () => '' }, { assertBurstFinal() { throw error('EPROOF') } }, {},
+      { messages, channel: 'D0BURST', timing: 'next_step' }, home, row.instance_id, home, phase, home, 'burst', nativeInputAdmission,
+      gatePaths, (path: string, encoding: 'utf8') => {
+        if (path === join(home, 'queued-return.json')) throw error('EREAD')
+        return readFileSync(path, encoding)
+      }, writeFileSync, existsSync, join, resolve, realpathSync, sep, assert, status,
+      { error: (...args: unknown[]) => lines.push(args), log() {} }, (text: string) => text)
+    expect(closeCalls).toBe(1)
+    expect(status.exitCode).toBe(1)
+    expect(lines).toEqual([['FAIL: burst-driver: burst evidence pending or invalid (see private burst snapshots) [step='
+      + expectedStep + ' name=Error code=' + expectedCode + ']']])
+    expect(JSON.stringify(lines)).not.toContain(marker)
+    if (fault === 'read-after-save') expect(existsSync(join(home, 'latest-return.json'))).toBe(true)
+    if (fault === 'proof-after-save') expect(existsSync(join(home, 'latest-final.json'))).toBe(true)
+    if (fault === 'close') expect(existsSync(join(home, 'ready.json'))).toBe(true)
+  } finally { rmSync(home, { recursive: true, force: true }) }
+})
+test('burst diagnostic step assignments are fixed literals', () => {
+  const file = ts.createSourceFile('burst-driver.ts', driverSource, ts.ScriptTarget.Latest, true)
+  const labels: string[] = []
+  const visit = (node: ts.Node) => {
+    if (ts.isVariableDeclaration(node) && node.name.getText(file) === 'step') expect(node.initializer && ts.isStringLiteral(node.initializer)).toBe(true)
+    if (ts.isBinaryExpression(node) && node.left.getText(file) === 'step') {
+      expect(node.operatorToken.kind).toBe(ts.SyntaxKind.EqualsToken)
+      expect(ts.isStringLiteral(node.right)).toBe(true)
+      labels.push((node.right as ts.StringLiteral).text)
+    }
+    ts.forEachChild(node, visit)
+  }
+  visit(file)
+  expect(labels).toContain('row:get'); expect(labels).toContain('setup:mcp-json')
+})
+test('burst proof calls have an immediate caller label after helpers', () => {
+  const file = ts.createSourceFile('burst-driver.ts', driverSource, ts.ScriptTarget.Latest, true)
+  let proofs = 0
+  const visit = (node: ts.Node) => {
+    if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)
+      && ['proof', 'switches', 'custody'].includes(node.expression.expression.getText(file))) {
+      let statement: ts.Node = node
+      while (statement.parent && !ts.isBlock(statement.parent)) statement = statement.parent
+      expect(ts.isBlock(statement.parent)).toBe(true)
+      const siblings = (statement.parent as ts.Block).statements
+      const previous = siblings[siblings.indexOf(statement as ts.Statement) - 1]
+      expect(previous && ts.isExpressionStatement(previous)).toBe(true)
+      const assignment = (previous as ts.ExpressionStatement).expression
+      expect(ts.isBinaryExpression(assignment)).toBe(true)
+      const expression = assignment as ts.BinaryExpression
+      expect(expression.left.getText(file)).toBe('step')
+      expect(ts.isStringLiteral(expression.right) && expression.right.text.startsWith('proof:')).toBe(true)
+      proofs++
+    }
+    ts.forEachChild(node, visit)
+  }
+  visit(file)
+  expect(proofs).toBeGreaterThan(0)
 })
 test.each([
   ['covered-custody-proof', 'seed lacks exact issued launch/session binding'],
@@ -589,7 +730,7 @@ test.each(['next_step-fresh', 'next_step-resume', 'after_turn-fresh', 'after_tur
     expect(lines.indexOf('ctl held')).toBeLessThan(lines.indexOf('ctl release seed'))
     expect(lines.indexOf('ctl head')).toBeLessThan(lines.indexOf('ctl release head'))
     expect(lines.indexOf('ctl release head')).toBeLessThan(lines.indexOf('ctl final'))
-    expect(lines.filter(l => l === 'resume key busy_send')).toHaveLength(leg.endsWith('resume') ? 1 : 0)
+    expect(lines.filter(l => l === 'resume key busy_send server-start')).toHaveLength(leg.endsWith('resume') ? 1 : 0)
   })
 test('switch shell dry run retains both switches and the legacy in-flight precondition', () => {
   const multi = dryLeg('test-110-fmk-real-delivery-switch.sh', 'multi-held')

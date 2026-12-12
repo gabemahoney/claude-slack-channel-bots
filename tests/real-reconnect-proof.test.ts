@@ -642,6 +642,19 @@ describe('Agent Delivery lifecycle and scenario controls', () => {
     const h=forcedRoute(delivery)
     expect(assertDeliveryResume(h.before,h.current,h.calls,h.instance,delivery,names,h.log,'forced-before-start')).toBe(h.resume)
   })
+  test('forced busy_send resume followed by the real covered reconnect still rejects extra Launches', () => {
+    const h = forcedRoute('busy_send')
+    const pause = { at: h.base + 30, words: ['pause', '--instance-id', h.instance, '--only-if-waiting'] }
+    const reconnect = { at: h.base + 31, words: ['resume', '--instance-id', h.instance, '--delivery', 'busy_send'] }
+    expect(() => assertDeliveryResume(h.before, h.current, [h.fresh, h.resume, h.probe, pause, reconnect],
+      h.instance, 'busy_send', names, h.log, 'forced-before-start')).toThrow('resume proof has extra Launches')
+  })
+  test('busy_send server-start proves one resume after its bound collision probe', () => {
+    const h = forcedRoute('busy_send')
+    const resume = { ...h.resume, at: h.base + 30 }
+    expect(assertDeliveryResume(h.before, h.current, [h.fresh, h.probe, resume], h.instance,
+      'busy_send', names, h.log, 'server-start')).toBe(resume)
+  })
   test.each(['absent collision','foreign collision','collision before probe','collision after observation','collision overlaps probe','collision overlaps observation',
     'missing final bound','nonfinite final bound','reuse flag','equals reuse flag','wrong template','wrong delivery','two probes','two resumes',
     'probe before resume','spawn without resume','changed session','changed path','stale boundary','server-start with trailing probe'])(
@@ -690,6 +703,46 @@ describe('Agent Delivery lifecycle and scenario controls', () => {
   })
 
   const realScenario = readFileSync(join(import.meta.dir, 'integration/lib/real-scenario.sh'), 'utf8')
+  test.each([undefined, 'forced-before-start', 'server-start', 'invalid-route'])(
+    'resume helper declares route %s and calls only the selected resume owner', route => {
+      const root = mkdtempSync(join(tmpdir(), 'resume-owner-'))
+      try {
+        const helper = realScenario.match(/^real_prove_resume\(\) \{[\s\S]*?^\}/m)
+        expect(helper).not.toBeNull()
+        writeFileSync(join(root, 'server.log'), '')
+        const program = `set -euo pipefail
+require_ci_image() { :; }
+require_scenario_home() { :; }
+fail() { printf 'FAIL: %s\\n' "$*" >&2; exit 1; }
+real_instance() { printf 'cscb_%s' "$1"; }
+real_ad() { printf '{}\\n'; }
+real_ad_input() { :; }
+wait_until() { :; }
+real_wait_idle() { printf 'idle\\n' >> "$HOME/calls"; }
+stop_server() { printf 'stop:%s\\n' "$*" >> "$HOME/calls"; }
+cscb_run() { printf 'forced\\n' >> "$HOME/calls"; printf 'DRIVER: FORCED resume called=true action=resumed control\\n'; }
+start_server() { printf 'start:%s\\n' "$*" >> "$HOME/calls"; }
+real_wait_launch() { printf 'connection:%s\\n' "$*" >> "$HOME/calls"; }
+jq() { printf '{}\\n'; }
+bun() { if [[ "$2" == delivery-resume ]]; then printf 'route:%s\\n' "${'${@: -1}'}" >> "$HOME/calls"; fi; }
+${helper![0]}
+real_prove_resume seed ${route === 'server-start' ? 'busy_send' : 'typed'} ${route ?? ''}
+`
+        const result = spawnSync('/bin/bash', ['-c', program], { encoding: 'utf8', timeout: 5000,
+          env: hostSafeChildEnv(root, { tools: ['wc', 'grep'], extras: { SCENARIO_ROOT: root, SCENARIO_FIXTURES: root,
+            SLACK_STATE_DIR: root, SCENARIO_AD_SHIM_LOG: join(root, 'shim'), REAL_NAME: 'seed', REAL_CHANNEL: 'seed', REAL_WORK: root } }) })
+        expect(result.error).toBeUndefined()
+        if (route === 'invalid-route') {
+          expect(result.status).toBe(1); expect(result.stderr).toBe('FAIL: invalid resume proof route\n')
+          expect(existsSync(join(root, 'calls'))).toBe(false)
+        } else {
+          expect(result.status).toBe(0); expect(result.stderr).toBe('')
+          expect(readFileSync(join(root, 'calls'), 'utf8')).toBe('idle\nstop:--stop-bots\n'
+            + (route === 'server-start' ? '' : 'forced\nidle\n')
+            + 'start:--live\nconnection:seed  0\nroute:' + (route ?? 'forced-before-start') + '\n')
+        }
+      } finally { rmSync(root, { recursive: true, force: true }) }
+    })
   const assertionsSource = readFileSync(join(import.meta.dir, 'integration/fixtures/real-case-assertions.ts'), 'utf8')
   const launchBranch = assertionsSource.indexOf("} else if(command==='delivery-launch'")
   const answerBranch = assertionsSource.indexOf("} else if(command==='covered-answer')", launchBranch)
