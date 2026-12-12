@@ -1886,7 +1886,8 @@ export function _buildIsSessionAliveAdapter(
       at.readOwnership!.check()
       const client = getClient()
       const read = () => client.status({ instance_id })
-      const r = await qualifyPersonaOwnRowRead(key, await read(), read, at)
+      const readSettleEvidence = () => client.get({ instance_id })
+      const r = await qualifyPersonaOwnRowRead(key, await read(), read, at, readSettleEvidence)
       at.readOwnership!.check()
       if (!getPersonaConfig()?.personas.some(p => p.key === key && isSupportedPersona(p))) return LIVENESS_READING_UNKNOWN
       // a `status` is not tmux-touching, so its success never
@@ -2134,7 +2135,10 @@ export function _buildReconnectSessionAdapter(
         readClient = client
         return client.status({ instance_id })
       }, { ...(readClient ? { client: readClient } : {}), isShuttingDown: () => !at.readOwnership!.current() })
-      const st = await qualifyPersonaOwnRowRead(key, await read(), read, at)
+      const readSettleEvidence = () => withOutageDetection(key, undefined, 'get', client => client.get({ instance_id }), {
+        client: readClient, isShuttingDown: () => !at.readOwnership!.current(),
+      })
+      const st = await qualifyPersonaOwnRowRead(key, await read(), read, at, readSettleEvidence)
       at.readOwnership!.check()
       // the own-row rules over this answer; a read that
       // latched the persona types nothing. the same step ends

@@ -3046,10 +3046,10 @@ export function ownRowObservationAt(key: string, at: OwnRowReadSite): OwnRowRead
 }
 
 /** Preserve the caller's client, outage path and call-budget hook across qualification. */
-export async function qualifyPersonaOwnRowRead<T extends PendingRowFields>(key: string, initial: T, read: () => Promise<T>, at: OwnRowReadSite): Promise<T> {
+export async function qualifyPersonaOwnRowRead<T extends PendingRowFields>(key: string, initial: T, read: () => Promise<T>, at: OwnRowReadSite, readSettleEvidence?: () => Promise<GetResult>): Promise<T> {
   at.readOwnership?.check()
   if (!configuredReadingOf(key).configured) return initial
-  return qualifyOwnRowRead(initial, read, { owner: key, goes: () => ownRowActGoes(key, at), ownership: at.readOwnership })
+  return qualifyOwnRowRead(initial, read, { owner: key, goes: () => ownRowActGoes(key, at), ownership: at.readOwnership, readSettleEvidence })
 }
 
 export async function readPersonaOwnRow(key: string, at: OwnRowReadSite): Promise<OwnRowRead> {
@@ -3435,7 +3435,10 @@ export async function readPersonaOwnRowStatus(key: string, at: OwnRowReadSite): 
       readClient = client
       return client.status({ instance_id: personaInstanceId(key) })
     }, { ...(readClient ? { client: readClient } : {}), isShuttingDown: () => !at.readOwnership!.current() || !ownRowRetryReadGoes(key) })
-    result = await qualifyPersonaOwnRowRead(key, await read(), read, at)
+    const readSettleEvidence = () => withOutageDetection(key, undefined, 'get', client => client.get({ instance_id: personaInstanceId(key) }), {
+      client: readClient, isShuttingDown: () => !at.readOwnership!.current() || !ownRowRetryReadGoes(key),
+    })
+    result = await qualifyPersonaOwnRowRead(key, await read(), read, at, readSettleEvidence)
   } catch (err) {
     if (err instanceof OwnRowSettleCancelled || !at.readOwnership!.current() || err instanceof PersonaEligibilityChanged || !personaEligibleNow(key)) return { kind: OWN_ROW_STATUS_SKIPPED }
     if (applyOwnRowStatusStep(key, { thrown: err }, at)) return { kind: OWN_ROW_STATUS_LATCHED, rowState: LATCH_ROW_STATE_UNREADABLE }
@@ -14391,9 +14394,12 @@ async function readOldLifeKillRow(target: OldLifeWaitTarget, record: OldLifeWait
       readClient = client
       return client.status({ instance_id: instanceId })
     }, { ...oldLifeWaitCallOptions(target), ...(readClient ? { client: readClient } : {}), isShuttingDown: () => !at.readOwnership!.current() || !callerGoes() })
+    const readSettleEvidence = () => withOutageDetection(oldKey, undefined, 'get', client => client.get({ instance_id: instanceId }), {
+      ...oldLifeWaitCallOptions(target), client: readClient, isShuttingDown: () => !at.readOwnership!.current() || !callerGoes(),
+    })
     result = await read()
     check()
-    if (own) result = await qualifyPersonaOwnRowRead(oldKey, result, read, at)
+    if (own) result = await qualifyPersonaOwnRowRead(oldKey, result, read, at, readSettleEvidence)
     check()
     clearOldLifeWaitConfigOutage(target)
   } catch (err) {

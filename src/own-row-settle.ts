@@ -76,7 +76,7 @@ export function onOwnRowReadCancelled(ownership: OwnRowReadOwnership, cancel: ()
 export async function qualifyOwnRowRead<T extends PendingRowFields & { readonly state_changed_at?: unknown }>(
   initial: T,
   read: () => Promise<T>,
-  options: { owner: unknown; additionalOwners?: readonly unknown[]; goes: () => boolean; services?: Partial<OwnRowSettleServices>; ownership?: OwnRowReadOwnership },
+  options: { owner: unknown; additionalOwners?: readonly unknown[]; goes: () => boolean; services?: Partial<OwnRowSettleServices>; ownership?: OwnRowReadOwnership; readSettleEvidence?: () => Promise<{ readonly state_changed_at?: unknown }> },
 ): Promise<T> {
   const ownership = options.ownership ?? beginOwnRowRead(options.owner)
   ownership.check()
@@ -107,15 +107,26 @@ export async function qualifyOwnRowRead<T extends PendingRowFields & { readonly 
   try {
     await wait(waitMs)
     let fresh: T
+    let evidenceRead = false
     for (;;) {
       check()
-      // AD's raw-change timestamp must be compared to invocation time, not
-      // response time: a slow call may finish after that raw state settles.
+      // Compare AD's raw-change timestamp to the read being judged, even
+      // when get supplies the timestamp after a slow status has completed.
       const invokedAt = services.clock.now()
       try { fresh = await read() } catch (error) { check(); throw error }
       check()
-      if (!isPendingWithNoLaunchStart(fresh) || waitMs <= 0 || services.clock.now() - firstCompletedAt > AD_STATE_SETTLE_MAX_MS) break
-      const changedAt = parseLaunchStart(fresh.state_changed_at)
+      if (!isPendingWithNoLaunchStart(fresh) || services.clock.now() - firstCompletedAt > AD_STATE_SETTLE_MAX_MS) break
+      let changedAt = parseLaunchStart(fresh.state_changed_at)
+      // Status has no raw-change timestamp. Borrow evidence once from get,
+      // but leave every state/launch-start verdict to a fresh status answer.
+      if (waitMs > 0 && fresh.state_changed_at == null && options.readSettleEvidence && !evidenceRead) {
+        evidenceRead = true
+        try { changedAt = parseLaunchStart((await options.readSettleEvidence()).state_changed_at) }
+        catch (error) { check(); throw error }
+        check()
+        if (services.clock.now() - firstCompletedAt > AD_STATE_SETTLE_MAX_MS) break
+      }
+      if (waitMs <= 0) break
       if (changedAt === undefined || changedAt <= 0 || invokedAt - changedAt >= waitMs) break
       const extensionMs = Math.max(0, changedAt + waitMs - services.clock.now())
       const persona = typeof options.owner === 'string' ? renderLogMessageText(options.owner) : 'unknown'

@@ -1,6 +1,10 @@
 /** b.8mu: real own-row readers must qualify AD's settled pending projection.
  * No real AD, agent, pane classification or wall-clock wait. */
 import { afterEach, describe, expect, test } from 'bun:test'
+import type { Client, GetResult, StatusResult } from 'agent-director'
+import { setClientForTests } from '../src/agent-director-client.ts'
+import { createDeliveryAdScope } from '../src/delivery-ad-scope.ts'
+import { getOutageFlags } from '../src/outage-state.ts'
 import { AD_STATE_SETTLE_MAX_MS, adSettleWaitMsInEffect } from '../src/ad-settings.ts'
 import { HOLD_RECOVERY_HEAD, LATCH_RECHECK_INTERVAL_MS, latchRowStateRead,
   createConflictLatch, bindConflictNotice,
@@ -24,11 +28,13 @@ import { isRestartPendingOrActive } from '../src/restart.ts'
 import { COVERED_DELIVERY_POLL_MS } from '../src/covered-delivery.ts'
 import { cannedListRow, cannedStatusResult, errInstanceIdCollision, errSpawnNotFound, provenanceNote, SAMPLE_LAUNCH_START_DEFAULT,
   cannedBusyResult, cannedDeliveryLookup, makeStubCallLog, makeStubClient,
-  errTmuxKillFailed, type CannedGetResult } from './test-helpers/agent-director-stub.ts'
+  errTmuxKillFailed, errConfigMalformed, type CannedGetResult } from './test-helpers/agent-director-stub.ts'
 import { assertNoLeak } from './test-helpers/credentials.ts'
 import { beginApplyHold } from './test-helpers/old-life.ts'
 import { makeEngineHarness, type EngineHarness } from './test-helpers/delivery-engine.ts'
 import { makeRecoveryHarness, personaOf, personaRow, type RecoveryHarness } from './test-helpers/recovery-harness.ts'
+import { RESUME_FIRST_READ_AT, RESUME_SETTLED_WORKING_AT, RESUME_SETTLE_MS,
+  RESUME_WORKING_AT, resumeRawChangedAt, settledResumeStatus } from './test-helpers/ad-settled-status.ts'
 
 const SITE = { site: 'settle-window regression', what: 'read own row' }
 const SETTLE_MS = 1500
@@ -404,6 +410,281 @@ describe('shared status qualification', () => {
     expect(h.episodeNotices).toEqual([])
     expectNoDestruction(h)
   })
+})
+
+describe('b.qky status readers use one get for raw settling evidence', () => {
+  const sites = ['isSessionAlive', 'reconnect', 'shared status', 'old-life status'] as const
+  type StatusSite = typeof sites[number]
+  const origin = AD_STATE_SETTLE_MAX_MS * 2
+
+  function start(h: RecoveryHarness, key: string, site: StatusSite): Promise<unknown> {
+    if (site === 'isSessionAlive') return _buildIsSessionAliveAdapter(() => h.config)(key)
+    if (site === 'reconnect') return _buildReconnectSessionAdapter(k => personaOf(h, k), k => h.latch.isLatched(k),
+      k => personaOf(h, k), { noNotice: true })(key)
+    if (site === 'shared status') return readPersonaOwnRowStatus(key, SITE)
+    beginApplyHold(h, key)
+    return h.startOldLifeWait(personaInstanceId(key))
+  }
+
+  test.each([...sites])('%s: raw pending @0, waiting @681, working @1546 never latches before @3046', async site => {
+    const scope = createDeliveryAdScope(), budgetCalls: number[] = []
+    const h = rig(RESUME_SETTLE_MS, { deliveryScope: scope }), key = h.keys[0]!
+    const decoyCalls = makeStubCallLog(), decoy = makeStubClient(decoyCalls)
+    const latches: unknown[] = [], statusRows: ReturnType<typeof cannedStatusResult>[] = []
+    unbinds.push(h.latch.addSetObserver(event => { latches.push(event) }))
+    const evidenceGets: number[] = []
+    h.script({ killError: errTmuxKillFailed(), statusFn: () => {
+      const row = settledResumeStatus(h.clock.now() - origin, origin)
+      statusRows.push(row)
+      // Replacing the shared client while this read waits must not redirect
+      // its confirmation or evidence get to another persona's client.
+      if (statusRows.length === 1) setClientForTests(decoy as unknown as Client)
+      return row
+    }, getFn: () => {
+      // Reconnect's upgrade inspection precedes the status under test. Keep
+      // that independent preflight live so the target status owns the race.
+      if (statusRows.length === 0 || statusRows.at(-1)!.state === 'working') return personaRow(h, key, { state: 'working' })
+      evidenceGets.push(h.clock.now())
+      return personaRow(h, key, { state: 'pending', launch_started_at: undefined,
+        state_changed_at: resumeRawChangedAt(h.clock.now() - origin, origin) })
+    } })
+    const first = origin + RESUME_FIRST_READ_AT
+    await h.clock.advanceTo(first - (site === 'old-life status' ? KILL_RETRY_SPACING_MS : 0))
+    const work = scope.run(key, h.stub.client as unknown as Client, () => { budgetCalls.push(h.clock.now()) }, () => start(h, key, site))
+    await h.clock.advanceTo(first)
+    await h.clock.advanceTo(origin + RESUME_SETTLED_WORKING_AT - 1)
+    const before = { latches: [...latches], notices: [...h.episodeNotices],
+      states: statusRows.map(row => row.state), evidenceGets: [...evidenceGets] }
+    await h.clock.advance(1)
+    // A live old-life row correctly keeps its existing replacement hold;
+    // stop that outer wait after it consumes working, before another try.
+    if (site === 'old-life status') h.shutdown()
+    const result = await work
+    expect(before).toEqual({ latches: [], notices: [], states: ['pending', 'pending'],
+      evidenceGets: [first + RESUME_SETTLE_MS] })
+    expect(statusRows.map(row => row.state)).toEqual(['pending', 'pending', 'working'])
+    expect(h.callTimes('status', key)).toEqual([first, first + RESUME_SETTLE_MS, origin + RESUME_SETTLED_WORKING_AT])
+    expect(evidenceGets).toEqual([first + RESUME_SETTLE_MS])
+    expect(decoyCalls.getCalls).toEqual([])
+    expect(decoyCalls.statusCalls).toEqual([])
+    // isSessionAlive has bare calls; old-life waits run outside delivery
+    // scope. Both wrapped in-scope sites charge status and evidence get.
+    expect(budgetCalls.filter(at => at === first + RESUME_SETTLE_MS))
+      .toHaveLength(site === 'reconnect' || site === 'shared status' ? 2 : 0)
+    const qualifiedCalls = h.timedCalls.slice(h.timedCalls.findIndex(call => call.verb === 'status'))
+    expect(qualifiedCalls.slice(0, 4).map(call => call.verb)).toEqual(['status', 'status', 'get', 'status'])
+    // Both verbs use the installed persona client and the same own id.
+    expect(h.stub.calls.statusCalls.every(call => call.instance_id === personaInstanceId(key))).toBe(true)
+    expect(h.stub.calls.getCalls.every(call => call.instance_id === personaInstanceId(key))).toBe(true)
+    if (site === 'isSessionAlive') expect(result).toEqual({ kind: 'live' })
+    else if (site === 'shared status') expect(result).toEqual({ kind: 'state', state: 'working' })
+    else if (site === 'reconnect') expect(result).toBe('transient')
+    else expect(h.errors.some(line => line.includes('status read before kill try 2') && line.includes('state=working'))).toBe(true)
+    expect(latches).toEqual([])
+    expect(h.episodeNotices).toEqual([])
+    expect(h.latch.isLatched(key)).toBe(false)
+    expect(h.stub.calls.sendKeysCalls).toEqual([])
+    expect(h.stub.calls.spawnCalls).toEqual([])
+    expect(h.stub.calls.resumeCalls).toEqual([])
+  })
+
+  test.each(sites.flatMap(site => (['old', 'absent'] as const).map(stamp => [site, stamp] as const)))(
+    '%s: stuck status with %s get timestamp latches after status, status, get only', async (site, stamp) => {
+      const h = rig(RESUME_SETTLE_MS), key = h.keys[0]!, sequence: string[] = []
+      h.script({ killError: errTmuxKillFailed(), statusFn: () => {
+        sequence.push('status')
+        return cannedStatusResult({ state: 'pending', launch_started_at: undefined })
+      }, getFn: () => {
+        if (sequence.length === 0) return personaRow(h, key, { state: 'working' })
+        sequence.push('get')
+        const row = personaRow(h, key, { state: 'pending', launch_started_at: undefined,
+          state_changed_at: new Date(origin).toISOString() })
+        if (stamp === 'absent') Reflect.deleteProperty(row, 'state_changed_at')
+        return row
+      } })
+      const first = origin + RESUME_FIRST_READ_AT
+      await h.clock.advanceTo(first - (site === 'old-life status' ? KILL_RETRY_SPACING_MS : 0))
+      const work = start(h, key, site)
+      await h.clock.advanceTo(first + RESUME_SETTLE_MS)
+      await work
+      expect(sequence).toEqual(['status', 'status', 'get'])
+      expect(h.latch.record(key)).toMatchObject({ latchCase: 'launch-start-not-recorded' })
+      expect(h.episodeNotices).toHaveLength(1)
+      await h.clock.advance(AD_STATE_SETTLE_MAX_MS * 2)
+      expect(sequence).toEqual(['status', 'status', 'get'])
+      expect(h.stub.calls.statusCalls).toHaveLength(2)
+    },
+  )
+
+  test.each([...sites])('%s: settle zero keeps exactly status/status, no evidence get, then latches', async site => {
+    const h = rig(0), key = h.keys[0]!, sequence: string[] = []
+    h.script({ killError: errTmuxKillFailed(), statusFn: () => {
+      sequence.push('status')
+      return cannedStatusResult({ state: 'pending', launch_started_at: undefined })
+    }, getFn: () => {
+      if (sequence.length === 0) return personaRow(h, key, { state: 'working' })
+      sequence.push('get')
+      return personaRow(h, key, { state: 'pending', launch_started_at: undefined,
+        state_changed_at: new Date(h.clock.now()).toISOString() })
+    } })
+    await h.clock.advanceTo(origin)
+    const work = start(h, key, site)
+    await h.clock.advance(site === 'old-life status' ? KILL_RETRY_SPACING_MS : 0)
+    await work
+    expect(sequence).toEqual(['status', 'status'])
+    expect(h.stub.calls.getCalls).toHaveLength(site === 'reconnect' ? 1 : 0) // independent upgrade preflight only
+    expect(h.latch.record(key)).toMatchObject({ latchCase: 'launch-start-not-recorded' })
+    expect(h.episodeNotices).toHaveLength(1)
+    expect(h.clock.pendingCount()).toBe(0)
+    await h.clock.advance(AD_STATE_SETTLE_MAX_MS * 2)
+    expect(sequence).toEqual(['status', 'status'])
+  })
+
+  const errorSites = ['isSessionAlive', 'shared status'] as const
+  test.each(errorSites.flatMap(site => (['config', 'unclassified'] as const).map(kind => [site, kind] as const)))(
+    '%s: evidence get %s error follows read-error policy without judging stale pending', async (site, kind) => {
+      // Disable only automatic outage retry scheduling. Outage detection and
+      // notices remain real, so zero pending timers identifies qualifier work.
+      const h = rig(RESUME_SETTLE_MS, { triggerSink: false }), key = h.keys[0]!, sequence: string[] = []
+      const error = kind === 'config' ? errConfigMalformed() : new Error('scripted evidence read failed')
+      h.script({ statusFn: () => {
+        sequence.push('status')
+        return cannedStatusResult({ state: 'pending', launch_started_at: undefined })
+      }, getFn: () => { sequence.push('get'); return error } })
+      await h.clock.advanceTo(origin)
+      const work = start(h, key, site)
+      await h.clock.advance(RESUME_SETTLE_MS)
+      const result = await work
+      expect(result).toEqual(site === 'isSessionAlive' ? { kind: 'unknown' } : { kind: 'refused', error })
+      expect(sequence).toEqual(['status', 'status', 'get'])
+      expect([...getOutageFlags(key)]).toEqual(kind === 'config' ? ['ad-config-malformed'] : [])
+      expect(h.outageNotices).toHaveLength(kind === 'config' ? 1 : 0)
+      expect(h.latch.isLatched(key)).toBe(false)
+      expect(h.episodeNotices).toEqual([])
+      expect(h.clock.pendingCount()).toBe(0)
+      expect(h.errors.filter(line => line.includes('own-row-settle:'))).toEqual([])
+      await h.clock.advance(AD_STATE_SETTLE_MAX_MS * 2)
+      expect(sequence).toEqual(['status', 'status', 'get'])
+      expect(h.latch.isLatched(key)).toBe(false)
+    },
+  )
+
+  function deferred<T>() {
+    let resolve!: (value: T) => void
+    let reject!: (error: unknown) => void
+    const promise = new Promise<T>((done, fail) => { resolve = done; reject = fail })
+    return { promise, resolve, reject }
+  }
+
+  test.each(sites.flatMap(site => (['confirmation status', 'evidence get'] as const).map(slow => [site, slow] as const)))(
+    '%s: suspended %s resolves after X + T and still requests fresh working status', async (site, slow) => {
+      const h = rig(RESUME_SETTLE_MS), key = h.keys[0]!
+      const confirmation = deferred<StatusResult>(), evidence = deferred<GetResult>()
+      const statusRows: StatusResult[] = [], evidenceGets: number[] = [], latches: unknown[] = []
+      let evidenceSample!: GetResult
+      unbinds.push(h.latch.addSetObserver(event => { latches.push(event) }))
+      h.script({ killError: errTmuxKillFailed(), statusFn: () => {
+        // Sample at invocation, not when the deferred call is released.
+        const row = settledResumeStatus(h.clock.now() - origin, origin)
+        statusRows.push(row)
+        return row
+      }, getFn: () => {
+        if (statusRows.length === 0 || statusRows.at(-1)!.state === 'working') return personaRow(h, key, { state: 'working' })
+        evidenceGets.push(h.clock.now())
+        evidenceSample = personaRow(h, key, {
+          state: settledResumeStatus(h.clock.now() - origin, origin).state,
+          launch_started_at: undefined, state_changed_at: new Date(origin + RESUME_WORKING_AT).toISOString(),
+        })
+        return evidenceSample
+      } })
+      const status = h.stub.client.status.bind(h.stub.client), get = h.stub.client.get.bind(h.stub.client)
+      h.stub.client.status = async params => {
+        const sampled = await status(params)
+        return slow === 'confirmation status' && statusRows.length === 2 ? confirmation.promise : sampled
+      }
+      h.stub.client.get = async params => {
+        const sampled = await get(params)
+        return slow === 'evidence get' && statusRows.length === 2 ? evidence.promise : sampled
+      }
+      const first = origin + RESUME_FIRST_READ_AT, confirmationAt = first + RESUME_SETTLE_MS, resolvedAt = confirmationAt + 500
+      await h.clock.advanceTo(first - (site === 'old-life status' ? KILL_RETRY_SPACING_MS : 0))
+      let finished = false
+      const work = start(h, key, site).then(result => { finished = true; return result })
+      await h.clock.advanceTo(confirmationAt)
+      expect(statusRows.map(row => row.state)).toEqual(['pending', 'pending'])
+      expect(finished).toBe(false)
+      await h.clock.advanceTo(resolvedAt)
+      expect(h.clock.now()).toBeGreaterThan(origin + RESUME_SETTLED_WORKING_AT)
+      expect(finished).toBe(false) // the selected AD call is genuinely suspended across X + T
+      expect(evidenceGets).toEqual(slow === 'evidence get' ? [confirmationAt] : [])
+      expect(latches).toEqual([])
+      expect(h.episodeNotices).toEqual([])
+      expect(h.clock.pendingCount()).toBe(0)
+      if (slow === 'confirmation status') confirmation.resolve(statusRows[1]!)
+      else evidence.resolve(evidenceSample)
+      await h.clock.flush()
+      if (site === 'old-life status') h.shutdown()
+      const result = await work
+      expect(latches).toEqual([])
+      expect(statusRows.map(row => row.state)).toEqual(['pending', 'pending', 'working'])
+      expect(h.callTimes('status', key)).toEqual([first, confirmationAt, resolvedAt])
+      expect(evidenceGets).toEqual([slow === 'evidence get' ? confirmationAt : resolvedAt])
+      const calls = h.timedCalls.slice(h.timedCalls.findIndex(call => call.verb === 'status'),
+        h.timedCalls.findIndex(call => call.verb === 'status') + 4)
+      expect(calls.map(call => call.verb)).toEqual(['status', 'status', 'get', 'status'])
+      if (site === 'isSessionAlive') expect(result).toEqual({ kind: 'live' })
+      else if (site === 'shared status') expect(result).toEqual({ kind: 'state', state: 'working' })
+      else if (site === 'reconnect') expect(result).toBe('transient')
+      else expect(h.errors.some(line => line.includes('status read before kill try 2') && line.includes('state=working'))).toBe(true)
+      expect(h.latch.isLatched(key)).toBe(false)
+      expect(h.episodeNotices).toEqual([])
+      expect(h.clock.pendingCount()).toBe(0)
+      expect(h.stub.calls.sendKeysCalls).toEqual([])
+      expect(h.stub.calls.spawnCalls).toEqual([])
+      expect(h.stub.calls.resumeCalls).toEqual([])
+    },
+  )
+
+  test.each(errorSites.flatMap(site => (['recent timestamp', 'config error'] as const).map(answer => [site, answer] as const)))(
+    '%s: cancellation during pending evidence get ignores late %s with no timer or status', async (site, answer) => {
+      const h = rig(RESUME_SETTLE_MS), key = h.keys[0]!, sequence: string[] = []
+      const initial = deferred<StatusResult>(), evidence = deferred<GetResult>()
+      const pending = cannedStatusResult({ state: 'pending', launch_started_at: undefined })
+      h.stub.client.status = () => {
+        sequence.push('status')
+        return sequence.length === 1 ? initial.promise : Promise.resolve(pending)
+      }
+      h.stub.client.get = () => { sequence.push('get'); return evidence.promise }
+      await h.clock.advanceTo(origin)
+      let finished = false
+      const work = start(h, key, site).then(result => { finished = true; return result })
+      await h.clock.flush()
+      expect(sequence).toEqual(['status']) // initial await is genuinely suspended
+      expect(finished).toBe(false)
+      initial.resolve(pending)
+      await h.clock.advance(RESUME_SETTLE_MS)
+      expect(sequence).toEqual(['status', 'status', 'get'])
+      expect(finished).toBe(false) // evidence await is genuinely suspended
+      cancelOwnRowSettles(key)
+      if (answer === 'config error') evidence.reject(errConfigMalformed())
+      else evidence.resolve(personaRow(h, key, { state: 'pending', launch_started_at: undefined,
+        state_changed_at: new Date(h.clock.now() - 100).toISOString() }))
+      await h.clock.flush()
+      // Capture before advancing the clock so even an extension timer that
+      // later cancels cannot hide behind the final clean state.
+      const after = { finished, timers: h.clock.pendingCount(), sequence: [...sequence] }
+      await h.clock.advance(AD_STATE_SETTLE_MAX_MS * 2)
+      const result = await work
+      expect(after).toEqual({ finished: true, timers: 0, sequence: ['status', 'status', 'get'] })
+      expect(result).toEqual(site === 'isSessionAlive' ? { kind: 'unknown' } : { kind: 'skipped' })
+      expect(sequence).toEqual(['status', 'status', 'get'])
+      expect(h.clock.pendingCount()).toBe(0)
+      expect(h.latch.isLatched(key)).toBe(false)
+      expect(h.episodeNotices).toEqual([])
+      expect(h.outageNotices).toEqual([])
+      expect([...getOutageFlags(key)]).toEqual([])
+    },
+  )
 })
 
 describe('start sweep qualification barrier', () => {

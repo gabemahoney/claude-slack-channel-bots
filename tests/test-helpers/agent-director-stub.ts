@@ -348,10 +348,29 @@ function omitUndefined<T extends object>(row: T, keys: readonly string[]): T {
  * given as `null` it is shown as `null`.
  */
 export function cannedStatusResult(overrides: Partial<StatusResult> = {}): StatusResult {
+  assertStatusResultFields(overrides)
   return omitUndefined(withDefaultLaunchStart({
     ...cannedRowEvidence(), context: cannedContextReading(), failure_reason: null,
     state: 'waiting', ...overrides,
   }, overrides), ['launch_started_at'])
+}
+
+/** All published status keys; typechecked for omissions and additions. */
+export const STATUS_RESULT_FIELDS = {
+  integration_mode: true, displayed_state: true, since: true, request_token: true,
+  tool_name: true, unchanged_minutes: true, tmux_session_name: true,
+  idle_screen_availability: true, context: true, state: true, failure_reason: true,
+  family_state: true, process_liveness: true, confirmations: true,
+  launch_started_at: true, agent_defaults: true, delivery: true,
+} satisfies Record<keyof StatusResult, true>
+
+/** AD 0.19.1 dist/types.d.ts:656-727: status has no raw-change timestamp.
+ * Check runtime objects too: structural typing permits a get row as an override. */
+export function assertStatusResultFields(row: Partial<StatusResult>): void {
+  if (Object.hasOwn(row, 'state_changed_at')) throw new Error('status fixture carries get-only state_changed_at')
+  for (const field of Object.keys(row)) {
+    if (!Object.hasOwn(STATUS_RESULT_FIELDS, field)) throw new Error(`status fixture carries non-status field ${field}`)
+  }
 }
 
 /** Unavailable context carries no estimated usage, window or measurement time. */
@@ -2032,9 +2051,11 @@ export function makeStubClient(opts: StubClientOptions = {}): StubClient {
       if (opts.statusFn) {
         const r = opts.statusFn(params)
         if (r instanceof Error) throw r
-        if (r !== undefined) return r
+        if (r !== undefined) { assertStatusResultFields(r); return r }
       }
-      return nextResponse('status', opts.statusQueue, opts.statusResult, opts.statusError, cannedStatusResult())
+      const row = nextResponse('status', opts.statusQueue, opts.statusResult, opts.statusError, cannedStatusResult())
+      assertStatusResultFields(row)
+      return row
     },
     async get(params: GetParams): Promise<GetResult> {
       opts.getCalls?.push(params)
