@@ -51,6 +51,6 @@ src/permission-poller.ts | runTick | const client = deps.getClient()  # list-lev
 src/cli.ts | directorGet | const r: GetResult = await getClient().get({ instance_id: id })  # CLI precheck: get of cscb_<key>
 src/cli.ts | directorReadPane | await getClient().readPane({ instance_id: id, n_lines: nLines })  # CLI precheck: one-line read-pane of cscb_<key>
 src/cli.ts | directorStatus | const r = await getClient().status({ instance_id: id })  # CLI persona teardown: status of cscb_<key>
-src/cli.ts | directorPause | await getClient().pause({ instance_id: id })  # CLI persona teardown: pause cscb_<key>
+src/cli.ts | directorPause | const client = getClient()  # CLI persona teardown: pause cscb_<key> (one client read for its cached binaryVersion and the pause, b.kik)
 src/cli.ts | directorKill | return getClient().kill({ instance_id: id })  # CLI persona teardown: kill cscb_<key>
 src/cli.ts | directorList | const r = await getClient().list({ label: [SERVICE_LABEL] })  # clean_restart's check that agent-director answers after a failed teardown: one list of service=cscb rows
