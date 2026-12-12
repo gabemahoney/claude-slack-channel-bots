@@ -2277,7 +2277,7 @@ a message whose outcome is unknown.
 | `lookup-retention_expired` | Lookup retention expired. CSCB keeps its existing warning and lookup-only checks every 60 seconds. |
 | `cant_send:…: same-pair repeat refused; original outcome unknown` | A safe capacity/coverage refusal of a repeat consumes its budget and backs off. It does not prove that the original submission was refused and permits no new ID or raw-key fallback. |
 | `cant_send:…`, `final-…`, or `CSCB bug: malformed covered …` | The attempt is retained as blocked. Report repair-required or malformed calls with the log lines; unchanged retries are disabled. |
-| `unresolved legacy input: covered delivery held for operator review seq=<seq> ts=<ts>` | A previous ordinary send is ambiguous: the same or a missing session, an unknown outcome, or a retained input-custody block. Keep the journal and quarantine files; do not replay it. The blocked notice names the Slack ts and points to [Held legacy input](../../docs/troubleshooting.md#held-legacy-input) for the human terminal/draft check and recovery; it names no operator command. Once the covered row is observed, retained input custody, an input hold or lack of readiness to send does not suppress this notice. A plain send to another known session, with no unknown outcome or input-custody block, is released into covered delivery at the new Launch. |
+| `unresolved legacy input: covered delivery held for operator review seq=<seq> ts=<ts>` | CSCB holds a typed send only while its receipt cannot be decided or its outcome is unknown. An undecided receipt (missing, unreadable, malformed or unfinished conversation, missing session, or no later launch) is checked again; its notice says CSCB keeps the queued message and checks it again. Once Busy Send is running in a launch started after the typed send, CSCB keeps checking the undecided receipt; as soon as a check decides it, CSCB records delivery or resends once itself, without another restart or Operator action. A read can miss a late take-in by a previous process, so this receipt-based recovery can still duplicate a message. Only an unknown outcome, including retained input-custody uncertainty, needs the Operator; that notice says CSCB will not resend automatically. Keep journal/quarantine files and follow [Held legacy input](../../docs/troubleshooting.md#held-legacy-input) for the human terminal/draft check and recovery. Both notices name the Slack ts, carry the human-only footer and name no operator command. Once the covered row is observed, an input hold or lack of readiness to send does not suppress this notice. A plain send to another known session, with no unknown outcome or input-custody block, is released into covered delivery at the new Launch. |
 | `damaged-submission` | The submission identity is uncertain. Keep the journal and any quarantine file for investigation; do not replay it. |
 
 The held info line has the prefix `[slack] delivery persona=<key>: ` and logs
@@ -2299,9 +2299,13 @@ advances the queue after it is saved. This does not confirm a Slack reply.
 Final `not_started` permits a new send only when AD explicitly says it is
 safe with a new ID. CSCB audits later Pairs, retires their `not_started`
 attempts and waits 60 seconds before resending in queue order. Safe capacity
-refusals back off; other refusals block. An ambiguous legacy Typed send blocks
-every new covered successor; only a plain send to a known previous Conversation
-without uncertainty or input-custody blocks can be released at the new Launch.
+refusals back off; other refusals block. A legacy Typed send blocks successors
+while its receipt is undecided or its outcome is unknown. Once Busy Send runs
+in a launch started after the typed send, CSCB keeps checking the undecided
+receipt. A check that decides it records delivery or resends once, without
+another restart or Operator action. Only an unknown outcome needs the Operator; see
+[Held legacy input](../../docs/troubleshooting.md#held-legacy-input), including
+the residual duplicate risk of a late take-in absent from the receipt read.
 
 Covered reply reminders wait for AD's `delivery.awaiting_turn_start` to be
 zero as well as the normal working-to-waiting observation. Missing data is

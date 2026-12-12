@@ -14,7 +14,7 @@ import { deliveryStallErrorClassOf, type DeliveryStallErrorClass, submissionUnco
 import { ErrInvalidFlags, ErrSpawnNotFound, ErrSpawnNotInteractive, ErrSendKeysWhileRelayed, ErrRelayFallenBack, ErrDialogMaybeOpen, ErrPaneChanged, ErrSystemInstallDisappeared } from './agent-director-errors.ts'
 import { ENTER_DELAY_MS, RECEIPT_WAIT_MS, RETYPE_BACKOFF_MS, DELIVERY_ROW_POLL_MS } from './delivery-constants.ts'
 import type { DeliveryAgent } from './delivery-receipt.ts'
-import { createCoveredDelivery, isCoveredRow, hasUnresolvedCoveredCustody, type CoveredClient } from './covered-delivery.ts'
+import { createCoveredDelivery, isCoveredRow, hasUnresolvedCoveredCustody, type CoveredClient, type CoveredLegacyHoldKind } from './covered-delivery.ts'
 import { coveredItemBlocked } from './covered-delivery-view.ts'
 import type { AdInputHoldStore } from './ad-input-holds.ts'
 import { AD_INPUT_UNCONFIRMED, captureQueuedInputLaunch, clearDeliveredInputHold, observeQueuedInputLaunch, unresolvedInputBlocks } from './ad-input-custody.ts'
@@ -83,7 +83,7 @@ export interface DeliveryEngineDeps {
   onReadError?(key: string, error: unknown, verb: 'get'): Promise<void>
   onError?(key: string, error: unknown): void
   onInfo?(key: string, message: string): void
-  onCoveredBlocked?(key: string, reason: string, legacyTs?: string, seq?: number): void
+  onCoveredBlocked?(key: string, reason: string, legacyTs?: string, seq?: number, legacyHoldKind?: CoveredLegacyHoldKind): void
   onCoveredOrderBreak?(key: string, ts: string, seq?: number): void
   onEvent?(event: DeliveryEngineEvent): void
   onSubmissionUnconfirmed?(key: string, facts: SubmissionUnconfirmedFacts, row: GetResult, seq?: number): void
@@ -238,11 +238,18 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
   // Reconnect repair can precede the first State/tick. Keep its engine life
   // separately so forget revokes queued work even while no executor exists.
   const keyLifetimes = new Map<string, object>()
-  // Blocked/empty executors retire without polling. Their queue-derived facts
+  // Executors with no open target retire without polling; an undecided legacy
+  // receipt keeps its target open and is checked again on the ordinary timer.
+  // Retired executors' queue-derived facts
   // and change cursor live until persona teardown; rebuilds invalidate the
   // cursor inside createQueueItemReader, including while no executor is active.
   const summaries = new Map<string, ReturnType<typeof createQueueSummary>>()
   const covered = createCoveredDelivery({ queue: deps.queue, now: clock.now,
+    readLegacyReceipt: ({ key, row, item, part }) => {
+      const s = states.get(key)!
+      return s.reader.read(row.agent === 'codex' ? 'codex' : deps.persona(key)?.agent ?? 'claude', row, item, part,
+        deps.receiptReader ? deps.queue.items(key) : undefined, s.partialAfterAttempts.get(item.accepted.seq))
+    },
     log: (key, reason) => deps.onError?.(key, new Error(reason)),
     info: deps.onInfo,
     notify: deps.onCoveredBlocked,

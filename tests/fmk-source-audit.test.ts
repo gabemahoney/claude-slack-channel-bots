@@ -2222,15 +2222,16 @@ describe('b.r6d C5 C6 production notice and shutdown wiring', () => {
     expect(binding).toBeGreaterThan(-1)
     const body = source.slice(...balancedAfter(source, binding, '{', '}'))
     const { buildCoveredDeliveryBlockedNotice } = await import('../src/covered-delivery.ts')
-    const run = new Function('key', 'personaNotifier', 'buildCoveredDeliveryBlockedNotice', 'getAppliedPersona', 'legacyTs', 'seq', 'deliveryReporting', body)
+    const run = new Function('key', 'personaNotifier', 'buildCoveredDeliveryBlockedNotice', 'getAppliedPersona', 'legacyTs', 'seq', 'deliveryReporting', 'legacyHoldKind', body)
     const configured = { key: 'support_key', name: 'Support "primary"' }
-    for (const persona of [configured, undefined]) for (const ts of [undefined, '1797000043.173039']) for (const seq of [undefined, 37]) {
+    for (const persona of [configured, undefined]) for (const ts of [undefined, '1797000043.173039']) for (const seq of [undefined, 37]) for (const kind of [undefined, 'receipt-undecided', 'unknown-outcome'] as const) {
       const posted: string[] = [], marked: unknown[][] = []
       run(configured.key, { notify: (key: string, text: string) => { expect(key).toBe(configured.key); posted.push(text) } }, buildCoveredDeliveryBlockedNotice, () => persona, ts, seq,
-        { noticePosted: (...args: unknown[]) => marked.push(args) })
+        { noticePosted: (...args: unknown[]) => marked.push(args) }, kind)
       expect(marked).toEqual(seq === undefined ? [] : [[configured.key, seq, ts ? 'held-legacy' : 'covered-blocked']])
-      expect(posted).toEqual([(buildCoveredDeliveryBlockedNotice as (p: { key: string; name?: string }, ts?: string) => string)(persona ?? { key: configured.key }, ts)])
+      expect(posted).toEqual([buildCoveredDeliveryBlockedNotice(persona ?? { key: configured.key }, ts, kind)])
       if (ts) expect(posted[0]).toContain('held-legacy entry in docs/troubleshooting.md')
+      if (ts && kind === 'receipt-undecided') { expect(posted[0]).toContain('will check it again'); expect(posted[0]).not.toContain('will not resend') }
       expect(posted[0]).not.toMatch(/abandon[-_\s]*message|clear[-_\s]*latch/i)
       assertNoLeak({ posted, marked })
     }

@@ -765,16 +765,18 @@ function notConnectedVariants(): readonly (readonly [label: string, notice: NotC
 }
 
 describe('b.r6d C5/T3 covered notice identity', () => {
-  test('b.sj1 legacy hold pins the Head identity and human recovery guide without a command', () => {
+  test.each(['receipt-undecided', 'unknown-outcome'] as const)('b.sj1 legacy hold %s pins Head identity and recovery guide without a command', kind => {
     const ts = '1797000043.173039'
-    const text = buildCoveredDeliveryBlockedNotice(PERSONA, ts)
+    const text = buildCoveredDeliveryBlockedNotice(PERSONA, ts, kind)
     expect(text).toContain(ts)
     expect(text).toContain('CSCB')
     expect(text).toContain('has kept the queued message')
-    expect(text).toMatch(/won['’]t resend|will not resend/i)
-    expect(text).toContain('terminal')
-    expect(text).toContain('draft')
-    expect(text).toBe(`:warning: Delivery to persona ${renderPersonaRef(PERSONA.name, KEY)} is blocked by unresolved legacy input at Slack ts ${ts}. CSCB has kept the queued message and will not resend it automatically. The operator must check the bot terminal and any leftover draft. See the held-legacy entry in docs/troubleshooting.md for recovery. ${CONFLICT_NOTICE_HUMAN_ONLY_LINE}`)
+    if (kind === 'receipt-undecided') {
+      expect(text).toBe(`:warning: Delivery to persona ${renderPersonaRef(PERSONA.name, KEY)} is blocked by unresolved legacy input at Slack ts ${ts}. CSCB has kept the queued message and will check it again. See the held-legacy entry in docs/troubleshooting.md for recovery. ${CONFLICT_NOTICE_HUMAN_ONLY_LINE}`)
+      expect(text).not.toContain('will not resend')
+    } else {
+      expect(text).toBe(`:warning: Delivery to persona ${renderPersonaRef(PERSONA.name, KEY)} is blocked by unresolved legacy input at Slack ts ${ts}. CSCB has kept the queued message and will not resend it automatically. The operator must check the bot terminal and any leftover draft. See the held-legacy entry in docs/troubleshooting.md for recovery. ${CONFLICT_NOTICE_HUMAN_ONLY_LINE}`)
+    }
     expect(text).toMatch(HUMAN_ONLY_SENTENCE)
     expect(text).not.toMatch(/abandon[-_ ]?message|clear[-_ ]?latch/i)
     assertNoLeak(text)
@@ -1278,9 +1280,10 @@ const NOTICE_CATALOGUE: readonly NoticeEntry[] = Object.freeze([
     entry('common', builder.name, 'key-only persona', () => builder({ key: KEY })),
     entry('common', builder.name, 'quoted control-character name', () => builder({ key: KEY, name: 'Alpha "quoted"\nname' })),
   ]),
-  ...[PERSONA, { key: KEY }, { key: KEY, name: 'Alpha "quoted"\nname' }].map((persona, index) =>
-    entry('common', buildCoveredDeliveryBlockedNotice.name, `legacy hold persona ${index}`,
-      () => buildCoveredDeliveryBlockedNotice(persona, '1797000043.173039'))),
+  ...[PERSONA, { key: KEY }, { key: KEY, name: 'Alpha "quoted"\nname' }].flatMap((persona, index) =>
+    (['receipt-undecided', 'unknown-outcome'] as const).map(kind =>
+      entry('common', buildCoveredDeliveryBlockedNotice.name, `legacy hold ${kind} persona ${index}`,
+        () => buildCoveredDeliveryBlockedNotice(persona, '1797000043.173039', kind)))),
   ...deliveryEntries(),
   ...threadMemoryEntries(),
   ...sharedStateEntries(),

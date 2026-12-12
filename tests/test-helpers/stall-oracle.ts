@@ -1,7 +1,7 @@
 /** Real server-style notice composition for SR-16. No delivery or stall policy
  * lives here: the engine, reporter, episodes and notifier are production owners. */
 import { buildAdDeliveryUnconfirmedNotice } from '../../src/ad-input-notices.ts'
-import { buildCoveredDeliveryBlockedNotice } from '../../src/covered-delivery.ts'
+import { buildCoveredDeliveryBlockedNotice, type CoveredLegacyHoldKind } from '../../src/covered-delivery.ts'
 import type { SubmissionUnconfirmedFacts } from '../../src/ad-error-class.ts'
 import type { GetResult } from 'agent-director'
 import { makeEngineHarness, type EngineHarness } from './delivery-engine.ts'
@@ -14,9 +14,9 @@ export async function makeStallOracleHarness(options: Parameters<typeof makeEngi
   const engine = await makeEngineHarness({ ...options, clock,
     queueOnEvent: event => { options.queueOnEvent?.(event); notices?.reporting.queueEvent(event) },
     onEvent: event => { options.onEvent?.(event); notices?.reporting.engineEvent(event) },
-    onCoveredBlocked(key: string, _reason: string, legacyTs?: string, seq?: number) {
+    onCoveredBlocked(key: string, _reason: string, legacyTs?: string, seq?: number, kind?: CoveredLegacyHoldKind) {
       const n = notices!
-      void n.h.notifier.notify(key, buildCoveredDeliveryBlockedNotice(n.config.personas.find(p => p.key === key) ?? { key }, legacyTs))
+      void n.h.notifier.notify(key, buildCoveredDeliveryBlockedNotice(n.config.personas.find(p => p.key === key) ?? { key }, legacyTs, kind))
       // Like server.ts, mark the actual per-path posting boundary, never a
       // persona-wide hasPosted query. Optional only for failing-before runs.
       if (seq !== undefined) n.reporting.noticePosted?.(key, seq, legacyTs ? 'held-legacy' : 'covered-blocked')

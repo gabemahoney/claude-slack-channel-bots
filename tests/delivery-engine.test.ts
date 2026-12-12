@@ -10,6 +10,7 @@ import * as fs from 'node:fs'
 import { readFileSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { inspect } from 'node:util'
 import { createDeliveryCallBudget, createDeliveryEngines, createDeliveryLifecycle, DELIVERY_MAX_AD_CALLS_PER_S, DELIVERY_ROW_POLL_MS, DeliveryBudgetWait, deliveryTextWasRefused, ENTER_DELAY_MS, NOT_NOW_RETRY_MS, RECEIPT_WAIT_MS, RETYPE_BACKOFF_MS } from '../src/delivery-engine.ts'
 import { applyDeliveryOwnRowRead, handleDeliveryKeyError, recoverDeliveryGone, setDeliveryLifecycle, setDeliveryPersonaLookup } from '../src/session-manager.ts'
 import { LIVE_ROW_LAUNCH_REASON_KEEPS_CONVERSATION, LIVE_ROW_LAUNCH_RESUME, LIVE_ROW_OUTCOME_LAUNCHED } from '../src/live-row-sequence.ts'
@@ -34,7 +35,11 @@ import { getFailureCount, recordFailure } from '../src/backoff.ts'
 import { makeSessionServer, makeTransport } from './test-helpers/persona-routing-harness.ts'
 
 const harnesses: EngineHarness[] = []
-afterEach(async () => { for (const h of harnesses.splice(0).reverse()) await h.cleanup() })
+const legacyDiagnosticAudits: Array<() => void> = []
+afterEach(async () => {
+  try { for (const audit of legacyDiagnosticAudits.splice(0)) audit() }
+  finally { for (const h of harnesses.splice(0).reverse()) await h.cleanup() }
+})
 async function harness(options: Parameters<typeof makeEngineHarness>[0] = {}) { const h = await makeEngineHarness(options); harnesses.push(h); return h }
 async function start(h: EngineHarness, key = 'alpha') { await h.tick(key) }
 async function delivered(h: EngineHarness, key = 'alpha') { await h.until(() => h.queue.openCount(key) === 0) }
@@ -3023,7 +3028,7 @@ test('a reconnect timer outlived by a six-second AD read resumes its retained co
 
 // b.r6d: covered custody is independent of transcript receipts and raw keys.
 import { makeBusyHarness, type BusyHarness } from './test-helpers/busy-send.ts'
-import { cannedBusyResult, cannedDeliveryLookup, cannedGetResult, errCantSend, makeStubCallLog, makeStubClient } from './test-helpers/agent-director-stub.ts'
+import { cannedBusyResult, cannedDeliveryLookup, cannedGetResult, errCantSend, makeStubCallLog, makeStubClient, type StubClientOptions } from './test-helpers/agent-director-stub.ts'
 const busyHarnesses: BusyHarness[] = []
 afterEach(async () => { for (const h of busyHarnesses.splice(0)) await h.cleanup() })
 async function busy(options: Parameters<typeof makeBusyHarness>[0] = {}) { const h = await makeBusyHarness(options); busyHarnesses.push(h); return h }
@@ -3905,9 +3910,17 @@ describe('b.r6d covered journal failure boundaries', () => {
   })
 })
 
+const LEGACY_RECEIPT_BODY_MARKER = 'synthetic-cy9-receipt-private-body'
+function auditLegacyDiagnostics(captured: unknown): void {
+  assertNoLeak(captured)
+  expect(inspect(captured, { depth: null })).not.toContain(LEGACY_RECEIPT_BODY_MARKER)
+}
+
 describe('b.cy9 legacy input at a covered Launch', () => {
   async function legacy(session = 'old-session') {
-    const h = await busy({ input: slackInput() })
+    const h = await busy({ input: slackInput({ text: `${LEGACY_RECEIPT_BODY_MARKER} M1` }) })
+    legacyDiagnosticAudits.push(() => auditLegacyDiagnostics({ logs: h.logs, infos: h.infos,
+      notices: h.noticeDetails.map(n => h.module.buildCoveredDeliveryBlockedNotice({ key: 'alpha' }, n.legacyTs, n.legacyHoldKind)) }))
     await h.queue.append('alpha', { v: 1, kind: 'sent', seq: h.seq, attempt: 1, part: 1, send_kind: 'text', at: 1000,
       session_id: session, transcript_path: '', transcript_size: 0 })
     return h
@@ -3924,9 +3937,9 @@ describe('b.cy9 legacy input at a covered Launch', () => {
     expect(h.records().filter(r => r.kind === 'submitted')).toHaveLength(1)
     expect(h.notices).toEqual([])
   })
-  test.each(['same session', 'unknown outcome', 'legacy custody block', 'released legacy custody block', 'missing sent session', 'empty row session', 'item unknownSend'] as const)(
+  test.each(['same session unreadable', 'unknown outcome', 'legacy custody block', 'released legacy custody block', 'missing sent session', 'empty row session', 'item unknownSend'] as const)(
     '%s is held, notices once per head, and makes the same decision after journal replay', async mode => {
-      const h = await legacy(mode === 'same session' ? 'session' : mode === 'missing sent session' ? '' : 'old-session')
+      const h = await legacy(mode === 'same session unreadable' ? 'session' : mode === 'missing sent session' ? '' : 'old-session')
       if (mode === 'unknown outcome') await h.queue.append('alpha', { v: 1, kind: 'sent', seq: h.seq, attempt: 2, at: 1000, unknown_outcome: true, quarantine: { path: '/scratch/quarantine', line: 1 } })
       if (mode.includes('custody block')) {
         await h.queue.append('alpha', { v: 1, kind: 'submission-blocked', seq: h.seq, attempt: 1, at: 1000, reason: 'ad-input-unconfirmed' })
@@ -3955,13 +3968,21 @@ describe('b.cy9 legacy input at a covered Launch', () => {
     expect(h.noticeDetails).toHaveLength(1)
     if (boundary === 'before intent') expect(h.records().filter(r => r.kind === 'submitted')).toEqual([])
     else expect(h.records().filter(r => r.kind === 'refused')).toHaveLength(1)
+    // An explicitly retired, unsent intent grants no future release proof.
+    h.row.session_id = 'old-session'; h.read(async () => h.row)
+    await h.advance()
+    expect(await h.step()).toBe('blocked')
+    expect(h.calls.sendKeysCalls).toEqual([])
   })
-  test('crash after released intent replays the saved pair before any legacy decision or new ID', async () => {
+  test.each(['next_step', 'after_turn'] as const)('crash after released intent recovers the unseen saved Pair at %s', async timing => {
     const h = await legacy()
+    const ad = makeCoveredAdSim({ row: () => h.row, now: h.clock.now })
+    h.script.sendKeysFn = ad.sendKeysFn; h.script.getDeliveryFn = ad.getDeliveryFn
+    const step = (extra: Parameters<typeof h.step>[0] = {}) => h.step({ busySendTiming: timing, ...extra })
     // Cancellation models process loss: the live catch cannot append refusal.
     let current = true
     h.read(async () => { if (h.intent()) { current = false; throw Error('simulated crash after intent') }; return h.row })
-    await expect(h.step({ current: () => current })).rejects.toThrow()
+    await expect(step({ current: () => current })).rejects.toThrow()
     const intent = h.intent()
     expect(intent).toBeDefined()
     expect(h.calls.sendKeysCalls).toEqual([])
@@ -3969,13 +3990,317 @@ describe('b.cy9 legacy input at a covered Launch', () => {
     await h.restart()
     // Even a same-session row now cannot re-evaluate the old legacy hold.
     h.row.session_id = 'old-session'; h.read(async () => h.row)
-    h.script.getDeliveryResult = cannedDeliveryLookup(cannedBusyResult({ class: 'delivered_confirmed', final: true }))
-    expect(await h.step()).toBe('delivered')
+    expect(ad.result({ caller_uuid: intent.caller_uuid, delivery_request_id: intent.delivery_request_id })).toBeUndefined()
+    expect(await step()).toBe('waiting')
     expect(h.calls.getDeliveryCalls).toEqual([{ caller_uuid: intent.caller_uuid, delivery_request_id: intent.delivery_request_id }])
+    expect(h.calls.sendKeysCalls).toHaveLength(1)
+    expect(h.calls.sendKeysCalls[0]).toMatchObject({ caller_uuid: intent.caller_uuid, delivery_request_id: intent.delivery_request_id,
+      send_mode: timing === 'after_turn' ? 'wait_turn' : 'steer_turn' })
+    expect(ad.admissions.map(m => m.pair)).toEqual([{ caller_uuid: intent.caller_uuid, delivery_request_id: intent.delivery_request_id }])
+    expect(ad.batches).toEqual([])
+    const taken = timing === 'after_turn' ? ad.turnEnd() : ad.boundary()
+    expect(taken.map(m => m.body)).toEqual([h.queue.item('alpha', h.seq)!.fixed!.parts[0]!])
+    await h.advance()
+    expect(await step()).toBe('delivered')
     expect(h.records().filter(r => r.kind === 'submitted')).toEqual([intent])
+    expect(h.records().filter(r => r.kind === 'delivered')).toHaveLength(1)
+    expect(ad.admissions).toHaveLength(1)
+    expect(ad.batches.flat()).toHaveLength(1)
     expect(h.notices).toEqual([])
-    expect(h.calls.sendKeysCalls).toEqual([])
+    expect(h.calls.sendKeysCalls).toHaveLength(1)
   })
+})
+
+describe('b.cy9 round 2 receipt decision at a covered Launch', () => {
+  async function fixture(rig: 'adapter' | 'engine', timing: 'next_step' | 'after_turn' = 'next_step', recordedPath = true) {
+    const notices: string[] = [], calls = makeStubCallLog()
+    const input = slackInput({ text: `${LEGACY_RECEIPT_BODY_MARKER} M1` })
+    let engine: EngineHarness | undefined, adapter: BusyHarness | undefined, current = true, stopping: Promise<void> | undefined
+    const { buildCoveredDeliveryBlockedNotice } = await import('../src/covered-delivery.ts')
+    const script: StubClientOptions = { ...calls, getFn: () => engine!.p().row }
+    if (rig === 'engine') engine = await harness({ busySendTiming: () => timing, clientFor: async () => makeStubClient(script),
+      onCoveredBlocked: (key, _reason, ts, _seq, kind) => notices.push(buildCoveredDeliveryBlockedNotice({ key }, ts, kind)) })
+    else adapter = await busy({ input })
+    const queue = () => engine?.queue ?? adapter!.queue
+    const row = engine?.p().row ?? adapter!.row
+    const path = engine?.p().path ?? join(adapter!.root, 'legacy-session.jsonl')
+    writeTranscript(path, endedTurn())
+    Object.assign(row, { busy_send: 'covered', session_id: 'legacy-session', jsonl_path: recordedPath ? path : '', transcript_status: 'present',
+      launch_started_at: '1970-01-01T00:00:00.500Z' })
+    const accepted = engine ? await engine.queue.accept('alpha', input) : undefined
+    if (accepted && accepted.status !== 'accepted') throw Error('fixture acceptance failed')
+    const seq = accepted?.seq ?? adapter!.seq
+    if (engine) await queue().append('alpha', fixedRecord(seq, [accepted!.item!.accepted.text]))
+    await queue().append('alpha', sentRecord(seq, 1, 'text', { at: 0, session_id: row.session_id, transcript_path: recordedPath ? path : '', transcript_size: statSync(path).size }))
+    const item = () => queue().item('alpha', seq)!
+    const records = () => engine?.records() ?? adapter!.records()
+    const selectedScript = engine ? script : adapter!.script
+    const selectedCalls = engine ? calls : adapter!.calls
+    const clock = engine?.clock ?? adapter!.clock
+    const renderedNotices = () => engine ? notices : adapter!.noticeDetails.map(n => buildCoveredDeliveryBlockedNotice({ key: 'alpha' }, n.legacyTs, n.legacyHoldKind))
+    const diagnostics = () => ({ logs: adapter?.logs ?? [], infos: adapter?.infos ?? [], errors: engine?.errors ?? [], notices: renderedNotices() })
+    legacyDiagnosticAudits.push(() => auditLegacyDiagnostics(diagnostics()))
+    let ordinal = 1
+    return { engine, adapter, row, path, seq, item, queue, records, script: selectedScript, calls: selectedCalls,
+      clock, diagnostics, notices: renderedNotices,
+      simulator() {
+        const ad = makeCoveredAdSim({ row: () => row, now: clock.now }), lookupOutcomes: string[] = []
+        selectedScript.sendKeysFn = ad.sendKeysFn
+        selectedScript.getDeliveryFn = async pair => { const answer = await ad.getDeliveryFn(pair); if (!(answer instanceof Error)) lookupOutcomes.push(answer.lookup); return answer }
+        return Object.assign(ad, { lookupOutcomes, release: () => timing === 'after_turn' ? ad.turnEnd() : ad.boundary() })
+      },
+      async step(target = seq) { if (engine) await engine.tick(); else await adapter!.step({ item: queue().item('alpha', target)!, busySendTiming: timing, current: () => current }) },
+      cancel() { current = false; if (engine) stopping = engine.engine.stop() },
+      async restart() { await stopping; current = true; if (engine) await engine.restartServer(); else await adapter!.restart() },
+      async next() { const r = await queue().accept('alpha', injectedInput({ text: `${LEGACY_RECEIPT_BODY_MARKER} M${++ordinal}` })); if (r.status !== 'accepted') throw Error('fixture accept'); await queue().append('alpha', fixedRecord(r.seq, [r.item!.accepted.text])); return r.seq },
+    }
+  }
+  for (const rig of ['adapter', 'engine'] as const) for (const timing of ['next_step', 'after_turn'] as const) {
+    test(`${rig} ${timing}: not received resends once through a durable intent`, async () => {
+      const h = await fixture(rig, timing)
+      h.script.sendKeysFn = params => {
+        expect(h.records().filter(r => r.kind === 'submitted')).toMatchObject([{ seq: h.seq, attempt: 2, delivery_request_id: params.delivery_request_id }])
+        return cannedBusyResult()
+      }
+      await h.step(); await h.step()
+      expect(h.calls.sendKeysCalls).toHaveLength(1)
+      expect(h.calls.sendKeysCalls[0]).toMatchObject({ send_mode: timing === 'after_turn' ? 'wait_turn' : 'steer_turn', confirmed_delivery: true })
+      expect(h.records().filter(r => r.kind === 'submitted')).toHaveLength(1)
+      expect(h.notices()).toEqual([])
+    })
+    test(`${rig} ${timing}: received records typed delivery without a Pair and advances the successor`, async () => {
+      const h = await fixture(rig, timing), next = await h.next()
+      h.script.sendKeysFn = () => {
+        expect(h.item().records.filter(r => r.kind === 'delivered')).toHaveLength(1)
+        return cannedBusyResult()
+      }
+      const receipt = { ...promptEntry(h.item().fixed!.parts[0]), uuid: 'legacy-receipt' }
+      appendTranscript(h.path, [receipt])
+      await h.step()
+      expect(h.item().records.filter(r => r.kind === 'delivered')).toMatchObject([{ receipt: { path: h.path, uuid: 'legacy-receipt' } }])
+      expect(h.item().records.filter(r => r.kind === 'submitted')).toEqual([])
+      if (rig === 'adapter') { expect(h.calls.sendKeysCalls).toEqual([]); await h.step(next) }
+      expect(h.calls.sendKeysCalls).toHaveLength(1)
+      expect(h.calls.sendKeysCalls[0]!.send_mode).toBe(timing === 'after_turn' ? 'wait_turn' : 'steer_turn')
+      expect(h.records().filter(r => r.kind === 'submitted').map(r => r.seq)).toEqual([next])
+      expect(h.notices()).toEqual([])
+      if (h.engine) expect(h.engine.events.filter(e => e.type === 'item-delivered').map(e => e.seq)).toEqual([h.seq])
+    })
+    test.each(['missing', 'unreadable', 'unparseable', 'partial line', 'no path', 'missing sent session', 'missing row session', 'same life', 'same life fallback', 'later same-life attempt', 'missing launch', 'invalid launch', 'unknown outcome', 'custody block', 'released custody block'] as const)(`${rig} ${timing}: %s stays held once without exposing a command`, async mode => {
+      const h = await fixture(rig, timing, mode !== 'no path')
+      await h.next()
+      if (mode === 'missing') fs.unlinkSync(h.path)
+      if (mode === 'unreadable') { fs.unlinkSync(h.path); fs.mkdirSync(h.path) }
+      if (mode === 'unparseable') fs.appendFileSync(h.path, '{broken\n')
+      if (mode === 'partial line') fs.appendFileSync(h.path, '{"unfinished":')
+      if (mode === 'missing launch') h.row.launch_started_at = null
+      if (mode === 'invalid launch') h.row.launch_started_at = 'invalid'
+      if (mode === 'missing row session') h.row.session_id = ''
+      if (mode === 'missing sent session') await h.queue().append('alpha', sentRecord(h.seq, 2, 'text', { at: 0, session_id: '', transcript_path: h.path, transcript_size: statSync(h.path).size }))
+      if (mode === 'later same-life attempt') await h.queue().append('alpha', sentRecord(h.seq, 2, 'text', { at: 600, session_id: h.row.session_id, transcript_path: h.path, transcript_size: statSync(h.path).size }))
+      if (mode.startsWith('same life')) h.row.launch_started_at = '1970-01-01T00:00:00.000Z'
+      if (mode === 'same life fallback') {
+        await h.queue().append('alpha', { v: 1, kind: 'submitted', seq: h.seq, part: 1, attempt: 2, at: 0,
+          caller_uuid: h.queue().callerUuid!(), delivery_request_id: 'synthetic-refused-pair', instance_id: h.row.instance_id, session_id: h.row.session_id })
+        await h.queue().append('alpha', refusedRecord(h.seq, 2))
+        await h.queue().append('alpha', sentRecord(h.seq, 3, 'text', { at: 1, session_id: h.row.session_id, transcript_path: h.path, transcript_size: statSync(h.path).size }))
+      }
+      if (mode === 'unknown outcome') await h.queue().append('alpha', { v: 1, kind: 'sent', seq: h.seq, attempt: 2, at: 0, unknown_outcome: true, quarantine: { path: '/synthetic/quarantine', line: 1 } })
+      if (mode.includes('custody block')) {
+        await h.queue().append('alpha', { v: 1, kind: 'submission-blocked', seq: h.seq, attempt: 1, at: 0, reason: 'ad-input-unconfirmed' })
+        if (mode === 'released custody block') await h.queue().append('alpha', { v: 1, kind: 'submission-blocked', seq: h.seq, attempt: 1, at: 1, reason: 'ad-input-new-launch' })
+      }
+      if (mode === 'unknown outcome' || mode.includes('custody block')) appendTranscript(h.path, [promptEntry(h.item().fixed!.parts[0])])
+      await h.step(); await h.step()
+      expect(h.calls.sendKeysCalls).toEqual([])
+      expect(h.records().filter(r => r.kind === 'submitted')).toHaveLength(mode === 'same life fallback' ? 1 : 0)
+      expect(h.notices()).toHaveLength(1)
+      expect(h.notices()[0]).toContain(h.item().accepted.ts!)
+      expect(h.notices()[0]).toContain('held-legacy entry in docs/troubleshooting.md')
+      expect(h.notices()[0]).not.toMatch(/abandon-message|clear-latch/)
+      if (mode === 'unknown outcome' || mode.includes('custody block')) expect(h.notices()[0]).toContain('will not resend it automatically')
+      else { expect(h.notices()[0]).toContain('will check it again'); expect(h.notices()[0]).not.toContain('will not resend') }
+      assertNoLeak(h.notices())
+    })
+    test.each(['before intent', 'after intent', 'after send'] as const)(`${rig} ${timing}: restart %s preserves the decision and Pair boundary`, async boundary => {
+      const h = await fixture(rig, timing)
+      const ad = h.simulator()
+      const append = h.queue().append.bind(h.queue())
+      let interrupted = false
+      h.queue().append = async (key, record, keepGoing) => {
+        if (record.kind === 'submitted' && boundary === 'before intent' && !interrupted) { interrupted = true; h.cancel(); throw Error('synthetic process loss') }
+        await append(key, record, keepGoing)
+        if (record.kind === 'submitted' && boundary === 'after intent' && !interrupted) { interrupted = true; h.cancel(); throw Error('synthetic process loss') }
+      }
+      h.script.sendKeysFn = async params => {
+        const answer = await ad.sendKeysFn(params)
+        if (boundary === 'after send' && !interrupted) {
+          interrupted = true; ad.release()
+          appendTranscript(h.path, [promptEntry(h.item().fixed!.parts[0])]); h.cancel(); throw Error('synthetic process loss')
+        }
+        return answer
+      }
+      try { await h.step() } catch { /* adapter propagates cancellation; engine owns it */ }
+      expect(interrupted).toBe(true)
+      const intent = h.item().records.find(r => r.kind === 'submitted')
+      expect(h.item().records.filter(r => r.kind === 'refused')).toEqual([])
+      await h.restart()
+      await h.step()
+      expect(h.calls.sendKeysCalls).toHaveLength(1)
+      expect(h.calls.sendKeysCalls[0]!.send_mode).toBe(timing === 'after_turn' ? 'wait_turn' : 'steer_turn')
+      const intents = h.item().records.filter(r => r.kind === 'submitted')
+      expect(intents).toHaveLength(1)
+      const saved = intents[0]!
+      if (saved.kind !== 'submitted') throw Error('fixture intent missing')
+      expect(ad.admissions.map(m => m.pair)).toEqual([{ caller_uuid: saved.caller_uuid, delivery_request_id: saved.delivery_request_id }])
+      if (boundary === 'after intent') expect(ad.lookupOutcomes[0]).toBe('unknown')
+      if (intent?.kind === 'submitted') {
+        expect(intents).toEqual([intent])
+        expect(h.calls.getDeliveryCalls).toEqual([{ caller_uuid: intent.caller_uuid, delivery_request_id: intent.delivery_request_id }])
+      }
+      if (boundary !== 'after send') expect(ad.batches).toEqual([])
+      ad.release()
+      await h.clock.advance(DELIVERY_ROW_POLL_MS)
+      if (!h.item().delivered) await h.step()
+      expect(ad.batches.flat().map(m => m.body)).toEqual([h.item().fixed!.parts[0]!])
+      expect(h.item().records.filter(r => r.kind === 'delivered')).toMatchObject([{ receipt: { path: 'agent-director:get-delivery', uuid: saved.delivery_request_id } }])
+      expect(h.item().records.filter(r => r.kind === 'submitted')).toEqual([saved])
+      expect(ad.admissions).toHaveLength(1)
+      expect(h.calls.sendKeysCalls).toHaveLength(1)
+      expect(h.notices()).toEqual([])
+    })
+    test(`${rig} ${timing}: legacy head and three successors keep Pair and completion order`, async () => {
+      const h = await fixture(rig, timing), seqs = [h.seq, await h.next(), await h.next(), await h.next()]
+      const ad = h.simulator()
+      const bodies = seqs.map(seq => h.queue().item('alpha', seq)!.fixed!.parts[0]!)
+      expect(new Set(bodies).size).toBe(4)
+      for (const seq of seqs) await h.step(seq)
+      expect(h.records().filter(r => r.kind === 'submitted').map(r => r.seq)).toEqual(seqs)
+      expect(ad.admissions.map(m => m.body)).toEqual(bodies)
+      expect(h.calls.sendKeysCalls.every(p => p.send_mode === (timing === 'after_turn' ? 'wait_turn' : 'steer_turn'))).toBe(true)
+      expect(ad.batches).toEqual([])
+      expect(ad.release().map(m => m.body)).toEqual(bodies)
+      await h.clock.advance(DELIVERY_ROW_POLL_MS)
+      for (const seq of seqs) if (!h.queue().item('alpha', seq)!.delivered) await h.step(seq)
+      expect(h.records().filter(r => r.kind === 'delivered').map(r => r.seq)).toEqual(seqs)
+      expect(ad.batches.flat().map(m => m.body)).toEqual(bodies)
+      expect(ad.admissions).toHaveLength(4)
+      expect(new Set(h.calls.sendKeysCalls.map(p => p.delivery_request_id)).size).toBe(4)
+      expect(h.calls.sendKeysCalls).toHaveLength(4)
+      expect(h.notices()).toEqual([])
+    })
+    test(`${rig} ${timing}: restart before intent reads a newly arrived legacy receipt`, async () => {
+      const h = await fixture(rig, timing), append = h.queue().append.bind(h.queue())
+      let interrupted = false
+      h.queue().append = async (key, record, keepGoing) => {
+        if (record.kind === 'submitted' && !interrupted) { interrupted = true; h.cancel(); throw Error('synthetic process loss') }
+        await append(key, record, keepGoing)
+      }
+      try { await h.step() } catch { /* cancellation */ }
+      expect(interrupted).toBe(true)
+      appendTranscript(h.path, [{ ...promptEntry(h.item().fixed!.parts[0]), uuid: 'late-legacy-receipt' }])
+      await h.restart(); await h.step()
+      expect(h.calls.sendKeysCalls).toEqual([])
+      expect(h.item().records.filter(r => r.kind === 'submitted')).toEqual([])
+      expect(h.item().records.filter(r => r.kind === 'delivered')).toMatchObject([{ receipt: { uuid: 'late-legacy-receipt' } }])
+      expect(h.notices()).toEqual([])
+    })
+  }
+  test.each([false, true])('engine: a decidable plain send waits silently for readiness (received=%p)', async received => {
+    const h = await fixture('engine')
+    if (received) appendTranscript(h.path, [promptEntry(h.item().fixed!.parts[0])])
+    h.engine!.p().connected = false
+    await h.step()
+    expect(h.notices()).toEqual([])
+    expect(h.calls.sendKeysCalls).toEqual([])
+    h.engine!.p().connected = true
+    await h.step()
+    expect(h.calls.sendKeysCalls).toHaveLength(received ? 0 : 1)
+    expect(h.item().records.filter(r => r.kind === (received ? 'delivered' : 'submitted'))).toHaveLength(1)
+    expect(h.notices()).toEqual([])
+  })
+  for (const timing of ['next_step', 'after_turn'] as const) {
+    test.each(['missing', 'malformed', 'unfinished', 'complete'] as const)(`engine repair 3: ${timing} requires every candidate (%s secondary)`, async mode => {
+      const h = await fixture('engine', timing), ad = h.simulator()
+      const secondary = join(h.engine!.root, 'secondary-candidate.jsonl')
+      h.row.prior_sessions = [{ session_id: 'saved-history', jsonl_path: secondary }]
+      if (mode === 'malformed') fs.writeFileSync(secondary, '{broken\n')
+      if (mode === 'unfinished') fs.writeFileSync(secondary, '{"unfinished":')
+      if (mode === 'complete') writeTranscript(secondary, endedTurn())
+      await h.step()
+      if (mode !== 'complete') {
+        expect(h.calls.sendKeysCalls).toEqual([])
+        expect(h.records().filter(r => r.kind === 'submitted')).toEqual([])
+        expect(h.notices()).toHaveLength(1)
+        expect(h.notices()[0]).toContain('will check it again')
+        // Replace damaged bytes atomically; appended data cannot repair an
+        // earlier malformed line. Keep this same engine/Launch throughout.
+        const replacement = join(h.engine!.root, 'repaired-secondary.jsonl')
+        writeTranscript(replacement, endedTurn()); fs.renameSync(replacement, secondary)
+        await h.clock.advance(DELIVERY_ROW_POLL_MS)
+      }
+      expect(h.notices()).toHaveLength(mode === 'complete' ? 0 : 1)
+      expect(h.records().filter(r => r.kind === 'submitted')).toHaveLength(1)
+      expect(h.calls.sendKeysCalls).toHaveLength(1)
+      expect(h.calls.sendKeysCalls[0]!.send_mode).toBe(timing === 'after_turn' ? 'wait_turn' : 'steer_turn')
+      expect(ad.admissions.map(m => m.body)).toEqual([h.item().fixed!.parts[0]!])
+      expect(ad.release().map(m => m.body)).toEqual([h.item().fixed!.parts[0]!])
+      await h.clock.advance(DELIVERY_ROW_POLL_MS * 2)
+      expect(h.item().records.filter(r => r.kind === 'delivered')).toHaveLength(1)
+      expect(h.calls.sendKeysCalls).toHaveLength(1)
+      expect(ad.admissions).toHaveLength(1)
+      expect(ad.batches.flat()).toHaveLength(1)
+      expect(h.notices()).toHaveLength(mode === 'complete' ? 0 : 1)
+    })
+    test.each([false, true])(`engine repair 2: ${timing} hold recovers on its scheduled check (received=%p)`, async received => {
+      const h = await fixture('engine', timing), next = await h.next()
+      h.script.sendKeysResult = cannedBusyResult({ class: 'delivered_confirmed', final: true })
+      fs.unlinkSync(h.path)
+      await h.step()
+      expect(h.notices()).toHaveLength(1)
+      expect(h.notices()[0]).toContain('will check it again')
+      expect(h.calls.sendKeysCalls).toEqual([])
+      expect(h.records().filter(r => r.kind === 'submitted' || r.kind === 'delivered')).toEqual([])
+      writeTranscript(h.path, endedTurn())
+      if (received) appendTranscript(h.path, [{ ...promptEntry(h.item().fixed!.parts[0]), uuid: 'repaired-receipt' }])
+      // No manual tick/advance helper: only the production-scheduled timer
+      // can revisit this head after its undecided-hold notice was posted.
+      await h.engine!.clock.advance(DELIVERY_ROW_POLL_MS)
+      const submitted = h.records().filter(r => r.kind === 'submitted')
+      expect(submitted.map(r => r.seq)).toEqual(received ? [next] : [h.seq, next])
+      expect(h.records().filter(r => r.kind === 'delivered').map(r => r.seq)).toEqual([h.seq, next])
+      expect(h.calls.sendKeysCalls).toHaveLength(received ? 1 : 2)
+      expect(h.calls.sendKeysCalls.every(p => p.send_mode === (timing === 'after_turn' ? 'wait_turn' : 'steer_turn'))).toBe(true)
+      const receipt = h.item().records.find(r => r.kind === 'delivered')
+      expect(receipt).toMatchObject({ receipt: received ? { path: h.path, uuid: 'repaired-receipt' } : { path: 'agent-director:get-delivery' } })
+      expect(h.engine!.events.filter(e => e.type === 'item-delivered').map(e => e.seq)).toEqual([h.seq, next])
+      await h.engine!.clock.advance(DELIVERY_ROW_POLL_MS * 2)
+      expect(h.notices()).toHaveLength(1)
+      expect(h.calls.sendKeysCalls).toHaveLength(received ? 1 : 2)
+      assertNoLeak(h.notices())
+    })
+    test(`engine repair 2: ${timing} full receipt waits for a later Launch`, async () => {
+      const h = await fixture('engine', timing), next = await h.next()
+      h.row.launch_started_at = '1970-01-01T00:00:00.000Z'
+      appendTranscript(h.path, [{ ...promptEntry(h.item().fixed!.parts[0]), uuid: 'same-life-receipt' }])
+      h.script.sendKeysResult = cannedBusyResult({ class: 'delivered_confirmed', final: true })
+      await h.step()
+      expect(h.notices()).toHaveLength(1)
+      expect(h.notices()[0]).toContain('will check it again')
+      expect(h.records().filter(r => r.kind === 'submitted' || r.kind === 'delivered')).toEqual([])
+      expect(h.calls.sendKeysCalls).toEqual([])
+      await h.engine!.clock.advance(DELIVERY_ROW_POLL_MS)
+      expect(h.records().filter(r => r.kind === 'submitted' || r.kind === 'delivered')).toEqual([])
+      h.row.launch_started_at = '1970-01-01T00:00:00.500Z'
+      await h.engine!.clock.advance(DELIVERY_ROW_POLL_MS)
+      expect(h.item().records.filter(r => r.kind === 'delivered')).toMatchObject([{ receipt: { uuid: 'same-life-receipt', path: h.path } }])
+      expect(h.records().filter(r => r.kind === 'submitted').map(r => r.seq)).toEqual([next])
+      expect(h.records().filter(r => r.kind === 'delivered').map(r => r.seq)).toEqual([h.seq, next])
+      expect(h.calls.sendKeysCalls).toHaveLength(1)
+      expect(h.notices()).toHaveLength(1)
+      assertNoLeak(h.notices())
+    })
+  }
 })
 
 
@@ -3985,7 +4310,7 @@ test('b.sj1 a durable-only covered block reports the exact blocked notice once a
   let h!: EngineHarness
   const client = makeStubClient({ ...calls, getFn: () => h.p().row })
   h = await harness({ clientFor: async () => client,
-    onCoveredBlocked: (key, _reason, ts) => notices.push(buildCoveredDeliveryBlockedNotice({ key }, ts)) })
+    onCoveredBlocked: (key, _reason, ts, _seq, kind) => notices.push(buildCoveredDeliveryBlockedNotice({ key }, ts, kind)) })
   h.p().row.busy_send = 'covered'
   const item = await h.accept('private durable block')
   await h.queue.append('alpha', { v: 1, kind: 'submission-blocked', seq: item.accepted.seq, attempt: 1, at: h.clock.now(), reason: 'cant_send:text_bytes' })
@@ -4017,7 +4342,7 @@ describe('b.cy9 R1 covered legacy reporting through the production engine', () =
       if (mode === 'missing client') Object.assign(client, { getDelivery: undefined })
       const options: Parameters<typeof makeEngineHarness>[0] = {
         clientFor: async () => client, inputHolds: disk.store,
-        onCoveredBlocked: (key, _reason, ts) => notices.push(buildCoveredDeliveryBlockedNotice({ key }, ts)),
+        onCoveredBlocked: (key, _reason, ts, _seq, kind) => notices.push(buildCoveredDeliveryBlockedNotice({ key }, ts, kind)),
         onSubmissionUnconfirmed: (...args) => { custody.push(args) },
         onRow: () => mode === 'onRow hold',
       }
@@ -4044,7 +4369,8 @@ describe('b.cy9 R1 covered legacy reporting through the production engine', () =
         const history = custodyRecords()
         for (let run = 0; run < 2; run++) {
           await h.tick(); await h.advance(3000)
-          expect(notices).toEqual(Array.from({ length: run + 1 }, () => buildCoveredDeliveryBlockedNotice({ key: 'alpha' }, item.accepted.ts)))
+          expect(notices).toEqual(Array.from({ length: run + 1 }, () => buildCoveredDeliveryBlockedNotice({ key: 'alpha' }, item.accepted.ts,
+            mode === 'durable plain' ? 'receipt-undecided' : 'unknown-outcome')))
           expect(notices.at(-1)).toContain(item.accepted.ts)
           expect(notices.at(-1)).not.toContain('abandon-message')
           expect(notices.at(-1)).toContain('held-legacy entry in docs/troubleshooting.md')
