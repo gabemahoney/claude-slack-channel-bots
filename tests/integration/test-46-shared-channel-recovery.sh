@@ -43,12 +43,28 @@ head_only() {
 }
 wait_until 30 'head not in flight or tail overtook it' head_only
 crash
+restart_at="$(date +%s%3N)"
 start
 head_only || fail 'restart let tail overtake unreceipted head'
 head_release="$(shared_stub_permission receipt "${WORK[p]}" "${KEY[p]}")"
-reconnect_after_receipt p "${head_release}"
-tail_release="$(shared_stub_permission receipt "${WORK[p]}" "${KEY[p]}")"
-if jq -e '.wake_ended == false' <<< "${head_release}" > /dev/null; then reconnect_after_receipt p "${tail_release}"; fi
+tail_released="$(reconnect_after_receipt p "${head_release}" "${restart_at}")"
+if [[ "${tail_released}" == false ]]; then
+    tail_release="$(shared_stub_permission receipt "${WORK[p]}" "${KEY[p]}")"
+    if jq -e '.wake_ended == false' <<< "${head_release}" > /dev/null; then
+        reconnect_after_receipt p "${tail_release}" "${restart_at}" complete > /dev/null
+    fi
+elif [[ "${tail_released}" != true ]]; then fail 'invalid tail release observation'; fi
+drain p
+# Following work must reach the replacement, including when AD gave the
+# pre-crash Held tail to the old worker with no live Slack MCP session.
+following_ts="$(scenario_ts)"; following_text="$(scenario_text after-covered-reconnect)"
+ack "$(push p "${A}" "${following_ts}" "${following_text}")"
+accepted p "${A}" "${following_ts}" receive_all_shared "${following_text}"
+following_release="$(shared_stub_permission receipt "${WORK[p]}" "${KEY[p]}")"
+if jq -e '.covered == true' <<< "${head_release}" > /dev/null; then
+    jq -e --argjson old "${head_release}" '.pid > 0 and .pid != $old.pid' <<< "${following_release}" > /dev/null \
+        || fail 'following work did not reach the replacement worker'
+fi
 drain p
 
 # Phase 2: independent authenticated P/Q envelope failure/replay. Each row
