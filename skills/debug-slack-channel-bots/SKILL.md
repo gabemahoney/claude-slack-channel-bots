@@ -4595,17 +4595,24 @@ CSCB requires one confirmation after the settle interval T, measured from
 the first response's completion; at zero it reads again immediately. An
 unknown settle value uses agent-director's documented maximum, 60000 ms.
 If the confirmation or a later qualification read is still pending without
-a valid start, further reads require T > 0 and agent-director's
+a valid start, further state confirmations require T > 0 and agent-director's
 `state_changed_at` X to be a valid instant after the epoch with
 `invokedAt - X < T`, where `invokedAt` is the time that read was issued.
+
+When a status confirmation lacks the raw-change timestamp, CSCB may fetch
+it once with `get`, only at positive T and within the elapsed cap. The
+timestamp is compared with that status confirmation's invocation time;
+the get's state does not decide the hold.
 
 Each extension waits until X + T (or reads immediately if that time has
 passed), then checks the new answer's evidence. No new wait starts after
 more than 60000 ms from the first response's completion; a wait started at
 or before that cap may finish later. Only the final answer decides the hold.
 
-Missing, epoch, invalid or old raw-change timestamps add no read, so a stuck
-row still latches after two reads; zero also needs only its confirmation.
+Missing, epoch, invalid or old timestamp evidence permits no further state
+confirmation. A stuck get-based row takes two gets; a stuck status-based
+row takes `status/status/get` at positive T when the cap permits the
+evidence get, or `status/status` at zero.
 These rules govern the server's qualified recovery and delivery checks,
 including startup's own-row inspection and the held-persona check below;
 bare cleanup/teardown checks and CLI reads keep their separate budgets.
