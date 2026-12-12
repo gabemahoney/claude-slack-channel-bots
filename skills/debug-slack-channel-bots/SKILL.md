@@ -6479,7 +6479,7 @@ agent-director get --instance-id <id>
 | Line | Meaning |
 |---|---|
 | `[slack] teardownBots: no spawn row for persona "<name>" (key=<key>) — skipping`, `[slack] teardownBots: persona "<name>" (key=<key>) already terminal (state=<state>) — skipping` | `stop --stop-bots` or `clean_restart` found no instance for the persona, or a finished one: it counts as stopped. On the terminal for `stop --stop-bots`, in `clean_restart.log` for `clean_restart`. Nothing. |
-| `[slack] teardownBots: Warning: pause was not fenced for persona "<name>" (key=<key>) (instance="cscb_<key>"); a message being handed over at that moment may not arrive` | Emitted once immediately before plain-pause fallback on a version supporting conditional pause, naming the bot and instance; a retried plain pause does not repeat it. On stderr for `stop --stop-bots`, in `clean_restart.log` for either restart form. A concurrent hand-over can be lost even if CSCB records delivery; it is not automatically resent. An older, unknown or unparseable version starts with plain pause and emits no fallback warning. This warning adds no Slack post or startup-error class. |
+| `[slack] teardownBots: Warning: pause was not fenced for persona "<name>" (key=<key>) (instance="cscb_<key>"); a message being handed over at that moment may not arrive` | Emitted once for a covered bot when `not_waiting` / `turn_pending` refusals select plain-pause fallback, naming the bot and instance: the fallback cannot fence its hand-overs. A retried plain pause does not repeat it. Uncovered, pending or unknown-coverage rows start with plain pause silently; an `agent_not_covered` refusal also switches silently because there is no covered hand-over to fence. On stderr for `stop --stop-bots`, in `clean_restart.log` for either restart form. A concurrent hand-over can be lost even if CSCB records delivery; it is not automatically resent. An older, unknown or unparseable version starts with plain pause and emits no fallback warning. This warning adds no Slack post or startup-error class. |
 | `[slack] delivery persona=<key>: wait_turn_raced: hand-over is unconfirmed; the agent may not have taken it in; CSCB records it delivered and will not resend it automatically` | Info in `server.log`: the hand-over is unconfirmed. CSCB records this Final as delivered without proving take-in or blocking delivery. CSCB does not resend it. Failed or blocked hand-overs keep their error logging. |
 | `[slack] teardownBots: pause failed for persona "<name>" (key=<key>) — escalating to kill: <description>` | The pause was refused for a reason that leads on to the force-kill (the session already gone, the bot still launching, a pause timeout, exhausted shared pause slots, or an answer the teardown gives no other meaning). Nothing: the force-kill's lines follow. |
 | `[slack] teardownBots: persona "<name>" (key=<key>) exited cleanly in <ms>ms`, `[slack] teardownBots: persona "<name>" (key=<key>) force-killed after <ms>ms` | The persona was stopped, after its pause or by the force-kill (after a refused pause, or at `exit_timeout`; `clean_restart <bot>…` never force-kills after a successful pause). Nothing. |
@@ -6803,19 +6803,22 @@ persona in configuration order.
 **How the pause and the force-kill decide.** Both commands share this one
 bot teardown, and the other personas are still torn down when one fails.
 
-- **Initial pause:** versions supporting conditional pause get
-  `only_if_waiting: true`; a waiting bot pauses immediately. Older, unknown
-  or unparseable versions get a plain initial pause without a fallback
-  warning, extra call or extra slot. Lack of flag support alone causes no kill.
+- **Initial pause:** a fresh agent-director row reported covered and not
+  `pending` gets `only_if_waiting: true` on a supporting version; a waiting
+  covered bot pauses immediately. Uncovered, pending or unknown-coverage rows,
+  and older, unknown or unparseable versions, get a plain initial pause without
+  a fallback warning, extra call or extra slot. Lack of flag support alone causes no kill.
   On the supported path, structured `not_waiting` / `turn_pending` refusals
   in slot 1 get call 2 conditional after 2 s; a refusal in slot 2 selects
   call 3 plain after 2 s, even if slot 1 was UNAVAILABLE.
-  `agent_not_covered` switches to plain pause in the next available slot
-  without waiting. UNAVAILABLE retries share those three
+  `agent_not_covered` switches silently to plain pause in the next available
+  slot without waiting, covering a change in coverage after the row read.
+  UNAVAILABLE retries share those three
   slots and keep the current pause mode; there is no fourth call or read
   between them. A retry still standing after slot 3 leads to checked kill.
-  Supported-version plain fallback emits the [unfenced-pause warning](#other-lines-you-may-see)
-  once; a successful conditional pause fences new hand-overs, while plain
+  Plain fallback after covered waiting/turn refusals emits the
+  [unfenced-pause warning](#other-lines-you-may-see) once; a successful conditional
+  pause fences new hand-overs, while plain
   fallback cannot.
 - **A refused pause leads on to the force-kill**, the row kept, when the
   session is already gone; when the three shared pause slots are exhausted;
@@ -6881,7 +6884,7 @@ and E is `exit_timeout`, both in seconds; neither bound is extended by fallback.
 Only some steps print lines of their own: the force-kill's try, read and
 end lines (under [A kill that is tried again](#a-kill-that-is-tried-again))
 and `[slack] teardownBots: pause failed for persona <ref> — escalating to
-kill: …`, plus the warning before the first plain fallback. A failure line
+kill: …`, plus the warning before a covered waiting/turn-refusal plain fallback. A failure line
 with no kill lines before it came from the state read, the pause or the poll.
 These lines are on the terminal for `stop --stop-bots`, in `clean_restart.log` for
 `clean_restart`.

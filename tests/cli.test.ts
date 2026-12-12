@@ -196,6 +196,7 @@ import {
   PRECHECK_CALL_READ_PANE,
   PRECHECK_TRIES,
   PRECHECK_TRY_SPACING_MS,
+  PRECHECK_VERDICT_SKIP,
   TEARDOWN_KILL_OPTIONS,
   TEARDOWN_POLL_FIRST_WAIT_MS,
   TEARDOWN_POLL_MAX_WAIT_MS,
@@ -586,11 +587,14 @@ interface Overrides {
   initLogging?: (path: string) => void
   /** Answers each `initClient` call, given the call timeout and the gate options it received. */
   initClient?: (callTimeoutMs: number, gateOptions?: InitClientGateOptions) => Promise<void>
-  /** The precheck's `get`; default a live `waiting` row with no note ({@link LIVE_ROW}). */
+  /** The precheck get, also used by teardown when no teardownRead script is given. */
   directorGet?: (id: string) => Promise<PrecheckRow | null>
   /** The precheck's `read-pane`; default a pane ({@link FAKE_PANE}). */
   directorReadPane?: (id: string, nLines: number) => Promise<void>
-  directorStatus?: (id: string) => Promise<{ state: string } | null>
+  /** Script shared by teardown's initial get and later status reads. */
+  teardownRead?: (id: string) => Promise<PrecheckRow | null>
+  /** Production adapter, when composing createDirectorOps. */
+  directorStatus?: CliDeps['directorStatus']
   directorPause?: (id: string) => Promise<void>
   /** The teardown's kill; default the Phase 1 success with a kill sent (`cannedKillResult(true)`). */
   directorKill?: (id: string) => Promise<unknown>
@@ -645,8 +649,13 @@ interface Bundle {
   closedFds: number[]
   logInits: string[]
   loadPaths: string[]
-  /** The id of each precheck `get`, in call order. */
+  /** The id of each `get`, in call order (precheck and teardown). */
   getCalls: string[]
+  /** Only precheck gets, including retries. */
+  precheckGetCalls: string[]
+  /** Teardown get and subsequent status reads, with matching start times. */
+  stateReadCalls: string[]
+  stateReadCallTimes: number[]
   /** The id and line count of each precheck `read-pane`, in call order. */
   readPaneCalls: Array<[id: string, nLines: number]>
   /**
@@ -690,6 +699,10 @@ function makeDeps(o: Overrides = {}): Bundle {
   const clock = createFakeClock()
   currentClock = clock
   const getCalls: string[] = []
+  const precheckGetCalls: string[] = []
+  const prechecked = new Set<string>()
+  const stateReadCalls: string[] = []
+  const stateReadCallTimes: number[] = []
   const readPaneCalls: Bundle['readPaneCalls'] = []
   const directorCallTimes: Bundle['directorCallTimes'] = []
   /** Record one director call in the event order with its fake-clock time, then take `callMs` on the fake clock. */
@@ -811,8 +824,22 @@ function makeDeps(o: Overrides = {}): Bundle {
       : {}),
     directorGet: async (id) => {
       getCalls.push(id)
+      const at = clock.now()
       await directorCall(`${PRECHECK_CALL_GET}:${id}`)
-      return o.directorGet ? o.directorGet(id) : LIVE_ROW
+      if (prechecked.has(id)) {
+        stateReadCalls.push(id)
+        stateReadCallTimes.push(at)
+        return o.teardownRead ? o.teardownRead(id) : o.directorGet ? o.directorGet(id) : null
+      }
+      precheckGetCalls.push(id)
+      try {
+        const row = o.directorGet ? await o.directorGet(id) : LIVE_ROW
+        prechecked.add(id)
+        return row
+      } catch (error) {
+        if (precheckVerdictOf({ call: PRECHECK_CALL_GET, error }).kind === PRECHECK_VERDICT_SKIP) prechecked.add(id)
+        throw error
+      }
     },
     directorReadPane: async (id, nLines) => {
       readPaneCalls.push([id, nLines])
@@ -821,8 +848,10 @@ function makeDeps(o: Overrides = {}): Bundle {
     },
     directorStatus: async (id) => {
       statusCalls.push(id)
+      stateReadCalls.push(id)
+      stateReadCallTimes.push(clock.now())
       await directorCall(`status:${id}`)
-      return o.directorStatus ? o.directorStatus(id) : null
+      return o.teardownRead ? o.teardownRead(id) : o.directorStatus ? o.directorStatus(id) : null
     },
     directorPause: async (id) => {
       pauseCalls.push(id)
@@ -849,7 +878,7 @@ function makeDeps(o: Overrides = {}): Bundle {
   }
   return {
     deps, clock, exitCodes, exitTimes, spawnCalls, daemonSpawns, logOpens, closedFds, logInits, loadPaths,
-    getCalls, readPaneCalls, directorCallTimes, statusCalls, pauseCalls, killCalls,
+    getCalls, precheckGetCalls, stateReadCalls, stateReadCallTimes, readPaneCalls, directorCallTimes, statusCalls, pauseCalls, killCalls,
     serverSignals, events, initClientCalls, initClientGates, configFileLoads, credentialsRuns, credentialsEnvs, unlinked, dialCalls,
     get startServerCalled() { return startServerCalled },
   }
@@ -937,10 +966,15 @@ function expectRestarted(b: Bundle, lists = 1): void {
   expect(b.events.lastIndexOf(LIST_CALL)).toBeLessThan(b.events.indexOf('spawnSync:start'))
 }
 
+/** All teardown row reads, including its first get, for one persona. */
+function stateReadTimesOf(b: Bundle, id: string): number[] {
+  return b.stateReadCallTimes.filter((_, index) => b.stateReadCalls[index] === id)
+}
+
 /** The precheck made exactly one `get` and one one-line `read-pane` of each of `ids`, and of no other instance. */
 function expectOnePrecheckEach(b: Bundle, ids: readonly string[]): void {
   const sorted = [...ids].sort()
-  expect([...b.getCalls].sort()).toEqual(sorted)
+  expect([...b.precheckGetCalls].sort()).toEqual(sorted)
   expect([...b.readPaneCalls].sort(([a], [c]) => a.localeCompare(c))).toEqual(sorted.map((id) => [id, PROBE_PANE_READ_LINES]))
 }
 
@@ -1244,8 +1278,8 @@ describe('shared config path', () => {
     const b = makeLiveStopDeps()
     await expect(createCli(b.deps).stop({ stopBots: true })).rejects.toBeInstanceOf(ExitError)
     expect(b.loadPaths).toEqual([configPath, configPath])
-    expect(b.getCalls).toEqual([opsId()])
-    expect(b.statusCalls).toEqual([opsId()])
+    expect(b.getCalls).toEqual([opsId(), opsId()])
+    expect(b.stateReadCalls).toEqual([opsId()])
   })
 
   test('stop honours the config\'s stop_timeout: 0 sends SIGKILL right after SIGTERM to a server that stays up', async () => {
@@ -1268,8 +1302,8 @@ describe('shared config path', () => {
 
     const ids = [personaInstanceId(personaKey(ALPHA.name)), personaInstanceId(personaKey(BETA.name))]
     expectOnePrecheckEach(b, ids)
-    expect(new Set(b.statusCalls)).toEqual(new Set(ids))
-    expect(b.statusCalls).toHaveLength(2)
+    expect(new Set(b.stateReadCalls)).toEqual(new Set(ids))
+    expect(b.stateReadCalls).toHaveLength(2)
     expect(startedServer(b)).toBe(true)
   })
 
@@ -1424,13 +1458,13 @@ describe('stop — server.port is removed with the PID file', () => {
   })
 
   test('stop --stop-bots over a stale PID removes the PID file and server.port, and tears the persona down as before', async () => {
-    const b = makeStopDeps({ directorStatus: async () => ({ state: 'ended' }) })
+    const b = makeStopDeps({ teardownRead: async () => ({ state: 'ended' }) })
 
     await expect(createCli(b.deps).stop({ stopBots: true })).rejects.toBeInstanceOf(ExitError)
 
     expect([...b.unlinked].sort()).toEqual(bothFiles())
     expectOnePrecheckEach(b, [opsId()])
-    expect(b.statusCalls).toEqual([opsId()])
+    expect(b.stateReadCalls).toEqual([opsId()])
     expect(b.exitCodes).toEqual([0])
     assertNoLeak({ stderr, exitCodes: b.exitCodes }, 'stop --stop-bots (stale PID)')
   })
@@ -1537,7 +1571,7 @@ describe('last-applied record', () => {
   test.each([false, true])('stop --stop-bots retains refused applied identities (all refused=%s)', async all => {
     writeRefusedRecord(all)
     const b = makeDeps({ serverPid: 4242, isProcessRunning: goneAfterFirstCheck(), loadConfig: appliedLoader,
-      directorStatus: waitingThenEnded(), initClient: async () => {} })
+      teardownRead: waitingThenEnded(), initClient: async () => {} })
     await runStopBots(b)
     const ids = [alphaId(), betaId()].sort()
     expectOnePrecheckEach(b, ids)
@@ -1549,7 +1583,7 @@ describe('last-applied record', () => {
   test.each([false, true])('clean_restart --server excludes refused applied identities (all refused=%s)', async all => {
     writeRefusedRecord(all)
     const b = makeDeps({ serverPid: 4242, isProcessRunning: goneAfterFirstCheck(), loadConfig: appliedLoader,
-      directorStatus: waitingThenEnded(), initClient: async () => {} })
+      teardownRead: waitingThenEnded(), initClient: async () => {} })
     await runCleanRestart(b)
     const ids = all ? [] : [betaId()]
     expectOnePrecheckEach(b, ids)
@@ -1563,7 +1597,7 @@ describe('last-applied record', () => {
     writeRefusedRecord(false)
     const refusal = appliedLoader(configPath).personas[0]!
     if (refusal.agentStatus !== 'refused') throw new Error('expected refused fixture')
-    const b = makeDeps({ serverPid: 4242, isProcessRunning: () => true, loadConfig: appliedLoader, directorStatus: waitingThenEnded(), initClient: async () => {} })
+    const b = makeDeps({ serverPid: 4242, isProcessRunning: () => true, loadConfig: appliedLoader, teardownRead: waitingThenEnded(), initClient: async () => {} })
     await expect(createCli(b.deps).clean_restart(mixed ? [ALPHA.name, BETA.name, ALPHA.name] : [ALPHA.name])).rejects.toBeInstanceOf(ExitError)
     expect(b.exitCodes).toEqual([1])
     expect(stderr.join('\n')).toContain(refusal.refusal.message)
@@ -1598,7 +1632,7 @@ describe('last-applied record', () => {
       serverPid: 4242,
       isProcessRunning: goneAfterFirstCheck(),
       loadConfig: appliedLoader,
-      directorStatus: waitingThenEnded(),
+      teardownRead: waitingThenEnded(),
       initClient: async () => { /* gate ok */ },
     })
 
@@ -1608,7 +1642,7 @@ describe('last-applied record', () => {
     // one get and one one-line read-pane of each persona of the configuration the server runs.
     expectOnePrecheckEach(b, ids)
     // exit_timeout 0: no status poll after the pause, straight to kill.
-    expect([...b.statusCalls].sort()).toEqual(ids)
+    expect([...b.stateReadCalls].sort()).toEqual(ids)
     expect([...b.pauseCalls].sort()).toEqual(ids)
     expect([...b.killCalls].sort()).toEqual(ids)
     expect(b.directorCallTimes.map(([call]) => call).filter((call) => call.endsWith(gammaId()))).toEqual([])
@@ -1666,7 +1700,7 @@ describe('last-applied record', () => {
       serverPid: 4242,
       isProcessRunning: goneAfterFirstCheck(),
       loadConfig: appliedLoader,
-      directorStatus: waitingThenEnded(),
+      teardownRead: waitingThenEnded(),
       initClient: async () => { /* gate ok */ },
     })
 
@@ -1691,7 +1725,7 @@ describe('last-applied record', () => {
       serverPid: 4242,
       isProcessRunning: goneAfterFirstCheck(),
       loadConfig: appliedLoader,
-      directorStatus: waitingThenEnded(),
+      teardownRead: waitingThenEnded(),
     })
     const before = snapshotTree() // after makeDeps, so the PID file is in it
 
@@ -1770,7 +1804,7 @@ describe('last-applied record', () => {
       serverPid: 4242,
       isProcessRunning: goneAfterFirstCheck(),
       loadConfig: appliedLoader,
-      directorStatus: waitingThenEnded(),
+      teardownRead: waitingThenEnded(),
     })
 
     await run(b)
@@ -1799,7 +1833,7 @@ describe('last-applied record', () => {
 
   test('clean_restart with a malformed record: exit 1 naming the record with the preservation and recovery hint, no client built, no teardown, no fallback to config.json, never starts', async () => {
     writeMalformedRecord()
-    const b = makeDeps({ loadConfig: appliedLoader, directorStatus: waitingThenEnded(), initClient: async () => { /* gate ok */ } })
+    const b = makeDeps({ loadConfig: appliedLoader, teardownRead: waitingThenEnded(), initClient: async () => { /* gate ok */ } })
 
     await expect(createCli(b.deps).clean_restart(['--server'])).rejects.toBeInstanceOf(ExitError)
 
@@ -1819,7 +1853,7 @@ describe('last-applied record', () => {
       serverPid: 4242,
       isProcessRunning: goneAfterFirstCheck(),
       loadConfig: appliedLoader,
-      directorStatus: waitingThenEnded(),
+      teardownRead: waitingThenEnded(),
       initClient: async () => { /* gate ok */ },
     })
 
@@ -1913,7 +1947,7 @@ describe('last-applied record', () => {
     'clean_restart (%s) where that file is %s: exit 1 at once with "cannot be read" wording, no teardown, no fallback, never starts',
     async (_label, _kindLabel, source, kind, code) => {
       const f = makeNonRegular(source, kind, code)
-      const b = makeDeps({ loadConfig: f.loader, directorStatus: waitingThenEnded() })
+      const b = makeDeps({ loadConfig: f.loader, teardownRead: waitingThenEnded() })
 
       await expect(createCli(b.deps).clean_restart(['--server'])).rejects.toBeInstanceOf(ExitError)
 
@@ -1938,7 +1972,7 @@ describe('last-applied record', () => {
         serverPid: 4242,
         isProcessRunning: goneAfterFirstCheck(),
         loadConfig: f.loader,
-        directorStatus: waitingThenEnded(),
+        teardownRead: waitingThenEnded(),
       })
 
       await expect(createCli(b.deps).stop({ stopBots: true })).rejects.toBeInstanceOf(ExitError)
@@ -2420,10 +2454,10 @@ describe('persona-set teardown', () => {
   test.each([
     ['clean_restart', (b: Bundle) => createCli(b.deps).clean_restart(['--server'])],
     ['stop --stop-bots', (b: Bundle) => createCli(b.deps).stop({ stopBots: true }).catch((e) => { if (!(e instanceof ExitError)) throw e })],
-  ])('%s: two personas (two channels; zero channels with DMs) each get one get, one one-line read-pane, one status, pause and kill on cscb_<key>, none by channel', async (_name, run) => {
+  ])('%s: two personas (two channels; zero channels with DMs) each get a precheck get, one one-line read-pane, a teardown get, pause and kill on cscb_<key>, none by channel', async (_name, run) => {
     const b = makeStopDeps({
       config: twoPersonas(),
-      directorStatus: async () => ({ state: 'waiting' }),
+      teardownRead: async () => ({ state: 'waiting' }),
       directorPause: async () => { throw errTmuxSendKeys() }, // GONE: escalate → one kill each
     })
 
@@ -2431,7 +2465,7 @@ describe('persona-set teardown', () => {
 
     const ids = [alphaId(), betaId()].sort()
     expectOnePrecheckEach(b, ids)
-    expect([...b.statusCalls].sort()).toEqual(ids)
+    expect([...b.stateReadCalls].sort()).toEqual(ids)
     expect([...b.pauseCalls].sort()).toEqual(ids)
     expect([...b.killCalls].sort()).toEqual(ids)
     const channelIds = [...ALPHA.channels.map((c) => c.id)]
@@ -2442,21 +2476,21 @@ describe('persona-set teardown', () => {
   })
 
   test('the instance ID is cscb_<key>, never the persona name or its channel', async () => {
-    const b = makeDeps({ directorStatus: async () => ({ state: 'ended' }) })
+    const b = makeDeps({ teardownRead: async () => ({ state: 'ended' }) })
     await createCli(b.deps).clean_restart(['--server'])
     expect(personaKey(OPS_NAME)).not.toBe(OPS_NAME) // precondition: name ≠ key
     expectOnePrecheckEach(b, [opsId()])
-    expect(b.statusCalls).toEqual([opsId()])
+    expect(b.stateReadCalls).toEqual([opsId()])
   })
 
   test('an absent row logs the persona reference ("<name>" (key=<key>)) and skips', async () => {
-    const b = makeDeps({ directorStatus: async () => null })
+    const b = makeDeps({ teardownRead: async () => null })
     await createCli(b.deps).clean_restart(['--server'])
     expect(stderr).toContain(`[slack] teardownBots: no spawn row for persona ${renderPersonaRef(OPS_NAME, personaKey(OPS_NAME))} — skipping`)
   })
 
   test('clean_restart with an empty personas array: no director call, still stops and starts', async () => {
-    const b = makeDeps({ config: makeMultiPersonaConfig([], root), directorStatus: async () => ({ state: 'waiting' }) })
+    const b = makeDeps({ config: makeMultiPersonaConfig([], root), teardownRead: async () => ({ state: 'waiting' }) })
     await createCli(b.deps).clean_restart(['--server'])
     expect(b.directorCallTimes).toEqual([]) // no get, read-pane, status, pause or kill
     expect(b.spawnCalls.map((c) => c.args.at(-1))).toEqual(['stop', 'start'])
@@ -2464,7 +2498,7 @@ describe('persona-set teardown', () => {
   })
 
   test('stop --stop-bots with an empty personas array: no director call, server stop exit 0', async () => {
-    const b = makeStopDeps({ config: makeMultiPersonaConfig([], root), directorStatus: async () => ({ state: 'waiting' }) })
+    const b = makeStopDeps({ config: makeMultiPersonaConfig([], root), teardownRead: async () => ({ state: 'waiting' }) })
     await expect(createCli(b.deps).stop({ stopBots: true })).rejects.toBeInstanceOf(ExitError)
     expect(b.directorCallTimes).toEqual([]) // no get, read-pane, status, pause or kill
     expect(b.exitCodes).toEqual([0])
@@ -2474,7 +2508,7 @@ describe('persona-set teardown', () => {
     const alphaError = errCallTimeout('status')
     const b = makeDeps({
       config: twoPersonas(),
-      directorStatus: async (id) => {
+      teardownRead: async (id) => {
         if (id === alphaId()) throw alphaError
         return { state: 'waiting' }
       },
@@ -2503,7 +2537,7 @@ describe('persona-set teardown', () => {
   test('a pause answering UNAVAILABLE on every try and then its escalation kill failing, with errors carrying fake tokens — the pause and teardown lines name each error with its message redacted; clean_restart exits 1 and, agent-director answering, starts the server again; nothing logged leaks', async () => {
     const killError = new AgentDirectorError('kill', 'ErrKillBroken', `kill refused (${sentinelInMessage('kill', APP_TOKEN_PREFIX)})`)
     const b = makeDeps({
-      directorStatus: async () => ({ state: 'waiting' }),
+      teardownRead: async () => ({ state: 'waiting' }),
       // A plain Error is UNAVAILABLE: the pause is tried PRECHECK_TRIES times, then escalates.
       directorPause: async () => {
         throw Object.assign(new Error(`pause refused (${sentinelInMessage('pause')})`), { code: 'ECONNRESET', note: LEAK_SENTINEL })
@@ -2531,7 +2565,7 @@ describe('persona-set teardown', () => {
     const killError = Object.assign(new Error(`kill refused (${sentinelInMessage('kill')})`), { code: 'ECONNRESET', note: LEAK_SENTINEL })
     const b = makeDeps({
       config: opsConfig({ exit_timeout: 0 }),
-      directorStatus: async () => ({ state: 'waiting' }),
+      teardownRead: async () => ({ state: 'waiting' }),
       directorPause: async () => { /* pause succeeds */ },
       directorKill: async () => { throw killError },
     })
@@ -2543,7 +2577,7 @@ describe('persona-set teardown', () => {
     expect(b.pauseCalls).toEqual([opsId()])
     // A plain Error is UNAVAILABLE: tried KILL_RETRY_TRIES times, one status read before each further try.
     expect(b.killCalls).toEqual(Array.from({ length: KILL_RETRY_TRIES }, opsId))
-    expect(b.statusCalls).toEqual(Array.from({ length: 1 + (KILL_RETRY_TRIES - 1) }, opsId)) // the state read, then one read between each pair of tries
+    expect(b.stateReadCalls).toEqual(Array.from({ length: 1 + (KILL_RETRY_TRIES - 1) }, opsId)) // the state read, then one read between each pair of tries
     expect(line('kill failed').map((l) => l.split(' at ')[0])).toEqual([
       `[slack] teardownBots: kill failed for persona ${ref}: Error code=ECONNRESET message="kill refused (${REDACTED_SENTINEL_TAIL})"`,
     ])
@@ -2567,7 +2601,7 @@ describe('clean_restart', () => {
     const b = makeDeps({ serverPid: 4242, isProcessRunning: () => true, config: opsConfig({ exit_timeout: 2 }),
       directorGet: async () => ({ state: 'waiting' }),
       directorPause: async () => { paused = true },
-      directorStatus: async () => {
+      teardownRead: async () => {
         if (!paused) return { state: 'waiting' }
         if (!terminalRead) { terminalRead = true; return { state: terminal } }
         return { state: 'waiting' }
@@ -2586,7 +2620,7 @@ describe('clean_restart', () => {
     const b = makeDeps({ serverPid: 4242, isProcessRunning: () => true, config: opsConfig({ exit_timeout: 2 }),
       directorGet: async () => old,
       directorPause: async () => { throw errSpawnNotPausable('pause', 'pause_in_progress') },
-      directorStatus: async () => { reads++; return reads <= 2 ? old : reads === 3 ? (terminal === 'absent' ? null : { state: terminal }) : { state: 'waiting', launch_started_at: '2026-11-14T00:00:00Z' } },
+      teardownRead: async () => { reads++; return reads <= 2 ? old : reads === 3 ? (terminal === 'absent' ? null : { state: terminal }) : { state: 'waiting', launch_started_at: '2026-11-14T00:00:00Z' } },
     })
     await settled(createCli(b.deps).clean_restart([OPS_NAME]))
     expect(reads).toBeGreaterThanOrEqual(4)
@@ -2598,7 +2632,7 @@ describe('clean_restart', () => {
   test.each([0, 1] as const)('b.r6d C1 underway unchanged live launch at exit_timeout=%s uses checked kill', async exit_timeout => {
     const old = { state: 'waiting', launch_started_at: SAMPLE_LAUNCH_START_DEFAULT }
     const b = makeDeps({ serverPid: 4242, isProcessRunning: () => true, config: opsConfig({ exit_timeout }),
-      directorGet: async () => old, directorStatus: async () => old,
+      directorGet: async () => old, teardownRead: async () => old,
       directorPause: async () => { throw errSpawnNotPausable('pause', 'pause_in_progress') },
     })
     await settled(createCli(b.deps).clean_restart([OPS_NAME]))
@@ -2609,21 +2643,21 @@ describe('clean_restart', () => {
     const old = { state: 'waiting', ...(known ? { launch_started_at: SAMPLE_LAUNCH_START_DEFAULT } : {}) }
     let reads = 0
     const b = makeDeps({ serverPid: 4242, isProcessRunning: () => true, config: opsConfig({ exit_timeout: 1 }),
-      directorGet: async () => old, directorStatus: async () => ++reads === 1 ? old : { state: 'waiting', launch_started_at: '2026-11-14T00:00:00Z' },
+      directorGet: async () => old, teardownRead: async () => ++reads === 1 ? old : { state: 'waiting', launch_started_at: '2026-11-14T00:00:00Z' },
       directorPause: async () => { throw errSpawnNotPausable('pause', 'pause_in_progress') },
     })
     await settled(createCli(b.deps).clean_restart([OPS_NAME]))
     expect(b.killCalls).toEqual(known ? [] : [opsId()])
   })
   test('b.r6d C1 successful pause retains zero-timeout next-life shortcut', async () => {
-    const b = makeDeps({ serverPid: 4242, isProcessRunning: () => true, config: opsConfig({ exit_timeout: 0 }), directorStatus: async () => ({ state: 'waiting' }) })
+    const b = makeDeps({ serverPid: 4242, isProcessRunning: () => true, config: opsConfig({ exit_timeout: 0 }), teardownRead: async () => ({ state: 'waiting' }) })
     await settled(createCli(b.deps).clean_restart([OPS_NAME]))
     expect(b.pauseCalls).toEqual([opsId()]); expect(b.killCalls).toEqual([])
   })
   test('genuinely-absent row (null) skips quietly and clean_restart still starts', async () => {
-    const b = makeDeps({ directorStatus: async () => null })
+    const b = makeDeps({ teardownRead: async () => null })
     await createCli(b.deps).clean_restart(['--server'])
-    expect(b.statusCalls).toEqual([opsId()])
+    expect(b.stateReadCalls).toEqual([opsId()])
     expect(b.pauseCalls).toEqual([])
     expect(b.killCalls).toEqual([])
     // Absent-row (null) → skip + proceed; AD error (throw) → loud abort (below).
@@ -2632,7 +2666,7 @@ describe('clean_restart', () => {
   })
 
   test('skips personas already in terminal state', async () => {
-    const b = makeDeps({ directorStatus: async () => ({ state: 'ended' }) })
+    const b = makeDeps({ teardownRead: async () => ({ state: 'ended' }) })
     await createCli(b.deps).clean_restart(['--server'])
     expect(b.pauseCalls).toEqual([])
   })
@@ -2687,7 +2721,7 @@ describe('clean_restart — --server or the named bots', () => {
     return {
       overrides: {
         directorGet: async (id) => read(id),
-        directorStatus: async (id) => read(id),
+        teardownRead: async (id) => read(id),
         directorList: async () =>
           [otherId(), callerId()].map((id) => cannedListRow({ instance_id: id, ...read(id) } as Partial<ListedRow> & { instance_id: string })),
         directorPause: async (id) => {
@@ -2730,7 +2764,7 @@ describe('clean_restart — --server or the named bots', () => {
       const b = bundle({
         directorGet: async () => engine.p(key).row,
         directorPause: async () => { phase = 'ended' },
-        directorStatus: async () => {
+        teardownRead: async () => {
           if (phase === 'old') return engine.p(key).row
           if (phase === 'ended') { phase = 'resumed'; return ENDED_ROW }
           // Simulate the AD/server resume boundary; the CLI does no queue IO.
@@ -2884,7 +2918,7 @@ describe('clean_restart — --server or the named bots', () => {
     const readsSincePause = new Map<string, number>()
     return {
       directorGet: async () => WAITING_ROW,
-      directorStatus: async (id) => {
+      teardownRead: async (id) => {
         const reads = readsSincePause.get(id)
         if (reads === undefined) return WAITING_ROW
         readsSincePause.set(id, reads + 1)
@@ -2973,7 +3007,7 @@ describe('clean_restart — --server or the named bots', () => {
     expect(b.exitCodes).toEqual([1])
     expect(stderr).toEqual(lines)
     expect(log).toEqual(lines)
-    expect([b.pauseCalls, b.killCalls, b.statusCalls]).toEqual([[], [], []])
+    expect([b.pauseCalls, b.killCalls, b.stateReadCalls]).toEqual([[], [], []])
     expect(spawned(b)).toEqual([])
     expect(b.daemonSpawns).toEqual([])
     expect(b.serverSignals).toEqual([])
@@ -3005,8 +3039,8 @@ describe('clean_restart — --server or the named bots', () => {
     await settled(createCli(b.deps).clean_restart([CALLER_BOT, OTHER_BOT]))
 
     const waitMs = cleanRestartRelaunchWaitMs(twoBots().session_restart_delay)
-    const [, otherPolledAt, ...otherWaitReads] = callTimesOf(b, 'status', otherId())
-    const [, callerPolledAt, ...callerWaitReads] = callTimesOf(b, 'status', callerId())
+    const [, otherPolledAt, ...otherWaitReads] = stateReadTimesOf(b, otherId())
+    const [, callerPolledAt, ...callerWaitReads] = stateReadTimesOf(b, callerId())
     expect(callerPolledAt).toBe(otherPolledAt!) // precondition: the two teardowns ran side by side
     const deadline = otherPolledAt! + waitMs
     // other_bot's relaunch came late: after reads of ended, not at the wait's first read.
@@ -3048,7 +3082,7 @@ describe('clean_restart — --server or the named bots', () => {
     await settled(createCli(b.deps).clean_restart([CALLER_BOT]))
 
     const caller = personaOf(CALLER_BOT)
-    const [, polledAt, ...waitReads] = callTimesOf(b, 'status', callerId())
+    const [, polledAt, ...waitReads] = stateReadTimesOf(b, callerId())
     expect(waitReads[0]).toBe(polledAt!)
     expect(b.pauseCalls).toEqual([callerId()])
     expect(b.killCalls).toEqual([])
@@ -3084,7 +3118,7 @@ describe('clean_restart — --server or the named bots', () => {
     const caller = personaOf(CALLER_BOT)
     const [pausedAt] = callTimesOf(b, 'pause', callerId())
     const polledAt = pausedAt! + TEARDOWN_POLL_FIRST_WAIT_MS
-    expect(callTimesOf(b, 'status', callerId())).toEqual([pausedAt!, polledAt, polledAt])
+    expect(stateReadTimesOf(b, callerId())).toEqual([pausedAt!, polledAt, polledAt])
     expect(b.killCalls).toEqual([])
     expect(nextLifeLines()).toEqual([teardownNextLifeAfterPauseLine(caller, TEARDOWN_POLL_FIRST_WAIT_MS)])
     expect(commandLines()).toEqual([cleanRestartRelaunchedLine(caller)])
@@ -3098,7 +3132,7 @@ describe('clean_restart — --server or the named bots', () => {
     await settled(createCli(b.deps).clean_restart([CALLER_BOT]))
 
     const [pausedAt] = callTimesOf(b, 'pause', callerId())
-    expect(callTimesOf(b, 'status', callerId()).slice(0, 2)).toEqual([pausedAt!, pausedAt!])
+    expect(stateReadTimesOf(b, callerId()).slice(0, 2)).toEqual([pausedAt!, pausedAt!])
     expect(b.killCalls).toEqual([])
     expect(nextLifeLines()).toEqual([])
     expect(commandLines()).toEqual([cleanRestartRelaunchedLine(personaOf(CALLER_BOT))])
@@ -3157,7 +3191,7 @@ describe('clean_restart — --server or the named bots', () => {
     const caller = personaOf(CALLER_BOT)
     const [killedAt] = callTimesOf(b, 'kill', callerId())
     expect(b.killCalls).toEqual([callerId()])
-    expect(callTimesOf(b, 'status', callerId()).filter((at) => at > killedAt!)).toEqual([killedAt! + KILL_RETRY_SPACING_MS, killedAt! + KILL_RETRY_SPACING_MS])
+    expect(stateReadTimesOf(b, callerId()).filter((at) => at > killedAt!)).toEqual([killedAt! + KILL_RETRY_SPACING_MS, killedAt! + KILL_RETRY_SPACING_MS])
     expect(nextLifeLines()).toEqual([teardownNextLifeBetweenKillTriesLine(caller)])
     expect(stderr.filter((l) => l.includes('force-killed'))).toEqual([])
     expect(commandLines()).toEqual([cleanRestartRelaunchedLine(caller)])
@@ -3175,12 +3209,12 @@ describe('clean_restart — --server or the named bots', () => {
       [`a ${state} row until the wait runs out`, [{ state }], false],
     ]),
   ])('a named bot that was not running (%s): no pause or kill; the not-running line, launched since or not seen launched within the wait; exit 0, or exit 1 at the wait\'s end', async (_label, reads, launched) => {
-    const b = bundle({ directorGet: async () => reads[0]!, directorStatus: scripted<PrecheckRow | null>(...reads) })
+    const b = bundle({ directorGet: async () => reads[0]!, teardownRead: scripted<PrecheckRow | null>(...reads) })
 
     await settled(createCli(b.deps).clean_restart([CALLER_BOT]))
 
     const caller = personaOf(CALLER_BOT)
-    const [readAt, waitReadAt] = callTimesOf(b, 'status', callerId())
+    const [readAt, waitReadAt] = stateReadTimesOf(b, callerId())
     expect(waitReadAt).toBe(readAt!)
     expect(b.pauseCalls).toEqual([])
     expect(b.killCalls).toEqual([])
@@ -3202,9 +3236,9 @@ describe('clean_restart — --server or the named bots', () => {
     const rows = rowsAfterPause()
     const b = bundle({
       ...rows,
-      directorStatus: async (id) => {
+      teardownRead: async (id) => {
         if (id === callerId()) throw error
-        return rows.directorStatus!(id)
+        return rows.teardownRead!(id)
       },
     })
 
@@ -3252,7 +3286,7 @@ describe('clean_restart — clean_restart.log and the terminal', () => {
     // persona's failure line, then the last line, printed last.
     [
       'teardown fails',
-      { directorStatus: async () => { throw teardownError } },
+      { teardownRead: async () => { throw teardownError } },
       () => [
         teardownFailureLine(CLI_COMMAND_CLEAN_RESTART, OPS_PERSONA, teardownErrorReportOf(teardownError)),
         teardownNotStoppedLine(CLI_COMMAND_CLEAN_RESTART, 1),
@@ -3261,7 +3295,7 @@ describe('clean_restart — clean_restart.log and the terminal', () => {
     // the start after the failed teardown fails: its start-failed line before the last line.
     [
       'teardown fails, then the start fails',
-      { directorStatus: async () => { throw teardownError }, spawnSyncStatus: 3 },
+      { teardownRead: async () => { throw teardownError }, spawnSyncStatus: 3 },
       () => [
         teardownFailureLine(CLI_COMMAND_CLEAN_RESTART, OPS_PERSONA, teardownErrorReportOf(teardownError)),
         cleanRestartStartFailedLine(3),
@@ -3272,7 +3306,7 @@ describe('clean_restart — clean_restart.log and the terminal', () => {
     // failed list try's line is log only.
     [
       'teardown fails and agent-director does not answer',
-      { directorStatus: async () => { throw teardownError }, directorList: async () => { throw teardownError } },
+      { teardownRead: async () => { throw teardownError }, directorList: async () => { throw teardownError } },
       () => [
         teardownFailureLine(CLI_COMMAND_CLEAN_RESTART, OPS_PERSONA, teardownErrorReportOf(teardownError)),
         cleanRestartNotRestartedAlert([{ persona: OPS_PERSONA, errorClass: teardownErrorReportOf(teardownError).errorClass }]),
@@ -3334,7 +3368,7 @@ describe('createDirectorOps', () => {
   const LIST_ROW = cannedListRow({ instance_id: opsId() })
 
   /** The `get` row the fake Client answers: a live row carrying a note and a launch start, so each field read shows. */
-  const GET_ROW: PrecheckRow = { state: 'pending', liveness_note: provenanceNote, launch_started_at: SAMPLE_LAUNCH_START_DEFAULT }
+  const GET_ROW: PrecheckRow = { state: 'pending', busy_send: 'covered', liveness_note: provenanceNote, launch_started_at: SAMPLE_LAUNCH_START_DEFAULT }
   /** The `status` row the fake Client answers: a `pending` row with its launch start, which the teardown's next-life rule reads. */
   const STATUS_ROW = { state: 'pending', launch_started_at: SAMPLE_LAUNCH_START_DEFAULT }
 
@@ -3433,7 +3467,7 @@ describe('createDirectorOps', () => {
     await expect(callOp(createDirectorOps(() => { throw err }), op)).rejects.toBe(err)
   })
 
-  test('getClient is called on every op; the teardown pause is conditional, other requests retain their parameters, and results reach the caller', async () => {
+  test('getClient is called on every op; pause preserves the requested conditional or plain form and results reach the caller', async () => {
     let installed: DirectorClient | null = null
     let gets = 0
     const ops = createDirectorOps(() => {
@@ -3448,17 +3482,19 @@ describe('createDirectorOps', () => {
     expect(await ops.directorGet(opsId())).toEqual(GET_ROW)
     expect(await ops.directorReadPane(opsId(), PROBE_PANE_READ_LINES)).toBeUndefined()
     expect(await ops.directorStatus(opsId())).toEqual(STATUS_ROW)
-    await ops.directorPause(opsId())
+    await ops.directorPause(opsId(), true)
+    await ops.directorPause(opsId(), false)
     expect(await ops.directorKill(opsId())).toEqual(cannedKillResult(true))
     expect(await ops.directorList()).toEqual([LIST_ROW])
 
-    expect(gets).toBe(7)
+    expect(gets).toBe(8)
     const req = { instance_id: opsId() }
     expect(calls).toEqual([
       ['get', req],
       ['readPane', { ...req, n_lines: PROBE_PANE_READ_LINES }],
       ['status', req],
       ['pause', { ...req, only_if_waiting: true }],
+      ['pause', req],
       ['kill', req],
       ['list', { label: [SERVICE_LABEL] }],
     ])
@@ -3495,19 +3531,21 @@ describe('stop --stop-bots', () => {
   // live daemon cannot respawn a persona mid-teardown. the
   // precheck's get and read-pane come before the server stop, so a failed
   // precheck stops nothing.
-  test('stopBots: every precheck call precedes the server SIGTERM, which precedes the teardown\'s first status, pause and kill (teardown-first regression guard)', async () => {
+  test('stopBots: every precheck call precedes the server SIGTERM, which precedes the teardown\'s own get, pause and kill (teardown-first regression guard)', async () => {
     const b = makeLiveStopDeps({
       config: opsConfig({ stop_timeout: 1, exit_timeout: 0 }),
-      directorStatus: async () => ({ state: 'waiting' }),
+      teardownRead: async () => ({ state: 'waiting' }),
     })
     await expect(createCli(b.deps).stop({ stopBots: true })).rejects.toBeInstanceOf(ExitError)
     const firstServer = b.events.indexOf('server:SIGTERM')
     const at = (verb: string): number[] => b.events.flatMap((e, i) => (e.startsWith(`${verb}:`) ? [i] : []))
     expect(firstServer).toBeGreaterThanOrEqual(0)
-    const precheck = [...at(PRECHECK_CALL_GET), ...at(PRECHECK_CALL_READ_PANE)]
+    const precheck = [at(PRECHECK_CALL_GET)[0]!, ...at(PRECHECK_CALL_READ_PANE)]
     expect(precheck).toHaveLength(2)
     expect(Math.max(...precheck)).toBeLessThan(firstServer)
-    for (const verb of ['status', 'pause', 'kill']) {
+    expect(at(PRECHECK_CALL_GET)).toHaveLength(2)
+    expect(at(PRECHECK_CALL_GET)[1]).toBeGreaterThan(firstServer)
+    for (const verb of ['pause', 'kill']) {
       expect(at(verb).length).toBeGreaterThan(0)
       expect(Math.min(...at(verb))).toBeGreaterThan(firstServer)
     }
@@ -3517,7 +3555,7 @@ describe('stop --stop-bots', () => {
   test.each([[undefined], [{}]])(
     'plain stop(%p) never touches director verbs (bots survive server restarts)',
     async (opts) => {
-      const b = makeStopDeps({ directorStatus: async () => ({ state: 'waiting' }) })
+      const b = makeStopDeps({ teardownRead: async () => ({ state: 'waiting' }) })
       await expect(createCli(b.deps).stop(opts)).rejects.toBeInstanceOf(ExitError)
       expect(b.directorCallTimes).toEqual([]) // no precheck and no teardown
     },
@@ -3543,7 +3581,7 @@ describe('teardown fails loudly when agent-director is unreachable', () => {
     ['a connection error', () => new Error('AD connection refused')],
     ['ErrCallTimeout', () => new ErrCallTimeout('status', 35000, 30000)],
   ])('clean_restart exits 1 with no start when directorStatus and the answer check\'s list throw %s — never "no spawn row"', async (_name, makeErr) => {
-    const b = makeDeps({ directorStatus: async () => { throw makeErr() }, directorList: async () => { throw makeErr() } })
+    const b = makeDeps({ teardownRead: async () => { throw makeErr() }, directorList: async () => { throw makeErr() } })
     await expect(createCli(b.deps).clean_restart(['--server'])).rejects.toBeInstanceOf(ExitError)
     expect(b.exitCodes).toEqual([1])
     expect(listTimesOf(b)).toHaveLength(PRECHECK_TRIES)
@@ -3554,7 +3592,7 @@ describe('teardown fails loudly when agent-director is unreachable', () => {
   })
 
   test('stop --stop-bots exits 1 when directorStatus throws (AD unreachable)', async () => {
-    const b = makeStopDeps({ directorStatus: async () => { throw new Error('AD connection refused') } })
+    const b = makeStopDeps({ teardownRead: async () => { throw new Error('AD connection refused') } })
     await expect(createCli(b.deps).stop({ stopBots: true })).rejects.toBeInstanceOf(ExitError)
     expect(b.exitCodes).toContain(1)
     expect(stderr.join('\n')).not.toContain('no spawn row')
@@ -3566,17 +3604,17 @@ describe('initClient startup gate', () => {
     let n = 0
     const b = makeDeps({
       initClient: async () => { /* gate ok */ },
-      directorStatus: async () => (++n === 1 ? { state: 'waiting' } : { state: 'ended' }),
+      teardownRead: async () => (++n === 1 ? { state: 'waiting' } : { state: 'ended' }),
     })
     await createCli(b.deps).clean_restart(['--server'])
     expect(b.initClientCalls).toEqual([DEFAULT_AGENT_DIRECTOR_CALL_TIMEOUT_MS])
-    // init, get, read-pane, the stop spawn, then the teardown's status and pause, then start.
+    // Init, precheck, stop spawn, then teardown get, pause and status, then start.
     expect(b.events.filter((e) => e !== 'loadConfig' && e !== 'initLogging' && e !== 'sleep')).toEqual([
       'initClient',
       `${PRECHECK_CALL_GET}:${opsId()}`,
       `${PRECHECK_CALL_READ_PANE}:${opsId()}`,
       'spawnSync:stop',
-      `status:${opsId()}`,
+      `${PRECHECK_CALL_GET}:${opsId()}`,
       `pause:${opsId()}`,
       `status:${opsId()}`,
       'spawnSync:start',
@@ -3591,7 +3629,7 @@ describe('initClient startup gate', () => {
     const b = makeStopDeps({
       loadConfig: () => { throw new Error('config boom') },
       initClient: async () => { /* gate ok */ },
-      directorStatus: async () => ({ state: 'waiting' }),
+      teardownRead: async () => ({ state: 'waiting' }),
     })
     await expect(createCli(b.deps).stop({ stopBots: true })).rejects.toBeInstanceOf(ExitError)
     expect(b.initClientCalls).toEqual([DEFAULT_AGENT_DIRECTOR_CALL_TIMEOUT_MS])
@@ -3663,7 +3701,7 @@ describe('precheck before anything is stopped', () => {
     expect(b.exitCodes).toEqual([1])
     expect(b.serverSignals).toEqual([])
     expect(b.spawnCalls).toEqual([])
-    expect([b.statusCalls, b.pauseCalls, b.killCalls]).toEqual([[], [], []])
+    expect([b.stateReadCalls, b.pauseCalls, b.killCalls]).toEqual([[], [], []])
     expect(listTimesOf(b)).toEqual([])
   }
 
@@ -3697,7 +3735,7 @@ describe('precheck before anything is stopped', () => {
       expect(b.spawnCalls.map((c) => c.args.at(-1))).toEqual(['stop', 'start'])
       expect(b.exitCodes).toEqual([])
     }
-    expect(b.statusCalls.length).toBeGreaterThan(0)
+    expect(b.stateReadCalls.length).toBeGreaterThan(0)
     expect(stderr.filter((l) => l.startsWith(`${command}: `))).toEqual([])
   }
 
@@ -3713,7 +3751,7 @@ describe('precheck before anything is stopped', () => {
     async (command, _label, state, [, make, run]) => {
       const b = make({ directorGet: async () => ({ state }) })
       await run(b)
-      expect(b.getCalls).toEqual([idOf(OPS_PERSONA)])
+      expect(b.precheckGetCalls).toEqual([idOf(OPS_PERSONA)])
       expect(b.readPaneCalls).toEqual(opsPaneReads(1))
       expectWentOn(b, command)
       assertNoLeak({ stderr, consoleErrorArgs: errorSpy.mock.calls })
@@ -3727,7 +3765,7 @@ describe('precheck before anything is stopped', () => {
   ]))('%s: %s is skipped: one get, no read-pane, and the command goes on (skips finished rows)', async (command, _label, answer, [, make, run]) => {
     const b = make({ directorGet: answer })
     await run(b)
-    expect(b.getCalls).toEqual([idOf(OPS_PERSONA)])
+    expect(b.precheckGetCalls).toEqual([idOf(OPS_PERSONA)])
     expect(b.readPaneCalls).toEqual([])
     expectWentOn(b, command)
     assertNoLeak({ stderr, consoleErrorArgs: errorSpy.mock.calls })
@@ -3774,7 +3812,7 @@ describe('precheck before anything is stopped', () => {
     const error = c.make()
     const b = make({ directorReadPane: async () => { throw error } })
     await run(b)
-    expect(b.getCalls).toEqual([idOf(OPS_PERSONA)])
+    expect(b.precheckGetCalls).toEqual([idOf(OPS_PERSONA)])
     expect(b.readPaneCalls).toEqual(opsPaneReads(c.outcome === RETRIED ? PRECHECK_TRIES : 1))
     if (c.outcome === PASSES) expectWentOn(b, command)
     else expectPrecheckFailed(b, command, [[OPS_PERSONA, PRECHECK_CALL_READ_PANE, error, c.shown!]])
@@ -3800,7 +3838,7 @@ describe('precheck before anything is stopped', () => {
     const error = c.make()
     const b = make({ directorGet: async () => { throw error } })
     await run(b)
-    expect(b.getCalls).toEqual(nOf(c.outcome === RETRIED ? PRECHECK_TRIES : 1, idOf(OPS_PERSONA)))
+    expect(b.precheckGetCalls).toEqual(nOf(c.outcome === RETRIED ? PRECHECK_TRIES : 1, idOf(OPS_PERSONA)))
     expect(b.readPaneCalls).toEqual([])
     expectPrecheckFailed(b, command, [[OPS_PERSONA, PRECHECK_CALL_GET, error, c.shown!]])
     assertNoLeak({ stderr, consoleErrorArgs: errorSpy.mock.calls })
@@ -3837,12 +3875,12 @@ describe('precheck before anything is stopped', () => {
     let reads = 0
     const b = make({
       ...(call === PRECHECK_CALL_GET ? { directorGet: flaky<PrecheckRow | null>(LIVE_ROW) } : { directorReadPane: flaky(undefined) }),
-      directorStatus: async () => (++reads === 1 ? { state: 'waiting' } : { state: 'ended' }),
+      teardownRead: async () => (++reads === 1 ? { state: 'waiting' } : { state: 'ended' }),
     })
     await run(b)
     const calls = (c: PrecheckCall): number => b.directorCallTimes.filter(([e]) => e.startsWith(`${c}:`)).length
     expect([calls(PRECHECK_CALL_GET), calls(PRECHECK_CALL_READ_PANE)]).toEqual(
-      call === PRECHECK_CALL_GET ? [PRECHECK_TRIES, 1] : [1, PRECHECK_TRIES],
+      call === PRECHECK_CALL_GET ? [PRECHECK_TRIES + 1, 1] : [2, PRECHECK_TRIES],
     )
     expectWentOn(b, command)
     expect(b.pauseCalls).toEqual([idOf(OPS_PERSONA)])
@@ -3858,7 +3896,7 @@ describe('precheck before anything is stopped', () => {
     const b = make({
       config: twoPersonas(),
       directorReadPane: async (id) => { if (id === idOf(BETA_PERSONA)) throw error; return },
-      directorStatus: async () => ({ state: 'waiting' }),
+      teardownRead: async () => ({ state: 'waiting' }),
     })
     await run(b)
     expectOnePrecheckEach(b, [idOf(ALPHA_PERSONA), idOf(BETA_PERSONA)])
@@ -3891,7 +3929,7 @@ describe('precheck before anything is stopped', () => {
       directorReadPane: async (id) => { if (id === idOf(BETA_PERSONA)) throw betaError; return },
     })
     await run(b)
-    expect([...b.getCalls].sort()).toEqual([idOf(ALPHA_PERSONA), idOf(BETA_PERSONA)].sort())
+    expect([...b.precheckGetCalls].sort()).toEqual([idOf(ALPHA_PERSONA), idOf(BETA_PERSONA)].sort())
     expect(b.readPaneCalls).toEqual([[idOf(BETA_PERSONA), PROBE_PANE_READ_LINES]])
     expectPrecheckFailed(b, command, [
       [ALPHA_PERSONA, PRECHECK_CALL_GET, alphaError, AD_ERROR_CLASS_CONFIG],
@@ -3949,7 +3987,7 @@ describe('precheck before anything is stopped', () => {
     const b = make(o)
     const before = snapshotTree() // after make, so the PID file is in it
     await run(b)
-    expect(b.getCalls).toEqual([idOf(OPS_PERSONA)])
+    expect(b.precheckGetCalls).toEqual([idOf(OPS_PERSONA)])
     expect(snapshotTree()).toEqual(before)
     assertNoLeak({ stderr, consoleErrorArgs: errorSpy.mock.calls })
   })
@@ -3967,13 +4005,13 @@ describe('precheck before anything is stopped', () => {
     const conflict = errTmuxSessionConflict('kill', 'not-this-launch', personaTmuxSessionName(OPS_PERSONA.key))
     const b = make({
       config: opsConfig({ exit_timeout: 0 }),
-      directorStatus: async () => ({ state: 'waiting' }),
+      teardownRead: async () => ({ state: 'waiting' }),
       directorKill: async () => { throw conflict },
     })
     const before = snapshotTreeExceptTeardownLogs()
     await run(b)
     expect(b.readPaneCalls).toEqual(opsPaneReads(1))
-    expect([b.statusCalls, b.pauseCalls, b.killCalls]).toEqual([[idOf(OPS_PERSONA)], [idOf(OPS_PERSONA)], [idOf(OPS_PERSONA)]])
+    expect([b.stateReadCalls, b.pauseCalls, b.killCalls]).toEqual([[idOf(OPS_PERSONA)], [idOf(OPS_PERSONA)], [idOf(OPS_PERSONA)]])
     // stop --stop-bots stays stopped; clean_restart, agent-director answering, starts the server again.
     expectTeardownFailed(b, command, [failedReport(command, OPS_PERSONA, conflict, AD_ERROR_CLASS_CONFLICT)])
     expect(snapshotTreeExceptTeardownLogs()).toEqual(before)
@@ -4054,6 +4092,44 @@ type PauseClassCase = readonly [make: () => unknown, outcome: typeof PAUSE_VERDI
 
 const PAUSE_VERB = 'pause'
 
+describe('b.9tm teardown pause eligibility', () => {
+  test.each([
+    ['uncovered', { state: 'waiting', busy_send: 'not_covered' }],
+    ['pending covered', { state: 'pending', busy_send: 'covered' }],
+    ['unknown coverage', { state: 'waiting' }],
+  ] as const)('%s row gets one plain pause without an unfenced warning', async (_label, row) => {
+    const pauses: Array<Parameters<DirectorClient['pause']>[0]> = []
+    let gets = 0
+    const b = makeLiveStopDeps({
+      config: opsConfig({ exit_timeout: 1 }),
+      teardownRead: async () => pauses.length === 0 ? WAITING_ROW : ENDED_ROW,
+    })
+    const client = makeStubClient({
+      // The precheck's row differs: teardown must use its own fresh get.
+      getFn: request => cannedGetResult({ instance_id: request.instance_id,
+        ...(++gets === 1 ? { state: 'waiting', busy_send: 'covered' } : row) }),
+      pauseFn: request => {
+        pauses.push({ ...request })
+        if (request.only_if_waiting) throw errSpawnNotPausable(PAUSE_VERB,
+          row.state === 'pending' ? 'not_waiting' : 'agent_not_covered')
+        return {}
+      },
+    })
+    const ops = createDirectorOps(() => client as unknown as DirectorClient)
+    b.deps.directorGet = ops.directorGet
+    b.deps.directorPause = ops.directorPause
+
+    await settled(createCli(b.deps).stop({ stopBots: true }))
+
+    expect(pauses).toEqual([{ instance_id: opsId() }])
+    expect(stderr.filter(line => line.includes('pause was not fenced'))).toEqual([])
+    expect(gets).toBe(2)
+    expect(b.killCalls).toEqual([])
+    expect(b.exitCodes).toEqual([0])
+    assertNoLeak({ pauses, stderr, consoleErrorArgs: errorSpy.mock.calls })
+  })
+})
+
 describe('b.kik pause feature compatibility', () => {
   test.each([
     ['pre-feature', PRE_AGENT_DELIVERY_AD_VERSION, false],
@@ -4082,7 +4158,7 @@ describe('b.kik pause feature compatibility', () => {
     const pauses: Array<Parameters<DirectorClient['pause']>[0]> = []
     const b = makeLiveStopDeps({
       config: opsConfig({ exit_timeout: 1 }),
-      directorStatus: async () => pauses.length === 0 ? WAITING_ROW : ENDED_ROW,
+      teardownRead: async () => pauses.length === 0 ? { ...WAITING_ROW, busy_send: 'covered' } : ENDED_ROW,
     })
     const client = makeStubClient({ binaryVersion, pauseFn: request => {
       pauses.push({ ...request })
@@ -4105,6 +4181,8 @@ describe('b.kik teardown conditional pause contract', () => {
   type PauseRequest = Parameters<DirectorClient['pause']>[0]
   type PauseScenario = {
     readonly label: string
+    readonly row?: PrecheckRow
+    readonly warns?: boolean
     readonly answers: () => readonly unknown[]
     readonly conditional: ReadonlyArray<true | undefined>
     readonly slots: readonly number[]
@@ -4112,17 +4190,20 @@ describe('b.kik teardown conditional pause contract', () => {
   }
   const refusal = (cause: 'not_waiting' | 'turn_pending' | 'agent_not_covered'): unknown => errSpawnNotPausable(PAUSE_VERB, cause)
   const scenarios: readonly PauseScenario[] = [
+    { label: 'pending covered bot: one plain pause', row: { state: 'pending', busy_send: 'covered' }, answers: () => [undefined], conditional: [undefined], slots: [0], outcome: 'paused' },
+    { label: 'unknown coverage: one plain pause', row: { state: 'waiting' }, answers: () => [undefined], conditional: [undefined], slots: [0], outcome: 'paused' },
+    ...(['waiting', 'working', 'pending'] as const).map(state => ({ label: `uncovered ${state} bot: one plain pause`, row: { state, busy_send: 'not_covered' }, answers: () => [undefined], conditional: [undefined], slots: [0], outcome: 'paused' } as const)),
     { label: 'waiting covered bot: one conditional pause, no retry wait', answers: () => [undefined], conditional: [true], slots: [0], outcome: 'paused' },
     ...(['not_waiting', 'turn_pending'] as const).flatMap((cause): PauseScenario[] => [
       { label: `${cause} then success: retry conditionally after one gap, no plain pause`, answers: () => [refusal(cause), undefined], conditional: [true, true], slots: [0, 1], outcome: 'paused' },
-      { label: `UNAVAILABLE then ${cause}: plain fallback in the last shared slot`, answers: () => [errTmuxUnresponsive(PAUSE_VERB), refusal(cause), undefined], conditional: [true, true, undefined], slots: [0, 1, 2], outcome: 'paused' },
-      { label: `${cause} twice then success: plain fallback in slot three after two gaps`, answers: () => [refusal(cause), refusal(cause), undefined], conditional: [true, true, undefined], slots: [0, 1, 2], outcome: 'paused' },
-      { label: `${cause} twice then plain pause timeout: checked kill after slot three`, answers: () => [refusal(cause), refusal(cause), errPauseTimeout()], conditional: [true, true, undefined], slots: [0, 1, 2], outcome: 'killed' },
+      { label: `UNAVAILABLE then ${cause}: plain fallback in the last shared slot`, row: { state: 'working', busy_send: 'covered' }, warns: true, answers: () => [errTmuxUnresponsive(PAUSE_VERB), refusal(cause), undefined], conditional: [true, true, undefined], slots: [0, 1, 2], outcome: 'paused' },
+      { label: `${cause} twice then success: plain fallback in slot three after two gaps`, warns: true, answers: () => [refusal(cause), refusal(cause), undefined], conditional: [true, true, undefined], slots: [0, 1, 2], outcome: 'paused' },
+      { label: `${cause} twice then plain pause timeout: checked kill after slot three`, warns: true, answers: () => [refusal(cause), refusal(cause), errPauseTimeout()], conditional: [true, true, undefined], slots: [0, 1, 2], outcome: 'killed' },
     ]),
     { label: 'agent_not_covered: plain fallback in the next slot without a retry wait', answers: () => [refusal('agent_not_covered'), undefined], conditional: [true, undefined], slots: [0, 0], outcome: 'paused' },
     { label: 'agent_not_covered then UNAVAILABLE: plain retry uses the last shared slot', answers: () => [refusal('agent_not_covered'), errTmuxUnresponsive(PAUSE_VERB), undefined], conditional: [true, undefined, undefined], slots: [0, 0, 1], outcome: 'paused' },
     { label: 'UNAVAILABLE throughout: three conditional calls then checked kill', answers: () => [errTmuxUnresponsive(PAUSE_VERB)], conditional: [true, true, true], slots: [0, 1, 2], outcome: 'killed' },
-    { label: 'two turn_pending refusals then fallback UNAVAILABLE: no fourth pause', answers: () => [refusal('turn_pending'), refusal('turn_pending'), errTmuxUnresponsive(PAUSE_VERB)], conditional: [true, true, undefined], slots: [0, 1, 2], outcome: 'killed' },
+    { label: 'two turn_pending refusals then fallback UNAVAILABLE: no fourth pause', warns: true, answers: () => [refusal('turn_pending'), refusal('turn_pending'), errTmuxUnresponsive(PAUSE_VERB)], conditional: [true, true, undefined], slots: [0, 1, 2], outcome: 'killed' },
     { label: 'pause_in_progress: one conditional pause then poll the underway shutdown', answers: () => [errSpawnNotPausable(PAUSE_VERB, 'pause_in_progress')], conditional: [true], slots: [0], outcome: 'underway' },
     ...([
       ['CONFLICT', () => errTmuxSessionConflict(PAUSE_VERB, 'not-this-launch')],
@@ -4152,9 +4233,9 @@ describe('b.kik teardown conditional pause contract', () => {
       let polls = 0
       const b = make({
         config: opsConfig({ exit_timeout: 1 }),
-        directorStatus: async () => {
-          timeline.push({ verb: 'status', at: b.clock.now() })
-          if (pauses.length === 0) return WAITING_ROW
+        teardownRead: async () => {
+          timeline.push({ verb: pauses.length === 0 ? 'get' : 'status', at: b.clock.now() })
+          if (pauses.length === 0) return scenario.row ?? { ...WAITING_ROW, busy_send: 'covered' }
           // An underway claim still has a live old row on its first poll.
           polls++
           if (scenario.outcome === 'underway' && polls === 1) return WAITING_ROW
@@ -4177,28 +4258,27 @@ describe('b.kik teardown conditional pause contract', () => {
 
       await run(b)
 
+      expect(b.getCalls).toEqual([opsId(), opsId()])
       const first = pauses[0]!.at
       expect(first).toBe(timeline[0]!.at)
       expect(pauses.map(p => p.at - first)).toEqual(scenario.slots.map(slot => slot * PRECHECK_TRY_SPACING_MS))
       expect(pauses.length).toBeLessThanOrEqual(PRECHECK_TRIES)
       // Exact order prohibits status reads between even zero-gap attempts.
-      expect(timeline.slice(0, pauses.length + 1).map(call => call.verb)).toEqual(['status', ...pauses.map(() => PAUSE_VERB)])
+      expect(timeline.slice(0, pauses.length + 1).map(call => call.verb)).toEqual(['get', ...pauses.map(() => PAUSE_VERB)])
       expect(b.killCalls).toEqual(scenario.outcome === 'killed' ? [opsId()] : [])
       if (scenario.outcome === 'killed') expect(callTimesOf(b, 'kill')).toEqual([pauses.at(-1)!.at])
       if (scenario.outcome === 'paused' || scenario.outcome === 'underway') {
-        const statusTimes = callTimesOf(b, 'status')
+        const statusTimes = b.stateReadCallTimes
         expect(statusTimes[1]).toBe(pauses.at(-1)!.at + TEARDOWN_POLL_FIRST_WAIT_MS)
         if (scenario.outcome === 'underway') expect(statusTimes[2]).toBe(statusTimes[1]! + 2 * TEARDOWN_POLL_FIRST_WAIT_MS)
       }
       expect(b.exitCodes).toEqual(scenario.outcome === 'failed' ? [1] : form === 'stop --stop-bots' ? [0] : [])
       if (form === 'clean_restart --server') expect(b.spawnCalls.map(c => c.args.at(-1))).toEqual(['stop', 'start'])
       if (form === 'clean_restart <bot>') expect(b.spawnCalls).toEqual([])
-      // AD defines omitted and false as the same plain pause. Preserve the
-      // exact request otherwise, while allowing either documented spelling.
-      expect(pauses.map(p => {
-        const { only_if_waiting, ...rest } = p.request
-        return { ...rest, ...(only_if_waiting === false || only_if_waiting === undefined ? {} : { only_if_waiting }) }
-      })).toEqual(scenario.conditional.map(conditional => ({
+      expect(stderr.filter(line => line.includes('pause was not fenced'))).toEqual(
+        scenario.warns ? [teardownUnfencedPauseLine(OPS_PERSONA)] : [],
+      )
+      expect(pauses.map(p => p.request)).toEqual(scenario.conditional.map(conditional => ({
         instance_id: opsId(), ...(conditional === true ? { only_if_waiting: true } : {}),
       })))
       assertNoLeak({ pauses, timeline, stderr, consoleErrorArgs: errorSpy.mock.calls })
@@ -4208,11 +4288,11 @@ describe('b.kik teardown conditional pause contract', () => {
 
 describe('b.kik unfenced pause warning', () => {
   test.each([undefined, 'not_waiting', 'turn_pending', 'agent_not_covered'] as const)(
-    'warns once with the bot identity only when %s requires plain fallback', async cause => {
+    'warns only for covered waiting or turn refusals; cause=%s', async cause => {
       let pauses = 0
       const b = makeLiveStopDeps({
         config: opsConfig({ exit_timeout: 1 }),
-        directorStatus: async () => pauses === 0 ? WAITING_ROW : ENDED_ROW,
+        teardownRead: async () => pauses === 0 ? { ...WAITING_ROW, busy_send: 'covered' } : ENDED_ROW,
       })
       const client = makeStubClient({ pauseFn: () => {
         pauses++
@@ -4229,7 +4309,7 @@ describe('b.kik unfenced pause warning', () => {
       await settled(createCli(b.deps).stop({ stopBots: true }))
 
       const warnings = stderr.filter(line => line.includes('pause was not fenced'))
-      if (cause) {
+      if (cause && cause !== 'agent_not_covered') {
         expect(warnings).toEqual([teardownUnfencedPauseLine(OPS_PERSONA)])
         expect(warnings[0]).toContain('Warning:')
         expect(warnings[0]).toContain(renderPersonaRef(OPS_PERSONA.name, OPS_PERSONA.key))
@@ -4270,14 +4350,14 @@ describe('the teardown\'s pause by class', () => {
 
   test.each(forEachCommand(PAUSE_CLASS_ROWS))('%s: a live row whose pause answers %s', async (command, _label, [make, outcome, errorClass], [, mk, run]) => {
     const error = make()
-    const b = mk({ directorStatus: async () => WAITING_ROW, directorPause: async () => { throw error } })
+    const b = mk({ teardownRead: async () => WAITING_ROW, directorPause: async () => { throw error } })
 
     await run(b)
 
     const pauses = callTimesOf(b, 'pause')
     const kills = callTimesOf(b, 'kill')
     // One state read before the pause; no read between pause tries and no poll after a failed pause.
-    expect(b.statusCalls).toEqual([opsId()])
+    expect(b.stateReadCalls).toEqual([opsId()])
     if (outcome === PAUSE_VERDICT_FAIL) {
       expect([pauses.length, kills]).toEqual([1, []])
       // A failed pause carries no kill-failure alert: its line alone, under cli-teardown-failed.
@@ -4302,7 +4382,7 @@ describe('the teardown\'s pause by class', () => {
 
   test.each(COMMANDS)('%s: a pause answering UNAVAILABLE and then success goes on to the poll, PRECHECK_TRY_SPACING_MS later; a poll reading ended ends the teardown with no kill', async (command, make, run) => {
     const b = make({
-      directorStatus: scripted(WAITING_ROW, ENDED_ROW),
+      teardownRead: scripted(WAITING_ROW, ENDED_ROW),
       directorPause: scripted<void>(thrown(errTmuxUnresponsive(PAUSE_VERB)), undefined),
     })
 
@@ -4310,7 +4390,7 @@ describe('the teardown\'s pause by class', () => {
 
     const pauses = callTimesOf(b, 'pause')
     expect(pauses).toEqual([pauses[0]!, pauses[0]! + PRECHECK_TRY_SPACING_MS])
-    expect(callTimesOf(b, 'status')).toEqual([pauses[0]!, pauses[1]! + TEARDOWN_POLL_FIRST_WAIT_MS])
+    expect(b.stateReadCallTimes).toEqual([pauses[0]!, pauses[1]! + TEARDOWN_POLL_FIRST_WAIT_MS])
     expect(b.killCalls).toEqual([])
     expectTeardownStopped(b, command)
     assertNoLeak({ stderr, consoleErrorArgs: errorSpy.mock.calls })
@@ -4321,13 +4401,13 @@ describe('the teardown\'s pause by class', () => {
     const pending = { state: AGENT_DIRECTOR_PENDING_STATE }
     const b = make({
       directorGet: async () => pending,
-      directorStatus: async () => pending,
+      teardownRead: async () => pending,
       directorPause: async () => { throw errSpawnNotPausable(PAUSE_VERB) },
     })
 
     await run(b)
 
-    expect([b.statusCalls, b.pauseCalls, b.killCalls]).toEqual([[opsId()], [opsId()], [opsId()]])
+    expect([b.stateReadCalls, b.pauseCalls, b.killCalls]).toEqual([[opsId()], [opsId()], [opsId()]])
     expectTeardownStopped(b, command)
     assertNoLeak({ stderr, consoleErrorArgs: errorSpy.mock.calls })
   })
@@ -4337,7 +4417,7 @@ describe('the teardown\'s pause by class', () => {
     const betaReads = scripted(WAITING_ROW, ENDED_ROW)
     const b = make({
       config: twoPersonas(),
-      directorStatus: async (id) => (id === betaId() ? betaReads() : WAITING_ROW),
+      teardownRead: async (id) => (id === betaId() ? betaReads() : WAITING_ROW),
       directorPause: async (id) => { if (id === alphaId()) throw conflict },
     })
 
@@ -4345,7 +4425,7 @@ describe('the teardown\'s pause by class', () => {
 
     expect([...b.pauseCalls].sort()).toEqual([alphaId(), betaId()].sort())
     expect(b.killCalls).toEqual([])
-    expect(callTimesOf(b, 'status', betaId())).toHaveLength(2) // the state read, then a poll read of ended
+    expect(stateReadTimesOf(b, betaId())).toHaveLength(2) // the state read, then a poll read of ended
     expectTeardownFailed(b, command, [failedReport(command, personaOf(ALPHA.name), conflict, AD_ERROR_CLASS_CONFLICT)])
     assertNoLeak({ stderr, consoleErrorArgs: errorSpy.mock.calls })
   })
@@ -4353,13 +4433,13 @@ describe('the teardown\'s pause by class', () => {
   // backstop, pause leg: a pane passes the precheck but proves nothing; the pause answers CONFLICT.
   test.each(COMMANDS)('%s: after a precheck whose read-pane answered a pane, a pause answering CONFLICT "not this launch\'s session" fails that persona with no kill; exit 1, nothing is latched, and nothing is written but its server.log line and startup-errors entry', async (command, make, run) => {
     const conflict = errTmuxSessionConflict(PAUSE_VERB, 'not-this-launch', personaTmuxSessionName(personaKey(OPS_NAME)))
-    const b = make({ directorStatus: async () => WAITING_ROW, directorPause: async () => { throw conflict } })
+    const b = make({ teardownRead: async () => WAITING_ROW, directorPause: async () => { throw conflict } })
     const before = snapshotTreeExceptTeardownLogs()
 
     await run(b)
 
     expect(b.readPaneCalls).toEqual([[opsId(), PROBE_PANE_READ_LINES]])
-    expect([b.statusCalls, b.pauseCalls, b.killCalls]).toEqual([[opsId()], [opsId()], []])
+    expect([b.stateReadCalls, b.pauseCalls, b.killCalls]).toEqual([[opsId()], [opsId()], []])
     expectTeardownFailed(b, command, [failedReport(command, OPS_PERSONA, conflict, AD_ERROR_CLASS_CONFLICT)])
     expect(snapshotTreeExceptTeardownLogs()).toEqual(before)
     assertNoLeak({ stderr, consoleErrorArgs: errorSpy.mock.calls })
@@ -4406,14 +4486,14 @@ describe('the teardown\'s state read and poll on the injected clock (hatch note 
   })
 
   test.each(forEachCommand(EXIT_TIMEOUTS.map((s) => [`exit_timeout ${s} s`, s] as const)))('%s: %s, every poll read waiting: the reads follow the doubling schedule, none waits past exit_timeout, and the one kill is made at exit_timeout, never later', async (command, _label, exitTimeoutS, [, make, run]) => {
-    const b = make({ config: opsConfig({ exit_timeout: exitTimeoutS }), directorStatus: async () => WAITING_ROW })
+    const b = make({ config: opsConfig({ exit_timeout: exitTimeoutS }), teardownRead: async () => WAITING_ROW })
 
     await run(b)
 
     const [pausedAt] = callTimesOf(b, 'pause')
     const deadline = pausedAt! + exitTimeoutMsOf(exitTimeoutS)
     expect(callTimesOf(b, 'pause')).toHaveLength(1)
-    expect(callTimesOf(b, 'status').slice(1)).toEqual(pollReadTimes(pausedAt!, exitTimeoutS))
+    expect(b.stateReadCallTimes.slice(1)).toEqual(pollReadTimes(pausedAt!, exitTimeoutS))
     expect(callTimesOf(b, 'kill')).toEqual([deadline])
     expect(b.directorCallTimes.filter(([, at]) => at > deadline)).toEqual([])
     expectTeardownStopped(b, command)
@@ -4425,12 +4505,12 @@ describe('the teardown\'s state read and poll on the injected clock (hatch note 
     ['no row (null)', null],
     ['no row (ErrSpawnNotFound thrown)', thrown(errSpawnNotFound())],
   ]))('%s: a poll read finding %s ends the teardown as stopped, with no kill (both commands share one teardown)', async (command, _label, answer, [, make, run]) => {
-    const b = make({ directorStatus: scripted<{ state: string } | null>(WAITING_ROW, answer) })
+    const b = make({ teardownRead: scripted<{ state: string } | null>(WAITING_ROW, answer) })
 
     await run(b)
 
     const [pausedAt] = callTimesOf(b, 'pause')
-    expect(callTimesOf(b, 'status')).toEqual([pausedAt!, pausedAt! + TEARDOWN_POLL_FIRST_WAIT_MS])
+    expect(b.stateReadCallTimes).toEqual([pausedAt!, pausedAt! + TEARDOWN_POLL_FIRST_WAIT_MS])
     expect(b.killCalls).toEqual([])
     expectTeardownStopped(b, command)
     assertNoLeak({ stderr, consoleErrorArgs: errorSpy.mock.calls })
@@ -4451,13 +4531,13 @@ describe('the teardown\'s state read and poll on the injected clock (hatch note 
     ['an unreadable launch start', [pendingRow(SAMPLE_LAUNCH_START_DEFAULT), pendingRow('not a time'), false]],
   ]))('%s: every poll read live with %s: a new one is the persona\'s next life, stopped at that read with no kill; any other is the old life, killed at exit_timeout', async (command, _label, [before, polled, nextLife], [, make, run]) => {
     const exitTimeoutS = 1
-    const b = make({ config: opsConfig({ exit_timeout: exitTimeoutS }), directorStatus: scripted<PrecheckRow>(before, polled) })
+    const b = make({ config: opsConfig({ exit_timeout: exitTimeoutS }), teardownRead: scripted<PrecheckRow>(before, polled) })
 
     await run(b)
 
     const [pausedAt] = callTimesOf(b, 'pause')
     if (nextLife) {
-      expect(callTimesOf(b, 'status')).toEqual([pausedAt!, pausedAt! + TEARDOWN_POLL_FIRST_WAIT_MS])
+      expect(b.stateReadCallTimes).toEqual([pausedAt!, pausedAt! + TEARDOWN_POLL_FIRST_WAIT_MS])
       expect(b.killCalls).toEqual([])
       expect(nextLifeLines()).toHaveLength(1)
     } else {
@@ -4481,22 +4561,22 @@ describe('the teardown\'s state read and poll on the injected clock (hatch note 
 
   test.each(forEachCommand(STATUS_ERROR_ROWS))('%s: the state read before the pause answering %s fails the persona at once: one read, no pause, no kill', async (command, _label, [makeError, errorClass], [, make, run]) => {
     const error = makeError()
-    const b = make({ directorStatus: async () => { throw error } })
+    const b = make({ teardownRead: async () => { throw error } })
 
     await run(b)
 
-    expect([b.statusCalls, b.pauseCalls, b.killCalls]).toEqual([[opsId()], [], []])
+    expect([b.stateReadCalls, b.pauseCalls, b.killCalls]).toEqual([[opsId()], [], []])
     expectTeardownFailed(b, command, [failedReport(command, OPS_PERSONA, error, errorClass)])
     assertNoLeak({ stderr, consoleErrorArgs: errorSpy.mock.calls })
   })
 
   test.each(forEachCommand(STATUS_ERROR_ROWS))('%s: a poll read answering %s fails the persona at once: no further read and no kill', async (command, _label, [makeError, errorClass], [, make, run]) => {
     const error = makeError()
-    const b = make({ directorStatus: scripted<{ state: string }>(WAITING_ROW, thrown(error)) })
+    const b = make({ teardownRead: scripted<{ state: string }>(WAITING_ROW, thrown(error)) })
 
     await run(b)
 
-    expect([b.statusCalls, b.pauseCalls, b.killCalls]).toEqual([[opsId(), opsId()], [opsId()], []])
+    expect([b.stateReadCalls, b.pauseCalls, b.killCalls]).toEqual([[opsId(), opsId()], [opsId()], []])
     expectTeardownFailed(b, command, [failedReport(command, OPS_PERSONA, error, errorClass)])
     assertNoLeak({ stderr, consoleErrorArgs: errorSpy.mock.calls })
   })
@@ -4507,12 +4587,12 @@ describe('the teardown\'s state read and poll on the injected clock (hatch note 
     ['no retired-key record', false],
   ] as const))('%s: a teardown whose reads go waiting then ended, with %s: the record is left byte-identical (or none is created) and the state directory is unchanged', async (command, _label, seeded, [, make, run]) => {
     if (seeded) writeRetiredKeysRecord(stateDir, { [personaKey(OPS_NAME)]: { cause: RETIRED_KEY_CAUSE_DESTRUCTIVE_MODIFY, mark: true } })
-    const b = make({ directorStatus: scripted(WAITING_ROW, ENDED_ROW) })
+    const b = make({ teardownRead: scripted(WAITING_ROW, ENDED_ROW) })
     const before = snapshotTree() // after make, so the PID file is in it
 
     await run(b)
 
-    expect([b.statusCalls, b.pauseCalls, b.killCalls]).toEqual([[opsId(), opsId()], [opsId()], []])
+    expect([b.stateReadCalls, b.pauseCalls, b.killCalls]).toEqual([[opsId(), opsId()], [opsId()], []])
     expectTeardownStopped(b, command)
     expect(existsSync(retiredKeysPath(stateDir))).toBe(seeded)
     expect(snapshotTree()).toEqual(before)
@@ -4599,7 +4679,7 @@ function killCaseOverrides(path: Overrides, kc: KillCase): Overrides {
   const readAnswer = scripted<StatusRow | null>(...(kc.reads ?? [WAITING_ROW]))
   return {
     ...path,
-    directorStatus: async () => (kills === 0 ? (kc.row ?? WAITING_ROW) : readAnswer()),
+    teardownRead: async () => (kills === 0 ? (kc.row ?? WAITING_ROW) : readAnswer()),
     directorKill: async () => {
       kills++
       return killAnswer()
@@ -5004,10 +5084,10 @@ describe('a human-initiated teardown\'s ordinary kill', () => {
   const pendingNoLaunchStart = (): StatusRow & PrecheckRow =>
     cannedStatusResult({ state: AGENT_DIRECTOR_PENDING_STATE, launch_started_at: SAMPLE_LAUNCH_START_NONE })
 
-  test.each(COMMANDS)('%s: a precheck get and a teardown status reading pending with no launch start: the pause answers ErrSpawnNotPausable and the one kill succeeds with kill_sent false; every persona stopped', async (command, make, run) => {
+  test.each(COMMANDS)('%s: a precheck get and a teardown get reading pending with no launch start: the pause answers ErrSpawnNotPausable and the one kill succeeds with kill_sent false; every persona stopped', async (command, make, run) => {
     const b = make({
       directorGet: async () => pendingNoLaunchStart(),
-      directorStatus: async () => pendingNoLaunchStart(),
+      teardownRead: async () => pendingNoLaunchStart(),
       directorPause: async () => { throw errSpawnNotPausable(PAUSE_VERB) },
       directorKill: async () => cannedKillResult(false),
     })
@@ -5016,7 +5096,7 @@ describe('a human-initiated teardown\'s ordinary kill', () => {
     await run(b)
 
     expect(b.readPaneCalls).toEqual([[opsId(), PROBE_PANE_READ_LINES]])
-    expect([b.statusCalls, b.pauseCalls, b.killCalls]).toEqual([[opsId()], [opsId()], [opsId()]])
+    expect([b.stateReadCalls, b.pauseCalls, b.killCalls]).toEqual([[opsId()], [opsId()], [opsId()]])
     expectTeardownStopped(b, command)
     expect(snapshotTree()).toEqual(before)
     assertNoLeak({ stderr, consoleErrorArgs: errorSpy.mock.calls })
@@ -5028,7 +5108,7 @@ describe('a human-initiated teardown\'s ordinary kill', () => {
     const conflict = errTmuxSessionConflict(KILL_VERB, 'not-this-launch', opsSession())
     const b = make({
       directorGet: async () => pendingNoLaunchStart(),
-      directorStatus: async () => pendingNoLaunchStart(),
+      teardownRead: async () => pendingNoLaunchStart(),
       directorPause: async () => { throw errSpawnNotPausable(PAUSE_VERB) },
       directorKill: async () => { throw conflict },
     })
@@ -5036,7 +5116,7 @@ describe('a human-initiated teardown\'s ordinary kill', () => {
 
     await run(b)
 
-    expect([b.statusCalls, b.pauseCalls, b.killCalls]).toEqual([[opsId()], [opsId()], [opsId()]])
+    expect([b.stateReadCalls, b.pauseCalls, b.killCalls]).toEqual([[opsId()], [opsId()], [opsId()]])
     const report = failedReport(command, OPS_PERSONA, conflict, AD_ERROR_CLASS_CONFLICT)
     expectTeardownFailed(b, command, [report])
     expect(report.lines[0]).toContain(opsSession())
@@ -5051,7 +5131,7 @@ describe('a human-initiated teardown\'s ordinary kill', () => {
     const alphaId = (): string => personaInstanceId(personaKey(ALPHA.name))
     const betaId = (): string => personaInstanceId(personaKey(BETA.name))
 
-    test('stop --stop-bots, Alpha\'s row finished (get and status read ended) and Beta\'s pending with no launch start: Alpha gets its get and its status read and nothing more; Beta its read-pane, pause and one kill whose request is exactly its instance ID, with no include_finished; exit 0', async () => {
+    test('stop --stop-bots, Alpha\'s row finished (both gets read ended) and Beta\'s pending with no launch start: Alpha gets its two gets and nothing more; Beta its read-pane, pause and one kill whose request is exactly its instance ID, with no include_finished; exit 0', async () => {
       const log = makeStubCallLog()
       const stateOf = (id: string): string => (id === alphaId() ? ENDED_ROW.state : AGENT_DIRECTOR_PENDING_STATE)
       const client = makeStubClient({
@@ -5068,8 +5148,8 @@ describe('a human-initiated teardown\'s ordinary kill', () => {
       await settled(createCli(b.deps).stop({ stopBots: true }))
 
       const ids = (calls: ReadonlyArray<{ instance_id: string }>): string[] => calls.map((c) => c.instance_id).sort()
-      expect(ids(log.getCalls)).toEqual([alphaId(), betaId()].sort())
-      expect([ids(log.readPaneCalls), ids(log.statusCalls), ids(log.pauseCalls)]).toEqual([[betaId()], [alphaId(), betaId()].sort(), [betaId()]])
+      expect(ids(log.getCalls)).toEqual([alphaId(), alphaId(), betaId(), betaId()].sort())
+      expect([ids(log.readPaneCalls), ids(log.statusCalls), ids(log.pauseCalls)]).toEqual([[betaId()], [], [betaId()]])
       expect(log.killCalls).toEqual([{ instance_id: betaId() }])
       for (const request of log.killCalls) expect(Object.keys(request)).toEqual(['instance_id'])
       expectTeardownStopped(b, CLI_COMMAND_STOP_BOTS)
@@ -5130,7 +5210,7 @@ describe('the teardown\'s report and where each line goes', () => {
     return {
       overrides: {
         config: twoPersonas(),
-        directorStatus: async (id) => (id === idOf(betaP) && betaKills > 0 ? ENDED_ROW : WAITING_ROW),
+        teardownRead: async (id) => (id === idOf(betaP) && betaKills > 0 ? ENDED_ROW : WAITING_ROW),
         directorPause: async () => { throw errTmuxSendKeys() },
         directorKill: async (id) => {
           if (id === idOf(alphaP)) throw alphaError
@@ -5152,7 +5232,7 @@ describe('the teardown\'s report and where each line goes', () => {
     return {
       overrides: {
         config: twoPersonas(),
-        directorStatus: async () => WAITING_ROW,
+        teardownRead: async () => WAITING_ROW,
         directorPause: async () => { throw errTmuxSendKeys() },
         directorKill: async (id) => (id === idOf(betaP) ? betaKills() : cannedKillResult(true)),
       },
@@ -5178,7 +5258,7 @@ describe('the teardown\'s report and where each line goes', () => {
     const gammaKills = scripted<unknown>(thrown(gammaSurvivor), cannedKillResult(true))
     const b = make({
       config: makeMultiPersonaConfig([ALPHA, BETA, GAMMA], root),
-      directorStatus: async () => WAITING_ROW,
+      teardownRead: async () => WAITING_ROW,
       directorPause: async (id) => { throw id === idOf(betaP) ? betaError : errTmuxSendKeys() },
       directorKill: async (id) => {
         if (id === idOf(alphaP)) throw alphaError
@@ -5223,7 +5303,7 @@ describe('the teardown\'s report and where each line goes', () => {
     let alphaKills = 0
     const b = make({
       config: twoPersonas(),
-      directorStatus: async (id) => (id === idOf(alphaP) && alphaKills > 0 ? ENDED_ROW : WAITING_ROW),
+      teardownRead: async (id) => (id === idOf(alphaP) && alphaKills > 0 ? ENDED_ROW : WAITING_ROW),
       directorPause: async () => { throw errTmuxSendKeys() },
       directorKill: async (id) => {
         if (id !== idOf(alphaP)) return cannedKillResult(true)
@@ -5283,7 +5363,7 @@ describe('the teardown\'s report and where each line goes', () => {
     let alphaPaused = false
     const b = make({
       config: twoPersonas(),
-      directorStatus: async () => WAITING_ROW,
+      teardownRead: async () => WAITING_ROW,
       directorPause: async (id) => {
         if (id !== idOf(alphaP)) throw errTmuxSendKeys()
         alphaPaused = true
@@ -5364,7 +5444,7 @@ describe('the precheck\'s and the teardown\'s bounded cost on the injected clock
       directorPause: async () => {
         if (++pauses <= shape.pauseFailures) throw errTmuxUnresponsive(PAUSE_VERB)
       },
-      directorStatus: async () => {
+      teardownRead: async () => {
         if (kills > 0 && shape.killReadsFail) throw errCallTimeout(STATUS_VERB)
         return WAITING_ROW
       },
@@ -5378,12 +5458,12 @@ describe('the precheck\'s and the teardown\'s bounded cost on the injected clock
   }
 
   /**
-   * The teardown's span on the fake clock: from its first status read to the
+   * The teardown's span on the fake clock: from its own get read to the
    * persona's failure, which is the exit for `stop --stop-bots` and, for
    * `clean_restart`, the answer check's first `list`, whose
    * cost is bounded on its own below.
    */
-  const teardownSpanOf = (b: Bundle): number => (listTimesOf(b)[0] ?? b.exitTimes[0]!) - callTimesOf(b, STATUS_VERB)[0]!
+  const teardownSpanOf = (b: Bundle): number => (listTimesOf(b)[0] ?? b.exitTimes[0]!) - b.stateReadCallTimes[0]!
 
   test.each(forEachCommand(SHAPES.flatMap(([shape, spec]) => CALL_TIMES.map(([timing, callMs]) => [`${shape}, ${timing}`, { shape: spec, callMs }] as const))))(
     '%s: %s, every kill try UNAVAILABLE: the precheck stays within precheckBoundMs and the teardown within teardownBoundMs for the run\'s call time, and each call within its tries',
@@ -5394,8 +5474,8 @@ describe('the precheck\'s and the teardown\'s bounded cost on the injected clock
       const [firstGet] = callTimesOf(b, PRECHECK_CALL_GET)
       const lastReadPane = callTimesOf(b, PRECHECK_CALL_READ_PANE).at(-1)!
       expect(lastReadPane + callMs - firstGet!).toBeLessThanOrEqual(precheckBoundMs(callMs))
-      const [firstStatus] = callTimesOf(b, STATUS_VERB)
-      const teardownCalls = b.directorCallTimes.filter(([call, at]) => call !== LIST_CALL && at >= firstStatus!).length
+      const [firstRead] = b.stateReadCallTimes
+      const teardownCalls = b.directorCallTimes.filter(([call, at]) => call !== LIST_CALL && at >= firstRead!).length
       const span = teardownSpanOf(b)
       expect(span).toBeLessThanOrEqual(teardownBoundMs(EXIT_TIMEOUT_S, callMs))
       expect(span).toBeGreaterThanOrEqual(teardownCalls * callMs) // each call took its time
@@ -5404,14 +5484,14 @@ describe('the precheck\'s and the teardown\'s bounded cost on the injected clock
       // poll's reads to exit_timeout (none after an escalated pause), and
       // every kill try with a read between each two.
       const pauseTimes = callTimesOf(b, PAUSE_VERB)
-      expect([b.getCalls.length, b.readPaneCalls.length, pauseTimes.length]).toEqual([PRECHECK_TRIES, PRECHECK_TRIES, Math.min(shape.pauseFailures + 1, PRECHECK_TRIES)])
+      expect([b.getCalls.length, b.readPaneCalls.length, pauseTimes.length]).toEqual([PRECHECK_TRIES + 1, PRECHECK_TRIES, Math.min(shape.pauseFailures + 1, PRECHECK_TRIES)])
       const polls = shape.pauseFailures < PRECHECK_TRIES
       const pauseEnd = pauseTimes.at(-1)! + callMs
       const [firstKill] = callTimesOf(b, KILL_VERB)
-      expect(callTimesOf(b, STATUS_VERB).filter((at) => at >= pauseEnd && at < firstKill!).length > 0).toBe(polls)
+      expect(b.stateReadCallTimes.filter((at) => at >= pauseEnd && at < firstKill!).length > 0).toBe(polls)
       expect(firstKill! - pauseEnd >= exitTimeoutMsOf(EXIT_TIMEOUT_S)).toBe(polls)
       expect(b.killCalls).toHaveLength(KILL_RETRY_TRIES)
-      expect(callTimesOf(b, STATUS_VERB).filter((at) => at > firstKill!)).toHaveLength(KILL_RETRY_TRIES - 1)
+      expect(b.stateReadCallTimes.filter((at) => at > firstKill!)).toHaveLength(KILL_RETRY_TRIES - 1)
       // clean_restart's answer check, agent-director answering at once: one list, then the start and the exit.
       if (command === CLI_COMMAND_CLEAN_RESTART) expect(b.exitTimes[0]! - listTimesOf(b)[0]!).toBe(callMs)
       else expect(listTimesOf(b)).toEqual([])
@@ -5487,7 +5567,7 @@ describe('after a failed teardown: stop --stop-bots stays stopped, clean_restart
       failures.find(([p, f]) => idOf(p) === id && f.at === at)?.[1]
     return {
       config: makeMultiPersonaConfig(failures.length > 1 ? [ALPHA, BETA] : [ALPHA], root),
-      directorStatus: async () => WAITING_ROW,
+      teardownRead: async () => WAITING_ROW,
       directorPause: async (id) => { throw failureOf(id, PAUSE_VERB)?.error ?? errTmuxSendKeys() },
       directorKill: async (id) => {
         const failure = failureOf(id, KILL_VERB)
@@ -5574,8 +5654,8 @@ describe('after a failed teardown: stop --stop-bots stays stopped, clean_restart
     const [report] = reportsOf(command, [[alphaP, failure]])
     expectTeardownFailed(b, command, [report!])
     expect(report!.lines[0]).toContain(`: ${failure.errorClass}: `)
-    const firstStatus = b.events.indexOf(`${STATUS_VERB}:${idOf(alphaP)}`)
-    expect(b.events.indexOf(command === CLI_COMMAND_STOP_BOTS ? 'server:SIGTERM' : 'spawnSync:stop')).toBeLessThan(firstStatus)
+    const firstRead = b.events.lastIndexOf(`${PRECHECK_CALL_GET}:${idOf(alphaP)}`)
+    expect(b.events.indexOf(command === CLI_COMMAND_STOP_BOTS ? 'server:SIGTERM' : 'spawnSync:stop')).toBeLessThan(firstRead)
     if (command === CLI_COMMAND_CLEAN_RESTART) {
       expect(stderr.indexOf(report!.lines[0]!)).toBeLessThan(atStart())
       expect(stderr.indexOf(teardownNotStoppedLine(command, 1))).toBeGreaterThanOrEqual(atStart())
@@ -5926,7 +6006,7 @@ describe('stop --stop-bots failure lines', () => {
 
   test('a teardown that could not stop a persona prints the persona\'s failure line and then the last line, its count and retry advice; the underlying error, carrying fake tokens, is only described on the failure line (its class named), its message redacted, there and in server.log and startup-errors.log; no other line names the teardown\'s failure; exit 1; nothing logged leaks', async () => {
     const statusError = Object.assign(new Error(`status refused (${sentinelInMessage('status')})`), { code: 'ECONNREFUSED', note: LEAK_SENTINEL })
-    const b = makeStopDeps({ directorStatus: async () => { throw statusError } })
+    const b = makeStopDeps({ teardownRead: async () => { throw statusError } })
 
     await expect(createCli(b.deps).stop({ stopBots: true })).rejects.toBeInstanceOf(ExitError)
 
@@ -5967,7 +6047,7 @@ describe('stop --stop-bots failure lines', () => {
   ])('initClient throwing %s carrying fake tokens → the initialization-failed line names it by description, its message redacted; exit 1; nothing logged leaks', async (_label, makeErr, shown) => {
     const b = makeLiveStopDeps({
       initClient: async () => { throw makeErr() },
-      directorStatus: async () => ({ state: 'waiting' }),
+      teardownRead: async () => ({ state: 'waiting' }),
     })
 
     await expect(createCli(b.deps).stop({ stopBots: true })).rejects.toBeInstanceOf(ExitError)
@@ -6064,7 +6144,7 @@ describe('stop --stop-bots on the development sentinel below Phase 1', () => {
   // Through the stub client, as production wires it
   // -------------------------------------------------------------------------
 
-  test('on DEV_PLACEHOLDER_VERSION, which the client accepts: the floor-exempt production init installs the stub with the configured call timeout, and per persona the stub gets get, a one-line readPane, status, pause and kill, in that order; the kill result with no kill_sent is a plain success, every persona is stopped and the server too; exit 0', async () => {
+  test('on DEV_PLACEHOLDER_VERSION, which the client accepts: the floor-exempt production init installs the stub with the configured call timeout, and per persona the stub gets get, a one-line readPane, get, pause and kill, in that order; the kill result with no kill_sent is a plain success, every persona is stopped and the server too; exit 0', async () => {
     const log = makeStubCallLog()
     const created: RecordedClientOptions = []
     const client = makeStubClient({
@@ -6086,10 +6166,10 @@ describe('stop --stop-bots on the development sentinel below Phase 1', () => {
     expect(getClient() as unknown).toBe(client)
     for (const id of twoIds()) {
       const verbs = b.events.filter((e) => e.endsWith(`:${id}`)).map((e) => e.slice(0, -(id.length + 1)))
-      expect([id, verbs]).toEqual([id, [PRECHECK_CALL_GET, PRECHECK_CALL_READ_PANE, 'status', 'pause', 'kill']])
+      expect([id, verbs]).toEqual([id, [PRECHECK_CALL_GET, PRECHECK_CALL_READ_PANE, PRECHECK_CALL_GET, 'pause', 'kill']])
     }
     const idsOf = (calls: ReadonlyArray<{ instance_id: string }>): string[] => calls.map((c) => c.instance_id).sort()
-    expect([log.getCalls, log.statusCalls, log.pauseCalls, log.killCalls].map(idsOf)).toEqual(Array.from({ length: 4 }, twoIds))
+    expect([log.getCalls, log.statusCalls, log.pauseCalls, log.killCalls].map(idsOf)).toEqual([[...twoIds(), ...twoIds()].sort(), [], twoIds(), twoIds()])
     expect([...log.readPaneCalls].sort((a, c) => a.instance_id.localeCompare(c.instance_id))).toEqual(
       twoIds().map((id) => ({ instance_id: id, n_lines: PROBE_PANE_READ_LINES })),
     )
@@ -6342,7 +6422,7 @@ describe('credentials <persona>', () => {
     expect(b.daemonSpawns).toEqual([])
     expect(b.spawnCalls).toEqual([])
     expect(b.initClientCalls).toEqual([])
-    expect([b.statusCalls, b.pauseCalls, b.killCalls]).toEqual([[], [], []])
+    expect([b.stateReadCalls, b.pauseCalls, b.killCalls]).toEqual([[], [], []])
     expect(b.serverSignals).toEqual([])
   }
 
@@ -6615,9 +6695,9 @@ const ACTING_COMMANDS: ReadonlyArray<readonly [string, () => Overrides, (b: Bund
 function expectActed({ b, statusCalls, getCalls, readPaneCalls }: ActingRun, readsRows: boolean): void {
   expect(b.daemonSpawns.length + b.serverSignals.length + b.credentialsRuns.length + b.spawnCalls.length + b.dialCalls.length).toBeGreaterThan(0)
   if (readsRows) {
-    expect(getCalls).toEqual([{ instance_id: opsId() }])
+    expect(getCalls).toEqual([{ instance_id: opsId() }, { instance_id: opsId() }])
     expect(readPaneCalls).toEqual([{ instance_id: opsId(), n_lines: PROBE_PANE_READ_LINES }])
-    expect(statusCalls.length).toBeGreaterThan(0)
+    expect(statusCalls).toEqual([])
     expect(b.killCalls).toEqual([opsId()])
   } else {
     expect([getCalls, readPaneCalls, statusCalls]).toEqual([[], [], []])

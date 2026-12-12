@@ -61,8 +61,8 @@
  * `describeReportedAdFailure` renders, a CONFIG failure's naming
  * {@link AD_CONFIG_FILE_DISPLAY_NAME}.
  *
- * {@link stateReadVerdictOf} decides each of the teardown's own `status`
- * reads (the read before the pause and every read of the poll): a finished
+ * {@link stateReadVerdictOf} decides the teardown's own `get` before the
+ * pause and each `status` in the poll: a finished
  * row (`ended`, `missing`) or no row (`ErrSpawnNotFound`, by class) ends the
  * persona's teardown as stopped; any other state is live and goes on; any
  * other error fails the persona at once with its class, with no retry.
@@ -282,11 +282,12 @@ export const PRECHECK_CALL_READ_PANE = 'read-pane'
 export type PrecheckCall = typeof PRECHECK_CALL_GET | typeof PRECHECK_CALL_READ_PANE
 
 /**
- * What the precheck reads of a `get` row: its state, and, unused by the
- * verdict, its `liveness_note` and launch start.
+ * What the precheck and teardown read of a `get` row. Coverage selects the
+ * teardown's pause; the precheck verdict uses only state.
  */
 export interface PrecheckRow {
   readonly state: string
+  readonly busy_send?: string | null
   readonly liveness_note?: string | null
   readonly launch_started_at?: string | null
 }
@@ -440,7 +441,7 @@ function reportedClassOf(errorClass: AdErrorClass): AdErrorClass {
 // The teardown's per-persona outcome
 // ---------------------------------------------------------------------------
 
-/** The teardown's `status` read of the row before the pause. */
+/** The teardown's `get` read of the row before the pause. */
 export const TEARDOWN_STEP_STATE_READ = 'state read'
 /** The teardown's `pause` of a live row. */
 export const TEARDOWN_STEP_PAUSE = 'pause'
