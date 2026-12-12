@@ -2294,8 +2294,12 @@ inspect later Pairs. Each completion still requires its own Final and follows
 Pair order; a batch drains without a one-second delay between its completions.
 
 Final `delivered_confirmed`, or Final `sent_unconfirmed` with
-`handed_over_not_proven` / `wait_turn_raced`, completes CSCB's hand-over and
-advances the queue after it is saved. This does not confirm a Slack reply.
+`handed_over_not_proven` / `wait_turn_raced`, records delivery and
+advances the queue after it is saved. Completion proves neither agent take-in
+nor a Slack reply; CSCB never resends that Message. A kill, agent crash/OOM,
+host restart or plain pause during a hand-over can still lose a
+Message recorded delivered. The `wait_turn_raced` info line reports that
+uncertainty; see [Other lines you may see](#other-lines-you-may-see).
 Final `not_started` permits a new send only when AD explicitly says it is
 safe with a new ID. CSCB audits later Pairs, retires their `not_started`
 attempts and waits 60 seconds before resending in queue order. Safe capacity
@@ -6470,7 +6474,9 @@ agent-director get --instance-id <id>
 | Line | Meaning |
 |---|---|
 | `[slack] teardownBots: no spawn row for persona "<name>" (key=<key>) — skipping`, `[slack] teardownBots: persona "<name>" (key=<key>) already terminal (state=<state>) — skipping` | `stop --stop-bots` or `clean_restart` found no instance for the persona, or a finished one: it counts as stopped. On the terminal for `stop --stop-bots`, in `clean_restart.log` for `clean_restart`. Nothing. |
-| `[slack] teardownBots: pause failed for persona "<name>" (key=<key>) — escalating to kill: <description>` | The pause was refused for a reason that leads on to the force-kill (the session already gone, the bot still launching, a pause timeout, agent-director not answering after 3 tries, or an answer the teardown gives no other meaning). Nothing: the force-kill's lines follow. |
+| `[slack] teardownBots: Warning: pause was not fenced for persona "<name>" (key=<key>) (instance="cscb_<key>"); a message being handed over at that moment may not arrive` | Emitted once immediately before plain-pause fallback on a version supporting conditional pause, naming the bot and instance; a retried plain pause does not repeat it. On stderr for `stop --stop-bots`, in `clean_restart.log` for either restart form. A concurrent hand-over can be lost even if CSCB records delivery; it is not automatically resent. An older, unknown or unparseable version starts with plain pause and emits no fallback warning. This warning adds no Slack post or startup-error class. |
+| `[slack] delivery persona=<key>: wait_turn_raced: hand-over is unconfirmed; the agent may not have taken it in; CSCB records it delivered and will not resend it automatically` | Info in `server.log`: the hand-over is unconfirmed. CSCB records this Final as delivered without proving take-in or blocking delivery. CSCB does not resend it. Failed or blocked hand-overs keep their error logging. |
+| `[slack] teardownBots: pause failed for persona "<name>" (key=<key>) — escalating to kill: <description>` | The pause was refused for a reason that leads on to the force-kill (the session already gone, the bot still launching, a pause timeout, exhausted shared pause slots, or an answer the teardown gives no other meaning). Nothing: the force-kill's lines follow. |
 | `[slack] teardownBots: persona "<name>" (key=<key>) exited cleanly in <ms>ms`, `[slack] teardownBots: persona "<name>" (key=<key>) force-killed after <ms>ms` | The persona was stopped, after its pause or by the force-kill (after a refused pause, or at `exit_timeout`; `clean_restart <bot>…` never force-kills after a successful pause). Nothing. |
 | `[slack] teardownBots: kill failed for persona "<name>" (key=<key>): <description>` | The force-kill did not stop the persona; its `could not stop persona` line follows once every persona has finished. See [`stop --stop-bots` or `clean_restart` could not stop a persona](#stop---stop-bots-or-clean_restart-could-not-stop-a-persona). |
 | `[slack] <command>: could not append a line to server.log: <error>` | `stop --stop-bots` or `clean_restart` could not append one of its report lines to `server.log` (for example, the state directory isn't writable). For `stop --stop-bots` the line is on the terminal; for `clean_restart` it is in `clean_restart.log` only. The print, `startup-errors.log` and the exit status are unchanged. Check the state directory's permissions and free space. |
@@ -6707,8 +6713,9 @@ persona's own launch.
 ## `stop --stop-bots` or `clean_restart` could not stop a persona
 
 After a passed precheck, `stop --stop-bots` and `clean_restart --server`
-stop the server, then tear their selected personas down in parallel: pause, wait up
-to `exit_timeout` for the bot to exit, then force-kill.
+stop the server, then tear their selected personas down in parallel: version-aware
+pause with bounded plain fallback, wait up to `exit_timeout` for the bot to exit,
+then force-kill.
 `clean_restart <bot>…` leaves the server running and tears down only the
 supported named bots, with one difference: a bot whose pause succeeds is never
 force-killed. A `pause_in_progress` refusal means shutdown is underway, not complete: the CLI polls the old launch to finished/absent or a proven replacement; an unchanged live launch reaches the checked kill at `exit_timeout`, even when it is 0 (see
@@ -6791,9 +6798,23 @@ persona in configuration order.
 **How the pause and the force-kill decide.** Both commands share this one
 bot teardown, and the other personas are still torn down when one fails.
 
+- **Initial pause:** versions supporting conditional pause get
+  `only_if_waiting: true`; a waiting bot pauses immediately. Older, unknown
+  or unparseable versions get a plain initial pause without a fallback
+  warning, extra call or extra slot. Lack of flag support alone causes no kill.
+  On the supported path, structured `not_waiting` / `turn_pending` refusals
+  in slot 1 get call 2 conditional after 2 s; a refusal in slot 2 selects
+  call 3 plain after 2 s, even if slot 1 was UNAVAILABLE.
+  `agent_not_covered` switches to plain pause in the next available slot
+  without waiting. UNAVAILABLE retries share those three
+  slots and keep the current pause mode; there is no fourth call or read
+  between them. A retry still standing after slot 3 leads to checked kill.
+  Supported-version plain fallback emits the [unfenced-pause warning](#other-lines-you-may-see)
+  once; a successful conditional pause fences new hand-overs, while plain
+  fallback cannot.
 - **A refused pause leads on to the force-kill**, the row kept, when the
-  session is already gone; when agent-director keeps not answering (the
-  pause is tried 3 times, 2 s apart); when the bot is still launching (its
+  session is already gone; when the three shared pause slots are exhausted;
+  when the bot is still launching (its
   instance is `pending`, for example at a launch dialog; it stays `pending`
   until agent-director marks it `missing`, which the running server's checks
   do from `pending_grace_seconds` after its launch's start, see
@@ -6843,18 +6864,21 @@ bot teardown, and the other personas are still torn down when one fails.
 
 **How long a teardown can take.** Personas are torn down in parallel. Each
 persona's teardown takes at most the sum of the read of its instance, the
-pause (up to 3 tries, 2 s apart), the wait for the bot to exit (up to
+pause (up to 3 shared conditional/plain calls and two 2 s waits; the
+uncovered transition skips its wait), the wait for the bot to exit (up to
 `exit_timeout` seconds, then one last read) and the force-kill (up to 3
 tries, 2 s apart, with one read before each further try). Each
 agent-director call takes at most `agent_director_call_timeout_ms` (see
-[The call timeout](#the-call-timeout)).
+[The call timeout](#the-call-timeout)). The pause remains bounded by
+`3C + 4 s`, and teardown by `10C + E + 8 s`, where C is the call timeout
+and E is `exit_timeout`, both in seconds; neither bound is extended by fallback.
 
 Only some steps print lines of their own: the force-kill's try, read and
 end lines (under [A kill that is tried again](#a-kill-that-is-tried-again))
 and `[slack] teardownBots: pause failed for persona <ref> — escalating to
-kill: …`. A failure line with no kill lines before it came from the state
-read, the pause or the poll, which print nothing of their own. These lines
-are on the terminal for `stop --stop-bots`, in `clean_restart.log` for
+kill: …`, plus the warning before the first plain fallback. A failure line
+with no kill lines before it came from the state read, the pause or the poll.
+These lines are on the terminal for `stop --stop-bots`, in `clean_restart.log` for
 `clean_restart`.
 
 **`clean_restart --server`'s restart after a failed teardown.** While
@@ -6937,7 +6961,7 @@ then waits for each stopped bot to read live again. It never stops the
 server, starts nothing, checks no answer and raises no
 `clean-restart-not-restarted`.
 
-- **Next life:** a successful bot pause can leave its row `ended` or `missing`, with its native session kept for resume. A `missing` row alone does not establish a successful pause. Once a bot's pause has ended it, a live row is the bot's
+- **Next life:** a successful conditional or plain bot pause can leave its row `ended` or `missing`, with its native session kept for resume. A `missing` row alone does not establish a successful pause. Once a bot's pause has ended it, a live row is the bot's
   next life, launched by the server: it counts as stopped and is never
   killed. A bot whose pause succeeds is never force-killed, whatever
   `exit_timeout` is. A `pause_in_progress` refusal instead waits for row evidence and can reach the checked kill at the bound. A row
@@ -7185,8 +7209,11 @@ stop anything. Their version checks differ:
 | Below the client's own minimum (`ad-system-install-too-old`) | Stops the server only, as below. Exit 1. | Stops nothing, as above. Exit 1. |
 
 Client-admitted ordinary releases below 0.19.0 can reach teardown, as can
-the development placeholder. Releases below the client's minimum and 0.12.0
-release candidates still fail native admission: `stop --stop-bots` stops only the server; end workers with the compatible
+the development placeholder. When the cached version does not establish
+conditional-pause support, including unknown/unparseable versions, teardown
+starts with one plain pause, without a fallback warning, extra AD call or
+extra slot. An unavailable flag alone does not cause force-kill. Releases
+below the client's minimum and 0.12.0 release candidates still fail native admission: `stop --stop-bots` stops only the server; end workers with the compatible
 previous CLI as the coordinated switch-over runbook directs. Every row
 must be non-live and every worker stopped before the installer runs.
 
@@ -9112,7 +9139,7 @@ agent-director has kept returning an error the server can't classify while launc
 
 ### Symptom: Session stuck during clean_restart
 
-A bot that does not exit within `exit_timeout` after its pause is force-killed, its row kept; a force-kill that still fails fails that persona, and `clean_restart` exits 1. Under `clean_restart <bot>…`, a bot whose pause succeeds is never force-killed; a `pause_in_progress` refusal still polls and can reach the checked kill at `exit_timeout` without proof the old launch ended. See [`stop --stop-bots` or `clean_restart` could not stop a persona](#stop---stop-bots-or-clean_restart-could-not-stop-a-persona).
+After the shared version-aware pause and bounded plain fallback, a bot that does not exit within `exit_timeout` is force-killed, its row kept; a force-kill that still fails fails that persona, and `clean_restart` exits 1. Under `clean_restart <bot>…`, a bot whose pause succeeds is never force-killed; a `pause_in_progress` refusal still polls and can reach the checked kill at `exit_timeout` without proof the old launch ended. See [`stop --stop-bots` or `clean_restart` could not stop a persona](#stop---stop-bots-or-clean_restart-could-not-stop-a-persona).
 
 ### Symptom: `clean_restart` or `stop --stop-bots` exits non-zero with `nothing was stopped`
 
