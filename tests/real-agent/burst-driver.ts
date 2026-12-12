@@ -1,5 +1,5 @@
 /** Image-only burst/switch observer. Never imported by host tests. */
-import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs'
 import { join, resolve, sep } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { strict as assert } from 'node:assert'
@@ -94,9 +94,39 @@ try {
     step = 'exit'
     process.exit(0)
   }
-  step = 'journal'
-  receipts.captureReceiptJournal(process.env.SLACK_STATE_DIR!, key!)
-  const journal = () => { step = 'journal'; return receipts.receiptJournal(process.env.SLACK_STATE_DIR!, key!) }
+  const journal = (capture = false) => {
+    step = 'journal'
+    const queue = join(process.env.SLACK_STATE_DIR!, 'queue', key + '.jsonl')
+    const marker = join(directory, 'queue-seen')
+    try {
+      statSync(queue)
+      writeFileSync(marker, '', { flag: 'a', mode: 0o600 })
+      return capture ? receipts.captureReceiptJournal(process.env.SLACK_STATE_DIR!, key!)
+        : receipts.receiptJournal(process.env.SLACK_STATE_DIR!, key!)
+    } catch (error) {
+      const fault = error as { code?: unknown; path?: unknown } | null
+      if (fault?.code !== 'ENOENT' || fault.path !== queue) throw error
+      // Remember even an empty queue across fresh driver processes. Retained
+      // receipt records remain an independent witness of earlier queue data.
+      let seen: boolean
+      try { readFileSync(marker, 'utf8'); seen = true } catch (markerError) {
+        const missing = markerError as { code?: unknown; path?: unknown } | null
+        if (missing?.code !== 'ENOENT' || missing.path !== marker) throw markerError
+        seen = false
+      }
+      if (seen) throw error
+      const history = join(process.env.SLACK_STATE_DIR!, 'receipt-history', key + '.jsonl')
+      let size: number
+      try { size = statSync(history).size } catch (historyError) {
+        const missing = historyError as { code?: unknown; path?: unknown } | null
+        if (missing?.code !== 'ENOENT' || missing.path !== history) throw historyError
+        size = 0
+      }
+      if (size > 0) throw error
+      return []
+    }
+  }
+  journal(true)
   const seqs = (rows: any[], count = 3) => {
     step = 'seqs'
     return setup.messages.slice(0, count).map((m: any) => {

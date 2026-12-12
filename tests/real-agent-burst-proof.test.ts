@@ -1,6 +1,6 @@
 /** Pure native-record oracles; no agent, client, Docker or model runs here. */
 import { expect, test } from 'bun:test'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join, resolve, sep } from 'node:path'
 import { strict as assert } from 'node:assert'
 import { tmpdir } from 'node:os'
@@ -18,6 +18,11 @@ import { gatePaths, releaseGate } from './real-agent/custody-gate.ts'
 import { combineBurstReports } from './real-agent/burst-reports.ts'
 import { nativeInputAdmission } from './real-agent/native-input-proof.ts'
 import { cannedGetResult, makeStubClient } from './test-helpers/agent-director-stub.ts'
+import * as receiptEvidence from './integration/fixtures/transcript-receipts.ts'
+import { makePersona, makePersonaConfigInput } from './test-helpers/persona-config.ts'
+import { resolvePersonaConfig } from '../src/config.ts'
+import { buildChangePlan, renderPreview } from '../src/reload-plan.ts'
+import { assertNoLeak } from './test-helpers/credentials.ts'
 
 const driverSource = readFileSync(join(import.meta.dir, 'real-agent/burst-driver.ts'), 'utf8')
 // Execute the driver's real row closure with an inert get. Importing the
@@ -86,6 +91,25 @@ test.each(['fixed', 'native-error', 'native-assertion'])('burst failure output r
     : 'FAIL: burst-driver: burst evidence pending or invalid (see private burst snapshots) [step=guards name='
       + (mode === 'native-error' ? 'Error code=none' : 'AssertionError code=ERR_ASSERTION') + ']']])
 })
+function driverClientCode(tail = '') {
+  const readStart = driverSource.indexOf('  const read ='), readEnd = driverSource.indexOf("  if (phase === 'setup') {", readStart)
+  const journalDeclaration = driverSource.indexOf('  const journal =')
+  const eagerStart = driverSource.indexOf("  step = 'journal'\n", readEnd)
+  const journalStart = eagerStart >= 0 && eagerStart < journalDeclaration ? eagerStart : journalDeclaration
+  const journalEnd = driverSource.indexOf("  step = 'client:imports'", journalStart)
+  const clientDeclaration = driverSource.indexOf('  const client = await Client.create')
+  const tryStart = driverSource.indexOf('  try {', clientDeclaration)
+  const failureDeclaration = driverSource.indexOf('  let bodyFailed', clientDeclaration)
+  const bodyStart = failureDeclaration >= 0 && failureDeclaration < tryStart ? failureDeclaration : tryStart
+  const catchStart = driverSource.lastIndexOf('\n} catch')
+  expect(readStart).toBeGreaterThan(0); expect(readEnd).toBeGreaterThan(readStart)
+  expect(journalStart).toBeGreaterThan(readEnd); expect(journalEnd).toBeGreaterThan(journalStart)
+  expect(bodyStart).toBeGreaterThan(journalEnd); expect(catchStart).toBeGreaterThan(bodyStart)
+  const code = "async function run() { let step = 'guards'; try {\n" + driverSource.slice(readStart, readEnd)
+    + driverSource.slice(journalStart, journalEnd) + driverSource.slice(bodyStart, catchStart) + tail
+    + '}' + driverSource.slice(catchStart + 2) + '\n}'
+  return new Bun.Transpiler({ loader: 'ts' }).transformSync(code) + '\nreturn run()'
+}
 test.each([
   ['default Error', undefined, undefined, 'Error', 'none'],
   ['filesystem code', undefined, 'ENOENT', 'Error', 'ENOENT'],
@@ -144,6 +168,7 @@ test.each([
     const row = burstRow(home, native), messages = [1, 2, 3, 4].map(seq => ({ text: 'input ' + seq, ts: String(seq) }))
     const journal = messages.flatMap((message, index) => [{ kind: 'accepted', seq: index + 1, text: message.text,
       key: { chat_id: 'D0BURST', ts: message.ts } }, { kind: 'submitted', seq: index + 1 }])
+    mkdirSync(join(home, 'queue')); writeFileSync(join(home, 'queue/burst.jsonl'), journal.map(r => JSON.stringify(r)).join('\n') + '\n')
     writeFileSync(join(home, 'held.json'), JSON.stringify({ seqs: [1, 2, 3], journal }))
     writeFileSync(join(home, 'server.json'), JSON.stringify({ pid: '1' }))
     const marker = 'private body and cleanup marker'
@@ -151,30 +176,17 @@ test.each([
     const client = makeStubClient({ getResult: row, ...(['get', 'get-and-close'].includes(fault) ? { getError: error('EGET') } : {}) })
     let closeCalls = 0
     client.close = () => { closeCalls++; if (['close', 'get-and-close'].includes(fault)) throw error('ECLOSE') }
-    const readStart = driverSource.indexOf('  const read ='), readEnd = driverSource.indexOf("  if (phase === 'setup') {", readStart)
-    const journalStart = driverSource.indexOf('  const journal ='), journalEnd = driverSource.indexOf("  step = 'client:imports'", journalStart)
-    const clientDeclaration = driverSource.indexOf('  const client = await Client.create')
-    const tryStart = driverSource.indexOf('  try {', clientDeclaration)
-    const failureDeclaration = driverSource.indexOf('  let bodyFailed', clientDeclaration)
-    const bodyStart = failureDeclaration >= 0 && failureDeclaration < tryStart ? failureDeclaration : tryStart
-    const catchStart = driverSource.lastIndexOf('\n} catch')
-    expect(readStart).toBeGreaterThan(0); expect(readEnd).toBeGreaterThan(readStart)
-    expect(journalStart).toBeGreaterThan(readEnd); expect(journalEnd).toBeGreaterThan(journalStart)
-    expect(bodyStart).toBeGreaterThan(journalEnd); expect(catchStart).toBeGreaterThan(bodyStart)
-    const code = "async function run() { let step = 'guards'; try {\n" + driverSource.slice(readStart, readEnd)
-      + driverSource.slice(journalStart, journalEnd) + driverSource.slice(bodyStart, catchStart)
-      + '}' + driverSource.slice(catchStart + 2) + '\n}'
-    const lines: unknown[][] = [], status = { env: { HOME: home }, exitCode: 0 }
+    const lines: unknown[][] = [], status = { env: { HOME: home, SLACK_STATE_DIR: home }, exitCode: 0 }
     const run = new Function('client', 'receipts', 'proof', 'switches', 'setup', 'directory', 'instance', 'work', 'phase', 'pkg',
-      'key', 'nativeInputAdmission', 'gatePaths', 'readFileSync', 'writeFileSync', 'existsSync', 'join', 'resolve', 'realpathSync',
-      'sep', 'assert', 'process', 'console', 'redact', new Bun.Transpiler({ loader: 'ts' }).transformSync(code) + '\nreturn run()')
-    await run(client, { packedReceiptAdapters: async () => receiptAdapters, receiptJournal: () => journal,
+      'key', 'nativeInputAdmission', 'gatePaths', 'readFileSync', 'writeFileSync', 'existsSync', 'statSync', 'join', 'resolve', 'realpathSync',
+      'sep', 'assert', 'process', 'console', 'redact', driverClientCode())
+    await run(client, { packedReceiptAdapters: async () => receiptAdapters, captureReceiptJournal: () => journal, receiptJournal: () => journal,
       readTranscripts: () => [], readShimLog: () => '' }, { assertBurstFinal() { throw error('EPROOF') } }, {},
       { messages, channel: 'D0BURST', timing: 'next_step' }, home, row.instance_id, home, phase, home, 'burst', nativeInputAdmission,
       gatePaths, (path: string, encoding: 'utf8') => {
         if (path === join(home, 'queued-return.json')) throw error('EREAD')
         return readFileSync(path, encoding)
-      }, writeFileSync, existsSync, join, resolve, realpathSync, sep, assert, status,
+      }, writeFileSync, existsSync, statSync, join, resolve, realpathSync, sep, assert, status,
       { error: (...args: unknown[]) => lines.push(args), log() {} }, (text: string) => text)
     expect(closeCalls).toBe(1)
     expect(status.exitCode).toBe(1)
@@ -186,6 +198,139 @@ test.each([
     if (fault === 'close') expect(existsSync(join(home, 'ready.json'))).toBe(true)
   } finally { rmSync(home, { recursive: true, force: true }) }
 })
+test.each(['absent', 'empty-history', 'vanished', 'vanished-empty', 'vanished-recordless', 'present', 'corrupt', 'unreadable',
+  'foreign-ENOENT', 'history-EACCES', 'marker-read-EACCES', 'marker-write-EACCES', 'marker-read-foreign-ENOENT'])(
+  'burst ready journal preserves first-message and error boundaries: %s', async mode => {
+    const home = realpathSync(mkdtempSync(join(tmpdir(), 'burst-first-queue-')))
+    try {
+      const queue = join(home, 'queue/burst.jsonl'), history = join(home, 'receipt-history/burst.jsonl')
+      const marker = join(home, 'queue-seen')
+      const records = [{ kind: 'accepted', seq: 1, source: 'slack', text: 'input', received_at: 1 }]
+      mkdirSync(join(home, 'queue')); mkdirSync(join(home, 'receipt-history'))
+      if (['present', 'vanished', 'unreadable', 'foreign-ENOENT', 'marker-write-EACCES'].includes(mode)) {
+        writeFileSync(queue, records.map(r => JSON.stringify(r)).join('\n') + '\n')
+      }
+      if (mode === 'vanished-empty') writeFileSync(queue, '')
+      if (mode === 'vanished-recordless') writeFileSync(queue, '\n\n')
+      if (mode === 'empty-history') writeFileSync(history, '')
+      if (mode === 'corrupt') writeFileSync(queue, '{invalid json\n')
+      const fail = (code: string, path: string) => Object.assign(new Error('private queue error'), { code, path })
+      const run = new Function('client', 'receipts', 'setup', 'directory', 'instance', 'work', 'phase', 'pkg', 'key',
+        'nativeInputAdmission', 'readFileSync', 'writeFileSync', 'existsSync', 'statSync', 'join', 'resolve', 'realpathSync',
+        'sep', 'assert', 'process', 'console', 'redact', 'observed', driverClientCode('\nobserved.journal = journal()\n'))
+      const invoke = async () => {
+        const lines: unknown[][] = [], status = { env: { HOME: home, SLACK_STATE_DIR: home }, exitCode: 0 }, observed: { journal?: unknown } = {}
+        await run(makeStubClient({ getResult: burstRow(home, null) }), { ...receiptEvidence,
+          packedReceiptAdapters: async () => receiptAdapters,
+          captureReceiptJournal: (state: string, key: string) => {
+            if (mode === 'unreadable') throw fail('EACCES', queue)
+            if (mode === 'foreign-ENOENT') throw fail('ENOENT', join(home, 'foreign.jsonl'))
+            return receiptEvidence.captureReceiptJournal(state, key)
+          } }, {}, home, 'cscb_burst', home, 'ready', home, 'burst', nativeInputAdmission,
+          (path: string, encoding: 'utf8') => {
+            if (path === marker && mode === 'marker-read-EACCES') throw fail('EACCES', path)
+            if (path === marker && mode === 'marker-read-foreign-ENOENT') throw fail('ENOENT', join(home, 'foreign-marker'))
+            return readFileSync(path, encoding)
+          }, (path: string, text: string, options: Parameters<typeof writeFileSync>[2]) => {
+            if (path === marker && mode === 'marker-write-EACCES') throw fail('EACCES', path)
+            return writeFileSync(path, text, options)
+          }, existsSync, (path: string) => { if (mode === 'history-EACCES' && path === history) throw fail('EACCES', path); return statSync(path) },
+          join, resolve, realpathSync, sep, assert, status, { error: (...args: unknown[]) => lines.push(args) }, (text: string) => text, observed)
+        return { lines, status, observed }
+      }
+      if (['vanished', 'vanished-empty', 'vanished-recordless'].includes(mode)) {
+        expect((await invoke()).status.exitCode).toBe(0)
+        if (mode === 'vanished') {
+          expect(statSync(history).size).toBeGreaterThan(0)
+          // Preserve independent coverage of the older durable history witness.
+          if (existsSync(marker)) unlinkSync(marker)
+        } else expect(existsSync(history)).toBe(false)
+        unlinkSync(queue)
+      }
+      const result = await invoke()
+      if (['absent', 'empty-history', 'present'].includes(mode)) {
+        expect(result.status.exitCode).toBe(0); expect(result.lines).toEqual([])
+        expect(existsSync(join(home, 'ready.json'))).toBe(true)
+        expect(result.observed.journal).toEqual(mode === 'present' ? records : [])
+        if (mode !== 'present') expect(existsSync(marker)).toBe(false)
+      } else {
+        const name = mode === 'corrupt' ? 'SyntaxError' : 'Error'
+        const code = mode === 'corrupt' ? 'none' : ['unreadable', 'history-EACCES', 'marker-read-EACCES', 'marker-write-EACCES'].includes(mode) ? 'EACCES' : 'ENOENT'
+        expect(result.status.exitCode).toBe(1)
+        expect(result.lines).toEqual([['FAIL: burst-driver: burst evidence pending or invalid (see private burst snapshots) [step=journal name='
+          + name + ' code=' + code + ']']])
+      }
+      if (['vanished-empty', 'vanished-recordless'].includes(mode)) {
+        expect(statSync(marker).mode & 0o777).toBe(0o600)
+        expect(readFileSync(marker, 'utf8')).toBe('')
+      }
+      expect(JSON.stringify(result.lines)).not.toContain('private queue error')
+    } finally { rmSync(home, { recursive: true, force: true }) }
+  })
+test.each(['legacy', 'switch', 'burst'].flatMap(mode => ['next_step', 'after_turn'].map(timing => [mode, timing] as const)))(
+  'burst shell configs resolve for %s timing=%s through prepare and both switches', (mode, timing) => {
+    const home = mkdtempSync(join(tmpdir(), 'burst-config-'))
+    try {
+      const persona = makePersona({ name: 'burst', agent_delivery: mode === 'legacy' ? 'typed' : 'busy_send' }, home)
+      const base = makePersonaConfigInput({ personas: [persona] }, home)
+      writeFileSync(join(home, 'base.json'), JSON.stringify(base))
+      const prepared = structuredClone(base)
+      if (mode !== 'legacy') prepared.personas[0]!.busy_send_timing = timing as 'next_step' | 'after_turn'
+      const typed = structuredClone(base); typed.personas[0]!.agent_delivery = 'typed'; delete typed.personas[0]!.busy_send_timing
+      const covered = structuredClone(base); covered.personas[0]!.agent_delivery = 'busy_send'; covered.personas[0]!.busy_send_timing = timing as 'next_step' | 'after_turn'
+      const parse = (value: unknown) => resolvePersonaConfig(value, home, home)
+      for (const [target, before, after] of [['typed', prepared, typed], ['busy_send', mode === 'legacy' ? prepared : typed, covered]] as const) {
+        const preview = renderPreview(buildChangePlan(parse(before), { kind: 'valid', config: parse(after) }, { realPath: p => p, home, dryRun: true }))
+        // Legacy has no Typed transition; every actual switch changes Agent Delivery.
+        if (!(mode === 'legacy' && target === 'typed')) expect(preview).toContain('agent_delivery changed from')
+        if (timing === 'after_turn' && !(mode === 'legacy' && target === 'typed')) expect(preview).toContain('busy_send_timing changed:')
+        writeFileSync(join(home, 'preview-' + target), preview)
+        assertNoLeak(preview)
+      }
+      const source = readFileSync(join(import.meta.dir, 'real-agent/burst-scenario.sh'), 'utf8')
+      const functions = ['burst_prepare', 'burst_confirm'].map(name => {
+        const found = source.match(new RegExp('^' + name + '\\(\\) \\{[\\s\\S]*?^\\}', 'm'))
+        expect(found).not.toBeNull(); return found![0]
+      }).join('\n')
+      const program = `set -euo pipefail
+${functions}
+require_ci_image() { :; }
+require_scenario_home() { :; }
+fail() { printf 'FAIL: %s\\n' "$*" >&2; exit 1; }
+real_prepare() { :; }
+custody_disable_auto_background() { :; }
+real_persona() { jq --arg delivery "$4" '.personas[0].agent_delivery=$delivery | .personas[0]' "$HOME/base.json" > "$REAL_PERSONAS"; }
+real_write_config() { jq --argjson extra "$1" --slurpfile persona "$REAL_PERSONAS" '. + $extra | .personas=$persona' "$HOME/base.json" > "$SLACK_STATE_DIR/config.json"; }
+burst_ctl() { :; }
+real_start_stub() { :; }
+start_server() { SERVER_PID=123; }
+real_wait_launch() { :; }
+write_config() { cat > "$HOME/candidate.json"; cp "$HOME/preview-$(jq -r '.personas[0].agent_delivery' "$HOME/candidate.json")" "$SLACK_STATE_DIR/config.json.pending"; }
+wait_until() {
+  if [[ "$2" == 'switch confirmation did not apply' ]]; then mv "$HOME/candidate.json" "$SLACK_STATE_DIR/config.json"; rm "$SLACK_STATE_DIR/config.json.apply"; fi
+  shift 2; "$@"
+}
+configuration_record_matches() { :; }
+burst_prepare ${mode} ${timing}
+cp "$SLACK_STATE_DIR/config.json" "$HOME/prepared.json"
+if [[ '${mode}' != legacy ]]; then burst_confirm typed; cp "$SLACK_STATE_DIR/config.json" "$HOME/typed.json"; fi
+burst_confirm busy_send
+cp "$SLACK_STATE_DIR/config.json" "$HOME/covered.json"
+`
+      const result = spawnSync('/bin/bash', ['-c', program], { encoding: 'utf8', timeout: 5000,
+        env: hostSafeChildEnv(home, { tools: ['jq', 'mv', 'cp', 'cat', 'grep', 'rm'], extras: { SCENARIO_ROOT: home,
+          SLACK_STATE_DIR: home, SCENARIO_AD_SHIM_LOG: join(home, 'shim.log'), REAL_PERSONAS: join(home, 'persona.json'), REAL_KEY: 'burst' } }) })
+      expect(result.error).toBeUndefined(); expect(result.status).toBe(0); expect(result.stderr).toBe('')
+      for (const name of mode === 'legacy' ? ['prepared', 'covered'] : ['prepared', 'typed', 'covered']) {
+        const config = JSON.parse(readFileSync(join(home, name + '.json'), 'utf8'))
+        const expected = name === 'covered' ? covered : name === 'typed' ? typed : prepared
+        expect(config.personas).toEqual(expected.personas)
+        expect(() => parse(config)).not.toThrow()
+        assertNoLeak(config)
+      }
+      assertNoLeak({ out: result.stdout, err: result.stderr })
+    } finally { rmSync(home, { recursive: true, force: true }) }
+  })
 test('burst diagnostic step assignments are fixed literals', () => {
   const file = ts.createSourceFile('burst-driver.ts', driverSource, ts.ScriptTarget.Latest, true)
   const labels: string[] = []
