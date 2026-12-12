@@ -8,11 +8,85 @@ import ts from 'typescript'
 import { errGeneric, errSubmissionUnconfirmed } from './test-helpers/agent-director-stub.ts'
 import { submissionUnconfirmedFactsOf } from '../src/ad-error-class.ts'
 import { assertNoLeak } from './test-helpers/credentials.ts'
+import { createFakeClock } from './test-helpers/fake-clock.ts'
+import * as lifecycle from './integration/fixtures/shared-stub-lifecycle.ts'
 
 const source = readFileSync(join(import.meta.dir, 'integration/fixtures/shared-stub-permission.ts'), 'utf8')
 const ast = ts.createSourceFile('permission.ts', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
 const canary = 'PRIVATE_CANARY_MESSAGE_DESCRIPTION_REASON'
 const notStarted = { outcome: 'not_started', keys_sent: false, submission_confirmed: false, enter_may_have_been_sent: false }
+
+// Run the actual reconnect adapter with inert file/process/client boundaries.
+// Registration and its legal submission land immediately after the first
+// server.log snapshot is collected, before any subsequent boundary read.
+async function reconnectFiles(shape: 'interleaved-connect' | 'no-connect' | 'later-connect') {
+  const session = '00000000-0000-4000-8000-000000000000'
+  const row = { instance_id: 'cscb_p', session_id: session, state: 'working', cwd: '/scratch/work',
+    labels: { persona: 'p', service: 'cscb' }, agent: 'claude', busy_send: 'covered' }
+  const before = { row, life: { pid: 10, launch: 'old' }, connections: [], controls: 0, cursor: 0, observedAt: 1000 }
+  const receipt = { ...row, pid: 10, text_hash: 'a'.repeat(64), at: '2.1', covered: true, wake_ended: true, restart_at: 2000 }
+  const connection = '[1970-01-01T00:00:02.900Z] [slack] Session connected: persona "P" (key=p) cwd="/scratch/work"\n'
+  const lines = (records: object[]) => records.map(r => JSON.stringify(r) + '\n').join('')
+  const logs: string[] = [], reads: string[] = []
+  const clock = createFakeClock({ start: 4000 })
+  let connected = shape === 'later-connect', sleeps = 0
+  const context = {
+    ...lifecycle, join, constants: { O_WRONLY: 0, O_CREAT: 0, O_TRUNC: 0, O_NONBLOCK: 0, O_NOFOLLOW: 0 },
+    scratchPath: (_root: string, name: string) => name, textHash: () => 'hash', appendControl() {},
+    realpathSync: (name: string) => name, captureLiveLife: () => ({ pid: connected ? 20 : 10, tmux_session_id: 'launch' }),
+    pidAlive: () => true, readFileSync: () => '123 (inert) S 20',
+    requireFact(value: unknown, check: string) { if (!value) throw Error(check) },
+    process: { env: { SLACK_STATE_DIR: '/scratch/state' } },
+    Date: { now: clock.now, parse: Date.parse }, Bun: { async sleep(ms: number) { sleeps++; await clock.advance(ms) } },
+    console: { error: (line: string) => logs.push(line), log: (line: string) => logs.push(line) },
+    openSync: () => 1, fstatSync: () => ({ isFile: () => true }),
+    writeSync: (_fd: number, text: string) => Buffer.byteLength(text), closeSync() {}, renameSync() {},
+    lifecycle,
+    boundedText(name: string) {
+      if (name === '/scratch/mark') return lines([before])
+      if (name.includes('stub-mcp-sessions.')) return connected ? lines([{ event: 'connected', session_id: session, pid: 123 }]) : ''
+      if (name.includes('stub-claude-hooks.') && name.endsWith('.jsonl')) return lines([{ ...receipt, command: 'receipt', event: 'Stop' }])
+      if (name.endsWith('/server.log')) {
+        reads.push('log')
+        const snapshot = connected ? connection : ''
+        if (shape === 'interleaved-connect') connected = true
+        return snapshot
+      }
+      if (name.includes('/queue/')) {
+        reads.push('queue')
+        return lines([{ kind: 'submitted', at: 1000 }, ...(connected || shape === 'no-connect'
+          ? [{ kind: 'submitted', at: shape === 'interleaved-connect' ? 3000 : 2200 }] : [])])
+      }
+      return ''
+    },
+  }
+  const declaration = ast.statements.find((n): n is ts.FunctionDeclaration =>
+    ts.isFunctionDeclaration(n) && n.name?.text === 'reconnectControl')!.getText(ast)
+    .replace("await import('./shared-stub-lifecycle.ts')", 'context.lifecycle')
+  const code = `const { ${Object.keys(context).filter(k => k !== 'lifecycle').join(', ')} } = context;
+    let failureState; ${declaration}; return reconnectControl;`
+  const run = new Function('context', new Bun.Transpiler({ loader: 'ts' }).transformSync(code))(context)
+  let error: unknown
+  try { await run({ get: async () => row }, 'reconnect-tail', row, '/scratch', '/scratch/bin', '/scratch/work', 'p', '/scratch/mark', JSON.stringify(receipt)) }
+  catch (caught) { error = caught }
+  assertNoLeak(logs)
+  return { error, logs, reads, sleeps }
+}
+
+test('CR1: registration and a legal submission between file reads never produce a false pre-connect refusal', async () => {
+  const result = await reconnectFiles('interleaved-connect')
+  expect(result.error).toBeUndefined()
+  expect(result.logs).toContain('reconnected')
+  expect(result.sleeps).toBe(1)
+})
+
+test.each(['no-connect', 'later-connect'] as const)('CR1: a real pre-connect submission fails on its first file observation (%s)', async shape => {
+  const result = await reconnectFiles(shape)
+  expect((result.error as Error).message).toBe('submission-before-mcp-reconnect')
+  expect(result.sleeps).toBe(0)
+  expect(result.logs).not.toContain('old-wake')
+  expect(result.logs).not.toContain('reconnected')
+})
 
 // Run the fixture's actual control, metadata validator and outer catch in an
 // isolated lexical context. No image entry point, client, process probe or file
@@ -48,7 +122,7 @@ function fixture(options: { errors?: unknown[]; reread?: Record<string, unknown>
     log: (...args: unknown[]) => logs.push(args),
     captures: () => captures,
   }
-  const names = ['requireFact', 'noticeFact', 'failureMetadata', 'adFailureFacts', 'noticeControl']
+  const names = ['requireFact', 'noticeFact', 'failureMetadata', 'adFailureFacts', 'reconnectFailureFacts', 'noticeControl']
   const declarations = ast.statements.filter((n): n is ts.FunctionDeclaration => ts.isFunctionDeclaration(n))
     .filter(n => names.includes(n.name!.text)).map(n => n.getText(ast)).join('\n')
   const outer = ast.statements.find((n): n is ts.TryStatement => ts.isTryStatement(n))!
@@ -61,7 +135,7 @@ function fixture(options: { errors?: unknown[]; reread?: Record<string, unknown>
       end: () => noticeControl(context.client, 'notice-end', 'cscb_p', 'p', '/scratch/work',
         '/scratch/evidence', '/scratch/modes', 'SENTINEL="same sentinel"', row => {
           failureState = row.state;
-          requireFact(row.session_id === 'same-session');
+          requireFact(row.session_id === 'same-session', 'session-binding');
         }) };`
     .replaceAll('console.error', 'context.log').replaceAll('console.log', 'context.log')
     .replaceAll('process.exitCode', 'context.exitCode')
@@ -89,6 +163,21 @@ test.each(['get', 'send-keys', 'resume', 'get-permission'])('outer catch records
   const f = fixture()
   await f.caught(Object.assign(errGeneric(verb, 'ErrStoreBusy', canary), { reason: canary }))
   expect(f.metadata()).toContain('err_name=ErrStoreBusy')
+  expect(JSON.stringify(f.logs)).not.toContain(canary)
+  assertNoLeak(f.logs)
+})
+
+test('requireFact names the failed binding in the outer failure metadata', async () => {
+  const f = fixture({ errors: [errSubmissionUnconfirmed(notStarted)], reread: { session_id: 'foreign' } })
+  const result = await failure(f)
+  expect(result.metadata).toContain('check=session-binding')
+})
+
+test('reconnect timeout cause survives the outer catch without arbitrary error facts', async () => {
+  const f = fixture()
+  await f.caught(Object.assign(Error('reconnect-timeout'), { facts: { cause: 'deferred-by-old-worker-wake',
+    pid: 123, connections: 1, private: canary } }))
+  expect(f.metadata()).toContain('check=reconnect-timeout cause=deferred-by-old-worker-wake pid=123 connections=1')
   expect(JSON.stringify(f.logs)).not.toContain(canary)
   assertNoLeak(f.logs)
 })
@@ -287,7 +376,7 @@ test.each([
   expect(result.status).toBe(1)
   expect(result.logs).toEqual([
     `FAIL: shared-stub-permission: prerequisites, session binding or registered hook evidence failed (step=${step} state=unknown)`,
-    'shared-stub-permission: failure metadata err_name=none ad_state=unknown',
+    `shared-stub-permission: failure metadata err_name=none check=${step.replace(/[^a-z0-9]+/g, '-')} ad_state=unknown`,
   ])
   expect(JSON.stringify(result.logs)).not.toContain(canary)
   assertNoLeak(result.logs)

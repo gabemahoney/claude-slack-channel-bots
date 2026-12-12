@@ -265,6 +265,7 @@ test('review CR1 test-46 defers reconnect until both batch releases are observed
     const actual = start >= 0 ? text.slice(start, end) : text.slice(text.indexOf('shared_stub_permission receipt', text.indexOf("head_only || fail")), text.indexOf('\ndrain p', text.indexOf("head_only || fail")))
     const result = await f.compose(`${declaration(source('lib/shared-channel-recovery.sh'), 'reconnect_after_receipt')}
 declare -A WORK=([p]="$ROOT/work") KEY=([p]=alpha) MANUAL=([p]=true) RECONNECT_MARK=([p]=mark)
+restart_at=2000
 ${actual}`)
     expect(result.stderr).toBe(''); expect(result.status).toBe(0)
     expect(f.receipts()).toEqual(['first', 'second'])
