@@ -22,30 +22,31 @@ import { unresolvedInputBlocks } from '../src/ad-input-custody.ts'
  * in the retrying modes. Measured cost: 2.1–3.9 s per case in the job
  * scheduler's 4-CPU containers, 2.2–2.4 s on an idle dev box (b.c22), which
  * leaves too little headroom under Bun's 5 s default. 20 s is about 5× the worst
- * tail. No case can hang: every advance and `until` has a finite virtual bound,
- * and the only real waits are the queue's own fsync/rename. */
+ * tail. No case's own work can hang: every advance and `until` has a finite
+ * virtual bound, and the only real waits are the queue's own fsync/rename, so
+ * only a stuck host filesystem could stall one, which this timeout then fails. */
 const STALL_ORACLE_CASE_TIMEOUT_MS = 20_000
 
 const runs: StallOracleHarness[] = []
 /** Harnesses whose case has ended. Bun doesn't cancel a timed-out body, so
- * advance() stops a body whose harness afterEach already cleaned up, instead of
- * letting it keep firing timers into the next case. */
+ * advance() parks a body whose harness afterEach already cleaned up, instead of
+ * letting it keep firing timers into the next case. Parking on a promise that
+ * never settles (and holds no timer) stops the body without the unhandled error
+ * a throw would raise between tests; Bun has already failed the timed-out case.
+ * A live case never reaches it: harnesses end only in afterEach. */
 const ended = new WeakSet<StallOracleHarness>()
 afterEach(async () => {
   for (const r of runs.splice(0).reverse()) { ended.add(r); await r.cleanup() }
 })
-
-function stopIfEnded(r: StallOracleHarness) {
-  if (ended.has(r)) throw new Error('stall-oracle: this case already ended (timed out); stopping its body')
-}
+const parked = () => new Promise<never>(() => {})
 
 /** Fire every production timer on the shared clock, without adding the engine
  * harness's manual half-poll ticks. The 30-minute horizons retain every actual
  * engine poll, backoff and reporting deadline at their production cadence. */
 async function advance(r: StallOracleHarness, ms: number) {
-  stopIfEnded(r)
+  if (ended.has(r)) return parked()
   await r.clock.advance(ms)
-  stopIfEnded(r)
+  if (ended.has(r)) return parked()
   await r.n.flush()
 }
 
