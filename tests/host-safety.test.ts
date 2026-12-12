@@ -5483,7 +5483,7 @@ function sharedShellControl(names: string[], body: string, options: {
     options.setup?.(root)
     const result = spawnSync('/bin/bash', ['--noprofile', '--norc', '-euc', 'source "$SCRIPT"', 'audit', ...(options.args ?? [])], {
       encoding: 'utf8', timeout: 4000,
-      env: hostSafeChildEnv(join(root, 'home'), { tools: ['realpath', 'jq', 'cat', 'mv', 'cp', 'mkdir', 'sha256sum', 'tr', 'python3'], extras: {
+      env: hostSafeChildEnv(join(root, 'home'), { tools: ['realpath', 'jq', 'cat', 'mv', 'cp', 'mkdir', 'sha256sum', 'tr', 'python3', 'mktemp'], extras: {
         SCRIPT: script, SCENARIO_ROOT: root, SLACK_STATE_DIR: join(root, 'state'), SCENARIO_FIXTURES: join(root, 'fixtures'),
         SCENARIO_SLACK_PUSH_S: '5', RECORD_WAIT_S: '10', SCENARIO_POLL_S: '0', TEST_NAME: 'audit', SCENARIO_TAG: 'audit',
         TRACE: join(root, 'trace'), CLOCK: join(root, 'clock'), COUNTER: join(root, 'counter'), TIMEOUTS: join(root, 'timeouts'),
@@ -5584,7 +5584,7 @@ shared_queue_receipts() {
 DELIVERY_IDLE_WAIT_S=3; DELIVERY_MAX_WAIT_S=7
 shared_wait_queue_drained alpha original archive
 `
-    const r = sharedShellControl(['_scenario_check_timeout', 'shared_wait_queue_drained'], body, { env: { PROBE_CASE: mode } })
+    const r = sharedShellControl(['_scenario_check_timeout', '_scenario_queue_receipt_stderr_file', 'shared_wait_queue_drained'], body, { env: { PROBE_CASE: mode } })
     expect(r.status === 0).toBe(mode === 'progressing')
     const reads: Record<string, number> = { progressing: 3, repeated: 4, regressed: 4, overall: 7, unreadable: 3 }
     expect(r.trace).toBe('read\n'.repeat(reads[mode]!))

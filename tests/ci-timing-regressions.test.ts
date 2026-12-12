@@ -103,7 +103,7 @@ function shell(program: string, files: Record<string, string> = {}, inspect?: (r
       'set -euo pipefail', 'SCENARIO_ROOT="$HOME"', 'SCENARIO_AD_ROOT="$HOME"', 'SLACK_STATE_DIR="$HOME"',
       'fail() { printf "%s\\n" "$*" >&2; exit 1; }', program,
     ].join('\n')], {
-      env: hostSafeChildEnv(root, { tools: ['bash', 'jq', 'tail', 'grep', 'cat', 'wc', 'python3', 'bun', 'realpath', 'mv', 'mkdir', 'cp', 'basename'] }),
+      env: hostSafeChildEnv(root, { tools: ['bash', 'jq', 'tail', 'grep', 'cat', 'wc', 'python3', 'bun', 'realpath', 'mv', 'mkdir', 'cp', 'basename', 'mktemp'] }),
       encoding: 'utf8', timeout: 10000,
     })
     expect(result.error).toBeUndefined(); expect(result.signal).toBeNull()
@@ -370,7 +370,7 @@ const receiptPrinter = test29EvidencePrinter()
 const queueControls = [
   'export SCENARIO_ROOT SLACK_STATE_DIR="$HOME/state"', 'SCENARIO_FIXTURES="$HOME"',
   'mkdir -p "$SLACK_STATE_DIR/queue"', 'require_ci_image() { :; }',
-  ...['_scenario_scratch_file', 'shared_queue_snapshot', 'shared_queue_receipts', 'shared_wait_queue_drained'].map(name => declaration(scenario, name)),
+  ...['_scenario_scratch_file', 'shared_queue_snapshot', 'shared_queue_receipts', '_scenario_queue_receipt_stderr_file', 'shared_wait_queue_drained'].map(name => declaration(scenario, name)),
   'audit_submissions() { :; }',
   ...['snapshot_queue', 'wait_queue_drained', 'queue_drain_snapshot'].map(name => declaration(test29, name)),
 ].join('\n')
@@ -381,7 +381,7 @@ const restartAssertion = block(test29, 'bun "${SCENARIO_FIXTURES}/fmk-texts.ts" 
 describe('retained timing regressions', () => {
   test.each([true, false])('shared queue drain emits evidence only on failure (complete=%s)', complete => {
     const result = shell([
-      polling, declaration(scenario, 'shared_wait_queue_drained'),
+      polling, declaration(scenario, '_scenario_queue_receipt_stderr_file'), declaration(scenario, 'shared_wait_queue_drained'),
       'require_ci_image() { :; }', 'DELIVERY_IDLE_WAIT_S=2', 'DELIVERY_MAX_WAIT_S=8',
       `shared_queue_receipts() { printf '%s\\n' '${JSON.stringify({ complete, progress: 1 })}'; }`,
       'shared_wait_queue_drained alpha original archive',
@@ -394,7 +394,7 @@ describe('retained timing regressions', () => {
   test.each(['fails', 'long', 'recovers', 'redirected'])('shared queue drain retains bounded printer failure only on timeout (%s)', mode => {
     const recovers = mode === 'recovers'
     const result = shell([
-      polling, declaration(scenario, 'shared_wait_queue_drained'),
+      polling, declaration(scenario, '_scenario_queue_receipt_stderr_file'), declaration(scenario, 'shared_wait_queue_drained'),
       'require_ci_image() { :; }', 'DELIVERY_IDLE_WAIT_S=2', 'DELIVERY_MAX_WAIT_S=8',
       // Substitutions run in a subshell: a file retains the first-call marker.
       `shared_queue_receipts() { if [[ ! -f "$HOME/failed" || "${mode}" == long ]]; then touch "$HOME/failed"; printf 'earlier stderr\\n%s\\n' "$(printf '%1100s' x)" >&2; return 1; fi; ${recovers ? "printf '%s\\n' '{\"complete\":true,\"progress\":2}'" : "printf 'last printer failure\\n' >&2; return 1"}; }`,
@@ -409,7 +409,7 @@ describe('retained timing regressions', () => {
 
   test('shared queue drain drops a printer failure once a later poll succeeds incomplete', () => {
     const result = shell([
-      polling, declaration(scenario, 'shared_wait_queue_drained'),
+      polling, declaration(scenario, '_scenario_queue_receipt_stderr_file'), declaration(scenario, 'shared_wait_queue_drained'),
       'require_ci_image() { :; }', 'DELIVERY_IDLE_WAIT_S=2', 'DELIVERY_MAX_WAIT_S=8',
       `shared_queue_receipts() { if [[ ! -f "$HOME/failed" ]]; then touch "$HOME/failed"; printf 'transient printer failure\\n' >&2; return 1; fi; printf '%s\\n' '{"complete":false,"progress":1}'; }`,
       'shared_wait_queue_drained alpha original archive',
