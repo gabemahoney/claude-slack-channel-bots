@@ -45,9 +45,10 @@ wait_until 30 'head not in flight or tail overtook it' head_only
 crash
 start
 head_only || fail 'restart let tail overtake unreceipted head'
-shared_stub_permission receipt "${WORK[p]}" "${KEY[p]}" > /dev/null
-reconnect_after_receipt p
-shared_stub_permission receipt "${WORK[p]}" "${KEY[p]}" > /dev/null
+head_release="$(shared_stub_permission receipt "${WORK[p]}" "${KEY[p]}")"
+reconnect_after_receipt p "${head_release}"
+tail_release="$(shared_stub_permission receipt "${WORK[p]}" "${KEY[p]}")"
+if jq -e '.wake_ended == false' <<< "${head_release}" > /dev/null; then reconnect_after_receipt p "${tail_release}"; fi
 drain p
 
 # Phase 2: independent authenticated P/Q envelope failure/replay. Each row

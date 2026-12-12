@@ -7395,6 +7395,20 @@ shared_stub_permission() {
     stub="$(_scenario_stub_dir shared_stub_permission)" || exit 1
     bun "${SCENARIO_FIXTURES}/shared-stub-permission.ts" "${stub}" "$@"
 }
+# Release a whole current wake, observing each exact Message before the next
+# append. receipt itself stays one Message per call for identity-bound users.
+shared_stub_receipt_wake() {
+    require_ci_image shared_stub_receipt_wake
+    # Shared-mode callers retain the container HOME/store. The receipt
+    # observer validates its scenario scratch paths on every release.
+    local result
+    while :; do
+        result="$(shared_stub_permission receipt "$@")" || return 1
+        if jq -e '.wake_ended == true' <<< "${result}" > /dev/null; then printf '%s\n' "${result}"; return 0; fi
+        jq -e '.covered == true and .wake_ended == false' <<< "${result}" > /dev/null \
+            || fail 'unobserved manual wake release'
+    done
+}
 shared_stub_permission_setup() {
     require_ci_image shared_stub_permission_setup
     _scenario_scratch_file "${SCENARIO_ROOT}/stub-hooks-tmp-probe"

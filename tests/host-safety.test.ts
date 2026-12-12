@@ -5021,7 +5021,7 @@ test('shared registered-hook controls bind the actual row and fail closed withou
       expect(clock.now() - r.started).toBe(20000)
       expect(readFileSync(r.control, 'utf8')).toBe(`receipt:${receiptHash}\n`)
       expect(captured.slice(logged).map(args => JSON.parse(String(args[0])))).toEqual([{
-        instance_id: id, session_id: session, command: 'receipt', state: 'waiting' }])
+        instance_id: id, session_id: session, command: 'receipt', state: 'waiting', wake_ended: true, covered: false }])
       r.done()
     })
     await check('a late submission leaves the receipt observation its own unchanged bound, with one release', async () => {
@@ -5049,7 +5049,7 @@ test('shared registered-hook controls bind the actual row and fail closed withou
       expect(readFileSync(r.control, 'utf8')).toBe(`receipt:${receiptHash}\n`)
       expect(auditFailure()).toEqual({ step: 'registered hook evidence', state: 'waiting' })
       expect(auditMetadata()).toBe('shared-stub-permission: failure metadata command=receipt prior=0 bound=observation ' +
-        `deadline_ms=20000 held_read=pair read_instability=0 submitted=1 receipt=0 records_read_at=${end} last_record_at=1794059070.251198 ` +
+        `deadline_ms=20000 held_read=pair read_instability=0 submitted=1 receipt=0 wake_stops=0 records_read_at=${end} last_record_at=1794059070.251198 ` +
         `elapsed_ms=20000 ad_read_at=${end} ad_state=waiting`)
       r.done()
       const late = receiptFixture()

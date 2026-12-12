@@ -655,8 +655,8 @@ tests/
                                    # before it reports in (see Stub worker modes); in `startup-trust`, an optional per-directory delay before the dialog
                                    # (`stub_dialog_delay`); in `linger-on-exit`, SessionEnd on the `/exit` line `pause` types, then a linger until `stub_release`;
                                    # in `exit-on-pause`, SessionEnd on that line, then its MCP session closed and exit 0; in `displayed-states`, each typed
-                                   # line held until its per-session control file's `receipt` (the transcript record, then Stop), or `receipt-only` (the
-                                   # record, the turn left open) and a later `stop` (Stop); records every launch's arguments beside itself, shell-quoted and
+                                   # Message held until its per-session control file's `receipt` (that transcript record, and Stop only for the final covered
+                                   # batch member), or `receipt-only` (record, turn left open) and later `stop` after all members are released; records every launch's arguments beside itself, shell-quoted and
                                    # as JSON elements (see The stub worker)
       stub-mcp-session.ts          # the stub's MCP session client, copied beside the stub in every fmk script and Tests 29 and 50: connects to the bot server named by the stub's
                                    # `--mcp-config` with the package's own MCP SDK and holds the session until the stub ends; records every channel notification
@@ -1090,12 +1090,16 @@ keys or allocation records authorize it. A current full/open item wins over
 archived completion. Removed injected items need both observed durable
 completion and current allocation evidence. The helper never writes the
 product queue or invents a receipt; restored evidence still passes the exact
-own-session/path, FIFO, predecessor-delivered, single-flight and no-open-work
-checks. This history is not a new assertion source or a retained result artifact.
+own-session/path and no-open-work checks. Typed retains predecessor-delivered
+and single-flight ordering; covered parts follow successful submitted Pair
+order and each part's own receipt. This history is not a new assertion source
+or a retained result artifact.
 
-A pass requires every accepted part to appear at least once, first
-appearances in accept order, no successor send before the prior delivery
-line, and no open item at the end. At-least-once delivery can produce full
+A pass requires every accepted part to appear at least once and no open item
+at the end. Typed first appearances follow acceptance order, with no successor
+send before the prior delivery line; covered first appearances follow successful
+submitted Pair order, including B,C,A after releasing Memory Hold A.
+At-least-once delivery can produce full
 text duplicates; count and report them without failing solely for duplicates.
 The first-launch check reads the persona's `agent_delivery` from `config.json`.
 For `busy_send`, it requires a `steer_turn` send by default matching the first item's durable
@@ -2887,7 +2891,8 @@ Test 74 proves real AD plus registered-hook fixture-worker transport and
 queue custody, not native Claude/model acceptance. Its checks retain the
 same conversation, both actual named-Bot restarts, old coverage until Launch,
 exact receipts and FIFO, safe Held retirement, and no replay of delivered
-items. Launch checks pair the bounded collision/get/resume sequence with
+items. The covered return leg releases both Messages before requiring their
+shared Stop; Typed keeps predecessor-Stop gating. Launch checks pair the bounded collision/get/resume sequence with
 post-return server outcomes, AD launch trail and a new worker process;
 settled `get` rows need no pending-only timestamp. The history audit accounts
 for every text and raw key, preserving invocation-bound outcomes and any
@@ -3307,7 +3312,8 @@ tracks live clear subscriptions.
 | `scenario_attachment name`, `scenario_stub_name user\|channel id` | Fake attachment metadata/expected attributes, or deterministic resolved name. |
 | `slack_attachment_event kind channel root text ts user fixture-json`, `slack_push_attachment label kind channel root text ts user fixture-json` | Add the fixture’s Slack file metadata to a message/mention/reply, then optionally push. |
 | `slack_recorded_button label channel message-ts action`, `slack_push_button label channel message-ts action user` | Read and click an observed permission button through the stub. |
-| `shared_stub_permission action [arguments…]`, `shared_stub_permission_setup workdir`, `shared_stub_notice_setup workdir` | Install/control the fixture’s real permission/notice path; arguments follow shared-stub-permission.ts. Covered MANUAL receipt submission retries only `readStubHooks` read-instability on the next 100 ms poll within the same 20-second bound; all other errors still fail. Masked failure metadata adds `held_read` (`hooks`, `queue`, `audit`, `pair`) and a cumulative `read_instability` count, without raw contents/paths/hashes; see [Manual stub receipts](../docs/testing-guide.md#manual-stub-receipts-and-test-29-evidence). |
+| `shared_stub_permission action [arguments…]`, `shared_stub_permission_setup workdir`, `shared_stub_notice_setup workdir` | Install/control the fixture’s real permission/notice path; arguments follow shared-stub-permission.ts. `receipt` observes one exact Message before returning `covered`/`wake_ended` JSON, counting covered partial receipts separately from wake Stops. Covered MANUAL receipt submission retries only `readStubHooks` read-instability on the next 100 ms poll within the same 20-second bound; all other errors still fail. Masked failure metadata adds `held_read` (`hooks`, `queue`, `audit`, `pair`) and a cumulative `read_instability` count, without raw contents/paths/hashes; see [Manual stub receipts](../docs/testing-guide.md#manual-stub-receipts-and-test-29-evidence). |
+| `shared_stub_receipt_wake workdir key` | Sequentially observe each Message release before appending the next control; continue only for covered partial receipts, return on `wake_ended:true` and reject invalid completion output. The image guard and receipt observer's per-release scratch-path validation apply, retaining the shared/container HOME and AD store. Recovery and Test 47 receipt wrappers use this before reconnect/drain; use an individual `receipt` call for one bound Message. |
 | `shared_stub_notice end\|ended\|resume [arguments…]` | Drive a notice lifecycle through the fixture, under scratch state. |
 | `slack_post_mark`, `slack_successful_post label channel after-seq text…` | Last complete record sequence, or the observed successful post. |
 | `slack_wait_successful_post label channel after-seq text…`, `slack_wait_messages_waiting label channel after-seq name key count` | Await successful post evidence; never infer posting from an attempted call. |
@@ -5500,8 +5506,12 @@ budgets and container cleanup bound the remaining work and scratch files.
 The shared take-in writes each hash/receipt once; UserPromptSubmit
 sees AD 4f2b16da's escaped wrapper and Stop ends an ordinary turn. Covered
 ordinary workers record `ordinary-receipt` after a successful transcript write
-and `ordinary-stop` after Stop; neither is an input control. Displayed
-states retain their explicit receipt/Stop controls. Missing UPS/Stop fails
+and `ordinary-stop` after Stop; neither is an input control. When FIFO completion
+requires Stop, it binds that Stop to the same wake ID; ID-less ordinary evidence uses physical callback boundaries
+when uniquely known, otherwise only an own-hash Stop counts, and ID-less evidence
+cannot borrow an ID-bearing Stop. Displayed states retain per-Message receipt
+controls and a shared final Stop; explicit `stop` fails closed while a covered
+batch member remains held. Missing UPS/Stop fails
 closed. Without FileChanged the legacy typed-input path and hook I/O remain.
 PostToolBatch steer and the real Claude composer are outside this fixture.
 
@@ -5517,8 +5527,10 @@ all custody, launch identity, receipt, observation and diagnostic-force checks.
 The route-aware observers read `busy_send` from the actual AD row. Covered
 completion needs a prior submitted request matching the delivered UUID and
 part, plus the stub's same-session take-in hash; a delivered fact alone never
-proves worker receipt. Test 50 also verifies the exact transcript content after
-its receipt control. Test 29's drain uses the same shared receipt view as
+proves worker receipt. The fixture CLI `stub-submission-audit.ts worker-route key`
+prints `covered` or `legacy` from that actual row. Test 50 verifies each exact
+transcript receipt and tracks Message receipts separately from wake Stops,
+retaining Typed's submitted-count/one-in-flight checks. Test 29's drain uses the same shared receipt view as
 Tests 46/47/65/66/67. No scenario pins its launch to the legacy route.
 
 Covered control history and its consumed cursor belong to the conversation
@@ -5528,9 +5540,11 @@ valid cursor bounded by the newline-complete consumed prefix. `fmk-source-audit.
 resume modes, 1/94 consumed receipt commands and one subsequent control consumed
 once; invalid/missing/incomplete history is refused without altering its bytes.
 
-Covered Held custody is legal before the predecessor finishes only with the exact pair's affirmative durable AD Result (`get-delivery`); unknown/missing Results and pairs reused across queue items/parts fail. Successor hand-over/take-in must follow predecessor receipt and Stop.
+Covered `fifo` and `held` check take-in, worker submission, receipt, durable delivery and completion in submitted Pair order, allowing a multi-Message wake's shared Stop. In `held`, an exact pair's affirmative durable AD Held Result (`get-delivery`) or same-session worker take-in/submission proves its acceptance; successors cannot complete before the head. Unknown/missing Results without worker proof, foreign or reused pairs, duplicates and unexpected refused/sent/submission-blocked records fail. Snapshot evidence retains physical record order across compaction. Each manual Message needs its own receipt control; the final control may supply the shared Stop. Historical Proven/Uncertain barriers belong to the [engine suites](../docs/testing-guide.md#delivery-engine-and-model-fixtures); Typed/legacy one-in-flight checks remain.
 
-Test 46 and the shared recovery helper mark manual workers before crash, then observe the reconnect after the head release before another strict receipt. `shared-stub-lifecycle.ts` requires a replacement live worker and a new own MCP connection with unchanged identity/cwd; it never sends controls or resumes.
+Test 50's `held-items <holder-seq> <target-seq>...` assertion permits covered intents while the manual holder's turn stays open, but rejects target worker input, receipts, delivery, refusal or blocking. `undispatched` and `pending` still reject any submitted intent, worker input or delivery.
+
+Test 46 and the shared recovery helper mark manual workers before crash, then observe reconnect after the held wake's final Stop. The shared receipt wrapper completes the wake sequentially before reconnect/drain; Test 46 defers its head-to-tail reconnect barrier only for a covered partial release. `shared-stub-lifecycle.ts` requires a replacement live worker and a new own MCP connection with unchanged identity/cwd; it never sends controls or resumes.
 
 The helper instruments only its own AD client by import and retains whitelisted lifecycle JSONL beside the mark and in the script log, which collectors keep in test-results. The server receives no test injection.
 
@@ -5552,9 +5566,11 @@ Test 29 arms the same pre-cleanup collector only during `permission_phase`, incl
 
 | Regression | Coverage |
 |---|---|
-| `fmk-source-audit.test.ts` | Fake-hook covered loop with ordered ordinary Message hashes and a sole-sentinel take-in record before UPS, no ordinary receipt/Stop for that sentinel, a direct-child stderr pipe (AD write deadlines), discarded stdout and exact hook exit status, exact wrapper/escapes, batch boundaries/trailing LF, repeated wake, Stop, sentinel, missing hooks, foreign path, displayed hold/release, same-conversation covered reconnect across manual and ordinary (`at-once`) resumes without consumed-control replay, conversation-owned history/cursor restoration, 1/94-consumed-command initialization/dispatch controls and invalid/missing/truncated control-history refusal and legacy typed input; covered-only unattributed exit records for TERM/INT/HUP (original signal status), single-PID SIGTERM within one second in covered and legacy read-loop/foreground-hook states with no spawn timeout, plus pty TERM/HUP controls holding the journal lock past the read alarm (survivor State/SigBlk on failure), uncaught failure and SIGKILL no-record controls, hook settings, cursor/control refusal, receipt mismatch, duplicate held input, fixture I/O, malformed wake, nonzero hook, closed stdin, sentinel, pause, linger and explicitly assigned normal exit; no legacy exit records; actual covered/legacy held-head, FIFO, negative-custody, completion and pending predicates across Tests 46/47/50/65/66/67, including overtaking and missing receipt/Stop negatives. Refiring is inert in host controls; no AD, tmux or MCP runs. |
+| `fmk-source-audit.test.ts` | Fake-hook covered loop with ordered ordinary Message hashes and a sole-sentinel take-in record before UPS, no ordinary receipt/Stop for that sentinel, a direct-child stderr pipe (AD write deadlines), discarded stdout and exact hook exit status, exact wrapper/escapes, batch boundaries/trailing LF, repeated wake, Stop, sentinel, missing hooks, foreign path, displayed hold/release, same-conversation covered reconnect across manual and ordinary (`at-once`) resumes without consumed-control replay, conversation-owned history/cursor restoration, 1/94-consumed-command initialization/dispatch controls and invalid/missing/truncated control-history refusal and legacy typed input; covered-only unattributed exit records for TERM/INT/HUP (original signal status), single-PID SIGTERM within one second in covered and legacy read-loop/foreground-hook states with no spawn timeout, plus pty TERM/HUP controls holding the journal lock past the read alarm (survivor State/SigBlk on failure), uncaught failure and SIGKILL no-record controls, hook settings, cursor/control refusal, receipt mismatch, duplicate held input, fixture I/O, malformed wake, nonzero hook, closed stdin, sentinel, pause, linger and explicitly assigned normal exit; no legacy exit records; actual covered/legacy held-head, FIFO, negative-custody, completion and pending predicates across Tests 46/47/50/65/66/67, including covered Pair-order positives before predecessor receipt/Stop, reversed Pair-order and missing receipt/Stop negatives, per-Message receipts/shared Stop and retained Typed predecessor-delivery gating. Refiring is inert in host controls; no AD, tmux or MCP runs. |
 | `host-safety.test.ts` | Notice end keeps legacy waiting-only transitions; covered working requires a fresh exact-sentinel record from the same session, instance and worker. Explicit covered resume requires fresh queued-work take-in from the new worker PID/session matched to a new AD request intent and exact fixed part, then actual waiting. Foreign/stale/missing/refused evidence, changed row/request facts and failure to reach the final state remain failures; legacy and server-start resume stay unchanged. Reconnect collection covers an unattributed predecessor exit plus replacement, self-exit without replacement, absent evidence, legacy no-collection, safe projection and timeout remaining a failure. |
-| `stub-submission-audit.test.ts`, `fmk-texts-entries.test.ts` | AD-selected route with matching request/part/session/hash/time, missing/foreign take-in refusal, covered FIFO release controls, proven ordinary-to-manual history, receipt/control timing, recovery history and unchanged legacy evidence. Direct-extraction stub audit controls exercise actual held/readers/metadata/submission-loop code with real hook-file growth then stable pairing, non-retry parse/size/other-site errors, fixed labels/count, legacy reader bypass and the unchanged 20-second/100-ms deadline. |
+| `stub-submission-audit.test.ts`, `fmk-texts-entries.test.ts` | AD-selected route with matching request/part/session/hash/time, missing/foreign take-in refusal, covered FIFO Pair order and per-Message receipt controls, ordinary-to-manual history, receipt/control timing, recovery history and unchanged legacy evidence. Direct-extraction stub audit controls exercise actual held/readers/metadata/submission-loop code with real hook-file growth then stable pairing, non-retry parse/size/other-site errors, fixed labels/count, legacy reader bypass and the unchanged 20-second/100-ms deadline. |
+| `covered-fixture-bursts.test.ts` | Recorded covered burst replay, `fifo`/`held` Pair order and exactly-once faults, shared Stop, early Held intents, Memory Hold release and physical snapshot order; `held-items` versus strict `undispatched`/`pending`, wake-bound ordinary Stop and conservative ID-less completion controls, specific/default predicate reasons versus generic evidence-read failures, distinct manual-wake receipts/duplicate refusal and unchanged Typed jq ordering. Synthetic evidence and inert extracts only. |
+| `manual-burst-consumers.test.ts` | Actual receipt observer, scratch-path checks and persisted inert manual-stub declarations compose with real scenario failure/image/HOME/stub-directory/receipt-transport declarations and a remapped image marker. Separate fake container HOME and scenario root, `runInFakeHome` observer launches with verified home/payload output, seven image/root/bin/work/TMPDIR/state/symlink-control refusal controls, and retained staged/early-Stop/duplicate/unobserved-control negatives. Per-Message `covered`/`wake_ended` results and separate receipt/Stop counts drive recovery/Test 46/47/50/74 callers; whole-wake drains finish before reconnect. No native AD, tmux, image entrypoint or lifecycle hooks run. |
 | `shared-stub-lifecycle.test.ts` | Covered reconnect through transient missing/ended/pending to a replacement worker and new MCP connection, same identity/cwd, bounded no-resume/dead-worker failures, invalid cursor, strict wrong-hash/duplicate receipt refusal, shared-clock deadline/timer checks, no runtime injection in shared-recovery scripts, per-client in-process tracing with no extra AD calls, server-log outcome projection, PID/session/time-bound exit summaries, absent-evidence wording without inferring an unattempted reconnect, leakage controls and covered-to-legacy trace disarming for both legacy row shapes. Synthetic evidence only. |
 | Test 0 `stub_covered_transport` | Complete worker and fake registered direct-child hooks in the image requiring a stderr pipe and ignoring stdout: ordered batch receipts, exact UPS wrapper, Stop and sentinel SessionEnd. |
 

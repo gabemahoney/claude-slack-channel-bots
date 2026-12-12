@@ -1,0 +1,527 @@
+{
+  "provenance": "Synthetic reconstruction of redacted j20261211235623-4f4faa/run.log:38 using b.vz1 artifacts/replay-fifo.ts bindings; exact seq/part/attempt/timestamps, synthetic identity and text only.",
+  "row": {
+    "busy_send": "covered",
+    "instance_id": "cscb_replay",
+    "session_id": "session-replay"
+  },
+  "queue": [
+    {
+      "kind": "accepted",
+      "seq": 2,
+      "ts": "2.001"
+    },
+    {
+      "kind": "fixed",
+      "seq": 2,
+      "parts": [
+        "item-2-part-1"
+      ]
+    },
+    {
+      "kind": "submitted",
+      "seq": 2,
+      "part": 1,
+      "attempt": 1,
+      "at": 1797036496434,
+      "instance_id": "cscb_replay",
+      "session_id": "session-replay",
+      "caller_uuid": "caller-replay",
+      "delivery_request_id": "req-2-1"
+    },
+    {
+      "kind": "delivered",
+      "seq": 2,
+      "part": 1,
+      "at": 1797036498278,
+      "receipt": {
+        "path": "agent-director:get-delivery",
+        "uuid": "req-2-1"
+      },
+      "ad": {
+        "session_id": "session-replay"
+      }
+    },
+    {
+      "kind": "accepted",
+      "seq": 3,
+      "ts": "3.001"
+    },
+    {
+      "kind": "fixed",
+      "seq": 3,
+      "parts": [
+        "item-3-part-1"
+      ]
+    },
+    {
+      "kind": "submitted",
+      "seq": 3,
+      "part": 1,
+      "attempt": 1,
+      "at": 1797036496460,
+      "instance_id": "cscb_replay",
+      "session_id": "session-replay",
+      "caller_uuid": "caller-replay",
+      "delivery_request_id": "req-3-1"
+    },
+    {
+      "kind": "delivered",
+      "seq": 3,
+      "part": 1,
+      "at": 1797036498284,
+      "receipt": {
+        "path": "agent-director:get-delivery",
+        "uuid": "req-3-1"
+      },
+      "ad": {
+        "session_id": "session-replay"
+      }
+    },
+    {
+      "kind": "accepted",
+      "seq": 4,
+      "ts": "4.001"
+    },
+    {
+      "kind": "accepted",
+      "seq": 4,
+      "ts": "4.001"
+    },
+    {
+      "kind": "fixed",
+      "seq": 4,
+      "parts": [
+        "item-4-part-1"
+      ]
+    },
+    {
+      "kind": "submitted",
+      "seq": 4,
+      "part": 1,
+      "attempt": 1,
+      "at": 1797036496490,
+      "instance_id": "cscb_replay",
+      "session_id": "session-replay",
+      "caller_uuid": "caller-replay",
+      "delivery_request_id": "req-4-1"
+    },
+    {
+      "kind": "delivered",
+      "seq": 4,
+      "part": 1,
+      "at": 1797036498291,
+      "receipt": {
+        "path": "agent-director:get-delivery",
+        "uuid": "req-4-1"
+      },
+      "ad": {
+        "session_id": "session-replay"
+      }
+    },
+    {
+      "kind": "accepted",
+      "seq": 5,
+      "ts": "5.001"
+    },
+    {
+      "kind": "fixed",
+      "seq": 5,
+      "parts": [
+        "item-5-part-1"
+      ]
+    },
+    {
+      "kind": "submitted",
+      "seq": 5,
+      "part": 1,
+      "attempt": 1,
+      "at": 1797036497234,
+      "instance_id": "cscb_replay",
+      "session_id": "session-replay",
+      "caller_uuid": "caller-replay",
+      "delivery_request_id": "req-5-1"
+    },
+    {
+      "kind": "delivered",
+      "seq": 5,
+      "part": 1,
+      "at": 1797036498306,
+      "receipt": {
+        "path": "agent-director:get-delivery",
+        "uuid": "req-5-1"
+      },
+      "ad": {
+        "session_id": "session-replay"
+      }
+    },
+    {
+      "kind": "accepted",
+      "seq": 6,
+      "ts": "6.001"
+    },
+    {
+      "kind": "fixed",
+      "seq": 6,
+      "parts": [
+        "item-6-part-1"
+      ]
+    },
+    {
+      "kind": "submitted",
+      "seq": 6,
+      "part": 1,
+      "attempt": 1,
+      "at": 1797036499917,
+      "instance_id": "cscb_replay",
+      "session_id": "session-replay",
+      "caller_uuid": "caller-replay",
+      "delivery_request_id": "req-6-1"
+    },
+    {
+      "kind": "delivered",
+      "seq": 6,
+      "part": 1,
+      "at": 1797036500962,
+      "receipt": {
+        "path": "agent-director:get-delivery",
+        "uuid": "req-6-1"
+      },
+      "ad": {
+        "session_id": "session-replay"
+      }
+    },
+    {
+      "kind": "accepted",
+      "seq": 7,
+      "ts": "7.001"
+    },
+    {
+      "kind": "fixed",
+      "seq": 7,
+      "parts": [
+        "item-7-part-1"
+      ]
+    },
+    {
+      "kind": "submitted",
+      "seq": 7,
+      "part": 1,
+      "attempt": 1,
+      "at": 1797036501253,
+      "instance_id": "cscb_replay",
+      "session_id": "session-replay",
+      "caller_uuid": "caller-replay",
+      "delivery_request_id": "req-7-1"
+    },
+    {
+      "kind": "delivered",
+      "seq": 7,
+      "part": 1,
+      "at": 1797036502297,
+      "receipt": {
+        "path": "agent-director:get-delivery",
+        "uuid": "req-7-1"
+      },
+      "ad": {
+        "session_id": "session-replay"
+      }
+    },
+    {
+      "kind": "accepted",
+      "seq": 8,
+      "ts": "8.001"
+    },
+    {
+      "kind": "fixed",
+      "seq": 8,
+      "parts": [
+        "item-8-part-1"
+      ]
+    },
+    {
+      "kind": "submitted",
+      "seq": 8,
+      "part": 1,
+      "attempt": 1,
+      "at": 1797036502607,
+      "instance_id": "cscb_replay",
+      "session_id": "session-replay",
+      "caller_uuid": "caller-replay",
+      "delivery_request_id": "req-8-1"
+    },
+    {
+      "kind": "delivered",
+      "seq": 8,
+      "part": 1,
+      "at": 1797036503651,
+      "receipt": {
+        "path": "agent-director:get-delivery",
+        "uuid": "req-8-1"
+      },
+      "ad": {
+        "session_id": "session-replay"
+      }
+    }
+  ],
+  "hooks": [
+    {
+      "command": "covered-take-in",
+      "event": "FileChanged",
+      "at": "1797036496.600611",
+      "text_hash": "46b52ed3cd460b9bb7cd112706227e218b89883fe428099b3194a37595d3639c",
+      "instance_id": "cscb_replay",
+      "session_id": "session-replay"
+    },
+    {
+      "command": "covered-take-in",
+      "event": "FileChanged",
+      "at": "1797036496.613716",
+      "text_hash": "a6a0e1fa0757b1e76aebcea75992c6662c70a710c333076329874833a5dd509a",
+      "instance_id": "cscb_replay",
+      "session_id": "session-replay"
+    },
+    {
+      "command": "submitted",
+      "event": "none",
+      "at": "1797036496.652041",
+      "text_hash": "46b52ed3cd460b9bb7cd112706227e218b89883fe428099b3194a37595d3639c",
+      "instance_id": "cscb_replay",
+      "session_id": "session-replay"
+    },
+    {
+      "command": "ordinary-receipt",
+      "event": "none",
+      "at": "1797036496.677486",
+      "text_hash": "46b52ed3cd460b9bb7cd112706227e218b89883fe428099b3194a37595d3639c",
+      "instance_id": "cscb_replay",
+      "session_id": "session-replay"
+    },
+    {
+      "command": "submitted",
+      "event": "none",
+      "at": "1797036496.690487",
+      "text_hash": "a6a0e1fa0757b1e76aebcea75992c6662c70a710c333076329874833a5dd509a",
+      "instance_id": "cscb_replay",
+      "session_id": "session-replay"
+    },
+    {
+      "command": "ordinary-receipt",
+      "event": "none",
+      "at": "1797036496.721701",
+      "text_hash": "a6a0e1fa0757b1e76aebcea75992c6662c70a710c333076329874833a5dd509a",
+      "instance_id": "cscb_replay",
+      "session_id": "session-replay"
+    },
+    {
+      "command": "ordinary-stop",
+      "event": "Stop",
+      "at": "1797036496.755170",
+      "text_hash": "a6a0e1fa0757b1e76aebcea75992c6662c70a710c333076329874833a5dd509a",
+      "instance_id": "cscb_replay",
+      "session_id": "session-replay"
+    },
+    {
+      "command": "covered-take-in",
+      "event": "FileChanged",
+      "at": "1797036496.895705",
+      "text_hash": "cdf5d1302fa99c0bfa8385e6521466be905d8a7133d0d3973d87121357d90875",
+      "instance_id": "cscb_replay",
+      "session_id": "session-replay"
+    },
+    {
+      "command": "submitted",
+      "event": "none",
+      "at": "1797036496.933654",
+      "text_hash": "cdf5d1302fa99c0bfa8385e6521466be905d8a7133d0d3973d87121357d90875",
+      "instance_id": "cscb_replay",
+      "session_id": "session-replay"
+    },
+    {
+      "command": "ordinary-receipt",
+      "event": "none",
+      "at": "1797036496.958711",
+      "text_hash": "cdf5d1302fa99c0bfa8385e6521466be905d8a7133d0d3973d87121357d90875",
+      "instance_id": "cscb_replay",
+      "session_id": "session-replay"
+    },
+    {
+      "command": "ordinary-stop",
+      "event": "Stop",
+      "at": "1797036496.993174",
+      "text_hash": "cdf5d1302fa99c0bfa8385e6521466be905d8a7133d0d3973d87121357d90875",
+      "instance_id": "cscb_replay",
+      "session_id": "session-replay"
+    },
+    {
+      "command": "covered-take-in",
+      "event": "FileChanged",
+      "at": "1797036497.426207",
+      "text_hash": "fddba8be35ac5ef123dcc6ffaba1e75b44603adf10c2d0ac69556d9e47c0b63b",
+      "instance_id": "cscb_replay",
+      "session_id": "session-replay"
+    },
+    {
+      "command": "submitted",
+      "event": "none",
+      "at": "1797036497.465547",
+      "text_hash": "fddba8be35ac5ef123dcc6ffaba1e75b44603adf10c2d0ac69556d9e47c0b63b",
+      "instance_id": "cscb_replay",
+      "session_id": "session-replay"
+    },
+    {
+      "command": "ordinary-receipt",
+      "event": "none",
+      "at": "1797036497.490485",
+      "text_hash": "fddba8be35ac5ef123dcc6ffaba1e75b44603adf10c2d0ac69556d9e47c0b63b",
+      "instance_id": "cscb_replay",
+      "session_id": "session-replay"
+    },
+    {
+      "command": "ordinary-stop",
+      "event": "Stop",
+      "at": "1797036497.525841",
+      "text_hash": "fddba8be35ac5ef123dcc6ffaba1e75b44603adf10c2d0ac69556d9e47c0b63b",
+      "instance_id": "cscb_replay",
+      "session_id": "session-replay"
+    },
+    {
+      "command": "covered-take-in",
+      "event": "FileChanged",
+      "at": "1797036500.118656",
+      "text_hash": "2a727701bcd1d01faa25ad3b708a2295d48623a980210f93a6bda8eaf9f3f47e",
+      "instance_id": "cscb_replay",
+      "session_id": "session-replay"
+    },
+    {
+      "command": "submitted",
+      "event": "none",
+      "at": "1797036500.158131",
+      "text_hash": "2a727701bcd1d01faa25ad3b708a2295d48623a980210f93a6bda8eaf9f3f47e",
+      "instance_id": "cscb_replay",
+      "session_id": "session-replay"
+    },
+    {
+      "command": "ordinary-receipt",
+      "event": "none",
+      "at": "1797036500.183354",
+      "text_hash": "2a727701bcd1d01faa25ad3b708a2295d48623a980210f93a6bda8eaf9f3f47e",
+      "instance_id": "cscb_replay",
+      "session_id": "session-replay"
+    },
+    {
+      "command": "ordinary-stop",
+      "event": "Stop",
+      "at": "1797036500.218716",
+      "text_hash": "2a727701bcd1d01faa25ad3b708a2295d48623a980210f93a6bda8eaf9f3f47e",
+      "instance_id": "cscb_replay",
+      "session_id": "session-replay"
+    },
+    {
+      "command": "covered-take-in",
+      "event": "FileChanged",
+      "at": "1797036501.464549",
+      "text_hash": "e8ceff2e7b6d109f384def0ad314d841628bd99bfc3a52646cf4fcd0bcebcf34",
+      "instance_id": "cscb_replay",
+      "session_id": "session-replay"
+    },
+    {
+      "command": "submitted",
+      "event": "none",
+      "at": "1797036501.504426",
+      "text_hash": "e8ceff2e7b6d109f384def0ad314d841628bd99bfc3a52646cf4fcd0bcebcf34",
+      "instance_id": "cscb_replay",
+      "session_id": "session-replay"
+    },
+    {
+      "command": "ordinary-receipt",
+      "event": "none",
+      "at": "1797036501.529654",
+      "text_hash": "e8ceff2e7b6d109f384def0ad314d841628bd99bfc3a52646cf4fcd0bcebcf34",
+      "instance_id": "cscb_replay",
+      "session_id": "session-replay"
+    },
+    {
+      "command": "ordinary-stop",
+      "event": "Stop",
+      "at": "1797036501.565820",
+      "text_hash": "e8ceff2e7b6d109f384def0ad314d841628bd99bfc3a52646cf4fcd0bcebcf34",
+      "instance_id": "cscb_replay",
+      "session_id": "session-replay"
+    },
+    {
+      "command": "covered-take-in",
+      "event": "FileChanged",
+      "at": "1797036502.812460",
+      "text_hash": "5f0a64d6786ea17d692174be6dcccf192a3793a1e7fc93c89b15d476f1ddd3ca",
+      "instance_id": "cscb_replay",
+      "session_id": "session-replay"
+    },
+    {
+      "command": "submitted",
+      "event": "none",
+      "at": "1797036502.851006",
+      "text_hash": "5f0a64d6786ea17d692174be6dcccf192a3793a1e7fc93c89b15d476f1ddd3ca",
+      "instance_id": "cscb_replay",
+      "session_id": "session-replay"
+    },
+    {
+      "command": "ordinary-receipt",
+      "event": "none",
+      "at": "1797036502.876224",
+      "text_hash": "5f0a64d6786ea17d692174be6dcccf192a3793a1e7fc93c89b15d476f1ddd3ca",
+      "instance_id": "cscb_replay",
+      "session_id": "session-replay"
+    },
+    {
+      "command": "ordinary-stop",
+      "event": "Stop",
+      "at": "1797036502.915279",
+      "text_hash": "5f0a64d6786ea17d692174be6dcccf192a3793a1e7fc93c89b15d476f1ddd3ca",
+      "instance_id": "cscb_replay",
+      "session_id": "session-replay"
+    }
+  ],
+  "reference": [
+    {
+      "kind": "accepted",
+      "seq": 2,
+      "ts": "2.001"
+    },
+    {
+      "kind": "accepted",
+      "seq": 3,
+      "ts": "3.001"
+    },
+    {
+      "kind": "accepted",
+      "seq": 4,
+      "ts": "4.001"
+    },
+    {
+      "kind": "accepted",
+      "seq": 4,
+      "ts": "4.001"
+    },
+    {
+      "kind": "accepted",
+      "seq": 5,
+      "ts": "5.001"
+    },
+    {
+      "kind": "accepted",
+      "seq": 6,
+      "ts": "6.001"
+    },
+    {
+      "kind": "accepted",
+      "seq": 7,
+      "ts": "7.001"
+    },
+    {
+      "kind": "accepted",
+      "seq": 8,
+      "ts": "8.001"
+    }
+  ]
+}

@@ -327,7 +327,7 @@ drain() {
     snapshot "$1"
 }
 receipt() {
-    if [[ "${MANUAL[$1]}" == true ]]; then shared_stub_permission receipt "${WORK[$1]}" "$1" > /dev/null; fi
+    if [[ "${MANUAL[$1]}" == true ]]; then shared_stub_receipt_wake "${WORK[$1]}" "$1" > /dev/null; fi
     drain "$1"
 }
 # selected <key> <channel> <via> <text> [root]: one acceptance with that via.

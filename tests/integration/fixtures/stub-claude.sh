@@ -459,6 +459,10 @@ if [[ -n "${RESUME_SID}" ]] && { { (( COVERED )) && [[ -e "${DISPLAY_CONTROL}" |
 fi
 DISPLAY_TEXT=""
 DISPLAY_TEXT_HASH=""
+DISPLAY_TEXT_WAKE=""
+DISPLAY_PENDING_TEXTS=()
+DISPLAY_PENDING_HASHES=()
+DISPLAY_BATCH_HASHES=()
 # 1 between `receipt-only` and `stop`: the receipt written, Stop not yet fired.
 DISPLAY_STOP_DUE=0
 DISPLAY_AGENT_ID=""
@@ -466,8 +470,10 @@ declare -A DISPLAY_HOOK_PIDS=()
 display_record() {
     jq -nc --arg command "$1" --arg event "$2" --arg instance "${AGENT_DIRECTOR_INSTANCE_ID:-}" \
         --arg session "${SESSION_ID}" --argjson pid "${3:-$$}" --arg at "${EPOCHREALTIME}" --arg hash "${4:-${DISPLAY_TEXT_HASH:-}}" \
+        --arg wake "${COVERED_PROMPT_ID:-${DISPLAY_TEXT_WAKE:-}}" \
         '{command:$command,event:$event,instance_id:$instance,session_id:$session,pid:$pid,at:$at} +
-         (if $hash == "" then {} else {text_hash:$hash} end)' >> "${DISPLAY_RECORD}"
+         (if $hash == "" then {} else {text_hash:$hash} end) +
+         (if $wake == "" then {} else {wake_id:$wake} end)' >> "${DISPLAY_RECORD}"
 }
 display_payload() {
     jq -nc --arg event "$1" --arg session "${SESSION_ID}" --arg cwd "${REALCWD}" --arg path "${TRANSCRIPT}" --arg marker "${2:-}" --arg agent "${DISPLAY_AGENT_ID:-}" \
@@ -476,7 +482,7 @@ display_payload() {
 }
 display_controls() {
     [[ -f "${DISPLAY_CONTROL}" ]] || return 0
-    local commands=() command index token n pid
+    local commands=() command index token n pid receipt_hash
     # Consume only newline-terminated controls; an append in progress must
     # never advance DISPLAY_NEXT past a partial identity.
     while IFS= read -r command; do commands+=("${command}"); done < "${DISPLAY_CONTROL}"
@@ -528,20 +534,38 @@ display_controls() {
                     stub_self_exit receipt-mismatch 1
                 fi
                 command=receipt
+                receipt_hash="${DISPLAY_TEXT_HASH}"
                 append_user_receipt "${DISPLAY_TEXT}"
-                DISPLAY_TEXT=""
-                display_payload Stop
-                fire_hooks "${STOP_HOOKS[@]}"
-                display_record "${command}" Stop
+                if [[ -n "${DISPLAY_PENDING_TEXTS[0]:-}" ]]; then
+                    DISPLAY_TEXT="${DISPLAY_PENDING_TEXTS[0]}"; DISPLAY_TEXT_HASH="${DISPLAY_PENDING_HASHES[0]}"
+                    DISPLAY_PENDING_TEXTS=("${DISPLAY_PENDING_TEXTS[@]:1}"); DISPLAY_PENDING_HASHES=("${DISPLAY_PENDING_HASHES[@]:1}")
+                else DISPLAY_TEXT=""; fi
+                if [[ -n "${DISPLAY_TEXT}" ]]; then
+                    # One prompt contains all Messages in the wake. Keep the
+                    # turn open until every member has its exact receipt.
+                    DISPLAY_STOP_DUE=1
+                    display_record receipt-only none "$$" "${receipt_hash}"
+                else
+                    DISPLAY_STOP_DUE=0
+                    display_payload Stop
+                    fire_hooks "${STOP_HOOKS[@]}"
+                    display_record "${command}" Stop "$$" "${receipt_hash}"
+                fi
                 ;;
             receipt-only)
                 [[ -n "${DISPLAY_TEXT}" ]] || stub_self_exit control 1
+                receipt_hash="${DISPLAY_TEXT_HASH}"
                 append_user_receipt "${DISPLAY_TEXT}"
-                DISPLAY_TEXT=""
+                if [[ -n "${DISPLAY_PENDING_TEXTS[0]:-}" ]]; then
+                    DISPLAY_TEXT="${DISPLAY_PENDING_TEXTS[0]}"; DISPLAY_TEXT_HASH="${DISPLAY_PENDING_HASHES[0]}"
+                    DISPLAY_PENDING_TEXTS=("${DISPLAY_PENDING_TEXTS[@]:1}"); DISPLAY_PENDING_HASHES=("${DISPLAY_PENDING_HASHES[@]:1}")
+                else DISPLAY_TEXT=""; fi
                 DISPLAY_STOP_DUE=1
-                display_record "${command}" none
+                display_record "${command}" none "$$" "${receipt_hash}"
                 ;;
             stop)
+                # An explicit Stop cannot skip an unreceipted batch member.
+                [[ -z "${DISPLAY_TEXT_WAKE:-}" || -z "${DISPLAY_TEXT:-}" ]] || stub_self_exit control 1
                 if (( DISPLAY_STOP_DUE != 1 )) && [[ -z "${DISPLAY_AGENT_ID:-}" || -z "${DISPLAY_HOOK_PIDS[1]:-}" ]]; then stub_self_exit control 1; fi
                 DISPLAY_STOP_DUE=0
                 display_payload Stop
@@ -988,13 +1012,26 @@ take_in() {
             submitted_hash="$(printf '%s' "${line}" | sha256sum)" || stub_self_exit fixture-io 1
             submitted_hash="${submitted_hash%% *}"
             if [[ -n "${DISPLAY_TEXT}" ]] || (( DISPLAY_STOP_DUE )); then
-                # Preserve the refused input without overwriting the held text's
-                # identity or firing any hook/receipt for the second input.
+                # Distinct members of this one decoded wake share a prompt.
+                # A second terminal input, another wake, or a repeated member
+                # still preserves the held identity and fails closed.
+                local seen duplicate=0
+                for seen in "${DISPLAY_BATCH_HASHES[@]:-}"; do
+                    [[ "${seen}" != "${submitted_hash}" ]] || duplicate=1
+                done
+                if (( ${COVERED_TAKING:-0} && ! duplicate )) && [[ -n "${COVERED_PROMPT_ID:-}" && "${DISPLAY_TEXT_WAKE:-}" == "${COVERED_PROMPT_ID}" ]]; then
+                    DISPLAY_PENDING_TEXTS+=("${line}"); DISPLAY_PENDING_HASHES+=("${submitted_hash}")
+                    DISPLAY_BATCH_HASHES+=("${submitted_hash}")
+                    display_record submitted UserPromptSubmit "$$" "${submitted_hash}"
+                    return 0
+                fi
                 display_record submitted none "$$" "${submitted_hash}"
                 stub_self_exit duplicate-held-input 1
             fi
             DISPLAY_TEXT="${line}"
             DISPLAY_TEXT_HASH="${submitted_hash}"
+            DISPLAY_TEXT_WAKE="${COVERED_PROMPT_ID:-}"
+            DISPLAY_BATCH_HASHES=("${submitted_hash}")
             if (( ! ${COVERED_TAKING:-0} )); then
                 display_payload UserPromptSubmit
                 fire_hooks "${PROMPT_HOOKS[@]}"
@@ -1062,6 +1099,8 @@ covered_take_body() {
         rest="${rest#*"${separator}"}"
     done
     messages+=("${rest}")
+    COVERED_PROMPT_SEQUENCE=$(( ${COVERED_PROMPT_SEQUENCE:-0} + 1 ))
+    COVERED_PROMPT_ID="${SESSION_ID}:$$:${COVERED_PROMPT_SEQUENCE}"
     # Record this exact, sole sentinel after decoding its covered take-in and
     # before UPS can publish working. Observers bind only new records from the
     # same worker; older end records in a resumed conversation prove nothing.

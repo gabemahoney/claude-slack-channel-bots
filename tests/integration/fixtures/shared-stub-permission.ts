@@ -3,6 +3,7 @@
  * permission-1|permission-2 <work> <key> queues each permission once/session.
  * receipt <work> <key> [<accepted-identity-json> <queue-archive>] releases
  * only the held submission matching that accepted item (or the FIFO head).
+ * Its wake_ended result distinguishes a Message receipt from the shared Stop.
  * outcome <work> <key> <token> reads AD's decision/delivery, never decides it.
  * complete-1|complete-2 <work> <key> <token>, once AD reads that observed
  * request allow/delivered: ends the allowed turn through the registered Stop
@@ -578,11 +579,13 @@ async function run() {
     const observe = () => {
       const all = records(), at = all.at(-1)?.at
       Object.assign(failureFacts, { submitted: all.filter(r => r.command === 'submitted').length,
-        receipt: all.filter(r => r.command === 'receipt').length, records_read_at: Date.now(),
+        receipt: all.filter(r => r.command === 'receipt' || first.busy_send === 'covered' && r.command === 'receipt-only').length,
+        wake_stops: all.filter(r => r.event === 'Stop' && ['receipt', 'stop', 'ordinary-stop'].includes(r.command)).length, records_read_at: Date.now(),
         last_record_at: at === undefined ? 'absent' : typeof at === 'string' && /^\d{1,12}(\.\d{1,9})?$/.test(at) ? at : 'invalid' })
       return all
     }
-    const prior = records().filter(r => r.command === command).length
+    const released = (r: any) => r.command === 'receipt' || first.busy_send === 'covered' && r.command === 'receipt-only'
+    const prior = records().filter(r => command === 'receipt' ? released(r) : r.command === command).length
     failureFacts = { command, prior, bound: 'submission', deadline_ms: 20000 }
     const waitStarted = Date.now(), deadline = waitStarted + 20000
     let releaseHash: string | undefined
@@ -590,7 +593,7 @@ async function run() {
       // A durable queue ACK can precede typing. Wait for this stub's recorded
       // submission, never a pane. A previously queued, unobserved release is
       // not retried: it might still execute.
-      requireFact(commands.filter(c => c === 'receipt' || c.startsWith('receipt:')).length === prior)
+      requireFact(commands.filter(c => c === 'receipt' || c.startsWith('receipt:') || first.busy_send === 'covered' && c === 'receipt-only').length === prior)
       const queuePath = scratchPath(root, join(process.env.SLACK_STATE_DIR!, 'queue', `${key}.jsonl`))
       const queue = () => [queuePath, ...(archive ? [scratchPath(root, archive)] : [])].flatMap(path => {
         const text = boundedText(path, true)
@@ -679,7 +682,7 @@ async function run() {
     let last: boolean
     do {
       last = Date.now() >= observeBy
-      const events = observe().filter(r => r.command === command)
+      const events = observe().filter(r => command === 'receipt' ? released(r) : r.command === command)
       requireFact(events.length <= prior + 1)
       const row = bind(await client.get({ instance_id: id }))
       Object.assign(failureFacts, { ad_read_at: Date.now(), elapsed_ms: Date.now() - started })
@@ -687,7 +690,8 @@ async function run() {
         requireFact(events.at(-1).instance_id === id && events.at(-1).session_id === session)
         if (command === 'receipt') {
           requireFact(events.at(-1).text_hash === releaseHash)
-          console.log(JSON.stringify({ instance_id: id, session_id: session, command, state: row.state }))
+          console.log(JSON.stringify({ instance_id: id, session_id: session, command, state: row.state,
+            wake_ended: events.at(-1).event === 'Stop', covered: first.busy_send === 'covered' }))
           return
         }
         if (complete) {
