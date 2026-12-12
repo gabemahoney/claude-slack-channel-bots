@@ -8,7 +8,7 @@ import { createDeliveryCallBudget, DELIVERY_MAX_AD_CALLS_PER_S, DELIVERY_ROW_POL
 import { makeEngineHarness, type EngineHarness } from './test-helpers/delivery-engine.ts'
 import { durableIo } from './test-helpers/durable-io.ts'
 import { createFakeClock, type FakeClock } from './test-helpers/fake-clock.ts'
-import { qualifyOwnRowRead } from '../src/own-row-settle.ts'
+import { cancelOwnRowSettles, qualifyOwnRowRead } from '../src/own-row-settle.ts'
 import { makeCoveredAdSim } from './test-helpers/covered-ad-sim.ts'
 import { makeBusyHarness } from './test-helpers/busy-send.ts'
 import { cannedBusyResult, cannedDeliveryLookup, errTmuxUnresponsive, errCallTimeout } from './test-helpers/agent-director-stub.ts'
@@ -302,6 +302,7 @@ test.each(['next_step', 'after_turn'] as const)('covered %s unknown recovery res
 // expectations. Fixed cover(2) cannot bound a variable confirmation loop.
 test.each(['next_step', 'after_turn'] as const)('covered %s qualified-read budget pause propagates and resumes at budget expiry', async timing => {
   const h = await makeBusyHarness(), clock = createFakeClock({ start: 1000 })
+  const owner = {}
   const budget = createDeliveryCallBudget(clock.now)
   const step = () => h.step({ busySendTiming: timing, cover: budget.cover })
   let budgetInRead = false, recoveryError: unknown, first = true
@@ -322,7 +323,7 @@ test.each(['next_step', 'after_turn'] as const)('covered %s qualified-read budge
         try { budget() } catch (error) { budgetInRead = error instanceof DeliveryBudgetWait; throw error }
         return { ...h.row, state: 'pending' as const, launch_started_at: null, state_changed_at: new Date(clock.now()).toISOString() }
       }
-      return qualifyOwnRowRead(await read(), read, { owner: 'qualified-budget-regression', goes: () => true,
+      return qualifyOwnRowRead(await read(), read, { owner, goes: () => true,
         services: { clock, effectiveWaitMs: () => 100 } })
     })
     const recovery = step().catch(error => { recoveryError = error })
@@ -340,7 +341,7 @@ test.each(['next_step', 'after_turn'] as const)('covered %s qualified-read budge
     expect(h.records().filter(r => r.kind === 'submitted')).toHaveLength(1)
     expect(h.records().filter(r => ['refused', 'submission-blocked', 'sent'].includes(r.kind))).toEqual([])
     expect(h.notices).toEqual([])
-  } finally { await h.cleanup() }
+  } finally { cancelOwnRowSettles(owner); await h.cleanup() }
 })
 
 test.each(['next_step', 'after_turn'] as const)('covered %s genuine recovery row-read failure retains its 60-second hold', async timing => {
