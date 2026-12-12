@@ -433,6 +433,22 @@ function fakeIntervals(clock: FakeClock, scheduled: number[] = []) {
     clearInterval: ((handle: { current: unknown }) => clock.clearTimeout(handle.current)) as unknown as typeof clearInterval,
   }
 }
+describe('b.cy9 launch observation journal', () => {
+  const record = { v: 1, kind: 'legacy-launch-observed', seq: 1, at: 1000,
+    instance_id: 'cscb_alpha', row_started_at: '1970-01-01T00:00:00.000Z', session_id: 'synthetic-session' } as const
+  test('roundtrips metadata and rejects incomplete or extended evidence', () => {
+    expect(parseQueueRecord(JSON.stringify(record))).toEqual(record)
+    expect(parseQueueRecord(JSON.stringify({ ...record, source: 'resume-returned' }))).toEqual({ ...record, source: 'resume-returned' })
+    expect(isQueueRecord({ ...record, source: 'waiting' })).toBe(false)
+    for (const field of ['at', 'instance_id', 'row_started_at', 'session_id']) {
+      expect(isQueueRecord({ ...record, [field]: null })).toBe(false)
+    }
+    expect(isQueueRecord({ ...record, row_started_at: 'invalid' })).toBe(false)
+    expect(isQueueRecord({ ...record, at: -1 })).toBe(false)
+    expect(isQueueRecord({ ...record, unexpected: 'synthetic' })).toBe(false)
+  })
+})
+
 describe('durable record schemas', () => {
   test.each(kinds.map(r => [r.kind, r] as const))('%s roundtrips and rejects invalid versions, sequence and missing payload', (_, r) => {
     expect(parseQueueRecord(JSON.stringify(r))).toEqual(r)

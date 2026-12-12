@@ -1818,7 +1818,6 @@ describe('fresh send guards', () => {
   test.each(['uuid', 'path-offset'] as const)('b.x4j partial diagnostic dedup uses %s and new-launch evidence can be reported', async identity => {
     const h = await harness(), p = h.p()
     p.autoReceipt = false
-    p.row.launch_started_at = new Date(h.clock.now()).toISOString()
     await h.accept(partialReceiptText)
     await h.tick(); await h.advance(ENTER_DELAY_MS + DELIVERY_ROW_POLL_MS)
     const fragment = promptEntry(partialReceiptSuffix)
@@ -1830,9 +1829,10 @@ describe('fresh send guards', () => {
       expectedBytes: Buffer.byteLength(partialReceiptText), receivedBytes: Buffer.byteLength(partialReceiptSuffix) }])
     expect(h.engine.status('alpha')?.partialReceipt).toEqual({ part: 1,
       expectedBytes: Buffer.byteLength(partialReceiptText), receivedBytes: Buffer.byteLength(partialReceiptSuffix) })
-    p.row.launch_started_at = new Date(h.clock.now()).toISOString()
+    p.row.state = 'pending'; p.row.launch_started_at = new Date(h.clock.now()).toISOString()
     await h.advance(DELIVERY_ROW_POLL_MS)
     expect(h.engine.status('alpha')?.partialReceipt).toBeUndefined()
+    p.row.state = 'waiting'; delete p.row.launch_started_at
     await h.until(() => h.textCalls().length === 2)
     await h.advance(ENTER_DELAY_MS + DELIVERY_ROW_POLL_MS)
     expect(partials()).toHaveLength(1) // Old file bytes cannot label the new send.
@@ -3029,7 +3029,7 @@ test('a reconnect timer outlived by a six-second AD read resumes its retained co
 
 // b.r6d: covered custody is independent of transcript receipts and raw keys.
 import { makeBusyHarness, type BusyHarness } from './test-helpers/busy-send.ts'
-import { cannedBusyResult, cannedDeliveryLookup, cannedGetResult, errCantSend, makeStubCallLog, makeStubClient, type StubClientOptions } from './test-helpers/agent-director-stub.ts'
+import { adShapedRow, cannedBusyResult, cannedDeliveryLookup, cannedGetResult, errCantSend, makeStubCallLog, makeStubClient, type StubClientOptions } from './test-helpers/agent-director-stub.ts'
 const busyHarnesses: BusyHarness[] = []
 afterEach(async () => { for (const h of busyHarnesses.splice(0)) await h.cleanup() })
 async function busy(options: Parameters<typeof makeBusyHarness>[0] = {}) { const h = await makeBusyHarness(options); busyHarnesses.push(h); return h }
@@ -4013,21 +4013,21 @@ describe('b.cy9 legacy input at a covered Launch', () => {
 })
 
 describe('b.cy9 round 2 receipt decision at a covered Launch', () => {
-  async function fixture(rig: 'adapter' | 'engine', timing: 'next_step' | 'after_turn' = 'next_step', recordedPath = true) {
-    const notices: string[] = [], calls = makeStubCallLog()
+  async function fixture(rig: 'adapter' | 'engine', timing: 'next_step' | 'after_turn' = 'next_step', recordedPath = true, observe = true) {
+    const notices: string[] = [], infos: string[] = [], calls = makeStubCallLog()
     const input = slackInput({ text: `${LEGACY_RECEIPT_BODY_MARKER} M1` })
     let engine: EngineHarness | undefined, adapter: BusyHarness | undefined, current = true, stopping: Promise<void> | undefined
     const { buildCoveredDeliveryBlockedNotice } = await import('../src/covered-delivery.ts')
-    const script: StubClientOptions = { ...calls, getFn: () => engine!.p().row }
-    if (rig === 'engine') engine = await harness({ busySendTiming: () => timing, clientFor: async () => makeStubClient(script),
+    const script: StubClientOptions = { ...calls, getFn: () => adShapedRow(engine!.p().row) }
+    if (rig === 'engine') engine = await harness({ onInfo: (_key, message) => infos.push(message), busySendTiming: () => timing, clientFor: async () => makeStubClient(script),
       onCoveredBlocked: (key, _reason, ts, _seq, kind) => notices.push(buildCoveredDeliveryBlockedNotice({ key }, ts, kind)) })
     else adapter = await busy({ input })
     const queue = () => engine?.queue ?? adapter!.queue
     const row = engine?.p().row ?? adapter!.row
     const path = engine?.p().path ?? join(adapter!.root, 'legacy-session.jsonl')
     writeTranscript(path, endedTurn())
-    Object.assign(row, { busy_send: 'covered', session_id: 'legacy-session', jsonl_path: recordedPath ? path : '', transcript_status: 'present',
-      launch_started_at: '1970-01-01T00:00:00.500Z' })
+    Object.assign(row, { busy_send: 'covered', session_id: 'legacy-session', jsonl_path: recordedPath ? path : '', transcript_status: 'present' })
+    delete row.launch_started_at
     const accepted = engine ? await engine.queue.accept('alpha', input) : undefined
     if (accepted && accepted.status !== 'accepted') throw Error('fixture acceptance failed')
     const seq = accepted?.seq ?? adapter!.seq
@@ -4039,10 +4039,19 @@ describe('b.cy9 round 2 receipt decision at a covered Launch', () => {
     const selectedCalls = engine ? calls : adapter!.calls
     const clock = engine?.clock ?? adapter!.clock
     const renderedNotices = () => engine ? notices : adapter!.noticeDetails.map(n => buildCoveredDeliveryBlockedNotice({ key: 'alpha' }, n.legacyTs, n.legacyHoldKind))
-    const diagnostics = () => ({ logs: adapter?.logs ?? [], infos: adapter?.infos ?? [], errors: engine?.errors ?? [], notices: renderedNotices() })
+    const diagnostics = () => ({ logs: adapter?.logs ?? [], infos: adapter?.infos ?? infos, errors: engine?.errors ?? [], notices: renderedNotices() })
     legacyDiagnosticAudits.push(() => auditLegacyDiagnostics(diagnostics()))
-    let ordinal = 1
-    return { engine, adapter, row, path, seq, item, queue, records, script: selectedScript, calls: selectedCalls,
+    let ordinal = 1, pendingRead = false
+    async function observePending(launch: string | null = '1970-01-01T00:00:00.500Z') {
+      Object.assign(row, { state: 'pending', launch_started_at: launch })
+      adapter?.ready(false)
+      if (engine) { await clock.advance(DELIVERY_ROW_POLL_MS); await engine.tick() }
+      else await adapter!.step({ busySendTiming: timing })
+      row.state = 'waiting'; delete row.launch_started_at; adapter?.ready(true)
+      pendingRead = true
+    }
+    if (observe) await observePending()
+    return { engine, adapter, observePending, row, path, seq, item, queue, records, script: selectedScript, calls: selectedCalls,
       clock, diagnostics, notices: renderedNotices,
       simulator() {
         const ad = makeCoveredAdSim({ row: () => row, now: clock.now }), lookupOutcomes: string[] = []
@@ -4050,13 +4059,75 @@ describe('b.cy9 round 2 receipt decision at a covered Launch', () => {
         selectedScript.getDeliveryFn = async pair => { const answer = await ad.getDeliveryFn(pair); if (!(answer instanceof Error)) lookupOutcomes.push(answer.lookup); return answer }
         return Object.assign(ad, { lookupOutcomes, release: () => timing === 'after_turn' ? ad.turnEnd() : ad.boundary() })
       },
-      async step(target = seq) { if (engine) await engine.tick(); else await adapter!.step({ item: queue().item('alpha', target)!, busySendTiming: timing, current: () => current }) },
+      async step(target = seq) { if (pendingRead && engine) { pendingRead = false; await clock.advance(DELIVERY_ROW_POLL_MS) }; if (engine) await engine.tick(); else await adapter!.step({ item: queue().item('alpha', target)!, busySendTiming: timing, current: () => current }) },
       cancel() { current = false; if (engine) stopping = engine.engine.stop() },
       async restart() { await stopping; current = true; if (engine) await engine.restartServer(); else await adapter!.restart() },
       async next() { const r = await queue().accept('alpha', injectedInput({ text: `${LEGACY_RECEIPT_BODY_MARKER} M${++ordinal}` })); if (r.status !== 'accepted') throw Error('fixture accept'); await queue().append('alpha', fixedRecord(r.seq, [r.item!.accepted.text])); return r.seq },
     }
   }
   for (const rig of ['adapter', 'engine'] as const) for (const timing of ['next_step', 'after_turn'] as const) {
+    test.each([false, true])(`${rig} ${timing}: round 3 AD-shaped pending to waiting (received=%p)`, async received => {
+      const h = await fixture(rig, timing)
+      if (received) appendTranscript(h.path, [{ ...promptEntry(h.item().fixed!.parts[0]), uuid: 'r3-legacy-receipt' }])
+      const ad = h.simulator()
+      await h.step()
+      expect(h.row.state).toBe('waiting')
+      expect('launch_started_at' in h.row).toBe(false)
+      expect(h.calls.sendKeysCalls).toHaveLength(received ? 0 : 1)
+      expect(h.item().records.filter(r => r.kind === 'submitted')).toHaveLength(received ? 0 : 1)
+      if (!received) {
+        ad.release(); await h.clock.advance(DELIVERY_ROW_POLL_MS); await h.step()
+        expect(h.item().records.filter(r => r.kind === 'delivered')).toHaveLength(1)
+      } else expect(h.item().records.filter(r => r.kind === 'delivered')).toMatchObject([{ receipt: { uuid: 'r3-legacy-receipt' } }])
+      expect(h.calls.sendKeysCalls).toHaveLength(received ? 0 : 1)
+      expect(h.notices()).toEqual([])
+    })
+    test.each([false, true])(`${rig} ${timing}: round 3 restart after pending observation (received=%p)`, async received => {
+      const h = await fixture(rig, timing)
+      if (received) appendTranscript(h.path, [{ ...promptEntry(h.item().fixed!.parts[0]), uuid: 'r3-restart-receipt' }])
+      await h.queue().compact('alpha')
+      await h.restart()
+      const ad = h.simulator()
+      await h.step()
+      expect(h.calls.sendKeysCalls).toHaveLength(received ? 0 : 1)
+      if (!received) { ad.release(); await h.clock.advance(DELIVERY_ROW_POLL_MS); await h.step() }
+      expect(h.item().records.filter(r => r.kind === 'delivered')).toHaveLength(1)
+      expect(h.notices()).toEqual([])
+    })
+    test.each(['never pending', 'restart before pending', 'earlier row', 'earlier session', 'earlier instance', 'before send'] as const)(
+      `${rig} ${timing}: round 3 %s holds with branch metadata`, async mode => {
+        const h = await fixture(rig, timing, true, !['never pending', 'restart before pending', 'before send'].includes(mode))
+        if (mode === 'earlier row') h.row.started_at = '1970-01-02T00:00:00Z'
+        if (mode === 'earlier session') {
+          h.row.session_id = 'another-session'
+          await h.queue().append('alpha', sentRecord(h.seq, 2, 'text', { at: 0, session_id: h.row.session_id, transcript_path: h.path }))
+        }
+        if (mode === 'earlier instance') h.row.instance_id = 'cscb_another'
+        if (mode === 'before send') await h.observePending('1970-01-01T00:00:00.000Z')
+        if (mode === 'restart before pending' || mode === 'earlier row') await h.restart()
+        await h.step(); await h.clock.advance(DELIVERY_ROW_POLL_MS); await h.step()
+        expect(h.calls.sendKeysCalls).toEqual([])
+        expect(h.item().records.filter(r => r.kind === 'submitted' || r.kind === 'delivered')).toEqual([])
+        expect(h.notices()).toHaveLength(1)
+        expect(h.notices()[0]).toContain('will check it again')
+        const branch = h.diagnostics().infos.filter(line => line.startsWith('covered-legacy-held:'))
+        expect(branch).toEqual([`covered-legacy-held: persona=alpha seq=${h.seq} ts=${h.item().accepted.ts} branch=no-observed-later-launch`])
+      })
+    test(`${rig} ${timing}: round 3 failed observation write cannot authorize a resend after restart`, async () => {
+      const h = await fixture(rig, timing, true, false), append = h.queue().append.bind(h.queue())
+      h.queue().append = async (key, record, current) => {
+        if (record.kind === 'legacy-launch-observed') throw Error('synthetic observation fsync failure')
+        await append(key, record, current)
+      }
+      try { await h.observePending() } catch { /* adapter propagates; engine retains the read failure */ }
+      h.row.state = 'waiting'; delete h.row.launch_started_at
+      expect(h.records().some(r => r.kind === 'legacy-launch-observed')).toBe(false)
+      await h.restart(); await h.step()
+      expect(h.calls.sendKeysCalls).toEqual([])
+      expect(h.item().records.filter(r => r.kind === 'submitted' || r.kind === 'delivered')).toEqual([])
+      expect(h.notices()).toHaveLength(1)
+      expect(h.diagnostics().infos.some(line => line.includes('branch=no-observed-later-launch'))).toBe(true)
+    })
     test(`${rig} ${timing}: not received resends once through a durable intent`, async () => {
       const h = await fixture(rig, timing)
       h.script.sendKeysFn = params => {
@@ -4088,18 +4159,19 @@ describe('b.cy9 round 2 receipt decision at a covered Launch', () => {
       if (h.engine) expect(h.engine.events.filter(e => e.type === 'item-delivered').map(e => e.seq)).toEqual([h.seq])
     })
     test.each(['missing', 'unreadable', 'unparseable', 'partial line', 'no path', 'missing sent session', 'missing row session', 'same life', 'same life fallback', 'later same-life attempt', 'missing launch', 'invalid launch', 'unknown outcome', 'custody block', 'released custody block'] as const)(`${rig} ${timing}: %s stays held once without exposing a command`, async mode => {
-      const h = await fixture(rig, timing, mode !== 'no path')
+      const noObservation = ['missing launch', 'invalid launch', 'same life', 'same life fallback'].includes(mode)
+      const h = await fixture(rig, timing, mode !== 'no path', !noObservation)
+      if (mode.startsWith('same life')) await h.observePending('1970-01-01T00:00:00.000Z')
+      if (mode === 'missing launch') await h.observePending(null)
+      if (mode === 'invalid launch') await h.observePending('invalid')
       await h.next()
       if (mode === 'missing') fs.unlinkSync(h.path)
       if (mode === 'unreadable') { fs.unlinkSync(h.path); fs.mkdirSync(h.path) }
       if (mode === 'unparseable') fs.appendFileSync(h.path, '{broken\n')
       if (mode === 'partial line') fs.appendFileSync(h.path, '{"unfinished":')
-      if (mode === 'missing launch') h.row.launch_started_at = null
-      if (mode === 'invalid launch') h.row.launch_started_at = 'invalid'
       if (mode === 'missing row session') h.row.session_id = ''
       if (mode === 'missing sent session') await h.queue().append('alpha', sentRecord(h.seq, 2, 'text', { at: 0, session_id: '', transcript_path: h.path, transcript_size: statSync(h.path).size }))
       if (mode === 'later same-life attempt') await h.queue().append('alpha', sentRecord(h.seq, 2, 'text', { at: 600, session_id: h.row.session_id, transcript_path: h.path, transcript_size: statSync(h.path).size }))
-      if (mode.startsWith('same life')) h.row.launch_started_at = '1970-01-01T00:00:00.000Z'
       if (mode === 'same life fallback') {
         await h.queue().append('alpha', { v: 1, kind: 'submitted', seq: h.seq, part: 1, attempt: 2, at: 0,
           caller_uuid: h.queue().callerUuid!(), delivery_request_id: 'synthetic-refused-pair', instance_id: h.row.instance_id, session_id: h.row.session_id })
@@ -4121,6 +4193,9 @@ describe('b.cy9 round 2 receipt decision at a covered Launch', () => {
       expect(h.notices()[0]).not.toMatch(/abandon-message|clear-latch/)
       if (mode === 'unknown outcome' || mode.includes('custody block')) expect(h.notices()[0]).toContain('will not resend it automatically')
       else { expect(h.notices()[0]).toContain('will check it again'); expect(h.notices()[0]).not.toContain('will not resend') }
+      const branch = mode === 'unknown outcome' ? 'unknown-outcome' : mode.includes('custody block') ? 'custody-block' :
+        mode.includes('session') ? 'no-session' : ['same life', 'same life fallback', 'later same-life attempt', 'missing launch', 'invalid launch'].includes(mode) ? 'no-observed-later-launch' : 'receipt-unreadable'
+      expect(h.diagnostics().infos.filter(line => line.startsWith('covered-legacy-held:') && line.endsWith('branch=' + branch))).toHaveLength(1)
       assertNoLeak(h.notices())
     })
     test.each(['before intent', 'after intent', 'after send'] as const)(`${rig} ${timing}: restart %s preserves the decision and Pair boundary`, async boundary => {
@@ -4207,6 +4282,38 @@ describe('b.cy9 round 2 receipt decision at a covered Launch', () => {
       expect(h.notices()).toEqual([])
     })
   }
+  for (const timing of ['next_step', 'after_turn'] as const) test.each([false, true])(
+    `engine ${timing}: round 3 shared pending observation survives restart before engine reads (received=%p)`, async received => {
+      const h = await fixture('engine', timing, true, false)
+      h.engine!.p().up = false
+      h.engine!.lifecycle.observeRow('alpha', { ...h.row, state: 'pending', launch_started_at: '1970-01-01T00:00:00.500Z' })
+      await h.clock.flush()
+      expect(h.calls.getCalls).toEqual([])
+      expect(h.item().records.filter(r => r.kind === 'legacy-launch-observed')).toHaveLength(1)
+      if (received) appendTranscript(h.path, [{ ...promptEntry(h.item().fixed!.parts[0]), uuid: 'shared-launch-receipt' }])
+      h.engine!.p().up = true
+      await h.restart()
+      const ad = h.simulator()
+      await h.step()
+      expect(h.calls.sendKeysCalls).toHaveLength(received ? 0 : 1)
+      if (!received) { ad.release(); await h.clock.advance(DELIVERY_ROW_POLL_MS); await h.step() }
+      expect(h.item().records.filter(r => r.kind === 'delivered')).toHaveLength(1)
+      expect(h.notices()).toEqual([])
+    })
+  for (const timing of ['next_step', 'after_turn'] as const) test(
+    `engine ${timing}: round 3 cached waiting read waits for a shared pending observation write`, async () => {
+      const h = await fixture('engine', timing, true, false)
+      await h.step()
+      expect(h.notices()).toHaveLength(1)
+      h.engine!.lifecycle.observeRow('alpha', { ...h.row, state: 'pending', launch_started_at: '1970-01-01T00:00:00.500Z' })
+      const ad = h.simulator()
+      // No clock advance/flush: the cached row must await the shared write.
+      await h.step()
+      expect(h.calls.sendKeysCalls).toHaveLength(1)
+      ad.release(); await h.clock.advance(DELIVERY_ROW_POLL_MS); await h.step()
+      expect(h.item().records.filter(r => r.kind === 'delivered')).toHaveLength(1)
+      expect(h.notices()).toHaveLength(1)
+    })
   test.each([false, true])('engine: a decidable plain send waits silently for readiness (received=%p)', async received => {
     const h = await fixture('engine')
     if (received) appendTranscript(h.path, [promptEntry(h.item().fixed!.parts[0])])
@@ -4281,8 +4388,8 @@ describe('b.cy9 round 2 receipt decision at a covered Launch', () => {
       assertNoLeak(h.notices())
     })
     test(`engine repair 2: ${timing} full receipt waits for a later Launch`, async () => {
-      const h = await fixture('engine', timing), next = await h.next()
-      h.row.launch_started_at = '1970-01-01T00:00:00.000Z'
+      const h = await fixture('engine', timing, true, false), next = await h.next()
+      await h.observePending('1970-01-01T00:00:00.000Z')
       appendTranscript(h.path, [{ ...promptEntry(h.item().fixed!.parts[0]), uuid: 'same-life-receipt' }])
       h.script.sendKeysResult = cannedBusyResult({ class: 'delivered_confirmed', final: true })
       await h.step()
@@ -4292,7 +4399,7 @@ describe('b.cy9 round 2 receipt decision at a covered Launch', () => {
       expect(h.calls.sendKeysCalls).toEqual([])
       await h.engine!.clock.advance(DELIVERY_ROW_POLL_MS)
       expect(h.records().filter(r => r.kind === 'submitted' || r.kind === 'delivered')).toEqual([])
-      h.row.launch_started_at = '1970-01-01T00:00:00.500Z'
+      await h.observePending()
       await h.engine!.clock.advance(DELIVERY_ROW_POLL_MS)
       expect(h.item().records.filter(r => r.kind === 'delivered')).toMatchObject([{ receipt: { uuid: 'same-life-receipt', path: h.path } }])
       expect(h.records().filter(r => r.kind === 'submitted').map(r => r.seq)).toEqual([next])
@@ -4349,7 +4456,7 @@ describe('b.cy9 R1 covered legacy reporting through the production engine', () =
       }
       try {
         h = await harness(options)
-        Object.assign(h.p().row, { busy_send: 'covered', started_at: '1970-01-01T00:00:00.000Z', launch_started_at: '1970-01-01T00:00:00.000Z' })
+        Object.assign(h.p().row, { busy_send: 'covered', started_at: '1970-01-01T00:00:00.000Z' })
         if (mode === 'disconnected') h.p().connected = false
         if (mode === 'missing marker') h.p().row.labels = {}
         if (mode === 'relay off') h.p().row.relay_mode = 'off'

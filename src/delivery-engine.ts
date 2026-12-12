@@ -235,6 +235,7 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
   const states = new Map<string, State>(), budgets = new Map<string, DeliveryCallBudget>()
   const abandonTurns = new Map<string, Promise<void>>()
   const forgetting = new Set<string>()
+  const pendingLaunchWrites = new Map<string, Promise<void>>()
   // Reconnect repair can precede the first State/tick. Keep its engine life
   // separately so forget revokes queued work even while no executor exists.
   const keyLifetimes = new Map<string, object>()
@@ -426,6 +427,8 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
   }
   async function readRow(key: string, s: State, force = false): Promise<boolean> {
     checkOperation(key)
+    const savingLaunch = pendingLaunchWrites.get(key)
+    if (savingLaunch) { await savingLaunch.catch(() => {}); checkOperation(key) }
     if (clock.now() - s.rowAt < DELIVERY_ROW_POLL_MS && s.row && !force) return true
     s.rowAt = clock.now()
     const ownership = currentOperation(key)?.ownership ?? operationOwnership(key, s)
@@ -438,10 +441,16 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
       refreshQueue(s)
       const queuedBeforeRead = captureQueuedInputLaunch([...s.queue.custody].map(seq => s.queue.items.get(seq)!))
       let readClient: DeliveryClient | undefined
-      const read = () => ad(key, s, 'get', client => {
-        readClient ??= client
-        return readClient.get({ instance_id: deps.instanceId(key) })
-      }, readClient)
+      const read = async () => {
+        const row = await ad(key, s, 'get', client => {
+          readClient ??= client
+          return readClient.get({ instance_id: deps.instanceId(key) })
+        }, readClient)
+        check()
+        await covered.observeLegacyLaunch(key, row, ownership.current)
+        check()
+        return row
+      }
       let row = await read()
       check()
       if (row.instance_id === deps.instanceId(key)) row = await qualifyOwnRowRead(row, read, {
@@ -1185,7 +1194,7 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
       states.delete(key); life.engineRunning(key, false)
       summaries.delete(key); life.forget(key); forgetting.delete(key)
     },
-    async stop() { stopped = true; const stoppingLife = life.stop(); for (const lifetime of keyLifetimes.values()) cancelOwnRowSettles(lifetime); keyLifetimes.clear(); for (const [key, s] of states) { s.stopped = true; cancelOwnRowSettles(s); if (s.timer !== undefined) clock.clearTimeout(s.timer); release(s); life.engineRunning(key, false) }; await Promise.allSettled([...states.values()].flatMap(s => s.busy ? [s.busy] : []).concat([...abandonTurns.values()])); await stoppingLife; states.clear(); summaries.clear() },
+    async stop() { stopped = true; const stoppingLaunchWrites = Promise.allSettled([...pendingLaunchWrites.values()]); const stoppingLife = life.stop(); for (const lifetime of keyLifetimes.values()) cancelOwnRowSettles(lifetime); keyLifetimes.clear(); for (const [key, s] of states) { s.stopped = true; cancelOwnRowSettles(s); if (s.timer !== undefined) clock.clearTimeout(s.timer); release(s); life.engineRunning(key, false) }; await Promise.allSettled([...states.values()].flatMap(s => s.busy ? [s.busy] : []).concat([...abandonTurns.values()])); await stoppingLife; await stoppingLaunchWrites; states.clear(); summaries.clear() },
     running: key => states.has(key),
     snapshot(key) {
       const s = states.get(key), k = s?.snapshot
@@ -1198,6 +1207,24 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
     },
     status: key => { const s = states.get(key); return s ? status(key, s) : undefined },
   }
+  // Session-manager can read pending while delivery is held for the launch.
+  // Pending reads and successful own resumes share the durable writer.
+  // Neither observation grants key authority or adds an AD call.
+  life.setLaunchObserver((key, observed) => {
+    if (stopped || forgetting.has(key)) return
+    let lifetime = keyLifetimes.get(key)
+    if (!lifetime) { lifetime = {}; keyLifetimes.set(key, lifetime) }
+    const current = () => !stopped && !forgetting.has(key) && keyLifetimes.get(key) === lifetime
+    const prior = pendingLaunchWrites.get(key)
+    const observation = observed.source === 'pending' ? { ...observed, row: { ...observed.row } } : { ...observed, binding: { ...observed.binding } }
+    const saving = (prior?.catch(() => {}) ?? Promise.resolve()).then(() => observation.source === 'pending'
+      ? covered.observeLegacyLaunch(key, observation.row, current)
+      : covered.observeResumedLaunch(key, observation.binding, observation.startedAfter, current))
+    pendingLaunchWrites.set(key, saving)
+    void saving.catch(error => { if (current()) deps.onError?.(key, error) }).finally(() => {
+      if (pendingLaunchWrites.get(key) === saving) pendingLaunchWrites.delete(key)
+    })
+  })
   life.setRelaunchObserver((key, row) => {
     const s = states.get(key)
     if (s) {

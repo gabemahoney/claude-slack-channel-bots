@@ -195,6 +195,8 @@ A delivery head with no progress for 300 seconds gets a notice naming its Slack 
 
 A previous typed send is held only while its receipt cannot be decided or its outcome is unknown. For an undecided receipt, the notice says CSCB keeps the message and checks it again. Once Busy Send is running in a launch started after the typed send, CSCB keeps checking the undecided receipt. As soon as a check decides it, CSCB records delivery or resends once itself, without another restart or Operator action. A receipt can miss a late take-in by a previous bot process, so this recovery can still duplicate a message.
 
+See the [debug log reference](../skills/debug-slack-channel-bots/SKILL.md#covered-delivery-is-held-or-unconfirmed) for `covered-legacy-held` branch details.
+
 Only an unknown outcome, including retained input-custody uncertainty, needs the Operator; its notice says CSCB will not resend automatically. Check the terminal and resolve any leftover draft first, then use `abandon-message` for the reviewed head if stopping local delivery is appropriate. Follow the [full procedure, command arguments and uncertain-answer checks](../skills/debug-slack-channel-bots/SKILL.md#abandoning-a-stuck-head); CSCB cannot check or clear the draft.
 
 ---

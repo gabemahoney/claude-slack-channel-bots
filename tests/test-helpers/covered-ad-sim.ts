@@ -2,7 +2,7 @@
  * neither a get nor a lookup advances the simulated agent's inbox. */
 import type { GetResult, SendKeysParams } from 'agent-director'
 import type { BusyDeliveryLookup, BusyDeliveryResult } from '../../src/ad-busy-send-types.ts'
-import { cannedBusyResult, cannedDeliveryLookup, errCallTimeout, errCantSend, makeStubCallLog, makeStubClient, type StubGetDeliveryParams } from './agent-director-stub.ts'
+import { adShapedRow, cannedBusyResult, cannedDeliveryLookup, errCallTimeout, errCantSend, makeStubCallLog, makeStubClient, type StubGetDeliveryParams } from './agent-director-stub.ts'
 
 export const AD_MESSAGE_BYTES = 8000
 export const AD_PROMPT_BYTES = 9600
@@ -96,7 +96,7 @@ export function makeCoveredAdSim(options: { row(): GetResult; now?: () => number
     return found ? cannedDeliveryLookup(found) : cannedDeliveryLookup(null, 'unknown')
   }
   const client = makeStubClient({ ...log,
-    getFn(params) { calls.push({ verb: 'get', at: now(), params: clone(params) }); return options.row() },
+    getFn(params) { calls.push({ verb: 'get', at: now(), params: clone(params) }); return adShapedRow(options.row()) },
     sendKeysFn, getDeliveryFn,
   })
   return {

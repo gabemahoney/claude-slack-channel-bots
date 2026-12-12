@@ -1423,7 +1423,6 @@ describe('b.x4j transcript-to-notice partial receipt guard', () => {
     const composition = await compose(), e = composition.e
     let r = composition.r
     try {
-      if (scope === 'launch-timestamp' || scope === 'timestamped-replay') e.p().row.launch_started_at = new Date(e.clock.now()).toISOString()
       await e.accept(partialReceiptText, 'alpha', scope === 'part' ? [partialReceiptText, 'later part'] : undefined)
       if (scope === 'item') await e.accept('later item')
       await e.tick(); await e.advance(ENTER_DELAY_MS + DELIVERY_ROW_POLL_MS)
@@ -1439,11 +1438,19 @@ describe('b.x4j transcript-to-notice partial receipt guard', () => {
       } else if (scope === 'session') {
         e.p().row.session_id = 'new-session'; await e.advance(DELIVERY_ROW_POLL_MS)
       } else if (scope === 'launch-timestamp') {
-        e.p().row.launch_started_at = new Date(e.clock.now()).toISOString(); await e.advance(DELIVERY_ROW_POLL_MS)
+        Object.assign(e.p().row, { state: 'pending', launch_started_at: new Date(e.clock.now()).toISOString() })
+        await e.advance(DELIVERY_ROW_POLL_MS)
+        e.p().row.state = 'waiting'; delete e.p().row.launch_started_at
+        await e.advance(DELIVERY_ROW_POLL_MS)
       } else {
-        if (scope === 'timestamped-replay') e.p().row.launch_started_at = new Date(e.clock.now()).toISOString()
+        if (scope === 'timestamped-replay') Object.assign(e.p().row, { state: 'pending', launch_started_at: new Date(e.clock.now()).toISOString() })
         await e.restartServer() // Evidence is rebuilt from journal + transcript.
         r = await composition.resetReporting()
+        if (scope === 'timestamped-replay') {
+          await e.tick()
+          e.p().row.state = 'waiting'; delete e.p().row.launch_started_at
+          await e.advance(DELIVERY_ROW_POLL_MS)
+        }
       }
       await e.until(() => e.records().some(record => record.kind === 'noticed'))
       await e.advance(DELIVERY_STUCK_AFTER_MS + DELIVERY_ROW_POLL_MS - e.clock.now())

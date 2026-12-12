@@ -186,7 +186,7 @@ describe('Agent Delivery switches preserve queued custody', () => {
     }
   })
 
-  test.each((['unsent', 'ambiguous sent'] as const).flatMap(pending => (['next_step', 'after_turn'] as const).map(timing => ({ pending, timing }))))('Typed to Busy Send resumes the Conversation with an $pending head, $timing', async ({ pending, timing }) => {
+  test.each((['unsent', 'plain sent', 'unknown outcome'] as const).flatMap(pending => (['next_step', 'after_turn'] as const).map(timing => ({ pending, timing }))))('Typed to Busy Send resumes the Conversation with an $pending head, $timing', async ({ pending, timing }) => {
     const composition = makeSwitchComposition('typed')
     const { h, key, persona } = composition
     let row = personaRow(h, key, { busy_send: 'not_covered', session_id: 'typed-switch-conversation' })
@@ -227,11 +227,14 @@ describe('Agent Delivery switches preserve queued custody', () => {
       expect(engine.records(key).filter(r => r.kind === 'delivered')).toEqual([
         expect.objectContaining({ seq: 1, part: 1, receipt: { path: engine.p(key).path, uuid: expect.any(String), offset: expect.any(Number) } }),
       ])
-      if (pending === 'ambiguous sent') {
+      if (pending !== 'unsent') {
         engine.p(key).autoReceipt = false; engine.p(key).up = true
         await engine.until(() => engine!.keyCalls(key).filter(c => c.params.key === 'Enter').length === 2)
         expect(engine.records(key).filter(r => r.kind === 'sent').map(r => [r.seq, 'part' in r ? r.part : undefined])).toEqual([[1, 1], [1, 2]])
       }
+      if (pending === 'unknown outcome') await engine.queue.append(key, { v: 1, kind: 'sent', seq: 1,
+        attempt: engine.queue.item(key, 1)!.nextAttempt, at: engine.clock.now(), unknown_outcome: true,
+        quarantine: { path: engine.root + '/synthetic-quarantine', line: 1 } })
       expect(engine.queue.openCount(key)).toBe(2)
       const beforeSwitch = structuredClone(h.stub.calls.sendKeysCalls), conversation = row.session_id
       h.config.personas = [{ ...persona, agent_delivery: 'busy_send' }]
@@ -246,7 +249,7 @@ describe('Agent Delivery switches preserve queued custody', () => {
       expect(row.session_id).toBe(conversation)
       expect(row.busy_send).toBe('covered')
       engine.p(key).up = true
-      if (pending === 'ambiguous sent') {
+      if (pending === 'unknown outcome') {
         await engine.advance(COVERED_DELIVERY_RETRY_MS * 3)
         expect(h.stub.calls.sendKeysCalls).toEqual(beforeSwitch)
         expect(engine.records(key).filter(r => r.kind === 'submitted' || r.kind === 'refused')).toEqual([])

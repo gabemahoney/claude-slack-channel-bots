@@ -269,6 +269,14 @@ export const SAMPLE_LAUNCH_START_DEFAULT = SAMPLE_LAUNCH_STARTS.fractional
 /** The row state that carries a launch start: the stub's own spelling of agent-director's `pending`. */
 const PENDING_ROW_STATE = 'pending'
 
+/** AD exposes launch_started_at only while pending, including scripted rows. */
+export function adShapedRow<T extends { state: string; launch_started_at?: string | null }>(row: T): T {
+  if (row.state === PENDING_ROW_STATE || !Object.hasOwn(row, 'launch_started_at')) return row
+  const copy = { ...row }
+  delete copy.launch_started_at
+  return copy
+}
+
 /**
  * Give `row` the default launch start when it reads `pending` and `overrides`
  * has no `launch_started_at` key (a key given as `undefined` or `null` is an

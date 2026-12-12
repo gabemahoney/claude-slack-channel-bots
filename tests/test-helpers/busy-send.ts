@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import type { GetResult } from 'agent-director'
 import type { CoveredClient, CoveredDeliveryStep, CoveredLegacyHoldKind } from '../../src/covered-delivery.ts'
 import type { AcceptedInput, DeliveryQueueOptions, SubmittedRecord } from '../../src/delivery-queue.ts'
-import { cannedGetResult, makeStubCallLog, makeStubClient, type StubClientOptions } from './agent-director-stub.ts'
+import { adShapedRow, cannedGetResult, makeStubCallLog, makeStubClient, type StubClientOptions } from './agent-director-stub.ts'
 import { createFakeClock } from './fake-clock.ts'
 import { injectedInput, makeQueue, readQueue } from './delivery-queue.ts'
 import { createQueueDeliveryReceiptReader } from '../../src/delivery-receipt.ts'
@@ -44,8 +44,9 @@ export async function makeBusyHarness(options: { fs?: DeliveryQueueOptions['fs']
     intent() { return queue.item('alpha', seq)!.records.find((r): r is SubmittedRecord => r.kind === 'submitted')! },
     resetAdapter() { adapter = module.createCoveredDelivery(adapterDeps()) },
     step(overrides: Partial<CoveredDeliveryStep> = {}) {
-      return adapter.step({ key: 'alpha', row, item: queue.item('alpha', seq)!, part: 1, readRow: () => read(), ready: () => ready,
-        client: async () => client as CoveredClient, call: (verb, run) => call(verb, run), delivered: () => { completions++ }, ...overrides })
+      return adapter.step({ key: 'alpha', row: adShapedRow(row), item: queue.item('alpha', seq)!, part: 1, readRow: async () => { const r = await read(); return r && adShapedRow(r) }, ready: () => ready,
+        client: async () => client as CoveredClient, call: (verb, run) => call(verb, run), delivered: () => { completions++ }, ...overrides,
+        ...(overrides.row ? { row: adShapedRow(overrides.row) } : {}) })
     },
     async restart() { await queue.stop(); queue = await makeQueue(root, { ...options, now: clock.now }); adapter = module.createCoveredDelivery(adapterDeps()) },
     async cleanup() { await queue.stop(); fs.rmSync(root, { recursive: true, force: true }) },

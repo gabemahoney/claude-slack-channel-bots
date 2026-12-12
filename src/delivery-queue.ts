@@ -142,6 +142,12 @@ export interface DeliveredRecord extends BaseRecord {
   kind: 'delivered'; part: number; at: number; receipt: { path: string; uuid?: string; offset?: number }
   ad?: { launch_token: string | null; session_id: string; evidence_kind: string | null }
 }
+/** Pending launch time, or conservative start bound of a successful own resume. */
+export interface LegacyLaunchObservedRecord extends BaseRecord {
+  kind: 'legacy-launch-observed'; at: number; instance_id: string; row_started_at: string; session_id: string
+  /** Absent on the original pending-row records. */
+  source?: 'resume-returned'
+}
 export interface RefusedRecord extends BaseRecord { kind: 'refused'; attempt: number; at: number }
 export interface ReplyReminderRecord extends BaseRecord {
   kind: 'reply-reminder'; at: number
@@ -164,8 +170,8 @@ export type HoldResolutionKind = 'released' | 'hold-withdrawn' | 'parked'
 const HOLD_RESOLUTION_KINDS: Readonly<Record<HoldOutcome, HoldResolutionKind>> = { released: 'released', withdrawn: 'hold-withdrawn', parked: 'parked' }
 const HOLD_OUTCOMES: readonly HoldOutcome[] = ['released', 'withdrawn', 'parked']
 export interface HoldResolutionRecord extends BaseRecord { kind: HoldResolutionKind; at: number }
-export type QueueRecord = AcceptedRecord | QueueKeyRecord | QueueAllocationRecord | QueueReactionKeyRecord | FixedRecord | WithdrawnRecord | SentRecord | UnknownSentRecord | SubmittedRecord | SubmissionBlockedRecord | DeliveredRecord | RefusedRecord | NoticedRecord | ReplyReminderRecord | HoldResolutionRecord | AbandonedRecord
-export type ItemRecord = AcceptedRecord | FixedRecord | WithdrawnRecord | SentRecord | UnknownSentRecord | SubmittedRecord | SubmissionBlockedRecord | DeliveredRecord | RefusedRecord | NoticedRecord | HoldResolutionRecord | AbandonedRecord
+export type QueueRecord = AcceptedRecord | QueueKeyRecord | QueueAllocationRecord | QueueReactionKeyRecord | FixedRecord | WithdrawnRecord | SentRecord | UnknownSentRecord | SubmittedRecord | SubmissionBlockedRecord | LegacyLaunchObservedRecord | DeliveredRecord | RefusedRecord | NoticedRecord | ReplyReminderRecord | HoldResolutionRecord | AbandonedRecord
+export type ItemRecord = AcceptedRecord | FixedRecord | WithdrawnRecord | SentRecord | UnknownSentRecord | SubmittedRecord | SubmissionBlockedRecord | LegacyLaunchObservedRecord | DeliveredRecord | RefusedRecord | NoticedRecord | HoldResolutionRecord | AbandonedRecord
 export interface QueueItem {
   accepted: AcceptedRecord; fixed?: FixedRecord; records: ItemRecord[]; delivered: boolean
   /** A withdrawn item stays `delivered: false`; see isQueueItemClosed. */
@@ -415,6 +421,7 @@ export function isQueueRecord(value: unknown): value is QueueRecord {
       return r.source === 'slack' ? isSlackKey(r.key) && str(r.channel) && str(r.via) : timestamp(r.ts) && str(r.sender) && r.key === undefined
     case 'fixed': return Array.isArray(r.parts) && r.parts.length > 0 && r.parts.every(p => str(p) && p !== '')
     case 'submitted': return positive(r.attempt) && positive(r.part) && number(r.at) && ['caller_uuid', 'delivery_request_id', 'instance_id', 'session_id'].every(k => str(r[k]) && r[k] !== '') && (r.launch_token === undefined || (str(r.launch_token) && r.launch_token !== ''))
+    case 'legacy-launch-observed': return positive(r.seq) && number(r.at) && (r.at as number) >= 0 && onlyKeys(r, ['v', 'kind', 'seq', 'at', 'instance_id', 'row_started_at', 'session_id', 'source']) && (r.source === undefined || r.source === 'resume-returned') && ['instance_id', 'row_started_at', 'session_id'].every(k => str(r[k]) && r[k] !== '') && Number.isFinite(Date.parse(r.row_started_at as string))
     case 'submission-blocked': return positive(r.attempt) && number(r.at) && str(r.reason)
     case 'withdrawn': return positive(r.seq) && number(r.at) && oneOf(WITHDRAWAL_REASONS, r.reason) && (r.reason === 'open-refused' ? oneOf(FUNGIBLE_CONDITIONS, r.failed_condition) : r.failed_condition === undefined) && onlyKeys(r, ['v', 'kind', 'seq', 'reason', 'at', 'failed_condition'])
     case 'sent':

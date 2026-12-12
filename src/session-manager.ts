@@ -11524,6 +11524,8 @@ async function launchCallWithWindow<T>(
   const keptOwnLaunch = ownLaunches.get(key)
   thisLaunchRows.delete(key)
   ownLaunches.delete(key)
+  const launchLife = deliveryLifecycle
+  const resumeBinding = verb === 'resume' ? launchLife?.rowBinding(key) : undefined
   const started: LaunchCallWindowRecord = { verb, startMs: _now() }
   launchCallWindows.set(key, started)
   let result: T
@@ -11538,7 +11540,14 @@ async function launchCallWithWindow<T>(
   }
   if (!ownRowRetryReadGoes(key) || !personaEligibleNow(key)) throw new PersonaEligibilityChanged()
   tellForcedLaunchObserver(key, { threw: false })
-  endLaunchCallWindow(key, started, LAUNCH_CALL_END_RETURNED)
+  const completed = endLaunchCallWindow(key, started, LAUNCH_CALL_END_RETURNED)
+  // Resume success reports a launch during this call, even if it reported in
+  // before the reply. Its start is a conservative bound, never an AD timestamp
+  // inferred from waiting. Only the pre-call full row supplies the binding.
+  if (completed && resumeBinding && launchLife === deliveryLifecycle && result && typeof result === 'object' &&
+      'instance_id' in result && result.instance_id === personaInstanceId(key) && result.instance_id === resumeBinding.instance_id) {
+    launchLife?.observeResumedLaunch(key, resumeBinding, started.startMs)
+  }
   return result
 }
 
@@ -11651,9 +11660,11 @@ function checkThisLaunchRowOnRead(key: string, reading: ThisLaunchRowReading, la
 }
 
 /** End `started`, persona `key`'s window, now, with `end`, while it is still the persona's latest. */
-function endLaunchCallWindow(key: string, started: LaunchCallWindowRecord, end: LaunchCallEnd): void {
+function endLaunchCallWindow(key: string, started: LaunchCallWindowRecord, end: LaunchCallEnd): LaunchCallWindowRecord | undefined {
   if (launchCallWindows.get(key) !== started) return
-  launchCallWindows.set(key, { ...started, endMs: _now(), end })
+  const completed = { ...started, endMs: _now(), end }
+  launchCallWindows.set(key, completed)
+  return completed
 }
 
 

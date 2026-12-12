@@ -12,7 +12,7 @@ import { createFakeClock } from './fake-clock.ts'
 import { makeQueue, injectedInput, readQueue } from './delivery-queue.ts'
 import { durableIo } from './durable-io.ts'
 import { closeDeliveryQueueReaders } from './delivery-reporting-lifetime.ts'
-import { cannedGetResult, makeStubClient, type CannedGetResult } from './agent-director-stub.ts'
+import { adShapedRow, cannedGetResult, makeStubClient, type CannedGetResult } from './agent-director-stub.ts'
 import { appendTranscript, codexPromptEntry, endedTurn, promptEntry, replyEntry, writeTranscript } from './working-row-panes.ts'
 
 export async function makeEngineHarness(options: { busySendTiming?: DeliveryEngineDeps['busySendTiming']; onInfo?(key: string, message: string): void; keys?: string[]; constants?: DeliveryEngineDeps['constants']; stateDir?: string; queue?: DeliveryQueue; queueFs?: DeliveryQueueOptions['fs']; configuredAgent?: 'claude' | 'codex'; clientFor?: DeliveryEngineDeps['clientFor']; isUp?: DeliveryEngineDeps['isUp']; isHeld?: DeliveryEngineDeps['isHeld']; onRow?: DeliveryEngineDeps['onRow']; inspectUpgrade?: DeliveryEngineDeps['inspectUpgrade']; refreshTranscript?: DeliveryEngineDeps['refreshTranscript']; onEvent?: DeliveryEngineDeps['onEvent']; onCoveredBlocked?: DeliveryEngineDeps['onCoveredBlocked']
@@ -67,7 +67,7 @@ export async function makeEngineHarness(options: { busySendTiming?: DeliveryEngi
     }
     state.row.transcript_status = 'present'
     const stub = makeStubClient({
-      getFn(params) { state.getHook?.(); calls.push({ key, verb: 'get', at: clock.now(), params }); return state.getError ?? state.row },
+      getFn(params) { state.getHook?.(); calls.push({ key, verb: 'get', at: clock.now(), params }); return state.getError ?? adShapedRow(state.row) },
       readPaneFn(params) { calls.push({ key, verb: 'read-pane', at: clock.now(), params }); state.reads++; state.readHook?.(); return state.paneError ?? { pane: state.pane ?? 'arbitrary terminal contents', pane_sha256: '' } },
       async sendKeysFn(params) {
         calls.push({ key, verb: 'send-keys', at: clock.now(), params: { ...params } }); order.push(`keys:${key}`)

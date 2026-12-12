@@ -10,10 +10,10 @@ import type { BusySendClient, BusyDeliveryResult, BusyDeliveryLookup, CantSendDe
 import type { DeliveryQueue, QueueItem, SentRecord, SubmittedRecord, UnknownSentRecord } from './delivery-queue.ts'
 import { AD_ERROR_CLASS_LAUNCH_FAILURE, cantSendDetailsOf, classifyAdError, isAdErrorInstance, isInvalidFlagsError, notPausableCauseOf } from './ad-error-class.ts'
 import { ErrSpawnNotPausable } from './agent-director-errors.ts'
-import type { CoveredReconnectRun } from './delivery-lifecycle.ts'
+import type { CoveredReconnectRun, DeliveryRowBinding, DeliveryRowObservation } from './delivery-lifecycle.ts'
 import { COVERED_RECONNECT_RECONCILE_MS, NOT_NOW_RETRY_MS } from './delivery-constants.ts'
 import { meetsAdFeatureVersion } from './ad-version-gate.ts'
-import { renderPersonaRef } from './persona-identity.ts'
+import { personaInstanceId, renderPersonaRef } from './persona-identity.ts'
 import { isLegacyInputCustodyReason, unresolvedInputBlocks } from './ad-input-custody.ts'
 import { OwnRowSettleCancelled } from './own-row-settle.ts'
 import { parseLaunchStart } from './pending-row.ts'
@@ -119,6 +119,9 @@ export interface CoveredDelivery {
   step(input: CoveredDeliveryStep): Promise<CoveredDeliveryAction>
   run(input: CoveredDeliveryRun): Promise<CoveredDeliveryAction>
   observeRow(key: string, row: GetResult): void
+  /** Save pending evidence before qualification can replace it with a ready row. */
+  observeLegacyLaunch(key: string, row: DeliveryRowObservation, current?: () => boolean): Promise<void>
+  observeResumedLaunch(key: string, binding: DeliveryRowBinding, startedAfter: number, current?: () => boolean): Promise<void>
   abandon(key: string, seq: number): void
   /** Latest non-final AD wait for this target's current submission, reporting only. */
   adWait(key: string, item: QueueItem, part: number): string | undefined
@@ -168,7 +171,7 @@ interface ResendAudit { intent: SubmittedRecord; pending: Set<string>; announced
 interface CoveredPersonaState {
   epoch: number; observation?: { session: string; covered: boolean }
   proven: Set<string>; parts: Map<string, CoveredPartState>; pairs: Map<string, CoveredPairState>
-  legacy: Set<string>; audits: Map<string, ResendAudit>; auditBuilt: Set<string>
+  legacy: Set<string>; legacyBranches: Set<string>; audits: Map<string, ResendAudit>; auditBuilt: Set<string>
 }
 interface CoveredStepControl { lookupOnly?: boolean; force?: boolean; reconcileBlocked?: boolean }
 
@@ -185,7 +188,7 @@ export function createCoveredDelivery(deps: {
   function state(key: string): CoveredPersonaState {
     let s = states.get(key)
     if (!s) {
-      s = { epoch: 0, proven: new Set(), parts: new Map(), pairs: new Map(), legacy: new Set(), audits: new Map(), auditBuilt: new Set() }
+      s = { epoch: 0, proven: new Set(), parts: new Map(), pairs: new Map(), legacy: new Set(), legacyBranches: new Set(), audits: new Map(), auditBuilt: new Set() }
       states.set(key, s)
     }
     return s
@@ -211,6 +214,34 @@ export function createCoveredDelivery(deps: {
     if (prior && (prior.session !== next.session || prior.covered !== next.covered)) { s.epoch++; s.proven.clear() }
     s.observation = next
   }
+  async function observeLegacyLaunch(key: string, row: DeliveryRowObservation, current?: () => boolean): Promise<void> {
+    checkDeliveryCurrent({ current })
+    const at = row.state === 'pending' ? parseLaunchStart(row.launch_started_at) : undefined
+    if (at === undefined || !row.instance_id || !row.started_at || !row.session_id) return
+    await saveLaunch(key, { instance_id: row.instance_id, started_at: row.started_at, session_id: row.session_id }, at, undefined, current)
+  }
+  async function observeResumedLaunch(key: string, binding: DeliveryRowBinding, startedAfter: number, current?: () => boolean): Promise<void> {
+    await saveLaunch(key, binding, startedAfter, 'resume-returned', current)
+  }
+  async function saveLaunch(key: string, binding: DeliveryRowBinding, at: number, source: 'resume-returned' | undefined, current?: () => boolean): Promise<void> {
+    checkDeliveryCurrent({ current })
+    if (!Number.isFinite(at) || at < 0 || binding.instance_id !== personaInstanceId(key) || !binding.session_id || parseLaunchStart(binding.started_at) === undefined) return
+    for (const item of deps.queue.items(key)) {
+      if (item.delivered || item.abandoned || item.withdrawn || !item.records.some(r => r.kind === 'sent' && 'session_id' in r && r.session_id === binding.session_id)) continue
+      if (item.records.some(r => r.kind === 'legacy-launch-observed' && r.at === at && r.source === source &&
+          r.instance_id === binding.instance_id && r.row_started_at === binding.started_at && r.session_id === binding.session_id)) continue
+      await deps.queue.append(key, { v: 1, kind: 'legacy-launch-observed', seq: item.accepted.seq, at,
+        instance_id: binding.instance_id, row_started_at: binding.started_at, session_id: binding.session_id, ...(source ? { source } : {}) }, current)
+      checkDeliveryCurrent({ current })
+    }
+  }
+  // Resume preserves started_at and session_id. Reuse changes that binding;
+  // a later send in a resumed row still needs an observation newer than itself.
+  function observedLaunch(item: QueueItem, row: GetResult): number | undefined {
+    const observations = item.records.flatMap(r => r.kind === 'legacy-launch-observed' && r.instance_id === row.instance_id &&
+      r.row_started_at === row.started_at && r.session_id === row.session_id ? [r.at] : [])
+    return observations.length ? Math.max(...observations) : undefined
+  }
   function liveInput(input: CoveredDeliveryStep): CoveredDeliveryStep {
     const owner = state(input.key), current = input.current
     return { ...input, current: () => states.get(input.key) === owner && current?.() !== false &&
@@ -219,7 +250,7 @@ export function createCoveredDelivery(deps: {
   async function readFresh(input: CoveredDeliveryStep): Promise<GetResult | undefined> {
     const row = await input.readRow()
     checkDeliveryCurrent(input)
-    if (row) observeRow(input.key, row)
+    if (row) { await observeLegacyLaunch(input.key, row, input.current); checkDeliveryCurrent(input); observeRow(input.key, row) }
     return row
   }
   function log(input: CoveredDeliveryStep, intent: SubmittedRecord, reason: string, info = false): boolean {
@@ -236,7 +267,7 @@ export function createCoveredDelivery(deps: {
     p.notified = true
     deps.notify?.(input.key, reason, undefined, input.item.accepted.seq)
   }
-  function legacyDecision(input: CoveredLegacyObservation): { held: boolean; receipt?: ReceiptObservation['receipt']; checked?: boolean; holdKind?: CoveredLegacyHoldKind } {
+  function legacyDecision(input: CoveredLegacyObservation): { held: boolean; receipt?: ReceiptObservation['receipt']; checked?: boolean; holdKind?: CoveredLegacyHoldKind; branch?: string } {
     const row = input.row
     const { item, part } = input
     // An unrefused intent takes only Pair lookup after a crash: its covered
@@ -246,23 +277,30 @@ export function createCoveredDelivery(deps: {
     const refused = new Set(item.records.flatMap(r => r.kind === 'refused' ? [r.attempt] : []))
     const blocks = new Set(item.records.flatMap(r => r.kind === 'submission-blocked' && isLegacyInputCustodyReason(r.reason) ? [r.attempt] : []))
     const sends = item.records.filter((r): r is SentRecord | UnknownSentRecord => r.kind === 'sent' && !refused.has(r.attempt) && (!('part' in r) || r.part === part))
-    if (item.unknownSend || sends.some(r => 'unknown_outcome' in r || blocks.has(r.attempt))) return { held: true, holdKind: 'unknown-outcome' }
-    if (sends.some(r => !('session_id' in r) || !r.session_id || !row.session_id)) return { held: true, holdKind: 'receipt-undecided' }
+    if (item.unknownSend || sends.some(r => 'unknown_outcome' in r)) return { held: true, holdKind: 'unknown-outcome', branch: 'unknown-outcome' }
+    if (sends.some(r => blocks.has(r.attempt))) return { held: true, holdKind: 'unknown-outcome', branch: 'custody-block' }
+    if (sends.some(r => !('session_id' in r) || !r.session_id || !row.session_id)) return { held: true, holdKind: 'receipt-undecided', branch: 'no-session' }
     const sameSession = sends.filter((r): r is SentRecord => 'session_id' in r && r.session_id === row.session_id)
     if (!sameSession.length) return { held: false }
     // AD's later Launch gates every same-session judgment. This is Typed's
     // receipt-gated retype rule, not positive proof that an old process exited.
-    const launch = parseLaunchStart(row.launch_started_at)
-    if (launch === undefined || sameSession.some(r => launch <= r.at)) return { held: true, holdKind: 'receipt-undecided' }
+    const launch = observedLaunch(item, row)
+    if (launch === undefined || sameSession.some(r => launch <= r.at)) return { held: true, holdKind: 'receipt-undecided', branch: 'no-observed-later-launch' }
     const observation = item.fixed ? deps.readLegacyReceipt?.(input) : undefined
     // Reuse Typed's exact match/credit rules; absence additionally needs a
     // complete valid JSONL read. Every undecided check can try the read again.
     if (observation?.receipt) return { held: false, receipt: observation.receipt, checked: true }
-    return { held: !observation?.complete, checked: true, holdKind: 'receipt-undecided' }
+    return { held: !observation?.complete, checked: true, holdKind: 'receipt-undecided', branch: 'receipt-unreadable' }
   }
-  function holdLegacy(input: CoveredLegacyObservation, kind: CoveredLegacyHoldKind = 'unknown-outcome'): CoveredDeliveryAction {
+  function holdLegacy(input: CoveredLegacyObservation, kind: CoveredLegacyHoldKind = 'unknown-outcome', branch = 'unknown-outcome'): CoveredDeliveryAction {
     checkDeliveryCurrent(input)
     const seen = state(input.key).legacy, id = queueItemId(input.item)
+    const branches = state(input.key).legacyBranches, branchId = id + '/' + branch
+    if (!branches.has(branchId)) {
+      branches.add(branchId)
+      const field = (value: string) => value.replace(/[^A-Za-z0-9_.:-]/g, char => '\\u' + char.charCodeAt(0).toString(16).padStart(4, '0'))
+      deps.info?.(input.key, `covered-legacy-held: persona=${field(input.key)} seq=${input.item.accepted.seq} ts=${field(input.item.accepted.ts)} branch=${branch}`)
+    }
     if (!seen.has(id)) {
       seen.add(id)
       const reason = buildCoveredLegacyHeldLog(input.item)
@@ -277,7 +315,7 @@ export function createCoveredDelivery(deps: {
     if (!isCoveredRow(input.row) || input.item.abandoned || coveredSubmittedFor(input.item, input.part)) return false
     const decision = legacyDecision(input)
     if (!decision.held) return false
-    holdLegacy(input, decision.holdKind)
+    holdLegacy(input, decision.holdKind, decision.branch)
     return true
   }
   function reportDurableHold(input: Pick<CoveredDeliveryStep, 'key' | 'item' | 'current'> & { row?: GetResult }): boolean {
@@ -531,7 +569,7 @@ export function createCoveredDelivery(deps: {
     if (!isCoveredRow(fresh)) return 'legacy'
     if (!allProven(key)) return 'waiting'
     const legacy = legacyDecision({ ...input, row: fresh })
-    if (legacy.held) return holdLegacy(input, legacy.holdKind)
+    if (legacy.held) return holdLegacy(input, legacy.holdKind, legacy.branch)
     if (legacy.receipt) {
       const receipt = legacy.receipt
       await deps.queue.append(key, { v: 1, kind: 'delivered', seq: item.accepted.seq, part, at: deps.now(),
@@ -561,9 +599,9 @@ export function createCoveredDelivery(deps: {
     const refusedAttempts = new Set(item.records.flatMap(r => r.kind === 'refused' ? [r.attempt] : []))
     const legacySends = item.records.filter((r): r is SentRecord => r.kind === 'sent' && !('unknown_outcome' in r) && r.part === part && !refusedAttempts.has(r.attempt))
     const retargeted = legacySends.some(r => r.session_id === beforeSend.session_id && r.session_id !== fresh.session_id)
-    const launch = parseLaunchStart(beforeSend.launch_started_at)
+    const launch = observedLaunch(item, beforeSend)
     const oldLife = legacy.checked && (launch === undefined || legacySends.some(r => r.session_id === beforeSend.session_id && launch <= r.at))
-    if (!beforeSend.session_id || retargeted || oldLife) { await refused(input, intent); return holdLegacy(input, 'receipt-undecided') }
+    if (!beforeSend.session_id || retargeted || oldLife) { await refused(input, intent); return holdLegacy(input, 'receipt-undecided', !beforeSend.session_id ? 'no-session' : 'no-observed-later-launch') }
     return dispatch(input, intent, retry)
   }
   async function dispatch(input: CoveredDeliveryStep, intent: SubmittedRecord, retry: CoveredPartState): Promise<CoveredDeliveryAction> {
@@ -606,8 +644,13 @@ export function createCoveredDelivery(deps: {
     }
   }
   async function step(raw: CoveredDeliveryStep, control: CoveredStepControl = {}): Promise<CoveredDeliveryAction> {
-    const input = liveInput(raw), { key, item, part, row } = input
-    checkDeliveryCurrent(input); observeRow(key, row)
+    let input = liveInput(raw)
+    checkDeliveryCurrent(input)
+    await observeLegacyLaunch(input.key, input.row, input.current)
+    checkDeliveryCurrent(input)
+    input = { ...input, item: { ...input.item, records: deps.queue.item(input.key, input.item.accepted.seq)?.records ?? input.item.records } }
+    const { key, item, part, row } = input
+    observeRow(key, row)
     const intent = coveredSubmittedFor(item, part)
     if (reportLegacyHold(input)) return 'blocked'
     if (coveredItemBlocked(item) && !control.reconcileBlocked) { reportDurableHold(input); return 'blocked' }
@@ -733,7 +776,7 @@ export function createCoveredDelivery(deps: {
       deps.queue.items(input.key).some(hasUnresolvedCoveredCustody) ? 'blocked' : 'legacy'
   }
   return {
-    step, run, observeRow, reportLegacyHold, reportDurableHold,
+    step, run, observeRow, observeLegacyLaunch, observeResumedLaunch, reportLegacyHold, reportDurableHold,
     adWait(key) {
       const pair = pairsFor(key).find(pairNeedsCompletion)
       return pair ? state(key).pairs.get(coveredPairId(pair.intent))?.wait : undefined
@@ -755,6 +798,7 @@ export function createCoveredDelivery(deps: {
       }
       for (let part = 1; part <= (item.fixed?.parts.length ?? 1); part++) s.parts.delete(partId(item, part))
       s.legacy.delete(queueItemId(item))
+      for (const id of s.legacyBranches) if (id.startsWith(queueItemId(item) + '/')) s.legacyBranches.delete(id)
     },
     forget(key) { states.delete(key) },
   }
