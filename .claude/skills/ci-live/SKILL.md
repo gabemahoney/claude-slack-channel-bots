@@ -81,9 +81,9 @@ installed Google Chrome, headless; no browser download):
    raw Docker inspection. If the base is confirmed missing, `/ci` builds
    it when its prerequisites pass; inspect it again through the wrapper
    before continuing. A later `/ci` gate failure is still a failure.
-   `/ci` admission FAILs stale runtime/client pins, digest or cached-base
-   mismatch and any failed latest lookup; there is no warning, offline path
-   or override. Follow [the strict-check failure codes and recovery](../../../docker/README.md#strict-latest-agent-director-check):
+   `/ci` admission FAILs unpublished runtime/client pins, digest or cached-base
+   mismatch and any failed pinned-release lookup; there is no warning, offline path
+   or override. Follow [the strict-check failure codes and recovery](../../../docker/README.md#pinned-agent-director-release-check):
    update/commit pins and rebuild the base, or restore lookup access and retry
    later. This live run's staged-binary check does not replace that gate.
    Then fetch the binary both

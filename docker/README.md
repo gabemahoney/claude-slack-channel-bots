@@ -36,7 +36,7 @@ cache as a separate image and don't get invalidated on every CSCB source edit.
 
 - **The candidate test image** (`docker/Dockerfile.test.candidate`,
   `FROM cscb-ci-base:v11`) — the explicit `/ci --ad-candidate-dist` overlay.
-  Its base passes the same strict latest/provenance gate before the candidate
+  Its base passes the same pinned-release/provenance gate before the candidate
   is installed; its verdict remains selective and cannot satisfy a release gate.
 
 - **The heavy run's image** (`docker/Dockerfile.real-agent`,
@@ -337,11 +337,14 @@ against Anthropic's direct endpoint.
 `/ci-live` never reads the host's `ANTHROPIC_*`: its container gets them from
 `CI_ANTHROPIC_*` (see [Secrets](#secrets) below).
 
-## Strict latest agent-director check
+## Pinned agent-director release check
 
 Every `/ci` admission validates the tree's literal runtime and client pins,
-even with a cached base, for full, selective, injected and candidate runs. It compares
-`AD_VERSION` with GitHub Latest and `AD_CLIENT_VERSION` with npm `latest`,
+even with a cached base, for full, selective, injected and candidate runs. It verifies
+the GitHub release by tag `v<AD_VERSION>` and npm's
+`agent-director/<AD_CLIENT_VERSION>` version metadata. A GitHub pre-release
+is allowed; a draft is refused. The npm dist-tag does not matter, and a newer
+AD release does not invalidate a published pin. The check
 peels the release tag to `AD_COMMIT`, compares the binary/admin asset digests,
 hashes the installer at that commit, and verifies the npm tarball's registry
 and lockfile integrity and pinned SHA-256.
@@ -373,7 +376,7 @@ for the preferred configuration, or `gh auth login --hostname github.com`
 for the default fallback, then repeat its status check. Complete sign-in in
 your own terminal; do not display, copy or paste a token into chat.
 
-Each successful check requests the latest release, npm metadata, tag ref,
+Each successful check requests the pinned release by tag, npm version metadata, tag ref,
 each annotated-tag level, installer and npm tarball. Fallback adds at most
 one repeated GitHub request and one provider invocation (which may try both
 `gh` configurations); anonymous success makes only the original requests.
@@ -400,30 +403,32 @@ test image builds. A mismatched existing base FAILs; it is not silently rebuilt.
 
 `/publish prepare` runs the same fresh lookup and present-base check after
 preflight and before any version change, pack, commit, tag or manifest.
-`SR-2.8 (latest agent-director)`, exit **16**, is fatal even after a passing
+`SR-2.8 (pinned agent-director release)`, exit **16**, is fatal even after a passing
 `/ci`. It does not change the host compatibility floor or install AD on the host.
 
 | Failure code | Meaning | Operator recovery |
 |---|---|---|
 | `PINS_UNREADABLE`, `PINS_INVALID` | Missing, unreadable or malformed pin sources. | Restore the Dockerfile, package and lockfile; use exact released versions and complete digests. |
 | `PACKAGE_PIN_MISMATCH`, `LOCK_PIN_MISMATCH` | Docker, package or lockfile client identity disagrees. | Update and commit the exact client dependency, lock entry/integrity and Docker client pins together. |
-| `RUNTIME_NOT_LATEST`, `CLIENT_NOT_LATEST` | The pinned release differs from GitHub Latest or npm `latest`, including a pin ahead of latest. | Update and verify the runtime/client pins together, bump the base tag, commit and rebuild. |
+| `RUNTIME_NOT_PUBLISHED` | GitHub release-by-tag returned 404: the pinned tag has no published release, or only a draft. | Publish the pinned AD release, then retry; a pre-release is sufficient. |
+| `CLIENT_NOT_PUBLISHED` | npm returned 404 for the pinned client version. | Publish that client version under any dist-tag, then retry. |
 | `COMMIT_MISMATCH` | The peeled release tag differs from `AD_COMMIT`. | Verify the release tag's commit and update the complete pin set before rebuilding. |
 | `RELEASE_DIGEST_MISMATCH`, `INSTALLER_DIGEST_MISMATCH` | Release asset metadata or installer bytes disagree with a runtime pin. | Verify provenance and update the affected pins together; rebuild the base. |
 | `CLIENT_INTEGRITY_MISMATCH`, `CLIENT_DIGEST_MISMATCH` | npm tarball bytes disagree with registry/lock integrity or the client SHA-256 pin. | Verify the published client and update the exact package, lock and Docker pins; rebuild. |
 | `GITHUB_CREDENTIAL_MISSING` | GitHub refused anonymous access and no `gh` sign-in was found, including a failed, empty or deadline-expired lookup. | Sign `gh` in to GitHub as above and check `gh auth status`, or retry after the anonymous allowance resets. |
 | `GITHUB_CREDENTIAL_INVALID` | The `gh` sign-in gave an unusable credential. | Sign `gh` in to GitHub again. |
 | `GITHUB_CREDENTIAL_REJECTED` | GitHub refused the `gh` sign-in with HTTP 401. | Sign `gh` in to GitHub again and check `gh auth status`. |
-| `HTTP_FAILED`, `HTTP_STATUS`, `HTTP_TIMEOUT`, `HTTP_BODY_TOO_LARGE`, `METADATA_INVALID` | A required lookup failed or its answer could not be validated; signed-in HTTP 403/429 remains `HTTP_STATUS`. | Restore GitHub/npm access or wait for service/rate-limit recovery, then retry. Do not bypass validation or accept unverified bytes. |
+| `METADATA_INVALID` | A release or npm record is malformed, names another version (`tag_name` / `version`), or identifies a draft. | Verify the pinned version's published metadata; retry only once it is valid. |
+| `HTTP_FAILED`, `HTTP_STATUS`, `HTTP_TIMEOUT`, `HTTP_BODY_TOO_LARGE` | A required lookup failed; signed-in HTTP 403/429 remains `HTTP_STATUS`. | Restore GitHub/npm access or wait for service/rate-limit recovery, then retry. Do not bypass validation or accept unverified bytes. |
 | `BASE_RECORD_READ_FAILED`, `BASE_RECORD_INVALID`, `BASE_RECORD_MISMATCH` | The cached, appearing or just-built base has missing, unreadable, malformed or mismatched provenance. | Restore Docker access if needed and rebuild the pinned base through `scripts/ci-base-build.sh`; rerun only once it matches the tree. |
 
-The `signed-in` diagnostic marker means the latest check had entered signed-in
+The `signed-in` diagnostic marker means the pinned-release check had entered signed-in
 access; it can also accompany a later validation or npm failure and does not
 mean npm received the credential. All existing provenance and pin checks
 remain strict under either access mode.
 
-On each AD release, CI stays blocked until the updated pins and base are
-ready. Follow [the base bump procedure](#when-to-bump-the-base-image-version);
+When changing the AD pins, verify the published release and follow
+[the base bump procedure](#when-to-bump-the-base-image-version);
 retry lookup failures after their cause clears. The driving publish skill
 relays the diagnostic verbatim and leaves recovery to the operator.
 
@@ -2944,7 +2949,7 @@ bun scripts/sched-lanes/sched-lanes.ts FULL_40_HEX_COMMIT --output /absolute/run
 ```
 
 `--dry-run` does the public runtime-latest lookup and prepares contexts, but
-submits nothing. Real submission first passes the same strict latest-AD check
+submits nothing. Real submission first passes the same pinned AD release check
 as `/ci`. An admission failure submits nothing. The default parts are
 `bursts,heavy,codex`; `--parts bursts` or `--parts bursts,heavy` can prove a
 subset, but without script selectors overall PASS always requires all three parts.
@@ -3152,7 +3157,7 @@ The collab1 Codex part remains on released AD with its own login and is
 reported as not on the candidate. Its existing coverage requirements still
 apply without script selection; no candidate artifacts are sent to collab1.
 
-The strict latest-released-AD admission check (`strictLatestAd`) is unchanged.
+The pinned AD release admission check (`strictLatestAd`) also applies.
 A candidate run, even with all parts passing, never replaces the ordinary
 release gate.
 

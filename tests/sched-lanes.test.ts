@@ -10,13 +10,14 @@ import * as planApi from '../scripts/sched-lanes/plan.ts'
 import { assertCoverage, commitModules, fullCommit, jobTimeout, makePlan, selectedParts, type Plan } from '../scripts/sched-lanes/plan.ts'
 import { archiveCommit, prepareContexts, treeDigest, baseDockerfile, imageDockerfile, pidBoundEntrypoint, preparationEnv } from '../scripts/sched-lanes/context.ts'
 import { jobContext, jobName, newState, placementProblem, recordedIsolation, runJobs, saveJson, submitArgs, type RunState, type Scheduler, type Status } from '../scripts/sched-lanes/scheduler.ts'
-import { admitAndRun, collect, execute, hasRedaction, parseArgs, parseMergeArgs, runSchedLanes, writeVerdict } from '../scripts/sched-lanes/sched-lanes.ts'
+import { admitAndRun, collect, execute, hasRedaction, parseArgs, parseMergeArgs, runSchedLanes, strictLatestAd, writeVerdict } from '../scripts/sched-lanes/sched-lanes.ts'
 import { mergeVerdict, laneProblems, type Evidence } from '../scripts/sched-lanes/verdict.ts'
 import { burstIntegrityProblems } from '../scripts/sched-lanes/integrity.ts'
 import { CODEX_CI_ARGS, collectCollab, readCollabEvidence, proveCollabCommit, COLLAB_PROOF_PATHS, remoteDirectory, scanCopiedFiles, sshArgs, stageCollabKit, startCollab } from '../scripts/sched-lanes/collab1.ts'
 import { buildBase, remoteFailureReason, requireKeylessEnvironment, verifyModel } from '../scripts/sched-lanes/collab1-remote.ts'
 import { runCollabPart } from '../scripts/sched-lanes/collab1-part.ts'
 import { makeResults } from './test-helpers/ci-run.ts'
+import { adJson, makeAdLatestFixture, AD_FIXTURE_OTHER_VERSION } from './test-helpers/ad-latest.ts'
 import { scrubDiagnosticText } from './real-agent/ai-failure-diagnostics.ts'
 import { BURST_HOSTS, BURST_HOST_MUTEX, BURST_ISOLATION, BURST_PARALLEL_LIMIT, CODEX_MODEL, PARTS, type BurstIsolation } from '../scripts/sched-lanes/settings.ts'
 import { assertNoLeak, fakeToken, writtenFile } from './test-helpers/credentials.ts'
@@ -492,7 +493,7 @@ describe('submit-once host lanes', () => {
     expect(f.submissions).toHaveLength(20)
     expect([...f.statuses.values()].every(status => status.terminal && status.exit_code === null && status.build_exit_code === 22)).toBe(true)
   })
-  test('strict latest failure precedes every submit; success runs once across resume', async () => {
+  test('pinned AD failure precedes every submit; success runs once across resume', async () => {
     const s = state(), output = scratch(), f = fake(s, output); s.latestChecked = false
     let checks = 0
     await expect(admitAndRun(output, repo, s, f.scheduler, () => {}, async () => { checks++; throw new Error('stale AD') })).rejects.toThrow('stale AD')
@@ -500,6 +501,57 @@ describe('submit-once host lanes', () => {
     await admitAndRun(output, repo, s, f.scheduler, () => {}, async () => { checks++ })
     await admitAndRun(output, repo, s, f.scheduler, () => {}, async () => { throw new Error('second lookup') })
     expect(checks).toBe(2)
+  })
+})
+
+describe('b.gwp pinned AD scheduler admission', () => {
+  async function fixture(prerelease = false) {
+    const tree = scratch(), f = makeAdLatestFixture({ prerelease })
+    mkdirSync(join(tree, 'scripts/lib'), { recursive: true })
+    mkdirSync(join(tree, 'docker'))
+    writeFileSync(join(tree, 'docker/Dockerfile.test.base'), f.sources.dockerfile)
+    writeFileSync(join(tree, 'package.json'), f.sources.packageJson)
+    writeFileSync(join(tree, 'bun.lock'), f.sources.lockfile)
+    // Retain the caller's dynamic import and the real check. Only its network
+    // and clock are replaced, in this scratch tree's adapter module.
+    const libPath = join(tree, 'scripts/lib/ad-latest.ts')
+    writeFileSync(libPath, `
+import { checkLatestAd as check, parseAdPins, formatAdCheckError } from ${JSON.stringify(join(repo, 'scripts/lib/ad-latest.ts'))}
+import { makeAdLatestFixture } from ${JSON.stringify(join(repo, 'tests/test-helpers/ad-latest.ts'))}
+import { createFakeClock } from ${JSON.stringify(join(repo, 'tests/test-helpers/fake-clock.ts'))}
+export { parseAdPins, formatAdCheckError }
+export const f = makeAdLatestFixture({ prerelease: ${prerelease} })
+export const fetchReleasedAd = f.fetchAd
+export const checkLatestAd = pins => check(pins, { fetchAd: f.fetchAd, clock: createFakeClock() })
+`)
+    const lib: { f: ReturnType<typeof makeAdLatestFixture> } = await import(libPath)
+    return { tree, f: lib.f }
+  }
+
+  test.each([true, false])('admits pinned prerelease=%s while npm latest is older', async prerelease => {
+    const { tree, f } = await fixture(prerelease)
+    if (!prerelease) f.routes.set(f.latestUrls.release, { status: 200, body: adJson(f.release) })
+    await strictLatestAd(tree)
+    expect(f.requests.map(r => r.url)).toEqual([f.urls.release, f.urls.npm, f.urls.ref, f.urls.tag, f.urls.installer, f.urls.tarball])
+    assertNoLeak({ requests: f.requests.map(r => r.url) })
+  })
+
+  test.each(['release', 'npm', 'pins'] as const)('%s mismatch names pinned AD admission and stops before submission', async key => {
+    const { tree, f } = await fixture()
+    if (key === 'pins') writeFileSync(join(tree, 'package.json'), f.sources.packageJson.replace(f.pins.clientVersion, AD_FIXTURE_OTHER_VERSION))
+    else f.routes.set(f.urls[key], { status: 200, body: adJson(key === 'release'
+      ? { ...f.release, tag_name: `v${AD_FIXTURE_OTHER_VERSION}` }
+      : { ...f.npm, version: AD_FIXTURE_OTHER_VERSION }) })
+    const s = state(), output = scratch(), calls: string[] = []
+    s.latestChecked = false
+    let caught: unknown
+    try { await admitAndRun(output, tree, s, forbiddenScheduler(calls), () => {}) } catch (error) { caught = error }
+    expect(caught).toBeInstanceOf(Error)
+    expect((caught as Error).message).toBe('Pinned AD admission: ' + (key === 'pins'
+      ? 'PACKAGE_PIN_MISMATCH: pins' : key === 'release' ? 'METADATA_INVALID: github-release: tag_name' : 'METADATA_INVALID: npm-metadata: version'))
+    expect(s.latestChecked).toBe(false)
+    expect(calls).toEqual([])
+    assertNoLeak(caught)
   })
 })
 
@@ -1561,7 +1613,7 @@ describe('AD candidate overlay regression', () => {
     expect(f.mergeCalls).not.toContain('submit'); expect(f.mergeCalls).not.toContain('wait')
     assertNoLeak({ result, verdict, report })
   }, SLOW_DRIVER_CASE_TIMEOUT_MS)
-  test('candidate mode preserves strict latest admission before submissions', async () => {
+  test('candidate mode preserves pinned AD admission before submissions', async () => {
     const f = await candidateFixture(tree => {
       const path = join(tree, 'scripts/lib/ad-latest.ts'), source = readFileSync(path, 'utf8')
       const declaration = 'export function parseAdPins('
@@ -3091,7 +3143,7 @@ describe('kit refusal literal reporting', () => {
 
     test.each(['archived exception', 'embedded git error', 'embedded latest-AD error', 'forged collab1 proof'] as const)('hides %s on every surface (selective=' + selective + ')', async kind => {
       const token = fakeToken('', 'commit-refusal'), text = kind === 'embedded git error' ? `git ${token} failed (exit 1)`
-        : kind === 'embedded latest-AD error' ? `Latest AD admission: ${token}`
+        : kind === 'embedded latest-AD error' ? `Pinned AD admission: ${token}`
         : kind === 'forged collab1 proof' ? `collab1 proof ${token}` : `Unknown or duplicate burst selection: ${token}`
       const declaration = 'export function matrixPlan(latest: string, gates: string[], heavyNames: readonly string[]): MatrixJob[] {'
       const f = await refusalFixture(tree => editMatrix(tree, declaration, `${declaration} throw new Error(${JSON.stringify(text)})`))

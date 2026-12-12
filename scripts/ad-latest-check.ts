@@ -17,7 +17,7 @@ export interface AdLatestCliDeps {
   writeStderr(text: string): void
 }
 export const AD_LATEST_CHECK_EXIT = 16
-export const AD_LATEST_CHECK_SR = 'SR-2.8 (latest agent-director)'
+export const AD_LATEST_CHECK_SR = 'SR-2.8 (pinned agent-director release)'
 export function adLatestFailureLine(error: AdCheckError): string {
   const recovery = adCredentialFailureReason(error.code) ?? 'update and commit pins or restore lookup access, rebuild the base when appropriate, and rerun the entire /ci/prepare path'
   return `${AD_LATEST_CHECK_SR}: ${formatAdCheckError(error)}; ${recovery}`
@@ -43,7 +43,7 @@ export async function runAdLatestCheck(deps: AdLatestCliDeps): Promise<0 | 16> {
     const compared = compareBaseAdRecord(pins.value, read.bytes)
     if (!compared.ok) return fail(compared.error)
   } catch { return fail({ code: 'BASE_RECORD_READ_FAILED', source: 'base' }) }
-  deps.writeStdout('Latest released agent-director and base identity verified\n')
+  deps.writeStdout('Pinned agent-director release and base identity verified\n')
   return 0
 }
 if (import.meta.main) {

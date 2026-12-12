@@ -110,17 +110,17 @@ export function realScheduler(home: string): Scheduler {
   }
 }
 
-/** The same strict pin/release check as ad-latest-check.ts and /ci admission.
+/** The same pinned agent-director release check as ad-latest-check.ts and /ci admission.
  * No local base image is involved: the generated remote image checks its pins.
  */
 export async function strictLatestAd(tree: string): Promise<void> {
   const lib: typeof import('../lib/ad-latest.ts') = await import(pathToFileURL(join(tree, 'scripts/lib/ad-latest.ts')).href)
   const pins = lib.parseAdPins({ dockerfile: readFileSync(join(tree, 'docker/Dockerfile.test.base'), 'utf8'),
     packageJson: readFileSync(join(tree, 'package.json'), 'utf8'), lockfile: readFileSync(join(tree, 'bun.lock'), 'utf8') })
-  if (!pins.ok) throw new Error(`Latest AD admission: ${lib.formatAdCheckError(pins.error)}`)
+  if (!pins.ok) throw new Error(`Pinned AD admission: ${lib.formatAdCheckError(pins.error)}`)
   const result = await lib.checkLatestAd(pins.value, { fetchAd: lib.fetchReleasedAd,
     clock: { now: () => Date.now(), setTimeout: (fn, ms) => setTimeout(fn, ms), clearTimeout: handle => clearTimeout(handle as ReturnType<typeof setTimeout>) } })
-  if (!result.ok) throw new Error(`Latest AD admission: ${lib.formatAdCheckError(result.error)}`)
+  if (!result.ok) throw new Error(`Pinned AD admission: ${lib.formatAdCheckError(result.error)}`)
 }
 export async function resolveLatest(tree: string): Promise<string> {
   // Historical proof commits predate an exported resolver. Read their exact

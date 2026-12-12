@@ -1,4 +1,4 @@
-/** Released AD provenance. Importing this module performs no I/O. */
+/** Pinned agent-director release provenance. Importing this module performs no I/O. */
 import { createHash } from 'node:crypto'
 
 export interface AdPins {
@@ -9,7 +9,7 @@ export interface AdPins {
 export interface AdPinSources { readonly dockerfile: string; readonly packageJson: string; readonly lockfile: string }
 export type AdCheckCode = 'PINS_UNREADABLE' | 'PINS_INVALID' | 'PACKAGE_PIN_MISMATCH' | 'LOCK_PIN_MISMATCH'
   | 'HTTP_FAILED' | 'HTTP_STATUS' | 'HTTP_TIMEOUT' | 'HTTP_BODY_TOO_LARGE' | 'METADATA_INVALID'
-  | 'RUNTIME_NOT_LATEST' | 'CLIENT_NOT_LATEST' | 'COMMIT_MISMATCH' | 'RELEASE_DIGEST_MISMATCH'
+  | 'RUNTIME_NOT_PUBLISHED' | 'CLIENT_NOT_PUBLISHED' | 'COMMIT_MISMATCH' | 'RELEASE_DIGEST_MISMATCH'
   | 'INSTALLER_DIGEST_MISMATCH' | 'CLIENT_INTEGRITY_MISMATCH' | 'CLIENT_DIGEST_MISMATCH'
   | 'BASE_RECORD_READ_FAILED' | 'BASE_RECORD_INVALID' | 'BASE_RECORD_MISMATCH'
   | 'GITHUB_CREDENTIAL_MISSING' | 'GITHUB_CREDENTIAL_INVALID' | 'GITHUB_CREDENTIAL_REJECTED'
@@ -52,8 +52,8 @@ export const AD_BASE_RECORD_MAX_BYTES = 16_384
 /** Shared with the CI runner's credential validation and output scans. */
 export const SECRET_MIN_LENGTH = 8
 const API = 'https://api.github.com/repos/gabemahoney/agent-director'
-export const AD_GITHUB_LATEST_URL = `${API}/releases/latest`
-export const AD_NPM_LATEST_URL = 'https://registry.npmjs.org/agent-director/latest'
+export const adGitHubReleaseUrl = (version: string) => `${API}/releases/tags/v${version}`
+export const adNpmVersionUrl = (version: string) => `https://registry.npmjs.org/agent-director/${version}`
 export const AD_BASE_RECORD_PATH = '/opt/agent-director/client/release.json'
 const VERSION = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/
 const COMMIT = /^[0-9a-f]{40}$/
@@ -136,6 +136,7 @@ function json(bytes: Uint8Array): Record<string, any> | undefined {
 }
 class CheckFailure { constructor(readonly error: AdCheckError) {} }
 
+/** Verify the pinned agent-director release, including published pre-releases. */
 export async function checkLatestAd(pins: AdPins, deps: AdLatestDeps): Promise<AdCheckResult<LatestAdEvidence>> {
   const deadline = deps.clock.now() + AD_LATEST_DEADLINE_MS
   let githubCredential: string | undefined
@@ -153,7 +154,12 @@ export async function checkLatestAd(pins: AdPins, deps: AdLatestDeps): Promise<A
       githubCredential = credential
       result = await request(url, source, max, deadline, deps, githubCredential)
     }
-    if (!result.ok) throw new CheckFailure(result.error)
+    if (!result.ok) {
+      const code = result.error.code === 'HTTP_STATUS' && result.error.status === 404
+        ? source === 'github-release' ? 'RUNTIME_NOT_PUBLISHED' : source === 'npm-metadata' ? 'CLIENT_NOT_PUBLISHED' : result.error.code
+        : result.error.code
+      throw new CheckFailure({ ...result.error, code })
+    }
     return result.value
   }
   const metadata = async (url: string, source: AdCheckSource): Promise<Record<string, any>> => {
@@ -161,12 +167,12 @@ export async function checkLatestAd(pins: AdPins, deps: AdLatestDeps): Promise<A
     return value ?? refuse('METADATA_INVALID', source)
   }
   try {
-    const release = await metadata(AD_GITHUB_LATEST_URL, 'github-release')
-    if (release.draft !== false || release.prerelease !== false || typeof release.tag_name !== 'string' || !VERSION.test(release.tag_name.slice(1)) || release.tag_name[0] !== 'v') refuse('METADATA_INVALID', 'github-release')
-    if (release.tag_name !== `v${pins.version}`) refuse('RUNTIME_NOT_LATEST', 'github-release')
-    const npm = await metadata(AD_NPM_LATEST_URL, 'npm-metadata')
+    const release = await metadata(adGitHubReleaseUrl(pins.version), 'github-release')
+    if (release.draft !== false || typeof release.prerelease !== 'boolean' || typeof release.tag_name !== 'string' || !VERSION.test(release.tag_name.slice(1)) || release.tag_name[0] !== 'v') refuse('METADATA_INVALID', 'github-release')
+    if (release.tag_name !== `v${pins.version}`) refuse('METADATA_INVALID', 'github-release', 'tag_name')
+    const npm = await metadata(adNpmVersionUrl(pins.clientVersion), 'npm-metadata')
     if (npm.name !== 'agent-director' || typeof npm.version !== 'string' || !VERSION.test(npm.version)) refuse('METADATA_INVALID', 'npm-metadata')
-    if (npm.version !== pins.clientVersion) refuse('CLIENT_NOT_LATEST', 'npm-metadata')
+    if (npm.version !== pins.clientVersion) refuse('METADATA_INVALID', 'npm-metadata', 'version')
     const tarballUrl = `https://registry.npmjs.org/agent-director/-/agent-director-${pins.clientVersion}.tgz`
     if (npm.dist?.tarball !== tarballUrl || typeof npm.dist.integrity !== 'string' || !INTEGRITY.test(npm.dist.integrity) ||
       typeof npm.dist.shasum !== 'string' || !COMMIT.test(npm.dist.shasum)) refuse('METADATA_INVALID', 'npm-metadata')
@@ -231,9 +237,9 @@ export function formatAdCheckError(error: AdCheckError): string {
   return parts.join(': ')
 }
 
-export const AD_GITHUB_CREDENTIAL_MISSING_REASON = 'the latest agent-director release could not be confirmed: GitHub refused anonymous access and no gh sign-in was found; sign gh in to GitHub as described in docker/README.md and check gh auth status, or retry after the anonymous allowance resets'
-export const AD_GITHUB_CREDENTIAL_INVALID_REASON = 'the latest agent-director release could not be confirmed: the gh sign-in gave an unusable credential; sign gh in to GitHub again'
-export const AD_GITHUB_CREDENTIAL_REJECTED_REASON = 'the latest agent-director release could not be confirmed: GitHub refused the gh sign-in; sign gh in to GitHub again and check gh auth status'
+export const AD_GITHUB_CREDENTIAL_MISSING_REASON = 'the pinned agent-director release could not be confirmed: GitHub refused anonymous access and no gh sign-in was found; sign gh in to GitHub as described in docker/README.md and check gh auth status, or retry after the anonymous allowance resets'
+export const AD_GITHUB_CREDENTIAL_INVALID_REASON = 'the pinned agent-director release could not be confirmed: the gh sign-in gave an unusable credential; sign gh in to GitHub again'
+export const AD_GITHUB_CREDENTIAL_REJECTED_REASON = 'the pinned agent-director release could not be confirmed: GitHub refused the gh sign-in; sign gh in to GitHub again and check gh auth status'
 
 /** Shared cause and recovery text; no external values enter these instructions. */
 export function adCredentialFailureReason(code: AdCheckCode): string | undefined {

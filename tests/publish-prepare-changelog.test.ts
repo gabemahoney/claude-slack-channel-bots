@@ -89,7 +89,7 @@ const ROLLBACK_CHECKOUT = 'git checkout HEAD -- package.json bun.lock CHANGELOG.
 const RUN_TIMEOUT_MS = 20_000
 const TEST_TIMEOUT_MS = 30_000
 /** An injected CLI failure; the shell must relay this exact line once. */
-const LATEST_REFUSAL = 'SR-2.8 (latest agent-director): HTTP_STATUS github-release 503; restore lookup access and rerun /ci/prepare'
+const LATEST_REFUSAL = 'SR-2.8 (pinned agent-director release): HTTP_STATUS github-release 503; restore lookup access and rerun /ci/prepare'
 
 // ---------------------------------------------------------------------------
 // CHANGELOG.md fixtures, built from blocks of lines
@@ -303,7 +303,7 @@ function expectRolledBack(fx: Fixture, head: string): void {
 // Success: the release commit carries the versioned CHANGELOG.md
 // ---------------------------------------------------------------------------
 
-describe('b.bvq: prepare rechecks latest AD before release mutations', () => {
+describe('b.gwp: prepare rechecks pinned AD before release mutations', () => {
   test.each(['refuse', 'crash'] as const)('%s: guarded exit 16 before bump, pack, commit, tag or manifest', latest => {
     const fx = makeFixture({ changelog: unreleasedChangelog('## Unreleased'), latest })
     const head = git(fx, 'rev-parse', 'HEAD')
@@ -312,7 +312,8 @@ describe('b.bvq: prepare rechecks latest AD before release mutations', () => {
     expect(readFileSync(fx.events, 'utf8').trim().split('\n')).toEqual(['preflight', 'latest'])
     expectRolledBack(fx, head)
     expect(existsSync(fx.changelogAtPack)).toBe(false)
-    expect(result.stderr.match(/SR-2\.8 \(latest agent-director\)/g)).toHaveLength(1)
+    expect(result.stderr.match(/SR-2\.8 \(pinned agent-director release\)/g)).toHaveLength(1)
+    expect(result.stderr).not.toContain('latest agent-director')
     if (latest === 'refuse') expect(result.stderr).toContain(LATEST_REFUSAL)
   }, TEST_TIMEOUT_MS)
 

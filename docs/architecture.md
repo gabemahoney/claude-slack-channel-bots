@@ -5517,7 +5517,7 @@ AD 0.12 compatibility: `recogniseConflictCase` maps the native “this id's own 
 ## Sharded CI resource gate
 
 `scripts/lib/ad-latest.ts` provides the shared effect-free pin parser,
-bounded GitHub/npm latest/provenance check, base-record comparison and safe
+bounded GitHub/npm pinned-release/provenance check, base-record comparison and safe
 failure formatting. It remains import-safe, with no environment, process or
 file reads. `AdLatestDeps` injects HTTP, clock and the optional
 `getGitHubCredential(remainingMs)` provider.
@@ -5552,13 +5552,22 @@ and exit semantics. Scans detect leaks without rewriting input artifacts.
 The base build's own `gh_token` BuildKit route, inherited host environment
 and gh store retain their existing policy.
 
-Admission checks latest even when the base exists, and reads provenance by
+Admission verifies the exact published pins even when the base exists.
+GitHub release lookup uses `/releases/tags/v<AD_VERSION>` (pre-release
+allowed, draft refused); npm uses `agent-director/<AD_CLIENT_VERSION>`
+regardless of dist-tag. A newer AD release does not invalidate the pins.
+Release and npm lookup 404s produce `RUNTIME_NOT_PUBLISHED` and
+`CLIENT_NOT_PUBLISHED` respectively; records naming another version produce
+`METADATA_INVALID` with field `tag_name` or `version`. Tag peeling, commit,
+binary/admin/installer digests and client tarball/lock integrity checks
+remain bound to those exact pins. Admission reads base provenance by
 the inspected immutable ID for cached, appearing and just-built bases before
 test image construction. Strict failures end the run with FAIL.
 
 `scripts/ad-latest-check.ts` adapts the same check for `publish-prepare.sh`,
-after preflight and before version mutation, with SR-2.8/exit 16. No warning,
-offline cache or override bypasses validation. See [codes and recovery](../docker/README.md#strict-latest-agent-director-check).
+after preflight and before version mutation, with
+`SR-2.8 (pinned agent-director release)`/exit 16. No warning,
+offline cache or override bypasses validation. See [codes and recovery](../docker/README.md#pinned-agent-director-release-check).
 
 `scripts/ci-run.ts` prepares one pinned image and reserves the entire selected
 workload before starting two independent tracks. Track A starts ordinary

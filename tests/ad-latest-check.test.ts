@@ -52,14 +52,34 @@ function publicOutputs(r: ReturnType<typeof rig>) {
 }
 
 describe('fresh /publish prepare AD check', () => {
-  test('checks latest and the present base before returning success', async () => {
+  test.each([true, false])('admits pinned prerelease=%s with older npm latest and verifies the present base', async prerelease => {
     const r = rig()
+    r.f.release.prerelease = prerelease
+    r.f.routes.set(r.f.urls.release, { status: 200, body: adJson(r.f.release) })
+    if (!prerelease) r.f.routes.set(r.f.latestUrls.release, { status: 200, body: adJson(r.f.release) })
     expect(await runAdLatestCheck(r.deps)).toBe(0)
     expect(r.baseReads).toEqual([r.image])
-    expect(r.f.requests.length).toBe(6)
+    expect(r.f.requests.map(r => r.url)).toEqual([
+      r.f.urls.release, r.f.urls.npm, r.f.urls.ref, r.f.urls.tag, r.f.urls.installer, r.f.urls.tarball,
+    ])
     expect(r.recorder.spawns()).toEqual([])
+    expect(r.stdout).toEqual(['Pinned agent-director release and base identity verified\n'])
     expect(r.stderr).toEqual([])
     expect(r.clock.pendingCount()).toBe(0)
+    assertNoLeak(publicOutputs(r))
+  })
+
+  test.each(['release', 'npm'] as const)('a different version in the pinned %s record refuses prepare before a base read', async key => {
+    const r = rig()
+    r.f.routes.set(r.f.urls[key], { status: 200, body: adJson(key === 'release'
+      ? { ...r.f.release, tag_name: `v${AD_FIXTURE_OTHER_VERSION}` }
+      : { ...r.f.npm, version: AD_FIXTURE_OTHER_VERSION }) })
+    expect(await runAdLatestCheck(r.deps)).toBe(AD_LATEST_CHECK_EXIT)
+    expect(r.stderr.join('')).toContain(`SR-2.8 (pinned agent-director release): METADATA_INVALID: ${key === 'release' ? 'github-release: tag_name' : 'npm-metadata: version'}`)
+    expect(r.stderr.join('')).not.toContain('latest')
+    expect(r.baseReads).toEqual([])
+    expect(r.stdout).toEqual([])
+    assertNoLeak(publicOutputs(r))
   })
 
   test('pin disagreement stops before HTTP or a base read', async () => {
@@ -174,7 +194,7 @@ describe('fresh /publish prepare AD check', () => {
 
   test('stable failure line names SR-2.8 and recovery; no unchecked body is required', () => {
     const error: AdCheckError = { code: 'HTTP_STATUS', source: 'github-release', status: 503 }
-    expect(adLatestFailureLine(error)).toContain('SR-2.8 (latest agent-director)')
+    expect(adLatestFailureLine(error)).toContain('SR-2.8 (pinned agent-director release)')
     expect(adLatestFailureLine(error)).toContain(error.code)
     expect(adLatestFailureLine(error)).toBe(`${AD_LATEST_CHECK_SR}: ${formatAdCheckError(error)}; update and commit pins or restore lookup access, rebuild the base when appropriate, and rerun the entire /ci/prepare path`)
     expect(AD_LATEST_CHECK_EXIT).toBe(16)

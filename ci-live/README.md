@@ -76,8 +76,8 @@ above before a run.
 The base pins runtime and client `0.18.8`; the runtime's peeled release commit
 is `f2c9ce525e3c37e41e4884818354ffe8e793c8fb`. The client pin is independent
 of the unchanged host floor `0.12.0`. A `/ci` admission must pass the
-[strict latest and cached-base check](../docker/README.md#strict-latest-agent-director-check):
-stale pins, digest mismatch, lookup failure and mismatched provenance FAIL
+[pinned-release and cached-base check](../docker/README.md#pinned-agent-director-release-check):
+unpublished pins, digest mismatch, lookup failure and mismatched provenance FAIL
 without an offline path or override. Update pins and rebuild for drift, or
 restore lookup access and retry later; the live runner's binary check remains
 separate. See [the base's provenance record](../docker/README.md#what-the-base-holds).
