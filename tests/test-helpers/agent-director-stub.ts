@@ -1172,8 +1172,7 @@ export function errSpawnNotPausableExitUncertain(): ErrSpawnNotPausable {
 /** Structured E2 refusal; descriptions deliberately carry no policy facts. */
 export function errCantSend(overrides: Partial<CantSendDetails> = {}): AgentDirectorError {
   const details = { class: 'cant_send', reason: 'agent_command', resend_safe: false, retry_with: 'none', ...overrides }
-  return ErrCantSend ? new ErrCantSend('send-keys', 'ErrCantSend', 'busy send refused', details)
-    : new ErrUnknownErrorName('ErrCantSend', { status: 'error', err_name: 'ErrCantSend', err_description: 'busy send refused', err_details: details })
+  return new ErrCantSend('send-keys', 'ErrCantSend', 'busy send refused', details)
 }
 /** SR-5 Result fixtures. Synthetic custody evidence, not live transport. */
 export function cannedBusyResult(overrides: Partial<BusyDeliveryResult> = {}): BusyDeliveryResult {

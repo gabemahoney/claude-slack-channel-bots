@@ -1,8 +1,8 @@
-/** Temporary SRD t1.kii.kn result surface until the client pin moves.
- * The 0.19.0 client natively declares GetResult.busy_send and delivery,
- * SendKeysParams' busy-send options and PauseParams.only_if_waiting;
- * none need module augmentation. Covered delivery requires the matching
- * client's getDelivery method; package.json deliberately stays pinned.
+/** Local SRD t1.kii.kn result shapes pending replacement with client types.
+ * The pinned 0.19.1 client natively declares GetResult.busy_send and delivery,
+ * SendKeysParams' busy-send options and PauseParams.only_if_waiting, and
+ * provides getDelivery. No module augmentation is needed; these local shapes
+ * remain until the separate client-type replacement.
  */
 
 export interface BusyDeliveryResult {
@@ -24,7 +24,7 @@ export interface CantSendDetails {
 }
 export type NotPausableCause = 'not_waiting' | 'turn_pending' | 'pause_in_progress' | 'pause_uncertain' | 'exit_uncertain' | 'agent_not_covered'
 
-/** Optional until the matching runtime client is installed. Never polyfilled. */
+/** Optional for clients without getDelivery. Never polyfilled. */
 export interface BusySendClient {
   getDelivery?(params: { caller_uuid: string; delivery_request_id: string }): Promise<BusyDeliveryLookup>
 }

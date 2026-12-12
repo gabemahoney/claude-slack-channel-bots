@@ -57,8 +57,9 @@ const prove = (calls: Call[], log: string[], hold: number | null = HOLD, after =
   assertReconnectProof(ITEM, calls, log, key, after, hold ?? undefined)
 const reason = (f: () => unknown) => { try { f() } catch (e) { return (e as Error).message } return 'accepted' }
 
-// Exact 0.19.0 verb-output snapshots (src/internal/argv.ts:377-399,
-// :477-479, :552-556 and :255-268); pinned 0.18.8 lacks covered-send flags.
+// Covered verb-output snapshots, also supported by the pinned 0.19.1 client.
+// The published package has no src/internal/argv.ts; use these snapshots unless
+// a candidate source tree supplies the pure argv builder (never run the binary).
 const INSTANCE = 'cscb_' + KEY
 const coveredPause = clientCall(RELEASE + 1, 'pause', { instance_id: INSTANCE, only_if_waiting: true }, ['pause', '--instance-id', INSTANCE, '--only-if-waiting'])
 const coveredResume = clientCall(RELEASE + 100, 'resume', { instance_id: INSTANCE }, ['resume', '--instance-id', INSTANCE])

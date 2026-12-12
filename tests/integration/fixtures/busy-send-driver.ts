@@ -1,6 +1,6 @@
 /** Integration of the packed queue/executor with real legacy AD and a shim's
  * synthetic custody contract. No test modules, fake source or Claude model.
- * Covered wire encoding is deliberately fixture-owned until E2's client exists.
+ * Covered wire encoding is fixture-owned to inject controlled custody outcomes.
  * Candidate runs must separately prove that client's actual option forwarding.
  */
 import assert from 'node:assert/strict'

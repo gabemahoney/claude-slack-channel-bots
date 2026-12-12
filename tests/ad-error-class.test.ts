@@ -2329,11 +2329,11 @@ describe('b.r6d regression: structured busy-send errors', () => {
     expect<string | undefined>(notPausableCauseOf(error)).toBe('exit_uncertain')
   })
 
-  test.each(['fixture-envelope', 'direct-envelope'] as const)('%s pinned-client CantSend preserves machine facts and limit/result without description parsing', async form => {
+  test.each(['fixture-native', 'direct-envelope'] as const)('%s pinned-client CantSend preserves machine facts and limit/result without description parsing', async form => {
     const { cantSendDetailsOf } = await import('../src/ad-error-class.ts')
     const facts = { class: 'cant_send' as const, reason: 'held_bytes', resend_safe: true, retry_with: 'new_send', limit: { actual: 101, allowed: 100 } }
-    const error = form === 'fixture-envelope' ? errCantSend(facts) : new ErrUnknownErrorName('ErrCantSend', { err_name: 'ErrCantSend', err_details: facts })
-    expect(error).toBeInstanceOf(form === 'fixture-envelope' && ErrCantSend ? ErrCantSend : ErrUnknownErrorName)
+    const error = form === 'fixture-native' ? errCantSend(facts) : new ErrUnknownErrorName('ErrCantSend', { err_name: 'ErrCantSend', err_details: facts })
+    expect(error).toBeInstanceOf(form === 'fixture-native' ? ErrCantSend : ErrUnknownErrorName)
     expect(cantSendDetailsOf(error)).toEqual(facts)
   })
   test.each([
