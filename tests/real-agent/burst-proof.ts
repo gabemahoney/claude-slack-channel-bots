@@ -1,6 +1,6 @@
 /** Import-safe native burst oracle. AD owns state; native records prove intake only. */
 import { receiptTakes, type TranscriptEntry } from '../integration/fixtures/transcript-receipts.ts'
-import { CUSTODY_TOOL, ownNativeEntries, pendingToolProof, type ToolBarrier } from './covered-custody-proof.ts'
+import { CUSTODY_TOOL, ownNativeEntries, nativeToolBlocks, pendingToolProof, type ToolBarrier } from './covered-custody-proof.ts'
 
 export function burstCheck(value: unknown, reason: string): asserts value {
   if (!value) throw new Error(reason)
@@ -64,10 +64,9 @@ export function assertHeldBurst(checkpoint: HeldBurst) {
   })
   return parts
 }
-const blocks = (e: TranscriptEntry): any[] => Array.isArray(e.value?.message?.content) ? e.value.message.content : []
 const terminal = (e: TranscriptEntry) => e.value.type === 'assistant'
   && ['end_turn', 'stop_sequence', 'refusal'].includes(e.value.message?.stop_reason)
-  && !blocks(e).some(b => b.type === 'tool_use')
+  && nativeToolBlocks(e, 'tool_use').length === 0
 export function assertBurstFinal(held: HeldBurst, snapshot: {
   journal: any[]; row: any; entries: TranscriptEntry[]; lookups: BurstLookup[]
 }, timing: 'next_step' | 'after_turn', audit: () => { duplicates: number }) {
@@ -105,28 +104,28 @@ export function assertBurstFinal(held: HeldBurst, snapshot: {
   burstCheck(slots.length === parts.length && slots.every((t, i) => t.text === parts[i]!.text), 'swapped order or foreign batch slot')
   const completions = journal.filter(r => r.kind === 'delivered' && held.seqs.includes(r.seq))
   burstCheck(completions.every((r, i) => r.seq === parts[i]!.seq), 'durable completions changed Pair order')
-  const gate = (name: string) => own.flatMap(e => blocks(e).filter(b => b.type === 'tool_use'
-    && b.name === CUSTODY_TOOL && b.input?.gate === name && b.input?.nonce === held.barrier.nonce)
+  const gate = (name: string) => own.flatMap(e => nativeToolBlocks(e, 'tool_use').filter(b =>
+    b.name === CUSTODY_TOOL && b.input?.gate === name && b.input?.nonce === held.barrier.nonce)
     .map(b => ({ entry: e, id: b.id })))
   const seeds = gate('seed'), heads = gate('head')
   burstCheck(seeds.length === 1 && heads.length === 1, 'missing sequential native tool steps')
   const seed = seeds[0]!, head = heads[0]!
-  const starts = own.flatMap(e => blocks(e).filter(b => b.type === 'tool_use' && b.name === 'Bash'
+  const starts = own.flatMap(e => nativeToolBlocks(e, 'tool_use').filter(b => b.name === 'Bash'
     && b.input?.command === 'printf burst-start').map(b => ({ entry: e, block: b })))
   burstCheck(starts.length === 1 && starts[0]!.block.input.run_in_background !== true
     && starts[0]!.entry.offset < seed.entry.offset, 'missing initial foreground tool step')
-  const results = own.filter(e => blocks(e).some(b => b.type === 'tool_result' && b.tool_use_id === seed.id))
+  const results = own.filter(e => nativeToolBlocks(e, 'tool_result').some(b => b.tool_use_id === seed.id))
   burstCheck(results.length === 1 && seed.entry.offset < results[0]!.offset
     && results[0]!.offset < head.entry.offset && seed.entry.at <= held.barrier.before.at,
   'selected native tool boundary is missing')
-  const headResults = own.filter(e => blocks(e).some(b => b.type === 'tool_result' && b.tool_use_id === head.id))
+  const headResults = own.filter(e => nativeToolBlocks(e, 'tool_result').some(b => b.tool_use_id === head.id))
   burstCheck(headResults.length === 1 && headResults[0]!.offset > head.entry.offset, 'continuing tool did not complete')
   const ends = own.filter(e => e.offset > seed.entry.offset && e.offset < first.offset && terminal(e))
   if (timing === 'next_step') {
     burstCheck(first.value.type === 'attachment' && results[0]!.offset < first.offset
       && first.at >= results[0]!.at && first.offset < head.entry.offset && ends.length === 0
       && !own.some(e => e.offset > seed.entry.offset && e.offset < first.offset
-        && blocks(e).some(b => b.type === 'tool_use')), 'next_step missed the selected boundary in the running turn')
+        && nativeToolBlocks(e, 'tool_use').length > 0), 'next_step missed the selected boundary in the running turn')
   } else {
     const messages = new Set(ends.map(e => e.value.message?.id ?? e.value.uuid))
     burstCheck(first.value.type === 'user' && messages.size === 1 && headResults[0]!.offset < ends[0]!.offset

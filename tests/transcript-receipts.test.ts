@@ -476,6 +476,51 @@ async function fixture(seed = true, projects = false, sessionId = 'session') {
     audit: () => auditReceipts(options, entries(), adapters) }
 }
 
+test.each(['matched', 'consumed-before-refusal', 'caller-mismatch', 'request-mismatch', 'unrefused', 'other-seq', 'other-part', 'no-ids', 'only-refused'])(
+  'b.xb2 refused covered send followed by Typed preserves exact binding: %s', async mode => {
+    const h = await fixture(false)
+    await h.send(slackInput())
+    await h.send(slackInput({ ts: '1700000000.000002', key: { chat_id: 'C0TEST001', ts: '1700000000.000002' } }))
+    h.options.expectedCount = 2
+    const rows = jsonLines(h.journal), first = rows.find(r => r.kind === 'accepted' && r.seq === 1)
+    const second = rows.find(r => r.kind === 'accepted' && r.seq === 2)
+    // Both inputs were accepted before the first completed, as in multi-held.
+    second.received_at = first.received_at
+    const sent = rows.find(r => r.kind === 'sent' && r.seq === 2)
+    const early = rows.find(r => r.kind === 'sent' && r.seq === 1).at + 1
+    sent.attempt = 2
+    const submitted = { v: 1, kind: 'submitted', seq: mode === 'other-seq' ? 1 : 2,
+      part: mode === 'other-part' ? 2 : 1, attempt: mode === 'other-seq' ? 7 : 1, at: early,
+      caller_uuid: 'refused-caller', delivery_request_id: 'refused-request', instance_id: 'cscb_alpha',
+      session_id: mode === 'consumed-before-refusal' ? 'covered-before-session' : 'session' }
+    rows.push(submitted)
+    if (mode !== 'unrefused') rows.push({ v: 1, kind: 'refused', seq: submitted.seq, attempt: submitted.attempt, at: early + 1 })
+    const text = rows.find(r => r.kind === 'fixed' && r.seq === 2).parts[0]
+    const ids = mode === 'no-ids' ? '' : ` --caller-uuid ${mode === 'caller-mismatch' ? 'other-caller' : submitted.caller_uuid}`
+      + ` --delivery-request-id ${mode === 'request-mismatch' ? 'other-request' : submitted.delivery_request_id}`
+    const shim = `call\t${early / 1000}\tcovered-refusal\t1\tbun\tsend-keys --instance-id cscb_alpha --text ${text.replace(/[^a-zA-Z0-9]/g, (c: string) => '\\' + c)}${ids}\n`
+    const calls = readFileSync(h.shimLog, 'utf8').split('\n').filter(line => mode !== 'only-refused' || !line.includes('\t2-0\t'))
+    writeFileSync(h.shimLog, calls.join('\n') + shim)
+    writeFileSync(h.journal, rows.map(r => JSON.stringify(r)).join('\n') + '\n')
+    const log = join(h.options.stateDir, 'server.log')
+    writeFileSync(log, readFileSync(log, 'utf8').split('\n').map(line => line.includes('message-received:') && line.includes(`ts=${JSON.stringify(second.ts)}`)
+      ? line.replace(/^\[[^\]]+\]/, `[${new Date(first.received_at).toISOString()}]`) : line).join('\n'))
+    if (mode === 'consumed-before-refusal') {
+      const path = join(h.options.stateDir, submitted.session_id + '.jsonl')
+      writeFileSync(path, JSON.stringify({ ...promptEntry(wakePrefix + '[agent-director: message 1 of 1]\n' + text + wakeSuffix),
+        version: CLAUDE_COVERED_FORM_A_FIXTURE_VERSION, origin: { kind: 'task-notification', producer: 'session-task' },
+        sessionId: submitted.session_id, uuid: 'contradictory-covered-take', timestamp: new Date(early).toISOString() }) + '\n')
+      h.options.transcripts.push(path)
+      const own = personaTranscripts('alpha', rows, readFileSync(log, 'utf8').split('\n'), readTranscripts(h.options.transcripts, h.adapters))
+      expect(receiptTakes(own).filter(t => t.kind === 'covered-take-in')).toMatchObject([{ text, at: early }])
+      expect(early).toBeLessThan(rows.find(r => r.kind === 'delivered' && r.seq === 1).at)
+    }
+    const audit = () => auditReceipts({ ...h.options, exactOneTakeIn: true }, readTranscripts(h.options.transcripts, h.adapters), h.adapters)
+    if (mode === 'matched') expect(audit()).toMatchObject({ items: 2, duplicates: 0 })
+    else expect(audit).toThrow(mode === 'only-refused' ? 'Item 2 part 1 has no shim send'
+      : mode === 'unrefused' ? 'Item 2 part 1 has no exact transcript receipt' : 'Successor send preceded prior receipt/delivery log')
+  })
+
 test.each([-1, -0.001])('round43 ignores an identical prior-state send %s ms before this state starts', async offset => {
   const h = await fixture(false)
   await h.send(slackInput())
@@ -1227,6 +1272,9 @@ test('covered and legacy receipts coexist after a definitely refused covered att
   delete delivered.ad
   delivered.receipt = { path: h.transcript, uuid: h.original[1].uuid }
   h.takes[1] = h.original[1]
+  // The refused covered call is not the later Typed dispatch. Retain both.
+  const coveredSend = readFileSync(h.shimLog, 'utf8').split('\n').find(line => line.includes('--delivery-request-id delivery-2'))!
+  appendFileSync(h.shimLog, coveredSend.replace('--send-mode steer_turn --confirmed-delivery --caller-uuid caller --delivery-request-id delivery-2', '--no-enter') + '\n')
   h.save()
   expect(h.audit()).toMatchObject({ items: 2, duplicates: 0 })
   expect(receiptProgress(h.options, h.entries(), h.adapters)).toBe(2)
@@ -1381,6 +1429,38 @@ test('b.61y normal slow reply resolves before timeout and admits exactly one nex
     throw new Error(`Unexpected boundary: ${request}`)
   })
   expect({ polls, dms, reasons }).toEqual({ polls: 1, dms: 1, reasons: ['candidates', 'ready'] })
+})
+
+test.each(['no-progress', 'overall'])('b.xb2 %s watchdog retains the safe ready-audit classifier in leg output', async mode => {
+  const h = await fixture(false, true)
+  await h.send(slackInput())
+  h.options.expectedCount = 1
+  // Keep a real audit-owned failure and real classifier, with private native text in the input files.
+  writeFileSync(h.shimLog, '')
+  const evidence = deliveryFailureEvidence(h.options, h.entries(), h.adapters)
+  expect(evidence.reason).toBe('missing-shim-send')
+  let polls = 0
+  const result = await runRealShell(h.options.stateDir, [
+    'REAL_RECEIPTS=receipts', 'SCENARIO_FIXTURES=fixtures',
+    `REAL_DELIVERY_WAIT_S=${mode === 'no-progress' ? 1 : 3}`, `REAL_DELIVERY_MAX_WAIT_S=${mode === 'overall' ? 1 : 3}`,
+    'bun() { case "$2" in ready) return 1;; progress) echo 0;; diagnostic) bridge diagnostic;; *) :;; esac; }',
+  ], 'real_wait_delivery alpha 1 > "$HOME/leg.log"', async request => {
+    if (request[0] === 'now') return String(polls * 1000)
+    if (request[0] === 'poll') { polls++; return 'ok' }
+    if (request[0] === 'ad') return '{}'
+    if (request[0] === 'diagnostic') return 'recorded: delivery diagnostic ' + JSON.stringify(evidence)
+    throw new Error('Unexpected watchdog boundary')
+  })
+  expect(result.code).toBe(1); expect(result.signal).toBe(null)
+  expect(result.stderr).toContain(`(${mode} watchdog;`)
+  const output = readFileSync(join(h.options.stateDir, 'leg.log'), 'utf8')
+  const lines = output.trim().split('\n')
+  expect(lines).toHaveLength(1)
+  expect(JSON.parse(lines[0]!.slice('recorded: delivery diagnostic '.length)).reason).toBe('missing-shim-send')
+  expect(output).not.toContain(h.options.stateDir)
+  expect(output).not.toContain('<channel')
+  expect(output).not.toContain('Error:')
+  assertNoLeak([result, output])
 })
 
 // A whole run costs at most about 0.5 s here (test103's ~100 bridged samples),

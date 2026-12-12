@@ -600,6 +600,17 @@ export function auditReceipts(options: AuditOptions, entries: readonly Transcrip
     const typed = sends.filter(s => s.text === text && (!covered || !intent ||
       argument(shimCommand(s.words).args, '--caller-uuid') === intent.caller_uuid &&
       argument(shimCommand(s.words).args, '--delivery-request-id') === intent.delivery_request_id))
+      .filter(s => {
+        // Native take-in evidence overrides a claimed safe refusal.
+        if (covered || takes.some(t => t.at >= item.received_at && textMatches(t, text, true, adapters))) return true
+        const args = shimCommand(s.words).args
+        const caller = argument(args, '--caller-uuid'), request = argument(args, '--delivery-request-id')
+        // Excuse only an unconsumed covered attempt bound to this exact part.
+        // Ordinary Typed refusals stay below.
+        return !caller || !request || !journal.some(r => r.kind === 'submitted' && r.seq === item.seq && r.part === part
+          && r.caller_uuid === caller && r.delivery_request_id === request
+          && journal.some(refused => refused.kind === 'refused' && refused.seq === r.seq && refused.attempt === r.attempt))
+      })
     if (!typed.length) fail(`Item ${item.seq} part ${part} has no shim send`, 'shim-send')
     if (typed.some(s => !Number.isFinite(s.at) || s.at < receivedAt)) throw new Error('Missing, invalid or negative typing measurement')
     if (!covered && typed.some(s => s.at < previousDelivered)) throw new Error('Successor send preceded prior receipt/delivery log')

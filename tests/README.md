@@ -1501,11 +1501,17 @@ It saves the completed snapshot/observation boundary before teardown and
 forced resume. Actual resume requires the same nonempty session/transcript
 and one explicit resume Launch; a fresh fallback fails.
 
-`real_prove_resume` explicitly declares `forced-before-start`, independently
-of delivery: at most one refused plain startup probe may follow the resume,
+`real_prove_resume` declares the route per caller, with `forced-before-start`
+as the default: at most one refused plain startup probe may follow the resume,
 with expected template/delivery and no reuse flag. Its own-key
 `ErrInstanceIdCollision` log's whole millisecond must lie strictly between
 that probe and the final row's stamped observation time.
+
+Busy Send (`busy_send`)
+callers use `server-start`: the stopped agent stays stopped until server start
+performs the one resume, after its refused spawn probe and bound collision log.
+Covered reconnect relaunches a live waiting row, so a forced resume before
+server start would add a second resume. The strict resume proof is unchanged.
 
 The helper captures a post-stop connection-log cursor immediately before
 server start and supplies it to the existing `real_wait_launch` timeout.
