@@ -2266,7 +2266,7 @@ a message whose outcome is unknown.
 
 | Log text or AD outcome | Meaning and next step |
 |---|---|
-| `covered delivery requires AD E2 client getDelivery` | The bundled `agent-director@0.18.8` client cannot deliver to covered instances. Hold delivery until a matching client is supplied and validated; an already-submitted pair stays lookup-only after its no-resend warning, even after client restoration. See [Compatibility](../../docs/agent-director.md#delivery-and-reconnect-compatibility). |
+| `covered delivery requires AD E2 client getDelivery` | The installed client lacks `getDelivery`; the bundled `agent-director@0.19.1` provides it. Restore the supported client; an already-submitted pair stays lookup-only after its no-resend warning, even after client restoration. See [Compatibility](../../docs/agent-director.md#delivery-and-reconnect-compatibility). |
 | Non-Final `held`, `queued`, `sent_unconfirmed` | AD still owns the outcome. CSCB polls without a second send. |
 | `covered-delivery-held: request=<delivery_request_id> class=<class> reason=<reason> wait_reason=<wait.reason>` | Info: AD still holds the message; CSCB is waiting on AD custody. `class` is the AD outcome class, `reason` its outcome reason, and `wait_reason` its current wait reason (`none` when absent). If the hold persists after resume without native take-in, escalate to AD with the request ID and instance ID (`cscb_<key>`). |
 | `route_unavailable: requesting conditional covered reconnect` | AD retains the message while CSCB requests conditional pause and resume, even with MCP connected. Busy refusals retry; successful recovery runs once for that held delivery. It is not death evidence and never authorizes resending. |
@@ -3270,7 +3270,8 @@ holds and latches retain their usual operator remedy. Reconnect adds no competin
 Held requests from the replaced conversation keep their lookup identity; only
 agent-director's explicit safe-new-id result permits offering them anew.
 
-The bundled 0.18.8 client cannot perform conditional covered reconnect.
+The bundled 0.19.1 client supports conditional covered reconnect when
+agent-director reports coverage and meets the 0.19.0 binary requirement above.
 Unsupported clients, malformed pause calls, or inconsistent coverage retain
 the restart notice above and disable this reconnect attempt's automatic retry.
 Follow that request with `claude-slack-channel-bots clean_restart <bot>`.
@@ -8998,8 +8999,8 @@ still needs separate review before resend.
 
 CSCB has retained a covered submission whose outcome is unknown or needs repair.
 Read the persona's `server.log` lines and keep the queue; do not resend uncertain
-work. The pinned client also holds covered delivery until a matching client is
-available. See [Covered delivery is held or unconfirmed](#covered-delivery-is-held-or-unconfirmed).
+work. A client without `getDelivery` also holds covered delivery; the pinned
+0.19.1 client provides it. See [Covered delivery is held or unconfirmed](#covered-delivery-is-held-or-unconfirmed).
 
 ### Symptom: A persona can't reconnect: conditional pause refused
 

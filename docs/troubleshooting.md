@@ -74,7 +74,7 @@ The `debug-slack-channel-bots` skill has an entry for every persona log class, e
 
 **Bot alive but silently unresponsive (MCP disconnected)** Accepted messages remain queued. For an uncovered instance the health check normally reconnects it within 3–5 minutes; covered instances with a matching client and agent-director 0.19.0 or later reconnect by conditional pause and resume. Unsupported clients ask a human to restart the persona. For an uncovered instance with `session_restart_delay` set to `0`, a *Not connected* notice reports the disconnection. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-bot-alive-but-silently-unresponsive-mcp-disconnected).
 
-**Delivery is blocked or its hand-over is unconfirmed** Keep the queue, do not resend uncertain work, and read the persona's `server.log` lines. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-delivery-is-blocked-or-its-hand-over-is-unconfirmed).
+**Delivery is blocked or its hand-over is unconfirmed** Keep the queue, do not resend uncertain work, and read the persona's `server.log` lines. A client without covered-delivery support also holds delivery; the pinned 0.19.1 client supports it. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-delivery-is-blocked-or-its-hand-over-is-unconfirmed).
 
 **Recovery is unconfirmed** Automatic reconnect checks have stopped after an uncertain resume. The persona may already be connected; keep the queue and check `server.log` before restarting it. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-recovery-is-unconfirmed).
 

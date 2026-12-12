@@ -84,7 +84,7 @@ test('SR8 failure retention uses only bounded queue slots after both token gates
  * A-13 and `UnknownError` rows, and the sanctioned comparisons).
  *
  * A third audit, with the same parser, holds the three Phase-1-only classes
- * to the pinned client's own:
+ * and ErrCantSend to the pinned client's own:
  *
  * - `phase1ReExportFindings`: `src/agent-director-errors.ts` re-exports
  *   each of them by its own name in an `export { … } from 'agent-director'`
@@ -101,7 +101,7 @@ test('SR8 failure retention uses only bounded queue slots after both token gates
  *   `tests/test-helpers/ad-value-reads.ts`).
  * - `phase1StandInFindings`: no file in `src/` or `tests/test-helpers/`
  *   declares a class extending `AgentDirectorError` (or a client class) that
- *   is named one of the three: by its declaration, the variable or property
+ *   is named one of the audited classes: by its declaration, the variable or property
  *   it is bound to, or a `name` it is given (`this.name = …` or
  *   `Object.defineProperty(…, 'name', …)`), a name the audit cannot read
  *   counting as one.
@@ -2206,13 +2206,12 @@ describe('every class the client declares is decided by class in src/ and the st
 })
 
 // ---------------------------------------------------------------------------
-// The three Phase-1-only classes are the pinned client's own
+// The three Phase-1-only classes and ErrCantSend are the pinned client's own
 // ---------------------------------------------------------------------------
 
 /** The three Phase-1-only class names, as the audits below take them. */
 const PHASE1_NAMES: readonly string[] = PHASE1_ONLY_ERR_NAMES
-// Busy-send has no native class in the pinned client. It gets the same
-// namespace/stand-in protection without requiring a nonexistent re-export.
+// The pinned client also exports its native busy-send refusal class.
 const AUDITED_ERROR_NAMES = [...PHASE1_NAMES, 'ErrCantSend']
 
 describe('b.r6d C5 C6 production notice and shutdown wiring', () => {
@@ -2247,7 +2246,7 @@ describe('b.r6d C5 C6 production notice and shutdown wiring', () => {
 })
 
 /**
- * The Phase-1-only names `sf` does not re-export as plain static named
+ * The audited error names `sf` does not re-export as plain static named
  * re-exports of agent-director: an element `X` (no `as`, not type-only) of an
  * `export { … } from 'agent-director'` declaration that is not type-only.
  * Anything else that would export the name (a local binding, an aliased or
@@ -2263,13 +2262,13 @@ function phase1ReExportFindings(sf: ts.SourceFile): string[] {
     if (clause === undefined || !ts.isNamedExports(clause)) return
     for (const el of clause.elements) if (!el.isTypeOnly && el.propertyName === undefined) reExported.add(el.name.text)
   })
-  return PHASE1_NAMES.filter((name) => !reExported.has(name)).map((name) => `no plain re-export of ${name} from agent-director`)
+  return AUDITED_ERROR_NAMES.filter((name) => !reExported.has(name)).map((name) => `no plain re-export of ${name} from agent-director`)
 }
 
 /**
- * Where `sf` reads a Phase-1-only class from agent-director other than by a
+ * Where `sf` reads an audited error class from agent-director other than by a
  * named import or re-export (see the header): every read
- * `agentDirectorValueReads` finds of the three or cannot name, its named
+ * `agentDirectorValueReads` finds of these classes or cannot name, its named
  * import and re-export specifiers aside, and the namespace or a copy of it
  * passed to a call.
  */
@@ -2277,16 +2276,10 @@ function phase1ReadFindings(sf: ts.SourceFile): string[] {
   return [
     ...agentDirectorValueReads(sf, AUDITED_ERROR_NAMES)
       .filter((read) => !ts.isImportSpecifier(read.node) && !ts.isExportSpecifier(read.node))
-      .filter((read) => !(sf.fileName === ERRORS_FILE && read.node.getText(sf) === OPTIONAL_CANT_SEND_READ &&
-        ts.isVariableDeclaration(read.node.parent) && read.node.parent.name.getText(sf) === 'ErrCantSend'))
       .map((read) => finding(sf, read.node, read.what)),
     ...agentDirectorNamespaceArguments(sf).map((arg) => finding(sf, arg, 'the agent-director namespace passed to a call')),
   ]
 }
-
-// The pin omits ErrCantSend. Permit only its direct optional native export at
-// the import boundary: no fallback expression, other class or other file.
-const OPTIONAL_CANT_SEND_READ = '(clientErrors as unknown as { readonly ErrCantSend?: typeof AgentDirectorError }).ErrCantSend'
 
 /** Whether `node` is `this.name` or `this['name']`. */
 function isThisName(node: ts.Expression): boolean {
@@ -2409,10 +2402,10 @@ function auditPhase1(files: ReadonlyArray<readonly [string, string]>, audit: (sf
   return files.flatMap(([file, text]) => audit(parseSource(file, text)).map((f) => `${file}:${f}`))
 }
 
-/** A plain re-export of every Phase-1-only name but `without`, as one declaration. */
-const reExportsWithout = (without: string): string => `export { AgentDirectorError, ${PHASE1_NAMES.filter((n) => n !== without).join(', ')} } from 'agent-director'`
+/** A plain re-export of every audited error name but `without`, as one declaration. */
+const reExportsWithout = (without: string): string => `export { AgentDirectorError, ${AUDITED_ERROR_NAMES.filter((n) => n !== without).join(', ')} } from 'agent-director'`
 
-describe('src/agent-director-errors.ts re-exports the three Phase-1-only classes by name from agent-director', () => {
+describe('src/agent-director-errors.ts re-exports the Phase-1-only classes and ErrCantSend by name from agent-director', () => {
   const [kill, unresponsive, conflict] = PHASE1_NAMES as [string, string, string]
 
   test('the real module re-exports each of them plainly', () => {
@@ -2435,20 +2428,21 @@ describe('src/agent-director-errors.ts re-exports the three Phase-1-only classes
   })
 
   test.each<readonly [string, string]>([
-    ['the three in one declaration beside other names', `export { AgentDirectorError, ErrTmuxSendKeys, ${PHASE1_NAMES.join(', ')} } from 'agent-director'`],
-    ['the three across two declarations, another name aliased beside them', `export { ${kill}, ErrTmuxNotAvailable as NotAvailable } from 'agent-director'\nexport { ${unresponsive}, ${conflict} } from 'agent-director'`],
+    ['the audited classes in one declaration beside other names', `export { AgentDirectorError, ErrTmuxSendKeys, ${AUDITED_ERROR_NAMES.join(', ')} } from 'agent-director'`],
+    ['the audited classes across two declarations, another name aliased beside them', `export { ${kill}, ErrTmuxNotAvailable as NotAvailable } from 'agent-director'\nexport { ${unresponsive}, ${conflict}, ErrCantSend } from 'agent-director'`],
   ])('%s: no finding', (_label, source) => {
     expect(phase1ReExportFindings(parseSource(ERRORS_FILE, source))).toEqual([])
   })
 })
 
-describe('no file in src/ or tests/test-helpers/ reads a Phase-1-only class from agent-director but by a named import or re-export', () => {
-  test('C1 optional ErrCantSend export is confined to its exact boundary and has no fallback', () => {
-    const source = "import * as clientErrors from 'agent-director'\nexport const ErrCantSend = " + OPTIONAL_CANT_SEND_READ
-    expect(phase1ReadFindings(parseSource(ERRORS_FILE, source))).toEqual([])
-    expect(phase1ReadFindings(parseSource('src/elsewhere.ts', source)).length).toBeGreaterThan(0)
-    expect(phase1ReadFindings(parseSource(ERRORS_FILE, source + ' ?? class ErrCantSend extends AgentDirectorError {}')).length).toBeGreaterThan(0)
-    expect(phase1ReadFindings(parseSource(ERRORS_FILE, source.replaceAll('ErrCantSend', 'ErrTmuxKillFailed'))).length).toBeGreaterThan(0)
+describe('no file in src/ or tests/test-helpers/ reads an audited error class from agent-director but by a named import or re-export', () => {
+  test('C1 rejects the old optional ErrCantSend read and accepts its named re-export', () => {
+    const optional = parseSource(ERRORS_FILE, `${reExportsWithout('ErrCantSend')}\nimport * as clientErrors from 'agent-director'\nexport const ErrCantSend = (clientErrors as unknown as { readonly ErrCantSend?: typeof AgentDirectorError }).ErrCantSend`)
+    expect(phase1ReExportFindings(optional)).toEqual(['no plain re-export of ErrCantSend from agent-director'])
+    expect(phase1ReadFindings(optional).length).toBeGreaterThan(0)
+    const named = parseSource(ERRORS_FILE, `${reExportsWithout('ErrCantSend')}\nexport { ErrCantSend } from 'agent-director'`)
+    expect(phase1ReExportFindings(named)).toEqual([])
+    expect(phase1ReadFindings(named)).toEqual([])
   })
   const flagged: ReadonlyArray<readonly [string, string]> = [
     ['the rejected namespace/fallback busy-send export', "import * as ad from 'agent-director'\nexport const ErrCantSend = ad.ErrCantSend ?? class ErrCantSend extends ad.AgentDirectorError {}"],
@@ -2477,7 +2471,7 @@ describe('no file in src/ or tests/test-helpers/ reads a Phase-1-only class from
   })
 
   const allowed: ReadonlyArray<readonly [string, string]> = [
-    ['the plain re-exports', `export { ${PHASE1_NAMES.join(', ')} } from 'agent-director'`],
+    ['the plain re-exports', `export { ${AUDITED_ERROR_NAMES.join(', ')} } from 'agent-director'`],
     ['a named import', "import { ErrTmuxKillFailed, ErrTmuxSessionConflict as Conflict } from 'agent-director'"],
     ['the re-exports from src/agent-director-errors.ts', "import { ErrTmuxKillFailed } from './agent-director-errors.ts'\nif (err instanceof ErrTmuxKillFailed) retry()"],
     ['other names through the namespace', `${AD_NS}\nad.ErrTmuxNotAvailable\nconst { ErrSpawnNotFound } = ad`],
@@ -2495,12 +2489,12 @@ describe('no file in src/ or tests/test-helpers/ reads a Phase-1-only class from
   })
 })
 
-describe('no file in src/ or tests/test-helpers/ declares a stand-in for a Phase-1-only class', () => {
+describe('no file in src/ or tests/test-helpers/ declares a stand-in for an audited error class', () => {
   const ERRORS_IMPORT_NAMES = "import { ERR_SPAWN_CAP_REACHED_NAME, ERR_TMUX_KILL_FAILED_NAME, ERR_TMUX_UNRESPONSIVE_NAME } from './agent-director-errors.ts'"
   const standInFindings = (source: string): string[] => phase1StandInFindings(parseSource('planted/stand-in.ts', source), TREE_BINDINGS)
 
   const flagged: ReadonlyArray<readonly [string, string]> = [
-    ['a busy-send stand-in absent from the pinned native client', 'export class ErrCantSend extends AgentDirectorError {}'],
+    ['a stand-in for the pinned client’s native busy-send class', 'export class ErrCantSend extends AgentDirectorError {}'],
     ['the rejected fallback busy-send constructor', "import * as ad from 'agent-director'\nexport const ErrCantSend = ad.ErrCantSend ?? class ErrCantSend extends ad.AgentDirectorError {}"],
     ['a class declared under the name', 'export class ErrTmuxKillFailed extends AgentDirectorError {}'],
     ['a class extending the base through a namespace', "import * as ad from 'agent-director'\nexport class ErrTmuxUnresponsive extends ad.AgentDirectorError {}"],

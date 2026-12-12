@@ -516,13 +516,13 @@ export function submissionUnconfirmedFactsOf(error: unknown, step: AdInputStep):
   } catch { return unknown('malformed-details') }
 }
 
-/** Accept the installed client's native class or the pinned client's unknown
+/** Accept the installed client's native class or an explicit legacy unknown-name
  * envelope. Neither named base errors nor malformed policy facts grant retry.
  */
 export function cantSendDetailsOf(value: unknown): CantSendDetails | undefined {
   try {
     const legacy = isAdErrorInstance(value, ErrUnknownErrorName) && readProp(value, 'unknownName') === 'ErrCantSend'
-    const native = ErrCantSend !== undefined && isAdErrorInstance(value, ErrCantSend)
+    const native = isAdErrorInstance(value, ErrCantSend)
     if (!legacy && !native) return undefined
     const details = legacy ? readProp(readProp(value, 'envelope'), 'err_details') : readProp(value, 'errDetails')
     const reason = readProp(details, 'reason'), retry = readProp(details, 'retry_with')

@@ -100,12 +100,12 @@ and shim-driven `not_covered` / safe `agent_not_covered` fallback on an
 uncovered launch. With a truly covered candidate launch those legacy legs
 are omitted explicitly: changing `get` cannot turn its real native transport
 into a legacy one. Held/lookup/final/unknown cases inject synthetic custody
-facts into the packed executor with an explicit fixture transport, because
-the pinned 0.18.8 client cannot serialize E2 options. The stub has no native
-FileChanged/asyncRewake route; this is not proof of E2's client serializer,
+facts into the packed executor with an explicit fixture transport to exercise
+controlled custody outcomes independently of native Claude delivery. The stub
+has no native FileChanged/asyncRewake route; this is not proof of E2's client serializer,
 native Claude delivery, actual turn start, or E6 conditional pause. Run the
 real Claude scenarios against the supplied E2 pair for that evidence;
-covered reconnect stays default-off until AD announces E6 support.
+covered reconnect uses conditional pause and resume with the supported client and agent-director 0.19.0 or later, subject to fresh coverage and readiness checks.
 
 Cheap standalone controls, requiring no Docker or native agent:
 `bun tests/integration/fixtures/busy-send-controls.ts` and
