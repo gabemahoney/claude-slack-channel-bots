@@ -109,9 +109,16 @@ try {
     const { buildMessageAbandonedNotice } = await import(join(pkg, 'src/delivery-notices.ts'))
     const slack = realpathSync(process.env.CUSTODY_SLACK!)
     assert(slack.startsWith(root + sep), 'foreign Slack record')
+    if (process.env.REAL_AGENT_EVIDENCE_DIR) {
+      // Keep the whole record even when this poll's proof fails. Redact each
+      // line independently so a withheld credential header loses no other calls.
+      writeFileSync(join(process.env.REAL_AGENT_EVIDENCE_DIR, 'custody-slack.jsonl'),
+        readFileSync(slack, 'utf8').split('\n').map(redact).join('\n'), { mode: 0o600 })
+    }
     const api = receipts.jsonLines(slack), seq = item(rows, 'head').seq
     proof.abandonmentSurfaceProof(rows, api, seq, { channel: setup.channel, ts: setup.head.ts, label: setup.label,
-      notice: buildMessageAbandonedNotice(identity.renderPersonaRef(persona.name), setup.sender) })
+      notice: buildMessageAbandonedNotice(identity.renderPersonaRef(persona.name), setup.sender, true),
+      plainNotice: buildMessageAbandonedNotice(identity.renderPersonaRef(persona.name), setup.sender) })
     return { seq, notice_exact: true, queued_retained: true, no_reminder: true }
   }
   if (phase === 'surface') {

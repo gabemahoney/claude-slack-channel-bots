@@ -276,11 +276,15 @@ export function compactedSuccessorProof(journal: any[], row: any, entries: reado
 }
 
 export function abandonmentSurfaceProof(journal: any[], api: any[], seq: number, expected: {
-  notice: string; channel: string; ts: string; label: string
+  notice: string; plainNotice: string; channel: string; ts: string; label: string
 }) {
   const notices = api.filter(r => r.event === 'api' && r.method === 'chat.postMessage' && r.text === expected.notice)
-  check(notices.length === 1 && notices[0].channel === expected.channel && notices[0].label === expected.label
-    && (notices[0].thread_ts ?? '') === '', 'abandonment notice missing, duplicated or misrouted')
+  check(notices.length > 0, `abandonment notice missing (observed count: ${notices.length})`)
+  check(notices.length === 1, `abandonment notice duplicated (observed count: ${notices.length})`)
+  check(notices[0].channel === expected.channel && notices[0].label === expected.label
+    && (notices[0].thread_ts ?? '') === '', `abandonment notice misrouted (observed count: ${notices.length})`)
+  const plain = api.filter(r => r.event === 'api' && r.method === 'chat.postMessage' && r.text === expected.plainNotice)
+  check(plain.length === 0, `plain abandonment notice forbidden (observed count: ${plain.length})`)
   const reactions = api.filter(r => r.event === 'api' && r.timestamp === expected.ts && r.channel === expected.channel)
   check(reactions.filter(r => r.method === 'reactions.add' && r.name === 'c8_queued').length === 1
     && !reactions.some(r => r.method === 'reactions.add' && r.name === 'c8_done'

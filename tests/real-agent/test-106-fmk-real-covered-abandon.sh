@@ -10,7 +10,7 @@ custody_push head
 custody_push successor
 wait_until 60 'abandoned head lacks actual non-Final custody while the seed tool is held' custody_ctl held
 custody_abandon_cli first
-wait_until 15 'abandonment notice/reaction used the wrong client or conversation' custody_ctl surface
+wait_until 15 'abandonment Slack surface proof failed (notice variant/count/routing or reaction)' custody_ctl surface
 custody_ctl release seed
 wait_until 180 'successor lacks bound AD Final and exactly one own native intake' custody_ctl final successor
 wait_until 180 'successor and reminder work did not become quiescent' custody_ctl quiet
