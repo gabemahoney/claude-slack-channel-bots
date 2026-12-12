@@ -15,14 +15,37 @@ import type { DeliveryClient, DeliveryReason } from '../src/delivery-engine.ts'
 import type { QueueItem, SubmittedRecord } from '../src/delivery-queue.ts'
 import { unresolvedInputBlocks } from '../src/ad-input-custody.ts'
 
+/** Backstop per-test timeout for the STALL_PATHS matrix (docs/testing-guide.md,
+ * Framework: a named constant sized to the measured cost with margin). Each case
+ * is CPU-bound, not waiting: about 85 min of virtual time fires about 5,100
+ * production-cadence engine polls over a head journal that grows to 168 records
+ * in the retrying modes. Measured cost: 2.1–3.9 s per case in the job
+ * scheduler's 4-CPU containers, 2.2–2.4 s on an idle dev box (b.c22), which
+ * leaves too little headroom under Bun's 5 s default. 20 s is about 5× the worst
+ * tail. No case can hang: every advance and `until` has a finite virtual bound,
+ * and the only real waits are the queue's own fsync/rename. */
+const STALL_ORACLE_CASE_TIMEOUT_MS = 20_000
+
 const runs: StallOracleHarness[] = []
-afterEach(async () => { for (const r of runs.splice(0).reverse()) await r.cleanup() })
+/** Harnesses whose case has ended. Bun doesn't cancel a timed-out body, so
+ * advance() stops a body whose harness afterEach already cleaned up, instead of
+ * letting it keep firing timers into the next case. */
+const ended = new WeakSet<StallOracleHarness>()
+afterEach(async () => {
+  for (const r of runs.splice(0).reverse()) { ended.add(r); await r.cleanup() }
+})
+
+function stopIfEnded(r: StallOracleHarness) {
+  if (ended.has(r)) throw new Error('stall-oracle: this case already ended (timed out); stopping its body')
+}
 
 /** Fire every production timer on the shared clock, without adding the engine
  * harness's manual half-poll ticks. The 30-minute horizons retain every actual
  * engine poll, backoff and reporting deadline at their production cadence. */
 async function advance(r: StallOracleHarness, ms: number) {
+  stopIfEnded(r)
   await r.clock.advance(ms)
+  stopIfEnded(r)
   await r.n.flush()
 }
 
@@ -324,7 +347,7 @@ test.each(STALL_PATHS.flatMap(path => (path.covered ? ['next_step', 'after_turn'
   await advance(r, DELIVERY_STUCK_AFTER_MS)
   expect(r.posts()).toHaveLength(2)
   assertPrivate(s)
-})
+}, STALL_ORACLE_CASE_TIMEOUT_MS)
 
 test.each(['next_step', 'after_turn'] as const)('moving multipart Busy Send (%s) never posts', async timing => {
   const s = await stalled({ name: 'moving', mode: 'ad-wait', covered: true, wait: 'turn_running', reason: 'covered-held' }, timing)
