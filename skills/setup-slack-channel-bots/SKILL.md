@@ -129,9 +129,19 @@ jq -r '.personas[] | select(has("agent_delivery") | not) | .name' "$STATE_DIR/co
   its existing `config.json` here. If an operator-managed start moves the
   state directory, locate it again afterwards before editing.
 - **Missing:** postinstall writes a skeleton with an empty `personas` array.
-  Ask the operator to run `bun src/postinstall.ts` from the package root, or to
-  re-run the install's `bun pm -g trust claude-slack-channel-bots` step (README
-  Quick Start). An empty `{"personas": []}` is also a valid start.
+  Ask the operator to recover the skeleton files in their terminal.
+
+  On bun ≥ 1.1, run `bun pm -g untrusted` and run `bun pm -g trust claude-slack-channel-bots` only if it lists the package. Trust is optional; the files on disk are the only pass criterion.
+
+  The `0 scripts ran … already trusted` exit 1 is harmless and never a rollback trigger. On bun 1.0.x, both subcommands report `unknown command`; skip them.
+
+  If `config.json` or `~/.claude/slack-mcp.json` is missing, run:
+
+  ```sh
+  (cd "${BUN_INSTALL:-$HOME/.bun}/install/global/node_modules/claude-slack-channel-bots" && bun run postinstall)
+  ```
+
+  Re-check both files before proceeding. Both files present passes even if trust is unavailable or the global manifest has no trust entry. An empty `{"personas": []}` is also a valid start.
 - **Present:** read it and list the personas already declared, by `name`, with
   their `working_directory`, `credentials_file` and `dm`, and each section
   they carry: the shared channel IDs, delivery choices and `permission_prompts`. Step 4 tells which
