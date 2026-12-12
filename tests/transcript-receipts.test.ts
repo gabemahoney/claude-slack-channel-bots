@@ -1782,7 +1782,7 @@ test.each(['complete','old-session','old-gap','short-gap'])( 'b.it1 covered-rese
   if (mode === 'complete') expect(run).not.toThrow(); else expect(run).toThrow()
 })
 
-test.each(['complete','store-prefix','posted-text-cli','no-repeat','different-pair','new-id','other-instance','different-bytes',
+test.each(['complete','store-prefix','posted-text-cli','send-ahead','before-proven','early-no-result','no-repeat','different-pair','new-id','other-instance','different-bytes',
   'duplicate-take','duplicate-delivery','blocked-notice','raw-body','foreign-label','pre-fault-notice','no-receipt','fault-not-consumed','observed-hold'])(
   'b.b7m covered-unknown-recovery-proof: %s', async mode => {
     const h=await coveredReceiptFixture(2), log=readFileSync(h.shimLog,'utf8').trim().split('\n')
@@ -1799,6 +1799,16 @@ test.each(['complete','store-prefix','posted-text-cli','no-repeat','different-pa
     if(mode==='duplicate-take') h.takes.push({...h.takes[0],uuid:'extra'})
     if(mode==='duplicate-delivery') h.rows.push({...h.rows.find(r=>r.kind==='delivered')!})
     if(mode==='no-receipt') h.rows.find(r=>r.kind==='delivered')!.receipt.uuid='wrong'
+    if(['send-ahead','before-proven','early-no-result'].includes(mode)) {
+      const follow=h.rows.find(r=>r.kind==='submitted'&&r.seq===2)!
+      const done=h.rows.find(r=>r.kind==='delivered'&&r.seq===1)!
+      done.at=follow.at+5 // The follow-up is submitted while the head is still Held.
+      const path=join(h.options.stateDir,'server.log')
+      const resultAt=mode==='before-proven'?follow.at+1:1015
+      writeFileSync(path,readFileSync(path,'utf8').replace(/^\[[^\]]+\](?= \[slack\] message-delivered:)/m,`[${new Date(done.at).toISOString()}]`)
+        +(mode==='early-no-result'?'':`[${new Date(resultAt).toISOString()}] [slack] delivery persona=alpha: covered-delivery-held: request=delivery-1 class=held reason=readiness_unknown wait_reason=readiness_unknown\n`))
+    }
+
     if(mode==='observed-hold') {
       h.rows.splice(0,h.rows.length,...h.rows.filter(r=>r.seq===1 && r.kind!=='delivered')); h.takes.splice(0)
       scoped.splice(3)
@@ -1811,7 +1821,7 @@ test.each(['complete','store-prefix','posted-text-cli','no-repeat','different-pa
     writeFileSync(notices, ['blocked-notice','raw-body','foreign-label','pre-fault-notice','observed-hold'].includes(mode)?JSON.stringify(notice)+'\n':'')
     writeFileSync(h.shimLog,mode==='store-prefix'?prefixedShimCalls(scoped.join('\n')+'\n'):scoped.join('\n')+'\n');h.save()
     const args=['covered-unknown-recovery-proof',h.options.stateDir,'alpha',h.shimLog,h.options.stateDir,'1','0',notices]
-    const passes=['complete','store-prefix','posted-text-cli','raw-body','foreign-label','pre-fault-notice'].includes(mode)
+    const passes=['complete','store-prefix','posted-text-cli','send-ahead','raw-body','foreign-label','pre-fault-notice'].includes(mode)
     if(mode==='posted-text-cli') {
       // Complete CLI with only marker/import relocation; actual package policy
       // loader, native wrapper parser and shared FIFO receipt audit all run.
@@ -1834,6 +1844,7 @@ test.each(['complete','store-prefix','posted-text-cli','no-repeat','different-pa
       const r=await runFixture('fixtures/real-case-assertions.ts',args)
       expect({code:r.code,err:r.err}).toMatchObject({code:passes?0:['no-receipt','observed-hold'].includes(mode)?75:1})
       if(mode==='no-repeat') expect(r.err).toEqual(['real-case-assertions: covered unknown recovery has no same-pair repeat after lookup'])
+      if(['before-proven','early-no-result'].includes(mode)) expect(r.err).toEqual(['real-case-assertions: covered follow-up was submitted before recovered head was Proven'])
       if(mode==='blocked-notice') expect(r.err).toEqual(['real-case-assertions: covered unknown recovery posted a blocked notice'])
       if(mode==='duplicate-take') expect(r.err).toEqual(['real-case-assertions: covered unknown recovery produced duplicate take-ins'])
     }

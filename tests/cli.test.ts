@@ -1,3 +1,5 @@
+import { makeEngineHarness } from './test-helpers/delivery-engine.ts'
+import { makeCoveredAdSim } from './test-helpers/covered-ad-sim.ts'
 /**
  * cli.test.ts — Coverage for the CLI surface (`start`, `stop`,
  * `clean_restart`, `credentials`) at the createCli factory level, with all
@@ -2704,6 +2706,54 @@ describe('clean_restart — --server or the named bots', () => {
       initClient: async () => {},
       ...o,
     })
+
+  test.each([1, 3])('named clean_restart preserves and reconciles %i Held Pairs through the switching resume', async count => {
+    const key = personaKey(OTHER_BOT)
+    let engine!: Awaited<ReturnType<typeof makeEngineHarness>>
+    const ad = makeCoveredAdSim({ row: () => engine.p(key).row, now: () => engine.clock.now() })
+    const client = { ...ad.client, sendKeys: async (params: Parameters<typeof ad.client.sendKeys>[0]) => {
+      if (params.send_mode) return ad.client.sendKeys(params)
+      const facts = engine.records(key)
+      // Every retained Pair must have its switch refusal before typed input.
+      expect(facts.filter(r => r.kind === 'refused')).toHaveLength(count)
+      return engine.client(key).sendKeys(params)
+    } }
+    engine = await makeEngineHarness({ keys: [key], clientFor: async () => client })
+    try {
+      Object.assign(engine.p(key).row, { busy_send: 'covered', state: 'working' })
+      for (let n = 0; n < count; n++) await engine.accept(`held item ${n}`, key)
+      await engine.tick(key)
+      expect(ad.held()).toHaveLength(count)
+      let phase: 'old' | 'ended' | 'resumed' = 'old'
+      const b = bundle({
+        directorGet: async () => engine.p(key).row,
+        directorPause: async () => { phase = 'ended' },
+        directorStatus: async () => {
+          if (phase === 'old') return engine.p(key).row
+          if (phase === 'ended') { phase = 'resumed'; return ENDED_ROW }
+          // Simulate the AD/server resume boundary; the CLI does no queue IO.
+          ad.endConversation('delivery_switched')
+          Object.assign(engine.p(key).row, { busy_send: 'not_covered', state: 'waiting' })
+          return engine.p(key).row
+        },
+      })
+      await settled(createCli(b.deps).clean_restart([OTHER_BOT]))
+      expect(b.exitCodes).toEqual([])
+      expect(b.pauseCalls).toEqual([otherId()])
+      expect(b.killCalls).toEqual([])
+      expect(b.spawnCalls).toEqual([])
+      expect(engine.records(key).filter(r => r.kind === 'submitted')).toHaveLength(count)
+      expect(engine.records(key).filter(r => r.kind === 'refused')).toEqual([])
+      for (const message of ad.admissions) expect(message.result).toMatchObject({
+        class: 'not_started', reason: 'delivery_switched', final: true, resend_safe: true, retry_with: 'new_id',
+      })
+      await engine.until(() => engine.queue.openCount(key) === 0)
+      expect(engine.records(key).filter(r => r.kind === 'refused')).toHaveLength(count)
+      expect(engine.records(key).filter(r => r.kind === 'delivered').map(r => r.seq)).toEqual(Array.from({ length: count }, (_, n) => n + 1))
+      expect(engine.textCalls(key).map(c => c.params.text)).toEqual(Array.from({ length: count }, (_, n) => `held item ${n}`))
+      expect(engine.errors).toEqual([])
+    } finally { await engine.cleanup() }
+  })
 
   /** The subcommand of each `spawnSync` of the CLI (`stop`, `start`), in order. */
   const spawned = (b: Bundle): string[] => b.spawnCalls.map((c) => c.args.at(-1)!)

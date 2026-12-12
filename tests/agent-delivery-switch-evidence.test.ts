@@ -567,3 +567,42 @@ done
     expect(text).toContain('"${SCENARIO_AD_ROOT}/ad-trail.jsonl"')
   })
 })
+
+// Execute the actual failure boundary with inert CLI/provenance functions.
+test.each(['ok', 'failure', 'stderr-token', 'stdout-token'] as const)(
+  'named restart publishes only leak-scanned failure streams: %s', mode => {
+    const home = mkdtempSync(join(tmpdir(), 'switch-restart-diagnostic-'))
+    try {
+      const source = readFileSync(join(import.meta.dir, 'integration/test-74-fmk-agent-delivery-switch.sh'), 'utf8')
+      const restart = source.match(/^t74_restart\(\) \{[\s\S]*?^\}/m)![0]
+      const library = readFileSync(join(import.meta.dir, 'integration/lib/scenario.sh'), 'utf8')
+      const scan = library.match(/^count_token_like\(\) \{[\s\S]*?^\}/m)![0]
+      const token = fakeToken(BOT_TOKEN_PREFIX, 'switch-restart-diagnostic')
+      const out = mode === 'stdout-token' ? token : 'safe restart stdout'
+      const err = mode === 'stderr-token' ? token : 'safe restart stderr'
+      const shell = join(home, 'diagnostic.sh')
+      writeFileSync(shell, `set -euo pipefail
+SCENARIO_ROOT="$1"; SCENARIO_CLI=inert; KEY=own
+cscb_run() { printf '%s\\n' "$OUTPUT"; printf '%s\\n' "$ERROR" >&2; return "$STATUS"; }
+_scenario_cscb_after() { printf 'provenance\\n'; }
+fail() { printf '%s\\n' "$1" >&2; exit 1; }
+${scan}
+${restart}
+t74_restart
+`)
+      const result = spawnSync('bash', [shell, home], { encoding: 'utf8', timeout: 3000,
+        env: { ...hostSafeChildEnv(home, { tools: ['bash', 'cat', 'grep', 'wc'] }),
+          OUTPUT: out, ERROR: err, STATUS: mode === 'ok' ? '0' : '1' } })
+      expect(result.status).toBe(mode === 'ok' ? 0 : 1)
+      if (mode === 'failure') {
+        expect(result.stderr).toContain(err + '\n' + out)
+        expect(result.stderr).toContain('actual named-Bot clean_restart failed')
+      } else if (mode !== 'ok') {
+        expect(result.stderr).toBe('clean_restart diagnostics contain token-like output; withheld\n')
+        expect(result.stderr).not.toContain(out)
+        expect(result.stderr).not.toContain(err)
+      }
+      expect(result.stdout).toBe(mode === 'ok' ? 'provenance\n' : '')
+      assertNoLeak([result.stdout, result.stderr])
+    } finally { rmSync(home, { recursive: true, force: true }) }
+  })

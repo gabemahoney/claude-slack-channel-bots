@@ -354,24 +354,52 @@ export function assertCoveredHoldWindow(calls: KeyCall[], instance: string, hold
     && ['pause', 'resume'].includes(shimCommand(c.words).verb!)), 'covered reconnect occurred inside delivery hold')
 }
 
+/** A call start alone is not admission proof. The adapter logs this line
+ * only after processing the Pair's own non-Final Result. Use the end of the
+ * logger's millisecond interval when comparing it with a durable intent. */
+function coveredRecoveryResultAt(intent: any, repeats: KeyCall[], key: string, serverLog: string): number {
+  if (!/^[A-Za-z0-9_./:-]+$/.test(intent.delivery_request_id)) return Infinity
+  const prefix = `[slack] delivery persona=${key}: covered-delivery-held: request=${intent.delivery_request_id} `
+  const observations = serverLog.split('\n').flatMap(line => {
+    const at = logLineAt(line), body = line.slice(line.indexOf('] ') + 2)
+    if (!Number.isFinite(at) || !body.startsWith(prefix) || !repeats.some(send => send.at <= at)
+      || !/^class=(held|queued|sent_unconfirmed) reason=\S+ wait_reason=\S+$/.test(body.slice(prefix.length))) return []
+    return [at + LOG_STAMP_MS]
+  })
+  return Math.min(...observations)
+}
+
 /** Same-pair recovery never grants a new delivery identity. The caller also
  * runs the complete shared receipt audit, including exact native takes/FIFO. */
 export function assertCoveredUnknownRecovery(journal: any[], calls: KeyCall[], faults: KeyCall[], instance: string,
-  seq: number, notices: any[], key: string, contracts: Pick<CoveredProofContracts, 'postedBlockedNotice'>, followSeq: number) {
+  seq: number, notices: any[], key: string, contracts: Pick<CoveredProofContracts, 'postedBlockedNotice'>, followSeq: number, serverLog = '') {
   const {fault, intent, text} = assertCoveredSendFault(journal, calls, faults, instance, 'unknown-untyped')
   check(intent.seq === seq, 'covered recovery fault belongs to another item')
   assertCoveredPairSends(calls, instance, intent, text)
-  check(calls.some((lookup, index) => lookup.at >= fault.at && shimCommand(lookup.words).verb === 'get-delivery'
-    && pairMatches(lookup, intent) && calls.slice(index + 1).some(send => send.at >= lookup.at && send.at > fault.at
-      && shimCommand(send.words).verb === 'send-keys' && pairMatches(send, intent))),
-    'covered unknown recovery has no same-pair repeat after lookup')
+  const repeats = calls.flatMap((lookup, index) => lookup.at >= fault.at && shimCommand(lookup.words).verb === 'get-delivery'
+    && pairMatches(lookup, intent) ? calls.slice(index + 1).filter(send => send.at >= lookup.at && send.at > fault.at
+      && shimCommand(send.words).verb === 'send-keys' && pairMatches(send, intent)) : [])
+  check(repeats.length > 0, 'covered unknown recovery has no same-pair repeat after lookup')
   const delivered = assertCoveredReceipt(journal, intent)
   const fixed = journal.find(r => r.kind === 'fixed' && r.seq === followSeq)
   const follow = journal.filter(r => r.kind === 'delivered' && r.seq === followSeq)
-  check(followSeq > seq && fixed?.parts?.length > 0 && fixed.parts.every((_: unknown, i: number) =>
-    follow.some(r => r.part === i + 1 && r.at >= delivered.at))
-    && journal.some(r => r.kind === 'submitted' && r.seq === followSeq && r.at >= delivered.at),
-    'covered follow-up was not delivered after recovered head')
+  check(followSeq > seq && fixed?.parts?.length > 0 && fixed.parts.every((_: unknown, i: number) => {
+    const own = follow.filter(r => r.part === i + 1)
+    return own.length === 1 && Number.isFinite(own[0].at) && own[0].at >= delivered.at
+      && journal.indexOf(own[0]) > journal.indexOf(delivered)
+  }), 'covered follow-up was not delivered after recovered head')
+  const submitted = journal.filter(r => r.kind === 'submitted' && r.seq === followSeq)
+  const resultAt = coveredRecoveryResultAt(intent, repeats, key, serverLog)
+  check(submitted.length > 0 && submitted.every(r => Number.isFinite(r.at) && (r.at >= resultAt ||
+    r.at >= delivered.at && journal.indexOf(r) > journal.indexOf(delivered) && repeats.some(send => send.at <= delivered.at))),
+    'covered follow-up was submitted before recovered head was Proven')
+  for (let part = 1; part <= fixed.parts.length; part++) {
+    const own = submitted.filter(r => r.part === part && r.instance_id === instance
+      && typeof r.caller_uuid === 'string' && r.caller_uuid.length > 0 && typeof r.delivery_request_id === 'string'
+      && follow.some(done => done.part === part && done.receipt?.uuid === r.delivery_request_id))
+    check(own.length === 1, 'covered follow-up lacks its own Pair receipt')
+    assertCoveredReceipt(journal, own[0])
+  }
   check(!notices.some(r => r.event === 'api' && r.method === 'chat.postMessage' && r.label === key.replaceAll('_','')
     && Date.parse(r.ts) >= fault.at && r.response_ts
     && r.text === contracts.postedBlockedNotice({key,name:key})), 'covered unknown recovery posted a blocked notice')
@@ -962,7 +990,7 @@ try {
     const count=Number(arg);check(Number.isSafeInteger(count)&&count>0,'covered recovery needs a positive head ordinal')
     const result=await confirmReceipts(count+1), j=cumulativeJournal()
     assertCoveredUnknownRecovery(j,calls(),faultsSince(arg2),'cscb_'+key,workloadItem(j,count).seq,
-      jsonLines(arg3),key!,await packedCoveredProofContracts(),workloadItem(j,count+1).seq)
+      jsonLines(arg3),key!,await packedCoveredProofContracts(),workloadItem(j,count+1).seq,readFileSync(join(state!,'server.log'),'utf8'))
     check(result.duplicates===0,'covered unknown recovery produced duplicate take-ins')
     console.log('recorded: covered unknown recovered by same-pair repeat after lookup, one delivery, no blocked notice or duplicates, follow-up FIFO complete')
   } else if(command==='covered-lost-reply-proof') {

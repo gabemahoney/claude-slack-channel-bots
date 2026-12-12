@@ -2,9 +2,9 @@
  * Operator-held unknown custody does not strand a later own Final. */
 import { afterEach, describe, expect, test } from 'bun:test'
 import { DELIVERY_ROW_POLL_MS } from '../src/delivery-engine.ts'
-import { COVERED_DELIVERY_RETRY_MS, COVERED_UNKNOWN_REPEAT_LIMIT } from '../src/covered-delivery.ts'
+import { COVERED_DELIVERY_POLL_MS, COVERED_DELIVERY_RETRY_MS, COVERED_UNKNOWN_REPEAT_LIMIT } from '../src/covered-delivery.ts'
 import type { SubmittedRecord } from '../src/delivery-queue.ts'
-import { cannedDeliveryLookup, errCallTimeout, errInternal, errInvalidFlags } from './test-helpers/agent-director-stub.ts'
+import { cannedDeliveryLookup, errCallTimeout, errInternal, errInvalidFlags, errTmuxUnresponsive } from './test-helpers/agent-director-stub.ts'
 import { makeCoveredAdSim, type CoveredPair } from './test-helpers/covered-ad-sim.ts'
 import { makeEngineHarness, type EngineHarness } from './test-helpers/delivery-engine.ts'
 import { heldSlackInput, memoryHold } from './test-helpers/delivery-queue.ts'
@@ -28,6 +28,81 @@ const delivered = (h: EngineHarness) => h.records().filter(r => r.kind === 'deli
 const itemEvents = (h: EngineHarness) => h.events.filter(e => e.type === 'item-delivered').map(e => e.seq)
 
 describe.each(['next_step', 'after_turn'] as const)('CR2 covered uncertainty (%s)', timing => {
+  test.each(['tmux', 'timeout', 'internal', 'transport', 'no-result'] as const)(
+    'uncertain %s send keeps the one-send unknown window until the Pair poll deadline', async fault => {
+      const { h, ad } = await rig(timing, fault === 'no-result' ? {
+        call: async (_key, verb, client, run) => {
+          const answer = await run(client)
+          return verb === 'send-keys' ? {} as typeof answer : answer
+        },
+      } : {})
+      if (fault !== 'no-result') ad.onNextSend(() => fault === 'tmux'
+        ? errTmuxUnresponsive('send-keys', 'the keys may have been delivered; retry later')
+        : fault === 'timeout' ? errCallTimeout('send-keys')
+        : fault === 'internal' ? errInternal() : new Error('lost transport reply'))
+      await h.accept('uncertain first'); await h.accept('unsent successor'); await h.tick()
+      const intent = submitted(h)[0]!
+      const pair = { caller_uuid: intent.caller_uuid, delivery_request_id: intent.delivery_request_id }
+      ad.lookup(pair, cannedDeliveryLookup(null, 'unknown'))
+      const sentAt = ad.calls.find(c => c.verb === 'send-keys')!.at
+      await h.advance(COVERED_DELIVERY_POLL_MS - 1)
+      expect(ad.calls.filter(c => c.verb === 'get-delivery')).toEqual([])
+      expect(ad.log.sendKeysCalls).toHaveLength(1)
+      expect(submitted(h).map(r => r.seq)).toEqual([1])
+      expect(delivered(h)).toEqual([])
+      await h.advance(DELIVERY_ROW_POLL_MS)
+      const lookup = ad.calls.find(c => c.verb === 'get-delivery')!
+      expect(lookup.at - sentAt).toBeGreaterThanOrEqual(COVERED_DELIVERY_POLL_MS)
+      expect(lookup.params).toEqual(pair)
+      const sends = ad.calls.filter(c => c.verb === 'send-keys' &&
+        (c.params as { delivery_request_id?: string }).delivery_request_id === intent.delivery_request_id)
+      expect(sends).toHaveLength(2)
+      expect(sends[1]!.at).toBeGreaterThanOrEqual(lookup.at)
+      expect(ad.log.sendKeysCalls[1]!.delivery_request_id).toBe(intent.delivery_request_id)
+    })
+
+  test('completion of an older Pair cannot flush a newer Uncertain Pair before its own poll deadline', async () => {
+    const { h, ad } = await rig(timing)
+    await h.accept('older Held'); await h.tick()
+    await h.clock.advance(COVERED_DELIVERY_POLL_MS / 2)
+    ad.loseNextReply()
+    await h.accept('newer uncertain'); await h.accept('behind uncertainty')
+    h.engine.wake('alpha'); await h.tick()
+    const pair = ad.admissions[1]!.pair
+    const sentAt = ad.calls.find(c => c.verb === 'send-keys' &&
+      (c.params as { delivery_request_id?: string }).delivery_request_id === pair.delivery_request_id)!.at
+    ad.turnEnd()
+    await h.advance(COVERED_DELIVERY_POLL_MS - 1)
+    expect(delivered(h).map(r => r.seq)).toEqual([1])
+    expect(ad.calls.filter(c => c.verb === 'get-delivery' &&
+      (c.params as { delivery_request_id?: string }).delivery_request_id === pair.delivery_request_id)).toEqual([])
+    expect(submitted(h).map(r => r.seq)).toEqual([1, 2])
+    await h.advance(DELIVERY_ROW_POLL_MS)
+    const lookup = ad.calls.find(c => c.verb === 'get-delivery' &&
+      (c.params as { delivery_request_id?: string }).delivery_request_id === pair.delivery_request_id)!
+    expect(lookup.at - sentAt).toBeGreaterThanOrEqual(COVERED_DELIVERY_POLL_MS)
+    expect(delivered(h).map(r => r.seq)).toEqual([1, 2])
+  })
+
+  test('a failed recovery lookup observes its Pair poll deadline on fast wakes', async () => {
+    const { h, ad } = await rig(timing)
+    ad.loseNextReply()
+    await h.accept('lost reply'); await h.tick()
+    const intent = submitted(h)[0]!, pair = { caller_uuid: intent.caller_uuid, delivery_request_id: intent.delivery_request_id }
+    ad.lookup(pair, errCallTimeout('get-delivery'))
+    await h.advance(COVERED_DELIVERY_POLL_MS)
+    const lookups = () => ad.calls.filter(c => c.verb === 'get-delivery')
+    expect(lookups()).toHaveLength(1)
+    const failedAt = lookups()[0]!.at
+    await h.accept('must wait'); h.engine.wake('alpha'); await h.tick()
+    await h.advance(COVERED_DELIVERY_POLL_MS - 1)
+    expect(lookups()).toHaveLength(1)
+    expect(submitted(h).map(r => r.seq)).toEqual([1])
+    ad.lookup(pair)
+    await h.advance(DELIVERY_ROW_POLL_MS)
+    expect(lookups()[1]!.at - failedAt).toBeGreaterThanOrEqual(COVERED_DELIVERY_POLL_MS)
+  })
+
   test.each(['submitted', 'delivered'].flatMap(kind => [false, true].map(rollback => ({ kind, rollback }))))(
     'MI single-item covered $kind fsync recovery (rollback failure=$rollback) completes once without another intake', async ({ kind, rollback }) => {
       let armed = false, failedSyncs = 0

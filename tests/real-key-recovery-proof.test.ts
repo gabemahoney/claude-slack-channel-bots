@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { assertFirstLaunchWaiting, assertResetKeyRecovery, assertSameConversationReplyPermission, assertSwallowedEnterRecovery, assertUnknownKeyRecovery } from './integration/fixtures/real-case-assertions.ts'
+import { assertCoveredUnknownRecovery, assertFirstLaunchWaiting, assertResetKeyRecovery, assertSameConversationReplyPermission, assertSwallowedEnterRecovery, assertUnknownKeyRecovery } from './integration/fixtures/real-case-assertions.ts'
 import { makeEngineHarness } from './test-helpers/delivery-engine.ts'
 import { cannedGetResult } from './test-helpers/agent-director-stub.ts'
 import { makePersona, makePersonaConfig, makePersonaConfigInput } from './test-helpers/persona-config.ts'
@@ -512,5 +512,59 @@ describe('real key recovery proof', () => {
     const faults = [{ ...fault }], journal = [fixed, text, enter]
     mutate(calls, faults, journal)
     expect(() => assertSwallowedEnterRecovery(journal, calls, faults, 1, instance)).toThrow('durable Enter-only recovery')
+  })
+})
+
+// Recorded shape from 41cc62/00fd5e: the proving repeat returns Held, then
+// the successor is submitted before both completions drain in Pair order.
+describe('SR-15 covered unknown-recovery send-ahead evidence', () => {
+  const request = 'cscb/keys/head/1', followRequest = 'cscb/keys/follow/1'
+  function fixture() {
+    const intent = { kind: 'submitted', seq: 12, part: 1, attempt: 1, at: 1000,
+      instance_id: 'cscb_keys', session_id: 'native', caller_uuid: 'caller', delivery_request_id: request }
+    const follow = { ...intent, seq: 13, at: 1200, delivery_request_id: followRequest }
+    const receipt = (i: typeof intent, at: number) => ({ kind: 'delivered', seq: i.seq, part: 1, at,
+      receipt: { path: 'agent-director:get-delivery', uuid: i.delivery_request_id }, ad: { session_id: 'native' } })
+    const journal: any[] = [intent, { kind: 'fixed', seq: 12, parts: ['head bytes'] }, follow,
+      { kind: 'fixed', seq: 13, parts: ['follow bytes'] }, receipt(intent, 2000), receipt(follow, 2014)]
+    const words = ['send-keys', '--instance-id', 'cscb_keys', '--send-mode', 'steer_turn',
+      '--text', 'head bytes', '--caller-uuid', 'caller', '--delivery-request-id', request]
+    const calls = [{ at: 1001, pid: 'first', words },
+      { at: 1012, pid: 'lookup', words: ['get-delivery', '--caller-uuid', 'caller', '--delivery-request-id', request] },
+      { at: 1100, pid: 'repeat', words }]
+    const faults = [{ at: 1006, pid: 'first', words: ['send-keys', 'send_mode=steer_turn', 'unknown-untyped', '1'] }]
+    const resultAt = 1115
+    const resultLine = (at = resultAt, id = request, persona = 'keys') => `[${new Date(at).toISOString()}] [slack] delivery persona=${persona}: covered-delivery-held: request=${id} class=held reason=readiness_unknown wait_reason=readiness_unknown`
+    return { intent, follow, journal, calls, faults, logs: [resultLine()], resultLine }
+  }
+  function prove(f: ReturnType<typeof fixture>) {
+    return assertCoveredUnknownRecovery(f.journal, f.calls, f.faults, 'cscb_keys', 12, [], 'keys',
+      { postedBlockedNotice: () => 'blocked notice' }, 13, f.logs.join('\n'))
+  }
+  test('accepts a follow-up submitted after a proving repeat Result and before head delivery', () => {
+    const f = fixture()
+    expect(f.follow.at).toBeLessThan(f.journal.find(r => r.kind === 'delivered').at)
+    expect(() => prove(f)).not.toThrow()
+  })
+  test.each(['before-repeat', 'before-result', 'missing-result', 'foreign-request', 'foreign-persona',
+    'pre-repeat-result', 'ambiguous-stamp', 'missing-follow-receipt', 'wrong-follow-receipt',
+    'duplicate-follow-receipt', 'follow-before-head', 'tied-completions-reversed'] as const)('rejects %s', mode => {
+    const f = fixture()
+    if (mode === 'before-repeat') f.follow.at = 1099
+    if (mode === 'before-result') f.follow.at = 1114
+    if (mode === 'missing-result') f.logs = []
+    if (mode === 'foreign-request') f.logs = [f.resultLine(1115, 'foreign')]
+    if (mode === 'foreign-persona') f.logs = [f.resultLine(1115, request, 'foreign')]
+    if (mode === 'pre-repeat-result') f.logs = [f.resultLine(1099)]
+    if (mode === 'ambiguous-stamp') f.follow.at = 1115 // Result lies in [1115,1116).
+    if (mode === 'missing-follow-receipt') f.journal.pop()
+    if (mode === 'wrong-follow-receipt') f.journal.at(-1).receipt.uuid = request
+    if (mode === 'duplicate-follow-receipt') f.journal.push({ ...f.journal.at(-1) })
+    if (mode === 'follow-before-head') f.journal.at(-1).at = 1999
+    if (mode === 'tied-completions-reversed') {
+      f.journal.at(-1).at = 2000
+      const head = f.journal.splice(4, 1)[0]; f.journal.push(head)
+    }
+    expect(() => prove(f)).toThrow()
   })
 })

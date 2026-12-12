@@ -122,9 +122,15 @@ t74_confirm() {
     wait_until 30 'Agent Delivery pending review not cleared' test ! -e "${SLACK_STATE_DIR}/config.json.pending"
 }
 t74_restart() {
-    cscb_run env -u SLACK_BOT_TOKEN -u SLACK_APP_TOKEN -u CSCB_PERSONA -u SLACK_DRY_RUN \
-        "${SCENARIO_CLI}" clean_restart "${KEY}" > "${SCENARIO_ROOT}/restart.out" 2> "${SCENARIO_ROOT}/restart.err" \
-        || fail 'actual named-Bot clean_restart failed'
+    if ! cscb_run env -u SLACK_BOT_TOKEN -u SLACK_APP_TOKEN -u CSCB_PERSONA -u SLACK_DRY_RUN \
+        "${SCENARIO_CLI}" clean_restart "${KEY}" > "${SCENARIO_ROOT}/restart.out" 2> "${SCENARIO_ROOT}/restart.err"; then
+        # CLI errors are redacted by production; scan both captured streams
+        # before publishing either, as for the scenario's closing evidence.
+        [[ "$(count_token_like "${SCENARIO_ROOT}/restart.err" "${SCENARIO_ROOT}/restart.out")" == 0 ]] \
+            || fail 'clean_restart diagnostics contain token-like output; withheld'
+        cat "${SCENARIO_ROOT}/restart.err" "${SCENARIO_ROOT}/restart.out" >&2
+        fail 'actual named-Bot clean_restart failed'
+    fi
     _scenario_cscb_after || fail 'CSCB caller provenance capture failed'
 }
 t74_reconciled() {

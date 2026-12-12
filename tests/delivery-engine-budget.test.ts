@@ -9,6 +9,8 @@ import { makeEngineHarness, type EngineHarness } from './test-helpers/delivery-e
 import { durableIo } from './test-helpers/durable-io.ts'
 import type { FakeClock } from './test-helpers/fake-clock.ts'
 import { makeCoveredAdSim } from './test-helpers/covered-ad-sim.ts'
+import { makeBusyHarness } from './test-helpers/busy-send.ts'
+import { cannedBusyResult, cannedDeliveryLookup, errTmuxUnresponsive } from './test-helpers/agent-director-stub.ts'
 import { buildCoveredOrderBreakLog, COVERED_DELIVERY_RETRY_MS } from '../src/covered-delivery.ts'
 
 const harnesses: EngineHarness[] = []
@@ -248,4 +250,49 @@ test.each(['next_step', 'after_turn'] as const)('covered %s not_started audit re
   expect(ad.log.sendKeysCalls).toHaveLength(count + 2)
   const auditCalls = ad.calls.slice(offset)
   expect(Math.max(...auditCalls.map(call => auditCalls.filter(c => c.at > call.at - WINDOW_MS && c.at <= call.at).length))).toBeLessThanOrEqual(LIMIT)
+})
+
+// The uncertain lookup takes the last call in a real budget window. The row
+// read before repeat must wait on that budget, without installing a 60s hold.
+test.each(['next_step', 'after_turn'] as const)('covered %s unknown recovery resumes at budget expiry instead of a read-failure hold', async timing => {
+  const h = await makeBusyHarness()
+  let now = 1000
+  const budget = createDeliveryCallBudget(() => now)
+  const step = () => h.step({ busySendTiming: timing, cover: budget.cover })
+  const advance = async (ms: number) => { now += ms; await h.advance(ms) }
+  h.call(async (_verb, run) => { budget(); return run(h.client) })
+  h.read(async () => { budget(); return h.row })
+  h.script.getDeliveryResult = cannedDeliveryLookup(null, 'unknown')
+  let lost = true
+  h.script.sendKeysFn = params => {
+    if (lost) { lost = false; return errTmuxUnresponsive('send-keys', 'the keys may have been delivered') }
+    return cannedBusyResult({ caller_uuid: params.caller_uuid!, request_id: params.delivery_request_id! })
+  }
+  try {
+    // The old multipart traffic need only fill this persona's budget; it
+    // contributes no custody, repeat counter or part retry state to this Pair.
+    for (let n = 0; n < LIMIT - 4; n++) budget()
+    await expect(step()).rejects.toBeInstanceOf(Error)
+    const intent = h.intent()
+    expect(h.calls.sendKeysCalls).toHaveLength(1)
+    // Apply assignment 1's poll spacing even on the original code: this
+    // interleaving therefore proves the 60s bug survives that repair alone.
+    await advance(h.module.COVERED_DELIVERY_POLL_MS)
+    let budgetWait: unknown
+    try { await step() } catch (error) { budgetWait = error }
+    expect(h.calls.getDeliveryCalls).toHaveLength(1)
+    expect(h.calls.sendKeysCalls).toHaveLength(1)
+    expect(h.infos.filter(line => line.includes('repeating the same pair'))).toEqual([])
+    expect(h.notices).toEqual([])
+    await advance(WINDOW_MS - h.module.COVERED_DELIVERY_POLL_MS)
+    await step()
+    expect(h.calls.getDeliveryCalls).toHaveLength(2)
+    expect(h.calls.sendKeysCalls).toHaveLength(2)
+    expect(budgetWait).toBeInstanceOf(DeliveryBudgetWait)
+    expect(h.calls.sendKeysCalls.every(call => call.caller_uuid === intent.caller_uuid && call.delivery_request_id === intent.delivery_request_id)).toBe(true)
+    expect(h.infos.filter(line => line.includes('repeating the same pair'))).toHaveLength(1)
+    expect(h.records().filter(r => r.kind === 'submitted')).toHaveLength(1)
+    expect(h.records().filter(r => ['refused', 'submission-blocked', 'sent'].includes(r.kind))).toEqual([])
+    expect(h.notices).toEqual([])
+  } finally { await h.cleanup() }
 })

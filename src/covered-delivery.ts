@@ -154,7 +154,7 @@ function deliveryResult(value: unknown): BusyDeliveryResult | undefined {
 }
 interface CoveredPartState { after: number; retry: number }
 interface CoveredPairState {
-  after: number; repeatAfter: number; unknown: boolean; repeats: number; checkedEpoch: number; repeatDisabled: boolean
+  after: number; uncertainAfter: number; repeatAfter: number; unknown: boolean; repeats: number; checkedEpoch: number; repeatDisabled: boolean
   wait?: string; logged: Set<string>; notified: boolean
 }
 interface ResendAudit { intent: SubmittedRecord; pending: Set<string>; announced: boolean }
@@ -191,7 +191,7 @@ export function createCoveredDelivery(deps: {
   function pairState(key: string, intent: SubmittedRecord): CoveredPairState {
     const s = state(key), id = coveredPairId(intent)
     let p = s.pairs.get(id)
-    if (!p) { p = { after: 0, repeatAfter: 0, unknown: false, repeats: 0, checkedEpoch: -1, repeatDisabled: false, logged: new Set(), notified: false }; s.pairs.set(id, p) }
+    if (!p) { p = { after: 0, uncertainAfter: 0, repeatAfter: 0, unknown: false, repeats: 0, checkedEpoch: -1, repeatDisabled: false, logged: new Set(), notified: false }; s.pairs.set(id, p) }
     return p
   }
   const pairsFor = (key: string) => coveredPairs(deps.queue, key)
@@ -362,7 +362,7 @@ export function createCoveredDelivery(deps: {
     // durable. A failed append forces a fresh lookup, without caching a Final.
     if (r.final && !completes) await blocked(input, intent, 'final-' + r.class)
     s.proven.add(id); p.checkedEpoch = s.epoch
-    p.unknown = false; p.repeatAfter = 0
+    p.unknown = false; p.repeatAfter = 0; p.uncertainAfter = 0
     s.parts.delete(partId(input.item, intent.part))
     if (completes) {
       p.wait = undefined
@@ -420,13 +420,13 @@ export function createCoveredDelivery(deps: {
       checkDeliveryCurrent(input)
       const r = deliveryResult(answer)
       p.after = deps.now() + (r ? COVERED_DELIVERY_POLL_MS : delay)
-      if (!r) p.repeatAfter = p.after
+      if (!r) p.repeatAfter = p.uncertainAfter = p.after
       return r ? result(input, intent, r) : 'waiting'
     } catch (error) {
       checkDeliveryCurrent(input)
       if (!dispatched) throw error
       p.after = deps.now() + delay
-      p.repeatAfter = p.after
+      p.repeatAfter = p.uncertainAfter = p.after
       if (isInvalidFlagsError(error)) return blocked(input, intent, 'CSCB bug: malformed covered send-keys; automatic retry disabled')
       const details = cantSendDetailsOf(error)
       if (!details) throw error
@@ -437,21 +437,25 @@ export function createCoveredDelivery(deps: {
   }
   async function lookup(input: CoveredDeliveryStep, intent: SubmittedRecord, control: CoveredStepControl): Promise<CoveredDeliveryAction> {
     const s = state(input.key), p = pairState(input.key, intent)
-    if (!control.force && p.after > deps.now()) return 'waiting'
+    // Recovery/revalidation and batch flushes may skip routine/Operator
+    // holds, but never an Uncertain call's minimum observation spacing.
+    if (p.uncertainAfter > deps.now() || !control.force && p.after > deps.now()) return 'waiting'
     input.cover?.(1) // A budget pause starts no observation and retains its place.
     // The next attempted observation supersedes acceptance proof even if the
     // call fails. The poll cooldown cannot authorize successor dispatch.
     s.proven.delete(coveredPairId(intent))
-    p.wait = undefined; p.after = deps.now() + COVERED_DELIVERY_POLL_MS
+    p.wait = undefined; p.uncertainAfter = p.after = deps.now() + COVERED_DELIVERY_POLL_MS
     let found: BusyDeliveryLookup
     try {
       found = await input.call('get-delivery', c => c.getDelivery!({ caller_uuid: intent.caller_uuid, delivery_request_id: intent.delivery_request_id }))
       checkDeliveryCurrent(input)
     } catch (error) {
       checkDeliveryCurrent(input)
+      p.uncertainAfter = p.after = deps.now() + COVERED_DELIVERY_POLL_MS
       if (isInvalidFlagsError(error)) return blocked(input, intent, 'CSCB bug: malformed covered get-delivery')
       throw error
     }
+    p.uncertainAfter = p.after = deps.now() + COVERED_DELIVERY_POLL_MS
     p.checkedEpoch = s.epoch
     const r = deliveryResult(found.result)
     if (found.lookup === 'found' && r) return result(input, intent, r)
@@ -474,6 +478,9 @@ export function createCoveredDelivery(deps: {
     const noRepeat = 'lookup-unknown: outcome unknown; automatic resend forbidden'
     if (!input.item.fixed || !isCoveredRow(input.row)) return holdUnknown(input, intent, noRepeat)
     if (!input.ready()) return holdUnknown(input, intent)
+    // Keep a local budget pause outside the row-read failure hold. Reserve
+    // the fresh read and repeat together, as for other key steps.
+    input.cover?.(2)
     let fresh: GetResult | undefined
     try { fresh = await readFresh(input) } catch (error) { checkDeliveryCurrent(input); return holdUnknown(input, intent) }
     if (!fresh) return holdUnknown(input, intent)
@@ -527,10 +534,12 @@ export function createCoveredDelivery(deps: {
       checkDeliveryCurrent(input)
       pairState(key, intent).after = deps.now() + COVERED_DELIVERY_POLL_MS
       const r = deliveryResult(answer)
+      if (!r) pairState(key, intent).uncertainAfter = pairState(key, intent).after
       return r ? result(input, intent, r) : 'waiting'
     } catch (error) {
       checkDeliveryCurrent(input)
       if (!dispatched) { await refused(input, intent); throw error }
+      pairState(key, intent).uncertainAfter = pairState(key, intent).after = deps.now() + COVERED_DELIVERY_POLL_MS
       if (isInvalidFlagsError(error)) return blocked(input, intent, 'CSCB bug: malformed covered send-keys; automatic retry disabled')
       const details = cantSendDetailsOf(error)
       if (!details) throw error
@@ -579,7 +588,7 @@ export function createCoveredDelivery(deps: {
     // membership and the AD budget, not the ordinary Held polling rule.
     for (const pair of pairsFor(key).filter(pairHasCustody)) {
       const p = pairState(key, pair.intent)
-      if (p.checkedEpoch === state(key).epoch) continue
+      if (p.checkedEpoch === state(key).epoch || p.uncertainAfter > deps.now()) continue
       await step(inputFor(run, { item: pair.item, part: pair.intent.part }), { force: true, lookupOnly: true, reconcileBlocked: true })
       seen.add(coveredPairId(pair.intent))
     }
