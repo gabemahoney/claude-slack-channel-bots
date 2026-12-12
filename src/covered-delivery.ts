@@ -1,4 +1,5 @@
 import type { BusySendTiming } from './config.ts'
+import { DeliveryBudgetWait } from './delivery-call-budget.ts'
 /** AD busy-send adapter (SRD t1.kii.kn). No pane reads or transcript receipts.
  * Uncertain custody permits bounded same-pair repeats, never a fresh send ID.
  * All AD calls use the engine's injected client, outage wrapper and budget.
@@ -482,7 +483,11 @@ export function createCoveredDelivery(deps: {
     // the fresh read and repeat together, as for other key steps.
     input.cover?.(2)
     let fresh: GetResult | undefined
-    try { fresh = await readFresh(input) } catch (error) { checkDeliveryCurrent(input); return holdUnknown(input, intent) }
+    try { fresh = await readFresh(input) } catch (error) {
+      checkDeliveryCurrent(input)
+      if (error instanceof DeliveryBudgetWait) throw error
+      return holdUnknown(input, intent)
+    }
     if (!fresh) return holdUnknown(input, intent)
     if (!isCoveredRow(fresh)) return holdUnknown(input, intent, noRepeat)
     if (!input.ready()) return holdUnknown(input, intent)

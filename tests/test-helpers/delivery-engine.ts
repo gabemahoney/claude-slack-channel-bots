@@ -141,10 +141,12 @@ export async function makeEngineHarness(options: { busySendTiming?: DeliveryEngi
     },
     keyCalls(key = 'alpha') { return calls.filter(c => c.key === key && c.verb === 'send-keys') as { key: string; verb: string; at: number; params: SendKeysParams }[] },
     textCalls(key = 'alpha') { return h.keyCalls(key).filter(c => c.params.no_enter) },
-    async restartServer() {
+    /** Seed a controlled on-disk recovery outcome only after the old owners stop. */
+    async restartServer(beforeReopen?: (stateDir: string) => void) {
       if (options.queue) throw new Error('the caller owns external queue reopen')
       closeDeliveryQueueReaders(queue)
       await engines.stop(); await realQueue.stop()
+      beforeReopen?.(root)
       realQueue = await makeQueue(root, { now: clock.now, fs: queueIo.fs, canMaintain: options.canMaintain, onEvent: options.queueOnEvent })
       const append = queue.append
       Object.assign(queue, realQueue, { append })

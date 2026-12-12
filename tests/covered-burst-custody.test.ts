@@ -3,7 +3,7 @@ import type { SubmittedRecord } from '../src/delivery-queue.ts'
 import { makeEngineHarness, type EngineHarness } from './test-helpers/delivery-engine.ts'
 import { makeCoveredAdSim, type CoveredAdSim, type CoveredPair } from './test-helpers/covered-ad-sim.ts'
 import { cannedDeliveryLookup, makeStubClient } from './test-helpers/agent-director-stub.ts'
-import { heldSlackInput, memoryHold } from './test-helpers/delivery-queue.ts'
+import { heldSlackInput, memoryHold, seedQueue, readQueue } from './test-helpers/delivery-queue.ts'
 import { readFileSync } from 'node:fs'
 import ts from 'typescript'
 import type { BusyDeliveryLookup } from '../src/ad-busy-send-types.ts'
@@ -317,5 +317,90 @@ describe.each(['next_step', 'after_turn'] as const)('SR-15 custody (%s)', timing
     await h.advance(60000)
     expect(ad.admissions.map(m => m.body)).toEqual(['old A', 'old B', 'old A', 'old B', 'new C'])
     expect(typedTexts).toEqual([])
+  })
+})
+
+// SR-14.1 / SR-15.2(a): the durable Operator block is deliberately caused by
+// SR-15.7, not by treating any ordinary unknown lookup as an automatic block.
+describe.each(['next_step', 'after_turn'] as const)('SR-14.1 blocked Uncertain Pair (%s)', timing => {
+  test.each(['Proven', 'refused', 'abandoned'] as const)('released Memory Hold waits across restart until B is %s', async resolution => {
+    const { h, ad, notices, hooks } = await rig(timing)
+    const held = heldSlackInput(memoryHold(h.clock.now()), { text: 'A released later' })
+    await h.queue.acceptDecided('alpha', held.key, () => ({ store: held }), undefined)
+    await h.accept('B'); await h.accept('C'); await h.tick()
+    expect(ad.admissions.map(m => m.body)).toEqual(['B', 'C'])
+    const [b, c] = ad.admissions
+    // Retain observed journal facts across legitimate closed-item compaction.
+    const history: ReturnType<EngineHarness['records']> = []
+    const records = () => {
+      for (const record of h.records()) if (!history.some(old => JSON.stringify(old) === JSON.stringify(record))) history.push(record)
+      return history
+    }
+    const completed = () => records().filter(r => r.kind === 'delivered')
+    const pairSeqs = () => records().filter(r => r.kind === 'submitted').map(r => r.seq)
+    const block = () => h.records().find(r => r.kind === 'submission-blocked' && r.seq === 2)
+    const cLookups = () => lookupIds(ad).filter(id => id === c!.pair.delivery_request_id).length
+    // C's Final is already available, but the first recovery read cannot
+    // append it until B has a durable completion resolution. SR-15.6 counts
+    // B's submission-blocked as that resolution, independently of admission.
+    if (resolution === 'refused') {
+      ad.notStarted(b!.pair)
+      ad.setResult(c!.pair, { class: 'delivered_confirmed', final: true, reason: 'exact_intake',
+        launch_token: 'C-own-final', evidence_kind: 'simulated_intake', wait: null })
+    } else ad.turnEnd()
+    let earlyFinal = false
+    hooks.lookup = async (pair, answer) => {
+      if (pair.delivery_request_id === c!.pair.delivery_request_id && !block()) {
+        expect(answer).toMatchObject({ lookup: 'found', result: { final: true } })
+        earlyFinal = true
+      }
+      return answer
+    }
+    ad.lookup(b!.pair, cannedDeliveryLookup(null, 'unknown'))
+    await h.restartServer(); await h.tick()
+    expect(earlyFinal).toBe(true)
+    expect(completed()).toEqual([])
+    expect(block()).toMatchObject({ reason: 'lookup-unknown: later Pair accepted; automatic resend forbidden' })
+    expect(notices.length).toBeGreaterThan(0)
+    expect(cLookups()).toBeGreaterThan(0)
+    const firstCReads = cLookups()
+    expect(ad.calls.filter(call => call.verb === 'send-keys')).toHaveLength(2)
+    await h.queue.resolveHolds('alpha', [{ seq: 1, outcome: 'released', at: h.clock.now() }])
+    await h.queue.append('alpha', { v: 1, kind: 'fixed', seq: 1, parts: ['A released later'] })
+    h.engine.wake('alpha'); await h.advance(2000)
+    expect(pairSeqs()).toEqual([2, 3])
+    expect(cLookups()).toBeGreaterThan(firstCReads) // Final was fetched again, not cached.
+    expect(completed().map(r => r.seq)).toEqual([3])
+    expect(h.records().findIndex(r => r.kind === 'delivered' && r.seq === 3)).toBeGreaterThan(
+      h.records().findIndex(r => r.kind === 'submission-blocked' && r.seq === 2))
+    await h.restartServer(); await h.tick(); await h.advance(2000)
+    expect(pairSeqs()).toEqual([2, 3])
+    expect(ad.calls.filter(call => call.verb === 'send-keys')).toHaveLength(2)
+    expect(completed().map(r => r.seq)).toEqual([3]) // B is still Uncertain: C's completion grants no A send.
+
+    // Consume the independently retained AD Final or a durable abandonment
+    // outcome. The latter tests replay/barrier release, not the CLI's head-only
+    // target selection (A is now that command's head).
+    ad.lookup(b!.pair)
+    if (resolution === 'abandoned') await h.restartServer(root => seedQueue(root, [
+      ...readQueue(root), { v: 1, kind: 'abandoned', seq: 2, at: h.clock.now() },
+    ]))
+    h.engine.wake('alpha')
+    await h.until(() => ad.admissions.some(m => m.body === 'A released later'))
+    expect(pairSeqs().slice(0, 3)).toEqual([2, 3, 1])
+    if (resolution === 'Proven') expect(completed().map(r => r.seq)).toEqual([3, 2])
+    if (resolution === 'refused') expect(h.records().some(r => r.kind === 'refused' && r.seq === 2)).toBe(true)
+    if (resolution === 'abandoned') expect(records().some(r => r.kind === 'abandoned' && r.seq === 2)).toBe(true)
+    ad.turnEnd(); await h.advance(2000)
+    const expected = resolution === 'Proven' ? [3, 2, 1] : [3, 1]
+    expect(completed().map(r => r.seq)).toEqual(expected)
+    const journal = records(), bResolved = journal.findIndex(r => r.seq === 2 &&
+      r.kind === (resolution === 'Proven' ? 'delivered' : resolution === 'refused' ? 'refused' : 'abandoned'))
+    expect(bResolved).toBeGreaterThanOrEqual(0)
+    expect(journal.findIndex(r => r.kind === 'submitted' && r.seq === 1)).toBeGreaterThan(bResolved)
+    // Completion resolution remains Pair ordered: B's durable block, then
+    // C's Final. A follows both, even if B's own later Final arrives after C.
+    for (const done of completed()) expect(ad.admissions.some(m => m.pair.delivery_request_id === done.receipt.uuid)).toBe(true)
+    expect(h.events.filter(e => e.type === 'item-delivered').map(e => e.seq)).toEqual(expected)
   })
 })

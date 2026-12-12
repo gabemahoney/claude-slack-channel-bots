@@ -1,4 +1,6 @@
 import type { BusySendTiming } from './config.ts'
+import { createDeliveryCallBudget, DeliveryBudgetWait, type DeliveryCallBudget } from './delivery-call-budget.ts'
+export { createDeliveryCallBudget, DeliveryBudgetWait, type DeliveryCallBudget } from './delivery-call-budget.ts'
 import { createOperationScope } from './operation-scope.ts'
 /** Durable one-part-at-a-time delivery executor.
  * All environment access is injected; importing this module does no I/O. */
@@ -10,7 +12,7 @@ import { type DeliveryLifecycle, type DeliveryClock, systemDeliveryClock, NOT_NO
 import { decideEngine, decideGate, firstSendGate, recoveryEnterGate, latestDeliveryAttempt, retypeGate, selectDeliveryTarget, NO_DELIVERY_PAIR, createDeliveryReading, createDeliveryPolicyState, type DeliveryPair, type DeliveryPolicyEngine, type DeliveryPolicyKnowledge, type DeliveryReading, type DeliveryTimer } from './delivery-policy.ts'
 import { deliveryStallErrorClassOf, type DeliveryStallErrorClass, submissionUnconfirmedFactsOf, type SubmissionUnconfirmedFacts, classifyAdError, isAdErrorInstance, classifyWithInvalidFlagsRecheck, type AdCall } from './ad-error-class.ts'
 import { ErrInvalidFlags, ErrSpawnNotFound, ErrSpawnNotInteractive, ErrSendKeysWhileRelayed, ErrRelayFallenBack, ErrDialogMaybeOpen, ErrPaneChanged, ErrSystemInstallDisappeared } from './agent-director-errors.ts'
-import { ENTER_DELAY_MS, RECEIPT_WAIT_MS, RETYPE_BACKOFF_MS, DELIVERY_MAX_AD_CALLS_PER_S, DELIVERY_ROW_POLL_MS } from './delivery-constants.ts'
+import { ENTER_DELAY_MS, RECEIPT_WAIT_MS, RETYPE_BACKOFF_MS, DELIVERY_ROW_POLL_MS } from './delivery-constants.ts'
 import type { DeliveryAgent } from './delivery-receipt.ts'
 import { createCoveredDelivery, isCoveredRow, hasUnresolvedCoveredCustody, type CoveredClient } from './covered-delivery.ts'
 import { coveredItemBlocked } from './covered-delivery-view.ts'
@@ -108,21 +110,6 @@ export interface DeliveryEngines {
   running(key: string): boolean
   snapshot(key: string): DeliveryPolicyKnowledge | undefined
   status(key: string): DeliveryStatus | undefined
-}
-export class DeliveryBudgetWait extends Error { constructor(readonly delayMs: number) { super('Delivery call budget') } }
-/** Calling it records one call. `cover` records nothing: it throws until a
- * step's `calls` all fit the window together. */
-export interface DeliveryCallBudget { (): void; cover(calls: number): void }
-/** The sliding ten-second window counts every engine and deferred call. */
-export function createDeliveryCallBudget(now: () => number, callsPerSecond = DELIVERY_MAX_AD_CALLS_PER_S): DeliveryCallBudget {
-  const calls: number[] = [], limit = callsPerSecond * 10
-  function check(at: number, count: number): void {
-    while (calls.length && calls[0]! <= at - 10000) calls.shift()
-    // Calls leave in age order: wait for the one whose expiry makes room for all.
-    const over = calls.length + Math.min(count, limit) - limit
-    if (over > 0) throw new DeliveryBudgetWait(calls[over - 1]! + 10000 - at)
-  }
-  return Object.assign(() => { const at = now(); check(at, 1); calls.push(at) }, { cover: (count: number) => check(now(), count) })
 }
 // A key's fresh reads are spent only when the budget also covers the key:
 // a read whose key is then refused fills the window that the key waits on.

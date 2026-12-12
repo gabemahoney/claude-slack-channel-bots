@@ -7,10 +7,11 @@ import type { SendKeysParams } from 'agent-director'
 import { createDeliveryCallBudget, DELIVERY_MAX_AD_CALLS_PER_S, DELIVERY_ROW_POLL_MS, DeliveryBudgetWait, ENTER_DELAY_MS } from '../src/delivery-engine.ts'
 import { makeEngineHarness, type EngineHarness } from './test-helpers/delivery-engine.ts'
 import { durableIo } from './test-helpers/durable-io.ts'
-import type { FakeClock } from './test-helpers/fake-clock.ts'
+import { createFakeClock, type FakeClock } from './test-helpers/fake-clock.ts'
+import { qualifyOwnRowRead } from '../src/own-row-settle.ts'
 import { makeCoveredAdSim } from './test-helpers/covered-ad-sim.ts'
 import { makeBusyHarness } from './test-helpers/busy-send.ts'
-import { cannedBusyResult, cannedDeliveryLookup, errTmuxUnresponsive } from './test-helpers/agent-director-stub.ts'
+import { cannedBusyResult, cannedDeliveryLookup, errTmuxUnresponsive, errCallTimeout } from './test-helpers/agent-director-stub.ts'
 import { buildCoveredOrderBreakLog, COVERED_DELIVERY_RETRY_MS } from '../src/covered-delivery.ts'
 
 const harnesses: EngineHarness[] = []
@@ -293,6 +294,76 @@ test.each(['next_step', 'after_turn'] as const)('covered %s unknown recovery res
     expect(h.infos.filter(line => line.includes('repeating the same pair'))).toHaveLength(1)
     expect(h.records().filter(r => r.kind === 'submitted')).toHaveLength(1)
     expect(h.records().filter(r => ['refused', 'submission-blocked', 'sent'].includes(r.kind))).toEqual([])
+    expect(h.notices).toEqual([])
+  } finally { await h.cleanup() }
+})
+
+// CR-R2-1: reuse the reviewer's real-qualifier interleaving, with recovery
+// expectations. Fixed cover(2) cannot bound a variable confirmation loop.
+test.each(['next_step', 'after_turn'] as const)('covered %s qualified-read budget pause propagates and resumes at budget expiry', async timing => {
+  const h = await makeBusyHarness(), clock = createFakeClock({ start: 1000 })
+  const budget = createDeliveryCallBudget(clock.now)
+  const step = () => h.step({ busySendTiming: timing, cover: budget.cover })
+  let budgetInRead = false, recoveryError: unknown, first = true
+  h.call(async (_verb, run) => { budget(); return run(h.client) })
+  h.read(async () => { budget(); return h.row })
+  h.script.sendKeysFn = params => {
+    if (first) { first = false; return errTmuxUnresponsive('send-keys', 'the keys may have been delivered') }
+    return cannedBusyResult({ caller_uuid: params.caller_uuid!, request_id: params.delivery_request_id! })
+  }
+  h.script.getDeliveryResult = cannedDeliveryLookup(null, 'unknown')
+  try {
+    for (let i = 0; i < LIMIT - 6; i++) budget()
+    await expect(step()).rejects.toBeInstanceOf(Error)
+    const intent = h.intent()
+    await h.advance(1000); await clock.advance(1000)
+    h.read(async () => {
+      const read = async () => {
+        try { budget() } catch (error) { budgetInRead = error instanceof DeliveryBudgetWait; throw error }
+        return { ...h.row, state: 'pending' as const, launch_started_at: null, state_changed_at: new Date(clock.now()).toISOString() }
+      }
+      return qualifyOwnRowRead(await read(), read, { owner: 'qualified-budget-regression', goes: () => true,
+        services: { clock, effectiveWaitMs: () => 100 } })
+    })
+    const recovery = step().catch(error => { recoveryError = error })
+    await clock.flush(); await clock.advance(100); await clock.advance(100); await recovery
+    expect(budgetInRead).toBe(true)
+    expect(h.calls.getDeliveryCalls).toHaveLength(1)
+    expect(h.calls.sendKeysCalls).toHaveLength(1)
+    h.read(async () => { budget(); return h.row })
+    await h.advance(9000); await clock.advance(9000)
+    await step()
+    expect(h.calls.getDeliveryCalls).toHaveLength(2)
+    expect(h.calls.sendKeysCalls).toHaveLength(2)
+    expect(recoveryError).toBeInstanceOf(DeliveryBudgetWait)
+    expect(h.calls.sendKeysCalls.every(call => call.caller_uuid === intent.caller_uuid && call.delivery_request_id === intent.delivery_request_id)).toBe(true)
+    expect(h.records().filter(r => r.kind === 'submitted')).toHaveLength(1)
+    expect(h.records().filter(r => ['refused', 'submission-blocked', 'sent'].includes(r.kind))).toEqual([])
+    expect(h.notices).toEqual([])
+  } finally { await h.cleanup() }
+})
+
+test.each(['next_step', 'after_turn'] as const)('covered %s genuine recovery row-read failure retains its 60-second hold', async timing => {
+  const h = await makeBusyHarness()
+  let first = true
+  const step = () => h.step({ busySendTiming: timing })
+  h.script.sendKeysFn = params => {
+    if (first) { first = false; return errTmuxUnresponsive('send-keys', 'the keys may have been delivered') }
+    return cannedBusyResult({ caller_uuid: params.caller_uuid!, request_id: params.delivery_request_id! })
+  }
+  h.script.getDeliveryResult = cannedDeliveryLookup(null, 'unknown')
+  try {
+    await expect(step()).rejects.toBeInstanceOf(Error)
+    await h.advance(h.module.COVERED_DELIVERY_POLL_MS)
+    h.read(async () => { throw errCallTimeout('get') })
+    expect(await step()).toBe('waiting')
+    h.read(async () => h.row)
+    await h.advance(COVERED_DELIVERY_RETRY_MS - 1); await step()
+    expect(h.calls.getDeliveryCalls).toHaveLength(1)
+    expect(h.calls.sendKeysCalls).toHaveLength(1)
+    await h.advance(1); await step()
+    expect(h.calls.getDeliveryCalls).toHaveLength(2)
+    expect(h.calls.sendKeysCalls).toHaveLength(2)
     expect(h.notices).toEqual([])
   } finally { await h.cleanup() }
 })

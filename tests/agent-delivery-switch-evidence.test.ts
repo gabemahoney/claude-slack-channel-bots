@@ -591,8 +591,8 @@ ${restart}
 t74_restart
 `)
       const result = spawnSync('bash', [shell, home], { encoding: 'utf8', timeout: 3000,
-        env: { ...hostSafeChildEnv(home, { tools: ['bash', 'cat', 'grep', 'wc'] }),
-          OUTPUT: out, ERROR: err, STATUS: mode === 'ok' ? '0' : '1' } })
+        env: hostSafeChildEnv(home, { tools: ['bash', 'cat', 'grep', 'wc'],
+          extras: { OUTPUT: out, ERROR: err, STATUS: mode === 'ok' ? '0' : '1' } }) })
       expect(result.status).toBe(mode === 'ok' ? 0 : 1)
       if (mode === 'failure') {
         expect(result.stderr).toContain(err + '\n' + out)
