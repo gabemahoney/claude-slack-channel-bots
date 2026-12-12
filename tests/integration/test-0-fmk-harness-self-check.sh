@@ -4257,7 +4257,27 @@ leg_stub_covered_transport() {
     done
 }
 
+leg_queue_receipt_stderr_files() {
+    local scratch first second
+    scratch="$(mktemp -d "${SCENARIO_ROOT}/queue-receipt-stderr.XXXXXX")" \
+        || fail 'queue receipt stderr: could not create scratch root'
+    local SCENARIO_ROOT="${scratch}"
+    # Keep both calls in this shell: command substitutions would change BASHPID
+    # and hide the old BASHPID-RANDOM collision when RANDOM repeats.
+    RANDOM=1
+    _scenario_queue_receipt_stderr_file first
+    printf '%s\n' 'first receipt evidence' > "${first}"
+    RANDOM=1
+    _scenario_queue_receipt_stderr_file second
+    [[ "${first}" != "${second}" && -f "${first}" && -f "${second}" ]] \
+        || fail 'queue receipt stderr: repeated RANDOM did not retain two distinct evidence files'
+    [[ "$(cat "${first}")" == 'first receipt evidence' && ! -s "${second}" ]] \
+        || fail 'queue receipt stderr: creating the second file changed the retained evidence'
+    echo 'recorded: repeated RANDOM creates distinct queue receipt stderr files and retains both'
+}
+
 LEGS=(
+    queue_receipt_stderr_files
     real_fault_contract
     ad_call_ends
     real_receipt_controls
