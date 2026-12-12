@@ -12,7 +12,7 @@
 Conventions for unit tests are in `docs/testing-guide.md`; this file covers how
 to run each kind safely and how the integration suite is laid out.
 
-## Latest AD and uncertain-input coverage
+## Pinned AD release and uncertain-input coverage
 
 The base `cscb-ci-base:v11` pins AD runtime and client `0.18.8` independently
 of the retained Phase 1 floor `0.12.0` and additional Agent Delivery serving
@@ -20,7 +20,7 @@ floor (see [the floor reference](../docs/agent-director.md#delivery-and-reconnec
 `f2c9ce525e3c37e41e4884818354ffe8e793c8fb`, verified binary/admin/installer
 hashes and the npm client's separate tarball hash/integrity. The legacy
 `0.17.0` fixture fetches and verifies its own installer. See [the base records](../docker/README.md#what-the-base-holds)
-and [strict latest failure codes/recovery](../docker/README.md#strict-latest-agent-director-check).
+and [pinned-release failure codes/recovery](../docker/README.md#pinned-agent-director-release-check).
 Every `/ci` admission and prepare recheck FAILs lookup, pin, digest or cached
 base drift without an offline path or override; candidate uses the same v11
 base. The next coordinated base bump is v11 to v12.
@@ -32,12 +32,12 @@ assertions; retain each invocation's code/package, runtime/client and native
 identities, verdict and evidence location with the gate records. See [candidate qualification](../docs/testing-guide.md#busy-send-integration-and-candidate-ad)
 for complete-population split SELECTIVE evidence and the separate mandatory
 Published-client FULL gate, which remains outstanding until its own evidence
-exists; strict-latest admission has no bypass.
+exists; pinned-release admission has no bypass.
 
 | Regression files | Evidence |
 |---|---|
-| `ad-latest.test.ts`, `ad-latest-check.test.ts` | Injected bounded GitHub/npm provenance and base-record validation; prepare SR-2.8/exit 16, no network. |
-| `ci-run-lifecycle.test.ts`, `ci-live-docker.test.ts`, `ci-ad-runtime.test.ts`, `publish-prepare-changelog.test.ts` | Composed latest/base admission and publish-before-mutation checks, including release-digest, present-base and client-only-latest FAIL artifacts before any packing/build/shard; all discovered base consumers including candidate, independent client/floor and legacy installer checks. |
+| `ad-latest.test.ts`, `ad-latest-check.test.ts` | Injected bounded pinned-version GitHub/npm provenance and base-record validation, including pre-release/next acceptance and missing-release refusals; prepare SR-2.8/exit 16, no network. |
+| `ci-run-lifecycle.test.ts`, `ci-live-docker.test.ts`, `ci-ad-runtime.test.ts`, `publish-prepare-changelog.test.ts` | Composed pinned-release/base admission and publish-before-mutation checks, including release-digest, present-base and client-version metadata FAIL artifacts before any packing/build/shard; all discovered base consumers including candidate, independent client/floor and legacy installer checks. |
 | `ad-input-holds.test.ts`, `ad-input-holds-io.test.ts` | Durable uncertainty versus plain crash intents, revision safety, IO/schema faults, no-follow production file access, fresh-session/observed-finished resume release and service callbacks; FIFO IO/load runs in a bounded isolated child process. |
 | `server-startup-wiring.test.ts` | Exact-part or matching unexpired reminder proof clears a delivered-item hold. Six real-queue cases retain it for expired/wrong-attempt proof, withdrawal, refusal, pending durability or a blocked writer. |
 | `ad-input-notices.test.ts`, `ad-submission-classification.test.ts` | Ruled human-only notice pins/escaping, safe diagnostics and native outcome validation. |

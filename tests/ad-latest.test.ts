@@ -144,12 +144,12 @@ describe('AD literal pin parser', () => {
   })
 })
 
-describe('latest released AD check', () => {
+describe('pinned published AD check', () => {
   test('pins the documented bounds once', () => {
     expect([AD_HTTP_TIMEOUT_MS, AD_LATEST_DEADLINE_MS, AD_METADATA_MAX_BYTES, AD_INSTALLER_MAX_BYTES, AD_CLIENT_MAX_BYTES, AD_BASE_RECORD_MAX_BYTES])
       .toEqual([15_000, 120_000, 1_048_576, 1_048_576, 8_388_608, 16_384])
   })
-  test.each([401, 403, 404, 429, 500, 503])('GitHub status %i is fatal, never a warning', async status => {
+  test.each([401, 403, 429, 500, 503])('GitHub status %i is fatal, never a warning', async status => {
     const f = makeAdLatestFixture()
     f.routes.set(f.urls.release, { status, body: adBytes('untrusted body') })
     const clock = createFakeClock()
@@ -175,14 +175,41 @@ describe('latest released AD check', () => {
       expect(clock.pendingCount()).toBe(0)
     })
 
-    test.each([AD_FIXTURE_OTHER_VERSION, AD_FIXTURE_NEWER_VERSION])('refuses runtime %s whether older or newer than latest', async version => {
-      const f = makeAdLatestFixture()
-      failure(await check({ ...f.pins, version }, { fetchAd: f.fetchAd, clock: createFakeClock() }), 'RUNTIME_NOT_LATEST', 'github-release')
+    test.each([true, false])('admits staged published pins with prerelease=%s while npm latest is older', async prerelease => {
+      const f = makeAdLatestFixture({ prerelease })
+      // State B has promoted GitHub only; state A has neither promoted.
+      if (!prerelease) f.routes.set(f.latestUrls.release, { status: 200, body: adJson(f.release) })
+      expect(f.urls.release).toBe(`https://api.github.com/repos/gabemahoney/agent-director/releases/tags/v${f.pins.version}`)
+      expect(f.urls.npm).toBe(`https://registry.npmjs.org/agent-director/${f.pins.clientVersion}`)
+      const result = await check(f.pins, { fetchAd: f.fetchAd, clock: createFakeClock() })
+      expect(result).toEqual({ ok: true, value: expect.objectContaining({ runtimeVersion: f.pins.version, clientVersion: f.pins.clientVersion }) })
+      expect(f.requests.map(r => r.url)).toEqual(orderedUrls(f))
     })
 
-    test('refuses a client different from npm latest', async () => {
+    test.each([AD_FIXTURE_OTHER_VERSION, AD_FIXTURE_NEWER_VERSION])('refuses pinned release metadata naming another runtime %s', async version => {
       const f = makeAdLatestFixture()
-      failure(await check({ ...f.pins, clientVersion: AD_FIXTURE_OTHER_VERSION }, { fetchAd: f.fetchAd, clock: createFakeClock() }), 'CLIENT_NOT_LATEST', 'npm-metadata')
+      f.routes.set(f.urls.release, { status: 200, body: adJson({ ...f.release, tag_name: `v${version}` }) })
+      failure(await check(f.pins, { fetchAd: f.fetchAd, clock: createFakeClock() }), 'METADATA_INVALID', 'github-release', 'tag_name')
+      expect(f.requests.map(r => r.url)).toEqual([f.urls.release])
+    })
+
+    test('refuses pinned npm metadata naming another client version', async () => {
+      const f = makeAdLatestFixture()
+      f.routes.set(f.urls.npm, { status: 200, body: adJson({ ...f.npm, version: AD_FIXTURE_OTHER_VERSION }) })
+      failure(await check(f.pins, { fetchAd: f.fetchAd, clock: createFakeClock() }), 'METADATA_INVALID', 'npm-metadata', 'version')
+      expect(f.requests.map(r => r.url)).toEqual([f.urls.release, f.urls.npm])
+    })
+
+    test.each(['release', 'npm', 'ref', 'tag', 'installer', 'tarball'] as const)('%s: a 404 distinguishes unpublished pins from other missing resources', async key => {
+      const f = makeAdLatestFixture()
+      f.routes.set(f.urls[key], { status: 404, body: adBytes('not published') })
+      const source = key === 'release' ? 'github-release' : key === 'npm' ? 'npm-metadata'
+        : key === 'ref' || key === 'tag' ? 'github-tag' : key === 'installer' ? 'installer' : 'npm-tarball'
+      const code = key === 'release' ? 'RUNTIME_NOT_PUBLISHED' : key === 'npm' ? 'CLIENT_NOT_PUBLISHED' : 'HTTP_STATUS'
+      const error = failure(await check(f.pins, { fetchAd: f.fetchAd, clock: createFakeClock() }), code, source)
+      expect(error).toEqual({ code, source, status: 404, ...(access === 'signed-in' ? { access } : {}) })
+      expect(formatAdCheckError(error)).toBe(`${code}: ${source}: HTTP 404${access === 'signed-in' ? ': signed-in' : ''}`)
+      expect(f.requests.map(r => r.url)).toEqual(orderedUrls(f).slice(0, orderedUrls(f).indexOf(f.urls[key]) + 1))
     })
 
     test('peels the annotated tag and refuses a different commit, despite target_commitish=main', async () => {
@@ -227,8 +254,7 @@ describe('latest released AD check', () => {
           : form === 'duplicate' ? [...f.release.assets, asset]
           : f.release.assets.map((a, i) => i !== index ? a : { name: a.name, ...(form === 'bad-digest' ? { digest: 'sha256:nope' } : {}) })
         f.routes.set(f.urls.release, { status: 200, body: adJson({ ...f.release, assets }) })
-        const error = failure(await check(f.pins, { fetchAd: f.fetchAd, clock: createFakeClock() }), 'METADATA_INVALID', 'github-release')
-        expect(error.field).toBeDefined()
+        failure(await check(f.pins, { fetchAd: f.fetchAd, clock: createFakeClock() }), 'METADATA_INVALID', 'github-release', index === 0 ? 'binarySha256' : 'adminSha256')
       }
     })
 
@@ -255,6 +281,14 @@ describe('latest released AD check', () => {
       const f = makeAdLatestFixture()
       f.routes.set(f.urls.tarball, { status: 200, body: adBytes('corrupt package bytes') })
       failure(await check(f.pins, { fetchAd: f.fetchAd, clock: createFakeClock() }), 'CLIENT_INTEGRITY_MISMATCH', 'npm-tarball')
+    })
+
+    test.each(['name', 'version'] as const)('npm missing/malformed %s is fatal', async field => {
+      for (const value of [undefined, 'invalid']) {
+        const f = makeAdLatestFixture()
+        f.routes.set(f.urls.npm, { status: 200, body: adJson({ ...f.npm, [field]: value }) })
+        failure(await check(f.pins, { fetchAd: f.fetchAd, clock: createFakeClock() }), 'METADATA_INVALID', 'npm-metadata')
+      }
     })
 
     test.each(['tarball', 'integrity', 'shasum'] as const)('npm missing/malformed %s is fatal', async field => {
@@ -311,7 +345,7 @@ describe('latest released AD check', () => {
       }
     })
 
-    test.each([{ draft: true }, { prerelease: true }, { tag_name: 'main' }])('rejects unreleased GitHub metadata %j', async patch => {
+    test.each([{ draft: true }, { draft: undefined }, { prerelease: undefined }, { prerelease: 'true' }, { tag_name: 'main' }, { tag_name: `v${CI_AD_RUNTIME_VERSION}-rc.1` }])('rejects malformed or draft GitHub metadata %j', async patch => {
       const f = makeAdLatestFixture()
       f.routes.set(f.urls.release, { status: 200, body: adJson({ ...f.release, ...patch }) })
       failure(await check(f.pins, { fetchAd: f.fetchAd, clock: createFakeClock() }), 'METADATA_INVALID', 'github-release')
@@ -355,7 +389,22 @@ describe('latest released AD check', () => {
   })
 })
 
-describe('latest released AD access transitions', () => {
+describe('pinned published AD access transitions', () => {
+  test.each(['release', 'npm'] as const)('%s 404 after a 429 fallback retains its unpublished code and signed-in access', async key => {
+    const { f, clock, credential, lookups, deps } = fallbackFixture('release', 429)
+    f.routes.set(f.urls[key], { status: 404, body: adBytes(credential) })
+    const result = await checkLatestAd(f.pins, deps)
+    const code = key === 'release' ? 'RUNTIME_NOT_PUBLISHED' : 'CLIENT_NOT_PUBLISHED'
+    const source = key === 'release' ? 'github-release' : 'npm-metadata'
+    expect(failure(result, code)).toEqual({ code, source, status: 404, access: 'signed-in' })
+    expect(f.requests.map(r => r.url)).toEqual([f.urls.release, ...orderedUrls(f).slice(0, key === 'release' ? 1 : 2)])
+    expect(f.requests[1]!.options.githubCredential).toBe(credential)
+    if (key === 'npm') expect(f.requests[2]!.options.githubCredential).toBeUndefined()
+    expect(lookups).toEqual([AD_LATEST_DEADLINE_MS])
+    expect(clock.pendingCount()).toBe(0)
+    publicResult(result, credential)
+  })
+
   test.each(githubRequests.flatMap(([key, source]) => [403, 429].map(status => [key, source, status] as const)))
   ('%s (%s) refused with %i: one retry, one lookup, then GitHub stays signed in', async (key, _source, status) => {
     const { f, clock, credential, lookups, deps } = fallbackFixture(key, status)
@@ -492,10 +541,10 @@ describe('latest released AD access transitions', () => {
     expect(clock.pendingCount()).toBe(0)
   })
 
-  test.each(['anonymous', 'signed-in'] as const)('%s checks observe a runtime or client release between invocations', async access => {
+  test.each(['anonymous', 'signed-in'] as const)('%s checks ignore newer latest releases and freshly verify pinned records on every invocation', async access => {
     for (const component of ['runtime', 'client'] as const) {
       const f = makeAdLatestFixture(), clock = createFakeClock(), lookups: number[] = []
-      const credentials = [fakeToken('', 'first-run'), fakeToken('', 'second-run')]
+      const credentials = [fakeToken('', 'first-run'), fakeToken('', 'second-run'), fakeToken('', 'third-run')]
       const deps: AdLatestDeps = { clock,
         fetchAd: async (url, options) => {
           const response = await f.fetchAd(url, options)
@@ -508,13 +557,11 @@ describe('latest released AD access transitions', () => {
       expect(first.ok).toBe(true)
       const firstRequests = f.requests.splice(0)
       expect(firstRequests.map(r => r.url)).toEqual(access === 'signed-in' ? [f.urls.release, ...orderedUrls(f)] : orderedUrls(f))
-      if (component === 'runtime') f.routes.set(f.urls.release, { status: 200, body: adJson({ ...f.release, tag_name: `v${AD_FIXTURE_NEWER_VERSION}` }) })
-      else f.routes.set(f.urls.npm, { status: 200, body: adJson({ ...f.npm, version: AD_FIXTURE_NEWER_VERSION }) })
+      if (component === 'runtime') f.routes.set(f.latestUrls.release, { status: 200, body: adJson({ ...f.release, tag_name: `v${AD_FIXTURE_NEWER_VERSION}` }) })
+      else f.routes.set(f.latestUrls.npm, { status: 200, body: adJson({ ...f.npm, version: AD_FIXTURE_NEWER_VERSION }) })
       const second = await checkLatestAd(f.pins, deps)
-      const error = failure(second, component === 'runtime' ? 'RUNTIME_NOT_LATEST' : 'CLIENT_NOT_LATEST', component === 'runtime' ? 'github-release' : 'npm-metadata')
-      expect(error.access).toBe(access === 'signed-in' ? 'signed-in' : undefined)
-      const urls = component === 'runtime' ? [f.urls.release] : [f.urls.release, f.urls.npm]
-      expect(f.requests.map(r => r.url)).toEqual(access === 'signed-in' ? [f.urls.release, ...urls] : urls)
+      expect(second).toEqual(first)
+      expect(f.requests.map(r => r.url)).toEqual(access === 'signed-in' ? [f.urls.release, ...orderedUrls(f)] : orderedUrls(f))
       expect(lookups).toEqual(access === 'signed-in' ? [AD_LATEST_DEADLINE_MS, AD_LATEST_DEADLINE_MS] : [])
       for (const [run, requests] of [firstRequests, f.requests].entries()) for (const [index, { url, options }] of requests.entries()) {
         expect(options.githubCredential).toBe(access === 'signed-in' && index > 0 && githubUrl(url) ? credentials[run] : undefined)
@@ -522,6 +569,11 @@ describe('latest released AD access transitions', () => {
       expect(clock.pendingCount()).toBe(0)
       publicResult(first)
       publicResult(second)
+      // Pinned records are still fetched afresh: do not cache a successful check.
+      if (component === 'runtime') f.routes.set(f.urls.release, { status: 200, body: adJson({ ...f.release, tag_name: `v${AD_FIXTURE_NEWER_VERSION}` }) })
+      else f.routes.set(f.urls.npm, { status: 200, body: adJson({ ...f.npm, version: AD_FIXTURE_NEWER_VERSION }) })
+      failure(await checkLatestAd(f.pins, deps), 'METADATA_INVALID', component === 'runtime' ? 'github-release' : 'npm-metadata', component === 'runtime' ? 'tag_name' : 'version')
+      expect(clock.pendingCount()).toBe(0)
     }
   })
 
@@ -538,7 +590,8 @@ describe('latest released AD access transitions', () => {
       /GitHub refused the gh sign-in/i, /sign gh in to GitHub again/i, /gh auth status/i,
     ]],
   ] as const)('%s credential reason explains the failed confirmation, cause and recovery', (_label, reason, requiredContent) => {
-    expect(reason).toMatch(/latest agent-director release could not be confirmed/i)
+    expect(reason).toMatch(/^the pinned agent-director release could not be confirmed: /)
+    expect(reason).not.toMatch(/latest/i)
     for (const content of requiredContent) expect(reason).toMatch(content)
     assertNoLeak(reason)
   })
@@ -597,7 +650,7 @@ describe('released AD HTTP transport', () => {
   })
 
   test.each([
-    'https://registry.npmjs.org/agent-director/latest', 'https://example.invalid/release',
+    makeAdLatestFixture().urls.npm, 'https://example.invalid/release',
     'http://api.github.com/release', 'https://api.github.com:444/release',
     'https://api.github.com.example.invalid/release', 'https://raw.githubusercontent.com.example.invalid/install.sh',
     'https://user@api.github.com/release', 'https://user:pass@raw.githubusercontent.com/install.sh',

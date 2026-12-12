@@ -1450,7 +1450,7 @@ export interface RunState {
   baseImage: BaseImageCheck | null
   /** The base-build token step 4 found (), a secret credential; null when step 4 looked none up (the base present) or found none. */
   baseBuildToken: string | null
-  /** Latest-check credential, retained only in memory for output scans; never a build input. */
+  /** Pinned agent-director release credential, retained only in memory for output scans; never a build input. */
   latestCheckCredential: string | null
   /** The clock moment packing started (), where the build time starts; null until step 5 starts. */
   packingStartedAtMs: number | null
@@ -2306,7 +2306,7 @@ export async function lookUpBaseBuildToken(spawn: SpawnFn, env: ChildEnvironment
 export interface SecretSetExtras {
   /** The base-build token, when step 4 looked one up; null or absent otherwise. */
   readonly baseBuildToken?: string | null
-  /** Latest-check lookup value, including unusable values, only at the minimum scan length. */
+  /** Pinned agent-director release lookup value, including unusable values, only at the minimum scan length. */
   readonly latestCheckCredential?: string | null
   /** Variables later passed to a shard that hold a key or token, by name; `ANTHROPIC_BASE_URL` and `ANTHROPIC_MODEL` are skipped. */
   readonly shardVariables?: Readonly<Record<string, string | undefined>>
@@ -2314,8 +2314,8 @@ export interface SecretSetExtras {
 
 /**
  * The secret credentials' values: `ANTHROPIC_API_KEY`;
- * `GH_TOKEN` when set; the base-build token when one was looked up; a latest-check
- * value at least SECRET_MIN_LENGTH characters long; and the extra shard
+ * `GH_TOKEN` when set; the base-build token when one was looked up; a pinned agent-director release
+ * lookup value at least SECRET_MIN_LENGTH characters long; and the extra shard
  * variables' values. Never an empty string, and never the value
  * of `ANTHROPIC_BASE_URL` or `ANTHROPIC_MODEL` as such.
  */
@@ -10176,7 +10176,7 @@ async function checkBaseBuildPrerequisites(deps: BaseImageDeps, state: BaseImage
 
 export function adLatestRefusalReason(error: AdCheckError): string {
   const recovery = adCredentialFailureReason(error.code) ?? 'update and commit pins or restore lookup access, rebuild the base and rerun /ci/prepare'
-  return `latest agent-director: ${formatAdCheckError(error)}; ${recovery}`
+  return `pinned agent-director release: ${formatAdCheckError(error)}; ${recovery}`
 }
 function readAdPins(root: string) {
   try { return parseAdPins({ dockerfile: readFileSync(join(root, 'docker/Dockerfile.test.base'), 'utf8'), packageJson: readFileSync(join(root, 'package.json'), 'utf8'), lockfile: readFileSync(join(root, 'bun.lock'), 'utf8') }) }
@@ -10191,7 +10191,7 @@ async function validateAdBase(deps: BaseImageDeps, imageId: string, pins: AdPins
   } catch { return { code: 'BASE_RECORD_READ_FAILED', source: 'base' } }
 }
 /**
- * Step 4 first confirms latest AD, looking up a credential only on refused
+ * Step 4 first confirms the pinned agent-director release, looking up a credential only on refused
  * anonymous GitHub access. It then inspects and validates the base, recording
  * its state and the clock moment when missing. A missing base checks its
  * prerequisites separately and retains its own base-build token.

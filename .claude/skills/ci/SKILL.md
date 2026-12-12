@@ -828,17 +828,19 @@ input is set; this project's host invocation uses the CI family.
 
 The test image is built `FROM` the base image `cscb-ci-base:v11`, the one
 `docker/Dockerfile.test`'s `FROM` line names. Every admission first checks the
-runtime/client pins against GitHub Latest and npm `latest`, verifies release
-commit/digests and package/lock consistency, and validates a present base's
-release record by immutable image ID.
+GitHub release by tag `v<AD_VERSION>` (pre-release allowed, draft refused)
+and npm `agent-director/<AD_CLIENT_VERSION>` metadata under any dist-tag,
+verifies release commit/digests and package/lock consistency, and validates
+a present base's release record by immutable image ID. A newer AD release
+does not invalidate a published pin.
 
-Stale pins, digest mismatch,
+Unpublished pins, digest mismatch,
 unresolved lookup and mismatched cached base produce **FAIL**, with no override,
 warning or offline path, including selective/candidate runs. Appearing and
 just-built bases must also pass before the test image builds.
 
 Anonymous GitHub 403/429 can use the existing `gh` sign-in fallback. Use the
-[strict-check failure codes, sign-in setup and recovery](../../../docker/README.md#strict-latest-agent-director-check):
+[strict-check failure codes, sign-in setup and recovery](../../../docker/README.md#pinned-agent-director-release-check):
 update/commit pins and rebuild the base for drift, or restore lookup access
 and retry later for service failures. A present mismatched base is not
 silently rebuilt.

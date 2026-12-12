@@ -11405,7 +11405,7 @@ const RC_EVIDENCE_ROWS: readonly (readonly [file: string, row: DocRow])[] = [
   [TEST_GUIDE_FILE, ['reconnect confirmation', unitOf(TEST_GUIDE_FILE, '### Launch and upgrade fixtures', "Test 21 waits for C/E's new MCP connections"), [
     ci('The frozen-RC native run must confirm these boundaries'), ci('code/package, runtime/client and native identities'), ci('per-invocation verdict and evidence location with the gate records'),
   ]]],
-  [TESTS_README_FILE, ['revised scripts', sectionOf(TESTS_README_FILE, '## Latest AD and uncertain-input coverage'), [
+  [TESTS_README_FILE, ['revised scripts', sectionOf(TESTS_README_FILE, '## Pinned AD release and uncertain-input coverage'), [
     ci("The frozen-RC run must prove the revised scripts' assertions"), ci("each invocation's code/package, runtime/client and native identities, verdict and evidence location"),
     ci('Published-client FULL gate, which remains outstanding until its own evidence exists'),
   ]]],
