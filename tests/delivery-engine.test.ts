@@ -1,6 +1,7 @@
 import { MCP_SERVER_NAME } from '../src/config.ts'
 import type { Client } from 'agent-director'
 import { createDeliveryAdScope } from '../src/delivery-ad-scope.ts'
+import { COVERED_WAIT_TURN_RACED_LOG } from '../src/covered-delivery.ts'
 import { refreshDeliveryTranscript } from '../src/session-manager.ts'
 /** production executor over a durable queue and real adapters.
  * Receipt permutations and gate lifecycle live in their
@@ -4553,14 +4554,17 @@ describe('b.r6d regression: covered production engine outcomes', () => {
     expect(h.records().filter(r => r.kind === 'sent')).toEqual([])
   })
 
-  test.each(['wait_turn_raced', 'admission_unknown'])('covered %s selects info for normal hand-over and errors for failure', async reason => {
+  test.each((['wait_turn_raced', 'admission_unknown'] as const).flatMap(reason =>
+    (['next_step', 'after_turn'] as const).map(timing => [reason, timing] as const),
+  ))('covered %s at %s reports unconfirmed hand-over as info and failure as error', async (reason, timing) => {
     const infos: string[] = []
     const client = makeStubClient({ sendKeysResult: cannedBusyResult({ class: 'sent_unconfirmed', final: true, reason, wait: null }) })
-    const h = await harness({ clientFor: async () => client, onInfo: (_key, message) => infos.push(message) })
+    const h = await harness({ clientFor: async () => client, busySendTiming: () => timing, onInfo: (_key, message) => infos.push(message) })
     client.get = async () => ({ ...h.p().row, busy_send: 'covered' })
     await h.accept(); await h.tick()
     if (reason === 'wait_turn_raced') {
-      expect(infos).toEqual(['wait_turn_raced: AD completed the hand-over with its documented turn-boundary race'])
+      expect(infos).toEqual(['wait_turn_raced: hand-over is unconfirmed; the agent may not have taken it in; CSCB records it delivered and will not resend it automatically'])
+      expect(infos).toEqual([COVERED_WAIT_TURN_RACED_LOG])
       expect(infos.join()).not.toMatch(/Error| at /)
       expect(h.errors).toEqual([])
     } else {
@@ -4569,6 +4573,7 @@ describe('b.r6d regression: covered production engine outcomes', () => {
       expect(h.errors[0]).toBeInstanceOf(Error)
       expect(String(h.errors[0])).toContain('final-sent_unconfirmed')
     }
+    assertNoLeak({ infos, errors: h.errors })
   })
 
   test.each(([

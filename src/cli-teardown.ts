@@ -73,6 +73,9 @@
  *   - success: done, and the poll follows;
  *   - pause_in_progress: underway, and the same launch is polled without
  *     treating a live row as proof that a replacement started;
+ *   - not_waiting/turn_pending: retry conditionally, with the last of the
+ *     three call slots reserved for plain pause after another such refusal;
+ *   - agent_not_covered: plain pause in the next slot, without a wait;
  *   - UNAVAILABLE (`ErrCallTimeout` and a non-agent-director throw
  *     included): retry, only the `pause` being repeated, at most
  *     {@link PRECHECK_TRIES} calls {@link PRECHECK_TRY_SPACING_MS} apart on
@@ -673,7 +676,7 @@ export type PauseAnswer = PauseDoneAnswer | PauseErrorAnswer
 export const PAUSE_VERDICT_DONE = 'done'
 /** A shutdown was claimed, but its completion is not proved. */
 export const PAUSE_VERDICT_UNDERWAY = 'underway'
-/** UNAVAILABLE: the `pause` alone is made again, up to {@link PRECHECK_TRIES} calls in all. */
+/** Retry the `pause` alone, up to {@link PRECHECK_TRIES} calls in all. */
 export const PAUSE_VERDICT_RETRY = 'retry'
 /** The teardown goes on to the kill. */
 export const PAUSE_VERDICT_ESCALATE = 'escalate'
@@ -696,6 +699,8 @@ export interface PauseEscalationVerdict {
   readonly errorClass: AdErrorClass
   /** `describeReportedAdFailure` of the answer: redacted, on one line. */
   readonly description: string
+  /** A definite conditional-pause refusal; no signal or claim was left. */
+  readonly conditionalRefusal?: 'not_waiting' | 'turn_pending' | 'agent_not_covered'
 }
 
 /** The verdict that fails the persona's teardown at once, with what the failure reports. */
@@ -727,14 +732,14 @@ export function pauseVerdictOf(answer: PauseAnswer): PauseVerdict {
   // A claimed shutdown is already underway: poll row evidence instead of
   // issuing another pause. The existing finite poll still owns escalation.
   if (cause === 'pause_in_progress') return { kind: PAUSE_VERDICT_UNDERWAY, errorClass: classifyAdError(answer.error).errorClass, description: describeReportedAdFailure(answer.error) }
-  // not_waiting/turn_pending/agent_not_covered and pause_uncertain retain
-  // explicit teardown's checked-kill policy below. Reconnect, unlike an
-  // operator's teardown, never escalates these causes into a kill.
   const { errorClass, reportedName } = classifyAdError(answer.error)
   if (PAUSE_FAIL_CLASSES.has(errorClass) || (errorClass === AD_ERROR_CLASS_UNCLASSIFIED && reportedName === ERR_INTERNAL_NAME)) {
     return { kind: PAUSE_VERDICT_FAIL, ...teardownErrorReportOf(answer.error) }
   }
   const description = describeReportedAdFailure(answer.error)
+  if (cause === 'not_waiting' || cause === 'turn_pending' || cause === 'agent_not_covered') {
+    return { kind: PAUSE_VERDICT_RETRY, errorClass, description, conditionalRefusal: cause }
+  }
   if (errorClass === AD_ERROR_CLASS_UNAVAILABLE) return { kind: PAUSE_VERDICT_RETRY, errorClass, description }
   // Every other class escalates: GONE, STATE (`ErrSpawnNotPausable` on a
   // `pending` row, `ErrSpawnNotFound`), LAUNCH FAILURE, DIRECTORY, and every
@@ -957,6 +962,11 @@ export function cleanRestartRelaunchWaitMs(sessionRestartDelaySeconds: number): 
 // ---------------------------------------------------------------------------
 // Lines
 // ---------------------------------------------------------------------------
+
+/** Explicit teardown's plain-pause fallback cannot fence a concurrent hand-over. */
+export function teardownUnfencedPauseLine(persona: CliTeardownPersona): string {
+  return `[slack] teardownBots: Warning: pause was not fenced for persona ${renderPersonaRef(persona.name, persona.key)} (instance=${JSON.stringify(personaInstanceId(persona.key))}); a message being handed over at that moment may not arrive`
+}
 
 /** A persona as the CLI's lines name it. */
 export interface CliTeardownPersona {

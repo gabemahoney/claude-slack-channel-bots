@@ -31,6 +31,8 @@ export function supportsCoveredReconnect(client: BusySendClient & { binaryVersio
 export const COVERED_DELIVERY_POLL_MS = 1000
 export const COVERED_DELIVERY_RETRY_MS = 60000
 export const COVERED_UNKNOWN_REPEAT_LIMIT = 5
+// SR-15.6 completes these Finals locally even though AD cannot prove take-in.
+export const COVERED_WAIT_TURN_RACED_LOG = 'wait_turn_raced: hand-over is unconfirmed; the agent may not have taken it in; CSCB records it delivered and will not resend it automatically'
 export function buildCoveredDeliveryHeldLog(requestId: string, result: Pick<BusyDeliveryResult, 'class' | 'reason' | 'wait'>): string {
   // AD supplies these values. Keep field boundaries and every control/line
   // separator inert, including backslashes that could imitate our escapes.
@@ -394,7 +396,7 @@ export function createCoveredDelivery(deps: {
       // A later Final is deliberately not cached. Re-fetch it when all earlier
       // completion dependencies have resolved, even in this same engine run.
       if (!coveredCanComplete(pairsFor(input.key), intent)) return 'waiting'
-      if (r.reason === 'wait_turn_raced') log(input, intent, 'wait_turn_raced: AD completed the hand-over with its documented turn-boundary race', true)
+      if (r.reason === 'wait_turn_raced') log(input, intent, COVERED_WAIT_TURN_RACED_LOG, true)
       await deps.queue.append(input.key, { v: 1, kind: 'delivered', seq: intent.seq, part: intent.part, at: deps.now(),
         receipt: { path: 'agent-director:get-delivery', uuid: intent.delivery_request_id },
         ad: { launch_token: r.launch_token, session_id: r.session_id ?? intent.session_id, evidence_kind: r.evidence_kind ?? null } }, input.current)

@@ -225,6 +225,7 @@ import {
   teardownFailureLine,
   teardownKillReadOf,
   teardownNotStoppedLine,
+  teardownUnfencedPauseLine,
   type CleanRestartFailedPersona,
   type CliTeardownCommand,
   type CliTeardownPersona,
@@ -327,6 +328,7 @@ import {
   errCwdNotFound,
   errGeneric,
   errInternal,
+  errInvalidFlags,
   errPauseTimeout,
   errRelayModeOff,
   errSchemaMismatch,
@@ -355,7 +357,7 @@ import {
   type StubClientOptions,
   type StubCreateClientOptions,
 } from './test-helpers/agent-director-stub.ts'
-import { BELOW_CLIENT_MIN_VERSION, CLIENT_MIN_VERSION, PRE_AGENT_DELIVERY_AD_VERSION, DEV_PLACEHOLDER_VERSION } from './test-helpers/agent-director-versions.ts'
+import { AGENT_DELIVERY_VERSION, BELOW_CLIENT_MIN_VERSION, CLIENT_MIN_VERSION, PRE_AGENT_DELIVERY_AD_VERSION, DEV_PLACEHOLDER_VERSION, DEV_UNPARSEABLE_VERSION } from './test-helpers/agent-director-versions.ts'
 import { declarationOf, writeChannelDeliveryRecord } from './test-helpers/channel-delivery.ts'
 import { UNKNOWN_STATE, cliAlertLine, teardownKillFailedDescription } from './test-helpers/cli-teardown.ts'
 import {
@@ -3348,6 +3350,7 @@ describe('createDirectorOps', () => {
       return result
     }
     const client = {
+      binaryVersion: AGENT_DELIVERY_VERSION,
       get: verb('get', { ...GET_ROW, instance_id: opsId() }),
       readPane: verb('readPane', cannedReadPaneResult(FAKE_PANE)),
       status: verb('status', STATUS_ROW),
@@ -3430,7 +3433,7 @@ describe('createDirectorOps', () => {
     await expect(callOp(createDirectorOps(() => { throw err }), op)).rejects.toBe(err)
   })
 
-  test('getClient is called on every op (a Client installed later is used); each verb but list gets cscb_<key> as instance_id, read-pane the given n_lines, list the service label filter; get answers the row\'s state, note and launch start, read-pane the pane, list the rows', async () => {
+  test('getClient is called on every op; the teardown pause is conditional, other requests retain their parameters, and results reach the caller', async () => {
     let installed: DirectorClient | null = null
     let gets = 0
     const ops = createDirectorOps(() => {
@@ -3455,7 +3458,7 @@ describe('createDirectorOps', () => {
       ['get', req],
       ['readPane', { ...req, n_lines: PROBE_PANE_READ_LINES }],
       ['status', req],
-      ['pause', req],
+      ['pause', { ...req, only_if_waiting: true }],
       ['kill', req],
       ['list', { label: [SERVICE_LABEL] }],
     ])
@@ -4050,6 +4053,193 @@ function expectTeardownFailed(b: Bundle, command: CliTeardownCommand, reports: r
 type PauseClassCase = readonly [make: () => unknown, outcome: typeof PAUSE_VERDICT_ESCALATE | typeof PAUSE_VERDICT_RETRY | typeof PAUSE_VERDICT_FAIL, errorClass: AdErrorClass]
 
 const PAUSE_VERB = 'pause'
+
+describe('b.kik pause feature compatibility', () => {
+  test.each([
+    ['pre-feature', PRE_AGENT_DELIVERY_AD_VERSION, false],
+    ['modern', AGENT_DELIVERY_VERSION, true],
+    ['unknown', undefined, false],
+    ['unparseable', DEV_UNPARSEABLE_VERSION, false],
+  ] as const)('%s adapter uses only supported pause parameters', async (_label, version, conditional) => {
+    const pauses: Array<Parameters<DirectorClient['pause']>[0]> = []
+    const client = makeStubClient({ pauseFn: request => {
+      pauses.push({ ...request })
+      if (!conditional && 'only_if_waiting' in request) throw errInvalidFlags(PAUSE_VERB)
+      return {}
+    } })
+    const ops = createDirectorOps(() => ({ ...client, binaryVersion: version }) as unknown as DirectorClient)
+
+    await expect(ops.directorPause(opsId())).resolves.toBeUndefined()
+
+    expect(pauses).toEqual([{ instance_id: opsId(), ...(conditional ? { only_if_waiting: true } : {}) }])
+    assertNoLeak({ pauses, stderr, consoleErrorArgs: errorSpy.mock.calls })
+  })
+
+  test.each([
+    ['pre-feature', PRE_AGENT_DELIVERY_AD_VERSION, false],
+    ['modern', AGENT_DELIVERY_VERSION, true],
+  ] as const)('%s stop-bots pauses once without kill or an unfenced warning', async (_label, binaryVersion, conditional) => {
+    const pauses: Array<Parameters<DirectorClient['pause']>[0]> = []
+    const b = makeLiveStopDeps({
+      config: opsConfig({ exit_timeout: 1 }),
+      directorStatus: async () => pauses.length === 0 ? WAITING_ROW : ENDED_ROW,
+    })
+    const client = makeStubClient({ binaryVersion, pauseFn: request => {
+      pauses.push({ ...request })
+      if (!conditional && 'only_if_waiting' in request) throw errInvalidFlags(PAUSE_VERB)
+      return {}
+    } })
+    b.deps.directorPause = createDirectorOps(() => client as unknown as DirectorClient).directorPause
+
+    await settled(createCli(b.deps).stop({ stopBots: true }))
+
+    expect(pauses).toEqual([{ instance_id: opsId(), ...(conditional ? { only_if_waiting: true } : {}) }])
+    expect(b.killCalls).toEqual([])
+    expect(b.exitCodes).toEqual([0])
+    expect(stderr.some(line => line.includes('pause was not fenced'))).toBe(false)
+    assertNoLeak({ pauses, stderr, consoleErrorArgs: errorSpy.mock.calls })
+  })
+})
+
+describe('b.kik teardown conditional pause contract', () => {
+  type PauseRequest = Parameters<DirectorClient['pause']>[0]
+  type PauseScenario = {
+    readonly label: string
+    readonly answers: () => readonly unknown[]
+    readonly conditional: ReadonlyArray<true | undefined>
+    readonly slots: readonly number[]
+    readonly outcome: 'paused' | 'killed' | 'underway' | 'failed'
+  }
+  const refusal = (cause: 'not_waiting' | 'turn_pending' | 'agent_not_covered'): unknown => errSpawnNotPausable(PAUSE_VERB, cause)
+  const scenarios: readonly PauseScenario[] = [
+    { label: 'waiting covered bot: one conditional pause, no retry wait', answers: () => [undefined], conditional: [true], slots: [0], outcome: 'paused' },
+    ...(['not_waiting', 'turn_pending'] as const).flatMap((cause): PauseScenario[] => [
+      { label: `${cause} then success: retry conditionally after one gap, no plain pause`, answers: () => [refusal(cause), undefined], conditional: [true, true], slots: [0, 1], outcome: 'paused' },
+      { label: `UNAVAILABLE then ${cause}: plain fallback in the last shared slot`, answers: () => [errTmuxUnresponsive(PAUSE_VERB), refusal(cause), undefined], conditional: [true, true, undefined], slots: [0, 1, 2], outcome: 'paused' },
+      { label: `${cause} twice then success: plain fallback in slot three after two gaps`, answers: () => [refusal(cause), refusal(cause), undefined], conditional: [true, true, undefined], slots: [0, 1, 2], outcome: 'paused' },
+      { label: `${cause} twice then plain pause timeout: checked kill after slot three`, answers: () => [refusal(cause), refusal(cause), errPauseTimeout()], conditional: [true, true, undefined], slots: [0, 1, 2], outcome: 'killed' },
+    ]),
+    { label: 'agent_not_covered: plain fallback in the next slot without a retry wait', answers: () => [refusal('agent_not_covered'), undefined], conditional: [true, undefined], slots: [0, 0], outcome: 'paused' },
+    { label: 'agent_not_covered then UNAVAILABLE: plain retry uses the last shared slot', answers: () => [refusal('agent_not_covered'), errTmuxUnresponsive(PAUSE_VERB), undefined], conditional: [true, undefined, undefined], slots: [0, 0, 1], outcome: 'paused' },
+    { label: 'UNAVAILABLE throughout: three conditional calls then checked kill', answers: () => [errTmuxUnresponsive(PAUSE_VERB)], conditional: [true, true, true], slots: [0, 1, 2], outcome: 'killed' },
+    { label: 'two turn_pending refusals then fallback UNAVAILABLE: no fourth pause', answers: () => [refusal('turn_pending'), refusal('turn_pending'), errTmuxUnresponsive(PAUSE_VERB)], conditional: [true, true, undefined], slots: [0, 1, 2], outcome: 'killed' },
+    { label: 'pause_in_progress: one conditional pause then poll the underway shutdown', answers: () => [errSpawnNotPausable(PAUSE_VERB, 'pause_in_progress')], conditional: [true], slots: [0], outcome: 'underway' },
+    ...([
+      ['CONFLICT', () => errTmuxSessionConflict(PAUSE_VERB, 'not-this-launch')],
+      ['CONFIG', () => errConfigMalformed()],
+    ] as const).map(([label, make]) => ({ label: `${label}: fail at once without fallback or kill`, answers: () => [make()], conditional: [true], slots: [0], outcome: 'failed' } as const)),
+    {
+      label: 'cause-free native refusal with not_waiting in its message: escalate without retry',
+      answers: () => {
+        const error = errSpawnNotPausable(PAUSE_VERB)
+        error.message = 'not_waiting turn_pending agent_not_covered'
+        return [error]
+      },
+      conditional: [true], slots: [0], outcome: 'killed',
+    },
+  ]
+  const forms: ReadonlyArray<readonly [string, (o?: Overrides) => Bundle, (b: Bundle) => Promise<void>]> = [
+    ['stop --stop-bots', makeLiveStopDeps, b => settled(createCli(b.deps).stop({ stopBots: true }))],
+    ['clean_restart --server', makeDeps, b => settled(createCli(b.deps).clean_restart(['--server']))],
+    ['clean_restart <bot>', o => makeDeps({ serverPid: 4242, isProcessRunning: () => true, ...o }), b => settled(createCli(b.deps).clean_restart([OPS_NAME]))],
+  ]
+
+  test.each(forms.flatMap(([form, make, run]) => scenarios.map(scenario => [form, scenario.label, make, run, scenario] as const)))(
+    '%s: %s', async (form, _label, make, run, scenario) => {
+      const answers = scenario.answers()
+      const pauses: Array<{ request: PauseRequest; at: number }> = []
+      const timeline: Array<{ verb: string; at: number }> = []
+      let polls = 0
+      const b = make({
+        config: opsConfig({ exit_timeout: 1 }),
+        directorStatus: async () => {
+          timeline.push({ verb: 'status', at: b.clock.now() })
+          if (pauses.length === 0) return WAITING_ROW
+          // An underway claim still has a live old row on its first poll.
+          polls++
+          if (scenario.outcome === 'underway' && polls === 1) return WAITING_ROW
+          // Named restart observes the next life after seeing the old one end.
+          return polls === (scenario.outcome === 'underway' ? 2 : 1) ? ENDED_ROW : WAITING_ROW
+        },
+      })
+      const client = makeStubClient({
+        pauseFn: request => {
+          pauses.push({ request: { ...request }, at: b.clock.now() })
+          timeline.push({ verb: PAUSE_VERB, at: b.clock.now() })
+          const error = answers[Math.min(pauses.length - 1, answers.length - 1)]
+          if (error !== undefined) throw error
+          return {}
+        },
+      })
+      // Compose the real production adapter directly. No test fixture drops
+      // or assumes the new CliDeps option shape on the way to AD's PauseParams.
+      b.deps.directorPause = createDirectorOps(() => client as unknown as DirectorClient).directorPause
+
+      await run(b)
+
+      const first = pauses[0]!.at
+      expect(first).toBe(timeline[0]!.at)
+      expect(pauses.map(p => p.at - first)).toEqual(scenario.slots.map(slot => slot * PRECHECK_TRY_SPACING_MS))
+      expect(pauses.length).toBeLessThanOrEqual(PRECHECK_TRIES)
+      // Exact order prohibits status reads between even zero-gap attempts.
+      expect(timeline.slice(0, pauses.length + 1).map(call => call.verb)).toEqual(['status', ...pauses.map(() => PAUSE_VERB)])
+      expect(b.killCalls).toEqual(scenario.outcome === 'killed' ? [opsId()] : [])
+      if (scenario.outcome === 'killed') expect(callTimesOf(b, 'kill')).toEqual([pauses.at(-1)!.at])
+      if (scenario.outcome === 'paused' || scenario.outcome === 'underway') {
+        const statusTimes = callTimesOf(b, 'status')
+        expect(statusTimes[1]).toBe(pauses.at(-1)!.at + TEARDOWN_POLL_FIRST_WAIT_MS)
+        if (scenario.outcome === 'underway') expect(statusTimes[2]).toBe(statusTimes[1]! + 2 * TEARDOWN_POLL_FIRST_WAIT_MS)
+      }
+      expect(b.exitCodes).toEqual(scenario.outcome === 'failed' ? [1] : form === 'stop --stop-bots' ? [0] : [])
+      if (form === 'clean_restart --server') expect(b.spawnCalls.map(c => c.args.at(-1))).toEqual(['stop', 'start'])
+      if (form === 'clean_restart <bot>') expect(b.spawnCalls).toEqual([])
+      // AD defines omitted and false as the same plain pause. Preserve the
+      // exact request otherwise, while allowing either documented spelling.
+      expect(pauses.map(p => {
+        const { only_if_waiting, ...rest } = p.request
+        return { ...rest, ...(only_if_waiting === false || only_if_waiting === undefined ? {} : { only_if_waiting }) }
+      })).toEqual(scenario.conditional.map(conditional => ({
+        instance_id: opsId(), ...(conditional === true ? { only_if_waiting: true } : {}),
+      })))
+      assertNoLeak({ pauses, timeline, stderr, consoleErrorArgs: errorSpy.mock.calls })
+    },
+  )
+})
+
+describe('b.kik unfenced pause warning', () => {
+  test.each([undefined, 'not_waiting', 'turn_pending', 'agent_not_covered'] as const)(
+    'warns once with the bot identity only when %s requires plain fallback', async cause => {
+      let pauses = 0
+      const b = makeLiveStopDeps({
+        config: opsConfig({ exit_timeout: 1 }),
+        directorStatus: async () => pauses === 0 ? WAITING_ROW : ENDED_ROW,
+      })
+      const client = makeStubClient({ pauseFn: () => {
+        pauses++
+        if (cause === 'agent_not_covered') {
+          if (pauses === 1) throw errSpawnNotPausable(PAUSE_VERB, cause)
+          // A retried plain pause must not repeat the warning.
+          throw errTmuxUnresponsive(PAUSE_VERB)
+        }
+        if (cause && pauses < PRECHECK_TRIES) throw errSpawnNotPausable(PAUSE_VERB, cause)
+        return {}
+      } })
+      b.deps.directorPause = createDirectorOps(() => client as unknown as DirectorClient).directorPause
+
+      await settled(createCli(b.deps).stop({ stopBots: true }))
+
+      const warnings = stderr.filter(line => line.includes('pause was not fenced'))
+      if (cause) {
+        expect(warnings).toEqual([teardownUnfencedPauseLine(OPS_PERSONA)])
+        expect(warnings[0]).toContain('Warning:')
+        expect(warnings[0]).toContain(renderPersonaRef(OPS_PERSONA.name, OPS_PERSONA.key))
+        expect(warnings[0]).toContain(opsId())
+        expect(warnings[0]).toContain('a message being handed over at that moment may not arrive')
+      } else expect(warnings).toEqual([])
+      assertNoLeak({ stderr, consoleErrorArgs: errorSpy.mock.calls })
+    },
+  )
+})
 
 /** table at the pause, one row per class or form. */
 const PAUSE_CLASS_ROWS: ReadonlyArray<readonly [string, PauseClassCase]> = [
