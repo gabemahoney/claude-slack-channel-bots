@@ -153,7 +153,7 @@ try {
       assert(r.instance_id === instance && r.agent === 'claude' && realpathSync(r.cwd) === work, 'foreign burst row')
       step = 'row:checks'
       assert(typeof r.session_id === 'string' && r.session_id.length, 'foreign burst transcript')
-      const admission = ['ready', 'seed', 'typed-seed'].includes(phase!)
+      const admission = ['ready', 'seed', 'typed-seed', 'legacy-before'].includes(phase!)
       if (!admission || !(r.jsonl_path == null || r.jsonl_path === '')) {
         assert(typeof r.jsonl_path === 'string'
           && resolve(r.jsonl_path).startsWith(join(realpathSync(process.env.HOME!), '.claude/projects') + sep)

@@ -12,6 +12,8 @@ burst_matrix() {
     # for its own guarded HOME/state; only image containment applies here.
     burst_require_image
     local mode="$1" timing launch leg rc result=0 logs
+    # Pinned to deliveryFailureEvidence by the real-driver unit suite.
+    local -r reasons='accepted-count-differs|audit-now-ready-after-deadline|audit-unavailable|duplicate-take-in|durable-receipt-mismatch|enter-only-recovery|inconsistent-delivery-measurement|invalid-delivery-timestamp|invalid-reminder-provenance|invalid-reminder-timestamp|missing-delivery-log|missing-exact-receipt|missing-fixed-parts|missing-receive-log|missing-shim-send|missing-state-start|negative-typing|no-unrefused-send|open-part|receipt-order|retyped|successor-send-order'
     logs="$(mktemp -d)"
     local -a names=() paths=()
     if [[ "${mode}" == burst ]]; then
@@ -29,7 +31,12 @@ burst_matrix() {
         if [[ -n "${REAL_AGENT_EVIDENCE_DIR:-}" ]]; then
             cp "${logs}/${leg}" "${REAL_AGENT_EVIDENCE_DIR}/${leg}/leg.log"
         fi
-        grep '^FAIL:' "${logs}/${leg}" || true
+        # Permit leading NUL padding only for an anchored, known diagnostic.
+        # Render it afresh; copy FAIL lines only when every character prints.
+        LC_ALL=C.UTF-8 sed -nE \
+            -e "s/^\x00*recorded: delivery diagnostic \{\"reason\":\"(${reasons})\"[,}].*$/recorded: delivery diagnostic {\"reason\":\"\1\"}/p" \
+            -e '/^FAIL:/ {' -e '/^FAIL:[[:print:]]*$/ {p;b;}' \
+            -e "c\\FAIL: ${leg}: failure line withheld (non-text bytes)" -e '}' "${logs}/${leg}"
         if [[ "${rc}" -ne 0 ]]; then result=1; fi
     done
     bun "${BURST_SUPPORT_DIR}/burst-reports.ts" "${mode}" "${paths[@]}" || result=1

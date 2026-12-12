@@ -35,26 +35,26 @@ function driverRow() {
     new Bun.Transpiler({ loader: 'ts' }).transformSync("function observe() {\nlet step = 'guards'\n" + driverSource.slice(rowStart, rowEnd)
       + '\nreturn row()\n}') + '\nreturn observe()')
 }
-function burstRow(home: string, path: unknown) {
+function burstRow(home: string, path: unknown, coverage: 'covered' | 'not_covered' = 'covered') {
   const candidate = cannedGetResult({ instance_id: 'cscb_burst', agent: 'claude', cwd: home, state: 'waiting',
-    session_id: 'session', busy_send: 'covered', jsonl_path: path as string })
+    session_id: 'session', busy_send: coverage, jsonl_path: path as string })
   if (path === undefined) delete (candidate as Partial<typeof candidate>).jsonl_path
   return candidate
 }
-const admissionPhases = ['ready', 'seed', 'typed-seed']
+const admissionPhases = ['ready', 'seed', 'typed-seed', 'legacy-before']
 test.each(admissionPhases.flatMap(phase => [null, undefined, ''].map(path => [phase, path] as const)))(
   'burst %s admits an own waiting row with transcript %j', async (phase, path) => {
     const home = mkdtempSync(join(tmpdir(), 'burst-row-'))
     try {
-      const candidate = burstRow(home, path)
+      const candidate = burstRow(home, path, phase === 'legacy-before' ? 'not_covered' : 'covered')
       if (path === undefined) expect(Object.hasOwn(candidate, 'jsonl_path')).toBe(false)
       const result = await driverRow()(makeStubClient({ getQueue: [{ kind: 'resolve', value: candidate }] }), candidate.instance_id, home, phase,
         { env: { HOME: home } }, realpathSync, resolve, join, sep, assert)
       expect(result.row).toBe(candidate)
-      expect(() => nativeInputAdmission(result.row, { instance: candidate.instance_id, cwd: home, covered: true })).not.toThrow()
+      expect(() => nativeInputAdmission(result.row, { instance: candidate.instance_id, cwd: home, covered: phase !== 'legacy-before' })).not.toThrow()
     } finally { rmSync(home, { recursive: true, force: true }) }
   })
-test.each([...admissionPhases, 'before', 'held', 'head', 'final', 'typed', 'typed-head', 'queued-return', 'return', 'legacy-before', 'legacy-final'])(
+test.each([...admissionPhases, 'before', 'held', 'head', 'final', 'typed', 'typed-head', 'queued-return', 'return', 'legacy-final'])(
   'burst %s keeps present transcript containment/existence checks', async phase => {
     const home = realpathSync(mkdtempSync(join(tmpdir(), 'burst-row-path-')))
     try {
@@ -63,7 +63,7 @@ test.each([...admissionPhases, 'before', 'held', 'head', 'final', 'typed', 'type
       const inside = join(projects, 'session.jsonl'), outside = join(home, 'outside.jsonl')
       writeFileSync(inside, ''); writeFileSync(outside, '')
       const observe = driverRow()
-      const read = (path: unknown) => observe(makeStubClient({ getQueue: [{ kind: 'resolve', value: burstRow(home, path) }] }),
+      const read = (path: unknown) => observe(makeStubClient({ getQueue: [{ kind: 'resolve', value: burstRow(home, path, phase === 'legacy-before' ? 'not_covered' : 'covered') }] }),
         'cscb_burst', home, phase, { env: { HOME: home } }, realpathSync, resolve, join, sep, assert)
       expect((await read(inside)).row.jsonl_path).toBe(inside)
       for (const path of [outside, join(projects, 'missing.jsonl'), 17]) await expect(read(path)).rejects.toThrow()
@@ -72,6 +72,14 @@ test.each([...admissionPhases, 'before', 'held', 'head', 'final', 'typed', 'type
       }
     } finally { rmSync(home, { recursive: true, force: true }) }
   })
+test('burst legacy-before still requires a nonempty session identity', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'burst-row-session-'))
+  try {
+    const candidate = { ...burstRow(home, null, 'not_covered'), session_id: '' }
+    await expect(driverRow()(makeStubClient({ getResult: candidate }), candidate.instance_id, home, 'legacy-before',
+      { env: { HOME: home } }, realpathSync, resolve, join, sep, assert)).rejects.toThrow('foreign burst transcript')
+  } finally { rmSync(home, { recursive: true, force: true }) }
+})
 function driverFailure(failure: unknown, step = 'guards') {
   const start = driverSource.lastIndexOf('\n} catch')
   expect(start).toBeGreaterThan(0)
@@ -460,19 +468,59 @@ test('burst allowlist contains exactly the reachable fixed assertion literals', 
   expect(allowed).toHaveLength(new Set(allowed).size)
   expect(allowed.sort()).toEqual([...burstLiteralMessages()].sort())
 })
-test.each(['burst', 'switch'].flatMap(mode => [true, false].flatMap(evidence => ['leg-failure', 'success', 'aggregate-failure']
-  .map(outcome => [mode, evidence, outcome] as const))))(
-  'burst matrix %s evidence=%s outcome=%s retains logs, echoes failures and aggregates', (mode, keepEvidence, outcome) => {
+test('burst matrix reason vocabulary equals every deliveryFailureEvidence reason', () => {
+  const source = readFileSync(join(import.meta.dir, 'integration/fixtures/transcript-receipts.ts'), 'utf8')
+  const file = ts.createSourceFile('transcript-receipts.ts', source, ts.ScriptTarget.Latest, true)
+  const owner = file.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'deliveryFailureEvidence')!
+  expect(owner).toBeDefined()
+  const reasons = new Set<string>()
+  const collect = (value: ts.Expression) => {
+    if (ts.isStringLiteral(value)) reasons.add(value.text)
+    else if (ts.isConditionalExpression(value)) { collect(value.whenTrue); collect(value.whenFalse) }
+    else throw new Error('reason must use fixed literals')
+  }
+  const visit = (node: ts.Node) => {
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === 'reason') collect(node.initializer!)
+    if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken
+      && ts.isIdentifier(node.left) && node.left.text === 'reason') collect(node.right)
+    ts.forEachChild(node, visit)
+  }
+  visit(owner)
+  const shell = readFileSync(join(import.meta.dir, 'real-agent/burst-scenario.sh'), 'utf8')
+  const declared = shell.match(/local -r reasons='([^']+)'/)?.[1].split('|')
+  expect(declared).toBeDefined()
+  expect(declared!.sort()).toEqual([...reasons].sort())
+})
+const matrixOutputCases = {
+  valid: { bytes: Buffer.from('\0recorded: delivery diagnostic {"reason":"successor-send-order","native":"private-canary"}\n'),
+    visible: 'recorded: delivery diagnostic {"reason":"successor-send-order"}\n' },
+  'unknown-reason': { bytes: Buffer.from('recorded: delivery diagnostic {"reason":"private-canary"}\n'), visible: '' },
+  embedded: { bytes: Buffer.from('private-canary unrelated: recorded: delivery diagnostic {"reason":"successor-send-order"}\n'), visible: '' },
+  'binary-fail': { bytes: Buffer.from('FAIL: fixed\0private-canary\n'), visible: 'withheld' },
+  'control-fail': { bytes: Buffer.from('FAIL: fixed\x1bprivate-canary\n'), visible: 'withheld' },
+  'invalid-utf8-fail': { bytes: Buffer.concat([Buffer.from('FAIL: fixed'), Buffer.from([255]), Buffer.from('private-canary\n')]), visible: 'withheld' },
+  'printable-fail': { bytes: Buffer.from('FAIL: printable café ✓\n'), visible: 'FAIL: printable café ✓\n' },
+} as const
+test.each(['burst', 'switch'].flatMap(mode => ['kept', 'discarded'].flatMap(evidence => [
+  ...['leg-failure', 'success', 'aggregate-failure'].map(outcome => [mode, evidence, outcome, 'valid'] as const),
+  ...Object.keys(matrixOutputCases).filter(name => name !== 'valid').map(name => [mode, evidence, 'leg-failure', name] as const),
+])))(
+  'burst matrix %s evidence=%s outcome=%s output=%s retains logs, echoes failures and aggregates', (mode, evidenceMode, outcome, outputCase) => {
+  const keepEvidence = evidenceMode === 'kept', output = matrixOutputCases[outputCase as keyof typeof matrixOutputCases]
   const root = mkdtempSync(join(tmpdir(), 'burst-matrix-log-'))
   try {
     const source = readFileSync(join(import.meta.dir, 'real-agent/burst-scenario.sh'), 'utf8')
     const matrix = source.match(/^burst_matrix\(\) \{[\s\S]*?^\}/m)![0]
     const logs = join(root, 'logs'), evidence = join(root, 'evidence'), entry = join(root, 'matrix.sh')
     mkdirSync(logs)
+    writeFileSync(join(root, 'payload'), output.bytes)
     writeFileSync(entry, `set -euo pipefail
 if [[ "$#" -gt 0 ]]; then
   printf 'private leg detail: %s\\n' "$1"
-  if [[ "$OUTCOME" == leg-failure && ( "$1" == *fresh || "$1" == legacy ) ]]; then printf 'FAIL: planted %s\\n' "$1"; exit 1; fi
+  if [[ "$OUTCOME" == leg-failure && ( "$1" == *fresh || "$1" == legacy ) ]]; then
+    cat "$HOME/payload"
+    printf 'FAIL: planted %s\\n' "$1"; exit 1
+  fi
   printf 'recorded: successful leg %s\\n' "$1"
   exit 0
 fi
@@ -483,21 +531,27 @@ ${matrix}
 burst_matrix ${mode}
 `)
     const result = spawnSync('/bin/bash', [entry], { encoding: 'utf8', timeout: 5000,
-      env: hostSafeChildEnv(root, { tools: ['bash', 'mkdir', 'cp', 'grep', 'rm'], extras: {
+      env: hostSafeChildEnv(root, { tools: ['bash', 'mkdir', 'cp', 'grep', 'rm', 'cat', 'sed'], extras: {
         LOGS: logs, ...(keepEvidence ? { REAL_AGENT_EVIDENCE_DIR: evidence } : {}),
         OUTCOME: outcome, BURST_SUPPORT_DIR: root, TEST_NAME: 'matrix-control',
       } }) })
     expect(result.error).toBeUndefined(); expect(result.status).toBe(outcome === 'success' ? 0 : 1); expect(result.stderr).toBe('')
     const legs = mode === 'burst' ? ['next_step-fresh', 'next_step-resume', 'after_turn-fresh', 'after_turn-resume'] : ['multi-held', 'legacy']
     const failures = outcome === 'leg-failure' ? legs.filter(leg => leg.endsWith('fresh') || leg === 'legacy') : []
-    expect(result.stdout).toBe(failures.map(leg => 'FAIL: planted ' + leg + '\n').join('')
+    expect(result.stdout).toBe(failures.map(leg => (output.visible === 'withheld'
+      ? `FAIL: ${leg}: failure line withheld (non-text bytes)\n` : output.visible) + 'FAIL: planted ' + leg + '\n').join('')
       + (outcome === 'success' ? 'PASS: matrix-control\n' : ''))
+    expect(result.stdout).not.toContain('private-canary')
+    expect(result.stdout).not.toContain('\0')
     expect(readFileSync(join(root, 'aggregate-argv'), 'utf8')).toBe(
       [join(root, 'burst-reports.ts'), mode, ...legs.map(leg => join(logs, leg))].join('\n') + '\n')
     expect(existsSync(logs)).toBe(false)
     expect(existsSync(evidence)).toBe(keepEvidence)
-    if (keepEvidence) for (const leg of legs) expect(readFileSync(join(evidence, leg, 'leg.log'), 'utf8')).toBe(
-      'private leg detail: ' + leg + '\n' + (failures.includes(leg) ? 'FAIL: planted ' + leg : 'recorded: successful leg ' + leg) + '\n')
+    if (keepEvidence) for (const leg of legs) expect(readFileSync(join(evidence, leg, 'leg.log'))).toEqual(Buffer.concat([
+      Buffer.from('private leg detail: ' + leg + '\n'),
+      ...(failures.includes(leg) ? [output.bytes, Buffer.from('FAIL: planted ' + leg + '\n')]
+        : [Buffer.from('recorded: successful leg ' + leg + '\n')]),
+    ]))
   } finally { rmSync(root, { recursive: true, force: true }) }
 })
 
