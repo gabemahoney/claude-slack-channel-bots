@@ -7498,12 +7498,18 @@ shared_queue_receipts() {
     bun "${SCENARIO_FIXTURES}/fmk-texts.ts" sharedQueueReceipts "${key}" "${SLACK_STATE_DIR}/server.log" \
         "${SLACK_STATE_DIR}/queue/${key}.jsonl" "${originals}" "$@"
 }
+# Set the caller's variable to a retained queue-receipt stderr evidence file.
+_scenario_queue_receipt_stderr_file() {
+    local -n _scenario_stderr_file="$1"
+    _scenario_stderr_file="$(mktemp "${SCENARIO_ROOT:?}/queue-receipt-XXXXXX.stderr")" \
+        || fail 'shared_wait_queue_drained: could not create stderr evidence'
+}
 shared_wait_queue_drained() {
     require_ci_image shared_wait_queue_drained
     local key="$1" originals="$2"; shift 2
     local idle="${DELIVERY_IDLE_WAIT_S:?}" overall="${DELIVERY_MAX_WAIT_S:?}" started last now status progress most=0 failure=''
-    local stderr_file="${SCENARIO_ROOT:?}/queue-receipt-${BASHPID}-${RANDOM}.stderr"
-    ( set -C; : > "${stderr_file}" ) || fail 'shared_wait_queue_drained: could not create stderr evidence'
+    local stderr_file
+    _scenario_queue_receipt_stderr_file stderr_file
     _scenario_check_timeout "${idle}" shared_wait_queue_drained
     _scenario_check_timeout "${overall}" shared_wait_queue_drained
     started="$(_scenario_now_ms)"; last="${started}"
