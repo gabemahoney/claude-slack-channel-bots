@@ -296,12 +296,15 @@ export async function assertHistory(s: SwitchSnapshot): Promise<void> {
     need(x.accepted.seq > previousSeq, 'acceptance FIFO'); previousSeq = x.accepted.seq
     await assertReceived(s, expected.name, !expected.open)
   }
-  // Receipt-only turns end through the real restart; each waiting pair must
-  // instead cross an actual receipt + registered Stop before its successor.
-  for (const [head, tail] of [['pretyped', 'posttyped'], ['prebusy', 'postbusy']]) {
-    const end = await assertReceived(s, head!), next = item(s, tail!)
+  // Typed still waits for the predecessor's Stop before successor input.
+  {
+    const end = await assertReceived(s, 'pretyped'), next = item(s, 'posttyped')
     need(next.hooks.filter(h => ['submitted', 'covered-take-in'].includes(h.command)).every(h => Number(h.at) * 1000 >= end), 'successor overtook Stop')
   }
+  // Busy Send may hand both Messages over in one wake with a common Stop.
+  const { coveredPairOrder } = await import('./stub-submission-audit.ts')
+  need(coveredPairOrder({ ...s.row, busy_send: 'covered' } as any, s.queue, s.hooks as any,
+    ['prebusy', 'postbusy'].map(name => item(s, name).accepted.seq), true), 'busy Pair completion order')
   const claimed = s.items.flatMap(e => {
     const x = item(s, e.name), covered = x.sends.filter(c => arg(c.args, '--send-mode') === 'steer_turn').map(c => c.pos)
     return e.route === 'typed' ? [...covered, ...typedTransaction(s, x)] : covered

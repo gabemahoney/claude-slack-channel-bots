@@ -101,7 +101,7 @@ t74_release() {
     t74_wait current taken "$1"
     # Exactly one append; no retry if its publication/observation is uncertain.
     t74_adapter release current "$1" "$2" > "${EVIDENCE}/release.out" 2> "${EVIDENCE}/release.err"
-    if [[ "$2" == receipt-only ]]; then t74_wait current received "$1" open
+    if [[ "$2" == receipt-only || "${3:-}" == open ]]; then t74_wait current received "$1" open
     else t74_wait current received "$1"; fi
 }
 t74_applied() {
@@ -168,8 +168,9 @@ t74_push postbusy 1740000000.000007 covered
 t74_wait before-busy unchanged queued-before queued prebusy postbusy
 t74_restart
 t74_wait busy-launched switched before-busy busy_send
-t74_release prebusy receipt
+t74_release prebusy receipt open
 t74_release postbusy receipt
+t74_wait current received prebusy
 t74_wait drained history
 DRAIN_MARK="$(ad_shim_mark)"
 wait_until 90 'no stable waiting/reconciliation closure' t74_reconciled

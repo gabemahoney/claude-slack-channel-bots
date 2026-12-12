@@ -228,7 +228,7 @@ injected() {
     snapshot "${who}"
 }
 receipt() {
-    if [[ "${MANUAL[$1]}" == true ]]; then shared_stub_permission receipt "${WORK[$1]}" "${KEY[$1]}" > /dev/null; fi
+    if [[ "${MANUAL[$1]}" == true ]]; then shared_stub_receipt_wake "${WORK[$1]}" "${KEY[$1]}" > /dev/null; fi
     reconnect_after_receipt "$1"
     drain "$1"
 }
@@ -236,6 +236,11 @@ receipt() {
 # Wait only after that release, then use the original strict next receipt.
 reconnect_after_receipt() {
     local who="$1"
+    # A partial Message receipt cannot permit the deferred reconnect yet.
+    if [[ -n "${2:-}" ]]; then
+        if jq -e '.covered == true and .wake_ended == false' <<< "$2" > /dev/null; then return 0; fi
+        jq -e '.wake_ended == true' <<< "$2" > /dev/null || fail 'invalid receipt completion observation'
+    fi
     if [[ "${MANUAL[${who}]}" == true && -n "${RECONNECT_MARK[${who}]:-}" ]]; then
         shared_stub_permission reconnect-wait "${WORK[${who}]}" "${KEY[${who}]}" "${RECONNECT_MARK[${who}]}" > /dev/null
     fi

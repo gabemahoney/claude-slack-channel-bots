@@ -7875,7 +7875,7 @@ describe('reaction alpha_typed route evidence', () => {
 TURN_WAIT_S=1; ALPHA_TURNS=0; ALPHA_KEY=alpha; ALPHA_JOURNAL=queue; ALPHA_HOOK_RECORD=hooks; SUBMITTED_COMMAND=submitted; SCENARIO_FIXTURES=fixtures
 wait_until() { shift 2; "$@" || exit 7; }
 has_kind() { [[ "$2" == sent && '${covered}' == false ]]; }
-bun() { [[ '${typed}' == true ]]; }
+bun() { if [[ \"$2\" == worker-route ]]; then printf '${covered ? 'covered' : 'legacy'}'; else [[ '${typed}' == true ]]; fi; }
 hooks_at_least() { [[ '${taken}' == true ]]; }
 ev() { printf '${taken ? 1 : 0}'; }
 fail() { exit 8; }
@@ -7911,14 +7911,15 @@ describe('F1 route-aware held, FIFO and negative scenario predicates', () => {
     }
     return { row, queue, hooks }
   }
-  async function check(kind: string, covered: boolean, mutation: string) {
+  async function check(kind: string, covered: boolean, mutation: string, expectedPass = mutation === 'valid') {
     const held = ['head46', 'head66', 'negative50', 'pending67'].includes(kind)
     const f = fixture(covered, kind.endsWith('66') ? 7 : kind === 'order47' ? 3 : 2, held, held || kind === 'order66')
     const reference = f.queue.filter(r => r.kind === 'accepted').map(r => ({ ...r }))
-    const mode = kind.startsWith('head') ? 'held' : kind.startsWith('order') ? 'fifo' : kind === 'completed65' ? 'completed' : kind === 'drained50' ? 'drained' : kind === 'pending67' ? 'pending' : 'undispatched'
-    const args = kind === 'head46' ? ['1.001', '2.001', '2'] : kind === 'head66' ? ['1.001', '-', '7'] : kind === 'order47' ? ['open'] : kind === 'order66' ? ['1.001', '7'] : ['negative50', 'withdrawn50', 'restart50', 'fungible50'].includes(kind) ? ['2'] : kind === 'pending67' ? ['1.001'] : kind === 'completed65' ? ['1.001'] : []
+    const mode = kind.startsWith('head') ? 'held' : kind.startsWith('order') ? 'fifo' : kind === 'negative50' ? 'held-items' : kind === 'completed65' ? 'completed' : kind === 'drained50' ? 'drained' : kind === 'pending67' ? 'pending' : 'undispatched'
+    const args = kind === 'head46' ? ['1.001', '2.001', '2'] : kind === 'head66' ? ['1.001', '-', '7'] : kind === 'order47' ? ['open'] : kind === 'order66' ? ['1.001', '7'] : kind === 'negative50' ? ['1', '2'] : ['withdrawn50', 'restart50', 'fungible50'].includes(kind) ? ['2'] : kind === 'pending67' ? ['1.001'] : kind === 'completed65' ? ['1.001'] : []
     if (['withdrawn50', 'restart50', 'fungible50'].includes(kind)) { f.queue = f.queue.filter(r => r.kind === 'accepted' && r.seq === 2); f.hooks = [] }
-    if (kind === 'negative50') { f.queue = f.queue.filter(r => r.seq === 2); f.hooks = [] }
+    // AC2's distinct held-items mode observes the still-open holder as well
+    // as its untaken successors. Keep that evidence in the extracted harness.
     if (kind === 'pending67') {
       f.queue = [{ kind: 'accepted', seq: 1, source: 'slack', channel: 'CROOM', key: { chat_id: 'CROOM', ts: '1.001' }, ts: '1.001', text: 'item-1', user: 'HUMAN', via: 'receive_all_shared' }]; f.hooks = []
     }
@@ -7927,7 +7928,22 @@ describe('F1 route-aware held, FIFO and negative scenario predicates', () => {
         f.queue.find(r => r.seq === 2 && ['sent', 'submitted'].includes(r.kind))!.at = 1020
         if (covered) f.hooks.find(h => h.command === 'submitted' && h.text_hash === createHash('sha256').update('item-2').digest('hex'))!.at = '1.02'
       }
-      else f.queue.push({ kind: covered ? 'submitted' : 'sent', seq: kind === 'pending67' ? 1 : 2, part: 1, at: 1010, ...f.row, delivery_request_id: 'early' })
+      else {
+        f.queue.push({ kind: covered ? 'submitted' : 'sent', seq: kind === 'pending67' ? 1 : 2, part: 1, at: 1010, ...f.row, delivery_request_id: 'early' })
+        // Covered intent alone is legal behind the open holder. The negative
+        // must instead plant actual worker input before that turn ends.
+        if (kind === 'negative50' && covered) f.hooks.push({ ...f.hooks[0], text_hash: createHash('sha256').update('item-2').digest('hex'), at: '1.02' })
+      }
+    }
+    if (mutation === 'held-intent') f.queue.push({ kind: 'submitted', seq: 2, part: 1, at: 1010, ...f.row, delivery_request_id: 'held-successor' })
+    if (mutation === 'reversed-submission') {
+      f.queue.find(r => r.seq === 2 && r.kind === 'submitted')!.at = 1001
+      f.hooks.find(h => h.command === 'submitted' && h.text_hash === createHash('sha256').update('item-2').digest('hex'))!.at = '1.005'
+    }
+    if (mutation === 'reversed-receipt') {
+      f.queue.find(r => r.seq === 2 && r.kind === 'submitted')!.at = 1020
+      f.hooks.find(h => h.command === 'submitted' && h.text_hash === createHash('sha256').update('item-2').digest('hex'))!.at = '1.02'
+      f.hooks.find(h => ['receipt', 'ordinary-receipt'].includes(h.command) && h.text_hash === createHash('sha256').update('item-2').digest('hex'))!.at = '1.04'
     }
     if (mutation === 'foreign-request') f.queue.filter(r => r.kind === 'delivered').forEach(r => { r.receipt.uuid = 'foreign-request' })
     if (mutation === 'before-control') {
@@ -7962,7 +7978,7 @@ describe('F1 route-aware held, FIFO and negative scenario predicates', () => {
       if (['withdrawn50', 'restart50', 'fungible50'].includes(kind)) { f.queue = f.queue.filter(r => r.kind === 'accepted' && r.seq === 2); f.hooks = [] }
     if (kind === 'negative50') {
         const source = script(50), start = source.indexOf('# Durable and held:')
-        body = (declaration(source, 'expect_undispatched') ?? '') + '\n' + source.slice(start, source.indexOf('[[ "$(ev hooks', start))
+        body = (declaration(source, 'expect_undispatched') ?? '') + '\n' + source.slice(start, source.indexOf('if [[ "${ALPHA_ROUTE}" == legacy ]]; then', start))
       }
       if (['withdrawn50', 'restart50', 'fungible50'].includes(kind)) {
         const source = script(50)
@@ -7995,25 +8011,34 @@ describe('F1 route-aware held, FIFO and negative scenario predicates', () => {
 SCENARIO_FIXTURES=fixtures; ALPHA_KEY=alpha; ALPHA_JOURNAL="$HOME/queue.jsonl"; EVIDENCE="$HOME"; LOG=unused; CASE=case; RECORD_WAIT_S=1; TURN_WAIT_S=1
 declare -A SNAP=([p]="$HOME/queue.jsonl" [alpha]="$HOME/queue.jsonl") KEY=([p]=alpha) LABEL=([alpha]=alpha)
 head_ts=1.001; tail_ts=2.001; hold_ts=1.001; restore_queue_ts=1.001; restore_queue_text=item-1; HUMAN=HUMAN; A=CROOM
-AC2_SEQS=(2); AC2_MID_SEQ=2; WITHDRAWN_SEQS=(2); DUP_SEQ=2
+AC2_SEQS=(2); AC2_MID_SEQ=2; H0_SEQ=1; WITHDRAWN_SEQS=(2); DUP_SEQ=2
 snapshot() { :; }; drain() { :; }; retained_queue_keys() { :; }
 fail() { exit 7; }; wait_until() { shift 2; "$@" || exit 7; }
-bun() { [[ "$2" == worker-scenario && "$5" == '${mode}' ]] || exit 8; ${covered && !okay ? 'return 1' : `printf '${covered ? 'covered' : 'legacy'}'`}; }
+bun() { [[ "$2" == worker-scenario && "$5" == '${mode}' ]] || exit 8; ${kind === 'negative50' ? '[[ "$#" == 7 && "$6" == "$H0_SEQ" && "$7" == 2 ]] || exit 8;' : ''} ${covered && !okay ? 'return 1' : `printf '${covered ? 'covered' : 'legacy'}'`}; }
 ev() { if [[ "$1" == drained ]]; then return 0; fi; shift; jq -sr --argjson s "$2" --arg k "$3" '[.[]|select(.seq==$s and .kind==$k)]|length' "$1"; }
 expect_kind() { local n; n=$(ev count "$ALPHA_JOURNAL" "$2" "$3"); [[ "$n" == "$4" ]] || fail; }
 shared_queue_receipts() { printf '{"complete":false,"incomplete":1,"first_incomplete":[{"seq":1,"receipted_parts":0}]}'; }
 ${body}`], { encoding: 'utf8', timeout: 2000, env: hostSafeChildEnv(root, { tools: ['jq', 'cat'] }) })
       expect({ kind, covered, mutation, passed: result.status === 0, stderr: result.stderr }).toEqual({ kind, covered, mutation,
-        passed: mutation === 'valid', stderr: '' })
+        passed: expectedPass, stderr: '' })
       expect(result.status).not.toBe(8)
     } finally { rmSync(root, { recursive: true, force: true }) }
   }
   for (const kind of ['head46', 'order47', 'head66', 'order66', 'negative50', 'withdrawn50', 'restart50', 'fungible50', 'completed65', 'drained50', 'pending67']) {
     for (const covered of [false, true]) {
       test(`${kind}: ${covered ? 'covered' : 'legacy'} valid history`, () => check(kind, covered, 'valid'))
-      if (!['completed65', 'drained50'].includes(kind)) test(`${kind}: ${covered ? 'covered' : 'legacy'} early/overtaking negative`, () => check(kind, covered, 'early'))
+      if (!['completed65', 'drained50'].includes(kind)) {
+        if (covered && kind.startsWith('order')) {
+          test(`${kind}: covered rejects worker submission in reverse Pair order`, () => check(kind, true, 'reversed-submission'))
+          test(`${kind}: covered accepts worker submission before predecessor receipt`, () => check(kind, true, 'early', true))
+        } else test(`${kind}: ${covered ? 'covered' : 'legacy'} early/overtaking negative`, () => check(kind, covered, 'early'))
+      }
     }
-    if (kind.startsWith('order')) test(`${kind}: covered rejects custody before predecessor receipt/control`, () => check(kind, true, 'before-control'))
+    if (kind.startsWith('order')) {
+      test(`${kind}: covered rejects receipt in reverse Pair order`, () => check(kind, true, 'reversed-receipt'))
+      test(`${kind}: covered accepts worker submission before predecessor control`, () => check(kind, true, 'before-control', true))
+    }
+    if (kind === 'negative50') test(`${kind}: covered accepts an intent behind its open holder`, () => check(kind, true, 'held-intent', true))
     if (kind.startsWith('head')) test(`${kind}: covered refuses a head already released by its control`, () => check(kind, true, 'released-head'))
     if (kind.startsWith('order')) test(`${kind}: covered requires its recorded Stop`, () => check(kind, true, 'missing-stop'))
     if (['head46', 'head66', 'order47', 'order66', 'completed65', 'drained50'].includes(kind)) {

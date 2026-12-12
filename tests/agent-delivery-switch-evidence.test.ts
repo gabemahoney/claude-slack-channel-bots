@@ -89,6 +89,53 @@ function history(): SwitchSnapshot {
   }
   return order(s)
 }
+function oneWakeHistory(): SwitchSnapshot {
+  const s = history()
+  for (const [name, at] of [['prebusy', 6181], ['postbusy', 6191]] as const) {
+    const send = s.calls.find(c => c.args.includes(`part ${name}`))!
+    sendOutcome(s, send).ts = iso(at); send.at = at
+  }
+  s.queue.find(r => r.kind === 'accepted' && r.seq === 7)!.received_at = 6189
+  s.queue.find(r => r.kind === 'submitted' && r.seq === 7)!.at = 6190
+  for (const h of s.hooks) {
+    if (h.text_hash === hash('part prebusy') || h.text_hash === hash('part postbusy')) h.wake_id = 'shared-wake'
+    if (h.text_hash === hash('part prebusy') && h.command === 'receipt') { h.command = 'receipt-only'; h.event = 'none' }
+    if (h.text_hash !== hash('part postbusy')) continue
+    h.at = String((({ 'covered-take-in': 6201.5, submitted: 6203, receipt: 6206 } as Record<string, number>)[h.command]!) / 1000)
+  }
+  s.transcript.find(t => t.message?.content === 'part postbusy')!.timestamp = iso(6204)
+  s.queue.find(r => r.kind === 'delivered' && r.seq === 7)!.at = 6207
+  return order(s)
+}
+
+test('b.vz1 accept: switch prebusy/postbusy share one wake and Stop', async () => {
+  await assertHistory(oneWakeHistory())
+})
+test.each(['take-in', 'submitted', 'receipt', 'delivered'] as const)('b.vz1 switch rejects busy %s out of Pair order', async fault => {
+  const s = oneWakeHistory()
+  if (fault === 'delivered') {
+    const head = s.queue.findIndex(r => r.kind === 'delivered' && r.seq === 6), tail = s.queue.findIndex(r => r.kind === 'delivered' && r.seq === 7)
+    ;[s.queue[head], s.queue[tail]] = [s.queue[tail], s.queue[head]]
+  } else {
+    const command = fault === 'take-in' ? 'covered-take-in' : fault === 'receipt' ? 'receipt' : 'submitted'
+    const h = s.hooks.find(h => h.text_hash === hash('part postbusy') && h.command === command)!
+    h.at = String((fault === 'take-in' ? 6200.5 : fault === 'submitted' ? 6201.8 : 6203.5) / 1000)
+  }
+  await expect(assertHistory(s)).rejects.toThrow()
+})
+test('review TR1 switch rejects completion order alone after a valid baseline', async () => {
+  const s = history()
+  await assertHistory(s)
+  const receipt = s.hooks.find(h => h.text_hash === hash('part prebusy') && h.command === 'receipt')!
+  receipt.command = 'receipt-only'; receipt.event = 'none'
+  s.hooks.push({ ...receipt, command: 'stop', event: 'Stop', at: '7.01' })
+  await expect(assertHistory(s)).rejects.toThrow('busy Pair completion order')
+})
+test('b.vz1 switch Typed still rejects successor input before prior Stop', async () => {
+  const s = history()
+  s.hooks.find(h => h.text_hash === hash('part pretyped') && h.command === 'receipt')!.at = '4.01'
+  await expect(assertHistory(s)).rejects.toThrow('successor overtook Stop')
+})
 function held(): SwitchSnapshot {
   const s = history()
   s.at = 3050; s.life = life(1); s.launches = s.launches.slice(0, 1)
@@ -198,7 +245,7 @@ describe('Test 74 switch evidence', () => {
     ['covered call with hidden key', (s: SwitchSnapshot) => { firstSend(s).args.push('--key', 'Escape') }],
     ['typed call with hidden send mode', (s: SwitchSnapshot) => { s.calls.find(c => c.at === 3200)!.args.push('--send-mode', 'unexpected') }],
     ['Enter with a second key', (s: SwitchSnapshot) => { s.calls.find(c => c.at === 3201)!.args.push('--key', 'Escape') }],
-    ['successor overtakes Stop', (s: SwitchSnapshot) => { for (const h of s.hooks) if (h.text_hash === hash('part postbusy')) h.at = '6.004' }],
+    ['covered successor before its own intent', (s: SwitchSnapshot) => { for (const h of s.hooks) if (h.text_hash === hash('part postbusy')) h.at = '6.004' }],
     ['missing Enter', (s: SwitchSnapshot) => { s.calls = s.calls.filter(c => !(c.args[0] === '--key' && c.at < 4000)) }],
     ['extra accepted item', (s: SwitchSnapshot) => { s.queue.push({ kind: 'accepted', seq: 8, channel: 'C74', ts: 'extra' }) }],
   ] as const)('rejects %s', async (_name, mutate) => {

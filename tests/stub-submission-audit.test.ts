@@ -197,8 +197,8 @@ test('F2 covered ordinary history completes before a new manual worker without a
     .filter(r => r !== delivered), [ordinary, complete, held], undefined, row)).toThrow(/not-yet-released/)
 })
 
-// D1: a real covered producer can acquire Held custody before Stop. That is
-// distinct from handing the successor to the worker before the predecessor.
+// D1: a real covered producer can acquire Held custody before Stop.
+// SR-15 permits worker send-ahead too, preserving Pair completion order.
 async function heldProducer(timing: 'next_step' | 'after_turn' = 'next_step') {
   const row: any = { busy_send: 'covered', instance_id: 'cscb_probe', session_id: 'same-session', state: 'working' }
   const rows: any[] = Array.from({ length: 7 }, (_, i) => ({ kind: 'accepted', seq: i + 1,
@@ -282,7 +282,7 @@ test.each(['item', 'part', 'caller-case'] as const)('R9 durable observer rejects
 })
 
 test.each(['missing-result', 'unknown', 'wrong-pair', 'foreign', 'not-held', 'refused', 'early', 'duplicate-intent',
-  'take-in', 'handover', 'sent', 'delivered', 'head-receipt', 'duplicate-head', 'wrong-head-hash', 'count'])(
+  'unbound-take-in', 'unbound-handover', 'sent', 'delivered', 'head-receipt', 'duplicate-head', 'wrong-head-hash', 'count'])(
   'D1 held remains strict: %s', async fault => {
     const f = await heldProducer(), result = f.results[0]!
     if (fault === 'missing-result') f.results.length = 0
@@ -291,9 +291,9 @@ test.each(['missing-result', 'unknown', 'wrong-pair', 'foreign', 'not-held', 're
     if (fault === 'foreign') f.intent.instance_id = 'cscb_other'
     if (fault === 'not-held') result.result!.class = 'queued'
     if (fault === 'refused') f.rows.push({ kind: 'refused', seq: 2, attempt: 1 })
-    if (fault === 'early') f.intent.at = 999
+    if (fault === 'early') f.intent.at = NaN
     if (fault === 'duplicate-intent') f.rows.push({ ...f.intent })
-    if (fault === 'take-in' || fault === 'handover') f.hooks.push({ ...f.hooks[0], command: fault === 'take-in' ? 'submitted' : 'covered-take-in', text_hash: textHash('part-2'), at: '1.6' })
+    if (fault === 'unbound-take-in' || fault === 'unbound-handover') f.hooks.push({ ...f.hooks[0], command: fault === 'unbound-take-in' ? 'submitted' : 'covered-take-in', session_id: 'foreign', text_hash: textHash('part-2'), at: '1.6' })
     if (fault === 'sent' || fault === 'delivered') f.rows.push({ kind: fault, seq: 2, part: 1, at: 1600 })
     if (fault === 'head-receipt') f.hooks.push({ ...f.hooks[0], command: 'receipt' })
     if (fault === 'duplicate-head') f.hooks.push({ ...f.hooks[0] })
@@ -310,7 +310,7 @@ test.each(['missing-result', 'take-in', 'count'])( 'covered worker-scenario name
   if (fault === 'count') f.rows.splice(f.rows.findIndex(r => r.kind === 'accepted' && r.seq === 7), 1)
   let reason = ''
   expect(coveredScenarioAssertion('held', f.row, f.rows, f.hooks, ['1.000001', '-', '7'], [], f.results, r => { reason = r })).toBe(false)
-  expect(reason).toBe(fault === 'missing-result' ? 'successor-intent' : fault === 'take-in' ? 'overtake' : 'count/head-binding')
+  expect(reason).toBe(fault === 'missing-result' ? 'successor-intent' : 'count/head-binding')
   const output = JSON.stringify(scenarioFailureEvidence(reason, f.row, f.rows, f.hooks, f.results))
   expect(output).not.toContain('part-1'); expect(output).not.toContain('request-1')
   expect(output).toContain(textHash('part-1'))
@@ -337,7 +337,7 @@ function completeProducer(f: Awaited<ReturnType<typeof heldProducer>>) {
       { ...take, command: 'receipt', event: 'Stop', at: String((at + 900) / 1000) })
   }
 }
-test('D1 same-session FIFO compares actual worker take-in with predecessor receipt and Stop, allowing earlier intent', async () => {
+test('D1 same-session FIFO preserves Pair completion order with earlier intent', async () => {
   const f = await heldProducer(); completeProducer(f)
   expect(f.check('fifo')).toBe(true)
 })
@@ -347,10 +347,11 @@ test.each(['item', 'part', 'caller-case'] as const)('R9 FIFO rejects confirmed p
   if (owner === 'part') {
     f.rows.find(r => r.seq === 2 && r.kind === 'fixed')!.parts.push('part-2-extra')
     const intent = { ...f.intent, part: 2, delivery_request_id: 'request-2-extra' }
-    f.rows.push(intent, { kind: 'delivered', seq: 2, part: 2, at: 2500,
+    f.rows.splice(f.rows.findIndex(r => r.kind === 'submitted' && r.seq === 3), 0, intent)
+    f.rows.splice(f.rows.findIndex(r => r.kind === 'delivered' && r.seq === 3), 0, { kind: 'delivered', seq: 2, part: 2, at: 2990,
       receipt: { path: 'agent-director:get-delivery', uuid: intent.delivery_request_id }, ad: { session_id: f.row.session_id } })
-    const take = { ...f.hooks[0], text_hash: textHash('part-2-extra'), at: '2.4' }
-    f.hooks.push(take, { ...take, command: 'receipt', event: 'Stop', at: '2.6' })
+    const take = { ...f.hooks[0], text_hash: textHash('part-2-extra'), at: '2.95' }
+    f.hooks.push(take, { ...take, command: 'receipt', event: 'Stop', at: '2.99' })
   }
   expect(f.check('fifo')).toBe(true)
   const seq = owner === 'part' ? 2 : 3, part = owner === 'part' ? 2 : 1
@@ -360,12 +361,30 @@ test.each(['item', 'part', 'caller-case'] as const)('R9 FIFO rejects confirmed p
   f.rows.find(r => r.kind === 'delivered' && r.seq === seq && r.part === part)!.receipt.uuid = f.intent.delivery_request_id
   expect(f.check('fifo')).toBe(false)
 })
+test.each(['take-in', 'handover'])('b.vz1 accept: covered %s before prior Stop preserves Pair order', async kind => {
+  const f = await heldProducer(); completeProducer(f)
+  f.hooks.find(h => h.command === (kind === 'take-in' ? 'submitted' : 'covered-take-in') && h.text_hash === textHash('part-2'))!.at = '1.9'
+  if (kind === 'take-in') f.hooks.find(h => h.command === 'covered-take-in' && h.text_hash === textHash('part-2'))!.at = '1.8'
+  expect(f.check('fifo')).toBe(true)
+})
+test('review TR1 FIFO rejects completion order alone after a valid baseline', async () => {
+  const f = await heldProducer(); completeProducer(f)
+  expect(f.check('fifo')).toBe(true)
+  const receipt = f.hooks.find(h => h.command === 'receipt')!
+  receipt.command = 'receipt-only'; receipt.event = 'none'
+  f.hooks.push({ ...receipt, command: 'stop', event: 'Stop', at: '3.0' })
+  // Head receipt stays 2.0; successor receipt/Stop stays 2.9. Every other
+  // stream is unchanged, and each Stop follows its own receipt.
+  let reason = ''
+  expect(coveredScenarioAssertion('fifo', f.row, f.rows, f.hooks, ['1.000001', '7'], [], f.results, r => { reason = r })).toBe(false)
+  expect(reason).toBe('overtake')
+})
 test.each(['take-in', 'handover', 'missing-stop', 'missing-receipt', 'duplicate', 'wrong-hash', 'refused', 'wrong-pair'])(
   'D1 FIFO rejects %s even with a later delivered record', async fault => {
     const f = await heldProducer(); completeProducer(f)
     const tailHash = textHash('part-2')
-    if (fault === 'take-in') f.hooks.find(h => h.command === 'submitted' && h.text_hash === tailHash)!.at = '1.9'
-    if (fault === 'handover') f.hooks.find(h => h.command === 'covered-take-in' && h.text_hash === tailHash)!.at = '1.9'
+    if (fault === 'take-in') f.hooks.find(h => h.command === 'submitted' && h.text_hash === tailHash)!.at = '1.1'
+    if (fault === 'handover') f.hooks.find(h => h.command === 'covered-take-in' && h.text_hash === tailHash)!.at = '1.1'
     if (fault === 'missing-stop') f.hooks.find(h => h.command === 'receipt')!.event = 'none'
     if (fault === 'missing-receipt') f.hooks.splice(f.hooks.findIndex(h => h.command === 'receipt'), 1)
     if (fault === 'duplicate') f.hooks.push({ ...f.hooks[0] })

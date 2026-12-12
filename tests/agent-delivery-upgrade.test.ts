@@ -297,6 +297,7 @@ test.each([
   else symlinkSync(kind === 'dangling' ? join(outside.root, 'absent') : target, destination)
   const before = treeSnapshot(output, { extended: true }), externalBefore = treeSnapshot(outside.root, { extended: true })
   const result = runInFakeHome({ home: runner, tools: [], timeoutMs: 10_000,
+    env: { SCENARIO_ROOT: h.root },
     scriptPath: join(import.meta.dir, 'test-helpers/agent-delivery-upgrade.ts'),
     args: ['generate', join(h.root, 'unused-extracted-source'), output] })
   expect(result.observedHomedir).toBe(runner)

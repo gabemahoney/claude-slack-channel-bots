@@ -5084,7 +5084,10 @@ function sharedMergeQueueRecords(observations: readonly SharedQueueRecord[][],
   slackKey: typeof import('../../../src/delivery-queue.ts').slackKeyString): SharedQueueRecord[] {
   const rows = new Map<string, SharedQueueRecord>(), accepted = new Map<number, SharedAccepted[]>()
   const keys = new Map<string, number>()
-  for (const observation of observations) for (const row of observation) {
+  // Prior snapshots precede the live suffix. Keep each record's first
+  // observed position: sorting by seq erases covered Pair order (B,C,A after
+  // releasing Memory Hold A) and can also hide out-of-order delivery records.
+  for (const observation of [...observations].reverse()) for (const row of observation) {
     if (row.kind !== 'accepted' || 'compact' in row) { rows.set(JSON.stringify(row), row); continue }
     const variants = accepted.get(row.seq) ?? []
     if (!variants.some(r => isDeepStrictEqual(r, row))) variants.push(row)
@@ -5108,7 +5111,7 @@ function sharedMergeQueueRecords(observations: readonly SharedQueueRecord[][],
     // Post Hold's operations. Never synthesize a resolution removed by compaction.
     rows.set(`accepted:${variants[0].seq}`, variants[0])
   }
-  return [...rows.values()].sort((a, b) => a.seq - b.seq)
+  return [...rows.values()]
 }
 async function sharedQueueRecords(context: EntryContext, paths: readonly string[],
   originals?: SharedQueueRecord[]): Promise<SharedQueueRecord[]> {
