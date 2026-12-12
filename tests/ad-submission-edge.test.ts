@@ -242,7 +242,7 @@ test.each(['saved clear', 'failed clear'] as const)('released ends the notice ep
 
 test.each(['same engine', 'restarted engine'] as const)('new covered capability cannot replay a legacy uncertain submission (%s)', async mode => {
   const coveredBlocks: string[] = []
-  const h = await makeEngineHarness({ onCoveredBlocked: (key, _reason, ts) => { coveredBlocks.push(buildCoveredDeliveryBlockedNotice({ key }, ts)) } }); cleanups.push(() => h.cleanup())
+  const h = await makeEngineHarness({ onCoveredBlocked: (key, _reason, ts, _seq, kind) => { coveredBlocks.push(buildCoveredDeliveryBlockedNotice({ key }, ts, kind)) } }); cleanups.push(() => h.cleanup())
   const item = await h.accept('legacy retained')
   h.p().autoReceipt = false
   let refused = false
@@ -259,7 +259,8 @@ test.each(['same engine', 'restarted engine'] as const)('new covered capability 
   expect(h.queue.openCount('alpha')).toBe(1)
   expect(h.restarts).toEqual([])
   expect(h.errors).toEqual([...errors, new Error(buildCoveredLegacyHeldLog(item))])
-  expect(coveredBlocks).toEqual([buildCoveredDeliveryBlockedNotice({ key: 'alpha' }, item.accepted.ts)])
+  expect(coveredBlocks).toEqual([buildCoveredDeliveryBlockedNotice({ key: 'alpha' }, item.accepted.ts, 'unknown-outcome')])
+  expect(coveredBlocks[0]).not.toContain('will check it again')
   expect(coveredBlocks[0]).toContain(item.accepted.ts)
   expect(coveredBlocks[0]).toContain('held-legacy entry in docs/troubleshooting.md')
   expect(coveredBlocks[0]).not.toMatch(/abandon[-_\s]*message|clear[-_\s]*latch/i)

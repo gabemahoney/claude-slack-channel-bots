@@ -1,13 +1,13 @@
 import type { BusySendTiming } from './config.ts'
 import { DeliveryBudgetWait } from './delivery-call-budget.ts'
-/** AD busy-send adapter (SRD t1.kii.kn). No pane reads or transcript receipts.
+/** AD busy-send adapter (SRD t1.kii.kn). No pane reads; covered Pairs use AD receipts.
  * Uncertain custody permits bounded same-pair repeats, never a fresh send ID.
  * All AD calls use the engine's injected client, outage wrapper and budget.
  */
 import type { GetResult, SendKeysParams, SendKeysResult } from 'agent-director'
 import { createHash } from 'node:crypto'
 import type { BusySendClient, BusyDeliveryResult, BusyDeliveryLookup, CantSendDetails } from './ad-busy-send-types.ts'
-import type { DeliveryQueue, QueueItem, SubmittedRecord } from './delivery-queue.ts'
+import type { DeliveryQueue, QueueItem, SentRecord, SubmittedRecord, UnknownSentRecord } from './delivery-queue.ts'
 import { AD_ERROR_CLASS_LAUNCH_FAILURE, cantSendDetailsOf, classifyAdError, isAdErrorInstance, isInvalidFlagsError, notPausableCauseOf } from './ad-error-class.ts'
 import { ErrSpawnNotPausable } from './agent-director-errors.ts'
 import type { CoveredReconnectRun } from './delivery-lifecycle.ts'
@@ -16,6 +16,8 @@ import { meetsAdFeatureVersion } from './ad-version-gate.ts'
 import { renderPersonaRef } from './persona-identity.ts'
 import { isLegacyInputCustodyReason, unresolvedInputBlocks } from './ad-input-custody.ts'
 import { OwnRowSettleCancelled } from './own-row-settle.ts'
+import { parseLaunchStart } from './pending-row.ts'
+import type { ReceiptObservation } from './delivery-receipt.ts'
 import { CONFLICT_NOTICE_HUMAN_ONLY_LINE } from './conflict-latch.ts'
 import { coveredPairs, coveredPairId, coveredCanComplete, coveredFrontier, coveredSubmittedFor, coveredBlock, coveredItemBlocked, pairHasCustody, pairNeedsCompletion } from './covered-delivery-view.ts'
 
@@ -52,8 +54,10 @@ export function buildCoveredRecoveryUnconfirmedNotice(persona: { key: string; na
   const ref = persona.name === undefined ? `persona=${persona.key}` : renderPersonaRef(persona.name, persona.key)
   return `:warning: Recovery for persona ${ref} is unconfirmed. CSCB has stopped automatic reconnect attempts for this conversation. Queued messages keep their delivery status. Check server.log before restarting the persona.`
 }
-export function buildCoveredDeliveryBlockedNotice(persona: { key: string; name?: string }, legacyTs?: string): string {
+export type CoveredLegacyHoldKind = 'receipt-undecided' | 'unknown-outcome'
+export function buildCoveredDeliveryBlockedNotice(persona: { key: string; name?: string }, legacyTs?: string, legacyHoldKind: CoveredLegacyHoldKind = 'unknown-outcome'): string {
   const ref = persona.name === undefined ? `persona=${persona.key}` : renderPersonaRef(persona.name, persona.key)
+  if (legacyTs && legacyHoldKind === 'receipt-undecided') return `:warning: Delivery to persona ${ref} is blocked by unresolved legacy input at Slack ts ${legacyTs}. CSCB has kept the queued message and will check it again. See the held-legacy entry in docs/troubleshooting.md for recovery. ${CONFLICT_NOTICE_HUMAN_ONLY_LINE}`
   if (legacyTs) return `:warning: Delivery to persona ${ref} is blocked by unresolved legacy input at Slack ts ${legacyTs}. CSCB has kept the queued message and will not resend it automatically. The operator must check the bot terminal and any leftover draft. See the held-legacy entry in docs/troubleshooting.md for recovery. ${CONFLICT_NOTICE_HUMAN_ONLY_LINE}`
   return `:warning: Delivery to persona ${ref} is blocked or its hand-over is unconfirmed. CSCB has kept the queued message and will not resend it automatically. Check server.log before recovering the persona.`
 }
@@ -168,9 +172,11 @@ interface CoveredStepControl { lookupOnly?: boolean; force?: boolean; reconcileB
 
 export function createCoveredDelivery(deps: {
   queue: DeliveryQueue; now(): number
+  /** Typed receipt matching only before a legacy part's first covered intent. */
+  readLegacyReceipt?(input: CoveredLegacyObservation): ReceiptObservation
   log(key: string, reason: string): void
   info?(key: string, message: string): void
-  notify?(key: string, reason: string, legacyTs?: string, seq?: number): void
+  notify?(key: string, reason: string, legacyTs?: string, seq?: number, legacyHoldKind?: CoveredLegacyHoldKind): void
   orderBreak?(key: string, ts: string, seq?: number): void
 }): CoveredDelivery {
   const states = new Map<string, CoveredPersonaState>()
@@ -228,30 +234,48 @@ export function createCoveredDelivery(deps: {
     p.notified = true
     deps.notify?.(input.key, reason, undefined, input.item.accepted.seq)
   }
-  function legacyHeld(input: Pick<CoveredDeliveryStep, 'item' | 'part'>, row: GetResult): boolean {
+  function legacyDecision(input: CoveredLegacyObservation): { held: boolean; receipt?: ReceiptObservation['receipt']; checked?: boolean; holdKind?: CoveredLegacyHoldKind } {
+    const row = input.row
     const { item, part } = input
+    // An unrefused intent takes only Pair lookup after a crash: its covered
+    // copy may itself appear in the typed transcript. A definitely unsent,
+    // refused intent grants no release proof (including Typed fallback).
+    if (coveredSubmittedFor(item, part)) return { held: false }
     const refused = new Set(item.records.flatMap(r => r.kind === 'refused' ? [r.attempt] : []))
     const blocks = new Set(item.records.flatMap(r => r.kind === 'submission-blocked' && isLegacyInputCustodyReason(r.reason) ? [r.attempt] : []))
-    return item.unknownSend || item.records.some(r => r.kind === 'sent' && !refused.has(r.attempt) &&
-      (!('part' in r) || r.part === part) && ('unknown_outcome' in r || !r.session_id ||
-        !row.session_id || r.session_id === row.session_id || blocks.has(r.attempt)))
+    const sends = item.records.filter((r): r is SentRecord | UnknownSentRecord => r.kind === 'sent' && !refused.has(r.attempt) && (!('part' in r) || r.part === part))
+    if (item.unknownSend || sends.some(r => 'unknown_outcome' in r || blocks.has(r.attempt))) return { held: true, holdKind: 'unknown-outcome' }
+    if (sends.some(r => !('session_id' in r) || !r.session_id || !row.session_id)) return { held: true, holdKind: 'receipt-undecided' }
+    const sameSession = sends.filter((r): r is SentRecord => 'session_id' in r && r.session_id === row.session_id)
+    if (!sameSession.length) return { held: false }
+    // AD's later Launch gates every same-session judgment. This is Typed's
+    // receipt-gated retype rule, not positive proof that an old process exited.
+    const launch = parseLaunchStart(row.launch_started_at)
+    if (launch === undefined || sameSession.some(r => launch <= r.at)) return { held: true, holdKind: 'receipt-undecided' }
+    const observation = item.fixed ? deps.readLegacyReceipt?.(input) : undefined
+    // Reuse Typed's exact match/credit rules; absence additionally needs a
+    // complete valid JSONL read. Every undecided check can try the read again.
+    if (observation?.receipt) return { held: false, receipt: observation.receipt, checked: true }
+    return { held: !observation?.complete, checked: true, holdKind: 'receipt-undecided' }
   }
-  function holdLegacy(input: CoveredLegacyObservation): CoveredDeliveryAction {
+  function holdLegacy(input: CoveredLegacyObservation, kind: CoveredLegacyHoldKind = 'unknown-outcome'): CoveredDeliveryAction {
     checkDeliveryCurrent(input)
     const seen = state(input.key).legacy, id = queueItemId(input.item)
     if (!seen.has(id)) {
       seen.add(id)
       const reason = buildCoveredLegacyHeldLog(input.item)
       deps.log(input.key, reason)
-      deps.notify?.(input.key, reason, input.item.accepted.ts, input.item.accepted.seq)
+      deps.notify?.(input.key, reason, input.item.accepted.ts, input.item.accepted.seq, kind)
     }
     return 'blocked'
   }
   function reportLegacyHold(input: CoveredLegacyObservation): boolean {
     checkDeliveryCurrent(input)
     observeRow(input.key, input.row)
-    if (!isCoveredRow(input.row) || input.item.abandoned || coveredSubmittedFor(input.item, input.part) || !legacyHeld(input, input.row)) return false
-    holdLegacy(input)
+    if (!isCoveredRow(input.row) || input.item.abandoned || coveredSubmittedFor(input.item, input.part)) return false
+    const decision = legacyDecision(input)
+    if (!decision.held) return false
+    holdLegacy(input, decision.holdKind)
     return true
   }
   function reportDurableHold(input: Pick<CoveredDeliveryStep, 'key' | 'item' | 'current'> & { row?: GetResult }): boolean {
@@ -262,7 +286,7 @@ export function createCoveredDelivery(deps: {
     const refused = new Set(item.records.flatMap(r => r.kind === 'refused' ? [r.attempt] : []))
     const delivered = new Set(item.records.flatMap(r => r.kind === 'delivered' ? [r.part] : []))
     const legacy = item.records.some(r => r.kind === 'sent' && !refused.has(r.attempt) && (!('part' in r) || !delivered.has(r.part)))
-    if (legacy && (!input.row || legacyHeld({ item, part: 1 }, input.row))) return false
+    if (legacy && (!input.row || legacyDecision({ ...input, row: input.row, part: 1 }).held)) return false
     const intent = item.records.find((r): r is SubmittedRecord => r.kind === 'submitted' && r.attempt === block.attempt)
     if (intent) notifyOnce(input, intent, block.reason)
     else {
@@ -504,7 +528,16 @@ export function createCoveredDelivery(deps: {
     if (!fresh || !input.ready()) return 'waiting'
     if (!isCoveredRow(fresh)) return 'legacy'
     if (!allProven(key)) return 'waiting'
-    if (legacyHeld(input, fresh)) return holdLegacy(input)
+    const legacy = legacyDecision({ ...input, row: fresh })
+    if (legacy.held) return holdLegacy(input, legacy.holdKind)
+    if (legacy.receipt) {
+      const receipt = legacy.receipt
+      await deps.queue.append(key, { v: 1, kind: 'delivered', seq: item.accepted.seq, part, at: deps.now(),
+        receipt: { path: receipt.path, uuid: receipt.uuid, offset: receipt.offset } }, input.current)
+      checkDeliveryCurrent(input)
+      input.delivered()
+      return 'delivered'
+    }
     const caller = deps.queue.callerUuid?.()
     if (!caller) {
       const seen = state(key).legacy, id = queueItemId(item) + '/caller'
@@ -521,7 +554,14 @@ export function createCoveredDelivery(deps: {
     let beforeSend: GetResult | undefined
     try { beforeSend = await readFresh(input) } catch (error) { await refused(input, intent); throw error }
     if (!beforeSend || !input.ready() || !isCoveredRow(beforeSend) || !allProven(key, intent)) { await refused(input, intent); return 'waiting' }
-    if (legacyHeld(input, beforeSend)) { await refused(input, intent); return holdLegacy(input) }
+    // Revalidate the release against the last row without reading receipts
+    // after the durable intent. Only the pre-intent decision grants a resend.
+    const refusedAttempts = new Set(item.records.flatMap(r => r.kind === 'refused' ? [r.attempt] : []))
+    const legacySends = item.records.filter((r): r is SentRecord => r.kind === 'sent' && !('unknown_outcome' in r) && r.part === part && !refusedAttempts.has(r.attempt))
+    const retargeted = legacySends.some(r => r.session_id === beforeSend.session_id && r.session_id !== fresh.session_id)
+    const launch = parseLaunchStart(beforeSend.launch_started_at)
+    const oldLife = legacy.checked && (launch === undefined || legacySends.some(r => r.session_id === beforeSend.session_id && launch <= r.at))
+    if (!beforeSend.session_id || retargeted || oldLife) { await refused(input, intent); return holdLegacy(input, 'receipt-undecided') }
     return dispatch(input, intent, retry)
   }
   async function dispatch(input: CoveredDeliveryStep, intent: SubmittedRecord, retry: CoveredPartState): Promise<CoveredDeliveryAction> {

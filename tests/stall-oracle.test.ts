@@ -198,7 +198,8 @@ function immediateText(s: Stalled) {
   const body = path.immediate === 'messages-waiting'
     ? buildMessagesWaitingNotice(r.n.ref(), r.e.queue.openCount('alpha'), r.clock.now() - s.item().accepted.received_at, 'latched')
     : path.immediate === 'custody' ? buildAdDeliveryUnconfirmedNotice(persona)
-      : buildCoveredDeliveryBlockedNotice(persona, path.immediate === 'legacy' ? s.item().accepted.ts : undefined)
+      : buildCoveredDeliveryBlockedNotice(persona, path.immediate === 'legacy' ? s.item().accepted.ts : undefined,
+        path.mode === 'legacy' ? 'receipt-undecided' : 'unknown-outcome')
   return formatPersonaNotice(persona, body)
 }
 

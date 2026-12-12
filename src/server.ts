@@ -4074,9 +4074,9 @@ export async function main(): Promise<void> {
       noticeEpisodes.begin(key, 'ad-delivery-unconfirmed')
       if (noticeEpisodes.post(key, 'ad-delivery-unconfirmed', buildAdDeliveryUnconfirmedNotice(getAppliedPersona(key) ?? { key })) && seq !== undefined) deliveryReporting?.noticePosted(key, seq, 'ad-delivery-unconfirmed')
     },
-    onCoveredBlocked: (key, _reason, legacyTs, seq) => {
+    onCoveredBlocked: (key, _reason, legacyTs, seq, legacyHoldKind) => {
       if (seq !== undefined) deliveryReporting?.noticePosted(key, seq, legacyTs ? 'held-legacy' : 'covered-blocked')
-      void personaNotifier.notify(key, buildCoveredDeliveryBlockedNotice(getAppliedPersona(key) ?? { key }, legacyTs))
+      void personaNotifier.notify(key, buildCoveredDeliveryBlockedNotice(getAppliedPersona(key) ?? { key }, legacyTs, legacyHoldKind))
     },
     onCoveredOrderBreak: (key, ts, seq) => {
       if (seq !== undefined) deliveryReporting?.noticePosted(key, seq, 'order-break')
