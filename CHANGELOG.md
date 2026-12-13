@@ -6,6 +6,10 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
 
 ## Unreleased
 
+---
+
+## 0.19.5 (2026-12-13)
+
 - Install instructions now judge postinstall by `config.json` and `slack-mcp.json` on disk, tolerate harmless Bun trust refusals, and give a direct `bun run postinstall` fallback for every supported Bun version. Startup prerequisites also use this file check; see the [registry install runbook](docs/registry-install-runbook.md) and [current-install procedure](docs/migration.md#upgrading-to-per-bot-agent-delivery).
 
 - Busy Send now defaults to receiving mid-turn messages at the next main-agent tool boundary. Set per-persona `busy_send_timing` to `"after_turn"` to keep turn-end delivery, or `"next_step"` for the default. Confirmed changes apply at the next fresh start or resume and keep the Conversation. See [configuration](docs/configuration.md) and [migration](docs/migration.md).
