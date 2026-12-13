@@ -48,16 +48,28 @@ Equivalent two-step path:
 /publish promote
 ```
 
-Prepare freshly checks GitHub Latest, npm `latest`, release commit/digests,
-package/lock agreement and any present base's provenance after preflight and
-before any version change. `/ci` PASS does not replace this fatal SR-2.8
-check; its failure exits 16 without an override or offline path.
+Prepare freshly checks the GitHub release by tag `v<AD_VERSION>`
+(pre-release allowed, draft refused), npm `agent-director/<AD_CLIENT_VERSION>`
+metadata under any dist-tag, release commit/digests, package/lock agreement
+and the required pinned base's provenance before Phase 1 preflight (install
+and unit suite) and before any version change. `/ci` PASS does not replace this fatal SR-2.8
+check; its failure exits 16 without an override or offline path. A newer AD
+release does not invalidate a published pin.
+
+Run prepare from an **unsandboxed shell with Docker daemon access**. A
+sandboxed worker cannot reach Docker; there is no sandbox exception. Prepare
+fails when the pinned `cscb-ci-base:vN` is absent ("base image absent; build
+it"); `/ci` may still build an absent base through its normal build path.
+
+Coordinated release order: AD publishes under npm `next` with a GitHub
+pre-release, CSCB gates and prepares against it, then AD promotes to `latest`
+shortly before CSCB publishes.
 
 ## Procedure
 
 1. **Validate the bump arg.** If missing or not one of `patch`/`minor`/`major`, print the usage line above and stop. Do not run any script.
 2. **Run the `/ci` gate.** Invoke the `/ci` skill via the **Skill tool** (not a bash subprocess). Require it to report PASS. Any other outcome aborts: relay the `/ci` output verbatim, prefixed `SR-2.7 (/ci gate): `, and stop.
-3. **Run `bash scripts/publish-prepare.sh <bump>`.** On exit 0 continue. On any non-zero exit, relay the script's stderr verbatim and stop — do NOT run promote. Prepare failures are fully reversible per the script's stderr.
+3. **Run `bash scripts/publish-prepare.sh <bump>` from the unsandboxed shell.** SR-2.8 runs before Phase 1 preflight. On exit 0 continue. On any non-zero exit, relay the script's stderr verbatim and stop — do NOT run promote. Prepare failures are fully reversible per the script's stderr.
 4. **Run `bash scripts/publish-promote.sh` with the Bash tool's maximum timeout (`timeout: 600000`, i.e. 600s).** The default 120s tool timeout is shorter than the SR-6.1 registry poll alone (a 10-minute window). On exit 0, the release is complete — relay the success summary the script printed to stdout. On any non-zero exit, relay stderr verbatim and stop. The operator decides whether to rerun `/publish promote` (idempotent on transient failures) or follow the explicit recovery in stderr.
 
 The LLM driving /publish MUST NOT execute any bash command outside of `bash scripts/publish-prepare.sh <bump>` and `bash scripts/publish-promote.sh`. Recovery commands named in stderr are for the operator.
@@ -77,7 +89,7 @@ Prepare-phase exit codes (script: `scripts/publish-prepare.sh`):
 | 13   | SR-2.2 / SR-2.3 | install/test/typecheck/no-test-files failed, OR `mktemp -d` could not make the suite's scratch HOME, OR the test preload guard refused to start `bun test` (its exit 78, with a `host-safety preload: refusing to start` line on stderr; commonly a `TMPDIR` inside the home directory) | operator: fix on `main`, commit, rerun /publish; for `mktemp -d`, make the temp directory (`TMPDIR`, else `/tmp`) exist and be writable, then rerun /publish; for the guard's refusal, point `TMPDIR` at a directory outside the home (or unset it to use `/tmp`), then rerun /publish |
 | 14   | SR-2.4 / SR-2.4a / SR-2.4b | not authenticated to npm, OR next version already on npm, OR npm registry is non-canonical (SR-2.4a), OR `bun pm whoami` did not succeed (SR-2.4b) | operator: `npm login` / `npm config set registry https://registry.npmjs.org/` / `bun pm login`, or pull/larger bump |
 | 15   | SR-2.5 | host's agent-director check failed: no binary found, OR its version cannot be read, OR it is below the installed agent-director client's minimum, OR that minimum cannot be read, OR `scripts/ad-version-check.ts` did not run to completion. Every SR-2.5 diagnostic names the README section "Switching over to agent-director Phase 1". A binary at or above the client's minimum but below CSCB's Phase 1 floor does not fail: it passes with an `SR-2.5 (preflight) NOTE` | operator: follow the diagnostic's operator recovery; the host's agent-director is changed only by the README section "Switching over to agent-director Phase 1"; then rerun /publish. When the client's minimum cannot be read or the check did not run to completion, the operator assesses before any rerun |
-| 16   | SR-2.8 (latest agent-director) | fresh latest lookup, runtime/client pins or cached-base provenance failed; no version or release mutation occurred | operator: follow [the strict-check failure codes and recovery](../../../docker/README.md#strict-latest-agent-director-check); verify/update and commit pins and rebuild the base, or restore lookup access and retry later. No override, warning or offline path; LLM relays stderr verbatim and stops |
+| 16   | SR-2.8 (pinned agent-director release) | fresh pinned-release lookup, runtime/client pins, Docker access, required base presence or base provenance failed before Phase 1; no version or release mutation occurred | operator: follow [the strict-check failure codes and cause-specific recovery](../../../docker/README.md#pinned-agent-director-release-check). `BASE_RECORD_READ_FAILED` names image, operation and cause; Docker-unreachable requires an unsandboxed shell with Docker access, absent base requires a build. No override, warning or offline path; LLM relays stderr verbatim and stops |
 | 20   | SR-3.1 | `npm version <bump>` failed, OR `CHANGELOG.md` has no `## Unreleased` heading, OR its rewrite to the release's heading failed (`date -u` or `node` failed); the two `CHANGELOG.md` failures print `SR-3.1 (changelog)` | working tree rolled back (`package.json`, `bun.lock` and `CHANGELOG.md`); operator investigates, then reruns /publish; with no `## Unreleased` heading, operator puts this release's notes under an `## Unreleased` heading as `CHANGELOG.md`'s first `##` entry, commits that to main, then reruns /publish |
 | 21   | SR-4.1 | `bun pm pack` failed or tarball internal version mismatch | working tree rolled back; operator investigates |
 | 22   | SR-4.2 | scratch install failed or installed version mismatch | working tree rolled back; operator inspects bun install / tarball layout |
@@ -116,7 +128,7 @@ The LLM's response on any non-zero exit is the same: relay the script's stderr v
 
 ## File pointers
 
-- `scripts/publish-prepare.sh` — reversible half (preflight + bump + `CHANGELOG.md` heading + pack + smoke + commit + tag + manifest)
+- `scripts/publish-prepare.sh` — reversible half (SR-2.8 + preflight + bump + `CHANGELOG.md` heading + pack + smoke + commit + tag + manifest)
 - `scripts/publish-promote.sh` — irreversible half (push commit + publish + push tag + poll + sanitize + reinstall + verify)
 - `scripts/preflight.sh` — invoked by `publish-prepare.sh` (SR-2.1–SR-2.5)
 - `scripts/ad-version-check.ts` — the host agent-director check that `preflight.sh` runs for SR-2.5 (pass, pass with the `SR-2.5 (preflight) NOTE`, or exit 15)

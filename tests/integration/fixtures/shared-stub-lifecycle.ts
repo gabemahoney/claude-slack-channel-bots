@@ -7,6 +7,47 @@ export interface LifecycleSnapshot {
   connections: { session_id: string; worker: number }[]
   controls: number; cursor: number
   observedAt?: number
+  hooks?: Record<string, unknown>[]
+  submittedAt?: number[]
+  reconnectedAt?: number
+}
+export interface ReconnectReceipt {
+  instance_id: string; session_id: string; pid: number; text_hash: string; at: string
+  covered: boolean; wake_ended: boolean; restart_at: number
+}
+/** A later Stop closes this worker's wake even if it has not been replaced
+ * yet. Neither historical take-ins nor a replacement life authorize release. */
+function outstandingOldWake(before: LifecycleSnapshot, current: LifecycleSnapshot, stop: number): boolean {
+  if (stop < 0 || !before.life || current.life?.pid !== before.life.pid) return false
+  const hooks = current.hooks ?? [], boundary = hooks[stop]!
+  const own = (h: Record<string, unknown>) => h.instance_id === before.row.instance_id &&
+    h.session_id === before.row.session_id && h.pid === before.life!.pid
+  return hooks.slice(stop + 1).some((h, index) => own(h) && h.command === 'covered-take-in' && h.event === 'FileChanged' &&
+    typeof h.text_hash === 'string' && /^[a-f0-9]{64}$/.test(h.text_hash) && h.text_hash !== boundary.text_hash &&
+    Number.isFinite(Number(h.at)) && Number(h.at) >= Number(boundary.at) &&
+    !hooks.slice(stop + index + 2).some(later => own(later) && later.event === 'Stop'))
+}
+/** Only registered hook evidence authorizes releasing a residual old wake.
+ * A working row alone is never proof that this Held Message was taken in. */
+export function oldWorkerWakeAfterReceipt(before: LifecycleSnapshot, current: LifecycleSnapshot, receipt: ReconnectReceipt): boolean {
+  if (!receipt.covered || !receipt.wake_ended || receipt.instance_id !== before.row.instance_id ||
+    receipt.session_id !== before.row.session_id || receipt.pid !== before.life?.pid ||
+    !/^[a-f0-9]{64}$/.test(receipt.text_hash) || !Number.isFinite(Number(receipt.at))) throw Error('reconnect-receipt')
+  const hooks = current.hooks ?? []
+  const stop = hooks.findIndex(h => h.command === 'receipt' && h.event === 'Stop' &&
+    h.instance_id === receipt.instance_id && h.session_id === receipt.session_id && h.pid === receipt.pid &&
+    h.text_hash === receipt.text_hash && h.at === receipt.at)
+  if (stop < 0) throw Error('reconnect-receipt')
+  return outstandingOldWake(before, current, stop)
+}
+/** SR-15.2(f): an AD take-in after restart is allowed only for a Pair already
+ * submitted before restart. New submissions await this persona's MCP connect. */
+export function assertReconnectSubmissionGate(current: LifecycleSnapshot, restartAt: number): void {
+  if (!Number.isFinite(restartAt)) throw Error('reconnect-restart-time')
+  if ((current.submittedAt ?? []).some(at => !Number.isFinite(at) ||
+    at >= restartAt && (current.reconnectedAt === undefined || at < current.reconnectedAt))) {
+    throw Error('submission-before-mcp-reconnect')
+  }
 }
 const SELF_EXIT_REASONS = ['hook-settings', 'cursor', 'control', 'receipt-mismatch', 'duplicate-held-input',
   'fixture-io', 'malformed-wake', 'nonzero-hook', 'closed-stdin', 'sentinel', 'pause', 'linger'] as const
@@ -131,6 +172,8 @@ export function reconnectLogProjection(line: string, key: string): Record<string
 export async function waitForCoveredReconnect(before: LifecycleSnapshot, deps: {
   observe(): Promise<LifecycleSnapshot>; now(): number; sleep(ms: number): Promise<unknown>
   trace(snapshot: LifecycleSnapshot): void; timeoutMs?: number
+  afterReceipt?: ReconnectReceipt
+  restartAt?: number
 }): Promise<LifecycleSnapshot> {
   const deadline = deps.now() + (deps.timeoutMs ?? 20000)
   for (;;) {
@@ -142,12 +185,27 @@ export async function waitForCoveredReconnect(before: LifecycleSnapshot, deps: {
     if (![current.cursor, current.controls].every(n => Number.isSafeInteger(n) && n >= 0) ||
       current.cursor > current.controls || current.cursor < before.cursor) throw new Error('reconnect-cursor')
     const life = current.life
+    if (deps.restartAt !== undefined) assertReconnectSubmissionGate(current, deps.restartAt)
+    if (deps.afterReceipt) {
+      assertReconnectSubmissionGate(current, deps.afterReceipt.restart_at)
+      if (oldWorkerWakeAfterReceipt(before, current, deps.afterReceipt)) return current
+    }
     const fresh = current.connections.some(c => c.worker === life?.pid &&
       !before.connections.some(old => old.session_id === c.session_id))
     if (['waiting', 'working', 'ask_user', 'check_permission'].includes(b.state) && life &&
       life.pid !== before.life?.pid && fresh && current.cursor === current.controls) return current
     if (!['waiting', 'working', 'ask_user', 'check_permission', 'pending', 'missing', 'ended'].includes(b.state)) throw new Error('reconnect-state')
-    if (deps.now() >= deadline) throw new Error('reconnect-timeout')
+    if (deps.now() >= deadline) {
+      const old = before.life?.pid
+      const stop = (current.hooks ?? []).reduce((last, h, index) => h.event === 'Stop' && h.pid === old &&
+        h.instance_id === before.row.instance_id && h.session_id === before.row.session_id &&
+        Number(h.at) * 1000 >= (before.observedAt ?? Infinity) ? index : last, -1)
+      const deferred = outstandingOldWake(before, current, stop)
+      throw Object.assign(new Error('reconnect-timeout'), { facts: { check: 'reconnect-timeout',
+        cause: deferred ? 'deferred-by-old-worker-wake' : !life ? 'worker-not-live' :
+          life.pid === old ? 'prior-worker-still-live' : !fresh ? 'new-mcp-connection-missing' : 'controls-not-consumed',
+        pid: life?.pid ?? 0, connections: current.connections.length, cursor: current.cursor, controls: current.controls } })
+    }
     await deps.sleep(Math.min(100, deadline - deps.now()))
   }
 }

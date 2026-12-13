@@ -225,6 +225,7 @@ import {
 import { personaInstanceId, personaTmuxSessionName } from './persona-identity.ts'
 import { redactSlackLogText } from './slack-log-redaction.ts'
 import { escapeSlackControlCharacters } from './slack-text-escape.ts'
+import { runOutsideAttempts } from './unavailable-retry.ts'
 
 // ---------------------------------------------------------------------------
 // Cases
@@ -613,9 +614,30 @@ export interface ConflictLatch {
 // Factory
 // ---------------------------------------------------------------------------
 
+/** Tokens belong to one persona lifecycle, including its first in-flight read. */
+interface LatchLifecycle { generation: number }
+const episodeLifecycles = new WeakMap<object, Map<string, LatchLifecycle>>()
+/** Registry cardinality for teardown regressions; exposes no persona data. */
+export function conflictLatchOwnerCount(latch: object): number { return episodeLifecycles.get(latch)?.size ?? 0 }
+/** Capture episode ownership without retaining a tombstone after forget/reuse. */
+export function captureConflictLatchOwnership(latch: object, key: string, initiallyLatched: boolean): (() => boolean) | undefined {
+  const lifecycles = episodeLifecycles.get(latch)
+  if (!lifecycles) return undefined
+  let lifecycle = lifecycles.get(key)
+  if (!lifecycle) { lifecycle = { generation: 0 }; lifecycles.set(key, lifecycle) }
+  const owned = lifecycle, generation = owned.generation
+  return () => lifecycles.get(key) === owned && owned.generation === generation + (initiallyLatched ? 0 : 1)
+}
+
 /** Build one server's latches. Nothing is read, posted or logged at creation. */
 export function createConflictLatch(deps: ConflictLatchDeps): ConflictLatch {
   const records = new Map<string, ConflictLatchRecord>()
+  const lifecycles = new Map<string, LatchLifecycle>()
+  const advance = (key: string): void => {
+    const lifecycle = lifecycles.get(key) ?? { generation: 0 }
+    lifecycle.generation++
+    lifecycles.set(key, lifecycle)
+  }
   const observers = new Set<ConflictLatchSetObserver>()
   const forgetObservers = new Set<(key: string) => void>()
 
@@ -639,6 +661,7 @@ export function createConflictLatch(deps: ConflictLatchDeps): ConflictLatch {
     }
     const record = buildRecord(key, input)
     records.set(key, record)
+    advance(key)
     if (previous === undefined) {
       safeLog(deps.log, conflictLatchSetLine(key, record))
       notify({ key, outcome: CONFLICT_LATCH_SET_LATCHED, record })
@@ -649,7 +672,7 @@ export function createConflictLatch(deps: ConflictLatchDeps): ConflictLatch {
     return CONFLICT_LATCH_SET_RELATCHED
   }
 
-  return {
+  const latch: ConflictLatch = {
     set,
 
     setFromConflict(key, value, fields) {
@@ -678,6 +701,7 @@ export function createConflictLatch(deps: ConflictLatchDeps): ConflictLatch {
     record: (key) => records.get(key),
 
     forget(key) {
+      lifecycles.delete(key)
       if (!records.delete(key)) return false
       for (const observer of [...forgetObservers]) {
         try {
@@ -710,6 +734,8 @@ export function createConflictLatch(deps: ConflictLatchDeps): ConflictLatch {
       }
     },
   }
+  episodeLifecycles.set(latch, lifecycles)
+  return latch
 }
 
 /**
@@ -1153,7 +1179,7 @@ export function unusableNameNoticeText(key: string, description: string | undefi
 
 /** The notice up to `<session>`. */
 export const LAUNCH_START_NOTICE_HEAD =
-  ":no_entry: *Held: launch start not recorded* — this persona's agent-director row reads pending but records no launch start, so it was written by an agent-director process older than the install, and agent-director will not act on its session "
+  ":no_entry: *Held: launch start not recorded* — CSCB could not confirm a launch start after agent-director's settle time for this persona's pending row; session "
 
 /** After `<session>`. */
 export const LAUNCH_START_NOTICE_SESSION_END = '.'
@@ -1164,7 +1190,7 @@ export const LAUNCH_START_NOTICE_POINTER =
 
 /** What CSCB does meanwhile. */
 export const LAUNCH_START_NOTICE_HOLD =
-  'CSCB takes no action for this persona until the row reads ended or missing, or is removed, and messages sent to it meanwhile are lost.'
+  'Automatic recovery and delivery are paused. The hold clears when the row reads waiting, working, ask_user, check_permission, ended or missing, or is gone. Messages stay queued and are delivered after the hold clears.'
 
 /** What separates the notice's sentences: it is one line. */
 export const LAUNCH_START_NOTICE_SEPARATOR = ' '
@@ -2242,7 +2268,7 @@ export function createLatchRecheckController(deps: LatchRecheckControllerDeps): 
 
   function schedule(key: string, entry: LatchRecheckEntry): void {
     try {
-      entry.handle = deps.clock.setTimeout(() => fire(key, entry), intervalMs)
+      entry.handle = runOutsideAttempts(() => deps.clock.setTimeout(() => fire(key, entry), intervalMs))
     } catch (thrown) {
       if (entries.get(key) === entry) entries.delete(key)
       safeLog(deps.log, `[slack] conflict-latch: persona=${key} re-check timer could not be set: ${describeThrownValue(thrown)} — not armed`)

@@ -8,6 +8,19 @@ export function watchDelayMs(index: number): number {
   if (!Number.isInteger(index) || index < 0 || index >= KILL_RESUME_ITERATIONS) throw new Error('invalid iteration')
   return Math.round(index * 500 / (KILL_RESUME_ITERATIONS - 1))
 }
+/** Validate journal evidence against the settings actually passed to this launch. */
+export function assertKillResumeWatchRoute(watch: { path: string; route: string }, argv: readonly string[]) {
+  const index = argv.indexOf('--settings')
+  if (index < 0 || !argv[index + 1]) throw new Error('launch has no settings')
+  const entries = JSON.parse(argv[index + 1]!).hooks?.FileChanged
+  if (!Array.isArray(entries) || !entries.some(e => Array.isArray(e.hooks) && e.hooks.length > 0)) throw new Error('launch has no FileChanged command')
+  const matchers = entries.filter(e => Array.isArray(e.hooks) && e.hooks.length === 0 && typeof e.matcher === 'string' && e.matcher.startsWith('/'))
+  const expected = matchers.length === 0 ? 'session-start' : 'settings-matcher'
+  if ((expected === 'settings-matcher' && !matchers.some(e => e.matcher === watch.path)) || watch.route !== expected) {
+    throw new Error('watch route does not match launch settings')
+  }
+  return expected
+}
 export interface StubSubmission { command: string; event: string; pid: number; session_id: string }
 export function isConsumedKillResumeTake(takes: readonly StubSubmission[], launch: { pid: number; session: string } | undefined): boolean {
   const take = takes[0]

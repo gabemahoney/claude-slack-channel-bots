@@ -144,7 +144,7 @@ describe('delivery text refusal diagnostics retain work (b.2hb)', () => {
       },
       onSubmissionUnconfirmed: (...args) => { custody.push(args) },
     })
-    report = await makeDeliveryNoticeHarness({ queue: e.queue })
+    report = await makeDeliveryNoticeHarness({ queue: e.queue, clock: e.clock })
     const r = report
     return { e, r, recovery, recheck, custody, beforeKeyError,
       lines: () => r.logs.filter(line => line.startsWith('[slack] delivery:')),
@@ -473,13 +473,16 @@ describe('b.6cg abandonment reporting', () => {
     expect(r.rig.episodes.isOpen(r.alpha, 'delivery-stuck')).toBe(false)
     expect(r.rig.episodes.isOpen(r.alpha, 'messages-waiting')).toBe(false)
     r.waiting(b, 'backoff', { retypeCount: 1 })
+    await r.h.clock.advance(DELIVERY_STUCK_AFTER_MS - 1)
+    expect(r.logs.filter(l => l.startsWith('[slack] delivery-stuck:'))).toHaveLength(1)
+    await r.h.clock.advance(1); await r.flush()
     expect(r.logs.filter(l => l.startsWith('[slack] delivery-stuck:')).map(l => l.match(/ts="([^"]+)"/)?.[1])).toEqual([a.accepted.ts, b.accepted.ts])
   })
 
   test('live interject shape: receipted part 1, permanently unmatchable fixed part 2/3, then abandonment by logged ts unblocks B', async () => {
     let r: DeliveryNoticeHarness | undefined
     const e = await makeEngineHarness({ onEvent: event => r?.reporting.engineEvent(event) })
-    r = await run({ queue: e.queue })
+    r = await run({ queue: e.queue, clock: e.clock })
     try {
       const receivedAt = 1795214457546
       await e.clock.advanceTo(receivedAt)
@@ -511,7 +514,8 @@ describe('b.6cg abandonment reporting', () => {
       const receipts = e.queue.item(r.alpha, a.accepted.seq)!.records.filter(x => x.kind === 'delivered')
       expect(receipts.map(x => x.part)).toEqual([1])
       expect(e.textCalls().some(c => c.params.text === parts[2] || c.params.text === 'later queued item')).toBe(false)
-      for (const kind of ['message-not-taken-in', 'message-retyped', 'delivery-stuck']) {
+      expect(r.logs.filter(l => l.startsWith('[slack] delivery-stuck:'))).toEqual([])
+      for (const kind of ['message-not-taken-in', 'message-retyped']) {
         const lines = r.logs.filter(l => l.startsWith(`[slack] ${kind}:`))
         expect(lines.length).toBeGreaterThan(0)
         expect(lines.every(l => l.includes(`ts="${a.accepted.ts}"`))).toBe(true)
@@ -574,10 +578,11 @@ async function noticeHold(r: DeliveryNoticeHarness, ts: string = THREAD_ROOTS.se
   const input = heldSlackInput(field(r.h.clock.now()), { ts, key: { chat_id: 'C0TEST001', ts }, text: 'private held reply' })
   const result = await r.queue.acceptDecided(r.alpha, input.key, () => ({ store: input }), { channel: input.channel!, root: input.hold!.thread_ts })
   if (result.status !== 'accepted') throw new Error('hold fixture acceptance failed')
+  r.reporting.holdStored(r.alpha)
   return result.item!
 }
 
-test.each(['memory', 'post'] as const)('%s holds and withdrawals stay quiet through queued reconciliation and late waiting events', async kind => {
+test.each(['memory', 'post'] as const)('%s holds keep reaction suppression; only Post Holds can form an SR-16 Head', async kind => {
   const field = HOLD_FIELDS[kind]
   const r = await run({ holds: true }), held = await noticeHold(r, THREAD_ROOTS.secondary, field), withdrawn = await noticeHold(r, THREAD_ROOTS.third, field)
   await r.queue.resolveHolds(r.alpha, [{ seq: withdrawn.accepted.seq, outcome: 'withdrawn', at: r.h.clock.now() }])
@@ -590,8 +595,10 @@ test.each(['memory', 'post'] as const)('%s holds and withdrawals stay quiet thro
   r.reporting.reconcileQueued(r.alpha)
   await r.flush()
   expect(r.queued).toEqual([])
-  expect(r.logs).toEqual([])
-  expect(r.h.totalPosts()).toBe(0)
+  const beforeRelease = r.h.posts(r.alpha).length
+  expect(beforeRelease).toBe(kind === 'post' ? 1 : 0)
+  if (kind === 'post') expect(r.h.posts(r.alpha)[0]!.text).toContain(held.accepted.ts)
+  else expect(r.logs).toEqual([])
   expect(r.delivered).toEqual([])
 
   await r.queue.resolveHolds(r.alpha, [{ seq: held.accepted.seq, outcome: 'released', at: r.h.clock.now() }])
@@ -600,33 +607,34 @@ test.each(['memory', 'post'] as const)('%s holds and withdrawals stay quiet thro
   r.reporting.reconcileQueued(r.alpha)
   expect(r.queued.map(q => [q.key, q.item.accepted.seq])).toEqual([[r.alpha, held.accepted.seq], [r.alpha, held.accepted.seq]])
   r.waiting(released, 'state', { row: 'ended' }); await r.flush()
-  expect(r.h.posts(r.alpha).map(p => p.text)).toEqual([formatPersonaNotice(r.config.personas[0]!, buildMessagesWaitingNotice(r.ref(), 1, 0, 'down'))])
+  expect(r.h.posts(r.alpha).slice(beforeRelease).map(p => p.text)).toEqual([formatPersonaNotice(r.config.personas[0]!, buildMessagesWaitingNotice(r.ref(), 1, 0, 'down'))])
   expect(r.h.posts(r.beta)).toEqual([])
   expect(JSON.stringify({ logs: r.logs, posts: r.h.allPosts() })).not.toContain('private held reply')
   assertNoLeak(r.queued)
 })
 
-test.each(['memory', 'post'] as const)('%s hold release starts the real engine stuck clock at release', async kind => {
+test.each(['memory', 'post'] as const)('%s hold release preserves custody and uses the SR-16 Head Stall clock', async kind => {
   let r: DeliveryNoticeHarness | undefined
   const e = await makeEngineHarness({ onEvent: event => r?.reporting.engineEvent(event) })
-  r = await run({ queue: e.queue, holds: true })
+  r = await run({ queue: e.queue, clock: e.clock, holds: true })
   try {
     const held = await noticeHold(r, THREAD_ROOTS.secondary, HOLD_FIELDS[kind]), withdrawn = await noticeHold(r, THREAD_ROOTS.third, HOLD_FIELDS[kind])
     await e.queue.resolveHolds(r.alpha, [{ seq: withdrawn.accepted.seq, outcome: 'withdrawn', at: e.clock.now() }])
     e.p().row.relay_mode = 'off'
     await e.tick()
-    await e.advance(DELIVERY_STUCK_AFTER_MS * 2)
-    expect(r.h.totalPosts()).toBe(0)
+    await e.advance(DELIVERY_STUCK_AFTER_MS * 2); await r.flush()
+    expect(r.h.totalPosts()).toBe(kind === 'post' ? 1 : 0)
     const releasedAt = e.clock.now()
     await e.queue.resolveHolds(r.alpha, [{ seq: held.accepted.seq, outcome: 'released', at: releasedAt }])
     await e.preparation.recover()
     await e.tick()
-    await e.advance(DELIVERY_STUCK_AFTER_MS)
-    expect(e.engine.status(r.alpha)).toMatchObject({ count: 1, ageMs: DELIVERY_STUCK_AFTER_MS })
-    await r.flush()
-    expect(r.h.totalPosts()).toBe(0)
+    await e.advance(DELIVERY_STUCK_AFTER_MS - 1); await r.flush()
+    expect(r.h.totalPosts()).toBe(kind === 'post' ? 1 : 0)
     await e.advance(1); await e.tick(); await r.flush()
-    expect(r.h.posts(r.alpha).map(p => p.text)).toEqual([formatPersonaNotice(r.config.personas[0]!, buildDeliveryStuckNotice(r.ref(), r.alpha, 1, DELIVERY_STUCK_AFTER_MS + 1, 'relay-off', 1))])
+    expect(e.engine.status(r.alpha)).toMatchObject({ count: 1, ageMs: DELIVERY_STUCK_AFTER_MS })
+    expect(r.h.posts(r.alpha)).toHaveLength(1)
+    expect(r.h.posts(r.alpha)[0]!.text).toContain(held.accepted.ts)
+    if (kind === 'memory') expect(r.h.posts(r.alpha)[0]!.text).toBe(expectedStuck(r, held, 'relay-off', 'relay-off'))
     expect(e.keyCalls()).toEqual([])
     expect(e.errors).toEqual([])
     expect(r.h.posts(r.beta)).toEqual([])
@@ -635,20 +643,22 @@ test.each(['memory', 'post'] as const)('%s hold release starts the real engine s
   } finally { await e.cleanup() }
 })
 
-test('items behind an unresolved Post Hold keep their queued reactions and stuck notice, counted and timed without it', async () => {
+test('an unresolved Post Hold is the stalled Head while later items keep their queued reactions', async () => {
   const r = await run({ holds: true }), held = await noticeHold(r, THREAD_ROOTS.secondary, postHold)
   const behind = [await r.accept({ key: { chat_id: 'C0TEST001', ts: 'behind-one' } }), await r.accept({ key: { chat_id: 'C0TEST001', ts: 'behind-two' } })]
   const seqs = behind.map(i => i.accepted.seq)
   for (const item of [held, ...behind]) r.reporting.received(r.alpha, item)
   r.reporting.reconcileQueued(r.alpha)
   expect(r.queued.map(q => q.item.accepted.seq)).toEqual([...seqs, ...seqs])
-  await r.h.clock.advance(DELIVERY_STUCK_AFTER_MS + 1)
-  r.waiting(held, 'not-now'); r.waiting(held, 'state', { row: 'ended' }); await r.flush()
+  r.waiting(held, 'not-now')
+  await r.h.clock.advance(DELIVERY_STUCK_AFTER_MS - 1); await r.flush()
   expect(r.h.totalPosts()).toBe(0)
-  r.waiting(behind[0]!, 'not-now', { ageMs: DELIVERY_STUCK_AFTER_MS }); await r.flush()
-  expect(r.h.totalPosts()).toBe(0)
-  r.waiting(behind[0]!, 'not-now'); await r.flush()
-  expect(r.h.posts(r.alpha).map(p => p.text)).toEqual([formatPersonaNotice(r.config.personas[0]!, buildDeliveryStuckNotice(r.ref(), r.alpha, behind.length, DELIVERY_STUCK_AFTER_MS + 1, 'refused', 1))])
+  await r.h.clock.advance(1 + DELIVERY_ROW_POLL_MS); await r.flush()
+  expect(r.h.posts(r.alpha)).toHaveLength(1)
+  expect(r.h.posts(r.alpha)[0]!.text).toContain(held.accepted.ts)
+  r.waiting(behind[0]!, 'not-now')
+  await r.h.clock.advance(DELIVERY_STUCK_AFTER_MS); await r.flush()
+  expect(r.h.posts(r.alpha)).toHaveLength(1)
   expect(r.h.posts(r.beta)).toEqual([])
   expect(JSON.stringify({ logs: r.logs, posts: r.h.allPosts() })).not.toContain('private held reply')
 })
@@ -682,15 +692,15 @@ test.each((['memory', 'post'] as const).flatMap(kind => (['released head', 'late
   expect(r.queued).toEqual([])
 })
 
-// F9: status, waiting facts and stuck reporting name the engine's in-flight item, not the first open one.
-test('an earlier Memory Hold released mid-attempt leaves status, waiting and stuck reporting on the in-flight item until its durable completion, then on the released item aged from release', async () => {
+// SR-16 tracks the queue Head separately from the engine's in-flight receipt target.
+test('a released earlier Memory Hold becomes the notice Head while status and receipts stay on the in-flight item', async () => {
   let r: DeliveryNoticeHarness | undefined, laterSeq = 0
   const e = await makeEngineHarness({ onEvent: event => {
     r?.reporting.engineEvent(event)
     // The released item then waits, relay off, so its own facts can be read.
     if (event.type === 'item-delivered' && event.seq === laterSeq) e.p().row.relay_mode = 'off'
   } })
-  r = await run({ queue: e.queue, holds: true })
+  r = await run({ queue: e.queue, clock: e.clock, holds: true })
   try {
     const p = e.p(), text = partialReceiptText, second = 'the in-flight item\'s second part'
     const held = await noticeHold(r)
@@ -716,15 +726,21 @@ test('an earlier Memory Hold released mid-attempt leaves status, waiting and stu
     await e.advance(60_000 + DELIVERY_ROW_POLL_MS); await r.flush()
     const waits = e.events.slice(released).filter(event => event.type === 'waiting')
     expect(waits.length).toBeGreaterThan(0)
-    expect(waits.map(event => [event.seq, event.status?.seq, event.status?.count, event.status?.partialReceipt?.part])).toEqual(waits.map(() => [laterSeq, laterSeq, 2, 1]))
-    const trigger = waits.find(event => event.ageMs > DELIVERY_STUCK_AFTER_MS)
-    if (trigger?.type !== 'waiting' || !trigger.status) throw new Error('no waiting fact passed the stuck threshold')
-    const stuckForLater = formatPersonaNotice(r.config.personas[0]!, buildDeliveryStuckNotice(r.ref(), r.alpha, 2, trigger.ageMs, 'not-taken-in', trigger.status.retypeCount + 1, true))
+    // Reporting follows the queue Head; the public dispatch status above
+    // retains the in-flight target and its partial receipt independently.
+    expect(waits.map(event => [event.seq, event.status?.seq, event.status?.count, event.status?.partialReceipt?.part])).toEqual(waits.map(() => [held.accepted.seq, held.accepted.seq, 2, undefined]))
     expect(r.h.posts(r.alpha).map(post => post.text)).toEqual([
-      formatPersonaNotice(r.config.personas[0]!, buildMessageNotTakenInNotice(r.ref(), 'interject', true)), stuckForLater])
+      formatPersonaNotice(r.config.personas[0]!, buildMessageNotTakenInNotice(r.ref(), 'interject', true))])
+    // A notice about the later in-flight target cannot hide this new Head.
+    await e.advance(releasedAt + DELIVERY_STUCK_AFTER_MS - 1 - e.clock.now()); await r.flush()
+    expect(r.h.posts(r.alpha)).toHaveLength(1)
+    await e.advance(1 + DELIVERY_ROW_POLL_MS); await r.flush()
+    expect(r.h.posts(r.alpha)).toHaveLength(2)
+    expect(r.h.posts(r.alpha)[1]!.text).toContain(held.accepted.ts)
+    expect(r.h.posts(r.alpha)[1]!.text).not.toContain('cut off')
     const stuckLines = () => r!.logs.filter(line => line.includes('delivery-stuck'))
     expect(stuckLines()).toHaveLength(1)
-    expect(stuckLines()[0]).toContain(deliveryIdentity(inFlight.accepted))
+    expect(stuckLines()[0]).toContain(deliveryIdentity(held.accepted))
     expect(r.rig.episodes.isOpen(r.alpha, 'delivery-stuck')).toBe(true)
 
     // A full receipt completes part 1; part 2 keeps the same item reported until its own receipt.
@@ -747,15 +763,15 @@ test('an earlier Memory Hold released mid-attempt leaves status, waiting and stu
     expect(after.length).toBeGreaterThan(0)
     expect(after.map(event => [event.seq, event.reason, event.status?.seq, event.status?.count, event.status?.partialReceipt, event.ageMs === event.status?.ageMs]))
       .toEqual(after.map(() => [held.accepted.seq, 'relay-off', held.accepted.seq, 1, undefined, true]))
-    expect(after.every(event => event.ageMs < DELIVERY_STUCK_AFTER_MS)).toBe(true)
-    // Its own episode begins only once its release age passes the threshold.
-    await e.advance(releasedAt + DELIVERY_STUCK_AFTER_MS - e.clock.now()); await r.flush()
+    expect(after.every(event => event.ageMs >= DELIVERY_STUCK_AFTER_MS)).toBe(true)
+    // Durable receipt Progress anywhere restarts this still-open Head's Stall.
+    const progressAt = Math.max(...e.queue.item(r.alpha, laterSeq)!.records.flatMap(record => record.kind === 'delivered' ? [record.at] : []))
+    await e.advance(progressAt + DELIVERY_STUCK_AFTER_MS - 1 - e.clock.now()); await r.flush()
     expect(r.h.posts(r.alpha)).toHaveLength(2)
-    await e.advance(DELIVERY_ROW_POLL_MS); await r.flush()
-    const releasedStuck = e.events.find(event => event.type === 'waiting' && event.seq === held.accepted.seq && event.ageMs > DELIVERY_STUCK_AFTER_MS)
-    if (releasedStuck?.type !== 'waiting') throw new Error('the released item never passed the stuck threshold')
-    expect(r.h.posts(r.alpha).map(post => post.text).slice(2)).toEqual([
-      formatPersonaNotice(r.config.personas[0]!, buildDeliveryStuckNotice(r.ref(), r.alpha, 1, releasedStuck.ageMs, 'relay-off', 1))])
+    await e.advance(1 + DELIVERY_ROW_POLL_MS); await r.flush()
+    expect(r.h.posts(r.alpha)).toHaveLength(3)
+    expect(r.h.posts(r.alpha)[2]!.text).toContain(held.accepted.ts)
+    expect(r.h.posts(r.alpha)[2]!.text).toContain(deliveryStuckRemedy('relay-off', r.alpha, 1))
     expect(stuckLines()).toHaveLength(2)
     expect(stuckLines()[1]).toContain(deliveryIdentity(e.queue.item(r.alpha, held.accepted.seq)!.accepted))
     expect(r.h.posts(r.beta)).toEqual([])
@@ -802,7 +818,7 @@ test('late AD transcript references retain their identity in redacted diagnostic
 })
 
 // The sole literal wording pin for this notice module; behavior uses its builders.
-test('delivery notices and all nine fixed remedies keep their required wording', () => {
+test('delivery notices and all ten fixed remedies keep their required wording', () => {
   expect(reasons.map(([reason]) => deliveryStuckRemedy(reason, 'alpha', 3))).toEqual([
     "Its permission relay is off. Restart the persona's bot.",
     "It is not connected to this server over MCP. Type `/mcp reconnect slack-channel-router` in its terminal, or restart the persona's bot.",
@@ -812,6 +828,10 @@ test('delivery notices and all nine fixed remedies keep their required wording',
     "It doesn't take the message in: CSCB has typed it 3 times and keeps offering it. Attach with `tmux attach -t =slack_bot_alpha` to see why, or restart the persona's bot.",
     "agent-director won't type into it until it can prove an answered permission prompt is gone. A Codex subagent's denied prompt stays held until the bot ends; from agent-director 0.18 a Claude subagent's clears when that subagent stops. Restart the persona's bot.",
   ])
+  // Runtime invocation keeps this a behavioral red until the public reason and
+  // optional fourth AD-wait argument are added, without weakening existing pins.
+  expect(Reflect.apply(deliveryStuckRemedy, undefined, ['covered-held', 'alpha', 3, 'readiness_unknown'])).toBe(
+    "agent-director holds the message (wait=readiness_unknown) and the agent is idle; check `agent-director get --instance-id cscb_alpha` and agent-director's errors.log; restarting the persona's bot re-arms its wake.")
   expect(buildDeliveryStuckNotice('Alpha', 'alpha', 2, DELIVERY_STUCK_AFTER_MS, 'refused', 3)).toBe(
     ':warning: *Delivery stuck* — 2 message(s) for Alpha are waiting; the oldest has waited 5m. ' + deliveryStuckRemedy('refused', 'alpha', 3) + ' ' + CONFLICT_NOTICE_HUMAN_ONLY_LINE)
   expect(buildDeliveryStuckNotice('Alpha', 'alpha', 2, DELIVERY_STUCK_AFTER_MS, 'refused', 3, true)).toBe(
@@ -824,6 +844,142 @@ test('delivery notices and all nine fixed remedies keep their required wording',
   expect(buildQueueRecordUnreadableNotice('Alpha', 2, '/scratch/quarantine')).toBe(':warning: *Queue record unreadable* — 2 queued message(s) for Alpha could not be read at start and will not be delivered. Their bytes are kept in `/scratch/quarantine`. Ask the senders to send them again.')
 })
 
+function expectedStuck(r: DeliveryNoticeHarness, item: QueueItem, reason: DeliveryStuckReason, engine: DeliveryReason,
+  options: { count?: number; typed?: number; partial?: boolean; stallMs?: number; ageMs?: number; adWait?: string; key?: string } = {}) {
+  const age = options.stallMs ?? DELIVERY_STUCK_AFTER_MS, key = options.key ?? r.alpha
+  return formatPersonaNotice(r.config.personas.find(persona => persona.key === key)!, Reflect.apply(buildDeliveryStuckNotice, undefined,
+    [r.ref(key), key, options.count ?? 1, options.ageMs ?? age, reason, options.typed ?? 1, options.partial ?? false, options.adWait,
+      { ts: item.accepted.ts, stallMs: age, reason: { kind: 'wait', engine, ...(options.adWait ? { adWait: options.adWait } : {}) } }]))
+}
+
+describe('round 3 reporting Stall lifetimes', () => {
+  async function stalledPersonas() {
+    const clock = createFakeClock()
+    const r = await run({ clock, personas: [
+      { name: 'alpha', channels: [{ id: 'C0ALPHA01', delivery: 'all' }], dm: { enabled: true, contact: 'U0ALPHA01' }, permission_prompts: 'dm' },
+      { name: 'beta', channels: [{ id: 'C0BETA001', delivery: 'all' }], permission_prompts: 'C0BETA001' },
+    ] })
+    const alpha = await r.accept({ text: 'private alpha Stall lifetime body' }, r.alpha)
+    const beta = await r.accept({ text: 'private beta Stall lifetime body' }, r.beta)
+    for (const [key, item] of [[r.alpha, alpha], [r.beta, beta]] as const) r.waiting(item, 'marker', {}, key)
+    await r.flush()
+    const assertPrivate = () => {
+      const captured = { posts: r.h.allPosts(), logs: [...r.logs, ...r.h.logs, ...r.rig.lines] }
+      assertNoLeak(captured)
+      expect(JSON.stringify(captured)).not.toContain(alpha.accepted.text)
+      expect(JSON.stringify(captured)).not.toContain(beta.accepted.text)
+      expect(Object.values(r.h.allPosts()).flat().filter(post => post.channel === 'C0TEST001')).toEqual([])
+    }
+    const expected = (key: string, item: QueueItem, ageMs = DELIVERY_STUCK_AFTER_MS) =>
+      noticePost(key === r.alpha ? 'D0ALPHA01' : 'C0BETA001', expectedStuck(r, item, 'stalled', 'marker', { key, ageMs }))
+    return { r, clock, alpha, beta, expected, assertPrivate }
+  }
+
+  test('forget before the deadline cancels alpha alone; recovered intake starts its fresh full Stall', async () => {
+    const { r, clock, alpha, beta, expected, assertPrivate } = await stalledPersonas()
+    await clock.advance(DELIVERY_STUCK_AFTER_MS - 1)
+    expect(r.h.allPosts()).toEqual({ alpha: [], beta: [] })
+    expect(clock.pendingCount()).toBe(2)
+    r.reporting.forget(r.alpha)
+    expect(clock.pendingCount()).toBe(1)
+    // Late engine and committed queue observations must not resurrect the forgotten key.
+    r.waiting(alpha, 'mcp')
+    await r.queue.append(r.alpha, { v: 1, kind: 'fixed', seq: alpha.accepted.seq, parts: ['fixed'] })
+    await clock.advance(1); await r.flush()
+    expect(r.h.posts(r.alpha)).toEqual([])
+    expect(r.h.posts(r.beta)).toEqual([expected(r.beta, beta)])
+    await clock.advance(DELIVERY_STUCK_AFTER_MS * 2)
+    expect(r.h.posts(r.alpha)).toEqual([])
+    expect(r.h.posts(r.beta)).toHaveLength(1)
+    expect(clock.pendingCount()).toBe(0)
+
+    const reenrolledAt = clock.now()
+    r.h.stub(r.alpha).script.open.push(openedDm('D0ALPHA01'))
+    r.reporting.received(r.alpha, r.queue.item(r.alpha, alpha.accepted.seq)!, 'recovered')
+    r.reporting.reconcileQueued(r.alpha)
+    r.waiting(alpha, 'marker')
+    expect(clock.pendingCount()).toBe(1)
+    await clock.advance(DELIVERY_STUCK_AFTER_MS - 1); await r.flush()
+    expect(r.h.posts(r.alpha)).toEqual([])
+    expect(r.h.posts(r.beta)).toHaveLength(1)
+    await clock.advance(1); await r.flush()
+    expect(r.h.posts(r.alpha)).toEqual([expected(r.alpha, alpha, reenrolledAt + DELIVERY_STUCK_AFTER_MS)])
+    await clock.advance(DELIVERY_STUCK_AFTER_MS * 2)
+    expect(r.h.posts(r.alpha)).toHaveLength(1)
+    expect(r.h.posts(r.beta)).toHaveLength(1)
+    expect(clock.pendingCount()).toBe(0)
+    expect(r.queue.openCount(r.alpha)).toBe(1); expect(r.queue.openCount(r.beta)).toBe(1)
+    assertPrivate()
+  })
+
+  test.each(['success', 'failure'] as const)('forget cancels a destination-held generic; late old open %s cannot affect the replacement', async late => {
+    const { r, clock, alpha, beta, expected, assertPrivate } = await stalledPersonas()
+    r.h.stub(r.alpha).script.open.push({ kind: 'platform', error: 'missing_scope' })
+    await clock.advance(DELIVERY_STUCK_AFTER_MS - 1)
+    expect(r.h.allPosts()).toEqual({ alpha: [], beta: [] })
+    await clock.advance(1); await r.flush()
+    expect(r.h.posts(r.beta)).toEqual([expected(r.beta, beta)])
+    expect(r.h.posts(r.alpha)).toEqual([])
+    expect(r.h.hold.view(r.alpha).heldNotices).toBe(1)
+    const oldOpen = makeDeferredWebApiCall()
+    r.h.stub(r.alpha).script.open.push(oldOpen.outcome)
+    await clock.runNext(); await r.flush()
+    expect(r.h.stub(r.alpha).calls.conversationsOpen).toHaveLength(2)
+    expect(oldOpen.settled).toBe(false)
+    r.reporting.forget(r.alpha)
+    await r.flush()
+    expect(r.h.hold.view(r.alpha).heldNotices).toBe(0)
+    expect(r.h.posts(r.alpha)).toEqual([])
+
+    const reenrolledAt = clock.now()
+    r.h.stub(r.alpha).script.open.push(openedDm('D0ALPHA01'))
+    r.reporting.received(r.alpha, alpha, 'recovered')
+    r.reporting.reconcileQueued(r.alpha)
+    r.waiting(alpha, 'marker')
+    await clock.advance(DELIVERY_STUCK_AFTER_MS - 1); await r.flush()
+    expect(r.h.posts(r.alpha)).toEqual([])
+    expect(r.h.posts(r.beta)).toHaveLength(1)
+    expect(r.h.stub(r.alpha).calls.conversationsOpen).toHaveLength(2)
+    // The already-due destination drain runs on its next fake-clock turn.
+    await clock.advance(1 + DELIVERY_ROW_POLL_MS); await r.flush()
+    const replacement = expected(r.alpha, alpha, reenrolledAt + DELIVERY_STUCK_AFTER_MS)
+    expect(r.h.posts(r.alpha)).toEqual([replacement])
+    expect(oldOpen.settled).toBe(false)
+    oldOpen.settle(late === 'success' ? openedDm('D0OLD0001') : { kind: 'platform', error: 'missing_scope' })
+    await r.flush(); await clock.advance(DELIVERY_STUCK_AFTER_MS * 2)
+    expect(r.h.posts(r.alpha)).toEqual([replacement])
+    expect(r.h.posts(r.beta)).toEqual([expected(r.beta, beta)])
+    expect(r.h.stub(r.alpha).calls.conversationsOpen).toHaveLength(3)
+    expect(r.h.hold.view(r.alpha).heldNotices).toBe(0)
+    expect(clock.pendingCount()).toBe(0)
+    assertPrivate()
+  })
+
+  test('stop independently cancels both deadlines and refuses late queue/intake/engine enrollment', async () => {
+    const { r, clock, alpha, beta, assertPrivate } = await stalledPersonas()
+    await clock.advance(DELIVERY_STUCK_AFTER_MS - 1)
+    expect(clock.pendingCount()).toBe(2)
+    r.reporting.stop()
+    expect(r.rig.episodes.isClosed()).toBe(false)
+    expect(clock.pendingCount()).toBe(0)
+    await clock.advance(DELIVERY_STUCK_AFTER_MS * 2)
+    for (const [key, item] of [[r.alpha, alpha], [r.beta, beta]] as const) {
+      const later = await r.accept({ ts: '1797000043.000002', key: { chat_id: 'C0TEST001', ts: '1797000043.000002' } }, key)
+      r.reporting.received(key, later)
+      r.reporting.reconcileQueued(key); r.reporting.holdStored(key); r.reporting.check(key)
+      r.waiting(later, 'mcp', {}, key)
+      r.reporting.engineEvent({ type: 'poll', key, seq: later.accepted.seq, reason: 'state', detail: 'prepare' })
+      r.reporting.engineEvent({ type: 'error', key, seq: later.accepted.seq, errorClass: 'Error' })
+      await r.complete(item, key)
+    }
+    await r.flush(); await clock.advance(DELIVERY_STUCK_AFTER_MS * 2)
+    expect(r.h.allPosts()).toEqual({ alpha: [], beta: [] })
+    expect(clock.pendingCount()).toBe(0)
+    expect(r.rig.episodes.isClosed()).toBe(false)
+    assertPrivate()
+  })
+})
+
 const reasons: [DeliveryStuckReason, DeliveryReason, Partial<DeliveryStatus>][] = [
   ['relay-off', 'relay-off', {}], ['mcp', 'mcp', {}],
   ['refused', 'not-now', {}], ['transcript', 'transcript-unreadable', {}], ['queue-unwritable', 'queue-unwritable', {}],
@@ -831,32 +987,39 @@ const reasons: [DeliveryStuckReason, DeliveryReason, Partial<DeliveryStatus>][] 
 ]
 test.each(reasons)('%s: over five minutes, once until queue progress; only the owning destination sees it', async (reason, engineReason, patch) => {
   const r = await run(), body = 'ordinary body must stay private', item = await r.accept({ text: body, channel: 'C0SOURCE1' })
-  r.waiting(item, engineReason, { ageMs: DELIVERY_STUCK_AFTER_MS, ...patch }); await r.flush()
+  r.waiting(item, engineReason, patch)
+  await r.h.clock.advance(DELIVERY_STUCK_AFTER_MS - 1); await r.flush()
   expect(r.h.totalPosts()).toBe(0)
-  r.waiting(item, engineReason, { ageMs: DELIVERY_STUCK_AFTER_MS + 1, ...patch }); await r.flush()
+  await r.h.clock.advance(1); await r.flush()
   const posts = r.h.posts(r.alpha)
   expect(posts).toHaveLength(1)
-  expect(posts[0]).toMatchObject({ channel: 'C0ALPHA01', text: formatPersonaNotice(r.config.personas[0]!, buildDeliveryStuckNotice(r.ref(), r.alpha, 1, DELIVERY_STUCK_AFTER_MS + 1, reason, (patch.retypeCount ?? 0) + 1)) })
+  expect(posts[0]).toMatchObject({ channel: 'C0ALPHA01', text: expectedStuck(r, item, reason, engineReason, { typed: (patch.retypeCount ?? 0) + 1 }) })
   expect(posts[0]!.text.endsWith(CONFLICT_NOTICE_HUMAN_ONLY_LINE)).toBe(true)
   expect(JSON.stringify({ logs: r.logs, posts })).not.toContain(body)
   await r.accept({ key: { chat_id: 'C0SOURCE1', ts: 'later' } })
-  r.waiting(item, 'not-now', { ageMs: DELIVERY_STUCK_AFTER_MS + 100 }); await r.flush()
+  r.waiting(item, 'not-now'); await r.h.clock.advance(DELIVERY_STUCK_AFTER_MS); await r.flush()
   expect(posts).toHaveLength(1)
   expect(r.h.posts(r.beta)).toEqual([])
   expect(posts.filter(p => p.channel === 'C0SOURCE1')).toEqual([])
   const next = r.queue.items(r.alpha)[1]!
   await r.complete(item)
-  r.waiting(next, engineReason, { ageMs: DELIVERY_STUCK_AFTER_MS + 1, ...patch }); await r.flush()
+  r.waiting(next, engineReason, patch)
+  await r.h.clock.advance(DELIVERY_STUCK_AFTER_MS - 1); await r.flush()
+  expect(posts).toHaveLength(1)
+  await r.h.clock.advance(1); await r.flush()
   expect(posts).toHaveLength(2)
 })
 
 test.each(reasons)('b.x4j partial evidence retains the %s remedy and episode deduplication', async (reason, engineReason, patch) => {
-  const r = await run(), item = await r.accept(), ageMs = DELIVERY_STUCK_AFTER_MS + 1
-  const status = { ageMs, ...patch, partialReceipt: { part: 1, expectedBytes: Buffer.byteLength(partialReceiptText), receivedBytes: Buffer.byteLength(partialReceiptSuffix) } }
-  r.waiting(item, engineReason, status); await r.flush()
-  r.waiting(item, engineReason, status); await r.flush()
+  const r = await run(), item = await r.accept()
+  const status = { ...patch, partialReceipt: { part: 1, expectedBytes: Buffer.byteLength(partialReceiptText), receivedBytes: Buffer.byteLength(partialReceiptSuffix) } }
+  r.waiting(item, engineReason, status)
+  await r.h.clock.advance(DELIVERY_STUCK_AFTER_MS - 1); await r.flush()
+  expect(r.h.posts(r.alpha)).toEqual([])
+  await r.h.clock.advance(1); await r.flush()
+  r.waiting(item, engineReason, status); await r.h.clock.advance(DELIVERY_STUCK_AFTER_MS); await r.flush()
   expect(r.h.posts(r.alpha).map(post => post.text)).toEqual([
-    formatPersonaNotice(r.config.personas[0]!, buildDeliveryStuckNotice(r.ref(), r.alpha, 1, ageMs, reason, (patch.retypeCount ?? 0) + 1, true)),
+    expectedStuck(r, item, reason, engineReason, { typed: (patch.retypeCount ?? 0) + 1, partial: true }),
   ])
   expect(r.h.posts(r.beta)).toEqual([])
 })
@@ -874,7 +1037,7 @@ test.each(waiting)('%s: waiting immediately, extra work/state alone does not sta
   expect(r.h.posts(r.alpha)).toMatchObject([{ channel: 'C0ALPHA01', text: formatPersonaNotice(r.config.personas[0]!, buildMessagesWaitingNotice(r.ref(), 1, 0, state as Parameters<typeof buildMessagesWaitingNotice>[3])) }])
   await r.accept({ key: { chat_id: 'C0SOURCE1', ts: 'later' } })
   Object.assign(r.states.get(r.alpha)!, { latched: true })
-  r.waiting(item, 'held', { row: 'missing', ageMs: DELIVERY_STUCK_AFTER_MS + 1 }); await r.flush()
+  r.waiting(item, 'held', { row: 'missing' }); await r.h.clock.advance(DELIVERY_STUCK_AFTER_MS * 2); await r.flush()
   expect(r.h.posts(r.alpha)).toHaveLength(1)
   expect(r.h.posts(r.beta)).toEqual([])
 })
@@ -888,17 +1051,28 @@ const suppressions: [string, Partial<DeliveryReportState>, Partial<DeliveryStatu
   ['working receipt wait', {}, { row: 'working' }, 'receipt'],
   ['waiting takes precedence', { latched: true }, {}, 'not-now'],
 ]
-test.each(suppressions)('%s suppresses delivery stuck', async (_label, state, status, reason) => {
+test.each(suppressions)('%s: lifecycle state cannot hide a Head Stall; a live Head notice wins arbitration', async (label, state, status, reason) => {
   const r = await run(), item = await r.accept()
   Object.assign(r.states.get(r.alpha)!, state)
-  r.waiting(item, reason, { ageMs: DELIVERY_STUCK_AFTER_MS + 1, ...status }); await r.flush()
-  expect(r.h.posts(r.alpha).filter(p => p.text.includes('*Delivery stuck*'))).toEqual([])
+  r.waiting(item, reason, status); await r.flush()
+  const stuck = () => r.h.posts(r.alpha).filter(p => p.text.includes('*Delivery stuck*'))
+  await r.h.clock.advance(DELIVERY_STUCK_AFTER_MS - 1); await r.flush()
+  expect(stuck()).toEqual([])
+  await r.h.clock.advance(1 + DELIVERY_ROW_POLL_MS); await r.flush()
+  expect(stuck()).toHaveLength(label === 'waiting takes precedence' ? 0 : 1)
+  if (stuck()[0]) expect(stuck()[0]!.text).toContain(item.accepted.ts)
+  await r.h.clock.advance(DELIVERY_STUCK_AFTER_MS * 2); await r.flush()
+  expect(stuck()).toHaveLength(label === 'waiting takes precedence' ? 0 : 1)
+  if (label === 'waiting takes precedence') expect(r.h.posts(r.alpha).filter(p => p.text.includes('*Messages waiting*'))).toHaveLength(1)
+  expect(r.h.posts(r.beta)).toEqual([])
 })
 test('a generic reconnect deferral still reports MCP delivery stuck after the threshold', async () => {
   const r = await run(), item = await r.accept()
-  r.waiting(item, 'mcp', { ageMs: DELIVERY_STUCK_AFTER_MS + 1, reconnectDeferred: true })
-  await r.flush()
-  expect(r.h.posts(r.alpha).map(post => post.text)).toEqual([formatPersonaNotice(r.config.personas[0]!, buildDeliveryStuckNotice(r.ref(), r.alpha, 1, DELIVERY_STUCK_AFTER_MS + 1, 'mcp', 1))])
+  r.waiting(item, 'mcp', { reconnectDeferred: true })
+  await r.h.clock.advance(DELIVERY_STUCK_AFTER_MS - 1); await r.flush()
+  expect(r.h.posts(r.alpha)).toEqual([])
+  await r.h.clock.advance(1); await r.flush()
+  expect(r.h.posts(r.alpha).map(post => post.text)).toEqual([expectedStuck(r, item, 'mcp', 'mcp')])
   expect(r.h.posts(r.beta)).toEqual([])
 })
 test.each([{ atRestartLimit: true }, { restartsOff: true }])('a live persona with %j has no waiting notice', async state => {
@@ -958,12 +1132,17 @@ test('received is once per accepted identity, including replay preparation and f
 test.each([false, true])('received and delivered logs retain via=thread through real delivery (restart before delivery=%p)', async restart => {
   let reporting: DeliveryNoticeHarness | undefined
   const engine = await makeEngineHarness({ onEvent: event => reporting?.reporting.engineEvent(event) })
-  const r = await makeDeliveryNoticeHarness({ queue: engine.queue }); runs.push(r)
+  let r = await makeDeliveryNoticeHarness({ queue: engine.queue, clock: engine.clock }); runs.push(r)
   reporting = r
   try {
     const result = await engine.queue.accept('alpha', slackInput({ via: 'thread', thread_ts: THREAD_ROOTS.primary, text: 'private thread reply' }))
     if (result.status !== 'accepted') throw new Error('thread fixture acceptance failed')
-    if (restart) await engine.restartServer()
+    if (restart) {
+      r.reporting.stop(); r.rig.episodes.close()
+      await engine.restartServer()
+      r = await makeDeliveryNoticeHarness({ queue: engine.queue, clock: engine.clock }); runs.push(r)
+      reporting = r
+    }
     const item = engine.queue.items('alpha')[0]!
     expect(item.accepted.via).toBe('thread')
     expect(item.fixed).toBeUndefined()
@@ -988,6 +1167,12 @@ test.each([false, true])('received and delivered logs retain via=thread through 
     assertNoLeak(r.logs)
   } finally { await engine.cleanup() }
 })
+
+// Storage/correction cases retain every correction and destination-hold timer assertion.
+// An accepted Head's independent SR-16 deadline is covered by the Stall suites.
+function nonStallTimers(r: DeliveryNoticeHarness) {
+  return r.h.clock.pending().filter(timer => timer.delayMs !== DELIVERY_STUCK_AFTER_MS)
+}
 
 describe('Reaction Items: the queue store-failure path and delivered diagnostics only (SR-4.4, SR-8.1, SR-10.1)', () => {
   const preparations: DeliveryPreparation[] = []
@@ -1046,7 +1231,7 @@ describe('Reaction Items: the queue store-failure path and delivered diagnostics
     expect(r.logs.slice(3)).toEqual([notSaved(r, other, 1)])
     expect(slackCalls(r)).toEqual([])
     expect(r.h.hold.view(r.alpha).heldNotices).toBe(0)
-    expect(r.h.clock.pendingCount()).toBe(0)
+    expect(nonStallTimers(r)).toEqual([])
     expect(readQueue(r.root, r.alpha).filter(record => record.kind === 'accepted')).toEqual([expect.objectContaining({ source: 'reaction', ts: first.ts })])
   })
 
@@ -1127,7 +1312,7 @@ describe('Reaction Items: the queue store-failure path and delivered diagnostics
 test('the durable per-item not-taken-in notice survives server restart while retyping continues', async () => {
   let r: DeliveryNoticeHarness | undefined
   const e = await makeEngineHarness({ onEvent: event => r?.reporting.engineEvent(event) })
-  r = await makeDeliveryNoticeHarness({ queue: e.queue }); runs.push(r)
+  r = await makeDeliveryNoticeHarness({ queue: e.queue, clock: e.clock }); runs.push(r)
   try {
     const item = await e.accept('not yet taken in')
     e.p().autoReceipt = false
@@ -1142,9 +1327,21 @@ test('the durable per-item not-taken-in notice survives server restart while ret
     expect(r.logs.filter(line => line.includes(MESSAGE_RETYPED))).toEqual(e.events.flatMap(event => event.type === 'retyped' ? [buildDeliveryDiagnostic(MESSAGE_RETYPED, r!.ref(), deliveryIdentity(item.accepted), `retype_count=${event.count}`)] : []))
     expect(JSON.stringify(r.logs)).not.toContain('not yet taken in')
     const typedBefore = e.textCalls().length
+    r.reporting.stop?.(); r.rig.episodes.close()
     await e.restartServer()
-    await e.until(() => e.textCalls().length > typedBefore)
+    r = await makeDeliveryNoticeHarness({ queue: e.queue, clock: e.clock }); runs.push(r)
+    const restartAt = e.clock.now()
     await r.flush()
+    expect(e.records().filter(record => record.kind === 'noticed')).toHaveLength(1)
+    expect(r.h.posts(r.alpha)).toEqual([])
+    await e.advance(restartAt + DELIVERY_STUCK_AFTER_MS - 1 - e.clock.now()); await r.flush()
+    expect(r.h.posts(r.alpha)).toEqual([])
+    await e.advance(1 + DELIVERY_ROW_POLL_MS); await r.flush()
+    expect(r.h.posts(r.alpha)).toHaveLength(1)
+    expect(r.h.posts(r.alpha)[0]!.text).toContain('*Delivery stuck*')
+    expect(r.h.posts(r.alpha)[0]!.text).toContain(item.accepted.ts)
+    await e.advance(DELIVERY_STUCK_AFTER_MS * 2); await r.flush()
+    expect(e.textCalls().length).toBeGreaterThan(typedBefore)
     expect(e.records().filter(record => record.kind === 'noticed')).toHaveLength(1)
     expect(r.h.posts(r.alpha)).toHaveLength(1)
     expect(r.h.posts(r.beta)).toEqual([])
@@ -1155,11 +1352,11 @@ describe('b.x4j transcript-to-notice partial receipt guard', () => {
   async function compose() {
     let r: DeliveryNoticeHarness | undefined
     const e = await makeEngineHarness({ onEvent: event => r?.reporting.engineEvent(event) })
-    r = await makeDeliveryNoticeHarness({ queue: e.queue }); runs.push(r)
+    r = await makeDeliveryNoticeHarness({ queue: e.queue, clock: e.clock }); runs.push(r)
     e.p().autoReceipt = false
     return { e, r, async resetReporting() {
-      r!.rig.episodes.close()
-      r = await makeDeliveryNoticeHarness({ queue: e.queue }); runs.push(r)
+      r!.reporting.stop?.(); r!.rig.episodes.close()
+      r = await makeDeliveryNoticeHarness({ queue: e.queue, clock: e.clock }); runs.push(r)
       return r
     } }
   }
@@ -1186,8 +1383,8 @@ describe('b.x4j transcript-to-notice partial receipt guard', () => {
       expect(e.keyCalls().map(call => call.params.key ?? call.params.text)).toEqual([text, 'Enter', 'Enter', text, 'Enter'])
       await e.advance(DELIVERY_STUCK_AFTER_MS + DELIVERY_ROW_POLL_MS - e.clock.now())
       await r.flush()
-      const notices = [...r.h.posts(r.alpha)], diagnostics = [...partialLines(r)], typedCount = e.queue.items('alpha')[0]!.retypeCount + 1
-      expect(notices).toHaveLength(2)
+      const notices = [...r.h.posts(r.alpha)], diagnostics = [...partialLines(r)]
+      expect(notices).toHaveLength(1)
       expect(e.records().filter(record => record.kind === 'noticed')).toHaveLength(1)
       expect(e.records().filter(record => record.kind === 'delivered')).toEqual([])
       expect(e.textCalls().every(call => call.params.text === text)).toBe(true)
@@ -1210,14 +1407,13 @@ describe('b.x4j transcript-to-notice partial receipt guard', () => {
       expect(e.errors).toEqual([])
       // Keep all safety/progression assertions above the expected pre-fix failure.
       expect({ diagnosticCount: diagnostics.length, afterFullCount: partialLines(r).length,
-        notTakenIn: /cut off/i.test(notices[0]!.text), stuck: /cut off/i.test(notices[1]!.text) })
-        .toEqual({ diagnosticCount: 1, afterFullCount: 1, notTakenIn: true, stuck: true })
+        notTakenIn: /cut off/i.test(notices[0]!.text), stuck: notices.filter(post => post.text.includes('*Delivery stuck*')).length })
+        .toEqual({ diagnosticCount: 1, afterFullCount: 1, notTakenIn: true, stuck: 0 })
       expect(diagnostics[0]).toContain(deliveryIdentity(head.accepted))
       expect(diagnostics[0]).toContain('part=1')
       expect(diagnostics[0]).toContain(`expected_bytes=${Buffer.byteLength(text)}`)
       expect(diagnostics[0]).toContain(`received_bytes=${Buffer.byteLength(suffix)}`)
       expect(notices[0]!.text).toBe(formatPersonaNotice(r.config.personas[0]!, buildMessageNotTakenInNotice(r.ref(), 'interject', true)))
-      expect(notices[1]!.text).toContain(deliveryStuckRemedy('not-taken-in', r.alpha, typedCount))
       expect(diagnostics[0]).not.toContain(e.p().path)
       expect(diagnostics[0]).not.toContain(fragment.uuid as string)
     } finally { await e.cleanup() }
@@ -1227,7 +1423,6 @@ describe('b.x4j transcript-to-notice partial receipt guard', () => {
     const composition = await compose(), e = composition.e
     let r = composition.r
     try {
-      if (scope === 'launch-timestamp' || scope === 'timestamped-replay') e.p().row.launch_started_at = new Date(e.clock.now()).toISOString()
       await e.accept(partialReceiptText, 'alpha', scope === 'part' ? [partialReceiptText, 'later part'] : undefined)
       if (scope === 'item') await e.accept('later item')
       await e.tick(); await e.advance(ENTER_DELAY_MS + DELIVERY_ROW_POLL_MS)
@@ -1243,18 +1438,27 @@ describe('b.x4j transcript-to-notice partial receipt guard', () => {
       } else if (scope === 'session') {
         e.p().row.session_id = 'new-session'; await e.advance(DELIVERY_ROW_POLL_MS)
       } else if (scope === 'launch-timestamp') {
-        e.p().row.launch_started_at = new Date(e.clock.now()).toISOString(); await e.advance(DELIVERY_ROW_POLL_MS)
+        Object.assign(e.p().row, { state: 'pending', launch_started_at: new Date(e.clock.now()).toISOString() })
+        await e.advance(DELIVERY_ROW_POLL_MS)
+        e.p().row.state = 'waiting'; delete e.p().row.launch_started_at
+        await e.advance(DELIVERY_ROW_POLL_MS)
       } else {
-        if (scope === 'timestamped-replay') e.p().row.launch_started_at = new Date(e.clock.now()).toISOString()
+        if (scope === 'timestamped-replay') Object.assign(e.p().row, { state: 'pending', launch_started_at: new Date(e.clock.now()).toISOString() })
         await e.restartServer() // Evidence is rebuilt from journal + transcript.
         r = await composition.resetReporting()
+        if (scope === 'timestamped-replay') {
+          await e.tick()
+          e.p().row.state = 'waiting'; delete e.p().row.launch_started_at
+          await e.advance(DELIVERY_ROW_POLL_MS)
+        }
       }
       await e.until(() => e.records().some(record => record.kind === 'noticed'))
       await e.advance(DELIVERY_STUCK_AFTER_MS + DELIVERY_ROW_POLL_MS - e.clock.now())
       await r.flush()
       const notices = r.h.posts(r.alpha)
-      expect(notices).toHaveLength(2)
-      expect(notices.map(post => /cut off/i.test(post.text))).toEqual(scope === 'replay' ? [true, true] : [false, false])
+      expect(notices).toHaveLength(1)
+      expect(notices.map(post => /cut off/i.test(post.text))).toEqual(scope === 'replay' ? [true] : [false])
+      expect(notices.filter(post => post.text.includes('*Delivery stuck*'))).toEqual([])
       expect(e.queue.openCount('alpha')).toBe(1)
       expect(e.calls.filter(call => call.verb === 'read-pane')).toEqual([])
       expect(e.errors).toEqual([])
@@ -1276,28 +1480,37 @@ describe('b.x4j transcript-to-notice partial receipt guard', () => {
       ])
       expect(partialLines(r)).toHaveLength(1)
       await e.restartServer(); r = await composition.resetReporting()
-      await e.advance(DELIVERY_STUCK_AFTER_MS + DELIVERY_ROW_POLL_MS - e.clock.now()); await r.flush()
+      const restartAt = e.clock.now()
+      await e.advance(DELIVERY_STUCK_AFTER_MS - 1); await r.flush()
+      expect(r.h.posts(r.alpha)).toEqual([])
+      await e.advance(1 + DELIVERY_ROW_POLL_MS); await r.flush()
       expect(e.records().filter(record => record.kind === 'noticed')).toHaveLength(1)
       expect(r.logs.filter(line => line.includes(MESSAGE_NOT_TAKEN_IN))).toEqual([])
       expect(partialLines(r)).toHaveLength(1)
       const posts = r.h.posts(r.alpha)
       expect(posts).toHaveLength(1)
-      expect(posts[0]!.text).toBe(formatPersonaNotice(r.config.personas[0]!, buildDeliveryStuckNotice(r.ref(), r.alpha, 1, e.clock.now(), 'not-taken-in', e.queue.items('alpha')[0]!.retypeCount + 1, true)))
+      expect(posts[0]!.text).toBe(expectedStuck(r, e.queue.items('alpha')[0]!, 'not-taken-in', 'backoff', { typed: e.queue.items('alpha')[0]!.retypeCount + 1, partial: true, stallMs: DELIVERY_STUCK_AFTER_MS, ageMs: restartAt + DELIVERY_STUCK_AFTER_MS - e.queue.items('alpha')[0]!.accepted.received_at }))
+      await e.advance(DELIVERY_STUCK_AFTER_MS * 2); await r.flush()
+      expect(r.h.posts(r.alpha)).toHaveLength(1)
     } finally { await e.cleanup() }
   })
 })
 
-test.each([false, true])('b.eh9 an aged head awaiting its receipt on a waiting row posts no stuck notice (gone prior session: %p)', async gonePrior => {
+test.each([false, true])('b.eh9 an aged head reports one Stall across working and receipt waits (gone prior session: %p)', async gonePrior => {
   let r: DeliveryNoticeHarness | undefined
   const e = await makeEngineHarness({ onEvent: event => r?.reporting.engineEvent(event) })
   try {
-    r = await makeDeliveryNoticeHarness({ queue: e.queue }); runs.push(r)
+    r = await makeDeliveryNoticeHarness({ queue: e.queue, clock: e.clock }); runs.push(r)
     const p = e.p()
     if (gonePrior) p.row.prior_sessions = [{ jsonl_path: join(e.root, 'gone-prior.jsonl'), session_id: 'gone-prior' }]
     p.autoReceipt = false; p.row.state = 'working'
     const item = await e.accept('hello from slack')
     e.engine.wake('alpha')
-    await e.advance(DELIVERY_STUCK_AFTER_MS + 5_000)
+    await e.advance(DELIVERY_STUCK_AFTER_MS - 1); await r.flush()
+    expect(r.h.posts(r.alpha)).toEqual([])
+    await e.advance(1 + DELIVERY_ROW_POLL_MS); await r.flush()
+    expect(r.h.posts(r.alpha)).toHaveLength(1)
+    expect(r.h.posts(r.alpha)[0]!.text).toContain(item.accepted.ts)
     const before = e.events.length
     p.row.state = 'waiting'
     await e.until(() => e.keyCalls().some(call => call.params.key === 'Enter'))
@@ -1305,8 +1518,8 @@ test.each([false, true])('b.eh9 an aged head awaiting its receipt on a waiting r
     const waits = e.events.slice(before).filter(event => event.type === 'waiting')
     expect(waits.at(-1)?.status?.ageMs).toBeGreaterThan(DELIVERY_STUCK_AFTER_MS)
     expect([...new Set(waits.map(event => event.reason))]).toEqual(['receipt'])
-    expect(r.h.posts(r.alpha)).toEqual([])
-    expect(r.logs.filter(line => line.includes('delivery-stuck'))).toEqual([])
+    expect(r.h.posts(r.alpha)).toHaveLength(1)
+    expect(r.logs.filter(line => line.includes('delivery-stuck'))).toHaveLength(1)
     appendTranscript(p.path, [promptEntry('hello from slack')])
     await e.until(() => e.queue.items('alpha').find(i => i.accepted.seq === item.accepted.seq)?.delivered === true, 60_000)
     expect({ textSends: e.textCalls().length, retyped: e.events.filter(event => event.type === 'retyped').length }).toEqual({ textSends: 1, retyped: 0 })
@@ -1380,6 +1593,14 @@ describe('b.vki storage-warning recovery through real intake and Slack destinati
     expect(r.h.posts(r.alpha)).toHaveLength(1)
     expect(r.h.posts(r.alpha)[0]!.text).toBe(warning(r))
   }
+  async function closeAcceptedWork(r: StorageNoticeHarness) {
+    for (const key of [r.alpha, r.beta]) for (const item of r.queue.items(key)) {
+      if (!item.delivered && !item.withdrawn && !item.abandoned) {
+        expect(await r.queue.abandon(key, item.accepted.seq, r.h.clock.now())).toBe('abandoned')
+      }
+    }
+    await r.flush()
+  }
   async function retry(r: StorageNoticeHarness, overrides: Record<string, unknown> = {}) {
     r.failStores(false); await r.receive(overrides)
     expect(r.acks).toHaveLength(1)
@@ -1405,7 +1626,7 @@ describe('b.vki storage-warning recovery through real intake and Slack destinati
     expect(r.h.totalPosts()).toBe(0)
     expect(r.h.stub(r.alpha).calls.update).toEqual([])
     expect(r.h.stub(r.beta).callLog).toEqual([])
-    expect(r.h.clock.pendingCount()).toBe(0)
+    expect(nonStallTimers(r)).toEqual([])
   })
 
   test.each(['dm', 'channel'] as const)('posted to %s: arbitrarily late exact retry edits that warning once', async destination => {
@@ -1422,7 +1643,7 @@ describe('b.vki storage-warning recovery through real intake and Slack destinati
     expect(r.h.posts(r.alpha)).toHaveLength(1)
     expect(r.h.stub(r.beta).callLog).toEqual([])
     expect(recoveryLines(r)).toEqual([recoveryLine(r, 'edit', { outcome: 'success' }, edited.edited.ts)])
-    expect(r.h.clock.pendingCount()).toBe(0)
+    expect(nonStallTimers(r)).toEqual([])
   })
 
   test('retry while chat.postMessage is in flight waits for its identity, then edits once', async () => {
@@ -1465,6 +1686,7 @@ describe('b.vki storage-warning recovery through real intake and Slack destinati
     ])
     expect(recoveryLines(r)[0]).toContain('reason=cant_update_message')
     if (correctionFails) expect(recoveryLines(r)[1]).toContain('reason=not_in_channel')
+    await closeAcceptedWork(r)
     await r.h.clock.advance(90 * 24 * 60 * 60 * 1000)
     await r.receive()
     expect(r.h.posts(r.alpha)).toHaveLength(2)
@@ -1545,7 +1767,7 @@ describe('b.vki storage-warning recovery through real intake and Slack destinati
     const editing = r.hold('update'), correcting = r.hold('post')
     await retry(r)
     expect(r.h.stub(r.alpha).calls.update).toHaveLength(1)
-    expect(r.h.clock.pending().map(timer => timer.delayMs)).toEqual([NOTICE_CORRECTION_TIMEOUT_MS])
+    expect(nonStallTimers(r).map(timer => timer.delayMs)).toEqual([NOTICE_CORRECTION_TIMEOUT_MS])
     await r.h.clock.advance(NOTICE_CORRECTION_TIMEOUT_MS - 1)
     expect(r.h.posts(r.alpha)).toHaveLength(1)
     expect(recoveryLines(r)).toEqual([])
@@ -1555,13 +1777,13 @@ describe('b.vki storage-warning recovery through real intake and Slack destinati
     expect(r.h.stub(r.alpha).calls.postMessage[1]!.channel).toBe('C0NOTICE1')
     const editTimeout = recoveryLine(r, 'edit', { outcome: 'failed', reason: 'timeout' })
     expect(recoveryLines(r)).toEqual([editTimeout])
-    expect(r.h.clock.pending().map(timer => timer.delayMs)).toEqual([NOTICE_CORRECTION_TIMEOUT_MS])
+    expect(nonStallTimers(r).map(timer => timer.delayMs)).toEqual([NOTICE_CORRECTION_TIMEOUT_MS])
     await r.h.clock.advance(NOTICE_CORRECTION_TIMEOUT_MS - 1)
     expect(recoveryLines(r)).toEqual([editTimeout])
     await r.h.clock.advance(1)
     const outcomes = [editTimeout, recoveryLine(r, 'correction', { outcome: 'unknown', reason: 'timeout' })]
     expect(recoveryLines(r)).toEqual(outcomes)
-    expect(r.h.clock.pendingCount()).toBe(0)
+    expect(nonStallTimers(r)).toEqual([])
     // A late rejection and a late success are both observed but do not alter the bounded result.
     editing.settle({ kind: 'platform', error: 'cant_update_message' })
     correcting.settle(); await r.flush()
@@ -1570,7 +1792,7 @@ describe('b.vki storage-warning recovery through real intake and Slack destinati
     expect(r.h.stub(r.alpha).calls.update).toHaveLength(1)
     expect(r.h.posts(r.alpha)).toHaveLength(2)
     expect(r.h.hold.view(r.alpha).heldNotices).toBe(0)
-    expect(r.h.clock.pendingCount()).toBe(0)
+    expect(nonStallTimers(r)).toEqual([])
   })
 
   test('a posted warning without a Slack timestamp falls back once to the original destination', async () => {
@@ -1587,7 +1809,7 @@ describe('b.vki storage-warning recovery through real intake and Slack destinati
       recoveryLine(r, 'edit', { outcome: 'failed', reason: 'missing_message_ts' }),
       recoveryLine(r, 'correction', { outcome: 'success' }),
     ])
-    expect(r.h.clock.pendingCount()).toBe(0)
+    expect(nonStallTimers(r)).toEqual([])
   })
 
   test('b.sh3 an unknown storage warning retains its original DM for one distinct recovery, never replaying the warning', async () => {
@@ -1598,6 +1820,7 @@ describe('b.vki storage-warning recovery through real intake and Slack destinati
     const original = warning(r)
     r.h.personas[0] = { ...r.h.personas[0]!, permission_prompts: 'C0MOVED01', dm: { enabled: true, contact: 'U0MOVED01' } }
     await retry(r)
+    await closeAcceptedWork(r)
     await r.h.clock.advance(600_000)
     await r.receive(); await r.flush()
     expect(r.h.posts(r.alpha)).toHaveLength(2)
@@ -1614,7 +1837,7 @@ describe('b.vki storage-warning recovery through real intake and Slack destinati
       recoveryLine(r, 'correction', { outcome: 'success' }),
     ])
     expect(r.h.hold.view(r.alpha).heldNotices).toBe(0)
-    expect(r.h.clock.pending()).toEqual([])
+    expect(r.h.clock.pendingCount()).toBe(0)
   })
 
   test.each([false, true])('exact retry removes a destination-held warning, preserving another queued notice=%p', async keepOther => {
@@ -1629,7 +1852,7 @@ describe('b.vki storage-warning recovery through real intake and Slack destinati
     expect(r.h.hold.view(r.alpha).heldNotices).toBe(keepOther ? 2 : 1)
     await retry(r)
     expect(r.h.hold.view(r.alpha).heldNotices).toBe(keepOther ? 1 : 0)
-    expect(r.h.clock.pendingCount()).toBe(keepOther ? 1 : 0)
+    expect(nonStallTimers(r)).toHaveLength(keepOther ? 1 : 0)
     if (keepOther) {
       await r.h.clock.runNext()
       expect(r.h.posts(r.alpha)[1]).toEqual(noticePost('C0NOTICE1', formatPersonaNotice(r.config.personas[0]!, other)))
@@ -1639,7 +1862,7 @@ describe('b.vki storage-warning recovery through real intake and Slack destinati
     expect(r.h.stub(r.alpha).calls.update).toEqual([])
     expect(recoveryLines(r)).toEqual([])
     expect(r.h.hold.view(r.alpha).heldNotices).toBe(0)
-    expect(r.h.clock.pendingCount()).toBe(0)
+    expect(nonStallTimers(r)).toEqual([])
     expect(destinationLines(r).failed).toHaveLength(1)
     expect(destinationLines(r).cleared).toHaveLength(keepOther ? 1 : 0)
   })
@@ -1670,7 +1893,8 @@ describe('b.vki storage-warning recovery through real intake and Slack destinati
 
     r.h.personas[0] = { ...r.h.personas[0]!, permission_prompts: 'C0FIXED01' }
     const other = buildMessagesWaitingNotice(r.ref(), 1, 0, 'down')
-    await r.h.notifier.notify(r.alpha, other)
+    r.waiting(r.queue.items(r.alpha)[0]!, 'state', { row: 'ended' })
+    await r.flush()
     // The fake clock runs an already-due retry after 1 ms. Do not advance to
     // an open timeout: abort itself must release this persona's drain.
     await r.h.clock.advance(1)
@@ -1703,7 +1927,7 @@ describe('b.vki storage-warning recovery through real intake and Slack destinati
     await retry(r)
     posting.settle({ kind: 'platform', error: 'not_in_channel' }); await r.flush()
     expect(r.h.hold.view(r.alpha).heldNotices).toBe(0)
-    expect(r.h.clock.pendingCount()).toBe(0)
+    expect(nonStallTimers(r)).toEqual([])
     await r.h.clock.advance(NOTICE_CORRECTION_TIMEOUT_MS * 2)
     expect(r.h.posts(r.alpha)).toHaveLength(1)
     expect(r.h.stub(r.alpha).calls.update).toEqual([])
@@ -1760,7 +1984,7 @@ describe('b.vki storage-warning recovery through real intake and Slack destinati
     expect(r.h.stub(r.alpha).calls.update).toEqual([])
     expect(r.h.posts(r.beta)).toHaveLength(1)
     expect(r.h.stub(r.beta).calls.update).toEqual(betaUpdates)
-    expect(r.h.clock.pendingCount()).toBe(0)
+    expect(nonStallTimers(r)).toEqual([])
   })
 
   test('teardown forgets the old posted warning; re-added persona corrects only its new warning', async () => {
@@ -1773,7 +1997,7 @@ describe('b.vki storage-warning recovery through real intake and Slack destinati
     await retry(r)
     expect(r.h.stub(r.alpha).calls.update).toHaveLength(1)
     expect(r.h.stub(r.alpha).calls.update[0]).toMatchObject({ channel: 'C0NOTICE1', ts: newTs })
-    expect(r.h.clock.pendingCount()).toBe(0)
+    expect(nonStallTimers(r)).toEqual([])
   })
 
   test('teardown while an edit is in flight prevents its late failure posting a correction', async () => {
@@ -1881,7 +2105,7 @@ describe('b.vki storage-warning recovery through real intake and Slack destinati
       expect(recoveryLines(r)).toEqual([editFailed(r), scenario === 'answered'
         ? recoveryLine(r, 'correction', { outcome: 'success' }) : recoveryLine(r, 'correction', { outcome: 'unknown', reason: 'timeout' })])
       expect(r.h.posts(r.alpha)).toHaveLength(2)
-      expect(r.h.clock.pendingCount()).toBe(0)
+      expect(nonStallTimers(r)).toEqual([])
     })
 
     // Slack's refusal ends the correction's operation as a failed post, and no fault in its own
@@ -1910,7 +2134,7 @@ describe('b.vki storage-warning recovery through real intake and Slack destinati
       expect(operation === undefined).toBe(scenario === 'start throws')
       expect(ends).toEqual([{ kind: 'end', operation, answer: scenario === 'refused by Slack'
         ? { kind: 'failed', code: 'is_archived' } : expect.objectContaining({ kind: 'confirmed', channel: IDS.notice, ts: IDS.correctionTs }) }])
-      expect(r.h.clock.pendingCount()).toBe(0)
+      expect(nonStallTimers(r)).toEqual([])
     })
 
     test('in a thread_hybrid notice channel the correction is P\'s own post there: a reply racing it is held, released via thread once Slack confirms it, and a later reply needs no hold', async () => {

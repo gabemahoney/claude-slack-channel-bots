@@ -9,7 +9,7 @@ export type DeliveryPair = readonly [number, number]
 export const NO_DELIVERY_PAIR: DeliveryPair = [0, 0]
 export type DeliveryTimer = 'receipt' | 'backoff' | 'enterDelay' | 'notNow' | 'reconnect'
 export type PolicyTimers = Record<DeliveryTimer, number>
-export interface PolicySend { item: number; part: number; offset: number; how?: string; attempt?: number }
+export interface PolicySend { item: number; part: number; offset: number; how?: string; attempt?: number; covered?: boolean }
 export interface PolicyRecord { kind: string; text: unknown }
 export interface DeliveryReading {
   row: string; relay: boolean; marker: boolean; mcp: boolean
@@ -65,7 +65,7 @@ export function selectDeliveryTarget(k: DeliveryPolicyKnowledge): DeliveryPair {
 }
 const textOf = (k: DeliveryPolicyKnowledge, pair: DeliveryPair): unknown => k.textFor?.(pair) ?? pair
 function made(k: DeliveryPolicyKnowledge, pair: DeliveryPair): number[] {
-  return k.p.sent.flatMap((s, index) => s.item === pair[0] && s.part === pair[1] && !k.p.refused.includes(index + 1) ? [index] : [])
+  return k.p.sent.flatMap((s, index) => !s.covered && s.item === pair[0] && s.part === pair[1] && !k.p.refused.includes(index + 1) ? [index] : [])
 }
 export function policyReceipt(k: DeliveryPolicyKnowledge, pair: DeliveryPair): number | undefined {
   const first = made(k, pair)[0]

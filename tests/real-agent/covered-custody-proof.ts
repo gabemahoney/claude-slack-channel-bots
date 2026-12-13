@@ -28,6 +28,13 @@ export function ownNativeEntries(row: any, entries: readonly TranscriptEntry[]) 
     && e.value.isSidechain !== true && !e.path.includes('/subagents/'))
 }
 
+/** Select tool blocks from their native conversation record type. */
+export function nativeToolBlocks(entry: TranscriptEntry, kind: 'tool_use' | 'tool_result'): any[] {
+  const content = entry.value?.message?.content
+  return entry.value?.type === (kind === 'tool_use' ? 'assistant' : 'user') && Array.isArray(content)
+    ? content.filter((block: any) => block.type === kind) : []
+}
+
 /** The file is an MCP handler observation, not a synthetic AD hook or receipt.
  * Job-3 (Claude 2.1.339) entered the gate without flushing its tool_use. The
  * server's exclusive link-create admits exactly one call: a valid pending
@@ -42,11 +49,10 @@ export function pendingToolProof(barrier: ToolBarrier, instance: string) {
   // remains required; this preflight never establishes a pending barrier.
   if (typeof after?.row?.session_id === 'string' && typeof after.row.jsonl_path === 'string') {
     const own = ownNativeEntries(after.row, barrier.entries)
-    const ids = new Set(own.flatMap(e => e.value.type === 'assistant' && Array.isArray(e.value.message?.content)
-      ? e.value.message.content.filter((b: any) => b.type === 'tool_use' && b.name === CUSTODY_TOOL
-        && b.input?.gate === gate && b.input?.nonce === nonce).map((b: any) => b.id) : []))
-    check(!own.some(e => Array.isArray(e.value.message?.content) && e.value.message.content.some((b: any) => {
-      if (b.type !== 'tool_result' || !ids.has(b.tool_use_id)) return false
+    const ids = new Set(own.flatMap(e => nativeToolBlocks(e, 'tool_use').filter(b => b.name === CUSTODY_TOOL
+      && b.input?.gate === gate && b.input?.nonce === nonce).map(b => b.id)))
+    check(!own.some(e => nativeToolBlocks(e, 'tool_result').some(b => {
+      if (!ids.has(b.tool_use_id)) return false
       const text = typeof b.content === 'string' ? b.content : Array.isArray(b.content)
         ? b.content.filter((p: any) => p.type === 'text' && typeof p.text === 'string').map((p: any) => p.text).join('\n') : ''
       return /\bmoved to (?:the )?background\b/i.test(text)
@@ -67,19 +73,17 @@ export function pendingToolProof(barrier: ToolBarrier, instance: string) {
     && Number.isFinite(entered.at) && entered.at <= before.at && !barrier.released && !barrier.ended,
     'native gate is absent, foreign or no longer pending')
   const own = ownNativeEntries(after.row, barrier.entries)
-  const uses = own.flatMap(e => e.value.type === 'assistant' && e.value.message?.role === 'assistant'
-    && !e.value.isApiErrorMessage && Array.isArray(e.value.message.content)
-    ? e.value.message.content.filter((b: any) => b.type === 'tool_use' && b.name === CUSTODY_TOOL
-      && b.input?.gate === gate && b.input?.nonce === nonce).map((b: any) => ({ entry: e, id: b.id })) : [])
+  const uses = own.flatMap(e => e.value.message?.role === 'assistant' && !e.value.isApiErrorMessage
+    ? nativeToolBlocks(e, 'tool_use').filter(b => b.name === CUSTODY_TOOL
+      && b.input?.gate === gate && b.input?.nonce === nonce).map(b => ({ entry: e, id: b.id })) : [])
   check(uses.length <= 1, 'native gate tool call missing or duplicated')
   if (uses.length === 0) {
-    const blocks = (e: TranscriptEntry): any[] => Array.isArray(e.value.message?.content) ? e.value.message.content : []
     check(!before.row.isSidechain && !after.row.isSidechain && !after.row.jsonl_path.includes('/subagents/')
       && !barrier.entries.some(e => e.path === after.row.jsonl_path && e.value?.sessionId === after.row.session_id
         && e.value.isSidechain === true), 'native gate entry has a sidechain conversation')
     const ownSet = new Set(own)
-    check(!barrier.entries.some(e => !ownSet.has(e) && e.value?.type === 'assistant'
-      && blocks(e).some(b => b.type === 'tool_use' && b.name === CUSTODY_TOOL
+    check(!barrier.entries.some(e => !ownSet.has(e)
+      && nativeToolBlocks(e, 'tool_use').some(b => b.name === CUSTODY_TOOL
         && (b.input?.gate === gate || b.input?.nonce === nonce))), 'native gate entry has a foreign custody call')
     // The barrier carries no seed-send time. Use the authoritative covered row's
     // launch/start as the conservative lower bound; an unknown start excludes
@@ -87,12 +91,11 @@ export function pendingToolProof(barrier: ToolBarrier, instance: string) {
     const start = Date.parse(after.row.launch_started_at ?? after.row.started_at)
     check(!own.some(e => e.value.type === 'assistant'
       && (!Number.isFinite(e.at) || e.at <= entered.at && (!Number.isFinite(start) || e.at >= start))
-      && blocks(e).some(b => b.type === 'tool_use' && ['Task', 'Agent'].includes(b.name))),
+      && nativeToolBlocks(e, 'tool_use').some(b => ['Task', 'Agent'].includes(b.name))),
     'native gate entry has main-session delegation')
-    const custodyUses = own.flatMap(e => e.value.type === 'assistant'
-      ? blocks(e).filter(b => b.type === 'tool_use' && b.name === CUSTODY_TOOL) : [])
-    const toolUses = own.flatMap(e => blocks(e).filter(b => b.type === 'tool_use'))
-    const results = own.flatMap(e => blocks(e).filter(b => b.type === 'tool_result').map(block => ({ entry: e, block })))
+    const custodyUses = own.flatMap(e => nativeToolBlocks(e, 'tool_use').filter(b => b.name === CUSTODY_TOOL))
+    const toolUses = own.flatMap(e => nativeToolBlocks(e, 'tool_use'))
+    const results = own.flatMap(e => nativeToolBlocks(e, 'tool_result').map(block => ({ entry: e, block })))
     const completedResults = new Set<any>()
     const conflictingUses = custodyUses.filter(use => {
       if (gate !== 'head' || use.input?.gate !== 'seed' || use.input?.nonce !== nonce
@@ -111,8 +114,8 @@ export function pendingToolProof(barrier: ToolBarrier, instance: string) {
     })
     // Only the released seed with one prior successful own result is complete.
     check(conflictingUses.length === 0, 'native gate entry conflicts with a custody tool call')
-    check(!own.some(e => blocks(e).some(b => {
-      if (b.type !== 'tool_result' || completedResults.has(b)) return false
+    check(!own.some(e => nativeToolBlocks(e, 'tool_result').some(b => {
+      if (completedResults.has(b)) return false
       const text = typeof b.content === 'string' ? b.content : Array.isArray(b.content)
         ? b.content.filter((p: any) => p.type === 'text' && typeof p.text === 'string').map((p: any) => p.text).join('\n') : ''
       return /\b(?:mcp__custody_gate__hold|custody_gate[\/._ ]hold|native gate|requested gate was released|invalid gate request)\b/i.test(text)
@@ -128,8 +131,7 @@ export function pendingToolProof(barrier: ToolBarrier, instance: string) {
   check(typeof use.id === 'string' && use.id.length > 0 && typeof use.entry.value.uuid === 'string'
     && use.entry.value.uuid.length > 0 && Number.isFinite(use.entry.at) && use.entry.at <= before.at,
     'native gate lacks timed tool identity')
-  check(!own.some(e => Array.isArray(e.value.message?.content)
-    && e.value.message.content.some((b: any) => b.type === 'tool_result' && b.tool_use_id === use.id)),
+  check(!own.some(e => nativeToolBlocks(e, 'tool_result').some(b => b.tool_use_id === use.id)),
   'native gate already has a tool result')
   check(!own.some(e => e.offset > use.entry.offset && e.value.type === 'assistant'
     && ['end_turn', 'stop_sequence'].includes(e.value.message?.stop_reason)), 'native gate turn already ended')
@@ -276,11 +278,15 @@ export function compactedSuccessorProof(journal: any[], row: any, entries: reado
 }
 
 export function abandonmentSurfaceProof(journal: any[], api: any[], seq: number, expected: {
-  notice: string; channel: string; ts: string; label: string
+  notice: string; plainNotice: string; channel: string; ts: string; label: string
 }) {
   const notices = api.filter(r => r.event === 'api' && r.method === 'chat.postMessage' && r.text === expected.notice)
-  check(notices.length === 1 && notices[0].channel === expected.channel && notices[0].label === expected.label
-    && (notices[0].thread_ts ?? '') === '', 'abandonment notice missing, duplicated or misrouted')
+  check(notices.length > 0, `abandonment notice missing (observed count: ${notices.length})`)
+  check(notices.length === 1, `abandonment notice duplicated (observed count: ${notices.length})`)
+  check(notices[0].channel === expected.channel && notices[0].label === expected.label
+    && (notices[0].thread_ts ?? '') === '', `abandonment notice misrouted (observed count: ${notices.length})`)
+  const plain = api.filter(r => r.event === 'api' && r.method === 'chat.postMessage' && r.text === expected.plainNotice)
+  check(plain.length === 0, `plain abandonment notice forbidden (observed count: ${plain.length})`)
   const reactions = api.filter(r => r.event === 'api' && r.timestamp === expected.ts && r.channel === expected.channel)
   check(reactions.filter(r => r.method === 'reactions.add' && r.name === 'c8_queued').length === 1
     && !reactions.some(r => r.method === 'reactions.add' && r.name === 'c8_done'

@@ -12,11 +12,19 @@ Install [Bun](https://bun.sh) and check [Prerequisites](#prerequisites) first. E
 
 1. **Install the exact current pair:** follow steps 1–3 of [Upgrading to per-Bot Agent Delivery](docs/migration.md#upgrading-to-per-bot-agent-delivery), using its no-Bots branch. Return here at step 2 before the first server start; that procedure installs the pinned package, so no second package installation is needed.
 
-2. **Trust the package so postinstall runs:**
+2. **Ensure the postinstall files exist:**
+
+   On bun ≥ 1.1, run `bun pm -g untrusted` and run `bun pm -g trust claude-slack-channel-bots` only if it lists the package. Trust is optional; the files on disk are the only pass criterion.
+
+   The `0 scripts ran … already trusted` exit 1 is harmless and never a rollback trigger. On bun 1.0.x, both subcommands report `unknown command`; skip them.
+
+   If `config.json` or `~/.claude/slack-mcp.json` is missing, run:
 
    ```sh
-   bun pm -g trust claude-slack-channel-bots
+   (cd "${BUN_INSTALL:-$HOME/.bun}/install/global/node_modules/claude-slack-channel-bots" && bun run postinstall)
    ```
+
+   Re-check both files before proceeding. Both files present passes even if trust is unavailable or the global manifest has no trust entry.
 
    Postinstall creates skeleton config files in `~/.config/claude-slack-channel-bots/` (or `SLACK_STATE_DIR` when set and non-empty) and `~/.claude/slack-mcp.json`, and links the `debug-slack-channel-bots` skill into `~/.claude/skills/`.
 
@@ -40,7 +48,7 @@ Install [Bun](https://bun.sh) and check [Prerequisites](#prerequisites) first. E
 
    For an existing app, use [Update and reinstall an existing app](skills/setup-slack-channel-bots/SKILL.md#update-and-reinstall-an-existing-app) to add any missing `reaction_added` and `reaction_removed` bot events and the `mpim:read` bot scope, then reinstall it; before the receiving persona's app has the reaction-event subscriptions in place, that persona gets no notices for reactions by people or other apps, though other personas served by this CSCB server deliberately using `react` still bring notices. See [Migration](docs/migration.md#migration) for existing-app instructions and [Reaction Notices](docs/bots.md#reaction-notices) for behavior.
 
-5. **Start and verify:** once package trust, configuration, every persona's explicit Agent Delivery choice and terminal-only credentials are complete, continue at step 4 of [Upgrading to per-Bot Agent Delivery](docs/migration.md#upgrading-to-per-bot-agent-delivery) for the first start and service checks.
+5. **Start and verify:** once the postinstall file check, configuration, every persona's explicit Agent Delivery choice and terminal-only credentials are complete, continue at step 4 of [Upgrading to per-Bot Agent Delivery](docs/migration.md#upgrading-to-per-bot-agent-delivery) for the first start and service checks.
 
 ---
 
@@ -48,7 +56,7 @@ Install [Bun](https://bun.sh) and check [Prerequisites](#prerequisites) first. E
 
 - [Bun](https://bun.sh) `>= 1.0.21` (agent-director minimum)
 - [Claude Code](https://claude.ai/code) 2.1.280 or later for the workers, installed and authenticated: CSCB's supported minimum and the version the fleet runs. The `claude` on the workers' `PATH` must be Claude Code's native binary or a wrapper that `exec`s it. See [Troubleshooting](docs/troubleshooting.md#troubleshooting) for launches that stay `pending`.
-- [`agent-director`](https://github.com/gabemahoney/agent-director) 0.19.0 or later, **installed system-wide**, for server start and Bot Launches; the bundled client stays `agent-director@0.18.8`. Follow [Upgrading to per-Bot Agent Delivery](docs/migration.md#upgrading-to-per-bot-agent-delivery) for the current pair and [Downgrading to an earlier release](docs/migration.md#downgrading-to-an-earlier-release) for its way back. Only hosts needing 0.18.x schema preparation also use [Upgrading from 0.18.x](docs/migration.md#upgrading-from-018x). Check with `bun run install-check`; a pass with a note still refuses server start. See [Checking your agent-director install](docs/agent-director.md#checking-your-agent-director-install).
+- [`agent-director`](https://github.com/gabemahoney/agent-director) 0.19.0 or later, **installed system-wide**, for server start and Bot Launches; the bundled client is `agent-director@0.19.1`. Follow [Upgrading to per-Bot Agent Delivery](docs/migration.md#upgrading-to-per-bot-agent-delivery) for the current pair and [Downgrading to an earlier release](docs/migration.md#downgrading-to-an-earlier-release) for its way back. Only hosts needing 0.18.x schema preparation also use [Upgrading from 0.18.x](docs/migration.md#upgrading-from-018x). Check with `bun run install-check`; a pass with a note still refuses server start. See [Checking your agent-director install](docs/agent-director.md#checking-your-agent-director-install).
 - [tmux](https://github.com/tmux/tmux) 3.2 or later, with `remain-on-exit` off. agent-director runs it; CSCB starts no tmux process. agent-director does not depend on tmux's `base-index` or `pane-base-index`, so their values don't matter.
 - Slack workspace admin access (to create and configure one Slack app per persona)
 

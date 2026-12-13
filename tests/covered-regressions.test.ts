@@ -152,6 +152,8 @@ test.each(['send-keys', 'kill-session', 'kill-pane', 'rename-session', 'respawn-
 })
 
 const source = readFileSync(join(import.meta.dir, 'integration/lib/covered-regressions.sh'), 'utf8')
+const scenarioSource = readFileSync(join(import.meta.dir, 'integration/lib/scenario.sh'), 'utf8')
+const scenarioFakeToken = scenarioSource.match(/^fake_token\(\) \{[\s\S]*?^\}/m)![0]
 const helper = (name: string) => {
   const matches = [...source.matchAll(new RegExp(`^${name}\\(\\) \\{[\\s\\S]*?^\\}`, 'gm'))]
   expect(matches).toHaveLength(1); return matches[0]![0]
@@ -235,16 +237,18 @@ covered_regression_rename_latched set relatch clear`], { encoding: 'utf8', timeo
 test.each([
   ['teardown', 'busy_send', 'at-once'], ['latch', 'none', 'at-once'], ['rename', 'typed', 'at-once'],
   ['current', 'none', 'displayed-states'], ['abandon', 'none', 'at-once'],
+  ['held-idle-next_step', 'none', 'at-once'], ['held-idle-after_turn', 'none', 'at-once'],
 ])('actual covered setup preserves private config and delivery: %s', (name, peer, mode) => {
   const root = mkdtempSync(join(process.env.HOME!, 'covered-config-'))
   try {
     const code = `set -euo pipefail
-require_ci_image() { :; }; require_scenario_home() { :; }
+require_ci_image() { :; }; require_scenario_home() { :; }; fail() { printf '%s\\n' \"$1\" >&2; exit 1; }
+${scenarioFakeToken}
 SCENARIO_ROOT="$HOME"; SLACK_STATE_DIR="$HOME"; SCENARIO_TAG=unit; SCENARIO_PORT=3100; SCENARIO_FIXTURES="$HOME/fixtures"
-TEST_TIMER_BLOCK='{"fixture":true}'
+TEST_TIMER_BLOCK='{"fixture":true}'; COV_IDLE_TIMER_BLOCK='{"delivery_stuck_after_ms":8000}'
 server_pid() { :; }; persona_key() { printf '%s' "$1"; }; scenario_id() { printf 'C0UNIT'; }
 make_workdir() { mkdir -p "$HOME/$1"; printf '%s' "$HOME/$1"; }
-stub_mode() { printf '%s' "$2" > "$1/mode"; }; fake_token() { printf fixture; }
+stub_mode() { printf '%s' "$2" > "$1/mode"; }
 write_file() { cat > "$1"; }; track_pid() { :; }
 on_before_cleanup() { [[ "$1" == covered_regression_keep_evidence ]]; }
 bun() { [[ "$2" != personaInstanceId ]] || printf 'cscb_%s' "$3"; }
@@ -273,6 +277,8 @@ cat "$SLACK_STATE_DIR/config.json"
     expect(memberships).toEqual(config.personas.map((p: any) => p.name))
     for (let i = 0; i < config.personas.length; i++) {
       expect(control.tokens[i].memberships).toEqual(config.personas[i].channels.map((c: any) => c.id))
+      expect(control.tokens[i].label).toMatch(/^[A-Za-z0-9]+$/)
+      expect(control.tokens[i].suffix).toBe(control.tokens[i].label)
     }
     if (peer !== 'none') {
       const resolved = resolvePersonaConfig(config, root, root)
@@ -287,7 +293,9 @@ cat "$SLACK_STATE_DIR/config.json"
     expect(config.personas.every((p: any) => p.working_directory.startsWith(root + '/') && p.claude_config_dir.startsWith(root + '/'))).toBe(true)
     expect(config.health_check_interval).toBe(0); expect(config.exit_timeout).toBe(0)
     expect(config.stop_hook_bootstrap).toBe(name === 'abandon')
-    expect(config.test_timer_overrides).toEqual(name === 'latch' ? { fixture: true } : undefined)
+    expect(config.test_timer_overrides).toEqual(name === 'latch' ? { fixture: true } :
+      name.startsWith('held-idle-') ? { delivery_stuck_after_ms: 8000 } : undefined)
+    expect(config.personas[0].busy_send_timing).toBe(name.startsWith('held-idle-') ? name.slice('held-idle-'.length) : undefined)
   } finally { rmSync(root, { recursive: true, force: true }) }
 })
 
@@ -412,4 +420,197 @@ if [[ "$COV_HOLD_OUTCOME" == recovered ]]; then covered_regression_rename_recove
       expect(child.stdout).toBe(mutation === 'held' ? 'HELD_TWO_ROUNDS\n' : ['cleared', 'cleared-late'].includes(mutation)
         ? 'OWN_READY\nOWN_MCP\nOWN_SNAPSHOT\nFULL_VERIFIED_RECOVERY\n' : '')
     } finally { rmSync(root, { recursive: true, force: true }) }
+  })
+
+
+// Execute the shell's actual jq programs: a weakened predicate must fail these
+// controls, rather than being hidden by a second implementation of the oracle.
+test.each(['valid', 'missing-intent', 'missing-successor', 'duplicate-intent', 'same-pair', 'head-delivered', 'successor-delivered', 'typed'])('covered idle queue predicate: %s', mode => {
+  const home = mkdtempSync(join(process.env.HOME!, 'covered-idle-queue-'))
+  try {
+    const journal = [{ seq: 1, kind: 'submitted', caller_uuid: 'caller', delivery_request_id: 'head' },
+      { seq: 2, kind: 'submitted', caller_uuid: 'caller', delivery_request_id: 'next' }]
+    if (mode === 'missing-intent') journal.shift()
+    if (mode === 'missing-successor') journal.pop()
+    if (mode === 'duplicate-intent') journal.push({ ...journal[0]! })
+    if (mode === 'same-pair') journal[1]!.delivery_request_id = 'head'
+    if (mode.endsWith('delivered')) journal.push({ ...journal[0]!, seq: mode === 'head-delivered' ? 1 : 2, kind: 'delivered' })
+    if (mode === 'typed') journal.push({ ...journal[0]!, kind: 'sent' })
+    const successor = join(home, 'next.json')
+    writeFileSync(successor, '{"seq":2}')
+    const program = helper('covered_regression_held_idle').match(/jq -es --argjson seq [\s\S]*?'([\s\S]*?)'\s*\\\n\s*"\$\{COV_JOURNAL\}"/)![1]
+    const run = spawnSync('jq', ['-es', '--argjson', 'seq', '1', '--slurpfile', 'successor', successor, program], {
+      input: journal.map(row => JSON.stringify(row)).join('\n'), encoding: 'utf8',
+      env: hostSafeChildEnv(home, { tools: ['jq'] }),
+    })
+    assertNoLeak({ stdout: run.stdout, stderr: run.stderr })
+    expect(run.stderr).toBe('')
+    expect(run.status).toBe(mode === 'valid' ? 0 : 1)
+  } finally { rmSync(home, { recursive: true, force: true }) }
+})
+
+test.each(['valid', 'one-message', 'extra-message', 'missing-pair', 'foreign-pair', 'foreign-instance', 'malformed', 'final', 'wrong-wait'])('covered idle custody predicate: %s', mode => {
+  const home = mkdtempSync(join(process.env.HOME!, 'covered-idle-custody-'))
+  try {
+    const journal = ['head', 'next'].map((request, i) => ({ kind: 'submitted', seq: i + 1, caller_uuid: 'caller', delivery_request_id: request }))
+    const pairs = Object.fromEntries(journal.map(intent => [JSON.stringify([intent.caller_uuid, intent.delivery_request_id]), {
+      instance_id: 'cscb_owned', result: { caller_uuid: intent.caller_uuid, request_id: intent.delivery_request_id,
+        instance_id: mode === 'foreign-instance' ? 'foreign' : 'cscb_owned', class: 'held', final: mode === 'final', reason: 'readiness_unknown',
+        wait: { reason: mode === 'wrong-wait' ? 'turn_running' : 'readiness_unknown' } },
+    }]))
+    if (mode === 'missing-pair') delete pairs[JSON.stringify(['caller', 'next'])]
+    if (mode === 'foreign-pair') pairs[JSON.stringify(['caller', 'next'])]!.result.request_id = 'foreign'
+    if (mode === 'malformed') delete (pairs[JSON.stringify(['caller', 'next'])]!.result as any).wait
+    writeFileSync(join(home, 'journal.jsonl'), journal.map(r => JSON.stringify(r)).join('\n') + '\n')
+    const config = { message_count: mode === 'one-message' ? 1 : mode === 'extra-message' ? 3 : 2, pairs }
+    const program = helper('covered_regression_held_idle').match(/jq -e --slurpfile journal [^\n]*'(\.message_count[\s\S]*?)' "\$\{control\}"/)![1]
+    const run = spawnSync('jq', ['-e', '--slurpfile', 'journal', join(home, 'journal.jsonl'), '--arg', 'id', 'cscb_owned', program], {
+      input: JSON.stringify(config), encoding: 'utf8', env: hostSafeChildEnv(home, { tools: ['jq'] }) })
+    assertNoLeak({ stdout: run.stdout, stderr: run.stderr })
+    expect(run.stderr).toBe('')
+    expect(run.status).toBe(mode === 'valid' ? 0 : 1)
+  } finally { rmSync(home, { recursive: true, force: true }) }
+})
+
+test.each([0, 1, 2])('covered idle observer requires the actual lookup count: %s', count => {
+  const home = mkdtempSync(join(process.env.HOME!, 'covered-idle-polls-'))
+  try {
+    writeFileSync(join(home, 'control.json'), JSON.stringify({ lookup_count: count }))
+    const run = spawnSync('bash', ['-c', `${helper('covered_regression_idle_polled')}\ncovered_regression_idle_polled "$HOME/control.json" 2`], {
+      encoding: 'utf8', env: hostSafeChildEnv(home, { tools: ['bash', 'jq'] }),
+    })
+    assertNoLeak({ stdout: run.stdout, stderr: run.stderr })
+    expect(run.stderr).toBe('')
+    expect(run.status).toBe(count === 2 ? 0 : 1)
+  } finally { rmSync(home, { recursive: true, force: true }) }
+})
+
+test.each(['own', 'wrong-method', 'wrong-label', 'wrong-channel', 'other-notice', 'duplicate'])('covered idle Slack observer: %s', mode => {
+  const home = mkdtempSync(join(process.env.HOME!, 'covered-idle-slack-'))
+  try {
+    const post = { event: 'api', method: mode === 'wrong-method' ? 'chat.update' : 'chat.postMessage',
+      label: mode === 'wrong-label' ? 'other' : 'own', channel: mode === 'wrong-channel' ? 'OTHER' : 'CHANNEL',
+      text: mode === 'other-notice' ? 'another notice' : 'fixture notice head: body' }
+    writeFileSync(join(home, 'slack.jsonl'), JSON.stringify(post) + '\n' + (mode === 'duplicate' ? JSON.stringify(post) + '\n' : ''))
+    const run = spawnSync('bash', ['-c', `COV_LABEL=own; COV_CHANNEL=CHANNEL; COV_IDLE_NOTICE_HEAD="fixture notice head: "; COV_SLACK_RECORD="$HOME/slack.jsonl"\n${helper('covered_regression_idle_notice_count')}\ncovered_regression_idle_notice_count`], {
+      encoding: 'utf8', env: hostSafeChildEnv(home, { tools: ['bash', 'jq'] }),
+    })
+    assertNoLeak({ stdout: run.stdout, stderr: run.stderr })
+    expect(run.stderr).toBe('')
+    expect(run.status).toBe(0)
+    expect(Number(run.stdout.trim())).toBe(mode === 'own' ? 1 : mode === 'duplicate' ? 2 : 0)
+  } finally { rmSync(home, { recursive: true, force: true }) }
+})
+
+
+test.each(['pass', 'setup-next', 'assert-next', 'alert-next', 'setup-after', 'both'])(
+  'actual Test 42 orchestration reports both isolated timing legs after %s', mode => {
+    const home = mkdtempSync(join(process.env.HOME!, 'covered-idle-orchestration-'))
+    try {
+      writeFileSync(join(home, 'mode'), mode)
+      let script = readFileSync(join(import.meta.dir, 'integration/test-42-fmk-displayed-current.sh'), 'utf8')
+      const scenarioBoundary = `
+require_ci_image() { :; }; require_scenario_home() { :; }
+fail() { printf 'FAIL: %s\\n' "$1" >&2; exit 1; }
+assert_no_server_tmux() { :; }; assert_no_cscb_include_finished() { :; }; assert_no_cscb_delete() { :; }
+`
+      const coveredBoundary = `
+${helper('covered_regression_run_idle_timings')}
+run_covered_regression() {
+    if [[ "$1" == current-state ]]; then printf 'current-state\\n' >> "$HOME/trace"; return 0; fi
+    local fault
+    timing="\${1#held-idle-}"
+    fault="$(< "$HOME/mode")"
+    trap 'rc=$?; printf "%s:%s\\n" "$timing" "$rc" >> "$HOME/cleanups"; exit "$rc"' EXIT
+    printf '%s:start\\n' "$timing" >> "$HOME/trace"
+    if [[ "$fault" == setup-next && "$timing" == next_step ]] || [[ "$fault" == setup-after && "$timing" == after_turn ]]; then
+        fail 'inert setup failed'
+    fi
+    printf '%s:setup\\n' "$timing" >> "$HOME/trace"
+    if [[ "$fault" == both ]] || [[ "$fault" == assert-next && "$timing" == next_step ]]; then
+        false # This must stop this child: its errexit cannot be suppressed.
+    fi
+    if [[ "$fault" == alert-next && "$timing" == next_step ]]; then COV_IDLE_FAILURES=' next_step'; fi
+    printf '%s:asserted\\n' "$timing" >> "$HOME/trace"
+}
+`
+      // Replace every native boundary before writing/executing the copy. Only
+      // the real script's dispatch and process-status loop execute on the host.
+      for (const [name, replacement] of [['scenario.sh', scenarioBoundary],
+        ['displayed-states.sh', 'run_displayed_states() { printf "typed\\n" >> "$HOME/trace"; }'],
+        ['covered-regressions.sh', coveredBoundary]]) {
+        const line = 'source "$(dirname "$0")/lib/' + name + '"'
+        expect(script).toContain(line)
+        script = script.replaceAll(line, replacement)
+      }
+      expect(script).not.toMatch(/^source /m)
+      const path = join(home, 'test-42-control.sh')
+      writeFileSync(path, script)
+      const run = spawnSync('bash', [path], { encoding: 'utf8', timeout: 1000,
+        env: hostSafeChildEnv(home, { tools: ['bash', 'jq'] }) })
+      assertNoLeak({ stdout: run.stdout, stderr: run.stderr })
+      expect(run.error).toBeUndefined()
+      expect(run.status).toBe(mode === 'pass' ? 0 : 1)
+      const first = ['setup-next', 'assert-next', 'alert-next', 'both'].includes(mode) ? 1 : 0
+      const second = ['setup-after', 'both'].includes(mode) ? 1 : 0
+      expect(run.stdout).toContain(`recorded: covered idle leg result timing=next_step exit=${first}`)
+      expect(run.stdout).toContain(`recorded: covered idle leg result timing=after_turn exit=${second}`)
+      expect(readFileSync(join(home, 'cleanups'), 'utf8').trim().split('\n')).toEqual([`next_step:${first}`, `after_turn:${second}`])
+      const trace = readFileSync(join(home, 'trace'), 'utf8').trim().split('\n')
+      expect(trace.filter(line => line === 'typed')).toHaveLength(1)
+      expect(trace.filter(line => line === 'current-state')).toHaveLength(1)
+      expect(trace).toContain('next_step:start')
+      expect(trace).toContain('after_turn:start')
+      if (mode === 'assert-next' || mode === 'both') expect(trace).not.toContain('next_step:asserted')
+      if (mode === 'setup-next') expect(trace).not.toContain('next_step:setup')
+      if (second === 0) expect(trace).toContain('after_turn:asserted')
+    } finally { rmSync(home, { recursive: true, force: true }) }
+  })
+
+
+test.each(['explicit', 'bare', 'false', 'duplicate', 'text-only', 'none', 'two-sends', 'missing-successor', 'foreign-pair'])(
+  'image wire observer requires two exact Pairs with native confirmations: %s', mode => {
+    const home = mkdtempSync(join(process.env.HOME!, 'covered-idle-wire-'))
+    try {
+      writeFileSync(join(home, 'journal.jsonl'), ['head', 'next'].map(request => JSON.stringify({ kind: 'submitted', caller_uuid: 'caller', delivery_request_id: request })).join('\n') + '\n')
+      const decode = scenarioSource.match(/^_scenario_eval_words\(\) \{[\s\S]*?^\}/m)![0]
+      const code = `set -euo pipefail
+mode="$1"
+require_ci_image() { :; }; require_scenario_home() { :; }
+fail() { printf 'FAIL: %s\\n' "$1" >&2; exit 1; }
+ad_cscb_calls() {
+    [[ "$mode" != none ]] || return 0
+    local words argv=(--instance-id own --text head --send-mode steer_turn --caller-uuid caller --delivery-request-id head)
+    case "$mode" in
+        explicit|two-sends|missing-successor|foreign-pair) argv+=(--confirmed-delivery=true) ;;
+        bare) argv+=(--confirmed-delivery) ;;
+        false) argv+=(--confirmed-delivery=false) ;;
+        duplicate) argv+=(--confirmed-delivery=true --confirmed-delivery=true) ;;
+        text-only) argv=(--instance-id own --text --confirmed-delivery=true --send-mode steer_turn) ;;
+    esac
+    printf -v words '%q ' "\${argv[@]}"
+    printf '1\\t1.0\\t123\\tget\\town\\t--instance-id own\\n'
+    printf '2\\t2.0\\t123\\tsend-keys\\town\\t%s\\n' "\${words% }"
+    if [[ "$mode" != missing-successor ]]; then
+        if [[ "$mode" != two-sends ]]; then argv[9]=next; fi
+        if [[ "$mode" == foreign-pair ]]; then argv[9]=foreign; fi
+        printf -v words '%q ' "\${argv[@]}"
+        printf '3\\t3.0\\t123\\tsend-keys\\town\\t%s\\n' "\${words% }"
+    fi
+}
+${decode}
+${helper('covered_regression_idle_wire')}
+COV_ID=own; COV_KEY=own; COV_JOURNAL="$HOME/journal.jsonl"
+covered_regression_idle_wire 0
+`
+      const run = spawnSync('bash', ['-c', code, 'wire-control', mode], { encoding: 'utf8', timeout: 1000,
+        env: hostSafeChildEnv(home, { tools: ['bash', 'jq'] }) })
+      assertNoLeak({ stdout: run.stdout, stderr: run.stderr })
+      expect(run.error).toBeUndefined()
+      expect(run.status).toBe(mode === 'explicit' ? 0 : 1)
+      if (mode === 'explicit') {
+        expect(run.stderr).toBe('')
+        expect(run.stdout).toContain('native serializer explicit confirmation verified persona=own')
+      } else expect(run.stdout).toBe('')
+    } finally { rmSync(home, { recursive: true, force: true }) }
   })

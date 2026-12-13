@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ci-requires: test-1
-# Real AD, one fixture worker, one conversation: covered -> typed -> covered.
+# Real AD, fixture workers, one conversation: several Held Pairs -> typed -> covered.
 # Zero model calls. Gate evidence records each frozen-RC run's identity and verdict.
 set -euo pipefail
 TEST_NAME="test-74-fmk-agent-delivery-switch"
@@ -101,7 +101,7 @@ t74_release() {
     t74_wait current taken "$1"
     # Exactly one append; no retry if its publication/observation is uncertain.
     t74_adapter release current "$1" "$2" > "${EVIDENCE}/release.out" 2> "${EVIDENCE}/release.err"
-    if [[ "$2" == receipt-only ]]; then t74_wait current received "$1" open
+    if [[ "$2" == receipt-only || "${3:-}" == open ]]; then t74_wait current received "$1" open
     else t74_wait current received "$1"; fi
 }
 t74_applied() {
@@ -122,9 +122,15 @@ t74_confirm() {
     wait_until 30 'Agent Delivery pending review not cleared' test ! -e "${SLACK_STATE_DIR}/config.json.pending"
 }
 t74_restart() {
-    cscb_run env -u SLACK_BOT_TOKEN -u SLACK_APP_TOKEN -u CSCB_PERSONA -u SLACK_DRY_RUN \
-        "${SCENARIO_CLI}" clean_restart "${KEY}" > "${SCENARIO_ROOT}/restart.out" 2> "${SCENARIO_ROOT}/restart.err" \
-        || fail 'actual named-Bot clean_restart failed'
+    if ! cscb_run env -u SLACK_BOT_TOKEN -u SLACK_APP_TOKEN -u CSCB_PERSONA -u SLACK_DRY_RUN \
+        "${SCENARIO_CLI}" clean_restart "${KEY}" > "${SCENARIO_ROOT}/restart.out" 2> "${SCENARIO_ROOT}/restart.err"; then
+        # CLI errors are redacted by production; scan both captured streams
+        # before publishing either, as for the scenario's closing evidence.
+        [[ "$(count_token_like "${SCENARIO_ROOT}/restart.err" "${SCENARIO_ROOT}/restart.out")" == 0 ]] \
+            || fail 'clean_restart diagnostics contain token-like output; withheld'
+        cat "${SCENARIO_ROOT}/restart.err" "${SCENARIO_ROOT}/restart.out" >&2
+        fail 'actual named-Bot clean_restart failed'
+    fi
     _scenario_cscb_after || fail 'CSCB caller provenance capture failed'
 }
 t74_reconciled() {
@@ -148,12 +154,14 @@ t74_wait held-before held pretyped
 t74_confirm busy_send typed
 t74_wait busy-confirmed unchanged held-before held pretyped
 t74_push posttyped 1740000000.000004 typed
-t74_wait before-typed unchanged held-before held pretyped posttyped
+t74_wait both-held held-many pretyped posttyped
+t74_wait before-typed unchanged both-held held pretyped posttyped
 # Last authoritative old-Launch observation immediately precedes real teardown.
 t74_restart
 t74_wait typed-launched switched before-typed typed
 t74_wait typed-fallback fallback held-before pretyped
 t74_release pretyped receipt
+t74_wait posttyped-fallback fallback both-held posttyped
 t74_release posttyped receipt
 t74_push opentyped 1740000000.000005 typed true
 t74_release opentyped receipt-only
@@ -166,13 +174,15 @@ t74_push postbusy 1740000000.000007 covered
 t74_wait before-busy unchanged queued-before queued prebusy postbusy
 t74_restart
 t74_wait busy-launched switched before-busy busy_send
-t74_release prebusy receipt
+t74_release prebusy receipt open
 t74_release postbusy receipt
+t74_wait current received prebusy
 t74_wait drained history
 DRAIN_MARK="$(ad_shim_mark)"
 wait_until 90 'no stable waiting/reconciliation closure' t74_reconciled
 # Audit the original Held pair and full mixed-route history again at closure.
-t74_adapter check closed fallback held-before pretyped
+t74_adapter check closed fallback both-held pretyped
+t74_adapter check closed fallback both-held posttyped
 stop_server --stop-bots
 assert_no_server_tmux
 assert_no_cscb_include_finished

@@ -3,7 +3,7 @@ import { existsSync, readFileSync, mkdirSync, writeFileSync, rmSync } from 'node
 import { join, resolve } from 'node:path'
 import type { GetResult } from 'agent-director'
 import type { TranscriptEntry } from './transcript-receipts.ts'
-import { auditReceipts, captureReceiptJournal, durableCoveredReceipt, jsonLines, packedReceiptAdapters, personaTranscripts, readTranscripts, readShimLog, receiptJournal, receiptTakes, receiptsRecord, shimSends, shimWords, shimCommand, transcriptFiles, workloadItem, workloadItems } from './transcript-receipts.ts'
+import { auditReceipts, receiptAuditMode, captureReceiptJournal, durableCoveredReceipt, jsonLines, packedReceiptAdapters, personaTranscripts, readTranscripts, readShimLog, receiptJournal, receiptTakes, receiptsRecord, shimSends, shimWords, shimCommand, transcriptFiles, workloadItem, workloadItems } from './transcript-receipts.ts'
 import { assertBusyProof, emitBusyProofFailure, pollBusyProof, type BusyProofSnapshot } from './busy-proof.ts'
 function check(value: unknown, reason: string): asserts value { if (!value) throw new Error(reason) }
 /** Exit status for a case whose complete receipt audit does not pass yet; its
@@ -93,8 +93,10 @@ export function assertCompletedResumeSeed(initial: any, row: any, all: Transcrip
     && row.busy_send === initial.busy_send && typeof row.jsonl_path === 'string' && row.jsonl_path.length > 0,
     'seed has no own same-session transcript/coverage')
   const native = all.filter(e => e.path === row.jsonl_path && e.value?.sessionId === row.session_id && e.value.isSidechain !== true)
-  const seeds = native.filter(e => e.value.type === 'user' && e.value.message?.content === seed)
-  check(seeds.length === 1, 'native setup input missing or duplicated')
+  const covered = initial.busy_send === 'covered'
+  const seeds = covered ? receiptTakes(native).filter(e => e.kind === 'covered-take-in')
+    : native.filter(e => e.value.type === 'user' && e.value.message?.content === seed)
+  check(seeds.length === 1 && (!covered || seeds[0]!.text === seed), 'native setup input missing or duplicated')
   check(native.some(e => e.offset > seeds[0]!.offset && e.value.type === 'assistant' && !e.value.isApiErrorMessage
     && ['end_turn', 'stop_sequence'].includes(e.value.message?.stop_reason)
     && Array.isArray(e.value.message?.content)
@@ -354,24 +356,52 @@ export function assertCoveredHoldWindow(calls: KeyCall[], instance: string, hold
     && ['pause', 'resume'].includes(shimCommand(c.words).verb!)), 'covered reconnect occurred inside delivery hold')
 }
 
+/** A call start alone is not admission proof. The adapter logs this line
+ * only after processing the Pair's own non-Final Result. Use the end of the
+ * logger's millisecond interval when comparing it with a durable intent. */
+function coveredRecoveryResultAt(intent: any, repeats: KeyCall[], key: string, serverLog: string): number {
+  if (!/^[A-Za-z0-9_./:-]+$/.test(intent.delivery_request_id)) return Infinity
+  const prefix = `[slack] delivery persona=${key}: covered-delivery-held: request=${intent.delivery_request_id} `
+  const observations = serverLog.split('\n').flatMap(line => {
+    const at = logLineAt(line), body = line.slice(line.indexOf('] ') + 2)
+    if (!Number.isFinite(at) || !body.startsWith(prefix) || !repeats.some(send => send.at <= at)
+      || !/^class=(held|queued|sent_unconfirmed) reason=\S+ wait_reason=\S+$/.test(body.slice(prefix.length))) return []
+    return [at + LOG_STAMP_MS]
+  })
+  return Math.min(...observations)
+}
+
 /** Same-pair recovery never grants a new delivery identity. The caller also
  * runs the complete shared receipt audit, including exact native takes/FIFO. */
 export function assertCoveredUnknownRecovery(journal: any[], calls: KeyCall[], faults: KeyCall[], instance: string,
-  seq: number, notices: any[], key: string, contracts: Pick<CoveredProofContracts, 'postedBlockedNotice'>, followSeq: number) {
+  seq: number, notices: any[], key: string, contracts: Pick<CoveredProofContracts, 'postedBlockedNotice'>, followSeq: number, serverLog = '') {
   const {fault, intent, text} = assertCoveredSendFault(journal, calls, faults, instance, 'unknown-untyped')
   check(intent.seq === seq, 'covered recovery fault belongs to another item')
   assertCoveredPairSends(calls, instance, intent, text)
-  check(calls.some((lookup, index) => lookup.at >= fault.at && shimCommand(lookup.words).verb === 'get-delivery'
-    && pairMatches(lookup, intent) && calls.slice(index + 1).some(send => send.at >= lookup.at && send.at > fault.at
-      && shimCommand(send.words).verb === 'send-keys' && pairMatches(send, intent))),
-    'covered unknown recovery has no same-pair repeat after lookup')
+  const repeats = calls.flatMap((lookup, index) => lookup.at >= fault.at && shimCommand(lookup.words).verb === 'get-delivery'
+    && pairMatches(lookup, intent) ? calls.slice(index + 1).filter(send => send.at >= lookup.at && send.at > fault.at
+      && shimCommand(send.words).verb === 'send-keys' && pairMatches(send, intent)) : [])
+  check(repeats.length > 0, 'covered unknown recovery has no same-pair repeat after lookup')
   const delivered = assertCoveredReceipt(journal, intent)
   const fixed = journal.find(r => r.kind === 'fixed' && r.seq === followSeq)
   const follow = journal.filter(r => r.kind === 'delivered' && r.seq === followSeq)
-  check(followSeq > seq && fixed?.parts?.length > 0 && fixed.parts.every((_: unknown, i: number) =>
-    follow.some(r => r.part === i + 1 && r.at >= delivered.at))
-    && journal.some(r => r.kind === 'submitted' && r.seq === followSeq && r.at >= delivered.at),
-    'covered follow-up was not delivered after recovered head')
+  check(followSeq > seq && fixed?.parts?.length > 0 && fixed.parts.every((_: unknown, i: number) => {
+    const own = follow.filter(r => r.part === i + 1)
+    return own.length === 1 && Number.isFinite(own[0].at) && own[0].at >= delivered.at
+      && journal.indexOf(own[0]) > journal.indexOf(delivered)
+  }), 'covered follow-up was not delivered after recovered head')
+  const submitted = journal.filter(r => r.kind === 'submitted' && r.seq === followSeq)
+  const resultAt = coveredRecoveryResultAt(intent, repeats, key, serverLog)
+  check(submitted.length > 0 && submitted.every(r => Number.isFinite(r.at) && (r.at >= resultAt ||
+    r.at >= delivered.at && journal.indexOf(r) > journal.indexOf(delivered) && repeats.some(send => send.at <= delivered.at))),
+    'covered follow-up was submitted before recovered head was Proven')
+  for (let part = 1; part <= fixed.parts.length; part++) {
+    const own = submitted.filter(r => r.part === part && r.instance_id === instance
+      && typeof r.caller_uuid === 'string' && r.caller_uuid.length > 0 && typeof r.delivery_request_id === 'string'
+      && follow.some(done => done.part === part && done.receipt?.uuid === r.delivery_request_id))
+    check(own.length === 1, 'covered follow-up lacks its own Pair receipt')
+    assertCoveredReceipt(journal, own[0])
+  }
   check(!notices.some(r => r.event === 'api' && r.method === 'chat.postMessage' && r.label === key.replaceAll('_','')
     && Date.parse(r.ts) >= fault.at && r.response_ts
     && r.text === contracts.postedBlockedNotice({key,name:key})), 'covered unknown recovery posted a blocked notice')
@@ -495,39 +525,58 @@ export function assertSubagentProvenGone(token: string, permission: any, row: an
   return { proven_gone_at: permission.proven_gone_at, decided_at: permission.decided_at ?? null }
 }
 
-/** Test 101's second no-stuck check only: an async main turn can queue a
- * reply reminder while the denied subagent still holds its dialog. That hold
- * can exceed the scenario's 3 s stuck interval. Every allowed item needs its
- * own exact acceptance identity and one delivery after AD's closeout proof. */
-function assertNoStuck(log: string, key: string, provenGoneAt?: string) {
-  const lines = log.split('\n'), notices = lines.filter(line => line.includes('delivery-stuck:'))
-  if (provenGoneAt === undefined) {
-    check(notices.length === 0, 'permission prompt raised Delivery stuck')
-    return
-  }
-  const proofAt = Date.parse(provenGoneAt)
-  check(Number.isFinite(proofAt), 'dialog-hold allowance has no readable AD proof time')
-  const events = lines.flatMap(line => {
-    const match = line.match(/^\[([^\]]+)\] \[slack\] (message-received|message-delivered): (.*)$/)
+/** SR-16: each report must name its Head, follow a full no-Progress Stall,
+ * and occur once in that Stall. Inputs accepted during the denied request's
+ * AD-reported open interval additionally require exact delivery after closeout.
+ * Earlier/later items retain the general checks, without inheriting that proof.
+ * `thresholdMs` comes from the package under test (or its explicit CI override).
+ */
+function assertNoStuck(log: string, key: string, thresholdMs: number, records: any[], deniedDialog?: { requestedAt: string; provenGoneAt: string }) {
+  const events = log.split('\n').flatMap(line => {
+    const match = line.match(/^\[([^\]]+)\] \[slack\] (message-received|message-delivered|delivery-stuck): (.*)$/)
     return match ? [{ at: Date.parse(match[1]!), kind: match[2], body: match[3]! }] : []
   })
-  for (const line of notices) {
-    const notice = line.match(/^\[([^\]]+)\] \[slack\] delivery-stuck: (.+) reason=dialog-hold age_ms=\d+$/)
-    check(notice, 'unexpected Delivery stuck outside the denied subagent dialog-hold allowance')
-    const identity = notice[2]!, noticedAt = Date.parse(notice[1]!)
-    const reminder = identity.match(/^persona=(.+) \(key=([^)]*)\) source=interject sender="reply-reminder" ts="(\d+\.\d+)" sender_id="reply-reminder"$/)
-    check(reminder && reminder[1] === JSON.stringify(key) && reminder[2] === key && Number.isFinite(noticedAt),
-      'Delivery stuck is not this persona\'s reply reminder')
-    const accepted = events.filter(event => event.kind === 'message-received' && event.body === identity)
-    check(accepted.length === 1 && Number.isFinite(accepted[0]!.at) && accepted[0]!.at < proofAt,
-      'dialog-hold item lacks one acceptance before the denied request was proven gone')
-    const delivered = events.filter(event => event.kind === 'message-delivered'
-      && (event.body === identity || event.body.startsWith(identity + ' ')))
-    check(delivered.length === 1, 'dialog-hold item was not delivered exactly once')
-    const completion = delivered[0]!, timing = completion.body.slice(identity.length).match(/^ at=(\d+) wait_ms=(\d+)$/)
-    check(timing && Number.isFinite(completion.at) && completion.at > proofAt
-      && Number.isSafeInteger(Number(timing[1])) && Number(timing[1]) > proofAt && completion.at >= noticedAt,
-      'dialog-hold item was not delivered after the denied request was proven gone')
+  const proofAt = deniedDialog === undefined ? undefined : Date.parse(deniedDialog.provenGoneAt)
+  const requestedAt = deniedDialog === undefined ? undefined : Date.parse(deniedDialog.requestedAt)
+  if (deniedDialog !== undefined) check(Number.isFinite(proofAt) && Number.isFinite(requestedAt) && requestedAt! < proofAt!,
+    'dialog-hold allowance has no readable AD request/proof interval')
+  const progress = records.filter(record => record.kind === 'delivered' && Number.isFinite(record.at))
+    .filter((record, index, all) => all.findIndex(other => other.seq === record.seq && other.part === record.part) === index)
+    .map(record => Number(record.at))
+  progress.push(...events.filter(event => event.kind === 'message-delivered' && event.body.includes(`(key=${key}) `)).map(event => event.at))
+  const noticed = new Set<string>()
+  const reasons = new Set(['held', 'state', 'marker', 'covered-held', 'receipt', 'backoff', 'not-now', 'relay-off', 'mcp',
+    'queue-unwritable', 'dialog-hold', 'transcript-unreadable', 'error'])
+  for (const event of events.filter(event => event.kind === 'delivery-stuck')) {
+    const notice = event.body.match(/^(persona=.+? sender_id="(?:[^"\\]|\\.)*") reason=([a-z-]+)(?: .*)?$/)
+    check(notice && reasons.has(notice[2]!) && Number.isFinite(event.at), 'Delivery stuck has no safe reason or exact item identity')
+    const identity = notice[1]!
+    check(identity.includes(`(key=${key}) `), 'Delivery stuck names another persona')
+    const accepted = events.filter(other => other.kind === 'message-received' && other.body === identity)
+    check(accepted.length === 1 && Number.isFinite(accepted[0]!.at), 'Delivery stuck item lacks one exact acceptance')
+    const receivedAt = accepted[0]!.at
+    // A successor's Stall starts when the earlier Head closes, not at its old acceptance.
+    const earlier = events.filter(other => other.kind === 'message-received' && (other.at < receivedAt || other.at === receivedAt && events.indexOf(other) < events.indexOf(accepted[0]!))
+      && other.body.includes(`(key=${key}) `))
+    const selectedAt = Math.max(receivedAt, ...earlier.map(other => {
+      const close = events.find(done => done.kind === 'message-delivered' && done.body.startsWith(other.body + ' '))
+      check(close && close.at <= event.at, 'Delivery stuck names an item behind an open Head')
+      return close.at
+    }))
+    const lastProgress = Math.max(selectedAt, ...progress.filter(at => at >= selectedAt && at <= event.at))
+    check(event.at - lastProgress >= thresholdMs, 'Delivery stuck before a full no-Progress Stall')
+    const stall = `${identity}\0${lastProgress}`
+    check(!noticed.has(stall), 'second Delivery stuck for the same item and Stall')
+    noticed.add(stall)
+    const delivered = events.filter(other => other.kind === 'message-delivered' && other.body.startsWith(identity + ' '))
+    check(delivered.every(other => other.at >= event.at), 'Delivery stuck names a closed item')
+    if (requestedAt !== undefined && proofAt !== undefined && receivedAt >= requestedAt && receivedAt < proofAt) {
+      check(delivered.length === 1, 'dialog-hold item was not delivered exactly once')
+      const completion = delivered[0]!, timing = completion.body.slice(identity.length).match(/^ at=(\d+) wait_ms=(\d+)$/)
+      check(timing && Number.isFinite(completion.at) && completion.at > proofAt
+        && Number.isSafeInteger(Number(timing[1])) && Number(timing[1]) > proofAt && completion.at >= event.at,
+        'dialog-hold item was not delivered after the denied request was proven gone')
+    }
   }
 }
 
@@ -801,7 +850,7 @@ async function confirmReceipts(expectedCount?: number) {
   // fault or bounded time window; checks that later evidence can only make
   // fail, never pass (such as unknown-proof's no read-pane after the fault),
   // stay unscoped.
-  try { return { ...auditReceipts({ stateDir: state!, key: key!, shimLog: shim!, transcripts, expectedCount }, readTranscripts(transcripts, adapters), adapters), transcripts: transcripts.length } }
+  try { return { ...auditReceipts({ stateDir: state!, key: key!, shimLog: shim!, transcripts, expectedCount, ...receiptAuditMode() }, readTranscripts(transcripts, adapters), adapters), transcripts: transcripts.length } }
   catch (error) { throw new ReceiptsPending('receipts pending: '+(error instanceof Error?error.message:'unknown')) }
 }
 try {
@@ -943,7 +992,7 @@ try {
     const count=Number(arg);check(Number.isSafeInteger(count)&&count>0,'covered recovery needs a positive head ordinal')
     const result=await confirmReceipts(count+1), j=cumulativeJournal()
     assertCoveredUnknownRecovery(j,calls(),faultsSince(arg2),'cscb_'+key,workloadItem(j,count).seq,
-      jsonLines(arg3),key!,await packedCoveredProofContracts(),workloadItem(j,count+1).seq)
+      jsonLines(arg3),key!,await packedCoveredProofContracts(),workloadItem(j,count+1).seq,readFileSync(join(state!,'server.log'),'utf8'))
     check(result.duplicates===0,'covered unknown recovery produced duplicate take-ins')
     console.log('recorded: covered unknown recovered by same-pair repeat after lookup, one delivery, no blocked notice or duplicates, follow-up FIFO complete')
   } else if(command==='covered-lost-reply-proof') {
@@ -1070,7 +1119,7 @@ try {
           check(sends.length>0&&sends.every(c=>callArgument(c,'--send-mode')===(timing==='after_turn'?'wait_turn':'steer_turn')), 'busy timing send mode differs from launched choice')
         }
         return assertBusyProof(snapshot,seq,
-        ()=>auditReceipts({stateDir:state!,key:key!,shimLog:shim!,transcripts:transcriptFiles(root!),expectedCount:Number(arg2)},latestAll,adapters),
+        ()=>auditReceipts({stateDir:state!,key:key!,shimLog:shim!,transcripts:transcriptFiles(root!),expectedCount:Number(arg2),...receiptAuditMode()},latestAll,adapters),
         adapters.receiptTextMatches)
       }
       const initial={selected:JSON.parse(readFileSync(arg,'utf8')),journal:j,own}
@@ -1126,14 +1175,20 @@ try {
     const proof=assertSubagentProvenGone(token,read(arg2),read(arg3),'cscb_'+key)
     console.log('recorded: denied subagent request proven gone at turn end '+JSON.stringify(proof))
   } else if(command==='no-stuck') {
-    // No arguments keeps the earlier permission-hold proof strict. The second
-    // check reuses the very same recorded Deny and AD reads as its closeout proof.
-    let provenGoneAt: string | undefined
+    // Both checks enforce SR-16. The second also keeps the exact Deny/AD closeout proof.
+    let deniedDialog: { requestedAt: string; provenGoneAt: string } | undefined
     if(arg!==''||arg2!==''||arg3!=='') {
       const [click,request,row]=[arg,arg2,arg3].map(path=>JSON.parse(readFileSync(path,'utf8')))
-      provenGoneAt=assertSubagentProvenGone(denyClickToken(click,'cscb_'+key),request,row,'cscb_'+key).proven_gone_at
+      const proof=assertSubagentProvenGone(denyClickToken(click,'cscb_'+key),request,row,'cscb_'+key)
+      deniedDialog={requestedAt:request.requested_at,provenGoneAt:proof.proven_gone_at}
     }
-    assertNoStuck(readFileSync(join(state!,'server.log'),'utf8'),key!,provenGoneAt)
+    const {DELIVERY_STUCK_AFTER_MS}=await import(join(resolve(process.env.CSCB_PKG_DIR??'/test-repo/node_modules/claude-slack-channel-bots'),'src/delivery-constants.ts'))
+    const configPath=join(state!,'config.json')
+    const override=existsSync(configPath)?JSON.parse(readFileSync(configPath,'utf8')).test_timer_overrides?.delivery_stuck_after_ms:undefined
+    const threshold=override??DELIVERY_STUCK_AFTER_MS
+    check(Number.isSafeInteger(threshold)&&threshold>0,'invalid Delivery stuck threshold')
+    const records=existsSync(join(state!,'queue',`${key}.jsonl`))?cumulativeJournal():[]
+    assertNoStuck(readFileSync(join(state!,'server.log'),'utf8'),key!,threshold,records,deniedDialog)
   } else if(command==='mention-body') {
     const j=cumulativeJournal(), a=j.filter(r=>r.kind==='accepted'&&!r.compact), m=a.find(r=>r.text.includes('<!here>'))
     check(m,'mention not stored');const f=j.find(r=>r.kind==='fixed'&&r.seq===m.seq)

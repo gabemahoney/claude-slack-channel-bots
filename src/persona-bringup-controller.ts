@@ -1,3 +1,4 @@
+import { runOutsideAttempts } from './unavailable-retry.ts'
 /**
  * persona-bringup-controller.ts — Per-persona bring-up outcomes and retries
  * (outcomespartpart).
@@ -848,13 +849,13 @@ export function createPersonaBringUpController(deps: PersonaBringUpControllerDep
     clearDirectoryTimer(entry)
     const timer: TimerBox = { handle: undefined }
     entry.directoryTimer = timer
-    timer.handle = clock.setTimeout(() => {
+    timer.handle = runOutsideAttempts(() => clock.setTimeout(() => {
       if (entry.directoryTimer !== timer) return
       entry.directoryTimer = undefined
       serialize(entry.persona.key, () => recheckDirectory(entry)).catch((err) =>
         log(`[slack] persona ${ref(entry)}: working-directory retry failed: ${describeThrownValue(err)}`),
       )
-    }, entry.directorySchedule.nextDelayMs())
+    }, entry.directorySchedule.nextDelayMs()))
   }
 
   function clearDirectoryTimer(entry: BringUpEntry): void {
@@ -992,13 +993,13 @@ export function createPersonaBringUpController(deps: PersonaBringUpControllerDep
     clearConfigDirTimer(entry)
     const timer: TimerBox = { handle: undefined }
     entry.configDirTimer = timer
-    timer.handle = clock.setTimeout(() => {
+    timer.handle = runOutsideAttempts(() => clock.setTimeout(() => {
       if (entry.configDirTimer !== timer) return
       entry.configDirTimer = undefined
       serialize(entry.persona.key, () => recheckConfigDir(entry)).catch((err) =>
         log(`[slack] persona ${ref(entry)}: claude_config_dir retry failed: ${describeThrownValue(err)}`),
       )
-    }, entry.configDirSchedule.nextDelayMs())
+    }, entry.configDirSchedule.nextDelayMs()))
   }
 
   function clearConfigDirTimer(entry: BringUpEntry): void {
@@ -1178,14 +1179,14 @@ export function createPersonaBringUpController(deps: PersonaBringUpControllerDep
     if (status.state === 'up' && previous?.state === 'retrying' && previous.phase === 'bring-up' && !entry.retryLaunched) {
       // The launch waits its turn behind any lifecycle operation for the
       // persona; whether it is still wanted is decided when it starts.
-      serialize(key, () => launchAfterRetry(entry, 'Slack')).catch((err) =>
+      runOutsideAttempts(() => serialize(key, () => launchAfterRetry(entry, 'Slack'))).catch((err) =>
         log(`[slack] persona ${ref(entry)}: launch after its bring-up retry failed: ${describeThrownValue(err)}`),
       )
     } else if (status.state === 'up' && previous?.state === 'broken') {
       // A confirmed credential swap or bounded membership-origin validation
       // can restore the connection. Reach the kept instance through the
       // existing collision ladder; this is no new agent-state mechanism.
-      serialize(key, () => launchAfterCredentialsChange(entry)).catch((err) =>
+      runOutsideAttempts(() => serialize(key, () => launchAfterCredentialsChange(entry))).catch((err) =>
         log(`[slack] persona ${ref(entry)}: launch after its confirmed credentials change failed: ${describeThrownValue(err)}`),
       )
     }

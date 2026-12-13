@@ -10,7 +10,7 @@ import { DELIVERY_MAX_AD_CALLS_PER_S, RECEIPT_WAIT_MS } from '../src/delivery-en
 import { createDeliveryLifecycle, NOT_NOW_RETRY_MS } from '../src/delivery-lifecycle.ts'
 import { getSessionByPersona, registerSession, unregisterSession } from '../src/registry.ts'
 import { _buildReconnectSessionAdapter } from '../src/server.ts'
-import { _resetInFlightLaunches, _resetWaitForWaitingTimeoutMs, _setWaitForWaitingTimeoutMs, applyDeliveryOwnRowRead, inspectPersonaUpgrade, isTagUpgradePending, reconnectMcpWithCause, setDeliveryLifecycle, setDeliveryPersonaLookup } from '../src/session-manager.ts'
+import { _resetInFlightLaunches, _resetWaitForWaitingTimeoutMs, _setWaitForWaitingTimeoutMs, applyDeliveryOwnRowRead, inspectPersonaUpgrade, isTagUpgradePending, reconnectMcpWithCause, setDeliveryLifecycle, setDeliveryPersonaLookup, readPersonaOwnRow } from '../src/session-manager.ts'
 import { cannedFindMissing, cannedKillResult, cannedResumeResult, cannedSpawnResult, cannedStatusResult, errInstanceIdCollision, errTmuxKillFailed } from './test-helpers/agent-director-stub.ts'
 import { assertNoLeak } from './test-helpers/credentials.ts'
 import { makeEngineHarness, type EngineHarness } from './test-helpers/delivery-engine.ts'
@@ -243,6 +243,13 @@ describe('earlier-release replacement', () => {
       ...(change === 'provenance conflict' ? { liveness_note: 'provenance_conflict' as const } : {}),
       ...(change === 'pending without launch start' ? { state: 'pending' as const, launch_started_at: null } : {}),
     })
+    // Delivery supplies qualified rows; a pending/no-start candidate must
+    // complete the shared confirmation before reaching this callback.
+    if (change === 'pending without launch start') {
+      const read = await readPersonaOwnRow(f.p, { site: 'upgrade test', what: 'delivery confirmation' })
+      expect(read.kind).toBe('row')
+      expect(f.h.stub.calls.getCalls).toHaveLength(3)
+    }
     expect(applyDeliveryOwnRowRead(f.p, f.row())).toBe(change !== 'other instance')
     expect(isTagUpgradePending(f.p)).toBe(true)
     expect(f.fresh()).toBe(0)

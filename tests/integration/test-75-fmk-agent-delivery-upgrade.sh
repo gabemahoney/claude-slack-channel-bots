@@ -406,7 +406,7 @@ diff -rq --exclude=node_modules --exclude=.bun-tag "${EVIDENCE}/candidate-packed
     > "${EVIDENCE}/candidate-package.diff" || fail 'installed candidate bytes differ from PACKAGE_TGZ'
 cp -- "${PKG}/package.json" "${EVIDENCE}/candidate-package.json"
 CLIENT_RECORD=/opt/agent-director/client/release.json
-jq -e '.version|test("^0\\.19\\.0(-[0-9A-Za-z.-]+)?(\\+[0-9A-Za-z.-]+)?$")' "${CLIENT_RECORD}" > /dev/null || fail 'frozen 0.19.0 RC/current published runtime required'
+ad_release_at_least "$(bun "${SCENARIO_FIXTURES}/fmk-texts.ts" AGENT_DELIVERY_FLOOR_VERSION)" "${CLIENT_RECORD}" || fail 'Agent Delivery runtime floor or later required'
 if jq -e '.candidate_overlay==true' "${CLIENT_RECORD}" > /dev/null; then
     # Same nested dependency operation as install-candidate-client.sh; that
     # helper admits only /test-repo, so this guard confines it to our install.

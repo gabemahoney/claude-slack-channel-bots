@@ -19,9 +19,10 @@
 # scripts only): every typed message is held, firing the real UserPromptSubmit
 # hook agent-director registered in --settings (the row reads `working`),
 # until this script appends `receipt` to the stub's per-session control file;
-# the stub then writes the transcript record and fires the real Stop hook.
+# the stub writes that Message's transcript record. Only the final member
+# of a covered wake fires the real shared Stop hook.
 # AC8 instead appends `receipt-only` (the record, no Stop) and later `stop`.
-# CSCB types only into a `waiting` row, so a later typed item shows the turn
+# Typed delivery uses a `waiting` row, so a later Typed item shows the turn
 # ended. bravo's stub runs `at-once` (immediate receipts) and is the Run Bot
 # Identity reactor; in the Bot-to-Bot leg its react tool reacts on alpha's
 # Tool Posts and on its own post.
@@ -249,8 +250,9 @@ BRAVO_JOURNAL_BEFORE="${SCENARIO_ROOT}/bravo-journal-before-restart.jsonl"
 
 # alpha's stub runs `displayed-states` (fixtures/stub-claude.sh: the modes
 # file beside the stub, `<mode>\t<resolved cwd>`, read at launch).
-printf '%s\t%s\n' "${STUB_MODE_DISPLAYED_STATES}" "$(realpath -e -- "${ALPHA_DIR}")" \
-    | write_file "${STUB_BIN}/${SCENARIO_STUB_MODES_NAME}"
+# Use the shared setup so the observer and registered hooks share the fenced
+# scenario TMPDIR as well as the selected displayed-states mode.
+shared_stub_permission_setup "${ALPHA_DIR}"
 
 # --- Expected text (fragments quoted from src/ and the fixtures) ----------
 session_connected() {
@@ -266,7 +268,8 @@ VIA_RECEIVE_ALL='receive_all'
 # src/reaction-preparation.ts: a DM's channel_name, with no conversations.info.
 DM_CHANNEL_NAME='dm'
 # fixtures/stub-claude.sh displayed-states: the control command and its records.
-# `receipt` ends the turn at once; `receipt-only` leaves it open until `stop`.
+# Each `receipt` releases one Message; the wake's final member ends the turn.
+# `receipt-only` leaves it open until the remaining receipts and `stop`.
 RECEIPT_COMMAND='receipt'
 RECEIPT_ONLY_COMMAND='receipt-only'
 STOP_COMMAND='stop'
@@ -716,8 +719,10 @@ expect_kind() {
 }
 # AD custody and a fixture receipt are different observations on covered rows.
 expect_undispatched() {
-    local route
-    route="$(bun "${SCENARIO_FIXTURES}/stub-submission-audit.ts" worker-scenario "${ALPHA_KEY}" "${ALPHA_JOURNAL}" undispatched "$2")" \
+    local route mode="${3:-undispatched}"
+    local -a target=("$2")
+    if [[ "${mode}" == held-items ]]; then target=("${H0_SEQ}" "$2"); fi
+    route="$(bun "${SCENARIO_FIXTURES}/stub-submission-audit.ts" worker-scenario "${ALPHA_KEY}" "${ALPHA_JOURNAL}" "${mode}" "${target[@]}")" \
         || fail "$1: seq $2 was dispatched before its turn"
     if [[ "${route}" == legacy ]]; then
         expect_kind "$1" "$2" sent 0
@@ -793,6 +798,8 @@ notice_ready() {
 
 # --- alpha's turns (stub-claude displayed-states) ---------------------------
 ALPHA_TURNS=0
+ALPHA_RECEIPTS=0
+ALPHA_ROUTE=legacy
 # hooks_at_least <min> <command>…: the stub's records of those commands.
 hooks_at_least() {
     local min="$1"; shift
@@ -800,19 +807,30 @@ hooks_at_least() {
 }
 # The commands that fire Stop, one record per ended turn.
 TURN_ENDS=("${RECEIPT_COMMAND}" "${STOP_COMMAND}")
-# alpha_typed <step> <seq>: the next turn began on seq (its send record and
-# the stub's UserPromptSubmit record), and nothing else was typed.
+# alpha_typed <step> <seq>: exact worker take-in on the observed route.
+# Typed retains one input per turn; covered may take in the whole wake.
 alpha_typed() {
     wait_until "${TURN_WAIT_S}" "$1: seq $2 was never taken in by alpha" \
         bun "${SCENARIO_FIXTURES}/stub-submission-audit.ts" worker-typed "${ALPHA_KEY}" "$2" "${ALPHA_JOURNAL}"
+    ALPHA_ROUTE="$(bun "${SCENARIO_FIXTURES}/stub-submission-audit.ts" worker-route "${ALPHA_KEY}")" || fail "$1: alpha's observed route unavailable"
+    if [[ "${ALPHA_ROUTE}" == covered ]]; then return 0; fi
+    [[ "${ALPHA_ROUTE}" == legacy ]] || fail "$1: invalid observed route"
     wait_until "${TURN_WAIT_S}" "$1: alpha's stub never held seq $2 (no UserPromptSubmit record)" \
         hooks_at_least $(( ALPHA_TURNS + 1 )) "${SUBMITTED_COMMAND}"
     [[ "$(ev hooks "${ALPHA_HOOK_RECORD}" "${SUBMITTED_COMMAND}")" == $(( ALPHA_TURNS + 1 )) ]] \
         || fail "$1: alpha's stub holds more typed messages than turns driven"
 }
-# alpha_finish <step> <seq> <expected-tag>: the receipt control, the Stop
-# hook's record, then seq's receipt (expect_receipt).
+# alpha_finish <step> <seq> <expected-tag>: release and observe this Message.
+# Typed waits for its Stop; covered records the Stop only at the wake end.
 alpha_finish() {
+    if [[ "${ALPHA_ROUTE}" == covered ]]; then
+        local identity released
+        identity="$(jq -cs --argjson seq "$2" '[.[]|select(.kind=="accepted" and .seq==$seq and (has("compact")|not))]|if length==1 then .[0]|{channel,ts} else error("ambiguous receipt target") end' "${ALPHA_JOURNAL}")" || fail "$1: missing accepted receipt target"
+        released="$(shared_stub_permission receipt "${ALPHA_DIR}" "${ALPHA_KEY}" "${identity}" "${SCENARIO_ROOT}/alpha-receipt-archive.jsonl")" || fail "$1: exact Message release unobserved"
+        expect_receipt "$@"
+        if jq -e '.wake_ended == true' <<< "${released}" > /dev/null; then ALPHA_TURNS=$(( ALPHA_TURNS + 1 )); fi
+        return 0
+    fi
     printf '%s\n' "${RECEIPT_COMMAND}" >> "${ALPHA_HOOK_CONTROL}"
     alpha_stopped "$1" "$2"
     expect_receipt "$@"
@@ -838,6 +856,7 @@ expect_receipt() {
     [[ "$(jq -r '.path' <<< "${json}")" == "${ALPHA_TRANSCRIPTS}/${ALPHA_SESSION}.jsonl" ]] \
         || fail "${step}: seq ${seq}'s receipt names another transcript"
     expect_kind "${step}" "${seq}" delivered 1
+    ALPHA_RECEIPTS=$(( ALPHA_RECEIPTS + 1 ))
     evidence "${step}: typed seq=${seq} $(jq -c '{part, uuid, sessionId, timestamp}' <<< "${json}") ${3}"
 }
 # notice_turn <step> <seq> <expected-tag> <chat> <event-ts> <reactor>: a
@@ -1314,18 +1333,22 @@ for change_ts in "added ${AC2_TSS[0]}" "removed ${AC2_TSS[3]}"; do
     [[ "$(ev key-count "${ALPHA_JOURNAL}" "${LA}" "${P2}" "${HUMAN}" thumbsup "${change}" "${ts}")" == 1 ]] \
         || fail "AC2: the first user's thumbsup ${change} is not one stored item of its own"
 done
-# Durable and held: nothing typed or receipted early.
+# Durable and held: covered custody is legal; worker input and receipt wait.
 for seq in "${AC2_SEQS[@]}" "${AC2_MID_SEQ}"; do
-    expect_undispatched "AC2: held" "${seq}"
+    expect_undispatched "AC2: held" "${seq}" held-items
 done
-[[ "$(ev hooks "${ALPHA_HOOK_RECORD}" "${SUBMITTED_COMMAND}")" == $(( ALPHA_TURNS + 1 )) ]] \
-    || fail "AC2: alpha's stub was typed into while held"
+if [[ "${ALPHA_ROUTE}" == legacy ]]; then
+    [[ "$(ev hooks "${ALPHA_HOOK_RECORD}" "${SUBMITTED_COMMAND}")" == $(( ALPHA_TURNS + 1 )) ]] \
+        || fail "AC2: alpha's stub was typed into while held"
+fi
 expect_api "AC2: conversations.replies for the reacted message, one per notice" "${AC2_MARK}" 4 method=conversations.replies \
     channel="${LA}" request_ts="${P2}" oldest="${P2}" latest="${P2}" inclusive=true include_all_metadata=true
 expect_api "AC2: conversations.replies naming the reacted message" "${AC2_MARK}" 4 method=conversations.replies request_ts="${P2}"
 evidence "AC2: accepted in push order seqs ${AC2_SEQS[0]} ${AC2_SEQS[1]} ${AC2_MID_SEQ} ${AC2_SEQS[2]} ${AC2_SEQS[3]} (the last the removal) while seq ${H0_SEQ} was held"
 answer "AC2: the holder" "${LA}" "${H0_TS}"
 alpha_finish "AC2: the holder" "${H0_SEQ}" "${H0_TAG}"
+# Covered alpha_finish observes each Message independently; only the wake
+# final member waits for Stop, so every remaining member can be released.
 for i in 0 1; do
     notice_turn "AC2: notice $(( i + 1 ))" "${AC2_SEQS[i]}" "${AC2_TAGS[i]}" "${LA}" "${AC2_TSS[i]}" "${AC2_WHO[i]}"
 done

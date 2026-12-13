@@ -10,6 +10,7 @@ import { makePersona } from './test-helpers/persona-config.ts'
 import { makeBusyHarness } from './test-helpers/busy-send.ts'
 import { cannedBusyResult, cannedDeliveryLookup, errCallTimeout, makeStubClient, makeStubCallLog } from './test-helpers/agent-director-stub.ts'
 import { assertNoLeak, sentinelInMessage, writtenFile } from './test-helpers/credentials.ts'
+import { makeCoveredAdSim } from './test-helpers/covered-ad-sim.ts'
 const roots: string[] = []
 afterEach(() => { setBusySendTimingStore(undefined); for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }) })
 function scratch() { const root = mkdtempSync(join(tmpdir(), 'busy-timing-')); roots.push(root); return root }
@@ -109,28 +110,51 @@ test.each(['read', 'corrupt', 'write'] as const)('%s failure never blocks the re
   } finally { await engine?.cleanup(); h.cleanup() }
 })
 test.each(['covered final', 'Typed switch'] as const)('timing I/O failure cannot block read-only custody reconciliation: %s', async outcome => {
-  let broken = false, final = false, timingReads = 0
+  let broken = false, timingReads = 0
   const lines: string[] = [], store = createBusySendTimingStore({ read: () => undefined, write() { if (broken) throw Error('inert write refusal') } },
     { log: (_key, line) => lines.push(line) })
   const calls = makeStubCallLog()
   let h!: Awaited<ReturnType<typeof makeEngineHarness>>
-  const client = makeStubClient({ ...calls, getFn: () => h.p().row, sendKeysResult: cannedBusyResult(),
-    getDeliveryFn: () => cannedDeliveryLookup(cannedBusyResult(final ? outcome === 'Typed switch'
-      ? { class: 'not_started', final: true, reason: 'delivery_switched', resend_safe: true, retry_with: 'new_id', wait: null }
-      : { class: 'delivered_confirmed', final: true, wait: null } : {})),
+  const ad = makeCoveredAdSim({ row: () => h.p().row, now: () => h.clock.now() })
+  const client = makeStubClient({ ...calls, getFn: () => h.p().row,
+    sendKeysFn: params => {
+      if (params.send_mode) return ad.sendKeysFn(params)
+      if (params.no_enter) {
+        const item = h.queue.items('alpha').find(item => item.fixed?.parts.includes(params.text!))!
+        const submissions = item.records.filter(record => record.kind === 'submitted')
+        expect(submissions).toHaveLength(1)
+        expect(item.records).toContainEqual(expect.objectContaining({ kind: 'refused', attempt: submissions[0]!.attempt }))
+      }
+      return h.client().sendKeys(params)
+    },
+    getDeliveryFn: ad.getDeliveryFn,
   })
   h = await makeEngineHarness({ clientFor: async () => client, busySendTiming: key => { timingReads++; return store.timing(key) } })
   try {
     h.p().row.busy_send = 'covered'
-    await h.accept('accepted before timing I/O failure'); await h.tick()
-    expect(calls.sendKeysCalls).toHaveLength(1)
-    broken = true; store.begin('alpha', 'after_turn'); final = true
-    if (outcome === 'Typed switch') h.p().row.busy_send = 'not_covered'
+    const texts = ['accepted before timing I/O failure', 'accepted successor']
+    for (const text of texts) await h.accept(text)
+    await h.tick()
+    expect(calls.sendKeysCalls).toHaveLength(2)
+    expect(ad.held().map(message => message.body)).toEqual(texts)
+    broken = true; store.begin('alpha', 'after_turn')
+    if (outcome === 'Typed switch') { h.p().row.busy_send = 'not_covered'; ad.endConversation('delivery_switched') }
+    else ad.boundary()
     const reads = timingReads, lookups = calls.getDeliveryCalls.length
-    await h.until(() => outcome === 'Typed switch' ? h.records().some(r => r.kind === 'refused') : h.queue.openCount('alpha') === 0)
-    expect(calls.getDeliveryCalls.length).toBeGreaterThan(lookups)
+    await h.until(() => outcome === 'Typed switch' ? h.records().filter(r => r.kind === 'refused').length === texts.length : h.queue.openCount('alpha') === 0)
+    expect(calls.getDeliveryCalls.slice(lookups)).toEqual(ad.admissions.map(message => message.pair))
     expect(timingReads).toBe(reads)
-    expect(calls.sendKeysCalls).toHaveLength(1)
+    // Reconciliation needs no timing read. Typed work may already have begun
+    // in the same run, after its own refusal, without another covered dispatch.
+    expect(calls.sendKeysCalls.filter(params => params.send_mode)).toHaveLength(2)
+    if (outcome === 'Typed switch') {
+      expect(h.records().filter(r => r.kind === 'refused').map(r => r.seq)).toEqual([1, 2])
+      await h.until(() => h.queue.openCount('alpha') === 0)
+      expect(h.textCalls().map(call => call.params.text)).toEqual(texts)
+      expect(h.keyCalls().map(call => call.params.key ?? call.params.text)).toEqual([texts[0], 'Enter', texts[1], 'Enter'])
+      expect(calls.sendKeysCalls.filter(params => params.send_mode)).toHaveLength(2)
+      expect(timingReads).toBe(reads)
+    }
     expect(h.errors).toEqual([])
     expect(lines).toEqual([busySendTimingRecordLog('alpha', false)])
     assertNoLeak([lines, h.errors, h.events, calls])

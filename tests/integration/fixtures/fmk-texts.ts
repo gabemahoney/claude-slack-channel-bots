@@ -528,7 +528,11 @@
  *   PERSONA_CHANNEL_DELIVERY_SET                 src/persona-diagnostics.ts, the class label
  *   MESSAGE_RECEIVED, MESSAGE_DELIVERED          src/persona-diagnostics.ts, delivery evidence labels
  *   MESSAGE_NOT_TAKEN_IN, MESSAGE_RETYPED, MESSAGE_ABANDONED   test-69 delivery evidence labels
+ *   DELIVERY_STUCK                             src/persona-diagnostics.ts, stuck episode class
+ *   deliveryStuckNoticeHead                     common title prefix from buildDeliveryStuckNotice
  *   buildMessageAbandonedNotice <persona-ref> <sender>       test-69 notice body
+ *   buildMessageAbandonedNoticeMayStillArrive <persona-ref> <sender>
+ *                                                test-69 covered uncertain-admission notice body
  *   abandonMessageReport <status> <json-body>                test-69 exact CLI result line
  *   THREAD_MEMORY_LOOKUP_DEADLINE_MS, THREAD_MEMORY_RETRY_MIN_MS, THREAD_MEMORY_RETRY_MAX_MS
  *                                                src/delivery-constants.ts: one metadata
@@ -1624,10 +1628,10 @@ const preAgentDeliveryRelease: Entry = {
       return matches[0]![1]!
     }
     return JSON.stringify({ version: literal('PRE_AGENT_DELIVERY_AD_VERSION', /^\d+\.\d+\.\d+$/),
-      commit: literal('CI_AD_RUNTIME_COMMIT', /^[0-9a-f]{40}$/),
-      binary_sha256: literal('CI_AD_BINARY_SHA256', /^[0-9a-f]{64}$/),
-      admin_sha256: literal('CI_AD_ADMIN_SHA256', /^[0-9a-f]{64}$/),
-      installer_sha256: literal('CI_AD_INSTALLER_SHA256', /^[0-9a-f]{64}$/) })
+      commit: literal('PRE_AGENT_DELIVERY_AD_COMMIT', /^[0-9a-f]{40}$/),
+      binary_sha256: literal('PRE_AGENT_DELIVERY_AD_BINARY_SHA256', /^[0-9a-f]{64}$/),
+      admin_sha256: literal('PRE_AGENT_DELIVERY_AD_ADMIN_SHA256', /^[0-9a-f]{64}$/),
+      installer_sha256: literal('PRE_AGENT_DELIVERY_AD_INSTALLER_SHA256', /^[0-9a-f]{64}$/) })
   },
 }
 
@@ -5082,7 +5086,10 @@ function sharedMergeQueueRecords(observations: readonly SharedQueueRecord[][],
   slackKey: typeof import('../../../src/delivery-queue.ts').slackKeyString): SharedQueueRecord[] {
   const rows = new Map<string, SharedQueueRecord>(), accepted = new Map<number, SharedAccepted[]>()
   const keys = new Map<string, number>()
-  for (const observation of observations) for (const row of observation) {
+  // Prior snapshots precede the live suffix. Keep each record's first
+  // observed position: sorting by seq erases covered Pair order (B,C,A after
+  // releasing Memory Hold A) and can also hide out-of-order delivery records.
+  for (const observation of [...observations].reverse()) for (const row of observation) {
     if (row.kind !== 'accepted' || 'compact' in row) { rows.set(JSON.stringify(row), row); continue }
     const variants = accepted.get(row.seq) ?? []
     if (!variants.some(r => isDeepStrictEqual(r, row))) variants.push(row)
@@ -5106,7 +5113,7 @@ function sharedMergeQueueRecords(observations: readonly SharedQueueRecord[][],
     // Post Hold's operations. Never synthesize a resolution removed by compaction.
     rows.set(`accepted:${variants[0].seq}`, variants[0])
   }
-  return [...rows.values()].sort((a, b) => a.seq - b.seq)
+  return [...rows.values()]
 }
 async function sharedQueueRecords(context: EntryContext, paths: readonly string[],
   originals?: SharedQueueRecord[]): Promise<SharedQueueRecord[]> {
@@ -5369,7 +5376,7 @@ async function sharedReceiptView(context: EntryContext, key: string, log: string
     return (fixed[0]?.parts ?? []).flatMap((text, index) => rows.flatMap(receipt => {
       if (receipt.kind !== 'delivered' || receipt.seq !== item.seq || receipt.part !== index + 1 ||
         !coveredPart(rows, item.seq, index + 1, receipt)) return []
-      const intents = rows.filter(r => r.kind === 'submitted' && r.seq === item.seq && r.part === index + 1 &&
+      const intents = rows.filter((r): r is import('../../../src/delivery-queue.ts').SubmittedRecord => r.kind === 'submitted' && r.seq === item.seq && r.part === index + 1 &&
         r.instance_id === `cscb_${key}` && r.delivery_request_id === receipt.receipt.uuid && Number.isFinite(r.at) &&
         !rows.some(other => other.kind === 'refused' && other.seq === r.seq && other.attempt === r.attempt))
       return intents.map(intent => ({ item, text, receipt, intent }))
@@ -5546,6 +5553,22 @@ const sharedSuccessfulPost: Entry = {
       }
       return true
     })
+  },
+}
+/** Title/head from the notice builder, ending just before its changing count.
+ * Use an existing reason so the pre-fix regression reaches the missing-alert
+ * assertion without depending on the new covered-held remedy already existing.
+ */
+const deliveryStuckNoticeHead: Entry = {
+  synopsis: '',
+  async print(args, context) {
+    const entry = 'deliveryStuckNoticeHead'
+    expectArguments(entry, args, [])
+    const build = await packageFunction<typeof import('../../../src/delivery-notices.ts').buildDeliveryStuckNotice>(context, 'delivery-notices.ts', 'buildDeliveryStuckNotice')
+    const forms = [1, 2].map(count => builtString(entry, build('fixture', 'fixture', count, 0, 'mcp', 1)))
+    const head = commonHead(forms)
+    if (!head || forms.some(form => form === head)) fail(PRINTER_FAIL_EXIT, `${entry}: notice count span unavailable`)
+    return head
   },
 }
 const sharedMessagesWaitingPost: Entry = {
@@ -6127,9 +6150,20 @@ const ENTRIES: Readonly<Record<string, Entry>> = joinEntryTables({
     },
   },
   buildMessageAbandonedNotice: builderEntry('delivery-notices.ts', 'buildMessageAbandonedNotice', ['persona-ref', 'sender']),
+  buildMessageAbandonedNoticeMayStillArrive: {
+    synopsis: '<persona-ref> <sender>',
+    async print(args, context) {
+      const entry = 'buildMessageAbandonedNoticeMayStillArrive'
+      expectArguments(entry, args, ['persona-ref', 'sender'])
+      const build = await packageFunction<typeof import('../../../src/delivery-notices.ts').buildMessageAbandonedNotice>(context, 'delivery-notices.ts', 'buildMessageAbandonedNotice')
+      return builtString(entry, build(args[0], args[1], true))
+    },
+  },
   MESSAGE_NOT_TAKEN_IN: constantEntry('persona-diagnostics.ts', 'MESSAGE_NOT_TAKEN_IN'),
   MESSAGE_RETYPED: constantEntry('persona-diagnostics.ts', 'MESSAGE_RETYPED'),
   MESSAGE_ABANDONED: constantEntry('persona-diagnostics.ts', 'MESSAGE_ABANDONED'),
+  DELIVERY_STUCK: constantEntry('persona-diagnostics.ts', 'DELIVERY_STUCK'),
+  deliveryStuckNoticeHead,
   buildSharedStateUnresolvedNotice,
   buildSharedStateUnresolvedLine,
   buildSharedStateRecoveredNotice,
@@ -6320,6 +6354,7 @@ const ENTRIES: Readonly<Record<string, Entry>> = joinEntryTables({
   meetsPhase1Floor: phase1Floor,
   // Scenario 24 (test-26-fmk-timing-settings.sh).
   AD_SETTINGS_LOG_PREFIX: constantEntry('ad-settings.ts', 'AD_SETTINGS_LOG_PREFIX'),
+  AD_STATE_SETTLE_MAX_MS: constantEntry('ad-settings.ts', 'AD_STATE_SETTLE_MAX_MS'),
   buildAdSettingsValuesLine: adSettingsValuesLine,
   AD_TMUX_KEYS: adTmuxKeys,
   pendingGraceMinimumSeconds: graceMinimum,

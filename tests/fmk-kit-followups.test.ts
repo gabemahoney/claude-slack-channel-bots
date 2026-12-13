@@ -4,6 +4,10 @@ import { spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
+import {
+  AGENT_DELIVERY_VERSION, AGENT_DELIVERY_RC_VERSION, AGENT_DELIVERY_LATER_PATCH,
+  AGENT_DELIVERY_LATER_MINOR, PRE_AGENT_DELIVERY_AD_VERSION,
+} from './test-helpers/agent-director-versions.ts'
 import { assertNoLeak, BOT_TOKEN_PREFIX, fakeToken, sentinelInMessage, writtenFile } from './test-helpers/credentials.ts'
 import {
   conflictLatchSetLine, latchRowStateRead, LATCH_CASE_LAUNCH_START_NOT_RECORDED,
@@ -31,6 +35,29 @@ function run(script: string) {
     return result
   } finally { rmSync(root, { recursive: true, force: true }) }
 }
+
+const deliveryPatch = AGENT_DELIVERY_LATER_PATCH.split('.').map(Number)
+test.each([
+  [AGENT_DELIVERY_VERSION, 0],
+  [AGENT_DELIVERY_RC_VERSION, 0],
+  [AGENT_DELIVERY_LATER_PATCH, 0],
+  [[deliveryPatch[0], deliveryPatch[1], deliveryPatch[2]! + 1].join('.'), 0],
+  [AGENT_DELIVERY_LATER_MINOR, 0],
+  [PRE_AGENT_DELIVERY_AD_VERSION, 1],
+] as const)('test 75 runtime qualification on %s exits %s', (version, status) => {
+  const source = readFileSync(join(integration, 'test-75-fmk-agent-delivery-upgrade.sh'), 'utf8')
+  const check = source.match(/^CLIENT_RECORD=.*\n([^\n]+)/m)![1]!
+  const result = run([
+    declaration(scenario, 'ad_release_at_least'),
+    'CLIENT_RECORD="$SCENARIO_ROOT/release.json" SCENARIO_FIXTURES=fixtures',
+    `printf '%s\\n' ${quote(JSON.stringify({ version }))} > "$CLIENT_RECORD"`,
+    // Only the image-only value printer is substituted; run the actual
+    // qualification line and comparison helper with the exported floor.
+    `bun() { [[ "$#" == 2 && "$1" == "$SCENARIO_FIXTURES/fmk-texts.ts" && "$2" == AGENT_DELIVERY_FLOOR_VERSION ]] || return 1; printf '%s' ${quote(AGENT_DELIVERY_VERSION)}; }`,
+    check,
+  ].join('\n'))
+  expect(result.status, result.stderr).toBe(status)
+})
 
 test.each([
   { release: '0.18.0', count: 1, status: 0 },
@@ -96,21 +123,23 @@ test.each(['latched', 'relatched', 'leftover', 'other-persona'] as const)('test 
   }
 })
 
-type SweepGetFault = 'none' | 'missing' | 'duplicate' | 'before-list' | 'position-before-list' | 'wrong-parent' | 'wrong-id' | 'at-list' | 'at-latch' | 'only-after-latch' | 'other-call-before-latch' | 'list-after-latch'
+type SweepGetFault = 'none' | 'missing' | 'duplicate' | 'before-list' | 'position-before-list' | 'wrong-parent' | 'wrong-id' | 'at-list' | 'at-latch' | 'only-after-latch' | 'other-call-before-latch' | 'list-after-latch' | 'confirmation-position' | 'confirmation-time'
 
 /** Execute only the real ordering assertion over synthetic shim rows; no scenario/AD/tmux execution. */
 function sweepLatchOrdering(key: 'labelnote' | 'nostart', fault: SweepGetFault) {
   const source = readFileSync(join(integration, 'test-23-fmk-latch-recheck.sh'), 'utf8')
-  const id = `cscb_${key}`
+  const id = `cscb_${key}`, expectedGets = key === 'nostart' ? 2 : 1
   const row = (pos: number, time: string, parent = 42, verb = 'get', args = `--instance-id ${id}`) => [pos, time, parent, verb, id, args].join('\t')
   const early = row(fault === 'before-list' || fault === 'position-before-list' ? 9 : 11,
     fault === 'before-list' ? '1.900000' : fault === 'at-list' ? '2.000000' : fault === 'at-latch' ? '3.000000' : '2.500000',
     fault === 'wrong-parent' ? 99 : 42, 'get', `--instance-id ${fault === 'wrong-id' ? `${id}_other` : id}`)
+  const beforeLatch = [early, ...(expectedGets === 2 ? [row(fault === 'confirmation-position' ? 11 : 12,
+    fault === 'confirmation-time' ? '2.400000' : '2.600000')] : [])]
   const rows = [
-    ...(['missing', 'only-after-latch'].includes(fault) ? [] : [early]),
-    ...(fault === 'duplicate' ? [row(12, '2.600000')] : []),
-    ...(fault === 'other-call-before-latch' ? [row(12, '2.700000', 42, 'send-keys')] : []),
-    ...(fault === 'missing' ? [] : [row(13, '3.500000')]),
+    ...(fault === 'only-after-latch' ? [] : fault === 'missing' ? beforeLatch.slice(0, expectedGets - 1) : beforeLatch),
+    ...(fault === 'duplicate' ? [row(11 + expectedGets, '2.650000')] : []),
+    ...(fault === 'other-call-before-latch' ? [row(11 + expectedGets, '2.700000', 42, 'send-keys')] : []),
+    ...(fault === 'missing' ? [] : [row(12 + expectedGets, '3.500000')]),
   ].join('\n')
   return run([
     'TEST_NAME=fixture SLACK_STATE_DIR="$SCENARIO_ROOT" LATCH_PID=42 LATCH_LIFE_MARK=0',
@@ -131,32 +160,42 @@ function sweepLatchOrdering(key: 'labelnote' | 'nostart', fault: SweepGetFault) 
   ].join('\n'))
 }
 
-test.each(['labelnote', 'nostart'] as const)('test 23 %s sweep latch requires one Full Row get and retains the list timer', key => {
+test.each(['labelnote', 'nostart'] as const)('test 23 %s sweep latch requires its exact Full Row get count and retains the list timer', key => {
   const result = sweepLatchOrdering(key, 'none')
   expect(result.status).toBe(0)
-  expect(result.stdout).toContain('accepted Full Row get')
-  expect(result.stdout).toContain('shim line 11 (2.500), parent 42')
+  const count = key === 'nostart' ? 2 : 1
+  expect(result.stdout).toContain(`accepted ${count} Full Row get(s) of cscb_${key}, last at shim line ${10 + count} (${count === 2 ? '2.600' : '2.500'}), parent 42`)
   expect(result.stdout).toContain('anchor=2000000')
 })
 
 const SWEEP_GET_FAULTS: ReadonlyArray<readonly [SweepGetFault, string]> = [
-  ['missing', 'no bot-server Full Row get'],
-  ['duplicate', 'more than one CSCB get'],
+  ['missing', 'expected exactly'],
+  ['duplicate', 'CSCB get(s)'],
   ['before-list', 'not strictly after its sweep list'],
   ['position-before-list', 'not strictly after its sweep list'],
-  ['wrong-parent', "not the bot server's one Full Row get"],
-  ['wrong-id', "not the bot server's one Full Row get"],
+  ['wrong-parent', "not a bot-server Full Row get with --instance-id"],
+  ['wrong-id', "not a bot-server Full Row get with --instance-id"],
   ['at-list', 'not strictly after its sweep list'],
   ['at-latch', 'not strictly after its sweep list'],
-  ['only-after-latch', 'no bot-server Full Row get'],
-  ['other-call-before-latch', "not the bot server's one Full Row get"],
+  ['only-after-latch', 'expected exactly'],
+  ['other-call-before-latch', "not a bot-server Full Row get with --instance-id"],
   ['list-after-latch', 'no CSCB list of the bot server'],
 ]
 
 test.each((['labelnote', 'nostart'] as const).flatMap(key => SWEEP_GET_FAULTS.map(([fault, reason]) => [key, fault, reason] as const)))('test 23 %s sweep latch rejects %s', (key, fault, reason) => {
   const result = sweepLatchOrdering(key, fault)
   expect(result.status).toBe(1)
-  expect(result.stderr).toContain(reason)
+  const count = key === 'nostart' ? 2 : 1
+  const exactReason = fault === 'missing' ? `${count - 1} bot-server Full Row get(s) of cscb_${key} between sweep list and latch, expected exactly ${count}`
+    : fault === 'only-after-latch' ? `0 bot-server Full Row get(s) of cscb_${key} between sweep list and latch, expected exactly ${count}`
+    : fault === 'duplicate' ? `more than ${count} CSCB get(s) of cscb_${key} before its latch` : reason
+  expect(result.stderr).toContain(exactReason)
+})
+
+test.each(['confirmation-position', 'confirmation-time'] as const)('test 23 nostart rejects %s before the initial get', fault => {
+  const result = sweepLatchOrdering('nostart', fault)
+  expect(result.status).toBe(1)
+  expect(result.stderr).toContain('the confirmation get of cscb_nostart does not follow its initial Full Row get')
 })
 
 test.each(['0.18.0', '0.17.4'])('test 19 leg G reads its pending launch without contaminating attribution on %s', release => {
@@ -443,7 +482,7 @@ function bringup({ late = false, read = '145.000000', noAnchor = false, stamp = 
     writeFileSync(join(root, 'scenario', 'server.log'), `[${stamp}] ${latch('session')}\n`)
     return run(root, [
       'TEST_NAME=fixture LATCH_PID=42 LATCH_LIFE_MARK=0 START_WAIT_S=1 INTERVAL_US=45000000 INTERVAL_S=45 SETTLE_S=30',
-      'SLACK_STATE_DIR="$SCENARIO_ROOT" SCENARIO_SEP=$\'\\034\' OI_KEY=ownid PN_KEY=panegone MIN_LATCHED_ROUNDS=2 CALL_NONE=none',
+      'SLACK_STATE_DIR="$SCENARIO_ROOT" SCENARIO_SEP=$\'\\034\' OI_KEY=ownid PN_KEY=panegone NS_KEY=nostart MIN_LATCHED_ROUNDS=2 CALL_NONE=none',
       'CALL_RESUME=resume CALL_PLAIN_SPAWN=plain-spawn CALL_REUSE_SPAWN=reuse-spawn CALL_PROBE=probe CALL_PENDING_READ=pending-read',
       'declare -A PERSONA_ID=([otherstore]=cscb_otherstore) CASE_OF=([otherstore]=another-store) OP_OF=([otherstore]=resume)',
       'declare -A LATCH_ROW_OF=([otherstore]=ended) REFUSED_OF=([otherstore]=resume) LATCH_MARK=() LATCH_US=() LATCH_SET_US=() SESSION_OF=() ROUNDS_FROM=()',

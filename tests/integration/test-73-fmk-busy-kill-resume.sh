@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # ci-requires: test-1
 # Investigation B, Leg A: actual covered stub/AD custody, no CSCB server/model.
+# The 20-delay sweep preserves legacy late-watch/startup-retry coverage; with
+# settings matcher watches it delays first poll while retaining setup's baseline.
 set -euo pipefail
 TEST_NAME=test-73-fmk-busy-kill-resume
 source "$(dirname "$0")/lib/scenario.sh"

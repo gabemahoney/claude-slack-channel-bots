@@ -10,13 +10,14 @@ import * as planApi from '../scripts/sched-lanes/plan.ts'
 import { assertCoverage, commitModules, fullCommit, jobTimeout, makePlan, selectedParts, type Plan } from '../scripts/sched-lanes/plan.ts'
 import { archiveCommit, prepareContexts, treeDigest, baseDockerfile, imageDockerfile, pidBoundEntrypoint, preparationEnv } from '../scripts/sched-lanes/context.ts'
 import { jobContext, jobName, newState, placementProblem, recordedIsolation, runJobs, saveJson, submitArgs, type RunState, type Scheduler, type Status } from '../scripts/sched-lanes/scheduler.ts'
-import { admitAndRun, collect, execute, hasRedaction, parseArgs, parseMergeArgs, runSchedLanes, writeVerdict } from '../scripts/sched-lanes/sched-lanes.ts'
+import { admitAndRun, collect, execute, hasRedaction, parseArgs, parseMergeArgs, runSchedLanes, strictLatestAd, writeVerdict } from '../scripts/sched-lanes/sched-lanes.ts'
 import { mergeVerdict, laneProblems, type Evidence } from '../scripts/sched-lanes/verdict.ts'
 import { burstIntegrityProblems } from '../scripts/sched-lanes/integrity.ts'
-import { CODEX_CI_ARGS, collectCollab, readCollabEvidence, proveCollabCommit, COLLAB_PROOF_PATHS, remoteDirectory, scanCopiedFiles, sshArgs, startCollab } from '../scripts/sched-lanes/collab1.ts'
+import { CODEX_CI_ARGS, collectCollab, readCollabEvidence, proveCollabCommit, COLLAB_PROOF_PATHS, remoteDirectory, scanCopiedFiles, sshArgs, stageCollabKit, startCollab } from '../scripts/sched-lanes/collab1.ts'
 import { buildBase, remoteFailureReason, requireKeylessEnvironment, verifyModel } from '../scripts/sched-lanes/collab1-remote.ts'
 import { runCollabPart } from '../scripts/sched-lanes/collab1-part.ts'
 import { makeResults } from './test-helpers/ci-run.ts'
+import { adJson, makeAdLatestFixture, AD_FIXTURE_OTHER_VERSION } from './test-helpers/ad-latest.ts'
 import { scrubDiagnosticText } from './real-agent/ai-failure-diagnostics.ts'
 import { BURST_HOSTS, BURST_HOST_MUTEX, BURST_ISOLATION, BURST_PARALLEL_LIMIT, CODEX_MODEL, PARTS, type BurstIsolation } from '../scripts/sched-lanes/settings.ts'
 import { assertNoLeak, fakeToken, writtenFile } from './test-helpers/credentials.ts'
@@ -26,6 +27,42 @@ import { COVERED_AD_RC_VERSION, COVERED_AD_VERSION, MIN_CLAUDE_CODE_VERSION, LIV
 
 const repo = resolve(import.meta.dir, '..'), modules = { ci, matrix, codex }, sha = 'a'.repeat(40)
 const roots: string[] = []
+const fixtureSeeds = new Map<string, string>()
+const fixtureSeedBuilds = new Map<string, number>()
+const fixtureSeedDigests = new Map<string, string>()
+const seedRoots: string[] = []
+
+function fixtureSeed(key: string, build: (root: string) => void): string {
+  const cached = fixtureSeeds.get(key)
+  if (cached) return cached
+  const count = (fixtureSeedBuilds.get(key) ?? 0) + 1
+  fixtureSeedBuilds.set(key, count)
+  expect(count, `fixture seed rebuilt: ${key}`).toBe(1)
+  const root = mkdtempSync(join(tmpdir(), 'sched-lanes-seed-'))
+  seedRoots.push(root)
+  build(root)
+  fixtureSeedDigests.set(root, treeDigest(root))
+  fixtureSeeds.set(key, root)
+  return root
+}
+function copyFixtureSeed(source: string, destination: string) {
+  // cpSync copies file contents, including .git; writable copies never share
+  // hardlinked files with an immutable seed or another case.
+  cpSync(source, destination, { recursive: true })
+  const file = ['package.json', '.git/HEAD', 'HEAD', 'repo/package.json'].find(name => existsSync(join(source, name)))
+  if (file) {
+    const original = statSync(join(source, file)), copy = statSync(join(destination, file))
+    expect(copy.ino === original.ino && copy.dev === original.dev).toBe(false)
+    expect(copy.nlink).toBe(1)
+  }
+}
+afterAll(() => {
+  try {
+    for (const [key, count] of fixtureSeedBuilds) expect(count, `fixture seed rebuilt: ${key}`).toBe(1)
+    for (const [root, digest] of fixtureSeedDigests) expect(treeDigest(root), 'fixture seed mutated').toBe(digest)
+  }
+  finally { for (const root of seedRoots.splice(0)) rmSync(root, { recursive: true, force: true }) }
+})
 const goodCollab = { problems: [], results: [] }
 const ISOLATIONS: BurstIsolation[] = ['exclusive-parallel', 'exclusive-serial', 'exclusive-per-host', 'shared-per-host']
 const UNPINNED_ISOLATIONS: BurstIsolation[] = ['exclusive-parallel', 'exclusive-serial']
@@ -33,6 +70,8 @@ const UNPINNED_ISOLATIONS: BurstIsolation[] = ['exclusive-parallel', 'exclusive-
 // Archive/pack/proof children allow 120 s; add 15 s (about 3x the measured max)
 // for remaining case work, scheduling, output and cleanup on a loaded host.
 const SLOW_DRIVER_CASE_TIMEOUT_MS = 120_000 + 15_000
+// Bound only a hung completion handshake; allow setup/launch their own guards.
+const COLLAB_LAUNCH_HANDSHAKE_TIMEOUT_MS = 10_000
 function scratch(): string { const root = mkdtempSync(join(tmpdir(), 'sched-lanes-test-')); roots.push(root); return root }
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }) })
 function plan(): Plan { return makePlan(repo, modules, { commit: sha, latest: '2.1.999', parts: [...PARTS], model: 'fixture/model', aiModel: 'fixture/ai', baseUrl: 'https://example.invalid' }) }
@@ -114,9 +153,12 @@ function editMatrix(tree: string, before: string, after: string) {
   writeFileSync(path, text.replace(before, after))
 }
 function growHeavyTree(tree: string) {
-  // The reference matrix already lists b.ozt's Tests 105-107; grow it by three
+  // The reference matrix already lists Tests 105-110; grow it by three
   // more synthetic scripts. Its planner plans HEAVY_SCRIPTS.slice(4), so the
-  // additions need no planner edit, as Tests 105-107 needed none.
+  // additions need no planner edit, as Tests 105-110 needed none.
+  // Nine gates + nine non-latency heavy scripts give 18 common invocations:
+  // omit Test 107 on the first pin, add latency + 7 x 3 AI trials on the
+  // second pin, then add these three fixture scripts to each: [20, 43, 21].
   const additions = [108, 109, 110].map(n => `test-${n}-fmk-real-fixture-${n}.sh`)
   editMatrix(tree, "  'test-107-fmk-real-legacy-input.sh',", "  'test-107-fmk-real-legacy-input.sh',\n" + additions.map(file => `  '${file}',`).join('\n'))
   expect(readFileSync(join(tree, 'scripts/real-agent-matrix.ts'), 'utf8')).toContain('...HEAVY_SCRIPTS.slice(4).map(')
@@ -487,7 +529,7 @@ describe('submit-once host lanes', () => {
     expect(f.submissions).toHaveLength(20)
     expect([...f.statuses.values()].every(status => status.terminal && status.exit_code === null && status.build_exit_code === 22)).toBe(true)
   })
-  test('strict latest failure precedes every submit; success runs once across resume', async () => {
+  test('pinned AD failure precedes every submit; success runs once across resume', async () => {
     const s = state(), output = scratch(), f = fake(s, output); s.latestChecked = false
     let checks = 0
     await expect(admitAndRun(output, repo, s, f.scheduler, () => {}, async () => { checks++; throw new Error('stale AD') })).rejects.toThrow('stale AD')
@@ -495,6 +537,57 @@ describe('submit-once host lanes', () => {
     await admitAndRun(output, repo, s, f.scheduler, () => {}, async () => { checks++ })
     await admitAndRun(output, repo, s, f.scheduler, () => {}, async () => { throw new Error('second lookup') })
     expect(checks).toBe(2)
+  })
+})
+
+describe('b.gwp pinned AD scheduler admission', () => {
+  async function fixture(prerelease = false) {
+    const tree = scratch(), f = makeAdLatestFixture({ prerelease })
+    mkdirSync(join(tree, 'scripts/lib'), { recursive: true })
+    mkdirSync(join(tree, 'docker'))
+    writeFileSync(join(tree, 'docker/Dockerfile.test.base'), f.sources.dockerfile)
+    writeFileSync(join(tree, 'package.json'), f.sources.packageJson)
+    writeFileSync(join(tree, 'bun.lock'), f.sources.lockfile)
+    // Retain the caller's dynamic import and the real check. Only its network
+    // and clock are replaced, in this scratch tree's adapter module.
+    const libPath = join(tree, 'scripts/lib/ad-latest.ts')
+    writeFileSync(libPath, `
+import { checkLatestAd as check, parseAdPins, formatAdCheckError } from ${JSON.stringify(join(repo, 'scripts/lib/ad-latest.ts'))}
+import { makeAdLatestFixture } from ${JSON.stringify(join(repo, 'tests/test-helpers/ad-latest.ts'))}
+import { createFakeClock } from ${JSON.stringify(join(repo, 'tests/test-helpers/fake-clock.ts'))}
+export { parseAdPins, formatAdCheckError }
+export const f = makeAdLatestFixture({ prerelease: ${prerelease} })
+export const fetchReleasedAd = f.fetchAd
+export const checkLatestAd = pins => check(pins, { fetchAd: f.fetchAd, clock: createFakeClock() })
+`)
+    const lib: { f: ReturnType<typeof makeAdLatestFixture> } = await import(libPath)
+    return { tree, f: lib.f }
+  }
+
+  test.each([true, false])('admits pinned prerelease=%s while npm latest is older', async prerelease => {
+    const { tree, f } = await fixture(prerelease)
+    if (!prerelease) f.routes.set(f.latestUrls.release, { status: 200, body: adJson(f.release) })
+    await strictLatestAd(tree)
+    expect(f.requests.map(r => r.url)).toEqual([f.urls.release, f.urls.npm, f.urls.ref, f.urls.tag, f.urls.installer, f.urls.tarball])
+    assertNoLeak({ requests: f.requests.map(r => r.url) })
+  })
+
+  test.each(['release', 'npm', 'pins'] as const)('%s mismatch names pinned AD admission and stops before submission', async key => {
+    const { tree, f } = await fixture()
+    if (key === 'pins') writeFileSync(join(tree, 'package.json'), f.sources.packageJson.replace(f.pins.clientVersion, AD_FIXTURE_OTHER_VERSION))
+    else f.routes.set(f.urls[key], { status: 200, body: adJson(key === 'release'
+      ? { ...f.release, tag_name: `v${AD_FIXTURE_OTHER_VERSION}` }
+      : { ...f.npm, version: AD_FIXTURE_OTHER_VERSION }) })
+    const s = state(), output = scratch(), calls: string[] = []
+    s.latestChecked = false
+    let caught: unknown
+    try { await admitAndRun(output, tree, s, forbiddenScheduler(calls), () => {}) } catch (error) { caught = error }
+    expect(caught).toBeInstanceOf(Error)
+    expect((caught as Error).message).toBe('Pinned AD admission: ' + (key === 'pins'
+      ? 'PACKAGE_PIN_MISMATCH: pins' : key === 'release' ? 'METADATA_INVALID: github-release: tag_name' : 'METADATA_INVALID: npm-metadata: version'))
+    expect(s.latestChecked).toBe(false)
+    expect(calls).toEqual([])
+    assertNoLeak(caught)
   })
 })
 
@@ -519,7 +612,7 @@ describe('fail-closed merge', () => {
     expect(mergeVerdict(root, p, rows, modules, goodCollab, saved).parts.bursts).toBe('FAIL')
     assertNoLeak(delegated)
   })
-  test('all 18 scripts and 73 invocation records pass; every subset fails overall', () => {
+  test('all 18 burst scripts and 84 heavy invocation records pass; every subset fails overall', () => {
     const p = plan(), output = scratch(), e = evidence(p, output)
     expect(mergeVerdict(output, p, e, modules, goodCollab, identity(p)).outcome).toBe('PASS')
     for (const parts of [selectedParts('bursts'), selectedParts('bursts,heavy'), selectedParts('heavy')]) {
@@ -802,6 +895,17 @@ describe('scheduler evidence collection', () => {
 })
 
 describe('clean commit and collab1 operator boundary', () => {
+  test('collab1 staged real kit loads in a separate bun process', () => {
+    const root = scratch(), kit = join(root, 'kit')
+    stageCollabKit(repo, kit)
+    const loaded = Bun.spawnSync([process.execPath, '-e', 'await import(process.argv[1]); process.stdout.write("loaded\\n")', join(kit, 'collab1-remote.ts')], {
+      cwd: root, env: hostSafeChildEnv(root, { tools: [] }), stdout: 'pipe', stderr: 'pipe', timeout: 5000,
+    })
+    assertNoLeak({ stdout: loaded.stdout, stderr: loaded.stderr })
+    expect(loaded.exitCode).toBe(0)
+    expect(loaded.stdout.toString()).toBe('loaded\n')
+    expect(loaded.stderr.toString()).toBe('')
+  })
   test('archive imports and contexts use the commit, excluding uncommitted kit/source', async () => {
     const root = scratch()
     const commit = fixtureGit(repo, root, 'rev-parse', 'HEAD'), tree = archiveCommit(repo, commit, root)
@@ -874,7 +978,7 @@ describe('clean commit and collab1 operator boundary', () => {
     await startCollab({ async call(argv) { calls.push(argv); return { code: 0, text: '' } } }, remote, new Uint8Array(), '/fixture/kit', sha)
     const runner = `umask 022; export PATH="$HOME/.local/bin:$PATH"; exec bun "$HOME/${remote}/kit/collab1-remote.ts" "$HOME/${remote}" ${sha} ${CODEX_MODEL}`
     const launch = calls[2]![2]!
-    expect(launch).toBe(`chmod -R u=rwX,go=rX '${remote}/kit' && (nohup bash -lc '${runner}' >/dev/null 2>&1 </dev/null &)`)
+    expect(launch).toBe(`chmod -R u=rwX,go=rX '${remote}/kit' && (umask 077; nohup bash -lc '${runner}' >'${remote}/launch.log' 2>&1 </dev/null &)`)
     const syntax = Bun.spawnSync(['bash', '-n'], { stdin: Buffer.from(launch), env: hostSafeChildEnv(root, { tools: ['bash'] }), stdout: 'pipe', stderr: 'pipe', timeout: 5000 })
     expect(syntax.exitCode).toBe(0)
     // With no uploaded kit, permission preparation must fail before any launch.
@@ -907,6 +1011,94 @@ describe('clean commit and collab1 operator boundary', () => {
     expect(source).toContain('mkdirSync(evidence, { recursive: true, mode: 0o700 })')
     expect(source).toContain("writeFileSync(join(root, 'manifest.json.tmp'), JSON.stringify(manifest) + '\\n', { mode: 0o600 })")
     assertNoLeak({ calls, observations: [syntax, missing, fixed, launched].map(r => ({ stdout: r.stdout, stderr: r.stderr })), mask: writtenFile(join(root, 'runner-mask')), args: writtenFile(join(root, 'runner-args')) })
+  })
+  test.skipIf(!mkfifoAvailable())('collab1 captured launch keeps failing bun output in a private remote launch.log (requires mkfifo)', async () => {
+    const root = scratch(), remote = remoteDirectory(sha, '1234567890abcdef'), calls: string[][] = []
+    const runDir = join(root, remote), bin = join(root, '.local/bin'), shims = join(root, 'shims')
+    mkdirSync(join(runDir, 'kit'), { recursive: true, mode: 0o700 })
+    mkdirSync(bin, { recursive: true }); mkdirSync(shims)
+    const finished = join(root, 'finished')
+    makeFifo(finished)
+    const token = fakeToken('', 'pre-start-failure')
+    writeFileSync(join(root, 'fake-output'), token, { mode: 0o600 })
+    writeFileSync(join(bin, 'bun'), '#!/bin/sh\ncat "$HOME/fake-output"\ncat "$HOME/fake-output" >&2\nprintf "finished\\n" > "$HOME/finished"\nexit 1\n', { mode: 0o755 })
+    // Preserve the scratch HOME instead of reading the host's login profiles.
+    writeFileSync(join(shims, 'bash'), '#!/bin/sh\n[ "$1" = "-lc" ] || exit 90\nexec /bin/bash -c "$2"\n', { mode: 0o755 })
+    await startCollab({ async call(argv) { calls.push(argv); return { code: 0, text: '' } } }, remote, new Uint8Array(), '/fixture/kit', sha)
+    const launched = Bun.spawnSync(['/bin/bash', '-c', calls[2]![2]!], {
+      cwd: root, env: hostSafeChildEnv(root, { tools: ['chmod', 'nohup', 'cat'], pathDirs: [shims] }), stdout: 'pipe', stderr: 'pipe', timeout: 5000,
+    })
+    expect(launched.exitCode).toBe(0)
+    const completed = Bun.spawnSync(['cat', finished], {
+      env: hostSafeChildEnv(root, { tools: ['cat'] }), stdout: 'pipe', stderr: 'pipe', timeout: COLLAB_LAUNCH_HANDSHAKE_TIMEOUT_MS,
+    })
+    assertNoLeak({ calls, stdout: launched.stdout, stderr: launched.stderr, completion: { stdout: completed.stdout, stderr: completed.stderr } })
+    expect(completed.exitCode).toBe(0)
+    expect(completed.stdout.toString()).toBe('finished\n')
+    expect(completed.stderr.toString()).toBe('')
+    const log = join(runDir, 'launch.log')
+    expect(existsSync(log)).toBe(true)
+    expect(statSync(runDir).mode & 0o777).toBe(0o700)
+    expect(statSync(log).mode & 0o777).toBe(0o600)
+    expect(readFileSync(log, 'utf8').split(token).length - 1).toBe(2)
+    expect(readdirSync(runDir).sort()).toEqual(['kit', 'launch.log'])
+  }, COLLAB_LAUNCH_HANDSHAKE_TIMEOUT_MS + 15_000)
+  test.each([
+    ['never started', false, null, 125, 8],
+    ['started and unfinished', true, null, 124, 1920],
+    ['started then completed', true, 10, 0, 10],
+    ['manifest at startup deadline', false, 8, 0, 8],
+    ['manifest already present', false, 0, 0, 0],
+  ] as const)('collab1 wait executes in bash: %s', async (_name, started, manifestAt, code, polls) => {
+    const root = scratch(), remote = remoteDirectory(sha, '1234567890abcdef'), calls: string[][] = []
+    const runDir = join(root, remote), manifest = '{"done":true}'
+    mkdirSync(runDir, { recursive: true })
+    if (started) writeFileSync(join(runDir, 'started'), '')
+    if (manifestAt === 0) writeFileSync(join(runDir, 'manifest.json'), manifest)
+    await expect(collectCollab({ async call(argv) { calls.push(argv); return { code: 255, text: '' } } }, remote, root)).rejects.toThrow()
+    // Only sleep is accelerated; execute the actual captured wait unchanged.
+    const sleep = `polls=0; sleep() { test "$1" = 15 || exit 99; polls=$((polls + 1)); printf '%s' "$polls" > polls; if test "$polls" = ${manifestAt ?? -1}; then printf '%s' '${manifest}' > '${remote}/manifest.json'; fi; }; `
+    const waited = Bun.spawnSync(['bash', '-c', sleep + calls[0]![2]!], {
+      cwd: root, env: hostSafeChildEnv(root, { tools: ['bash', 'seq', 'cat'] }), stdout: 'pipe', stderr: 'pipe', timeout: 5000,
+    })
+    assertNoLeak({ calls, stdout: waited.stdout, stderr: waited.stderr })
+    expect(waited.exitCode).toBe(code)
+    expect(waited.stdout.toString()).toBe(code === 0 ? manifest : '')
+    expect(waited.stderr.toString()).toBe('')
+    expect(existsSync(join(root, 'polls')) ? Number(readFileSync(join(root, 'polls'), 'utf8')) : 0).toBe(polls)
+    expect(calls).toHaveLength(1)
+    expect(calls[0]![2]).not.toContain('launch.log')
+  })
+  test.each([125, 124, 255, 1])('collab1 collection maps transport exit %s without returning remote text', async code => {
+    const root = scratch(), calls: string[][] = [], token = fakeToken('', 'wait-failure')
+    let caught: unknown
+    try { await collectCollab({ async call(argv) { calls.push(argv); return { code, text: token } } }, remoteDirectory(sha, '1234567890abcdef'), root) }
+    catch (error) { caught = error }
+    assertNoLeak({ caught, calls, output: writtenFile(root) })
+    expect(caught).toBeInstanceOf(Error)
+    expect((caught as Error).message).toBe(code === 125
+      ? 'collab1 runner never started; read launch.log in its run directory on collab1'
+      : 'collab1 unreachable or unfinished; verify operator SSH host key/bastion, then resume')
+    expect(calls).toHaveLength(1)
+    expect(readdirSync(root)).toEqual([])
+  })
+  test('collab1-part reports never-started refusal on stdout and failure.json without remote output', async () => {
+    const output = scratch(), tree = join(output, 'collab1-upload/tree'), calls: string[][] = []
+    mkdirSync(tree, { recursive: true })
+    const record = { commit: sha, remote: remoteDirectory(sha, '1234567890abcdef'), phase: 'started', treeHash: treeDigest(tree) }
+    saveJson(join(output, 'collab1-state.json'), record)
+    const token = fakeToken('', 'never-started-transport')
+    const result = await capturedDriver(output, () => runCollabPart([sha, '--output', output, '--resume'], {
+      async call(argv) { calls.push(argv); return { code: 125, text: token } },
+    }))
+    assertNoLeak({ result, calls, output: writtenFile(output) })
+    const reason = 'collab1 runner never started; read launch.log in its run directory on collab1'
+    expect(result).toEqual({ code: 1, stdout: `SCHED-LANES-COLLAB1 FAIL ${sha} ${reason}\n`, stderr: '' })
+    expect(JSON.parse(readFileSync(join(output, 'collab1-failure.json'), 'utf8'))).toEqual({ commit: sha, outcome: 'FAIL', reason })
+    expect(JSON.parse(readFileSync(join(output, 'collab1-state.json'), 'utf8'))).toEqual(record)
+    expect(calls).toHaveLength(1)
+    expect(calls[0]!.slice(0, 2)).toEqual(['ssh', 'gmahoney-collab1'])
+    expect(readdirSync(output).sort()).toEqual(['collab1-failure.json', 'collab1-state.json', 'collab1-upload'])
   })
   test('collection resumes the existing remote run without launching or copying an unsafe export', async () => {
     const root = scratch(), calls: string[][] = [], remote = remoteDirectory(sha, '1234567890abcdef')
@@ -1046,26 +1238,60 @@ function configureFixtureGit(tree: string, home: string) {
   fixtureGit(tree, home, 'config', 'user.email', 'test@example.invalid')
   fixtureGit(tree, home, 'config', 'commit.gpgsign', 'false')
 }
+function archiveFixtureCopy(sourceRepo: string, commit: string, root: string): string {
+  const seed = fixtureSeed(`archive:${commit}`, output => { archiveCommit(sourceRepo, commit, output) })
+  copyFixtureSeed(seed, root)
+  return join(root, 'tree')
+}
+function committedFixtureSeed(kind: string, commit: string, edit: (tree: string) => void): string {
+  return fixtureSeed(`committed:${kind}:${commit}`, root => {
+    const tree = archiveFixtureCopy(repo, commit, root), home = join(root, 'git-home')
+    mkdirSync(home)
+    edit(tree)
+    fixtureGit(tree, home, 'init', '-q'); configureFixtureGit(tree, home)
+    fixtureGit(tree, home, 'add', '.')
+    fixtureGit(tree, home, 'commit', '-q', '-m', `${kind} fixture\n\nCo-authored-by: Codex <noreply@openai.com>`)
+  })
+}
+function commitFixtureVariant(tree: string, home: string, kind: string): string {
+  // Key edited inputs by their staged bytes and modes, not a callback's source:
+  // test.each closures can have identical source and different captured values.
+  fixtureGit(tree, home, 'add', '-A')
+  const identity = fixtureGit(tree, home, 'write-tree')
+  if (identity === fixtureGit(tree, home, 'rev-parse', 'HEAD^{tree}')) return fixtureGit(tree, home, 'rev-parse', 'HEAD')
+  const seed = fixtureSeed(`variant:${kind}:${identity}`, root => {
+    fixtureGit(tree, home, 'commit', '-q', '-m', `${kind} fixture variant\n\nCo-authored-by: Codex <noreply@openai.com>`)
+    copyFixtureSeed(join(tree, '.git'), join(root, '.git'))
+  })
+  // The case already has the exact staged tree. Only its repository metadata
+  // needs the cached commit; every new object/index/ref remains case-local.
+  rmSync(join(tree, '.git'), { recursive: true })
+  copyFixtureSeed(join(seed, '.git'), join(tree, '.git'))
+  return fixtureGit(tree, home, 'rev-parse', 'HEAD')
+}
 type ProofFixture = { commit: string; driver: typeof import('../scripts/sched-lanes/sched-lanes.ts') }
 let cachedProofFixture: ProofFixture | undefined
 afterEach(() => { cachedProofFixture = undefined })
 async function proofCommitFixture(): Promise<ProofFixture> {
   if (cachedProofFixture) return cachedProofFixture
-  const root = scratch(), home = join(root, 'git-home'), tree = join(root, 'repo')
-  mkdirSync(home)
-  // The shared clone reads source objects through an alternate; all refs,
-  // index changes and new commit objects belong to this disposable repository.
-  fixtureGit(root, home, 'clone', '--shared', '--no-checkout', '--', repo, tree)
-  fixtureGit(tree, home, 'checkout', '--detach', 'HEAD')
-  configureFixtureGit(tree, home)
-  const head = fixtureGit(tree, home, 'rev-parse', 'HEAD')
-  fixtureGit(tree, home, 'commit', '--quiet', '--allow-empty', '-m', 'sched-lanes proof fixture')
-  const commit = fixtureGit(tree, home, 'rev-parse', 'HEAD')
+  const seed = fixtureSeed('proof', root => {
+    const home = join(root, 'git-home'), tree = join(root, 'repo')
+    mkdirSync(home)
+    // The shared clone reads source objects through an alternate; all refs,
+    // index changes and new commit objects belong to this disposable repository.
+    fixtureGit(root, home, 'clone', '--shared', '--no-checkout', '--', repo, tree)
+    fixtureGit(tree, home, 'checkout', '--detach', 'HEAD')
+    configureFixtureGit(tree, home)
+    fixtureGit(tree, home, 'commit', '--quiet', '--allow-empty', '-m', 'sched-lanes proof fixture\n\nCo-authored-by: Codex <noreply@openai.com>')
+    // execute() resolves its proof repository relative to its own kit location.
+    cpSync(join(repo, 'scripts/sched-lanes'), join(tree, 'scripts/sched-lanes'), { recursive: true })
+  })
+  const root = scratch(); copyFixtureSeed(seed, root)
+  const tree = join(root, 'repo'), home = join(root, 'git-home')
+  const commit = fixtureGit(tree, home, 'rev-parse', 'HEAD'), head = fixtureGit(tree, home, 'rev-parse', 'HEAD^')
   expect(commit).toMatch(/^[a-f0-9]{40}$/)
   expect(commit).not.toBe(head)
   fixtureGit(tree, home, 'diff', '--quiet', head, commit, '--', ...COLLAB_PROOF_PATHS)
-  // execute() resolves its proof repository relative to its own kit location.
-  cpSync(join(repo, 'scripts/sched-lanes'), join(tree, 'scripts/sched-lanes'), { recursive: true })
   const driver: ProofFixture['driver'] = await import(join(tree, 'scripts/sched-lanes/sched-lanes.ts'))
   cachedProofFixture = { commit, driver }
   return cachedProofFixture
@@ -1073,7 +1299,7 @@ async function proofCommitFixture(): Promise<ProofFixture> {
 
 async function driverFixture(editTree?: (tree: string) => void, recordedPlan?: Plan, sourceRepo = repo, inputCommit?: string) {
   const root = scratch()
-  const commit = inputCommit ?? fixtureGit(sourceRepo, root, 'rev-parse', 'HEAD'), tree = archiveCommit(sourceRepo, commit, root)
+  const commit = inputCommit ?? fixtureGit(sourceRepo, root, 'rev-parse', 'HEAD'), tree = archiveFixtureCopy(sourceRepo, commit, root)
   editTree?.(tree)
   const archived = await commitModules(tree)
   const p = recordedPlan ? { ...recordedPlan, commit } : makePlan(tree, archived, { commit, latest: '2.1.999', parts: [...PARTS], model: 'fixture/model', aiModel: 'fixture/ai', baseUrl: 'https://example.invalid' })
@@ -1136,20 +1362,20 @@ describe('derived heavy inventory regression', () => {
     const persisted: Plan = JSON.parse(readFileSync(join(output, 'plan.json'), 'utf8'))
     expect(persisted.commit).toBe(commit)
     expectHeavyContents(persisted, archived.matrix)
-    expect(persisted.jobs.filter(j => j.matrix).map(j => j.matrix!.invocations.length)).toEqual([17, 40, 18])
+    expect(persisted.jobs.filter(j => j.matrix).map(j => j.matrix!.invocations.length)).toEqual([20, 43, 21])
     expect(persisted.jobs.find(j => j.codex)!.codex!.invocations).toHaveLength(15)
     assertNoLeak({ plan: writtenFile(join(output, 'plan.json')), commands: writtenFile(join(output, 'commands.json')) })
   }, SLOW_DRIVER_CASE_TIMEOUT_MS)
   test('an archived matrix grown by three scripts plans exact contents and counts and passes the independent merge re-check', async () => {
     const { root, tree, p, archived } = await driverFixture(growHeavyTree)
     expectHeavyContents(p, archived.matrix)
-    expect(p.jobs.filter(j => j.matrix).map(j => j.matrix!.invocations.length)).toEqual([17, 40, 18])
+    expect(p.jobs.filter(j => j.matrix).map(j => j.matrix!.invocations.length)).toEqual([20, 43, 21])
     expect(p.jobs.find(j => j.codex)!.codex!.invocations).toHaveLength(15)
     const rows = evidence(p, root), verdict = mergeVerdict(root, p, rows, archived, goodCollab, identity(p))
     expect(verdict.outcome).toBe('PASS'); expect(verdict.heavy).toBe('PASS')
     const stdout = await checkedWriteVerdict(root, tree, p, verdict, rows, identity(p).packageSha256, goodCollab)
-    expect(stdout).toMatch(/REAL-AGENT-VERDICT PASS[^\n]*75 Claude[^\n]*15 Codex/)
-    expect(readFileSync(join(root, 'report.md'), 'utf8')).toMatch(/REAL-AGENT-VERDICT PASS[^\n]*75 Claude[^\n]*15 Codex/)
+    expect(stdout).toMatch(/REAL-AGENT-VERDICT PASS[^\n]*84 Claude[^\n]*15 Codex/)
+    expect(readFileSync(join(root, 'report.md'), 'utf8')).toMatch(/REAL-AGENT-VERDICT PASS[^\n]*84 Claude[^\n]*15 Codex/)
     // Merge must independently reject drift even if result rows agree with it.
     p.jobs.find(j => j.matrix)!.matrix!.invocations[0]!.trial = 2
     const changedRows = evidence(p, root)
@@ -1200,7 +1426,7 @@ describe('derived heavy inventory regression', () => {
     const run = () => runSchedLanes(action === 'merge' ? ['merge', root] : [commit, '--output', root, '--resume'], deps)
     const result = await capturedDriver(root, run)
     expect(result.code).toBe(0)
-    expect(result.stdout).toMatch(/REAL-AGENT-VERDICT PASS[^\n]*75 Claude[^\n]*15 Codex/)
+    expect(result.stdout).toMatch(/REAL-AGENT-VERDICT PASS[^\n]*84 Claude[^\n]*15 Codex/)
     p.jobs.find(j => j.matrix)!.matrix!.invocations[0]!.trial = 2
     saveJson(join(root, 'jobs.json'), s)
     const refused = await capturedDriver(root, run)
@@ -1249,16 +1475,22 @@ async function candidateFixture(edit?: (tree: string, dist: string) => void, opt
   for (const name of CANDIDATE_FILES.filter(name => optional || ['agent-director', 'client.tgz'].includes(name))) {
     writeFileSync(join(dist, name), `inert candidate fixture: ${name}\n`)
   }
-  // Different bytes from the checkout prove the script comes from the commit.
-  for (const name of ['docker/ad-candidate-overlay.sh', 'tests/integration/fixtures/install-candidate-client.sh']) {
-    writeFileSync(join(tree, name), readFileSync(join(tree, name), 'utf8') + '\n# archived candidate fixture\n')
+  const seed = committedFixtureSeed('candidate overlay', f.commit, base => {
+    // Different bytes from the checkout prove the script comes from the commit.
+    for (const name of ['docker/ad-candidate-overlay.sh', 'tests/integration/fixtures/install-candidate-client.sh']) {
+      writeFileSync(join(base, name), readFileSync(join(base, name), 'utf8') + '\n# archived candidate fixture\n')
+    }
+    cpSync(join(repo, 'scripts/sched-lanes'), join(base, 'scripts/sched-lanes'), { recursive: true })
+  })
+  // driverFixture already copied this commit's archive. Overlay only the kit,
+  // two marker files and independent git metadata from the committed seed.
+  copyFixtureSeed(join(seed, 'tree', '.git'), join(tree, '.git'))
+  for (const name of ['docker/ad-candidate-overlay.sh', 'tests/integration/fixtures/install-candidate-client.sh', 'scripts/sched-lanes']) {
+    cpSync(join(seed, 'tree', name), join(tree, name), { recursive: true })
   }
-  cpSync(join(repo, 'scripts/sched-lanes'), join(tree, 'scripts/sched-lanes'), { recursive: true })
   edit?.(tree, dist)
   const home = join(root, 'git-home'); mkdirSync(home)
-  fixtureGit(tree, home, 'init', '-q'); configureFixtureGit(tree, home)
-  fixtureGit(tree, home, 'add', '.'); fixtureGit(tree, home, 'commit', '-q', '-m', 'candidate overlay fixture')
-  const commit = fixtureGit(tree, home, 'rev-parse', 'HEAD')
+  const commit = commitFixtureVariant(tree, home, 'candidate overlay')
   const driver: typeof import('../scripts/sched-lanes/sched-lanes.ts') = await import(join(tree, 'scripts/sched-lanes/sched-lanes.ts'))
   const calls: string[] = [], scheduler: Scheduler = {
     async submit() { calls.push('submit'); throw new Error('candidate fixture forbids scheduler') },
@@ -1457,7 +1689,7 @@ describe('AD candidate overlay regression', () => {
     expect(f.mergeCalls).not.toContain('submit'); expect(f.mergeCalls).not.toContain('wait')
     assertNoLeak({ result, verdict, report })
   }, SLOW_DRIVER_CASE_TIMEOUT_MS)
-  test('candidate mode preserves strict latest admission before submissions', async () => {
+  test('candidate mode preserves pinned AD admission before submissions', async () => {
     const f = await candidateFixture(tree => {
       const path = join(tree, 'scripts/lib/ad-latest.ts'), source = readFileSync(path, 'utf8')
       const declaration = 'export function parseAdPins('
@@ -2421,28 +2653,21 @@ const TEN_GATE_FILES = [
   'test-71-fmk-real-memory.sh',
 ]
 const GATE_DISK_REFUSAL = 'Heavy inventory disk closure drift: missing, unlisted or unsafe script'
-let cachedTenGateFixture: { root: string; tree: string; commit: string } | undefined
-afterAll(() => { if (cachedTenGateFixture) rmSync(cachedTenGateFixture.root, { recursive: true, force: true }) })
 function tenGateFixture() {
-  if (cachedTenGateFixture) return cachedTenGateFixture
   // Keep the committed source until file teardown; each case edits its own
   // fresh archive, so no mutated matrix/module state is shared between tests.
-  const root = mkdtempSync(join(tmpdir(), 'sched-lanes-ten-gate-')), home = join(root, 'git-home')
-  mkdirSync(home)
-  const tree = archiveCommit(repo, NINE_GATE_COMMIT, root)
-  editMatrix(tree, "'downgrade'] as const", "'downgrade', 'memory'] as const")
-  editMatrix(tree, 'Expected exactly nine Claude real gate scripts', 'Expected exactly ten Claude real gate scripts')
-  cpSync(join(tree, 'tests/integration', TEN_GATE_FILES[0]!), join(tree, 'tests/integration', TEN_GATE_FILES[9]!))
-  cpSync(join(repo, 'scripts/sched-lanes'), join(tree, 'scripts/sched-lanes'), { recursive: true })
-  fixtureGit(tree, home, 'init', '-q'); configureFixtureGit(tree, home)
-  fixtureGit(tree, home, 'add', '.'); fixtureGit(tree, home, 'commit', '-q', '-m', 'ten-gate fixture')
-  const commit = fixtureGit(tree, home, 'rev-parse', 'HEAD')
-  cachedTenGateFixture = { root, tree, commit }
-  return cachedTenGateFixture
+  const root = committedFixtureSeed('ten-gate', NINE_GATE_COMMIT, tree => {
+    editMatrix(tree, "'downgrade'] as const", "'downgrade', 'memory'] as const")
+    editMatrix(tree, 'Expected exactly nine Claude real gate scripts', 'Expected exactly ten Claude real gate scripts')
+    cpSync(join(tree, 'tests/integration', TEN_GATE_FILES[0]!), join(tree, 'tests/integration', TEN_GATE_FILES[9]!))
+    cpSync(join(repo, 'scripts/sched-lanes'), join(tree, 'scripts/sched-lanes'), { recursive: true })
+  })
+  const tree = join(root, 'tree'), commit = fixtureGit(tree, join(root, 'git-home'), 'rev-parse', 'HEAD')
+  return { root, tree, commit }
 }
 async function gateArchive(inputCommit?: string, edit?: (tree: string) => void) {
   const source = inputCommit ? { tree: repo, commit: inputCommit } : tenGateFixture()
-  const { commit } = source, output = scratch(), tree = archiveCommit(source.tree, commit, output)
+  const { commit } = source, output = scratch(), tree = archiveFixtureCopy(source.tree, commit, output)
   edit?.(tree)
   const archived = await commitModules(tree)
   const inputs = { commit, latest: '2.1.999', parts: [...PARTS], model: 'fixture/model', aiModel: 'fixture/ai', baseUrl: 'https://example.invalid' }
@@ -2705,13 +2930,13 @@ describe('extra real gate inventory regression', () => {
 // b.feo gap 3a. The input commit is fixed independently of the kit under test.
 // Every ref/index/object write is inside this disposable repository.
 async function refusalFixture(edit?: (tree: string) => void) {
-  const root = scratch(), home = join(root, 'git-home'); mkdirSync(home)
-  const tree = archiveCommit(repo, '864c2aacfbda8209a4cf456245c1688aa2472d46', root)
-  cpSync(join(repo, 'scripts/sched-lanes'), join(tree, 'scripts/sched-lanes'), { recursive: true })
+  const seed = committedFixtureSeed('refusal', NINE_GATE_COMMIT, tree => {
+    cpSync(join(repo, 'scripts/sched-lanes'), join(tree, 'scripts/sched-lanes'), { recursive: true })
+  })
+  const root = scratch(); copyFixtureSeed(seed, root)
+  const home = join(root, 'git-home'), tree = join(root, 'tree')
   edit?.(tree)
-  fixtureGit(tree, home, 'init', '-q'); configureFixtureGit(tree, home)
-  fixtureGit(tree, home, 'add', '.'); fixtureGit(tree, home, 'commit', '-q', '-m', 'refusal fixture')
-  const commit = fixtureGit(tree, home, 'rev-parse', 'HEAD'), output = join(root, 'run')
+  const commit = commitFixtureVariant(tree, home, 'refusal'), output = join(root, 'run')
   const driver: typeof import('../scripts/sched-lanes/sched-lanes.ts') = await import(join(tree, 'scripts/sched-lanes/sched-lanes.ts'))
   const calls: string[] = [], scheduler = forbiddenScheduler(calls)
   return { root, tree, output, driver, commit, calls, scheduler }
@@ -2833,6 +3058,7 @@ describe('kit refusal literal reporting', () => {
     "collab1 SSH/archive failed; check operator host-key, bastion and reachability (no retry)",
     "collab1 SCP kit failed (no retry)",
     "collab1 launch unconfirmed; resume only, never relaunch",
+    "collab1 runner never started; read launch.log in its run directory on collab1",
     "collab1 unreachable or unfinished; verify operator SSH host key/bastion, then resume",
     "collab1 manifest missing or malformed",
     "collab1 manifest identity differs",
@@ -2986,7 +3212,7 @@ describe('kit refusal literal reporting', () => {
 
     test.each(['archived exception', 'embedded git error', 'embedded latest-AD error', 'forged collab1 proof'] as const)('hides %s on every surface (selective=' + selective + ')', async kind => {
       const token = fakeToken('', 'commit-refusal'), text = kind === 'embedded git error' ? `git ${token} failed (exit 1)`
-        : kind === 'embedded latest-AD error' ? `Latest AD admission: ${token}`
+        : kind === 'embedded latest-AD error' ? `Pinned AD admission: ${token}`
         : kind === 'forged collab1 proof' ? `collab1 proof ${token}` : `Unknown or duplicate burst selection: ${token}`
       const declaration = 'export function matrixPlan(latest: string, gates: string[], heavyNames: readonly string[]): MatrixJob[] {'
       const f = await refusalFixture(tree => editMatrix(tree, declaration, `${declaration} throw new Error(${JSON.stringify(text)})`))

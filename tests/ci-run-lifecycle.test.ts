@@ -6086,7 +6086,7 @@ describe('the run lifecycle: the composed run (to)', () => {
     test('existing latest-check failures retain their /ci recovery text', () => {
       const error: latestAd.AdCheckError = { code: 'HTTP_STATUS', source: 'github-release', status: 503 }
       const line = e13.adLatestRefusalReason(error)
-      expect(line).toBe(`latest agent-director: ${latestAd.formatAdCheckError(error)}; update and commit pins or restore lookup access, rebuild the base and rerun /ci/prepare`)
+      expect(line).toBe(`pinned agent-director release: ${latestAd.formatAdCheckError(error)}; update and commit pins or restore lookup access, rebuild the base and rerun /ci/prepare`)
       lifecycleCredentials.assertNoLeak({ line })
     })
 
@@ -6225,10 +6225,16 @@ describe('the run lifecycle: the composed run (to)', () => {
       ]))
     })
 
-    test('anonymous latest success keeps the ordinary npm-pack refusal unchanged without any credential lookup', async () => {
+    test.each([true, false])('pinned prerelease=%s with older npm latest reaches packing without any credential lookup', async prerelease => {
       const host = lifecycleHost(), failure = 'synthetic npm pack failure'
       const run = host.run({ env: { GH_TOKEN: undefined }, npmPack: { exitCode: 1, stderr: failure } })
+      run.ad.release.prerelease = prerelease
+      run.ad.routes.set(run.ad.urls.release, { status: 200, body: adJson(run.ad.release) })
+      if (!prerelease) run.ad.routes.set(run.ad.latestUrls.release, { status: 200, body: adJson(run.ad.release) })
       expect(await lifecycleRunToEnd(host, run)).toBe(e13.REFUSAL_EXIT_STATUS)
+      expect(run.ad.requests.map(request => request.url)).toEqual([
+        run.ad.urls.release, run.ad.urls.npm, run.ad.urls.ref, run.ad.urls.tag, run.ad.urls.installer, run.ad.urls.tarball,
+      ])
       expect(run.ad.requests.filter(request => request.url === run.ad.urls.release).map(request => request.options.githubCredential)).toEqual([undefined])
       expect(host.recorder.argvs().filter(argv => argv[0] === 'gh')).toEqual([])
       expect(run.adRecordReads).toHaveLength(1)
@@ -6358,15 +6364,15 @@ describe('the run lifecycle: the composed run (to)', () => {
     })
 
     test.each([
-      ['stale', true, 'RUNTIME_NOT_LATEST'], ['stale', false, 'RUNTIME_NOT_LATEST'],
+      ['runtime-mismatch', true, 'METADATA_INVALID'], ['runtime-mismatch', false, 'METADATA_INVALID'],
       ['lookup', true, 'HTTP_STATUS'], ['lookup', false, 'HTTP_STATUS'],
       ['release-digest', true, 'RELEASE_DIGEST_MISMATCH'],
       ['base-record', true, 'BASE_RECORD_MISMATCH'],
-      ['client-latest', true, 'CLIENT_NOT_LATEST'],
+      ['client-mismatch', true, 'METADATA_INVALID'],
     ] as const)('%s with base present=%s: FAIL naming %s before packing, shards or model work', async (failure, present, code) => {
       const host = lifecycleHost()
       const run = host.run({ baseMissing: !present })
-      if (failure === 'stale') {
+      if (failure === 'runtime-mismatch') {
         run.ad.routes.set(run.ad.urls.release, { status: 200, body: adJson({ ...run.ad.release, tag_name: `v${AD_FIXTURE_NEWER_VERSION}` }) })
       } else if (failure === 'lookup') {
         run.ad.routes.set(run.ad.urls.release, { status: 503, body: adBytes('untrusted body') })
@@ -6378,12 +6384,17 @@ describe('the run lifecycle: the composed run (to)', () => {
       } else if (failure === 'base-record') {
         run.ad.recordBytes = adJson({ ...run.ad.record, commit: AD_FIXTURE_OTHER_COMMIT })
       } else {
-        // Runtime metadata stays current; only the independent npm latest changes.
+        // The pinned npm URL returned a record naming a different client.
         run.ad.routes.set(run.ad.urls.npm, { status: 200, body: adJson({ ...run.ad.npm, version: AD_FIXTURE_NEWER_VERSION }) })
       }
       expect(await lifecycleRunToEnd(host, run)).not.toBe(0)
       expect(run.verdict()).toMatch(/^FAIL:/)
       expect(run.verdict()).toContain(code)
+      expect(run.verdict()).toContain('pinned agent-director release: ')
+      expect(run.verdict()).not.toContain('latest agent-director')
+      if (failure === 'runtime-mismatch' || failure === 'client-mismatch') {
+        expect(run.verdict()).toContain(failure === 'runtime-mismatch' ? 'tag_name' : 'version')
+      }
       expect(run.logLines().join('\n')).toContain(code)
       expect(host.recorder.argvs().some(argv => argv[0] === e13.NPM_PROGRAM)).toBe(false)
       expect(lifecycleFs.existsSync(lifecyclePath.join(run.runDir, e13.PACKAGE_DIR_NAME))).toBe(false)
@@ -6412,6 +6423,95 @@ describe('the run lifecycle: the composed run (to)', () => {
       expect(run.shardStarts.size).toBe(0)
       lifecycleCredentials.assertNoLeak(lifecycleOutputs(host, run))
       await lifecycleExpectNothingAfter(host, run)
+    })
+
+    test.each([
+      'cached record', 'appeared record', 'built record', 'thrown reader',
+      'post-build inspect failure', 'post-build image absent',
+    ] as const)('b.htp: %s retains base-read context and recovery in the /ci FAIL', async path => {
+      const host = lifecycleHost()
+      const cached = path === 'cached record' || path === 'thrown reader'
+      const inspecting = path.startsWith('post-build')
+      const cause = path === 'cached record' || path === 'post-build inspect failure'
+        ? 'Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?'
+        : path === 'post-build image absent'
+          ? 'docker image inspect returned no image'
+          : path === 'thrown reader'
+            ? 'record reader threw: EIO reading release.json'
+            : `cat: /opt/agent-director/client/release.json: ${path} unavailable`
+      const reads: string[] = []
+      let expectedId: string | undefined
+      const run = host.run({
+        baseMissing: !cached,
+        baseBuildStep: {
+          sideEffect: () => {
+            const image = e13.readBaseImageName(run.worktree.root)
+            if (!image.ok) throw new Error('the lifecycle fixture must name its base image')
+            expectedId = host.docker.image(image.name)!.id
+            if (path === 'post-build inspect failure') host.docker.fail('image-inspect', { exitCode: 13, stderr: cause })
+            if (path === 'post-build image absent') host.recorder.answer(e13.imageInspectArgs([image.name]), {
+              exitCode: 1, stderr: `Error response from daemon: ${e13.DOCKER_NO_SUCH_IMAGE_TEXT}: ${image.name}`,
+            }, { times: 1 })
+          },
+        },
+        deps: { readAdBaseRecord: async imageId => {
+          reads.push(imageId)
+          if (path === 'thrown reader') throw new Error(cause)
+          // The real reader knows only the immutable ID; /ci must enrich it with the pinned tag.
+          const error = {
+            code: 'BASE_RECORD_READ_FAILED' as const, source: 'base' as const,
+            baseRead: {
+              image: imageId, operation: 'record-read' as const,
+              reason: path === 'cached record' ? 'docker-unreachable' as const : 'failed' as const,
+              cause, exitCode: 13,
+            },
+          }
+          return { ok: false, error }
+        } },
+      })
+      const image = e13.readBaseImageName(run.worktree.root)
+      if (!image.ok) throw new Error('the lifecycle fixture must name its base image')
+      expect(image.name).toMatch(/^cscb-ci-base:v\d+$/)
+      if (cached) expectedId = host.docker.image(image.name)!.id
+      const retained: { adAdmissionFailed?: boolean; baseImage?: e13.RunState['baseImage'] } = {}
+      const [exit] = await lifecycleSettle(host, [run], [run.sequence({
+        onStep: (_seq, step) => {
+          if (path === 'appeared record' && step === 'base-build') expectedId = host.docker.addImage({ tags: [image.name] })
+        },
+        onSequenceEnd: seq => {
+          retained.adAdmissionFailed = seq.adAdmissionFailed
+          retained.baseImage = seq.state.baseImage
+        },
+      })])
+
+      // Admission errors return 1; a later build failure keeps the verdict-written exit class.
+      expect(exit).toBe(cached ? e13.FAILURE_EXIT_STATUS : e13.VERDICT_WRITTEN_EXIT_STATUS)
+      expect(retained.adAdmissionFailed).toBe(cached)
+      expect(retained.baseImage?.kind ?? null).toBe(cached ? null : 'missing')
+      expect(reads).toEqual(inspecting ? [] : [expectedId!])
+      expect(expectedId).toMatch(e13.IMAGE_ID_PATTERN)
+      expect(run.shardStarts.size).toBe(0)
+      expect(host.docker.operations().filter(op => op.kind === 'container-run' || op.kind === 'image-build')).toEqual([])
+      expect(host.recorder.argvs().filter(argv => argv.join('\0') === e13.baseBuildStepArgs(run.worktree.root).join('\0'))).toHaveLength(cached || path === 'appeared record' ? 0 : 1)
+      expect(host.recorder.argvs().filter(argv => argv[0] === e13.NPM_PROGRAM)).toHaveLength(cached ? 0 : 1)
+      expect(lifecycleFs.existsSync(lifecyclePath.join(run.runDir, e13.PACKAGE_DIR_NAME))).toBe(!cached)
+      lifecycleCredentials.assertNoLeak(lifecycleOutputs(host, run))
+      await lifecycleExpectNothingAfter(host, run)
+
+      const recovery = path === 'cached record' || path === 'post-build inspect failure'
+        ? latestAd.AD_BASE_READ_DOCKER_UNREACHABLE_REASON
+        : path === 'post-build image absent'
+          ? latestAd.AD_BASE_READ_IMAGE_ABSENT_REASON
+          : latestAd.AD_BASE_READ_RECORD_REASON
+      const operation = inspecting ? 'docker image inspect' : 'record read of /opt/agent-director/client/release.json via docker run'
+      const detail = `BASE_RECORD_READ_FAILED: base: image=${image.name}: ${operation}${path === 'thrown reader' || path === 'post-build image absent' ? '' : ': exit 13'}: ${cause}; ${recovery}`
+      const outputs = [run.verdict()!, run.results()!.failures.map(failure => failure.line).join('\n')]
+      if (cached) outputs.push(run.logLines().join('\n'))
+      for (const text of outputs) {
+        expect(text).toContain(`${e13.FAIL_PREFIX}pinned agent-director release: ${detail}`)
+        expect(text).not.toContain(`image=${expectedId}`)
+      }
+      expect(recovery).toBeTypeOf('string')
     })
   })
 

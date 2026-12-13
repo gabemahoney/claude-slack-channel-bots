@@ -1264,7 +1264,7 @@ const ownRow = (shape: LaunchStartReadShape, key: string, fields: RowFields): Ro
 
 /** The rule's decision over a read made for `key`, its mark answered by `store`, as the shared reads ask it. */
 function decide(store: RetiredKeyStore, key: string, row: RowReadRow, configured: boolean): RowReadDecision {
-  return decideOwnRowRead({ key, row, configured, retiredMarked: store.isMarked(key) })
+  return decideOwnRowRead({ key, row, configured, launchStartQualified: true, retiredMarked: store.isMarked(key) })
 }
 
 /** A store over a record holding `seed`. */
@@ -1332,7 +1332,7 @@ describe('the entry-clear decision over one read of a key\'s row', () => {
     const decision = decide(store, 'alpha', row, configured)
 
     expect(decision.clearRetiredEntry).toBeUndefined()
-    expect(decision).toEqual(decideOwnRowRead({ key: 'alpha', row, configured, retiredMarked: false }))
+    expect(decision).toEqual(decideOwnRowRead({ key: 'alpha', row, configured, launchStartQualified: true, retiredMarked: false }))
   })
 
   test.each(LAUNCH_START_READ_SHAPES.flatMap((shape) => OTHER_KEY_READS.map(([name, key, rowId]) => [shape, name, key, rowId] as const)))(

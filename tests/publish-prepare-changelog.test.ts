@@ -14,7 +14,7 @@
  *
  * Each case runs a copy of the real script in its own throwaway git repo (the
  * canonical setup of docs/testing-guide.md, Throwaway Git Repos), beside a
- * stub `preflight.sh` and `smoke-check.sh` that pass, with stub `npm`, `bun`
+ * stub `preflight.sh` and `smoke-check.sh` (passing by default), with stub `npm`, `bun`
  * and `date` first on a host-safe PATH:
  * - `npm` (`npm version minor --no-git-tag-version`) writes the bumped package.json;
  * - `bun` (`bun pm pack`) copies the CHANGELOG.md in the tree when the pack
@@ -89,7 +89,10 @@ const ROLLBACK_CHECKOUT = 'git checkout HEAD -- package.json bun.lock CHANGELOG.
 const RUN_TIMEOUT_MS = 20_000
 const TEST_TIMEOUT_MS = 30_000
 /** An injected CLI failure; the shell must relay this exact line once. */
-const LATEST_REFUSAL = 'SR-2.8 (latest agent-director): HTTP_STATUS github-release 503; restore lookup access and rerun /ci/prepare'
+const LATEST_REFUSAL = 'SR-2.8 (pinned agent-director release): HTTP_STATUS github-release 503; restore lookup access and rerun /ci/prepare'
+/** Existing SR-2.5 preflight failure; deliberately distinct from SR-2.8's 16. */
+const PREFLIGHT_FAILURE_EXIT = 15
+const PREFLIGHT_REFUSAL = 'SR-2.5 (preflight): fixture agent-director binary unavailable'
 
 // ---------------------------------------------------------------------------
 // CHANGELOG.md fixtures, built from blocks of lines
@@ -134,6 +137,7 @@ interface Fixture {
 
 interface FixtureOptions {
   latest?: 'ok' | 'refuse' | 'crash'
+  preflight?: 'ok' | 'fail'
   changelog: string
   /** `fail-locked` also leaves a `.git/index.lock`, so the rollback's `git checkout` fails too. */
   pack?: 'ok' | 'fail' | 'fail-locked'
@@ -202,7 +206,13 @@ function makeFixture(opts: FixtureOptions): Fixture {
 
   copyFileSync(PREPARE_SCRIPT, join(fx.repo, 'scripts', 'publish-prepare.sh'))
   writeFileSync(fx.events, '')
-  writeExec(join(fx.repo, 'scripts', 'preflight.sh'), ['#!/usr/bin/env bash', `echo preflight >> ${JSON.stringify(fx.events)}`, 'exit 0'])
+  writeExec(join(fx.repo, 'scripts', 'preflight.sh'), [
+    '#!/usr/bin/env bash',
+    `echo preflight >> ${JSON.stringify(fx.events)}`,
+    ...(opts.preflight === 'fail'
+      ? [`echo ${JSON.stringify(PREFLIGHT_REFUSAL)} >&2`, `exit ${PREFLIGHT_FAILURE_EXIT}`]
+      : ['exit 0']),
+  ])
   writeExec(join(fx.repo, 'scripts', 'smoke-check.sh'), ['#!/usr/bin/env bash', 'exit 0'])
   writeFileSync(join(fx.repo, 'package.json'), packageJson(FROM_VERSION))
   writeFileSync(join(fx.repo, 'bun.lock'), 'LOCK v1\n')
@@ -303,23 +313,31 @@ function expectRolledBack(fx: Fixture, head: string): void {
 // Success: the release commit carries the versioned CHANGELOG.md
 // ---------------------------------------------------------------------------
 
-describe('b.bvq: prepare rechecks latest AD before release mutations', () => {
-  test.each(['refuse', 'crash'] as const)('%s: guarded exit 16 before bump, pack, commit, tag or manifest', latest => {
+describe('b.htp: prepare rechecks pinned AD before preflight and release mutations', () => {
+  test.each(['refuse', 'crash'] as const)('%s: guarded exit 16 before preflight, bump, pack, commit, tag or manifest', latest => {
     const fx = makeFixture({ changelog: unreleasedChangelog('## Unreleased'), latest })
     const head = git(fx, 'rev-parse', 'HEAD')
     const result = runPrepare(fx)
     expect(result.code).toBe(16)
-    expect(readFileSync(fx.events, 'utf8').trim().split('\n')).toEqual(['preflight', 'latest'])
     expectRolledBack(fx, head)
     expect(existsSync(fx.changelogAtPack)).toBe(false)
-    expect(result.stderr.match(/SR-2\.8 \(latest agent-director\)/g)).toHaveLength(1)
-    if (latest === 'refuse') expect(result.stderr).toContain(LATEST_REFUSAL)
+    expect(existsSync(tarballPath(fx))).toBe(false)
+    expect(existsSync(join(fx.repo, '.publish-state.json'))).toBe(false)
+    expect(result.stderr.match(/SR-2\.8 \(pinned agent-director release\)/g)).toHaveLength(1)
+    expect(result.stderr).not.toContain('latest agent-director')
+    expect(result.stderr).toBe(`${latest === 'refuse' ? LATEST_REFUSAL : 'SR-2.8 (pinned agent-director release): adapter failed; restore lookup access and rerun /ci/prepare'}\n`)
+    expect(readFileSync(fx.events, 'utf8').trim().split('\n')).toEqual(['latest'])
   }, TEST_TIMEOUT_MS)
 
-  test('successful recheck runs after preflight and before bump and pack', () => {
-    const fx = makeFixture({ changelog: unreleasedChangelog('## Unreleased') })
-    expect(runPrepare(fx)).toEqual({ code: 0, stderr: '' })
-    expect(readFileSync(fx.events, 'utf8').trim().split('\n')).toEqual(['preflight', 'latest', 'version', 'pack'])
+  test('successful recheck runs before a failing preflight, whose exit passes through before any mutation', () => {
+    const fx = makeFixture({ changelog: unreleasedChangelog('## Unreleased'), preflight: 'fail' })
+    const head = git(fx, 'rev-parse', 'HEAD')
+    expect(runPrepare(fx)).toEqual({ code: PREFLIGHT_FAILURE_EXIT, stderr: `${PREFLIGHT_REFUSAL}\n` })
+    expectRolledBack(fx, head)
+    expect(existsSync(fx.changelogAtPack)).toBe(false)
+    expect(existsSync(tarballPath(fx))).toBe(false)
+    expect(existsSync(join(fx.repo, '.publish-state.json'))).toBe(false)
+    expect(readFileSync(fx.events, 'utf8').trim().split('\n')).toEqual(['latest', 'preflight'])
   }, TEST_TIMEOUT_MS)
 })
 

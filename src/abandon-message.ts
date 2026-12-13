@@ -2,7 +2,7 @@
 import { request as httpRequest } from 'node:http'
 import type { ClearLatchDialAnswer, ClearLatchPersona, ClearLatchRequest } from './clear-latch.ts'
 import type { DeliveryEngines } from './delivery-engine.ts'
-import { isOpenItem, type DeliveryQueue } from './delivery-queue.ts'
+import { isAbandonmentTarget, type DeliveryQueue } from './delivery-queue.ts'
 import { INTERJECT_BODY_CAP_BYTES, isLocalAddress } from './interject.ts'
 import { describeThrownValue } from './persona-connection-errors.ts'
 import { personaKey, renderPersonaRef, resolvePersonaTarget } from './persona-identity.ts'
@@ -48,11 +48,11 @@ export async function handleAbandonMessage(req: Request, remoteAddress: string |
     const persona = resolvePersonaTarget(deps.getPersonaConfig(), target)
     if (!persona) return json(404, { error: 'Persona not found in the applied config' })
     if (!deps.isUp(persona.key)) return json(409, { reason: 'persona-down' })
-    const items = deps.queue.items(persona.key), head = items.find(isOpenItem)
+    const items = deps.queue.items(persona.key), head = items.find(isAbandonmentTarget)
     const matches = items.filter(item => item.accepted.ts === ts)
     // Slack edits retain the original ts. Resolve current work before retained
     // revisions; the serialized queue decision still validates this exact seq.
-    const item = head?.accepted.ts === ts ? head : matches.find(isOpenItem) ??
+    const item = head?.accepted.ts === ts ? head : matches.find(isAbandonmentTarget) ??
       matches.find(item => !item.delivered && !item.abandoned) ?? matches.at(-1)
     if (!item) return json(409, { reason: 'unknown-item' })
     const outcome = await deps.abandonHead(persona.key, item.accepted.seq)
@@ -60,7 +60,7 @@ export async function handleAbandonMessage(req: Request, remoteAddress: string |
     // Re-read after the serialized decision. No await separates this current
     // head snapshot from the response, so a head saved before the call cannot leak through.
     return json(409, { reason: outcome === 'unknown' ? 'unknown-item' : outcome,
-      ...(outcome === 'not-head' ? { head_ts: deps.queue.items(persona.key).find(isOpenItem)?.accepted.ts } : {}) })
+      ...(outcome === 'not-head' ? { head_ts: deps.queue.items(persona.key).find(isAbandonmentTarget)?.accepted.ts } : {}) })
   } catch (error) {
     try { deps.log(abandonMessageFailedLine(describeThrownValue(error))) } catch { /* logging cannot change the answer */ }
     return json(500, { error: 'Internal Server Error' })

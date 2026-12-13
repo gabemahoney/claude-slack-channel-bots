@@ -228,17 +228,42 @@ injected() {
     snapshot "${who}"
 }
 receipt() {
-    if [[ "${MANUAL[$1]}" == true ]]; then shared_stub_permission receipt "${WORK[$1]}" "${KEY[$1]}" > /dev/null; fi
+    if [[ "${MANUAL[$1]}" == true ]]; then shared_stub_receipt_wake "${WORK[$1]}" "${KEY[$1]}" > /dev/null; fi
     reconnect_after_receipt "$1"
     drain "$1"
 }
 # A manual head can keep startup's covered reconnect deferred until its Stop.
 # Wait only after that release, then use the original strict next receipt.
 reconnect_after_receipt() {
-    local who="$1"
-    if [[ "${MANUAL[${who}]}" == true && -n "${RECONNECT_MARK[${who}]:-}" ]]; then
-        shared_stub_permission reconnect-wait "${WORK[${who}]}" "${KEY[${who}]}" "${RECONNECT_MARK[${who}]}" > /dev/null
+    local who="$1" boundary action tail_released=false
+    # A partial Message receipt cannot permit the deferred reconnect yet.
+    if [[ -n "${2:-}" ]]; then
+        if jq -e '.covered == true and .wake_ended == false' <<< "$2" > /dev/null; then
+            if [[ -n "${3:-}" ]]; then printf '%s\n' false; fi
+            return 0
+        fi
+        jq -e '.wake_ended == true' <<< "$2" > /dev/null || fail 'invalid receipt completion observation'
     fi
+    if [[ "${MANUAL[${who}]}" == true && -n "${RECONNECT_MARK[${who}]:-}" ]]; then
+        # Test 46's delayed tail can be handed from AD to the old worker in
+        # a separate wake after the head Stop. Observe that take-in or the
+        # connected replacement; never infer it from a working row or delay.
+        if [[ -n "${3:-}" ]] && jq -e '.covered == true' <<< "$2" > /dev/null; then
+            boundary="$(jq -ce --argjson at "$3" '. + {restart_at:$at}' <<< "$2")" || fail 'invalid restart boundary'
+            if [[ "${4:-}" != complete ]]; then
+                action="$(shared_stub_permission reconnect-tail "${WORK[${who}]}" "${KEY[${who}]}" "${RECONNECT_MARK[${who}]}" "${boundary}")" || return 1
+                case "${action}" in
+                    old-wake) shared_stub_receipt_wake "${WORK[${who}]}" "${KEY[${who}]}" > /dev/null || return 1; tail_released=true ;;
+                    reconnected) ;;
+                    *) fail 'invalid reconnect tail observation' ;;
+                esac
+            fi
+            shared_stub_permission reconnect-wait "${WORK[${who}]}" "${KEY[${who}]}" "${RECONNECT_MARK[${who}]}" "${boundary}" > /dev/null || return 1
+        else
+            shared_stub_permission reconnect-wait "${WORK[${who}]}" "${KEY[${who}]}" "${RECONNECT_MARK[${who}]}" > /dev/null || return 1
+        fi
+    fi
+    if [[ -n "${3:-}" ]]; then printf '%s\n' "${tail_released}"; fi
 }
 delivered_original() {
     local who="$1" ts="$2"

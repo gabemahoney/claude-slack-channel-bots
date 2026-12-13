@@ -93,6 +93,10 @@ real_dm "${REAL_LABEL}" 'message held behind permission prompt'
 wait_until 180 'held prompt message not accepted' case_assert accepted 4
 wait_until 180 'permission hold did not span the stuck interval' case_assert permission-held "${SCENARIO_SLACK_RECORD}"
 case_check no-send "${MARK}" "${SCENARIO_ROOT}/busy-fresh-row.json" 4 "${LAUNCHED_SEND_MODE}"
+# SR-16 covers foreground-tool and permission waits too: every Head may
+# report once after a full no-Progress Stall (this scenario explicitly uses
+# 3 s). Check the complete history's identity, timing and deduplication; the
+# no-send and receipt checks independently prove custody and eventual delivery.
 case_check no-stuck
 ACTION="$(case_assert relay-action "${SCENARIO_SLACK_RECORD}" allow "${REAL_USER}")"
 curl -fsS --max-time 20 -X POST -H 'Content-Type: application/json' --data-binary "${ACTION}" "${SCENARIO_SLACK_STUB_URL}/_push" > "${SCENARIO_ROOT}/allow-action.json"
@@ -128,10 +132,11 @@ real_ad get --instance-id "$(real_instance "${REAL_KEY}")" > "${SCENARIO_ROOT}/d
 case_check subagent-proven-gone "${SCENARIO_ROOT}/deny-click.json" "${SCENARIO_ROOT}/denied-request.json" "${SCENARIO_ROOT}/denied-row.json"
 real_dm "${REAL_LABEL}" 'message after denied subagent request'
 real_wait_delivery "${REAL_KEY}" 6
-# An async main turn may queue a reply reminder into the denied subagent's
-# dialog hold, which can outlast this test's 3 s stuck interval. Allow only
-# that pre-proof item with exactly one post-proof delivery; all other stuck
-# notices still fail. The earlier permission-hold no-stuck stays strict.
+# Recheck SR-16 over the complete history, including normally completed
+# Stalls from earlier phases and items accepted after this proof. Bind the
+# extra exact post-proof delivery requirement only to inputs accepted during
+# this denied request's AD-reported requested_at..proven_gone_at interval.
+# All items still require their own Head identity, full Stall and deduplication.
 case_check no-stuck "${SCENARIO_ROOT}/deny-click.json" "${SCENARIO_ROOT}/denied-request.json" "${SCENARIO_ROOT}/denied-row.json"
 # Preview and confirm the opposite timing while this Launch remains alive.
 # A covered send before recovery still uses its launched timing; recovery below

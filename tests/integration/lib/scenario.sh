@@ -4275,7 +4275,7 @@ _scenario_ad_settings_value() {
 
 # Deliberate pre-0.12 contract: settings live beside the real old binary until migration.
 write_ad_settings() {
-    local step="write_ad_settings $*" pause="" have_pause=0 pairs=() state_pairs=() seen=" " key value path dir real_root real_dir content
+    local step="write_ad_settings $*" pause="" have_pause=0 pairs=() state_pairs=() seen=" " key value path dir real_root real_dir content settle_max
     require_ci_image "${step}"
     require_scenario_home "${step}"
     [[ "${SCENARIO_FMK}" == 1 ]] || fail "${step}: the scenario HOME's agent-director settings are for fmk scripts only"
@@ -4286,11 +4286,20 @@ write_ad_settings() {
                 key="${2%%=*}"
                 value="${2#*=}"
                 case "${key}" in
-                    needs_intelligence_timeout_seconds | idle_screen_timeout_seconds) ;;
+                    needs_intelligence_timeout_seconds | idle_screen_timeout_seconds)
+                        [[ "${value}" =~ ^[1-9][0-9]{0,9}$ ]] && (( value <= 9223372036 )) \
+                            || fail "${step}: state timeout must be an integer from 1 to 9223372036 seconds"
+                        ;;
+                    settle_ms)
+                        # Test 26 alone opts in; keep the shared harness default
+                        # and the AD release-gate filter configuration unchanged.
+                        settle_max="$(bun "${SCENARIO_FIXTURES}/fmk-texts.ts" AD_STATE_SETTLE_MAX_MS)" \
+                            || fail "${step}: cannot read AD_STATE_SETTLE_MAX_MS"
+                        [[ "${settle_max}" =~ ^[1-9][0-9]{0,8}$ && "${value}" =~ ^(0|[1-9][0-9]{0,8})$ ]] && (( value <= settle_max )) \
+                            || fail "${step}: settle_ms must be integer milliseconds within AD_STATE_SETTLE_MAX_MS"
+                        ;;
                     *) fail "${step}: unsupported state timeout key" ;;
                 esac
-                [[ "${value}" =~ ^[1-9][0-9]{0,9}$ ]] && (( value <= 9223372036 )) \
-                    || fail "${step}: state timeout must be an integer from 1 to 9223372036 seconds"
                 [[ "${seen}" != *" state:${key} "* ]] || fail "${step}: state timeout ${key} is given twice"
                 seen+=" state:${key} "
                 state_pairs+=("${key} = ${value}")
@@ -7386,6 +7395,20 @@ shared_stub_permission() {
     stub="$(_scenario_stub_dir shared_stub_permission)" || exit 1
     bun "${SCENARIO_FIXTURES}/shared-stub-permission.ts" "${stub}" "$@"
 }
+# Release a whole current wake, observing each exact Message before the next
+# append. receipt itself stays one Message per call for identity-bound users.
+shared_stub_receipt_wake() {
+    require_ci_image shared_stub_receipt_wake
+    # Shared-mode callers retain the container HOME/store. The receipt
+    # observer validates its scenario scratch paths on every release.
+    local result
+    while :; do
+        result="$(shared_stub_permission receipt "$@")" || return 1
+        if jq -e '.wake_ended == true' <<< "${result}" > /dev/null; then printf '%s\n' "${result}"; return 0; fi
+        jq -e '.covered == true and .wake_ended == false' <<< "${result}" > /dev/null \
+            || fail 'unobserved manual wake release'
+    done
+}
 shared_stub_permission_setup() {
     require_ci_image shared_stub_permission_setup
     _scenario_scratch_file "${SCENARIO_ROOT}/stub-hooks-tmp-probe"
@@ -7475,12 +7498,18 @@ shared_queue_receipts() {
     bun "${SCENARIO_FIXTURES}/fmk-texts.ts" sharedQueueReceipts "${key}" "${SLACK_STATE_DIR}/server.log" \
         "${SLACK_STATE_DIR}/queue/${key}.jsonl" "${originals}" "$@"
 }
+# Set the caller's variable to a retained queue-receipt stderr evidence file.
+_scenario_queue_receipt_stderr_file() {
+    local -n _scenario_stderr_file="$1"
+    _scenario_stderr_file="$(mktemp "${SCENARIO_ROOT:?}/queue-receipt-XXXXXX.stderr")" \
+        || fail 'shared_wait_queue_drained: could not create stderr evidence'
+}
 shared_wait_queue_drained() {
     require_ci_image shared_wait_queue_drained
     local key="$1" originals="$2"; shift 2
     local idle="${DELIVERY_IDLE_WAIT_S:?}" overall="${DELIVERY_MAX_WAIT_S:?}" started last now status progress most=0 failure=''
-    local stderr_file="${SCENARIO_ROOT:?}/queue-receipt-${BASHPID}-${RANDOM}.stderr"
-    ( set -C; : > "${stderr_file}" ) || fail 'shared_wait_queue_drained: could not create stderr evidence'
+    local stderr_file
+    _scenario_queue_receipt_stderr_file stderr_file
     _scenario_check_timeout "${idle}" shared_wait_queue_drained
     _scenario_check_timeout "${overall}" shared_wait_queue_drained
     started="$(_scenario_now_ms)"; last="${started}"

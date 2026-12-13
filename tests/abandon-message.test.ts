@@ -15,7 +15,7 @@ import { describeThrownValue } from '../src/persona-connection-errors.ts'
 import { personaKey } from '../src/persona-identity.ts'
 import { makeMultiPersonaConfig } from './test-helpers/persona-config.ts'
 import { makeEngineHarness, type EngineHarness } from './test-helpers/delivery-engine.ts'
-import { deliveredRecord, queuePath, slackInput } from './test-helpers/delivery-queue.ts'
+import { deliveredRecord, queuePath, slackInput, heldSlackInput, memoryHold, postHold } from './test-helpers/delivery-queue.ts'
 import { holdFirstSync } from './test-helpers/durable-io.ts'
 import { createFakeClock } from './test-helpers/fake-clock.ts'
 import { assertNoLeak, BOT_TOKEN_PREFIX, fakeToken, LEAK_SENTINEL, sentinelInMessage } from './test-helpers/credentials.ts'
@@ -63,6 +63,54 @@ async function routeFixture(queueFs?: NonNullable<Parameters<typeof makeEngineHa
 }
 
 describe('b.6cg POST /abandon-message', () => {
+  test.each(['memory', 'post'] as const)('CR1-1: a withdrawn %s hold does not become an abandonment head', async kind => {
+    const e = await makeEngineHarness(); engines.push(e)
+    const input = heldSlackInput((kind === 'memory' ? memoryHold : postHold)(0), { ts, key: { chat_id: 'C0TEST001', ts } })
+    await e.queue.acceptDecided('alpha', input.key, () => ({ store: input }), undefined)
+    await e.queue.resolveHolds('alpha', [{ seq: 1, outcome: 'withdrawn', at: 1 }])
+    await e.queue.accept('alpha', slackInput({ ts: nextTs, key: { chat_id: 'C0TEST001', ts: nextTs } }))
+    const mod = await subject()
+    const response = await mod.handleAbandonMessage(new Request(`http://127.0.0.1${mod.ABANDON_MESSAGE_ROUTE}`, { method: 'POST', body: JSON.stringify({ persona: 'alpha', ts: nextTs }) }), '127.0.0.1', {
+      getPersonaConfig: () => makeMultiPersonaConfig([{ name: 'alpha' }], e.root), isUp: () => true, queue: e.queue,
+      abandonHead: (key, seq) => e.engine.abandonHead(key, seq), log: line => captured.push(line),
+    })
+    expect(response.status).toBe(200)
+    expect(await response.json()).toEqual({ ok: true, persona: 'alpha', seq: 2 })
+    expect(e.queue.item('alpha', 1)!.abandoned).toBeUndefined()
+    expect(e.queue.item('alpha', 2)!.abandoned).toBeDefined()
+  })
+
+  test('CR1-1: not-head reports the unresolved Post Hold actually enforced by the queue', async () => {
+    const e = await makeEngineHarness(); engines.push(e)
+    const input = heldSlackInput(postHold(0), { ts, key: { chat_id: 'C0TEST001', ts } })
+    await e.queue.acceptDecided('alpha', input.key, () => ({ store: input }), undefined)
+    await e.queue.accept('alpha', slackInput({ ts: nextTs, key: { chat_id: 'C0TEST001', ts: nextTs } }))
+    const mod = await subject()
+    const deps = { getPersonaConfig: () => makeMultiPersonaConfig([{ name: 'alpha' }], e.root), isUp: () => true, queue: e.queue,
+      abandonHead: (key: string, seq: number) => e.engine.abandonHead(key, seq), log: (line: string) => captured.push(line) }
+    const request = (target: string) => mod.handleAbandonMessage(new Request(`http://127.0.0.1${mod.ABANDON_MESSAGE_ROUTE}`, { method: 'POST', body: JSON.stringify({ persona: 'alpha', ts: target }) }), '127.0.0.1', deps)
+    const rejected = await request(nextTs)
+    expect(rejected.status).toBe(409)
+    expect(await rejected.json()).toEqual({ reason: 'not-head', head_ts: ts })
+    expect(e.records().filter(r => r.kind === 'abandoned')).toEqual([])
+    const accepted = await request(ts)
+    expect(accepted.status).toBe(200)
+    expect(await accepted.json()).toEqual({ ok: true, persona: 'alpha', seq: 1 })
+  })
+
+  test('SR-14 Post Hold: an earlier eligible item must be abandoned before targeting the Post Hold', async () => {
+    const r = await routeFixture()
+    const heldTs = '1700000000.000003'
+    const input = heldSlackInput(postHold(0), { ts: heldTs, key: { chat_id: 'C0TEST001', ts: heldTs } })
+    await r.e.queue.acceptDecided('alpha', input.key, () => ({ store: input }), undefined)
+    expect(await r.request({ persona: 'alpha', ts: heldTs })).toEqual({ status: 409, body: { reason: 'not-head', head_ts: ts } })
+    expect(r.e.queue.item('alpha', 3)!.abandoned).toBeUndefined()
+    expect(await r.request()).toMatchObject({ status: 200 })
+    expect(await r.request({ persona: 'alpha', ts: heldTs })).toEqual({ status: 409, body: { reason: 'not-head', head_ts: nextTs } })
+    expect(await r.request({ persona: 'alpha', ts: nextTs })).toMatchObject({ status: 200 })
+    expect(await r.request({ persona: 'alpha', ts: heldTs })).toMatchObject({ status: 200, body: { seq: 3 } })
+  })
+
   test.each(['delivered', 'abandoned'] as const)('same-ts head revision wins over an earlier %s revision', async closed => {
     const r = await routeFixture()
     if (closed === 'delivered') {

@@ -334,6 +334,18 @@ export const AD_ERROR_CLASSES = [
 /** One class label. */
 export type AdErrorClass = (typeof AD_ERROR_CLASSES)[number]
 
+/** Slack-safe delivery diagnosis. Never reflect an error's mutable name or message. */
+export type DeliveryStallErrorClass = AdErrorClass | 'TypeError' | 'RangeError' | 'Error' | 'unknown-error'
+export function deliveryStallErrorClassOf(error: unknown): DeliveryStallErrorClass {
+  if (isAgentDirectorError(error)) return classifyAdError(error).errorClass
+  try {
+    if (error instanceof TypeError) return 'TypeError'
+    if (error instanceof RangeError) return 'RangeError'
+    if (error instanceof Error) return 'Error'
+  } catch { /* hostile thrown values have no diagnostic authority */ }
+  return 'unknown-error'
+}
+
 // ---------------------------------------------------------------------------
 // Classes and names
 // ---------------------------------------------------------------------------
@@ -504,13 +516,13 @@ export function submissionUnconfirmedFactsOf(error: unknown, step: AdInputStep):
   } catch { return unknown('malformed-details') }
 }
 
-/** Accept the installed client's native class or the pinned client's unknown
+/** Accept the installed client's native class or an explicit legacy unknown-name
  * envelope. Neither named base errors nor malformed policy facts grant retry.
  */
 export function cantSendDetailsOf(value: unknown): CantSendDetails | undefined {
   try {
     const legacy = isAdErrorInstance(value, ErrUnknownErrorName) && readProp(value, 'unknownName') === 'ErrCantSend'
-    const native = ErrCantSend !== undefined && isAdErrorInstance(value, ErrCantSend)
+    const native = isAdErrorInstance(value, ErrCantSend)
     if (!legacy && !native) return undefined
     const details = legacy ? readProp(readProp(value, 'envelope'), 'err_details') : readProp(value, 'errDetails')
     const reason = readProp(details, 'reason'), retry = readProp(details, 'retry_with')

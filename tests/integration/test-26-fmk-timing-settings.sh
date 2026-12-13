@@ -1737,6 +1737,31 @@ leg_call_timeout_high() {
 # The legs, in order
 # ---------------------------------------------------------------------------
 
+# b.8mu release blocker: run first so its red result does not wait through
+# the long grace/timeout measurements. Each driver uses production modules
+# against real AD in THIS scenario's scratch HOME; no shared/default config
+# (including the AD release-gate filter's config) receives settle_ms.
+leg_settle_window() {
+    local settle_ms work_settle name_settle
+    leg settle-window
+    printf 'enabled\n' > "${SCENARIO_BIN}/stub-claude-report-barrier"
+    for settle_ms in 1500 0; do
+        work_settle="$(make_workdir "settle-${settle_ms}")"
+        name_settle="${SCENARIO_TAG}_settle_${settle_ms}"
+        stub_mode "${work_settle}" "${STUB_MODE_AT_ONCE}"
+        write_ad_settings "${TABLE[@]}" --state "settle_ms=${settle_ms}"
+        # Harness-owned module composition, not a daemon lifetime: do not
+        # attribute its Template installs to a server boot/reload window.
+        # The ordinary server legs below retain all three closing controls.
+        bun "${SCENARIO_FIXTURES}/settle-window.ts" \
+            "${SCENARIO_ROOT}" "${work_settle}" "${SCENARIO_BIN}" "${settle_ms}" "${name_settle}" \
+            || fail "settle-window ${settle_ms}: production launch/resume regression (see SETTLE_WINDOW_FAIL)"
+    done
+    rm -f "${SCENARIO_BIN}/stub-claude-report-barrier"
+    write_ad_settings "${TABLE[@]}"
+}
+
+leg_settle_window
 leg_values
 leg_stopping
 leg_held

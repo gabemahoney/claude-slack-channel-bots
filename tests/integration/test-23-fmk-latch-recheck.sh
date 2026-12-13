@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # AD outcome and lifecycle regression checks; no startup TUI interpretation.
-# A sweep latch requires list, exactly one server-owned Full Row get, then
-# the latch; every other call of that instance follows the latch. The first
+# A sweep latch requires list, server-owned Full Row gets (exactly two for
+# pending/no launch start, one otherwise), then the latch; every other call
+# of that instance follows the latch. The first
 # cadence reference remains the sweep's list, at or before the latch-set line.
 
 set -euo pipefail
@@ -562,7 +563,9 @@ round_call_is() {
 # latch, else `status`) then one call of the persona's table call (CALL_OF,
 # as round_call_is reads it) per round, or, for RECHECK_CALL_NONE, one read
 # alone per round. A resume has exactly one fresh provenance `get` between
-# the read and the resume. No other call is allowed; fails otherwise, and on a read with no
+# the read and the resume. The stable no-start persona instead requires
+# exactly two statuses per still-latched round (initial plus confirmation).
+# No other call is allowed; fails otherwise, and on a read with no
 # call after it. Prints one line per round,
 # `<status-pos> <status-us> <call-pos> <call-us>` (the read's own for a
 # round with no call).
@@ -576,11 +579,20 @@ latch_rounds() {
             s_pos="${pos}"
             s_us="$(us_of "${time}")" || exit 1
             if [[ "${call}" == "${CALL_NONE}" ]]; then
-                printf '%s %s %s %s\n' "${s_pos}" "${s_us}" "${s_pos}" "${s_us}"
+                if [[ "${key}" == "${NS_KEY}" ]]; then
+                    want=confirmation
+                else
+                    printf '%s %s %s %s\n' "${s_pos}" "${s_us}" "${s_pos}" "${s_us}"
+                fi
             else
                 want="${call}"
                 [[ "${call}" != "${CALL_RESUME}" ]] || want=get
             fi
+        elif [[ "${want}" == confirmation && "${verb}" == status ]]; then
+            us="$(us_of "${time}")" || exit 1
+            (( pos > s_pos && us >= s_us )) || fail "${step}: the no-start confirmation status precedes its initial read"
+            printf '%s %s %s %s\n' "${s_pos}" "${s_us}" "${pos}" "${us}"
+            want=status
         elif [[ "${want}" == get && "${verb}" == get ]]; then
             want="${call}"
         elif [[ "${want}" == "${call}" && "${call}" != "${CALL_NONE}" ]] && round_call_is "${call}" "${verb}" "${args}"; then
@@ -851,8 +863,8 @@ declare -A OP_OF=([${NL_KEY}]="${OP_RESUME}" [${DI_KEY}]="${OP_RESUME}" [${AS_KE
 declare -A LATCH_ROW_OF=([${SL_KEY}]="${ROW_NO_ROW}" [${DS_KEY}]=ended [${OI_KEY}]=missing [${PN_KEY}]=waiting
     [${R1_KEY}]=waiting [${R2_KEY}]=waiting [${NS_KEY}]=pending)
 # `send-keys`: the bring-up's reconnect, agent-director's send-keys verb;
-# `none`: no refused bring-up call: the sweep's list and exactly one Full
-# Row get of the id precede the latch (check_sweep_latch).
+# `none`: no refused bring-up call: the sweep's list and exactly two Full
+# Row gets of the stable pending/no-start id precede the latch (check_sweep_latch).
 declare -A REFUSED_OF=([${NL_KEY}]="${CALL_RESUME}" [${DI_KEY}]="${CALL_RESUME}" [${AS_KEY}]="${CALL_RESUME}" [${LO_KEY}]="${CALL_RESUME}"
     [${SL_KEY}]="${CALL_PLAIN_SPAWN}" [${DS_KEY}]="${CALL_PLAIN_SPAWN}" [${OI_KEY}]="${CALL_RESUME}" [${PN_KEY}]=pane [${UN_KEY}]=-
     [${R1_KEY}]=send-keys [${R2_KEY}]=send-keys [${NS_KEY}]=none)
@@ -1140,8 +1152,9 @@ p1_check_note_notice() {
     echo "${TEST_NAME}: ${step}: one CONFLICT notice, as printed for ${CASE_OF[${key}]} and \"${SESSION_OF[${key}]}\", with no description line"
 }
 
-# p1_check_note_latch: the sweep's list and one Full Row get precede the
-# note persona's latch; every other call follows it, with one post.
+# p1_check_note_latch: the sweep's list and exactly one Full Row get precede
+# the reported-in note persona's latch; it needs no settle confirmation.
+# Every other call follows it, with one post.
 p1_check_note_latch() {
     local key="${CN_KEY}" step="part 1: latch life: ${CN_KEY} latches" id="${PERSONA_ID[${CN_KEY}]}" set_line rows n
     set_line="$(fmk_text conflictLatchSetLine "${key}" "${CASE_OF[${key}]}" "${SESSION_OF[${key}]}" "${OP_OF[${key}]}" "${LATCH_ROW_OF[${key}]}")" \
@@ -1835,14 +1848,17 @@ log_line_us() {
 }
 
 # check_sweep_latch <step> <key> <rows>: between the bot server's sweep list
-# and its latch-set line, exactly one server-owned get names --instance-id
-# <id>. Every other CSCB call of that id must follow the latch. Both shim
-# position and timestamp must place the get strictly between list and latch.
+# and its latch-set line, exactly two server-owned gets for pending/no start,
+# or one for every other shape, name --instance-id <id>. Every other CSCB
+# call of that id must follow the latch. Shim position and timestamp must
+# place each get strictly between list and latch, with confirmation after
+# the first get. This scenario leaves state.settle_ms at its default zero.
 # That list's time stays the pre-arm cadence reference (LATCH_US); for
 # "launch start not recorded", its row records no launch start in the store.
 check_sweep_latch() {
     local step="$1" key="$2" rows="$3" id="${PERSONA_ID[$2]}" set_line line latch_us lists sweep="" pos p time ppid started us
-    local verb args gets=0 get_pos="" get_us="" after_verbs=""
+    local verb args gets=0 get_pos="" get_us="" after_verbs="" expected_gets=1
+    [[ "${CASE_OF[${key}]}" != "${CASE_LAUNCH_START}" ]] || expected_gets=2
     set_line="$(fmk_text conflictLatchSetLine "${key}" "${CASE_OF[${key}]}" "${SESSION_OF[${key}]}" "${OP_OF[${key}]}" "${LATCH_ROW_OF[${key}]}")" \
         || fail "${step}: fmk-texts.ts could not print conflictLatchSetLine"
     line="$(grep -F -m 1 -e "${set_line}" "${SLACK_STATE_DIR}/server.log")" || fail "${step}: no latch-set line in server.log"
@@ -1867,22 +1883,26 @@ check_sweep_latch() {
             continue
         fi
         [[ "${verb}" == get && "${ppid}" == "${LATCH_PID}" && " ${args} " == *" --instance-id ${id} "* ]] \
-            || fail "${step}: the CSCB call of ${id} at shim line ${p} before its latch is not the bot server's one Full Row get with --instance-id ${id}"
+            || fail "${step}: the CSCB call of ${id} at shim line ${p} before its latch is not a bot-server Full Row get with --instance-id ${id}"
         (( p > pos && us > LATCH_US[${key}] && us < latch_us )) \
             || fail "${step}: the Full Row get of ${id} at shim line ${p} ($(secs_of "${us}")) is not strictly after its sweep list and before its latch"
         gets=$(( gets + 1 ))
-        (( gets == 1 )) || fail "${step}: more than one CSCB get of ${id} before its latch"
+        (( gets <= expected_gets )) || fail "${step}: more than ${expected_gets} CSCB get(s) of ${id} before its latch"
+        if (( gets > 1 )); then
+            (( p > get_pos && us >= get_us )) \
+                || fail "${step}: the confirmation get of ${id} does not follow its initial Full Row get"
+        fi
         get_pos="${p}"
         get_us="${us}"
     done <<< "${rows}"
-    (( gets == 1 )) || fail "${step}: no bot-server Full Row get of ${id} between the sweep list and its latch"
-    echo "${TEST_NAME}: ${step}: accepted Full Row get of ${id} at shim line ${get_pos} ($(secs_of "${get_us}")), parent ${LATCH_PID}"
+    (( gets == expected_gets )) || fail "${step}: ${gets} bot-server Full Row get(s) of ${id} between sweep list and latch, expected exactly ${expected_gets}"
+    echo "${TEST_NAME}: ${step}: accepted ${gets} Full Row get(s) of ${id}, last at shim line ${get_pos} ($(secs_of "${get_us}")), parent ${LATCH_PID}"
     if [[ -n "${after_verbs}" ]]; then
         echo "${TEST_NAME}: ${step}: [recorded] CSCB call(s) of ${id} after its latch and before its latch mark: ${after_verbs}"
         grep -F -e "${PERSONA_NAME[${key}]}\" (key=${key})" -e "persona=${key} " "${SLACK_STATE_DIR}/server.log" \
             | sed "s/^/${TEST_NAME}: ${step}: [recorded] server.log: /" | head -n 20 || true
     fi
-    echo "${TEST_NAME}: ${step}: the start sweep's list at shim line ${pos} ($(secs_of "${LATCH_US[${key}]}")), then its Full Row get, then the latch ($(secs_of "${latch_us}")), before every other call of ${id}"
+    echo "${TEST_NAME}: ${step}: the start sweep's list at shim line ${pos} ($(secs_of "${LATCH_US[${key}]}")), then its ${gets} Full Row get(s), then the latch ($(secs_of "${latch_us}")), before every other call of ${id}"
     [[ "${CASE_OF[${key}]}" == "${CASE_LAUNCH_START}" ]] || return 0
     started="$(_scenario_store_read "${step}" "SELECT COALESCE(launch_started_at, '') FROM spawns WHERE instance_id = '${id}'")" \
         || exit 1
@@ -2317,7 +2337,11 @@ check_latched_rounds() {
     (( posts - POSTS_BEFORE[${key}] == 1 )) \
         || fail "${step}: ${PERSONA_CHANNEL[${key}]} held $(( posts - POSTS_BEFORE[${key}] )) posts since the latch life began, not only the latch's notice"
     if [[ "${CALL_OF[${key}]}" == "${CALL_NONE}" ]]; then
-        echo "${TEST_NAME}: ${step}: ${i} still-latched round(s), each one status alone; no post beyond the latch's"
+        if [[ "${key}" == "${NS_KEY}" ]]; then
+            echo "${TEST_NAME}: ${step}: ${i} still-latched round(s), each two statuses; no post beyond the latch's"
+        else
+            echo "${TEST_NAME}: ${step}: ${i} still-latched round(s), each one status alone; no post beyond the latch's"
+        fi
     else
         echo "${TEST_NAME}: ${step}: ${i} still-latched round(s), each one status then ${CALL_OF[${key}]}; no post beyond the latch's"
     fi
@@ -2769,7 +2793,7 @@ check_relabel_clear() {
 }
 
 # check_launch_start: "launch start not recorded" (see the header): every
-# round while the row reads `pending` is one `status`, at the cadence, with
+# round while the row reads `pending` is two statuses, at the cadence, with
 # no post; once a store-wide find-missing has marked the row `missing`, the
 # next round is one `status`, which clears the latch: one "Hold cleared"
 # post (reason "its agent-director row reads missing"), and one bring-up
@@ -2779,7 +2803,7 @@ check_relabel_clear() {
 # are logged, not asserted (ruling S8).
 check_launch_start() {
     local key="${NS_KEY}" step="part 2: ${NS_KEY}'s rounds and clear" id="${PERSONA_ID[${NS_KEY}]}" rows k i len cleared line
-    local fm pos us ppid role marked="" between head recovery n
+    local fm pos us ppid role marked="" between head recovery n j clear_i
     cleared="$(fmk_text latchClearedLine "${key}" "${CASE_LAUNCH_START}" "${SESSION_OF[${key}]}" posted latchRecoveryReasonRowReads missing)" \
         || fail "${step}: fmk-texts.ts could not print latchClearedLine"
     if ! _scenario_poll_until "${SETTLE_S}" _scenario_log_has "${cleared}"; then
@@ -2795,19 +2819,26 @@ check_launch_start() {
     rows="$(ad_cscb_calls "${id}" "${LATCH_MARK[${key}]}")" || exit 1
     load_calls "${rows}"
     len="${#CALL_VERB[@]}"
-    if (( len < k + 2 )); then
+    clear_i=$(( k * 2 ))
+    if (( len < clear_i + 2 )); then
         sed 's/^/  | /' <<< "${rows}" >&2
         fail "${step}: ${len} CSCB call(s) of ${id} after its latch, fewer than ${k} still-latched rounds, the clearing round and its retry"
     fi
     PREV_US[${key}]="${LATCH_US[${key}]}"
     for (( i = 0; i < k; i++ )); do
-        if [[ "${CALL_VERB[i]}" != status ]]; then
+        j=$(( i * 2 ))
+        if [[ "${CALL_VERB[j]}" != status || "${CALL_VERB[j + 1]}" != status ]]; then
             sed 's/^/  | /' <<< "${rows}" >&2
-            fail "${step}: CSCB call ${CALL_VERB[i]} of ${id} at shim line ${CALL_POS[i]}, where a still-latched round's status belongs (each is status alone)"
+            fail "${step}: still-latched round $(( i + 1 )) of ${id} is not exactly two statuses"
         fi
-        check_cadence "${step}: round $(( i + 1 ))" "${PREV_US[${key}]}" "${CALL_US[i]}" "${CALL_US[i]}" "${CALL_NONE}"
-        PREV_US[${key}]="${CALL_US[i]}"
+        (( CALL_POS[j + 1] > CALL_POS[j] && CALL_US[j + 1] >= CALL_US[j] )) \
+            || fail "${step}: still-latched round $(( i + 1 )) confirmation does not follow its initial read"
+        check_cadence "${step}: round $(( i + 1 ))" "${PREV_US[${key}]}" "${CALL_US[j]}" "${CALL_US[j + 1]}" "${CALL_NONE}"
+        PREV_US[${key}]="${CALL_US[j]}"
     done
+    # Keep the clearing read/retry assertions below indexed at their first
+    # call, after the exact two-status still-latched rounds.
+    k="${clear_i}"
     [[ "${CALL_VERB[k]}" == status ]] \
         || fail "${step}: the clearing round's first call of ${id} is ${CALL_VERB[k]} at shim line ${CALL_POS[k]}, not status"
     check_cadence "${step}: the clearing round (the retry's first call, ${CALL_VERB[k + 1]})" "${PREV_US[${key}]}" "${CALL_US[k]}" \
@@ -2830,7 +2861,7 @@ check_launch_start() {
         fi
     done <<< "${fm}"
     [[ -n "${marked}" ]] || fail "${step}: no find-missing between the last still-latched round (shim line ${CALL_POS[k - 1]}) and the clearing round (${CALL_POS[k]})"
-    echo "${TEST_NAME}: ${step}: ${k} still-latched round(s), each status alone; the row marked missing by the find-missing at ${marked}; the clearing round's status at shim line ${CALL_POS[k]}, the retry's first call ${CALL_VERB[k + 1]} at ${CALL_POS[k + 1]}"
+    echo "${TEST_NAME}: ${step}: $(( k / 2 )) still-latched round(s), each two statuses; the row marked missing by the find-missing at ${marked}; the clearing round's status at shim line ${CALL_POS[k]}, the retry's first call ${CALL_VERB[k + 1]} at ${CALL_POS[k + 1]}"
     # One bring-up retry: one after-clear retry line.
     head="$(fmk_text latchClearRetryAtOnceLineHead "${PERSONA_NAME[${key}]}")" \
         || fail "${step}: fmk-texts.ts could not print latchClearRetryAtOnceLineHead"

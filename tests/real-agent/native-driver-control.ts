@@ -19,6 +19,8 @@ import { strict as assert, AssertionError } from 'node:assert'
 import { nativeInputAdmission, nativeInputObservation } from ${JSON.stringify(join(import.meta.dir, 'native-input-proof.ts'))}
 import { legacyNativeReady, legacyNativeProof, LEGACY_NATIVE_INPUT } from ${JSON.stringify(join(import.meta.dir, 'legacy-native-proof.ts'))}
 import * as proof from ${JSON.stringify(join(import.meta.dir, 'covered-custody-proof.ts'))}
+import * as identity from ${JSON.stringify(join(import.meta.dir, '../../src/persona-identity.ts'))}
+import { debugLogRedactor } from ${JSON.stringify(join(import.meta.dir, 'real-debug-log.ts'))}
 import * as receiptModule from ${JSON.stringify(join(import.meta.dir, '../integration/fixtures/transcript-receipts.ts'))}
 import { parseDeliveryTranscriptRecord, receiptTextMatches } from ${JSON.stringify(join(import.meta.dir, '../../src/delivery-receipt.ts'))}
 import { gatePaths } from ${JSON.stringify(join(import.meta.dir, 'custody-gate.ts'))}
@@ -33,9 +35,11 @@ const receipts = { ...receiptModule, packedReceiptAdapters: async () => ({ parse
 ${between(source, '  const read =', '  const pkg =')}
 const setup = read('setup')
 const evidence = save
-const surface = context.surface
 ${between(source, "  if (phase === 'server')", "  if (phase === 'release')").replace('process.exit(0)', 'return')}
 ${between(source, '  const journalPath =', '  const surface =')}
+${between(source, '  const surface =', "  if (phase === 'surface')").replace('const surface =', 'const observedSurface =')}
+const surface = context.surface ?? observedSurface
+${between(source, "  if (phase === 'surface')", "  if (phase === 'cli')").replace('process.exit(0)', 'return')}
 ${between(source, '    const adapters =', '    const barrier =')}
 ${between(source, '    const barrier =', "    if (phase === 'seed-ready')")}
 ${between(source, "    if (phase === 'seed-ready')", "    } else throw new Error('unknown custody phase')")}
@@ -69,9 +73,10 @@ const oracleError = proof.CustodyEvidenceError
 ${diagnostics}
 ${failureControl}
 export async function run(phase: string, context: any) {
-  const { root, directory, instance, work, home, client, raw, pkg, evidenceDirectory, key = 'native', arg } = context
+  const { root, directory, instance, work, home, client, raw, pkg, evidenceDirectory, key = 'native', arg, persona = { name: key } } = context
   const process = { env: { HOME: home, REAL_AGENT_EVIDENCE_DIR: evidenceDirectory,
-    SLACK_STATE_DIR: context.state ?? join(root, 'state'), CUSTODY_SHIM: context.shim } }
+    SLACK_STATE_DIR: context.state ?? join(root, 'state'), CUSTODY_SHIM: context.shim, CUSTODY_SLACK: context.slack } }
+  const redact = debugLogRedactor(process.env)
   const console = { log() {} }
   ${body}
 }

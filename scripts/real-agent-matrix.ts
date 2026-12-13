@@ -22,6 +22,8 @@ export const HEAVY_SCRIPTS = [
   'test-104-fmk-real-idle-compact.sh',
   'test-105-fmk-real-covered-current.sh', 'test-106-fmk-real-covered-abandon.sh',
   'test-107-fmk-real-legacy-input.sh',
+  'test-108-fmk-real-idle-wake.sh',
+  'test-109-fmk-real-burst.sh', 'test-110-fmk-real-delivery-switch.sh',
 ] as const
 // AD 0.17.0 typed input is unqualified on this historical Claude fixture.
 function qualifiedHeavyScript(version: string, script: string): boolean {
@@ -405,7 +407,7 @@ export async function runMatrix(options: MatrixOptions): Promise<boolean> {
       const survivors = await run(codexLoginContainerListArgs(), 30_000, true, false, true)
       assertNoCodexLoginContainers(survivors.code, survivors.text)
     }
-    if ((await run(['docker', 'image', 'inspect', 'cscb-ci-base:v11', '--format', '{{.Id}}'], 30_000)).code !== 0) {
+    if ((await run(['docker', 'image', 'inspect', 'cscb-ci-base:v12', '--format', '{{.Id}}'], 30_000)).code !== 0) {
       if ((await run(['bash', 'scripts/ci-base-build.sh'], 30 * 60_000)).code !== 0) throw new Error('Heavy base build failed')
     }
     if ((await run(['bun', 'pm', 'pack', '--ignore-scripts', '--filename', join(stage, 'package.tgz'), '--quiet'], 120_000)).code !== 0) throw new Error('Packing production failed')

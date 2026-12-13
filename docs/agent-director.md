@@ -1,12 +1,12 @@
 # agent-director
 
-CSCB requires agent-director CLI 0.19.0 or later for server start and Bot Launches; its exact client pin remains `agent-director@0.18.8`. This CSCB release and agent-director 0.19.0 install together: [Upgrading to per-Bot Agent Delivery](migration.md#upgrading-to-per-bot-agent-delivery). Covered busy-send instances have additional compatibility limits below. Workers require Claude Code 2.1.280 or later.
+CSCB requires agent-director CLI 0.19.0 or later for server start and Bot Launches; its exact client pin is `agent-director@0.19.1`. This CSCB release and agent-director 0.19.0 install together: [Upgrading to per-Bot Agent Delivery](migration.md#upgrading-to-per-bot-agent-delivery). Covered busy-send instances have additional compatibility limits below. Workers require Claude Code 2.1.280 or later.
 
 CSCB runs every bot through [agent-director](https://github.com/gabemahoney/agent-director), installed system-wide. This page covers checking that install, the `install-cscb` skill that walks you through a failed check, and the agent-director settings CSCB reads.
 
 ## Delivery and reconnect compatibility
 
-CSCB chooses delivery per persona from agent-director's `get` result. Instances with `busy_send` absent or `not_covered` support delivery and automatic reconnect with the pinned client. Covered instances require a matching busy-send client; the bundled `agent-director@0.18.8` cannot deliver to them, so CSCB keeps their messages queued. A successful install check does not establish covered-delivery support.
+CSCB chooses delivery per persona from agent-director's `get` result. Instances with `busy_send` absent or `not_covered` support delivery and automatic reconnect with the pinned client. The bundled `agent-director@0.19.1` client also supports covered delivery when agent-director reports `busy_send: covered` and the persona is connected and ready for delivery. A successful install check does not establish covered-delivery support.
 
 With a matching busy-send client and agent-director 0.19.0 or later (release candidates included), covered reconnect conditionally pauses the waiting persona, then resumes with explicit Agent Delivery in the same Conversation, replacing its worker once. Startup recovery, restored service after an Agent Delivery refusal and missing delivery route recovery use this path, including with `session_restart_delay: 0`.
 
@@ -76,7 +76,7 @@ folder:
 
 The skill first names the current joint installation and
 [downgrade procedure](migration.md#downgrading-to-an-earlier-release), and the
-bundled client pin, `agent-director@0.18.8`. It runs no install or upgrade
+bundled client pin, `agent-director@0.19.1`. It runs no install or upgrade
 of the client or binary.
 
 The skill calls `bun run install-check` on each iteration and relays any
@@ -104,9 +104,15 @@ who haven't yet installed CSCB at all.
 
 ## agent-director's timing settings
 
-agent-director keeps its timing settings in the `[tmux]` table of `~/.config/agent-director/config.toml`. They are agent-director's settings, not CSCB configuration: CSCB only reads them, from the file under the HOME the server runs in. Set HOME to a nonempty absolute path: CSCB refuses to read settings through an unset, empty or relative HOME, and the agent-director installer and uninstaller exit 2 for those values.
+agent-director keeps its timing settings in `~/.config/agent-director/config.toml`. CSCB reads the `[tmux]` values below, `[pause] timeout_seconds` and `[state] settle_ms`. They are agent-director's settings, not CSCB configuration: CSCB only reads them, from the file under the HOME the server runs in.
 
-The server reads the table when it starts and every 120 s after that, whatever `health_check_interval` is (`0` included), so a change on the host is used within about 120 s (each read follows the binary re-check, which runs 120 s after the previous one ends and can take up to its 30 s time limit). It applies agent-director's own rule: a missing file, a missing key or `0` means agent-director's default. At the first read it accepts, and at each later accepted read that changes any of them, the server writes one line to `server.log` with the nine `[tmux]` values in effect; a read that changes only `[pause] timeout_seconds` (see [Sizing the agent-director call timeout](#sizing-the-agent-director-call-timeout)) writes none.
+Set HOME to a nonempty absolute path: CSCB refuses to read settings through an unset, empty or relative HOME, and the agent-director installer and uninstaller exit 2 for those values.
+
+The server reads the settings when it starts and every 120 s after that, whatever `health_check_interval` is (`0` included), so a change on the host is used within about 120 s (each read follows the binary re-check, which runs 120 s after the previous one ends and can take up to its 30 s time limit). For `[tmux]`, a missing file, a missing key or `0` means agent-director's default. At the first read it accepts, and at each later accepted read that changes any of them, the server writes one line to `server.log` with the nine `[tmux]` values in effect; a read that changes only `[pause] timeout_seconds` or `[state] settle_ms` writes none.
+
+`[state] settle_ms` is a whole number from `0` to `60000` milliseconds; a missing file, table or key means `0`. An invalid value is unknown, so CSCB uses the documented maximum of 60000 ms. A refused settings read retains the last accepted settle value; before any accepted read it is unknown.
+
+For its recovery and delivery checks, a persona's row reading `pending` without a valid launch start requires confirmation after this interval, measured from the first response; at zero the confirmation is immediate. Further state confirmations require agent-director's timestamp to show a recent raw-state change, with no new wait once more than 60000 ms has elapsed since the first response; only the final answer decides the hold. A resume with queued Held messages can stay pending longer while agent-director settles rapid state changes; see the [hold entry](../skills/debug-slack-channel-bots/SKILL.md#a-persona-posts-a-held-launch-start-not-recorded-notice) for the timing diagnostic and persistent-hold checks.
 
 | Key | Default |
 |---|---|
@@ -122,7 +128,7 @@ The server reads the table when it starts and every 120 s after that, whatever `
 
 `pending_grace_seconds` also sets the server's own waits on a persona's instance that is still starting, each counted from its launch's start: the server starts checking the instance with agent-director once `pending_grace_seconds` has passed, and posts the *Launch stuck* or *Session not starting* notice once the later of 5 minutes and `pending_grace_seconds` plus 60 s has passed (see "A persona's instance is still starting" and "A persona posts a *Launch stuck* or *Session not starting* notice" in [Troubleshooting](troubleshooting.md#troubleshooting)).
 
-If the file can't be read or parsed, or a `[tmux]` value is one agent-director refuses (not a whole number, negative, above 2^63 − 1, or below its minimum), the server keeps the last values it accepted (the defaults, if none yet) and writes one line to `server.log`. The `debug-slack-channel-bots` skill explains that line under "agent-director's timing settings". agent-director's own answers always decide; the server's reading of the file never overrides them.
+If the file can't be read or parsed, or a `[tmux]` value is one agent-director refuses (not a whole number, negative, above 2^63 − 1, or below its minimum), the server keeps the last `[tmux]` values it accepted (their defaults, if none yet) and writes one line to `server.log`. The `debug-slack-channel-bots` skill explains that line under "agent-director's timing settings". agent-director's own answers always decide; the server's reading of the file never overrides them.
 
 On agent-director 0.16 and 0.17.0, a bot's state can show as `needs_intelligence` (raw state `check_permission`: an unanswered prompt shows as `needs_intelligence` once `[state] needs_intelligence_timeout_seconds` passes) or `idle_screen` (raw state `working`); CSCB reads each as its raw state, so it relays the prompt and recovers the bot as usual. On other agent-director releases CSCB reads the state as given. agent-director's `[state]` timeouts need no change for CSCB.
 
@@ -133,7 +139,7 @@ On agent-director 0.16 and 0.17.0, a bot's state can show as `needs_intelligence
 - **The server** uses the value from the configuration its start runs: the last-applied record, else `config.json`.
 - **`stop --stop-bots` and `clean_restart`** use the value from the last-applied record, else `config.json`. When `stop --stop-bots` can't read that configuration, it uses the default `60000`.
 
-A call that runs past the timeout ends in an error while agent-director may still be carrying out the verb. When that call launches a persona, the server reads the persona's state once and does not launch it again while that instance may still be starting (see "A persona's instance is still starting" in [Troubleshooting](troubleshooting.md#troubleshooting)). So the setting must be greater than its **need**: the largest ceiling among the agent-director verbs CSCB calls, plus a 15 s margin (15000 ms: the store's 10 s busy timeout and 5 s to start agent-director's CLI). Each ceiling is computed from the host's `[tmux]` values in the table above, with these letters:
+A call that runs past the timeout ends in an error while agent-director may still be carrying out the verb. When that call launches a persona, the server reads the persona's state, with a settle-time confirmation if pending without a valid launch start, and does not launch it again while that instance may still be starting (see "A persona's instance is still starting" in [Troubleshooting](troubleshooting.md#troubleshooting)). So the setting must be greater than its **need**: the largest ceiling among the agent-director verbs CSCB calls, plus a 15 s margin (15000 ms: the store's 10 s busy timeout and 5 s to start agent-director's CLI). Each ceiling is computed from the host's `[tmux]` values in the table above, with these letters:
 
 | Letter | `[tmux]` key |
 |---|---|

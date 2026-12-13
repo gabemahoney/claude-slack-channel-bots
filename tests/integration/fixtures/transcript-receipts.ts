@@ -94,7 +94,19 @@ export function receiptJournal(stateDir: string, key: string): any[] {
     // one canonical acceptance without duplicating the logical item.
     restored.push(accepted, ...records.filter(r => r.kind !== 'accepted'))
   }
-  return [...current, ...restored].sort((a, b) => a.seq - b.seq)
+  // Keep first-observed physical record order across validated compaction.
+  // Only the records selected above may survive: live items still own state.
+  const selected = new Map<string, any[]>()
+  for (const r of [...current, ...restored]) {
+    const id = JSON.stringify(r)
+    selected.set(id, [...(selected.get(id) ?? []), r])
+  }
+  const ordered: any[] = []
+  for (const r of [...history, ...current, ...restored]) {
+    const id = JSON.stringify(r), selectedRecord = selected.get(id)?.shift()
+    if (selectedRecord) ordered.push(selectedRecord)
+  }
+  return ordered
 }
 export function transcriptFiles(root: string): string[] {
   if (!existsSync(root)) return []
@@ -291,7 +303,33 @@ function diagnosticTime(log: readonly string[], kind: string, key: string, item:
   if (!matches.length || matches.some(at => !Number.isFinite(at) || at < 0)) throw new Error(`Item ${item.seq} has no valid ${kind} timestamp`)
   return Math.min(...matches)
 }
-export interface AuditOptions { stateDir: string; key: string; shimLog: string; transcripts: string[]; expectedCount?: number; noRetype?: boolean }
+export interface AuditOptions { stateDir: string; key: string; shimLog: string; transcripts: string[]; expectedCount?: number; noRetype?: boolean; exactOneTakeIn?: boolean }
+/** Explicit mode overrides the scenario default; existing callers stay permissive. */
+export function receiptAuditMode(mode = process.env.CSCB_RECEIPT_AUDIT_MODE ?? ''): Pick<AuditOptions, 'noRetype' | 'exactOneTakeIn'> {
+  if (!mode) return {}
+  if (mode === 'no-retype') return { noRetype: true }
+  if (mode === 'exact-one-take-in') return { exactOneTakeIn: true }
+  throw new Error('Invalid receipt audit mode')
+}
+/** A completion orders by its own successful Pair, never a refused attempt or
+ * a timestamp. Unfinished work retains its latest live Pair for the watchdog. */
+function receiptParts(journal: readonly any[], accepted: readonly any[]) {
+  const parts = accepted.flatMap(item => {
+    const fixed = journal.find(r => r.kind === 'fixed' && r.seq === item.seq)
+    return (fixed?.parts ?? []).map((text: string, index: number) => {
+      const part = index + 1
+      const delivered = journal.find(r => r.kind === 'delivered' && r.seq === item.seq && r.part === part)
+      const covered = coveredPart(journal, item.seq, part, delivered)
+      const intent = journal.filter(r => r.kind === 'submitted' && r.seq === item.seq && r.part === part
+        && (!delivered || r.delivery_request_id === delivered.receipt?.uuid)
+        && !journal.some(other => other.kind === 'refused' && other.seq === r.seq && other.attempt === r.attempt)).at(-1)
+      return { item, text, part, delivered, covered, intent, position: intent ? journal.indexOf(intent) : Infinity }
+    })
+  })
+  const covered = parts.filter(p => p.covered).sort((a, b) => a.position - b.position)
+  let next = 0
+  return parts.map(p => p.covered ? covered[next++]! : p)
+}
 // AD 8e95f63a: internal/store/busy_send_capabilities.go:119-126,190-194;
 // internal/hook/busy_send_claude.go:35-54. b.cny's static 2.1.280 evidence
 // (artifacts/claude-binary-fragments.md) establishes its kind-only origin;
@@ -386,29 +424,13 @@ export function receiptProgress(options: AuditOptions, entries: readonly Transcr
   const takes = receiptTakes(personaTranscripts(options.key, journal, log, entries))
   const used = new Set<number>()
   let completed = 0
-  const boundIntent = (intent: any, delivered: any, take: TranscriptEntry) => durableCoveredReceipt(
+  const boundIntent = (intent: any, delivered: any, take: TranscriptEntry) => !!delivered && durableCoveredReceipt(
     journal.filter(r => r.kind !== 'submitted' || r.seq !== delivered.seq || r.part !== delivered.part || r === intent),
     options.key, delivered, take)
-  const parts = workloadItems(journal).flatMap(item => {
-    const fixed = journal.find(r => r.kind === 'fixed' && r.seq === item.seq)
-    return (fixed?.parts ?? []).map((text: string, index: number) => {
-      const delivered = journal.find(r => r.kind === 'delivered' && r.seq === item.seq && r.part === index + 1)
-      const covered = coveredPart(journal, item.seq, index + 1, delivered)
-      const intent = journal.filter(r => r.kind === 'submitted' && r.seq === item.seq && r.part === index + 1
-        && r.instance_id === `cscb_${options.key}` && r.delivery_request_id === delivered?.receipt?.uuid && Number.isFinite(r.at)
-        && !journal.some(other => other.kind === 'refused' && other.seq === r.seq && other.attempt === r.attempt)
-        && takes.some(e => e.at >= item.received_at && textMatches(e, text, true, adapters) && boundIntent(r, delivered, e))).sort((a, b) => a.at - b.at)[0]
-      return { item, text, delivered, covered, intent, intentAt: intent?.at ?? Infinity, index }
-    })
-  })
-  // Reorder covered work only; native parts keep their existing traversal.
-  const ordered = parts.filter(p => p.covered).sort((a, b) => a.intentAt - b.intentAt || a.item.seq - b.item.seq || a.index - b.index)
-  let nextCovered = 0
-  for (const part of parts) {
-    const { item, text, delivered, covered, intent } = part.covered ? ordered[nextCovered++]! : part
+  for (const { item, text, delivered, covered, intent } of receiptParts(journal, workloadItems(journal))) {
     const match = takes.findIndex((e, i) => !used.has(i) && e.at >= item.received_at && textMatches(e, text, covered, adapters)
       && (covered ? intent && boundIntent(intent, delivered, e) : e.path === delivered?.receipt?.path &&
-        (delivered.receipt.uuid ? e.uuid === delivered.receipt.uuid : e.offset === delivered.receipt?.offset)))
+        (delivered?.receipt?.uuid ? e.uuid === delivered.receipt.uuid : e.offset === delivered?.receipt?.offset)))
     if (match >= 0 && (!covered || [...used].every(i => i < match))) { used.add(match); completed++ }
   }
   return completed
@@ -540,61 +562,79 @@ export function auditReceipts(options: AuditOptions, entries: readonly Transcrip
   const takes = receiptTakes(ownEntries)
   let sends: ShimSend[] | undefined
   let previousAppearance = -1, previousDelivered = -Infinity, duplicates = 0
-  const timings: { seq: number; typing_ms: number; delivery_ms: number }[] = []
+  const used = new Set<number>()
+  const measurements = new Map<any, { receivedAt: number; loggedAt: number; firstTyped: number }>()
   for (const item of accepted) {
-    // Internal acceptance bypasses Slack intake's received diagnostic.
     const receivedAt = item.reminder_for === undefined ? diagnosticTime(log, 'message-received', options.key, item) : item.received_at
     if (!Number.isFinite(receivedAt) || receivedAt < 0) throw new Error('Invalid reminder acceptance timestamp')
     const loggedAt = diagnosticTime(log, 'message-delivered', options.key, item)
-    const fixed = journal.find(r => r.seq === item.seq && r.kind === 'fixed')
-    if (!fixed?.parts?.length) throw new Error(`Item ${item.seq} has no fixed parts`)
-    let firstTyped = Infinity, partDelivered = previousDelivered
-    for (let part = 1; part <= fixed.parts.length; part++) {
-      const text = fixed.parts[part - 1]
-      const delivered = journal.find(r => r.seq === item.seq && r.kind === 'delivered' && r.part === part)
-      const covered = coveredPart(journal, item.seq, part, delivered)
-      const fail = (message: string, clause: string): never => {
-        if (covered) throw coveredAuditError(message, item.seq, part, clause)
-        throw new Error(message)
-      }
-      const matches = takes.flatMap((r, i) => textMatches(r, text, covered, adapters) && r.at >= item.received_at ? [i] : [])
-      if (!matches.length) fail(`Item ${item.seq} part ${part} has no exact transcript receipt`, 'exact-text-or-ownership')
-      const first = matches[0]!
-      if (first <= previousAppearance) fail(`Item ${item.seq} first appearance is out of accept order`, 'receipt-order')
-      previousAppearance = first
-      duplicates += matches.length - 1
-      if (!delivered) fail(`Item ${item.seq} part ${part} is still open`, 'missing-completion')
-      const receipt = covered ? undefined : takes.find(r => r.kind === 'take-in' && r.path === delivered.receipt?.path &&
-        (delivered.receipt.uuid ? r.uuid === delivered.receipt.uuid : r.offset === delivered.receipt?.offset))
-      const validReceipt = covered ? durableCoveredReceipt(journal, options.key, delivered, takes[first]!)
-        : receipt && adapters.receiptTextMatches(receipt.text!, text)
-      if (!validReceipt) fail('Durable receipt does not identify matching take-in', 'durable-binding')
-      if (stateStartedAt === undefined) throw new Error('Missing valid state-start timestamp')
-      // shimSends converts seconds to fractional milliseconds; Date.parse gives
-      // whole milliseconds. Compare directly, without rounding away microseconds.
-      // An invalid send time cannot prove prior-state ownership: retain it for
-      // the existing finite/negative typing check below.
-      sends ??= shimSends(readShimLog(options.shimLog)).filter(s => s.instanceId === `cscb_${options.key}`
-        && (!Number.isFinite(s.at) || s.at >= stateStartedAt))
-      const typed = sends.filter(s => s.text === text)
-      if (!typed.length) fail(`Item ${item.seq} part ${part} has no shim send`, 'shim-send')
-      if (typed.some(s => !Number.isFinite(s.at) || s.at < receivedAt)) throw new Error('Missing, invalid or negative typing measurement')
-      if (typed.some(s => s.at < partDelivered)) throw new Error('Successor send preceded prior receipt/delivery log')
-      // Validity and order checks above cover every send; timing uses only sends AD did not refuse.
-      const refused = refusedTextSends(journal, item.seq, part, typed)
-      const keyed = typed.filter((_, i) => !refused.has(i))
-      if (!keyed.length) throw new Error(`Item ${item.seq} part ${part} has no unrefused shim send`)
-      if (options.noRetype && keyed.length !== 1) throw new Error('Text fidelity case retyped')
-      if (options.noRetype && matches.length !== 1) fail('Text fidelity case taken in more than once', 'duplicate-take-in')
-      if (options.noRetype && journal.some(r => r.kind === 'sent' && r.seq === item.seq && r.part === part && r.send_kind === 'enter')) {
-        throw new Error('Text fidelity case needed Enter-only recovery')
-      }
-      firstTyped = Math.min(firstTyped, keyed[0]!.at)
-      if (!Number.isFinite(delivered.at)) throw new Error('Invalid durable delivery timestamp')
-      partDelivered = delivered.at
+    if (!journal.find(r => r.seq === item.seq && r.kind === 'fixed')?.parts?.length) throw new Error(`Item ${item.seq} has no fixed parts`)
+    measurements.set(item, { receivedAt, loggedAt, firstTyped: Infinity })
+  }
+  const parts = receiptParts(journal, accepted)
+  for (const { item, text, part, delivered, covered, intent } of parts) {
+    const measurement = measurements.get(item)!, { receivedAt } = measurement
+    const fail = (message: string, clause: string): never => {
+      if (covered) throw coveredAuditError(message, item.seq, part, clause)
+      throw new Error(message)
     }
+    const matches = takes.flatMap((r, i) => textMatches(r, text, covered, adapters) && r.at >= item.received_at ? [i] : [])
+    if (!matches.length) fail(`Item ${item.seq} part ${part} has no exact transcript receipt`, 'exact-text-or-ownership')
+    const first = matches.find(i => !used.has(i)) ?? -1
+    if (first <= previousAppearance) fail(`Item ${item.seq} first appearance is out of accept order`, 'receipt-order')
+    previousAppearance = first
+    used.add(first)
+    if (!delivered) fail(`Item ${item.seq} part ${part} is still open`, 'missing-completion')
+    const receipt = covered ? undefined : takes.find(r => r.kind === 'take-in' && r.path === delivered.receipt?.path &&
+      (delivered.receipt.uuid ? r.uuid === delivered.receipt.uuid : r.offset === delivered.receipt?.offset))
+    const validReceipt = covered ? durableCoveredReceipt(journal, options.key, delivered, takes[first]!)
+      : receipt && adapters.receiptTextMatches(receipt.text!, text)
+    if (!validReceipt) fail('Durable receipt does not identify matching take-in', 'durable-binding')
+    if (stateStartedAt === undefined) throw new Error('Missing valid state-start timestamp')
+    // shimSends converts seconds to fractional milliseconds; Date.parse gives
+    // whole milliseconds. Compare directly, without rounding away microseconds.
+    // An invalid send time cannot prove prior-state ownership: retain it for
+    // the existing finite/negative typing check below.
+    sends ??= shimSends(readShimLog(options.shimLog)).filter(s => s.instanceId === `cscb_${options.key}`
+      && (!Number.isFinite(s.at) || s.at >= stateStartedAt))
+    const typed = sends.filter(s => s.text === text && (!covered || !intent ||
+      argument(shimCommand(s.words).args, '--caller-uuid') === intent.caller_uuid &&
+      argument(shimCommand(s.words).args, '--delivery-request-id') === intent.delivery_request_id))
+      .filter(s => {
+        // Native take-in evidence overrides a claimed safe refusal.
+        if (covered || takes.some(t => t.at >= item.received_at && textMatches(t, text, true, adapters))) return true
+        const args = shimCommand(s.words).args
+        const caller = argument(args, '--caller-uuid'), request = argument(args, '--delivery-request-id')
+        // Excuse only an unconsumed covered attempt bound to this exact part.
+        // Ordinary Typed refusals stay below.
+        return !caller || !request || !journal.some(r => r.kind === 'submitted' && r.seq === item.seq && r.part === part
+          && r.caller_uuid === caller && r.delivery_request_id === request
+          && journal.some(refused => refused.kind === 'refused' && refused.seq === r.seq && refused.attempt === r.attempt))
+      })
+    if (!typed.length) fail(`Item ${item.seq} part ${part} has no shim send`, 'shim-send')
+    if (typed.some(s => !Number.isFinite(s.at) || s.at < receivedAt)) throw new Error('Missing, invalid or negative typing measurement')
+    if (!covered && typed.some(s => s.at < previousDelivered)) throw new Error('Successor send preceded prior receipt/delivery log')
+    // Validity and order checks above cover every send; timing uses only sends AD did not refuse.
+    const refused = refusedTextSends(journal, item.seq, part, typed)
+    const keyed = typed.filter((_, i) => !refused.has(i))
+    if (!keyed.length) throw new Error(`Item ${item.seq} part ${part} has no unrefused shim send`)
+    if (options.noRetype && (keyed.length !== 1 || covered && sends.filter(s => s.text === text).length > parts.filter(p => p.text === text).length)) throw new Error('Text fidelity case retyped')
+    if (options.noRetype && journal.some(r => r.kind === 'sent' && r.seq === item.seq && r.part === part && r.send_kind === 'enter')) {
+      throw new Error('Text fidelity case needed Enter-only recovery')
+    }
+    measurement.firstTyped = Math.min(measurement.firstTyped, keyed[0]!.at)
+    if (!Number.isFinite(delivered.at)) throw new Error('Invalid durable delivery timestamp')
+    // Typed successors still wait for the prior part and whole-item log.
+    previousDelivered = Math.max(delivered.at, part === journal.find(r => r.kind === 'fixed' && r.seq === item.seq).parts.length
+      ? measurement.loggedAt : -Infinity)
+  }
+  // Allocate distinct native batch slots first, even for identical parts.
+  // Any further matching slot is a duplicate, independently of AD call count.
+  duplicates = takes.filter((take, i) => !used.has(i) && parts.some(p => take.at >= p.item.received_at && textMatches(take, p.text, p.covered, adapters))).length
+  if ((options.noRetype || options.exactOneTakeIn) && duplicates) throw new Error('Text fidelity case taken in more than once')
+  const timings: { seq: number; typing_ms: number; delivery_ms: number }[] = []
+  for (const [item, { firstTyped, receivedAt, loggedAt }] of measurements) {
     if (loggedAt < firstTyped || loggedAt < receivedAt) throw new Error('Negative or inconsistent delivery measurement')
-    previousDelivered = loggedAt
     if (item.reminder_for === undefined) timings.push({ seq: item.seq, typing_ms: firstTyped - receivedAt, delivery_ms: loggedAt - receivedAt })
   }
   return { items: inputs.length, reminders: reminders.length, duplicates, tokens: transcriptTokens(ownEntries), timings }
@@ -791,19 +831,19 @@ if (import.meta.main) {
     if (process.argv[2] === 'thread-latency') {
       const [stateDir, key, shimLog, root, scenario, mode, channel, delayed, hung, ...samples] = process.argv.slice(3)
       const adapters = await packedReceiptAdapters(), transcripts = transcriptFiles(root)
-      const audited = auditReceipts({ stateDir, key, shimLog, transcripts }, readTranscripts(transcripts, adapters), adapters)
+      const audited = auditReceipts({ stateDir, key, shimLog, transcripts, ...receiptAuditMode() }, readTranscripts(transcripts, adapters), adapters)
       console.log(receiptsRecord(audited, transcripts.length))
       process.exit(threadLatency({ key, channel, samples, delayed, hung, scenario, mode: mode as ThreadLatencyOptions['mode'] },
         audited.timings, receiptJournal(stateDir, key), shimSends(readShimLog(shimLog))))
     }
     const [command, stateDir, key, shimLog, root, count, mode, statusFile] = process.argv.slice(2)
-    if (!stateDir || !key || !shimLog || !root || !['audit', 'ready', 'progress', 'latency', 'diagnostic'].includes(command ?? '')) throw new Error('Usage: transcript-receipts <audit|ready|progress|latency|diagnostic> <state-dir> <key> <shim-log> <transcript-root> [count] [no-retype]')
+    if (!stateDir || !key || !shimLog || !root || !['audit', 'ready', 'progress', 'latency', 'diagnostic'].includes(command ?? '')) throw new Error('Usage: transcript-receipts <audit|ready|progress|latency|diagnostic> <state-dir> <key> <shim-log> <transcript-root> [count] [no-retype|exact-one-take-in]')
     const adapters = await packedReceiptAdapters()
     if (command === 'diagnostic') {
       const readJSON = (path?: string) => { try { return path ? JSON.parse(readFileSync(path, 'utf8')) : {} } catch { return {} } }
       let entries: TranscriptEntry[] = [], transcripts: string[] = [], transcriptsReadable = true
       try { transcripts = transcriptFiles(root); entries = readTranscripts(transcripts, adapters) } catch { transcriptsReadable = false }
-      const evidence = deliveryFailureEvidence({ stateDir, key, shimLog, transcripts, expectedCount: count ? Number(count) : undefined, noRetype: mode === 'no-retype' }, entries, adapters,
+      const evidence = deliveryFailureEvidence({ stateDir, key, shimLog, transcripts, expectedCount: count ? Number(count) : undefined, ...receiptAuditMode(mode || undefined) }, entries, adapters,
         readJSON(statusFile))
       console.log(`recorded: delivery diagnostic ${JSON.stringify({ ...evidence, transcriptsReadable })}`)
       process.exit(0)
@@ -811,10 +851,10 @@ if (import.meta.main) {
     const transcripts = transcriptFiles(root)
     const entries = readTranscripts(transcripts, adapters)
     if (command === 'progress') {
-      console.log(receiptProgress({ stateDir, key, shimLog, transcripts }, entries, adapters))
+      console.log(receiptProgress({ stateDir, key, shimLog, transcripts, ...receiptAuditMode(mode || undefined) }, entries, adapters))
       process.exit(0)
     }
-    const result = auditReceipts({ stateDir, key, shimLog, transcripts, expectedCount: command !== 'latency' && count ? Number(count) : undefined, noRetype: mode === 'no-retype' }, entries, adapters)
+    const result = auditReceipts({ stateDir, key, shimLog, transcripts, expectedCount: command !== 'latency' && count ? Number(count) : undefined, ...receiptAuditMode(mode || undefined) }, entries, adapters)
     if (command !== 'ready') {
       console.log(receiptsRecord(result, transcripts.length))
       if (command === 'latency') {

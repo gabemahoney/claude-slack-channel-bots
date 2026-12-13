@@ -49,7 +49,7 @@ export function stageCollabKit(tree: string, stage: string): void {
   mkdirSync(join(stage, 'base/docker'), { recursive: true })
   writeFileSync(join(stage, 'base/Dockerfile'), baseDockerfile(readFileSync(join(tree, 'docker/Dockerfile.test.base'), 'utf8')))
   for (const name of ['ad-client-check.sh', 'install-real-agents.sh', 'install-real-codex.sh']) copyFileSync(join(tree, 'docker', name), join(stage, 'base/docker', name))
-  for (const name of ['collab1-remote.ts', 'context.ts', 'settings.ts']) copyFileSync(join(import.meta.dir, name), join(stage, name))
+  for (const name of ['collab1-remote.ts', 'context.ts', 'plan.ts', 'settings.ts']) copyFileSync(join(import.meta.dir, name), join(stage, name))
 }
 export async function startCollab(transfer: Transfer, remote: string, archive: Uint8Array, kit: string, commit: string): Promise<void> {
   // The directory must be new. A lost reply is an uncertain start, never a retry.
@@ -60,13 +60,15 @@ export async function startCollab(transfer: Transfer, remote: string, archive: U
   const runner = `umask 022; export PATH="$HOME/.local/bin:$PATH"; exec bun "$HOME/${remote}/kit/collab1-remote.ts" "$HOME/${remote}" ${commit} ${CODEX_MODEL}`
   // SCP can apply the remote shell's restrictive mask. Repair only the plain
   // kit beneath the private run; a failed chmod must prevent the background start.
-  const launch = `chmod -R u=rwX,go=rX ${shellWord(remote + '/kit')} && (nohup bash -lc ${shellWord(runner)} >/dev/null 2>&1 </dev/null &)`
+  // Keep pre-start diagnostics on collab1, outside the exported evidence.
+  const launch = `chmod -R u=rwX,go=rX ${shellWord(remote + '/kit')} && (umask 077; nohup bash -lc ${shellWord(runner)} >${shellWord(remote + '/launch.log')} 2>&1 </dev/null &)`
   if ((await transfer.call(sshArgs(launch))).code !== 0) throw new Error('collab1 launch unconfirmed; resume only, never relaunch')
 }
 export async function collectCollab(transfer: Transfer, remote: string, output: string): Promise<CollabManifest> {
   // One bounded blocking wait. Resume only reads this existing run.
-  const wait = `for i in $(seq 1 1920); do if test -f ${shellWord(remote + '/manifest.json')}; then cat ${shellWord(remote + '/manifest.json')}; exit; fi; sleep 15; done; exit 124`
+  const wait = `for i in $(seq 1 1920); do if test -f ${shellWord(remote + '/manifest.json')}; then cat ${shellWord(remote + '/manifest.json')}; exit; fi; sleep 15; if test "$i" -ge 8 && ! test -f ${shellWord(remote + '/started')} && ! test -f ${shellWord(remote + '/manifest.json')}; then exit 125; fi; done; exit 124`
   const response = await transfer.call(sshArgs(wait))
+  if (response.code === 125) throw new Error('collab1 runner never started; read launch.log in its run directory on collab1')
   if (response.code !== 0) throw new Error('collab1 unreachable or unfinished; verify operator SSH host key/bastion, then resume')
   let manifest: CollabManifest
   try { manifest = JSON.parse(response.text) } catch { throw new Error('collab1 manifest missing or malformed') }

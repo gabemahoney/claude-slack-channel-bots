@@ -100,12 +100,12 @@ and shim-driven `not_covered` / safe `agent_not_covered` fallback on an
 uncovered launch. With a truly covered candidate launch those legacy legs
 are omitted explicitly: changing `get` cannot turn its real native transport
 into a legacy one. Held/lookup/final/unknown cases inject synthetic custody
-facts into the packed executor with an explicit fixture transport, because
-the pinned 0.18.8 client cannot serialize E2 options. The stub has no native
-FileChanged/asyncRewake route; this is not proof of E2's client serializer,
+facts into the packed executor with an explicit fixture transport to exercise
+controlled custody outcomes independently of native Claude delivery. The stub
+has no native FileChanged/asyncRewake route; this is not proof of E2's client serializer,
 native Claude delivery, actual turn start, or E6 conditional pause. Run the
 real Claude scenarios against the supplied E2 pair for that evidence;
-covered reconnect stays default-off until AD announces E6 support.
+covered reconnect uses conditional pause and resume with the supported client and agent-director 0.19.0 or later, subject to fresh coverage and readiness checks.
 
 Cheap standalone controls, requiring no Docker or native agent:
 `bun tests/integration/fixtures/busy-send-controls.ts` and
@@ -826,19 +826,21 @@ input is set; this project's host invocation uses the CI family.
 
 ### The base image
 
-The test image is built `FROM` the base image `cscb-ci-base:v11`, the one
+The test image is built `FROM` the base image `cscb-ci-base:v12`, the one
 `docker/Dockerfile.test`'s `FROM` line names. Every admission first checks the
-runtime/client pins against GitHub Latest and npm `latest`, verifies release
-commit/digests and package/lock consistency, and validates a present base's
-release record by immutable image ID.
+GitHub release by tag `v<AD_VERSION>` (pre-release allowed, draft refused)
+and npm `agent-director/<AD_CLIENT_VERSION>` metadata under any dist-tag,
+verifies release commit/digests and package/lock consistency, and validates
+a present base's release record by immutable image ID. A newer AD release
+does not invalidate a published pin.
 
-Stale pins, digest mismatch,
+Unpublished pins, digest mismatch,
 unresolved lookup and mismatched cached base produce **FAIL**, with no override,
 warning or offline path, including selective/candidate runs. Appearing and
 just-built bases must also pass before the test image builds.
 
 Anonymous GitHub 403/429 can use the existing `gh` sign-in fallback. Use the
-[strict-check failure codes, sign-in setup and recovery](../../../docker/README.md#strict-latest-agent-director-check):
+[strict-check failure codes, sign-in setup and recovery](../../../docker/README.md#pinned-agent-director-release-check):
 update/commit pins and rebuild the base for drift, or restore lookup access
 and retry later for service failures. A present mismatched base is not
 silently rebuilt.

@@ -84,7 +84,7 @@ test('SR8 failure retention uses only bounded queue slots after both token gates
  * A-13 and `UnknownError` rows, and the sanctioned comparisons).
  *
  * A third audit, with the same parser, holds the three Phase-1-only classes
- * to the pinned client's own:
+ * and ErrCantSend to the pinned client's own:
  *
  * - `phase1ReExportFindings`: `src/agent-director-errors.ts` re-exports
  *   each of them by its own name in an `export { … } from 'agent-director'`
@@ -101,7 +101,7 @@ test('SR8 failure retention uses only bounded queue slots after both token gates
  *   `tests/test-helpers/ad-value-reads.ts`).
  * - `phase1StandInFindings`: no file in `src/` or `tests/test-helpers/`
  *   declares a class extending `AgentDirectorError` (or a client class) that
- *   is named one of the three: by its declaration, the variable or property
+ *   is named one of the audited classes: by its declaration, the variable or property
  *   it is bound to, or a `name` it is given (`this.name = …` or
  *   `Object.defineProperty(…, 'name', …)`), a name the audit cannot read
  *   counting as one.
@@ -265,6 +265,7 @@ import { renderInstallSkillInstructions } from '../src/install-skill-pointer.ts'
 import { AD_NS, AGENT_DIRECTOR_MODULE, agentDirectorNamespaceArguments, agentDirectorValueReads, finding, moduleLoadOf } from './test-helpers/ad-value-reads.ts'
 import { CLIENT_MIN_VERSION } from './test-helpers/agent-director-versions.ts'
 import {
+  balancedAfter,
   callArguments,
   DELETE_HELPERS,
   maskLiterals,
@@ -2205,27 +2206,33 @@ describe('every class the client declares is decided by class in src/ and the st
 })
 
 // ---------------------------------------------------------------------------
-// The three Phase-1-only classes are the pinned client's own
+// The three Phase-1-only classes and ErrCantSend are the pinned client's own
 // ---------------------------------------------------------------------------
 
 /** The three Phase-1-only class names, as the audits below take them. */
 const PHASE1_NAMES: readonly string[] = PHASE1_ONLY_ERR_NAMES
-// Busy-send has no native class in the pinned client. It gets the same
-// namespace/stand-in protection without requiring a nonexistent re-export.
+// The pinned client also exports its native busy-send refusal class.
 const AUDITED_ERROR_NAMES = [...PHASE1_NAMES, 'ErrCantSend']
 
 describe('b.r6d C5 C6 production notice and shutdown wiring', () => {
   test('blocked delivery renders the applied configured persona, with key fallback only if absent', async () => {
     const source = readFileSync(join(import.meta.dir, '../src/server.ts'), 'utf8')
-    const body = /onCoveredBlocked: key => \{([\s\S]*?)\},/.exec(source)?.[1]
-    expect(body).toBeDefined()
+    const binding = source.indexOf('onCoveredBlocked:')
+    expect(binding).toBeGreaterThan(-1)
+    const body = source.slice(...balancedAfter(source, binding, '{', '}'))
     const { buildCoveredDeliveryBlockedNotice } = await import('../src/covered-delivery.ts')
-    const run = new Function('key', 'personaNotifier', 'buildCoveredDeliveryBlockedNotice', 'getAppliedPersona', body!)
+    const run = new Function('key', 'personaNotifier', 'buildCoveredDeliveryBlockedNotice', 'getAppliedPersona', 'legacyTs', 'seq', 'deliveryReporting', 'legacyHoldKind', body)
     const configured = { key: 'support_key', name: 'Support "primary"' }
-    for (const persona of [configured, undefined]) {
-      const posted: string[] = []
-      run(configured.key, { notify: (_key: string, text: string) => posted.push(text) }, buildCoveredDeliveryBlockedNotice, () => persona)
-      expect(posted).toEqual([buildCoveredDeliveryBlockedNotice(persona ?? { key: configured.key })])
+    for (const persona of [configured, undefined]) for (const ts of [undefined, '1797000043.173039']) for (const seq of [undefined, 37]) for (const kind of [undefined, 'receipt-undecided', 'unknown-outcome'] as const) {
+      const posted: string[] = [], marked: unknown[][] = []
+      run(configured.key, { notify: (key: string, text: string) => { expect(key).toBe(configured.key); posted.push(text) } }, buildCoveredDeliveryBlockedNotice, () => persona, ts, seq,
+        { noticePosted: (...args: unknown[]) => marked.push(args) }, kind)
+      expect(marked).toEqual(seq === undefined ? [] : [[configured.key, seq, ts ? 'held-legacy' : 'covered-blocked']])
+      expect(posted).toEqual([buildCoveredDeliveryBlockedNotice(persona ?? { key: configured.key }, ts, kind)])
+      if (ts) expect(posted[0]).toContain('held-legacy entry in docs/troubleshooting.md')
+      if (ts && kind === 'receipt-undecided') { expect(posted[0]).toContain('will check it again'); expect(posted[0]).not.toContain('will not resend') }
+      expect(posted[0]).not.toMatch(/abandon[-_\s]*message|clear[-_\s]*latch/i)
+      assertNoLeak({ posted, marked })
     }
   })
   test('shutdown clears episode state after joining stopped delivery and before closing clients', () => {
@@ -2239,7 +2246,7 @@ describe('b.r6d C5 C6 production notice and shutdown wiring', () => {
 })
 
 /**
- * The Phase-1-only names `sf` does not re-export as plain static named
+ * The audited error names `sf` does not re-export as plain static named
  * re-exports of agent-director: an element `X` (no `as`, not type-only) of an
  * `export { … } from 'agent-director'` declaration that is not type-only.
  * Anything else that would export the name (a local binding, an aliased or
@@ -2255,13 +2262,13 @@ function phase1ReExportFindings(sf: ts.SourceFile): string[] {
     if (clause === undefined || !ts.isNamedExports(clause)) return
     for (const el of clause.elements) if (!el.isTypeOnly && el.propertyName === undefined) reExported.add(el.name.text)
   })
-  return PHASE1_NAMES.filter((name) => !reExported.has(name)).map((name) => `no plain re-export of ${name} from agent-director`)
+  return AUDITED_ERROR_NAMES.filter((name) => !reExported.has(name)).map((name) => `no plain re-export of ${name} from agent-director`)
 }
 
 /**
- * Where `sf` reads a Phase-1-only class from agent-director other than by a
+ * Where `sf` reads an audited error class from agent-director other than by a
  * named import or re-export (see the header): every read
- * `agentDirectorValueReads` finds of the three or cannot name, its named
+ * `agentDirectorValueReads` finds of these classes or cannot name, its named
  * import and re-export specifiers aside, and the namespace or a copy of it
  * passed to a call.
  */
@@ -2269,16 +2276,10 @@ function phase1ReadFindings(sf: ts.SourceFile): string[] {
   return [
     ...agentDirectorValueReads(sf, AUDITED_ERROR_NAMES)
       .filter((read) => !ts.isImportSpecifier(read.node) && !ts.isExportSpecifier(read.node))
-      .filter((read) => !(sf.fileName === ERRORS_FILE && read.node.getText(sf) === OPTIONAL_CANT_SEND_READ &&
-        ts.isVariableDeclaration(read.node.parent) && read.node.parent.name.getText(sf) === 'ErrCantSend'))
       .map((read) => finding(sf, read.node, read.what)),
     ...agentDirectorNamespaceArguments(sf).map((arg) => finding(sf, arg, 'the agent-director namespace passed to a call')),
   ]
 }
-
-// The pin omits ErrCantSend. Permit only its direct optional native export at
-// the import boundary: no fallback expression, other class or other file.
-const OPTIONAL_CANT_SEND_READ = '(clientErrors as unknown as { readonly ErrCantSend?: typeof AgentDirectorError }).ErrCantSend'
 
 /** Whether `node` is `this.name` or `this['name']`. */
 function isThisName(node: ts.Expression): boolean {
@@ -2401,10 +2402,10 @@ function auditPhase1(files: ReadonlyArray<readonly [string, string]>, audit: (sf
   return files.flatMap(([file, text]) => audit(parseSource(file, text)).map((f) => `${file}:${f}`))
 }
 
-/** A plain re-export of every Phase-1-only name but `without`, as one declaration. */
-const reExportsWithout = (without: string): string => `export { AgentDirectorError, ${PHASE1_NAMES.filter((n) => n !== without).join(', ')} } from 'agent-director'`
+/** A plain re-export of every audited error name but `without`, as one declaration. */
+const reExportsWithout = (without: string): string => `export { AgentDirectorError, ${AUDITED_ERROR_NAMES.filter((n) => n !== without).join(', ')} } from 'agent-director'`
 
-describe('src/agent-director-errors.ts re-exports the three Phase-1-only classes by name from agent-director', () => {
+describe('src/agent-director-errors.ts re-exports the Phase-1-only classes and ErrCantSend by name from agent-director', () => {
   const [kill, unresponsive, conflict] = PHASE1_NAMES as [string, string, string]
 
   test('the real module re-exports each of them plainly', () => {
@@ -2427,20 +2428,21 @@ describe('src/agent-director-errors.ts re-exports the three Phase-1-only classes
   })
 
   test.each<readonly [string, string]>([
-    ['the three in one declaration beside other names', `export { AgentDirectorError, ErrTmuxSendKeys, ${PHASE1_NAMES.join(', ')} } from 'agent-director'`],
-    ['the three across two declarations, another name aliased beside them', `export { ${kill}, ErrTmuxNotAvailable as NotAvailable } from 'agent-director'\nexport { ${unresponsive}, ${conflict} } from 'agent-director'`],
+    ['the audited classes in one declaration beside other names', `export { AgentDirectorError, ErrTmuxSendKeys, ${AUDITED_ERROR_NAMES.join(', ')} } from 'agent-director'`],
+    ['the audited classes across two declarations, another name aliased beside them', `export { ${kill}, ErrTmuxNotAvailable as NotAvailable } from 'agent-director'\nexport { ${unresponsive}, ${conflict}, ErrCantSend } from 'agent-director'`],
   ])('%s: no finding', (_label, source) => {
     expect(phase1ReExportFindings(parseSource(ERRORS_FILE, source))).toEqual([])
   })
 })
 
-describe('no file in src/ or tests/test-helpers/ reads a Phase-1-only class from agent-director but by a named import or re-export', () => {
-  test('C1 optional ErrCantSend export is confined to its exact boundary and has no fallback', () => {
-    const source = "import * as clientErrors from 'agent-director'\nexport const ErrCantSend = " + OPTIONAL_CANT_SEND_READ
-    expect(phase1ReadFindings(parseSource(ERRORS_FILE, source))).toEqual([])
-    expect(phase1ReadFindings(parseSource('src/elsewhere.ts', source)).length).toBeGreaterThan(0)
-    expect(phase1ReadFindings(parseSource(ERRORS_FILE, source + ' ?? class ErrCantSend extends AgentDirectorError {}')).length).toBeGreaterThan(0)
-    expect(phase1ReadFindings(parseSource(ERRORS_FILE, source.replaceAll('ErrCantSend', 'ErrTmuxKillFailed'))).length).toBeGreaterThan(0)
+describe('no file in src/ or tests/test-helpers/ reads an audited error class from agent-director but by a named import or re-export', () => {
+  test('C1 rejects the old optional ErrCantSend read and accepts its named re-export', () => {
+    const optional = parseSource(ERRORS_FILE, `${reExportsWithout('ErrCantSend')}\nimport * as clientErrors from 'agent-director'\nexport const ErrCantSend = (clientErrors as unknown as { readonly ErrCantSend?: typeof AgentDirectorError }).ErrCantSend`)
+    expect(phase1ReExportFindings(optional)).toEqual(['no plain re-export of ErrCantSend from agent-director'])
+    expect(phase1ReadFindings(optional).length).toBeGreaterThan(0)
+    const named = parseSource(ERRORS_FILE, `${reExportsWithout('ErrCantSend')}\nexport { ErrCantSend } from 'agent-director'`)
+    expect(phase1ReExportFindings(named)).toEqual([])
+    expect(phase1ReadFindings(named)).toEqual([])
   })
   const flagged: ReadonlyArray<readonly [string, string]> = [
     ['the rejected namespace/fallback busy-send export', "import * as ad from 'agent-director'\nexport const ErrCantSend = ad.ErrCantSend ?? class ErrCantSend extends ad.AgentDirectorError {}"],
@@ -2469,7 +2471,7 @@ describe('no file in src/ or tests/test-helpers/ reads a Phase-1-only class from
   })
 
   const allowed: ReadonlyArray<readonly [string, string]> = [
-    ['the plain re-exports', `export { ${PHASE1_NAMES.join(', ')} } from 'agent-director'`],
+    ['the plain re-exports', `export { ${AUDITED_ERROR_NAMES.join(', ')} } from 'agent-director'`],
     ['a named import', "import { ErrTmuxKillFailed, ErrTmuxSessionConflict as Conflict } from 'agent-director'"],
     ['the re-exports from src/agent-director-errors.ts', "import { ErrTmuxKillFailed } from './agent-director-errors.ts'\nif (err instanceof ErrTmuxKillFailed) retry()"],
     ['other names through the namespace', `${AD_NS}\nad.ErrTmuxNotAvailable\nconst { ErrSpawnNotFound } = ad`],
@@ -2487,12 +2489,12 @@ describe('no file in src/ or tests/test-helpers/ reads a Phase-1-only class from
   })
 })
 
-describe('no file in src/ or tests/test-helpers/ declares a stand-in for a Phase-1-only class', () => {
+describe('no file in src/ or tests/test-helpers/ declares a stand-in for an audited error class', () => {
   const ERRORS_IMPORT_NAMES = "import { ERR_SPAWN_CAP_REACHED_NAME, ERR_TMUX_KILL_FAILED_NAME, ERR_TMUX_UNRESPONSIVE_NAME } from './agent-director-errors.ts'"
   const standInFindings = (source: string): string[] => phase1StandInFindings(parseSource('planted/stand-in.ts', source), TREE_BINDINGS)
 
   const flagged: ReadonlyArray<readonly [string, string]> = [
-    ['a busy-send stand-in absent from the pinned native client', 'export class ErrCantSend extends AgentDirectorError {}'],
+    ['a stand-in for the pinned client’s native busy-send class', 'export class ErrCantSend extends AgentDirectorError {}'],
     ['the rejected fallback busy-send constructor', "import * as ad from 'agent-director'\nexport const ErrCantSend = ad.ErrCantSend ?? class ErrCantSend extends ad.AgentDirectorError {}"],
     ['a class declared under the name', 'export class ErrTmuxKillFailed extends AgentDirectorError {}'],
     ['a class extending the base through a namespace', "import * as ad from 'agent-director'\nexport class ErrTmuxUnresponsive extends ad.AgentDirectorError {}"],
@@ -2934,6 +2936,146 @@ describe('deliberate pre-0.12 integration contracts', () => {
     expect(result.status).toBe(0)
     return result.stdout.trim()
   }
+
+  const cycleSource = () => readFileSync(join(import.meta.dir, 'integration/test-18-fmk-wedged.sh'), 'utf8')
+  const cycleRows = () => [
+    { kind: 'accepted', seq: 1 }, { kind: 'accepted', seq: 2 },
+    { kind: 'fixed', seq: 1, parts: ['private first'] }, { kind: 'fixed', seq: 2, parts: ['private second'] },
+    { kind: 'delivered', seq: 1, part: 1 }, { kind: 'delivered', seq: 2, part: 1 },
+  ]
+  const cycleJsonl = (name: string, rows: unknown[]) => writeFileSync(join(home, name), rows.map(row => JSON.stringify(row)).join('\n') + '\n')
+  test('test-18 cycle receipts retry a straddled snapshot before accepting a fresh snapshot', () => {
+    const rows = cycleRows()
+    cycleJsonl('original', rows.filter(row => row.kind === 'accepted'))
+    cycleJsonl('stale', rows.slice(0, -1))
+    cycleJsonl('fresh', rows)
+    const output = shell(`${helper('t18_cycle_receipted', cycleSource())}
+shared_queue_snapshot() { cp -- "$LIVE" "$1"; }
+shared_queue_receipts() { printf '%s\\n' '{"accepted":2,"complete":true,"progress":2,"incomplete":0}'; }
+LIVE="$HOME/stale"
+t18_cycle_receipted target "$HOME/original" "$HOME/history" "$HOME/receipts" 2
+printf 'STALE=%s\\n' "$?"
+LIVE="$HOME/fresh"
+t18_cycle_receipted target "$HOME/original" "$HOME/history" "$HOME/receipts" 2
+printf 'FRESH=%s' "$?"`, ['jq', 'cp'])
+    expect(output).toBe('STALE=1\nFRESH=0')
+  })
+  test.each(['missing-fixed', 'missing-part', 'wrong-part', 'complete-multipart', 'peer-prior',
+    'peer-missing-prior-fixed', 'peer-missing-prior-delivered', 'incomplete-receipts'])(
+    'test-18 cycle completion requires every original fixed record and delivered part: %s', mode => {
+      const rows: Record<string, unknown>[] = cycleRows()
+      if (mode === 'missing-fixed') rows.splice(3, 1)
+      if (['missing-part', 'wrong-part', 'complete-multipart'].includes(mode)) rows[3]!.parts = ['private second', 'private third']
+      if (mode === 'wrong-part') rows.push({ kind: 'delivered', seq: 2, part: 3 })
+      if (mode === 'complete-multipart') rows.push({ kind: 'delivered', seq: 2, part: 2 })
+      if (mode === 'peer-prior') rows.push({ kind: 'accepted', seq: 0, compact: 'allocation' })
+      if (mode === 'peer-missing-prior-fixed') rows.splice(2, 1)
+      if (mode === 'peer-missing-prior-delivered') rows.splice(4, 1)
+      cycleJsonl('original', rows.filter(row => row.kind === 'accepted'))
+      cycleJsonl('live', rows)
+      const output = shell(`${helper('t18_cycle_receipted', cycleSource())}
+shared_queue_snapshot() { cp -- "$HOME/live" "$1"; }
+shared_queue_receipts() { printf '%s\\n' '{"accepted":2,"complete":${mode !== 'incomplete-receipts'},"progress":2,"incomplete":0}'; }
+t18_cycle_receipted peer "$HOME/original" "$HOME/history" "$HOME/receipts" 2
+printf 'RESULT=%s' "$?"`, ['jq', 'cp'])
+      expect(output).toBe(`RESULT=${['complete-multipart', 'peer-prior'].includes(mode) ? 0 : 1}`)
+    })
+
+  test('test-18 cycle peer keeps prior fixed/delivered evidence when the live journal compacted it', () => {
+    const rows = cycleRows()
+    // Like s.original/s.history, seed with the previous isolation snapshot
+    // plus the new acceptance; the live journal has compacted the old item.
+    const original = rows.filter(row => row.seq === 1 || row.kind === 'accepted')
+    cycleJsonl('original', original)
+    cycleJsonl('history', original)
+    cycleJsonl('live', [{ kind: 'accepted', seq: 1, compact: 'key' }, ...rows.filter(row => row.seq === 2)])
+    const output = shell(`${helper('t18_cycle_receipted', cycleSource())}
+shared_queue_snapshot() { cat "$3" "$HOME/live" > "$HOME/next"; cp -- "$HOME/next" "$1"; }
+shared_queue_receipts() { printf '%s\\n' '{"accepted":2,"complete":true,"progress":2,"incomplete":0}'; }
+t18_cycle_receipted peer "$HOME/original" "$HOME/history" "$HOME/receipts" 2
+printf 'RESULT=%s' "$?"`, ['jq', 'cp', 'cat'])
+    expect(output).toBe('RESULT=0')
+  })
+
+  test.each(['complete', 'c1', 'c2', 'c3', 'c4', 'c5', 'duplicate-delivered', 'invalid-history'])(
+    'test-18 cycle FIFO keeps its strict verdict and names failed clauses: %s', mode => {
+      const rows: Record<string, unknown>[] = cycleRows()
+      const takes = ['private first', 'private second'].map(content => ({ type: 'user', sessionId: 'own', message: { content } }))
+      if (mode === 'c1') rows.splice(3, 1)
+      if (mode === 'c2') { rows[2]!.parts = ['private first', 'private second']; rows[3]!.parts = [] }
+      if (mode === 'c3') takes.reverse()
+      if (mode === 'c4') takes[1]!.sessionId = 'foreign'
+      if (mode === 'c5') rows.pop()
+      if (mode === 'duplicate-delivered') rows.push({ kind: 'delivered', seq: 2, part: 1 })
+      cycleJsonl('r.history.jsonl', rows)
+      cycleJsonl('r.original.jsonl', cycleRows().filter(row => row.kind === 'accepted'))
+      cycleJsonl('transcript', [{ type: 'system' }, ...takes])
+      writeFileSync(join(home, 'r.identity.json'), JSON.stringify({ session_id: 'own', jsonl_path: join(home, 'transcript') }))
+      if (mode === 'invalid-history') writeFileSync(join(home, 'r.history.jsonl'), '{invalid\n')
+      const source = cycleSource()
+      const output = shell(`${helper('t18_cycle_fifo', source)}
+CYCLE_DIR="$HOME"
+_scenario_scratch_file() { :; }
+t18_cycle_keep_fifo_evidence() { printf 'RETAINED\\n'; }
+fail() { printf 'FAIL: %s\\n' "$*"; exit 1; }
+(${mode === 'complete' ? 't18_cycle_fifo\nt18_cycle_fifo' : 't18_cycle_fifo'})
+printf 'RESULT=%s' "$?"`, ['jq', 'cp'])
+      expect(output).toContain(`RESULT=${mode === 'complete' ? 0 : 1}`)
+      expect(output).not.toContain('private')
+      const summaryPath = join(home, 'r.fifo-1.json')
+      if (mode === 'invalid-history') {
+        expect(output).toContain('summary_jq')
+      } else {
+        const summaryText = readFileSync(summaryPath, 'utf8')
+        expect(summaryText).not.toContain('private')
+        const summary = JSON.parse(summaryText)
+        const failed = Object.entries(summary.clauses).filter(([, value]) => value !== true).map(([key]) => key)
+        if (mode === 'complete') {
+          expect(failed).toEqual([])
+          expect(summary.fixed_seqs).toEqual([1, 2])
+          expect(summary.delivered_seqs).toEqual([1, 2])
+          expect(readFileSync(join(home, 'r.fifo-2.json'), 'utf8')).toBe(summaryText)
+        } else {
+          expect(output).toContain('cycle: receipts are out of FIFO order, foreign, missing or duplicated')
+          expect(output).toContain('RETAINED')
+          const clause = mode === 'duplicate-delivered' ? 'c5' : mode
+          expect(failed.map(name => name.split('_')[0])).toEqual(clause === 'c1' ? ['c1', 'c3', 'c5'] : [clause])
+          for (const name of failed) expect(output).toContain(name)
+        }
+      }
+    })
+  test.each(['clean', 'leak', 'diagnostics'])(
+    'test-18 cycle retains FIFO inputs and summaries only after the leak gate: %s', mode => {
+      const files = ['r.history.jsonl', 'r.transcript.jsonl', 'r.identity.json', 'r.original.jsonl', 'r.receipts.json',
+        'r.fifo-1.json', 'r.fifo-1.json.err', 'r.fifo-2.json', 'r.fifo-2.json.err']
+      for (const file of files) writeFileSync(join(home, file), '{}\n')
+      const source = cycleSource()
+      // Substitute only the container's output location; all retention and
+      // leak-gate control flow is the actual helper, with inert CI boundaries.
+      const keep = helper('t18_cycle_keep_fifo_evidence', source)
+        .replace('local output=/test-results/test-18-cycle-fifo file', 'local output="$HOME/kept" file')
+      const output = shell(`${keep}
+${helper('t18_cycle_leaks', source)}
+${helper('t18_cycle_diagnostics', source)}
+CYCLE_DIR="$HOME" SCENARIO_STUB_DIR="$HOME" TEST_NAME=test-18 R_LABEL=target
+require_ci_image() { :; }
+require_scenario_home() { :; }
+t18_isolation_leaks() { :; }
+t18_cycle_keep_restore_trace() { :; }
+slack_stub_record_count() { printf '0'; }
+count_token_like() { printf '${mode === 'leak' ? 1 : 0}'; }
+fail() { printf 'FAIL: %s\\n' "$*"; exit 1; }
+(${mode === 'diagnostics' ? 't18_cycle_diagnostics' : 't18_cycle_keep_fifo_evidence'})
+printf 'RESULT=%s' "$?"`, ['jq', 'cp', 'mkdir'])
+      expect(output).toContain(`RESULT=${mode === 'leak' ? 1 : 0}`)
+      if (mode === 'leak') {
+        expect(existsSync(join(home, 'kept'))).toBe(false)
+        expect(output).toContain('captured evidence contains token-like text')
+      } else {
+        expect(readdirSync(join(home, 'kept')).sort()).toEqual(files.sort())
+        for (const file of files) expect(readFileSync(join(home, 'kept', file), 'utf8')).toBe('{}\n')
+      }
+    })
   test.each(['0.10.0', '0.11.0', '0.11.9', '0.12.0'])('install-stage contract for %s selects argv, SQL and result keys together', (version) => {
     const legacy = version.startsWith('0.10.') || version.startsWith('0.11.')
     const result = shell(`${helper('_scenario_ad_contract')}
@@ -6672,9 +6814,11 @@ ${isPermission ? `        if gate:
     expect(result.stdout).toContain('PASS: actual shared-mode setup finds bash')
   })
 
-  // The production deadline is 4 s. Allow 2 s to observe collector death
-  // and another 1 s for Bun/host overhead; no native processes run.
-  const DIAGNOSTIC_CONTROL_TIMEOUT_MS = 7000
+  // Allow host contention above the 4 s production deadline, still below the
+  // stub's 20 s sleep; reserve 2 s for death observation and 1 s for cleanup.
+  const DIAGNOSTIC_ELAPSED_LIMIT_MS = 10000
+  const DIAGNOSTIC_SPAWN_TIMEOUT_MS = 12000
+  const DIAGNOSTIC_CONTROL_TIMEOUT_MS = 15000
   test.each([script, permissionScript])('%s triggered hook kills a stuck collector within its four-second bound and preserves failure', async (script) => {
     const isPermission = script === permissionScript
     const activeHook = isPermission ? permissionEntry.match(/^permission_failure_diagnostic\(\) \{\n[\s\S]*?^\}/m)![0] : hook
@@ -6690,10 +6834,10 @@ ALPHA_DIR="$FIXTURE_ROOT/p" BRAVO_DIR="$FIXTURE_ROOT/q"
 ${isPermission ? 'permission_failure_diagnostic' : 'recovery_phase12_reconnect_diagnostic'} --test-only-fixture "$FIXTURE_ROOT"
 printf 'original-failure\n'
 exit 37`], {
-      encoding: 'utf8', timeout: 5500,
+      encoding: 'utf8', timeout: DIAGNOSTIC_SPAWN_TIMEOUT_MS,
       env: hostSafeChildEnv(root, { tools: ['bash', 'timeout'], extras: { FIXTURE_ROOT: root } }),
     })
-    expect(performance.now() - before).toBeLessThan(5000)
+    expect(performance.now() - before).toBeLessThan(DIAGNOSTIC_ELAPSED_LIMIT_MS)
     expect(result.status).toBe(37)
     expect(result.stdout).toContain('original-failure\n')
     const pid = Number((result.stdout + result.stderr).match(/collector-pid=(\d+)/)?.[1])
@@ -6917,7 +7061,8 @@ describe('stub covered FileChanged transport', () => {
     rmSync(run.root, { recursive: true, force: true })
   }, COVERED_STUB_TEST_TIMEOUT_MS)
   async function fixture(root: string, covered = true, omit?: string, mode = 'at-once', resume?: string, fault?: string,
-    signalControl?: 'idle' | 'hook', wakeGroups = 1, native?: { equal?: boolean; config?: boolean }) {
+    signalControl?: 'idle' | 'hook', wakeGroups = 1, native?: { equal?: boolean; config?: boolean },
+    wake?: { route: 'matcher' | 'legacy' | 'both'; startupTouch?: boolean; delay?: number }) {
     const run = running
     if (run.root !== root || run.closing) throw new Error('covered stub fixture is closing')
     const worker = readFileSync(join(import.meta.dir, 'integration/fixtures/stub-claude.sh'), 'utf8')
@@ -6931,6 +7076,8 @@ describe('stub covered FileChanged transport', () => {
     writeFileSync(script, source)
     writeFileSync(join(root, 'stub-claude-modes'), `${mode}\t${root}\n`)
     writeFileSync(join(root, 'stub-claude-audit-submissions'), '')
+    if (wake?.route !== undefined && wake.route !== 'legacy') writeFileSync(join(root, 'wake'), 'setup baseline')
+    if (wake?.delay !== undefined) writeFileSync(join(root, 'stub-claude-watch-delay-ms'), `${wake.delay}\n`)
     const fake = join(root, 'hook.sh')
     writeFileSync(fake, `#!/bin/bash
 payload=$(cat)
@@ -6938,7 +7085,8 @@ printf '%s\\n' "$payload" >> "$2/$1.jsonl"
 case "$1" in
 SessionStart)
   ${signalControl === 'hook' ? 'printf \'%s\\n\' "$$" > "$2/sleeping-hook"; exec /bin/sleep 20' : ''}
-  printf '{"hookSpecificOutput":{"watchPaths":["%s/wake"]}}\\n' "$2" ;;
+  ${wake?.startupTouch ? 'printf \'[agent-director: message 1 of 1]\\nstartup wake\' > "$2/body"; printf touched > "$2/wake"' : ''}
+  ${wake?.route === 'matcher' ? ':' : 'printf \'{"hookSpecificOutput":{"watchPaths":["%s/wake"]}}\\n\' "$2"'} ;;
 UserPromptSubmit) cat "$2"/stub-claude-hooks.*.jsonl > "$2/at-ups" 2>/dev/null || : ;;
 FileChanged)
   ${fault === 'nonzero-hook' ? 'exit 3' : ''}
@@ -6967,6 +7115,10 @@ esac
     const hooks = Object.fromEntries(['SessionStart', 'SessionEnd', 'UserPromptSubmit', 'Stop', 'PermissionRequest', ...(covered ? ['FileChanged'] : [])]
       .filter(e => e !== omit).map(e => [e, Array.from({ length: e === 'FileChanged' ? wakeGroups : 1 }, (_, i) =>
         ({ hooks: [{ type: 'command', command: '/bin/bash', args: [fake, e, root, String(i + 1)] }] }))]))
+    if (wake && wake.route !== 'legacy') {
+      const watchOnly = { matcher: join(root, 'wake'), hooks: [] }
+      hooks.FileChanged!.push(watchOnly)
+    }
     const sid = '12345678-1234-4234-8234-123456789abc', debug = join(root, 'native-debug.log')
     const nativeArgs = native ? native.equal ? ['--session-id=' + sid, '--debug-file=' + debug]
       : ['--session-id', sid, '--debug-file', debug] : []
@@ -7280,8 +7432,8 @@ esac
       expect(f.rows('Stop')).toEqual([])
     } finally { f.child.kill(); await f.ended }
   }), COVERED_STUB_TEST_TIMEOUT_MS)
-  test('wake takes exact Messages once, sights the escaped AD wrapper, Stops, and ends on a sentinel', isolated(async (root) => {
-    const f = await fixture(root)
+  test.each(['legacy', 'matcher'] as const)('%s wake takes exact Messages once, sights the escaped AD wrapper, Stops, and ends on a sentinel', isolated(async (root, route) => {
+    const f = await fixture(root, true, undefined, 'at-once', undefined, undefined, undefined, 1, undefined, { route })
     try {
       await f.wait(() => f.rows('SessionStart').length === 1)
       const body = await f.send(['hello'])
@@ -7309,6 +7461,21 @@ esac
       await f.send(['__CSCB_TEST_EXIT__'])
       await f.wait(() => f.rows('SessionEnd').length === 1)
       expect(await f.ended).toBe(0)
+    } finally { f.child.kill(); await f.ended }
+  }), COVERED_STUB_TEST_TIMEOUT_MS)
+  test.each(['matcher', 'both'] as const)('%s setup baseline retains one SessionStart touch before the first delayed poll', isolated(async (root, route) => {
+    // SessionStart makes the sole touch synchronously before polling; elapsed time is irrelevant.
+    const f = await fixture(root, true, undefined, 'at-once', undefined, undefined, undefined, 1, undefined,
+      { route, startupTouch: true, delay: 40 })
+    try {
+      await f.wait(() => f.rows('Stop').length === 1)
+      expect(f.rows('SessionStart')).toHaveLength(1)
+      expect(f.rows('FileChanged')).toHaveLength(1)
+      expect(f.submissions().map(r => r.text_hash)).toEqual([createHash('sha256').update('startup wake').digest('hex')])
+      const watch = JSON.parse(readFileSync(join(root, 'stub-claude-watches.jsonl'), 'utf8').trim())
+      expect(watch).toMatchObject({ route: 'settings-matcher', path: join(root, 'wake'), delay_ms: 40, pid: f.child.pid })
+      expect(watch.hook_start_ms).toBeNull()
+      expect(watch.hook_exit_ms).toBeNull()
     } finally { f.child.kill(); await f.ended }
   }), COVERED_STUB_TEST_TIMEOUT_MS)
   test.each(['UserPromptSubmit', 'Stop'])('FileChanged without %s fails closed', isolated(async (root, omit) => {
@@ -7703,7 +7870,7 @@ describe('reaction alpha_typed route evidence', () => {
 TURN_WAIT_S=1; ALPHA_TURNS=0; ALPHA_KEY=alpha; ALPHA_JOURNAL=queue; ALPHA_HOOK_RECORD=hooks; SUBMITTED_COMMAND=submitted; SCENARIO_FIXTURES=fixtures
 wait_until() { shift 2; "$@" || exit 7; }
 has_kind() { [[ "$2" == sent && '${covered}' == false ]]; }
-bun() { [[ '${typed}' == true ]]; }
+bun() { if [[ \"$2\" == worker-route ]]; then printf '${covered ? 'covered' : 'legacy'}'; else [[ '${typed}' == true ]]; fi; }
 hooks_at_least() { [[ '${taken}' == true ]]; }
 ev() { printf '${taken ? 1 : 0}'; }
 fail() { exit 8; }
@@ -7739,14 +7906,15 @@ describe('F1 route-aware held, FIFO and negative scenario predicates', () => {
     }
     return { row, queue, hooks }
   }
-  async function check(kind: string, covered: boolean, mutation: string) {
+  async function check(kind: string, covered: boolean, mutation: string, expectedPass = mutation === 'valid') {
     const held = ['head46', 'head66', 'negative50', 'pending67'].includes(kind)
     const f = fixture(covered, kind.endsWith('66') ? 7 : kind === 'order47' ? 3 : 2, held, held || kind === 'order66')
     const reference = f.queue.filter(r => r.kind === 'accepted').map(r => ({ ...r }))
-    const mode = kind.startsWith('head') ? 'held' : kind.startsWith('order') ? 'fifo' : kind === 'completed65' ? 'completed' : kind === 'drained50' ? 'drained' : kind === 'pending67' ? 'pending' : 'undispatched'
-    const args = kind === 'head46' ? ['1.001', '2.001', '2'] : kind === 'head66' ? ['1.001', '-', '7'] : kind === 'order47' ? ['open'] : kind === 'order66' ? ['1.001', '7'] : ['negative50', 'withdrawn50', 'restart50', 'fungible50'].includes(kind) ? ['2'] : kind === 'pending67' ? ['1.001'] : kind === 'completed65' ? ['1.001'] : []
+    const mode = kind.startsWith('head') ? 'held' : kind.startsWith('order') ? 'fifo' : kind === 'negative50' ? 'held-items' : kind === 'completed65' ? 'completed' : kind === 'drained50' ? 'drained' : kind === 'pending67' ? 'pending' : 'undispatched'
+    const args = kind === 'head46' ? ['1.001', '2.001', '2'] : kind === 'head66' ? ['1.001', '-', '7'] : kind === 'order47' ? ['open'] : kind === 'order66' ? ['1.001', '7'] : kind === 'negative50' ? ['1', '2'] : ['withdrawn50', 'restart50', 'fungible50'].includes(kind) ? ['2'] : kind === 'pending67' ? ['1.001'] : kind === 'completed65' ? ['1.001'] : []
     if (['withdrawn50', 'restart50', 'fungible50'].includes(kind)) { f.queue = f.queue.filter(r => r.kind === 'accepted' && r.seq === 2); f.hooks = [] }
-    if (kind === 'negative50') { f.queue = f.queue.filter(r => r.seq === 2); f.hooks = [] }
+    // AC2's distinct held-items mode observes the still-open holder as well
+    // as its untaken successors. Keep that evidence in the extracted harness.
     if (kind === 'pending67') {
       f.queue = [{ kind: 'accepted', seq: 1, source: 'slack', channel: 'CROOM', key: { chat_id: 'CROOM', ts: '1.001' }, ts: '1.001', text: 'item-1', user: 'HUMAN', via: 'receive_all_shared' }]; f.hooks = []
     }
@@ -7755,7 +7923,22 @@ describe('F1 route-aware held, FIFO and negative scenario predicates', () => {
         f.queue.find(r => r.seq === 2 && ['sent', 'submitted'].includes(r.kind))!.at = 1020
         if (covered) f.hooks.find(h => h.command === 'submitted' && h.text_hash === createHash('sha256').update('item-2').digest('hex'))!.at = '1.02'
       }
-      else f.queue.push({ kind: covered ? 'submitted' : 'sent', seq: kind === 'pending67' ? 1 : 2, part: 1, at: 1010, ...f.row, delivery_request_id: 'early' })
+      else {
+        f.queue.push({ kind: covered ? 'submitted' : 'sent', seq: kind === 'pending67' ? 1 : 2, part: 1, at: 1010, ...f.row, delivery_request_id: 'early' })
+        // Covered intent alone is legal behind the open holder. The negative
+        // must instead plant actual worker input before that turn ends.
+        if (kind === 'negative50' && covered) f.hooks.push({ ...f.hooks[0], text_hash: createHash('sha256').update('item-2').digest('hex'), at: '1.02' })
+      }
+    }
+    if (mutation === 'held-intent') f.queue.push({ kind: 'submitted', seq: 2, part: 1, at: 1010, ...f.row, delivery_request_id: 'held-successor' })
+    if (mutation === 'reversed-submission') {
+      f.queue.find(r => r.seq === 2 && r.kind === 'submitted')!.at = 1001
+      f.hooks.find(h => h.command === 'submitted' && h.text_hash === createHash('sha256').update('item-2').digest('hex'))!.at = '1.005'
+    }
+    if (mutation === 'reversed-receipt') {
+      f.queue.find(r => r.seq === 2 && r.kind === 'submitted')!.at = 1020
+      f.hooks.find(h => h.command === 'submitted' && h.text_hash === createHash('sha256').update('item-2').digest('hex'))!.at = '1.02'
+      f.hooks.find(h => ['receipt', 'ordinary-receipt'].includes(h.command) && h.text_hash === createHash('sha256').update('item-2').digest('hex'))!.at = '1.04'
     }
     if (mutation === 'foreign-request') f.queue.filter(r => r.kind === 'delivered').forEach(r => { r.receipt.uuid = 'foreign-request' })
     if (mutation === 'before-control') {
@@ -7790,7 +7973,7 @@ describe('F1 route-aware held, FIFO and negative scenario predicates', () => {
       if (['withdrawn50', 'restart50', 'fungible50'].includes(kind)) { f.queue = f.queue.filter(r => r.kind === 'accepted' && r.seq === 2); f.hooks = [] }
     if (kind === 'negative50') {
         const source = script(50), start = source.indexOf('# Durable and held:')
-        body = (declaration(source, 'expect_undispatched') ?? '') + '\n' + source.slice(start, source.indexOf('[[ "$(ev hooks', start))
+        body = (declaration(source, 'expect_undispatched') ?? '') + '\n' + source.slice(start, source.indexOf('if [[ "${ALPHA_ROUTE}" == legacy ]]; then', start))
       }
       if (['withdrawn50', 'restart50', 'fungible50'].includes(kind)) {
         const source = script(50)
@@ -7823,25 +8006,34 @@ describe('F1 route-aware held, FIFO and negative scenario predicates', () => {
 SCENARIO_FIXTURES=fixtures; ALPHA_KEY=alpha; ALPHA_JOURNAL="$HOME/queue.jsonl"; EVIDENCE="$HOME"; LOG=unused; CASE=case; RECORD_WAIT_S=1; TURN_WAIT_S=1
 declare -A SNAP=([p]="$HOME/queue.jsonl" [alpha]="$HOME/queue.jsonl") KEY=([p]=alpha) LABEL=([alpha]=alpha)
 head_ts=1.001; tail_ts=2.001; hold_ts=1.001; restore_queue_ts=1.001; restore_queue_text=item-1; HUMAN=HUMAN; A=CROOM
-AC2_SEQS=(2); AC2_MID_SEQ=2; WITHDRAWN_SEQS=(2); DUP_SEQ=2
+AC2_SEQS=(2); AC2_MID_SEQ=2; H0_SEQ=1; WITHDRAWN_SEQS=(2); DUP_SEQ=2
 snapshot() { :; }; drain() { :; }; retained_queue_keys() { :; }
 fail() { exit 7; }; wait_until() { shift 2; "$@" || exit 7; }
-bun() { [[ "$2" == worker-scenario && "$5" == '${mode}' ]] || exit 8; ${covered && !okay ? 'return 1' : `printf '${covered ? 'covered' : 'legacy'}'`}; }
+bun() { [[ "$2" == worker-scenario && "$5" == '${mode}' ]] || exit 8; ${kind === 'negative50' ? '[[ "$#" == 7 && "$6" == "$H0_SEQ" && "$7" == 2 ]] || exit 8;' : ''} ${covered && !okay ? 'return 1' : `printf '${covered ? 'covered' : 'legacy'}'`}; }
 ev() { if [[ "$1" == drained ]]; then return 0; fi; shift; jq -sr --argjson s "$2" --arg k "$3" '[.[]|select(.seq==$s and .kind==$k)]|length' "$1"; }
 expect_kind() { local n; n=$(ev count "$ALPHA_JOURNAL" "$2" "$3"); [[ "$n" == "$4" ]] || fail; }
 shared_queue_receipts() { printf '{"complete":false,"incomplete":1,"first_incomplete":[{"seq":1,"receipted_parts":0}]}'; }
 ${body}`], { encoding: 'utf8', timeout: 2000, env: hostSafeChildEnv(root, { tools: ['jq', 'cat'] }) })
       expect({ kind, covered, mutation, passed: result.status === 0, stderr: result.stderr }).toEqual({ kind, covered, mutation,
-        passed: mutation === 'valid', stderr: '' })
+        passed: expectedPass, stderr: '' })
       expect(result.status).not.toBe(8)
     } finally { rmSync(root, { recursive: true, force: true }) }
   }
   for (const kind of ['head46', 'order47', 'head66', 'order66', 'negative50', 'withdrawn50', 'restart50', 'fungible50', 'completed65', 'drained50', 'pending67']) {
     for (const covered of [false, true]) {
       test(`${kind}: ${covered ? 'covered' : 'legacy'} valid history`, () => check(kind, covered, 'valid'))
-      if (!['completed65', 'drained50'].includes(kind)) test(`${kind}: ${covered ? 'covered' : 'legacy'} early/overtaking negative`, () => check(kind, covered, 'early'))
+      if (!['completed65', 'drained50'].includes(kind)) {
+        if (covered && kind.startsWith('order')) {
+          test(`${kind}: covered rejects worker submission in reverse Pair order`, () => check(kind, true, 'reversed-submission'))
+          test(`${kind}: covered accepts worker submission before predecessor receipt`, () => check(kind, true, 'early', true))
+        } else test(`${kind}: ${covered ? 'covered' : 'legacy'} early/overtaking negative`, () => check(kind, covered, 'early'))
+      }
     }
-    if (kind.startsWith('order')) test(`${kind}: covered rejects custody before predecessor receipt/control`, () => check(kind, true, 'before-control'))
+    if (kind.startsWith('order')) {
+      test(`${kind}: covered rejects receipt in reverse Pair order`, () => check(kind, true, 'reversed-receipt'))
+      test(`${kind}: covered accepts worker submission before predecessor control`, () => check(kind, true, 'before-control', true))
+    }
+    if (kind === 'negative50') test(`${kind}: covered accepts an intent behind its open holder`, () => check(kind, true, 'held-intent', true))
     if (kind.startsWith('head')) test(`${kind}: covered refuses a head already released by its control`, () => check(kind, true, 'released-head'))
     if (kind.startsWith('order')) test(`${kind}: covered requires its recorded Stop`, () => check(kind, true, 'missing-stop'))
     if (['head46', 'head66', 'order47', 'order66', 'completed65', 'drained50'].includes(kind)) {

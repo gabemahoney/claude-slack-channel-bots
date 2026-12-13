@@ -7,10 +7,47 @@ import { assertCoveredLifecycle, assertCompletedResumeSeed, assertDeliveryLaunch
 import { runFixture } from './test-helpers/test33-receipt-boundary.ts'
 import { AGENT_DELIVERY_TEMPLATE_NAMES as names } from '../src/agent-director-client.ts'
 import { DEFAULT_STORE_PATH } from '../src/agent-director-startup.ts'
-import { shimCommand } from './integration/fixtures/transcript-receipts.ts'
+import { claudeWakePrefix, claudeWakeSuffix, shimCommand, type TranscriptEntry } from './integration/fixtures/transcript-receipts.ts'
+import { CLAUDE_COVERED_FORM_A_FIXTURE_VERSION } from './fixtures/claude-covered-versions.ts'
 import { cannedGetResult } from './test-helpers/agent-director-stub.ts'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
 import { makeFifo, mkfifoAvailable } from './test-helpers/fifo.ts'
+
+test.each(['covered', 'not_covered'])('resume seed accepts its exact %s take-in followed by completion', coverage => {
+  const h = resumeSeedFixture(coverage)
+  expect(() => h.prove()).not.toThrow()
+})
+function resumeSeedFixture(coverage = 'covered') {
+  const seed = 'Return {"status":"ready"} and finish this setup turn.'
+  const initial = cannedGetResult({ instance_id: 'cscb_seed', agent: 'claude', session_id: 'seed-session',
+    busy_send: coverage as 'covered' | 'not_covered', state: 'waiting', jsonl_path: null as unknown as string })
+  const current = cannedGetResult({ ...initial, jsonl_path: '/scratch/seed-session.jsonl' })
+  const input = (text: string, offset = 1): TranscriptEntry => ({ path: current.jsonl_path, offset, at: offset, kind: 'user', value: {
+    type: 'user', sessionId: initial.session_id, version: CLAUDE_COVERED_FORM_A_FIXTURE_VERSION,
+    origin: { kind: 'task-notification', producer: 'session-task' },
+    message: { role: 'user', content: claudeWakePrefix + '[agent-director: message 1 of 1]\n' + text + claudeWakeSuffix },
+  } })
+  const typed: TranscriptEntry = { path: current.jsonl_path, offset: 1, at: 1, kind: 'user', value: {
+    type: 'user', sessionId: initial.session_id, message: { role: 'user', content: seed },
+  } }
+  const answer: TranscriptEntry = { path: current.jsonl_path, offset: 3, at: 3, kind: 'assistant', value: {
+    type: 'assistant', sessionId: initial.session_id, message: { stop_reason: 'end_turn', content: [{ type: 'text', text: 'ready' }] },
+  } }
+  const h = { entries: [coverage === 'covered' ? input(seed) : typed, answer], input, typed, answer,
+    prove: () => assertCompletedResumeSeed(initial, current, h.entries, initial.instance_id, seed) }
+  return h
+}
+test.each(['wrong seed', 'two take-ins', 'seed plus different take-in', 'completion before input', 'missing completion', 'Typed for covered'])(
+  'covered resume seed rejects %s', fault => {
+    const h = resumeSeedFixture()
+    if (fault === 'wrong seed') h.entries[0] = h.input('a different setup prompt')
+    if (fault === 'two take-ins') h.entries.splice(1, 0, h.input('Return {"status":"ready"} and finish this setup turn.', 2))
+    if (fault === 'seed plus different take-in') h.entries.splice(1, 0, h.input('a different setup prompt', 2))
+    if (fault === 'completion before input') h.answer.offset = 0
+    if (fault === 'missing completion') h.entries.pop()
+    if (fault === 'Typed for covered') h.entries[0] = h.typed
+    expect(() => h.prove()).toThrow(fault.includes('completion') ? 'native setup turn incomplete' : 'native setup input missing or duplicated')
+  })
 
 // test-37's reconnect proofs. Case 4 (gate held) accepts the native client's
 // own MCP re-init as well as a typed reconnect: b.88t decision 7, a proof
@@ -57,8 +94,9 @@ const prove = (calls: Call[], log: string[], hold: number | null = HOLD, after =
   assertReconnectProof(ITEM, calls, log, key, after, hold ?? undefined)
 const reason = (f: () => unknown) => { try { f() } catch (e) { return (e as Error).message } return 'accepted' }
 
-// Exact 0.19.0 verb-output snapshots (src/internal/argv.ts:377-399,
-// :477-479, :552-556 and :255-268); pinned 0.18.8 lacks covered-send flags.
+// Covered verb-output snapshots, also supported by the pinned 0.19.1 client.
+// The published package has no src/internal/argv.ts; use these snapshots unless
+// a candidate source tree supplies the pure argv builder (never run the binary).
 const INSTANCE = 'cscb_' + KEY
 const coveredPause = clientCall(RELEASE + 1, 'pause', { instance_id: INSTANCE, only_if_waiting: true }, ['pause', '--instance-id', INSTANCE, '--only-if-waiting'])
 const coveredResume = clientCall(RELEASE + 100, 'resume', { instance_id: INSTANCE }, ['resume', '--instance-id', INSTANCE])
@@ -604,6 +642,19 @@ describe('Agent Delivery lifecycle and scenario controls', () => {
     const h=forcedRoute(delivery)
     expect(assertDeliveryResume(h.before,h.current,h.calls,h.instance,delivery,names,h.log,'forced-before-start')).toBe(h.resume)
   })
+  test('forced busy_send resume followed by the real covered reconnect still rejects extra Launches', () => {
+    const h = forcedRoute('busy_send')
+    const pause = { at: h.base + 30, words: ['pause', '--instance-id', h.instance, '--only-if-waiting'] }
+    const reconnect = { at: h.base + 31, words: ['resume', '--instance-id', h.instance, '--delivery', 'busy_send'] }
+    expect(() => assertDeliveryResume(h.before, h.current, [h.fresh, h.resume, h.probe, pause, reconnect],
+      h.instance, 'busy_send', names, h.log, 'forced-before-start')).toThrow('resume proof has extra Launches')
+  })
+  test('busy_send server-start proves one resume after its bound collision probe', () => {
+    const h = forcedRoute('busy_send')
+    const resume = { ...h.resume, at: h.base + 30 }
+    expect(assertDeliveryResume(h.before, h.current, [h.fresh, h.probe, resume], h.instance,
+      'busy_send', names, h.log, 'server-start')).toBe(resume)
+  })
   test.each(['absent collision','foreign collision','collision before probe','collision after observation','collision overlaps probe','collision overlaps observation',
     'missing final bound','nonfinite final bound','reuse flag','equals reuse flag','wrong template','wrong delivery','two probes','two resumes',
     'probe before resume','spawn without resume','changed session','changed path','stale boundary','server-start with trailing probe'])(
@@ -652,6 +703,46 @@ describe('Agent Delivery lifecycle and scenario controls', () => {
   })
 
   const realScenario = readFileSync(join(import.meta.dir, 'integration/lib/real-scenario.sh'), 'utf8')
+  test.each([undefined, 'forced-before-start', 'server-start', 'invalid-route'])(
+    'resume helper declares route %s and calls only the selected resume owner', route => {
+      const root = mkdtempSync(join(tmpdir(), 'resume-owner-'))
+      try {
+        const helper = realScenario.match(/^real_prove_resume\(\) \{[\s\S]*?^\}/m)
+        expect(helper).not.toBeNull()
+        writeFileSync(join(root, 'server.log'), '')
+        const program = `set -euo pipefail
+require_ci_image() { :; }
+require_scenario_home() { :; }
+fail() { printf 'FAIL: %s\\n' "$*" >&2; exit 1; }
+real_instance() { printf 'cscb_%s' "$1"; }
+real_ad() { printf '{}\\n'; }
+real_ad_input() { :; }
+wait_until() { :; }
+real_wait_idle() { printf 'idle\\n' >> "$HOME/calls"; }
+stop_server() { printf 'stop:%s\\n' "$*" >> "$HOME/calls"; }
+cscb_run() { printf 'forced\\n' >> "$HOME/calls"; printf 'DRIVER: FORCED resume called=true action=resumed control\\n'; }
+start_server() { printf 'start:%s\\n' "$*" >> "$HOME/calls"; }
+real_wait_launch() { printf 'connection:%s\\n' "$*" >> "$HOME/calls"; }
+jq() { printf '{}\\n'; }
+bun() { if [[ "$2" == delivery-resume ]]; then printf 'route:%s\\n' "${'${@: -1}'}" >> "$HOME/calls"; fi; }
+${helper![0]}
+real_prove_resume seed ${route === 'server-start' ? 'busy_send' : 'typed'} ${route ?? ''}
+`
+        const result = spawnSync('/bin/bash', ['-c', program], { encoding: 'utf8', timeout: 5000,
+          env: hostSafeChildEnv(root, { tools: ['wc', 'grep'], extras: { SCENARIO_ROOT: root, SCENARIO_FIXTURES: root,
+            SLACK_STATE_DIR: root, SCENARIO_AD_SHIM_LOG: join(root, 'shim'), REAL_NAME: 'seed', REAL_CHANNEL: 'seed', REAL_WORK: root } }) })
+        expect(result.error).toBeUndefined()
+        if (route === 'invalid-route') {
+          expect(result.status).toBe(1); expect(result.stderr).toBe('FAIL: invalid resume proof route\n')
+          expect(existsSync(join(root, 'calls'))).toBe(false)
+        } else {
+          expect(result.status).toBe(0); expect(result.stderr).toBe('')
+          expect(readFileSync(join(root, 'calls'), 'utf8')).toBe('idle\nstop:--stop-bots\n'
+            + (route === 'server-start' ? '' : 'forced\nidle\n')
+            + 'start:--live\nconnection:seed  0\nroute:' + (route ?? 'forced-before-start') + '\n')
+        }
+      } finally { rmSync(root, { recursive: true, force: true }) }
+    })
   const assertionsSource = readFileSync(join(import.meta.dir, 'integration/fixtures/real-case-assertions.ts'), 'utf8')
   const launchBranch = assertionsSource.indexOf("} else if(command==='delivery-launch'")
   const answerBranch = assertionsSource.indexOf("} else if(command==='covered-answer')", launchBranch)
@@ -669,7 +760,9 @@ describe('Agent Delivery lifecycle and scenario controls', () => {
     const current = { ...initial, jsonl_path: join(root, 'native.jsonl') }
     mkdirSync(join(root,'state'));writeFileSync(join(root,'state/server.log'),'')
     const seed = 'Return {"status":"ready"} and finish this setup turn.'
-    const user = { path: current.jsonl_path, offset: 1, at: 1, kind: 'user', value: { type: 'user', sessionId: initial.session_id, message: { content: seed } } }
+    const user = { path: current.jsonl_path, offset: 1, at: 1, kind: 'user', value: { type: 'user', sessionId: initial.session_id,
+      ...(delivery === 'busy_send' ? { origin: { kind: 'task-notification', producer: 'session-task' }, version: CLAUDE_COVERED_FORM_A_FIXTURE_VERSION } : {}),
+      message: { role: 'user', content: delivery === 'busy_send' ? claudeWakePrefix + '[agent-director: message 1 of 1]\n' + seed + claudeWakeSuffix : seed } } }
     const answer = { path: current.jsonl_path, offset: 2, at: 2, kind: 'assistant', value: { type: 'assistant', sessionId: initial.session_id,
       message: { stop_reason: 'end_turn', content: [{ type: 'text', text: 'ready' }] } } }
     const entries = mode === 'missing-seed' ? [answer] : mode === 'missing-completion' ? [user] : [user, answer]

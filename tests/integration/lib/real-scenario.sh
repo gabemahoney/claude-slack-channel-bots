@@ -276,6 +276,11 @@ real_prove_resume() {
     require_ci_image real_prove_resume
     require_scenario_home real_prove_resume
     local key="$1" delivery="$2" before="${SCENARIO_ROOT}/resume-before.json" after="${SCENARIO_ROOT}/resume-after.json"
+    local route="${3-forced-before-start}"
+    case "${route}" in
+        forced-before-start|server-start) ;;
+        *) fail 'invalid resume proof route' ;;
+    esac
     local identity="${SCENARIO_ROOT}/resume-identity.json" connection_line_base
     local seed='Return {"status":"ready"} and finish this setup turn.'
     real_ad get --instance-id "$(real_instance "${key}")" > "${identity}"
@@ -286,19 +291,21 @@ real_prove_resume() {
         _real_resume_seed_completed "${key}" "${identity}" "${before}" "${seed}"
     real_wait_idle "${key}"
     stop_server --stop-bots
-    cscb_run env "DRIVER_PERSONA=${REAL_NAME}" "DRIVER_PERSONA_CHANNEL=${REAL_CHANNEL}" \
-        "DRIVER_WORKING_DIRECTORY=${REAL_WORK}" "DRIVER_AGENT_DELIVERY=${delivery}" "DRIVER_CONFIG_PATH=${SLACK_STATE_DIR}/config.json" \
-        bun "${SCENARIO_FIXTURES}/fmk-driver.ts" resume > "${SCENARIO_ROOT}/resume-driver.out" 2>&1
-    grep -q '^DRIVER: FORCED resume called=true action=resumed ' "${SCENARIO_ROOT}/resume-driver.out" \
-        || fail 'production forced resume failed; no fresh fallback is allowed'
-    real_wait_idle "${key}"
+    if [[ "${route}" == forced-before-start ]]; then
+        cscb_run env "DRIVER_PERSONA=${REAL_NAME}" "DRIVER_PERSONA_CHANNEL=${REAL_CHANNEL}" \
+            "DRIVER_WORKING_DIRECTORY=${REAL_WORK}" "DRIVER_AGENT_DELIVERY=${delivery}" "DRIVER_CONFIG_PATH=${SLACK_STATE_DIR}/config.json" \
+            bun "${SCENARIO_FIXTURES}/fmk-driver.ts" resume > "${SCENARIO_ROOT}/resume-driver.out" 2>&1
+        grep -q '^DRIVER: FORCED resume called=true action=resumed ' "${SCENARIO_ROOT}/resume-driver.out" \
+            || fail 'production forced resume failed; no fresh fallback is allowed'
+        real_wait_idle "${key}"
+    fi
     connection_line_base="$(wc -l < "${SLACK_STATE_DIR}/server.log")"
     start_server --live
     real_wait_launch "${key}" '' "${connection_line_base}"
     real_ad get --instance-id "$(real_instance "${key}")" > "${after}.candidate"
     jq '. + {fixture_observed_at_ms:(now*1000)}' "${after}.candidate" > "${after}"
     bun "${SCENARIO_FIXTURES}/real-case-assertions.ts" delivery-resume "${SLACK_STATE_DIR}" "${key}" \
-        "${SCENARIO_AD_SHIM_LOG}" "${HOME}/.claude/projects" "${before}" "${after}" "${delivery}" forced-before-start
+        "${SCENARIO_AD_SHIM_LOG}" "${HOME}/.claude/projects" "${before}" "${after}" "${delivery}" "${route}"
 }
 real_wait_launch() {
     # Persona names need not equal their derived key: match by key alone.
@@ -469,7 +476,8 @@ _real_connected() {
     tail -n "+$((${3:-0}+1))" "${SLACK_STATE_DIR}/server.log" \
         | grep -F 'Session connected: persona ' | grep -qF "(key=$1)"
 }
-# real_wait_delivery <key> [count] [mode] [-- <case assertion...>]
+# real_wait_delivery <key> [count] [no-retype|exact-one-take-in] [-- <case assertion...>]
+# CSCB_RECEIPT_AUDIT_MODE supplies the scenario default, also read by case/admission helpers.
 real_wait_delivery() {
     _scenario_check_timeout "${REAL_DELIVERY_WAIT_S}" real_wait_delivery
     _scenario_check_timeout "${REAL_DELIVERY_MAX_WAIT_S}" real_wait_delivery
@@ -488,7 +496,7 @@ real_wait_delivery() {
     last_progress="${started}"
     while :; do
         # Progress never substitutes for the complete receipt/FIFO audit.
-        if bun "${REAL_RECEIPTS}" ready "${SLACK_STATE_DIR}" "$1" "${SCENARIO_AD_SHIM_LOG}" "${HOME}/.claude/projects" "${2:-}" "${3:-}"; then
+        if bun "${REAL_RECEIPTS}" ready "${SLACK_STATE_DIR}" "$1" "${SCENARIO_AD_SHIM_LOG}" "${HOME}/.claude/projects" "${2:-}" "${3:-${CSCB_RECEIPT_AUDIT_MODE:-}}"; then
             (( ${#assertion[@]} )) || return 0
             status=0
             "${assertion[@]}" || status=$?
@@ -497,7 +505,7 @@ real_wait_delivery() {
         fi
         now="$(_scenario_now_ms)"
         if (( now - started >= REAL_DELIVERY_MAX_WAIT_S * 1000 )); then reason=overall; break; fi
-        progress="$(bun "${REAL_RECEIPTS}" progress "${SLACK_STATE_DIR}" "$1" "${SCENARIO_AD_SHIM_LOG}" "${HOME}/.claude/projects" "${2:-}" "${3:-}")" || progress=''
+        progress="$(bun "${REAL_RECEIPTS}" progress "${SLACK_STATE_DIR}" "$1" "${SCENARIO_AD_SHIM_LOG}" "${HOME}/.claude/projects" "${2:-}" "${3:-${CSCB_RECEIPT_AUDIT_MODE:-}}")" || progress=''
         if [[ "${progress}" =~ ^[0-9]+$ ]] && (( progress > most )); then
             most="${progress}"
             last_progress="${now}"
@@ -512,7 +520,7 @@ real_wait_delivery() {
 _real_delivery_diagnostic() {
     local status="${SCENARIO_ROOT}/real-delivery-status.json"
     real_ad status --instance-id "$(real_instance "$1")" > "${status}" 2>/dev/null || printf '{}\n' > "${status}"
-    bun "${REAL_RECEIPTS}" diagnostic "${SLACK_STATE_DIR}" "$1" "${SCENARIO_AD_SHIM_LOG}" "${HOME}/.claude/projects" "${2:-}" "${3:-}" "${status}" \
+    bun "${REAL_RECEIPTS}" diagnostic "${SLACK_STATE_DIR}" "$1" "${SCENARIO_AD_SHIM_LOG}" "${HOME}/.claude/projects" "${2:-}" "${3:-${CSCB_RECEIPT_AUDIT_MODE:-}}" "${status}" \
         || echo 'recorded: delivery receipt diagnostic unavailable'
     bun "${SCENARIO_FIXTURES}/real-observations.ts" "${status}" \
         || echo 'recorded: delivery AD diagnostic unavailable'

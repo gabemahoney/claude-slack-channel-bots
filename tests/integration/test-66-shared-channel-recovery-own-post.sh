@@ -141,11 +141,11 @@ drain p
 shared_wait_own_post_state "${KEY[p]}" "${OP_ID}" "${OP_CHANNEL}" "${OP_STAMP}" unresolved \
     > "${EVIDENCE}/post-live-hold-after-receipts.json"
 # The successful receipts above precede any Slack answer, independently of
-# tu's precise 3-second measurement. Snapshots sort by seq, so array order is
-# not execution evidence. Compare each predecessor's last durable receipt time
-# with the next original's first dispatch (covered also checks worker receipt
-# and the manual Stop control); the common receipt audit verifies
-# those receipts against the actual session transcript.
+# tu's precise 3-second measurement. Snapshots retain physical record order.
+# Covered checks submitted Pair order for take-in,
+# receipts and durable completion, allowing one shared Stop per wake. Legacy
+# still compares predecessor delivery with successor dispatch. The common
+# receipt audit verifies each receipt against the actual session transcript.
 live_fifo_order() {
     local route
     route="$(bun "${SCENARIO_FIXTURES}/stub-submission-audit.ts" worker-scenario "${KEY[p]}" "${SNAP[p]}" fifo "${hold_ts}" 7)" || return 1

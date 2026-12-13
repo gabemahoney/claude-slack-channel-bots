@@ -111,7 +111,7 @@ export function newState(plan: Plan, treeHash: string, contexts: Record<string, 
 
 /** Each persisted intent is consumed once, even if submit's reply is lost. */
 export async function runJobs(output: string, state: RunState, scheduler: Scheduler, save: () => void): Promise<void> {
-  if (!state.latestChecked) throw new Error('Latest AD admission has not passed')
+  if (!state.latestChecked) throw new Error('Pinned AD admission has not passed')
   const isolation = recordedIsolation(state)
   const unpinned = unpinnedBursts(isolation)
   const burstLimit = isolation === 'exclusive-serial' ? 1 : BURST_PARALLEL_LIMIT

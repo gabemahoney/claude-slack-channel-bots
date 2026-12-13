@@ -573,7 +573,7 @@ describe('server.ts binds the confirmed apply\'s teardown, in-place update, cred
     const stopDelivery = stopBody.match(/^async \(?(\w+)\)? => \{ reactHandoff\?\.forget\(\1\); membershipScanner\?\.stop\(\1\); membershipReadiness\?\.forget\(\1\); const (\w+) = /)
     expect(stopDelivery).not.toBeNull()
     const [, stopKey, stoppingDelivery] = stopDelivery!
-    expect(stopBody).toBe(`async (${stopKey}) => { reactHandoff?.forget(${stopKey}); membershipScanner?.stop(${stopKey}); membershipReadiness?.forget(${stopKey}); const ${stoppingDelivery} = deliveryEngines?.forget(${stopKey}); deliveryLifecycle?.forget(${stopKey}); const remindersStopping = replyReminders?.forget(${stopKey}); await Promise.all([${stoppingDelivery}, remindersStopping]) }`)
+    expect(stopBody).toBe(`async (${stopKey}) => { reactHandoff?.forget(${stopKey}); membershipScanner?.stop(${stopKey}); membershipReadiness?.forget(${stopKey}); const ${stoppingDelivery} = deliveryEngines?.forget(${stopKey}); deliveryReporting?.forget(${stopKey}); deliveryLifecycle?.forget(${stopKey}); const remindersStopping = replyReminders?.forget(${stopKey}); await Promise.all([${stoppingDelivery}, remindersStopping]) }`)
 
     // optional in the deps, so only this pin makes
     // sure a production teardown stops the key's live-row sequence (right

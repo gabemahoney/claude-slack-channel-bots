@@ -4082,7 +4082,8 @@ describe('main() builds the latch re-check once, through the session manager\'s 
   test('its input is exactly the one latch, the system clock, the one persona lifecycle serializer\'s run (the restart module\'s too, so a round never overlaps a teardown, a bring-up or a restart for the persona), the applied configuration read at each round, the server log, the one notice episodes instance, the relaunch gate the restart path asks, read at call time, the restart cap over the one failure counter (the cap wins over the re-check) and that counter\'s own reset, for the clear by hand', () => {
     const props = onlyCallProps(RECHECK_BUILDER)
     // `intervalMs` is the test-only override's latch interval (see the override block's wiring audit below).
-    expect([...props.keys()].sort()).toEqual([APPLIED_CONFIG, CAN_RELAUNCH, CLOCK, EPISODES, 'intervalMs', IS_AT_CAP, RECHECK_LATCH, LOG, RESET_RESTART_FAILURES, SERIALIZE].sort())
+    expect([...props.keys()].sort()).toEqual([APPLIED_CONFIG, CAN_RELAUNCH, CLOCK, EPISODES, 'intervalMs', IS_AT_CAP, RECHECK_LATCH, LOG, RESET_RESTART_FAILURES, SERIALIZE, 'wakeDelivery'].sort())
+    expect(props.get('wakeDelivery')).toBe('key => deliveryQueueWake.wake(key)')
     expect(props.get(RECHECK_LATCH)).toBe(constOf(LATCH_FACTORY))
     expect(props.get(CLOCK)).toBe('SYSTEM_PERSONA_CONNECTION_CLOCK')
     expect(importSource(SERVER_CODE, 'SYSTEM_PERSONA_CONNECTION_CLOCK')).toBe('./persona-connections.ts')
@@ -6430,7 +6431,7 @@ describe('delivery ownership wiring', () => {
     expect(onlyCallArgs('createDeliveryClientFactory')).toEqual(['agentDirectorCallTimeoutMsOf(personaConfig)'])
     const engine = onlyCallProps('createDeliveryEngines')
     expect(engine.get('clientFor')).toBe('key => { prepareInputHold(key); return deliveryClients!.clientFor(key) }')
-    expect(engine.get('call')).toContain('withOutageDetection(key, undefined, verb, c => run(c), { client: client as Client, armsNothing:')
+    expect(engine.get('call')).toContain('withOutageDetection(key, undefined, verb, c => run(c), { client: client as Client, isShuttingDown: () => shuttingDown || current?.() === false, armsNothing:')
     expect(engine.get('isLatched')).toBe('key => conflictLatch.isLatched(key)')
     expect(engine.get('isHeld')).toContain('invalidFlagsHold.isHeld(key)')
     for (const [hook, handler] of [
@@ -6440,7 +6441,7 @@ describe('delivery ownership wiring', () => {
       expect(engine.get(hook!)).toBe(handler)
       expect(importSource(SERVER_CODE, handler!)).toBe('./session-manager.ts')
     }
-    expect(engine.get('onRow')).toBe('(key, row) => { const held = applyDeliveryOwnRowRead(key, row) if (!held) void replyReminders?.observe(key, row) return held }')
+    expect(engine.get('onRow')).toBe('(key, row, observation) => { const held = applyDeliveryOwnRowRead(key, row, observation) if (!held && ownRowRetryReadGoes(key)) void replyReminders?.observe(key, row) return held }')
     expect(importSource(SERVER_CODE, 'applyDeliveryOwnRowRead')).toBe('./session-manager.ts')
     expect(engine.get('prepare')).toContain('deliveryPreparation!.owns(key, item.accepted.seq)')
     const [shutdownStart, shutdownEnd] = shutdownBody(SERVER_CODE)
@@ -8368,12 +8369,13 @@ describe('Memory Hold server wiring', () => {
       .find(d => ts.isIdentifier(d.name) && d.name.text === 'deliveryQueueEvents')!.initializer!.getText(tree)
     // Nothing else joins the resolution path, and nothing in it awaits.
     expect(port.replace(/\s+/g, ' ')).toBe("{ emit: (event: QueueEvent): void => { if (event.type === 'holds-resolved') { try { deliveryQueueWake.wake(event.key) } catch { } } if (deliveryReporting) deliveryReporting.queueEvent(event); else bufferedQueueEvents.push(event) } }")
-    // The existing adapter, bound once in main to the engines; preparation's wake is the other call.
+    // The adapter is bound once; preparation and automatic latch clearance also wake it.
     const bound = indicesOf(/\bdeliveryQueueWake\.wake\s*=(?![=>])/g, SERVER_CODE)
     expect(bound).toHaveLength(1)
     expect(insideMain(bound[0]!)).toBe(true)
     expect(SERVER_CODE.slice(bound[0]!).split('\n')[0]!.trim()).toBe('deliveryQueueWake.wake = key => deliveryEngines?.wake(key)')
-    expect(callsOf('deliveryQueueWake\\.wake')).toHaveLength(2)
+    expect(callsOf('deliveryQueueWake\\.wake')).toHaveLength(3)
+    expect(withinCall(callsOf('deliveryQueueWake\\.wake'), onlyCallOf(RECHECK_BUILDER))).toBe(1)
     expect(withinCall(callsOf('deliveryQueueWake\\.wake'), onlyCallOf('createDeliveryPreparation'))).toBe(1)
 
     const woken: string[] = [], reported: QueueEvent[] = [], buffered: QueueEvent[] = []
@@ -8617,7 +8619,7 @@ describe('reply reminders use authoritative rows and the durable delivery path',
     expect([...deps.keys()].sort()).toEqual(['queue', 'getRow', 'ready', 'enabled', 'prepare', 'onError'].sort())
     expect(deps.get('queue')).toBe(onlyCallProps('createDeliveryEngines').get('queue'))
     const getRow = deps.get('getRow')!
-    expect(getRow).toBe("async (key, current) => { try { const client = await deliveryClients!.clientFor(key) if (!current()) return undefined const row = await withOutageDetection(key, undefined, 'get', c => c.get({ instance_id: personaInstanceId(key) }), { client: client as Client, armsNothing: { personaConfigured: () => !!getAppliedPersona(key) } }) if (!current()) return undefined return applyDeliveryOwnRowRead(key, row) ? undefined : row } catch (error) { if (!current()) return undefined await handleDeliveryReadError(key, error, 'get') throw error } }")
+    expect(getRow).toBe("async (key, current) => { const at = ownRowObservationAt(key, { site: 'reply reminder', what: 'get', actGoes: current }) try { at.readOwnership!.check() const client = await deliveryClients!.clientFor(key) if (!current()) return undefined at.readOwnership!.check() const read = () => withOutageDetection(key, undefined, 'get', c => c.get({ instance_id: personaInstanceId(key) }), { client: client as Client, isShuttingDown: () => !at.readOwnership!.current() || !current(), armsNothing: { personaConfigured: () => !!getAppliedPersona(key) } }) const row = await qualifyPersonaOwnRowRead(key, await read(), read, at) at.readOwnership!.check() if (!current()) return undefined return applyDeliveryOwnRowRead(key, row, at.observation) ? undefined : row } catch (error) { if (error instanceof OwnRowSettleCancelled || !at.readOwnership!.current()) return undefined if (!current()) return undefined await handleDeliveryReadError(key, error, 'get') throw error } }")
     expect(importSource(SERVER_CODE, 'applyDeliveryOwnRowRead')).toBe('./session-manager.ts')
     expect(importSource(SERVER_CODE, 'handleDeliveryReadError')).toBe('./session-manager.ts')
     expect(deps.get('ready')).toBe('key => !shuttingDown && deliveryLifecycle?.active(key) === true && !!getAppliedPersona(key) && isPersonaUp(key) && getSessionByPersona(key)?.connected === true && !isDryRun() && !isRestartPendingOrActive(key) && !conflictLatch.isLatched(key) && !invalidFlagsHold.isHeld(key) && personaKillFailureAlerts?.isOpen(key) !== true && !waitsOnKillFailedHold(key) && !isOwnRowOldLifeHeld(key) && !oldLifeHeldDirectory(getAppliedPersona(key)!.working_directory)')
@@ -8645,7 +8647,14 @@ describe('typed delivery reporting production wiring', () => {
     expect(props.get('queue')).toBe('deliveryQueue!')
     expect(props.get('episodes')).toBe(constOf('createPersonaEpisodes'))
     expect(props.get('persona')).toBe('getAppliedPersona')
-    expect(props.get('notify')).toMatch(/personaNotifier\.notify\(key, text\)/)
+    expect(props.get('notify')).toBe('(key, text, options) => personaNotifier.notify(key, text, options)')
+    const calls: unknown[][] = [], options = { tracking: { signal: new AbortController().signal } }
+    const notify = expression<(key: string, text: string, options?: unknown) => void>(props.get('notify')!, {
+      personaNotifier: { notify: (...args: unknown[]) => { calls.push(args) } },
+    })
+    notify('alpha', 'notice', options); notify('beta', 'plain notice')
+    expect(calls).toEqual([['alpha', 'notice', options], ['beta', 'plain notice', undefined]])
+    expect(calls[0]![2]).toBe(options)
     expect(props.get('stuckAfterMs')).toBe('testTimers.deliveryStuckAfterMs')
     const state = props.get('state')!
     for (const dependency of ['isPersonaUp', 'isLatched', 'isHeld', 'waitsOnKillFailedHold', 'isOwnRowOldLifeHeld', 'isTagUpgradePending', 'backoffIsAtCap', 'getOutageFlags', 'hasNotConnectedEpisode', 'hasNativePromptWarning', 'isLaunchInFlight']) expect(state).toContain(dependency + '(')
@@ -8666,7 +8675,7 @@ describe('typed delivery reporting production wiring', () => {
     expect(engine.get('onEvent')).toBe("event => { if (event.type === 'item-delivered') noticeEpisodes.end(event.key, 'ad-delivery-unconfirmed') deliveryEngineEvents.emit(event) }")
     expect(engine.get('inspectUpgrade')).toContain('deliveryScope.run(key, client as Client, beforeCall,')
     expect(engine.get('inspectUpgrade')).toContain('inspectPersonaUpgrade(key, getAppliedPersona(key))')
-    expect(engine.get('refreshTranscript')).toContain('deliveryScope.run(key, client as Client, beforeCall, () => refreshDeliveryTranscript(key))')
+    expect(engine.get('refreshTranscript')).toContain('deliveryScope.run(key, client as Client, beforeCall, () => refreshDeliveryTranscript(key, current))')
     expect(importSource(SERVER_CODE, 'refreshDeliveryTranscript')).toBe('./session-manager.ts')
     const life = onlyCallProps('createDeliveryLifecycle')
     expect(life.has('onReconnectScreen')).toBe(false)
@@ -8953,12 +8962,20 @@ describe('shared-state reporting production wiring', () => {
     expect(calls).toEqual([...(activated ? [['repair', keys]] : []), ['check', keys]])
   })
 
-  test('every delivery forget site also forgets shared reporting, and shutdown stops and unsubscribes before closing episodes', () => {
+  test('delivery reporting is forgotten at routing and both stop adapters; shared shutdown ordering stays intact', () => {
     const routing = onlyCallProps('createPersonaLifecycle').get('routing')!
     const deliveryForget = callsOf('deliveryReporting\\?\\.forget')
     const sharedForget = callsOf('sharedStateReporting\\?\\.forget')
-    expect(deliveryForget).toHaveLength(1)
-    expect(sharedForget).toHaveLength(deliveryForget.length)
+    expect(deliveryForget).toHaveLength(3)
+    expect(sharedForget).toHaveLength(1)
+    for (const factory of ['createReloadController', 'createPersonaLifecycle']) {
+      const stopDelivery = onlyCallProps(factory).get('stopDelivery')!
+      const report = stopDelivery.indexOf('deliveryReporting?.forget(key)')
+      expect(report).toBeGreaterThan(stopDelivery.indexOf('deliveryEngines?.forget(key)'))
+      expect(report).toBeGreaterThan(stopDelivery.indexOf('reactHandoff?.forget(key)'))
+      expect(report).toBeLessThan(stopDelivery.indexOf('deliveryLifecycle?.forget(key)'))
+      expect(report).toBeLessThan(stopDelivery.indexOf('await Promise.all'))
+    }
     expect(routing).toContain('k => deliveryReporting?.forget(k), k => sharedStateReporting?.forget(k)')
     const [start, end] = shutdownBody(SERVER_CODE)
     const stop = onlyCallOf('sharedStateReporting\\?\\.stop')

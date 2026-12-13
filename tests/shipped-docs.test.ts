@@ -9744,10 +9744,18 @@ describe('shipped delivery and MCP guidance', () => {
     for (const fragment of fragments) expect(flat(section)).toContain(fragment)
     expect(['Meaning', 'Cause', 'Fix'].filter(part => !new RegExp(`^- \\*\\*${part}:\\*\\*\\s+\\S`, 'm').test(section))).toEqual([])
   })
-  test.each(['relay-off', 'mcp', 'refused', 'transcript', 'queue-unwritable', 'not-taken-in', 'dialog-hold'] as const)(
-    'Delivery stuck documents the fixed %s remedy', (reason: DeliveryStuckReason) => {
+  test.each(['relay-off', 'mcp', 'refused', 'transcript', 'queue-unwritable', 'not-taken-in', 'dialog-hold', 'covered-held'] as const)(
+    'Delivery stuck documents the fixed %s remedy', (reason: DeliveryStuckReason | 'covered-held') => {
       const section = requiredSection(delivery(), '### Delivery stuck', DEBUG_SKILL_FILE)
-      const remedy = deliveryStuckRemedy(reason, '<key>', 3).replace(/(?<=typed it )3(?= times)/, 'PLACEHOLDER_COUNT')
+      // Keep the regression red on missing documentation before the new API lands.
+      // Existing remedies retain their original three-argument call and checks.
+      if (reason === 'covered-held') expect(section).toContain('`covered-held`')
+      const rendered = reason === 'covered-held'
+        ? Reflect.apply(deliveryStuckRemedy, undefined, [reason, '<key>', 3, 'readiness_unknown'])
+        : deliveryStuckRemedy(reason, '<key>', 3)
+      expect(typeof rendered).toBe('string')
+      assertNoLeak(rendered)
+      const remedy = rendered.replace(/(?<=typed it )3(?= times)/, 'PLACEHOLDER_COUNT')
       for (const fragment of remedy.split('PLACEHOLDER_COUNT').map(flat).filter(Boolean)) expect(flat(section)).toContain(fragment)
     },
   )
@@ -11248,7 +11256,7 @@ const CURRENT_INSTALL_ROWS: readonly DocRow[] = [
   ]],
   ['first setup and Bot service precede enabling automation', agentDeliveryUpgradeStep(4), [
     ci('before a first server start'), '(../README.md#quick-start)', ci('steps 2–4 once'),
-    ci('trust the installed package to create skeleton files'), ci('configure personas with explicit delivery choices'),
+    ci("verify the installed package's two postinstall files exist"), ci('configure personas with explicit delivery choices'),
     ci("write credentials only through the operator's terminal command"),
     ci('Then run `claude-slack-channel-bots start`'), ci("every expected Bot's applied choice and actual service"),
     ci("comparing eligible existing Bots' `session_id`/Conversation with the bridge record"), ci('this path requires no new Conversation for those Bots'),
@@ -11270,7 +11278,7 @@ const CURRENT_INSTALL_ORDER = [
   /bun install -g claude-slack-channel-bots@<exact current version recorded in step 1>/i,
   ci(`its resolved binary must report the staged ${AGENT_DELIVERY_FLOOR_VERSION} identity`),
   /restart only compatible callers/i, /before a first server start/i,
-  /trust the installed package/i, /configure personas with explicit delivery choices/i,
+  /verify the installed package's two postinstall files exist/i, /configure personas with explicit delivery choices/i,
   /write credentials only through the operator's terminal command/i,
   /Then run `claude-slack-channel-bots start`/i,
   /check every expected Bot's applied choice and actual service/i,
@@ -11397,7 +11405,7 @@ const RC_EVIDENCE_ROWS: readonly (readonly [file: string, row: DocRow])[] = [
   [TEST_GUIDE_FILE, ['reconnect confirmation', unitOf(TEST_GUIDE_FILE, '### Launch and upgrade fixtures', "Test 21 waits for C/E's new MCP connections"), [
     ci('The frozen-RC native run must confirm these boundaries'), ci('code/package, runtime/client and native identities'), ci('per-invocation verdict and evidence location with the gate records'),
   ]]],
-  [TESTS_README_FILE, ['revised scripts', sectionOf(TESTS_README_FILE, '## Latest AD and uncertain-input coverage'), [
+  [TESTS_README_FILE, ['revised scripts', sectionOf(TESTS_README_FILE, '## Pinned AD release and uncertain-input coverage'), [
     ci("The frozen-RC run must prove the revised scripts' assertions"), ci("each invocation's code/package, runtime/client and native identities, verdict and evidence location"),
     ci('Published-client FULL gate, which remains outstanding until its own evidence exists'),
   ]]],
@@ -11443,7 +11451,7 @@ describe('fresh-host installation entry and return', () => {
       ci('Install the exact current pair'), ci('follow steps 1–3'),
       '(docs/migration.md#upgrading-to-per-bot-agent-delivery)', ci('using its no-Bots branch'),
       ci('Return here at step 2 before the first server start'), ci('no second package installation is needed'),
-      ci("once package trust, configuration, every persona's explicit Agent Delivery choice and terminal-only credentials are complete"),
+      ci("once the postinstall file check, configuration, every persona's explicit Agent Delivery choice and terminal-only credentials are complete"),
       ci('continue at step 4'), ci('for the first start and service checks'),
     ]],
   ]
@@ -11453,9 +11461,9 @@ describe('fresh-host installation entry and return', () => {
     for (const item of items.map(resolveItem)) expect(docRowProblems(passage, [item], withItemCut(text, passage, item)).length).toBeGreaterThan(0)
     expect(passage(text)).not.toMatch(/bun install -g claude-slack-channel-bots(?:\s|`)/)
   })
-  test('trust and persona setup precede the return to current-install startup', () => {
+  test('postinstall file check and persona setup precede the return to current-install startup', () => {
     const text = requiredSection(operatorText('README.md'), '## Quick Start', 'README.md')
-    const order = [/Install the exact current pair/, /Trust the package/, /Run the setup skill/, /Or create your personas by hand/, /Start and verify/, /continue at step 4/]
+    const order = [/Install the exact current pair/, /Ensure the postinstall files exist/, /Run the setup skill/, /Or create your personas by hand/, /Start and verify/, /continue at step 4/]
     expect(orderedTextProblems(text, order)).toEqual([])
     for (let i = 0; i < order.length - 1; i++) {
       const earlier = text.match(order[i])![0], later = text.match(order[i + 1])![0]

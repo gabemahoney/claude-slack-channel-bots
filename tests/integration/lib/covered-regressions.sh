@@ -160,11 +160,16 @@ covered_regression_keep_evidence() {
     [[ -d "${COV_DIR:-}" ]] || return 0
     local file output="/test-results/${TEST_NAME}-covered" files=()
     for file in "${COV_JOURNAL:-}" "${COV_DIR}/lookup.json" "${COV_DIR}/lookup.err" "${COV_DIR}/lookup.rc" \
+        "${COV_DIR}/idle-head.json" "${COV_DIR}/idle-next.json" "${COV_DIR}/idle-control.json" \
         "${COV_DIR}/held.out" "${COV_DIR}/held.err" "${COV_DIR}/final.out" "${COV_DIR}/final.err" \
         "${COV_DIR}/row.json" "${COV_DIR}/worker-identity.json" "${COV_DIR}/head-history.json" \
         "${COV_DIR}"/pause.* "${COV_DIR}"/pause-*.json "${COV_DIR}"/pause-*.out "${COV_DIR}"/pause-*.err; do
         [[ ! -f "${file}" ]] || files+=("${file}")
     done
+    if [[ "${COV_DIR}" == */covered-evidence-held-idle-* ]]; then
+        output="${output}-${COV_DIR##*covered-evidence-}"
+        files+=("${SLACK_STATE_DIR}/server.log" "${COV_SLACK_RECORD}")
+    fi
     (( ${#files[@]} > 0 )) || return 0
     [[ "$(count_token_like "${files[@]}")" == 0 ]] || fail 'covered retained evidence failed leak check'
     mkdir -p "${output}"
@@ -202,10 +207,13 @@ covered_regression_setup() {
     COV_KEY="$(persona_key "${COV_NAME}")"
     COV_ID="$(bun "${SCENARIO_FIXTURES}/fmk-texts.ts" personaInstanceId "${COV_KEY}")"
     COV_CHANNEL="$(scenario_id C "covered-${case_name}")"
-    COV_LABEL="${SCENARIO_TAG}covered${case_name//-/}1"
+    COV_LABEL="${SCENARIO_TAG}covered${case_name//[-_]/}1"
     COV_WORK="$(make_workdir "covered-${case_name}")"
     stub_mode "${COV_WORK}" "${mode}"
-    printf '{"bot_token":"%s","app_token":"%s"}\n' "$(fake_token bot "${COV_LABEL}")" "$(fake_token app "${COV_LABEL}")" \
+    local bot_token app_token
+    bot_token="$(fake_token bot "${COV_LABEL}")"
+    app_token="$(fake_token app "${COV_LABEL}")"
+    printf '{"bot_token":"%s","app_token":"%s"}\n' "${bot_token}" "${app_token}" \
         | write_file "${COV_DIR}/credentials.json" 600
     config="$(jq -nc --arg name "${COV_NAME}" --arg work "${COV_WORK}" --arg cfg "${COV_DIR}/config" \
         --arg creds "${COV_DIR}/credentials.json" --arg ch "${COV_CHANNEL}" --argjson port "${SCENARIO_PORT}" \
@@ -220,7 +228,9 @@ covered_regression_setup() {
         COV_PEER_WORK="$(make_workdir "covered-${case_name}-peer")"
         stub_mode "${COV_PEER_WORK}" at-once
         mkdir "${COV_DIR}/peer-config"
-        printf '{"bot_token":"%s","app_token":"%s"}\n' "$(fake_token bot "${COV_LABEL}p")" "$(fake_token app "${COV_LABEL}p")" \
+        bot_token="$(fake_token bot "${COV_LABEL}p")"
+        app_token="$(fake_token app "${COV_LABEL}p")"
+        printf '{"bot_token":"%s","app_token":"%s"}\n' "${bot_token}" "${app_token}" \
             | write_file "${COV_DIR}/peer-credentials.json" 600
         config="$(jq -c --arg name "${COV_PEER_NAME}" --arg work "${COV_PEER_WORK}" --arg cfg "${COV_DIR}/peer-config" \
             --arg creds "${COV_DIR}/peer-credentials.json" --arg delivery "${peer}" --arg ch "${COV_CHANNEL}P" \
@@ -232,6 +242,10 @@ covered_regression_setup() {
     fi
     if [[ "${case_name}" == abandon ]]; then
         config="$(jq -c '.stop_hook_bootstrap=true' <<< "${config}")"
+    fi
+    if [[ "${case_name}" == held-idle-* ]]; then
+        config="$(jq -c --arg timing "${case_name#held-idle-}" --argjson block "${COV_IDLE_TIMER_BLOCK}" \
+            '.personas[0].busy_send_timing=$timing | .test_timer_overrides=$block' <<< "${config}")"
     fi
     COV_STUB="${COV_DIR}/slack"
     mkdir "${COV_STUB}"
@@ -557,13 +571,167 @@ covered_regression_idle_screen() {
     jq -e '.busy_send=="covered" and .state=="working" and .displayed_state=="idle_screen"' "${COV_DIR}/row.json" > /dev/null
 }
 
+# Each timing gets a new Bash process and scenario HOME/store/cleanup trap.
+# Catch only its process status: putting a shell function in an if-condition
+# would disable errexit inside setup/assertions and could hide their failure.
+covered_regression_run_idle_timings() {
+    require_ci_image covered_regression_run_idle_timings
+    require_scenario_home covered_regression_run_idle_timings
+    local script="$1" timing rc failures=''
+    for timing in next_step after_turn; do
+        printf 'recorded: covered idle leg start timing=%s\n' "${timing}"
+        if bash "${script}" --held-idle "${timing}"; then rc=0; else rc=$?; fi
+        printf 'recorded: covered idle leg result timing=%s exit=%s\n' "${timing}" "${rc}"
+        if (( rc != 0 )); then failures="${failures} ${timing}:${rc}"; fi
+    done
+    [[ -z "${failures}" ]] || fail "covered idle legs failed:${failures}"
+}
+
+# b.5vn: synthetic AD custody never reaches the worker. Both timings use the
+# real server, queue and Slack notice path; this is not native wake proof.
+covered_regression_held_idle() {
+    require_ci_image covered_regression_held_idle
+    require_scenario_home covered_regression_held_idle
+    local timing="$1" control="${SCENARIO_AD_ROOT}/bin/agent-director-busy-send.json"
+    local head='COVERED-IDLE-HELD-HEAD' next='COVERED-IDLE-HELD-NEXT' ts next_ts mark seq before now
+    local overrides=(delivery_stuck_after_ms=8000)
+    COV_IDLE_STUCK_CLASS="$(bun "${SCENARIO_FIXTURES}/fmk-texts.ts" DELIVERY_STUCK)"
+    COV_IDLE_NOTICE_HEAD="$(bun "${SCENARIO_FIXTURES}/fmk-texts.ts" deliveryStuckNoticeHead)"
+    COV_IDLE_TIMER_BLOCK="$(bun "${SCENARIO_FIXTURES}/fmk-texts.ts" testTimerOverridesBlock "${overrides[@]}")"
+    COV_IDLE_STUCK_MS="$(bun "${SCENARIO_FIXTURES}/fmk-texts.ts" effectiveTestTimer delivery_stuck_after_ms "${overrides[@]}")"
+    OVERRIDES_LINE="$(bun "${SCENARIO_FIXTURES}/fmk-texts.ts" buildTestTimerOverridesLine "${overrides[@]}")"
+    OVERRIDES_STEM="$(overrides_stem "${OVERRIDES_LINE}")"
+    covered_regression_setup "held-idle-${timing}"
+    expect_one_overrides_line 'covered idle hold' 0 15
+    cp "${SCENARIO_FIXTURES}/agent-director-busy-send.ts" "${SCENARIO_AD_ROOT}/bin/agent-director-busy-send.ts"
+    cp "${SCENARIO_FIXTURES}/busy-result.ts" "${SCENARIO_AD_ROOT}/bin/busy-result.ts"
+    [[ -e "${SCENARIO_AD_ROOT}/bin/agent-director-busy-bun" ]] \
+        || ln -s /usr/local/bin/bun "${SCENARIO_AD_ROOT}/bin/agent-director-busy-bun"
+    local send_mode=steer_turn
+    [[ "${timing}" != after_turn ]] || send_mode=wait_turn
+    jq -nc --arg id "${COV_ID}" --arg sid "${COV_SESSION}" --arg mode "${send_mode}" \
+        '{instance_id:$id,session_id:$sid,busy_send:"covered",send_mode:$mode,lookup:"held_idle"}' > "${control}"
+    mark="$(ad_shim_mark)"
+    ts="$(scenario_ts)"; next_ts="$(scenario_ts)"
+    COV_IDLE_LOG="$(matcher "${COV_IDLE_STUCK_CLASS}" "${COV_KEY}" "ts=\"${ts}\"" reason=covered-held readiness_unknown)"
+    slack_push_message "${COV_LABEL}" "${COV_CHANNEL}" "${head}" "${ts}" "$(scenario_id U covered-idle)" > "${COV_DIR}/push-head.json"
+    wait_until 15 'covered idle head not accepted' covered_regression_head "${head}"
+    seq="$(cat "${COV_DIR}/seq")"
+    cp "${COV_DIR}/head.json" "${COV_DIR}/idle-head.json"
+    wait_until 15 'covered idle head has no admitted held lookup' covered_regression_idle_polled "${control}" 1
+    slack_push_message "${COV_LABEL}" "${COV_CHANNEL}" "${next}" "${next_ts}" "$(scenario_id U covered-idle)" > "${COV_DIR}/push-next.json"
+    wait_until 15 'covered idle successor not accepted' covered_regression_head "${next}"
+    cp "${COV_DIR}/head.json" "${COV_DIR}/idle-next.json"
+    # An observed held lookup plus successor acceptance is the pre-threshold
+    # barrier. Check the log first and clock second: that brackets the entire
+    # no-alert observation strictly before the accepted head's actual deadline.
+    expect_count "${COV_IDLE_STUCK_CLASS}" 0 'covered idle alerted before its threshold'
+    [[ "$(covered_regression_idle_notice_count)" == 0 ]] || fail 'covered idle posted before its threshold'
+    now="$(_scenario_now_ms)"
+    before="$(jq -r '.received_at' "${COV_DIR}/idle-head.json")"
+    (( now >= before && now - before < COV_IDLE_STUCK_MS )) \
+        || fail 'covered idle pre-threshold observation missed its bound'
+    printf 'recorded: covered idle %s pre-threshold age_ms=%s threshold_ms=%s\n' "${timing}" "$((now-before))" "${COV_IDLE_STUCK_MS}"
+    # Preserve this leg's missing-alert result through its custody checks.
+    # The parent collects both child exit statuses, including setup failures.
+    # This single bounded observer waits for the production log/post.
+    if _scenario_poll_until 25 covered_regression_idle_alerted; then
+        before="$(jq -r '.lookup_count' "${control}")"
+        wait_until 15 'covered idle stopped polling after its alert' covered_regression_idle_polled "${control}" "$((before+3))"
+        expect_count "${COV_IDLE_STUCK_CLASS}" 1 'covered idle duplicated its stuck episode'
+        expect_count "${COV_IDLE_LOG}" 1 \
+            'covered idle stuck log lacks its head/reason/AD wait'
+        [[ "$(covered_regression_idle_notice_count)" == 1 ]] || fail 'covered idle duplicated its Slack stuck notice'
+    else
+        COV_IDLE_FAILURES="${COV_IDLE_FAILURES:-} ${timing}"
+        printf 'recorded: FAIL covered idle %s: missing covered-held stuck log and/or Slack notice (logs=%s notices=%s)\n' \
+            "${timing}" "$(count_log "${COV_IDLE_STUCK_CLASS}")" "$(covered_regression_idle_notice_count)"
+    fi
+    covered_regression_ready || fail 'covered idle row lost waiting/covered'
+    wait_until 15 'covered idle successor not held' jq -e '.message_count==2' "${control}"
+    jq -es --argjson seq "${seq}" --slurpfile successor "${COV_DIR}/idle-next.json" '
+        ([.[]|select(.seq==$seq and .kind=="submitted")]|length)==1 and
+        ([.[]|select(.seq==$successor[0].seq and .kind=="submitted")]|length)==1 and
+        ([.[]|select(.kind=="submitted")]|length)==2 and
+        ([.[]|select(.kind=="submitted")|[.caller_uuid,.delivery_request_id]]|unique|length)==2 and
+        all(.[]; .kind!="delivered" and .kind!="sent" and .kind!="refused")' \
+        "${COV_JOURNAL}" > /dev/null || fail 'covered idle lost exact pending Pairs or delivered before release'
+    jq -e --slurpfile journal "${COV_JOURNAL}" --arg id "${COV_ID}" '.message_count==2 and (.pairs|length)==2 and
+        (.pairs as $pairs | all($journal[]|select(.kind=="submitted"); . as $intent |
+          $pairs[([$intent.caller_uuid,$intent.delivery_request_id]|tojson)] as $owned |
+          $owned.instance_id==$id and $owned.result.instance_id==$id and
+          $owned.result.caller_uuid==$intent.caller_uuid and $owned.result.request_id==$intent.delivery_request_id and
+          $owned.result.class=="held" and $owned.result.final==false and $owned.result.reason=="readiness_unknown" and
+          $owned.result.wait.reason=="readiness_unknown"))' "${control}" > /dev/null || fail 'covered idle lost an exact held Pair'
+    covered_regression_idle_wire "${mark}"
+    cp "${control}" "${COV_DIR}/idle-control.json"
+    cp "${COV_JOURNAL}" "${COV_DIR}/head-history.json"
+    covered_regression_keep_evidence
+    # Remove synthetic projection before the normal authoritative teardown.
+    rm -f "${control}"
+    stop_server --stop-bots
+}
+
+# The real serializer runs only in the image. Decode the caller-filtered
+# argv, so a flag-like string in the message text cannot satisfy this proof.
+covered_regression_idle_wire() {
+    require_ci_image covered_regression_idle_wire
+    require_scenario_home covered_regression_idle_wire
+    local calls line at parent verb id words arg i caller request pair confirmed sends=0 confirmations=0 args=()
+    local -A seen=()
+    calls="$(ad_cscb_calls "${COV_ID}" "$1" -)" || fail 'covered idle call projection failed'
+    while IFS=$'\t' read -r line at parent verb id words; do
+        [[ "${verb}" == send-keys ]] || continue
+        sends=$(( sends + 1 ))
+        _scenario_eval_words args "${words}" || fail 'covered idle call arguments do not decode'
+        caller=''; request=''; confirmed=0
+        for (( i=0; i<${#args[@]}; i++ )); do
+            arg="${args[i]}"
+            case "${arg}" in
+                --caller-uuid) i=$(( i + 1 )); caller="${args[i]:-}" ;;
+                --delivery-request-id) i=$(( i + 1 )); request="${args[i]:-}" ;;
+                --instance-id|--text|--send-mode) i=$(( i + 1 )) ;;
+                --confirmed-delivery=true) confirmations=$(( confirmations + 1 )); confirmed=$(( confirmed + 1 )) ;;
+                --confirmed-delivery|--confirmed-delivery=*) fail 'covered idle serializer did not use explicit true confirmation' ;;
+            esac
+        done
+        (( confirmed == 1 )) || fail 'covered idle send lacks one native explicit confirmation flag'
+        [[ -n "${caller}" && -n "${request}" ]] || fail 'covered idle send lacks Pair identity'
+        pair="$(jq -nc --arg caller "${caller}" --arg request "${request}" '[$caller,$request]')"
+        [[ -z "${seen[${pair}]:-}" ]] || fail 'covered idle resent a held Pair'
+        seen["${pair}"]=1
+        jq -es --arg caller "${caller}" --arg request "${request}" \
+            '([.[]|select(.kind=="submitted" and .caller_uuid==$caller and .delivery_request_id==$request)]|length)==1' \
+            "${COV_JOURNAL}" > /dev/null || fail 'covered idle sent a foreign Pair'
+    done <<< "${calls}"
+    (( sends == 2 )) || fail 'covered idle resent a Pair or missed a held successor'
+    (( confirmations == 2 )) || fail 'covered idle lacks two native explicit confirmation flags'
+    printf 'recorded: covered idle native serializer explicit confirmation verified persona=%s\n' "${COV_KEY}"
+}
+
+covered_regression_idle_polled() {
+    jq -e --argjson count "$2" '(.lookup_count//0)>=$count' "$1" > /dev/null
+}
+
+covered_regression_idle_notice_count() {
+    jq -rs --arg token_label "${COV_LABEL}" --arg ch "${COV_CHANNEL}" --arg head "${COV_IDLE_NOTICE_HEAD}" '[.[]|select(.event=="api" and
+        .method=="chat.postMessage" and .label==$token_label and .channel==$ch and
+        (.text//""|contains($head)))]|length' "${COV_SLACK_RECORD}"
+}
+
+covered_regression_idle_alerted() {
+    (( $(count_log "${COV_IDLE_LOG}") >= 1 )) \
+        && (( $(covered_regression_idle_notice_count) >= 1 ))
+}
+
 covered_regression_abandon() {
     require_ci_image covered_regression_abandon
     require_scenario_home covered_regression_abandon
     covered_regression_setup abandon
-    local a='COVERED-ABANDONED-HEAD' b='COVERED-ABANDON-SUCCESSOR' ts next seq successor_seq NOTICE sender
+    local a='COVERED-ABANDONED-HEAD' b='COVERED-ABANDON-SUCCESSOR' ts next seq successor_seq NOTICE plain_notice sender
     ts="$(scenario_ts)"; next="$(scenario_ts)"; sender="$(scenario_id U covered-abandon)"
-    # Existing counted fault proves no AD admission; it makes no Held claim.
+    # The injected unknown fault leaves the head's admission Uncertain, so
+    # SR-15.11 requires the may-still-arrive notice; it makes no Held claim.
     { flock -x 8
       printf 'send-keys send_mode=steer_turn unknown-untyped 999999 %s:%s\n' "${COV_ID}" "${ts}" > "${SCENARIO_AD_SHIM_LOG%.log}.faults"
     } 8> "${SCENARIO_AD_SHIM_LOG%.log}.faults.lock"
@@ -574,12 +742,18 @@ covered_regression_abandon() {
     seq="$(cat "${COV_DIR}/seq")"
     jq -cs --argjson seq "${seq}" '[.[]|select(.seq==$seq)]' "${COV_JOURNAL}" > "${COV_DIR}/head-history.json"
     check_cli 0 "${COV_KEY}" "${ts}" 200 "$(jq -cn --arg p "${COV_NAME}" --argjson seq "${seq}" '{ok:true,persona:$p,seq:$seq}')"
-    NOTICE="$(value buildMessageAbandonedNotice "$(persona_ref "${COV_NAME}")" "${sender}")"
-    wait_until 15 'covered abandonment notice missing/duplicated' notice_seen
+    NOTICE="$(value buildMessageAbandonedNoticeMayStillArrive "$(persona_ref "${COV_NAME}")" "${sender}")"
+    plain_notice="$(value buildMessageAbandonedNotice "$(persona_ref "${COV_NAME}")" "${sender}")"
+    if ! _scenario_poll_until 15 notice_seen; then
+        fail "covered abandonment notice: expected 1, saw $(notice_count) (not within 15s)"
+    fi
     jq -es --arg text "${NOTICE}" --arg ch "${COV_CHANNEL}" --arg token_label "${COV_LABEL}" \
         '[.[]|select(.event=="api" and .method=="chat.postMessage" and .text==$text)] |
           length==1 and .[0].channel==$ch and .[0].label==$token_label and (.[0].thread_ts//"")==""' "${COV_SLACK_RECORD}" > /dev/null \
         || fail 'covered abandonment notice used the wrong conversation/client or claimed another outcome'
+    jq -es --arg text "${plain_notice}" \
+        '[.[]|select(.event=="api" and .method=="chat.postMessage" and .text==$text)]|length==0' "${COV_SLACK_RECORD}" > /dev/null \
+        || fail 'covered abandonment posted the plain not-delivered notice'
     wait_until 30 'covered abandonment successor not accepted' covered_regression_head "${b}"
     wait_until 60 'covered abandonment successor did not complete through AD' covered_regression_final completed
     successor_seq="$(cat "${COV_DIR}/seq")"
@@ -644,6 +818,8 @@ run_covered_regression() {
         latch) covered_regression_latch ;;
         rename) covered_regression_rename ;;
         current-state) covered_regression_current_state ;;
+        held-idle-next_step) covered_regression_held_idle next_step ;;
+        held-idle-after_turn) covered_regression_held_idle after_turn ;;
         abandon) covered_regression_abandon ;;
         *) fail 'unknown covered regression case' ;;
     esac

@@ -433,6 +433,22 @@ function fakeIntervals(clock: FakeClock, scheduled: number[] = []) {
     clearInterval: ((handle: { current: unknown }) => clock.clearTimeout(handle.current)) as unknown as typeof clearInterval,
   }
 }
+describe('b.cy9 launch observation journal', () => {
+  const record = { v: 1, kind: 'legacy-launch-observed', seq: 1, at: 1000,
+    instance_id: 'cscb_alpha', row_started_at: '1970-01-01T00:00:00.000Z', session_id: 'synthetic-session' } as const
+  test('roundtrips metadata and rejects incomplete or extended evidence', () => {
+    expect(parseQueueRecord(JSON.stringify(record))).toEqual(record)
+    expect(parseQueueRecord(JSON.stringify({ ...record, source: 'resume-returned' }))).toEqual({ ...record, source: 'resume-returned' })
+    expect(isQueueRecord({ ...record, source: 'waiting' })).toBe(false)
+    for (const field of ['at', 'instance_id', 'row_started_at', 'session_id']) {
+      expect(isQueueRecord({ ...record, [field]: null })).toBe(false)
+    }
+    expect(isQueueRecord({ ...record, row_started_at: 'invalid' })).toBe(false)
+    expect(isQueueRecord({ ...record, at: -1 })).toBe(false)
+    expect(isQueueRecord({ ...record, unexpected: 'synthetic' })).toBe(false)
+  })
+})
+
 describe('durable record schemas', () => {
   test.each(kinds.map(r => [r.kind, r] as const))('%s roundtrips and rejects invalid versions, sequence and missing payload', (_, r) => {
     expect(parseQueueRecord(JSON.stringify(r))).toEqual(r)
@@ -1860,6 +1876,60 @@ const submittedRecord = (overrides: Partial<SubmittedRecord> = {}): SubmittedRec
   v: 1, kind: 'submitted', seq: 1, attempt: 1, part: 1, at: 1000,
   caller_uuid: '4a3f1860-d64c-4e91-bd42-e64cd2be3faf', delivery_request_id: 'cscb/alpha/item/1',
   instance_id: 'cscb_alpha', launch_token: 'launch-a', session_id: 'session', ...overrides,
+})
+
+describe('SR-15 Pair order in the physical queue journal', () => {
+  test.each(['tied', 'backward'] as const)('B,C,released A survives replay, repair and compaction with %s clocks', async clock => {
+    let q = await open({ now: () => 1000 })
+    const held = heldSlackInput(memoryHold(1000), { text: 'A' })
+    const a = await q.acceptDecided('alpha', held.key, () => ({ store: held }), undefined)
+    expect(a.status).toBe('accepted')
+    for (const text of ['B', 'C', 'abandoned history', 'refused history']) await q.accept('alpha', injectedInput({ text }))
+    for (let seq = 1; seq <= 5; seq++) await q.append('alpha', fixedRecord(seq, [String(seq)]))
+    const pair = (seq: number, at: number) => submittedRecord({ seq, at, delivery_request_id: `cscb/alpha/pair-${seq}/1` })
+    await q.append('alpha', pair(2, 1000))
+    await q.append('alpha', pair(3, clock === 'tied' ? 1000 : 900))
+    await q.resolveHolds('alpha', [{ seq: 1, outcome: 'released', at: 1000 }])
+    await q.append('alpha', pair(1, clock === 'tied' ? 1000 : 800))
+    await q.append('alpha', pair(4, 700))
+    await q.append('alpha', pair(5, 600))
+    await q.append('alpha', refusedRecord(5))
+    const physicalOrder = () => readQueue(dir).filter((r): r is SubmittedRecord => r.kind === 'submitted' && [1, 2, 3].includes(r.seq)).map(r => r.delivery_request_id)
+    const expected = [2, 3, 1].map(seq => `cscb/alpha/pair-${seq}/1`)
+    expect(physicalOrder()).toEqual(expected)
+    await q.stop()
+    // Retain a previously abandoned item's history alongside the live Pairs.
+    fs.appendFileSync(queuePath(dir), JSON.stringify({ v: 1, kind: 'abandoned', seq: 4, at: 1000 }) + '\n')
+    q = await open({ now: () => 1000 })
+    expect(physicalOrder()).toEqual(expected)
+    expect(q.items('alpha').filter(i => [1, 2, 3].includes(i.accepted.seq)).every(i => !i.delivered && i.nextAttempt === 2)).toBe(true)
+    await q.stop()
+    // Force quarantine plus the repair rewrite, rather than only a clean replay.
+    fs.appendFileSync(queuePath(dir), '{"v":99,"kind":"future-record","seq":99}\n')
+    q = await open({ now: () => 1000 })
+    expect(q.startupFindings().some(e => e.type === 'record-unreadable')).toBe(true)
+    expect(physicalOrder()).toEqual(expected)
+    await q.compact('alpha')
+    expect(physicalOrder()).toEqual(expected)
+    await q.stop(); q = await open({ now: () => 1000 })
+    expect(physicalOrder()).toEqual(expected)
+    expect(q.item('alpha', 4)!.records.some(r => r.kind === 'abandoned')).toBe(true)
+    expect(q.item('alpha', 5)!.nextAttempt).toBe(2)
+  })
+
+  test('Q5: abandoning an unresolved Post Hold durably removes its barrier', async () => {
+    let q = await open({ now: () => 1000 })
+    const input = heldSlackInput(postHold(1000))
+    const result = await q.acceptDecided('alpha', input.key, () => ({ store: input }), undefined)
+    expect(result.status).toBe('accepted')
+    await q.accept('alpha', injectedInput({ text: 'behind Post Hold' }))
+    expect(await q.abandon('alpha', 1, 1001)).toBe('abandoned')
+    expect(q.unresolvedHolds('alpha')).toEqual([])
+    expect(q.items('alpha').filter(isOpenItem).map(i => i.accepted.seq)).toEqual([2])
+    await q.compact('alpha'); await q.stop(); q = await open({ now: () => 1002 })
+    expect(q.unresolvedHolds('alpha')).toEqual([])
+    expect(q.items('alpha').filter(isOpenItem).map(i => i.accepted.seq)).toEqual([2])
+  })
 })
 
 describe('b.r6d regression: durable covered queue', () => {

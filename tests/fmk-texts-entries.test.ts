@@ -129,6 +129,67 @@ const REPO_ROOT = join(import.meta.dir, '..')
 const SRC_DIR = join(REPO_ROOT, 'src')
 const PRINTER_PATH = join(REPO_ROOT, 'tests', 'integration', 'fixtures', 'fmk-texts.ts')
 
+describe('Test 42 stuck class/title printer', () => {
+  // Extract declarations and the actual registered constant entry, never the
+  // image-only main. Production modules arrive through the printer context.
+  const source = ts.createSourceFile('printer.ts', readFileSync(PRINTER_PATH, 'utf8'), ts.ScriptTarget.Latest, true)
+  const names = ['expectArguments', 'packageExport', 'packageFunction', 'builtString', 'constantEntry', 'commonHead', 'deliveryStuckNoticeHead']
+  const selected = source.statements.filter(s => ts.isFunctionDeclaration(s) ? names.includes(s.name?.text ?? '') :
+    ts.isVariableStatement(s) && s.declarationList.declarations.some(d => names.includes(d.name.getText(source))))
+  const declaration = source.statements.flatMap(s => ts.isVariableStatement(s) ? [...s.declarationList.declarations] : [])
+    .find(d => d.name.getText(source) === 'ENTRIES')!
+  const table = (declaration.initializer as ts.CallExpression).arguments[0] as ts.ObjectLiteralExpression
+  const classEntry = table.properties.find(p => p.name?.getText(source) === 'DELIVERY_STUCK') as ts.PropertyAssignment
+  const titleEntry = table.properties.find(p => p.name?.getText(source) === 'deliveryStuckNoticeHead')!
+  const js = ts.transpileModule(selected.map(s => s.getText(source)).join('\n'), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText
+  const fail = (...args: unknown[]) => { throw new Error(args.join(' ')) }
+  const entries = new Function('usageFail', 'fail', 'PRINTER_FAIL_EXIT', js +
+    `; return {DELIVERY_STUCK: ${classEntry.initializer.getText(source)}, deliveryStuckNoticeHead};`)(fail, fail, 1)
+  const context = { importPackageModule: async (name: string) => name === 'persona-diagnostics.ts' ? personaDiagnostics : deliveryNotices }
+
+  test('registered entries derive the current production class and title before the new remedy exists', async () => {
+    expect(selected).toHaveLength(names.length)
+    expect(ts.isShorthandPropertyAssignment(titleEntry)).toBe(true)
+    const label = await entries.DELIVERY_STUCK.print([], context)
+    const head = await entries.deliveryStuckNoticeHead.print([], context)
+    expect(label).toBe(personaDiagnostics.DELIVERY_STUCK)
+    expect(head.length).toBeGreaterThan(0)
+    // The common head ends exactly where the changing count begins, so it
+    // includes the title without copying its wording into the printer/test.
+    for (const count of [1, 2, 9]) {
+      expect(deliveryNotices.buildDeliveryStuckNotice('fixture', 'fixture', count, 0, 'mcp', 1)).toStartWith(head + count)
+    }
+    expect(head).not.toContain('fixture')
+    assertNoLeak({ label, head })
+  })
+
+  test('changed package class/title flow through instead of a fixture-owned phrase', async () => {
+    const changed = { importPackageModule: async (name: string) => name === 'persona-diagnostics.ts' ? { DELIVERY_STUCK: 'changed-class' } : {
+      buildDeliveryStuckNotice: (_persona: string, _key: string, count: number) => `changed header | ${count} body`,
+    } }
+    const label = await entries.DELIVERY_STUCK.print([], changed)
+    const head = await entries.deliveryStuckNoticeHead.print([], changed)
+    expect(label).toBe('changed-class')
+    expect(head).toBe('changed header | ')
+    assertNoLeak({ label, head })
+  })
+
+  test.each(['DELIVERY_STUCK', 'deliveryStuckNoticeHead'])('%s rejects arguments before reading a package', async name => {
+    let reads = 0
+    const unread = { importPackageModule: async () => { reads++; return {} } }
+    await expect(entries[name].print(['unexpected'], unread)).rejects.toThrow('takes no argument')
+    expect(reads).toBe(0)
+  })
+
+  test.each(['constant', 'empty', 'non-string'])('title refuses an unusable production count span: %s', async mode => {
+    const malformed = { importPackageModule: async () => ({
+      buildDeliveryStuckNotice: () => mode === 'constant' ? 'unchanging notice' : mode === 'empty' ? '' : null,
+    }) }
+    await expect(entries.deliveryStuckNoticeHead.print([], malformed)).rejects.toThrow(
+      mode === 'non-string' ? 'not a string' : 'notice count span unavailable')
+  })
+})
+
 test('covered rename resolves its case once and both actual printer call shapes accept it', async () => {
   const source = ts.createSourceFile('printer.ts', readFileSync(PRINTER_PATH, 'utf8'), ts.ScriptTarget.Latest, true)
   const names = ['expectArguments', 'packageExport', 'packageFunction', 'packageString', 'builtString', 'latchStrings',
@@ -2111,7 +2172,7 @@ test.each(['held-live', 'held-archived', 'form-a', 'form-b', 'late-form-a', 'lat
         `[${new Date(100 + i * 20 + j * 10).toISOString()}] [slack] ${kind}: persona="alpha" (key=alpha) source=${item.source} ${i ? 'sender' : 'chat_id'}=${JSON.stringify(i ? item.sender : item.channel)} ts=${JSON.stringify(item.ts)} sender_id=${JSON.stringify(i ? item.sender : item.user)}`))
       writeFileSync(join(state, 'server.log'), diagnostics.join('\n') + '\n')
       const shellWord = (text: string) => text.replace(/[^a-zA-Z0-9]/g, c => '\\' + c)
-      writeFileSync(shim, [parts[0], reminderParts[0]].map((text, i) => `call\t${(101 + i * 20) / 1000}\t${i + 1}\t1\tbun\tsend-keys --instance-id cscb_alpha --text ${shellWord(text)} --send-mode steer_turn`).join('\n') + '\n')
+      writeFileSync(shim, [parts[0], reminderParts[0]].map((text, i) => `call\t${(101 + i * 20) / 1000}\t${i + 1}\t1\tbun\tsend-keys --instance-id cscb_alpha --text ${shellWord(text)} --send-mode steer_turn --confirmed-delivery --caller-uuid caller --delivery-request-id request-${i + 1}`).join('\n') + '\n')
       const standard = audit.auditReceipts({ stateDir: state, key, shimLog: shim, transcripts: [path], expectedCount: 1 }, audit.readTranscripts([path], adapters), adapters)
       assert.equal(standard.items, 1); assert.equal(standard.reminders, 1)
       evidence.value(standard)
@@ -2790,12 +2851,12 @@ test.each(['valid', 'missing', 'expression', 'malformed', 'duplicate'])('histori
     ts.isInterfaceDeclaration(n) || ts.isTypeAliasDeclaration(n) || ts.isClassDeclaration(n)).map(n => n.getText(ast)).join('\n')
     .replace('process.exit(code)', 'throw new Error(reason)')
   const original = readFileSync(join(REPO_ROOT, 'tests/test-helpers/agent-director-versions.ts'), 'utf8')
-  const line = original.match(/^export const CI_AD_RUNTIME_COMMIT = .+$/m)![0]
+  const line = original.match(/^export const PRE_AGENT_DELIVERY_AD_COMMIT = .+$/m)![0]
   const literal = line.match(/'([^']+)'/)![1]!
   let versions = original
   if (mode === 'missing') versions = versions.replace(line, '')
-  if (mode === 'expression') versions = versions.replace(line, `export const CI_AD_RUNTIME_COMMIT = String('${literal}')`)
-  if (mode === 'malformed') versions = versions.replace(line, "export const CI_AD_RUNTIME_COMMIT = 'invalid'")
+  if (mode === 'expression') versions = versions.replace(line, `export const PRE_AGENT_DELIVERY_AD_COMMIT = String('${literal}')`)
+  if (mode === 'malformed') versions = versions.replace(line, "export const PRE_AGENT_DELIVERY_AD_COMMIT = 'invalid'")
   if (mode === 'duplicate') versions += '\n' + line + '\n'
   writeFileSync(join(helperDir, 'agent-director-versions.ts'), versions)
   const file = join(fixtureDir, 'printer.ts')
@@ -2806,8 +2867,8 @@ test.each(['valid', 'missing', 'expression', 'malformed', 'duplicate'])('histori
     if (mode === 'valid') {
       const actual = JSON.parse(await printer.entryValue('preAgentDeliveryRelease', []))
       const value = (name: string) => original.match(new RegExp(`^export const ${name} = '([^']+)'$`, 'm'))![1]
-      expect(actual).toEqual({ version: value('PRE_AGENT_DELIVERY_AD_VERSION'), commit: value('CI_AD_RUNTIME_COMMIT'),
-        binary_sha256: value('CI_AD_BINARY_SHA256'), admin_sha256: value('CI_AD_ADMIN_SHA256'), installer_sha256: value('CI_AD_INSTALLER_SHA256') })
-    } else await expect(printer.entryValue('preAgentDeliveryRelease', [])).rejects.toThrow('historical release metadata CI_AD_RUNTIME_COMMIT')
+      expect(actual).toEqual({ version: value('PRE_AGENT_DELIVERY_AD_VERSION'), commit: value('PRE_AGENT_DELIVERY_AD_COMMIT'),
+        binary_sha256: value('PRE_AGENT_DELIVERY_AD_BINARY_SHA256'), admin_sha256: value('PRE_AGENT_DELIVERY_AD_ADMIN_SHA256'), installer_sha256: value('PRE_AGENT_DELIVERY_AD_INSTALLER_SHA256') })
+    } else await expect(printer.entryValue('preAgentDeliveryRelease', [])).rejects.toThrow('historical release metadata PRE_AGENT_DELIVERY_AD_COMMIT')
   } finally { rmSync(root, { recursive: true, force: true }) }
 })

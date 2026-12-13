@@ -74,7 +74,7 @@ The `debug-slack-channel-bots` skill has an entry for every persona log class, e
 
 **Bot alive but silently unresponsive (MCP disconnected)** Accepted messages remain queued. For an uncovered instance the health check normally reconnects it within 3–5 minutes; covered instances with a matching client and agent-director 0.19.0 or later reconnect by conditional pause and resume. Unsupported clients ask a human to restart the persona. For an uncovered instance with `session_restart_delay` set to `0`, a *Not connected* notice reports the disconnection. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-bot-alive-but-silently-unresponsive-mcp-disconnected).
 
-**Delivery is blocked or its hand-over is unconfirmed** Keep the queue and read `server.log`; after five bounded repeats of the identical caller/request pair, covered delivery holds an unknown outcome and continues lookups. The pinned client needs a matching busy-send client for covered instances. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-delivery-is-blocked-or-its-hand-over-is-unconfirmed).
+**Delivery is blocked or its hand-over is unconfirmed** Keep the queue, do not resend uncertain work, and read the persona's `server.log` lines. A client without covered-delivery support also holds delivery; the pinned 0.19.1 client supports it. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-delivery-is-blocked-or-its-hand-over-is-unconfirmed).
 
 **Recovery is unconfirmed** Automatic reconnect checks have stopped after an uncertain resume. The persona may already be connected; keep the queue and check `server.log` before restarting it. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-recovery-is-unconfirmed).
 
@@ -86,9 +86,11 @@ Covered reconnect handles a missing or never-written current transcript by bring
 
 **Reading the start summary** Each start logs one `[slack] startupSessionManager: complete — …` line counting its personas by outcome. `not reconnected` includes disabled reconnect attempts, which count as neither launch success, failure nor `retrying`. `latched`, `retrying`, `waiting on a live-row sequence`, `held on invalid flags` and `fresh as retired keys` are not failures. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-reading-the-start-summary).
 
-**Delivery notices or delivery diagnostic lines** For *Message not saved* or [`queue-unwritable`](../skills/debug-slack-channel-bots/SKILL.md#queue-unwritable), fix storage; for *Delivery stuck* or *Message not taken in*, follow the notice's remedy; for *Messages waiting*, resolve the persona's state; for *Queue record unreadable*, preserve its file and ask the senders to resend. Accepted messages stay queued in order unless an operator abandons the head; *Message not delivered* reports that action. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-delivery-notices-or-delivery-diagnostic-lines).
+**Delivery notices or delivery diagnostic lines** For *Message not saved* or [`queue-unwritable`](../skills/debug-slack-channel-bots/SKILL.md#queue-unwritable), fix storage; for [Delivery stuck](#delivery-stuck), check the named stall reason; for [Held legacy input](#held-legacy-input), follow its receipt or unknown-outcome status; for *Message not taken in*, follow its remedy; for *Messages waiting*, resolve the persona's state; for *Queue record unreadable*, preserve its file and ask the senders to resend. Accepted messages stay queued unless an operator abandons the head; *Message not delivered* reports that action. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-delivery-notices-or-delivery-diagnostic-lines).
 
-**One stuck message blocks every later message** A human checks the terminal and resolves any draft first; the operator can stop CSCB's delivery of the head while retaining its text/history and letting later work proceed normally. For a covered Busy Send Bot whose head agent-director holds or whose admission is unknown, that copy may still arrive once in the agent; CSCB will not retype it. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-one-stuck-message-blocks-every-later-message).
+**One stuck message blocks every later message** A human checks the terminal and resolves any draft first; the operator can stop CSCB's delivery of the first eligible item, including an unresolved Post Hold, while retaining its text/history. Memory Holds cannot be abandoned. For any item already handed to agent-director or whose admission is unknown, the notice says CSCB stopped delivering it and it may still arrive. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-one-stuck-message-blocks-every-later-message).
+
+**Delivery order changed** The named message may arrive after a later message; CSCB keeps it for delivery. Check the affected requests in `server.log` and avoid sending a duplicate. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-delivery-order-changed).
 
 **A persona on a Mac keeps retyping a long message** On a macOS host CSCB types a long message in parts of at most about 880 bytes each. A message queued before an upgrade can keep larger parts; a restart does not split it again.
 
@@ -140,7 +142,7 @@ The server holds the persona and launches nothing for it. A human follows the "O
 The persona's row, `cscb_<key>`, records a tmux session name that can't be used (a hand edit of agent-director's store). A human follows the "Operator actions" section of agent-director's README, ending its processes first and verifying their exit before removing the row; a finished row alone does not prove exit. The hold clears once the row is gone. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-posts-a-held-unusable-tmux-session-name-notice).
 
 **A persona posts a *Held: launch start not recorded* notice**
-The persona's row reads pending with no launch start (an older agent-director process or a hand edit). A human follows the "Operator actions" section of agent-director's README; the hold clears when the row reads running, ended or missing, or is gone. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-posts-a-held-launch-start-not-recorded-notice).
+The row still reads `pending` with no valid launch start after a settle-time confirmation. If it stays held, a human follows agent-director's README "Operator actions"; an ordinary read of `waiting`, `working`, `ask_user` or `check_permission`, or a re-check finding `ended`, `missing` or no row, clears it. Messages stay queued for delivery after the clear. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-posts-a-held-launch-start-not-recorded-notice).
 
 **A persona posts a *Cannot launch* notice**
 agent-director rejected the launch's flags (`ErrInvalidFlags`), so the installed agent-director may not match this release. A human checks it against the [Prerequisites](../README.md#prerequisites) and installs it as the docs/migration.md section "Switching over to agent-director Phase 1" describes; the hold ends when the binary changes or the server restarts. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-posts-a-cannot-launch-notice).
@@ -155,7 +157,7 @@ A human fixes `~/.config/agent-director/config.toml` following agent-director's 
 agent-director returned an error the server can't classify; the server keeps retrying. A human checks the host's agent-director and the persona's lines in `server.log`; the next retry recovers the persona once agent-director answers normally. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-posts-an-unclassified-agent-director-error-notice).
 
 **Session stuck during clean_restart**
-A bot that doesn't exit within `exit_timeout` can reach checked force-kill. Under `clean_restart <bot>…`, a completed pause never leads to force-kill; an underway shutdown can settle through exit or proven replacement, or reach checked kill at the timeout (without a polling wait at zero). One that still can't be stopped fails the command (see "`clean_restart` or `stop --stop-bots` exits non-zero with `could not stop`" below). Rows are never deleted, so running `clean_restart` again is safe. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-session-stuck-during-clean_restart).
+Read `clean_restart.log` and follow the [full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-session-stuck-during-clean_restart); an [unfenced-pause warning](../skills/debug-slack-channel-bots/SKILL.md#other-lines-you-may-see) means a message being handed over may be lost.
 
 **`clean_restart` or `stop --stop-bots` exits non-zero with `nothing was stopped`**
 The precheck failed, so the server and every bot keep running. Fix the cause each `precheck failed for persona` line names (see [Precheck before stopping bots](cli.md#precheck-before-stopping-bots)), then run the command again. For `clean_restart <bot>…`, a line naming an argument, no running server or `session_restart_delay is 0` is a refusal, not a precheck failure; it says what to run instead. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-clean_restart-or-stop---stop-bots-exits-non-zero-with-nothing-was-stopped).
@@ -183,11 +185,27 @@ A regression in some Claude Code releases (for example v2.1.120). Set `resume_en
 
 ---
 
+## Delivery stuck
+
+A delivery head with no progress for 300 seconds gets a notice naming its Slack timestamp and reason, once per Stall and once more if still stalled after a CSCB restart. A human follows the [reason's recovery steps and reporting rules](../skills/debug-slack-channel-bots/SKILL.md#delivery-stuck-1); that entry covers notice precedence and durable blocked-notice replay. CSCB keeps the message; the notice grants no resend authority.
+
+---
+
+## Held legacy input
+
+A previous typed send is held only while its receipt cannot be decided or its outcome is unknown. For an undecided receipt, the notice says CSCB keeps the message and checks it again. Once Busy Send is running in a launch started after the typed send, CSCB keeps checking the undecided receipt. As soon as a check decides it, CSCB records delivery or resends once itself, without another restart or Operator action. A receipt can miss a late take-in by a previous bot process, so this recovery can still duplicate a message.
+
+See the [debug log reference](../skills/debug-slack-channel-bots/SKILL.md#covered-delivery-is-held-or-unconfirmed) for `covered-legacy-held` branch details.
+
+Only an unknown outcome, including retained input-custody uncertainty, needs the Operator; its notice says CSCB will not resend automatically. Check the terminal and resolve any leftover draft first, then use `abandon-message` for the reviewed head if stopping local delivery is appropriate. Follow the [full procedure, command arguments and uncertain-answer checks](../skills/debug-slack-channel-bots/SKILL.md#abandoning-a-stuck-head); CSCB cannot check or clear the draft.
+
+---
+
 ## Server log rotation
 
 The server daemon writes runtime output to `~/.config/claude-slack-channel-bots/server.log` (and `clean_restart.log` for the `clean_restart` subcommand). Rotation is built into CSCB, so it applies on every machine with no per-host logrotate config: when the active file crosses `CSCB_LOG_MAX_BYTES` it is rolled to `server.log.1`, the previous `.1` → `.2`, and so on up to `CSCB_LOG_KEEP` generations; the oldest is discarded. Rotated generations are not compressed. See the environment variables in [Configuration](server-settings.md#environment-variables) for the size, retention, and verbosity settings that tune this behavior.
 
-`stop --stop-bots` and `clean_restart` append their bot-teardown lines to `server.log`, while the server is stopped or, for `clean_restart <bot>…`, while it runs (see [What the command prints when a bot can't be stopped](cli.md#what-the-command-prints-when-a-bot-cant-be-stopped)); those lines take the same timestamped form and are rotated the same way.
+`stop --stop-bots` and `clean_restart` append their bot-teardown report lines to `server.log`, while the server is stopped or, for `clean_restart <bot>…`, while it runs (see [What the command prints when a bot can't be stopped](cli.md#what-the-command-prints-when-a-bot-cant-be-stopped)); those lines take the same timestamped form and are rotated the same way.
 
 Note this covers only `server.log` / `clean_restart.log`. `startup-errors.log` and `permission-trail.jsonl` are separate append-only files with their own retention (see below). The cron log is never rotated; `cron_log_max_bytes` caps it instead (see [The cron log](scheduled-prompts.md#the-cron-log)).
 

@@ -189,6 +189,8 @@ import {
 } from './kill-retry.ts'
 import { describeThrownValue } from './persona-connection-errors.ts'
 import { getClient } from './agent-director-client.ts'
+import { meetsAdFeatureVersion } from './ad-version-gate.ts'
+import { COVERED_RECONNECT_MIN_VERSION, isCoveredRow } from './covered-delivery.ts'
 import type { Client, GetResult, ListRow } from 'agent-director'
 import { SERVICE_LABEL, personaInstanceId, personaKey, renderPersonaRef, resolvePersonaTarget } from './persona-identity.ts'
 import { REFUSAL_KIND_CLIENT_TOO_OLD, runStartupGate } from './agent-director-startup.ts'
@@ -256,6 +258,7 @@ import {
   teardownNextLifeAfterPauseLine,
   teardownNextLifeBetweenKillTriesLine,
   teardownNextLifeLaunchStartLine,
+  teardownUnfencedPauseLine,
   teardownNotStoppedLine,
   teardownRejectedOutcomeOf,
   teardownStopped,
@@ -534,10 +537,10 @@ export interface CliDeps {
    */
   initClient?: (callTimeoutMs: number, gateOptions?: InitClientGateOptions) => Promise<void>
   /**
-   * The precheck's read of a persona's row: one `get` of its
-   * instance ID (`cscb_<key>`), answering the row's state, `liveness_note` and
+   * The precheck's and teardown's read of a persona's row: one `get` of its
+   * instance ID (`cscb_<key>`), answering the row's state, coverage, `liveness_note` and
    * launch start. Returns null only when the row is absent (ErrSpawnNotFound,
-   * by class); every other error propagates for the precheck to classify.
+   * by class); every other error propagates for the caller to classify.
    * Latches, records and logs nothing.
    */
   directorGet: (instanceId: string) => Promise<PrecheckRow | null>
@@ -557,11 +560,12 @@ export interface CliDeps {
    */
   directorStatus: (instanceId: string) => Promise<TeardownStateRow | null>
   /**
-   * Politely shut down a persona's instance (`cscb_<key>`) via client.pause.
+   * Shut down a persona's instance (`cscb_<key>`) via client.pause,
+   * conditionally by default; false requests a plain pause.
    * Every error propagates, ErrSpawnNotFound included, for the teardown to
    * classify.
    */
-  directorPause: (instanceId: string) => Promise<void>
+  directorPause: (instanceId: string, onlyIfWaiting?: boolean) => Promise<void>
   /**
    * One plain `kill` of a persona's instance (`cscb_<key>`) via client.kill,
    * with the instance ID alone: never `include_finished`. Answers the client's kill result as given, `kill_sent` true,
@@ -708,24 +712,26 @@ function isClientTooOldRefusal(err: unknown): boolean {
 
 /**
  * One agent-director call of the CLI, made again while its answer asks for
- * another try: at most PRECHECK_TRIES calls, PRECHECK_TRY_SPACING_MS apart,
+ * another try: at most PRECHECK_TRIES calls, normally PRECHECK_TRY_SPACING_MS apart,
  * each wait through `sleep` (the CLI's injected clock, `CliDeps.sleep`
  * ), and no wait after the last call. Answers the last answer;
  * the caller decides what an answer that still asks for another try means.
  * The one source of the CLI's "3 calls 2 s apart" tries: the precheck's
- * `get` and `read-pane` and the teardown's `pause` retry while their verdict
- * is UNAVAILABLE, and `clean_restart`'s answer
- * check retries its `list` on any error. Never throws unless
+ * `get` and `read-pane` retry UNAVAILABLE; the teardown's `pause` also retries
+ * definite conditional refusals; `clean_restart`'s answer
+ * check retries its `list` on any error. `waitBeforeRetry` allows an immediate
+ * next call after a definite no-action refusal. Never throws unless
  * `call` or `sleep` does.
  */
 export async function callWithCliTries<A>(
   call: () => Promise<A>,
   retry: (answer: A) => boolean,
   sleep: (ms: number) => Promise<void>,
+  waitBeforeRetry: (answer: A) => boolean = () => true,
 ): Promise<A> {
   let answer = await call()
   for (let tries = 1; retry(answer) && tries < PRECHECK_TRIES; tries++) {
-    await sleep(PRECHECK_TRY_SPACING_MS)
+    if (waitBeforeRetry(answer)) await sleep(PRECHECK_TRY_SPACING_MS)
     answer = await call()
   }
   return answer
@@ -987,12 +993,15 @@ export function createCli(deps: CliDeps): CliHandlers {
    * (`PersonaTeardownOutcome`, `src/cli-teardown.ts`) and the launch start
    * its state read showed; it never throws for an agent-director answer:
    *
-   *   1. one `status` read of `cscb_<key>` (`stateReadVerdictOf`): no row or
+   *   1. one `get` read of `cscb_<key>` (`stateReadVerdictOf`): no row or
    *      a finished row is stopped; any other error fails the persona;
-   *   2. `pause` (AD completes shutdown; the row may read `ended` or `missing`), decided by
-   *      `pauseVerdictOf`: UNAVAILABLE is tried again, only the `pause`, up
-   *      to PRECHECK_TRIES calls PRECHECK_TRY_SPACING_MS apart, then
-   *      escalates; an escalation goes to the kill; a fail-at-once verdict
+   *   2. conditional `pause` for a covered, non-pending row, plain otherwise
+   *      (AD completes shutdown; the row may read `ended` or `missing`), decided by
+   *      `pauseVerdictOf`: UNAVAILABLE and definite conditional refusals share
+   *      PRECHECK_TRIES slots, normally PRECHECK_TRY_SPACING_MS apart.
+   *      A repeated waiting/turn refusal uses plain pause in the last slot;
+   *      uncovered switches to plain without waiting. An escalation goes to
+   *      the kill; a fail-at-once verdict
    *      fails the persona with no kill;
    *   3. after a successful or underway pause, `status` reads with a doubling wait until
    *      the row is `ended`, `missing` or absent, or `exit_timeout` passes;
@@ -1017,7 +1026,12 @@ export function createCli(deps: CliDeps): CliHandlers {
    * JSON-quoted name with its key.
    */
   async function teardownPersona(persona: CliTeardownPersona, exit_timeout: number, serverRelaunches: boolean): Promise<PersonaTeardown> {
-    const initialAnswer = await teardownStatusAnswer(personaInstanceId(persona.key))
+    let initialAnswer: StateReadAnswer
+    try {
+      initialAnswer = { row: await deps.directorGet(personaInstanceId(persona.key)) }
+    } catch (error) {
+      initialAnswer = { error }
+    }
     const launchStartBefore = launchStartOfAnswer(initialAnswer)
     return {
       outcome: await teardownPersonaFrom(persona, exit_timeout, serverRelaunches, initialAnswer, launchStartBefore),
@@ -1060,7 +1074,8 @@ export function createCli(deps: CliDeps): CliHandlers {
     // its ordinary checked kill of a row the server would hold, a `pending`
     // row with or without a launch start included, which goes pause,
     // ErrSpawnNotPausable, then the kill.
-    const pause = await pauseTries(id)
+    const covered = 'row' in initialAnswer && initialAnswer.row !== null && isCoveredRow(initialAnswer.row as GetResult)
+    const pause = await pauseTries(persona, covered && initial.state !== 'pending')
     if (pause.kind === PAUSE_VERDICT_FAIL) return teardownFailed(TEARDOWN_STEP_PAUSE, pause)
     if (pause.kind !== PAUSE_VERDICT_DONE && pause.kind !== PAUSE_VERDICT_UNDERWAY) {
       console.error(`[slack] teardownBots: pause failed for persona ${ref} — escalating to kill: ${pause.description}`)
@@ -1184,17 +1199,23 @@ export function createCli(deps: CliDeps): CliHandlers {
   }
 
   /**
-   * The teardown's `pause` of `id` and its verdict, the `pause` alone made
-   * again while it answers UNAVAILABLE (`callWithCliTries`): at most
-   * PRECHECK_TRIES calls, PRECHECK_TRY_SPACING_MS apart on the injected
-   * clock, with no `status` read between them. A
-   * retry verdict that stands after the last try escalates
-   * (`pauseVerdictAfterLastTry`).
+   * Conditional pause first only for a covered, non-pending row. Definite
+   * waiting/turn refusals share the three slots with UNAVAILABLE retries; after a refusal in the penultimate slot,
+   * the last slot is plain pause. Uncovered switches to plain immediately.
+   * All waits use callWithCliTries and the injected clock, with no status
+   * read between calls. A standing retry escalates after the last slot.
    */
-  async function pauseTries(id: string): Promise<PauseVerdict> {
+  async function pauseTries(persona: CliTeardownPersona, onlyIfWaiting: boolean): Promise<PauseVerdict> {
+    const id = personaInstanceId(persona.key)
+    let calls = 0, warnOnPlain = false, warned = false
     const call = async (): Promise<PauseAnswer> => {
+      calls++
+      if (warnOnPlain && !warned) {
+        warned = true
+        console.error(teardownUnfencedPauseLine(persona))
+      }
       try {
-        await deps.directorPause(id)
+        await deps.directorPause(id, onlyIfWaiting)
         return { paused: true }
       } catch (error) {
         return { error }
@@ -1202,8 +1223,16 @@ export function createCli(deps: CliDeps): CliHandlers {
     }
     const verdict = await callWithCliTries(
       async () => pauseVerdictOf(await call()),
-      (v) => v.kind === PAUSE_VERDICT_RETRY,
+      (v) => {
+        if (v.kind !== PAUSE_VERDICT_RETRY) return false
+        if (v.conditionalRefusal && (v.conditionalRefusal === 'agent_not_covered' || calls === PRECHECK_TRIES - 1)) {
+          warnOnPlain = onlyIfWaiting && v.conditionalRefusal !== 'agent_not_covered'
+          onlyIfWaiting = false
+        }
+        return true
+      },
       deps.sleep,
+      (v) => v.kind !== PAUSE_VERDICT_RETRY || v.conditionalRefusal !== 'agent_not_covered',
     )
     return pauseVerdictAfterLastTry(verdict)
   }
@@ -2138,7 +2167,7 @@ export type DirectorOps = Pick<
 >
 
 /** The part of the agent-director Client that `createDirectorOps` calls. */
-export type DirectorClient = Pick<Client, 'get' | 'readPane' | 'status' | 'pause' | 'kill' | 'list'>
+export type DirectorClient = Pick<Client, 'binaryVersion' | 'get' | 'readPane' | 'status' | 'pause' | 'kill' | 'list'>
 
 /**
  * Build the production `directorGet` / `directorReadPane` /
@@ -2168,7 +2197,7 @@ export function createDirectorOps(getClient: () => DirectorClient): DirectorOps 
     directorGet: async (id) => {
       try {
         const r: GetResult = await getClient().get({ instance_id: id })
-        return { state: r.state, liveness_note: r.liveness_note, launch_started_at: r.launch_started_at }
+        return { state: r.state, busy_send: r.busy_send, liveness_note: r.liveness_note, launch_started_at: r.launch_started_at }
       } catch (err) {
         if (isAdErrorInstance(err, ErrSpawnNotFound)) return null
         throw err
@@ -2186,8 +2215,12 @@ export function createDirectorOps(getClient: () => DirectorClient): DirectorOps 
         throw err
       }
     },
-    directorPause: async (id) => {
-      await getClient().pause({ instance_id: id })
+    directorPause: async (id, onlyIfWaiting = true) => {
+      const client = getClient()
+      // stop-bots admits older binaries. Unknown versions also fail the existing
+      // feature guard: retain their plain pause without probing or flag retries.
+      const conditional = meetsAdFeatureVersion(client.binaryVersion, COVERED_RECONNECT_MIN_VERSION)
+      await client.pause({ instance_id: id, ...(conditional && onlyIfWaiting ? { only_if_waiting: true } : {}) })
     },
     // The kill's parameters are the instance ID alone, never
     // `include_finished`. The result is answered as

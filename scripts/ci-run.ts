@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-import { parseAdPins, checkLatestAd, compareBaseAdRecord, formatAdCheckError, adCredentialFailureReason, fetchReleasedAd, SECRET_MIN_LENGTH, AD_BASE_RECORD_MAX_BYTES, AD_BASE_RECORD_PATH, type AdPins, type AdCheckError, type AdFetch, type AdBaseRecordRead } from './lib/ad-latest.ts'
+import { parseAdPins, checkLatestAd, compareBaseAdRecord, formatAdCheckError, adCredentialFailureReason, createAdBaseReadError, adBaseReadFailureReason, fetchReleasedAd, SECRET_MIN_LENGTH, AD_BASE_RECORD_MAX_BYTES, AD_BASE_RECORD_PATH, type AdPins, type AdCheckError, type AdFetch, type AdBaseRecordRead } from './lib/ad-latest.ts'
 export type { AdBaseRecordRead } from './lib/ad-latest.ts'
 export { SECRET_MIN_LENGTH } from './lib/ad-latest.ts'
 /**
@@ -365,17 +365,29 @@ export function safeRunnerSpawn(request: SpawnRequest): SpawnedChild {
   })() }
 }
 
+export interface AdBaseRecordReaderDeps {
+  readonly spawn: SpawnFn
+  readonly env: ChildEnvironmentSource
+  readonly worktreeRoot: string
+}
 /** Bounded file read from a previously inspected immutable base. No mounts or container environment overrides. */
-export async function readRealAdBaseRecord(imageId: string): Promise<AdBaseRecordRead> {
-  const fail = (): AdBaseRecordRead => ({ ok: false, error: { code: 'BASE_RECORD_READ_FAILED', source: 'base' } })
-  if (!/^sha256:[0-9a-f]{64}$/.test(imageId)) return fail()
+export async function readRealAdBaseRecord(imageId: string, deps?: AdBaseRecordReaderDeps): Promise<AdBaseRecordRead> {
+  const fail = (cause: unknown, exitCode?: number, operation: 'record-read' | 'record-cleanup' = 'record-read'): AdBaseRecordRead =>
+    ({ ok: false, error: createAdBaseReadError({ image: imageId, operation, cause, exitCode }) })
+  if (!/^sha256:[0-9a-f]{64}$/.test(imageId)) return { ok: false, error: createAdBaseReadError({ image: '', operation: 'record-read', cause: 'invalid immutable base image ID' }) }
+  const spawn = deps?.spawn ?? safeRunnerSpawn
   const name = `cscb-ad-record-${cryptoRandomBytes(12).toString('hex')}`
-  const common = { env: childEnvironment(process.env), cwd: resolve(import.meta.dir, '..'), ownProcessGroup: true, maxOutputBytes: AD_BASE_RECORD_MAX_BYTES, timeoutMs: 20_000 }
+  const common = { env: childEnvironment(deps?.env ?? process.env), cwd: deps?.worktreeRoot ?? resolve(import.meta.dir, '..'), ownProcessGroup: true, maxOutputBytes: AD_BASE_RECORD_MAX_BYTES, timeoutMs: 20_000 }
+  let read: AdBaseRecordRead
   try {
-    const result = await safeRunnerSpawn({ ...common, argv: ['docker', 'run', '--rm', '--name', name, '--pull=never', '--network=none', '--read-only', '--cap-drop=ALL', '--security-opt=no-new-privileges', '--entrypoint', '/usr/bin/cat', imageId, AD_BASE_RECORD_PATH] }).result
-    return result.exitCode === 0 && result.stdout.length <= AD_BASE_RECORD_MAX_BYTES && result.stderr === '' ? { ok: true, bytes: result.stdout } : fail()
-  } catch { return fail() }
-  finally { await safeRunnerSpawn({ ...common, timeoutMs: 5000, argv: ['docker', 'rm', '--force', name] }).result }
+    const result = await spawn({ ...common, argv: ['docker', 'run', '--rm', '--name', name, '--pull=never', '--network=none', '--read-only', '--cap-drop=ALL', '--security-opt=no-new-privileges', '--entrypoint', '/usr/bin/cat', imageId, AD_BASE_RECORD_PATH] }).result
+    read = result.stdout.length > AD_BASE_RECORD_MAX_BYTES ? fail(`base record exceeds ${AD_BASE_RECORD_MAX_BYTES}-byte limit`, result.exitCode)
+      : result.exitCode !== 0 || result.stderr !== '' ? fail(result.stderr || `docker run exited ${result.exitCode} with no error output`, result.exitCode)
+      : { ok: true, bytes: result.stdout }
+  } catch (cause) { read = fail(cause) }
+  try { await spawn({ ...common, timeoutMs: 5000, argv: ['docker', 'rm', '--force', name] }).result }
+  catch (cause) { if (read.ok) return fail(cause, undefined, 'record-cleanup') }
+  return read
 }
 
 /** A thrown value's message on one line. */
@@ -1450,7 +1462,7 @@ export interface RunState {
   baseImage: BaseImageCheck | null
   /** The base-build token step 4 found (), a secret credential; null when step 4 looked none up (the base present) or found none. */
   baseBuildToken: string | null
-  /** Latest-check credential, retained only in memory for output scans; never a build input. */
+  /** Pinned agent-director release credential, retained only in memory for output scans; never a build input. */
   latestCheckCredential: string | null
   /** The clock moment packing started (), where the build time starts; null until step 5 starts. */
   packingStartedAtMs: number | null
@@ -2306,7 +2318,7 @@ export async function lookUpBaseBuildToken(spawn: SpawnFn, env: ChildEnvironment
 export interface SecretSetExtras {
   /** The base-build token, when step 4 looked one up; null or absent otherwise. */
   readonly baseBuildToken?: string | null
-  /** Latest-check lookup value, including unusable values, only at the minimum scan length. */
+  /** Pinned agent-director release lookup value, including unusable values, only at the minimum scan length. */
   readonly latestCheckCredential?: string | null
   /** Variables later passed to a shard that hold a key or token, by name; `ANTHROPIC_BASE_URL` and `ANTHROPIC_MODEL` are skipped. */
   readonly shardVariables?: Readonly<Record<string, string | undefined>>
@@ -2314,8 +2326,8 @@ export interface SecretSetExtras {
 
 /**
  * The secret credentials' values: `ANTHROPIC_API_KEY`;
- * `GH_TOKEN` when set; the base-build token when one was looked up; a latest-check
- * value at least SECRET_MIN_LENGTH characters long; and the extra shard
+ * `GH_TOKEN` when set; the base-build token when one was looked up; a pinned agent-director release
+ * lookup value at least SECRET_MIN_LENGTH characters long; and the extra shard
  * variables' values. Never an empty string, and never the value
  * of `ANTHROPIC_BASE_URL` or `ANTHROPIC_MODEL` as such.
  */
@@ -10175,23 +10187,24 @@ async function checkBaseBuildPrerequisites(deps: BaseImageDeps, state: BaseImage
 }
 
 export function adLatestRefusalReason(error: AdCheckError): string {
-  const recovery = adCredentialFailureReason(error.code) ?? 'update and commit pins or restore lookup access, rebuild the base and rerun /ci/prepare'
-  return `latest agent-director: ${formatAdCheckError(error)}; ${recovery}`
+  const recovery = adBaseReadFailureReason(error) ?? adCredentialFailureReason(error.code) ?? 'update and commit pins or restore lookup access, rebuild the base and rerun /ci/prepare'
+  return `pinned agent-director release: ${formatAdCheckError(error)}; ${recovery}`
 }
 function readAdPins(root: string) {
   try { return parseAdPins({ dockerfile: readFileSync(join(root, 'docker/Dockerfile.test.base'), 'utf8'), packageJson: readFileSync(join(root, 'package.json'), 'utf8'), lockfile: readFileSync(join(root, 'bun.lock'), 'utf8') }) }
   catch { return { ok: false as const, error: { code: 'PINS_UNREADABLE' as const, source: 'pins' as const } } }
 }
-async function validateAdBase(deps: BaseImageDeps, imageId: string, pins: AdPins): Promise<AdCheckError | undefined> {
+async function validateAdBase(deps: BaseImageDeps, imageId: string, pins: AdPins, image: string): Promise<AdCheckError | undefined> {
   try {
     const read = await deps.readAdBaseRecord(imageId)
-    if (!read.ok) return read.error
+    if (!read.ok) return read.error.code === 'BASE_RECORD_READ_FAILED' && read.error.source === 'base' && read.error.access !== 'signed-in'
+      ? createAdBaseReadError({ operation: 'record-read', cause: 'base record reader returned no failure detail', ...read.error.baseRead, image }) : read.error
     const compared = compareBaseAdRecord(pins, read.bytes)
     return compared.ok ? undefined : compared.error
-  } catch { return { code: 'BASE_RECORD_READ_FAILED', source: 'base' } }
+  } catch (cause) { return createAdBaseReadError({ image, operation: 'record-read', cause }) }
 }
 /**
- * Step 4 first confirms latest AD, looking up a credential only on refused
+ * Step 4 first confirms the pinned agent-director release, looking up a credential only on refused
  * anonymous GitHub access. It then inspects and validates the base, recording
  * its state and the clock moment when missing. A missing base checks its
  * prerequisites separately and retains its own base-build token.
@@ -10216,7 +10229,7 @@ export async function checkBaseImage(deps: BaseImageDeps, state: BaseImageRunSta
   const found = await inspectImage(baseImageDockerContext(deps), image)
   if (!found.ok) return refused(baseImageCheckFailedReason(image, found.error))
   if (found.value !== null) {
-    const error = await validateAdBase(deps, found.value.id, pins.value)
+    const error = await validateAdBase(deps, found.value.id, pins.value, image)
     if (error) return adFailed(error)
     const check: BaseImageCheck = { kind: 'present', image }
     state.baseImage = check
@@ -10526,7 +10539,7 @@ export async function runBaseBuild(deps: BaseBuildDeps, state: BaseBuildRunState
   if (!pins.ok) return validationFailure(pins.error)
   const again = await inspectImage(baseImageDockerContext(deps), base.image)
   if (again.ok && again.value !== null) {
-    const error = await validateAdBase(deps, again.value.id, pins.value)
+    const error = await validateAdBase(deps, again.value.id, pins.value, base.image)
     if (error) return validationFailure(error)
     logBaseBuildLine(log, baseBuiltMeanwhileLine(base.image))
     return { kind: 'not-run', why: 'present-at-recheck' }
@@ -10545,8 +10558,9 @@ export async function runBaseBuild(deps: BaseBuildDeps, state: BaseBuildRunState
 
   if (exit.exitCode === 0) {
     const built = await inspectImage(baseImageDockerContext(deps), base.image)
-    if (!built.ok || !built.value) return validationFailure({ code: 'BASE_RECORD_READ_FAILED', source: 'base' })
-    const error = await validateAdBase(deps, built.value.id, pins.value)
+    if (!built.ok) return validationFailure(createAdBaseReadError({ image: base.image, operation: 'image-inspect', cause: built.error, exitCode: built.exitCode ?? undefined }))
+    if (!built.value) return validationFailure(createAdBaseReadError({ image: base.image, operation: 'image-inspect', reason: 'image-absent', cause: 'docker image inspect returned no image' }))
+    const error = await validateAdBase(deps, built.value.id, pins.value, base.image)
     if (error) return validationFailure(error)
     return { kind: 'built', run }
   }

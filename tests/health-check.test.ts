@@ -1,3 +1,6 @@
+import { setOwnRowSettleServices } from '../src/own-row-settle.ts'
+beforeEach(() => setOwnRowSettleServices({ effectiveWaitMs: () => 0 }))
+afterEach(() => setOwnRowSettleServices())
 import { refusedPersona } from './test-helpers/persona-config.ts'
 /**
  * health-check.test.ts — Tests for the periodic liveness poller.
@@ -3050,7 +3053,7 @@ describe('a tick whose own liveness read latches P', () => {
       const lines = await capturingErrors(() => runTicks(deps, 3))
 
       expect(deps.isSessionAliveCalls).toEqual([P, B, P, B, P, B])
-      expect(statusCalls).toEqual([P, B, P, B, P, B].map(personaInstanceId))
+      expect(statusCalls).toEqual((pAnswer instanceof Error ? [P, B, P, B, P, B] : [P, P, B, P, P, B, P, P, B]).map(personaInstanceId))
       const scheduledB = { key: B, cwd: personas[B]! }
       expect(deps.scheduleRestartCalls).toEqual([scheduledB, scheduledB, scheduledB])
       expect(notified).toEqual([])

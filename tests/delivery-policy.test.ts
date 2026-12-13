@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import {
   createDeliveryPolicyState, createDeliveryReading, decideEngine,
-  NO_DELIVERY_PAIR, selectDeliveryTarget,
+  NO_DELIVERY_PAIR, selectDeliveryTarget, latestDeliveryAttempt, policyReceipt,
   type DeliveryPair, type DeliveryPolicyKnowledge, type EngineAction,
 } from '../src/delivery-policy'
 
@@ -10,6 +10,32 @@ type KnowledgeInput = Omit<Partial<DeliveryPolicyKnowledge>, 'p' | 'e' | 'r'> & 
   e?: Partial<DeliveryPolicyKnowledge['e']>
   r?: Partial<DeliveryPolicyKnowledge['r']>
 }
+
+describe('SR-15.10 covered custody in the Typed policy', () => {
+  test.each([undefined, 7])('released Memory Hold waits for covered custody; recoveryAttempt=%s', recoveryAttempt => {
+    const k = knowledge({ holds: [], parts: { 2: 2 }, p: { fixed: [1, 2, 3],
+      sent: [{ item: 2, part: 1, offset: 0, covered: true, attempt: 7 }] }, e: { recoveryAttempt } })
+    check(k, [2, 1], 'recordSend')
+    expect(latestDeliveryAttempt(k, [2, 1])).toBeUndefined()
+    expect(policyReceipt(k, [2, 1])).toBeUndefined()
+    // A covered part cannot become a receipt, recovery Enter, or retype candidate.
+    k.r.receipts = [1]; k.r.records = [{ kind: 'take-in', text: [2, 1] }]
+    check(k, [2, 1], 'recordSend')
+    expect(latestDeliveryAttempt(k, [2, 1])).toBeUndefined()
+    expect(policyReceipt(k, [2, 1])).toBeUndefined()
+    k.r.receipts = []; k.r.records = []
+    k.p.delivered = [[2, 1]]
+    // Once no covered custody remains, Typed's whole-item rule retains item 2.
+    check(k, [2, 2], 'recordSend')
+    k.p.delivered = [[2, 1], [2, 2]]
+    check(k, [1, 1], 'recordSend')
+  })
+
+  test('a refused covered attempt releases custody without authorizing typed recovery', () => {
+    check(knowledge({ holds: [], p: { fixed: [1, 2, 3], refused: [1],
+      sent: [{ item: 2, part: 1, offset: 0, covered: true, attempt: 7 }] } }), [1, 1], 'recordSend')
+  })
+})
 
 // Policy knowledge only: no queue records, Slack payloads, I/O or timers.
 function knowledge({ p, e, r, ...rest }: KnowledgeInput = {}): DeliveryPolicyKnowledge {
