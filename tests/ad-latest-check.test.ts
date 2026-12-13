@@ -3,7 +3,10 @@ import { afterEach, describe, expect, test } from 'bun:test'
 import { join } from 'node:path'
 import { AD_LATEST_CHECK_EXIT, AD_LATEST_CHECK_SR, adLatestFailureLine, runAdLatestCheck, type AdLatestCliDeps } from '../scripts/ad-latest-check.ts'
 import { AD_BASE_RECORD_PATH, AD_LATEST_DEADLINE_MS, AD_GITHUB_CREDENTIAL_MISSING_REASON, AD_GITHUB_CREDENTIAL_INVALID_REASON, AD_GITHUB_CREDENTIAL_REJECTED_REASON, formatAdCheckError, type AdCheckError, type AdFetch } from '../scripts/lib/ad-latest.ts'
-import { GH_AUTH_TOKEN_ARGV, GH_PERSONAL_CONFIG_SUBPATH } from '../scripts/ci-run.ts'
+import { GH_AUTH_TOKEN_ARGV, GH_PERSONAL_CONFIG_SUBPATH, imageInspectArgs, DOCKER_NO_SUCH_IMAGE_TEXT, type SpawnFn } from '../scripts/ci-run.ts'
+import * as prepareAdapter from '../scripts/ad-latest-check.ts'
+import * as baseDiagnostics from '../scripts/lib/ad-latest.ts'
+import type { AdBaseRecordRead } from '../scripts/lib/ad-latest.ts'
 import { adBytes, adJson, makeAdLatestFixture, AD_FIXTURE_OTHER_VERSION } from './test-helpers/ad-latest.ts'
 import { createFakeClock } from './test-helpers/fake-clock.ts'
 import { createSpawnRecorder, type SpawnRecorder } from './test-helpers/ci-run.ts'
@@ -50,6 +53,181 @@ function publicOutputs(r: ReturnType<typeof rig>) {
   return { stdout: r.stdout, stderr: r.stderr, reads: r.reads, baseReads: r.baseReads,
     spawns: r.recorder.spawns().map(({ argv, env, cwd }) => ({ argv, env, cwd })) }
 }
+
+/** Bind the same inspect/read adapter as main, with projected fake Docker answers. */
+function baseRig() {
+  const r = rig(), imageId = `sha256:${'b'.repeat(64)}`, recordReads: string[] = []
+  r.recorder.answer(imageInspectArgs([r.image]), { stdout: JSON.stringify({ id: imageId, tags: [r.image], labels: {} }) + '\n' })
+  const baseDeps = {
+    spawn: r.recorder.spawn, env: { ...r.env, OMITTED: undefined }, worktreeRoot: r.root,
+    async readAdBaseRecord(id: string): Promise<AdBaseRecordRead> { recordReads.push(id); return { ok: true, bytes: r.f.recordBytes } },
+  }
+  r.deps.readBaseRecord = image => prepareAdapter.readPrepareAdBaseRecord(image, baseDeps)
+  return { ...r, imageId, recordReads, baseDeps }
+}
+
+function baseFailure(read: AdBaseRecordRead) {
+  expect(read.ok).toBe(false)
+  if (read.ok) throw new Error('expected base-record refusal')
+  expect(read.error.code).toBe('BASE_RECORD_READ_FAILED')
+  expect(read.error.source).toBe('base')
+  return read.error
+}
+
+describe('b.htp prepare base-read diagnostics', () => {
+  test.each(['missing FROM', 'unreadable Dockerfile'] as const)('%s identifies the unresolved image, operation and cause before a record read', async mode => {
+    const r = rig()
+    if (mode === 'missing FROM') r.files.set(join(r.root, 'docker/Dockerfile.test'), 'FROM unrelated:latest\n')
+    else {
+      const originalRead = r.deps.readText
+      r.deps.readText = path => {
+        if (path === join(r.root, 'docker/Dockerfile.test')) throw new Error('EACCES:\nDockerfile unavailable')
+        return originalRead(path)
+      }
+    }
+    expect(await runAdLatestCheck(r.deps)).toBe(16)
+    const operation = mode === 'missing FROM' ? 'resolve base image from docker/Dockerfile.test' : 'read docker/Dockerfile.test'
+    const cause = mode === 'missing FROM' ? 'no FROM cscb-ci-base:vN line in docker/Dockerfile.test' : 'EACCES: Dockerfile unavailable'
+    expect(r.stderr).toEqual([`${AD_LATEST_CHECK_SR}: BASE_RECORD_READ_FAILED: base: image=cscb-ci-base:vN (unresolved): ${operation}: ${cause}; restore docker/Dockerfile.test with a FROM cscb-ci-base:vN line, then rerun the entire /ci/prepare path\n`])
+    expect(r.baseReads).toEqual([])
+    expect(r.recorder.spawns()).toEqual([])
+    expect(r.stdout).toEqual([])
+    assertNoLeak(publicOutputs(r))
+  })
+
+  test('a thrown readBaseRecord after FROM resolution retains the actual tag and normalized cause', async () => {
+    const r = rig()
+    r.deps.readBaseRecord = async tag => { r.baseReads.push(tag); throw new Error('record\nreader failed') }
+    expect(await runAdLatestCheck(r.deps)).toBe(16)
+    expect(r.baseReads).toEqual([r.image])
+    expect(r.stderr).toEqual([`${AD_LATEST_CHECK_SR}: BASE_RECORD_READ_FAILED: base: image=${r.image}: record read of ${AD_BASE_RECORD_PATH} via docker run: record reader failed; restore the pinned base record, rebuild the base when appropriate, and rerun the entire /ci/prepare path\n`])
+    expect(r.stdout).toEqual([])
+    assertNoLeak(publicOutputs(r))
+  })
+
+  test('inspect daemon refusal gives the complete prepare line, exit 16 and no record read', async () => {
+    const r = baseRig()
+    const cause = 'Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?'
+    r.recorder.answer(imageInspectArgs([r.image]), { exitCode: 1, stderr: cause })
+    expect(await runAdLatestCheck(r.deps)).toBe(16)
+    expect(r.stderr).toEqual([`${AD_LATEST_CHECK_SR}: BASE_RECORD_READ_FAILED: base: image=${r.image}: docker image inspect: exit 1: ${cause}; Docker daemon unreachable (a sandboxed worker can't reach it); run prepare from an unsandboxed shell with Docker access and rerun the entire /ci/prepare path\n`])
+    expect(r.recordReads).toEqual([])
+    expect(r.recorder.spawns().map(({ argv, env, cwd }) => ({ argv, env, cwd }))).toEqual([
+      { argv: imageInspectArgs([r.image]), env: r.env, cwd: r.root },
+    ])
+    expect(r.stdout).toEqual([])
+    assertNoLeak(publicOutputs(r))
+  })
+
+  test('inspect success with no image tells prepare to build the absent base', async () => {
+    const r = baseRig()
+    // The production inspector maps Docker's not-found answer to ok/null.
+    r.recorder.answer(imageInspectArgs([r.image]), { exitCode: 1, stderr: `${DOCKER_NO_SUCH_IMAGE_TEXT}: ${r.image}\n` })
+    expect(await runAdLatestCheck(r.deps)).toBe(16)
+    expect(r.stderr).toEqual([`${AD_LATEST_CHECK_SR}: BASE_RECORD_READ_FAILED: base: image=${r.image}: docker image inspect: docker image inspect returned no image; base image absent; build it with scripts/ci-base-build.sh, then rerun the entire /ci/prepare path\n`])
+    expect(r.recordReads).toEqual([])
+    expect(r.recorder.argvs()).toEqual([imageInspectArgs([r.image])])
+    expect(r.stdout).toEqual([])
+    assertNoLeak(publicOutputs(r))
+  })
+
+  test.each([
+    ['missing executable', 'spawn docker ENOENT', 127],
+    ['permission denied', 'permission denied while connecting to Docker socket', 1],
+    ['malformed projection', '', 0],
+  ] as const)('inspect %s preserves an inspect failure without calling the record reader', async (mode, cause, exitCode) => {
+    const r = baseRig()
+    r.recorder.answer(imageInspectArgs([r.image]), { exitCode, stderr: cause, stdout: mode === 'malformed projection' ? '{' : '' })
+    const error = baseFailure(await prepareAdapter.readPrepareAdBaseRecord(r.image, r.baseDeps))
+    expect(error.baseRead).toMatchObject({ image: r.image, operation: 'image-inspect', reason: 'failed', exitCode })
+    expect(error.baseRead?.cause).toContain(cause || 'could not be parsed')
+    expect(baseDiagnostics.adBaseReadFailureReason(error)).toBe(baseDiagnostics.AD_BASE_READ_INSPECT_REASON)
+    expect(r.recordReads).toEqual([])
+    expect(r.recorder.argvs()).toEqual([imageInspectArgs([r.image])])
+    assertNoLeak(error)
+  })
+
+  test.each(['spawn throws', 'result rejects'] as const)('inspect %s is contextualized without retry or a record read', async mode => {
+    const r = baseRig(), attempts: string[][] = []
+    const spawn: SpawnFn = request => {
+      attempts.push([...request.argv])
+      if (mode === 'spawn throws') throw new Error('inspect\nunavailable')
+      return { pid: 1, processGroup: null, result: Promise.reject(new Error('inspect\nunavailable')) }
+    }
+    const error = baseFailure(await prepareAdapter.readPrepareAdBaseRecord(r.image, { ...r.baseDeps, spawn }))
+    expect(error.baseRead).toMatchObject({ image: r.image, operation: 'image-inspect', reason: 'failed' })
+    expect(error.baseRead?.cause).toContain('inspect unavailable')
+    expect(attempts).toEqual([imageInspectArgs([r.image])])
+    expect(r.recordReads).toEqual([])
+    assertNoLeak(error)
+  })
+
+  test('present inspect reads exactly the immutable ID and returns the record bytes unchanged', async () => {
+    const r = baseRig()
+    const read = await prepareAdapter.readPrepareAdBaseRecord(r.image, r.baseDeps)
+    expect(read.ok).toBe(true)
+    if (!read.ok) throw new Error('expected record bytes')
+    expect(read.bytes).toBe(r.f.recordBytes)
+    expect(r.recordReads).toEqual([r.imageId])
+    expect(r.recorder.argvs()).toEqual([imageInspectArgs([r.image])])
+    assertNoLeak(read)
+  })
+
+  test.each(['record-read', 'record-cleanup'] as const)('record %s failure gains the tag and preserves reader details', async operation => {
+    const r = baseRig()
+    r.baseDeps.readAdBaseRecord = async id => {
+      r.recordReads.push(id)
+      return { ok: false, error: { code: 'BASE_RECORD_READ_FAILED', source: 'base', baseRead: {
+        image: id, operation, reason: 'docker-unreachable', cause: 'Cannot connect to the Docker daemon', exitCode: 9,
+      } } }
+    }
+    const error = baseFailure(await prepareAdapter.readPrepareAdBaseRecord(r.image, r.baseDeps))
+    expect(error.baseRead).toEqual({ image: r.image, operation, reason: 'docker-unreachable', cause: 'Cannot connect to the Docker daemon', exitCode: 9 })
+    expect(baseDiagnostics.adBaseReadFailureReason(error)).toBe(baseDiagnostics.AD_BASE_READ_DOCKER_UNREACHABLE_REASON)
+    expect(r.recordReads).toEqual([r.imageId])
+    assertNoLeak(error)
+  })
+
+  test('a missing record in a present image refuses prepare with the tagged record cause', async () => {
+    const r = baseRig()
+    r.baseDeps.readAdBaseRecord = async id => {
+      r.recordReads.push(id)
+      return { ok: false, error: { code: 'BASE_RECORD_READ_FAILED', source: 'base', baseRead: {
+        image: id, operation: 'record-read', reason: 'failed', cause: 'cat: release.json: No such file or directory', exitCode: 1,
+      } } }
+    }
+    expect(await runAdLatestCheck(r.deps)).toBe(16)
+    expect(r.stderr).toEqual([`${AD_LATEST_CHECK_SR}: BASE_RECORD_READ_FAILED: base: image=${r.image}: record read of ${AD_BASE_RECORD_PATH} via docker run: exit 1: cat: release.json: No such file or directory; restore the pinned base record, rebuild the base when appropriate, and rerun the entire /ci/prepare path\n`])
+    expect(r.recordReads).toEqual([r.imageId])
+    expect(r.recorder.argvs()).toEqual([imageInspectArgs([r.image])])
+    expect(r.stdout).toEqual([])
+    assertNoLeak(publicOutputs(r))
+  })
+
+  test.each(['legacy bare READ_FAILED', 'rejected reader'] as const)('%s gains record-read context and the tag', async mode => {
+    const r = baseRig()
+    r.baseDeps.readAdBaseRecord = async id => {
+      r.recordReads.push(id)
+      if (mode === 'rejected reader') throw new Error('record\nreader rejected')
+      return { ok: false, error: { code: 'BASE_RECORD_READ_FAILED', source: 'base' } }
+    }
+    const error = baseFailure(await prepareAdapter.readPrepareAdBaseRecord(r.image, r.baseDeps))
+    expect(error.baseRead).toEqual({ image: r.image, operation: 'record-read', reason: 'failed',
+      cause: mode === 'rejected reader' ? 'record reader rejected' : 'base record reader returned no failure detail' })
+    expect(r.recordReads).toEqual([r.imageId])
+    assertNoLeak(error)
+  })
+
+  test('other record errors pass through without acquiring raw context', async () => {
+    const r = baseRig(), error: AdCheckError = { code: 'BASE_RECORD_INVALID', source: 'base', field: 'version' }
+    r.baseDeps.readAdBaseRecord = async id => { r.recordReads.push(id); return { ok: false, error } }
+    const read = await prepareAdapter.readPrepareAdBaseRecord(r.image, r.baseDeps)
+    expect(read).toEqual({ ok: false, error })
+    if (!read.ok) expect(read.error).toBe(error)
+    expect(r.recordReads).toEqual([r.imageId])
+    assertNoLeak(read)
+  })
+})
 
 describe('fresh /publish prepare AD check', () => {
   test.each([true, false])('admits pinned prerelease=%s with older npm latest and verifies the present base', async prerelease => {
@@ -180,16 +358,15 @@ describe('fresh /publish prepare AD check', () => {
     assertNoLeak(publicOutputs(r))
   })
 
-  test.each(['missing', 'malformed', 'mismatch'] as const)('present base %s refuses prepare', async mode => {
+  test.each(['malformed', 'mismatch'] as const)('present base %s refuses prepare', async mode => {
     const r = rig()
-    const error: AdCheckError = { code: 'BASE_RECORD_READ_FAILED', source: 'base' }
     r.deps.readBaseRecord = async (tag: string) => {
       r.baseReads.push(tag)
-      return mode === 'missing' ? { ok: false, error } : { ok: true, bytes: mode === 'malformed' ? adBytes('{') : adJson({ ...r.f.record, version: AD_FIXTURE_OTHER_VERSION }) }
+      return { ok: true, bytes: mode === 'malformed' ? adBytes('{') : adJson({ ...r.f.record, version: AD_FIXTURE_OTHER_VERSION }) }
     }
     expect(await runAdLatestCheck(r.deps)).toBe(AD_LATEST_CHECK_EXIT)
     expect(r.baseReads).toEqual([r.image])
-    expect(r.stderr.join('')).toContain({ missing: 'BASE_RECORD_READ_FAILED', malformed: 'BASE_RECORD_INVALID', mismatch: 'BASE_RECORD_MISMATCH' }[mode])
+    expect(r.stderr.join('')).toContain({ malformed: 'BASE_RECORD_INVALID', mismatch: 'BASE_RECORD_MISMATCH' }[mode])
   })
 
   test('stable failure line names SR-2.8 and recovery; no unchecked body is required', () => {

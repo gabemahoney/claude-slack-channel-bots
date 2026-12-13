@@ -401,8 +401,13 @@ network-disabled container by the safely inspected immutable image ID. A base
 that appears during admission or has just been built is checked before the
 test image builds. A mismatched existing base FAILs; it is not silently rebuilt.
 
-`/publish prepare` runs the same fresh lookup and present-base check after
-preflight and before any version change, pack, commit, tag or manifest.
+`/publish prepare` runs the fresh lookup and requires the pinned
+`cscb-ci-base:vN` image and its matching provenance **before Phase 1 preflight**
+(including install and the unit suite) and before any version change, pack,
+commit, tag or manifest. Run prepare from an **unsandboxed shell with Docker
+daemon access**: a sandboxed worker cannot reach Docker, and no sandbox
+exception is provided. An absent base fails prepare with "base image absent;
+build it"; `/ci` may instead build an absent base through its normal build path.
 `SR-2.8 (pinned agent-director release)`, exit **16**, is fatal even after a passing
 `/ci`. It does not change the host compatibility floor or install AD on the host.
 
@@ -420,7 +425,22 @@ preflight and before any version change, pack, commit, tag or manifest.
 | `GITHUB_CREDENTIAL_REJECTED` | GitHub refused the `gh` sign-in with HTTP 401. | Sign `gh` in to GitHub again and check `gh auth status`. |
 | `METADATA_INVALID` | A release or npm record is malformed, names another version (`tag_name` / `version`), or identifies a draft. | Verify the pinned version's published metadata; retry only once it is valid. |
 | `HTTP_FAILED`, `HTTP_STATUS`, `HTTP_TIMEOUT`, `HTTP_BODY_TOO_LARGE` | A required lookup failed; signed-in HTTP 403/429 remains `HTTP_STATUS`. | Restore GitHub/npm access or wait for service/rate-limit recovery, then retry. Do not bypass validation or accept unverified bytes. |
-| `BASE_RECORD_READ_FAILED`, `BASE_RECORD_INVALID`, `BASE_RECORD_MISMATCH` | The cached, appearing or just-built base has missing, unreadable, malformed or mismatched provenance. | Restore Docker access if needed and rebuild the pinned base through `scripts/ci-base-build.sh`; rerun only once it matches the tree. |
+| `BASE_RECORD_READ_FAILED` | The diagnostic names the base image (or an unresolved-image placeholder), failing operation and bounded underlying cause, with an exit code when available. | Follow the matching recovery below. |
+| `BASE_RECORD_INVALID`, `BASE_RECORD_MISMATCH` | The cached, appearing or just-built base has malformed or mismatched provenance. | Rebuild the pinned base through `scripts/ci-base-build.sh`; rerun only once it matches the tree. |
+
+`BASE_RECORD_READ_FAILED` recovery depends on the cause and operation. Record
+read and cleanup diagnostics name `/opt/agent-director/client/release.json`.
+These are the shared `/ci`/prepare recovery sentences; the driving publish
+skill relays them verbatim and leaves the action to the operator.
+
+| Cause or operation | Operator recovery |
+|---|---|
+| Docker daemon connection failure | Docker daemon unreachable (a sandboxed worker can't reach it); run prepare from an unsandboxed shell with Docker access and rerun the entire /ci/prepare path |
+| Image inspection succeeded with no image | base image absent; build it with scripts/ci-base-build.sh, then rerun the entire /ci/prepare path |
+| Dockerfile read or base-image name resolution | restore docker/Dockerfile.test with a FROM cscb-ci-base:vN line, then rerun the entire /ci/prepare path |
+| Other image-inspection failure | restore Docker access, verify the pinned base image, and rerun the entire /ci/prepare path |
+| Record read | restore the pinned base record, rebuild the base when appropriate, and rerun the entire /ci/prepare path |
+| Record-read container cleanup | restore Docker access and remove the temporary record-read container if needed, then rerun the entire /ci/prepare path |
 
 The `signed-in` diagnostic marker means the pinned-release check had entered signed-in
 access; it can also accompany a later validation or npm failure and does not

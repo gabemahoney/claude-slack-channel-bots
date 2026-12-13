@@ -18,6 +18,8 @@ import {
   AD_FIXTURE_OTHER_VERSION, adBytes, adIntegrity, adJson, makeAdLatestFixture, treeAdSources,
 } from './test-helpers/ad-latest.ts'
 import { CI_AD_CLIENT_SHA256, CI_AD_CLIENT_INTEGRITY, CI_AD_INSTALLER_SHA256, CI_AD_RUNTIME_VERSION } from './test-helpers/agent-director-versions.ts'
+import * as baseDiagnostics from '../scripts/lib/ad-latest.ts'
+import type { AdCheckError } from '../scripts/lib/ad-latest.ts'
 
 function failure(result: AdCheckResult<unknown>, code: AdCheckCode, source?: AdCheckSource, field?: string) {
   publicResult(result)
@@ -606,6 +608,151 @@ describe('pinned published AD access transitions', () => {
     expect(diagnostic).toBe(`${code}: github-release: HTTP ${status}${access ? ': signed-in' : ''}`)
     expect(adCredentialFailureReason(code)).toBe(reason)
     assertNoLeak({ diagnostic, reason })
+  })
+})
+
+describe('b.htp bounded base-read diagnostics', () => {
+  const image = 'cscb-ci-base:v12'
+  const immutable = `sha256:${'a'.repeat(64)}`
+  const labels = [
+    ['dockerfile-read', 'read docker/Dockerfile.test'],
+    ['base-image-name', 'resolve base image from docker/Dockerfile.test'],
+    ['image-inspect', 'docker image inspect'],
+    ['record-read', 'record read of /opt/agent-director/client/release.json via docker run'],
+    ['record-cleanup', 'cleanup after record read of /opt/agent-director/client/release.json via docker rm --force'],
+  ] as const
+
+  test.each([
+    ['controls and ANSI', '\u001b[31mCannot\u001b[0m\r\nconnect\tto\u0000 Docker\u2028daemon\u2029 now\u007f', 'Cannot connect to Docker daemon now'],
+    ['Error message', new Error('read\nfailed'), 'read failed'],
+    ['number', 42, '42'],
+    ['empty', ' \r\n\t\u001b[0m ', 'no error detail available'],
+    ['failed conversion', { toString() { throw new Error('conversion failed') } }, 'no error detail available'],
+  ])('sanitizes %s into a single useful line', (_name, cause, expected) => {
+    expect(baseDiagnostics.sanitizeAdBaseReadCause(cause)).toBe(expected)
+  })
+
+  test('caps cause at 512 Unicode code points including the truncation marker', () => {
+    expect(baseDiagnostics.AD_BASE_READ_CAUSE_MAX_CHARS).toBe(512)
+    expect(baseDiagnostics.AD_BASE_READ_CAUSE_TRUNCATION_MARKER).toBe(' [truncated]')
+    const marker = ' [truncated]'
+    const exact = '🙂'.repeat(512)
+    expect(baseDiagnostics.sanitizeAdBaseReadCause(exact)).toBe(exact)
+    const bounded = baseDiagnostics.sanitizeAdBaseReadCause(exact + 'x')
+    expect(bounded).toBe('🙂'.repeat(512 - marker.length) + marker)
+    expect([...bounded]).toHaveLength(512)
+  })
+
+  test.each([image, immutable])('constructs the precise contextual failure for %s', safeImage => {
+    expect(baseDiagnostics.createAdBaseReadError({ image: safeImage, operation: 'record-read', cause: new Error('cat:\nrecord missing'), exitCode: 7 })).toEqual({
+      code: 'BASE_RECORD_READ_FAILED', source: 'base',
+      baseRead: { image: safeImage, operation: 'record-read', reason: 'failed', cause: 'cat: record missing', exitCode: 7 },
+    })
+  })
+
+  test.each(['FROM unrelated\nunchecked', 'cscb-ci-base:v12; echo unchecked', `sha256:${'A'.repeat(64)}`, ''])('does not echo invalid image input %j', invalidImage => {
+    expect(baseDiagnostics.AD_BASE_READ_UNRESOLVED_IMAGE).toBe('cscb-ci-base:vN (unresolved)')
+    const error = baseDiagnostics.createAdBaseReadError({ image: invalidImage, operation: 'record-read', cause: 'failed' })
+    expect(error.baseRead?.image).toBe('cscb-ci-base:vN (unresolved)')
+  })
+
+  test.each([
+    ['absent', undefined], ['fractional', 1.5], ['NaN', NaN], ['infinite', Infinity],
+  ] as const)('omits %s exit code', (_label, exitCode) => {
+    const error = baseDiagnostics.createAdBaseReadError({ image, operation: 'image-inspect', cause: 'failed', exitCode })
+    expect(Object.hasOwn(error.baseRead!, 'exitCode')).toBe(false)
+  })
+
+  test.each([
+    'Cannot connect to the Docker daemon at unix:///var/run/docker.sock.',
+    'Is the docker daemon running?',
+    'connect /var/run/docker.sock: ECONNREFUSED',
+    'dial unix /var/run/docker.sock: connect: connection refused',
+  ])('recognizes a Docker connection failure: %s', cause => {
+    for (const operation of ['image-inspect', 'record-read', 'record-cleanup'] as const) {
+      expect(baseDiagnostics.createAdBaseReadError({ image, operation, cause }).baseRead?.reason).toBe('docker-unreachable')
+    }
+  })
+
+  test.each(['cat: connection refused', 'spawn docker ENOENT', 'docker: command not found', 'permission denied while connecting to Docker socket'])('keeps a nonconnection failure distinct: %s', cause => {
+    expect(baseDiagnostics.createAdBaseReadError({ image, operation: 'image-inspect', cause }).baseRead?.reason).toBe('failed')
+  })
+
+  test('classifies the full cause before truncation and only for Docker operations', () => {
+    const cause = `${'x'.repeat(baseDiagnostics.AD_BASE_READ_CAUSE_MAX_CHARS + 1)} Cannot connect to the Docker daemon`
+    const error = baseDiagnostics.createAdBaseReadError({ image, operation: 'record-read', cause })
+    expect(error.baseRead?.reason).toBe('docker-unreachable')
+    expect(error.baseRead?.cause).not.toContain('Docker daemon')
+    for (const operation of ['dockerfile-read', 'base-image-name'] as const) {
+      expect(baseDiagnostics.createAdBaseReadError({ image, operation, cause }).baseRead?.reason).toBe('failed')
+    }
+    expect(baseDiagnostics.createAdBaseReadError({ image, operation: 'image-inspect', cause: 'no image', reason: 'image-absent' }).baseRead?.reason).toBe('image-absent')
+  })
+
+  test.each(labels)('renders the fixed %s label, image, exit and normalized cause', (operation, label) => {
+    // Directly supplied context must get the same normalization as constructor output.
+    const error: AdCheckError = { code: 'BASE_RECORD_READ_FAILED', source: 'base', baseRead: {
+      image, operation, reason: 'failed', exitCode: 0, cause: '\u001b[31mread\u001b[0m\nfailed\u0000',
+    } }
+    expect(formatAdCheckError(error)).toBe(`BASE_RECORD_READ_FAILED: base: image=${image}: ${label}: exit 0: read failed`)
+    const marker = baseDiagnostics.AD_BASE_READ_CAUSE_TRUNCATION_MARKER
+    const retainedPrefix = 'x'.repeat(baseDiagnostics.AD_BASE_READ_CAUSE_MAX_CHARS - marker.length)
+    expect(formatAdCheckError({ ...error, baseRead: { ...error.baseRead!, cause: 'x'.repeat(baseDiagnostics.AD_BASE_READ_CAUSE_MAX_CHARS + 1) } })).toBe(
+      `BASE_RECORD_READ_FAILED: base: image=${image}: ${label}: exit 0: ${retainedPrefix}${marker}`)
+  })
+
+  test('never prints an unrecognized operation label', () => {
+    const error = { code: 'BASE_RECORD_READ_FAILED', source: 'base', baseRead: {
+      image, operation: 'untrusted-operation\ntext', reason: 'failed', cause: 'read failed',
+    } } as unknown as AdCheckError
+    expect(formatAdCheckError(error)).not.toContain('untrusted-operation')
+    expect(formatAdCheckError(error)).not.toContain('\n')
+  })
+
+  test.each([
+    { code: 'HTTP_FAILED', source: 'github-release', access: 'signed-in' },
+    { code: 'BASE_RECORD_READ_FAILED', source: 'base', access: 'signed-in' },
+    { code: 'BASE_RECORD_READ_FAILED', source: 'github-release' },
+    { code: 'BASE_RECORD_INVALID', source: 'base' },
+    { code: 'BASE_RECORD_MISMATCH', source: 'base' },
+  ] as const)('ignores fake base context on $code/$source/$access', fields => {
+    const secret = fakeToken('', 'fake-base-context')
+    const error: AdCheckError = { ...fields, baseRead: {
+      image: secret, operation: 'record-read', reason: 'docker-unreachable', cause: secret,
+    } }
+    const diagnostic = formatAdCheckError(error)
+    expect(diagnostic).toBe(`${fields.code}: ${fields.source}${'access' in fields ? ': signed-in' : ''}`)
+    expect(baseDiagnostics.adBaseReadFailureReason(error)).toBeUndefined()
+    assertNoLeak(diagnostic)
+  })
+
+  test('keeps bare base-read formatting and recovery context-free', () => {
+    const error: AdCheckError = { code: 'BASE_RECORD_READ_FAILED', source: 'base' }
+    expect(formatAdCheckError(error)).toBe('BASE_RECORD_READ_FAILED: base')
+    expect(baseDiagnostics.adBaseReadFailureReason(error)).toBeUndefined()
+  })
+
+  test('exports the exact operator recovery sentences', () => {
+    expect(baseDiagnostics.AD_BASE_READ_DOCKER_UNREACHABLE_REASON).toBe("Docker daemon unreachable (a sandboxed worker can't reach it); run prepare from an unsandboxed shell with Docker access and rerun the entire /ci/prepare path")
+    expect(baseDiagnostics.AD_BASE_READ_IMAGE_ABSENT_REASON).toBe('base image absent; build it with scripts/ci-base-build.sh, then rerun the entire /ci/prepare path')
+    expect(baseDiagnostics.AD_BASE_READ_DOCKERFILE_REASON).toBe('restore docker/Dockerfile.test with a FROM cscb-ci-base:vN line, then rerun the entire /ci/prepare path')
+    expect(baseDiagnostics.AD_BASE_READ_INSPECT_REASON).toBe('restore Docker access, verify the pinned base image, and rerun the entire /ci/prepare path')
+    expect(baseDiagnostics.AD_BASE_READ_RECORD_REASON).toBe('restore the pinned base record, rebuild the base when appropriate, and rerun the entire /ci/prepare path')
+    expect(baseDiagnostics.AD_BASE_READ_CLEANUP_REASON).toBe('restore Docker access and remove the temporary record-read container if needed, then rerun the entire /ci/prepare path')
+  })
+
+  test.each(labels)('selects recovery with reason priority over operation %s', (operation) => {
+    const reasons = {
+      'dockerfile-read': baseDiagnostics.AD_BASE_READ_DOCKERFILE_REASON,
+      'base-image-name': baseDiagnostics.AD_BASE_READ_DOCKERFILE_REASON,
+      'image-inspect': baseDiagnostics.AD_BASE_READ_INSPECT_REASON,
+      'record-read': baseDiagnostics.AD_BASE_READ_RECORD_REASON,
+      'record-cleanup': baseDiagnostics.AD_BASE_READ_CLEANUP_REASON,
+    }
+    const error: AdCheckError = { code: 'BASE_RECORD_READ_FAILED', source: 'base', baseRead: { image, operation, reason: 'failed', cause: 'failure' } }
+    expect(baseDiagnostics.adBaseReadFailureReason(error)).toBe(reasons[operation])
+    expect(baseDiagnostics.adBaseReadFailureReason({ ...error, baseRead: { ...error.baseRead!, reason: 'image-absent' } })).toBe(baseDiagnostics.AD_BASE_READ_IMAGE_ABSENT_REASON)
+    expect(baseDiagnostics.adBaseReadFailureReason({ ...error, baseRead: { ...error.baseRead!, reason: 'docker-unreachable' } })).toBe(baseDiagnostics.AD_BASE_READ_DOCKER_UNREACHABLE_REASON)
   })
 })
 

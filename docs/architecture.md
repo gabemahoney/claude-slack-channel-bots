@@ -5578,9 +5578,19 @@ the inspected immutable ID for cached, appearing and just-built bases before
 test image construction. Strict failures end the run with FAIL.
 
 `scripts/ad-latest-check.ts` adapts the same check for `publish-prepare.sh`,
-after preflight and before version mutation, with
+before Phase 1 preflight (install and unit suite) and version mutation, with
 `SR-2.8 (pinned agent-director release)`/exit 16. No warning,
 offline cache or override bypasses validation. See [codes and recovery](../docker/README.md#pinned-agent-director-release-check).
+
+Prepare requires the pinned base to exist and Docker daemon access from an
+unsandboxed shell; a sandboxed worker cannot reach Docker, with no sandbox
+exception. `/ci` retains its absent-base build path.
+
+Base-read failures carry
+image, operation, bounded single-line cause and an optional exit code through
+`AdCheckError.baseRead`; the shared formatter and recovery selector use this
+context only for base-source `BASE_RECORD_READ_FAILED` errors outside signed-in
+access. GitHub/npm exception text is not attached to base-read diagnostics.
 
 `scripts/ci-run.ts` prepares one pinned image and reserves the entire selected
 workload before starting two independent tracks. Track A starts ordinary

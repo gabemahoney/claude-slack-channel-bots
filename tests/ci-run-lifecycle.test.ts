@@ -6424,6 +6424,95 @@ describe('the run lifecycle: the composed run (to)', () => {
       lifecycleCredentials.assertNoLeak(lifecycleOutputs(host, run))
       await lifecycleExpectNothingAfter(host, run)
     })
+
+    test.each([
+      'cached record', 'appeared record', 'built record', 'thrown reader',
+      'post-build inspect failure', 'post-build image absent',
+    ] as const)('b.htp: %s retains base-read context and recovery in the /ci FAIL', async path => {
+      const host = lifecycleHost()
+      const cached = path === 'cached record' || path === 'thrown reader'
+      const inspecting = path.startsWith('post-build')
+      const cause = path === 'cached record' || path === 'post-build inspect failure'
+        ? 'Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?'
+        : path === 'post-build image absent'
+          ? 'docker image inspect returned no image'
+          : path === 'thrown reader'
+            ? 'record reader threw: EIO reading release.json'
+            : `cat: /opt/agent-director/client/release.json: ${path} unavailable`
+      const reads: string[] = []
+      let expectedId: string | undefined
+      const run = host.run({
+        baseMissing: !cached,
+        baseBuildStep: {
+          sideEffect: () => {
+            const image = e13.readBaseImageName(run.worktree.root)
+            if (!image.ok) throw new Error('the lifecycle fixture must name its base image')
+            expectedId = host.docker.image(image.name)!.id
+            if (path === 'post-build inspect failure') host.docker.fail('image-inspect', { exitCode: 13, stderr: cause })
+            if (path === 'post-build image absent') host.recorder.answer(e13.imageInspectArgs([image.name]), {
+              exitCode: 1, stderr: `Error response from daemon: ${e13.DOCKER_NO_SUCH_IMAGE_TEXT}: ${image.name}`,
+            }, { times: 1 })
+          },
+        },
+        deps: { readAdBaseRecord: async imageId => {
+          reads.push(imageId)
+          if (path === 'thrown reader') throw new Error(cause)
+          // The real reader knows only the immutable ID; /ci must enrich it with the pinned tag.
+          const error = {
+            code: 'BASE_RECORD_READ_FAILED' as const, source: 'base' as const,
+            baseRead: {
+              image: imageId, operation: 'record-read' as const,
+              reason: path === 'cached record' ? 'docker-unreachable' as const : 'failed' as const,
+              cause, exitCode: 13,
+            },
+          }
+          return { ok: false, error }
+        } },
+      })
+      const image = e13.readBaseImageName(run.worktree.root)
+      if (!image.ok) throw new Error('the lifecycle fixture must name its base image')
+      expect(image.name).toMatch(/^cscb-ci-base:v\d+$/)
+      if (cached) expectedId = host.docker.image(image.name)!.id
+      const retained: { adAdmissionFailed?: boolean; baseImage?: e13.RunState['baseImage'] } = {}
+      const [exit] = await lifecycleSettle(host, [run], [run.sequence({
+        onStep: (_seq, step) => {
+          if (path === 'appeared record' && step === 'base-build') expectedId = host.docker.addImage({ tags: [image.name] })
+        },
+        onSequenceEnd: seq => {
+          retained.adAdmissionFailed = seq.adAdmissionFailed
+          retained.baseImage = seq.state.baseImage
+        },
+      })])
+
+      // Admission errors return 1; a later build failure keeps the verdict-written exit class.
+      expect(exit).toBe(cached ? e13.FAILURE_EXIT_STATUS : e13.VERDICT_WRITTEN_EXIT_STATUS)
+      expect(retained.adAdmissionFailed).toBe(cached)
+      expect(retained.baseImage?.kind ?? null).toBe(cached ? null : 'missing')
+      expect(reads).toEqual(inspecting ? [] : [expectedId!])
+      expect(expectedId).toMatch(e13.IMAGE_ID_PATTERN)
+      expect(run.shardStarts.size).toBe(0)
+      expect(host.docker.operations().filter(op => op.kind === 'container-run' || op.kind === 'image-build')).toEqual([])
+      expect(host.recorder.argvs().filter(argv => argv.join('\0') === e13.baseBuildStepArgs(run.worktree.root).join('\0'))).toHaveLength(cached || path === 'appeared record' ? 0 : 1)
+      expect(host.recorder.argvs().filter(argv => argv[0] === e13.NPM_PROGRAM)).toHaveLength(cached ? 0 : 1)
+      expect(lifecycleFs.existsSync(lifecyclePath.join(run.runDir, e13.PACKAGE_DIR_NAME))).toBe(!cached)
+      lifecycleCredentials.assertNoLeak(lifecycleOutputs(host, run))
+      await lifecycleExpectNothingAfter(host, run)
+
+      const recovery = path === 'cached record' || path === 'post-build inspect failure'
+        ? latestAd.AD_BASE_READ_DOCKER_UNREACHABLE_REASON
+        : path === 'post-build image absent'
+          ? latestAd.AD_BASE_READ_IMAGE_ABSENT_REASON
+          : latestAd.AD_BASE_READ_RECORD_REASON
+      const operation = inspecting ? 'docker image inspect' : 'record read of /opt/agent-director/client/release.json via docker run'
+      const detail = `BASE_RECORD_READ_FAILED: base: image=${image.name}: ${operation}${path === 'thrown reader' || path === 'post-build image absent' ? '' : ': exit 13'}: ${cause}; ${recovery}`
+      const outputs = [run.verdict()!, run.results()!.failures.map(failure => failure.line).join('\n')]
+      if (cached) outputs.push(run.logLines().join('\n'))
+      for (const text of outputs) {
+        expect(text).toContain(`${e13.FAIL_PREFIX}pinned agent-director release: ${detail}`)
+        expect(text).not.toContain(`image=${expectedId}`)
+      }
+      expect(recovery).toBeTypeOf('string')
+    })
   })
 
   /**

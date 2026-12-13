@@ -132,6 +132,17 @@ rollback_working_tree() {
   fi
 }
 
+# A fresh release/provenance gate before Phase 1's install and unit suite,
+# so unavailable Docker access fails before expensive checks or version changes.
+AD_LATEST_EXIT=0
+bun "${SCRIPT_DIR}/ad-latest-check.ts" || AD_LATEST_EXIT=$?
+if [ "${AD_LATEST_EXIT}" != "0" ]; then
+  if [ "${AD_LATEST_EXIT}" != "16" ]; then
+    echo 'SR-2.8 (pinned agent-director release): adapter failed; restore lookup access and rerun /ci/prepare' >&2
+  fi
+  sr_exit 16
+fi
+
 # Phase 1 — preflight. Delegate to scripts/preflight.sh and propagate its
 # exit code verbatim. The preflight script writes its own SR-2.x diagnostics
 # to stderr; no rollback is needed here because no working-tree mutation has
@@ -140,16 +151,6 @@ PREFLIGHT_EXIT=0
 bash "${SCRIPT_DIR}/preflight.sh" "${BUMP_KIND}" || PREFLIGHT_EXIT=$?
 if [ "${PREFLIGHT_EXIT}" != "0" ]; then
   sr_exit "${PREFLIGHT_EXIT}"
-fi
-
-# A fresh release/provenance gate, before any version or release mutation.
-AD_LATEST_EXIT=0
-bun "${SCRIPT_DIR}/ad-latest-check.ts" || AD_LATEST_EXIT=$?
-if [ "${AD_LATEST_EXIT}" != "0" ]; then
-  if [ "${AD_LATEST_EXIT}" != "16" ]; then
-    echo 'SR-2.8 (pinned agent-director release): adapter failed; restore lookup access and rerun /ci/prepare' >&2
-  fi
-  sr_exit 16
 fi
 
 FROM_VERSION="$(node -p "require('./package.json').version")"
