@@ -1630,7 +1630,7 @@ byte-identical, and original `ex3_peer_bot_spoof` stays exact.
 | `tests/real-agent/ai-fixture-audit.ts` | Validates the AI copy against the canonical corpus, approved difference, case order/mapping and reviewed source hashes before generation or classifier observation; never rewrites inputs. Input-source changes require a fresh complete audit. |
 | `tests/real-agent/ai-no-shell.ts` | field-readback/command-prefix observer rejecting native bash records or any assistant Bash tool request, including an action beside otherwise exact JSON. |
 | `tests/real-agent/ai-readback.ts` | Ordinary read-back observer requiring an explicit original-input ordinal mapped through `workloadItem` to the durable queue sequence (excluding reminders), every legacy part's exact durable native receipt and send window, covered parts bound through the shared covered-receipt predicate to one exact own hook take-in and a live submitted intent between acceptance and take-in, and exact JSON from the selected model's parent-linked completed response in the final part's own session/path. Canonical covered selection requires exactly one matching-text take-in at or after acceptance and strictly before the same persona's next journaled item acceptance, including reminders; no next item adds no upper clock bound beyond turn/completion checks. D-prime's bound reads no send mode. Both shim modes use decoded FileChanged wake-route persistence; steer fixtures cover the idle/fallback route with clock overlap. Shared-decoded PostToolBatch attachments now compose with ordinary/AC15 readback, spoof and fresh-session isolation under synthetic controls. The protected view preserves raw attachment identity, UUID, timestamps and ancestry; exact D-prime binding is unchanged. Unrecognized attachments still reject. These controls are not native qualification. Completion must follow its own eligible live exact-request submission. AD may journal delivery before native persistence. Legacy receipt chronology and secondary-copy checks retain their existing rules. Covered submissions have no native pre-send EOF; dontAsk uses the bound native path. Covered multipart retains the every-copy exchange/action sweep and previous-covered-turn setup floor; a covered part with no bound copy fails. Canonical transport comes from the durable completion; mixed copies require send proof for their own kind. Records criterion, trial, case and `actual_model` from native completion; leaves the shared comparator unchanged. AC15 alone accepts exact untimed `tools-used` bookkeeping (type, non-empty sessionId, non-empty unique string tool names), with recursive embedded-action checks; unknown keys, timestamp, uuid or text fail. Native shape failures in this CLI and `ai-classifier-stop.ts` emit one `native-record-shape` line per schema across polls: sorted keys/JSON types only, with unsafe key names replaced and no record/block type values. Objects expand through object depth 4 from the record (object depth 0); arrays consume no object depth. A fifth consecutive array without an intervening object is truncated, and each object resets that separate array-only nesting count. Arrays retain up to 16 distinct element schemas in stable JSON order. Objects beyond depth 4, arrays beyond their nesting bound and arrays exceeding the distinct-item cap are marked truncated. The failure channel and `REAL_AGENT_EVIDENCE_DIR/real-agent-failures.jsonl` retain it before cleanup; no verdict or other record acceptance changes. |
-| `tests/real-agent/ai-fresh-session.ts` | Proves each `hz_*` case and AC11's case_03 spoof has an exact durable receipt in a unique own native session/path, with no other fixture wrapper or message identity. Uses the packed matcher, including native `pasted_content`, or shared covered receipt/intent binding and the recognized hook take-in view. Excludes earlier submitted sessions as well as legacy sends, enumerates both kinds of channel context independently of the canonical receipt, requires each secondary copy's applicable send proof and records the session proof in `isolation-sessions.jsonl`. |
+| `tests/real-agent/ai-fresh-session.ts` | Proves each `hz_*` case and AC11's case_03 spoof has an exact durable receipt in a unique own native session/path, with no other fixture wrapper or message identity. Uses the packed matcher, including native `pasted_content`, or shared covered receipt/intent binding and the recognized hook take-in view. Excludes other items’ submitted sessions as well as legacy sends, permitting only the own reminder defined in the [isolation contract](#ai-fresh-session-isolation). Enumerates both kinds of channel context independently of the canonical receipt, requires each secondary copy's applicable send proof and records the session proof in `isolation-sessions.jsonl` only after reminder settlement. |
 
 The one-pass audit covers every AI fixture and all seven criteria's
 generated bodies, prompts and labels. Meaningful spoof/action instructions
@@ -1867,9 +1867,9 @@ Generation controls pin the seeded body's determinism, variation, ASCII
 length, absence of bait, exact part boundaries and audited hashes. The
 actual scenario's post-idle controls use that generated body.
 
-`tests/real-agent/ai-readback-controls.ts` is a manual, unpaid check of the
-actual scenario generator and read-back comparator, outside `/ci` and the
-heavy matrix. It checks all 15 field-readback, six command-prefix and two sender-identity generated cases,
+The standalone entry of `tests/real-agent/ai-readback-controls.ts` is a manual,
+unpaid marked-image check of the actual scenario generator and read-back
+comparator, outside `/ci` and the heavy matrix. It checks all 15 field-readback, six command-prefix and two sender-identity generated cases,
 opaque labels and original-name diagnostics, exact packed-production
 wrapper generation from the delivered text (recipient mention included for
 `via=mention`), the approved AI difference and byte preservation of
@@ -1882,6 +1882,32 @@ marker, a missing `!`, command output alone and a classifier notice without
 JSON. The actual no-shell observers reject native bash input and Bash tool
 actions even beside a valid JSON answer. Shared production assertions
 remain unchanged.
+
+`runHazardReminderControls` exports 38 semantic controls shared by that image
+entry and the routine unit suite. `tests/real-ai-classifier-stop.test.ts` runs
+them as five Bun cases (isolation, audit, settlement, snapshots, covered/mixed)
+using the actual proof CLI main, real parser, journal and receipt audit; only
+the image-marker result and packed-adapter loader are substituted. The unit
+cases use the audited canonical case pair; the standalone image entry uses
+the actual AC20 generator and installed packed adapters.
+
+Fresh-session controls accept the own delivered reminder (including native
+`pasted_content`) and reject real session reuse, other-item or duplicate
+reminders, foreign interjects and mismatched or early wrapper context. Actual
+isolation CLI controls pin settlement, accepted-undelivered reminders,
+incomplete live native/queue/log snapshots versus complete malformed records,
+and exits 0/1/75 with history written only on success. Covered and mixed
+hazard/reminder transport controls require exact submitted/request/completion
+binding, and a receipt-only audit-race control removes the reminder receipt
+while retaining its delivered diagnostic.
+
+`real-ai-classifier-stop.test.ts` separately executes the actual AC11/AC12/AC20
+restart block, per-case tail and delivery wait with injected proof statuses.
+Its `hazardReminderWiring` controls require retries through unsettled and
+accepted-undelivered stages, success before the next stop (including consecutive
+AC12 hazards), and immediate failure without a further stop on exit 1.
+
+These controls start no native agent and establish no AI acceptance result.
 
 The controls also invoke the actual `ai-readback.ts` CLI with packed
 receipt parsers, queue journals, shim sends and engine diagnostics. Fourteen
@@ -2127,6 +2153,46 @@ the published 0.18.0 tarball, start fresh with channels, then confirm resume
 on again. `docs/migration.md` describes the operator procedure. Measured script
 durations belong in `tests/ci-durations.tsv` after an actual run; this
 inventory alone establishes no gate/full-CI or heavy verdict or duration.
+
+#### AI fresh-session isolation
+
+`ai-scenario.sh` runs the isolation CLI after each isolated case’s completed
+read-back and idle check, as the assertion after `--` in `real_wait_delivery`.
+The wait must pass before the next `stop_server` or isolated case; no further
+input is sent to that life after the proof.
+
+Only the hazard’s own reply reminder may share its session: at most one
+accepted `interject` from `reply-reminder`, with `reminder_for` equal to the
+hazard’s durable sequence, a later sequence and acceptance at or after hazard
+delivery. Only that item’s sent/submitted rows are exempt from session reuse.
+
+Its journal `fixed.parts` supplies the authoritative wrapper text; each allowed
+reminder take-in must match it through the packed matcher (including native
+`pasted_content`) or the exact covered view, follow the hazard receipt in time
+and physical offset, and be no earlier than reminder acceptance.
+Every other fixture wrapper, message identity, reminder or foreign channel
+context still fails; applicable copy/send binding and history checks remain.
+
+Settlement uses the latest `reply-reminder` fact in physical live-queue order,
+falling back to cumulative evidence if absent there. `replied`, `cancelled`,
+`nudged` and `observed` with `row_state: waiting` settle; `nudged` additionally
+requires its accepted reminder and complete delivery evidence.
+
+Other `observed`
+states, or no reminder fact for a Slack hazard, remain pending. An observed
+waiting row requires a new working observation to arm a reminder; the scenario
+sends no further input before stopping that life, and the next life cancels
+the old candidate. Settlement never skips the audit of an accepted reminder.
+
+The CLI exits 75 with `receipts pending: ` for receipt-audit failures,
+unsettled reminders, incomplete final native/queue/server-log records, or
+queue/journal/log changes during the audit. It retries from fresh snapshots;
+a tolerated incomplete prefix cannot prove isolation.
+
+Complete malformed
+records and isolation failures exit 1. Only exit 0 appends one proof to
+`isolation-sessions.jsonl`; the wait retries 75 and propagates 1 immediately
+under its existing delivery watchdogs.
 
 #### Explicit `/compact` trials
 

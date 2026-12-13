@@ -29,7 +29,15 @@ export function freshHazardSession({ seq: ordinal, corpus, journal, own, adapter
   check(typeof session === 'string' && session === basename(path, '.jsonl')
     && (covered || receipt.value.type === 'user') && receipt.value.isSidechain !== true && receipt.value.isMeta !== true
     && !path.includes('/subagents/'), 'invalid hazard native session')
-  check(journal.filter(r => r.seq !== seq && (r.kind === 'sent' || r.kind === 'submitted' && r.instance_id === `cscb_${key}`))
+  const reminders = journal.filter(r => r.kind === 'accepted' && !r.compact && r.reminder_for === seq)
+  check(reminders.length <= 1 && reminders.every(r => r.source === 'interject' && r.sender === 'reply-reminder'
+    && r.seq > seq && Number.isFinite(r.received_at) && r.received_at >= delivered[0].at), 'invalid hazard reply reminder')
+  const reminder = reminders[0]
+  const reminderParts = reminder ? journal.find(r => r.kind === 'fixed' && r.seq === reminder.seq)?.parts : []
+  check(Array.isArray(reminderParts) && (!reminder || reminderParts.length > 0)
+    && reminderParts.every((text: unknown) => typeof text === 'string' && text.length > 0), 'hazard reminder wrapper missing')
+  check(journal.filter(r => r.seq !== seq && r.seq !== reminder?.seq
+    && (r.kind === 'sent' || r.kind === 'submitted' && r.instance_id === `cscb_${key}`))
     .every(r => r.session_id !== session), 'hazard reused earlier delivery session')
   check(previous.every(p => p.seq !== seq && p.session !== session), 'hazard session repeated')
   const native = own.filter(e => e.path === path)
@@ -41,32 +49,97 @@ export function freshHazardSession({ seq: ordinal, corpus, journal, own, adapter
   // The packed matcher unwraps native pasted_content before comparing. A
   // text-prefix check would miss valid receipts or foreign pasted wrappers.
   const takes = contexts.filter(e => typeof e.text === 'string' && e.text.includes('<channel '))
-  check(takes.length >= 1 && takes.every(e => e.kind === 'covered-take-in' ? e.text === fixture.typed
-    : adapters.receiptTextMatches(e.text!, fixture.typed)), 'hazard transcript contains foreign channel context')
+  const matchesText = (entry: TranscriptEntry, text: string) => entry.kind === 'covered-take-in' ? entry.text === text
+    : adapters.receiptTextMatches(entry.text!, text)
+  const reminderPart = (entry: TranscriptEntry) => reminderParts.findIndex((text: string) => matchesText(entry, text))
+  check(takes.length >= 1 && takes.every(e => matchesText(e, fixture.typed)
+    || reminder && reminderPart(e) >= 0 && Number.isFinite(e.at) && e.at >= reminder.received_at
+      && e.at >= receipt.at && e.offset > receipt.offset), 'hazard transcript contains foreign channel context')
   const bound = nativeSendBinding(key, log)
   for (const copy of takes) {
+    const isHazard = matchesText(copy, fixture.typed), item = isHazard ? accepted : reminder
+    const part = isHazard ? 1 : reminderPart(copy) + 1, text = isHazard ? fixture.typed : reminderParts[part - 1]
+    const completion = isHazard ? delivered[0] : journal.find(r => r.kind === 'delivered' && r.seq === item.seq && r.part === part)
     if (copy.kind === 'covered-take-in') check(
-      coveredCopyReceipt(journal, key, delivered[0], copy, fixture.typed, accepted.received_at)
-        && coveredSendWindow(journal, key, delivered[0], copy, accepted.received_at), 'hazard covered copy has no bound send window')
-    else if (copy.path !== receipt.path || copy.offset !== receipt.offset) check(nativeTakeIn(copy, adapters)
-      && journal.some(r => r.seq === seq && r.part === 1 && nativeSendWindow(r, copy, accepted.received_at, bound)),
+      completion && coveredCopyReceipt(journal, key, completion, copy, text, item.received_at)
+        && coveredSendWindow(journal, key, completion, copy, item.received_at), 'hazard covered copy has no bound send window')
+    else if (!(isHazard ? copy.path === receipt.path && copy.offset === receipt.offset
+      : copy.path === completion?.receipt?.path && (completion.receipt.uuid ? copy.uuid === completion.receipt.uuid
+        : copy.offset === completion.receipt.offset))) check(nativeTakeIn(copy, adapters)
+      && journal.some(r => r.seq === item.seq && r.part === part && nativeSendWindow(r, copy, item.received_at, bound)),
     'hazard legacy copy has no bound send window')
   }
   return { seq, fixture: fixture.name, session, path, receipt_uuid: receipt.uuid, channelTakeIns: takes.length, earlierFixtures: 0 }
 }
 
 if (import.meta.main) {
+  // Same assertion contract as real-case-assertions.ts / real_wait_delivery.
+  const RECEIPTS_PENDING_EXIT = 75
+  class ReceiptsPending extends Error {}
   try {
     check(existsSync('/etc/cscb-ci-image'), 'isolation proof requires CI image')
     const [state, key, shim, root, corpusPath, number, history] = process.argv.slice(2)
     const ordinal = Number(number), adapters = await packedReceiptAdapters(), paths = transcriptFiles(root!)
-    const all = readTranscripts(paths, adapters), journal = receiptJournal(state!, key!)
-    auditReceipts({ stateDir: state!, key: key!, shimLog: shim!, transcripts: paths, expectedCount: ordinal }, all, adapters)
-    const log = readFileSync(join(state!, 'server.log'), 'utf8').split('\n')
-    const own = personaTranscripts(key!, journal, log, all)
+    let all: TranscriptEntry[]
+    try { all = readTranscripts(paths, adapters) } catch {
+      // Only a skipped incomplete final line distinguishes this retry from
+      // a malformed complete record or another terminal reader error. Never
+      // prove isolation using the permissive reader's incomplete prefix.
+      readTranscripts(paths, adapters, true)
+      throw new ReceiptsPending('incomplete native transcript snapshot')
+    }
+    // receiptJournal restores compacted evidence in first-observed order.
+    // Live reminder state instead follows the queue's physical append order.
+    check(/^[a-z0-9_]+$/.test(key ?? ''), 'Invalid receipt persona key')
+    const queuePath = join(state!, 'queue', key! + '.jsonl')
+    function queueSnapshot() {
+      const text = readFileSync(queuePath, 'utf8'), lines = text.split('\n')
+      const records = lines.flatMap((line, index) => {
+        if (!line) return []
+        try { return [JSON.parse(line)] } catch (error) {
+          if (index === lines.length - 1 && !text.endsWith('\n')) throw new ReceiptsPending('incomplete live queue snapshot')
+          throw error
+        }
+      })
+      return { text, records }
+    }
+    const currentQueue = queueSnapshot()
+    function readJournal() {
+      try { return receiptJournal(state!, key!) } catch (error) {
+        // A concurrent append can begin after our validated queue snapshot.
+        // Revalidate it before treating a journal-reader error as terminal.
+        if (queueSnapshot().text !== currentQueue.text) throw new ReceiptsPending('journal changed during snapshot read')
+        throw error
+      }
+    }
+    const journal = readJournal(), logPath = join(state!, 'server.log'), logSnapshot = readFileSync(logPath, 'utf8')
+    if (logSnapshot && !logSnapshot.endsWith('\n')) throw new ReceiptsPending('incomplete server log snapshot')
+    const log = logSnapshot.split('\n'), own = personaTranscripts(key!, journal, log, all)
+    try {
+      auditReceipts({ stateDir: state!, key: key!, shimLog: shim!, transcripts: paths, expectedCount: ordinal }, all, adapters)
+    } catch (error) { throw new ReceiptsPending(error instanceof Error ? error.message : 'receipt audit failed') }
+    // The audit re-reads the queue. A newer acceptance or reminder observation
+    // must be audited together with a fresh transcript snapshot on the retry.
+    if (queueSnapshot().text !== currentQueue.text || JSON.stringify(readJournal()) !== JSON.stringify(journal)
+      || readFileSync(logPath, 'utf8') !== logSnapshot) throw new ReceiptsPending('live evidence changed during receipt audit')
     const previous = existsSync(history!) ? readFileSync(history!, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line)) : []
     const proof = freshHazardSession({ seq: ordinal, corpus: JSON.parse(readFileSync(corpusPath!, 'utf8')), journal, own, adapters, previous, key, log })
+    const candidate = currentQueue.records.filter(r => r.kind === 'reply-reminder' && r.seq === proof.seq).at(-1)
+      ?? journal.filter(r => r.kind === 'reply-reminder' && r.seq === proof.seq).at(-1)
+    const item = journal.find(r => r.kind === 'accepted' && !r.compact && r.seq === proof.seq)
+    // An observed waiting row cannot arm a nudge without another working
+    // observation. This scenario sends no further input before stopping it.
+    // Slack journal items carry no reminder opt-out flag: absent facts wait.
+    const settled = candidate ? ['replied', 'cancelled', 'nudged'].includes(candidate.state)
+      || candidate.state === 'observed' && candidate.row_state === 'waiting' : item.source !== 'slack'
+    if (!settled) throw new ReceiptsPending('hazard reply reminder is unsettled')
+    if (candidate?.state === 'nudged' && !journal.some(r => r.kind === 'accepted' && !r.compact
+      && r.reminder_for === proof.seq)) throw new ReceiptsPending('hazard reminder acceptance missing')
     appendFileSync(history!, JSON.stringify(proof) + '\n', { mode: 0o600 })
     console.log('recorded: AI fresh session isolation ' + JSON.stringify(proof))
-  } catch (error) { console.error(error instanceof Error ? error.message : 'AI isolation proof failed'); process.exitCode = 1 }
+  } catch (error) {
+    const pending = error instanceof ReceiptsPending
+    console.error((pending ? 'receipts pending: ' : '') + (error instanceof Error ? error.message : 'AI isolation proof failed'))
+    process.exitCode = pending ? RECEIPTS_PENDING_EXIT : 1
+  }
 }
