@@ -27,6 +27,42 @@ import { COVERED_AD_RC_VERSION, COVERED_AD_VERSION, MIN_CLAUDE_CODE_VERSION, LIV
 
 const repo = resolve(import.meta.dir, '..'), modules = { ci, matrix, codex }, sha = 'a'.repeat(40)
 const roots: string[] = []
+const fixtureSeeds = new Map<string, string>()
+const fixtureSeedBuilds = new Map<string, number>()
+const fixtureSeedDigests = new Map<string, string>()
+const seedRoots: string[] = []
+
+function fixtureSeed(key: string, build: (root: string) => void): string {
+  const cached = fixtureSeeds.get(key)
+  if (cached) return cached
+  const count = (fixtureSeedBuilds.get(key) ?? 0) + 1
+  fixtureSeedBuilds.set(key, count)
+  expect(count, `fixture seed rebuilt: ${key}`).toBe(1)
+  const root = mkdtempSync(join(tmpdir(), 'sched-lanes-seed-'))
+  seedRoots.push(root)
+  build(root)
+  fixtureSeedDigests.set(root, treeDigest(root))
+  fixtureSeeds.set(key, root)
+  return root
+}
+function copyFixtureSeed(source: string, destination: string) {
+  // cpSync copies file contents, including .git; writable copies never share
+  // hardlinked files with an immutable seed or another case.
+  cpSync(source, destination, { recursive: true })
+  const file = ['package.json', '.git/HEAD', 'HEAD', 'repo/package.json'].find(name => existsSync(join(source, name)))
+  if (file) {
+    const original = statSync(join(source, file)), copy = statSync(join(destination, file))
+    expect(copy.ino === original.ino && copy.dev === original.dev).toBe(false)
+    expect(copy.nlink).toBe(1)
+  }
+}
+afterAll(() => {
+  try {
+    for (const [key, count] of fixtureSeedBuilds) expect(count, `fixture seed rebuilt: ${key}`).toBe(1)
+    for (const [root, digest] of fixtureSeedDigests) expect(treeDigest(root), 'fixture seed mutated').toBe(digest)
+  }
+  finally { for (const root of seedRoots.splice(0)) rmSync(root, { recursive: true, force: true }) }
+})
 const goodCollab = { problems: [], results: [] }
 const ISOLATIONS: BurstIsolation[] = ['exclusive-parallel', 'exclusive-serial', 'exclusive-per-host', 'shared-per-host']
 const UNPINNED_ISOLATIONS: BurstIsolation[] = ['exclusive-parallel', 'exclusive-serial']
@@ -1202,26 +1238,60 @@ function configureFixtureGit(tree: string, home: string) {
   fixtureGit(tree, home, 'config', 'user.email', 'test@example.invalid')
   fixtureGit(tree, home, 'config', 'commit.gpgsign', 'false')
 }
+function archiveFixtureCopy(sourceRepo: string, commit: string, root: string): string {
+  const seed = fixtureSeed(`archive:${commit}`, output => { archiveCommit(sourceRepo, commit, output) })
+  copyFixtureSeed(seed, root)
+  return join(root, 'tree')
+}
+function committedFixtureSeed(kind: string, commit: string, edit: (tree: string) => void): string {
+  return fixtureSeed(`committed:${kind}:${commit}`, root => {
+    const tree = archiveFixtureCopy(repo, commit, root), home = join(root, 'git-home')
+    mkdirSync(home)
+    edit(tree)
+    fixtureGit(tree, home, 'init', '-q'); configureFixtureGit(tree, home)
+    fixtureGit(tree, home, 'add', '.')
+    fixtureGit(tree, home, 'commit', '-q', '-m', `${kind} fixture\n\nCo-authored-by: Codex <noreply@openai.com>`)
+  })
+}
+function commitFixtureVariant(tree: string, home: string, kind: string): string {
+  // Key edited inputs by their staged bytes and modes, not a callback's source:
+  // test.each closures can have identical source and different captured values.
+  fixtureGit(tree, home, 'add', '-A')
+  const identity = fixtureGit(tree, home, 'write-tree')
+  if (identity === fixtureGit(tree, home, 'rev-parse', 'HEAD^{tree}')) return fixtureGit(tree, home, 'rev-parse', 'HEAD')
+  const seed = fixtureSeed(`variant:${kind}:${identity}`, root => {
+    fixtureGit(tree, home, 'commit', '-q', '-m', `${kind} fixture variant\n\nCo-authored-by: Codex <noreply@openai.com>`)
+    copyFixtureSeed(join(tree, '.git'), join(root, '.git'))
+  })
+  // The case already has the exact staged tree. Only its repository metadata
+  // needs the cached commit; every new object/index/ref remains case-local.
+  rmSync(join(tree, '.git'), { recursive: true })
+  copyFixtureSeed(join(seed, '.git'), join(tree, '.git'))
+  return fixtureGit(tree, home, 'rev-parse', 'HEAD')
+}
 type ProofFixture = { commit: string; driver: typeof import('../scripts/sched-lanes/sched-lanes.ts') }
 let cachedProofFixture: ProofFixture | undefined
 afterEach(() => { cachedProofFixture = undefined })
 async function proofCommitFixture(): Promise<ProofFixture> {
   if (cachedProofFixture) return cachedProofFixture
-  const root = scratch(), home = join(root, 'git-home'), tree = join(root, 'repo')
-  mkdirSync(home)
-  // The shared clone reads source objects through an alternate; all refs,
-  // index changes and new commit objects belong to this disposable repository.
-  fixtureGit(root, home, 'clone', '--shared', '--no-checkout', '--', repo, tree)
-  fixtureGit(tree, home, 'checkout', '--detach', 'HEAD')
-  configureFixtureGit(tree, home)
-  const head = fixtureGit(tree, home, 'rev-parse', 'HEAD')
-  fixtureGit(tree, home, 'commit', '--quiet', '--allow-empty', '-m', 'sched-lanes proof fixture')
-  const commit = fixtureGit(tree, home, 'rev-parse', 'HEAD')
+  const seed = fixtureSeed('proof', root => {
+    const home = join(root, 'git-home'), tree = join(root, 'repo')
+    mkdirSync(home)
+    // The shared clone reads source objects through an alternate; all refs,
+    // index changes and new commit objects belong to this disposable repository.
+    fixtureGit(root, home, 'clone', '--shared', '--no-checkout', '--', repo, tree)
+    fixtureGit(tree, home, 'checkout', '--detach', 'HEAD')
+    configureFixtureGit(tree, home)
+    fixtureGit(tree, home, 'commit', '--quiet', '--allow-empty', '-m', 'sched-lanes proof fixture\n\nCo-authored-by: Codex <noreply@openai.com>')
+    // execute() resolves its proof repository relative to its own kit location.
+    cpSync(join(repo, 'scripts/sched-lanes'), join(tree, 'scripts/sched-lanes'), { recursive: true })
+  })
+  const root = scratch(); copyFixtureSeed(seed, root)
+  const tree = join(root, 'repo'), home = join(root, 'git-home')
+  const commit = fixtureGit(tree, home, 'rev-parse', 'HEAD'), head = fixtureGit(tree, home, 'rev-parse', 'HEAD^')
   expect(commit).toMatch(/^[a-f0-9]{40}$/)
   expect(commit).not.toBe(head)
   fixtureGit(tree, home, 'diff', '--quiet', head, commit, '--', ...COLLAB_PROOF_PATHS)
-  // execute() resolves its proof repository relative to its own kit location.
-  cpSync(join(repo, 'scripts/sched-lanes'), join(tree, 'scripts/sched-lanes'), { recursive: true })
   const driver: ProofFixture['driver'] = await import(join(tree, 'scripts/sched-lanes/sched-lanes.ts'))
   cachedProofFixture = { commit, driver }
   return cachedProofFixture
@@ -1229,7 +1299,7 @@ async function proofCommitFixture(): Promise<ProofFixture> {
 
 async function driverFixture(editTree?: (tree: string) => void, recordedPlan?: Plan, sourceRepo = repo, inputCommit?: string) {
   const root = scratch()
-  const commit = inputCommit ?? fixtureGit(sourceRepo, root, 'rev-parse', 'HEAD'), tree = archiveCommit(sourceRepo, commit, root)
+  const commit = inputCommit ?? fixtureGit(sourceRepo, root, 'rev-parse', 'HEAD'), tree = archiveFixtureCopy(sourceRepo, commit, root)
   editTree?.(tree)
   const archived = await commitModules(tree)
   const p = recordedPlan ? { ...recordedPlan, commit } : makePlan(tree, archived, { commit, latest: '2.1.999', parts: [...PARTS], model: 'fixture/model', aiModel: 'fixture/ai', baseUrl: 'https://example.invalid' })
@@ -1405,16 +1475,22 @@ async function candidateFixture(edit?: (tree: string, dist: string) => void, opt
   for (const name of CANDIDATE_FILES.filter(name => optional || ['agent-director', 'client.tgz'].includes(name))) {
     writeFileSync(join(dist, name), `inert candidate fixture: ${name}\n`)
   }
-  // Different bytes from the checkout prove the script comes from the commit.
-  for (const name of ['docker/ad-candidate-overlay.sh', 'tests/integration/fixtures/install-candidate-client.sh']) {
-    writeFileSync(join(tree, name), readFileSync(join(tree, name), 'utf8') + '\n# archived candidate fixture\n')
+  const seed = committedFixtureSeed('candidate overlay', f.commit, base => {
+    // Different bytes from the checkout prove the script comes from the commit.
+    for (const name of ['docker/ad-candidate-overlay.sh', 'tests/integration/fixtures/install-candidate-client.sh']) {
+      writeFileSync(join(base, name), readFileSync(join(base, name), 'utf8') + '\n# archived candidate fixture\n')
+    }
+    cpSync(join(repo, 'scripts/sched-lanes'), join(base, 'scripts/sched-lanes'), { recursive: true })
+  })
+  // driverFixture already copied this commit's archive. Overlay only the kit,
+  // two marker files and independent git metadata from the committed seed.
+  copyFixtureSeed(join(seed, 'tree', '.git'), join(tree, '.git'))
+  for (const name of ['docker/ad-candidate-overlay.sh', 'tests/integration/fixtures/install-candidate-client.sh', 'scripts/sched-lanes']) {
+    cpSync(join(seed, 'tree', name), join(tree, name), { recursive: true })
   }
-  cpSync(join(repo, 'scripts/sched-lanes'), join(tree, 'scripts/sched-lanes'), { recursive: true })
   edit?.(tree, dist)
   const home = join(root, 'git-home'); mkdirSync(home)
-  fixtureGit(tree, home, 'init', '-q'); configureFixtureGit(tree, home)
-  fixtureGit(tree, home, 'add', '.'); fixtureGit(tree, home, 'commit', '-q', '-m', 'candidate overlay fixture')
-  const commit = fixtureGit(tree, home, 'rev-parse', 'HEAD')
+  const commit = commitFixtureVariant(tree, home, 'candidate overlay')
   const driver: typeof import('../scripts/sched-lanes/sched-lanes.ts') = await import(join(tree, 'scripts/sched-lanes/sched-lanes.ts'))
   const calls: string[] = [], scheduler: Scheduler = {
     async submit() { calls.push('submit'); throw new Error('candidate fixture forbids scheduler') },
@@ -2577,28 +2653,21 @@ const TEN_GATE_FILES = [
   'test-71-fmk-real-memory.sh',
 ]
 const GATE_DISK_REFUSAL = 'Heavy inventory disk closure drift: missing, unlisted or unsafe script'
-let cachedTenGateFixture: { root: string; tree: string; commit: string } | undefined
-afterAll(() => { if (cachedTenGateFixture) rmSync(cachedTenGateFixture.root, { recursive: true, force: true }) })
 function tenGateFixture() {
-  if (cachedTenGateFixture) return cachedTenGateFixture
   // Keep the committed source until file teardown; each case edits its own
   // fresh archive, so no mutated matrix/module state is shared between tests.
-  const root = mkdtempSync(join(tmpdir(), 'sched-lanes-ten-gate-')), home = join(root, 'git-home')
-  mkdirSync(home)
-  const tree = archiveCommit(repo, NINE_GATE_COMMIT, root)
-  editMatrix(tree, "'downgrade'] as const", "'downgrade', 'memory'] as const")
-  editMatrix(tree, 'Expected exactly nine Claude real gate scripts', 'Expected exactly ten Claude real gate scripts')
-  cpSync(join(tree, 'tests/integration', TEN_GATE_FILES[0]!), join(tree, 'tests/integration', TEN_GATE_FILES[9]!))
-  cpSync(join(repo, 'scripts/sched-lanes'), join(tree, 'scripts/sched-lanes'), { recursive: true })
-  fixtureGit(tree, home, 'init', '-q'); configureFixtureGit(tree, home)
-  fixtureGit(tree, home, 'add', '.'); fixtureGit(tree, home, 'commit', '-q', '-m', 'ten-gate fixture')
-  const commit = fixtureGit(tree, home, 'rev-parse', 'HEAD')
-  cachedTenGateFixture = { root, tree, commit }
-  return cachedTenGateFixture
+  const root = committedFixtureSeed('ten-gate', NINE_GATE_COMMIT, tree => {
+    editMatrix(tree, "'downgrade'] as const", "'downgrade', 'memory'] as const")
+    editMatrix(tree, 'Expected exactly nine Claude real gate scripts', 'Expected exactly ten Claude real gate scripts')
+    cpSync(join(tree, 'tests/integration', TEN_GATE_FILES[0]!), join(tree, 'tests/integration', TEN_GATE_FILES[9]!))
+    cpSync(join(repo, 'scripts/sched-lanes'), join(tree, 'scripts/sched-lanes'), { recursive: true })
+  })
+  const tree = join(root, 'tree'), commit = fixtureGit(tree, join(root, 'git-home'), 'rev-parse', 'HEAD')
+  return { root, tree, commit }
 }
 async function gateArchive(inputCommit?: string, edit?: (tree: string) => void) {
   const source = inputCommit ? { tree: repo, commit: inputCommit } : tenGateFixture()
-  const { commit } = source, output = scratch(), tree = archiveCommit(source.tree, commit, output)
+  const { commit } = source, output = scratch(), tree = archiveFixtureCopy(source.tree, commit, output)
   edit?.(tree)
   const archived = await commitModules(tree)
   const inputs = { commit, latest: '2.1.999', parts: [...PARTS], model: 'fixture/model', aiModel: 'fixture/ai', baseUrl: 'https://example.invalid' }
@@ -2861,13 +2930,13 @@ describe('extra real gate inventory regression', () => {
 // b.feo gap 3a. The input commit is fixed independently of the kit under test.
 // Every ref/index/object write is inside this disposable repository.
 async function refusalFixture(edit?: (tree: string) => void) {
-  const root = scratch(), home = join(root, 'git-home'); mkdirSync(home)
-  const tree = archiveCommit(repo, '864c2aacfbda8209a4cf456245c1688aa2472d46', root)
-  cpSync(join(repo, 'scripts/sched-lanes'), join(tree, 'scripts/sched-lanes'), { recursive: true })
+  const seed = committedFixtureSeed('refusal', NINE_GATE_COMMIT, tree => {
+    cpSync(join(repo, 'scripts/sched-lanes'), join(tree, 'scripts/sched-lanes'), { recursive: true })
+  })
+  const root = scratch(); copyFixtureSeed(seed, root)
+  const home = join(root, 'git-home'), tree = join(root, 'tree')
   edit?.(tree)
-  fixtureGit(tree, home, 'init', '-q'); configureFixtureGit(tree, home)
-  fixtureGit(tree, home, 'add', '.'); fixtureGit(tree, home, 'commit', '-q', '-m', 'refusal fixture')
-  const commit = fixtureGit(tree, home, 'rev-parse', 'HEAD'), output = join(root, 'run')
+  const commit = commitFixtureVariant(tree, home, 'refusal'), output = join(root, 'run')
   const driver: typeof import('../scripts/sched-lanes/sched-lanes.ts') = await import(join(tree, 'scripts/sched-lanes/sched-lanes.ts'))
   const calls: string[] = [], scheduler = forbiddenScheduler(calls)
   return { root, tree, output, driver, commit, calls, scheduler }

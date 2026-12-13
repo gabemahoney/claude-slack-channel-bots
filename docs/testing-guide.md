@@ -15,6 +15,12 @@ Test `scripts/sched-lanes/` with `tests/sched-lanes.test.ts`: clean archived
 contexts, constants-derived per-container coverage, the reviewed inventory
 floor, archived disk closure, derived count reports, fixed planning-refusal
 reasons, fake scheduler and SSH/SCP adapters, submit-once host lanes, strict failure merge and retained evidence.
+Fixture archives and committed bases in this file are immutable seeds shared
+by input commit. Each case gets independent writable files and Git metadata;
+edited commits are cached by staged tree identity. File teardown checks seed
+build counts and unchanged seed digests, then removes the seeds. Keep the real
+archive, pack, context and digest calls being asserted inside each case.
+
 Cover the exact Local Test 75 partition, saved-Plan missing/duplicate/overlap
 refusals, complete integration coverage and historical numeric-classification
 control. No unit test calls the real scheduler, SSH, Docker or model network.
