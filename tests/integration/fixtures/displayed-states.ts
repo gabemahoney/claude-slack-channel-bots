@@ -221,17 +221,31 @@ async function observeState(expected: string) {
   evidence('get-status', { session_id: session, get: projection(row), status: projection(status) })
   return row
 }
+/** agent-director 0.20 (b.qzj): list rows are Light Rows with no cwd or
+ * tmux_session_name; read those of the listed rows with get-many on their ids,
+ * at most get-many's default Id Cap (20) per call. Every listed id must have a row. */
+async function listedDetails(rows: any[]): Promise<Map<string, any>> {
+  const out = new Map<string, any>()
+  const ids = rows.map(row => row.instance_id)
+  for (let i = 0; i < ids.length; i += 20) {
+    const many = capture(await raw.getMany({ instance_ids: ids.slice(i, i + 20) }))
+    assert.deepEqual(many.not_found, [], 'a listed row has no get-many record')
+    for (const row of many.spawns) out.set(row.instance_id, row)
+  }
+  return out
+}
 async function observeList(client: any, state: string, expected: { state: string; displayed_state?: string } | null) {
   await read()
   const rows = capture(await client.list({ state: [state], label: ['service=cscb', `persona=${key}`] })).spawns
   assertListStates(rows, expected)
+  const details = await listedDetails(rows)
   for (const row of rows) {
     assert.equal(row.instance_id, instance)
     assert.equal(row.agent, 'claude')
-    assert.equal(row.cwd, work)
+    assert.equal(details.get(row.instance_id)!.cwd, work)
     assert.equal(row.labels.persona, key)
     assert.equal(row.labels.service, 'cscb')
-    assert.equal(row.tmux_session_name, initial.tmux_session_name)
+    assert.equal(details.get(row.instance_id)!.tmux_session_name, initial.tmux_session_name)
   }
   await read() // list has no session_id; bracket it with the same live get identity
   evidence('list', { session_id: session, client: client === raw ? 'unnormalized' : 'production-normalized', filter: state,
@@ -322,13 +336,14 @@ try {
         if (!allowEmpty || result.spawns.length > 0) {
           assertListStates(result.spawns, expectedState === null ? null : { state: expectedState })
         }
+        const details = await listedDetails(result.spawns)
         for (const row of result.spawns) {
           assert.equal(row.instance_id, instance)
           assert.equal(row.labels.persona, key)
           assert.equal(row.labels.service, 'cscb')
           assert.equal(row.agent, 'claude')
-          assert.equal(row.cwd, work)
-          assert.equal(row.tmux_session_name, initial.tmux_session_name)
+          assert.equal(details.get(row.instance_id)!.cwd, work)
+          assert.equal(details.get(row.instance_id)!.tmux_session_name, initial.tmux_session_name)
         }
         await read()
         listDone++

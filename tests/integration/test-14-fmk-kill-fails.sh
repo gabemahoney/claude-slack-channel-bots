@@ -782,10 +782,22 @@ t14_proc_gone() {
 # of the stub outside tmux, such as a version probe) is no worker; one still
 # running then fails, with its command line and its parent's.
 t14_check_workers_have_rows() {
-    local step="$1" min="$2" workers pid session what n=0
+    local step="$1" min="$2" workers pid session what n=0 listed sessions="" i
+    local -a ids=()
     workers="$(t14_stub_workers)" || fail "${step}: could not read the stub workers"
     ad_capture list
     [[ "${AD_RC}" == 0 ]] || fail "${step}: harness list exited ${AD_RC}: $(tr '\n' ' ' < "${AD_ERR}")"
+    # agent-director 0.20 (b.qzj): list rows are Light Rows with no
+    # tmux_session_name, so read each listed row's session with get-many on
+    # the listed ids, at most get-many's default Id Cap (20) per call.
+    listed="$(jq -r '.spawns[].instance_id' "${AD_OUT}")" || fail "${step}: could not read the harness list's ids"
+    [[ -z "${listed}" ]] || mapfile -t ids <<< "${listed}"
+    for (( i = 0; i < ${#ids[@]}; i += 20 )); do
+        ad_capture get-many "${ids[@]:i:20}"
+        [[ "${AD_RC}" == 0 ]] || fail "${step}: harness get-many exited ${AD_RC}: $(tr '\n' ' ' < "${AD_ERR}")"
+        sessions+="$(jq -r '.spawns[] | .tmux_session_name // empty' "${AD_OUT}")"$'\n' \
+            || fail "${step}: could not read the listed rows' tmux sessions"
+    done
     while read -r pid session; do
         [[ -n "${pid}" ]] || continue
         if [[ "${session}" == - ]]; then
@@ -796,7 +808,7 @@ t14_check_workers_have_rows() {
             fi
         fi
         n=$(( n + 1 ))
-        jq -e --arg s "${session}" 'any(.spawns[]; .tmux_session_name == $s)' "${AD_OUT}" > /dev/null \
+        grep -qxF -- "${session}" <<< "${sessions}" \
             || fail "${step}: stub worker ${pid} runs in session ${session}, which no row of the harness's list records"
     done <<< "${workers}"
     (( n >= min )) || fail "${step}: ${n} stub worker(s) found running, fewer than the ${min} the leg knows run"
