@@ -3448,7 +3448,7 @@ export async function main(): Promise<void> {
       threadMemory?.setCompactionObserver(undefined)
     }
   }
-  // Before every Launch Call: the Launch Call's Persona Prompt File, from
+  // Before every product Launch (covered recovery skips preparation): its Persona Prompt File, from
   // that Persona's Effective prompt keys, and the Shared Prompt File, from
   // the reload controller's applied top-level prompt keys (never the
   // start-time configInEffect values), read at each call. Spawns name the
@@ -3459,8 +3459,8 @@ export async function main(): Promise<void> {
     removeLegacyReplyHooks,
     log: line => console.error(line),
   }))
-  // The Shared Prompt File once at start, from the start's applied
-  // configuration. A failure is local; every launch writes it again and fails closed.
+  // Initialize the Shared Prompt File only when missing. Retain existing bytes
+  // for covered recovery; genuine Launches still refresh it and fail closed.
   try {
     writeSharedPromptFile(start.config, STATE_DIR)
   } catch (err) {

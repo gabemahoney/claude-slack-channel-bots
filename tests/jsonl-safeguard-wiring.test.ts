@@ -216,7 +216,7 @@ describe('server.ts removes legacy hooks without installing a pre-launch hook', 
     expect(SERVER_CODE).not.toMatch(/\bprepare(?:BotSystemPrompt|SystemPrompt)\b/)
   })
 
-  test('writes the Shared Prompt File at start from the start\'s applied config, after the start assignment and before the bring-up', () => {
+  test('initializes a missing Shared Prompt File at start from the start\'s applied config, after the start assignment and before the bring-up', () => {
     const { outcome, assignAt } = startResolution(SERVER_CODE)
     const writeAt = callsOf('writeSharedPromptFile')
     expect(writeAt).toHaveLength(1)

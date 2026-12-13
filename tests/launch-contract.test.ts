@@ -19,10 +19,20 @@ import { writeAgentDirectorConfig } from './test-helpers/ad-settings.ts'
 import { personaPromptFileOversizedLine } from '../src/bot-system-prompt.ts'
 import { buildSpawnParams, _setConfigDirFs, _resetConfigDirFs } from '../src/session-manager.ts'
 import { getFailureCount } from '../src/backoff.ts'
-import { errSpawnDeniedFlag, errTmuxSessionCreate, errTmuxUnresponsiveLaunchTimeout } from './test-helpers/agent-director-stub.ts'
+import {
+  AgentDirectorError, ErrReservedEnvKey, ErrCwdMissing, ErrCwdNotAPath, ErrRelayModeInvalid,
+  ErrAgentMissing, ErrAgentInvalid, ErrAgentArgsMismatch, ErrPermissionsUnsupported,
+  ErrExperimentalAgentDisabled, ErrAgentCapabilityUnsupported, ErrModelMissing, ErrHostCredentialMissing,
+  ErrTmuxSessionNameEmpty, ErrTmuxSessionNameInvalid, ErrTmuxSessionNameTooLong,
+  ErrTemplateNotFound, ErrTemplateMalformed, ErrTemplateNameUnsafe, ErrTemplateAgentMissing,
+  ErrClientClosed, ErrBunVersionTooOld, ErrCallerCwdUnreachable,
+  ErrSystemInstallNotFound, ErrSystemInstallTooOld, ErrSystemInstallUnreachable, ErrSystemInstallDisappeared,
+  ErrStoreOpen, ErrSchemaMismatch, ErrSchemaMigrationRequired, ErrOldLayout, ErrUnknownVerb, ErrInternal,
+} from '../src/agent-director-errors.ts'
+import { errSpawnDeniedFlag, errTmuxSessionCreate, errTmuxUnresponsiveLaunchTimeout, errCallTimeout, errCwdNotFound } from './test-helpers/agent-director-stub.ts'
 import { createDeliveryLifecycle } from '../src/delivery-lifecycle.ts'
 import { runEnabledReconnectBranch } from './test-helpers/covered-reconnect.ts'
-import { COVERED_AD_VERSION } from './test-helpers/agent-director-versions.ts'
+import { COVERED_AD_VERSION, BELOW_CLIENT_MIN_VERSION, CLIENT_MIN_VERSION } from './test-helpers/agent-director-versions.ts'
 import { join } from 'node:path'
 import { type SpawnParams, type GetResult, type ResumeParams } from 'agent-director'
 import { buildTemplateParams, buildPersonaAgentArgs, deriveMemoryReadAllowRule, EFFORT_ARG_PREFIX, MODEL_ARG_PREFIX } from '../src/agent-director-template.ts'
@@ -33,7 +43,8 @@ import { LIVENESS_DEAD_ROW_ENDED } from '../src/liveness-reading.ts'
 import { CONFIG_DIR_LABEL_PREFIX, EFFORT_LABEL_KEY, EFFORT_LABEL_PREFIX, effortLabelValue, MODEL_LABEL_KEY, MODEL_LABEL_PREFIX, modelLabelValue, PERSONA_LABEL_PREFIX, personaInstanceId, personaSpawnEnv, personaTmuxSessionName, SERVICE_LABEL, personaPromptFilePath } from '../src/persona-identity.ts'
 import { REPLY_TOOL_PREALLOWED_LABEL } from '../src/reply-reminder.ts'
 import { TAG_DESCRIPTION } from '../src/tag-description.ts'
-import { _forceResumeForPersona, _forceReuseSpawnForPersona, compareRowToPersona, launchSession, setSystemPromptPreparer, launchForLiveRowSequence } from '../src/session-manager.ts'
+import { _forceResumeForPersona, _forceReuseSpawnForPersona, compareRowToPersona, launchSession, setSystemPromptPreparer, launchForLiveRowSequence, setDeliveryPersonaLookup, spawnForPersona, plainSpawnOutcomeAt, reconnectMcpWithCause } from '../src/session-manager.ts'
+import { _setDeliveryLifecycle } from '../src/server.ts'
 import { collided, makeRecoveryHarness, personaOf, personaRow, type RecoveryHarness, type RecoveryHarnessOptions, type RecoveryStubScript, launchThroughSequence, retryNow, scriptLiveRowElsewhere } from './test-helpers/recovery-harness.ts'
 import { cannedErr, cannedStatusResult, errInstanceIdCollision, errNoSessionId, errSpawnNotFound, type PersonaGetResultOverrides, cannedOk, errTmuxSessionConflict, errTmuxUnresponsive, STUB_TMUX_SESSION_NAME } from './test-helpers/agent-director-stub.ts'
 import type { PersonaSpec } from './test-helpers/persona-config.ts'
@@ -114,7 +125,7 @@ function readIfThere(path: string): string | undefined {
   return existsSync(path) ? readFileSync(path, 'utf8') : undefined
 }
 
-/** One Launch Call as agent-director received it (a plain `spawn`, a `reuse` spawn or a `resume`), with both prompt files as they were at that moment. */
+/** One AD call with the persona file and the shared bytes published before its answer (retained bytes on a speculative plain spawn). */
 interface CallSnapshot { verb: 'spawn' | 'reuse' | 'resume'; key: string; personaFile: string | undefined; sharedFile: string | undefined }
 
 /** Record, at each `spawn` and `resume`, the key and both of its prompt files' contents, before the stub answers. */
@@ -265,7 +276,12 @@ describe('per-call agent_args and allow on every plain and reuse spawn; every re
       if (plain !== undefined) expect(reuse).toEqual({ ...plain, reuse_finished: true })
     }
     expect(h.stub.calls.resumeCalls).toEqual(path.calls.filter(verb => verb === 'resume').map(() => ({ instance_id: personaInstanceId(p) })))
-    expect(snapshots).toEqual(path.calls.map(verb => ({ verb, key: p, personaFile: TAG_DESCRIPTION, sharedFile: TAG_DESCRIPTION })))
+    expect(snapshots.map(call => ({ verb: call.verb, key: call.key, personaMatches: call.personaFile === TAG_DESCRIPTION })))
+      .toEqual(path.calls.map(verb => ({ verb, key: p, personaMatches: true })))
+    // Plain spawns retain shared output until AD answers; genuine resume/reuse
+    // calls still publish it before AD can read the earlier conversation's args.
+    for (const call of snapshots.filter(call => call.verb !== 'spawn')) expect(call.sharedFile === TAG_DESCRIPTION).toBe(true)
+    expect(readIfThere(botSystemPromptPath(h.stateDir)) === TAG_DESCRIPTION).toBe(true)
     expect(h.stub.calls.deleteCalls).toEqual([])
   })
 
@@ -414,9 +430,10 @@ describe('Codex actual launch contracts', () => {
     const spawnSnapshots = snapshots.filter(call => call.verb !== 'resume')
     for (let i = 0; i < expected.length; i++) {
       const settings = parse(expected[i]!.agent_args!.filter(arg => arg.startsWith('--config=')).map(arg => arg.slice('--config='.length)).join('\n'))
-      expect(spawnSnapshots[i]!.personaFile).toBe(settings.developer_instructions as string)
-      expect(spawnSnapshots[i]!.sharedFile).toBe(TAG_DESCRIPTION)
+      expect(spawnSnapshots[i]!.personaFile === settings.developer_instructions).toBe(true)
+      if (spawnSnapshots[i]!.verb !== 'spawn') expect(spawnSnapshots[i]!.sharedFile === TAG_DESCRIPTION).toBe(true)
     }
+    expect(readIfThere(botSystemPromptPath(h.stateDir)) === TAG_DESCRIPTION).toBe(true)
     // Both agents coexist; no Codex overrides leak into the sibling Claude call.
     h.stub.client.spawn = spawn
     h.script({})
@@ -757,6 +774,253 @@ describe('a spawn names the Persona Prompt File under the installed preparer\'s 
   })
 })
 
+describe('b.wnx speculative spawn collision before covered recovery', () => {
+  /** Two materialized personas and a real speculative writer, with distinct source revisions. */
+  function sharedOverlapCase() {
+    const h = build(), [a, b] = h.keys as [string, string]
+    const operator = join(h.home, 'overlap-shared.md'), shared = botSystemPromptPath(h.stateDir)
+    const versions = ['shared instructions v1', 'shared instructions v2', 'shared instructions v3']
+    writeFileSync(operator, versions[0]!)
+    Object.assign(h.config, { system_prompt_mode: 'append', append_system_prompt_file: operator })
+    const prepare = createLaunchPromptPreparer({ appliedConfig: () => h.config, stateDir: h.stateDir,
+      removeLegacyReplyHooks: () => {}, log: line => h.errors.push(line) })
+    prepare(personaOf(h, a)); prepare(personaOf(h, b))
+    const before = readFileSync(shared)
+    setSystemPromptPreparer(prepare)
+    const collisions: string[] = []
+    // Stop at the collision continuation so no later Launch masks the shared result.
+    const drive = (key: string, isStartup = true) => plainSpawnOutcomeAt({ persona: personaOf(h, key), config: h.config,
+      isStartup, ref: key, what: 'spawn', lastRead: undefined,
+      spawnedLine: () => `[slack] overlap launch persona=${key}`,
+      collided: async () => { collisions.push(key); return 'collision' as const },
+    })
+    const update = (revision: 1 | 2) => {
+      writeFileSync(operator, versions[revision]!)
+      // Expected composition, independent of whether the candidate is published yet.
+      return Buffer.from(`${TAG_DESCRIPTION}\n\n${versions[revision]}`)
+    }
+    return { h, a, b, shared, before, collisions, drive, update }
+  }
+
+  test.each(['capture', 'restore'] as const)('%s failure stops before the collision ladder reads a row and arms the prompt retry', async failure => {
+    const h = build(), p = h.keys[0]!, persona = personaOf(h, p)
+    installPreparer(h)
+    const prepare = createLaunchPromptPreparer({ appliedConfig: () => h.config, stateDir: h.stateDir,
+      removeLegacyReplyHooks: () => {}, log: () => {} })
+    prepare(persona)
+    const path = personaPromptFilePath(h.stateDir, p)
+    const shared = botSystemPromptPath(h.stateDir)
+    const beforeShared = readFileSync(shared)
+    const blockRestore = () => { rmSync(path); mkdirSync(path) }
+    if (failure === 'capture') blockRestore()
+    h.script({ spawnFn: () => { blockRestore(); throw errInstanceIdCollision() } })
+
+    expect(await h.launch(p)).toEqual({ key: p, action: 'retrying' })
+    expect(h.stub.calls.spawnCalls).toHaveLength(failure === 'capture' ? 0 : 1)
+    expect([h.stub.calls.getCalls, h.stub.calls.resumeCalls, h.stub.calls.killCalls]).toEqual([[], [], []])
+    expect(h.triggers).toEqual([{ key: p, kind: 'system-prompt-unwritable' }])
+    expect(h.controller.isArmed(p)).toBe(true)
+    expect(h.errors.filter(line => line.includes('system-prompt-unwritable'))).toHaveLength(1)
+    expect(readFileSync(shared).equals(beforeShared)).toBe(true)
+    expect(h.notices).toEqual([])
+  })
+
+  test.each([['startup', true], ['delayed bring-up', false]] as const)('%s collision restores both prior prompt files and retains them at covered resume', async (_route, isStartup) => {
+    const h = build(), p = h.keys[0]!, persona = personaOf(h, p)
+    const own = join(h.home, 'collision-own.md'), shared = join(h.home, 'collision-shared.md')
+    writeFileSync(own, 'own instructions v1'); writeFileSync(shared, 'shared instructions v1')
+    Object.assign(persona, { system_prompt_mode: 'append', append_system_prompt_file: own,
+      own_settings: { ...persona.own_settings, append_system_prompt_file: true, system_prompt_mode: true } })
+    Object.assign(h.config, { system_prompt_mode: 'append', append_system_prompt_file: shared })
+    const prepare = createLaunchPromptPreparer({ appliedConfig: () => h.config, stateDir: h.stateDir,
+      removeLegacyReplyHooks: () => {}, log: line => preparerLog.push(line) })
+    prepare(persona)
+    setSystemPromptPreparer(prepare)
+    const paths = [personaPromptFilePath(h.stateDir, p), botSystemPromptPath(h.stateDir)]
+    const before = paths.map(path => readFileSync(path))
+    const retained = () => paths.map((path, index) => readFileSync(path).equals(before[index]!))
+    writeFileSync(own, 'own instructions v2'); writeFileSync(shared, 'shared instructions v2')
+
+    const life = createDeliveryLifecycle({ clock: h.clock })
+    _setDeliveryLifecycle(life)
+    setDeliveryPersonaLookup(key => personaOf(h, key), () => h.config)
+    const row = personaRow(h, p, { state: 'waiting', busy_send: 'covered', session_id: 'retained-conversation' })
+    let paused = false
+    const afterCollision: boolean[][] = []
+    let atResume: boolean[] | undefined
+    h.script({ binaryVersion: COVERED_AD_VERSION,
+      spawnQueue: [cannedErr(errInstanceIdCollision())],
+      getFn: () => { afterCollision.push(retained()); return { ...row, state: paused ? 'ended' : 'waiting' } },
+      statusResult: cannedStatusResult({ state: 'waiting' }),
+      pauseFn: () => { paused = true; return {} },
+      resumeFn: () => { atResume = retained(); return { instance_id: row.instance_id } },
+    })
+    try {
+      await spawnForPersona(persona, h.config, isStartup)
+      await h.settle()
+      expect(h.stub.calls.spawnCalls).toHaveLength(1)
+      expect(h.stub.calls.spawnCalls[0]!.reuse_finished).toBeUndefined()
+      expect(h.stub.calls.pauseCalls).toEqual([{ instance_id: row.instance_id, only_if_waiting: true }])
+      expect(h.stub.calls.resumeCalls).toEqual([{ instance_id: row.instance_id }])
+      expect(h.stub.calls.sendKeysCalls).toEqual([]); expect(h.stub.calls.killCalls).toEqual([])
+      expect(h.notices).toEqual([])
+      // The first collision read is before covered recovery can prepare anything.
+      // Boolean byte comparisons keep prompt text out of assertion/error output.
+      expect({ afterCollision: afterCollision[0], atResume, afterRecovery: retained() }).toEqual({
+        afterCollision: [true, true], atResume: [true, true], afterRecovery: [true, true],
+      })
+    } finally {
+      await life.stop(); _setDeliveryLifecycle(undefined); setDeliveryPersonaLookup(() => undefined)
+    }
+  })
+
+  test.each(['neither', 'first', 'second'] as const)('overlapping speculative spawns, %s succeeds: collisions retain the original shared bytes or the genuine Launch update', async succeeds => {
+    const { h, a, b, shared, before, collisions, drive, update } = sharedOverlapCase()
+    const gates = [a, b].map(() => ({ entered: Promise.withResolvers<void>(), answer: Promise.withResolvers<ReturnType<typeof cannedSpawnResult> | Error>() }))
+    h.script({ spawnFn: async params => {
+      const gate = gates[[a, b].findIndex(key => personaInstanceId(key) === params.instance_id)]
+      if (!gate) throw new Error('unexpected overlap spawn instance')
+      gate.entered.resolve()
+      return gate.answer.promise
+    } })
+    const pending: Promise<unknown>[] = []
+    try {
+      const firstCandidate = update(1)
+      const first = drive(a); pending.push(first)
+      await gates[0]!.entered.promise
+      const secondCandidate = update(2)
+      const second = drive(b); pending.push(second)
+      await gates[1]!.entered.promise
+
+      if (succeeds === 'second') {
+        // The later successful sibling must survive the earlier probe's rollback.
+        gates[1]!.answer.resolve(cannedSpawnResult(personaInstanceId(b)))
+        expect(await second).toEqual({ key: b, action: 'spawned' })
+        gates[0]!.answer.resolve(errInstanceIdCollision())
+        expect(await first).toBe('collision')
+      } else {
+        // Required all-refused order: A prepares, B prepares, A collides, B collides.
+        gates[0]!.answer.resolve(succeeds === 'first' ? cannedSpawnResult(personaInstanceId(a)) : errInstanceIdCollision())
+        expect(await first).toEqual(succeeds === 'first' ? { key: a, action: 'spawned' } : 'collision')
+        gates[1]!.answer.resolve(errInstanceIdCollision())
+        expect(await second).toBe('collision')
+      }
+      expect(h.stub.calls.spawnCalls.map(params => params.instance_id)).toEqual([personaInstanceId(a), personaInstanceId(b)])
+      expect(h.stub.calls.spawnCalls.map(params => params.reuse_finished)).toEqual([undefined, undefined])
+      expect(collisions).toEqual(succeeds === 'neither' ? [a, b] : [succeeds === 'first' ? b : a])
+      expect([h.stub.calls.getCalls, h.stub.calls.resumeCalls, h.stub.calls.killCalls, h.stub.calls.sendKeysCalls]).toEqual([[], [], [], []])
+      const expected = succeeds === 'neither' ? before : succeeds === 'first' ? firstCandidate : secondCandidate
+      expect(readFileSync(shared).equals(expected)).toBe(true)
+    } finally {
+      for (const gate of gates) gate.answer.resolve(errInstanceIdCollision())
+      await Promise.allSettled(pending)
+    }
+  })
+
+  type OutcomeCase = [string, () => unknown, boolean, boolean]
+  const preflightCases: OutcomeCase[] = [
+    ErrReservedEnvKey, ErrCwdMissing, ErrCwdNotAPath, ErrRelayModeInvalid,
+    ErrAgentMissing, ErrAgentInvalid, ErrAgentArgsMismatch, ErrPermissionsUnsupported,
+    ErrExperimentalAgentDisabled, ErrAgentCapabilityUnsupported, ErrModelMissing, ErrHostCredentialMissing,
+    ErrTmuxSessionNameEmpty, ErrTmuxSessionNameInvalid, ErrTmuxSessionNameTooLong,
+    ErrTemplateNotFound, ErrTemplateMalformed, ErrTemplateNameUnsafe, ErrTemplateAgentMissing,
+    ErrStoreOpen, ErrSchemaMismatch, ErrSchemaMigrationRequired, ErrOldLayout, ErrUnknownVerb,
+  ].map(ErrorType => [ErrorType.name, () => new ErrorType('spawn', ErrorType.name, 'fixture preflight refusal'), false, false])
+  test.each<OutcomeCase>([
+    ['DIRECTORY refusal', () => errCwdNotFound(), false, false],
+    ['forbidden-argument preflight refusal', () => errSpawnDeniedFlag(), false, false],
+    ...preflightCases,
+    ['ErrClientClosed', () => new ErrClientClosed(), false, false],
+    ['ErrBunVersionTooOld', () => new ErrBunVersionTooOld('0.0.0', '99.0.0'), false, false],
+    ['ErrCallerCwdUnreachable', () => new ErrCallerCwdUnreachable('/fixture-missing'), false, false],
+    ['ErrSystemInstallNotFound', () => new ErrSystemInstallNotFound([]), false, false],
+    ['ErrSystemInstallTooOld', () => new ErrSystemInstallTooOld(BELOW_CLIENT_MIN_VERSION, CLIENT_MIN_VERSION, '/fixture-ad'), false, false],
+    ['ErrSystemInstallUnreachable', () => new ErrSystemInstallUnreachable('/fixture-ad', 'not-executable'), false, false],
+    ['ErrSystemInstallDisappeared', () => new ErrSystemInstallDisappeared('spawn', '/fixture-ad'), false, false],
+    ['unknown timeout', () => errCallTimeout('spawn'), true, false],
+    ['unknown native internal error', () => new ErrInternal('spawn', 'ErrInternal', 'fixture unknown outcome'), true, false],
+    ['unknown error named like a refusal', () => new AgentDirectorError('spawn', 'ErrSpawnDeniedFlag', 'fixture unknown outcome'), true, false],
+    ['untyped failure after invocation', () => new Error('fixture native call failure'), true, false],
+    ['local payload exception before invocation', () => new Error('fixture local payload failure'), false, true],
+    ['local timeout exception before invocation', () => errCallTimeout('spawn'), false, true],
+  ])('a %s plain-spawn outcome retains or publishes its private shared candidate', async (_outcome, error, publishes, local) => {
+    const { h, a, shared, before, collisions, drive, update } = sharedOverlapCase()
+    const candidate = update(1)
+    const failure = error()
+    if (local) Object.defineProperty(personaOf(h, a), 'model', { get: () => { throw failure }, configurable: true })
+    let retainedAtCall: boolean | undefined
+    h.script({ spawnFn: () => {
+      retainedAtCall = readFileSync(shared).equals(before)
+      throw failure
+    } })
+    await drive(a, false)
+    if (local) {
+      expect(retainedAtCall).toBeUndefined()
+      expect(h.stub.calls.spawnCalls).toHaveLength(0)
+    } else {
+      expect(retainedAtCall).toBe(true)
+      expect(h.stub.calls.spawnCalls).toHaveLength(1)
+      expect(h.stub.calls.spawnCalls[0]!.instance_id).toBe(personaInstanceId(a))
+      expect(h.stub.calls.spawnCalls[0]!.reuse_finished).toBeUndefined()
+    }
+    expect(collisions).toEqual([])
+    expect([h.stub.calls.resumeCalls, h.stub.calls.killCalls, h.stub.calls.sendKeysCalls]).toEqual([[], [], []])
+    expect(readFileSync(shared).equals(publishes ? candidate : before)).toBe(true)
+  })
+
+  test.each(['collision', 'success'] as const)('a pending speculative writer ends in %s while a covered sibling recovers: preserve retained shared bytes or publish a genuine Launch', async outcome => {
+    const { h, a, b, shared, before, collisions, drive, update } = sharedOverlapCase()
+    const life = createDeliveryLifecycle({ clock: h.clock })
+    const entered = Promise.withResolvers<void>()
+    const answer = Promise.withResolvers<ReturnType<typeof cannedSpawnResult> | Error>()
+    let pending: ReturnType<typeof drive> | undefined
+    let answered = false, paused = false, pendingAtResume: boolean | undefined, retainedAtResume: boolean | undefined
+    // Model an earlier-release conversation whose retained native argument names shared.
+    const row: GetResult = { ...personaRow(h, b, { state: 'waiting', busy_send: 'covered', session_id: 'legacy-retained-conversation' }),
+      agent_args: ['--append-system-prompt-file', shared] }
+    _setDeliveryLifecycle(life)
+    setDeliveryPersonaLookup(key => personaOf(h, key), () => h.config)
+    h.script({ binaryVersion: COVERED_AD_VERSION,
+      spawnFn: async () => { entered.resolve(); const result = await answer.promise; answered = true; return result },
+      getFn: () => ({ ...row, state: paused ? 'ended' : 'waiting' }),
+      statusResult: cannedStatusResult({ state: 'waiting' }),
+      pauseFn: () => { paused = true; return {} },
+      resumeFn: () => {
+        pendingAtResume = !answered
+        retainedAtResume = readFileSync(shared).equals(before)
+        return { instance_id: row.instance_id }
+      },
+    })
+    try {
+      const candidate = update(1)
+      pending = drive(a, false)
+      await entered.promise
+      expect(await reconnectMcpWithCause(b, latchRowStateRead('waiting'))).toEqual({ outcome: 'ok' })
+      expect(pendingAtResume).toBe(true)
+      expect(h.stub.calls.pauseCalls).toEqual([{ instance_id: row.instance_id, only_if_waiting: true }])
+      expect(h.stub.calls.resumeCalls).toEqual([{ instance_id: row.instance_id }])
+      answer.resolve(outcome === 'collision' ? errInstanceIdCollision() : cannedSpawnResult(personaInstanceId(a)))
+      expect(await pending).toEqual(outcome === 'collision' ? 'collision' : { key: a, action: 'spawned' })
+      expect(h.stub.calls.spawnCalls.map(params => ({ instance_id: params.instance_id, reuse_finished: params.reuse_finished })))
+        .toEqual([{ instance_id: personaInstanceId(a), reuse_finished: undefined }])
+      expect(collisions).toEqual(outcome === 'collision' ? [a] : [])
+      expect([h.stub.calls.killCalls, h.stub.calls.sendKeysCalls, h.notices]).toEqual([[], [], []])
+      if (outcome === 'collision') {
+        const retainedAfterCollision = readFileSync(shared).equals(before)
+        expect({ retainedAtResume, retainedAfterCollision }).toEqual({ retainedAtResume: true, retainedAfterCollision: true })
+      } else {
+        // Decision D permits a genuine sibling Launch to advance shared. Assert
+        // publication after success, without pinning which bytes B saw earlier.
+        expect(readFileSync(shared).equals(candidate)).toBe(true)
+      }
+    } finally {
+      answer.resolve(errInstanceIdCollision())
+      if (pending) await Promise.allSettled([pending])
+      await life.stop(); _setDeliveryLifecycle(undefined); setDeliveryPersonaLookup(() => undefined)
+    }
+  })
+})
+
 describe('each Launch Call\'s own files are prepared before it (SR-4.1, SR-4.2)', () => {
   test.each(['spawn', 'reuse', 'resume'] as const)('%s: A\'s own file and B\'s inherited server-wide file, each in its own Persona Prompt File, and the top-level content in the Shared Prompt File, read again at the next call', async route => {
     const h = build(), [a, b] = h.keys as [string, string]
@@ -778,24 +1042,37 @@ describe('each Launch Call\'s own files are prepared before it (SR-4.1, SR-4.2)'
     installPreparer(h)
     const snapshots = snapshotEachCall(h)
     const launched = route === 'resume' ? 'resumed' : 'spawned'
+    const published: Array<string | undefined> = []
 
     expect((await h.launch(a)).action).toBe(launched)
+    published.push(readIfThere(botSystemPromptPath(h.stateDir)))
     expect((await h.launch(b)).action).toBe(launched)
+    published.push(readIfThere(botSystemPromptPath(h.stateDir)))
     writeFileSync(ownFile, 'A instruction 2')
     writeFileSync(serverFile, 'server instruction 2')
     expect((await h.launch(b)).action).toBe(launched)
+    published.push(readIfThere(botSystemPromptPath(h.stateDir)))
     expect((await h.launch(a)).action).toBe(launched)
+    published.push(readIfThere(botSystemPromptPath(h.stateDir)))
     await h.settle()
 
     const callsPerLaunch: Array<CallSnapshot['verb']> = route === 'spawn' ? ['spawn'] : ['spawn', route]
     const withText = (text: string): string => `${TAG_DESCRIPTION}\n\n${text}`
     const launchOf = (key: string, own: string, server: string) => callsPerLaunch.map(verb => ({ verb, key, personaFile: withText(own), sharedFile: withText(server) }))
-    expect(snapshots).toEqual([
+    const expected = [
       ...launchOf(a, 'A instruction 1', 'server instruction 1'),
       ...launchOf(b, 'server instruction 1', 'server instruction 1'),
       ...launchOf(b, 'server instruction 2', 'server instruction 2'),
       ...launchOf(a, 'A instruction 2', 'server instruction 2'),
-    ])
+    ]
+    expect(snapshots.map(call => ({ verb: call.verb, key: call.key }))).toEqual(expected.map(call => ({ verb: call.verb, key: call.key })))
+    expect(snapshots.map((call, i) => call.personaFile === expected[i]!.personaFile)).toEqual(expected.map(() => true))
+    const genuine = snapshots.filter(call => call.verb !== 'spawn'), expectedGenuine = expected.filter(call => call.verb !== 'spawn')
+    expect(genuine.map((call, i) => call.sharedFile === expectedGenuine[i]!.sharedFile)).toEqual(expectedGenuine.map(() => true))
+    expect({
+      aFirst: published[0] === withText('server instruction 1'), bFirst: published[1] === withText('server instruction 1'),
+      bSecond: published[2] === withText('server instruction 2'), aSecond: published[3] === withText('server instruction 2'),
+    }).toEqual({ aFirst: true, bFirst: true, bSecond: true, aSecond: true })
     for (const params of h.stub.calls.spawnCalls) expect(params.agent_args).toEqual(expectedAgentArgs(h, keyOfInstance(h, params.instance_id)))
   })
 })
@@ -808,9 +1085,13 @@ function failingWriter(h: RecoveryHarness, fails: (path: string, writingFor: str
   let writingFor: string | undefined
   return {
     writeFile: (path, content) => {
-      const key = h.keys.find(k => personaPromptFilePath(h.stateDir, k) === path)
+      // A speculative shared write is checked on a private temporary sibling.
+      // Target the same logical output so the fail-before-AD assertions remain.
+      const logicalPath = path.startsWith(`${botSystemPromptPath(h.stateDir)}.`) && path.endsWith('.tmp')
+        ? botSystemPromptPath(h.stateDir) : path
+      const key = h.keys.find(k => personaPromptFilePath(h.stateDir, k) === logicalPath)
       if (key !== undefined) writingFor = key
-      if (fails(path, writingFor)) throw Object.assign(new Error('injected write failure'), { code: 'EIO' })
+      if (fails(logicalPath, writingFor)) throw Object.assign(new Error('injected write failure'), { code: 'EIO' })
       writeFileSync(path, content)
     },
   }
@@ -854,7 +1135,9 @@ describe('a failed write of either file fails the Launch Call closed (SR-4.7)', 
 
     expect(await h.launch(p)).toEqual({ key: p, action: 'retrying' })
     expect(writes).toBe(2)
-    expect(readFileSync(failed, 'utf8')).toBe(TAG_DESCRIPTION)
+    // The collided speculative spawn restored prior absence. The real
+    // Launch's failed write must not resurrect that discarded preparation.
+    expect(existsSync(failed)).toBe(false)
     expect(h.stub.calls.spawnCalls).toHaveLength(1)
     expect(h.stub.calls.resumeCalls).toEqual([])
     expect(h.triggers).toEqual([{ key: p, kind: 'system-prompt-unwritable' }])

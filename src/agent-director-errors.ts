@@ -189,6 +189,20 @@ export const STORE_OPEN_ERR_NAMES = [
 
 export {
   AgentDirectorError,
+  ErrCallerCwdUnreachable,
+  ErrCwdMissing,
+  ErrCwdNotAPath,
+  ErrSpawnDeniedFlag,
+  ErrReservedEnvKey,
+  ErrAgentMissing,
+  ErrAgentInvalid,
+  ErrAgentArgsMismatch,
+  ErrPermissionsUnsupported,
+  ErrTmuxSessionNameEmpty,
+  ErrTmuxSessionNameInvalid,
+  ErrTmuxSessionNameTooLong,
+  ErrOldLayout,
+  ErrUnknownVerb,
   ErrExperimentalAgentDisabled,
   ErrAgentCapabilityUnsupported,
   ErrModelMissing,
@@ -237,5 +251,6 @@ export {
   ErrTemplateMalformed,
   ErrTemplateExists,
   ErrTemplateNotFound,
+  ErrTemplateAgentMissing,
   ErrTemplateNameUnsafe,
 } from 'agent-director'

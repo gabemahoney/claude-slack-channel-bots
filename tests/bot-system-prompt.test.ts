@@ -32,6 +32,8 @@ import {
   OPERATOR_PROMPT_FILE_NOT_REGULAR,
   PromptFileWriteError,
   botSystemPromptPath,
+  capturePromptFilesForCollision,
+  _resetPromptFileCollisions,
   openOperatorPromptFile,
   operatorPromptFileProblem,
   personaPromptFileUnreadableLine,
@@ -76,7 +78,7 @@ beforeEach(() => {
   stateDir = join(dir, 'state')
   fs.mkdirSync(stateDir)
 })
-afterEach(() => { fs.rmSync(dir, { recursive: true, force: true }) })
+afterEach(() => { _resetPromptFileCollisions(); fs.rmSync(dir, { recursive: true, force: true }) })
 
 /** An Operator Prompt File under the test's directory holding `content`. */
 function operatorFile(name: string, content: string): string {
@@ -764,7 +766,165 @@ describe('preparePersonaPromptFiles: writing both files', () => {
 // The server-start write (SR-4.5, SR-4.8)
 // ---------------------------------------------------------------------------
 
+describe('capturePromptFilesForCollision', () => {
+  function overlapFixture(initiallyPresent = true) {
+    const operator = operatorFile('overlap-operator.md', 'original')
+    const config = makeMultiPersonaConfig([{ name: 'alpha' }, { name: 'beta' }], dir,
+      { system_prompt_mode: 'append', append_system_prompt_file: operator })
+    const [a, b] = config.personas
+    const prepare = (persona: PromptFilePersona, context: Parameters<typeof preparePersonaPromptFiles>[4] = { verb: 'spawn' }) =>
+      preparePersonaPromptFiles(persona, sharedOf(config), stateDir, {}, context)
+    if (initiallyPresent) prepare(a!)
+    const probe = (persona: PromptFilePersona, text: string) => {
+      const capture = capturePromptFilesForCollision(stateDir, persona.key)
+      fs.writeFileSync(operator, text)
+      prepare(persona, { verb: 'spawn', retainSharedCandidate: capture.prepared })
+      return capture
+    }
+    return { a: a!, b: b!, operator, prepare, probe }
+  }
+
+  test.each([true, false])('reverse-order collisions retain original shared existence=%s', initiallyPresent => {
+    const f = overlapFixture(initiallyPresent)
+    const a = f.probe(f.a, 'candidate A'), b = f.probe(f.b, 'candidate B')
+    b(); a()
+    expect(fs.existsSync(botSystemPromptPath(stateDir))).toBe(initiallyPresent)
+    if (initiallyPresent) expect(sharedText() === withText('original')).toBe(true)
+  })
+
+  test.each([true, false])('a pending shared candidate stays private, original exists=%s', initiallyPresent => {
+    const f = overlapFixture(initiallyPresent)
+    const pending = f.probe(f.a, 'candidate')
+    expect(fs.existsSync(botSystemPromptPath(stateDir))).toBe(initiallyPresent)
+    if (initiallyPresent) expect(sharedText() === withText('original')).toBe(true)
+    expect(fs.readdirSync(stateDir).some(name => name.endsWith('.tmp'))).toBe(false)
+    pending.keep()
+    expect(sharedText() === withText('candidate')).toBe(true)
+    expect(fs.statSync(botSystemPromptPath(stateDir)).mode & 0o777).toBe(0o600)
+  })
+
+  test.each((['spawn', 'resume'] as const).flatMap(verb => [true, false].map(collision => [verb, collision] as const)))
+  ('a genuine %s preparation survives an older speculative completion, collision=%s', (verb, collision) => {
+    const f = overlapFixture()
+    const a = f.probe(f.a, 'candidate A')
+    fs.writeFileSync(f.operator, 'genuine B')
+    f.prepare(f.b, { verb })
+    if (collision) a(); else a.keep()
+    expect(sharedText() === withText('genuine B')).toBe(true)
+  })
+
+  test('an earlier collision cannot erase the later successful candidate', () => {
+    const f = overlapFixture()
+    const a = f.probe(f.a, 'candidate A'), b = f.probe(f.b, 'candidate B')
+    a()
+    expect(sharedText() === withText('original')).toBe(true)
+    b.keep()
+    expect(sharedText() === withText('candidate B')).toBe(true)
+    expect(fs.statSync(botSystemPromptPath(stateDir)).mode & 0o777).toBe(0o600)
+  })
+
+  test('out-of-order successes keep the most recently prepared genuine shared prompt', () => {
+    const f = overlapFixture()
+    const a = f.probe(f.a, 'candidate A'), b = f.probe(f.b, 'candidate B')
+    b.keep(); a.keep()
+    expect(sharedText() === withText('candidate B')).toBe(true)
+  })
+
+  test.each([[false, false], [true, false], [false, true], [true, true]])('restores exact bytes and prior absence (persona=%s, shared=%s), with private files', (personaExists, sharedExists) => {
+    const paths = [personaPromptFilePath(stateDir, 'alpha'), botSystemPromptPath(stateDir)]
+    const prior = Buffer.from([0, 255, 13, 10, 195])
+    const existed = [personaExists, sharedExists]
+    for (const [i, path] of paths.entries()) if (existed[i]) fs.writeFileSync(path, prior, { mode: 0o644 })
+    const restore = capturePromptFilesForCollision(stateDir, 'alpha')
+    for (const path of paths) fs.writeFileSync(path, 'candidate prompt')
+
+    restore()
+
+    for (const [i, path] of paths.entries()) {
+      expect(fs.existsSync(path)).toBe(existed[i]!)
+      if (existed[i]) {
+        expect(fs.readFileSync(path).equals(prior)).toBe(true)
+        expect(fs.statSync(path).mode & 0o777).toBe(0o600)
+      }
+    }
+    expect(fs.readdirSync(stateDir).some(name => name.endsWith('.tmp'))).toBe(false)
+  })
+
+  test('a failed first restoration still restores the second file, reporting only its path and code', () => {
+    const path = personaPromptFilePath(stateDir, 'alpha')
+    const shared = botSystemPromptPath(stateDir)
+    fs.writeFileSync(path, 'prior persona'); fs.writeFileSync(shared, 'prior shared')
+    const restore = capturePromptFilesForCollision(stateDir, 'alpha')
+    fs.unlinkSync(path); fs.mkdirSync(path)
+    fs.writeFileSync(shared, 'candidate')
+    let thrown: unknown
+    try { restore() } catch (err) { thrown = err }
+    expect(thrown).toBeInstanceOf(PromptFileWriteError)
+    expect((thrown as PromptFileWriteError).path).toBe(path)
+    expect(fs.readFileSync(shared).equals(Buffer.from('prior shared'))).toBe(true)
+    const line = String(thrown)
+    expect(line.includes('prior persona')).toBe(false)
+    expect(line.includes('prior shared')).toBe(false)
+    expect(fs.readdirSync(stateDir).some(name => name.endsWith('.tmp'))).toBe(false)
+  })
+
+  test('refuses a symlink or directory before reading generated bytes', () => {
+    const path = personaPromptFilePath(stateDir, 'alpha')
+    const target = operatorFile('symlink-target.md', 'unrelated content')
+    fs.symlinkSync(target, path)
+    expect(() => capturePromptFilesForCollision(stateDir, 'alpha')).toThrow(PromptFileWriteError)
+    fs.unlinkSync(path); fs.mkdirSync(path)
+    expect(() => capturePromptFilesForCollision(stateDir, 'alpha')).toThrow(PromptFileWriteError)
+    expect(fs.readFileSync(target).equals(Buffer.from('unrelated content'))).toBe(true)
+  })
+})
+
 describe('writeSharedPromptFile', () => {
+  test('an existing shared file skips operator reads, writes and warnings', () => {
+    fs.writeFileSync(botSystemPromptPath(stateDir), 'retained generated prompt')
+    const lines: string[] = []
+    writeSharedPromptFile({ system_prompt_mode: 'append', append_system_prompt_file: missing('operator.md') }, stateDir, {
+      fs: MUST_NOT_OPEN,
+      writeFile: () => { throw new Error('must not rewrite an existing shared file') },
+      log: line => lines.push(line),
+    })
+    expect(lines).toEqual([])
+    expect(sharedText() === 'retained generated prompt').toBe(true)
+  })
+  test('b.wnx server start preserves an existing Shared Prompt File after a top-level content edit', () => {
+    const top = operatorFile('startup-server.md', 'server instructions v1')
+    const shared: SharedPromptKeys = { system_prompt_mode: 'append', append_system_prompt_file: top }
+    const lines: string[] = []
+    writeSharedPromptFile(shared, stateDir, { log: line => lines.push(line) })
+    const before = fs.readFileSync(botSystemPromptPath(stateDir))
+    fs.writeFileSync(top, 'server instructions v2')
+
+    writeSharedPromptFile(shared, stateDir, { log: line => lines.push(line) })
+
+    // Do not include operator text in a failing assertion's output.
+    expect(fs.readFileSync(botSystemPromptPath(stateDir)).equals(before)).toBe(true)
+    expect(lines).toEqual([])
+    assertNoLeak(lines)
+  })
+
+  test('b.wnx server start creates a missing Shared Prompt File and a genuine Launch refreshes it', () => {
+    const top = operatorFile('startup-server.md', 'server instructions v1')
+    const config = configWith({}, { system_prompt_mode: 'append', append_system_prompt_file: top })
+    const lines: string[] = []
+    expect(fs.existsSync(botSystemPromptPath(stateDir))).toBe(false)
+    writeSharedPromptFile(sharedOf(config), stateDir, { log: line => lines.push(line) })
+    expect(sharedText() === withText('server instructions v1')).toBe(true)
+    fs.writeFileSync(top, 'server instructions v2')
+    const prepare = createLaunchPromptPreparer({ appliedConfig: () => config, stateDir,
+      removeLegacyReplyHooks: () => {}, log: line => lines.push(line) })
+
+    prepare(config.personas[0]!, { verb: 'spawn' })
+
+    expect(sharedText() === withText('server instructions v2')).toBe(true)
+    expect(lines).toEqual([])
+    assertNoLeak(lines)
+  })
+
   test('writes only the Shared Prompt File, 0600, from the shared keys', () => {
     const top = operatorFile('server.md', 'SERVER-WIDE TEXT')
     const lines: string[] = []

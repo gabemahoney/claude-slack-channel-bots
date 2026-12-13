@@ -25,7 +25,7 @@ export async function runEnabledReconnectBranch(options: {
   persona?: Persona
   /** The running server settings the branch's resume decision compares the Bot MCP URL against. */
   config?: PersonaConfig
-  launches?: Array<{ persona: Persona; verb: string; runningAgent?: SupportedAgent }>
+  launches?: Array<{ persona: Persona; verb: string; runningAgent?: SupportedAgent; intent?: string }>
 }) {
   const { createCoveredReconnect, COVERED_RESUME_REPLACEMENT, COVERED_RESUME_RESUMED } = await import('../../src/covered-delivery.ts')
   const source = stripComments(readFileSync(new URL('../../src/session-manager.ts', import.meta.url), 'utf8'))
@@ -69,11 +69,10 @@ export async function runEnabledReconnectBranch(options: {
     configuredPersonaForDelivery: (key: string) => options.persona?.key === key ? options.persona : undefined,
     // The production decisions on the rows the branch reads before and after its pause.
     configuredDeliveryConfig: () => options.config, coveredPauseStepOf, coveredResumeStepOf, COVERED_RESUME_REPLACEMENT, COVERED_RESUME_RESUMED,
-    // The common window's preparation and reaction capture are exercised by
-    // session-manager's launch tests. This source-callback harness observes the
-    // exact applied persona handed to that boundary by covered reconnect.
-    launchCallWithWindow: async (persona: Persona, verb: string, call: (client: typeof options.client) => Promise<unknown>, runningAgent?: SupportedAgent) => {
-      options.launches?.push({ persona, verb, runningAgent })
+    // Observe the recovery intent as well as identity; the production window's
+    // prompt preservation is exercised by the full session-manager harness.
+    launchCallWithWindow: async (persona: Persona, verb: string, call: (client: typeof options.client) => Promise<unknown>, runningAgent?: SupportedAgent, callOptions?: { intent?: string }) => {
+      options.launches?.push({ persona, verb, runningAgent, intent: callOptions?.intent })
       return call(client)
     },
     notifyPersonaNotConnected: (...args: unknown[]) => options.notices.push(args),

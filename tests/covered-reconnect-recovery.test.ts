@@ -1349,7 +1349,11 @@ describe('b.1w4 :613 installed kill-failure alert guard', () => {
 // ---------------------------------------------------------------------------
 
 import { CLAUDE_PROFILE, CODEX_PROFILE, agentProfileFor, type SupportedAgent } from '../src/agent-profiles.ts'
-import { createLaunchPromptPreparer } from '../src/bot-system-prompt.ts'
+import { botSystemPromptPath, createLaunchPromptPreparer } from '../src/bot-system-prompt.ts'
+import { readFileSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { personaPromptFilePath } from '../src/persona-identity.ts'
+import { TAG_DESCRIPTION } from '../src/tag-description.ts'
 import { BOT_MCP_URL_LABEL_KEY, botMcpUrl, botMcpUrlLabelValue } from '../src/bot-mcp-url.ts'
 import { agentSwitchFreshStartLine, agentUnreadableDeferLine, mcpUrlFreshStartLine } from '../src/live-row-sequence.ts'
 import { renderPersonaRef } from '../src/persona-identity.ts'
@@ -1361,11 +1365,64 @@ describe('the covered reconnect\'s Agent decisions before and after its pause', 
 
   type IdentityChange = Pick<PersonaGetResultOverrides, 'agent' | 'labels'>
   type IdentityOf = (h: ReturnType<typeof makeRecoveryHarness>, key: string) => IdentityChange
+  const promptChanges = ['own path', 'own mode', 'inherited path', 'inherited mode', 'operator content'] as const
+  type PromptChange = typeof promptChanges[number]
+
+  /** Prior Launch materialization followed by an already-applied next-Launch change. */
+  function changedPrompt(h: ReturnType<typeof makeRecoveryHarness>, key: string, change: PromptChange,
+    prepare: ReturnType<typeof createLaunchPromptPreparer>, preparations: string[]) {
+    const persona = personaOf(h, key)
+    const a = join(h.stateDir, 'operator-a.md'), b = join(h.stateDir, 'operator-b.md')
+    writeFileSync(a, 'v1'); writeFileSync(b, 'v2')
+    h.config.append_system_prompt_file = a; h.config.system_prompt_mode = 'append'
+    persona.append_system_prompt_file = a; persona.system_prompt_mode = 'append'
+    persona.own_settings = { ...persona.own_settings,
+      append_system_prompt_file: !change.startsWith('inherited'),
+      system_prompt_mode: !change.startsWith('inherited') }
+    const paths = [personaPromptFilePath(h.stateDir, key), botSystemPromptPath(h.stateDir)]
+    const bytes = () => paths.map(path => readFileSync(path))
+    prepare(persona, { verb: 'spawn' })
+    const before = bytes()
+    expect(before.every(value => value.equals(Buffer.from(`${TAG_DESCRIPTION}\n\nv1`)))).toBe(true)
+    switch (change) {
+      case 'own path': persona.append_system_prompt_file = b; break
+      case 'own mode': persona.system_prompt_mode = 'none'; break
+      case 'inherited path': h.config.append_system_prompt_file = b; persona.append_system_prompt_file = b; break
+      case 'inherited mode': h.config.system_prompt_mode = 'none'; persona.system_prompt_mode = 'none'; break
+      case 'operator content': writeFileSync(a, 'v2'); break
+    }
+    const expectedPersona = change.endsWith('mode') ? TAG_DESCRIPTION : `${TAG_DESCRIPTION}\n\nv2`
+    const expectedShared = change === 'inherited mode' ? TAG_DESCRIPTION
+      : `${TAG_DESCRIPTION}\n\n${change === 'inherited path' || change === 'operator content' ? 'v2' : 'v1'}`
+    let resumeChecks = 0
+    const resumeFailures: unknown[] = []
+    return { preparations, resumeFailures, resumeChecks: () => resumeChecks,
+      retained: () => bytes().map((value, i) => value.equals(before[i]!)),
+      refreshed: () => bytes().map((value, i) => value.equals(Buffer.from([expectedPersona, expectedShared][i]!))),
+      atResume() {
+        resumeChecks++
+        // Preserve the assertion for the test to rethrow: the production AD
+        // error handler must not consume it or turn it into a retry/error log.
+        // Compare booleans so failure output never contains prompt bytes.
+        try {
+          expect({ retained: this.retained(), coveredResumePreparations: preparations.filter(verb => verb === 'resume').length })
+            .toEqual({ retained: [true, true], coveredResumePreparations: 0 })
+        } catch (error) { resumeFailures.push(error) }
+      },
+    }
+  }
+
   /** Change identity at a specified read/pause, or queue a newer request during replacement/reporting. */
-  async function coveredRun(agent: SupportedAgent, overrides: IdentityOf, options: { newerAtRead?: boolean; newerAtSpawn?: boolean; newerAtNotice?: boolean; afterPause?: IdentityOf; beforePauseRead?: IdentityOf; startup?: boolean } = {}) {
+  async function coveredRun(agent: SupportedAgent, overrides: IdentityOf, options: { newerAtRead?: boolean; newerAtSpawn?: boolean; newerAtNotice?: boolean; afterPause?: IdentityOf; beforePauseRead?: IdentityOf; startup?: boolean; promptChange?: PromptChange; freshLaunch?: boolean } = {}) {
     const h = makeRecoveryHarness({ sessionRestartDelay: 0, healthCheckInterval: 0, harnessNow: true, personas: [{ agent }, {}] })
     const key = h.keys[0]!
-    setSystemPromptPreparer(createLaunchPromptPreparer({ appliedConfig: () => h.config, stateDir: h.stateDir, removeLegacyReplyHooks: () => {}, log: line => h.errors.push(line) }))
+    const prepare = createLaunchPromptPreparer({ appliedConfig: () => h.config, stateDir: h.stateDir, removeLegacyReplyHooks: () => {}, log: line => h.errors.push(line) })
+    const preparations: string[] = []
+    setSystemPromptPreparer(Object.assign((...args: Parameters<typeof prepare>) => {
+      preparations.push(args[1]?.verb ?? 'spawn')
+      return prepare(...args)
+    }, { stateDir: prepare.stateDir }))
+    const prompt = options.promptChange ? changedPrompt(h, key, options.promptChange, prepare, preparations) : undefined
     const url: Record<string, string> = agentProfileFor(agent).mcpUrlChangeStartsNewConversation ? { [BOT_MCP_URL_LABEL_KEY]: botMcpUrlLabelValue(botMcpUrl(h.config)) } : {}
     let row = personaRow(h, key, { state: 'waiting', busy_send: 'covered', session_id: 'covered-switch', labels: { ...personaRow(h, key).labels, ...url }, ...overrides(h, key) })
     const life = createDeliveryLifecycle({ clock: h.clock })
@@ -1385,11 +1442,13 @@ describe('the covered reconnect\'s Agent decisions before and after its pause', 
         return {}
       },
       spawnFn: params => {
+        if (options.freshLaunch) return cannedSpawnResult(params.instance_id)
         if (!params.reuse_finished) throw errInstanceIdCollision()
         if (options.newerAtSpawn) { life.requestCoveredReconnect(key, 'newer', row.session_id); newer = life.coveredReconnect(key) }
         row = { ...row, state: 'waiting', agent, session_id: 'replacement-session' }
         return cannedSpawnResult(params.instance_id)
       },
+      resumeFn: params => { prompt?.atResume(); return { instance_id: params.instance_id } },
     })
     const order = recordCallOrder(h)
     _setDeliveryLifecycle(life); setDeliveryPersonaLookup(k => personaOf(h, k), () => h.config)
@@ -1403,11 +1462,11 @@ describe('the covered reconnect\'s Agent decisions before and after its pause', 
     let result: Awaited<ReturnType<typeof reconnectMcpWithCause>> | undefined
     let startup: Awaited<ReturnType<typeof startupSessionManager>> | undefined
     try {
-      if (options.startup) startup = await startupSessionManager({ ...h.config, personas: [personaOf(h, key)] }, { concurrency: 1 })
+      if (options.startup || options.freshLaunch) startup = await startupSessionManager({ ...h.config, personas: [personaOf(h, key)] }, { concurrency: 1 })
       else result = await reconnectMcpWithCause(key, latchRowStateRead('waiting'))
     } finally { console.error = log }
     return { h, key, life, result, request, order, row: () => row,
-      startup,
+      startup, prompt,
       setIdentity: (identity: IdentityChange) => { row = { ...row, ...identity } },
       newer: () => newer, ref: renderPersonaRef(personaOf(h, key).name, key) }
   }
@@ -1545,6 +1604,46 @@ describe('the covered reconnect\'s Agent decisions before and after its pause', 
       expect(f.order).toEqual(['get', 'get', 'pause', 'get', 'resume'])
       expect(f.h.stub.calls.resumeCalls).toEqual([{ instance_id: `cscb_${f.key}` }])
       expect([f.h.stub.calls.spawnCalls, switchAndUrlLines(f)]).toEqual([[], []])
+    } finally { await done(f) }
+  })
+
+  test.each(['runtime', 'startup'].flatMap(entry => promptChanges.map(change => [entry, change] as const)))
+  ('b.wnx: %s covered recovery retains both prompt files after %s changes', async (entry, change) => {
+    const f = await coveredRun(CLAUDE_PROFILE.agent, () => ({ agent: CLAUDE_PROFILE.agent }), { startup: entry === 'startup', promptChange: change })
+    try {
+      const prompt = f.prompt!
+      expect(prompt.resumeChecks()).toBe(1)
+      expect(f.order).toEqual(entry === 'startup'
+        ? ['spawn', 'get', 'get', 'get', 'pause', 'get', 'resume']
+        : ['get', 'get', 'pause', 'get', 'resume'])
+      expect(f.h.stub.calls.pauseCalls).toEqual([{ instance_id: `cscb_${f.key}`, only_if_waiting: true }])
+      expect(f.h.stub.calls.resumeCalls).toEqual([{ instance_id: `cscb_${f.key}` }])
+      expect([f.h.stub.calls.killCalls, f.h.stub.calls.sendKeysCalls, f.h.stub.calls.readPaneCalls]).toEqual([[], [], []])
+      expect(f.row().session_id).toBe('covered-switch')
+      if (entry === 'startup') {
+        expect(f.h.stub.calls.spawnCalls).toHaveLength(1)
+        expect(f.h.stub.calls.spawnCalls[0]?.reuse_finished).toBeUndefined()
+        expect(f.startup?.perPersona).toEqual([{ key: f.key, action: 'reconnected' }])
+      } else {
+        expect(f.result).toEqual({ outcome: 'ok' })
+        expect(f.h.stub.calls.spawnCalls).toEqual([])
+      }
+      if (prompt.resumeFailures.length) throw prompt.resumeFailures[0]
+      expect(prompt.retained()).toEqual([true, true])
+      expect(prompt.preparations).toEqual(entry === 'startup' ? ['spawn'] : [])
+    } finally { await done(f) }
+  })
+
+  test.each([...promptChanges])('b.wnx control: a genuine fresh Launch refreshes prompt files after %s changes', async change => {
+    const f = await coveredRun(CLAUDE_PROFILE.agent, () => ({ agent: CLAUDE_PROFILE.agent }), { freshLaunch: true, promptChange: change })
+    try {
+      expect(f.startup?.perPersona).toEqual([{ key: f.key, action: 'spawned' }])
+      expect(f.prompt!.refreshed()).toEqual([true, true])
+      expect(f.prompt!.retained()[0]).toBe(false)
+      expect(f.prompt!.preparations).toEqual(['spawn'])
+      expect(f.h.stub.calls.spawnCalls).toHaveLength(1)
+      expect(f.h.stub.calls.spawnCalls[0]?.reuse_finished).toBeUndefined()
+      expect([f.h.stub.calls.pauseCalls, f.h.stub.calls.resumeCalls, f.h.stub.calls.killCalls, f.h.stub.calls.sendKeysCalls]).toEqual([[], [], [], []])
     } finally { await done(f) }
   })
 })

@@ -21,6 +21,12 @@ The preparation bridge made `agent` optional and accepted only exact `"claude"`.
 
 ### Changed
 
+- Covered Claude recovery now retains generated prompt bytes at startup and runtime, so a plain `stop` then `start` does not compose next-launch prompt settings or Operator Prompt File edits. Speculative plain spawns keep shared candidates private until a native call succeeds or leaves an uncertain outcome.
+
+  An instance-ID collision restores the persona snapshot and current retained shared bytes; failures before native invocation, typed preflight refusals and other definite refusals discard the private shared candidate. Overlap coordination keeps newer genuine shared updates.
+
+  A crash can leave persona bytes unrestored, private temporary cleanup unfinished or post-launch shared publication incomplete. Earlier-release conversations still share one file: any persona's genuine Launch can advance the top-level text for all of them at their next covered recovery when saved options permit rereading. See [prompt timing](docs/reload.md#when-next-launch-and-server-wide-changes-take-effect) and [recovery limits](skills/debug-slack-channel-bots/SKILL.md#a-personas-prompt-file-cant-be-read-at-launch).
+
 - Bot instructions and the shared template are Agent-neutral, send questions through `reply`, and require no Recall. The changed Tag Description reaches a Claude Bot at its next Launch, keeping its Conversation where the existing prompt rules allow. See [Bot instructions](docs/bots.md#how-a-persona-receives-messages) and [prompt-change timing](docs/reload.md#when-next-launch-and-server-wide-changes-take-effect).
 
 ### Added

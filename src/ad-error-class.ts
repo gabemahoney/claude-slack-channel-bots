@@ -136,6 +136,15 @@ import {
 } from './ad-version-gate.ts'
 import {
   AgentDirectorError,
+  ErrCallerCwdUnreachable, ErrCwdMissing, ErrCwdNotAPath,
+  ErrSpawnDeniedFlag, ErrReservedEnvKey,
+  ErrAgentMissing, ErrAgentInvalid, ErrAgentArgsMismatch, ErrPermissionsUnsupported,
+  ErrExperimentalAgentDisabled, ErrAgentCapabilityUnsupported, ErrModelMissing, ErrHostCredentialMissing,
+  ErrTmuxSessionNameEmpty, ErrTmuxSessionNameInvalid, ErrTmuxSessionNameTooLong,
+  ErrRelayModeInvalid, ErrTemplateNotFound, ErrTemplateMalformed, ErrTemplateNameUnsafe, ErrTemplateAgentMissing,
+  ErrClientClosed, ErrBunVersionTooOld,
+  ErrSystemInstallNotFound, ErrSystemInstallTooOld, ErrSystemInstallUnreachable, ErrSystemInstallDisappeared,
+  ErrOldLayout, ErrUnknownVerb,
   type CantSendDetails,
   type NotPausableCause,
   ERR_INTERNAL_NAME,
@@ -404,6 +413,27 @@ const CLASS_BY_ERROR_CLASS: ReadonlyArray<readonly [AdErrorConstructor, AdErrorC
   [ErrCwdNotFound, AD_ERROR_CLASS_DIRECTORY],
   [ErrCwdNotADirectory, AD_ERROR_CLASS_DIRECTORY],
 ]
+
+/**
+ * Native spawn/client preflight contracts that prove no agent was launched.
+ * This is publication evidence only: operational classifications stay unchanged.
+ * Internal/marshal/trail errors and unknown envelopes do not supply that proof.
+ */
+const SPAWN_PREFLIGHT_REFUSALS: readonly AdErrorConstructor[] = [
+  ErrSpawnDeniedFlag, ErrReservedEnvKey, ErrCwdMissing, ErrCwdNotAPath,
+  ErrRelayModeInvalid, ErrAgentMissing, ErrAgentInvalid, ErrAgentArgsMismatch,
+  ErrPermissionsUnsupported, ErrExperimentalAgentDisabled, ErrAgentCapabilityUnsupported,
+  ErrModelMissing, ErrHostCredentialMissing,
+  ErrTmuxSessionNameEmpty, ErrTmuxSessionNameInvalid, ErrTmuxSessionNameTooLong,
+  ErrTemplateNotFound, ErrTemplateMalformed, ErrTemplateNameUnsafe, ErrTemplateAgentMissing,
+  ErrClientClosed, ErrBunVersionTooOld, ErrCallerCwdUnreachable,
+  ErrSystemInstallNotFound, ErrSystemInstallTooOld, ErrSystemInstallUnreachable, ErrSystemInstallDisappeared,
+  ErrStoreOpen, ErrSchemaMismatch, ErrSchemaMigrationRequired, ErrOldLayout, ErrUnknownVerb,
+]
+
+export function isSpawnPreflightRefusal(value: unknown): boolean {
+  return SPAWN_PREFLIGHT_REFUSALS.some(error => isAdErrorInstance(value, error))
+}
 
 // ---------------------------------------------------------------------------
 // Classifier

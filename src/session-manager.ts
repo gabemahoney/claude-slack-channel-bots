@@ -476,6 +476,7 @@ import {
 } from './config.ts'
 import { REPLY_TOOL_ALLOW_RULE } from './agent-director-template.ts'
 import type { LaunchPromptContext, LaunchPromptPreparation } from './bot-system-prompt.ts'
+import { capturePromptFilesForCollision, promptFileFailureLine, type PromptFileCollision } from './bot-system-prompt.ts'
 export type { LaunchPromptPreparation } from './bot-system-prompt.ts'
 import { BOT_MCP_URL_LABEL_KEY, botMcpUrl, botMcpUrlLabelValue } from './bot-mcp-url.ts'
 import { recordReactionsInForce } from './reactions-in-force.ts'
@@ -564,6 +565,7 @@ import {
   isAdErrorInstance,
   isInvalidFlagsError,
   isLaunchTimeoutError,
+  isSpawnPreflightRefusal,
   LAUNCH_TIMEOUT_FORM_CALL_TIMEOUT,
   LAUNCH_TIMEOUT_FORM_TMUX_UNRESPONSIVE,
   launchTimeoutFormOf,
@@ -4289,7 +4291,7 @@ export async function reconnectMcpWithCause(
           if (step.kind === COVERED_RESUME_REPLACEMENT) replacement = step
           if (step.kind !== COVERED_RESUME_RESUMED) return step.kind
           resumedRowAgent = step.rowAgent
-          await launchCallWithWindow(persona, 'resume', client => client.resume({ instance_id: personaInstanceId(key) }), supportedRowAgentOf(finished.agent))
+          await launchCallWithWindow(persona, 'resume', client => client.resume({ instance_id: personaInstanceId(key) }), supportedRowAgentOf(finished.agent), { intent: 'covered-recovery' })
           return COVERED_RESUME_RESUMED
         },
         log: reason => console.error(`[slack] reconnect persona=${key}: ${reason}`),
@@ -7463,9 +7465,11 @@ function spawnPreparedPersona(
   preparation: LaunchPromptPreparation,
   checkedFolder: ConfigDirCheckResult | undefined,
   reuse = false,
+  beforeNativeCall?: () => void,
 ): Promise<SpawnResult> {
   const built = buildSpawnParams(persona, config, preparation, checkedFolder)
   if (!built.ok) throw new LaunchConfigDirPreparationError(persona, built)
+  beforeNativeCall?.()
   return client.spawn(reuse ? { ...built.params, reuse_finished: true } : built.params)
 }
 
@@ -8390,8 +8394,8 @@ export async function plainSpawnOutcomeAt<R>(site: PlainSpawnSite<R>): Promise<S
   const { key } = persona
   let launched: SpawnResult
   try {
-    launched = await launchCallWithWindow(persona, 'spawn', (client, preparation, folder) =>
-      spawnPreparedPersona(client, persona, config, preparation, folder))
+    launched = await launchCallWithWindow(persona, 'spawn', (client, preparation, folder, beforeNativeCall) =>
+      spawnPreparedPersona(client, persona, config, preparation, folder, false, beforeNativeCall), undefined, { restorePromptsOnCollision: true })
   } catch (err) {
     const promptFailure = promptFailureResult(key, err)
     if (promptFailure) return promptFailure
@@ -12104,7 +12108,33 @@ export function setSystemPromptPreparer(prepare: SystemPromptPreparer | undefine
 function promptStateDir(): string {
   return systemPromptPreparer?.stateDir ?? resolveServerStateDir()
 }
+/** Snapshot failures need the same content-free diagnostic as preparation failures. */
+function retainPromptFilesAtSite(key: string): PromptFileCollision {
+  try {
+    return capturePromptFilesForCollision(promptStateDir(), key)
+  } catch (err) {
+    console.error(promptFileFailureLine(key, err, promptStateDir()))
+    throw err
+  }
+}
 class SystemPromptPreparationError extends Error {}
+/** A shared promotion/rollback failure uses the same safe retry as a failed preparation. */
+function settlePromptFilesAtSite(key: string, settle: (() => void) | undefined): void {
+  try {
+    settle?.()
+  } catch (err) {
+    console.error(promptFileFailureLine(key, err, promptStateDir()))
+    reportSystemPromptFailureAtSite(key, err)
+    throw new SystemPromptPreparationError('system-prompt-unwritable')
+  }
+}
+/** Definite pre-launch refusals do not publish a speculative shared candidate. */
+function speculativeCallMayHaveLaunched(err: unknown): boolean {
+  if (isSpawnPreflightRefusal(err)) return false
+  const { errorClass } = classifyAdError(err)
+  return errorClass === AD_ERROR_CLASS_UNAVAILABLE || errorClass === AD_ERROR_CLASS_UNCLASSIFIED ||
+    errorClass === AD_ERROR_CLASS_LAUNCH_FAILURE
+}
 function promptFailureResult(key: string, err: unknown): SpawnPersonaResult | undefined {
   if (err instanceof PersonaEligibilityChanged) return { key, action: 'deferred' }
   if (err instanceof LaunchConfigDirPreparationError) {
@@ -12302,14 +12332,22 @@ function runningAgentRowFollows(row: RunningAgentRowObservation, before: Running
   return order === undefined || order > 0
 }
 
+interface LaunchCallOptions {
+  readonly intent?: 'launch' | 'covered-recovery'
+  readonly restorePromptsOnCollision?: boolean
+}
+
 /**
  * One launch call of `persona` (`client.spawn`, plain or reuse, or
  * `client.resume`, declared as `verb`), made with that `Persona`, the one its
  * caller built the call's parameters from: its key, working directory,
  * prompt preparation and reactions come from it, and nothing here looks the
  * persona up again by key, so a change confirmed during the call cannot mix
- * two versions of the persona. First the installed prompt preparer runs with
- * `persona`; when it throws, the failure is reported and the call is not made
+ * two versions of the persona. For a product Launch the prompt preparer runs
+ * with `persona`; covered recovery skips it regardless of the AD verb. A
+ * speculative plain spawn retains prior files and restores them on collision
+ * before the caller's ladder reads its row. A preparation/restoration failure
+ * is reported and stops the path
  * (`SystemPromptPreparationError`). The call goes through spawn detection
  * (`withSpawnDetection`), recording its window: a new window
  * starts just before the call, on the session manager's clock (`_now`),
@@ -12334,29 +12372,40 @@ function runningAgentRowFollows(row: RunningAgentRowObservation, before: Running
  * call settled (`tellForcedLaunchObserver`; none is set outside those seams).
  * The call's answer or error is passed on unchanged. Every launch call goes
  * through here: every plain spawn (`plainSpawnOutcomeAt`) and a reuse spawn
- * directly, and every `resume` through `launchPrepared`.
+ * directly, and every `resume` through `launchPrepared` or covered recovery.
  */
 async function launchCallWithWindow<T>(
   persona: Persona,
   verb: 'spawn' | 'resume',
-  call: (client: Client, preparation: LaunchPromptPreparation, folder?: ConfigDirCheckResult) => Promise<T>,
+  call: (client: Client, preparation: LaunchPromptPreparation, folder: ConfigDirCheckResult | undefined, beforeNativeCall: () => void) => Promise<T>,
   resumeAgent?: RunningAgent,
+  options: LaunchCallOptions = {},
 ): Promise<T> {
   const { key } = persona
   if (!isSupportedPersona(persona) || !personaEligibleNow(key)) throw new PersonaEligibilityChanged()
   let promptWarnings: LaunchPromptPreparation = []
+  let restorePrompts: PromptFileCollision | undefined
   try {
-    promptWarnings = systemPromptPreparer?.(persona, { verb }) ?? []
+    if (options.intent !== 'covered-recovery') {
+      if (options.restorePromptsOnCollision && systemPromptPreparer) {
+        restorePrompts = retainPromptFilesAtSite(key)
+      }
+      promptWarnings = systemPromptPreparer?.(persona, { verb, ...(restorePrompts ? { retainSharedCandidate: restorePrompts.prepared } : {}) }) ?? []
+    }
     if (verb === 'spawn' && agentProfileFor(persona.agent).prepareLaunchPromptText && promptWarnings.personaPromptText === undefined) {
       throw new Error('Launch requires prepared persona prompt text')
     }
   } catch (err) {
+    restorePrompts?.cancel()
     reportSystemPromptFailureAtSite(key, err)
     throw new SystemPromptPreparationError('system-prompt-unwritable')
   }
   // Recheck after preparation, before a window or AD budget is consumed.
   const folder = verb === 'spawn' ? checkLaunchConfigDir(persona) : undefined
-  if (folder && !folder.ok) throw new LaunchConfigDirPreparationError(persona, folder)
+  if (folder && !folder.ok) {
+    restorePrompts?.cancel()
+    throw new LaunchConfigDirPreparationError(persona, folder)
+  }
   const logPromptWarnings = (): void => {
     for (const line of promptWarnings) console.error(line)
   }
@@ -12397,8 +12446,11 @@ async function launchCallWithWindow<T>(
     } else recordRunningAgentLaunch(key, unorderableAgentEvidence ? undefined : agent)
   }
   let result: T
+  // Only speculative plain spawns need this evidence. Payload construction,
+  // client acquisition and budget guards can all fail before client.spawn.
+  let nativeCallInvoked = false
   try {
-    result = await withSpawnDetection(key, persona.working_directory, verb, client => call(client, promptWarnings, folder))
+    result = await withSpawnDetection(key, persona.working_directory, verb, client => call(client, promptWarnings, folder, () => { nativeCallInvoked = true }))
   } catch (err) {
     if (observedDuringCall || !isAdErrorInstance(err, ErrInstanceIdCollision)) publishRunningAgent(undefined)
     tellForcedLaunchObserver(key, { threw: true, error: err })
@@ -12406,11 +12458,15 @@ async function launchCallWithWindow<T>(
       logPromptWarnings()
       endLaunchCallRecorded(persona, started, LAUNCH_CALL_END_LAUNCH_TIMEOUT)
     }
-    if (isAdErrorInstance(err, ErrInstanceIdCollision)) restoreLaunchRecords(key, started, keptThisLaunchRow, keptOwnLaunch)
+    if (isAdErrorInstance(err, ErrInstanceIdCollision)) {
+      restoreLaunchRecords(key, started, keptThisLaunchRow, keptOwnLaunch)
+      settlePromptFilesAtSite(key, restorePrompts)
+    } else settlePromptFilesAtSite(key, nativeCallInvoked && speculativeCallMayHaveLaunched(err) ? restorePrompts?.keep : restorePrompts?.cancel)
     throw err
   } finally {
     stopObserving()
   }
+  settlePromptFilesAtSite(key, restorePrompts?.keep)
   if (!personaEligibleNow(key)) throw new PersonaEligibilityChanged()
   if (launchCallWindows.get(key) === started) invalidateRunningAgentReads(key)
   publishRunningAgent(launchedAgent)

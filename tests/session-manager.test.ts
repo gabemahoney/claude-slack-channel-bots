@@ -7,7 +7,8 @@ import { CLAUDE_PROFILE, CODEX_PROFILE, ROW_AGENT_DIFFERENT, ROW_AGENT_MATCH, RO
 import { AGENT_SWITCH_WHY, MCP_URL_DIFFER_WHY, REUSE_SWITCH_HISTORY_CLAUSE, foldRowReading, inspectPersonaUpgrade, mcpUrlDiffers, orderRowReadings, pendingRowComparisonFor, type BotMcpUrlComparisonContext } from '../src/session-manager.ts'
 import { agentSwitchFreshStartLine, agentUnreadableDeferLine, mcpUrlFreshStartLine } from '../src/live-row-sequence.ts'
 import { BOT_MCP_URL_LABEL_KEY, botMcpUrl, botMcpUrlLabelValue } from '../src/bot-mcp-url.ts'
-import { createLaunchPromptPreparer } from '../src/bot-system-prompt.ts'
+import { botSystemPromptPath, createLaunchPromptPreparer } from '../src/bot-system-prompt.ts'
+import { personaPromptFilePath } from '../src/persona-identity.ts'
 import { configDirHoldFailedLine, configDirUnresolvedDuringLaunchLine, undecidedPendingRowLine, latchRecheckConfigDirLine } from '../src/session-manager.ts'
 import { refusePersona } from './test-helpers/persona-config.ts'
 import { requireSupportedPersona } from './test-helpers/persona-config.ts'
@@ -25858,6 +25859,24 @@ describe('covered production reconnect and compatibility fallback', () => {
     setDeliveryPersonaLookup(key => result.h.config.personas.find(persona => persona.key === key), () => result.h.config)
     return result
   }
+  /** Materialize the running conversation's files, then edit both operator sources. */
+  function recoveryPromptFiles(h: RecoveryHarness, key: string) {
+    const own = join(h.home, 'recovery-own.md'), shared = join(h.home, 'recovery-shared.md')
+    writeFileSync(own, 'own instructions v1'); writeFileSync(shared, 'shared instructions v1')
+    const persona = harnessPersona(h, key)
+    Object.assign(persona, { system_prompt_mode: 'append', append_system_prompt_file: own,
+      own_settings: { ...persona.own_settings, append_system_prompt_file: true, system_prompt_mode: true } })
+    Object.assign(h.config, { system_prompt_mode: 'append', append_system_prompt_file: shared })
+    const prepare = createLaunchPromptPreparer({ appliedConfig: () => h.config, stateDir: h.stateDir,
+      removeLegacyReplyHooks: () => {}, log: line => h.errors.push(line) })
+    prepare(persona)
+    setSystemPromptPreparer(prepare)
+    const paths = [personaPromptFilePath(h.stateDir, key), botSystemPromptPath(h.stateDir)]
+    const before = paths.map(path => readFileSync(path))
+    writeFileSync(own, 'own instructions v2'); writeFileSync(shared, 'shared instructions v2')
+    // Compare bytes without putting prompt text in assertion/error output.
+    return () => paths.map((path, index) => readFileSync(path).equals(before[index]!))
+  }
   let life: DeliveryLifecycle | undefined
   afterEach(async () => { await life?.stop(); life = undefined; setDeliveryLifecycle(undefined); setDeliveryPersonaLookup(() => undefined); recoveryAfterEach() })
   test.each(['not_waiting', 'turn_pending'] as const)('b.6hj %s retains its deferred retry and conditionally pauses again', async cause => {
@@ -25906,6 +25925,8 @@ describe('covered production reconnect and compatibility fallback', () => {
   })
   test('b.6hj a connected route request traverses the real server adapter and health bookkeeping cannot retrigger it', async () => {
     const { h, p } = buildCoveredRecoveryCase()
+    const retainedPromptFiles = recoveryPromptFiles(h, p)
+    let atResume: boolean[] | undefined
     life = createDeliveryLifecycle({ clock: h.clock }); setDeliveryLifecycle(life)
     const persona = harnessPersona(h, p)
     const row = harnessRow(h, persona, { state: 'waiting', busy_send: 'covered' })
@@ -25913,6 +25934,7 @@ describe('covered production reconnect and compatibility fallback', () => {
     h.script({ binaryVersion: COVERED_AD_VERSION, statusResult: cannedStatusResult({ state: 'waiting' }),
       getFn: () => ({ ...row, state: paused ? 'ended' : 'waiting' }),
       pauseFn: () => { paused = true; return {} },
+      resumeFn: () => { atResume = retainedPromptFiles(); return { instance_id: row.instance_id } },
     })
     registerSession(persona.working_directory, p, reconnectTransport('route-mcp'), reconnectServer([]))
     try {
@@ -25920,13 +25942,15 @@ describe('covered production reconnect and compatibility fallback', () => {
       const run = _buildReconnectSessionAdapter(key => harnessPersona(h, key))
       expect(await run(p)).toBe('success')
       expect(h.stub.calls.pauseCalls).toEqual([{ instance_id: row.instance_id, only_if_waiting: true }])
-      expect(h.stub.calls.resumeCalls).toHaveLength(1)
+      expect(h.stub.calls.resumeCalls).toEqual([{ instance_id: row.instance_id }])
       forgetNotConnectedEpisode(p)
       life.requestCoveredReconnect(p, 'held-request', row.session_id)
       expect(life.coveredReconnect(p)).toBeUndefined()
       expect(await run(p)).toBe('success')
       expect(h.stub.calls.pauseCalls).toHaveLength(1)
       expect(h.stub.calls.sendKeysCalls).toEqual([]); expect(h.notices).toEqual([])
+      expect(atResume).toEqual([true, true])
+      expect(retainedPromptFiles()).toEqual([true, true])
     } finally { unregisterSession(p) }
   })
   test('b.6hj an older resume completion preserves a newer route request and its timer', async () => {
@@ -25946,6 +25970,8 @@ describe('covered production reconnect and compatibility fallback', () => {
   })
   test('b.6hj default production reconnect pauses conditionally then resumes only after a fresh ended read', async () => {
     const { h, p } = buildCoveredRecoveryCase()
+    const retainedPromptFiles = recoveryPromptFiles(h, p)
+    let atResume: boolean[] | undefined
     expect(h.config.session_restart_delay).toBe(0)
     life = createDeliveryLifecycle({ clock: h.clock }); setDeliveryLifecycle(life)
     const row = harnessRow(h, harnessPersona(h, p), { state: 'waiting', busy_send: 'covered' })
@@ -25954,12 +25980,15 @@ describe('covered production reconnect and compatibility fallback', () => {
     h.script({ binaryVersion: COVERED_AD_VERSION,
       getFn: () => { order.push(paused ? 'get-ended' : 'get-waiting'); return { ...row, state: paused ? 'ended' : 'waiting' } },
       pauseFn: params => { order.push('pause'); expect(params.only_if_waiting).toBe(true); paused = true; return {} },
-      resumeFn: () => { order.push('resume'); expect(order.at(-2)).toBe('get-ended'); return { instance_id: row.instance_id } },
+      resumeFn: () => { order.push('resume'); expect(order.at(-2)).toBe('get-ended'); atResume = retainedPromptFiles(); return { instance_id: row.instance_id } },
     })
     expect(await reconnectMcpWithCause(p, WAITING_READ)).toEqual({ outcome: 'ok' })
     expect(order).toEqual(['get-waiting', 'get-waiting', 'pause', 'get-ended', 'resume'])
+    expect(h.stub.calls.resumeCalls).toEqual([{ instance_id: row.instance_id }])
     expect(h.stub.calls.sendKeysCalls).toEqual([]); expect(h.stub.calls.killCalls).toEqual([])
     expect(h.notices).toEqual([]); expect(life.owner(p)).toBe('free')
+    expect(atResume).toEqual([true, true])
+    expect(retainedPromptFiles()).toEqual([true, true])
   })
   test('b.r6d C5 C6 configured notice identity survives only for active keys; retire/re-add and global clear drop coverage', async () => {
     const { h, p, b } = buildCoveredRecoveryCase()
@@ -26159,7 +26188,7 @@ describe('b.r6d enabled production reconnect callbacks: lifecycle leases', () =>
     const clock = createFakeClock()
     const key = 'r6d-enabled', calls = makeStubCallLog()
     const persona = makeStandInPersonaConfig({ [key]: { queued_ack_reaction: false, ack_reaction: 'tada', system_prompt_mode: 'replace' } }, fixtureDir).personas[0]!
-    const launches: Array<{ persona: Persona; verb: string; runningAgent?: SupportedAgent }> = []
+    const launches: Array<{ persona: Persona; verb: string; runningAgent?: SupportedAgent; intent?: string }> = []
     life = createDeliveryLifecycle({ clock })
     const row = cannedGetResult({ instance_id: personaInstanceId(key), busy_send: 'covered', state: 'waiting' })
     life.observeRow(key, row)
@@ -26186,7 +26215,7 @@ describe('b.r6d enabled production reconnect callbacks: lifecycle leases', () =>
     expect(result).toEqual({ outcome: resumes ? 'ok' : 'transient' })
     expect(calls.pauseCalls).toHaveLength(1)
     expect(calls.resumeCalls).toHaveLength(resumes ? 1 : 0)
-    expect(launches).toEqual(resumes ? [{ persona, verb: 'resume', runningAgent: CLAUDE_PROFILE.agent }] : [])
+    expect(launches).toEqual(resumes ? [{ persona, verb: 'resume', runningAgent: CLAUDE_PROFILE.agent, intent: 'covered-recovery' }] : [])
     if (resumes) expect(launches[0]!.persona).toBe(persona)
     expect(owners).toEqual(resumes ? ['reconnect', 'reconnect'] : ['reconnect'])
     expect(life.owner(key)).toBe('free')
