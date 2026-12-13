@@ -421,7 +421,13 @@ test('removing diagnostic additions preserves the approved AD-state-only scenari
   // Task t2.x2y.rw.up: reviewed the AC23-only addition to the Typed selector.
   // Reversing that one condition restores 7d727790a499e0ce7e2d78f6b31984f9b8232afff658bf1f088b87a9082efd3e;
   // /compact, both stages, every wait, prompt, input and oracle stay byte-identical.
-  expect(createHash('sha256').update(scenario.replace(caseGate, '').replace(waitGate, '')).digest('hex')).toBe('9dd759afdd66a44f7a0b6dfcfb74e5f2309221cbaa2a7e49cef0577f36b9010b')
+  // b.9n7: reviewed wrapping of the hazard isolation proof in
+  // `real_wait_delivery KEY n --` (with its two-line comment), so the proof
+  // retries on receipts-pending before the next case stops the server.
+  // Reversing only that hunk restores the prior approved SHA-256
+  // 9dd759afdd66a44f7a0b6dfcfb74e5f2309221cbaa2a7e49cef0577f36b9010b;
+  // the proof's arguments, prompts, inputs and every other wait are unchanged.
+  expect(createHash('sha256').update(scenario.replace(caseGate, '').replace(waitGate, '')).digest('hex')).toBe('cb67a884f347163bee7e89593cc3c1cdbadb34f660c7970272486afe28a053e5')
 })
 
 function procStat(pid: number, state = 'S', started = '111', comm = 'native ) spaced') {
