@@ -1,13 +1,10 @@
 /** Local TLC runtime decision replay after the cardinal-rule model migration.
  * Local evidence keeps its own provenance; it is never a scheduler certificate. */
 import { afterEach, expect, test } from 'bun:test'
-import { spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { ENGINE_ACTIONS, decideEngine, decideGate, selectDeliveryTarget, type DeliveryPolicyKnowledge } from '../src/delivery-engine.ts'
-import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
-import { deliveryEvidencePython } from './test-helpers/delivery-model-evidence.ts'
 import { decodeDeliveryFixture, replayDeliveryFixture } from './test-helpers/delivery-model-replay.ts'
 
 const repo = join(import.meta.dir, '..'), fixtures = join(import.meta.dir, 'fixtures/delivery-traces')
@@ -17,18 +14,9 @@ function temporary() { const root = mkdtempSync(join(tmpdir(), 'delivery-conform
 function coverage() { return JSON.parse(readFileSync(join(fixtures, 'coverage.json'), 'utf8')) }
 
 test('complete local TLC inputs retain full paths, cycles, executed controls and coverage without claiming scheduler certification', () => {
-  const root = temporary(), home = join(root, 'home'); mkdirSync(home)
-  const body = String.raw`
-local = load(REPO / "tests/test-helpers/delivery-local-evidence.py", "conformance_local_evidence")
-print(json.dumps(readonly(local.validate)))
-`
-  const result = spawnSync('/usr/bin/python3', ['-B', '-c', `${deliveryEvidencePython}\n${body}`, repo, root], {
-    cwd: repo, env: hostSafeChildEnv(home, { tools: [], extras: { TMPDIR: root, SLACK_STATE_DIR: join(home, 'state') } }),
-    encoding: 'utf8', timeout: 600000, maxBuffer: 1024 * 1024,
-  })
-  expect({ status: result.status, signal: result.signal, error: result.error?.message, diagnostic: result.status === 0 ? '' : result.stderr + result.stdout }).toEqual({ status: 0, signal: null, error: undefined, diagnostic: '' })
+  // The verdict suite validates the original and relocated corpora under its
+  // repository-write guard. These coverage and production-replay checks stay local.
   const c = coverage()
-  expect(JSON.parse(result.stdout)).toEqual({ traces: c.summary.traces, states: c.summary.states, controls: 40, actions: ENGINE_ACTIONS.length, faults: 26, flaps: 4 })
   expect(c.certification).toBe(false)
   expect(c.evidenceKind).toBe('local-tlc-replay')
   expect(c.report.inputsUnchanged).toBe(true)
@@ -41,7 +29,7 @@ print(json.dumps(readonly(local.validate)))
   for (const invariant of ['NoDrop', 'InOrder', 'TranscriptFIFO', 'OneInFlight', 'DurableAccept', 'ReceiptBacked', 'NoDuplicateKey', 'NoHeldDelivery', 'PostHoldIsHead']) expect(checked.has(invariant)).toBe(true)
   // The Post Hold bug variant passes a Post Hold like a Memory Hold.
   expect(c.report.rows.find((row: any) => row.cfg === 'control_post_hold')).toMatchObject({ expect: 'violation', checks: ['PostHoldIsHead'], matched: true })
-}, 600000)
+})
 
 test('ENGINE_ACTIONS equals the current TLA source vocabulary and frozen fixture inventory', () => {
   const source = readFileSync(join(repo, 'spec/tla/PersonaDelivery.tla'), 'utf8')

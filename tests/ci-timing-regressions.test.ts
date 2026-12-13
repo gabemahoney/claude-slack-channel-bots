@@ -4023,6 +4023,55 @@ describe('SR-8 fault-aware composition and hold overlap (synthetic only)', () =>
   const run = (e: FaultLoadEvidence) => faultLoadVerdicts(e, counts, THREAD_REPLY_HOLD_MS, percentile)
   const compactKey = (item: FaultPlan['items'][number]) => ({ kind: 'accepted', compact: 'key', seq: item.ordinal + 1,
     key: { chat_id: item.channel, ts: item.ts }, received_at: 1796622312653, delivered_at: 1796622313755 })
+  test.each([['faultLoadVerdicts', false], ['faultLoadVerdicts', true], ['faultWindow', false], ['faultWindow', true]] as const)
+  ('SR8 verdict work grows linearly with evidence rows (%s, closed-socket denial=%s)', (operation, denied) => {
+    const work = (size: number, operation: 'faultLoadVerdicts' | 'faultWindow') => {
+      const e = composed(denied), selected = new Map<string, number>()
+      e.plan.items = e.plan.items.filter(i => {
+        const group = `${i.key}:${i.phase}`, count = selected.get(group) ?? 0
+        selected.set(group, count + 1)
+        return i.phase === 'held' || count < size
+      })
+      const ordinals = new Set(e.plan.items.map(i => i.ordinal)), ids = new Set<string>()
+      e.ledger = e.ledger!.filter(l => ordinals.has(l.ordinal))
+      for (const l of e.ledger) if (l.envelope_id) ids.add(l.envelope_id)
+      e.stub = e.stub!.filter(r => r.event === 'push-refused'
+        ? e.ledger!.some(l => l.refusal && r.ts === iso(l.ordinal + 10))
+        : !r.envelope_id || ids.has(r.envelope_id))
+      e.times = e.times!.filter(t => ids.has(t.envelope_id)); e.during = e.during!.filter(t => ids.has(t.envelope_id))
+      const seqs = new Set(e.plan.items.map(i => i.ordinal + 1))
+      for (const key of e.plan.keys) for (const queues of [e.queues, e.duringQueues]) queues[key] = queues[key]!.filter(a => seqs.has(a.seq))
+      e.rows = e.rows!.filter(r => seqs.has(r.seq ?? r.seqs?.[0]!))
+      const reads: Record<string, number> = {}
+      const counted = <T extends object>(name: string, rows: T[]): T[] => {
+        reads[name] = 0
+        // Count row fields too: filter/map can create ordinary arrays, but a
+        // repeated scan of their rows must still count. No wall-clock budget.
+        return rows.map(row => new Proxy(row, { get(target, field, receiver) {
+          reads[name]++; return Reflect.get(target, field, receiver)
+        } }))
+      }
+      e.plan.items = counted('plan', e.plan.items)
+      e.ledger = counted('ledger', e.ledger!); e.stub = counted('stub', e.stub!)
+      e.times = counted('times', e.times!); e.during = counted('during', e.during!)
+      e.rows = counted('rows', e.rows!)
+      for (const key of e.plan.keys) {
+        e.queues[key] = counted(`queue:${key}`, e.queues[key]!)
+        e.duringQueues[key] = counted(`duringQueue:${key}`, e.duringQueues[key]!)
+      }
+      if (operation === 'faultLoadVerdicts') {
+        const rows = faultLoadVerdicts(e, { roots: size, replies: size, dropped: size }, THREAD_REPLY_HOLD_MS, percentile)
+        expect(rows.every(r => r.verdict === 'pass')).toBe(true)
+      } else expect(faultWindow(e)).toEqual({ start: 99, end: 1000 })
+      return reads
+    }
+    const small = work(8, operation), large = work(32, operation)
+    // Four times the workload permits five times the observed work per
+    // input family. Linear passes have room; per-item full scans approach 16x.
+    for (const name of Object.keys(small)) {
+      expect(large[name], `${operation}/${name}: ${small[name]} -> ${large[name]} row-field reads`).toBeLessThanOrEqual(5 * small[name])
+    }
+  })
   test.each(['compact', 'missing-store', 'duplicate', 'allocation', 'other-compact', 'wrong-chat', 'wrong-ts', 'reversed',
     'missing-received', 'missing-delivered', 'nonfinite', 'unsafe-seq', 'negative-seq', 'reminder'])
   ('SR8 compact-key accounting and seq-bound store verdicts: %s', mode => {

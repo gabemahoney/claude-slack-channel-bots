@@ -608,11 +608,27 @@ export function printResults(c: Context, rows: Result[], print: (line: string) =
   print(summary(c, rows))
   return evidenceExit(rows)
 }
-export function ackVerdict(measure: string, ids: (string | undefined)[], times: Times[] | undefined): Result {
+/** Per-invocation indexes retain duplicates and input order for evidence checks. */
+function indexBy<T, K>(rows: T[] | undefined, key: (row: T) => K): Map<K, T[]> {
+  const index = new Map<K, T[]>()
+  for (const row of rows ?? []) {
+    const id = key(row)
+    if (id !== id) continue // Array predicates use ===, which never matches NaN.
+    const group = index.get(id)
+    if (group) group.push(row)
+    else index.set(id, [row])
+  }
+  return index
+}
+function indexPairs<T, K, S>(rows: T[] | undefined, key: (row: T) => K, seq: (row: T) => S): Map<K, Map<S, T[]>> {
+  return new Map([...indexBy(rows, key)].map(([id, group]) => [id, indexBy(group, seq)]))
+}
+export function ackVerdict(measure: string, ids: (string | undefined)[], times: Times[] | undefined,
+  indexed = indexBy(times, t => t.envelope_id)): Result {
   const durations: number[] = []
   let missing = !times || !ids.length, invalid = new Set(ids).size !== ids.length
   for (const id of ids) {
-    const found = times?.filter(t => t.envelope_id === id) ?? []
+    const found = indexed.get(id!) ?? []
     if (!id || found.length !== 1 || found[0].acks.length === 0) { missing = true; continue }
     const t = found[0], ack = t.acks[0]
     if (t.acks.length !== 1 || ack.connection_id !== t.push.connection_id) invalid = true
@@ -874,47 +890,71 @@ const stateRead = (v: string | undefined) => {
   try { if (object(JSON.parse(v))) return true } catch { /* a concatenated reader file may be JSONL */ }
   return v.trim().split('\n').every(l => { try { return object(JSON.parse(l)) } catch { return false } })
 }
-const acceptedFor = (queue: any[] | undefined, channel: string, ts: string) => {
+const acceptedFor = (queue: any[] | undefined, channel: string, ts: string, indexed = indexAcceptances(queue)) => {
   const compactFor = (r: any) => r.compact === 'key' && r.key?.chat_id === channel && r.key?.ts === ts
     && Number.isSafeInteger(r.seq) && r.seq >= 0
     && typeof r.received_at === 'number' && Number.isFinite(r.received_at)
     && typeof r.delivered_at === 'number' && Number.isFinite(r.delivered_at) && r.delivered_at >= r.received_at
-  const matches = queue?.filter(r => r.kind === 'accepted' && r.reminder_for === undefined
-    && (!r.compact ? r.channel === channel && r.ts === ts : compactFor(r))) ?? []
+  const candidates = indexed.events.get(channel)?.get(ts) ?? []
+  const matches = candidates.filter(({ row: r }) => !r.compact || compactFor(r))
   if (!matches.length) return matches // Preserve the zero-match diagnostic.
   const groups = new Map<number, any[]>()
-  for (const r of matches) if (Number.isSafeInteger(r.seq) && r.seq >= 0) groups.set(r.seq, [])
-  for (const r of queue ?? []) if (r.kind === 'accepted' && r.reminder_for === undefined && r.compact === 'key'
-    && r.key?.chat_id === channel && r.key?.ts === ts && Number.isSafeInteger(r.seq) && r.seq >= 0 && !groups.has(r.seq)) {
-    groups.set(r.seq, []); matches.push(r) // A valid form must not mask a corrupt second seq.
+  for (const { row: r } of matches) if (Number.isSafeInteger(r.seq) && r.seq >= 0) groups.set(r.seq, [])
+  for (const { row: r } of candidates) if (r.compact === 'key'
+    && Number.isSafeInteger(r.seq) && r.seq >= 0 && !groups.has(r.seq)) {
+    groups.set(r.seq, []) // A valid form must not mask a corrupt second seq.
   }
   // A union snapshot can keep an earlier full hold beside its compact key.
   // Include conflicting same-seq forms before merging, even a foreign key or
   // invalid compact time: filtering those first would hide corrupt evidence.
-  const selected = new Set(matches), related: any[] = []
-  for (const r of queue ?? []) if (r.kind === 'accepted' && r.reminder_for === undefined
-    && (!r.compact || r.compact === 'key')) {
-    const forms = groups.get(r.seq)
-    if (forms) { forms.push(r); related.push(r) }
-    else if (selected.has(r)) related.push(r)
+  const related = matches.filter(({ row: r }) => !groups.has(r.seq))
+  const merged = new Map<number, any>()
+  for (const seq of groups.keys()) {
+    const entries = indexed.sequences.get(seq) ?? [], forms = entries.map(e => e.row)
+    groups.set(seq, forms); related.push(...entries)
+    const full = forms.find(f => !f.compact), compact = forms.find(f => f.compact === 'key')
+    if (forms.length === 2 && full && compact && full.channel === channel && full.ts === ts
+      && compactFor(compact) && full.received_at === compact.received_at)
+      merged.set(seq, { ...full, key: compact.key, delivered_at: compact.delivered_at })
   }
+  // Only the selected groups are visited; ordinals retain diagnostic queue order.
+  related.sort((a, b) => a.order - b.order)
   const result: any[] = [], seen = new Set<number>()
   // Walk original row order, including corrupt/duplicate groups, so the
   // bounded multi-match diagnostic retains its queue-ordered descriptions.
-  for (const r of related) {
-    const forms = groups.get(r.seq)
-    if (!forms) { result.push(r); continue }
-    const full = forms.find(f => !f.compact), compact = forms.find(f => f.compact === 'key')
-    if (forms.length === 2 && full && compact && full.channel === channel && full.ts === ts
-      && compactFor(compact) && full.received_at === compact.received_at) {
+  for (const { row: r } of related) {
+    if (merged.has(r.seq)) {
       if (seen.has(r.seq)) continue
       seen.add(r.seq)
       // Full-only hold/text/source remain available; delivery is the closed key's.
-      result.push({ ...full, key: compact.key, delivered_at: compact.delivered_at })
+      result.push(merged.get(r.seq))
     } else result.push(r)
   }
   return result
 }
+const indexAcceptances = (queue: any[] | undefined) => {
+  type Entry = { row: any; order: number }
+  const events = new Map<string, Map<string, Entry[]>>(), sequences = new Map<number, Entry[]>()
+  for (const [order, row] of (queue ?? []).entries()) {
+    if (row.kind !== 'accepted' || row.reminder_for !== undefined || (row.compact && row.compact !== 'key')) continue
+    const entry = { row, order }, channel = row.compact ? row.key?.chat_id : row.channel, ts = row.compact ? row.key?.ts : row.ts
+    if (channel === channel && ts === ts) {
+      let channelRows = events.get(channel)
+      if (!channelRows) events.set(channel, channelRows = new Map())
+      const group = channelRows.get(ts)
+      if (group) group.push(entry)
+      else channelRows.set(ts, [entry])
+    }
+    if (Number.isSafeInteger(row.seq) && row.seq >= 0) {
+      const group = sequences.get(row.seq)
+      if (group) group.push(entry)
+      else sequences.set(row.seq, [entry])
+    }
+  }
+  return { events, sequences }
+}
+const indexQueues = (queues: Record<string, any[] | undefined>) =>
+  new Map(Object.entries(queues).map(([key, queue]) => [key, indexAcceptances(queue)]))
 const namedLines = (text: string | undefined, marker: string, key: string) =>
   text?.split('\n').filter(l => l.includes(`${marker} persona=${key}`) &&
     [':', ' '].includes(l.split(`${marker} persona=${key}`)[1]?.[0])) ?? []
@@ -1309,21 +1349,24 @@ export function reduceFailureQueues(source: string, destination: string, keys: s
 }
 
 export function accountingVerdicts(items: AccountedEvent[] | undefined, stub: any[] | undefined, during: Times[] | undefined,
-  final: Times[] | undefined, queues: Record<string, any[] | undefined>, clearMark: number): Result[] {
+  final: Times[] | undefined, queues: Record<string, any[] | undefined>, clearMark: number,
+  queueIndex = indexQueues(queues), finalIndex = indexBy(final, t => t.envelope_id)): Result[] {
   const pushes = stub?.filter(r => r.event === 'push') ?? [], ids = items?.flatMap(i => [i.envelope_id, i.recovered_id].filter(id => id !== '-')) ?? []
+  const idSet = new Set(ids), pushIndex = indexBy(pushes, p => p.envelope_id), duringIndex = indexBy(during, t => t.envelope_id)
+  const redeliveries = indexBy(stub?.filter(r => r.event === 'redelivery'), r => r.envelope_id)
   const immediate: string[] = [], recovered: string[] = []
   let missing = !items?.length || !stub || !during || !final || !integer(clearMark)
-  let invalid = new Set(ids).size !== ids.length || pushes.length !== ids.length || pushes.some(p => !ids.includes(p.envelope_id))
+  let invalid = idSet.size !== ids.length || pushes.length !== ids.length || pushes.some(p => !idSet.has(p.envelope_id))
   let stored = 0, withheld = 0
   for (const i of items ?? []) {
     const refused = i.kind === 'refused' || i.kind === 'refused-dropped'
     const deferred = refused || i.kind === 'withheld' || i.kind === 'withheld-dropped'
     const dropped = ['dropped', 'withheld-dropped', 'refused-dropped'].includes(i.kind)
-    const pushed = pushes.filter(p => p.envelope_id === i.envelope_id)
+    const pushed = pushIndex.get(i.envelope_id) ?? []
     if ((!refused && pushed.length !== 1) || !queues[i.key]) { missing = true; continue }
     if (refused) invalid ||= i.envelope_id !== '-' || !['no-open-socket', 'send-failed'].includes(i.refusal!)
     else invalid ||= pushed[0].label !== i.key || pushed[0].channel !== i.channel || pushed[0].event_ts !== i.ts
-    const accept = acceptedFor(queues[i.key], i.channel, i.ts)
+    const accept = acceptedFor(queues[i.key], i.channel, i.ts, queueIndex.get(i.key))
     if (dropped) invalid ||= accept.length !== 0
     else if (i.kind === 'stored' || deferred) {
       if (!accept.length) missing = true
@@ -1333,10 +1376,10 @@ export function accountingVerdicts(items: AccountedEvent[] | undefined, stub: an
     if (!deferred) immediate.push(i.envelope_id)
     else {
         withheld++
-        const held = during?.filter(t => t.envelope_id === i.envelope_id) ?? []
-        const original = final?.filter(t => t.envelope_id === i.envelope_id) ?? []
-        const replay = pushes.filter(p => p.envelope_id === i.recovered_id)
-        const redelivery = stub?.filter(r => r.event === 'redelivery' && r.envelope_id === i.recovered_id) ?? []
+        const held = duringIndex.get(i.envelope_id) ?? []
+        const original = finalIndex.get(i.envelope_id) ?? []
+        const replay = pushIndex.get(i.recovered_id) ?? []
+        const redelivery = redeliveries.get(i.recovered_id) ?? []
         if ((!refused && (held.length !== 1 || original.length !== 1 || redelivery.length !== 1)) || replay.length !== 1) missing = true
         else {
           invalid ||= replay[0].seq <= clearMark || replay[0].label !== i.key || replay[0].channel !== i.channel || replay[0].event_ts !== i.ts
@@ -1357,8 +1400,8 @@ export function accountingVerdicts(items: AccountedEvent[] | undefined, stub: an
     if (expected !== actual) invalid = true
   }
   const results = [result('accounting', pushes.length, { expected: ids.length, stored, withheld }, 'all-pushes', missing ? 'missing' : invalid ? 'fail' : 'pass')]
-  if (immediate.length) results.push(ackVerdict('accounting-ack', immediate, final))
-  if (recovered.length) results.push(ackVerdict('recovered-ack', recovered, final))
+  if (immediate.length) results.push(ackVerdict('accounting-ack', immediate, final, finalIndex))
+  if (recovered.length) results.push(ackVerdict('recovered-ack', recovered, final, finalIndex))
   return results
 }
 export function personaStoreVerdicts(rows: Measurement[] | undefined, accepted: Accepted[], keys: string[], percentile: (ns: number[], q: number) => number): Result[] {
@@ -1523,16 +1566,18 @@ export async function faultWaves(items: FaultItem[], send: (item: FaultItem) => 
 
 export function postHoldOverlapVerdicts(rows: Measurement[] | undefined, holds: Accepted[], ordinary: (Accepted & { envelope_id?: string })[], times: Times[] | undefined): Result[] {
   let missing = !rows || !holds.length
+  const stores = indexPairs(rows?.filter(r => r.kind === 'store'), r => r.key, r => r.seq)
+  const resolutions = indexPairs(rows?.filter(r => r.kind === 'post-hold-resolved'), r => r.key, r => r.seq)
   const intervals: { key: string; start: number; end: number }[] = []
   for (const h of holds) {
-    const start = rows?.filter(r => r.key === h.key && r.seq === h.seq && r.kind === 'store' && r.store === 'post-hold') ?? []
-    const end = rows?.filter(r => r.key === h.key && r.seq === h.seq && r.kind === 'post-hold-resolved') ?? []
+    const start = stores.get(h.key)?.get(h.seq)?.filter(r => r.store === 'post-hold') ?? []
+    const end = resolutions.get(h.key)?.get(h.seq) ?? []
     if (start.length !== 1 || end.length !== 1 || !nonnegative(start[0].at_mono_ms) || !(end[0].at_mono_ms > start[0].at_mono_ms)) missing = true
     else intervals.push({ key: h.key, start: start[0].at_mono_ms, end: end[0].at_mono_ms })
   }
   const during = (a: Accepted, h: { key: string; start: number; end: number }) => {
-    const stores = rows?.filter(r => r.kind === 'store' && r.store === 'accepted' && r.key === a.key && r.seq === a.seq) ?? []
-    return stores.length === 1 && h.key === a.key && stores[0].at_mono_ms > h.start && stores[0].at_mono_ms < h.end
+    const own = stores.get(a.key)?.get(a.seq)?.filter(r => r.store === 'accepted') ?? []
+    return own.length === 1 && h.key === a.key && own[0].at_mono_ms > h.start && own[0].at_mono_ms < h.end
   }
   const covered = intervals.filter(h => ordinary.some(a => during(a, h))).length
   const overlapping = ordinary.filter(a => intervals.some(h => during(a, h)))
@@ -1541,7 +1586,8 @@ export function postHoldOverlapVerdicts(rows: Measurement[] | undefined, holds: 
 }
 
 export function faultOverlapVerdict(plan: FaultPlan, ledger: FaultPush[] | undefined, stub: any[] | undefined, clearAt: number): Result {
-  const qIds = new Set(ledger?.filter(l => l.stage === 'original' && plan.items.some(i => i.ordinal === l.ordinal && i.key !== plan.key)).map(l => l.envelope_id))
+  const qOrdinals = new Set(plan.items.filter(i => i.key !== plan.key).map(i => i.ordinal))
+  const qIds = new Set(ledger?.filter(l => l.stage === 'original' && l.ordinal === l.ordinal && qOrdinals.has(l.ordinal)).map(l => l.envelope_id))
   const pushes = stub?.filter(r => r.event === 'push' && qIds.has(r.envelope_id)) ?? []
   const acks = stub?.filter(r => r.event === 'ws-message' && qIds.has(r.envelope_id)) ?? []
   const qStart = pushes.length ? Math.min(...pushes.map(r => Date.parse(r.ts))) : NaN
@@ -1550,8 +1596,9 @@ export function faultOverlapVerdict(plan: FaultPlan, ledger: FaultPush[] | undef
     && (plan.kind === 'lookup' ? ['users.info', 'conversations.info'].includes(r.method) && ['hang', 'late'].includes(r.outcome)
       : r.method === 'users.conversations' && r.outcome === faultOutcomes[plan.kind])) ?? []
   let overlap = 0, missing = !nonnegative(clearAt) || !nonnegative(qStart) || !(qEnd > qStart) || !faults.length
+  const settlements = indexBy(stub?.filter(r => r.event === 'fault-settled'), r => r.request_id)
   for (const f of faults) {
-    const settled = stub?.filter(r => r.event === 'fault-settled' && r.request_id === f.request_id) ?? []
+    const settled = settlements.get(f.request_id) ?? []
     const start = Date.parse(f.ts), end = settled.length === 1 ? Math.min(clearAt, Date.parse(settled[0].ts)) : clearAt
     if (!f.request_id || settled.length > 1 || !nonnegative(start) || !(end >= start)) { missing = true; continue }
     overlap += Math.max(0, Math.min(end, qEnd) - Math.max(start, qStart))
@@ -1563,20 +1610,27 @@ export function faultOverlapVerdict(plan: FaultPlan, ledger: FaultPush[] | undef
 export function faultLoadVerdicts(e: FaultLoadEvidence, counts: { roots: number; replies: number; dropped: number }, holdMs: number,
   percentile: (ns: number[], q: number) => number): Result[] {
   const { plan, ledger, queues, duringQueues, rows } = e, items = plan.items
+  const ordinals = new Set(items.map(i => i.ordinal)), keys = new Set(plan.keys), channels = new Set(plan.channels)
+  const originals = indexBy(ledger?.filter(l => l.stage === 'original'), l => l.ordinal)
+  const replays = indexBy(ledger?.filter(l => l.stage === 'replay'), l => l.ordinal)
+  const populations = indexPairs(items, i => i.key, i => i.phase)
+  const queueIndex = indexQueues(queues), duringQueueIndex = indexQueues(duringQueues)
+  const duringIndex = indexBy(e.during, t => t.envelope_id), finalIndex = indexBy(e.times, t => t.envelope_id)
+  const heldStores = indexPairs(rows?.filter(r => r.kind === 'store' && r.store === 'post-hold'), r => r.key, r => r.seq)
   let missing = !ledger || !e.stub || !e.during || !e.times || !rows || !integer(e.clearMark)
     || !items.length || plan.keys.length < 2 || !plan.keys.includes(plan.key)
   let invalid = !Object.hasOwn(faultOutcomes, plan.kind) || (plan.kind === 'denied' && !plan.all)
     || new Set(items.map(eventIdentity)).size !== items.length || new Set(items.map(i => i.ordinal)).size !== items.length
-    || items.some(i => i.dependent !== depends(plan, i) || !plan.keys.includes(i.key))
-    || (ledger?.some(l => !items.some(i => i.ordinal === l.ordinal) || !['original', 'replay'].includes(l.stage)) ?? false)
+    || items.some(i => i.dependent !== (i.key === plan.key && (plan.all || channels.has(i.channel))) || !keys.has(i.key))
+    || (ledger?.some(l => l.ordinal !== l.ordinal || !ordinals.has(l.ordinal) || !['original', 'replay'].includes(l.stage)) ?? false)
   for (const key of plan.keys) for (const phase of ['roots', 'replies', 'dropped'] as const)
-    if (items.filter(i => i.key === key && i.phase === phase).length !== counts[phase]) missing = true
+    if ((populations.get(key)?.get(phase)?.length ?? 0) !== counts[phase]) missing = true
   const accepted: Accepted[] = [], holds: Accepted[] = [], ordinary: (Accepted & { envelope_id?: string })[] = []
   const accounts: AccountedEvent[] = [], immediate: FaultItem[] = []
   let withheldMissing = false, withheldBad = false, dependent = 0, refusedCount = 0, storeComplete = true
-  const original = (i: FaultItem) => ledger?.filter(l => l.stage === 'original' && l.ordinal === i.ordinal) ?? []
+  const original = (i: FaultItem) => originals.get(i.ordinal) ?? []
   for (const i of items) {
-    const orig = original(i), replay = ledger?.filter(l => l.stage === 'replay' && l.ordinal === i.ordinal) ?? []
+    const orig = original(i), replay = replays.get(i.ordinal) ?? []
     if (orig.length !== 1) { missing = true; continue }
     const o = orig[0], refused = o.refusal !== undefined
     if ((!o.envelope_id && !refused) || (i.dependent && replay.length !== 1)) missing = true
@@ -1586,35 +1640,35 @@ export function faultLoadVerdicts(e: FaultLoadEvidence, counts: { roots: number;
     if (i.dependent) {
       dependent++; if (refused) refusedCount++
       if (!duringQueues[i.key]) withheldMissing = true
-      if (acceptedFor(duringQueues[i.key], i.channel, i.ts).length) withheldBad = true
+      if (acceptedFor(duringQueues[i.key], i.channel, i.ts, duringQueueIndex.get(i.key)).length) withheldBad = true
       if (!refused) {
-        const seen = e.during?.filter(t => t.envelope_id === o.envelope_id) ?? []
+        const seen = duringIndex.get(o.envelope_id!) ?? []
         if (seen.length !== 1) withheldMissing = true
         else if (seen[0].acks.length !== 0) withheldBad = true
       }
     } else immediate.push(i)
     if (!queues[i.key]) storeComplete = false
     if (i.phase === 'dropped') continue
-    const found = acceptedFor(queues[i.key], i.channel, i.ts)
+    const found = acceptedFor(queues[i.key], i.channel, i.ts, queueIndex.get(i.key))
     if (found.length !== 1) { storeComplete = false; continue }
     const a = { key: i.key, seq: found[0].seq }
     accepted.push(a)
-    if (i.phase === 'held' || found[0].hold?.on === 'post' || rows?.some(r => r.kind === 'store' && r.store === 'post-hold' && r.key === a.key && r.seq === a.seq)) holds.push(a)
+    if (i.phase === 'held' || found[0].hold?.on === 'post' || heldStores.get(a.key)?.get(a.seq)?.length) holds.push(a)
     else ordinary.push({ ...a, envelope_id: i.dependent ? replay[0]?.envelope_id : o.envelope_id })
   }
   const results = [result('fault-workload', items.length, { originals: ledger?.filter(l => l.stage === 'original').length ?? 0,
     dependent, refused: refusedCount, roots: counts.roots, replies: counts.replies, dropped: counts.dropped }, 'every-planned-item', invalid ? 'fail' : missing ? 'missing' : 'pass'),
     result('fault-withheld', dependent, { refused: refusedCount }, 'zero-ack-and-unstored', withheldBad ? 'fail' : withheldMissing ? 'missing' : 'pass'),
     faultOverlapVerdict(plan, ledger, e.stub, e.clearAt),
-    ...accountingVerdicts(accounts, e.stub, e.during, e.times, queues, e.clearMark)]
+    ...accountingVerdicts(accounts, e.stub, e.during, e.times, queues, e.clearMark, queueIndex, finalIndex)]
   // The ordinary ACK, drop and store predicates are also used by check.
   // Original and replay identities remain separate in accounts and the ledger.
   for (const [n, key] of plan.keys.entries()) for (const dropped of [false, true]) {
     const group = immediate.filter(i => i.key === key && (i.phase === 'dropped') === dropped)
     if (!group.length && key === plan.key) continue
-    const r = ackVerdict(dropped ? 'ack-dropped' : 'ack-accepted', group.map(i => original(i)[0]?.envelope_id), e.times)
+    const r = ackVerdict(dropped ? 'ack-dropped' : 'ack-accepted', group.map(i => original(i)[0]?.envelope_id), e.times, finalIndex)
     r.stats.persona = n + 1
-    if (dropped && group.some(i => acceptedFor(queues[key], i.channel, i.ts).length > 0)) r.verdict = 'fail'
+    if (dropped && group.some(i => acceptedFor(queues[key], i.channel, i.ts, queueIndex.get(key)).length > 0)) r.verdict = 'fail'
     results.push(r)
   }
   results.push(...personaStoreVerdicts(storeComplete ? rows : undefined, accepted, plan.keys, percentile), postHoldVerdict(rows, holds, holdMs))
@@ -1626,8 +1680,9 @@ export function faultLoadVerdicts(e: FaultLoadEvidence, counts: { roots: number;
  * bound it. Pure. */
 export function faultWindow(e: FaultLoadEvidence): ServerWindow | undefined {
   const accepted: Accepted[] = []
+  const queues = indexQueues(e.queues)
   for (const i of e.plan.items.filter(i => i.key !== e.plan.key && i.phase !== 'dropped')) {
-    const found = acceptedFor(e.queues[i.key], i.channel, i.ts)
+    const found = acceptedFor(e.queues[i.key], i.channel, i.ts, queues.get(i.key))
     if (found.length !== 1) return undefined
     accepted.push({ key: i.key, seq: found[0].seq })
   }

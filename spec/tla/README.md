@@ -107,7 +107,7 @@ python3 -B tests/test-helpers/delivery-local-evidence.py
 bun test tests/delivery-model-verdict.test.ts tests/delivery-model-conformance.test.ts
 ```
 
-The verdict suite uses disposable synthetic evidence and an injected scheduler. It checks missing, empty, malformed, incomplete and stale certificates, changed input bytes, wrong targets and tampered proof artifacts. The conformance suite checks the retained local proof and runtime replay independently.
+The verdict suite validates the original local corpus once and its relocated copy against the same expected summary, retaining the repository-write guard. It also uses disposable synthetic evidence and an injected scheduler to check missing, empty, malformed, incomplete and stale certificates, changed input bytes, wrong targets and tampered proof artifacts. The conformance suite checks the coverage inventory and replays every frozen state through production decisions, retaining its mutation controls.
 
 For a separately authorized fresh local checker run, select a new directory under ignored `spec/tla/ci/.runs/` and an absolute Java executable. For example:
 
