@@ -17,7 +17,7 @@ import { personaInstanceId, renderPersonaRef } from './persona-identity.ts'
 import { isLegacyInputCustodyReason, unresolvedInputBlocks } from './ad-input-custody.ts'
 import { OwnRowSettleCancelled } from './own-row-settle.ts'
 import { parseLaunchStart } from './pending-row.ts'
-import type { ReceiptObservation } from './delivery-receipt.ts'
+import type { ReceiptCandidateObservation, ReceiptObservation } from './delivery-receipt.ts'
 import { CONFLICT_NOTICE_HUMAN_ONLY_LINE } from './conflict-latch.ts'
 import { coveredPairs, coveredPairId, coveredCanComplete, coveredFrontier, coveredSubmittedFor, coveredBlock, coveredItemBlocked, pairHasCustody, pairNeedsCompletion } from './covered-delivery-view.ts'
 
@@ -65,6 +65,18 @@ export function buildCoveredDeliveryBlockedNotice(persona: { key: string; name?:
 }
 export function buildCoveredLegacyHeldLog(item: QueueItem): string {
   return `unresolved legacy input: covered delivery held for operator review seq=${item.accepted.seq} ts=${item.accepted.ts}`
+}
+export function buildCoveredLegacyBranchLog(input: {
+  key: string; seq: number; ts: string; branch: string; candidates?: readonly ReceiptCandidateObservation[]
+}): string {
+  const field = (value: string) => value.replace(/[^A-Za-z0-9_.:-]/g, char => '\\u' + char.charCodeAt(0).toString(16).padStart(4, '0'))
+  // Project only metadata: receipt records and parser/exception text must
+  // never enter this line. Keep path identity exact with inert ASCII JSON.
+  const incomplete = input.branch === 'receipt-incomplete' || input.branch === 'receipt-unavailable'
+    ? ' incomplete=' + JSON.stringify((input.candidates ?? []).filter(candidate => candidate.reasons.length).map(candidate => ({
+      path: candidate.path, origins: candidate.origins, required: candidate.required, basis: candidate.basis, reasons: candidate.reasons,
+    }))).replace(/[\u007f-\uffff]/g, char => '\\u' + char.charCodeAt(0).toString(16).padStart(4, '0')) : ''
+  return `covered-legacy-held: persona=${field(input.key)} seq=${input.seq} ts=${field(input.ts)}${incomplete} branch=${field(input.branch)}`
 }
 export function buildCoveredOrderBreakLog(earlier: string, later: string): string {
   const field = (value: string) => JSON.stringify(value).replace(/[\u007f-\uffff]/g, char => '\\u' + char.charCodeAt(0).toString(16).padStart(4, '0'))
@@ -267,7 +279,7 @@ export function createCoveredDelivery(deps: {
     p.notified = true
     deps.notify?.(input.key, reason, undefined, input.item.accepted.seq)
   }
-  function legacyDecision(input: CoveredLegacyObservation): { held: boolean; receipt?: ReceiptObservation['receipt']; checked?: boolean; holdKind?: CoveredLegacyHoldKind; branch?: string } {
+  function legacyDecision(input: CoveredLegacyObservation): { held: boolean; receipt?: ReceiptObservation['receipt']; checked?: boolean; holdKind?: CoveredLegacyHoldKind; branch?: string; candidates?: readonly ReceiptCandidateObservation[] } {
     const row = input.row
     const { item, part } = input
     // An unrefused intent takes only Pair lookup after a crash: its covered
@@ -287,19 +299,20 @@ export function createCoveredDelivery(deps: {
     const launch = observedLaunch(item, row)
     if (launch === undefined || sameSession.some(r => launch <= r.at)) return { held: true, holdKind: 'receipt-undecided', branch: 'no-observed-later-launch' }
     const observation = item.fixed ? deps.readLegacyReceipt?.(input) : undefined
-    // Reuse Typed's exact match/credit rules; absence additionally needs a
-    // complete valid JSONL read. Every undecided check can try the read again.
+    // Reuse Typed's exact match/credit rules; absence additionally needs
+    // complete required references/files. Gone or provably pre-send history
+    // cannot veto it. Every undecided check can try the read again.
     if (observation?.receipt) return { held: false, receipt: observation.receipt, checked: true }
-    return { held: !observation?.complete, checked: true, holdKind: 'receipt-undecided', branch: 'receipt-unreadable' }
+    return { held: !observation?.complete, checked: true, holdKind: 'receipt-undecided',
+      branch: observation ? 'receipt-incomplete' : 'receipt-unavailable', candidates: observation?.candidates }
   }
-  function holdLegacy(input: CoveredLegacyObservation, kind: CoveredLegacyHoldKind = 'unknown-outcome', branch = 'unknown-outcome'): CoveredDeliveryAction {
+  function holdLegacy(input: CoveredLegacyObservation, kind: CoveredLegacyHoldKind = 'unknown-outcome', branch = 'unknown-outcome', candidates?: readonly ReceiptCandidateObservation[]): CoveredDeliveryAction {
     checkDeliveryCurrent(input)
     const seen = state(input.key).legacy, id = queueItemId(input.item)
     const branches = state(input.key).legacyBranches, branchId = id + '/' + branch
     if (!branches.has(branchId)) {
       branches.add(branchId)
-      const field = (value: string) => value.replace(/[^A-Za-z0-9_.:-]/g, char => '\\u' + char.charCodeAt(0).toString(16).padStart(4, '0'))
-      deps.info?.(input.key, `covered-legacy-held: persona=${field(input.key)} seq=${input.item.accepted.seq} ts=${field(input.item.accepted.ts)} branch=${branch}`)
+      deps.info?.(input.key, buildCoveredLegacyBranchLog({ key: input.key, seq: input.item.accepted.seq, ts: input.item.accepted.ts, branch, candidates }))
     }
     if (!seen.has(id)) {
       seen.add(id)
@@ -315,7 +328,7 @@ export function createCoveredDelivery(deps: {
     if (!isCoveredRow(input.row) || input.item.abandoned || coveredSubmittedFor(input.item, input.part)) return false
     const decision = legacyDecision(input)
     if (!decision.held) return false
-    holdLegacy(input, decision.holdKind, decision.branch)
+    holdLegacy(input, decision.holdKind, decision.branch, decision.candidates)
     return true
   }
   function reportDurableHold(input: Pick<CoveredDeliveryStep, 'key' | 'item' | 'current'> & { row?: GetResult }): boolean {
@@ -569,7 +582,7 @@ export function createCoveredDelivery(deps: {
     if (!isCoveredRow(fresh)) return 'legacy'
     if (!allProven(key)) return 'waiting'
     const legacy = legacyDecision({ ...input, row: fresh })
-    if (legacy.held) return holdLegacy(input, legacy.holdKind, legacy.branch)
+    if (legacy.held) return holdLegacy(input, legacy.holdKind, legacy.branch, legacy.candidates)
     if (legacy.receipt) {
       const receipt = legacy.receipt
       await deps.queue.append(key, { v: 1, kind: 'delivered', seq: item.accepted.seq, part, at: deps.now(),

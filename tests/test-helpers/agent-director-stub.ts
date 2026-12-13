@@ -1535,7 +1535,7 @@ export type GetResultOverrides =
 export type PersonaGetResultOverrides =
   & Omit<Partial<GetResult>, 'permission_requests'>
   & { permission_requests?: PermissionRequestRow[] | null }
-  & { transcript_status?: string; prior_sessions?: { jsonl_path?: string; session_id?: string; cwd?: string }[] }
+  & { transcript_status?: string; prior_sessions?: { jsonl_path?: string; session_id?: string; cwd?: string; recorded_at?: string }[] }
 
 /** The native released-client row, with deliberate malformed fixtures cast at the builder. */
 export type CannedGetResult = GetResult & Pick<PersonaGetResultOverrides, 'transcript_status' | 'prior_sessions'>

@@ -12,6 +12,8 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
 
   The ACK limit remains 3,000 ms. See [scheduler lanes](docker/README.md#the-scheduler-lanes-lane-2b-and-the-heavy-run) and [the AD release gate](docker/README.md#the-ad-release-gate) (b.4uo).
 
+- Fixed Busy Send holding a previous Typed send indefinitely because unrelated older transcripts had been removed or could no longer contain its receipt. Current and recorded-send transcripts remain required; a decided receipt records delivery or permits one covered resend. The `covered-legacy-held` log now distinguishes `receipt-incomplete` from `receipt-unavailable` and identifies incomplete candidates and reasons. See [Held legacy input](docs/troubleshooting.md#held-legacy-input) (b.ehq).
+
 - Release operators: `/publish prepare` now runs `SR-2.8` before Phase 1 preflight and requires an unsandboxed shell with Docker daemon access. Prepare requires the pinned base to exist; `/ci` may still build an absent base. `BASE_RECORD_READ_FAILED` now names the image, operation and cause, with distinct Docker-unreachable and "base image absent; build it" recovery; see [the pinned-release check](docker/README.md#pinned-agent-director-release-check) (b.htp).
 
 ---
