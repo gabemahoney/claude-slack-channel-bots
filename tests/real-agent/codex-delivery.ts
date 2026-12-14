@@ -276,18 +276,37 @@ async function poll<T>(step: string, check: () => Promise<T | undefined>, ms = 1
   const pollStage = scope === 'cleanup' && fatalOracle ? fatalOracle.stage : `${aiCase ? `${aiCase}-` : ''}${step}`
   stage = pollStage
   const end = Date.now() + ms
-  while (Date.now() < end) {
+  const retries = { ErrStoreBusy: 0, ErrCallTimeout: 0, ErrTmuxUnresponsive: 0 }
+  let lastTransient: { error: unknown } | undefined
+  try {
+    while (Date.now() < end) {
+      if (scope === 'scenario') throwFatalOracle()
+      stage = pollStage
+      let result: T | undefined
+      try {
+        result = await check()
+        lastTransient = undefined
+      } catch (error) {
+        const name = failureContext.transientRead(error)
+        if (name === undefined) throw error
+        retries[name] = Math.min(1000000, retries[name] + 1)
+        lastTransient = { error }
+      }
+      if (scope === 'scenario') throwFatalOracle()
+      if (result !== undefined && Date.now() <= end) return result
+      if (lastTransient && Date.now() >= end) break
+      await Bun.sleep(250)
+    }
     if (scope === 'scenario') throwFatalOracle()
     stage = pollStage
-    const result = await check()
-    if (scope === 'scenario') throwFatalOracle()
-    if (result !== undefined && Date.now() <= end) return result
-    await Bun.sleep(250)
+    record('bound', { step, milliseconds: ms })
+    if (lastTransient) throw lastTransient.error
+    throw failure.harnessError('observation-bound-exceeded', {}, `${step}: observation incomplete within bound`)
+  } finally {
+    try {
+      if (Object.values(retries).some(count => count > 0)) record('ad-retry', { step, retries })
+    } catch { /* Retry evidence must not replace the poll's return or rejection. */ }
   }
-  if (scope === 'scenario') throwFatalOracle()
-  stage = pollStage
-  record('bound', { step, milliseconds: ms })
-  throw failure.harnessError('observation-bound-exceeded', {}, `${step}: observation incomplete within bound`)
 }
 async function row() {
   if (failureContext.observeInstance(instance)) { lastRow = null; lastRollout = null }

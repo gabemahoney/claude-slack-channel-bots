@@ -2298,7 +2298,29 @@ Cleanup retirement runs its original bounded sweep and row-state verification in
 
 Pending observations retain the 180 s bound, measured from the durable send for item completion. `codex-bound.step` names the actual poll and `codex-failure.stage` names its AI case and current step, including multipart completion timeouts.
 
-AD or filesystem read failures remain fatal on the first read; these diagnostics add no retry, deadline change or acceptance exception. Diagnosing a transient failure still requires the collab1 rerun that names its site.
+#### Codex harness AD read retries
+
+Only `get` and `find-missing` rejections inside a harness `poll()` check can be retried, for these three classes. The citations are to agent-director 0.19.1's `docs/caller-contract.md` at commit `67c534c165e51c4a4255f7499be25e53ca16bf5c`:
+
+| Class | Contract lines / retry basis |
+|---|---|
+| `ErrStoreBusy` | `:49-55`, `:241-249`: retry within existing call allowances; store/lock contention can fail `get` and `find-missing` reads. |
+| `ErrCallTimeout` | `:101-102`: the verb may still complete; check the row first. For a read, the next read supplies that check. |
+| `ErrTmuxUnresponsive` | `:25-27`: retry with backoff and a cap; the existing poll interval and bound supply them. |
+
+`ErrTmuxKillFailed` stays fatal here: it is a `kill` result, and no poll calls `kill`. Every other class stays fatal because it is outside this closed read-retry policy: unknown outcomes, configuration/layout failures and refusals require their own contract handling, rather than another poll attempt.
+
+Recognition uses only the shared context's association of the exact rejection with `ad-get-failed` or `ad-find-missing-failed` and an allowed `adErrorClass`. Identity mismatches, damaged records, filesystem failures, unknown/unassociated errors and every non-read call still fail on the first error.
+
+One-shot reads outside a poll, including `retire()`'s final rollout/row reads, still fail on the first error. Cleanup's final-state read instead records the row as unavailable without failing the run; it adds no retry. The production engine's own reads keep their existing handling.
+
+Retries keep the original `end` and 250 ms interval. A latched fatal oracle wins before any retry sleep in scenario polls; cleanup retirement remains independent of that latch. A transient rejection at or beyond the deadline starts no further sleep.
+
+On expiry, `codex-bound` is recorded first. If the final attempt rejected transiently, the poll rethrows that exact rejection, so `codex-failure` names `ad-get-failed` or `ad-find-missing-failed` with `adErrorClass`; a final not-ready attempt instead gives `observation-bound-exceeded`, even after earlier transient errors.
+
+Each poll that recognizes at least one transient rejection attempts one supplementary `codex-ad-retry` record on exit, including when the bound or a latched oracle ends it before its retry. Counts measure recognized transient rejections by class, including the last before a bound or oracle abort, not extra attempts. Its fixed keys are `step` and `retries`, with exactly `ErrStoreBusy`, `ErrCallTimeout` and `ErrTmuxUnresponsive` counts, each a nonnegative integer capped at 1000000; no private values enter it.
+
+At bound expiry, record order is `codex-bound`, `codex-ad-retry`, then `codex-failure`. The retry record is best effort: a failed write never replaces the poll's return or rejection. A poll that recognized no transient rejections writes no retry record; the reason catalogue and snapshot schema are unchanged.
 
 #### Codex harness failure catalogue
 
@@ -2383,6 +2405,10 @@ Use [the runner's full admission and retirement contract](../docker/README.md#co
 The six synthetic Codex suites are `codex-config-keys.test.ts`, `codex-delivery-controls.test.ts`, `codex-ai-controls.test.ts`, `codex-gate-controls.test.ts`, `codex-failure-controls.test.ts` and `codex-failure-snapshot.test.ts`. They cover strict bounded child checkpoints, atomic markers, both durable pair IDs, marker-first consistent reads, diagnostics before kill, completed multipart acknowledgements and compaction-preserved FIFO evidence.
 
 `codex-failure-controls.test.ts` extracts the actual driver/helper throw sites and catch, tests the facade/unknown split across all 84 pinned AD classes with original rejection identity, oracle and global fallbacks, undefined/NaN latch selection and leak checks. Startup controls execute the real `startupFailure` before packed bindings and after facade-context installation.
+
+Round-2 controls execute the actual waiting, completion and cleanup retirement polls: recovery and bound exhaustion for each retryable class, rollout-row and `find-missing` recovery, mixed counts, the 1000000 cap and a final not-ready result. Negative controls keep every other facade class, unknown/primitive/non-AD errors, identity mismatch, damaged records and non-read rejections immediately fatal.
+
+They also require oracle precedence before retry sleep, no further sleep when a transient read spends the deadline, and exactly 250 ms with time remaining. Retry-record write failures must preserve the original bound rejection or latched oracle diagnostic and frozen snapshot; leak checks cover the records and retained failure.
 
 `codex-failure-snapshot.test.ts` checks every mode's actual catch/cleanup ordering, first-failure retention, context changes, strict private bounded atomic files and writer failure. Unsafe existing folder/file modes must be refused with their modes and bytes unchanged.
 

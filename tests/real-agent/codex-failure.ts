@@ -55,6 +55,7 @@ export const AD_ERROR_NAMES = [
   'ErrTemplateNotFound', 'ErrTemplateNameUnsafe',
 ] as const
 type AdName = typeof AD_ERROR_NAMES[number]
+export const TRANSIENT_AD_READ_CLASSES = ['ErrStoreBusy', 'ErrCallTimeout', 'ErrTmuxUnresponsive'] as const
 type AdConstructors = Partial<Record<AdName | 'AgentDirectorError', abstract new (...args: any[]) => Error>>
 export type AdInstanceCheck = (value: unknown, constructor: any) => boolean
 export interface CodexFailure {
@@ -239,6 +240,12 @@ export function createCodexFailureContext(constructors: AdConstructors, isInstan
   function map(error: unknown): CodexFailure {
     return projectCodexFailure(known(error) ?? mapCodexFailure(error, constructors, isInstance))
   }
+  function transientRead(error: unknown): typeof TRANSIENT_AD_READ_CLASSES[number] | undefined {
+    if (!object(error)) return undefined
+    const diagnostic = associated.get(error)
+    if (diagnostic?.reason !== 'ad-get-failed' && diagnostic?.reason !== 'ad-find-missing-failed') return undefined
+    return TRANSIENT_AD_READ_CLASSES.find(name => name === diagnostic.detail.adErrorClass)
+  }
   async function adCall<T>(verb: AdFailureVerb, call: () => Promise<T>): Promise<T> {
     try { return await call() }
     catch (error) {
@@ -253,5 +260,5 @@ export function createCodexFailureContext(constructors: AdConstructors, isInstan
       throw error
     }
   }
-  return { map, adCall, matchingLatch: matchingFailureLatch, observeInstance, observeRow }
+  return { map, adCall, transientRead, matchingLatch: matchingFailureLatch, observeInstance, observeRow }
 }

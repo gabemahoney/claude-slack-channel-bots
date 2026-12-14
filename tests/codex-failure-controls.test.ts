@@ -136,7 +136,7 @@ function fixture() {
 }
 type Fixture = ReturnType<typeof fixture>
 type RecordValue = { label: string; value: any }
-async function capture(f: Fixture, action: string, options: { functions?: string[]; deps?: Record<string, any>; setup?: string } = {}) {
+async function capture(f: Fixture, action: string, options: { functions?: string[]; deps?: Record<string, any>; setup?: string; advanceSleep?: (ms: number) => number; onLog?: (line: string) => void } = {}) {
   let clock = 1100, reads = 0
   const stdout: string[] = [], stderr: string[] = [], records: RecordValue[] = [], redacted: string[] = []
   const client = { get: async () => { reads++; return structuredClone(f.row) }, sendKeys: async () => ({}), kill: async () => ({}),
@@ -148,8 +148,8 @@ async function capture(f: Fixture, action: string, options: { functions?: string
     client, nativeRollouts: new Map(), liveInstances: new Set(),
     queue: { item: () => item }, receivedItem: () => {}, preparation: { prepare: async () => {} },
     process: { argv: ['bun', 'driver', 'ai'], env: {}, exitCode: 0 },
-    console: { log: (s: string) => { stdout.push(s); const match = /^recorded: codex-(\S+) (.*)$/.exec(s); if (match) records.push({ label: match[1]!, value: JSON.parse(match[2]!) }) }, error: (s: string) => stderr.push(s) },
-    Date: { now: () => clock }, Bun: { sleep: async (ms: number) => { clock += ms } },
+    console: { log: (s: string) => { stdout.push(s); const match = /^recorded: codex-(\S+) (.*)$/.exec(s); if (match) records.push({ label: match[1]!, value: JSON.parse(match[2]!) }); options.onLog?.(s) }, error: (s: string) => stderr.push(s) },
+    Date: { now: () => clock }, Bun: { sleep: async (ms: number) => { clock += options.advanceSleep ? options.advanceSleep(ms) : ms } },
     ...options.deps }
   // Record uses the production redactor, with an explicit empty environment;
   // private noncredential values must be excluded by projection, not masking.
@@ -185,6 +185,314 @@ function mapped(result: Awaited<ReturnType<typeof capture>>, reason: string, det
 }
 
 describe('actual poll, row and rollout throw sites', () => {
+  describe('transient AD reads inside the existing poll bound (round 2)', () => {
+    const retried = ['ErrStoreBusy', 'ErrCallTimeout', 'ErrTmuxUnresponsive']
+    const waitingFunctions = ['poll', 'row', 'waiting']
+    function retryRecord(r: Awaited<ReturnType<typeof capture>>, step: string, counts: Partial<Record<string, number>>) {
+      const retries = { ErrStoreBusy: 0, ErrCallTimeout: 0, ErrTmuxUnresponsive: 0, ...counts }
+      expect(r.records.filter(v => v.label === 'ad-retry')).toEqual([{ label: 'ad-retry', value: { step, retries } }])
+      expect(r.stdout.filter(line => line.startsWith('recorded: codex-ad-retry '))).toEqual([
+        `recorded: codex-ad-retry ${JSON.stringify({ step, retries })}`,
+      ])
+    }
+    function noRetry(r: Awaited<ReturnType<typeof capture>>) {
+      expect(r.records.filter(v => v.label === 'ad-retry' || v.label === 'bound')).toEqual([])
+      expect(r.elapsed).toBe(0)
+    }
+    function snapshotFailure(f: Fixture, r: Awaited<ReturnType<typeof capture>>) {
+      const disk = failureSnapshot.readCodexFailureSnapshot(join(f.root, 'failure-evidence/codex-failure-ai.json'))
+      safeOutput(disk)
+      expect(JSON.stringify(disk)).not.toContain(f.path)
+      expect(disk.status).toBe('valid')
+      const { errorClass, reason, detail } = r.records.find(v => v.label === 'failure')!.value
+      expect(disk.value.failure).toEqual({ errorClass, reason, detail })
+      return disk.value
+    }
+    describe('accepted CRR2 fixes', () => {
+      test('retry-record write failure preserves the transient-bound rejection and diagnostic', async () => {
+        const f = fixture(), loggingError = new Error(wrongValue)
+        let gets = 0, writes = 0, last: unknown
+        try {
+          const r = await capture(f, 'await poll("native completion", async () => { await row(); return true }, 1000)', {
+            functions: ['poll', 'row'], deps: { client: { get: async () => { gets++; last = adError('ErrStoreBusy'); throw last } } },
+            // Capture the attempted console write before simulating its throw.
+            // The production record, redactor and outer catch still execute.
+            onLog: line => { if (line.startsWith('recorded: codex-ad-retry ')) { writes++; throw loggingError } },
+          })
+          expect(r.caught === last, 'retry-record write replaced the final AD rejection').toBe(true)
+          mapped(r, 'ad-get-failed', { adErrorClass: 'ErrStoreBusy' })
+          expect(gets).toBe(4); expect(writes).toBe(1); expect(r.elapsed).toBe(1000)
+          expect(r.stage).toBe('native completion')
+          expect(r.records.map(v => v.label)).toEqual(['bound', 'ad-retry', 'failure'])
+          expect(r.records[0]!.value).toEqual({ step: 'native completion', milliseconds: 1000 })
+          retryRecord(r, 'native completion', { ErrStoreBusy: 4 })
+          snapshotFailure(f, r)
+        } finally { f.cleanup() }
+      })
+      test('retry-record write failure preserves the oracle rejection and frozen snapshot', async () => {
+        const f = fixture(), transient = adError('ErrStoreBusy'), fatal = new Error(wrongValue), loggingError = new Error(wrongValue)
+        let gets = 0, writes = 0
+        try {
+          const r = await capture(f, 'await rollout(); await waiting()', {
+            functions: ['poll', 'row', 'rollout', 'waiting'], deps: {
+              expectedRow: f.row, privateError: transient, privateOracle: fatal, countGet: () => ++gets, authContract: () => {},
+            }, setup: `client.get = async () => {
+              if (countGet() === 1) return expectedRow
+              stage = 'AI-AC15-part-1-native completion and answer oracle'
+              try { latchFatalOracle(privateOracle, 'oracle-rejected') } catch {}
+              lastRow = { state: 'ended', matched: Object.fromEntries(failure.IDENTITY_FIELDS.map(field => [field, false])), jsonlPathPresent: false, sessionIdPresent: false }
+              lastRollout = failureSnapshot.emptyRolloutSummary(1)
+              throw privateError
+            }`,
+            onLog: line => { if (line.startsWith('recorded: codex-ad-retry ')) { writes++; throw loggingError } },
+          })
+          expect(r.caught === fatal, 'retry-record write replaced the latched oracle rejection').toBe(true)
+          mapped(r, 'oracle-rejected')
+          expect(gets).toBe(2); expect(writes).toBe(1); expect(r.elapsed).toBe(0)
+          expect(r.stage).toBe('AI-AC15-part-1-native completion and answer oracle')
+          expect(r.records.map(v => v.label)).toEqual(['ad-retry', 'failure'])
+          retryRecord(r, 'AD waiting row', { ErrStoreBusy: 1 })
+          const saved = snapshotFailure(f, r)
+          expect(saved).toEqual(r.fatalOracle.snapshot)
+          expect(saved.row).toEqual(failureSnapshot.projectCodexRowSummary(f.row, 'cscb_synthetic', f.work))
+          expect(saved.rollout).toEqual({ size: f.bytes().length, incomplete: false, recordCount: 7,
+            lastRecordKind: 'task_complete', lastRecordOffset: evidence.projectCodexRollout(f.bytes(), session).records.at(-1)!.offset })
+        } finally { f.cleanup() }
+      })
+      test.each([1100, 1000])('delayed transient rejection after %i ms reaches the bound without another sleep', async delay => {
+        const f = fixture(), error = adError('ErrStoreBusy'), sleeps: number[] = []
+        let now = 1100, gets = 0
+        try {
+          const r = await capture(f, 'await poll("native completion", async () => { await row(); return true }, 1000)', {
+            functions: ['poll', 'row'], deps: {
+              Date: { now: () => now }, Bun: { sleep: async (ms: number) => { sleeps.push(ms); now += ms } },
+              client: { get: async () => { gets++; now += delay; throw error } },
+            },
+          })
+          expect(sleeps, 'no retry allowance remains after this read').toEqual([])
+          expect(now).toBe(1100 + delay); expect(gets).toBe(1)
+          expect(r.caught === error, 'the bound must rethrow the exact last AD rejection').toBe(true)
+          mapped(r, 'ad-get-failed', { adErrorClass: 'ErrStoreBusy' })
+          expect(r.stage).toBe('native completion')
+          expect(r.records.map(v => v.label)).toEqual(['bound', 'ad-retry', 'failure'])
+          expect(r.records[0]!.value).toEqual({ step: 'native completion', milliseconds: 1000 })
+          retryRecord(r, 'native completion', { ErrStoreBusy: 1 })
+          snapshotFailure(f, r)
+        } finally { f.cleanup() }
+      })
+      test('transient rejection with time remaining still sleeps exactly 250 ms before recovery', async () => {
+        const f = fixture(), error = adError('ErrStoreBusy'), sleeps: number[] = []
+        let now = 1100, gets = 0
+        try {
+          const r = await capture(f, 'await poll("native completion", async () => { await row(); return true }, 1000)', {
+            functions: ['poll', 'row'], deps: {
+              Date: { now: () => now }, Bun: { sleep: async (ms: number) => { sleeps.push(ms); now += ms } },
+              client: { get: async () => { if (++gets === 1) { now += 100; throw error }; return f.row } },
+            },
+          })
+          expect(sleeps).toEqual([250]); expect(now).toBe(1450); expect(gets).toBe(2)
+          expect(r.exit).toBe(0); expect(r.caught).toBeUndefined()
+          expect(r.records.map(v => v.label)).toEqual(['ad-retry'])
+          retryRecord(r, 'native completion', { ErrStoreBusy: 1 })
+          expect(fs.existsSync(join(f.root, 'failure-evidence'))).toBe(false)
+        } finally { f.cleanup() }
+      })
+    })
+    test.each(retried)('waiting recovers after one %s get rejection', async name => {
+      const f = fixture(), error = adError(name)
+      let gets = 0
+      try {
+        f.row.state = 'waiting'
+        const r = await capture(f, 'if (await waiting() !== expectedRow) throw new Error("wrong waiting result")', {
+          functions: waitingFunctions, deps: { expectedRow: f.row, authContract: () => {},
+            client: { get: async () => { if (++gets === 1) throw error; return f.row } } },
+        })
+        expect(r.exit, 'first transient rejection must not end waiting').toBe(0)
+        expect(r.records.filter(v => v.label === 'failure' || v.label === 'bound')).toEqual([])
+        expect(gets).toBe(2); expect(r.elapsed).toBe(250)
+        retryRecord(r, 'AD waiting row', { [name]: 1 })
+        expect(fs.existsSync(join(f.root, 'failure-evidence'))).toBe(false)
+      } finally { f.cleanup() }
+    })
+    test.each(retried)('waiting bounds repeated %s get rejections and rethrows the final rejection', async name => {
+      const f = fixture()
+      let gets = 0, last: unknown
+      try {
+        const r = await capture(f, 'await waiting()', { functions: waitingFunctions, deps: {
+          client: { get: async () => { gets++; last = adError(name); throw last } }, authContract: () => {},
+        } })
+        expect(r.records.some(v => v.label === 'bound'), 'no codex-bound; first transient rejection ended the poll').toBe(true)
+        expect(r.records.filter(v => v.label === 'bound')).toEqual([{ label: 'bound', value: { step: 'AD waiting row', milliseconds: 120000 } }])
+        expect(r.caught).toBe(last); expect(gets).toBe(480); expect(r.elapsed).toBe(120000)
+        expect(r.stage).toBe('AD waiting row')
+        mapped(r, 'ad-get-failed', { adErrorClass: name })
+        expect(r.records.findIndex(v => v.label === 'bound')).toBeLessThan(r.records.findIndex(v => v.label === 'failure'))
+        retryRecord(r, 'AD waiting row', { [name]: 480 })
+        snapshotFailure(f, r)
+      } finally { f.cleanup() }
+    })
+    test('native completion retries ErrStoreBusy from the real rollout row read', async () => {
+      const f = fixture(), error = adError('ErrStoreBusy')
+      let gets = 0
+      try {
+        const r = await capture(f, 'await poll("native completion", async () => (await rollout()).data, 1000)', {
+          functions: ['poll', 'row', 'rollout'], deps: { client: { get: async () => { if (++gets === 1) throw error; return f.row } } },
+        })
+        expect(r.exit, 'transient rollout row read must stay inside the poll').toBe(0)
+        expect(gets).toBe(2); expect(r.elapsed).toBe(250); expect(r.stage).toBe('native completion')
+        expect(r.records.filter(v => v.label === 'failure' || v.label === 'bound')).toEqual([])
+        retryRecord(r, 'native completion', { ErrStoreBusy: 1 })
+      } finally { f.cleanup() }
+    })
+    test('cleanup row retirement retries ErrStoreBusy from find-missing', async () => {
+      const f = fixture(), error = adError('ErrStoreBusy')
+      let finds = 0, gets = 0
+      try {
+        const r = await capture(f, 'if (await retired(instance) !== true) throw new Error("row not retired")', {
+          functions: ['poll', 'retired'], deps: { client: {
+            findMissing: async () => { if (++finds === 1) throw error; return {} },
+            get: async () => { gets++; return { ...f.row, state: 'ended' } },
+          } },
+        })
+        expect(r.exit, 'transient find-missing must not end cleanup').toBe(0)
+        expect(finds).toBe(2); expect(gets).toBe(1); expect(r.elapsed).toBe(250)
+        expect(r.records.filter(v => v.label === 'failure' || v.label === 'bound')).toEqual([])
+        retryRecord(r, 'row retirement', { ErrStoreBusy: 1 })
+      } finally { f.cleanup() }
+    })
+    test('waiting counts mixed transient classes separately in one record', async () => {
+      const f = fixture(), errors = ['ErrStoreBusy', 'ErrCallTimeout', 'ErrStoreBusy', 'ErrTmuxUnresponsive'].map(adError)
+      let gets = 0
+      try {
+        f.row.state = 'waiting'
+        const r = await capture(f, 'await waiting()', { functions: waitingFunctions, deps: { authContract: () => {},
+          client: { get: async () => { const index = gets++; if (index < errors.length) throw errors[index]; return f.row } },
+        } })
+        expect(r.exit, 'mixed transient rejections must be retried').toBe(0)
+        expect(gets).toBe(5); expect(r.elapsed).toBe(1000)
+        expect(r.records.filter(v => v.label === 'failure' || v.label === 'bound')).toEqual([])
+        retryRecord(r, 'AD waiting row', { ErrStoreBusy: 2, ErrCallTimeout: 1, ErrTmuxUnresponsive: 1 })
+      } finally { f.cleanup() }
+    })
+    test('a final not-ready row at the bound clears the prior transient failure', async () => {
+      const f = fixture(), error = adError('ErrStoreBusy')
+      let gets = 0
+      try {
+        const r = await capture(f, 'await waiting()', { functions: waitingFunctions, deps: {
+          client: { get: async () => { if (++gets < 480) throw error; return f.row } }, authContract: () => {},
+        } })
+        expect(r.records.some(v => v.label === 'bound'), 'no codex-bound; first transient rejection ended the poll').toBe(true)
+        expect(gets).toBe(480); expect(r.elapsed).toBe(120000); expect(r.stage).toBe('AD waiting row')
+        expect(r.records.filter(v => v.label === 'bound')).toEqual([{ label: 'bound', value: { step: 'AD waiting row', milliseconds: 120000 } }])
+        mapped(r, 'observation-bound-exceeded')
+        retryRecord(r, 'AD waiting row', { ErrStoreBusy: 479 })
+        snapshotFailure(f, r)
+      } finally { f.cleanup() }
+    })
+    test('retry counts saturate at 1000000 without ending the poll early', async () => {
+      const f = fixture(), error = adError('ErrStoreBusy')
+      let attempts = 0, sleeps = 0, wrongInterval = false
+      try {
+        // Associate once through the real read boundary, then reuse that exact
+        // rejection. A frozen injected clock makes 1000002 retries inexpensive.
+        const r = await capture(f, `
+          try { await row() } catch {}
+          await poll('native completion', async () => {
+            if (attempt()) throw privateError
+            return true
+          }, 1000)`, { functions: ['row', 'poll'],
+          deps: { privateError: error, attempt: () => ++attempts <= 1000002, client: { get: async () => { throw error } } },
+          advanceSleep: ms => { wrongInterval ||= ms !== 250; sleeps++; return 0 },
+        })
+        expect(r.exit, 'a retryable read rejection must not end the cap control').toBe(0)
+        expect(attempts).toBe(1000003); expect(sleeps).toBe(1000002)
+        expect(wrongInterval).toBe(false)
+        retryRecord(r, 'native completion', { ErrStoreBusy: 1000000 })
+        expect(r.records.filter(v => v.label === 'failure' || v.label === 'bound')).toEqual([])
+      } finally { f.cleanup() }
+    }, 60000)
+    test.each([...failure.AD_ERROR_NAMES.filter((name: string) => !retried.includes(name)), 'unknown-ad-error', 'primitive', 'non-AD Error'])('waiting immediately rejects %s without retry', async name => {
+      const f = fixture()
+      const error = name === 'unknown-ad-error' ? adError('base-impostor') : name === 'primitive' ? wrongValue
+        : name === 'non-AD Error' ? adError('arbitrary-error') : adError(name)
+      let gets = 0
+      try {
+        const r = await capture(f, 'await waiting()', { functions: waitingFunctions, deps: {
+          client: { get: async () => { gets++; throw error } }, authContract: () => {},
+        } })
+        expect(r.caught).toBe(error); expect(gets).toBe(1); expect(r.stage).toBe('AD waiting row')
+        mapped(r, 'ad-get-failed', { adErrorClass: failure.AD_ERROR_NAMES.includes(name) ? name : 'unknown-ad-error' }, compatibility.includes(name) ? name : 'other')
+        noRetry(r)
+      } finally { f.cleanup() }
+    })
+    test.each(['ad-row-identity-mismatch', 'rollout-record-damaged'])('%s inside a poll remains immediately fatal', async reason => {
+      const f = fixture()
+      try {
+        const offset = f.bytes().length
+        if (reason === 'ad-row-identity-mismatch') f.row.cwd = wrongValue
+        else fs.appendFileSync(f.path, '{' + wrongValue + '\n')
+        const r = await capture(f, reason === 'ad-row-identity-mismatch' ? 'await waiting()'
+          : 'await poll("native completion", async () => (await rollout()).data, 1000)', {
+          functions: ['poll', 'row', 'rollout', 'waiting'], deps: { authContract: () => {} },
+        })
+        mapped(r, reason, reason === 'ad-row-identity-mismatch' ? { fields: ['cwd'] } : { offset })
+        expect(r.reads).toBe(1); noRetry(r)
+      } finally { f.cleanup() }
+    })
+    test.each(retried)('%s from send-keys inside a poll remains immediately fatal', async name => {
+      const f = fixture(), error = adError(name)
+      let sends = 0, gets = 0
+      try {
+        const r = await capture(f, `await poll('native completion', async () => {
+          await row()
+          await failureContext.adCall('send-keys', () => client.sendKeys({ text: privateText }))
+          return true
+        }, 1000)`, { functions: ['poll', 'row'], deps: { privateText: wrongValue,
+          client: { get: async () => { gets++; return f.row }, sendKeys: async () => { sends++; throw error } },
+        } })
+        expect(r.caught).toBe(error); expect(sends).toBe(1); expect(gets).toBe(1)
+        mapped(r, 'ad-send-keys-failed', { adErrorClass: name }); noRetry(r)
+      } finally { f.cleanup() }
+    })
+    test('a latched fatal oracle beats a pending transient rejection before polling', async () => {
+      const f = fixture(), error = adError('ErrStoreBusy'), fatal = new Error(wrongValue)
+      let gets = 0
+      try {
+        const r = await capture(f, `
+          try { await row() } catch {}
+          stage = 'AI-AC15-part-1-native completion and answer oracle'
+          try { latchFatalOracle(privateOracle, 'oracle-rejected') } catch {}
+          await waiting()`, { functions: waitingFunctions, deps: { privateOracle: fatal, authContract: () => {},
+          client: { get: async () => { gets++; throw error } },
+        } })
+        expect(r.caught).toBe(fatal); expect(gets).toBe(1)
+        expect(r.stage).toBe('AI-AC15-part-1-native completion and answer oracle')
+        mapped(r, 'oracle-rejected'); noRetry(r)
+      } finally { f.cleanup() }
+    })
+    test('an oracle latched while a transient read rejects wins before any retry sleep', async () => {
+      const f = fixture(), error = adError('ErrStoreBusy'), fatal = new Error(wrongValue)
+      let gets = 0
+      try {
+        // Unlike the prelatched negative control, the baseline reaches this
+        // read and aborts on it. The fixed poll must consult its fatal latch
+        // after recognizing the transient rejection, before sleeping.
+        const r = await capture(f, 'await waiting()', { functions: waitingFunctions, deps: {
+          privateError: error, privateOracle: fatal, countGet: () => { gets++ }, authContract: () => {},
+        }, setup: `client.get = async () => {
+          countGet()
+          stage = 'AI-AC15-part-1-native completion and answer oracle'
+          try { latchFatalOracle(privateOracle, 'oracle-rejected') } catch {}
+          throw privateError
+        }` })
+        mapped(r, 'oracle-rejected')
+        expect(r.caught).toBe(fatal); expect(gets).toBe(1); expect(r.elapsed).toBe(0)
+        expect(r.stage).toBe('AI-AC15-part-1-native completion and answer oracle')
+        expect(r.records.filter(v => v.label === 'bound')).toEqual([])
+        snapshotFailure(f, r)
+      } finally { f.cleanup() }
+    })
+  })
   test.each(['instance_id', 'agent', 'labels.tag_prompt', 'relay_mode', 'cwd'])('identity predicate %s exposes the field name only', async field => {
     const f = fixture()
     try {
@@ -889,5 +1197,59 @@ describe('new import-safe shared mapper contract (separate from baseline site co
       safeOutput(projected)
       expect(projected).toEqual({ errorClass: 'other', reason: 'unclassified-harness-error', detail: {} })
     }
+  })
+})
+
+describe('transientRead context contract (round 2, separate from baseline site controls)', () => {
+  const retried = ['ErrStoreBusy', 'ErrCallTimeout', 'ErrTmuxUnresponsive']
+  async function context() {
+    const module: any = await import(helperURL.href)
+    expect(module.TRANSIENT_AD_READ_CLASSES, 'missing closed transient read export').toEqual(retried)
+    const value = module.createCodexFailureContext(diagnosticConstructors, isAdErrorInstance)
+    expect(typeof value.transientRead).toBe('function')
+    return value
+  }
+  async function associate(value: any, verb: string, error: unknown) {
+    let rejected = false
+    try { await value.adCall(verb, async () => { throw error }) }
+    catch (caught) { rejected = true; expect(caught).toBe(error) }
+    expect(rejected).toBe(true)
+    safeOutput(value.map(error))
+  }
+  test.each(['get', 'find-missing'].flatMap(verb => retried.map(name => ({ verb, name }))))('$verb recognizes only its exact associated $name rejection', async ({ verb, name }) => {
+    const value = await context(), other = await context(), error = adError(name)
+    expect(value.transientRead(error)).toBeUndefined()
+    await associate(value, verb, error)
+    const result = value.transientRead(error)
+    safeOutput(result); expect(result).toBe(name)
+    expect(value.transientRead(adError(name))).toBeUndefined()
+    expect(other.transientRead(error)).toBeUndefined()
+    expect(value.map(error)).toEqual({ errorClass: 'other', reason: `ad-${verb}-failed`, detail: { adErrorClass: name } })
+  })
+  test.each(['send-keys', 'kill', 'spawn', 'close', 'client-create'].flatMap(verb => retried.map(name => ({ verb, name }))))('$verb never makes $name retryable', async ({ verb, name }) => {
+    const value = await context(), error = adError(name)
+    await associate(value, verb, error)
+    const result = value.transientRead(error)
+    safeOutput({ result }); expect(result).toBeUndefined()
+  })
+  test('non-transient, unknown, primitive, harness and oracle rejections stay unrecognized', async () => {
+    const value = await context()
+    const oracleError = Object.assign(new Error(wrongValue), { reason: 'native-turn-invalid' })
+    const errors = [...failure.AD_ERROR_NAMES.filter((name: string) => !retried.includes(name)).map(adError),
+      adError('base-impostor'), adError('arbitrary-error'), wrongValue, undefined, NaN,
+      failure.harnessError('ad-row-identity-mismatch', { fields: ['cwd'] }), oracleError,
+      adError('hostile-getters'), adError('hostile-toJSON')]
+    for (const error of errors) {
+      await associate(value, 'get', error)
+      const result = value.transientRead(error)
+      safeOutput({ result }); expect(result).toBeUndefined()
+    }
+  })
+  test('nested non-read association cannot be relabeled by an outer get call', async () => {
+    const value = await context(), error = adError('ErrStoreBusy')
+    try { await value.adCall('get', () => value.adCall('send-keys', async () => { throw error })) } catch (caught) { expect(caught).toBe(error) }
+    safeOutput(value.map(error))
+    expect(value.map(error)).toEqual({ errorClass: 'other', reason: 'ad-send-keys-failed', detail: { adErrorClass: 'ErrStoreBusy' } })
+    expect(value.transientRead(error)).toBeUndefined()
   })
 })
