@@ -839,7 +839,11 @@ const NON_RELEASE_PASS_EXIT = 3
 
 const KIT_DIR = import.meta.dir
 const TEMPLATE_DIR = join(KIT_DIR, 'template')
-const TEMPLATE_FILES: readonly string[] = ['Dockerfile', 'entry.sh', 'filter-regression.ts', 'perm-stub-claude.sh', 'patch-client-check.py']
+const APT_HELPER = 'docker/ubuntu-apt-install.sh'
+const TEMPLATE_FILES: readonly string[] = ['Dockerfile', 'entry.sh', 'filter-regression.ts', 'perm-stub-claude.sh', 'patch-client-check.py', 'ubuntu-apt-install.sh']
+function templateSource(file: string): string {
+  return file === 'ubuntu-apt-install.sh' ? join(KIT_DIR, '../..', APT_HELPER) : join(TEMPLATE_DIR, file)
+}
 const EXECUTABLE_TEMPLATE_FILES: readonly string[] = ['entry.sh', 'perm-stub-claude.sh']
 const PREPARE_SCRIPT = join(KIT_DIR, 'prepare.sh')
 
@@ -1470,7 +1474,7 @@ function referenceSource(tag: string): RoleSource {
 /** Copies template files into a context, with their modes. */
 function copyTemplate(context: string, files: readonly string[]): void {
   for (const file of files) {
-    copyFileSync(join(TEMPLATE_DIR, file), join(context, file))
+    copyFileSync(templateSource(file), join(context, file))
     chmodSync(join(context, file), EXECUTABLE_TEMPLATE_FILES.includes(file) ? 0o755 : 0o644)
   }
 }
@@ -1745,7 +1749,7 @@ interface RunContext {
 
 /** The template files whose copy in a context differs from the kit's. */
 function staleTemplateFiles(context: string): string[] {
-  return TEMPLATE_FILES.filter((file) => !existsSync(join(context, file)) || sha256File(join(context, file)) !== sha256File(join(TEMPLATE_DIR, file)))
+  return TEMPLATE_FILES.filter((file) => !existsSync(join(context, file)) || sha256File(join(context, file)) !== sha256File(templateSource(file)))
 }
 
 /**
@@ -2055,7 +2059,7 @@ interface KitProvenance {
 
 /** The kit's own files: the template, prepare.sh, this driver and the ci-run planner it imports. */
 const KIT_FILES: readonly string[] = [
-  ...TEMPLATE_FILES.map((file) => `scripts/ad-gate/template/${file}`),
+  ...TEMPLATE_FILES.map((file) => file === 'ubuntu-apt-install.sh' ? APT_HELPER : `scripts/ad-gate/template/${file}`),
   'scripts/ad-gate/prepare.sh',
   'scripts/ad-gate/ad-gate.ts',
   'scripts/ci-run.ts',

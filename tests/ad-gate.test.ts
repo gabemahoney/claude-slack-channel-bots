@@ -109,7 +109,7 @@
 
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import { createHash } from 'node:crypto'
-import { appendFileSync, chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -1915,7 +1915,13 @@ function tagScriptText(requires: string | null): string {
 }
 
 /** What the kit loads at run time, copied into the scratch repository; prepare.sh is the fake's. */
-const KIT_COPY = ['scripts/ad-gate/ad-gate.ts', 'scripts/ad-gate/template', 'scripts/ci-run.ts', 'scripts/lib/ad-latest.ts', 'scripts/codex-login.ts', 'scripts/non-reclaimable-memory.ts', 'scripts/safe-docker-inspect.ts', 'src/codex-config-keys.ts']
+const APT_HELPER = 'docker/ubuntu-apt-install.sh'
+const APT_CONTEXT_HELPER = 'ubuntu-apt-install.sh'
+const HELPER_RESUME_CASES = (['candidate', 'reference'] as const).flatMap(role =>
+  (['missing', 'changed'] as const).flatMap(kind =>
+    ([false, true] as const).map(submitted => ({ role, kind, submitted, name: `resume-apt-${role}-${kind}-${submitted ? 'submitted' : 'unsubmitted'}` }))))
+
+const KIT_COPY = [APT_HELPER, 'scripts/ad-gate/ad-gate.ts', 'scripts/ad-gate/template', 'scripts/ci-run.ts', 'scripts/lib/ad-latest.ts', 'scripts/codex-login.ts', 'scripts/non-reclaimable-memory.ts', 'scripts/safe-docker-inspect.ts', 'src/codex-config-keys.ts']
 
 /**
  * One command-line run's limit. A run with a reference launches about 25
@@ -2026,6 +2032,11 @@ ${runnerSeam}`)
     expect(schedulerSource.split(from)).toHaveLength(2)
     schedulerSource = schedulerSource.replace(from, to)
   }
+  const roleSeam = '  const env = new Map'
+  expect(schedulerSource.split(roleSeam)).toHaveLength(2)
+  schedulerSource = schedulerSource.replace(roleSeam, `  // Stop after the real driver prepared a context, before any fake job exists.
+  if ((scenario as Scenario & {stopBeforeRoleSubmit?: Role}).stopBeforeRoleSubmit === role) process.exit(3)
+${roleSeam}`)
   writeFileSync(join(root, 'fake-jobsched.ts'), schedulerSource)
   writeFileSync(join(repo, 'scripts', 'ad-gate', 'prepare.sh'), `#!/usr/bin/env bash\nexec ${quoted(process.execPath)} ${quoted(join(root, 'fake-prepare.ts'))} "$@"\n`)
   writeFileSync(jobsched, `#!/bin/sh\nexec ${quoted(process.execPath)} ${quoted(join(root, 'fake-jobsched.ts'))} "$@"\n`)
@@ -2275,10 +2286,22 @@ describe('the command line over a fake scheduler', () => {
       runs[name] = await runGate(dir, ['--dry-run'])
       runs[`${name}-resumed`] = await runGate(dir, ['--resume'])
     }
+    const resumedHelper = async ({ role, kind, submitted, name }: typeof HELPER_RESUME_CASES[number]): Promise<void> => {
+      const stopRole = role === 'candidate' ? 'cand' : 'ref'
+      const scenario = { fail: { cand: ['test-5'], ref: ['test-5'] }, ...(!submitted ? { stopBeforeRoleSubmit: stopRole } : {}) }
+      const dir = scenarioDir(name, scenario, tagCommit)
+      runs[name] = await runGate(dir, [])
+      const helper = join(runs[name].out, `cscb-${CSCB_VERSION}`, role, 'context', APT_CONTEXT_HELPER)
+      if (kind === 'missing') rmSync(helper, { force: true })
+      else writeFileSync(helper, '# stale helper must not be submitted\n')
+      scenarioDir(name, { fail: scenario.fail }, tagCommit)
+      runs[`${name}-resumed`] = await runGate(dir, ['--resume'])
+    }
     const slotScenario = { scripts: SLOT_SCRIPTS, durations: SLOT_DURATIONS }
     const isolationScenario = { scripts: ISOLATION_SCRIPTS, durations: ISOLATION_DURATIONS, burstDriver: BURST_V0191, waitBatches: [] }
     const twoReleases = ['--cscb-version', SECOND_CSCB_VERSION]
     await Promise.all([
+      ...HELPER_RESUME_CASES.map(resumedHelper),
       // The shard count from the free slots (engineer fix round 3).
       once('slot-choice', { ...slotScenario, slots: { limit: 6, active: 1, queued: 0 } }),
       once('shards-option', {}, ['--shards', '2']),
@@ -2427,6 +2450,7 @@ describe('the command line over a fake scheduler', () => {
       'scripts/ad-gate/prepare.sh',
       'scripts/ad-gate/ad-gate.ts',
       'scripts/ci-run.ts',
+      APT_HELPER,
     ]
     const sha256 = (path: string): string => createHash('sha256').update(readFileSync(join(repo, path))).digest('hex')
 
@@ -2854,6 +2878,44 @@ describe('the command line over a fake scheduler', () => {
     expect(resumed.stderr).toContain(`ad-gate: ${message}\n`)
     expect(resumed.stderr).not.toContain('(unexpected error)')
     expect([...submittedNames(resumed)].sort()).toEqual(CAND_NAMES)
+  })
+
+  test('both AD role contexts carry the kit helper bytes and normalized mode', () => {
+    const run = runs['shared-failure']
+    expect(run.code).toBe(0)
+    for (const role of ['candidate', 'reference']) {
+      const context = join(run.out, `cscb-${CSCB_VERSION}`, role, 'context')
+      expect(readFileSync(join(context, APT_CONTEXT_HELPER))).toEqual(readFileSync(join(repo, APT_HELPER)))
+      expect(statSync(join(context, APT_CONTEXT_HELPER)).mode & 0o777).toBe(0o644)
+      const dockerfile = readFileSync(join(context, 'Dockerfile'), 'utf8')
+      expect(dockerfile).toContain(`COPY ${APT_CONTEXT_HELPER} /opt/cscb-ci/ubuntu-apt-install.sh`)
+      expect(dockerfile).toContain('bash /opt/cscb-ci/ubuntu-apt-install.sh install')
+      expect(dockerfile).toContain('bash /opt/cscb-ci/ubuntu-apt-install.sh nodesource-20')
+    }
+  })
+
+  test.each(HELPER_RESUME_CASES)('apt helper $role/$kind (submitted: $submitted) obeys refresh/refuse boundary', ({ role, kind, submitted, name }) => {
+    const first = runs[name], resumed = runs[`${name}-resumed`]
+    const context = join(resumed.out, `cscb-${CSCB_VERSION}`, role, 'context'), helper = join(context, APT_CONTEXT_HELPER)
+    const roleKey = role === 'candidate' ? 'cand' : 'ref'
+    if (submitted) {
+      expect(first.code).toBe(0)
+      expect(resumed.code).toBe(2)
+      expect(resumed.stderr).toContain(`the ${role} context's ${APT_CONTEXT_HELPER} differ from the kit's, and jobs were submitted from it: start a new --out`)
+      expect(resumed.events).toEqual(first.events)
+      expect(resumed.calls.filter(call => call[0] === 'submit')).toEqual(first.calls.filter(call => call[0] === 'submit'))
+      if (kind === 'missing') expect(existsSync(helper)).toBe(false)
+      else expect(readFileSync(helper, 'utf8')).toBe('# stale helper must not be submitted\n')
+    } else {
+      expect(first.code).toBe(2)
+      expect(first.events.filter(event => event.event === 'submit' && event.name.includes(`-${roleKey}-`))).toEqual([])
+      expect(resumed.code).toBe(0)
+      expect(resumed.stdout).toContain(`refreshing ${APT_CONTEXT_HELPER} from the kit; nothing was submitted from this context`)
+      expect(readFileSync(helper)).toEqual(readFileSync(join(repo, APT_HELPER)))
+      expect(statSync(helper).mode & 0o777).toBe(0o644)
+      expect(resumed.prepared.filter(preparedRole => preparedRole === roleKey)).toEqual(first.prepared.filter(preparedRole => preparedRole === roleKey))
+      expect(resumed.events.filter(event => event.event === 'submit' && event.name.includes(`-${roleKey}-`)).length).toBeGreaterThan(0)
+    }
   })
 
   /** Each refusal before prepare: its case, its run and its message (paths are known only once the hook ran). */

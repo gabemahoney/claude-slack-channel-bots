@@ -2547,7 +2547,7 @@ function previousBaseTag(): string {
 
 /**
  * What is wrong with a base Dockerfile text (`docker/Dockerfile.test.base`'s
- * shape): empty when it reads only the client check and native agent installers from the repo context
+ * shape): empty when it reads only the apt helper, client check and native agent installers from the repo context
  * and only the install script from its one named context (no
  * release-candidate context, no SHA256SUMS); pins the current runtime and
  * independently pins the released client above CSCB's host floor, with release hashes;
@@ -2574,8 +2574,9 @@ function baseLayoutProblems(text: string): string[] {
 
   const copy = `COPY --chmod=0755 ${AD_CLIENT_CHECK_SOURCE} ${AD_CLIENT_CHECK}`
   const copies = instructions.filter((i) => /^(COPY|ADD)\s/i.test(i))
+  const aptHelper = 'COPY docker/ubuntu-apt-install.sh /opt/cscb-ci/ubuntu-apt-install.sh'
   const nativeInstallers = 'COPY docker/install-real-agents.sh docker/install-real-codex.sh /opt/cscb-ci/'
-  if (JSON.stringify(copies) !== JSON.stringify([copy, nativeInstallers])) problems.push(`the repo context is read by ${JSON.stringify(copies)}, not only ${copy} and ${nativeInstallers}`)
+  if (JSON.stringify(copies) !== JSON.stringify([aptHelper, copy, nativeInstallers])) problems.push(`the repo context is read by ${JSON.stringify(copies)}, not only ${aptHelper}, ${copy} and ${nativeInstallers}`)
   const installs = statements.filter((s) => /\bnpm\s+(i|install|add)\b|\bbun\s+(add|install)\b|\s(-g|--global)\b/.test(s))
   if (installs.length !== 1 || installs[0] !== GLOBAL_CLIENT_INSTALL) problems.push(`the package installs are ${JSON.stringify(installs)}, not only ${GLOBAL_CLIENT_INSTALL}`)
 
@@ -2834,24 +2835,32 @@ describe('the /ci images (source audit)', () => {
     return [...files].flatMap(([name, text]) => [
       ...(!FROM_CONSUMERS.includes(name) ? [`unlisted base consumer: ${name}`] : []),
       ...[...text.matchAll(/^\s*FROM\s+(?:--\S+\s+)*(cscb-ci-base:[\w.-]+)/gim)]
-        .filter(match => match[1] !== 'cscb-ci-base:v12').map(match => `${name}: ${match[1]}`),
+        .filter(match => match[1] !== 'cscb-ci-base:v13').map(match => `${name}: ${match[1]}`),
     ])
   }
 
-  test('b.bvq: every FROM consumer is discovered, including candidate, and uses v12', () => {
+  test('b.bvq: every FROM consumer is discovered, including candidate, and uses v13', () => {
     const files = discoverBaseConsumers()
     expect([...files.keys()].sort()).toEqual(FROM_CONSUMERS)
     expect(consumerProblems(files)).toEqual([])
-    expect(BASE_IMAGE).toBe('cscb-ci-base:v12')
+    expect(BASE_IMAGE).toBe('cscb-ci-base:v13')
   })
 
-  test('b.bvq: discovery rejects a new unlisted consumer even on v12', () => {
+  test('b.jjf: current base builders and live diagnostics agree on v13', () => {
+    for (const file of [CI_BASE_BUILD_STEP, 'scripts/real-agent-matrix.ts', 'ci-live/lib/docker.ts', 'docker/Dockerfile.live']) {
+      const tags = repoFile(file).match(/cscb-ci-base:v[0-9]+/g) ?? []
+      expect(tags.length, file).toBeGreaterThan(0)
+      expect([...new Set(tags)], file).toEqual(['cscb-ci-base:v13'])
+    }
+  })
+
+  test('b.bvq: discovery rejects a new unlisted consumer even on v13', () => {
     const files = discoverBaseConsumers()
-    files.set('docker/Dockerfile.unlisted', 'FROM cscb-ci-base:v12\n')
+    files.set('docker/Dockerfile.unlisted', 'FROM cscb-ci-base:v13\n')
     expect(consumerProblems(files)).toContain('unlisted base consumer: docker/Dockerfile.unlisted')
   })
 
-  test.each(['v9', 'v10', 'v11'])('b.bvq: an obsolete %s FROM is refused', tag => {
+  test.each(['v9', 'v10', 'v11', 'v12'])('b.bvq: an obsolete %s FROM is refused', tag => {
     const file = FROM_CONSUMERS[0]!
     expect(consumerProblems(new Map([[file, `FROM cscb-ci-base:${tag}\n`]]))).toContain(`${file}: cscb-ci-base:${tag}`)
   })
@@ -3119,7 +3128,7 @@ describe('the /ci images (source audit)', () => {
 
   test('the base installs sqlite3 and file with apt and writes the marker /etc/cscb-ci-image', () => {
     const { instructions } = baseImage()
-    const packages = instructions.flatMap((i) => [...i.matchAll(/apt-get install -y((?:\s+[a-z0-9][\w.+-]*)+)/g)].flatMap((m) => m[1]!.trim().split(/\s+/)))
+    const packages = instructions.flatMap((i) => [...i.matchAll(/bash\s+\/opt\/cscb-ci\/ubuntu-apt-install\.sh\s+install((?:\s+[a-z0-9][\w.+-]*)+)/g)].flatMap((m) => m[1]!.trim().split(/\s+/)))
     expect(['sqlite3', 'file'].filter((p) => !packages.includes(p))).toEqual([])
     expect(instructions.filter((i) => /^RUN\s.*>\s*\/etc\/cscb-ci-image(\s|$)/.test(i)).length).toBe(1)
   })

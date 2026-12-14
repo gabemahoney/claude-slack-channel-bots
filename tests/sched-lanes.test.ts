@@ -26,7 +26,36 @@ import { makeFifo, mkfifoAvailable } from './test-helpers/fifo.ts'
 import { COVERED_AD_RC_VERSION, COVERED_AD_VERSION, MIN_CLAUDE_CODE_VERSION, LIVE_CLAUDE_CODE_VERSION } from './test-helpers/agent-director-versions.ts'
 
 const repo = resolve(import.meta.dir, '..'), modules = { ci, matrix, codex }, sha = 'a'.repeat(40)
+const APT_HELPER = 'docker/ubuntu-apt-install.sh'
+const APT_IMAGE_HELPER = '/opt/cscb-ci/ubuntu-apt-install.sh'
+// b.4ix owns TLA apt fail-over and the full checker/evidence refresh it requires.
+const DEFERRED_APT_DOCKERFILE = 'spec/tla/jobs/lib/Dockerfile'
 const roots: string[] = []
+
+function expectAptCopy(context: string, archivedTree: string) {
+  const staged = join(context, APT_HELPER)
+  expect(readFileSync(staged)).toEqual(readFileSync(join(archivedTree, APT_HELPER)))
+  expect(statSync(staged).mode & 0o777).toBe(0o644)
+  for (const file of readdirSync(context).filter(file => /^Dockerfile(?:\.|$)/.test(file))) {
+    const text = readFileSync(join(context, file), 'utf8')
+    expect(text).toContain(`COPY ${APT_HELPER} ${APT_IMAGE_HELPER}`)
+    expect(text).toContain(`bash ${APT_IMAGE_HELPER} install`)
+    expect(text).toContain(`bash ${APT_IMAGE_HELPER} nodesource-20`)
+    expect(text).not.toContain('Acquire::Retries "5"')
+  }
+}
+
+// The only recipe delta introduced by b.jjf. Apply to an independent archive
+// copy and to the old expected context; never borrow a generated Dockerfile.
+function boundedAptRecipe(text: string): string {
+  const install = 'RUN apt-get update && apt-get install -y \\\n'
+  const node = 'RUN curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \\\n    && apt-get install -y nodejs \\\n'
+  expect(text.split(install)).toHaveLength(2)
+  expect(text.split(node)).toHaveLength(2)
+  return text.replace(install, `COPY ${APT_HELPER} ${APT_IMAGE_HELPER}\nRUN bash ${APT_IMAGE_HELPER} install \\\n`)
+    .replace(node, `RUN bash ${APT_IMAGE_HELPER} nodesource-20 \\\n`)
+}
+
 const fixtureSeeds = new Map<string, string>()
 const fixtureSeedBuilds = new Map<string, number>()
 const fixtureSeedDigests = new Map<string, string>()
@@ -965,16 +994,39 @@ describe('contained entries and clean image recipe', () => {
       expect(() => baseDockerfile(source.replace('ARG AD_PREV_VERSION=0.10.0', replacement))).toThrow('AD_PREV_VERSION')
     }
   })
-  test('generated Dockerfiles keep apt retries without rewriting Ubuntu mirrors', () => {
+  test('generated Dockerfiles invoke the shared apt helper without injecting five retries', () => {
     const read = (file: string) => readFileSync(join(repo, file), 'utf8')
     const base = read('docker/Dockerfile.test.base'), lane = read('docker/Dockerfile.test')
     for (const generated of [baseDockerfile(base), ...[null, read('docker/Dockerfile.real-agent')]
       .map(heavy => imageDockerfile(base, lane, heavy, sha))]) {
-      expect(generated.match(/Acquire::Retries "5"/g)).toHaveLength(1)
-      expect(generated).toContain('/etc/apt/apt.conf.d/80-retries')
-      expect(generated).not.toContain('mirrors.mit.edu')
-      expect(generated).not.toContain('/etc/apt/sources.list')
+      expect(generated).not.toContain('Acquire::Retries "5"')
+      expect(generated).not.toContain('/etc/apt/apt.conf.d/80-retries')
+      expect(generated).toContain(`COPY ${APT_HELPER} ${APT_IMAGE_HELPER}`)
+      expect(generated).toContain(`bash ${APT_IMAGE_HELPER} install`)
+      expect(generated).toContain(`bash ${APT_IMAGE_HELPER} nodesource-20`)
     }
+  })
+  test('tracked Ubuntu and Temurin apt installers use the helper except TLA deferred to b.4ix', () => {
+    // Production build roots; opt-in probe fixtures under tests/ have their
+    // own executable acceptance checks and are not production installers.
+    const tracked = fixtureGit(repo, scratch(), 'ls-files', '-z', '--', 'docker', 'scripts', 'spec/tla/jobs').split('\0').filter(file => /(?:^|\/)Dockerfile(?:\.|$)/.test(file))
+    const installers = tracked.filter(file => {
+      const text = readFileSync(join(repo, file), 'utf8').replace(/^\s*#.*$/gm, '')
+      return /^FROM\s+(?:ubuntu:|eclipse-temurin:)/m.test(text) || /apt-get|setup_20\.x|ubuntu-apt-install\.sh/.test(text)
+    })
+    // Exempt this exact file only. Any other direct apt/setup caller,
+    // including an inheriting Dockerfile, becomes an unapproved installer.
+    expect(installers.filter(file => file !== DEFERRED_APT_DOCKERFILE).sort()).toEqual(['docker/Dockerfile.test.base', 'scripts/ad-gate/template/Dockerfile'])
+  })
+  test.each(['docker/Dockerfile.test.base', 'scripts/ad-gate/template/Dockerfile'])('%s routes every apt and NodeSource step through a copied helper', file => {
+    const text = readFileSync(join(repo, file), 'utf8').replace(/^\s*#.*$/gm, '').replace(/\\\n/g, ' ')
+    expect(text).not.toMatch(/\bapt-get\b|curl[^\n]*setup_20\.x[^\n]*\|\s*bash/)
+    const copy = text.search(/^COPY\s+[^\n]*ubuntu-apt-install\.sh\s+\/opt\/cscb-ci\/ubuntu-apt-install\.sh\s*$/m)
+    const run = text.indexOf(`bash ${APT_IMAGE_HELPER} install`)
+    expect(copy).toBeGreaterThanOrEqual(0)
+    expect(run).toBeGreaterThan(copy)
+    const calls = [...text.matchAll(/bash \/opt\/cscb-ci\/ubuntu-apt-install\.sh (install|nodesource-20)\b/g)].map(match => match[1])
+    expect(calls).toEqual(['install', 'nodesource-20'])
   })
   test('generated layers retain pins, use public assets, tini, warm cache and private PID subtree', () => {
     const root = scratch(), read = (f: string) => readFileSync(join(repo, f), 'utf8')
@@ -994,6 +1046,11 @@ describe('contained entries and clean image recipe', () => {
       expect(parsed.exitCode).toBe(0)
       assertNoLeak({ stdout: parsed.stdout, stderr: parsed.stderr })
     }
+    const helperSyntax = Bun.spawnSync(['bash', '-n'], {
+      stdin: readFileSync(join(repo, APT_HELPER)), env: hostSafeChildEnv(root, { tools: ['bash'] }), stdout: 'pipe', stderr: 'pipe',
+    })
+    expect(helperSyntax.exitCode).toBe(0)
+    assertNoLeak({ stdout: helperSyntax.stdout, stderr: helperSyntax.stderr })
     const entry = pidBoundEntrypoint(read('docker/entrypoint.sh'))
     expect(entry.indexOf('shard/pids.max')).toBeLessThan(entry.indexOf('gosu testuser bash /tests/integration/fixtures/burst-driver.sh'))
     expect(entry).toContain('cannot apply test subtree pids.max')
@@ -1170,6 +1227,47 @@ describe('clean commit and collab1 operator boundary', () => {
     expect(loaded.stdout.toString()).toBe('loaded\n')
     expect(loaded.stderr.toString()).toBe('')
   })
+  test('lane, heavy and collab1 copy archived apt bytes with normalized mode, excluding uncommitted helper bytes', async () => {
+    const root = scratch(), head = fixtureGit(repo, root, 'rev-parse', 'HEAD')
+    const helperBytes = readFileSync(join(repo, APT_HELPER), 'utf8')
+    const seed = committedFixtureSeed('bounded apt archive', head, tree => {
+      cpSync(join(repo, 'docker/Dockerfile.test.base'), join(tree, 'docker/Dockerfile.test.base'))
+      writeFileSync(join(tree, APT_HELPER), helperBytes + '\n# archived apt byte sentinel\n')
+      chmodSync(join(tree, APT_HELPER), 0o755)
+    })
+    const checkout = join(root, 'checkout'); copyFixtureSeed(join(seed, 'tree'), checkout)
+    const commit = fixtureGit(checkout, root, 'rev-parse', 'HEAD')
+    writeFileSync(join(checkout, APT_HELPER), '# uncommitted helper bytes must never ship\n')
+    const output = join(root, 'run'), tree = archiveCommit(checkout, commit, output)
+    const archived = await commitModules(tree), p = makePlan(tree, archived, { ...plan(), commit })
+    const hashes = prepareContexts(tree, output, p)
+    for (const image of ['lane', 'heavy']) {
+      expectAptCopy(join(output, image), tree)
+      expect(readFileSync(join(output, image, APT_HELPER))).not.toEqual(readFileSync(join(checkout, APT_HELPER)))
+      expect(hashes[image]).toBe(treeDigest(join(output, image)))
+    }
+    const kit = join(root, 'collab-kit'); stageCollabKit(tree, kit)
+    expectAptCopy(join(kit, 'base'), tree)
+    expect(readFileSync(join(kit, 'base', APT_HELPER))).not.toEqual(readFileSync(join(checkout, APT_HELPER)))
+  }, SLOW_DRIVER_CASE_TIMEOUT_MS)
+  test.each(['scheduler', 'collab1'])('%s refuses an archived base requiring an absent apt helper', async kind => {
+    const { tree, root, p } = await driverFixture()
+    const basePath = join(tree, 'docker/Dockerfile.test.base'), base = readFileSync(basePath, 'utf8')
+    writeFileSync(basePath, base.includes(`COPY ${APT_HELPER} `) ? base : boundedAptRecipe(base))
+    rmSync(join(tree, APT_HELPER), { force: true })
+    expect(() => kind === 'scheduler' ? prepareContexts(tree, root, p) : stageCollabKit(tree, join(root, 'kit'))).toThrow(/ubuntu-apt-install\.sh/)
+  }, SLOW_DRIVER_CASE_TIMEOUT_MS)
+  test('an archive without the apt helper COPY stages no future helper in scheduler or collab1 contexts', async () => {
+    const root = scratch(), commit = '24163acdbfff0c985f2a76522c5298243df27b15'
+    const tree = archiveCommit(repo, commit, root), archived = await commitModules(tree)
+    const p = makePlan(tree, archived, { ...plan(), commit })
+    // Even a file present in this writable archive copy is not an input unless
+    // its base COPY requests it. A live-kit fallback must not leak it in.
+    writeFileSync(join(tree, APT_HELPER), '# unused future helper sentinel\n')
+    prepareContexts(tree, root, p)
+    stageCollabKit(tree, join(root, 'collab-kit'))
+    for (const ctx of ['lane', 'heavy', 'collab-kit/base']) expect(existsSync(join(root, ctx, APT_HELPER))).toBe(false)
+  }, SLOW_DRIVER_CASE_TIMEOUT_MS)
   test('archive imports and contexts use the commit, excluding uncommitted kit/source', async () => {
     const root = scratch()
     const commit = fixtureGit(repo, root, 'rev-parse', 'HEAD'), tree = archiveCommit(repo, commit, root)
@@ -1818,7 +1916,11 @@ async function candidateFixture(edit?: (tree: string, dist: string) => void, opt
   for (const name of CANDIDATE_FILES.filter(name => optional || ['agent-director', 'client.tgz'].includes(name))) {
     writeFileSync(join(dist, name), `inert candidate fixture: ${name}\n`)
   }
+  const helperBytes = readFileSync(join(repo, APT_HELPER), 'utf8')
   const seed = committedFixtureSeed('candidate overlay', f.commit, base => {
+    cpSync(join(repo, 'docker/Dockerfile.test.base'), join(base, 'docker/Dockerfile.test.base'))
+    writeFileSync(join(base, APT_HELPER), helperBytes + '\n# archived candidate apt fixture\n')
+    chmodSync(join(base, APT_HELPER), 0o755)
     // Different bytes from the checkout prove the script comes from the commit.
     for (const name of ['docker/ad-candidate-overlay.sh', 'tests/integration/fixtures/install-candidate-client.sh']) {
       writeFileSync(join(base, name), readFileSync(join(base, name), 'utf8') + '\n# archived candidate fixture\n')
@@ -1826,9 +1928,9 @@ async function candidateFixture(edit?: (tree: string, dist: string) => void, opt
     cpSync(join(repo, 'scripts/sched-lanes'), join(base, 'scripts/sched-lanes'), { recursive: true })
   })
   // driverFixture already copied this commit's archive. Overlay only the kit,
-  // two marker files and independent git metadata from the committed seed.
+  // base/helper, marker files and independent git metadata from the committed seed.
   copyFixtureSeed(join(seed, 'tree', '.git'), join(tree, '.git'))
-  for (const name of ['docker/ad-candidate-overlay.sh', 'tests/integration/fixtures/install-candidate-client.sh', 'scripts/sched-lanes']) {
+  for (const name of ['docker/Dockerfile.test.base', APT_HELPER, 'docker/ad-candidate-overlay.sh', 'tests/integration/fixtures/install-candidate-client.sh', 'scripts/sched-lanes']) {
     cpSync(join(seed, 'tree', name), join(tree, name), { recursive: true })
   }
   edit?.(tree, dist)
@@ -1936,6 +2038,8 @@ describe('AD candidate overlay regression', () => {
     for (const file of present) expect(serialized).toContain(fileSha256(join(dist, file)))
     for (const image of ['lane', 'heavy']) {
       const ctx = join(output, image)
+      expectAptCopy(ctx, tree)
+      expect(readFileSync(join(ctx, APT_HELPER))).not.toEqual(readFileSync(join(repo, APT_HELPER)))
       expect(treeDigest(ctx)).toBe(s.contexts[image]!)
       expect(readFileSync(join(ctx, overlay))).toEqual(readFileSync(join(tree, overlay)))
       expect(readdirSync(join(ctx, 'ad-candidate')).sort()).toEqual([...present].sort())
@@ -1987,16 +2091,38 @@ describe('AD candidate overlay regression', () => {
         const mirrorRewrite = String.raw`RUN sed -i -E 's#http://(archive|security)\.ubuntu\.com/ubuntu/?#http://mirrors.mit.edu/ubuntu/#g' /etc/apt/sources.list \
     && printf 'Acquire::Retries "5";\n' > /etc/apt/apt.conf.d/80-retries`
         expect(original.split(mirrorRewrite)).toHaveLength(2)
-        const expectedDockerfile = original.replace(mirrorRewrite, String.raw`RUN printf 'Acquire::Retries "5";\n' > /etc/apt/apt.conf.d/80-retries`)
+        // Transition 1: retire the mirror pin and the obsolete retries injection.
+        const expectedDockerfile = original.replace(mirrorRewrite + '\n', '')
         expect(readFileSync(join(after, image, file), 'utf8')).toBe(expectedDockerfile)
         writeFileSync(join(before, image, file), expectedDockerfile)
       }
-      // b.4uo deliberately changes the entry contract. Account for this
+      // Transition 2: b.4uo deliberately changes the entry contract. Account for this
       // exact file only; all other context bytes remain independently pinned.
       expect(readFileSync(join(after, image, 'kit/entry-lane.sh'))).toEqual(readFileSync(join(repo, 'scripts/sched-lanes/template/entry-lane.sh')))
       writeFileSync(join(before, image, 'kit/entry-lane.sh'), readFileSync(join(repo, 'scripts/sched-lanes/template/entry-lane.sh')))
       expect(actual[image]).toBe(treeDigest(join(before, image)))
+      expect(existsSync(join(after, image, APT_HELPER))).toBe(false)
     }
+    // BEGIN Transition 3: bounded apt. Keep AD pins and packed package bytes
+    // from the historical archive; only its apt recipe and helper are new.
+    const boundedOutput = scratch(), boundedTree = join(boundedOutput, 'tree')
+    cpSync(tree, boundedTree, { recursive: true })
+    const oldBase = readFileSync(join(boundedTree, 'docker/Dockerfile.test.base'), 'utf8')
+    writeFileSync(join(boundedTree, 'docker/Dockerfile.test.base'), boundedAptRecipe(oldBase))
+    const helperBytes = readFileSync(join(repo, APT_HELPER))
+    writeFileSync(join(boundedTree, APT_HELPER), helperBytes, { mode: 0o755 })
+    const bounded = prepareContexts(boundedTree, boundedOutput, p)
+    for (const image of ['lane', 'heavy']) {
+      const oracle = join(before, image), ctx = join(boundedOutput, image)
+      for (const file of readdirSync(oracle).filter(file => /^Dockerfile(?:\.|$)/.test(file))) {
+        writeFileSync(join(oracle, file), boundedAptRecipe(readFileSync(join(oracle, file), 'utf8')))
+      }
+      writeFileSync(join(oracle, APT_HELPER), helperBytes, { mode: 0o644 })
+      expect(readFileSync(join(ctx, 'package.tgz'))).toEqual(readFileSync(join(after, image, 'package.tgz')))
+      expectAptCopy(ctx, boundedTree)
+      expect(bounded[image]).toBe(treeDigest(oracle))
+    }
+    // END Transition 3.
   }, SLOW_DRIVER_CASE_TIMEOUT_MS)
   test('resume refuses changed dist bytes before any scheduler operation', async () => {
     const { output, commit, dist, driver, calls, scheduler } = await preparedCandidate()

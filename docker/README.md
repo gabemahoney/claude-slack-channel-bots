@@ -6,15 +6,16 @@ cache as a separate image and don't get invalidated on every CSCB source edit.
 
 ## Images
 
-- **`cscb-ci-base:v12`** (built from `docker/Dockerfile.test.base`) — slow base
+- **`cscb-ci-base:v13`** (built from `docker/Dockerfile.test.base`) — slow base
   layers (apt deps incl. tmux, bun, nodejs, cozempic, agent-director and native
   Claude/Codex versions). Built lazily once per host. No checkout source
   inside; published CSCB tarballs are fixtures. From the repo build context
-  it reads `docker/ad-client-check.sh`, `docker/install-real-agents.sh` and
+  it reads `docker/ubuntu-apt-install.sh`, `docker/ad-client-check.sh`,
+  `docker/install-real-agents.sh` and
   `docker/install-real-codex.sh`, and no `package.json`. What it holds is in
   [What the base holds](#what-the-base-holds).
 - **The run's test image** (built from `docker/Dockerfile.test`,
-  `FROM cscb-ci-base:v12`) — adds `docker/entrypoint.sh`, `tests/`,
+  `FROM cscb-ci-base:v13`) — adds `docker/entrypoint.sh`, `tests/`,
   `testplans/`, the `testuser` account, and the `ENTRYPOINT`. It also copies
   the current tree's `docker/ad-client-check.sh` with mode `0755` over
   `/opt/agent-director/check/ad-client-check.sh`, refreshing the checker even
@@ -23,7 +24,7 @@ cache as a separate image and don't get invalidated on every CSCB source edit.
   tags it only `cscb-ci-run:<RUN_ID>-<PID>-test`, and removes it at the run's
   end (see [The run's images and tags](#the-runs-images-and-tags)). The build
   should complete in under 10 s on a warm base.
-- **`cscb-ci-live:v2`** (built from `docker/Dockerfile.live`, `FROM cscb-ci-base:v12`)
+- **`cscb-ci-live:v2`** (built from `docker/Dockerfile.live`, `FROM cscb-ci-base:v13`)
   — the `/ci-live` image (see [/ci-live](#ci-live-the-live-slack-acceptance-run)
   below). It adds Claude Code at a pinned version with auto-update off, the
   agent-director binary the runner stages, checked against the base's
@@ -35,12 +36,12 @@ cache as a separate image and don't get invalidated on every CSCB source edit.
   Built on every `/ci-live` run.
 
 - **The candidate test image** (`docker/Dockerfile.test.candidate`,
-  `FROM cscb-ci-base:v12`) — the explicit `/ci --ad-candidate-dist` overlay.
+  `FROM cscb-ci-base:v13`) — the explicit `/ci --ad-candidate-dist` overlay.
   Its base passes the same pinned-release/provenance gate before the candidate
   is installed; its verdict remains selective and cannot satisfy a release gate.
 
 - **The heavy run's image** (`docker/Dockerfile.real-agent`,
-  `FROM cscb-ci-base:v12`) — a self-contained packed `package.tgz`, tests and
+  `FROM cscb-ci-base:v13`) — a self-contained packed `package.tgz`, tests and
   `docker/real-agent-job.sh` and `docker/real-agent-codex-job.sh`, tagged `cscb-real-agent:<run-id>` and removed
   by `scripts/real-agent-matrix.ts`. Jobs select native Claude through
   agent-director, install runtime latest inside the container when needed,
@@ -94,6 +95,91 @@ the base build by hand (e.g. the cold-cache path below), pass
 `--network=host` too if you hit a fetch failure, and always the token secret
 and the build context below.
 
+## Bounded Ubuntu apt builds
+
+`docker/ubuntu-apt-install.sh` is the shared build helper, copied to
+`/opt/cscb-ci/ubuntu-apt-install.sh`. Invoke it with Bash:
+
+```sh
+bash /opt/cscb-ci/ubuntu-apt-install.sh install [--no-install-recommends] PACKAGE...
+bash /opt/cscb-ci/ubuntu-apt-install.sh nodesource-20
+```
+
+`install` refreshes indexes and installs the requested packages. Each
+`nodesource-20` attempt first runs `dpkg --configure -a`, then the upstream
+NodeSource 20 setup pipeline, sharing the bounded setup phase. It then clears
+setup indexes, runs the bounded update, and runs install-phase dpkg recovery
+before installing `nodejs`.
+
+The helper accepts Ubuntu's `VERSION_CODENAME`, writes
+`mirror+file:/etc/apt/mirrors/ubuntu.list` sources for the base, updates and
+security suites, and replaces stock Ubuntu sources while preserving other
+third-party source files.
+
+The default mirror order is `http://mirrors.mit.edu/ubuntu`,
+`http://mirrors.edge.kernel.org/ubuntu`, then `http://archive.ubuntu.com/ubuntu`.
+
+Each attempt lists all mirrors with priorities 1 through N, lowest first.
+APT falls through per file on errors or inactivity; if a phase fails or
+reaches its wall limit, the next attempt rotates the entire order left once
+and clears indexes. Attempts equal the number of mirrors; the first success
+ends the loop.
+
+APT retries are zero, HTTP and HTTPS inactivity limits are 10 s, and
+`Dpkg::Use-Pty` is zero. Every install first runs `dpkg --configure -a` to
+resume interrupted work; recovery and install share one wall limit. Both the
+setup and install recovery shells ignore TERM, with KILL after the five-second
+grace if needed.
+
+Dockerfiles retain responsibility for final index cleanup.
+
+| Override | Default | Meaning |
+|---|---|---|
+| `CSCB_APT_MIRRORS` | The three URLs above | Single line of HTTP(S) mirrors separated by spaces/tabs, in initial priority order |
+| `CSCB_APT_UPDATE_SECONDS` | `30` | Update wall limit (U), using `apt-get --error-on=any update` |
+| `CSCB_APT_INSTALL_SECONDS` | `90` | Dpkg recovery plus install wall limit (I) |
+| `CSCB_APT_SETUP_SECONDS` | `45` | Dpkg recovery plus NodeSource setup pipeline wall limit (S), including its apt work |
+| `CSCB_APT_HTTP_SECONDS` | `10` | HTTP/HTTPS inactivity limit |
+| `CSCB_APT_ROOT` | `/` | Absolute source/config/list root for isolated fixtures; does not chroot apt |
+
+All four bounds must be positive integer seconds without a suffix (for example,
+`30`, not `30s`, `0` or `1.5`).
+
+Each network-bearing phase uses `timeout -k 5s`. With three mirrors, the
+conservative bounds including kill grace are `3 × (30+5+90+5) = 390 s` for
+packages and `3 × (45+5+30+5+90+5) = 540 s` for NodeSource: **930 s (15m30s)**
+across the base's two apt steps, leaving room within the scheduler's 30-minute
+build cap for other steps. Overrides change these totals.
+
+These limits use the job-scheduler README's “Bounded apt in job builds”
+mechanism with measured CSCB budgets. Measurement job
+`j20261214185902-31ee67` had good-mirror updates at most 6.4 s, base installs
+at most 19 s, NodeSource setup at most 19.3 s and nodejs download at most
+40.2 s. The recipe's 120/300 s limits alone allow 21.5 minutes per apt step,
+which would exceed the build cap across these two steps.
+
+The ordinary base build reads the helper from the repository context.
+Sched-lanes stages the archived helper into lane/heavy and Collab1 base
+contexts only when that archived Dockerfile has its canonical COPY; a missing
+or linked requested helper fails preparation. Historical commits without that
+COPY keep their original recipe.
+
+The AD gate stages the current kit's helper at the context root and includes
+it in stale-context and kit-provenance checks; all generated Dockerfiles
+remain compatible with the classic builder. The TLA job image still uses its
+existing apt recipe (follow-up b.4ix).
+
+`CSCB-APT` diagnostics name `attempt`, its priority-1 `mirror`, and `phase`
+(`setup`, `update`, `install`); each attempt's first line adds `order=`.
+The mirror field is the attempt's first choice, not proof of which host served
+a file.
+
+Failed phases report `result=failed exit=...`; success reports
+`result=success` (exit 0), exhausted attempts `result=exhausted` (exit 1),
+and invalid arguments/configuration or local setup `result=invalid` with a
+reason (exit 2). See [the opt-in live fixture](../tests/README.md#live-apt-fail-over-probe)
+for runtime evidence and its limits.
+
 ## What the base holds
 
 Every path is readable by every user, `testuser` included, except the global client under `/root`, which is root-only.
@@ -115,6 +201,7 @@ Every path is readable by every user, `testuser` included, except the global cli
 | `/opt/codex/0.159.2/codex` | Native ELF from the Codex platform npm package, off PATH; build requires `codex-cli 0.159.2`. Selected explicitly by the isolated D1 gate and local heavy harness |
 | `/opt/cscb-ci/install-real-agents.sh`, `/opt/cscb-ci/install-real-codex.sh` | Marked-image-only native installers; the Claude installer also supports the heavy job's resolved latest |
 | `/opt/claude-slack-channel-bots-0.18.0/claude-slack-channel-bots-0.18.0.tgz` and `release.json` | Published downgrade fixture, separate from the retained 0.10.0 fixture. Publication: `2026-10-21T08:49:18.397Z`; SHA-256: `16d102793cc62395b771c431078b4124267b3d11cb8b56e84c48e8910d096b62`. Build checks the hash/version; record includes registry provenance |
+| `/opt/cscb-ci/ubuntu-apt-install.sh` | Shared bounded Ubuntu apt build helper (`docker/ubuntu-apt-install.sh`); see [bounds and interface](#bounded-ubuntu-apt-builds) |
 | `/etc/cscb-ci-image` | The image marker (see [Image marker](#image-marker)) |
 
 It also installs `sqlite3` (the harness's store reads and edits) and `file`
@@ -259,7 +346,7 @@ git -C "$CSCB_AD_SRC_DIR" show "v$AD_VERSION:skills/install-agent-director/insta
 GH_TOKEN="$(gh auth token)" docker build --network=host \
   --secret id=gh_token,env=GH_TOKEN --progress=quiet \
   --build-context agent-director-install="$AD_INSTALL_CTX" \
-  -f docker/Dockerfile.test.base -t cscb-ci-base:v12 .
+  -f docker/Dockerfile.test.base -t cscb-ci-base:v13 .
 rm -rf "$AD_INSTALL_CTX"
 ```
 
@@ -279,7 +366,7 @@ rm -rf "$AD_INSTALL_CTX"
   that message, and every other check's `ERROR:` line: rerun with
   `--progress=plain` to see which step failed and why.
 - **Check an image by counts only**, never by printing its history:
-  `docker history --no-trunc cscb-ci-base:v12 | grep -c GH_TOKEN=` prints `0`.
+  `docker history --no-trunc cscb-ci-base:v13 | grep -c GH_TOKEN=` prints `0`.
 - **Earlier tags are retired.** Nothing names `v4` or an earlier tag. Tags
   before `v4` took the token as a build-arg, so their image history held its
   value, as did every image built on them; they are removed from the hosts
@@ -454,14 +541,14 @@ relays the diagnostic verbatim and leaves recovery to the operator.
 
 ## When to bump the base image version
 
-Bump `cscb-ci-base`'s version tag (next, `v12` → `v13`) whenever you change
+Bump `cscb-ci-base`'s version tag (next, `v13` → `v14`) whenever you change
 `docker/Dockerfile.test.base`, its pins included: the release's
 `AD_VERSION`, `AD_COMMIT`, `AD_SHA256`, `AD_ADMIN_SHA256`,
 `AD_INSTALL_SH_SHA256`, independent `AD_CLIENT_VERSION` and
 `AD_CLIENT_TGZ_SHA256`, the legacy fixture's `AD_LEGACY_*` pins, and the 0.10.0 legs'
 `AD_PREV_VERSION` and `CSCB_PREV_VERSION`, the downgrade fixture's
 `CSCB_DOWNGRADE_VERSION`/`CSCB_DOWNGRADE_SHA256`, native agent versions, or
-its repo inputs `docker/ad-client-check.sh`, `docker/install-real-agents.sh`
+its repo inputs `docker/ubuntu-apt-install.sh`, `docker/ad-client-check.sh`, `docker/install-real-agents.sh`
 and `docker/install-real-codex.sh`. The scoped exception is the per-run
 checker overlay for ordinary `/ci`, including test-13: `Dockerfile.test`
 copies the current checker without a coordinated base-tag bump. This does
@@ -519,7 +606,7 @@ skill types a commit, and when an image file, the base-build step, a
 
 Common reasons to bump: a new agent-director release, a change of the 0.10.0
 or downgrade pins, native agent versions/installers, a change to
-`docker/ad-client-check.sh`, bumping the bun
+`docker/ubuntu-apt-install.sh` or `docker/ad-client-check.sh`, bumping the bun
 installer, changing the nodejs major, adding/removing an apt package, or
 changing the cozempic install.
 
@@ -540,7 +627,7 @@ the pin revision. A live-only pin change leaves `cscb-ci-base`'s tag alone.
 To simulate a fresh host, remove the base tag by its name, and nothing else:
 
 ```sh
-docker rmi cscb-ci-base:v12
+docker rmi cscb-ci-base:v13
 /ci   # with CSCB_AD_SRC_DIR set; or run the hand build above
 ```
 
@@ -555,7 +642,7 @@ build comes near it, raise an issue.
 After a `/ci` run, confirm the base layers are intact:
 
 ```sh
-docker history cscb-ci-base:v12
+docker history cscb-ci-base:v13
 ```
 
 Then edit a comment in (e.g.) `tests/integration/test-1-install-startup.sh`
@@ -568,7 +655,7 @@ docker build -f docker/Dockerfile.test -t "$WARM_TAG" .
 ```
 
 This should complete in seconds, and needs neither build context nor the
-token. `docker history cscb-ci-base:v12` should show the same layer IDs as
+token. `docker history cscb-ci-base:v13` should show the same layer IDs as
 before — proof the source edit didn't invalidate the base. Then remove the
 tag by its name:
 
@@ -993,7 +1080,7 @@ The sweep never touches:
 
 - anything whose owner is alive;
 - any `cscb-live=1` container, or any container without `cscb-ci=1`;
-- any other tag shape, such as `cscb-ci:latest`, `cscb-ci-base:v12`,
+- any other tag shape, such as `cscb-ci:latest`, `cscb-ci-base:v13`,
   `cscb-ci-live:v2` or a lane tag like `cscb-ci-l5:m5`;
 - an image that still has a tag, or an image with no owner label;
 - any file beside the lock but a dead owner's reservation;
@@ -1635,6 +1722,7 @@ kit is development-only; none of it is in the npm package.
 |---|---|
 | `scripts/ad-gate/ad-gate.ts` | The driver: prepares each AD role's context, plans the shards, submits one job per shard, waits, collects each job's evidence, judges it, and writes `verdict.json` and `report.md` |
 | `scripts/ad-gate/prepare.sh` | Fetches one context's inputs into its `inputs/` directory and writes `inputs/manifest.json` |
+| `docker/ubuntu-apt-install.sh` | Shared bounded apt helper staged at the context root; part of kit provenance and stale-context checks |
 | `scripts/ad-gate/template/Dockerfile` | The job image (see [The job image](#the-job-image)) |
 | `scripts/ad-gate/template/entry.sh` | The job's entry point: the filter regression, then the tag's `tests/runner.sh` on the shard's scripts, then the lines the driver reads |
 | `scripts/ad-gate/template/filter-regression.ts`, `perm-stub-claude.sh` | The permission filter regression and its stub `claude`: a real candidate row held in a fallen-back permission request past the default 30 s must still be listed by the shipped CSCB's prompt query |
@@ -2367,7 +2455,7 @@ against the runtime record and proves the client accepts it.
   - Anything else (a missing or malformed release record, steps 1
     (tarball) to 4 (exports), a missing check script, the check's refusal or
     usage error):
-    `ERROR: the base image's global agent-director client or its ad-client check failed (the line above names what failed): the base image cscb-ci-base:v12 predates this tree's docker/Dockerfile.test.base or docker/ad-client-check.sh; bump the base image version as the When to bump the base image version section of docker/README.md describes`.
+    `ERROR: the base image's global agent-director client or its ad-client check failed (the line above names what failed): the base image cscb-ci-base:v13 predates this tree's docker/Dockerfile.test.base or docker/ad-client-check.sh; bump the base image version as the When to bump the base image version section of docker/README.md describes`.
 
   Whichever line it is, the run reports a `container` FAIL row for the failed
   build, `docker build of the live image failed (exit N)`, followed by what

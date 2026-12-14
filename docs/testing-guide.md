@@ -139,6 +139,7 @@ Each source module has a corresponding test file under `tests/`. Every `tests/*.
 
 | Source | Test File | What It Tests |
 |--------|-----------|---------------|
+| docker/ubuntu-apt-install.sh | ubuntu-apt-install.test.ts | Real helper with inert apt-get, timeout and curl on a restricted child PATH and scratch Ubuntu root: mirror+file configuration, priority rotation across bounded update/install/setup attempts, interrupted-dpkg recovery, source/list refresh, third-party repository retention, codename/config validation and production mirror defaults. No network, Docker or host apt. |
 | delivery-queue.ts, delivery-notices.ts | stall-journal-recovery.test.ts | Queue publication survives journal replacement after a late successful read or damaged replay, beside an ordinary-load control. Durable part Progress without any engine event rearms the second full Stall; exact notices, deduplication, destination/sibling isolation, privacy and timer cleanup remain checked. |
 | delivery-engine.ts, delivery-queue.ts, delivery-notices.ts, covered-delivery.ts | stall-oracle.test.ts | SR-16 standing stall-path table over the real engine, journal, reporter, episodes and notifier, with scripted AD/Slack and a shared fake clock. Covers Typed and both Busy Send timings, never-early once-per-Stall notices, Head-owned reasons, durable Progress rearming, arbitration, restart replay, destination retention, privacy and cleanup; withdrawn Post and Memory Holds never become the Head or post a notice; new stall paths join the table. |
 | `busy-send-timing.ts`, config and covered delivery | `busy-send-timing.test.ts` | Allowed timing values and scope, older records, both send sites/modes, best-effort launched selection, nonblocking record failure/recovery, read-only custody reconciliation and persona isolation |
@@ -642,7 +643,7 @@ The test process imports no client value, changes no PATH, never sets its own `C
 
 ### Pinned-release and uncertain-input regressions
 
-The current base is `cscb-ci-base:v12`: runtime and exact client `0.19.1`,
+The current base is `cscb-ci-base:v13`: runtime and exact client `0.19.1`,
 release commit `67c534c165e51c4a4255f7499be25e53ca16bf5c`. These committed pins
 are independent of the client minimum, retained `0.12.0` Phase 1 floor and
 additional `0.19.0` Agent Delivery serving floor. The legacy `0.17.0` fixture verifies its own installer.
@@ -673,13 +674,27 @@ late-receipt and release-persistence controls. Use the existing injected
 clients, clocks, real queue/hold files and recovery harness; never infer
 readiness from pane text.
 
+### Bounded apt build coverage
+
+`ubuntu-apt-install.test.ts` runs the real helper with inert tools and a
+scratch Ubuntu root; `sched-lanes.test.ts`, `ad-gate.test.ts` and
+`ci-live-docker.test.ts` cover staging, historical archives, generated
+Dockerfiles and coordinated base tags. These host tests need no Docker or
+network. Keep the narrow TLA Dockerfile exemption tied to follow-up b.4ix;
+the TLA image is outside the bounded-helper coverage.
+
+Use the separate [live probe procedure](../tests/README.md#live-apt-fail-over-probe)
+for real apt, timeout rotation and per-file fallback evidence. The
+[helper reference](../docker/README.md#bounded-ubuntu-apt-builds) owns its
+interface, diagnostics and production time budgets.
+
 ### Integration scripts run only in docker CI
 
 The integration scripts and real-agent fixtures run inside the Docker CI harness, importing packed production state/receipt adapters. They never classify native terminal text or retain it in diagnostics.
 
 Shell-script jq programs must run on jq 1.6. Never name a jq variable after a jq keyword (see `JQ_KEYWORDS` in `tests/fmk-source-audit.test.ts`); build evidence objects from CLI bindings with explicit `key: $variable` pairs, never `{name}` shorthand, which reads input fields. Cover extracted jq predicates with host-safe unit cases showing both true and false outcomes; `shell jq keyword audit and Test 18 executable programs` in that suite audits keyword variables and executes Test 18's jq programs.
 
-The `cscb-ci-base:v12` runtime is AD 0.19.1, independently pinned from CSCB's
+The `cscb-ci-base:v13` runtime is AD 0.19.1, independently pinned from CSCB's
 0.19.1 npm client, the installed client's minimum, the retained 0.12.0 Phase 1
 floor and additional 0.19.0 Agent Delivery serving floor. The published 0.19.1
 release replaced Epic 3's frozen-RC candidate overlay as the committed base at
@@ -784,8 +799,9 @@ successful own-value resume. Early EXIT scans cover success/failure output and
 every Slack API record's explicit `args_token_like=false` before releasing
 deferred diagnostics; intentional credential/package inputs are excluded.
 
-The committed runtime/client pins are the published 0.19.1 and the base is
-`cscb-ci-base:v12`, moved at the Published-client gate. Before that gate,
+The committed runtime/client pins are the published 0.19.1 on
+`cscb-ci-base:v13`. The Published-client gate introduced those pins on v12;
+v13 adds bounded apt fail-over without changing them. Before that gate,
 Epic 3 kept the pins at 0.18.8 on `cscb-ci-base:v11` and qualified on the
 frozen RC binary and matching client in disposable candidate images, with
 Compile, Unit Tests and commit checks on an uncommitted client overlay recorded

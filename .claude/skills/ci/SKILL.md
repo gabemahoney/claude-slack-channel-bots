@@ -830,7 +830,7 @@ input is set; this project's host invocation uses the CI family.
 
 ### The base image
 
-The test image is built `FROM` the base image `cscb-ci-base:v12`, the one
+The test image is built `FROM` the base image `cscb-ci-base:v13`, the one
 `docker/Dockerfile.test`'s `FROM` line names. Every admission first checks the
 GitHub release by tag `v<AD_VERSION>` (pre-release allowed, draft refused)
 and npm `agent-director/<AD_CLIENT_VERSION>` metadata under any dist-tag,

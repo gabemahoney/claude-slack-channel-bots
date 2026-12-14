@@ -144,8 +144,6 @@ export function baseDockerfile(source: string): string {
   // are restored explicitly after upload, including the base's checker.
   base = base.replace(/COPY --chmod=0755 /g, 'COPY ')
   base = once(base, /^ARG AD_CLIENT_VERSION=/m, 'RUN chmod 0755 /opt/agent-director/check/ad-client-check.sh\nARG AD_CLIENT_VERSION=')
-  base = once(base, /^ENV DEBIAN_FRONTEND=noninteractive/m, shell`ENV DEBIAN_FRONTEND=noninteractive
-RUN printf 'Acquire::Retries "5";\n' > /etc/apt/apt.conf.d/80-retries`)
   base = once(base, /^    gosu \\/m, '    gosu tini \\')
   if (/--mount=|--build-context|CSCB_AD_SRC_DIR|gh_token|GH_TOKEN/.test(base)) throw new Error('Generated Dockerfile still needs host build inputs')
   return base
@@ -188,6 +186,17 @@ export function treeDigest(root: string): string {
   }
   visit(root); return hash.digest('hex')
 }
+
+/** Stage only inputs requested by this commit's recipe; old archives stay old. */
+export function stageUbuntuAptHelper(tree: string, context: string, base: string): void {
+  const helper = 'docker/ubuntu-apt-install.sh'
+  if (!instructions(base).split('\n').some(line => line.trim() === `COPY ${helper} /opt/cscb-ci/ubuntu-apt-install.sh`)) return
+  const source = join(tree, helper), target = join(context, helper)
+  if (!existsSync(source) || !lstatSync(source).isFile() || lstatSync(source).isSymbolicLink()) throw new Error(`Missing/linked ${helper}`)
+  mkdirSync(join(context, 'docker'), { recursive: true })
+  copyFileSync(source, target)
+  chmodSync(target, 0o644)
+}
 export function prepareContexts(tree: string, output: string, plan: Plan): Record<string, string> {
   const home = join(output, 'prepare-home'), pack = join(output, 'pack')
   mkdirSync(pack)
@@ -201,6 +210,7 @@ export function prepareContexts(tree: string, output: string, plan: Plan): Recor
     mkdirSync(kit, { recursive: true })
     for (const path of ['tests', 'testplans']) cpSync(join(tree, path), join(ctx, path), { recursive: true })
     mkdirSync(join(ctx, 'docker'))
+    stageUbuntuAptHelper(tree, ctx, base)
     for (const file of ['ad-client-check.sh', 'install-real-agents.sh', 'install-real-codex.sh', 'real-agent-job.sh', 'real-agent-codex-job.sh']) copyFileSync(join(tree, 'docker', file), join(ctx, 'docker', file))
     writeFileSync(join(ctx, 'docker/entrypoint.sh'), pidBoundEntrypoint(readFileSync(join(tree, 'docker/entrypoint.sh'), 'utf8')))
     copyFileSync(join(pack, packed[0]!.filename), join(ctx, 'package.tgz'))
