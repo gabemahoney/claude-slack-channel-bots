@@ -8,6 +8,10 @@ import { createPostHoldResolver } from '../src/post-holds.ts'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
 import { SR8_DISPATCH_ALLOWANCE_MS } from './integration/fixtures/sr8-evidence.ts'
 import { attributionLines, retainFailureMeasurements } from './integration/fixtures/sr8-attribution.ts'
+import { createDurableJournal } from '../src/durable-journal.ts'
+import { THREAD_MEMORY_REWRITE_BACKLOG_PAUSE_MS } from '../src/delivery-constants.ts'
+import { createFakeClock } from './test-helpers/fake-clock.ts'
+import { durableIo } from './test-helpers/durable-io.ts'
 
 const roots: string[] = []
 let stop: (() => void) | undefined
@@ -117,6 +121,37 @@ test('sync scopes span microtasks but exclude real I/O/yield waits, with phases 
   expect(rows.filter(r => r.work === 'whole-compaction').map(r => [r.start_mono_ms, r.end_mono_ms])).toEqual([[0, 40], [100, 125]])
   expect(rows.filter(r => r.work === 'first-phase').map(r => [r.start_mono_ms, r.end_mono_ms])).toEqual([[0, 25]])
   expect(rows.filter(r => r.work === 'second-phase').map(r => [r.start_mono_ms, r.end_mono_ms])).toEqual([[100, 125]])
+})
+
+test('rewrite pacing waits stay outside both compaction sync-work spans and their write phase', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'pacing-attribution-')); roots.push(root)
+  const clock = createFakeClock(), io = durableIo(), rows: any[] = []
+  clock.settleOn(io)
+  stop = startStallAttribution(true, { record: row => rows.push(row), now: clock.now, cpu: () => ({ user: 0, system: 0 }),
+    resource: () => ({}), heap: () => ({ heap_used: 1, heap_total: 2 }), read: () => { throw new Error('unavailable') },
+    timers: { setTimeout: () => 1, clearTimeout: () => {} } })
+  const journal = createDurableJournal({ dir: root, parentDir: root, directoryMode: 0o700, fileMode: 0o600, fs: io.fs, rewriteChunkBytes: 7 })
+  await journal.ensureDir()
+  const scope = createTestSyncWorkScope('thread-compact-sync', 'alpha')!
+  scope.phase('thread-compact-write')
+  await clock.advance(25)
+  const entered = Promise.withResolvers<void>()
+  let calls = 0
+  const rewriting = journal.rewriteChunks(join(root, 'alpha.jsonl'), [Buffer.alloc(14, 97)], scope, () => {
+    calls++; entered.resolve()
+    return new Promise<void>(resolve => { clock.setTimeout(resolve, THREAD_MEMORY_REWRITE_BACKLOG_PAUSE_MS) })
+  })
+  await entered.promise
+  expect(calls).toBe(1)
+  expect(clock.pending().map(timer => timer.delayMs)).toEqual([THREAD_MEMORY_REWRITE_BACKLOG_PAUSE_MS])
+  await clock.advance(THREAD_MEMORY_REWRITE_BACKLOG_PAUSE_MS); await rewriting
+  await clock.advance(25); scope.stop()
+  expect(clock.pending()).toEqual([])
+  for (const work of ['thread-compact-sync', 'thread-compact-write']) {
+    expect(rows.filter(row => row.work === work).map(row => [row.start_mono_ms, row.end_mono_ms])).toEqual([
+      [0, 25], [25 + THREAD_MEMORY_REWRITE_BACKLOG_PAUSE_MS, 50 + THREAD_MEMORY_REWRITE_BACKLOG_PAUSE_MS],
+    ])
+  }
 })
 
 test('Post Hold records receipt, early re-arm callbacks and the held_ms decision without changing timer/microtask scheduling', async () => {

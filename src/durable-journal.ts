@@ -115,9 +115,11 @@ export function cloneJournalData<T>(value: T): T {
 
 export interface DurableJournalOptions {
   dir: string; parentDir: string; directoryMode: number; fileMode: number; fs?: typeof nodeFs
-  /** Opt-in for Thread Memory rewrites. Appends and queue rewrites retain
-   * their existing whole-buffer write. */
+  /** Bound each rewrite piece; appends retain their whole-buffer write. */
   rewriteChunkBytes?: number
+  /** Chunked rewrites fsync periodically by default. Queue rewrites disable
+   * this to retain their final-file-fsync-only cadence. */
+  rewritePeriodicFsync?: boolean
 }
 
 // ---------------------------------------------------------------------------
@@ -143,9 +145,9 @@ let appendTimer: DurableAppendTimer | undefined
 export function setDurableAppendTimer(timer: DurableAppendTimer | undefined): void { appendTimer = timer }
 
 /** Sequences yield disk waits to the I/O pool (or, for read-time quarantine
- * only, run them blocking). Thread Memory rewrites also yield event-loop
- * turns between bounded synchronous writes. */
-type DurableStep = { op: 'fsync'; fd: number; target: 'file' | 'dir' } | { op: 'rename'; from: string; to: string } | { op: 'yield' }
+ * only, run them blocking). Chunked rewrites also yield event-loop turns
+ * between bounded callback writes. */
+type DurableStep = { op: 'fsync'; fd: number; target: 'file' | 'dir' } | { op: 'rename'; from: string; to: string } | { op: 'write'; fd: number; bytes: Uint8Array } | { op: 'yield'; afterYield?: () => Promise<void> }
 type DurableSteps = Generator<DurableStep, void, void>
 interface StepTimes { now(): number; fileFsyncMs: number; dirFsyncMs: number; fsyncs: number }
 interface FileIdentity { dev: number; ino: number; birthtimeMs: number }
@@ -189,7 +191,8 @@ export function createDurableJournal(options: DurableJournalOptions) {
     } finally { testSyncWorkEnd(start, 'journal-sync-recovery') }
   }
   function perform(step: DurableStep): Promise<void> {
-    if (step.op === 'yield') return yieldToEventLoop()
+    if (step.op === 'yield') return step.afterYield ? yieldToEventLoop().then(step.afterYield) : yieldToEventLoop()
+    if (step.op === 'write') return writeAllAsync(step.fd, step.bytes)
     return new Promise((resolve, reject) => {
       const done = (error: NodeJS.ErrnoException | null) => { if (error) reject(error); else resolve() }
       if (step.op === 'fsync') fs.fsync(step.fd, done)
@@ -267,6 +270,18 @@ export function createDurableJournal(options: DurableJournalOptions) {
       while (offset < bytes.length) { const n = fs.writeSync(fd, bytes, offset, bytes.length - offset); if (n <= 0) throw new Error('Short queue write'); offset += n }
     } finally { testSyncWorkEnd(start, 'journal-write') }
   }
+  async function writeAllAsync(fd: number, bytes: Uint8Array): Promise<void> {
+    let offset = 0
+    while (offset < bytes.length) {
+      const n = await new Promise<number>((resolve, reject) => {
+        fs.write(fd, bytes, offset, bytes.length - offset, null, (error, written) => {
+          if (error) reject(error); else resolve(written)
+        })
+      })
+      if (n <= 0) throw new Error('Short queue write')
+      offset += n
+    }
+  }
   function ensureFileMode(path: string, fd: number, stat: nodeFs.Stats): void {
     const previous = fileModes.get(path)
     if (previous?.dev === stat.dev && previous.ino === stat.ino && previous.birthtimeMs === stat.birthtimeMs && (stat.mode & 0o7777) === options.fileMode) return
@@ -328,7 +343,7 @@ export function createDurableJournal(options: DurableJournalOptions) {
     }
     if (length) yield parts.length === 1 ? parts[0]! : Buffer.concat(parts, length)
   }
-  function* rewriteSteps(path: string, chunks: readonly Uint8Array[]): DurableSteps {
+  function* rewriteSteps(path: string, chunks: readonly Uint8Array[], betweenPieces?: () => Promise<void>): DurableSteps {
     const temp = `${path}.${randomUUID()}.tmp`
     yield* ensureDirSteps()
     try {
@@ -337,14 +352,16 @@ export function createDurableJournal(options: DurableJournalOptions) {
         const length = chunks.reduce((sum, bytes) => sum + bytes.length, 0)
         let written = 0, unsynced = 0
         for (const piece of rewritePieces(chunks)) {
-          writeAll(fd, piece); written += piece.length; unsynced += piece.length
-          // Only chunked Thread Memory rewrites bound write-behind. Leave an
-          // ending boundary to the final fsync, and keep every piece's yield.
-          if (options.rewriteChunkBytes !== undefined && unsynced >= THREAD_MEMORY_REWRITE_FSYNC_BYTES && written < length) {
+          yield { op: 'write', fd, bytes: piece }
+          written += piece.length; unsynced += piece.length
+          // Chunking and periodic sync are independent: queue rewrites keep
+          // their final fsync only. Leave an ending boundary to the final
+          // fsync, and keep every piece's yield.
+          if (options.rewriteChunkBytes !== undefined && options.rewritePeriodicFsync !== false && unsynced >= THREAD_MEMORY_REWRITE_FSYNC_BYTES && written < length) {
             yield { op: 'fsync', fd, target: 'file' }
             unsynced = 0
           }
-          if (written < length) yield { op: 'yield' }
+          if (written < length) yield { op: 'yield', afterYield: betweenPieces }
         }
         yield { op: 'fsync', fd, target: 'file' }
       } finally { fs.closeSync(fd) }
@@ -376,8 +393,9 @@ export function createDurableJournal(options: DurableJournalOptions) {
     reconcileRollback: (path: string, j: AppendRollback, scope?: TestSyncWorkScope): Promise<void> => run(reconcileSteps(path, j), undefined, scope),
     rewrite: (path: string, bytes: Uint8Array, scope?: TestSyncWorkScope): Promise<void> => run(rewriteSteps(path, [bytes]), undefined, scope),
     /** Thread Memory's immutable image snapshot. Keep its buffers unchanged until
-     * completion; rewriteChunkBytes bounds each write and yields between pieces. */
-    rewriteChunks: (path: string, chunks: readonly Uint8Array[], scope?: TestSyncWorkScope): Promise<void> => run(rewriteSteps(path, chunks), undefined, scope),
+     * completion; rewriteChunkBytes bounds each write and yields between pieces.
+     * An optional pacer runs after each inter-piece yield, outside sync scopes. */
+    rewriteChunks: (path: string, chunks: readonly Uint8Array[], scope?: TestSyncWorkScope, betweenPieces?: () => Promise<void>): Promise<void> => run(rewriteSteps(path, chunks, betweenPieces), undefined, scope),
     /** The caller's read of the file at `path`. A successful open is an opening
      * even if the read then fails, so a failure counts only when it names a
      * step after the open. Any other failure, ENOENT or one naming no syscall

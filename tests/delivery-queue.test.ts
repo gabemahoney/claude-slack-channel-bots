@@ -7,7 +7,8 @@ import { assertNoLeak, LEAK_SENTINEL } from './test-helpers/credentials.ts'
 import { makeDeliveryNoticeHarness, type DeliveryNoticeHarness } from './test-helpers/delivery-notices.ts'
 import { MAX_RELOAD_FILE_BYTES } from '../src/config.ts'
 import { createFakeClock, type FakeClock } from './test-helpers/fake-clock.ts'
-import { durableIo, failFileSyncs, holdFirstSync, type DurableStep } from './test-helpers/durable-io.ts'
+import { durableIo, failFileSyncs, holdFirstSync, holdFirstRewriteWrite, type DurableStep } from './test-helpers/durable-io.ts'
+import { THREAD_MEMORY_REWRITE_CHUNK_BYTES, THREAD_MEMORY_REWRITE_FSYNC_BYTES } from '../src/delivery-constants.ts'
 import { yieldToEventLoop } from '../src/durable-journal.ts'
 import * as journal from '../src/durable-journal.ts'
 import { createDeliveryPreparation } from '../src/delivery-intake.ts'
@@ -598,12 +599,9 @@ describe('durable queued reaction metadata', () => {
 
   test.each(['write', 'fsync', 'rename', 'directory-sync'] as const)('failed %s while adopting legacy work permits no queued Slack mutation; recovery retries durably', async step => {
     let failing = false, failures = 0
-    const seam = durableIo({ base: { ...fs,
-      writeSync(fd: number, buffer: Uint8Array, offset: number, length: number, position: number | null) {
-        if (failing && step === 'write') { failures++; throw new Error('EIO metadata write') }
-        return fs.writeSync(fd, buffer, offset, length, position)
-      },
-    } as typeof fs, before(durable) {
+    const seam = durableIo({ beforeWrite(write) {
+      if (failing && step === 'write') { expect(write.form).toBe('callback'); failures++; throw new Error('EIO metadata write') }
+    }, before(durable) {
       if (!failing) return
       if (durable.op === 'rename') {
         if (step === 'rename') { failures++; throw new Error('EIO metadata rename') }
@@ -1014,14 +1012,13 @@ describe('b.2is torn-tail recovery', () => {
         if (fail && failure === 'temp-open' && String(args[0]).startsWith(queuePath(dir) + '.') && String(args[0]).endsWith('.tmp')) fault()
         const fd = fs.openSync(...args); paths.set(fd, String(args[0])); return fd
       },
-      writeSync(fd: number, bytes: Uint8Array, offset: number, length: number) {
-        if (fail && failure === 'temp-write' && rewriteTemp(fd)) {
-          fs.writeSync(fd, bytes, offset, Math.min(7, length))
-          fault()
-        }
-        return fs.writeSync(fd, bytes, offset, length)
-      },
-    } as typeof fs, before(step) {
+    } as typeof fs, beforeWrite(write) {
+      if (fail && failure === 'temp-write' && rewriteTemp(write.fd)) {
+        expect(write.form).toBe('callback')
+        fs.writeSync(write.fd, write.bytes, write.offset, Math.min(7, write.length))
+        fault()
+      }
+    }, before(step) {
       if (step.op === 'rename') {
         if (fail && failure === 'rename' && step.to === queuePath(dir)) fault()
         // The rename's callback follows this hook; it has happened before the next sync.
@@ -2399,6 +2396,56 @@ describe('decided acceptance owns the persona writer turn', () => {
 })
 
 describe('writer turns that wait on the disk', () => {
+  test('b.x3e: queue compaction lets another persona save while a rewrite piece is still being written', async () => {
+    const h = holdFirstRewriteWrite(path => path.startsWith(`${queuePath(dir)}.`) && path.endsWith('.tmp'), { armed: false })
+    const q = await open({ fs: h.fs })
+    expect(await q.accept('alpha', injectedInput())).toMatchObject({ status: 'accepted', seq: 1 })
+    h.writes.length = 0; h.state.armed = true
+    const before = fs.readFileSync(queuePath(dir))
+    let completed = false
+    const rewriting = q.compact('alpha').then(() => { completed = true })
+    try {
+      await h.reached()
+      await yieldToEventLoop()
+      expect(h.writes[0]?.completed).toBe(false)
+      expect(completed).toBe(false)
+      expect(fs.readFileSync(queuePath(dir))).toEqual(before)
+      expect(await q.accept('beta', injectedInput({ text: 'saved during the rewrite write' })))
+        .toMatchObject({ status: 'accepted', seq: 1 })
+      expect(readQueue(dir, 'beta').filter(record => record.kind === 'accepted')).toHaveLength(1)
+      expect(h.writes).toHaveLength(1)
+      expect(h.writes[0]?.completed).toBe(false)
+      expect(completed).toBe(false)
+    } finally { h.gate.release(); await rewriting }
+    expect(h.writes[0]?.completed).toBe(true)
+    expect(q.openCount('alpha')).toBe(1)
+    expect(q.openCount('beta')).toBe(1)
+  })
+
+  test('b.x3e: queue compaction writes bounded pieces and preserves the exact image including its odd remainder', async () => {
+    const h = holdFirstRewriteWrite(path => path.startsWith(`${queuePath(dir)}.`) && path.endsWith('.tmp'), { armed: false })
+    const q = await open({ fs: h.fs })
+    const text = 'é🙂'.repeat(Math.ceil(2 * THREAD_MEMORY_REWRITE_FSYNC_BYTES / Buffer.byteLength('é🙂'))) + '-end'
+    expect(await q.accept('alpha', injectedInput({ text }))).toMatchObject({ status: 'accepted', seq: 1 })
+    await q.compact('alpha')
+    const image = fs.readFileSync(queuePath(dir))
+    expect(image.length).toBeGreaterThan(2 * THREAD_MEMORY_REWRITE_FSYNC_BYTES)
+    expect(image.length % THREAD_MEMORY_REWRITE_CHUNK_BYTES).not.toBe(0)
+    h.writes.length = 0; h.io.steps.length = 0
+    await q.compact('alpha')
+    expect(h.writes.map(write => write.requested)).toEqual(Array.from(
+      { length: Math.ceil(image.length / THREAD_MEMORY_REWRITE_CHUNK_BYTES) },
+      (_, i) => Math.min(THREAD_MEMORY_REWRITE_CHUNK_BYTES, image.length - i * THREAD_MEMORY_REWRITE_CHUNK_BYTES),
+    ))
+    expect(fs.readFileSync(queuePath(dir))).toEqual(image)
+    const temp = h.writes[0]!.path
+    expect(h.io.steps.map(step => [step.op, step.path])).toEqual([
+      ['fsync', temp], ['rename', temp], ['fsync', join(dir, 'queue')],
+    ]) // Queue chunking retains its final-only file-fsync cadence, even over two MiB.
+    expect(q.items('alpha')[0]?.accepted.text).toBe(text)
+    expect(fs.readdirSync(join(dir, 'queue'))).toEqual(['alpha.jsonl'])
+  })
+
   test('an accept stays unpublished and unanswered until its directory sync completes', async () => {
     const h = holdFirstSync(path => path === join(dir, 'queue'))
     const q = await open({ fs: h.io.fs })

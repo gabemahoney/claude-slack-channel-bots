@@ -2,7 +2,7 @@ import { appendFile } from 'node:fs/promises'
 import { appendFileSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { createThreadMemory, serializeThreadMemoryRecords, type ThreadMemoryCompaction } from '../../src/thread-memory.ts'
+import { createThreadMemory, serializeThreadMemoryRecords, type ThreadMemoryCompaction, type ThreadMemoryOptions, type ThreadMemoryEvent } from '../../src/thread-memory.ts'
 import { createThreadMemorySeal } from '../../src/thread-memory-seal.ts'
 import { createTestMeasurements, threadCompactionMeasurement, TEST_MEASUREMENTS_FILE_NAME } from '../../src/test-measurements.ts'
 import { createFakeClock } from './fake-clock.ts'
@@ -12,7 +12,7 @@ import { joinRecord, readThreads, seedThreads, threadConfig, threadFsControls, t
 
 /** Production memory, seal and queue, with independent writers and one injected clock.
  * This fixture belongs only to the SR-9.11 Thread Memory regression cases. */
-export async function makeBacklogMemory(keys: string[] = ['alpha']) {
+export async function makeBacklogMemory(keys: string[] = ['alpha'], options: Pick<ThreadMemoryOptions, 'acceptanceBacklog'> = {}) {
   const stateDir = mkdtempSync(join(tmpdir(), 'thread-memory-backlog-'))
   const clock = createFakeClock(), io = threadFsControls(stateDir), sealIo = threadSealFsControls(stateDir)
   const queueIo = threadFsControls(stateDir), queue = await makeQueue(stateDir, { fs: queueIo.fs, now: clock.now })
@@ -29,13 +29,15 @@ export async function makeBacklogMemory(keys: string[] = ['alpha']) {
   }
   let closing = false
   const backlogListeners = new Set<() => void>()
+  const backlog = options.acceptanceBacklog ?? { has: (key: string) => queue.hasAcceptanceBacklog!(key),
+    onCleared: (key: string, callback: () => void) => queue.onAcceptanceBacklogCleared!(key, callback) }
   for (const key of keys) seedThreads(stateDir, [threadHeader(), joinRecord(fact(key))], key)
   const seal = createThreadMemorySeal({ stateDir, fs: sealIo.fs, queueJournalPath: key => queuePath(stateDir, key),
     appliedKeys: () => keys, threadHybrid: () => true, created: key => authority.threadMemoryCreated(key) })
   const sealCalls: Array<{ key: string; steps: string[] }> = []
   const entryCompacted = seal.entryCompacted.bind(seal)
   seal.entryCompacted = (...args) => {
-    sealCalls.push({ key: args[0], steps: io.calls.filter(c => ['writeSync', 'fsync', 'rename'].includes(c.op)).map(c => `${c.op}:${c.path}`) })
+    sealCalls.push({ key: args[0], steps: io.calls.filter(c => ['write', 'writeSync', 'fsync', 'rename'].includes(c.op)).map(c => `${c.op}:${c.path}`) })
     return entryCompacted(...args)
   }
   const measurementsPath = join(stateDir, TEST_MEASUREMENTS_FILE_NAME)
@@ -43,12 +45,16 @@ export async function makeBacklogMemory(keys: string[] = ['alpha']) {
     appendFile, appendFileSync,
   } })
   type Interval = { timer: unknown; stopped: boolean; unref(): void }
+  const events: ThreadMemoryEvent[] = []
   const memory = createThreadMemory({ stateDir, fs: io.fs, seal, now: clock.now, monotonicNow: clock.now,
+    onEvent: event => events.push(event),
     maintenanceClock: clock, joinSaveClock: clock,
-    acceptanceBacklog: { has: key => queue.hasAcceptanceBacklog!(key), onCleared(key, callback) {
+    acceptanceBacklog: { has: key => backlog.has(key), onCleared(key, callback) {
       const notify = () => { backlogListeners.delete(notify); callback() }
       backlogListeners.add(notify)
-      const unsubscribe = queue.onAcceptanceBacklogCleared!(key, notify)
+      let unsubscribe: () => void
+      try { unsubscribe = backlog.onCleared(key, notify) }
+      catch (error) { backlogListeners.delete(notify); throw error }
       return () => { backlogListeners.delete(notify); unsubscribe() }
     } },
     setInterval: ((callback: () => void, ms: number) => {
@@ -69,7 +75,7 @@ export async function makeBacklogMemory(keys: string[] = ['alpha']) {
     for (const w of [...waiters]) if (completed.filter(c => c.key === w.key).length >= w.count) { waiters.splice(waiters.indexOf(w), 1); w.resolve() }
   })
   const holds: Array<{ release(): void; pending: Promise<unknown> }> = []
-  return { stateDir, clock, io, queueIo, queue, authority, memory, seal, sealIo, sealCalls, completed, measurements, measurementsPath, fact,
+  return { stateDir, clock, io, queueIo, queue, authority, memory, seal, sealIo, sealCalls, completed, measurements, measurementsPath, fact, events,
     get closing() { return closing },
     backlogWaitCount: () => backlogListeners.size,
     async start() { memory.readAtStart(); await seal.loadAtStart(memory.journalFacts()); await memory.activate() },

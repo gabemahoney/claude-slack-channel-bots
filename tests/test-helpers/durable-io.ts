@@ -1,7 +1,7 @@
 /**
  * Durable-step seams over real files for the shared durable journal.
  *
- * Journal writers wait for the disk with callback `fs.fsync` and `fs.rename`
+ * Journal writers wait for the disk with callback `fs.write`, `fs.fsync` and `fs.rename`
  * on the I/O pool; only Thread Memory's read-time quarantine uses the blocking
  * `fsyncSync`/`renameSync`. `durableIo` intercepts both forms, so one fault,
  * record or hold covers whichever form the production code uses, and each
@@ -16,7 +16,7 @@
  * over a marked base passes its callback steps through uncounted, and reports
  * the base's in-flight and held steps as its own, so a step the inner seam holds
  * never counts as in flight. A base that spreads a seam but replaces its
- * `fsync` or `rename` must not keep the mark; that step would be counted by neither.
+ * `write`, `fsync` or `rename` must not keep the mark; that step would be counted by neither.
  */
 import * as fs from 'node:fs'
 
@@ -29,11 +29,19 @@ export interface DurableStep {
   fd?: number
   to?: string
 }
+export interface ByteWrite {
+  op: 'write'; form: DurableStepForm; path: string; fd: number
+  bytes: Uint8Array; offset: number; length: number; position: number | null | undefined
+}
 export interface DurableIoOptions {
   /** Every non-durable call, and the real durable syscalls. Default `node:fs`. */
   base?: typeof fs
   /** Runs before each step's syscall. Throw to fail the step without it. */
   before?: (step: DurableStep) => void | Promise<void>
+  /** Byte-write hooks cover callback rewrites and blocking appends separately
+   * from the fsync/rename trace, so existing durability traces stay comparable. */
+  beforeWrite?: (write: ByteWrite) => void | Promise<void>
+  afterWrite?: (write: ByteWrite, written: number) => void
 }
 /** What a fake clock waits on: whether a step is in flight, and its next completion. */
 export interface DurableIoSettle {
@@ -51,22 +59,26 @@ export function durableIo(options: DurableIoOptions = {}) {
   let inflight = 0, held = 0, waiters: Array<() => void> = []
   const settled = () => { inflight--; const wake = waiters; waiters = []; for (const w of wake) w() }
   const pathOf = (fd: number) => paths.get(fd) ?? '<unknown-fd>'
-  function blocking(step: DurableStep, perform: () => void): void {
-    steps.push(step)
-    const hold = options.before?.(step)
+  function before(step: DurableStep | ByteWrite) {
+    if (step.op === 'write') return options.beforeWrite?.(step)
+    steps.push(step); return options.before?.(step)
+  }
+  function blocking(step: DurableStep | ByteWrite, perform: () => void): void {
+    const hold = before(step)
     if (hold instanceof Promise) throw new Error(`durableIo: a blocking ${step.op} cannot be held`)
     perform()
   }
-  function callback(step: DurableStep, perform: (done: (error: NodeJS.ErrnoException | null) => void) => void, cb: (error: NodeJS.ErrnoException | null) => void): void {
-    steps.push(step)
+  function callback(step: DurableStep | ByteWrite, perform: (done: (error: NodeJS.ErrnoException | null) => void) => void, cb: (error: NodeJS.ErrnoException | null) => void): void {
     const start = () => {
       if (inner) { perform(cb); return }
-      inflight++; perform(error => { settled(); cb(error) })
+      inflight++
+      try { perform(error => { settled(); cb(error) }) }
+      catch (error) { settled(); throw error }
     }
     // Real callbacks never run synchronously; neither does an injected failure.
     const fail = (error: unknown) => { inflight++; setImmediate(() => { settled(); cb(error as NodeJS.ErrnoException) }) }
     let hold: void | Promise<void>
-    try { hold = options.before?.(step) } catch (error) { fail(error); return }
+    try { hold = before(step) } catch (error) { fail(error); return }
     if (!(hold instanceof Promise)) { start(); return }
     held++
     hold.then(() => { held--; start() }, error => { held--; fail(error) })
@@ -82,6 +94,24 @@ export function durableIo(options: DurableIoOptions = {}) {
     [SEAM]: state,
     openSync(...args: Parameters<typeof fs.openSync>) { const fd = base.openSync(...args); paths.set(fd, String(args[0])); return fd },
     closeSync(fd: number) { base.closeSync(fd); paths.delete(fd) },
+    writeSync(fd: number, bytes: Uint8Array, offset: number, length: number, position?: number | null) {
+      const step: ByteWrite = { op: 'write', form: 'sync', path: pathOf(fd), fd, bytes, offset, length, position }
+      let written = 0
+      blocking(step, () => { written = base.writeSync(fd, bytes, offset, length, position); options.afterWrite?.(step, written) })
+      return written
+    },
+    write(fd: number, bytes: Uint8Array, offset: number, length: number, position: number | null,
+      cb: (error: NodeJS.ErrnoException | null, written: number, buffer: Uint8Array) => void) {
+      const step: ByteWrite = { op: 'write', form: 'callback', path: pathOf(fd), fd, bytes, offset, length, position }
+      let written = 0
+      callback(step, done => base.write(fd, bytes, offset, length, position, (error, n) => {
+        written = n
+        if (!error) {
+          try { options.afterWrite?.(step, n) } catch (failure) { done(failure as NodeJS.ErrnoException); return }
+        }
+        done(error)
+      }), error => cb(error, written, bytes))
+    },
     fsyncSync(fd: number) { blocking({ op: 'fsync', form: 'sync', path: pathOf(fd), fd }, () => base.fsyncSync(fd)) },
     renameSync(from: fs.PathLike, to: fs.PathLike) { blocking({ op: 'rename', form: 'sync', path: String(from), to: String(to) }, () => base.renameSync(from, to)) },
     fsync(fd: number, cb: (error: NodeJS.ErrnoException | null) => void) {
@@ -132,4 +162,29 @@ export function holdFirstSync(match: (path: string) => boolean, options: { armed
     return gate.promise
   } })
   return { io, gate, state, reached: () => reached.promise }
+}
+
+/** Hold one rewrite byte write independently of kernel speed. Both write forms
+ * record their pending lifetime: a blocking write completes before the caller
+ * can run other event-loop work; a callback write stays pending until release.
+ * No sleep, busy loop, or change to the real fsync/rename behavior is needed. */
+export function holdFirstRewriteWrite(match: (path: string) => boolean, options: { armed?: boolean; base?: typeof fs } = {}) {
+  const gate = heldStep(), reached = Promise.withResolvers<void>()
+  const state = { armed: options.armed ?? true }
+  const writes: Array<{ path: string; requested: number; completed: boolean }> = []
+  const selected = new WeakMap<ByteWrite, typeof writes[number]>()
+  const io = durableIo({ base: options.base, beforeWrite(write) {
+    if (!match(write.path)) return
+    const entry = { path: write.path, requested: write.length, completed: false }
+    writes.push(entry); selected.set(write, entry)
+    if (!state.armed) return
+    state.armed = false; reached.resolve()
+    // A blocking write cannot suspend its caller; record its actual lifetime
+    // so the pre-fix implementation fails the same pending-write assertion.
+    if (write.form === 'callback') return gate.promise
+  }, afterWrite(write) {
+    const entry = selected.get(write)
+    if (entry) entry.completed = true
+  } })
+  return { fs: io.fs, io, gate, state, writes, reached: () => reached.promise }
 }
