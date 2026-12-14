@@ -306,11 +306,12 @@ describe('preparation on service restoration', () => {
         if (fail && fault === 'read' && String(file) === path) { faults++; throw new Error('EIO replay read') }
         return (fs.readFileSync as Function)(file, ...args)
       },
-      openSync(...args: Parameters<typeof fs.openSync>) {
-        if (fail && fault === 'repair' && String(args[0]).startsWith(path + '.') && String(args[0]).endsWith('.tmp')) { faults++; throw new Error('EIO replay repair') }
-        return fs.openSync(...args)
-      },
-    } as typeof fs, before(step) {
+    } as typeof fs, beforeMetadata(step) {
+      if (fail && fault === 'repair' && step.op === 'open' && step.path.startsWith(path + '.') && step.path.endsWith('.tmp')) {
+        expect(step.form).toBe('callback')
+        faults++; throw new Error('EIO replay repair')
+      }
+    }, before(step) {
       if (fail && fault === 'quarantine' && step.op === 'fsync' && step.path.includes('.unreadable-')) { faults++; throw new Error('EIO replay quarantine') }
     } })
     const h = await harness({ keys: ['alpha', 'beta'], queueFs: io.fs, canMaintain: key => key === 'beta' || eligible,

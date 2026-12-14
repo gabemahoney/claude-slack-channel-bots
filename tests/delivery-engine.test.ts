@@ -2536,13 +2536,22 @@ describe('b.2is pending journal recovery consumers', () => {
     seedQueue(root, [...records, '{"v":1,"kind":"accepted","seq":3,'])
     const journalPath = join(root, 'queue', 'alpha.jsonl'), original = fs.readFileSync(journalPath)
     let fail = blocked, failures = 0
-    const queueFs = { ...fs, openSync(...args: Parameters<typeof fs.openSync>) {
-      if (fail && String(args[0]).endsWith('.tmp') && args[1] === 'wx') {
+    const failTempOpen = (path: fs.PathLike, flags: fs.OpenMode) => {
+      if (fail && String(path).endsWith('.tmp') && flags === 'wx') {
         failures++
         throw Object.assign(new Error('injected recovery ENOSPC'), { code: 'ENOSPC' })
       }
-      return fs.openSync(...args)
-    } } as typeof fs
+    }
+    const queueFs = { ...fs,
+      openSync(...args: Parameters<typeof fs.openSync>) { failTempOpen(args[0], args[1]); return fs.openSync(...args) },
+      open(...args: unknown[]) {
+        // Convert the same injected failure to the callback form used by rewrites.
+        const callback = args.at(-1) as (error: NodeJS.ErrnoException | null, fd?: number) => void
+        try { failTempOpen(args[0] as fs.PathLike, args[1] as fs.OpenMode) }
+        catch (error) { queueMicrotask(() => callback(error as NodeJS.ErrnoException)); return }
+        Reflect.apply(fs.open, fs, args)
+      },
+    } as typeof fs
     const h = await makeEngineHarness({ stateDir: root, queueFs }); recoveryHarnesses.push(h)
     // Match startup: preparation runs once while recovery can still be blocked.
     await h.preparation.recover()
