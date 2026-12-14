@@ -1,6 +1,6 @@
 /** b.tkq: synthetic failure evidence only. Never runs the image entrypoint. */
 import { afterEach, describe, expect, test } from 'bun:test'
-import { appendFileSync, chmodSync, chownSync, closeSync, existsSync, fstatSync, linkSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, chownSync, closeSync, existsSync, fstatSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import ts from 'typescript'
@@ -508,6 +508,34 @@ describe('strict snapshot schema and private bounded disk protocol', () => {
     }
   })
 
+  test('setgid stateDir publishes an inherited setgid 0700 folder and exact 0600 snapshot readable as valid', async () => {
+    const m = await snapshotModule(), stateDir = scratch(), value = safeSnapshot(), folder = join(stateDir, 'failure-evidence'), file = snapshotFile(stateDir)
+    chmodSync(stateDir, 0o2700)
+    expect((lstatSync(stateDir).mode & 0o2000) !== 0, 'filesystem must preserve S_ISGID on the stateDir to exercise inheritance').toBe(true)
+    m.publishCodexFailureSnapshot(stateDir, value)
+    expect(lstatSync(folder).mode & 0o2000).toBe(0o2000)
+    expect(lstatSync(folder).mode & 0o777).toBe(0o700)
+    expect(lstatSync(file).mode & 0o7777).toBe(0o600)
+    const result = m.readCodexFailureSnapshot(file)
+    expect(result).toEqual({ status: 'valid', value })
+    noPrivate(result, [stateDir, folder, file]); noPrivate(readFileSync(file, 'utf8'), [stateDir, folder, file])
+    assertNoLeak(writtenFile(file))
+  })
+
+  test.each([['setgid', 0o2700], ['sticky', 0o1700], ['setuid', 0o4700]] as const)(
+    'pre-existing %s folder with 0700 permission bits permits publication and reading without mode repair', async (_kind, mode) => {
+      const m = await snapshotModule(), stateDir = scratch(), value = safeSnapshot(), folder = join(stateDir, 'failure-evidence'), file = snapshotFile(stateDir)
+      mkdirSync(folder, { mode: 0o700 }); chmodSync(folder, mode)
+      expect(lstatSync(folder).mode & 0o7777, 'filesystem must preserve the requested special directory bit').toBe(mode)
+      m.publishCodexFailureSnapshot(stateDir, value)
+      expect(lstatSync(folder).mode & 0o7777).toBe(mode)
+      expect(lstatSync(file).mode & 0o7777).toBe(0o600)
+      const result = m.readCodexFailureSnapshot(file)
+      expect(result).toEqual({ status: 'valid', value })
+      noPrivate(result, [stateDir, folder, file]); noPrivate(readFileSync(file, 'utf8'), [stateDir, folder, file])
+      assertNoLeak(writtenFile(file))
+    })
+
   test('publication uses 0700/0600 under permissive umask, replaces atomically and leaves no temporary files', async () => {
     const m = await snapshotModule(), root = scratch(), first = safeSnapshot(), next = { ...first, failure: failure('driver-command-invalid') }
     // Run umask manipulation in a bounded isolated child, never the unit process.
@@ -591,11 +619,13 @@ describe('strict snapshot schema and private bounded disk protocol', () => {
     noPrivate(captured); assertNoLeak(writtenFile(snapshotFile(root)))
   })
 
-  test.each([['folder', 0o777], ['folder', 0o755], ['file', 0o777], ['file', 0o644]] as const)('TR1-2 pre-existing unsafe %s mode %i is refused without changing modes or bytes', async (target, mode) => {
+  test.each([['folder', 0o777], ['folder', 0o755], ['folder', 0o750], ['folder', 0o711], ['file', 0o777], ['file', 0o644]] as const)('TR1-2 pre-existing unsafe %s mode %i is refused without changing modes or bytes', async (target, mode) => {
     const m = await snapshotModule(), root = scratch(), value = safeSnapshot(), folder = join(root, 'failure-evidence'), file = snapshotFile(root)
+    // Establish an accepted baseline fixture even when the scratch parent is setgid.
+    mkdirSync(folder, { mode: 0o700 }); chmodSync(folder, 0o700)
     m.publishCodexFailureSnapshot(root, value)
     chmodSync(target === 'folder' ? folder : file, mode)
-    const state = () => ({ folderMode: statSync(folder).mode & 0o777, fileMode: statSync(file).mode & 0o777, bytes: readFileSync(file) })
+    const state = () => ({ folderMode: lstatSync(folder).mode & 0o7777, fileMode: lstatSync(file).mode & 0o7777, bytes: readFileSync(file) })
     const before = state()
     expect(() => m.publishCodexFailureSnapshot(root, { ...value, failure: failure('driver-command-invalid') })).toThrow()
     expect(m.readCodexFailureSnapshot(file)).toEqual({ status: 'invalid' })

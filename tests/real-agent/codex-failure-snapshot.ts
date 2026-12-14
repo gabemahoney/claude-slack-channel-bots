@@ -62,7 +62,8 @@ export function projectCodexFailureSnapshot(value: unknown): CodexFailureSnapsho
 }
 function privateFolder(path: string) {
   const stat = lstatSync(path)
-  if (!stat.isDirectory() || stat.uid !== process.getuid!() || (stat.mode & 0o7777) !== 0o700 || realpathSync(path) !== resolve(path)) throw new Error('unsafe failure snapshot directory')
+  // Ignore inherited S_ISGID under a setgid parent, as in the Codex home check.
+  if (!stat.isDirectory() || stat.uid !== process.getuid!() || (stat.mode & 0o777) !== 0o700 || realpathSync(path) !== resolve(path)) throw new Error('unsafe failure snapshot directory')
 }
 function privateFile(stat: import('node:fs').Stats) {
   if (!stat.isFile() || stat.nlink !== 1 || stat.uid !== process.getuid!() || (stat.mode & 0o7777) !== 0o600) throw new Error('unsafe failure snapshot file')

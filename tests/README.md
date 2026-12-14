@@ -2382,7 +2382,7 @@ Summaries come from the actual in-memory AD/file observations, with no diagnosti
 
 If cleanup alone fails, its first caught failure attempts the same snapshot and emits one `codex-failure` with stage `cleanup: engine stop`, `cleanup: native row kill`, `cleanup: transport close` or `cleanup: auth contract`. A preceding scenario or cleanup failure keeps its record and snapshot; later cleanup failures add neither. A snapshot write failure prints exactly `recorded: codex failure snapshot unavailable`, while preserving the original failure, exit status and remaining cleanup.
 
-The snapshot is at most 4,096 bytes, mode 0600 in an owned 0700 `failure-evidence` directory, published by private temporary-file rename. Unsafe existing files/directories are refused.
+The snapshot is at most 4,096 bytes, published by private temporary-file rename with file mode exactly 0600 in an owned `failure-evidence` directory whose permission bits must be 0700; special directory bits are ignored, including S_ISGID inherited from a setgid parent. Unsafe existing files/directories are refused without mode repair.
 
 The shell failure hook passes that folder only for Codex, after the final-states argument to `ai-failure-diagnostics.ts capture`; capture strictly reprojects each fixed mode file, refusing unsafe, oversized, changed or invalid data. Valid snapshots become `event: "codex-failure-snapshot"` records in retained `real-agent-failures.jsonl`; absent/invalid files emit only `status: "missing"` or `status: "invalid"` for that event. CLI calls without the folder and Claude capture keep their existing behavior.
 
