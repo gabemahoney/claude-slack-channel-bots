@@ -77,10 +77,19 @@ function shutdown(evidence: string, lifePath: string, identity: string, session:
     need(same(consumed.map(r => r.input_sha256), [draftFact.hash, sha('/exit')]), 'full original and standalone /exit required, with no joined or partial prompt')
     need(consumed[0]!.input_bytes === draftFact.bytes, 'original byte count changed')
     const hooks = rows(join(dirname(evidence), 'bin', `stub-claude-hooks.${session}.jsonl`))
-    const waiting = hooks.filter(r => r.command === 'shutdown-waiting-hook-start' && Number(r.at) >= signal).map(r => Number(r.at))
+    const waiting = hooks.filter(r => r.command === 'shutdown-waiting-hook-start' && Number(r.at) >= signal && Number(r.at) < keys[0]!.at).map(r => Number(r.at))
     need(waiting.length === 1 && own.some(r => r.verb === 'get' && waiting[0]! <= r.at && r.at < keys[0]!.at), 'guarded Enter needs a fresh read after the registered waiting hook')
     need(hooks.some(r => r.command === 'shutdown-turn' && Number(r.at) >= signal), 'submitted turn not opened')
-    need(!hooks.some(r => r.command === 'stop' && Number(r.at) > Number(consumed[0]!.at)), 'test must not finish the submitted stub turn to allow pause')
+    const workingRow = JSON.parse(readFileSync(join(evidence, 'pause-working.row.json'), 'utf8'))
+    const waitingRow = JSON.parse(readFileSync(join(evidence, 'pause-waiting.row.json'), 'utf8'))
+    for (const [row, state] of [[workingRow, 'working'], [waitingRow, 'waiting']] as const) {
+      need(row.instance_id === identity && row.session_id === session && row.busy_send === 'not_covered' && row.state === state,
+        'pause barrier must observe the same uncovered conversation working then waiting')
+    }
+    const turnStops = hooks.filter(r => r.command === 'shutdown-waiting-hook-start' && Number(r.at) > Number(consumed[0]!.at))
+    need(turnStops.length === 1 && complete <= workingRow.at && pauses[0]!.at <= workingRow.at &&
+      workingRow.at <= Number(turnStops[0]!.at) && Number(turnStops[0]!.at) <= waitingRow.at && waitingRow.at <= Number(consumed[1]!.at),
+      'submitted turn may end only after server exit and working observation, before standalone exit')
     need(!allCalls.some(r => r.verb === 'kill'), 'settled pause escalated to kill')
   } else {
     const settleMs = Number(settleText)
@@ -91,6 +100,15 @@ function shutdown(evidence: string, lifePath: string, identity: string, session:
     need(sha(text) === draftFact.hash, 'fixed original changed')
     need(!facts.some(r => ['delivered', 'abandoned', 'refused'].includes(r.kind)), 'interrupted head was closed')
     need(!life.some(r => r.event === 'input-consumed' && r.input_sha256 === sha(text) && Number(r.at) < complete), 'timeout submitted the original')
+    need(!life.some(r => r.event === 'input-consumed' && Number(r.at) >= signal), 'working pause must type neither original nor exit')
+    const kills = allCalls.filter(r => r.verb === 'kill')
+    need(kills.length === 1 && kills[0]!.parent === pauses[0]!.parent && kills[0]!.at >= pauses[0]!.at,
+      'working pause must be followed by the same CLI caller kill')
+    const cli = readFileSync(join(evidence, 'cli-stop.out'), 'utf8').split(/\r?\n/)
+    need(cli.some(line => line.includes(identity) && line.includes('pause failed') && line.includes('ErrSpawnNotPausable') && line.includes('state=working')),
+      'timeout pause must report native working-row refusal')
+    need(cli.some(line => line.includes(identity) && line.includes('outcome=killed kill_sent=true')),
+      'timeout CLI kill must confirm it killed the live worker')
   }
   console.log('recorded: typed-shutdown ' + JSON.stringify({ leg, instance_id: identity, session_id: session, server_pid: server,
     worker_pid: draftFact.pid, seq: draftFact.seq, text_sha256: draftFact.hash, text_bytes: draftFact.bytes,
@@ -122,8 +140,14 @@ function final(evidence: string, lifePath: string, identity: string, session: st
   need(same(fresh.map(r => r.input_sha256), expected.map(([, text]) => sha(text))), 'original/successor must each submit exactly once FIFO')
   need(new Set(fresh.map(r => r.pid)).size === 1, 'recovery changed worker mid-delivery')
   const launches = calls(join(evidence, 'restart.calls')).filter(r => ['spawn', 'resume'].includes(r.verb) && r.args.includes('--delivery typed'))
-  need(launches.some(r => r.verb === 'resume' || r.args.includes('--reuse-finished')), 'real later Launch/resume missing')
-  need(launches[0]!.at < Number(fresh[0]!.at), 'recovery submitted before later launch')
+  const resumes = launches.filter(r => r.verb === 'resume')
+  need(resumes.length === 1 && !launches.some(r => r.args.includes('--reuse-finished')), 'same conversation needs one real Typed resume, never a fresh reuse')
+  need(resumes[0]!.at < Number(fresh[0]!.at), 'recovery submitted before later launch')
+  const killed = JSON.parse(readFileSync(join(evidence, 'killed.row.json'), 'utf8'))
+  const restarted = JSON.parse(readFileSync(join(evidence, 'restarted.row.json'), 'utf8'))
+  need(killed.instance_id === identity && restarted.instance_id === identity && killed.session_id === session && restarted.session_id === session &&
+    ['ended', 'missing'].includes(killed.state) && restarted.state === 'waiting' && restarted.busy_send === 'not_covered',
+    'kill and resume must retain the same conversation in authoritative AD reads')
   const completions: number[] = []
   for (const [, , facts] of expected) {
     need(!facts.some(r => ['abandoned', 'refused'].includes(r.kind)), 'recovery discarded accepted work')

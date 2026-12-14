@@ -89,8 +89,8 @@ mkdir -p "${HOME}/.claude" "${SCENARIO_ROOT}/slack-stub"
 printf '{}\n' | write_file "${HOME}/.claude/.claude.json" 600
 touch "${SCENARIO_BIN}/stub-claude-shutdown-draft" "${SCENARIO_BIN}/stub-claude-lifecycle-diagnostics"
 # The explicit fixture flag enables registered-hook controls for exit-on-pause
-# and leaves an ordinary submitted turn open indefinitely. There is no Stop
-# after shutdown's guarded Enter: graceful pause must not await that turn.
+# and leaves an ordinary submitted turn open until an explicit Stop control.
+# Settled ends that turn only after server exit; timeout never ends its turn.
 jq -nc '{tokens:[{suffix:"draft",label:"draft",user_id:"U0T76DRAFT",bot_id:"B0T76DRAFT",memberships:["C0T76DRAFT"],auth:"ok",connections:"ok"},
     {suffix:"empty",label:"empty",user_id:"U0T76EMPTY",bot_id:"B0T76EMPTY",memberships:["C0T76EMPTY"],auth:"ok",connections:"ok"}],
     default:{auth:"invalid_auth",connections:"invalid_auth"}}' > "${SCENARIO_ROOT}/slack-stub/control.json"
@@ -111,6 +111,15 @@ t76_row() {
          and (.session_id|type=="string" and length>0)' "${AD_OUT}" >/dev/null
 }
 t76_hook() { printf '%s\n' "$1" >> "${SCENARIO_BIN}/stub-claude-hooks.${SID}"; }
+t76_save_row() {
+    jq --argjson at "${EPOCHREALTIME}" '{at:$at,instance_id,session_id,state,busy_send}' \
+        "${AD_OUT}" > "${EVIDENCE}/$1.row.json"
+}
+t76_finished() {
+    ad_capture get --instance-id "${ID}"
+    (( AD_RC == 0 )) && jq -e --arg id "${ID}" --arg sid "${SID}" \
+        '.instance_id==$id and .session_id==$sid and (.state=="ended" or .state=="missing")' "${AD_OUT}" >/dev/null
+}
 t76_snapshot() { shared_queue_snapshot "${EVIDENCE}/queue.jsonl" "${KEY}" "${EVIDENCE}/queue.jsonl"; }
 t76_fixed() {
     [[ -f "${SLACK_STATE_DIR}/queue/${KEY}.jsonl" ]] || return 1
@@ -174,6 +183,10 @@ t76_setup() {
     # Only this exact message's no-Enter step is held; reconnect is excluded.
     printf 'send-keys no_enter typed-draft-barrier 1 %s:%s\n' "${ID}" "${TS}" > "${FAULTS}"
     BOUNDARY="${FAULTS}.draft.${ID}"
+    PAUSE_BOUNDARY="${FAULTS}.pause.${ID}"
+    if [[ "${LEG}" == settled ]]; then
+        printf 'pause instance=%s typed-pause-barrier 1\n' "${ID}" >> "${FAULTS}"
+    fi
     slack_push_message draft C0T76DRAFT $'shutdown draft: first line\n  second line with exact spacing\nlast-line-76' "${TS}" U0T76HUMAN > "${EVIDENCE}/push.out"
     wait_for_file "${BOUNDARY}.ready" 30 'real text transport did not reach the reply barrier'
     wait_until 20 'fixed original missing' t76_fixed
@@ -206,6 +219,9 @@ t76_finish_stop() {
     ad_cscb_calls "${ID}" "${SHUTDOWN_MARK}" "${END_MARK}" with-pid > "${EVIDENCE}/shutdown.calls"
     ad_cscb_calls "${EMPTY_ID}" "${SHUTDOWN_MARK}" "${END_MARK}" with-pid > "${EVIDENCE}/empty.calls"
     cp "${SLACK_STATE_DIR}/server.log" "${EVIDENCE}/server.log"
+    # stop_server retains the CLI's own streams here, outside our wrapper's
+    # redirected stop.out. Preserve them before the next invocation replaces it.
+    cp "${SCENARIO_ROOT}/stop.out" "${EVIDENCE}/cli-stop.out"
     t76_snapshot
 }
 
@@ -214,8 +230,17 @@ t76_finish_stop() {
 t76_setup settled
 t76_begin_stop
 t76_hook stop
-# Deliberately no Stop after the new prompt: its stub turn has no natural end.
+# First Stop exposes the intact draft to shutdown's guarded Enter. The CLI
+# pause is held before native AD: the newly submitted turn must still be
+# working AFTER server exit. Only then finish it and permit a waiting pause.
 wait_until 10 'server did not exit after the waiting boundary' t76_server_gone
+wait_for_file "${PAUSE_BOUNDARY}.ready" 10 'CLI pause did not reach its scoped barrier'
+wait_until 10 'submitted turn was not working after server exit' t76_row "${ID}" working
+t76_save_row pause-working
+t76_hook stop
+wait_until 10 'submitted turn Stop did not publish waiting' t76_row "${ID}" waiting
+t76_save_row pause-waiting
+touch "${PAUSE_BOUNDARY}.release"
 t76_finish_stop
 bun "${PROOF}" shutdown "${EVIDENCE}" "${LIFECYCLE}" "${ID}" "${SID}" "${TS}" "${OLD_SERVER}" settled \
     || fail 'settled shutdown failed Enter/exit/pause/full-byte ordering'
@@ -236,8 +261,10 @@ cp "${EVIDENCE}/queue.jsonl" "${EVIDENCE}/at-server-exit.jsonl"
 t76_finish_stop
 bun "${PROOF}" shutdown "${EVIDENCE}" "${LIFECYCLE}" "${ID}" "${SID}" "${TS}" "${OLD_SERVER}" timeout "${SETTLE_MS}" \
     || fail 'timeout lost its bound/open original or sent Enter'
-# AD 0.19.1 pause clearing is outside CSCB's contract. Whatever it did to the
-# old composer must not become a server Enter or a false delivered record.
+# AD 0.19.1 refuses an uncovered working pause without typing, then the CLI
+# kills that worker. Its state read retains the conversation for real resume.
+wait_until 10 'killed worker did not become a finished same-session row' t76_finished
+t76_save_row killed
 # Discard ONLY consumed stub controls, never the live queue or AD store.
 mv "${SCENARIO_BIN}/stub-claude-hooks.${SID}" "${EVIDENCE}/old-worker.controls"
 RESTART_MARK="$(ad_shim_mark)"
@@ -249,6 +276,7 @@ bun "${PROOF}" recover "${EVIDENCE}" "${LIFECYCLE}" "${ID}" "${SID}" "${TS}" "${
 RECOVERY_PID=$!
 track_pid "${RECOVERY_PID}"
 wait_until 120 'no receipt-backed FIFO recovery after the later launch' t76_row "${ID}" waiting
+t76_save_row restarted
 wait_until 120 'recovery observer did not finish' _scenario_pid_gone "${RECOVERY_PID}"
 wait "${RECOVERY_PID}" || fail 'exact original/successor recovery failed'
 DELIVERY_IDLE_WAIT_S=45

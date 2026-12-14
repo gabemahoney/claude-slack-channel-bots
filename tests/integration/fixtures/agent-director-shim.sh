@@ -270,7 +270,7 @@ if [[ -f "${faults}" ]]; then
             [[ "${verb}" == send-keys && "${target}" =~ ^[a-zA-Z0-9_-]+:[0-9]+\.[0-9]{6}$ ]] || exit 70
         fi
         case "${candidate}" in
-            swallow|unknown-typed|unknown-untyped|launch-reply-timeout|typed-draft-barrier) ;;
+            swallow|unknown-typed|unknown-untyped|launch-reply-timeout|typed-draft-barrier|typed-pause-barrier) ;;
             delay=*) [[ "${candidate#delay=}" =~ ^[0-9]{1,6}$ ]] || exit 70 ;;
             cant-send=held_count|cant-send=held_bytes) ;;
             *) exit 70 ;;
@@ -350,6 +350,19 @@ case "${action}" in
         /usr/bin/cat "${boundary}.out" || exit 70
         /usr/bin/cat "${boundary}.err" >&2 || exit 70
         exit 0 ;;
+    typed-pause-barrier)
+        # Test 76: hold BEFORE the real CLI pause. Only the named instance
+        # matches; release changes neither AD's answer nor its stored state.
+        [[ "${call_verb}" == pause && "${match}" =~ ^instance=[a-zA-Z0-9_-]+$ ]] || exit 70
+        boundary="${faults}.pause.${match#instance=}"
+        [[ ! -e "${boundary}.ready" && ! -L "${boundary}.release" ]] || exit 70
+        printf '%s\n' "${EPOCHREALTIME}" > "${boundary}.ready" || exit 70
+        boundary_end=$(( SECONDS + 30 ))
+        until [[ -f "${boundary}.release" && ! -L "${boundary}.release" ]]; do
+            (( SECONDS < boundary_end )) || exit 70
+            /usr/bin/sleep 0.02
+        done
+        exec -a "$0" "${real}" "$@" ;;
     swallow) printf '{}\n'; exit 0 ;;
     cant-send=*)
         printf '{"err_name":"ErrCantSend","err_description":"counted capacity refusal","err_details":{"class":"cant_send","reason":"%s","resend_safe":true,"retry_with":"new_send","limit":{"actual":2,"allowed":1}}}\n' "${action#cant-send=}" >&2

@@ -1062,8 +1062,8 @@ take_in() {
             append_user_receipt "${line}"
             local receipt_rc=$?
             if [[ -f "${STUB_DIR}/stub-claude-shutdown-draft" ]]; then
-                # Receipt is immediate; the simulated turn deliberately never
-                # ends. stop-bots must pause without waiting for a whole turn.
+                # Receipt is immediate; the simulated turn stays working until
+                # an explicit Stop control. Server exit must not await it.
                 DISPLAY_STOP_DUE=1
                 display_payload UserPromptSubmit
                 fire_hooks "${PROMPT_HOOKS[@]}"
