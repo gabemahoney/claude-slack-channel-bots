@@ -19,11 +19,11 @@ afterEach(() => fs.rmSync(root, { recursive: true, force: true }))
 
 type Op = { step: string; path: string; flags?: fs.OpenMode; mode?: fs.Mode; length?: number; form?: DurableStepForm }
 /** Real scratch files, with faults before the chosen operation (close faults close first).
- * `sync` and `rename` are recorded in whichever form, callback or blocking, the journal used.
+ * Metadata, byte writes, fsync and rename record the form the journal used.
  * A `readFile` fault fails before any real call and names no syscall; `failReadAfterOpen`
  * opens the file for real, then fails with the given code and syscall. */
 function recordingFs() {
-  const ops: Op[] = [], paths = new Map<number, string>()
+  const ops: Op[] = []
   const errors = new Map<string, Error>()
   const control = {
     maxChunk: Infinity,
@@ -35,8 +35,10 @@ function recordingFs() {
     before: (_op: Op): void => {},
     beforeWrite: (_write: ByteWrite): void => {},
     afterWrite: (_write: ByteWrite, _written: number): void => {},
-    /** A callback `sync` or `rename` waits for the returned promise. */
+    /** Any callback durability or metadata step waits for the returned promise. */
     hold: (_op: Op): Promise<void> | undefined => undefined,
+    /** Hold a successful metadata callback after the real filesystem effect. */
+    holdAfter: (_op: Op, _result: unknown): Promise<void> | undefined => undefined,
   }
   function record(op: Op) {
     ops.push(op)
@@ -47,20 +49,14 @@ function recordingFs() {
       throw error
     }
   }
-  const fdPath = (fd: number) => paths.get(fd)!
+  const fdPath = (fd: number) => io.paths.get(fd)!
   const base = { ...fs,
-    mkdirSync(p: fs.PathLike, options: fs.MakeDirectoryOptions) { record({ step: 'mkdir', path: String(p), mode: options.mode }); return fs.mkdirSync(p, options) },
-    statSync(p: fs.PathLike) { record({ step: 'stat', path: String(p) }); return control.stat ?? fs.statSync(p) },
+    statSync(p: fs.PathLike) { return control.stat ?? fs.statSync(p) },
+    stat(p: fs.PathLike, cb: (error: NodeJS.ErrnoException | null, stat?: fs.Stats) => void) {
+      if (control.stat) { queueMicrotask(() => cb(null, control.stat)); return }
+      fs.stat(p, cb)
+    },
     fstatSync(fd: number) { record({ step: 'fstat', path: fdPath(fd) }); return control.fileStat ?? fs.fstatSync(fd) },
-    chmodSync(p: fs.PathLike, mode: fs.Mode) { record({ step: 'chmod', path: String(p), mode }); fs.chmodSync(p, mode) },
-    openSync(p: fs.PathLike, flags: fs.OpenMode, mode?: fs.Mode) {
-      record({ step: 'open', path: String(p), flags, mode })
-      const fd = fs.openSync(p, flags, mode); paths.set(fd, String(p)); return fd
-    },
-    closeSync(fd: number) {
-      const p = fdPath(fd); fs.closeSync(fd); paths.delete(fd)
-      record({ step: 'close', path: p })
-    },
     writeSync(fd: number, bytes: Uint8Array, offset: number, length: number) {
       if (control.maxChunk <= 0) return control.maxChunk
       return fs.writeSync(fd, bytes, offset, Math.min(length, control.maxChunk))
@@ -75,7 +71,6 @@ function recordingFs() {
     },
     fchmodSync(fd: number, mode: fs.Mode) { record({ step: 'fchmod', path: fdPath(fd), mode }); fs.fchmodSync(fd, mode) },
     ftruncateSync(fd: number, length = 0) { record({ step: 'truncate', path: fdPath(fd), length }); fs.ftruncateSync(fd, length) },
-    unlinkSync(p: fs.PathLike) { record({ step: 'unlink', path: String(p) }); fs.unlinkSync(p) },
     readFileSync(p: fs.PathLike) {
       record({ step: 'readFile', path: String(p) })
       const failure = control.failReadAfterOpen
@@ -84,7 +79,15 @@ function recordingFs() {
       throw Object.assign(new Error(`${failure.code} injected ${failure.syscall}`), failure)
     },
   } as typeof fs
-  const io = durableIo({ base, beforeWrite(write) {
+  const metadataOp = (step: { op: string; path: string; form: DurableStepForm; flags?: fs.OpenMode; mode?: fs.Mode }): Op =>
+    ({ step: step.op, path: step.path, form: step.form, flags: step.flags, mode: step.mode })
+  const io = durableIo({ base, beforeMetadata(step) {
+    if (step.op === 'close') return control.hold(metadataOp(step))
+    const op = metadataOp(step); record(op); return control.hold(op)
+  }, afterMetadata(step, result) {
+    if (step.op === 'close') record(metadataOp(step))
+    return control.holdAfter(metadataOp(step), result)
+  }, beforeWrite(write) {
     record({ step: 'write', path: fdPath(write.fd), length: write.length, form: write.form })
     control.beforeWrite(write)
   }, afterWrite(write, written) { control.afterWrite(write, written) }, before(step) {
@@ -92,7 +95,7 @@ function recordingFs() {
     record(op)
     return control.hold(op)
   } })
-  return { fs: io.fs, io, ops, paths, errors, control }
+  return { fs: io.fs, io, ops, paths: io.paths, errors, control }
 }
 function journal(seam: typeof fs = fs, directoryMode = 0o700, fileMode = 0o600) {
   return createDurableJournal({ dir, parentDir: root, directoryMode, fileMode, fs: seam })
@@ -115,17 +118,160 @@ test('compaction sync scope crosses no-op reconciliation and pauses only after r
   expect(events).toEqual([]) // an already-resolved promise is not a macrotask boundary
   const gate = Promise.withResolvers<void>()
   r.control.hold = op => op.step === 'sync' && op.path.endsWith('.tmp') ? gate.promise : undefined
-  r.control.before = op => { if (op.step === 'write') expect(events).toEqual(['pause']) }
+  r.control.before = op => { if (op.step === 'write') expect(events).toEqual(['pause', 'resume', 'pause', 'resume', 'pause']) }
   const pending = j.rewrite(path, Buffer.from('new-image\n'), scope)
   expect(events).toEqual(['pause'])
   await quiesce(r)
-  expect(events).toEqual(['pause', 'resume', 'pause'])
+  expect(events).toEqual(['pause', 'resume', 'pause', 'resume', 'pause', 'resume', 'pause'])
   expect(fs.existsSync(path)).toBe(false)
   gate.resolve(); await pending
-  expect(events).toEqual(['pause', 'resume', 'pause', 'resume', 'pause', 'resume', 'pause', 'resume'])
+  expect(events).toEqual(Array.from({ length: 10 }, () => ['pause', 'resume']).flat())
   expect(read().toString()).toBe('new-image\n')
   expect(durableSteps(r.ops).map(op => op.step)).toEqual(['sync', 'rename', 'sync'])
 })
+
+describe('rewrite metadata stays off the event loop', () => {
+  const metadata = new Set(['stat', 'mkdir', 'chmod', 'open', 'close', 'unlink'])
+  test.each((['queue rewrite', 'Thread Memory rewriteChunks'] as const).flatMap(form =>
+    (['cold', 'warm'] as const).map(ensure => [form, ensure] as const)))(
+    'b.x3e metadata: %s uses no Sync metadata on %s ensure', async (form, ensure) => {
+      const r = recordingFs(), j = journal(r.fs), image = Buffer.from('exact é🙂 image\n')
+      if (ensure === 'warm') await j.ensureDir()
+      r.ops.length = 0
+      r.control.before = op => {
+        if (metadata.has(op.step) && op.form === 'sync') throw new Error(`Sync rewrite metadata reached: ${op.step}`)
+      }
+      if (form === 'queue rewrite') await j.rewrite(path, image)
+      else await j.rewriteChunks(path, [image.subarray(0, 3), image.subarray(3)])
+      const operations = r.ops.filter(op => metadata.has(op.step))
+      expect(operations.length).toBeGreaterThan(0)
+      expect(operations.filter(op => op.form !== 'callback')).toEqual([])
+      expect(operations.map(op => op.step)).toEqual(ensure === 'cold'
+        ? ['mkdir', 'stat', 'chmod', 'open', 'close', 'open', 'close', 'open', 'close', 'unlink']
+        : ['stat', 'open', 'close', 'open', 'close', 'unlink'])
+      expect(read()).toEqual(image); expect(r.paths.size).toBe(0)
+      expect(fs.readdirSync(dir)).toEqual(['alpha.jsonl'])
+    },
+  )
+
+  test.each(['promise append', 'blocking append'] as const)('%s keeps its cold and warm metadata synchronous', async form => {
+    const r = recordingFs(), j = journal(r.fs), bytes = Buffer.from('saved\n')
+    r.control.before = op => {
+      if (metadata.has(op.step) && op.form === 'callback') throw new Error(`Append metadata changed form: ${op.step}`)
+    }
+    const append = () => form === 'promise append' ? j.durableAppend(path, bytes) : j.durableAppendSync(path, bytes)
+    await append()
+    const cold = r.ops.filter(op => metadata.has(op.step))
+    expect(cold.map(op => op.step)).toEqual(['mkdir', 'stat', 'chmod', 'open', 'close', 'open', 'open', 'close', 'close'])
+    expect(cold.every(op => op.form === 'sync')).toBe(true)
+    r.ops.length = 0
+    await append()
+    expect(r.ops.filter(op => metadata.has(op.step)).map(op => [op.step, op.form])).toEqual([
+      ['stat', 'sync'], ['open', 'sync'], ['close', 'sync'],
+    ])
+    expect(read()).toEqual(Buffer.concat([bytes, bytes])); expect(r.paths.size).toBe(0)
+  })
+
+  test.each(['mkdir', 'stat', 'chmod', 'open', 'close'] as const)(
+    'cold rewrite metadata %s failures preserve the original error and bytes and retry without leaks', async failure => {
+      const r = recordingFs(), j = journal(r.fs), old = Buffer.from('old\n'), image = Buffer.from('new\n')
+      seed(old)
+      r.control.fail = op => op.form === 'callback' && op.step === failure && op.path === (failure === 'open' || failure === 'close' ? root : dir)
+      let caught: unknown
+      try { await j.rewrite(path, image) } catch (error) { caught = error }
+      expect(caught).toBeDefined(); expect(caught).toBe(r.errors.get(failure))
+      expect(r.ops.filter(op => op.step === failure && op.form === 'callback')).toHaveLength(1)
+      expect(read()).toEqual(old); expect(r.paths.size).toBe(0); expect(r.io.busy()).toBe(false)
+      expect(fs.readdirSync(dir)).toEqual(['alpha.jsonl'])
+      r.control.fail = () => false
+      await j.rewrite(path, image)
+      expect(read()).toEqual(image); expect(r.paths.size).toBe(0)
+    },
+  )
+
+  test.each(['stat', 'open', 'close', 'unlink'] as const)(
+    'b.x3e metadata: a held callback %s leaves the loop and another journal free, and completion waits for it', async boundary => {
+      const r = recordingFs(), j = journal(r.fs), old = Buffer.from('old\n'), image = Buffer.from('new\n')
+      await j.durableAppend(path, old); r.ops.length = 0
+      const gate = heldStep(), entered = Promise.withResolvers<void>()
+      let armed = true, completed = false
+      r.control.hold = op => {
+        if (!armed || op.form !== 'callback' || op.step !== boundary ||
+          (boundary !== 'stat' && !op.path.endsWith('.tmp'))) return
+        armed = false; entered.resolve(); return gate.promise
+      }
+      const rewriting = j.rewrite(path, image).then(() => { completed = true })
+      try {
+        expect(await Promise.race([entered.promise.then(() => 'held'), rewriting.then(() => 'completed')])).toBe('held')
+        await yieldToEventLoop()
+        expect(completed).toBe(false)
+        expect(read()).toEqual(boundary === 'unlink' ? image : old)
+        const peer = join(dir, 'beta.jsonl')
+        await j.durableAppend(peer, Buffer.from('peer saved\n'))
+        expect(fs.readFileSync(peer)).toEqual(Buffer.from('peer saved\n'))
+        expect(completed).toBe(false)
+      } finally { gate.release(); await rewriting }
+      expect(completed).toBe(true); expect(read()).toEqual(image); expect(r.paths.size).toBe(0)
+    },
+  )
+})
+
+test.each(['cleared', 'superseded'] as const)(
+  'CR3-1: a %s directory cache during warm stat takes normal ensure and preserves all three journals', async mode => {
+    const r = recordingFs(), j = journal(r.fs)
+    const alphaPath = path, betaPath = join(dir, 'beta.jsonl'), gammaPath = join(dir, 'gamma.jsonl')
+    const alphaImage = Buffer.from('alpha\n'), betaImage = Buffer.from('beta\n'), gammaImage = Buffer.from('gamma\n')
+    const mkdir = { ...heldStep(), reached: Promise.withResolvers<void>() }
+    const gammaStat = { ...heldStep(), reached: Promise.withResolvers<void>() }
+    const alphaStat = { ...heldStep(), reached: Promise.withResolvers<void>() }
+    let mkdirCalls = 0, statCalls = 0, alphaCompleted = false
+    r.control.holdAfter = (op, result) => {
+      if (op.form !== 'callback') return
+      if (op.step === 'mkdir' && ++mkdirCalls === 1) {
+        expect(result).toBe(dir) // The real cold mkdir created the directory, but alpha has not received that result.
+        expect(fs.statSync(dir).isDirectory()).toBe(true)
+        mkdir.reached.resolve(); return mkdir.promise
+      }
+      if (op.step === 'stat') {
+        expect((result as fs.Stats).isDirectory()).toBe(true)
+        const gate = ++statCalls === 1 ? gammaStat : statCalls === 2 ? alphaStat : undefined
+        if (gate) { gate.reached.resolve(); return gate.promise }
+      }
+    }
+    const alpha = j.rewrite(alphaPath, alphaImage).then(() => { alphaCompleted = true })
+    alpha.catch(() => {})
+    let gamma: Promise<void> | undefined
+    try {
+      await mkdir.reached.promise
+      expect(alphaCompleted).toBe(false)
+      expect(r.io.busy()).toBe(false) // A completed native call with held callback delivery is not runnable I/O.
+      await j.durableAppend(betaPath, betaImage)
+      expect(fs.readFileSync(betaPath)).toEqual(betaImage)
+      gamma = j.rewrite(gammaPath, gammaImage); gamma.catch(() => {})
+      await gammaStat.reached.promise // Gamma observed beta's published cache and completed its warm native stat.
+      expect(statCalls).toBe(1); expect(mkdirCalls).toBe(1)
+      mkdir.release() // Alpha receives the non-undefined creation result and invalidates beta's cache.
+      await alphaStat.reached.promise
+      expect(alphaCompleted).toBe(false); expect(statCalls).toBe(2); expect(mkdirCalls).toBe(1)
+      if (mode === 'superseded') { alphaStat.release(); await alpha; expect(alphaCompleted).toBe(true) }
+      gammaStat.release()
+      await gamma
+      expect(fs.readFileSync(gammaPath)).toEqual(gammaImage)
+      expect(mkdirCalls).toBe(2) // Gamma must take normal ensure after either clearing or replacement of its witness.
+      expect(statCalls).toBe(3)
+      if (mode === 'cleared') { expect(alphaCompleted).toBe(false); alphaStat.release() }
+      await alpha
+      expect(fs.readFileSync(alphaPath)).toEqual(alphaImage)
+      expect(fs.readFileSync(betaPath)).toEqual(betaImage)
+      expect(fs.readFileSync(gammaPath)).toEqual(gammaImage)
+      expect(fs.readdirSync(dir).sort()).toEqual(['alpha.jsonl', 'beta.jsonl', 'gamma.jsonl'])
+      expect(r.paths.size).toBe(0); expect(r.io.busy()).toBe(false); expect(r.io.held()).toBe(0)
+    } finally {
+      mkdir.release(); gammaStat.release(); alphaStat.release()
+      await Promise.allSettled([alpha, gamma])
+    }
+  },
+)
 
 describe('directory durability and modes', () => {
   test.each(['async', 'sync'] as const)('%s appends set mode once per journal file, reopen and replacement', async form => {

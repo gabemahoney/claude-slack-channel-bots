@@ -541,6 +541,12 @@ Every other compaction, startup included, rewrites all journal bytes: temporary-
 
 Both serializers return a frozen list of encoded chunk Buffers, without allocating a complete-image Buffer; the snapshot retains each accepted Buffer even if publication invalidates or replaces its cache entry.
 
+Queue and Thread Memory rewrites run filesystem metadata through callback I/O on the pool: directory validation (`stat`), cold directory setup or repair (`mkdir`, `stat`, `chmod` and parent-directory open/close), exclusive temporary-file open, temporary-file close and cleanup unlink, and post-rename directory open/close. Warm validation rechecks the cached directory identity and generation after its asynchronous stat; a cleared or superseded cache takes the full ensure path. Delayed delivery of a successful cold mkdir result can conservatively invalidate a cache another persona published, while independent personas can still ensure and write during the held callback.
+
+The rewrite order is directory ensure → exclusive temp open → image writes and required file fsyncs → temp close → rename → directory open/fsync/close, followed by the cleanup unlink attempt. Completion waits for close and cleanup attempts; append metadata and read-time quarantine through `durableAppendSync` retain their synchronous filesystem operations.
+
+Pre-rename failures preserve the old image; post-rename failures can leave replacement bytes visible without confirmed durability. Cleanup unlink is best effort: a failed unlink need not remove the temporary file.
+
 `rewriteChunks` consumes those references unchanged until completion, writing contiguous pieces of at most `THREAD_MEMORY_REWRITE_CHUNK_BYTES` (256 KiB) through callback `fs.write`, completing all short-write retries before yielding and assembling the next piece. After each `THREAD_MEMORY_REWRITE_FSYNC_BYTES` (1 MiB), if more image bytes remain, a separate asynchronous temp-file fsync bounds unsynced image bytes before writing continues. The final file fsync, rename and directory fsync follow the last piece; an image ending exactly on a sync boundary uses only that final file fsync at the boundary.
 
 A piece contained in one chunk borrows a view; only a piece crossing chunk boundaries is copied. Append byte writes remain synchronous and whole-buffer.
