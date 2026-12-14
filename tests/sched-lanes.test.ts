@@ -56,13 +56,17 @@ function copyFixtureSeed(source: string, destination: string) {
     expect(copy.nlink).toBe(1)
   }
 }
+// dev2: 29 seeds / 47,891 files, digest 2.8 s + rm 1.0 s = 3.8–4.0 s unloaded;
+// 5.76 s in a loaded 4-CPU unit job. Allow about 15x unloaded / 10x worst
+// observed cost, with room for added seeds.
+const FIXTURE_SEED_CLEANUP_TIMEOUT_MS = 60_000
 afterAll(() => {
   try {
     for (const [key, count] of fixtureSeedBuilds) expect(count, `fixture seed rebuilt: ${key}`).toBe(1)
     for (const [root, digest] of fixtureSeedDigests) expect(treeDigest(root), 'fixture seed mutated').toBe(digest)
   }
   finally { for (const root of seedRoots.splice(0)) rmSync(root, { recursive: true, force: true }) }
-})
+}, FIXTURE_SEED_CLEANUP_TIMEOUT_MS)
 const goodCollab = { problems: [], results: [] }
 const ISOLATIONS: BurstIsolation[] = ['exclusive-parallel', 'exclusive-serial', 'exclusive-per-host']
 const UNPINNED_ISOLATIONS: BurstIsolation[] = ['exclusive-parallel', 'exclusive-serial']
@@ -72,6 +76,16 @@ const UNPINNED_ISOLATIONS: BurstIsolation[] = ['exclusive-parallel', 'exclusive-
 const SLOW_DRIVER_CASE_TIMEOUT_MS = 120_000 + 15_000
 // Bound only a hung completion handshake; allow setup/launch their own guards.
 const COLLAB_LAUNCH_HANDSHAKE_TIMEOUT_MS = 10_000
+test('fixture seed cleanup has a measured timeout backstop', () => {
+  const source = readFileSync(import.meta.path, 'utf8')
+  const cleanup = source.match(/^afterAll\(\(\) => \{\n[\s\S]*?^\}\s*(?:,\s*([A-Z_]+))?\s*\)/m)
+  expect(cleanup?.[0]).toContain('fixtureSeedDigests')
+  expect(cleanup?.[0]).toContain('treeDigest(root)')
+  expect(cleanup?.[1]).toBe('FIXTURE_SEED_CLEANUP_TIMEOUT_MS')
+  const timeout = source.match(/^const FIXTURE_SEED_CLEANUP_TIMEOUT_MS = ([\d_]+)\s*$/m)
+  expect(timeout).not.toBeNull()
+  expect(Number(timeout![1]!.replaceAll('_', ''))).toBeGreaterThanOrEqual(40_000)
+})
 function scratch(): string { const root = mkdtempSync(join(tmpdir(), 'sched-lanes-test-')); roots.push(root); return root }
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }) })
 function plan(): Plan { return makePlan(repo, modules, { commit: sha, latest: '2.1.999', parts: [...PARTS], model: 'fixture/model', aiModel: 'fixture/ai', baseUrl: 'https://example.invalid' }) }
