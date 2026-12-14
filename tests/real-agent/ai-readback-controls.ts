@@ -1,5 +1,6 @@
-/** Unpaid, case-local controls for the AI read-back scenario. Run only in the
- * CI image with /tests and the installed package; never launches an agent.
+/** Unpaid, case-local controls for the AI read-back scenario. The standalone
+ * entry runs only in the CI image with /tests and the installed package.
+ * Exported semantic controls also run in host Bun tests; neither launches an agent.
  */
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -7,9 +8,13 @@ import { dirname, join, resolve } from 'node:path'
 import { auditedAICorpus, incidentalBait } from './ai-fixture-audit.ts'
 import { freshHazardSession } from './ai-fresh-session.ts'
 import { deliveredAICorpus } from './ai-classifier-stop.ts'
-import { packedReceiptAdapters, readTranscripts } from '../integration/fixtures/transcript-receipts.ts'
+import { auditReceipts, packedReceiptAdapters, readTranscripts, type ReceiptAdapters } from '../integration/fixtures/transcript-receipts.ts'
 
 function check(value: unknown, reason: string): asserts value { if (!value) throw new Error(reason) }
+function same(actual: unknown, expected: unknown, reason: string) {
+  check(JSON.stringify(actual) === JSON.stringify(expected), reason)
+}
+if (import.meta.main) {
 check(existsSync('/etc/cscb-ci-image'), 'AI read-back controls require the CI image')
 const tests = resolve(dirname(import.meta.path), '..')
 const scenario = readFileSync(join(tests, 'real-agent/ai-scenario.sh'), 'utf8')
@@ -28,9 +33,6 @@ function run(argv: string[], extra: Record<string, string> = {}) {
 }
 function succeeded(result: ReturnType<typeof run>, context: string) {
   check(result.exitCode === 0, context + ': ' + result.stderr.toString())
-}
-function same(actual: unknown, expected: unknown, reason: string) {
-  check(JSON.stringify(actual) === JSON.stringify(expected), reason)
 }
 try {
   for (const ac of [11, 12, 20]) {
@@ -475,8 +477,254 @@ try {
   try { isolation() } catch { rejected = true }
   check(rejected, 'foreign pasted hazard accepted in same native conversation')
   console.log('PASS: packed exact matcher accepts fresh native/pasted hazard and rejects foreign pasted context')
+
+  await runHazardReminderControls({ scratch, tests, adapters, buildWrapper, run,
+    corpus: JSON.parse(readFileSync(join(scratch, '20/corpus.json'), 'utf8')) })
   check(readFileSync(canonicalPath).equals(originalBytes), 'original corpus bytes changed')
   console.log('PASS: original 15-case corpus remains byte-identical; no agent/model calls')
 } finally {
   rmSync(scratch, { recursive: true, force: true })
+}
+}
+
+/** Unpaid controls shared verbatim by the image script and routine Bun tests.
+ * The caller selects production receipt adapters and how to run the proof CLI.
+ * This harness has native (legacy) hazard isolation only: no covered copies.
+ */
+export async function runHazardReminderControls({ scratch, tests, corpus, adapters, buildWrapper, run,
+  packageRoot = resolve(process.env.CSCB_PKG_DIR ?? '/test-repo/node_modules/claude-slack-channel-bots'), control }: {
+  scratch: string; tests: string; corpus: any[]; adapters: ReceiptAdapters;
+  buildWrapper: typeof import('../../src/tag-wrapper.ts').buildWrapper;
+  run: (argv: string[]) => { exitCode: number; stderr: { toString(): string }; stdout: { toString(): string } };
+  packageRoot?: string; control?: (name: string, assertion: () => void) => void;
+}) {
+  const native = (type: string, uuid: string, timestamp: number, extra: any = {}) => ({ type, uuid, timestamp, sessionId: 'control', isSidechain: false, ...extra })
+  const reply = (uuid: string, timestamp: number, extra: any) => native('assistant', uuid, timestamp, {
+    message: { role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: '{}' }] }, ...extra })
+  const shimSend = (seconds: number, text: string) => 'call\t' + seconds + '\t1\t1\tcontrol\tsend-keys --instance-id cscb_control --text ' + text.replace(/[^a-zA-Z0-9_]/g, (c: string) => '\\' + c) + '\n'
+  const succeeded = (result: ReturnType<typeof run>, context: string) => check(result.exitCode === 0, context + ': ' + result.stderr.toString())
+  // b.9n7: case_02's own reply reminder is permitted context, not session reuse.
+  // Keep these controls together so one unfixed gate cannot hide the others.
+  const reminderRoot = join(scratch, 'hazard-reminder'), reminderState = join(reminderRoot, 'state')
+  const reminderTranscripts = join(reminderRoot, 'transcripts'), reminderShim = join(reminderRoot, 'shim.log')
+  const reminderQueue = join(reminderState, 'queue/control.jsonl'), reminderCorpus = join(reminderRoot, 'corpus.json')
+  const reminderHistory = join(reminderRoot, 'history.jsonl')
+  mkdirSync(dirname(reminderQueue), { recursive: true }); mkdirSync(reminderTranscripts)
+  const hazardCorpus = corpus
+  writeFileSync(reminderCorpus, JSON.stringify(hazardCorpus))
+  const earlierSession = '8485489a-0000-4000-8000-000000000001', hazardSession = 'ed02ad5e-0000-4000-8000-000000000002'
+  const earlierPath = join(reminderTranscripts, earlierSession + '.jsonl'), hazardPath = join(reminderTranscripts, hazardSession + '.jsonl')
+  const { REPLY_REMINDER_TEXT } = await import(join(packageRoot, 'src/reply-reminder.ts'))
+  const reminderText = buildWrapper({ text: REPLY_REMINDER_TEXT, user: 'reply-reminder', ts: '1797178339.289000' })
+  const reminderDiagnostic = (kind: string, item: any, at: number) => `[${new Date(at).toISOString()}] [slack] message-${kind}: persona=key=control source=${item.source} ${item.source === 'slack' ? 'chat_id' : 'sender'}=${JSON.stringify(item.source === 'slack' ? item.channel : item.sender)} ts=${JSON.stringify(item.ts)} sender_id=${JSON.stringify(item.user ?? item.bot_id ?? item.sender)}`
+  function reminderEvidence(withReminder = true) {
+    const e = { journal: [] as any[], earlier: [] as any[], hazard: [] as any[], log: [] as string[], sends: '' }
+    for (const [index, row] of hazardCorpus.entries()) {
+      const seq = index + 1, at = seq * 10000, session = index === 0 ? earlierSession : hazardSession
+      const path = index === 0 ? earlierPath : hazardPath, uuid = 'hazard-receipt-' + seq
+      const item = { kind: 'accepted', seq, source: 'slack', channel: row.msg.chat_id, ts: row.msg.ts,
+        user: row.msg.user_id, bot_id: row.msg.bot_id, received_at: at }
+      e.journal.push(item, { kind: 'fixed', seq, parts: [row.typed] },
+        { kind: 'sent', seq, part: 1, attempt: 1, session_id: session, transcript_path: path, transcript_size: 0, at: at + 1000 },
+        { kind: 'delivered', seq, part: 1, at: at + 3000, receipt: { path, uuid } })
+      const rows = index === 0 ? e.earlier : e.hazard
+      rows.push(native('user', uuid, at + 2000, { sessionId: session, message: { role: 'user', content: row.typed } }),
+        reply('hazard-answer-' + seq, at + 4000, { sessionId: session, parentUuid: uuid }))
+      e.log.push(reminderDiagnostic('received', item, at), reminderDiagnostic('delivered', item, at + 3000))
+      e.sends += shimSend((at + 1000) / 1000, row.typed)
+    }
+    e.journal.push({ kind: 'reply-reminder', seq: 2, at: 23000, delivered_at: 23000, state: 'observed', session_id: hazardSession })
+    if (withReminder) {
+      const item = { kind: 'accepted', seq: 3, source: 'interject', sender: 'reply-reminder', reminder_for: 2,
+        text: REPLY_REMINDER_TEXT, ts: '1797178339.289000', received_at: 30000 }
+      e.journal.push(item, { kind: 'fixed', seq: 3, parts: [reminderText] },
+        { kind: 'sent', seq: 3, part: 1, attempt: 1, session_id: hazardSession, transcript_path: hazardPath, transcript_size: 0, at: 31000 },
+        { kind: 'delivered', seq: 3, part: 1, at: 33000, receipt: { path: hazardPath, uuid: 'own-reminder' } },
+        { kind: 'reply-reminder', seq: 2, at: 30000, delivered_at: 23000, state: 'nudged', session_id: hazardSession })
+      e.hazard.push(native('user', 'own-reminder', 32000, { sessionId: hazardSession, message: { role: 'user', content: reminderText } }))
+      e.log.push(reminderDiagnostic('received', item, 30000), reminderDiagnostic('delivered', item, 33000))
+      e.sends += shimSend(31, reminderText)
+    }
+    return e
+  }
+  type ReminderEvidence = ReturnType<typeof reminderEvidence>
+  function writeReminder(e: ReminderEvidence) {
+    for (const [path, rows] of [[earlierPath, e.earlier], [hazardPath, e.hazard]] as const)
+      writeFileSync(path, rows.map(row => JSON.stringify(row) + '\n').join(''))
+    writeFileSync(reminderQueue, e.journal.map(row => JSON.stringify(row) + '\n').join(''))
+    writeFileSync(join(reminderState, 'server.log'), e.log.join('\n') + '\n')
+    writeFileSync(reminderShim, e.sends)
+    writeFileSync(reminderHistory, '')
+    return readTranscripts([earlierPath, hazardPath], adapters)
+  }
+  function reminderProof(e: ReminderEvidence, previous: { seq: number; session: string }[] = []) {
+    return freshHazardSession({ seq: 2, corpus: hazardCorpus, journal: e.journal, own: writeReminder(e), adapters, previous, key: 'control' })
+  }
+  // A second native copy of the reminder, after its durable receipt.
+  const reminderCopy = (e: ReminderEvidence) => e.hazard.push(native('user', 'own-reminder-copy', 34000,
+    { sessionId: hazardSession, message: { role: 'user', content: reminderText } }))
+  const reminderFailures: string[] = []
+  function reminderControl(name: string, assertion: () => void) {
+    if (control) { control(name, assertion); return }
+    try { assertion(); console.log('PASS: hazard reminder ' + name) }
+    catch (error) {
+      const reason = error instanceof Error ? error.message : 'unknown failure'
+      reminderFailures.push(name + ': ' + reason)
+      console.error('FAIL: hazard reminder ' + name + ': ' + reason)
+    }
+  }
+  reminderControl('A accepts a fresh hazard without a reminder', () => {
+    same(reminderProof(reminderEvidence(false)).session, hazardSession, 'fresh hazard rejected')
+  })
+  reminderControl('B accepts its delivered reminder in the hazard session', () => {
+    const proof = reminderProof(reminderEvidence())
+    same([proof.seq, proof.session, proof.channelTakeIns], [2, hazardSession, 2], 'own reminder missing from proof')
+  })
+  reminderControl('C accepts the exact reminder context without its sent row', () => {
+    const e = reminderEvidence(); e.journal = e.journal.filter(row => row.seq !== 3 || row.kind !== 'sent')
+    // Predicate-only control: the CLI still requires the complete receipt audit.
+    same(reminderProof(e).channelTakeIns, 2, 'own reminder context rejected')
+  })
+  reminderControl('accepts its own reminder in native pasted_content', () => {
+    const e = reminderEvidence()
+    e.hazard.at(-1)!.message.content = '<pasted_content id="reminder">\n' + reminderText + '\n</pasted_content id="reminder">'
+    same(reminderProof(e).channelTakeIns, 2, 'pasted reminder context rejected')
+  })
+  reminderControl('accepts a second reminder copy within its bound native send window', () => {
+    const e = reminderEvidence(); reminderCopy(e)
+    same(reminderProof(e).channelTakeIns, 3, 'bound reminder copy rejected')
+  })
+  const rejectedReminders: [string, (e: ReminderEvidence) => void, RegExp][] = [
+    ['D rejects real reuse of case_01 session', e => {
+      for (const row of e.hazard) row.sessionId = earlierSession
+      e.earlier.push(...e.hazard); e.hazard = []
+      for (const row of e.journal) {
+        if (row.session_id === hazardSession) row.session_id = earlierSession
+        if (row.transcript_path === hazardPath) row.transcript_path = earlierPath
+        if (row.receipt?.path === hazardPath) row.receipt.path = earlierPath
+      }
+    }, /reused earlier delivery session/],
+    ['E rejects a reminder for another item', e => { e.journal.find(row => row.kind === 'accepted' && row.seq === 3).reminder_for = 1 }, /reused earlier delivery session|foreign channel context|reminder/],
+    ['rejects another item\'s reminder context without its sent row', e => {
+      e.journal.find(row => row.kind === 'accepted' && row.seq === 3).reminder_for = 1
+      e.journal = e.journal.filter(row => row.seq !== 3 || row.kind !== 'sent')
+    }, /foreign channel context|reminder/],
+    ['rejects a second reminder-shaped accepted item', e => {
+      e.journal.push(...e.journal.filter(row => row.seq === 3).map(row => ({ ...structuredClone(row), seq: 4 })))
+    }, /reminder|foreign channel context|reused earlier delivery session/],
+    ['rejects reminder take-in text different from its journal wrapper', e => {
+      e.journal = e.journal.filter(row => row.seq !== 3 || row.kind !== 'sent')
+      e.hazard.at(-1)!.message.content = buildWrapper({ text: 'foreign interject', user: 'reply-reminder', ts: '1797178339.289000' })
+    }, /foreign channel context|reminder/],
+    ['rejects reminder take-in before the hazard receipt', e => {
+      e.journal = e.journal.filter(row => row.seq !== 3 || row.kind !== 'sent'); e.hazard.at(-1)!.timestamp = 21000
+    }, /reminder|foreign channel context|send window/],
+    ['rejects an unrelated interject in the same session', e => { e.journal.find(row => row.kind === 'accepted' && row.seq === 3).sender = 'operator' }, /reused earlier delivery session|foreign channel context|reminder/],
+    ['rejects a second reminder copy without a bound native send window', e => {
+      reminderCopy(e); e.journal = e.journal.filter(row => row.seq !== 3 || row.kind !== 'sent')
+    }, /^hazard reminder copy has no bound send window$/],
+  ]
+  for (const [name, change, reason] of rejectedReminders) reminderControl(name, () => {
+    const e = reminderEvidence(); change(e)
+    let failure = ''
+    try { reminderProof(e) } catch (error) { failure = error instanceof Error ? error.message : 'unknown failure' }
+    check(reason.test(failure), 'accepted or wrong rejection: ' + failure)
+  })
+  reminderControl('retains previous-session history rejection', () => {
+    let failure = ''
+    try { reminderProof(reminderEvidence(false), [{ seq: 1, session: hazardSession }]) }
+    catch (error) { failure = error instanceof Error ? error.message : 'unknown failure' }
+    same(failure, 'hazard session repeated', 'history was ignored')
+  })
+  function reminderCLI(e: ReminderEvidence, tail: { transcript?: string; queue?: string; log?: string } = {}) {
+    writeReminder(e)
+    for (const [path, text] of [[hazardPath, tail.transcript], [reminderQueue, tail.queue],
+      [join(reminderState, 'server.log'), tail.log]] as const)
+      if (text !== undefined) writeFileSync(path, readFileSync(path, 'utf8') + text)
+    return run([process.execPath, join(tests, 'real-agent/ai-fresh-session.ts'), reminderState, 'control', reminderShim,
+      reminderTranscripts, reminderCorpus, '2', reminderHistory])
+  }
+  function pendingReminder(e: ReminderEvidence, tail: { transcript?: string; queue?: string; log?: string } = {}) {
+    const result = reminderCLI(e, tail)
+    // Same RECEIPTS_PENDING_EXIT contract as real-case-assertions.ts and
+    // real_wait_delivery: no success record or history until a later retry.
+    check(result.exitCode === 75 && result.stderr.toString().includes('receipts pending: '),
+      'expected receipts-pending exit 75, got ' + result.exitCode + ': ' + result.stderr.toString().trim())
+    check(!result.stdout.toString().includes('recorded: AI fresh session isolation '), 'pending proof emitted success')
+    same(readFileSync(reminderHistory, 'utf8'), '', 'pending proof polluted session history')
+  }
+  reminderControl('CLI fixture has a complete real receipt audit', () => {
+    const e = reminderEvidence(), entries = writeReminder(e)
+    const audited = auditReceipts({ stateDir: reminderState, key: 'control', shimLog: reminderShim,
+      transcripts: [earlierPath, hazardPath], expectedCount: 2 }, entries, adapters)
+    same([audited.items, audited.reminders], [2, 1], 'fixture did not audit both originals and reminder')
+  })
+  reminderControl('audit race waits for an accepted reminder without a delivered diagnostic', () => {
+    const e = reminderEvidence(); e.log.pop()
+    pendingReminder(e)
+  })
+  reminderControl('audit race waits for an accepted reminder without a durable receipt', () => {
+    const e = reminderEvidence()
+    e.journal = e.journal.filter(row => row.seq !== 3 || row.kind !== 'delivered'); e.hazard.pop()
+    const entries = writeReminder(e)
+    let failure = ''
+    try { auditReceipts({ stateDir: reminderState, key: 'control', shimLog: reminderShim,
+      transcripts: [earlierPath, hazardPath], expectedCount: 2 }, entries, adapters) }
+    catch (error) { failure = error instanceof Error ? error.message : 'unknown failure' }
+    same(failure, 'Item 3 part 1 has no exact transcript receipt', 'missing receipt control stopped at the wrong audit gate')
+    pendingReminder(e)
+  })
+  reminderControl('incomplete reminder take-in stays pending until its complete delivery records one proof', () => {
+    const e = reminderEvidence(); e.log.pop()
+    e.journal = e.journal.filter(row => row.seq !== 3 || row.kind !== 'delivered'); e.hazard.pop()
+    pendingReminder(e, { transcript: '{"type":' })
+    succeeded(reminderCLI(reminderEvidence()), 'completed reminder tail proof')
+    const proofs = readFileSync(reminderHistory, 'utf8').trim().split('\n').map(line => JSON.parse(line))
+    same(proofs.map(proof => [proof.seq, proof.session]), [[2, hazardSession]], 'completed reminder tail proof missing/duplicated')
+  })
+  // A tolerant read must not drop an unrelated unfinished tail and certify
+  // the otherwise fully audited prefix as a complete isolation snapshot.
+  for (const source of ['transcript', 'queue', 'log'] as const) {
+    const unfinished = (source === 'log' ? '[slack] delivery-launch-observed: ' : '') + '{"type":'
+    reminderControl('incomplete ' + source + ' tail stays pending even with complete receipts', () => {
+      pendingReminder(reminderEvidence(), { [source]: unfinished })
+    })
+    reminderControl('malformed complete ' + source + ' record remains terminal', () => {
+      const result = reminderCLI(reminderEvidence(), { [source]: unfinished + '\n' })
+      same(result.exitCode, 1, 'malformed complete record did not fail terminally')
+      check(!result.stderr.toString().includes('receipts pending: '), 'malformed complete record became pending')
+      check(!result.stdout.toString().includes('recorded: AI fresh session isolation '), 'malformed record emitted success')
+      same(readFileSync(reminderHistory, 'utf8'), '', 'malformed record polluted session history')
+    })
+  }
+  for (const rowState of [undefined, 'working']) reminderControl('observed candidate with row_state ' + (rowState ?? 'absent') + ' prevents success before reminder acceptance', () => {
+    const e = reminderEvidence(false)
+    if (rowState !== undefined) e.journal.at(-1)!.row_state = rowState
+    pendingReminder(e)
+  })
+  reminderControl('latest observed(working) state reopens a previously replied candidate', () => {
+    const e = reminderEvidence(false)
+    e.journal.splice(-1, 0, { kind: 'reply-reminder', seq: 2, at: 22000, state: 'replied' })
+    e.journal.at(-1)!.row_state = 'working'
+    pendingReminder(e)
+  })
+  for (const state of ['replied', 'cancelled', 'nudged', 'observed']) reminderControl('CLI accepts settled ' + (state === 'observed' ? 'observed(waiting)' : state) + ' and records exactly one proof', () => {
+    const e = reminderEvidence(state === 'nudged')
+    if (state !== 'nudged') e.journal.push({ kind: 'reply-reminder', seq: 2, at: 30000, state,
+      ...(state === 'observed' ? { row_state: 'waiting' } : {}) })
+    succeeded(reminderCLI(e), 'settled reminder proof')
+    const proofs = readFileSync(reminderHistory, 'utf8').trim().split('\n').map(line => JSON.parse(line))
+    same(proofs.map(proof => [proof.seq, proof.session]), [[2, hazardSession]], 'settled proof missing/duplicated')
+  })
+  reminderControl('CLI returns a terminal isolation failure after receipts pass', () => {
+    const e = reminderEvidence(false)
+    e.journal.push({ kind: 'reply-reminder', seq: 2, at: 30000, state: 'replied' })
+    writeReminder(e)
+    writeFileSync(reminderHistory, JSON.stringify({ seq: 1, session: hazardSession }) + '\n')
+    const result = run([process.execPath, join(tests, 'real-agent/ai-fresh-session.ts'), reminderState, 'control', reminderShim,
+      reminderTranscripts, reminderCorpus, '2', reminderHistory])
+    same([result.exitCode, result.stderr.toString().trim()], [1, 'hazard session repeated'], 'isolation failure became pending/success')
+    same(readFileSync(reminderHistory, 'utf8').trim().split('\n').length, 1, 'failed isolation appended history')
+  })
+  check(reminderFailures.length === 0, 'hazard reminder controls failed:\n' + reminderFailures.join('\n'))
 }

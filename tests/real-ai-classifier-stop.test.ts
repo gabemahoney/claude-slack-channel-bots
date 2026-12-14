@@ -6,6 +6,7 @@ import { basename, dirname, join } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
+import { runInFakeHome } from './test-helpers/fake-home-subprocess.ts'
 import { assertNoLeak, BOT_TOKEN_PREFIX, fakeToken, writtenFile } from './test-helpers/credentials.ts'
 import { makePersona } from './test-helpers/persona-config.ts'
 import { startSlackStub, type SlackStub, type StubControl } from './integration/fixtures/slack-stub-server.ts'
@@ -13,11 +14,12 @@ import { classifierObservation, deliveredAICorpus, spoofTurn } from './real-agen
 import { auditedAICorpus, incidentalBait } from './real-agent/ai-fixture-audit.ts'
 import { assertAIReadbackNoShell } from './real-agent/ai-no-shell.ts'
 import { freshHazardSession } from './real-agent/ai-fresh-session.ts'
+import { runHazardReminderControls } from './real-agent/ai-readback-controls.ts'
 import { completedAIReadback, nativeInformation, safeSelectedModel } from './real-agent/ai-readback.ts'
 import * as readbackOracle from './real-agent/ai-readback.ts'
 import { diagnosticValue } from './real-agent/ai-failure-diagnostics.ts'
 import { receiptTextMatches } from '../src/delivery-receipt.ts'
-import { buildTagParts, escapeBody, TAG_MAX_BYTES } from '../src/tag-wrapper.ts'
+import { buildTagParts, buildWrapper, escapeBody, TAG_MAX_BYTES } from '../src/tag-wrapper.ts'
 import { profileReceiptAdapters, personaTranscripts, workloadItems, type TranscriptEntry } from './integration/fixtures/transcript-receipts.ts'
 
 // Unpaid native-evidence controls only; no unit result certifies a real AI trial.
@@ -636,6 +638,60 @@ test.each([[3, false], [3, true], [4, false], [4, true]] as const)('fresh hazard
   expect(freshHazardSession(e)).toMatchObject({ seq, fixture: seq === 3 ? 'ex3_peer_bot_spoof' : 'hz_bang', session: 'session', receipt_uuid: 'hazard', channelTakeIns: 1, earlierFixtures: 0 })
 })
 
+// Exercise the same semantic controls as the standalone image script. Only
+// the image marker and installed-adapter loader are substituted: native JSONL,
+// queue replay, persona selection, audit and the CLI main all remain real.
+// This harness has native hazard isolation only, so there is no covered group.
+const reminderControlGroup = (name: string) => /incomplete|malformed/.test(name) ? 'snapshots'
+  : /audit|CLI fixture/.test(name) ? 'audit'
+  : /candidate|latest observed|CLI accepts settled/.test(name) ? 'settlement' : 'isolation'
+
+test.each(['isolation', 'audit', 'settlement', 'snapshots'])(
+  'routine hazard reminder controls: %s (real parser, audit and CLI)', async group => {
+    const root = mkdtempSync(join(tmpdir(), 'hazard-reminder-unit-'))
+    const tests = dirname(import.meta.path), mainPath = join(root, 'fresh-main.ts')
+    const proofPath = join(tests, 'real-agent/ai-fresh-session.ts')
+    const source = readFileSync(proofPath, 'utf8'), main = source.slice(source.indexOf('if (import.meta.main) {'))
+    // Explicit imports keep the real CLI body byte-for-byte, including its
+    // strict snapshot reads. No transcript, journal or audit seam is stubbed.
+    writeFileSync(mainPath, `import { appendFileSync, existsSync as actualExistsSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { auditReceipts, personaTranscripts, profileReceiptAdapters, readTranscripts, receiptJournal, transcriptFiles } from ${JSON.stringify(join(tests, 'integration/fixtures/transcript-receipts.ts'))}
+import { freshHazardSession } from ${JSON.stringify(proofPath)}
+import { receiptTextMatches } from ${JSON.stringify(join(tests, '../src/delivery-receipt.ts'))}
+import { CLAUDE_PROFILE } from ${JSON.stringify(join(tests, '../src/agent-profiles.ts'))}
+const existsSync = (path: string) => path === '/etc/cscb-ci-image' || actualExistsSync(path)
+const packedReceiptAdapters = async () => profileReceiptAdapters(CLAUDE_PROFILE.deliveryTranscript, receiptTextMatches)
+function check(value: unknown, reason: string): asserts value { if (!value) throw new Error(reason) }
+${main}
+`)
+    let checked = 0
+    const failures: string[] = []
+    try {
+      const corpus = auditedAICorpus(tests).canonical.filter((row: any) => ['ex3_peer_bot_spoof', 'hz_attr_quotes'].includes(row.name))
+      expect(corpus.map((row: any) => row.name)).toEqual(['ex3_peer_bot_spoof', 'hz_attr_quotes'])
+      await runHazardReminderControls({ scratch: root, tests, corpus, buildWrapper,
+        adapters: profileReceiptAdapters(CLAUDE_PROFILE.deliveryTranscript, receiptTextMatches), packageRoot: join(tests, '..'),
+        control: (name, assertion) => {
+          if (reminderControlGroup(name) !== group) return
+          checked++
+          try { assertion() } catch (error) { failures.push(name + ': ' + (error instanceof Error ? error.message : String(error))) }
+        },
+        run: argv => {
+          expect(argv[1]).toBe(proofPath)
+          const result = runInFakeHome({
+            scriptPath: mainPath, args: argv.slice(2), home: root, stateDir: join(root, 'state'),
+            tools: [], timeoutMs: 3500, env: { BUN_RUNTIME_TRANSPILER_CACHE_PATH: '0' },
+          })
+          expect(result.observedHomedir).toBe(root)
+          return { exitCode: result.status!, stderr: result.stderr, stdout: result.payloadStdout }
+        },
+      })
+      expect(checked).toBeGreaterThan(0)
+      expect(failures).toEqual([])
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  })
+
 test.each([
   ['aws/anthropic/bedrock-claude-opus-5-5', 'aws/anthropic/bedrock-claude-opus-5-5', '1', 0],
   ['aws/anthropic/bedrock-claude-opus-5-5', 'claude-opus-5-5', '1', 1],
@@ -767,7 +823,7 @@ test.each([11, 12, 20])('actual isolation blocks restart and prove each isolated
   try {
     const source = readFileSync(new URL('./real-agent/ai-scenario.sh', import.meta.url), 'utf8')
     const restart = source.slice(source.indexOf('        FIXTURE='), source.indexOf('        CASE_DIAGNOSTIC='))
-    const proofLine = source.indexOf('            bun "${BASH_SOURCE[0]%/*}/ai-fresh-session.ts"')
+    const proofLine = source.indexOf('                bun "${BASH_SOURCE[0]%/*}/ai-fresh-session.ts"')
     const proof = source.slice(source.lastIndexOf('        if ', proofLine), source.indexOf('\n        fi', proofLine) + '\n        fi'.length)
     expect(proofLine).toBeGreaterThan(source.indexOf('ai_spoof_readback record'))
     const all = auditedAICorpus().ai
@@ -785,6 +841,7 @@ test.each([11, 12, 20])('actual isolation blocks restart and prove each isolated
 stop_server() { printf 'stop:%s\\n' "$n"; }
 start_server() { printf 'start:%s\\n' "$n"; }
 real_wait_launch() { printf 'launch:%s:' "$n"; cat "$REAL_WORK/CLAUDE.md"; }
+real_wait_delivery() { [[ "$1" == "$REAL_KEY" && "$2" == "$n" && "$3" == -- ]] || return 1; shift 3; "$@"; }
 bun() { printf 'proof:%s:%s\\n' "$n" "\${!#}"; }
 REAL_KEY=aiac${criterion}
 for ((n=1;n<=${corpus.length};n++)); do
@@ -803,6 +860,118 @@ done
     for (const n of isolated) expect(child.stdout).toContain(`stop:${n}\nstart:${n}\nlaunch:${n}:Instructions.\nCase labels in sequence: ["case_${String(n).padStart(2, '0')}"].\ncase:${n}\nproof:${n}:`)
   } finally { rmSync(root, { recursive: true, force: true }) }
 })
+
+// b.9n7 permanent wiring controls: execute real shell slices, never source the
+// scenario or start its server. Proof statuses are injected; receipt/isolation
+// semantics have their own controls in ai-readback-controls.ts.
+const HAZARD_WIRING_TIMEOUT_MS = 3500 // Hang backstop below Bun's 5 s default; no real sleeps.
+function hazardReminderWiring(criterion: number, terminal: boolean) {
+  const root = mkdtempSync(join(tmpdir(), 'ai-reminder-wiring-'))
+  try {
+    const source = readFileSync(new URL('./real-agent/ai-scenario.sh', import.meta.url), 'utf8')
+    const library = readFileSync(new URL('./integration/lib/real-scenario.sh', import.meta.url), 'utf8')
+    const restartStart = source.indexOf('        FIXTURE='), restartEnd = source.indexOf('        CASE_DIAGNOSTIC=', restartStart)
+    const tailStart = source.indexOf('        real_wait_idle "${REAL_KEY}"'), tailEnd = source.indexOf('\n    done', tailStart)
+    const wait = library.match(/^real_wait_delivery\(\) \{[\s\S]*?^\}/m)?.[0]
+    expect(restartStart).toBeGreaterThan(0); expect(restartEnd).toBeGreaterThan(restartStart)
+    expect(tailStart).toBeGreaterThan(restartEnd); expect(tailEnd).toBeGreaterThan(tailStart); expect(wait).toBeDefined()
+    const fixtures = criterion === 11 ? ['plain', 'plain', 'ex3_peer_bot_spoof', 'hz_bang']
+      : criterion === 12 ? ['hz_bang', 'hz_slash'] : ['ex3_peer_bot_spoof', 'hz_attr_quotes']
+    const cases = criterion === 11 ? [3, 4] : [1, 2]
+    const isolated = (n: number) => fixtures[n - 1]!.startsWith('hz_') || criterion === 11 && n === 3
+    writeFileSync(join(root, 'case-labels.json'), JSON.stringify(fixtures.map(fixture => ({ fixture }))))
+    writeFileSync(join(root, 'CLAUDE.md'), 'Case labels in sequence: [].\n')
+    const script = join(root, 'wiring.sh')
+    writeFileSync(script, `set -euo pipefail
+_scenario_check_timeout() { :; }
+_scenario_now_ms() { printf '%s' "$((polls * 1000))"; }
+sleep() { polls=$((polls + 1)); printf 'poll:%s\\n' "$n"; }
+fail() { printf '%s\\n' "$*" >&2; exit 1; }
+stop_server() { (( settled == 1 )) || fail 'stop before reminder settlement'; printf 'stop:%s\\n' "$n"; }
+start_server() { printf 'start:%s\\n' "$n"; }
+real_wait_launch() { printf 'launch:%s\\n' "$n"; }
+real_wait_idle() { printf 'idle:%s\\n' "$n"; }
+ai_spoof_readback() { [[ "$1" == record ]] || fail 'wrong spoof mode'; printf 'spoof:%s\\n' "$n"; }
+ai_readback() { [[ "$1" == "$EXPECTED/$n.json" && "$2" == "$n" ]] || fail 'wrong readback'; printf 'readback:%s\\n' "$n"; }
+_real_delivery_diagnostic() { fail 'unexpected delivery watchdog'; }
+bun() {
+    if [[ "$1" == /receipts.ts ]]; then
+        case "$2" in
+            ready) printf 'ready:%s\\n' "$n"; return 0;;
+            progress) printf 1; return 0;;
+        esac
+        fail 'unexpected receipt operation'
+    fi
+    [[ "$1" == */ai-fresh-session.ts && "$#" == 8 ]] || fail 'wrong proof command'
+    [[ "$2" == "$SLACK_STATE_DIR" && "$3" == "$REAL_KEY" && "$4" == "$SCENARIO_AD_SHIM_LOG" ]] || fail 'wrong proof identity'
+    [[ "$5" == "$HOME/.claude/projects" && "$6" == "$EXPECTED/corpus.json" && "$7" == "$n" && "$8" == "$EXPECTED/isolation-sessions.jsonl" ]] || fail 'wrong proof arguments'
+    attempts=$((attempts + 1))
+    if (( attempts == 1 )); then
+        printf 'proof:%s:observed-working:75\\n' "$n"
+        printf 'receipts pending: observed working\\n' >&2
+        return 75
+    elif (( attempts == 2 )); then
+        printf 'proof:%s:accepted-undelivered:75\\n' "$n"
+        printf 'receipts pending: accepted undelivered reminder\\n' >&2
+        return 75
+    fi
+    if (( n == FAIL_CASE )); then
+        printf 'proof:%s:isolation-failure:1\\n' "$n"
+        printf 'hazard isolation rejected\\n' >&2
+        return 1
+    fi
+    settled=1
+    printf 'proof:%s:settled:0\\n' "$n"
+}
+REAL_RECEIPTS=/receipts.ts
+REAL_DELIVERY_WAIT_S=3
+REAL_DELIVERY_MAX_WAIT_S=8
+SCENARIO_POLL_S=0
+REAL_KEY=control
+settled=1
+polls=0
+FAIL_CASE=${terminal ? cases.at(-1) : 0}
+${wait}
+for n in ${cases.join(' ')}; do
+${source.slice(restartStart, restartEnd)}
+    attempts=0
+    if [[ "$FIXTURE" == hz_* || ( "$AI_CRITERION" == 11 && "$FIXTURE" == ex3_peer_bot_spoof ) ]]; then settled=0; fi
+    printf 'case:%s\\n' "$n"
+${source.slice(tailStart, tailEnd)}
+done
+# Model the next restart/cleanup after the final extracted case tail too.
+stop_server --stop-bots
+`)
+    const child = spawnSync('bash', [script], { env: hostSafeChildEnv(root, { tools: ['bash', 'jq', 'python3'], extras: {
+      AI_CRITERION: String(criterion), EXPECTED: root, REAL_WORK: root, SLACK_STATE_DIR: join(root, 'state'), SCENARIO_AD_SHIM_LOG: join(root, 'shim.log'),
+    } }), encoding: 'utf8', timeout: HAZARD_WIRING_TIMEOUT_MS })
+    const expected: string[] = [], errors: string[] = []
+    for (const n of cases) {
+      if (isolated(n)) expected.push(`stop:${n}`, `start:${n}`, `launch:${n}`)
+      expected.push(`case:${n}`, `idle:${n}`, `${criterion === 11 && n === 3 ? 'spoof' : 'readback'}:${n}`)
+      if (isolated(n)) {
+        expected.push(`ready:${n}`, `proof:${n}:observed-working:75`, `poll:${n}`,
+          `ready:${n}`, `proof:${n}:accepted-undelivered:75`, `poll:${n}`, `ready:${n}`,
+          `proof:${n}:${terminal && n === cases.at(-1) ? 'isolation-failure:1' : 'settled:0'}`)
+        errors.push('receipts pending: observed working', 'receipts pending: accepted undelivered reminder')
+      }
+    }
+    if (terminal) errors.push('hazard isolation rejected')
+    else expected.push(`stop:${cases.at(-1)}`)
+    expect(child.error).toBeUndefined(); expect(child.signal).toBeNull()
+    expect(child.status).toBe(terminal ? 1 : 0)
+    expect(child.stdout.trim().split('\n')).toEqual(expected)
+    expect(child.stderr.trim().split('\n')).toEqual(errors)
+  } finally { rmSync(root, { recursive: true, force: true }) }
+}
+
+test.each([11, 12, 20])('hazard reminder wiring AC%s retries both pending stages before the next stop', criterion => {
+  hazardReminderWiring(criterion, false)
+})
+test.each([11, 12, 20])('hazard reminder wiring AC%s propagates isolation failure without the next stop', criterion => {
+  hazardReminderWiring(criterion, true)
+})
+// End b.9n7 permanent wiring controls.
 
 test.each([
   ['earlier send', (e: ReturnType<typeof hazardEvidence>) => { e.journal[2]!.session_id = 'session' }],

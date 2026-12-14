@@ -13,7 +13,7 @@ const stable = (v: any): string => JSON.stringify(v && typeof v === 'object' && 
 
 // also records human queued commands as attachments. Reuse the packed
 // production parser so other attachments, tool results and origins stay out.
-function nativeTakeIn(entry: TranscriptEntry, adapters: ReceiptAdapters): boolean {
+export function nativeTakeIn(entry: TranscriptEntry, adapters: ReceiptAdapters): boolean {
   if (entry.value?.type !== 'user' && !(entry.value?.type === 'attachment' && entry.value.attachment?.type === 'queued_command')) return false
   const parsed = adapters.parseDeliveryTranscriptRecord('claude', entry.value)
   return parsed.kind === 'take-in' && parsed.uuid === entry.uuid && typeof parsed.text === 'string' && parsed.text === entry.text

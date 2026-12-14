@@ -408,7 +408,13 @@ test('removing diagnostic additions preserves the approved AD-state-only scenari
   // plus b.vc7's body-only byte-for-byte rule for AC11/AC12/AC20.
   // Only the two diagnostic gates are removed,
   // so every other byte stays pinned; AC20's grouping is unchanged.
-  expect(createHash('sha256').update(scenario.replace(caseGate, '').replace(waitGate, '')).digest('hex')).toBe('96ab1e2bd7f158cf8a98d5e14e5c244b3147d77b4d43c78d2b7c32b97834b6cc')
+  // b.9n7 port (b.wnx): reviewed wrapping of the hazard isolation proof in
+  // `real_wait_delivery KEY n --` (with its two-line comment), so the proof
+  // retries on receipts-pending before the next case stops the server.
+  // Reversing only that hunk restores the prior approved SHA-256
+  // 96ab1e2bd7f158cf8a98d5e14e5c244b3147d77b4d43c78d2b7c32b97834b6cc;
+  // the proof's arguments, prompts, inputs and every other wait are unchanged.
+  expect(createHash('sha256').update(scenario.replace(caseGate, '').replace(waitGate, '')).digest('hex')).toBe('180d7d122a9ef941759ffe5315acf4ae496dbf69b9763292ae290d35e36d42e9')
 })
 
 function procStat(pid: number, state = 'S', started = '111', comm = 'native ) spaced') {

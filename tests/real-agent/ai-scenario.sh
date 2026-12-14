@@ -153,7 +153,10 @@ LABEL
             ai_readback "${EXPECTED}/${n}.json" "${n}"
         fi
         if [[ "${FIXTURE}" == hz_* || ( "${AI_CRITERION}" == 11 && "${FIXTURE}" == ex3_peer_bot_spoof ) ]]; then
-            bun "${BASH_SOURCE[0]%/*}/ai-fresh-session.ts" "${SLACK_STATE_DIR}" "${REAL_KEY}" "${SCENARIO_AD_SHIM_LOG}" "${HOME}/.claude/projects" "${EXPECTED}/corpus.json" "${n}" "${EXPECTED}/isolation-sessions.jsonl"
+            # Finish this life's reminder/receipt proof before the next case
+            # stops it; exit 75 retries under the delivery wait's watchdogs.
+            real_wait_delivery "${REAL_KEY}" "${n}" -- \
+                bun "${BASH_SOURCE[0]%/*}/ai-fresh-session.ts" "${SLACK_STATE_DIR}" "${REAL_KEY}" "${SCENARIO_AD_SHIM_LOG}" "${HOME}/.claude/projects" "${EXPECTED}/corpus.json" "${n}" "${EXPECTED}/isolation-sessions.jsonl"
         fi
     done
     case_assert corpus-wrapper "${EXPECTED}/corpus.json"
