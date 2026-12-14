@@ -1793,24 +1793,16 @@ interface FakeScenario {
   readonly statusExclusive?: boolean | 'absent'
 }
 
-// Complete reviewed implementation. Pin its identity independently of the
-// production allowlist, so source and fixture cannot drift together unnoticed.
+// Complete reviewed implementation, shipped by v0.19.2 through v0.19.5. Pin
+// its identity independently of the production allowlist, so source and fixture
+// cannot drift together unnoticed; no release tags are needed at test time.
 const REVIEWED_RUNNER_HASH = '1632fab888035df0375b3752ee0abbb3a4af5ada73198735f4d049a6d738a5c1'
 const LEGACY_RUNNER_HASH = '04f2c1dbb2597aa508b9b6a93466a3806f09ae35953a9c8c50e6d7ff77af7942'
 const ACK_CAPABLE_RUNNER = readFileSync(join(REPO_ROOT, 'tests/runner.sh'), 'utf8')
+// Frozen v0.19.0 runner bytes, also shipped by v0.18.2 and v0.19.1.
+// LEGACY_RUNNER_HASH pins their complete SHA-256 (04f2c1db...).
+const LEGACY_RUNNER = readFileSync(join(REPO_ROOT, 'tests/fixtures/ad-gate/runner-v0.19.0.sh'), 'utf8')
 const runnerHash = (text: string): string => createHash('sha256').update(text).digest('hex')
-
-function archivedRunner(tag: string): string {
-  const archiveHome = mkdtempSync(join(tmpdir(), 'ad-runner-archive-'))
-  try {
-    const result = Bun.spawnSync([join(resolveToolDir('git') ?? '', 'git'), '-C', REPO_ROOT, 'show', `${tag}:tests/runner.sh`], {
-      env: hostSafeChildEnv(archiveHome, { tools: ['git'], extras: { GIT_CONFIG_NOSYSTEM: '1', GIT_OPTIONAL_LOCKS: '0' } }),
-      stdout: 'pipe', stderr: 'pipe', timeout: 2_000,
-    })
-    expect([result.exitCode, result.signalCode ?? null, result.stderr.toString()]).toEqual([0, null, ''])
-    return result.stdout.toString()
-  } finally { rmSync(archiveHome, { recursive: true, force: true }) }
-}
 
 /** A fixture mutation must change exactly the reviewed boundary it names. */
 function replaceRunnerOnce(source: string, from: string, to: string): string {
@@ -2230,13 +2222,9 @@ describe('the command line over a fake scheduler', () => {
   let tagCommit = ''
 
   beforeAll(async () => {
-    const archivedReviewed = archivedRunner('v0.19.5')
-    const archivedLegacy = archivedRunner('v0.19.0')
-    expect(runnerHash(archivedReviewed)).toBe(REVIEWED_RUNNER_HASH)
-    expect(archivedReviewed).toBe(ACK_CAPABLE_RUNNER)
-    expect(runnerHash(archivedLegacy)).toBe(LEGACY_RUNNER_HASH)
-    expect(archivedRunner('v0.18.2')).toBe(archivedLegacy)
-    runnerFixtures.set('legacy', { runnerSource: archivedLegacy })
+    expect(runnerHash(ACK_CAPABLE_RUNNER)).toBe(REVIEWED_RUNNER_HASH)
+    expect(runnerHash(LEGACY_RUNNER)).toBe(LEGACY_RUNNER_HASH)
+    runnerFixtures.set('legacy', { runnerSource: LEGACY_RUNNER })
     runnerFixtures.set('cleanup-after-measurement', { runnerSource: cleanupAfterMeasurement(ACK_CAPABLE_RUNNER) })
     runnerFixtures.set('cleanup-noop', { runnerSource: replaceRunnerOnce(ACK_CAPABLE_RUNNER, 'verified_cleanup() {\n', 'verified_cleanup() {\n    return 0\n') })
     runnerFixtures.set('one-byte', { runnerSource: ACK_CAPABLE_RUNNER + '\n' })
@@ -2360,8 +2348,8 @@ describe('the command line over a fake scheduler', () => {
       once('timing-exclusive-absent', { ...isolationScenario, statusExclusive: 'absent' }),
       ...RUNNER_REFUSAL_CASES.map(name => once(`timing-runner-${name}`, { ...isolationScenario, ...runnerFixtures.get(name) })),
       ...(isRoot ? [] : [once('timing-runner-unreadable', { ...isolationScenario, ...runnerFixtures.get('unreadable') })]),
-      once('timing-supported-archive', { ...isolationScenario, runnerSource: archivedReviewed }),
-      once('timing-default-latest', { ...isolationScenario, runnerSource: archivedReviewed }, [], { latest: true }),
+      once('timing-supported-archive', { ...isolationScenario, runnerSource: ACK_CAPABLE_RUNNER }),
+      once('timing-default-latest', { ...isolationScenario, runnerSource: ACK_CAPABLE_RUNNER }, [], { latest: true }),
       once('timing-selected-burst-only', isolationScenario, ['--only', 'test-44']),
       ...[4, 6].map(statusCpus => once(`timing-cpus-${statusCpus}`, { ...isolationScenario, statusCpus })),
       once('estimate-mixed', { ...isolationScenario, slots: { limit: 4, active: 0, queued: 0 } }),
