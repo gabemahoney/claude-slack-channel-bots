@@ -183,6 +183,8 @@ export const STORE_OPEN_ERR_NAMES = [
 
 export {
   AgentDirectorError,
+  ErrStoreBusy,
+  ErrTrailWrite,
   ErrCantSend,
   ErrExperimentalAgentDisabled,
   ErrAgentCapabilityUnsupported,

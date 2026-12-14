@@ -1,6 +1,8 @@
 /** D1 refusal and evidence controls only. Every rollout below is synthetic;
  * these controls perform no login access, model call or native launch. */
 import { describe, expect, test } from 'bun:test'
+import { isAdErrorInstance } from '../src/ad-error-class.ts'
+import { ErrDialogMaybeOpen, ErrInvalidFlags, ErrSendKeysWhileRelayed, ErrRelayFallenBack } from 'agent-director'
 import { mkdtempSync, mkdirSync, rmSync, symlinkSync, realpathSync, readFileSync, writeFileSync, lstatSync, linkSync, chmodSync, renameSync, existsSync, unlinkSync } from 'node:fs'
 import { join } from 'node:path'
 import { spawnSync } from 'node:child_process'
@@ -12,9 +14,14 @@ import { completedCodexTurn, projectCodexRollout, safeCodexEvents } from './real
 import { assertNoLeak, fakeToken, BOT_TOKEN_PREFIX } from './test-helpers/credentials.ts'
 import { projectCrashProgress, publishCrashProgress, readCrashProgress, waitForCrashBoundary, type CrashProgress } from './real-agent/codex-crash-barrier.ts'
 
+const pinnedTransport = { ErrDialogMaybeOpen, ErrInvalidFlags, ErrSendKeysWhileRelayed, ErrRelayFallenBack }
 const session = 'synthetic-session', model = 'synthetic/model', text = 'synthetic exact input', sentAt = 1000
 const hostProjection = encodeCodexHostConfigKeys([['model']])
 const nativeConfig = '[tui]\nscreen_reader_detection_done = true\n'
+const failureURL = new URL('./real-agent/codex-failure.ts', import.meta.url)
+const failureModule: any = existsSync(failureURL) ? await import(failureURL.href) : {}
+const snapshotURL = new URL('./real-agent/codex-failure-snapshot.ts', import.meta.url)
+const failureSnapshot: any = existsSync(snapshotURL) ? await import(snapshotURL.href) : {}
 
 describe('round 3 Codex cleanup after a fatal scenario (synthetic; no native process)', () => {
   test.each(['ended', 'missing', 'sweep-failure', 'still-live'])('%s retirement verifies independently and retains the first scenario error', async outcome => {
@@ -31,13 +38,16 @@ describe('round 3 Codex cleanup after a fatal scenario (synthetic; no native pro
     const program = `
       const { client, codexRetirementCheckpoint, Date, Bun, record } = deps;
       let stage = '${failureStage}', aiCase = 'AI-AC15-part-1', fatalOracle;
-      ${['throwFatalOracle', 'latchFatalOracle', 'poll', 'retired'].map(extract).join('\n')}
+      let lastRow = null, lastRollout = null, retainedFailure = false;
+      const failureContext = failure.createCodexFailureContext(deps.transport, deps.isAdErrorInstance);
+      ${['throwFatalOracle', 'latchFatalOracle', 'currentFailureSnapshot', 'poll', 'retired'].map(extract).join('\n')}
       return { latch: latchFatalOracle, stage: () => stage,
         cleanup: async () => { await client.kill({ instance_id: 'synthetic' }); return retired('synthetic') },
         scenario: () => poll('later scenario step', async () => true) };
     `
-    const d = new Function('deps', new Bun.Transpiler({ loader: 'ts' }).transformSync(program))({
-      client, codexRetirementCheckpoint, Date: { now: () => at }, Bun: { sleep: async (ms: number) => { at += ms } },
+    const d = new Function('deps', `with (deps) { ${new Bun.Transpiler({ loader: 'ts' }).transformSync(program)} }`)({
+      failure: failureModule, failureSnapshot, ...failureModule, ...failureSnapshot, transport: pinnedTransport, isAdErrorInstance,
+      process: { argv: ['bun', 'driver', 'ai'] }, client, codexRetirementCheckpoint, Date: { now: () => at }, Bun: { sleep: async (ms: number) => { at += ms } },
       record: (label: string, value: any) => { assertNoLeak(value); records.push({ label, value }) },
     }) as { latch(error: Error): never; stage(): string; cleanup(): Promise<boolean>; scenario(): Promise<boolean> }
     expect(() => d.latch(firstError)).toThrow(firstError.message)
@@ -84,7 +94,9 @@ describe('Codex driver late AD readiness (synthetic; no native process)', () => 
     const program = `
       const { client, join, codexArguments, CODEX_NATIVE, Date, Bun, record, authContract, buildEngine } = deps;
       let instance, stage, lastKey, engines, aiCase, fatalOracle;
-      ${['throwFatalOracle', 'latchFatalOracle'].map(name => source.match(new RegExp(`^function ${name}[\\s\\S]*?^\\}`, 'm'))![0]).join('\n')}
+      let lastRow = null, lastRollout = null, retainedFailure = false;
+      const failureContext = failure.createCodexFailureContext(deps.transport, deps.isAdErrorInstance);
+      ${['throwFatalOracle', 'latchFatalOracle', 'currentFailureSnapshot'].map(name => source.match(new RegExp(`^function ${name}[\\s\\S]*?^\\}`, 'm'))![0]).join('\n')}
       const work = '/synthetic/work', codexHome = '/synthetic/home', key = 'synthetic';
       const sessions = new Set(), liveInstances = new Set(), paths = { model: 'synthetic/model' };
       const tagDescription = 'synthetic instructions', queue = { items: () => [{ accepted: { seq: 7 } }] };
@@ -94,7 +106,8 @@ describe('Codex driver late AD readiness (synthetic; no native process)', () => 
       ${begin}
       return { begin, sessions };
     `
-    const actual = new Function('deps', new Bun.Transpiler({ loader: 'ts' }).transformSync(program))({
+    const actual = new Function('deps', `with (deps) { ${new Bun.Transpiler({ loader: 'ts' }).transformSync(program)} }`)({
+      failure: failureModule, failureSnapshot, ...failureModule, ...failureSnapshot, transport: pinnedTransport, isAdErrorInstance,
       client, join, codexArguments, CODEX_NATIVE, Date: { now: () => at }, Bun: { sleep: async (ms: number) => { at += ms } },
       record: (label: string, value: any) => records.push({ label, value, reads }),
       authContract: (checkpoint: string) => checkpoints.push(checkpoint), buildEngine: async () => { builds++ },
@@ -296,13 +309,14 @@ describe('D1 crash-worker checkpoints and durable-pair boundary (synthetic; no n
       const source = readFileSync(join(import.meta.dir, 'real-agent/codex-delivery.ts'), 'utf8')
       const extract = (name: string) => source.match(new RegExp(`^(?:async )?function ${name}[\\s\\S]*?^\\}`, 'm'))![0]
       const token = fakeToken(BOT_TOKEN_PREFIX), captured: any = { log: [] }
-      const transport = { ErrDialogMaybeOpen: class extends Error {}, ErrInvalidFlags: class extends Error {},
-        ErrSendKeysWhileRelayed: class extends Error {}, ErrRelayFallenBack: class extends Error {} }
+      const transport = pinnedTransport
       let resolve!: (value: unknown) => void, reject!: (error: unknown) => void
       const result = new Promise((yes, no) => { resolve = yes; reject = no })
       const program = [
         `let crashProgress = ${JSON.stringify(progress())};`,
         "let stage = 'prepare', crashBarrier = true, multipartSend, engines, preparation, queue, lifecycle, fatalOracle;",
+        "const failureContext = failure.createCodexFailureContext(transport, deps.isAdErrorInstance);",
+        "let lastRow = null, lastRollout = null, retainedFailure = false;",
         "const process = { argv: ['bun', 'driver', 'crash-worker'] };",
         'const key = "synthetic", userNames = new Map(), channelNames = new Map();',
         'const instance = "cscb_codex_gate", work = stateDir;',
@@ -313,9 +327,10 @@ describe('D1 crash-worker checkpoints and durable-pair boundary (synthetic; no n
         extract('throwFatalOracle'), extract('crashCheckpoint'), extract('crashError'), extract('buildEngine'),
         'return { buildEngine, stage: () => stage };',
       ].join('\n')
-      const driver = new Function('stateDir', 'crashProtocol', 'join', 'client', 'transport', 'randomBytes', 'captured',
-        new Bun.Transpiler({ loader: 'ts' }).transformSync(program))(
-        root, { publishCrashProgress }, join, { sendKeys: () => result }, transport, () => ({ toString: () => 'synthetic' }), captured)
+      const driver = new Function('stateDir', 'crashProtocol', 'join', 'client', 'transport', 'randomBytes', 'captured', 'deps',
+        `with (deps) { ${new Bun.Transpiler({ loader: 'ts' }).transformSync(program)} }`)(
+        root, { publishCrashProgress }, join, { sendKeys: () => result }, transport, () => ({ toString: () => 'synthetic' }), captured,
+        { failure: failureModule, failureSnapshot, ...failureModule, ...failureSnapshot, transport: pinnedTransport, isAdErrorInstance })
       await driver.buildEngine()
       expect(readCrashProgress(join(root, 'crash-progress.json'), 321, 'cscb_codex_gate').value?.stage).toBe('queue-ready')
       const sending = (await captured.options.clientFor()).sendKeys({ no_enter: true, text: token })
@@ -329,7 +344,7 @@ describe('D1 crash-worker checkpoints and durable-pair boundary (synthetic; no n
         expect(readCrashProgress(join(root, 'crash-after-text.json'), 321, 'cscb_codex_gate').value).toMatchObject({ stage: 'text-call-return', textReturned: true })
         expect(driver.stage()).toBe('crash-worker-barrier-published'); expect(settled).toBe(false)
       } else {
-        const error = kind === 'transport rejection' ? new transport.ErrRelayFallenBack(token) : new Error(token)
+        const error = kind === 'transport rejection' ? new transport.ErrRelayFallenBack('send-keys', 'ErrRelayFallenBack', token) : new Error(token)
         reject(error)
         await expect(sending).rejects.toBe(error)
         captured.options.onError('synthetic', error)
@@ -548,18 +563,21 @@ describe('D1 scratch preparation and disposable observation cleanup', () => {
     const stopOwner = (name: string) => ({ stop: async () => { events.push(`stop:${name}`) } })
     const program = [
       "let instance = 'cscb_codex_delivery', stage = 'prepare', lastKey = null; const work = '/synthetic/work';",
+      "let lastRow = null, lastRollout = null, retainedFailure = false;",
+      "const failureContext = failure.createCodexFailureContext(deps.transport, deps.isAdErrorInstance);",
       "const observe = async completion => { events.push(`observe:${completion}`); };",
       "const start = async label => { events.push(`spawn:${label}`); };",
       "const buildEngine = async () => { events.push('build:gate'); };",
       'const rollout = async () => { events.push("retain:rollout"); };',
       'const record = (_label, value) => records.push(value);',
-      'const poll = async (_label, check) => { for (let n = 0; n < 3; n++) { const value = await check(); if (value !== undefined) return value; } throw failure; };',
+      'const poll = async (_label, check) => { for (let n = 0; n < 3; n++) { const value = await check(); if (value !== undefined) return value; } throw scenarioFailure; };',
       stop, extract('row'), extract('retired'), extract('retire'), gate, 'return gate;',
     ].join('\n')
-    const run = new Function('client', 'codexRetirementCheckpoint', 'liveInstances', 'events', 'records', 'failure', 'engines', 'preparation', 'lifecycle', 'queue',
-      new Bun.Transpiler({ loader: 'ts' }).transformSync(program))(
+    const run = new Function('client', 'codexRetirementCheckpoint', 'liveInstances', 'events', 'records', 'scenarioFailure', 'engines', 'preparation', 'lifecycle', 'queue', 'deps',
+      `with (deps) { ${new Bun.Transpiler({ loader: 'ts' }).transformSync(program)} }`)(
       client, codexRetirementCheckpoint, live, events, records, failure,
-      stopOwner('engine'), stopOwner('preparation'), stopOwner('lifecycle'), stopOwner('queue'))
+      stopOwner('engine'), stopOwner('preparation'), stopOwner('lifecycle'), stopOwner('queue'),
+      { failure: failureModule, failureSnapshot, ...failureModule, ...failureSnapshot, transport: pinnedTransport, isAdErrorInstance })
     const result = run().then(() => null, (error: unknown) => error)
     await killReached
     expect(events).toEqual(['observe:false', 'stop:engine', 'stop:preparation', 'stop:lifecycle', 'stop:queue', 'kill'])

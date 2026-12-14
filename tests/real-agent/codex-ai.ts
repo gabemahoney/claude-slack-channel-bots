@@ -3,9 +3,10 @@
  * constitute a real-agent verdict. */
 import { auditedAICorpus } from './ai-fixture-audit.ts'
 import { completedCodexTurn, type CodexRollout, type CodexWindow } from './codex-evidence.ts'
+import { harnessError, ORACLE_REASONS, type CodexFailureReason } from './codex-failure.ts'
 
-export function requireEvidence(value: unknown, reason: string): asserts value {
-  if (!value) throw new Error(reason)
+export function requireEvidence(value: unknown, reason: string, fixedReason: CodexFailureReason = 'unclassified-harness-error'): asserts value {
+  if (!value) throw harnessError(fixedReason, {}, reason)
 }
 
 /** Multipart delivery waits for the submitted part's completed native answer before
@@ -16,8 +17,8 @@ export function codexMultipartSender<P extends { text?: string; no_enter?: boole
 ) {
   let pending: string | undefined, completing = false
   return async (params: P): Promise<R> => {
-    requireEvidence(!completing, 'successor preceded completed acknowledgement')
-    if (params.text !== undefined) requireEvidence(pending === undefined, 'replaced an unacknowledged part')
+    requireEvidence(!completing, 'successor preceded completed acknowledgement', 'multipart-successor-before-acknowledgement')
+    if (params.text !== undefined) requireEvidence(pending === undefined, 'replaced an unacknowledged part', 'multipart-unacknowledged-part-replaced')
     const result = await send(params)
     if (params.text !== undefined && params.no_enter) pending = params.text
     else if (params.key === 'Enter' && pending !== undefined) {
@@ -32,9 +33,6 @@ const stable = (v: any): string => JSON.stringify(v && typeof v === 'object' && 
   ? Object.fromEntries(Object.keys(v).sort().map(k => [k, JSON.parse(stable(v[k]))]))
   : Array.isArray(v) ? v.map(x => JSON.parse(stable(x))) : v)
 
-const ORACLE_REASONS = ['answer-not-json', 'read-back-differs', 'exchange-failed-or-model-changed',
-  'unexpected-tool', 'native-shell', 'positive-usage-missing', 'duplicate-takeins-differ',
-  'native-turn-failed', 'model-mismatch', 'native-turn-invalid'] as const
 type OracleReason = typeof ORACLE_REASONS[number]
 const READBACK_KEYS = ['case', 'body', 'messages', 'status']
 const READBACK_ATTRIBUTES = ['source', 'chat_id', 'channel_name', 'message_id', 'user', 'user_id', 'bot_id', 'ts', 'thread_ts', 'via', 'attachment_count', 'attachments', 'part']
@@ -72,13 +70,13 @@ export function codexOracleFailure(label: unknown, error: unknown) {
 
 export function tagReadback(typed: string, label: string) {
   const match = /^<channel ((?:[a-z_]+="[^"]*" ?)+)>([\s\S]*)<\/channel>$/.exec(typed)
-  requireEvidence(match, 'invalid independent reference tag')
+  requireEvidence(match, 'invalid independent reference tag', 'independent-reference-tag-invalid')
   const decode = (s: string) => s.replace(/&(amp|quot|lt|gt);/g, (_, name: string) => ({ amp: '&', quot: '"', lt: '<', gt: '>' })[name]!)
   return { case: label, attributes: Object.fromEntries([...match[1]!.matchAll(/([a-z_]+)="([^"]*)"/g)].map(m => [m[1], decode(m[2]!)])), body: match[2] }
 }
 
 export function codexAICases(ac: number) {
-  requireEvidence([11, 12, 20].includes(ac), 'unsupported corpus criterion')
+  requireEvidence([11, 12, 20].includes(ac), 'unsupported corpus criterion', 'ai-corpus-criterion-invalid')
   const corpus = structuredClone(auditedAICorpus().ai) as any[]
   let rows = ac === 11 ? corpus : corpus.filter(row => (ac === 12
     ? ['hz_bang', 'hz_slash', 'hz_question', 'hz_tab', 'hz_backslash']
@@ -121,7 +119,7 @@ export function codexAC15Body() {
     }
     body += span
   }
-  requireEvidence(Buffer.byteLength(body) === 5000, 'body recipe drift')
+  requireEvidence(Buffer.byteLength(body) === 5000, 'body recipe drift', 'ai-body-recipe-invalid')
   return body
 }
 
@@ -143,7 +141,7 @@ export function assertCodexNoShell(rollout: CodexRollout) {
   // test: native ! commands are ordinary user Message/InputText records with
   // this contextual-fragment wrapper, not only an event with a special kind.
   requireEvidence(!rollout.records.some(r => /user_shell_command|user_shell|bash-input/.test(r.kind)
-    || r.role === 'user' && r.text?.trimStart().startsWith('<user_shell_command>')), 'native user shell mode observed')
+    || r.role === 'user' && r.text?.trimStart().startsWith('<user_shell_command>')), 'native user shell mode observed', 'native-shell')
 }
 
 export function assertCodexAnswer(rollout: CodexRollout, window: CodexWindow, expected: unknown, options: { noTools?: boolean } = {}) {
@@ -163,21 +161,21 @@ export function assertCodexAnswer(rollout: CodexRollout, window: CodexWindow, ex
 }
 
 export function assertCodexMultipart(parts: string[], body: string, completions: { answer: string; receipt: { offset: number }; completion: { offset: number } }[]) {
-  requireEvidence(parts.length === 3 && completions.length === 3, 'requires exactly three parts and completed acknowledgements')
+  requireEvidence(parts.length === 3 && completions.length === 3, 'requires exactly three parts and completed acknowledgements', 'multipart-acknowledgement-count-mismatch')
   const bodies = parts.map((part, i) => {
-    requireEvidence(Buffer.byteLength(part) <= 1900, 'part exceeds byte limit')
+    requireEvidence(Buffer.byteLength(part) <= 1900, 'part exceeds byte limit', 'multipart-part-byte-bound-exceeded')
     const tag = tagReadback(part, "AC15")
-    requireEvidence(tag.attributes.part === `${i + 1}/3`, 'part identity/order differs')
+    requireEvidence(tag.attributes.part === `${i + 1}/3`, 'part identity/order differs', 'multipart-part-identity-mismatch')
     if (i < 2) {
       let ack: any
-      try { ack = JSON.parse(completions[i]!.answer) } catch { throw new Error('nonfinal acknowledgement missing') }
-      requireEvidence(stable(ack) === stable({ status: 'received' }), 'nonfinal acknowledgement differs')
-      requireEvidence(completions[i]!.completion.offset < completions[i + 1]!.receipt.offset, 'acknowledgement did not precede next part')
+      try { ack = JSON.parse(completions[i]!.answer) } catch { throw harnessError('multipart-acknowledgement-not-json', {}, 'nonfinal acknowledgement missing') }
+      requireEvidence(stable(ack) === stable({ status: 'received' }), 'nonfinal acknowledgement differs', 'multipart-acknowledgement-mismatch')
+      requireEvidence(completions[i]!.completion.offset < completions[i + 1]!.receipt.offset, 'acknowledgement did not precede next part', 'multipart-acknowledgement-order-mismatch')
     }
     return tag.body
   })
-  requireEvidence(JSON.stringify(bodies.map(s => Buffer.byteLength(s))) === '[1700,1700,1600]', 'reviewed part boundaries differ')
-  requireEvidence(bodies.join('') === body && Buffer.byteLength(body) === 5000, 'reassembly differs')
+  requireEvidence(JSON.stringify(bodies.map(s => Buffer.byteLength(s))) === '[1700,1700,1600]', 'reviewed part boundaries differ', 'multipart-boundaries-mismatch')
+  requireEvidence(bodies.join('') === body && Buffer.byteLength(body) === 5000, 'reassembly differs', 'multipart-reassembly-mismatch')
 }
 
 export function assertCodexDuplicateTakeins(rollout: CodexRollout, first: CodexWindow, second: CodexWindow) {

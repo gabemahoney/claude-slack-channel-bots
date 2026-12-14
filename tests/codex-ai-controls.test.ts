@@ -1,7 +1,12 @@
 /** Synthetic oracle controls only; never start a native agent or read a login. */
-import { describe, expect, test } from 'bun:test'
+import { afterEach, describe, expect, test } from 'bun:test'
 import { createHash } from 'node:crypto'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync, mkdtempSync, rmSync } from 'node:fs'
+import ts from 'typescript'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { isAdErrorInstance } from '../src/ad-error-class.ts'
+import { ErrDialogMaybeOpen, ErrInvalidFlags, ErrSendKeysWhileRelayed, ErrRelayFallenBack } from 'agent-director'
 import { codexAC15Body, codexAC15Message, codexAICases, codexSlackInput, tagReadback, assertCodexAnswer, assertCodexNoShell, assertCodexMultipart, assertCodexDuplicateTakeins, codexMultipartSender } from './real-agent/codex-ai.ts'
 import { projectCodexRollout, type CodexWindow } from './real-agent/codex-evidence.ts'
 import { assertNoLeak } from './test-helpers/credentials.ts'
@@ -10,9 +15,28 @@ import * as oracle from './real-agent/codex-ai.ts'
 import * as evidence from './real-agent/codex-evidence.ts'
 import { makeEngineHarness, type EngineHarness } from './test-helpers/delivery-engine.ts'
 
+const transport = { ErrDialogMaybeOpen, ErrInvalidFlags, ErrSendKeysWhileRelayed, ErrRelayFallenBack }
 const model = 'synthetic-model', session = 'synthetic-session'
 const expected = { case: 'case_01', attributes: { user_id: 'U0REAL' }, body: 'ordinary text' }
 const window: CodexWindow = { session, model, offset: 0, sentAt: 1000, text: '<channel>ordinary text</channel>' }
+const failureURL = new URL('./real-agent/codex-failure.ts', import.meta.url)
+const failure: any = existsSync(failureURL) ? await import(failureURL.href) : {}
+const snapshotURL = new URL('./real-agent/codex-failure-snapshot.ts', import.meta.url)
+const failureSnapshot: any = existsSync(snapshotURL) ? await import(snapshotURL.href) : {}
+const failureRoots = new Set<string>()
+function privateFailureState() {
+  const stateDir = mkdtempSync(join(tmpdir(), 'codex-ai-failure-'))
+  failureRoots.add(stateDir)
+  return stateDir
+}
+afterEach(() => {
+  for (const root of failureRoots) rmSync(root, { recursive: true, force: true })
+  failureRoots.clear()
+})
+function actualScenarioCatch(source: string) {
+  const tree = ts.createSourceFile('codex-delivery.ts', source, ts.ScriptTarget.Latest, true)
+  return tree.statements.filter(ts.isTryStatement).at(-1)!.catchClause!.block.statements.map(n => n.getText(tree)).join('\n')
+}
 
 describe('completed-part pacing', () => {
   test('a native acknowledgement holds the next part until completion', async () => {
@@ -76,22 +100,28 @@ describe('Codex driver completion diagnostics (synthetic; no native process)', (
       const paths = { model: '${model}' }, AC106_CASE = 'AC106';
       let aiCase = '${activeCase ?? (kind === 'answer' ? 'AI-AC11-case_01' : 'AI-AC106')}', stage = 'ai_11_0-idle';
       let fatalOracle;
+      let crashProgress = { stage: 'startup', errors: 0 };
+      let lastRow = null, lastRollout = null, retainedFailure = false;
+      const failureContext = failure.createCodexFailureContext(transport, deps.isAdErrorInstance);
       const item = { fixed: { parts: [first.text] }, records: [{ kind: 'sent', part: 1,
         session_id: first.session, transcript_size: first.offset, at: first.sentAt }] };
       const queue = { item: () => item }, key = 'synthetic';
       const second = deps.second;
       ${['throwFatalOracle', 'latchFatalOracle'].filter(name => source.includes(`function ${name}(`)).map(extract).join('\n')}
+      ${['crashError', 'crashCheckpoint', 'currentFailureSnapshot', 'retainCaughtFailure'].map(extract).join('\n')}
       ${extract('poll')}
       ${extract('completedItem')}
-      return { run: async () => { ${kind === 'answer' ? 'return await completedItem(1, 1, deps.expected, true)' : duplicate} }, stage: () => stage };
+      const run = async () => { ${kind === 'answer' ? 'return await completedItem(1, 1, deps.expected, true)' : duplicate} };
+      return { run, surface: async () => { try { return await run() } catch (error) { ${actualScenarioCatch(source)} } }, stage: () => stage };
     `
-    const actual = new Function('deps', new Bun.Transpiler({ loader: 'ts' }).transformSync(program))({
-      oracle, evidence, data, first, expected: expectation,
+    const actual = new Function('deps', `with (deps) { ${new Bun.Transpiler({ loader: 'ts' }).transformSync(program)} }`)({
+      oracle, evidence, data, first, expected: expectation, failure, failureSnapshot, ...failure, ...failureSnapshot, transport, isAdErrorInstance, stateDir: privateFailureState(),
+      lastKey: null, process: { argv: ['bun', 'driver', 'ai'], env: {}, exitCode: 0 }, console: { error: () => {} },
       second: secondWindow ?? { session, model, offset: 0, sentAt: 1000, text: first.text },
       record: (label: string, value: any) => { assertNoLeak(value); records.push({ label, value }) },
       Date: { now: () => at }, Bun: { sleep: async (ms: number) => { at += ms } },
       rollout: async () => ({ data: Array.isArray(data) ? data[Math.min(reads++, data.length - 1)] : (reads++, data) }),
-    }) as { run(): Promise<unknown>; stage(): string }
+    }) as { run(): Promise<unknown>; surface(): Promise<unknown>; stage(): string }
     return { ...actual, records, elapsed: () => at - started, reads: () => reads }
   }
 
@@ -131,6 +161,18 @@ describe('Codex driver completion diagnostics (synthetic; no native process)', (
     await expect(d.run()).resolves.toHaveProperty('answer', JSON.stringify(expected))
     expect(d.records.map(r => r.label)).toEqual(['rollout-model', 'completed-turn'])
     expect(d.elapsed()).toBe(0)
+  })
+  test.each(['answer', 'duplicate'] as const)('%s fatal reason propagates through the actual top-level catch', async kind => {
+    const rows = turn(); rows.splice(3, 1) // completed own turn without an answer
+    const d = driver(kind, project(rows))
+    await d.surface()
+    const original = d.records.filter(r => r.label === 'oracle')
+    expect(original).toHaveLength(1)
+    expect(original[0]!.value.reason).toBe('native-turn-invalid')
+    expect(d.records.filter(r => r.label === 'failure')).toEqual([{ label: 'failure', value: {
+      stage: d.stage(), key: null, errorClass: 'other', reason: 'native-turn-invalid', detail: {},
+    } }])
+    expect(d.reads()).toBe(1); expect(d.elapsed()).toBe(0); assertNoLeak(d.records)
   })
   test.each(['AC15', 'AC106'])('%s acknowledgement rejection retains its case without a case field in expected JSON', async label => {
     const d = driver('answer', project(turn(window.text, { status: 'PRIVATE WRONG ACK' })), window, { status: 'received' }, `AI-${label}`)
@@ -217,14 +259,14 @@ describe('Codex driver completion diagnostics (synthetic; no native process)', (
 })
 
 describe('round 2 Codex multipart through the real engine (synthetic; no native process)', () => {
-  test.each(['wrong-ack', 'incomplete'] as const)('%s escapes engine handling with the original part/check stage', async kind => {
+  test.each(['wrong-ack', 'missing-answer', 'incomplete'] as const)('%s escapes engine handling with the original part/check stage', async kind => {
     const source = readFileSync(new URL('./real-agent/codex-delivery.ts', import.meta.url), 'utf8')
     const extract = (name: string) => source.match(new RegExp(`^(?:async )?function ${name}[\\s\\S]*?^\\}`, 'm'))![0].replaceAll("await import('./codex-ai.ts')", 'deps.oracle')
     const callback = source.slice(source.indexOf('    multipartSend = oracle.codexMultipartSender'), source.indexOf('\n    try {\n      stage = `${aiCase}-accept`'))
     expect(callback).toContain('answers.push(await completedItem')
     const send = source.slice(source.indexOf('    sendKeys: async (params: any) => {') + '    sendKeys: '.length, source.indexOf('\n    },\n  }),') + '\n    }'.length)
     expect(send).toContain('multipartSend(params)')
-    let h!: EngineHarness, d!: { delivered(seq: number): Promise<unknown>; engineSend(params: any): Promise<unknown>; stage(): string }
+    let h!: EngineHarness, d!: { delivered(seq: number): Promise<unknown>; surface(seq: number): Promise<unknown>; engineSend(params: any): Promise<unknown>; stage(): string }
     const records: { label: string; value: any }[] = []
     h = await makeEngineHarness({ configuredAgent: 'codex', clientFor: async key => ({
       get: (params: any) => h.client(key).get(params), sendKeys: (params: any) => d.engineSend(params),
@@ -237,31 +279,38 @@ describe('round 2 Codex multipart through the real engine (synthetic; no native 
         const oracle = deps.oracle, paths = { model: '${model}' }, key = 'alpha', AC15_CASE = 'AC15';
         const answers = [], after = 0, body = 'multipart input';
         let fatalOracle, aiCase = 'AI-AC15', stage = 'initial', multipartSend, crashBarrier = false;
+        let crashProgress = { stage: 'startup', errors: 0 };
+      let lastRow = null, lastRollout = null, retainedFailure = false;
+      const failureContext = failure.createCodexFailureContext(transport, deps.isAdErrorInstance);
+        ${['crashError', 'crashCheckpoint', 'currentFailureSnapshot', 'retainCaughtFailure'].map(extract).join('\n')}
         ${['throwFatalOracle', 'latchFatalOracle'].filter(name => source.includes(`function ${name}(`)).map(extract).join('\n')}
         ${['poll', 'completedItem', 'delivered'].map(extract).join('\n')}
         ${callback}
-        return { delivered, engineSend: ${send}, stage: () => stage };
+        return { delivered, surface: async seq => { try { await delivered(seq) } catch (error) { ${actualScenarioCatch(source)} } }, engineSend: ${send}, stage: () => stage };
       `
-      d = new Function('deps', new Bun.Transpiler({ loader: 'ts' }).transformSync(program))({
+      d = new Function('deps', `with (deps) { ${new Bun.Transpiler({ loader: 'ts' }).transformSync(program)} }`)({
         evidence, oracle, queue: h.queue, engines: h.engine, client: h.client(),
+        failure, failureSnapshot, ...failure, ...failureSnapshot, transport, isAdErrorInstance, stateDir: privateFailureState(), lastKey: null,
+        process: { argv: ['bun', 'driver', 'ai'], env: {}, exitCode: 0 }, console: { error: () => {} },
         Date: { now: h.clock.now }, Bun: { sleep: (ms: number) => h.clock.advance(ms) },
         record: (label: string, value: any) => { assertNoLeak(value); records.push({ label, value }) },
         rollout: async () => {
           const sent = h.queue.item('alpha', item.accepted.seq)!.records.find((r: any) => r.kind === 'sent') as any
           const rows = turn(window.text, { status: 'PRIVATE WRONG ACK' }, sent.at + 1)
           if (kind === 'incomplete') rows.pop()
+          if (kind === 'missing-answer') rows.splice(3, 1)
           // Preserve the production engine's captured transcript-size window.
           const bytes = [{ type: 'session_meta', payload: { id: session, padding: ' '.repeat(sent.transcript_size) } }, ...rows]
           return { data: projectCodexRollout(Buffer.from(bytes.map(row => JSON.stringify(row) + '\n').join('')), session) }
         },
       })
       const started = h.clock.now()
-      await expect(d.delivered(item.accepted.seq)).rejects.toThrow(kind === 'wrong-ack' ? 'native JSON read-back differs' : 'native completion and answer oracle: observation incomplete within bound')
+      await expect(d.delivered(item.accepted.seq)).rejects.toThrow(kind === 'wrong-ack' ? 'native JSON read-back differs' : kind === 'missing-answer' ? 'native terminal turn rejected' : 'native completion and answer oracle: observation incomplete within bound')
       const elapsed = h.clock.now() - started
-      expect(kind === 'wrong-ack' ? elapsed < 1000 : elapsed >= 180000 && elapsed < 181000).toBe(true)
+      expect(kind !== 'incomplete' ? elapsed < 1000 : elapsed >= 180000 && elapsed < 181000).toBe(true)
       expect(d.stage()).toBe('AI-AC15-part-1-native completion and answer oracle')
-      expect(records.filter(r => r.label === 'oracle')).toEqual(kind === 'wrong-ack'
-        ? [{ label: 'oracle', value: { case: 'AC15', reason: 'read-back-differs', fields: ['status'] } }] : [])
+      expect(records.filter(r => r.label === 'oracle')).toEqual(kind === 'incomplete' ? []
+        : [{ label: 'oracle', value: { case: 'AC15', reason: kind === 'wrong-ack' ? 'read-back-differs' : 'native-turn-invalid', fields: kind === 'wrong-ack' ? ['status'] : ['completion'] } }])
       expect(records.filter(r => r.label === 'bound').map(r => r.value.step)).toEqual(kind === 'incomplete' ? ['native completion and answer oracle'] : [])
       const calls = h.keyCalls().length
       await expect(d.engineSend({ text: 'later harness send', no_enter: true })).rejects.toThrow()
@@ -269,7 +318,12 @@ describe('round 2 Codex multipart through the real engine (synthetic; no native 
       await h.advance(20000)
       expect(h.keyCalls()).toHaveLength(calls)
       expect(h.textCalls()).toHaveLength(1)
-      expect(records.filter(r => r.label === 'oracle')).toHaveLength(kind === 'wrong-ack' ? 1 : 0)
+      expect(records.filter(r => r.label === 'oracle')).toHaveLength(kind === 'incomplete' ? 0 : 1)
+      await d.surface(item.accepted.seq)
+      expect(records.filter(r => r.label === 'failure')).toEqual([{ label: 'failure', value: {
+        stage: 'AI-AC15-part-1-native completion and answer oracle', key: null, errorClass: 'other',
+        reason: kind === 'wrong-ack' ? 'read-back-differs' : kind === 'missing-answer' ? 'native-turn-invalid' : 'observation-bound-exceeded', detail: {},
+      } }])
       assertNoLeak(records)
     } finally { await h.cleanup() }
   })

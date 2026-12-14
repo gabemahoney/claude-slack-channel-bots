@@ -1,5 +1,6 @@
 /** Offline evidence checks for D1. Synthetic controls are never native provenance.
  * Raw rollout objects and the Codex home must remain inside the container. */
+import { harnessError } from './codex-failure.ts'
 export interface CodexRecord {
   offset: number; end: number; at?: number; type: string; kind: string
   session?: string; turn?: string; model?: string; role?: string; text?: string
@@ -11,23 +12,28 @@ const object = (v: unknown): Record<string, any> | undefined => v !== null && ty
 const safeId = (v: unknown): string | undefined => typeof v === 'string' && /^[A-Za-z0-9._:/-]+$/.test(v) ? v : undefined
 
 /** Allowlist metadata; never project config, headers, auth, cwd or raw objects. */
-export function projectCodexRollout(bytes: Buffer, session: string): CodexRollout {
-  if (!safeId(session)) throw new Error('invalid rollout session')
+export function projectCodexRollout(bytes: Buffer, session: string, progress?: (summary: {
+  incomplete: boolean; recordCount: number; lastRecordKind: string | null; lastRecordOffset: number | null
+}) => void): CodexRollout {
+  if (!safeId(session)) throw harnessError('rollout-session-invalid', {}, 'invalid rollout session')
   const records: CodexRecord[] = []
   let offset = 0, owner: string | undefined, incomplete = false
+  const publish = () => progress?.({ incomplete, recordCount: records.length,
+    lastRecordKind: records.at(-1)?.kind ?? null, lastRecordOffset: records.at(-1)?.offset ?? null })
+  publish()
   while (offset < bytes.length) {
     const newline = bytes.indexOf(10, offset)
     if (newline < 0) { incomplete = true; break }
     const end = newline + 1
     let value: any
-    try { value = JSON.parse(bytes.subarray(offset, newline).toString('utf8')) } catch { throw new Error('damaged rollout record') }
+    try { value = JSON.parse(bytes.subarray(offset, newline).toString('utf8')) } catch { throw harnessError('rollout-record-damaged', { offset }, 'damaged rollout record') }
     const p = object(value.payload), type = typeof value.type === 'string' ? value.type : 'unknown'
     if (type === 'session_meta') {
       const id = safeId(p?.id)
-      if (!id || id !== session || owner !== undefined) throw new Error('rollout session ownership mismatch')
+      if (!id || id !== session || owner !== undefined) throw harnessError('rollout-session-ownership-mismatch', {}, 'rollout session ownership mismatch')
       owner = id
     }
-    if (owner === undefined) throw new Error('rollout has no session ownership')
+    if (owner === undefined) throw harnessError('rollout-session-ownership-missing', {}, 'rollout has no session ownership')
     const at = typeof value.timestamp === 'number' ? value.timestamp : Date.parse(value.timestamp ?? '')
     const r: CodexRecord = { offset, end, type, kind: safeId(p?.type) ?? type }
     if (Number.isFinite(at)) r.at = at
@@ -51,8 +57,10 @@ export function projectCodexRollout(bytes: Buffer, session: string): CodexRollou
       }
     }
     records.push(r); offset = end
+    publish()
   }
-  if (owner !== session) throw new Error('rollout has no session ownership')
+  publish()
+  if (owner !== session) throw harnessError('rollout-session-ownership-absent-at-eof', {}, 'rollout has no session ownership')
   return { session, size: bytes.length, incomplete, records }
 }
 

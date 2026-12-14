@@ -1,5 +1,6 @@
 /** Private D1 crash-worker protocol. No streams, arguments, bodies or arbitrary
  * errors enter it. Readers project an exact bounded schema before reporting. */
+import { harnessError } from './codex-failure.ts'
 import { closeSync, constants, fstatSync, openSync, readSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 
 export type CrashProgress = {
@@ -24,7 +25,7 @@ export function projectCrashProgress(value: unknown, pid: number, instance: stri
     || typeof v.textStarted !== 'boolean' || typeof v.textReturned !== 'boolean' || (v.textReturned && !v.textStarted)
     || typeof v.failed !== 'boolean'
     || ![v.prepared, v.clientReady, v.queueReady].every(n => typeof n === 'boolean')
-    || !Number.isSafeInteger(v.errors) || v.errors < 0 || v.errors > 1000000) throw new Error('invalid crash checkpoint')
+    || !Number.isSafeInteger(v.errors) || v.errors < 0 || v.errors > 1000000) throw harnessError('crash-checkpoint-invalid', {}, 'invalid crash checkpoint')
   return { version: 1, pid: v.pid, instance: v.instance, stage: v.stage, firstSeq: v.firstSeq, successorSeq: v.successorSeq,
     prepared: v.prepared, clientReady: v.clientReady, queueReady: v.queueReady,
     textStarted: v.textStarted, textReturned: v.textReturned, failed: v.failed, errors: v.errors, error: v.error }
@@ -82,9 +83,9 @@ export async function waitForCrashBoundary(options: {
       const checkpoint = readCrashProgress(options.checkpoint, options.child.pid, options.instance)
       checkpointStatus = checkpoint.status; markerStatus = marker.status
       last = checkpoint.value
-      if (checkpoint.status === 'invalid' || marker.status === 'invalid') throw new Error('invalid crash protocol')
-      if (options.child.exitCode !== null || options.child.signalCode !== null) throw new Error('crash worker exited before text boundary')
-      if (marker.value && (!marker.value.textReturned || marker.value.firstSeq === null || marker.value.firstSeq !== last?.firstSeq)) throw new Error('crash marker does not match successful text boundary')
+      if (checkpoint.status === 'invalid' || marker.status === 'invalid') throw harnessError('crash-protocol-invalid', {}, 'invalid crash protocol')
+      if (options.child.exitCode !== null || options.child.signalCode !== null) throw harnessError('crash-worker-exited-before-boundary', {}, 'crash worker exited before text boundary')
+      if (marker.value && (!marker.value.textReturned || marker.value.firstSeq === null || marker.value.firstSeq !== last?.firstSeq)) throw harnessError('crash-marker-boundary-mismatch', {}, 'crash marker does not match successful text boundary')
       if (marker.value && last?.textReturned && last.firstSeq !== null && last.successorSeq !== null) {
         const records = options.journal()
         if ([last.firstSeq, last.successorSeq].every(seq => records.some(r => r.kind === 'accepted' && r.seq === seq))
@@ -96,6 +97,6 @@ export async function waitForCrashBoundary(options: {
       await options.sleep(250)
     }
     options.bound()
-    throw new Error('real child text barrier: observation incomplete within bound')
+    throw harnessError('crash-boundary-observation-bound-exceeded', {}, 'real child text barrier: observation incomplete within bound')
   } catch (error) { diagnostic(); throw error }
 }

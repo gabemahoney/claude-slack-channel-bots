@@ -15,7 +15,11 @@ _real_final_states() {
 _real_failure_evidence() {
     local agent="${REAL_FAILURE_AGENT:-claude}" root="${HOME}/.claude/projects"
     [[ "${agent}" != codex ]] || root="${HOME}/.codex/sessions"
-    bun "${REAL_FAILURE_HELPER}" capture "${agent}" "${root}" "${TEST_NAME}" "${REAL_AGENT_TRIAL:-}" "${REAL_FAILURE_STATES}"
+    if [[ "${agent}" == codex ]]; then
+        bun "${REAL_FAILURE_HELPER}" capture "${agent}" "${root}" "${TEST_NAME}" "${REAL_AGENT_TRIAL:-}" "${REAL_FAILURE_STATES}" "${SCENARIO_ROOT}/codex-delivery-state/failure-evidence"
+    else
+        bun "${REAL_FAILURE_HELPER}" capture "${agent}" "${root}" "${TEST_NAME}" "${REAL_AGENT_TRIAL:-}" "${REAL_FAILURE_STATES}"
+    fi
 }
 on_before_cleanup _real_final_states
 on_failure _real_failure_evidence
