@@ -102,6 +102,7 @@ import { personaInstanceId, renderPersonaRef, resolvePersonaTarget } from './per
 import {
   applyOwnRowStatusStep,
   buildLatchRecheck,
+  type LatchRecheck,
   buildLiveRowSequenceDeps,
   cancelWorkingRowWait,
   checkLaunchConfigDir,
@@ -215,7 +216,6 @@ import {
   createConflictLatch,
   latchRowStateRead,
   type ConflictLatch,
-  type LatchRecheckController,
 } from './conflict-latch.ts'
 import { createPendingRowRule, endStuckLaunchEpisodeForLatch, PENDING_ROW_COVERED, PENDING_ROW_RULE_GONE } from './pending-row.ts'
 import {
@@ -542,7 +542,7 @@ let unavailableRetry: UnavailableRetryController | undefined
  * The per-persona latch re-check timers; built in main
  * before the start pass, every timer stopped on shutdown.
  */
-let latchRecheckTimers: LatchRecheckController | undefined
+let latchRecheckTimers: LatchRecheck | undefined
 
 /**
  * The per-persona notice episodes; built in main before
@@ -1637,6 +1637,11 @@ let cronScheduler: CronScheduler | null = null
 async function shutdown(reason: string, exitCode = 0): Promise<void> {
   if (shuttingDown) return
   shuttingDown = true
+  // Freeze candidate admission before cancellation erases bring-up outcomes
+  // and holds. The engine yields before any AD call; all synchronous stops
+  // below complete before its candidate-only continuation can run.
+  const deliverySettling = reason === 'received SIGTERM' || reason === 'received SIGINT'
+    ? deliveryEngines?.settleForShutdown() : undefined
   refuseAllPendingSessionMappings()
   // No new message read or intake from here; an intake already started is
   // awaited below, before preparation and the queue stop.
@@ -1670,8 +1675,7 @@ async function shutdown(reason: string, exitCode = 0): Promise<void> {
   // every latched persona's re-check timer stops and none is
   // armed again, so no re-check round is due after this; a round already in
   // its turn finishes and schedules nothing. Before the client is released.
-  closeOwnRowReads()
-  latchRecheckTimers?.stopAll()
+  latchRecheckTimers?.stopAll({ allowShutdownDelivery: reason === 'received SIGTERM' || reason === 'received SIGINT' })
   // every persona's notice episodes end silently, which
   // cancels every tmux-unresponsive alert check and ends every
   // unclassified-error episode, and none begins again (a launch still in
@@ -1696,6 +1700,10 @@ async function shutdown(reason: string, exitCode = 0): Promise<void> {
 
   console.error(`[slack] Shutting down: ${reason}`)
 
+  // Await only after background work is stopped, before closing input/MCP.
+  // Runtime-version refusal never starts this opportunity or any new AD call.
+  await deliverySettling
+  closeOwnRowReads()
   await drainPendingSessionResponses()
   if (httpServer) {
     console.error('[slack] Stopping HTTP server')
@@ -3667,6 +3675,14 @@ export async function main(): Promise<void> {
     (line) => console.error(line),
   )
   bindConflictNotice(conflictLatch, noticeEpisodes)
+  // Install the latch after its holds and notice, before the re-check service
+  // claims read authority. Installing opens a new read composition and revokes
+  // any older service; the service built below must claim that new composition.
+  // The collision ladder latches through it on a CONFLICT at a spawn or resume,
+  // and launches no latched persona. Restart work, retry and health ask it below.
+  // Persona teardown forgets its latch silently (bound below); a server restart
+  // drops every latch with the process, so there is no forget-all at shutdown.
+  setConflictLatch(conflictLatch)
   // the latch re-check, built once through the session
   // manager's one builder (the recovery harness calls the same), on the
   // system clock and the one persona lifecycle serializer. Its observer is
@@ -3716,13 +3732,6 @@ export async function main(): Promise<void> {
   const clearByHand = clearByHandOf(latchRecheck)
   // the persona routing's lost-message state reads it.
   personaLatch = conflictLatch
-  // the collision ladder latches through it on a
-  // CONFLICT at a spawn or resume, and launches no latched persona. The
-  // restart work, the retry action and the health tick ask it below. A
-  // persona's teardown forgets its latch silently (bound into
-  // the persona lifecycle below); a server restart drops every latch with the
-  // process, so there is no forget-all at shutdown.
-  setConflictLatch(conflictLatch)
   // which keys are configured personas, for the note
   // rule at every read of a persona's own row (a `provenance_conflict` note on
   // a configured persona's own row latches it through the latch above). It
@@ -4115,6 +4124,9 @@ export async function main(): Promise<void> {
     busySendTiming: launchedBusySendTiming,
     persona: key => { const p = getAppliedPersona(key); return p ? { cwd: p.working_directory } : undefined },
     isUp: key => !shuttingDown && isPersonaUp(key),
+    isUpForShutdown: isPersonaUp,
+    isServingForShutdown: key => clientFor(key) !== undefined,
+    onShutdownInfo: line => console.error(line),
     isLatched: key => conflictLatch.isLatched(key),
     isHeld: key => invalidFlagsHold.isHeld(key) || personaKillFailureAlerts?.isOpen(key) === true || waitsOnKillFailedHold(key) || isOwnRowOldLifeHeld(key) || isLiveRowSequenceRunning(key),
     isConnected: key => getSessionByPersona(key)?.connected === true,

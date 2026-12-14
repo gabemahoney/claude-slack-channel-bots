@@ -16,24 +16,57 @@ const tokensFor = (owner: unknown): Map<unknown, object> | WeakMap<object, objec
 export function ownRowReadOwnerCount(): number { return ownerTokens.size }
 let cancellationGeneration = 0
 let closed = false
+let shutdownOnly = false
+let composition = {}
+let readService: object | undefined
 export class OwnRowSettleCancelled extends Error {}
+
+/** Capture composition authority independently of read cancellation/mode changes. */
+export function captureOwnRowReadComposition(): () => boolean {
+  const captured = composition
+  return () => composition === captured
+}
+/** Installing a replacement service permanently revokes its predecessor's
+ * deferred-close authority, even after either service removes its observer. */
+export function claimOwnRowReadService(): () => boolean {
+  const inComposition = captureOwnRowReadComposition()
+  const service = {}
+  readService = service
+  return () => inComposition() && readService === service
+}
 
 /** Captured before the initial AD await, including for non-ambiguous answers. */
 export interface OwnRowReadOwnership { current(): boolean; check(): void; readonly owners: readonly unknown[] }
 export function beginOwnRowRead(owner: unknown, additionalOwners: readonly unknown[] = []): OwnRowReadOwnership {
-  const owners = [owner, ...additionalOwners], global = cancellationGeneration, startedOpen = !closed
+  return beginRead(owner, additionalOwners, false)
+}
+/** Only the bounded delivery shutdown continuation uses this admission. It
+ * cannot bypass full process closure or revive any pre-cancellation read. */
+export function beginShutdownOwnRowRead(owner: unknown, additionalOwners: readonly unknown[] = []): OwnRowReadOwnership {
+  return beginRead(owner, additionalOwners, true)
+}
+function beginRead(owner: unknown, additionalOwners: readonly unknown[], shutdown: boolean): OwnRowReadOwnership {
+  const admitted = () => !closed && (!shutdownOnly || shutdown)
+  const owners = [owner, ...additionalOwners], global = cancellationGeneration, startedOpen = admitted()
   const snapshots = (startedOpen ? owners : []).map(key => {
     const tokens = tokensFor(key)
     let token = tokens.get(key as object)
     if (!token) { token = {}; tokens.set(key as object, token) }
     return { key, token }
   })
-  const current = () => startedOpen && !closed && global === cancellationGeneration && snapshots.every(({ key, token }) => tokensFor(key).get(key as object) === token)
+  const current = () => startedOpen && admitted() && global === cancellationGeneration && snapshots.every(({ key, token }) => tokensFor(key).get(key as object) === token)
   return { owners, current, check: () => { if (!current()) throw new OwnRowSettleCancelled() } }
 }
 /** A new installed server composition may read again; old requests stay cancelled. */
-export function openOwnRowReads(): void { closed = false }
+export function openOwnRowReads(): void {
+  composition = {}; readService = undefined
+  cancelAllOwnRowSettles()
+  closed = false; shutdownOnly = false
+}
 export function closeOwnRowReads(): void { closed = true; cancelAllOwnRowSettles() }
+/** Cancel every current read/wait now and refuse all new ordinary readers.
+ * Full closure still follows the bounded delivery shutdown opportunity. */
+export function quiesceOwnRowReads(): void { shutdownOnly = true; cancelAllOwnRowSettles() }
 
 /** Whether this exact response completed the one required confirmation read. */
 export function launchStartQualified(row: object): boolean { return qualified.has(row) }

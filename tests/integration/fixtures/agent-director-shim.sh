@@ -270,7 +270,7 @@ if [[ -f "${faults}" ]]; then
             [[ "${verb}" == send-keys && "${target}" =~ ^[a-zA-Z0-9_-]+:[0-9]+\.[0-9]{6}$ ]] || exit 70
         fi
         case "${candidate}" in
-            swallow|unknown-typed|unknown-untyped|launch-reply-timeout) ;;
+            swallow|unknown-typed|unknown-untyped|launch-reply-timeout|typed-draft-barrier) ;;
             delay=*) [[ "${candidate#delay=}" =~ ^[0-9]{1,6}$ ]] || exit 70 ;;
             cant-send=held_count|cant-send=held_bytes) ;;
             *) exit 70 ;;
@@ -333,6 +333,23 @@ case "${action}" in
         fi
         /usr/bin/rm -f "${reply}.out" "${reply}.err" || exit 70
         exit "${rc}" ;;
+    typed-draft-barrier)
+        # Test 76: finish the REAL transport, then hold its successful reply.
+        # The harness drives registered worker hooks before releasing this
+        # boundary. No queue/row edit or 500 ms text-to-Enter race is involved.
+        [[ "${call_verb}" == send-keys && "${match}" == no_enter && -n "${target}" ]] || exit 70
+        boundary="${faults}.draft.${instance}"
+        [[ ! -e "${boundary}.ready" && ! -L "${boundary}.release" ]] || exit 70
+        "${real}" "$@" > "${boundary}.out" 2> "${boundary}.err" || exit "$?"
+        printf '%s\n' "${EPOCHREALTIME}" > "${boundary}.ready" || exit 70
+        boundary_end=$(( SECONDS + 30 ))
+        until [[ -f "${boundary}.release" && ! -L "${boundary}.release" ]]; do
+            (( SECONDS < boundary_end )) || exit 70
+            /usr/bin/sleep 0.02
+        done
+        /usr/bin/cat "${boundary}.out" || exit 70
+        /usr/bin/cat "${boundary}.err" >&2 || exit 70
+        exit 0 ;;
     swallow) printf '{}\n'; exit 0 ;;
     cant-send=*)
         printf '{"err_name":"ErrCantSend","err_description":"counted capacity refusal","err_details":{"class":"cant_send","reason":"%s","resend_safe":true,"retry_with":"new_send","limit":{"actual":2,"allowed":1}}}\n' "${action#cant-send=}" >&2

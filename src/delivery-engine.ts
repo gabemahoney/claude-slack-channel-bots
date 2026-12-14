@@ -12,15 +12,16 @@ import { type DeliveryLifecycle, type DeliveryClock, systemDeliveryClock, NOT_NO
 import { decideEngine, decideGate, firstSendGate, recoveryEnterGate, latestDeliveryAttempt, retypeGate, selectDeliveryTarget, NO_DELIVERY_PAIR, createDeliveryReading, createDeliveryPolicyState, type DeliveryPair, type DeliveryPolicyEngine, type DeliveryPolicyKnowledge, type DeliveryReading, type DeliveryTimer } from './delivery-policy.ts'
 import { deliveryStallErrorClassOf, type DeliveryStallErrorClass, submissionUnconfirmedFactsOf, type SubmissionUnconfirmedFacts, classifyAdError, isAdErrorInstance, classifyWithInvalidFlagsRecheck, type AdCall } from './ad-error-class.ts'
 import { ErrInvalidFlags, ErrSpawnNotFound, ErrSpawnNotInteractive, ErrSendKeysWhileRelayed, ErrRelayFallenBack, ErrDialogMaybeOpen, ErrPaneChanged, ErrSystemInstallDisappeared } from './agent-director-errors.ts'
-import { ENTER_DELAY_MS, RECEIPT_WAIT_MS, RETYPE_BACKOFF_MS, DELIVERY_ROW_POLL_MS } from './delivery-constants.ts'
+import { ENTER_DELAY_MS, TYPED_SHUTDOWN_SETTLE_MS, RECEIPT_WAIT_MS, RETYPE_BACKOFF_MS, DELIVERY_ROW_POLL_MS } from './delivery-constants.ts'
 import type { DeliveryAgent } from './delivery-receipt.ts'
 import { createCoveredDelivery, isCoveredRow, hasUnresolvedCoveredCustody, type CoveredClient, type CoveredLegacyHoldKind } from './covered-delivery.ts'
 import { coveredItemBlocked } from './covered-delivery-view.ts'
 import type { AdInputHoldStore } from './ad-input-holds.ts'
 import { AD_INPUT_UNCONFIRMED, captureQueuedInputLaunch, clearDeliveredInputHold, observeQueuedInputLaunch, unresolvedInputBlocks } from './ad-input-custody.ts'
-import { qualifyOwnRowRead, cancelOwnRowSettles, OwnRowSettleCancelled, beginOwnRowRead, type OwnRowSettleServices, type OwnRowReadOwnership } from './own-row-settle.ts'
+import { qualifyOwnRowRead, cancelOwnRowSettles, OwnRowSettleCancelled, beginOwnRowRead, beginShutdownOwnRowRead, captureOwnRowReadComposition, type OwnRowSettleServices, type OwnRowReadOwnership } from './own-row-settle.ts'
 import { captureOwnRowObservation, type OwnRowObservation } from './own-row-observation.ts'
 import { runOutsideAttempts, ownRowRetryReadScope, ownRowRetryReadGoes } from './unavailable-retry.ts'
+import { buildTypedShutdownEntryLine, buildTypedShutdownEndLine, type TypedShutdownResult, type TypedShutdownOutcome, type TypedShutdownReason } from './delivery-shutdown.ts'
 
 export * from './delivery-policy.ts'
 export { createDeliveryLifecycle, NOT_NOW_RETRY_MS } from './delivery-lifecycle.ts'
@@ -74,6 +75,11 @@ export interface DeliveryEngineDeps {
   instanceId(key: string): string
   persona(key: string): { cwd: string; agent?: DeliveryAgent } | undefined
   isUp(key: string): boolean; isLatched(key: string): boolean; isHeld(key: string): boolean; isConnected(key: string): boolean
+  /** Captured before shutdown cancels bring-ups. Isolated engines default to
+   * the readiness saved with the successful text. */
+  isUpForShutdown?(key: string): boolean
+  /** Live connection fact independent of the cancelled bring-up controller. */
+  isServingForShutdown?(key: string): boolean
   prepare(key: string, item: QueueItem): Promise<void>
   onRow?(key: string, row: GetResult, observation: OwnRowObservation): boolean
   /** shared replacement when a fresh own-row marker is unproved, under the engine's client and call budget. */
@@ -83,6 +89,8 @@ export interface DeliveryEngineDeps {
   onReadError?(key: string, error: unknown, verb: 'get'): Promise<void>
   onError?(key: string, error: unknown): void
   onInfo?(key: string, message: string): void
+  /** One metadata-only entry/end pair for the whole shutdown opportunity. */
+  onShutdownInfo?(line: string): void
   onCoveredBlocked?(key: string, reason: string, legacyTs?: string, seq?: number, legacyHoldKind?: CoveredLegacyHoldKind): void
   onCoveredOrderBreak?(key: string, ts: string, seq?: number): void
   onEvent?(event: DeliveryEngineEvent): void
@@ -106,6 +114,7 @@ export interface DeliveryEngines {
   tick(key: string): Promise<void>
   recoverBeforeReconnect(key: string): Promise<boolean>
   forget(key: string): Promise<void>
+  settleForShutdown(): Promise<void>
   stop(): Promise<void>
   running(key: string): boolean
   snapshot(key: string): DeliveryPolicyKnowledge | undefined
@@ -229,6 +238,9 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
     reader: DeliveryReceiptReader; receiptTarget?: DeliveryPair; receiptAttempt?: number; deadlines: Partial<Record<DeliveryTimer, number>>; budget: DeliveryCallBudget
     rowAt: number; notNowStep: number; shortNotNowUsed: boolean; retryStep: number; appendRetryStep: number; lastSeq?: number; lastPart?: number; transcriptReference?: string
     partialReceipt?: PartialReceiptEvidence & { seq: number }; partialLaunch?: string; partialAfterAttempts: Map<number, number>
+    draft?: { seq: number; part: number; attempt: number; row: GetResult; enterAfter: number; up: boolean }
+    shutdownAdmitted?: boolean
+    shutdownReadError?: DeliveryStallErrorClass
     pending?: { record: QueueRecord; complete(): void }; lease?: () => void; timer?: unknown; busy?: Promise<void>; wakePending?: OwnRowReadOwnership; stopped: boolean
     relaunch: boolean; restarted?: boolean; gone?: { row: GetResult; handedOff?: boolean }; receiptWorking: boolean; pollAfter: number; snapshot?: DeliveryPolicyKnowledge; lastRetypeEvent?: number; dialogHold: boolean; dialogMaybeOpen: boolean; recoveringReconnect?: boolean
   }
@@ -256,18 +268,18 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
     notify: deps.onCoveredBlocked,
     orderBreak: deps.onCoveredOrderBreak,
   })
-  let stopped = false
+  let stopped = false, quiescing = false, shutdownSettle: Promise<void> | undefined
   // A tick is awaited work, even when its caller entered through reconnect
   // recovery. Capture the exact caller once; downstream awaits must not adopt
   // a new persona/engine lifetime after that caller has been revoked.
-  interface Operation { key: string; ownership: OwnRowReadOwnership; caller: ReturnType<typeof ownRowRetryReadScope>; open: boolean }
+  interface Operation { key: string; ownership: OwnRowReadOwnership; caller: ReturnType<typeof ownRowRetryReadScope>; open: boolean; shutdown?: boolean }
   const operations = createOperationScope<Operation>()
   function currentOperation(key: string): Operation | undefined {
     const operation = operations.getStore()
     return operation?.key === key && operation.open && operation.caller === ownRowRetryReadScope(key) ? operation : undefined
   }
-  async function inOperation<T>(key: string, ownership: OwnRowReadOwnership, work: () => Promise<T>): Promise<T> {
-    const operation: Operation = { key, ownership, caller: ownRowRetryReadScope(key), open: true }
+  async function inOperation<T>(key: string, ownership: OwnRowReadOwnership, work: () => Promise<T>, shutdown = false): Promise<T> {
+    const operation: Operation = { key, ownership, caller: ownRowRetryReadScope(key), open: true, shutdown }
     try { return await operations.run(operation, work) }
     finally { operation.open = false }
   }
@@ -277,7 +289,7 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
     if (!lifetime) { lifetime = {}; keyLifetimes.set(key, lifetime) }
     const ownership = beginOwnRowRead(key, [lifetime, ...(s ? [s] : []), ...(caller ? [caller.owner] : [])])
     const current = (): boolean => {
-      try { return !stopped && !s?.stopped && ownership.current() && (caller === undefined || caller.goes()) }
+      try { return !stopped && !quiescing && !s?.stopped && ownership.current() && (caller === undefined || caller.goes()) }
       catch { return false }
     }
     return { owners: ownership.owners, current, check: () => { if (!current()) throw new OwnRowSettleCancelled() } }
@@ -285,6 +297,9 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
   function operationCurrent(key: string): boolean {
     const operation = currentOperation(key)
     return operation ? operation.ownership.current() : ownRowRetryReadGoes(key)
+  }
+  function inputUp(key: string, s: State): boolean {
+    return currentOperation(key)?.shutdown ? s.shutdownAdmitted === true && (deps.isServingForShutdown?.(key) ?? true) : deps.isUp(key)
   }
   function checkOperation(key: string): void { if (!operationCurrent(key)) throw new OwnRowSettleCancelled() }
   const typed = new Set<string>()
@@ -407,7 +422,7 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
     poll(key, s)
   }
   function schedule(key: string, s: State, delay = DELIVERY_ROW_POLL_MS): void {
-    if (stopped || s.stopped || !operationCurrent(key)) return
+    if (stopped || quiescing || s.stopped || !operationCurrent(key)) return
     if (s.timer !== undefined) clock.clearTimeout(s.timer)
     s.timer = runOutsideAttempts(() => clock.setTimeout(() => { s.timer = undefined; void api.tick(key) }, Math.max(1, delay)))
   }
@@ -420,15 +435,18 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
     if (stopped || s.stopped) throw new Error('Delivery stopped')
     s.budget()
     try {
-      const result = await (deps.call ? deps.call(key, verb, client, run, ownership.current) : run(client))
+      const invoke = (client: DeliveryClient) => { ownership.check(); return run(client) }
+      const result = await (deps.call ? deps.call(key, verb, client, invoke, ownership.current) : invoke(client))
       ownership.check()
       return result
     } catch (error) { ownership.check(); throw error }
   }
   async function readRow(key: string, s: State, force = false): Promise<boolean> {
     checkOperation(key)
+    const shutdown = currentOperation(key)?.shutdown === true
+    if (shutdown) { s.row = undefined; s.shutdownReadError = undefined }
     const savingLaunch = pendingLaunchWrites.get(key)
-    if (savingLaunch) { await savingLaunch.catch(() => {}); checkOperation(key) }
+    if (savingLaunch && !shutdown) { await savingLaunch.catch(() => {}); checkOperation(key) }
     if (clock.now() - s.rowAt < DELIVERY_ROW_POLL_MS && s.row && !force) return true
     s.rowAt = clock.now()
     const ownership = currentOperation(key)?.ownership ?? operationOwnership(key, s)
@@ -447,7 +465,7 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
           return readClient.get({ instance_id: deps.instanceId(key) })
         }, readClient)
         check()
-        await covered.observeLegacyLaunch(key, row, ownership.current)
+        if (!shutdown) await covered.observeLegacyLaunch(key, row, ownership.current)
         check()
         return row
       }
@@ -455,10 +473,13 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
       check()
       if (row.instance_id === deps.instanceId(key)) row = await qualifyOwnRowRead(row, read, {
         owner: key, additionalOwners: [s], services: deps.ownRowSettle, ownership,
-        goes: () => ownership.current() && deps.persona(key) !== undefined && deps.isUp(key),
+        goes: () => ownership.current() && deps.persona(key) !== undefined && inputUp(key, s),
       })
       check()
       if (stopped || s.stopped) return false
+      // A shutdown read grants only a candidate's guarded Enter. It must not
+      // launch, inspect an upgrade, clear custody, notify or schedule recovery.
+      if (shutdown) { s.row = row; return true }
       // Freeze latch ownership at response time: onRow runs after custody
       // awaits, and an episode begun after this answer is never its own.
       const ownedAtAnswer = observation.ownsCurrent()
@@ -521,6 +542,7 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
       if (error instanceof OwnRowSettleCancelled) return false
       if (!ownership.current()) return false
       if (error instanceof DeliveryBudgetWait) throw error
+      if (shutdown) { s.shutdownReadError = deliveryStallErrorClassOf(error); return false }
       await deps.onReadError?.(key, error, 'get')
       check()
       if (stopped || s.stopped) return false
@@ -650,10 +672,14 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
     s.budget.cover(KEY_STEP_CALLS)
     const fresh = await readRow(key, s, true), row = s.row
     checkOperation(key)
-    const allowed = fresh && row && life.owner(key) === 'delivery' &&
+    const draft = currentOperation(key)?.shutdown ? s.draft : undefined
+    const sameDraft = !currentOperation(key)?.shutdown || !!draft && row &&
+      row.instance_id === draft.row.instance_id && row.started_at === draft.row.started_at && row.session_id === draft.row.session_id &&
+      row.launch_started_at === draft.row.launch_started_at
+    const allowed = fresh && row && sameDraft && life.ownsLease(key, s.lease) &&
       !s.relaunch && row.session_id === s.e.sessionSeen &&
       (s.e.phase === 'recovery-enter' ? recoveryEnterGate : firstSendGate)({ ...s.reading, row: row.state, marker: row.labels?.tag_prompt === '1',
-        relay: row.relay_mode === 'on', up: deps.isUp(key), mcp: deps.isConnected(key),
+        relay: row.relay_mode === 'on', up: inputUp(key, s), mcp: deps.isConnected(key),
         held: deps.isHeld(key) || life.inputHeld(key), latched: deps.isLatched(key) }, s.e)
     if (allowed) return true
     s.e.phase = 'receipt'; s.e.request = 'none'
@@ -711,6 +737,9 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
         s.e.phase = 'receipt'; release(s)
         if (!savedUncertainty) return // Retry persistence before reads or notices.
       }
+      // Preserve an explicit native uncertainty answer received within the
+      // shutdown window, without another read, notice or retry during stop.
+      if (currentOperation(key)?.shutdown) return
       await readRow(key, s, true)
       checkOperation(key)
       if (facts.kind !== 'not_started') {
@@ -730,6 +759,7 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
       s.e.request = 'none'
       return
     }
+    if (currentOperation(key)?.shutdown) return
     if (textCall) {
       const kind = isAdErrorInstance(error, ErrSpawnNotInteractive) ? 'not-interactive'
         : isAdErrorInstance(error, ErrSpawnNotFound) ? 'row-absent'
@@ -981,6 +1011,7 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
             const params: SendKeysParams = { instance_id: deps.instanceId(key), text: head!.fixed!.parts[part - 1], no_enter: true }
             await ad(key, s, 'send-keys', client => client.sendKeys(params))
             ownership.check()
+            s.draft = { seq: pair[0], part, attempt: s.e.attempt, row: { ...s.row! }, enterAfter: clock.now() + ms('ENTER_DELAY_MS', ENTER_DELAY_MS), up: deps.isUp(key) }
             emit({ type: 'input-call-succeeded', key, seq: pair[0], part })
             if (part === 1 && effectiveSends(head!, part).at(-1)?.send_kind === 'text' && !typed.has(`${key}:${pair[0]}`)) { typed.add(`${key}:${pair[0]}`); emit({ type: 'first-typed', key, seq: pair[0], part }) }
             s.dialogMaybeOpen = false
@@ -994,7 +1025,7 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
           if (isCoveredRow(s.row!)) { release(s); s.e.phase = 'ready'; break }
           const recovery = s.e.phase === 'recovery-enter'
           try {
-            await ad(key, s, 'send-keys', client => client.sendKeys({ instance_id: deps.instanceId(key), key: 'Enter' }))
+            await ad(key, s, 'send-keys', client => { s.draft = undefined; return client.sendKeys({ instance_id: deps.instanceId(key), key: 'Enter' }) })
             ownership.check()
             emit({ type: 'input-call-succeeded', key, seq: pair[0], part })
             // The durable intent precedes keys. A restart or any refused or
@@ -1059,11 +1090,148 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
       else { release(s); reportError(key, s, error); deps.onError?.(key, error) }
     } finally { if (ownership.current() && states.get(key) === s && !stopped && !s.stopped) { if (!s.reportRunObserved) poll(key, s); schedule(key, s, nextDelay) } }
   }
+  /** Freeze normal work once; only successful text with no dispatched Enter
+   * gets this bounded continuation. Existing sent history remains recovery's
+   * authority if we cannot settle, including after a late native call. */
+  function settleForShutdown(): Promise<void> {
+    if (shutdownSettle) return shutdownSettle
+    if (stopped) return Promise.resolve()
+    const inComposition = captureOwnRowReadComposition()
+    const deadline = clock.now() + TYPED_SHUTDOWN_SETTLE_MS
+    // Capture admission synchronously at signal entry. Controller cancellation
+    // erases both up outcomes and some holds; neither may admit a new draft.
+    const candidates = [...states].filter(([key, s]) => {
+      if (!s.draft) return false
+      try {
+        s.shutdownAdmitted = (deps.isUpForShutdown?.(key) ?? s.draft.up) && !deps.isLatched(key) && !deps.isHeld(key)
+      } catch { s.shutdownAdmitted = false }
+      return s.shutdownAdmitted
+    })
+    const results = new Map<State, TypedShutdownResult & { finished: boolean }>(candidates.map(([key, s]) =>
+      [s, { key, outcome: 'unsettled', reason: 'guard', finished: false }]))
+    const log = (line: string): void => { try { deps.onShutdownInfo?.(line) } catch { /* logging cannot refuse shutdown */ } }
+    log(buildTypedShutdownEntryLine(candidates.length))
+    quiescing = true
+    life.quiesceReconnects()
+    for (const s of states.values()) {
+      cancelOwnRowSettles(s)
+      if (s.timer !== undefined) clock.clearTimeout(s.timer)
+      s.timer = undefined; s.wakePending = undefined
+    }
+    let active = true
+    const result = (s: State, reason: TypedShutdownReason, outcome?: TypedShutdownOutcome): void => {
+      if (!active) return
+      const saved = results.get(s)!
+      saved.reason = reason
+      if (outcome) saved.outcome = outcome
+    }
+    const waits = new Map<unknown, () => void>()
+    const wait = (delay: number) => new Promise<void>(resolve => {
+      const timer = clock.setTimeout(() => { waits.delete(timer); resolve() }, Math.max(0, delay))
+      waits.set(timer, resolve)
+    })
+    const settle = async (key: string, s: State) => {
+      const draft = s.draft!
+      let dispatched = false
+      try {
+        // This first await guarantees no AD work before the server completes
+        // all synchronous shutdown stops. It also joins the revoked normal tick
+        // before taking its lease, bounded by the shared deadline below.
+        await s.busy
+        if (!inComposition()) throw new OwnRowSettleCancelled()
+        const captured = beginShutdownOwnRowRead(key, [s])
+        const current = () => active && inComposition() && clock.now() < deadline && !stopped && !s.stopped &&
+          states.get(key) === s && (s.draft === draft || dispatched) && captured.current() && life.active(key) && !forgetting.has(key)
+        const ownership: OwnRowReadOwnership = { owners: captured.owners, current, check: () => { if (!current()) throw new OwnRowSettleCancelled() } }
+        await inOperation(key, ownership, async () => {
+          ownership.check()
+          const safe = () => {
+            const item = deps.queue.item(key, draft.seq)
+            const hold = deps.inputHolds?.get(key)
+            return current() && !!deps.persona(key) && inputUp(key, s) && !deps.isLatched(key) && !deps.isHeld(key) &&
+              !life.inputHeld(key) && deps.isConnected(key) && !s.relaunch && !s.restarted && !s.pending &&
+              deps.queue.isWritable?.(key) !== false && !!item && isOpenItem(item) &&
+              s.e.target[0] === draft.seq && s.e.target[1] === draft.part &&
+              !item.records.some(r => r.kind === 'refused' && r.attempt === draft.attempt) &&
+              !item.records.some(r => r.kind === 'delivered' && r.part === draft.part) &&
+              !hasUnresolvedCoveredCustody(item) && !unresolvedInputBlocks(item, draft.part).length &&
+              hold?.kind !== 'blocked' && !(hold?.kind === 'record' && hold.record.step === 'uncertain')
+          }
+          if (draft.enterAfter > clock.now()) await wait(Math.min(deadline, draft.enterAfter) - clock.now())
+          while (safe()) {
+            if (!life.ownsLease(key, s.lease)) {
+              release(s)
+              s.lease = life.acquire(key, 'delivery')
+            }
+            if (!life.ownsLease(key, s.lease)) { result(s, 'lease'); return }
+            // Uses the existing read/key reservation, qualification and gates.
+            // No receipt, launch/reconnect recovery or next-item work is run.
+            if (await revalidateKeys(key, s)) {
+              ownership.check()
+              if (!safe() || !life.ownsLease(key, s.lease)) return
+              if (isCoveredRow(s.row!)) { result(s, 'coverage'); return }
+              try {
+                await ad(key, s, 'send-keys', client => {
+                  if (!safe() || !life.ownsLease(key, s.lease)) throw new OwnRowSettleCancelled()
+                  dispatched = true
+                  result(s, 'pending', 'enter-dispatched')
+                  s.draft = undefined // Dispatch, even without a reply, consumes the opportunity.
+                  return client.sendKeys({ instance_id: deps.instanceId(key), key: 'Enter' })
+                })
+                result(s, 'accepted')
+              } catch (error) {
+                ownership.check()
+                result(s, deliveryStallErrorClassOf(error))
+                await keyError(key, s, error, false)
+              }
+              return
+            }
+            ownership.check()
+            const row = s.row
+            if (!row) { result(s, s.shutdownReadError ?? 'read-refused'); return }
+            if (row.instance_id !== draft.row.instance_id || row.started_at !== draft.row.started_at ||
+                row.session_id !== draft.row.session_id || row.launch_started_at !== draft.row.launch_started_at) {
+              result(s, 'launch-changed', 'cancelled'); return
+            }
+            result(s, isCoveredRow(row) ? 'coverage' : 'state')
+            if (row.state !== 'working' || isCoveredRow(row) || row.labels?.tag_prompt !== '1' || row.relay_mode !== 'on') return
+            await wait(Math.min(DELIVERY_ROW_POLL_MS, deadline - clock.now()))
+          }
+        }, true)
+      } catch (error) {
+        if (error instanceof OwnRowSettleCancelled) result(s, s.relaunch ? 'launch-changed' : 'read-cancelled', dispatched ? 'enter-dispatched' : 'cancelled')
+        else result(s, error instanceof DeliveryBudgetWait ? 'budget' : deliveryStallErrorClassOf(error))
+      } finally {
+        if (active) results.get(s)!.finished = true
+      }
+    }
+    const timeout = wait(Math.max(0, deadline - clock.now()))
+    shutdownSettle = Promise.race([Promise.allSettled(candidates.map(([key, s]) => runOutsideAttempts(() => settle(key, s)))), timeout]).then(() => {}).finally(() => {
+      for (const [s, saved] of results) {
+        if (s.relaunch && !s.draft) {
+          saved.reason = 'launch-changed'
+          if (saved.outcome !== 'enter-dispatched') saved.outcome = 'cancelled'
+        } else if (!saved.finished) saved.reason = 'deadline'
+      }
+      active = false
+      for (const [timer, resolve] of waits) { clock.clearTimeout(timer); resolve() }
+      waits.clear()
+      for (const s of states.values()) {
+        cancelOwnRowSettles(s); release(s)
+        // Revoked calls can finish late. stop() must not join them again;
+        // every continuation is fenced by its captured operation ownership.
+        s.busy = undefined
+      }
+      log(buildTypedShutdownEndLine([...results.values()]))
+    })
+    return shutdownSettle
+  }
   const api: DeliveryEngines = {
+    settleForShutdown,
     abandonHead(key, seq) {
       const unsafe = (): boolean => {
         const s = states.get(key), owner = life.owner(key)
-        return stopped || forgetting.has(key) || !!s?.stopped || !!s?.pending ||
+        return stopped || quiescing || forgetting.has(key) || !!s?.stopped || !!s?.pending ||
           !!s && ['text', 'enter', 'recovery-enter'].includes(s.e.phase) ||
           owner !== 'free' && !(owner === 'delivery' && s?.lease && s.e.phase === 'receipt' && !s.busy)
       }
@@ -1115,7 +1283,7 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
       return result
     },
     wake(key) {
-      if (stopped || forgetting.has(key) || abandonTurns.has(key) || !operationCurrent(key) || !deps.persona(key) || deps.queue.openCount(key) === 0) return
+      if (stopped || quiescing || forgetting.has(key) || abandonTurns.has(key) || !operationCurrent(key) || !deps.persona(key) || deps.queue.openCount(key) === 0) return
       const s = states.get(key) ?? create(key)
       if (!s.busy) schedule(key, s, 1)
       else {
@@ -1126,7 +1294,7 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
       }
     },
     async tick(key) {
-      if (stopped || forgetting.has(key) || !operationCurrent(key) || !deps.persona(key)) return
+      if (stopped || quiescing || forgetting.has(key) || !operationCurrent(key) || !deps.persona(key)) return
       if (abandonTurns.has(key)) return abandonTurns.get(key)
       let s = states.get(key)
       if (!s) { if (!deps.queue.openCount(key)) return; s = create(key) }
@@ -1207,10 +1375,20 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
     },
     status: key => { const s = states.get(key); return s ? status(key, s) : undefined },
   }
+  // Quiescence suppresses new recovery/reporting, never authoritative launch
+  // revocation. The durable sent history stays open for restart recovery.
+  function revokeShutdownDraft(key: string): void {
+    const s = states.get(key)
+    if (!s) return
+    s.draft = undefined
+    s.relaunch = true
+    cancelOwnRowSettles(s)
+  }
   // Session-manager can read pending while delivery is held for the launch.
   // Pending reads and successful own resumes share the durable writer.
   // Neither observation grants key authority or adds an AD call.
   life.setLaunchObserver((key, observed) => {
+    if (quiescing) { revokeShutdownDraft(key); return }
     if (stopped || forgetting.has(key)) return
     let lifetime = keyLifetimes.get(key)
     if (!lifetime) { lifetime = {}; keyLifetimes.set(key, lifetime) }
@@ -1226,8 +1404,10 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
     })
   })
   life.setRelaunchObserver((key, row) => {
+    if (quiescing) { revokeShutdownDraft(key); return }
     const s = states.get(key)
     if (s) {
+      s.draft = undefined
       resetPartialLaunch(key, s)
       s.relaunch = true
       if (row.state === 'pending' || (row.session_id !== undefined && row.session_id !== s.gone?.row.session_id)) s.gone = undefined
@@ -1237,6 +1417,7 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
     emit({ type: 'launch-observed', key, sessionId: row.session_id ?? '', at: clock.now() })
   })
   life.setFirstWaitingObserver((key, row) => {
+    if (quiescing) return
     const s = states.get(key)
     if (s) { s.restarted = false; s.gone = undefined }
     emit({ type: 'launch-first-waiting', key, sessionId: row.session_id ?? '', at: clock.now() })

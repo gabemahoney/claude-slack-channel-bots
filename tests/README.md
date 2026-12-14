@@ -657,6 +657,8 @@ tests/
                                    # same-store stopped joint install of PACKAGE_TGZ + exact RC client/runtime;
                                    # own-value resumes/coverage, isolated missing-key refusal, confirmation-only
                                    # restoration and same-Conversation refused-time FIFO receipts; gate evidence records each RC run
+    test-76-fmk-typed-shutdown.sh  # Lane 1, real server/AD with stub workers: bounded Typed shutdown settling, timeout retention,
+                                   # exact restart redelivery/FIFO and zero shutdown calls for the empty peer
     lib/
       membership-load.sh           # selected strict/open fault group, fresh 100,000-join cases and unchanged per-case verdicts
       shared-channel-recovery.sh   # independent production-path setup, observations and cumulative recovery closure
@@ -666,6 +668,7 @@ tests/
       scenario.sh                  # shared helper sourced by Test 0 and Tests 5 onwards; SCENARIO_START_ENV supplies fake-only start overrides (see Scenario helper below)
     fixtures/
       agent-delivery-switch.ts     # import-safe switch evidence and guarded image executor; shared queue/stub audits, no pane parsing
+      typed-shutdown-proof.ts      # Test 76 queue/worker/shim metadata oracle, run with Bun; exact draft/FIFO/shutdown assertions
       agent-delivery-upgrade-case.ts # marker-first adapter: frozen identity, source check, read-only materializer and bridge-owned runtime settings
       displayed-states.ts          # current packed poller/engine; legacy installed-module normalization for teardown; real AD/hook controls
       covered-regression-assertions.ts # pure bound Result, retained abandonment and unrelated-session observers; image-only CLI

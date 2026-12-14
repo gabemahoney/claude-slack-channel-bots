@@ -16,6 +16,10 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
 
 - Release operators: `/publish prepare` now runs `SR-2.8` before Phase 1 preflight and requires an unsandboxed shell with Docker daemon access. Prepare requires the pinned base to exist; `/ci` may still build an absent base. `BASE_RECORD_READ_FAILED` now names the image, operation and cause, with distinct Docker-unreachable and "base image absent; build it" recovery; see [the pinned-release check](docker/README.md#pinned-agent-director-release-check) (b.htp).
 
+### Fixed
+
+- Signal shutdown now gives already-typed queued messages one shared window of up to three seconds for a guarded Enter before connections close, including the server stop before `stop --stop-bots` and `clean_restart --server`. Unsubmitted work stays queued for receipt checks and redelivery after restart. The metadata-only `typed-shutdown-settle` lines report the attempt; shutdown waits for no whole turn (b.63q).
+
 ---
 
 ## 0.19.5 (2026-12-13)

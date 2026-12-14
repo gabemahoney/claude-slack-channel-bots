@@ -295,6 +295,11 @@ register_matcher_wakes() {
         [$s.hooks.FileChanged[]? | select(.hooks == []) | .matcher |
           select(type == "string" and startswith("/"))] | unique[] | . + "\u0000"' 2>/dev/null)
 }
+# Test 76's uncovered exit-on-pause worker uses the registered state hooks
+# too. Its opt-in must fail at startup rather than silently publish no state.
+if [[ "${MODE}" == "${MODE_EXIT_ON_PAUSE}" && -f "${STUB_DIR}/stub-claude-shutdown-draft" ]]; then
+    [[ -n "${SETTINGS_JSON}" ]] || stub_self_exit hook-settings 1
+fi
 if [[ -n "${SETTINGS_JSON}" ]]; then
     if jq -nj --argjson s "${SETTINGS_JSON}" --arg ev SessionStart \
         "${HOOK_ARGV_JQ}" > "${HOOK_FILE}" 2>/dev/null; then
@@ -311,6 +316,8 @@ if [[ -n "${SETTINGS_JSON}" ]]; then
         COVERED=1
         stub_arm_exit_record
         register_matcher_wakes
+    fi
+    if (( COVERED )) || [[ "${MODE}" == "${MODE_EXIT_ON_PAUSE}" && -f "${STUB_DIR}/stub-claude-shutdown-draft" ]]; then
         for event in UserPromptSubmit Stop; do
             jq -nj --argjson s "${SETTINGS_JSON}" --arg ev "${event}" "${HOOK_ARGV_JQ}" > "${HOOK_FILE}" || stub_self_exit hook-settings 1
             case "${event}" in
@@ -501,6 +508,12 @@ display_controls() {
                 mv -f -- "${DISPLAY_CURSOR}.$$" "${DISPLAY_CURSOR}" || stub_self_exit cursor 1
         fi
         case "${command}" in
+            draft-snapshot)
+                # Test 76's append-accurate shell composer, never a native TUI
+                # observation. Record hashes/length only, including partial text.
+                [[ -f "${STUB_DIR}/stub-claude-shutdown-draft" ]] || stub_self_exit control 1
+                stub_lifecycle_record draft-snapshot "${composer}"
+                ;;
             working)
                 # A registered-hook state fixture, not native input or a
                 # receipt. Used by the legacy normalization-only consumer.
@@ -569,6 +582,9 @@ display_controls() {
                 if (( DISPLAY_STOP_DUE != 1 )) && [[ -z "${DISPLAY_AGENT_ID:-}" || -z "${DISPLAY_HOOK_PIDS[1]:-}" ]]; then stub_self_exit control 1; fi
                 DISPLAY_STOP_DUE=0
                 display_payload Stop
+                if [[ -f "${STUB_DIR}/stub-claude-shutdown-draft" ]]; then
+                    display_record shutdown-waiting-hook-start Stop
+                fi
                 fire_hooks "${STOP_HOOKS[@]}"
                 display_record "${command}" Stop
                 ;;
@@ -1045,6 +1061,14 @@ take_in() {
             fi
             append_user_receipt "${line}"
             local receipt_rc=$?
+            if [[ -f "${STUB_DIR}/stub-claude-shutdown-draft" ]]; then
+                # Receipt is immediate; the simulated turn deliberately never
+                # ends. stop-bots must pause without waiting for a whole turn.
+                DISPLAY_STOP_DUE=1
+                display_payload UserPromptSubmit
+                fire_hooks "${PROMPT_HOOKS[@]}"
+                display_record shutdown-turn UserPromptSubmit
+            fi
             if (( ${COVERED_TAKING:-0} )); then
                 (( receipt_rc == 0 )) || stub_self_exit fixture-io 1
                 display_record ordinary-receipt none || stub_self_exit fixture-io 1
@@ -1259,6 +1283,7 @@ INPUT_LOOP_READY=1
 stub_native_ready
 while :; do
     if (( COVERED && REPORTED )); then display_controls; poll_wakes; fi
+    if (( ! COVERED && REPORTED )) && [[ -f "${STUB_DIR}/stub-claude-shutdown-draft" ]]; then display_controls; fi
     key=""
     if (( REPORT_DUE_MS > 0 )); then
         now_ms
@@ -1289,7 +1314,7 @@ while :; do
         (( COVERED )) || display_controls
         IFS= read -r -N 1 -t 0.1 key
         rc=$?
-    elif (( COVERED )); then
+    elif (( COVERED )) || [[ -f "${STUB_DIR}/stub-claude-shutdown-draft" ]]; then
         IFS= read -r -N 1 -t 0.1 key
         rc=$?
     else
