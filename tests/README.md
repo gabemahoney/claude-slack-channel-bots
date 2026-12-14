@@ -533,7 +533,7 @@ tests/
                                    # ~/.config/claude-slack-channel-bots. Each layout checks the files at the new directory, each old name a link to it (the
                                    # 0.15.0 link to ~/.config/cscb repointed straight at it), exactly the layout's `state-migrate:` lines and no state-migrate
                                    # warning, and that the CLI's `stop` finds the server
-    test-31-fmk-ack-burst.sh # /, exclusive performance guard; isolated test-1 + test-31 --exclusive scheduler job; fmk mode: explicit membership/readiness before 1,000 concurrent Slack events for one silent stub persona, every actual WebSocket ACK
+    test-31-fmk-ack-burst.sh # /, exclusive performance guard; test-31 last in the one --exclusive scheduler timing batch; fmk mode: explicit membership/readiness before 1,000 concurrent Slack events for one silent stub persona, every actual WebSocket ACK
                                    # within 3,000 ms of its pre-send monotonic timestamp; exactly 1,000 items remain outstanding with no typing, receipts or model calls
     test-32-fmk-real-order.sh      # real Claude: start-pass refusal while down, queued FIFO/faults/restart, 20-DM and strict/open thread-selected latency at 100,000 threads with two personas
     test-33-fmk-real-keys.sh       # swallowed text/Enter, repeated misses, unknown outcomes and 5,000-byte multipart recovery;
@@ -703,13 +703,17 @@ test-4, each when present; then every other script by ascending number, so
 test-12. Each shard runs test-1 first, then its assigned scripts in that
 order (see Script names, prerequisites and canonical order, and Sharding).
 Test-31 takes the exclusive performance guard after retiring test-1's
-baseline daemon; scheduler lane 1 gives test-1 + test-31 its own `--exclusive`
-job, including ad-gate. It appears in no ordinary scheduler shard.
+baseline daemon; scheduler kits put it last in the one `--exclusive` timing
+batch after test-1 and the bursts, including ad-gate.
+
+It appears in no ordinary scheduler shard.
 Test 69 follows Test 68 in canonical order and belongs to scheduler lane 1:
 no native model, burst driver or network install, and only universal test-1
 as a prerequisite. Its duration-table value of 180 seconds is an **unmeasured
 estimate**, allowing two production-timed receipt/retype windows, successor
-delivery and setup/cleanup. Replace it with the scheduler run's measurement.
+delivery and setup/cleanup.
+
+Replace it with the scheduler run's measurement.
 
 A new scenario script needs no runner edit, but this layout names every
 `tests/integration/test-*.sh` on disk and no other script:
@@ -3156,37 +3160,49 @@ absent from Lane 1; historical commits without Test 75 have an empty Local list.
 
 | Lane | Execution |
 |---|---|
-| Lane 1 | Scheduler no-model scripts, excluding bursts, native tests, test-13/test-47, test-75 and exclusive test-31. |
+| Lane 1 | Scheduler no-model scripts, excluding bursts, native tests, test-13/test-47, test-75 and batch-only test-31. |
 | Lane 2a | Existing scheduler native Claude/package-install lane, including test-13 and test-47. |
-| Exclusive | Scheduler test-1 then test-31, separately. |
-| Lane 2b | `sched-lanes`: 17 exclusive scheduler bursts, two at a time by default, plus operator-run test-41 on collab1. |
+| Lane 2b | `sched-lanes`: one exclusive 5-CPU batch, test-1 then 17 bursts ascending and test-31 last; operator-run test-41 on collab1. |
 | Heavy | `sched-lanes`: commit-derived Claude invocations on scheduler hosts plus commit-derived operator-run Codex trials on collab1. |
 | Local | Test 75 in one disposable-container `/ci` invocation; see Test 75 above. |
 
 Use the [scheduler lanes](../docker/README.md#the-scheduler-lanes-lane-2b-and-the-heavy-run) instructions for submission, operator handoff,
 resume and `merge DIR`. The main driver never uses SSH. A missing or failed
-collab1 part prevents PASS. Its runners need no Claude key, and the remote
+collab1 part prevents PASS.
+
+Its runners need no Claude key, and the remote
 helper refuses any Claude environment variable or `GH_TOKEN`. Every workload
 belongs to one lane, with unchanged assertions,
 trial counts and pass rules. The kit does not execute `otherLanes` entries;
-`merge DIR` alone neither runs Local Test 75 nor establishes its pass. Retain
+`merge DIR` alone neither runs Local Test 75 nor establishes its pass.
+
+Retain
 its separate same-commit script list, runtime/package/client identities,
 SELECTIVE verdict and evidence in the complete-population accounting alongside
-Lane 1, Lane 2a, exclusive Test 31 and the kit parts. Keep the original local reference runners.
+Lane 1, Lane 2a and the kit parts (including Test 31 in the batch). Keep the original local reference runners.
 
-Burst isolation defaults to `exclusive-parallel`: two unpinned exclusive
-bursts, with host placement owned by jobsched. Run 4's measured burst times
-plus test-1 and image builds give about 1 h 44 min in submission order on
-two hosts; heavy job-2 (about 1 h 47 min in run 4) runs alongside on the
-remaining host. Queueing behind other bots and host draining add time.
-Run 2's test-58 store p99 failure (92.07 ms against 50 ms) under co-tenancy
-motivates exclusivity without changing thresholds or deadlines; test-44's
-1,755 s is comparable to its measured local 1,718.6 s and shows no slowdown.
-Bursts use `--exclusive` because a host mutex would not exclude other bots'
-jobs. Exclusivity covers this scheduler's jobs, not unrelated processes or
-storage shared across hosts. The linked scheduler-lanes mode table describes
-`exclusive-serial`, pinned `exclusive-per-host` and `shared-per-host` as well;
-queue wait does not consume the run timeout.
+Leads must run scheduler bursts only through the exclusive batch kit:
+`sched-lanes`, or the AD gate kit for AD release gates. No ad hoc scheduler
+burst submissions, non-exclusive 5-CPU burst jobs or separate test-31 jobs.
+Full kit PASS requires every burst and test-31; selected runs cover only the
+requested scripts, normalized into one `sel-bursts` batch with ACK last.
+
+
+Burst isolation defaults to `exclusive-serial`, with one batch outstanding
+through queueing and execution. Other exclusive spellings remain placement
+aliases; `shared-per-host` timing submissions are refused. Scheduler evidence
+must confirm actual exclusivity at merge.
+
+Exclusivity covers this scheduler's
+jobs, not unrelated processes or storage shared across hosts.
+
+The define-bug probes ran two batches in 49 and 57 minutes. No single-batch
+runtime measurement exists yet; those two-batch results do not predict this
+gate's wall time. Queueing, builds and host draining add time; queue wait does
+not consume the run timeout.
+
+See the linked kit procedure for resources,
+summed deadlines and old-run refusal.
 
 Leave `CSCB_TEST_DIAGNOSTICS` unset for gate measurements. Retain each lane's
 script list, commit, diagnostic state, actual verdict and run evidence.
@@ -5851,9 +5867,11 @@ transcript tag before cleanup.
 ### Slack acknowledgement burst
 
 `test-31-fmk-ack-burst.sh` runs through CI containers with an exclusive
-performance guard under `/ci`, or test-1 + test-31 alone in a scheduler
-`--exclusive` job. It uses no burst driver. It has one silent
-stub bot and production delivery timers. It submits 1,000 distinct events
+performance guard under `/ci`, or last in the kit's one `--exclusive`
+scheduler timing batch after test-1 and the bursts. It uses no burst driver.
+It has one silent stub bot and production delivery timers.
+
+It submits 1,000 distinct events
 concurrently, without waiting for an ACK between submissions. Each has a
 unique envelope ID and event ID; the intended channel/timestamp set must
 match all 1,000 durable acceptances exactly. Before submission, explicit

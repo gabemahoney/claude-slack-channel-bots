@@ -71,7 +71,7 @@ export function mergeVerdict(output: string, plan: Plan, evidence: Evidence[], m
   const reasons: string[] = [], results: Record<string, MatrixResult[]> = {}
   const chosen = selectedJobs(plan)
   const jobs = plan.selection ? chosen : plan.jobs.filter(job => job.executor === 'scheduler')
-  const outcomes: Record<string, Outcome> = Object.fromEntries([...plan.jobs, ...(plan.selectedHeavyJobs ?? [])].map(job => [job.key, 'not selected']))
+  const outcomes: Record<string, Outcome> = Object.fromEntries([...plan.jobs, ...(plan.selectedBurstJob ? [plan.selectedBurstJob] : []), ...(plan.selectedHeavyJobs ?? [])].map(job => [job.key, 'not selected']))
   const parts: Record<string, Outcome> = Object.fromEntries(PARTS.map(p => [p, plan.selection && !chosen.some(job => job.part === p) ? 'not selected' : 'PASS']))
   try { assertCoverage(plan, modules); assertSelection(plan, modules) } catch (error) { reasons.push(planningRefusalReason(error) ?? 'preparation/resume failed'); for (const p of PARTS) parts[p] = 'FAIL' }
   const seenIds = new Set<string>()

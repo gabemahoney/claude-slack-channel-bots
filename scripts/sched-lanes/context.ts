@@ -218,7 +218,7 @@ export function prepareContexts(tree: string, output: string, plan: Plan): Recor
     const heavy = image === 'heavy' ? readFileSync(join(tree, 'docker/Dockerfile.real-agent'), 'utf8') : null
     const dockerfile = imageDockerfile(base, lane, heavy, plan.commit, plan.candidate, image)
     writeFileSync(join(ctx, 'Dockerfile'), dockerfile)
-    const catalog = [...plan.jobs, ...(plan.selection ? selectedJobs(plan).filter(job => job.matrix) : [])]
+    const catalog = [...plan.jobs, ...(plan.selection ? selectedJobs(plan) : [])]
     for (const job of catalog.filter(j => j.executor === 'scheduler' && (j.matrix ? 'heavy' : 'lane') === image)) {
       // Full commit + part cannot fit jobsched's 40-character name limit.
       const jobDockerfile = plan.candidate ? imageDockerfile(base, lane, heavy, plan.commit, plan.candidate, job.key) : dockerfile

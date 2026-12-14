@@ -5678,37 +5678,53 @@ Gate validation requires the ordered nine-slug prefix plus safe, unique
 extras, with exactly one matching archived integration basename per slug.
 `assertCoverage` rebuilds that filename view from the full Plan's lane
 partition, independently of matrix rows. Counts grow with the validated
-inventory while the full Plan keeps 22 jobs; accepted nine-slug plans,
-contexts and submission commands retain their bytes.
+inventory while the full Plan keeps six jobs: one scheduler `bursts` batch,
+three scheduler Claude jobs and two collab1 jobs.
 
-`context.ts` packs that archive and hashes the generated image contexts.
-`scheduler.ts` owns durable submit intents and returned job IDs in
-`jobs.json`, together with package identity and burst canaries. A lost
-submit reply retains an uncertain intent; resume never submits it again.
-`burstIsolation` records the run's selected scheduling policy. The default
-`exclusive-parallel` submits at most `BURST_PARALLEL_LIMIT` unpinned exclusive
-bursts (configured hosts minus one, currently two), matching jobsched's
-exclusive reservation/active-job cap when all configured hosts are reachable.
-Jobsched prefers an empty host, otherwise reserves and drains one. Each burst
-keeps its slot through queueing and execution, and records the configured
-actual host when completion is observed. An unconfirmed remote stop keeps
-its slot held; two non-terminal bursts reporting the same host are an error.
-`exclusive-serial` retains one unpinned slot. Per-host modes retain separate
-host lanes, with or without exclusivity; heavy jobs stay non-exclusive.
-`BURST_HOST_MUTEX` stays null because a host mutex would not exclude other
-bots' jobs. Exclusivity covers this scheduler's jobs, not unrelated processes
-or storage shared across hosts. Resume rejects a changed
-mode, while explicit merge validates the saved mode (legacy records mean
-`shared-per-host`) without rewriting state.
-`sched-lanes.ts` verifies the archive, kit, contexts and plan before resume,
-collects completed job evidence and writes the combined verdict.
-An explicit merge may use a changed kit after all recorded jobs and intents
-are confirmed terminal; it preserves `jobs.json`, retains the archive and
-evidence checks, and records the original and merging kit hashes.
-It withholds that verdict while any recorded job is non-terminal or cannot
-be queried, or a submit intent is unconfirmed. Such a run reports
-`INCOMPLETE` with exit 2 and preserves its resumable state; terminal build
-failures release their host lane but still fail the final verdict.
+The batch runs test-1,
+17 bursts ascending and test-31 last, with 5 CPUs, 2 GiB memory, 20 GiB disk
+and 1 GiB output. Its duration sum feeds the archived timeout formula.
+Selection keeps the full inventory and stores one `selectedBurstJob` with
+key `sel-bursts`, only requested timing workloads and a recomputed estimate.
+
+`context.ts` packs the archive and hashes generated image contexts.
+`scheduler.ts` owns durable submit intents and returned IDs in `jobs.json`,
+with package identity and a canary per batch key. A lost submit reply retains
+an uncertain intent; resume never submits it again.
+
+`burstIsolation` defaults to `exclusive-serial` with one outstanding batch.
+The other exclusive spellings remain placement aliases, while shared timing
+submission is refused. Jobsched owns placement and host draining.
+
+Queued
+batches and uncertain remote stops retain the slot; merge validates actual
+`exclusive: true` and configured host identity against the saved record.
+Heavy jobs stay non-exclusive. `BURST_HOST_MUTEX` stays null because it
+cannot exclude other bots' jobs; exclusivity covers this scheduler's jobs,
+not unrelated processes or storage shared across hosts.
+
+`sched-lanes.ts` verifies the archive, kit, contexts and plan before resume.
+It refuses old seventeen-burst-job run directories before status collection
+or report replacement; finish those with their original kit. Compatible
+batch runs may be merged by a later kit after every job is terminal and
+intent confirmed, preserving `jobs.json` and recording both kit hashes.
+
+Resume rejects a changed isolation spelling or kit. Non-terminal/unqueryable
+jobs or uncertain submit intents withhold the verdict (`INCOMPLETE`, exit 2);
+terminal build failures release the slot but fail the verdict.
+
+The AD gate separately merges all selected timing units into one exclusive
+5-CPU batch per release/role, test-1 first and ACK last. One invocation-wide
+slot spans candidate/reference roles and queued/saved jobs; ordinary shards
+retain their concurrency. Actual exclusivity and 5 CPUs are provenance
+requirements.
+
+Before timing submissions, `ad-gate.ts` hashes the complete regular archived
+runner and admits only a SHA-256 in frozen `REVIEWED_TIMING_RUNNER_SHA256`.
+Missing, non-regular, unreadable and unknown runners are refused with version
+and observed hash (or `unavailable`), without patching the archive or creating
+a separate ACK job. Supporting another implementation requires complete-runner
+review before adding its hash; matching source snippets is insufficient.
 
 `planningRefusalReason` admits only exact complete messages from
 `PLANNING_REFUSALS` in `plan.ts`, returning the stored kit literal. The
@@ -5763,15 +5779,19 @@ the runner's process group at that deadline, then attempts evidence collection
 and reports `SCHED-LANES-HEAVY FAIL`. `context.ts` stages this deadline-aware entry only
 in selected-heavy contexts; full-run and lane context bytes remain unchanged.
 
-Burst files retain the reference runner's shard layout. `integrity.ts`
-applies the archived runner's retained-file and coverage checks against
-persisted expectations, including one dependency set and canary isolation
-across jobs. `verdict.ts` joins those checks with scheduler state/caps/OOM,
-lane summaries and the matrix's invocation assertions. For bursts, execution
-and final evidence validation share the persisted isolation/host/mutex placement
-check, including direct and proof-only merges. Container creation,
-isolation and per-job image ownership belong to jobsched; this boundary
-never consumes raw Docker inspection. Missing or partial evidence fails.
+The timing batch retains the reference runner's shard layout. `integrity.ts`
+requires the expected canary and package hash, complete script evidence and
+a well-formed dependency fingerprint. With one timing batch, the fingerprint
+has no independent expected-value or peer-equality check; heavy jobs are not
+peers in the generic cross-job comparisons.
+
+`verdict.ts` joins retained-file checks with scheduler state/caps/OOM, lane
+summaries and the matrix's invocation assertions. Execution and final evidence
+validation share the persisted isolation/host/mutex placement check, including
+direct and proof-only merges. Missing or partial evidence fails.
+
+Container creation, isolation and per-job image ownership belong to jobsched;
+this boundary never consumes raw Docker inspection.
 
 `collab1-part.ts` is a separate operator-only SSH/SCP entry. Its remote
 helper runs the reference test-41 and Codex-only runners sequentially with

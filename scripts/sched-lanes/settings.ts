@@ -6,11 +6,12 @@ export const BOT = 'horde_dev_claude_slack_channel_bots'
 export const BURST_HOSTS = ['gmahoney-test', 'gmahoney-test2', 'gmahoney-test3'] as const
 // A host mutex would not exclude other bots' jobs; bursts use host exclusivity.
 export const BURST_HOST_MUTEX: string | null = null
-// Jobsched caps exclusive reservations plus active jobs at reachable hosts minus one.
-export const BURST_PARALLEL_LIMIT = BURST_HOSTS.length - 1
+// One timing batch per run; jobsched separately owns its global host limit.
+export const BURST_PARALLEL_LIMIT = 1
 export type BurstIsolation = 'exclusive-parallel' | 'exclusive-serial' | 'exclusive-per-host' | 'shared-per-host'
-// Jobsched places concurrent exclusive jobs on separate hosts, preferring empty ones.
-export const BURST_ISOLATION: BurstIsolation = 'exclusive-parallel'
+// Parallel and pinned exclusive spellings remain placement aliases for one batch.
+// The shared spelling is read for diagnosis only; timing submission refuses it.
+export const BURST_ISOLATION: BurstIsolation = 'exclusive-serial'
 export const CLAUDE_SECRET = 'env:ANTHROPIC_API_KEY:CI_ANTHROPIC_API_KEY'
 export const CODEX_HOST = 'gmahoney-collab1'
 export const CODEX_MODEL = 'gpt-6.1-sol'

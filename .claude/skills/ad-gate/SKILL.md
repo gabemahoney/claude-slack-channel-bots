@@ -41,7 +41,7 @@ bun scripts/ad-gate/ad-gate.ts --candidate-dist DIR --candidate-version X.Y.Z --
 | `--reference-tag vX.Y.Z` | The reference AD release. Default: the host's `agent-director version`. It must be tagged in the AD checkout and differ from the candidate's version |
 | `--cscb-version X.Y.Z` | A CSCB release to gate; repeatable. Default: npm's `latest`. Naming any replaces the default, so also name the latest release's version to keep it |
 | `--channel ID` | The Slack channel for the scheduler's job notices. Required |
-| `--shards N` | Each release's candidate shard count, 1 to 6. Default: whichever of 4–6 has the shortest estimated finish time on the scheduler's free slots at submission, shared by all releases; ties use fewer jobs. The estimate omits burst serialization (see [Shard choice](#shard-choice)). Overrides the slot reading. Reference subsets use N when given, otherwise up to 6 |
+| `--shards N` | Each release's candidate shard count, 1 to 6. Default: whichever of 4–6 has the shortest estimated finish time on the scheduler's free slots at submission, shared by all releases; ties use fewer jobs. The estimate reserves one slot for serialized timing work (see [Shard choice](#shard-choice)). Overrides the slot reading. Reference subsets use N when given, otherwise up to 6 |
 | `--out DIR` | Where the contexts, evidence and verdict go. Required. New or empty, unless `--resume`. Outside the CSCB checkout: what it holds is evidence, never tracked |
 | `--durations FILE` | Measured times (`script<TAB>seconds`, the duration table's header first), overriding the tag's `tests/ci-durations.tsv`: an earlier gate's `measured-durations.tsv` |
 | `--only SCRIPT` | Verification only: run this script (`test-<n>` or its file name), its prerequisites and test-1; repeatable. Never a release verdict |
@@ -65,26 +65,36 @@ downgrade fixture: test-47's install warmed in testuser's bun cache and
 proved offline (--offline, and with the network blocked)` (see
 [The job image](../../../docker/README.md#the-job-image)).
 
-A shard gets 4 GiB and either 2 CPUs and the scheduler's read-only cgroup,
-or, as a burst-driver shard, `--cgroups writable` and the tag's own CI
-burst-shard CPUs (`CPUS_PER_SHARD + DRIVER_CPUS` from its
-`scripts/ci-run.ts`: 4 for v0.19.1, 3 for v0.19.0), recorded as the
-manifest's `burst_driver`. A burst-driver shard is one holding a
-burst-driver script (test-44, 45, 48 and 51–64 at v0.19.1) of a tag whose
-entrypoint splits the driver's CPU (v0.19.0 on); no other shard gets
-`--cgroups writable`.
+Each release/AD role with timing work has one exclusive 5-CPU batch: test-1,
+selected bursts in canonical order, then test-31 last when selected. Ordinary shards
+retain 2 CPUs and read-only cgroups. Every shard gets 4 GiB and 20 GiB disk;
+timing batches also request `--out-max 1g`.
 
-At v0.19.x the burst scripts take about a third of the tag's measured time, so every planned shard holds one in practice: a full
-gate's candidate shards all run as burst-driver shards (six planned shards
-at v0.19.1, each with 4 CPUs, submitted serially), and so does each reference
-shard holding a burst script; only an `--only` subset or a reference rerun
-without them gets 2-CPU shards.
+A burst-bearing batch gets
+`--cgroups writable` only when the tag declares a driver split.
 
-The scheduler admits jobs by slot and memory, not CPUs: `--cpus` caps each
-container's CPU time and reserves nothing, so shards can contend for the
-host's CPUs. The dry run's plan marks a burst-driver shard `, burst driver
-(<n> CPUs, cgroups writable)`, and `report.md`'s shard table and
-`verdict.json`'s `jobs` show each shard's `cpus` and `cgroups`.
+The manifest's historical `burst_driver` CPU counts (3, 4 or 5) remain facts
+about the tag; actual timing jobs always request 5. Declarations above 5
+are refused. `report.md` and `verdict.json`'s `jobs` show actual CPUs,
+cgroups and exclusivity.
+
+Missing/unrecognized exclusivity is null/unknown;
+timing provenance requires `exclusive: true` and exactly 5 CPUs.
+
+Timing qualification uses the frozen whole-file SHA-256 allowlist
+`REVIEWED_TIMING_RUNNER_SHA256` in `scripts/ad-gate/ad-gate.ts`. Its one entry,
+`1632fab888035df0375b3752ee0abbb3a4af5ada73198735f4d049a6d738a5c1`, covers
+v0.19.2–v0.19.5 and current main. Missing, non-regular, unreadable or unknown
+archived runners are refused before submission with `unsupported test-31 ACK
+batch`, the version and observed hash (`unavailable` when no hash can be read).
+
+Review the complete runner implementation before adding its hash; matching
+snippets is insufficient. A maintained unit test pins the repo's runner hash
+to the allowlist, so every PR changing `tests/runner.sh` requires runner review
+and a hash update. Never patch archived tests or split ACK into another job.
+
+This qualification also applies to burst-only selections; ordinary-only
+selections need no timing qualification.
 
 `--cgroups writable` needs Docker Engine 28+ on the scheduler's host. On an
 older host the scheduler rejects the job after its build
@@ -92,7 +102,9 @@ older host the scheduler rejects the job after its build
 `scheduler-state` reason, `job <id> ended rejected`, and `verdict.json`'s
 `jobs[].reason` holds the scheduler's `writable cgroups require Docker
 server 28.0+; version <v>`. A burst-driver shard run with a read-only cgroup
-fails its scripts' `driver-cpu` verdict as `missing`. Either way, fix the
+fails its scripts' `driver-cpu` verdict as `missing`.
+
+Either way, fix the
 host; never drop the scripts. A writable cgroup would let a job rewrite its
 own limits, so the scheduler's supervisor stops any job that changes its
 container cgroup's own `memory.max`, `memory.swap.max`, `cpu.max` or
@@ -102,9 +114,11 @@ run is cut short, so the gate FAILs that shard, and `verdict.json`'s
 only on its child groups `shard/server` and `shard/driver`, never on the
 container's own cgroup, the only one the supervisor watches; so that
 outcome means a changed entrypoint or test wrote one of the container's
-own limit files: fix that, never the check. The manifest's burst CPUs may
-be at most 8, the scheduler's `--cpus` maximum; a tag asking more cannot
-be gated on this scheduler. See
+own limit files: fix that, never the check.
+
+The manifest's burst CPUs may
+be at most the approved timing-batch size of 5; a tag asking more cannot
+be gated with this kit. See
 [Resources and wall time](../../../docker/README.md#resources-and-wall-time).
 
 ## What a release gate runs
@@ -112,17 +126,22 @@ be gated on this scheduler. See
 - **The latest CSCB release only by default.** Repeat `--cscb-version` to
   gate several releases: ordinary candidate shards run concurrently as slots
   allow; available shards are submitted longest first across releases.
-- **One burst slot across releases and roles.** Burst shards are submitted
-  serially across candidate and reference roles; a queued or running burst
-  job holds the slot until it ends. `--resume` keeps recorded job IDs and
-  their slot ownership. This driver's submission follows the testing guide's
-  [burst-storage isolation rule](../../../docs/testing-guide.md#thread-memory-performance-runs);
-  it provides no host pinning or exclusion of unrelated workloads.
+- **One timing batch per release/role, one invocation-wide slot.** A queued
+  or running batch holds the slot until it ends, across candidate/reference
+  roles and every release. `--resume` keeps saved job IDs and slot ownership.
+  A default passing gate has one timing admission; R releases need at most
+  R + F, with F ≤ R reference batches for failed timing work.
+
+  Host exclusivity
+  covers this scheduler's jobs, not unrelated processes or shared storage.
+  Leads must use this kit for AD release-gate bursts; no ad hoc/shared burst
+  submissions or separate ACK job. Follow the
+  [burst-storage isolation rule](../../../docs/testing-guide.md#thread-memory-performance-runs).
 - **The reference only on a candidate failure.** A passing candidate never
   prepares or runs the reference. When candidate scripts fail, the driver
   prepares that release's reference as soon as its candidate is judged,
   while other releases' jobs can keep running. It submits the reference
-  under the same burst-slot rule and runs just the failed scripts and their
+  under the same timing-slot rule and runs just the failed scripts and their
   prerequisites; each failure must fail there too for the gate to pass.
 - **`--only` and `--inject-fail` runs are never release verdicts.** Their
   pass is `NON-RELEASE PASS`, exit 3; every verdict line, `report.md` and
@@ -146,15 +165,13 @@ downloads every input, so give the Bash call a 10-minute `timeout`.
 
 - Check the `ad-gate: shards:` line (see [Shard choice](#shard-choice)),
   then `ad-gate: CSCB <v> candidate: <n> scripts in <k> shard(s)` and one
-  `s<k>: ~<seconds> s[, filter regression][, burst driver (<n> CPUs, cgroups writable)]: <scripts>` per shard. With
-  measured durations and six free slots, CSCB 0.18.6 plans 33 scripts in six
-  shards of about 28 min.
+  `s<k>: ~<seconds> s[, filter regression][, exclusive timing batch (5 CPUs[, cgroups writable])]: <scripts>` per shard. Confirm test-1 first and test-31 last in the timing batch.
 - The commands follow `ad-gate: dry run: <n> candidate submit command(s)
   across <R> release(s), longest first; nothing is submitted:` (one line).
-- Check the `ad-gate: burst shards run one at a time across releases and
+- Check the `ad-gate: exclusive timing/burst batches run one at a time across releases and
   candidate/reference roles (queued jobs included):` notice and its shard
   names (or `none in this candidate plan`). The printed submit commands
-  include later burst shards whose submission waits for the slot.
+  include later timing batches whose submission waits for the slot.
 - Exit 0: clean. Exit 1: `ad-gate: CSCB <v> manifest problem:` lines name
   inputs that differ from the manifest or the tag; fix them before any real
   run. Exit 2 or 64: see [Exit codes](#exit-codes).
@@ -169,15 +186,17 @@ again at submission and may plan a different count. Every other option must
 be exactly the dry run's. To skip the dry run, give the command without
 either flag and a new, empty `--out`.
 
-The driver blocks for the whole gate. Its slot-based shard-choice estimate
-omits burst serialization; a burst-bearing gate's elapsed script time
-includes the sum of its serial burst-shard durations. Build, setup, queueing
-and any reference work add time.
+The driver blocks for the whole gate. Its approximate script-time estimate
+includes serialized timing work; builds, repeated shard bootstraps, filter
+overhead, queueing and reference work add time. See [Shard choice](#shard-choice).
 
-Historically, AD 0.17.5 against CSCB 0.18.6 took 59.5 min with queueing,
-with shard runs of 28.5–29.8 min; about 30 min without queueing was inferred.
-See [Resources and wall time](../../../docker/README.md#resources-and-wall-time)
-for that run's conditions.
+No single-batch gate measurement exists yet. Define-bug's two probe batches
+ran 49 and 57 minutes; they do not measure this gate's wall time. The timeout
+formula remains ⌈(2 × expected seconds + 1800) ÷ 60⌉ minutes, with a runner
+deadline 600 seconds earlier: 9,530 seconds gives 348 minutes and 20,280
+seconds.
+
+See [Resources and wall time](../../../docker/README.md#resources-and-wall-time).
 
 Launch it as a background task (Claude Code: the Bash tool's
 `run_in_background: true`), with its output in a log beside `--out`, never
@@ -209,15 +228,32 @@ jobs count because the scheduler is FIFO. The driver chooses 4–6 candidate
 shards per release to minimise the estimated time for all releases sharing
 those slots, with fewer jobs on a tie.
 
-`fastestShardCount` estimates slot rounds without accounting for burst
-serialization. A release with fewer scheduling units uses fewer shards;
-`--durations` balances the work and sizes the estimate.
+`fastestShardCount` counts unique ordinary plus timing work for every release,
+with bootstrap counted once. It sums timing work across releases into one
+reserved slot and balances ordinary shards on the remaining slots. With one
+effective free slot all work is serial; the estimate never falls below the
+summed timing work.
 
-The slot-based log line is one line:
+This is an approximate script-time estimate, excluding builds, repeated shard
+bootstraps, filter overhead, queueing and reference work. Ordinary work is
+modeled as balanced pieces, not indivisible prerequisite units or exact
+scheduler dispatch. For the real inventory, four free slots choose four
+shards and estimate 9,530 s (158.8 min) for one release or 19,060 s (317.7 min)
+for two.
+
+A timing batch reserves one requested shard, and mixed `--shards 1` needs two
+jobs. Subsets include only selected roots and prerequisites, without adding
+ACK; `--durations` balances the work and sizes the estimate.
+
+For a timing-bearing plan the slot-based log line is one line:
 
 ```text
-ad-gate: shards: <N> candidate shards per release, from <free> free scheduler slots (<limit> slots, <active> active, <queued> queued at <ISO time>) shared by <R> release(s): an estimated <E> min (<J> jobs in <K> round(s) of <S> min; the longest release plans <W> min of scripts), the fastest of 4-6
+ad-gate: shards: <N> candidate shards per release, from <free> free scheduler slots (<limit> slots, <active> active, <queued> queued at <ISO time>) shared by <R> release(s): an estimated <E> min (<J> jobs; <T> min serialized timing work, reserving one slot; <K> ordinary round(s); the longest release plans <W> min of scripts), the fastest of 4-6
 ```
+
+Ordinary-only plans retain `<J> jobs in <K> round(s) of <S> min` in place of
+the timing/ordinary-round detail. `estimate.timingSeconds` is optional and
+records the summed serialized timing work when present.
 
 With `--shards`, it is `ad-gate: shards: <N> candidate shards per release,
 from --shards` (one line). Reusing a recorded choice adds
@@ -263,7 +299,7 @@ Each release's `<out>/cscb-<v>/verdict.json` holds the evidence:
 | `candidate.manifest`, `reference.manifest` | Every input's version and SHA-256 |
 | `manifestProblems` | Inputs, run.log manifests or job provenance that did not match |
 | `scripts` | Each planned script's outcome line per shard, on the candidate and the reference |
-| `jobs` | Per shard: job ID and name, state, exit, CPUs and cgroup setting, queue, build and run seconds, peak memory, OOM facts, context SHA-256 |
+| `jobs` | Per shard: job ID and name, state, exit, CPUs, cgroup setting and actual exclusivity, queue, build and run seconds, peak memory, OOM facts, context SHA-256 |
 | `firstSubmitAt`, `verdictAt`, `wallSeconds` | The wall time, first submit to verdict |
 
 A reason's `kind` names its rule: `manifest-mismatch`, `plan-coverage`,
@@ -361,9 +397,10 @@ runs. Rerun with `--resume`, or in a new `--out` when an option must change.
 | `prepare.sh failed for the <role> (exit <n>): <line>; see <path>/prepare.log` | Read `prepare.log` (a download, checksum or tag failed) and fix it. Rerun with `--resume`, or in a new `--out` when an option must change. A line naming `docker/Dockerfile.test.base` is about the downgrade fixture the tag pins (see [The job image](../../../docker/README.md#the-job-image)): a SHA-256 mismatch means npm serves another tarball than the pin, so report it; a tag with no single pin (any before v0.17.0) cannot be gated. A line naming `scripts/ci-run.ts` or `docker/entrypoint.sh` means the tag's burst-driver figures (`DRIVER_CPUS`, `CPUS_PER_SHARD`, `BURST_DRIVER_SCRIPTS`, `split_driver_cpu`) are missing, repeated or disagree: that tag cannot be gated; report it |
 | `planning the <role> for claude-slack-channel-bots <version>: <reason>` | For `"<name>" names no integration script of the tag` or `<file> cannot run in the gate: …`, correct `--only` in a new `--out`. For `the tag's prerequisite headers are refused: …` or `the tag has no test-1`, that release cannot be gated: report it |
 | `<context> holds no inputs/cscb-src/tests/integration: prepare.sh extracted no tests from the tag`, `the manifest <path> cannot be read: <reason>`, `the manifest <path> is not JSON: <reason>`, `the manifest <path> has no <cscb\|candidate\|cscb_downgrade> block`, `the manifest <path> has no valid burst_driver (null or {cpus, pattern}); …`, `the tag script <path> cannot be read: <reason>` or `the tag duration table <path> cannot be read: <reason>` | The context is incomplete: read `prepare.log`, then start a new `--out`. A context an earlier kit prepared has no `cscb_downgrade` block or no `burst_driver` |
-| `the manifest <path> asks <n> CPUs for a burst-driver shard, above the scheduler's maximum of 8: …` | The tag's `CPUS_PER_SHARD + DRIVER_CPUS` exceeds the scheduler's `--cpus` maximum, so a new `--out` would be refused the same way: that tag cannot be gated on this scheduler; report it |
+| `the manifest <path> asks <n> CPUs for a burst-driver shard, above the approved timing batch size of 5: …` | The tag's declared requirement exceeds the approved batch size; a new `--out` would be refused too. Report it; do not raise the cap |
+| `CSCB <v>: unsupported test-31 ACK batch; archived runner SHA-256 <hash or unavailable> is not a reviewed implementation: …` | Use an allowlisted release, or review the complete runner and then add its hash to `REVIEWED_TIMING_RUNNER_SHA256`. Missing/non-regular/unreadable files and unknown hashes are refused; matching snippets is insufficient. Never patch archived tests or submit ACK separately |
 | `the tag classifies burst-driver scripts by /<pattern>/, not the kit's /<pattern>/: …` | The tag's `BURST_DRIVER_SCRIPTS` differs from the kit's, so the kit cannot tell its burst-driver shards: report it; gate that tag with a kit whose pattern is the tag's |
-| `shard(s) <k> would need a timeout above jobsched's 12 h: use more shards or --durations` | Use more shards, or `--durations` with measured times |
+| `shard(s) <k> would need a timeout above jobsched's 12 h: use more shards or --durations` | For ordinary work, use more shards; use `--durations` only with measured times. Extra shards cannot split the one timing batch; report an oversized timing plan rather than submit ad hoc batches |
 
 ### The scheduler
 

@@ -6,6 +6,12 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
 
 ## Unreleased
 
+- Release operators: scheduler bursts now run only through the exclusive batch kits. `sched-lanes` runs `test-1`, all 17 bursts and `test-31` last in one 5-CPU job; selected timing work uses `sel-bursts`. Finish old seventeen-burst-job run directories with their original kit.
+
+  The AD gate uses one exclusive 5-CPU timing batch per release/role through one invocation-wide slot, checks actual exclusivity and retains up to 1 GiB of output. Timing qualification requires a complete runner SHA-256 in `REVIEWED_TIMING_RUNNER_SHA256`; supporting another runner requires full review and a hash update. Its approximate shard-choice estimate now includes serialized timing work.
+
+  The ACK limit remains 3,000 ms. See [scheduler lanes](docker/README.md#the-scheduler-lanes-lane-2b-and-the-heavy-run) and [the AD release gate](docker/README.md#the-ad-release-gate) (b.4uo).
+
 - Release operators: `/publish prepare` now runs `SR-2.8` before Phase 1 preflight and requires an unsandboxed shell with Docker daemon access. Prepare requires the pinned base to exist; `/ci` may still build an absent base. `BASE_RECORD_READ_FAILED` now names the image, operation and cause, with distinct Docker-unreachable and "base image absent; build it" recovery; see [the pinned-release check](docker/README.md#pinned-agent-director-release-check) (b.htp).
 
 ---

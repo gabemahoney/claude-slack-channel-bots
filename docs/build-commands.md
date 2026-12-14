@@ -22,17 +22,22 @@ Targeted tests: `bun test <paths>` for the test files covering what changed, wit
 
 The repo's [/ci skill](../.claude/skills/ci/SKILL.md) (`$ci` on Codex): Docker-sharded run of `tests/integration`. Never pass `ANTHROPIC_*` env to it; use `CI_ANTHROPIC_*`. For lane 2b and the heavy run on this shared box, use
 `bun scripts/sched-lanes/sched-lanes.ts <full-commit-sha> --output <new-dir>`.
+
 Require its `SCHED-LANES PASS` and `REAL-AGENT-VERDICT PASS` together with
-passing lane 1, lane 2a, exclusive test-31 and separate Local test-75 evidence
-at the same commit; missing lanes fail the combined check. Test 75 belongs
+passing lane 1, lane 2a and separate Local test-75 evidence
+at the same commit; missing lanes fail the combined check. Test-31 must pass
+last in the kit's exclusive timing batch; submit no separate ACK job. Test 75 belongs
 exactly once to `otherLanes.local`, outside Lane 1; the kit does not run it,
-and `merge DIR` alone establishes no Local pass. Retain its separate
+and `merge DIR` alone establishes no Local pass.
+
+Retain its separate
 verdict/package/runtime/client identities in the complete-population evidence;
 see [the Local invocation](../tests/README.md#two-lane-integration-procedure).
 Heavy counts derive from the commit's
 exported matrix constants, with the reviewed inventory floor and archived
 disk closure checked independently. Read the derived totals on the
 `REAL-AGENT-VERDICT` line and in `report.md`, `verdict.json` and `plan.json`.
+
 See [the scheduler contract](../docker/README.md#the-scheduler-lanes-lane-2b-and-the-heavy-run).
 The local runners remain references. The live Slack acceptance run is
 `/ci-live`, only when a task asks for it.
@@ -43,7 +48,8 @@ Candidate results are SELECTIVE/non-gate, with exit 3 for PASS or dry run,
 and collab1 Codex is not on the candidate. They never replace the ordinary
 release gate; merge reads the recorded candidate and refuses the option.
 
-For selected scheduler work, use run-only `--scripts N,...`, or pair
+For selected scheduler work, use run-only `--scripts N,...` (31 and bursts
+form one `sel-bursts` batch, ACK last), or pair
 `--claude-versions V1,V2` with `--heavy-scripts FILE,...`,
 `--ai-criteria N,...`, or both; see [per-script selection](../docker/README.md#per-script-selection).
 Selected PASS and dry runs exit 3 with SELECTIVE/non-gate results, including
