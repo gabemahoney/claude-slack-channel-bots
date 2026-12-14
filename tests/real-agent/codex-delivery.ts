@@ -271,17 +271,18 @@ function latchFatalOracle(error: unknown, oracleReason?: unknown): never {
   stage = fatalOracle.stage
   throw fatalOracle.error
 }
-async function poll<T>(step: string, check: () => Promise<T | undefined>, ms = 120000, scope: 'scenario' | 'cleanup' = 'scenario'): Promise<T> {
+async function poll<T>(step: string, check: () => Promise<T | undefined>, ms = 120000, scope: 'scenario' | 'cleanup' = 'scenario',
+  pollStage: string | null = scope === 'cleanup' && fatalOracle ? fatalOracle.stage : `${aiCase ? `${aiCase}-` : ''}${step}`): Promise<T> {
   if (scope === 'scenario') throwFatalOracle()
-  const pollStage = scope === 'cleanup' && fatalOracle ? fatalOracle.stage : `${aiCase ? `${aiCase}-` : ''}${step}`
-  stage = pollStage
+  // Diagnostic cleanup reads pass null to leave the scenario's stage untouched.
+  if (pollStage !== null) stage = pollStage
   const end = Date.now() + ms
   const retries = { ErrStoreBusy: 0, ErrCallTimeout: 0, ErrTmuxUnresponsive: 0 }
   let lastTransient: { error: unknown } | undefined
   try {
     while (Date.now() < end) {
       if (scope === 'scenario') throwFatalOracle()
-      stage = pollStage
+      if (pollStage !== null) stage = pollStage
       let result: T | undefined
       try {
         result = await check()
@@ -298,7 +299,7 @@ async function poll<T>(step: string, check: () => Promise<T | undefined>, ms = 1
       await Bun.sleep(250)
     }
     if (scope === 'scenario') throwFatalOracle()
-    stage = pollStage
+    if (pollStage !== null) stage = pollStage
     record('bound', { step, milliseconds: ms })
     if (lastTransient) throw lastTransient.error
     throw failure.harnessError('observation-bound-exceeded', {}, `${step}: observation incomplete within bound`)
@@ -359,8 +360,9 @@ async function retire(label: string) {
   await failureContext.adCall('kill', () => client.kill({ instance_id: instance }))
   await retired(instance)
   liveInstances.delete(instance)
-  await rollout()
-  record('retired', { label, instance, method: 'kill-and-find-missing', state: (await row()).state, retired: true })
+  await poll('retired rollout', async () => { await rollout(); return true }, 30000, 'scenario', `${label}-retire`)
+  const retiredRow = await poll('retired row state', row, 30000, 'scenario', `${label}-retire`)
+  record('retired', { label, instance, method: 'kill-and-find-missing', state: retiredRow.state, retired: true })
 }
 async function retired(id: string) {
   // AD 0.12 kill proves process exit but deliberately leaves the stored state.
@@ -715,7 +717,10 @@ try {
   // The shell's shared failure hook emits these only if the final status fails.
   const finalStates = []
   for (const id of liveInstances) {
-    try { finalStates.push({ instance: id, ...projectFailureState(await failureContext.adCall('get', () => client.get({ instance_id: id }))) }) }
+    try {
+      const result = await poll('final AD state', async () => ({ row: await failureContext.adCall('get', () => client.get({ instance_id: id })) }), 10000, 'cleanup', null)
+      finalStates.push({ instance: id, ...projectFailureState(result.row) })
+    }
     catch { finalStates.push({ instance: id, unavailable: true }) }
   }
   try { writeFileSync(join(paths.root, 'real-final-states.jsonl'), (finalStates.length ? finalStates : [{ unavailable: true }]).map(p => JSON.stringify(p)).join('\n') + '\n', { mode: 0o600 }) }

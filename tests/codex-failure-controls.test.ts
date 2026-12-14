@@ -36,7 +36,7 @@ import * as crashProtocol from './real-agent/codex-crash-barrier.ts'
 import { under, codexRetirementCheckpoint } from './real-agent/codex-guards.ts'
 import * as observation from './integration/fixtures/real-observations.ts'
 import { isAdErrorInstance } from '../src/ad-error-class.ts'
-import { assertNoLeak, LEAK_SENTINEL } from './test-helpers/credentials.ts'
+import { assertNoLeak, LEAK_SENTINEL, writtenFile } from './test-helpers/credentials.ts'
 
 const transport = {
   AgentDirectorError, ErrClientClosed, ErrBunVersionTooOld, ErrConsumerSignal,
@@ -200,7 +200,12 @@ describe('actual poll, row and rollout throw sites', () => {
       expect(r.elapsed).toBe(0)
     }
     function snapshotFailure(f: Fixture, r: Awaited<ReturnType<typeof capture>>) {
-      const disk = failureSnapshot.readCodexFailureSnapshot(join(f.root, 'failure-evidence/codex-failure-ai.json'))
+      const path = join(f.root, 'failure-evidence/codex-failure-ai.json')
+      assertNoLeak(writtenFile(path))
+      const raw = fs.readFileSync(path, 'utf8')
+      safeOutput(raw)
+      expect(raw).not.toContain(f.path)
+      const disk = failureSnapshot.readCodexFailureSnapshot(path)
       safeOutput(disk)
       expect(JSON.stringify(disk)).not.toContain(f.path)
       expect(disk.status).toBe('valid')
@@ -208,6 +213,114 @@ describe('actual poll, row and rollout throw sites', () => {
       expect(disk.value.failure).toEqual({ errorClass, reason, detail })
       return disk.value
     }
+    describe('round 3 retire reads', () => {
+      const sites = [
+        ['retired rollout', 2],
+        ['retired row state', 3],
+      ] as const
+      const cases = sites.flatMap(([step, first]) => retried.map(name => [step, first, name] as const))
+      const retireFunctions = ['poll', 'row', 'rollout', 'retired', 'retire']
+      const expectedRetired = { label: 'fixture', instance: 'cscb_synthetic', method: 'kill-and-find-missing', state: 'ended', retired: true }
+
+      test.each(cases)('%s recovers after rejection at get %i: %s', async (step, first, name) => {
+        const f = fixture(), error = adError(name)
+        let gets = 0, kills = 0, finds = 0
+        try {
+          f.row.state = 'ended'
+          const r = await capture(f, "aiCase = 'AI-AC15'; await retire('fixture')", {
+            functions: retireFunctions, deps: { client: {
+              kill: async () => { kills++ }, findMissing: async () => { finds++; return {} },
+              get: async () => { if (++gets === first) throw error; return f.row },
+            } },
+          })
+          expect(r.records.filter(v => v.label === 'failure'), 'retire must survive the first transient read rejection').toEqual([])
+          expect(r.exit).toBe(0)
+          expect(r.caught).toBeUndefined()
+          expect(gets).toBe(4); expect(kills).toBe(1); expect(finds).toBe(1); expect(r.elapsed).toBe(250)
+          expect(r.records.map(v => v.label)).toEqual(['ad-retry', 'retired'])
+          retryRecord(r, step, { [name]: 1 })
+          expect(r.records.find(v => v.label === 'retired')!.value).toEqual(expectedRetired)
+          expect(r.stdout.at(-1)).toBe(`recorded: codex-retired ${JSON.stringify(expectedRetired)}`)
+          expect(fs.existsSync(join(f.root, 'failure-evidence'))).toBe(false)
+        } finally { f.cleanup() }
+      })
+      test.each(cases)('%s bounds repeated rejections starting at get %i: %s', async (step, first, name) => {
+        const f = fixture()
+        let gets = 0, kills = 0, finds = 0, last: unknown
+        try {
+          f.row.state = 'ended'
+          const r = await capture(f, "aiCase = 'AI-AC15'; await retire('fixture')", {
+            functions: retireFunctions, deps: { client: {
+              kill: async () => { kills++ }, findMissing: async () => { finds++; return {} },
+              get: async () => { if (++gets >= first) { last = adError(name); throw last }; return f.row },
+            } },
+          })
+          expect(r.records.filter(v => v.label === 'bound'), 'first transient rejection must not bypass the bound').toEqual([
+            { label: 'bound', value: { step, milliseconds: 30000 } },
+          ])
+          expect(gets).toBe(first - 1 + 120); expect(kills).toBe(1); expect(finds).toBe(1); expect(r.elapsed).toBe(30000)
+          expect(r.caught).toBe(last); expect(r.stage).toBe('fixture-retire')
+          mapped(r, 'ad-get-failed', { adErrorClass: name })
+          expect(r.records.map(v => v.label)).toEqual(['bound', 'ad-retry', 'failure'])
+          retryRecord(r, step, { [name]: 120 })
+          snapshotFailure(f, r)
+        } finally { f.cleanup() }
+      })
+      const negatives = sites.flatMap(([step, first]) => ['ErrInternal', 'ad-row-identity-mismatch', ...(first === 2 ? ['rollout-record-damaged'] : [])].map(reason => [step, first, reason] as const))
+      test.each(negatives)('%s at get %i immediately rejects %s without retry', async (_step, first, reason) => {
+        const f = fixture(), error = adError('ErrInternal')
+        let gets = 0
+        try {
+          f.row.state = 'ended'
+          const offset = f.bytes().length
+          if (reason === 'rollout-record-damaged' && first === 2) fs.appendFileSync(f.path, '{' + wrongValue + '\n')
+          const r = await capture(f, "await retire('fixture')", {
+            functions: retireFunctions, deps: { client: {
+              kill: async () => {}, findMissing: async () => ({}), get: async () => {
+                if (++gets === first) {
+                  if (reason === 'ErrInternal') throw error
+                  if (reason === 'ad-row-identity-mismatch') return { ...f.row, cwd: wrongValue }
+                }
+                return f.row
+              },
+            } },
+          })
+          expect(gets).toBe(first) // one target read, after retirement and any earlier site
+          mapped(r, reason === 'ErrInternal' ? 'ad-get-failed' : reason,
+            reason === 'ErrInternal' ? { adErrorClass: reason } : reason === 'ad-row-identity-mismatch' ? { fields: ['cwd'] } : { offset })
+          noRetry(r)
+          snapshotFailure(f, r)
+        } finally { f.cleanup() }
+      })
+      test.each(sites)('%s at get %i lets a latched oracle win before retry sleep', async (_step, first) => {
+        const f = fixture(), error = adError('ErrStoreBusy'), fatal = new Error(wrongValue)
+        let gets = 0
+        try {
+          f.row.state = 'ended'
+          const r = await capture(f, "aiCase = 'AI-AC15'; await retire('fixture')", {
+            functions: retireFunctions, deps: { privateOracle: fatal, client: {
+              kill: async () => {}, findMissing: async () => ({}),
+              get: async () => { if (++gets === first) throw error; return f.row },
+            } }, setup: `const get = client.get;
+              client.get = async params => {
+                try { return await get(params) } catch (error) {
+                  stage = 'AI-AC15-original-oracle';
+                  try { latchFatalOracle(privateOracle, 'oracle-rejected') } catch {}
+                  throw error
+                }
+              };`,
+          })
+          expect(r.caught === fatal, 'the latched oracle must beat the AD get rejection').toBe(true)
+          expect(gets).toBe(first); expect(r.elapsed).toBe(0)
+          expect(r.stage).toBe('AI-AC15-original-oracle')
+          mapped(r, 'oracle-rejected')
+          expect(r.records.filter(v => v.label === 'bound' || v.label === 'retired')).toEqual([])
+          // Count recognised rejections, even when the oracle prevents sleep.
+          retryRecord(r, sites.find(([, position]) => position === first)![0], { ErrStoreBusy: 1 })
+          snapshotFailure(f, r)
+        } finally { f.cleanup() }
+      })
+    })
     describe('accepted CRR2 fixes', () => {
       test('retry-record write failure preserves the transient-bound rejection and diagnostic', async () => {
         const f = fixture(), loggingError = new Error(wrongValue)

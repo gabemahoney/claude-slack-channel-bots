@@ -10,6 +10,8 @@ import { projectFailureState } from './real-agent/ai-failure-diagnostics.ts'
 import { assertNoLeak, LEAK_SENTINEL, writtenFile } from './test-helpers/credentials.ts'
 import { runInFakeHome } from './test-helpers/fake-home-subprocess.ts'
 import { makeFifo, mkfifoAvailable } from './test-helpers/fifo.ts'
+import { ErrStoreBusy, ErrCallTimeout, ErrTmuxUnresponsive, ErrInternal } from '../src/agent-director-errors.ts'
+import { isAdErrorInstance } from '../src/ad-error-class.ts'
 
 const modes = ['ai', 'gate', 'observe', 'crash-worker', 'start', 'deliver', 'recover', 'unknown'] as const
 const identityFields = ['instance_id', 'agent', 'labels.tag_prompt', 'relay_mode', 'cwd'] as const
@@ -33,7 +35,7 @@ function safeSnapshot(mode: string = 'ai'): any {
  * bodies are injected, but row(), rollout(), start(), record() and cleanup are
  * real. AST extraction also retains new observation/reporting declarations.
  * The baseline runs without importing either proposed new helper module. */
-async function driver(mode: string = 'ai', options: { bytes?: Buffer; row?: any; getError?: unknown; writerFailure?: boolean; stopFailure?: boolean; stopError?: unknown; cleanupFailures?: readonly CleanupStep[] } = {}) {
+async function driver(mode: string = 'ai', options: { bytes?: Buffer; row?: any; getError?: unknown; liveIds?: readonly string[]; get?: (attempt: number, row: any, instanceId: string) => any; writerFailure?: boolean; stopFailure?: boolean; stopError?: unknown; cleanupFailures?: readonly CleanupStep[] } = {}) {
   const root = scratch(), stateDir = join(root, 'codex-delivery-state'), codexHome = join(root, 'home/.codex'), work = join(root, `work-${LEAK_SENTINEL}`)
   mkdirSync(join(codexHome, 'sessions'), { recursive: true }); mkdirSync(stateDir); mkdirSync(work)
   const rolloutPath = join(codexHome, 'sessions', `rollout-${LEAK_SENTINEL}.jsonl`)
@@ -59,6 +61,7 @@ async function driver(mode: string = 'ai', options: { bytes?: Buffer; row?: any;
   }).map(s => s.getText(tree)).join('\n')
   const out: string[] = [], errors: string[] = [], atCleanup: { step: string; text?: string }[] = [], cleanupCalls: string[] = []
   const cleanupSteps: CleanupStep[] = [], evidenceOrder: string[] = [], publications: string[] = [], snapshotsAtRecord: (string | undefined)[] = []
+  const getTargets: string[] = [], killTargets: string[] = []
   const file = join(stateDir, 'failure-evidence', `codex-failure-${modes.includes(mode as any) ? mode : 'unknown'}.json`)
   if (options.writerFailure) writeFileSync(join(stateDir, 'failure-evidence'), `blocked-${LEAK_SENTINEL}`)
   let gets = 0, reads = 0, resolutions = 0, tick = 0
@@ -96,6 +99,7 @@ async function driver(mode: string = 'ai', options: { bytes?: Buffer; row?: any;
     const under = (parent, child) => child.startsWith(parent + '/');
     const observation = { redactRealObservation: value => value };
     ${globals}
+    failureContext = failure.createCodexFailureContext(deps.diagnosticConstructors, deps.isAdErrorInstance);
     ${functions}
     let engines = { stop: async () => { deps.cleanup('stop'); deps.failCleanup('stop') } };
     let preparation, lifecycle, queue;
@@ -103,7 +107,7 @@ async function driver(mode: string = 'ai', options: { bytes?: Buffer; row?: any;
     const scratch = { beforeSpawn() {}, afterSpawn() {}, check: checkpoint => { if (checkpoint === 'final') deps.finalAuth() } };
     scratchLifecycle = scratch;
     const tagDescription = 'synthetic instructions', codexArguments = () => [];
-    liveInstances.add(instance);
+    for (const id of deps.liveIds ?? [instance]) liveInstances.add(id);
     return { run: async operation => {
       const observe = operation, gate = operation, crashWorker = operation, ai = operation, start = operation,
         buildEngine = operation, accept = operation, delivered = operation, retired = async () => {};
@@ -111,11 +115,13 @@ async function driver(mode: string = 'ai', options: { bytes?: Buffer; row?: any;
     }, row, rollout, realStart, latchFatalOracle, throwFatalOracle,
       setGetError: deps.setGetError, setRow: deps.setRow, setReadError: deps.setReadError, setResolutionError: deps.setResolutionError,
       setStage: value => { stage = value },
+      stage: () => stage,
       status: () => process.exitCode };
   `
   const proc = { argv: ['bun', 'synthetic-driver', mode], env: {}, pid: 123, exitCode: 0 }
   const actual = new Function('deps', new Bun.Transpiler({ loader: 'ts' }).transformSync(program))({
-    root, stateDir, codexHome, work, evidence, transport, projectFailureState, ...helpers,
+    root, stateDir, codexHome, work, evidence, transport, projectFailureState, liveIds: options.liveIds, ...helpers,
+    diagnosticConstructors: { ...transport, ErrStoreBusy, ErrCallTimeout, ErrTmuxUnresponsive, ErrInternal }, isAdErrorInstance,
     readFileSync: (...args: any[]) => {
       if (typeof args[0] === 'string' && args[0].startsWith(join(codexHome, 'sessions') + '/')) { reads++; if (readError) throw readError }
       return Reflect.apply(readFileSync, undefined, args)
@@ -125,8 +131,12 @@ async function driver(mode: string = 'ai', options: { bytes?: Buffer; row?: any;
     Date: { now: () => tick }, Bun: { sleep: async (ms: number) => { tick += ms } },
     cleanup, failCleanup,
     finalAuth: () => { cleanupSteps.push('auth'); failCleanup('auth') },
-    client: { get: async () => { gets++; if (currentError) throw currentError; return currentRow },
-      kill: async () => { cleanup('kill'); failCleanup('kill') },
+    client: { get: async (params: { instance_id: string }) => {
+      gets++; getTargets.push(params.instance_id)
+      if (currentError) throw currentError
+      return options.get ? options.get(gets, currentRow, params.instance_id) : currentRow
+    },
+      kill: async (params: { instance_id: string }) => { killTargets.push(params.instance_id); cleanup('kill'); failCleanup('kill') },
       close: async () => { cleanupCalls.push('close'); cleanupSteps.push('close'); failCleanup('close') }, spawn: async () => {} },
     setGetError: (error: unknown) => { currentError = error }, setRow: (row: any) => { currentRow = row }, setReadError: (error: unknown) => { readError = error },
     setResolutionError: (error: unknown) => { resolutionError = error },
@@ -139,12 +149,168 @@ async function driver(mode: string = 'ai', options: { bytes?: Buffer; row?: any;
   }) as { run(operation: () => Promise<unknown>): Promise<void>; row(): Promise<any>; rollout(row?: any): Promise<any>;
     realStart(label: string): Promise<any>; latchFatalOracle(error: unknown): never; throwFatalOracle(): void;
     setGetError(error: unknown): void; setReadError(error: unknown): void; setResolutionError(error: unknown): void;
-    setRow(row: any): void; setStage(stage: string): void; status(): number }
+    setRow(row: any): void; setStage(stage: string): void; stage(): string; status(): number }
   return { ...actual, root, stateDir, file, rolloutPath, bytes, prefix, goodRow, out, errors, atCleanup, cleanupCalls,
-    cleanupSteps, evidenceOrder, publications, snapshotsAtRecord,
+    cleanupSteps, evidenceOrder, publications, snapshotsAtRecord, getTargets, killTargets,
     gets: () => gets, reads: () => reads, resolutions: () => resolutions, elapsed: () => tick,
     snapshot: () => JSON.parse(readFileSync(file, 'utf8')) }
 }
+
+describe('round 3 real final-state get retries', () => {
+  const classes = ['ErrStoreBusy', 'ErrCallTimeout', 'ErrTmuxUnresponsive'] as const
+  const constructors = { ErrStoreBusy, ErrCallTimeout, ErrTmuxUnresponsive, ErrInternal }
+  function rejection(name: keyof typeof constructors, path: string) {
+    const Constructor = constructors[name] as any
+    const error = name === 'ErrCallTimeout' ? new Constructor('get', 30000, 30000)
+      : new Constructor('get', name, privateValue, { path, session: privateSession, row: privateValue })
+    return Object.assign(error, { path, session: privateSession, row: privateValue })
+  }
+  function output(d: Awaited<ReturnType<typeof driver>>) {
+    const file = join(d.root, 'real-final-states.jsonl'), bytes = readFileSync(file, 'utf8')
+    const records = d.out.filter(line => line.startsWith('recorded: codex-'))
+      .map(line => { const match = /^recorded: codex-(\S+) (.*)$/.exec(line)!; return { label: match[1], value: JSON.parse(match[2]!) } })
+    noPrivate({ out: d.out, errors: d.errors, bytes, publications: d.publications }, [d.rolloutPath, d.goodRow.cwd])
+    assertNoLeak(writtenFile(file))
+    return { states: bytes.trim().split('\n').map(line => JSON.parse(line)), records }
+  }
+  function retryRecord(records: ReturnType<typeof output>['records'], name: string, count: number) {
+    expect(records.filter(r => r.label === 'ad-retry')).toEqual([{ label: 'ad-retry', value: {
+      step: 'final AD state', retries: { ErrStoreBusy: 0, ErrCallTimeout: 0, ErrTmuxUnresponsive: 0, [name]: count },
+    } }])
+  }
+  test('TRR3-1 final-state gets give each live instance its own bound and preserve the first failure', async () => {
+    const a = 'cscb_codex_final_a', b = 'cscb_codex_final_b'
+    const attempts = new Map<string, number>(), getTimes: number[] = []
+    let firstSnapshot = '', firstRecord = ''
+    let d: Awaited<ReturnType<typeof driver>>
+    d = await driver('ai', { liveIds: [a, b], get: (attempt, row, id) => {
+      getTimes.push(d.elapsed())
+      if (attempt === 1) {
+        firstSnapshot = readFileSync(d.file, 'utf8')
+        firstRecord = d.out.find(line => line.startsWith('recorded: codex-failure '))!
+      }
+      const perInstance = (attempts.get(id) ?? 0) + 1
+      attempts.set(id, perInstance)
+      if (id === a || id === b && perInstance === 1) throw rejection('ErrStoreBusy', d.rolloutPath)
+      return { ...row, instance_id: id, state: 'waiting' }
+    } })
+    await d.run(async () => {
+      // Preserve nonempty scenario observations in the first oracle snapshot,
+      // without adding a scenario get to the final-state target sequence.
+      try { await d.rollout(d.goodRow) } catch { /* parser observed the valid prefix */ }
+      d.setStage('AI-AC15-original-stage')
+      d.latchFatalOracle(new Error(privateValue))
+    })
+    const { states, records } = output(d)
+    expect(d.getTargets).toEqual([...Array(40).fill(a), b, b])
+    expect([...attempts]).toEqual([[a, 40], [b, 2]])
+    expect(getTimes).toEqual([...Array.from({ length: 40 }, (_, index) => index * 250), 10000, 10250])
+    expect(d.gets()).toBe(42); expect(d.elapsed()).toBe(10250)
+    expect(states).toEqual([{ instance: a, unavailable: true }, { instance: b, state: 'waiting' }])
+    const retries = (count: number) => ({ step: 'final AD state', retries: { ErrStoreBusy: count, ErrCallTimeout: 0, ErrTmuxUnresponsive: 0 } })
+    expect(records.filter(record => record.label === 'bound' || record.label === 'ad-retry')).toEqual([
+      { label: 'bound', value: { step: 'final AD state', milliseconds: 10000 } },
+      { label: 'ad-retry', value: retries(40) },
+      { label: 'ad-retry', value: retries(1) },
+    ])
+    expect(d.stage()).toBe('AI-AC15-original-stage'); expect(d.status()).toBe(1)
+    expect(d.cleanupSteps).toEqual(['stop', 'kill', 'kill', 'close', 'auth'])
+    expect(d.cleanupCalls).toEqual(['stop', 'kill', 'kill', 'close'])
+    expect(d.killTargets).toEqual([a, b])
+    expect(d.errors).toEqual(['FAIL: codex-delivery: native evidence incomplete; inspect retained safe observations'])
+    expect(records.filter(record => record.label === 'failure')).toEqual([{ label: 'failure', value: {
+      stage: 'AI-AC15-original-stage', key: null, ...failure(),
+    } }])
+    expect(d.out.filter(line => line.startsWith('recorded: codex-failure '))).toEqual([firstRecord])
+    expect(readFileSync(d.file, 'utf8')).toBe(firstSnapshot)
+    expect(d.publications).toEqual([firstSnapshot]); expect(d.snapshotsAtRecord).toEqual([firstSnapshot])
+    expect(d.evidenceOrder).toEqual(['snapshot', 'record'])
+    expect(d.atCleanup.map(step => step.text)).toEqual([firstSnapshot, firstSnapshot, firstSnapshot])
+    expect(d.snapshot().row.state).toBe('working')
+    expect(d.snapshot().rollout).toMatchObject({ size: d.bytes.length, recordCount: 2, lastRecordKind: 'message' })
+    noPrivate({ firstSnapshot, firstRecord, snapshot: d.snapshot(), atCleanup: d.atCleanup, getTargets: d.getTargets, killTargets: d.killTargets }, [d.rolloutPath, d.goodRow.cwd])
+    assertNoLeak(writtenFile(d.file))
+  })
+  const cases = classes.flatMap(name => ['passing scenario', 'latched oracle'].map(scope => [name, scope] as const))
+  test.each(cases)('%s recovers final state after one rejection: %s', async (name, scope) => {
+    const oracle = scope === 'latched oracle'
+    let d: Awaited<ReturnType<typeof driver>>
+    d = await driver('ai', { get: (attempt, row) => {
+      if (attempt === 1) throw rejection(name, d.rolloutPath)
+      return row
+    } })
+    await d.run(async () => {
+      d.setStage('AI-AC15-original-stage')
+      if (oracle) d.latchFatalOracle(new Error(privateValue))
+    })
+    const { states, records } = output(d)
+    expect(states, 'a transient final get must not make the row unavailable').toEqual([{ instance: d.goodRow.instance_id, state: 'working' }])
+    expect(d.gets()).toBe(2); expect(d.elapsed()).toBe(250)
+    retryRecord(records, name, 1)
+    expect(records.filter(r => r.label === 'bound')).toEqual([])
+    expect(d.status()).toBe(oracle ? 1 : 0); expect(d.stage()).toBe('AI-AC15-original-stage')
+    expect(d.cleanupSteps).toEqual(['stop', 'kill', 'close', 'auth'])
+    if (oracle) {
+      const original = records.find(r => r.label === 'failure')!
+      expect(records.filter(r => r.label === 'failure')).toEqual([original])
+      expect(original.value).toEqual({ stage: 'AI-AC15-original-stage', key: null, ...failure() })
+      expect(d.publications).toEqual([readFileSync(d.file, 'utf8')])
+      expect(d.snapshotsAtRecord).toEqual(d.publications)
+      expect(d.snapshot()).toEqual(safeSnapshot())
+      noPrivate({ snapshot: d.snapshot(), atCleanup: d.atCleanup }, [d.rolloutPath, d.goodRow.cwd])
+      assertNoLeak(writtenFile(d.file))
+    } else {
+      expect(records.filter(r => r.label === 'failure')).toEqual([])
+      expect(d.errors).toEqual([]); expect(existsSync(d.file)).toBe(false)
+    }
+  })
+  test.each(cases)('%s expires the final get bound without changing exit status: %s', async (name, scope) => {
+    const oracle = scope === 'latched oracle'
+    let d: Awaited<ReturnType<typeof driver>>
+    d = await driver('ai', { get: () => { throw rejection(name, d.rolloutPath) } })
+    await d.run(async () => {
+      d.setStage('AI-AC15-original-stage')
+      if (oracle) d.latchFatalOracle(new Error(privateValue))
+    })
+    const { states, records } = output(d)
+    expect(states).toEqual([{ instance: d.goodRow.instance_id, unavailable: true }])
+    expect(records.filter(r => r.label === 'bound'), 'one rejected get must not bypass the final-state bound').toEqual([
+      { label: 'bound', value: { step: 'final AD state', milliseconds: 10000 } },
+    ])
+    expect(d.gets()).toBe(40); expect(d.elapsed()).toBe(10000)
+    retryRecord(records, name, 40)
+    expect(d.status()).toBe(oracle ? 1 : 0); expect(d.stage()).toBe('AI-AC15-original-stage')
+    expect(d.cleanupSteps).toEqual(['stop', 'kill', 'close', 'auth'])
+    if (oracle) {
+      expect(records.filter(r => r.label === 'failure')).toEqual([{ label: 'failure', value: {
+        stage: 'AI-AC15-original-stage', key: null, ...failure(),
+      } }])
+      expect(d.publications).toEqual([readFileSync(d.file, 'utf8')])
+      expect(d.snapshotsAtRecord).toEqual(d.publications)
+      expect(d.snapshot()).toEqual(safeSnapshot())
+      noPrivate({ snapshot: d.snapshot(), atCleanup: d.atCleanup }, [d.rolloutPath, d.goodRow.cwd])
+      assertNoLeak(writtenFile(d.file))
+    } else {
+      expect(records.filter(r => r.label === 'failure')).toEqual([])
+      expect(d.errors).toEqual([]); expect(existsSync(d.file)).toBe(false)
+    }
+  })
+  test.each(['ErrInternal', 'unknown Error', 'primitive'] as const)('%s makes final state unavailable after exactly one get', async kind => {
+    const d = await driver('ai', { get: () => {
+      if (kind === 'primitive') throw privateValue
+      if (kind === 'unknown Error') throw Object.assign(new Error(privateValue), { session: privateSession })
+      throw rejection(kind, privateValue)
+    } })
+    await d.run(async () => { d.setStage('original-stage') })
+    const { states, records } = output(d)
+    expect(states).toEqual([{ instance: d.goodRow.instance_id, unavailable: true }])
+    expect(d.gets()).toBe(1); expect(d.elapsed()).toBe(0)
+    expect(records.filter(r => ['failure', 'ad-retry', 'bound'].includes(r.label!))).toEqual([])
+    expect(d.status()).toBe(0); expect(d.stage()).toBe('original-stage')
+    expect(d.errors).toEqual([]); expect(existsSync(d.file)).toBe(false)
+    expect(d.cleanupSteps).toEqual(['stop', 'kill', 'close', 'auth'])
+  })
+})
 
 describe('real caught scenario failures freeze evidence before cleanup (baseline executable)', () => {
   test.each([...modes])('%s publishes the failing read before stop and kill, unchanged by cleanup', async mode => {

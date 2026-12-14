@@ -2296,11 +2296,11 @@ The multipart callback latches its first fatal failure and original part/check s
 
 Cleanup retirement runs its original bounded sweep and row-state verification independently of the scenario latch, preserving the first scenario failure and stage. Only a failure of that verification reports a retirement cleanup failure; later harness sends remain blocked.
 
-Pending observations retain the 180 s bound, measured from the durable send for item completion. `codex-bound.step` names the actual poll and `codex-failure.stage` names its AI case and current step, including multipart completion timeouts.
+Pending observations retain the 180 s bound, measured from the durable send for item completion. `codex-bound.step` names the actual poll; scenario completion failures name their AI case and current step in `codex-failure.stage`, including multipart completion timeouts.
 
 #### Codex harness AD read retries
 
-Only `get` and `find-missing` rejections inside a harness `poll()` check can be retried, for these three classes. The citations are to agent-director 0.19.1's `docs/caller-contract.md` at commit `67c534c165e51c4a4255f7499be25e53ca16bf5c`:
+Only `get` and `find-missing` rejections inside a harness `poll()` check can be retried, including the two post-retirement reads in `retire()` and cleanup's diagnostic final-state get. The allowed classes are below; citations are to agent-director 0.19.1's `docs/caller-contract.md` at commit `67c534c165e51c4a4255f7499be25e53ca16bf5c`:
 
 | Class | Contract lines / retry basis |
 |---|---|
@@ -2308,19 +2308,27 @@ Only `get` and `find-missing` rejections inside a harness `poll()` check can be 
 | `ErrCallTimeout` | `:101-102`: the verb may still complete; check the row first. For a read, the next read supplies that check. |
 | `ErrTmuxUnresponsive` | `:25-27`: retry with backoff and a cap; the existing poll interval and bound supply them. |
 
-`ErrTmuxKillFailed` stays fatal here: it is a `kill` result, and no poll calls `kill`. Every other class stays fatal because it is outside this closed read-retry policy: unknown outcomes, configuration/layout failures and refusals require their own contract handling, rather than another poll attempt.
+`ErrTmuxKillFailed` stays fatal here: it is a `kill` result, and kill calls remain one-shot. Every other class is outside this closed read-retry policy: unknown outcomes, configuration/layout failures and refusals require their own contract handling, rather than another poll attempt.
 
-Recognition uses only the shared context's association of the exact rejection with `ad-get-failed` or `ad-find-missing-failed` and an allowed `adErrorClass`. Identity mismatches, damaged records, filesystem failures, unknown/unassociated errors and every non-read call still fail on the first error.
+Recognition uses only the shared context's association of the exact rejection with `ad-get-failed` or `ad-find-missing-failed` and an allowed `adErrorClass`. Identity mismatches, damaged records, filesystem failures, unknown/unassociated errors and every non-read call are never retried; scenario checks still fail on the first such error.
 
-One-shot reads outside a poll, including `retire()`'s final rollout/row reads, still fail on the first error. Cleanup's final-state read instead records the row as unavailable without failing the run; it adds no retry. The production engine's own reads keep their existing handling.
+These reads reuse the same poll loop, with separate bounds:
 
-Retries keep the original `end` and 250 ms interval. A latched fatal oracle wins before any retry sleep in scenario polls; cleanup retirement remains independent of that latch. A transient rejection at or beyond the deadline starts no further sleep.
+| Read | Scope | Bound | `step` | Stage |
+|---|---|---|---|---|
+| `retire()` post-retirement rollout | scenario | 30000 ms | `retired rollout` | `<label>-retire`, without an AI-case prefix |
+| `retire()` retired row state | scenario | 30000 ms | `retired row state` | `<label>-retire`, without an AI-case prefix |
+| Cleanup final-state get | cleanup | 10000 ms per live instance | `final AD state` | Unchanged |
 
-On expiry, `codex-bound` is recorded first. If the final attempt rejected transiently, the poll rethrows that exact rejection, so `codex-failure` names `ad-get-failed` or `ad-find-missing-failed` with `adErrorClass`; a final not-ready attempt instead gives `observation-bound-exceeded`, even after earlier transient errors.
+Cleanup's final-state read writes the projected state after recovery, or `{instance, unavailable: true}` in `real-final-states.jsonl` on expiry or a non-transient rejection. It adds no `codex-failure` and leaves the stage, oracle latch, first-failure record/snapshot and exit status unchanged. The production engine's own reads keep their existing handling.
+
+Retries keep the original `end` and 250 ms interval. A latched fatal oracle wins before any retry sleep in scenario polls, including both `retire()` reads; cleanup retirement and the diagnostic final-state get remain independent of that latch. A transient rejection at or beyond the deadline starts no further sleep.
+
+On expiry, `codex-bound` is recorded first. If the final attempt rejected transiently, the poll rethrows that exact rejection, so scenario failures name `ad-get-failed` or `ad-find-missing-failed` with `adErrorClass`; a final not-ready attempt instead gives `observation-bound-exceeded`, even after earlier transient errors. The diagnostic final-state get catches the rejection and records the instance as unavailable.
 
 Each poll that recognizes at least one transient rejection attempts one supplementary `codex-ad-retry` record on exit, including when the bound or a latched oracle ends it before its retry. Counts measure recognized transient rejections by class, including the last before a bound or oracle abort, not extra attempts. Its fixed keys are `step` and `retries`, with exactly `ErrStoreBusy`, `ErrCallTimeout` and `ErrTmuxUnresponsive` counts, each a nonnegative integer capped at 1000000; no private values enter it.
 
-At bound expiry, record order is `codex-bound`, `codex-ad-retry`, then `codex-failure`. The retry record is best effort: a failed write never replaces the poll's return or rejection. A poll that recognized no transient rejections writes no retry record; the reason catalogue and snapshot schema are unchanged.
+At scenario bound expiry with recognized transient rejections, record order is `codex-bound`, `codex-ad-retry`, then `codex-failure`; diagnostic final-state expiry adds no failure record. The retry record is best effort: a failed write never replaces the poll's return or rejection. A poll that recognized no transient rejections writes no retry record; the reason catalogue and snapshot schema are unchanged.
 
 #### Codex harness failure catalogue
 
