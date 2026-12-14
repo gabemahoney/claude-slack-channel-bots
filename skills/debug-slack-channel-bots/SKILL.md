@@ -595,7 +595,7 @@ evidence may no longer qualify after restart.
 
   At server start, `server-start` names a failed check or initialization of missing shared output; the start goes on. Existing shared output is not rewritten or revalidated against current operator text at server start.
 - **Cause:** An unreadable, symlink or nonregular generated file prevents capture, or the state directory, permissions or disk prevent checking writes, publishing or restoring retained bytes, durably deleting a generated file to restore prior absence, or syncing the directory. Private write-check cleanup is best effort and silent; cleanup failure alone produces no diagnostic or retry.
-- **Fix:** Check the named generated file's type and readability as well as the state directory's permissions, mount and free space. Preserve its bytes while repairing the cause; other personas continue, and retries resume once it is fixed. See [A persona's prompt file can't be read at launch](#a-personas-prompt-file-cant-be-read-at-launch) for what the two files hold.
+- **Fix:** Check the named generated file's type and readability as well as the state directory's permissions, mount and free space. Preserve its bytes while you fix the cause; other personas continue, and retries resume once it is fixed. See [A persona's prompt file can't be read at launch](#a-personas-prompt-file-cant-be-read-at-launch) for what the two files hold.
 
 ### `persona-thread-stamp-undecided`
 
