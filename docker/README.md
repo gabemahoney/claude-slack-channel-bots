@@ -3037,7 +3037,7 @@ batch, alongside the commit-derived heavy Claude inventory on scheduler hosts.
 Leads must use this kit for scheduler bursts (the AD gate kit for AD release
 gates): no ad hoc burst submissions, shared 5-CPU bursts or separate ACK job.
 Test-41 and the commit-derived heavy Codex trials belong on
-**gmahoney-collab1**, in local disposable containers using that VM's own login.
+**gmahoney-test2**, in local disposable containers using that VM's own login.
 
 None runs on dev2. The kit is excluded
 from the npm package.
@@ -3109,7 +3109,7 @@ bun scripts/sched-lanes/sched-lanes.ts merge /absolute/run-dir
 ```
 
 The main driver never uses SSH. The operator command uses plain
-`ssh gmahoney-collab1` and `scp`, with no host-key options, and streams a clean
+`ssh gmahoney-test2` and `scp`, with no host-key options, and streams a clean
 archive to a new run directory. `--resume` on the operator command only
 collects that existing run; it never launches it again. A host-key/bastion
 failure is FAIL. Neither command changes known_hosts.
@@ -3150,7 +3150,8 @@ collects that attempt.
 Test-1 plus test-41 and `--codex-only` require no Claude key or judge.
 The remote helper refuses before running any child if its login-shell
 environment contains any `CI_ANTHROPIC_*`, `ANTHROPIC_*` or `GH_TOKEN`
-variable, including an empty one. The operator transport forwards none.
+variable, including an empty one. Other `GH_TOKEN`-prefixed variables are
+omitted from every remote child environment. The operator transport forwards none.
 
 For a proof comparing the new runner with an older scheduler commit, the
 operator may run collab1 at a different full SHA and explicitly request:
@@ -3190,8 +3191,8 @@ the commit's `ci-run.ts` test-41 selection and
 mount, login lease, UID/owner/mode/inode checks, survivor-label refusal,
 core-dump limit and token scans remain the reference runners' responsibility.
 Nothing carrying a login goes to a scheduler; never copy a login or use a
-read-only mount. Dev2's login never leaves dev2, and collab1's never leaves
-collab1. If Docker registry/API connections time out, ask the sysadmin about
+read-only mount. Dev2's login never leaves dev2, and test2's never leaves
+test2. If Docker registry/API connections time out, ask the sysadmin about
 the mtu=1460 network fix; the kit keeps the default bridge for test containers
 and does not apply that fix automatically.
 
@@ -3278,7 +3279,7 @@ heavy summary is
 
 The collab1 Codex part remains on released AD with its own login and is
 reported as not on the candidate. Its existing coverage requirements still
-apply without script selection; no candidate artifacts are sent to collab1.
+apply without script selection; no candidate artifacts are sent to gmahoney-test2.
 
 The pinned AD release admission check (`strictLatestAd`) also applies.
 A candidate run, even with all parts passing, never replaces the ordinary
@@ -3481,7 +3482,7 @@ each container's ordered script/trial/model tuples with the commit's plan:
 - Only the pinned `AI_VERSION` container adds the latency script once with
   `default` and three trials per `AI_CRITERIA` entry with category `opus`.
   Runtime-latest gets neither addition, even if its version equals `AI_VERSION`.
-- Codex runs three `default` trials per `CODEX_AI_CRITERIA` entry on collab1.
+- Codex runs three `default` trials per `CODEX_AI_CRITERIA` entry on gmahoney-test2.
 
 `GATE_SLUGS` must start with order, keys, compact, restarts, crash, mcp,
 cron, fidelity and downgrade, in that order. Additional safe, unique slugs
@@ -3549,15 +3550,16 @@ The generated burst entrypoint sets its writable test subtree's pids.max to
 4,096, looser than `/ci`'s 2,048: a regression spawning 2,049–4,096 tasks could
 pass there and fail locally. Collab1's reference runners keep 2,048.
 
-`BURST_ISOLATION` in `settings.ts` defaults to `exclusive-serial`;
+`BURST_ISOLATION` in `settings.ts` defaults to `exclusive-per-host`;
 `BURST_PARALLEL_LIMIT` is 1. One timing batch stays outstanding through queueing
-and execution. `BURST_HOSTS` lists gmahoney-test, gmahoney-test2 and gmahoney-test3.
+and execution. `BURST_HOSTS` lists gmahoney-test and gmahoney-test3, keeping
+default burst placement off the dedicated Codex host gmahoney-test2.
 
 | Mode | Submission and concurrency |
 |---|---|
-| `exclusive-serial` (default) | One `--exclusive` batch, unpinned; jobsched chooses an empty host or reserves and drains one. |
+| `exclusive-serial` | Explicit unpinned option: one `--exclusive` batch; jobsched chooses an empty host or reserves and drains one. |
 | `exclusive-parallel` | Compatibility spelling for the same one unpinned exclusive batch; no extra concurrency. |
-| `exclusive-per-host` | One exclusive batch pinned to a configured host; pinning may prolong queueing. |
+| `exclusive-per-host` (default) | One `--exclusive` batch pinned with `--host` to a configured burst host; pinning may prolong queueing. |
 | `shared-per-host` | Recognized for diagnosis; timing submission is refused. |
 
 Exclusivity prevents other jobs from this scheduler sharing the host, not
@@ -3577,7 +3579,7 @@ exclusivity and the single-batch limit. Heavy Claude jobs stay non-exclusive.
 plain inputs `CI_ANTHROPIC_BASE_URL`, `CI_ANTHROPIC_MODEL` and optional
 `CI_ANTHROPIC_AI_MODEL`; it never reads or forwards host `ANTHROPIC_*` values.
 Mapping to `ANTHROPIC_*` occurs inside the Claude container. There is no
-OpenAI scheduler secret. `CODEX_HOST` and `CODEX_MODEL` name collab1 and
+OpenAI scheduler secret. `CODEX_HOST` and `CODEX_MODEL` name gmahoney-test2 and
 `gpt-6.1-sol` in one place.
 
 ### Resume and combined verdict
@@ -3675,7 +3677,7 @@ runner/report exits and evidence hash. Its report must exit 3 for test-41;
 the reference runner already applies all integrity checks before producing
 that verdict. The merge also rejects any recorded integrity skip or failure;
 its copied Codex results must pass the matrix's Codex assertions as well
-as its own verdict line. The runners scan login generations on collab1;
+as its own verdict line. The runners scan login generations on gmahoney-test2;
 the kit additionally applies the existing diagnostic secret scanner to
 copied evidence. Without script selection, missing or mismatched collab1
 evidence is FAIL.

@@ -13,8 +13,8 @@
  *   observes the same child's home through a scratch preload under `home`.
  *   The preload directory is removed on success, refusal or abnormal exit.
  * - The child env is a direct `hostSafeChildEnv` call (host-safe-env.ts):
- *   HOME is the fake home, PATH holds only the directories of
- *   `tools` (default `FAKE_HOME_CHILD_TOOLS`, checked to hold no agent-director entry),
+ *   HOME is the fake home, PATH holds only checked `pathDirs` and directories of
+ *   `tools` (default `FAKE_HOME_CHILD_TOOLS`, with no agent-director entry),
  *   TMUX_TMPDIR is the helper's per-process temp dir, and SLACK_STATE_DIR
  *   (when given), `env` and the JSON input are its extras. Nothing else from the parent env is
  *   passed on, so the Slack token variables and any other ambient credential
@@ -84,6 +84,8 @@ export type FakeHomeRunOptions = (FakeHomeModuleOptions | FakeHomeScriptOptions)
   env?: Record<string, string>
   /** Tools resolved by name; defaults to FAKE_HOME_CHILD_TOOLS. Use [] when none are needed. */
   tools?: readonly string[]
+  /** Checked fixture tool directories, forwarded to hostSafeChildEnv. */
+  pathDirs?: readonly string[]
   /** Bound on the child run in ms; defaults to FAKE_HOME_SUBPROCESS_TIMEOUT_MS. */
   timeoutMs?: number
   /** Run Bun with --no-install, as the cscb-ci image's fixtures do. */
@@ -132,6 +134,7 @@ export function runInFakeHome(opts: FakeHomeRunOptions): FakeHomeRunResult {
       cwd: opts.cwd,
       env: hostSafeChildEnv(opts.home, {
         tools: opts.tools ?? FAKE_HOME_CHILD_TOOLS,
+        pathDirs: opts.pathDirs,
         extras: {
           ...opts.env,
           ...(opts.stateDir === undefined ? {} : { SLACK_STATE_DIR: opts.stateDir }),

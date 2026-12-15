@@ -14,14 +14,15 @@ import { admitAndRun, collect, execute, hasRedaction, parseArgs, parseMergeArgs,
 import { mergeVerdict, laneProblems, type Evidence } from '../scripts/sched-lanes/verdict.ts'
 import { burstIntegrityProblems } from '../scripts/sched-lanes/integrity.ts'
 import { CODEX_CI_ARGS, collectCollab, readCollabEvidence, proveCollabCommit, COLLAB_PROOF_PATHS, remoteDirectory, scanCopiedFiles, sshArgs, stageCollabKit, startCollab } from '../scripts/sched-lanes/collab1.ts'
-import { buildBase, remoteFailureReason, requireKeylessEnvironment, verifyModel } from '../scripts/sched-lanes/collab1-remote.ts'
+import { buildBase, remoteFailureReason, requireKeylessEnvironment, remoteChildEnvironment, verifyModel } from '../scripts/sched-lanes/collab1-remote.ts'
 import { runCollabPart } from '../scripts/sched-lanes/collab1-part.ts'
 import { makeResults } from './test-helpers/ci-run.ts'
 import { adJson, makeAdLatestFixture, AD_FIXTURE_OTHER_VERSION } from './test-helpers/ad-latest.ts'
 import { scrubDiagnosticText } from './real-agent/ai-failure-diagnostics.ts'
-import { BURST_HOSTS, BURST_HOST_MUTEX, BURST_ISOLATION, BURST_PARALLEL_LIMIT, CODEX_MODEL, PARTS, type BurstIsolation } from '../scripts/sched-lanes/settings.ts'
+import { BURST_HOSTS, BURST_HOST_MUTEX, BURST_ISOLATION, BURST_PARALLEL_LIMIT, CODEX_HOST, CODEX_MODEL, PARTS, type BurstIsolation } from '../scripts/sched-lanes/settings.ts'
 import { assertNoLeak, fakeToken, writtenFile } from './test-helpers/credentials.ts'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
+import { runInFakeHome } from './test-helpers/fake-home-subprocess.ts'
 import { makeFifo, mkfifoAvailable } from './test-helpers/fifo.ts'
 import { COVERED_AD_RC_VERSION, COVERED_AD_VERSION, MIN_CLAUDE_CODE_VERSION, LIVE_CLAUDE_CODE_VERSION } from './test-helpers/agent-director-versions.ts'
 
@@ -361,7 +362,7 @@ describe('b.4uo exclusive timing batch regressions', () => {
     const seconds = batchSeconds(repo, job.scripts), timeout = jobTimeout(seconds, ci)
     expect(job.expectedSeconds).toBe(seconds)
     expect(job.deadlineSeconds).toBe(timeout.deadlineSeconds); expect(job.timeoutMinutes).toBe(timeout.timeoutMinutes)
-    const s = newState(selected, 'tree', {}), args = submitArgs(scratch(), s, job, null)
+    const s = newState(selected, 'tree', {}), args = submitArgs(scratch(), s, job, BURST_HOSTS[0])
     expect(s.canaries[job.key]).toMatch(/^[a-f0-9]{32}$/)
     expect(job.cpus).toBe(5); expect(args).toContain('--exclusive'); expect(args).not.toContain('--secret')
     expect(args.slice(args.indexOf('--') + 1)).toEqual(job.scripts)
@@ -509,9 +510,12 @@ describe('b.4uo TR-2 submission boundary matrix', () => {
 })
 
 describe('scheduler plan and options', () => {
-  test('b.4uo new runs persist exclusive-serial; exclusive aliases keep batch isolation and placement options', () => {
+  test('burst hosts exclude the dedicated Codex host', () => {
+    expect([...BURST_HOSTS]).not.toContain(CODEX_HOST)
+  })
+  test('new runs persist exclusive-per-host; exclusive aliases keep batch isolation and placement options', () => {
     const p = plan(), fresh = newState(p, 'tree', {})
-    expect(BURST_ISOLATION).toBe('exclusive-serial')
+    expect(BURST_ISOLATION).toBe('exclusive-per-host')
     expect(BURST_PARALLEL_LIMIT).toBe(1)
     expect(BURST_PARALLEL_LIMIT).toBeLessThanOrEqual(BURST_HOSTS.length)
     expect(BURST_HOST_MUTEX).toBeNull()
@@ -679,6 +683,19 @@ describe('submit-once host lanes', () => {
     }
     return { scheduler, submissions, statuses, interrupt: () => { failWait = true } }
   }
+  test('default burst submission pins an exclusive batch to a configured burst host', async () => {
+    const p = { ...plan(), parts: ['bursts'] as Plan['parts'] }, s = newState(p, 'tree', {})
+    s.latestChecked = true
+    const output = scratch(), f = fake(s, output)
+    await runJobs(output, s, f.scheduler, () => {})
+    expect(f.submissions).toHaveLength(1)
+    const args = f.submissions[0]!
+    expect(args).toContain('--exclusive')
+    expect(args).toContain('--host')
+    expect(BURST_HOSTS.some(host => host === args[args.indexOf('--host') + 1])).toBe(true)
+    expect(args).not.toContain('--host-mutex')
+    assertNoLeak(f.submissions)
+  })
   test.each(UNPINNED_ISOLATIONS)('%s bounds queued and running bursts across partial waits and resume while heavy jobs run alongside', async isolation => {
     let s = state()
     const output = scratch(), f = fake(s, output), limit = isolation === 'exclusive-serial' ? 1 : BURST_PARALLEL_LIMIT
@@ -1299,14 +1316,14 @@ describe('clean commit and collab1 operator boundary', () => {
     const transfer = { async call(argv: string[], input?: Uint8Array) { calls.push({ argv, input }); return { code: 0, text: '' } } }
     const remote = remoteDirectory(sha, '1234567890abcdef'), archive = new TextEncoder().encode('synthetic clean archive')
     await startCollab(transfer, remote, archive, '/tmp/kit', sha)
-    expect(calls[0]!.argv.slice(0, 2)).toEqual(['ssh', 'gmahoney-collab1'])
+    expect(calls[0]!.argv.slice(0, 2)).toEqual(['ssh', CODEX_HOST])
     expect(calls[0]!.input).toBe(archive)
     assertNoLeak(calls)
-    expect(calls[1]!.argv).toEqual(['scp', '-r', '/tmp/kit', `gmahoney-collab1:${remote}/kit`])
+    expect(calls[1]!.argv).toEqual(['scp', '-r', '/tmp/kit', `${CODEX_HOST}:${remote}/kit`])
     const text = JSON.stringify(calls)
     expect(text).not.toMatch(/BatchMode|StrictHostKeyChecking|accept-new|known_hosts|ANTHROPIC|GH_TOKEN|OPENAI_API_KEY/)
     expect(text).toContain('gpt-6.1-sol')
-    expect(sshArgs('true')).toEqual(['ssh', 'gmahoney-collab1', 'true'])
+    expect(sshArgs('true')).toEqual(['ssh', CODEX_HOST, 'true'])
   })
   test.each([false, true])('collab1 extraction modes keep a private run and readable archive (existing parent: %s)', async existingParent => {
     const root = scratch(), source = join(root, 'source'), remote = remoteDirectory(sha, '1234567890abcdef')
@@ -1459,17 +1476,17 @@ describe('clean commit and collab1 operator boundary', () => {
     expect(JSON.parse(readFileSync(join(output, 'collab1-failure.json'), 'utf8'))).toEqual({ commit: sha, outcome: 'FAIL', reason })
     expect(JSON.parse(readFileSync(join(output, 'collab1-state.json'), 'utf8'))).toEqual(record)
     expect(calls).toHaveLength(1)
-    expect(calls[0]!.slice(0, 2)).toEqual(['ssh', 'gmahoney-collab1'])
+    expect(calls[0]!.slice(0, 2)).toEqual(['ssh', CODEX_HOST])
     expect(readdirSync(output).sort()).toEqual(['collab1-failure.json', 'collab1-state.json', 'collab1-upload'])
   })
   test('collection resumes the existing remote run without launching or copying an unsafe export', async () => {
     const root = scratch(), calls: string[][] = [], remote = remoteDirectory(sha, '1234567890abcdef')
-    const manifest = { version: 1, commit: sha, hostname: 'gmahoney-collab1', model: CODEX_MODEL, startedAt: '2026-12-06T00:00:00Z', endedAt: '2026-12-06T00:00:01Z', laneExit: null, reportExit: null, heavyExit: null, outcome: 'FAIL', reason: 'setup failed', exportHash: null }
+    const manifest = { version: 1, commit: sha, hostname: CODEX_HOST, model: CODEX_MODEL, startedAt: '2026-12-06T00:00:00Z', endedAt: '2026-12-06T00:00:01Z', laneExit: null, reportExit: null, heavyExit: null, outcome: 'FAIL', reason: 'setup failed', exportHash: null }
     const result = await collectCollab({ async call(argv) { calls.push(argv); return { code: 0, text: JSON.stringify(manifest) } } }, remote, root)
     expect(result.outcome).toBe('FAIL')
     assertNoLeak({ result, calls, manifest: writtenFile(join(root, 'collab1/manifest.json')) })
     expect(calls).toHaveLength(1)
-    expect(calls[0]!.slice(0, 2)).toEqual(['ssh', 'gmahoney-collab1'])
+    expect(calls[0]!.slice(0, 2)).toEqual(['ssh', CODEX_HOST])
     expect(calls[0]![2]).toContain(remote + '/manifest.json')
     expect(calls[0]![2]).not.toContain('nohup')
   })
@@ -1509,7 +1526,7 @@ function collabFixture(root: string, p: Plan) {
       model: CODEX_MODEL, exit: 0, reported: true, duplicates: 0, tokens: { input: 1, output: 1, cache_read: 0, cache_creation: 0 } }))
     writeFileSync(join(files, 'heavy/job-codex.json'), JSON.stringify({ selection: 'codex-only', codexModel: CODEX_MODEL, packageSha256: 'b'.repeat(64), results: rows }))
     writeFileSync(join(files, 'heavy/run.log'), rows.map(r => `real-agent-result: ${JSON.stringify(r)}`).join('\n') + '\nREAL-AGENT-CODEX-VERDICT PASS real-1-1234\n')
-    const m = { version: 1, commit: sha, hostname: 'gmahoney-collab1', model: CODEX_MODEL, startedAt: '2026-12-06T00:00:00Z', endedAt: '2026-12-06T01:00:00Z', laneExit: 0, reportExit: 3, heavyExit: 0, outcome: 'PASS', reason: 'passed', exportHash: treeDigest(files) }
+    const m = { version: 1, commit: sha, hostname: CODEX_HOST, model: CODEX_MODEL, startedAt: '2026-12-06T00:00:00Z', endedAt: '2026-12-06T01:00:00Z', laneExit: 0, reportExit: 3, heavyExit: 0, outcome: 'PASS', reason: 'passed', exportHash: treeDigest(files) }
     const write = () => writeFileSync(join(base, 'manifest.json'), JSON.stringify(m))
     write()
     return { files, rows, m, write }
@@ -3233,12 +3250,12 @@ describe('extra real gate inventory regression', () => {
     const recorded = JSON.parse(readFileSync(join(output, 'jobs.json'), 'utf8')) as RunState
     const jobs = saved.jobs.filter(job => job.executor === 'scheduler')
     expect(commands).toHaveLength(4)
-    expect(commands).toEqual(jobs.map(job => submitArgs(output, recorded, job, null)))
+    expect(commands).toEqual(jobs.map(job => submitArgs(output, recorded, job, job.part === 'bursts' ? recorded.hosts[0]! : null)))
     const archived = await commitModules(join(output, 'tree')), expected = tenGateHeavy(archived.matrix, saved.latest)
     for (const [index, job] of jobs.entries()) {
       const args = commands[index]!
       expect(args).not.toContain('--keep-going')
-      expect(args).not.toContain('--host'); expect(args).not.toContain('--host-mutex')
+      expect(args.includes('--host')).toBe(job.part === 'bursts'); expect(args).not.toContain('--host-mutex')
       expect(args.includes('--exclusive')).toBe(job.part === 'bursts')
       if (!job.matrix) continue
       const oracle = expected.find(row => row.version === job.matrix!.version && row.runtimeLatest === job.matrix!.runtimeLatest)!
@@ -3742,7 +3759,7 @@ describe('kit refusal literal reporting', () => {
       }
     })
     const collab: typeof import('../scripts/sched-lanes/collab1-part.ts') = await import(join(f.tree, 'scripts/sched-lanes/collab1-part.ts'))
-    const calls: string[][] = [], manifest = { version: 1, hostname: 'gmahoney-collab1', commit: f.commit, outcome: 'FAIL', exportHash: null }
+    const calls: string[][] = [], manifest = { version: 1, hostname: CODEX_HOST, commit: f.commit, outcome: 'FAIL', exportHash: null }
     const transfer = { async call(argv: string[]) { calls.push(argv); return { code: 0, text: calls.length === 4 ? JSON.stringify(manifest) : '' } } }
     const result = await capturedDriver(f.output, () => collab.runCollabPart([f.commit, '--output', f.output], transfer))
     const reason = kind === 'planning literal' ? 'Heavy inventory constants drift' : 'collab1 preparation or transfer failed'
@@ -3944,7 +3961,7 @@ describe('merge of a run made by an older kit', () => {
 })
 
 describe('terminal placement verdict', () => {
-  test('default dry-run commands leave burst placement to jobsched', async () => {
+  test('default dry-run commands pin bursts to configured hosts', async () => {
     const { root, commit, p, treeHash, kitHash } = await driverFixture()
     const s = { ...newState(p, treeHash, {}), kitHash }
     saveJson(join(root, 'jobs.json'), s)
@@ -3959,8 +3976,11 @@ describe('terminal placement verdict', () => {
     const jobs = p.jobs.filter(j => j.executor === 'scheduler')
     expect(commands).toHaveLength(jobs.length)
     for (const [i, args] of commands.entries()) {
-      expect(args).toEqual(submitArgs(root, s, jobs[i]!, null))
-      expect(args).not.toContain('--host'); expect(args).not.toContain('--host-mutex')
+      const burst = jobs[i]!.part === 'bursts'
+      expect(args).toEqual(submitArgs(root, s, jobs[i]!, burst ? s.hosts[0]! : null))
+      expect(args.includes('--host')).toBe(burst)
+      if (burst) expect(BURST_HOSTS.some(host => host === args[args.indexOf('--host') + 1])).toBe(true)
+      expect(args).not.toContain('--host-mutex')
       expect(args.includes('--exclusive')).toBe(jobs[i]!.part === 'bursts')
     }
     expect(JSON.parse(readFileSync(join(root, 'jobs.json'), 'utf8')).burstIsolation).toBe(BURST_ISOLATION)
@@ -4148,6 +4168,89 @@ test('driver concludes only terminal submissions; interrupted runs remain resuma
 })
 
 describe('keyless collab1 and explicit proof merge', () => {
+  test('remote child allowlist omits all GH_TOKEN prefixes without changing admission or its input', () => {
+    const env = { HOME: '/fixture/home', PATH: '/fixture/bin', TMPDIR: '/fixture/old-tmp',
+      GH_TOKEN_PERSONAL: fakeToken('', 'personal'), GH_TOKEN_WORK: fakeToken('', 'work'), GH_TOKEN_ANYTHING: fakeToken('', 'anything'), GH_TOKENOTHER: fakeToken('', 'prefix') }
+    const before = { ...env }
+    expect(() => requireKeylessEnvironment(env)).not.toThrow()
+    const child = remoteChildEnvironment(env, '/fixture/run-tmp')
+    expect(child).toEqual({ HOME: env.HOME, PATH: env.PATH, TMPDIR: '/fixture/run-tmp' })
+    expect(Object.keys(env)).toEqual(Object.keys(before))
+    expect(Object.keys(env).every(name => env[name as keyof typeof env] === before[name as keyof typeof before])).toBe(true)
+    assertNoLeak(child)
+  })
+
+  test('Codex transport targets the replacement host', () => {
+    expect(CODEX_HOST).toBe('gmahoney-test2')
+    expect(sshArgs('true')).toEqual(['ssh', CODEX_HOST, 'true'])
+  })
+
+  test.each([
+    ['obsolete host', 'gmahoney-collab1', false],
+    ['replacement host', 'gmahoney-test2', true],
+    ['existing child guarantees', CODEX_HOST, true],
+  ] as const)('remote admission and child isolation: %s with trap codex first on PATH', (_label, host, admitted) => {
+    const root = scratch(), tree = join(root, 'tree'), scripts = join(tree, 'scripts'), bin = join(root, 'bin')
+    mkdirSync(scripts, { recursive: true }); mkdirSync(bin)
+    mkdirSync(join(tree, 'docker'))
+    writeFileSync(join(tree, 'docker/Dockerfile.test'), 'FROM fixture-base\n')
+    // Only runner modules and executable adapters are faked. Exercise the real
+    // remote entry, admission, spawn environment and evidence export together.
+    writeFileSync(join(scripts, 'ci-run.ts'), `
+      export const validateRun = () => ({ ok: true })
+      export const baseImageNameOf = () => ({ ok: true, name: 'fixture-base' })
+      export const runDirPath = () => ${JSON.stringify(join(root, 'absent-lane'))}
+      export const openLockFile = () => { throw new Error('unexpected real lock') }
+      export const createRunnerLog = () => ({})
+      export const secretScan = () => []
+    `)
+    writeFileSync(join(scripts, 'codex-login.ts'), `
+      export const realCodexLoginDeps = () => ({ readConfig: () => '' })
+      export const codexModelFromConfig = () => ${JSON.stringify(CODEX_MODEL)}
+      export const acquireCodexLogin = async () => ({ postcheck() {}, secretValues: () => [], release() {} })
+    `)
+    const callsFile = join(root, 'child-calls.jsonl')
+    const adapter = `#!${process.execPath}
+      import { appendFileSync } from 'node:fs'
+      const args = process.argv.slice(2)
+      appendFileSync(${JSON.stringify(callsFile)}, JSON.stringify({ tool: process.argv[1].split('/').pop(), args, names: Object.keys(process.env) }) + '\\n')
+      process.exit(args[0] === 'scripts/ci-verdict.ts' ? 3 : 0)
+    `
+    for (const tool of ['bun', 'docker', 'codex']) writeFileSync(join(bin, tool), adapter, { mode: 0o755 })
+    const bootstrap = join(root, 'remote-bootstrap.ts')
+    writeFileSync(bootstrap, `
+      import { mock } from 'bun:test'
+      import * as os from 'node:os'
+      const [modulePath, root, host, commit, model] = process.argv.slice(2)
+      mock.module('node:os', () => ({ ...os, hostname: () => host }))
+      const { remoteMain } = await import(modulePath)
+      await remoteMain(root, commit, model)
+    `)
+    const child = runInFakeHome({
+      scriptPath: bootstrap, args: [join(repo, 'scripts/sched-lanes/collab1-remote.ts'), root, host, sha, CODEX_MODEL],
+      home: root, cwd: root, tools: [], pathDirs: [bin], timeoutMs: 3000, env: {
+        GH_TOKEN_PERSONAL: fakeToken('', 'personal'), GH_TOKEN_WORK: fakeToken('', 'work'), GH_TOKEN_ANYTHING: fakeToken('', 'anything'), GH_TOKENOTHER: fakeToken('', 'prefix'),
+      },
+    })
+    expect(child.observedHomedir).toBe(root)
+    assertNoLeak(child)
+    expect(child.status).toBe(0)
+    const manifest = JSON.parse(readFileSync(join(root, 'manifest.json'), 'utf8'))
+    const calls = existsSync(callsFile) ? readFileSync(callsFile, 'utf8').trim().split('\n').map(line => JSON.parse(line) as { tool: string; args: string[]; names: string[] }) : []
+    assertNoLeak({ stdout: child.stdout, stderr: child.stderr, manifest, calls, evidence: existsSync(join(root, 'evidence')) ? writtenFile(join(root, 'evidence')) : [] })
+    expect(manifest.hostname).toBe(host)
+    expect(manifest.outcome).toBe(admitted ? 'PASS' : 'FAIL')
+    if (!admitted) {
+      expect(calls).toEqual([])
+    } else {
+      expect(calls.map(call => [call.tool, call.args[0]])).toEqual([
+        ['bun', 'install'], ['docker', 'build'], ['bun', 'scripts/ci-run.ts'], ['bun', 'scripts/ci-verdict.ts'], ['bun', 'scripts/real-agent-matrix.ts'],
+      ])
+      for (const call of calls) expect(call.names.filter(name => name.startsWith('GH_TOKEN'))).toEqual([])
+      expect(calls.some(call => call.tool === 'codex')).toBe(false)
+    }
+  })
+
   test('remote guard refuses every forbidden family member, even empty, without exposing values', () => {
     expect(() => requireKeylessEnvironment({ HOME: '/fixture/home', PATH: '/fixture/bin' })).not.toThrow()
     for (const name of ['CI_ANTHROPIC_API_KEY', 'CI_ANTHROPIC_MODEL', 'CI_ANTHROPIC_FUTURE', 'ANTHROPIC_API_KEY', 'ANTHROPIC_BASE_URL', 'ANTHROPIC_AUTH_TOKEN', 'GH_TOKEN']) {

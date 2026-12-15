@@ -5761,9 +5761,11 @@ key `sel-bursts`, only requested timing workloads and a recomputed estimate.
 with package identity and a canary per batch key. A lost submit reply retains
 an uncertain intent; resume never submits it again.
 
-`burstIsolation` defaults to `exclusive-serial` with one outstanding batch.
-The other exclusive spellings remain placement aliases, while shared timing
-submission is refused. Jobsched owns placement and host draining.
+`burstIsolation` defaults to `exclusive-per-host` with one outstanding batch,
+submitted with `--exclusive` and `--host` on gmahoney-test or gmahoney-test3.
+The dedicated Codex host is excluded from `BURST_HOSTS`. The unpinned
+`exclusive-serial` and `exclusive-parallel` modes remain explicit options,
+while shared timing submission is refused. Jobsched owns host draining.
 
 Queued
 batches and uncertain remote stops retain the slot; merge validates actual

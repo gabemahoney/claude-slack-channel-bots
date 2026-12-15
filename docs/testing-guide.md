@@ -5,13 +5,14 @@ For lane 2b and the heavy run on the shared development box, follow
 One exclusive 5-CPU batch runs test-1, the 17 bursts in ascending order and
 test-31 last. Commit-derived heavy Claude invocations run on scheduler hosts;
 test-41 and the commit-derived Codex trials run through the operator
-entry on collab1, using its own login and gpt-6.1-sol.
+entry on gmahoney-test2, using its own login and gpt-6.1-sol.
 
 The main driver never uses SSH. All three kit parts
 must pass, with unchanged assertions and Codex credential isolation; the full
 check also requires Lane 1, Lane 2a and separate Local Test 75 evidence at
 the same commit; the batch supplies Test 31 evidence.
 The remote helper refuses all Claude environment variables and `GH_TOKEN`.
+Other `GH_TOKEN`-prefixed variables are omitted from its child environments.
 
 The proof-only commit exception and its test-tree equality check are documented
 with that procedure; normal full-check evidence requires one commit.
@@ -1596,7 +1597,7 @@ carry job/version identity. Subsequent version jobs and Codex run after scenario
 failures; admission/build, interruption and container cleanup failures remain
 fatal. A full PASS still requires every original invocation to pass.
 
-Codex admission and the scratch-config policy are documented once in [docker/README.md](../docker/README.md#codex-admission-login-and-scratch-lifecycle). Never read actual host credentials or settings in host unit tests: use `makeFakeCodexHome` and `makeFakeCodexLogin` from `tests/test-helpers/ci-run.ts`, injected dependencies and `assertNoLeak`. The names-only `CODEX_HOST_CONFIG_KEYS` projection is plain runtime environment metadata, never host values. Supply the same `CI_ANTHROPIC_*` environment directly to the `/ci` runner and every verdict-reader call; the local heavy coordinator reads those CI names directly. Codex is always local, contained and excluded from scheduler jobs. For the full check its local containers run on gmahoney-collab1 with that VM's own login and gpt-6.1-sol, never on dev2. The operator entry and combined merge are in [the scheduler lanes procedure](../docker/README.md#the-scheduler-lanes-lane-2b-and-the-heavy-run); no Claude key is needed there, and any Claude environment variable or `GH_TOKEN` is refused. `/ci-live` retains its own container and test workspace.
+Codex admission and the scratch-config policy are documented once in [docker/README.md](../docker/README.md#codex-admission-login-and-scratch-lifecycle). Never read actual host credentials or settings in host unit tests: use `makeFakeCodexHome` and `makeFakeCodexLogin` from `tests/test-helpers/ci-run.ts`, injected dependencies and `assertNoLeak`. The names-only `CODEX_HOST_CONFIG_KEYS` projection is plain runtime environment metadata, never host values. Supply the same `CI_ANTHROPIC_*` environment directly to the `/ci` runner and every verdict-reader call; the local heavy coordinator reads those CI names directly. Codex is always local, contained and excluded from scheduler jobs. For the full check its local containers run on gmahoney-test2 with that VM's own login and gpt-6.1-sol, never on dev2. The operator entry and combined merge are in [the scheduler lanes procedure](../docker/README.md#the-scheduler-lanes-lane-2b-and-the-heavy-run); no Claude key is needed there, and any Claude environment variable or exact `GH_TOKEN` is refused. Other `GH_TOKEN`-prefixed variables are omitted from its child environments. `/ci-live` retains its own container and test workspace.
 
 Only test 41 and the five named Codex heavy entrypoints select `assert_codex_d1_safety` as their closing assertion. Require no CSCB server or process record, positive harness spawn/send and agent-director tmux calls, no tmux outside the harness-to-agent-director chain, and no finished-row kills or deletes; empty or malformed logs fail. The assertion must pass in the script's own shell, and the EXIT trap rechecks the original logs after cleanup.
 

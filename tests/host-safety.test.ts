@@ -487,6 +487,16 @@ describe('inherited TMUX_TMPDIR', () => {
 // ---------------------------------------------------------------------------
 
 describe('runInFakeHome', () => {
+  test('script mode forwards checked fixture PATH directories and observes its home', () => {
+    const bin = dirUnder('fixture-bin'), script = join(root, 'path-probe.ts'), tool = join(bin, 'fixture-tool')
+    writeFileSync(tool, '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+    writeFileSync(script, "process.stdout.write(JSON.stringify(Bun.which('fixture-tool')))\n")
+    const result = runInFakeHome({ scriptPath: script, home: root, tools: [], pathDirs: [bin], timeoutMs: 3000 })
+    expect(result.observedHomedir).toBe(root)
+    expect(result.status).toBe(0)
+    expect(JSON.parse(result.payloadStdout)).toBe(tool)
+    assertNoLeak(result)
+  })
   test('throws for the real home before any child starts', () => {
     // A child that ran would import this module first, and importing it writes the marker.
     const marker = join(root, 'child-ran')

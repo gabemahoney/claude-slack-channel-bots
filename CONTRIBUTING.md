@@ -107,7 +107,7 @@ bun scripts/sched-lanes/collab1-part.ts FULL_40_HEX_COMMIT --output /absolute/ru
 bun scripts/sched-lanes/sched-lanes.ts merge /absolute/run-dir
 ```
 
-Test-41 and the 15 Codex trials run on gmahoney-collab1 with its own login
+Test-41 and the 15 Codex trials run on gmahoney-test2 with its own login
 and gpt-6.1-sol. None of these workloads runs on dev2; the main driver never
 uses SSH. No key or login is forwarded. Follow the linked kit contract for
 caps, burst isolation, evidence and resume.
