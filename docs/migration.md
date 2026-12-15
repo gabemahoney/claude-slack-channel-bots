@@ -1,12 +1,12 @@
 # Moving between releases
 
-How to install this release over an earlier one, and how to go back. What changed in each release is in [CHANGELOG.md](../CHANGELOG.md).
+Installation and rollback instructions; release changes are in [CHANGELOG.md](../CHANGELOG.md).
 
 Busy Send bots default to `"busy_send_timing": "next_step"`, including existing bots with no timing key. To keep receiving mid-turn messages only after the turn ends, set `"busy_send_timing": "after_turn"` on each Busy Send persona, confirm the [configuration change](reload.md), then start or resume it. Its Conversation is kept.
 
 ## Migration
 
-For current installation, fresh hosts included, follow [Upgrading to per-Bot Agent Delivery](#upgrading-to-per-bot-agent-delivery): this CSCB and agent-director 0.19.0 install together, and CSCB's npm dependency is only the agent-director client. A host already running 0.19.5 skips that procedure and follows [Upgrading to agent selection](#upgrading-to-agent-selection). Only a host needing the 0.18.x schema preparation also follows [Upgrading from 0.18.x](#upgrading-from-018x).
+For current installation, fresh hosts included, follow [Upgrading to per-Bot Agent Delivery](#upgrading-to-per-bot-agent-delivery): this CSCB and agent-director 0.20.0 or later install together, and CSCB's npm dependency is only the agent-director client. A host already running 0.19.5 skips bridge preparation but keeps the coordinated install checks in [Upgrading to agent selection](#upgrading-to-agent-selection). Only a host needing the 0.18.x schema preparation also follows [Upgrading from 0.18.x](#upgrading-from-018x).
 
 - A periodic `agent-director find-missing` sweep is optional for CSCB recovery; [switch-over step 11](#step-11-schedule-the-daily-expire) schedules one where the host has none, as the workers' user on their tmux socket. The host's sweep schedule can be a cron entry, systemd timer or loop script; as a cron entry:
   ```cron
@@ -19,6 +19,8 @@ For current installation, fresh hosts included, follow [Upgrading to per-Bot Age
 Server notices and already-closed permission prompts posted before the upgrade have no server-post marker, so reactions on them can bring notices as if they were the persona's own replies. Still-open old permission prompts remain excluded, and server notices and permission prompts posted after the upgrade are recognised.
 
 ### Upgrading to agent selection
+
+Before either route starts this release, stage the pair through [Upgrading to per-Bot Agent Delivery](#upgrading-to-per-bot-agent-delivery) step 1 and complete its steps 3–4: the compatible old release performs the checked stop, and the launcher verifies agent-director 0.20.0 or later before callers restart. A 0.19.5 host skips bridge preparation.
 
 Upgrade from 0.19.5 straight to this release and restart the server. A 0.19.4 host instead follows [Upgrading to per-Bot Agent Delivery](#upgrading-to-per-bot-agent-delivery), which installs this release.
 
@@ -79,11 +81,7 @@ Disable the host's autostart for CSCB until step 10 (operator action), and recor
 
 #### Step 3: Stop the old CSCB with its bots
 
-With the old CSCB still installed, run its own stop:
-
-```sh
-claude-slack-channel-bots stop --stop-bots
-```
+With the old CSCB still installed, run its own stop: `claude-slack-channel-bots stop --stop-bots`.
 
 On an existing-persona host (0.11.0 or later), this is the old package's own stop command, reading its current persona configuration and state paths. On a pre-persona host (0.10.x), this is the old version's own `stop --stop-bots`, which reads the old, pre-persona `config.json` from the old state directory, `~/.claude/channels/slack`, where the old package keeps it, since nothing new is installed before step 7. An operator arriving from a startup refusal has first reinstalled the previous CSCB (see [Arrived here from a startup refusal?](#arrived-here-from-a-startup-refusal)), so this holds for them too. From here until step 10, no bot server runs.
 
@@ -123,10 +121,7 @@ A leftover that cannot be ended this way means no Phase 1 install: take step 8's
 
 #### Step 7: Install the new CSCB without starting it
 
-1. Install the staged package over the global install, without starting it; the autostart stays disabled from step 2:
-   ```sh
-   bun install -g claude-slack-channel-bots@<the version recorded in step 1>
-   ```
+1. Install the staged package over the global install, without starting it; the autostart stays disabled from step 2: `bun install -g claude-slack-channel-bots@<the version recorded in step 1>`.
 2. On an existing-persona host (0.11.0 or later), retain its current persona configuration and paths. On a pre-persona host (0.10.x), put the persona configuration in place as `config.json`, in the old state directory, `~/.claude/channels/slack`, which the new CLI keeps using until the new CSCB's first start.
 3. On an existing-persona host, retain its credentials files and paths. On a pre-persona host (0.10.x), write each persona's credentials file with the new CLI (see [`claude-slack-channel-bots credentials`](cli.md#claude-slack-channel-bots-credentials)), into the same directory: each `credentials_file` in the staged configuration names a path there.
 4. On an existing-persona host, retain the current crontable and `/interject` callers. On a pre-persona host (0.10.x), rewrite crontable targets and `/interject` callers to name personas, in the crontable in the same directory.
@@ -157,16 +152,10 @@ Every other agent on the host is started again through its launcher (operator ac
 1. **The orchestrator prompt's worker cleanup (operator action).** Before the new CSCB starts, change worker cleanup in the shared orchestrator prompt, and in its source copy if you keep one, from row-delete cleanup to "kill, then leave the row". This change goes out in the same deploy as agent-director Phase 1. Kill-then-leave works on 0.10.0 too, so a rollback does not revert it.
 2. **Start the new CSCB**, then re-enable the host's autostart for CSCB (operator action):
 
-   On a host already running personas (0.11.0 or later), check each persona before starting:
-   ```sh
-   agent-director get --instance-id cscb_<key>
-   ```
+   On a host already running personas (0.11.0 or later), check each persona before starting: `agent-director get --instance-id cscb_<key>`.
    Record the row's state, labels and `session_id`. Keep the persona's key, `working_directory` and `claude_config_dir` unchanged, and confirm on the pinned tmux socket that no leftover session has the persona's session name. Record the results in the switch-over log.
 
-   Start the server:
-   ```sh
-   claude-slack-channel-bots start
-   ```
+   Start the server: `claude-slack-channel-bots start`.
    During this historical markerless transition only, each earlier-release bot starts a fresh conversation once, including bots already running personas (0.11.0 or later). Memory files are kept; the old conversation context is not retained. The replacement row carries `tag_prompt=1`. A row without the marker is never resumed or typed into. A live row read `working` or `check_permission` is left alone until eligible; one read `waiting`, `pending` or `ask_user` is replaced through the checked recovery path.
 
    On a host switching over from a pre-persona release (0.10.x), the first start has no last-applied record yet, so it checks `config.json`, records it and applies it; after that, edits wait until you apply them (see [Reload](reload.md#reload)). Each persona starts fresh once during this upgrade. Pre-persona rows are kept and never resumed.
@@ -176,7 +165,7 @@ Every other agent on the host is started again through its launcher (operator ac
    A host already using the current state directory keeps that path; with `SLACK_STATE_DIR` set, nothing moves. On a pre-persona host (0.10.x) still using the old default path, this start also moves the old state directory: `~/.claude/channels/slack` is renamed to `~/.config/claude-slack-channel-bots`, a symbolic link to it is left at the old name, and the server logs one `[slack] state-migrate: moved the state directory from …` line to `~/.config/claude-slack-channel-bots/server.log`. Edit `config.json` and the other state files through `~/.config/claude-slack-channel-bots` after it. An existing-persona host still using an earlier default state directory follows the state-directory move described in [Migration](#migration); keep its configuration and credentials paths intact.
 3. **The post-install check (operator action).** Once every agent has been started again, use `agent-director list --state pending` to discover pending instance IDs. For each returned instance ID, run `agent-director get --instance-id <instance_id>` and check `launch_started_at` in that Full Row if it still reads `pending`. Record the result in the switch-over log.
 
-   A reported-in agent can briefly read `pending` without a launch start during agent-director's `[state] settle_ms` window, and queued Held messages can prolong this while raw states change rapidly. CSCB confirms after that interval (immediately at zero), then takes further state confirmations only while agent-director's timestamp shows recent raw-state changes, waiting for each change's settle deadline; no new wait starts after more than 60000 ms from the first response. Only the final answer decides whether to hold the persona; see [agent-director's timing settings](agent-director.md#agent-directors-timing-settings).
+   Before judging a still-pending row, wait for CSCB's [settle-qualified final reading](agent-director.md#agent-directors-timing-settings); a transient missing launch start is not a hold verdict.
 
    On the final qualified read of a still-pending row, a row without one is a human's to look at, and the persona whose row it is is held; an invalid launch start also counts as absent. Follow the human checks under "A persona posts a *Held: launch start not recorded* notice" in [Troubleshooting](troubleshooting.md#troubleshooting). Messages stay queued, and delivery resumes after the hold clears on a reported-in read (`waiting`, `working`, `ask_user` or `check_permission`), `ended`, `missing` or no row.
 
@@ -209,9 +198,7 @@ Remove the daily `agent-director expire` run that switch-over step 11 added to t
 
 #### Step 3: Stop the new CSCB with its bots
 
-```sh
-claude-slack-channel-bots stop --stop-bots
-```
+Run `claude-slack-channel-bots stop --stop-bots`.
 
 The command's failure lines are described in [Precheck before stopping bots](cli.md#precheck-before-stopping-bots) and [What the command prints when a bot can't be stopped](cli.md#what-the-command-prints-when-a-bot-cant-be-stopped).
 
@@ -266,20 +253,13 @@ Revert the shared orchestrator prompt's "hold until after" wording that switch-o
 #### Step 8: Reinstall the previous CSCB
 
 1. Move aside `config.json.last-applied` and `retired-keys.json` from the upgraded run (see [Files beside the config file](reload.md#files-beside-the-config-file)), which are in the host's current state directory after the new CSCB's first start. For rollback to an existing-persona release (0.11.0 or later), restore their switch-over step 1 copies along with the other saved state in item 3; do not discard the previous release's applied configuration or retired-key state.
-2. Reinstall the previous CSCB, the version switch-over step 1 recorded, or else the version the host ran before, without starting it:
-   ```sh
-   bun install -g claude-slack-channel-bots@<the previous version>
-   ```
+2. Reinstall the previous CSCB, the version switch-over step 1 recorded, or else the version the host ran before, without starting it: `bun install -g claude-slack-channel-bots@<the previous version>`.
 3. For rollback to an existing-persona release (0.11.0 or later), restore the saved persona configuration, credentials files, crontable, `/interject` callers and state files, including the last-applied and retired-key records when backed up, at the paths recorded in switch-over step 1. Keep the persona keys, `working_directory`, `claude_config_dir` and `resume_enabled` unchanged. For rollback to a pre-persona release (0.10.x), put back what switch-over step 1 saved: the pre-persona `config.json`, the crontable, the `/interject` callers (the host crontab's `curl` lines included), `access.json` and the Slack token environment variables. Put `config.json`, the crontable and `access.json` back in the old state directory, by its old name, `~/.claude/channels/slack`: after the new CSCB's first start that name is a symbolic link to `~/.config/claude-slack-channel-bots`, and the previous CSCB reads its files through the link. Leave the link in place, and do not make a directory at the old name.
 4. The following manual conversion applies only when rolling back to a pre-persona release (0.10.x). Where switch-over step 1's copy of a file is missing, the operator rebuilds the pre-persona file by hand from the persona configuration, reversing the manual conversion in [Upgrading to personas](#upgrading-to-personas). No tooling does this: CSCB ships no conversion tooling in either direction.
 
 #### Step 9: Start the previous CSCB
 
-Start the previous CSCB, then re-enable the host's autostart for CSCB (operator action), and record it in the switch-over log:
-
-```sh
-claude-slack-channel-bots start
-```
+Start the previous CSCB, then re-enable the host's autostart for CSCB (operator action), and record it in the switch-over log: `claude-slack-channel-bots start`.
 
 ### Upgrading from 0.18.x
 
@@ -310,21 +290,21 @@ For a pre-persona host needing the historical Phase 1 transition, do steps 1, 2,
 
 ### Upgrading to per-Bot Agent Delivery
 
-1. **Install the 0.19.4 bridge first:** record the operator's go-ahead and exact current CSCB version; stage that package and the released AD `v0.19.0` installer/assets, verifying release identities and availability before downtime. Existing Bots also need published `claude-slack-channel-bots@0.19.4`; unavailable releases mean stop, with no RC/source substitute.
+1. **Install the 0.19.4 bridge first:** record the operator's go-ahead and exact current CSCB version; stage that package and the released AD `v0.20.0` installer/assets, verifying release identities and availability before downtime. Existing Bots also need published `claude-slack-channel-bots@0.19.4`; unavailable releases mean stop, with no RC/source substitute.
    - **Classify the host:** as the workers' user, check the bot launcher's HOME/PATH and preferred `$HOME/.config/agent-director/bin/agent-director`; run `agent-director version` only when its binary is found. Locate any existing installation, store or workers even without Bots, recording the resolved binary, `config_dir`, store and user/HOME/tmux identity; a missing command alone proves no fresh host.
    - **No existing Bots:** skip bridge preparation and continue at step 3; only when AD installation, state and workers are all absent is there no old-CLI reconciliation, store restore or migration to invent. A host with AD state/workers still needs step 3's existing-AD checks; resolve an absent compatible CLI before proceeding.
    - **Existing Bots:** complete only applicable [historical pre-persona/markerless](#switching-over-to-agent-director-phase-1) or [0.18.x schema preparation](#upgrading-from-018x), then disable autostart and use the still-installed compatible release's [`claude-slack-channel-bots stop --stop-bots`](cli.md#claude-slack-channel-bots-stop), checking success. Install with `bun install -g claude-slack-channel-bots@0.19.4` and run `claude-slack-channel-bots start` on its compatible AD, retaining persona keys, directories, resume settings, store and Conversations; relocate the files again if that start moves their state directory.
 2. **Prepare every Claude Bot on the running bridge:** ask for each Bot's `"agent_delivery": "typed"` or `"agent_delivery": "busy_send"` and write only `config.json` using the [configuration choices](configuration.md#personas-configjson). Read the fresh preview, [confirm](reload.md#confirming-a-change), and verify `reload-applied` and every chosen value in `config.json.last-applied` before upgrading; never hand-edit an adopted applied record. This delivery-only confirmation keeps the bridge's Bot/session/Conversation unchanged; saving or restarting confirms nothing.
-3. **Install this CSCB release and agent-director 0.19.0 together in one coordinated install step:** reconfirm the go-ahead and staged identities. Keep CSCB stopped between these changes. The following shutdown/backup checks apply only to installations, state or workers that exist:
-   - **CSCB:** disable existing autostart; for Bots, use the still-installed bridge's `claude-slack-channel-bots stop --stop-bots` and check success. Stop an existing server without Bots with plain `claude-slack-channel-bots stop`, restoring its compatible CLI first if absent; skip this only when neither CSCB installation nor server exists. Back up existing stopped config/applied state, keeping unconfirmed intent separately.
+3. **Install this CSCB release and agent-director 0.20.0 together in one coordinated install step:** reconfirm the go-ahead and staged identities. Keep CSCB stopped between these changes. The following shutdown/backup checks apply only to installations, state or workers that exist:
+   - **CSCB:** disable existing autostart; for Bots, use the still-installed bridge's `claude-slack-channel-bots stop --stop-bots` and check success (the compatible 0.19.5 release performs this stop when bridge preparation was skipped). Stop an existing server without Bots with plain `claude-slack-channel-bots stop`, restoring its compatible CLI first if absent; skip this only when neither CSCB installation nor server exists. Back up existing stopped config/applied state, keeping unconfirmed intent separately.
    - **Existing AD installation, state or workers, even without Bots:** disable agent launchers and sweep/expiry automation; stop all workers, callers and long-running AD processes, including TypeScript clients and `agent-director serve`, through the compatible installed release's checked stop/kill procedure. Run `agent-director find-missing` and `agent-director list` to verify all affected rows are `ended` or `missing`, and independently verify process exit and no agent sessions/windows on the recorded socket; non-live rows alone prove no exit. Unresolved rows, processes or sessions mean stop, without an installer, fabricated row, SQL edit or side-by-side bypass.
    - **Existing-install backup:** retain original flags/install directory, registrations, config/templates, installation and compatible store, including external SQLite DB/WAL/SHM files where present; keep each store with its own binary version. For a genuinely new AD install, choose the working directory and flags with the released installer; no original-install lookup or old-store backup is required.
-   - **Install:** from a shell AD did not launch, follow [the released AD 0.19.0 installer](https://github.com/gabemahoney/agent-director/blob/v0.19.0/skills/install-agent-director/SKILL.md), including its applicable existing-install/store precautions; use its staged installer in the original directory/repository for an existing installation or the chosen directory for a new one. Replace the placeholders below with the recorded version/path and reviewed flags, omitting flags only as that installer directs; never copy a binary by hand.
+   - **Install:** from a shell AD did not launch, follow [the released AD 0.20.0 installer](https://github.com/gabemahoney/agent-director/blob/v0.20.0/skills/install-agent-director/SKILL.md), including its applicable existing-install/store precautions; use its staged installer in the original directory/repository for an existing installation or the chosen directory for a new one. Replace the placeholders below with the recorded version/path and reviewed flags, omitting flags only as that installer directs; never copy a binary by hand.
      ```sh
-     bash <absolute path to staged v0.19.0 install.sh> --from-release v0.19.0 <reviewed installer flags>
+     bash <absolute path to staged v0.20.0 install.sh> --from-release v0.20.0 <reviewed installer flags>
      bun install -g claude-slack-channel-bots@<exact current version recorded in step 1>
      ```
-   - **Verify:** run `agent-director version` in the launcher environment; its resolved binary must report the staged 0.19.0 identity and intended `config_dir`; fix stale PATH/hook/MCP registrations using that installer. Recheck [settings and call timeout](agent-director.md#sizing-the-agent-director-call-timeout) under the recorded user/HOME/tmux identity, then restart only compatible callers and verify their process start identities postdate installation.
+   - **Verify:** run `agent-director version` in the launcher environment; its resolved binary must report the staged 0.20.0 identity and intended `config_dir`; fix stale PATH/hook/MCP registrations using that installer. Recheck [settings and call timeout](agent-director.md#sizing-the-agent-director-call-timeout) under the recorded user/HOME/tmux identity, then restart only compatible callers and verify their process start identities postdate installation.
 4. **Start and verify the Bots return with their Conversations:** before a first server start, complete [Quick Start](../README.md#quick-start) steps 2–4 once: verify the installed package's two postinstall files exist, configure personas with explicit delivery choices for Claude, explicit supported Agents on all entries, and no Claude delivery fields on Codex, and write credentials only through the operator's terminal command. Then run `claude-slack-channel-bots start`; check every expected Bot's applied choice and actual service, comparing eligible existing Bots' `session_id`/Conversation with the bridge record; this path requires no new Conversation for those Bots.
    - A missing choice refuses only that Bot: add its own choice, read/confirm the preview and follow [restoration](../skills/debug-slack-channel-bots/SKILL.md#persona-agent-refused) and [reload effects](reload.md#what-a-confirmation-applies).
    - A host check alone proves no [covered-delivery compatibility](agent-director.md#delivery-and-reconnect-compatibility); enable intended autostart, launchers and compatible sweep/daily expiry only after choices, service and applicable Conversation continuity are verified.

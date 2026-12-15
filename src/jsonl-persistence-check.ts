@@ -26,7 +26,7 @@ import { isAdErrorInstance } from './ad-error-class.ts'
 import { personaInstanceId, renderPersonaRef, resolveClaudeConfigDir, resolvePersonaAgentFolder } from './persona-identity.ts'
 import { agentProfileFor, ROW_AGENT_DIFFERENT, type SupportedPersonaAgentFields } from './agent-profiles.ts'
 import { describeThrownValue } from './persona-connection-errors.ts'
-import { describeTranscriptReference, type TranscriptRowFields } from './session-transcript.ts'
+import { describeTranscriptReference } from './session-transcript.ts'
 import { notifySafely, type PersonaNotify } from './persona-notifier.ts'
 // Import cycle with session-manager.ts: use these imports only inside functions, never at module top level.
 import { AGENT_SWITCH_WHY, compareRowToPersona } from './session-manager.ts'
@@ -354,7 +354,7 @@ async function checkPersonaTranscript(persona: Persona, fx: Layer2Effects): Prom
     return
   }
 
-  let row: GetResult & TranscriptRowFields
+  let row: GetResult
   if (fx.isShuttingDown()) return
   try {
     row = await fx.getRow(key, instanceId)

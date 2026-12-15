@@ -65,6 +65,7 @@ import type { ResolveSystemBinaryResult } from 'agent-director'
 
 import {
   buildAgentDeliveryHostNote,
+  buildCodexBotsHostNote,
   buildInstallCheckPhase1Note,
   buildSystemInstallTooOldMessage,
   decideHostAdVersion,
@@ -76,6 +77,7 @@ import {
   HOST_VERSION_OUTCOME_FAIL,
   HOST_VERSION_OUTCOME_PASS_BELOW_FLOOR,
   meetsPhase1Floor,
+  meetsAgentDeliveryFloor,
   PHASE1_RUNBOOK_DOC,
   PHASE1_RUNBOOK_SECTION_TITLE,
   PUBLISHING_HOST_BLOCK_HEADING,
@@ -95,6 +97,7 @@ import {
 
 export {
   AD_BELOW_AGENT_DELIVERY_FLOOR,
+  AD_BELOW_CODEX_BOTS_FLOOR,
   AD_BELOW_PHASE1_FLOOR,
   AD_SHIM_CATALOG_INCOMPLETE,
   AD_SYSTEM_INSTALL_NOT_FOUND,
@@ -416,8 +419,9 @@ export async function runInstallCheck(deps: InstallCheckDeps = {}): Promise<Inst
     floor,
   }
   if (outcome.kind === HOST_VERSION_OUTCOME_PASS_BELOW_FLOOR) {
+    const parts = { foundVersion: outcome.version, binaryPath: outcome.binaryPath }
     success.note = meetsPhase1Floor(outcome.version)
-      ? buildAgentDeliveryHostNote({ foundVersion: outcome.version, binaryPath: outcome.binaryPath })
+      ? (meetsAgentDeliveryFloor(outcome.version) ? buildCodexBotsHostNote(parts) : buildAgentDeliveryHostNote(parts))
       : buildInstallCheckPhase1Note(outcome.version)
   }
   return success

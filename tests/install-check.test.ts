@@ -1,3 +1,5 @@
+import { buildCodexBotsHostNote, meetsCodexBotsFloor, CODEX_BOTS_UPGRADE_INSTRUCTION } from '../src/ad-version-gate.ts'
+import { PRE_CODEX_BOTS_AD_VERSION } from './test-helpers/agent-director-versions.ts'
 /**
  * install-check.test.ts — `runInstallCheck` (src/install-check.ts) over an
  * injected resolver.
@@ -118,8 +120,8 @@ import {
 import {
   BELOW_CLIENT_MIN_VERSION,
   CLIENT_MIN_VERSION,
-  AGENT_DELIVERY_VERSION,
-  AGENT_DELIVERY_LATER_PATCH,
+  CODEX_BOTS_VERSION,
+  CODEX_BOTS_LATER_PATCH,
   PRE_AGENT_DELIVERY_AD_VERSION,
   DEV_PLACEHOLDER_VERSION,
   DEV_UNPARSEABLE_VERSION,
@@ -276,10 +278,10 @@ afterEach(() => {
 // ---------------------------------------------------------------------------
 
 describe('runInstallCheck: Agent Delivery host floor', () => {
-  test.each([CLIENT_MIN_VERSION, PRE_AGENT_DELIVERY_AD_VERSION, AGENT_DELIVERY_VERSION, AGENT_DELIVERY_LATER_PATCH])('%s: one resolver call, success with the release-specific note only below the serving floor', async version => {
+  test.each([CLIENT_MIN_VERSION, PRE_AGENT_DELIVERY_AD_VERSION, PRE_CODEX_BOTS_AD_VERSION, CODEX_BOTS_VERSION, CODEX_BOTS_LATER_PATCH])('%s: one resolver call, success with the release-specific note only below the serving floor', async version => {
     const path = binaryPath('released-floor')
     const { result, calls } = await check({ version, path })
-    const note = meetsAgentDeliveryFloor(version) ? {} : { note: buildAgentDeliveryHostNote({ foundVersion: version, binaryPath: path }) }
+    const note = meetsCodexBotsFloor(version) ? {} : { note: (meetsAgentDeliveryFloor(version) ? buildCodexBotsHostNote : buildAgentDeliveryHostNote)({ foundVersion: version, binaryPath: path }) }
     expect(result).toEqual({ ok: true, binaryPath: path, binaryVersion: version, floor: CLIENT_MIN_VERSION, ...note })
     expect(result).toEqual(cannedSuccessResult({ binaryVersion: version, binaryPath: path }))
     expect(calls).toHaveLength(1)
@@ -776,7 +778,7 @@ describe('the forbidden forms the sweep adds: self-checks', () => {
 describe('runInstallCheck: no message and no note advises upgrading, re-installing or installing agent-director, or removing a file', () => {
   /** Every case above, as a (floor seed, resolver) pair. */
   const SWEEP: ReadonlyArray<[label: string, floor: string | InstallCheckFailure, resolve: InstallCheckResolveSystemBinary]> = [
-    ...[PHASE1_RC_VERSION, OLD_AD_VERSION, DEV_PLACEHOLDER_VERSION, CLIENT_MIN_VERSION, BELOW_CLIENT_MIN_VERSION, PRE_AGENT_DELIVERY_AD_VERSION, AGENT_DELIVERY_VERSION].map(
+    ...[PHASE1_RC_VERSION, OLD_AD_VERSION, DEV_PLACEHOLDER_VERSION, CLIENT_MIN_VERSION, BELOW_CLIENT_MIN_VERSION, PRE_AGENT_DELIVERY_AD_VERSION, PRE_CODEX_BOTS_AD_VERSION, CODEX_BOTS_VERSION].map(
       (version): [string, string, InstallCheckResolveSystemBinary] => [
         `resolved ${version}`,
         CLIENT_MIN_VERSION,
@@ -812,7 +814,8 @@ describe('runInstallCheck: no message and no note advises upgrading, re-installi
       setFloorForTests(floor)
       const result = await runInstallCheck({ resolveSystemBinary: resolve })
       const raw = result.ok ? result.note : result.message
-      const text = raw !== undefined && result.ok && meetsPhase1Floor(result.binaryVersion) && !meetsAgentDeliveryFloor(result.binaryVersion) ? withoutAgentDeliveryRunbookSpan(raw) : raw
+      const oldText = raw !== undefined && result.ok && meetsPhase1Floor(result.binaryVersion) && !meetsAgentDeliveryFloor(result.binaryVersion) ? withoutAgentDeliveryRunbookSpan(raw) : raw
+      const text = oldText !== undefined && result.ok && meetsAgentDeliveryFloor(result.binaryVersion) && !meetsCodexBotsFloor(result.binaryVersion) ? oldText.replace(CODEX_BOTS_UPGRADE_INSTRUCTION, '') : oldText
       if (text === undefined) continue
       texts.push(text)
       expect({ label, upgradeAgentDirector: /upgrade\s+agent-director/i.test(text) }).toEqual({

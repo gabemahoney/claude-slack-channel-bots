@@ -28,7 +28,7 @@
 #                    plain major.minor.patch (no pre-release); with
 #                    --package, the package's dependency on agent-director
 #                    is exactly that version; the independent package
-#                    PHASE1_FLOOR_VERSION is checked at step 6;
+#                    runtime floors are checked at step 6;
 #   3 content        the client's files equal that tarball's;
 #   4 exports        the client exports the required Phase 1 and submission
 #                    safety classes, each an AgentDirectorError class;
@@ -52,7 +52,7 @@ set -euo pipefail
 MARKER=/etc/cscb-ci-image
 RELEASE_RECORD=/opt/agent-director/client/release.json
 PHASE1_CLASSES='ErrTmuxKillFailed ErrTmuxUnresponsive ErrTmuxSessionConflict ErrSubmissionUnconfirmed ErrExperimentalAgentDisabled ErrAgentCapabilityUnsupported ErrModelMissing ErrHostCredentialMissing ErrTooManyIds'
-# The installed package's module that exports CSCB's Phase 1 floor.
+# The installed package's module that exports CSCB's runtime floors.
 PHASE1_MODULE=src/ad-version-gate.ts
 PLAIN_RELEASE_RE='^[0-9]+\.[0-9]+\.[0-9]+$'
 
@@ -168,15 +168,24 @@ if [[ "${MODE}" == --package && "${CANDIDATE}" != true ]]; then
     PIN=$(jq -r '.dependencies["agent-director"] // "(none)"' "${TARGET}/package.json")
     [ "${PIN}" = "${CLIENT_VERSION}" ] \
         || fail '2 (version)' "${TARGET}/package.json pins agent-director ${PIN}, not exactly the client's ${CLIENT_VERSION}"
+fi
+# Candidate records relax exact package pin equality, never runtime floors.
+CSCB_FLOORS=()
+CSCB_FLOOR_NAMES=('Phase 1' 'Agent Delivery' 'Codex Bots')
+if [ "${MODE}" = --package ]; then
     if ! (cd / && GATE="${TARGET}/${PHASE1_MODULE}" bun --no-install -e '
 const m = await import(process.env.GATE)
-if (typeof m.PHASE1_FLOOR_VERSION !== "string") throw new Error("no string export PHASE1_FLOOR_VERSION")
-process.stdout.write(m.PHASE1_FLOOR_VERSION)
+for (const name of ["PHASE1_FLOOR_VERSION", "AGENT_DELIVERY_FLOOR_VERSION", "CODEX_BOTS_FLOOR_VERSION"]) {
+  if (typeof m[name] !== "string" || !/^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/.test(m[name])) {
+    throw new Error(`invalid package floor ${name}`)
+  }
+  process.stdout.write(m[name] + "\n")
+}
 ') > "${SCRATCH}/p1.out" 2> "${SCRATCH}/p1.err"; then
-        fail '2 (version)' "cannot read PHASE1_FLOOR_VERSION from ${TARGET}/${PHASE1_MODULE}: $(first_line "${SCRATCH}/p1.err")"
+        fail '2 (version)' "cannot read CSCB runtime floors from ${TARGET}/${PHASE1_MODULE}: $(first_line "${SCRATCH}/p1.err")"
     fi
-    P1=$(cat "${SCRATCH}/p1.out")
-    [[ "${P1}" =~ ${PLAIN_RELEASE_RE} ]] || fail '2 (version)' "invalid package Phase 1 floor"
+    mapfile -t CSCB_FLOORS < "${SCRATCH}/p1.out"
+    [ "${#CSCB_FLOORS[@]}" -eq 3 ] || fail '2 (version)' 'invalid package runtime floors'
 fi
 
 # --- 3 content -----------------------------------------------------------
@@ -237,14 +246,17 @@ done
 [ "${BELOW}" -eq 0 ] \
     || fail '6 (floor)' "the agent-director binary's version ${BIN_VERSION} is below the client's floor ${FLOOR} (${FLOOR_FILE})"
 
-if [ -n "${P1:-}" ]; then
-    [[ "${P1}" =~ ${CORE_RE} ]] || fail '6 (floor)' 'invalid CSCB floor'
-    P1_PARTS=("${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}")
+for floor_index in "${!CSCB_FLOORS[@]}"; do
+    CSCB_FLOOR="${CSCB_FLOORS[floor_index]}"
+    [[ "${CSCB_FLOOR}" =~ ${CORE_RE} ]] || fail '6 (floor)' 'invalid CSCB floor'
+    CSCB_PARTS=("${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}")
     for i in 0 1 2; do
-        if ((10#${BIN_PARTS[i]} > 10#${P1_PARTS[i]})); then break; fi
-        if ((10#${BIN_PARTS[i]} < 10#${P1_PARTS[i]})); then fail '6 (floor)' 'runtime below CSCB floor'; fi
+        if ((10#${BIN_PARTS[i]} > 10#${CSCB_PARTS[i]})); then break; fi
+        if ((10#${BIN_PARTS[i]} < 10#${CSCB_PARTS[i]})); then
+            fail '6 (floor)' "runtime below CSCB ${CSCB_FLOOR_NAMES[floor_index]} floor ${CSCB_FLOOR}"
+        fi
     done
-fi
+done
 
 # --- 7 client-create -----------------------------------------------------
 if ! (cd / && CLIENT_ENTRY="${ENTRY}" bun --no-install -e '

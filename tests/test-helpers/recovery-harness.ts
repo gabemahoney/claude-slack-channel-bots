@@ -221,7 +221,7 @@ import {
   type InvalidFlagsHold,
 } from '../../src/invalid-flags-hold.ts'
 import { writeAgentDirectorConfig, type AdConfigInput } from './ad-settings.ts'
-import { AGENT_DELIVERY_VERSION } from './agent-director-versions.ts'
+import { CODEX_BOTS_VERSION } from './agent-director-versions.ts'
 import {
   cannedErr,
   cannedGetResult,
@@ -2175,7 +2175,7 @@ export function makeRecoveryHarness(options: RecoveryHarnessOptions = {}): Recov
     // As main runs it: over the applied configuration, on
     // the kill-retry clock, its shutdown query the shutting-down flag.
     startSweep: (isShuttingDown = () => shuttingDown) => drive(reconcileOrphans(appliedConfig(), killRetryClock, isShuttingDown)),
-    versionRecheck(initial = { version: AGENT_DELIVERY_VERSION }) {
+    versionRecheck(initial = { version: CODEX_BOTS_VERSION }) {
       // As main() installs it: one re-check, never two (a leftover install
       // would answer the triggers instead of this one).
       if (lastAdVersionSeen() !== undefined) throw new Error('recovery harness: a version re-check is already installed')
@@ -2184,7 +2184,7 @@ export function makeRecoveryHarness(options: RecoveryHarnessOptions = {}): Recov
       const stops: number[] = []
       const installed = installAdVersionRecheck({
         resolveSystemBinary: () => makeStubResolveSystemBinary({ calls: resolves, outcomes: [current] })(),
-        baselineVersion: AGENT_DELIVERY_VERSION,
+        baselineVersion: CODEX_BOTS_VERSION,
         // As main() binds it: the startup-errors entry, written under the
         // harness's state directory (`startupErrors()`).
         recordStartupError: (classLabel, message) => recordStartupError(classLabel, message),
@@ -2275,7 +2275,7 @@ export function makeRecoveryHarness(options: RecoveryHarnessOptions = {}): Recov
       unsubscribeVersionChanged = registerVersionChangedListener()
       installAdVersionRecheck({
         resolveSystemBinary: makeStubResolveSystemBinary({ calls: resolves, outcomes: [{ version }] }),
-        baselineVersion: AGENT_DELIVERY_VERSION,
+        baselineVersion: CODEX_BOTS_VERSION,
         recordStartupError: () => {},
         stop: (exitCode) => {
           stops.push(exitCode)

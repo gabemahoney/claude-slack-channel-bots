@@ -1,3 +1,4 @@
+import { buildCodexBotsHostNote, meetsCodexBotsFloor } from '../../src/ad-version-gate.ts'
 /**
  * install-check-fixtures.ts — Test helpers for
  * src/install-check.ts (the install check) and its callers
@@ -60,7 +61,7 @@ import {
   type InstallCheckResult,
   type InstallCheckSuccess,
 } from '../../src/install-check.ts'
-import { CLIENT_MIN_VERSION, AGENT_DELIVERY_VERSION } from './agent-director-versions.ts'
+import { CLIENT_MIN_VERSION, CODEX_BOTS_VERSION } from './agent-director-versions.ts'
 
 // ---------------------------------------------------------------------------
 // Canonical constants
@@ -153,7 +154,7 @@ export interface CannedSuccessOptions extends Partial<InstallCheckSuccess> {
 /**
  * Build a canned InstallCheckSuccess result, shaped as `runInstallCheck`
  * returns it. Defaults: `binaryPath` {@link CANNED_BINARY_PATH},
- * `binaryVersion` `AGENT_DELIVERY_VERSION` (meets both floors), `floor`
+ * `binaryVersion` `CODEX_BOTS_VERSION` (meets all serving floors), `floor`
  * `CLIENT_MIN_VERSION`, and so no note. A `binaryVersion` below Phase 1
  * (e.g. `OLD_AD_VERSION`, `DEV_PLACEHOLDER_VERSION`, {@link SATISFYING_VERSION})
  * carries the Phase 1 note; one admitted by Phase 1 but below Agent Delivery
@@ -164,7 +165,7 @@ export function cannedSuccessResult(opts: CannedSuccessOptions = {}): InstallChe
   const result: InstallCheckSuccess = {
     ok: true,
     binaryPath: CANNED_BINARY_PATH,
-    binaryVersion: AGENT_DELIVERY_VERSION,
+    binaryVersion: CODEX_BOTS_VERSION,
     floor: CLIENT_MIN_VERSION,
     ...fields,
   }
@@ -174,6 +175,9 @@ export function cannedSuccessResult(opts: CannedSuccessOptions = {}): InstallChe
     result.note = buildInstallCheckPhase1Note(result.binaryVersion)
   } else if (phase1Note !== false && !meetsAgentDeliveryFloor(result.binaryVersion)) {
     result.note = buildAgentDeliveryHostNote({ foundVersion: result.binaryVersion, binaryPath: result.binaryPath })
+  }
+  else if (phase1Note !== false && !meetsCodexBotsFloor(result.binaryVersion)) {
+    result.note = buildCodexBotsHostNote({ foundVersion: result.binaryVersion, binaryPath: result.binaryPath })
   }
   return result
 }

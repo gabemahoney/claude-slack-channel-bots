@@ -1,3 +1,6 @@
+import { PRE_CODEX_BOTS_AD_VERSION } from './test-helpers/agent-director-versions.ts'
+import { AD_BELOW_CODEX_BOTS_FLOOR } from '../src/install-check-labels.ts'
+import { buildBelowCodexBotsFloorMessage, CODEX_BOTS_REQUIRED_PHRASE, CODEX_BOTS_UPGRADE_INSTRUCTION } from '../src/ad-version-gate.ts'
 
 
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
@@ -103,7 +106,7 @@ import {
   makeStubResolveSystemBinary,
   type StubResolveSystemBinaryOutcome
 } from './test-helpers/agent-director-stub.ts'
-import { AGENT_DELIVERY_VERSION, AGENT_DELIVERY_LATER_PATCH, PRE_AGENT_DELIVERY_AD_VERSION, CLIENT_MIN_VERSION, DEV_PLACEHOLDER_VERSION } from './test-helpers/agent-director-versions.ts'
+import { CODEX_BOTS_VERSION, CODEX_BOTS_LATER_PATCH, PRE_AGENT_DELIVERY_AD_VERSION, CLIENT_MIN_VERSION, DEV_PLACEHOLDER_VERSION } from './test-helpers/agent-director-versions.ts'
 import { LEAK_SENTINEL, assertNoLeak, sentinelInMessage, writtenFile } from './test-helpers/credentials.ts'
 import { createFakeClock } from './test-helpers/fake-clock.ts'
 import { runInFakeHome } from './test-helpers/fake-home-subprocess.ts'
@@ -365,7 +368,7 @@ describe('(hatch A3): ad-below-phase1-floor and ad-system-install-too-old, from 
     const logs: string[] = []
     const recheck = createAdVersionRecheck({
       resolveSystemBinary: makeStubResolveSystemBinary({ outcomes: [outcome] }),
-      baselineVersion: AGENT_DELIVERY_VERSION,
+      baselineVersion: CODEX_BOTS_VERSION,
       recordStartupError: recorderInto(logDir),
       stop: (code) => {
         stops.push(code)
@@ -400,7 +403,23 @@ describe('(hatch A3): ad-below-phase1-floor and ad-system-install-too-old, from 
     assertNoLeak(writtenFile(join(logDir, LOG_NAME)))
   })
 
-  test.each([AGENT_DELIVERY_VERSION, AGENT_DELIVERY_LATER_PATCH])('%s: startup and runtime passing controls persist no entry and neither exit nor stop', async version => {
+  test.each(['startup', 'runtime'] as const)('Codex Bots %s refusal: real writer persists exactly one builder-derived, token-free entry of the new class', async site => {
+    const path = binaryPath()
+    if (site === 'startup') {
+      await startupGate(makeStubCreateClient({ client: makeStubClient({ binaryVersion: PRE_CODEX_BOTS_AD_VERSION, binaryPath: path }) }))
+    } else { await runtimeRecheck({ version: PRE_CODEX_BOTS_AD_VERSION, path }) }
+    const message = buildBelowCodexBotsFloorMessage({ foundVersion: PRE_CODEX_BOTS_AD_VERSION, binaryPath: path }, site === 'runtime' ? FOUND_BY_RUNTIME_RECHECK : undefined)
+    expect(onlyEntry(logDir, AD_BELOW_CODEX_BOTS_FLOOR)).toBe(oneLine(message))
+    expect(message).toContain(CODEX_BOTS_REQUIRED_PHRASE)
+    expect(message).toContain(CODEX_BOTS_UPGRADE_INSTRUCTION)
+    expectNoUpgradeForm(message.replace(CODEX_BOTS_UPGRADE_INSTRUCTION, ''))
+    const written = readFileSync(join(logDir, LOG_NAME), 'utf-8').trim().split('\n')
+    expect(written).toHaveLength(1)
+    expect(written[0]).toMatch(/^\[\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z\] /)
+    assertNoLeak(writtenFile(join(logDir, LOG_NAME)))
+  })
+
+  test.each([CODEX_BOTS_VERSION, CODEX_BOTS_LATER_PATCH])('%s: startup and runtime passing controls persist no entry and neither exit nor stop', async version => {
     const exits: number[] = [], stops: number[] = []
     await runAgentDirectorStartupGate(makePassingGateDeps({
       createClient: makeStubCreateClient({ client: makeStubClient({ binaryVersion: version }) }),
@@ -408,7 +427,7 @@ describe('(hatch A3): ad-below-phase1-floor and ad-system-install-too-old, from 
     }))
     const clock = createFakeClock()
     const recheck = createAdVersionRecheck({
-      resolveSystemBinary: makeStubResolveSystemBinary({ version }), baselineVersion: AGENT_DELIVERY_VERSION,
+      resolveSystemBinary: makeStubResolveSystemBinary({ version }), baselineVersion: CODEX_BOTS_VERSION,
       recordStartupError: recorderInto(logDir), stop: code => { stops.push(code) }, log: () => {}, clock,
     })
     rechecks.push(recheck)

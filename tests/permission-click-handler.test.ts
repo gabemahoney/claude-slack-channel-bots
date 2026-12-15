@@ -106,7 +106,7 @@ import { createPersonaUpPredicate } from '../src/persona-start.ts'
 import { personaInstanceId, renderPersonaRef } from '../src/persona-identity.ts'
 import { createPersonaDestinations } from '../src/persona-destination.ts'
 import { createPersonaDestinationHold } from '../src/persona-destination-hold.ts'
-import { AGENT_DELIVERY_VERSION } from './test-helpers/agent-director-versions.ts'
+import { CODEX_BOTS_VERSION } from './test-helpers/agent-director-versions.ts'
 import { createFakeClock, type FakeClock } from './test-helpers/fake-clock.ts'
 import { makeDeferredWebApiCall, makeStubSlack, openedDm, type StubSlack } from './test-helpers/slack-stub.ts'
 import {
@@ -2356,7 +2356,7 @@ describe('handlePermissionClick — decide ErrInvalidFlags version re-check', ()
     const clock = createFakeClock()
     const installed = installAdVersionRecheck({
       resolveSystemBinary: makeStubResolveSystemBinary({ calls, outcomes }),
-      baselineVersion: AGENT_DELIVERY_VERSION,
+      baselineVersion: CODEX_BOTS_VERSION,
       recordStartupError: (classLabel) => { startupErrors.push(classLabel) },
       stop: (code) => { stops.push(code) },
       log: (line) => { recheckLogs.push(line) },

@@ -1,3 +1,4 @@
+import { ErrRowChanged, ErrTemplateUnreadable } from '../src/agent-director-errors.ts'
 /**
  * phase1-client-check.test.ts — the pure checker `checkPhase1Client` of the
  * image-side fixture `tests/integration/fixtures/phase1-client-check.ts`
@@ -87,6 +88,8 @@ const BINDINGS: Readonly<Record<Phase1OnlyErrName, ErrorClass>> = {
 const ENVELOPE_CLASSES: Readonly<Record<string, ErrorClass>> = {
   ...BINDINGS,
   [ErrTmuxNotAvailable.name]: ErrTmuxNotAvailable,
+  [ErrRowChanged.name]: ErrRowChanged,
+  [ErrTemplateUnreadable.name]: ErrTemplateUnreadable,
 }
 
 /** A fake client's `errorFromEnvelope`: builds `classes[err_name]`, a base `AgentDirectorError` for any other name. */
@@ -98,6 +101,7 @@ function fakeErrorFromEnvelope(classes: Readonly<Record<string, ErrorClass>> = E
 function fakeClient(): ModuleNamespace {
   return {
     ...BINDINGS,
+    ErrRowChanged, ErrTemplateUnreadable,
     AgentDirectorError,
     ErrTmuxSendKeys,
     ErrTmuxCaptureFailed,
@@ -172,7 +176,7 @@ const MISMATCHES: readonly MismatchCase[] = [
   { label: 'ad-error-class has an empty AD_LAUNCH_VERBS', patch: { errorClass: { AD_LAUNCH_VERBS: new Set<string>() } }, kinds: [PROBLEM_MISSING_EXPORT], names: 'AD_LAUNCH_VERBS' },
 
   // Identity: a Phase-1-only export that is not the client's also builds no instance of it.
-  ...PHASE1_ONLY_ERR_NAMES.map((name): MismatchCase => ({
+  ...[...PHASE1_ONLY_ERR_NAMES, ErrRowChanged.name, ErrTemplateUnreadable.name].map((name): MismatchCase => ({
     label: `agent-director-errors ${name} is not the client's class`,
     patch: { errors: { [name]: Impostor } },
     kinds: [PROBLEM_IDENTITY, PROBLEM_ENVELOPE_BUILD],
@@ -185,7 +189,7 @@ const MISMATCHES: readonly MismatchCase[] = [
     names: name,
   })),
   // A class the client lacks: each Phase-1-only one, and one every client declares.
-  ...[...PHASE1_ONLY_ERR_NAMES, ErrTmuxCaptureFailed.name].map((name): MismatchCase => ({
+  ...[...PHASE1_ONLY_ERR_NAMES, ErrTmuxCaptureFailed.name, ErrRowChanged.name, ErrTemplateUnreadable.name].map((name): MismatchCase => ({
     label: `the client exports no ${name}`,
     patch: { client: { [name]: undefined } },
     kinds: [PROBLEM_IDENTITY],
@@ -193,22 +197,22 @@ const MISMATCHES: readonly MismatchCase[] = [
   })),
 
   // A client-built error that is no instance of its export.
-  ...[...PHASE1_ONLY_ERR_NAMES, ErrTmuxNotAvailable.name].map((name): MismatchCase => ({
+  ...[...PHASE1_ONLY_ERR_NAMES, ErrTmuxNotAvailable.name, ErrRowChanged.name, ErrTemplateUnreadable.name].map((name): MismatchCase => ({
     label: `errorFromEnvelope builds a base AgentDirectorError for ${name}`,
     patch: { client: { errorFromEnvelope: fakeErrorFromEnvelope({ ...ENVELOPE_CLASSES, [name]: AgentDirectorError }) } },
     kinds: [PROBLEM_ENVELOPE_BUILD],
     names: name,
   })),
-  { label: 'errorFromEnvelope throws', patch: { client: { errorFromEnvelope: throwing } }, kinds: [PROBLEM_ENVELOPE_BUILD, PROBLEM_ENVELOPE_BUILD, PROBLEM_ENVELOPE_BUILD, PROBLEM_ENVELOPE_BUILD], names: 'threw' },
+  { label: 'errorFromEnvelope throws', patch: { client: { errorFromEnvelope: throwing } }, kinds: Array(6).fill(PROBLEM_ENVELOPE_BUILD), names: 'threw' },
 
   // A wrong class from the classifier.
-  ...PHASE1_ONLY_ERR_NAMES.map((name): MismatchCase => ({
+  ...[...PHASE1_ONLY_ERR_NAMES, ErrRowChanged.name, ErrTemplateUnreadable.name].map((name): MismatchCase => ({
     label: `classifyAdError answers GONE for ${name}`,
-    patch: { errorClass: { classifyAdError: (value: unknown) => (value instanceof BINDINGS[name] ? { errorClass: AD_ERROR_CLASS_GONE } : classifyAdError(value)) } },
+    patch: { errorClass: { classifyAdError: (value: unknown) => (value instanceof ENVELOPE_CLASSES[name]! ? { errorClass: AD_ERROR_CLASS_GONE } : classifyAdError(value)) } },
     kinds: [PROBLEM_CLASSIFICATION],
     names: name,
   })),
-  { label: 'classifyAdError throws', patch: { errorClass: { classifyAdError: throwing } }, kinds: [PROBLEM_CLASSIFICATION, PROBLEM_CLASSIFICATION, PROBLEM_CLASSIFICATION], names: 'threw' },
+  { label: 'classifyAdError throws', patch: { errorClass: { classifyAdError: throwing } }, kinds: Array(5).fill(PROBLEM_CLASSIFICATION), names: 'threw' },
 
   // A description the description readers do not return.
   { label: 'conflictDescriptionOf answers another description', patch: { errorClass: { conflictDescriptionOf: () => RETRY_KILL_LATER_PHRASE } }, kinds: [PROBLEM_CONFLICT_DESCRIPTION], names: 'conflictDescriptionOf' },

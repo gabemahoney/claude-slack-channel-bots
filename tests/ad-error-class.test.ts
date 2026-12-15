@@ -1,3 +1,4 @@
+import { ErrRowChanged, ErrTemplateUnreadable } from '../src/agent-director-errors.ts'
 import { ErrDeliveryMissing, ErrDeliveryUnsupported, AgentDirectorError, ERR_SCHEMA_MIGRATION_REQUIRED_NAME, ERR_SCHEMA_MISMATCH_NAME, ERR_SPAWN_NOT_FOUND_NAME, ERR_STORE_OPEN_NAME, ERR_TMUX_KILL_FAILED_NAME, ERR_TMUX_SESSION_CONFLICT_NAME, ERR_TMUX_UNRESPONSIVE_NAME, ErrCallTimeout, ErrCwdNotADirectory, ErrCwdNotFound, ErrInstanceIdCollision, ErrInvalidFlags, ErrJsonlMissing, ErrJsonlNeverWritten, ErrNoSessionId, ErrSpawnNotFound, ErrSpawnNotInteractive, ErrSpawnNotPausable, ErrSpawnNotResumable, ErrTmuxCaptureFailed, ErrTmuxKillFailed, ErrTmuxNotAvailable, ErrTmuxSendKeys, ErrTmuxSessionConflict, ErrTmuxSessionCreate, ErrTmuxUnresponsive, ErrUnknownErrorName, PHASE1_ONLY_ERR_NAMES, STORE_OPEN_ERR_NAMES, ErrCantSend } from '../src/agent-director-errors.ts'
 import { ErrInternal, ErrConfigMalformed, ErrSchemaMismatch } from 'agent-director'
 /**
@@ -134,7 +135,7 @@ import { AD_BELOW_PHASE1_FLOOR } from '../src/install-check.ts'
 import { MAX_LOGGED_MESSAGE_LENGTH } from '../src/persona-connection-errors.ts'
 import { REDACTED_TOKEN_PLACEHOLDER } from '../src/slack-log-redaction.ts'
 import { CONFLICT_CASES, KILL_FAILED_DESCRIPTIONS, STUB_RESOLVE_DEFAULT_PATH, STUB_SURVIVOR_PIDS, STUB_WORKER_PID, STUB_TMUX_SESSION_ID, STUB_TMUX_SESSION_NAME, STUB_TMUX_SOCKET_PATH, UNUSABLE_NAME_FAULTS, errCallTimeout, errConfigMalformed, errCwdNotADirectory, errCwdNotFound, errGeneric, errInstanceIdCollision, errInternal, errInvalidFlags, errJsonlMissing, errJsonlNeverWritten, errNoSessionId, errSchemaMismatch, errSendKeysWhileRelayed, errSpawnNotFound, errSpawnNotInteractive, errSpawnNotInteractiveLeftover, errSpawnNotInteractiveNoLaunchStart, errSpawnNotPausable, errSpawnNotResumable, errSystemInstallDisappeared, errTmuxCaptureFailed, errTmuxKillFailed, NEW_ROW_ENDED_RETRY, errTmuxNotAvailable, errTmuxNotAvailableDifferentServer, errTmuxNotAvailableNewRowEnded, errTmuxSendKeys, errTmuxSessionConflict, errTmuxSessionCreate, errDeliveryMissing, errDeliveryUnsupported, errTmuxUnresponsive, errTmuxUnresponsiveAfterDuplicateSession, errTmuxUnresponsiveLaunchTimeout, errTmuxUnresponsiveNewRowEnded, errTmuxUnresponsiveStillStarting, errTmuxUnresponsiveStillStopping, errUnknownErrorName, errUnusableName, makeStubCallLog, makeStubClient, makeStubResolveSystemBinary, stubCallCount, type ConflictCase, type ConflictOptions, type StubResolveSystemBinaryOutcome, errCantSend } from './test-helpers/agent-director-stub.ts'
-import { OLD_AD_VERSION, AGENT_DELIVERY_VERSION } from './test-helpers/agent-director-versions.ts'
+import { OLD_AD_VERSION, CODEX_BOTS_VERSION } from './test-helpers/agent-director-versions.ts'
 import {
   BOT_TOKEN_PREFIX,
   LEAK_SENTINEL,
@@ -189,6 +190,7 @@ function withErrDescription<T extends AgentDirectorError>(value: T, description:
 type Row = readonly [label: string, build: () => unknown, expected: AdErrorClass]
 
 const ROWS: readonly Row[] = [
+  ...[ErrRowChanged, ErrTemplateUnreadable].map(C => [C.name, () => new C('resume', C.name, 'refused'), AD_ERROR_CLASS_UNCLASSIFIED] as const),
   // GONE
   ['errTmuxSendKeys', () => errTmuxSendKeys(), AD_ERROR_CLASS_GONE],
   ['errTmuxCaptureFailed', () => errTmuxCaptureFailed(), AD_ERROR_CLASS_GONE],
@@ -463,6 +465,7 @@ type ClassRow = readonly [errorClass: AdErrorConstructor, build: () => AgentDire
 
 /** Every class the classifier decides by `instanceof`: classes and `ErrUnknownErrorName`. */
 const BY_CLASS_ROWS: readonly ClassRow[] = [
+  ...[ErrRowChanged, ErrTemplateUnreadable].map(C => [C, () => new C('resume', C.name, 'refused'), AD_ERROR_CLASS_UNCLASSIFIED] as const),
   [ErrInternal, () => errUnusableName(), AD_ERROR_CLASS_UNUSABLE_NAME],
   [ErrConfigMalformed, () => errConfigMalformed(), AD_ERROR_CLASS_CONFIG],
   [ErrSchemaMismatch, () => errSchemaMismatch(), AD_ERROR_CLASS_UNCLASSIFIED],
@@ -2091,7 +2094,7 @@ describe('describeAdFailureForLog', () => {
 // The ErrInvalidFlags step
 // ---------------------------------------------------------------------------
 
-const PASS: AdVersionRecheckTriggerAnswer = { kind: RECHECK_OUTCOME_PASS, version: AGENT_DELIVERY_VERSION, binaryPath: STUB_RESOLVE_DEFAULT_PATH }
+const PASS: AdVersionRecheckTriggerAnswer = { kind: RECHECK_OUTCOME_PASS, version: CODEX_BOTS_VERSION, binaryPath: STUB_RESOLVE_DEFAULT_PATH }
 const STOP: AdVersionRecheckTriggerAnswer = { kind: RECHECK_OUTCOME_STOP, classLabel: AD_BELOW_PHASE1_FLOOR, message: 'refused' }
 const COULD_NOT_RUN: AdVersionRecheckTriggerAnswer = { kind: RECHECK_OUTCOME_COULD_NOT_RUN, description: 'the binary could not be resolved' }
 const NOT_RUNNING: AdVersionRecheckTriggerAnswer = { kind: RECHECK_OUTCOME_NOT_RUNNING }
@@ -2120,7 +2123,7 @@ function installStubRecheck(outcomes?: readonly StubResolveSystemBinaryOutcome[]
   const stops: number[] = []
   installAdVersionRecheck({
     resolveSystemBinary: makeStubResolveSystemBinary(outcomes ? { calls: resolveCalls, outcomes } : { calls: resolveCalls }),
-    baselineVersion: AGENT_DELIVERY_VERSION,
+    baselineVersion: CODEX_BOTS_VERSION,
     recordStartupError: () => {},
     stop: (code) => { stops.push(code) },
     log: () => {},
@@ -2165,7 +2168,7 @@ describe('classifyWithInvalidFlagsRecheck', () => {
   })
 
   test.each([
-    ['passes', [{ version: AGENT_DELIVERY_VERSION }], RECHECK_OUTCOME_PASS, 0],
+    ['passes', [{ version: CODEX_BOTS_VERSION }], RECHECK_OUTCOME_PASS, 0],
     ['stops', [{ version: OLD_AD_VERSION }], RECHECK_OUTCOME_STOP, 1],
   ] as const)('through E3\'s installed re-check, which %s: one resolve, then UNCLASSIFIED', async (_label, outcomes, kind, stopCount) => {
     const rig = installStubRecheck(outcomes)
@@ -2288,5 +2291,19 @@ describe('native delivery refusals disclose only the fixed class name', () => {
       expect(describeAdFailureForLog(value)).toBe(name)
       assertNoLeak([describeAgentDirectorFailure(value), describeAdFailureForLog(value)])
     }
+  })
+})
+
+
+describe('new native client errors adopt no policy', () => {
+  test.each([ErrRowChanged, ErrTemplateUnreadable])('%s stays redacted UNCLASSIFIED with no recheck or AD calls', async C => {
+      const value = new C('resume', C.name, `refused (${sentinelInMessage('new-error')})`)
+      Object.assign(value, { untrusted: LEAK_SENTINEL })
+      const trigger = recordingTrigger(PASS)
+      const result = await classifyWithInvalidFlagsRecheck(value, trigger.trigger)
+      expect(result).toEqual({ classification: { errorClass: AD_ERROR_CLASS_UNCLASSIFIED, reportedName: C.name, message: `refused (${REDACTED_SENTINEL_TAIL})` } })
+      expect(trigger.calls()).toBe(0)
+      expect(classifyAdError(errUnknownErrorName(C.name)).errorClass).toBe(AD_ERROR_CLASS_UNAVAILABLE)
+      assertNoLeak(result)
   })
 })

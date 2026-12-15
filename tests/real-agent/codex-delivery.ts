@@ -257,7 +257,15 @@ async function waiting() {
 async function sendWaiting(params: Record<string, unknown>) {
   await waiting()
   throwFatalOracle()
-  return client.sendKeys({ instance_id: instance, ...params })
+  try {
+    return await client.sendKeys({ instance_id: instance, ...params })
+  } catch (error) {
+    if (!(error instanceof transport.ErrSubmissionUnconfirmed) || error.errDetails?.keys_sent !== true) throw error
+    // Keys already went out. The caller's bounded transcript/completion proof
+    // must still succeed; neither text nor Enter may be sent again here.
+    record('send-unconfirmed', { keys_sent: true })
+    return {}
+  }
 }
 async function retire(label: string) {
   stage = `${label}-retire`; lastKey = null

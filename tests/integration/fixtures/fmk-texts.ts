@@ -1595,19 +1595,24 @@ const belowPhase1FloorMessage: Entry = {
   },
 }
 
-/** Agent Delivery floor message, with the same checked finder vocabulary. */
-const belowAgentDeliveryFloorMessage: Entry = {
-  synopsis: belowPhase1FloorMessage.synopsis,
-  async print(args, context) {
-    expectArguments('buildBelowAgentDeliveryFloorMessage', args, ['found-version', 'binary-path', 'startup|runtime'])
-    const [foundVersion, binaryPath, finder] = args
-    if (finder !== 'startup' && finder !== 'runtime') usageFail('buildBelowAgentDeliveryFloorMessage: invalid finder')
-    const foundBy = finder === 'startup'
-      ? await packageString(context, 'ad-version-gate.ts', 'FOUND_BY_STARTUP_CHECK')
-      : await packageString(context, 'ad-version-gate.ts', 'FOUND_BY_RUNTIME_RECHECK')
-    const build = await packageFunction<(parts: object, foundBy: string) => unknown>(context, 'ad-version-gate.ts', 'buildBelowAgentDeliveryFloorMessage')
-    return builtString('buildBelowAgentDeliveryFloorMessage', build({ foundVersion, binaryPath }, foundBy))
-  },
+/** Feature-floor messages share the checked finder and package-only import. */
+function belowFeatureFloorMessage(
+  entry: string,
+  loadBuild: (context: EntryContext) => Promise<(parts: object, foundBy: string) => unknown>,
+): Entry {
+  return {
+    synopsis: belowPhase1FloorMessage.synopsis,
+    async print(args, context) {
+      expectArguments(entry, args, ['found-version', 'binary-path', 'startup|runtime'])
+      const [foundVersion, binaryPath, finder] = args
+      if (finder !== 'startup' && finder !== 'runtime') usageFail(`${entry}: invalid finder`)
+      const foundBy = finder === 'startup'
+        ? await packageString(context, 'ad-version-gate.ts', 'FOUND_BY_STARTUP_CHECK')
+        : await packageString(context, 'ad-version-gate.ts', 'FOUND_BY_RUNTIME_RECHECK')
+      const build = await loadBuild(context)
+      return builtString(entry, build({ foundVersion, binaryPath }, foundBy))
+    },
+  }
 }
 
 const agentDeliveryTemplate: Entry = {
@@ -6288,7 +6293,12 @@ const ENTRIES: Readonly<Record<string, Entry>> = joinEntryTables({
   PHASE1_FLOOR_VERSION: constantEntry('ad-version-gate.ts', 'PHASE1_FLOOR_VERSION'),
   AGENT_DELIVERY_FLOOR_VERSION: constantEntry('ad-version-gate.ts', 'AGENT_DELIVERY_FLOOR_VERSION'),
   AD_BELOW_AGENT_DELIVERY_FLOOR: constantEntry('install-check-labels.ts', 'AD_BELOW_AGENT_DELIVERY_FLOOR'),
-  buildBelowAgentDeliveryFloorMessage: belowAgentDeliveryFloorMessage,
+  buildBelowAgentDeliveryFloorMessage: belowFeatureFloorMessage('buildBelowAgentDeliveryFloorMessage', context =>
+    packageFunction<(parts: object, foundBy: string) => unknown>(context, 'ad-version-gate.ts', 'buildBelowAgentDeliveryFloorMessage')),
+  buildBelowCodexBotsFloorMessage: belowFeatureFloorMessage('buildBelowCodexBotsFloorMessage', context =>
+    packageFunction<(parts: object, foundBy: string) => unknown>(context, 'ad-version-gate.ts', 'buildBelowCodexBotsFloorMessage')),
+  CODEX_BOTS_FLOOR_VERSION: constantEntry('ad-version-gate.ts', 'CODEX_BOTS_FLOOR_VERSION'),
+  AD_BELOW_CODEX_BOTS_FLOOR: constantEntry('install-check-labels.ts', 'AD_BELOW_CODEX_BOTS_FLOOR'),
   AGENT_DELIVERY_TEMPLATE_NAMES: agentDeliveryTemplate,
   preAgentDeliveryRelease,
   preAgentDeliveryClientIntegrity,

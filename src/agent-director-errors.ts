@@ -203,6 +203,7 @@ export {
   ErrModelMissing,
   ErrHostCredentialMissing,
   ErrSubmissionUnconfirmed,
+  ErrRowChanged,
   ErrTooManyIds,
   ErrInternal,
   ErrConfigMalformed,
@@ -248,6 +249,7 @@ export {
   ErrTemplateMalformed,
   ErrTemplateExists,
   ErrTemplateNotFound,
+  ErrTemplateUnreadable,
   ErrTemplateAgentMissing,
   ErrTemplateNameUnsafe,
 } from 'agent-director'

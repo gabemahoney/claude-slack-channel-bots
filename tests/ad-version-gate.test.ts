@@ -1,3 +1,6 @@
+import { FOUND_BY_STARTUP_CHECK, CODEX_BOTS_FLOOR_VERSION, CODEX_BOTS_REQUIRED_PHRASE, CODEX_BOTS_UPGRADE_INSTRUCTION, meetsCodexBotsFloor, buildBelowCodexBotsFloorMessage, buildCodexBotsHostNote } from '../src/ad-version-gate.ts'
+import { AD_BELOW_CODEX_BOTS_FLOOR } from '../src/install-check-labels.ts'
+import { AGENT_DELIVERY_VERSION, AGENT_DELIVERY_RC_VERSION, AGENT_DELIVERY_LATER_PATCH, AGENT_DELIVERY_LATER_MINOR, PRE_CODEX_BOTS_AD_VERSION } from './test-helpers/agent-director-versions.ts'
 /**
  * ad-version-gate.test.ts — CSCB's Phase 1 floor, its
  * comparison, the shared test versions (the
@@ -182,10 +185,10 @@ import {
   MIN_CLAUDE_CODE_VERSION,
   OLD_AD_VERSION,
   PHASE1_RC_VERSION,
-  AGENT_DELIVERY_VERSION,
-  AGENT_DELIVERY_RC_VERSION,
-  AGENT_DELIVERY_LATER_PATCH,
-  AGENT_DELIVERY_LATER_MINOR,
+  CODEX_BOTS_VERSION,
+  CODEX_BOTS_RC_VERSION,
+  CODEX_BOTS_LATER_PATCH,
+  CODEX_BOTS_LATER_MINOR,
 } from './test-helpers/agent-director-versions.ts'
 import {
   assertNoLeak,
@@ -406,22 +409,29 @@ describe('Agent Delivery floor comparison and messages', () => {
   })
 })
 
-describe('Agent Delivery downgrade through the runtime controller', () => {
-  test('a passing baseline downgraded to the ordinary old release records before one stop, then never ticks, signals, resolves or rearms', async () => {
+describe.each([
+  ['Agent Delivery', PRE_AGENT_DELIVERY_AD_VERSION, AD_BELOW_AGENT_DELIVERY_FLOOR, buildBelowAgentDeliveryFloorMessage],
+  ['Codex Bots', PRE_CODEX_BOTS_AD_VERSION, AD_BELOW_CODEX_BOTS_FLOOR, buildBelowCodexBotsFloorMessage],
+] as const)('%s downgrade through the runtime controller', (_label, refusedVersion, classLabel, messageFor) => {
+  test.each(['timed', 'triggered'] as const)('%s: a passing baseline downgraded to the ordinary old release records before one stop, then never ticks, signals, resolves or rearms', async route => {
     const path = binaryPathFor('agent-delivery-downgrade')
-    const rig = makeRecheckRig({ outcomes: [{ version: BASELINE_VERSION }, { version: PRE_AGENT_DELIVERY_AD_VERSION, path }] })
+    const rig = makeRecheckRig({ outcomes: [{ version: BASELINE_VERSION }, { version: refusedVersion, path }] })
     await rig.clock.advance(AD_VERSION_RECHECK_INTERVAL_MS)
     expect(rig.events).toEqual(['call', 'tick'])
     rig.events.length = 0
-    await rig.clock.advance(AD_VERSION_RECHECK_INTERVAL_MS)
-    const message = expectStoppedOnce(rig, AD_BELOW_AGENT_DELIVERY_FLOOR)
-    expect(message).toBe(buildBelowAgentDeliveryFloorMessage({ foundVersion: PRE_AGENT_DELIVERY_AD_VERSION, binaryPath: path }, FOUND_BY_RUNTIME_RECHECK))
+    expect(await noticesDuring(async () => {
+      if (route === 'timed') await rig.clock.advance(AD_VERSION_RECHECK_INTERVAL_MS)
+      else await rig.recheck.trigger()
+    })).toEqual([])
+    const message = expectStoppedOnce(rig, classLabel)
+    expect(message).toBe(messageFor({ foundVersion: refusedVersion, binaryPath: path }, FOUND_BY_RUNTIME_RECHECK))
     expect(rig.changes).toEqual([])
     expect(rig.recheck.lastVersionSeen()).toBe(BASELINE_VERSION)
     expect(await rig.recheck.trigger()).toEqual({ kind: RECHECK_OUTCOME_NOT_RUNNING })
     await rig.clock.advance(AD_VERSION_RECHECK_INTERVAL_MS * 3)
     expect(rig.events).toEqual(['call', 'record', 'stop'])
     expect(rig.clock.pendingCount()).toBe(0)
+    assertNoLeak([rig.records, rig.logs])
     expect(rig.records).toHaveLength(1)
     expect(rig.stops).toEqual([AD_VERSION_RECHECK_STOP_EXIT_CODE])
   })
@@ -496,7 +506,7 @@ describe('agent-director-versions helper', () => {
 // ---------------------------------------------------------------------------
 
 /** The version the startup gate read: the re-check's first last version seen. */
-const BASELINE_VERSION = AGENT_DELIVERY_VERSION
+const BASELINE_VERSION = CODEX_BOTS_VERSION
 
 /** A distinct binary path per case, so a message shows the path it was given is passed through. */
 const binaryPathFor = (label: string): string => join(tmpdir(), 'cscb-ad-version-recheck', label, 'agent-director')
@@ -505,7 +515,7 @@ const binaryPathFor = (label: string): string => join(tmpdir(), 'cscb-ad-version
 type RecheckEvent = 'call' | 'record' | 'stop' | 'tick'
 
 interface RecheckRigOptions {
-  /** The stub's ordered answers (default: every call resolves with `AGENT_DELIVERY_VERSION`). */
+  /** The stub's ordered answers (default: every call resolves with `CODEX_BOTS_VERSION`). */
   outcomes?: readonly StubResolveSystemBinaryOutcome[]
   /** Replaces the stub resolve (a deferred answer, a synchronous throw). */
   resolveSystemBinary?: AdVersionRecheckDeps['resolveSystemBinary']
@@ -784,7 +794,7 @@ describe('runtime re-check: the interval override', () => {
     await rig.clock.advance(AD_VERSION_RECHECK_INTERVAL_MS)
     expect(rig.callCount()).toBe(1)
     rig.recheck.setIntervalMs(SHORT_MS)
-    answer.resolve({ version: AGENT_DELIVERY_VERSION, path: binaryPathFor('in-flight') })
+    answer.resolve({ version: CODEX_BOTS_VERSION, path: binaryPathFor('in-flight') })
     await rig.clock.flush()
     expect(rig.clock.pending().map((t) => t.delayMs)).toEqual([SHORT_MS])
   })
@@ -840,9 +850,9 @@ describe('runtime re-check: the interval override', () => {
 
 describe('runtime re-check: a version that passes the floor changes nothing', () => {
   test.each([
-    ['the Agent Delivery floor', AGENT_DELIVERY_VERSION, binaryPathFor('pass-floor')],
-    ["the floor's release candidate", AGENT_DELIVERY_RC_VERSION, binaryPathFor('pass-rc')],
-    ['a later release built from the floor', AGENT_DELIVERY_LATER_MINOR, binaryPathFor('pass-later')],
+    ['the Codex Bots floor', CODEX_BOTS_VERSION, binaryPathFor('pass-floor')],
+    ["the floor's release candidate", CODEX_BOTS_RC_VERSION, binaryPathFor('pass-rc')],
+    ['a later release built from the floor', CODEX_BOTS_LATER_MINOR, binaryPathFor('pass-later')],
   ])('%s (%s): no record, no stop, the version becomes the last seen, next call one interval later', async (_label, version, path) => {
     const rig = makeRecheckRig({ outcomes: [{ version, path }] })
     await rig.clock.advance(AD_VERSION_RECHECK_INTERVAL_MS)
@@ -959,7 +969,7 @@ describe('runtime re-check: a re-check that cannot run changes nothing', () => {
 
 describe('runtime re-check: a stop happens once, record before stop', () => {
   test('after a pass then a below-floor answer, further advances call nothing and record and stop are not called again (no tick on the stopping re-check)', async () => {
-    const rig = makeRecheckRig({ outcomes: [{ version: AGENT_DELIVERY_VERSION }, { version: DEV_PLACEHOLDER_VERSION, path: binaryPathFor('stop-once') }] })
+    const rig = makeRecheckRig({ outcomes: [{ version: CODEX_BOTS_VERSION }, { version: DEV_PLACEHOLDER_VERSION, path: binaryPathFor('stop-once') }] })
     await rig.clock.advance(AD_VERSION_RECHECK_INTERVAL_MS * 2)
     expect(rig.events).toEqual(['call', 'tick', 'call', 'record', 'stop'])
     expect(rig.clock.pendingCount()).toBe(0)
@@ -1021,7 +1031,7 @@ describe('runtime re-check: no agent-director call after a stop', () => {
 
 describe('runtime re-check: time limit', () => {
   test('a call that never settles becomes could-not-run at the time limit; no second call overlaps it; the next interval still calls', async () => {
-    const rig = makeRecheckRig({ outcomes: [{ never: true }, { version: AGENT_DELIVERY_VERSION }] })
+    const rig = makeRecheckRig({ outcomes: [{ never: true }, { version: CODEX_BOTS_VERSION }] })
     await rig.clock.advance(AD_VERSION_RECHECK_INTERVAL_MS)
     expect(rig.callCount()).toBe(1)
     const pending = rig.clock.pending()
@@ -1055,7 +1065,7 @@ describe('runtime re-check: time limit', () => {
     const answer = deferredAnswer()
     const rig = makeRecheckRig({ resolveSystemBinary: () => answer.promise })
     await rig.clock.advance(AD_VERSION_RECHECK_INTERVAL_MS + AD_VERSION_RECHECK_TIME_LIMIT_MS - 1)
-    answer.resolve({ version: AGENT_DELIVERY_VERSION, path: binaryPathFor('in-time') })
+    answer.resolve({ version: CODEX_BOTS_VERSION, path: binaryPathFor('in-time') })
     await rig.clock.flush()
     expect(rig.events).toEqual(['call', 'tick'])
     expectNextRecheckArmed(rig)
@@ -1154,7 +1164,7 @@ describe('runtime re-check: tick hook', () => {
     const armedAtTick: number[] = []
     let rig: RecheckRig | undefined
     rig = makeRecheckRig({
-      outcomes: [{ version: AGENT_DELIVERY_VERSION }, { throws: errSystemInstallNotFound() }, { never: true }],
+      outcomes: [{ version: CODEX_BOTS_VERSION }, { throws: errSystemInstallNotFound() }, { never: true }],
       tickListeners: [() => { armedAtTick.push(rig!.clock.pendingCount()) }],
     })
     await rig.clock.advance(AD_VERSION_RECHECK_INTERVAL_MS * 2)
@@ -1349,7 +1359,7 @@ describe('runtime re-check: a run of could-not-run results logs one line', () =>
   })
 
   test('passes alone write no line', async () => {
-    const rig = makeRecheckRig({ outcomes: [{ version: BASELINE_VERSION }, { version: AGENT_DELIVERY_LATER_PATCH }] })
+    const rig = makeRecheckRig({ outcomes: [{ version: BASELINE_VERSION }, { version: CODEX_BOTS_LATER_PATCH }] })
     await rig.clock.advance(AD_VERSION_RECHECK_INTERVAL_MS * 3)
     expect(rig.callCount()).toBe(3)
     expect(rig.logs).toEqual([])
@@ -1446,12 +1456,12 @@ describe('runtime re-check: trigger', () => {
     else waiters.push(rig.recheck.trigger())
     waiters.push(rig.recheck.trigger(), rig.recheck.trigger())
     expect(rig.callCount()).toBe(1)
-    answer.resolve({ version: AGENT_DELIVERY_LATER_PATCH, path })
-    const expected = { kind: RECHECK_OUTCOME_PASS, version: AGENT_DELIVERY_LATER_PATCH, binaryPath: path } as const
+    answer.resolve({ version: CODEX_BOTS_LATER_PATCH, path })
+    const expected = { kind: RECHECK_OUTCOME_PASS, version: CODEX_BOTS_LATER_PATCH, binaryPath: path } as const
     for (const answered of await Promise.all(waiters)) expect(answered).toEqual(expected)
     await rig.clock.flush()
     expect(rig.callCount()).toBe(1)
-    expect(rig.changes).toEqual([[BASELINE_VERSION, AGENT_DELIVERY_LATER_PATCH]])
+    expect(rig.changes).toEqual([[BASELINE_VERSION, CODEX_BOTS_LATER_PATCH]])
     expect(rig.tickCount()).toBe(ticks)
   })
 
@@ -1465,7 +1475,7 @@ describe('runtime re-check: trigger', () => {
     const pending = rig.clock.pending()
     expect(pending).toHaveLength(1)
     expect(pending[0]!.delayMs).toBe(AD_VERSION_RECHECK_TIME_LIMIT_MS)
-    answer.resolve({ version: AGENT_DELIVERY_LATER_PATCH, path: binaryPathFor('due-during-trigger') })
+    answer.resolve({ version: CODEX_BOTS_LATER_PATCH, path: binaryPathFor('due-during-trigger') })
     expect((await triggered).kind).toBe(RECHECK_OUTCOME_PASS)
     await rig.clock.flush()
     expect(rig.events).toEqual(['call', 'tick'])
@@ -1492,9 +1502,9 @@ describe('runtime re-check: trigger', () => {
 describe('runtime re-check: version-changed signal', () => {
   test.each([
     ['the baseline version: none', [{ version: BASELINE_VERSION }], []],
-    ['a different passing version, then the same again: one, with the previous and new versions', [{ version: AGENT_DELIVERY_LATER_PATCH }, { version: AGENT_DELIVERY_LATER_PATCH }], [[BASELINE_VERSION, AGENT_DELIVERY_LATER_PATCH]]],
-    ['two changes in turn: one each, the second from the first', [{ version: AGENT_DELIVERY_LATER_PATCH }, { version: AGENT_DELIVERY_LATER_MINOR }], [[BASELINE_VERSION, AGENT_DELIVERY_LATER_PATCH], [AGENT_DELIVERY_LATER_PATCH, AGENT_DELIVERY_LATER_MINOR]]],
-    ['A, could not run, B: one', [{ version: BASELINE_VERSION }, { throws: errSystemInstallNotFound() }, { version: AGENT_DELIVERY_LATER_MINOR }], [[BASELINE_VERSION, AGENT_DELIVERY_LATER_MINOR]]],
+    ['a different passing version, then the same again: one, with the previous and new versions', [{ version: CODEX_BOTS_LATER_PATCH }, { version: CODEX_BOTS_LATER_PATCH }], [[BASELINE_VERSION, CODEX_BOTS_LATER_PATCH]]],
+    ['two changes in turn: one each, the second from the first', [{ version: CODEX_BOTS_LATER_PATCH }, { version: CODEX_BOTS_LATER_MINOR }], [[BASELINE_VERSION, CODEX_BOTS_LATER_PATCH], [CODEX_BOTS_LATER_PATCH, CODEX_BOTS_LATER_MINOR]]],
+    ['A, could not run, B: one', [{ version: BASELINE_VERSION }, { throws: errSystemInstallNotFound() }, { version: CODEX_BOTS_LATER_MINOR }], [[BASELINE_VERSION, CODEX_BOTS_LATER_MINOR]]],
     ['A, could not run, A: none', [{ version: BASELINE_VERSION }, { throws: errSystemInstallNotFound() }, { version: BASELINE_VERSION }], []],
     ['below the floor: none (the server stops)', [{ version: DEV_PLACEHOLDER_VERSION, path: binaryPathFor('signal-below') }], []],
     ['below Agent Delivery: none (the server stops)', [{ version: PRE_AGENT_DELIVERY_AD_VERSION, path: binaryPathFor('signal-agent-delivery') }], []],
@@ -1508,12 +1518,12 @@ describe('runtime re-check: version-changed signal', () => {
     const seenAtSignal: string[] = []
     let rig: RecheckRig | undefined
     rig = makeRecheckRig({
-      outcomes: [{ version: AGENT_DELIVERY_LATER_MINOR }],
+      outcomes: [{ version: CODEX_BOTS_LATER_MINOR }],
       versionChangedListeners: [() => { seenAtSignal.push(rig!.recheck.lastVersionSeen()) }],
     })
     expect((await rig.recheck.trigger()).kind).toBe(RECHECK_OUTCOME_PASS)
-    expect(rig.changes).toEqual([[BASELINE_VERSION, AGENT_DELIVERY_LATER_MINOR]])
-    expect(seenAtSignal).toEqual([AGENT_DELIVERY_LATER_MINOR])
+    expect(rig.changes).toEqual([[BASELINE_VERSION, CODEX_BOTS_LATER_MINOR]])
+    expect(seenAtSignal).toEqual([CODEX_BOTS_LATER_MINOR])
     expect(rig.tickCount()).toBe(0)
   })
 
@@ -1523,17 +1533,17 @@ describe('runtime re-check: version-changed signal', () => {
   ] as Array<[string, AdVersionChangedListener]>)('a listener that %s is logged as one token-free line; the listeners after it still run and the next tick still arms', async (_label, failing) => {
     const after: Array<[string, string]> = []
     const rig = makeRecheckRig({
-      outcomes: [{ version: AGENT_DELIVERY_LATER_PATCH }, { version: AGENT_DELIVERY_LATER_MINOR }],
+      outcomes: [{ version: CODEX_BOTS_LATER_PATCH }, { version: CODEX_BOTS_LATER_MINOR }],
       versionChangedListeners: [failing, (previousVersion, newVersion) => { after.push([previousVersion, newVersion]) }],
     })
     await rig.clock.advance(AD_VERSION_RECHECK_INTERVAL_MS)
     expect(rig.logs).toHaveLength(1)
-    expect(after).toEqual([[BASELINE_VERSION, AGENT_DELIVERY_LATER_PATCH]])
+    expect(after).toEqual([[BASELINE_VERSION, CODEX_BOTS_LATER_PATCH]])
     expect(rig.tickCount()).toBe(1)
     expectNextRecheckArmed(rig)
     await rig.clock.advance(AD_VERSION_RECHECK_INTERVAL_MS)
     expect(rig.logs).toHaveLength(2)
-    expect(after).toEqual([[BASELINE_VERSION, AGENT_DELIVERY_LATER_PATCH], [AGENT_DELIVERY_LATER_PATCH, AGENT_DELIVERY_LATER_MINOR]])
+    expect(after).toEqual([[BASELINE_VERSION, CODEX_BOTS_LATER_PATCH], [CODEX_BOTS_LATER_PATCH, CODEX_BOTS_LATER_MINOR]])
     expect(rig.records).toHaveLength(0)
     expect(rig.stops).toHaveLength(0)
     assertNoLeak(rig.logs, 'logs')
@@ -1555,17 +1565,17 @@ describe('runtime re-check: module-level trigger and version-changed registratio
     const unsubscribeA = onAdVersionChanged((previousVersion, newVersion) => { heard.push(['a', previousVersion, newVersion]) })
     const clock = createFakeClock()
     const calls: Array<object | undefined> = []
-    installAdVersionRecheck(installDeps(clock, [], calls, [{ version: AGENT_DELIVERY_LATER_PATCH }, { version: AGENT_DELIVERY_LATER_MINOR }]))
+    installAdVersionRecheck(installDeps(clock, [], calls, [{ version: CODEX_BOTS_LATER_PATCH }, { version: CODEX_BOTS_LATER_MINOR }]))
     onAdVersionChanged((previousVersion, newVersion) => { heard.push(['b', previousVersion, newVersion]) })
     const answer = await triggerAdVersionRecheck()
     expect(calls).toHaveLength(1)
     expect(clock.now()).toBe(0)
     expect(answer.kind).toBe(RECHECK_OUTCOME_PASS)
-    expect(heard).toEqual([['a', BASELINE_VERSION, AGENT_DELIVERY_LATER_PATCH], ['b', BASELINE_VERSION, AGENT_DELIVERY_LATER_PATCH]])
+    expect(heard).toEqual([['a', BASELINE_VERSION, CODEX_BOTS_LATER_PATCH], ['b', BASELINE_VERSION, CODEX_BOTS_LATER_PATCH]])
     unsubscribeA()
     await clock.advance(AD_VERSION_RECHECK_INTERVAL_MS)
     expect(calls).toHaveLength(2)
-    expect(heard).toEqual([['a', BASELINE_VERSION, AGENT_DELIVERY_LATER_PATCH], ['b', BASELINE_VERSION, AGENT_DELIVERY_LATER_PATCH], ['b', AGENT_DELIVERY_LATER_PATCH, AGENT_DELIVERY_LATER_MINOR]])
+    expect(heard).toEqual([['a', BASELINE_VERSION, CODEX_BOTS_LATER_PATCH], ['b', BASELINE_VERSION, CODEX_BOTS_LATER_PATCH], ['b', CODEX_BOTS_LATER_PATCH, CODEX_BOTS_LATER_MINOR]])
   })
 })
 
@@ -1750,7 +1760,7 @@ function expectOnlyTheRecheckPending(rig: HoldRig, running: boolean): void {
 describe('the ErrInvalidFlags hold decision: a pass, a could-not-run and a not-running re-check hold; a stop does not', () => {
   const PATH = binaryPathFor('hold-decision')
   test.each([
-    ['a pass holds under the version it found', decideAdVersionRecheckOutcome({ kind: 'resolved', value: { version: AGENT_DELIVERY_LATER_PATCH, path: PATH } }), BASELINE_VERSION, { kind: INVALID_FLAGS_HOLD_DECISION_HOLD, version: AGENT_DELIVERY_LATER_PATCH }],
+    ['a pass holds under the version it found', decideAdVersionRecheckOutcome({ kind: 'resolved', value: { version: CODEX_BOTS_LATER_PATCH, path: PATH } }), BASELINE_VERSION, { kind: INVALID_FLAGS_HOLD_DECISION_HOLD, version: CODEX_BOTS_LATER_PATCH }],
     ['could not run (the resolve rejected) holds under the last version seen', decideAdVersionRecheckOutcome({ kind: 'rejected', error: errSystemInstallNotFound() }), BASELINE_VERSION, { kind: INVALID_FLAGS_HOLD_DECISION_HOLD, version: BASELINE_VERSION }],
     ['could not run (the call timed out) holds under the last version seen', decideAdVersionRecheckOutcome({ kind: 'timed-out', timeLimitMs: AD_VERSION_RECHECK_TIME_LIMIT_MS }), BASELINE_VERSION, { kind: INVALID_FLAGS_HOLD_DECISION_HOLD, version: BASELINE_VERSION }],
     ['could not run with no last version seen holds under none', decideAdVersionRecheckOutcome({ kind: 'rejected', error: errSystemInstallNotFound() }), undefined, { kind: INVALID_FLAGS_HOLD_DECISION_HOLD }],
@@ -1778,14 +1788,14 @@ describe('lastAdVersionSeen: the installed re-check\'s last version seen, none w
   test('none with nothing installed; the baseline before any pass; a passing new version after it; unchanged by the same version and by a could-not-run; none after dispose', async () => {
     expect(lastAdVersionSeen()).toBeUndefined()
     const clock = createFakeClock()
-    installAdVersionRecheck(installDeps(clock, [], [], [{ version: AGENT_DELIVERY_LATER_PATCH }, { version: AGENT_DELIVERY_LATER_PATCH }, { throws: errSystemInstallNotFound() }]))
+    installAdVersionRecheck(installDeps(clock, [], [], [{ version: CODEX_BOTS_LATER_PATCH }, { version: CODEX_BOTS_LATER_PATCH }, { throws: errSystemInstallNotFound() }]))
     expect(lastAdVersionSeen()).toBe(BASELINE_VERSION)
     await clock.advance(AD_VERSION_RECHECK_INTERVAL_MS)
-    expect(lastAdVersionSeen()).toBe(AGENT_DELIVERY_LATER_PATCH)
+    expect(lastAdVersionSeen()).toBe(CODEX_BOTS_LATER_PATCH)
     await clock.advance(AD_VERSION_RECHECK_INTERVAL_MS)
-    expect(lastAdVersionSeen()).toBe(AGENT_DELIVERY_LATER_PATCH)
+    expect(lastAdVersionSeen()).toBe(CODEX_BOTS_LATER_PATCH)
     await clock.advance(AD_VERSION_RECHECK_INTERVAL_MS)
-    expect(lastAdVersionSeen()).toBe(AGENT_DELIVERY_LATER_PATCH)
+    expect(lastAdVersionSeen()).toBe(CODEX_BOTS_LATER_PATCH)
     disposeAdVersionRecheck()
     expect(lastAdVersionSeen()).toBeUndefined()
     expect(clock.pendingCount()).toBe(0)
@@ -1825,7 +1835,7 @@ describe('the ErrInvalidFlags hold episode: one alert per episode, after the ret
     expect(rig.lines).toEqual([invalidFlagsHoldSetLine(HELD_P, BASELINE_VERSION)])
 
     expect(rig.hold.set(HELD_P, BASELINE_VERSION)).toBe(false)
-    expect(rig.hold.set(HELD_P, AGENT_DELIVERY_LATER_PATCH)).toBe(false)
+    expect(rig.hold.set(HELD_P, CODEX_BOTS_LATER_PATCH)).toBe(false)
     await rig.clock.flush()
     expect(rig.posts).toEqual([alertOf(HELD_P)])
     expect(rig.events).toHaveLength(2)
@@ -1836,9 +1846,9 @@ describe('the ErrInvalidFlags hold episode: one alert per episode, after the ret
     expect(rig.posts).toEqual([alertOf(HELD_P), alertOf(HELD_Q)])
 
     // The holds end (the binary changed), silently; a new ErrInvalidFlags begins a new episode.
-    expect(endInvalidFlagsHoldsOnVersionChange(rig.hold, AGENT_DELIVERY_LATER_PATCH, { episodes: rig.episodes, isApplied: () => false, retryAtOnce: () => undefined, log: () => {} })).toEqual([HELD_P, HELD_Q])
+    expect(endInvalidFlagsHoldsOnVersionChange(rig.hold, CODEX_BOTS_LATER_PATCH, { episodes: rig.episodes, isApplied: () => false, retryAtOnce: () => undefined, log: () => {} })).toEqual([HELD_P, HELD_Q])
     expect(rig.posts).toHaveLength(2)
-    expect(rig.hold.set(HELD_P, AGENT_DELIVERY_LATER_PATCH)).toBe(true)
+    expect(rig.hold.set(HELD_P, CODEX_BOTS_LATER_PATCH)).toBe(true)
     await rig.clock.flush()
     expect(rig.posts).toEqual([alertOf(HELD_P), alertOf(HELD_Q), alertOf(HELD_P)])
     expect(rig.clock.pendingCount()).toBe(0)
@@ -1907,7 +1917,7 @@ describe('the ErrInvalidFlags hold episode: one alert per episode, after the ret
 
     hold.set(HELD_P, BASELINE_VERSION)
     hold.set(HELD_Q, BASELINE_VERSION)
-    const ended = endInvalidFlagsHoldsOnVersionChange(hold, AGENT_DELIVERY_LATER_PATCH, {
+    const ended = endInvalidFlagsHoldsOnVersionChange(hold, CODEX_BOTS_LATER_PATCH, {
       episodes: {
         end: (key, kind) => {
           fail(key, 'episode end')
@@ -1929,7 +1939,7 @@ describe('the ErrInvalidFlags hold episode: one alert per episode, after the ret
     expect([ended, hold.heldKeys(), stops, retries]).toEqual([[HELD_P, HELD_Q], [], [HELD_P, HELD_Q], [HELD_P, HELD_Q]])
     expect(posts).toEqual(step === 'alert' ? [alertOf(HELD_Q)] : [alertOf(HELD_P), alertOf(HELD_Q)])
     for (const key of [HELD_P, HELD_Q]) {
-      expect(lines.filter((line) => line === invalidFlagsHoldEndLine(key, BASELINE_VERSION, AGENT_DELIVERY_LATER_PATCH))).toHaveLength(1)
+      expect(lines.filter((line) => line === invalidFlagsHoldEndLine(key, BASELINE_VERSION, CODEX_BOTS_LATER_PATCH))).toHaveLength(1)
       expect(lines.filter((line) => line === invalidFlagsHoldRetryLine(key, true))).toHaveLength(1)
     }
     expect([episodes.isOpen(HELD_P, PERSONA_EPISODE_KIND_INVALID_FLAGS_HOLD), episodes.isOpen(HELD_Q, PERSONA_EPISODE_KIND_INVALID_FLAGS_HOLD)]).toEqual([step === 'episode end', false])
@@ -1946,7 +1956,7 @@ describe('the ErrInvalidFlags hold episode: one alert per episode, after the ret
       },
     }
 
-    const ended = endInvalidFlagsHoldsOnVersionChange(failing, AGENT_DELIVERY_LATER_PATCH, {
+    const ended = endInvalidFlagsHoldsOnVersionChange(failing, CODEX_BOTS_LATER_PATCH, {
       episodes: { end: () => false },
       isApplied: () => true,
       retryAtOnce: (key) => {
@@ -1976,7 +1986,7 @@ describe('the ErrInvalidFlags hold episode: one alert per episode, after the ret
 
 describe('the ErrInvalidFlags hold ends on the version-changed signal: a re-check passing with a version other than the one a hold began under ends it, silently, and retries the persona at once; the same version or a could-not-run keeps it', () => {
   test('a timed re-check passing with the same version keeps every hold; a could-not-run keeps them; a pass with a different version ends every hold, posts nothing, and retries each applied persona at once, at the re-check\'s time', async () => {
-    const rig = makeHoldRig({ outcomes: [{ version: BASELINE_VERSION }, { throws: errSystemInstallNotFound() }, { version: AGENT_DELIVERY_LATER_PATCH }] })
+    const rig = makeHoldRig({ outcomes: [{ version: BASELINE_VERSION }, { throws: errSystemInstallNotFound() }, { version: CODEX_BOTS_LATER_PATCH }] })
     rig.hold.set(HELD_P, BASELINE_VERSION)
     rig.hold.set(HELD_Q, BASELINE_VERSION)
     await rig.clock.flush()
@@ -1995,7 +2005,7 @@ describe('the ErrInvalidFlags hold ends on the version-changed signal: a re-chec
     expect(rig.posts).toEqual(posts)
     for (const key of [HELD_P, HELD_Q]) {
       expect(rig.episodes.isOpen(key, PERSONA_EPISODE_KIND_INVALID_FLAGS_HOLD)).toBe(false)
-      expect(rig.lines.filter((line) => line === invalidFlagsHoldEndLine(key, BASELINE_VERSION, AGENT_DELIVERY_LATER_PATCH))).toHaveLength(1)
+      expect(rig.lines.filter((line) => line === invalidFlagsHoldEndLine(key, BASELINE_VERSION, CODEX_BOTS_LATER_PATCH))).toHaveLength(1)
       expect(rig.lines.filter((line) => line === invalidFlagsHoldRetryLine(key, true))).toHaveLength(1)
     }
     expect(rig.retries).toEqual([{ key: HELD_P, at: due }, { key: HELD_Q, at: due }])
@@ -2004,7 +2014,7 @@ describe('the ErrInvalidFlags hold ends on the version-changed signal: a re-chec
   })
 
   test('a triggered re-check with a different version ends them too, at once', async () => {
-    const rig = makeHoldRig({ outcomes: [{ version: AGENT_DELIVERY_LATER_MINOR }] })
+    const rig = makeHoldRig({ outcomes: [{ version: CODEX_BOTS_LATER_MINOR }] })
     rig.hold.set(HELD_P, BASELINE_VERSION)
     const now = rig.clock.now()
     expect((await triggerAdVersionRecheck()).kind).toBe(RECHECK_OUTCOME_PASS)
@@ -2014,9 +2024,9 @@ describe('the ErrInvalidFlags hold ends on the version-changed signal: a re-chec
   })
 
   test('a hold begun right after the immediate re-check that reported a new version stays held: it began under that version, which later re-checks keep finding', async () => {
-    const rig = makeHoldRig({ outcomes: [{ version: AGENT_DELIVERY_LATER_PATCH }] })
-    expect(await holdAsAReuseDoes(rig, HELD_P)).toEqual({ kind: INVALID_FLAGS_HOLD_DECISION_HOLD, version: AGENT_DELIVERY_LATER_PATCH })
-    expect(rig.hold.beganUnder(HELD_P)).toBe(AGENT_DELIVERY_LATER_PATCH)
+    const rig = makeHoldRig({ outcomes: [{ version: CODEX_BOTS_LATER_PATCH }] })
+    expect(await holdAsAReuseDoes(rig, HELD_P)).toEqual({ kind: INVALID_FLAGS_HOLD_DECISION_HOLD, version: CODEX_BOTS_LATER_PATCH })
+    expect(rig.hold.beganUnder(HELD_P)).toBe(CODEX_BOTS_LATER_PATCH)
     await rig.clock.advance(3 * AD_VERSION_RECHECK_INTERVAL_MS)
     expect(rig.resolveCalls).toHaveLength(4)
     expect(rig.hold.isHeld(HELD_P)).toBe(true)
@@ -2031,18 +2041,18 @@ describe('the ErrInvalidFlags hold ends on the version-changed signal: a re-chec
     expect(await holdAsAReuseDoes(rig, HELD_P)).toEqual({ kind: INVALID_FLAGS_HOLD_DECISION_HOLD })
     expect(rig.hold.beganUnder(HELD_P)).toBeUndefined()
     // The re-check installed afterwards, on the rig's clock.
-    installAdVersionRecheck(installDeps(rig.clock, [], [], [{ version: BASELINE_VERSION }, { version: AGENT_DELIVERY_LATER_PATCH }]))
+    installAdVersionRecheck(installDeps(rig.clock, [], [], [{ version: BASELINE_VERSION }, { version: CODEX_BOTS_LATER_PATCH }]))
     await rig.clock.advance(AD_VERSION_RECHECK_INTERVAL_MS)
     expect(rig.hold.isHeld(HELD_P)).toBe(true)
     await rig.clock.advance(AD_VERSION_RECHECK_INTERVAL_MS)
     expect(rig.hold.isHeld(HELD_P)).toBe(false)
-    expect(rig.lines.filter((line) => line === invalidFlagsHoldEndLine(HELD_P, undefined, AGENT_DELIVERY_LATER_PATCH))).toHaveLength(1)
+    expect(rig.lines.filter((line) => line === invalidFlagsHoldEndLine(HELD_P, undefined, CODEX_BOTS_LATER_PATCH))).toHaveLength(1)
     expect(rig.retries).toHaveLength(1)
     expectOnlyTheRecheckPending(rig, true)
   })
 
   test('a persona no longer applied is not retried when its hold ends; one line says so', async () => {
-    const rig = makeHoldRig({ outcomes: [{ version: AGENT_DELIVERY_LATER_PATCH }] })
+    const rig = makeHoldRig({ outcomes: [{ version: CODEX_BOTS_LATER_PATCH }] })
     rig.hold.set(HELD_P, BASELINE_VERSION)
     rig.hold.set(HELD_Q, BASELINE_VERSION)
     rig.applied.delete(HELD_Q)
@@ -2215,9 +2225,9 @@ describe('host-version decision: fixtures built from the helper versions', () =>
 
 describe('host-version decision: passes', () => {
   test.each([
-    ['the Agent Delivery floor', AGENT_DELIVERY_VERSION],
-    ['a later Agent Delivery patch', AGENT_DELIVERY_LATER_PATCH],
-    ['a later minor release built from the floor', AGENT_DELIVERY_LATER_MINOR],
+    ['the Codex Bots floor', CODEX_BOTS_VERSION],
+    ['a later Codex Bots patch', CODEX_BOTS_LATER_PATCH],
+    ['a later minor release built from the floor', CODEX_BOTS_LATER_MINOR],
     ['a later major release built from the floor', LATER_MAJOR],
   ])('%s (%s): pass with no note, carrying the version and path', (label, version) => {
     const path = hostBinaryPath(`pass-${label}`)
@@ -2646,5 +2656,37 @@ describe('install-check labels: the import-cycle fix (source audit)', () => {
 
   test.each(Object.entries(installCheckLabels))('src/install-check.ts re-exports %s with the same value', (name, value) => {
     expect({ name, reExported: (installCheck as Record<string, unknown>)[name] }).toEqual({ name, reExported: value })
+  })
+})
+
+
+describe('Codex Bots floor contract', () => {
+  test('pins the release, class and the authorized diagnostic forms', () => {
+    expect(CODEX_BOTS_FLOOR_VERSION).toBe('0.20.0')
+    expect(AD_BELOW_CODEX_BOTS_FLOOR).toBe('ad-below-codex-bots-floor')
+    expect(CODEX_BOTS_REQUIRED_PHRASE).toBe(`this CSCB release requires agent-director ${CODEX_BOTS_FLOOR_VERSION} or later (release candidates ${CODEX_BOTS_FLOOR_VERSION}-rc.N included)`)
+    expect(CODEX_BOTS_UPGRADE_INSTRUCTION).toBe(`Upgrade agent-director to ${CODEX_BOTS_FLOOR_VERSION} or later, then start CSCB again.`)
+    const parts = { foundVersion: PRE_CODEX_BOTS_AD_VERSION, binaryPath: '/test/bin/agent-director' }
+    expect(buildBelowCodexBotsFloorMessage(parts)).toBe(`agent-director version ${parts.foundVersion} is below CSCB's Codex Bots floor: ${CODEX_BOTS_REQUIRED_PHRASE}. Binary at ${parts.binaryPath}; found by the startup check. ${CODEX_BOTS_UPGRADE_INSTRUCTION}`)
+    expect(buildCodexBotsHostNote(parts)).toBe(`The host's agent-director ${parts.foundVersion} (binary at ${parts.binaryPath}) meets the agent-director client's minimum but is below CSCB's Codex Bots floor: ${CODEX_BOTS_REQUIRED_PHRASE}. The host check passes, but the server refuses to start on it. ${CODEX_BOTS_UPGRADE_INSTRUCTION}`)
+  })
+  test.each([
+    [PRE_CODEX_BOTS_AD_VERSION, false], [AGENT_DELIVERY_VERSION, false], [PHASE1_FLOOR_VERSION, false],
+    [CODEX_BOTS_VERSION, true], [CODEX_BOTS_RC_VERSION, true], [CODEX_BOTS_LATER_PATCH, true], [CODEX_BOTS_LATER_MINOR, true],
+    ...[2, 9, 10, 19, 99].map(minor => { const v = `${semver.major(CODEX_BOTS_VERSION)}.${minor}.0`; return [v, semver.gte(v, CODEX_BOTS_VERSION)] as const }),
+  ] as const)('%s numeric core passes=%s', (version, passes) => { expect(meetsCodexBotsFloor(version)).toBe(passes) })
+  test.each([DEV_PLACEHOLDER_VERSION, DEV_UNPARSEABLE_VERSION, '', null, undefined, {},
+    `v${CODEX_BOTS_VERSION}`, `${CODEX_BOTS_VERSION}+build.1`, `${CODEX_BOTS_VERSION}\n`,
+    ` ${CODEX_BOTS_VERSION}`, CODEX_BOTS_VERSION.replace('.', '.0'), `${CODEX_BOTS_VERSION}-01`,
+    `${CODEX_BOTS_VERSION}-.`, `${CODEX_BOTS_VERSION}-.rc`, `${CODEX_BOTS_VERSION}-rc.`, `${CODEX_BOTS_VERSION}-rc..1`,
+  ])('refuses malformed/sentinel %p', value => { expect(meetsCodexBotsFloor(value)).toBe(false) })
+  test.each([FOUND_BY_STARTUP_CHECK, FOUND_BY_RUNTIME_RECHECK] as const)('%s diagnostics keep only safe one-line data', site => {
+    const parts = { foundVersion: `${PRE_CODEX_BOTS_AD_VERSION}\n${sentinelInMessage('version')}`, binaryPath: `/test/\r${sentinelInMessage('path')}` }
+    const message = buildBelowCodexBotsFloorMessage(parts, site)
+    expect(message).toContain(CODEX_BOTS_REQUIRED_PHRASE)
+    expect(message).toContain(CODEX_BOTS_UPGRADE_INSTRUCTION)
+    expect(message).not.toMatch(/[\r\n]/)
+    if (site === FOUND_BY_RUNTIME_RECHECK) expect(message).toContain(RUNTIME_RECHECK_PHRASE)
+    assertNoLeak([message, buildCodexBotsHostNote(parts)])
   })
 })

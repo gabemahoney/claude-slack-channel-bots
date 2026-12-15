@@ -1,13 +1,12 @@
 /** Locates a Claude transcript for exact delivery receipt matching. */
+import type { GetResult, PriorSession } from 'agent-director'
 import { renderLogMessageText } from './persona-connection-errors.ts'
 
 /** The agent-director row fields the transcript is located from (`GetResult`). */
-export interface TranscriptRowFields {
-  jsonl_path?: string
-  session_id?: string
-  cwd?: string
-  transcript_status?: string
-  prior_sessions?: readonly { jsonl_path?: string; session_id?: string; cwd?: string }[]
+export type TranscriptRowFields = Partial<Pick<GetResult,
+  'jsonl_path' | 'session_id' | 'cwd' | 'transcript_status'
+>> & {
+  prior_sessions?: readonly Partial<Pick<PriorSession, 'jsonl_path' | 'session_id'>>[]
 }
 
 /** The current transcript path reported by agent-director, without native-layout assumptions. Pure. */

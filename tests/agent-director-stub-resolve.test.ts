@@ -27,7 +27,7 @@ import {
 import {
   OLD_AD_VERSION,
   PHASE1_RC_VERSION,
-  AGENT_DELIVERY_VERSION,
+  CODEX_BOTS_VERSION,
 } from './test-helpers/agent-director-versions.ts'
 import { CANNED_BINARY_PATH } from './test-helpers/install-check-fixtures.ts'
 
@@ -50,11 +50,11 @@ async function settledOrPending(p: Promise<unknown>): Promise<'settled' | typeof
 }
 
 describe('makeStubResolveSystemBinary', () => {
-  test('with no options every call resolves with AGENT_DELIVERY_VERSION at the default path', async () => {
+  test('with no options every call resolves with CODEX_BOTS_VERSION at the default path', async () => {
     const resolve = makeStubResolveSystemBinary()
 
-    expect(await resolve()).toEqual({ path: STUB_RESOLVE_DEFAULT_PATH, version: AGENT_DELIVERY_VERSION })
-    expect(await resolve()).toEqual({ path: STUB_RESOLVE_DEFAULT_PATH, version: AGENT_DELIVERY_VERSION })
+    expect(await resolve()).toEqual({ path: STUB_RESOLVE_DEFAULT_PATH, version: CODEX_BOTS_VERSION })
+    expect(await resolve()).toEqual({ path: STUB_RESOLVE_DEFAULT_PATH, version: CODEX_BOTS_VERSION })
   })
 
   test("the default path is the canned install-check results' default path, so a stub run and a canned result agree", () => {

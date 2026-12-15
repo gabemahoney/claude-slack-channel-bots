@@ -1,6 +1,6 @@
 # agent-director
 
-CSCB requires agent-director CLI 0.19.0 or later for server start and Bot Launches; its exact client pin is `agent-director@0.19.1`. This CSCB release and agent-director 0.19.0 install together: [Upgrading to per-Bot Agent Delivery](migration.md#upgrading-to-per-bot-agent-delivery). Covered busy-send instances have additional compatibility limits below. Workers require Claude Code 2.1.280 or later.
+CSCB requires agent-director CLI 0.20.0 or later (0.20.0-rc.N included) for server start and Bot Launches, even with only Claude Bots; its exact client pin remains `agent-director@0.19.1`. Install the compatible pair through [Upgrading to per-Bot Agent Delivery](migration.md#upgrading-to-per-bot-agent-delivery). Covered busy-send instances have additional compatibility limits below. Claude workers require Claude Code 2.1.280 or later.
 
 CSCB runs every bot through [agent-director](https://github.com/gabemahoney/agent-director), installed system-wide. This page covers checking that install, the `install-cscb` skill that walks you through a failed check, and the agent-director settings CSCB reads.
 
@@ -33,10 +33,10 @@ Before starting the server, you can confirm `agent-director` is installed system
 bun run install-check
 ```
 
-The script checks the system-installed binary against the installed client's own minimum (currently 0.12.0), then CSCB's retained Phase 1 floor (0.12.0) and additional Agent Delivery floor (0.19.0). These are separate checks, independent of the exact client pin. `/publish`'s preflight makes the same decision:
+The script checks the system-installed binary against the installed client's own minimum (currently 0.12.0), then CSCB's three floors in order: Phase 1 (0.12.0), Agent Delivery (0.19.0), Codex Bots (0.20.0). The floors count release candidates and are independent of the exact client pin. `/publish`'s preflight makes the same decision:
 
-- **Pass.** The binary meets the client minimum and both CSCB floors. Exit 0; the block names the binary path and version. Its `floor:` line reports the client minimum, not the server's 0.19.0 requirement.
-- **Pass with a note.** An ordinary 0.18.8 binary meets the client minimum and Phase 1 floor but falls below Agent Delivery. Exit 0 with the same block and a note naming the 0.19.0 requirement, the refused server start and [Upgrading to per-Bot Agent Delivery](migration.md#upgrading-to-per-bot-agent-delivery). The client-admitted development placeholder `0.0.0-dev` instead retains the Phase 1 note pointing to "Switching over to agent-director Phase 1"; it has no server-start exemption.
+- **Pass.** The binary meets the client minimum and all three CSCB floors. Exit 0; the block names the binary path and version. Its `floor:` line reports the client minimum, not the server's 0.20.0 requirement.
+- **Pass with a note.** A client-admitted 0.19.1 binary passes the earlier floors but falls below Codex Bots. Exit 0 with the same block and a note naming the found version/path, required 0.20.0 (release candidates included), refused server start and upgrade-then-start remedy. Earlier notes retain precedence: ordinary 0.18.8 gets the Agent Delivery note; the development placeholder `0.0.0-dev` gets the Phase 1 note. None admits server start; follow [the coordinated installation](migration.md#upgrading-to-per-bot-agent-delivery).
 - **Fail.** The script writes one of the class labels below, with its message, to stderr and exits non-zero:
   - `ad-system-install-not-found` — no agent-director on PATH or at the standard install path. The message retains ["The publishing host"](migration.md#the-publishing-host) under "Switching over to agent-director Phase 1"; that block now routes to the current joint procedure, including the fresh-host versus existing-launcher checks. The stderr also points at the install-cscb skill.
   - `ad-system-install-too-old` — the binary is below the agent-director client's own minimum. The message names both versions, the binary path and the retained "Switching over to agent-director Phase 1" title. Follow its onward [current-install route](migration.md#upgrading-to-per-bot-agent-delivery); the stderr points at the skill.
@@ -89,13 +89,7 @@ The skill first names the current joint installation and
 bundled client pin, `agent-director@0.19.1`. It runs no install or upgrade
 of the client or binary.
 
-The skill calls `bun run install-check` on each iteration and relays any
-note exactly as printed, without running anything for it. It distinguishes
-the Phase 1 note (`CSCB's Phase 1 floor 0.12.0`, the server refuses until
-Phase 1 is installed) from the Agent Delivery note (`below CSCB's Agent Delivery floor`,
-the 0.19.0 requirement); ordinary 0.18.8 uses the latter, client-admitted
-`0.0.0-dev` the former. Neither admits server start; unknown note text stays
-visible for diagnosis rather than being guessed into either category.
+The skill calls `bun run install-check` on each iteration and relays any note exactly as printed, without changing a binary or starting the server. The new Codex Bots note for 0.19.1 remains visible through that rule; the retained Agent Delivery note for 0.18.8 and Phase 1 note for `0.0.0-dev` still take precedence. These are successful diagnostic checks, not additional install-check failure labels or permission to serve.
 
 Missing/too-old installs and unreadable client-floor metadata end the skill.
 The first two follow the current joint procedure, including stopped-caller

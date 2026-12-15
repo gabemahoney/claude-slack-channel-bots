@@ -135,6 +135,7 @@ export function phase1ClientCheckFailLine(problem: Phase1ClientCheckProblem): st
 // ---------------------------------------------------------------------------
 
 /** SRJ-103's four exports every client declares, by export name. */
+const CODEX_CLIENT_EXPORTS = ['ErrRowChanged', 'ErrTemplateUnreadable'] as const
 const SRJ103_CLIENT_EXPORTS = ['ErrTmuxSendKeys', 'ErrTmuxCaptureFailed', 'ErrTmuxSessionCreate', 'ErrUnknownErrorName'] as const
 
 /** The client's re-bound-socket error class, by export name. */
@@ -215,6 +216,7 @@ export function checkPhase1Client(modules: Phase1ClientCheckModules): Phase1Clie
   const unresponsiveName = need(errors, 'agent-director-errors', 'ERR_TMUX_UNRESPONSIVE_NAME', asString, 'string')
   const conflictName = need(errors, 'agent-director-errors', 'ERR_TMUX_SESSION_CONFLICT_NAME', asString, 'string')
   const conflictLabel = need(errorClass, 'ad-error-class', 'AD_ERROR_CLASS_CONFLICT', asString, 'string')
+  const unclassifiedLabel = need(errorClass, 'ad-error-class', 'AD_ERROR_CLASS_UNCLASSIFIED', asString, 'string')
   const unavailableLabel = need(errorClass, 'ad-error-class', 'AD_ERROR_CLASS_UNAVAILABLE', asString, 'string')
   const unresponsiveForm = need(errorClass, 'ad-error-class', 'LAUNCH_TIMEOUT_FORM_TMUX_UNRESPONSIVE', asString, 'string')
   const classifyAdError = need(errorClass, 'ad-error-class', 'classifyAdError', asFunction, 'function')
@@ -233,7 +235,7 @@ export function checkPhase1Client(modules: Phase1ClientCheckModules): Phase1Clie
 
   // SRJ-103's seven exports, by identity.
   const phase1Names = [killFailedName, unresponsiveName, conflictName].filter((name): name is string => name !== undefined)
-  for (const name of [...phase1Names, ...SRJ103_CLIENT_EXPORTS]) {
+  for (const name of [...phase1Names, ...SRJ103_CLIENT_EXPORTS, ...CODEX_CLIENT_EXPORTS]) {
     const packaged = read(errors, name)
     const own = read(client, name)
     if (asFunction(own) === undefined) {
@@ -281,6 +283,12 @@ export function checkPhase1Client(modules: Phase1ClientCheckModules): Phase1Clie
     } catch (err) {
       return { threw: show(err) }
     }
+  }
+
+  for (const name of CODEX_CLIENT_EXPORTS) {
+    if (launchVerb === undefined) continue
+    const built = build(launchVerb, name, name, 'refused')
+    if (built !== undefined) classifies(built, name, unclassifiedLabel)
   }
 
   // ErrTmuxSessionConflict: CONFLICT, its description read by conflictDescriptionOf.

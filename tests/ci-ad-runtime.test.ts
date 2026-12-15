@@ -5,10 +5,10 @@
  */
 import { describe, expect, test } from 'bun:test'
 import { spawnSync } from 'node:child_process'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
-import { PHASE1_FLOOR_VERSION } from '../src/ad-version-gate.ts'
-import { CI_AD_CLIENT_VERSION, CI_AD_RUNTIME_COMMIT, CI_AD_RUNTIME_VERSION, OLD_AD_VERSION } from './test-helpers/agent-director-versions.ts'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { AGENT_DELIVERY_FLOOR_VERSION, CODEX_BOTS_FLOOR_VERSION, PHASE1_FLOOR_VERSION } from '../src/ad-version-gate.ts'
+import { BELOW_CLIENT_MIN_VERSION, CLIENT_MIN_VERSION, PRE_CODEX_BOTS_AD_VERSION, CODEX_BOTS_VERSION, CODEX_BOTS_RC_VERSION, CI_AD_CLIENT_VERSION, CI_AD_RUNTIME_COMMIT, CI_AD_RUNTIME_VERSION, OLD_AD_VERSION, PRE_AGENT_DELIVERY_AD_VERSION } from './test-helpers/agent-director-versions.ts'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
 
 const repo = join(import.meta.dir, '..')
@@ -23,11 +23,14 @@ function block(text: string, start: string, end: string): string {
 function shell(program: string, extras: Record<string, string> = {}, files: Record<string, string> = {}) {
   const home = mkdtempSync('/tmp/cscb-ad-runtime-')
   try {
-    for (const [name, contents] of Object.entries(files)) writeFileSync(join(home, name), contents)
+    for (const [name, contents] of Object.entries(files)) {
+      mkdirSync(dirname(join(home, name)), { recursive: true })
+      writeFileSync(join(home, name), contents)
+    }
     const result = spawnSync('bash', ['-c', `set -euo pipefail\n${program}`], {
       cwd: repo,
       env: hostSafeChildEnv(home, {
-        tools: ['bash', 'jq', 'cat', 'sed', 'mktemp', 'rm'],
+        tools: ['bash', 'bun', 'head', 'jq', 'cat', 'sed', 'mktemp', 'rm'],
         extras: { SLACK_STATE_DIR: join(home, 'state'), ...extras },
       }),
       encoding: 'utf8', timeout: 3000,
@@ -83,17 +86,20 @@ SCRATCH="$HOME"
 TARGET="$HOME"
 CLIENT_DIR="$HOME"
 MODE=--package
+CANDIDATE=false
 PHASE1_MODULE=src/ad-version-gate.ts
 PLAIN_RELEASE_RE='^[0-9]+\\.[0-9]+\\.[0-9]+$'
 fail() { printf '%s: %s\\n' "$1" "$2" >&2; exit 1; }
 first_line() { printf 'unexpected import failure'; }
 # The only bun call in this block reads the package floor. No module loads.
-bun() { printf '%s' "$PACKAGE_FLOOR"; }
+bun() { printf '%s\n' "$PACKAGE_FLOOR" "$DELIVERY_FLOOR" "$CODEX_FLOOR"; }
 ${block(check, '# --- 2 version', '# --- 3 content')}
 `, {
       AD_VERSION: CI_AD_RUNTIME_VERSION,
       AD_CLIENT_VERSION: CI_AD_CLIENT_VERSION,
       PACKAGE_FLOOR: floor,
+      DELIVERY_FLOOR: AGENT_DELIVERY_FLOOR_VERSION,
+      CODEX_FLOOR: CODEX_BOTS_FLOOR_VERSION,
     }, { 'package.json': JSON.stringify({ version: clientVersion, dependencies: { 'agent-director': packagePin } }) })
     expect(result.status).toBe(exitCode)
     if (exitCode === 0) expect(result.stderr).toBe('')
@@ -120,5 +126,73 @@ ${block(check, 'if [ "${BIN_VERSION}"', '# --- 6 floor')}
     expect(result.status).toBe(exitCode)
     if (exitCode === 0) expect(result.stderr).toBe('')
     else expect(result.stderr).toContain('5 (binary)')
+  })
+})
+
+
+// Execute unchanged version/import and floor blocks with inert package exports.
+// The importer is real Bun; no client or AD binary is loaded or called.
+function packageFloorCheck(version: string, candidate: boolean, mode = '--package',
+  floorExports: Record<string, unknown> = {
+    PHASE1_FLOOR_VERSION, AGENT_DELIVERY_FLOOR_VERSION, CODEX_BOTS_FLOOR_VERSION,
+  }, nativeFloor = CLIENT_MIN_VERSION, pin = PRE_CODEX_BOTS_AD_VERSION) {
+  const check = source('docker/ad-client-check.sh')
+  return shell(`
+SCRATCH="$HOME"
+TARGET="$HOME"
+CLIENT_DIR="$HOME/client"
+PHASE1_MODULE=floors.mjs
+PLAIN_RELEASE_RE='^[0-9]+\\.[0-9]+\\.[0-9]+$'
+fail() { printf '%s: %s\\n' "$1" "$2" >&2; exit 1; }
+first_line() { head -n 1 "$1"; }
+${block(check, '# --- 2 version', '# --- 3 content')}
+${block(check, '# --- 6 floor', '# --- 7 client-create')}
+printf 'accepted\\n'
+`, { MODE: mode, CANDIDATE: String(candidate), BIN_VERSION: version, AD_VERSION: version,
+    AD_CLIENT_VERSION: candidate ? version : CODEX_BOTS_VERSION }, {
+    'package.json': JSON.stringify({ dependencies: { 'agent-director': pin } }),
+    'client/package.json': JSON.stringify({ version: candidate ? version : CODEX_BOTS_VERSION }),
+    'client/dist/version-floor.json': JSON.stringify({ min_binary_version: nativeFloor }),
+    'floors.mjs': Object.entries(floorExports).map(([name, value]) => `export const ${name} = ${JSON.stringify(value)};`).join('\n'),
+  })
+}
+
+describe('package runtime floors survive the candidate pin exception', () => {
+  test.each([
+    [CODEX_BOTS_VERSION, true, PRE_CODEX_BOTS_AD_VERSION, undefined],
+    [CODEX_BOTS_RC_VERSION, true, PRE_CODEX_BOTS_AD_VERSION, undefined],
+    [PRE_CODEX_BOTS_AD_VERSION, true, PRE_CODEX_BOTS_AD_VERSION, 'Codex Bots'],
+    [PRE_AGENT_DELIVERY_AD_VERSION, true, PRE_CODEX_BOTS_AD_VERSION, 'Agent Delivery'],
+    [OLD_AD_VERSION, true, PRE_CODEX_BOTS_AD_VERSION, "client's floor"],
+    [CODEX_BOTS_VERSION, false, CODEX_BOTS_VERSION, undefined],
+    [PRE_CODEX_BOTS_AD_VERSION, false, CODEX_BOTS_VERSION, 'Codex Bots'],
+    [CODEX_BOTS_VERSION, false, PRE_CODEX_BOTS_AD_VERSION, 'not exactly'],
+  ] as const)('%s candidate=%s pin=%s refusal=%s', (version, candidate, pin, refusal) => {
+    const result = packageFloorCheck(version, candidate, '--package', undefined, CLIENT_MIN_VERSION, pin)
+    expect(result.status).toBe(refusal === undefined ? 0 : 1)
+    if (refusal === undefined) expect(result.stdout.trim()).toBe('accepted')
+    else expect(result.stderr).toContain(refusal)
+  })
+  test('Phase 1 precedence remains effective in candidate mode with a lower native minimum', () => {
+    const result = packageFloorCheck(BELOW_CLIENT_MIN_VERSION, true, '--package', undefined, OLD_AD_VERSION)
+    expect(result.status).toBe(1)
+    expect(result.stderr).toContain('CSCB Phase 1 floor')
+  })
+  test.each(['PHASE1_FLOOR_VERSION', 'AGENT_DELIVERY_FLOOR_VERSION', 'CODEX_BOTS_FLOOR_VERSION'])(
+    'missing or invalid export %s refuses before runtime admission', name => {
+      for (const invalid of [undefined, null, 42, `${CODEX_BOTS_VERSION}-rc.1`, `0${CODEX_BOTS_VERSION}`]) {
+        const exports: Record<string, unknown> = { PHASE1_FLOOR_VERSION, AGENT_DELIVERY_FLOOR_VERSION, CODEX_BOTS_FLOOR_VERSION }
+        if (invalid === undefined) delete exports[name]; else exports[name] = invalid
+        const result = packageFloorCheck(CODEX_BOTS_VERSION, true, '--package', exports)
+        expect(result.status).toBe(1)
+        expect(result.stderr).toContain('cannot read CSCB runtime floors')
+        expect(result.stdout).toBe('')
+      }
+    })
+  test('--client remains source independent and applies only the native minimum', () => {
+    const result = packageFloorCheck(PRE_CODEX_BOTS_AD_VERSION, true, '--client', {})
+    expect(result.status).toBe(0)
+    expect(result.stdout.trim()).toBe('accepted')
+    expect(result.stderr).toBe('')
   })
 })

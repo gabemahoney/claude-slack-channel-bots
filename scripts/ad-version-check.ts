@@ -40,6 +40,7 @@ import type { ResolveSystemBinaryResult } from 'agent-director'
 
 import {
   buildAgentDeliveryHostNote,
+  buildCodexBotsHostNote,
   buildPhase1HostNote,
   decideHostAdVersion,
   HOST_VERSION_FAIL_BELOW_CLIENT_MINIMUM,
@@ -50,6 +51,7 @@ import {
   HOST_VERSION_OUTCOME_FAIL,
   HOST_VERSION_OUTCOME_PASS_BELOW_FLOOR,
   meetsPhase1Floor,
+  meetsAgentDeliveryFloor,
   PHASE1_FLOOR_VERSION,
   PHASE1_RUNBOOK_DOC,
   PHASE1_RUNBOOK_SECTION_TITLE,
@@ -205,7 +207,8 @@ export async function runAdVersionCheck(deps: AdVersionCheckDeps): Promise<AdVer
   const stderr =
     outcome.kind === HOST_VERSION_OUTCOME_PASS_BELOW_FLOOR
       ? [`${SR25_NOTE_PREFIX}: ${meetsPhase1Floor(outcome.version)
-          ? buildAgentDeliveryHostNote(noteParts) : buildPhase1HostNote(noteParts)}`]
+          ? (meetsAgentDeliveryFloor(outcome.version) ? buildCodexBotsHostNote(noteParts) : buildAgentDeliveryHostNote(noteParts))
+          : buildPhase1HostNote(noteParts)}`]
       : []
   return { exitCode: 0, stdout: [passLine], stderr }
 }

@@ -467,6 +467,8 @@ tests/
                                    # binary's version, never the client's package version (see fmk scenarios below)
                                    # Also verifies actual 0.18.8 refusal in a separate fresh HOME/store with the candidate client:
                                    # version probes only, one Agent Delivery floor record and no Bot/session/Slack service
+                                   # Contained codex-start/codex-runtime stand-ins pass the earlier floors but fail Codex Bots: exact new-class messages,
+                                   # no session work at refusal, one runtime nonzero stop, unchanged worker/row and restored candidate runtime.
     test-21-fmk-teardown.sh # original Typed teardown-fault cases, plus covered uncertainty/checked-kill refusal and healthy peer; first launch: fake Slack credentials and daemon marker stay out of an unseeded tmux server; fake GH_TOKEN passes.
                                    # HO §7 scenario 9, fmk: teardowns that meet a conflict stop nothing; a pending persona's teardown escalates to a kill;
                                    # after a passing precheck a teardown whose kills fail restarts the server under clean_restart --server and leaves it stopped under
@@ -683,8 +685,8 @@ tests/
                                    # matching `reactions.add` until its second arrives, then answers them ok/already_reacted in the configured order, with
                                    # `reaction-pair` arrival and answer records
       phase1-client-check.ts       # run by Test 1 on the installed package, after the client-under-test check
-                                   # against the agent-director client the installed package resolves: the client exports seven classes and the package's re-exports of them are the client's own,
-                                   # client-built errors classify by class, the description and predicate helpers hold; refuses to run without the image marker /etc/cscb-ci-image
+                                   # against the agent-director client the installed package resolves: the required native error classes and the package's re-exports are identical, including ErrRowChanged and ErrTemplateUnreadable,
+                                   # client-built errors classify by class (the two new errors are UNCLASSIFIED), the description and predicate helpers hold; refuses to run without the image marker /etc/cscb-ci-image
                                    # (its pure checker is unit-tested in tests/phase1-client-check.test.ts)
       switch-over.ts               # Test 13's reader of a package directory: `steps <pkg>` prints the README switch-over section's title and each step's
                                    # heading title (through `runbookSteps`, tests/test-helpers/runbooks.ts); `settings <pkg>` prints agent-director's settings in
@@ -2403,6 +2405,8 @@ Failures emit `recorded: codex-oracle {"case":"case_13","reason":"read-back-diff
 | `unexpected-tool`, `positive-usage-missing` | Tool action or invalid usage; `["tools"]` or `["usage"]` |
 | `duplicate-takeins-differ` | Independent AC106 take-ins not established; `["takeins"]` |
 | `oracle-rejected` | Unexpected rejection; empty fields |
+
+AC106 awaits its one combined text-plus-Enter send. Only native `ErrSubmissionUnconfirmed` with `keys_sent === true` continues into the existing 180000-ms take-in/completion proof; it records fixed `codex-send-unconfirmed` evidence and never resends text or Enter. Every other error is rethrown. Host `codex-ai-controls.test.ts` exercises delayed sends, strict native error/flag checks and bounded incomplete proof; native acceptance still requires the qualified Codex run.
 
 AC106's `second actual exact DM take-in and completion` poll applies the same pending/terminal distinction to its second send window before checking the independent take-ins. Its later count query retains exact JSON checking.
 
@@ -4676,7 +4680,7 @@ not a scenario.
 
 #### Scenario 8: test-20
 
-Test 20 checks both serving floors and retains its client-minimum/hold controls.
+Test 20 checks all three serving floors and retains its client-minimum/hold controls.
 Its actual 0.18.8 refusal leg uses a separate fresh contained HOME/store and
 verified downloaded binary/admin/installer because the candidate image overlay
 replaces the base executable. It keeps the candidate client so this branch's new
@@ -4687,6 +4691,8 @@ actual historical-runtime proof. The frozen-RC run must prove this refusal and
 parent-runtime restoration; retain code/package, candidate runtime/client and
 historical binary/admin/installer identities with the per-invocation verdict
 and evidence location in the gate records.
+
+The contained `codex-start` and `codex-runtime` legs use an Agent Delivery-floor stand-in that passes the native and older CSCB floors but fails Codex Bots. They match `buildBelowCodexBotsFloorMessage` exactly for the reported version/path and startup/runtime mode. Startup permits version probes only, with no new worker/session or Slack service; runtime records one `ad-below-codex-bots-floor` refusal and one nonzero stop, with unchanged session-touch counts, worker, session and row. Both restore the selected runtime. These stand-ins complement the retained real historical-binary leg; they do not qualify a native Codex Bot.
 
 The remaining legs run in fmk mode on the selected release, with one persona, P, whose
 working directory selects the stub's `at-once` mode, and the Slack stub
@@ -4819,6 +4825,9 @@ package (see The value printer):
 | Value | Printer entry | `src/` |
 |---|---|---|
 | The Phase 1 floor | `PHASE1_FLOOR_VERSION` | `src/ad-version-gate.ts` |
+| The Agent Delivery and Codex Bots floors | `AGENT_DELIVERY_FLOOR_VERSION`, `CODEX_BOTS_FLOOR_VERSION` | `src/ad-version-gate.ts` |
+| The feature-floor class labels | `AD_BELOW_AGENT_DELIVERY_FLOOR`, `AD_BELOW_CODEX_BOTS_FLOOR` | `src/install-check-labels.ts` |
+| Exact feature-floor startup/runtime messages | `buildBelowAgentDeliveryFloorMessage <version> <path> <startup\|runtime>`, `buildBelowCodexBotsFloorMessage <version> <path> <startup\|runtime>` | `src/ad-version-gate.ts` |
 | The entry's class label | `AD_SYSTEM_INSTALL_TOO_OLD` | `src/install-check-labels.ts` |
 | The client's actual minimum | `AD_CLIENT_MINIMUM` | `src/install-check.ts` |
 | The client-minimum message, startup and runtime forms (including the startup instruction block) | `buildSystemInstallTooOldMessage <version> <path> <startup\|runtime>` | `src/ad-version-gate.ts`, `src/install-skill-pointer.ts` |
@@ -4843,7 +4852,7 @@ collision, reuse-failed and reuse-spawned lines
 
 Scenario 23's legs run in Test 20 after scenario 8's and before the three
 closing assertions, on the same set-up, persona and config. They show that
-CSCB launches on the next patch above the Agent Delivery floor with a release-candidate tag, refuses the development
+CSCB launches on the next patch above the Codex Bots floor with a release-candidate tag, refuses the development
 builds `0.0.0-dev` and `dev` at startup, launching nothing, and judges the
 binary's version (the client's `binaryVersion`), never the client's package
 version. Each stand-in goes behind the shim with
@@ -4893,7 +4902,7 @@ start (the shim log is read whole, since the refused daemon never wrote its
 PID file), no new tmux session and no new stub record line.
 
 The committed base holds the 0.19.1 runtime and separate 0.17.0 and 0.10.0
-fixtures. Candidate qualification overlays the selected current runtime/client, while
+fixtures. Serving checks require 0.20.0 or later (0.20.0-rc.1 included), so the old base runtime correctly refuses without an overlay. The package pin remains 0.19.1 until the published-pin task; a 0.20.0 active client/runtime may coexist with it only in candidate mode. Candidate package checks still enforce the native minimum, all three CSCB floors, content, hashes and runtime identity; only exact package-pin equality and version syntax are relaxed. Overlay results, even using a published dist, remain SELECTIVE/non-gate evidence; native collab1 Codex and final published gates keep their existing restrictions. Candidate qualification overlays the selected current runtime/client, while
 23a still uses the stand-in reporting `<next-patch-above-floor>-rc.1`, the form
 8d's passing wrapper reports, to test prerelease comparison. That stand-in is
 not the actual-old-runtime refusal proof. `dev` is not a CSCB constant: the script quotes it, citing

@@ -77,7 +77,7 @@ import { describeThrownValue } from '../src/persona-connection-errors.ts'
 import {
   DEV_PLACEHOLDER_VERSION,
   OLD_AD_VERSION,
-  AGENT_DELIVERY_VERSION,
+  CODEX_BOTS_VERSION,
   PRE_AGENT_DELIVERY_AD_VERSION,
 } from './test-helpers/agent-director-versions.ts'
 import { cannedFailureResult, cannedSuccessResult } from './test-helpers/install-check-fixtures.ts'
@@ -1196,7 +1196,7 @@ describe('runAgentDirectorPostinstallProbe', () => {
     await expect(runAgentDirectorPostinstallProbe({ runInstallCheck: checkReturning(result) })).resolves.toBeUndefined()
 
     expect(checkCalls).toBe(1)
-    expect(logLines).toEqual([`postinstall: agent-director ${AGENT_DELIVERY_VERSION} OK`])
+    expect(logLines).toEqual([`postinstall: agent-director ${CODEX_BOTS_VERSION} OK`])
     expect(warnLines).toEqual([])
     expectNoUpgradeAdvice()
   })

@@ -1,3 +1,6 @@
+import { PRE_CODEX_BOTS_AD_VERSION } from './test-helpers/agent-director-versions.ts'
+import { REFUSAL_KIND_BELOW_CODEX_BOTS_FLOOR } from '../src/agent-director-startup.ts'
+import { AD_BELOW_CODEX_BOTS_FLOOR } from '../src/install-check-labels.ts'
 import { refusePersona, requireSupportedPersona, makeMultiPersonaConfig, makePersona, makePersonaConfigInput, writeConfigFile } from './test-helpers/persona-config.ts'
 import { makeEngineHarness, type EngineHarness } from './test-helpers/delivery-engine.ts'
 import { makeCoveredAdSim } from './test-helpers/covered-ad-sim.ts'
@@ -320,7 +323,7 @@ import { readAppliedPersonaConfig, reloadFilePaths } from '../src/reload.ts'
 import type * as RetiredKeysModule from '../src/retired-keys.ts'
 import { RETIRED_KEY_CAUSE_DESTRUCTIVE_MODIFY, RETIRED_KEY_CAUSE_REMOVED, retiredKeysPath } from '../src/retired-keys.ts'
 import { recordStartupError } from '../src/startup-errors.ts'
-import { AGENT_DELIVERY_VERSION, BELOW_CLIENT_MIN_VERSION, CLIENT_MIN_VERSION, PRE_AGENT_DELIVERY_AD_VERSION, DEV_PLACEHOLDER_VERSION, DEV_UNPARSEABLE_VERSION } from './test-helpers/agent-director-versions.ts'
+import { CODEX_BOTS_VERSION, AGENT_DELIVERY_VERSION, BELOW_CLIENT_MIN_VERSION, CLIENT_MIN_VERSION, PRE_AGENT_DELIVERY_AD_VERSION, DEV_PLACEHOLDER_VERSION, DEV_UNPARSEABLE_VERSION } from './test-helpers/agent-director-versions.ts'
 import { declarationOf, writeChannelDeliveryRecord } from './test-helpers/channel-delivery.ts'
 import { UNKNOWN_STATE, cliAlertLine, teardownKillFailedDescription } from './test-helpers/cli-teardown.ts'
 import {
@@ -884,6 +887,7 @@ const tooOldRefusal = (): Promise<StartupGateFailedError> => gateRefusalOf(tooOl
 const GATE_REFUSAL_BUILDS: ReadonlyArray<readonly [StartupGateRefusalKind, () => StubCreateClientOptions]> = [
   [REFUSAL_KIND_CLIENT_TOO_OLD, () => tooOldBuild()],
   [REFUSAL_KIND_BELOW_PHASE1_FLOOR, () => ({ client: makeStubClient({ binaryVersion: DEV_PLACEHOLDER_VERSION }) })],
+  [REFUSAL_KIND_BELOW_CODEX_BOTS_FLOOR, () => ({ client: makeStubClient({ binaryVersion: PRE_CODEX_BOTS_AD_VERSION }) })],
   [REFUSAL_KIND_BELOW_AGENT_DELIVERY_FLOOR, () => ({ client: makeStubClient({ binaryVersion: PRE_AGENT_DELIVERY_AD_VERSION }) })],
   [REFUSAL_KIND_OTHER, () => ({ error: errSystemInstallNotFound() })],
 ]
@@ -3337,7 +3341,7 @@ describe('createDirectorOps', () => {
       return result
     }
     const client = {
-      binaryVersion: AGENT_DELIVERY_VERSION,
+      binaryVersion: CODEX_BOTS_VERSION,
       get: verb('get', { ...GET_ROW, instance_id: opsId() }),
       readPane: verb('readPane', cannedReadPaneResult(FAKE_PANE)),
       status: verb('status', STATUS_ROW),
@@ -5862,6 +5866,7 @@ describe('stop --stop-bots failure lines', () => {
     [REFUSAL_KIND_CLIENT_TOO_OLD, AD_SYSTEM_INSTALL_TOO_OLD],
     [REFUSAL_KIND_BELOW_PHASE1_FLOOR, AD_BELOW_PHASE1_FLOOR],
     [REFUSAL_KIND_BELOW_AGENT_DELIVERY_FLOOR, AD_BELOW_AGENT_DELIVERY_FLOOR],
+    [REFUSAL_KIND_BELOW_CODEX_BOTS_FLOOR, AD_BELOW_CODEX_BOTS_FLOOR],
     [REFUSAL_KIND_OTHER, AD_SYSTEM_INSTALL_NOT_FOUND],
   ])('StartupGateFailedError built with refusal kind %s (label %s) exposes that kind and that label', (kind, label) => {
     const gateError = new StartupGateFailedError(label, `detail for ${kind}`, kind)
@@ -6136,6 +6141,7 @@ describe('stop --stop-bots on the development sentinel below Phase 1', () => {
   test.each([
     [DEV_PLACEHOLDER_VERSION, REFUSAL_KIND_BELOW_PHASE1_FLOOR],
     [PRE_AGENT_DELIVERY_AD_VERSION, REFUSAL_KIND_BELOW_AGENT_DELIVERY_FLOOR],
+    [PRE_CODEX_BOTS_AD_VERSION, REFUSAL_KIND_BELOW_CODEX_BOTS_FLOOR],
   ] as const)('%s under clean_restart runs the whole gate: floor refusal, no stub verb, no client installed, nothing stopped or relaunched; exit 1', async (version, kind) => {
     const log = makeStubCallLog()
     const created: RecordedClientOptions = []
@@ -6312,6 +6318,7 @@ describe('initProductionClient', () => {
   test.each<[StartupGateRefusalKind, string, () => StubCreateClientOptions]>([
     [REFUSAL_KIND_CLIENT_TOO_OLD, AD_SYSTEM_INSTALL_TOO_OLD, () => ({ error: errSystemInstallTooOld() })],
     [REFUSAL_KIND_BELOW_PHASE1_FLOOR, AD_BELOW_PHASE1_FLOOR, () => ({ client: makeStubClient({ binaryVersion: DEV_PLACEHOLDER_VERSION }) })],
+    [REFUSAL_KIND_BELOW_CODEX_BOTS_FLOOR, AD_BELOW_CODEX_BOTS_FLOOR, () => ({ client: makeStubClient({ binaryVersion: PRE_CODEX_BOTS_AD_VERSION }) })],
     [REFUSAL_KIND_BELOW_AGENT_DELIVERY_FLOOR, AD_BELOW_AGENT_DELIVERY_FLOOR, () => ({ client: makeStubClient({ binaryVersion: PRE_AGENT_DELIVERY_AD_VERSION }) })],
     [REFUSAL_KIND_OTHER, AD_SYSTEM_INSTALL_NOT_FOUND, () => ({ error: errSystemInstallNotFound() })],
   ])('the whole gate (no gate options) refusing with kind %s (label %s): the client was built with the call timeout, the thrown StartupGateFailedError keeps that kind and label, and no client is installed', async (kind, label, stub) => {
@@ -6331,7 +6338,7 @@ describe('initProductionClient', () => {
   })
 
   // the gate stop --stop-bots asks for leaves only CSCB's floor out.
-  test.each([DEV_PLACEHOLDER_VERSION, PRE_AGENT_DELIVERY_AD_VERSION])('with the floor-exempt gate, %s passes: built with the call timeout and installed as the singleton', async version => {
+  test.each([DEV_PLACEHOLDER_VERSION, PRE_AGENT_DELIVERY_AD_VERSION, PRE_CODEX_BOTS_AD_VERSION])('with the floor-exempt gate, %s passes: built with the call timeout and installed as the singleton', async version => {
     const calls: RecordedClientOptions = []
     const client = makeStubClient({ binaryVersion: version })
 

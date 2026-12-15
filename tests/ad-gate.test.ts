@@ -1121,6 +1121,15 @@ describe('patch-client-check.py', () => {
     expect(result.stderr).toBe('')
     expect(result.code).toBe(0)
     expect(result.text).toBe(current.replace(overlayLine, 'CANDIDATE=false\n'))
+    // Nonempty current-floor controls keep this byte comparison meaningful if
+    // the source loses a floor before the patcher ever sees it.
+    for (const name of ['PHASE1_FLOOR_VERSION', 'AGENT_DELIVERY_FLOOR_VERSION', 'CODEX_BOTS_FLOOR_VERSION']) {
+      expect(result.text).toContain(`"${name}"`)
+    }
+    const floors = current.slice(current.indexOf('# --- 6 floor'), current.indexOf('# --- 7 client-create'))
+    expect(floors).toContain('min_binary_version')
+    expect(floors).toContain('CSCB_FLOORS')
+    expect(result.text).toContain(floors)
   })
 
   test('the v0.18.1 check receives exactly the three original client-version edits', () => {
@@ -1143,8 +1152,11 @@ describe('patch-client-check.py', () => {
 
   test.each([
     ['changed overlay assignment', current.replace(overlayLine, overlayLine.replace('// false', '// true'))],
+    ['duplicate overlay assignment', current.replace(overlayLine, overlayLine + overlayLine)],
     ['duplicate overlay mention', `${current}\n# candidate_overlay\n`],
     ['native check with an overlay mention', `${native}\n# candidate_overlay\n`],
+    ['legacy runtime comparison reintroduced', current + '\n[ "${CLIENT_VERSION}" = "${AD_VERSION}" ]\n'],
+    ['extra version-pattern assignment', `${current}\nVERSION_RE=unexpected\n`],
   ])('refuses an unknown candidate_overlay form: %s', (_name, original) => {
     const result = patch(original)
     expect(result.code).toBe(1)
@@ -1152,6 +1164,24 @@ describe('patch-client-check.py', () => {
     expect(result.stderr).toContain('candidate_overlay')
     expect(result.text).toBe(original)
   })
+
+  test.each([
+    'AD_CLIENT_VERSION=$(record_field client_version)\n',
+    'VERSION_RE="${PLAIN_RELEASE_RE}"\n',
+    '[[ "${AD_VERSION}" =~ ${VERSION_RE} ]]',
+    '[[ "${AD_CLIENT_VERSION}" =~ ${VERSION_RE} ]]',
+    '[ "${CLIENT_VERSION}" = "${AD_CLIENT_VERSION}" ]',
+  ].flatMap(token => ['missing', 'duplicate'].map(form => ({ token, form }))))(
+    'refuses $form native overlay token $token without writing', ({ token, form }) => {
+      expect(current.split(token)).toHaveLength(2)
+      const original = current.replace(token, form === 'missing' ? '' : token + token)
+      expect(patch(original)).toEqual({
+        code: 1,
+        stderr: "ERROR: patch-client-check: ad-client-check.sh reads candidate_overlay, but not in v0.19.0's form\n",
+        text: original,
+      })
+    },
+  )
 })
 
 // --- prepare.sh's earlier-CSCB downgrade fixture ---

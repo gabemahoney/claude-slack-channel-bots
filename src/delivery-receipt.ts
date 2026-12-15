@@ -1,15 +1,12 @@
 /** Transcript I/O and receipt matching; pure record schemas live in profiles. */
 import * as nodeFs from 'node:fs'
-import { locateTranscript } from './session-transcript.ts'
+import type { GetResult } from 'agent-director'
+import { locateTranscript, type TranscriptRowFields } from './session-transcript.ts'
 import { parseLaunchStart } from './pending-row.ts'
 import { createQueueItemReader, type DeliveryQueue, type QueueItem, type SentRecord, type DeliveredRecord } from './delivery-queue.ts'
 import type { AgentProfile } from './agent-profiles.ts'
 
-export interface DeliveryTranscriptRow {
-  jsonl_path?: string; session_id?: string; cwd?: string; transcript_status?: string
-  launch_started_at?: string | null
-  prior_sessions?: readonly { jsonl_path?: string; session_id?: string; cwd?: string }[]
-}
+export type DeliveryTranscriptRow = TranscriptRowFields & Partial<Pick<GetResult, 'launch_started_at'>>
 export interface ReceiptRecord { path: string; offset: number; end: number; uuid?: string; at?: number; text: string; kind: string }
 export interface ReceiptObservation {
   path: string; size: number; availability: 'readable' | 'not-yet-written' | 'unreadable'

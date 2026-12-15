@@ -1,10 +1,12 @@
 /**
- * ad-version-gate.ts — CSCB's Phase 1 and Agent Delivery binary floors.
+ * ad-version-gate.ts — CSCB's Phase 1, Agent Delivery and Codex Bots binary floors.
  *
  * Agent Delivery adds the 0.19.0 floor after Phase 1 at startup, serving-client
  * construction, runtime re-check and both host checks. Its refusals and notes
  * name the joint installation section in docs/migration.md. Earlier Phase 1
  * and client-minimum refusals retain their classifications and safety texts.
+ * Codex Bots adds the 0.20.0 floor after Agent Delivery at those same sites,
+ * using the existing probes and stop path.
  *
  * Role: holds the one named Phase 1 floor constant, the floor
  * comparison over a version string, the doc and title of the
@@ -109,7 +111,7 @@
 
 import type { ResolveSystemBinaryResult, UnreachableReason } from 'agent-director'
 
-import { AD_BELOW_AGENT_DELIVERY_FLOOR, AD_BELOW_PHASE1_FLOOR, AD_SYSTEM_INSTALL_TOO_OLD } from './install-check-labels.ts'
+import { AD_BELOW_AGENT_DELIVERY_FLOOR, AD_BELOW_CODEX_BOTS_FLOOR, AD_BELOW_PHASE1_FLOOR, AD_SYSTEM_INSTALL_TOO_OLD } from './install-check-labels.ts'
 import { describeThrownValue, isSafeIdentifier } from './persona-connection-errors.ts'
 import type { PersonaConnectionClock } from './persona-connections.ts'
 import { redactSlackLogText } from './slack-log-redaction.ts'
@@ -126,6 +128,16 @@ export const PHASE1_FLOOR_VERSION = '0.12.0'
 
 /** CSCB's Agent Delivery release floor, independent of the installed client's minimum. */
 export const AGENT_DELIVERY_FLOOR_VERSION = '0.19.0'
+
+/** CSCB's Codex Bots release floor, independent of the installed client's minimum. */
+export const CODEX_BOTS_FLOOR_VERSION = '0.20.0'
+
+export const CODEX_BOTS_REQUIRED_PHRASE =
+  `this CSCB release requires agent-director ${CODEX_BOTS_FLOOR_VERSION} or later ` +
+  `(release candidates ${CODEX_BOTS_FLOOR_VERSION}-rc.N included)`
+
+export const CODEX_BOTS_UPGRADE_INSTRUCTION =
+  `Upgrade agent-director to ${CODEX_BOTS_FLOOR_VERSION} or later, then start CSCB again.`
 
 /** The joint CSCB and agent-director install instructions. */
 export const AGENT_DELIVERY_RUNBOOK_DOC = 'docs/migration.md'
@@ -298,6 +310,11 @@ export function meetsAgentDeliveryFloor(version: unknown): boolean {
   return meetsAdFeatureVersion(version, AGENT_DELIVERY_FLOOR_VERSION)
 }
 
+/** Strict numeric-core comparison; release candidates count toward the Codex Bots floor. */
+export function meetsCodexBotsFloor(version: unknown): boolean {
+  return meetsAdFeatureVersion(version, CODEX_BOTS_FLOOR_VERSION)
+}
+
 /**
  * True when `version` meets CSCB's Phase 1 floor.
  *
@@ -384,6 +401,19 @@ export function buildBelowAgentDeliveryFloorMessage(
     `${AGENT_DELIVERY_REQUIRED_PHRASE}. ` +
     `Binary at ${safeLine(parts.binaryPath)}; ${foundBySentence(foundBy)}. ` +
     AGENT_DELIVERY_INSTALL_INSTRUCTION
+  )
+}
+
+/** Safe Codex Bots refusal shared by startup and the existing runtime stop path. */
+export function buildBelowCodexBotsFloorMessage(
+  parts: BelowPhase1FloorParts,
+  foundBy: RefusalFoundBy = FOUND_BY_STARTUP_CHECK,
+): string {
+  return (
+    `agent-director version ${safeLine(parts.foundVersion)} is below CSCB's Codex Bots floor: ` +
+    `${CODEX_BOTS_REQUIRED_PHRASE}. ` +
+    `Binary at ${safeLine(parts.binaryPath)}; ${foundBySentence(foundBy)}. ` +
+    CODEX_BOTS_UPGRADE_INSTRUCTION
   )
 }
 
@@ -488,6 +518,7 @@ export type AdVersionRecheckCallResult =
 export type AdVersionRecheckStopClass =
   | typeof AD_BELOW_PHASE1_FLOOR
   | typeof AD_BELOW_AGENT_DELIVERY_FLOOR
+  | typeof AD_BELOW_CODEX_BOTS_FLOOR
   | typeof AD_SYSTEM_INSTALL_TOO_OLD
 
 /** What one re-check decides (table). */
@@ -579,13 +610,15 @@ function safeReason(error: unknown): string {
 /**
  * Decide what one settled `resolveSystemBinary()` call means:
  *
- * - resolved with a version that meets both CSCB floors: pass, with
+ * - resolved with a version that meets all CSCB floors: pass, with
  *   the version and path;
  * - resolved with a version below the floor or one CSCB cannot parse
  *   (`0.0.0-dev` included; fail closed): stop as `ad-below-phase1-floor`,
  *   with the runtime floor message;
  * - resolved passing Phase 1 but below Agent Delivery: stop as
  *   `ad-below-agent-delivery-floor`, naming the joint installation section;
+ * - resolved passing the older floors but below Codex Bots: stop as
+ *   `ad-below-codex-bots-floor`, with the runtime upgrade/start instruction;
  * - rejected with an error named `ErrSystemInstallTooOld`: stop as
  *   `ad-system-install-too-old`, with the runtime too-old message built from
  *   the error's `actualVersion`, `requiredVersion` and `binaryPath`, which
@@ -619,6 +652,13 @@ export function decideAdVersionRecheckOutcome(result: AdVersionRecheckCallResult
           kind: RECHECK_OUTCOME_STOP,
           classLabel: AD_BELOW_AGENT_DELIVERY_FLOOR,
           message: buildBelowAgentDeliveryFloorMessage({ foundVersion: version, binaryPath }, FOUND_BY_RUNTIME_RECHECK),
+        }
+      }
+      if (!meetsCodexBotsFloor(version)) {
+        return {
+          kind: RECHECK_OUTCOME_STOP,
+          classLabel: AD_BELOW_CODEX_BOTS_FLOOR,
+          message: buildBelowCodexBotsFloorMessage({ foundVersion: version, binaryPath }, FOUND_BY_RUNTIME_RECHECK),
         }
       }
       return { kind: RECHECK_OUTCOME_PASS, version, binaryPath }
@@ -845,7 +885,7 @@ export function decideHostAdVersion(result: HostVersionCallResult, clientMinimum
     })
   }
   return {
-    kind: meetsPhase1Floor(version) && meetsAgentDeliveryFloor(version)
+    kind: meetsPhase1Floor(version) && meetsAgentDeliveryFloor(version) && meetsCodexBotsFloor(version)
       ? HOST_VERSION_OUTCOME_PASS : HOST_VERSION_OUTCOME_PASS_BELOW_FLOOR,
     version,
     binaryPath,
@@ -859,6 +899,16 @@ export function buildAgentDeliveryHostNote(parts: BelowPhase1FloorParts): string
     `meets the agent-director client's minimum but is below CSCB's Agent Delivery floor: ` +
     `${AGENT_DELIVERY_REQUIRED_PHRASE}. The host check passes, but the server refuses to start on it. ` +
     AGENT_DELIVERY_INSTALL_INSTRUCTION
+  )
+}
+
+/** Successful host-check note when only the Codex Bots floor refuses the runtime. */
+export function buildCodexBotsHostNote(parts: BelowPhase1FloorParts): string {
+  return (
+    `The host's agent-director ${safeLine(parts.foundVersion)} (binary at ${safeLine(parts.binaryPath)}) ` +
+    `meets the agent-director client's minimum but is below CSCB's Codex Bots floor: ` +
+    `${CODEX_BOTS_REQUIRED_PHRASE}. The host check passes, but the server refuses to start on it. ` +
+    CODEX_BOTS_UPGRADE_INSTRUCTION
   )
 }
 

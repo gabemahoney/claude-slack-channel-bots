@@ -9,6 +9,8 @@ import { buildTagParts } from '../src/tag-wrapper.ts'
 import * as oracle from './real-agent/codex-ai.ts'
 import * as evidence from './real-agent/codex-evidence.ts'
 import { makeEngineHarness, type EngineHarness } from './test-helpers/delivery-engine.ts'
+import * as transport from '../src/agent-director-errors.ts'
+import { errSubmissionUnconfirmed, makeStubCallLog, makeStubClient } from './test-helpers/agent-director-stub.ts'
 
 const model = 'synthetic-model', session = 'synthetic-session'
 const expected = { case: 'case_01', attributes: { user_id: 'U0REAL' }, body: 'ordinary text' }
@@ -59,20 +61,31 @@ function project(rows: any[] = turn()) {
 
 describe('Codex driver completion diagnostics (synthetic; no native process)', () => {
   // Execute the actual driver functions/poll body, without its guarded entrypoint.
-  function driver(kind: 'answer' | 'duplicate', data: ReturnType<typeof project> | ReturnType<typeof project>[], first = window, expectation: unknown = expected, activeCase?: string, secondWindow?: CodexWindow) {
+  function driver(kind: 'answer' | 'duplicate', data: ReturnType<typeof project> | ReturnType<typeof project>[], first = window, expectation: unknown = expected, activeCase?: string, secondWindow?: CodexWindow, submission?: { error?: unknown; settle?: Promise<void> }) {
     const source = readFileSync(new URL('./real-agent/codex-delivery.ts', import.meta.url), 'utf8')
     const extract = (name: string) => {
       const declaration = source.match(new RegExp(`^(?:async )?function ${name}[\\s\\S]*?^\\}`, 'm'))?.[0]
       if (!declaration) throw new Error(`missing driver declaration: ${name}`)
       return declaration.replaceAll("(await import('./codex-ai.ts'))", 'oracle').replaceAll("await import('./codex-ai.ts')", 'deps.oracle')
     }
-    const duplicate = source.slice(source.indexOf("    await poll('second actual exact DM take-in and completion'"), source.indexOf('    const actual = [...receipts.shimSends'))
+    const start = submission ? '    await sendWaiting({ text: first.text })' : "    await poll('second actual exact DM take-in and completion'"
+    expect(source.split(start)).toHaveLength(2)
+    const duplicate = source.slice(source.indexOf(start), source.indexOf('    const actual = [...receipts.shimSends'))
     expect(duplicate).toContain('assertCodexDuplicateTakeins')
     let at = secondWindow?.sentAt ?? 1000, reads = 0
     const started = at
     const records: { label: string; value: any }[] = []
+    const order: string[] = [], calls = makeStubCallLog()
+    const client = makeStubClient({ ...calls, sendKeysFn: async () => {
+      order.push('send')
+      await submission?.settle
+      order.push('settled')
+      if (submission && 'error' in submission) throw submission.error
+      return {}
+    } })
     const program = `
-      const { oracle, evidence, data, first, record, Date, Bun, rollout } = deps;
+      const { oracle, evidence, data, first, record, Date, Bun, rollout, client, transport, waiting } = deps;
+      const instance = 'synthetic';
       const paths = { model: '${model}' }, AC106_CASE = 'AC106';
       let aiCase = '${activeCase ?? (kind === 'answer' ? 'AI-AC11-case_01' : 'AI-AC106')}', stage = 'ai_11_0-idle';
       let fatalOracle;
@@ -83,17 +96,72 @@ describe('Codex driver completion diagnostics (synthetic; no native process)', (
       ${['throwFatalOracle', 'latchFatalOracle'].filter(name => source.includes(`function ${name}(`)).map(extract).join('\n')}
       ${extract('poll')}
       ${extract('completedItem')}
+      ${submission ? extract('sendWaiting') : ''}
       return { run: async () => { ${kind === 'answer' ? 'return await completedItem(1, 1, deps.expected, true)' : duplicate} }, stage: () => stage };
     `
     const actual = new Function('deps', new Bun.Transpiler({ loader: 'ts' }).transformSync(program))({
-      oracle, evidence, data, first, expected: expectation,
+      oracle, evidence, data, first, expected: expectation, client, transport,
+      waiting: async () => { order.push('waiting') },
       second: secondWindow ?? { session, model, offset: 0, sentAt: 1000, text: first.text },
-      record: (label: string, value: any) => { assertNoLeak(value); records.push({ label, value }) },
+      record: (label: string, value: any) => { assertNoLeak(value); order.push(`record:${label}`); records.push({ label, value }) },
       Date: { now: () => at }, Bun: { sleep: async (ms: number) => { at += ms } },
-      rollout: async () => ({ data: Array.isArray(data) ? data[Math.min(reads++, data.length - 1)] : (reads++, data) }),
+      rollout: async () => { order.push('proof'); return { data: Array.isArray(data) ? data[Math.min(reads++, data.length - 1)] : (reads++, data) } },
     }) as { run(): Promise<unknown>; stage(): string }
-    return { ...actual, records, elapsed: () => at - started, reads: () => reads }
+    return { ...actual, records, order, calls, elapsed: () => at - started, reads: () => reads }
   }
+
+  describe('AC106 combined send outcome', () => {
+    const firstData = project()
+    const second = { ...window, offset: firstData.size, sentAt: 2000 }
+    const completed = project([...turn(), ...turn(window.text, expected, 2001, 'second-turn')])
+    const sendRecord = { label: 'send-unconfirmed', value: { keys_sent: true } }
+    const sentOnce = (d: ReturnType<typeof driver>) => {
+      expect(d.calls).toEqual({ ...makeStubCallLog(), sendKeysCalls: [{ instance_id: 'synthetic', text: window.text }] })
+      assertNoLeak(d.records)
+    }
+
+    test.each(['success', 'typed keys sent'] as const)('%s waits for the one send, then requires the actual late duplicate proof', async kind => {
+      let release!: () => void
+      const settle = new Promise<void>(resolve => { release = resolve })
+      const submission = kind === 'success' ? { settle } : { settle, error: errSubmissionUnconfirmed({ keys_sent: true, private: 'PRIVATE SEND DETAIL' }) }
+      const d = driver('duplicate', [firstData, completed], window, expected, undefined, second, submission)
+      const running = d.run()
+      await Promise.resolve(); await Promise.resolve()
+      expect(d.order).toEqual(['waiting', 'send'])
+      expect(d.reads()).toBe(0); expect(d.records).toEqual([])
+      release()
+      await expect(running).resolves.toBeUndefined()
+      expect(d.order).toEqual(['waiting', 'send', 'settled', ...(kind === 'success' ? [] : ['record:send-unconfirmed']), 'proof', 'proof'])
+      expect(d.records).toEqual(kind === 'success' ? [] : [sendRecord])
+      expect(d.elapsed()).toBe(250); expect(d.reads()).toBe(2)
+      sentOnce(d)
+    })
+
+    test('typed keys sent never substitutes for completion: the unchanged proof bound still fails', async () => {
+      const d = driver('duplicate', firstData, window, expected, undefined, second, { error: errSubmissionUnconfirmed({ keys_sent: true }) })
+      await expect(d.run()).rejects.toThrow('second actual exact DM take-in and completion: observation incomplete within bound')
+      expect(d.elapsed()).toBe(180000); expect(d.reads()).toBe(720)
+      expect(d.records).toEqual([sendRecord, { label: 'bound', value: { step: 'second actual exact DM take-in and completion', milliseconds: 180000 } }])
+      sentOnce(d)
+    })
+
+    test.each([
+      ['false', errSubmissionUnconfirmed({ keys_sent: false })],
+      ['absent', errSubmissionUnconfirmed({})],
+      ['null details', errSubmissionUnconfirmed(null)],
+      ['null keys_sent', errSubmissionUnconfirmed({ keys_sent: null })],
+      ['string true', errSubmissionUnconfirmed({ keys_sent: 'true' })],
+      ['other native class', new transport.ErrInvalidFlags('send-keys', 'ErrInvalidFlags', 'PRIVATE ERROR', { keys_sent: true })],
+      ['base envelope', new transport.AgentDirectorError('send-keys', 'ErrSubmissionUnconfirmed', 'PRIVATE ERROR', { keys_sent: true })],
+      ['lookalike', Object.assign(new Error('ErrSubmissionUnconfirmed'), { name: 'ErrSubmissionUnconfirmed', errName: 'ErrSubmissionUnconfirmed', errDetails: { keys_sent: true } })],
+    ])('%s fails closed with the identical error, no proof and no retry', async (_name, error) => {
+      const d = driver('duplicate', completed, window, expected, undefined, second, { error })
+      await expect(d.run()).rejects.toBe(error)
+      expect(d.order).toEqual(['waiting', 'send', 'settled'])
+      expect(d.records).toEqual([]); expect(d.reads()).toBe(0); expect(d.elapsed()).toBe(0)
+      sentOnce(d)
+    })
+  })
 
   test.each(['wrong-field', 'non-json', 'refusal-text'] as const)('completed %s fails at once with safe reason and field names', async kind => {
     const rows = turn()

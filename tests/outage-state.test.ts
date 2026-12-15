@@ -131,7 +131,7 @@ import { MAX_LOGGED_MESSAGE_LENGTH, describeThrownValue } from '../src/persona-c
 import { PHASE1_RUNBOOK_SECTION_TITLE, RECHECK_OUTCOME_NOT_RUNNING, RECHECK_OUTCOME_PASS, createAdVersionRecheck } from '../src/ad-version-gate.ts'
 import { UPGRADE_FORMS } from './test-helpers/upgrade-forms.ts'
 import { flat } from './test-helpers/markdown.ts'
-import { AGENT_DELIVERY_VERSION } from './test-helpers/agent-director-versions.ts'
+import { CODEX_BOTS_VERSION } from './test-helpers/agent-director-versions.ts'
 import { createFakeClock } from './test-helpers/fake-clock.ts'
 import { lineParts } from './test-helpers/line-parts.ts'
 import { makeMultiPersonaConfig } from './test-helpers/persona-config.ts'
@@ -2904,7 +2904,7 @@ describe('the ad-config-malformed outage ()', () => {
     const recheckLog: string[] = []
     const recheck = createAdVersionRecheck({
       resolveSystemBinary: makeStubResolveSystemBinary(),
-      baselineVersion: AGENT_DELIVERY_VERSION,
+      baselineVersion: CODEX_BOTS_VERSION,
       recordStartupError: (classLabel) => { records.push(classLabel) },
       stop: (exitCode) => { stops.push(exitCode) },
       log: (line) => { recheckLog.push(line) },

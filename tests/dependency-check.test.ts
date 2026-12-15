@@ -1,3 +1,7 @@
+import { PRE_CODEX_BOTS_AD_VERSION, CODEX_BOTS_RC_VERSION } from './test-helpers/agent-director-versions.ts'
+import { AD_BELOW_CODEX_BOTS_FLOOR } from '../src/install-check-labels.ts'
+import { REFUSAL_KIND_BELOW_CODEX_BOTS_FLOOR } from '../src/agent-director-startup.ts'
+import { buildBelowCodexBotsFloorMessage } from '../src/ad-version-gate.ts'
 /**
  * dependency-check.test.ts — startup-gate sub-case matrix.
  *
@@ -94,8 +98,8 @@ import {
   DEV_UNPARSEABLE_VERSION,
   OLD_AD_VERSION,
   PHASE1_RC_VERSION,
-  AGENT_DELIVERY_VERSION,
-  AGENT_DELIVERY_LATER_PATCH,
+  CODEX_BOTS_VERSION,
+  CODEX_BOTS_LATER_PATCH,
   PRE_AGENT_DELIVERY_AD_VERSION,
 } from './test-helpers/agent-director-versions.ts'
 import { STALE_VERSION, UNREACHABLE_REASONS } from './test-helpers/install-check-fixtures.ts'
@@ -162,7 +166,7 @@ const ALLOWED_SPANS: ReadonlyArray<[reason: string, span: RegExp]> = [
 
 /** The release after the floor's minor, built from the floor constant. */
 const LATER_RELEASE = (() => {
-  const [major, minor] = AGENT_DELIVERY_VERSION.split('.').map(Number)
+  const [major, minor] = CODEX_BOTS_VERSION.split('.').map(Number)
   return `${major}.${minor + 1}.0`
 })()
 
@@ -343,7 +347,7 @@ describe('happy path', () => {
     })
     expect(outcome.ok).toBe(true)
     if (outcome.ok) {
-      expect(outcome.adVersion).toBe(AGENT_DELIVERY_VERSION)
+      expect(outcome.adVersion).toBe(CODEX_BOTS_VERSION)
     }
   })
 
@@ -603,7 +607,7 @@ describe('API surface probes', () => {
     })
     expect(outcome.ok).toBe(true)
     if (outcome.ok) {
-      expect(outcome.adVersion).toBe(AGENT_DELIVERY_VERSION)
+      expect(outcome.adVersion).toBe(CODEX_BOTS_VERSION)
     }
   })
 
@@ -1137,11 +1141,11 @@ describe('Phase 1 floor in runStartupGate', () => {
     }
   })
 
-  test('Agent Delivery floor passes CSCB comparison and adVersion equals it', async () => {
-    const outcome = await runStartupGate(makePassingGateDeps({ createClient: clientAt(AGENT_DELIVERY_VERSION) }))
+  test('Codex Bots floor passes CSCB comparison and adVersion equals it', async () => {
+    const outcome = await runStartupGate(makePassingGateDeps({ createClient: clientAt(CODEX_BOTS_VERSION) }))
     expect(outcome.ok).toBe(true)
     if (outcome.ok) {
-      expect(outcome.adVersion).toBe(AGENT_DELIVERY_VERSION)
+      expect(outcome.adVersion).toBe(CODEX_BOTS_VERSION)
     }
   })
 
@@ -1472,9 +1476,9 @@ describe('runAgentDirectorStartupGate', () => {
     expect(exits[0]).not.toBe(0)
   })
 
-  test('Agent Delivery floor → no record, no exit', async () => {
-    const result = await runAgentDirectorStartupGate(makePassingGateDeps({ createClient: clientAt(AGENT_DELIVERY_VERSION), ...capture }))
-    expect(result.adVersion).toBe(AGENT_DELIVERY_VERSION)
+  test('Codex Bots floor → no record, no exit', async () => {
+    const result = await runAgentDirectorStartupGate(makePassingGateDeps({ createClient: clientAt(CODEX_BOTS_VERSION), ...capture }))
+    expect(result.adVersion).toBe(CODEX_BOTS_VERSION)
     expect(records).toEqual([])
     expect(exits).toEqual([])
   })
@@ -1661,7 +1665,7 @@ describe('buildPersonaClient and buildPersonaClientOrExit', () => {
       personaDeps(makeStubCreateClient({ client: persona.client, calls })),
     )
     expect(result.client).toBe(persona.client)
-    expect(result.adVersion).toBe(AGENT_DELIVERY_VERSION)
+    expect(result.adVersion).toBe(CODEX_BOTS_VERSION)
     expect(calls.map((c) => c.callTimeoutMs)).toEqual([MIN_AGENT_DIRECTOR_CALL_TIMEOUT_MS])
     expect(getClient() as unknown).toBe(persona.client)
     expect(gate.closes()).toBe(1)
@@ -1739,10 +1743,10 @@ describe('delivery client factory', () => {
   })
 })
 
-describe('Agent Delivery floor at startup and serving client construction', () => {
+describe('passing versions at startup and serving client construction', () => {
   afterEach(() => resetClientForTests())
 
-  test.each([AGENT_DELIVERY_VERSION, AGENT_DELIVERY_LATER_PATCH])('%s: startup probes and serving replacement pass both floors', async version => {
+  test.each([CODEX_BOTS_VERSION, CODEX_BOTS_RC_VERSION, CODEX_BOTS_LATER_PATCH])('%s: startup probes and serving replacement pass all serving floors', async version => {
     const gate = makeCloseCountingStubClient({ binaryVersion: version })
     const probes: string[] = []
     const result = await runStartupGate(makePassingGateDeps({
@@ -1760,11 +1764,18 @@ describe('Agent Delivery floor at startup and serving client construction', () =
     expect(gate.closes()).toBe(1)
     expect(serving.closes()).toBe(0)
   })
+})
+
+describe.each([
+  ['Agent Delivery', PRE_AGENT_DELIVERY_AD_VERSION, AD_BELOW_AGENT_DELIVERY_FLOOR, REFUSAL_KIND_BELOW_AGENT_DELIVERY_FLOOR, buildBelowAgentDeliveryFloorMessage],
+  ['Codex Bots', PRE_CODEX_BOTS_AD_VERSION, AD_BELOW_CODEX_BOTS_FLOOR, REFUSAL_KIND_BELOW_CODEX_BOTS_FLOOR, buildBelowCodexBotsFloorMessage],
+] as const)('%s floor at startup and serving client construction', (_label, refusedVersion, classLabel, refusalKind, messageFor) => {
+  afterEach(() => resetClientForTests())
 
   test.each(['startup', 'persona', 'persona-or-exit'] as const)('%s: ordinary below-floor candidate closes once, prior stays installed, no API/store/Bot work follows', async site => {
     const prior = makeCloseCountingStubClient()
     await runStartupGate(makePassingGateDeps({ createClient: makeStubCreateClient({ client: prior.client }) }))
-    const rejected = makeCloseCountingStubClient({ binaryVersion: PRE_AGENT_DELIVERY_AD_VERSION })
+    const rejected = makeCloseCountingStubClient({ binaryVersion: refusedVersion })
     const calls: string[] = [], records: Array<[string, string]> = [], exits: number[] = []
     const deps = makePassingGateDeps({
       createClient: makeStubCreateClient({ client: rejected.client }),
@@ -1776,14 +1787,14 @@ describe('Agent Delivery floor at startup and serving client construction', () =
       recordStartupError: (label, message) => { records.push([label, message]) },
       exit: code => { exits.push(code); throw new Error('floor-exit') },
     })
-    const message = buildBelowAgentDeliveryFloorMessage({ foundVersion: PRE_AGENT_DELIVERY_AD_VERSION, binaryPath: rejected.client.binaryPath })
+    const message = messageFor({ foundVersion: refusedVersion, binaryPath: rejected.client.binaryPath })
     if (site === 'persona-or-exit') {
       await expect(buildPersonaClientOrExit(DEFAULT_AGENT_DIRECTOR_CALL_TIMEOUT_MS, deps)).rejects.toThrow('floor-exit')
-      expect(records).toEqual([[AD_BELOW_AGENT_DELIVERY_FLOOR, message]])
+      expect(records).toEqual([[classLabel, message]])
       expect(exits).toEqual([1])
     } else {
       const result = site === 'startup' ? await runStartupGate(deps) : await buildPersonaClient(DEFAULT_AGENT_DIRECTOR_CALL_TIMEOUT_MS, deps)
-      expect(result).toEqual({ ok: false, phase: 'version', classLabel: AD_BELOW_AGENT_DELIVERY_FLOOR, refusalKind: REFUSAL_KIND_BELOW_AGENT_DELIVERY_FLOOR, message })
+      expect(result).toEqual({ ok: false, phase: 'version', classLabel: classLabel, refusalKind: refusalKind, message })
       expect(records).toEqual([])
       expect(exits).toEqual([])
     }
@@ -1792,9 +1803,9 @@ describe('Agent Delivery floor at startup and serving client construction', () =
     expect([rejected.closes(), prior.closes()]).toEqual([1, 0])
   })
 
-  test('floor exemption still enforces ownership on an ordinary Agent Delivery-below-floor client', async () => {
+  test('floor exemption still enforces ownership on an ordinary below-floor client', async () => {
     const result = await runStartupGate(makePassingGateDeps({
-      createClient: clientAt(PRE_AGENT_DELIVERY_AD_VERSION), statSync: () => ({ uid: 2000 }), geteuid: () => 1000,
+      createClient: clientAt(refusedVersion), statSync: () => ({ uid: 2000 }), geteuid: () => 1000,
     }), { skipPhase1Floor: true })
     expect(result.ok).toBe(false)
     if (!result.ok) expect([result.classLabel, result.refusalKind]).toEqual(['ad-same-user', REFUSAL_KIND_OTHER])
@@ -1803,9 +1814,9 @@ describe('Agent Delivery floor at startup and serving client construction', () =
   test('lazy client constructed after a successful peer is floor-checked; refused key retries without replacing or closing peers', async () => {
     const prior = makeCloseCountingStubClient()
     await runStartupGate(makePassingGateDeps({ createClient: makeStubCreateClient({ client: prior.client }) }))
-    const first = makeCloseCountingStubClient({ binaryVersion: AGENT_DELIVERY_VERSION })
-    const rejected = makeCloseCountingStubClient({ binaryVersion: PRE_AGENT_DELIVERY_AD_VERSION })
-    const retried = makeCloseCountingStubClient({ binaryVersion: AGENT_DELIVERY_LATER_PATCH })
+    const first = makeCloseCountingStubClient({ binaryVersion: CODEX_BOTS_VERSION })
+    const rejected = makeCloseCountingStubClient({ binaryVersion: refusedVersion })
+    const retried = makeCloseCountingStubClient({ binaryVersion: CODEX_BOTS_LATER_PATCH })
     const clients = [first, rejected, retried], calls: RecordedClientOptions = []
     const factory = createDeliveryClientFactory(DEFAULT_AGENT_DIRECTOR_CALL_TIMEOUT_MS, {
       createClient: async opts => { calls.push(opts); return clients[calls.length - 1]!.client },
@@ -1813,7 +1824,7 @@ describe('Agent Delivery floor at startup and serving client construction', () =
     })
     try {
       expect(await factory.clientFor('A') as unknown).toBe(first.client)
-      await expect(factory.clientFor('B')).rejects.toThrow(buildBelowAgentDeliveryFloorMessage({ foundVersion: PRE_AGENT_DELIVERY_AD_VERSION, binaryPath: rejected.client.binaryPath }))
+      await expect(factory.clientFor('B')).rejects.toThrow(messageFor({ foundVersion: refusedVersion, binaryPath: rejected.client.binaryPath }))
       expect(await factory.clientFor('A') as unknown).toBe(first.client)
       expect([first.closes(), rejected.closes(), prior.closes()]).toEqual([0, 1, 0])
       expect(await factory.clientFor('B') as unknown).toBe(retried.client)

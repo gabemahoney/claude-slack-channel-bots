@@ -6,7 +6,7 @@
  * Tests import every agent-director version they check from here or from
  * `src/`, never as a literal, so a change to the floor constant
  * (in `src/ad-version-gate.ts`) moves its behavioral fixtures with it.
- * Modern passing fixtures use AGENT_DELIVERY_VERSION and its derived later
+ * Modern passing fixtures use CODEX_BOTS_VERSION and its derived later
  * versions; PHASE1_RC_VERSION guards the older floor only. CI/release
  * identities remain independent of both serving floors.
  *
@@ -49,17 +49,27 @@ import { fileURLToPath } from 'node:url'
 
 import { DEV_SENTINEL_VERSION } from 'agent-director'
 
-import { AGENT_DELIVERY_FLOOR_VERSION, compareAdVersions, PHASE1_FLOOR_VERSION } from '../../src/ad-version-gate.ts'
+import { AGENT_DELIVERY_FLOOR_VERSION, CODEX_BOTS_FLOOR_VERSION, compareAdVersions, PHASE1_FLOOR_VERSION } from '../../src/ad-version-gate.ts'
 
 /** The floor RC passes CSCB's numeric comparison; the released native client rejects it first. */
 export const PHASE1_RC_VERSION = `${PHASE1_FLOOR_VERSION}-rc.1`
 
-/** Modern passing fixtures follow the serving floor; historical release identities below stay fixed. */
+/** Agent Delivery threshold fixtures; deliberately independent of the highest serving floor. */
 export const AGENT_DELIVERY_VERSION = AGENT_DELIVERY_FLOOR_VERSION
 export const AGENT_DELIVERY_RC_VERSION = `${AGENT_DELIVERY_FLOOR_VERSION}-rc.1`
 const DELIVERY_CORE = AGENT_DELIVERY_FLOOR_VERSION.split('.').map(Number) as [number, number, number]
 export const AGENT_DELIVERY_LATER_PATCH = `${DELIVERY_CORE[0]}.${DELIVERY_CORE[1]}.${DELIVERY_CORE[2] + 1}`
 export const AGENT_DELIVERY_LATER_MINOR = `${DELIVERY_CORE[0]}.${DELIVERY_CORE[1] + 1}.0`
+
+/** Last published release before Codex Bots; independent of future CI pin updates. */
+export const PRE_CODEX_BOTS_AD_VERSION = '0.19.1'
+
+/** Modern serving defaults; CI and historical identities below remain independent. */
+export const CODEX_BOTS_VERSION = CODEX_BOTS_FLOOR_VERSION
+export const CODEX_BOTS_RC_VERSION = `${CODEX_BOTS_FLOOR_VERSION}-rc.1`
+const CODEX_CORE = CODEX_BOTS_FLOOR_VERSION.split('.').map(Number) as [number, number, number]
+export const CODEX_BOTS_LATER_PATCH = `${CODEX_CORE[0]}.${CODEX_CORE[1]}.${CODEX_CORE[2] + 1}`
+export const CODEX_BOTS_LATER_MINOR = `${CODEX_CORE[0]}.${CODEX_CORE[1] + 1}.0`
 
 /** The last agent-director release before Phase 1; the released client rejects it before CSCB's floor. */
 export const OLD_AD_VERSION = '0.10.0'

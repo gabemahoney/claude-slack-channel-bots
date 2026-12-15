@@ -334,7 +334,7 @@ describe('AD transcript references', () => {
     h.lookups.length = 0
     await h.run({ getRow: async (key, instanceId) => {
       h.lookups.push({ key, instanceId })
-      return h.row(key, { transcript_status: key === p.key ? 'rotated' : 'present', jsonl_path: '', prior_sessions: [{ session_id: 'old', jsonl_path: join(folder, 'opaque-ad-reference') }] })
+      return h.row(key, { transcript_status: key === p.key ? 'rotated' : 'present', jsonl_path: '', prior_sessions: [{ recorded_at: '2026-05-24T12:00:00Z', session_id: 'old', jsonl_path: join(folder, 'opaque-ad-reference') }] })
     } })
     expect(h.lookups).toEqual(h.config.personas.map(p => ({ key: p.key, instanceId: personaInstanceId(p.key) })))
     expect(h.notices.map(n => n.key)).toEqual([p.key])
@@ -355,9 +355,9 @@ describe('AD transcript references', () => {
     expect(logs).toEqual([transcriptConfigDirUnresolvableLine(renderPersonaRef(h.config.personas[0]!.name, h.config.personas[0]!.key), 'codex_home', join(home, '.codex'), 'EIO')])
     assertNoLeak([logs, h.errors, h.notices])
   })
-  test.each(['present', 'unknown', undefined])('status %s reports AD facts without checking native file health or inventing loss', async status => {
+  test.each(['present', 'unknown', undefined] as const)('status %s reports AD facts without checking native file health or inventing loss', async status => {
     const h = referenceHarness(), logs = captureErrorLog()
-    await h.run({ getRow: async () => h.row(undefined, { transcript_status: status }) })
+    await h.run({ getRow: async () => Object.assign(h.row(), { transcript_status: status }) })
     expect(h.errors).toEqual([])
     expect(h.notices).toEqual([])
     expect(logs.join('\n')).toContain('jsonl_path=' + h.row().jsonl_path)
@@ -367,7 +367,7 @@ describe('AD transcript references', () => {
   test('rotated status warns with uncertainty and never promises readable prior sessions', async () => {
     const h = referenceHarness()
     await h.run({ getRow: async () => h.row(undefined, { transcript_status: 'rotated', jsonl_path: '',
-      prior_sessions: [{ session_id: 'old', jsonl_path: join(h.configDir, 'missing-history.jsonl') }] }) })
+      prior_sessions: [{ recorded_at: '2026-05-24T12:00:00Z', session_id: 'old', jsonl_path: join(h.configDir, 'missing-history.jsonl') }] }) })
     expect(h.errors).toHaveLength(1)
     expect(h.errors[0]!.key).toBe('jsonl-transcript-reference-warning')
     expect(h.errors[0]!.message).toContain('prior_sessions=1')
@@ -382,7 +382,7 @@ describe('AD transcript references', () => {
     const archive = buildTempArchiveDb(Array.from({ length: count }, (_, i) => ({ channel: h.config.personas[0]!.channels[0]!.id, ts: 2000000000 + i })), 'unrelated')
     cleanups.push(archive.cleanup)
     h.config.message_archive_db = archive.dbPath
-    await h.run({ getRow: async () => h.row(undefined, { jsonl_path: '', transcript_status: 'unknown' }) })
+    await h.run({ getRow: async () => Object.assign(h.row(), { jsonl_path: '', transcript_status: 'unknown' }) })
     expect(h.errors).toEqual([])
     expect(h.notices).toEqual([])
     expect(logs.join('\n')).not.toMatch(/history.*LOST|never.created|archive.*(?:count|holds|shows)/i)
@@ -467,7 +467,7 @@ describe('AD transcript references', () => {
   })
   test('AD fields and get errors never leak credentials into diagnostics', async () => {
     const h = referenceHarness(), args = captureErrorArgs(), token = fakeToken(BOT_TOKEN_PREFIX, 'ad-transcript')
-    await h.run({ getRow: async () => h.row(undefined, { transcript_status: token, jsonl_path: join(h.configDir, token) }) })
+    await h.run({ getRow: async () => Object.assign(h.row(), { transcript_status: token, jsonl_path: join(h.configDir, token) }) })
     await h.run({ getRow: async () => { throw Object.assign(new TypeError(`AD lookup failed: ${sentinelInMessage('ad-transcript')}`), { code: 'EIO', data: LEAK_SENTINEL }) } })
     const diagnostic = args.flat().join('\n')
     expect(diagnostic).toContain('AD get failed')

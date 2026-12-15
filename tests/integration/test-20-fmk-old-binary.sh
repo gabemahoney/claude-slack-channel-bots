@@ -259,6 +259,8 @@ TEXTS="${SCENARIO_FIXTURES}/fmk-texts.ts"
 
 FLOOR="$(bun "${TEXTS}" PHASE1_FLOOR_VERSION)" || fail "setup: fmk-texts PHASE1_FLOOR_VERSION"
 DELIVERY_FLOOR="$(bun "${TEXTS}" AGENT_DELIVERY_FLOOR_VERSION)" || fail 'setup: Agent Delivery floor'
+CODEX_FLOOR="$(bun "${TEXTS}" CODEX_BOTS_FLOOR_VERSION)" || fail 'setup: Codex Bots floor'
+CODEX_FLOOR_LABEL="$(bun "${TEXTS}" AD_BELOW_CODEX_BOTS_FLOOR)" || fail 'setup: Codex Bots floor label'
 DELIVERY_FLOOR_LABEL="$(bun "${TEXTS}" AD_BELOW_AGENT_DELIVERY_FLOOR)" || fail 'setup: Agent Delivery floor label'
 FLOOR_LABEL="$(bun "${TEXTS}" AD_BELOW_PHASE1_FLOOR)" || fail "setup: fmk-texts AD_BELOW_PHASE1_FLOOR"
 TOO_OLD_LABEL="$(bun "${TEXTS}" AD_SYSTEM_INSTALL_TOO_OLD)" || fail "setup: fmk-texts AD_SYSTEM_INSTALL_TOO_OLD"
@@ -296,7 +298,7 @@ RECHECK_WAIT_S=$(( RECHECK_S + EXIT_ALLOWANCE_S ))
 # A floor prerelease is below the native client minimum. The next patch
 # prerelease passes both checks while remaining a distinct version for the
 # version-change and ErrInvalidFlags-hold checks.
-IFS=. read -r floor_major floor_minor floor_patch <<< "${DELIVERY_FLOOR}"
+IFS=. read -r floor_major floor_minor floor_patch <<< "${CODEX_FLOOR}"
 PASSING_VERSION="${floor_major}.${floor_minor}.$(( 10#${floor_patch} + 1 ))-rc.1"
 
 # Scenario 23's development builds: a `make` build without a version stamp
@@ -867,6 +869,21 @@ t20_no_new_workers() {
 check_ad_runtime "${SCENARIO_AD_BIN}.real" "${SCENARIO_INSTALLED_AD_RECORD}" 'candidate retained after historical floor leg' \
     || fail 'candidate runtime was not restored'
 
+# Contained stand-in: an ordinary admitted native version below only Codex Bots.
+# This is floor-routing evidence, separate from the historical binary above.
+leg codex-start
+install_ad_stand_in "${DELIVERY_FLOOR}" pass 'Codex Bots startup floor stand-in'
+message="$(bun "${TEXTS}" buildBelowCodexBotsFloorMessage "${DELIVERY_FLOOR}" "${AD_BIN_PATH}" startup)"
+same="$(floor_entries "${message}" "${CODEX_FLOOR_LABEL}")"
+any="$(floor_entries_any "${CODEX_FLOOR_LABEL}")"
+t20_worker_baseline
+begin_refused_start
+run_start --live
+expect_refused_start 'Codex Bots startup stand-in'
+expect_one_floor_entry 'Codex Bots startup stand-in' "${message}" "${same}" "${any}" "${CODEX_FLOOR_LABEL}"
+t20_no_new_workers || fail 'Codex Bots floor refusal created a worker'
+swap_ad_binary release 'restore candidate after Codex Bots startup stand-in'
+
 # ---------------------------------------------------------------------------
 # 8a: a start on 0.10.0 is refused
 # ---------------------------------------------------------------------------
@@ -975,6 +992,48 @@ row_now="$(row_snapshot)"
 [[ "${row_now}" == "${P_ROW0}" ]] || fail "8c: P's row reads ${row_now}, not ${P_ROW0} as recorded in 8b"
 [[ "$(row_state "${P_ID}")" == "$(jq -r '.state' <<< "${P_ROW0}")" ]] || fail "8c: a harness get of P's row reads another state"
 
+# New-floor runtime control: preserve the same worker and exact touch budgets.
+leg codex-runtime
+session_barrier_mark --position "${P_NAME}"
+n_startup_complete="$(count_log "$(completion_match 1)")"
+n_version="$(cscb_ad_count version)"
+start_server --live
+wait_server_probe "${n_version}" "${GATE_WAIT_S}" 'Codex Bots runtime: startup probe'
+settle_probe 'Codex Bots runtime: startup'
+# Busy Send startup recovery can replace the worker. Await this server's
+# completed recovery and new MCP connection before capturing its baseline.
+wait_for_count "$(completion_match 1)" "$(( n_startup_complete + 1 ))" "${REPORT_WAIT_S}" 'Codex Bots runtime: startup recovery incomplete'
+session_barrier_wait "${REPORT_WAIT_S}" 'Codex Bots runtime: P did not reconnect'
+wait_until "${REPORT_WAIT_S}" 'Codex Bots runtime: P never reported in (waiting)' row_state_is "${P_ID}" waiting
+n_version="$(cscb_ad_count version)"
+wait_server_probe "${n_version}" "${RECHECK_WAIT_S}" 'Codex Bots runtime: passing re-check'
+settle_probe 'Codex Bots runtime: passing re-check'
+ad_capture get --instance-id "${P_ID}"
+(( AD_RC == 0 )) || fail 'Codex Bots runtime: baseline get failed'
+CODEX_P_SESSION="$(jq -r '.tmux_session_name // empty' "${AD_OUT}")"
+[[ -n "${CODEX_P_SESSION}" ]] && has_session "${CODEX_P_SESSION}" || fail 'Codex Bots runtime: baseline has no running session'
+CODEX_P_ROW0="$(row_snapshot)"
+jq -e '.state == "waiting" and (.row_version | type) == "number"' <<< "${CODEX_P_ROW0}" > /dev/null \
+    || fail 'Codex Bots runtime: baseline is not a reported-in versioned row'
+CODEX_P_PID0="$(jq -r '.pid // empty' <<< "${CODEX_P_ROW0}")"
+[[ "${CODEX_P_PID0}" =~ ^[0-9]+$ ]] && pid_alive "${CODEX_P_PID0}" || fail 'Codex Bots runtime: baseline has no live worker'
+declare -A touch_codex=()
+cscb_counts touch_codex
+message="$(bun "${TEXTS}" buildBelowCodexBotsFloorMessage "${DELIVERY_FLOOR}" "${AD_BIN_PATH}" runtime)"
+entries_before="$(floor_entries_any "${CODEX_FLOOR_LABEL}")"
+same_before="$(floor_entries "${message}" "${CODEX_FLOOR_LABEL}")"
+shutdown_before="$(count_log "${RECHECK_SHUTDOWN_LINE}")"
+install_ad_stand_in "${DELIVERY_FLOOR}" pass 'Codex Bots runtime floor stand-in'
+wait_until "${RECHECK_WAIT_S}" 'Codex Bots runtime: server failed to stop' _scenario_pid_gone "${SERVER_PID}"
+_scenario_cscb_after || fail 'Codex Bots runtime: process record'
+expect_one_floor_entry 'Codex Bots runtime stand-in' "${message}" "${same_before}" "${entries_before}" "${CODEX_FLOOR_LABEL}"
+expect_count "${RECHECK_SHUTDOWN_LINE}" "$(( shutdown_before + 1 ))" 'Codex Bots runtime: one nonzero stop'
+expect_counts_unchanged 'Codex Bots runtime: after downgrade' touch_codex
+swap_ad_binary release 'restore candidate after Codex Bots runtime stand-in'
+pid_alive "${CODEX_P_PID0}" || fail 'Codex Bots runtime: worker disappeared'
+has_session "${CODEX_P_SESSION}" || fail 'Codex Bots runtime: session disappeared'
+[[ "$(row_snapshot)" == "${CODEX_P_ROW0}" ]] || fail 'Codex Bots runtime: row changed'
+
 # ---------------------------------------------------------------------------
 # 8d: a passing wrapper that rejects the reuse holds P
 # ---------------------------------------------------------------------------
@@ -1032,7 +1091,7 @@ jq -e --arg t "${ALERT_POST}" '(.text // "") | contains($t)' <<< "${alert}" > /d
 pid_alive "${SERVER_PID}" || fail "8d hold: the server stopped"
 expect_finished "8d hold"
 [[ "$(cscb_ad_count spawn --reuse-finished)" == "$(( n_reuse + 1 ))" ]] || fail "8d hold: more than one reuse spawn of P"
-no_session "${P_SESSION}" || fail "8d hold: P has a tmux session"
+no_session "${CODEX_P_SESSION}" || fail "8d hold: P has a tmux session"
 # Recorded: the start pass's launch calls before the hold (its collision
 # ladder's plain spawn, which collides with P's finished row, then the reuse).
 echo "${TEST_NAME}: 8d hold: CSCB spawns at the start pass: $(( $(cscb_ad_count spawn) - touch_8d[spawn] )) ($(( $(cscb_ad_count spawn --reuse-finished) - n_reuse )) reuse)"
@@ -1047,7 +1106,7 @@ settle_probe "8d same version"
 [[ "$(cscb_ad_count spawn --reuse-finished)" == "$(( n_reuse + 1 ))" ]] || fail "8d same version: a further reuse spawn of P"
 [[ "$(alert_posts)" == "$(( posts_before + 1 ))" ]] || fail "8d same version: $(( $(alert_posts) - posts_before )) alerts, not one"
 expect_counts_unchanged "8d same version: while the hold lasts" touch_hold
-no_session "${P_SESSION}" || fail "8d same version: P has a tmux session"
+no_session "${CODEX_P_SESSION}" || fail "8d same version: P has a tmux session"
 expect_finished "8d same version"
 pid_alive "${SERVER_PID}" || fail "8d same version: the server stopped"
 

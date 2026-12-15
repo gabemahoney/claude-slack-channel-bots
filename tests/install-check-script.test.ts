@@ -1,3 +1,5 @@
+import { buildCodexBotsHostNote, CODEX_BOTS_UPGRADE_INSTRUCTION } from '../src/ad-version-gate.ts'
+import { PRE_CODEX_BOTS_AD_VERSION } from './test-helpers/agent-director-versions.ts'
 /**
  * install-check-script.test.ts — `scripts/install-check.ts`'s rendering
  *
@@ -54,8 +56,8 @@ import {
   CLIENT_MIN_VERSION,
   DEV_PLACEHOLDER_VERSION,
   OLD_AD_VERSION,
-  AGENT_DELIVERY_RC_VERSION,
-  AGENT_DELIVERY_VERSION,
+  CODEX_BOTS_RC_VERSION,
+  CODEX_BOTS_VERSION,
   PRE_AGENT_DELIVERY_AD_VERSION,
 } from './test-helpers/agent-director-versions.ts'
 import {
@@ -107,18 +109,21 @@ const BELOW_FLOOR_PASSING: ReadonlyArray<[string, string]> = [
 
 /** Versions that meet CSCB's floor (no note). */
 const MEETS_FLOOR: ReadonlyArray<[string, string]> = [
-  ['AGENT_DELIVERY_RC_VERSION', AGENT_DELIVERY_RC_VERSION],
-  ['AGENT_DELIVERY_VERSION', AGENT_DELIVERY_VERSION],
+  ['CODEX_BOTS_RC_VERSION', CODEX_BOTS_RC_VERSION],
+  ['CODEX_BOTS_VERSION', CODEX_BOTS_VERSION],
 ]
 
-test('install script forwards the Agent Delivery note exactly once without changing successful exit behavior', () => {
-  const result = cannedSuccessResult({ binaryVersion: PRE_AGENT_DELIVERY_AD_VERSION })
-  const note = buildAgentDeliveryHostNote({ foundVersion: PRE_AGENT_DELIVERY_AD_VERSION, binaryPath: result.binaryPath })
+test.each([
+  [PRE_AGENT_DELIVERY_AD_VERSION, buildAgentDeliveryHostNote],
+  [PRE_CODEX_BOTS_AD_VERSION, buildCodexBotsHostNote],
+] as const)('install script forwards the %s note exactly once without changing successful exit behavior', (version, noteFor) => {
+  const result = cannedSuccessResult({ binaryVersion: version })
+  const note = noteFor({ foundVersion: version, binaryPath: result.binaryPath })
   expect(result.note).toBe(note)
   const out = renderSuccess(result)
   expect(linesBeginningWithLabel(out)).toEqual([`  note:    ${note}`])
   expect(count(out, note)).toBe(1)
-  for (const [, pattern] of UPGRADE_FORMS) expect(withoutAgentDeliveryRunbookSpan(out)).not.toMatch(pattern)
+  for (const [, pattern] of UPGRADE_FORMS) expect(version === PRE_CODEX_BOTS_AD_VERSION ? out.replace(CODEX_BOTS_UPGRADE_INSTRUCTION, '') : withoutAgentDeliveryRunbookSpan(out)).not.toMatch(pattern)
 })
 
 describe('install-check script — success with the Phase 1 note', () => {

@@ -143,6 +143,7 @@ import {
   ErrExperimentalAgentDisabled, ErrAgentCapabilityUnsupported, ErrModelMissing, ErrHostCredentialMissing,
   ErrTmuxSessionNameEmpty, ErrTmuxSessionNameInvalid, ErrTmuxSessionNameTooLong,
   ErrRelayModeInvalid, ErrTemplateNotFound, ErrTemplateMalformed, ErrTemplateNameUnsafe, ErrTemplateAgentMissing,
+  ErrRowChanged, ErrTemplateUnreadable,
   ErrClientClosed, ErrBunVersionTooOld,
   ErrSystemInstallNotFound, ErrSystemInstallTooOld, ErrSystemInstallUnreachable, ErrSystemInstallDisappeared,
   ErrOldLayout, ErrUnknownVerb,
@@ -501,7 +502,7 @@ export function classifyAdError(value: unknown): AdErrorClassification {
     if (isAdErrorInstance(value, ErrConfigMalformed)) {
       return reported(AD_ERROR_CLASS_CONFIG, errName, readProp(value, 'errDescription'))
     }
-    if ([ErrSchemaMismatch, ErrSchemaMigrationRequired, ErrStoreOpen].some((errorClass) => isAdErrorInstance(value, errorClass))) {
+    if ([ErrSchemaMismatch, ErrSchemaMigrationRequired, ErrStoreOpen, ErrRowChanged, ErrTemplateUnreadable].some((errorClass) => isAdErrorInstance(value, errorClass))) {
       return reported(AD_ERROR_CLASS_UNCLASSIFIED, errName, readProp(value, 'errDescription'))
     }
     if (errName === CSCB_UNKNOWN_ERROR_NAME) return { errorClass: AD_ERROR_CLASS_UNAVAILABLE }

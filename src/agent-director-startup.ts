@@ -16,11 +16,12 @@
  *      `Client.create`). `opts` comes from `buildAdClientOptions`, the one
  *      place the client options are built; `runStartupGate`'s
  * `callTimeoutMs` option sets the client's `callTimeoutMs`, and without it no key is passed.
- * 3. CSCB's Phase 1 and Agent Delivery floors — the client's
+ * 3. CSCB's Phase 1, Agent Delivery and Codex Bots floors — the client's
  *      `binaryVersion` (never its `version()` method, which reports the npm
  *      package's version) must pass `meetsPhase1Floor` and then
- *      `meetsAgentDeliveryFloor`. Their refusal classes are
- *      `ad-below-phase1-floor` and `ad-below-agent-delivery-floor`. The check runs
+ *      `meetsAgentDeliveryFloor` and `meetsCodexBotsFloor`. Their refusal classes are
+ *      `ad-below-phase1-floor`, `ad-below-agent-delivery-floor` and
+ *      `ad-below-codex-bots-floor`. The check runs
  *      before the client is installed as the singleton: a refused client is
  *      closed once and never installed. `runStartupGate`'s `skipPhase1Floor`
  *      option leaves this step out; the client's too-old refusal still runs.
@@ -49,7 +50,7 @@
  * Each failure mode records to startup-errors.log + stderr via
  * recordStartupError, then exits non-zero. Every failure outcome carries a
  * refusal kind (`client-too-old`, `below-phase1-floor`,
- * `below-agent-delivery-floor`, `other`) so callers
+ * `below-agent-delivery-floor`, `below-codex-bots-floor`, `other`) so callers
  * branch on the refusal itself, never on a class label or message text.
  * The gate is tested through the `deps` injection seam — production callers
  * omit it, tests pass overrides.
@@ -83,6 +84,7 @@ import {
 import { renderInstallSkillInstructions } from './install-skill-pointer.ts'
 import {
   AD_BELOW_AGENT_DELIVERY_FLOOR,
+  AD_BELOW_CODEX_BOTS_FLOOR,
   AD_BELOW_PHASE1_FLOOR,
   AD_SHIM_CATALOG_INCOMPLETE,
   AD_SYSTEM_INSTALL_NOT_FOUND,
@@ -94,9 +96,11 @@ import {
 import { PHASE1_ONLY_ERR_NAMES } from './agent-director-errors.ts'
 import {
   buildBelowAgentDeliveryFloorMessage,
+  buildBelowCodexBotsFloorMessage,
   buildBelowPhase1FloorMessage,
   buildSystemInstallTooOldMessage,
   meetsAgentDeliveryFloor,
+  meetsCodexBotsFloor,
   meetsPhase1Floor,
 } from './ad-version-gate.ts'
 
@@ -345,6 +349,9 @@ export const REFUSAL_KIND_BELOW_PHASE1_FLOOR = 'below-phase1-floor'
 /** Refusal kind: CSCB's Agent Delivery floor refused the binary. */
 export const REFUSAL_KIND_BELOW_AGENT_DELIVERY_FLOOR = 'below-agent-delivery-floor'
 
+/** Refusal kind: CSCB's Codex Bots floor refused the binary. */
+export const REFUSAL_KIND_BELOW_CODEX_BOTS_FLOOR = 'below-codex-bots-floor'
+
 /** Refusal kind: every other gate failure. */
 export const REFUSAL_KIND_OTHER = 'other'
 
@@ -356,6 +363,7 @@ export type StartupGateRefusalKind =
   | typeof REFUSAL_KIND_CLIENT_TOO_OLD
   | typeof REFUSAL_KIND_BELOW_PHASE1_FLOOR
   | typeof REFUSAL_KIND_BELOW_AGENT_DELIVERY_FLOOR
+  | typeof REFUSAL_KIND_BELOW_CODEX_BOTS_FLOOR
   | typeof REFUSAL_KIND_OTHER
 
 /**
@@ -377,11 +385,11 @@ export type StartupGateOutcome =
 /** Behaviour options for {@link runStartupGate}. */
 export interface StartupGateOptions {
   /**
-   * Leave both CSCB floor checks (Phase 1 and Agent Delivery) out. Defaults
-   * to false: both floors run. It changes nothing else: the client's own too-old
+   * Leave all CSCB floor checks (Phase 1, Agent Delivery and Codex Bots) out.
+   * Defaults to false: all floors run. It changes nothing else: the client's own too-old
    * refusal, the API-surface probes and the same-user check still run. Only
    * `stop --stop-bots`'s client initialization is meant to set it; the
-   * server's start and `clean_restart` always run both floors.
+   * server's start and `clean_restart` always run all floors.
    * With the released 0.12.0 client, this admits its `0.0.0-dev` sentinel
    * for teardown; it cannot admit an older released binary.
    */
@@ -503,16 +511,21 @@ async function constructClient(
 /**
  * Step 3, shared by startup, persona replacement and lazy delivery clients:
  * apply the Phase 1 floor first (unparseable versions and the development
- * sentinel fail closed), then the Agent Delivery floor. On refusal, read
+ * sentinel fail closed), then the Agent Delivery and Codex Bots floors. On refusal, read
  * the diagnostic fields before closing the candidate exactly once; return
  * its structured failure without replacing or closing the installed client.
  */
 function refuseBelowCscbFloor(d: StartupGateDeps, client: unknown, adVersion: string): StartupGateFailure | undefined {
   const phase1Passed = meetsPhase1Floor(adVersion)
-  if (phase1Passed && meetsAgentDeliveryFloor(adVersion)) return undefined
+  const deliveryPassed = phase1Passed && meetsAgentDeliveryFloor(adVersion)
+  if (deliveryPassed && meetsCodexBotsFloor(adVersion)) return undefined
   // Read everything the message needs before closing the client, so the
   // message never depends on a getter of a closed client.
-  const buildMessage = phase1Passed ? buildBelowAgentDeliveryFloorMessage : buildBelowPhase1FloorMessage
+  const [buildMessage, refusalKind, classLabel] = !phase1Passed
+    ? [buildBelowPhase1FloorMessage, REFUSAL_KIND_BELOW_PHASE1_FLOOR, AD_BELOW_PHASE1_FLOOR] as const
+    : !deliveryPassed
+      ? [buildBelowAgentDeliveryFloorMessage, REFUSAL_KIND_BELOW_AGENT_DELIVERY_FLOOR, AD_BELOW_AGENT_DELIVERY_FLOOR] as const
+      : [buildBelowCodexBotsFloorMessage, REFUSAL_KIND_BELOW_CODEX_BOTS_FLOOR, AD_BELOW_CODEX_BOTS_FLOOR] as const
   const message = buildMessage({
     foundVersion: adVersion,
     binaryPath: (client as { binaryPath: string }).binaryPath,
@@ -521,8 +534,8 @@ function refuseBelowCscbFloor(d: StartupGateDeps, client: unknown, adVersion: st
   return {
     ok: false,
     phase: 'version',
-    refusalKind: phase1Passed ? REFUSAL_KIND_BELOW_AGENT_DELIVERY_FLOOR : REFUSAL_KIND_BELOW_PHASE1_FLOOR,
-    classLabel: phase1Passed ? AD_BELOW_AGENT_DELIVERY_FLOOR : AD_BELOW_PHASE1_FLOOR,
+    refusalKind,
+    classLabel,
     message,
   }
 }
@@ -551,7 +564,7 @@ export async function runStartupGate(
   if (!built.ok) return built
   const { client, adVersion } = built
 
-  // Step 3: CSCB's Phase 1 and Agent Delivery floors, before the client is
+  // Step 3: all CSCB floors, before the client is
   // installed as the singleton.
   if (options?.skipPhase1Floor !== true) {
     const refusal = refuseBelowCscbFloor(d, client, adVersion)
@@ -666,7 +679,7 @@ export async function runStartupGate(
 /**
  * Production entry point: run the gate, log failures, exit non-zero on any
  * non-`ok` outcome. Returns the live `Client` and detected AD version on
- * success. It always runs the full gate, both CSCB floors included: it
+ * success. It always runs the full gate, all CSCB floors included: it
  * offers no way to set `skipPhase1Floor`, nor `callTimeoutMs` (the server
  * runs it before its configuration is read, and replaces its client with
  * {@link buildPersonaClientOrExit}'s once the start has resolved it). A failure makes exactly one
@@ -706,7 +719,7 @@ export type PersonaClientDeps = Pick<StartupGateDeps, 'createClient' | 'closeCli
  * version probe use the client's default). Once the start has resolved its
  * configuration, this builds a client with the configured value, through the
  * gate's own construction ({@link buildAdClientOptions}, the same catches)
- * and both CSCB floors on its `binaryVersion`. It repeats no API-surface
+ * and all CSCB floors on its `binaryVersion`. It repeats no API-surface
  * probe and no same-user check: they cover the installed package and the
  * store, which the gate has already checked in this process.
  *

@@ -696,7 +696,7 @@ If `agent-director` isn't on `PATH`, or is older than the version the server
 needs, point the operator to the `install-cscb` skill
 (`skills/install-cscb/SKILL.md` in the package), which checks the install with
 `bun run install-check` and walks through the diagnosis. This release needs
-agent-director 0.19.0 or later for server start; the current pair follows
+agent-director 0.20.0 or later for server start (0.20.0-rc.N included); the current pair follows
 [Upgrading to per-Bot Agent Delivery](../../docs/migration.md#upgrading-to-per-bot-agent-delivery).
 A successful check with a note still does not admit server start; retained
 Phase 1 pointers describe historical prerequisites and route onward there.

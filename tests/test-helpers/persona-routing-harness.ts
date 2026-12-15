@@ -68,7 +68,7 @@ import { createFakeClock, type FakeClock } from './fake-clock.ts'
 import { durableIo, type DurableIo } from './durable-io.ts'
 import { makeNotifierStack } from './persona-notifier.ts'
 import { errTmuxUnresponsive } from './agent-director-stub.ts'
-import { AGENT_DELIVERY_VERSION } from './agent-director-versions.ts'
+import { CODEX_BOTS_VERSION } from './agent-director-versions.ts'
 import { conflictForPersona } from './conflict-cases.ts'
 import { makeThreadMemoryHarness, type ThreadMemoryHarness, type ThreadHarnessOptions } from './thread-memory.ts'
 import { eligibleMembership } from './fungible-decision.ts'
@@ -205,7 +205,7 @@ export const LOST_STATE_SETUPS: Readonly<Record<LostMessageState, LostStateSetup
   'cannot-launch': {
     opts: {},
     arrange: (h, key) => {
-      h.invalidFlagsHold.set(key, AGENT_DELIVERY_VERSION)
+      h.invalidFlagsHold.set(key, CODEX_BOTS_VERSION)
       arranged(h.invalidFlagsHold.isHeld(key), 'P is not held on ErrInvalidFlags')
     },
     pending: false,
@@ -1409,7 +1409,7 @@ export function makeRoutingHarness(
 
   for (const key of keySet(opts.notUp)) notUp.add(key)
   // Held under the version a passing re-check reads, once `h` exists (the set logs to it).
-  for (const key of keySet(opts.heldOnInvalidFlags)) invalidFlagsHold.set(key, AGENT_DELIVERY_VERSION)
+  for (const key of keySet(opts.heldOnInvalidFlags)) invalidFlagsHold.set(key, CODEX_BOTS_VERSION)
   initRestart(restartDeps)
   return h
 }

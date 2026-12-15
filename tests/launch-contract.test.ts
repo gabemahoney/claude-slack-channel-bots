@@ -59,7 +59,7 @@ useImmediateTypingLifecycle()
 // SR-3.2's independent oracle: deliberately not derived from the production mapping.
 const DELIVERY_TEMPLATES: Record<AgentDelivery, string> = { busy_send: 'slack-channel-bot', typed: 'slack-channel-bot-typed' }
 function expectNoAgentDefaults(params: object): void {
-  for (const field of ['confirmed_delivery', 'confirm_from_transcripts', 'busy_send_timing']) expect(Object.hasOwn(params, field)).toBe(false)
+  for (const field of ['confirmed_delivery', 'confirm_from_transcripts', 'busy_send_timing', 'if_row_version', 'allow_pending', 'prompt']) expect(Object.hasOwn(params, field)).toBe(false)
   if ('delivery' in params && params.delivery === 'busy_send') {
     expect('send_mode' in params && ['steer_turn', 'wait_turn'].includes(String(params.send_mode))).toBe(true)
   } else expect(Object.hasOwn(params, 'send_mode')).toBe(false)

@@ -226,10 +226,10 @@ describe('Refused Bot service boundaries', () => {
     else h.script({ spawnError: errInvalidFlags('spawn') })
     const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>()
     const resolves: Array<object | undefined> = [], stops: number[] = []
-    const resolve = makeStubResolveSystemBinary({ calls: resolves, version: change === 'refused with global stop' ? DEV_PLACEHOLDER_VERSION : AGENT_DELIVERY_VERSION })
+    const resolve = makeStubResolveSystemBinary({ calls: resolves, version: change === 'refused with global stop' ? DEV_PLACEHOLDER_VERSION : CODEX_BOTS_VERSION })
     installAdVersionRecheck({
       resolveSystemBinary: async () => { entered.resolve(); await release.promise; return resolve() },
-      baselineVersion: AGENT_DELIVERY_VERSION, clock: h.clock,
+      baselineVersion: CODEX_BOTS_VERSION, clock: h.clock,
       recordStartupError: () => {}, stop: code => { stops.push(code) }, log: line => { h.errors.push(line) },
     })
     const reading = route === 'pane'
@@ -515,7 +515,7 @@ import {
   type UnavailableRetryRowRead,
   type UnavailableRetryTriggerSink
 } from '../src/unavailable-retry.ts'
-import { DEV_PLACEHOLDER_VERSION, PHASE1_RC_VERSION, AGENT_DELIVERY_VERSION, AGENT_DELIVERY_LATER_PATCH, CI_AD_RUNTIME_VERSION, COVERED_AD_VERSION, PRE_AGENT_DELIVERY_AD_VERSION } from './test-helpers/agent-director-versions.ts'
+import { DEV_PLACEHOLDER_VERSION, PHASE1_RC_VERSION, CODEX_BOTS_VERSION, CODEX_BOTS_LATER_PATCH, CI_AD_RUNTIME_VERSION, COVERED_AD_VERSION, PRE_AGENT_DELIVERY_AD_VERSION } from './test-helpers/agent-director-versions.ts'
 import { buildTempArchiveDb, messagesSince } from './test-helpers/archive-db.ts'
 import {
   CONFLICT_CASE_ROWS,
@@ -1670,7 +1670,7 @@ describe('collision ladder: ErrInvalidFlags on resume makes one version re-check
     stops = []
     installAdVersionRecheck({
       resolveSystemBinary: makeStubResolveSystemBinary({ calls: resolveCalls }),
-      baselineVersion: AGENT_DELIVERY_VERSION,
+      baselineVersion: CODEX_BOTS_VERSION,
       recordStartupError: () => {},
       stop: (exitCode) => { stops.push(exitCode) },
       log: () => {},
@@ -1766,7 +1766,7 @@ describe('collision ladder: ErrInvalidFlags on resume makes one version re-check
     resetAdVersionRecheckForTests()
     installAdVersionRecheck({
       resolveSystemBinary: makeStubResolveSystemBinary({ calls: resolveCalls, outcomes: [outcome] }),
-      baselineVersion: AGENT_DELIVERY_VERSION,
+      baselineVersion: CODEX_BOTS_VERSION,
       recordStartupError: () => {},
       stop: (exitCode) => { stops.push(exitCode) },
       log: () => {},
@@ -4592,7 +4592,7 @@ describe('reconcileOrphans: the start sweep by persona kills its live strays wit
         resetAdVersionRecheckForTests()
         installAdVersionRecheck({
           resolveSystemBinary: makeStubResolveSystemBinary({ calls: resolveCalls, outcomes: [outcome] }),
-          baselineVersion: AGENT_DELIVERY_VERSION,
+          baselineVersion: CODEX_BOTS_VERSION,
           recordStartupError: () => {},
           stop: (exitCode) => { stops.push(exitCode) },
           log: () => {},
@@ -4610,7 +4610,7 @@ describe('reconcileOrphans: the start sweep by persona kills its live strays wit
       })
 
       test('the re-check passes → exactly one re-check, no stop; the row kept (no delete), counted kept with a failed kill, one orphan-cleanup entry naming the UNCLASSIFIED outcome and its re-check; nothing armed or reported', async () => {
-        installRecheck({ version: AGENT_DELIVERY_VERSION })
+        installRecheck({ version: CODEX_BOTS_VERSION })
         const err = errInvalidFlags('kill')
 
         const r = await sweepOne('cscb_alpha_old', 'alpha', { killError: err })
@@ -9661,7 +9661,7 @@ describe('ErrJsonlMissing amnesia diagnostic + honest counters', () => {
     const stub = installAmnesia({ cfg, ...calls, getResult: {
       jsonl_path: '/ad/opaque/current-rollout.jsonl', session_id: 'current-session', cwd: CWD,
       transcript_status: 'rotated', started_at: '2026-09-20T05:00:00Z',
-      prior_sessions: [{ session_id: 'old-session', jsonl_path: '/ad/history.jsonl' }],
+      prior_sessions: [{ recorded_at: '2026-05-24T12:00:00Z', session_id: 'old-session', jsonl_path: '/ad/history.jsonl' }],
     } })
     const originalGet = stub.get.bind(stub), originalSpawn = stub.spawn.bind(stub)
     stub.get = async params => { order.push('get'); return originalGet(params) }
@@ -11818,8 +11818,8 @@ function buildRecoveryCase(options?: RecoveryHarnessOptions): { h: RecoveryHarne
  * could not run; none when none runs.
  */
 const HOLDING_RECHECKS: ReadonlyArray<readonly [string, string, StubResolveSystemBinaryOutcome | undefined, string | undefined]> = [
-  ['passes with a version not seen before', RECHECK_OUTCOME_PASS, { version: AGENT_DELIVERY_LATER_PATCH }, AGENT_DELIVERY_LATER_PATCH],
-  ['cannot run', RECHECK_OUTCOME_COULD_NOT_RUN, { throws: errSystemInstallNotFound() }, AGENT_DELIVERY_VERSION],
+  ['passes with a version not seen before', RECHECK_OUTCOME_PASS, { version: CODEX_BOTS_LATER_PATCH }, CODEX_BOTS_LATER_PATCH],
+  ['cannot run', RECHECK_OUTCOME_COULD_NOT_RUN, { throws: errSystemInstallNotFound() }, CODEX_BOTS_VERSION],
   ['is not running (none installed)', RECHECK_OUTCOME_NOT_RUNNING, undefined, undefined],
 ]
 
@@ -15937,7 +15937,7 @@ describe('the collision ladder\'s action on a prompt row (launchOnPromptRow): on
     resetAdVersionRecheckForTests()
     installAdVersionRecheck({
       resolveSystemBinary: makeStubResolveSystemBinary({ outcomes: [{ version: DEV_PLACEHOLDER_VERSION }] }),
-      baselineVersion: AGENT_DELIVERY_VERSION,
+      baselineVersion: CODEX_BOTS_VERSION,
       recordStartupError: () => {},
       stop: (exitCode) => { stops.push(exitCode) },
       log: () => {},
@@ -17500,7 +17500,7 @@ describe('reconnectMcpWithCause makes one send-keys and decides its answer by cl
   function installRecheck(outcome?: StubResolveSystemBinaryOutcome): void {
     installAdVersionRecheck({
       resolveSystemBinary: makeStubResolveSystemBinary({ calls: resolveCalls, ...(outcome === undefined ? {} : { outcomes: [outcome] }) }),
-      baselineVersion: AGENT_DELIVERY_VERSION,
+      baselineVersion: CODEX_BOTS_VERSION,
       recordStartupError: () => {},
       stop: (exitCode) => { stops.push(exitCode) },
       log: () => {},
@@ -18112,7 +18112,7 @@ describe('the ladder\'s waiting and working branches map the reconnect\'s answer
     const stops: number[] = []
     installAdVersionRecheck({
       resolveSystemBinary: makeStubResolveSystemBinary({ outcomes: [{ version: DEV_PLACEHOLDER_VERSION }] }),
-      baselineVersion: AGENT_DELIVERY_VERSION,
+      baselineVersion: CODEX_BOTS_VERSION,
       recordStartupError: () => {},
       stop: (exitCode) => { stops.push(exitCode) },
       log: () => {},
@@ -19161,12 +19161,12 @@ describe('resume\'s no-transcript answers go on to one reuse spawn of the same i
 
   test('AD 0.12 unmessaged same-agent reuse with rotated history diagnoses ErrJsonlMissing before reuse, preserving uncertainty', async () => {
     const { h, p } = buildRecoveryCase()
-    // The native CLI includes these history fields beyond the SDK row type.
-    const rotatedRow = {
+    // The native SDK owns the transcript summary and archived references.
+    const rotatedRow: PersonaGetResultOverrides = {
       ...ENDED_WITH_SESSION,
       jsonl_path: undefined,
       transcript_status: 'rotated',
-      prior_sessions: [{ session_id: 'previous-session', jsonl_path: '/archived/previous.jsonl' }],
+      prior_sessions: [{ recorded_at: '2026-05-24T12:00:00Z', session_id: 'previous-session', jsonl_path: '/archived/previous.jsonl' }],
     }
     h.script({
       ...collided(h, harnessPersona(h, p), rotatedRow),
@@ -21382,15 +21382,15 @@ describe('end to end: a forced reuse getting ErrInvalidFlags with a passing bina
     recoveryAfterEach()
   })
 
-  /** A passing patch after the modern baseline (`AGENT_DELIVERY_VERSION`). */
-  const NEW_VERSION = AGENT_DELIVERY_LATER_PATCH
+  /** A passing patch after the modern baseline (`CODEX_BOTS_VERSION`). */
+  const NEW_VERSION = CODEX_BOTS_LATER_PATCH
 
   test('a cwd mismatch on a finished row forces a reuse; held with one alert; several backoff waits and re-check intervals at the same version make no call for P; the version changes and the next re-check retries P once, at that clock time, by one reuse, and P comes up; a second ErrInvalidFlags begins a new hold with one new alert', async () => {
     const { h, p, b } = buildRecoveryCase()
-    const rc = h.versionRecheck({ version: AGENT_DELIVERY_VERSION })
+    const rc = h.versionRecheck({ version: CODEX_BOTS_VERSION })
     await holdThroughReuse(h, p)
     expect(rc.resolves).toHaveLength(1)
-    expect(h.invalidFlagsHold.beganUnder(p)).toBe(AGENT_DELIVERY_VERSION)
+    expect(h.invalidFlagsHold.beganUnder(p)).toBe(CODEX_BOTS_VERSION)
     expect(h.episodeNotices).toEqual([holdAlert(p)])
     const held = personaCallCounts(h, p)
 
@@ -21416,7 +21416,7 @@ describe('end to end: a forced reuse getting ErrInvalidFlags with a passing bina
     expect(h.attempts).toEqual([])
     expect(h.reuseSpawns().slice(reusesBefore)).toEqual([reuseSpawnOf(h, p)])
     expect(h.episodeNotices).toEqual([holdAlert(p)])
-    expect(h.lines.filter((line) => line === invalidFlagsHoldEndLine(p, AGENT_DELIVERY_VERSION, NEW_VERSION))).toHaveLength(1)
+    expect(h.lines.filter((line) => line === invalidFlagsHoldEndLine(p, CODEX_BOTS_VERSION, NEW_VERSION))).toHaveLength(1)
 
     // A new ErrInvalidFlags after that: a new hold, under the version now seen, with one new alert.
     await holdThroughReuse(h, p)
@@ -21468,7 +21468,7 @@ describe('only a reuse holds; a plain spawn\'s and a resume\'s ErrInvalidFlags h
   // row: the resume's ErrInvalidFlags keeps the re-check, then UNCLASSIFIED.
   test('the ladder\'s resume answering ErrInvalidFlags with a passing re-check: exactly one re-check, refused and reported to P\'s unclassified-error episode; P is not held and nothing is posted', async () => {
     const { h, p } = buildRecoveryCase()
-    const rc = h.versionRecheck({ version: AGENT_DELIVERY_VERSION })
+    const rc = h.versionRecheck({ version: CODEX_BOTS_VERSION })
     h.script({ ...collided(h, harnessPersona(h, p), { state: LIVENESS_DEAD_ROW_ENDED }), resumeError: errInvalidFlags('resume') })
     const order = recordCallOrder(h)
 
@@ -23904,7 +23904,7 @@ describe('the abort kill of CSCB\'s own stuck launch (abortKillOwnStuckLaunch) a
   // that decides the server stops answers stopped (the abort not used).
   test('ErrInvalidFlags whose one re-check passes: try-later as UNCLASSIFIED after one try; no alert, nothing latched, no stop asked', async () => {
     const { h, p } = buildRecoveryCase()
-    const { resolves, stops } = h.recheckAnswers(AGENT_DELIVERY_VERSION)
+    const { resolves, stops } = h.recheckAnswers(CODEX_BOTS_VERSION)
     const err = errInvalidFlags('kill')
     h.script({ killError: err })
 
@@ -25888,7 +25888,7 @@ describe('production delivery error effects', () => {
 
   test.each((['key', 'get', 'read-pane'] as const).flatMap(site => [false, true].map(stop => ({ site, stop }))))('$site InvalidFlags rechecks once, stop=$stop', async ({ site, stop }) => {
     const { h, p, b } = buildRecoveryCase()
-    const recheck = h.recheckAnswers(stop ? DEV_PLACEHOLDER_VERSION : AGENT_DELIVERY_VERSION)
+    const recheck = h.recheckAnswers(stop ? DEV_PLACEHOLDER_VERSION : CODEX_BOTS_VERSION)
     const error = errInvalidFlags(site === 'key' ? 'send-keys' : site)
     if (site === 'key') await handleDeliveryKeyError(p, error, harnessRow(h, personaOf(h.config, p), { state: 'waiting' }))
     else await handleDeliveryReadError(p, error, site)

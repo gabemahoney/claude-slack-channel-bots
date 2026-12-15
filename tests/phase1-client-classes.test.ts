@@ -28,6 +28,8 @@ import { describe, test, expect } from 'bun:test'
 import * as agentDirector from 'agent-director'
 
 import {
+  ErrRowChanged,
+  ErrTemplateUnreadable,
   ErrSendKeysWhileRelayed,
   ErrTmuxCaptureFailed,
   ErrTmuxKillFailed,
@@ -47,6 +49,8 @@ describe('each class src/agent-director-errors.ts re-exports is the pinned clien
     ['ErrTmuxCaptureFailed', ErrTmuxCaptureFailed, agentDirector.ErrTmuxCaptureFailed],
     ['ErrTmuxSessionCreate', ErrTmuxSessionCreate, agentDirector.ErrTmuxSessionCreate],
     ['ErrUnknownErrorName', ErrUnknownErrorName, agentDirector.ErrUnknownErrorName],
+    ['ErrRowChanged', ErrRowChanged, agentDirector.ErrRowChanged],
+    ['ErrTemplateUnreadable', ErrTemplateUnreadable, agentDirector.ErrTemplateUnreadable],
     ['ErrSendKeysWhileRelayed', ErrSendKeysWhileRelayed, agentDirector.ErrSendKeysWhileRelayed],
   ])('%s is the client\'s own class', (_name, exported, own) => {
     // The client declares the class, so a row cannot pass on two absent values.

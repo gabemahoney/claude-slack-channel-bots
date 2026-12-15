@@ -1,3 +1,6 @@
+import { assertNoLeak } from './test-helpers/credentials.ts'
+import { buildCodexBotsHostNote, meetsAgentDeliveryFloor, CODEX_BOTS_UPGRADE_INSTRUCTION } from '../src/ad-version-gate.ts'
+import { PRE_CODEX_BOTS_AD_VERSION } from './test-helpers/agent-director-versions.ts'
 /**
  * preflight-ad-check.test.ts — `/publish`'s agent-director host check, gate
  * SR-2.5: `scripts/ad-version-check.ts`, the SR-2.5
@@ -64,8 +67,8 @@ import {
 import {
   CLIENT_MIN_VERSION,
   PRE_AGENT_DELIVERY_AD_VERSION,
-  AGENT_DELIVERY_VERSION,
-  AGENT_DELIVERY_LATER_PATCH,
+  CODEX_BOTS_VERSION,
+  CODEX_BOTS_LATER_PATCH,
   DEV_PLACEHOLDER_VERSION,
   DEV_UNPARSEABLE_VERSION,
   OLD_AD_VERSION,
@@ -176,9 +179,10 @@ function expectFailure(run: AdVersionCheckRun, named: readonly string[]): void {
 describe('scripts/ad-version-check.ts', () => {
   test.each([
     ['the released client minimum passes with the Agent Delivery note', CLIENT_MIN_VERSION, true],
+    ['ordinary below only Codex Bots passes with its note', PRE_CODEX_BOTS_AD_VERSION, true],
     ['ordinary below Agent Delivery passes with its note', PRE_AGENT_DELIVERY_AD_VERSION, true],
-    ['the exact frozen RC stamp passes without a note', AGENT_DELIVERY_VERSION, false],
-    ['above Agent Delivery passes without a note', AGENT_DELIVERY_LATER_PATCH, false],
+    ['the exact Codex Bots floor passes without a note', CODEX_BOTS_VERSION, false],
+    ['above Codex Bots passes without a note', CODEX_BOTS_LATER_PATCH, false],
     ["the client's development sentinel passes with the note", DEV_PLACEHOLDER_VERSION, true],
   ])('%s', async (_name, version, noted) => {
     const { run, calls } = await runCheck({ version })
@@ -187,14 +191,17 @@ describe('scripts/ad-version-check.ts', () => {
     expect(run.stdout[0]!.startsWith(`${SR25_PREFIX}: `)).toBe(true)
     expect(run.stdout[0]).toContain(version)
     expect(run.stdout[0]).toContain(STUB_RESOLVE_DEFAULT_PATH)
-    const note = (meetsPhase1Floor(version) ? buildAgentDeliveryHostNote : buildPhase1HostNote)({ foundVersion: version, binaryPath: STUB_RESOLVE_DEFAULT_PATH })
+    const note = (meetsAgentDeliveryFloor(version) ? buildCodexBotsHostNote : meetsPhase1Floor(version) ? buildAgentDeliveryHostNote : buildPhase1HostNote)({ foundVersion: version, binaryPath: STUB_RESOLVE_DEFAULT_PATH })
     expect(run.stderr).toEqual(noted ? [`${SR25_NOTE_PREFIX}: ${note}`] : [])
     if (noted && !meetsPhase1Floor(version)) {
       expect(note).toContain(PHASE1_RUNBOOK_SECTION_TITLE)
       expect(note).toContain(PHASE1_HOST_NOTE_PHRASE)
     }
     expect(calls).toHaveLength(1)
-    expectNoAdvice(run)
+    if (version === PRE_CODEX_BOTS_AD_VERSION) {
+      expectNoAdvice({ ...run, stderr: run.stderr.map(line => line.replace(CODEX_BOTS_UPGRADE_INSTRUCTION, '')) })
+      assertNoLeak(run)
+    } else expectNoAdvice(run)
   })
 
   test.each<[string, StubResolveSystemBinaryOutcome, readonly string[]]>([

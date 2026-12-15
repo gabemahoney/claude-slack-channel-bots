@@ -1,3 +1,6 @@
+import { CODEX_BOTS_REQUIRED_PHRASE, CODEX_BOTS_UPGRADE_INSTRUCTION, buildBelowCodexBotsFloorMessage, FOUND_BY_RUNTIME_RECHECK } from '../src/ad-version-gate.ts'
+import { AD_BELOW_CODEX_BOTS_FLOOR } from '../src/install-check-labels.ts'
+import { PRE_CODEX_BOTS_AD_VERSION } from './test-helpers/agent-director-versions.ts'
 import { CLAUDE_PROFILE, CODEX_PROFILE, SUPPORTED_AGENTS, agentProfileFor } from '../src/agent-profiles.ts'
 import { AGENT_DELIVERY_TEMPLATE_NAMES, DEFAULT_STORE_PATH } from '../src/agent-director-client.ts'
 import { deliveryLaunchFailureNameOf, AD_ERROR_CLASS_CONFLICT, AD_ERROR_CLASS_UNAVAILABLE } from '../src/ad-error-class.ts'
@@ -305,7 +308,7 @@ import {
   DIALOG_READY_TIMEOUT_MS,
   type AdTmuxKey
 } from '../src/ad-settings.ts'
-import { AGENT_DELIVERY_FLOOR_VERSION, AGENT_DELIVERY_INSTALL_INSTRUCTION, AGENT_DELIVERY_RUNBOOK_DOC, AGENT_DELIVERY_RUNBOOK_SECTION_TITLE, AGENT_DELIVERY_REQUIRED_PHRASE, AD_VERSION_RECHECK_INTERVAL_MS, DEBUG_SKILL_PATH, DEBUG_SKILL_RUNTIME_STOP_SECTION_TITLE, PHASE1_FLOOR_VERSION, PHASE1_RUNBOOK_DOC, PHASE1_RUNBOOK_SECTION_TITLE, PUBLISHING_HOST_BLOCK_HEADING } from '../src/ad-version-gate.ts'
+import { CODEX_BOTS_FLOOR_VERSION, AGENT_DELIVERY_FLOOR_VERSION, AGENT_DELIVERY_INSTALL_INSTRUCTION, AGENT_DELIVERY_RUNBOOK_DOC, AGENT_DELIVERY_RUNBOOK_SECTION_TITLE, AGENT_DELIVERY_REQUIRED_PHRASE, AD_VERSION_RECHECK_INTERVAL_MS, DEBUG_SKILL_PATH, DEBUG_SKILL_RUNTIME_STOP_SECTION_TITLE, PHASE1_FLOOR_VERSION, PHASE1_RUNBOOK_DOC, PHASE1_RUNBOOK_SECTION_TITLE, PUBLISHING_HOST_BLOCK_HEADING } from '../src/ad-version-gate.ts'
 import { CHANNEL_DELIVERY_FILE_NAME, SET_CHANNEL_DELIVERY_TOOL } from '../src/channel-delivery.ts'
 import { MEMBERSHIP_READINESS_ROUTE, MEMBERSHIP_REQUIRED_SUBSCRIPTIONS } from '../src/channel-membership-readiness.ts'
 import { BOT_SYSTEM_PROMPT_FILENAME, OPERATOR_PROMPT_FILE_NOT_REGULAR, personaPromptFileUnreadableLine, serverWidePromptFileUnreadableLine } from '../src/bot-system-prompt.ts'
@@ -3398,13 +3401,27 @@ const RUNBOOK_COMMAND_SPANS: Record<'refusal block' | "step 1's version item" | 
  * `UPGRADE_FORMS` is applied to. Throws naming a missing section or
  * subsection.
  */
+/** Only a complete new-class runtime diagnostic authorizes its own upgrade sentence. */
+function withoutCodexRuntimeAdvice(text: string): string {
+  const found = buildBelowCodexBotsFloorMessage({ foundVersion: PRE_CODEX_BOTS_AD_VERSION, binaryPath: '/test/bin/agent-director' }, FOUND_BY_RUNTIME_RECHECK)
+  return flat(text).replace(flat(found), flat(found).replace(CODEX_BOTS_UPGRADE_INSTRUCTION, ''))
+}
+function withoutCodexStartupAdvice(text: string): string {
+  const range = sectionRange(text, classHeading(AD_BELOW_CODEX_BOTS_FLOOR))
+  if (!range) return text
+  const lines = text.split('\n')
+  // Only one exact sentence is admitted; duplicates or near-misses remain visible.
+  const body = lines.slice(range.start, range.end).join('\n').replace(CODEX_BOTS_UPGRADE_INSTRUCTION, '')
+  return [...lines.slice(0, range.start), body, ...lines.slice(range.end)].join('\n')
+}
+
 function refusalSectionForUpgradeForms(skill: string): string {
   const section = requiredSection(skill, `## ${REFUSAL_SECTION_TITLE}`, DEBUG_SKILL_FILE)
   const range = sectionRange(section, RUNTIME_STOP_HEADING)
   if (range === undefined) throw new Error(`${DEBUG_SKILL_FILE}, under "## ${REFUSAL_SECTION_TITLE}", has no heading "${RUNTIME_STOP_HEADING}"`)
   const lines = section.split('\n')
-  const remedy = withoutAgentDeliveryDocReferences(withoutAllowedSpan(flat(lines.slice(range.start, range.end).join('\n')), RUNTIME_STOP_REMEDY))
-  const body = [...lines.slice(0, range.start), remedy, ...lines.slice(range.end)].join('\n')
+  const remedy = withoutCodexRuntimeAdvice(withoutAgentDeliveryDocReferences(withoutAllowedSpan(flat(lines.slice(range.start, range.end).join('\n')), RUNTIME_STOP_REMEDY)))
+  const body = withoutCodexStartupAdvice([...lines.slice(0, range.start), remedy, ...lines.slice(range.end)].join('\n'))
   const entry = sectionRange(body, classHeading(AD_BELOW_AGENT_DELIVERY_FLOOR))
   if (entry === undefined) return flat(body)
   const parts = body.split('\n')
@@ -7705,8 +7722,8 @@ const README_NOTICE_ROWS: readonly DocRow[] = [
     ci("CSCB's supported minimum"),
     ci('the version the fleet runs'),
   ]],
-  ['prerequisites: agent-director Agent Delivery or later, installed system-wide', unitOf(USER_DOCS_NAME, PREREQUISITES_HEADING, '- [`agent-director`]'), [
-    ci(`\`agent-director\` ${AGENT_DELIVERY_FLOOR_VERSION} or later`),
+  ['prerequisites: agent-director Codex Bots floor or later, installed system-wide', unitOf(USER_DOCS_NAME, PREREQUISITES_HEADING, '- [`agent-director`]'), [
+    ci(`\`agent-director\` ${CODEX_BOTS_FLOOR_VERSION} or later`),
     ci('installed system-wide'),
   ]],
   ['migration: historical Phase 1 is scoped away from the current pair and keeps its rollback', unitOf(RUNBOOK_DOC, SWITCH_OVER_HEADING, 'This retained runbook'), [
@@ -8097,7 +8114,7 @@ const RUNTIME_STOP_REMEDY_ROWS: readonly [element: string, required: readonly (s
     `${vocab('operatorActions')} section of agent-director's README`,
     ci('names no command for it'),
   ]],
-  ['once the server finds a binary meeting both floors, CSCB is started', [ci('once the server finds a binary meeting both CSCB floors, start CSCB')]],
+  ['once the server finds a binary meeting all three floors, CSCB is started', [ci('once the server finds a binary meeting all three CSCB floors, start CSCB')]],
   [`or the rollback runbook, "${ROLLBACK_RUNBOOK_SECTION_TITLE}", which starts the previous CSCB`, [
     `["${ROLLBACK_RUNBOOK_SECTION_TITLE}"](../../${RUNBOOK_DOC}#${headingSlug(ROLLBACK_RUNBOOK_SECTION_TITLE)})`,
     ci('which starts the previous CSCB'),
@@ -8124,7 +8141,7 @@ function runtimeStopProblems(skill: string): string[] {
   return [
     ...RUNTIME_STOP_REMEDY_ROWS.flatMap(([element, required]) => lacking(text, required).map((item) => `${element}: ${item}`)),
     ...(COMMAND_V.test(text) ? ['names `command -v agent-director`'] : []),
-    ...upgradeFormsIn(withoutAgentDeliveryDocReferences(withoutAllowedSpan(text, RUNTIME_STOP_REMEDY))),
+    ...upgradeFormsIn(withoutCodexRuntimeAdvice(withoutAgentDeliveryDocReferences(withoutAllowedSpan(text, RUNTIME_STOP_REMEDY)))),
   ]
 }
 
@@ -11418,7 +11435,7 @@ describe('released agent-director 0.12 migration instructions', () => {
   })
 
   test('both package and host CLI require the released client floor, including publish and startup refusal', () => {
-    expect(flat(migration())).toContain(`this CSCB and agent-director ${AGENT_DELIVERY_FLOOR_VERSION} install together`)
+    expect(flat(migration())).toContain(`this CSCB and agent-director ${CODEX_BOTS_FLOOR_VERSION} or later install together`)
     expect(textAt(upgrade(), 'step 7')).toContain('An older CLI is refused by the 0.12.0 client')
     expect(flat(refusalBlock(upgrade()))).toContain('Current hosts follow')
     expect(flat(refusalBlock(upgrade()))).toContain('only the historical transition uses')
@@ -12814,7 +12831,7 @@ const AGENT_DELIVERY_STOP_ROWS: readonly DocRow[] = [
   ]],
   ['joint installation checks shutdown using the still-installed bridge after confirmation', agentDeliveryUpgradeStep(3), [
     ci('disable existing autostart'), ci("use the still-installed bridge's"),
-    AGENT_DELIVERY_STOP, ci('check success'), ci(`bash <absolute path to staged v${AGENT_DELIVERY_FLOOR_VERSION} install.sh>`), ci('bun install -g claude-slack-channel-bots@<exact current version recorded in step 1>'),
+    AGENT_DELIVERY_STOP, ci('check success'), ci(`bash <absolute path to staged v${CODEX_BOTS_FLOOR_VERSION} install.sh>`), ci('bun install -g claude-slack-channel-bots@<exact current version recorded in step 1>'),
   ]],
 ]
 
@@ -12883,7 +12900,7 @@ const AGENT_DELIVERY_DOC_ROWS: readonly (readonly [file: string, row: DocRow])[]
     code(CONFIG_FILE_NAME), /read[^.]*preview/i, /confirm/i, /before[^.]*upgrad/i,
     /This delivery-only confirmation keeps the bridge's Bot\/session\/Conversation unchanged/i,
     /verify `reload-applied` and every chosen value in `config\.json\.last-applied`/i,
-    ci(`Install this CSCB release and agent-director ${AGENT_DELIVERY_FLOOR_VERSION} together in one coordinated install step`),
+    ci(`Install this CSCB release and agent-director ${CODEX_BOTS_FLOOR_VERSION} together in one coordinated install step`),
     /Start and verify the Bots return with their Conversations/i,
     /A missing choice refuses only that Bot/i,
     /add its own choice, read\/confirm the preview/i,
@@ -12945,7 +12962,7 @@ const AGENT_DELIVERY_PREPARE_ORDER = [
   /read[^.]*preview/i,
   /\bconfirm\b/i,
   /verify `reload-applied`/i,
-  ci(`Install this CSCB release and agent-director ${AGENT_DELIVERY_FLOOR_VERSION} together in one coordinated install step`),
+  ci(`Install this CSCB release and agent-director ${CODEX_BOTS_FLOOR_VERSION} together in one coordinated install step`),
   /Start and verify the Bots return with their Conversations/i,
 ]
 
@@ -13073,7 +13090,7 @@ describe('required Agent Delivery and retained bridge documentation', () => {
     const text = passage(operatorText(RUNBOOK_DOC))
     const order = element.startsWith('bridge installation')
       ? [ci("use the still-installed compatible release's"), ci(AGENT_DELIVERY_STOP), ci('checking success'), ci('bun install -g claude-slack-channel-bots@0.19.4')]
-      : [ci("use the still-installed bridge's"), ci(AGENT_DELIVERY_STOP), ci('check success'), ci(`bash <absolute path to staged v${AGENT_DELIVERY_FLOOR_VERSION} install.sh>`), ci('bun install -g claude-slack-channel-bots@<exact current version recorded in step 1>')]
+      : [ci("use the still-installed bridge's"), ci(AGENT_DELIVERY_STOP), ci('check success'), ci(`bash <absolute path to staged v${CODEX_BOTS_FLOOR_VERSION} install.sh>`), ci('bun install -g claude-slack-channel-bots@<exact current version recorded in step 1>')]
     expect(orderedTextProblems(text, order)).toEqual([])
     for (const pattern of order.slice(0, -1)) {
       const action = text.match(pattern)!
@@ -13085,15 +13102,15 @@ describe('required Agent Delivery and retained bridge documentation', () => {
   })
 
   test.each([
-    ['split installation', `Install this CSCB release first. Then install agent-director ${AGENT_DELIVERY_FLOOR_VERSION}.`],
-    ['reversed installation', `Install agent-director ${AGENT_DELIVERY_FLOOR_VERSION} first. Then install this CSCB release.`],
+    ['split installation', (version: string) => `Install this CSCB release first. Then install agent-director ${version}.`],
+    ['reversed installation', (version: string) => `Install agent-director ${version} first. Then install this CSCB release.`],
   ])('migration and release reject %s', (_label, replacement) => {
     for (const [file, passage, item] of [
       [RUNBOOK_DOC, sectionOf(RUNBOOK_DOC, AGENT_DELIVERY_UPGRADE_HEADING), AGENT_DELIVERY_PREPARE_ORDER[5]],
       [CHANGELOG_FILE, agentDeliveryCurrentReleaseEntry, AGENT_DELIVERY_JOINT_INSTALL],
     ] as const) {
       const text = operatorText(file)
-      const edited = text.replace(item, replacement)
+      const edited = text.replace(item, replacement(file === RUNBOOK_DOC ? CODEX_BOTS_FLOOR_VERSION : AGENT_DELIVERY_FLOOR_VERSION))
       expect(edited).not.toBe(text)
       expect(docRowProblems(passage, [item], edited).length).toBeGreaterThan(0)
     }
@@ -13331,7 +13348,7 @@ describe('Agent Delivery launch documentation', () => {
 // agent-director.md supplies settings/checks, and Phase 1 remains historical.
 const CURRENT_INSTALL_ROWS: readonly DocRow[] = [
   ['stage released artifacts and distinguish new hosts from missing launcher paths', agentDeliveryUpgradeStep(1), [
-    ci("operator's go-ahead and exact current CSCB version"), code(`v${AGENT_DELIVERY_FLOOR_VERSION}`), code('claude-slack-channel-bots@0.19.4'),
+    ci("operator's go-ahead and exact current CSCB version"), code(`v${CODEX_BOTS_FLOOR_VERSION}`), code('claude-slack-channel-bots@0.19.4'),
     ci('verifying release identities and availability before downtime'), ci('unavailable releases mean stop, with no RC/source substitute'),
     ci("as the workers' user, check the bot launcher's HOME/PATH"), code('$HOME/.config/agent-director/bin/agent-director'),
     ci('run `agent-director version` only when its binary is found'),
@@ -13365,14 +13382,14 @@ const CURRENT_INSTALL_ROWS: readonly DocRow[] = [
     ci('no original-install lookup or old-store backup is required'),
   ]],
   ['install the pair here and verify the launcher before restarting compatible callers', agentDeliveryUpgradeStep(3), [
-    `(https://github.com/gabemahoney/agent-director/blob/v${AGENT_DELIVERY_FLOOR_VERSION}/skills/install-agent-director/SKILL.md)`,
+    `(https://github.com/gabemahoney/agent-director/blob/v${CODEX_BOTS_FLOOR_VERSION}/skills/install-agent-director/SKILL.md)`,
     ci('from a shell AD did not launch'), ci('applicable existing-install/store precautions'),
     ci('original directory/repository for an existing installation or the chosen directory for a new one'),
     ci('reviewed flags, omitting flags only as that installer directs'), ci('never copy a binary by hand'),
-    ci(`bash <absolute path to staged v${AGENT_DELIVERY_FLOOR_VERSION} install.sh> --from-release v${AGENT_DELIVERY_FLOOR_VERSION} <reviewed installer flags>`),
+    ci(`bash <absolute path to staged v${CODEX_BOTS_FLOOR_VERSION} install.sh> --from-release v${CODEX_BOTS_FLOOR_VERSION} <reviewed installer flags>`),
     ci('bun install -g claude-slack-channel-bots@<exact current version recorded in step 1>'),
     ci('Keep CSCB stopped between these changes'),
-    ci(`its resolved binary must report the staged ${AGENT_DELIVERY_FLOOR_VERSION} identity and intended`), code('config_dir'),
+    ci(`its resolved binary must report the staged ${CODEX_BOTS_FLOOR_VERSION} identity and intended`), code('config_dir'),
     ci('fix stale PATH/hook/MCP registrations using that installer'), '(agent-director.md#sizing-the-agent-director-call-timeout)',
     ci('recorded user/HOME/tmux identity'), ci('restart only compatible callers'), ci('process start identities postdate installation'),
   ]],
@@ -13396,9 +13413,9 @@ const CURRENT_INSTALL_ORDER = [
   /use the still-installed bridge's/i, /check success/i,
   /stop all workers, callers and long-running AD processes/i,
   /independently verify process exit/i, /retain original flags\/install directory/i,
-  ci(`bash <absolute path to staged v${AGENT_DELIVERY_FLOOR_VERSION} install.sh> --from-release v${AGENT_DELIVERY_FLOOR_VERSION}`),
+  ci(`bash <absolute path to staged v${CODEX_BOTS_FLOOR_VERSION} install.sh> --from-release v${CODEX_BOTS_FLOOR_VERSION}`),
   /bun install -g claude-slack-channel-bots@<exact current version recorded in step 1>/i,
-  ci(`its resolved binary must report the staged ${AGENT_DELIVERY_FLOOR_VERSION} identity`),
+  ci(`its resolved binary must report the staged ${CODEX_BOTS_FLOOR_VERSION} identity`),
   /restart only compatible callers/i, /before a first server start/i,
   /verify the installed package's two postinstall files exist/i, /configure personas with explicit delivery choices/i,
   /write credentials only through the operator's terminal command/i,
@@ -13456,10 +13473,10 @@ describe('round-1 current installation and re-upgrade safety', () => {
     expect(currentInstallProblems(edited).length).toBeGreaterThan(0)
   })
 
-  test.each([PHASE1_FLOOR_VERSION, PRE_AGENT_DELIVERY_AD_VERSION])('current installer cannot regress below its floor to %s', version => {
+  test.each([PHASE1_FLOOR_VERSION, PRE_AGENT_DELIVERY_AD_VERSION, AGENT_DELIVERY_FLOOR_VERSION, PRE_CODEX_BOTS_AD_VERSION])('current installer cannot regress below its floor to %s', version => {
     const original = operatorText(RUNBOOK_DOC)
     const section = requiredSection(original, AGENT_DELIVERY_UPGRADE_HEADING, RUNBOOK_DOC)
-    const edited = original.replace(section, section.replaceAll(AGENT_DELIVERY_FLOOR_VERSION, version))
+    const edited = original.replace(section, section.replaceAll(CODEX_BOTS_FLOOR_VERSION, version))
     expect(edited).not.toBe(original)
     expect(currentInstallProblems(edited).length).toBeGreaterThan(0)
   })
@@ -13601,5 +13618,38 @@ describe('fresh-host installation entry and return', () => {
       const swapped = text.replace(earlier, 'SWAP_FRESH_ACTION').replace(later, earlier).replace('SWAP_FRESH_ACTION', later)
       expect(orderedTextProblems(swapped, order).length).toBeGreaterThan(0)
     }
+  })
+})
+
+
+describe('Codex Bots refusal documentation contract', () => {
+  const parts = { foundVersion: PRE_CODEX_BOTS_AD_VERSION, binaryPath: '/test/bin/agent-director' }
+  const startup = buildBelowCodexBotsFloorMessage(parts)
+  const runtime = buildBelowCodexBotsFloorMessage(parts, FOUND_BY_RUNTIME_RECHECK)
+  const synthetic = [
+    `## ${REFUSAL_SECTION_TITLE}`, `### ${code(AD_BELOW_CODEX_BOTS_FLOOR)}`,
+    startup, RUNTIME_STOP_HEADING, runtime,
+  ].join('\n')
+  test('both exact authorized forms pass the advice scan', () => {
+    expect(upgradeFormsIn(refusalSectionForUpgradeForms(synthetic))).toEqual([])
+  })
+  test.each([
+    ['older class', (text: string) => text.replace(`### ${code(AD_BELOW_CODEX_BOTS_FLOOR)}`, `### ${code(AD_BELOW_PHASE1_FLOOR)}`)],
+    ['duplicate advice', (text: string) => text.replace(startup, `${startup} ${CODEX_BOTS_UPGRADE_INSTRUCTION}`)],
+    ['near-miss advice', (text: string) => text.replace(CODEX_BOTS_UPGRADE_INSTRUCTION, CODEX_BOTS_UPGRADE_INSTRUCTION.replace('again.', 'immediately.'))],
+    ['unlabelled runtime advice', (text: string) => text.replace(runtime, CODEX_BOTS_UPGRADE_INSTRUCTION)],
+    ['runtime message in older entry', (text: string) => text.replace(RUNTIME_STOP_HEADING, `### ${code(AD_BELOW_PHASE1_FLOOR)}`).concat(`\n${RUNTIME_STOP_HEADING}\nNo advice.`)],
+  ] as const)('%s remains forbidden', (_label, mutate) => {
+    expect(upgradeFormsIn(refusalSectionForUpgradeForms(mutate(synthetic)))).toContain('upgrade wording')
+  })
+  test('the shipped debugging skill documents both new forms and links its class', () => {
+    const skill = operatorText(DEBUG_SKILL_FILE)
+    const entry = flat(requiredSection(skill, classHeading(AD_BELOW_CODEX_BOTS_FLOOR), DEBUG_SKILL_FILE))
+    expect(entry).toContain(startup)
+    expect(entry).toContain(CODEX_BOTS_REQUIRED_PHRASE)
+    expect(flat(runtimeStopSection(skill))).toContain(runtime)
+    const item = readmeLabelItem(SKILL_STARTUP_ERRORS_HEADING, AD_BELOW_CODEX_BOTS_FLOOR, skill)
+    expect(item).toContain(`(#${headingSlug(code(AD_BELOW_CODEX_BOTS_FLOOR))})`)
+    expect(upgradeFormsIn(refusalSectionForUpgradeForms(skill))).toEqual([])
   })
 })

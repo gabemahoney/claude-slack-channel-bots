@@ -260,7 +260,7 @@ import { adConfigMalformedOnset } from '../src/outage-state.ts'
 import { PANE_READ_GONE, paneReadFailureOf } from '../src/pane-read.ts'
 
 import { AD_TMUX_TABLE } from '../src/ad-settings.ts'
-import { AGENT_DELIVERY_FLOOR_VERSION, meetsAgentDeliveryFloor, buildSystemInstallTooOldMessage, compareAdVersions, FOUND_BY_RUNTIME_RECHECK, FOUND_BY_STARTUP_CHECK, meetsPhase1Floor, PHASE1_FLOOR_VERSION } from '../src/ad-version-gate.ts'
+import { CODEX_BOTS_FLOOR_VERSION, meetsCodexBotsFloor, buildBelowAgentDeliveryFloorMessage, buildBelowCodexBotsFloorMessage, AGENT_DELIVERY_FLOOR_VERSION, meetsAgentDeliveryFloor, buildSystemInstallTooOldMessage, compareAdVersions, FOUND_BY_RUNTIME_RECHECK, FOUND_BY_STARTUP_CHECK, meetsPhase1Floor, PHASE1_FLOOR_VERSION } from '../src/ad-version-gate.ts'
 import { PHASE1_ONLY_ERR_NAMES } from '../src/agent-director-errors.ts'
 import { decideLatchRecheckProbe, LATCH_CASE_OWN_ID, latchRecheckRoundLine, RECHECK_VERDICT_CLEARED, recogniseConflictCase } from '../src/conflict-latch.ts'
 import { CLAUDE_PROFILE } from '../src/agent-profiles.ts'
@@ -4952,19 +4952,89 @@ printf 'RESULT=%s' "$?"`, ['head'])
     const reinstall = helper('leg_reinstall', selfCheck)
     expect(reinstall).toContain('--no-pre-trust --reuse-finished --label "t0=edited"')
   })
-  test('test-20 passing prerelease meets native and both CSCB floors', () => {
+  test('test-20 passing prerelease meets native and all CSCB floors', () => {
     const source = readFileSync(join(import.meta.dir, 'integration/test-20-fmk-old-binary.sh'), 'utf8')
     const assignment = source.match(/^IFS=\. read -r floor_major floor_minor floor_patch[^\n]*\nPASSING_VERSION=[^\n]*/m)
     expect(assignment).not.toBeNull()
-    const passing = shell(`DELIVERY_FLOOR='${AGENT_DELIVERY_FLOOR_VERSION}'\n${assignment![0]}\nprintf '%s' "$PASSING_VERSION"`)
+    const passing = shell(`CODEX_FLOOR='${CODEX_BOTS_FLOOR_VERSION}'\n${assignment![0]}\nprintf '%s' "$PASSING_VERSION"`)
     expect(compareAdVersions(`${PHASE1_FLOOR_VERSION}-rc.1`, CLIENT_MIN_VERSION)).toBe(-1)
     expect(compareAdVersions(passing, CLIENT_MIN_VERSION)).toBe(1)
     expect(meetsPhase1Floor(passing)).toBe(true)
     expect(meetsAgentDeliveryFloor(passing)).toBe(true)
+    expect(meetsCodexBotsFloor(passing)).toBe(true)
     for (const leg of ['8a', '8c', '8e']) {
       expect(source).toMatch(new RegExp(`expect_one_floor_entry "${leg}"[^\n]*"\\$\\{TOO_OLD_LABEL\\}"`))
     }
+    for (const site of ['startup', 'runtime']) expect(source).toContain(`buildBelowCodexBotsFloorMessage \"\${DELIVERY_FLOOR}\" \"\${AD_BIN_PATH}\" ${site}`)
+    expect(source).toContain("expect_counts_unchanged 'Codex Bots runtime: after downgrade' touch_codex")
+    expect(source).toContain("t20_no_new_workers || fail 'Codex Bots floor refusal created a worker'")
     expect(source).toContain('buildBelowPhase1FloorMessage "${DEV_SENTINEL}"')
+  })
+  test.each([
+    ['unchanged', undefined], ['row-version', 'row changed'], ['row-pid', 'row changed'],
+    ['worker-gone', 'worker disappeared'], ['session-gone', 'session disappeared'],
+    ['touch', 'more resume call(s)'], ['invalid-baseline', 'baseline is not a reported-in versioned row'],
+  ] as const)('test-20 Codex runtime compares its recovered worker, retaining refusal guards: %s', (mode, failure) => {
+    const source = readFileSync(join(import.meta.dir, 'integration/test-20-fmk-old-binary.sh'), 'utf8')
+    const start = source.indexOf('leg codex-runtime\n')
+    const end = source.indexOf('\n# ---------------------------------------------------------------------------\n# 8d:', start)
+    expect(start).toBeGreaterThan(0); expect(end).toBeGreaterThan(start)
+    const touchVerbs = source.match(/^TOUCH_VERBS=\([^\n]+\)$/m)?.[0]
+    expect(touchVerbs).toBeDefined()
+    // Execute the actual leg and row/count readers with inert process/session
+    // observations. A restart replaces the old worker before the downgrade.
+    const output = shell(`
+mode='${mode}'
+P_NAME=p; P_ID=p; P_SESSION=old-session; P_PID0=101
+P_ROW0='{"state":"waiting","row_version":7,"pid":101}'
+GATE_WAIT_S=1; REPORT_WAIT_S=1; RECHECK_WAIT_S=1; SERVER_PID=999
+TEXTS=unused; DELIVERY_FLOOR=unused; AD_BIN_PATH=unused; CODEX_FLOOR_LABEL=unused; RECHECK_SHUTDOWN_LINE=shutdown
+AD_OUT="$HOME/row.json"; TRACE="$HOME/order"; : > "$TRACE"
+${touchVerbs}
+recovered=0; downgraded=0
+trace() { printf '%s\\n' "$1" >> "$TRACE"; }
+fail() { printf 'REFUSED: %s\\n' "$*"; exit 1; }
+leg() { :; }
+completion_match() { printf complete; }
+count_log() { printf 0; }
+session_barrier_mark() { [[ "$*" == '--position p' ]] || exit 9; trace mark; }
+start_server() { trace start; recovered=1; }
+wait_server_probe() { :; }
+settle_probe() { :; }
+wait_for_count() { [[ "$1 $2" == 'complete 1' ]] || exit 9; trace recovered; }
+session_barrier_wait() { trace connected; }
+wait_until() { shift 2; "$@"; }
+row_state_is() { [[ "$recovered" == 1 && "$*" == 'p waiting' ]] || exit 9; trace waiting; }
+ad_capture() { AD_RC=0; printf '%s' '{"tmux_session_name":"new-session"}' > "$AD_OUT"; }
+ad_store_row() {
+  local version=8 pid=202
+  [[ "$mode" != invalid-baseline ]] || version=null
+  [[ "$downgraded:$mode" != 1:row-version ]] || version=9
+  [[ "$downgraded:$mode" != 1:row-pid ]] || pid=303
+  printf '[{"state":"waiting","row_version":%s,"pid":%s}]' "$version" "$pid"
+}
+pid_alive() { [[ "$1" == 202 && "$downgraded:$mode" != 1:worker-gone ]]; }
+has_session() { [[ "$1" == new-session && "$downgraded:$mode" != 1:session-gone ]]; }
+cscb_ad_count() {
+  if [[ "$downgraded:$mode:$1" == 1:touch:resume ]]; then printf 4; else printf 3; fi
+}
+${helper('row_snapshot', source)}
+${helper('cscb_counts', source)}
+${helper('expect_counts_unchanged', source)}
+bun() { printf 'synthetic message'; }
+floor_entries_any() { printf 0; }; floor_entries() { printf 0; }
+install_ad_stand_in() { trace downgrade; downgraded=1; }
+_scenario_pid_gone() { :; }; _scenario_cscb_after() { :; }
+expect_one_floor_entry() { :; }; expect_count() { :; }; swap_ad_binary() { :; }
+(
+${source.slice(start, end)}
+)
+printf 'RESULT=%s\\n' "$?"
+cat "$TRACE"`, ['jq', 'cat'])
+    expect(output).toContain(failure ? 'RESULT=1' : 'RESULT=0')
+    if (failure) expect(output).toContain(failure)
+    expect(output).toContain('mark\nstart\nrecovered\nconnected\nwaiting')
+    expect(output.endsWith('downgrade')).toBe(mode !== 'invalid-baseline')
   })
   test.each(['startup', 'runtime'] as const)('test-20 native %s message printer uses the real builder and client minimum', async (finder) => {
     const source = readFileSync(join(import.meta.dir, 'integration/fixtures/fmk-texts.ts'), 'utf8')
@@ -8580,4 +8650,65 @@ exit 0`
       }
     })
   }
+})
+
+
+function newClientCapabilityReads(source: string): string[] {
+  const forbidden = new Set(['if_row_version', 'outstanding_prompts', 'family_outstanding_prompts', 'prompt_marker'])
+  const file = ts.createSourceFile('capabilities.ts', source, ts.ScriptTarget.Latest, true)
+  const found: string[] = []
+  function visit(node: ts.Node): void {
+    let name: string | undefined
+    if (ts.isPropertyAccessExpression(node)) name = node.name.text
+    else if (ts.isElementAccessExpression(node) && ts.isStringLiteralLike(node.argumentExpression)) name = node.argumentExpression.text
+    else if (ts.isBindingElement(node)) name = (node.propertyName ?? node.name).getText(file).replace(/^['"]|['"]$/g, '')
+    else if (ts.isPropertyAssignment(node) || ts.isShorthandPropertyAssignment(node)) name = node.name.getText(file).replace(/^['"]|['"]$/g, '')
+    if (name && forbidden.has(name)) found.push(name)
+    ts.forEachChild(node, visit)
+  }
+  visit(file)
+  return found
+}
+describe('client upgrade adopts no prompt summaries or conditional writes', () => {
+  test('production sources keep the existing client capabilities', () => {
+    expect(SRC_FILES.flatMap(([file, source]) => newClientCapabilityReads(source).map(field => `${file}: ${field}`))).toEqual([])
+  })
+  test.each(['if_row_version', 'outstanding_prompts', 'family_outstanding_prompts', 'prompt_marker'])(
+    'non-vacuous property, element, destructuring and call-argument controls for %s', field => {
+      for (const code of [`row.${field}`, `row['${field}']`, `const { ${field}: value } = row`, `client.sendKeys({ ${field}: 1 })`]) {
+        expect(newClientCapabilityReads(code)).toEqual([field])
+      }
+      expect(newClientCapabilityReads(`// row.${field}\nconst note = '${field}'; type T = Pick<Row, '${field}'>; row.state`)).toEqual([])
+    })
+})
+
+describe('feature-floor integration printers', () => {
+  test.each(['buildBelowAgentDeliveryFloorMessage', 'buildBelowCodexBotsFloorMessage'] as const)('%s uses the installed builder for both forms and rejects unknown finders', async entry => {
+    const source = readFileSync(join(import.meta.dir, 'integration/fixtures/fmk-texts.ts'), 'utf8')
+    const declaration = source.slice(source.indexOf('function belowFeatureFloorMessage('), source.indexOf('const agentDeliveryTemplate'))
+    const entriesStart = source.indexOf('\n  buildBelowAgentDeliveryFloorMessage:')
+    const entriesEnd = source.indexOf('\n  CODEX_BOTS_FLOOR_VERSION:', entriesStart)
+    expect(entriesStart).toBeGreaterThan(0); expect(entriesEnd).toBeGreaterThan(entriesStart)
+    const entries = source.slice(entriesStart, entriesEnd)
+    const compiled = ts.transpileModule(`${declaration}\nconst printers = {${entries}};`, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText
+    const calls: string[] = []
+    const builders = { buildBelowAgentDeliveryFloorMessage, buildBelowCodexBotsFloorMessage }
+    const finders = { FOUND_BY_STARTUP_CHECK, FOUND_BY_RUNTIME_RECHECK }
+    const printers = new Function('belowPhase1FloorMessage', 'packageFunction', 'packageString', 'expectArguments', 'usageFail', 'builtString', `${compiled}\nreturn printers;`)(
+      { synopsis: '<found-version> <binary-path> <startup|runtime>' },
+      async (_context: unknown, file: string, name: keyof typeof builders) => { expect(file).toBe('ad-version-gate.ts'); calls.push(name); return builders[name] },
+      async (_context: unknown, file: string, name: keyof typeof finders) => { expect(file).toBe('ad-version-gate.ts'); calls.push(name); return finders[name] },
+      (_entry: string, args: string[], expected: string[]) => { if (args.length !== expected.length) throw new Error('wrong arity') },
+      () => { throw new Error('bad finder') }, (_entry: string, value: unknown) => value,
+    ) as Record<keyof typeof builders, { print: (args: string[], context: object) => Promise<string> }>
+    const printer = printers[entry]
+    for (const finder of ['startup', 'runtime'] as const) {
+      const parts = { foundVersion: AGENT_DELIVERY_FLOOR_VERSION, binaryPath: '/fixture/bin/agent-director' }
+      expect(await printer.print([parts.foundVersion, parts.binaryPath, finder], {})).toBe(builders[entry](parts, finder === 'startup' ? FOUND_BY_STARTUP_CHECK : FOUND_BY_RUNTIME_RECHECK))
+    }
+    const expectedCalls = ['FOUND_BY_STARTUP_CHECK', entry, 'FOUND_BY_RUNTIME_RECHECK', entry]
+    expect(calls).toEqual(expectedCalls)
+    await expect(printer.print([AGENT_DELIVERY_FLOOR_VERSION, '/fixture/bin/agent-director', 'runtime-extra'], {})).rejects.toThrow('bad finder')
+    expect(calls).toEqual(expectedCalls)
+  })
 })

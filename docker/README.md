@@ -154,9 +154,10 @@ release record in [What the base holds](#what-the-base-holds)):
 2. **version**: the client's package version is `release.json`'s
    `client_version`; both it and the runtime `version` must be plain
    `major.minor.patch` releases (no pre-release). With `--package`, the
-   package's `agent-director` dependency is exactly that version. Its
-   `PHASE1_FLOOR_VERSION` (`src/ad-version-gate.ts`) remains a separate runtime
-   minimum, currently `0.12.0`;
+   package's `agent-director` dependency is exactly that version. Its three runtime-floor exports from `src/ad-version-gate.ts` are read
+   in ordinary and candidate modes: `PHASE1_FLOOR_VERSION` (0.12.0),
+   `AGENT_DELIVERY_FLOOR_VERSION` (0.19.0) and `CODEX_BOTS_FLOOR_VERSION` (0.20.0);
+   a missing or malformed export fails;
 3. **content**: the client's files equal a fresh unpack of that tarball,
    except entries with the exact basename `.bun-tag` (Bun install metadata),
    excluded recursively. Changed, missing or extra substantive files,
@@ -170,7 +171,8 @@ release record in [What the base holds](#what-the-base-holds)):
    client's version;
 6. **floor**: that version is at or above the client's
    `dist/version-floor.json` minimum and, with `--package`, CSCB's
-   independent `PHASE1_FLOOR_VERSION`;
+   three floors in that order. Candidate mode skips neither the native
+   minimum nor these runtime floors; `--client` reads no package source;
 7. **client-create**: `Client.create()`, imported from the client's entry
    point, reports a `binaryVersion` equal to that version.
 
@@ -3093,6 +3095,8 @@ the mtu=1460 network fix; the kit keeps the default bridge for test containers
 and does not apply that fix automatically.
 
 ### Candidate agent-director dist
+
+The active 0.20.0 client/runtime (0.20.0-rc.1 included) meets the serving floor while committed package/client and CI pins remain 0.19.1; the old serving runtime correctly refuses. A candidate record relaxes exact package-pin equality and version syntax only. Package checks still enforce native minimum → Phase 1 → Agent Delivery → Codex Bots, plus content, hash and runtime identity checks. A published dist used through this overlay still yields SELECTIVE/non-gate evidence; it does not replace final published gating or authorize a candidate on the native collab1 Codex route.
 
 For an AD release candidate, add `--ad-candidate-dist ABSOLUTE_DIR` to the
 run command. As with `/ci`, supply the option once, with a separate absolute

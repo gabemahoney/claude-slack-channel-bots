@@ -37,7 +37,7 @@ import { classifyAdError, describeAdFailureForLog, submissionUnconfirmedFactsOf 
 import { handleDeliveryKeyError, reconnectTransientLine } from '../src/session-manager.ts'
 import { errSubmissionUnconfirmed, errSpawnNotInteractive, errSpawnNotFound, errInvalidFlags, errSendKeysWhileRelayed, errPaneChanged, errDialogMaybeOpen, cannedBusyResult } from './test-helpers/agent-director-stub.ts'
 import { makeRecoveryHarness } from './test-helpers/recovery-harness.ts'
-import { AGENT_DELIVERY_VERSION, DEV_PLACEHOLDER_VERSION } from './test-helpers/agent-director-versions.ts'
+import { CODEX_BOTS_VERSION, DEV_PLACEHOLDER_VERSION } from './test-helpers/agent-director-versions.ts'
 const runs: DeliveryNoticeHarness[] = []
 async function run(options: Parameters<typeof makeDeliveryNoticeHarness>[0] = {}) { const h = await makeDeliveryNoticeHarness(options); runs.push(h); return h }
 afterEach(async () => { for (const r of runs.splice(0)) { try {
@@ -150,7 +150,7 @@ describe('delivery text refusal diagnostics retain work (b.2hb)', () => {
 
   async function fixture(options: { version?: string; constants?: NonNullable<Parameters<typeof makeEngineHarness>[0]>['constants'] } = {}) {
     const recovery = makeRecoveryHarness({ personas: [{ name: 'alpha' }, { name: 'beta' }] })
-    const recheck = recovery.recheckAnswers(options.version ?? AGENT_DELIVERY_VERSION)
+    const recheck = recovery.recheckAnswers(options.version ?? CODEX_BOTS_VERSION)
     let report: DeliveryNoticeHarness | undefined
     const custody: unknown[] = []
     const beforeKeyError: string[][] = []
@@ -1520,7 +1520,7 @@ test.each([false, true])('b.eh9 an aged head reports one Stall across working an
   try {
     r = await makeDeliveryNoticeHarness({ queue: e.queue, clock: e.clock }); runs.push(r)
     const p = e.p()
-    if (gonePrior) p.row.prior_sessions = [{ jsonl_path: join(e.root, 'gone-prior.jsonl'), session_id: 'gone-prior' }]
+    if (gonePrior) p.row.prior_sessions = [{ recorded_at: '2026-05-24T12:00:00Z', jsonl_path: join(e.root, 'gone-prior.jsonl'), session_id: 'gone-prior' }]
     p.autoReceipt = false; p.row.state = 'working'
     const item = await e.accept('hello from slack')
     e.engine.wake('alpha')

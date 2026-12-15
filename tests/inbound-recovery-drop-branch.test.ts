@@ -20,7 +20,7 @@ import { observeRunningAgentRow } from '../src/running-agent.ts'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { AGENT_DELIVERY_LATER_PATCH } from './test-helpers/agent-director-versions.ts'
+import { CODEX_BOTS_LATER_PATCH } from './test-helpers/agent-director-versions.ts'
 import { LIVE_ROW_LAUNCH_REASON_RETIRED_KEY, LIVE_ROW_LAUNCH_REUSE, LIVE_ROW_OUTCOME_LAUNCHED, liveRowSequenceStartLine } from '../src/live-row-sequence.ts'
 import { PENDING_ROW_REASON_CWD_MISMATCH, PENDING_ROW_REASON_RETIRED_OLD_LIFE, type PendingRowNotCoveredReason } from '../src/pending-row.ts'
 import { personaInstanceId, renderPersonaRef } from '../src/persona-identity.ts'
@@ -636,7 +636,7 @@ describe('state 3, an item accepted while P is held on ErrInvalidFlags reports c
     await expectLostMessageReports(h, key, 'cannot-launch')
 
     // The retry at once meets an UNAVAILABLE answer at its first spawn: refused, P's timer armed, P not up.
-    rc.answer({ version: AGENT_DELIVERY_LATER_PATCH })
+    rc.answer({ version: CODEX_BOTS_LATER_PATCH })
     h.script({ spawnQueue: [], spawnError: unavailableAt('spawn'), statusResult: cannedStatusResult({ state: LIVENESS_DEAD_ROW_ENDED }) })
     await h.advance(rc.nextDueAt()! - h.clock.now())
     await h.settle()

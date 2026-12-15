@@ -14,6 +14,8 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
 
 ### Breaking changes
 
+- Every serving client now requires agent-director 0.20.0 or later (0.20.0-rc.N included), even with only Claude Bots. A binary passing the older floors but below this one produces `ad-below-codex-bots-floor` at startup or a runtime stop; host checks still pass with a note. Follow the maintained [coordinated installation](docs/migration.md#upgrading-to-per-bot-agent-delivery) before starting; the exact client pin remains `agent-director@0.19.1`.
+
 - Every persona now requires `agent`; supported values are exact `"claude"` and `"codex"`. Upgrade from 0.19.5 straight to this release; a 0.19.4 host follows [Upgrading to per-Bot Agent Delivery](docs/migration.md#upgrading-to-per-bot-agent-delivery), which installs this release. Either way, this release refuses each Bot until you add `"agent": "claude"` to every Bot, read the preview and confirm, then verify successful application; follow [Upgrading to agent selection](docs/migration.md#upgrading-to-agent-selection).
 
   A missing or unsupported declaration refuses that persona alone while other personas run. The refused persona remains configured, its conversation and stored work are kept, and an all-refused configuration starts with none up.

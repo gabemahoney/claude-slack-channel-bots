@@ -28,6 +28,9 @@ export const AD_BELOW_PHASE1_FLOOR = 'ad-below-phase1-floor'
 /** CSCB's Agent Delivery floor refusal; not an install-check failure. */
 export const AD_BELOW_AGENT_DELIVERY_FLOOR = 'ad-below-agent-delivery-floor'
 
+/** CSCB's Codex Bots floor refusal; not an install-check failure. */
+export const AD_BELOW_CODEX_BOTS_FLOOR = 'ad-below-codex-bots-floor'
+
 /**
  * Class label for the startup gate's error-catalogue refusal: the client's
  * dist declares no class for one or more of the error names CSCB requires

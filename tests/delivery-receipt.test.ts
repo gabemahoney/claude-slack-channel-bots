@@ -33,7 +33,7 @@ async function fixture(agent: SupportedAgent = 'claude', text = 'one\ntwo') {
   }
   await accept()
   const item = (): QueueItem => queue.items('alpha').find(i => i.accepted.seq === seq)!
-  const row = { jsonl_path: path, transcript_status: 'present', session_id: 'current', cwd: root }
+  const row = { jsonl_path: path, transcript_status: 'present' as NonNullable<DeliveryTranscriptRow['transcript_status']>, session_id: 'current', cwd: root }
   async function send(offset = fs.statSync(path).size, sendPath = path) {
     const record: SentRecord = sentRecord(seq, item().nextAttempt, 'text', { session_id: row.session_id, transcript_path: sendPath, transcript_size: offset })
     await queue.append('alpha', record)

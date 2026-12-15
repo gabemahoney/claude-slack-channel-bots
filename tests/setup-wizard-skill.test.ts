@@ -67,7 +67,7 @@ import {
 import { flat, headingAnchors, headings, requiredSection, sectionRange, splitFences } from './test-helpers/markdown.ts'
 import { assertNoLeak } from './test-helpers/credentials.ts'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
-import { AGENT_DELIVERY_VERSION } from './test-helpers/agent-director-versions.ts'
+import { CODEX_BOTS_VERSION } from './test-helpers/agent-director-versions.ts'
 
 const REPO_ROOT = resolve(import.meta.dirname, '..')
 const SKILL_FILE = 'skills/setup-slack-channel-bots/SKILL.md'
@@ -678,7 +678,7 @@ describe('setup wizard: per-Bot Agent Delivery', () => {
 
   test('the missing/old AD remedy links the current joint install without installing it', () => {
     const section = flat(requiredSection(skill, titled(3, 'Verify agent-director is installed'), SKILL_FILE))
-    expect(section).toContain(`agent-director ${AGENT_DELIVERY_VERSION} or later for server start`)
+    expect(section).toContain(`agent-director ${CODEX_BOTS_VERSION} or later for server start`)
     expect(section).toContain('[Upgrading to per-Bot Agent Delivery]' + AGENT_DELIVERY_UPGRADE_LINK)
     expect(section).toContain('`install-cscb` skill')
     expect(section).toContain('A successful check with a note still does not admit server start')

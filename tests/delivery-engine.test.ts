@@ -2367,7 +2367,7 @@ describe('fresh send guards', () => {
       writeTranscript(oldPath, [{ ...promptEntry(partialReceiptSuffix),
         sessionId: location === 'prior session' ? 'prior-session' : p.row.session_id,
         timestamp: new Date(h.clock.now() - 1).toISOString() }])
-      if (location === 'prior session') p.row.prior_sessions = [{ jsonl_path: prior, session_id: 'prior-session' }]
+      if (location === 'prior session') p.row.prior_sessions = [{ recorded_at: '2026-05-24T12:00:00Z', jsonl_path: prior, session_id: 'prior-session' }]
       else { p.row.jsonl_path = ''; p.row.transcript_status = 'never_written' }
       await h.accept(partialReceiptText)
       await h.tick(); await h.advance(ENTER_DELAY_MS + DELIVERY_ROW_POLL_MS)
@@ -4984,7 +4984,7 @@ describe('b.cy9 round 2 receipt decision at a covered Launch', () => {
     test.each(['missing', 'malformed', 'unfinished', 'complete'] as const)(`engine repair 3: ${timing} requires every candidate (%s secondary)`, async mode => {
       const h = await fixture('engine', timing), ad = h.simulator()
       const secondary = join(h.engine!.root, 'secondary-candidate.jsonl')
-      h.row.prior_sessions = [{ session_id: 'saved-history', jsonl_path: secondary }]
+      h.row.prior_sessions = [{ recorded_at: '2026-05-24T12:00:00Z', session_id: 'saved-history', jsonl_path: secondary }]
       if (mode === 'malformed') fs.writeFileSync(secondary, '{broken\n')
       if (mode === 'unfinished') fs.writeFileSync(secondary, '{"unfinished":')
       if (mode === 'complete') writeTranscript(secondary, endedTurn())
