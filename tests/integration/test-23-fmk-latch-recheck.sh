@@ -2124,9 +2124,11 @@ p2_clearing_schedule() {
         || fail "part 2: fmk-texts.ts could not print latchRecheckRoundLine"
     wait_rounds "part 2" "${OI_KEY}" "$(matcher "${ROUND_END_HEAD[${OI_KEY}]}" "cleared (")" 1 $(( MIN_LATCHED_ROUNDS + 2 ))
     ROUND_END_MARK[${OI_KEY}]="$(ad_shim_mark)"
-    # Include reads started during the last still-latched round: a list can
-    # remain in flight across end_session and mark the now-absent process.
-    if ad_release_at_least 0.18.0; then PN_END_MARK="$(ad_shim_mark)"; fi
+    # Retain the complete shim prefix: a selecting read can start before
+    # any event-time mark and remain live across end_session. ad_mark_caller
+    # excludes only paired ends strictly before the tick; foreign callers
+    # and unknown ends must still defeat attribution. R4 is checked below.
+    if ad_release_at_least 0.18.0; then PN_END_MARK=0; fi
     wait_rounds "part 2" "${PN_KEY}" "${STILL_LINE[${PN_KEY}]}" $(( MIN_LATCHED_ROUNDS + 2 )) $(( MIN_LATCHED_ROUNDS + 2 ))
     step="part 2: the pane-not-found round's clearing event"
     n="$(count_log "${ROUND_HEAD[${PN_KEY}]}")"
@@ -2139,7 +2141,7 @@ p2_clearing_schedule() {
         # Keep that independent proof: ad_mark_caller drops other calls only
         # when a paired sidecar end upper bound is strictly before the tick
         # millisecond. Missing, late or same-ms ends stay conservative and
-        # can still defeat a sole-status proof. Keep the wide pre-wait mark.
+        # can still defeat a sole-status proof. Keep the complete prefix.
         PN_R4_STATUS="$(pn_attribution_start "${pn_end_reference}")" || exit 1
         PN_CLEAR_MS="$(date +%s%3N)"
     fi

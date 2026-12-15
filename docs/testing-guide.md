@@ -1151,6 +1151,31 @@ test-37/38 with the matching candidate runtime and client establish acceptance.
 
 ### Asynchronous AD recovery assertions
 
+Ordinary `ad_capture` makes one attempt, including dynamic argv and timed
+snapshot/readiness reads. `ad_capture_retry` explicitly opts into at most five
+attempts for `get`/`list`/`status`; its only script caller is Test 19's untimed
+`t19_row_get` snapshots.
+
+The opt-in retries only a nonzero exit with one valid stderr JSON envelope naming
+`ErrStoreBusy`, with 250 ms between attempts. Each attempt keeps separate
+`ad.N.out`/`ad.N.err` evidence; `AD_RC`, `AD_OUT` and `AD_ERR` describe the final
+attempt. Other verbs and errors are not retried.
+
+Test 73's `fixtures/busy-kill-resume-driver.ts` uses the same read/error/attempt
+limits and records every verbatim reply with a `late` flag. Timed callers supply
+an absolute monotonic deadline: no attempt starts at/after it, and retry sleeps
+are clamped to the remaining window.
+
+Setup waits recheck the deadline after each callback, and both observation phases
+accept only complete in-window samples. Verdicts use retained launch/watch,
+Result, take-in and wake evidence without fresh reads after the window; late
+replies, including a late Final or single-attempt `get-delivery`, are diagnostic
+only. Calls may finish after the deadline under their process timeout, without
+extending accepted evidence.
+
+The observer waits for the full requested duration before returning. Diagnostic
+force cannot start early or repair the original classification.
+
 - Test 18 keeps exact invocation correlation, record count, event/instance identity, `waiting` on every row, `allow_pending: false` and the final `ok`. Earlier refusals must be `ErrTmuxUnresponsive`, or `ErrSubmissionUnconfirmed` with exactly one CSCB reconnect `not_started` log fact for the same persona and text/Enter step. The fact must follow that AD result and its whole millisecond must precede the next key invocation; a fact cannot prove two refusals. This uses agent-director's **Manual input ownership** contract, not the error name alone. Accepted no-input refusals print `accepted busy-lock not_started` with the persona, zero-based record index and proving log line. Separate clause failures print violating records. Before scratch deletion, the failure hook writes the matched records, selected `T18_RECONNECT_*` window, complete AD trail, AD shim (and completion sidecar), tmux shim and server logs to `test-18-fmk-wedged.sh.log`; scheduler lane collection copies that log to `/out/test-results`. Unit source controls cover positive proof, missing/uncertain/foreign/duplicate/reused facts, old wrong refusals and every retained clause.
 
 - Before a harness resumes an ended row, wait with a bounded deadline until the old tmux session ID is gone and its pane pid is dead (a zombie counts as dead). AD refuses a resume as "still stopping" while that old life is exiting, even after its row reads `ended`.
@@ -1171,7 +1196,14 @@ test-37/38 with the matching candidate runtime and client establish acceptance.
 - A harness poll and CSCB's retry timer are independent observers. For a launch-timeout recovery assertion, identify CSCB's first own `waiting` observation, its matching persona retry and that retry's first owned row read. Require the condition to end within the existing bound after that read, whether the harness sees `waiting` earlier or later; a later read cannot hide a delayed condition end. Test 17's executable shell controls cover both observer orders and the recorded CI timing shapes.
 - An AD event's `caller_pid` names the AD CLI child. Match it to the shim's exact invocation PID and require the recorded CSCB parent, instance, operation, time window, event order and expected outcome. Use `ad_cscb_calls … with-pid` when that correlation is needed; its default projection stays six columns. For ordinary reconnect continuation, preserve the originating text and every generic text/Enter or validated no-input Enter refusal through the guarded successful Enter. Generic refusals leave plain intents and retry Enter without retyping; only native ambiguous input requires the separate held/no-further-keys control. Test 18's controls reject a server-PID match and unrelated children, including another child of the same server.
 - For timed-out launch recovery, calculate B from AD's `launch_started_at`, then audit actual retry starts, re-arms and the persona's owned AD calls. Bound each timer phase from the preceding re-arm and require a checked kill in the first eligible retry; fail immediately if that retry ends without one. A retry can cross B during an AD call; accepting its deferral requires the production rule's own before-B answer. A nominal schedule or broad final deadline cannot prove these properties. Test 26's executable controls cover a missed retry, launch-start offsets, calls crossing B and bounded jitter.
-- From agent-director 0.18.0, `status`, `get` and `list` run the find-missing checks on the rows they select, so a harness read can mark or note a row itself. Gate each such change with `ad_release_at_least 0.18.0` and keep the 0.17.x path as it was. A passive harness observation reads the store (`ad_store_peek`), not the CLI. The `ad.find_missing.tick` record names no caller, so attribute a mark with `ad_mark_caller`: it prints every call that could have made it, and the check must hold for each one under its required owner rule (test-23 relabel permits CSCB or its identified harness loop). Test-23 probes shim call PIDs before the relabel events and widens its physical bound to the line before the earliest possibly live call; only ESRCH proves a call absent, and zombies, reused PIDs and other probe errors are retained. The shim and probe share the container PID namespace, and the attributed tick cannot outlive its AD process; the excluded prefix is therefore finished before either worker ends. Its missing-tick timestamp bound stays at the relabel events. The main shim log retains only `call`, `fault` and stub `stop` records; optional process completions live separately in `<shim log>.ends` (schema in the shim header). Match an end to the original call's byte offset after its newline, PID, PPID and start. Remove a candidate only when its valid end upper bound is strictly before the start of the tick's millisecond (`end_us < tick_ms * 1000`). Equality, same-millisecond, later, missing or unusable ends retain it; read complete snapshots without waiting for an observer. Keep physical `<from-mark>` and start-time `<by>` bounds, verb/source/list fit and the non-CSCB ambiguity check. These comparisons assume one continuous shared kernel `CLOCK_REALTIME`, with no scenario clock steps. The pinned AD writes the attributed tick within the same CLI process lifetime, including its bounded in-process trail worker and shutdown drain; process termination, rather than result output, bounds completion. A pending row with no launch start is past its grace, and the next read marks it missing; CSCB meets that at once, without a launch-start-not-recorded latch; the relaunch may meet a leftover-session latch.
+- From agent-director 0.18.0, `status`, `get` and `list` run the find-missing checks on the rows they select, so a harness read can mark or note a row itself. Gate each such change with `ad_release_at_least 0.18.0` and keep the 0.17.x path as it was. A passive harness observation reads the store (`ad_store_peek`), not the CLI.
+- The `ad.find_missing.tick` record names no caller, so attribute a mark with `ad_mark_caller`: it prints every call that could have made it, and the check must hold for each one under its required owner rule (test-23 relabel permits CSCB or its identified harness loop).
+- Test-23 probes shim call PIDs before the relabel events and widens its physical bound to the line before the earliest possibly live call; only ESRCH proves a call absent, and zombies, reused PIDs and other probe errors are retained. The shim and probe share the container PID namespace, and the attributed tick cannot outlive its AD process; the excluded prefix is therefore finished before either worker ends. Its missing-tick timestamp bound stays at the relabel events.
+- The separate PN clearing assertion retains the complete shim prefix (`PN_END_MARK=0`), with no event-time lower cutoff; only exact paired ends strictly before the tick exclude otherwise matching candidates. Preserve its independent R4 status exclusion, tick/status order, sole-status alternative and no-intervening-state-write proof.
+- The main shim log retains only `call`, `fault` and stub `stop` records; optional process completions live separately in `<shim log>.ends` (schema in the shim header). Match an end to the original call's byte offset after its newline, PID, PPID and start.
+- Remove a candidate only when its valid end upper bound is strictly before the start of the tick's millisecond (`end_us < tick_ms * 1000`). Equality, same-millisecond, later, missing or unusable ends retain it; read complete snapshots without waiting for an observer.
+- Keep physical `<from-mark>` and start-time `<by>` bounds, verb/source/list fit and the non-CSCB ambiguity check. These comparisons assume one continuous shared kernel `CLOCK_REALTIME`, with no scenario clock steps.
+- The pinned AD writes the attributed tick within the same CLI process lifetime, including its bounded in-process trail worker and shutdown drain; process termination, rather than result output, bounds completion. A pending row with no launch start is past its grace, and the next read marks it missing; CSCB meets that at once, without a launch-start-not-recorded latch; the relaunch may meet a leftover-session latch.
 - After proving recovery starts in that retry, allow separate bounded checked-kill confirmation, fresh-launch and applied-`SessionStart` phases, plus timer stop where the leg requires it. Keep genuine create errors, no kill before the AD-based B, successful checked-kill evidence, fresh AD terminal evidence and an owned row read before relaunch, and the recovered session's exact hook identity. Production-path tests with modeled AD outcomes do not establish native hook behavior; test 26's Docker scenario owns that proof.
 
 **Shim process-exit evidence.** Every verb reaching the shim's normal exec path
@@ -2825,12 +2857,25 @@ every persona's membership-complete barrier before pushing work. Validate peer
 configurations through the production resolver, using distinct non-prefix keys
 for covered Test 21 and Test 28 peers.
 
-Lifecycle snapshots bind the authoritative get row to verified fixture process
-identity from guarded store/process/private-pane ownership evidence, appending
+Lifecycle snapshots require AD's own `process_liveness=alive` for the matching
+instance before checking identity. Each round uses one single-attempt
+`ad_capture get`, with at most 40 rounds and 250 ms between `unknown` answers.
+Dead, malformed/foreign rows and failed gets fail immediately; persistent unknown
+fails on round 40.
+
+This is an attempt bound, not a 10-second wall-clock deadline. AD calls also take
+time.
+
+Snapshots bind that authoritative row to verified fixture process identity from
+guarded store/process/private-pane ownership evidence, appending
 `fixture_process_identity`; PID is not an AD get field. Require matching
 instance/session/name, launch token, PID/start and pane identity; compare peers
-using the verified identity. The latch keeps its verified pre-fault baseline
-while the deliberate start-time fault is active.
+using the verified identity.
+
+Covered regression callers fail explicitly with
+`COVERED_LIFECYCLE_FAILURE`, including read, liveness and identity/ownership
+failures. The latch keeps its verified pre-fault baseline while the deliberate
+start-time fault is active.
 
 Suspension fixtures establish the recorded launch identity during setup:
 instance, native/tmux session, launch token, worker PID/start and pane PID/start/ID.
