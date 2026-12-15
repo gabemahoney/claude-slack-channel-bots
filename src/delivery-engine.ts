@@ -41,10 +41,17 @@ export interface DeliveryStatus {
   adWait?: string
   partialReceipt?: PartialReceiptEvidence
 }
+/** Persona-wide AD custody facts, independent of the target and Stall Head. */
+export interface CoveredDeliveryStatus {
+  covered?: boolean
+  awaitingTurnStart?: number
+  handoverInProgress: boolean | undefined
+}
 export type DeliveryTextRefusal =
   | { readonly kind: 'not_started'; readonly facts: Extract<SubmissionUnconfirmedFacts, { kind: 'not_started' }> }
   | { readonly kind: 'not-interactive' | 'row-absent' | 'invalid-flags' }
 export type DeliveryEngineEvent =
+  | { type: 'covered-status'; key: string; status: CoveredDeliveryStatus }
   | { type: 'poll'; key: string; seq: number; reason: DeliveryReason; detail?: DeliveryStallDetail; status?: DeliveryStatus }
   | { type: 'error'; key: string; seq: number; errorClass: DeliveryStallErrorClass }
   | { type: 'input-target-changed'; key: string; seq: number; part: number }
@@ -386,7 +393,17 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
     reportedPartials.add(identity)
     emit({ type: 'partial-receipt', key, ...s.partialReceipt })
   }
+  function reportCoveredStatus(key: string, s: State): void {
+    // Only existing row/Pair knowledge: this report makes no AD call and
+    // must precede every Head-specific guard, error or missing-Head return.
+    if (!s.row) return
+    emit({ type: 'covered-status', key, status: {
+      covered: s.row.busy_send === undefined ? undefined : isCoveredRow(s.row), awaitingTurnStart: s.row.delivery?.awaiting_turn_start,
+      handoverInProgress: covered.handoverInProgress(key),
+    } })
+  }
   function wait(key: string, s: State, reason: DeliveryReason): void {
+    reportCoveredStatus(key, s)
     const facts = stallStatus(key, s)
     reason = stallReason(s, facts, reason)
     s.reportWait = { reason }; s.reportRunObserved = true
@@ -402,6 +419,7 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
     s.reportRunObserved = true
     if (reason) s.reportWait = { reason, ...(detail ? { detail } : {}) }
     try {
+      reportCoveredStatus(key, s)
       refreshQueue(s)
       const stallHead = s.queue.items.get(s.queue.stallOpen[0]!)
       // No delivery executor exists behind a Post Hold. Reporting observes its

@@ -2413,6 +2413,14 @@ a restart. A warning can therefore remain unchanged if recovery was not observed
 before then or both correction attempts failed; requests already sent to Slack
 may still complete after cancellation.
 
+### Handover held
+
+- **Meaning:** `Handover held` names the persona, elapsed hold and currently held message count after a continuous `handover_in_progress` wait lasting more than about 15 minutes, while agent-director reports covered delivery and `delivery.awaiting_turn_start` greater than zero. Other waits and zero pending Turn Starts do not raise it. This is separate from **Delivery stuck**.
+- **Destinations:** The persona's notice destination and, when set, server-wide `box_admin_channel`. Both use that persona's Slack identity; invite its app to the box-admin channel. Identical channel destinations get one copy. A failed box-admin post retries independently without holding ordinary persona notices. The `persona-destination-failed` line names the failed channel and says `holding its box-admin notices and retrying with backoff`; fix the Slack error as for a normal destination.
+- **Fix (human only):** End this persona's Launch with `claude-slack-channel-bots clean_restart <persona>` (the notice supplies its key), or use `agent-director pause --instance-id cscb_<key>`, check that it ended, then `agent-director resume --instance-id cscb_<key> --delivery busy_send`. Named restart needs the running server's automatic restart enabled; with `session_restart_delay: 0`, use the agent-director steps. Keep queued messages; do not resend them.
+- **Clear:** One `Handover hold cleared` line goes to the same destination roles when the qualifying hold clears or the queue drains, only if an alert was raised. No repeat alert while the same hold continues; a later hold starts a new interval. Persona teardown and server shutdown forget the in-memory episode silently; a CSCB restart starts a new interval.
+- **Setting:** `box_admin_channel` is optional, server-wide only, and accepts a Slack channel ID starting `C` or `G`, never a channel name, user ID, `dm` or `null`. Confirm the edit and restart the server for it to take effect. Unset leaves only the persona destination.
+
 ### Delivery stuck
 
 This notice, including `covered-held`, is posted to the persona's
@@ -7567,6 +7575,7 @@ This is retained provenance, not an operator-supplied exception flag; only a con
 | `claude_director_poll_interval_ms has been renamed to agent_director_poll_interval_ms …` | Old key name. | Rename it. |
 | `personas is required: an array of persona entries, which may be empty.` / `personas must be an array, got <type>.` | Missing or wrong type. | Add `"personas": [ … ]`. |
 | Server-wide type and range errors: `<key> must be a non-negative number.`, `<key> is invalid. Allowed values are: ….`, `<key> must be a boolean.`, `<key> must be a non-empty string when set.`, `<key> must be a string when set.`, `<key> must be a positive integer (>= 1) when set.`, `agent_director_poll_interval_ms must be a positive integer in [200, 3600000].`, `agent_director_call_timeout_ms must be a positive integer in [1000, 3600000].`, `cron_table_path must be a non-empty string.`, `cron_log_path must be a non-empty string.` | A server-wide setting has the wrong type or is out of range. | Correct the named key. |
+| `box_admin_channel must be a Slack channel ID matching ^[CG][A-Z0-9]+$ when set.` | The optional server-wide alert channel is not a channel ID; the rejected value is never echoed. | Set a `C…` or `G…` channel ID, or remove the field; confirm the edit and restart the server. |
 | `channel_mode is invalid. Allowed values are: strict, open.` | Unsupported channel mode. | Use `"strict"` or `"open"`; absence defaults to strict. |
 
 ### Persona entries

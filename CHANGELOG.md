@@ -6,6 +6,8 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
 
 ## Unreleased
 
+- Added *Handover held*: one alert after a covered `handover_in_progress` wait with pending Turn Start lasts more than about 15 minutes, and a clear line afterward. Notices name the persona, hold duration, held count and human restart remedy. Optional server-wide `box_admin_channel` adds a second destination; unset keeps only the persona destination. See [Handover held](docs/troubleshooting.md#handover-held) (b.j75).
+
 - Release operators: scheduler bursts now run only through the exclusive batch kits. `sched-lanes` runs `test-1`, all 17 bursts and `test-31` last in one 5-CPU job; selected timing work uses `sel-bursts`. Finish old seventeen-burst-job run directories with their original kit.
 
   The AD gate uses one exclusive 5-CPU timing batch per release/role through one invocation-wide slot, checks actual exclusivity and retains up to 1 GiB of output. Timing qualification requires a complete runner SHA-256 in `REVIEWED_TIMING_RUNNER_SHA256`; supporting another runner requires full review and a hash update. Its approximate shard-choice estimate now includes serialized timing work.

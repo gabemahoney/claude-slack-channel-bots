@@ -1,3 +1,4 @@
+import { buildHandoverHoldNotice, buildHandoverHoldClearedNotice, HANDOVER_HOLD_ALERT_AFTER_MS } from '../src/delivery-notices.ts'
 import { CONFLICT_NOTICE_HUMAN_ONLY_LINE } from '../src/conflict-latch.ts'
 /**
  * notice-texts.test.ts — The notice catalogue: every exported catalogued notice
@@ -212,7 +213,7 @@ import {
   tmuxUnresponsiveRecoveryText,
   unclassifiedErrorAlertText,
 } from '../src/persona-episodes.ts'
-import { personaInstanceId, personaTmuxSessionName, renderPersonaRef, tmuxExactSessionTarget } from '../src/persona-identity.ts'
+import { personaKey, personaInstanceId, personaTmuxSessionName, renderPersonaRef, tmuxExactSessionTarget } from '../src/persona-identity.ts'
 import {
   formatPersonaNotice,
   PERSONA_TEARDOWN_NOTICE_ALL_CLEAR_AFTER,
@@ -1239,6 +1240,10 @@ const ABANDON_CONFIGURED_NAMES = [
 ]
 const RECONNECT_REFUSAL_NOTICE_CAUSES = ['pause_uncertain', 'exit_uncertain', 'pause_in_progress', 'not_waiting', 'turn_pending', 'unknown'] as const
 const NOTICE_CATALOGUE: readonly NoticeEntry[] = Object.freeze([
+  ...[PERSONA.name, 'Alpha "quoted"\n<name>&', ...ABANDON_CONFIGURED_NAMES.map(({ name }) => name)].flatMap((name, i) => [
+    entry('common', buildHandoverHoldNotice.name, `handover hold persona ${i}`, () => buildHandoverHoldNotice(name, HANDOVER_HOLD_ALERT_AFTER_MS + 1, 3), [`${escapeSlackControlCharacters(renderPersonaRef(name))} has been held`, `clean_restart ${personaKey(name)}`]),
+    entry('common', buildHandoverHoldClearedNotice.name, `handover clear persona ${i}`, () => buildHandoverHoldClearedNotice(name), [`— ${escapeSlackControlCharacters(name)} is no longer held`]),
+  ]),
   ...RECONNECT_REFUSAL_NOTICE_CAUSES.flatMap(cause => [PERSONA, { key: KEY }, { key: KEY, name: 'Alpha \"quoted\"\nname' }].map((persona, index) =>
     entry('common', 'buildCoveredReconnectRefusedNotice', `${cause} persona ${index}`,
       () => reconnectRefusalNotices.buildCoveredReconnectRefusedNotice?.(persona, cause) ?? ''))),
@@ -1329,6 +1334,7 @@ const GUARDED_IDS = ['common', 'routing', 'teardown', 'conflict', 'latch-recover
  * Each has a catalogue entry.
  */
 const NAMED_SLACK_NOTICES: readonly string[] = Object.freeze([
+  buildHandoverHoldNotice.name, buildHandoverHoldClearedNotice.name,
   'buildCoveredReconnectRefusedNotice',
   buildWedgeWarningText.name,
   'ONSET_TEMPLATES',

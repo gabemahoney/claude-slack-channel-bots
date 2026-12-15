@@ -137,6 +137,10 @@ export interface CoveredDelivery {
   abandon(key: string, seq: number): void
   /** Latest non-final AD wait for this target's current submission, reporting only. */
   adWait(key: string, item: QueueItem, part: number): string | undefined
+  /** Persona-wide reporting: any still-held Pair with this observed AD wait,
+   * including locally blocked Pairs and differing queue/Pair orders. Unknown
+   * attempts/missing Results yield undefined unless another Pair proves a hold. */
+  handoverInProgress(key: string): boolean | undefined
   /** Reporting only: this Head's own oldest Pair, never another item's wait. */
   headAdWait(key: string, item: QueueItem): string | undefined
   forget(key: string): void
@@ -176,6 +180,9 @@ function deliveryResult(value: unknown): BusyDeliveryResult | undefined {
 }
 interface CoveredPartState { after: number; retry: number }
 interface CoveredPairState {
+  /** Reporting only: last attempted AD observation, unknown until a Result.
+   * Never used as delivery acceptance proof or to authorize a call. */
+  handover?: boolean
   after: number; uncertainAfter: number; repeatAfter: number; unknown: boolean; repeats: number; checkedEpoch: number; repeatDisabled: boolean
   wait?: string; logged: Set<string>; notified: boolean
 }
@@ -425,6 +432,10 @@ export function createCoveredDelivery(deps: {
   async function result(input: CoveredDeliveryStep, intent: SubmittedRecord, r: BusyDeliveryResult): Promise<CoveredDeliveryAction> {
     checkDeliveryCurrent(input)
     const s = state(input.key), id = coveredPairId(intent), p = pairState(input.key, intent)
+    // A validated new Result can end a reporting hold even if its durable
+    // delivery transition later waits/fails. This retains no acceptance proof.
+    const wait = r.wait?.reason ?? r.reason
+    p.handover = r.final ? false : !wait || wait === 'unknown' ? undefined : wait === 'handover_in_progress'
     const safeNotStarted = r.class === 'not_started' && r.final && r.resend_safe && r.retry_with === 'new_id'
     observeAuditResult(input.key, intent, r.class === 'not_started')
     if (safeNotStarted) {
@@ -468,6 +479,7 @@ export function createCoveredDelivery(deps: {
   function holdUnknown(input: CoveredDeliveryStep, intent: SubmittedRecord, reason?: string): CoveredDeliveryAction {
     checkDeliveryCurrent(input)
     const p = pairState(input.key, intent)
+    p.handover = undefined
     p.wait = undefined; p.after = deps.now() + COVERED_DELIVERY_RETRY_MS
     if (reason !== undefined) {
       p.repeatDisabled = true
@@ -490,6 +502,7 @@ export function createCoveredDelivery(deps: {
         // A pre-dispatch row observation may have revoked predecessor proof.
         if (mayRepeat(input.key, intent) !== 'yes') throw new OwnRowSettleCancelled()
         const send_mode = coveredSendMode(input)
+        p.handover = undefined
         dispatched = true; p.repeats++
         log(input, intent, buildCoveredUnknownRepeatLog(intent.delivery_request_id, p.repeats), true)
         return c.sendKeys({ instance_id: intent.instance_id, text: input.item.fixed!.parts[intent.part - 1]!, send_mode,
@@ -522,6 +535,7 @@ export function createCoveredDelivery(deps: {
     // The next attempted observation supersedes acceptance proof even if the
     // call fails. The poll cooldown cannot authorize successor dispatch.
     s.proven.delete(coveredPairId(intent))
+    p.handover = undefined
     p.wait = undefined; p.uncertainAfter = p.after = deps.now() + COVERED_DELIVERY_POLL_MS
     let found: BusyDeliveryLookup
     try {
@@ -624,6 +638,7 @@ export function createCoveredDelivery(deps: {
       const answer = await input.call('send-keys', c => {
         checkDeliveryCurrent(input)
         if (!input.ready() || !allProven(key, intent)) throw new OwnRowSettleCancelled()
+        pairState(key, intent).handover = undefined
         const send_mode = coveredSendMode(input)
         dispatched = true
         return c.sendKeys({ instance_id: intent.instance_id, text: item.fixed!.parts[part - 1]!, send_mode,
@@ -793,6 +808,16 @@ export function createCoveredDelivery(deps: {
     adWait(key) {
       const pair = pairsFor(key).find(pairNeedsCompletion)
       return pair ? state(key).pairs.get(coveredPairId(pair.intent))?.wait : undefined
+    },
+    handoverInProgress(key) {
+      const s = states.get(key)
+      let unknown = false
+      for (const pair of pairsFor(key).filter(pairHasCustody)) {
+        const observed = s?.pairs.get(coveredPairId(pair.intent))?.handover
+        if (observed === true) return true
+        if (observed === undefined) unknown = true
+      }
+      return unknown ? undefined : false
     },
     headAdWait(key, item) {
       if (coveredItemBlocked(item)) return undefined

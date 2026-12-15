@@ -59,6 +59,7 @@
  *                state dir's old files are untouched. The value is true,
  *                false, an integer, or else a string; a later key replaces an
  *                earlier one. Refused (exit 1): personas, channel_mode,
+ *                box_admin_channel (0.18.0 does not support it),
  *                test_timer_overrides, the removed allow_invited_channels,
  *                invited and claude_director_poll_interval_ms, a key the
  *                current loader does not have, and a key the case's own

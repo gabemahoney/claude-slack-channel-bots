@@ -522,6 +522,7 @@ export const PERSONA_EPISODE_KINDS = [
   'ad-input-unconfirmed', 'ad-delivery-unconfirmed',
   'message-not-saved',
   'delivery-stuck',
+  'handover-hold',
   'messages-waiting',
   PERSONA_EPISODE_KIND_CONFLICT,
   PERSONA_EPISODE_KIND_UNUSABLE_RECORDED_NAME,
@@ -565,7 +566,7 @@ export type PersonaEpisodesClock = PersonaConnectionClock
  * raised during a persona teardown carries its entry's class
  * (`persona-kill-survivor`).
  */
-export type PersonaEpisodeSinkOptions = Pick<PersonaNoticeOptions, 'teardownEntryClass' | 'personaRef' | 'tracking'>
+export type PersonaEpisodeSinkOptions = Pick<PersonaNoticeOptions, 'teardownEntryClass' | 'personaRef' | 'tracking' | 'boxAdmin'>
 
 /**
  * Receives each notice to post: the persona key, the notice body and its
