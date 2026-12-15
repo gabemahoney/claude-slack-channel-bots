@@ -128,6 +128,7 @@ export type DepRead<T> =
   | {
       readonly ok: false
       readonly error: string
+      readonly code?: string
     }
 
 /** A `/proc` read for one PID: its value, the PID gone, or another failure on one line. */
@@ -247,6 +248,10 @@ export interface RunnerDeps {
   readonly readPasswordFile: () => DepRead<string>
   /** One file of one cgroup, by its path below the cgroup-namespace root as `/proc/<pid>/cgroup` gives it (`/` for the root itself); one read per file. */
   readonly readCgroupFile: (cgroupPath: string, fileName: string) => DepRead<string>
+  /** Raw `/proc/self/cgroup`; optional for constructed namespace-root dependencies. */
+  readonly readSelfCgroup?: () => DepRead<string>
+  /** Lazy pod directory owned by this runner binding and shared by all its memory readers. */
+  readonly readPodCgroupPath?: () => ReadingResult<string>
   /** A PID's command line as its argument list. */
   readonly readProcCmdline: (pid: number) => ProcRead<readonly string[]>
   /** A PID's working-directory link. */
@@ -289,7 +294,7 @@ const CGROUP_V2_LINE_PREFIX = '0::'
 export function createRealRunnerDeps(): RunnerDeps {
   const uid = process.getuid?.()
   if (uid === undefined) throw new Error('ci-run: this platform gives no user ID')
-  return {
+  return createPodCgroupBinding<RunnerDeps>({
     fetchAd: fetchReleasedAd,
     readAdBaseRecord: imageId => readRealAdBaseRecord(imageId),
     spawn: safeRunnerSpawn,
@@ -304,6 +309,7 @@ export function createRealRunnerDeps(): RunnerDeps {
     worktreeRoot: resolve(import.meta.dir, '..'),
     readPasswordFile: () => readTextFile(REAL_PASSWORD_FILE),
     readCgroupFile: readRealCgroupFile,
+    readSelfCgroup: () => readTextFile(join(REAL_PROC_ROOT, 'self', 'cgroup')),
     readProcCmdline: (pid) => readProc(pid, 'cmdline', cmdlineArguments),
     readProcCwd: (pid) => readProcLink(pid, 'cwd'),
     readProcCgroup: (pid) => readProcCgroupLine(pid),
@@ -326,7 +332,7 @@ export function createRealRunnerDeps(): RunnerDeps {
     writeStderr: (text) => {
       writeSync(2, text)
     },
-  }
+  })
 }
 
 /** Real inspection crosses the sanitizer before selecting runner fields. */
@@ -407,7 +413,7 @@ function readTextFile(path: string): DepRead<string> {
   try {
     return { ok: true, value: readFileSync(path, 'utf-8') }
   } catch (err) {
-    return { ok: false, error: dependencyErrorText(err) }
+    return { ok: false, error: dependencyErrorText(err), code: errnoCode(err) }
   }
 }
 
@@ -7331,7 +7337,7 @@ export type ReadingResult<T> =
 
 /** The pod's memory: L and W with its parts. */
 export interface PodMemory {
-  /** L: the namespace root's `memory.max`, in bytes. */
+  /** L: the selected pod cgroup's `memory.max`, in bytes. */
   readonly limitBytes: number
   /** W with anon and active page cache; the rest is `workingSetRestBytes`. */
   readonly workingSet: WorkingSetReading
@@ -7435,32 +7441,74 @@ function podFileWhat(fileName: string): string {
   return `the pod's ${fileName}`
 }
 
-/**
- * L: the cgroup-namespace root's `memory.max` in bytes. `max`,
- * an empty file or text that is not a whole number is a failed reading. Only
- * the root is read, never a cgroup on the runner's own path.
- */
-export function readPodLimit(deps: Pick<RunnerDeps, 'readCgroupFile'>): ReadingResult<number> {
-  const what = podFileWhat(CGROUP_MEMORY_MAX_FILE)
-  const text = readCgroupText(deps, CGROUP_NAMESPACE_ROOT_PATH, CGROUP_MEMORY_MAX_FILE, what)
-  if (!text.ok) return text
-  if (text.value.trim() === CGROUP_NO_LIMIT_WORD) return readingFailure(what, `no limit is set (${CGROUP_NO_LIMIT_WORD})`)
-  const parsed = parseCgroupWholeNumber(text.value)
-  return parsed.ok ? { ok: true, value: parsed.value } : readingFailure(what, parsed.error)
+type PodCgroupDeps = Pick<RunnerDeps, 'readCgroupFile' | 'readPodCgroupPath'>
+
+/** Owns one lazy selection; callers carry this returned binding through every memory read. */
+export function createPodCgroupBinding<T extends Pick<RunnerDeps, 'readCgroupFile' | 'readSelfCgroup'>>(deps: T): T & { readonly readPodCgroupPath: () => ReadingResult<string> } {
+  let selected: ReadingResult<string> | undefined
+  return {
+    ...deps,
+    readPodCgroupPath: () => selected ??= resolvePodCgroupPath(deps),
+  }
+}
+
+function podCgroupPath(deps: PodCgroupDeps): ReadingResult<string> {
+  return deps.readPodCgroupPath?.() ?? { ok: true, value: CGROUP_NAMESPACE_ROOT_PATH }
+}
+
+function resolvePodCgroupPath(deps: Pick<RunnerDeps, 'readCgroupFile' | 'readSelfCgroup'>): ReadingResult<string> {
+  // Constructed dependencies without a self-membership reader retain their namespace-root layout.
+  if (!deps.readSelfCgroup) return { ok: true, value: CGROUP_NAMESPACE_ROOT_PATH }
+  const rootLimit = deps.readCgroupFile(CGROUP_NAMESPACE_ROOT_PATH, CGROUP_MEMORY_MAX_FILE)
+  let result: ReadingResult<string> = { ok: true, value: CGROUP_NAMESPACE_ROOT_PATH }
+  if (!rootLimit.ok) {
+    const rootFile = join(REAL_CGROUP_ROOT, CGROUP_MEMORY_MAX_FILE)
+    if (rootLimit.code !== 'ENOENT') result = readingFailure(podFileWhat(CGROUP_MEMORY_MAX_FILE), `${rootFile}: ${rootLimit.error}`)
+    else {
+      const selfFile = join(REAL_PROC_ROOT, 'self', 'cgroup')
+      const self = deps.readSelfCgroup()
+      const line = self.ok ? self.value.replace(/\n$/, '') : ''
+      const path = line.startsWith(CGROUP_V2_LINE_PREFIX) ? line.slice(CGROUP_V2_LINE_PREFIX.length) : ''
+      result = !self.ok ? readingFailure(podFileWhat(CGROUP_MEMORY_MAX_FILE), `${rootFile} absent; ${selfFile}: ${self.error}`)
+        : !isContainedCgroupPath(path) || /[\r\n\0]/.test(path)
+          ? readingFailure(podFileWhat(CGROUP_MEMORY_MAX_FILE), `${rootFile} absent; ${selfFile}: expected one 0:: line with a path contained in ${REAL_CGROUP_ROOT}`)
+          : { ok: true, value: path }
+    }
+  }
+  return result
 }
 
 /**
- * W with its parts, from the cgroup-namespace root: W is
+ * L: the selected pod cgroup's `memory.max` in bytes. The namespace root
+ * takes priority; only its absent limit enables the own-cgroup fallback.
+ * `max`, empty or malformed limits refuse; ancestors are never walked.
+ */
+export function readPodLimit(deps: PodCgroupDeps): ReadingResult<number> {
+  const cgroup = podCgroupPath(deps)
+  if (!cgroup.ok) return cgroup
+  const what = podFileWhat(CGROUP_MEMORY_MAX_FILE)
+  const path = join(REAL_CGROUP_ROOT, cgroup.value, CGROUP_MEMORY_MAX_FILE)
+  const text = readCgroupText(deps, cgroup.value, CGROUP_MEMORY_MAX_FILE, what)
+  if (!text.ok) return readingFailure(what, `${path}: ${text.error}`)
+  if (text.value.trim() === CGROUP_NO_LIMIT_WORD) return readingFailure(what, `${path}: no limit is set (${CGROUP_NO_LIMIT_WORD})`)
+  const parsed = parseCgroupWholeNumber(text.value)
+  return parsed.ok ? { ok: true, value: parsed.value } : readingFailure(what, `${path}: ${parsed.error}`)
+}
+
+/**
+ * W with its parts, from the same selected pod directory as L: W is
  * `memory.current` minus `inactive_file`, never below 0; its parts are `anon`
  * and `active_file`. The gate also reads shmem and the anon/unevictable LRU
  * counters. Each missing or garbled file or `memory.stat` key is a
  * failed reading naming it.
  */
-export function readPodWorkingSet(deps: Pick<RunnerDeps, 'readCgroupFile'>): ReadingResult<WorkingSetReading> {
+export function readPodWorkingSet(deps: PodCgroupDeps): ReadingResult<WorkingSetReading> {
+  const cgroup = podCgroupPath(deps)
+  if (!cgroup.ok) return cgroup
   const statWhat = podFileWhat(CGROUP_MEMORY_STAT_FILE)
-  const current = readCgroupNumber(deps, CGROUP_NAMESPACE_ROOT_PATH, CGROUP_MEMORY_CURRENT_FILE, podFileWhat(CGROUP_MEMORY_CURRENT_FILE))
+  const current = readCgroupNumber(deps, cgroup.value, CGROUP_MEMORY_CURRENT_FILE, podFileWhat(CGROUP_MEMORY_CURRENT_FILE))
   if (!current.ok) return current
-  const stat = readCgroupText(deps, CGROUP_NAMESPACE_ROOT_PATH, CGROUP_MEMORY_STAT_FILE, statWhat)
+  const stat = readCgroupText(deps, cgroup.value, CGROUP_MEMORY_STAT_FILE, statWhat)
   const bytes = workingSetBytes(current, stat, statWhat)
   if (!bytes.ok) return bytes
   const anon = keyedCgroupNumber(stat, STAT_ANON_KEY, statWhat)
@@ -7490,7 +7538,7 @@ export function readPodWorkingSet(deps: Pick<RunnerDeps, 'readCgroupFile'>): Rea
 }
 
 /** L and W with its parts; the first failed reading, L's first, when any fails. */
-export function readPodMemory(deps: Pick<RunnerDeps, 'readCgroupFile'>): ReadingResult<PodMemory> {
+export function readPodMemory(deps: PodCgroupDeps): ReadingResult<PodMemory> {
   const limit = readPodLimit(deps)
   if (!limit.ok) return limit
   const workingSet = readPodWorkingSet(deps)
@@ -7634,7 +7682,7 @@ export type ReservationReader = (lockDir: string) => ReservationListing
  * activity is added beside them when composes the step.
  */
 export interface AdmissionReadings {
-  /** L: the cgroup-namespace root's `memory.max`, in bytes. */
+  /** L: the selected pod cgroup's `memory.max`, in bytes. */
   readonly podLimitBytes: number
   /** W split into anon and active page cache (the rest is `workingSetRestBytes`): the run's "before" reading, which the memory guard records and the results show. */
   readonly beforeWorkingSet: WorkingSetReading
@@ -7649,7 +7697,7 @@ export interface AdmissionReadings {
 /** What the readings step reads through. */
 export interface AdmissionReadingsInput {
   /** The cgroup reads (pod memory, container memory) and the volume read. */
-  readonly deps: Pick<RunnerDeps, 'readCgroupFile' | 'readProcCgroup' | 'readVolume'>
+  readonly deps: Pick<RunnerDeps, 'readCgroupFile' | 'readPodCgroupPath' | 'readProcCgroup' | 'readVolume'>
   /** The docker context the container list spawns with. */
   readonly docker: DockerContext
   /** The run directory, which step 1 made. */
@@ -9045,7 +9093,7 @@ export interface WatchdogShard {
 export type RunningShardsProvider = () => readonly WatchdogShard[]
 
 /** What the watchdog reads through: the clock and timers, the cgroup and `/proc` reads, and the `/ci-live` detector's inputs. */
-export type MemoryWatchdogDeps = Pick<RunnerDeps, 'clock' | 'readCgroupFile' | 'readProcCgroup' | 'env' | 'uid' | 'readProcCmdline' | 'readProcCwd'>
+export type MemoryWatchdogDeps = Pick<RunnerDeps, 'clock' | 'readCgroupFile' | 'readPodCgroupPath' | 'readProcCgroup' | 'env' | 'uid' | 'readProcCmdline' | 'readProcCwd'>
 
 /** What a memory watchdog is built from. */
 export interface MemoryWatchdogOptions {

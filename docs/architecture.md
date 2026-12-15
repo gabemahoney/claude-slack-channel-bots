@@ -5883,8 +5883,13 @@ no release gate. Commands and operational limits live in the
 
 ### Host resource admission
 
-The host runner `scripts/ci-run.ts` reads the cgroup-namespace root under its
-shared admission lock. Admission and the 30 s memory watchdog both use
+The host runner `scripts/ci-run.ts` selects `/sys/fs/cgroup` under its shared
+admission lock. Only an absent root `memory.max` enables the fallback to
+the runner's own cgroup from one v2 `/proc/self/cgroup` line. The path must
+stay under `/sys/fs/cgroup`; no ancestor search is made, and `max` still
+refuses admission. The selected directory is retained for the runner binding,
+so the limit, `memory.current` and `memory.stat` agree across admission and
+later samples. Admission and the 30 s memory watchdog both use
 `nonReclaimableMemoryBytes`: the larger of `anon + shmem` and
 `active_anon + inactive_anon + unevictable` from `memory.stat`.
 

@@ -784,14 +784,18 @@ finishing a track or releasing the login lease does not free that capacity
 early. Track A's freedom from the login lease does not waive CPU, memory,
 disk, ownership or performance-guard checks.
 
-**Pod memory.** The pod figures come from the cgroup-namespace root, never
-from a cgroup on the runner's own path:
+**Pod memory.** The pod figures use `/sys/fs/cgroup` when its `memory.max`
+exists. Only when that file is absent, the runner selects its own cgroup
+from the single v2 membership line in `/proc/self/cgroup`, contained under
+`/sys/fs/cgroup`. Admission and later memory samples share that directory;
+ancestors are never searched. Missing, unreadable or malformed readings
+refuse the run with the path tried.
 
 | Figure | What it is |
 |---|---|
-| L, the pod limit | The root's `memory.max`. A root with no limit (`max`) is a failed reading, and the run is refused |
-| U, the pod non-reclaimable memory | The larger of `anon + shmem` and `active_anon + inactive_anon + unevictable` from the root's `memory.stat`. Admission and the memory watchdog use this figure |
-| W, the diagnostic pod working set | The root's `memory.current` minus the `inactive_file` value of its `memory.stat`, never below 0. Messages split it into anon (`anon`), active page cache (`active_file`) and the rest |
+| L, the pod limit | The selected directory's `memory.max`. No limit (`max`) is a failed reading, and the run is refused |
+| U, the pod non-reclaimable memory | The larger of `anon + shmem` and `active_anon + inactive_anon + unevictable` from the selected directory's `memory.stat`. Admission and the memory watchdog use this figure |
+| W, the diagnostic pod working set | The selected directory's `memory.current` minus the `inactive_file` value of its `memory.stat`, never below 0. Messages split it into anon (`anon`), active page cache (`active_file`) and the rest |
 | A container's memory | Its working set (`memory.current` minus `inactive_file`, never below 0) from its own cgroup, found from the container itself |
 
 U excludes reclaimable file cache, including active page cache. The two
