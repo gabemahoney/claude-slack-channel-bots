@@ -39,7 +39,7 @@
  * recorded, or on another key's row.
  *
  * {@link decideOwnRowRead} answers these decisions for one read; it latches
- * and clears nothing itself. It takes a `get` row, a `list` row or a `status`
+ * and clears nothing itself. It takes a `get` row, an enriched sweep row or a `status`
  * result ({@link RowReadRow}); a `status` result is P's own row by the
  * address the read used, so its caller gives it the id `cscb_<key>`. The
  * session manager's shared own-row read (`readPersonaOwnRow`,
@@ -60,9 +60,9 @@
  * poller's `list` and `get` or at the JSONL persistence safeguard's `get`,
  * which are not sites.
  *
- * A `list` row (the start sweep's) has the same shape
- * ({@link RowReadRow}), so the decisions, the clear included, answer for a
- * listed own row as for a `get` row. The CLI precheck latches
+ * The start sweep enriches applied own rows from `list` with Full Row `get`
+ * details before these decisions ({@link RowReadRow}), so the decisions,
+ * the clear included, answer for an enriched own row as for a `get` row. The CLI precheck latches
  * nothing and never acts on a clear decision: the CLI installs no store and
  * never writes the retired-key record.
  *
@@ -110,11 +110,12 @@ export const RETIRED_ENTRY_CLEARING_STATES: ReadonlySet<RowReadState> = new Set<
 )
 
 /**
- * What the decision reads of a row: the fields a `get` result, a `list` row
- * and a `status` result (given P's own id by its caller) carry.
- * `liveness_note` is the client's free text, absent from a `status`
- * result; `launch_started_at` is the raw launch start, shown on `pending`
- * rows only.
+ * What the decision reads of a row: identity and state are Light Row `list`
+ * facts; the start sweep's Full Row `get` enrichment supplies `liveness_note`
+ * and `launch_started_at`. A `status` result (given P's own id by its caller)
+ * carries the launch start but no liveness note. `liveness_note` is the
+ * client's free text; `launch_started_at` is the raw launch start, shown on
+ * `pending` rows only.
  */
 export interface RowReadRow {
   readonly instance_id: string

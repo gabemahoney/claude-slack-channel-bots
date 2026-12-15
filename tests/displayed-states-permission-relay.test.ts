@@ -41,6 +41,7 @@ import { personaInstanceId, personaKey } from '../src/persona-identity.ts'
 import { getClient, resetClientForTests, setClient } from '../src/agent-director-client.ts'
 import { _resetOutageState, initOutageState } from '../src/outage-state.ts'
 import {
+  cannedListResult,
   cannedGetResult,
   cannedGetPermissionResponse,
   cannedListRow,
@@ -103,7 +104,7 @@ function makeDisplayedStateClient() {
     list: async (params: ListParams) => {
       listCalls.push(params)
       const rows = [...spawns.values()].map((spawn) => cannedListRow({ state: spawn.listed ?? spawn.shown, agent: A.agent }, A, personaDir))
-      return { spawns: listByDisplayedState(rows, params) }
+      return cannedListResult({ spawns: listByDisplayedState(rows, params) })
     },
   })
 }

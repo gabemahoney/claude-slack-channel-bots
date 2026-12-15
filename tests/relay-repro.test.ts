@@ -1,4 +1,4 @@
-import { cannedDecideResult } from './test-helpers/agent-director-stub.ts'
+import { cannedListResult, cannedDecideResult } from './test-helpers/agent-director-stub.ts'
 /**
  * relay-repro.test.ts — component 3 capstone acceptance scenario.
  *
@@ -178,9 +178,9 @@ describe('capstone — two-row plural projection end-to-end', () => {
       { token: TOK_B, req_id: 2, tool_name: 'Edit', tool_input: JSON.stringify({ file_path: '/etc/hosts' }) },
     ]
 
-    const listResult: ListResult = {
+    const listResult: ListResult = cannedListResult({
       spawns: [cannedListRow({ state: 'check_permission' }, personas[0]!, tempDir)],
-    }
+    })
 
     const decideCalls: DecideParams[] = []
     const getPermissionCalls: GetPermissionParams[] = []

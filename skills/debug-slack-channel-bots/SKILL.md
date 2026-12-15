@@ -3611,9 +3611,9 @@ too; see [Clearing a hold by hand: `clear-latch`](#clearing-a-hold-by-hand-clear
 
 | Notice | `<reason>` | Why | What to do |
 |---|---|---|---|
-| *Waiting on a prompt* | `blocked-on-prompt` | AD reports `ask_user` or `check_permission` (or, on agent-director 0.16 and 0.17.0, `needs_intelligence`); an outcome-only probe can route GONE/absent results to recovery. CSCB does not inspect the prompt. | With the operator's say-so, attach (`tmux attach -t =slack_bot_<key>`) and answer it, or answer its Slack permission post. Reconnect waits for AD `waiting` and local safety guards. |
+| *Waiting on a prompt* | `blocked-on-prompt` | AD reports `ask_user` or `check_permission`; an outcome-only probe can route GONE/absent results to recovery. CSCB does not inspect the prompt. | With the operator's say-so, attach (`tmux attach -t =slack_bot_<key>`) and answer it, or answer its Slack permission post. Reconnect waits for AD `waiting` and local safety guards. |
 | *Not connected* | `auto-restart-disabled` | `session_restart_delay` is 0, so nothing will reconnect it. The notice says why it isn't connected (list below). | With the operator's say-so, attach, deal with anything on screen and type `/mcp reconnect slack-channel-router`, or restart the server. |
-| *Not connected* | `unproven-idle` | The row still reads `working` (or, on agent-director 0.16 and 0.17.0, `idle_screen`) after 10 min of deferrals. CSCB waits for AD to report `waiting`; quiet terminal output cannot override it. | With the operator's say-so, inspect the instance and let its turn finish. If AD remains `working` (or `idle_screen`) while it is visibly idle, reconnect manually or restart the server and report the stale AD state. |
+| *Not connected* | `unproven-idle` | The row still reads `working` after 10 min of deferrals. CSCB waits for AD to report `waiting`; quiet terminal output cannot override it. | With the operator's say-so, inspect the instance and let its turn finish. If AD remains `working` while it is visibly idle, reconnect manually or restart the server and report the stale AD state. |
 
 Uncovered deferred reconnects retry under AD waiting/refusals and local
 guards when there is no recorded AD uncertainty. Ordinary in-flight work
@@ -3637,7 +3637,7 @@ The *Not connected* notice gives one of these causes:
 | Cause in the notice | When |
 |---|---|
 | `its connection has been down on two health checks in a row` | The health check found the instance alive but not connected twice in a row. |
-| `it moved to state <state> while CSCB waited to reconnect it` | At its launch, the row moved to `pending` instead of finishing its turn. A move to `ask_user` or `check_permission` (or, on agent-director 0.16 and 0.17.0, `needs_intelligence`) posts *Waiting on a prompt* instead. |
+| `it moved to state <state> while CSCB waited to reconnect it` | At its launch, the row moved to `pending` instead of finishing its turn. A move to `ask_user` or `check_permission` posts *Waiting on a prompt* instead. |
 | `agent-director could not report its state when CSCB stopped waiting for it, 10 min after launching it` | The launch waited 10 minutes and agent-director couldn't answer at the end. |
 | `its agent-director row still read <state> 10 min after launch, and CSCB found no proof it was idle` | The launch waited 10 minutes and AD still did not report `waiting`. A `working` row gets the `unproven-idle` notice. |
 
@@ -3653,8 +3653,6 @@ agent-director get --instance-id cscb_<key>
 `jsonl_path`: the transcript the server reads (below).
 
 ### A row that reads `working` while the instance sits idle
-
-On agent-director 0.16 and 0.17.0, `agent-director get`, `status` and `list` can show a row as `idle_screen` when its raw state is `working`. CSCB reads it as `working`, so its log lines and notices name `working`. agent-director 0.17.1 keeps `working` in the state and reports `idle_screen` beside it, in a field CSCB does not read.
 
 Reconnect uses AD state alone. While AD reports `working`, the server defers;
 only fresh AD `waiting` plus local guards authorizes reconnect text and Enter.
@@ -3776,7 +3774,7 @@ Nothing is typed into the row either way.
 | `[slack] No kill before the launch for persona=<key> — its liveness read found <the row ended or the row missing or no row (ErrSpawnNotFound) or no row state>: no kill is sent for a row just read finished or gone, which proves nothing about a worker, and a launch that started since that read is not the one it saw; the launch carries no verdict` | A restart's first check found the persona's row finished or gone, so the server launches it with no kill first: the server never kills a row it has just read ended or missing. `Relaunching session for persona=<key> cwd="<path>" — kill: none` follows. Nothing to do; this is a normal restart. If the launch then meets a running or starting row, someone launched the persona since the check (see `spawnForPersona` lines); nothing of theirs is killed. |
 | `[slack] spawnForPersona: "<name>" (key=<key>) reads <state> but <found>: <error> — reconciling its row before deciding (read-pane class=<CLASS>)` | At a start or relaunch: `<found>` is `agent-director's read-pane found no pane of its launch` (no screen of its session) or `its agent-director row was absent at the pane read` (no row). The sweep runs; if it marks the row dead, `spawnForPersona: dead session for "<name>" (key=<key>) (state=<state>) — <evidence>…; recovering via resume/fresh-spawn` follows and the persona is resumed or spawned fresh. `<evidence>` is `cause=prompt-row-ladder-gone: dead evidence (GONE-based)` after no screen of its session, `cause=row-absent: not dead evidence` after no row. |
 | `[slack] spawnForPersona: "<name>" (key=<key>) reads <state> and reading its pane failed: <error> — <why>; no action (read-pane class=<CLASS>)` | At a start or relaunch, agent-director couldn't read the screen: `<why>` is `taken as alive (no proof the session is gone)` (`<CLASS>` such as `UNAVAILABLE` or `CONFIG`, or an answer the server doesn't handle) or `tmux is not available` (`<CLASS>` `ENVIRONMENT`). The launch leaves the prompt as it is; if the persona stays disconnected, the health check's reconnects report or recover it as above. If it repeats, see [agent-director refuses a persona: it is retried on its own](#agent-director-refuses-a-persona-it-is-retried-on-its-own). |
-| `[slack] spawnForPersona: "<name>" (key=<key>): <found>, but its row still reads <state> after the findMissing sweep — no action; the health check's restart retries it` | `<found>` is `agent-director's read-pane found no pane of its launch` when no screen of its session was found, or `its agent-director row was absent at the pane read` when the row was gone at the read. agent-director didn't reap the row yet (`could not be read` instead when it couldn't report it). The health check retries. With `session_restart_delay` 0 the line ends `session_restart_delay is 0, so nothing retries it before the next server start`: once `agent-director get --instance-id cscb_<key>` shows the row `missing` or `ended`, restart the server, with the operator's say-so. If the row never leaves `ask_user` or `check_permission` (or, on agent-director 0.16 and 0.17.0, `needs_intelligence`), report it as an agent-director bug. |
+| `[slack] spawnForPersona: "<name>" (key=<key>): <found>, but its row still reads <state> after the findMissing sweep — no action; the health check's restart retries it` | `<found>` is `agent-director's read-pane found no pane of its launch` when no screen of its session was found, or `its agent-director row was absent at the pane read` when the row was gone at the read. agent-director didn't reap the row yet (`could not be read` instead when it couldn't report it). The health check retries. With `session_restart_delay` 0 the line ends `session_restart_delay is 0, so nothing retries it before the next server start`: once `agent-director get --instance-id cscb_<key>` shows the row `missing` or `ended`, restart the server, with the operator's say-so. If the row never leaves `ask_user` or `check_permission`, report it as an agent-director bug. |
 | `[slack] <prefix>: reading the row of <persona> after the findMissing sweep failed: <error>` | After the sweep, the read of the prompt row's state failed (`<error>` is `ErrSpawnNotFound` when the row is gone). `<prefix>` is `spawnForPersona: prompt row` (a start or relaunch, with `<persona>` `"<name>" (key=<key>)`: it does nothing, and the `could not be read` line above follows) or `reconnectSession: prompt row` (the health check's reconnect, with `<persona>` `persona=<key>`: it holds back again, and a later attempt retries). If it repeats, see [agent-director can't report a persona's state](#agent-director-cant-report-a-personas-state). |
 
 ### A persona whose recovery is slow
@@ -3974,8 +3972,9 @@ agent-director list --tmux-session-name slack_bot_<key>
 ```
 
 The `get` shows the row's state and its launch start; `list` (on the
-command line; over MCP it ignores this filter) shows which rows record the
-session name. To see whether a session of the persona is there, use the
+command line; over MCP it ignores this filter) selects IDs/states by the
+recorded session name without returning that field. Use `get` on a selected
+ID for session details. To see whether a session of the persona is there, use the
 one-line `read-pane` check under [Listing instances](#listing-instances),
 with both of its caveats: a pane can be a single leftover's, and
 `ErrTmuxCaptureFailed` does not prove the worker gone.
@@ -4243,7 +4242,8 @@ agent-director: an answer in time shows that tmux answers, and
 `ErrTmuxUnresponsive` or `ErrCallTimeout` shows it still doesn't. It never
 shows whose a session is (see its caveats under
 [Listing instances](#listing-instances)): ownership comes from
-agent-director's row (the `get` and `list` above), so never act on a session
+agent-director's row: `list` discovers its ID/state and `get` supplies its
+details, so never act on a session
 because of it.
 
 A command that hangs or times out points at the host (its load, or the tmux
@@ -4303,8 +4303,8 @@ The server met one of two things:
   idle, or right after the server's own `find-missing` run listed the
   persona's row as unverified (one logical read using the
   [settle qualification](#a-persona-posts-a-held-launch-start-not-recorded-notice)), or when
-  a server start listed its agent-director instances before its clean-up of
-  old ones. This is the "Conflicting labels" case below.
+  a server start read its own row with `get` after listing its agent-director
+  instances, before its clean-up of old ones. This is the "Conflicting labels" case below.
 
 A confirmed change's teardown of the persona (a removal, or the old half
 of a destructive change) holds nothing: when its kill meets a session
@@ -4593,9 +4593,10 @@ notice names. This skill describes no step of it and takes none; no bot acts
 on the notice, including a persona that sees the post. Never act on the
 named session, and never on one of the two sessions that must not be ended.
 
-**Read-only checks only.** The notice's own check shows which agent-director
-rows record the session name. Run it on the command line; over MCP, `list`
-ignores this filter:
+**Read-only checks only.** The notice's own check selects agent-director
+IDs/states by recorded session name without returning that field. Read a
+selected row's details with `agent-director get --instance-id <instance_id>`.
+Run the filter on the command line; over MCP, `list` ignores it:
 
 ```sh
 agent-director list --tmux-session-name '<name>'
@@ -4688,7 +4689,7 @@ grep -h -E 'conflict-latch: (persona=ops_bot |re-check .*\(key=ops_bot\) )|latch
 | `[slack] latch-recheck: not launching "<name>" (key=<key>) — its working directory "<D>" is held for an old life that may still be running (…); waiting on it, its retry timer is not armed: it is latched, and its latch re-check retries it; no agent-director call (sequence-waiting)` | The check made no launch this time: an old instance may still be running in the persona's working directory. The server waits for it to end; no retry timer is started, since the check itself tries again 2 minutes later. | See [A persona waiting on an old instance](#a-persona-waiting-on-an-old-instance). |
 | `[slack] conflict-latch: persona=<key> re-check timer could not be set: <error> — not armed`, `[slack] conflict-latch: persona=<key> re-check round failed: <error>`, `[slack] conflict-latch: persona=<key> forget observer failed: <error>`, `[slack] latch-recheck: the clear hand-off failed for "<name>" (key=<key>): <error>`, `[slack] latch-recheck: the run of the restart path's decision failed for "<name>" (key=<key>): <error>`, `[slack] latch-recheck: the latch's set observer could not be added for "<name>" (key=<key>)'s run of the restart path's decision: <error> — its permit could not be revoked, so no run is made; the persona stays latched` | An internal error in the server's own check: a held persona may get no further checks, or one check did nothing. The persona stays held. | Report it as a bug, with the persona's lines. |
 | `[slack] conflict-latch: persona=<key> relatched — case=<case> (was <case>) session="<name>" refused=<operation> state=<state>[ message="<description>"]` | A held persona met a conflict of another case; the hold now records the new one, and a new notice is posted for it. The same case again logs nothing and posts nothing. | As for the notice. |
-| `[slack] reconcileOrphans: "<name>" (key=<key>) latched from its own listed row instanceId=cscb_<key> (case=<case>) — its own row and every row labelled with it are left unkilled` | A server start's listing showed the persona's own row with conflicting labels (`case=conflicting-labels`) or still pending with no launch start after confirmation (`case=launch-start-not-recorded`), and the persona is held; its read line and the `latched` line come first. That start's clean-up ends none of the persona's instances, its own or any other carrying its label, whatever else is wrong with them, such as another working directory. After a restart this is how a hold whose cause is still there comes back, with one new notice. | As for the notice. |
+| `[slack] reconcileOrphans: "<name>" (key=<key>) latched from its own listed row instanceId=cscb_<key> (case=<case>) — its own row and every row labelled with it are left unkilled` | After ID/state discovery with `list`, the start's qualified `get` showed the persona's own row with conflicting labels (`case=conflicting-labels`) or still pending with no launch start after confirmation (`case=launch-start-not-recorded`), and the persona is held; its read line and the `latched` line come first. That start's clean-up ends none of the persona's instances, its own or any other carrying its label, whatever else is wrong with them, such as another working directory. After a restart this is how a hold whose cause is still there comes back, with one new notice. | As for the notice. |
 | `[slack] reconcileOrphans: "<name>" (key=<key>) is latched (case=<case>) — its own row and every row labelled with it are left unkilled` | The persona was already held when the start's clean-up ran, so its instances are left as they are. | As for the notice. |
 | `[slack] spawnForPersona: not launching "<name>" (key=<key>) — it is latched (case=<case>); no agent-director call` | A launch was asked for the held persona (the start, a bring-up, a restart or a retry) and skipped. | Nothing more: this is the hold working. |
 | `[slack] Not scheduling restart for persona=<key> — the persona is latched; no timer armed` | A restart was asked for the held persona (for example by a dropped connection) and none was scheduled. A stored message's post-ack recovery check also requests no restart while the persona is held; the message stays queued. | Nothing more: this is the hold working. |
@@ -4892,8 +4893,8 @@ Each extension writes this `server.log` line:
 for a persistent hold, use the human checks below.
 
 The server holds the persona if the final qualified answer still reads
-this way, at these reads of the persona's row: a server start's listing of its
-agent-director instances, before its clean-up of old ones (that start then
+this way, at these reads of the persona's row: a server start's `get` of its
+own row after listing agent-director instances, before clean-up (that start then
 ends none of the persona's instances, its own or any other carrying its
 label, even one in another working directory or config directory; after a
 restart this is how the hold comes back, with one new notice), the row read after the instance id was
@@ -4993,7 +4994,7 @@ restart or retry, a wait or check that ended): see the table under
 |---|---|---|
 | `[slack] conflict-latch: persona=<key> latched — case=launch-start-not-recorded session="slack_bot_<key>" refused=none state=pending` | The persona is held. The notice is posted right after. A persona already held for another reason logs `relatched — case=launch-start-not-recorded (was <case>) …` instead. | As for the notice. |
 | `[slack] <site>: <what> for <persona>: its row reads pending with no launch start (state=pending) — the persona latched; nothing more is called for it` | A `get` of the persona's row found it and the persona is held. `<site>: <what>` is `spawnForPersona: collision get` (the launch stops before the row's working directory is compared), `spawnForPersona: ErrJsonlMissing diagnosis get` (no history diagnosis is reported, and nothing is launched), `<prefix>: post-sweep get` (`<prefix>` names the step that ran the `find-missing` run, as in the conflict section's table), or `reconcileOrphans: start sweep list` (a server start's listing, before its clean-up of old instances). `<persona>` is `"<name>" (key=<key>)` or `persona=<key>`. Logged after the `latched` line above. | As for the notice. |
-| `[slack] reconcileOrphans: "<name>" (key=<key>) latched from its own listed row instanceId=cscb_<key> (case=launch-start-not-recorded) — its own row and every row labelled with it are left unkilled` | The start's listing held the persona (its `start sweep list` line comes first). That start's clean-up ends none of the persona's instances. See the conflict section's table for this line and its `is latched (case=<case>)` form. | As for the notice. |
+| `[slack] reconcileOrphans: "<name>" (key=<key>) latched from its own listed row instanceId=cscb_<key> (case=launch-start-not-recorded) — its own row and every row labelled with it are left unkilled` | The start's qualified `get` after listing held the persona (its `start sweep list` line comes first). That start's clean-up ends none of the persona's instances. See the conflict section's table for this line and its `is latched (case=<case>)` form. | As for the notice. |
 | `[slack] <site>: <what> for <persona>: its row read latches the persona (case=launch-start-not-recorded, state=pending) — the persona latched; nothing more is called for it` | A state read of the persona's row found it and the persona is held. `<site>: <what>` is `spawnForPersona: latch-time status read`; `<prefix>: status read after the findMissing sweep`; `waitForWaitingAndReconnect: status read` or `waitForWaitingAndReconnect: timeout: status read` (a launch waiting on a `working` row: the wait ends, nothing typed); `unavailable-retry: retry row read` (the retries stop); `isSessionAlive: status` (the health check's, a restart's or an accepted-message recovery read: the restart stops, and post-ack message recovery starts no restart while held); `reconnectSession: status check` (nothing is typed); or `approvePreSessionDialogs: readiness status read` (a starting instance's own read: the server stops answering its startup prompts and types nothing). `<persona>` is `"<name>" (key=<key>)` or `persona=<key>`. | As for the notice. |
 | The same two lines ending `— the persona was already latched with this case; …` | The persona was already held for this reason, and a read found the row unchanged. Nothing new is posted. While the row stays as it is, every health check reads it, logs an `isSessionAlive: status` line like this one, then `[slack] health-check: liveness unknown for persona=<key> — skipping it this tick; not read as dead`. | Nothing more: this is the hold working. |
 | The same two lines ending `— the persona relatched; …` | The persona was held for another reason and is now held for this one, with one new notice. | As for the notice. |
@@ -6635,7 +6636,8 @@ then `ended (read-config)`), and fails the persona as CONFIG. The `ended (<end>)
 ## A server start's clean-up of old instances
 
 At every start, before any persona is brought up, the server lists every
-CSCB instance agent-director has and cleans up the ones it doesn't run: an
+CSCB instance agent-director has, reads directory, session and launch details
+with `get` for the rows needing them, and cleans up the ones it doesn't run: an
 instance of a persona that is not in the applied configuration, one whose
 instance id is not `cscb_<key>`, one in another directory than its
 persona's `working_directory`, and one left from a build before personas (no
@@ -6653,7 +6655,9 @@ directory: a running instance of a retired key (a removed persona's, or a
 changed persona's old instance), and any instance whose kill did not
 succeed. The server tracks it until agent-director reads its row finished
 (`old-life hold:` lines). This tracking lives in the server's memory, so
-each start's clean-up picks it up again.
+each start's clean-up picks it up again. Recorded directory and session
+details come from `get`, including the Full Row reads during this clean-up;
+enriched rows use `get`'s refreshed state, other rows only `list`'s state.
 
 After the kills, one `find-missing` run asks agent-director which of the
 stopped instances are gone, and one summary line ends the clean-up. A stop
@@ -6763,8 +6767,8 @@ tracked, or when the old instance is its own earlier one.
   still being tried, the tries end as a success, and no further kill is
   made, even if the server has started tracking the same instance again
   meanwhile.
-- The *Kill failed* text names the old instance's tmux session as
-  agent-director last read it, else as a server start's clean-up listed it,
+- The *Kill failed* text names the old instance's tmux session from its latest
+  `get`, else the `get` retained during a server start's clean-up,
   else `slack_bot_<key>` for a persona's own earlier instance, else
   `"unknown"`.
 - An error the server can't classify is reported once per tracked old
@@ -9187,7 +9191,18 @@ agent-director list --label service=cscb
 agent-director list --label service=cscb --label persona=ops_bot_5e2526f3
 ```
 
-Read the row's state with the persona's server-log lines:
+List returns identity/state fields, including `instance_id`, `state`,
+`displayed_state`, `parent_id`, `labels`, `agent`, `family_state`,
+`state_changed_at`, `integration_mode` and `prompt_marker`, under their
+presence rules. Before comparing `cwd` in the table, read the selected row:
+
+```sh
+agent-director get --instance-id <instance_id>
+```
+
+`get` supplies `cwd`, `tmux_session_name`, `launch_started_at` and
+`liveness_note`; these details do not come from `list`. Read its current
+state with the persona's server-log lines:
 
 | Row | Persona's lines | What it means |
 |---|---|---|
@@ -9516,7 +9531,7 @@ See [`unclaimed-channel`](#unclaimed-channel).
 
 ### Symptom: Permission relay not working
 
-Check that the persona's Slack app has interactivity enabled (Interactivity & Shortcuts → toggle on). Verify the bot is in `check_permission` state (on agent-director 0.16 and 0.17.0 an unanswered prompt shows as `needs_intelligence` once its timeout passes) via `agent-director list --state check_permission,needs_intelligence --label service=cscb` (operator CLI). Inspect `server.log` for `permission-poller:` lines — skipped-tick WARNs at 5+ consecutive skips signal that the poll interval is too tight; increase `agent_director_poll_interval_ms` in `config.json` and apply the change (see [Reload](../../docs/reload.md#reload)); this setting takes effect at the next server start.
+Check that the persona's Slack app has interactivity enabled (Interactivity & Shortcuts → toggle on). Verify the bot is in `check_permission` state via `agent-director list --state check_permission --label service=cscb` (operator CLI). Inspect `server.log` for `permission-poller:` lines — skipped-tick WARNs at 5+ consecutive skips signal that the poll interval is too tight; increase `agent_director_poll_interval_ms` in `config.json` and apply the change (see [Reload](../../docs/reload.md#reload)); this setting takes effect at the next server start.
 
 ### Symptom: A permission prompt or notice doesn't arrive
 

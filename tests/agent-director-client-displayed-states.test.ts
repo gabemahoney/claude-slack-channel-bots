@@ -27,13 +27,13 @@
  * the fields agent-director 0.16 and 0.17 give each verb and state, which the
  * pinned 0.12.0 client's types lack (its `docs/caller-contract.md`,
  * "Needs-intelligence and idle-screen rows", and `docs/usage.md`, "Family
- * state"): every row `family_state` and `idle_screen_availability`; a `get`
+ * state"): every row `family_state`; `get` and `status` also `idle_screen_availability`; a `get`
  * or `status` row showing a Displayed State its `since` and detail
  * (`request_token` and `tool_name` on `needs_intelligence`,
  * `unchanged_minutes` on `idle_screen`), and a `status` row
  * `tmux_session_name` too; a `list` row neither; a row in the 0.17.1 wire
  * format its `displayed_state`. `permission_requests` is open only over raw
- * `check_permission`.
+ * `check_permission`, in get fixtures only.
  *
  * Coverage, through `setClient`:
  *   - `get`, `status` and each `list` row: each Displayed State in `state`
@@ -63,6 +63,8 @@ import type { Client, GetParams, GetResult, ListParams, ListResult, StatusParams
 import { getClient, resetClientForTests, setClient, setClientForTests } from '../src/agent-director-client.ts'
 import {
   cannedGetResult,
+  cannedListResult,
+  type CannedListRow,
   cannedListRow,
   cannedPermissionRequest,
   cannedStatusResult,
@@ -102,7 +104,7 @@ type Row = Record<string, unknown>
 function adFields(verb: RowVerb, shown: string): Row {
   const fields: Row = {
     family_state: ['waiting', 'ended', 'missing'].includes(shown) ? 'waiting' : WORKING,
-    idle_screen_availability: 'available',
+    ...(verb === 'list' ? {} : { idle_screen_availability: 'available' }),
   }
   if (verb !== 'list' && shown === NEEDS_INTELLIGENCE) Object.assign(fields, { since: SINCE, request_token: REQUEST_TOKEN, tool_name: 'Bash' })
   if (verb !== 'list' && shown === IDLE_SCREEN) Object.assign(fields, { since: SINCE, unchanged_minutes: 21 })
@@ -115,6 +117,8 @@ function adFields(verb: RowVerb, shown: string): Row {
  * 0.17.0, or, given `displayed`, in the 0.17.1 wire format with that Displayed
  * State shown over `state`.
  */
+function row(verb: 'list', state: string, options?: { displayed?: string; instanceId?: string }): CannedListRow
+function row(verb: 'get' | 'status', state: string, options?: { displayed?: string; instanceId?: string }): Row
 function row(verb: RowVerb, state: string, { displayed, instanceId = INSTANCE }: { displayed?: string; instanceId?: string } = {}): Row {
   const fields = { ...adFields(verb, displayed ?? state), ...(displayed === undefined ? {} : { displayed_state: displayed }) }
   const permission_requests = state === CHECK_PERMISSION || state === NEEDS_INTELLIGENCE
@@ -122,17 +126,16 @@ function row(verb: RowVerb, state: string, { displayed, instanceId = INSTANCE }:
     : []
   if (verb === 'status') return { ...cannedStatusResult({ state }), ...fields }
   if (verb === 'get') return { ...cannedGetResult({ instance_id: instanceId, state, permission_requests }), ...fields }
-  return { ...cannedListRow({ instance_id: instanceId, state, permission_requests }), ...fields }
+  return { ...cannedListRow({ instance_id: instanceId, state }), ...fields }
 }
 
 /** A `list` result of `rows`. */
-const listOf = (...rows: Row[]): ListResult => ({ spawns: rows }) as unknown as ListResult
+const listOf = (...rows: CannedListRow[]): ListResult => cannedListResult({ spawns: rows })
 
 /** `verb`'s canned answer as the stub's knob for it. */
-function answering(verb: RowVerb, value: Row): StubClientOptions {
+function answering(verb: 'get' | 'status', value: Row): StubClientOptions {
   if (verb === 'get') return { getResult: value as unknown as GetResult }
-  if (verb === 'status') return { statusResult: value as unknown as StatusResult }
-  return { listResult: value as unknown as ListResult }
+  return { statusResult: value as unknown as StatusResult }
 }
 
 /** `verb`'s rejection with `error` as the stub's knob for it. */
@@ -254,7 +257,7 @@ describe('a client installed with setClient', () => {
       const idle = row('list', IDLE_SCREEN, { instanceId: 'cscb_c' })
       const waiting = row('list', 'waiting', { instanceId: 'cscb_d' })
       const result = { spawns: [ni, plain, idle, waiting], next: 'kept' }
-      const { client } = makeClient(answering('list', result))
+      const { client } = makeClient({ listResult: result })
       install(asClient(client))
 
       const listed = (await installed().list!({ label: ['service=cscb'] })) as typeof result
@@ -263,7 +266,7 @@ describe('a client installed with setClient', () => {
         spawns: [{ ...ni, state: CHECK_PERMISSION }, plain, { ...idle, state: WORKING }, waiting],
         next: 'kept',
       })
-      expect(listed.spawns[0]!.permission_requests).toBe(ni.permission_requests)
+      expect(listed.spawns[0]!.labels).toBe(ni.labels)
       expect(listed.spawns[1]).toBe(plain)
       expect(listed.spawns[3]).toBe(waiting)
       expect(result.spawns.map((r) => r.state)).toEqual([NEEDS_INTELLIGENCE, CHECK_PERMISSION, IDLE_SCREEN, 'waiting'])

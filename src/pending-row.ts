@@ -99,13 +99,14 @@ export function parseLaunchStart(raw: unknown): number | undefined {
 
 /**
  * What the predicate reads of a row: its state and its raw launch start.
- * A `status` result, a `get` result and a `list` row all carry both.
+ * A `status` result and a Full Row `get` result carry both. A Light Row
+ * from `list` needs the existing `get` enrichment for its launch start.
  */
 export type PendingRowFields = Pick<StatusResult, 'state' | 'launch_started_at'>
 
 /**
- * True when `row` (a `get` or `list` row, or a `status` result as the client
- * returns it) reads `pending` and has no launch start: its raw launch start
+ * True when `row` (a Full Row from `get`, including an enriched sweep row,
+ * or a `status` result) reads `pending` and has no launch start: its raw launch start
  * (the raw reader `pendingLaunchStartOf`) is absent or does not parse
  * ({@link parseLaunchStart}). False for a `pending` row with a valid launch
  * start, for a row in any other state, and for no row. Pure; never throws.

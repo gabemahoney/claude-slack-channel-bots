@@ -4,6 +4,13 @@ CSCB requires agent-director CLI 0.19.0 or later for server start and Bot Launch
 
 CSCB runs every bot through [agent-director](https://github.com/gabemahoney/agent-director), installed system-wide. This page covers checking that install, the `install-cscb` skill that walks you through a failed check, and the agent-director settings CSCB reads.
 
+Use `list` to discover instance IDs and states, then `get` for the selected instance's directory (`cwd`), session (`tmux_session_name`) and launch details (`launch_started_at`, `liveness_note`). See [Listing instances](../skills/debug-slack-channel-bots/SKILL.md#listing-instances) for diagnosis.
+
+```sh
+agent-director list --label service=cscb
+agent-director get --instance-id <instance_id>
+```
+
 ## Delivery and reconnect compatibility
 
 CSCB chooses delivery per persona from agent-director's `get` result. Instances with `busy_send` absent or `not_covered` support delivery and automatic reconnect with the pinned client. The bundled `agent-director@0.19.1` client also supports covered delivery when agent-director reports `busy_send: covered` and the persona is connected and ready for delivery. A successful install check does not establish covered-delivery support.
@@ -37,6 +44,9 @@ The script checks the system-installed binary against the installed client's own
   - `ad-version-floor-unreadable` — `dist/version-floor.json` is missing or malformed, or its `min_binary_version` is missing or is not a version. The message says to check the `agent-director` npm package installed with CSCB and names the docs/migration.md section "Switching over to agent-director Phase 1". The install-cscb skill cannot fix the package, so this case does NOT append the skill instructions block.
 
 The check is diagnostic: it never prompts, installs or fetches the skill. A pass with a note permits installation beside that binary, but the server refuses it at start and stops if a runtime re-check finds it. See [Startup errors](troubleshooting.md#startup-errors); the floor refusals are not install-check failure labels.
+
+
+---
 
 ## Installing the install-cscb skill
 
@@ -130,8 +140,6 @@ For its recovery and delivery checks, a persona's row reading `pending` without 
 
 If the file can't be read or parsed, or a `[tmux]` value is one agent-director refuses (not a whole number, negative, above 2^63 − 1, or below its minimum), the server keeps the last `[tmux]` values it accepted (their defaults, if none yet) and writes one line to `server.log`. The `debug-slack-channel-bots` skill explains that line under "agent-director's timing settings". agent-director's own answers always decide; the server's reading of the file never overrides them.
 
-On agent-director 0.16 and 0.17.0, a bot's state can show as `needs_intelligence` (raw state `check_permission`: an unanswered prompt shows as `needs_intelligence` once `[state] needs_intelligence_timeout_seconds` passes) or `idle_screen` (raw state `working`); CSCB reads each as its raw state, so it relays the prompt and recovers the bot as usual. On other agent-director releases CSCB reads the state as given. agent-director's `[state]` timeouts need no change for CSCB.
-
 ### Sizing the agent-director call timeout
 
 `agent_director_call_timeout_ms` (default `60000`, an integer in `[1000, 3_600_000]`; see [Server-wide settings](server-settings.md#server-wide-settings)) is how long CSCB waits on each agent-director call it makes for its personas:
@@ -187,8 +195,6 @@ To fix it, raise `agent_director_call_timeout_ms` in `config.json` above the nee
 
 For the second line, give `[pause] timeout_seconds` a positive whole number, or remove it for the 30 s default; the next start checks the setting against the need that gives.
 
-
 AD 0.12 keeps archived sessions in `prior_sessions` across same-agent reuse. A fresh spawn uses a new current session; archived sessions are available for inspection and are never resumed as a fallback. A launch with no recorded tmux server or pane can leave an abandoned session: AD reports it unavailable until the starting-session bound, then refuses it as an own-id conflict. CSCB latches that conflict for human review and retries only through the existing own-id recheck policy.
-
 
 An unmessaged conversation created by same-agent reuse can report `transcript_status: rotated`: its current transcript has not been written, but earlier sessions remain inspectable. A resume with missing current-session paths then returns `ErrJsonlMissing`. `ErrJsonlNeverWritten` requires both an empty current recorded path and empty visible prior history. CSCB still diagnoses missing transcripts before reusing the row, reports uncertainty when evidence is insufficient, and never resumes an archived session as a fallback.

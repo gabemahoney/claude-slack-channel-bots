@@ -7,7 +7,7 @@ import { spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { assertListStates, assertPermissionPosts } from './integration/fixtures/displayed-state-assertions.ts'
+import { assertListStates, assertPermissionPosts, assertSessionIdentity } from './integration/fixtures/displayed-state-assertions.ts'
 import { assertNoLeak, BOT_TOKEN_PREFIX, fakeToken } from './test-helpers/credentials.ts'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
 import { strict as assert } from 'node:assert'
@@ -128,6 +128,34 @@ describe('returned list states', () => {
     expect(() => assertListStates([{ state: 'working', displayed_state: 'working' }], expected)).toThrow('wrong returned list displayed_state')
     expect(() => assertListStates([], null)).not.toThrow()
     expect(() => assertListStates([{ state: 'idle_screen' }], null)).toThrow('unexpected list membership/count')
+  })
+})
+
+describe('session-bound get identity', () => {
+  const expected = { instance: INSTANCE, session: 'native-session', persona: 'displayed',
+    cwd: '/scenario/work', tmuxSession: 'displayed-tmux' }
+  const row = () => ({ instance_id: INSTANCE, session_id: expected.session, agent: 'claude',
+    labels: { persona: expected.persona, service: 'cscb' }, cwd: expected.cwd, tmux_session_name: expected.tmuxSession })
+
+  test('Light Row membership and fresh Full Row identity remain separate observations', () => {
+    const { session_id, cwd, tmux_session_name, ...light } = row()
+    expect(() => assertListStates([{ ...light, state: 'working', displayed_state: 'idle_screen' }],
+      { state: 'working', displayed_state: 'idle_screen' })).not.toThrow()
+    expect(() => assertSessionIdentity(row(), expected)).not.toThrow()
+    expect(() => assertSessionIdentity(light, expected)).toThrow()
+  })
+
+  test.each(['instance_id', 'session_id', 'agent', 'cwd', 'tmux_session_name'] as const)(
+    'a changed or missing get %s fails the same live-session oracle', field => {
+      expect(() => assertSessionIdentity({ ...row(), [field]: 'another-value' }, expected)).toThrow()
+      const missing = row()
+      Reflect.deleteProperty(missing, field)
+      expect(() => assertSessionIdentity(missing, expected)).toThrow()
+    })
+  test.each(['persona', 'service'] as const)('a changed get label %s fails', field => {
+    const changed = row()
+    changed.labels[field] = 'another-value'
+    expect(() => assertSessionIdentity(changed, expected)).toThrow()
   })
 })
 

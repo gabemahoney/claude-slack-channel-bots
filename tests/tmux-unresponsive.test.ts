@@ -92,7 +92,6 @@ import {
   cannedFindMissing,
   cannedGetResult,
   cannedKillResult,
-  cannedListRow,
   cannedOk,
   cannedStatusResult,
   errCallTimeout,
@@ -109,7 +108,7 @@ import {
 } from './test-helpers/agent-director-stub.ts'
 import { CONFLICT_CASE_ROWS, conflictForPersona, conflictNoticeForPersona } from './test-helpers/conflict-cases.ts'
 import { assertNoLeak, REDACTED_SENTINEL_TAIL, sentinelInMessage } from './test-helpers/credentials.ts'
-import { holdOldAt, PRE_PERSONA_ID } from './test-helpers/old-life.ts'
+import { scriptSweepFullRows, holdOldAt, PRE_PERSONA_ID } from './test-helpers/old-life.ts'
 import { makePendingRowModel, PENDING_ROW_MODEL_NO_ROW } from './test-helpers/pending-row-model.ts'
 import {
   callCounts,
@@ -542,9 +541,10 @@ describe('tmux-unresponsive: what starts it', () => {
     // with the status reads between them; none of it starts or arms anything.
     ['a start-sweep kill of the persona’s row in another directory, at every try', async (h, key) => {
       h.script({
-        listResult: { spawns: [cannedListRow({ cwd: h.home, state: 'waiting' }, personaOf(h, key), h.home)] },
+        listResult: { spawns: [cannedGetResult({ cwd: h.home, state: 'waiting' }, personaOf(h, key), h.home)] },
         killError: errTmuxUnresponsive('kill'),
       })
+      scriptSweepFullRows(h, [cannedGetResult({ cwd: h.home, state: 'waiting' }, personaOf(h, key), h.home)])
       await h.drive(reconcileOrphans(h.config, h.killRetryClock))
     }, KILL_RETRY_TRIES],
   ])('%s answering ErrTmuxUnresponsive starts nothing and arms nothing', async (_what, run, kills) => {

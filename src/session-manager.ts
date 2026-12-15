@@ -190,8 +190,8 @@ import { buildAdInputHoldNotice, buildAdInputOutcomeLine, buildAdInputHoldCleare
  *
  * Own-row reads: every `get` of a
  * persona's own row at the contract sites goes through `readPersonaOwnRow`, whose
- * act step (`actOnOwnRowRead`) the start sweep applies to each row of its
- * `list`, and every own-row `status` the session manager makes through
+ * act step (`actOnOwnRowRead`) the start sweep applies to its own rows after
+ * Full Row `get` enrichment, and every own-row `status` the session manager makes through
  * `readPersonaOwnRowStatus`, which applies the
  * own-row `status` step (`applyOwnRowStatusStep`; the liveness and reconnect
  * adapters in `src/server.ts` apply it after their own calls). Both apply
@@ -199,7 +199,7 @@ import { buildAdInputHoldNotice, buildAdInputOutcomeLine, buildAdInputHoldCleare
  * row or result they read: a configured persona's own row that reads
  * `pending` with no launch start latches the persona with the case "launch
  * start not recorded", whether or not it is the persona's
- * current life, and a `get` or `list` row carrying the `provenance_conflict`
+ * current life, and a Full Row from `get` carrying the `provenance_conflict`
  * note latches it with "conflicting labels" (a row with both latches with
  * the first only).
  * Any key's own row read live other than `pending` while the installed
@@ -220,11 +220,12 @@ import { buildAdInputHoldNotice, buildAdInputOutcomeLine, buildAdInputHoldCleare
  * row through one entry (`noteOldLifeRowRead`): the shared `get` and `status`
  * reads (so every kill retry's between-try read and the server's adapters
  * too), the teardown and start-sweep kills' between-try reads, every
- * completed `find-missing` run's authorized `ids` and the start sweep's `list`.
+ * completed `find-missing` run's authorized `ids` and the start sweep's rows
+ * (Light Row facts from `list`, Full Row details from `get`).
  * Sweep evidence skips protected ids and refused ids other than its explicit
  * old-life target. A read
  * of `ended` or `missing`, no row, or a listing in `ids` ends the hold on
- * that id, and a live `get` or `list` row's `cwd` re-points it; a recorded
+ * that id, and a live row's `cwd` from `get` re-points it; a recorded
  * key's reuse that began its new life ends the hold on `cscb_<key>`. No kill
  * outcome ends a hold. The start sweep begins holds, and a teardown or sweep
  * kill whose tries decided the ordinary kill-failure alert marks its hold
@@ -250,7 +251,8 @@ import { buildAdInputHoldNotice, buildAdInputOutcomeLine, buildAdInputHoldCleare
  * The start sweep (`reconcileOrphans`,
  *) makes one `list` of every `service=cscb` row in every state; a
  * list failure records `orphan-cleanup-list-failed` and the sweep does
- * nothing more. Over the whole list, before any kill, it applies the shared
+ * nothing more. It enriches applied own rows with Full Row `get` reads.
+ * Over the whole list, before any kill, it applies the shared
  * own-row read's act step to each row whose id is a key's own, so a
  * configured persona whose own row carries `provenance_conflict` or reads
  * `pending` with no launch start latches (once per episode, after a restart
@@ -1341,8 +1343,9 @@ export function compareRowCwd(
  *   writes; a missing label differs. With no `urlContext` there is no verdict.
  *   A profile that does not compare it ignores an absent or stray label.
  *
- * @param row          The row's `cwd`, `labels` and `agent` (from `get` or
- *   `list`), the `agent` as read, even when absent.
+ * @param row          The row's `cwd`, `labels` and `agent`: `cwd` comes from
+ *   Full Row `get` enrichment; `labels` and `agent` are also Light Row `list`
+ *   facts. Pass the `agent` as read, even when absent.
  * @param persona      The resolved persona.
  * @param home         Home directory for the Agent Folder default; defaults
  *   to the OS home, read at call time.
@@ -2348,7 +2351,7 @@ function pendingOldLifeHoldEndStop(instanceId: string): Promise<boolean> | undef
   return oldLifeHoldEndStops.get(instanceId)
 }
 
-/** A read of a row gave its state (and, from a `get` or a `list` row, its `cwd`). */
+/** A row read gave its state; Full Row `get` enrichment also supplies its `cwd`. */
 export const OLD_LIFE_ROW_READ_STATE = 'state'
 /** A read of a row found no row (`ErrSpawnNotFound`, by class). */
 export const OLD_LIFE_ROW_READ_NO_ROW = 'no-row'
@@ -2370,7 +2373,7 @@ export type OldLifeRowRead =
  *     listing in a completed `find-missing` run's `ids` ends it
  *     (`OLD_LIFE_HOLD_END_FIND_MISSING_IDS`);
  *   - any other state (`pending` included, and a state CSCB does not know)
- *     keeps it, and a `cwd` the read carries that differs from the held
+ *     keeps it, and a `cwd` from Full Row `get` enrichment that differs from the held
  *     directory replaces it (no line).
  * No kill outcome reaches this entry: a kill's success (`kill_sent` true,
  * false or absent, `ErrSpawnNotFound` at the kill), a CONFLICT and every
@@ -2990,7 +2993,7 @@ function ownRowActGoes(key: string, at: OwnRowReadSite): boolean {
  * one `get` through `withOutageDetection`, plus exactly one qualified fresh
  * read after AD's effective settle wait for a pending/no-start response, then the
  * row-read rule (`decideOwnRowRead`, `src/row-read-rules.ts`) through the
- * act step the start sweep's `list` rows share (`actOnOwnRowRead`). Answers:
+ * act step the start sweep's enriched own rows share (`actOnOwnRowRead`). Answers:
  *
  *   - `row`, with `latched` true when this read latched the persona: the row
  *     is `key`'s own, `key` is configured (the installed
@@ -3298,14 +3301,14 @@ export async function readPersonaOwnRow(key: string, at: OwnRowReadSite): Promis
 
 /**
  * The shared own-row read's act step over a row of persona `key` already read: a `get` row
- * (`readPersonaOwnRow`) or a `list` row (the start sweep's latch pass,
+ * (`readPersonaOwnRow`) or an own row enriched with Full Row `get` details (the start sweep's latch pass,
  * `latchFromListedRows`). One code path for both: the same latch record
  * (case, refused operation, recorded state as the row carries it, quoted
  * session `slack_bot_<key>`, no description line), the same notice per latch
  * episode and the same clear, with the lines `readPersonaOwnRow` documents,
  * headed by `at` (`applyOwnRowRules`). `clearRetiredEntry` false leaves the
  * retired-key entry clear out of this read: the start sweep's
- * `list` row of a key the same sweep records as retired, whose recording
+ * row of a key the same sweep records as retired, whose recording
  * clears its mark instead. A row that is not `key`'s own, or the
  * own row of a key the configured-persona query does not count, latches no
  * one. Makes no agent-director call. Answers the latch decision this read
@@ -15482,7 +15485,7 @@ function oldLifeWaitStopCause(given: string | undefined): string {
 
 /**
  * The tmux session the wait's kill-failure alert names: the one a `get` of the row read; else the one the start sweep's
- * listing named when it began or kept the hold (`noteOldLifeHoldSession`);
+ * Full Row `get` enrichment read when it began or kept the hold (`noteOldLifeHoldSession`);
  * else the old key's `slack_bot_<key>` for its own `cscb_<key>` row; else
  * none (empty), which the alert builders render as `"unknown"`. An instance
  * id is never named as a session.
@@ -16446,7 +16449,7 @@ type SweepRow = SweepLightRow & Partial<Pick<GetResult, 'cwd' | 'tmux_session_na
 
 /**
  * One listed row as the start sweep handled it: its Light Row facts and
- * Full Row details, what the sweep did with it, and, for a
+ * Full Row details from `get`, what the sweep did with it, and, for a
  * row given a kill, the bounded retry's result (the outcome that stands, how
  * the tries ended and the alert decision). The sweep keeps one per listed
  * row, in list order; its counts and its post-kill findMissing run are taken
@@ -17151,7 +17154,7 @@ async function runStartSweepPostKillFindMissing(pass: SweepPass, killed: readonl
   console.error(startSweepPostKillLine(killed.length, missing, stillLive, notJudged))
 }
 
-/** Who reads, in the own-row lines of the start sweep's `list` rows (`reconcileOrphans`; the persona's ref is added for a configured persona). */
+/** Who reads, in the own-row lines of the start sweep's enriched rows (`reconcileOrphans`; the persona's ref is added for a configured persona). */
 export const START_SWEEP_LIST_SITE: OwnRowReadSite = Object.freeze({ site: 'reconcileOrphans', what: 'start sweep list' })
 
 /**
@@ -17261,7 +17264,7 @@ async function readStartSweepRow(pass: SweepPass, row: SweepRow, ownKey?: string
  *     that reads `pending` with no launch start latches it with "launch
  *     start not recorded", a `provenance_conflict` note too included, and
  *     one that carries `provenance_conflict` otherwise latches it with
- *     "conflicting labels", recording the state the row was listed in; the
+ *     "conflicting labels", recording the enriched Full Row's state; the
  *     latch's notice is posted once per episode;
  *   - the own row of a key recorded as retired with its mark set, read live
  *     other than `pending`, clears the key's entry, except for a key in
@@ -17402,7 +17405,11 @@ function recordAbsentPersonaKeys(keys: readonly string[]): number {
  *      entry and returns at once: nothing is latched, recorded, cleared or
  *      killed, no findMissing run follows and no summary line is logged; the
  *      start pass goes on.
- *   2. The latch pass over the whole list, before any kill
+ *   2. Applied own rows are enriched with Full Row `get` reads, supplying
+ *      `cwd`, `tmux_session_name`, `launch_started_at` and `liveness_note`.
+ *      Light Rows supply `instance_id`, `state`, `parent_id`, `labels` and
+ *      `agent`; enrichment refreshes `state` and `agent` from `get`.
+ *      The latch pass over the whole list, before any kill
  *      (`latchFromListedRows`): each row whose id is a key's own goes
  *      through the shared own-row read's act step at
  *      `START_SWEEP_LIST_SITE`, so a configured persona whose own row
@@ -17427,7 +17434,7 @@ function recordAbsentPersonaKeys(keys: readonly string[]): number {
  *      own kill once their directory is read. Every eligible row
  *      listed live (`pending` included) whose key is recorded as retired
  *      without the "new life has begun" mark, a key just recorded included,
- *      holds its known `cwd`; applied own rows may be kept or left for a
+ *      holds its `cwd` from Full Row `get` enrichment; applied own rows may be kept or left for a
  *      latch. A latched stray gets no get, and an eligible hold with unknown
  *      cwd reports that it could not start. A restart thus restores known
  *      holds apply step 1 began, including a kept same-key old life.
@@ -17494,9 +17501,10 @@ function recordAbsentPersonaKeys(keys: readonly string[]): number {
  * Either way, a latched persona's rows still count as left for its latch.
  * Once the sweep has stopped it begins and marks no old-life hold.
  *
- * Each listed row is also a read of it for the old-life holds
- * (`noteOldLifeRowRead`): a row listed `ended` or `missing`
- * ends a hold on it, and a live row's `cwd` becomes its held directory. Holds
+ * Each row is also a read of it for the old-life holds
+ * (`noteOldLifeRowRead`): a row read `ended` or `missing`
+ * ends a hold on it; this state comes from `get` when enriched, otherwise
+ * from `list`. A live row's `cwd` from Full Row `get` enrichment becomes its held directory. Holds
  * live in server memory, so this sweep is where a restart rebuilds the ones
  * still needed.
  *
@@ -17597,11 +17605,11 @@ export async function reconcileOrphans(
   // beside their lazy Full Row read just before their own kill. Kept latched
   // strays with an eligible hold report the unknown directory without a get.
   beginStartSweepListingHolds(pass, rows.filter((row) => startSweepContextGoes(row, context) && (row.fullRowRead !== undefined || startSweepLatchOf(row, latched) !== undefined)))
-  // then each listed row is a read of it, through the
-  // one read entry: a finished one ends an old-life hold on it, and a live
-  // one's state seeds the hold's first wait (so a row listed `pending` gets
-  // its wait seeded `pending`, and rule applies) and its `cwd` is
-  // the held directory.
+  // Each sweep row is an observation through the shared old-life read entry.
+  // Enriched rows use get's refreshed state and cwd; unenriched rows
+  // contribute only list state. A finished observation ends the hold, and
+  // a live observation seeds the wait and updates its directory when cwd
+  // is available.
   for (const row of rows) {
     if (!startSweepContextGoes(row, context)) continue
     noteOldLifeRowRead(
@@ -17639,7 +17647,7 @@ export async function reconcileOrphans(
  * included) whose `persona` label key the installed retired-key store answers
  * as recorded without the "new life has begun" mark (`retiredKeyReadingOf`,
  * a key this sweep has just recorded and one held only in memory included)
- * gets one hold on its known `cwd`, with the cause `start-sweep-listing` and the old
+ * gets one hold on its `cwd` from Full Row `get` enrichment, with the cause `start-sweep-listing` and the old
  * key `oldLifeKeyOf` gives (the label, or the instance id when the id is not
  * the label's `cscb_<key>`), whatever the sweep then does with the row: kill
  * it, keep an applied own row (a destructive modify's same-key old life whose
@@ -17729,7 +17737,7 @@ function beginStartSweepKillHold(pass: SweepPass, record: SweepRowRecord): void 
 }
 
 /**
- * Keep the tmux session the start sweep's listing names for held row
+ * Keep the tmux session the start sweep's Full Row `get` enrichment reads for held row
  * `instanceId`, when it is a non-empty string and
  * the row is held: the session a wait's kill-failure alert names until a
  * `get` of the row reads one (`oldLifeWaitSession`). A session already kept

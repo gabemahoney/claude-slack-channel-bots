@@ -1,6 +1,6 @@
 import { thisLaunchRowOf, timedOutReuseNewLifeLine, readPersonaRowState, RETRY_ROW_READ_SITE, SPAWN_ACTION_FRESH_RETIRED, SPAWN_ACTION_RETRYING } from '../src/session-manager.ts'
 import { recordSequenceStarts, makeRecoveryHarness, personaOf, personaRow, recordCallOrder, retiredEntryClearedLine, retiredKeyLinesIn, retryNow, reuseSpawnOf, scriptTimedLaunch, type RecoveryHarness, type TimedLaunch, type TimedLaunchOptions } from './test-helpers/recovery-harness.ts'
-import { errInstanceIdCollision, cannedGetResult, cannedListRow, cannedStatusResult, errSpawnNotFound, provenanceNote } from './test-helpers/agent-director-stub.ts'
+import { errInstanceIdCollision, cannedGetResult, cannedStatusResult, errSpawnNotFound, provenanceNote } from './test-helpers/agent-director-stub.ts'
 
 
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
@@ -1230,7 +1230,7 @@ interface RowFields {
 
 /**
  * Row `rowId` as the rule reads it, from the stub's builder for `shape`: a
- * `get` or `list` row as built; a `status` result given `rowId`, as the
+ * `get` row as built; a `status` result given `rowId`, as the
  * own-row `status` step gives it (its note, which `status` never carries,
  * dropped). A `pending` row with no `launch_started_at` key gets the stub's
  * default launch start.
@@ -1240,7 +1240,7 @@ function rowRead(shape: LaunchStartReadShape, rowId: string, fields: RowFields):
     const { liveness_note: _status_carries_no_note, ...statusFields } = fields
     return { ...cannedStatusResult(statusFields), instance_id: rowId }
   }
-  return shape === 'get' ? cannedGetResult({ instance_id: rowId, ...fields }) : cannedListRow({ instance_id: rowId, ...fields })
+  return cannedGetResult({ instance_id: rowId, ...fields })
 }
 
 /** Key `key`'s own row (`cscb_<key>`), read with `shape`. */
@@ -1345,7 +1345,7 @@ describe('the entry-clear decision over one read of a key\'s row', () => {
   )
 
   test.each(
-    (['get', 'list'] as const).flatMap((shape) => [...CLEARING_STATES, AGENT_DIRECTOR_PENDING_STATE].map((state) => [shape, state] as const)),
+    (['get'] as const).flatMap((shape) => [...CLEARING_STATES, AGENT_DIRECTOR_PENDING_STATE].map((state) => [shape, state] as const)),
   )('the marked key\'s own %s row read %s with the latching note: configured, the note latch and the clear (only off pending) on the one read; not configured, the clear alone', (shape, state) => {
     const store = storeOver(SEED)
     const row = ownRow(shape, 'alpha', { state, liveness_note: provenanceNote })

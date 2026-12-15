@@ -268,6 +268,7 @@ import {
 } from '../src/session-manager.ts'
 import { REDACTED_TOKEN_PLACEHOLDER, REDACTED_URL_PLACEHOLDER } from '../src/slack-log-redaction.ts'
 import {
+  cannedListResult,
   cannedGetResult,
   cannedListRow,
   errInstanceIdCollision,
@@ -7417,7 +7418,7 @@ describe('bring-up outcomes ()', () => {
     }
     client.list = async params => {
       await list(params)
-      return { spawns: [...rows.values()].map(row => row.list) }
+      return cannedListResult({ spawns: [...rows.values()].map(row => row.list) })
     }
     client.delete = async params => {
       const result = await del(params)
@@ -7429,7 +7430,7 @@ describe('bring-up outcomes ()', () => {
   /** Give `persona` a surviving row, as its spawn wrote it unless `cwd` says otherwise, and add the orphan. */
   function addSurvivingRow(persona: Persona, state: 'waiting' | 'ended', cwd = persona.working_directory): void {
     rows.set(idOf(persona), {
-      list: cannedListRow({ state, cwd }, persona, spawnHome(), 'light'),
+      list: cannedListRow({ state }, persona, spawnHome(), 'light'),
       get: cannedGetResult({ state, cwd }, persona, spawnHome()),
     })
     rows.set(ORPHAN_ID, { list: cannedListRow({ instance_id: ORPHAN_ID }, 'light'), get: cannedGetResult({ instance_id: ORPHAN_ID }) })

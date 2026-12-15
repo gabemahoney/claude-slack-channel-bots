@@ -71,7 +71,6 @@ import {
   cannedFindMissing,
   cannedGetResult,
   cannedKillResult,
-  cannedListRow,
   cannedStatusResult,
   errCallTimeout,
   errConfigMalformed,
@@ -269,11 +268,10 @@ describe('parseLaunchStart: an absent or unparseable launch start gives none', (
 // isPendingWithNoLaunchStart
 // ---------------------------------------------------------------------------
 
-/** A `status` result, `get` row and `list` row with the given fields. */
+/** The two reads that carry launch start: a `status` result and a `get` row. */
 const ROW_FORMS: ReadonlyArray<[string, (fields: PendingRowFields) => PendingRowFields]> = [
   ['status result', (fields) => cannedStatusResult(fields)],
   ['get row', (fields) => cannedGetResult({ instance_id: 'cscb_alpha', ...fields })],
-  ['list row', (fields) => cannedListRow({ instance_id: 'cscb_alpha', ...fields })],
 ]
 
 /** Launch starts that are none: absent, `null`, empty and unparseable. */
@@ -341,7 +339,7 @@ const ROW_LAUNCH_STARTS: ReadonlyArray<readonly [string, string | undefined, num
   ['9-digit-fraction', wholeWith('.123456789Z'), WHOLE_INSTANT + 123],
 ]
 
-describe('parseLaunchStart: a launch start reads the same from a status result, a get row and a list row', () => {
+describe('parseLaunchStart: a launch start reads the same from a status result and a get row', () => {
   test.each(
     ROW_FORMS.flatMap(([form, build]) => ROW_LAUNCH_STARTS.map(([label, raw, instant]) => [form, label, build, raw, instant] as const)),
   )('a pending %s with the %s launch start', (_form, _label, build, raw, instant) => {

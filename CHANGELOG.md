@@ -58,6 +58,7 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
 
 ### Fixed
 
+- Session and directory inspection now uses `list` for IDs/states and `get` for details, including the maintained [Phase 1 leftover-session comparison](docs/migration.md#step-1-check-the-host-and-stage-the-release). Failed or vanished detail reads leave session ownership unresolved.
 - Native-permission warnings now use Agent-neutral wording. Relay fallback advice asks a human to check the session and allows for a Codex Escape leaving no dialog; see [permission recovery](skills/debug-slack-channel-bots/SKILL.md#agent-director-permission-recovery).
 - Running sessions keep using their actual Agent's receipt rules through a pending Agent switch and server restart. Codex delivery confirmation uses agent-director's `jsonl_path`, including references published after sending, without searching for or rebuilding a transcript path.
 - Configuration-driven replacement now rechecks a row that agent-director reports as live after a recovery check, including Claude Agent Folder and `model`/`effort` changes, before deciding whether to replace it. Bot MCP URL replacement uses the same safeguard.

@@ -63,7 +63,7 @@ import {
   type FindMissingHold
 } from './test-helpers/agent-director-stub.ts'
 import { assertNoLeak } from './test-helpers/credentials.ts'
-import { absentRow } from './test-helpers/old-life.ts'
+import { scriptSweepFullRows, absentRow } from './test-helpers/old-life.ts'
 import {
   expectLostMessageReports,
   expectPendingOnlyWatch,
@@ -1273,6 +1273,7 @@ const Q_HOLDS: ReadonlyArray<readonly [string, QHold]> = [
   ['begun from the start sweep\'s list (an absent persona\'s live row in Q\'s directory, its sweep kill succeeding)', async (h) => {
     const row = absentRow(h, LAUNCH_START_ABSENT_PERSONA_KEY)
     h.script({ listResult: { spawns: [row] } })
+    scriptSweepFullRows(h, [row])
     await h.startSweep()
     return row.instance_id
   }],

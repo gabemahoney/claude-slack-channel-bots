@@ -3,6 +3,19 @@
  */
 import { strict as assert } from 'node:assert'
 
+/** Full Row identity: list observations are bracketed by these fresh get reads. */
+export function assertSessionIdentity(row: any, expected: {
+  instance: string; session: string; persona: string; cwd: string; tmuxSession: string
+}) {
+  assert.equal(row.instance_id, expected.instance)
+  assert.equal(row.session_id, expected.session)
+  assert.equal(row.agent, 'claude')
+  assert.equal(row.labels.persona, expected.persona)
+  assert.equal(row.labels.service, 'cscb')
+  assert.equal(row.cwd, expected.cwd)
+  assert.equal(row.tmux_session_name, expected.tmuxSession)
+}
+
 export function assertPermissionPosts(rows: any[], trail: any[], tokens: string[], instance: string, channel: string) {
   // Count all destinations and failed calls too; no HTTP post may hide below
   // the production trail emitter or outside the configured channel.

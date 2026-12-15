@@ -9,7 +9,7 @@ import { personaPromptFilePath, configDirLabelValue, EFFORT_LABEL_KEY, MODEL_LAB
 import { refusePersona, requireSupportedPersona, refusedPersona, makeMultiPersonaConfig, makePersonaConfigInput, makeStandInPersonaConfig } from './test-helpers/persona-config.ts'
 import { confirmedPendingReads } from './test-helpers/confirmed-pending-reads.ts'
 import { createBusySendTimingStore, setBusySendTimingStore, launchedBusySendTiming } from '../src/busy-send-timing.ts'
-import { errDeliveryMissing, errDeliveryUnsupported, errDialogMaybeOpen, type ConflictCase as StubConflictCase, type StubDeleteParams, type StubKillResult, type StubSpawnResult, cannedErr, cannedFindMissing, cannedGetResult, cannedKillResult, cannedListRow, cannedOk, cannedPermissionRequest, cannedSpawnResult, cannedStatusResult, errCallTimeout, errConfigMalformed, errCwdNotADirectory, errCwdNotFound, errGeneric, errInstanceIdCollision, errInternal, errInvalidFlags, errJsonlMissing, errJsonlNeverWritten, errNoSessionId, errSchemaMismatch, errSendKeysWhileRelayed, errSpawnNotFound, errSpawnNotInteractive, errSpawnNotInteractiveLeftover, errSpawnNotInteractiveNoLaunchStart, errSpawnNotResumable, errSystemInstallDisappeared, errSystemInstallNotFound, errTmuxCaptureFailed, errTmuxKillFailed, errTmuxNotAvailable, errTmuxNotAvailableDifferentServer, errTmuxNotAvailableNewRowEnded, errTmuxSendKeys, errTmuxSessionConflict, errTmuxSessionCreate, errTmuxSessionCreateStaysPending, errTmuxUnresponsive, errTmuxUnresponsiveAfterDuplicateSession, errUnknownErrorName, errUnusableName, holdFindMissing, holdSpawns, KILL_FAILED_DESCRIPTIONS, makeStubCallLog, makeStubClient, makeStubResolveSystemBinary, nonLatchingNotes, PRE_TRUST_VALUES, provenanceNote, RESTORE_SENTENCES, SAMPLE_LAUNCH_START_DEFAULT, SAMPLE_LAUNCH_START_FRACTIONAL, SAMPLE_LAUNCH_START_NONE, SAMPLE_LAUNCH_START_WHOLE, STUB_INSTANCE_ID, STUB_TMUX_SESSION_NAME, stubCallCount, UNAVAILABLE_FORMS, unavailableForms, unknownNote, UNUSABLE_NAME_FAULTS, withRestoreSentence, type CannedGetResult, type CannedResponse, type CannedRowPersona, type FindMissingRowPlacement, type PersonaGetResultOverrides, type StubClient, type StubClientOptions, type StubResolveSystemBinaryOutcome, errSpawnNotPausable as errConditionalPause } from './test-helpers/agent-director-stub.ts'
+import { cannedListResult, errDeliveryMissing, errDeliveryUnsupported, errDialogMaybeOpen, type ConflictCase as StubConflictCase, type StubDeleteParams, type StubKillResult, type StubSpawnResult, cannedErr, cannedFindMissing, cannedGetResult, cannedKillResult, cannedListRow, cannedOk, cannedPermissionRequest, cannedSpawnResult, cannedStatusResult, errCallTimeout, errConfigMalformed, errCwdNotADirectory, errCwdNotFound, errGeneric, errInstanceIdCollision, errInternal, errInvalidFlags, errJsonlMissing, errJsonlNeverWritten, errNoSessionId, errSchemaMismatch, errSendKeysWhileRelayed, errSpawnNotFound, errSpawnNotInteractive, errSpawnNotInteractiveLeftover, errSpawnNotInteractiveNoLaunchStart, errSpawnNotResumable, errSystemInstallDisappeared, errSystemInstallNotFound, errTmuxCaptureFailed, errTmuxKillFailed, errTmuxNotAvailable, errTmuxNotAvailableDifferentServer, errTmuxNotAvailableNewRowEnded, errTmuxSendKeys, errTmuxSessionConflict, errTmuxSessionCreate, errTmuxSessionCreateStaysPending, errTmuxUnresponsive, errTmuxUnresponsiveAfterDuplicateSession, errUnknownErrorName, errUnusableName, holdFindMissing, holdSpawns, KILL_FAILED_DESCRIPTIONS, makeStubCallLog, makeStubClient, makeStubResolveSystemBinary, nonLatchingNotes, PRE_TRUST_VALUES, provenanceNote, RESTORE_SENTENCES, SAMPLE_LAUNCH_START_DEFAULT, SAMPLE_LAUNCH_START_FRACTIONAL, SAMPLE_LAUNCH_START_NONE, SAMPLE_LAUNCH_START_WHOLE, STUB_INSTANCE_ID, STUB_TMUX_SESSION_NAME, stubCallCount, UNAVAILABLE_FORMS, unavailableForms, unknownNote, UNUSABLE_NAME_FAULTS, withRestoreSentence, type CannedGetResult, type CannedResponse, type CannedRowPersona, type FindMissingRowPlacement, type PersonaGetResultOverrides, type StubClient, type StubClientOptions, type StubResolveSystemBinaryOutcome, errSpawnNotPausable as errConditionalPause } from './test-helpers/agent-director-stub.ts'
 import { deliveryLaunchFailureNameOf, AD_ERROR_CLASS_CONFIG, AD_ERROR_CLASS_CONFLICT, AD_ERROR_CLASS_ENVIRONMENT, AD_ERROR_CLASS_UNAVAILABLE, AD_ERROR_CLASS_UNCLASSIFIED, AD_ERROR_CLASS_UNUSABLE_NAME, classifyAdError, describeAdErrorClassification, describeAdFailureForLog, describeAgentDirectorFailure, killFailedDescriptionOf, LAUNCH_TIMEOUT_FORM_CALL_TIMEOUT, LAUNCH_TIMEOUT_FORM_TMUX_UNRESPONSIVE, type AdErrorClass, type LaunchTimeoutForm } from '../src/ad-error-class.ts'
 import { OLD_LIFE_HOLD_CAUSE_APPLY_STEP_1, loadRetiredKeyStore, OLD_LIFE_HOLD_CAUSE_START_SWEEP_KILL, OLD_LIFE_HOLD_CAUSE_START_SWEEP_LISTING, OLD_LIFE_HOLD_END_FIND_MISSING_IDS, OLD_LIFE_HOLD_END_READ_ENDED, OLD_LIFE_HOLD_END_READ_MISSING, OLD_LIFE_HOLD_LOG_PREFIX, oldLifeHoldBeganLine, oldLifeHoldEndedLine, RETIRED_KEY_CAUSE_ABSENT_AT_START, RETIRED_KEY_CAUSE_REMOVED, RETIRED_KEYS_LOG_PREFIX, RETIRED_KEYS_WRITTEN, type OldLifeHold, type OldLifeHoldEndReason, createOldLifeHoldSet } from '../src/retired-keys.ts'
 import { OLD_LIFE_WAIT_SITE } from '../src/old-life-wait.ts'
@@ -289,7 +289,7 @@ import { _buildReconnectSessionAdapter, _setDeliveryLifecycle as setDeliveryLife
 import { useImmediateTypingLifecycle } from './test-helpers/legacy-typing.ts'
 useImmediateTypingLifecycle()
 
-import type { Client, GetResult, ListRow, SpawnParams, StatusResult } from 'agent-director'
+import type { Client, GetResult, SpawnParams, StatusResult } from 'agent-director'
 import { UNUSABLE_RECORDED_NAME_PHRASE } from '../src/ad-description-phrases.ts'
 import type { PreTrust } from '../src/ad-phase1-types.ts'
 import { adGraceMsInEffect, adLaunchBoundMsInEffect, installLaunchBoundFloorMs } from '../src/ad-settings.ts'
@@ -3671,8 +3671,8 @@ function countDeferredLines(errLog: string): number {
  * `service` and `channel` labels, in `state`, with instance id `id` and the
  * tmux session that id names.
  */
-function prePersonaRow(state: string, id = `cscb_old_${state}_C0OLD`): import('agent-director').ListRow {
-  return cannedListRow({
+function prePersonaRow(state: string, id = `cscb_old_${state}_C0OLD`): import('agent-director').GetResult {
+  return cannedGetResult({
     instance_id: id,
     state,
     labels: { service: 'cscb', channel: 'C0OLD' },
@@ -3733,12 +3733,12 @@ function startupEntriesIn(log: string, classLabel: string): string[] {
 type SweepOrdinaryQuotes = Extract<KillFailureAlertContent, { version: typeof KILL_FAILURE_VERSION_ORDINARY }>['quotes']
 
 /** The start sweep's kill-failure alert entry text for `row`: `instanceId=<id> (start sweep): <text>`, the log-only closing, unescaped. */
-function sweepAlertEntry(row: import('agent-director').ListRow, content: KillFailureAlertContent): string {
+function sweepAlertEntry(row: import('agent-director').GetResult, content: KillFailureAlertContent): string {
   return killFailureAlertEntryText(`instanceId=${row.instance_id}`, KILL_FAILURE_CONTEXT_START_SWEEP, killFailureAlertText(content, KILL_FAILURE_CLOSING_LOG_ONLY, false))
 }
 
 /** The survivor version's `persona-kill-survivor` entry for a sweep kill of `row` whose earlier try named `survivorDescription`. */
-function sweepSurvivorEntry(row: import('agent-director').ListRow, survivorDescription: string): string {
+function sweepSurvivorEntry(row: import('agent-director').GetResult, survivorDescription: string): string {
   return sweepAlertEntry(row, { version: KILL_FAILURE_VERSION_SURVIVOR, session: row.tmux_session_name, survivorDescription })
 }
 
@@ -3750,7 +3750,7 @@ function sweepSurvivorEntry(row: import('agent-director').ListRow, survivorDescr
  * calls for it; none for a kill whose tries a shutdown stopped.
  */
 function sweepKillFailedEntry(
-  row: import('agent-director').ListRow,
+  row: import('agent-director').GetResult,
   persona: string | undefined,
   outcome: KillOutcome,
   ordinary?: SweepOrdinaryQuotes,
@@ -4098,8 +4098,8 @@ describe('reconcileOrphans: the start sweep by persona kills its live strays wit
   }
 
   /** A swept row of persona `persona` (`alpha`'s directory), id `id`, listed `state`. */
-  const sweptRow = (cfg: PersonaConfig, home: string, id: string, persona: string, state = 'waiting'): import('agent-director').ListRow =>
-    cannedListRow({ instance_id: id, state, labels: { service: 'cscb', persona } }, personaOf(cfg, 'alpha'), home)
+  const sweptRow = (cfg: PersonaConfig, home: string, id: string, persona: string, state = 'waiting'): import('agent-director').GetResult =>
+    cannedGetResult({ instance_id: id, state, labels: { service: 'cscb', persona } }, personaOf(cfg, 'alpha'), home)
 
   test('kills, with no delete, exactly the live rows with an absent persona, a wrong instance ID or a wrong cwd, and a live pre-persona row; keeps every row; leaves correct rows alone', async () => {
     const { cfg, home, betaReal } = sweepConfig()
@@ -4110,26 +4110,28 @@ describe('reconcileOrphans: the start sweep by persona kills its live strays wit
     const killCalls: import('agent-director').KillParams[] = []
     const deleteCalls: StubDeleteParams[] = []
     const listCalls: import('agent-director').ListParams[] = []
+    const fullRows = [
+      // Kept: correct row for an applied persona.
+      cannedGetResult({}, alpha, home),
+      // Kept: the persona's working_directory is a symlink; the row's cwd is its real directory.
+      cannedGetResult({ cwd: betaReal }, beta, home),
+      // Pre-persona (only the interim `channel` label, no `persona` label), live: killed, kept.
+      cannedGetResult({ instance_id: 'cscb_legacy', labels: { service: 'cscb', channel: 'alpha' } }, alpha, home),
+      // Swept: names a persona absent from the applied configuration.
+      cannedGetResult({ instance_id: 'cscb_departed', labels: { tag_prompt: '1', service: 'cscb', persona: 'departed', channel: 'departed' } }, alpha, home),
+      // Swept: right persona label, another instance ID.
+      cannedGetResult({ instance_id: 'cscb_alpha_old' }, alpha, home),
+      // Swept: right label and instance ID, another cwd.
+      cannedGetResult({ cwd: elsewhere }, gamma, home),
+    ]
     installStub({
       killCalls,
       deleteCalls,
       listCalls,
       listResult: {
-        spawns: [
-          // Kept: correct row for an applied persona.
-          cannedListRow({}, alpha, home),
-          // Kept: the persona's working_directory is a symlink; the row's cwd is its real directory.
-          cannedListRow({ cwd: betaReal }, beta, home),
-          // Pre-persona (only the interim `channel` label, no `persona` label), live: killed, kept.
-          cannedListRow({ instance_id: 'cscb_legacy', labels: { service: 'cscb', channel: 'alpha' } }, alpha, home),
-          // Swept: names a persona absent from the applied configuration.
-          cannedListRow({ instance_id: 'cscb_departed', labels: { tag_prompt: '1', service: 'cscb', persona: 'departed', channel: 'departed' } }, alpha, home),
-          // Swept: right persona label, another instance ID.
-          cannedListRow({ instance_id: 'cscb_alpha_old' }, alpha, home),
-          // Swept: right label and instance ID, another cwd.
-          cannedListRow({ cwd: elsewhere }, gamma, home),
-        ],
+        spawns: fullRows,
       },
+      getFn: ({ instance_id }) => fullRows.find(row => row.instance_id === instance_id),
     })
 
     let result!: Awaited<ReturnType<typeof reconcileOrphans>>
@@ -4178,25 +4180,27 @@ describe('reconcileOrphans: the start sweep by persona kills its live strays wit
       const elsewhere = fixtureSubdir('elsewhere')
       const killCalls: import('agent-director').KillParams[] = []
       const deleteCalls: StubDeleteParams[] = []
+      const fullRows = [
+        // Kept, check deferred: the directory-broken persona's own row.
+        cannedGetResult({ cwd: broken.rowCwd }, delta, home),
+        // Swept: the directory-broken persona's label, another instance ID.
+        cannedGetResult({ instance_id: 'cscb_delta_old', cwd: broken.rowCwd }, delta, home),
+        // Swept: an absent persona.
+        cannedGetResult({ instance_id: 'cscb_departed', labels: { tag_prompt: '1', service: 'cscb', persona: 'departed' } }, alpha, home),
+        // Pre-persona (no persona label), live: killed, kept.
+        cannedGetResult({ instance_id: 'cscb_legacy', labels: { service: 'cscb' } }, alpha, home),
+        // Kept: a correct row for a resolvable persona.
+        cannedGetResult({}, alpha, home),
+        // Swept: a resolvable persona's row in another directory.
+        cannedGetResult({ cwd: elsewhere }, gamma, home),
+      ]
       installStub({
         killCalls,
         deleteCalls,
         listResult: {
-          spawns: [
-            // Kept, check deferred: the directory-broken persona's own row.
-            cannedListRow({ cwd: broken.rowCwd }, delta, home),
-            // Swept: the directory-broken persona's label, another instance ID.
-            cannedListRow({ instance_id: 'cscb_delta_old', cwd: broken.rowCwd }, delta, home),
-            // Swept: an absent persona.
-            cannedListRow({ instance_id: 'cscb_departed', labels: { tag_prompt: '1', service: 'cscb', persona: 'departed' } }, alpha, home),
-            // Pre-persona (no persona label), live: killed, kept.
-            cannedListRow({ instance_id: 'cscb_legacy', labels: { service: 'cscb' } }, alpha, home),
-            // Kept: a correct row for a resolvable persona.
-            cannedListRow({}, alpha, home),
-            // Swept: a resolvable persona's row in another directory.
-            cannedListRow({ cwd: elsewhere }, gamma, home),
-          ],
+          spawns: fullRows,
         },
+        getFn: ({ instance_id }) => fullRows.find(row => row.instance_id === instance_id),
       })
 
       let result!: Awaited<ReturnType<typeof reconcileOrphans>>
@@ -4232,15 +4236,17 @@ describe('reconcileOrphans: the start sweep by persona kills its live strays wit
     ))
     const killCalls: import('agent-director').KillParams[] = []
     const deleteCalls: StubDeleteParams[] = []
+    const fullRows = [
+      cannedGetResult({ cwd: first.rowCwd }, personaOf(cfg, 'delta'), home),
+      cannedGetResult({ cwd: second.rowCwd }, personaOf(cfg, 'epsilon'), home),
+    ]
     installStub({
       killCalls,
       deleteCalls,
       listResult: {
-        spawns: [
-          cannedListRow({ cwd: first.rowCwd }, personaOf(cfg, 'delta'), home),
-          cannedListRow({ cwd: second.rowCwd }, personaOf(cfg, 'epsilon'), home),
-        ],
+        spawns: fullRows,
       },
+      getFn: ({ instance_id }) => fullRows.find(row => row.instance_id === instance_id),
     })
 
     let result!: Awaited<ReturnType<typeof reconcileOrphans>>
@@ -4275,18 +4281,20 @@ describe('reconcileOrphans: the start sweep by persona kills its live strays wit
     ))
     const killCalls: import('agent-director').KillParams[] = []
     const deleteCalls: StubDeleteParams[] = []
+    const fullRows = [
+      cannedGetResult({}, personaOf(cfg, 'alpha'), home),
+      // Swept: delta's row sits in alpha's existing directory.
+      cannedGetResult({ cwd: alphaWork }, personaOf(cfg, 'delta'), home),
+      // Kept, check deferred: epsilon's row cwd has no real path.
+      cannedGetResult({ cwd: epsilon.rowCwd }, personaOf(cfg, 'epsilon'), home),
+    ]
     installStub({
       killCalls,
       deleteCalls,
       listResult: {
-        spawns: [
-          cannedListRow({}, personaOf(cfg, 'alpha'), home),
-          // Swept: delta's row sits in alpha's existing directory.
-          cannedListRow({ cwd: alphaWork }, personaOf(cfg, 'delta'), home),
-          // Kept, check deferred: epsilon's row cwd has no real path.
-          cannedListRow({ cwd: epsilon.rowCwd }, personaOf(cfg, 'epsilon'), home),
-        ],
+        spawns: fullRows,
       },
+      getFn: ({ instance_id }) => fullRows.find(row => row.instance_id === instance_id),
     })
 
     let result!: Awaited<ReturnType<typeof reconcileOrphans>>
@@ -4350,7 +4358,7 @@ describe('reconcileOrphans: the start sweep by persona kills its live strays wit
     /** What one stub-driven sweep did. */
     interface StubSweep {
       readonly result: Awaited<ReturnType<typeof reconcileOrphans>>
-      readonly rows: readonly import('agent-director').ListRow[]
+      readonly rows: readonly import('agent-director').GetResult[]
       readonly killCalls: string[]
       readonly statusCalls: string[]
       readonly deleteCalls: string[][]
@@ -4368,7 +4376,7 @@ describe('reconcileOrphans: the start sweep by persona kills its live strays wit
      * calls by instance id, the log and the startup-errors entries, leak-checked.
      */
     async function sweepListed(
-      rows: (cfg: PersonaConfig, home: string) => import('agent-director').ListRow[],
+      rows: (cfg: PersonaConfig, home: string) => import('agent-director').GetResult[],
       script: Pick<StubClientOptions, 'killError' | 'killResult' | 'killQueue' | 'statusQueue' | 'statusError'>,
     ): Promise<StubSweep> {
       const readLog = captureStartupErrors()
@@ -4384,7 +4392,7 @@ describe('reconcileOrphans: the start sweep by persona kills its live strays wit
       const statusCalls: import('agent-director').StatusParams[] = []
       const deleteCalls: StubDeleteParams[] = []
       const findMissingCalls: import('agent-director').FindMissingParams[] = []
-      installStub({ killCalls, statusCalls, deleteCalls, findMissingCalls, listResult: { spawns: listed }, ...script })
+      installStub({ killCalls, statusCalls, deleteCalls, findMissingCalls, listResult: { spawns: listed }, getFn: ({ instance_id }) => listed.find(row => row.instance_id === instance_id), ...script })
       const clock = createFakeClock()
       let result!: Awaited<ReturnType<typeof reconcileOrphans>>
       const errLog = await withCapturedErr(async () => {
@@ -4516,8 +4524,8 @@ describe('reconcileOrphans: the start sweep by persona kills its live strays wit
     ]
 
     /** The two kinds of live stray: alpha's swept row under another instance id (named as the sweep names it), and a pre-persona row. */
-    const STRAY_ROWS: ReadonlyArray<readonly [string, (cfg: PersonaConfig, home: string) => import('agent-director').ListRow, string | undefined]> = [
-      ['a configured persona\'s swept row', (cfg, home) => cannedListRow({ instance_id: 'cscb_alpha_old' }, personaOf(cfg, 'alpha'), home), renderPersonaRef('alpha', 'alpha')],
+    const STRAY_ROWS: ReadonlyArray<readonly [string, (cfg: PersonaConfig, home: string) => import('agent-director').GetResult, string | undefined]> = [
+      ['a configured persona\'s swept row', (cfg, home) => cannedGetResult({ instance_id: 'cscb_alpha_old' }, personaOf(cfg, 'alpha'), home), renderPersonaRef('alpha', 'alpha')],
       ['a live pre-persona row', () => prePersonaRow('waiting'), undefined],
     ]
 
@@ -4564,7 +4572,7 @@ describe('reconcileOrphans: the start sweep by persona kills its live strays wit
     ])('the kill of alpha\'s own row in another cwd answers %s: no latch, no post, no retry timer, no delete; one orphan-cleanup entry', async (_label, make) => {
       const err = make()
 
-      const r = await sweepListed((cfg, home) => [cannedListRow({ cwd: fixtureSubdir('elsewhere') }, personaOf(cfg, 'alpha'), home)], { killError: err })
+      const r = await sweepListed((cfg, home) => [cannedGetResult({ cwd: fixtureSubdir('elsewhere') }, personaOf(cfg, 'alpha'), home)], { killError: err })
 
       expect(r.killCalls).toEqual(['cscb_alpha'])
       expect(r.deleteCalls).toEqual([])
@@ -4630,8 +4638,8 @@ describe('reconcileOrphans: the start sweep by persona kills its live strays wit
         const err = errInvalidFlags('kill')
         const spawns = [
           prePersonaRow('waiting'),
-          cannedListRow({ instance_id: 'cscb_alpha_old' }, alpha, home),
-          cannedListRow({ instance_id: 'cscb_departed', labels: { tag_prompt: '1', service: 'cscb', persona: 'departed' } }, alpha, home),
+          cannedGetResult({ instance_id: 'cscb_alpha_old' }, alpha, home),
+          cannedGetResult({ instance_id: 'cscb_departed', labels: { tag_prompt: '1', service: 'cscb', persona: 'departed' } }, alpha, home),
         ]
         installStub({
           killCalls,
@@ -4639,7 +4647,7 @@ describe('reconcileOrphans: the start sweep by persona kills its live strays wit
           callLog,
           // The live pre-persona row's kill succeeds; the swept row's answers ErrInvalidFlags; the last row is never reached.
           killQueue: [cannedOk(cannedKillResult(true)), cannedErr(err), cannedOk(cannedKillResult(true))],
-          listResult: { spawns },
+          listResult: { spawns }, getFn: ({ instance_id }) => spawns.find(row => row.instance_id === instance_id),
         })
 
         let result!: Awaited<ReturnType<typeof reconcileOrphans>>
@@ -4678,17 +4686,19 @@ describe('reconcileOrphans: the start sweep by persona kills its live strays wit
         const callLog: string[] = []
         const err = errInvalidFlags('kill')
         const legacy = prePersonaRow('waiting')
+        const fullRows = [
+          legacy,
+          cannedGetResult({ instance_id: 'cscb_departed', labels: { tag_prompt: '1', service: 'cscb', persona: 'departed' } }),
+        ]
         installStub({
           killCalls,
           deleteCalls,
           callLog,
           killQueue: [cannedErr(err), cannedOk(cannedKillResult(true))],
           listResult: {
-            spawns: [
-              legacy,
-              cannedListRow({ instance_id: 'cscb_departed', labels: { tag_prompt: '1', service: 'cscb', persona: 'departed' } }),
-            ],
+            spawns: fullRows,
           },
+          getFn: ({ instance_id }) => fullRows.find(row => row.instance_id === instance_id),
         })
 
         let result!: Awaited<ReturnType<typeof reconcileOrphans>>
@@ -4791,10 +4801,11 @@ describe('reconcileOrphans: the start sweep by persona kills its live strays wit
         const readLog = captureStartupErrors()
         const { cfg, home } = sweepConfig()
         const killCalls: import('agent-director').KillParams[] = []
+        const fullRows = [sweptRow(cfg, home, 'cscb_alpha_old', 'alpha'), sweptRow(cfg, home, 'cscb_departed', 'departed')]
         installStub({
           killCalls,
           killError: errTmuxUnresponsive('kill'),
-          listResult: { spawns: [sweptRow(cfg, home, 'cscb_alpha_old', 'alpha'), sweptRow(cfg, home, 'cscb_departed', 'departed')] },
+          listResult: { spawns: fullRows }, getFn: ({ instance_id }) => fullRows.find(row => row.instance_id === instance_id),
         })
         const onePass = [...Array.from({ length: KILL_RETRY_TRIES }, () => 'cscb_alpha_old'), 'cscb_departed']
 
@@ -4858,10 +4869,10 @@ describe('reconcileOrphans: the start sweep by persona kills its live strays wit
   // launch reuses its ID, and `expire` removes it later.
   describe('one findMissing run after the kills', () => {
     /** Every row id the default (empty) findMissing result leaves live, as the post-kill line lists them. */
-    const POST_KILL_ROWS: ReadonlyArray<readonly [string, (cfg: PersonaConfig) => import('agent-director').ListRow[]]> = [
-      ['a swept row only', () => [cannedListRow({ instance_id: 'cscb_departed', labels: { tag_prompt: '1', service: 'cscb', persona: 'departed' } })]],
+    const POST_KILL_ROWS: ReadonlyArray<readonly [string, (cfg: PersonaConfig) => import('agent-director').GetResult[]]> = [
+      ['a swept row only', () => [cannedGetResult({ instance_id: 'cscb_departed', labels: { tag_prompt: '1', service: 'cscb', persona: 'departed' } })]],
       ['a pre-persona row only', () => [prePersonaRow('waiting')]],
-      ['a pre-persona row and a swept row', () => [prePersonaRow('waiting'), cannedListRow({ instance_id: 'cscb_departed', labels: { tag_prompt: '1', service: 'cscb', persona: 'departed' } })]],
+      ['a pre-persona row and a swept row', () => [prePersonaRow('waiting'), cannedGetResult({ instance_id: 'cscb_departed', labels: { tag_prompt: '1', service: 'cscb', persona: 'departed' } })]],
     ]
 
     test.each(POST_KILL_ROWS.flatMap(([label, rows]) => [
@@ -4873,10 +4884,11 @@ describe('reconcileOrphans: the start sweep by persona kills its live strays wit
       const killed = rows(cfg)
       const order: string[] = []
       const deleteCalls: StubDeleteParams[] = []
+      const fullRows = [prePersonaRow('ended'), ...killed, cannedGetResult({}, personaOf(cfg, 'alpha'), home)]
       const stub = installStub({
         deleteCalls,
         ...(killError === undefined ? {} : { killError }),
-        listResult: { spawns: [prePersonaRow('ended'), ...killed, cannedListRow({}, personaOf(cfg, 'alpha'), home)] },
+        listResult: { spawns: fullRows }, getFn: ({ instance_id }) => fullRows.find(row => row.instance_id === instance_id),
       })
       const kill = stub.kill.bind(stub)
       stub.kill = async (params) => {
@@ -4916,13 +4928,14 @@ describe('reconcileOrphans: the start sweep by persona kills its live strays wit
       const liveIds = [...AGENT_DIRECTOR_LIVE_STATES].map((s) => `cscb_old_${s}_C0OLD`)
       // A second killed pending row, which the sweep judges and leaves live.
       const pendingLeftLive = 'cscb_old_pending_left_live_C0OLD'
+      const fullRows = [...states.map((state) => prePersonaRow(state)), prePersonaRow(AGENT_DIRECTOR_PENDING_STATE, pendingLeftLive)]
       installStub({
         killCalls,
         deleteCalls,
         findMissingCalls,
         // The sweep marks two of the killed rows missing (and a row the start sweep never saw).
         findMissingResult: cannedFindMissing({ count: 3, ids: [liveIds[1]!, liveIds[3]!, 'cscb_other'].sort(), unverified: 1, unverified_ids: [pendingLeftLive] }),
-        listResult: { spawns: [...states.map((state) => prePersonaRow(state)), prePersonaRow(AGENT_DIRECTOR_PENDING_STATE, pendingLeftLive)] },
+        listResult: { spawns: fullRows }, getFn: ({ instance_id }) => fullRows.find(row => row.instance_id === instance_id),
       })
 
       let result!: Awaited<ReturnType<typeof reconcileOrphans>>
@@ -4954,12 +4967,12 @@ describe('reconcileOrphans: the start sweep by persona kills its live strays wit
       const { cfg, home } = sweepConfig()
       const noLaunchStart = { state: AGENT_DIRECTOR_PENDING_STATE, launch_started_at: undefined }
       const rows = [
-        cannedListRow({ instance_id: 'cscb_departed', labels: { tag_prompt: '1', service: 'cscb', persona: 'departed' }, ...noLaunchStart }),
-        cannedListRow({ instance_id: 'cscb_alpha_old', ...noLaunchStart }, personaOf(cfg, 'alpha'), home),
+        cannedGetResult({ instance_id: 'cscb_departed', labels: { tag_prompt: '1', service: 'cscb', persona: 'departed' }, ...noLaunchStart }),
+        cannedGetResult({ instance_id: 'cscb_alpha_old', ...noLaunchStart }, personaOf(cfg, 'alpha'), home),
       ]
       expect(rows.map((row) => 'launch_started_at' in row)).toEqual([false, false])
       const statusCalls: import('agent-director').StatusParams[] = []
-      const stub = installStub({ statusCalls, listResult: { spawns: rows } })
+      const stub = installStub({ statusCalls, listResult: { spawns: rows }, getFn: ({ instance_id }) => rows.find(row => row.instance_id === instance_id) })
       const clock = createFakeClock()
       const killedAt: number[] = []
       const kill = stub.kill.bind(stub)
@@ -4983,20 +4996,22 @@ describe('reconcileOrphans: the start sweep by persona kills its live strays wit
       const { cfg, home } = sweepConfig()
       const findMissingCalls: import('agent-director').FindMissingParams[] = []
       const killCalls: import('agent-director').KillParams[] = []
+      const fullRows = [
+        prePersonaRow('ended'),
+        prePersonaRow('missing'),
+        cannedGetResult({ instance_id: 'cscb_departed', state: 'ended', labels: { tag_prompt: '1', service: 'cscb', persona: 'departed' } }),
+        cannedGetResult({ instance_id: 'cscb_departed_old', state: 'missing', labels: { tag_prompt: '1', service: 'cscb', persona: 'departed' } }),
+        cannedGetResult({ instance_id: 'cscb_alpha_old', state: 'missing' }, personaOf(cfg, 'alpha'), home),
+        cannedGetResult({ cwd: fixtureSubdir('elsewhere'), state: 'ended' }, personaOf(cfg, 'gamma'), home),
+        cannedGetResult({}, personaOf(cfg, 'alpha'), home),
+      ]
       installStub({
         findMissingCalls,
         killCalls,
         listResult: {
-          spawns: [
-            prePersonaRow('ended'),
-            prePersonaRow('missing'),
-            cannedListRow({ instance_id: 'cscb_departed', state: 'ended', labels: { tag_prompt: '1', service: 'cscb', persona: 'departed' } }),
-            cannedListRow({ instance_id: 'cscb_departed_old', state: 'missing', labels: { tag_prompt: '1', service: 'cscb', persona: 'departed' } }),
-            cannedListRow({ instance_id: 'cscb_alpha_old', state: 'missing' }, personaOf(cfg, 'alpha'), home),
-            cannedListRow({ cwd: fixtureSubdir('elsewhere'), state: 'ended' }, personaOf(cfg, 'gamma'), home),
-            cannedListRow({}, personaOf(cfg, 'alpha'), home),
-          ],
+          spawns: fullRows,
         },
+        getFn: ({ instance_id }) => fullRows.find(row => row.instance_id === instance_id),
       })
 
       let result!: Awaited<ReturnType<typeof reconcileOrphans>>
@@ -5016,7 +5031,8 @@ describe('reconcileOrphans: the start sweep by persona kills its live strays wit
     ])('the findMissing sweep fails (%s): one failure line and the post-kill failure line; the start sweep ends with its summary, and no persona\'s outage flag or notice is raised', async (_label, findMissingError) => {
       const { cfg } = sweepConfig()
       const findMissingCalls: import('agent-director').FindMissingParams[] = []
-      installStub({ findMissingCalls, findMissingError, listResult: { spawns: [prePersonaRow('working')] } })
+      const fullRows = [prePersonaRow('working')]
+      installStub({ findMissingCalls, findMissingError, listResult: { spawns: fullRows }, getFn: ({ instance_id }) => fullRows.find(row => row.instance_id === instance_id) })
 
       let result!: Awaited<ReturnType<typeof reconcileOrphans>>
       const errLog = await withCapturedErr(async () => {
@@ -5045,7 +5061,7 @@ describe('reconcileOrphans: the start sweep by persona kills its live strays wit
       const killCalls: string[] = []
       const findMissingCalls: import('agent-director').FindMissingParams[] = []
       const stub = installStub()
-      stub.list = async () => ({ spawns: [...rows.values()] })
+      stub.list = async () => cannedListResult({ spawns: [...rows.values()] })
       stub.get = async (params) => cannedGetResult(rows.get(params.instance_id)!)
       stub.kill = async (params) => {
         killCalls.push(params.instance_id)
@@ -5183,7 +5199,7 @@ describe('reconcileOrphans: the start sweep by persona kills its live strays wit
       expectNoNoteLatch(h)
     })
 
-    test.each<[string, Readonly<Record<string, RetiredKeySeed>>, (h: RecoveryHarness) => ListRow[], number]>([
+    test.each<[string, Readonly<Record<string, RetiredKeySeed>>, (h: RecoveryHarness) => GetResult[], number]>([
       ['every absent key already recorded with no mark', { [LAUNCH_START_ABSENT_PERSONA_KEY]: { cause: RETIRED_KEY_CAUSE_REMOVED } }, (h) => [absentRow(h, LAUNCH_START_ABSENT_PERSONA_KEY, { state: 'ended' })], 1],
       ['no absent persona\'s row listed', { [LAUNCH_START_ABSENT_PERSONA_KEY]: { cause: RETIRED_KEY_CAUSE_REMOVED } }, (h) => [listed(h, h.keys[0]!)], 0],
     ])('nothing new to record (%s): no write, the record file byte-identical and no store line', async (_label, seeded, rows, named) => {
@@ -5240,7 +5256,7 @@ describe('reconcileOrphans: the start sweep by persona kills its live strays wit
     })
 
     // P's own row carrying the note latches P in every state, whatever its cwd.
-    test.each<[string, string, (h: RecoveryHarness) => Partial<ListRow>]>([
+    test.each<[string, string, (h: RecoveryHarness) => Partial<GetResult>]>([
       ['in P\'s working directory', 'waiting', () => ({})],
       ['in P\'s working directory', LIVENESS_DEAD_ROW_ENDED, () => ({})],
       ['in another existing cwd', 'waiting', (h) => ({ cwd: h.home })],
@@ -5262,11 +5278,11 @@ describe('reconcileOrphans: the start sweep by persona kills its live strays wit
     // form of "no launch start"), and one also carrying the note, which takes
     // the launch-start case only.
     const LISTED_LAUNCH_START_ROWS = [
-      ...launchStartRowsOf('list'),
-      ...launchStartCurrentLifeOf('list').slice(0, 1).map((row) => ({
+      ...launchStartRowsOf('get'),
+      ...launchStartCurrentLifeOf('get').slice(0, 1).map((row) => ({
         ...row,
         name: `${row.name}, provenance_conflict note`,
-        build: (persona: CannedRowPersona, home: string): ListRow => ({ ...row.build(persona, home), liveness_note: provenanceNote }),
+        build: (persona: CannedRowPersona, home: string): GetResult => ({ ...row.build(persona, home), liveness_note: provenanceNote }),
       })),
     ]
 
@@ -5294,7 +5310,7 @@ describe('reconcileOrphans: the start sweep by persona kills its live strays wit
 
     // The note on a row that is not a configured persona's own latches no one.
     // Each such row is live, so with no latch the sweep kills it as today.
-    test.each<[string, (h: RecoveryHarness, p: string) => ListRow]>([
+    test.each<[string, (h: RecoveryHarness, p: string) => GetResult]>([
       ['a row labelled P under another instance id', (h, p) => listed(h, p, { instance_id: `${personaInstanceId(p)}_old`, liveness_note: provenanceNote })],
       ['an absent persona\'s own row', (h) => absentRow(h, LAUNCH_START_ABSENT_PERSONA_KEY, { liveness_note: provenanceNote })],
       ['a pre-persona row', () => ({ ...prePersonaRow('waiting'), liveness_note: provenanceNote })],
@@ -5311,7 +5327,7 @@ describe('reconcileOrphans: the start sweep by persona kills its live strays wit
 
     test.each([
       ...[...nonLatchingNotes, unknownNote].map((note) => [`P's own row carrying the note ${note}`, (h: RecoveryHarness, p: string) => listed(h, p, { liveness_note: note })] as const),
-      ...LAUNCH_START_NON_LATCHING_ROWS.filter((row): row is LaunchStartNonLatchingRowOf<'list'> => row.shape === 'list').map(
+      ...LAUNCH_START_NON_LATCHING_ROWS.filter((row): row is LaunchStartNonLatchingRowOf<'get'> => row.shape === 'get').map(
         (row) => [row.name, (h: RecoveryHarness, p: string) => row.build(harnessPersona(h, p), h.home)] as const,
       ),
     ])('%s: latches no one and posts nothing', async (_label, build) => {
@@ -5373,12 +5389,12 @@ describe('reconcileOrphans: the start sweep by persona kills its live strays wit
 
     // list half: a restart is two harness lifetimes
     // over the same listed row; the second starts with P unlatched.
-    test.each<[string, (h: RecoveryHarness, p: string) => ListRow, (h: RecoveryHarness, p: string) => void]>([
+    test.each<[string, (h: RecoveryHarness, p: string) => GetResult, (h: RecoveryHarness, p: string) => void]>([
       ['carries provenance_conflict', (h, p) => listed(h, p, { liveness_note: provenanceNote }), (h, p) => expectNoteLatchedOnce(h, p, latchRowStateRead('waiting'))],
       [
         'reads pending with no launch start',
-        (h, p) => launchStartCurrentLifeOf('list')[0]!.build(harnessPersona(h, p), h.home),
-        (h, p) => expectLatchedOnce(h, p, launchStartLatch(p, launchStartCurrentLifeOf('list')[0]!)),
+        (h, p) => launchStartCurrentLifeOf('get')[0]!.build(harnessPersona(h, p), h.home),
+        (h, p) => expectLatchedOnce(h, p, launchStartLatch(p, launchStartCurrentLifeOf('get')[0]!)),
       ],
     ])('P\'s own listed row %s: P latches at each server start\'s sweep with exactly one post; after the restart\'s sweep the start pass answers latched for P with no call for it', async (_label, row, expectLatched) => {
       const first = buildRecoveryCase()
@@ -5619,7 +5635,7 @@ describe('reconcileOrphans: the start sweep by persona kills its live strays wit
     // left unkilled count as kept, and it logs one stop line and its summary.
     describe('the shutdown stop', () => {
       /** P's own row with the note (P latches), an absent persona's row (its key recorded) and B's row under another instance id (swept). */
-      function stopRows(h: RecoveryHarness, p: string, b: string): ListRow[] {
+      function stopRows(h: RecoveryHarness, p: string, b: string): GetResult[] {
         return [
           listed(h, b, { instance_id: `${personaInstanceId(b)}_old` }),
           listed(h, p, { liveness_note: provenanceNote }),
@@ -5909,7 +5925,7 @@ describe('reconcileOrphans: the start sweep by persona kills its live strays wit
     })
 
     /** The sweep's two holds: an absent persona's live row (its kill succeeds, held by the listing) and B's row under another instance id (its kill fails, held by the failure and marked). */
-    function heldRows(h: RecoveryHarness, b: string): { absent: ListRow; bOld: ListRow } {
+    function heldRows(h: RecoveryHarness, b: string): { absent: GetResult; bOld: GetResult } {
       const absent = absentRow(h, LAUNCH_START_ABSENT_PERSONA_KEY)
       const bOld = listed(h, b, { instance_id: `${personaInstanceId(b)}_old`, cwd: h.home })
       h.script({ killQueue: [cannedOk(cannedKillResult(true)), ...Array.from({ length: KILL_RETRY_TRIES }, () => cannedErr<StubKillResult>(errTmuxKillFailed()))] })
@@ -6120,7 +6136,7 @@ describe('collision ladder: a directory-broken persona keeps its row', () => {
       const calls = newLadderCalls()
       installStub({
         ...calls,
-        listResult: { spawns: [cannedListRow({ cwd: broken.rowCwd, state }, personaOf(cfg, 'c'), ladderHome())] },
+        listResult: { spawns: [cannedGetResult({ cwd: broken.rowCwd, state }, personaOf(cfg, 'c'), ladderHome())] },
         spawnQueue: collisionsThenOk(1),
         getQueue: state === 'working' ? [cannedOk(personaRow(cfg, 'c', { state, cwd: broken.rowCwd }))] : undefined,
         getResult: personaRow(cfg, 'c', { state: state === 'working' ? 'waiting' : state, cwd: broken.rowCwd }),
@@ -11303,10 +11319,11 @@ describe('agent-director failure text in startup records and the spawn-failure n
   }
 
   /** Stub alpha's sweep: one row with a wrong instance ID (swept and killed), its kill rejecting with `err`; answers the configuration and the row. */
-  function installOrphan(err: Error): { cfg: PersonaConfig; row: import('agent-director').ListRow } {
+  function installOrphan(err: Error): { cfg: PersonaConfig; row: import('agent-director').GetResult } {
     const { cfg, home } = orphanConfig()
-    const row = cannedListRow({ instance_id: 'cscb_alpha_old' }, personaOf(cfg, 'alpha'), home)
-    installStub({ listResult: { spawns: [row] }, killError: err })
+    const row = cannedGetResult({ instance_id: 'cscb_alpha_old' }, personaOf(cfg, 'alpha'), home)
+    const fullRows = [row]
+    installStub({ listResult: { spawns: fullRows }, getFn: ({ instance_id }) => fullRows.find(row => row.instance_id === instance_id), killError: err })
     return { cfg, row }
   }
 
@@ -11342,7 +11359,7 @@ describe('agent-director failure text in startup records and the spawn-failure n
     const readLog = captureStartupErrors()
     const err = new AgentDirectorError('kill', tokenErrName(), adDescription())
     let result: Awaited<ReturnType<typeof reconcileOrphans>> | undefined
-    let row!: import('agent-director').ListRow
+    let row!: import('agent-director').GetResult
     const errLog = await withCapturedErr(async () => {
       const orphan = installOrphan(err)
       row = orphan.row
@@ -14317,7 +14334,7 @@ describe('(hatch A2): the gets leaves alone latch no one and keep their behaviou
     const trail = makeTrailCapture()
     // The poller reads through the harness's client, the session manager's too.
     h.script({
-      listResult: { spawns: [cannedListRow({ state: 'check_permission', liveness_note: provenanceNote }, persona, h.home)] },
+      listResult: { spawns: [cannedGetResult({ state: 'check_permission', liveness_note: provenanceNote }, persona, h.home)] },
       getResult: harnessRow(h, persona, { state: 'check_permission', liveness_note: provenanceNote, permission_requests: [cannedPermissionRequest()] }),
     })
     const ivl = startManualPoller({
@@ -14469,10 +14486,11 @@ describe('bypassing findMissing runs, the memo window on the session manager\'s 
   // makes a new findMissing call; an ordinary one reuses the memo.
   test('demo: a bypassing run inside the 10 s window makes a new findMissing call, and an ordinary one reuses the memo: an ordinary run primes it; a bypassing run inside FIND_MISSING_MEMO_TTL_MS calls again and is memoized; an ordinary caller after it makes no call and gets its result; at the window\'s end an ordinary caller calls again', async () => {
     const findMissingCalls: import('agent-director').FindMissingParams[] = []
+    const fullRows = [prePersonaRow('waiting')]
     installStub({
       findMissingCalls,
       findMissingQueue: [cannedOk(OLD_LEFT_LIVE), cannedOk(OLD_MARKED_MISSING), cannedOk(OLD_LEFT_LIVE)],
-      listResult: { spawns: [prePersonaRow('waiting')] },
+      listResult: { spawns: fullRows }, getFn: ({ instance_id }) => fullRows.find(row => row.instance_id === instance_id),
     })
     expect(FIND_MISSING_MEMO_TTL_MS).toBe(10_000)
 
@@ -14498,7 +14516,8 @@ describe('bypassing findMissing runs, the memo window on the session manager\'s 
   })
 
   test('a bypassing run started while an ordinary run is in flight makes its own call; an ordinary caller arriving during it joins it, and the older run settling first leaves the bypassing run in flight: a caller arriving after that joins the bypassing run, not the older result', async () => {
-    const stub = installStub({ listResult: { spawns: [prePersonaRow('waiting')] } })
+    const fullRows = [prePersonaRow('waiting')]
+    const stub = installStub({ listResult: { spawns: fullRows }, getFn: ({ instance_id }) => fullRows.find(row => row.instance_id === instance_id) })
     const { held, calls } = holdFirstFindMissingCalls(stub, 2)
 
     const ordinary = sweepDeadTmuxChannel(C, 'dead-session')
@@ -14528,7 +14547,8 @@ describe('bypassing findMissing runs, the memo window on the session manager\'s 
   })
 
   test('an older run resolving after a newer one leaves the newer result: each bypassing caller gets its own run\'s result, and a later ordinary caller reuses the newer one', async () => {
-    const stub = installStub({ listResult: { spawns: [prePersonaRow('waiting')] } })
+    const fullRows = [prePersonaRow('waiting')]
+    const stub = installStub({ listResult: { spawns: fullRows }, getFn: ({ instance_id }) => fullRows.find(row => row.instance_id === instance_id) })
     const { held, calls } = holdFirstFindMissingCalls(stub, 2)
 
     const older = bypassingFindMissingSweep(C, BYPASS_SITE)
@@ -14558,11 +14578,12 @@ describe('bypassing findMissing runs, the memo window on the session manager\'s 
     ],
   ])('a failed bypassing run (%s) logs one line, is not memoized and leaves the earlier result for later ordinary callers', async (_label, err, answer, words) => {
     const findMissingCalls: import('agent-director').FindMissingParams[] = []
+    const fullRows = [prePersonaRow('waiting')]
     installStub({
       findMissingCalls,
       findMissingQueue: [cannedOk(OLD_MARKED_MISSING), cannedErr(err())],
       findMissingResult: OLD_LEFT_LIVE,
-      listResult: { spawns: [prePersonaRow('waiting')] },
+      listResult: { spawns: fullRows }, getFn: ({ instance_id }) => fullRows.find(row => row.instance_id === instance_id),
     })
 
     await reconcileOrphans(cfg)
@@ -16837,7 +16858,7 @@ describe('(hatch A2): the gets leaves alone latch no one on a pending row with n
     const requested: CannedGetResult = { ...row.build(persona, h.home), permission_requests: [cannedPermissionRequest()] }
     // The poller reads through the harness's client, the session manager's too.
     h.script({
-      listResult: { spawns: [cannedListRow({ state: 'check_permission' }, persona, h.home)] },
+      listResult: { spawns: [cannedGetResult({ state: 'check_permission' }, persona, h.home)] },
       getResult: requested,
     })
     const ivl = startManualPoller({
@@ -17211,10 +17232,11 @@ const HOLD_READ_SITES: ReadonlyArray<readonly [string, HoldReadSite]> = [
     read: holdReadName(START_SWEEP_KILL_STATUS_SITE),
     run: (h, p, answer) => {
       h.script({
-        listResult: { spawns: [cannedListRow({ cwd: h.home }, harnessPersona(h, p), h.home)] },
+        listResult: { spawns: [cannedGetResult({ cwd: h.home }, harnessPersona(h, p), h.home)] },
         killQueue: [cannedErr(errTmuxUnresponsive('kill')), cannedOk(cannedKillResult(true))],
         statusQueue: confirmedPendingReads([holdStatusAnswer(answer)]),
       })
+      scriptSweepFullRows(h, [cannedGetResult({ cwd: h.home }, harnessPersona(h, p), h.home)])
       return h.startSweep()
     },
     // The listed row's cwd re-pointed the hold before the read.
@@ -17225,7 +17247,8 @@ const HOLD_READ_SITES: ReadonlyArray<readonly [string, HoldReadSite]> = [
     listsOnly: true,
     run: (h, p, answer) => {
       if ('noRow' in answer) throw new Error('a list has no no-row answer')
-      h.script({ listResult: { spawns: [cannedListRow({ state: answer.state }, harnessPersona(h, p), h.home)] } })
+      h.script({ listResult: { spawns: [cannedGetResult({ state: answer.state }, harnessPersona(h, p), h.home)] } })
+      scriptSweepFullRows(h, [cannedGetResult({ state: answer.state }, harnessPersona(h, p), h.home)])
       return h.startSweep()
     },
     directory: (h, p) => harnessPersona(h, p).working_directory,
@@ -29031,11 +29054,11 @@ describe('Running Agent launch provenance and asynchronous wiring', () => {
     return answer
   }
 
-  test.each(BOTH_AGENTS)('%s payload is not superseded by legacy Full Row fields in a service-list answer', async agent => {
+  test.each(BOTH_AGENTS)('%s launch provenance survives a refused Bot in a light service-list answer', async agent => {
     const { h, p, b } = agentCase(agent, { harnessNow: true })
     const persona = harnessPersona(h, p), at = h.clock.now()
-    // Older clients included these Full Row fields in list. The production
-    // list boundary must still project only identity, even for a refused Bot.
+    // A shared Full Row seed is projected before list answers; a refused
+    // Bot needs no detail read and cannot supersede this in-flight launch.
     const row = harnessRow(h, persona, { agent: OTHER_AGENT[agent], state: 'ended', session_id: 'new-session', started_at: iso(at + 1), launch_started_at: iso(at + 1) })
     h.script({ listResult: { spawns: [row] } })
     const held = holdLaunchCall(h, 'spawn'), order = recordCallOrder(h)

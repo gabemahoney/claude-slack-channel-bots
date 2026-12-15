@@ -14,7 +14,7 @@ test('the up predicate checks current eligibility even with stale serving and br
   })
   expect(throwing('alpha')).toBe(false)
 })
-import { cannedDecideResult, cannedGetResultPlural, cannedListRow, cannedPermissionRequest } from './test-helpers/agent-director-stub.ts'
+import { cannedListResult, cannedDecideResult, cannedGetResultPlural, cannedListRow, cannedPermissionRequest } from './test-helpers/agent-director-stub.ts'
 /**
  * persona-connection-wiring.test.ts — Each persona's connection feeds its own
  * pipeline and click handler, and the server's Slack seams resolve to the
@@ -1036,7 +1036,7 @@ describe('section 6 carry: a click is decided only through the persona whose con
     const decideCalls: DecideParams[] = []
     const request = cannedPermissionRequest({ request_token: REQUEST_TOKEN })
     const ad = {
-      list: async () => ({ spawns: [cannedListRow({ state: 'check_permission' }, h.A, dir)] }),
+      list: async () => cannedListResult({ spawns: [cannedListRow({ state: 'check_permission' }, h.A, dir)] }),
       get: async () => cannedGetResultPlural({ state: 'check_permission', permission_requests: [request] }, h.A, dir),
       decide: async (params: DecideParams) => {
         decideCalls.push(params)

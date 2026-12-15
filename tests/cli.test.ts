@@ -134,7 +134,7 @@ import { createLaunchPromptPreparer } from '../src/bot-system-prompt.ts'
 import { agentSwitchFreshStartLine } from '../src/live-row-sequence.ts'
 import { launchSession, setSystemPromptPreparer } from '../src/session-manager.ts'
 import type { LaunchSessionResult } from '../src/restart.ts'
-import { cannedSpawnResult, errInstanceIdCollision, CONFLICT_CASES, KILL_FAILED_DESCRIPTIONS, SAMPLE_LAUNCH_START_DEFAULT, SAMPLE_LAUNCH_START_NONE, SAMPLE_LAUNCH_START_WHOLE, STUB_SURVIVOR_PIDS, STUB_TMUX_SOCKET_PATH, UNAVAILABLE_FORMS, UNUSABLE_NAME_FAULTS, cannedGetResult, cannedKillResult, cannedListRow, cannedStatusResult, errCallTimeout, errConfigMalformed, errCwdNotFound, errGeneric, errInternal, errInvalidFlags, errPauseTimeout, errRelayModeOff, errSchemaMismatch, errSpawnNotFound, errSpawnNotInteractive, errSpawnNotPausable, errSystemInstallDisappeared, errSystemInstallNotFound, errSystemInstallTooOld, errTmuxCaptureFailed, errTmuxKillFailed, errTmuxNotAvailable, errTmuxNotAvailableDifferentServer, errTmuxSendKeys, errTmuxSessionConflict, errTmuxSessionCreate, errTmuxUnresponsive, errUnknownErrorName, errUnusableName, makePassingGateDeps, makeStubCallLog, makeStubClient, makeStubCreateClient, provenanceNote, stubCallCount, type StubClientOptions, type StubCreateClientOptions } from './test-helpers/agent-director-stub.ts'
+import { cannedListResult, cannedSpawnResult, errInstanceIdCollision, CONFLICT_CASES, KILL_FAILED_DESCRIPTIONS, SAMPLE_LAUNCH_START_DEFAULT, SAMPLE_LAUNCH_START_NONE, SAMPLE_LAUNCH_START_WHOLE, STUB_SURVIVOR_PIDS, STUB_TMUX_SOCKET_PATH, UNAVAILABLE_FORMS, UNUSABLE_NAME_FAULTS, cannedGetResult, cannedKillResult, cannedListRow, cannedStatusResult, errCallTimeout, errConfigMalformed, errCwdNotFound, errGeneric, errInternal, errInvalidFlags, errPauseTimeout, errRelayModeOff, errSchemaMismatch, errSpawnNotFound, errSpawnNotInteractive, errSpawnNotPausable, errSystemInstallDisappeared, errSystemInstallNotFound, errSystemInstallTooOld, errTmuxCaptureFailed, errTmuxKillFailed, errTmuxNotAvailable, errTmuxNotAvailableDifferentServer, errTmuxSendKeys, errTmuxSessionConflict, errTmuxSessionCreate, errTmuxUnresponsive, errUnknownErrorName, errUnusableName, makePassingGateDeps, makeStubCallLog, makeStubClient, makeStubCreateClient, provenanceNote, stubCallCount, type StubClientOptions, type StubCreateClientOptions } from './test-helpers/agent-director-stub.ts'
 import { makeQueue } from './test-helpers/delivery-queue.ts'
 import { makeRecoveryHarness, personaOf as harnessPersonaOf, personaRow, type RecoveryHarness } from './test-helpers/recovery-harness.ts'
 import { endedTurn, writeTranscript } from './test-helpers/working-row-panes.ts'
@@ -2642,8 +2642,6 @@ describe('clean_restart — --server or the named bots', () => {
   /** A name no persona has; no printed line may repeat it. */
   const UNDECLARED = 'not_a_declared_bot'
 
-  type ListedRow = Awaited<ReturnType<CliDeps['directorList']>>[number]
-
   /** The reproduction's two bots, other_bot first. */
   const twoBots = (overrides: Partial<Omit<PersonaConfig, 'personas'>> = {}): PersonaConfig =>
     makeMultiPersonaConfig([{ name: OTHER_BOT }, { name: CALLER_BOT }], root, overrides)
@@ -2678,7 +2676,7 @@ describe('clean_restart — --server or the named bots', () => {
         directorGet: async (id) => read(id),
         teardownRead: async (id) => read(id),
         directorList: async () =>
-          [otherId(), callerId()].map((id) => cannedListRow({ instance_id: id, ...read(id) } as Partial<ListedRow> & { instance_id: string })),
+          cannedListResult({ spawns: [otherId(), callerId()].map((id) => cannedListRow({ instance_id: id, state: read(id).state! })) }).spawns,
         directorPause: async (id) => {
           if (id === o.hangingPause) return new Promise<void>(() => {})
           phase.set(id, 'paused')
@@ -3398,7 +3396,7 @@ describe('createDirectorOps', () => {
 
   test('directorList makes one list whose request is exactly the service label filter, and answers the Client\'s rows unchanged', async () => {
     const { client, calls } = fakeClient()
-    expect(await createDirectorOps(() => client).directorList()).toEqual([LIST_ROW])
+    expect(await createDirectorOps(() => client).directorList()).toEqual(cannedListResult({ spawns: [LIST_ROW] }).spawns)
     expect(calls).toEqual([['list', { label: [SERVICE_LABEL] }]])
     expect(Object.keys(calls[0]![1] as object)).toEqual(['label'])
     assertNoLeak({ calls })
@@ -3440,7 +3438,7 @@ describe('createDirectorOps', () => {
     await ops.directorPause(opsId(), true)
     await ops.directorPause(opsId(), false)
     expect(await ops.directorKill(opsId())).toEqual(cannedKillResult(true))
-    expect(await ops.directorList()).toEqual([LIST_ROW])
+    expect(await ops.directorList()).toEqual(cannedListResult({ spawns: [LIST_ROW] }).spawns)
 
     expect(gets).toBe(8)
     const req = { instance_id: opsId() }

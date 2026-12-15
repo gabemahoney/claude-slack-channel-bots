@@ -7,8 +7,7 @@ import { isPendingWithNoLaunchStart } from '../../src/pending-row.ts'
  * - The pre-persona row a hold is begun on (only the `service` and
  *   `channel` labels): `PRE_PERSONA_ID`, its labels `PRE_PERSONA_LABELS` and
  *   its session `PRE_PERSONA_SESSION`.
- * - Start-sweep rows and the sweep: `listed` (a persona's own row as the
- *   `list` gives it), `absentRow` (a row a spawn of an absent persona left,
+ * - Start-sweep rows and the sweep: `listed` (a persona's Full Row seed for list discovery and get enrichment), `absentRow` (a row a spawn of an absent persona left,
  *   in the harness's first persona's directory) and `sweepOver` (the sweep
  *   over those rows as `main()` runs it, with the calls in order and what the
  *   first kill met).
@@ -38,7 +37,7 @@ import { isPendingWithNoLaunchStart } from '../../src/pending-row.ts'
 
 import { realpathSync } from 'node:fs'
 
-import type { ListRow } from 'agent-director'
+import type { GetResult } from 'agent-director'
 import type { PersonaConfig } from '../../src/config.ts'
 import {
   OLD_LIFE_WAIT_END_HOLD_ENDED,
@@ -83,9 +82,9 @@ export const PRE_PERSONA_SESSION = personaTmuxSessionName(PRE_PERSONA_ID.replace
 // The start sweep's rows and the sweep
 // ---------------------------------------------------------------------------
 
-/** Persona `key`'s own row as the start sweep's `list` gives it (its id, labels and directory; `waiting`), with `overrides`. */
-export function listed(h: RecoveryHarness, key: string, overrides: Partial<ListRow> = {}): ListRow {
-  return cannedListRow(overrides, personaOf(h, key), h.home)
+/** Persona `key`'s Full Row seed (`waiting`): list gets its light projection; get supplies its details. */
+export function listed(h: RecoveryHarness, key: string, overrides: Partial<GetResult> = {}): GetResult {
+  return cannedGetResult(overrides, personaOf(h, key), h.home)
 }
 
 /**
@@ -93,8 +92,8 @@ export function listed(h: RecoveryHarness, key: string, overrides: Partial<ListR
  * (`cscb_<key>`, labelled `key`, in the harness's first persona's working
  * directory), with `overrides`.
  */
-export function absentRow(h: RecoveryHarness, key: string, overrides: Partial<ListRow> = {}): ListRow {
-  return cannedListRow(overrides, { ...personaOf(h, h.keys[0]!), key }, h.home)
+export function absentRow(h: RecoveryHarness, key: string, overrides: Partial<GetResult> = {}): GetResult {
+  return cannedGetResult(overrides, { ...personaOf(h, h.keys[0]!), key }, h.home)
 }
 
 /** What one start sweep did: its result, every stub call in order, and the record writes made and the personas latched when its first kill was sent. */
@@ -105,7 +104,7 @@ export interface SweepRun {
 }
 
 /** Serve live and cscb_<key> fixtures through get once, then preserve later/post-kill read scripts. */
-export function scriptSweepFullRows(h: RecoveryHarness, rows: readonly ListRow[]): void {
+export function scriptSweepFullRows(h: RecoveryHarness, rows: readonly GetResult[]): void {
   const beforeGet = (h.stub.calls as StubClientOptions).getFn
   const full = new Map(rows.filter((row) => AGENT_DIRECTOR_LIVE_STATES.has(row.state) || (row.instance_id.startsWith(PERSONA_INSTANCE_ID_PREFIX) && row.instance_id.length > PERSONA_INSTANCE_ID_PREFIX.length)).map((row) => [row.instance_id, row]))
   const confirmed = new Set<string>()
@@ -128,7 +127,7 @@ export function scriptSweepFullRows(h: RecoveryHarness, rows: readonly ListRow[]
  */
 export async function sweepOver(
   h: RecoveryHarness,
-  rows: readonly ListRow[],
+  rows: readonly GetResult[],
   config: PersonaConfig = h.config,
   isShuttingDown?: () => boolean,
 ): Promise<SweepRun> {

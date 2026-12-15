@@ -386,7 +386,8 @@ tests/
     test-14-fmk-kill-fails.sh # HO §7 scenarios 16, 2 and 15, in that order, fmk: a kill that really fails deletes and launches
                                    # nothing; with the tmux shim in fail-kill, for a pre-persona row seeded on 0.10.0 met at an upgrade's first start, a persona
                                    # removed from the config at a start, a config_dir mismatch, a cwd mismatch and a persona removed while the server runs, each kill
-                                   # answers ErrTmuxKillFailed, the row is kept and one alert is routed (see fmk scenario list)
+                                   # answers ErrTmuxKillFailed, the row is kept and one alert is routed; per-worker filtered list discovery plus get
+                                   # proves every counted live worker has its exact session recorded (see fmk scenario list)
     test-15-fmk-prefix-neighbour.sh  # explicit Typed reconnect/neighbor rules; separate covered conditional-pause/resume restart beside the same neighbor
     test-16-fmk-conflict.sh # HO §7 scenarios 4 and 19, fmk: a session holding a persona's name latches it; re-checks retry until the harness removes it
                                    # Built in five phases, one function each, so scenario 19's legs join the same phases: 1. the first life; 2. `stop
@@ -631,7 +632,7 @@ tests/
       agent-delivery-upgrade-case.ts # marker-first adapter: frozen identity, source check, read-only materializer and bridge-owned runtime settings
       displayed-states.ts          # current packed poller/engine; legacy installed-module normalization for teardown; real AD/hook controls
       covered-regression-assertions.ts # pure bound Result, retained abandonment and unrelated-session observers; image-only CLI
-      displayed-state-assertions.ts # pure HTTP post/list-state oracles shared by the image driver and host observation controls
+      displayed-state-assertions.ts # pure HTTP post/list-state and Full Row session-identity oracles shared by the image driver and host controls
       transcript-receipts.ts       # packed production matcher; scoped receipts, observed pre-restart journal history, order, latency and usage
       real-observations.ts         # structured AD state and refusal observations
       real-case-assertions.ts      # deterministic gate/heavy case checks and negative self-check controls
@@ -2421,7 +2422,7 @@ Host-safety audits pin the eight-module import graph, including `codex-crash-bar
 
 ### fmk scenarios
 
-The startup sweep makes one service-filtered `list`, then one Full Row `get` per applied persona's own `cscb_<key>` instance, live or finished, before its latch/cwd verdict. A stray gets one `get` just before its own kill when a hold needs its directory; kept pre-persona rows and strays swept with no hold set get none. Unconfigured own-ID rows use light identity/state facts for retired-entry clears; their note-only diagnostics need no read. Sweep call counts include the selected startup reads; test-32's delivery measurement windows start after the sweep.
+The startup sweep makes one service-filtered `list`, then selected Full Row `get` enrichment for each supported, unprotected applied persona's own `cscb_<key>` instance, live or finished, before its latch/cwd verdict. A stray gets one `get` just before its own kill when a hold needs its directory; kept pre-persona rows and strays swept with no hold set get none. Unconfigured own-ID rows use light identity/state facts for retired-entry clears; their note-only diagnostics need no read. Ambiguous own-row reads retain the shared settle confirmation budget. Refused-protected rows receive no get. Sweep call counts include the selected startup reads; test-32's delivery measurement windows start after the sweep.
 
 Each fmk scenario of agent-director's handoff to CSCB, §7 (lifecycle scenario),
 is one script, named here; scenario 14 has no script, and scenario 17 is a
@@ -3386,8 +3387,9 @@ The Typed leg’s raw/normalized list controls remain:
 | Production delivery client normalized `working` filter | One `working` row with `displayed_state=idle_screen` |
 | Raw and normalized `check_permission`, unaged and aged request | One `check_permission` row |
 
-Returned list rows match persona, instance, agent, working directory and tmux
-name, bracketed by get checks of the same durable session. Poller calls check
+Returned Light Rows match persona, instance, agent and expected states.
+Fresh session-bound `get` checks around list observations verify working directory
+and tmux name on the same durable session. Poller calls check
 exact count/state/identity before production consumption. After a real server
 launch, the server stops with its worker alive; a fresh tracker checks actual
 HTTP posts against the production trail. Repeated ticks yield one unaged post,
@@ -4459,6 +4461,12 @@ These hold for every fmk script:
 
 Each HO §7 scenario's script, what it drives and what it checks. The
 script's header comment is its full specification.
+
+Test 14 independently enumerates live stub workers and requires each leg's
+minimum count. For each worker, a harness `list --tmux-session-name <session> --limit 1`
+discovers an ID; single-ID `get` must match both that ID and the worker's exact
+`tmux_session_name`. Failed, vanished or unusable evidence fails accounting.
+These harness observations are excluded from CSCB call counts.
 
 | Scenario | Script | Sites | Outcomes checked | Modes, helpers and settings |
 |---|---|---|---|---|

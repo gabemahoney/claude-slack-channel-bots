@@ -231,6 +231,7 @@ import { personaInstanceId, personaKey, renderPersonaRef } from '../src/persona-
 import { createPersonaUpPredicate } from '../src/persona-start.ts'
 import type { PersonaConnectionStatus } from '../src/persona-connections.ts'
 import {
+  cannedListResult,
   cannedDecideResult,
   cannedGetPermissionResponse,
   cannedGetResult,
@@ -587,7 +588,7 @@ describe('refused permission service', () => {
     let visible = true
     const gets: string[] = [], permissions: string[] = []
     const ivl = startPoller(() => ({
-      list: async () => ({ spawns: [checkPermRow(A), checkPermRow(B)] }),
+      list: async () => cannedListResult({ spawns: [checkPermRow(A), checkPermRow(B)] }),
       get: async ({ instance_id }: { instance_id: string }) => {
         gets.push(instance_id)
         const p = instance_id === INSTANCE_A ? A : B
@@ -612,7 +613,7 @@ describe('refused permission service', () => {
 
   test('an awaited discovery row settling after refusal cannot post or track its request', async () => {
     const entered = Promise.withResolvers<void>(), held = Promise.withResolvers<ReturnType<typeof getResult>>()
-    const ivl = startPoller(() => ({ list: async () => ({ spawns: [checkPermRow(A), checkPermRow(B)] }),
+    const ivl = startPoller(() => ({ list: async () => cannedListResult({ spawns: [checkPermRow(A), checkPermRow(B)] }),
       get: async ({ instance_id }: { instance_id: string }) => {
         if (instance_id === INSTANCE_A) { entered.resolve(); return held.promise }
         return getResult([cannedPermissionRequest({ request_token: TOKEN_B })], B)
@@ -635,7 +636,7 @@ describe('b.sh3 A2 unknown permission post outcomes', () => {
     let request = cannedPermissionRequest({ request_token: TOKEN_A })
     let visible = true
     const ivl = startPoller(() => ({
-      list: async () => ({ spawns: [checkPermRow(), checkPermRow(B)] }),
+      list: async () => cannedListResult({ spawns: [checkPermRow(), checkPermRow(B)] }),
       get: async ({ instance_id }: { instance_id: string }) => instance_id === INSTANCE_A
         ? getResult([...(visible ? [request] : []), ...(withSibling ? [cannedPermissionRequest({ request_token: TOKEN_B, request_id: 2 })] : [])])
         : getResult([cannedPermissionRequest({ request_token: TOKEN_B })], B),
@@ -755,7 +756,7 @@ describe.each(['claude', 'codex'] as const)('%s listed-row read budget', agent =
     let failNextGet = false
     const start = (opts: Partial<PollerDeps> = {}) => {
       const ivl = startPoller(() => ({
-        list: async () => { lists++; return { spawns: listed ? [row] : [] } },
+        list: async () => { lists++; return cannedListResult({ spawns: listed ? [row] : [] }) },
         get: async () => {
           gets++
           if (failNextGet) { failNextGet = false; throw new Error('injected get failure') }
@@ -771,7 +772,7 @@ describe.each(['claude', 'codex'] as const)('%s listed-row read budget', agent =
       requests: (open: boolean) => {
         projection = { ...cannedGetResult({ state: row.state, agent, permission_requests: [],
           unproven_requests: open ? [cannedPermissionRequest({ request_token: TOKEN_A })] : [] }, A, personaDir),
-          state_changed_at: row.state_changed_at }
+          state_changed_at: row.state_changed_at! }
       } }
   }
 
@@ -889,7 +890,7 @@ describe.each(['claude', 'codex'] as const)('%s listed-row read budget', agent =
     ]
     const gets: string[] = []
     const ivl = startPoller(() => ({
-      list: async () => ({ spawns: rows }),
+      list: async () => cannedListResult({ spawns: rows }),
       get: async ({ instance_id }) => {
         gets.push(instance_id)
         return { ...cannedGetResult({ instance_id, state: 'waiting', permission_requests: [], unproven_requests: [] }, A, personaDir),
@@ -1068,7 +1069,7 @@ describe('the prompt\'s section stays within Slack\'s section-text limit, with a
     const trail = makeTrailCapture()
     const logCalls: unknown[][] = []
     const ivl = startPoller(() => ({
-      list: async () => ({ spawns: [checkPermRow()] }),
+      list: async () => cannedListResult({ spawns: [checkPermRow()] }),
       get: async () => getResult([cannedPermissionRequest({ request_token: TOKEN_A, tool_input: JSON.stringify({ command }) })]),
     }), { emitTrail: trail.emit, log: (...args) => { logCalls.push(args) } })
     for (let n = 0; n < 3; n++) await ivl.tick()
@@ -1084,7 +1085,7 @@ describe('the prompt\'s section stays within Slack\'s section-text limit, with a
   test('a tool name over the cap is cut, ending …, in the posted text and in the section\'s header', async () => {
     const shownName = `${'T'.repeat(PROMPT_TOOL_NAME_MAX - 1)}…`
     const ivl = startPoller(() => ({
-      list: async () => ({ spawns: [checkPermRow()] }),
+      list: async () => cannedListResult({ spawns: [checkPermRow()] }),
       get: async () => getResult([cannedPermissionRequest({ request_token: TOKEN_A, tool_name: 'T'.repeat(1_000) })]),
     }))
     await ivl.tick()
@@ -1107,7 +1108,7 @@ describe.each(['claude', 'codex'] as const)('%s poller tick — Case 1: new entr
     const logCalls: unknown[][] = []
     const trail = makeTrailCapture()
     const ivl = startPoller(() => ({
-      list: async () => ({ spawns: [checkPermRow()] }),
+      list: async () => cannedListResult({ spawns: [checkPermRow()] }),
       get: async () => getResult([row]),
     }), { log: (...args) => { logCalls.push(args) }, emitTrail: trail.emit })
 
@@ -1161,7 +1162,7 @@ describe.each(['claude', 'codex'] as const)('%s poller tick — Case 1: new entr
   test('falls back to raw-string on unparseable tool_input', async () => {
     scriptPostTs(stubA, POST_TS)
     const ivl = startPoller(() => ({
-      list: async () => ({ spawns: [checkPermRow()] }),
+      list: async () => cannedListResult({ spawns: [checkPermRow()] }),
       get: async () => getResult([cannedPermissionRequest({ request_token: TOKEN_A, tool_input: '{not json' })]),
     }), { log: () => { /* swallow warning */ } })
     await ivl.tick()
@@ -1170,7 +1171,7 @@ describe.each(['claude', 'codex'] as const)('%s poller tick — Case 1: new entr
 
   test('get() ErrSpawnNotFound → skip silently, no entry recorded', async () => {
     const ivl = startPoller(() => ({
-      list: async () => ({ spawns: [checkPermRow()] }),
+      list: async () => cannedListResult({ spawns: [checkPermRow()] }),
       get: async () => { throw errSpawnNotFound() },
     }))
     await ivl.tick()
@@ -1181,7 +1182,7 @@ describe.each(['claude', 'codex'] as const)('%s poller tick — Case 1: new entr
   test('postMessage returns no ts → no live entry recorded', async () => {
     scriptPostTs(stubA, undefined)
     const ivl = startPoller(() => ({
-      list: async () => ({ spawns: [checkPermRow()] }),
+      list: async () => cannedListResult({ spawns: [checkPermRow()] }),
       get: async () => getResult([cannedPermissionRequest({ request_token: TOKEN_A })]),
     }), { log: () => { /* swallow */ } })
     await ivl.tick()
@@ -1201,7 +1202,7 @@ describe('poller tick — persona routing', () => {
     let aRows = [cannedPermissionRequest({ request_token: TOKEN_A, request_id: 1 })]
     const bRows = [cannedPermissionRequest({ request_token: TOKEN_B, request_id: 2 })]
     const ivl = startPoller(() => ({
-      list: async () => ({ spawns: [checkPermRow(A), checkPermRow(B)] }),
+      list: async () => cannedListResult({ spawns: [checkPermRow(A), checkPermRow(B)] }),
       get: async (p: { instance_id: string }) =>
         p.instance_id === INSTANCE_A ? getResult(aRows, A) : getResult(bRows, B),
       getPermission: async (params: GetPermissionParams): Promise<GetPermissionResult> =>
@@ -1231,7 +1232,7 @@ describe('poller tick — persona routing', () => {
     scriptPostTs(stubA, POST_TS, POST_TS_2)
     let rows = [cannedPermissionRequest({ request_token: TOKEN_A, request_id: 1 })]
     const ivl = startPoller(() => ({
-      list: async () => ({ spawns: [checkPermRow()] }),
+      list: async () => cannedListResult({ spawns: [checkPermRow()] }),
       get: async () => getResult(rows),
       getPermission: async (params: GetPermissionParams): Promise<GetPermissionResult> =>
         cannedGetPermissionResponse({ request_token: params.request_token, decision: 'allow', decision_reason: null }),
@@ -1260,9 +1261,9 @@ describe('poller tick — persona routing', () => {
     const logCalls: unknown[][] = []
     const getCalls: unknown[] = []
     const ivl = startPoller(() => ({
-      list: async () => ({
+      list: async () => (cannedListResult({
         spawns: [cannedListRow({ state: 'check_permission', labels }, A, personaDir)],
-      }),
+      })),
       get: async (params: unknown) => {
         getCalls.push(params)
         return getResult([cannedPermissionRequest({ request_token: TOKEN_A })])
@@ -1293,7 +1294,7 @@ describe('poller tick — persona routing', () => {
     const ivl = startPoller(() => ({
       list: async () => {
         if (listError) throw listError
-        return { spawns }
+        return cannedListResult({ spawns })
       },
       get: async (params: unknown) => {
         getCalls.push(params)
@@ -1331,7 +1332,7 @@ describe('poller tick — persona routing', () => {
     clients.setUnavailable(KEY_A)
     scriptPostTs(stubA, POST_TS)
     const ivl = startPoller(() => ({
-      list: async () => ({ spawns: [checkPermRow()] }),
+      list: async () => cannedListResult({ spawns: [checkPermRow()] }),
       get: async () => getResult([cannedPermissionRequest({ request_token: TOKEN_A, request_id: 1 })]),
     }), { log: (...args) => { logCalls.push(args) }, emitTrail: trail.emit })
 
@@ -1367,7 +1368,7 @@ describe('poller tick — persona routing', () => {
     const getPermissionCalls: GetPermissionParams[] = []
     let listed = true
     const ivl = startPoller(() => ({
-      list: async () => ({ spawns: listed ? [checkPermRow()] : [] }),
+      list: async () => cannedListResult({ spawns: listed ? [checkPermRow()] : [] }),
       get: async () => getResult([cannedPermissionRequest({ request_token: TOKEN_A, request_id: 1 })]),
       getPermission: async (params: GetPermissionParams): Promise<GetPermissionResult> => {
         getPermissionCalls.push(params)
@@ -1403,7 +1404,7 @@ describe('poller tick — persona routing', () => {
     const getCalls: unknown[] = []
     const getPermissionCalls: GetPermissionParams[] = []
     const ivl = startPoller(() => ({
-      list: async () => ({ spawns: [checkPermRow()] }),
+      list: async () => cannedListResult({ spawns: [checkPermRow()] }),
       get: async (params: unknown) => {
         getCalls.push(params)
         return getResult([cannedPermissionRequest({ request_token: TOKEN_A, request_id: 1 })])
@@ -1443,7 +1444,7 @@ describe('poller tick — persona routing', () => {
     const logCalls: unknown[][] = []
     clients.setUnavailable(KEY_D)
     const ivl = startPoller(() => ({
-      list: async () => ({ spawns: [checkPermRow(D)] }),
+      list: async () => cannedListResult({ spawns: [checkPermRow(D)] }),
       get: async () => getResult([cannedPermissionRequest({ request_token: TOKEN_A, request_id: 1 })], D),
     }), { log: (...args) => { logCalls.push(args) } })
     await ivl.tick()
@@ -1456,13 +1457,12 @@ describe('poller tick — persona routing', () => {
     expect(slackCalls(stubA, stubB, stubD)).toBe(0)
   })
 
-  test('a row in the default canned form (current launch labels, the default fixture cwd) routes by its persona label', async () => {
+  test('a row in the default canned form (current launch labels) routes by its persona label', async () => {
     const row = cannedListRow({ instance_id: INSTANCE_A, state: 'check_permission' })
     expect(row.labels).toEqual({ service: 'cscb', persona: KEY_A, tag_prompt: '1' })
-    expect(row.cwd).toBe(defaultCannedRowCwd())
     scriptPostTs(stubA, POST_TS)
     const ivl = startPoller(() => ({
-      list: async () => ({ spawns: [row] }),
+      list: async () => cannedListResult({ spawns: [row] }),
       get: async () => getResult([cannedPermissionRequest({ request_token: TOKEN_A, request_id: 1 })]),
     }))
     await ivl.tick()
@@ -1503,7 +1503,7 @@ describe('poller tick — `dm` destination', () => {
     scriptPostTs(stub, POST_TS)
     const trail = makeTrailCapture()
     const ivl = startPoller(() => ({
-      list: async () => ({ spawns: [checkPermRow(persona)] }),
+      list: async () => cannedListResult({ spawns: [checkPermRow(persona)] }),
       get: async () => getResult([request(TOKEN_A, 1)], persona),
     }), { emitTrail: trail.emit })
     await ivl.tick()
@@ -1531,7 +1531,7 @@ describe('poller tick — `dm` destination', () => {
     stubD.script.open.push(openedDm(chosen))
     let rows = [request(TOKEN_A, 1), request(TOKEN_B, 2)]
     const ivl = startPoller(() => ({
-      list: async () => ({ spawns: [checkPermRow(D)] }),
+      list: async () => cannedListResult({ spawns: [checkPermRow(D)] }),
       get: async () => getResult(rows, D),
     }))
     await ivl.tick()
@@ -1547,7 +1547,7 @@ describe('poller tick — `dm` destination', () => {
     const destinations = createPersonaDestinations({ log: () => {}, getPersonaConfig: () => config })
     expect(await destinations.post(D, asWebClient(stubD.web), { text: 'a notice' })).toMatchObject({ outcome: 'posted', channelId: D_DM })
     const ivl = startPoller(() => ({
-      list: async () => ({ spawns: [checkPermRow(D)] }),
+      list: async () => cannedListResult({ spawns: [checkPermRow(D)] }),
       get: async () => getResult([request(TOKEN_A, 1)], D),
     }), { destinations })
     await ivl.tick()
@@ -1559,7 +1559,7 @@ describe('poller tick — `dm` destination', () => {
     scriptPostTs(stubA, POST_TS)
     scriptPostTs(stubD, POST_TS_2)
     const ivl = startPoller(() => ({
-      list: async () => ({ spawns: [checkPermRow(A), checkPermRow(D)] }),
+      list: async () => cannedListResult({ spawns: [checkPermRow(A), checkPermRow(D)] }),
       get: async (p: { instance_id: string }) =>
         p.instance_id === INSTANCE_A ? getResult([request(TOKEN_A, 1)], A) : getResult([request(TOKEN_B, 2)], D),
     }))
@@ -1598,7 +1598,7 @@ describe('poller tick — `dm` destination', () => {
     scriptPostTs(stub, POST_TS)
     let rows = [request(TOKEN_A, 1)]
     const ivl = startPoller(() => ({
-      list: async () => ({ spawns: [checkPermRow(persona)] }),
+      list: async () => cannedListResult({ spawns: [checkPermRow(persona)] }),
       get: async () => getResult(rows, persona),
       getPermission: allowAll,
     }))
@@ -1630,7 +1630,7 @@ describe('poller tick — `dm` destination', () => {
     const trail = makeTrailCapture()
     const logCalls: unknown[][] = []
     const ivl = startPoller(() => ({
-      list: async () => ({ spawns: [checkPermRow(D)] }),
+      list: async () => cannedListResult({ spawns: [checkPermRow(D)] }),
       get: async () => getResult([request(TOKEN_A, 1)], D),
     }), { emitTrail: trail.emit, log: (...args) => { logCalls.push(args) } })
     await ivl.tick()
@@ -1657,7 +1657,7 @@ describe('poller tick — `dm` destination', () => {
     const getPermissionCalls: GetPermissionParams[] = []
     let rows = [request(TOKEN_A, 1)]
     const ivl = startPoller(() => ({
-      list: async () => ({ spawns: [checkPermRow(D)] }),
+      list: async () => cannedListResult({ spawns: [checkPermRow(D)] }),
       get: async () => getResult(rows, D),
       getPermission: async (params: GetPermissionParams): Promise<GetPermissionResult> => {
         getPermissionCalls.push(params)
@@ -1746,7 +1746,7 @@ describe('poller tick — fungible mode: prompts at the fungible destination (be
     const destinations = createPersonaDestinations({ log: (line) => { logCalls.push([line]) }, getPersonaConfig: () => config })
     const { hold } = makeHold(logCalls, destinations)
     const ivl = startPoller(() => ({
-      list: async () => ({ spawns: [checkPermRow(persona)] }),
+      list: async () => cannedListResult({ spawns: [checkPermRow(persona)] }),
       get: async () => getResult([cannedPermissionRequest({ request_token: TOKEN_A, request_id: 1 })], persona),
     }), { destinations, destinationHold: hold, log: (...args) => { logCalls.push(args) }, emitTrail: trail.emit })
     for (let i = 0; i < ticks; i++) await ivl.tick()
@@ -1870,7 +1870,7 @@ describe('poller tick — the applied set swapped mid-tick by a confirmed reload
     const persona = getPersona(key)!
     const stub = key === KEY_A ? stubA : stubD
     const ivl = startPoller(() => ({
-      list: async () => ({ spawns: [checkPermRow(persona)] }),
+      list: async () => cannedListResult({ spawns: [checkPermRow(persona)] }),
       get: async () => {
         change()
         return getResult([request(TOKEN_A, 1)], persona)
@@ -1896,7 +1896,7 @@ describe('poller tick — the applied set swapped mid-tick by a confirmed reload
     let rows = [request(TOKEN_A, 1)]
     let removeDuringGet = false
     const ivl = startPoller(() => ({
-      list: async () => ({ spawns: [checkPermRow(A)] }),
+      list: async () => cannedListResult({ spawns: [checkPermRow(A)] }),
       get: async () => {
         if (removeDuringGet) unapply(KEY_A)
         return getResult(rows, A)
@@ -1937,7 +1937,7 @@ describe('poller tick — the applied set swapped mid-tick by a confirmed reload
     const first = makeDeferredWebApiCall()
     stubA.script.post.push(first.outcome)
     const ivl = startPoller(() => ({
-      list: async () => ({ spawns: [checkPermRow(A)] }),
+      list: async () => cannedListResult({ spawns: [checkPermRow(A)] }),
       get: async () => getResult(rows, A),
     }), { log: (...args) => { logCalls.push(args) } })
     const ticking = ivl.tick()
@@ -2049,7 +2049,7 @@ describe('poller tick — a destination failure holds the persona\'s prompts and
       const logCalls: unknown[][] = []
       const { clock, hold } = makeHold(logCalls)
       const ivl = startPoller(() => ({
-        list: async () => ({ spawns: [checkPermRow(persona)] }),
+        list: async () => cannedListResult({ spawns: [checkPermRow(persona)] }),
         get: async () => getResult([request(TOKEN_A, 1)], persona),
       }), { emitTrail: trail.emit, log: (...args) => { logCalls.push(args) }, destinationHold: hold })
       // Fires one tick at virtual time `ms` and waits one zero-delay timer: every
@@ -2150,7 +2150,7 @@ describe('poller tick — a destination failure holds the persona\'s prompts and
     const logCalls: unknown[][] = []
     const { hold } = makeHold(logCalls)
     const ivl = startPoller(() => ({
-      list: async () => ({ spawns: [checkPermRow(D)] }),
+      list: async () => cannedListResult({ spawns: [checkPermRow(D)] }),
       get: async () => getResult([request(TOKEN_A, 1)], D),
     }), { emitTrail: trail.emit, log: (...args) => { logCalls.push(args) }, destinationHold: hold })
     await ivl.tick()
@@ -2170,7 +2170,7 @@ describe('poller tick — a destination failure holds the persona\'s prompts and
     const { clock, hold } = makeHold(logCalls)
     let bRows = [request(TOKEN_A, 1)]
     const ivl = startPoller(() => ({
-      list: async () => ({ spawns: [checkPermRow(D), checkPermRow(B)] }),
+      list: async () => cannedListResult({ spawns: [checkPermRow(D), checkPermRow(B)] }),
       get: async (p: { instance_id: string }) =>
         p.instance_id === INSTANCE_D ? getResult([request(TOKEN_A, 1)], D) : getResult(bRows, B),
     }), { emitTrail: trail.emit, log: (...args) => { logCalls.push(args) }, destinationHold: hold })
@@ -2209,7 +2209,7 @@ describe('poller tick — a destination failure holds the persona\'s prompts and
     const { clock, hold } = makeHold(logCalls)
     let rows = [request(TOKEN_A, 1)]
     const ivl = startPoller(() => ({
-      list: async () => ({ spawns: [checkPermRow(D)] }),
+      list: async () => cannedListResult({ spawns: [checkPermRow(D)] }),
       get: async () => getResult(rows, D),
       getPermission: async (params: GetPermissionParams): Promise<GetPermissionResult> => {
         getPermissionCalls.push(params)
@@ -2263,7 +2263,7 @@ describe('poller tick — a destination failure holds the persona\'s prompts and
       const { clock, hold } = makeHold(logCalls)
       let rows = [request(TOKEN_A, 1)]
       const ivl = startPoller(() => ({
-        list: async () => ({ spawns: [checkPermRow(A)] }),
+        list: async () => cannedListResult({ spawns: [checkPermRow(A)] }),
         get: async () => getResult(rows, A),
         getPermission: allowAll,
       }), { emitTrail: trail.emit, log: (...args) => { logCalls.push(args) }, destinationHold: hold })
@@ -2346,7 +2346,7 @@ describe('poller tick — a destination failure holds the persona\'s prompts and
       const { hold } = makeHold(logCalls)
       let rows = [request(TOKEN_A, 1), request(TOKEN_B, 2)]
       const ivl = startPoller(() => ({
-        list: async () => ({ spawns: [checkPermRow(A)] }),
+        list: async () => cannedListResult({ spawns: [checkPermRow(A)] }),
         get: async () => getResult(rows, A),
         getPermission: allowAll,
       }), { emitTrail: trail.emit, log: (...args) => { logCalls.push(args) }, destinationHold: hold })
@@ -2409,7 +2409,7 @@ describe('poller tick — a destination failure holds the persona\'s prompts and
       const { hold } = makeHold(logCalls)
       let rows = [request(TOKEN_A, 1)]
       const ivl = startPoller(() => ({
-        list: async () => ({ spawns: [checkPermRow(A)] }),
+        list: async () => cannedListResult({ spawns: [checkPermRow(A)] }),
         get: async () => getResult(rows, A),
       }), { emitTrail: trail.emit, log: (...args) => { logCalls.push(args) }, destinationHold: hold })
       for (let n = 0; n < 4; n++) await ivl.tick()
@@ -2539,7 +2539,7 @@ describe('poller tick — a throw while a persona\'s retry is due leaves it retr
     const instanceA = personaInstanceId(A.key)
     const instanceB = personaInstanceId(B.key)
     const row = (persona, id) => ad.cannedListRow(
-      id === undefined ? { state: 'check_permission', permission_requests: undefined } : { state: 'check_permission', instance_id: id },
+      id === undefined ? { state: 'check_permission' } : { state: 'check_permission', instance_id: id },
       persona, input.personaDir)
     const request = (request_token, request_id) => ad.cannedPermissionRequest({ request_token, request_id })
     let spawns = [row(A)]
@@ -2748,7 +2748,7 @@ describe('poller tick — duplicate (instance_id, request_token) is a no-op', ()
     scriptPostTs(stubA, POST_TS)
     const row = cannedPermissionRequest({ request_token: TOKEN_A, request_id: 5 })
     const ivl = startPoller(() => ({
-      list: async () => ({ spawns: [checkPermRow()] }),
+      list: async () => cannedListResult({ spawns: [checkPermRow()] }),
       get: async () => getResult([row]),
     }))
 
@@ -2774,7 +2774,7 @@ describe('poller tick — duplicate (instance_id, request_token) is a no-op', ()
     scriptPostTs(stubA, POST_TS)
     const row = cannedPermissionRequest({ request_token: TOKEN_A, request_id: 5 })
     const ivl = startPoller(() => ({
-      list: async () => ({ spawns: [checkPermRow()] }),
+      list: async () => cannedListResult({ spawns: [checkPermRow()] }),
       get: async () => getResult([row]),
     }))
 
@@ -2811,7 +2811,7 @@ describe('poller tick — two concurrent open rows on a single tick', () => {
     projection.unproven_requests = projection.permission_requests
 
     const ivl = startPoller(() => ({
-      list: async () => ({ spawns: [checkPermRow()] }),
+      list: async () => cannedListResult({ spawns: [checkPermRow()] }),
       get: async () => projection,
     }))
     await ivl.tick()
@@ -2838,7 +2838,7 @@ describe('poller tick — two concurrent open rows on a single tick', () => {
       cannedPermissionRequest({ request_token: TOKEN_B, request_id: 2 }),
     ]
     const ivl = startPoller(() => ({
-      list: async () => ({ spawns: [checkPermRow()] }),
+      list: async () => cannedListResult({ spawns: [checkPermRow()] }),
       get: async () => getResult(rows),
     }))
 
@@ -2867,7 +2867,7 @@ describe('poller tick — non-positive open-rows responses', () => {
     ]
     const getPermissionCalls: GetPermissionParams[] = []
     const ivl = startPoller(() => ({
-      list: async () => ({ spawns: [checkPermRow()] }),
+      list: async () => cannedListResult({ spawns: [checkPermRow()] }),
       get: async () => getResult(permissionsList),
       getPermission: async (params: GetPermissionParams): Promise<GetPermissionResult> => {
         getPermissionCalls.push(params)
@@ -2903,7 +2903,7 @@ describe('poller tick — non-positive open-rows responses', () => {
   test('null `permission_requests` → logs and skips the row, no postMessage', async () => {
     const logCalls: unknown[][] = []
     const ivl = startPoller(() => ({
-      list: async () => ({ spawns: [checkPermRow()] }),
+      list: async () => cannedListResult({ spawns: [checkPermRow()] }),
       get: async () => getResult(null),
     }), { log: (...args) => { logCalls.push(args) } })
     await ivl.tick()
@@ -2921,7 +2921,7 @@ describe('poller tick — non-positive open-rows responses', () => {
     scriptPostTs(stubA, POST_TS)
     let projectionMode: 'present' | 'null' = 'present'
     const ivl = startPoller(() => ({
-      list: async () => ({ spawns: [checkPermRow()] }),
+      list: async () => cannedListResult({ spawns: [checkPermRow()] }),
       get: async () => projectionMode === 'present'
         ? getResult([cannedPermissionRequest({ request_token: TOKEN_A, request_id: 3 })])
         : getResult(null),
@@ -2945,7 +2945,7 @@ describe('poller tick — non-positive open-rows responses', () => {
     scriptPostTs(stubA, POST_TS)
     let projectionMode: 'present' | 'undefined' = 'present'
     const ivl = startPoller(() => ({
-      list: async () => ({ spawns: [checkPermRow()] }),
+      list: async () => cannedListResult({ spawns: [checkPermRow()] }),
       get: async () => projectionMode === 'present'
         ? getResult([cannedPermissionRequest({ request_token: TOKEN_A, request_id: 3 })])
         // permission_requests field omitted entirely
@@ -2966,7 +2966,7 @@ describe('poller tick — non-positive open-rows responses', () => {
   test('undefined `permission_requests` → same as null (logs + skips)', async () => {
     const logCalls: unknown[][] = []
     const ivl = startPoller(() => ({
-      list: async () => ({ spawns: [checkPermRow()] }),
+      list: async () => cannedListResult({ spawns: [checkPermRow()] }),
       // permission_requests field omitted entirely
       get: async () => getResult(),
     }), { log: (...args) => { logCalls.push(args) } })
@@ -2986,9 +2986,9 @@ describe('poller tick — non-positive open-rows responses', () => {
 describe('poller tick — row disappears from plural projection (closure reconciliation)', () => {
   test('handled=false: getPermission called → verdict chat.update fires on disappeared row → entry dropped', async () => {
     scriptPostTs(stubA, POST_TS)
-    let listReturn: import('agent-director').ListResult = {
+    let listReturn: import('agent-director').ListResult = cannedListResult({
       spawns: [checkPermRow()],
-    }
+    })
     const getPermissionCalls: GetPermissionParams[] = []
     const ivl = startPoller(() => ({
       list: async () => listReturn,
@@ -3006,7 +3006,7 @@ describe('poller tick — row disappears from plural projection (closure reconci
     expect(seeded?.handled).toBe(false)
 
     // Tick 2: spawn no longer in check_permission → reconciliation
-    listReturn = { spawns: [] }
+    listReturn = cannedListResult({ spawns: [] })
     await ivl.tick()
 
     expect(getPermissionCalls).toHaveLength(1)
@@ -3027,9 +3027,9 @@ describe('poller tick — row disappears from plural projection (closure reconci
     // verdict surface is a known, acceptable tradeoff (see source comment on
     // `buildVerdictRendering`).
     scriptPostTs(stubA, POST_TS)
-    let listReturn: import('agent-director').ListResult = {
+    let listReturn: import('agent-director').ListResult = cannedListResult({
       spawns: [checkPermRow()],
-    }
+    })
     const getPermissionCalls: GetPermissionParams[] = []
     const ivl = startPoller(() => ({
       list: async () => listReturn,
@@ -3046,7 +3046,7 @@ describe('poller tick — row disappears from plural projection (closure reconci
     expect(getLivePermission(INSTANCE_A, TOKEN_A)?.handled).toBe(true)
 
     // Tick 2: spawn disappears → reconciliation runs regardless of handled.
-    listReturn = { spawns: [] }
+    listReturn = cannedListResult({ spawns: [] })
     await ivl.tick()
 
     expect(getPermissionCalls).toHaveLength(1)
@@ -3094,7 +3094,7 @@ async function seedAndClose(opts: {
   let rowsPresent = true
   const ivl = startPoller(() => ({
     ...makeStubClient(calls),
-    list: async params => { calls.listCalls.push(params ?? {}); return { spawns: [checkPermRow()] } },
+    list: async params => { calls.listCalls.push(params ?? {}); return cannedListResult({ spawns: [checkPermRow()] }) },
     get: async params => { calls.getCalls.push(params); return getResult(rowsPresent
       ? [cannedPermissionRequest({ request_token: token, request_id: 1, tool_use_id: null })]
       : []) },
@@ -3138,7 +3138,7 @@ describe('newly-closed reconciliation + verdict rendering', () => {
     if (form === 'payload retry') stubA.script.post.push({ kind: 'platform', error: 'invalid_blocks' })
     const ivl = startPoller(() => ({
       ...makeStubClient(calls),
-      list: async params => { calls.listCalls.push(params ?? {}); return { spawns: [checkPermRow()] } },
+      list: async params => { calls.listCalls.push(params ?? {}); return cannedListResult({ spawns: [checkPermRow()] }) },
       get: async params => { calls.getCalls.push(params); return getResult(closed ? [] : [initial]) },
       getPermission: async (params: GetPermissionParams) => {
         getPermissionCalls.push(params)
@@ -3279,7 +3279,7 @@ describe('newly-closed reconciliation + verdict rendering', () => {
 
     let rowsPresent: Array<{ token: string; req_id: number }> = [{ token: TOKEN_A, req_id: 1 }]
     const ivl = startPoller(() => ({
-      list: async () => ({ spawns: [checkPermRow()] }),
+      list: async () => cannedListResult({ spawns: [checkPermRow()] }),
       get: async () => getResult(rowsPresent.map((r) =>
         cannedPermissionRequest({ request_token: r.token, request_id: r.req_id }),
       )),
@@ -3330,7 +3330,7 @@ describe('newly-closed reconciliation + verdict rendering', () => {
 
     let rowsPresent = true
     const ivl = startPoller(() => ({
-      list: async () => ({ spawns: [checkPermRow()] }),
+      list: async () => cannedListResult({ spawns: [checkPermRow()] }),
       get: async () => getResult(rowsPresent
         ? [cannedPermissionRequest({ request_token: TOKEN_A, request_id: 1 })]
         : []),
@@ -3368,7 +3368,7 @@ describe('newly-closed reconciliation + verdict rendering', () => {
     let rowsPresent = true
     let throwOnNext = true
     const ivl = startPoller(() => ({
-      list: async () => ({ spawns: [checkPermRow()] }),
+      list: async () => cannedListResult({ spawns: [checkPermRow()] }),
       get: async () => getResult(rowsPresent
         ? [cannedPermissionRequest({ request_token: TOKEN_A, request_id: 1 })]
         : []),
@@ -3414,7 +3414,7 @@ describe('newly-closed reconciliation + verdict rendering', () => {
       { token: TOKEN_B, req_id: 2 },
     ]
     const ivl = startPoller(() => ({
-      list: async () => ({ spawns: [checkPermRow()] }),
+      list: async () => cannedListResult({ spawns: [checkPermRow()] }),
       get: async () => getResult(presentRows.map((r) =>
         cannedPermissionRequest({ request_token: r.token, request_id: r.req_id }),
       )),
@@ -3470,7 +3470,7 @@ describe('poller tick — skipped-tick observability', () => {
     const ivl = startPoller(() => ({
       list: async () => {
         await new Promise<void>((resolve) => { resolveTick = resolve })
-        return { spawns: [] }
+        return cannedListResult({ spawns: [] })
       },
       get: async () => cannedGetResult({ instance_id: 'x' }),
     }), { log: (...args) => { logCalls.push(args) } })
@@ -3505,7 +3505,7 @@ describe('poller tick — skipped-tick observability', () => {
         if (hangTick) {
           await new Promise<void>((resolve) => { resolveTick = resolve })
         }
-        return { spawns: [] }
+        return cannedListResult({ spawns: [] })
       },
       get: async () => cannedGetResult({ instance_id: 'x' }),
     }), { log: (...args) => { logCalls.push(args) } })
@@ -3548,7 +3548,7 @@ describe('list failure episodes', () => {
       list: async () => {
         listCalls++
         if (failing) throw failure
-        return { spawns: [] }
+        return cannedListResult({ spawns: [] })
       },
       get: async () => cannedGetResult({ instance_id: INSTANCE_A }),
     }), { log: (...args) => { logCalls.push(args) } })
@@ -3587,7 +3587,7 @@ describe('list failure episodes', () => {
     const getClient = () => ({
       list: async () => {
         if (failing) throw new Error('list unavailable')
-        return { spawns: [] }
+        return cannedListResult({ spawns: [] })
       },
       get: async () => cannedGetResult({ instance_id: INSTANCE_A }),
     })
@@ -3619,7 +3619,7 @@ describe('poller lifecycle', () => {
   test('startPermissionPoller is idempotent', () => {
     const ivl = makeManualInterval()
     const getClient = () => ({
-      list: async () => ({ spawns: [] }),
+      list: async () => cannedListResult({ spawns: [] }),
       get: async () => cannedGetResult({ instance_id: 'x' }),
     })
     const deps: PollerDeps = {
@@ -3645,7 +3645,7 @@ describe('poller lifecycle', () => {
   test('dropPermission removes the live entry', async () => {
     scriptPostTs(stubA, POST_TS)
     const ivl = startPoller(() => ({
-      list: async () => ({ spawns: [checkPermRow()] }),
+      list: async () => cannedListResult({ spawns: [checkPermRow()] }),
       get: async () => getResult([cannedPermissionRequest({ request_token: TOKEN_A, request_id: 1 })]),
     }))
     await ivl.tick()
@@ -3661,7 +3661,7 @@ describe('poller lifecycle', () => {
   test('markHandled returns true and sets handled=true when entry exists', async () => {
     scriptPostTs(stubA, POST_TS)
     const ivl = startPoller(() => ({
-      list: async () => ({ spawns: [checkPermRow()] }),
+      list: async () => cannedListResult({ spawns: [checkPermRow()] }),
       get: async () => getResult([cannedPermissionRequest({ request_token: TOKEN_A, request_id: 1 })]),
     }))
     await ivl.tick()
@@ -3679,7 +3679,7 @@ describe('trail events — cscb.poller.row_decision and cscb.chat_post.attempted
   /** Start the poller over one open A request (TOKEN_A) that stays open. */
   function startOneOpenRow(trail: TrailCapture, opts: Partial<PollerDeps> = {}): ManualIntervalControl {
     return startPoller(() => ({
-      list: async () => ({ spawns: [checkPermRow()] }),
+      list: async () => cannedListResult({ spawns: [checkPermRow()] }),
       get: async () => getResult([cannedPermissionRequest({ request_token: TOKEN_A, request_id: 1 })]),
     }), { emitTrail: trail.emit, ...opts })
   }
@@ -3716,7 +3716,7 @@ describe('trail events — cscb.poller.row_decision and cscb.chat_post.attempted
       cannedPermissionRequest({ request_token: TOKEN_A, request_id: 1 }),
     ]
     const ivl = startPoller(() => ({
-      list: async () => ({ spawns: [checkPermRow()] }),
+      list: async () => cannedListResult({ spawns: [checkPermRow()] }),
       get: async () => getResult(listProjection),
       getPermission: async (params: GetPermissionParams): Promise<GetPermissionResult> =>
         cannedGetPermissionResponse({ request_token: params.request_token, decision: 'allow', decision_reason: null }),
@@ -3741,7 +3741,7 @@ describe('trail events — cscb.poller.row_decision and cscb.chat_post.attempted
       cannedPermissionRequest({ request_token: TOKEN_A, request_id: 1 }),
     ]
     const ivl = startPoller(() => ({
-      list: async () => ({ spawns: [checkPermRow()] }),
+      list: async () => cannedListResult({ spawns: [checkPermRow()] }),
       get: async () => getResult(listProjection),
       getPermission: async (_: GetPermissionParams): Promise<GetPermissionResult> => {
         throw errPermissionRequestNotFound()
@@ -3762,7 +3762,7 @@ describe('trail events — cscb.poller.row_decision and cscb.chat_post.attempted
   test('action=non_conforming_skipped omits request_token entirely', async () => {
     const trail = makeTrailCapture()
     const ivl = startPoller(() => ({
-      list: async () => ({ spawns: [checkPermRow()] }),
+      list: async () => cannedListResult({ spawns: [checkPermRow()] }),
       get: async () => getResult(null),
     }), { emitTrail: trail.emit, log: () => { /* swallow */ } })
     await ivl.tick()
@@ -3783,7 +3783,7 @@ describe('trail events — cscb.poller.row_decision and cscb.chat_post.attempted
       cannedPermissionRequest({ request_token: TOKEN_A, request_id: 1 }),
     ]
     const ivl = startPoller(() => ({
-      list: async () => ({ spawns: [checkPermRow()] }),
+      list: async () => cannedListResult({ spawns: [checkPermRow()] }),
       get: async () => getResult(listProjection),
       getPermission: async (_: GetPermissionParams): Promise<GetPermissionResult> => {
         throw errGeneric('get-permission', 'ErrTransient', 'transient')
@@ -3894,7 +3894,7 @@ describe('trail events — cscb.chat_update.attempted (poller-triggered)', () =>
     ]
     const logCalls: unknown[][] = []
     const ivl = startPoller(() => ({
-      list: async () => ({ spawns: [checkPermRow()] }),
+      list: async () => cannedListResult({ spawns: [checkPermRow()] }),
       get: async () => getResult(listProjection),
       getPermission: getPermissionImpl,
     }), { emitTrail: trail.emit, log: (...args) => { logCalls.push(args) } })
@@ -3998,7 +3998,7 @@ describe('— withOutageDetection wrapper integration (keyed by persona)', () =>
   test('per-row client.get: ErrSystemInstallDisappeared → ad-unreachable raised under the persona key; no Slack postMessage', async () => {
     const getCalls: unknown[] = []
     const ivl = startPoller(() => ({
-      list: async () => ({ spawns: [checkPermRow()] }),
+      list: async () => cannedListResult({ spawns: [checkPermRow()] }),
       get: async (params: unknown) => {
         getCalls.push(params)
         throw new ErrSystemInstallDisappeared('get', '/bin/ad')
@@ -4026,7 +4026,7 @@ describe('— withOutageDetection wrapper integration (keyed by persona)', () =>
     let rowsPresent = true
     const getPermCalls: GetPermissionParams[] = []
     const ivl = startPoller(() => ({
-      list: async () => ({ spawns: rowsPresent ? [checkPermRow()] : [] }),
+      list: async () => cannedListResult({ spawns: rowsPresent ? [checkPermRow()] : [] }),
       get: async () => getResult(rowsPresent
         ? [cannedPermissionRequest({ request_token: TOKEN_A, request_id: 1 })]
         : []),
@@ -4125,7 +4125,7 @@ describe('an agent-director call failure on list, get or getPermission is logged
     const ivl = startPoller(() => ({
       list: async () => {
         if (site === 'list') throw makeErr()
-        return { spawns: rowsPresent ? [checkPermRow()] : [] }
+        return cannedListResult({ spawns: rowsPresent ? [checkPermRow()] : [] })
       },
       get: async () => {
         if (site === 'get') throw makeErr()
@@ -4178,7 +4178,7 @@ describe('F4 — wedge detector', () => {
     const { clock, hold } = makeHold(logCalls)
     let empty = true
     const ivl = startPoller(() => ({
-      list: async () => ({ spawns: [checkPermRow(persona)] }),
+      list: async () => cannedListResult({ spawns: [checkPermRow(persona)] }),
       get: async () => getResult(empty ? [] : [cannedPermissionRequest({ request_token: TOKEN_A })], persona),
       getPermission: async (params: GetPermissionParams): Promise<GetPermissionResult> =>
         cannedGetPermissionResponse({ request_token: params.request_token, decision: 'allow', decision_reason: null }),
@@ -4608,7 +4608,7 @@ describe('F4 — wedge detector', () => {
     // get() behavior is switchable per tick: 'empty' | 'transient' | 'notfound'.
     let mode: 'empty' | 'transient' | 'notfound' = 'empty'
     const ivl = startPoller(() => ({
-      list: async () => ({ spawns: [checkPermRow()] }),
+      list: async () => cannedListResult({ spawns: [checkPermRow()] }),
       get: async () => {
         if (mode === 'transient') throw errGeneric('get', 'ErrTransientGet', 'transient read failure')
         if (mode === 'notfound') throw errSpawnNotFound()
@@ -4906,7 +4906,7 @@ function makeNotUpScenario(
   const trail = makeTrailCapture()
   const byInstance = (id: string) => config.personas.filter(isSupportedPersona).find((p) => personaInstanceId(p.key) === id)
   const ivl = startPoller(() => ({
-    list: async () => ({ spawns: [...[...listed].map((p) => checkPermRow(p)), ...extraRows] }),
+    list: async () => cannedListResult({ spawns: [...[...listed].map((p) => checkPermRow(p)), ...extraRows] }),
     get: async ({ instance_id }) => {
       getCalls.push(instance_id)
       return getResult(open.get(instance_id) ?? [], byInstance(instance_id))
@@ -5529,7 +5529,7 @@ describe('poller tick — a throw on one row, request or closed entry is caught 
     let spawns: unknown = {}
     const logCalls: unknown[][] = []
     const ivl = startPoller(() => ({
-      list: async () => ({ spawns: spawns as ReturnType<typeof checkPermRow>[] }),
+      list: async () => cannedListResult({ spawns: spawns as ReturnType<typeof checkPermRow>[] }),
       get: async () => getResult([requestA()]),
     }), { emitTrail: makeTrailCapture().emit, log: (...args) => { logCalls.push(args) } })
     const tickLines = () => logLines(logCalls, TICK_FAILED_LEAD)
@@ -5628,7 +5628,7 @@ describe('poller tick — a throw on one row, request or closed entry is caught 
     const thrown = new Error('injected: log write failed')
     const logCalls: unknown[][] = []
     const ivl = startPoller(() => ({
-      list: async () => ({ spawns: [checkPermRow()] }),
+      list: async () => cannedListResult({ spawns: [checkPermRow()] }),
       get: async () => getResult([requestA()]),
     }), {
       emitTrail: makeTrailCapture().emit,
@@ -5709,7 +5709,7 @@ describe('a confirmed prompt or warning stays registered and latched through pos
     let trailFaults = 0
     let open: PermissionRequestRow[] = [requestA()]
     const ivl = startPoller(() => ({
-      list: async () => ({ spawns: [checkPermRow()] }),
+      list: async () => cannedListResult({ spawns: [checkPermRow()] }),
       get: async () => getResult(open),
       getPermission: async (params: GetPermissionParams): Promise<GetPermissionResult> =>
         cannedGetPermissionResponse({ request_token: params.request_token, decision: 'allow', decision_reason: null }),
@@ -6044,7 +6044,7 @@ test('eligibility lost during open-row get prevents prompt effects while a suppo
   const held = new Promise<void>(resolve => { release = resolve })
   const calls: string[] = []
   const ivl = startPoller(() => ({
-    list: async () => ({ spawns: [checkPermRow(A), checkPermRow(B)] }),
+    list: async () => cannedListResult({ spawns: [checkPermRow(A), checkPermRow(B)] }),
     get: async ({ instance_id }) => {
       calls.push(instance_id)
       if (instance_id === INSTANCE_A) { entered(); await held }

@@ -691,7 +691,7 @@ describe('start sweep qualification barrier', () => {
   test.each(SETTINGS)('settle %p: two independent waits overlap; fresh rows keep their list positions before any cwd decision', async settleMs => {
     const h = rig(settleMs), keys = [...h.keys].reverse()
     const reads = new Map<string, number>()
-    const listed = keys.map(key => cannedListRow({ state: 'pending', launch_started_at: undefined, cwd: h.home }, personaOf(h, key), h.home, 'light'))
+    const listed = keys.map(key => cannedListRow({ state: 'pending' }, personaOf(h, key), h.home, 'light'))
     h.script({ listResult: { spawns: listed }, getFn: params => {
       const key = keys.find(key => personaInstanceId(key) === params.instance_id)!
       const count = reads.get(key) ?? 0

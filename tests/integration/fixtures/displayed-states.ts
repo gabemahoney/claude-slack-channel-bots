@@ -36,7 +36,7 @@ const trail: any[] = []
 const log: unknown[] = []
 const results: unknown[] = []
 const capture = <T>(value: T): T => { results.push(value); return value }
-const { assertPermissionPosts, assertListStates } = await import('./displayed-state-assertions.ts')
+const { assertPermissionPosts, assertListStates, assertSessionIdentity } = await import('./displayed-state-assertions.ts')
 const root = realpathSync(process.env.SCENARIO_ROOT!)
 for (const name of ['HOME', 'TMUX_TMPDIR', 'SLACK_STATE_DIR', 'DISPLAY_WORK', 'DISPLAY_BIN']) {
   const path = realpathSync(process.env[name]!)
@@ -164,11 +164,7 @@ const clients = startup.createDeliveryClientFactory(callTimeoutMs)
 const deliveryClient = await clients.clientFor(key)
 let session = ''
 function bind(row: any) {
-  assert.equal(row.instance_id, instance)
-  assert.equal(row.session_id, session)
-  assert.equal(row.agent, 'claude')
-  assert.equal(row.labels.persona, key)
-  assert.equal(row.labels.service, 'cscb')
+  assertSessionIdentity(row, { instance, session, persona: key, cwd: work, tmuxSession: initial.tmux_session_name })
   return row
 }
 async function read() { return bind(capture(await raw.get({ instance_id: instance }))) }
@@ -209,6 +205,7 @@ async function appliedHook(event: string) {
 await appliedHook('SessionStart')
 function projection(row: any) {
   return { instance_id: row.instance_id, session_id: row.session_id, state: row.state, displayed_state: row.displayed_state,
+    agent: row.agent, labels: row.labels, cwd: row.cwd, tmux_session_name: row.tmux_session_name, jsonl_path: row.jsonl_path,
     since: row.since, request_token: row.request_token, unchanged_minutes: row.unchanged_minutes, permission_requests: row.permission_requests?.map((r: any) => ({ request_token: r.request_token,
       request_id: r.request_id, delivery: r.delivery, requested_at: r.requested_at, hook_gone_at: r.hook_gone_at, tool_name: r.tool_name })) }
 }
@@ -223,35 +220,25 @@ async function observeState(expected: string) {
   evidence('get-status', { session_id: session, get: projection(row), status: projection(status) })
   return row
 }
-/** agent-director 0.20 (b.qzj): list rows are Light Rows with no cwd or
- * tmux_session_name; read those of the listed rows with get-many on their ids,
- * at most get-many's default Id Cap (20) per call. Every listed id must have a row. */
-async function listedDetails(rows: any[]): Promise<Map<string, any>> {
-  const out = new Map<string, any>()
-  const ids = rows.map(row => row.instance_id)
-  for (let i = 0; i < ids.length; i += 20) {
-    const many = capture(await raw.getMany({ instance_ids: ids.slice(i, i + 20) }))
-    assert.deepEqual(many.not_found, [], 'a listed row has no get-many record')
-    for (const row of many.spawns) out.set(row.instance_id, row)
-  }
-  return out
+/** Only fields retained by agent-director's Light Rows (b.qzj). */
+function listProjection(row: any) {
+  return { instance_id: row.instance_id, state: row.state, displayed_state: row.displayed_state,
+    parent_id: row.parent_id, labels: row.labels, agent: row.agent, family_state: row.family_state,
+    state_changed_at: row.state_changed_at, integration_mode: row.integration_mode, prompt_marker: row.prompt_marker }
 }
 async function observeList(client: any, state: string, expected: { state: string; displayed_state?: string } | null) {
   await read()
   const rows = capture(await client.list({ state: [state], label: ['service=cscb', `persona=${key}`] })).spawns
   assertListStates(rows, expected)
-  const details = await listedDetails(rows)
   for (const row of rows) {
     assert.equal(row.instance_id, instance)
     assert.equal(row.agent, 'claude')
-    assert.equal(details.get(row.instance_id)!.cwd, work)
     assert.equal(row.labels.persona, key)
     assert.equal(row.labels.service, 'cscb')
-    assert.equal(details.get(row.instance_id)!.tmux_session_name, initial.tmux_session_name)
   }
   await read() // list has no session_id; bracket it with the same live get identity
   evidence('list', { session_id: session, client: client === raw ? 'unnormalized' : 'production-normalized', filter: state,
-    rows: rows.map(projection) })
+    rows: rows.map(listProjection) })
 }
 const queue = createDeliveryQueue({ stateDir: join(root, 'display-delivery') })
 await queue.start()
@@ -338,14 +325,11 @@ try {
         if (!allowEmpty || result.spawns.length > 0) {
           assertListStates(result.spawns, expectedState === null ? null : { state: expectedState })
         }
-        const details = await listedDetails(result.spawns)
         for (const row of result.spawns) {
           assert.equal(row.instance_id, instance)
           assert.equal(row.labels.persona, key)
           assert.equal(row.labels.service, 'cscb')
           assert.equal(row.agent, 'claude')
-          assert.equal(details.get(row.instance_id)!.cwd, work)
-          assert.equal(details.get(row.instance_id)!.tmux_session_name, initial.tmux_session_name)
         }
         await read()
         listDone++

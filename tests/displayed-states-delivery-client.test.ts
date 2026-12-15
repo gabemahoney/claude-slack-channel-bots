@@ -41,7 +41,7 @@ import { createDeliveryQueue, type ReplyReminderQueue } from '../src/delivery-qu
 import { _resetOutageState, initOutageState, withOutageDetection } from '../src/outage-state.ts'
 import { createReplyReminders, REPLY_REMINDER_POLL_MS, REPLY_TOOL_PREALLOWED_LABEL, type ReplyReminders } from '../src/reply-reminder.ts'
 import { personaInstanceId } from '../src/persona-identity.ts'
-import { cannedGetResult, cannedListRow, cannedStatusResult, listByDisplayedState, makeStubClient, type StubClient } from './test-helpers/agent-director-stub.ts'
+import { cannedListResult, cannedGetResult, cannedListRow, cannedStatusResult, listByDisplayedState, makeStubClient, type StubClient } from './test-helpers/agent-director-stub.ts'
 import { assertNoLeak } from './test-helpers/credentials.ts'
 import { makeEngineHarness, type EngineHarness } from './test-helpers/delivery-engine.ts'
 import { deliveredRecord, readQueue, sentRecord, slackInput } from './test-helpers/delivery-queue.ts'
@@ -102,7 +102,7 @@ describe('a delivery client answers the raw state agent-director shows a Display
       statusFn: () => cannedStatusResult({ state: shown }),
     })
     Object.assign(stub, {
-      list: async (params: ListParams) => ({ spawns: listByDisplayedState([cannedListRow({ instance_id: INSTANCE, state: shown })], params) }),
+      list: async (params: ListParams) => cannedListResult({ spawns: listByDisplayedState([cannedListRow({ instance_id: INSTANCE, state: shown })], params) }),
     })
     const factory = deliveryClients(() => stub)
     const client: Client = await factory.clientFor(KEY)

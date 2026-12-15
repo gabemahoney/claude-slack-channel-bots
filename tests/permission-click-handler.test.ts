@@ -1,7 +1,7 @@
 import { refusePersona, supportedPersonaFor, refusedPersona, makeMultiPersonaConfig } from './test-helpers/persona-config.ts'
 import { type ConfiguredPersona, isSupportedPersona, type Persona } from '../src/config.ts'
 import { expectNoMetadata } from './test-helpers/server-post.ts'
-import { cannedDecideResult, stubCallCount, cannedGetResultPlural, cannedGetPermissionResponse, cannedListRow, cannedPermissionRequest, errAlreadyDecided, errAmbiguousRequest, errGeneric, errInvalidFlags, errNoOpenPermissionRequest, errPermissionRequestNotFound, errRelayFallenBack, makeStubResolveSystemBinary, type StubResolveSystemBinaryOutcome } from './test-helpers/agent-director-stub.ts'
+import { cannedListResult, cannedDecideResult, stubCallCount, cannedGetResultPlural, cannedGetPermissionResponse, cannedListRow, cannedPermissionRequest, errAlreadyDecided, errAmbiguousRequest, errGeneric, errInvalidFlags, errNoOpenPermissionRequest, errPermissionRequestNotFound, errRelayFallenBack, makeStubResolveSystemBinary, type StubResolveSystemBinaryOutcome } from './test-helpers/agent-director-stub.ts'
 import { makeReloadHarness, type ReloadRun } from './test-helpers/reload-harness.ts'
 /**
  * permission-click-handler.test.ts — click → decide path under
@@ -311,9 +311,9 @@ async function runSeedTick(
   spawns: Array<[Persona, ReturnType<typeof cannedPermissionRequest>[]]>,
 ): Promise<ManualInterval[]> {
   const getClient = () => ({
-    list: async () => ({
+    list: async () => (cannedListResult({
       spawns: spawns.map(([persona]) => cannedListRow({ state: 'check_permission', agent: persona.agent }, persona, h.dir)),
-    }),
+    })),
     get: async ({ instance_id }: { instance_id: string }) => {
       const [persona, requests] = spawns.find(([p]) => personaInstanceId(p.key) === instance_id)!
       return cannedGetResultPlural(
@@ -451,7 +451,7 @@ async function duplicatePromptScenario(opts: { agent?: Persona['agent']; dm?: bo
     isUp: key => outcomeUp.has(key), isApplied: key => h.getPersona(key) !== undefined,
   })
   const client = {
-    list: async () => { rowCalls.push('list'); return { spawns: [persona, h.personaB].map(p => cannedListRow({ state: 'check_permission', agent: p.agent }, p, h.dir)) } },
+    list: async () => { rowCalls.push('list'); return cannedListResult({ spawns: [persona, h.personaB].map(p => cannedListRow({ state: 'check_permission', agent: p.agent }, p, h.dir)) }) },
     get: async ({ instance_id }: { instance_id: string }) => {
       rowCalls.push({ instance_id })
       return instance_id === instance
@@ -1088,7 +1088,7 @@ describe('handlePermissionClick — happy path', () => {
     const decideCalls: DecideParams[] = []
     const permissionCalls: unknown[] = []
     const client = {
-      list: async () => { rowCalls.push('list'); return { spawns: [cannedListRow({ ...identity, state: parentState }, h.personaA, h.dir)] } },
+      list: async () => { rowCalls.push('list'); return cannedListResult({ spawns: [cannedListRow({ ...identity, state: parentState }, h.personaA, h.dir)] }) },
       get: async () => {
         const row = cannedGetResultPlural({ ...identity, state: parentState,
           permission_requests: parentState === 'check_permission' ? [permission, sibling] : [],
@@ -1486,7 +1486,7 @@ describe('handlePermissionClick — stale click', () => {
       const clientFor = (key: string) => run!.connections.clientFor(key)
       const decide = makeDecideStub()
       const ad = { ...decide.client,
-        list: async () => ({ spawns: [cannedListRow({ state: 'check_permission' }, original, config.root)] }),
+        list: async () => cannedListResult({ spawns: [cannedListRow({ state: 'check_permission' }, original, config.root)] }),
         get: async () => cannedGetResultPlural({ state: 'check_permission', permission_requests: [TOKEN_A, TOKEN_B].map(request_token => cannedPermissionRequest({ request_token })) }, original, config.root),
       }
       initOutageState({ getClient: () => ad as unknown as Client, notify: () => {} })

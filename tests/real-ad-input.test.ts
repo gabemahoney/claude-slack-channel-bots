@@ -4,7 +4,7 @@ import { expect, test } from 'bun:test'
 import { spawnSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { cannedListRow } from './test-helpers/agent-director-stub.ts'
+import { cannedStatusResult } from './test-helpers/agent-director-stub.ts'
 import { assertNoLeak } from './test-helpers/credentials.ts'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
 
@@ -34,7 +34,7 @@ function run(options: { old?: boolean; verb?: 'send-keys' | 'pause'; reply?: str
     }
     const states = options.states ?? ['waiting']
     states.forEach((state, i) => writeFileSync(join(root, `row-${i + 1}`),
-      `${options.readReply ?? JSON.stringify(cannedListRow({ instance_id: instance, state: state as 'waiting' | 'working' }))}\n`))
+      `${options.readReply ?? JSON.stringify(cannedStatusResult({ state: state as 'waiting' | 'working' }))}\n`))
     // real_ad bypasses agent-director-shim.sh, so replace only its explicit
     // .real target. This script records argv and returns synthetic JSON.
     writeFileSync(join(root, 'bin/agent-director.real'), [

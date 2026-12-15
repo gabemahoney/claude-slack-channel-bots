@@ -1,6 +1,6 @@
 
 
-import type { GetResult, ListRow, StatusResult } from 'agent-director'
+import type { GetResult, StatusResult } from 'agent-director'
 import {
   AGENT_DIRECTOR_DEAD_STATES,
   AGENT_DIRECTOR_LIVE_STATES,
@@ -116,7 +116,6 @@ import {
   STUB_TMUX_SESSION_NAME,
   UNUSABLE_NAME_FAULTS,
   cannedGetResult,
-  cannedListRow,
   cannedStatusResult,
   errConfigMalformed,
   errInstanceIdCollision,
@@ -1811,14 +1810,13 @@ export function reconnectUnusableNameRowsAt(lastRead: ReconnectLastRead): readon
 export interface LaunchStartReadResults {
   readonly status: StatusResult
   readonly get: CannedGetResult
-  readonly list: ListRow
 }
 
-/** A read the server makes of a row: `status`, `get` or `list`. */
+/** A read the server makes of a row: `status` or `get`; list discovery is tested at the sweep enrichment boundary. */
 export type LaunchStartReadShape = keyof LaunchStartReadResults
 
 /** Every read shape, in row order. */
-export const LAUNCH_START_READ_SHAPES: readonly LaunchStartReadShape[] = Object.freeze(['status', 'get', 'list'] as const)
+export const LAUNCH_START_READ_SHAPES: readonly LaunchStartReadShape[] = Object.freeze(['status', 'get'] as const)
 
 /**
  * Which of persona P's rows a latching row is ("whether or not it is
@@ -1899,14 +1897,12 @@ function buildLaunchStartRead<S extends LaunchStartReadShape>(
   const result =
     shape === 'status'
       ? cannedStatusResult({ state, launch_started_at })
-      : shape === 'get'
-        ? cannedGetResult({ ...spec.overrides }, spec.rowPersona, home)
-        : cannedListRow({ ...spec.overrides }, spec.rowPersona, home)
+      : cannedGetResult({ ...spec.overrides }, spec.rowPersona, home)
   return result as LaunchStartReadResults[S]
 }
 
 /**
- * The row as `decideOwnRowRead` reads it: a `get` or `list` row as built; a
+ * The row as `decideOwnRowRead` reads it: a `get` row as built; a
  * `status` result with the id of the row the read addressed, as the own-row
  * `status` step gives it (`applyOwnRowStatusStep`).
  */

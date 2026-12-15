@@ -1,4 +1,4 @@
-import { cannedDecideResult } from './test-helpers/agent-director-stub.ts'
+import { cannedListResult, cannedDecideResult } from './test-helpers/agent-director-stub.ts'
 /**
  * permission-poller-trail-file.test.ts — End-to-end persistence test for the
  * Permission trail trail emissions. Drives `runTick` against a real
@@ -169,7 +169,7 @@ const checkPermRow = () => cannedListRow({ state: 'check_permission' }, A, tempD
 describe('permission-poller — trail file end-to-end ()', () => {
   test('success: row_decision{post_attempted} + chat_post.attempted{ok=true} persisted with matching ts', async () => {
     const getClient = () => ({
-      list: async () => ({ spawns: [checkPermRow()] }),
+      list: async () => cannedListResult({ spawns: [checkPermRow()] }),
       get: async () => cannedGetResultPlural({
         instance_id: INSTANCE_C,
         state: 'check_permission',
@@ -204,7 +204,7 @@ describe('permission-poller — trail file end-to-end ()', () => {
 
   test('decode round-trip: persisted blocks yield both Allow and Deny action_ids that decode back to (decision, instance, token)', async () => {
     const getClient = () => ({
-      list: async () => ({ spawns: [checkPermRow()] }),
+      list: async () => cannedListResult({ spawns: [checkPermRow()] }),
       get: async () => cannedGetResultPlural({
         instance_id: INSTANCE_C,
         state: 'check_permission',
@@ -247,7 +247,7 @@ describe('permission-poller — trail file end-to-end ()', () => {
       cannedPermissionRequest({ request_token: TOKEN_A, request_id: 1 }),
     ]
     const getClient = () => ({
-      list: async () => ({ spawns: [checkPermRow()] }),
+      list: async () => cannedListResult({ spawns: [checkPermRow()] }),
       get: async () => cannedGetResultPlural({
         instance_id: INSTANCE_C,
         state: 'check_permission',
@@ -299,7 +299,7 @@ describe('permission-poller — trail file end-to-end ()', () => {
     [{ kind: 'network' }, 'outcome_unknown'],
   ])('failure: Slack %o → chat_post.attempted{ok=false,error=<class>} persisted; neither the file nor the log leaks', async (outcome, errorClass) => {
     const getClient = () => ({
-      list: async () => ({ spawns: [checkPermRow()] }),
+      list: async () => cannedListResult({ spawns: [checkPermRow()] }),
       get: async () => cannedGetResultPlural({
         instance_id: INSTANCE_C,
         state: 'check_permission',
@@ -344,7 +344,7 @@ describe('permission-poller — trail file end-to-end ()', () => {
 
   test('inbound click persists block_action.received{success} + click_handler.invoked{live_pending=true} on disk', async () => {
     const getClient = () => ({
-      list: async () => ({ spawns: [checkPermRow()] }),
+      list: async () => cannedListResult({ spawns: [checkPermRow()] }),
       get: async () => cannedGetResultPlural({
         instance_id: INSTANCE_C,
         state: 'check_permission',
@@ -410,7 +410,7 @@ describe('permission-poller — trail file end-to-end ()', () => {
 
   test('ad_decide.attempted{result_class="ok"} persists after click_handler.invoked for the same request_token', async () => {
     const getClient = () => ({
-      list: async () => ({ spawns: [checkPermRow()] }),
+      list: async () => cannedListResult({ spawns: [checkPermRow()] }),
       get: async () => cannedGetResultPlural({
         instance_id: INSTANCE_C,
         state: 'check_permission',
@@ -446,7 +446,7 @@ describe('permission-poller — trail file end-to-end ()', () => {
     // Inline import to keep the agent-director surface localized.
     const { ErrAlreadyDecided } = await import('agent-director')
     const getClient = () => ({
-      list: async () => ({ spawns: [checkPermRow()] }),
+      list: async () => cannedListResult({ spawns: [checkPermRow()] }),
       get: async () => cannedGetResultPlural({
         instance_id: INSTANCE_C,
         state: 'check_permission',

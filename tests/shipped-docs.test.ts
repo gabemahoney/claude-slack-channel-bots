@@ -11337,6 +11337,30 @@ describe('released agent-director 0.12 migration instructions', () => {
     }
   })
 
+  // Only the maintained runbook follows Light Rows; frozen carriers keep their original checks.
+  const lightLeftoverRequirements = [
+    ci("as the workers' user, on the pinned socket"),
+    ci('discovering IDs first, then reading session details'),
+    ci('take `instance_id` values from the list'),
+    code('agent-director get --instance-id <instance_id>'),
+    ci('for each ID needing a `tmux_session_name` comparison'),
+    ci('`list --tmux-session-name <name>` can select candidates without returning that field'),
+    ci('A failed or vanished detail read leaves ownership unresolved'),
+    ci('never treat it as proof that a session has no owner or authorization to end it'),
+    ci("For a pre-0.12 CLI, use its old list fields and step 6's identifier branch instead"),
+    ci('After successful detail comparisons'),
+    ci('record in the switch-over log every `slack_bot_` session that no row names'),
+    ci('steps 5 and 6 retain the human-only leftover actions'),
+  ]
+
+  test.each(lightLeftoverRequirements)('current leftover-session guidance fails when %s is omitted', requirement => {
+    const passage = textAt(upgrade(), 'step 1 › Leftover sessions')
+    expect(missingItems(upgrade(), passage, [requirement])).toEqual([])
+    const match = typeof requirement === 'string' ? requirement : requirement.exec(passage)?.[0]
+    expect(match).toBeDefined()
+    expect(missingItems(upgrade(), passage.replace(match!, ''), [requirement])).toHaveLength(1)
+  })
+
   // Retain every still-applicable safety/content row from the former shared
   // runbook matrix. Replaced version/install/restore instructions are covered
   // by the release-specific tests below, rather than asserted as history.
@@ -11352,7 +11376,7 @@ describe('released agent-director 0.12 migration instructions', () => {
     // runbook uses the launcher; step 1 still pins its user, PATH and HOME.
     const currentRequired = (where === 'frame' && element.startsWith('the sentence: Phase 1')
       ? [ci('only for the historical Phase 1/markerless transition'), ci(`Its ${PHASE1_FLOOR_VERSION} installer and fresh-once instructions do not install the current release`), ci('eligible bridge Conversations are kept'), ci('rolled back together'), '(#upgrading-to-per-bot-agent-delivery)']
-      : required).map((item) => typeof item === 'string'
+      : where === 'step 1 › Leftover sessions' ? lightLeftoverRequirements : required).map((item) => typeof item === 'string'
       ? item.replaceAll(HISTORICAL_RUNBOOK_CLAUDE, MIN_CLAUDE_CODE_VERSION).replace('the minimum agent-director states for its exec-form hooks', "CSCB's supported minimum")
       : item instanceof RegExp ? new RegExp(item.source.replaceAll(HISTORICAL_RUNBOOK_CLAUDE.replaceAll('.', '\\.'), MIN_CLAUDE_CODE_VERSION.replaceAll('.', '\\.')).replace('the minimum agent-director states for its exec-form hooks', "CSCB's supported minimum").replace('by its owner', 'through its launcher').replace('shows a `launch_started_at` on every row', 'check `launch_started_at` in that Full Row if it still reads `pending`'), item.flags) : item)
     expect({ element, missing: missingItems(upgrade(), textAt(upgrade(), where), currentRequired) }).toEqual({ element, missing: [] })

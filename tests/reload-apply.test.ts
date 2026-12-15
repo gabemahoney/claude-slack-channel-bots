@@ -126,7 +126,6 @@ import {
   cannedGetResultPlural,
   cannedGetResult,
   cannedKillResult,
-  cannedListRow,
   cannedOk,
   cannedPermissionRequest,
   errInvalidFlags,

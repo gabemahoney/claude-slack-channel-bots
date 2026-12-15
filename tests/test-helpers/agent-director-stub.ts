@@ -3,7 +3,7 @@ import { cannedReadPaneResult } from './ad-results.ts'
 
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
-import { AgentDirectorError, ErrAlreadyDecided, ErrBunVersionTooOld, ErrCallTimeout, ErrCwdNotADirectory, ErrCwdNotFound, ErrInstanceIdCollision, ErrInvalidFlags, ErrInternal, ErrConfigMalformed, ErrSchemaMismatch, ErrJsonlMissing, ErrJsonlNeverWritten, ErrNoOpenPermissionRequest, ErrNoSessionId, ErrPauseTimeout, ErrRelayFallenBack, ErrRelayModeOff, ErrSendKeysWhileRelayed, ErrSpawnNotFound, ErrSpawnDeniedFlag, ErrSpawnNotInteractive, ErrSpawnNotPausable, ErrSpawnNotResumable, ErrSystemInstallDisappeared, ErrSystemInstallNotFound, ErrSystemInstallTooOld, ErrSystemInstallUnreachable, ErrTmuxCaptureFailed, ErrTmuxNotAvailable, ErrTmuxSendKeys, ErrTmuxSessionCreate, ErrTemplateExists, ErrTemplateMalformed, ErrTemplateNameUnsafe, ErrUnknownErrorName, ErrSubmissionUnconfirmed, type UnreachableReason, type ClientOptions, type Confirmation, type Confirmations, type ContextReading, type DecideParams, type DecideResult, type FindMissingParams, type FindMissingResult, type GetParams, type GetResult, type KillParams, type KillResult, type ListParams, type ListResult, type ListRow, type MakeTemplateParams, type MakeTemplateResult, type PauseParams, type PauseResult, type ReadPaneParams, type ReadPaneResult, type ResumeParams, type ResumeResult, type SendKeysParams, type SendKeysResult, type SpawnParams, type SpawnResult, type StatusParams, type StatusResult, type VersionParams, type VersionResult } from 'agent-director'
+import { AgentDirectorError, ErrAlreadyDecided, ErrBunVersionTooOld, ErrCallTimeout, ErrCwdNotADirectory, ErrCwdNotFound, ErrInstanceIdCollision, ErrInvalidFlags, ErrInternal, ErrConfigMalformed, ErrSchemaMismatch, ErrJsonlMissing, ErrJsonlNeverWritten, ErrNoOpenPermissionRequest, ErrNoSessionId, ErrPauseTimeout, ErrRelayFallenBack, ErrRelayModeOff, ErrSendKeysWhileRelayed, ErrSpawnNotFound, ErrSpawnDeniedFlag, ErrSpawnNotInteractive, ErrSpawnNotPausable, ErrSpawnNotResumable, ErrSystemInstallDisappeared, ErrSystemInstallNotFound, ErrSystemInstallTooOld, ErrSystemInstallUnreachable, ErrTmuxCaptureFailed, ErrTmuxNotAvailable, ErrTmuxSendKeys, ErrTmuxSessionCreate, ErrTemplateExists, ErrTemplateMalformed, ErrTemplateNameUnsafe, ErrUnknownErrorName, ErrSubmissionUnconfirmed, type UnreachableReason, type ClientOptions, type Confirmation, type Confirmations, type ContextReading, type DecideParams, type DecideResult, type FindMissingParams, type FindMissingResult, type GetParams, type GetResult, type KillParams, type KillResult, type ListParams, type ListResult, type MakeTemplateParams, type MakeTemplateResult, type PauseParams, type PauseResult, type ReadPaneParams, type ReadPaneResult, type ResumeParams, type ResumeResult, type SendKeysParams, type SendKeysResult, type SpawnParams, type SpawnResult, type StatusParams, type StatusResult, type VersionParams, type VersionResult } from 'agent-director'
 import { ErrCantSend, ErrDeliveryMissing, ErrDeliveryUnsupported, ERR_SCHEMA_MISMATCH_NAME, ERR_TMUX_KILL_FAILED_NAME, ERR_TMUX_SESSION_CONFLICT_NAME, ERR_TMUX_UNRESPONSIVE_NAME, ErrTmuxKillFailed, ErrTmuxSessionConflict, ErrTmuxUnresponsive, ErrDialogMaybeOpen, ErrPaneChanged } from '../../src/agent-director-errors.ts'
 import type { PermissionRequestRow } from '../../src/permission-poller.ts'
 import { type GetPermissionParams, type GetPermissionResult, resetClientForTests, setClientForTests } from '../../src/agent-director-client.ts'
@@ -156,8 +156,8 @@ export function cannedKillResult(killSent?: boolean): StubKillResult {
  * millisecond precision, the fraction shown only when it is not zero): one
  * with fractional seconds and one without.
  *
- * The canned row builders (`cannedStatusResult`, `cannedGetResult`,
- * `cannedListRow`) give a `pending` row `SAMPLE_LAUNCH_START_DEFAULT` when the
+ * The Full Row builders (`cannedStatusResult`, `cannedGetResult`)
+ * give a `pending` row `SAMPLE_LAUNCH_START_DEFAULT` when the
  * overrides have no `launch_started_at` key, since a configured persona's own
  * `pending` row with no launch start latches the persona.
  * "No launch start" is an explicit request: pass
@@ -213,9 +213,8 @@ type ClientLivenessNote = NonNullable<GetResult['liveness_note']>
 /**
  * The `liveness_note` that latches a persona with the CONFLICT case
  * "conflicting labels", and the only note
- * that latches. Set it on a `get` or `list` row with
- * `cannedGetResult({ ..., liveness_note: provenanceNote })` or
- * `cannedListRow(...)`. It is the stub's own spelling of agent-director's
+ * that latches. Set it on a `get` row with
+ * `cannedGetResult({ ..., liveness_note: provenanceNote })`. It is the stub's own spelling of agent-director's
  * wire value, not a re-export of `src/`'s constant, so a misspelt constant
  * fails a test.
  */
@@ -247,7 +246,7 @@ export const nonLatchingNotes: readonly ClientLivenessNote[] = [
 export const unknownNote: ClientLivenessNote = `${provenanceNote}_cleared`
 
 /**
- * The Phase 1 row fields `cannedGetResult` and `cannedListRow` take as
+ * The Phase 1 row fields `cannedGetResult` takes as
  * overrides; given as `undefined`, the key is left out of the row.
  */
 const PHASE1_ROW_FIELDS = ['launch_started_at', 'liveness_note'] as const
@@ -265,7 +264,7 @@ function omitUndefined<T extends object>(row: T, keys: readonly string[]): T {
  * Build a canned `status` result (default `{ state: 'waiting' }`). A Phase 1
  * `status` result carries only `state` and `launch_started_at`, so
  * `launch_started_at` is its one Phase 1 override; `liveness_note` belongs on
- * `cannedGetResult` and `cannedListRow`. A `pending` result shows
+ * `cannedGetResult`. A `pending` result shows
  * `SAMPLE_LAUNCH_START_DEFAULT` unless the overrides give `launch_started_at`;
  * given as `undefined` (`SAMPLE_LAUNCH_START_NONE`) the key is left out, and
  * given as `null` it is shown as `null`.
@@ -308,7 +307,7 @@ export function cannedConfirmations(): Confirmations {
 }
 
 /** Report-only defaults; callers override the row's actual lifecycle separately. */
-function cannedRowEvidence(): Pick<ListRow, 'idle_screen_availability' | 'family_state' | 'process_liveness' | 'confirmations'> {
+function cannedRowEvidence(): Pick<GetResult, 'idle_screen_availability' | 'family_state' | 'process_liveness' | 'confirmations'> {
   return { idle_screen_availability: 'available', family_state: 'waiting', process_liveness: 'unknown', confirmations: cannedConfirmations() }
 }
 
@@ -1340,70 +1339,43 @@ function defaultRowFields(instanceId: string): {
   }
 }
 
-/**
- * Build a canned ListRow with persona defaults. Override fields as needed.
- *
- * Without `persona`, `instance_id` is required and the row stands for
- * the persona whose key is that ID without its `cscb_` prefix: labels exactly
- * `service=cscb` and `persona=<key>`, tmux `slack_bot_<key>`, and `cwd`
- * `defaultCannedRowCwd()` (the default persona fixture's working directory).
- * With `persona` the defaults are what a spawn of that persona writes (see
- * `personaRowDefaults`), `instance_id` defaults to `cscb_<key>`, and
- * `home` (required) is the home directory the `config_dir` label is computed
- * against. Explicit overrides always win, so a negative case can replace
- * `cwd` or `labels` (e.g. drop `persona` or `config_dir`, or carry only an
- * old `channel` label).
- *
- * The Phase 1 fields are overrides too: `launch_started_at` (see
- * `SAMPLE_LAUNCH_STARTS`) and `liveness_note` (`provenanceNote`,
- * `nonLatchingNotes`). A `pending` row shows `SAMPLE_LAUNCH_START_DEFAULT`
- * unless the overrides give `launch_started_at`; no other row has a launch
- * start, and no row has a note, unless given. Either field given as
- * `undefined` (`SAMPLE_LAUNCH_START_NONE` for the launch start) is left out
- * of the row; a `null` launch start is shown as `null`.
- */
-export function cannedListRow(overrides: Partial<ListRow> & { instance_id: string }, projection?: 'light'): ListRow
-export function cannedListRow(overrides: Partial<ListRow>, persona: CannedRowPersona, home: string, projection?: 'light'): ListRow
-export function cannedListRow(overrides: Partial<ListRow>, persona?: CannedRowPersona | 'light', home?: string, projection?: 'light'): ListRow {
-  if (persona === 'light' || projection === 'light') {
-    const full = typeof persona === 'object' ? cannedListRow(overrides, persona, home!) : cannedListRow(overrides as Partial<ListRow> & { instance_id: string })
-    return Object.fromEntries(Object.entries(full).filter(([key]) => [
-      'instance_id', 'state', 'displayed_state', 'parent_id', 'labels', 'agent',
-      'family_state', 'state_changed_at', 'prompt_marker', 'integration_mode',
-    ].includes(key))) as unknown as ListRow
-  }
-  if (persona) {
-    if (home === undefined) throw new Error('cannedListRow: the persona form needs a home')
-    return omitUndefined(withDefaultLaunchStart({
-      ...cannedRowEvidence(),
-      last_turn_errored: null,
-      state_changed_at: '1970-01-01T00:00:00Z',
-      parent_id: undefined,
-      state: 'waiting',
-      agent: 'claude',
-      permission_requests: [],
-      relay_mode: 'on',
-      started_at: '2026-05-24T12:00:00Z',
-      last_seen_at: '2026-05-24T12:00:00Z',
-      ended_at: null,
-      ...personaRowDefaults(persona, home),
-      ...overrides,
-    }, overrides), PHASE1_ROW_FIELDS)
-  }
-  return omitUndefined(withDefaultLaunchStart({
-    ...cannedRowEvidence(),
+/** The complete retained 0.20.0 list projection, independent of the old client's Full Row type. */
+export type CannedListRow = Pick<GetResult, 'instance_id' | 'state' | 'labels'>
+  & Partial<Pick<GetResult, 'displayed_state' | 'parent_id' | 'agent' | 'family_state' | 'state_changed_at' | 'integration_mode'>> & { prompt_marker?: { count: number; owner_ids: string[] } | null }
+
+const LIGHT_ROW_FIELDS = [
+  'instance_id', 'state', 'displayed_state', 'parent_id', 'labels', 'agent',
+  'family_state', 'state_changed_at', 'integration_mode', 'prompt_marker',
+] as const satisfies readonly (keyof CannedListRow)[]
+
+/** Project even structural Full Row seeds; no override can leak detail evidence into list. */
+export function lightListRow(row: CannedListRow): CannedListRow {
+  const present = (key: keyof CannedListRow) => Object.hasOwn(row, key) && row[key] !== undefined && !(key === 'parent_id' && row[key] === '')
+  if (Object.keys(row).every(key => (LIGHT_ROW_FIELDS as readonly string[]).includes(key) && present(key as keyof CannedListRow))) return row
+  return Object.fromEntries(LIGHT_ROW_FIELDS.filter(present).map(key => [key, row[key]])) as CannedListRow
+}
+
+/** Light list rows; Full Row evidence belongs in cannedGetResult/cannedStatusResult. */
+export function cannedListRow(overrides: Partial<CannedListRow> & { instance_id: string }, projection?: 'light'): CannedListRow
+export function cannedListRow(overrides: Partial<CannedListRow>, persona: CannedRowPersona, home: string, projection?: 'light'): CannedListRow
+export function cannedListRow(overrides: Partial<CannedListRow>, persona?: CannedRowPersona | 'light', home?: string, _projection?: 'light'): CannedListRow {
+  if (typeof persona === 'object' && home === undefined) throw new Error('cannedListRow: the persona form needs a home')
+  return lightListRow({
     state_changed_at: '1970-01-01T00:00:00Z',
-    parent_id: undefined,
-    state: 'waiting',
-    agent: 'claude',
-    permission_requests: [],
-    relay_mode: 'on',
-    ...defaultRowFields(overrides.instance_id as string),
-    started_at: '2026-05-24T12:00:00Z',
-    last_seen_at: '2026-05-24T12:00:00Z',
-    ended_at: null,
+    state: 'waiting', agent: 'claude', family_state: 'waiting', prompt_marker: { count: 0, owner_ids: [] },
+    ...(typeof persona === 'object' ? personaRowDefaults(persona, home!) : { instance_id: overrides.instance_id!, ...defaultRowFields(overrides.instance_id!) }),
     ...overrides,
-  } as ListRow, overrides), PHASE1_ROW_FIELDS)
+  })
+}
+
+export interface CannedListResult { spawns: CannedListRow[] }
+
+/** The sole legacy type accommodation: 0.19.1 declares list rows full; actual wire rows stay light. */
+export function cannedListResult(result: CannedListResult): ListResult {
+  // Preserve deliberately malformed wire containers for the production rejection tests.
+  if (!Array.isArray(result.spawns)) return result as ListResult
+  const spawns = result.spawns.map(lightListRow)
+  return (spawns.every((row, i) => row === result.spawns[i]) ? result : { ...result, spawns }) as ListResult
 }
 
 /**
@@ -1417,7 +1389,7 @@ export function cannedListRow(overrides: Partial<ListRow>, persona?: CannedRowPe
  * row matches a `state` filter by its `state` or its `displayed_state`, which
  * this helper does not model.
  */
-export function listByDisplayedState(rows: readonly ListRow[], params: ListParams = {}): ListRow[] {
+export function listByDisplayedState(rows: readonly CannedListRow[], params: ListParams = {}): CannedListRow[] {
   const states = params.state ?? []
   return rows.filter((row) =>
     (states.length === 0 || states.includes(row.state)) &&
@@ -1471,7 +1443,7 @@ export type CannedGetResult = GetResult & Pick<PersonaGetResultOverrides, 'trans
  * For the negative-test cases
  * (poller skips when the plural field is absent), pass `null` or omit.
  *
- * The `cwd`, tmux name and label defaults match `cannedListRow`. Without
+ * Labels match `cannedListRow`; cwd and tmux names are Full Row details. Without
  * `persona`, `instance_id` is required and the row stands for the
  * persona whose key is that ID without its `cscb_` prefix: labels exactly
  * `service=cscb` and `persona=<key>`, tmux `slack_bot_<key>`, `cwd`
@@ -1483,7 +1455,7 @@ export type CannedGetResult = GetResult & Pick<PersonaGetResultOverrides, 'trans
  * always win. The stub client's default `get` row uses the no-persona form.
  *
  * The Phase 1 fields `launch_started_at` and `liveness_note` are overrides
- * as on `cannedListRow`: a `pending` row shows `SAMPLE_LAUNCH_START_DEFAULT`
+ * as on `cannedStatusResult`: a `pending` row shows `SAMPLE_LAUNCH_START_DEFAULT`
  * unless the overrides give `launch_started_at`, nothing else is set by
  * default, and either field given as `undefined` is left out.
  */
@@ -1727,8 +1699,7 @@ export interface StubClientOptions {
   statusFn?: (params: StatusParams) => StatusResult | Error | undefined
 
   // get() — a row may carry the Phase 1 `launch_started_at` and
-  // `liveness_note` (`cannedGetResult`). With no scripted get answer, reuse
-  // a matching full list fixture; Light Row fixtures must script get themselves.
+  // `liveness_note` (`cannedGetResult`). Detail evidence must be scripted explicitly.
   getResult?: GetResult
   getError?: Error
   getQueue?: CannedResponse<GetResult>[]
@@ -1854,10 +1825,10 @@ export interface StubClientOptions {
   deleteError?: Error
   deleteCalls?: StubDeleteParams[]
 
-  // list() — rows may carry the Phase 1 fields (`cannedListRow`).
-  listResult?: ListResult
+  // list() — only retained Light Row fields, projected even from Full Row seeds.
+  listResult?: CannedListResult
   listError?: Error
-  listQueue?: CannedResponse<ListResult>[]
+  listQueue?: CannedResponse<CannedListResult>[]
   listCalls?: ListParams[]
 
   // pause()
@@ -1996,12 +1967,8 @@ export function makeStubClient(opts: StubClientOptions = {}): StubClient {
         if (r instanceof Error) throw r
         if (r !== undefined) return r
       }
-      const listed = opts.listResult?.spawns.find((row) => row.instance_id === params.instance_id && typeof row.cwd === 'string')
-      return nextResponse('get', opts.getQueue, opts.getResult, opts.getError, cannedGetResult({
-        instance_id: params.instance_id,
-        ...listed,
-        ...(listed === undefined ? {} : { launch_started_at: listed.launch_started_at }),
-      }))
+      return nextResponse('get', opts.getQueue, opts.getResult, opts.getError,
+        cannedGetResult({ instance_id: params.instance_id }))
     },
     async sendKeys(params: SendKeysParams): Promise<SendKeysResult> {
       opts.sendKeysCalls?.push(params)
@@ -2089,7 +2056,7 @@ export function makeStubClient(opts: StubClientOptions = {}): StubClient {
     },
     async list(params: ListParams): Promise<ListResult> {
       opts.listCalls?.push(params)
-      return nextResponse('list', opts.listQueue, opts.listResult, opts.listError, { spawns: [] })
+      return cannedListResult(nextResponse('list', opts.listQueue, opts.listResult, opts.listError, { spawns: [] }))
     },
     async pause(params: PauseParams): Promise<PauseResult> {
       opts.pauseCalls?.push(params)
