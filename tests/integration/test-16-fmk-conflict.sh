@@ -1246,7 +1246,7 @@ no_kill() {
 }
 
 phase4_second_life() {
-    local step="phase 4: second life" completions key
+    local step="phase 4: second life" completions key pending_retry_ceiling_s
     for key in "${LATCH_KEYS[@]}"; do
         S19_POSTS_BEFORE[${key}]="$(post_count "${key}")"
     done
@@ -1267,7 +1267,12 @@ phase4_second_life() {
         s19_latch "${key}" "phase 4" "${LIFE2_MARK}" "${LIFE2_PID}" 1 "${S19_POSTS_BEFORE[${key}]}" "${START_WAIT_S}"
     done
     s19_pending_marked
-    s19_latch "${PEND_KEY}" "phase 4" "${LIFE2_MARK}" "${LIFE2_PID}" 1 "${S19_POSTS_BEFORE[${PEND_KEY}]}" "${SETTLE_S}"
+    # src/unavailable-retry.ts doubles pending-only waits (30, 60, 120, ...)
+    # up to its exported ceiling. The missing mark can follow a retry that
+    # still read pending, so allow one whole capped interval plus the settle.
+    pending_retry_ceiling_s="$(fmk_text UNAVAILABLE_RETRY_CEILING_S)" \
+        || fail "${step}: fmk-texts.ts could not print UNAVAILABLE_RETRY_CEILING_S"
+    s19_latch "${PEND_KEY}" "phase 4" "${LIFE2_MARK}" "${LIFE2_PID}" 1 "${S19_POSTS_BEFORE[${PEND_KEY}]}" "$(( pending_retry_ceiling_s + SETTLE_S ))"
     s19_rounds "${S4_KEY}" "${REFUSED_ROUNDS}"
     s19_rounds "${SCAN_KEY}" 2
     s19_rounds "${ENV_KEY}" 2
