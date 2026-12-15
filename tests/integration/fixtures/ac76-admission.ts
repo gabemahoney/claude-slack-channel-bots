@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { isAbsolute, join, relative, resolve } from 'node:path'
 import type { DeliveryQueueOptions, ReplyReminderQueue } from '../../../src/delivery-queue.ts'
-import { auditReceipts, lastDeliveredUserTurn, packedReceiptAdapters, personaTranscripts, readTranscripts, receiptJournal, transcriptFiles, type AuditOptions, type ReceiptAdapters } from './transcript-receipts.ts'
+import { auditReceipts, receiptAuditMode, lastDeliveredUserTurn, packedReceiptAdapters, personaTranscripts, readTranscripts, receiptJournal, transcriptFiles, type AuditOptions, type ReceiptAdapters } from './transcript-receipts.ts'
 
 export interface AdmissionRow {
   instance_id: string
@@ -225,7 +225,7 @@ if (import.meta.main) {
         try { resolveRow(JSON.parse(stdout)) } catch { reject(new Error('AD observation invalid')) }
       })
     })
-    const result = await checkAc76Admission({ stateDir, key, shimLog, transcripts: transcriptFiles(root),
+    const result = await checkAc76Admission({ ...receiptAuditMode(), stateDir, key, shimLog, transcripts: transcriptFiles(root),
       expectedCount: Number(count), scratchDir, expectedRow: JSON.parse(readFileSync(rowFile, 'utf8')),
       connectionLineBase: Number(lineBase), now: Date.now, timedOut: command === 'timeout',
     }, { createDeliveryQueue, receipts, getRow })

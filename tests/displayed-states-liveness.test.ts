@@ -33,6 +33,8 @@ import { assertNoLeak } from './test-helpers/credentials.ts'
 import { useImmediateTypingLifecycle } from './test-helpers/legacy-typing.ts'
 import { makeMultiPersonaConfig } from './test-helpers/persona-config.ts'
 import { makeRecoveryHarness, personaRow, type RecoveryHarness } from './test-helpers/recovery-harness.ts'
+import { registerSession, unregisterSession } from '../src/registry.ts'
+import { makeTransport, makeSessionServer } from './test-helpers/persona-routing-harness.ts'
 useImmediateTypingLifecycle()
 
 /** [state agent-director answers, the raw state it shows over]; each raw state is its own control. */
@@ -147,6 +149,7 @@ describe('bring-up collision ladder: a displayed state takes its raw state\'s br
       try {
         assertNoLeak(h.captured())
       } finally {
+        for (const key of h.keys) unregisterSession(key)
         h.cleanup()
       }
     }
@@ -181,6 +184,10 @@ describe('bring-up collision ladder: a displayed state takes its raw state\'s br
 
   test.each(STATES.filter(([, raw]) => raw === 'working'))('collision row reads %s (raw %s): the ladder waits for waiting, then reconnects', async (state) => {
     const { h, p } = collidedOn(state)
+    h.script({ sendKeysFn(params) {
+      if (params.key === 'Enter') registerSession(h.config.personas[0]!.working_directory, p, makeTransport('displayed-reconnect'), makeSessionServer([]))
+      return {}
+    } })
     const result = await h.launch(p)
     await h.settle()
     expect(result).toEqual({ key: p, action: 'reconnected' })

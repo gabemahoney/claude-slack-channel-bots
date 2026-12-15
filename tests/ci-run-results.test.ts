@@ -35,64 +35,8 @@ import { join } from 'node:path'
 import { CODEX_LOGIN_TARGET } from '../scripts/codex-login.ts'
 import { decideReport, judgeVerdict, REPORT_EXIT_SELECTIVE_PASS, secretMask } from '../scripts/ci-verdict.ts'
 
-import {
-  atomicTempFileName,
-  checkResultsOwnership, readIntegrityEvidence,
-  CANARY_FILE_NAME,
-  CANARY_LENGTH,
-  CI_LABEL,
-  CI_LABEL_VALUE,
-  CPUS_PER_SHARD,
-  DEPENDENCY_FINGERPRINT_FILE_NAME,
-  FAIL_PREFIX,
-  formatHexRecord,
-  formatResultFile,
-  formatResultLine,
-  formatResultSeconds,
-  INJECTED_FAILURE_TEXT,
-  injectedFailureLine,
-  PACKAGE_SHA256_FILE_NAME,
-  parseHexRecord,
-  parseResultFileText,
-  parseResultLine,
-  parseResults,
-  readFileText,
-  readHexRecord,
-  readResultFile,
-  RESULT_FILE_NAME,
-  RESULT_WORD_DONE,
-  RESULT_WORD_END,
-  RESULT_WORD_FAIL,
-  RESULT_WORD_NOTRUN,
-  RESULT_WORD_PASS,
-  RESULT_WORD_START,
-  RESULTS_FORMAT_VERSION,
-  SHA256_HEX_LENGTH,
-  SHARD_DIR_PREFIX,
-  SHARD_MEMORY_CAP_BYTES,
-  SHARD_PIDS_LIMIT,
-  serializeResults,
-  UNREADABLE_READING,
-  VERDICT_FILE_NAME,
-  WRITTEN_FILE_MODE,
-  writeVerdictFile,
-  type ResultEvent,
-  type Results,
-  type ScriptResult,
-} from '../scripts/ci-run.ts'
-import {
-  hexValue,
-  makeResults,
-  makeRunDir,
-  realScriptFileName,
-  writeLeftoverTempFile,
-  writeResults,
-  writeShardDir,
-  writeVerdict,
-  type HexRecordChange,
-  type JsonFileChange,
-  type ResultLineChange,
-} from './test-helpers/ci-run.ts'
+import { atomicTempFileName, checkResultsOwnership, readIntegrityEvidence, CANARY_FILE_NAME, CANARY_LENGTH, CI_LABEL, CI_LABEL_VALUE, CPUS_PER_SHARD, DEPENDENCY_FINGERPRINT_FILE_NAME, FAIL_PREFIX, formatHexRecord, formatResultFile, formatResultLine, formatResultSeconds, INJECTED_FAILURE_TEXT, injectedFailureLine, PACKAGE_SHA256_FILE_NAME, parseHexRecord, parseResultFileText, parseResultLine, parseResults, readFileText, readHexRecord, readResultFile, RESULT_FILE_NAME, RESULT_WORD_DONE, RESULT_WORD_END, RESULT_WORD_FAIL, RESULT_WORD_NOTRUN, RESULT_WORD_PASS, RESULT_WORD_START, RESULTS_FORMAT_VERSION, SHA256_HEX_LENGTH, SHARD_DIR_PREFIX, SHARD_MEMORY_CAP_BYTES, SHARD_PIDS_LIMIT, serializeResults, UNREADABLE_READING, VERDICT_FILE_NAME, WRITTEN_FILE_MODE, writeVerdictFile, type ResultEvent, type Results, type ScriptResult, createFaultController, driftBuildFailedReason, FAULT_POLL_INTERVAL_MS, faultStoppedShardFirstReason, faultText, fileNameNumberForm, leakMountTarget, parseCiArguments, parseFault, retagBuildFailedReason, runStoppedFirstReason, SCRIPT_LOG_SUFFIX, shardEndedFirstReason, shardLimitReachedFirstReason, shardNeverStartedReason, shardStartedWithoutItReason, tagMoveFailedReason, type Assignment, type Fault, type FaultController, type FaultNotice, type FiringRecord, type FiringState, type ShardCause, type ShardMount, type ShardStart } from '../scripts/ci-run.ts'
+import { hexValue, makeResults, makeRunDir, realScriptFileName, writeLeftoverTempFile, writeResults, writeShardDir, writeVerdict, type HexRecordChange, type JsonFileChange, type ResultLineChange, resultFileText, type ResultFileSpec, type ShardDirSpec } from './test-helpers/ci-run.ts'
 
 // Shared by every region: each case's own temp root, removed after it.
 
@@ -1172,6 +1116,24 @@ describe('shard management: shard containers (to)', () => {
   // --- .S2: credentials by bare name and the argument-list check ---
 
   describe('credentials by bare name and the argument-list check', () => {
+    test('keyless shards omit every Claude variable from both the actual child environment and docker arguments', async () => {
+      for (const extras of [{}, { CI_ANTHROPIC_MODEL: 'fixture-model', CI_ANTHROPIC_BASE_URL: GATEWAY_ENV.ANTHROPIC_BASE_URL!, ANTHROPIC_MODEL: 'unused', ANTHROPIC_AUTH_TOKEN: SECRETS.key }] as Record<string, string>[]) {
+        const env = { PATH: '/fixture/bin', ...extras }, original = { ...env }
+        const rig = shardRig({ env })
+        expect((await rig.start(1)).start.kind).toBe('started')
+        expect((await rig.start(2, {
+          assignment: { shard: 2, assigned: [realScriptFileName(1), realScriptFileName(41)] },
+          codexLoginSource: join(root, 'fake-login.json'), codexModel: 'test/model:1',
+          codexHostConfigKeys: JSON.stringify({ version: 1, keys: [['model']] }),
+        })).start.kind).toBe('started')
+        for (const spawn of runSpawns(rig)) {
+          expect(Object.keys(spawn.env).filter(name => /^(CI_)?ANTHROPIC_/.test(name))).toEqual([])
+          expect(valuesOf(spawn.argv, '--env').filter(name => /ANTHROPIC/.test(name))).toEqual([])
+          expect(spawn.env.PATH).toBe('/fixture/bin')
+        }
+        expect(env).toEqual(original)
+      }
+    })
     test.each([
       ['absent', undefined], ['empty', ''], ['zero', '0'], ['other', 'true'], ['padded one', '01'], ['enabled', '1'],
     ] as const)('diagnostics %s survives actual shard-child forwarding without a default or a value in argv', async (_label, value) => {
@@ -2745,8 +2707,8 @@ describe('result rendering: outcomes, verdict and results ()', () => {
 
 import * as integrityRunner from '../scripts/ci-run.ts'
 import * as integrityHelper from './test-helpers/ci-run.ts'
-import { assertNoLeak as integrityAssertNoLeak, fakeToken as integrityFakeToken, writtenFile as integrityWrittenFile } from './test-helpers/credentials.ts'
-import { createFakeClock as integrityCreateFakeClock, type FakeClock as IntegrityFakeClock } from './test-helpers/fake-clock.ts'
+import { assertNoLeak as integrityAssertNoLeak, fakeToken as integrityFakeToken, writtenFile as integrityWrittenFile, assertNoLeak } from './test-helpers/credentials.ts'
+import { createFakeClock as integrityCreateFakeClock, type FakeClock as IntegrityFakeClock, createFakeClock, type FakeClock } from './test-helpers/fake-clock.ts'
 import { makeFifo as integrityMakeFifo, mkfifoAvailable as integrityMkfifoAvailable } from './test-helpers/fifo.ts'
 import { treeSnapshot as integrityTreeSnapshot } from './test-helpers/tree-snapshot.ts'
 import { callsOf as integrityCallsOf, maskLiterals as integrityMaskLiterals, stripComments as integrityStripComments } from './test-helpers/source-audit.ts'
@@ -3417,6 +3379,21 @@ describe('integrity checks: integrity checks and secret-scan', () => {
     })
 
 
+    test.each(['first', 'last', 'zero', 'over-cap', 'ordinary', 'foreign', 'old', 'link', 'directory'])('SR-8 failure-copy ownership: %s', kind => {
+      const run = integrityRun(), script = 'test-45-fmk-membership-load-burst.sh'
+      const inputs = { ...run.inputs, assignment: run.inputs.assignment!.map(a => a.shard === 1 ? { ...a, assigned: [...a.assigned, script] } : a) }
+      const owner = kind === 'ordinary' ? run.scripts.testOne : kind === 'foreign' ? 'test-52-fmk-membership-load-rate.sh' : script
+      const name = kind === 'old' ? `${owner}.sr8-first-hang-alpha.queue.jsonl`
+        : `${owner}.sr8-failure-${kind === 'last' ? 64 : kind === 'zero' ? 0 : kind === 'over-cap' ? 65 : 1}.jsonl`
+      const path = join(run.shardDir(1), name)
+      if (kind === 'link') symlinkSync(join(root, 'absent'), path)
+      else if (kind === 'directory') mkdirSync(path)
+      else writeFileSync(path, '{}\n')
+      const failures = checkResultsOwnership(inputs, readIntegrityEvidence(run.runDir, [1, 2]))
+      expect(failures).toHaveLength(['first', 'last'].includes(kind) ? 0 : 1)
+      if (failures.length) expect(failures[0]!.line).toContain(name)
+    })
+
     test.each([
       ['a log of a script not assigned to the shard', { files: { 2: (clean, { others }) => ({ ...clean, scriptLogs: { ...clean.scriptLogs, [others[0] as string]: 'not its script\n' } }) } }, ({ others }) => [
         integrityFailure('results-ownership', `${shardName(2)} holds the file ${logName(others[0] as string)}, which is not one of its files`, 2),
@@ -3691,37 +3668,6 @@ describe('integrity checks: integrity checks and secret-scan', () => {
 // typed once, in its pin case. Nothing here asserts the `fault-fired` line
 // or a rendered cause .
 
-import {
-  createFaultController,
-  driftBuildFailedReason,
-  FAULT_POLL_INTERVAL_MS,
-  faultStoppedShardFirstReason,
-  faultText,
-  fileNameNumberForm,
-  leakMountTarget,
-  parseCiArguments,
-  parseFault,
-  retagBuildFailedReason,
-  runStoppedFirstReason,
-  SCRIPT_LOG_SUFFIX,
-  shardEndedFirstReason,
-  shardLimitReachedFirstReason,
-  shardNeverStartedReason,
-  shardStartedWithoutItReason,
-  tagMoveFailedReason,
-  type Assignment,
-  type Fault,
-  type FaultController,
-  type FaultNotice,
-  type FiringRecord,
-  type FiringState,
-  type ShardCause,
-  type ShardMount,
-  type ShardStart,
-} from '../scripts/ci-run.ts'
-import { resultFileText, type ResultFileSpec, type ShardDirSpec } from './test-helpers/ci-run.ts'
-import { assertNoLeak } from './test-helpers/credentials.ts'
-import { createFakeClock, type FakeClock } from './test-helpers/fake-clock.ts'
 
 /** One case's fault controller and everything it was built from. */
 interface FaultRig {

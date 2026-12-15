@@ -2,7 +2,7 @@
  * No Docker, agent, agent-director, tmux or model call runs on the host.
  */
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { spawnSync } from 'node:child_process'
@@ -23,6 +23,7 @@ import { LIVE_CLAUDE_CODE_VERSION, MIN_CLAUDE_CODE_VERSION } from './test-helper
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
 import { decodeCodexHostConfigKeys } from '../src/codex-config-keys.ts'
 import { AI_FAILURE_PREFIX } from './real-agent/ai-failure-diagnostics.ts'
+import * as realDebugLog from './real-agent/real-debug-log.ts'
 
 const GATE_NUMBERS = [32, 33, 34, 35, 36, 37, 38, 39, 40, 71] as const
 const gateNames = () => GATE_SLUGS.map((slug, i) => `test-${GATE_NUMBERS[i]}-fmk-real-${slug}.sh`)
@@ -52,15 +53,16 @@ function jobForArgv(argv: string[]): MatrixJob {
 }
 
 describe('heavy planning and result validation', () => {
-  test('explicit Claude versions require all twenty-one scenarios at three trials per version', () => {
+  test('explicit Claude versions require every qualified scenario at three trials per version', () => {
     const jobs = selectedClaudePlan(['2.1.304', MIN_CLAUDE_CODE_VERSION], gates(), heavyNames())
     expect(jobs.map(j => j.version)).toEqual(['2.1.304', MIN_CLAUDE_CODE_VERSION])
     for (const job of jobs) {
       expect(job.runtimeLatest).toBe(false)
-      expect(job.invocations).toHaveLength(63)
+      expect(job.invocations).toHaveLength(job.version === MIN_CLAUDE_CODE_VERSION ? 78 : 81)
       expect(job.invocations.filter(i => i.script === memoryGate)).toEqual([1, 2, 3].map(trial => ({ script: memoryGate, trial, model: 'default' })))
       for (const script of [...gates(), ...heavyNames().map(n => `real-agent/${n}`)]) {
-        expect(job.invocations.filter(i => i.script === script).map(i => i.trial)).toEqual([1, 2, 3])
+        expect(job.invocations.filter(i => i.script === script).map(i => i.trial)).toEqual(
+          job.version === MIN_CLAUDE_CODE_VERSION && script === 'real-agent/test-107-fmk-real-legacy-input.sh' ? [] : [1, 2, 3])
       }
       const results = resultsFor(job)
       expect(() => assertJobComplete(job, results, model, model)).not.toThrow()
@@ -71,23 +73,57 @@ describe('heavy planning and result validation', () => {
   test('pins the two native versions, resolves a separate runtime-latest job, and requires all gate and heavy cases', () => {
     expect(MATRIX_VERSIONS).toEqual([MIN_CLAUDE_CODE_VERSION, LIVE_CLAUDE_CODE_VERSION])
     expect(AI_CRITERIA).toEqual([11, 12, 15, 20, 23, 91, 106])
+    expect(HEAVY_SCRIPTS).toEqual([
+      'test-101-fmk-real-busy.sh', 'test-102-fmk-real-replies.sh', 'test-103-fmk-real-latency100.sh',
+      'test-104-fmk-real-idle-compact.sh', 'test-105-fmk-real-covered-current.sh',
+      'test-106-fmk-real-covered-abandon.sh', 'test-107-fmk-real-legacy-input.sh',
+      'test-108-fmk-real-idle-wake.sh',
+      'test-109-fmk-real-burst.sh', 'test-110-fmk-real-delivery-switch.sh',
+    ])
     const jobs = plan(MATRIX_VERSIONS[1])
     expect(jobs.map(j => [j.version, j.runtimeLatest])).toEqual([
       [MATRIX_VERSIONS[0], false], [MATRIX_VERSIONS[1], false], [MATRIX_VERSIONS[1], true],
     ])
-    expect(jobs.map(j => j.invocations.length)).toEqual([13, 35, 13])
+    expect(jobs.map(j => j.invocations.length)).toEqual([
+      GATE_SLUGS.length + HEAVY_SCRIPTS.length - 2, // no latency100 or unqualified legacy-input
+      GATE_SLUGS.length + HEAVY_SCRIPTS.length + AI_CRITERIA.length * 3,
+      GATE_SLUGS.length + HEAVY_SCRIPTS.length - 1, // latency100 runs once overall
+    ])
     for (const job of jobs) {
       expect(job.invocations.filter(i => i.script === memoryGate)).toEqual([{ script: memoryGate, trial: 1, model: 'default' }])
-      const requiredHeavy = [HEAVY_SCRIPTS[0], HEAVY_SCRIPTS[1], HEAVY_SCRIPTS[3],
+      const requiredHeavy = [HEAVY_SCRIPTS[0], HEAVY_SCRIPTS[1], HEAVY_SCRIPTS[3], ...HEAVY_SCRIPTS.slice(4),
         ...(!job.runtimeLatest && job.version === MATRIX_VERSIONS[1] ? [HEAVY_SCRIPTS[2]] : [])]
       expect(job.invocations.filter(i => i.model === 'default')).toEqual([
         ...gates().map(script => ({ script, trial: 1, model: 'default' as const })),
-        ...requiredHeavy.map(name => ({ script: `real-agent/${name}`, trial: 1, model: 'default' as const })),
+        ...requiredHeavy.filter(name => job.version !== MIN_CLAUDE_CODE_VERSION || name !== 'test-107-fmk-real-legacy-input.sh').map(name => ({ script: `real-agent/${name}`, trial: 1, model: 'default' as const })),
       ])
     }
     jobs[0]!.invocations[0]!.trial = 3
     expect(jobs[1]!.invocations[0]!.trial).toBe(1)
   })
+
+  test.each([MIN_CLAUDE_CODE_VERSION, LIVE_CLAUDE_CODE_VERSION, '2.1.339'])(
+    'only Test 107 is excluded from unqualified Claude %s across full and selected plans', version => {
+      const legacy = 'real-agent/test-107-fmk-real-legacy-input.sh'
+      const full = plan(version), reference = plan(LIVE_CLAUDE_CODE_VERSION)
+      for (const [index, job] of full.entries()) {
+        expect(job.invocations.filter(item => item.script !== legacy))
+          .toEqual(reference[index]!.invocations.filter(item => item.script !== legacy))
+        expect(job.invocations.filter(item => item.script === legacy)).toHaveLength(job.version === MIN_CLAUDE_CODE_VERSION ? 0 : 1)
+      }
+      for (const scripts of [undefined, [...HEAVY_SCRIPTS]]) {
+        const [job] = selectedClaudePlan([version], gates(), heavyNames(), false, undefined, scripts)
+        const [baseline] = selectedClaudePlan([LIVE_CLAUDE_CODE_VERSION], gates(), heavyNames(), false, undefined, scripts)
+        expect(job!.invocations.filter(item => item.script !== legacy))
+          .toEqual(baseline!.invocations.filter(item => item.script !== legacy))
+        expect(job!.invocations.filter(item => item.script === legacy).map(item => item.trial))
+          .toEqual(version === MIN_CLAUDE_CODE_VERSION ? [] : [1, 2, 3])
+      }
+      const select = (versions: string[]) => selectedClaudePlan(versions, gates(), heavyNames(), false, undefined, [legacy.slice('real-agent/'.length)])
+      if (version === MIN_CLAUDE_CODE_VERSION) expect(() => select([version])).toThrow('No qualified Claude scenarios selected')
+      else expect(select([MIN_CLAUDE_CODE_VERSION, version])).toEqual([{ version, runtimeLatest: false,
+        invocations: [1, 2, 3].map(trial => ({ script: legacy, trial, model: 'default' })) }])
+    })
 
   test('runs each AI criterion exactly three times using the AI selector across the matrix', () => {
     const invocations = plan().flatMap(job => job.invocations)
@@ -238,7 +274,7 @@ describe('heavy planning and result validation', () => {
     expect(args.flatMap((a, i) => a === '--env' ? [args[i + 1]] : [])).toEqual([
       'ANTHROPIC_API_KEY', 'ANTHROPIC_BASE_URL', 'ANTHROPIC_MODEL', 'REAL_AGENT_AI_MODEL',
     ])
-    expect(SCHEDULER_JOB_CONTRACT).toMatchObject({ memory: '8GiB', cpus: 4, timeout: '3h', network: 'on', secret: 'env:CI_ANTHROPIC_API_KEY:ANTHROPIC_API_KEY' })
+    expect(SCHEDULER_JOB_CONTRACT).toMatchObject({ memory: '2GiB', cpus: CPUS_PER_SHARD, timeout: '3h', network: 'on', kit: 'scripts/sched-lanes/sched-lanes.ts' })
     assertNoLeak(args)
   })
 })
@@ -494,6 +530,57 @@ describe('heavy execution with fake children', () => {
     const helper = readFileSync(join(import.meta.dir, 'integration/lib/real-scenario.sh'), 'utf8')
     expect(helper).toContain('--debug-to-stderr')
   })
+  test('b.yqh failed job retains redacted server, AD shim and receipt journals after scenario teardown', async () => {
+    const scenario = join(root, 'scenario'), evidence = join(root, 'container-evidence')
+    const invocation = 'test-32-fmk-real-order.sh-trial-1'
+    const directory = join(evidence, invocation)
+    const stateDirs = ['thread-strict-state', 'thread-open-state'].map(name => join(scenario, name))
+    const shimLog = join(scenario, 'ad/bin/agent-director-shim.log')
+    const secret = fakeToken('', 'retained-evidence'), token = fakeToken('xoxb-', 'retained-pattern')
+    const expected: Record<string, string> = { 'claude-debug-1.log': 'existing Claude debug\n' }
+    mkdirSync(directory, { recursive: true })
+    writeFileSync(join(directory, 'claude-debug-1.log'), expected['claude-debug-1.log']!)
+    for (const stateDir of stateDirs) {
+      for (const path of ['server.log', 'queue/p_alpha.jsonl', 'receipt-history/p_alpha.jsonl']) {
+        const relative = `${stateDir.split('/').at(-1)}/${path}`
+        mkdirSync(dirname(join(stateDir, path)), { recursive: true })
+        if (path.endsWith('.jsonl')) {
+          writeFileSync(join(stateDir, path), JSON.stringify({ kind: 'refused', seq: 1, reason: `${secret} ${token}` }) + '\n')
+          expected[relative] = JSON.stringify({ kind: 'refused', seq: 1, reason: '[redacted] [redacted]' }) + '\n'
+        } else {
+          writeFileSync(join(stateDir, path), `retained ${relative}: ${secret} ${token}\nAuthorization: Bearer hidden\n`)
+          expected[relative] = `retained ${relative}: [redacted] [redacted]\n[credential header withheld]\n`
+        }
+      }
+    }
+    mkdirSync(dirname(shimLog), { recursive: true })
+    writeFileSync(shimLog, `send-keys outcome=not_started ${secret} ${token}\n`)
+    expected['agent-director-shim.log'] = 'send-keys outcome=not_started [redacted] [redacted]\n'
+
+    // Required seam: run this real collector from the scenario's EXIT hook,
+    // before scenario.sh removes HOME and every registered state directory.
+    // Namespace lookup keeps the pre-fix missing export local to this test.
+    const capture = Reflect.get(realDebugLog, 'captureScenarioEvidence') as undefined | ((
+      options: { directory: string; stateDirs: readonly string[]; shimLog: string },
+      env: Record<string, string | undefined>,
+    ) => void | Promise<void>)
+    expect(typeof capture).toBe('function')
+    await capture!({ directory, stateDirs, shimLog }, { EVIDENCE_TEST_SECRET: secret })
+    rmSync(scenario, { recursive: true, force: true })
+    response = argv => {
+      if (argv[0] === 'docker' && argv[1] === 'run' && !argv.includes('id')) return { code: 1 }
+      if (argv[0] === 'docker' && argv[1] === 'cp' && argv[2]?.endsWith(':/tmp/cscb-real-evidence/.')) {
+        cpSync(evidence, argv[3]!, { recursive: true })
+      }
+      return {}
+    }
+    expect(await run()).toBe(false)
+    const kept = join(output, 'evidence-job-1', invocation)
+    const files = [...new Bun.Glob('**/*').scanSync({ cwd: kept, onlyFiles: true })]
+    expect(files).toEqual(expect.arrayContaining(Object.keys(expected)))
+    assertNoLeak({ stdout, stderr, evidence: writtenFile(kept) })
+    for (const [path, content] of Object.entries(expected)) expect(readFileSync(join(kept, path), 'utf8')).toBe(content)
+  })
   test.each(['complete', 'missing', 'failed', 'copy failure'] as const)('b.61y %s debug evidence is reported without changing a passing matrix verdict', async mode => {
     response = argv => {
       if (argv[0] !== 'docker' || argv[1] !== 'cp') return {}
@@ -537,7 +624,7 @@ describe('heavy execution with fake children', () => {
       expect(calls.some(c => c.argv.includes(CODEX_LOGIN_TARGET))).toBe(false)
       expect(existsSync(join(root, 'absent-login'))).toBe(false)
       expect(JSON.parse(readFileSync(join(output, 'plan.json'), 'utf8'))).toMatchObject({
-        selection: aiCriteria ? 'claude-ai-selected' : aiOnly ? 'claude-ai-only' : 'claude-only', totalInvocations: aiCriteria ? 6 : aiOnly ? 42 : 126, codexModel: null, localAgents: [], jobs,
+        selection: aiCriteria ? 'claude-ai-selected' : aiOnly ? 'claude-ai-only' : 'claude-only', totalInvocations: aiCriteria ? 6 : aiOnly ? 42 : 159, codexModel: null, localAgents: [], jobs,
       })
       expect(stdout.join('')).toContain(`REAL-AGENT-CLAUDE${aiCriteria ? '-AI-SELECTED' : aiOnly ? '-AI' : ''}-VERDICT ${failed ? 'FAIL' : 'PASS'}`)
       expect(calls.at(-1)!.argv.slice(0, 3)).toEqual(['docker', 'image', 'rm'])
@@ -572,6 +659,26 @@ describe('heavy execution with fake children', () => {
     const [job] = selectedClaudePlan(['2.1.304'], gates(), heavyNames(), true, [23, 15])
     expect(job!.invocations.map(i => [i.script, i.trial])).toEqual([15, 23].flatMap(ac => [1, 2, 3].map(trial => [`real-agent/test-${100 + ac}-fmk-real-ai-ac${ac}.sh`, trial])))
   })
+  test.each(['pass', 'missing', 'failed'] as const)('selected moved heavy legs retain all three trials and their own verdict: %s', async outcome => {
+    const versions = [LIVE_CLAUDE_CODE_VERSION]
+    const scripts = ['test-105-fmk-real-covered-current.sh', 'test-106-fmk-real-covered-abandon.sh', 'test-107-fmk-real-legacy-input.sh']
+    const jobs = selectedClaudePlan(versions, gates(), heavyNames(), false, undefined, scripts)
+    latestResponse = async () => { throw new Error('unexpected latest lookup') }
+    response = argv => {
+      if (argv[0] !== 'docker' || argv[1] !== 'run') return {}
+      const rows = resultsFor(jobs[0]!)
+      if (outcome === 'missing') rows.pop()
+      if (outcome === 'failed') rows.at(-1)!.exit = 1
+      return { code: outcome === 'failed' ? 1 : 0, text: rows.map(resultLine).join('\n') + '\n' }
+    }
+    expect(await runMatrix({ repo, output, planOnly: false, claudeVersions: versions, heavyScripts: scripts })).toBe(outcome === 'pass')
+    expect(jobs[0]!.invocations.map(i => [i.script, i.trial])).toEqual(scripts.flatMap(s => [1, 2, 3].map(t => [`real-agent/${s}`, t])))
+    expect(jobsRun()).toHaveLength(1); expect(codexRuns()).toHaveLength(0)
+    expect(calls.some(c => c.argv.includes(CODEX_LOGIN_TARGET))).toBe(false)
+    expect(JSON.parse(readFileSync(join(output, 'plan.json'), 'utf8'))).toMatchObject({ selection: 'claude-heavy-selected', totalInvocations: 9, jobs })
+    expect(stdout.join('')).toContain(`REAL-AGENT-CLAUDE-HEAVY-SELECTED-VERDICT ${outcome === 'pass' ? 'PASS' : 'FAIL'}`)
+  })
+
   const interruptMatrix = (before: ReturnType<typeof process.listeners>) => {
     // Invoke only this run's handler: emitting a process signal also reaches
     // unrelated listeners installed by other suites in a combined Bun run.
@@ -615,7 +722,7 @@ describe('heavy execution with fake children', () => {
     expect(stdout.at(-1)).toMatch(/^REAL-AGENT-PLAN /)
     expect(stdout.some(l => l.startsWith('REAL-AGENT-VERDICT'))).toBe(false)
     expect(JSON.parse(readFileSync(join(output, 'plan.json'), 'utf8')).jobs).toHaveLength(3)
-    expect(JSON.parse(readFileSync(join(output, 'plan.json'), 'utf8'))).toMatchObject({ selection: 'full', totalInvocations: 76 })
+    expect(JSON.parse(readFileSync(join(output, 'plan.json'), 'utf8'))).toMatchObject({ selection: 'full', totalInvocations: plan().reduce((sum, job) => sum + job.invocations.length, 0) + codexExtension().invocations.length })
   })
 
   test.each(['claude', 'codex'])('failed %s job retains scrubbed scenario records after container and context cleanup', async agent => {
@@ -704,7 +811,7 @@ describe('heavy execution with fake children', () => {
     expect(stdout).toContain('a'.repeat(64) + '\n')
     expect(stdout.some(line => line.includes('private inspect diagnostic'))).toBe(false)
     expect(calls.find(c => c.argv[1] === 'image' && c.argv[2] === 'inspect')!.argv)
-      .toEqual(['docker', 'image', 'inspect', 'cscb-ci-base:v11'])
+      .toEqual(['docker', 'image', 'inspect', 'cscb-ci-base:v12'])
     expect(calls.filter(c => c.argv[0] === 'bash')).toEqual([])
   })
 
@@ -773,7 +880,7 @@ describe('heavy execution with fake children', () => {
     expect(jobsRun().every(c => c.argv.includes('--keep-going'))).toBe(true)
     const retained = readFileSync(join(output, 'real-agent-failures.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line))
     expect(retained.map(r => [r.job, r.version, r.scenario])).toEqual([[1, MIN_CLAUDE_CODE_VERSION, 'same-scenario'], [2, LIVE_CLAUDE_CODE_VERSION, 'same-scenario']])
-    expect(JSON.parse(readFileSync(join(output, 'plan.json'), 'utf8'))).toMatchObject({ keepGoing: true, totalInvocations: 76 })
+    expect(JSON.parse(readFileSync(join(output, 'plan.json'), 'utf8'))).toMatchObject({ keepGoing: true, totalInvocations: plan().reduce((sum, job) => sum + job.invocations.length, 0) + codexExtension().invocations.length })
     for (const index of [1, 2]) {
       expect(existsSync(join(output, `job-${index}.json`))).toBe(false)
       expect(JSON.parse(readFileSync(join(output, `failed-job-${index}.json`), 'utf8')).error).toBeTruthy()

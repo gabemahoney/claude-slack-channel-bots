@@ -1,6 +1,6 @@
 ---
 name: setup-slack-channel-bots
-description: Guided Setup for claude-slack-channel-bots from Claude Code or Codex — asks each new persona's Agent, sets up its Slack app, Agent Folder and operator-run sign-in, declares its channels, DMs and destination in config.json, and hands credentials to a terminal-only command so tokens never enter chat; checks instructions, agent-director and Claude Code's own legacy hooks, then explains confirmation.
+description: Guided Setup for claude-slack-channel-bots from Claude Code or Codex — asks each new persona's Agent, creates its Slack app from the manifest with an app configuration token (or guides manual creation), Agent Folder and operator-run sign-in, declares its channels, DMs and destination in config.json, and hands credentials to a terminal-only command so tokens never enter chat; checks instructions, agent-director and Claude Code's own legacy hooks, then explains confirmation.
 version: 1.0.0
 license: MIT
 user-invocable: true
@@ -31,24 +31,32 @@ Agent. Use terminal commands for checks; no Agent-specific execution tool is req
   `stop`, `clean_restart`, or `bun server.ts`).
 - NEVER modify the package's source files.
 - NEVER ask the operator to paste, type or show a token in the chat. Tokens go
-  only into the [Credentials command](#credentials-command), which the
-  operator runs in their own terminal. If the operator offers a token in the
+  only into the operator's terminal commands: the [Credentials command](#credentials-command)
+  for bot and app-level tokens, or step 5.2 for the configuration token and
+  refresh token. If the operator offers a token in the
   chat anyway, don't use it, repeat it or check it: tell them to regenerate
   the token in Slack, because a token posted in the chat is already in the
-  session transcript, and to put the new one into the credentials command.
-- NEVER read, print, copy or `cat` a credentials file. Check only that it
+  session transcript, and to put the new one into the appropriate terminal command.
+- NEVER read, print, copy or `cat` a persona's credentials file. Check only that it
   exists and its mode (`ls -lL`).
-- NEVER run the credentials command; the operator runs it in their own terminal.
+- NEVER run the credentials command through an agent tool; the operator runs it in their own terminal.
+- The same rule covers step 5.2's configuration-token command. Only an API
+  process may load those two token files internally; never display their
+  contents with Read, `cat`, tracing or logs, or place a token in command
+  arguments. Suppress raw API responses (creation returns app secrets too);
+  report only success, app IDs and checked error codes, never tokens or secrets.
 - NEVER write `config.json.pending`, `config.json.apply` or
   `config.json.last-applied`. The one exception: rename `config.json.pending`
   to `config.json.apply` when, and only when, the operator explicitly directs
   you to.
 - Apart from that rename, write only `config.json` and the optional
-  system-prompt file, both in the state directory.
+  system-prompt file, both in the state directory, plus the two configuration-token
+  files when saving a rotated pair as step 5.2 directs.
 - `config.json` holds settings and paths; actual tokens belong only in
-  credentials files. If an actual token was pasted into the configuration,
+  private token files. If an actual token was pasted into the configuration,
   don't display it; tell the operator to remove it and use the terminal-only
-  [Credentials command](#credentials-command).
+  [Credentials command](#credentials-command) for persona tokens or step 5.2's
+  command for configuration and refresh tokens.
 - Preserve configured persona names and full structured configured paths in
   Slack and logs, safely quoted and escaped, even when token-shaped: an
   `xoxb-` or `xapp-` prefix alone does not make these fields credentials.
@@ -96,17 +104,48 @@ STATE_DIR="${SLACK_STATE_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/claude-slack-cha
 ls -l "$STATE_DIR/config.json" 2>/dev/null || echo "NOT_FOUND"
 ```
 
+Locate the existing configuration below, then identify the installed and
+running release and server state in Step 3 before any edit. An earlier
+setup preparing an upgrade follows [Upgrading to per-Bot Agent Delivery](../../docs/migration.md#upgrading-to-per-bot-agent-delivery);
+an existing current-release setup repairs missing choices on current CSCB
+through its ordinary preview and confirmation. Missing `agent_delivery`
+alone does not identify a bridge host.
+
+When reading the existing `config.json`, list every Claude Bot whose entry has no
+`agent_delivery`, and say exactly what to add to each:
+`"agent_delivery": "typed"` or `"agent_delivery": "busy_send"`, the Operator's
+choice per Bot, with neither value preselected. For bridge preparation,
+make these edits only on the running bridge; for current-release repair,
+use the running current server after Step 3's checks. For Typed, remove any
+`busy_send_timing` in the same `config.json` edit before preview/confirmation
+([paired edit](../../docs/configuration.md#persona-fields)).
+If none are missing, say so. Use this read-only inventory, which lists missing
+entries in configuration order, including when all Bots need a choice:
+
+```sh
+jq -r '.personas[] | select((.agent == "claude" or (has("agent") | not)) and (has("agent_delivery") | not)) | .name' "$STATE_DIR/config.json"
+```
+
 - **Missing, with `SLACK_STATE_DIR` unset and a `config.json` in
   `~/.config/cscb` or `~/.claude/channels/slack`:** the host kept its state
-  there under an earlier release and its server has not started since the
-  upgrade, which moves it to the new folder. Don't create a configuration in
-  the new folder. Tell the operator to run `claude-slack-channel-bots stop` (it
-  finds the old directory), then `claude-slack-channel-bots start`, and offer to
-  continue afterwards.
+  there under an earlier release. Don't create a configuration in the new
+  folder. Use that old directory for the read-only checks in Step 3 and read
+  its existing `config.json` here. If an operator-managed start moves the
+  state directory, locate it again afterwards before editing.
 - **Missing:** postinstall writes a skeleton with an empty `personas` array.
-  Ask the operator to run `bun src/postinstall.ts` from the package root, or to
-  re-run the install's `bun pm -g trust claude-slack-channel-bots` step (README
-  Quick Start). An empty `{"personas": []}` is also a valid start.
+  Ask the operator to recover the skeleton files in their terminal.
+
+  On bun ≥ 1.1, run `bun pm -g untrusted` and run `bun pm -g trust claude-slack-channel-bots` only if it lists the package. Trust is optional; the files on disk are the only pass criterion.
+
+  The `0 scripts ran … already trusted` exit 1 is harmless and never a rollback trigger. On bun 1.0.x, both subcommands report `unknown command`; skip them.
+
+  If `config.json` or `~/.claude/slack-mcp.json` is missing, run:
+
+  ```sh
+  (cd "${BUN_INSTALL:-$HOME/.bun}/install/global/node_modules/claude-slack-channel-bots" && bun run postinstall)
+  ```
+
+  Re-check both files before proceeding. Both files present passes even if trust is unavailable or the global manifest has no trust entry. An empty `{"personas": []}` is also a valid start.
 - **Present:** read it and list the personas already declared, by `name`, with
   their `working_directory`, `credentials_file` and `dm`, and each section
   they carry: the shared channel IDs, delivery choices and `permission_prompts`. Step 4 tells which
@@ -116,7 +155,20 @@ ls -l "$STATE_DIR/config.json" 2>/dev/null || echo "NOT_FOUND"
 
 ### Step 3 — Detect the server state
 
-For an existing setup, before upgrading prepare on the optional-agent bridge 0.19.x release, following [Upgrading to agent selection](../../docs/migration.md#upgrading-to-agent-selection). List every Bot whose entry lacks its own `agent` property. Add `"agent": "claude"`; this keeps its Conversation. An explicitly supplied unsupported value is not a missing property; use [the refusal diagnostic](../debug-slack-channel-bots/SKILL.md#persona-agent-refused) for it. If none are missing, say so.
+Before any edit, identify the installed package's release using its
+`package.json` or read-only `bun pm ls -g`, and verify the running server's
+release from its startup log and process start identity. Replacing an installed
+package alone does not prove a running server changed release; resolve unknown
+version/state before directing version-dependent edits. Record whether a server
+is running and whether the last-applied record exists; Steps 4 and 10 use both.
+If Step 2 found the configuration in an old directory, use that directory as
+`STATE_DIR` in the checks below instead of the usual location.
+
+For an existing setup upgraded from 0.19.5, or from 0.19.4 through [Upgrading to per-Bot Agent Delivery](../../docs/migration.md#upgrading-to-per-bot-agent-delivery), follow [Upgrading to agent selection](../../docs/migration.md#upgrading-to-agent-selection): this release refuses each Bot that lacks its own `agent` until you add it.
+
+List every Bot whose entry lacks its own `agent` property. Add `"agent": "claude"`; this keeps its Conversation.
+
+An explicitly supplied unsupported value is not a missing property; use [the refusal diagnostic](../debug-slack-channel-bots/SKILL.md#persona-agent-refused) for it. If none are missing, say so.
 
 Use this read-only inventory on the existing configuration; it lists every missing declaration in configuration order, including when all Bots need one:
 
@@ -124,8 +176,6 @@ Use this read-only inventory on the existing configuration; it lists every missi
 jq -r '.personas[] | select(has("agent") | not) | .name' "$STATE_DIR/config.json"
 ```
 
-Before any edit, record whether a server is running and whether the
-last-applied record exists. Steps 4 and 10 use both.
 
 ```bash
 STATE_DIR="${SLACK_STATE_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/claude-slack-channel-bots}"
@@ -140,6 +190,32 @@ fi
 
 If a change is already pending, tell the operator before adding to it: a
 confirmation applies everything `config.json` holds at that moment.
+
+**Earlier setup preparing an upgrade:** follow
+[Upgrading to per-Bot Agent Delivery](../../docs/migration.md#upgrading-to-per-bot-agent-delivery)
+for bridge preparation and the coordinated current install; do not duplicate
+its installation sequence here. The Operator handles runtime installation and
+server start/stop; you never run them. On the running bridge, use the Operator's
+explicit choices from Step 2 and Step 10's preview/confirmation, verifying
+`reload-applied` and the applied values before the runbook continues.
+
+**Existing current-release setup:** for each Bot missing a choice, ask for
+`typed` or `busy_send` and write only `config.json`. A Typed repair also removes
+`busy_send_timing` in that same edit before preview/confirmation (Step 2). Confirm on the running
+current server through Step 10, then verify `reload-applied`, each value in
+`config.json.last-applied` and the affected Bots' restored service using
+[refusal and restoration checks](../debug-slack-channel-bots/SKILL.md#persona-agent-refused)
+and [reload effects](../../docs/reload.md#what-a-confirmation-applies).
+Covered restoration may replace a worker while keeping its Conversation.
+
+**Current server stopped, record present:** its next Operator-managed start
+uses the last-applied record; disk edits remain pending for a fresh preview
+and confirmation under Step 10. **Fresh install, no record:** Step 10's
+first-start case applies. Saving or restarting alone never confirms an edit
+on an adopted setup; never hand-edit its applied record or pending/apply authority.
+
+After any start that moves Step 2's old directory, locate the configuration
+again and repeat the server/record/pending checks above before any edit.
 
 ---
 
@@ -163,7 +239,7 @@ To change modes, edit only `channel_mode`, preserving channel choices and the sh
 
 ### Step 5 — Add a persona
 
-Ask how many personas the operator wants to add, then run 5.1 to 5.10 once for
+Ask how many personas the operator wants to add, then run 5.1 to 5.11 once for
 each. One persona is one Slack app; never share an app or a credentials file
 between personas. Where a sub-step differs by channel mode, follow the mode
 `config.json` holds after Step 4.
@@ -172,7 +248,7 @@ between personas. Where a sub-step differs by channel mode, follow the mode
 
 Ask which Agent this new persona will run on, before asking its other details:
 `claude` (Claude), then `codex` (Codex). There is no default; wait for the
-operator's choice. Remember the selected Agent for 5.4, 5.8 and 5.9.
+operator's choice. Remember the selected Agent for 5.4, 5.8, 5.9 and 5.10.
 This choice concerns only the new persona; it neither reinterprets existing
 Bots nor switches their Agent. Keep Step 3's missing-declaration preparation.
 
@@ -208,27 +284,92 @@ served, check every pair of names this way before writing any entry.
 
 #### 5.2 Slack app: create, name, avatar, install
 
-Create one Slack app for this persona from the shipped manifest,
-`<package-root>/slack-app-manifest.yml`:
+**Recommended: let the coding agent create and configure the app.** At
+[Your Apps](https://api.slack.com/apps), below the app list, the operator
+chooses **Your App Configuration Tokens** → **Generate Token** for the workspace.
+Slack's [Configuration tokens](https://docs.slack.dev/authentication/tokens/#configuration-tokens)
+are tied to one user and workspace, not one app, and are used solely with
+the App Manifest APIs. They can create, update, delete, export and validate
+apps, including deleting any of that user's apps in the workspace; see
+[Configuring apps with app manifests](https://docs.slack.dev/app-manifests/configuring-apps-with-app-manifests/).
+The token expires 12 hours after generation; Slack issues a refresh token too.
 
-1. Before pasting, offer to set the app's name (`display_information.name`)
-   and its bot's display name (`features.bot_user.display_name`) to the
-   persona's Slack name. If the operator wants that, read the shipped manifest
-   and show them the edited manifest text in the chat for them to paste; don't
-   write a file. Both names can also be changed later in the app's settings.
-2. At [https://api.slack.com/apps](https://api.slack.com/apps): **Create New
-   App** → **From a manifest** → pick the workspace → switch to **YAML** →
-   paste the manifest → create.
-3. Upload the persona's avatar under **Basic Information** → **Display
+Give the operator this **bash** command to run in their own terminal, never
+through your tools. It writes both files with mode 600, without echoing inputs.
+Use separate file pairs for different workspaces; agree their paths first.
+
+```bash
+(
+  set +x
+  set +a
+  umask 077
+  token_dir="$HOME/.config/claude-slack-channel-bots"
+  mkdir -p -- "$token_dir" || exit 1
+  config_tmp=$(mktemp "$token_dir/.config-token.XXXXXX") || exit 1
+  refresh_tmp=$(mktemp "$token_dir/.config-refresh.XXXXXX") || { rm -f -- "$config_tmp"; exit 1; }
+  trap 'rm -f -- "$config_tmp" "$refresh_tmp"' EXIT
+  IFS= read -rs -p 'App configuration token (not shown): ' config_token && printf '\n' && [ -n "$config_token" ] || exit 1
+  IFS= read -rs -p 'Refresh token (not shown): ' refresh_token && printf '\n' && [ -n "$refresh_token" ] || exit 1
+  printf '%s\n' "$config_token" > "$config_tmp" &&
+    printf '%s\n' "$refresh_token" > "$refresh_tmp" &&
+    chmod 600 "$config_tmp" "$refresh_tmp" &&
+    mv -f -- "$refresh_tmp" "$token_dir/slack_config_refresh_token" &&
+    mv -f -- "$config_tmp" "$token_dir/slack_config_token"
+)
+```
+
+After the operator confirms the files are ready, use a process that reads
+them internally without returning their contents to the conversation.
+Parse `<package-root>/slack-app-manifest.yml`, set `display_information.name`
+and `features.bot_user.display_name` to the persona's name, serialize to JSON,
+then call [`apps.manifest.create`](https://docs.slack.dev/reference/methods/apps.manifest.create/)
+with the configuration token and the JSON string as `manifest`. Do not paste
+the manifest into the chat for the operator to paste. Use Slack's
+[manifest field limits](https://docs.slack.dev/reference/app-manifest/) for the
+Slack names; if Slack rejects one, agree a Slack display name without changing
+the persona's configured identity. Retain the returned `app_id` for the operator.
+Do not retry a create with an unknown outcome: have the operator check Your Apps first.
+
+On `token_expired`, call
+[`tooling.tokens.rotate`](https://docs.slack.dev/reference/methods/tooling.tokens.rotate/)
+with the saved refresh token as the form-encoded `refresh_token` argument.
+Save the returned `token` and `refresh_token` to the same files, mode 600,
+using temporary files and renames, before retrying the refused call once.
+Stop if saving either fails; request a fresh pair through the terminal command
+if rotation fails. Never print the response. Slack recommends refreshing before
+expiry; don't claim that rotation invalidates the previous refresh token.
+CSCB's server never reads these setup-only files; no token goes into
+`config.json`, a ticket or a chat.
+
+**Manual fallback:** if the operator has no configuration token or prefers
+manual creation, read the shipped manifest, then guide them through **Create New
+App** → **From a manifest** at [Your Apps](https://api.slack.com/apps), choose the
+workspace, select **YAML** and paste the file's contents. Set the same two name
+fields in the manifest editor before creating it. They can open the shipped file
+locally; you don't need to paste it into the chat.
+
+**Operator steps after either path:**
+
+1. Upload the persona's avatar under **Basic Information** → **Display
    Information** (app icon).
-4. **OAuth & Permissions** → **Install to Workspace**. The **Bot User OAuth
+2. **OAuth & Permissions** → **Install to Workspace**. The **Bot User OAuth
    Token** (starts with `xoxb-`) is on that page after the install.
-5. **Basic Information** → **App-Level Tokens** → **Generate Token and
+3. **Basic Information** → **App-Level Tokens** → **Generate Token and
    Scopes**, with the `connections:write` scope. That app-level token starts
    with `xapp-`.
+4. Invite the app to its channels in Slack as step 5.5 directs.
 
-Tell the operator where both tokens are. Don't ask for them: they go into the
-terminal command in 5.10.
+These remain manual in this wizard: Slack documents the
+[icon settings](https://docs.slack.dev/surfaces/app-home/#using-the-about-tab),
+[token generation and installation](https://docs.slack.dev/tools/bolt-python/creating-an-app/#tokens-and-installing-apps),
+and [channel invitations](https://docs.slack.dev/app-management/quickstart-app-settings/).
+Slack also documents [`apps.icon.set`](https://docs.slack.dev/reference/methods/apps.icon.set/)
+with a user token and [`conversations.invite`](https://docs.slack.dev/reference/methods/conversations.invite/)
+with bot/user scopes; this wizard doesn't request those additional credentials
+or scopes. The configuration-token path above is limited to manifests.
+
+Tell the operator where the bot and app-level tokens are. Don't ask for them: they go into the
+terminal command in 5.11.
 
 **Reusing an existing app** for this persona: collect all missing scopes and
 subscriptions before following **Update and reinstall an existing app**,
@@ -273,8 +414,9 @@ Once the persona is applied and running, follow the debug skill's
 read the authenticated installation IDs, inspect that exact app, record each
 subscription as `verified`, `missing` or `unknown` and reinstall as `complete`,
 `incomplete` or `unknown`, then read back both states. This local interface
-needs no new runtime credentials; tokens still go only into 5.10's terminal
-command. Keep uninspectable setup `unknown`; a successful scan, silence or
+needs no new runtime credentials; bot and app-level tokens go only into 5.11's
+terminal command, while configuration and refresh tokens use 5.2's terminal
+command. None goes into chat. Keep uninspectable setup `unknown`; a successful scan, silence or
 one observed event does not verify it.
 
 #### 5.3 Credentials file path
@@ -283,7 +425,7 @@ Agree the `credentials_file` path: absolute or starting with `~/`, one file
 per persona. Suggest `~/.config/claude-slack-channel-bots/<key>-credentials.json`. Use the
 persona's key when the name is its own key (5.1); otherwise use a lower-case
 form of the name with only `a-z`, `0-9` and `_`, as keys have. Reject a path
-another persona already uses. The operator writes the file in 5.10, once the
+another persona already uses. The operator writes the file in 5.11, once the
 persona is declared: the credentials command finds it in `config.json`.
 
 #### 5.4 Working directory
@@ -312,7 +454,7 @@ See `docs/configuration.md`’s `### Channel entries` and `### Delivery values`.
 In either mode, tell the operator to invite the persona's app to each channel
 the persona should serve, in that channel:
 
-```
+```text
 /invite @<the persona's bot display name>
 ```
 
@@ -349,7 +491,23 @@ For an existing persona, a validated unchanged channel destination survives same
 
 See `docs/channel-modes.md`’s `## Permission prompts in both modes`.
 
-#### 5.8 Optional next-launch settings
+#### 5.8 Agent Delivery
+
+For the Claude Agent selected in 5.1, ask the Operator to choose this Bot's Agent Delivery. For Codex, skip this choice: use typed delivery and omit both `agent_delivery` and `busy_send_timing`. Both Claude-only settings are invalid on Codex.
+
+For Claude:
+
+- **Typed (`"typed"`)**: Typed types them in as a person would, and is
+  needed where Busy Send is refused, such as the InferenceHub/Bedrock endpoint.
+- **Busy Send (`"busy_send"`)**: Busy Send holds messages and hands them over
+  when the Bot is ready.
+
+Offer neither value as suggested, defaulted, recommended or pre-selected.
+Write the Operator's choice as `agent_delivery` in the entry in 5.10. Selecting Typed or deliberately removing an existing delivery declaration also removes `busy_send_timing` in the same config-only edit before preview/confirmation; see [Persona fields](../../docs/configuration.md#persona-fields).
+This is separate from a channel's `delivery` (`off`, `mentions`, `all` or
+`thread_hybrid`), which chooses which channel messages reach the Bot.
+
+#### 5.9 Optional next-launch settings
 
 Offer optional settings for the selected Agent only. Follow
 [Next-launch settings](../../docs/configuration.md#next-launch-settings) for
@@ -357,6 +515,8 @@ defaults and Conversation effects. The user skills folder is independent of
 the Bot's Agent Folder; installing a skill does not select a Bot account.
 
 ##### Claude
+
+For Busy Send, explain that `busy_send_timing` defaults to `"next_step"`: a message sent during a turn reaches its next main-agent tool boundary while the turn continues. Offer `"after_turn"` if the Operator wants it only after the turn ends; write that field only on Busy Send personas. Confirmed timing changes apply at the next fresh start or resume and keep the Conversation.
 
 Optional **`claude_config_dir`** applies only to Claude. Offer a separate
 folder for a different Claude account, never `~/.claude` as that separate
@@ -421,11 +581,9 @@ when a confirmed change starts a fresh Conversation.
   top-level default. Confirmed changes apply immediately
   and keep its running session. See [Slack reply reminders](../../docs/bots.md#slack-reply-reminders).
 
-#### 5.9 Declare the persona
+#### 5.10 Declare the persona
 
-Show the operator the entry with the selected Agent. This strict-mode example
-illustrates an operator who chose Claude; replace `agent` with the chosen
-Agent's supported value:
+Show the operator the entry with the selected Agent. This strict-mode example is for Claude: replace the `agent_delivery` placeholder with the Operator's choice in Agent Delivery (5.8). For Codex, set `agent` to `"codex"` and omit `agent_delivery` and `busy_send_timing`.
 
 ```json
 {
@@ -433,6 +591,7 @@ Agent's supported value:
   "agent": "claude",
   "credentials_file": "<credentials file path>",
   "working_directory": "<working directory>",
+  "agent_delivery": "<chosen Agent Delivery>",
   "channels": [
     { "id": "<channel ID>", "delivery": "all" }
   ],
@@ -440,14 +599,14 @@ Agent's supported value:
 }
 ```
 
-The same entry shape applies in both modes. Write `agent` using the selected Agent, including for a DM-only persona. Add `"dm": { "enabled": true, "contact": "<user ID>" }` and the common 5.8 settings only when chosen, plus only the selected Agent's optional folder setting. A DM-only persona explicitly sets `"permission_prompts": "dm"`.
+The same entry shape applies in both modes. Write `agent` using the selected Agent, including for a DM-only persona. Add `"dm": { "enabled": true, "contact": "<user ID>" }` and the common 5.9 settings only when chosen, plus only the selected Agent's optional folder setting. A DM-only persona explicitly sets `"permission_prompts": "dm"`.
 
 Check the entry against the debug skill’s `### The load-time rules`, together with the personas already declared: unique names/keys, working directories and credentials paths; no key prefixes; valid paths and IDs; no duplicate channel IDs; explicit four-value delivery; required shared destination; required supported `agent` matching the selected Agent. Use only fields from `docs/configuration.md`’s `### Persona fields` table.
 
 On the operator's approval, append the entry to `personas` in `config.json`,
 with `agent` set to the selected Agent, keeping every other field and persona unchanged.
 
-#### 5.10 Write its credentials file
+#### 5.11 Write its credentials file
 
 Give the operator the [Credentials command](#credentials-command) with the
 persona's name filled in, and have them run it in their own terminal. After
@@ -459,7 +618,7 @@ ls -lL "<expanded credentials file path>"
 
 `-rw-------` is mode 0600. Never open the file.
 
-On a running server, the preview the server writes after 5.9 first reads
+On a running server, the preview the server writes after 5.10 first reads
 `is added but cannot come up: credentials file does not exist`. Once the file
 is written the server writes a new preview; the operator confirms only after
 it (Step 10). Then ask whether to add another persona.
@@ -537,9 +696,11 @@ If `agent-director` isn't on `PATH`, or is older than the version the server
 needs, point the operator to the `install-cscb` skill
 (`skills/install-cscb/SKILL.md` in the package), which checks the install with
 `bun run install-check` and walks through the diagnosis. This release needs
-agent-director Phase 1, and the two are installed together through the
-docs/migration.md section "Switching over to agent-director Phase 1"; this wizard
-changes nothing in the agent-director install. The server registers its
+agent-director 0.19.0 or later for server start; the current pair follows
+[Upgrading to per-Bot Agent Delivery](../../docs/migration.md#upgrading-to-per-bot-agent-delivery).
+A successful check with a note still does not admit server start; retained
+Phase 1 pointers describe historical prerequisites and route onward there.
+This wizard changes nothing in either runtime installation. The server registers its
 agent-director template at start; an `ad-template-install` line in
 `$STATE_DIR/startup-errors.log` means that failed.
 
@@ -570,7 +731,11 @@ Only the operator removes them; never clean them up automatically.
 
 ### Step 10 — How the change takes effect
 
-Explain the case that matches Step 3. Link to `docs/reload.md`.
+Explain the case that matches Step 3. Link to [Reload](../../docs/reload.md).
+Earlier-release upgrade preparation follows the maintained joint procedure;
+current-release refusal repair uses the ordinary confirmation below, without
+installing a bridge. In both cases confirm only after reviewing all current
+pending edits, not just Agent Delivery, and verify the applied outcome.
 
 - **No last-applied record** (a fresh install): the first
   `claude-slack-channel-bots start` applies `config.json` as it stands. The
@@ -712,7 +877,7 @@ lines.
 
 The operator runs this one line in their own terminal (bash or zsh, on
 linux-x64 or darwin-arm64), once the persona is declared in `config.json`
-(5.9). Never paste a token into the chat. Before handing it over, replace
+(5.10). Never paste a token into the chat. Before handing it over, replace
 `<persona>` with the persona's name as `config.json` declares it, or its key.
 Single-quote a name that holds anything but letters, digits and `_`
 (`'Dev Bot'`); a single quote inside it is written `'\''`.
@@ -796,8 +961,23 @@ Later ordinary restarts need no further reinstall.
    shipped manifest over the app's own; see the
    [do-not-paste warning](../debug-slack-channel-bots/SKILL.md#the-message-archive-shows-channel-ids-re-install-each-app-to-gain-channelsread-and-groupsread).
    Include any other missing scopes identified in step 5.2 before reinstalling.
+   **Recommended:** use step 5.2's configuration-token files and secrecy rules
+   to call [`apps.manifest.export`](https://docs.slack.dev/reference/methods/apps.manifest.export/)
+   with this app's `app_id`. Merge all missing scopes and events into that
+   returned manifest. Set missing or disabled `settings.interactivity.is_enabled`
+   and `settings.socket_mode_enabled` to `true` (see Slack's
+   [settings reference](https://docs.slack.dev/reference/app-manifest/#settings)).
+   Preserve all other exported settings, and call
+   [`apps.manifest.update`](https://docs.slack.dev/reference/methods/apps.manifest.update/)
+   with the same `app_id` and the complete edited manifest as a JSON string.
+   Slack replaces the previous configuration; never send only the changes or
+   substitute the shipped manifest for the export. Rotate on `token_expired`
+   as in 5.2. Without a configuration token, make the same additions by hand
+   in the settings above or the app's **App Manifest** editor.
 2. Under **OAuth & Permissions**, choose **Reinstall to Workspace** once and
-   complete it. Thread following requires no separate scope or reinstall.
+   complete it yourself: the reinstall stays manual. Slack explains
+   [when changed scopes require reinstallation](https://docs.slack.dev/tools/node-slack-sdk/tutorials/local-development/).
+   Thread following requires no separate scope or reinstall.
 3. Once the persona is applied and running, follow the debug skill's
    [Membership setup record and readback](../debug-slack-channel-bots/SKILL.md#membership-setup-record-and-readback):
    read the authenticated installation IDs, inspect that exact app/workspace,
@@ -807,8 +987,9 @@ Later ordinary restarts need no further reinstall.
    does not count. Leave anything uninspectable `unknown`; a successful scan,
    silence or one observed event never verifies setup.
 
-The local record needs no new runtime credentials. Tokens go only into
-5.10's terminal [Credentials command](#credentials-command), never the chat.
+The local record needs no new runtime credentials. Bot and app-level tokens go only into
+5.11's terminal [Credentials command](#credentials-command); configuration and
+refresh tokens use 5.2's terminal command. None goes into chat.
 
 ---
 

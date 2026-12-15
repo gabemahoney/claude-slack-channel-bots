@@ -344,7 +344,7 @@ export function lifecycleApplySlots(
   const credentialsChanges = (inputs: ApplyStepInputs): CredentialsApplyInput[] => [
     ...inputs.credentials,
     ...inputs.credentialsBroken,
-  ]
+  ].filter(change => !inputs.inPlace.some(p => p.persona.key === change.persona.key && p.agentChange?.kind === 'bring-up'))
 
   return {
     teardowns: (inputs) =>

@@ -159,8 +159,10 @@ restore_stopped_downgrade
   const stop = script.indexOf('stop_server --stop-bots', script.indexOf('real_prepare'))
   const install = script.indexOf('(cd "${INSTALL}"', stop)
   const prepare = script.indexOf('\nprepare_stopped_downgrade\n', install)
-  const start = script.indexOf('\nstart_server --live', prepare)
+  const rollback = script.indexOf('\njoint_ad_rollback\n', prepare)
+  const start = script.indexOf('\njoint_ad_start_historical\n', rollback)
   expect(stop).toBeLessThan(install); expect(install).toBeLessThan(prepare); expect(prepare).toBeLessThan(start)
+  expect(prepare).toBeLessThan(rollback); expect(rollback).toBeLessThan(start)
 })
 
 test('test40 baseline refuses resume=true and unconsumed operator intent instead of discarding it', async () => {

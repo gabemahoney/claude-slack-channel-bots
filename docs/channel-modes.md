@@ -117,6 +117,8 @@ A validated unchanged channel destination stays selected after a verified leave 
 
 A complete `config.json` in open mode, with two personas. `triage` runs on Claude, has a listed destination channel set to `mentions` and takes no DMs. `concierge` runs on Codex with its own Agent Folder, takes DMs and explicitly sends prompts and notices to its contact. Codex does not inherit a top-level `claude_config_dir`. Invite each app to the channels it should use; listening requires a non-off applied choice.
 
+The Claude persona explicitly chooses its required [Agent Delivery](configuration.md#personas-configjson); Codex uses typed delivery and omits both Claude-only delivery settings.
+
 ```json
 {
   "personas": [
@@ -125,6 +127,7 @@ A complete `config.json` in open mode, with two personas. `triage` runs on Claud
       "agent": "claude",
       "credentials_file": "~/.config/claude-slack-channel-bots/triage-credentials.json",
       "working_directory": "~/projects/triage",
+      "agent_delivery": "typed",
       "channels": [{ "id": "C0123456789", "delivery": "mentions" }],
       "permission_prompts": "C0123456789"
     },

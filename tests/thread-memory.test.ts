@@ -7,23 +7,18 @@ import { isSupportedPersona } from '../src/config.ts'
  */
 
 import { afterAll, afterEach, beforeAll, describe, expect, spyOn, test } from 'bun:test'
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync, type Stats } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, utimesSync, writeFileSync, type Stats } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { basename, join, relative } from 'node:path'
-import { THREAD_MEMORY_LOOKUP_METHODS, MetadataCancelledError, classifyMetadataFailure, createMetadataAttempts, metadataRetryDelay,
-  THREAD_MEMORY_JOIN_SAVE_WINDOW_MS as JOIN_SAVE_WINDOW_MS, THREAD_MEMORY_JOIN_SAVE_MAX_REQUESTS as JOIN_SAVE_MAX_REQUESTS,
-  type MetadataFailure } from '../src/thread-memory.ts'
+import { THREAD_MEMORY_LOOKUP_METHODS, MetadataCancelledError, classifyMetadataFailure, createMetadataAttempts, metadataRetryDelay, THREAD_MEMORY_JOIN_SAVE_WINDOW_MS as JOIN_SAVE_WINDOW_MS, THREAD_MEMORY_JOIN_SAVE_MAX_REQUESTS as JOIN_SAVE_MAX_REQUESTS, type MetadataFailure, createThreadMemory, isThreadMemoryRecord, parseThreadMemoryRecord, serializeThreadMemoryRecords, THREAD_MEMORY_COMPACTION_SLICE, THREAD_MEMORY_DIRECTORY_MODE, THREAD_MEMORY_FILE_MODE, normaliseOwnPostText, ownPostDigest, type OwnPostIntent, type ThreadJoin, type ThreadMemory, type ThreadMemoryCompaction } from '../src/thread-memory.ts'
 import { THREAD_MEMORY_LOOKUP_DEADLINE_MS, THREAD_MEMORY_RETRY_MAX_MS, THREAD_MEMORY_RETRY_MIN_MS, THREAD_MEMORY_NOTICE_MAX_CHARS, THREAD_MEMORY_REWRITE_CHUNK_BYTES, THREAD_MEMORY_REWRITE_FSYNC_BYTES, THREAD_MEMORY_COMPACT_BACKLOG_MAX_MS } from '../src/delivery-constants.ts'
 import { makeBacklogMemory } from './test-helpers/thread-memory-backlog.ts'
 import { makeRoutingHarness, observedMembership, resetRoutingState, NEVER_FIRE_RESTART_DELAY_S, type RoutingHarness } from './test-helpers/persona-routing-harness.ts'
-import { makeChannelMessage, mentionText } from './test-helpers/slack-stub.ts'
+import { makeChannelMessage, mentionText, INITIAL_CREDENTIALS, slackHttpError, slackPlatformError, slackRateLimited, makeDeferredWebApiCall, makeStubSlack } from './test-helpers/slack-stub.ts'
 import { createFakeClock } from './test-helpers/fake-clock.ts'
-import { INITIAL_CREDENTIALS, slackHttpError, slackPlatformError, slackRateLimited } from './test-helpers/slack-stub.ts'
 import { assertNoLeak, LEAK_SENTINEL, writeCredentialsFile, fakeToken, BOT_TOKEN_PREFIX, APP_TOKEN_PREFIX, writtenFile } from './test-helpers/credentials.ts'
 import { PersonaSlackTokens } from '../src/persona-credentials.ts'
-import { createThreadMemory, isThreadMemoryRecord, parseThreadMemoryRecord, serializeThreadMemoryRecords, THREAD_MEMORY_COMPACTION_SLICE, THREAD_MEMORY_DIRECTORY_MODE, THREAD_MEMORY_FILE_MODE,
-  normaliseOwnPostText, ownPostDigest, type OwnPostIntent, type ThreadJoin, type ThreadMemory, type ThreadMemoryCompaction } from '../src/thread-memory.ts'
 import { QUEUE_COMPACT_INTERVAL_MS } from '../src/delivery-queue.ts'
 import { recoverQueuedJoins } from '../src/thread-join-recovery.ts'
 import { createOwnPostJoins, ownPostAnswerOfPost, type OwnPostSurface } from '../src/own-post.ts'
@@ -43,7 +38,6 @@ import { channelPopulation, makeSharedAuthority, membershipPage, readSharedState
 import { makeReloadHarness, type ReloadRun } from './test-helpers/reload-harness.ts'
 import { acceptedRecord, deliveredRecord, fixedRecord, injectedInput, makeQueue, queuePath, seedQueue, slackInput, memoryHold, heldSlackInput } from './test-helpers/delivery-queue.ts'
 import { durableIo } from './test-helpers/durable-io.ts'
-import { makeDeferredWebApiCall, makeStubSlack } from './test-helpers/slack-stub.ts'
 import { MEMBERSHIP_PAGE_LIMIT, MEMBERSHIP_RETRY_MIN_MS } from '../src/channel-membership-retry.ts'
 import { _resetRegistry } from '../src/registry.ts'
 import { _resetAckTracker } from '../src/ack-tracker.ts'
@@ -1220,6 +1214,30 @@ describe('the threads directory is synced only while a journal entry may not be 
     expect(await h.memory.saveJoins('beta', [h.fact({}, 'beta')])).toEqual({ kind: 'saved' })
     expect(syncTargets(h, from, 'beta')).toEqual(outcome === 'removes the file and syncs the directory' ? ['journal'] : ['journal', 'threads'])
   })
+})
+
+test.each(['valid', 'malformed', 'torn'] as const)('a refused Thread Memory store is unread and unmodified at startup, repair and compaction (%s)', async form => {
+  const seeded = sealFixture()
+  seeded.apply(threadConfig(seeded.stateDir, 'thread_hybrid', ['alpha', 'beta']))
+  await seeded.start()
+  await seeded.memory.saveJoins('alpha', [seeded.fact()])
+  await seeded.close()
+  if (form !== 'valid') writeFileSync(threadPath(seeded.stateDir), form === 'malformed' ? 'not a journal\n' : '{"kind":')
+  const before = journalBytes(seeded), sealBefore = sealEntry(seeded)
+  const next = sealFixture({ reopen: true, canRun: key => key !== 'alpha' }, seeded.stateDir)
+  await next.start()
+  await next.memory.retryRead('alpha')
+  await next.memory.flush('alpha')
+  await next.memory.compact()
+  expect(next.io.calls.filter(c => c.path === threadPath(seeded.stateDir))).toEqual([])
+  expect(journalBytes(next)).toEqual(before)
+  expect(sealEntry(next)).toEqual(sealBefore)
+  const peer = next.fact({}, 'beta')
+  expect(await next.memory.saveJoins('beta', [peer])).toEqual({ kind: 'saved' })
+  await next.close()
+  expect(journalBytes(next)).toEqual(before)
+  expect(sealEntry(next)).toEqual(sealBefore)
+  expect(next.seal.startupFindings().filter(f => f.key === 'alpha')).toEqual([])
 })
 
 function sealFixture(options: Parameters<typeof fixture>[0] = {}, dir?: string) {
@@ -5113,6 +5131,266 @@ describe('Thread Memory seal startup and restart', () => {
     await next.start(); expectSealFinding(next)
     expect(next.sealIo.queueReads().filter(c => c.op === 'openSync').map(c => c.path)).toEqual([queuePath(h.stateDir)])
     expect(sealEntry(next)).toEqual(runningSealEntry(next.memory.completedStores().get('alpha')))
+  })
+})
+
+describe('Thread Memory deferred seal judgment on restoration', () => {
+  const threads = { alpha: [{ channel: C.primary, root: R.primary }], beta: [{ channel: C.primary, root: R.secondary }] }
+  async function seed() {
+    const h = sealFixture()
+    h.apply(threadConfig(h.stateDir, 'thread_hybrid', ['alpha', 'beta']))
+    await h.start()
+    const older = journalBytes(h)
+    await h.memory.saveJoins('alpha', [h.fact()])
+    await queueTraffic(h)
+    await h.close()
+    const entries: Record<string, ThreadMemorySealEntry> = Object.fromEntries(['alpha', 'beta'].map(key => {
+      const entry = sealEntry(h, key)
+      if (!entry.clean) throw new Error('fixture needs clean shutdown evidence')
+      return [key, { ...entry, memoryOnlyJoins: threads[key as keyof typeof threads] }]
+    }))
+    seedThreadSeal(h.stateDir, entries)
+    return { h, entries, older }
+  }
+  const lossLines = (h: ThreadMemoryHarness, key: string) => h.logs.filter(line => line === buildThreadMemoryJoinsLostLine(
+    h.authority.config().personas.find(p => p.key === key)!, { threads: threads[key as keyof typeof threads], messages: [] }))
+  function expectLoss(h: ThreadMemoryHarness, key: 'alpha' | 'beta', count = 1) {
+    expect(lossLines(h, key)).toHaveLength(count)
+    expect(h.posts.filter(post => post.key === key && post.text === lossNotice(h, { threads: threads[key], messages: [] }, key).text)).toHaveLength(count)
+  }
+  test.each([
+    ['matching', undefined], ['missing', 'journal-missing'], ['empty', 'journal-missing'],
+    ['different', 'journal-changed'], ['older', 'journal-changed'], ['malformed', 'journal-changed'],
+    ['torn', 'journal-changed'], ['unclean', 'unclean-stop'],
+  ] as const)('%s evidence is judged and reported once before restoration repairs it', async (form, reason) => {
+    const { h, entries, older } = await seed()
+    if (form === 'missing') rmSync(threadPath(h.stateDir))
+    if (form === 'empty') seedThreads(h.stateDir, [])
+    if (form === 'different') seedThreads(h.stateDir, [threadHeader({ storeId: 'replacement-store' })])
+    if (form === 'older') writeFileSync(threadPath(h.stateDir), older)
+    if (form === 'malformed' || form === 'torn') seedThreads(h.stateDir, [
+      ...(form === 'malformed' ? [damagedThreadLine(threadHeader(), 'invalid-header')] : [threadHeader({ storeId: 'replacement-store' })]),
+      joinRecord(h.fact()), damagedThreadLine(joinRecord(h.fact({ root: R.third }), 3), 'torn'),
+    ])
+    if (form === 'unclean') {
+      entries.alpha = { ...runningSealEntry(entries.alpha), gracefulShutdown: true, memoryOnlyJoins: threads.alpha }
+      seedThreadSeal(h.stateDir, entries)
+    }
+    const before = existsSync(threadPath(h.stateDir)) ? journalBytes(h) : undefined
+    let allowed = false
+    const observed: Array<{ bytes: Buffer | undefined; entry: ThreadMemorySealEntry; lossLogs: number }> = []
+    const next = reportingFixture({ reopen: true, canRun: key => key !== 'alpha' || allowed, seal: { onEvent(event) {
+      if ('key' in event && event.key === 'alpha' && (event.type === 'own-post-joins-lost' || event.type === 'changed-while-stopped')) {
+        observed.push({ bytes: existsSync(threadPath(h.stateDir)) ? journalBytes(h) : undefined, entry: sealEntry(h), lossLogs: lossLines(next, 'alpha').length })
+      }
+    } } }, h.stateDir)
+    await next.start()
+    expectLoss(next, 'alpha', 0); expectLoss(next, 'beta')
+    const peer = { posts: next.posts.filter(p => p.key === 'beta'), logs: [...lossLines(next, 'beta')] }
+    expect(next.io.calls.filter(c => c.path.startsWith(threadPath(h.stateDir)))).toEqual([])
+    expect(sealEntry(next)).toEqual(entries.alpha!)
+    allowed = true
+    if (form === 'matching') {
+      const old = entries.alpha!, reads = next.sealIo.queueReads()
+      expect(await next.seal.entryCreated('alpha', old.storeId!, old.lastRecordNumber!)).toEqual({ kind: 'stopped' })
+      expect(await next.seal.entryCompacted('alpha', old.storeId!, old.lastRecordNumber!)).toEqual({ kind: 'stopped' })
+      await next.seal.writeShutdown(new Map([['alpha', { storeId: old.storeId!, lastRecordNumber: old.lastRecordNumber! }]]))
+      expect(next.sealIo.queueReads()).toEqual(reads)
+      expect(sealEntry(next)).toEqual(old)
+    }
+    // Eligibility alone, including a peer's pending shared write, cannot consume evidence.
+    const writing = next.seal.flush()
+    await next.seal.refreshAtStart(next.memory.journalFacts())
+    await writing
+    expect(sealEntry(next)).toEqual(entries.alpha!)
+    await next.memory.loadKey('alpha')
+    const own = { key: 'alpha', case: 'own-post-joins-lost', threads: threads.alpha } as const
+    const changed = reason ? [{ key: 'alpha', case: reason, wording: reason === 'unclean-stop' ? 'unclean' as const : 'changed' as const }] : []
+    expect(next.seal.startupFindings().filter(f => f.key === 'alpha')).toEqual([own, ...changed])
+    expect(observed).toEqual(Array.from({ length: 1 + changed.length }, () => ({ bytes: before, entry: entries.alpha!, lossLogs: 1 })))
+    expectLoss(next, 'alpha')
+    expect(sealEntry(next).clean).toBe(false)
+    if (reason) {
+      const wording = reason === 'unclean-stop' ? 'unclean' : 'changed'
+      expect(next.logs.filter(l => l === buildThreadMemoryChangedWhileStoppedLine('alpha', [C.primary], reason, wording))).toHaveLength(1)
+      expect(next.posts.filter(p => p.text === notice(next, ref => buildThreadMemoryChangedWhileStoppedNotice(ref, [C.primary], wording)).text)).toHaveLength(1)
+    }
+    for (let round = 0; round < 2; round++) {
+      allowed = false; next.memory.published(); await next.memory.loadKey('alpha')
+      allowed = true; next.memory.published(); await next.memory.loadKey('alpha')
+      for (const event of next.sealEvents) next.reporting.sealEvent(event)
+      next.reporting.startupFindings(next.seal.startupFindings())
+    }
+    expectLoss(next, 'alpha'); expectLoss(next, 'beta')
+    expect({ posts: next.posts.filter(p => p.key === 'beta'), logs: lossLines(next, 'beta') }).toEqual(peer)
+  })
+
+  test.each(['entry-missing', 'hybrid-without-store', 'marker-without-store', 'new-non-hybrid'] as const)(
+    'a refused key without a previous entry still gets its %s initial check', async form => {
+      const { h, entries } = await seed()
+      seedThreadSeal(h.stateDir, { beta: entries.beta! })
+      if (form !== 'entry-missing') rmSync(threadPath(h.stateDir))
+      if (form === 'marker-without-store' || form === 'new-non-hybrid') h.choose('mentions')
+      if (form === 'new-non-hybrid') h.authority.clearThreadMemoryCreated('alpha')
+      let allowed = false
+      const next = reportingFixture({ reopen: true, canRun: key => key !== 'alpha' || allowed }, h.stateDir)
+      await next.start()
+      expect(next.seal.startupFindings().filter(f => f.key === 'alpha')).toEqual([])
+      allowed = true; await next.memory.loadKey('alpha')
+      expect(next.seal.startupFindings().filter(f => f.key === 'alpha')).toEqual(form === 'new-non-hybrid' ? [] : [{ key: 'alpha', case: form, wording: 'changed' }])
+      expectLoss(next, 'alpha', 0)
+    })
+
+  test.each([false, true])('unreadable restoration reports loss once; readable retry adds identity judgment (unclean=%s)', async unclean => {
+    const { h, entries } = await seed()
+    if (unclean) { entries.alpha = { ...runningSealEntry(entries.alpha), gracefulShutdown: true, memoryOnlyJoins: threads.alpha }; seedThreadSeal(h.stateDir, entries) }
+    seedThreads(h.stateDir, [threadHeader({ storeId: 'replacement-store' })])
+    let allowed = false
+    const next = reportingFixture({ reopen: true, canRun: key => key !== 'alpha' || allowed }, h.stateDir)
+    await next.start(); const peer = next.posts.filter(p => p.key === 'beta')
+    allowed = true; next.io.fail('readFileSync'); await next.memory.loadKey('alpha')
+    expect(sealEntry(next)).toEqual(runningSealEntry(entries.alpha))
+    expectLoss(next, 'alpha'); expectLoss(next, 'beta')
+    next.io.heal(); expect(await next.memory.retryRead('alpha')).toBe('read')
+    await next.memory.loadKey('alpha'); next.memory.published()
+    next.reporting.startupFindings(next.seal.startupFindings())
+    for (const event of next.sealEvents) next.reporting.sealEvent(event)
+    expectLoss(next, 'alpha'); expect(next.posts.filter(p => p.key === 'beta')).toEqual(peer)
+    const reason = unclean ? 'unclean-stop' : 'journal-changed', wording = unclean ? 'unclean' : 'changed'
+    expect(next.sealEvents.filter(e => e.type === 'changed-while-stopped' && e.key === 'alpha')).toEqual([{ type: 'changed-while-stopped', key: 'alpha', case: reason, wording }])
+    expect(next.logs.filter(l => l === buildThreadMemoryChangedWhileStoppedLine('alpha', [C.primary], reason, wording))).toHaveLength(1)
+    expect(next.posts.filter(p => p.text === notice(next, ref => buildThreadMemoryChangedWhileStoppedNotice(ref, [C.primary], wording)).text)).toHaveLength(1)
+  })
+
+  test.each(['matching', 'bytes', 'metadata', 'unknown'] as const)('%s startup queue identity survives refused-time interject and cron intake', async form => {
+    const { h, entries } = await seed()
+    if (form === 'bytes') seedQueue(h.stateDir, [acceptedRecord(1, injectedInput({ text: 'earlier-life work' }), THREAD_TIME)])
+    if (form === 'metadata') utimesSync(queuePath(h.stateDir), 1, 1)
+    const queueBefore = readFileSync(queuePath(h.stateDir)), journalBefore = journalBytes(h)
+    let allowed = false
+    const next = sealFixture({ reopen: true, canRun: key => key !== 'alpha' || allowed }, h.stateDir)
+    if (form === 'unknown') next.sealIo.fail('openSync', 'alpha', { match: p => p === queuePath(h.stateDir) })
+    next.memory.readAtStart(); await next.seal.loadAtStart(next.memory.journalFacts())
+    expect(next.queueIo.steps).toEqual([])
+    expect(readFileSync(queuePath(h.stateDir))).toEqual(queueBefore)
+    expect(next.sealIo.queueReads().filter(c => c.op === 'openSync')).toEqual([{ op: 'openSync', path: queuePath(h.stateDir), flags: 'r' }, { op: 'openSync', path: queuePath(h.stateDir, 'beta'), flags: 'r' }])
+    await next.queue.start(); await next.memory.activate()
+    for (const source of ['interject', 'cron'] as const) expect((await next.queue.accept('alpha', injectedInput({ source, text: `private body ${LEAK_SENTINEL}` }))).status).toBe('accepted')
+    expect(next.io.calls.filter(c => c.path.startsWith(threadPath(h.stateDir)))).toEqual([])
+    expect(journalBytes(next)).toEqual(journalBefore); expect(sealEntry(next)).toEqual(entries.alpha!)
+    const observations = next.sealIo.queueReads()
+    next.sealIo.heal(); allowed = true; await next.memory.loadKey('alpha')
+    expect(next.sealIo.queueReads()).toEqual(observations)
+    const changed = next.seal.startupFindings().filter(f => f.key === 'alpha' && f.case !== 'own-post-joins-lost')
+    expect(changed).toEqual(form === 'bytes' || form === 'metadata' ? [{ key: 'alpha', case: 'queue-changed', wording: 'changed' }] : [])
+    expect(next.sealEvents.filter(e => e.type === 'queue-identity-failed')).toEqual(form === 'unknown' ? [{ type: 'queue-identity-failed', key: 'alpha', phase: 'start', error: expect.any(Error) }] : [])
+    assertNoLeak(next.sealEvents)
+  })
+
+  test.each([false, true])('an unrestored stop preserves the exact entry; a new life judges earlier intake=%s', async intake => {
+    const { h, entries } = await seed()
+    const before = journalBytes(h), next = sealFixture({ reopen: true, canRun: key => key !== 'alpha' }, h.stateDir)
+    await next.start()
+    if (intake) expect((await next.queue.accept('alpha', injectedInput())).status).toBe('accepted')
+    await next.memory.saveJoins('beta', [next.fact({}, 'beta')]); await next.memory.compact('beta')
+    const observations = next.sealIo.queueReads().filter(c => c.path === queuePath(h.stateDir))
+    await next.close()
+    expect(next.sealIo.queueReads().filter(c => c.path === queuePath(h.stateDir))).toEqual(observations)
+    expect(journalBytes(h)).toEqual(before); expect(sealEntry(h)).toEqual(entries.alpha!)
+    expect(next.seal.startupFindings().filter(f => f.key === 'alpha')).toEqual([])
+    const reopened = reportingFixture({ reopen: true }, h.stateDir); await reopened.start()
+    expectLoss(reopened, 'alpha')
+    expect(reopened.seal.startupFindings().filter(f => f.key === 'alpha' && f.case !== 'own-post-joins-lost')).toEqual(intake ? [{ key: 'alpha', case: 'queue-changed', wording: 'changed' }] : [])
+    expect(view(reopened)).toBe('joined')
+  })
+
+  test('confirmed restoration keeps identity and delivers the deferred loss through the production notifier before repair', async () => {
+    const h = makeReloadHarness({ personaConfigDirs: true })
+    let run: ReloadRun | undefined
+    try {
+      const personas = ['alpha', 'beta'].map(name => h.persona(name, { channels: [{ id: C.primary, delivery: 'thread_hybrid' }],
+        permission_prompts: 'dm', dm: { enabled: true, contact: 'U0OPERATOR' } }))
+      h.materialize(...personas)
+      const { agent_delivery: _delivery, ...refused } = personas[0]!
+      const input = { channel_mode: 'strict' as const, personas: [refused, personas[1]!] }
+      h.writeConfig(input); h.writeRecord(input)
+      const before = seedThreads(h.stateDir, [threadHeader(), damagedThreadLine(joinRecord(threadJoin()), 'torn')])
+      seedThreads(h.stateDir, [threadHeader()], 'beta')
+      const previous = cleanOwnPostSealEntry(h.stateDir, threads.alpha)
+      seedThreadSeal(h.stateDir, { alpha: previous, beta: cleanOwnPostSealEntry(h.stateDir, threads.beta, 'beta') })
+      const io = threadFsControls(h.stateDir), boundaries: unknown[] = []
+      const loss = { threads: threads.alpha, messages: [] }
+      const expectedLine = buildThreadMemoryJoinsLostLine({ name: 'alpha', key: 'alpha' }, loss)
+      const fs = { ...io.fs, openSync(path: Parameters<typeof io.fs.openSync>[0], flags: Parameters<typeof io.fs.openSync>[1], mode?: Parameters<typeof io.fs.openSync>[2]) {
+        if (String(path).includes("/alpha.unreadable-")) boundaries.push({ bytes: readFileSync(threadPath(h.stateDir)), entry: readThreadSeal(h.stateDir).entries.alpha,
+          findings: run!.threadMemorySeal!.startupFindings().filter(f => f.key === 'alpha'),
+          logs: run!.logs.filter(line => line === expectedLine) })
+        return io.fs.openSync(path, flags, mode)
+      } }
+      run = h.build({ threadMemory: { fs }, slack: Object.fromEntries(personas.map(p => [p.name, { inventory: [membershipPage([C.primary])] }])) })
+      expect(run.resolveStart().kind).toBe('applied')
+      await run.controller.runStartBringUp(); await run.membershipClock.runNext(); await run.clock.flush()
+      const alpha = h.key('alpha'), beta = h.key('beta'), authority = run.controller.sharedChannels()!
+      expect([alpha, beta]).toEqual(['alpha', 'beta'])
+      const identity = authority.incarnation(alpha), choice = authority.channelStamp(alpha, C.primary)
+      expect(run.threadMemorySeal!.startupFindings().filter(f => f.key === alpha)).toEqual([])
+      expect(io.calls.filter(c => c.path.startsWith(threadPath(h.stateDir)))).toEqual([])
+      expect(readThreadSeal(h.stateDir).entries.alpha).toEqual(previous)
+      const peerLine = buildThreadMemoryJoinsLostLine({ name: 'beta', key: beta }, { threads: threads.beta, messages: [] })
+      expect(run.logs.filter(line => line === peerLine)).toHaveLength(1)
+      const peerPosts = [...run.stub('beta').calls.postMessage]
+      const peerBuilds = run.slack.buildsOf(beta), peerCalls = run.slackCalls()[beta]!
+      expect(peerPosts.filter(c => 'text' in c && String(c.text).includes('*Joins lost*'))).toHaveLength(1)
+      expect(run.episodeNotices.filter(c => c.key === alpha && c.text.includes('*Joins lost*'))).toEqual([])
+      run.startDetection()
+      const cp = run.checkpoint()
+      h.writeConfig({ channel_mode: 'strict', personas })
+      await run.ticks.tick(); assertNoLeak(run.captured())
+      expect(existsSync(h.paths.pending)).toBe(true)
+      expect(Buffer.from(readFileSync(threadPath(h.stateDir)))).toEqual(Buffer.from(before))
+      expect(run.since(cp).lifecycle).toEqual([])
+      expect(run.slack.buildsOf(beta)).toEqual(peerBuilds)
+      expect(run.slackCalls()[beta]).toEqual(peerCalls)
+      h.confirm(); await run.ticks.tick(); await run.clock.flush()
+      expect(authority.incarnation(alpha)).toBe(identity); expect(authority.channelStamp(alpha, C.primary)).toEqual(choice)
+      expect(run.retiredKeys.isRecorded(alpha)).toBe(false)
+      expect(run.since(cp).lifecycle.map(({ key, op, via }) => ({ key, op, via }))).toEqual([
+        { key: alpha, op: 'update-in-place', via: 'apply' },
+        { key: alpha, op: 'launch', via: 'apply' },
+      ])
+      expect(run.slack.buildsOf(beta)).toEqual(peerBuilds)
+      expect(run.slackCalls()[beta]).toEqual(peerCalls)
+      expect(boundaries).toEqual([{ bytes: before, entry: previous,
+        findings: [{ key: alpha, case: 'own-post-joins-lost', threads: threads.alpha }], logs: [expectedLine] }])
+      expect(run.logs.filter(line => line === expectedLine)).toHaveLength(1)
+      const built = buildThreadMemoryJoinsLostNotice({ name: 'alpha', key: alpha }, loss)
+      const text = formatPersonaNotice({ name: 'alpha', key: alpha }, built.text, built.options)
+      expect(run.stub('alpha').calls.postMessage.filter(c => 'text' in c && c.text === text)).toHaveLength(1)
+      await run.threadMemory!.loadKey(alpha); run.threadMemory!.published(); await run.clock.flush()
+      expect(run.logs.filter(line => line === expectedLine)).toHaveLength(1)
+      expect(run.stub('alpha').calls.postMessage.filter(c => 'text' in c && c.text === text)).toHaveLength(1)
+      expect(run.logs.filter(line => line === peerLine)).toHaveLength(1)
+      expect([...run.stub('beta').calls.postMessage]).toEqual(peerPosts)
+      expect(run.slack.buildsOf(beta)).toEqual(peerBuilds)
+      expect(run.slackCalls()[beta]).toEqual(peerCalls)
+      assertNoLeak(run.captured())
+    } finally { await run?.stop(); await h.cleanup() }
+  })
+
+  test.each(['remove', 'rename', 'replace'] as const)('%s cancels the old refused identity before a fresh life can report it', async operation => {
+    const { h } = await seed()
+    let allowed = false
+    const next = reportingFixture({ reopen: true, canRun: key => key !== 'alpha' || allowed }, h.stateDir)
+    await next.start(); next.memory.forget('alpha')
+    if (operation !== 'replace') {
+      next.apply(threadConfig(h.stateDir, 'thread_hybrid', ['beta', ...(operation === 'rename' ? ['gamma'] : [])]))
+      allowed = true; expect(await next.memory.remove('alpha')).toEqual({ kind: 'saved' })
+    } else allowed = true
+    if (operation === 'rename') await next.memory.loadKey('gamma')
+    if (operation === 'replace') await next.memory.loadKey('alpha')
+    expect(next.seal.startupFindings().filter(f => f.key !== 'beta')).toEqual([])
+    expect(next.posts.filter(p => p.key !== 'beta')).toEqual([])
+    expect(next.logs.filter(l => l.includes('persona=alpha') || l.includes('persona=gamma'))).toEqual([])
   })
 })
 

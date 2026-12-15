@@ -26,186 +26,15 @@
  */
 
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, readdirSync, readFileSync, rmSync, chmodSync, existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import ts from 'typescript'
-import {
-  ADMISSION_MARGIN_BYTES,
-  BASE_BUILD_ALLOWANCE_MINUTES,
-  BASE_DOCKERFILE_PATH,
-  BUILD_ALLOWANCE_MINUTES,
-  CANARY_FILE_NAME,
-  CANARY_LENGTH,
-  CAP_MARGIN_BYTES,
-  CAP_ROUNDING_STEP_BYTES,
-  CI_CPUS,
-  CI_LABEL,
-  CI_LABEL_VALUE,
-  CI_LIVE_RUNNER_ALLOWANCE_BYTES,
-  CI_REQUIRES_KEYWORD,
-  CPUS_PER_SHARD,
-  BURST_DRIVER_SCRIPTS,
-  DRIVER_CPUS,
-  DRIVER_SHARD_SECURITY_OPT,
-  DRIVER_SHARD_CGROUPNS,
-  DEFAULT_ESTIMATE_SECONDS,
-  DEFAULT_TEMP_DIR,
-  DEPENDENCY_FINGERPRINT_FILE_NAME,
-  DISK_CHECK_ALLOWANCE_BYTES,
-  DISK_LINE_PERCENT,
-  DOCKER_LOG_FILE_NAME,
-  DOCKER_NO_SUCH_CONTAINER_TEXT,
-  DOCKER_NO_SUCH_IMAGE_TEXT,
-  DURATION_TABLE_PATH,
-  FAIL_PREFIX,
-  FAILURE_EXIT_STATUS,
-  FAULT_LABEL,
-  FAULT_LABEL_VALUES,
-  FAULT_POLL_INTERVAL_MS,
-  GH_AUTH_TOKEN_ARGV,
-  GH_PERSONAL_CONFIG_SUBPATH,
-  GIB_BYTES,
-  INJECTED_FAILURE_TEXT,
-  INSPECTION_REREAD_DELAY_MS,
-  INTEGRATION_DIR_PATH,
-  LIMIT_ADDEND_MINUTES,
-  LIMIT_FACTOR,
-  LIMIT_FLOOR_MINUTES,
-  LOCK_WAIT_MS,
-  MARKER_REFUSAL_EXIT_STATUS,
-  MARKER_REFUSAL_LINE,
-  MAX_SHARD_TIMEOUT_MINUTES,
-  MAX_SHARDS,
-  MEMORY_CEILING_PERCENT,
-  MERGE_ALLOWANCE_MINUTES,
-  MIN_SHARD_MEMORY_CAP_BYTES,
-  NOT_RUN_PREFIX,
-  NUMBER_FORM_PATTERN,
-  OPTION_RANGE_MIN,
-  OWNER_LABEL,
-  PACKAGE_DIR_NAME,
-  PACKAGE_SHA256_FILE_NAME,
-  PRUNE_ALREADY_RUNNING_TEXT,
-  PRUNE_RETRIES,
-  PRUNE_RETRY_INTERVAL_MS,
-  RAW_KEY_PREFIX,
-  REAL_PASSWORD_FILE,
-  REDACTION_PLACEHOLDER,
-  REFUSAL_EXIT_STATUS,
-  RESERVATION_FILE_SUFFIX,
-  RESERVATION_FORMAT_VERSION,
-  RESULT_FILE_NAME,
-  RESULT_SECONDS_PATTERN,
-  RESULT_WORD_DONE,
-  RESULT_WORD_END,
-  RESULT_WORD_FAIL,
-  RESULT_WORD_NOTRUN,
-  RESULT_WORD_PASS,
-  RESULT_WORD_START,
-  RESULTS_FILE_NAME,
-  RESULTS_FORMAT_VERSION,
-  RUN_DIR_MODE,
-  RUN_DIR_PREFIX,
-  RUN_ID_PATTERN,
-  RUN_TAG_REPOSITORY,
-  RUN_TAG_ROLES,
-  RUNNER_LOG_FILE_NAME,
-  RUNNER_PATH_SUFFIX,
-  SAMPLE_INTERVAL_MS,
-  SCRIPT_FILE_NAME_PATTERN,
-  SCRIPT_LOG_SUFFIX,
-  SECRET_MIN_LENGTH,
-  SHA256_HEX_LENGTH,
-  SHARD_DIR_PREFIX,
-  SHARD_MEMORY_CAP_BYTES,
-  SHARD_PIDS_LIMIT,
-  SIGNAL_EXIT_STATUS_BASE,
-  SLOW_FACTOR,
-  SPAWN_FAILED_EXIT_STATUS,
-  STATUS_FILE_NAME,
-  STATUS_FORMAT_VERSION,
-  STOP_LINE_OFFSET_BYTES,
-  SUMMARY_FILE_NAME,
-  TEST_DOCKERFILE_PATH,
-  UNREADABLE_READING,
-  USAGE_EXIT_STATUS,
-  USAGE_PREFIX,
-  VERDICT_FILE_NAME,
-  WRITTEN_FILE_MODE,
-  checkDockerAnswers,
-  childEnvironment,
-  copyOutOfContainer,
-  createContainer,
-  failTimeoutConflictReason,
-  fileNameNumber,
-  fileNameNumberForm,
-  firstTokenLookupEnvironment,
-  formatOwner,
-  formatRunTag,
-  faultText,
-  injectedFaultsText,
-  injectedVerdictPrefix,
-  inspectContainerState,
-  inspectImage,
-  isCapSourceEligible,
-  isDefaultFullRun,
-  isFullRun,
-  isGateEligible,
-  isInjectedRun,
-  isScriptFileName,
-  isSelectiveRun,
-  killContainer,
-  listContainers,
-  listImages,
-  lookUpBaseBuildToken,
-  malformedFaultReason,
-  notAnOptionReason,
-  notWholeNumberReason,
-  optionEqualsFormReason,
-  optionWithoutValueReason,
-  outOfRangeReason,
-  parseCiArguments,
-  parseFault,
-  pruneUntaggedImages,
-  readContainerInspection,
-  readContainerLogs,
-  removeContainer,
-  removeImageTag,
-  repeatedOptionReason,
-  runContainer,
-  runKindOf,
-  sameShardLeakReason,
-  secretCredentialSet,
-  sortCanonical,
-  startDerivedImageBuild,
-  startTestImageBuild,
-  tagImage,
-  unknownFaultReason,
-  unknownOptionReason,
-  type ArgumentFailure,
-  type ChildEnvironmentSource,
-  type DockerContext,
-  type DockerSignalSender,
-  type Fault,
-  type Invocation,
-  type Owner,
-  type RunKind,
-  type SpawnFn,
-} from '../scripts/ci-run.ts'
-import { assertNoLeak, fakeToken } from './test-helpers/credentials.ts'
+import { ADMISSION_MARGIN_BYTES, BASE_BUILD_ALLOWANCE_MINUTES, BASE_DOCKERFILE_PATH, BUILD_ALLOWANCE_MINUTES, CANARY_FILE_NAME, CANARY_LENGTH, CAP_MARGIN_BYTES, CAP_ROUNDING_STEP_BYTES, CI_CPUS, CI_LABEL, CI_LABEL_VALUE, CI_LIVE_RUNNER_ALLOWANCE_BYTES, CI_REQUIRES_KEYWORD, CPUS_PER_SHARD, BURST_DRIVER_SCRIPTS, DRIVER_CPUS, DRIVER_SHARD_SECURITY_OPT, DRIVER_SHARD_CGROUPNS, DEFAULT_ESTIMATE_SECONDS, DEFAULT_TEMP_DIR, DEPENDENCY_FINGERPRINT_FILE_NAME, DISK_CHECK_ALLOWANCE_BYTES, DISK_LINE_PERCENT, DOCKER_LOG_FILE_NAME, DOCKER_NO_SUCH_CONTAINER_TEXT, DOCKER_NO_SUCH_IMAGE_TEXT, DURATION_TABLE_PATH, FAIL_PREFIX, FAILURE_EXIT_STATUS, FAULT_LABEL, FAULT_LABEL_VALUES, FAULT_POLL_INTERVAL_MS, GH_AUTH_TOKEN_ARGV, GH_PERSONAL_CONFIG_SUBPATH, GIB_BYTES, INJECTED_FAILURE_TEXT, INSPECTION_REREAD_DELAY_MS, INTEGRATION_DIR_PATH, LIMIT_ADDEND_MINUTES, LIMIT_FACTOR, LIMIT_FLOOR_MINUTES, LOCK_WAIT_MS, MARKER_REFUSAL_EXIT_STATUS, MARKER_REFUSAL_LINE, MAX_SHARD_TIMEOUT_MINUTES, MAX_SHARDS, MEMORY_CEILING_PERCENT, MERGE_ALLOWANCE_MINUTES, MIN_SHARD_MEMORY_CAP_BYTES, NOT_RUN_PREFIX, NUMBER_FORM_PATTERN, OPTION_RANGE_MIN, OWNER_LABEL, PACKAGE_DIR_NAME, PACKAGE_SHA256_FILE_NAME, PRUNE_ALREADY_RUNNING_TEXT, PRUNE_RETRIES, PRUNE_RETRY_INTERVAL_MS, RAW_KEY_PREFIX, REAL_PASSWORD_FILE, REDACTION_PLACEHOLDER, REFUSAL_EXIT_STATUS, RESERVATION_FILE_SUFFIX, RESERVATION_FORMAT_VERSION, RESULT_FILE_NAME, RESULT_SECONDS_PATTERN, RESULT_WORD_DONE, RESULT_WORD_END, RESULT_WORD_FAIL, RESULT_WORD_NOTRUN, RESULT_WORD_PASS, RESULT_WORD_START, RESULTS_FILE_NAME, RESULTS_FORMAT_VERSION, RUN_DIR_MODE, RUN_DIR_PREFIX, RUN_ID_PATTERN, RUN_TAG_REPOSITORY, RUN_TAG_ROLES, RUNNER_LOG_FILE_NAME, RUNNER_PATH_SUFFIX, SAMPLE_INTERVAL_MS, SCRIPT_FILE_NAME_PATTERN, SCRIPT_LOG_SUFFIX, SECRET_MIN_LENGTH, SHA256_HEX_LENGTH, SHARD_DIR_PREFIX, SHARD_MEMORY_CAP_BYTES, SHARD_PIDS_LIMIT, SIGNAL_EXIT_STATUS_BASE, SLOW_FACTOR, SPAWN_FAILED_EXIT_STATUS, STATUS_FILE_NAME, STATUS_FORMAT_VERSION, STOP_LINE_OFFSET_BYTES, SUMMARY_FILE_NAME, TEST_DOCKERFILE_PATH, UNREADABLE_READING, USAGE_EXIT_STATUS, USAGE_PREFIX, VERDICT_FILE_NAME, WRITTEN_FILE_MODE, checkDockerAnswers, childEnvironment, copyOutOfContainer, createContainer, failTimeoutConflictReason, fileNameNumber, fileNameNumberForm, firstTokenLookupEnvironment, formatOwner, formatRunTag, faultText, injectedFaultsText, injectedVerdictPrefix, inspectContainerState, inspectImage, isCapSourceEligible, isDefaultFullRun, isFullRun, isGateEligible, isInjectedRun, isScriptFileName, isSelectiveRun, killContainer, listContainers, listImages, lookUpBaseBuildToken, malformedFaultReason, notAnOptionReason, notWholeNumberReason, optionEqualsFormReason, optionWithoutValueReason, outOfRangeReason, parseCiArguments, parseFault, pruneUntaggedImages, readContainerInspection, readContainerLogs, removeContainer, removeImageTag, repeatedOptionReason, runContainer, runKindOf, sameShardLeakReason, secretCredentialSet, sortCanonical, startDerivedImageBuild, startTestImageBuild, tagImage, unknownFaultReason, unknownOptionReason, type ArgumentFailure, type ChildEnvironmentSource, type DockerContext, type DockerSignalSender, type Fault, type Invocation, type Owner, type RunKind, type SpawnFn, badCredentialReason, checkCredentials, isClaudeScript, badScriptNameReason, dockerAnswersArgs, dockerDownRefusal, duplicateNumberReason, emptyPrerequisiteLineReason, extraPrerequisiteLineReason, faultScriptMissingReason, faultScriptNotInRunReason, faultShardOutOfRangeReason, integrationReadFailedText, main, matchesScriptGlob, missingApiKeyReason, missingTest1Reason, notRegularEntryReason, numberFormOf, prerequisiteCycleReason, prerequisiteOrderReason, readStatusFile, runDirPath, scriptReadFailedText, unknownPrerequisiteReason, unmatchedScriptReason, validateRun, type ExtraPrerequisiteLines, type MissingApiKeyCause, type Refusal, type RunnerDeps, type Script, type ValidatedRun, SHARD_ENV_NAMES, NON_SECRET_VARIABLES, scannedSecretValues } from '../scripts/ci-run.ts'
+import { assertNoLeak, fakeToken, writtenFile } from './test-helpers/credentials.ts'
 import { AD_LATEST_DEADLINE_MS, SECRET_MIN_LENGTH as AD_SECRET_MIN_LENGTH } from '../scripts/lib/ad-latest.ts'
 import { createFakeClock } from './test-helpers/fake-clock.ts'
-import {
-  buildTarArchive,
-  buildWorktree,
-  createFakeDocker,
-  createSpawnRecorder,
-  realScriptFileName,
-  type FakeDockerOperationKind,
-  type SpawnAnswer,
-  type SpawnRecorder,
-} from './test-helpers/ci-run.ts'
+import { buildTarArchive, buildWorktree, createFakeDocker, createSpawnRecorder, realScriptFileName, type FakeDockerOperationKind, type SpawnAnswer, type SpawnRecorder, createSignalSource, duplicateScriptFileName, minimalScriptText, prerequisiteLineText, realScriptFileNames, realScriptNumbers, type NonRegularEntry, type PrerequisiteLine, type SignalSource, type WorktreeOptions } from './test-helpers/ci-run.ts'
 import { runtimeSpecifiers, stripComments } from './test-helpers/source-audit.ts'
 
 /** The repository root: this file sits in `tests/`. */
@@ -1303,53 +1132,6 @@ describe('constants', () => {
 // back from `status.json`.
 
 // The region's own imports: the names the file's first import block does not hold.
-import { chmodSync, existsSync, mkdirSync, writeFileSync } from 'node:fs'
-import {
-  badCredentialReason,
-  badScriptNameReason,
-  dockerAnswersArgs,
-  dockerDownRefusal,
-  duplicateNumberReason,
-  emptyPrerequisiteLineReason,
-  extraPrerequisiteLineReason,
-  faultScriptMissingReason,
-  faultScriptNotInRunReason,
-  faultShardOutOfRangeReason,
-  integrationReadFailedText,
-  main,
-  matchesScriptGlob,
-  missingApiKeyReason,
-  missingTest1Reason,
-  notRegularEntryReason,
-  numberFormOf,
-  prerequisiteCycleReason,
-  prerequisiteOrderReason,
-  readStatusFile,
-  runDirPath,
-  scriptReadFailedText,
-  unknownPrerequisiteReason,
-  unmatchedScriptReason,
-  validateRun,
-  type ExtraPrerequisiteLines,
-  type MissingApiKeyCause,
-  type Refusal,
-  type RunnerDeps,
-  type Script,
-  type ValidatedRun,
-} from '../scripts/ci-run.ts'
-import {
-  createSignalSource,
-  duplicateScriptFileName,
-  minimalScriptText,
-  prerequisiteLineText,
-  realScriptFileNames,
-  realScriptNumbers,
-  type NonRegularEntry,
-  type PrerequisiteLine,
-  type SignalSource,
-  type WorktreeOptions,
-} from './test-helpers/ci-run.ts'
-import { writtenFile } from './test-helpers/credentials.ts'
 import { makeFifo, mkfifoAvailable } from './test-helpers/fifo.ts'
 import { treeSnapshot } from './test-helpers/tree-snapshot.ts'
 
@@ -2050,6 +1832,51 @@ describe('validation: validation stages 2–8', () => {
   // -------------------------------------------------------------------------
 
   describe('the step-2 credentials', () => {
+    test('model selection uses the existing filename convention, not test numbers', () => {
+      expect(isClaudeScript('test-999-fmk-real-new-scenario.sh')).toBe(true)
+      expect(isClaudeScript('test-999-fmk-real-codex.sh')).toBe(false)
+      expect(isClaudeScript('test-999-fmk-real-codex-ai-ac11.sh')).toBe(false)
+      expect(isClaudeScript('test-999-fmk-no-model.sh')).toBe(false)
+    })
+
+    test.each([{ args: ['test-32'] }, { args: [] }])('Claude selection or full run $args still refuses with the same missing-key message', async ({ args }) => {
+      const result = await refused(worktree(), args, {})
+      expect(result.refusal).toEqual(stageRefusalOf([missingApiKeyReason('unset', 'CI_ANTHROPIC_API_KEY')]))
+    })
+
+    test.each([['--shards', '1', 'test-41'], ['test-2'], ['test-1']].map(args => ({ args })))('keyless selection $args admits exactly its scripts', ({ args }) => {
+      const run = validated(worktree(), args, {})
+      const selected = args.at(-1)!
+      expect(namesOf(run.runScripts)).toEqual(selected === 'test-1' ? files(1) : files(1, Number(selected.slice(5))))
+    })
+
+    test('a Claude prerequisite makes an otherwise no-model selection require a key', async () => {
+      const wt = worktree({ prerequisites: { 42: [{ names: [32] }] } })
+      const result = await refused(wt, ['test-42'], {})
+      expect(result.refusal).toEqual(stageRefusalOf([missingApiKeyReason('unset', 'CI_ANTHROPIC_API_KEY')]))
+    })
+
+    test('keyless selections still reject supplied bad keys in either family and a short GH_TOKEN', async () => {
+      for (const variable of ['CI_ANTHROPIC_API_KEY', 'ANTHROPIC_API_KEY'] as const) {
+        for (const key of ['', secretOfLength('keyless-short', 3), gatewayKey()]) {
+          const env = { [variable]: key }
+          const result = await refused(worktree(), ['test-41'], env)
+          expect(result.refusal).toEqual(stageRefusalOf([missingApiKeyReason(key === '' ? 'empty' : 'not-raw-key', variable)]))
+          expectNoValueShown(result, env)
+        }
+        const baseName = variable.replace('API_KEY', 'BASE_URL')
+        const env = { [variable]: secretOfLength('keyless-short', 3), [baseName]: GATEWAY_URL }
+        const result = await refused(worktree(), ['test-2'], env)
+        expect(result.refusal).toEqual(stageRefusalOf([badCredentialReason(variable)]))
+        expectNoValueShown(result, env)
+      }
+      const env = { GH_TOKEN: secretOfLength('keyless-gh', 3) }
+      expect((await refused(worktree(), ['test-41'], env)).refusal).toEqual(stageRefusalOf([badCredentialReason('GH_TOKEN')]))
+      expect(checkCredentials({}, false)).toEqual([])
+      expect(checkCredentials({})).toEqual([{ kind: 'missing', variable: 'CI_ANTHROPIC_API_KEY', reason: missingApiKeyReason('unset', 'CI_ANTHROPIC_API_KEY') }])
+      expect(validated(worktree(), ['test-41'], { GH_TOKEN: fakeToken('', 'valid-gh') }).runScripts).toHaveLength(2)
+    })
+
     /** The variable a missing credential names. */
     const API_KEY_NAME = 'ANTHROPIC_API_KEY'
 
@@ -2302,7 +2129,6 @@ describe('validation: validation stages 2–8', () => {
 })
 
 // the selected model is public routing data, never a scan value.
-import { SHARD_ENV_NAMES, NON_SECRET_VARIABLES, scannedSecretValues } from '../scripts/ci-run.ts'
 test('the memory guard: Codex model has one plain shard variable and cannot enter the secret set', () => {
   const env = { CODEX_TEST_MODEL: 'test/model:1', ANTHROPIC_API_KEY: fakeToken('', 'model-control') }
   expect(SHARD_ENV_NAMES.filter(name => name === 'CODEX_TEST_MODEL')).toHaveLength(1)

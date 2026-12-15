@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# b.omv SR-14.4: one independent Opus 5.5 trial; matrix invokes trials 1,2,3.
+# One selected-model trial, complete fresh and resumed Typed phases.
+# The unchanged heavy matrix invokes this maintained script for trials 1,2,3.
 set -euo pipefail
 TEST_NAME="test-120-fmk-real-ai-ac20"
 AI_CRITERION=20

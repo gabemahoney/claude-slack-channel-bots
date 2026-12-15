@@ -490,7 +490,7 @@ write_config << EOF
   "personas": [
     {
       "name": "${ALPHA}",
-      "agent": "claude",
+      "agent": "claude", "agent_delivery": "busy_send",
       "credentials_file": "${ALPHA_CREDS}",
       "working_directory": "${ALPHA_DIR}",
       "channels": [{ "id": "${A1}", "delivery": "all" }],
@@ -498,7 +498,7 @@ write_config << EOF
     },
     {
       "name": "${BRAVO}",
-      "agent": "claude",
+      "agent": "claude", "agent_delivery": "busy_send",
       "credentials_file": "${BRAVO_CREDS}",
       "working_directory": "${BRAVO_DIR}",
       "channels": [{ "id": "${B1}", "delivery": "all" }],

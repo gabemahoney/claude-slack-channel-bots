@@ -57,7 +57,7 @@ export const PERSONA_CREDENTIALS_INVALID = 'persona-credentials-invalid'
  */
 export const PERSONA_CREDENTIALS_REFUSED = 'persona-credentials-refused'
 
-/** A configured Bot with no supported Agent declaration. */
+/** A configured Bot refused by its declaration. */
 export const PERSONA_AGENT_REFUSED = 'persona-agent-refused'
 
 export function personaAgentRefusedLogLine(message: string): string {

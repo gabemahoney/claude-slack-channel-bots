@@ -519,12 +519,20 @@
  *                                                `unclaimed-channel` cause, <refusal> one of
  *                                                src/delivery-decision.ts FUNGIBLE_REFUSALS
  *   PERSONA_OPEN_CHANNEL                         src/persona-diagnostics.ts, the class label
+ *   PERSONA_AGENT_REFUSED                        src/persona-diagnostics.ts, startup refusal class
+ *   personaAgentRefusedLogLine <message>          src/persona-diagnostics.ts, refusal log builder
+ *   REFUSED_AGENT_KEPT_CLAUSE                    src/reload-preview-clauses.ts, same-identity refusal
+ *   restoredAgentDeliveryClause <value>          src/reload-preview-clauses.ts, restoration effect
  *   openChannelCause <channel> <public|private> <delivery>
  *                                                src/persona-diagnostics.ts: its cause
  *   PERSONA_CHANNEL_DELIVERY_SET                 src/persona-diagnostics.ts, the class label
  *   MESSAGE_RECEIVED, MESSAGE_DELIVERED          src/persona-diagnostics.ts, delivery evidence labels
  *   MESSAGE_NOT_TAKEN_IN, MESSAGE_RETYPED, MESSAGE_ABANDONED   test-69 delivery evidence labels
+ *   DELIVERY_STUCK                             src/persona-diagnostics.ts, stuck episode class
+ *   deliveryStuckNoticeHead                     common title prefix from buildDeliveryStuckNotice
  *   buildMessageAbandonedNotice <persona-ref> <sender>       test-69 notice body
+ *   buildMessageAbandonedNoticeMayStillArrive <persona-ref> <sender>
+ *                                                test-69 covered uncertain-admission notice body
  *   abandonMessageReport <status> <json-body>                test-69 exact CLI result line
  *   THREAD_MEMORY_LOOKUP_DEADLINE_MS, THREAD_MEMORY_RETRY_MIN_MS, THREAD_MEMORY_RETRY_MAX_MS
  *                                                src/delivery-constants.ts: one metadata
@@ -1371,6 +1379,8 @@
  *                                 `<home>/.claude` to its real path (the one
  *                                 derivation the spawn labels and the collision
  *                                 ladder's `config_dir` comparison share)
+ *   personaConfigDirLabels <key> <home> <config-dir>
+ *                                 the same labels for an explicitly configured directory
  *
  * The per-persona model and effort entries (test-49; b.fx2):
  *   MODEL_ARG_PREFIX              src/agent-director-template.ts MODEL_ARG_PREFIX:
@@ -1581,6 +1591,74 @@ const belowPhase1FloorMessage: Entry = {
     const foundBy = await packageString(context, 'ad-version-gate.ts', foundByExport)
     const build = await packageFunction<(parts: object, foundBy: string) => unknown>(context, 'ad-version-gate.ts', entry)
     return builtString(entry, build({ foundVersion, binaryPath }, foundBy))
+  },
+}
+
+/** Agent Delivery floor message, with the same checked finder vocabulary. */
+const belowAgentDeliveryFloorMessage: Entry = {
+  synopsis: belowPhase1FloorMessage.synopsis,
+  async print(args, context) {
+    expectArguments('buildBelowAgentDeliveryFloorMessage', args, ['found-version', 'binary-path', 'startup|runtime'])
+    const [foundVersion, binaryPath, finder] = args
+    if (finder !== 'startup' && finder !== 'runtime') usageFail('buildBelowAgentDeliveryFloorMessage: invalid finder')
+    const foundBy = finder === 'startup'
+      ? await packageString(context, 'ad-version-gate.ts', 'FOUND_BY_STARTUP_CHECK')
+      : await packageString(context, 'ad-version-gate.ts', 'FOUND_BY_RUNTIME_RECHECK')
+    const build = await packageFunction<(parts: object, foundBy: string) => unknown>(context, 'ad-version-gate.ts', 'buildBelowAgentDeliveryFloorMessage')
+    return builtString('buildBelowAgentDeliveryFloorMessage', build({ foundVersion, binaryPath }, foundBy))
+  },
+}
+
+const agentDeliveryTemplate: Entry = {
+  synopsis: '<typed|busy_send|codex>',
+  async print(args, context) {
+    expectArguments('AGENT_DELIVERY_TEMPLATE_NAMES', args, ['typed|busy_send|codex'])
+    const choice = args[0]
+    if (choice !== 'typed' && choice !== 'busy_send' && choice !== 'codex') usageFail('AGENT_DELIVERY_TEMPLATE_NAMES: invalid delivery')
+    // Boot's profile-owned variants carry names and Claude delivery alone.
+    const profile = (choice === 'codex'
+      ? await packageExport(context, 'agent-profiles.ts', 'CODEX_PROFILE')
+      : await packageExport(context, 'agent-profiles.ts', 'CLAUDE_PROFILE')) as import('../../../src/agent-profiles.ts').AgentProfile
+    const variant = profile.templates.find(t => choice === 'codex' || t.delivery === choice)
+    if (!variant) usageFail('AGENT_DELIVERY_TEMPLATE_NAMES: missing profile variant')
+    const build = await packageFunction<typeof import('../../../src/agent-director-template.ts').buildTemplateParams>(context, 'agent-director-template.ts', 'buildTemplateParams')
+    return builtString('AGENT_DELIVERY_TEMPLATE_NAMES', build(profile, variant).name)
+  },
+}
+
+/** Immutable historical release identity; independent of the candidate record. */
+const preAgentDeliveryRelease: Entry = {
+  synopsis: '',
+  async print(args) {
+    expectArguments('preAgentDeliveryRelease', args, [])
+    // /tests has no node_modules in the image. Read only these literal
+    // metadata exports; importing the host helper would load its AD client.
+    // Keep one owner for the historical identity, without executing source.
+    const source = readFileSync(join(import.meta.dir, '../../test-helpers/agent-director-versions.ts'), 'utf8')
+    const literal = (name: string, shape: RegExp) => {
+      const matches = [...source.matchAll(new RegExp(`^export const ${name} = '([^'\\r\\n]+)'$`, 'gm'))]
+      if (matches.length !== 1 || !shape.test(matches[0]![1]!)) throw new Error(`historical release metadata ${name} must be one literal export`)
+      return matches[0]![1]!
+    }
+    return JSON.stringify({ version: literal('PRE_AGENT_DELIVERY_AD_VERSION', /^\d+\.\d+\.\d+$/),
+      commit: literal('PRE_AGENT_DELIVERY_AD_COMMIT', /^[0-9a-f]{40}$/),
+      binary_sha256: literal('PRE_AGENT_DELIVERY_AD_BINARY_SHA256', /^[0-9a-f]{64}$/),
+      admin_sha256: literal('PRE_AGENT_DELIVERY_AD_ADMIN_SHA256', /^[0-9a-f]{64}$/),
+      installer_sha256: literal('PRE_AGENT_DELIVERY_AD_INSTALLER_SHA256', /^[0-9a-f]{64}$/) })
+  },
+}
+
+/** Frozen historical client integrity for Test 75, read as one literal export
+ * like preAgentDeliveryRelease (no src/ or node_modules in the image). */
+const preAgentDeliveryClientIntegrity: Entry = {
+  synopsis: '',
+  async print(args) {
+    expectArguments('preAgentDeliveryClientIntegrity', args, [])
+    const name = 'PRE_AGENT_DELIVERY_AD_CLIENT_INTEGRITY'
+    const source = readFileSync(join(import.meta.dir, '../../test-helpers/agent-director-versions.ts'), 'utf8')
+    const matches = [...source.matchAll(new RegExp(`^export const ${name} = '([^'\\r\\n]+)'$`, 'gm'))]
+    if (matches.length !== 1 || !/^sha512-[A-Za-z0-9+/]{86}==$/.test(matches[0]![1]!)) throw new Error(`historical release metadata ${name} must be one literal export`)
+    return matches[0]![1]!
   },
 }
 
@@ -4093,11 +4171,15 @@ async function preTrustLogLine(entry: string, ref: string, verb: string, value: 
 
 /** The labels a spawn of persona `key` with no claude_config_dir carries under `home`, one per line. */
 async function personaDefaultConfigDirLabels(key: string, home: string): Promise<string> {
+  return personaConfigDirLabels(key, home)
+}
+
+async function personaConfigDirLabels(key: string, home: string, configDir?: string): Promise<string> {
   const service = await stringExport('persona-identity.ts', 'SERVICE_LABEL')
   const personaPrefix = await stringExport('persona-identity.ts', 'PERSONA_LABEL_PREFIX')
   const configDirPrefix = await stringExport('persona-identity.ts', 'CONFIG_DIR_LABEL_PREFIX')
   const labelOf = await functionExport('session-manager.ts', 'personaConfigDirLabelValue')
-  const label = builtText('session-manager.ts', 'personaConfigDirLabelValue', labelOf(undefined, home))
+  const label = builtText('session-manager.ts', 'personaConfigDirLabelValue', labelOf(configDir, home))
   return [service, 'tag_prompt=1', `${personaPrefix}${key}`, `${configDirPrefix}${label}`].join('\n')
 }
 
@@ -4193,6 +4275,9 @@ const FN_ENTRIES: Readonly<Record<string, FnEntry>> = {
   ),
   personaDefaultConfigDirLabels: exactArguments('personaDefaultConfigDirLabels', ['key', 'home'], ([key, home]) =>
     personaDefaultConfigDirLabels(key!, home!),
+  ),
+  personaConfigDirLabels: exactArguments('personaConfigDirLabels', ['key', 'home', 'config-dir'], ([key, home, configDir]) =>
+    personaConfigDirLabels(key!, home!, configDir!),
   ),
 }
 
@@ -5024,7 +5109,10 @@ function sharedMergeQueueRecords(observations: readonly SharedQueueRecord[][],
   slackKey: typeof import('../../../src/delivery-queue.ts').slackKeyString): SharedQueueRecord[] {
   const rows = new Map<string, SharedQueueRecord>(), accepted = new Map<number, SharedAccepted[]>()
   const keys = new Map<string, number>()
-  for (const observation of observations) for (const row of observation) {
+  // Prior snapshots precede the live suffix. Keep each record's first
+  // observed position: sorting by seq erases covered Pair order (B,C,A after
+  // releasing Memory Hold A) and can also hide out-of-order delivery records.
+  for (const observation of [...observations].reverse()) for (const row of observation) {
     if (row.kind !== 'accepted' || 'compact' in row) { rows.set(JSON.stringify(row), row); continue }
     const variants = accepted.get(row.seq) ?? []
     if (!variants.some(r => isDeepStrictEqual(r, row))) variants.push(row)
@@ -5048,7 +5136,7 @@ function sharedMergeQueueRecords(observations: readonly SharedQueueRecord[][],
     // Post Hold's operations. Never synthesize a resolution removed by compaction.
     rows.set(`accepted:${variants[0].seq}`, variants[0])
   }
-  return [...rows.values()].sort((a, b) => a.seq - b.seq)
+  return [...rows.values()]
 }
 async function sharedQueueRecords(context: EntryContext, paths: readonly string[],
   originals?: SharedQueueRecord[]): Promise<SharedQueueRecord[]> {
@@ -5308,7 +5396,7 @@ async function sharedReceiptView(context: EntryContext, key: string, log: string
     return (fixed[0]?.parts ?? []).flatMap((text, index) => rows.flatMap(receipt => {
       if (receipt.kind !== 'delivered' || receipt.seq !== item.seq || receipt.part !== index + 1 ||
         !coveredPart(rows, item.seq, index + 1, receipt)) return []
-      const intents = rows.filter(r => r.kind === 'submitted' && r.seq === item.seq && r.part === index + 1 &&
+      const intents = rows.filter((r): r is import('../../../src/delivery-queue.ts').SubmittedRecord => r.kind === 'submitted' && r.seq === item.seq && r.part === index + 1 &&
         r.instance_id === `cscb_${key}` && r.delivery_request_id === receipt.receipt.uuid && Number.isFinite(r.at) &&
         !rows.some(other => other.kind === 'refused' && other.seq === r.seq && other.attempt === r.attempt))
       return intents.map(intent => ({ item, text, receipt, intent }))
@@ -5341,7 +5429,10 @@ async function sharedReceiptView(context: EntryContext, key: string, log: string
         // stub's independent request/take-in/receipt proof below.
         if (worker.row.busy_send !== 'covered') return []
       }
-      if (worker.row.busy_send === 'covered') {
+      // The covered row judges parts its route delivered; a part with no covered
+      // evidence (delivered natively before a route change, e.g. an upgraded
+      // bridge item) keeps its own route's exact native proof below.
+      if (worker.row.busy_send === 'covered' && coveredPart(rows, item.seq, index + 1, matches[0])) {
         const receipt = matches.find(r => r.at >= item.received_at && coveredPartCompletion(worker.row, rows, worker.hooks, r, text) !== undefined)
         if (!receipt) return []
         const take = coveredReceiptPart(worker.row, rows, worker.hooks, receipt, text)!
@@ -5482,6 +5573,22 @@ const sharedSuccessfulPost: Entry = {
       }
       return true
     })
+  },
+}
+/** Title/head from the notice builder, ending just before its changing count.
+ * Use an existing reason so the pre-fix regression reaches the missing-alert
+ * assertion without depending on the new covered-held remedy already existing.
+ */
+const deliveryStuckNoticeHead: Entry = {
+  synopsis: '',
+  async print(args, context) {
+    const entry = 'deliveryStuckNoticeHead'
+    expectArguments(entry, args, [])
+    const build = await packageFunction<typeof import('../../../src/delivery-notices.ts').buildDeliveryStuckNotice>(context, 'delivery-notices.ts', 'buildDeliveryStuckNotice')
+    const forms = [1, 2].map(count => builtString(entry, build('fixture', 'fixture', count, 0, 'mcp', 1)))
+    const head = commonHead(forms)
+    if (!head || forms.some(form => form === head)) fail(PRINTER_FAIL_EXIT, `${entry}: notice count span unavailable`)
+    return head
   },
 }
 const sharedMessagesWaitingPost: Entry = {
@@ -6063,9 +6170,20 @@ const ENTRIES: Readonly<Record<string, Entry>> = joinEntryTables({
     },
   },
   buildMessageAbandonedNotice: builderEntry('delivery-notices.ts', 'buildMessageAbandonedNotice', ['persona-ref', 'sender']),
+  buildMessageAbandonedNoticeMayStillArrive: {
+    synopsis: '<persona-ref> <sender>',
+    async print(args, context) {
+      const entry = 'buildMessageAbandonedNoticeMayStillArrive'
+      expectArguments(entry, args, ['persona-ref', 'sender'])
+      const build = await packageFunction<typeof import('../../../src/delivery-notices.ts').buildMessageAbandonedNotice>(context, 'delivery-notices.ts', 'buildMessageAbandonedNotice')
+      return builtString(entry, build(args[0], args[1], true))
+    },
+  },
   MESSAGE_NOT_TAKEN_IN: constantEntry('persona-diagnostics.ts', 'MESSAGE_NOT_TAKEN_IN'),
   MESSAGE_RETYPED: constantEntry('persona-diagnostics.ts', 'MESSAGE_RETYPED'),
   MESSAGE_ABANDONED: constantEntry('persona-diagnostics.ts', 'MESSAGE_ABANDONED'),
+  DELIVERY_STUCK: constantEntry('persona-diagnostics.ts', 'DELIVERY_STUCK'),
+  deliveryStuckNoticeHead,
   buildSharedStateUnresolvedNotice,
   buildSharedStateUnresolvedLine,
   buildSharedStateRecoveredNotice,
@@ -6167,6 +6285,12 @@ const ENTRIES: Readonly<Record<string, Entry>> = joinEntryTables({
   reloadSharedAuthorityStartLine: sharedAuthorityStartLine,
   // Scenario 8 (test-20-fmk-old-binary.sh).
   PHASE1_FLOOR_VERSION: constantEntry('ad-version-gate.ts', 'PHASE1_FLOOR_VERSION'),
+  AGENT_DELIVERY_FLOOR_VERSION: constantEntry('ad-version-gate.ts', 'AGENT_DELIVERY_FLOOR_VERSION'),
+  AD_BELOW_AGENT_DELIVERY_FLOOR: constantEntry('install-check-labels.ts', 'AD_BELOW_AGENT_DELIVERY_FLOOR'),
+  buildBelowAgentDeliveryFloorMessage: belowAgentDeliveryFloorMessage,
+  AGENT_DELIVERY_TEMPLATE_NAMES: agentDeliveryTemplate,
+  preAgentDeliveryRelease,
+  preAgentDeliveryClientIntegrity,
   AD_BELOW_PHASE1_FLOOR: constantEntry('install-check-labels.ts', 'AD_BELOW_PHASE1_FLOOR'),
   buildBelowPhase1FloorMessage: belowPhase1FloorMessage,
   AD_SYSTEM_INSTALL_TOO_OLD: constantEntry('install-check-labels.ts', 'AD_SYSTEM_INSTALL_TOO_OLD'),
@@ -6250,6 +6374,7 @@ const ENTRIES: Readonly<Record<string, Entry>> = joinEntryTables({
   meetsPhase1Floor: phase1Floor,
   // Scenario 24 (test-26-fmk-timing-settings.sh).
   AD_SETTINGS_LOG_PREFIX: constantEntry('ad-settings.ts', 'AD_SETTINGS_LOG_PREFIX'),
+  AD_STATE_SETTLE_MAX_MS: constantEntry('ad-settings.ts', 'AD_STATE_SETTLE_MAX_MS'),
   buildAdSettingsValuesLine: adSettingsValuesLine,
   AD_TMUX_KEYS: adTmuxKeys,
   pendingGraceMinimumSeconds: graceMinimum,
@@ -6292,6 +6417,23 @@ const ENTRIES: Readonly<Record<string, Entry>> = joinEntryTables({
   ...constantEntries('persona-diagnostics.ts', UNCLAIMED_REASON_NAMES),
   fungibleUnclaimedChannelCause: fungibleUnclaimedCause,
   PERSONA_OPEN_CHANNEL: constantEntry('persona-diagnostics.ts', 'PERSONA_OPEN_CHANNEL'),
+  PERSONA_AGENT_REFUSED: constantEntry('persona-diagnostics.ts', 'PERSONA_AGENT_REFUSED'),
+  personaAgentRefusedLogLine: builderEntry('persona-diagnostics.ts', 'personaAgentRefusedLogLine', ['message']),
+  REFUSED_AGENT_KEPT_CLAUSE: constantEntry('reload-preview-clauses.ts', 'REFUSED_AGENT_KEPT_CLAUSE'),
+  restoredAgentDeliveryClause: builderEntry('reload-preview-clauses.ts', 'restoredAgentDeliveryClause', ['value']),
+  agentDeliveryChangeClause: {
+    synopsis: '<before> <after> <name>',
+    async print(args, context) {
+      const entry = 'agentDeliveryChangeClause'
+      expectArguments(entry, args, ['before', 'after', 'name'])
+      for (const [i, label] of ['before', 'after'].entries()) checkOneOf(entry, label, args[i]!, ['typed', 'busy_send'])
+      const quote = await packageFunction<(name: string) => string | null>(context, 'conflict-latch.ts', 'shellQuoteSessionName')
+      const name = quote(args[2]!)
+      if (name === null) usageFail(`${entry}: name cannot be shell quoted`)
+      const build = await packageFunction<(before: string, after: string, name: string) => unknown>(context, 'reload-preview-clauses.ts', entry)
+      return builtString(entry, build(args[0]!, args[1]!, name))
+    },
+  },
   openChannelCause: openCause,
   PERSONA_CHANNEL_DELIVERY_SET: constantEntry('persona-diagnostics.ts', 'PERSONA_CHANNEL_DELIVERY_SET'),
   MESSAGE_RECEIVED: constantEntry('persona-diagnostics.ts', 'MESSAGE_RECEIVED'),
@@ -6322,6 +6464,8 @@ const ENTRIES: Readonly<Record<string, Entry>> = joinEntryTables({
   formatPersonaDiagnostic: personaDiagnosticLine,
   // Per-persona model and effort (test-49-fmk-model-effort.sh; b.fx2).
   MODEL_ARG_PREFIX: constantEntry('agent-director-template.ts', 'MODEL_ARG_PREFIX'),
+  REPLY_TOOL_ALLOW_RULE: constantEntry('agent-director-template.ts', 'REPLY_TOOL_ALLOW_RULE'),
+  BUSY_SEND_TIMING_CHANGE_CLAUSE: constantEntry('reload-preview-clauses.ts', 'BUSY_SEND_TIMING_CHANGE_CLAUSE'),
   EFFORT_ARG_PREFIX: constantEntry('agent-director-template.ts', 'EFFORT_ARG_PREFIX'),
   EFFORT_LEVELS: effortLevels,
   freshStartLine,
@@ -6338,6 +6482,7 @@ const ENTRIES: Readonly<Record<string, Entry>> = joinEntryTables({
   SERVER_POST_EVENT_TYPE: constantEntry('server-post.ts', 'SERVER_POST_EVENT_TYPE'),
   encodePermissionActionId: builderEntry('permission-action-id.ts', 'encodePermissionActionId', ['allow|deny', 'instance-id', 'token']),
   REPLY_REMINDER_TEXT: constantEntry('reply-reminder.ts', 'REPLY_REMINDER_TEXT'),
+  REPLY_REMINDER_POLL_MS: constantEntry('reply-reminder.ts', 'REPLY_REMINDER_POLL_MS'),
 }, argsEntries(ARGS_ENTRIES), fnEntries(FN_ENTRIES))
 
 /** The value entry `name` prints for `args`; a usage failure for no entry or an unknown one. */

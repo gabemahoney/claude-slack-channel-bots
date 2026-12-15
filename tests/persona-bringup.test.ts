@@ -1,4 +1,5 @@
-import { refusePersona, supportedPersonaFor } from './test-helpers/persona-config.ts'
+import { refusePersona, supportedPersonaFor, refusedPersona, type PersonaSpec } from './test-helpers/persona-config.ts'
+import { isSupportedPersona, type Persona, type PersonaConfig } from '../src/config.ts'
 /**
  * persona-bringup.test.ts — The per-persona start procedure as
  * the server runs it, and the per-persona flush of held notices.
@@ -73,7 +74,6 @@ import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync }
 import { tmpdir } from 'node:os'
 import { join, relative } from 'node:path'
 
-import type { Persona, PersonaConfig } from '../src/config.ts'
 import { agentProfileFor, CODEX_PROFILE } from '../src/agent-profiles.ts'
 import { createLaunchPromptPreparer } from '../src/bot-system-prompt.ts'
 import { botMcpUrl, botMcpUrlLabelValue } from '../src/bot-mcp-url.ts'
@@ -110,6 +110,7 @@ import {
   formatCredentialsChangeFailed,
 } from '../src/persona-diagnostics.ts'
 import { createPersonaSerializer } from '../src/persona-serializer.ts'
+import { PERSONA_RETRY_BASE_S } from '../src/persona-retry-schedule.ts'
 import { createPersonaEventRouter } from '../src/persona-event-router.ts'
 import { personaInstanceId, renderPersonaRef } from '../src/persona-identity.ts'
 import { createPersonaNotifier, formatPersonaNotice, type PersonaNotifier } from '../src/persona-notifier.ts'
@@ -128,6 +129,7 @@ import {
   setConfigDirUnresolvableHook,
   setSystemPromptPreparer,
   setSessionNotifier,
+  setDeliveryPersonaLookup,
   spawnForPersona,
   startupSessionManager,
   type StartupSessionManagerResult,
@@ -152,7 +154,6 @@ import {
   writeCredentialsFile,
 } from './test-helpers/credentials.ts'
 import { makeConnectionHarness, type ConnectionHarness } from './test-helpers/persona-connection-harness.ts'
-import type { PersonaSpec } from './test-helpers/persona-config.ts'
 import {
   INITIAL_CREDENTIALS,
   makeChannelMessage,
@@ -217,6 +218,7 @@ afterEach(async () => {
   console.error = originalError
   resetStubSpawnPath()
   setSessionNotifier(undefined)
+  setDeliveryPersonaLookup(() => undefined)
   _resetOutageState()
   for (const [key, value] of savedEnv) {
     if (value === undefined) delete process.env[key]
@@ -311,6 +313,7 @@ function makeHarness(opts: HarnessOptions = {}): Harness {
     mkdirSync(join(dir, 'prompts'), { recursive: true })
     setSystemPromptPreparer(createLaunchPromptPreparer({ appliedConfig: () => cfg, stateDir: join(dir, 'prompts'), removeLegacyReplyHooks: () => {}, log: line => consoleLines.push(line) }))
   }
+  setDeliveryPersonaLookup(key => (opts.appliedPersonas?.() ?? cfg.personas).filter(isSupportedPersona).find(p => p.key === key), () => cfg)
   ;[a, b] = conn.personas as [Persona, Persona]
   const { manager, lines, order } = conn
   managers.push(manager)
@@ -409,6 +412,15 @@ function makeHarness(opts: HarnessOptions = {}): Harness {
 /** The four step markers of a persona brought up and launched. */
 const fullOrder = (key: string) => [`credentials:${key}`, `directory:${key}`, `slack:${key}`, `launch:${key}`]
 const markersOf = (h: Harness, key: string) => h.order.filter((m) => m.endsWith(`:${key}`))
+
+/** Rotate the real scratch file and register its independent Slack client. */
+function rotateA(h: Harness, label: string, opts: StubSlackOptions = {}): { stub: StubSlack; digest: string } {
+  const botToken = fakeToken(BOT_TOKEN_PREFIX, `${a.key}-${label}-bot`)
+  const appToken = fakeToken(APP_TOKEN_PREFIX, `${a.key}-${label}-app`)
+  const stub = h.conn.slack.addCredentials(a.key, label, { botToken, appToken }, { leakMarker: LEAK_SENTINEL, ...opts })
+  writeCredentialsFile(dir, relative(dir, a.credentials_file), { bot_token: botToken, app_token: appToken })
+  return { stub, digest: credentialsDigest(readCredentialsFile(a.credentials_file)) }
+}
 
 /** B went through every step and was launched once, after its connection was up. */
 function expectBLaunched(h: Harness, result: StartupSessionManagerResult): void {
@@ -859,19 +871,6 @@ describe('an unresolvable claude_config_dir holds the persona retrying with its 
   const changeFailedLines = (h: Harness) => h.lines.filter((l) => l.includes(`${PERSONA_CREDENTIALS_CHANGE_FAILED}:`))
   const escapeRegExp = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 
-  /**
-   * Rotate A's credentials file in place to a new fake pair registered with
-   * the stub factory under `label` (its own stub, identity and scripts).
-   * Returns that set's stub and the new file's digest.
-   */
-  function rotateA(h: Harness, label: string, opts: StubSlackOptions = {}): { stub: StubSlack; digest: string } {
-    const botToken = fakeToken(BOT_TOKEN_PREFIX, `${a.key}-${label}-bot`)
-    const appToken = fakeToken(APP_TOKEN_PREFIX, `${a.key}-${label}-app`)
-    const stub = h.conn.slack.addCredentials(a.key, label, { botToken, appToken }, { leakMarker: LEAK_SENTINEL, ...opts })
-    writeCredentialsFile(dir, relative(dir, a.credentials_file), { bot_token: botToken, app_token: appToken })
-    return { stub, digest: credentialsDigest(readCredentialsFile(a.credentials_file)) }
-  }
-
   /** The controller's confirmed change of A against the applied set, over the real manager, recording its hooks. */
   function changeA(h: Harness, hookCalls: string[] = [], swaps: CredentialsSwap[] = []) {
     return h.controller.changeCredentials(a, cfg.personas, h.conn.manager, {
@@ -1166,7 +1165,7 @@ describe('an unresolvable claude_config_dir holds the persona retrying with its 
     expect(launched).toEqual([{ key: a.key, action: 'resumed' }])
     expect(ad.spawnedIds().slice(cp.spawns)).toEqual([personaInstanceId(a.key)])
     expect(ad.calls.getCalls).toEqual([{ instance_id: personaInstanceId(a.key) }])
-    expect(ad.calls.resumeCalls).toEqual([{ instance_id: personaInstanceId(a.key) }])
+    expect(ad.calls.resumeCalls).toEqual([{ instance_id: personaInstanceId(a.key), ...(codexA ? {} : { delivery: 'busy_send', send_mode: 'steer_turn' }) }])
     expect(ad.calls.killCalls).toEqual([])
     expect(ad.calls.deleteCalls).toEqual([])
     expect(h.controller.state(a.key)).toEqual({ outcome: 'up', causes: {} })
@@ -1257,7 +1256,7 @@ describe('an unresolvable claude_config_dir holds the persona retrying with its 
     const launched = await Promise.all(retryLaunchesInFlight)
 
     expect(launched.at(-1)).toEqual({ key: a.key, action: 'resumed' })
-    expect(ad.calls.resumeCalls).toEqual([{ instance_id: personaInstanceId(a.key) }])
+    expect(ad.calls.resumeCalls).toEqual([{ instance_id: personaInstanceId(a.key), ...(codexA ? {} : { delivery: 'busy_send', send_mode: 'steer_turn' }) }])
     expect(ad.calls.killCalls).toEqual([])
     expect(ad.calls.deleteCalls).toEqual([])
     expect(h.retryLaunches).toEqual([a.key, a.key])
@@ -1829,4 +1828,85 @@ test.each(['refused-again', 'shutdown'] as const)('restoration rechecks %s after
   expect(h.retryLaunches).toEqual([])
   expect(h.controller.isUp(a.key)).toBe(false)
   assertNoLeak(h.captured())
+})
+test('initial refusal skips credentials, directory checks, Slack and launch while the peer starts', async () => {
+  const h = makeHarness({ appliedPersonas: () => cfg.personas })
+  cfg.personas[0] = refusedPersona(a)
+  h.forbidReads.add(a.key)
+  await h.startPass()
+  expect(h.reads.get(a.key) ?? 0).toBe(0)
+  expect(h.order.filter(step => step.endsWith(`:${a.key}`))).toEqual([])
+  expect(h.conn.slack.persona(a.key).callLog).toEqual([])
+  expect(h.launches.map(record => record.key)).toEqual([b.key])
+  assertNoLeak(h.captured())
+})
+
+describe('return from Agent Delivery refusal uses fresh ordinary checks', () => {
+  test.each(['up', 'broken', 'retrying'] as const)('restoration discards the cached %s outcome, tokens and retries before reading the current credentials once', async cached => {
+    const authTest: StubSlackOptions['authTest'] = cached === 'broken' ? [{ kind: 'platform', error: 'invalid_auth' }]
+      : cached === 'retrying' ? [{ kind: 'network' }] : undefined
+    const h = makeHarness({ slack: { a: { authTest } }, appliedPersonas: () => cfg.personas })
+    await h.controller.bringUp(a, cfg.personas)
+    await h.controller.bringUp(b, cfg.personas)
+    expect(h.controller.state(a.key)!.outcome).toBe(cached)
+    const old = h.conn.slack.persona(a.key), peer = h.conn.slack.persona(b.key)
+    const cp = { reads: h.reads.get(a.key)!, peerReads: h.reads.get(b.key), peerCalls: peer.callLog.length, oldCalls: old.callLog.length }
+    const rotated = rotateA(h, 'restored')
+    expect((await h.controller.bringUp(a, cfg.personas, { returnFromRefusal: true })).outcome).toBe('up')
+    expect(h.reads.get(a.key)).toBe(cp.reads + 1)
+    expect(h.controller.credentialsDigest(a.key)).toBe(rotated.digest)
+    expect(rotated.stub.calls.authTest).toHaveLength(1)
+    expect(rotated.stub.sockets.filter(s => s.connected)).toHaveLength(1)
+    expect(old.sockets.some(s => s.connected)).toBe(false)
+    expect(h.stops).toEqual([a.key])
+    expect(h.reads.get(b.key)).toBe(cp.peerReads)
+    expect(peer.callLog).toHaveLength(cp.peerCalls)
+    const afterRestore = old.callLog.length
+    expect(afterRestore).toBe(cp.oldCalls)
+    await h.conn.clock.advance(PERSONA_RETRY_BASE_S * 1000)
+    expect(old.callLog).toHaveLength(afterRestore)
+    expect(rotated.stub.calls.authTest).toHaveLength(1)
+    expect(h.retryLaunches).toEqual([])
+    expect(ad.callCount()).toBe(0)
+    expect(h.conn.clock.pendingCount()).toBe(0)
+    assertNoLeak(h.captured())
+  })
+
+  test('a cached up outcome cannot bypass a new ordinary directory failure, and the peer remains connected', async () => {
+    const h = makeHarness({ appliedPersonas: () => cfg.personas })
+    await h.controller.bringUp(a, cfg.personas)
+    await h.controller.bringUp(b, cfg.personas)
+    const peer = h.conn.slack.persona(b.key), peerCalls = peer.callLog.length
+    const rotated = rotateA(h, 'directory-fails')
+    rmSync(a.working_directory, { recursive: true, force: true })
+    expect((await h.controller.bringUp(a, cfg.personas, { returnFromRefusal: true })).outcome).toBe('retrying')
+    expect(h.controller.state(a.key)!.causes.directory).toBeDefined()
+    expect(rotated.stub.callLog).toEqual([])
+    expect(peer.callLog).toHaveLength(peerCalls)
+    expect(peer.sockets.some(s => s.connected)).toBe(true)
+    expect(h.controller.state(b.key)!.outcome).toBe('up')
+    expect(ad.callCount()).toBe(0)
+    h.controller.cancel(a.key)
+    expect(h.conn.clock.pendingCount()).toBe(0)
+    assertNoLeak(h.captured())
+  })
+
+  test('a restored directory retry retains its caller lifetime and cannot connect or launch after it ends', async () => {
+    let current = true
+    const h = makeHarness({ appliedPersonas: () => cfg.personas })
+    rmSync(a.working_directory, { recursive: true, force: true })
+    await h.controller.bringUp(a, cfg.personas, { returnFromRefusal: true, current: () => current })
+    expect(h.controller.state(a.key)!.outcome).toBe('retrying')
+    expect(h.conn.clock.pending().map(t => t.delayMs)).toEqual([PERSONA_RETRY_BASE_S * 1000])
+    mkdirSync(a.working_directory, { recursive: true })
+    current = false
+    const before = h.order.slice()
+    await h.conn.clock.runNext()
+    expect(h.order).toEqual(before)
+    expect(h.conn.slack.persona(a.key).callLog).toEqual([])
+    expect(h.retryLaunches).toEqual([])
+    expect(ad.callCount()).toBe(0)
+    expect(h.conn.clock.pendingCount()).toBe(0)
+    assertNoLeak(h.captured())
+  })
 })

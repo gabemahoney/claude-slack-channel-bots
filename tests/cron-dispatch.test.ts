@@ -1,3 +1,5 @@
+import { refusedPersona, requireSupportedPersona, makeMultiPersonaConfig, refusePersona } from './test-helpers/persona-config.ts'
+import { type PersonaConfig } from '../src/config.ts'
 /** Direct scheduled acceptance over the real queue and log: no HTTP or session dependency. */
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -5,14 +7,11 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createDeliveryPreparation } from '../src/delivery-intake.ts'
 import { MESSAGE_RECEIVED, buildDeliveryDiagnostic, deliveryIdentity } from '../src/delivery-notices.ts'
-import { renderPersonaRef } from '../src/persona-identity.ts'
+import { renderPersonaRef, resolvePersonaTarget } from '../src/persona-identity.ts'
 import { createCronDispatcher, resolvePromptPath } from '../src/cron-dispatch.ts'
 import { createCronLog } from '../src/cron-log.ts'
 import { INTERJECT_BODY_CAP_BYTES } from '../src/interject.ts'
-import type { PersonaConfig } from '../src/config.ts'
 import type { CronSchedule } from '../src/crontable.ts'
-import { resolvePersonaTarget } from '../src/persona-identity.ts'
-import { makeMultiPersonaConfig, refusePersona, requireSupportedPersona } from './test-helpers/persona-config.ts'
 import { makeQueue } from './test-helpers/delivery-queue.ts'
 import { createFakeClock } from './test-helpers/fake-clock.ts'
 import { assertNoLeak } from './test-helpers/credentials.ts'
@@ -112,4 +111,16 @@ test('cron resolves a refused name and key, durably queues both fires beside a s
   expect(texts(refused.key)).toEqual(['first', 'second'])
   expect(texts('reviewer')).toEqual(['first'])
   assertNoLeak({ writtenFile: readFileSync(join(dir, 'queue', `${refused.key}.jsonl`), 'utf8'), log: readFileSync(join(dir, 'cron.log'), 'utf8') })
+})
+
+
+test('a refused configured cron target retains durable custody beside its healthy peer', async () => {
+  config.personas[0] = refusedPersona(requireSupportedPersona(config.personas[0]))
+  await fire(schedule(prompt('retained scheduled body')))
+  expect(attempts).toEqual(config.personas.map(p => p.key))
+  for (const p of config.personas) {
+    expect(texts(p.key)).toEqual(['retained scheduled body'])
+    expect(queue.items(p.key)[0]!.records.map(r => r.kind)).toEqual(['accepted'])
+  }
+  expect(lines().at(-1)!.detail).toBe('queued=2 failed=0')
 })

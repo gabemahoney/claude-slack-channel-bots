@@ -467,11 +467,13 @@ set_overrides() {
 # RESTART_DELAY_S when that is set and `agent_director_call_timeout_ms`
 # CALL_TIMEOUT_MS when that is set.
 write_personas() {
-    local x personas="[]" one
+    local x personas="[]" one delivery
     for x in "$@"; do
+        delivery=busy_send
+        [[ "${x}" != s ]] || delivery=typed # S proves the Typed /exit stopping window.
         one="$(jq -n --arg name "${SCENARIO_TAG}_${x}" --arg creds "${CREDS_DIR}/${x}.json" --arg work "${WORK[${x}]}" \
-            --arg cfg "${SCENARIO_ROOT}/claude-config-${x}" --arg ch "${CHANNEL[${x}]}" '{
-                name: $name, agent: "claude", credentials_file: $creds, working_directory: $work, claude_config_dir: $cfg,
+            --arg cfg "${SCENARIO_ROOT}/claude-config-${x}" --arg ch "${CHANNEL[${x}]}" --arg delivery "${delivery}" '{
+                name: $name, agent: "claude", agent_delivery:$delivery,credentials_file: $creds, working_directory: $work, claude_config_dir: $cfg,
                 channels: [{id: $ch, delivery: "all"}], permission_prompts: $ch}')"
         personas="$(jq -c --argjson one "${one}" '. + [$one]' <<< "${personas}")"
     done
@@ -877,8 +879,8 @@ leg_change() {
     write_personas s p q r
     wait_for_file "${CONFIG}.pending" "${RELOAD_WAIT_S}" "change: the reload adding R was not previewed"
     check_pending_layout "change: the reload adding R" added=1
-    mv -- "${CONFIG}.pending" "${CONFIG}.apply" || fail "change: could not confirm the reload"
-    wait_for_log "${APPLIED_CLASS}" "${RELOAD_WAIT_S}" "change: the reload adding R was not applied"
+    confirm_reload_with_marks change "${CONFIG}" \
+        wait_for_log "${APPLIED_CLASS}" "${RELOAD_WAIT_S}" "change: the reload adding R was not applied"
     wait_for_cscb_ad_call "${n_spawn}" "${LAUNCH_WAIT_S}" "change: no spawn of R" spawn --instance-id "${ID[r]}" > /dev/null
     wait_until "${LAUNCH_WAIT_S}" "change: R's row never read pending" row_state_is "${ID[r]}" pending
     l_r="$(launch_start_of "change" "${ID[r]}")" || exit 1
@@ -890,6 +892,9 @@ leg_change() {
     session="$(session_of "change" "${ID[r]}")" || exit 1
     stub_press_enter "${session}"
     wait_until "${REPORT_WAIT_S}" "change: R never reported in after the Enter" row_state_is "${ID[r]}" waiting
+    # Manual-start qualifies the first launch only. Later ordinary restarts
+    # must report on their own, with no second manual Enter.
+    t26_r_future_launches
 
     # The earlier [tmux] values back, with no [pause] table.
     before="$(values_lines)"
@@ -998,6 +1003,23 @@ LIVENESS_UNKNOWN_REASON="$(printed RESTART_OUTCOME_LIVENESS_UNKNOWN)" || exit 1
 line="$(printed stuckLaunchAbortStartedLine "${LINE_MARKER}" "${LINE_MARKER}" "${LAUNCH_START_MARKER}")" || exit 1
 ABORT_M="$(marker_matcher "setup: the stuck-launch abort's start line" "${line}" "${LINE_MARKER}" "${LAUNCH_START_MARKER}")" || exit 1
 # The personas up when a refused-value leg starts (added to as each leg adds one).
+t26_r_future_launches() {
+    stub_mode "${WORK[r]}" "${STUB_MODE_AT_ONCE}"
+}
+t26_persona_states() {
+    require_ci_image t26_persona_states
+    require_scenario_home t26_persona_states
+    local persona
+    for persona in s p q r; do
+        ad_capture get --instance-id "${ID[$persona]}"
+        if (( AD_RC == 0 )); then
+            jq -c --arg persona "${persona}" '{persona:$persona,instance_id,state,session_id,process_liveness,liveness_note}' "${AD_OUT}" >&2
+        else
+            printf 'persona=%s get-exit=%s\n' "${persona}" "${AD_RC}" >&2
+        fi
+    done
+}
+on_failure t26_persona_states
 UP_PERSONAS=()
 
 # refused_values_check <label> <x> <key> <key>=<value>...: one refused-value
@@ -1087,8 +1109,8 @@ refused_values_check() {
     write_personas "${UP_PERSONAS[@]}"
     wait_for_file "${CONFIG}.pending" "${RELOAD_WAIT_S}" "${label}: the reload adding ${name} was not previewed"
     check_pending_layout "${label}: the reload adding ${name}" added=1
-    mv -- "${CONFIG}.pending" "${CONFIG}.apply" || fail "${label}: could not confirm the reload"
-    wait_for_count "${APPLIED_CLASS}" "$(( n_applied + 1 ))" "${RELOAD_WAIT_S}" "${label}: the reload adding ${name} was not applied"
+    confirm_reload_with_marks "${label}" "${CONFIG}" \
+        wait_for_count "${APPLIED_CLASS}" "$(( n_applied + 1 ))" "${RELOAD_WAIT_S}" "${label}: the reload adding ${name} was not applied"
     wait_for_cscb_ad_call "${n_spawn}" "${LAUNCH_WAIT_S}" "${label}: no spawn of ${name}" spawn --instance-id "${ID[${x}]}" > /dev/null
 
     # The alert: one onset post, the printer's fixed parts around
@@ -1329,7 +1351,7 @@ expect_get_after_timeout_line() {
 # Sets WARN_BEFORE (the warning lines before the start) and T_CALL (the time
 # of <x>'s plain spawn in the shim's log).
 start_call_timeout_leg() {
-    local step="$1" x="$2" n_spawn line
+    local step="$1" x="$2" n_spawn line target_session
     stop_server
     write_ad_settings "${TABLE_CT[@]}"
     CALL_TIMEOUT_MS="$3"
@@ -1338,7 +1360,11 @@ start_call_timeout_leg() {
     rm -f -- "${CONFIG}.last-applied" || fail "${step}: could not remove ${CONFIG}.last-applied"
     # Keep the authoritative post-timeout get pending before SessionStart fires.
     stub_report_delay "${WORK[${x}]}" "$(( SLOW_CREATE_DELAY_S + 2 ))"
-    tmux_shim_mode slow-create "${SLOW_CREATE_DELAY_S}"
+    # The measured fresh instance has no prior launch. Its config supplies
+    # this exact private session name; other covered reconnects stay normal.
+    target_session="$(printed personaTmuxSessionName "${KEY[${x}]}")" || exit 1
+    [[ -n "${target_session}" && "${target_session}" != *[[:cntrl:]]* ]] || fail 'invalid private slow-create session'
+    tmux_shim_mode slow-create "${SLOW_CREATE_DELAY_S}" --targets "${target_session}"
     WARN_BEFORE="$(count_log "${WARN_STEM}")"
     n_spawn="$(cscb_ad_count spawn --instance-id "${ID[${x}]}")"
     start_live "${step}" "${VALUES_LINE_CT}"
@@ -1346,6 +1372,9 @@ start_call_timeout_leg() {
     call_fields "${step}" "${line}"
     [[ "${CALL_PPID}" == "${SERVER_PID}" ]] || fail "${step}: ${SCENARIO_TAG}_${x}'s spawn was not made by this server process"
     [[ " ${_L_ARGS[*]} " != *" --reuse-finished "* ]] || fail "${step}: ${SCENARIO_TAG}_${x}'s first launch is a reuse spawn, not a plain spawn"
+    [[ " ${_L_ARGS[*]} " == *" --tmux-session-name ${target_session} "* \
+        && " ${_L_ARGS[*]} " == *" --cwd ${WORK[${x}]} "* ]] \
+        || fail "${step}: slow-create target is not this actual private session/launch"
     T_CALL="${CALL_T}"
 }
 
@@ -1708,6 +1737,31 @@ leg_call_timeout_high() {
 # The legs, in order
 # ---------------------------------------------------------------------------
 
+# b.8mu release blocker: run first so its red result does not wait through
+# the long grace/timeout measurements. Each driver uses production modules
+# against real AD in THIS scenario's scratch HOME; no shared/default config
+# (including the AD release-gate filter's config) receives settle_ms.
+leg_settle_window() {
+    local settle_ms work_settle name_settle
+    leg settle-window
+    printf 'enabled\n' > "${SCENARIO_BIN}/stub-claude-report-barrier"
+    for settle_ms in 1500 0; do
+        work_settle="$(make_workdir "settle-${settle_ms}")"
+        name_settle="${SCENARIO_TAG}_settle_${settle_ms}"
+        stub_mode "${work_settle}" "${STUB_MODE_AT_ONCE}"
+        write_ad_settings "${TABLE[@]}" --state "settle_ms=${settle_ms}"
+        # Harness-owned module composition, not a daemon lifetime: do not
+        # attribute its Template installs to a server boot/reload window.
+        # The ordinary server legs below retain all three closing controls.
+        bun "${SCENARIO_FIXTURES}/settle-window.ts" \
+            "${SCENARIO_ROOT}" "${work_settle}" "${SCENARIO_BIN}" "${settle_ms}" "${name_settle}" \
+            || fail "settle-window ${settle_ms}: production launch/resume regression (see SETTLE_WINDOW_FAIL)"
+    done
+    rm -f "${SCENARIO_BIN}/stub-claude-report-barrier"
+    write_ad_settings "${TABLE[@]}"
+}
+
+leg_settle_window
 leg_values
 leg_stopping
 leg_held
@@ -1722,6 +1776,7 @@ leg_call_timeout_high
 # Closing assertions
 # ---------------------------------------------------------------------------
 
+assert_paired_boot_templates
 assert_no_server_tmux
 assert_no_cscb_include_finished
 assert_no_cscb_delete

@@ -16,6 +16,8 @@
 import { expect } from 'bun:test'
 
 import {
+  AGENT_DELIVERY_RUNBOOK_DOC,
+  AGENT_DELIVERY_RUNBOOK_SECTION_TITLE,
   DEBUG_SKILL_PATH,
   DEBUG_SKILL_RUNTIME_STOP_POINTER,
   PHASE1_RUNBOOK_SECTION_TITLE,
@@ -25,6 +27,12 @@ import {
 import { renderInstallSkillInstructions } from '../../src/install-skill-pointer.ts'
 import { flat } from './markdown.ts'
 import { UPGRADE_FORMS } from './upgrade-forms.ts'
+
+/** Main Agent ruling 1: remove only the exact named-section reference, never upgrade advice. */
+export const AGENT_DELIVERY_RUNBOOK_SPAN = `${AGENT_DELIVERY_RUNBOOK_DOC}, section "${AGENT_DELIVERY_RUNBOOK_SECTION_TITLE}"`
+export function withoutAgentDeliveryRunbookSpan(text: string): string {
+  return flat(text).replace(AGENT_DELIVERY_RUNBOOK_SPAN, '')
+}
 
 /**
  * Assert a runtime re-check's entry `message`, of either class, names the

@@ -45,7 +45,7 @@ export CSCB_SLACK_API_URL="$(jq -r '.api_url' "${STUB_DIR}/ready.json")"
 [[ "${CSCB_SLACK_API_URL}" =~ ^http://127\.0\.0\.1:[0-9]+/api/$ ]] || fail "stub URL is not loopback"
 SCENARIO_SLACK_STUB_URL="${CSCB_SLACK_API_URL%/api/}"
 jq -n --arg name "${PERSONA}" --arg creds "${CREDS}" --arg work "${WORK}" --arg channel "${CHANNEL}" \
-    --argjson port "${SCENARIO_PORT}" '{personas:[{name:$name,agent: "claude", credentials_file:$creds,working_directory:$work,
+    --argjson port "${SCENARIO_PORT}" '{personas:[{name:$name,agent: "claude", agent_delivery:"busy_send",credentials_file:$creds,working_directory:$work,
       channels:[{id:$channel,delivery:"all"}],permission_prompts:$channel,dm:{enabled:false}}],
       bind:"127.0.0.1",port:$port,health_check_interval:0,exit_timeout:5,
       test_measurements:true,test_measurement_timings:true}' | write_config

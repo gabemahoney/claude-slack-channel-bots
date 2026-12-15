@@ -5,9 +5,8 @@ import { resolve } from 'node:path'
 
 import { afterEach, describe, expect, test } from 'bun:test'
 
-import type { FindMissingResult } from 'agent-director'
+import { type FindMissingResult, type GetResult } from 'agent-director'
 
-import type { GetResult } from 'agent-director'
 import {
   AD_ERROR_CLASS_CONFIG,
   AD_ERROR_CLASS_CONFLICT,
@@ -216,7 +215,7 @@ import {
   type FindMissingRowPlacement,
   type PersonaGetResultOverrides,
 } from './test-helpers/agent-director-stub.ts'
-import { OLD_AD_VERSION, PHASE1_RC_VERSION } from './test-helpers/agent-director-versions.ts'
+import { OLD_AD_VERSION, AGENT_DELIVERY_VERSION } from './test-helpers/agent-director-versions.ts'
 import { reuseSpawnScanRows, sequenceResumeConflictRowsAt, UNPARSEABLE_LAUNCH_START } from './test-helpers/conflict-cases.ts'
 import { assertNoLeak, isTokenLike, LEAK_SENTINEL, REDACTED_SENTINEL_TAIL, sentinelInMessage } from './test-helpers/credentials.ts'
 import { PRE_PERSONA_ID, PRE_PERSONA_LABELS, PRE_PERSONA_SESSION } from './test-helpers/old-life.ts'
@@ -1118,7 +1117,7 @@ describe('the kills: checked, with the bounded retry; a non-success aborts by it
   // for shutdown: nothing armed and no alert.
   test.each(KILL_STEPS)('the step-%d kill answering ErrInvalidFlags whose one re-check passes: an abort by UNCLASSIFIED, no launch and no further run or kill; the other-end cause armed after the UNCLASSIFIED one', async (step, before) => {
     const { h, p } = build()
-    const { resolves, stops } = h.recheckAnswers(PHASE1_RC_VERSION)
+    const { resolves, stops } = h.recheckAnswers(AGENT_DELIVERY_VERSION)
     h.script({ getResult: personaRow(h, p) })
     scriptSequenceKillFailure(h, step, () => errInvalidFlags('kill'))
     const order = recordCallOrder(h)
@@ -1524,7 +1523,7 @@ describe('the launch: a resume when the row has a session id and P keeps its con
       reason: LIVE_ROW_LAUNCH_REASON_KEEPS_CONVERSATION,
       result: { key: p },
     })
-    expect(h.stub.calls.resumeCalls).toEqual([{ instance_id: personaInstanceId(p) }])
+    expect(h.stub.calls.resumeCalls).toEqual([{ instance_id: personaInstanceId(p), delivery: 'busy_send', send_mode: 'steer_turn' }])
     // step 6's line names the launch kind and its reason, once, before the launch.
     const launchLine = liveRowSequenceLaunchLine(`persona=${p}`, { kind: LIVE_ROW_LAUNCH_RESUME, reason: LIVE_ROW_LAUNCH_REASON_KEEPS_CONVERSATION })
     expect(h.lines.filter((line) => line === launchLine)).toHaveLength(1)
@@ -1700,7 +1699,7 @@ describe('step 6\'s Start Values reason: one reuse of the same id with P\'s curr
   /** P's sequence ended in one resume of the id, with no reuse and no Fresh-Start Line. */
   function expectResumeKeeping(h: RecoveryHarness, p: string, outcome: LiveRowSequenceOutcome): void {
     expect(outcome).toMatchObject({ kind: LIVE_ROW_OUTCOME_LAUNCHED, launchKind: LIVE_ROW_LAUNCH_RESUME, reason: LIVE_ROW_LAUNCH_REASON_KEEPS_CONVERSATION, result: { key: p } })
-    expect([h.stub.calls.resumeCalls, h.stub.calls.spawnCalls]).toEqual([[{ instance_id: personaInstanceId(p) }], []])
+    expect([h.stub.calls.resumeCalls, h.stub.calls.spawnCalls]).toEqual([[{ instance_id: personaInstanceId(p), delivery: 'busy_send', send_mode: 'steer_turn' }], []])
     expect(freshStartLinesIn(capturedLines(h), `persona=${p}`)).toEqual([])
   }
 
@@ -2043,7 +2042,9 @@ describe('step 6\'s Agent and Bot MCP URL reasons, for a sequence that keeps the
     const { h, p } = buildOn(agent, { model: 'Kinkajou' })
     const outcome = await runKeeping(h, p, row(h, p))
     expect(outcome).toMatchObject({ kind: LIVE_ROW_OUTCOME_LAUNCHED, launchKind: LIVE_ROW_LAUNCH_RESUME, reason: LIVE_ROW_LAUNCH_REASON_KEEPS_CONVERSATION })
-    expect([h.stub.calls.resumeCalls, h.stub.calls.spawnCalls]).toEqual([[{ instance_id: personaInstanceId(p) }], []])
+    expect([h.stub.calls.resumeCalls, h.stub.calls.spawnCalls]).toEqual([[agent === CLAUDE_PROFILE.agent
+      ? { instance_id: personaInstanceId(p), delivery: 'busy_send', send_mode: 'steer_turn' }
+      : { instance_id: personaInstanceId(p) }], []])
     expect(agentLines(h, p)).toEqual([])
   })
 
@@ -2929,7 +2930,7 @@ describe('started at the ladder\'s ErrSpawnNotResumable with dead evidence: the 
       result: { key: p, action: 'resumed' },
     })
     expectSequenceCalls(order, [...LADDER_CALLS, 'kill', 'get', 'findMissing', 'get', 'resume'])
-    expect(h.stub.calls.resumeCalls).toEqual([{ instance_id: personaInstanceId(p) }, { instance_id: personaInstanceId(p) }])
+    expect(h.stub.calls.resumeCalls).toEqual([{ instance_id: personaInstanceId(p), delivery: 'busy_send', send_mode: 'steer_turn' }, { instance_id: personaInstanceId(p), delivery: 'busy_send', send_mode: 'steer_turn' }])
     expect(h.reuseSpawns()).toEqual([])
 
   })
@@ -3089,12 +3090,16 @@ describe('started at the ladder\'s ErrSpawnNotResumable with dead evidence: the 
 
   test('step 6\'s resume answering ErrSpawnNotResumable, its re-read latching P (its own pending row with no launch start): the sequence stops for the latch with nothing armed and no further call', async () => {
     const { h, p } = build()
-
-    const { outcome, order } = await runToStep6Resume(h, p, errSpawnNotResumable(), personaRow(h, p, { state: PENDING, launch_started_at: SAMPLE_LAUNCH_START_NONE }))
+    const pending = personaRow(h, p, { state: PENDING, launch_started_at: SAMPLE_LAUNCH_START_NONE })
+    // Keep the evidence pending through the shared reader's qualification.
+    // runToStep6Resume otherwise falls back to its earlier ended row.
+    let gets = 0
+    h.script({ getFn: () => ++gets > 3 ? pending : undefined })
+    const { outcome, order } = await runToStep6Resume(h, p, errSpawnNotResumable(), pending)
 
     expect(outcome).toMatchObject({ kind: LIVE_ROW_OUTCOME_STOPPED, reason: LIVE_ROW_STOP_LATCHED })
     expect(outcome.armed).toBeUndefined()
-    expect(order).toEqual([...SEQUENCE_CALLS, 'get'])
+    expect(order).toEqual([...SEQUENCE_CALLS, 'get', 'get'])
     expect(h.latch.isLatched(p)).toBe(true)
     expect(h.errors.filter((line) => line.includes(` on resume for ${renderPersonaRef(p, p)} — re-read: `))).toEqual([
       spawnNotResumableLine(LIVE_ROW_SEQUENCE_LOG_PREFIX, renderPersonaRef(p, p), describeAgentDirectorFailure(errSpawnNotResumable()), { kind: ROW_REREAD_LATCHED }, undefined, SEQUENCE_NOT_RESUMABLE_LATCHED_OUTCOME),
@@ -3127,7 +3132,7 @@ const STEP6_REUSES: ReadonlyArray<readonly [string, (h: RecoveryHarness, key: st
 describe('step 6\'s reuse answering ErrInvalidFlags holds P: the sequence ends launched with the held result, nothing armed and one alert; below the floor it ends stopping, with no hold', () => {
   test.each(STEP6_REUSES)('%s, the reuse answering ErrInvalidFlags with a passing binary: P held, one alert, nothing armed or counted; no second launch, no further resume, no plain spawn, no kill after it and no delete; Q untouched', async (_label, script, launchKind, calls, keepsConversation) => {
     const { h, p, q } = build()
-    const rc = h.versionRecheck({ version: PHASE1_RC_VERSION })
+    const rc = h.versionRecheck({ version: AGENT_DELIVERY_VERSION })
     script(h, p)
     h.script({ spawnError: errInvalidFlags('spawn') })
     const order = recordCallOrder(h)
@@ -3138,7 +3143,7 @@ describe('step 6\'s reuse answering ErrInvalidFlags holds P: the sequence ends l
     expect(outcome.armed).toBeUndefined()
     expect(order).toEqual([...calls])
     expect(rc.resolves).toHaveLength(1)
-    expect([h.invalidFlagsHold.heldKeys(), h.invalidFlagsHold.beganUnder(p)]).toEqual([[p], PHASE1_RC_VERSION])
+    expect([h.invalidFlagsHold.heldKeys(), h.invalidFlagsHold.beganUnder(p)]).toEqual([[p], AGENT_DELIVERY_VERSION])
     expect(h.episodeNotices).toEqual([{ key: p, text: INVALID_FLAGS_HOLD_ALERT_TEXT }])
     // One reuse, the only spawn: no plain spawn in its place.
     expectOneReuseOf(h, p)

@@ -95,6 +95,17 @@ export function materializeAgentUpgrade(h: ReloadHarness, release: UpgradeReleas
   return { metadata, input, personas, evidence, sealFs: portableSealFs() }
 }
 
+/** Adapt only a scratch declaration copy to the delivery setting introduced
+ * after these historical Agent-selection fixtures. Preserve Agent omissions. */
+export function withAgentUpgradeDelivery<T extends PersonaConfigInput>(config: T): T {
+  const current = structuredClone(config)
+  current.personas = current.personas.map(persona => {
+    if (persona.agent === 'codex') throw new Error('historical upgrade fixture must not contain Codex')
+    return { ...persona, agent_delivery: 'typed' }
+  })
+  return current
+}
+
 /** Called only inside runInFakeHome by the generate command below. All value imports
  * of storage/config code resolve against the explicitly extracted historical root. */
 export async function generateHistoricalCase(input: { release: UpgradeRelease; sourceRoot: string; outputRoot: string; home: string }): Promise<void> {

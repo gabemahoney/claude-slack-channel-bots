@@ -3,6 +3,7 @@
   "personas": [
     {
       "name": "alpha",
+      "agent_delivery": "busy_send",
       "credentials_file": "~/personas/alpha/credentials.json",
       "working_directory": "~/personas/alpha/work",
       "channels": [

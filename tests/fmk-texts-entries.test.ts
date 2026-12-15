@@ -63,6 +63,7 @@ import * as abandonMessage from '../src/abandon-message.ts'
 import * as adConfigFile from '../src/ad-config-file.ts'
 import * as adErrorClass from '../src/ad-error-class.ts'
 import * as agentDirectorTemplate from '../src/agent-director-template.ts'
+import * as agentProfiles from '../src/agent-profiles.ts'
 import * as adSettings from '../src/ad-settings.ts'
 import * as adVersionGate from '../src/ad-version-gate.ts'
 import * as backoff from '../src/backoff.ts'
@@ -128,6 +129,101 @@ import { initialSharedState } from './test-helpers/shared-channels.ts'
 const REPO_ROOT = join(import.meta.dir, '..')
 const SRC_DIR = join(REPO_ROOT, 'src')
 const PRINTER_PATH = join(REPO_ROOT, 'tests', 'integration', 'fixtures', 'fmk-texts.ts')
+
+describe('Test 42 stuck class/title printer', () => {
+  // Extract declarations and the actual registered constant entry, never the
+  // image-only main. Production modules arrive through the printer context.
+  const source = ts.createSourceFile('printer.ts', readFileSync(PRINTER_PATH, 'utf8'), ts.ScriptTarget.Latest, true)
+  const names = ['expectArguments', 'packageExport', 'packageFunction', 'builtString', 'constantEntry', 'commonHead', 'deliveryStuckNoticeHead']
+  const selected = source.statements.filter(s => ts.isFunctionDeclaration(s) ? names.includes(s.name?.text ?? '') :
+    ts.isVariableStatement(s) && s.declarationList.declarations.some(d => names.includes(d.name.getText(source))))
+  const declaration = source.statements.flatMap(s => ts.isVariableStatement(s) ? [...s.declarationList.declarations] : [])
+    .find(d => d.name.getText(source) === 'ENTRIES')!
+  const table = (declaration.initializer as ts.CallExpression).arguments[0] as ts.ObjectLiteralExpression
+  const classEntry = table.properties.find(p => p.name?.getText(source) === 'DELIVERY_STUCK') as ts.PropertyAssignment
+  const titleEntry = table.properties.find(p => p.name?.getText(source) === 'deliveryStuckNoticeHead')!
+  const js = ts.transpileModule(selected.map(s => s.getText(source)).join('\n'), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText
+  const fail = (...args: unknown[]) => { throw new Error(args.join(' ')) }
+  const entries = new Function('usageFail', 'fail', 'PRINTER_FAIL_EXIT', js +
+    `; return {DELIVERY_STUCK: ${classEntry.initializer.getText(source)}, deliveryStuckNoticeHead};`)(fail, fail, 1)
+  const context = { importPackageModule: async (name: string) => name === 'persona-diagnostics.ts' ? personaDiagnostics : deliveryNotices }
+
+  test('registered entries derive the current production class and title before the new remedy exists', async () => {
+    expect(selected).toHaveLength(names.length)
+    expect(ts.isShorthandPropertyAssignment(titleEntry)).toBe(true)
+    const label = await entries.DELIVERY_STUCK.print([], context)
+    const head = await entries.deliveryStuckNoticeHead.print([], context)
+    expect(label).toBe(personaDiagnostics.DELIVERY_STUCK)
+    expect(head.length).toBeGreaterThan(0)
+    // The common head ends exactly where the changing count begins, so it
+    // includes the title without copying its wording into the printer/test.
+    for (const count of [1, 2, 9]) {
+      expect(deliveryNotices.buildDeliveryStuckNotice('fixture', 'fixture', count, 0, 'mcp', 1)).toStartWith(head + count)
+    }
+    expect(head).not.toContain('fixture')
+    assertNoLeak({ label, head })
+  })
+
+  test('changed package class/title flow through instead of a fixture-owned phrase', async () => {
+    const changed = { importPackageModule: async (name: string) => name === 'persona-diagnostics.ts' ? { DELIVERY_STUCK: 'changed-class' } : {
+      buildDeliveryStuckNotice: (_persona: string, _key: string, count: number) => `changed header | ${count} body`,
+    } }
+    const label = await entries.DELIVERY_STUCK.print([], changed)
+    const head = await entries.deliveryStuckNoticeHead.print([], changed)
+    expect(label).toBe('changed-class')
+    expect(head).toBe('changed header | ')
+    assertNoLeak({ label, head })
+  })
+
+  test.each(['DELIVERY_STUCK', 'deliveryStuckNoticeHead'])('%s rejects arguments before reading a package', async name => {
+    let reads = 0
+    const unread = { importPackageModule: async () => { reads++; return {} } }
+    await expect(entries[name].print(['unexpected'], unread)).rejects.toThrow('takes no argument')
+    expect(reads).toBe(0)
+  })
+
+  test.each(['constant', 'empty', 'non-string'])('title refuses an unusable production count span: %s', async mode => {
+    const malformed = { importPackageModule: async () => ({
+      buildDeliveryStuckNotice: () => mode === 'constant' ? 'unchanging notice' : mode === 'empty' ? '' : null,
+    }) }
+    await expect(entries.deliveryStuckNoticeHead.print([], malformed)).rejects.toThrow(
+      mode === 'non-string' ? 'not a string' : 'notice count span unavailable')
+  })
+})
+
+test('covered rename resolves its case once and both actual printer call shapes accept it', async () => {
+  const source = ts.createSourceFile('printer.ts', readFileSync(PRINTER_PATH, 'utf8'), ts.ScriptTarget.Latest, true)
+  const names = ['expectArguments', 'packageExport', 'packageFunction', 'packageString', 'builtString', 'latchStrings',
+    'latchCaseArgument', 'recoveryReasonArgument', 'RECOVERY_REASON_EXPORTS', 'ROW_READS_REASON', 'POSTED_WORDS', 'latchClearedLine', 'latchRecheckRoundLine']
+  const selected = source.statements.filter(s => ts.isFunctionDeclaration(s) ? names.includes(s.name?.text ?? '') :
+    ts.isVariableStatement(s) && s.declarationList.declarations.some(d => names.includes(d.name.getText(source))))
+  const js = ts.transpileModule(selected.map(s => s.getText(source)).join('\n'), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText
+  const fail = (...args: unknown[]) => { throw new Error(args.join(' ')) }
+  const entries = new Function('usageFail', 'fail', 'PRINTER_FAIL_EXIT', js + '; return {latchClearedLine,latchRecheckRoundLine}')(fail, fail, 1)
+  const context = { importPackageModule: async (name: string) => name === 'conflict-latch.ts' ? conflictLatch : personaIdentity }
+  const home = mkdtempSync(join(process.env.HOME!, 'case-call-shapes-'))
+  try {
+    const shell = readFileSync(join(REPO_ROOT, 'tests/integration/lib/covered-regressions.sh'), 'utf8').split('\n')
+      .filter(line => /^\s*(own_case|clear_head|round_line)="\$\(bun /.test(line)).join('\n')
+    const run = spawnSync('bash', ['-c', `set -euo pipefail
+SCENARIO_FIXTURES=fixtures; COV_KEY=own; COV_NAME=own; COV_NATIVE_SESSION=native
+bun() { printf '%s\\0' "$@" >> "$HOME/calls"; printf '\\0' >> "$HOME/calls"; if [[ "$2" == LATCH_CASE_OWN_ID ]]; then printf '%s' '${conflictLatch.LATCH_CASE_OWN_ID}'; else printf built; fi; }
+${shell}`], { encoding: 'utf8', env: hostSafeChildEnv(home, { tools: ['bash'] }) })
+    expect(run.status).toBe(0); expect(run.stderr).toBe('')
+    const calls = readFileSync(join(home, 'calls'), 'utf8').split('\0\0').filter(Boolean).map(c => c.split('\0').slice(1))
+    expect(calls).toHaveLength(3)
+    expect(calls[0]).toEqual(['LATCH_CASE_OWN_ID'])
+    expect(calls[1]).toEqual(['latchClearedLine', 'own', conflictLatch.LATCH_CASE_OWN_ID, 'native', 'posted', 'LATCH_RECOVERY_REASON_ROW_GONE'])
+    expect(calls[2]).toEqual(['latchRecheckRoundLine', 'own', conflictLatch.LATCH_CASE_OWN_ID, 'STEP', 'CALL', 'ANSWER'])
+    for (const call of calls.slice(1)) {
+      const entry = entries[call[0]!]
+      const result = await entry.print(call.slice(1), context)
+      expect(typeof result).toBe('string'); expect(result.length).toBeGreaterThan(0)
+      assertNoLeak(result)
+      await expect(entry.print(call.slice(1).map((v: string) => v === conflictLatch.LATCH_CASE_OWN_ID ? 'LATCH_CASE_OWN_ID' : v), context)).rejects.toThrow('not a latch case')
+    }
+  } finally { rmSync(home, { recursive: true, force: true }) }
+})
 
 describe('test-29 Channel Stamp printer', () => {
   // Execute only these declarations, never the image-only printer entry
@@ -244,6 +340,7 @@ const MODULES: Readonly<Record<string, Readonly<Record<string, unknown>>>> = {
   'ad-config-file.ts': adConfigFile,
   'ad-error-class.ts': adErrorClass,
   'agent-director-template.ts': agentDirectorTemplate,
+  'agent-profiles.ts': agentProfiles,
   'ad-settings.ts': adSettings,
   'ad-version-gate.ts': adVersionGate,
   'backoff.ts': backoff,
@@ -2077,7 +2174,7 @@ test.each(['held-live', 'held-archived', 'form-a', 'form-b', 'late-form-a', 'lat
         `[${new Date(100 + i * 20 + j * 10).toISOString()}] [slack] ${kind}: persona="alpha" (key=alpha) source=${item.source} ${i ? 'sender' : 'chat_id'}=${JSON.stringify(i ? item.sender : item.channel)} ts=${JSON.stringify(item.ts)} sender_id=${JSON.stringify(i ? item.sender : item.user)}`))
       writeFileSync(join(state, 'server.log'), diagnostics.join('\n') + '\n')
       const shellWord = (text: string) => text.replace(/[^a-zA-Z0-9]/g, c => '\\' + c)
-      writeFileSync(shim, [parts[0], reminderParts[0]].map((text, i) => `call\t${(101 + i * 20) / 1000}\t${i + 1}\t1\tbun\tsend-keys --instance-id cscb_alpha --text ${shellWord(text)} --send-mode wait_turn`).join('\n') + '\n')
+      writeFileSync(shim, [parts[0], reminderParts[0]].map((text, i) => `call\t${(101 + i * 20) / 1000}\t${i + 1}\t1\tbun\tsend-keys --instance-id cscb_alpha --text ${shellWord(text)} --send-mode steer_turn --confirmed-delivery --caller-uuid caller --delivery-request-id request-${i + 1}`).join('\n') + '\n')
       const standard = audit.auditReceipts({ stateDir: state, key, shimLog: shim, transcripts: [path], expectedCount: 1 }, audit.readTranscripts([path], adapters), adapters)
       assert.equal(standard.items, 1); assert.equal(standard.reminders, 1)
       evidence.value(standard)
@@ -2712,3 +2809,102 @@ test('shared covered receipts require AD request identity plus the worker take-i
     assert.equal(await receiptPath(), 'stub:submitted')
   } finally { await q.stop() }
 }, true))
+
+// An upgrade can change a Bot's route: items its bridge delivered natively are
+// judged by their own exact native proof under the later covered row, while a
+// part with covered evidence keeps needing the covered proof.
+test('a covered row keeps native proof for natively delivered parts and never lets it credit a covered delivery', () => sharedPrinterControl(async ({ scratch, pkg, printer, evidence }) => {
+  const { entryValue: print } = printer
+  const f = await import(join(pkg, 'tests/test-helpers/delivery-queue.ts'))
+  const { textHash } = await import(join(pkg, 'tests/integration/fixtures/stub-submission-audit.ts'))
+  const key = 'alpha', instance = 'cscb_alpha', session = 'route-session', text = 'exact route text\n'
+  const row: { busy_send?: string, instance_id: string, session_id: string } = { busy_send: 'covered', instance_id: instance, session_id: session }
+  let hooks: any[] = []
+  printer.context.readWorkerEvidence = async () => ({ row, hooks })
+  // native: a bridge-era typed delivery (sent + transcript receipt).
+  // covered-native-receipt: a covered delivery (submitted intent, AD sighting)
+  //   whose delivered record names the native transcript take-in.
+  // covered-ad: the covered route's own get-delivery receipt.
+  // Transcripts stay outside HOME/.claude/projects, so no covered transcript
+  // binding exists: only the native branch or the stub's covered proof can credit.
+  type Mode = 'native' | 'covered-native-receipt' | 'covered-ad'
+  const scenario = async (mode: Mode, content: string, origin?: object) => {
+    const dir = mkdtempSync(join(scratch, mode + '-'))
+    const journal = f.queuePath(dir, key), log = join(dir, 'server.log'), original = join(dir, 'original.jsonl')
+    const transcript = join(dir, session + '.jsonl')
+    writeFileSync(log, '')
+    const q = evidence.methods(await f.makeQueue(dir), () => [journal].filter(existsSync))
+    try {
+      await q.accept(key, f.slackInput({ received_at: 100 }))
+      await q.append(key, f.fixedRecord(1, [text]))
+      await q.append(key, { ...f.sentRecord(1), at: 101, session_id: session, transcript_path: transcript })
+      writeFileSync(transcript, JSON.stringify({ type: 'user', uuid: 'take-1', sessionId: session, timestamp: 105,
+        ...(origin ? { origin } : {}), message: { role: 'user', content } }) + '\n')
+      if (mode !== 'native') await q.append(key, { v: 1, kind: 'submitted', seq: 1, part: 1, attempt: 2, at: 101,
+        caller_uuid: 'caller', delivery_request_id: 'delivery', instance_id: instance, session_id: session })
+      const ad = { launch_token: 'launch', session_id: session, evidence_kind: 'sighting' }
+      await q.append(key, mode === 'native' ? { ...f.deliveredRecord(1, 110), receipt: { path: transcript, uuid: 'take-1' } }
+        : mode === 'covered-native-receipt' ? { ...f.deliveredRecord(1, 110), receipt: { path: transcript, uuid: 'take-1' }, ad }
+        : { ...f.deliveredRecord(1, 110), receipt: { path: 'agent-director:get-delivery', uuid: 'delivery' }, ad })
+      evidence.files(transcript)
+      writeFileSync(original, await print('sharedQueueSnapshot', [journal])); evidence.files(original)
+      const view = JSON.parse(await print('sharedQueueReceipts', [key, log, journal, original]))
+      return [view.complete, view.progress]
+    } finally { await q.stop() }
+  }
+  // A bridge-era native delivery: complete under the covered row, by its exact take-in only.
+  assert.deepEqual(await scenario('native', text), [true, 1])
+  assert.deepEqual(await scenario('native', 'wrong body'), [false, 0])
+  // The same native evidence under an uncovered row is unchanged.
+  row.busy_send = undefined
+  assert.deepEqual(await scenario('native', text), [true, 1])
+  assert.deepEqual(await scenario('native', 'wrong body'), [false, 0])
+  // A covered delivery without the covered proof stays incomplete, even with
+  // an exact native take-in (plain or task-notification) its record names.
+  row.busy_send = 'covered'
+  hooks = []
+  const notification = { kind: 'task-notification', producer: 'session-task' }
+  for (const mode of ['covered-native-receipt', 'covered-ad'] as const) {
+    assert.deepEqual(await scenario(mode, text), [false, 0], mode)
+    assert.deepEqual(await scenario(mode, text, notification), [false, 0], mode + ' task-notification')
+  }
+  // With the covered proof the covered route completes, as before.
+  const stubTake = { command: 'submitted', event: 'none', text_hash: textHash(text), instance_id: instance, session_id: session, at: '0.105' }
+  hooks = [stubTake, { ...stubTake, command: 'ordinary-receipt', at: '0.106' }]
+  assert.deepEqual(await scenario('covered-ad', text), [true, 1])
+}, true))
+
+
+// The /tests image tree has no native client installation. Metadata printing
+// must not execute the host-oriented versions helper or load its imports.
+test.each(['valid', 'missing', 'expression', 'malformed', 'duplicate'])('historical release printer with no /tests node_modules: %s', async mode => {
+  const root = mkdtempSync(join(process.env.HOME!, 'historical-release-layout-'))
+  const fixtureDir = join(root, 'tests/integration/fixtures'), helperDir = join(root, 'tests/test-helpers')
+  mkdirSync(fixtureDir, { recursive: true }); mkdirSync(helperDir, { recursive: true })
+  const source = readFileSync(PRINTER_PATH, 'utf8')
+  const ast = ts.createSourceFile('printer.ts', source, ts.ScriptTarget.Latest, true)
+  const body = ast.statements.filter(n => ts.isImportDeclaration(n) || ts.isFunctionDeclaration(n) || ts.isVariableStatement(n) ||
+    ts.isInterfaceDeclaration(n) || ts.isTypeAliasDeclaration(n) || ts.isClassDeclaration(n)).map(n => n.getText(ast)).join('\n')
+    .replace('process.exit(code)', 'throw new Error(reason)')
+  const original = readFileSync(join(REPO_ROOT, 'tests/test-helpers/agent-director-versions.ts'), 'utf8')
+  const line = original.match(/^export const PRE_AGENT_DELIVERY_AD_COMMIT = .+$/m)![0]
+  const literal = line.match(/'([^']+)'/)![1]!
+  let versions = original
+  if (mode === 'missing') versions = versions.replace(line, '')
+  if (mode === 'expression') versions = versions.replace(line, `export const PRE_AGENT_DELIVERY_AD_COMMIT = String('${literal}')`)
+  if (mode === 'malformed') versions = versions.replace(line, "export const PRE_AGENT_DELIVERY_AD_COMMIT = 'invalid'")
+  if (mode === 'duplicate') versions += '\n' + line + '\n'
+  writeFileSync(join(helperDir, 'agent-director-versions.ts'), versions)
+  const file = join(fixtureDir, 'printer.ts')
+  writeFileSync(file, body + '\nexport { entryValue };\n')
+  try {
+    expect(existsSync(join(root, 'node_modules'))).toBe(false)
+    const printer = await import(file)
+    if (mode === 'valid') {
+      const actual = JSON.parse(await printer.entryValue('preAgentDeliveryRelease', []))
+      const value = (name: string) => original.match(new RegExp(`^export const ${name} = '([^']+)'$`, 'm'))![1]
+      expect(actual).toEqual({ version: value('PRE_AGENT_DELIVERY_AD_VERSION'), commit: value('PRE_AGENT_DELIVERY_AD_COMMIT'),
+        binary_sha256: value('PRE_AGENT_DELIVERY_AD_BINARY_SHA256'), admin_sha256: value('PRE_AGENT_DELIVERY_AD_ADMIN_SHA256'), installer_sha256: value('PRE_AGENT_DELIVERY_AD_INSTALLER_SHA256') })
+    } else await expect(printer.entryValue('preAgentDeliveryRelease', [])).rejects.toThrow('historical release metadata PRE_AGENT_DELIVERY_AD_COMMIT')
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})

@@ -163,6 +163,7 @@ export interface ThreadMemoryReportingDeps {
 /** Synchronous observers: neither a sink nor a logger can interrupt a store. */
 export function createThreadMemoryReporting(deps: ThreadMemoryReportingDeps) {
   let lossNumber = 0
+  const initialLossClaims = new Set<string>()
   // One shared file has one log series, independent of every persona life
   // (including a real persona named "all"). No fake persona episode owns it.
   let sealFailed = false, closed = false
@@ -201,11 +202,16 @@ export function createThreadMemoryReporting(deps: ThreadMemoryReportingDeps) {
   }
   function changed(finding: ThreadMemorySealFinding): void {
     const { key } = finding
-    if (!active(key)) return
     if (finding.case === 'own-post-joins-lost') {
+      // Both live seal events and startup replay enter here. Claim before loss
+      // creates an episode, and retain the claim through refusal and teardown.
+      if (initialLossClaims.has(key)) return
+      initialLossClaims.add(key)
+      if (!active(key) || !deps.persona(key)) return
       loss(key, { threads: finding.threads, messages: [] }, 'seal-loss')
       return
     }
+    if (!active(key)) return
     if (deps.episodes.begin(key, THREAD_MEMORY_CHANGED_WHILE_STOPPED) === 'closed') return
     const channels = deps.threadHybridChannels(key)
     post(key, THREAD_MEMORY_CHANGED_WHILE_STOPPED,
@@ -276,8 +282,7 @@ export function createThreadMemoryReporting(deps: ThreadMemoryReportingDeps) {
   function sealEvent(event: ThreadMemorySealEvent): void {
     if (closed || deps.episodes.isClosed()) return
     switch (event.type) {
-      case 'changed-while-stopped': changed(event); return
-      case 'own-post-joins-lost': return // Replayed only through startupFindings.
+      case 'changed-while-stopped': case 'own-post-joins-lost': changed(event); return
       case 'seal-read-failed': case 'seal-invalid': log(buildThreadMemorySealUnreadableLine(event.path, event.error)); return
       case 'seal-write-failed': {
         if (sealFailed) return

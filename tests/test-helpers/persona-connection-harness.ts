@@ -1,4 +1,5 @@
-import { supportedPersonaFor } from './persona-config.ts'
+import { supportedPersonaFor, makeMultiPersonaConfig, type PersonaSpec } from './persona-config.ts'
+import { isSupportedPersona, type Persona, type PersonaConfig } from '../../src/config.ts'
 /**
  * test-helpers/persona-connection-harness.ts — Personas on the real
  * connection manager, with the server's connection seams built from the
@@ -45,7 +46,6 @@ import { relative } from 'node:path'
 
 import type { WebClient } from '@slack/web-api'
 
-import type { Persona, PersonaConfig } from '../../src/config.ts'
 import {
   createPersonaConnectionManager,
   type PersonaConnectionManager,
@@ -57,7 +57,6 @@ import { PersonaSlackTokens } from '../../src/persona-credentials.ts'
 import type { PersonaSerialize } from '../../src/persona-serializer.ts'
 import type { SlackBotIdentity } from '../../src/persona-slack-validation.ts'
 import { createPersonaClientLookup, createPersonaIdentityLookup } from '../../src/persona-start.ts'
-import { makeMultiPersonaConfig, type PersonaSpec } from './persona-config.ts'
 import { makeStubSlackFactory, type StubSlack, type StubSlackFactory, type StubSlackOptions } from './slack-stub.ts'
 import { createFakeClock, type FakeClock } from './fake-clock.ts'
 import { APP_TOKEN_PREFIX, BOT_TOKEN_PREFIX, LEAK_SENTINEL, fakeToken, writeCredentialsFile } from './credentials.ts'

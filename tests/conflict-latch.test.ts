@@ -1,7 +1,9 @@
+import { confirmedPendingReads } from './test-helpers/confirmed-pending-reads.ts'
 import { noticePost } from './test-helpers/server-post.ts'
-import type { RecoveryStubVerb } from './test-helpers/recovery-harness.ts'
+import { type RecoveryStubVerb, callCounts, callCountsSince, callsBeforeSequenceKill, collided, conditionEndedLine, conditionRecoveryLine, expectLostMessageReports, expectPendingOnlyWatch, killFailureLines, makeRecoveryHarness, pastSampleGrace, personaCallCounts, personaOf, personaRow, putAtRestartCap, recheckAtCapLinesOf, recordCallOrder, retryNow, reuseSpawnOf, scriptSequenceKillFailure, startSequenceHeldAtRun, unclassifiedEndedLine, unclassifiedLines, unclassifiedStartedLine, type RecoveryHarness, type RecoveryHarnessOptions, type RecoveryStubScript, type RecoveryTimedCall } from './test-helpers/recovery-harness.ts'
 import { CLEAR_LATCH_ROUTE, handleClearLatch } from '../src/clear-latch.ts'
-import { latchClearRestartResetFailedLine, sweepDeadTmuxChannel, type LatchClearSequenceAnswer } from '../src/session-manager.ts'
+import { killPersonaInstance, latchClearRestartResetFailedLine, reconnectMcpWithCause, setPersonaEligibilityQuery, sweepDeadTmuxChannel, type LatchClearSequenceAnswer, COLLISION_GET_SITE, LATCH_CLEAR_SEQUENCE_FIND_MISSING_REFUSED, LATCH_CLEAR_SEQUENCE_NOT_APPLIED, LATCH_CLEAR_SEQUENCE_NOT_LATCHED, LATCH_CLEAR_SEQUENCE_RETRIED, LATCH_CLEAR_SEQUENCE_RETRY_FAILED, LATCH_RECHECK_AT_CAP, OWN_ROW_READ_ROW, OWN_ROW_STATUS_LATCHED, OWN_ROW_STATUS_STATE, SPAWN_ACTION_RETRYING, _resetConfiguredPersonaQuery, _resetNotConnectedEpisodes, isLaunchInFlight, latchClearClearFailedLine, latchClearFindMissingRefusedLine, latchClearNotAppliedLine, latchClearNotRunInTurnLine, latchClearRelatchedAfterFindMissingLine, latchClearRelatchedBeforeRunLine, latchClearRetryAnsweredLine, latchClearRetryAtOnceLineHead, latchClearRetryFailedLine, latchClearRunFailedLine, latchEntryQueryFailedLine, latchOnRestartKillOutcome, latchRecheckAtCapLine, latchRecheckCollisionNoInformationLine, latchRecheckUnmatchedLine, latchedLaunchSkipLine, latchedNoArmPendingRowLine, oldLifeHoldLaunchLine, readPersonaOwnPane, readPersonaOwnRow, readPersonaOwnRowStatus, reconcileOrphans, runLatchClearSequence, setConfiguredPersonaQuery, setSessionNotifier, setStuckLaunchEpisodes, type LatchClearSequenceDeps, type OwnRowReadSite } from '../src/session-manager.ts'
+import { refusedPersona, makeMultiPersonaConfig } from './test-helpers/persona-config.ts'
 import { MCP_SERVER_NAME } from '../src/config.ts'
 import { buildPersonaAgentArgs } from '../src/agent-director-template.ts'
 import { observeRunningAgentRow } from '../src/running-agent.ts'
@@ -247,7 +249,6 @@ import {
 } from '../src/restart.ts'
 import { ROW_READ_LAUNCH_START_NOT_RECORDED, ROW_READ_NO_DECISION, decideOwnRowRead, type RowReadRow } from '../src/row-read-rules.ts'
 import { _buildIsSessionAliveAdapter } from '../src/server.ts'
-import { COLLISION_GET_SITE, LATCH_CLEAR_SEQUENCE_FIND_MISSING_REFUSED, LATCH_CLEAR_SEQUENCE_NOT_APPLIED, LATCH_CLEAR_SEQUENCE_NOT_LATCHED, LATCH_CLEAR_SEQUENCE_RETRIED, LATCH_CLEAR_SEQUENCE_RETRY_FAILED, LATCH_RECHECK_AT_CAP, OWN_ROW_READ_ROW, OWN_ROW_STATUS_LATCHED, OWN_ROW_STATUS_STATE, SPAWN_ACTION_RETRYING, _resetConfiguredPersonaQuery, _resetNotConnectedEpisodes, isLaunchInFlight, latchClearClearFailedLine, latchClearFindMissingRefusedLine, latchClearNotAppliedLine, latchClearNotRunInTurnLine, latchClearRelatchedAfterFindMissingLine, latchClearRelatchedBeforeRunLine, latchClearRetryAnsweredLine, latchClearRetryAtOnceLineHead, latchClearRetryFailedLine, latchClearRunFailedLine, latchEntryQueryFailedLine, latchOnRestartKillOutcome, latchRecheckAtCapLine, latchRecheckCollisionNoInformationLine, latchRecheckUnmatchedLine, latchedLaunchSkipLine, latchedNoArmPendingRowLine, oldLifeHoldLaunchLine, readPersonaOwnPane, readPersonaOwnRow, readPersonaOwnRowStatus, reconcileOrphans, runLatchClearSequence, setConfiguredPersonaQuery, setSessionNotifier, setStuckLaunchEpisodes, type LatchClearSequenceDeps, type OwnRowReadSite } from '../src/session-manager.ts'
 import { REDACTED_TOKEN_PLACEHOLDER } from '../src/slack-log-redaction.ts'
 import { escapeSlackControlCharacters } from '../src/slack-text-escape.ts'
 import {
@@ -389,38 +390,7 @@ import {
   type PendingRowModelOptions
 } from './test-helpers/pending-row-model.ts'
 import { posts } from './test-helpers/permission-relay-harness.ts'
-import { makeMultiPersonaConfig } from './test-helpers/persona-config.ts'
 import { makeNotifierHarness } from './test-helpers/persona-notifier.ts'
-import {
-  callCounts,
-  callCountsSince,
-  callsBeforeSequenceKill,
-  collided,
-  conditionEndedLine,
-  conditionRecoveryLine,
-  expectLostMessageReports,
-  expectPendingOnlyWatch,
-  killFailureLines,
-  makeRecoveryHarness,
-  pastSampleGrace,
-  personaCallCounts,
-  personaOf,
-  personaRow,
-  putAtRestartCap,
-  recheckAtCapLinesOf,
-  recordCallOrder,
-  retryNow,
-  reuseSpawnOf,
-  scriptSequenceKillFailure,
-  startSequenceHeldAtRun,
-  unclassifiedEndedLine,
-  unclassifiedLines,
-  unclassifiedStartedLine,
-  type RecoveryHarness,
-  type RecoveryHarnessOptions,
-  type RecoveryStubScript,
-  type RecoveryTimedCall
-} from './test-helpers/recovery-harness.ts'
 import { confirmValues, freshStartLinesIn, startLabelsIn, startLabelsOf, type StartValues } from './test-helpers/start-values.ts'
 
 
@@ -2478,6 +2448,30 @@ const NOT_CONFIGURED_ENTRIES: ReadonlyArray<readonly [string, LatchEntryRun, () 
   ],
 ]
 
+describe('CR1-1: Refused Bot service fences are independent of latch configuration', () => {
+  const routes: ReadonlyArray<readonly [string, (key: string) => Promise<unknown>]> = [
+    ['get', key => readPersonaOwnRow(key, { site: 'refused configuration test', what: 'get' })],
+    ['status', key => readPersonaOwnRowStatus(key, { site: 'refused configuration test', what: 'status' })],
+    ['pane', key => readPersonaOwnPane(key, { nLines: PROBE_PANE_READ_LINES, lastRead: latchRowStateRead('waiting'), site: 'refused configuration test' })],
+    ['attempt kill', key => killPersonaInstance(key, { context: 'attempt' })],
+    ['reconnect', key => reconnectMcpWithCause(key, latchRowStateRead('waiting'))],
+  ]
+  const cases = routes.flatMap(([route, run]) => (['answered configuration', 'throwing configuration', 'throwing eligibility'] as const)
+    .map(query => ({ route, run, query })))
+
+  test.each(cases)('$route makes no AD call with $query', async ({ run, query }) => {
+    const h = makeRecoveryHarness()
+    harnesses.push(h)
+    const key = h.keys[0]!
+    h.script({ getResult: personaRow(h, key, { state: 'waiting' }) })
+    h.config.personas[0] = refusedPersona(personaOf(h, key))
+    if (query === 'throwing configuration') setConfiguredPersonaQuery(() => { throw new Error('latch configuration unavailable') })
+    if (query === 'throwing eligibility') setPersonaEligibilityQuery(() => { throw new Error('service eligibility unavailable') })
+    await run(key)
+    expect(personaCallCounts(h, key)).toEqual({})
+  })
+})
+
 describe('a CONFLICT or an UNUSABLE NAME met for a persona no longer in the applied configuration sets no latch, posts nothing and writes no startup-errors entry, with one line naming the persona, the case and the refused operation; a configured persona beside it latches (recovery harness)', () => {
   const CASES = NOT_CONFIGURED_ENTRIES.flatMap(([entry, run, conflictRow, unusableRow]) => [
     [entry, 'a CONFLICT', run, (): Error => conflictRow().build(), (): LatchCase => conflictRow().latchCase, REFUSED_OPERATION_NEXT_CHECK_OR_RECOVERY],
@@ -2903,6 +2897,7 @@ describe('a CONFLICT or UNUSABLE NAME at the reconnect\'s send-keys holds P, and
     expect(qCalls).toEqual([...Q_CALLS_ON_EVERY_PATH])
     expect(tick.qCalls).toEqual({ statusCalls: 1 })
     h.script(collided(h, personaOf(h, q), { state: 'waiting' }))
+    h.connectOnNextEnter(q)
     expect(await h.launch(q)).toEqual({ key: q, action: 'reconnected' })
     expect(h.stub.calls.sendKeysCalls.filter((call) => call.instance_id === personaInstanceId(q))).toEqual([
       { instance_id: personaInstanceId(q), text: `/mcp reconnect ${MCP_SERVER_NAME}`, no_enter: true },
@@ -3406,7 +3401,7 @@ const LAUNCH_START_ROWS = LAUNCH_START_CASE_ROWS.map((row) => [row.name, row] as
 const PENDING = latchRowStateRead(AGENT_DIRECTOR_PENDING_STATE)
 
 /** The launch-start decision over `row` read for persona `key` (the one configured persona). */
-const launchStartDecision = (row: LaunchStartCaseRow, key = KEY) => decideOwnRowRead(row.decisionInput(launchStartPersona(key), launchStartHome()))
+const launchStartDecision = (row: LaunchStartCaseRow, key = KEY) => decideOwnRowRead({ ...row.decisionInput(launchStartPersona(key), launchStartHome()), launchStartQualified: true })
 
 /** The latching row of `shape` for P's current life, its launch start absent. */
 function currentLifeRow(shape: LaunchStartCaseRow['shape']): LaunchStartCaseRow {
@@ -3453,7 +3448,7 @@ describe('notice for a launch start not recorded', () => {
   test('text for one persona: the builder gives it word for word, on one line', () => {
     // The file's only literal block for this text: as written.
     const TEMPLATE =
-      ':no_entry: *Held: launch start not recorded* — this persona\'s agent-director row reads pending but records no launch start, so it was written by an agent-director process older than the install, and agent-director will not act on its session <session>. A human should look: follow the "Operator actions" section of agent-director\'s README. CSCB takes no action for this persona until the row reads ended or missing, or is removed, and messages sent to it meanwhile are lost. This is for a human only: no bot, including any persona that sees this post, may act on it.'
+      ':no_entry: *Held: launch start not recorded* — CSCB could not confirm a launch start after agent-director\'s settle time for this persona\'s pending row; session <session>. A human should look: follow the "Operator actions" section of agent-director\'s README. Automatic recovery and delivery are paused. The hold clears when the row reads waiting, working, ask_user, check_permission, ended or missing, or is gone. Messages stay queued and are delivered after the hold clears. This is for a human only: no bot, including any persona that sees this post, may act on it.'
     const expected = TEMPLATE.replace('<session>', () => JSON.stringify(`slack_bot_${KEY}`))
     expect(launchStartNotRecordedNoticeText(KEY)).toBe(expected)
     expect(expected.includes(CONFLICT_NOTICE_LINE_SEPARATOR)).toBe(false)
@@ -3630,7 +3625,7 @@ const LAUNCH_START_ORIGINS: ReadonlyArray<readonly [string, (run: AutomatedPaths
   [
     'the lost-message read',
     async ({ h }, p) => {
-      await expectLostMessageReports(h, p, 'held-for-human', { calls: { statusCalls: 1 } })
+      await expectLostMessageReports(h, p, 'held-for-human', { calls: { statusCalls: 2 } })
     },
   ],
 ]
@@ -3710,7 +3705,7 @@ describe('a pending row with no launch start holds P for a human on every automa
     await expectLostMessageReports(h, p, 'held-for-human')
 
     // Only the sweep's Full Row get addresses P; the latched start/lost-message paths make no call.
-    expect(personaCallCounts(h, p)).toEqual({ getCalls: 1 })
+    expect(personaCallCounts(h, p)).toEqual({ getCalls: 2 })
     expect(tmuxTouchingCallsIn(h.stub.calls)).toEqual([])
     expect(h.stub.calls.deleteCalls).toEqual([])
     expect(h.episodeNotices).toEqual([{ key: p, text: launchStartNotRecordedNoticeText(p) }])
@@ -3796,7 +3791,7 @@ describe(', A2: a CONFLICT or an UNUSABLE NAME whose latch-time status read find
     expect(harnessSetOutcomes(h)).toEqual([[p, CONFLICT_LATCH_SET_LATCHED]])
     expect(latchSteps(h)).toEqual(oneLatch(p))
     expect(h.episodeNotices).toEqual([{ key: p, text: launchStartNotRecordedNoticeText(p) }])
-    expect(personaCallCounts(h, p)).toEqual({ spawnCalls: 1, statusCalls: 1 })
+    expect(personaCallCounts(h, p)).toEqual({ spawnCalls: 1, statusCalls: 2 })
     expect([h.notices, getFailureCount(p), h.latch.isLatched(q)]).toEqual([[], 0, false])
   })
 })
@@ -3921,7 +3916,7 @@ describe('a message lost for P whose row reads pending with no launch start (rec
 
   test('with nothing latched, the message\'s one status read latches P and the accepted message stays queued with no intake notice or restart; one episode post; Q makes its own row read', async () => {
     const { h, p, q } = makeLostRun(pNoLaunchStartStatus)
-    await expectLostMessageReports(h, p, 'held-for-human', { calls: { statusCalls: 1 } })
+    await expectLostMessageReports(h, p, 'held-for-human', { calls: { statusCalls: 2 } })
     expect(posts(h.slack(p))).toEqual([])
     expect(h.latch.record(p)).toEqual(launchStartRecord(p))
     expect(h.episodeNotices).toEqual([{ key: p, text: launchStartNotRecordedNoticeText(p) }])
@@ -4150,10 +4145,10 @@ describe('the live-row sequence\'s own latches: a kill CONFLICT or UNUSABLE NAME
   ] as const)('a provenance_conflict note at %s: P latches "conflicting labels" with the note latch\'s refused operation, one post; the sequence stops for the latch with no further call and nothing armed', async (_label, before, calls) => {
     const { h, p } = makeSequenceRun()
     h.script({
-      getQueue: [
+      getQueue: confirmedPendingReads([
         ...Array.from({ length: before }, () => cannedOk<GetResult>(personaRow(h, p))),
         cannedOk<GetResult>(personaRow(h, p, { liveness_note: provenanceNote })),
-      ],
+      ]),
     })
     const order = recordCallOrder(h)
 
@@ -4184,7 +4179,7 @@ describe('the live-row sequence\'s own latches: a kill CONFLICT or UNUSABLE NAME
 
     const outcome = await h.runSequence(p, { lastReadState: AGENT_DIRECTOR_PENDING_STATE, entryStep: LIVE_ROW_SEQUENCE_ENTRY_GET })
 
-    expect(order).toEqual(['get'])
+    expect(order).toEqual(['get', 'get'])
     expect(outcome).toEqual({ kind: LIVE_ROW_OUTCOME_STOPPED, reason: LIVE_ROW_STOP_LATCHED, runs: 0, kills: 0, judgedRuns: 0 })
     // No wait was armed: no timer fired or is pending on the clock.
     expect([h.clock.firedCount(), h.clock.pendingCount()]).toEqual([0, 0])
@@ -4463,7 +4458,7 @@ describe('the not-resumable step\'s re-read latches (recovery harness)', () => {
 
     expect(await h.launch(p)).toEqual({ key: p, action: 'latched' })
 
-    expect(order).toEqual(LADDER_TO_REREAD)
+    expect(order).toEqual([...LADDER_TO_REREAD, 'get'])
     expectLatchedOnce(h, p, q, launchStartRecord(p), launchStartNotRecordedNoticeText(p))
   })
 })
@@ -4837,7 +4832,7 @@ describe('the latch re-check by row of the case table: one read, then exactly th
       const round = await recheckRound(h, p)
       const label = `${entry.name}${answer === undefined ? '' : `, ${answer.name}`}`
       // One interval after the previous round (or the latch); its read, then exactly its call.
-      expect([label, round.at - previous, round.verbs]).toEqual([label, LATCH_RECHECK_INTERVAL_MS, [row.recheck.readVerb, ...recheckCallMethods(entry)]])
+      expect([label, round.at - previous, round.verbs]).toEqual([label, LATCH_RECHECK_INTERVAL_MS, [row.recheck.readVerb, ...(row.noLaunchStart && entry.reading.kind === RECHECK_READING_STATE && entry.reading.state === AGENT_DIRECTOR_PENDING_STATE ? [row.recheck.readVerb] : []), ...recheckCallMethods(entry)]])
       const params = recheckCallParams(entry, p)
       if (params !== undefined) expect([label, model.calls.at(-1)?.params]).toEqual([label, params])
       if (launch === RECHECK_CALL_REUSE_SPAWN || launch === RECHECK_CALL_PLAIN_SPAWN) {
@@ -4853,6 +4848,8 @@ describe('the latch re-check by row of the case table: one read, then exactly th
     const last = row.recheck.entries.find((entry) => entry.decision.call === RECHECK_CALL_RESTART_DECISION) ?? row.recheck.entries.find((entry) => entry.decision.clear !== undefined)
     if (last !== undefined) {
       scriptRecheckReading(model, row.recheck.readVerb, last)
+      // A step-1 clear also hands its waiting row to ordinary recovery.
+      h.connectOnNextEnter(p)
       const round = await recheckRound(h, p)
       expect(round.verbs.slice(0, 1 + recheckCallMethods(last).length)).toEqual([row.recheck.readVerb, ...recheckCallMethods(last)])
       expect([h.latch.isLatched(p), h.latchRecheck.isArmed(p), h.latchRecheck.pendingTimers()]).toEqual([false, false, 0])
@@ -5301,7 +5298,7 @@ describe('an answer that gives a re-check no information keeps the latch and sta
     const { h, p } = latchForRecheck(rowOf(), { state: AGENT_DIRECTOR_PENDING_STATE, launchStartedAt: SAMPLE_LAUNCH_START_NONE })
     const readVerb = h.latch.record(p)?.latchCase === LATCH_CASE_CONFLICTING_LABELS ? 'get' : 'status'
     const round = await recheckRound(h, p)
-    expect(round.verbs).toEqual([readVerb])
+    expect(round.verbs).toEqual([readVerb, readVerb])
     expect(h.latch.record(p)).toEqual(launchStartRecord(p))
     expect(h.episodeNotices.map((notice) => notice.text).slice(1)).toEqual([launchStartNotRecordedNoticeText(p)])
   })
@@ -5364,7 +5361,7 @@ describe('the round line names step 1\'s outcome and the call: a spawn latch\'s 
   test('a step-1 read that relatches P with another case: one round line naming the case it had, step=not-decided and no call', async () => {
     const { h, p, record } = latchForRecheck(statusOnlyRow(), { state: AGENT_DIRECTOR_PENDING_STATE, launchStartedAt: SAMPLE_LAUNCH_START_NONE })
     const round = await recheckRound(h, p)
-    expect(round.verbs).toEqual(['status'])
+    expect(round.verbs).toEqual(['status', 'status'])
     expect(h.latch.record(p)).toEqual(launchStartRecord(p))
     const lines = roundLinesOf(h, p)
     expect(lines).toHaveLength(1)
@@ -5878,6 +5875,7 @@ describe('a clear by step 1 or by a "launch start not recorded" row read finishe
     if (row.probeDropped) expect(h.latchSet.setProbeDropped(p)).toBe(true)
     const record = h.latch.record(p)!
     scriptRecheckReading(model, row.recheck.readVerb, entry)
+    if (pendingRowOfRecheckReading(entry.reading)?.state === 'waiting') h.connectOnNextEnter(p)
     const watched = watchCalls(h, p)
     const from = h.timedCalls.length
 
@@ -6042,12 +6040,13 @@ describe('the cleared probe\'s find-missing and single retry: a refused run hold
     // This latch belongs to the known Claude row; the retry only reads its status.
     observeRunningAgentRow(p, model.getRow())
     model.scriptReadPane(answer.answer())
+    const retry = expectedClearedProbeRetry(record.refusedOperation, entry.reading, false)
+    if (retry === RECHECK_CALL_RESTART_DECISION && pendingRowOfRecheckReading(entry.reading)?.state === 'waiting') h.connectOnNextEnter(p)
     const watched = watchCalls(h, p)
     const from = h.timedCalls.length
 
     await h.advanceToRecheck()
 
-    const retry = expectedClearedProbeRetry(record.refusedOperation, entry.reading, false)
     const verbs: string[] = personaCallsFrom(h, p, from).map((call) => call.verb)
     const first = retry === RECHECK_CALL_RESTART_DECISION ? 'status' : LAUNCH_CALL_METHOD[retry]!
     const expected = [row.recheck.readVerb, 'readPane', 'findMissing', ...guardedLaunchCalls(first)]
@@ -6765,6 +6764,7 @@ describe('the clear by hand (clear-latch): in P\'s serializer turn, one "cleared
   ] as const)('behind a running re-check round, a clear by hand waits for the round and the run it owes; %s', async (_label, state, expected) => {
     const { h, p, model, record } = latchForRecheck(anotherStoreResumeRow(), { state: LIVENESS_DEAD_ROW_ENDED })
     model.setState(state)
+    if (state === 'waiting') h.connectOnNextEnter(p)
     // Hold the round's step-1 status read of P's row.
     const gate = Promise.withResolvers<void>()
     const reached = Promise.withResolvers<void>()
@@ -6840,6 +6840,7 @@ describe('the clear by hand (clear-latch): in P\'s serializer turn, one "cleared
 
   test('a provenance_conflict note the bypassing run removes does not relatch P: the post-run get reads no note, one recovery post, and P retried at once', async () => {
     const { h, p, model, record } = latchWithNote(PENDING_ROW_FIND_MISSING_REMOVES_NOTE)
+    h.connectOnNextEnter(p)
     const from = h.timedCalls.length
     expect(await h.latchRecheck.clearByHand(p)).toBe(true)
     await settleClearJob(h, p)
@@ -7062,3 +7063,29 @@ function watchCalls(h: RecoveryHarness, key: string, verbs: readonly RecoveryStu
   }
   return seen
 }
+
+
+describe('ordinary observation latch ownership', () => {
+  test.each(['get', 'status'] as const)('%s cannot clear a replacement launch-start episode', async via => {
+    const h = makeRecheckHarness(), key = h.keys[0]!
+    h.latchSet.setLaunchStartNotRecorded(key, PENDING)
+    const first = h.latch.record(key)
+    const replaceEpisode = (): void => {
+      h.latchSet.set(key, { latchCase: LATCH_CASE_CONFLICTING_LABELS, refusedOperation: REFUSED_OPERATION_NONE,
+        rowState: PENDING, sessionName: personaTmuxSessionName(key) })
+      h.latchSet.setLaunchStartNotRecorded(key, PENDING)
+    }
+    h.script(via === 'get'
+      ? { getFn: () => { replaceEpisode(); return personaRow(h, key, { state: 'working' }) } }
+      : { statusFn: () => { replaceEpisode(); return cannedStatusResult({ state: 'working' }) } })
+    if (via === 'get') await readPersonaOwnRow(key, { site: 'episode ownership', what: via })
+    else await readPersonaOwnRowStatus(key, { site: 'episode ownership', what: via })
+    await h.clock.flush()
+    expect(h.latch.record(key)).not.toBe(first)
+    expect(h.latch.record(key)?.latchCase).toBe(LATCH_CASE_LAUNCH_START_NOT_RECORDED)
+    expect(h.latchRecheck.isArmed(key)).toBe(true)
+    expect(h.episodeNotices).toHaveLength(3)
+    expect(h.episodeNotices.at(-1)?.text).toBe(launchStartNotRecordedNoticeText(key))
+    expect(h.stub.callCount()).toBe(1)
+  })
+})

@@ -1064,6 +1064,8 @@ export function createThreadMemory(options: ThreadMemoryOptions): ThreadMemory {
       delete j.compactionWitness
       let bytes: Buffer
       try { bytes = io.read(pathFor(key)) } catch (error) {
+        options.seal?.judgeFirstRead(key, { kind: (error as NodeJS.ErrnoException).code === 'ENOENT' && !wasUnknown ? 'absent' : 'unreadable' })
+        if (!workAllowed(key) || !owns(key, j)) return 'unreadable'
         if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
           if (retry) { j.missing = true; j.readable = false; return 'missing' }
           if (!wasUnknown) { j.exists = false; j.readable = true; return 'read' }
@@ -1085,6 +1087,10 @@ export function createThreadMemory(options: ThreadMemoryOptions): ThreadMemory {
         if (record.kind === 'join') advancePast(key, record.at)
         records.push(record)
       }
+      // Judge the original bytes before quarantine/truncation, creation or replay.
+      options.seal?.judgeFirstRead(key, !header && !records.length ? { kind: 'not-created' }
+        : { kind: 'read', storeId: header?.storeId, lastRecordNumber: highWater })
+      if (!workAllowed(key) || !owns(key, j)) return 'unreadable'
       try {
         if (damaged.length) {
           startId ??= new Date(now()).toISOString().replace(/:/g, '-')
@@ -1515,6 +1521,7 @@ export function createThreadMemory(options: ThreadMemoryOptions): ThreadMemory {
   async function remove(key: string): Promise<ThreadMemoryWriteResult> {
     pathFor(key)
     if (options.canRemove?.(key) === false) return { kind: 'kept' }
+    options.seal?.forgetInitialJudgment(key)
     const j = journals.get(key)
     forgotten.add(key); journals.delete(key); pendingJoins.delete(key)
     if (j) maintenanceWaits.get(j)?.()
@@ -1635,8 +1642,7 @@ export function createThreadMemory(options: ThreadMemoryOptions): ThreadMemory {
         try { fs.lstatSync(pathFor(key)) } catch (error) { absent = (error as NodeJS.ErrnoException).code === 'ENOENT' }
       }
       if (!absent) readKey(key)
-      const loaded = journals.get(key)
-      if (loaded) options.seal?.judgeFirstRead(key, journalFact(loaded))
+      else options.seal?.judgeFirstRead(key, { kind: 'absent' })
       await activateKey(key)
       api.retryPendingJoins(key)
     },
@@ -1651,7 +1657,6 @@ export function createThreadMemory(options: ThreadMemoryOptions): ThreadMemory {
         if (j.missing) return 'missing'
         const result = readKey(key, true, false)
         if (result !== 'read') return result
-        options.seal?.judgeFirstRead(key, journalFact(j))
         replay(key, j)
         event({ type: 'read', key, path: pathFor(key), firstSuccessfulRead: true })
         return 'read'
@@ -1791,6 +1796,7 @@ export function createThreadMemory(options: ThreadMemoryOptions): ThreadMemory {
     flush(key) { const j = journals.get(key); return j ? serial(key, () => saveKept(key, j)) : Promise.resolve({ kind: 'cancelled' }) },
     compact,
     forget(key) {
+      options.seal?.forgetInitialJudgment(key)
       const j = journals.get(key)
       forgotten.add(key); journals.delete(key); pendingJoins.delete(key); sealJoinSaves(key)
       if (j) maintenanceWaits.get(j)?.()

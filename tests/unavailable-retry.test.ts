@@ -1,4 +1,7 @@
 import { observeRunningAgentRow, runningAgentProfileOf } from '../src/running-agent.ts'
+import { readPersonaOwnRow, readPersonaOwnRowStatus, _resetConfigDirFs, _setConfigDirFs, isLaunchInFlight, KILL_CONTEXT_TEARDOWN, killPersonaInstance, launchSession, noteOldLifeRowRead, OLD_LIFE_ROW_READ_STATE, reconcileOrphans, retryPersonaKill, SEQUENCE_WAITING_CAUSE_OLD_LIFE_HOLD, SPAWN_ACTION_FRESH_RETIRED, SPAWN_ACTION_RETRYING, spawnForPersona, startupSessionManager, stopLiveRowSequence, sweepDeadTmuxChannel, uncoveredPendingRowLine, type SpawnPersonaResult } from '../src/session-manager.ts'
+import { setOwnRowSettleServices } from '../src/own-row-settle.ts'
+import { isSupportedPersona, MCP_SERVER_NAME, type Persona } from '../src/config.ts'
 import { useImmediateTypingLifecycle } from './test-helpers/legacy-typing.ts'
 useImmediateTypingLifecycle()
 
@@ -15,11 +18,9 @@ import {
   LAUNCH_TIMEOUT_FORM_TMUX_UNRESPONSIVE
 } from '../src/ad-error-class.ts'
 import { adAlertThresholdMs, adAlertThresholdMsInEffect, adGraceMsInEffect, DEFAULT_AD_SETTINGS_IN_EFFECT } from '../src/ad-settings.ts'
-import { PHASE1_FLOOR_VERSION } from '../src/ad-version-gate.ts'
 import { ERR_SCHEMA_MISMATCH_NAME, ErrCwdNotFound } from '../src/agent-director-errors.ts'
 import { _resetBackoffState, getFailureCount, isAtCap, recordFailure } from '../src/backoff.ts'
 import { KILL_OUTCOME_NOT_KILLED } from '../src/checked-kill.ts'
-import { MCP_SERVER_NAME, type Persona } from '../src/config.ts'
 import {
   CONFLICT_LATCH_SET_LATCHED,
   LATCH_CASE_LEFTOVER,
@@ -76,10 +77,13 @@ import {
   type PendingLivenessReading,
 } from '../src/liveness-reading.ts'
 import {
+  _resetOutageState,
   adConfigMalformedOnset,
   ALL_CLEAR_TEMPLATE,
   clearOutageFlag,
   getOutageFlags,
+  initOutageState,
+  isUnavailableRetryArmed,
   ONSET_TEMPLATES,
   raiseAdConfigMalformed,
   setOutageFlag,
@@ -147,7 +151,6 @@ import {
 } from '../src/restart.ts'
 import { OLD_LIFE_HOLD_CAUSE_APPLY_STEP_1, OLD_LIFE_HOLD_CAUSE_START_SWEEP_KILL } from '../src/retired-keys.ts'
 import { _buildIsSessionAliveAdapter, deferPendingRow } from '../src/server.ts'
-import { _resetConfigDirFs, _setConfigDirFs, isLaunchInFlight, KILL_CONTEXT_TEARDOWN, killPersonaInstance, launchSession, noteOldLifeRowRead, OLD_LIFE_ROW_READ_STATE, reconcileOrphans, retryPersonaKill, SEQUENCE_WAITING_CAUSE_OLD_LIFE_HOLD, SPAWN_ACTION_FRESH_RETIRED, SPAWN_ACTION_RETRYING, spawnForPersona, startupSessionManager, stopLiveRowSequence, sweepDeadTmuxChannel, uncoveredPendingRowLine, type SpawnPersonaResult } from '../src/session-manager.ts'
 import {
   claimTimerRetryRuleRun,
   createFullModeRetryAction,
@@ -248,45 +251,8 @@ import {
   type UnavailableRetryTriggerSink
 } from '../src/unavailable-retry.ts'
 import type { AdConfigTables } from './test-helpers/ad-settings.ts'
-import type { FindMissingHold } from './test-helpers/agent-director-stub.ts'
-import {
-  cannedErr,
-  cannedFindMissing,
-  cannedGetResult,
-  cannedKillResult,
-  cannedListRow,
-  cannedOk,
-  cannedStatusResult,
-  errCallTimeout,
-  errConfigMalformed,
-  errGeneric,
-  errInstanceIdCollision,
-  errInternal,
-  errInvalidFlags,
-  errJsonlNeverWritten,
-  errNoSessionId,
-  errSchemaMismatch,
-  errSpawnNotFound,
-  errSpawnNotInteractive,
-  errSpawnNotResumable,
-  errSystemInstallDisappeared,
-  errTmuxCaptureFailed,
-  errTmuxKillFailed,
-  errTmuxNotAvailable,
-  errTmuxNotAvailableDifferentServer,
-  errTmuxSendKeys,
-  errTmuxSessionConflict,
-  errTmuxSessionCreate,
-  errTmuxUnresponsive,
-  errUnusableName,
-  holdFindMissing,
-  holdSpawns,
-  SAMPLE_LAUNCH_START_FRACTIONAL,
-  SAMPLE_LAUNCH_STARTS,
-  unavailableForms,
-  type CannedResponse
-} from './test-helpers/agent-director-stub.ts'
-import { PHASE1_RC_VERSION } from './test-helpers/agent-director-versions.ts'
+import { type FindMissingHold, cannedErr, cannedFindMissing, cannedGetResult, cannedKillResult, cannedListRow, cannedOk, cannedStatusResult, errCallTimeout, errConfigMalformed, errGeneric, errInstanceIdCollision, errInternal, errInvalidFlags, errJsonlNeverWritten, errNoSessionId, errSchemaMismatch, errSpawnNotFound, errSpawnNotInteractive, errSpawnNotResumable, errSystemInstallDisappeared, errTmuxCaptureFailed, errTmuxKillFailed, errTmuxNotAvailable, errTmuxNotAvailableDifferentServer, errTmuxSendKeys, errTmuxSessionConflict, errTmuxSessionCreate, errTmuxUnresponsive, errUnusableName, holdFindMissing, holdSpawns, SAMPLE_LAUNCH_START_FRACTIONAL, SAMPLE_LAUNCH_STARTS, unavailableForms, type CannedResponse } from './test-helpers/agent-director-stub.ts'
+import { AGENT_DELIVERY_VERSION, AGENT_DELIVERY_LATER_PATCH } from './test-helpers/agent-director-versions.ts'
 import {
   conflictForPersona,
   conflictNoticeForPersona,
@@ -1154,6 +1120,7 @@ describe('unavailable retry: what arms the timer', () => {
     const h = launchHarness(RETRY_TIMER_ONLY)
     const [key] = h.keys as [string]
     h.script(site.script(h, personaOf(h, key), make(verb)))
+    if (site.action === 'reconnected') h.connectOnNextEnter(key)
 
     const result = await h.drive(h.launch(key))
 
@@ -1176,6 +1143,7 @@ describe('unavailable retry: what arms the timer', () => {
     const h = launchHarness()
     const [, key] = h.keys as [string, string]
     h.script(site.script(h, personaOf(h, key), make(site.verb)))
+    if (site.action === 'reconnected') h.connectOnNextEnter(key)
 
     const result = await h.launch(key)
 
@@ -1279,7 +1247,7 @@ describe('unavailable retry: what arms the timer', () => {
       const poller = startManualPoller({
         getClient: () => h.stub.client as unknown as ReturnType<PollerDeps['getClient']>,
         clientFor: () => undefined,
-        getPersona: (k) => h.config.personas.find((p) => p.key === k),
+        getPersona: (k) => h.config.personas.filter(isSupportedPersona).find((p) => p.key === k),
         getPersonaConfig: () => h.config,
         emitTrail: () => {},
         log: (...args) => {
@@ -2319,6 +2287,7 @@ describe('unavailable retry: the full-mode retry on the recovery harness', () =>
     const [key, other] = h.keys as [string, string]
     modelRow(h, state)
     h.setConnected(key, connected)
+    if (state === 'waiting' && !connected) h.connectOnNextEnter(key)
     await armBoth(h, key, other)
 
     await retryNow(h, key)
@@ -2648,14 +2617,33 @@ describe('unavailable retry: the stop rules that exist now on the recovery harne
     expect(h.clock.pending().map((t) => t.dueAt)).toEqual([otherDue])
   })
 
-  test('shutdown stops every persona’s timer and arms none again: nothing fires however far the clock goes', async () => {
+  test('shutdown stops every persona’s timer and refuses later own-row reads before any AD call', async () => {
+    const h = (harness = makeRecoveryHarness())
+    const [key, other] = h.keys as [string, string]
+    await armBoth(h, key, other)
+    h.shutdown()
+    expect(await readPersonaOwnRow(key, { site: 'shutdown regression', what: 'get' })).toEqual({ kind: 'skipped' })
+    expect(await readPersonaOwnRowStatus(key, { site: 'shutdown regression', what: 'status' })).toEqual({ kind: 'skipped' })
+    await h.advance(waitMs(refusalsToCeiling()) * (RESTART_FAILURE_CAP + 2))
+    expect(h.attempts).toEqual([])
+    expect(h.controller.armedKeys()).toEqual([])
+    expect(h.clock.pendingCount()).toBe(0)
+    expect(h.stub.callCount()).toBe(0)
+    expect(h.episodeNotices).toEqual([])
+    expect(h.lines).toEqual(expect.arrayContaining([
+      stoppedLine(key, UNAVAILABLE_RETRY_STOP_SHUTDOWN),
+      stoppedLine(other, UNAVAILABLE_RETRY_STOP_SHUTDOWN),
+    ]))
+  })
+
+  test('a closed retry controller refuses later arms: a standalone failed launch cannot restart its timers', async () => {
     const h = (harness = makeRecoveryHarness())
     const [key, other] = h.keys as [string, string]
     await armBoth(h, key, other)
     const refusal = errTmuxUnresponsive('spawn')
     h.script({ spawnError: refusal })
 
-    h.shutdown()
+    h.controller.close(UNAVAILABLE_RETRY_STOP_SHUTDOWN)
     // The closed controller refuses the arm (its sink answers false), so the
     // launch is a plain failure, not retrying.
     expect(await h.launch(key)).toEqual({ key, action: 'failed' })
@@ -3779,6 +3767,7 @@ describe('unavailable retry: the tmux-unresponsive condition’s ends and the re
     // The re-armed timer really fires: finish the uncertain text call with
     // Enter alone, then stop the timer once the reconnect succeeds.
     h.script({ sendKeysError: undefined })
+    h.connectOnNextEnter(key)
     const beforeSecond = callCounts(h)
     await h.advance(waitMs(1) - 1)
     expect(callsSince(h, beforeSecond)).toEqual({})
@@ -4954,7 +4943,7 @@ describe('unavailable retry: ENVIRONMENT arms from any verb, is never counted, i
       const poller = startManualPoller({
         getClient: () => h.stub.client as unknown as ReturnType<PollerDeps['getClient']>,
         clientFor: () => undefined,
-        getPersona: (k) => h.config.personas.find((p) => p.key === k),
+        getPersona: (k) => h.config.personas.filter(isSupportedPersona).find((p) => p.key === k),
         getPersonaConfig: () => h.config,
         emitTrail: () => {},
         log: () => {},
@@ -5172,6 +5161,7 @@ describe('unavailable retry: ENVIRONMENT arms from any verb, is never counted, i
     modelRow(h, 'waiting')
     await environmentLaunch(h, key)
     observeRunningAgentRow(key, personaRow(h, key, { state: 'waiting' }))
+    h.connectOnNextEnter(key)
     const before = callCounts(h)
 
     await retryNow(h, key)
@@ -5380,6 +5370,7 @@ describe('unavailable retry: a re-bound tmux socket gives onset and no kill, del
     // tmux answers again: the next retry's reconnect succeeds, clearing the
     // outage with today's all-clear, and the timer stops.
     h.script({ readPaneError: undefined, sendKeysError: undefined })
+    h.connectOnNextEnter(key)
     dueAt += waitMs(retries)
     const before = callCounts(h)
     expect(await retryNow(h, key)).toBe(dueAt)
@@ -6885,7 +6876,7 @@ function expectRetryStoppedByLaunchStartLatch(h: RecoveryHarness, key: string): 
 }
 
 describe('unavailable retry: a retry whose row read finds P’s own pending row with no launch start latches P and stops', () => {
-  test.each([...NO_LAUNCH_START_FORM_NAMES])('pending-only, launch start %s: the retry’s one row read latches P once and stops the timer with the latch’s reason; no call follows the read; nothing fires for P past several waits', async (form) => {
+  test.each([...NO_LAUNCH_START_FORM_NAMES])('pending-only, launch start %s: the retry’s qualified row read latches P once and stops the timer with the latch’s reason; no call follows the read; nothing fires for P past several waits', async (form) => {
     const h = (harness = makeRecoveryHarness())
     expect([h.config.session_restart_delay, h.config.health_check_interval]).toEqual([0, 0])
     const [key, other] = h.keys as [string, string]
@@ -6894,8 +6885,8 @@ describe('unavailable retry: a retry whose row read finds P’s own pending row 
 
     await retryNow(h, key)
 
-    expect(callCounts(h)).toEqual({ statusCalls: 1 })
-    expect(h.stub.calls.statusCalls).toEqual([{ instance_id: personaInstanceId(key) }])
+    expect(callCounts(h)).toEqual({ statusCalls: 2 })
+    expect(h.stub.calls.statusCalls).toEqual([{ instance_id: personaInstanceId(key) }, { instance_id: personaInstanceId(key) }])
     expectRetryStoppedByLaunchStartLatch(h, key)
     expectNeverDestructive(h, key)
     expect(retryLinesOf(h, key)).toEqual([
@@ -6907,7 +6898,7 @@ describe('unavailable retry: a retry whose row read finds P’s own pending row 
 
     await h.advance(waitMs(0) + waitMs(1) + waitMs(2) + waitMs(3))
     expect(h.attempts).toHaveLength(1)
-    expect(callCounts(h)).toEqual({ statusCalls: 1 })
+    expect(callCounts(h)).toEqual({ statusCalls: 2 })
     expect(h.episodeNotices).toHaveLength(1)
     expect(h.clock.pendingCount()).toBe(0)
     expectUntouchedEpisode(h, other)
@@ -6928,7 +6919,7 @@ describe('unavailable retry: a retry whose row read finds P’s own pending row 
     await retryNow(h, key)
 
     expect(h.attempts.map((a) => [a.key, a.mode])).toEqual([[key, UNAVAILABLE_RETRY_MODE_FULL]])
-    expect(callsSince(h, before)).toEqual({ statusCalls: 1 })
+    expect(callsSince(h, before)).toEqual({ statusCalls: 2 })
     expect(h.stub.calls.statusCalls.at(-1)).toEqual({ instance_id: personaInstanceId(key) })
     expectRetryStoppedByLaunchStartLatch(h, key)
     // The launch's UNAVAILABLE spawn started the tmux-unresponsive condition; the latch's hold ended it.
@@ -7902,7 +7893,7 @@ describe('unavailable retry: the collision ladder\'s second reuse collision, its
     await retryNow(h, key)
 
     expect(h.attempts).toEqual([expect.objectContaining({ key, retry: 1, mode: UNAVAILABLE_RETRY_MODE_FULL, causes: [UNAVAILABLE_RETRY_CAUSE_LOST_RACE] })])
-    expect(h.stub.calls.resumeCalls).toEqual([{ instance_id: personaInstanceId(key) }, { instance_id: personaInstanceId(key) }])
+    expect(h.stub.calls.resumeCalls).toEqual([{ instance_id: personaInstanceId(key), delivery: 'busy_send', send_mode: 'steer_turn' }, { instance_id: personaInstanceId(key), delivery: 'busy_send', send_mode: 'steer_turn' }])
     // The resume's own pending-only arm follows the lost race's.
     expect(h.triggers).toEqual([{ key, kind: UNAVAILABLE_RETRY_CAUSE_LOST_RACE }, { key, kind: UNAVAILABLE_RETRY_CAUSE_PENDING_ROW }])
     // P was launched: its timer now waits on the launch's pending row (pending-only mode).
@@ -8111,7 +8102,7 @@ describe('unavailable retry: the ErrInvalidFlags hold stops the timer, no retry 
     const h = (harness = makeRecoveryHarness(RETRY_TIMER_ONLY))
     expect([h.config.session_restart_delay, h.config.health_check_interval]).toEqual([0, 0])
     const [key, other] = h.keys as [string, string]
-    const rc = h.versionRecheck({ version: PHASE1_RC_VERSION })
+    const rc = h.versionRecheck({ version: AGENT_DELIVERY_VERSION })
     modelRow(h, UNAVAILABLE_RETRY_ROW_ABSENT)
     const refusal = errCallTimeout('spawn')
     h.script({ spawnError: refusal })
@@ -8226,7 +8217,7 @@ describe('unavailable retry: the ErrInvalidFlags hold stops the timer, no retry 
   test('retried at once after a hold set by a retry\'s reuse: the version change\'s retry does not go through P\'s stopped timer: no timer attempt and no second stop; the only arm is the launch\'s pending-only watch', async () => {
     const h = (harness = makeRecoveryHarness(RETRY_TIMER_ONLY))
     const [key] = h.keys as [string]
-    const rc = h.versionRecheck({ version: PHASE1_RC_VERSION })
+    const rc = h.versionRecheck({ version: AGENT_DELIVERY_VERSION })
     modelRow(h, UNAVAILABLE_RETRY_ROW_ABSENT)
     h.script({ spawnError: errCallTimeout('spawn') })
     expect(await h.launch(key)).toEqual({ key, action: SPAWN_ACTION_RETRYING })
@@ -8235,7 +8226,7 @@ describe('unavailable retry: the ErrInvalidFlags hold stops the timer, no retry 
     expectStoppedByHold(h, key)
     const attempts = h.attempts.length
 
-    rc.answer({ version: PHASE1_FLOOR_VERSION })
+    rc.answer({ version: AGENT_DELIVERY_LATER_PATCH })
     h.script({ ...collided(h, personaOf(h, key), { cwd: h.home, state: LIVENESS_DEAD_ROW_ENDED }), spawnError: undefined })
     await h.advance(rc.nextDueAt()! - h.clock.now())
     await h.settle()
@@ -8916,6 +8907,65 @@ function makeRecoveryHarness(options: Parameters<typeof makeBaseRecoveryHarness>
 }
 
 
+describe('current retry ownership through the installed outage sink', () => {
+  test.each(['full', 'pending-only'] as const)('%s ownership follows waiting, running, stop and close without changing the schedule', async mode => {
+    const h = makeRecoveryHarness({ sessionRestartDelay: 0, healthCheckInterval: 0, harnessNow: true })
+    const key = h.keys[0]!
+    const started = Promise.withResolvers<void>(), release = Promise.withResolvers<void>()
+    h.setAction(async () => { started.resolve(); await release.promise; return { kind: 'again' } })
+    try {
+      expect(isUnavailableRetryArmed(key)).toBe(false)
+      if (mode === 'full') h.controller.arm(key, { kind: 'config' })
+      else h.controller.armPendingOnly(key)
+      const waiting = h.controller.view(key)
+      expect(waiting).toMatchObject({ mode, phase: 'waiting', dueAt: retryWaitMs(0), refusals: 0 })
+      const timers = h.clock.pending(), triggers = [...h.triggers]
+      for (let i = 0; i < 3; i++) {
+        expect(isUnavailableRetryArmed(key)).toBe(true)
+        expect(isUnavailableRetryArmed('other-persona')).toBe(false)
+        expect(h.controller.view(key)).toEqual(waiting)
+        expect(h.clock.pending()).toEqual(timers)
+        expect(h.triggers).toEqual(triggers)
+      }
+      h.controller.runNow(key, { kind: 'config' }, 'ownership query control')
+      await started.promise
+      expect(h.controller.view(key)?.phase).toBe('running')
+      expect(isUnavailableRetryArmed(key)).toBe(true)
+      h.controller.stop(key, 'ownership stopped')
+      expect(isUnavailableRetryArmed(key)).toBe(false)
+      release.resolve(); await h.clock.flush()
+      expect(isUnavailableRetryArmed(key)).toBe(false)
+      h.controller.armPendingOnly(key)
+      expect(isUnavailableRetryArmed(key)).toBe(true)
+      h.controller.close('ownership closed')
+      expect(isUnavailableRetryArmed(key)).toBe(false)
+    } finally {
+      release.resolve(); await h.clock.flush()
+      try { assertNoLeak(h.captured()) } finally { h.cleanup() }
+    }
+  })
+
+  test('missing or reporting-only sinks own nothing; a throwing query holds until reset', () => {
+    const unexpectedCall = () => { throw new Error('ownership query must make no AD call or notification') }
+    _resetOutageState()
+    try {
+      expect(isUnavailableRetryArmed(KEY)).toBe(false)
+      initOutageState({ getClient: unexpectedCall, notify: unexpectedCall, triggerSink: { arm: unexpectedCall } })
+      expect(isUnavailableRetryArmed(KEY)).toBe(false)
+      const queried: string[] = []
+      initOutageState({ getClient: unexpectedCall, notify: unexpectedCall, triggerSink: {
+        arm: unexpectedCall,
+        isArmed(key) { queried.push(key); throw new Error('ownership unavailable') },
+      } })
+      expect(isUnavailableRetryArmed(KEY)).toBe(true)
+      expect(queried).toEqual([KEY])
+      _resetOutageState()
+      expect(isUnavailableRetryArmed(KEY)).toBe(false)
+      expect(queried).toEqual([KEY])
+    } finally { _resetOutageState() }
+  })
+})
+
 describe('profile-skipped retry action and controller ownership', () => {
   test('the real action stops its current timer without a loop, and a later ordinary cause can recover', async () => {
     let outcome: RestartRetryOutcome = RESTART_OUTCOME_PROFILE_SKIPPED
@@ -8951,4 +9001,29 @@ describe('profile-skipped retry action and controller ownership', () => {
     expect(rig.clock.pendingCount()).toBe(1)
     rig.controller.stop(KEY, 'test-cleanup')
   })
+})
+
+
+test('a stopped retry owns no delayed missing-start confirmation or latch', async () => {
+  const h = makeRecoveryHarness({ harnessNow: true })
+  const key = h.keys[0]!
+  setOwnRowSettleServices({ clock: h.clock, effectiveWaitMs: () => 1500 })
+  try {
+    h.script({ statusResult: cannedStatusResult({ state: 'pending', launch_started_at: undefined }) })
+    h.controller.armPendingOnly(key)
+    await h.clock.advanceTo(h.controller.view(key)!.dueAt!)
+    expect(h.stub.calls.statusCalls).toHaveLength(1)
+    h.controller.stop(key, 'test caller stopped')
+    await h.clock.advance(1500)
+    await h.settle()
+    expect(h.stub.calls.statusCalls).toHaveLength(1)
+    expect(h.latch.isLatched(key)).toBe(false)
+    expect(h.episodeNotices).toEqual([])
+    expect(h.stub.calls.killCalls).toEqual([])
+    expect(h.stub.calls.spawnCalls).toEqual([])
+    expect(h.stub.calls.sendKeysCalls).toEqual([])
+  } finally {
+    setOwnRowSettleServices()
+    try { assertNoLeak(h.captured()) } finally { h.cleanup() }
+  }
 })

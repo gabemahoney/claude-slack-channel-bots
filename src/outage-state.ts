@@ -1,3 +1,4 @@
+import { personaInstanceId } from './persona-identity.ts'
 /**
  * outage-state.ts — Persona-keyed outage-flag state machine + notice emit surface.
  *
@@ -158,6 +159,7 @@ import {
   UNAVAILABLE_RETRY_ROW_PENDING,
   isInsideAttempt,
   isInsideLatchRecheck,
+  ownRowRetryReadGoes,
   reportAttemptCause,
   reportAttemptError,
   unavailableRetryCauseFor,
@@ -272,32 +274,39 @@ export interface ReportAgentDirectorErrorOptions {
   reportUnclassified?: boolean
 }
 
-let personaEligibility: ((key: string) => boolean) | undefined
+let personaEligibilityQuery: ((key: string) => boolean) | undefined
+
 let runningAgentReadActive: ((key: string) => boolean) | undefined
 
-/** Runtime service eligibility; ordinary removed/destructive old-life work is separate. */
 export function setOutageEligibilityQuery(query: ((key: string) => boolean) | undefined, readActive?: (key: string) => boolean): void {
-  personaEligibility = query
   runningAgentReadActive = readActive
+  personaEligibilityQuery = query
 }
 
 function runningAgentReadAllowed(key: string, options?: OutageDetectionOptions): boolean {
   try { return (runningAgentReadActive?.(key) ?? true) && (options?.runningAgentReadGoes?.() ?? true) }
   catch { return false }
 }
+
+/** Local cancellation, never an agent-director error or outage. */
 export class PersonaEligibilityChanged extends Error {}
-function callEligible(key: string, options?: OutageDetectionOptions): boolean {
-  if (options?.oldLife === true) return true
-  try { return personaEligibility?.(key) ?? true } catch { return false }
+
+function serviceEligible(key: string): boolean {
+  try { return personaEligibilityQuery?.(key) ?? true } catch { return false }
+}
+
+function oldLifeAuthorized(key: string, call: AdCall, options?: OutageDetectionOptions): boolean {
+  return options?.oldLifeInstanceId !== undefined &&
+    (options.oldLifeInstanceId === personaInstanceId(key) || options.oldLifeInstanceId === key) &&
+    ['get', 'status', 'kill', 'find-missing'].includes(adCallVerb(call) ?? '')
 }
 
 /** Options of {@link withOutageDetection}. */
 export interface OutageDetectionOptions {
   /** Caller-specific stop check for passive identity publication only. */
   readonly runningAgentReadGoes?: () => boolean
-  /** Only the ordinary removed/destructive old-life teardown and wait paths. */
-  readonly oldLife?: true
-
+  /** Explicit authorization for this removed/replaced identity, never a service bypass. */
+  readonly oldLifeInstanceId?: string
   /** Independent persona delivery client; does not replace the singleton. */
   readonly client?: Client
   /**
@@ -333,10 +342,10 @@ export interface OutageDetectionOptions {
   readonly deferUnavailableReport?: boolean
 }
 
-/** A stopped startup call must neither raise nor clear outages, nor report its error. */
-function outageCallStopped(options: OutageDetectionOptions | undefined): boolean {
+/** A stopped caller must neither raise nor clear outages, nor report its error. */
+function outageCallStopped(key: string, options: OutageDetectionOptions | undefined): boolean {
   try {
-    return options?.isShuttingDown?.() === true
+    return !ownRowRetryReadGoes(key) || options?.isShuttingDown?.() === true
   } catch {
     return true
   }
@@ -484,6 +493,16 @@ export function ALL_CLEAR_TEMPLATE(resolved: Map<OutageClass, ClassRecord>): str
  */
 export function initOutageState(d: OutageStateDeps): void {
   deps = d
+}
+
+/**
+ * Read the installed retry controller's current ownership, not an attempt's
+ * historical error record. Reporting-only sinks have no ownership query;
+ * a failing installed query counts as owned so competing work stays stopped.
+ */
+export function isUnavailableRetryArmed(key: string): boolean {
+  try { return deps?.triggerSink?.isArmed?.(key) === true }
+  catch { return true }
 }
 
 /**
@@ -850,7 +869,8 @@ export async function withOutageDetection<T>(
       'outage-state: withOutageDetection called before initOutageState — caller-site bug',
     )
   }
-  if (!callEligible(key, options)) throw new PersonaEligibilityChanged()
+  const authorized = oldLifeAuthorized(key, call, options)
+  if (!ownRowRetryReadGoes(key) || (!authorized && !serviceEligible(key))) throw new PersonaEligibilityChanged()
   const scoped = deps.deliveryScope?.current(key)
   // Budget exhaustion is a local scheduling decision, never an AD outage.
   scoped?.beforeCall()
@@ -859,8 +879,11 @@ export async function withOutageDetection<T>(
   const startedWith = deps
   try {
     const answer = await fn(outageClientFor(key, options))
-    if (!callEligible(key, options)) throw new PersonaEligibilityChanged()
-    if (outageCallStopped(options)) return answer
+    if (!serviceEligible(key)) {
+      if (authorized) return answer
+      throw new PersonaEligibilityChanged()
+    }
+    if (outageCallStopped(key, options)) return answer
     // The declared get uses the client's complete GetResult contract. Identity
     // observation has no latch, hold, retirement or service-eligibility effects.
     if (runningAgentRead?.current() && deps === startedWith && runningAgentReadAllowed(key, options)) {
@@ -876,8 +899,12 @@ export async function withOutageDetection<T>(
     }
     return answer
   } catch (err) {
-    if (!callEligible(key, options)) throw new PersonaEligibilityChanged()
-    if (outageCallStopped(options)) throw err
+    if (err instanceof PersonaEligibilityChanged) throw err
+    if (!serviceEligible(key)) {
+      if (authorized) throw err
+      throw new PersonaEligibilityChanged()
+    }
+    if (outageCallStopped(key, options)) throw err
     const { errorClass } = classifyAdError(err)
     const armsNothing = effectiveOptions?.armsNothing
     // (design A3): a call that arms nothing raises an
@@ -1014,7 +1041,7 @@ export function reportUnclassifiedAtSite(
   call: AdCall,
   classification: AdErrorClassification,
 ): boolean {
-  if (!isInsideAttempt(key)) return false
+  if (!serviceEligible(key) || !isInsideAttempt(key)) return false
   const armed = reportAttemptCause(key, { kind: UNAVAILABLE_RETRY_CAUSE_UNCLASSIFIED, error: err }, adCallVerb(call), deps?.triggerSink)
   // a latch re-check's answer feeds no episode.
   if (!isInsideLatchRecheck(key)) sendUnclassified(key, err, classification)
@@ -1215,6 +1242,7 @@ export async function withSpawnDetection<T>(
   fn: (client: Client) => Promise<T>,
 ): Promise<T> {
   const result = await withOutageDetection(key, workingDirectory, call, fn)
+  if (!ownRowRetryReadGoes(key) || !serviceEligible(key)) throw new PersonaEligibilityChanged()
   clearOutageFlag(key, 'cwd-unreachable')
   return result
 }
@@ -1229,7 +1257,7 @@ export async function withSpawnDetection<T>(
  */
 export function _resetOutageState(): void {
   deps = undefined
-  personaEligibility = undefined
+  personaEligibilityQuery = undefined
   runningAgentReadActive = undefined
   entries.clear()
 }

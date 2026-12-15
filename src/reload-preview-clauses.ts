@@ -53,6 +53,24 @@ export function mcpUrlChangeClause(personaRefs: readonly string[]): string {
   return personaRefs.length === 0 ? '' :
     `After that server start, the next launch of each of these personas starts a new conversation: ${personaRefs.join(', ')}.`
 }
+/** An unchanged identity returns to service with its validated Agent Delivery. */
+export function restoredAgentDeliveryClause(value: string): string {
+  return `agent_delivery set to ${JSON.stringify(value)}: applied in place`
+}
+
+/** A supported Bot changes delivery at its next Launch; the caller escapes the final line. */
+export function agentDeliveryChangeClause(before: string | undefined, after: string | undefined, commandTarget: string, agentSwitch = false): string {
+  if (agentSwitch) return `agent_delivery ${after === undefined ? 'removed' : `set to ${JSON.stringify(after)}`}: takes effect with the agent switch`
+  return `agent_delivery changed from ${JSON.stringify(before)} to ${JSON.stringify(after)}: takes effect at its next Launch; ` +
+    'the running session keeps its current Agent Delivery until then; its Conversation is kept; ' +
+    `claude-slack-channel-bots clean_restart ${commandTarget} applies the change at once`
+}
+
+export const REFUSED_AGENT_CLAUSE =
+  'It will be refused and will not run until a valid agent_delivery is added'
+
+export const REFUSED_AGENT_DELIVERY_KEPT_CLAUSE =
+  `${REFUSED_AGENT_CLAUSE}; its session and Conversation are kept`
 
 /** retained work remains bound to its original key. */
 export function queueRetentionClause(count: number): string {
@@ -71,3 +89,7 @@ export const RECOVERY_THREADS_FORGOTTEN = 'Joined Threads forgotten, not restore
 export const RECOVERY_CURRENT_MEMBERSHIP = 'Historical membership is unverified. Current authenticated membership is required before dependent intake or any recovery-complete claim; missing root/share/eligibility facts remain unresolved.'
 export const RECOVERY_PRESERVATION = 'Damaged evidence and prepared input are preserved; accepted queues stay under their original keys. Repair never retries an unknown or proven-not-applied assignment. Finite Slack retries cannot guarantee recovery of never-accepted events.'
 export const REVIEW_ABSENCE_REPLACEMENT = 'Explicit replacement of unresolved absence order: retain the historical conflict, apply its removal boundary, then this new preference. Old participation is lost with unknown scope; current membership must be reverified. Accepted queues and historical attempt outcomes are retained.'
+
+/** A timing change preserves the running launch and its conversation. */
+export const BUSY_SEND_TIMING_CHANGE_CLAUSE =
+  'takes effect at its next Launch (fresh start or resume); the running session keeps its current Busy Send timing until then; its Conversation is kept'

@@ -1853,7 +1853,7 @@ write_persona_config() {
   "personas": [
     {
       "name": "${ALPHA}",
-      "agent": "claude",
+      "agent": "claude", "agent_delivery": "busy_send",
       "credentials_file": "${ALPHA_CREDS}",
       "working_directory": "${ALPHA_DIR}",
       "stop_hook_bootstrap": false,
@@ -1870,7 +1870,7 @@ write_persona_config() {
     },
     {
       "name": "${BRAVO}",
-      "agent": "claude",
+      "agent": "claude", "agent_delivery": "busy_send",
       "credentials_file": "${BRAVO_CREDS}",
       "working_directory": "${BRAVO_DIR}",
       "stop_hook_bootstrap": false,

@@ -1,3 +1,4 @@
+import { runOutsideAttempts } from './unavailable-retry.ts'
 /**
  * persona-bringup-controller.ts — Per-persona bring-up outcomes and retries
  * (outcomespartpart).
@@ -197,7 +198,8 @@
  * SPDX-License-Identifier: MIT
  */
 
-import { isSupportedPersona, isRefusedPersona, type ConfiguredPersona, type RefusedPersona, type Persona, type PersonaFields } from './config.ts'
+import { isSupportedPersona, isRefusedPersona, type ConfiguredPersona, type RefusedPersona, type PersonaFields, type Persona } from './config.ts'
+import { sameSharedDeclaration } from './shared-channels.ts'
 import { checkPersonaConfigDir, checkPersonaWorkingDirectory } from './persona-bringup.ts'
 import { agentProfileFor } from './agent-profiles.ts'
 import { describeThrownValue } from './persona-connection-errors.ts'
@@ -239,7 +241,7 @@ export type PersonaBringUpOutcome = 'up' | 'broken' | 'retrying'
 
 /** A persona's current causes, one per kind; absent when that kind has none. */
 export interface PersonaBringUpCauses {
-  /** A configured refusal is a service hold, not a failed local/Slack check. */
+  /** A configured service hold, not a failed credentials or Slack check. */
   agent?: { class: typeof PERSONA_AGENT_REFUSED; cause: string }
   credentials?: PersonaBringUpFailure
   directory?: PersonaBringUpFailure
@@ -376,7 +378,7 @@ export interface PersonaBringUpControllerDeps
    * Production drops the persona's registered MCP session
    * (`createNotUpSessionDropper`).
    */
-  onLeftUp?: (persona: Pick<PersonaFields, 'name' | 'key'>, state: PersonaBringUpState) => unknown
+  onLeftUp?: (persona: Pick<PersonaFields, 'name' | 'key'>, state: PersonaBringUpState, current?: () => boolean) => unknown
   /** Clock and timers for the directory re-checks; default the real clock. */
   clock?: PersonaConnectionClock
   /**
@@ -386,6 +388,8 @@ export interface PersonaBringUpControllerDeps
    * uses the set the persona was brought up with.
    */
   appliedPersonas?: () => readonly ConfiguredPersona[]
+  /** Existing shared-authority lifetime, unchanged by membership publications. */
+  incarnationFor?(key: string): string | undefined
   /** Live shutdown guard, including across return-to-service connection closure. */
   isShuttingDown?: () => boolean
   /**
@@ -420,13 +424,11 @@ export interface PersonaBringUpController {
    * unresolvable one holds the persona with no connection, as
    * `holdForConfigDir` describes), then Slack. Resolves once the persona has an
    * outcome; retries continue on the persona's own timers. Launches nothing
-   * (the caller launches an `up` persona). A persona already known is left as
-   * it is and its current result returned. A confirmed returnFromRefusal
-   * supersedes its old service state and checks the confirmed credentials
-   * afresh. A refused declaration instead cancels service, closes Slack and
-   * awaits onLeftUp's session drop; no local checks or launch run for it.
+   * (the caller launches an `up` persona). An already-known supported persona
+   * returns its current result unless `returnFromRefusal` requests fresh checks.
+   * A refused declaration cancels service and releases Slack and registered MCP.
    */
-  bringUp(persona: ConfiguredPersona, applied: readonly ConfiguredPersona[], options?: { returnFromRefusal?: boolean }): Promise<PersonaBringUpResultSummary>
+  bringUp(persona: ConfiguredPersona, applied: readonly ConfiguredPersona[], options?: { returnFromRefusal?: boolean; current?: () => boolean }): Promise<PersonaBringUpResultSummary>
   /** The connection manager's status listener: launches a persona that reached `up` from `retrying` its bring-up. */
   onConnectionStatus(key: string, status: PersonaConnectionStatus): void
   /** Whether the persona's outcome is `up`. False for an unknown or cancelled persona. */
@@ -598,6 +600,8 @@ interface BringUpEntry {
   /** Whether the outcome was `up` when last observed, for the up → not-up notification. */
   wasUp: boolean
   cancelled: boolean
+  /** A restored entry's deferred retries belong to the same confirmed life. */
+  current?: () => boolean
 }
 
 // ---------------------------------------------------------------------------
@@ -685,14 +689,21 @@ export function createPersonaBringUpController(deps: PersonaBringUpControllerDep
 
   /** The persona with `key` in the applied set now; undefined when it is not applied. */
   function appliedPersona(key: string, fallback: Persona): Persona | undefined {
-    const persona = deps.appliedPersonas === undefined ? fallback : deps.appliedPersonas().find((p) => p.key === key)
-    return persona && isSupportedPersona(persona) ? persona : undefined
+    try {
+      const current = deps.appliedPersonas ? deps.appliedPersonas().find(p => p.key === key) : fallback
+      return current && isSupportedPersona(current) ? current : undefined
+    } catch { return undefined }
   }
 
   function isEligible(key: string): boolean {
-    if (deps.isShuttingDown?.()) return false
-    const persona = deps.appliedPersonas?.().find(p => p.key === key) ?? (deps.appliedPersonas ? undefined : entries.get(key)?.persona)
-    return persona !== undefined && isSupportedPersona(persona)
+    try {
+      if (deps.isShuttingDown?.()) return false
+      const entry = entries.get(key)
+      if (entry?.current && !entry.current()) return false
+      const fallback = entry?.persona
+      if (!deps.appliedPersonas) return fallback !== undefined && isSupportedPersona(fallback)
+      return deps.appliedPersonas().some(p => p.key === key && isSupportedPersona(p))
+    } catch { return false }
   }
 
   function isApplied(key: string): boolean {
@@ -771,12 +782,12 @@ export function createPersonaBringUpController(deps: PersonaBringUpControllerDep
    * Step 3 with the held tokens, which become what the persona's own
    * connection uses. The manager logs every Slack outcome itself.
    */
-  async function connectSlack(entry: BringUpEntry): Promise<void> {
-    if (entry.cancelled || !isEligible(entry.persona.key)) return
+  async function connectSlack(entry: BringUpEntry, current: () => boolean = () => true): Promise<void> {
+    if (!current() || entry.cancelled || !isEligible(entry.persona.key)) return
     entry.slackStarted = true
     entry.live = { tokens: entry.tokens, digest: entry.credentialsDigest }
     const result = await connectPersonaSlack(entry.persona, entry.tokens, { connections, log })
-    if (entry.cancelled || !isEligible(entry.persona.key)) return
+    if (!current() || entry.cancelled || !isEligible(entry.persona.key)) return
     if ('failure' in result) entry.slackError = result.failure
     observeOutcome(entry)
   }
@@ -842,7 +853,7 @@ export function createPersonaBringUpController(deps: PersonaBringUpControllerDep
    * serialized turn, like `launchAfterRetry`.
    */
   async function launchAfterCredentialsChange(entry: BringUpEntry): Promise<void> {
-    if (entry.cancelled || outcomeOf(entry) !== 'up') return
+    if (entry.cancelled || !isEligible(entry.persona.key) || outcomeOf(entry) !== 'up') return
     await launchUp(entry, 'its confirmed credentials change', 'its confirmed credentials change')
   }
 
@@ -858,11 +869,14 @@ export function createPersonaBringUpController(deps: PersonaBringUpControllerDep
       if (!isApplied(entry.persona.key)) log(bringUpRetryNotAppliedLine(ref(entry), after))
       return
     }
+    if (!isEligible(persona.key)) return
     onLaunching?.()
     log(bringUpRetryLaunchingLine(ref(entry), after))
     try {
+      if (!isEligible(persona.key)) return
       await deps.launch(persona)
     } catch (err) {
+      if (!isEligible(persona.key)) return
       log(bringUpRetryLaunchFailedLine(ref(entry), failedAfter, err))
     }
   }
@@ -876,13 +890,13 @@ export function createPersonaBringUpController(deps: PersonaBringUpControllerDep
     clearDirectoryTimer(entry)
     const timer: TimerBox = { handle: undefined }
     entry.directoryTimer = timer
-    timer.handle = clock.setTimeout(() => {
+    timer.handle = runOutsideAttempts(() => clock.setTimeout(() => {
       if (entry.directoryTimer !== timer) return
       entry.directoryTimer = undefined
       serialize(entry.persona.key, () => recheckDirectory(entry)).catch((err) =>
         log(`[slack] persona ${ref(entry)}: working-directory retry failed: ${describeThrownValue(err)}`),
       )
-    }, entry.directorySchedule.nextDelayMs())
+    }, entry.directorySchedule.nextDelayMs()))
   }
 
   function clearDirectoryTimer(entry: BringUpEntry): void {
@@ -947,8 +961,10 @@ export function createPersonaBringUpController(deps: PersonaBringUpControllerDep
    * connects. Returns whether the persona is held.
    */
   function holdBeforeSlack(entry: BringUpEntry): boolean {
-    const persona = appliedPersona(entry.persona.key, entry.persona) ?? entry.persona
+    const persona = appliedPersona(entry.persona.key, entry.persona)
+    if (!persona) return true
     const result = checkConfigDir(persona)
+    if (!isEligible(persona.key)) return true
     if (result.ok) return false
     openConfigDirHold(entry, result, agentProfileFor(persona.agent).agentFolder.settingKey)
     return true
@@ -1019,7 +1035,7 @@ export function createPersonaBringUpController(deps: PersonaBringUpControllerDep
     clearConfigDirTimer(entry)
     const timer: TimerBox = { handle: undefined }
     entry.configDirTimer = timer
-    timer.handle = clock.setTimeout(() => {
+    timer.handle = runOutsideAttempts(() => clock.setTimeout(() => {
       if (entry.configDirTimer !== timer) return
       entry.configDirTimer = undefined
       const persona = appliedPersona(entry.persona.key, entry.persona) ?? entry.persona
@@ -1027,7 +1043,7 @@ export function createPersonaBringUpController(deps: PersonaBringUpControllerDep
       serialize(entry.persona.key, () => recheckConfigDir(entry)).catch((err) =>
         log(configDirRetryFailedLine(ref(entry), settingKey, err)),
       )
-    }, entry.configDirSchedule.nextDelayMs())
+    }, entry.configDirSchedule.nextDelayMs()))
   }
 
   function clearConfigDirTimer(entry: BringUpEntry): void {
@@ -1054,6 +1070,7 @@ export function createPersonaBringUpController(deps: PersonaBringUpControllerDep
       if (!isApplied(entry.persona.key)) log(configDirRetryStoppedLine(ref(entry), episode.settingKey))
       return
     }
+    if (!isEligible(persona.key)) return
     const result = checkConfigDir(persona)
     if (!result.ok) {
       episode.latest = result
@@ -1090,30 +1107,53 @@ export function createPersonaBringUpController(deps: PersonaBringUpControllerDep
     return { outcome: 'broken', causes: { agent: { class: PERSONA_AGENT_REFUSED, cause: persona.refusal.message } } }
   }
 
-  /** Run in the lifecycle's turn. Cancel service callbacks, keeping the instance and all durable state. */
-  async function refuseAgent(persona: RefusedPersona): Promise<PersonaBringUpResultSummary> {
-    const current = deps.appliedPersonas?.().find(p => p.key === persona.key) ?? (deps.appliedPersonas ? undefined : persona)
-    if (!current || !isRefusedPersona(current)) return { outcome: 'broken', failures: [] }
+  /** Cancel service callbacks, then attempt both releases in this serialized turn. */
+  async function refuseAgent(persona: RefusedPersona, current: () => boolean): Promise<PersonaBringUpResultSummary> {
+    if (!current()) return { outcome: 'broken', failures: [] }
     cancel(persona.key)
-    // Both releases start even if one fails. The dropper removes registration
-    // before closing transport; neither release starts recovery or touches AD.
-    const releases = await Promise.allSettled([
-      Promise.resolve().then(() => connections.stop(persona.key)),
-      Promise.resolve().then(() => deps.onLeftUp?.(current, refusedState(current))),
-    ])
-    for (const release of releases) if (release.status === 'rejected') throw release.reason
+    const releases = [
+      { what: 'stopping its Slack connection', run: () => connections.stop(persona.key) },
+      { what: 'dropping its MCP session', run: () => deps.onLeftUp?.(persona, refusedState(persona), current) },
+    ]
+    const results = await Promise.allSettled(releases.map(({ run }) => {
+      try { return current() ? Promise.resolve(run()) : Promise.resolve() }
+      catch (error) { return Promise.reject(error) }
+    }))
+    for (const [i, result] of results.entries()) {
+      if (result.status === 'rejected') log(agentServiceReleaseFailedLine(persona, releases[i]!.what, result.reason))
+    }
+    for (const result of results) if (result.status === 'rejected') throw result.reason
     return { outcome: 'broken', failures: [] }
   }
 
-  async function bringUp(persona: ConfiguredPersona, applied: readonly ConfiguredPersona[], options: { returnFromRefusal?: boolean } = {}): Promise<PersonaBringUpResultSummary> {
-    if (isRefusedPersona(persona)) return refuseAgent(persona)
-    if (!isSupportedPersona(persona) || deps.isShuttingDown?.() || (deps.appliedPersonas && !isEligible(persona.key))) return { outcome: 'broken', failures: [] }
+  async function bringUp(persona: ConfiguredPersona, applied: readonly ConfiguredPersona[], options: { returnFromRefusal?: boolean; current?: () => boolean } = {}): Promise<PersonaBringUpResultSummary> {
+    // Resolve the confirmed declaration and authority lifetime before effects.
+    // An ordinary membership publication must not cancel this bring-up.
+    let confirmed: ConfiguredPersona | undefined
+    let incarnation: string | undefined
+    try {
+      confirmed = deps.appliedPersonas ? deps.appliedPersonas().find(p => p.key === persona.key) : persona
+      incarnation = deps.incarnationFor?.(persona.key)
+    }
+    catch { return { outcome: 'broken', failures: [] } }
+    if (!confirmed || confirmed.agentStatus !== persona.agentStatus || !sameSharedDeclaration(confirmed, persona)) return { outcome: 'broken', failures: [] }
+    const current = (): boolean => {
+      try {
+        if (deps.isShuttingDown?.() || !(options.current?.() ?? true)) return false
+        const live = deps.appliedPersonas ? deps.appliedPersonas().find(p => p.key === persona.key) : confirmed
+        if (!live || live.agentStatus !== confirmed.agentStatus || !sameSharedDeclaration(live, confirmed)) return false
+        if (deps.incarnationFor) return deps.incarnationFor(persona.key) === incarnation
+        return (!options.returnFromRefusal && !isRefusedPersona(confirmed)) || live === confirmed
+      } catch { return false }
+    }
+    if (!current()) return { outcome: 'broken', failures: [] }
+    if (isRefusedPersona(confirmed)) return refuseAgent(confirmed, current)
+    persona = confirmed
     if (options.returnFromRefusal) {
-      // A confirmed return must run ordinary checks over current credentials,
-      // never reuse a formerly-up entry or its formerly-confirmed tokens.
       cancel(persona.key)
+      if (!current()) return { outcome: 'broken', failures: [] }
       await connections.stop(persona.key)
-      if (deps.isShuttingDown?.() || (deps.appliedPersonas && !isEligible(persona.key))) return { outcome: 'broken', failures: [] }
+      if (!current()) return { outcome: 'broken', failures: [] }
     }
     const existing = entries.get(persona.key)
     if (existing !== undefined) return summary(existing)
@@ -1126,17 +1166,20 @@ export function createPersonaBringUpController(deps: PersonaBringUpControllerDep
       cause: PERSONA_START_CAUSE,
     }))
 
+    if (!current()) return { outcome: 'broken', failures: [] }
     // Steps 1 and 2 without a logger: each cause's line is logged once, here.
     const local = checkPersonaLocalSteps(persona, {
-      applied,
+      applied: deps.appliedPersonas?.() ?? applied,
       dryRun: deps.dryRun,
       checkLocal: deps.checkLocal,
       checkDirectory: deps.checkDirectory,
       fs: deps.fs,
     })
+    if (!current()) return { outcome: 'broken', failures: [] }
     const entry: BringUpEntry = {
       persona,
       applied,
+      ...(options.returnFromRefusal ? { current } : {}),
       tokens: local.tokens,
       credentials: local.credentials,
       credentialsDigest: local.credentialsDigest,
@@ -1157,18 +1200,22 @@ export function createPersonaBringUpController(deps: PersonaBringUpControllerDep
     entries.set(persona.key, entry)
 
     if (local.credentials) log(local.credentials.line)
+    if (!current()) return { outcome: 'broken', failures: [] }
     if (local.directory) {
       log(local.directory.line)
       scheduleDirectoryRecheck(entry)
     }
     if (local.credentials || local.directory) return summary(entry)
+    if (!current()) return { outcome: 'broken', failures: [] }
     if (holdBeforeSlack(entry)) return summary(entry)
 
-    await connectSlack(entry)
+    await connectSlack(entry, current)
+    if (!current() || !isEligible(persona.key)) return { outcome: 'broken', failures: [] }
     return summary(entry)
   }
 
   function onConnectionStatus(key: string, status: PersonaConnectionStatus): void {
+    if (isApplied(key) && !isEligible(key)) return
     const entry = entries.get(key)
     if (entry === undefined) return
     const previous = entry.lastStatus
@@ -1176,14 +1223,14 @@ export function createPersonaBringUpController(deps: PersonaBringUpControllerDep
     if (status.state === 'up' && previous?.state === 'retrying' && previous.phase === 'bring-up' && !entry.retryLaunched) {
       // The launch waits its turn behind any lifecycle operation for the
       // persona; whether it is still wanted is decided when it starts.
-      serialize(key, () => launchAfterRetry(entry, 'Slack')).catch((err) =>
+      runOutsideAttempts(() => serialize(key, () => launchAfterRetry(entry, 'Slack'))).catch((err) =>
         log(`[slack] persona ${ref(entry)}: launch after its bring-up retry failed: ${describeThrownValue(err)}`),
       )
     } else if (status.state === 'up' && previous?.state === 'broken') {
       // A confirmed credential swap or bounded membership-origin validation
       // can restore the connection. Reach the kept instance through the
       // existing collision ladder; this is no new agent-state mechanism.
-      serialize(key, () => launchAfterCredentialsChange(entry)).catch((err) =>
+      runOutsideAttempts(() => serialize(key, () => launchAfterCredentialsChange(entry))).catch((err) =>
         log(`[slack] persona ${ref(entry)}: launch after its confirmed credentials change failed: ${describeThrownValue(err)}`),
       )
     }
@@ -1253,6 +1300,7 @@ export function createPersonaBringUpController(deps: PersonaBringUpControllerDep
       checkDirectory: deps.checkDirectory,
       fs: deps.fs,
     })
+    if (!isEligible(current.key)) return { kind: 'skipped' }
     if (local.credentials !== undefined || local.tokens === undefined) {
       const cause = local.credentials?.cause ?? 'the credentials file could not be checked'
       logChangeFailed(current, cause, up ? 'connection' : 'content')
@@ -1288,9 +1336,10 @@ export function createPersonaBringUpController(deps: PersonaBringUpControllerDep
         // uses the new content, so that is both held and live.
         if (entry.cancelled || !isEligible(entry.persona.key)) return
         wasUp = outcomeOf(entry) === 'up'
+        if (hooks.beforeSwap !== undefined) runHook(entry, hooks.beforeSwap)
+        if (!isEligible(entry.persona.key)) return
         hold(entry, next)
         entry.live = next
-        if (hooks.beforeSwap !== undefined) runHook(entry, hooks.beforeSwap)
       },
     )
     if (entry.cancelled || !isEligible(entry.persona.key)) return { kind: 'skipped' }
@@ -1447,12 +1496,18 @@ export interface NotUpSessionDropperDeps {
  */
 export function createNotUpSessionDropper(
   deps: NotUpSessionDropperDeps,
-): (persona: Pick<Persona, 'name' | 'key'>, state: PersonaBringUpState) => Promise<void> {
-  return async (persona, state) => {
+): (persona: Pick<Persona, 'name' | 'key'>, state: PersonaBringUpState, current?: () => boolean) => Promise<void> {
+  return async (persona, state, current = () => true) => {
+    if (!current()) return
     if (!(await deps.drop(persona.key))) return
+    if (!current()) return
     deps.log(
       `[slack] persona ${renderPersonaRef(persona.name, persona.key)}: MCP session dropped — ` +
         `the persona is not up (${describePersonaNotUp(state)}); its instance and agent-director row are kept`,
     )
   }
+}
+
+export function agentServiceReleaseFailedLine(persona: Pick<PersonaFields, 'name' | 'key'>, step: string, error: unknown): string {
+  return `[slack] persona ${renderPersonaRef(persona.name, persona.key)}: ${step} for its Agent Delivery refusal failed: ${describeThrownValue(error)}`
 }

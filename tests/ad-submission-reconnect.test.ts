@@ -1,20 +1,23 @@
 import { afterEach, describe, expect, test } from 'bun:test'
 import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { getFailureCount } from '../src/backoff.ts'
+import { getFailureCount, recordFailure } from '../src/backoff.ts'
 import { MCP_SERVER_NAME } from '../src/config.ts'
 import { latchRowStateRead } from '../src/conflict-latch.ts'
 import { createDeliveryLifecycle, ENTER_DELAY_MS, NOT_NOW_RETRY_MS } from '../src/delivery-engine.ts'
 import * as session from '../src/session-manager.ts'
 import { personaInstanceId } from '../src/persona-identity.ts'
-import { errCallTimeout, errInstanceIdCollision, errSubmissionUnconfirmed, errTmuxSessionConflict } from './test-helpers/agent-director-stub.ts'
+import { errCallTimeout, errInstanceIdCollision, errSubmissionUnconfirmed, errTmuxSessionConflict, errTmuxUnresponsive } from './test-helpers/agent-director-stub.ts'
 import { installRecoverySubmissionInputServices, makeRecoveryHarness, personaOf, personaRow } from './test-helpers/recovery-harness.ts'
 import { makeInputHoldFixture } from './test-helpers/ad-input-holds.ts'
 import { assertNoLeak } from './test-helpers/credentials.ts'
 import { buildAdInputHoldNotice, buildAdInputOutcomeLine } from '../src/ad-input-notices.ts'
 import { submissionUnconfirmedFactsOf } from '../src/ad-error-class.ts'
-import { errTmuxUnresponsive } from './test-helpers/agent-director-stub.ts'
 import { makeQueue } from './test-helpers/delivery-queue.ts'
-import ts from 'typescript'
+import { createInputHoldLoader } from '../src/server.ts'
+import { balancedAfter, callArguments, callsOf, indicesOf, mainBody, objectProperties, onlyCallArguments, stripComments } from './test-helpers/source-audit.ts'
+import { getSessionByPersona, registerSession, unregisterSession } from '../src/registry.ts'
+import { makeTransport, makeSessionServer } from './test-helpers/persona-routing-harness.ts'
+import { TYPED_RECONNECT_CONFIRM_MS, TYPED_RECONNECT_POLL_MS } from '../src/delivery-constants.ts'
 
 const cleanups: Array<() => void | Promise<void>> = []
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup() })
@@ -29,16 +32,19 @@ const failedReadCases = (['text', 'enter'] as const).flatMap(step => [
 function fixture(step: 'text' | 'enter', details: unknown = uncertain, readFailure?: Error) {
   const h = makeRecoveryHarness({ harnessNow: true })
   const results: unknown[] = []
-  cleanups.push(() => { try { assertNoLeak({ captured: h.captured(), results }) } finally { h.cleanup() } })
+  cleanups.push(() => { try { assertNoLeak({ captured: h.captured(), results }) } finally { for (const key of h.keys) unregisterSession(key); h.cleanup() } })
   const key = h.keys[0]!, sibling = h.keys[1]!
   let life = createDeliveryLifecycle({ clock: h.clock })
   session.setDeliveryLifecycle(life)
   cleanups.push(async () => { await life.stop(); session.setDeliveryLifecycle(undefined) })
-  const row = personaRow(h, key, { state: 'waiting', relay_mode: 'on' })
+  const row = personaRow(h, key, { state: 'waiting', relay_mode: 'on', busy_send: 'not_covered' })
   row.labels = { ...row.labels, tag_prompt: '1' }
-  const otherRow = personaRow(h, sibling, { state: 'waiting', relay_mode: 'on' })
+  const otherRow = personaRow(h, sibling, { state: 'waiting', relay_mode: 'on', busy_send: 'not_covered' })
   otherRow.labels = { ...otherRow.labels, tag_prompt: '1' }
-  let failed = false, getsAfterError = 0, failedReads = 0
+  let failed = false, getsAfterError = 0, failedReads = 0, connectOnEnter = false
+  function connect(k = key) {
+    return registerSession(personaOf(h, k).working_directory, k, makeTransport('typed-reconnect'), makeSessionServer([]))
+  }
   const timeline: string[] = []
   h.script({
     getFn: params => {
@@ -52,21 +58,302 @@ function fixture(step: 'text' | 'enter', details: unknown = uncertain, readFailu
     sendKeysFn: params => {
       timeline.push(params.no_enter ? 'text' : 'Enter')
       if (!failed && (step === 'text' ? params.no_enter : params.key === 'Enter')) { failed = true; return errSubmissionUnconfirmed(details) }
+      if (connectOnEnter && params.key === 'Enter') connect(params.instance_id === personaInstanceId(key) ? key : sibling)
       return {}
     },
   })
-  async function run(k = key) {
+  async function run(k = key, connected = false) {
+    connectOnEnter = connected
     const work = session.reconnectMcpWithCause(k, latchRowStateRead('waiting'))
-    await h.clock.flush(); await h.clock.advance(ENTER_DELAY_MS)
+    await h.clock.flush(); await h.clock.advance(ENTER_DELAY_MS + TYPED_RECONNECT_CONFIRM_MS * 2)
     try { const result = await work; results.push(result); return result }
     catch (error) { results.push(error); throw error }
   }
-  return { h, key, sibling, row, run, timeline, getsAfterError: () => getsAfterError, failedReads: () => failedReads,
+  return { h, key, sibling, row, run, runConnected: (k = key) => run(k, true), connect, timeline, getsAfterError: () => getsAfterError, failedReads: () => failedReads,
     allowInput() { failed = true },
     life: () => life,
     async restartLifecycle() { await life.stop(); life = createDeliveryLifecycle({ clock: h.clock }); session.setDeliveryLifecycle(life) },
   }
 }
+
+describe('b.ehz typed reconnect requires a fresh MCP connection', () => {
+  test.each(['absent', 'same connected entry', 'distinct disconnected entry'] as const)('%s after accepted text and Enter retains deferred reconnect', async prior => {
+    const f = fixture('text')
+    f.allowInput()
+    const baseline = prior === 'absent' ? undefined : f.connect()
+    let expectedEntry = baseline
+    if (prior === 'distinct disconnected entry') f.h.script({ sendKeysFn(params) {
+      if (params.key === 'Enter') { expectedEntry = f.connect(); expectedEntry.connected = false }
+      return {}
+    } })
+    f.life().defer(f.key)
+    const result = await f.run()
+    expect(f.h.stub.calls.sendKeysCalls.map(p => p.text ?? p.key)).toEqual([command, 'Enter'])
+    expect(getSessionByPersona(f.key)).toBe(expectedEntry)
+    if (prior === 'distinct disconnected entry') {
+      expect(expectedEntry).not.toBe(baseline)
+      expect(expectedEntry?.connected).toBe(false)
+    }
+    expect({ outcome: String(result.outcome), deferred: f.life().deferred(f.key) !== undefined }).toEqual({ outcome: 'connection-unconfirmed', deferred: true })
+    expect(f.life().owner(f.key)).toBe('free')
+    expect(f.life().inputHeld(f.key)).toBe(false)
+    expect(f.h.stub.calls.readPaneCalls).toEqual([])
+    noRestart(f)
+  })
+
+  test('a distinct connected entry registered during confirmation clears deferred reconnect', async () => {
+    const f = fixture('text')
+    const prior = f.connect()
+    f.life().defer(f.key)
+    f.h.script({ sendKeysFn(params) {
+      if (params.key === 'Enter') f.h.clock.setTimeout(() => f.connect(), TYPED_RECONNECT_POLL_MS)
+      return {}
+    } })
+    expect((await f.run()).outcome).toBe('ok')
+    expect(getSessionByPersona(f.key)).not.toBe(prior)
+    expect(getSessionByPersona(f.key)?.connected).toBe(true)
+    expect(f.life().deferred(f.key)).toBeUndefined()
+    expect(f.life().owner(f.key)).toBe('free')
+    expect(f.h.stub.calls.sendKeysCalls.map(p => p.text ?? p.key)).toEqual([command, 'Enter'])
+    noRestart(f)
+  })
+})
+
+describe('b.ehz TR1: typed confirmation deadline', () => {
+  test('confirmation and poll defaults are pinned', () => {
+    expect(TYPED_RECONNECT_CONFIRM_MS).toBe(10_000)
+    expect(TYPED_RECONNECT_POLL_MS).toBe(100)
+  })
+
+  test.each(['no connection', 'connection at deadline', 'connection after deadline'] as const)(
+    '%s: confirmation is bounded from accepted Enter and makes no further AD call', async evidence => {
+      const f = fixture('text'), life = f.life(), clock = f.h.clock
+      f.allowInput()
+      life.defer(f.key)
+      const pauses: number[] = []
+      session.setDeliveryLifecycle({ ...life, pause(ms) { pauses.push(ms); return life.pause(ms) } })
+      let acceptedAt: number | undefined, settled = false
+      f.h.script({ sendKeysFn(params) {
+        if (params.key === 'Enter') acceptedAt = clock.now()
+        return {}
+      } })
+      const work = session.reconnectMcpWithCause(f.key, latchRowStateRead('waiting')).then(result => { settled = true; return result })
+      await clock.flush()
+      expect(f.h.stub.calls.sendKeysCalls.map(p => p.text ?? p.key)).toEqual([command])
+      await clock.advance(ENTER_DELAY_MS)
+      expect(acceptedAt).toBe(ENTER_DELAY_MS)
+      expect(settled).toBe(false)
+      expect(pauses).toEqual([ENTER_DELAY_MS, TYPED_RECONNECT_POLL_MS])
+      const callsAtEnter = f.h.stub.callCount()
+      expect(f.h.stub.calls.sendKeysCalls.map(p => p.text ?? p.key)).toEqual([command, 'Enter'])
+      if (evidence !== 'no connection') clock.setTimeout(() => f.connect(),
+        TYPED_RECONNECT_CONFIRM_MS + (evidence === 'connection after deadline' ? TYPED_RECONNECT_POLL_MS : 0))
+
+      await clock.advance(TYPED_RECONNECT_CONFIRM_MS - 1)
+      expect(clock.now() - acceptedAt!).toBe(TYPED_RECONNECT_CONFIRM_MS - 1)
+      expect(getSessionByPersona(f.key)).toBeUndefined()
+      expect(settled).toBe(false)
+      expect(life.owner(f.key)).toBe('reconnect')
+      expect(f.h.stub.callCount()).toBe(callsAtEnter)
+      await clock.advance(1)
+      expect(settled).toBe(true)
+      const result = await work
+      expect(result).toEqual({ outcome: evidence === 'connection at deadline' ? 'ok' : 'connection-unconfirmed' })
+      expect(clock.now() - acceptedAt!).toBe(TYPED_RECONNECT_CONFIRM_MS)
+      expect(life.owner(f.key)).toBe('free')
+      expect(life.deferred(f.key) !== undefined).toBe(evidence !== 'connection at deadline')
+      expect(pauses.slice(1)).toEqual(Array(TYPED_RECONNECT_CONFIRM_MS / TYPED_RECONNECT_POLL_MS).fill(TYPED_RECONNECT_POLL_MS))
+      if (evidence === 'connection after deadline') {
+        expect(getSessionByPersona(f.key)).toBeUndefined()
+        await clock.advance(TYPED_RECONNECT_POLL_MS)
+        expect(getSessionByPersona(f.key)?.connected).toBe(true)
+        expect(await work).toEqual({ outcome: 'connection-unconfirmed' })
+        expect(life.deferred(f.key)).toBeDefined()
+      }
+      expect(f.h.stub.callCount()).toBe(callsAtEnter)
+      expect(f.h.stub.calls.sendKeysCalls.map(p => p.text ?? p.key)).toEqual([command, 'Enter'])
+      expect(clock.pendingCount()).toBe(0)
+      noRestart(f)
+    },
+  )
+})
+
+describe('b.ehz round6: impossible confirmation releases the reconnect lease', () => {
+  test.each(['still not up', 'refused then up'] as const)('%s: a not-up admission releases the lease before the next periodic reconnect', async state => {
+    const f = fixture('text'), clock = f.h.clock, life = f.life()
+    f.allowInput()
+    f.h.setUp(f.key, false)
+    life.defer(f.key)
+    recordFailure(f.key)
+    const failures = getFailureCount(f.key)
+    const admissions: string[] = []
+    f.h.script({ sendKeysFn(params) {
+      if (params.key === 'Enter') {
+        const admission = f.h.admitSession(personaOf(f.h, f.key).working_directory)
+        admissions.push(admission.kind)
+        if (admission.kind === 'admitted') f.connect()
+        else if (state === 'refused then up') f.h.setUp(f.key, true)
+      }
+      return {}
+    } })
+    let firstResult: session.ReconnectResult | undefined, finishedAt: number | undefined
+    const first = session.reconnectMcpWithCause(f.key, latchRowStateRead('waiting')).then(result => {
+      firstResult = result; finishedAt = clock.now(); return result
+    })
+    await clock.flush()
+    await clock.advance(ENTER_DELAY_MS + TYPED_RECONNECT_POLL_MS)
+    expect(admissions).toEqual(['not-up'])
+    expect(f.h.stub.calls.sendKeysCalls.map(p => p.text ?? p.key)).toEqual([command, 'Enter'])
+    const firstCheckpoint = { outcome: firstResult?.outcome ?? 'pending', owner: life.owner(f.key),
+      deferred: life.deferred(f.key) !== undefined, failures: getFailureCount(f.key) }
+
+    f.h.setUp(f.key, true)
+    await clock.advance(NOT_NOW_RETRY_MS[0])
+    let secondResult: session.ReconnectResult | undefined
+    const second = session.reconnectMcpWithCause(f.key, latchRowStateRead('waiting')).then(result => { secondResult = result; return result })
+    await clock.flush()
+    await clock.advance(ENTER_DELAY_MS)
+    const periodicAttemptFinishedAt = clock.now()
+    // Bound and measure the old behavior too, without awaiting a frozen clock.
+    if (firstResult === undefined) await clock.advanceTo(ENTER_DELAY_MS + TYPED_RECONNECT_CONFIRM_MS)
+    // Compare both attempts together so the pre-fix failure also shows the
+    // periodic attempt lost its chance to type while A still held the lease.
+    expect({ first: firstCheckpoint, firstElapsedMs: finishedAt === undefined ? 'pending' : finishedAt - ENTER_DELAY_MS,
+      second: secondResult?.outcome ?? 'pending',
+      keys: f.h.stub.calls.sendKeysCalls.map(p => p.text ?? p.key) }).toEqual({
+      first: { outcome: 'connection-unconfirmed', owner: 'free', deferred: true, failures },
+      firstElapsedMs: expect.any(Number),
+      second: 'ok', keys: [command, 'Enter', command, 'Enter'],
+    })
+    expect(await first).toEqual({ outcome: 'connection-unconfirmed' })
+    expect(finishedAt!).toBeLessThanOrEqual(ENTER_DELAY_MS + TYPED_RECONNECT_POLL_MS)
+    expect(periodicAttemptFinishedAt).toBeLessThan(ENTER_DELAY_MS + TYPED_RECONNECT_CONFIRM_MS)
+    expect(await second).toEqual({ outcome: 'ok' })
+    expect(admissions).toEqual(['not-up', 'admitted'])
+    expect(getFailureCount(f.key)).toBe(failures)
+    expect(life.owner(f.key)).toBe('free')
+    expect(life.deferred(f.key)).toBeUndefined()
+    expect([...f.h.lines, ...f.h.errors].join('\n')).not.toContain('nothing was typed')
+    expect([f.h.stub.calls.spawnCalls, f.h.stub.calls.resumeCalls, f.h.stub.calls.killCalls, f.h.stub.calls.readPaneCalls]).toEqual([[], [], [], []])
+  })
+
+  test.each(['before attempt', 'between text and Enter'] as const)(
+    'a not-up refusal %s cannot shorten a later possible confirmation', async refusalAt => {
+      const f = fixture('text'), clock = f.h.clock, life = f.life()
+      f.allowInput()
+      const refuse = () => {
+        f.h.setUp(f.key, false)
+        expect(f.h.admitSession(personaOf(f.h, f.key).working_directory)).toEqual({ kind: 'not-up', persona: personaOf(f.h, f.key) })
+        f.h.setUp(f.key, true)
+      }
+      if (refusalAt === 'before attempt') refuse()
+      let settled = false
+      const work = session.reconnectMcpWithCause(f.key, latchRowStateRead('waiting')).then(result => { settled = true; return result })
+      await clock.flush()
+      expect(f.h.stub.calls.sendKeysCalls.map(p => p.text ?? p.key)).toEqual([command])
+      if (refusalAt === 'between text and Enter') refuse()
+      await clock.advance(ENTER_DELAY_MS)
+      const callsAtEnter = f.h.stub.callCount()
+      expect(settled).toBe(false)
+      await clock.advance(TYPED_RECONNECT_CONFIRM_MS - 1)
+      expect(settled).toBe(false)
+      expect(life.owner(f.key)).toBe('reconnect')
+      expect(f.h.admitSession(personaOf(f.h, f.key).working_directory).kind).toBe('admitted')
+      f.connect()
+      await clock.advance(1)
+      expect(settled).toBe(true)
+      expect(await work).toEqual({ outcome: 'ok' })
+      expect(life.owner(f.key)).toBe('free')
+      expect(life.deferred(f.key)).toBeUndefined()
+      expect(f.h.stub.callCount()).toBe(callsAtEnter)
+      expect(f.h.stub.calls.sendKeysCalls.map(p => p.text ?? p.key)).toEqual([command, 'Enter'])
+    },
+  )
+})
+
+describe('b.ehz round8: independent confirmation signals', () => {
+  test('down without admission ends confirmation within one poll and retains the deferral', async () => {
+    const f = fixture('text'), clock = f.h.clock, life = f.life()
+    f.allowInput()
+    f.h.setUp(f.key, true)
+    life.defer(f.key)
+    recordFailure(f.key)
+    const failures = getFailureCount(f.key)
+    let acceptedAt: number | undefined, finishedAt: number | undefined, result: session.ReconnectResult | undefined
+    f.h.script({ sendKeysFn(params) {
+      if (params.key === 'Enter') {
+        acceptedAt = clock.now()
+        // No admitSession call: only the persona-up signal can stop this wait.
+        clock.setTimeout(() => f.h.setUp(f.key, false), TYPED_RECONNECT_POLL_MS / 2)
+      }
+      return {}
+    } })
+    const work = session.reconnectMcpWithCause(f.key, latchRowStateRead('waiting')).then(value => {
+      finishedAt = clock.now(); result = value; return value
+    })
+    await clock.flush()
+    await clock.advance(ENTER_DELAY_MS)
+    expect(acceptedAt).toBe(ENTER_DELAY_MS)
+    expect(result).toBeUndefined()
+    expect(life.owner(f.key)).toBe('reconnect')
+    const callsAtEnter = f.h.stub.callCount()
+    await clock.advance(TYPED_RECONNECT_POLL_MS - 1)
+    expect(result).toBeUndefined()
+    await clock.advance(1)
+    expect(result).toEqual({ outcome: 'connection-unconfirmed' })
+    expect(await work).toEqual({ outcome: 'connection-unconfirmed' })
+    expect(finishedAt! - acceptedAt!).toBeLessThanOrEqual(TYPED_RECONNECT_POLL_MS)
+    expect(life.deferred(f.key)).toEqual({ due: false })
+    expect(life.owner(f.key)).toBe('free')
+    expect(getFailureCount(f.key)).toBe(failures)
+    expect(getSessionByPersona(f.key)).toBeUndefined()
+    expect(f.h.stub.callCount()).toBe(callsAtEnter)
+    expect(f.h.stub.calls.sendKeysCalls.map(p => p.text ?? p.key)).toEqual([command, 'Enter'])
+    expect([f.h.stub.calls.spawnCalls, f.h.stub.calls.resumeCalls, f.h.stub.calls.killCalls, f.h.stub.calls.readPaneCalls]).toEqual([[], [], [], []])
+    expect(clock.pendingCount()).toBe(0)
+  })
+
+  test('a fresh connection wins over a refusal during the same observed Enter attempt', async () => {
+    const f = fixture('text'), clock = f.h.clock, life = f.life()
+    f.allowInput()
+    f.h.setUp(f.key, true)
+    const prior = f.connect(), admissions: string[] = []
+    life.defer(f.key)
+    let result: session.ReconnectResult | undefined
+    f.h.script({ sendKeysFn(params) {
+      if (params.key === 'Enter') clock.setTimeout(() => {
+        f.h.setUp(f.key, false)
+        admissions.push(f.h.admitSession(personaOf(f.h, f.key).working_directory).kind)
+        f.h.setUp(f.key, true)
+        const admission = f.h.admitSession(personaOf(f.h, f.key).working_directory)
+        admissions.push(admission.kind)
+        if (admission.kind === 'admitted') f.connect()
+      }, TYPED_RECONNECT_POLL_MS / 2)
+      return {}
+    } })
+    const work = session.reconnectMcpWithCause(f.key, latchRowStateRead('waiting')).then(value => { result = value; return value })
+    await clock.flush()
+    await clock.advance(ENTER_DELAY_MS)
+    expect(result).toBeUndefined()
+    expect(life.owner(f.key)).toBe('reconnect')
+    const callsAtEnter = f.h.stub.callCount()
+    await clock.advance(TYPED_RECONNECT_POLL_MS - 1)
+    expect(admissions).toEqual(['not-up', 'admitted'])
+    expect(getSessionByPersona(f.key)).not.toBe(prior)
+    expect(getSessionByPersona(f.key)?.connected).toBe(true)
+    expect(result).toBeUndefined()
+    await clock.advance(1)
+    expect(result).toEqual({ outcome: 'ok' })
+    expect(await work).toEqual({ outcome: 'ok' })
+    expect(life.deferred(f.key)).toBeUndefined()
+    expect(life.owner(f.key)).toBe('free')
+    expect(f.h.stub.callCount()).toBe(callsAtEnter)
+    expect(f.h.stub.calls.sendKeysCalls.map(p => p.text ?? p.key)).toEqual([command, 'Enter'])
+    expect(f.h.stub.calls.readPaneCalls).toEqual([])
+    expect(clock.pendingCount()).toBe(0)
+    noRestart(f)
+  })
+})
 
 function noRestart(f: ReturnType<typeof fixture>) {
   expect(getFailureCount(f.key)).toBe(0)
@@ -121,7 +408,7 @@ describe('reconnect native submission refusal', () => {
     f.row.state = 'working'; await f.run()
     expect(f.h.stub.calls.sendKeysCalls).toHaveLength(1)
     f.row.state = 'waiting'
-    expect((await f.run()).outcome).toBe('ok')
+    expect((await f.runConnected()).outcome).toBe('ok')
     expect(f.timeline.slice(timeline)[0]).toBe('get')
     expect(f.h.stub.calls.sendKeysCalls.map(p => p.text ?? p.key)).toEqual([command, command, 'Enter'])
     noRestart(f)
@@ -131,7 +418,7 @@ describe('reconnect native submission refusal', () => {
     const f = fixture('enter', noInput)
     expect((await f.run()).outcome).toBe('transient')
     expect(f.h.errors.filter(line => line.startsWith('[slack] reconnect:'))).toEqual([buildAdInputOutcomeLine({ personaRef: `persona=${f.key}`, site: 'reconnect', facts: submissionUnconfirmedFactsOf(errSubmissionUnconfirmed(noInput), 'enter')!, state: 'waiting' })])
-    expect((await f.run()).outcome).toBe('ok')
+    expect((await f.runConnected()).outcome).toBe('ok')
     expect(f.h.stub.calls.sendKeysCalls.map(p => p.text ?? p.key)).toEqual([command, 'Enter', 'Enter'])
     expect(f.life().reconnectInput(f.key)).toBeUndefined()
     noRestart(f)
@@ -184,7 +471,9 @@ describe('reconnect durable B ruling', () => {
       if (reading.kind !== 'record') throw new Error('expected durable Enter intent')
       expect(reading.record.step).toBe('enter-intent')
       enters.push(reading.record.revision)
-      return refusedEnters++ < 2 ? errTmuxUnresponsive('send-keys') : {}
+      if (refusedEnters++ < 2) return errTmuxUnresponsive('send-keys')
+      f.connect()
+      return {}
     } })
     const attempts = step === 'text' ? 4 : 3
     for (let attempt = 0; attempt < attempts; attempt++) {
@@ -205,6 +494,34 @@ describe('reconnect durable B ruling', () => {
     expect(f.h.stub.calls.killCalls).toEqual([])
   })
 
+  test('main wires exactly one production input-hold loader into startup and later input preparation', () => {
+    const source = stripComments(readFileSync(new URL('../src/server.ts', import.meta.url), 'utf8'))
+    const main = source.slice(...mainBody(source))
+    expect(indicesOf(/\bconst\s+prepareInputHold\s*=\s*createInputHoldLoader\s*\(/g, main)).toHaveLength(1)
+    expect(objectProperties(onlyCallArguments(main, 'createInputHoldLoader'))).toEqual(new Map([
+      ['getAppliedPersona', 'getAppliedPersona'], ['inputHolds', 'inputHolds'], ['deliveryQueue', 'deliveryQueue!'],
+      ['deliveryLifecycle', 'deliveryLifecycle'], ['noticeEpisodes', 'noticeEpisodes'],
+    ]))
+    const loaderArguments = (code: string) => callsOf(code, 'prepareInputHold').map(at => callArguments(code, at).replace(/\s+/g, ''))
+    const startupBodies = indicesOf(/\bfor\s*\(/g, main).map(at => balancedAfter(main, at, '(', ')'))
+      .filter(([from, to]) => main.slice(from, to).replace(/\s+/g, '') === 'constpersonaofpersonaConfig.personas.filter(isSupportedPersona)')
+      .map(([, to]) => {
+        const tail = main.slice(to + 1).trimStart()
+        return tail.startsWith('{') ? tail.slice(...balancedAfter(tail, 0, '{', '}'))
+          : tail.slice(0, balancedAfter(tail, 0, '(', ')')[1] + 1)
+      }).filter(body => callsOf(body, 'prepareInputHold').length > 0)
+    expect(startupBodies).toHaveLength(1)
+    expect(loaderArguments(startupBodies[0]!)).toEqual(['persona.key'])
+    expect(loaderArguments(main)).toEqual(['persona.key', 'key'])
+    expect(objectProperties(onlyCallArguments(main, 'setSubmissionInputServices')).get('prepare')).toBe('prepareInputHold')
+    const clientFor = objectProperties(onlyCallArguments(main, 'createDeliveryEngines')).get('clientFor')!
+    const arrowAt = clientFor.indexOf('=>')
+    expect(clientFor.slice(0, arrowAt).replace(/\s+/g, '')).toMatch(/^(?:key|\(key\))$/)
+    const clientBody = clientFor.slice(...balancedAfter(clientFor, arrowAt + 2, '{', '}'))
+    expect(loaderArguments(clientBody)).toEqual(['key'])
+    expect(callsOf(clientBody, 'prepareInputHold')[0]).toBe(clientBody.search(/\S/))
+  })
+
   test.each(['text', 'enter'] as const)('test-18 restart between generic %s refusals removes only the old intent at actual startup', async step => {
     const f = await persistent(step)
     const steps: string[] = [], write = f.disk.io.write
@@ -217,6 +534,7 @@ describe('reconnect durable B ruling', () => {
         return errTmuxUnresponsive('send-keys')
       }
       if (params.key === 'Enter' && refusedEnters++ < (step === 'enter' ? 2 : 1)) return errTmuxUnresponsive('send-keys')
+      if (params.key === 'Enter') f.connect()
       return {}
     } })
     expect((await f.run()).outcome).toBe('transient')
@@ -225,23 +543,20 @@ describe('reconnect durable B ruling', () => {
     const holds = await f.reload()
     const queue = await makeQueue(f.h.stateDir)
     cleanups.push(() => queue.stop())
-    // Execute main's actual startup closure; do not reproduce its intent rule.
-    const source = readFileSync(new URL('../src/server.ts', import.meta.url), 'utf8')
-    const tree = ts.createSourceFile('server.ts', source, ts.ScriptTarget.Latest, true)
-    const main = tree.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'main') as ts.FunctionDeclaration
-    const declarations = main.body!.statements.filter(ts.isVariableStatement).flatMap(node => [...node.declarationList.declarations])
-      .filter(node => node.name.getText(tree) === 'loadInputHold')
-    expect(declarations).toHaveLength(1)
-    // Older source has no delivered-hold helper in this closure. Resolve only
-    // its actual dependencies so the same regression runs on ceb15c72 too.
-    const clearDeliveredInputHold = declarations[0]!.initializer!.getText(tree).includes('clearDeliveredInputHold')
-      ? (await import('../src/ad-input-custody.ts')).clearDeliveredInputHold : undefined
-    const js = ts.transpileModule(`const callback = (${declarations[0]!.initializer!.getText(tree)});`, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None } }).outputText
-    const bindings = { loadedInputKeys: new Set<string>(), inputHolds: holds, deliveryQueue: queue, deliveryLifecycle: f.life(), clearDeliveredInputHold,
-      getAppliedPersona: () => personaOf(f.h, f.key), buildAdInputHoldNotice,
+    // Exercise the production factory wired into main above. Older revisions
+    // such as ceb15c72 predate that export and cannot run this factory test.
+    let eligible = false
+    const load = createInputHoldLoader({ inputHolds: holds, deliveryQueue: queue, deliveryLifecycle: f.life(),
+      getAppliedPersona: key => eligible ? personaOf(f.h, key) : undefined,
       noticeEpisodes: { begin: (key: string, episode: 'ad-input-unconfirmed') => f.h.episodes.begin(key, episode), post: (key: string, episode: 'ad-input-unconfirmed', text: string) => f.h.episodes.post(key, episode, text) },
-    }
-    const load = new Function(...Object.keys(bindings), `${js}\nreturn callback;`)(...Object.values(bindings)) as (key: string) => void
+    })
+    const before = holds.get(f.key)
+    load(f.key)
+    expect(holds.get(f.key)).toEqual(before)
+    expect(f.disk.fresh().load(f.key)).toEqual(before)
+    expect(f.life().inputHeld(f.key)).toBe(false)
+    expect(f.h.episodeNotices).toEqual([])
+    eligible = true
     load(f.key)
     expect(holds.get(f.key)).toEqual({ kind: 'clear' })
     expect(existsSync(holds.path(f.key))).toBe(false)
@@ -250,7 +565,7 @@ describe('reconnect durable B ruling', () => {
     expect((await f.run()).outcome).toBe('transient')
     expect(holds.get(f.key)).toMatchObject({ kind: 'record', record: { step: 'enter-intent' } })
     expect(f.life().inputHeld(f.key)).toBe(false)
-    expect((await f.run()).outcome).toBe('ok')
+    expect((await f.runConnected()).outcome).toBe('ok')
     expect(f.h.stub.calls.sendKeysCalls.map(p => p.text ?? p.key)).toEqual(step === 'enter' ? [command, 'Enter', command, 'Enter', 'Enter'] : [command, command, 'Enter', 'Enter'])
     expect(f.disk.fresh().load(f.key)).toEqual({ kind: 'clear' })
     expect(f.h.episodeNotices).toEqual([])
@@ -277,7 +592,7 @@ describe('reconnect durable B ruling', () => {
     if (!initial.ok) throw new Error(initial.code)
     if (step === 'enter-intent') expect(f.disk.store.advance(f.key, initial.value.revision, step).ok).toBe(true)
     await f.reload()
-    expect((await f.run()).outcome).toBe('ok')
+    expect((await f.runConnected()).outcome).toBe('ok')
     // Before b.bvq a CSCB restart lost the in-memory reconnect draft and
     // started the ordinary guarded text/Enter sequence again.
     expect(f.h.stub.calls.sendKeysCalls.map(p => p.text ?? p.key)).toEqual([command, 'Enter'])
@@ -296,13 +611,13 @@ describe('reconnect durable B ruling', () => {
     if (launch === 'spawn') f.row.session_id = 'fresh-session'
     else { f.row.state = launch; await f.run() }
     f.row.state = 'waiting'
-    expect((await f.run()).outcome).toBe('ok')
+    expect((await f.runConnected()).outcome).toBe('ok')
     expect(f.row.session_id).toBe(launch === 'spawn' ? 'fresh-session' : sessionId)
     expect(f.h.stub.calls.sendKeysCalls.slice(keys.length).map(p => p.text ?? p.key)).toEqual([command, 'Enter'])
     expect(f.disk.fresh().load(f.key)).toEqual({ kind: 'clear' })
     await f.reload()
     expect(f.life().inputHeld(f.key)).toBe(false)
-    expect((await f.run()).outcome).toBe('ok')
+    expect((await f.runConnected()).outcome).toBe('ok')
     noRestart(f)
   })
 
@@ -407,7 +722,7 @@ describe('reconnect durable B ruling', () => {
     expect(f.h.stub.calls.sendKeysCalls).toEqual(calls)
     expect(holds.get(f.key).kind).toBe('record')
     expect(f.h.episodeNotices).toHaveLength(1)
-    expect((await f.run(f.sibling)).outcome).toBe('ok')
+    expect((await f.runConnected(f.sibling)).outcome).toBe('ok')
     expect(f.h.stub.calls.sendKeysCalls.filter(p => p.instance_id === personaInstanceId(f.sibling)).map(p => p.text ?? p.key)).toEqual([command, 'Enter'])
     noRestart(f)
     assertNoLeak([f.h.episodeNotices, f.h.lines, f.h.errors])
@@ -433,7 +748,7 @@ describe('reconnect durable B ruling', () => {
     expect(f.h.stub.calls.sendKeysCalls).toHaveLength(prior)
     expect(existsSync(f.disk.store.path(f.key))).toBe(false)
     f.row.state = 'waiting'; f.row.launch_started_at = null
-    expect((await f.run()).outcome).toBe('ok')
+    expect((await f.runConnected()).outcome).toBe('ok')
     expect(f.h.stub.calls.sendKeysCalls.slice(prior).map(p => p.text ?? p.key)).toEqual([command, 'Enter'])
     noRestart(f)
   })
@@ -443,7 +758,7 @@ describe('reconnect durable B ruling', () => {
     await f.life().stop()
     rmSync(f.disk.store.path(f.key))
     await f.reload()
-    expect((await f.run()).outcome).toBe('ok')
+    expect((await f.runConnected()).outcome).toBe('ok')
     expect(f.h.stub.calls.sendKeysCalls.slice(-2).map(p => p.text ?? p.key)).toEqual([command, 'Enter'])
     noRestart(f)
   })

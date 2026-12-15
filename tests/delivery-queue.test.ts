@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import * as fs from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
-import { createDeliveryQueue, isOpenItem, isQueueItemClosed, itemOpenedAt, isQueueRecord, isReactionKey, parseQueueRecord, QueueNotWithdrawable, QueueOutcomeFinal, QUEUE_DIRECTORY_MODE, QUEUE_FILE_MODE, QUEUE_KEY_KEEP_MS, QUEUE_COMPACT_INTERVAL_MS, QUEUE_GROUP_COMMIT_MAX, reactionKeyString, type AcceptedRecord, type AcceptedInput, type HoldField, type HoldOutcome, type HoldResolution, type QueueRecord, type QueueThreadJoin, type QueueEvent, type QueueStoreKind, type DeliveryQueue, type ReactionAcceptedInput, type ReactionKey, type WithdrawnRecord, type QueueAcceptDecision, type SubmittedRecord } from '../src/delivery-queue.ts'
+import { createDeliveryQueue, isOpenItem, isQueueItemClosed, itemOpenedAt, isQueueRecord, isReactionKey, parseQueueRecord, QueueNotWithdrawable, QueueOutcomeFinal, QUEUE_DIRECTORY_MODE, QUEUE_FILE_MODE, QUEUE_KEY_KEEP_MS, QUEUE_COMPACT_INTERVAL_MS, QUEUE_GROUP_COMMIT_MAX, reactionKeyString, type AcceptedRecord, type AcceptedInput, type HoldField, type HoldOutcome, type HoldResolution, type QueueRecord, type QueueThreadJoin, type QueueEvent, type QueueStoreKind, type DeliveryQueue, type ReactionAcceptedInput, type ReactionKey, type WithdrawnRecord, type QueueAcceptDecision, type SubmittedRecord, QueueAppendCancelled } from '../src/delivery-queue.ts'
 import { assertNoLeak, LEAK_SENTINEL } from './test-helpers/credentials.ts'
 import { makeDeliveryNoticeHarness, type DeliveryNoticeHarness } from './test-helpers/delivery-notices.ts'
 import { MAX_RELOAD_FILE_BYTES } from '../src/config.ts'
@@ -117,6 +117,238 @@ describe('recovery of a journal skipped at start', () => {
     expect(q.items('alpha').map(item => item.accepted.seq)).toEqual([1])
     allowed = true; current = true
     expect(await q.loadForRecovery!('alpha', () => current)).toBe(1)
+})
+
+})
+
+test.each(['valid', 'torn'] as const)('startup preserves a refused %s journal without replay or repair while its supported peer recovers', async shape => {
+  const records = [accepted(), fixedRecord()] as const
+  const torn = tornRecord(deliveredRecord(), 'part')
+  seedQueue(dir, shape === 'valid' ? records : [...records, torn])
+  seedQueue(dir, [...records, torn], 'beta')
+  const before = fs.readFileSync(queuePath(dir))
+  const peerBefore = fs.readFileSync(queuePath(dir, 'beta'))
+  const events: QueueEvent[] = []
+  // Both journals exist before construction; no acceptance can trigger a load.
+  const q = createDeliveryQueue({ stateDir: dir, canMaintain: key => key !== 'alpha', onEvent: event => { events.push(event) } })
+  queues.push(q)
+  await q.start()
+
+  expect(fs.readFileSync(queuePath(dir))).toEqual(before)
+  expect(fs.readdirSync(join(dir, 'queue')).filter(name => name.startsWith('alpha.'))).toEqual(['alpha.jsonl'])
+  expect(q.items('alpha')).toEqual([])
+  expect(q.startupFindings().filter(event => event.key === 'alpha')).toEqual([])
+  expect(events.filter(event => event.key === 'alpha')).toEqual([])
+
+  expect(fs.readFileSync(queuePath(dir, 'beta'))).not.toEqual(peerBefore)
+  expect(withoutItemIds(readQueue(dir, 'beta'))).toEqual([
+    { ...records[0], attempt_high_watermark: 0 }, records[1],
+    { v: 1, kind: 'accepted', seq: 1, compact: 'allocation' },
+  ])
+  expect(q.item('beta', 1)).toMatchObject({ accepted: records[0], fixed: records[1], delivered: false })
+  expect(q.openCount('beta')).toBe(1)
+  const finding = q.startupFindings().find(event => event.key === 'beta' && event.type === 'record-unreadable')
+  expect(finding).toMatchObject({ type: 'record-unreadable', key: 'beta', line: 3 })
+  if (finding?.type !== 'record-unreadable') throw new Error('missing supported-peer quarantine finding')
+  expect(fs.readFileSync(finding.quarantinePath, 'utf8')).toContain(torn)
+})
+
+test('refused maintenance preserves journal bytes while injected custody and a healthy peer remain available', async () => {
+  let refused = false
+  const q = await open({ canMaintain: key => key !== 'alpha' || !refused })
+  await q.accept('alpha', injectedInput({ text: 'kept' }))
+  await q.append('alpha', fixedRecord(1, ['kept']))
+  await q.append('alpha', deliveredRecord(1))
+  refused = true
+  const before = fs.readFileSync(queuePath(dir))
+  await q.compact('alpha')
+  expect(fs.readFileSync(queuePath(dir))).toEqual(before)
+  expect((await q.accept('alpha', injectedInput({ text: 'accepted while refused' }))).status).toBe('accepted')
+  expect(q.openCount('alpha')).toBe(1)
+  expect(fs.readFileSync(queuePath(dir)).subarray(0, before.length)).toEqual(before)
+  await q.accept('beta', injectedInput())
+  await q.append('beta', fixedRecord())
+  await q.append('beta', deliveredRecord())
+  const peerBefore = fs.readFileSync(queuePath(dir, 'beta'))
+  await q.compact()
+  expect(fs.readFileSync(queuePath(dir, 'beta'))).not.toEqual(peerBefore)
+  expect(readQueue(dir).filter(r => r.kind === 'accepted')).toHaveLength(2)
+})
+
+describe('restored queue replay and preparation custody', () => {
+  test.each(['recovery-first', 'injection-first'] as const)('%s keeps the disk boundary through later acceptance and compaction', async order => {
+    seedQueue(dir, [1, 2].map(seq => acceptedRecord(seq, injectedInput({ text: `disk ${seq}`, ts: `${seq}.000000` }), 1000)))
+    const before = fs.readFileSync(queuePath(dir))
+    let eligible = false
+    const q = await open({ canMaintain: () => eligible })
+    expect(q.items('alpha')).toEqual([])
+    expect(fs.readFileSync(queuePath(dir))).toEqual(before)
+    if (order === 'recovery-first') {
+      eligible = true
+      expect(await q.loadForRecovery!('alpha', () => true)).toBe(2)
+    }
+    expect(await q.accept('alpha', injectedInput({ text: 'this run' }))).toMatchObject({ status: 'accepted', seq: 3 })
+    eligible = true
+    expect(await q.loadForRecovery!('alpha', () => true)).toBe(2)
+    await q.compact('alpha')
+    expect(await q.loadForRecovery!('alpha', () => true)).toBe(2)
+    expect(q.items('alpha').map(i => [i.accepted.seq, i.accepted.text])).toEqual([[1, 'disk 1'], [2, 'disk 2'], [3, 'this run']])
+    expect(q.items('alpha').every(i => i.fixed === undefined && !i.delivered)).toBe(true)
+    assertNoLeak(readQueue(dir))
+  })
+
+  test('an empty recovery publishes boundary zero without allocating a journal', async () => {
+    const q = await open()
+    expect(await q.loadForRecovery!('alpha', () => true)).toBe(0)
+    expect(fs.existsSync(queuePath(dir))).toBe(false)
+    await q.accept('alpha', injectedInput())
+    expect(await q.loadForRecovery!('alpha', () => true)).toBe(0)
+  })
+
+  test.each(['read', 'quarantine', 'repair'] as const)('%s failure preserves complete custody and the original replay boundary', async fault => {
+    seedQueue(dir, [acceptedRecord(1, injectedInput({ text: 'disk', ts: '1.000000' }), 1000), '{"v":99,"kind":"accepted","seq":9}\n'])
+    const before = fs.readFileSync(queuePath(dir))
+    let eligible = false, failing = true
+    const events: QueueEvent[] = []
+    const io = durableIo({ base: { ...fs,
+      readFileSync(path: fs.PathOrFileDescriptor, ...args: unknown[]) {
+        if (failing && fault === 'read' && String(path) === queuePath(dir)) throw new Error('EIO recovery read')
+        return (fs.readFileSync as Function)(path, ...args)
+      },
+      openSync(...args: Parameters<typeof fs.openSync>) {
+        if (failing && fault === 'repair' && String(args[0]).endsWith('.tmp')) throw new Error('EIO recovery repair')
+        return fs.openSync(...args)
+      },
+    } as typeof fs, before(step) {
+      if (failing && fault === 'quarantine' && step.op === 'fsync' && step.path.includes('.unreadable-')) throw new Error('EIO recovery quarantine')
+    } })
+    const q = await open({ fs: io.fs, canMaintain: () => eligible, onEvent: event => events.push(event) })
+    eligible = true
+    if (fault === 'repair') {
+      expect(await q.loadForRecovery!('alpha', () => true)).toBe(1)
+      expect(q.items('alpha').map(i => i.accepted.text)).toEqual(['disk'])
+      await expect(q.append('alpha', fixedRecord())).rejects.toThrow('EIO recovery repair')
+      expect(q.item('alpha', 1)!.fixed).toBeUndefined()
+    } else {
+      await expect(q.loadForRecovery!('alpha', () => true)).rejects.toThrow(`EIO recovery ${fault}`)
+      expect(q.items('alpha')).toEqual([])
+    }
+    expect(fs.readFileSync(queuePath(dir))).toEqual(before)
+    failing = false
+    expect(await q.loadForRecovery!('alpha', () => true)).toBe(1)
+    await q.append('alpha', fixedRecord(1, ['disk']))
+    await q.accept('alpha', injectedInput({ text: 'new' }))
+    await q.compact('alpha')
+    expect(await q.loadForRecovery!('alpha', () => true)).toBe(1)
+    expect(q.items('alpha').map(i => [i.accepted.seq, i.accepted.text])).toEqual([[1, 'disk'], [2, 'new']])
+    expect(readQueue(dir).filter(r => r.kind === 'fixed')).toEqual([fixedRecord(1, ['disk'])])
+    assertNoLeak([events, readQueue(dir)])
+  })
+
+  test.each(['eligibility-false', 'eligibility-throws', 'caller-false', 'caller-throws'] as const)('%s cancels before recovery or preparation enters the writer', async how => {
+    let eligible = false
+    const current = () => { if (how === 'caller-throws') throw new Error('ended caller'); return how !== 'caller-false' }
+    const q = await open({ canMaintain: () => {
+      if (how === 'eligibility-throws') throw new Error('no declaration')
+      return eligible
+    } })
+    await q.accept('alpha', injectedInput())
+    eligible = how.startsWith('caller')
+    const before = fs.readFileSync(queuePath(dir))
+    expect(await q.loadForRecovery!('alpha', current)).toBeUndefined()
+    await expect(q.append('alpha', fixedRecord(), current)).rejects.toBeInstanceOf(QueueAppendCancelled)
+    expect(fs.readFileSync(queuePath(dir))).toEqual(before)
+    expect(q.isWritable!('alpha')).toBe(true)
+    expect(q.item('alpha', 1)!.fixed).toBeUndefined()
+    expect(q.item('alpha', 1)!.delivered).toBe(false)
+  })
+
+  test('a queued preparation rechecks eligibility inside its serialized turn', async () => {
+    const gate = holdFirstSync(path => path === queuePath(dir), { armed: false })
+    let eligible = true
+    const events: QueueEvent[] = []
+    const q = await open({ fs: gate.io.fs, canMaintain: () => eligible, onEvent: event => events.push(event) })
+    await q.accept('alpha', injectedInput())
+    gate.state.armed = true
+    const accepting = q.accept('alpha', injectedInput({ text: 'later' }))
+    await gate.reached()
+    const fixing = q.append('alpha', fixedRecord()).then(() => null, error => error)
+    eligible = false
+    gate.gate.release()
+    expect((await accepting).status).toBe('accepted')
+    expect(await fixing).toBeInstanceOf(QueueAppendCancelled)
+    expect(readQueue(dir).map(r => r.kind)).toEqual(['accepted', 'accepted'])
+    expect(events.filter(e => e.type === 'append-failed')).toEqual([])
+    expect(q.isWritable!('alpha')).toBe(true)
+  })
+
+  test.each(['fixed', 'withdrawn'] as const)('%s cancellation after the held first-load await publishes no outcome or loaded callback', async kind => {
+    seedQueue(dir, [acceptedRecord(1, injectedInput({ ts: '1.000000' }), 1000), '{"v":99,"kind":"accepted","seq":9}\n'])
+    const gate = holdFirstSync(path => path.includes('.unreadable-'))
+    let eligible = false, alive = true
+    const loaded: string[] = [], events: QueueEvent[] = []
+    const q = await open({ fs: gate.io.fs, canMaintain: () => eligible, onLoadedAfterStart: key => { loaded.push(key) }, onEvent: event => events.push(event) })
+    const before = fs.readFileSync(queuePath(dir))
+    eligible = true
+    const record: QueueRecord = kind === 'fixed' ? fixedRecord() : { v: 1, kind: 'withdrawn', seq: 1, reason: 'server-post', at: 1000 }
+    const fixing = q.append('alpha', record, () => alive).then(() => null, error => error)
+    await gate.reached()
+    alive = false
+    gate.gate.release()
+    expect(await fixing).toBeInstanceOf(QueueAppendCancelled)
+    expect(q.item('alpha', 1)!.fixed).toBeUndefined()
+    expect(q.item('alpha', 1)!.withdrawn).toBeUndefined()
+    expect(q.item('alpha', 1)!.delivered).toBe(false)
+    expect(loaded).toEqual([])
+    expect(events.filter(e => e.type === 'append-failed')).toEqual([])
+    // The completed quarantine retained the replay, but cancellation stopped
+    // its required rewrite. That pending repair, not a storage-failed event,
+    // keeps writes unavailable until a current recovery finishes it.
+    expect(q.isWritable!('alpha')).toBe(false)
+    expect(fs.readFileSync(queuePath(dir))).toEqual(before)
+    expect(await q.loadForRecovery!('alpha', () => true)).toBe(1)
+    expect(q.isWritable!('alpha')).toBe(true)
+    expect(readQueue(dir).filter(r => r.kind === 'fixed' || r.kind === 'withdrawn')).toEqual([])
+  })
+
+  test('cancellation after rollback repairs accepted bytes without starting a fixed write', async () => {
+    let failing = false, alive = true
+    const gate = holdFirstSync(path => path === queuePath(dir), { armed: false })
+    const io = durableIo({ base: { ...gate.io.fs,
+      ftruncateSync(fd: number, length = 0) { if (failing) throw new Error('EIO rollback'); fs.ftruncateSync(fd, length) },
+    } as typeof fs, before(step) { if (failing && step.op === 'fsync' && fs.fstatSync(step.fd!).isFile()) throw new Error('EIO append') } })
+    const q = await open({ fs: io.fs })
+    await q.accept('alpha', injectedInput())
+    const before = fs.readFileSync(queuePath(dir))
+    failing = true
+    expect((await q.accept('alpha', injectedInput({ text: 'unaccepted' }))).status).toBe('failed')
+    failing = false
+    gate.state.armed = true
+    const fixing = q.append('alpha', fixedRecord(), () => alive).then(() => null, error => error)
+    await gate.reached()
+    alive = false
+    gate.gate.release()
+    expect(await fixing).toBeInstanceOf(QueueAppendCancelled)
+    expect(fs.readFileSync(queuePath(dir))).toEqual(before)
+    expect(q.item('alpha', 1)!.fixed).toBeUndefined()
+    await q.append('alpha', fixedRecord())
+    expect(q.item('alpha', 1)!.fixed).toEqual(fixedRecord())
+  })
+
+  test('an already-issued durable write publishes its actual result after eligibility ends', async () => {
+    let eligible = true
+    const gate = holdFirstSync(path => path === queuePath(dir), { armed: false })
+    const q = await open({ fs: gate.io.fs, canMaintain: () => eligible })
+    await q.accept('alpha', injectedInput())
+    gate.state.armed = true
+    const fixing = q.append('alpha', fixedRecord())
+    await gate.reached()
+    eligible = false
+    expect(q.item('alpha', 1)!.fixed).toBeUndefined()
+    gate.gate.release()
+    await fixing
+    expect(q.item('alpha', 1)!.fixed).toEqual(fixedRecord())
+    expect(readQueue(dir).filter(r => r.kind === 'fixed')).toEqual([fixedRecord()])
   })
 })
 
@@ -290,6 +522,22 @@ function fakeIntervals(clock: FakeClock, scheduled: number[] = []) {
     clearInterval: ((handle: { current: unknown }) => clock.clearTimeout(handle.current)) as unknown as typeof clearInterval,
   }
 }
+describe('b.cy9 launch observation journal', () => {
+  const record = { v: 1, kind: 'legacy-launch-observed', seq: 1, at: 1000,
+    instance_id: 'cscb_alpha', row_started_at: '1970-01-01T00:00:00.000Z', session_id: 'synthetic-session' } as const
+  test('roundtrips metadata and rejects incomplete or extended evidence', () => {
+    expect(parseQueueRecord(JSON.stringify(record))).toEqual(record)
+    expect(parseQueueRecord(JSON.stringify({ ...record, source: 'resume-returned' }))).toEqual({ ...record, source: 'resume-returned' })
+    expect(isQueueRecord({ ...record, source: 'waiting' })).toBe(false)
+    for (const field of ['at', 'instance_id', 'row_started_at', 'session_id']) {
+      expect(isQueueRecord({ ...record, [field]: null })).toBe(false)
+    }
+    expect(isQueueRecord({ ...record, row_started_at: 'invalid' })).toBe(false)
+    expect(isQueueRecord({ ...record, at: -1 })).toBe(false)
+    expect(isQueueRecord({ ...record, unexpected: 'synthetic' })).toBe(false)
+  })
+})
+
 describe('durable record schemas', () => {
   test.each(kinds.map(r => [r.kind, r] as const))('%s roundtrips and rejects invalid versions, sequence and missing payload', (_, r) => {
     expect(parseQueueRecord(JSON.stringify(r))).toEqual(r)
@@ -1819,6 +2067,60 @@ const submittedRecord = (overrides: Partial<SubmittedRecord> = {}): SubmittedRec
   v: 1, kind: 'submitted', seq: 1, attempt: 1, part: 1, at: 1000,
   caller_uuid: '4a3f1860-d64c-4e91-bd42-e64cd2be3faf', delivery_request_id: 'cscb/alpha/item/1',
   instance_id: 'cscb_alpha', launch_token: 'launch-a', session_id: 'session', ...overrides,
+})
+
+describe('SR-15 Pair order in the physical queue journal', () => {
+  test.each(['tied', 'backward'] as const)('B,C,released A survives replay, repair and compaction with %s clocks', async clock => {
+    let q = await open({ now: () => 1000 })
+    const held = heldSlackInput(memoryHold(1000), { text: 'A' })
+    const a = await q.acceptDecided('alpha', held.key, () => ({ store: held }), undefined)
+    expect(a.status).toBe('accepted')
+    for (const text of ['B', 'C', 'abandoned history', 'refused history']) await q.accept('alpha', injectedInput({ text }))
+    for (let seq = 1; seq <= 5; seq++) await q.append('alpha', fixedRecord(seq, [String(seq)]))
+    const pair = (seq: number, at: number) => submittedRecord({ seq, at, delivery_request_id: `cscb/alpha/pair-${seq}/1` })
+    await q.append('alpha', pair(2, 1000))
+    await q.append('alpha', pair(3, clock === 'tied' ? 1000 : 900))
+    await q.resolveHolds('alpha', [{ seq: 1, outcome: 'released', at: 1000 }])
+    await q.append('alpha', pair(1, clock === 'tied' ? 1000 : 800))
+    await q.append('alpha', pair(4, 700))
+    await q.append('alpha', pair(5, 600))
+    await q.append('alpha', refusedRecord(5))
+    const physicalOrder = () => readQueue(dir).filter((r): r is SubmittedRecord => r.kind === 'submitted' && [1, 2, 3].includes(r.seq)).map(r => r.delivery_request_id)
+    const expected = [2, 3, 1].map(seq => `cscb/alpha/pair-${seq}/1`)
+    expect(physicalOrder()).toEqual(expected)
+    await q.stop()
+    // Retain a previously abandoned item's history alongside the live Pairs.
+    fs.appendFileSync(queuePath(dir), JSON.stringify({ v: 1, kind: 'abandoned', seq: 4, at: 1000 }) + '\n')
+    q = await open({ now: () => 1000 })
+    expect(physicalOrder()).toEqual(expected)
+    expect(q.items('alpha').filter(i => [1, 2, 3].includes(i.accepted.seq)).every(i => !i.delivered && i.nextAttempt === 2)).toBe(true)
+    await q.stop()
+    // Force quarantine plus the repair rewrite, rather than only a clean replay.
+    fs.appendFileSync(queuePath(dir), '{"v":99,"kind":"future-record","seq":99}\n')
+    q = await open({ now: () => 1000 })
+    expect(q.startupFindings().some(e => e.type === 'record-unreadable')).toBe(true)
+    expect(physicalOrder()).toEqual(expected)
+    await q.compact('alpha')
+    expect(physicalOrder()).toEqual(expected)
+    await q.stop(); q = await open({ now: () => 1000 })
+    expect(physicalOrder()).toEqual(expected)
+    expect(q.item('alpha', 4)!.records.some(r => r.kind === 'abandoned')).toBe(true)
+    expect(q.item('alpha', 5)!.nextAttempt).toBe(2)
+  })
+
+  test('Q5: abandoning an unresolved Post Hold durably removes its barrier', async () => {
+    let q = await open({ now: () => 1000 })
+    const input = heldSlackInput(postHold(1000))
+    const result = await q.acceptDecided('alpha', input.key, () => ({ store: input }), undefined)
+    expect(result.status).toBe('accepted')
+    await q.accept('alpha', injectedInput({ text: 'behind Post Hold' }))
+    expect(await q.abandon('alpha', 1, 1001)).toBe('abandoned')
+    expect(q.unresolvedHolds('alpha')).toEqual([])
+    expect(q.items('alpha').filter(isOpenItem).map(i => i.accepted.seq)).toEqual([2])
+    await q.compact('alpha'); await q.stop(); q = await open({ now: () => 1002 })
+    expect(q.unresolvedHolds('alpha')).toEqual([])
+    expect(q.items('alpha').filter(isOpenItem).map(i => i.accepted.seq)).toEqual([2])
+  })
 })
 
 describe('b.r6d regression: durable covered queue', () => {

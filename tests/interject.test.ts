@@ -1,3 +1,4 @@
+import { refusedPersona, requireSupportedPersona, makeMultiPersonaConfig, refusePersona } from './test-helpers/persona-config.ts'
 /** /interject validation and real durable acceptance over isolated queue files. */
 import { afterAll, afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
@@ -8,7 +9,6 @@ import { MESSAGE_RECEIVED, buildDeliveryDiagnostic, deliveryIdentity } from '../
 import { createFakeClock } from './test-helpers/fake-clock.ts'
 import { handleInterject, INTERJECT_BODY_CAP_BYTES, type InterjectDeps } from '../src/interject.ts'
 import { personaKey, renderPersonaRef } from '../src/persona-identity.ts'
-import { makeMultiPersonaConfig, refusePersona, requireSupportedPersona } from './test-helpers/persona-config.ts'
 import { makeQueue, readQueue } from './test-helpers/delivery-queue.ts'
 import { indicesOf, stripComments } from './test-helpers/source-audit.ts'
 import { assertNoLeak } from './test-helpers/credentials.ts'
@@ -307,4 +307,14 @@ test('refused name and key accept in order through preparation and survive queue
   expect(queue.items(A_KEY).map(item => item.accepted.text)).toEqual(['first', 'second'])
   expect(queue.items(B_KEY).map(item => item.accepted.text)).toEqual(['peer'])
   assertNoLeak({ logs, writtenFile: readFileSync(join(dir, 'queue', `${A_KEY}.jsonl`), 'utf8') })
+})
+
+
+test('a refused configured Bot still accepts interject custody without service delivery', async () => {
+  config!.personas[0] = refusedPersona(requireSupportedPersona(config!.personas[0]))
+  expect((await interject({ persona: A_NAME, message: 'kept for the refused Bot' })).status).toBe(200)
+  expect(readQueue(dir, A_KEY).map(r => r.kind)).toEqual(['accepted'])
+  expect(queue.items(A_KEY)[0]!.accepted.text).toBe('kept for the refused Bot')
+  expect((await interject({ persona: B_NAME, message: 'healthy peer' })).status).toBe(200)
+  expect(queue.openCount(B_KEY)).toBe(1)
 })

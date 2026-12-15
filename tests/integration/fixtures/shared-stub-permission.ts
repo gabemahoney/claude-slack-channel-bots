@@ -3,6 +3,7 @@
  * permission-1|permission-2 <work> <key> queues each permission once/session.
  * receipt <work> <key> [<accepted-identity-json> <queue-archive>] releases
  * only the held submission matching that accepted item (or the FIFO head).
+ * Its wake_ended result distinguishes a Message receipt from the shared Stop.
  * outcome <work> <key> <token> reads AD's decision/delivery, never decides it.
  * complete-1|complete-2 <work> <key> <token>, once AD reads that observed
  * request allow/delivered: ends the allowed turn through the registered Stop
@@ -13,15 +14,19 @@
  * graceful sentinel through fresh AD waiting, then verified ended; recheck;
  * or one normal AD resume, verified waiting in the SAME conversation.
  * Requires applied automatic restarts off and the exact configured scratch
- * work/key. Evidence is exclusive, metadata only, and never authorizes retry.
+ * work/key. Evidence is exclusive and metadata only. Only a validated
+ * not_started refusal permits one same-sentinel re-issue after fresh checks.
  * Resume selects at-once to avoid replaying displayed-state controls retained
  * for that conversation. Do permission phases before this notice/recovery leg.
  * All control paths, including the stub's hook TMPDIR, are fenced to scratch.
  * HOME and AD's real image store stay unchanged. No pane or store writes.
  * 30 s process deadline; 5 s AD calls; metadata-only stdout, redacted failure
  * naming only a fixed step label and the last bound row's state, then one
- * metadata line of fixed labels, command, key, counts and times. A pairing
- * failure also emits one hash-only record of the exact receipt inputs.
+ * metadata line of fixed labels, command, key, counts, times and validated AD
+ * err_name (plus outcome/keys_sent for ErrSubmissionUnconfirmed). No raw errors.
+ * Package resolution/imports run inside that redacted boundary, after setup's
+ * early return; the attempted-input classifier loads only for notice-end.
+ * A pairing failure also emits one hash-only record of the exact receipt inputs.
  * notice-resume also accepts the same-session row a server start already
  * resumed, without resuming it again.
  */
@@ -34,21 +39,26 @@ if (!existsSync('/etc/cscb-ci-image')) {
 }
 const { captureLiveLife, waitForLifeExit, pidAlive } = await import('./ended-life.ts')
 const { pairReceipt, auditSubmissions, formatSubmissionIssues, readStubHooks, textHash } = await import('./stub-submission-audit.ts')
-const { waitForCoveredReconnect, installLifecycleTrace, reconnectLogProjection, reconnectWindowSummary } = await import('./shared-stub-lifecycle.ts')
+const { waitForCoveredReconnect, oldWorkerWakeAfterReceipt, installLifecycleTrace, reconnectLogProjection, reconnectWindowSummary } = await import('./shared-stub-lifecycle.ts')
+// Runtime package loads belong inside run's redacted failure boundary, after
+// setup's early return. Reporting must also work when loading AD itself fails.
+let AgentDirectorError: typeof import('agent-director').AgentDirectorError | undefined
+let submissionUnconfirmedFactsOf: typeof import('../../../src/ad-error-class.ts').submissionUnconfirmedFactsOf
 
 // The redacted failure line's fixed step label and last bound AD row state.
 let failureStep = 'prerequisites'
 let failureState: string | undefined
 // Observer-only failure metadata: fixed labels, validated commands and keys,
-// counts and times. Never pane text, message contents or tokens.
+// counts, times and validated AD error facts. Never free-text error fields,
+// pane text, message contents or tokens.
 let failureFacts: Record<string, string | number> = {}
 
-function requireFact(value: unknown): asserts value {
-  if (!value) throw new Error('shared stub prerequisite or binding failed')
+function requireFact(value: unknown, check: string): asserts value {
+  if (!value) { failureFacts.check = check; throw new Error('shared stub prerequisite or binding failed') }
 }
 function noticeFact(check: string, value: unknown): asserts value {
   failureFacts.check = check
-  requireFact(value)
+  requireFact(value, check)
 }
 // The exit barrier's own labels (ExitBarrierError.facts: its cause, tmux exit
 // status and diagnostic label) name the underlying failure; failureMetadata
@@ -61,20 +71,46 @@ function barrierFacts(error: unknown): Record<string, string | number> {
   return Object.fromEntries(Object.entries(facts).filter(([name, value]) =>
     names.includes(name) && (typeof value === 'string' || typeof value === 'number')))
 }
+function adFailureFacts(error: unknown): Record<string, string> {
+  if (!AgentDirectorError || !(error instanceof AgentDirectorError)) return { err_name: 'none' }
+  const name = error.errName
+  const facts: Record<string, string> = { err_name: typeof name === 'string' && /^Err[A-Za-z0-9]{1,60}$/.test(name) ? name : 'invalid' }
+  if (name === 'ErrSubmissionUnconfirmed') {
+    const details = error.errDetails
+    const outcome = details?.outcome, keys = details?.keys_sent
+    facts.outcome = typeof outcome === 'string' && ['not_started', 'partial_input_unconfirmed', 'submission_unconfirmed', 'gateway_refused'].includes(outcome) ? outcome : 'invalid'
+    facts.keys_sent = typeof keys === 'boolean' ? String(keys) : 'invalid'
+  }
+  return facts
+}
+function reconnectFailureFacts(error: unknown): Record<string, string | number> {
+  const checks = ['reconnect-identity', 'reconnect-cursor', 'reconnect-state', 'reconnect-timeout',
+    'reconnect-receipt', 'reconnect-restart-time', 'submission-before-mcp-reconnect']
+  if (!(error instanceof Error) || !checks.includes(error.message)) return {}
+  const out: Record<string, string | number> = { check: error.message }
+  const facts = (error as Error & { facts?: Record<string, unknown> }).facts
+  if (facts && ['deferred-by-old-worker-wake', 'worker-not-live', 'prior-worker-still-live',
+    'new-mcp-connection-missing', 'controls-not-consumed'].includes(facts.cause as string)) out.cause = facts.cause as string
+  for (const name of ['pid', 'connections', 'cursor', 'controls']) {
+    if (typeof facts?.[name] === 'number' && Number.isSafeInteger(facts[name]) && facts[name] >= 0) out[name] = facts[name]
+  }
+  return out
+}
 function failureMetadata(): string | undefined {
   if (!Object.keys(failureFacts).length) return undefined
   const fields = Object.entries({ ...failureFacts, ad_state: failureState ?? 'unknown' })
   return 'shared-stub-permission: failure metadata ' + fields.map(([name, value]) => `${name}=${typeof value === 'number'
-    ? (Number.isFinite(value) ? value : 'invalid') : /^[a-z0-9_.:-]{1,64}$/.test(value) ? value : 'invalid'}`).join(' ')
+    ? (Number.isFinite(value) ? value : 'invalid')
+    : (name === 'err_name' ? /^(?:Err[A-Za-z0-9]{1,60}|none|invalid)$/ : /^[a-z0-9_.:-]{1,64}$/).test(value) ? value : 'invalid'}`).join(' ')
 }
 function scratchPath(root: string, path: string, directory = false): string {
-  requireFact(resolve(path).startsWith(root + sep))
+  requireFact(resolve(path).startsWith(root + sep), "scratch-path")
   const parent = realpathSync(directory ? path : join(path, '..'))
-  requireFact(parent.startsWith(root + sep) || (!directory && parent === root))
+  requireFact(parent.startsWith(root + sep) || (!directory && parent === root), "scratch-parent")
   if (existsSync(path)) {
     const st = lstatSync(path)
-    requireFact(!st.isSymbolicLink() && (directory ? st.isDirectory() : st.isFile()))
-  } else requireFact(!directory)
+    requireFact(!st.isSymbolicLink() && (directory ? st.isDirectory() : st.isFile()), "scratch-type")
+  } else requireFact(!directory, "scratch-directory-absent")
   return path
 }
 function boundedText(path: string, absent = false, limit = 1024 * 1024,
@@ -90,10 +126,10 @@ function boundedText(path: string, absent = false, limit = 1024 * 1024,
   let before: ReturnType<typeof fstatSync> | undefined, bytes: Buffer | undefined
   try {
     const st = fstatSync(fd)
+    requireFact(st.isFile() && st.size <= limit, "bounded-file")
     before = st
-    requireFact(st.isFile() && st.size <= limit)
     bytes = Buffer.alloc(st.size)
-    requireFact(readSync(fd, bytes, 0, bytes.length, 0) === bytes.length)
+    requireFact(readSync(fd, bytes, 0, bytes.length, 0) === bytes.length, "bounded-read")
     return bytes.toString('utf8')
   } finally {
     if (diagnostic) {
@@ -117,8 +153,8 @@ function boundedText(path: string, absent = false, limit = 1024 * 1024,
 function appendControl(path: string, text: string): void {
   const fd = openSync(path, constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NONBLOCK | constants.O_NOFOLLOW, 0o600)
   try {
-    requireFact(fstatSync(fd).isFile() && fstatSync(fd).size < 1024 * 1024)
-    requireFact(writeSync(fd, text) === Buffer.byteLength(text))
+    requireFact(fstatSync(fd).isFile() && fstatSync(fd).size < 1024 * 1024, "control-file")
+    requireFact(writeSync(fd, text) === Buffer.byteLength(text), "control-write")
   } finally { closeSync(fd) }
 }
 async function retainQueueSnapshot(root: string, queuePath: string, archive: string, deadline: number): Promise<void> {
@@ -129,8 +165,8 @@ async function retainQueueSnapshot(root: string, queuePath: string, archive: str
   const writeFile = (path: string, text: string) => {
     const fd = openSync(path, constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | constants.O_NONBLOCK | constants.O_NOFOLLOW, 0o600)
     try {
-      requireFact(fstatSync(fd).isFile())
-      requireFact(writeSync(fd, text) === Buffer.byteLength(text))
+      requireFact(fstatSync(fd).isFile(), "snapshot-file")
+      requireFact(writeSync(fd, text) === Buffer.byteLength(text), "snapshot-write")
     } finally { closeSync(fd) }
   }
   // A separate observation preserves the merger's one-acceptance-per-input
@@ -139,12 +175,12 @@ async function retainQueueSnapshot(root: string, queuePath: string, archive: str
   writeFile(merged, '')
   const output = openSync(merged, constants.O_WRONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW)
   try {
-    requireFact(Date.now() < deadline)
+    requireFact(Date.now() < deadline, "snapshot-deadline")
     const child = Bun.spawn([process.execPath, join(import.meta.dir, 'fmk-texts.ts'), 'sharedQueueSnapshot',
       observation, ...(existsSync(prior) ? [prior] : [])], { stdin: 'ignore', stdout: output, stderr: 'ignore' })
     // The merge shares the existing submission deadline, with no new retry.
     const timer = setTimeout(() => child.kill(), deadline - Date.now())
-    try { requireFact(await child.exited === 0) }
+    try { requireFact(await child.exited === 0, "snapshot-merge") }
     finally { clearTimeout(timer) }
     boundedText(merged)
     renameSync(merged, prior)
@@ -154,11 +190,11 @@ function writeNoticeEvidence(path: string, value: object, exclusive = false): vo
   const fd = openSync(path, constants.O_WRONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW |
     (exclusive ? constants.O_CREAT | constants.O_EXCL : 0), 0o600)
   try {
-    requireFact(fstatSync(fd).isFile() && fstatSync(fd).size < 1024 * 1024)
+    requireFact(fstatSync(fd).isFile() && fstatSync(fd).size < 1024 * 1024, "evidence-file")
     // Append a small operation journal. An interrupted action stays requested;
     // neither it nor a previous successful action may be submitted twice.
     const text = JSON.stringify(value) + '\n'
-    requireFact(writeSync(fd, text, fstatSync(fd).size, 'utf8') === Buffer.byteLength(text))
+    requireFact(writeSync(fd, text, fstatSync(fd).size, 'utf8') === Buffer.byteLength(text), "evidence-write")
   } finally { closeSync(fd) }
 }
 type NoticeClient = Pick<import('agent-director').Client, 'get' | 'sendKeys' | 'resume'>
@@ -183,11 +219,16 @@ async function noticeControl(client: NoticeClient, command: string, id: string, 
     // Take the literal from the verified fixture, not a second sentinel spelling.
     const sentinel = /^SENTINEL="([^"\r\n]+)"$/m.exec(stubText)?.[1]
     noticeFact('sentinel', sentinel)
-    const fresh = await read()
-    noticeFact('end-fresh-waiting', fresh.state === 'waiting'); clean(fresh)
-    failureFacts.check = 'end-live-life'
-    try { oldLife = captureLiveLife(fresh) }
-    catch (error) { Object.assign(failureFacts, barrierFacts(error)); throw error }
+    const readEndWaiting = async () => {
+      const row = await read()
+      noticeFact('end-fresh-session', row.session_id === first.session_id)
+      noticeFact('end-fresh-waiting', row.state === 'waiting'); clean(row)
+      failureFacts.check = 'end-live-life'
+      try { return { row, life: captureLiveLife(row) } }
+      catch (error) { Object.assign(failureFacts, barrierFacts(error)); throw error }
+    }
+    const { row: fresh, life } = await readEndWaiting()
+    oldLife = life
     if (first.busy_send === 'covered') {
       noticeFact('end-route', fresh.busy_send === 'covered')
       const record = scratchPath(realpathSync(process.env.SCENARIO_ROOT!),
@@ -204,7 +245,18 @@ async function noticeControl(client: NoticeClient, command: string, id: string, 
     }
     save('end-requested', fresh, true)
     failureFacts.check = 'send-keys'
-    await client.sendKeys({ instance_id: id, text: sentinel })
+    try { await client.sendKeys({ instance_id: id, text: sentinel }) }
+    catch (error) {
+      // The production decoder requires the native error class and consistent
+      // typed facts, including submission_confirmed=false and Enter not sent.
+      // No other refusal grants another send; the second call has no retry
+      // handler, and the operation journal remains a single end-requested entry.
+      if (adFailureFacts(error).err_name !== 'ErrSubmissionUnconfirmed' ||
+        submissionUnconfirmedFactsOf(error, 'text')?.kind !== 'not_started') throw error
+      await readEndWaiting()
+      failureFacts.check = 'send-keys'
+      await client.sendKeys({ instance_id: id, text: sentinel })
+    }
   } else {
     failureFacts.check = 'journal-read'
     const journal = boundedText(evidence)
@@ -278,7 +330,7 @@ async function noticeControl(client: NoticeClient, command: string, id: string, 
       // AD owns the launch and refuses any still-held/conflicting session. Any
       // error (including an uncertain create) fails without automatic retry.
       failureFacts.check = 'resume-call'
-      await client.resume({ instance_id: id })
+      await client.resume({ instance_id: id, delivery: 'busy_send' })
     } else {
       // A server start resumes an ended row itself, in the same conversation
       // (bound above). Observe that launch to waiting; never resume it again.
@@ -321,13 +373,14 @@ async function noticeControl(client: NoticeClient, command: string, id: string, 
 /** A restart can defer its reconnect until the held head fires Stop. Observe
  * that owner's new launch/connection before the next strict receipt call. */
 async function reconnectControl(client: Pick<NoticeClient, 'get'>, command: string, first: any,
-  root: string, bin: string, work: string, key: string, evidenceArg: string) {
+  root: string, bin: string, work: string, key: string, evidenceArg: string, receiptArg?: string) {
   if (first.busy_send !== 'covered') { console.log('legacy'); return }
   const { lifecycleProjection } = await import('./shared-stub-lifecycle.ts')
   const evidence = scratchPath(root, evidenceArg), tracePath = scratchPath(root, evidence + '.trace.jsonl')
   const control = scratchPath(root, join(bin, `stub-claude-hooks.${first.session_id}`))
   const mcp = scratchPath(root, join(bin, `stub-mcp-sessions.${textHash(work)}.jsonl`))
   const callTrace = scratchPath(root, join(root, 'evidence/covered-lifecycle.jsonl'))
+  const receipt = receiptArg ? JSON.parse(receiptArg) as import('./shared-stub-lifecycle.ts').ReconnectReceipt : undefined
   const seen = new Set<string>()
   const observations: Record<string, unknown>[] = []
   let priorLife: { pid: number; launch: string } | undefined
@@ -343,9 +396,9 @@ async function reconnectControl(client: Pick<NoticeClient, 'get'>, command: stri
     const path = scratchPath(root, evidence + '.summary.json'), temp = scratchPath(root, path + '.tmp')
     const fd = openSync(temp, constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | constants.O_NONBLOCK | constants.O_NOFOLLOW, 0o600)
     try {
-      requireFact(fstatSync(fd).isFile())
+      requireFact(fstatSync(fd).isFile(), "summary-file")
       const text = JSON.stringify(summary) + '\n'
-      requireFact(writeSync(fd, text) === Buffer.byteLength(text))
+      requireFact(writeSync(fd, text) === Buffer.byteLength(text), "summary-write")
     } finally { closeSync(fd) }
     renameSync(temp, path)
     console.error('stub-lifecycle-summary: ' + JSON.stringify(summary))
@@ -353,10 +406,10 @@ async function reconnectControl(client: Pick<NoticeClient, 'get'>, command: stri
   const observe = async (initial?: any): Promise<import('./shared-stub-lifecycle.ts').LifecycleSnapshot> => {
     const row = initial ?? await client.get({ instance_id: first.instance_id })
     failureState = ['waiting', 'working', 'ask_user', 'check_permission', 'pending', 'missing', 'ended'].includes(row.state) ? row.state : 'invalid'
-    requireFact(row.instance_id === first.instance_id && row.agent === 'claude' && row.busy_send === 'covered')
+    requireFact(row.instance_id === first.instance_id && row.agent === 'claude' && row.busy_send === 'covered', "reconnect-row")
     const identity = { instance_id: row.instance_id, session_id: row.session_id, state: row.state,
       cwd: realpathSync(row.cwd), labels: { persona: row.labels?.persona, service: row.labels?.service } }
-    requireFact(identity.cwd === work && identity.labels.persona === key && identity.labels.service === 'cscb')
+    requireFact(identity.cwd === work && identity.labels.persona === key && identity.labels.service === 'cscb', "reconnect-binding")
     if (priorLife) trace({ event: 'prior-worker', at: Date.now(), pid: priorLife.pid, launch: priorLife.launch,
       process: pidAlive(priorLife.pid) ? 'alive' : 'gone' })
     let life: { pid: number; launch: string } | undefined
@@ -367,10 +420,10 @@ async function reconnectControl(client: Pick<NoticeClient, 'get'>, command: stri
     const controlsText = boundedText(control, true)
     const controls = controlsText.split('\n').slice(0, -1).length
     const cursorText = boundedText(scratchPath(root, control + '.cursor'), true)
-    requireFact(cursorText === '' && controls === 0 || /^(0|[1-9][0-9]{0,8})\n$/.test(cursorText))
+    requireFact(cursorText === '' && controls === 0 || /^(0|[1-9][0-9]{0,8})\n$/.test(cursorText), "reconnect-control-cursor")
     const cursor = cursorText ? Number(cursorText.trim()) : 0
     const connections = rows(boundedText(mcp, true)).filter(r => r.event === 'connected').map(r => {
-      requireFact(typeof r.session_id === 'string' && /^[a-f0-9-]{36}$/.test(r.session_id))
+      requireFact(typeof r.session_id === 'string' && /^[a-f0-9-]{36}$/.test(r.session_id), "reconnect-mcp-session")
       let worker = 0
       if (Number.isSafeInteger(r.pid) && r.pid > 0) {
         try {
@@ -380,7 +433,8 @@ async function reconnectControl(client: Pick<NoticeClient, 'get'>, command: stri
       }
       return { session_id: r.session_id, worker }
     })
-    for (const hook of rows(boundedText(scratchPath(root, control + '.jsonl'), true))) {
+    const hooks = rows(boundedText(scratchPath(root, control + '.jsonl'), true))
+    for (const hook of hooks) {
       const projected = lifecycleProjection({ event: 'hook', ...hook })
       const line = JSON.stringify(projected)
       if (!seen.has(line)) { seen.add(line); trace(projected) }
@@ -389,14 +443,27 @@ async function reconnectControl(client: Pick<NoticeClient, 'get'>, command: stri
       const projected = lifecycleProjection({ event: 'ad-call', ...call }), line = JSON.stringify(projected)
       if (!seen.has(line)) { seen.add(line); trace(projected) }
     }
+    // Read submissions before their connection-log cutoff. A registration
+    // and legal submission between reads can then only leave the queue
+    // snapshot behind, never combine a new submission with an older cutoff.
+    const queue = receipt ? rows(boundedText(scratchPath(root, join(process.env.SLACK_STATE_DIR!, 'queue', `${key}.jsonl`)), true)) : []
     const serverLog = scratchPath(root, join(process.env.SLACK_STATE_DIR!, 'server.log'))
+    let reconnectedAt: number | undefined
     for (const line of boundedText(serverLog, true, 16 * 1024 * 1024).split('\n').slice(0, -1)) {
+      // Only the timestamp of this persona's registered MCP connection. No
+      // raw log text enters observations, errors or the saved mark.
+      if (receipt && line.includes('[slack] Session connected: persona ') && line.includes(` (key=${key}) cwd=`)) {
+        const stamp = /^\[([^\]]+)\]/.exec(line)?.[1], at = stamp ? Date.parse(stamp) : NaN
+        if (Number.isFinite(at) && at >= receipt.restart_at) reconnectedAt ??= at
+      }
       for (const projected of reconnectLogProjection(line, key)) {
         const safe = JSON.stringify(projected)
         if (!seen.has(safe)) { seen.add(safe); trace(projected) }
       }
     }
-    return { row: identity, life, connections, controls, cursor, observedAt: Date.now() }
+    return { row: identity, life, connections, controls, cursor, observedAt: Date.now(),
+      hooks: hooks.map(h => ({ ...lifecycleProjection(h), instance_id: h.instance_id === first.instance_id ? first.instance_id : 'foreign' })),
+      submittedAt: queue.filter(r => r.kind === 'submitted').map(r => r.at), reconnectedAt }
   }
   const saveRead = (s: import('./shared-stub-lifecycle.ts').LifecycleSnapshot) => trace(lifecycleProjection({
     event: 'ad-read', at: Date.now(), state: s.row.state, session_id: s.row.session_id,
@@ -404,14 +471,15 @@ async function reconnectControl(client: Pick<NoticeClient, 'get'>, command: stri
     connections: s.connections.length,
   }))
   if (command === 'reconnect-mark') {
-    requireFact(!existsSync(evidence))
+    requireFact(!existsSync(evidence), "reconnect-mark-absent")
     const before = await observe(first)
-    requireFact(before.life && !['pending', 'ended', 'missing'].includes(first.state))
+    requireFact(before.life && !['pending', 'ended', 'missing'].includes(first.state), "reconnect-mark-life")
     saveRead(before)
-    writeNoticeEvidence(evidence, before, true)
+    const { hooks: _hooks, submittedAt: _submitted, reconnectedAt: _reconnected, ...mark } = before
+    writeNoticeEvidence(evidence, mark, true)
   } else {
     const saved = rows(boundedText(evidence))
-    requireFact(saved.length === 1 && saved[0].row?.instance_id === first.instance_id && saved[0].row?.cwd === work)
+    requireFact(saved.length === 1 && saved[0].row?.instance_id === first.instance_id && saved[0].row?.cwd === work, "reconnect-mark-binding")
     const before = saved[0]
     priorLife = before.life
     let last: import('./shared-stub-lifecycle.ts').LifecycleSnapshot | undefined
@@ -419,8 +487,13 @@ async function reconnectControl(client: Pick<NoticeClient, 'get'>, command: stri
       if (command === 'reconnect-observe') { last = await observe(first); saveRead(last) }
       else {
         const after = await waitForCoveredReconnect(before, { observe, trace: s => { last = s; saveRead(s) },
-          now: () => Date.now(), sleep: ms => Bun.sleep(ms) })
-        requireFact(after.row.session_id === before.row.session_id)
+          now: () => Date.now(), sleep: ms => Bun.sleep(ms), restartAt: receipt?.restart_at,
+          afterReceipt: command === 'reconnect-tail' ? receipt : undefined })
+        requireFact(after.row.session_id === before.row.session_id, "reconnect-session")
+        if (command === 'reconnect-tail') {
+          console.log(oldWorkerWakeAfterReceipt(before, after, receipt!) ? 'old-wake' : 'reconnected')
+          return
+        }
       }
     } finally {
       // Collect even when the barrier fails. This journal is ours, beside the
@@ -445,28 +518,28 @@ async function run() {
   failureFacts = {}
   const [binArg, command, workArg, key, token, archive] = process.argv.slice(2)
   requireFact(binArg && workArg && ['setup', 'permission-1', 'permission-2', 'receipt', 'outcome',
-    'complete-1', 'complete-2', 'notice-setup', 'notice-end', 'notice-ended', 'notice-resume', 'reconnect-mark', 'reconnect-wait', 'reconnect-observe'].includes(command))
+    'complete-1', 'complete-2', 'notice-setup', 'notice-end', 'notice-ended', 'notice-resume', 'reconnect-mark', 'reconnect-wait', 'reconnect-observe', 'reconnect-tail'].includes(command), "arguments")
   const root = realpathSync(process.env.SCENARIO_ROOT!)
   const bin = realpathSync(scratchPath(root, binArg, true))
   const work = realpathSync(scratchPath(root, workArg, true))
   const tmp = realpathSync(scratchPath(root, process.env.TMPDIR!, true))
-  requireFact(tmp.startsWith(root + sep))
+  requireFact(tmp.startsWith(root + sep), "scratch-tmp")
   const stub = scratchPath(root, join(bin, 'claude'))
   const stubText = boundedText(stub)
-  requireFact(stubText === readFileSync(join(import.meta.dir, 'stub-claude.sh'), 'utf8'))
+  requireFact(stubText === readFileSync(join(import.meta.dir, 'stub-claude.sh'), 'utf8'), "stub-identity")
   const modes = scratchPath(root, join(bin, 'stub-claude-modes'))
   if (command === 'setup' || command === 'notice-setup') {
-    requireFact(!key && !/[\r\n\t]/.test(work))
+    requireFact(!key && !/[\r\n\t]/.test(work), "setup-arguments")
     const mode = command === 'setup' ? 'displayed-states' : 'at-once'
     appendControl(modes, mode + '\t' + work + '\n')
     console.log(JSON.stringify({ mode, work }))
     return
   }
-  requireFact(key && /^[a-z0-9_]+$/.test(key))
+  requireFact(key && /^[a-z0-9_]+$/.test(key), "persona-key")
   const selected = boundedText(modes).split('\n').filter(line => line.split('\t')[1] === work).at(-1)
   const notice = command.startsWith('notice-')
-  if (notice) requireFact(process.argv.slice(2).length === 5)
-  requireFact(selected === 'displayed-states\t' + work || (notice && selected === 'at-once\t' + work))
+  if (notice) requireFact(process.argv.slice(2).length === 5, "notice-arguments")
+  requireFact(selected === 'displayed-states\t' + work || (notice && selected === 'at-once\t' + work), "selected-mode")
   const pkg = process.env.CSCB_PKG_DIR ?? '/test-repo/node_modules/claude-slack-channel-bots'
   const { personaInstanceId } = await import(join(pkg, 'src/persona-identity.ts'))
   const { redactSlackLogText } = await import(join(pkg, 'src/slack-log-redaction.ts'))
@@ -477,17 +550,24 @@ async function run() {
     const recordPath = scratchPath(root, join(stateDir, 'config.json.last-applied'))
     const { parseSharedChannelState, sharedAppliedConfig } = await import(join(pkg, 'src/shared-channels.ts'))
     const state = parseSharedChannelState(Buffer.from(boundedText(recordPath)), recordPath, { sourcePath: configPath })
-    requireFact(state)
+    requireFact(state, "applied-state")
     const applied = sharedAppliedConfig(state, configPath)
     requireFact(applied.session_restart_delay === 0 && applied.personas.some((p: any) =>
-      p.key === key && realpathSync(p.working_directory) === work))
-    requireFact(token && !resolve(token).startsWith(realpathSync(stateDir) + sep))
+      p.key === key && realpathSync(p.working_directory) === work), "automatic-restarts-off")
+    requireFact(token && !resolve(token).startsWith(realpathSync(stateDir) + sep), "notice-evidence-path")
     scratchPath(root, token)
     const evidenceParent = realpathSync(join(token, '..')), realState = realpathSync(stateDir)
-    requireFact(evidenceParent !== realState && !evidenceParent.startsWith(realState + sep))
+    requireFact(evidenceParent !== realState && !evidenceParent.startsWith(realState + sep), "notice-evidence-parent")
   }
   failureStep = 'agent-director client'
-  const { Client } = await import(import.meta.resolve('agent-director', join(pkg, 'src/agent-director-client.ts')))
+  const { Client, AgentDirectorError: NativeAgentDirectorError } = await import(import.meta.resolve('agent-director', join(pkg, 'src/agent-director-client.ts')))
+  AgentDirectorError = NativeAgentDirectorError
+  if (command === 'notice-end') {
+    failureStep = 'agent-director error classifier'
+    const classifier = await import(join(pkg, 'src/ad-error-class.ts'))
+    submissionUnconfirmedFactsOf = classifier.submissionUnconfirmedFactsOf
+  }
+  failureStep = 'agent-director client'
   const client = await Client.create({ createIfMissing: false, callTimeoutMs: 5000,
     logger: { debug() {}, info() {}, warn() {}, error() {} } })
   try {
@@ -501,18 +581,19 @@ async function run() {
     failureStep = 'session binding'
     const first = await client.get({ instance_id: id })
     const session = first.session_id
-    requireFact(/^[a-f0-9-]{36}$/.test(session))
+    requireFact(/^[a-f0-9-]{36}$/.test(session), "session-id")
     if (command.startsWith('reconnect-')) {
       failureStep = 'covered reconnect observer'
-      requireFact(token && !archive && process.argv.slice(2).length === 5)
-      await reconnectControl(client, command, first, root, bin, work, key, token)
+      requireFact(token && (archive ? ['reconnect-tail', 'reconnect-wait'].includes(command) && process.argv.slice(2).length === 6 :
+        command !== 'reconnect-tail' && process.argv.slice(2).length === 5), "reconnect-arguments")
+      await reconnectControl(client, command, first, root, bin, work, key, token, archive)
       return
     }
     const bind = (row: typeof first) => {
       failureState = typeof row?.state === 'string' && /^[a-z_]{1,32}$/.test(row.state) ? row.state : 'invalid'
       requireFact(row.instance_id === id && row.session_id === session && row.agent === 'claude' &&
         row.labels.persona === key && row.labels.service === 'cscb' && realpathSync(row.cwd) === work &&
-        (notice || !['pending', 'missing', 'ended'].includes(row.state)))
+        (notice || !['pending', 'missing', 'ended'].includes(row.state)), "session-binding")
       return row
     }
     bind(first)
@@ -521,27 +602,27 @@ async function run() {
     requireFact(transcript.split('\n').filter(Boolean).some(line => {
       const row = JSON.parse(line)
       return row.type === 'summary' && row.summary === 'stub-claude session' && row.leafUuid === session
-    }))
+    }), "transcript-marker")
     if (notice) {
       // Stub transcript convention is fixture identity evidence, never a source
       // of readiness. Preserve AD's actual reference and same session on resume.
       const expected = join(process.env.HOME!, '.claude', 'projects', work.replace(/[/._]/g, '-'), session + '.jsonl')
-      requireFact(realpathSync(first.jsonl_path) === realpathSync(expected))
+      requireFact(realpathSync(first.jsonl_path) === realpathSync(expected), "transcript-path")
       failureStep = 'notice control'
       failureFacts = { command, key }
       await noticeControl(client, command, id, key, work, token!, modes, stubText, row => {
         bind(row)
-        requireFact(row.jsonl_path === first.jsonl_path)
+        requireFact(row.jsonl_path === first.jsonl_path, "transcript-unchanged")
       })
       return
     }
     if (command === 'outcome') {
       failureStep = 'permission outcome'
-      requireFact(token)
+      requireFact(token, "outcome-token")
       const result = await client.getPermission({ request_token: token })
       // A token must first have been observed for this exact scratch session.
       const observed = scratchPath(root, join(bin, `stub-claude-hooks.${session}.observed`))
-      requireFact(boundedText(observed).split('\n').includes(token))
+      requireFact(boundedText(observed).split('\n').includes(token), "outcome-observed")
       bind(await client.get({ instance_id: id }))
       console.log(JSON.stringify({ instance_id: id, session_id: session, request_token: token,
         decision: result.decision, delivery: result.delivery }))
@@ -549,23 +630,25 @@ async function run() {
     }
     const complete = command.startsWith('complete-')
     failureStep = 'hook control files'
-    requireFact(complete ? token : command === 'receipt' || !token)
+    requireFact(complete ? token : command === 'receipt' || !token, "control-token")
     const control = scratchPath(root, join(bin, `stub-claude-hooks.${session}`))
     const record = scratchPath(root, control + '.jsonl')
     const observed = scratchPath(root, control + '.observed')
     for (const n of ['1', '2']) for (const suffix of ['out', 'err']) scratchPath(root, `${control}.${n}.${suffix}`)
     const commands = boundedText(control, true).split('\n').filter(Boolean)
-    if (command !== 'receipt') requireFact(!commands.includes(command))
+    if (command !== 'receipt') requireFact(!commands.includes(command), "control-not-repeated")
     const records = () => boundedText(record, true).split('\n').filter(Boolean).map(line => JSON.parse(line))
     // Each read keeps only record counts, its time and the last record's time.
     const observe = () => {
       const all = records(), at = all.at(-1)?.at
       Object.assign(failureFacts, { submitted: all.filter(r => r.command === 'submitted').length,
-        receipt: all.filter(r => r.command === 'receipt').length, records_read_at: Date.now(),
+        receipt: all.filter(r => r.command === 'receipt' || first.busy_send === 'covered' && r.command === 'receipt-only').length,
+        wake_stops: all.filter(r => r.event === 'Stop' && ['receipt', 'stop', 'ordinary-stop'].includes(r.command)).length, records_read_at: Date.now(),
         last_record_at: at === undefined ? 'absent' : typeof at === 'string' && /^\d{1,12}(\.\d{1,9})?$/.test(at) ? at : 'invalid' })
       return all
     }
-    const prior = records().filter(r => r.command === command).length
+    const released = (r: any) => r.command === 'receipt' || first.busy_send === 'covered' && r.command === 'receipt-only'
+    const prior = records().filter(r => command === 'receipt' ? released(r) : r.command === command).length
     failureFacts = { command, prior, bound: 'submission', deadline_ms: 20000 }
     const waitStarted = Date.now(), deadline = waitStarted + 20000
     let releaseHash: string | undefined
@@ -573,37 +656,53 @@ async function run() {
       // A durable queue ACK can precede typing. Wait for this stub's recorded
       // submission, never a pane. A previously queued, unobserved release is
       // not retried: it might still execute.
-      requireFact(commands.filter(c => c === 'receipt' || c.startsWith('receipt:')).length === prior)
+      requireFact(commands.filter(c => c === 'receipt' || c.startsWith('receipt:') || first.busy_send === 'covered' && c === 'receipt-only').length === prior, "receipt-control-count")
       const queuePath = scratchPath(root, join(process.env.SLACK_STATE_DIR!, 'queue', `${key}.jsonl`))
       const queue = (reads: import('./stub-submission-audit.ts').ReceiptQueueRead[]) => [queuePath, ...(archive ? [scratchPath(root, archive)] : [])].flatMap(path => {
         const text = boundedText(path, true, 1024 * 1024, facts => reads.push({ file: path === queuePath ? 'live' : 'archive', ...facts }))
         return text.slice(0, text.lastIndexOf('\n') + 1).split('\n').filter(Boolean).map(line => JSON.parse(line))
       })
       const target = token ? JSON.parse(token) : undefined
-      if (target) requireFact(typeof target.channel === 'string' && typeof target.ts === 'string')
+      if (target) requireFact(typeof target.channel === 'string' && typeof target.ts === 'string', "receipt-target")
       const held = async () => {
         const readOrder: import('./stub-submission-audit.ts').ReceiptPairingEvidence['read_order'] = []
         const queueReads: import('./stub-submission-audit.ts').ReceiptQueueRead[] = []
+        failureFacts.held_read = 'hooks'
+        failureFacts.read_instability ??= 0
         const localStart = Date.now(), current = observe()
         readOrder.push({ stage: 'local-hooks', started_at: localStart, finished_at: Date.now() })
+        failureFacts.held_read = 'queue'
         const queueStart = Date.now(), rows = queue(queueReads)
         readOrder.push({ stage: 'queue', started_at: queueStart, finished_at: Date.now() })
         const allStart = Date.now()
-        const all = first.busy_send === 'covered' ? await readStubHooks(root, id) : current
+        let all = current
+        if (first.busy_send === 'covered') {
+          failureFacts.held_read = 'hooks'
+          try { all = await readStubHooks(root, id) }
+          catch (error) {
+            if ((error as { evidenceReason?: string } | null)?.evidenceReason !== 'read-instability') throw error
+            failureFacts.read_instability = Number(failureFacts.read_instability) + 1
+            return undefined // Existing 100 ms poll and 20 s deadline apply.
+          }
+        }
         readOrder.push({ stage: first.busy_send === 'covered' ? 'all-session-hooks' : 'reuse-local-hooks',
           started_at: allStart, finished_at: Date.now() })
         // The scenario archive preserves accepts removed by compaction.
         if (archive) {
+          failureFacts.held_read = 'audit'
           const issues = auditSubmissions(rows, all)
           for (const line of formatSubmissionIssues(issues)) console.error(line)
-          requireFact(!issues.length)
+          requireFact(!issues.length, "submission-audit")
         }
+        failureFacts.held_read = 'pair'
         try { return pairReceipt(rows, all, target, first, {
           local_hooks: current, read_order: readOrder, queue_reads: queueReads, redact: redactSlackLogText,
         }) }
         catch (error) {
+          failureFacts.held_read = 'audit'
           const issues = (error as { issues?: import('./stub-submission-audit.ts').SubmissionIssue[] }).issues ?? auditSubmissions(rows, all)
           for (const line of formatSubmissionIssues(issues)) console.error(line)
+          failureFacts.held_read = 'pair'
           const reason = (error as Error).message.split(' ')[0]!
           failureFacts.pairing = /^[a-z-]+$/.test(reason) ? reason : 'invalid'
           throw error
@@ -613,13 +712,13 @@ async function run() {
       let submission
       while (!(submission = await held())) {
         failureFacts.elapsed_ms = Date.now() - waitStarted
-        requireFact(Date.now() < deadline)
+        requireFact(Date.now() < deadline, "receipt-submission-timeout")
         bind(await client.get({ instance_id: id }))
         failureFacts.ad_read_at = Date.now()
         await Bun.sleep(100)
       }
       releaseHash = submission.text_hash
-      requireFact(releaseHash && /^[a-f0-9]{64}$/.test(releaseHash))
+      requireFact(releaseHash && /^[a-f0-9]{64}$/.test(releaseHash), "receipt-hash")
       // Publish one validated snapshot before this release can permit compaction.
       if (archive) await retainQueueSnapshot(root, queuePath, archive, deadline)
     }
@@ -627,23 +726,23 @@ async function run() {
       // Only this session's observed request, decided allow and delivered to
       // its registered hook, may end the simulated turn.
       failureStep = 'completion permission'
-      requireFact(commands.includes(`permission-${command.slice(-1)}`))
-      requireFact(boundedText(observed).split('\n').includes(token!))
+      requireFact(commands.includes(`permission-${command.slice(-1)}`), "permission-control")
+      requireFact(boundedText(observed).split('\n').includes(token!), "permission-observed")
       const result = await client.getPermission({ request_token: token })
       requireFact(result.request_token === token && result.decision === 'allow' && result.delivery === 'delivered' &&
-        JSON.parse(result.tool_input).command === `printf fixture-${command.slice(-1)}`)
+        JSON.parse(result.tool_input).command === `printf fixture-${command.slice(-1)}`, "permission-allow-delivered")
       // AD's Stop proves a request's dialog gone only when the request was
       // recorded in an earlier whole second than the hook started (its turn-end
       // cut). A Stop in that same second leaves it unproven, and AD refuses
       // every later send-keys to this worker (ErrDialogMaybeOpen).
       const recorded = Date.parse(result.requested_at)
-      requireFact(Number.isFinite(recorded))
+      requireFact(Number.isFinite(recorded), "permission-time")
       const later = Math.floor(recorded / 1000) * 1000 + 1000
       while (Date.now() < later) await Bun.sleep(later - Date.now())
     }
     // A completion's waiting must follow its Stop, never precede it.
     failureStep = 'control append'
-    requireFact(!complete || bind(await client.get({ instance_id: id })).state !== 'waiting')
+    requireFact(!complete || bind(await client.get({ instance_id: id })).state !== 'waiting', "completion-not-waiting")
     bind(await client.get({ instance_id: id }))
     appendControl(control, (releaseHash ? `receipt:${releaseHash}` : command) + '\n')
     failureStep = 'registered hook evidence'
@@ -655,19 +754,24 @@ async function run() {
     let last: boolean
     do {
       last = Date.now() >= observeBy
-      const events = observe().filter(r => r.command === command)
-      requireFact(events.length <= prior + 1)
+      const events = observe().filter(r => command === 'receipt' ? released(r) : r.command === command)
+      requireFact(events.length <= prior + 1, "control-event-count")
       const row = bind(await client.get({ instance_id: id }))
       Object.assign(failureFacts, { ad_read_at: Date.now(), elapsed_ms: Date.now() - started })
       if (events.length === prior + 1) {
-        requireFact(events.at(-1).instance_id === id && events.at(-1).session_id === session)
+        requireFact(events.at(-1).instance_id === id && events.at(-1).session_id === session, "control-event-binding")
         if (command === 'receipt') {
-          requireFact(events.at(-1).text_hash === releaseHash)
-          console.log(JSON.stringify({ instance_id: id, session_id: session, command, state: row.state }))
+          requireFact(events.at(-1).text_hash === releaseHash, "receipt-event-hash")
+          const event = events.at(-1)
+          if (first.busy_send === 'covered') requireFact(Number.isSafeInteger(event.pid) && event.pid > 0 &&
+            typeof event.at === 'string' && /^\d{1,16}(?:\.\d{1,9})?$/.test(event.at), 'receipt-event-life')
+          console.log(JSON.stringify({ instance_id: id, session_id: session, command, state: row.state,
+            ...(first.busy_send === 'covered' ? { pid: event.pid, at: event.at, text_hash: releaseHash } : {}),
+            wake_ended: events.at(-1).event === 'Stop', covered: first.busy_send === 'covered' }))
           return
         }
         if (complete) {
-          requireFact(events.at(-1).event === 'Stop')
+          requireFact(events.at(-1).event === 'Stop', "completion-stop")
           if (row.state === 'waiting') {
             console.log(JSON.stringify({ instance_id: id, session_id: session, command, request_token: token, state: row.state }))
             return
@@ -680,7 +784,7 @@ async function run() {
             console.log(JSON.stringify({ instance_id: id, session_id: session, command, request_token: request.request_token, delivery: request.delivery }))
             return
           }
-          requireFact(requests.length === 0)
+          requireFact(requests.length === 0, "permission-request-count")
         }
       }
       if (!last) await Bun.sleep(100)
@@ -695,8 +799,9 @@ const watchdog = setTimeout(() => {
   process.exit(1)
 }, 30000)
 try { await run() }
-catch {
-  // Fixed labels and a validated row state only: never a raw client error.
+catch (error) {
+  Object.assign(failureFacts, adFailureFacts(error))
+  Object.assign(failureFacts, { check: failureFacts.check ?? failureStep.replace(/[^a-z0-9]+/g, '-') }, reconnectFailureFacts(error))
   console.error(`FAIL: shared-stub-permission: prerequisites, session binding or registered hook evidence failed (step=${failureStep} state=${failureState ?? 'unknown'})`)
   const metadata = failureMetadata(); if (metadata) console.error(metadata)
   process.exitCode = 1

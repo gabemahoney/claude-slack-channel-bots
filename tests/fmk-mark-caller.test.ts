@@ -557,15 +557,26 @@ test.each(['17', '21', '28', 'relabel'].flatMap(name => [42, 43, 99, 98].map(par
 
 const shimSource = readFileSync(join(import.meta.dir, 'integration/fixtures/agent-director-shim.sh'), 'utf8')
 const admittedVerbs = ['list', 'status', 'get', 'pause', 'sweep', 'find-missing']
-const skippedVerbs = ['version', 'spawn', 'resume', 'send-keys', 'read-pane', 'hook', 'serve', 'kill', 'get-many', 'delete', 'kill-finished']
+const otherTrackedVerbs = ['version', 'spawn', 'resume', 'send-keys', 'read-pane', 'hook', 'serve', 'kill', 'get-many', 'delete', 'kill-finished']
+test.each(['ad_recovery', 'ad_find_missing'])('new input/reconnect ends preserve %s attribution and physical marks', tickSource => {
+  const calls = otherTrackedVerbs.map((verb, i) => call(1000 + i * 100, 99, verb + ' --instance-id row'))
+  calls.push(call(10200, 42, tickSource === 'ad_recovery' ? 'get --instance-id row' : 'sweep'))
+  const without = probe(calls, undefined, [], tickSource)
+  const withEnds = probe(calls, undefined, [], tickSource, false, {
+    ends: lines => otherTrackedVerbs.map((_, i) => endOf(lines, i, 9999)).join(''),
+  })
+  expect(without.status).toBe(0); expect(withEnds.status).toBe(0)
+  expect(withEnds.stdout).toBe(without.stdout); expect(withEnds.stderr).toBe(without.stderr)
+  expect(rows(withEnds.stdout)).toEqual([[String(calls.length), '1700000000.010200', '42', tickSource === 'ad_recovery' ? 'get' : 'sweep', 'cscb']])
+})
 const selectorCases: Array<[string[], string, boolean]> = [
   ...admittedVerbs.map(verb => [[verb], verb, true] as [string[], string, boolean]),
-  ...skippedVerbs.map(verb => [[verb], verb, false] as [string[], string, boolean]),
+  ...otherTrackedVerbs.map(verb => [[verb], verb, true] as [string[], string, boolean]),
   [['--store-path', '/inert', 'list', '--home=/inert', '--tmux-command', '/inert'], 'list', true],
   [['--home=/inert', 'status', '--store-path', '/inert'], 'status', true],
-  [['--store-path', 'list', 'version'], 'version', false],
-  [['send-keys', '--text', 'list'], 'send-keys', false],
-  [['--home', '/inert', 'spawn', '--label', 'get'], 'spawn', false],
+  [['--store-path', 'list', 'version'], 'version', true],
+  [['send-keys', '--text', 'list'], 'send-keys', true],
+  [['--home', '/inert', 'spawn', '--label', 'get'], 'spawn', true],
   [['version', '--home'], 'version', true],
   [['--home=', 'version'], 'version', true],
   [['--create-if-missing', 'true', 'get'], '--create-if-missing', true],

@@ -1,4 +1,4 @@
-import { requireClaudePersona } from './test-helpers/persona-config.ts'
+import { requireClaudePersona, makePersonaConfig, refusePersona } from './test-helpers/persona-config.ts'
 
 
 import { describe, expect, test } from 'bun:test'
@@ -19,7 +19,6 @@ import type { PersonaNotifier, PersonaNotifierDeps } from '../src/persona-notifi
 import { MODE_SWITCH_SETTING } from '../src/reload-plan.ts'
 import { configInEffect } from '../src/reload.ts'
 import type * as SessionManagerModule from '../src/session-manager.ts'
-import { makePersonaConfig, refusePersona } from './test-helpers/persona-config.ts'
 import {
   atMainTopLevel,
   balancedAfter,
@@ -444,6 +443,8 @@ describe('server.ts binds the confirmed apply\'s teardown, in-place update, cred
     // The same per-persona queue as restarts and bring-up retries (test above).
     const expected = new Map<string, string>([
       ['serialize', `${constOf('createPersonaSerializer')}.run`],
+      ['incarnationFor', 'key => channelDeliveryStore?.authority.incarnation(key)'],
+      ['suspendService', 'key => { deliveryLifecycle?.clearDeferred(key) deliveryReporting?.suspend(key) cancelRestartTimer(key) retryTimers.stop(key, UNAVAILABLE_RETRY_STOP_NOT_UP) }'],
       // The server's own instances, whose states, held tokens and live
       // connections the credentials change and the recovery act on
       // (`state`, `changeCredentials`; `reconnectCredentials`,
@@ -451,7 +452,7 @@ describe('server.ts binds the confirmed apply\'s teardown, in-place update, cred
       // change nothing the server serves.
       ['bringUps', constOf('createPersonaBringUpController')],
       ['connections', constOf('createPersonaConnectionManager')],
-      ['suspendService', 'key => { deliveryLifecycle?.clearDeferred(key) cancelRestartTimer(key) retryTimers.stop(key, UNAVAILABLE_RETRY_STOP_NOT_UP) }'],
+      ['suspendService', 'key => { deliveryLifecycle?.clearDeferred(key) deliveryReporting?.suspend(key) cancelRestartTimer(key) retryTimers.stop(key, UNAVAILABLE_RETRY_STOP_NOT_UP) }'],
       // Cancel retries and both hold resolvers (Memory, then Post) through the
       // isolation helper at teardown submission; the later routing cleanup
       // still includes them all.
@@ -510,6 +511,10 @@ describe('server.ts binds the confirmed apply\'s teardown, in-place update, cred
     ]
     expect([...props.keys()].sort()).toEqual([...expected.keys(), ...shaped].sort())
     for (const [dep, value] of expected) expect([dep, props.get(dep)]).toEqual([dep, value])
+    const bringUpProps = onlyCallProps('createPersonaBringUpController')
+    expect(bringUpProps.get('incarnationFor')).toBe(props.get('incarnationFor'))
+    expect(bringUpProps.get('isShuttingDown')).toBe(props.get('isShuttingDown'))
+    expect(importSource(SERVER_CODE, 'UNAVAILABLE_RETRY_STOP_NOT_UP')).toBe('./unavailable-retry.ts')
 
     // The imported production functions, each from its own module and not
     // shadowed by a local declaration of the same name.
@@ -574,7 +579,7 @@ describe('server.ts binds the confirmed apply\'s teardown, in-place update, cred
     const stopDelivery = stopBody.match(/^async \(?(\w+)\)? => \{ reactHandoff\?\.forget\(\1\); membershipScanner\?\.stop\(\1\); membershipReadiness\?\.forget\(\1\); const (\w+) = /)
     expect(stopDelivery).not.toBeNull()
     const [, stopKey, stoppingDelivery] = stopDelivery!
-    expect(stopBody).toBe(`async (${stopKey}) => { reactHandoff?.forget(${stopKey}); membershipScanner?.stop(${stopKey}); membershipReadiness?.forget(${stopKey}); const ${stoppingDelivery} = deliveryEngines?.forget(${stopKey}); deliveryLifecycle?.forget(${stopKey}); const remindersStopping = replyReminders?.forget(${stopKey}); await Promise.all([${stoppingDelivery}, remindersStopping]) }`)
+    expect(stopBody).toBe(`async (${stopKey}) => { reactHandoff?.forget(${stopKey}); membershipScanner?.stop(${stopKey}); membershipReadiness?.forget(${stopKey}); const ${stoppingDelivery} = deliveryEngines?.forget(${stopKey}); deliveryReporting?.forget(${stopKey}); deliveryLifecycle?.forget(${stopKey}); const remindersStopping = replyReminders?.forget(${stopKey}); await Promise.all([${stoppingDelivery}, remindersStopping]) }`)
 
     // optional in the deps, so only this pin makes
     // sure a production teardown stops the key's live-row sequence (right

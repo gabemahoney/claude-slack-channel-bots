@@ -6,7 +6,7 @@ The `claude-slack-channel-bots` binary exposes six subcommands.
 
 Checks that `STATE_DIR/config.json` or `STATE_DIR/config.json.last-applied` exists, then starts the server in the background. If neither exists it exits 1 with `missing prerequisite: config.json not found at <path>, and no config.json.last-applied at <path>`. It reads no Slack token; the server checks the configuration and credentials.
 
-The server checks agent-director's version and store ownership ([Startup errors](troubleshooting.md#startup-errors)), then listens using the last-applied record, or validates, records and applies `config.json` when no record exists ([Reload](reload.md#reload)). Only then does it write `STATE_DIR/server.pid`; conversation context is preserved when possible.
+The server checks agent-director's version and store ownership ([Startup errors](troubleshooting.md#startup-errors)), then listens using the last-applied record, or validates, records and applies `config.json` when no record exists ([Reload](reload.md#reload)). Only then does it write `STATE_DIR/server.pid`; conversation context is preserved when possible. Refused personas remain configured but are not brought up; an all-refused record still starts the server. See [Refused personas](../skills/debug-slack-channel-bots/SKILL.md#persona-agent-refused).
 
 `start` waits up to 30 seconds for that PID file. The outcomes are:
 
@@ -32,11 +32,11 @@ Plain `stop` leaves the managed bots running — they are meant to survive a ser
 claude-slack-channel-bots stop --stop-bots
 ```
 
-This follows `clean_restart --server`'s order. It runs the [precheck](#precheck-before-stopping-bots) first, and stops nothing if it fails. When it passes, the server is stopped first, so it can't relaunch a just-exited bot mid-teardown and lose that bot's `ended` row and history, then the bot teardown runs for each persona, including a refused persona, in the last-applied record (or in `config.json` when there is no record), addressing its instance as `cscb_<key>`: pause the bot, poll until it exits (or up to `exit_timeout` seconds), then force-kill on timeout. Teardown kills but never deletes each row, preserving its `session_id` so the bots can resume their conversation history on the next start. Use it when you want a clean, flushed shutdown of the bots (for example before a host reboot).
+This follows `clean_restart --server`'s order. It runs the [precheck](#precheck-before-stopping-bots) first, and stops nothing if it fails. When it passes, the server is stopped first, so it can't relaunch a just-exited bot mid-teardown and lose that bot's `ended` row and history. Bot teardown then runs for every configured persona, including refused ones, in the last-applied record (or in `config.json` when there is no record), addressing its instance as `cscb_<key>`: pause the bot, conditionally only when agent-director reports it covered and not `pending` and supports the flag, with the compatibility path and bounded fallback described [below](#what-the-command-prints-when-a-bot-cant-be-stopped), poll until it exits (or up to `exit_timeout` seconds), then force-kill on timeout. Rows are never deleted, preserving each `session_id` for conversation resume. A successful conditional pause fences new hand-overs; plain pause, force-kill or a host restart can still lose a message recorded as delivered. See the [warning and delivery limits](../skills/debug-slack-channel-bots/SKILL.md#other-lines-you-may-see).
 
 If a persona can't be stopped after a passed precheck, the command prints a line naming it, its session and why, ends with a line counting the personas it could not stop, and exits 1 rather than silently reporting a clean stop (see [What the command prints when a bot can't be stopped](#what-the-command-prints-when-a-bot-cant-be-stopped)). `stop --stop-bots` never starts the server: after a failure the server stays stopped, unlike [`clean_restart`](#when-clean_restart-cant-stop-a-bot). When every persona is stopped, one stopped with a *Process outlived kill* text included, it exits with the server stop's status.
 
-`stop --stop-bots` makes no version check of its own, so CSCB can always be stopped, whatever agent-director is installed. On an agent-director older than CSCB needs that the agent-director client still accepts, it works as usual and stops every bot: this is how you stop the bots before the switch-over (see the docs/migration.md section "Switching over to agent-director Phase 1"). On one below the client's own minimum, it stops only the server, leaves every bot and its row as it is, and exits 1 with the last line `stop --stop-bots: only the server was stopped; every worker and row was left as it is` (see ["The two CLI commands on an old binary"](../skills/debug-slack-channel-bots/SKILL.md#the-two-cli-commands-on-an-old-binary) in the debugging skill for its lines and how to tell whether the server is down).
+`stop --stop-bots` makes no version check of its own. A client-admitted binary below CSCB's floors still reaches precheck and teardown. A version that lacks conditional-pause support, including an unknown or unparseable one, gets a plain initial pause, with no fallback warning or extra call; lack of the flag alone does not cause force-kill. This is how you stop bots before the switch-over (see the docs/migration.md section "Switching over to agent-director Phase 1"). On a binary below the client's own minimum, it stops only the server, leaves every bot and its row as it is, and exits 1 with the last line `stop --stop-bots: only the server was stopped; every worker and row was left as it is` (see ["The two CLI commands on an old binary"](../skills/debug-slack-channel-bots/SKILL.md#the-two-cli-commands-on-an-old-binary) in the debugging skill for its lines and how to tell whether the server is down).
 
 A configuration that cannot be loaded, a bad record or a missing or pre-persona file included, is best-effort: it prints `[slack] stop --stop-bots: could not load config — skipping bot teardown:` with the cause, and no persona is checked. The command still connects to agent-director, with the default call timeout. Once the connection succeeds, the server is stopped and the teardown is skipped. A failed connection stops nothing (see [Precheck before stopping bots](#precheck-before-stopping-bots)); on an agent-director below the client's own minimum only the server is stopped, as described above.
 
@@ -47,13 +47,13 @@ claude-slack-channel-bots clean_restart --server
 claude-slack-channel-bots clean_restart <bot name or key> [<bot name or key>…]
 ```
 
-`--server` restarts the server and every supported persona, for example after an upgrade, and a list restarts only those bots while the server keeps running ([Restarting named bots](#restarting-named-bots)); any other arguments, none included, print `Usage: claude-slack-channel-bots clean_restart --server, or claude-slack-channel-bots clean_restart <bot name or key> [<bot name or key>…]`, stop nothing and exit 2. **Run from a bot, it ends that bot's session and itself with it:** with `--server` nothing starts the server again, so the server and its supported personas stay down (run it from a terminal), and with a list naming that bot the server relaunches it, but the command can't report on it.
+`--server` restarts the server and supported bots, for example after an upgrade, and a list restarts only supported named bots while the server keeps running ([Restarting named bots](#restarting-named-bots)); any other arguments, none included, print `Usage: claude-slack-channel-bots clean_restart --server, or claude-slack-channel-bots clean_restart <bot name or key> [<bot name or key>…]`, stop nothing and exit 2. **Run from a supported bot that it selects, it ends that bot's session and itself with it:** with `--server` nothing starts the server again (run it from a terminal); with a list naming that bot, the running server relaunches it, but the command cannot report on it.
 
 ### `clean_restart --server`
 
-Runs the [precheck](#precheck-before-stopping-bots), then stops the server, gracefully exits the supported personas’ sessions, and starts the server again.
+Runs the [precheck](#precheck-before-stopping-bots), then stops the server, gracefully exits supported personas' sessions, and starts the server again.
 
-For each supported persona in the last-applied record (or in `config.json` when there is no record), it pauses the persona's instance, `cscb_<key>`, through agent-director and waits until the instance has ended or is missing, or its row is gone. A bot that has not exited within `exit_timeout` seconds (default 120s) is force-killed. Teardown kills but never deletes each row, preserving its `session_id` so bots resume their conversation history on the next start. Supported personas are processed in parallel. Refused personas receive no persona probe, pause, kill or relaunch wait; their sessions are left alone. After the server restarts, it decides for each supported persona whether to resume its conversation or start a fresh one.
+For each supported persona in the last-applied record (or in `config.json` when there is no record), it pauses the persona's instance, `cscb_<key>`, through agent-director, using the shared [conditional/compatibility policy and bounded fallback](#what-the-command-prints-when-a-bot-cant-be-stopped), then waits until the instance has ended or is missing, or its row is gone. A bot that has not exited within `exit_timeout` seconds (default 120s) is force-killed. Teardown kills but never deletes each row, preserving its `session_id` so bots resume their conversation history on the next start. All selected personas are processed in parallel. After the server restarts, it decides for each supported persona whether to resume its conversation or start a fresh one.
 
 `clean_restart` logs its progress to `STATE_DIR/clean_restart.log`. The lines that end it with an error (config load failure, agent-director initialization failure, a failed precheck, a persona it could not stop, the alert that the server was not started, start failure) are also printed to the terminal, and so is any *Process outlived kill* text from the teardown, even on a run that goes on to start the server.
 
@@ -65,43 +65,22 @@ A persona whose force-kill succeeds, or whose instance is found already ended, m
 
 Behavior by case:
 
-- **No supported personas** (empty or all-refused): no persona is probed or torn down; the server is stopped and started.
+- **No supported personas** (empty or all refused): no bot is torn down; the server is stopped and started. Refused personas are excluded from every precheck, probe, pause, kill and relaunch wait, leaving their sessions alone. The server-wide agent-director gate still applies.
 - **A persona with no instance:** logs `[slack] teardownBots: no spawn row for persona "<name>" (key=<key>) — skipping` and continues. This message appears only when a persona genuinely has no instance, never when the command failed to reach agent-director.
 - **Server already stopped:** `stop` reports `server is not running`; `start` then brings up a fresh server.
 - **Server fails to start again:** `clean_restart` exits non-zero with `[slack] clean_restart: start failed with exit code <n>`; the reason is in `server.log`.
 
 ### What the command prints when a bot can't be stopped
 
-`stop --stop-bots` and `clean_restart` share one bot teardown. If a pause reports shutdown underway, the command waits for the old instance to finish, disappear or be provably replaced; those outcomes need no force-kill. If no such outcome is established by `exit_timeout`, it attempts a checked force-kill; at `0` it makes that attempt without a polling wait. For `clean_restart <bot>…`, a completed pause retains its no-kill behavior.
+Bot teardown uses conditional pause only when agent-director reports the bot covered and not `pending` and supports the flag, with bounded plain fallback. Uncovered, pending or unknown-coverage rows get a plain initial pause without a fallback warning. A shutdown underway is polled for exit or proven replacement before checked force-kill at `exit_timeout`; a completed pause under named restart never leads to force-kill. See the [debugging reference](../skills/debug-slack-channel-bots/SKILL.md#stop---stop-bots-or-clean_restart-could-not-stop-a-persona) for the retry schedule, warning and delivery limits.
 
-Other refused pauses lead on to the force-kill unless the cause is one a force-kill can't fix (a tmux session conflict, an unusable tmux session name, tmux unavailable, an agent-director internal error or a refused config file). A force-kill that can't act right now is tried up to 3 times, 2 s apart. The other personas are still torn down. Once every persona's teardown has finished, the command prints one line per persona it could not stop, in configuration order:
-
-```text
-<command>: could not stop persona "<name>" (key=<key>), session "slack_bot_<key>": <CLASS>: <description>
-```
-
-When agent-director could not end the worker, the *Kill failed* notice's text follows the line; a persona whose force-kill ended with a process outliving it counts as stopped and gets the *Process outlived kill* text instead. The command ends with a last line counting the personas it could not stop:
-
-```text
-stop --stop-bots: could not stop <N> persona(s); rows are never deleted, so running the command again is safe
-```
-
-The lines go to the terminal and `server.log`, and each failed persona gets one entry in `startup-errors.log`; `clean_restart` also writes them to `clean_restart.log`. Nothing is posted to Slack, and no persona is held. The debugging skill's ["`stop --stop-bots` or `clean_restart` could not stop a persona"](../skills/debug-slack-channel-bots/SKILL.md#stop---stop-bots-or-clean_restart-could-not-stop-a-persona) has every class, the rules for the pause and the force-kill, where each line goes and how long a teardown can take; what to do is under "`clean_restart` or `stop --stop-bots` exits non-zero with `could not stop`" in [Troubleshooting](troubleshooting.md#troubleshooting).
+After all selected teardowns settle, failures are printed in configuration order, followed by a count, with exit 1. Rows are never deleted. Lines go to the terminal and `server.log`, each failed persona gets a `startup-errors.log` entry, and `clean_restart` also writes `clean_restart.log`; nothing posts to Slack. The [debugging reference](../skills/debug-slack-channel-bots/SKILL.md#stop---stop-bots-or-clean_restart-could-not-stop-a-persona) holds every class, exact line, retry bound and remedy.
 
 ### When `clean_restart` can't stop a bot
 
-While agent-director answers, a bot that can't be stopped never leaves the whole fleet down. Once every persona's line is printed, `clean_restart --server` checks that agent-director answers (up to 3 tries, 2 s apart).
+After a failed teardown, `clean_restart --server` checks whether agent-director answers, up to 3 tries, 2 s apart. If it answers, the server starts and keeps supported personas' surviving instances. Otherwise the server stays stopped and the command records `clean-restart-not-restarted`; start it once agent-director answers.
 
-- **agent-director answers:** the server is started, as at any start. Every row is kept, and the new server keeps each configured persona's own instance that is still running, one the command could not stop included.
-- **agent-director doesn't answer:** the server is not started, so nothing starts on top of bots the command could not reach. The command prints one alert naming every persona it could not stop, appends it to `server.log` and records it as one `clean-restart-not-restarted` entry in `startup-errors.log`:
-
-  ```text
-  clean_restart: could not stop persona "<name>" (key=<key>), session "slack_bot_<key>": <CLASS>; agent-director did not answer, so the server was not started: start it once agent-director answers
-  ```
-
-  Once `agent-director version` answers, start the server with `claude-slack-channel-bots start`.
-
-Either way the last line follows, and the command exits 1. Rows are never deleted, so running `clean_restart` again once the cause is fixed is safe.
+Either outcome exits 1 and preserves all rows. A named restart leaves the server running and emits no server-not-started alert; `stop --stop-bots` always leaves the server stopped. See the [failure and recovery reference](../skills/debug-slack-channel-bots/SKILL.md#stop---stop-bots-or-clean_restart-could-not-stop-a-persona).
 
 ### Restarting named bots
 
@@ -109,7 +88,7 @@ Either way the last line follows, and the command exits 1. Rows are never delete
 
 A named refused persona is a configured target: the command prints its stored refusal to the terminal and `clean_restart.log`, leaves its session alone and exits 1 after processing any supported peers. A refused-only selection initializes no agent-director client and makes no named operation. See [the refusal and its fix](../skills/debug-slack-channel-bots/SKILL.md#persona-agent-refused).
 
-Each supported bot then gets one line, on the terminal and in `clean_restart.log`: relaunched, or not seen relaunched within the wait. It exits 0 when every named bot was seen live again, and 1 otherwise. A name matching no persona, no running server, or a `session_restart_delay` of `0` exits 1 with one line saying `nothing was stopped`; the name is never repeated. A failed precheck, or a bot that can't be stopped, prints the [same lines](#what-the-command-prints-when-a-bot-cant-be-stopped) as `--server`, but no alert, since the server keeps running. The debugging skill's ["`clean_restart <bot>…`: the named bots"](../skills/debug-slack-channel-bots/SKILL.md#clean_restart-bot-the-named-bots) has every line, its cause and its fix.
+Each supported bot then gets one line, on the terminal and in `clean_restart.log`: relaunched, or not seen relaunched within the wait. It exits 0 when every named bot is supported and was seen live again, and 1 otherwise. A name matching no persona, no running server, or a `session_restart_delay` of `0` exits 1 with one line saying `nothing was stopped`; the name is never repeated. A failed precheck, or a bot that can't be stopped, prints the [same lines](#what-the-command-prints-when-a-bot-cant-be-stopped) as `--server`, but no alert, since the server keeps running. The debugging skill's ["`clean_restart <bot>…`: the named bots"](../skills/debug-slack-channel-bots/SKILL.md#clean_restart-bot-the-named-bots) has every line, its cause and its fix.
 
 ## Precheck before stopping bots
 
@@ -164,7 +143,11 @@ When the persona was held, its destination gets one recovery notice, *Conflict c
 
 It prints one line on stderr without repeating its argument. Exit `0` means the hold was cleared or the persona was not latched; `2` means invalid usage; `1` covers no server, an unknown persona, connection failure or no confirmation within 30 s. A timed-out clear may still run: check the persona’s latch in `server.log` before retrying. [Every result and remedy](../skills/debug-slack-channel-bots/SKILL.md#clearing-a-hold-by-hand-clear-latch).
 
-It reaches the server at `127.0.0.1`, at the port the running server recorded in `server.port`, not at the `port` of `config.json`. It connects directly and ignores proxy environment variables such as `HTTP_PROXY`, so its argument never leaves the host. So the server's `bind` must be `127.0.0.1` (the default) or `0.0.0.0`. On any other `bind` it cannot reach the server, and a hold ends only by the server's own check every 2 minutes, by the persona's teardown (removing it, or a destructive change to it), or by a server restart, which drops every hold.
+It reaches the server at `127.0.0.1`, at the port the running server recorded in `server.port`, not at the `port` of `config.json`. It connects directly and ignores proxy environment variables such as `HTTP_PROXY`, so its argument never leaves the host. So the server's `bind` must be `127.0.0.1` (the default) or `0.0.0.0`.
+
+On any other `bind` the command cannot reach the server. An ordinary reported-in observation can still clear a *Held: launch start not recorded* hold without that listener; see [how that hold clears](../skills/debug-slack-channel-bots/SKILL.md#a-persona-posts-a-held-launch-start-not-recorded-notice).
+
+For other latch kinds, a hold ends only by the server's own check every 2 minutes, by the persona's teardown (removing it, or a destructive change to it), or by a server restart, which drops every hold.
 
 It needs no agent-director, reads no configuration file and writes or removes no file.
 
@@ -172,11 +155,13 @@ It needs no agent-director, reads no configuration file and writes or removes no
 
 ## `claude-slack-channel-bots abandon-message <persona> <ts>`
 
-Stops delivery of exactly one undelivered head message for an up persona, keeping its text and history permanently and letting later work proceed under the normal delivery rules. This is an operator-only last resort; there is no automatic expiry or retry limit.
+Stops CSCB's delivery of the first eligible undelivered item for an up persona, keeping its text and history permanently and letting later work proceed under the normal delivery rules. This is an operator-only last resort; there is no automatic expiry or retry limit.
 
-**Check the bot's terminal first** (`tmux attach -t =slack_bot_<key>`). Abandonment cannot tell whether old text remains in its composer and does not clear it; a leftover draft can merge with the next message.
+An unresolved Post Hold is eligible, even when the queue holds only unresolved thread holds. Unresolved Memory Holds and withdrawn holds are ineligible. The command cannot pass an earlier eligible item to reach a Post Hold.
 
-Resolve any draft before proceeding. See [stuck-head recovery](../skills/debug-slack-channel-bots/SKILL.md#abandoning-a-stuck-head).
+**Busy Send limit:** For each eligible item agent-director already holds or whose admission is unknown, that copy may still arrive after local abandonment, even after later work. CSCB will not retype it. The durable abandonment, retained text/history and normal progress of later work still apply; abandonment does not cancel agent-director's copy.
+
+**Check the bot's terminal first** (`tmux attach -t =slack_bot_<key>`) and resolve any draft before proceeding. Abandonment cannot tell whether old text remains in its composer and does not clear it; a leftover draft can merge with the next message. See [stuck-head recovery](../skills/debug-slack-channel-bots/SKILL.md#abandoning-a-stuck-head).
 
 ```sh
 claude-slack-channel-bots abandon-message <persona> <ts>
@@ -184,9 +169,13 @@ claude-slack-channel-bots abandon-message <persona> <ts>
 
 Use the persona's name or key in the running configuration (quote names with spaces). Copy `ts="<ts>"` from that item's `message-not-taken-in`, `message-retyped` or `delivery-stuck` line in `server.log`, for Slack, interject and cron items alike.
 
-The argument is the timestamp alone, with exactly six fractional digits. Edits can share a timestamp: a matching current open head takes precedence over retained older revisions.
+The argument is the timestamp alone, with exactly six fractional digits. Edits can share a timestamp: a matching current eligible head takes precedence over retained older revisions.
 
-The server records the abandonment before confirming success, logs `message-abandoned`, and sends a *Message not delivered* notice saying the text is kept: in the original conversation/thread for Slack, or at the persona's normal destination for interject/cron. Notice posting is best effort.
+The server records the abandonment before confirming success, logs `message-abandoned`, and attempts a *Message not delivered* notice. Both notice texts say the text is kept.
+
+If agent-director may still hold the item, including when its admission is unknown, the notice says CSCB stopped delivering it and it may still arrive. Otherwise, including when all covered submissions were definitively refused, it says the item was not delivered and an operator stopped its delivery.
+
+Slack items get the notice in their original conversation/thread; interject/cron items use the persona's normal destination. Notice posting is best effort.
 
 An existing queued reaction stays; abandonment adds no delivered reaction or reply reminder. A latched or held persona can be abandoned while up; the command does not clear its hold.
 

@@ -854,8 +854,10 @@ function pastWrapper(tokens: readonly ShellToken[], start: number, wrapper: stri
   return { next: ['chrt', 'taskset', 'timeout'].includes(wrapper) ? i + 1 : i }
 }
 
+type ShellCommandVisitor = (executable: string, args: string[], rawTail: string[]) => void
+
 /** Collect a tokenized simple command, including nested interpreter scripts. */
-function collectShellCommand(allTokens: readonly ShellToken[], commands: string[], shellKeywords = true): void {
+function collectShellCommand(allTokens: readonly ShellToken[], visit: ShellCommandVisitor, shellKeywords = true): void {
   const tokens = allTokens.filter(token => !token.redirection)
   let i = 0
   while (i < tokens.length) {
@@ -866,41 +868,34 @@ function collectShellCommand(allTokens: readonly ShellToken[], commands: string[
     if (!Object.hasOwn(WRAPPER_OPTIONS, wrapper)) break
     i++
     const options = pastWrapper(tokens, i, wrapper)
-    if (options.split !== undefined) collectShellCommand(options.split, commands, false)
-    if (options.script !== undefined) commands.push(...shellCommands(options.script))
+    if (options.split !== undefined) collectShellCommand(options.split, visit, false)
+    if (options.script !== undefined) visitShellCommands(options.script, visit)
     i = options.next
   }
   const executable = tokens[i]?.value ?? ''
   if (executable === 'eval') {
     const from = tokens[i + 1]?.value === '--' ? i + 2 : i + 1
-    commands.push(...shellCommands(tokens.slice(from).map(token => token.value).join(' ')))
+    visitShellCommands(tokens.slice(from).map(token => token.value).join(' '), visit)
     return
   }
-  if (TMUX_OR_AD_WORD.test(executable)) {
-    // Keep trailing redirection text in the runner's exact command inventory.
-    const tail = allTokens.slice(allTokens.indexOf(tokens[i]!) + 1)
-    commands.push([executable, ...tail.map(token => token.raw)].join(' '))
-  }
+  // Retain raw redirections for the exact runner inventory, and decoded argv
+  // without redirections for callers auditing another executable's arguments.
+  const tail = allTokens.slice(allTokens.indexOf(tokens[i]!) + 1)
+  if (tokens[i]) visit(executable, tokens.slice(i + 1).map(token => token.value), tail.map(token => token.raw))
   if (!/^(?:.*\/)?(?:sh|bash|dash|zsh|ksh)$/.test(executable)) return
   for (let n = i + 1; n < tokens.length; n++) {
     const flag = tokens[n]!.value
     if (!/^[-+]/.test(flag) || flag === '--') break
     if (/^-[A-Za-z]*c[A-Za-z]*$/.test(flag)) {
-      if (tokens[n + 1]) commands.push(...shellCommands(tokens[n + 1]!.value))
+      if (tokens[n + 1]) visitShellCommands(tokens[n + 1]!.value, visit)
       break
     }
     if (['-o', '-O', '+o', '+O', '--rcfile', '--init-file'].includes(flag)) n++
   }
 }
 
-/**
- * Literal tmux/agent-director commands in decoded runtime shell text (never raw
- * JS source). The same lexer handles outer scripts, groups and substitutions,
- * preserving single/double quotes, escapes and token-boundary comments. This
- * static audit does not evaluate variable expansions or dynamic command names.
- */
-export function shellCommands(script: string): string[] {
-  const commands: string[] = []
+/** One lexer for decoded runtime shell text, groups and substitutions. */
+function visitShellCommands(script: string, visit: ShellCommandVisitor): void {
   const scan = (start: number, close = '', arithmetic = false): number => {
     let tokens: ShellToken[] = []
     let raw = ''
@@ -918,7 +913,7 @@ export function shellCommands(script: string): string[] {
     }
     const command = (): void => {
       token()
-      if (!arithmetic) collectShellCommand(tokens, commands)
+      if (!arithmetic) collectShellCommand(tokens, visit)
       tokens = []
       redirectionOperand = false
     }
@@ -995,6 +990,32 @@ export function shellCommands(script: string): string[] {
     return i
   }
   scan(0)
+}
+
+/**
+ * Literal tmux/agent-director commands in decoded runtime shell text (never raw
+ * JS source). Preserve raw arguments and trailing redirections in this exact
+ * inventory. This audit does not evaluate expansions or dynamic command names.
+ */
+export function shellCommands(script: string): string[] {
+  const commands: string[] = []
+  visitShellCommands(script, (executable, _args, rawTail) => {
+    if (TMUX_OR_AD_WORD.test(executable)) commands.push([executable, ...rawTail].join(' '))
+  })
+  return commands
+}
+
+/**
+ * Decoded argv (including the executable) for literal commands with `name` as
+ * their basename. Uses the same quoting, comments, escapes, continuations,
+ * redirections, wrapper and nested-script handling as shellCommands. Redirect
+ * operands are excluded; expansions remain literal or substitution markers.
+ */
+export function shellCommandArgv(script: string, name: string): string[][] {
+  const commands: string[][] = []
+  visitShellCommands(script, (executable, args) => {
+    if (executable.split('/').pop() === name) commands.push([executable, ...args])
+  })
   return commands
 }
 

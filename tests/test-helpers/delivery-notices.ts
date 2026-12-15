@@ -6,8 +6,7 @@ import { join } from 'node:path'
 import { createDeliveryReporting, type DeliveryReportState } from '../../src/delivery-notices.ts'
 import { createOriginalConversationPoster } from '../../src/notice-correction.ts'
 import type { DeliveryReason, DeliveryStatus } from '../../src/delivery-engine.ts'
-import type { AcceptedInput, QueueItem, DeliveryQueue } from '../../src/delivery-queue.ts'
-import { isOpenItem, itemOpenedAt } from '../../src/delivery-queue.ts'
+import { type AcceptedInput, type QueueItem, type DeliveryQueue, isOpenItem, itemOpenedAt } from '../../src/delivery-queue.ts'
 import { renderPersonaRef } from '../../src/persona-identity.ts'
 import { createDeliveryPreparation } from '../../src/delivery-intake.ts'
 import { createPersonaRouting } from '../../src/persona-routing.ts'
@@ -25,19 +24,24 @@ import { makeThreadMemoryHarness, type ThreadMemoryHarness } from './thread-memo
 import { asWebClient, makeChannelMessage, makeDeferredWebApiCall, type DeferredWebApiCall } from './slack-stub.ts'
 import { assertNoLeak, LEAK_SENTINEL, sentinelInMessage } from './credentials.ts'
 import { durableIo } from './durable-io.ts'
+import type { FakeClock } from './fake-clock.ts'
+import type { PersonaNoticeOptions } from '../../src/persona-notifier.ts'
+import { beforeDeliveryQueueClose } from './delivery-reporting-lifetime.ts'
 
 export async function makeDeliveryNoticeHarness(options: {
   queue?: DeliveryQueue; leakMarker?: string; holds?: boolean; fs?: typeof fs
   personas?: PersonaSpec[]; channel_mode?: ChannelMode; ownPosts?: OwnPostObserver
   /** Bind a recording `queued` callback; by default reporting gets none (`holds` binds it too). */
   recordQueued?: boolean
+  /** Composed engine/reporting tests share one clock, including notifier retries. */
+  clock?: FakeClock
 } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'delivery-notices-'))
   const config = makeMultiPersonaConfig(options.personas ?? [
     { name: 'alpha', channels: [{ id: 'C0ALPHA01', delivery: 'all' }, { id: 'C0BETA001', delivery: 'all' }], permission_prompts: 'C0ALPHA01' },
     { name: 'beta', channels: [{ id: 'C0BETA001', delivery: 'all' }, { id: 'C0ALPHA01', delivery: 'all' }], permission_prompts: 'C0BETA001' },
   ], root, { channel_mode: options.channel_mode ?? 'strict' })
-  const h = makeNotifierHarness(config, { leakMarker: options.leakMarker, ownPosts: options.ownPosts })
+  const h = makeNotifierHarness(config, { leakMarker: options.leakMarker, ownPosts: options.ownPosts, clock: options.clock })
   const rig = makeNoticeAlertsRig(h, { logDir: root, omitStderr: true })
   const logs: string[] = [], blocked: { key: string; rule: 'menu' | 'input' }[] = [], delivered: { key: string; item: QueueItem }[] = []
   const queued: { key: string; item: QueueItem }[] = []
@@ -46,12 +50,13 @@ export async function makeDeliveryNoticeHarness(options: {
   h.clock.settleOn(queueIo)
   const queue = options.queue ?? await makeQueue(root, { fs: queueIo.fs, now: h.clock.now, onEvent: event => reporting?.queueEvent(event) })
   const reporting = createDeliveryReporting({ queue, episodes: rig.episodes, persona: key => config.personas.find(p => p.key === key), state: key => states.get(key)!,
-    log: line => logs.push(line), notify: (key, text) => h.notifier.notify(key, text),
+    log: line => logs.push(line), notify: (key: string, text: string, noticeOptions?: PersonaNoticeOptions) => h.notifier.notify(key, text, noticeOptions),
     postOriginalNotice: createOriginalConversationPoster({ clientFor: key => asWebClient(h.stub(key).web), ownPosts: options.ownPosts }),
     delivered: (key, item) => { delivered.push({ key, item }) }, now: h.clock.now,
     ...(options.holds || options.recordQueued ? { queued: (key: string, item: QueueItem) => { queued.push({ key, item }) } } : {}),
   })
   const [alpha, beta] = config.personas.map(p => p.key) as [string, string]
+  const unregisterReader = beforeDeliveryQueueClose(queue, () => reporting.stop?.())
   const ref = (key = alpha) => { const p = config.personas.find(p => p.key === key)!; return renderPersonaRef(p.name, key) }
   async function accept(overrides: Partial<AcceptedInput> = {}, key = alpha) {
     const result = await queue.accept(key, slackInput(overrides))
@@ -74,7 +79,13 @@ export async function makeDeliveryNoticeHarness(options: {
       reporting.engineEvent({ type: 'item-delivered', key, seq: item.accepted.seq, at: h.clock.now(), waitMs: 0 })
     },
     async flush() { await h.clock.flush(); await Promise.resolve(); await Promise.resolve() },
-    async cleanup() { await queue.stop(); rig.episodes.close(); h.cleanup(); rmSync(root, { recursive: true, force: true }) },
+    async cleanup() {
+      // Optional until the b.sj1 source interface lands; old-source regression
+      // runs must reach their behavioural assertions too.
+      unregisterReader(); reporting.stop?.(); rig.episodes.close(); h.hold.cancelAll()
+      if (!options.queue) await queue.stop()
+      h.cleanup(); rmSync(root, { recursive: true, force: true })
+    },
   }
 }
 export type DeliveryNoticeHarness = Awaited<ReturnType<typeof makeDeliveryNoticeHarness>>

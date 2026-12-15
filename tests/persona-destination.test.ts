@@ -1,4 +1,4 @@
-import { requireSupportedPersona } from './test-helpers/persona-config.ts'
+import { requireSupportedPersona, makeMultiPersonaConfig, type PersonaSpec } from './test-helpers/persona-config.ts'
 /**
  * persona-destination.test.ts — Where a persona's permission prompts and
  * notices go, and the post there.
@@ -68,7 +68,6 @@ import { createOwnPostObserver, ownPostAnswerOfError, type OwnPostObserver } fro
 import { holdOwnPostReady, makeOwnPostHarness, makeRecordingOwnPostObserver, type OwnPostStep } from './test-helpers/own-post.ts'
 import { SHARED_CHANNEL_IDS } from './test-helpers/shared-channels.ts'
 import { renderPersonaRef } from '../src/persona-identity.ts'
-import { makeMultiPersonaConfig, type PersonaSpec } from './test-helpers/persona-config.ts'
 import {
   asWebClient,
   makeDeferredWebApiCall,
@@ -859,7 +858,7 @@ describe('destination joins through the production owner', () => {
       const resolver = createPersonaDestinations({ log: line => logs.push(line), clock, getPersonaConfig: h.authority.config, ownPosts: h.observer })
       slack.script.post.push(scenario === 'failed' ? { kind: 'platform', error: 'not_in_channel' } : { kind: 'ok', result: { ts } })
       if (scenario === 'intent failure') h.io.fail('writeSync')
-      const result = record(await resolver.post(persona, asWebClient(slack.web), { text: 'owner notice' }, {
+      const result = record(await resolver.post(requireSupportedPersona(persona), asWebClient(slack.web), { text: 'owner notice' }, {
         surface: scenario === 'prompt' ? 'prompt' : 'notice', onPosted: p => { callbacks.push(p) },
       }))
       await h.flush()

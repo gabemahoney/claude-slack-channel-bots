@@ -249,7 +249,7 @@ step_first_life() {
   "personas": [
     {
       "name": "${DEV_NAME}",
-      "agent": "claude",
+      "agent": "claude", "agent_delivery": "typed",
       "credentials_file": "${creds}/dev.json",
       "working_directory": "${work}",
       "channels": [{ "id": "${DEV_CHANNEL}", "delivery": "all" }],
@@ -304,7 +304,7 @@ step_make_neighbour() {
     dir="$(make_workdir neighbour)"
     stub_mode "${dir}" "${STUB_MODE_AT_ONCE}"
     TMUX_MARK="$(tmux_shim_mark)"
-    ad_capture spawn --agent claude --cwd "${dir}" --instance-id "${NB_ID}" --tmux-session-name "${NB_SESSION}" --no-pre-trust
+    ad_capture spawn "${SCENARIO_CLAUDE_DELIVERY_ARGS[@]}" --agent claude --cwd "${dir}" --instance-id "${NB_ID}" --tmux-session-name "${NB_SESSION}" --no-pre-trust
     if (( AD_RC != 0 )); then
         sed 's/^/  | /' "${AD_OUT}" "${AD_ERR}" >&2
         fail "${step}: the harness spawn of ${NB_ID} exited ${AD_RC}"
@@ -471,6 +471,44 @@ step_checks() {
     echo "${TEST_NAME}: ${step}: ${DEV_ID} is present at the end, reading ${ROW_STATE}"
 }
 
+
+# SR-14.2/SR-3.1/SR-3.4: a separate covered restart beside the same prefix
+# neighbor. The original Typed steps and all their exact counts ran above.
+step_covered_restart() {
+    local config before="${SCENARIO_ROOT}/covered-before.json" after="${SCENARIO_ROOT}/covered-after.json" mark target rows
+    config="$(jq '.personas[0].agent_delivery="busy_send"' "${SLACK_STATE_DIR}/config.json")"
+    new_state_dir covered-restart
+    printf '%s\n' "${config}" | write_config
+    start_server --live
+    wait_for_log "$(completion_match 1)" "${START_WAIT_S}" 'covered setup did not complete'
+    wait_for_log "${CONNECTED}" "${CONNECT_WAIT_S}" 'covered setup has no native MCP connection'
+    wait_until "${REPORT_WAIT_S}" 'covered setup has no waiting covered row' \
+        covered_lifecycle_snapshot "${DEV_ID}" "${before}" "${SERVER_PID}"
+    stop_server
+    covered_lifecycle_snapshot "${DEV_ID}" "${before}" "${SERVER_PID}" || fail 'covered baseline snapshot failed'
+    mark="$(ad_shim_mark)"
+    local tmux_mark="$(tmux_shim_mark)"
+    start_server --live
+    wait_for_count "${CONNECTED}" 2 "${CONNECT_WAIT_S}" 'covered restart has no new MCP connection'
+    wait_until "${REPORT_WAIT_S}" 'covered reconnect never returned waiting/covered' \
+        covered_lifecycle_snapshot "${DEV_ID}" "${after}" "${SERVER_PID}"
+    covered_lifecycle_assert "${DEV_KEY}" "${before}" "${after}" || fail 'covered restart lifecycle proof failed'
+    rows="$(ad_cscb_calls "${NB_ID}" "${mark}" -)" || exit 1
+    [[ -z "${rows}" ]] || fail 'covered restart called AD for its healthy prefix neighbor'
+    for target in "${NB_SESSION}" "${NB_SID}" "${NB_WID}" "${NB_PANE}"; do
+        [[ -z "$(tmux_shim_targets "${target}" "${tmux_mark}")" ]] || fail 'covered restart touched its healthy prefix neighbor'
+    done
+    read_row 'covered neighbor' "${NB_ID}"
+    [[ "${ROW_STATE}" == waiting && "${ROW_SID}" == "${NB_AD_SID}" && "${ROW_SESSION}" == "${NB_SESSION}" ]] \
+        || fail 'covered restart changed its healthy neighbor row'
+    session_parts 'covered neighbor' "${NB_SESSION}"
+    [[ "${PART_SID} ${PART_WID} ${PART_PANE} ${PART_PID}" == "${NB_SID} ${NB_WID} ${NB_PANE} ${NB_PID}" ]] \
+        || fail 'covered restart replaced its healthy neighbor process/pane'
+    stub_running "${NB_PID}" || fail 'covered restart ended its neighbor worker'
+    echo "${TEST_NAME}: covered restart: conditional pause/resume, same Conversation, no keys; neighbor unchanged"
+    stop_server --stop-bots
+}
+
 start_slack_stub "${SCENARIO_ROOT}/slack-stub" "${TOKEN_LABEL}"
 step_posts_control
 step_first_life
@@ -479,6 +517,7 @@ step_make_neighbour
 step_second_life
 step_restart
 step_checks
+step_covered_restart
 stop_tracked_pid "${SLACK_STUB_PID}" 10 "the Slack stub did not exit on SIGTERM"
 
 assert_no_server_tmux

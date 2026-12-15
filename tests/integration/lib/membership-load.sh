@@ -6,6 +6,35 @@
 printed() { bun "${PRINTER}" "$@"; }
 # A verdict command prints all its lines first; a non-pass exit then fails here.
 verdict() { bun "${E}" "$@" || fail "sr8 $1 verdict did not pass"; }
+membership_evidence_token_check() {
+    [[ "$(count_token_like "${SLACK_STATE_DIR}"/server.log* "${OUT}"/*.jsonl "${ROOT}/stub.log" "${SCENARIO_SLACK_RECORD}")" == 0 ]]
+}
+# Failure hooks run after the server stops, before scenario scratch is removed.
+# As with sr8-attribution.sh, the destination is the existing results mount.
+membership_retain_failure_evidence() {
+    [[ "${1:-0}" != 0 && -d "${OUT:-}" ]] || return 0
+    membership_evidence_token_check || return 1
+    [[ "${CASE_KIND:-}" =~ ^(first-|later-)?(hang|transient|rate|scope|denied|late|lookup|undurable)$ ]] || return 1
+    local reduced="${OUT}/retained" key slot=1 target
+    for key in "${KEYS[@]}"; do [[ "$key" =~ ^[a-z0-9_]{1,49}$ ]] || return 1; done
+    bun "${E}" reduce-failure-queues "${OUT}" "${reduced}" "${OUT}/fault-plan.json" "${KEYS[@]}" || return 1
+    [[ "$(count_token_like "${reduced}"/*.jsonl)" == 0 ]] || return 1
+    for key in "${KEYS[@]}"; do
+        while (( slot <= 64 )); do
+            target="${MEMBERSHIP_RESULTS_DIR:-/test-results}/${TEST_NAME}.sh.sr8-failure-${slot}.jsonl"
+            [[ -e "$target" || -L "$target" ]] || break
+            ((slot += 1))
+        done
+        if (( slot > 64 )); then
+            printf 'recorded: sr8 diag diagnostic=failure-copy-exhausted\n'
+            return 0
+        fi
+        # Never overwrite a prior case, including a destination created since the scan.
+        ( set -o noclobber; cat "${reduced}/${key}.queue.jsonl" > "$target" ) 2>/dev/null || return 1
+        printf 'recorded: sr8 diag diagnostic=failure-copy slot=%s case=%s content=queue key=%s\n' "$slot" "$CASE_KIND" "$key"
+        ((slot += 1))
+    done
+}
 mono_ms() { python3 -c 'import time; print(time.monotonic_ns() / 1000000)'; }
 epoch_ms() { python3 -c 'import time; print(time.time_ns() // 1000000)'; }
 byte_mark() { stat -c %s "$1"; }
@@ -510,6 +539,7 @@ run_membership_load() {
     if [[ "${CSCB_TEST_DIAGNOSTICS:-}" == 1 ]]; then MEMBERSHIP_PROFILE_CASE="${4:-}"; fi
     E="${SCENARIO_FIXTURES}/sr8-evidence.ts"
     source "${SCENARIO_FIXTURES}/../lib/sr8-attribution.sh"
+    on_failure membership_retain_failure_evidence
     PRINTER="${SCENARIO_FIXTURES}/fmk-texts.ts"
     # Every burst driver runs off the server's CPU quota; driver-cpu judges that.
     BURST_DRIVER="${SCENARIO_FIXTURES}/burst-driver.sh"
@@ -600,8 +630,10 @@ run_membership_load() {
         bun "${E}" seed "${CONFIG}" "${SLACK_STATE_DIR}" 100000
         start_ready
         verdict seal first "${C[@]}" "${SLACK_STATE_DIR}/server.log" 0 "${CONFIG}"
+        echo 'step: stop_server --stop-bots' >&2
         stop_server --stop-bots
         START_LOG="$(byte_mark "${SLACK_STATE_DIR}/server.log")"
+        echo 'step: start_ready measured' >&2
         start_ready measured
         verdict seal measured "${C[@]}" "${SLACK_STATE_DIR}/server.log" "${START_LOG}" "${CONFIG}"
         pending_posts
@@ -844,8 +876,7 @@ PY
         fi
         stop_server --stop-bots
         stop_tracked_pid "${STUB_PID}" 10 'Slack stub did not stop'
-        [[ "$(count_token_like "${SLACK_STATE_DIR}"/server.log* "${OUT}"/*.jsonl "${ROOT}/stub.log" "${SCENARIO_SLACK_RECORD}")" == 0 ]] \
-            || fail 'credential-like output in evidence'
+        membership_evidence_token_check || fail 'credential-like output in evidence'
         # Bounded disk use: successful case verdicts are already in CI stdout.
         # The harness still owns process/log enforcement and final cleanup.
         rm -r -- "${ROOT}" "${SLACK_STATE_DIR}"

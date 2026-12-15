@@ -1,5 +1,5 @@
-import { PERSONA_START_TIMEOUT_MS } from '../src/persona-slack-clients.ts'
-import { PERSONA_AGENT_REFUSED } from '../src/persona-diagnostics.ts'
+import { PERSONA_START_TIMEOUT_MS, longLivedWebClientOptions, membershipWebClientOptions, metadataWebClientOptions, redactSlackLogText, redactingSlackLogger, resolveSlackApiUrlOverride, socketModeClientOptions, socketModeSlackLogger, validationWebClientOptions, type SlackLogPersona } from '../src/persona-slack-clients.ts'
+import { PERSONA_AGENT_REFUSED, PERSONA_CONNECTION_LOST, PERSONA_CONNECTION_RESTORED, PERSONA_CREDENTIALS_CHANGE_FAILED, PERSONA_CREDENTIALS_INVALID, PERSONA_CREDENTIALS_MISSING, PERSONA_CREDENTIALS_REFUSED, PERSONA_CREDENTIALS_UNREADABLE, PERSONA_DIAGNOSTIC_CLASSES, PERSONA_DIRECTORY_MISSING, PERSONA_DIRECTORY_UNUSABLE, PERSONA_OPEN_CHANNEL, PERSONA_SLACK_UNREACHABLE, PERSONA_START, THREAD_MEMORY_DIAGNOSTIC_CLASSES, SHARED_STATE_DIAGNOSTIC_CLASSES, formatCredentialsChangeFailed, formatPersonaDiagnostic, personaCheckFailure, type CredentialsChangeKept, type PersonaCheckFailure, type PersonaDiagnosticClass } from '../src/persona-diagnostics.ts'
 import { cannedReadPaneResult } from './test-helpers/ad-results.ts'
 import { useImmediateTypingLifecycle } from './test-helpers/legacy-typing.ts'
 import { IDLE_PANE } from './test-helpers/working-row-panes.ts'
@@ -216,45 +216,10 @@ import {
   readCredentialsFile,
   type CredentialsFs,
 } from '../src/persona-credentials.ts'
-import {
-  PERSONA_CONNECTION_LOST,
-  PERSONA_CONNECTION_RESTORED,
-  PERSONA_CREDENTIALS_CHANGE_FAILED,
-  PERSONA_CREDENTIALS_INVALID,
-  PERSONA_CREDENTIALS_MISSING,
-  PERSONA_CREDENTIALS_REFUSED,
-  PERSONA_CREDENTIALS_UNREADABLE,
-  PERSONA_DIAGNOSTIC_CLASSES,
-  PERSONA_DIRECTORY_MISSING,
-  PERSONA_DIRECTORY_UNUSABLE,
-  PERSONA_OPEN_CHANNEL,
-  PERSONA_SLACK_UNREACHABLE,
-  PERSONA_START,
-  THREAD_MEMORY_DIAGNOSTIC_CLASSES,
-  SHARED_STATE_DIAGNOSTIC_CLASSES,
-  formatCredentialsChangeFailed,
-  formatPersonaDiagnostic,
-  personaCheckFailure,
-  type CredentialsChangeKept,
-  type PersonaCheckFailure,
-  type PersonaDiagnosticClass,
-} from '../src/persona-diagnostics.ts'
 import { personaKey, renderPersonaRef } from '../src/persona-identity.ts'
 import { createPersonaNotifier, type PersonaNotifier } from '../src/persona-notifier.ts'
 import { MAX_TIMER_DELAY_MS, createPersonaRetrySchedule } from '../src/persona-retry-schedule.ts'
 import { createPersonaSerializer, type PersonaSerialize, type PersonaSerializer } from '../src/persona-serializer.ts'
-import {
-  longLivedWebClientOptions,
-  membershipWebClientOptions,
-  metadataWebClientOptions,
-  redactSlackLogText,
-  redactingSlackLogger,
-  resolveSlackApiUrlOverride,
-  socketModeClientOptions,
-  socketModeSlackLogger,
-  validationWebClientOptions,
-  type SlackLogPersona,
-} from '../src/persona-slack-clients.ts'
 import { createSlackEpisodeTracker, type SlackEpisodeTracker } from '../src/persona-slack-episodes.ts'
 import {
   SLACK_AUTH_TEST_TIMEOUT_MS,
@@ -295,6 +260,7 @@ import {
 import { RESTART_FAILURE_CAP } from '../src/restart.ts'
 import {
   reconcileOrphans,
+  setDeliveryPersonaLookup,
   setSessionNotifier,
   spawnForPersona,
   startupSessionManager,
@@ -2336,6 +2302,82 @@ async function expectDelivers(h: Harness, p: ManagedPersona, stub: StubSlack = s
   await stub.socket.deliver(makeChannelMessage({ text }))
   expect(h.events.filter(e => e.payload.event?.text === text).map(e => e.key)).toEqual([p.key])
 }
+
+describe('current Agent Delivery eligibility at the connection boundary', () => {
+  test('an initially refused connection builds no clients while its peer delivers', async () => {
+    const h = makeHarness({ isEligible: key => key !== personaKey('Alpha') })
+    await h.manager.bringUp(h.a, h.a.tokens)
+    expect(h.slack.buildsOf(h.a.key)).toHaveLength(0)
+    expect(await h.manager.bringUp(h.b, h.b.tokens)).toMatchObject({ state: 'up' })
+    await expectDelivers(h, h.b)
+    expect(h.clock.pendingCount()).toBe(0)
+  })
+
+  test.each(['validation', 'socket open', 'before swap'] as const)('eligibility lost during %s retains the old identity and client and discards the candidate', async phase => {
+    const refused = new Set<string>()
+    const h = makeHarness({ isEligible: key => !refused.has(key) })
+    await bringUpBoth(h)
+    const identity = h.manager.identity(h.a.key), client = h.manager.webClient(h.a.key)
+    const originalSocket = stubOf(h, h.a).socket
+    const since = {
+      activityA: h.slack.activityOf(h.a.key).length,
+      activityB: h.slack.activityOf(h.b.key).length,
+      buildsB: h.slack.buildsOf(h.b.key).length,
+      callsB: stubOf(h, h.b).callLog.length,
+      statusesB: h.statuses.filter(([key]) => key === h.b.key).length,
+    }
+    const rotated = rotateCredentials(h, h.a)
+    const held = makeDeferredWebApiCall()
+    const socket = makeDeferredConnect()
+    if (phase === 'validation') rotated.stub.script.authTest.push(held.outcome)
+    if (phase === 'socket open') rotated.stub.script.connect.push(socket.outcome)
+    const attempt = h.manager.reconnectCredentials(h.a.key, rotated.tokens, undefined,
+      phase === 'before swap' ? () => { refused.add(h.a.key) } : undefined)
+    if (phase !== 'before swap') {
+      await h.clock.flush()
+      refused.add(h.a.key)
+      if (phase === 'validation') held.settle()
+      else socket.settle()
+    }
+    await h.clock.flush()
+    expect(await attempt).toEqual({ kind: 'cancelled' })
+    const activity = h.slack.activityOf(h.a.key).slice(since.activityA)
+    expect(activity.filter(event => event.credentials === INITIAL_CREDENTIALS && (event.event === 'discarded' || event.event === 'disconnected'))).toEqual([])
+    expect(originalSocket.connected).toBe(true)
+    expect(stubOf(h, h.a).socket).toBe(originalSocket)
+    expect(liveSocketsOf(h, h.a)).toBe(1)
+    expect(rotated.stub.sockets).toHaveLength(phase === 'validation' ? 0 : 1)
+    // A cancelled open closes once at hello and again when start returns late.
+    expect(activity.filter(event => event.credentials === ROTATED && event.kind === 'socket' && (event.event === 'discarded' || event.event === 'disconnected')).map(event => event.event))
+      .toEqual(phase === 'validation' ? [] : phase === 'socket open' ? ['discarded', 'disconnected', 'disconnected'] : ['discarded', 'disconnected'])
+    expect(h.slack.activityOf(h.b.key).slice(since.activityB)).toEqual([])
+    expect(h.slack.buildsOf(h.b.key)).toHaveLength(since.buildsB)
+    expect(stubOf(h, h.b).callLog).toHaveLength(since.callsB)
+    expect(h.statuses.filter(([key]) => key === h.b.key).slice(since.statusesB)).toEqual([])
+    // Inspect retained facts after reopening only the eligibility query;
+    // no recovery, reload or restoration operation runs here.
+    refused.delete(h.a.key)
+    expect(h.manager.identity(h.a.key)).toBe(identity)
+    expect(h.manager.webClient(h.a.key)).toBe(client)
+    expect(rotated.stub.sockets.every(socket => !socket.connected)).toBe(true)
+    expect(h.clock.pendingCount()).toBe(0)
+    await expectDelivers(h, h.b)
+  })
+
+  test('a retry armed before refusal builds nothing when its callback runs and does not rearm', async () => {
+    const refused = new Set<string>()
+    const h = makeHarness({ isEligible: key => !refused.has(key), stubOptions: [{ authTest: [{ kind: 'network' }] }] })
+    await h.manager.bringUp(h.a, h.a.tokens)
+    await h.manager.bringUp(h.b, h.b.tokens)
+    expect(h.clock.pendingCount()).toBe(1)
+    const builds = h.slack.buildsOf(h.a.key).length
+    refused.add(h.a.key)
+    await h.clock.runNext()
+    expect(h.slack.buildsOf(h.a.key)).toHaveLength(builds)
+    expect(h.clock.pendingCount()).toBe(0)
+    await expectDelivers(h, h.b)
+  })
+})
 
 /** A `reaction_added` or `reaction_removed` event on a channel message. */
 function makeReaction(type: 'reaction_added' | 'reaction_removed', overrides: Record<string, unknown> = {}): SlackEvent {
@@ -5099,8 +5141,8 @@ function stubStarts(stub: StubSlack): number {
 async function expectOldConnectionKept(h: Harness, p: ManagedPersona, oldWeb: ManagedWebClient | undefined, serving = true): Promise<void> {
   expect(oldWeb).toBeDefined()
   expect(h.manager.status(p.key)).toEqual({ state: 'up', identity: initialIdentityOf(h, p) })
-  expect(h.manager.identity(p.key)).toEqual(initialIdentityOf(h, p))
-  expect(h.manager.webClient(p.key)).toBe(oldWeb!)
+  expect(h.manager.identity(p.key)).toEqual(serving ? initialIdentityOf(h, p) : undefined)
+  expect(h.manager.webClient(p.key)).toBe(serving ? oldWeb : undefined)
   expect(stubOf(h, p).sockets.map(socket => [socket.connected, socket.disconnectCalls])).toEqual([[true, 0]])
   if (serving) await expectDelivers(h, p)
   else {
@@ -5187,6 +5229,8 @@ describe('connection manager: eligibility loss cancels candidates without droppi
     expect(rotated.stub.sockets.every(socket => !socket.connected)).toBe(true)
     expect([swaps, later, h.clock.pending()]).toEqual([[], [], []])
     await expectOldConnectionKept(h, h.a, oldWeb, false)
+    refusedKeys.delete(h.a.key)
+    await expectOldConnectionKept(h, h.a, oldWeb)
     await h.clock.advance(HOUR_MS)
     expect([h.statuses, h.lines, builtFrom(h, h.a, ROTATED)]).toEqual([before.statuses, before.lines, before.builds])
     await expectBUndisturbed(h)
@@ -5220,7 +5264,10 @@ describe('connection manager: eligibility loss cancels candidates without droppi
     expect(candidate.connected).toBe(false)
     expect(candidate.listenerCount('message')).toBe(0)
     expect({ statuses: h.statuses, lines: h.lines, identity: h.manager.identity(h.a.key),
-      web: h.manager.webClient(h.a.key), builds: h.slack.builds.length }).toEqual(before)
+      web: h.manager.webClient(h.a.key), builds: h.slack.builds.length }).toEqual({ ...before, identity: undefined, web: undefined })
+    refusedKeys.delete(h.a.key)
+    expect(h.manager.identity(h.a.key)).toEqual(before.identity)
+    expect(h.manager.webClient(h.a.key)).toBe(before.web)
     expect(h.clock.pending()).toEqual([])
     await expectBUndisturbed(h)
   })
@@ -5254,12 +5301,14 @@ describe('connection manager: eligibility loss cancels candidates without droppi
     await h.clock.runNext()
     await h.clock.advance(HOUR_MS)
     expect({ statuses: h.statuses, lines: h.lines, builds: h.slack.builds.length,
-      starts: startsOf(h, h.a), identity: h.manager.identity(h.a.key), web: h.manager.webClient(h.a.key) }).toEqual(before)
+      starts: startsOf(h, h.a), identity: h.manager.identity(h.a.key), web: h.manager.webClient(h.a.key) }).toEqual({ ...before, identity: undefined, web: undefined })
     expect(h.clock.pending()).toEqual([])
     if (phase === 'credentials') {
       expect(builtFrom(h, h.a, ROTATED)).toEqual(['validation'])
       expect(rotated!.stub.sockets).toEqual([])
       await expectOldConnectionKept(h, h.a, oldWeb, false)
+    refusedKeys.delete(h.a.key)
+    await expectOldConnectionKept(h, h.a, oldWeb)
     }
     await expectBUndisturbed(h)
   })
@@ -5284,6 +5333,8 @@ describe('connection manager: eligibility loss cancels candidates without droppi
     expect({ statuses: h.statuses, lines: h.lines }).toEqual(before)
     expect(h.clock.pending()).toEqual([])
     await expectOldConnectionKept(h, h.a, oldWeb, false)
+    refusedKeys.delete(h.a.key)
+    await expectOldConnectionKept(h, h.a, oldWeb)
     await expectBUndisturbed(h)
   })
 })
@@ -7028,6 +7079,12 @@ function makeBringUpFixture(opts: BringUpFixtureOptions = {}): BringUpFixture {
   const names = opts.names ?? [OUTCOME_A, OUTCOME_B]
   const h = makeConnectionHarness(names.map(name => ({ ...opts.specs?.[name], name })), dir, { files: true, dryRun, stubOptions: opts.slack })
   let applied: readonly Persona[] = h.personas
+  // The same live applied authority as the controller, as main installs it
+  // before any launch. A removed entry grants no launch delivery.
+  setDeliveryPersonaLookup(
+    key => applied.find(persona => persona.key === key),
+    () => h.config ? { ...h.config, personas: [...applied] } : undefined,
+  )
   const launches: string[] = []
   const events: { key: string; text: unknown }[] = []
   const credentialOpens: string[] = []
@@ -7178,6 +7235,18 @@ describe('bring-up outcomes ()', () => {
   let ad: StubSpawnPath
 
   const spawnedIds = () => ad.spawnedIds()
+  // Independent contract oracle: retain exact instance order/count and also
+  // pin every attempted spawn's delivery and matching Template.
+  const expectSpawned = (...personas: Persona[]) => {
+    const template = { busy_send: 'slack-channel-bot', typed: 'slack-channel-bot-typed' }
+    expect(ad.calls.spawnCalls.map(({ instance_id, delivery, template }) => ({ instance_id, delivery, template }))).toEqual(
+      personas.map(persona => ({
+        instance_id: `cscb_${persona.key}`,
+        delivery: persona.agent_delivery,
+        template: persona.agent === 'codex' ? 'slack-channel-bot-codex' : template[persona.agent_delivery],
+      })),
+    )
+  }
   const startupErrorsLog = () => join(dir, 'state', 'startup-errors.log')
 
   beforeEach(() => {
@@ -7216,6 +7285,7 @@ describe('bring-up outcomes ()', () => {
     }
     console.error = originalError
     resetStubSpawnPath()
+    setDeliveryPersonaLookup(() => undefined)
     setSessionNotifier(undefined)
     _resetOutageState()
     _resetBackoffState()
@@ -7459,7 +7529,7 @@ describe('bring-up outcomes ()', () => {
   describe('the start pass: one broken persona per cause beside a healthy one', () => {
     test.each(NOT_UP_CAUSES)('%s — A ends %s and keeps its surviving agent-director row through the sweep, the pass and its retries; B is up, launched and serving; A is not launched; A’s instance’s MCP registration is refused while B’s is admitted; nothing is posted, now or after later retries', async (_label, outcome, cls, pathOf, arrange, abandonAtMs, slackBuilt) => {
       holdRows()
-      const f = makeBringUpFixture({ spawn: true })
+      const f = makeBringUpFixture({ spawn: true, specs: { [OUTCOME_A]: { agent_delivery: 'typed' } } })
       const [a, b] = f.personas as [Persona, Persona]
       arrange(f, a)
       addSurvivingRow(a, 'waiting')
@@ -7478,7 +7548,7 @@ describe('bring-up outcomes ()', () => {
 
       // B's launch does not wait for A: recorded before the fake clock has moved.
       await waitForReal(() => spawnedIds().length > 0)
-      expect(spawnedIds()).toEqual([`cscb_${b.key}`])
+      expectSpawned(b)
       expect(f.h.clock.now()).toBe(0)
       if (abandonAtMs > 0) {
         await f.h.clock.advanceTo(abandonAtMs - 1)
@@ -7523,7 +7593,7 @@ describe('bring-up outcomes ()', () => {
       // still there, untouched, and its instance is still refused.
       await f.h.clock.advance(HOUR_MS)
       expect(f.controller.state(a.key)?.outcome).toBe(outcome)
-      expect(spawnedIds()).toEqual([`cscb_${b.key}`])
+      expectSpawned(b)
       expect(f.launches).toEqual([])
       if (!slackBuilt) expect(f.h.slack.buildsOf(a.key)).toEqual([])
       const later = await connectSession(f, a.working_directory)
@@ -7547,13 +7617,13 @@ describe('bring-up outcomes ()', () => {
     })
 
     test('the start pass returns while A is still retrying (its start() never settled), B’s launch did not wait for A, and A is launched from its own retry once Slack answers', async () => {
-      const f = makeBringUpFixture({ spawn: true, slack: { [OUTCOME_A]: { connect: [{ kind: 'never' }] } } })
+      const f = makeBringUpFixture({ spawn: true, specs: { [OUTCOME_A]: { agent_delivery: 'typed' } }, slack: { [OUTCOME_A]: { connect: [{ kind: 'never' }] } } })
       const [a, b] = f.personas as [Persona, Persona]
       let result: StartupSessionManagerResult | undefined
       const pass = startupSessionManager(f.h.config!, { bringUp: f.controller }).then(r => (result = r))
 
       await waitForReal(() => spawnedIds().length > 0)
-      expect(spawnedIds()).toEqual([`cscb_${b.key}`])
+      expectSpawned(b)
       expect(f.h.clock.now()).toBe(0)
       await f.h.clock.advanceTo(9_999)
       expect(result).toBeUndefined()
@@ -7566,13 +7636,13 @@ describe('bring-up outcomes ()', () => {
       expect(result!.perPersona.find(p => p.key === a.key)).toMatchObject({ action: 'not-brought-up', outcome: 'retrying' })
       expect(f.controller.state(a.key)?.outcome).toBe('retrying')
       expect(f.h.manager.status(a.key)).toMatchObject({ state: 'retrying', phase: 'bring-up', retryInMs: 5_000 })
-      expect(spawnedIds()).toEqual([`cscb_${b.key}`])
+      expectSpawned(b)
 
       // A's retry succeeds on its own timer; the controller launches it through the real spawn path, once.
       await f.h.clock.advance(5_000)
       expect(f.controller.state(a.key)?.outcome).toBe('up')
       await waitForReal(() => spawnedIds().length > 1)
-      expect(spawnedIds()).toEqual([`cscb_${b.key}`, `cscb_${a.key}`])
+      expectSpawned(b, a)
       expect(f.launches).toEqual([a.key])
       expect(linesOf(f, a).filter(line => line.includes('up after its bring-up retry (Slack)'))).toHaveLength(1)
       await expectServes(f, a)
@@ -7669,12 +7739,24 @@ describe('bring-up outcomes ()', () => {
       let launched: Awaited<ReturnType<typeof spawnForPersona>> | undefined
       const f: BringUpFixture = makeBringUpFixture({
         dropSessions: true,
+        specs: { [OUTCOME_A]: { agent_delivery: 'typed' } },
         // The controller's launch after the retry, through the real ladder (as server.ts's launch).
         launch: async persona => (launched = await spawnForPersona(persona, f.h.config!, false)),
       })
       const [a, b] = f.personas as [Persona, Persona]
       // The instance's own directory: the configured path, or the real directory a symlink pointed at.
       const instanceDir = spelling === 'configured' ? a.working_directory : join(dir, 'moved', a.key)
+      if (state === 'waiting') {
+        const sendKeys = ad.client.sendKeys.bind(ad.client)
+        ad.client.sendKeys = async params => {
+          const result = await sendKeys(params)
+          if (params.instance_id === idOf(a) && params.key === 'Enter') {
+            const connected = await connectSession(f, instanceDir)
+            expect(connected.admission).toEqual({ kind: 'admitted', persona: a })
+          }
+          return result
+        }
+      }
       rmSync(a.working_directory, { recursive: true, force: true })
       if (spelling === 'old symlink target') symlinkSync(instanceDir, a.working_directory)
       addSurvivingRow(a, state, instanceDir)
@@ -7700,7 +7782,8 @@ describe('bring-up outcomes ()', () => {
       expect(launched).toEqual({ key: a.key, action })
       expect(adCallsFor(idOf(a))).toEqual(reuseCalls)
       expect([...rows.keys()]).toEqual([idOf(a), ORPHAN_ID])
-      expect(spawnedIds()).toEqual([idOf(b), idOf(a)])
+      expectSpawned(b, a)
+      expect(ad.calls.resumeCalls).toEqual(state === 'ended' ? [{ instance_id: idOf(a), delivery: 'typed' }] : [])
       expect(getOutageFlags(a.key).has('cwd-unreachable')).toBe(false)
 
       // The instance registers again from its own directory, with no restart of anything.

@@ -6,6 +6,7 @@ import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { spawnSync } from 'node:child_process'
+import { clientHasBusySend } from '../../test-helpers/agent-director-client-coverage.ts'
 
 const repo = resolve(import.meta.dir, '../../..')
 const clientEntry = process.argv[2] ? join(resolve(process.argv[2]), 'dist/index.js') : Bun.resolveSync('agent-director', repo)
@@ -27,7 +28,7 @@ try {
   // External imports resolve beside the bundle, even with an out-of-repo
   // scratch root. Reuse the installed tree; never auto-install dependencies.
   symlinkSync(join(repo, 'node_modules'), join(root, 'node_modules'), 'dir')
-  const child = spawnSync(process.execPath, ['--no-install', join(root, 'busy-send-client-cases.js'), root, process.argv[2] ? 'native' : 'legacy-envelope', join(import.meta.dir, 'agent-director-shim.sh')], { encoding: 'utf8', timeout: 30000 })
+  const child = spawnSync(process.execPath, ['--no-install', join(root, 'busy-send-client-cases.js'), root, clientHasBusySend(process.argv[2]) ? 'native' : 'legacy-envelope', join(import.meta.dir, 'agent-director-shim.sh')], { encoding: 'utf8', timeout: 30000 })
   process.stdout.write(child.stdout)
   process.stderr.write(child.stderr)
   assert.equal(child.status, 0, 'real-client refusal controls failed')

@@ -1,3 +1,4 @@
+import { isSupportedPersona, MCP_SERVER_NAME } from '../src/config.ts'
 /** one fresh conversation through the real collision/checked lifecycle paths. */
 import type { Client, GetResult, SpawnParams } from 'agent-director'
 import { afterEach, describe, expect, test } from 'bun:test'
@@ -6,12 +7,15 @@ import { join } from 'node:path'
 import { latchRowStateRead } from '../src/conflict-latch.ts'
 import { createDeliveryAdScope } from '../src/delivery-ad-scope.ts'
 import { DELIVERY_MAX_AD_CALLS_PER_S, DELIVERY_ROW_POLL_MS, RECEIPT_WAIT_MS } from '../src/delivery-engine.ts'
+import { createDeliveryLifecycle, NOT_NOW_RETRY_MS } from '../src/delivery-lifecycle.ts'
+import { getSessionByPersona, registerSession, unregisterSession } from '../src/registry.ts'
 import { _buildReconnectSessionAdapter } from '../src/server.ts'
-import { _resetInFlightLaunches, applyDeliveryOwnRowRead, inspectPersonaUpgrade, isTagUpgradePending, reconnectMcpWithCause, setDeliveryLifecycle, setDeliveryPersonaLookup } from '../src/session-manager.ts'
+import { _resetInFlightLaunches, _resetWaitForWaitingTimeoutMs, _setWaitForWaitingTimeoutMs, applyDeliveryOwnRowRead, inspectPersonaUpgrade, isTagUpgradePending, reconnectMcpWithCause, setDeliveryLifecycle, setDeliveryPersonaLookup, readPersonaOwnRow } from '../src/session-manager.ts'
 import { cannedFindMissing, cannedKillResult, cannedResumeResult, cannedSpawnResult, cannedStatusResult, errInstanceIdCollision, errTmuxKillFailed } from './test-helpers/agent-director-stub.ts'
 import { assertNoLeak } from './test-helpers/credentials.ts'
 import { makeEngineHarness, type EngineHarness } from './test-helpers/delivery-engine.ts'
 import { useImmediateTypingLifecycle } from './test-helpers/legacy-typing.ts'
+import { makeSessionServer, makeTransport } from './test-helpers/persona-routing-harness.ts'
 import { makeRecoveryHarness, personaOf, personaRow, type RecoveryHarness } from './test-helpers/recovery-harness.ts'
 import { endedTurn, writeTranscript } from './test-helpers/working-row-panes.ts'
 useImmediateTypingLifecycle()
@@ -36,7 +40,7 @@ function fleet(state: string, marked = false) {
   mkdirSync(join(memory, '..'), { recursive: true })
   writeFileSync(memory, 'retained memory\n\u0000exact bytes')
   const memoryBefore = readFileSync(memory)
-  setDeliveryPersonaLookup(key => h.config.personas.find(persona => persona.key === key))
+  setDeliveryPersonaLookup(key => h.config.personas.filter(isSupportedPersona).find(persona => persona.key === key))
   h.script({
     getFn: params => params.instance_id === old.instance_id ? row : personaRow(h, q),
     statusFn: params => cannedStatusResult({ state: params.instance_id === old.instance_id ? row.state : 'waiting', ...(row.state === 'pending' ? { launch_started_at: old.launch_started_at } : {}) }),
@@ -258,6 +262,13 @@ describe('earlier-release replacement', () => {
       ...(change === 'provenance conflict' ? { liveness_note: 'provenance_conflict' as const } : {}),
       ...(change === 'pending without launch start' ? { state: 'pending' as const, launch_started_at: null } : {}),
     })
+    // Delivery supplies qualified rows; a pending/no-start candidate must
+    // complete the shared confirmation before reaching this callback.
+    if (change === 'pending without launch start') {
+      const read = await readPersonaOwnRow(f.p, { site: 'upgrade test', what: 'delivery confirmation' })
+      expect(read.kind).toBe('row')
+      expect(f.h.stub.calls.getCalls).toHaveLength(3)
+    }
     expect(applyDeliveryOwnRowRead(f.p, f.row())).toBe(change !== 'other instance')
     expect(isTagUpgradePending(f.p)).toBe(true)
     expect(f.fresh()).toBe(0)
@@ -297,7 +308,7 @@ describe('earlier-release replacement', () => {
     f.change({ state: 'ended' })
     expect((await f.h.launch(f.p)).action).toBe('resumed')
     await settle(f)
-    expect(f.h.stub.calls.resumeCalls).toEqual([{ instance_id: f.old.instance_id }])
+    expect(f.h.stub.calls.resumeCalls).toEqual([{ instance_id: f.old.instance_id, delivery: 'busy_send', send_mode: 'steer_turn' }])
     expect(f.fresh()).toBe(1)
     kept(f)
   })
@@ -325,7 +336,7 @@ describe('earlier-release replacement', () => {
     expect(isTagUpgradePending(f.p)).toBe(false)
     expect(await inspectPersonaUpgrade(f.p, f.persona)).toBe('deferred')
     expect(isTagUpgradePending(f.p)).toBe(true)
-    const reconnect = _buildReconnectSessionAdapter(key => f.h.config.personas.find(persona => persona.key === key))
+    const reconnect = _buildReconnectSessionAdapter(key => f.h.config.personas.filter(isSupportedPersona).find(persona => persona.key === key))
     expect(await reconnect(f.p)).toBe('transient')
     expect(f.kills()).toBe(0)
     expect(f.fresh()).toBe(0)
@@ -372,6 +383,117 @@ describe('earlier-release replacement', () => {
     expect(f.h.stub.calls.sendKeysCalls).toEqual([])
     expect(f.kills()).toBe(0)
     kept(f)
+  })
+
+  test.each(['working', 'check_permission'])('%s: a continuously markerless collision wait never types', async state => {
+    const f = fleet(state)
+    // Take the real wait's deadline branch without sleeping on a busy row.
+    _setWaitForWaitingTimeoutMs(0)
+    try {
+      expect((await f.h.launch(f.p)).action).toBe('retrying')
+      expect(f.h.stub.calls.statusCalls).toEqual([{ instance_id: f.old.instance_id }])
+      expect(f.row().labels.tag_prompt).toBeUndefined()
+      expect(f.h.stub.calls.sendKeysCalls).toEqual([])
+      expect(f.h.sequenceRunning(f.p)).toBe(false)
+      expect(f.kills()).toBe(0)
+      expect(f.fresh()).toBe(0)
+      kept(f)
+    } finally { _resetWaitForWaitingTimeoutMs() }
+  })
+
+  for (const connects of [false, true]) test.each(['working', 'check_permission'])(`%s: markerless collision then current row — ${connects ? 'fresh MCP clears deferral' : 'no MCP retains deferral and retries'}`, async state => {
+    const f = fleet(state)
+    f.change({ busy_send: 'not_covered', relay_mode: 'on' })
+    const life = createDeliveryLifecycle({ clock: f.h.clock })
+    setDeliveryLifecycle(life)
+    const prior = registerSession(f.persona.working_directory, f.p, makeTransport('upgrade-reconnect-old'), makeSessionServer([]))
+    prior.connected = false
+    const reconnectText = `/mcp reconnect ${MCP_SERVER_NAME}`
+    const sends: Array<{ marker: string | undefined; state: string; value: string | undefined }> = []
+    const retryOutcomes: string[] = []
+    let retryFinished = false
+    let connectionTimer: unknown
+    // Only AD changes provenance: the collision sees the old markerless row;
+    // the real wait then observes waiting and independently reads marker 1.
+    f.h.script({
+      statusFn: () => {
+        expect(f.h.stub.calls.getCalls).toHaveLength(1)
+        expect(f.row().labels.tag_prompt).toBeUndefined()
+        f.change({ state: 'waiting', labels: { ...f.row().labels, tag_prompt: '1' } })
+        return cannedStatusResult({ state: 'waiting' })
+      },
+      sendKeysFn: params => {
+        sends.push({ marker: f.row().labels.tag_prompt, state: f.row().state, value: params.text ?? params.key })
+        if (connects && params.key === 'Enter') {
+          connectionTimer = f.h.clock.setTimeout(() => {
+            registerSession(f.persona.working_directory, f.p, makeTransport('upgrade-reconnect-fresh'), makeSessionServer([]))
+          }, 1)
+        }
+        return {}
+      },
+    })
+    life.setReconnect(async key => {
+      const result = await reconnectMcpWithCause(key, latchRowStateRead('waiting'))
+      retryOutcomes.push(result.outcome)
+      // Retries while the first confirmation owns the lease must type nothing.
+      if (sends.length >= 4 && life.owner(key) === 'free') retryFinished = true
+    })
+    life.defer(f.p)
+    // Bound every pump, including the unfixed code's missing-retry case.
+    const drive = async (until: () => boolean) => {
+      for (let turn = 0; turn < 1000 && !until(); turn++) {
+        await new Promise<void>(resolve => setImmediate(resolve))
+        await f.h.clock.runNext()
+      }
+      expect(until()).toBe(true)
+    }
+    try {
+      let launchFinished = false
+      const launch = f.h.launch(f.p).finally(() => { launchFinished = true })
+      await drive(() => launchFinished)
+      expect((await launch).action).toBe('retrying')
+      expect(f.h.stub.calls.statusCalls).toHaveLength(1)
+      expect(sends).toEqual([reconnectText, 'Enter'].map(value => ({ marker: '1', state: 'waiting', value })))
+      expect(life.owner(f.p)).toBe('free')
+      expect(life.reconnectInput(f.p)).toBeUndefined()
+      const retained = life.deferred(f.p) !== undefined
+      if (connects) {
+        // The old code returns before confirmation; drain the registration
+        // timer too so the same positive fixture passes before the fix.
+        await f.h.clock.advance(NOT_NOW_RETRY_MS[0])
+        expect(getSessionByPersona(f.p)).not.toBe(prior)
+        expect(getSessionByPersona(f.p)?.connected).toBe(true)
+        expect(retained).toBe(false)
+        expect(life.deferred(f.p)).toBeUndefined()
+        expect(sends).toHaveLength(2)
+        expect(retryOutcomes).toEqual([])
+      } else {
+        expect(getSessionByPersona(f.p)).toBe(prior)
+        expect(prior.connected).toBe(false)
+        // With the defect, there is no timer left to fire. After the fix,
+        // the existing lifecycle timer makes another guarded text/Enter.
+        await f.h.clock.advance(3 * NOT_NOW_RETRY_MS[0])
+        if (f.h.clock.pendingCount() > 0) await drive(() => retryFinished)
+        expect({ retained, retryFinished, sends }).toEqual({
+          retained: true, retryFinished: true,
+          sends: [reconnectText, 'Enter', reconnectText, 'Enter'].map(value => ({ marker: '1', state: 'waiting', value })),
+        })
+        expect(retryOutcomes).not.toContain('ok')
+        expect(life.deferred(f.p)).toBeDefined()
+        expect(life.owner(f.p)).toBe('free')
+      }
+      expect(f.h.sequenceRunning(f.p)).toBe(false)
+      expect(f.h.stub.calls.readPaneCalls).toEqual([])
+      expect(f.h.stub.calls.resumeCalls).toEqual([])
+      expect(f.kills()).toBe(0)
+      expect(f.fresh()).toBe(0)
+      kept(f)
+    } finally {
+      if (connectionTimer !== undefined) f.h.clock.clearTimeout(connectionTimer)
+      await life.stop()
+      setDeliveryLifecycle(undefined)
+      unregisterSession(f.p)
+    }
   })
 
   test.each(['working', 'check_permission'])('%s: engine observes replacement after a server restart and delivers queued items', async state => {

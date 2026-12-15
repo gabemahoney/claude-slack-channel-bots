@@ -8,7 +8,7 @@ const PKG = process.env.CSCB_PKG_DIR ?? '/test-repo/node_modules/claude-slack-ch
 const { runAgentDirectorStartupGate } = await import(`${PKG}/src/agent-director-startup.ts`)
 const { initOutageState } = await import(`${PKG}/src/outage-state.ts`)
 const { installSlackChannelBotTemplate } = await import(`${PKG}/src/agent-director-template.ts`)
-const { spawnForPersona, setSystemPromptPreparer } = await import(`${PKG}/src/session-manager.ts`)
+const { spawnForPersona, setSystemPromptPreparer, setDeliveryPersonaLookup } = await import(`${PKG}/src/session-manager.ts`)
 const { personaInstanceId, personaKey } = await import(`${PKG}/src/persona-identity.ts`)
 const { resolvePersonaConfig, resolveServerStateDir, isSupportedPersona } = await import(`${PKG}/src/config.ts`)
 const { createLaunchPromptPreparer } = await import(`${PKG}/src/bot-system-prompt.ts`)
@@ -51,7 +51,7 @@ async function main() {
       personas: [
         {
           name: PERSONA_NAME,
-          agent: 'claude',
+          agent: 'claude', agent_delivery: 'busy_send',
           credentials_file: UNUSED_CREDENTIALS_FILE,
           working_directory: WORKING_DIRECTORY,
           channels: [{ id: PERSONA_CHANNEL, delivery: 'all' }],
@@ -82,6 +82,7 @@ async function main() {
     },
   })
 
+  setDeliveryPersonaLookup((wanted: string) => personaCfg.personas.find((p) => p.key === wanted && isSupportedPersona(p)), () => personaCfg)
   // Exercise the same template and launch prompt preparer as the daemon; its
   // one configuration is both the persona's and the applied top level.
   if (typeof createLaunchPromptPreparer !== 'function') driverFail('the installed package exports no createLaunchPromptPreparer')

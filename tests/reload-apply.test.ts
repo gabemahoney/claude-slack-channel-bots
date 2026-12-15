@@ -1,6 +1,7 @@
 import { requireClaudePersona } from './test-helpers/persona-config.ts'
 import { handleInterject } from '../src/interject.ts'
 import { _assignFixture, fixtureThreadHybridSince, activationRecord, applicationState, membershipPage, deliveryAttempt, holdsLifetime, expectCurrent, expectSuperseded } from './test-helpers/shared-channels.ts'
+import { confirmReload, previewReload } from './test-helpers/reload-confirmation.ts'
 import { THREAD_ROOTS, threadPath, threadFsControls, readThreads } from './test-helpers/thread-memory.ts'
 import { THREAD_MEMORY_RETRY_MIN_MS, RETYPE_BACKOFF_MS } from '../src/delivery-constants.ts'
 import { buildThreadMemoryNotSavedNotice } from '../src/thread-memory-reports.ts'
@@ -10,15 +11,17 @@ import { reviewOutcomeLine } from '../src/reload-review.ts'
 import { parseSharedChannelState, sharedAppliedConfig } from '../src/shared-channels.ts'
 import { REPLY_TOOL_ALLOW_RULE } from '../src/agent-director-template.ts'
 import { createHash } from 'node:crypto'
-import { injectedInput, queuePath, readQueue, slackInput, sentRecord, deliveredRecord, reactionFields } from './test-helpers/delivery-queue.ts'
+import { injectedInput, queuePath, readQueue, slackInput, sentRecord, deliveredRecord, reactionFields, seedQueue, acceptedRecord } from './test-helpers/delivery-queue.ts'
 import { describeThrownValue } from '../src/persona-connection-errors.ts'
 import { makeEngineHarness } from './test-helpers/delivery-engine.ts'
 import { createReplyReminders, REPLY_TOOL_PREALLOWED_LABEL, type ReplyReminders } from '../src/reply-reminder.ts'
 import { cannedReadPaneResult } from './test-helpers/ad-results.ts'
 import { IDLE_PANE } from './test-helpers/working-row-panes.ts'
 import { botSystemPromptPath } from '../src/bot-system-prompt.ts'
-import { resolveServerStateDir, type ChannelMode, type DeliveryMode, type PersonaConfigInput, type PersonaInput, DEFAULT_ACK_REACTION, DEFAULT_QUEUED_ACK_REACTION, type PersonaReaction } from '../src/config.ts'
-import { readPersonaOwnRow, ensureOldLifeWait, LIVE_ROW_START_NOT_INSTALLED, noteOldLifeRowRead, OLD_LIFE_ROW_READ_NO_ROW, oldLifeHoldEndRetryLine, personaConfigDirLabelValue, readPersonaRowState, retiredKeyReadingOf, RETRY_ROW_READ_SITE, REUSE_RECORDED_SINCE_RECORDED_AGAIN, reuseRecordedInFlightLine, SPAWN_ACTION_FRESH_RETIRED, spawnForPersona } from '../src/session-manager.ts'
+import { resolveServerStateDir, type ChannelMode, type DeliveryMode, type PersonaConfigInput, type PersonaInput, DEFAULT_ACK_REACTION, DEFAULT_QUEUED_ACK_REACTION, type PersonaReaction, MCP_SERVER_NAME, type AgentDelivery } from '../src/config.ts'
+import { readPersonaOwnRow, ensureOldLifeWait, LIVE_ROW_START_NOT_INSTALLED, noteOldLifeRowRead, OLD_LIFE_ROW_READ_NO_ROW, oldLifeHoldEndRetryLine, personaConfigDirLabelValue, readPersonaRowState, retiredKeyReadingOf, RETRY_ROW_READ_SITE, REUSE_RECORDED_SINCE_RECORDED_AGAIN, reuseRecordedInFlightLine, SPAWN_ACTION_FRESH_RETIRED, spawnForPersona, setSubmissionInputServices, SPAWN_ACTION_RETRYING } from '../src/session-manager.ts'
+import { createAdInputHoldIo, createAdInputHoldStore } from '../src/ad-input-holds.ts'
+import { buildTagParts } from '../src/tag-wrapper.ts'
 import { useImmediateTypingLifecycle } from './test-helpers/legacy-typing.ts'
 useImmediateTypingLifecycle()
 
@@ -68,6 +71,8 @@ import {
   PERSONA_DM_DROPPED,
   PERSONA_OPEN_CHANNEL,
   PERSONA_SLACK_UNREACHABLE,
+  PERSONA_AGENT_REFUSED,
+  personaAgentRefusedLogLine,
   UNCLAIMED_CHANNEL,
 } from '../src/persona-diagnostics.ts'
 import { configDirLabelValue, personaInstanceId, personaPromptFilePath, renderPersonaRef } from '../src/persona-identity.ts'
@@ -873,11 +878,7 @@ async function running(
  * tick that applies it; `applying` is that tick, not awaited.
  */
 async function confirmConfig(run: ReloadRun, personas: PersonaInput[], top: TopLevel = {}): Promise<{ applying: Promise<void> }> {
-  h.writeConfig(configWith(top, personas))
-  await run.ticks.tick()
-  expect(h.pendingExists()).toBe(true)
-  h.confirm()
-  return { applying: run.ticks.tick() }
+  return confirmReload(h, run, configWith(top, personas))
 }
 
 /** `confirmConfig`, its apply awaited. */
@@ -892,13 +893,7 @@ async function applyConfig(run: ReloadRun, personas: PersonaInput[], top: TopLev
  * lines; `h.confirm()` and a tick then apply it.
  */
 async function previewConfig(run: ReloadRun, personas: PersonaInput[], top: TopLevel = {}): Promise<string[]> {
-  h.writeConfig(configWith(top, personas))
-  const cp = run.checkpoint()
-  await run.ticks.tick()
-  expect(h.pendingExists()).toBe(true)
-  expect(run.since(cp).lifecycle).toEqual([])
-  assertNoLeak(run.captured())
-  return h.pendingLines()!
+  return previewReload(h, run, configWith(top, personas))
 }
 
 /** Every closing check: nothing posted to Slack and no token in anything captured. */
@@ -966,6 +961,69 @@ function indexOf(timeline: readonly LifecycleTimelineEntry[], match: Partial<Lif
 // ---------------------------------------------------------------------------
 // Additions (at apply)
 // ---------------------------------------------------------------------------
+
+describe('refused declarations retain ordinary apply identity rules', () => {
+  test.each((['supported', 'refused'] as const).flatMap(old =>
+    (['remove', 'working_directory', 'credentials_file', 'rename'] as const).map(edit => ({ old, edit }))))(
+    '$old old identity: $edit tears down and retires it; a refused new half gets no service', async ({ old, edit }) => {
+      const { run, personas: [alpha, bravo] } = await running(['alpha', 'bravo'], { realLifecycle: true }, personas => {
+        // Deliberately malformed raw input; it is parsed before any service sees it.
+        if (old === 'refused') delete (personas[1] as Partial<PersonaInput>).agent_delivery
+      })
+      const key = h.key('bravo'), peerUntouched = watchUntouched(run, 'alpha')
+      h.seedRow(bravo!, { state: 'waiting' })
+      run.registerSession('bravo') // retained registration from an earlier server life
+      const priorSession = run.session('bravo')!
+      let next = { ...bravo! }
+      if (edit === 'working_directory') next = movedDirectory(bravo!)
+      if (edit === 'credentials_file') next = movedCredentials(bravo!)
+      if (edit === 'rename') next = { ...withIndependentDestination(bravo!), name: 'delta' }
+      delete (next as Partial<PersonaInput>).agent_delivery
+      const cp = run.checkpoint(), reads = run.tickCredentialsReads.length
+      await applyConfig(run, edit === 'remove' ? [alpha!] : [alpha!, next])
+      expect(run.since(cp).lifecycle).toEqual([{ op: 'teardown', key, via: 'apply' }])
+      expect(run.retiredKeys.isRecorded(key)).toBe(true)
+      expect(readRetiredKeysRecord(h.stateDir)!.get(key)?.cause).toBe(
+        edit === 'remove' || edit === 'rename' ? RETIRED_KEY_CAUSE_REMOVED : RETIRED_KEY_CAUSE_DESTRUCTIVE_MODIFY)
+      expect(run.composition!.agentDirector.killCalls.map(call => call.instance_id)).toEqual([personaInstanceId(key)])
+      expect(priorSession.connected).toBe(false)
+      expect(run.session('bravo')).toBeUndefined()
+      expect(run.since(cp).slackBuilds).toBe(0)
+      expect(run.since(cp).slackCalls).toEqual([])
+      expect(run.tickCredentialsReads.slice(reads)).not.toContain(next.credentials_file)
+      const applied = run.controller.applied()!.config.personas
+      expect(applied.map(p => [p.key, p.agentStatus])).toEqual(edit === 'remove' ? [['alpha', 'supported']] : [['alpha', 'supported'], [h.key(next.name), 'refused']])
+      expect(JSON.stringify(JSON.parse(h.readRecord()!.toString()).source)).not.toMatch(/agentStatus|refusal/)
+      peerUntouched()
+      expectNoPostNoLeak(run)
+    },
+  )
+
+  test('a refused addition is recorded without service, and an unchanged refused identity keeps its incarnation and choices', async () => {
+    const { run, personas: [alpha, bravo] } = await running(['alpha', 'bravo'], { realLifecycle: true }, personas => {
+      delete (personas[1] as Partial<PersonaInput>).agent_delivery
+    })
+    const authority = run.controller.sharedChannels()!, key = h.key('bravo')
+    const before = { incarnation: authority.incarnation(key), choice: authority.choice(key, bravo!.channels![0]!.id) }
+    expect(before.incarnation).toBeDefined()
+    expect(before.choice).toBe('all')
+    const addition = h.persona('delta'); h.materialize(addition)
+    delete (addition as Partial<PersonaInput>).agent_delivery
+    const untouched = watchUntouched(run, 'alpha'), cp = run.checkpoint(), reads = run.tickCredentialsReads.length
+    await applyConfig(run, [alpha!, bravo!, addition])
+    expect(run.since(cp).lifecycle).toEqual([])
+    expect(run.since(cp).slackBuilds).toBe(0)
+    expect(run.since(cp).slackCalls).toEqual([])
+    expect(stubCallCount(run.composition!.agentDirector)).toBe(0)
+    expect(run.controller.applied()!.config.personas.map(p => p.agentStatus)).toEqual(['supported', 'refused', 'refused'])
+    expect({ incarnation: authority.incarnation(key), choice: authority.choice(key, bravo!.channels![0]!.id) }).toEqual(before)
+    expect(run.retiredKeys.isRecorded(h.key('delta'))).toBe(false)
+    expect(run.tickCredentialsReads.slice(reads).every(path => path === alpha!.credentials_file)).toBe(true)
+    expect(run.controller.protectedCredentialsFiles()).toEqual(expect.arrayContaining([bravo!.credentials_file, addition.credentials_file]))
+    untouched()
+    expectNoPostNoLeak(run)
+  })
+})
 
 describe('a confirmed addition brings the persona up (at apply step 5)', () => {
   test('a persona whose working directory and credentials file are created while the server runs comes up from its file, never the token environment, and nothing happens to the running persona', async () => {
@@ -2603,24 +2661,230 @@ describe('an in-place change keeps the instance (step 3, the in-place row)', () 
   })
 })
 
-test('an explicit supported agent retains the delivery edit next-event effect', async () => {
-  const { run, personas: [alpha, bravo] } = await running(['alpha', 'bravo'], REAL_WITH_SESSIONS)
+describe.each(['strict', 'open'] as const)('%s agent_delivery through real confirmation', channel_mode => {
+  test.each<{ change: string; before: AgentDelivery; after: AgentDelivery }>([
+    { change: 'Busy Send to Typed', before: 'busy_send', after: 'typed' },
+    { change: 'Typed to Busy Send', before: 'typed', after: 'busy_send' },
+  ])('$change keeps running identities and survives automatic persistence, CLI reads and restart', async ({ before, after }) => {
+    const declaration = (value: AgentDelivery | undefined): Partial<PersonaInput> => value === undefined ? {} : { agent_delivery: value }
+    const { run, personas: [alpha, bravo] } = await running(['alpha', ['bravo', declaration(before)]], {
+      ...REAL_WITH_SESSIONS, top: { channel_mode },
+    })
+    const edited = [alpha!, h.persona('bravo', declaration(after))]
+    const key = h.key('bravo')
+    const rows = [alpha!, bravo!].map(persona => h.seedRow(persona, { state: 'waiting' }))
+    const session = run.session('bravo')!
+    const neighbourSession = run.session('alpha')!
+    const identity = identityOf(run.stub('bravo'))
+    const authority = run.controller.sharedChannels()!
+    const incarnation = authority.incarnation(key)
+    const client = run.connections.clientFor(key)
+    const side = slackSideOf(run, 'bravo')
+    const untouched = watchUntouched(run, 'alpha')
+    const cp = run.checkpoint()
+
+    await previewConfig(run, edited, { channel_mode })
+    expect(run.serverConfig()!.personas.find(p => p.key === key)!.agent_delivery).toBe(before)
+    expectNoPostNoLeak(run)
+    h.confirm()
+    await run.ticks.tick()
+
+    expect(run.since(cp).lifecycle).toEqual([])
+    expect(run.lifecycle.timeline).toEqual([])
+    expect(run.composition!.calls).toEqual([])
+    expect(stubCallCount(run.composition!.agentDirector)).toBe(0)
+    expect(run.composition!.agentDirectorCalls).toEqual([])
+    expect(run.since(cp).slackBuilds).toBe(0)
+    expect(run.since(cp).slackCalls).toEqual([])
+    expect(slackSideOf(run, 'bravo')).toEqual(side)
+    expect(run.session('bravo')).toBe(session)
+    expect(session.connected).toBe(true)
+    expect(run.session('alpha')).toBe(neighbourSession)
+    expect(run.connections.clientFor(key)).toBe(client)
+    expect(identityOf(run.stub('bravo'))).toEqual(identity)
+    expect(authority.incarnation(key)).toBe(incarnation)
+    expect(['alpha', 'bravo'].map(name => h.rowOf(name))).toEqual(rows)
+    expect(run.bringUps.state(key)?.outcome).toBe('up')
+    expect(run.serverConfig()!.personas.find(p => p.key === key)!.agent_delivery).toBe(after)
+    untouched()
+    await expectNothingPendingAfter(run)
+    expectNoPostNoLeak(run)
+
+    // Read all production projections; absence must remain absence, with no default.
+    const recordedDeclaration = () => {
+      const state = parseSharedChannelState(h.readRecord()!, h.paths.lastApplied, { home: h.home })!
+      expect(state).toBeDefined()
+      for (const raw of [state.source, state.applied]) {
+        const entry = (raw.personas as Array<Record<string, unknown>>).find(p => p.name === 'bravo')!
+        expect(Object.hasOwn(entry, 'agent_delivery')).toBe(after !== undefined)
+        expect(entry.agent_delivery).toBe(after)
+      }
+      for (const config of [sharedAppliedConfig(state, h.paths.lastApplied, { home: h.home }),
+        readAppliedPersonaConfig(h.paths.config, h.home)]) {
+        const persona = config.personas.find(p => p.key === key)!
+        expect(Object.hasOwn(persona, 'agent_delivery')).toBe(after !== undefined)
+        expect(persona.agent_delivery).toBe(after)
+      }
+      return state
+    }
+    const confirmed = recordedDeclaration()
+    // A subsequent real membership transaction rewrites the authority.
+    const own = ownChannel('bravo')
+    run.stub('bravo').script.inventory.push(membershipPage([own, EXTRA_CHANNEL]))
+    run.membershipScanner.request(key)
+    await run.membershipClock.runNext()
+    const persisted = recordedDeclaration()
+    expect(persisted.revision).toBeGreaterThan(confirmed.revision)
+    expect(persisted.personas[key]!.membership[EXTRA_CHANNEL]?.member).toBe(true)
+    if (channel_mode === 'open') {
+      const result = await run.callTool('bravo', 'set_channel_delivery', deliveryAttempt('bridge-channel-choice', EXTRA_CHANNEL, 'mentions'), session)
+      expect(result.isError).toBe(false)
+      assertNoLeak(run.captured({ result }))
+      const assigned = recordedDeclaration()
+      expect(assigned.revision).toBeGreaterThan(persisted.revision)
+      expect(authority.choice(key, EXTRA_CHANNEL)).toBe('mentions')
+    }
+    untouched()
+
+    // Ordinary routing and MCP still use the original session/client/Conversation.
+    expect(await deliverTo(run, 'bravo', makeChannelMessage({ channel: own })))
+      .toEqual([{ chat_id: own, via: 'receive_all' }])
+    const fetched = await run.callTool('bravo', 'fetch_messages', { channel: own }, session)
+    expect(fetched.isError).toBe(false)
+    assertNoLeak(run.captured({ fetched }))
+    expect(run.deliveries('alpha')).toEqual([])
+    expect(run.session('bravo')).toBe(session)
+    expect(run.connections.clientFor(key)).toBe(client)
+    expect(['alpha', 'bravo'].map(name => h.rowOf(name))).toEqual(rows)
+    expect(stubCallCount(run.composition!.agentDirector)).toBe(0)
+    untouched()
+    expectNoPostNoLeak(run)
+
+    // Differing editable declarations cannot override the confirmed record.
+    h.writeConfig({ channel_mode, personas: [alpha!, bravo!] })
+    recordedDeclaration()
+    await run.stop()
+    const restarted = await h.start()
+    expect(restarted.outcome).toMatchObject({ kind: 'applied', source: 'record' })
+    const restored = restarted.controller.applied()!.config.personas.find(p => p.key === key)!
+    expect(Object.hasOwn(restored, 'agent_delivery')).toBe(after !== undefined)
+    expect(restored.agent_delivery).toBe(after)
+    recordedDeclaration()
+    expectNoPostNoLeak(restarted)
+    assertNoLeak(run.captured())
+  })
+})
+
+test.each([
+  { before: 'typed', after: 'busy_send', changeBack: false },
+  { before: 'busy_send', after: 'typed', changeBack: false },
+  { before: 'typed', after: 'busy_send', changeBack: true },
+  { before: 'busy_send', after: 'typed', changeBack: true },
+] as const)('$before to $after, change back=$changeBack: the next ordinary Launch resumes with the last confirmed delivery', async ({ before, after, changeBack }) => {
+  const { run, personas: [alpha, bravo] } = await running([
+    ['alpha', { agent_delivery: after }], ['bravo', { agent_delivery: before }],
+  ], { ...REAL_LAUNCH, sessions: true })
+  const key = h.key('bravo')
+  const row = h.rowOf('bravo')!
+  const session = run.session('bravo')!
+  const side = slackSideOf(run, 'bravo')
+  const untouched = watchUntouched(run, 'alpha')
+  const cp = run.checkpoint()
+  const adFrom = run.composition!.agentDirectorCalls.length
+  const confirmed = { ...requireClaudePersona(bravo!), agent_delivery: after }
+  await previewConfig(run, [alpha!, confirmed])
+  expect(run.controller.applied()!.config.personas.find(p => p.key === key)!.agent_delivery).toBe(before)
+  expectNoPostNoLeak(run)
+  h.confirm()
+  await run.ticks.tick()
+  if (changeBack) await applyConfig(run, [alpha!, bravo!])
+  const expected = changeBack ? before : after
+  expect(run.since(cp).lifecycle).toEqual([])
+  expect(adCallsSince(run, adFrom)).toEqual([])
+  expect(run.composition!.calls).toEqual([])
+  expect(run.since(cp).slackBuilds).toBe(0)
+  expect(run.since(cp).slackCalls).toEqual([])
+  expect(h.rowOf('bravo')).toEqual(row)
+  expect(slackSideOf(run, 'bravo')).toEqual(side)
+  expect(run.session('bravo')).toBe(session)
+  expect(session.connected).toBe(true)
+  expect(run.controller.applied()!.config.personas.find(p => p.key === key)!.agent_delivery).toBe(expected)
+  const authority = parseSharedChannelState(h.readRecord()!, h.paths.lastApplied, { home: h.home })!
+  for (const projection of [authority.source, authority.applied]) {
+    expect((projection.personas as Array<Record<string, unknown>>).find(p => p.name === 'bravo')!.agent_delivery).toBe(expected)
+  }
+  untouched()
+
+  // A later pending edit is deliberately opposite to the last confirmation.
+  await previewConfig(run, [alpha!, { ...requireClaudePersona(bravo!), agent_delivery: expected === 'typed' ? 'busy_send' : 'typed' }])
+  expectNoPostNoLeak(run)
+  h.seedRow(bravo!, { state: 'ended' })
+  const launchFrom = run.composition!.instanceCallsOf('bravo').length
+  const resumeFrom = run.composition!.agentDirector.resumeCalls.length
+  expect(await run.relaunch('bravo')).toBe(LAUNCH_RESUMED_UNREPORTED)
+  expect(instanceCallsSince(run, 'bravo', launchFrom)).toEqual(['spawn ErrInstanceIdCollision', 'resume ok'])
+  expect(run.composition!.agentDirector.resumeCalls.slice(resumeFrom)).toEqual([
+    { instance_id: personaInstanceId(key), delivery: expected, ...(expected === 'busy_send' ? { send_mode: 'steer_turn' } : {}) },
+  ])
+  expect(run.composition!.agentDirector.spawnCalls.at(-1)).toMatchObject({
+    instance_id: personaInstanceId(key), delivery: expected,
+  })
+  expect(h.rowOf('bravo')).toEqual(row)
+  expect(slackSideOf(run, 'bravo')).toEqual(side)
+  expect(run.session('bravo')).toBe(session)
+  expect(run.retiredKeys.snapshot().entries.size).toBe(0)
+  untouched()
+  expectNoPostNoLeak(run)
+})
+
+test('one confirmation prepares every Bot with both agent_delivery values and no running-session effects', async () => {
+  const { run, personas } = await running([['alpha', { agent_delivery: 'busy_send' }], ['bravo', { agent_delivery: 'typed' }]], REAL_WITH_SESSIONS)
+  const names = personas.map(p => p.name)
+  const sessions = names.map(name => run.session(name))
+  const sides = names.map(name => slackSideOf(run, name))
+  const values = ['typed', 'busy_send'] as const
+  const cp = run.checkpoint()
+  await applyConfig(run, personas.map((p, i) => ({ ...requireClaudePersona(p), agent_delivery: values[i]! })))
+  expect(run.since(cp).lifecycle).toEqual([])
+  expect(run.composition!.calls).toEqual([])
+  expect(stubCallCount(run.composition!.agentDirector)).toBe(0)
+  expect(run.composition!.agentDirectorCalls).toEqual([])
+  for (const [i, name] of names.entries()) expect(run.session(name)).toBe(sessions[i]!)
+  expect(names.map(name => slackSideOf(run, name))).toEqual(sides)
+  expect(run.appliedConfigs.at(-1)!.personas.map(p => p.agent_delivery)).toEqual([...values])
+  const state = parseSharedChannelState(h.readRecord()!, h.paths.lastApplied, { home: h.home })!
+  for (const raw of [state.source, state.applied]) {
+    expect((raw.personas as Array<Record<string, unknown>>).map(p => p.agent_delivery)).toEqual([...values])
+  }
+  await expectNothingPendingAfter(run)
+  expectNoPostNoLeak(run)
+})
+
+test('agent_delivery mixed with delivery retains the independent next-event effect and isolates the neighbour', async () => {
+  const { run, personas: [alpha, bravo] } = await running(['alpha', ['bravo', { agent_delivery: 'typed' }]], REAL_WITH_SESSIONS)
   const own = ownChannel('bravo')
   const session = run.session('bravo')!
   const untouched = watchUntouched(run, 'alpha')
   expect(await deliverTo(run, 'bravo', makeChannelMessage({ channel: own }))).toEqual([{ chat_id: own, via: 'receive_all' }])
+  expect(run.deliveries('alpha')).toEqual([])
+  untouched()
   const side = slackSideOf(run, 'bravo')
   const cp = run.checkpoint()
-  await applyConfig(run, [alpha!, { ...requireClaudePersona(bravo!), agent: 'claude', channels: [{ id: own, delivery: 'mentions' }] }])
+  await applyConfig(run, [alpha!, { ...requireClaudePersona(bravo!), agent: 'claude', agent_delivery: 'busy_send', channels: [{ id: own, delivery: 'mentions' }] }])
   expect(run.since(cp).lifecycle).toEqual([{ op: 'update-in-place', key: h.key('bravo'), via: 'apply', settings: ['delivery'] }])
   expect(slackSideOf(run, 'bravo')).toEqual(side)
   expect(run.composition!.calls).toEqual([])
+  expect(stubCallCount(run.composition!.agentDirector)).toBe(0)
+  untouched()
   expect(await deliverTo(run, 'bravo', makeChannelMessage({ channel: own }))).toEqual([])
+  expect(run.deliveries('alpha')).toEqual([])
+  untouched()
   expect(await deliverTo(run, 'bravo', makeChannelMessage({ channel: own, text: mentionText(run.stub('bravo').identity.botUserId) })))
     .toEqual([{ chat_id: own, via: 'mention' }])
   expect(run.deliveries('alpha')).toEqual([])
   expect(run.session('bravo')).toBe(session)
   expect(stubCallCount(run.composition!.agentDirector)).toBe(0)
+  expect(run.composition!.calls).toEqual([])
   untouched()
   expectNoPostNoLeak(run)
 })
@@ -2639,6 +2903,23 @@ test('a legacy raw bridge record is authoritative for startup and the read-only 
   const state = parseSharedChannelState(h.readRecord()!, h.paths.lastApplied, { home: h.home })!
   expect(sharedAppliedConfig(state, h.paths.lastApplied, { home: h.home }).personas[0]!.agent).toBe('claude')
   expect(readAppliedPersonaConfig(h.paths.config, h.home).personas[0]!.agent).toBe('claude')
+  expect(state.source).toEqual(input)
+  expect(JSON.parse(h.readConfig()!.toString())).toEqual({ personas: [editable] })
+  expectNoPostNoLeak(run)
+})
+
+test('legacy raw agent_delivery records remain authoritative for startup and the read-only CLI resolver', async () => {
+  const personas = ['alpha', 'bravo'].map((name, i) => h.persona(name, { agent_delivery: i === 0 ? 'typed' : 'busy_send' }))
+  h.materialize(...personas)
+  h.writeRecordBytes(JSON.stringify(configOf(...personas)))
+  h.writeConfigBytes(JSON.stringify({ personas: personas.map(({ agent_delivery, ...editable }) => editable) }))
+  expect(readAppliedPersonaConfig(h.paths.config, h.home).personas.map(p => p.agent_delivery)).toEqual(['typed', 'busy_send'])
+  const run = await h.start()
+  expect(run.outcome).toMatchObject({ kind: 'applied', source: 'record' })
+  expect(run.controller.applied()!.config.personas.map(p => p.agent_delivery)).toEqual(['typed', 'busy_send'])
+  const state = parseSharedChannelState(h.readRecord()!, h.paths.lastApplied, { home: h.home })!
+  expect(sharedAppliedConfig(state, h.paths.lastApplied, { home: h.home }).personas.map(p => p.agent_delivery)).toEqual(['typed', 'busy_send'])
+  expect(readAppliedPersonaConfig(h.paths.config, h.home).personas.map(p => p.agent_delivery)).toEqual(['typed', 'busy_send'])
   expectNoPostNoLeak(run)
 })
 
@@ -4010,7 +4291,10 @@ async function useConfigDirs(): Promise<void> {
 }
 
 /** The real launch path (`spawnForPersona` over the row table; implies the real composition). */
-const REAL_LAUNCH: RunningOptions = { realLaunch: true, agentDirector: { readPaneResults: [cannedReadPaneResult(IDLE_PANE)] } }
+const REAL_LAUNCH: RunningOptions = { realLaunch: true,
+  onReconnectEnter: (_key, register) => { register() },
+  agentDirector: { readPaneResults: [cannedReadPaneResult(IDLE_PANE)] },
+}
 
 /** The temp `claude_config_dir` `personaConfigDirs` gives the persona named `name`. */
 function ownConfigDir(name: string): string {
@@ -7604,6 +7888,328 @@ test.each(['credentials_file', 'working_directory'] as const)('a destructive %s 
 
 /** The real launch with the run's delivery engines, and an MCP session for every persona. */
 const REAL_DELIVERY: RunningOptions = { ...REAL_LAUNCH, delivery: true, sessions: true }
+
+describe('same-identity Agent Delivery service confirmation (real lifecycle and launch)', () => {
+  beforeEach(useConfigDirs)
+
+  const withoutDelivery = (p: PersonaInput): PersonaInput => {
+    const copy = { ...p }
+    delete (copy as Partial<PersonaInput>).agent_delivery
+    return copy
+  }
+
+  test('refusal keeps the running row, accepted work, Thread Memory, choices and input hold; combined credentials/restoration runs fresh checks once with no reconnect or second bring-up', async () => {
+    const opens: string[] = []
+    const { run, personas: [alpha, bravo] } = await running(['alpha', ['bravo', {
+      channels: [{ id: ownChannel('bravo'), delivery: 'thread_hybrid' }], permission_prompts: 'dm', dm: { enabled: true, contact: CONTACT },
+    }]], { ...REAL_LAUNCH, sessions: true, threadMemory: {}, bringUpFs: {
+      openFile(path) { opens.push(path); return nodeFs.openSync(path, nodeFs.constants.O_RDONLY | nodeFs.constants.O_NONBLOCK) },
+    } })
+    const key = h.key('bravo'), authority = run.controller.sharedChannels()!
+    await run.joinThread('bravo', ownChannel('bravo'), THREAD_ROOTS.primary)
+    expect(await run.accept('bravo', injectedInput({ text: 'retained accepted work' }))).toMatchObject({ status: 'accepted', seq: 1 })
+    await run.notice('bravo', 'cache the current destination')
+    const session = run.session('bravo')!, peerSession = run.session('alpha')!
+    const row = h.rowOf('bravo'), incarnation = authority.incarnation(key)
+    const assignments = authority.snapshot().personas[key]!.assignments
+    const memory = readFileSync(threadPath(h.stateDir, key))
+    const queue = readFileSync(queuePath(h.stateDir, key))
+    const startupPath = join(resolveServerStateDir(), 'startup-errors.log')
+    const startupBytes = () => existsSync(startupPath) ? readFileSync(startupPath) : undefined
+    const startupBefore = startupBytes()
+    const input = createAdInputHoldStore({ stateDir: h.stateDir, now: run.clock.now, io: createAdInputHoldIo() })
+    input.load(key)
+    const own = cannedGetResult({ instance_id: personaInstanceId(key) })
+    expect(input.markUncertain(key, { instanceId: personaInstanceId(key), rowStartedAt: own.started_at,
+      sessionId: own.session_id!, launchStartedAt: null }, 'submission_unconfirmed').ok).toBe(true)
+    const holdBytes = readFileSync(input.path(key))
+    setSubmissionInputServices({ holds: input, log: line => run.logs.push(line), notify: () => {} })
+    const closeTransport = session.transport.close.bind(session.transport)
+    let closed = 0
+    const close = spyOn(session.transport, 'close').mockImplementation(async () => {
+      // The registered entry is gone before close can initiate disconnect recovery.
+      expect(run.session('bravo')).toBeUndefined()
+      expect(session.connected).toBe(false)
+      expect(run.session('alpha')).toBe(peerSession)
+      closed++
+      await closeTransport()
+    })
+    try {
+      const untouched = watchUntouched(run, 'alpha')
+      const cp = run.checkpoint(), ad = run.composition!.agentDirectorCalls.length, calls = run.composition!.calls.length
+      await applyConfig(run, [alpha!, withoutDelivery(bravo!)])
+      const refused = run.serverConfig()!.personas.find(p => p.key === key)!
+      expect(refused.agentStatus).toBe('refused')
+      if (refused.agentStatus !== 'refused') throw new Error('expected refused declaration')
+      expect(run.logs).toContain(personaAgentRefusedLogLine(refused.refusal.message))
+      expect(run.bringUps.state(key)).toMatchObject({ outcome: 'broken', causes: { agent: { class: PERSONA_AGENT_REFUSED } } })
+      expect(run.session('bravo')).toBeUndefined()
+      expect(session.connected).toBe(false)
+      expect(closed).toBe(1)
+      expect(run.connections.manager.status(key)).toBeUndefined()
+      expect(run.stub('bravo').socket.disconnectCalls).toBe(1)
+      expect(adCallsSince(run, ad)).toEqual([])
+      expect(run.composition!.calls.slice(calls)).toEqual([
+        ['suspendService', key], ['bringUps.bringUp', key],
+      ])
+      expect(run.since(cp).lifecycle).toEqual([{ op: 'update-in-place', key, via: 'apply', settings: ['agent_delivery'] }])
+      expect(h.rowOf('bravo')).toEqual(row)
+      expect(readFileSync(queuePath(h.stateDir, key))).toEqual(queue)
+      expect(readFileSync(threadPath(h.stateDir, key))).toEqual(memory)
+      expect(readFileSync(input.path(key))).toEqual(holdBytes)
+      expect(authority.incarnation(key)).toBe(incarnation)
+      expect(authority.snapshot().personas[key]!.assignments).toEqual(assignments)
+      expect(run.retiredKeys.snapshot().entries.size).toBe(0)
+      expect(run.composition!.killFailureEntries).toEqual([])
+      expect(startupBytes()).toEqual(startupBefore)
+      untouched()
+
+      // Detection sees both edits together. The apply's fresh controller read
+      // must use this file once, with no credentials-reconnect or recovery pass.
+      h.rotateCredentials(bravo!)
+      const rotated = run.credentialsStub('bravo'), reads = opens.length
+      const from = run.checkpoint(), instance = run.composition!.instanceCallsOf('bravo').length
+      const dependencies = run.composition!.calls.length
+      const reconnectKeys = run.composition!.agentDirector.sendKeysCalls.length
+      await applyConfig(run, [alpha!, bravo!])
+      expect(opens.slice(reads)).toEqual([bravo!.credentials_file])
+      expect(run.currentStub('bravo')).toBe(rotated)
+      expect(rotated.calls.authTest).toHaveLength(1)
+      expect(run.since(from).lifecycle).toEqual([
+        { op: 'update-in-place', key, via: 'apply', settings: ['agent_delivery'] },
+        { op: 'launch', key, via: 'apply', action: SPAWN_ACTION_RETRYING },
+      ])
+      expect(run.composition!.calls.slice(dependencies)).toEqual([
+        ['destinations.forget', key], ['storageCheck', key], ['bringUps.bringUp', key], ['launch', key],
+      ])
+      // A collision starts/resumes no session (the PRD's Launch definition).
+      // Preserve the ordinary start ladder's exact attempted-call budget.
+      expect(instanceCallsSince(run, 'bravo', instance)).toEqual(['spawn ErrInstanceIdCollision'])
+      // The uncertain input hold forbids reconnect keys on this live launch.
+      expect(run.composition!.agentDirector.sendKeysCalls.slice(reconnectKeys)).toEqual([])
+      expect(run.session('bravo')).toBeUndefined()
+      expect(h.rowOf('bravo')).toEqual(row)
+      expect(authority.incarnation(key)).toBe(incarnation)
+      expect(authority.snapshot().personas[key]!.assignments).toEqual(assignments)
+      expect(readFileSync(threadPath(h.stateDir, key))).toEqual(memory)
+      expect(run.threadMemory!.view(key, ownChannel('bravo'), THREAD_ROOTS.primary)).toBe('joined')
+      expect(run.queue.items(key).map(i => [i.accepted.seq, i.accepted.text])).toEqual([[1, 'retained accepted work']])
+      expect(readFileSync(input.path(key))).toEqual(holdBytes)
+      expect(run.session('alpha')).toBe(peerSession)
+      expect(peerSession.connected).toBe(true)
+      untouched()
+      const peerRead = await run.callTool('alpha', 'fetch_messages', { channel: ownChannel('alpha') }, peerSession)
+      expect(peerRead.isError).toBe(false)
+      // Only the DM destination cache was forgotten: the new credentials
+      // must open that destination rather than reusing the former lookup.
+      await run.notice('bravo', 'after restoration')
+      expect(rotated.calls.conversationsOpen).toHaveLength(1)
+      expect(run.retiredKeys.snapshot().entries.size).toBe(0)
+      await expectNothingPendingAfter(run)
+      assertNoLeak(run.captured({ hold: writtenFile(input.path(key)) }))
+    } finally { close.mockRestore(); setSubmissionInputServices(undefined) }
+  })
+
+  test('a refused startup restores an ended matching row through the ordinary Conversation resume ladder', async () => {
+    const { run, personas: [alpha, bravo] } = await running(['alpha', 'bravo'], REAL_LAUNCH, personas => {
+      h.seedRow(personas[1]!, { state: 'ended' })
+      delete (personas[1] as Partial<PersonaInput>).agent_delivery
+    })
+    const from = run.composition!.instanceCallsOf('bravo').length
+    await applyConfig(run, [alpha!, { ...requireClaudePersona(bravo!), agent_delivery: 'typed' }])
+    expect(instanceCallsSince(run, 'bravo', from)).toEqual(['spawn ErrInstanceIdCollision', 'resume ok'])
+    expect(run.composition!.agentDirector.resumeCalls).toEqual([{ instance_id: personaInstanceId(h.key('bravo')), delivery: 'typed' }])
+    expect(h.rowOf('bravo')).toMatchObject({ state: 'waiting', cwd: bravo!.working_directory })
+    expect(run.retiredKeys.snapshot().entries.size).toBe(0)
+    expectNoPostNoLeak(run)
+  })
+
+  test.each(['CONFLICT', 'invalid-flags'] as const)('%s holds survive refusal and restoration without a new AD call', async hold => {
+    const spawnQueue: SpawnQueue = []
+    const { run, personas: [alpha, bravo] } = await running(['alpha', 'bravo'], { ...REAL_LAUNCH, agentDirector: { spawnQueue } })
+    h.seedRow(bravo!, { state: 'ended', cwd: join(h.root, 'old-cwd') })
+    spawnQueue.push(cannedErr(hold === 'CONFLICT' ? REUSE_LEFTOVER.build() : errInvalidFlags('spawn')))
+    await run.relaunch('bravo')
+    await turns()
+    const key = h.key('bravo')
+    const isHeld = () => hold === 'CONFLICT' ? run.latch.isLatched(key) : run.invalidFlagsHold.isHeld(key)
+    expect(isHeld()).toBe(true)
+    const before = { latch: run.latch.record(key), version: run.invalidFlagsHold.beganUnder(key), ad: run.composition!.agentDirectorCalls.length }
+    await applyConfig(run, [alpha!, withoutDelivery(bravo!)])
+    await applyConfig(run, [alpha!, bravo!])
+    expect(isHeld()).toBe(true)
+    expect(run.latch.record(key)).toEqual(before.latch)
+    expect(run.invalidFlagsHold.beganUnder(key)).toBe(before.version)
+    expect(adCallsSince(run, before.ad)).toEqual([])
+    expect(run.retiredKeys.snapshot().entries.size).toBe(0)
+    assertNoLeak(run.captured())
+  })
+
+  test('refusal-reason-only confirmation and the following no-op perform no service operation', async () => {
+    const { run, personas: [alpha, bravo] } = await running(['alpha', 'bravo'], REAL_LAUNCH, personas => {
+      delete (personas[1] as Partial<PersonaInput>).agent_delivery
+    })
+    const cp = run.checkpoint(), ad = run.composition!.agentDirectorCalls.length, calls = run.composition!.calls.length
+    // Malformed editable data deliberately crosses the production parser.
+    const invalid = { ...requireClaudePersona(bravo!), agent_delivery: 'unsupported' } as unknown as PersonaInput
+    await applyConfig(run, [alpha!, invalid])
+    expect(run.since(cp).lifecycle).toEqual([])
+    expect(run.composition!.calls.slice(calls)).toEqual([])
+    expect(adCallsSince(run, ad)).toEqual([])
+    expect(run.since(cp).slackBuilds).toBe(0)
+    await expectNothingPendingAfter(run)
+    expectNoPostNoLeak(run)
+  })
+
+  test('two pre-start accepted-only records and refused-run interject/cron work replay FIFO on confirmation alone, through real preparation and receipt-backed delivery', async () => {
+    const texts = ['older disk one', 'older disk two', 'refused interject', 'refused cron']
+    const callbacks: Array<{ keys: readonly string[]; full: string[]; timeline: LifecycleTimelineEntry[]; applied: number }> = []
+    let original: Buffer<ArrayBuffer>
+    const { run, personas: [alpha, bravo, charlie] } = await running(['alpha', 'bravo', 'charlie'], {
+      ...REAL_DELIVERY, sessions: false,
+      onApplySettled: (config, keys) => {
+        // REAL_LAUNCH registers only at the accepted reconnect Enter, before
+        // the ladder can report success and this settled callback can run.
+        expect(launchesOf(run, 'bravo')).toEqual([
+          { op: 'launch', key: h.key('bravo'), via: 'apply', action: 'reconnected' },
+        ])
+        expect(run.composition!.agentDirector.sendKeysCalls).toEqual([
+          { instance_id: personaInstanceId(h.key('bravo')), text: `/mcp reconnect ${MCP_SERVER_NAME}`, no_enter: true },
+          { instance_id: personaInstanceId(h.key('bravo')), key: 'Enter' },
+        ])
+        expect(run.composition!.agentDirectorCalls.filter(c => c.verb === 'sendKeys')).toEqual([
+          { verb: 'sendKeys', id: personaInstanceId(h.key('bravo')), result: 'ok' },
+          { verb: 'sendKeys', id: personaInstanceId(h.key('bravo')), result: 'ok' },
+        ])
+        expect(run.isUp('bravo')).toBe(true)
+        callbacks.push({ keys: [...keys], full: config.personas.map(p => p.key), timeline: [...run.lifecycle.timeline], applied: run.logsOf(RELOAD_APPLIED).length })
+      },
+    }, personas => {
+      for (const p of personas.slice(1)) delete (p as Partial<PersonaInput>).agent_delivery
+      seedQueue(h.stateDir, texts.slice(0, 2).map((text, i) => acceptedRecord(i + 1,
+        injectedInput({ text, sender: 'ops', ts: `1700000000.00000${i + 1}` }), i + 1)), h.key('bravo'))
+      original = readFileSync(queuePath(h.stateDir, h.key('bravo')))
+      h.seedRow(personas[1]!, { state: 'waiting' })
+    })
+    const key = h.key('bravo'), delivery = run.delivery!
+    await run.queueReady
+    expect(run.queue.items(key)).toEqual([])
+    expect(readFileSync(queuePath(h.stateDir, key))).toEqual(original!)
+    expect(delivery.texts('bravo')).toEqual([])
+    expect(run.slack.buildsOf(key)).toEqual([])
+    expect(await run.accept('bravo', injectedInput({ sender: 'ops', text: texts[2]! }))).toMatchObject({ status: 'accepted', seq: 3 })
+    expect(await run.accept('bravo', injectedInput({ source: 'cron', sender: 'cron', text: texts[3]! }))).toMatchObject({ status: 'accepted', seq: 4 })
+    await run.clock.advance(1)
+    expect(readQueue(h.stateDir, key).map(r => [r.kind, r.seq])).toEqual([1, 2, 3, 4].map(seq => ['accepted', seq]))
+    expect(readFileSync(queuePath(h.stateDir, key)).subarray(0, original!.length)).toEqual(original!)
+    expect(delivery.wakes).toEqual([])
+    const before = run.composition!.instanceCallsOf('bravo').length
+    const row = h.rowOf('bravo'), incarnation = run.controller.sharedChannels()!.incarnation(key)
+    await applyConfig(run, [alpha!, { ...requireClaudePersona(bravo!), agent_delivery: 'typed' }, charlie!])
+    expect(callbacks).toEqual([{
+      keys: [h.key('alpha'), key], full: [h.key('alpha'), key, h.key('charlie')],
+      timeline: [{ op: 'update-in-place', key, phase: 'start' }, { op: 'update-in-place', key, phase: 'settled' }], applied: 0,
+    }])
+    expect(instanceCallsSince(run, 'bravo', before)).toEqual(['spawn ErrInstanceIdCollision'])
+    expect(h.rowOf('bravo')).toEqual(row)
+    expect(run.controller.sharedChannels()!.incarnation(key)).toBe(incarnation)
+    // Only drive virtual time now: no new event, intake, registration, reload
+    // tick, manual prepare/reclaim, or process restart after the apply completes.
+    await delivery.untilClockOnly(() => itemsDelivered(run, 'bravo').length === 4, DRIVE_LIMIT_MS)
+    expect(itemsDelivered(run, 'bravo')).toEqual([1, 2, 3, 4])
+    const expected = run.queue.items(key).flatMap(item => buildTagParts({
+      user: item.accepted.sender, text: item.accepted.text, ts: item.accepted.ts,
+    }))
+    const deliveredByBot = () => Object.fromEntries(['alpha', 'bravo', 'charlie'].map(name => [name, delivery.texts(name)]))
+    expect(deliveredByBot()).toEqual({ alpha: [], bravo: expected, charlie: [] })
+    expect(expected).toHaveLength(4)
+    for (const [i, text] of texts.entries()) expect(expected[i]).toContain(text)
+    expect(readQueue(h.stateDir, key).filter(r => r.kind === 'delivered').map(r => r.seq)).toEqual([1, 2, 3, 4])
+    expect(run.queue.openCount(key)).toBe(0)
+    await run.clock.advance(1_000)
+    expect(deliveredByBot()).toEqual({ alpha: [], bravo: expected, charlie: [] })
+    expect(delivery.errors).toEqual([])
+    expect(run.slack.buildsOf(h.key('charlie'))).toEqual([])
+    expectNoPostNoLeak(run)
+  })
+
+  test.each(['refusal', 'removal', 'shutdown'] as const)(
+    'restoration reclaim is detached; a lookup completing after later %s cannot fix, report, wake or rearm', async ending => {
+      const lookup = makeDeferredWebApiCall()
+      const { run, personas: [alpha, bravo] } = await running(['alpha', 'bravo'], {
+        ...REAL_DELIVERY, sessions: false, lookupTimeoutMs: HELD_LOOKUP_BOUND_MS,
+      }, personas => {
+        delete (personas[1] as Partial<PersonaInput>).agent_delivery
+        seedQueue(h.stateDir, [acceptedRecord(1, slackInput({ channel: ownChannel('bravo'), text: 'held restored replay' }), 1)], h.key('bravo'))
+        h.seedRow(personas[1]!, { state: 'waiting' })
+      })
+      scriptLookup(run, 'slack', lookup.outcome)
+      let stopping: Promise<void> = Promise.resolve()
+      try {
+        await applyConfig(run, [alpha!, { ...requireClaudePersona(bravo!), agent_delivery: 'typed' }])
+        // The pending-to-apply gesture finishes while recovery still awaits Slack.
+        await run.clock.flush()
+        await until(() => run.stub('bravo').calls.conversationsInfo.length === 1)
+        expect(lookup.settled).toBe(false)
+        expect(run.logsOf(RELOAD_APPLIED)).toHaveLength(1)
+        expect(run.delivery!.owns('bravo', 1)).toBe(true)
+        // Recovery compacts the replay and retains its allocation watermark.
+        const journal = readQueue(h.stateDir, h.key('bravo'))
+        expect(journal.filter(r => r.kind === 'accepted' && !('compact' in r))).toHaveLength(1)
+        expect(journal.every(r => r.kind === 'accepted')).toBe(true)
+        expect(journal).toContainEqual(expect.objectContaining({ kind: 'accepted', compact: 'allocation', seq: 1 }))
+        const bytes = readFileSync(queuePath(h.stateDir, h.key('bravo')))
+        if (ending === 'refusal') await applyConfig(run, [alpha!, bravo!])
+        if (ending === 'removal') await applyConfig(run, [alpha!])
+        if (ending === 'shutdown') { stopping = run.stop(); await turns() }
+        const after = { logs: run.logs.length, wakes: run.delivery!.wakes.length, calls: run.composition!.agentDirectorCalls.length }
+        lookup.settle(conversationNamed('obsolete restored lookup'))
+        await run.clock.flush()
+        await stopping
+        await turns()
+        expect(readFileSync(queuePath(h.stateDir, h.key('bravo')))).toEqual(bytes)
+        expect(run.delivery!.texts('bravo')).toEqual([])
+        expect(run.delivery!.wakes.slice(after.wakes)).toEqual([])
+        expect(run.logs.slice(after.logs)).toEqual([])
+        expect(adCallsSince(run, after.calls)).toEqual([])
+        expect(run.clock.pending().filter(t => (RETYPE_BACKOFF_MS as readonly number[]).includes(t.delayMs))).toEqual([])
+        assertNoLeak(run.captured())
+      } finally {
+        if (!lookup.settled) lookup.settle()
+        await stopping
+      }
+    },
+  )
+
+  test('shutdown during restored Socket Mode connection discards its late completion without launch or post-apply reclaim', async () => {
+    const connect = makeDeferredConnect()
+    const { run, personas: [alpha, bravo] } = await running(['alpha', 'bravo'], {
+      ...REAL_DELIVERY, sessions: false, slack: { bravo: { connect: [connect.outcome] } },
+    }, personas => { delete (personas[1] as Partial<PersonaInput>).agent_delivery })
+    const before = run.composition!.agentDirectorCalls.length
+    let applying: Promise<void> = Promise.resolve()
+    try {
+      applying = (await confirmConfig(run, [alpha!, { ...requireClaudePersona(bravo!), agent_delivery: 'typed' }])).applying
+      await until(() => run.stub('bravo').sockets.some(socket => socket.startCalls === 1))
+      await run.stop()
+      const after = { logs: run.logs.length, wakes: run.delivery!.wakes.length }
+      connect.settle()
+      await applying
+      await turns()
+      expect(run.connections.manager.status(h.key('bravo'))).toBeUndefined()
+      expect(run.session('bravo')).toBeUndefined()
+      expect(adCallsSince(run, before)).toEqual([])
+      expect(run.settledConfigs).toEqual([])
+      expect(run.delivery!.wakes.slice(after.wakes)).toEqual([])
+      expect(run.logs.slice(after.logs).filter(line => /up at apply|MCP session dropped|persona-start/.test(line))).toEqual([])
+      expect(run.clock.pendingCount()).toBe(0)
+      assertNoLeak(run.captured())
+    } finally {
+      if (!connect.settled) connect.settle()
+      await applying
+    }
+  })
+})
 
 /** The most virtual time one wait for receipt-backed delivery may drive `run.clock` (`run.delivery.until`). */
 const DRIVE_LIMIT_MS = 60_000

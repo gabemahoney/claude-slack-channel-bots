@@ -18,6 +18,12 @@ test('registered Agents retain their launch identities and profile declarations'
     signInCommand: 'claude auth login',
     userSkillsSubdir: '.claude/skills',
     templateName: 'slack-channel-bot',
+    deliverySettings: true,
+    templates: [
+      { name: 'slack-channel-bot', delivery: 'busy_send' },
+      { name: 'slack-channel-bot-typed', delivery: 'typed' },
+    ],
+    deliveryLaunchParams: expect.any(Function),
     templatePermissions: { allowReply: true, deny: ['AskUserQuestion'] },
     spawnEnvironment: { managedChannel: true, promptSuggestionsOff: true, autoUpdaterOff: true, feedbackSurveyOff: true },
     readsDisableAskUserAtSpawn: false,
@@ -43,6 +49,9 @@ test('registered Agents retain their launch identities and profile declarations'
     signInCommand: 'codex login',
     userSkillsSubdir: '.agents/skills',
     templateName: 'slack-channel-bot-codex',
+    deliverySettings: false,
+    templates: [{ name: 'slack-channel-bot-codex' }],
+    deliveryLaunchParams: expect.any(Function),
     templatePermissions: { allowReply: false, deny: [] },
     spawnEnvironment: { managedChannel: false, promptSuggestionsOff: false, autoUpdaterOff: false, feedbackSurveyOff: false },
     readsDisableAskUserAtSpawn: true,
@@ -71,6 +80,8 @@ test('registered Agents retain their launch identities and profile declarations'
   expect(AGENT_ONLY_SETTINGS).toEqual([
     { settingKey: 'claude_config_dir', applicableAgents: [CLAUDE_PROFILE.agent] },
     { settingKey: 'codex_home', applicableAgents: [CODEX_PROFILE.agent] },
+    { settingKey: 'agent_delivery', applicableAgents: [CLAUDE_PROFILE.agent] },
+    { settingKey: 'busy_send_timing', applicableAgents: [CLAUDE_PROFILE.agent] },
   ])
   for (const agent of SUPPORTED_AGENTS) {
     expect(agentProfileFor(agent)).toBe(AGENT_PROFILES[agent])

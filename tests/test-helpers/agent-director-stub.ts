@@ -3,85 +3,10 @@ import { cannedReadPaneResult } from './ad-results.ts'
 
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
-import {
-  AgentDirectorError,
-  ErrAlreadyDecided,
-  ErrBunVersionTooOld,
-  ErrCallTimeout,
-  ErrCwdNotADirectory,
-  ErrCwdNotFound,
-  ErrInstanceIdCollision,
-  ErrInvalidFlags,
-  ErrInternal,
-  ErrConfigMalformed,
-  ErrSchemaMismatch,
-  ErrJsonlMissing,
-  ErrJsonlNeverWritten,
-  ErrNoOpenPermissionRequest,
-  ErrNoSessionId,
-  ErrPauseTimeout,
-  ErrRelayFallenBack,
-  ErrRelayModeOff,
-  ErrSendKeysWhileRelayed,
-  ErrSpawnNotFound,
-  ErrSpawnDeniedFlag,
-  ErrSpawnNotInteractive,
-  ErrSpawnNotPausable,
-  ErrSpawnNotResumable,
-  ErrSystemInstallDisappeared,
-  ErrSystemInstallNotFound,
-  ErrSystemInstallTooOld,
-  ErrSystemInstallUnreachable,
-  ErrTmuxCaptureFailed,
-  ErrTmuxNotAvailable,
-  ErrTmuxSendKeys,
-  ErrTmuxSessionCreate,
-  ErrTemplateExists,
-  ErrTemplateMalformed,
-  ErrTemplateNameUnsafe,
-  ErrUnknownErrorName,
-  ErrSubmissionUnconfirmed,
-} from 'agent-director'
-import type { UnreachableReason } from 'agent-director'
-import { ErrCantSend } from '../../src/agent-director-errors.ts'
-import type {
-  ClientOptions,
-  Confirmation,
-  Confirmations,
-  ContextReading,
-  DecideParams,
-  DecideResult,
-  FindMissingParams,
-  FindMissingResult,
-  GetParams,
-  GetResult,
-  KillParams,
-  KillResult,
-  ListParams,
-  ListResult,
-  ListRow,
-  MakeTemplateParams,
-  MakeTemplateResult,
-  PauseParams,
-  PauseResult,
-  ReadPaneParams,
-  ReadPaneResult,
-  ResumeParams,
-  ResumeResult,
-  SendKeysParams,
-  SendKeysResult,
-  SpawnParams,
-  SpawnResult,
-  StatusParams,
-  StatusResult,
-  VersionParams,
-  VersionResult,
-} from 'agent-director'
+import { AgentDirectorError, ErrAlreadyDecided, ErrBunVersionTooOld, ErrCallTimeout, ErrCwdNotADirectory, ErrCwdNotFound, ErrInstanceIdCollision, ErrInvalidFlags, ErrInternal, ErrConfigMalformed, ErrSchemaMismatch, ErrJsonlMissing, ErrJsonlNeverWritten, ErrNoOpenPermissionRequest, ErrNoSessionId, ErrPauseTimeout, ErrRelayFallenBack, ErrRelayModeOff, ErrSendKeysWhileRelayed, ErrSpawnNotFound, ErrSpawnDeniedFlag, ErrSpawnNotInteractive, ErrSpawnNotPausable, ErrSpawnNotResumable, ErrSystemInstallDisappeared, ErrSystemInstallNotFound, ErrSystemInstallTooOld, ErrSystemInstallUnreachable, ErrTmuxCaptureFailed, ErrTmuxNotAvailable, ErrTmuxSendKeys, ErrTmuxSessionCreate, ErrTemplateExists, ErrTemplateMalformed, ErrTemplateNameUnsafe, ErrUnknownErrorName, ErrSubmissionUnconfirmed, type UnreachableReason, type ClientOptions, type Confirmation, type Confirmations, type ContextReading, type DecideParams, type DecideResult, type FindMissingParams, type FindMissingResult, type GetParams, type GetResult, type KillParams, type KillResult, type ListParams, type ListResult, type ListRow, type MakeTemplateParams, type MakeTemplateResult, type PauseParams, type PauseResult, type ReadPaneParams, type ReadPaneResult, type ResumeParams, type ResumeResult, type SendKeysParams, type SendKeysResult, type SpawnParams, type SpawnResult, type StatusParams, type StatusResult, type VersionParams, type VersionResult } from 'agent-director'
+import { ErrCantSend, ErrDeliveryMissing, ErrDeliveryUnsupported, ERR_SCHEMA_MISMATCH_NAME, ERR_TMUX_KILL_FAILED_NAME, ERR_TMUX_SESSION_CONFLICT_NAME, ERR_TMUX_UNRESPONSIVE_NAME, ErrTmuxKillFailed, ErrTmuxSessionConflict, ErrTmuxUnresponsive, ErrDialogMaybeOpen, ErrPaneChanged } from '../../src/agent-director-errors.ts'
 import type { PermissionRequestRow } from '../../src/permission-poller.ts'
-import type {
-  GetPermissionParams,
-  GetPermissionResult,
-} from '../../src/agent-director-client.ts'
+import { type GetPermissionParams, type GetPermissionResult, resetClientForTests, setClientForTests } from '../../src/agent-director-client.ts'
 import type { Persona } from '../../src/config.ts'
 import { CLAUDE_PROFILE, SUPPORTED_AGENTS, agentProfileFor } from '../../src/agent-profiles.ts'
 import {
@@ -91,18 +16,6 @@ import {
   personaTmuxSessionName,
 } from '../../src/persona-identity.ts'
 import { _resetInFlightLaunches, _resetSpawnHomeDir, _setSpawnHomeDir, personaConfigDirLabelValue } from '../../src/session-manager.ts'
-import { resetClientForTests, setClientForTests } from '../../src/agent-director-client.ts'
-import {
-  ERR_SCHEMA_MISMATCH_NAME,
-  ERR_TMUX_KILL_FAILED_NAME,
-  ERR_TMUX_SESSION_CONFLICT_NAME,
-  ERR_TMUX_UNRESPONSIVE_NAME,
-  ErrTmuxKillFailed,
-  ErrTmuxSessionConflict,
-  ErrTmuxUnresponsive,
-  ErrDialogMaybeOpen,
-  ErrPaneChanged,
-} from '../../src/agent-director-errors.ts'
 import {
   CONFLICT_ANOTHER_STORE_PHRASE,
   CONFLICT_CONFLICTING_LABELS_PHRASE,
@@ -134,7 +47,7 @@ import type { LivenessNote, PreTrust } from '../../src/ad-phase1-types.ts'
 import type { StartupGateDeps } from '../../src/agent-director-startup.ts'
 import { CSCB_UNKNOWN_ERROR_NAME } from '../../src/ad-error-class.ts'
 import { UNAVAILABLE_RETRY_CAUSE_KILL_FAILED, UNAVAILABLE_RETRY_CAUSE_UNAVAILABLE } from '../../src/unavailable-retry.ts'
-import { PHASE1_RC_VERSION } from './agent-director-versions.ts'
+import { AGENT_DELIVERY_VERSION } from './agent-director-versions.ts'
 import { makePersona } from './persona-config.ts'
 
 // ---------------------------------------------------------------------------
@@ -190,10 +103,11 @@ export function cannedFindMissing(
     const entries = Object.entries(arg.rows)
     const ids = entries.filter(([, where]) => where === 'ids').map(([id]) => id).sort()
     const unverifiedIds = entries.filter(([, where]) => where === 'unverified_ids').map(([id]) => id).sort()
-    return { checks: [], count: ids.length, ids, unverified: unverifiedIds.length, unverified_ids: unverifiedIds }
+    return { checks: [], unowned_sessions: [], count: ids.length, ids, unverified: unverifiedIds.length, unverified_ids: unverifiedIds }
   }
   return {
     checks: [],
+    unowned_sessions: [],
     count: 0,
     ids: [],
     unverified: 0,
@@ -269,6 +183,14 @@ export const SAMPLE_LAUNCH_START_DEFAULT = SAMPLE_LAUNCH_STARTS.fractional
 
 /** The row state that carries a launch start: the stub's own spelling of agent-director's `pending`. */
 const PENDING_ROW_STATE = 'pending'
+
+/** AD exposes launch_started_at only while pending, including scripted rows. */
+export function adShapedRow<T extends { state: string; launch_started_at?: string | null }>(row: T): T {
+  if (row.state === PENDING_ROW_STATE || !Object.hasOwn(row, 'launch_started_at')) return row
+  const copy = { ...row }
+  delete copy.launch_started_at
+  return copy
+}
 
 /**
  * Give `row` the default launch start when it reads `pending` and `overrides`
@@ -349,10 +271,29 @@ function omitUndefined<T extends object>(row: T, keys: readonly string[]): T {
  * given as `null` it is shown as `null`.
  */
 export function cannedStatusResult(overrides: Partial<StatusResult> = {}): StatusResult {
+  assertStatusResultFields(overrides)
   return omitUndefined(withDefaultLaunchStart({
     ...cannedRowEvidence(), context: cannedContextReading(), failure_reason: null,
     state: 'waiting', ...overrides,
   }, overrides), ['launch_started_at'])
+}
+
+/** All published status keys; typechecked for omissions and additions. */
+export const STATUS_RESULT_FIELDS = {
+  integration_mode: true, displayed_state: true, since: true, request_token: true,
+  tool_name: true, unchanged_minutes: true, tmux_session_name: true,
+  idle_screen_availability: true, context: true, state: true, failure_reason: true,
+  family_state: true, process_liveness: true, confirmations: true,
+  launch_started_at: true, agent_defaults: true, delivery: true,
+} satisfies Record<keyof StatusResult, true>
+
+/** AD 0.19.1 dist/types.d.ts:656-727: status has no raw-change timestamp.
+ * Check runtime objects too: structural typing permits a get row as an override. */
+export function assertStatusResultFields(row: Partial<StatusResult>): void {
+  if (Object.hasOwn(row, 'state_changed_at')) throw new Error('status fixture carries get-only state_changed_at')
+  for (const field of Object.keys(row)) {
+    if (!Object.hasOwn(STATUS_RESULT_FIELDS, field)) throw new Error(`status fixture carries non-status field ${field}`)
+  }
 }
 
 /** Unavailable context carries no estimated usage, window or measurement time. */
@@ -446,6 +387,15 @@ export function errTemplateMalformed(): ErrTemplateMalformed {
 /** Build an ErrTemplateNameUnsafe (makeTemplate fatal failure mode). */
 export function errTemplateNameUnsafe(): ErrTemplateNameUnsafe {
   return new ErrTemplateNameUnsafe('make-template', 'ErrTemplateNameUnsafe', 'unsafe template name')
+}
+
+/** Native launch refusals, including untrusted descriptions supplied by AD. */
+export function errDeliveryMissing(verb = 'spawn', description = 'delivery is required'): ErrDeliveryMissing {
+  return new ErrDeliveryMissing(verb, 'ErrDeliveryMissing', description)
+}
+
+export function errDeliveryUnsupported(verb = 'spawn', description = 'unsupported delivery'): ErrDeliveryUnsupported {
+  return new ErrDeliveryUnsupported(verb, 'ErrDeliveryUnsupported', description)
 }
 
 /** Build a plain AgentDirectorError (catch-all path). */
@@ -1168,8 +1118,7 @@ export function errSpawnNotPausableExitUncertain(): ErrSpawnNotPausable {
 /** Structured E2 refusal; descriptions deliberately carry no policy facts. */
 export function errCantSend(overrides: Partial<CantSendDetails> = {}): AgentDirectorError {
   const details = { class: 'cant_send', reason: 'agent_command', resend_safe: false, retry_with: 'none', ...overrides }
-  return ErrCantSend ? new ErrCantSend('send-keys', 'ErrCantSend', 'busy send refused', details)
-    : new ErrUnknownErrorName('ErrCantSend', { status: 'error', err_name: 'ErrCantSend', err_description: 'busy send refused', err_details: details })
+  return new ErrCantSend('send-keys', 'ErrCantSend', 'busy send refused', details)
 }
 /** SR-5 Result fixtures. Synthetic custody evidence, not live transport. */
 export function cannedBusyResult(overrides: Partial<BusyDeliveryResult> = {}): BusyDeliveryResult {
@@ -1427,6 +1376,7 @@ export function cannedListRow(overrides: Partial<ListRow>, persona?: CannedRowPe
     if (home === undefined) throw new Error('cannedListRow: the persona form needs a home')
     return omitUndefined(withDefaultLaunchStart({
       ...cannedRowEvidence(),
+      last_turn_errored: null,
       state_changed_at: '1970-01-01T00:00:00Z',
       parent_id: undefined,
       state: 'waiting',
@@ -1717,8 +1667,8 @@ export interface StubClientOptions {
   // Client surface getters added in AD 0.7.0
   binaryPath?: string
   /**
-   * The binary version the stub reports (default: `PHASE1_RC_VERSION`, which
-   * passes CSCB's Phase 1 floor).
+   * The binary version the stub reports (default: `AGENT_DELIVERY_VERSION`, which
+   * passes both CSCB floors).
    */
   binaryVersion?: string
 
@@ -1730,6 +1680,8 @@ export interface StubClientOptions {
   // makeTemplate()
   makeTemplateResult?: MakeTemplateResult
   makeTemplateError?: Error
+  /** Per-call outcome, after full parameter capture; useful for either half of a pair. */
+  makeTemplateFn?: (params: MakeTemplateParams) => Promise<MakeTemplateResult>
   makeTemplateCalls?: MakeTemplateParams[]
 
   // spawn() — a result may carry the Phase 1 `pre_trust` (`cannedSpawnResult`).
@@ -1999,7 +1951,7 @@ export function makeStubClient(opts: StubClientOptions = {}): StubClient {
       return opts.binaryPath ?? '/usr/local/bin/agent-director'
     },
     get binaryVersion(): string {
-      return opts.binaryVersion ?? PHASE1_RC_VERSION
+      return opts.binaryVersion ?? AGENT_DELIVERY_VERSION
     },
     async version(params: VersionParams): Promise<VersionResult> {
       opts.versionCalls?.push(params)
@@ -2008,6 +1960,7 @@ export function makeStubClient(opts: StubClientOptions = {}): StubClient {
     },
     async makeTemplate(params: MakeTemplateParams): Promise<MakeTemplateResult> {
       opts.makeTemplateCalls?.push(params)
+      if (opts.makeTemplateFn) return opts.makeTemplateFn(params)
       if (opts.makeTemplateError) throw opts.makeTemplateError
       return (
         opts.makeTemplateResult ?? cannedMakeTemplate(`~/.config/agent-director/templates/${params.name}.toml`)
@@ -2030,9 +1983,11 @@ export function makeStubClient(opts: StubClientOptions = {}): StubClient {
       if (opts.statusFn) {
         const r = opts.statusFn(params)
         if (r instanceof Error) throw r
-        if (r !== undefined) return r
+        if (r !== undefined) { assertStatusResultFields(r); return r }
       }
-      return nextResponse('status', opts.statusQueue, opts.statusResult, opts.statusError, cannedStatusResult())
+      const row = nextResponse('status', opts.statusQueue, opts.statusResult, opts.statusError, cannedStatusResult())
+      assertStatusResultFields(row)
+      return row
     },
     async get(params: GetParams): Promise<GetResult> {
       opts.getCalls?.push(params)
@@ -2462,7 +2417,7 @@ export interface StubResolveSystemBinaryOptions {
    * With `outcomes`, the path of a `{ version }` entry that names none.
    */
   path?: string
-  /** Resolve every call with this binary version (default: `PHASE1_RC_VERSION`). */
+  /** Resolve every call with this binary version (default: `AGENT_DELIVERY_VERSION`). */
   version?: string
   /** Capture each call's opts argument here, a call that never settles included. */
   calls?: Array<object | undefined>
@@ -2472,7 +2427,7 @@ export interface StubResolveSystemBinaryOptions {
  * Build a stub `resolveSystemBinary`-shaped function,
  * `(opts?) => Promise<{ path, version }>`, mirroring the AD library's
  * `resolveSystemBinary()`. With no options every call resolves with
- * `PHASE1_RC_VERSION` (which passes CSCB's Phase 1 floor) at the default
+ * `AGENT_DELIVERY_VERSION` (which passes both CSCB floors) at the default
  * path; `throws` rejects every call; `outcomes` answers the calls in order,
  * repeating its last entry. Invalid option combinations throw here, when the
  * stub is built.
@@ -2498,7 +2453,7 @@ export function makeStubResolveSystemBinary(
     opts.calls?.push(resolveOpts)
     if (outcomes === undefined) {
       if (opts.throws) throw opts.throws
-      return { path: defaultPath, version: opts.version ?? PHASE1_RC_VERSION }
+      return { path: defaultPath, version: opts.version ?? AGENT_DELIVERY_VERSION }
     }
     const outcome = outcomes[Math.min(callIndex, outcomes.length - 1)]!
     callIndex += 1

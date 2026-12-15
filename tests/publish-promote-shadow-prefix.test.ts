@@ -944,6 +944,31 @@ describe('every text naming `clean_restart --server` sends it to a terminal', ()
 })
 
 describe('SR-7.4b closes the fresh-prefix postinstall trust gap', () => {
+  test('operator recovery uses the portable fallback and files as the gate', () => {
+    const r = runSr74b({ manifest: 'trusted', artifacts: false })
+    expect(r.code).toBe(0)
+    expect(r.stderr).toContain('(cd "${BUN_INSTALL:-$HOME/.bun}/install/global/node_modules/claude-slack-channel-bots" && bun run postinstall)')
+    expect(r.stderr).toContain('files on disk are the only pass criterion')
+    expect(r.stderr).toContain('exit 1 is harmless')
+    expect(r.stderr).toContain('0 scripts ran')
+    expect(r.stderr).toContain('already trusted')
+    expect(r.stderr).toContain('never a rollback trigger')
+    expect(r.stderr).not.toContain('confirm it prints')
+  })
+
+  test('shadow remediation makes trust conditional and offers direct postinstall', () => {
+    const home = makeHome()
+    makePrefixInstall(join(home, '.bun'))
+    makePrefixInstall(join(home, '.cache/.bun'))
+    const r = runSr70(home, { pathDirs: [join(home, '.cache/.bun/bin')] })
+    expect(r.code).toBe(0)
+    expect(r.stderr).toContain('only if untrusted lists claude-slack-channel-bots')
+    expect(r.stderr).toContain('0 scripts ran')
+    expect(r.stderr).toContain('exit 1 is harmless')
+    expect(r.stderr).toContain('files on disk are the only pass criterion')
+    expect(r.stderr).toContain('(cd "${BUN_INSTALL:-$HOME/.bun}/install/global/node_modules/claude-slack-channel-bots" && bun run postinstall)')
+  })
+
   test('a trusted manifest with config.json + MCP config present and no access.json runs no bun and warns nothing', () => {
     // SR-12: pins the fix for a false warning on every release after
     // postinstall stopped creating access.json.

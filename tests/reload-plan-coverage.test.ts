@@ -1,3 +1,4 @@
+import { requireClaudePersona, makePersona, refusedPersona, requireSupportedPersona } from './test-helpers/persona-config.ts'
 /**
  * reload-plan-coverage.test.ts — Every key the loader accepts has a place in
  * the change plan.
@@ -38,6 +39,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import {
+  buildPersonaRefusalReason,
   CHANNEL_ENTRY_KEYS,
   channelModeOf,
   DEFAULT_AGENT_DIRECTOR_CALL_TIMEOUT_MS,
@@ -49,6 +51,8 @@ import {
   type PersonaConfig,
   type PersonaConfigInput,
   type PersonaInput,
+  type AgentDelivery,
+  type PersonaRefusalReason,
 } from '../src/config.ts'
 import {
   buildChangePlan,
@@ -59,10 +63,11 @@ import {
   NEXT_LAUNCH_SETTINGS,
   type ServerSettingChange,
   type ValidChangePlan,
+  type AgentServiceChange,
+  type RefusedPersonaChange,
 } from '../src/reload-plan.ts'
 import { applyStepInputs } from '../src/reload-apply.ts'
 import { assertNoLeak, fakeToken, BOT_TOKEN_PREFIX } from './test-helpers/credentials.ts'
-import { makePersona } from './test-helpers/persona-config.ts'
 import { CLAUDE_PROFILE, CODEX_PROFILE, isSupportedAgent } from '../src/agent-profiles.ts'
 
 let root: string
@@ -174,6 +179,8 @@ describe('every persona field the loader accepts is classified', () => {
       'queued_ack_reaction',
       'ack_reaction',
       'agent',
+      'agent_delivery',
+      'busy_send_timing',
     ])
   })
 })
@@ -182,7 +189,7 @@ describe('every persona field the loader accepts is classified', () => {
  * The next-launch settings with no top-level value: set on a persona entry
  * only, so no persona inherits them and none is a persona default.
  */
-const NEXT_LAUNCH_WITHOUT_TOP_LEVEL: readonly string[] = ['codex_home', 'model', 'effort', 'agent']
+const NEXT_LAUNCH_WITHOUT_TOP_LEVEL: readonly string[] = ['codex_home', 'model', 'effort', 'agent', 'agent_delivery', 'busy_send_timing']
 
 describe('every top-level key the loader accepts is compared', () => {
   // A top-level key is a persona default when a persona entry accepts it too:
@@ -201,7 +208,7 @@ describe('every top-level key the loader accepts is compared', () => {
     expect(IN_PLACE_SETTINGS).toContain('stop_hook_bootstrap')
   })
 
-  // When this fails for model or effort: it gained a top-level key or left
+  // When this fails for an own-only setting: it gained a top-level key or left
   // NEXT_LAUNCH_SETTINGS. Either is a change of its reload effect; if
   // intended, move it out of NEXT_LAUNCH_WITHOUT_TOP_LEVEL and update the
   // persona-defaults rule above and its row in docs/testing-guide.md.
@@ -339,6 +346,100 @@ function classes(c: Partial<Classes>): Classes {
   }
 }
 
+describe('normalized agent_delivery transitions', () => {
+  type Declaration = AgentDelivery | 'missing' | 'invalid' | 'other-invalid'
+  const rows: Array<{
+    before: Declaration; after: Declaration; changed: boolean; agentChange?: AgentServiceChange
+    reason?: PersonaRefusalReason
+  }> = [
+    { before: 'missing', after: 'typed', changed: true, agentChange: { kind: 'bring-up', agent: 'claude', agentDelivery: 'typed' } },
+    { before: 'invalid', after: 'busy_send', changed: true, agentChange: { kind: 'bring-up', agent: 'claude', agentDelivery: 'busy_send' } },
+    { before: 'typed', after: 'missing', changed: true, agentChange: { kind: 'refuse' }, reason: 'agent_delivery_missing' },
+    { before: 'busy_send', after: 'invalid', changed: true, agentChange: { kind: 'refuse' }, reason: 'agent_delivery_invalid' },
+    { before: 'missing', after: 'invalid', changed: true, agentChange: { kind: 'refusal-changed' }, reason: 'agent_delivery_invalid' },
+    { before: 'invalid', after: 'missing', changed: true, agentChange: { kind: 'refusal-changed' }, reason: 'agent_delivery_missing' },
+    { before: 'missing', after: 'missing', changed: false, reason: 'agent_delivery_missing' },
+    { before: 'invalid', after: 'other-invalid', changed: false, reason: 'agent_delivery_invalid' },
+    { before: 'typed', after: 'typed', changed: false },
+    { before: 'busy_send', after: 'busy_send', changed: false },
+    { before: 'typed', after: 'busy_send', changed: true },
+    { before: 'busy_send', after: 'typed', changed: true },
+  ]
+
+  function declaration(value: Declaration): PersonaConfig {
+    const config = parse(input())
+    const persona = requireSupportedPersona(config.personas[0])
+    if (value === 'missing' || value === 'invalid') config.personas = [refusedPersona(persona, value)]
+    else if (value === 'other-invalid') {
+      // A different rejected value normalizes to the same refusal kind.
+      config.personas = parsePersonaConfigBytes(JSON.stringify(input({}, { agent_delivery: 'unsupported' as AgentDelivery })), join(root, 'config.json'), root).personas
+    } else config.personas = [{ ...requireClaudePersona(persona), agent_delivery: value }]
+    return config
+  }
+
+  test.each(rows)('$before to $after: one normalized class and unchanged apply metadata', ({ before, after, changed, agentChange, reason }) => {
+      expect(IN_PLACE_SETTINGS).not.toContain('agent_delivery')
+      expect(NEXT_LAUNCH_SETTINGS).toContain('agent_delivery')
+      expect(UNCOMPARED_PERSONA_FIELDS).not.toContain('agent_delivery')
+      const previous = declaration(before), candidate = declaration(after)
+      const nextLaunch = changed && !agentChange
+      const plan = buildChangePlan(previous, { kind: 'valid', config: candidate }, { realPath: p => p })
+      if (!plan.valid) throw new Error(plan.error)
+      expect(classesOf(plan))
+        .toEqual(classes(changed
+          ? nextLaunch ? { nextLaunch: [['alpha', ['agent_delivery']]] } : { inPlace: [['alpha', ['agent_delivery']]] }
+          : { unchanged: ['alpha'], noEffectiveChange: true }))
+      expect(plan.inPlace).toEqual(agentChange ? [{ ...ALPHA_REF, settings: ['agent_delivery'], agentChange }] : [])
+      if (nextLaunch) {
+        if ((before !== 'typed' && before !== 'busy_send') || (after !== 'typed' && after !== 'busy_send')) {
+          throw new Error('next-Launch row must have two supported values')
+        }
+        expect(plan.nextLaunch).toEqual([{ ...ALPHA_REF, own: ['agent_delivery'], inherited: [], agentDelivery: { before, after } }])
+      } else expect(plan.nextLaunch).toEqual([])
+      expect(plan.refused).toEqual(reason ? [{ ...ALPHA_REF, reason, reasonText: buildPersonaRefusalReason(reason) }] : [])
+      expect(changePlanCounts(plan)).toEqual({ added: 0, removed: 0, destructive: 0, inPlace: changed ? 1 : 0, credentials: 0, settings: 0 })
+      expect(applyStepInputs(plan, previous, candidate)).toEqual({
+        previous, applied: candidate, removed: [], added: [], destructiveOld: [], destructiveNew: [],
+        inPlace: agentChange ? [{ previous: previous.personas[0], persona: candidate.personas[0], settings: ['agent_delivery'], agentChange }] : [],
+        credentials: [], credentialsBroken: [], refused: plan.refused,
+      })
+  })
+
+  test.each(['remove', 'add', 'destructive restore', 'destructive refusal', 'rename'] as const)(
+    '%s: identity classification takes precedence over the service transition', kind => {
+      const previous = declaration(kind === 'destructive refusal' ? 'typed' : 'missing')
+      const candidate = declaration(kind === 'destructive restore' ? 'typed' : 'invalid')
+      let expected: Partial<Classes>
+      if (kind === 'remove') { candidate.personas = []; expected = { removed: ['alpha'] } }
+      else if (kind === 'add') { previous.personas = []; expected = { added: ['alpha'] } }
+      else if (kind === 'rename') {
+        candidate.personas = [{ ...candidate.personas[0]!, key: 'beta', name: 'beta' }]
+        expected = { removed: ['alpha'], added: ['beta'] }
+      } else {
+        candidate.personas = [{ ...candidate.personas[0]!, working_directory: join(root, 'moved') }]
+        expected = { destructive: [['alpha', ['working_directory']]] }
+      }
+      const plan = buildChangePlan(previous, { kind: 'valid', config: candidate }, { realPath: p => p })
+      if (!plan.valid) throw new Error(plan.error)
+      expect(classesOf(plan)).toEqual(classes(expected))
+      const oldRefusal: RefusedPersonaChange = { ...ALPHA_REF, reason: 'agent_delivery_missing', reasonText: buildPersonaRefusalReason('agent_delivery_missing') }
+      expect(plan.removed.map(p => p.previousRefusal)).toEqual(kind === 'remove' || kind === 'rename' ? [oldRefusal] : [])
+      expect(plan.destructive.map(p => p.previousRefusal)).toEqual(kind === 'destructive restore' ? [oldRefusal] : kind === 'destructive refusal' ? [undefined] : [])
+      expect(changePlanCounts(plan)).toEqual({
+        added: expected.added?.length ?? 0, removed: expected.removed?.length ?? 0,
+        destructive: expected.destructive?.length ?? 0, inPlace: 0, credentials: 0, settings: 0,
+      })
+      const inputs = applyStepInputs(plan, previous, candidate)
+      expect(inputs.inPlace).toEqual([])
+      expect(inputs.removed).toEqual(kind === 'remove' || kind === 'rename' ? previous.personas : [])
+      expect(inputs.destructiveOld).toEqual(kind.startsWith('destructive') ? previous.personas : [])
+      expect(inputs.destructiveNew).toEqual(kind.startsWith('destructive') ? candidate.personas : [])
+      expect(inputs.added).toEqual(kind === 'add' || kind === 'rename' ? candidate.personas : [])
+      // Lifecycle eligibility guards those projected identities before bring-up.
+    },
+  )
+})
+
 /** The top-level settings of each channel mode: the switch absent, and the switch on. */
 const DECLARATIVE_TOP: Record<string, unknown> = {}
 const FUNGIBLE_TOP: Record<string, unknown> = { [MODE_SWITCH_SETTING]: 'open' }
@@ -348,6 +449,7 @@ describe.each(['strict', 'open'] as const)('Agent service classification in %s m
     const file = input({ channel_mode })
     if (agent === undefined) Reflect.deleteProperty(file.personas[0]!, 'agent')
     else Object.assign(file.personas[0]!, { agent })
+    if (agent === CODEX_PROFILE.agent) { Reflect.deleteProperty(file.personas[0]!, 'agent_delivery'); Reflect.deleteProperty(file.personas[0]!, 'busy_send_timing') }
     return file
   }
 
@@ -403,7 +505,7 @@ describe.each(['strict', 'open'] as const)('Agent service classification in %s m
       ? { agent: CLAUDE_PROFILE.agent }
       : { agent: CODEX_PROFILE.agent, ...(kind === 'Codex folder' ? { codex_home: join(root, 'changed-account') } : {}) })
     const plan = planBetween(before, after)
-    const own = kind === 'Codex folder' ? ['codex_home'] : [kind === 'to Codex' ? 'codex_home' : 'claude_config_dir', 'agent']
+    const own = kind === 'Codex folder' ? ['codex_home'] : [kind === 'to Codex' ? 'codex_home' : 'claude_config_dir', 'agent', 'agent_delivery']
     expect(classesOf(plan)).toEqual(classes({ nextLaunch: [['alpha', own]] }))
     expect(changePlanCounts(plan)).toEqual({ added: 0, removed: 0, destructive: 0, inPlace: 1, credentials: 0, settings: 0 })
     const inputs = applyStepInputs(plan, parse(before), parse(after))

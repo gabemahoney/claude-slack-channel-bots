@@ -17,14 +17,10 @@ A fresh write needs an active current persona session and verified public or pri
 
 A successful durable application shares the [order of confirmed operator assignments](channel-modes.md#delivery-values-in-both-modes): the later success wins. It gets one assignment position and one `persona-channel-delivery-set` log line, without editing `config.json` or consuming pending operator intent. Its retained result separates the original saved/effective choice and restrictions from current facts, which may reflect a later choice or be unavailable; history never overwrites that later choice.
 
-Pending, proven not-applied and unresolved outcomes differ, and an unknown retry cannot write or prove the state unchanged. See [tool outcomes and recovery](../skills/debug-slack-channel-bots/SKILL.md#persona-channel-delivery-set).
-
-The following target rules apply to the five Slack tools. Only `reply` takes a user ID; the other four need a channel or DM conversation ID. When `dm.enabled` ([Persona fields](configuration.md#persona-fields)) is `false`, the persona has no DM target in either mode: no tool can post in, read or open a DM.
+Pending, proven not-applied and unresolved outcomes differ, and an unknown retry cannot write or prove the state unchanged. See [tool outcomes and recovery](../skills/debug-slack-channel-bots/SKILL.md#persona-channel-delivery-set). The following target rules apply to the five Slack tools. Only `reply` takes a user ID; the other four need a channel or DM conversation ID. When `dm.enabled` ([Persona fields](configuration.md#persona-fields)) is `false`, the persona has no DM target in either mode: no tool can post in, read or open a DM.
 
 - **In strict mode,** a tool call with any other target, a channel the persona isn't configured into included, is refused with a tool error naming the persona and the target, and nothing is sent to Slack. Configured scope means a current non-off shared entry; off, removed and unresolved targets are refused before Slack.
 - **In open mode,** a target that is neither a channel ID nor an allowed DM target is refused before any Slack call, with a tool error naming the persona and the target. Any other channel target goes to Slack, which decides: Slack's refusal, for example `not_in_channel` for a channel the persona's app is not in, reaches the persona as a tool error naming the persona, the channel and Slack's error code.
-
-Known limits of the open-mode targets:
 
 - For a tool call, CSCB makes no Slack call to learn whether a channel holds the persona's app, is externally shared or is a group DM. So in open mode it refuses no post, read, reaction or edit in an externally shared channel that the app belongs to, although open mode never delivers a message from such a channel.
 - The same holds in a group DM the app belongs to, except that Slack refuses reads there: the app has no `mpim:history` scope.
@@ -36,9 +32,7 @@ For Claude personas: On a host whose Claude Code permission settings don't allow
 
 ## Interject
 
-POST to `/interject` to store a message for a configured persona from localhost. The message is queued only for the named persona, including while it is down. Each request is an independent queued item, even with identical sender and text; requests are never merged or deduplicated. Only requests from `127.0.0.1` or `::1` are accepted — external callers are rejected with 403. The bot sees it as described in [How a persona receives messages](#how-a-persona-receives-messages); this input never arms a Slack reply reminder.
-
-An injected message carries no Slack conversation; say in its text where to post any Slack reply. For recurring prompts, prefer the built-in [Scheduled Prompts](scheduled-prompts.md#scheduled-prompts-cscb_cron) to a host `cron` job calling this endpoint.
+POST to `/interject` to store a message for a configured persona from localhost. The message is queued only for the named persona, including while it is down. Each request is an independent queued item, even with identical sender and text; requests are never merged or deduplicated. Only requests from `127.0.0.1` or `::1` are accepted — external callers are rejected with 403. The bot sees it as described in [How a persona receives messages](#how-a-persona-receives-messages); this input never arms a Slack reply reminder. An injected message carries no Slack conversation; say in its text where to post any Slack reply. For recurring prompts, prefer the built-in [Scheduled Prompts](scheduled-prompts.md#scheduled-prompts-cscb_cron) to a host `cron` job calling this endpoint.
 
 ```sh
 curl -X POST http://localhost:<port>/interject -H "Content-Type: application/json" -d '{"persona": "planner", "message": "Hello from a script", "sender": "my-cron-job"}'
@@ -78,7 +72,7 @@ When a destination stays selected after the persona leaves its channel is in [Pe
 
 ### Slack app prerequisites
 
-Each persona's Slack app must have **interactivity enabled** with **Socket Mode** as the delivery method. In each app's config, open **Interactivity & Shortcuts** → toggle **Interactivity** on. No Request URL is needed; Socket Mode delivers interaction payloads over the existing socket. This is included automatically for an app created from `slack-app-manifest.yml`.
+Each persona's Slack app must have **interactivity enabled** with **Socket Mode** as the delivery method. This is included automatically for an app created from `slack-app-manifest.yml`. For an existing app, use the coding agent's [manifest export/update path](../skills/setup-slack-channel-bots/SKILL.md#update-and-reinstall-an-existing-app); the manual fallback is **Interactivity & Shortcuts** → toggle **Interactivity** on and enable **Socket Mode**. No Request URL is needed; Socket Mode delivers interaction payloads over the existing socket.
 
 ### AskUserQuestion
 
@@ -86,9 +80,7 @@ Fresh or reuse Claude launches deny `AskUserQuestion` through the agent-director
 
 ### Memory-directory reads
 
-Each fresh or reuse Claude launch saves one `Read(//<config-dir>/projects/*/memory/**)` allowance for its own `claude_config_dir`, else the top-level one, else `~/.claude`, subject to deny rules and managed restrictions; resume retains it. Personas using that directory share its notes, while reads from another directory use the permission relay. A confirmed `claude_config_dir` change gives only that persona the new directory's rule at its next launch.
-
-If a persona's config directory goes through a symlink (the path as written is not the directory's real path), it may be asked to approve reads of its own notes; no persona's rule covers another persona's notes then either. The rule is scoped to `projects/*/memory/**` only — never the config-dir root, which holds live credentials — so it never pre-authorizes credential reads.
+Each fresh or reuse Claude launch saves one `Read(//<config-dir>/projects/*/memory/**)` allowance for its own `claude_config_dir`, else the top-level one, else `~/.claude`, subject to deny rules and managed restrictions; resume retains it. Personas using that directory share its notes, while reads from another directory use the permission relay. A confirmed `claude_config_dir` change gives only that persona the new directory's rule at its next launch. See [memory-read permissions](../skills/debug-slack-channel-bots/SKILL.md#next-launch-and-server-wide-settings) for symlinks and the credential boundary.
 
 ---
 
@@ -101,48 +93,35 @@ approval_policy = "on-request"
 sandbox_mode = "workspace-write"
 ```
 
-CSCB leaves approval and sandbox policy to that configuration. `approval_policy = "never"` gives Codex no permission prompts, as `--dangerously-skip-permissions` does for Claude. Codex chooses which Slack tools need approval; `reply` is preapproved and never asks.
-
-CSCB runs personas in default collaboration mode. Each fresh or reuse Codex spawn disables `default_mode_request_user_input` and `send_message_to_user_async` and reads agent-director's `[defaults] disable_ask_user`. Literal `true` leaves synchronous-tool disabling to agent-director; otherwise, including absent, false or unusable settings, CSCB also sets `tools.experimental_request_user_input.enabled=false`.
-
-Resume keeps the Conversation's saved options while agent-director applies its current setting. A Conversation started with `disable_ask_user` true and resumed after it becomes false remains usable with its default-mode question tool off. Any surviving asynchronous message tool returns immediately without waiting at the terminal; questions to people go through Slack `reply`.
-
-Codex launches also disable goals, the startup update check and the rate-limit model nudge. Goals can start turns without delivered input; the dialogs interrupt unattended launch.
+CSCB leaves approval and sandbox policy to that configuration. `approval_policy = "never"` gives Codex no permission prompts, as `--dangerously-skip-permissions` does for Claude. Codex chooses which Slack tools need approval; `reply` is preapproved and never asks. Questions go through Slack `reply`; see [Codex setup and question controls](../skills/debug-slack-channel-bots/SKILL.md#codex-executable-and-sign-in).
 
 ### Instruction edits and resume
 
-CSCB sends the composed persona prompt as `developer_instructions`, added to Codex's base instructions. If that encoded launch argument, including its terminating NUL, exceeds 131,072 UTF-8 bytes, the launch uses the Tag Description alone and the generated persona prompt file holds that same text. The shared prompt file keeps its ordinary content; see the [prompt-file reference and overflow fix](../skills/debug-slack-channel-bots/SKILL.md#a-personas-prompt-file-cant-be-read-at-launch).
-
-Codex reads `AGENTS.md` itself, including the instruction file in its Agent Folder; CSCB does not pass, copy, generate or edit any Agent Instruction File. An `AGENTS.md` edit reaches Codex on cold resume. A CSCB Instructions edit reaches it only in its next fresh Conversation, because resume replays the stored `developer_instructions`, including any fallback. Reconnecting to an already running session is not a cold resume, and `fresh_system_prompt` applies only to Claude.
-
-Use the [prompt settings](configuration.md#persona-fields) and [fresh-Conversation procedure](../skills/debug-slack-channel-bots/SKILL.md#the-personas-own-file) for inline instruction edits; `clean_restart` alone can resume the existing Conversation. For Agent-switch and `port`/`bind` effects, see [Reload's next-launch and server-wide timing](reload.md#when-next-launch-and-server-wide-changes-take-effect): `clean_restart <bot>` applies a confirmed Agent switch immediately, while listener changes need a server restart.
+Codex reads `AGENTS.md` itself, including the instruction file in its Agent Folder; CSCB does not pass, copy, generate or edit any Agent Instruction File. An `AGENTS.md` edit reaches Codex on cold resume. A CSCB Instructions edit reaches it only in its [next fresh Conversation](../skills/debug-slack-channel-bots/SKILL.md#the-personas-own-file), because resume replays the stored `developer_instructions`, including any [oversize fallback](../skills/debug-slack-channel-bots/SKILL.md#a-personas-prompt-file-cant-be-read-at-launch). Reconnecting to an already running session is not a cold resume, and `fresh_system_prompt` applies only to Claude.
 
 ---
 
 ## How a persona receives messages
 
-CSCB stores accepted messages and Reaction Notices, then types their text into the bot’s terminal in a `<channel source="slack-channel-router" …>` tag. Every Slack message carries its sender’s ID; use the Operator Prompt File (`append_system_prompt_file`, the server-wide one or a persona's own) to say whose instructions to follow.
+CSCB stores accepted messages and Reaction Notices, then delivers their text in a `<channel source="slack-channel-router" …>` tag. Every Slack message carries its sender’s ID; use the Operator Prompt File (`append_system_prompt_file`, the server-wide one or a persona's own) to say whose instructions to follow. You can also put these instructions in the persona's Agent Instruction File (`CLAUDE.md` for Claude, `AGENTS.md` for Codex). The bot answers messages and asks people questions through `reply`, never at its terminal; [Reaction Notices](#reaction-notices) need no reply.
 
-You can also put these instructions in the persona's Agent Instruction File (`CLAUDE.md` for Claude, `AGENTS.md` for Codex). The bot answers messages and asks people questions through `reply`, never at its terminal; [Reaction Notices](#reaction-notices) need no reply.
+A Claude Bot's configured Agent Delivery is **Typed** (`typed`), where CSCB types the tagged text into the terminal as a person would, or **Busy Send** (`busy_send`), which uses busy send to hold messages and hand them over when the Bot is ready. A covered Busy Send Bot can receive tagged messages inside agent-director hook output or a task notification; Claude Code may show this as a hook error, with a heading such as `[agent-director: message 1 of 2]`. When the contents are CSCB `<channel>` tags, the bot is told to handle them as ordinary messages. Typed is needed where Busy Send is refused, such as InferenceHub/Bedrock. See the [`agent_delivery` field reference](configuration.md#persona-fields); it is separate from each channel entry's `delivery`, which selects which messages reach the persona.
 
-A message from Slack carries a `via` attribute that says how it reached the persona; an injected message (a scheduled prompt or an `/interject` message) carries no `via`. Which channels a persona serves, and at which delivery, depends on the channel mode (see [Channel modes](channel-modes.md#channel-modes)).
+Codex uses Typed and omits the Claude delivery settings. A confirmed Claude change between the two values begins at the Bot's next Launch, when CSCB starts or resumes it through agent-director; the current Launch keeps its value until then. The last confirmed choice wins, including a change back before Launch, and the Bot keeps its Conversation. After `reload-applied`, `claude-slack-channel-bots clean_restart <bot>` applies a delivery-only change at once; see [reload timing](reload.md#when-next-launch-and-server-wide-changes-take-effect).
 
-A received item is durably stored; delivered means its complete text is confirmed in the bot’s transcript, whose records confirm only that exact message, never whether the bot is idle. Delivery is at-least-once: an open, unconfirmed item is offered again, so the bot may see it more than once.
+A message from Slack carries a `via` attribute that says how it reached the persona; an injected message (a scheduled prompt or an `/interject` message) carries no `via`. Its free-form `user` label, even one starting with `cscb-cron:`, cannot make it look like a Slack message. Which channels a persona serves, and at which delivery, depends on the channel mode (see [Channel modes](channel-modes.md#channel-modes)).
 
-Each persona takes Slack messages, Reaction Notices, `/interject` and scheduled prompts in arrival order, with one item in flight; the next waits until the previous item is confirmed delivered, a Reaction Notice is excluded before delivery, or an operator stops an undeliverable head. That manual action keeps its text and attempts a *Message not delivered* notice; the queued reaction stays, with no delivered reaction or reply reminder.
+A received item is durably stored. For Typed, delivered means its complete text is confirmed in the bot's transcript; Busy Send uses each part's own agent-director hand-over result. Neither establishes whether the bot is idle or has replied. Delivery is at-least-once: an unconfirmed item may be offered again, so the bot may see it more than once.
 
-There is no age cutoff or automatic expiry. A thread reply can be held first, and gets its queued reaction only once released:
+Each persona queues Slack messages, Reaction Notices, `/interject` and scheduled prompts in arrival order. Typed Bots keep one item in flight until it is confirmed delivered. Busy Send Bots hand queued items to agent-director in order without waiting for earlier deliveries: a burst sent during a turn arrives together at the next main-agent tool boundary, or at turn end with `after_turn`, within agent-director's prompt-size limit. See [timing and delays](configuration.md#persona-fields).
 
-- **A reply racing the persona's own post** waits while one of its posts is pending, either in that thread or as a new channel message that may have started it. It waits up to 3 seconds for the post's answer, and everything behind it waits too. It is released when a post lands in that thread or the 3 seconds pass, and withdrawn, never delivered, when every post landed elsewhere or failed.
-- **A reply in a thread whose Thread Memory can't be read** waits while later items pass it, and is delivered only if the persona turns out to be in that thread. A racing reply waits this way instead of being withdrawn when its thread can't be read.
+Reaction Notice exclusion and withdrawal apply only before submission. Local abandonment stops CSCB’s delivery attempts, but an item agent-director may hold can still arrive; see [abandonment limits](cli.md#claude-slack-channel-bots-abandon-message-persona-ts) and [Message not delivered](../skills/debug-slack-channel-bots/SKILL.md#message-not-delivered).
 
-Each decision is saved before the affected reply moves on, and a failed save is retried. An unresolved Post Hold blocks every later item, and a restart releases it, including one whose decision wasn't saved yet. A Memory Hold lets later items pass and survives a restart until Thread Memory can be read (see [Thread Memory unreadable](../skills/debug-slack-channel-bots/SKILL.md#thread-memory-unreadable)).
+Queued work has no age cutoff or automatic expiry. Thread replies can wait for the persona's pending post (a Post Hold, blocking later items for up to 3 seconds) or unreadable Thread Memory (a Memory Hold, letting later items pass). Each decision is saved before release; Post Holds release on restart, while Memory Holds survive until Thread Memory can be read; see [hold resolution and recovery](../skills/debug-slack-channel-bots/SKILL.md#thread-memory-unreadable).
 
-Delivery keeps agent-director's `waiting`, permission and other safety guards; a refused key operation leaves the item queued for retry. A session running on Codex recovers its MCP session on its next MCP call after a stale-session refusal. CSCB continues eligible queued delivery without waiting for that connection, typing a reconnect or restarting solely for MCP.
+Delivery keeps agent-director's `waiting`, permission and other safety guards; a refused key operation leaves the item queued for retry. A session running on Codex recovers its MCP session on its next MCP call after a stale-session refusal. CSCB continues eligible queued delivery without waiting for that connection, typing a reconnect or restarting solely for MCP; see [Codex MCP recovery and connection notices](../skills/debug-slack-channel-bots/SKILL.md#codex-mcp-recovery).
 
-For a running Claude session, messages and Reaction Notices wait while MCP is disconnected, trigger CSCB's reconnect, and are delivered once connected again. The running session's Agent controls this, including after a configured switch that has not launched and after a server restart.
-
-A disconnected Codex session can raise a *Not connected* notice after consecutive health checks if a delivery has been confirmed since its last admitted connection. This reports unavailable replies and Slack tools; it does not stop eligible queued delivery. See [Codex MCP recovery](../skills/debug-slack-channel-bots/SKILL.md#codex-mcp-recovery).
+For a running Claude session, messages and Reaction Notices wait while MCP is disconnected and are delivered once connected. Typed delivery and terminal reconnect require agent-director’s `waiting` state. The running Agent controls this behavior, including after an unlaunched configuration switch or server restart.
 
 Ordinary Slack messages get two feedback stages: queued after durable storage (`beehive` by default), then delivered after the whole message is confirmed (`spinthinking` by default). CSCB removes queued before adding delivered; the first successful correlated reply or reaction clears the actual stage. The names are per persona: its own `queued_ack_reaction` and `ack_reaction`, else the server-wide ones; `false` on a persona entry turns that stage off for that persona; see [Acknowledgement reactions](server-settings.md#acknowledgement-reactions) for the custom-emoji prerequisite and tracking limits. Reaction Notices get neither stage.
 
@@ -186,7 +165,6 @@ A "Yes" in the Reminder column means [Slack reply reminders](#slack-reply-remind
 - **A persona never receives its own posts.**
 - **Slack redeliveries add no second queue item, including across server restarts.** Each accepted Slack message keeps its key for at least 24 hours after intake; the paired channel @mention adds no second item.
 - **In open mode, an @mention is delivered from its `message` event.** Of the two events Slack sends for a channel @mention, the `app_mention` event decides nothing and the `message` event carrying the same mention decides, so each @mention is delivered once, whichever event arrives first. An edit that adds a mention to an earlier message sends no new `message` event, so in open mode it is not delivered.
-- **A message without `via` is an injected prompt.** Its `user` label is free-form, so an `/interject` sender label, even one starting with `cscb-cron:`, cannot make it look like a Slack message.
 
 ---
 
@@ -214,14 +192,8 @@ You received a Slack message and you haven't replied. If you meant to answer in 
 
 There is at most one reminder per delivered Slack message, including across server restarts. Both Claude and Codex personas are covered, regardless of `claude_config_dir`; no `jq` installation is needed.
 
-Claude reminders require the `reply_tool_preallowed=1` agent-director label; conversations without it receive no new reminders. An existing label alone does not prove that the conversation's saved launch arguments include the reply allowance. Existing conversations and their saved arguments stay unchanged; each fresh or reuse launch passes the current rule in its own arguments, and existing conversations continue receiving ordinary messages.
-
-Only ordinary Slack message deliveries arm reminders; Reaction Notices, scheduled prompts, `/interject` messages and reminders themselves do not. A `reply` or `react` call by that persona suppresses the reminder even if posting fails or the call targets another conversation.
+Claude reminders require the `reply_tool_preallowed=1` agent-director label; conversations without it receive no new reminders. An existing label alone does not prove that the conversation's saved launch arguments include the reply allowance. Existing conversations and their saved arguments stay unchanged; each fresh or reuse launch passes the current rule in its own arguments, and existing conversations continue receiving ordinary messages. Only ordinary Slack message deliveries arm reminders; Reaction Notices, scheduled prompts, `/interject` messages and reminders themselves do not. A `reply` or `react` call by that persona suppresses the reminder even if posting fails or the call targets another conversation.
 
 ### Personas that answer without `reply` — opt them out
 
-A persona that answers only with `edit_message` or another service can receive a reminder after each Slack delivery. Set `stop_hook_bootstrap: false` in `config.json` on that persona, or at the top level for every persona without its own override; this compatibility setting defaults to `true`. A confirmed [reload](reload.md#reload) applies it immediately, independently even for personas sharing a config directory, and keeps the running session.
-
-### When it stays silent
-
-A first observation of `waiting` alone is insufficient; CSCB does not infer a missed transition. A changed session, a finished or missing row, or persona teardown cancels pending reminder checks; they expire 24 hours after delivery. Already queued reminders follow normal delivery, including after opting out; see [reminder diagnosis](../skills/debug-slack-channel-bots/SKILL.md#a-persona-isnt-reminded-to-reply-or-is-reminded-after-opting-out).
+A persona that answers only with `edit_message` or another service can receive a reminder after each Slack delivery. Set `stop_hook_bootstrap: false` in `config.json` on that persona, or at the top level for every persona without its own override; this compatibility setting defaults to `true`. A confirmed [reload](reload.md#reload) applies it immediately, independently even for personas sharing a config directory, and keeps the running session; [reminder diagnosis](../skills/debug-slack-channel-bots/SKILL.md#a-persona-isnt-reminded-to-reply-or-is-reminded-after-opting-out) explains reminders already queued before opting out.

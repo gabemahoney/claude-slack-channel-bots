@@ -1,7 +1,8 @@
 import { MCP_SERVER_NAME } from '../src/config.ts'
 import type { Client, GetResult } from 'agent-director'
 import { createDeliveryAdScope } from '../src/delivery-ad-scope.ts'
-import { refreshDeliveryTranscript } from '../src/session-manager.ts'
+import { COVERED_WAIT_TURN_RACED_LOG } from '../src/covered-delivery.ts'
+import { refreshDeliveryTranscript, applyDeliveryOwnRowRead, forgetLaunchCalls, handleDeliveryKeyError, recoverDeliveryGone, setDeliveryLifecycle, setDeliveryPersonaLookup } from '../src/session-manager.ts'
 /** production executor over a durable queue and real adapters.
  * Receipt permutations and gate lifecycle live in their
  * own suite. Every timestamp and retry is driven by the injected fake clock. */
@@ -11,12 +12,13 @@ import { readFileSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createDeliveryCallBudget, createDeliveryEngines, createDeliveryLifecycle, DELIVERY_MAX_AD_CALLS_PER_S, DELIVERY_ROW_POLL_MS, DeliveryBudgetWait, deliveryTextWasRefused, ENTER_DELAY_MS, NOT_NOW_RETRY_MS, RECEIPT_WAIT_MS, RETYPE_BACKOFF_MS, type DeliveryEngineDeps } from '../src/delivery-engine.ts'
-import { applyDeliveryOwnRowRead, forgetLaunchCalls, handleDeliveryKeyError, recoverDeliveryGone, setDeliveryLifecycle, setDeliveryPersonaLookup } from '../src/session-manager.ts'
+import { inspect } from 'node:util'
 import { LIVE_ROW_LAUNCH_REASON_KEEPS_CONVERSATION, LIVE_ROW_LAUNCH_RESUME, LIVE_ROW_OUTCOME_LAUNCHED } from '../src/live-row-sequence.ts'
 import { KILL_RETRY_TRIES } from '../src/kill-retry.ts'
 import { UNAVAILABLE_RETRY_MODE_PENDING_ONLY, UNAVAILABLE_RETRY_RUN_NOW_ARMED, UNAVAILABLE_RETRY_RUN_NOW_CLOSED, UNAVAILABLE_RETRY_RUN_NOW_RAN, UNAVAILABLE_RETRY_RUN_NOW_RUNNING, UNAVAILABLE_RETRY_STOP_ROW_LIVE, type UnavailableRetryController, type UnavailableRetryRunNowResult } from '../src/unavailable-retry.ts'
-import { cannedFindMissing, cannedStatusResult, cannedPermissionRequest, errCallTimeout, errConfigMalformed, errDialogMaybeOpen, errInstanceIdCollision, errInternal, errInvalidFlags, errPaneChanged, errRelayFallenBack, errSendKeysWhileRelayed, errSpawnNotFound, errSpawnNotInteractive, errSystemInstallDisappeared, errTmuxNotAvailable, errTmuxSendKeys, errTmuxSessionConflict, errTmuxUnresponsive, errUnusableName } from './test-helpers/agent-director-stub.ts'
+import { cannedFindMissing, cannedStatusResult, cannedPermissionRequest, errCallTimeout, errConfigMalformed, errDialogMaybeOpen, errInstanceIdCollision, errInternal, errInvalidFlags, errPaneChanged, errRelayFallenBack, errSendKeysWhileRelayed, errSpawnNotFound, errSpawnNotInteractive, errSubmissionUnconfirmed, errSystemInstallDisappeared, errTmuxNotAvailable, errTmuxSendKeys, errTmuxSessionConflict, errTmuxUnresponsive, errUnusableName, adShapedRow, cannedBusyResult, cannedDeliveryLookup, cannedGetResult, errCantSend, makeStubCallLog, makeStubClient, type StubClientOptions } from './test-helpers/agent-director-stub.ts'
 import { makeEngineHarness, type EngineHarness } from './test-helpers/delivery-engine.ts'
+import { makeCoveredAdSim } from './test-helpers/covered-ad-sim.ts'
 import { partialReceiptText, partialReceiptSuffix } from './test-helpers/partial-receipt.ts'
 import { noticedRecord, sentRecord, refusedRecord, deliveredRecord, fixedRecord, heldSlackInput, HOLD_FIELDS, memoryHold, injectedInput, makeQueue, postHold, reactionInput, readQueue, seedQueue, slackInput, unknownRootPostHold } from './test-helpers/delivery-queue.ts'
 import type { AcceptedRecord, HoldField, HoldOutcome, QueueRecord, ReactionAcceptedInput } from '../src/delivery-queue.ts'
@@ -27,9 +29,15 @@ import { assertNoLeak, BOT_TOKEN_PREFIX, fakeToken } from './test-helpers/creden
 import { makeRecoveryHarness, personaOf, personaRow, retryNow } from './test-helpers/recovery-harness.ts'
 import { balancedAfter, onlyCallArguments, stripComments } from './test-helpers/source-audit.ts'
 import { appendTranscript, codexPromptEntry, endedTurn, promptEntry, queueOperationEntry, replyEntry, writeTranscript } from './test-helpers/working-row-panes.ts'
+import { _buildReconnectSessionAdapter } from '../src/server.ts'
+import { getSessionByPersona, registerSession, unregisterSession } from '../src/registry.ts'
+import { getFailureCount, recordFailure } from '../src/backoff.ts'
+import { makeSessionServer, makeTransport } from './test-helpers/persona-routing-harness.ts'
+
+const legacyDiagnosticAudits: Array<() => void> = []
+afterEach(() => { for (const audit of legacyDiagnosticAudits.splice(0)) audit() })
 import { _resetRunningAgents, observeRunningAgentRow, recordRunningAgentLaunch, runningAgentOf, watchRunningAgentRows } from '../src/running-agent.ts'
 import { clearMcpDeliveryState, forgetMcpDeliveryState, hasDeliveryReceiptSinceMcpConnected, noteMcpConnected } from '../src/mcp-delivery-state.ts'
-import { errSubmissionUnconfirmed } from './test-helpers/agent-director-stub.ts'
 import { withOutageDetection } from '../src/outage-state.ts'
 import { refusePersona, requireSupportedPersona } from './test-helpers/persona-config.ts'
 import { createDeliveryReceiptReader } from '../src/delivery-receipt.ts'
@@ -370,6 +378,71 @@ describe('profile-aware disconnected delivery', () => {
   })
 })
 
+describe('b.aaa legacy preparation wake', () => {
+  test.each(['delayed preparation', 'plain after late preparation'] as const)('%s types immediately after in-run preparation', async scenario => {
+    const name = Promise.withResolvers<string>()
+    const h = await harness({ preparation: { resolveUserName: () => name.promise } })
+    const accepted = await h.queue.accept('alpha', slackInput())
+    if (accepted.status !== 'accepted') throw new Error('fixture Slack acceptance failed')
+    const prepare = h.preparation.prepare.bind(h.preparation), joinedAt: number[] = []
+    h.preparation.prepare = (key, item) => { joinedAt.push(h.clock.now()); return prepare(key, item) }
+    const preparing = h.preparation.prepare('alpha', accepted.item!)
+    // Delayed lookup joins an explicit run; ordinary intake's onPending wake
+    // alone starts the plain case before its late lookup/store completes.
+    const ticking = scenario === 'delayed preparation' ? h.tick() : undefined
+    await h.clock.advance(scenario === 'delayed preparation' ? 500 : 20)
+    expect(joinedAt).toEqual([0, scenario === 'delayed preparation' ? 0 : 1])
+    expect(h.queue.item('alpha', accepted.seq)!.fixed).toBeUndefined()
+    expect(h.textCalls()).toEqual([])
+    const preparedAt = h.clock.now()
+    name.resolve('sender')
+    await preparing
+    if (ticking) await ticking
+    await h.clock.flush()
+    const fixed = h.queue.item('alpha', accepted.seq)!.fixed!
+    // Let the old row poll fire too, so a failure reports the actual delay.
+    await h.clock.advance(DELIVERY_ROW_POLL_MS)
+    expect(h.textCalls()).toHaveLength(1)
+    expect(h.textCalls()[0]!.params.text).toBe(fixed.parts[0])
+    expect(h.textCalls()[0]!.at - preparedAt).toBe(0)
+    expect(h.errors).toEqual([])
+  })
+
+  test('same-run preparation preserves per-persona call counts and empty queues make no AD calls', async () => {
+    const name = Promise.withResolvers<string>()
+    const h = await harness({ keys: ['alpha', 'beta'], preparation: { resolveUserName: () => name.promise } })
+    for (const key of ['alpha', 'beta']) h.engine.wake(key)
+    await h.clock.advance(DELIVERY_ROW_POLL_MS * 2)
+    expect(h.calls).toEqual([])
+    for (const key of ['alpha', 'beta']) {
+      const accepted = await h.queue.accept(key, slackInput())
+      if (accepted.status !== 'accepted') throw new Error('fixture Slack acceptance failed')
+      void h.preparation.prepare(key, accepted.item!)
+    }
+    await h.clock.advance(500)
+    name.resolve('sender')
+    await h.clock.flush()
+    await h.clock.advance(DELIVERY_ROW_POLL_MS * 3)
+    for (const key of ['alpha', 'beta']) {
+      expect(h.queue.openCount(key)).toBe(0)
+      expect(h.textCalls(key)).toHaveLength(1)
+      expect(h.keyCalls(key).map(c => c.params.key ?? 'text')).toEqual(['text', 'Enter'])
+      // Unfixed baseline: four gets before text, two for Enter, one receipt
+      // read, and the two key calls. Preparation must add no calls.
+      expect(h.calls.filter(c => c.key === key).length).toBeLessThanOrEqual(9)
+      for (const c of h.calls.filter(c => c.key === key)) {
+        expect(h.calls.filter(x => x.key === key && x.at > c.at - 10000 && x.at <= c.at).length).toBeLessThanOrEqual(DELIVERY_MAX_AD_CALLS_PER_S * 10)
+      }
+    }
+    const calls = [...h.calls]
+    for (const key of ['alpha', 'beta']) h.engine.wake(key)
+    await h.clock.advance(RECEIPT_WAIT_MS)
+    expect(h.calls).toEqual(calls)
+    expect(h.clock.pending()).toEqual([])
+    expect(h.errors).toEqual([])
+  })
+})
+
 describe('b.6cg operator abandonment', () => {
   test('abandoning an earlier released Memory Hold preserves the other item in receipt wait', async () => {
     const h = await harness(); h.p().autoReceipt = false
@@ -406,7 +479,7 @@ describe('b.6cg operator abandonment', () => {
     expect(h.queue.item('alpha', held.seq!)).toEqual(hold)
     expect(h.queue.item('alpha', held.seq!)!.hold?.state).toBe('unresolved')
     expect(h.calls).toEqual(calls)
-    expect(await h.engine.abandonHead('alpha', held.seq!)).toBe('not-head')
+    expect(await h.engine.abandonHead('alpha', held.seq!)).toBe(kind === 'post' ? 'abandoned' : 'not-head')
   })
 
   test('last-item abandonment retires on clock timers alone and releases deferred reconnect', async () => {
@@ -827,6 +900,42 @@ test('incremental policy inputs preserve ordered sends, refusal positions, unkno
   expect(h.errors).toEqual([])
   expect(h.calls).toEqual([])
   assertNoLeak([h.events, h.calls, h.errors, h.records(), h.records('beta')])
+})
+
+test('incremental policy projection includes each covered Pair, its refusal and completed part across rebuild', async () => {
+  const h = await harness()
+  h.p().up = false
+  const older = await hold(h)
+  const item = await h.accept('multipart', 'alpha', ['first', 'second'])
+  await h.accept('tail')
+  const submit = (part: number, attempt: number) => h.queue.append('alpha', { v: 1, kind: 'submitted', seq: item.accepted.seq,
+    part, attempt, at: h.clock.now(), caller_uuid: h.queue.callerUuid!(), delivery_request_id: `projection/${part}`,
+    instance_id: h.p().row.instance_id, session_id: h.p().row.session_id })
+  await submit(1, 1); await submit(2, 2); await h.tick()
+  const before = h.engine.snapshot('alpha')!
+  expect(before.p.sent).toHaveLength(2)
+  expect(before.p.sent).toMatchObject([{ item: 2, part: 1, attempt: 1 }, { item: 2, part: 2, attempt: 2 }])
+  expect(before.p.refused).toEqual([])
+  await h.queue.resolveHolds('alpha', [{ seq: older.accepted.seq, outcome: 'released', at: h.clock.now() }])
+  await h.tick()
+  expect(selectDeliveryTarget(h.engine.snapshot('alpha')!)).toEqual([2, 1])
+  await h.queue.append('alpha', { v: 1, kind: 'refused', seq: 2, attempt: 1, at: h.clock.now() })
+  await h.tick()
+  expect(h.engine.snapshot('alpha')!.p.sent).toMatchObject([{ item: 2, part: 2, attempt: 2 }])
+  expect(h.engine.snapshot('alpha')!.p.sent).toHaveLength(1)
+  expect(selectDeliveryTarget(h.engine.snapshot('alpha')!)).toEqual([2, 1])
+  await h.queue.append('alpha', { v: 1, kind: 'delivered', seq: 2, part: 2, at: h.clock.now(), receipt: { path: 'agent-director:get-delivery', uuid: 'projection/2' } })
+  await h.tick()
+  const final = h.engine.snapshot('alpha')!
+  expect(final.p.delivered).toEqual([[2, 2]])
+  expect(final.p.sent).toEqual([])
+  expect(selectDeliveryTarget(final)).toEqual([1, 1])
+  expect(before.p.refused).toEqual([])
+  await h.restartServer(); await h.tick()
+  expect(h.engine.snapshot('alpha')!.p).toEqual(final.p)
+  expect(h.calls).toEqual([])
+  expect(h.records().filter(r => r.kind === 'sent')).toEqual([])
+  expect(h.errors).toEqual([])
 })
 
 describe('Memory Hold delivery', () => {
@@ -1968,7 +2077,7 @@ describe('durable FIFO and send sequence', () => {
     const recovery = makeRecoveryHarness({ personas: [{ name: 'alpha', agent: 'codex' }], harnessNow: true, deliveryScope: scope })
     const h = await harness({
       configuredAgent: 'codex', row: { agent: 'claude' },
-      refreshTranscript: (key, client, beforeCall) => scope.run(key, client as Client, beforeCall, () => refreshDeliveryTranscript(key)),
+      refreshTranscript: (key, client, beforeCall, current) => scope.run(key, client as Client, beforeCall, () => refreshDeliveryTranscript(key, current)),
     })
     setDeliveryLifecycle(h.lifecycle)
     const p = h.p()
@@ -2299,7 +2408,6 @@ describe('fresh send guards', () => {
   test.each(['uuid', 'path-offset'] as const)('b.x4j partial diagnostic dedup uses %s and new-launch evidence can be reported', async identity => {
     const h = await harness(), p = h.p()
     p.autoReceipt = false
-    p.row.launch_started_at = new Date(h.clock.now()).toISOString()
     await h.accept(partialReceiptText)
     await h.tick(); await h.advance(ENTER_DELAY_MS + DELIVERY_ROW_POLL_MS)
     const fragment = promptEntry(partialReceiptSuffix)
@@ -2311,9 +2419,10 @@ describe('fresh send guards', () => {
       expectedBytes: Buffer.byteLength(partialReceiptText), receivedBytes: Buffer.byteLength(partialReceiptSuffix) }])
     expect(h.engine.status('alpha')?.partialReceipt).toEqual({ part: 1,
       expectedBytes: Buffer.byteLength(partialReceiptText), receivedBytes: Buffer.byteLength(partialReceiptSuffix) })
-    p.row.launch_started_at = new Date(h.clock.now()).toISOString()
+    p.row.state = 'pending'; p.row.launch_started_at = new Date(h.clock.now()).toISOString()
     await h.advance(DELIVERY_ROW_POLL_MS)
     expect(h.engine.status('alpha')?.partialReceipt).toBeUndefined()
+    p.row.state = 'waiting'; delete p.row.launch_started_at
     await h.until(() => h.textCalls().length === 2)
     await h.advance(ENTER_DELAY_MS + DELIVERY_ROW_POLL_MS)
     expect(partials()).toHaveLength(1) // Old file bytes cannot label the new send.
@@ -2634,6 +2743,170 @@ describe('per-keystroke refusal and storage recovery', () => {
     await start(h); await delivered(h)
     const texts = h.textCalls()
     for (let n = 1; n < texts.length; n++) expect(texts[n]!.at - texts[n - 1]!.at).toBeGreaterThanOrEqual(NOT_NOW_RETRY_MS[Math.min(n - 1, NOT_NOW_RETRY_MS.length - 1)]!)
+  })
+})
+
+describe('b.yqh validated not_started text retry', () => {
+  const noInput = { outcome: 'not_started', keys_sent: false, submission_confirmed: false, enter_may_have_been_sent: false }
+
+  test('one refusal retries after one row poll and re-reads AD before accepted text', async () => {
+    const h = await harness(); await h.accept()
+    let refused = false, refusalIndex = -1
+    h.p().keyHook = params => {
+      if (params.no_enter && !refused) {
+        refused = true; refusalIndex = h.calls.length - 1
+        return errSubmissionUnconfirmed(noInput)
+      }
+      return undefined
+    }
+    await start(h)
+    expect(h.records().filter(r => r.kind === 'refused')).toHaveLength(1)
+    await h.advance(DELIVERY_ROW_POLL_MS - 1)
+    expect(h.textCalls()).toHaveLength(1)
+    await delivered(h)
+    const [first, retry] = h.textCalls()
+    expect(h.textCalls()).toHaveLength(2)
+    const retryIndex = h.calls.indexOf(retry!)
+    expect(h.calls.slice(refusalIndex + 1, retryIndex).some(c => c.verb === 'get')).toBe(true)
+    expect(h.calls[retryIndex - 1]?.verb).toBe('get')
+    expect(retry!.at - first!.at).toBe(DELIVERY_ROW_POLL_MS)
+    expect(retry!.at - first!.at).toBeLessThan(NOT_NOW_RETRY_MS[0]!)
+  })
+
+  test('repeated refusals use one short retry then the first two ladder slots', async () => {
+    const h = await harness(); await h.accept()
+    let refusals = 3
+    h.p().keyHook = params => params.no_enter && refusals-- > 0 ? errSubmissionUnconfirmed(noInput) : undefined
+    await start(h); await delivered(h)
+    const texts = h.textCalls()
+    expect(texts).toHaveLength(4)
+    expect(texts.slice(1).map((call, n) => call.at - texts[n]!.at))
+      .toEqual([DELIVERY_ROW_POLL_MS, NOT_NOW_RETRY_MS[0]!, NOT_NOW_RETRY_MS[1]!])
+    expect(h.records().filter(r => r.kind === 'refused')).toHaveLength(3)
+  })
+
+  test('a refused class starts the ladder and a later not_started keeps its next slot', async () => {
+    const h = await harness(); await h.accept()
+    const refusals = [errDialogMaybeOpen(), errSubmissionUnconfirmed(noInput)]
+    h.p().keyHook = params => params.no_enter ? refusals.shift() : undefined
+    await start(h); await delivered(h)
+    const texts = h.textCalls()
+    expect(texts).toHaveLength(3)
+    expect(texts.slice(1).map((call, n) => call.at - texts[n]!.at))
+      .toEqual([NOT_NOW_RETRY_MS[0]!, NOT_NOW_RETRY_MS[1]!])
+    expect(h.records().filter(r => r.kind === 'refused')).toHaveLength(2)
+  })
+
+  test('accepted text restores the short retry for another refusal of the same item and part', async () => {
+    const h = await harness(); await h.accept()
+    h.p().autoReceipt = false
+    let calls = 0
+    h.p().keyHook = params => {
+      if (params.no_enter) {
+        calls++
+        if (calls === 1 || calls === 3) return errSubmissionUnconfirmed(noInput)
+        if (calls === 4) h.p().autoReceipt = true
+      }
+      return undefined
+    }
+    await start(h); await delivered(h)
+    const texts = h.textCalls()
+    expect(texts).toHaveLength(4)
+    expect(h.records().filter(r => r.kind === 'sent' && 'send_kind' in r && r.send_kind !== 'enter')
+      .map(r => [r.seq, 'part' in r ? r.part : undefined]))
+      .toEqual([[1, 1], [1, 1], [1, 1], [1, 1]])
+    // The missing receipt after the accepted text gets a recovery Enter
+    // before the later retype; neither Enter resets the text-refusal spell.
+    expect(h.keyCalls().map(c => c.params.no_enter ? 'text' : c.params.key))
+      .toEqual(['text', 'text', 'Enter', 'Enter', 'text', 'text', 'Enter'])
+    expect(texts[3]!.at - texts[2]!.at).toBe(DELIVERY_ROW_POLL_MS)
+    expect(h.records().filter(r => r.kind === 'refused')).toHaveLength(2)
+  })
+
+  test('new target restores the short retry for the next item without accepted text', async () => {
+    const h = await harness()
+    const first = await h.accept('first'); await h.accept('next')
+    const refused = new Set<string>()
+    h.p().keyHook = params => {
+      if (params.no_enter && !refused.has(params.text!)) {
+        refused.add(params.text!)
+        return errSubmissionUnconfirmed(noInput)
+      }
+      return undefined
+    }
+    await start(h)
+    expect(h.textCalls().map(c => c.params.text)).toEqual(['first'])
+    expect(h.records().filter(r => r.kind === 'refused')).toHaveLength(1)
+    // Supply the durable queue transition directly: abandonHead has its own
+    // reset, which would hide a missing reset in new-target observation.
+    expect(await h.queue.abandon('alpha', first.accepted.seq, h.clock.now())).toBe('abandoned')
+    await h.tick(); await delivered(h)
+    expect(h.textCalls().map(c => c.params.text)).toEqual(['first', 'next', 'next'])
+    expect(h.keyCalls().filter(c => c.params.key === 'Enter')).toHaveLength(1)
+    expect(h.events.filter(e => e.type === 'input-target-changed').map(e => [e.seq, e.part]))
+      .toEqual([[1, 1], [2, 1]])
+    expect(h.textCalls()[2]!.at - h.textCalls()[1]!.at).toBe(DELIVERY_ROW_POLL_MS)
+    expect(h.queue.item('alpha', 1)!.abandoned).toBeDefined()
+    expect(h.queue.item('alpha', 2)!.delivered).toBe(true)
+  })
+
+  test('observeLaunch restores the short retry on the same target without accepted text', async () => {
+    const h = await harness(); await h.accept()
+    let refusals = 2
+    h.p().keyHook = params => params.no_enter && refusals-- > 0 ? errSubmissionUnconfirmed(noInput) : undefined
+    await start(h)
+    expect(h.textCalls()).toHaveLength(1)
+    expect(h.records().filter(r => r.kind === 'refused')).toHaveLength(1)
+    const session = h.p().row.session_id
+    h.p().row.state = 'pending'
+    await h.advance(DELIVERY_ROW_POLL_MS)
+    expect(h.keyCalls()).toHaveLength(1)
+    h.p().row.state = 'waiting'
+    await h.tick(); await delivered(h)
+    expect(h.p().row.session_id).toBe(session)
+    expect(h.events.filter(e => e.type === 'input-target-changed').map(e => [e.seq, e.part])).toEqual([[1, 1]])
+    expect(h.textCalls()).toHaveLength(3)
+    expect(h.keyCalls().filter(c => c.params.key === 'Enter')).toHaveLength(1)
+    expect(h.textCalls()[2]!.at - h.textCalls()[1]!.at).toBe(DELIVERY_ROW_POLL_MS)
+    expect(h.records().filter(r => r.kind === 'refused')).toHaveLength(2)
+  })
+
+  test('ordinary wakes and working-to-waiting reads preserve the used allowance during a refusal spell', async () => {
+    const h = await harness(); await h.accept()
+    let refusals = 3
+    h.p().keyHook = params => params.no_enter && refusals-- > 0 ? errSubmissionUnconfirmed(noInput) : undefined
+    await start(h)
+    for (let n = 0; n < 3; n++) { h.engine.wake('alpha'); await h.tick() }
+    expect(h.textCalls()).toHaveLength(1)
+    h.p().row.state = 'working'
+    await h.advance(DELIVERY_ROW_POLL_MS * 2)
+    expect(h.textCalls()).toHaveLength(1)
+    h.p().row.state = 'waiting'
+    await h.tick(); await delivered(h)
+    const texts = h.textCalls()
+    expect(texts).toHaveLength(4)
+    expect(texts.slice(2).map((call, n) => call.at - texts[n + 1]!.at))
+      .toEqual([NOT_NOW_RETRY_MS[0]!, NOT_NOW_RETRY_MS[1]!])
+    expect(h.events.filter(e => e.type === 'input-target-changed').map(e => [e.seq, e.part])).toEqual([[1, 1]])
+    expect(h.keyCalls().filter(c => c.params.key === 'Enter')).toHaveLength(1)
+    expect(h.records().filter(r => r.kind === 'refused')).toHaveLength(3)
+  })
+
+  test.each([
+    ['keys_sent true', { ...noInput, keys_sent: true }],
+    ['Enter may have been sent', { ...noInput, enter_may_have_been_sent: true }],
+  ] as const)('unvalidated not_started with %s retains custody without a short retry', async (_label, details) => {
+    const h = await harness(); await h.accept()
+    h.p().keyHook = params => params.no_enter ? errSubmissionUnconfirmed(details) : undefined
+    await start(h)
+    await h.advance(DELIVERY_ROW_POLL_MS)
+    expect(h.keyCalls()).toHaveLength(1)
+    await h.advance(RECEIPT_WAIT_MS + Math.max(...NOT_NOW_RETRY_MS, ...RETYPE_BACKOFF_MS))
+    expect(h.keyCalls()).toHaveLength(1)
+    expect(h.records().filter(r => r.kind === 'refused')).toEqual([])
+    expect(h.records().filter(r => r.kind === 'submission-blocked')).toHaveLength(1)
+    expect(h.events.filter(e => e.type === 'input-refused')).toEqual([])
+    expect(h.queue.openCount('alpha')).toBe(1)
   })
 })
 
@@ -3152,6 +3425,197 @@ describe('disconnected delivery draft is recovered before reconnect control text
 })
 
 
+describe('b.ehz typed deferred reconnect through the real adapter', () => {
+  async function fixture(owner: 'engine' | 'lifecycle timer') {
+    const scope = createDeliveryAdScope()
+    const recovery = makeRecoveryHarness({ personas: [{ name: 'alpha' }], harnessNow: true, deliveryScope: scope,
+      healthCheckInterval: 0, sessionRestartDelay: 0 })
+    const key = recovery.keys[0]!, persona = personaOf(recovery, key)
+    const attempts: Array<{ started: number; finished: number; result: unknown }> = []
+    const clientRequests: number[] = []
+    let beforeClient: (() => void) | undefined
+    const adapter = _buildReconnectSessionAdapter(k => k === key ? persona : undefined,
+      k => recovery.latch.isLatched(k), k => k === key ? persona : undefined, { noNotice: true })
+    const h = await makeEngineHarness({ keys: [key], clock: recovery.clock,
+      clientFor: async k => { clientRequests.push(recovery.clock.now()); beforeClient?.(); return h.client(k) },
+      reconnect: (k, client, beforeCall) => scope.run(k, client as Client, beforeCall, async () => {
+        const started = h.clock.now(), result = await adapter(k)
+        attempts.push({ started, finished: h.clock.now(), result })
+        // main() escalates only an object verdict from this callback.
+        if (typeof result === 'object') h.restarts.push({ key: k, cwd: persona.working_directory })
+      }),
+    })
+    setDeliveryLifecycle(h.lifecycle)
+    setDeliveryPersonaLookup(k => k === key ? persona : undefined, () => recovery.config)
+    const p = h.p(key)
+    p.row = personaRow(recovery, key, { state: 'waiting', relay_mode: 'on', busy_send: 'not_covered',
+      session_id: p.row.session_id, jsonl_path: p.path, transcript_status: 'present' })
+    p.row.labels = { ...p.row.labels, tag_prompt: '1' }
+    // This timer-only seam starts after an existing own-row observation.
+    observeRunningAgentRow(key, p.row)
+    const prior = registerSession(persona.working_directory, key, makeTransport('typed-prior'), makeSessionServer([]))
+    prior.connected = false; p.connected = false
+    const command = `/mcp reconnect ${MCP_SERVER_NAME}`
+    const reconnectKeys = () => h.keyCalls(key).filter(c => c.params.text === command || c.params.key === 'Enter')
+    async function advanceUntil(predicate: () => boolean) {
+      // An observation ceiling, deliberately beyond the proposed 10 s confirmation
+      // wait plus both retry waits. No dependency on a not-yet-exported constant.
+      for (let turn = 0; !predicate() && turn < 100; turn++) await h.clock.advance(DELIVERY_ROW_POLL_MS / 2)
+      expect(predicate()).toBe(true)
+    }
+    function noRestart() {
+      expect(recovery.config.health_check_interval).toBe(0)
+      expect(h.restarts).toEqual([])
+      expect(recovery.triggers).toEqual([])
+      expect(recovery.attempts).toEqual([])
+      expect(recovery.notices).toEqual([])
+      expect(recovery.stub.calls.sendKeysCalls).toEqual([]) // delivery's isolated client owns the keys
+      expect(recovery.stub.calls.killCalls).toEqual([])
+      expect(recovery.stub.calls.spawnCalls).toEqual([])
+      expect(recovery.stub.calls.resumeCalls).toEqual([])
+      expect(recovery.stub.calls.findMissingCalls).toEqual([])
+      expect(h.calls.filter(c => c.verb === 'read-pane')).toEqual([])
+      expect(getFailureCount(key)).toBe(0)
+      expect(h.errors).toEqual([])
+      assertNoLeak({ calls: h.calls, events: h.events, errors: h.errors, recovery: recovery.captured(), attempts })
+    }
+    async function startReconnect() {
+      if (owner === 'engine') await h.accept('queued while disconnected', key)
+      h.engine.wake(key); await h.clock.flush()
+      expect(h.engine.running(key)).toBe(owner === 'engine')
+      h.lifecycle.defer(key)
+      await h.clock.advance(NOT_NOW_RETRY_MS[0] - 1)
+      expect(reconnectKeys()).toEqual([])
+      await advanceUntil(() => h.keyCalls(key).some(c => c.params.key === 'Enter'))
+    }
+    return { h, key, prior, command, attempts, reconnectKeys, advanceUntil, noRestart, startReconnect, recovery, clientRequests,
+      beforeClient(callback: () => void) { beforeClient = callback },
+      connect() {
+        const fresh = registerSession(persona.working_directory, key, makeTransport('typed-fresh'), makeSessionServer([]))
+        p.connected = fresh.connected
+        return fresh
+      },
+      async cleanup() {
+        try { await h.cleanup() }
+        finally { setDeliveryLifecycle(undefined); setDeliveryPersonaLookup(() => undefined); unregisterSession(key); recovery.cleanup() }
+      },
+    }
+  }
+
+  test.each(['not up', 'not up during client creation', 'latched'] as const)(
+    'b.ehz round7: idle retry while %s retains its deferral without keys, then reconnects within one tick', async blocked => {
+      const f = await fixture('lifecycle timer'), { h, key } = f
+      const setUp = (up: boolean) => { h.p(key).up = up; f.recovery.setUp(key, up) }
+      try {
+        recordFailure(key)
+        const failures = getFailureCount(key)
+        if (blocked === 'not up') setUp(false)
+        if (blocked === 'latched') h.p(key).latched = true
+        if (blocked === 'not up during client creation') {
+          let dropped = false
+          f.beforeClient(() => { if (!dropped) { dropped = true; setUp(false) } })
+        }
+        h.lifecycle.defer(key)
+        for (let tick = 1; tick <= 3; tick++) {
+          await h.clock.advance(NOT_NOW_RETRY_MS[0])
+          expect(h.clock.now()).toBe(tick * NOT_NOW_RETRY_MS[0])
+          expect(h.engine.running(key)).toBe(false)
+          expect(h.keyCalls(key)).toEqual([])
+          expect(f.attempts).toEqual([])
+          expect(h.lifecycle.deferred(key)).toEqual({ due: false })
+          expect(h.lifecycle.owner(key)).toBe('free')
+          expect(getFailureCount(key)).toBe(failures)
+        }
+        expect(f.clientRequests).toHaveLength(blocked === 'not up during client creation' ? 1 : 0)
+
+        // Recover halfway between ticks; both text and the separate Enter
+        // must fit within the next retry interval from this transition.
+        await h.clock.advance(NOT_NOW_RETRY_MS[0] / 2)
+        const upAt = h.clock.now(), nextTick = NOT_NOW_RETRY_MS[0] * 4
+        setUp(true); h.p(key).latched = false
+        h.p(key).keyHook = params => { if (params.key === 'Enter') f.connect(); return undefined }
+        await h.clock.advanceTo(nextTick - 1)
+        expect(h.keyCalls(key)).toEqual([])
+        await h.clock.advance(1)
+        expect(h.keyCalls(key).map(c => c.params.text ?? c.params.key)).toEqual([f.command])
+        expect(h.lifecycle.owner(key)).toBe('reconnect')
+        await h.clock.advance(ENTER_DELAY_MS)
+        expect(h.keyCalls(key).map(c => [c.at, c.params.text ?? c.params.key])).toEqual([
+          [nextTick, f.command], [nextTick + ENTER_DELAY_MS, 'Enter'],
+        ])
+        expect(h.keyCalls(key).at(-1)!.at - upAt).toBeLessThanOrEqual(NOT_NOW_RETRY_MS[0])
+        expect(f.attempts).toEqual([{ started: nextTick, finished: nextTick + ENTER_DELAY_MS, result: 'success' }])
+        expect(getSessionByPersona(key)?.connected).toBe(true)
+        expect(getSessionByPersona(key)).not.toBe(f.prior)
+        expect(h.lifecycle.deferred(key)).toBeUndefined()
+        expect(h.lifecycle.owner(key)).toBe('free')
+        expect(getFailureCount(key)).toBe(failures)
+        await h.clock.advance(NOT_NOW_RETRY_MS[0] * 2)
+        expect(f.attempts).toHaveLength(1)
+        expect([h.restarts, f.recovery.triggers, h.errors]).toEqual([[], [], []])
+        assertNoLeak({ calls: h.calls, events: h.events, attempts: f.attempts, recovery: f.recovery.captured() })
+      } finally { await f.cleanup() }
+    },
+  )
+
+  test.each(['engine', 'lifecycle timer'] as const)('%s: accepted reconnect keys without a fresh session retain the next retry', async owner => {
+    const f = await fixture(owner), { h, key } = f
+    try {
+      await f.startReconnect()
+      await f.advanceUntil(() => f.attempts.length === 1)
+      expect(f.reconnectKeys().map(c => c.params.text ?? c.params.key)).toEqual([f.command, 'Enter'])
+      expect(h.queue.openCount(key)).toBe(owner === 'engine' ? 1 : 0)
+      expect(h.events.filter(e => e.type === 'item-delivered')).toEqual([])
+      if (owner === 'engine') expect(h.records(key).filter(r => r.kind === 'sent' || r.kind === 'delivered')).toEqual([])
+      expect(getSessionByPersona(key)).toBe(f.prior)
+      expect(f.prior.connected).toBe(false)
+      f.noRestart()
+      const finished = f.attempts[0]!.finished
+      await h.clock.advanceTo(finished + NOT_NOW_RETRY_MS[0] - 1)
+      expect(f.reconnectKeys()).toHaveLength(2)
+      // Allow a normal engine poll and the separate text-to-Enter delay.
+      await h.clock.advance(1 + DELIVERY_ROW_POLL_MS * 2 + ENTER_DELAY_MS)
+      expect(f.reconnectKeys().map(c => c.params.text ?? c.params.key)).toEqual([f.command, 'Enter', f.command, 'Enter'])
+      expect(f.reconnectKeys()[2]!.at).toBeGreaterThanOrEqual(finished + NOT_NOW_RETRY_MS[0])
+      expect(f.attempts[0]!.result).toBe('transient')
+      expect(h.lifecycle.deferred(key)).toBeDefined()
+      expect(h.queue.openCount(key)).toBe(owner === 'engine' ? 1 : 0)
+      expect(h.events.filter(e => e.type === 'item-delivered')).toEqual([])
+      if (owner === 'engine') expect(h.records(key).filter(r => r.kind === 'sent' || r.kind === 'delivered')).toEqual([])
+      f.noRestart()
+    } finally { await f.cleanup() }
+  })
+
+  test.each(['engine', 'lifecycle timer'] as const)('%s: a fresh session during the first wait clears the retry and permits delivery', async owner => {
+    const f = await fixture(owner), { h, key } = f
+    try {
+      await f.startReconnect()
+      // The registration happens after Enter, while confirmation should still
+      // own the reconnect lease. Before the fix it has already reported success.
+      await h.clock.advance(DELIVERY_ROW_POLL_MS)
+      expect(h.events.filter(e => e.type === 'item-delivered')).toEqual([])
+      if (owner === 'engine') expect(h.records(key).filter(r => r.kind === 'sent' || r.kind === 'delivered')).toEqual([])
+      const fresh = f.connect()
+      expect(fresh).not.toBe(f.prior)
+      expect(getSessionByPersona(key)).toBe(fresh)
+      expect(fresh.connected).toBe(true)
+      await f.advanceUntil(() => f.attempts.length === 1)
+      expect(f.attempts[0]!.result).toBe('success')
+      expect(h.lifecycle.deferred(key)).toBeUndefined()
+      if (owner === 'lifecycle timer') await h.accept('queued while disconnected', key)
+      h.engine.wake(key)
+      await f.advanceUntil(() => h.queue.openCount(key) === 0)
+      expect(h.textCalls(key).map(c => c.params.text)).toEqual([f.command, 'queued while disconnected'])
+      expect(h.events.filter(e => e.type === 'item-delivered').map(e => e.seq)).toEqual([1])
+      await h.clock.advance(NOT_NOW_RETRY_MS[0] * 2)
+      expect(f.attempts).toHaveLength(1)
+      expect(h.lifecycle.deferred(key)).toBeUndefined()
+      expect(h.lifecycle.owner(key)).toBe('free')
+      f.noRestart()
+    } finally { await f.cleanup() }
+  })
+})
+
 test('a reconnect timer outlived by a six-second AD read resumes its retained command once and shuts down', async () => {
   const h = await harness()
   await h.accept('delivery before reconnect')
@@ -3210,7 +3674,6 @@ test('a reconnect timer outlived by a six-second AD read resumes its retained co
 
 // b.r6d: covered custody is independent of transcript receipts and raw keys.
 import { makeBusyHarness, type BusyHarness } from './test-helpers/busy-send.ts'
-import { cannedBusyResult, cannedDeliveryLookup, cannedGetResult, errCantSend, makeStubCallLog, makeStubClient } from './test-helpers/agent-director-stub.ts'
 const busyHarnesses: BusyHarness[] = []
 afterEach(async () => { for (const h of busyHarnesses.splice(0)) await h.cleanup() })
 async function busy(options: Parameters<typeof makeBusyHarness>[0] = {}) { const h = await makeBusyHarness(options); busyHarnesses.push(h); return h }
@@ -3287,7 +3750,7 @@ describe('b.r6d covered factory custody', () => {
     await h.advance(1); expect(reconnects).toBe(1)
     await h.advance(NOT_NOW_RETRY_MS[0] * 3); expect(reconnects).toBe(1)
     expect(h.queue.openCount('alpha')).toBe(2)
-    expect(h.records().filter(r => r.kind === 'submitted')).toHaveLength(1)
+    expect(h.records().filter(r => r.kind === 'submitted')).toHaveLength(2)
   })
 
   test('b.6hj disconnected covered FIFO does not send until reconnect restores MCP', async () => {
@@ -3314,12 +3777,12 @@ describe('b.r6d covered factory custody', () => {
     expect('launch_started_at' in h.row).toBe(false)
     expect(await h.step()).toBe('waiting')
     expect(h.calls.sendKeysCalls).toHaveLength(1)
-    expect(h.calls.sendKeysCalls[0]).toMatchObject({ instance_id: h.row.instance_id, send_mode: 'wait_turn' })
+    expect(h.calls.sendKeysCalls[0]).toMatchObject({ instance_id: h.row.instance_id, send_mode: 'steer_turn' })
     expect(h.intent()).toBeDefined()
     expect('launch_token' in h.intent()).toBe(false)
   })
 
-  test.each([undefined, 'not_covered'] as const)('coverage %s preserves the legacy dispatch without a submission', async coverage => {
+  test.each(['not_covered'] as const)('coverage %s preserves the legacy dispatch without a submission', async coverage => {
     const h = await busy(); h.row = { ...h.row, busy_send: coverage }
     expect(await h.step()).toBe('legacy')
     expect(h.calls.sendKeysCalls).toEqual([])
@@ -3335,7 +3798,7 @@ describe('b.r6d covered factory custody', () => {
     expect(await h.step()).toBe('waiting')
     const intent = h.intent()
     expect(h.calls.sendKeysCalls).toEqual([{ instance_id: h.row.instance_id, text: h.queue.item('alpha', h.seq)!.fixed!.parts[0],
-      send_mode: 'wait_turn', confirmed_delivery: true, caller_uuid: h.queue.callerUuid!(), delivery_request_id: intent.delivery_request_id }])
+      send_mode: 'steer_turn', confirmed_delivery: true, caller_uuid: h.queue.callerUuid!(), delivery_request_id: intent.delivery_request_id }])
     expect(intent.delivery_request_id).toBe('cscb/alpha/' + h.queue.item('alpha', h.seq)!.accepted.item_id + '/1')
     expect(h.calls.readPaneCalls).toEqual([])
     expect(h.completions).toBe(0)
@@ -3375,7 +3838,83 @@ describe('b.r6d covered factory custody', () => {
     expect(h.queue.openCount('alpha')).toBe(1)
     expect(h.completions).toBe(0)
     expect(h.notices).toEqual([])
-    if (reason === 'route_unavailable') { expect(h.infos).toEqual([h.module.COVERED_ROUTE_RECONNECT_LOG]); expect(h.logs).toEqual([]); assertNoLeak([h.infos, h.logs]) }
+    expect(h.infos).toEqual([
+      `covered-delivery-held: request=${intent.delivery_request_id} class=held reason=${reason} wait_reason=${reason}`,
+      ...(reason === 'route_unavailable' ? [h.module.COVERED_ROUTE_RECONNECT_LOG] : []),
+    ])
+    expect(h.logs).toEqual([]); assertNoLeak([h.infos, h.logs])
+  })
+
+  test('found non-final answers log each distinct class, reason and wait reason once per pair', async () => {
+    const h = await busy()
+    h.script.sendKeysError = errCallTimeout('send-keys')
+    await expect(h.step()).rejects.toThrow()
+    const intent = h.intent(), before = h.records()
+    const answer = cannedBusyResult({ class: 'held', reason: 'custody_retained', wait: { reason: 'turn_running', since: '' } })
+    const prefix = `covered-delivery-held: request=${intent.delivery_request_id}`
+    for (const change of [{}, {}, { wait: { reason: 'launch_ended', since: '' } }, { class: 'queued' as const },
+      { reason: 'queue_pending' }, { wait: { reason: 'launch_ended', since: 'changed timestamp only' } }]) {
+      Object.assign(answer, change)
+      h.script.getDeliveryResult = cannedDeliveryLookup(answer)
+      await h.advance(); expect(await h.step()).toBe('waiting')
+    }
+    expect(h.infos).toEqual([
+      `${prefix} class=held reason=custody_retained wait_reason=turn_running`,
+      `${prefix} class=held reason=custody_retained wait_reason=launch_ended`,
+      `${prefix} class=queued reason=custody_retained wait_reason=launch_ended`,
+      `${prefix} class=queued reason=queue_pending wait_reason=launch_ended`,
+    ])
+    expect(h.records()).toEqual(before)
+    expect(h.calls.getDeliveryCalls).toEqual(Array(6).fill({ caller_uuid: intent.caller_uuid, delivery_request_id: intent.delivery_request_id }))
+    expect(h.calls.sendKeysCalls).toHaveLength(1)
+    expect(h.logs).toEqual([]); expect(h.notices).toEqual([]); expect(h.completions).toBe(0)
+  })
+
+  test.each([null, undefined])('found non-final answer without wait (%s) logs none', async wait => {
+    const h = await busy()
+    h.script.sendKeysError = errCallTimeout('send-keys')
+    await expect(h.step()).rejects.toThrow()
+    const answer = cannedBusyResult({ reason: 'custody_retained', wait: null })
+    if (wait === undefined) Reflect.deleteProperty(answer, 'wait')
+    h.script.getDeliveryResult = cannedDeliveryLookup(answer)
+    await h.advance(); expect(await h.step()).toBe('waiting')
+    expect(h.infos).toEqual([`covered-delivery-held: request=${h.intent().delivery_request_id} class=held reason=custody_retained wait_reason=none`])
+  })
+
+  test('found route_unavailable logs held before the existing reconnect line and request', async () => {
+    const h = await busy()
+    h.script.sendKeysError = errCallTimeout('send-keys')
+    await expect(h.step()).rejects.toThrow()
+    h.script.getDeliveryResult = cannedDeliveryLookup(cannedBusyResult({ reason: 'custody_retained', wait: { reason: 'route_unavailable', since: '' } }))
+    let reconnects = 0
+    const intent = h.intent()
+    for (let tick = 0; tick < 2; tick++) {
+      await h.advance()
+      expect(await h.step({ requestReconnect: (identity, session) => {
+        expect(h.infos).toEqual([
+          `covered-delivery-held: request=${intent.delivery_request_id} class=held reason=custody_retained wait_reason=route_unavailable`,
+          h.module.COVERED_ROUTE_RECONNECT_LOG,
+        ])
+        expect(identity).toBe(JSON.stringify([intent.caller_uuid, intent.delivery_request_id]))
+        expect(session).toBe(intent.session_id)
+        reconnects++
+      } })).toBe('waiting')
+    }
+    expect(reconnects).toBe(2)
+    expect(h.calls.sendKeysCalls).toHaveLength(1)
+    expect(h.logs).toEqual([]); expect(h.notices).toEqual([])
+  })
+
+  test('held log builder escapes AD metadata and request controls into one unambiguous line', async () => {
+    const h = await busy()
+    expect(h.module.buildCoveredDeliveryHeldLog('request\n\r\t\u001b\u007f\u0085\u2028\u202e',
+      { class: 'queued', reason: 'reason\n class=forged', wait: { reason: 'wait\\value', since: '' } })).toBe(
+      'covered-delivery-held: request=request\\u000a\\u000d\\u0009\\u001b\\u007f\\u0085\\u2028\\u202e class=queued reason=reason\\u000a\\u0020class\\u003dforged wait_reason=wait\\u005cvalue')
+    h.script.sendKeysError = errCallTimeout('send-keys')
+    await expect(h.step()).rejects.toThrow()
+    h.script.getDeliveryResult = cannedDeliveryLookup(cannedBusyResult({ reason: 'reason\n\r\u001b', wait: { reason: 'wait\u0085\u2028', since: '' } }))
+    await h.advance(); expect(await h.step()).toBe('waiting')
+    expect(h.infos).toEqual([`covered-delivery-held: request=${h.intent().delivery_request_id} class=held reason=reason\\u000a\\u000d\\u001b wait_reason=wait\\u0085\\u2028`])
   })
   test.each(['queued', 'sent_unconfirmed'] as const)('non-Final %s is custody, never a receipt', async klass => {
     const h = await busy(); h.script.sendKeysResult = cannedBusyResult({ class: klass })
@@ -3428,6 +3967,7 @@ describe('b.r6d covered factory custody', () => {
       expect(h.notices).toHaveLength(1)
     } else expect(h.records().at(-1)).toMatchObject({ kind: 'delivered', ad: { launch_token: 'launch-a', session_id: 'session' } })
     expect(h.calls.sendKeysCalls).toHaveLength(1)
+    expect(h.infos.filter(line => line.startsWith('covered-delivery-held:'))).toEqual([])
   })
 
   test.each(['record_deleted', 'conversation_replaced'])('Final safe not_started/%s retries only after 60 seconds with a new ID', async reason => {
@@ -3440,6 +3980,7 @@ describe('b.r6d covered factory custody', () => {
     expect(h.calls.sendKeysCalls).toHaveLength(2)
     expect(h.calls.sendKeysCalls[1]!.delivery_request_id).not.toBe(first.delivery_request_id)
     expect(h.calls.sendKeysCalls[1]!.caller_uuid).toBe(first.caller_uuid)
+    expect(h.infos).toEqual([])
   })
   test.each([
     { resend_safe: false, retry_with: 'new_id' },
@@ -3499,9 +4040,12 @@ describe('b.r6d covered factory custody', () => {
     if (verb === 'send-keys') h.script.sendKeysError = errInvalidFlags(verb)
     else { await h.step(); await h.advance(); h.script.getDeliveryError = errInvalidFlags(verb) }
     expect(await h.step()).toBe('blocked')
+    expect(h.notices).toHaveLength(1)
     h.resetAdapter(); await h.advance(600000); expect(await h.step()).toBe('blocked')
     expect(h.calls.sendKeysCalls).toHaveLength(1)
-    expect(h.notices).toHaveLength(1)
+    expect(h.notices).toHaveLength(2)
+    expect(h.notices[1]).toEqual(h.notices[0])
+    await h.step(); expect(h.notices).toHaveLength(2)
     expect(h.logs.join()).toContain('CSCB bug: malformed covered')
   })
   test.each(['unknown', 'retention_expired'] as const)('%s lookup remains lookup-only through restart and capability loss', async lookup => {
@@ -3565,12 +4109,12 @@ describe('b.r6d regression: production engine path selection', () => {
         row.busy_send = 'not_covered'
         throw errCantSend({ reason: 'agent_not_covered', resend_safe: true, retry_with: 'new_send' })
       }
+      if (mode === 'coverage-change') row.busy_send = 'not_covered'
       return cannedBusyResult({ class: 'delivered_confirmed', final: true, reason: 'confirmed', wait: null })
     }
     const item = await h.accept('firstsecond', 'alpha', ['first', 'second'])
     await h.tick()
     expect(h.queue.item('alpha', item.accepted.seq)!.records.some(r => r.kind === 'delivered' && r.part === 1)).toBe(true)
-    if (mode === 'coverage-change') row.busy_send = 'not_covered'
     await h.until(() => h.queue.item('alpha', item.accepted.seq)!.delivered)
     expect(coveredTexts).toEqual(mode === 'safe-refusal' ? ['first', 'second'] : ['first'])
     expect(h.textCalls().map(call => call.params.text)).toEqual(['second'])
@@ -3581,7 +4125,7 @@ describe('b.r6d regression: production engine path selection', () => {
   test('b.r6d C2 unresolved covered custody still prevents raw replay and FIFO overtaking', async () => {
     const h = await harness(), client = h.client(), covered: string[] = []
     h.p().row.busy_send = 'covered'
-    client.sendKeys = async params => { covered.push(params.text!); return cannedBusyResult() }
+    client.sendKeys = async params => { covered.push(params.text!); throw errCallTimeout('send-keys') }
     client.getDelivery = async () => cannedDeliveryLookup(null, 'unknown')
     await h.accept('first'); await h.accept('second')
     await h.tick(); h.p().row.busy_send = 'not_covered'
@@ -3589,7 +4133,7 @@ describe('b.r6d regression: production engine path selection', () => {
     expect(covered).toEqual(['first']); expect(h.queue.openCount('alpha')).toBe(2)
     expect(h.records().some(r => r.kind === 'delivered')).toBe(false)
   })
-  test.each([undefined, 'not_covered', 'covered'] as const)('fresh get busy_send=%s selects the appropriate transport', async coverage => {
+  test.each(['not_covered', 'covered'] as const)('fresh get busy_send=%s selects the appropriate transport', async coverage => {
     const calls = makeStubCallLog()
     const script = { ...calls, sendKeysResult: cannedBusyResult() }
     const client = makeStubClient(script)
@@ -3599,8 +4143,8 @@ describe('b.r6d regression: production engine path selection', () => {
     await h.accept('original bytes')
     await h.tick()
     if (coverage === 'covered') {
-      expect(calls.sendKeysCalls[0]).toMatchObject({ send_mode: 'wait_turn', confirmed_delivery: true })
-      expect(calls.sendKeysCalls).toEqual([{ instance_id: row.instance_id, text: 'original bytes', send_mode: 'wait_turn', confirmed_delivery: true,
+      expect(calls.sendKeysCalls[0]).toMatchObject({ send_mode: 'steer_turn', confirmed_delivery: true })
+      expect(calls.sendKeysCalls).toEqual([{ instance_id: row.instance_id, text: 'original bytes', send_mode: 'steer_turn', confirmed_delivery: true,
         caller_uuid: h.queue.callerUuid!(), delivery_request_id: 'cscb/alpha/' + h.queue.item('alpha', 1)!.accepted.item_id + '/1' }])
       expect(h.records().some(r => r.kind === 'submitted')).toBe(true)
       expect(h.queue.openCount('alpha')).toBe(1)
@@ -3870,7 +4414,7 @@ describe('b.b7m unknown covered delivery recovery', () => {
     expect(h.calls.getDeliveryCalls).toHaveLength(2)
     expect(h.records().filter(r => r.kind === 'refused')).toEqual([])
   })
-  test('U7 a new head resets the same-pair repeat budget', async () => {
+  test('U7 a genuinely new Pair starts its own same-pair repeat allowance', async () => {
     const h = await uncertain()
     h.script.sendKeysError = errCallTimeout('send-keys')
     for (const delay of NOT_NOW_RETRY_MS) { await expect(h.step()).rejects.toThrow(); await h.advance(delay) }
@@ -3887,6 +4431,32 @@ describe('b.b7m unknown covered delivery recovery', () => {
     await h.advance(); expect(await stepNext()).toBe('delivered')
     expect(h.calls.sendKeysCalls.slice(-2).map(p => p.delivery_request_id)).toEqual(Array(2).fill(h.calls.sendKeysCalls.at(-1)!.delivery_request_id))
     expect(h.queue.openCount('alpha')).toBe(0)
+  })
+  test('U7 observing another gated target does not reset an unresolved Pair repeat deadline or spent allowance', async () => {
+    const h = await uncertain()
+    h.script.sendKeysError = errCallTimeout('send-keys')
+    const next = await h.queue.accept('alpha', injectedInput({ text: 'other target' }))
+    if (next.status !== 'accepted') throw new Error('accept failed')
+    await h.queue.append('alpha', { v: 1, kind: 'fixed', seq: next.seq, parts: ['other target'] })
+    const observeNext = () => h.step({ item: h.queue.item('alpha', next.seq)!, ready: () => false })
+    await expect(h.step()).rejects.toThrow()
+    const calls = h.calls.sendKeysCalls.length
+    await observeNext()
+    await h.advance(NOT_NOW_RETRY_MS[0] - 1)
+    expect(await h.step()).toBe('waiting')
+    expect(h.calls.sendKeysCalls).toHaveLength(calls)
+    await h.advance(1)
+    for (const delay of NOT_NOW_RETRY_MS.slice(1)) {
+      await expect(h.step()).rejects.toThrow()
+      await observeNext(); await h.advance(delay)
+    }
+    expect(await h.step()).toBe('waiting')
+    expect(h.calls.sendKeysCalls).toHaveLength(1 + h.module.COVERED_UNKNOWN_REPEAT_LIMIT)
+    await observeNext(); await h.advance(h.module.COVERED_DELIVERY_RETRY_MS)
+    expect(await h.step()).toBe('waiting')
+    expect(h.calls.sendKeysCalls).toHaveLength(1 + h.module.COVERED_UNKNOWN_REPEAT_LIMIT)
+    expect(h.notices).toHaveLength(1)
+    expect(h.calls.sendKeysCalls.every(p => p.delivery_request_id === h.intent().delivery_request_id)).toBe(true)
   })
 })
 
@@ -3988,6 +4558,605 @@ describe('b.r6d covered journal failure boundaries', () => {
   })
 })
 
+const LEGACY_RECEIPT_BODY_MARKER = 'synthetic-cy9-receipt-private-body'
+function auditLegacyDiagnostics(captured: unknown): void {
+  assertNoLeak(captured)
+  expect(inspect(captured, { depth: null })).not.toContain(LEGACY_RECEIPT_BODY_MARKER)
+}
+
+describe('b.cy9 legacy input at a covered Launch', () => {
+  async function legacy(session = 'old-session') {
+    const h = await busy({ input: slackInput({ text: `${LEGACY_RECEIPT_BODY_MARKER} M1` }) })
+    legacyDiagnosticAudits.push(() => auditLegacyDiagnostics({ logs: h.logs, infos: h.infos,
+      notices: h.noticeDetails.map(n => h.module.buildCoveredDeliveryBlockedNotice({ key: 'alpha' }, n.legacyTs, n.legacyHoldKind)) }))
+    await h.queue.append('alpha', { v: 1, kind: 'sent', seq: h.seq, attempt: 1, part: 1, send_kind: 'text', at: 1000,
+      session_id: session, transcript_path: '', transcript_size: 0 })
+    return h
+  }
+  test('different-session plain sent is released through the durable covered intent', async () => {
+    const h = await legacy()
+    h.script.sendKeysFn = params => {
+      expect(h.intent()).toMatchObject({ attempt: 2, session_id: h.row.session_id, delivery_request_id: params.delivery_request_id })
+      return cannedBusyResult()
+    }
+    expect(await h.step()).toBe('waiting')
+    expect(h.calls.sendKeysCalls).toHaveLength(1)
+    expect(h.calls.sendKeysCalls[0]).toMatchObject({ send_mode: 'steer_turn', confirmed_delivery: true, delivery_request_id: h.intent().delivery_request_id })
+    expect(h.records().filter(r => r.kind === 'submitted')).toHaveLength(1)
+    expect(h.notices).toEqual([])
+  })
+  test.each(['same session unreadable', 'unknown outcome', 'legacy custody block', 'released legacy custody block', 'missing sent session', 'empty row session', 'item unknownSend'] as const)(
+    '%s is held, notices once per head, and makes the same decision after journal replay', async mode => {
+      const h = await legacy(mode === 'same session unreadable' ? 'session' : mode === 'missing sent session' ? '' : 'old-session')
+      if (mode === 'unknown outcome') await h.queue.append('alpha', { v: 1, kind: 'sent', seq: h.seq, attempt: 2, at: 1000, unknown_outcome: true, quarantine: { path: '/scratch/quarantine', line: 1 } })
+      if (mode.includes('custody block')) {
+        await h.queue.append('alpha', { v: 1, kind: 'submission-blocked', seq: h.seq, attempt: 1, at: 1000, reason: 'ad-input-unconfirmed' })
+        if (mode === 'released legacy custody block') await h.queue.append('alpha', { v: 1, kind: 'submission-blocked', seq: h.seq, attempt: 1, at: 1001, reason: 'ad-input-new-launch' })
+      }
+      if (mode === 'empty row session') h.row.session_id = ''
+      const step = () => h.step(mode === 'item unknownSend' ? { item: { ...h.queue.item('alpha', h.seq)!, unknownSend: true } } : {})
+      for (let run = 0; run < 2; run++) {
+        expect(await step()).toBe('blocked')
+        await h.advance()
+        expect(await step()).toBe('blocked')
+        expect(h.noticeDetails).toHaveLength(run + 1)
+        expect(h.noticeDetails.at(-1)).toMatchObject({ legacyTs: slackInput().ts })
+        expect(h.logs.at(-1)).toContain(slackInput().ts!)
+        expect(h.calls.sendKeysCalls).toEqual([])
+        expect(h.records().filter(r => r.kind === 'submitted')).toEqual([])
+        await h.restart()
+      }
+      assertNoLeak([h.logs, h.noticeDetails])
+    })
+  test.each(['before intent', 'before send'] as const)('fresh row reverting to the legacy session %s prevents dispatch', async boundary => {
+    const h = await legacy(); let reads = 0
+    h.read(async () => ++reads >= (boundary === 'before intent' ? 1 : 2) ? { ...h.row, session_id: 'old-session' } : h.row)
+    expect(await h.step()).toBe('blocked')
+    expect(h.calls.sendKeysCalls).toEqual([])
+    expect(h.noticeDetails).toHaveLength(1)
+    if (boundary === 'before intent') expect(h.records().filter(r => r.kind === 'submitted')).toEqual([])
+    else expect(h.records().filter(r => r.kind === 'refused')).toHaveLength(1)
+    // An explicitly retired, unsent intent grants no future release proof.
+    h.row.session_id = 'old-session'; h.read(async () => h.row)
+    await h.advance()
+    expect(await h.step()).toBe('blocked')
+    expect(h.calls.sendKeysCalls).toEqual([])
+  })
+  test.each(['next_step', 'after_turn'] as const)('crash after released intent recovers the unseen saved Pair at %s', async timing => {
+    const h = await legacy()
+    const ad = makeCoveredAdSim({ row: () => h.row, now: h.clock.now })
+    h.script.sendKeysFn = ad.sendKeysFn; h.script.getDeliveryFn = ad.getDeliveryFn
+    const step = (extra: Parameters<typeof h.step>[0] = {}) => h.step({ busySendTiming: timing, ...extra })
+    // Cancellation models process loss: the live catch cannot append refusal.
+    let current = true
+    h.read(async () => { if (h.intent()) { current = false; throw Error('simulated crash after intent') }; return h.row })
+    await expect(step({ current: () => current })).rejects.toThrow()
+    const intent = h.intent()
+    expect(intent).toBeDefined()
+    expect(h.calls.sendKeysCalls).toEqual([])
+    expect(h.records().filter(r => r.kind === 'refused')).toEqual([])
+    await h.restart()
+    // Even a same-session row now cannot re-evaluate the old legacy hold.
+    h.row.session_id = 'old-session'; h.read(async () => h.row)
+    expect(ad.result({ caller_uuid: intent.caller_uuid, delivery_request_id: intent.delivery_request_id })).toBeUndefined()
+    expect(await step()).toBe('waiting')
+    expect(h.calls.getDeliveryCalls).toEqual([{ caller_uuid: intent.caller_uuid, delivery_request_id: intent.delivery_request_id }])
+    expect(h.calls.sendKeysCalls).toHaveLength(1)
+    expect(h.calls.sendKeysCalls[0]).toMatchObject({ caller_uuid: intent.caller_uuid, delivery_request_id: intent.delivery_request_id,
+      send_mode: timing === 'after_turn' ? 'wait_turn' : 'steer_turn' })
+    expect(ad.admissions.map(m => m.pair)).toEqual([{ caller_uuid: intent.caller_uuid, delivery_request_id: intent.delivery_request_id }])
+    expect(ad.batches).toEqual([])
+    const taken = timing === 'after_turn' ? ad.turnEnd() : ad.boundary()
+    expect(taken.map(m => m.body)).toEqual([h.queue.item('alpha', h.seq)!.fixed!.parts[0]!])
+    await h.advance()
+    expect(await step()).toBe('delivered')
+    expect(h.records().filter(r => r.kind === 'submitted')).toEqual([intent])
+    expect(h.records().filter(r => r.kind === 'delivered')).toHaveLength(1)
+    expect(ad.admissions).toHaveLength(1)
+    expect(ad.batches.flat()).toHaveLength(1)
+    expect(h.notices).toEqual([])
+    expect(h.calls.sendKeysCalls).toHaveLength(1)
+  })
+})
+
+describe('b.cy9 round 2 receipt decision at a covered Launch', () => {
+  async function fixture(rig: 'adapter' | 'engine', timing: 'next_step' | 'after_turn' = 'next_step', recordedPath = true, observe = true) {
+    const notices: string[] = [], infos: string[] = [], calls = makeStubCallLog()
+    const input = slackInput({ text: `${LEGACY_RECEIPT_BODY_MARKER} M1` })
+    let engine: EngineHarness | undefined, adapter: BusyHarness | undefined, current = true, stopping: Promise<void> | undefined
+    const { buildCoveredDeliveryBlockedNotice } = await import('../src/covered-delivery.ts')
+    const script: StubClientOptions = { ...calls, getFn: () => adShapedRow(engine!.p().row) }
+    if (rig === 'engine') engine = await harness({ onInfo: (_key, message) => infos.push(message), busySendTiming: () => timing, clientFor: async () => makeStubClient(script),
+      onCoveredBlocked: (key, _reason, ts, _seq, kind) => notices.push(buildCoveredDeliveryBlockedNotice({ key }, ts, kind)) })
+    else adapter = await busy({ input })
+    const queue = () => engine?.queue ?? adapter!.queue
+    const row = engine?.p().row ?? adapter!.row
+    const path = engine?.p().path ?? join(adapter!.root, 'legacy-session.jsonl')
+    writeTranscript(path, endedTurn())
+    Object.assign(row, { busy_send: 'covered', session_id: 'legacy-session', jsonl_path: recordedPath ? path : '', transcript_status: 'present' })
+    delete row.launch_started_at
+    const accepted = engine ? await engine.queue.accept('alpha', input) : undefined
+    if (accepted && accepted.status !== 'accepted') throw Error('fixture acceptance failed')
+    const seq = accepted?.seq ?? adapter!.seq
+    if (engine) await queue().append('alpha', fixedRecord(seq, [accepted!.item!.accepted.text]))
+    await queue().append('alpha', sentRecord(seq, 1, 'text', { at: 0, session_id: row.session_id, transcript_path: recordedPath ? path : '', transcript_size: statSync(path).size }))
+    const item = () => queue().item('alpha', seq)!
+    const records = () => engine?.records() ?? adapter!.records()
+    const selectedScript = engine ? script : adapter!.script
+    const selectedCalls = engine ? calls : adapter!.calls
+    const clock = engine?.clock ?? adapter!.clock
+    const renderedNotices = () => engine ? notices : adapter!.noticeDetails.map(n => buildCoveredDeliveryBlockedNotice({ key: 'alpha' }, n.legacyTs, n.legacyHoldKind))
+    const diagnostics = () => ({ logs: adapter?.logs ?? [], infos: adapter?.infos ?? infos, errors: engine?.errors ?? [], notices: renderedNotices() })
+    legacyDiagnosticAudits.push(() => auditLegacyDiagnostics(diagnostics()))
+    let ordinal = 1, pendingRead = false
+    async function observePending(launch: string | null = '1970-01-01T00:00:00.500Z') {
+      Object.assign(row, { state: 'pending', launch_started_at: launch })
+      adapter?.ready(false)
+      if (engine) { await clock.advance(DELIVERY_ROW_POLL_MS); await engine.tick() }
+      else await adapter!.step({ busySendTiming: timing })
+      row.state = 'waiting'; delete row.launch_started_at; adapter?.ready(true)
+      pendingRead = true
+    }
+    if (observe) await observePending()
+    return { engine, adapter, observePending, row, path, seq, item, queue, records, script: selectedScript, calls: selectedCalls,
+      clock, diagnostics, notices: renderedNotices,
+      simulator() {
+        const ad = makeCoveredAdSim({ row: () => row, now: clock.now }), lookupOutcomes: string[] = []
+        selectedScript.sendKeysFn = ad.sendKeysFn
+        selectedScript.getDeliveryFn = async pair => { const answer = await ad.getDeliveryFn(pair); if (!(answer instanceof Error)) lookupOutcomes.push(answer.lookup); return answer }
+        return Object.assign(ad, { lookupOutcomes, release: () => timing === 'after_turn' ? ad.turnEnd() : ad.boundary() })
+      },
+      async step(target = seq) { if (pendingRead && engine) { pendingRead = false; await clock.advance(DELIVERY_ROW_POLL_MS) }; if (engine) await engine.tick(); else await adapter!.step({ item: queue().item('alpha', target)!, busySendTiming: timing, current: () => current }) },
+      cancel() { current = false; if (engine) stopping = engine.engine.stop() },
+      async restart() { await stopping; current = true; if (engine) await engine.restartServer(); else await adapter!.restart() },
+      async next() { const r = await queue().accept('alpha', injectedInput({ text: `${LEGACY_RECEIPT_BODY_MARKER} M${++ordinal}` })); if (r.status !== 'accepted') throw Error('fixture accept'); await queue().append('alpha', fixedRecord(r.seq, [r.item!.accepted.text])); return r.seq },
+    }
+  }
+  for (const rig of ['adapter', 'engine'] as const) for (const timing of ['next_step', 'after_turn'] as const) {
+    test.each([false, true])(`${rig} ${timing}: round 3 AD-shaped pending to waiting (received=%p)`, async received => {
+      const h = await fixture(rig, timing)
+      if (received) appendTranscript(h.path, [{ ...promptEntry(h.item().fixed!.parts[0]), uuid: 'r3-legacy-receipt' }])
+      const ad = h.simulator()
+      await h.step()
+      expect(h.row.state).toBe('waiting')
+      expect('launch_started_at' in h.row).toBe(false)
+      expect(h.calls.sendKeysCalls).toHaveLength(received ? 0 : 1)
+      expect(h.item().records.filter(r => r.kind === 'submitted')).toHaveLength(received ? 0 : 1)
+      if (!received) {
+        ad.release(); await h.clock.advance(DELIVERY_ROW_POLL_MS); await h.step()
+        expect(h.item().records.filter(r => r.kind === 'delivered')).toHaveLength(1)
+      } else expect(h.item().records.filter(r => r.kind === 'delivered')).toMatchObject([{ receipt: { uuid: 'r3-legacy-receipt' } }])
+      expect(h.calls.sendKeysCalls).toHaveLength(received ? 0 : 1)
+      expect(h.notices()).toEqual([])
+    })
+    test.each([false, true])(`${rig} ${timing}: round 3 restart after pending observation (received=%p)`, async received => {
+      const h = await fixture(rig, timing)
+      if (received) appendTranscript(h.path, [{ ...promptEntry(h.item().fixed!.parts[0]), uuid: 'r3-restart-receipt' }])
+      await h.queue().compact('alpha')
+      await h.restart()
+      const ad = h.simulator()
+      await h.step()
+      expect(h.calls.sendKeysCalls).toHaveLength(received ? 0 : 1)
+      if (!received) { ad.release(); await h.clock.advance(DELIVERY_ROW_POLL_MS); await h.step() }
+      expect(h.item().records.filter(r => r.kind === 'delivered')).toHaveLength(1)
+      expect(h.notices()).toEqual([])
+    })
+    test.each(['never pending', 'restart before pending', 'earlier row', 'earlier session', 'earlier instance', 'before send'] as const)(
+      `${rig} ${timing}: round 3 %s holds with branch metadata`, async mode => {
+        const h = await fixture(rig, timing, true, !['never pending', 'restart before pending', 'before send'].includes(mode))
+        if (mode === 'earlier row') h.row.started_at = '1970-01-02T00:00:00Z'
+        if (mode === 'earlier session') {
+          h.row.session_id = 'another-session'
+          await h.queue().append('alpha', sentRecord(h.seq, 2, 'text', { at: 0, session_id: h.row.session_id, transcript_path: h.path }))
+        }
+        if (mode === 'earlier instance') h.row.instance_id = 'cscb_another'
+        if (mode === 'before send') await h.observePending('1970-01-01T00:00:00.000Z')
+        if (mode === 'restart before pending' || mode === 'earlier row') await h.restart()
+        await h.step(); await h.clock.advance(DELIVERY_ROW_POLL_MS); await h.step()
+        expect(h.calls.sendKeysCalls).toEqual([])
+        expect(h.item().records.filter(r => r.kind === 'submitted' || r.kind === 'delivered')).toEqual([])
+        const branch = h.diagnostics().infos.filter(line => line.startsWith('covered-legacy-held:'))
+        if (rig === 'engine' && mode === 'earlier instance') {
+          // The engine rejects a foreign Full Row before receipt/absence policy.
+          expect(h.notices()).toEqual([])
+          expect(branch).toEqual([])
+        } else {
+          expect(h.notices()).toHaveLength(1)
+          expect(h.notices()[0]).toContain('will check it again')
+          expect(branch).toEqual([`covered-legacy-held: persona=alpha seq=${h.seq} ts=${h.item().accepted.ts} branch=no-observed-later-launch`])
+        }
+      })
+    test(`${rig} ${timing}: round 3 failed observation write cannot authorize a resend after restart`, async () => {
+      const h = await fixture(rig, timing, true, false), append = h.queue().append.bind(h.queue())
+      h.queue().append = async (key, record, current) => {
+        if (record.kind === 'legacy-launch-observed') throw Error('synthetic observation fsync failure')
+        await append(key, record, current)
+      }
+      try { await h.observePending() } catch { /* adapter propagates; engine retains the read failure */ }
+      h.row.state = 'waiting'; delete h.row.launch_started_at
+      expect(h.records().some(r => r.kind === 'legacy-launch-observed')).toBe(false)
+      await h.restart(); await h.step()
+      expect(h.calls.sendKeysCalls).toEqual([])
+      expect(h.item().records.filter(r => r.kind === 'submitted' || r.kind === 'delivered')).toEqual([])
+      expect(h.notices()).toHaveLength(1)
+      expect(h.diagnostics().infos.some(line => line.includes('branch=no-observed-later-launch'))).toBe(true)
+    })
+    test(`${rig} ${timing}: not received resends once through a durable intent`, async () => {
+      const h = await fixture(rig, timing)
+      h.script.sendKeysFn = params => {
+        expect(h.records().filter(r => r.kind === 'submitted')).toMatchObject([{ seq: h.seq, attempt: 2, delivery_request_id: params.delivery_request_id }])
+        return cannedBusyResult()
+      }
+      await h.step(); await h.step()
+      expect(h.calls.sendKeysCalls).toHaveLength(1)
+      expect(h.calls.sendKeysCalls[0]).toMatchObject({ send_mode: timing === 'after_turn' ? 'wait_turn' : 'steer_turn', confirmed_delivery: true })
+      expect(h.records().filter(r => r.kind === 'submitted')).toHaveLength(1)
+      expect(h.notices()).toEqual([])
+    })
+    test(`${rig} ${timing}: received records typed delivery without a Pair and advances the successor`, async () => {
+      const h = await fixture(rig, timing), next = await h.next()
+      h.script.sendKeysFn = () => {
+        expect(h.item().records.filter(r => r.kind === 'delivered')).toHaveLength(1)
+        return cannedBusyResult()
+      }
+      const receipt = { ...promptEntry(h.item().fixed!.parts[0]), uuid: 'legacy-receipt' }
+      appendTranscript(h.path, [receipt])
+      await h.step()
+      expect(h.item().records.filter(r => r.kind === 'delivered')).toMatchObject([{ receipt: { path: h.path, uuid: 'legacy-receipt' } }])
+      expect(h.item().records.filter(r => r.kind === 'submitted')).toEqual([])
+      if (rig === 'adapter') { expect(h.calls.sendKeysCalls).toEqual([]); await h.step(next) }
+      expect(h.calls.sendKeysCalls).toHaveLength(1)
+      expect(h.calls.sendKeysCalls[0]!.send_mode).toBe(timing === 'after_turn' ? 'wait_turn' : 'steer_turn')
+      expect(h.records().filter(r => r.kind === 'submitted').map(r => r.seq)).toEqual([next])
+      expect(h.notices()).toEqual([])
+      if (h.engine) expect(h.engine.events.filter(e => e.type === 'item-delivered').map(e => e.seq)).toEqual([h.seq])
+    })
+    test.each(['missing', 'unreadable', 'unparseable', 'partial line', 'no path', 'missing sent session', 'missing row session', 'same life', 'same life fallback', 'later same-life attempt', 'missing launch', 'invalid launch', 'unknown outcome', 'custody block', 'released custody block'] as const)(`${rig} ${timing}: %s stays held once without exposing a command`, async mode => {
+      const noObservation = ['missing launch', 'invalid launch', 'same life', 'same life fallback'].includes(mode)
+      const h = await fixture(rig, timing, mode !== 'no path', !noObservation)
+      if (mode.startsWith('same life')) await h.observePending('1970-01-01T00:00:00.000Z')
+      if (mode === 'missing launch') await h.observePending(null)
+      if (mode === 'invalid launch') await h.observePending('invalid')
+      await h.next()
+      if (mode === 'missing') fs.unlinkSync(h.path)
+      if (mode === 'unreadable') { fs.unlinkSync(h.path); fs.mkdirSync(h.path) }
+      if (mode === 'unparseable') fs.appendFileSync(h.path, '{broken\n')
+      if (mode === 'partial line') fs.appendFileSync(h.path, '{"unfinished":')
+      if (mode === 'missing row session') h.row.session_id = ''
+      if (mode === 'missing sent session') await h.queue().append('alpha', sentRecord(h.seq, 2, 'text', { at: 0, session_id: '', transcript_path: h.path, transcript_size: statSync(h.path).size }))
+      if (mode === 'later same-life attempt') await h.queue().append('alpha', sentRecord(h.seq, 2, 'text', { at: 600, session_id: h.row.session_id, transcript_path: h.path, transcript_size: statSync(h.path).size }))
+      if (mode === 'same life fallback') {
+        await h.queue().append('alpha', { v: 1, kind: 'submitted', seq: h.seq, part: 1, attempt: 2, at: 0,
+          caller_uuid: h.queue().callerUuid!(), delivery_request_id: 'synthetic-refused-pair', instance_id: h.row.instance_id, session_id: h.row.session_id })
+        await h.queue().append('alpha', refusedRecord(h.seq, 2))
+        await h.queue().append('alpha', sentRecord(h.seq, 3, 'text', { at: 1, session_id: h.row.session_id, transcript_path: h.path, transcript_size: statSync(h.path).size }))
+      }
+      if (mode === 'unknown outcome') await h.queue().append('alpha', { v: 1, kind: 'sent', seq: h.seq, attempt: 2, at: 0, unknown_outcome: true, quarantine: { path: '/synthetic/quarantine', line: 1 } })
+      if (mode.includes('custody block')) {
+        await h.queue().append('alpha', { v: 1, kind: 'submission-blocked', seq: h.seq, attempt: 1, at: 0, reason: 'ad-input-unconfirmed' })
+        if (mode === 'released custody block') await h.queue().append('alpha', { v: 1, kind: 'submission-blocked', seq: h.seq, attempt: 1, at: 1, reason: 'ad-input-new-launch' })
+      }
+      if (mode === 'unknown outcome' || mode.includes('custody block')) appendTranscript(h.path, [promptEntry(h.item().fixed!.parts[0])])
+      await h.step(); await h.step()
+      expect(h.calls.sendKeysCalls).toEqual([])
+      expect(h.records().filter(r => r.kind === 'submitted')).toHaveLength(mode === 'same life fallback' ? 1 : 0)
+      expect(h.notices()).toHaveLength(1)
+      expect(h.notices()[0]).toContain(h.item().accepted.ts!)
+      expect(h.notices()[0]).toContain('held-legacy entry in docs/troubleshooting.md')
+      expect(h.notices()[0]).not.toMatch(/abandon-message|clear-latch/)
+      if (mode === 'unknown outcome' || mode.includes('custody block')) expect(h.notices()[0]).toContain('will not resend it automatically')
+      else { expect(h.notices()[0]).toContain('will check it again'); expect(h.notices()[0]).not.toContain('will not resend') }
+      const branch = mode === 'unknown outcome' ? 'unknown-outcome' : mode.includes('custody block') ? 'custody-block' :
+        mode.includes('session') ? 'no-session' : ['same life', 'same life fallback', 'later same-life attempt', 'missing launch', 'invalid launch'].includes(mode) ? 'no-observed-later-launch' : 'receipt-unreadable'
+      expect(h.diagnostics().infos.filter(line => line.startsWith('covered-legacy-held:') && line.endsWith('branch=' + branch))).toHaveLength(1)
+      assertNoLeak(h.notices())
+    })
+    test.each(['before intent', 'after intent', 'after send'] as const)(`${rig} ${timing}: restart %s preserves the decision and Pair boundary`, async boundary => {
+      const h = await fixture(rig, timing)
+      const ad = h.simulator()
+      const append = h.queue().append.bind(h.queue())
+      let interrupted = false
+      h.queue().append = async (key, record, keepGoing) => {
+        if (record.kind === 'submitted' && boundary === 'before intent' && !interrupted) { interrupted = true; h.cancel(); throw Error('synthetic process loss') }
+        await append(key, record, keepGoing)
+        if (record.kind === 'submitted' && boundary === 'after intent' && !interrupted) { interrupted = true; h.cancel(); throw Error('synthetic process loss') }
+      }
+      h.script.sendKeysFn = async params => {
+        const answer = await ad.sendKeysFn(params)
+        if (boundary === 'after send' && !interrupted) {
+          interrupted = true; ad.release()
+          appendTranscript(h.path, [promptEntry(h.item().fixed!.parts[0])]); h.cancel(); throw Error('synthetic process loss')
+        }
+        return answer
+      }
+      try { await h.step() } catch { /* adapter propagates cancellation; engine owns it */ }
+      expect(interrupted).toBe(true)
+      const intent = h.item().records.find(r => r.kind === 'submitted')
+      expect(h.item().records.filter(r => r.kind === 'refused')).toEqual([])
+      await h.restart()
+      await h.step()
+      expect(h.calls.sendKeysCalls).toHaveLength(1)
+      expect(h.calls.sendKeysCalls[0]!.send_mode).toBe(timing === 'after_turn' ? 'wait_turn' : 'steer_turn')
+      const intents = h.item().records.filter(r => r.kind === 'submitted')
+      expect(intents).toHaveLength(1)
+      const saved = intents[0]!
+      if (saved.kind !== 'submitted') throw Error('fixture intent missing')
+      expect(ad.admissions.map(m => m.pair)).toEqual([{ caller_uuid: saved.caller_uuid, delivery_request_id: saved.delivery_request_id }])
+      if (boundary === 'after intent') expect(ad.lookupOutcomes[0]).toBe('unknown')
+      if (intent?.kind === 'submitted') {
+        expect(intents).toEqual([intent])
+        expect(h.calls.getDeliveryCalls).toEqual([{ caller_uuid: intent.caller_uuid, delivery_request_id: intent.delivery_request_id }])
+      }
+      if (boundary !== 'after send') expect(ad.batches).toEqual([])
+      ad.release()
+      await h.clock.advance(DELIVERY_ROW_POLL_MS)
+      if (!h.item().delivered) await h.step()
+      expect(ad.batches.flat().map(m => m.body)).toEqual([h.item().fixed!.parts[0]!])
+      expect(h.item().records.filter(r => r.kind === 'delivered')).toMatchObject([{ receipt: { path: 'agent-director:get-delivery', uuid: saved.delivery_request_id } }])
+      expect(h.item().records.filter(r => r.kind === 'submitted')).toEqual([saved])
+      expect(ad.admissions).toHaveLength(1)
+      expect(h.calls.sendKeysCalls).toHaveLength(1)
+      expect(h.notices()).toEqual([])
+    })
+    test(`${rig} ${timing}: legacy head and three successors keep Pair and completion order`, async () => {
+      const h = await fixture(rig, timing), seqs = [h.seq, await h.next(), await h.next(), await h.next()]
+      const ad = h.simulator()
+      const bodies = seqs.map(seq => h.queue().item('alpha', seq)!.fixed!.parts[0]!)
+      expect(new Set(bodies).size).toBe(4)
+      for (const seq of seqs) await h.step(seq)
+      expect(h.records().filter(r => r.kind === 'submitted').map(r => r.seq)).toEqual(seqs)
+      expect(ad.admissions.map(m => m.body)).toEqual(bodies)
+      expect(h.calls.sendKeysCalls.every(p => p.send_mode === (timing === 'after_turn' ? 'wait_turn' : 'steer_turn'))).toBe(true)
+      expect(ad.batches).toEqual([])
+      expect(ad.release().map(m => m.body)).toEqual(bodies)
+      await h.clock.advance(DELIVERY_ROW_POLL_MS)
+      for (const seq of seqs) if (!h.queue().item('alpha', seq)!.delivered) await h.step(seq)
+      expect(h.records().filter(r => r.kind === 'delivered').map(r => r.seq)).toEqual(seqs)
+      expect(ad.batches.flat().map(m => m.body)).toEqual(bodies)
+      expect(ad.admissions).toHaveLength(4)
+      expect(new Set(h.calls.sendKeysCalls.map(p => p.delivery_request_id)).size).toBe(4)
+      expect(h.calls.sendKeysCalls).toHaveLength(4)
+      expect(h.notices()).toEqual([])
+    })
+    test(`${rig} ${timing}: restart before intent reads a newly arrived legacy receipt`, async () => {
+      const h = await fixture(rig, timing), append = h.queue().append.bind(h.queue())
+      let interrupted = false
+      h.queue().append = async (key, record, keepGoing) => {
+        if (record.kind === 'submitted' && !interrupted) { interrupted = true; h.cancel(); throw Error('synthetic process loss') }
+        await append(key, record, keepGoing)
+      }
+      try { await h.step() } catch { /* cancellation */ }
+      expect(interrupted).toBe(true)
+      appendTranscript(h.path, [{ ...promptEntry(h.item().fixed!.parts[0]), uuid: 'late-legacy-receipt' }])
+      await h.restart(); await h.step()
+      expect(h.calls.sendKeysCalls).toEqual([])
+      expect(h.item().records.filter(r => r.kind === 'submitted')).toEqual([])
+      expect(h.item().records.filter(r => r.kind === 'delivered')).toMatchObject([{ receipt: { uuid: 'late-legacy-receipt' } }])
+      expect(h.notices()).toEqual([])
+    })
+  }
+  for (const timing of ['next_step', 'after_turn'] as const) test.each([false, true])(
+    `engine ${timing}: round 3 shared pending observation survives restart before engine reads (received=%p)`, async received => {
+      const h = await fixture('engine', timing, true, false)
+      h.engine!.p().up = false
+      h.engine!.lifecycle.observeRow('alpha', { ...h.row, state: 'pending', launch_started_at: '1970-01-01T00:00:00.500Z' })
+      await h.clock.flush()
+      expect(h.calls.getCalls).toEqual([])
+      expect(h.item().records.filter(r => r.kind === 'legacy-launch-observed')).toHaveLength(1)
+      if (received) appendTranscript(h.path, [{ ...promptEntry(h.item().fixed!.parts[0]), uuid: 'shared-launch-receipt' }])
+      h.engine!.p().up = true
+      await h.restart()
+      const ad = h.simulator()
+      await h.step()
+      expect(h.calls.sendKeysCalls).toHaveLength(received ? 0 : 1)
+      if (!received) { ad.release(); await h.clock.advance(DELIVERY_ROW_POLL_MS); await h.step() }
+      expect(h.item().records.filter(r => r.kind === 'delivered')).toHaveLength(1)
+      expect(h.notices()).toEqual([])
+    })
+  for (const timing of ['next_step', 'after_turn'] as const) test(
+    `engine ${timing}: round 3 cached waiting read waits for a shared pending observation write`, async () => {
+      const h = await fixture('engine', timing, true, false)
+      await h.step()
+      expect(h.notices()).toHaveLength(1)
+      h.engine!.lifecycle.observeRow('alpha', { ...h.row, state: 'pending', launch_started_at: '1970-01-01T00:00:00.500Z' })
+      const ad = h.simulator()
+      // No clock advance/flush: the cached row must await the shared write.
+      await h.step()
+      expect(h.calls.sendKeysCalls).toHaveLength(1)
+      ad.release(); await h.clock.advance(DELIVERY_ROW_POLL_MS); await h.step()
+      expect(h.item().records.filter(r => r.kind === 'delivered')).toHaveLength(1)
+      expect(h.notices()).toHaveLength(1)
+    })
+  test.each([false, true])('engine: a decidable plain send waits silently for readiness (received=%p)', async received => {
+    const h = await fixture('engine')
+    if (received) appendTranscript(h.path, [promptEntry(h.item().fixed!.parts[0])])
+    h.engine!.p().connected = false
+    await h.step()
+    expect(h.notices()).toEqual([])
+    expect(h.calls.sendKeysCalls).toEqual([])
+    h.engine!.p().connected = true
+    await h.step()
+    expect(h.calls.sendKeysCalls).toHaveLength(received ? 0 : 1)
+    expect(h.item().records.filter(r => r.kind === (received ? 'delivered' : 'submitted'))).toHaveLength(1)
+    expect(h.notices()).toEqual([])
+  })
+  for (const timing of ['next_step', 'after_turn'] as const) {
+    test.each(['missing', 'malformed', 'unfinished', 'complete'] as const)(`engine repair 3: ${timing} requires every candidate (%s secondary)`, async mode => {
+      const h = await fixture('engine', timing), ad = h.simulator()
+      const secondary = join(h.engine!.root, 'secondary-candidate.jsonl')
+      h.row.prior_sessions = [{ session_id: 'saved-history', jsonl_path: secondary }]
+      if (mode === 'malformed') fs.writeFileSync(secondary, '{broken\n')
+      if (mode === 'unfinished') fs.writeFileSync(secondary, '{"unfinished":')
+      if (mode === 'complete') writeTranscript(secondary, endedTurn())
+      await h.step()
+      if (mode !== 'complete') {
+        expect(h.calls.sendKeysCalls).toEqual([])
+        expect(h.records().filter(r => r.kind === 'submitted')).toEqual([])
+        expect(h.notices()).toHaveLength(1)
+        expect(h.notices()[0]).toContain('will check it again')
+        // Replace damaged bytes atomically; appended data cannot repair an
+        // earlier malformed line. Keep this same engine/Launch throughout.
+        const replacement = join(h.engine!.root, 'repaired-secondary.jsonl')
+        writeTranscript(replacement, endedTurn()); fs.renameSync(replacement, secondary)
+        await h.clock.advance(DELIVERY_ROW_POLL_MS)
+      }
+      expect(h.notices()).toHaveLength(mode === 'complete' ? 0 : 1)
+      expect(h.records().filter(r => r.kind === 'submitted')).toHaveLength(1)
+      expect(h.calls.sendKeysCalls).toHaveLength(1)
+      expect(h.calls.sendKeysCalls[0]!.send_mode).toBe(timing === 'after_turn' ? 'wait_turn' : 'steer_turn')
+      expect(ad.admissions.map(m => m.body)).toEqual([h.item().fixed!.parts[0]!])
+      expect(ad.release().map(m => m.body)).toEqual([h.item().fixed!.parts[0]!])
+      await h.clock.advance(DELIVERY_ROW_POLL_MS * 2)
+      expect(h.item().records.filter(r => r.kind === 'delivered')).toHaveLength(1)
+      expect(h.calls.sendKeysCalls).toHaveLength(1)
+      expect(ad.admissions).toHaveLength(1)
+      expect(ad.batches.flat()).toHaveLength(1)
+      expect(h.notices()).toHaveLength(mode === 'complete' ? 0 : 1)
+    })
+    test.each([false, true])(`engine repair 2: ${timing} hold recovers on its scheduled check (received=%p)`, async received => {
+      const h = await fixture('engine', timing), next = await h.next()
+      h.script.sendKeysResult = cannedBusyResult({ class: 'delivered_confirmed', final: true })
+      fs.unlinkSync(h.path)
+      await h.step()
+      expect(h.notices()).toHaveLength(1)
+      expect(h.notices()[0]).toContain('will check it again')
+      expect(h.calls.sendKeysCalls).toEqual([])
+      expect(h.records().filter(r => r.kind === 'submitted' || r.kind === 'delivered')).toEqual([])
+      writeTranscript(h.path, endedTurn())
+      if (received) appendTranscript(h.path, [{ ...promptEntry(h.item().fixed!.parts[0]), uuid: 'repaired-receipt' }])
+      // No manual tick/advance helper: only the production-scheduled timer
+      // can revisit this head after its undecided-hold notice was posted.
+      await h.engine!.clock.advance(DELIVERY_ROW_POLL_MS)
+      const submitted = h.records().filter(r => r.kind === 'submitted')
+      expect(submitted.map(r => r.seq)).toEqual(received ? [next] : [h.seq, next])
+      expect(h.records().filter(r => r.kind === 'delivered').map(r => r.seq)).toEqual([h.seq, next])
+      expect(h.calls.sendKeysCalls).toHaveLength(received ? 1 : 2)
+      expect(h.calls.sendKeysCalls.every(p => p.send_mode === (timing === 'after_turn' ? 'wait_turn' : 'steer_turn'))).toBe(true)
+      const receipt = h.item().records.find(r => r.kind === 'delivered')
+      expect(receipt).toMatchObject({ receipt: received ? { path: h.path, uuid: 'repaired-receipt' } : { path: 'agent-director:get-delivery' } })
+      expect(h.engine!.events.filter(e => e.type === 'item-delivered').map(e => e.seq)).toEqual([h.seq, next])
+      await h.engine!.clock.advance(DELIVERY_ROW_POLL_MS * 2)
+      expect(h.notices()).toHaveLength(1)
+      expect(h.calls.sendKeysCalls).toHaveLength(received ? 1 : 2)
+      assertNoLeak(h.notices())
+    })
+    test(`engine repair 2: ${timing} full receipt waits for a later Launch`, async () => {
+      const h = await fixture('engine', timing, true, false), next = await h.next()
+      await h.observePending('1970-01-01T00:00:00.000Z')
+      appendTranscript(h.path, [{ ...promptEntry(h.item().fixed!.parts[0]), uuid: 'same-life-receipt' }])
+      h.script.sendKeysResult = cannedBusyResult({ class: 'delivered_confirmed', final: true })
+      await h.step()
+      expect(h.notices()).toHaveLength(1)
+      expect(h.notices()[0]).toContain('will check it again')
+      expect(h.records().filter(r => r.kind === 'submitted' || r.kind === 'delivered')).toEqual([])
+      expect(h.calls.sendKeysCalls).toEqual([])
+      await h.engine!.clock.advance(DELIVERY_ROW_POLL_MS)
+      expect(h.records().filter(r => r.kind === 'submitted' || r.kind === 'delivered')).toEqual([])
+      await h.observePending()
+      await h.engine!.clock.advance(DELIVERY_ROW_POLL_MS)
+      expect(h.item().records.filter(r => r.kind === 'delivered')).toMatchObject([{ receipt: { uuid: 'same-life-receipt', path: h.path } }])
+      expect(h.records().filter(r => r.kind === 'submitted').map(r => r.seq)).toEqual([next])
+      expect(h.records().filter(r => r.kind === 'delivered').map(r => r.seq)).toEqual([h.seq, next])
+      expect(h.calls.sendKeysCalls).toHaveLength(1)
+      expect(h.notices()).toHaveLength(1)
+      assertNoLeak(h.notices())
+    })
+  }
+})
+
+
+test('b.sj1 a durable-only covered block reports the exact blocked notice once after restart', async () => {
+  const { buildCoveredDeliveryBlockedNotice } = await import('../src/covered-delivery.ts')
+  const notices: string[] = [], calls = makeStubCallLog()
+  let h!: EngineHarness
+  const client = makeStubClient({ ...calls, getFn: () => h.p().row })
+  h = await harness({ clientFor: async () => client,
+    onCoveredBlocked: (key, _reason, ts, _seq, kind) => notices.push(buildCoveredDeliveryBlockedNotice({ key }, ts, kind)) })
+  h.p().row.busy_send = 'covered'
+  const item = await h.accept('private durable block')
+  await h.queue.append('alpha', { v: 1, kind: 'submission-blocked', seq: item.accepted.seq, attempt: 1, at: h.clock.now(), reason: 'cant_send:text_bytes' })
+  await h.restartServer()
+  const before = h.records() // Reopen/compaction metadata precedes the reporting-only check.
+  await h.tick()
+  expect(notices).toEqual([buildCoveredDeliveryBlockedNotice({ key: 'alpha' })])
+  await h.advance(DELIVERY_STUCK_AFTER_MS * 2)
+  expect(notices).toEqual([buildCoveredDeliveryBlockedNotice({ key: 'alpha' })])
+  expect(h.records()).toEqual(before)
+  expect(h.queue.openCount('alpha')).toBe(1)
+  expect(calls.sendKeysCalls).toEqual([])
+  expect(calls.getDeliveryCalls).toEqual([])
+  expect(h.errors).toEqual([])
+  assertNoLeak({ notices, events: h.events })
+  expect(JSON.stringify(notices)).not.toContain(item.accepted.text)
+})
+
+describe('b.cy9 R1 covered legacy reporting through the production engine', () => {
+  test.each(['retained custody', 'durable custody', 'durable plain', 'disconnected', 'missing marker', 'relay off', 'unfixed', 'missing client', 'onRow hold', 'covered block'] as const)(
+    '%s reports once per head and process without send permission, including reopen', async mode => {
+      const { makeInputHoldFixture } = await import('./test-helpers/ad-input-holds.ts')
+      const { buildCoveredDeliveryBlockedNotice } = await import('../src/covered-delivery.ts')
+      const root = fs.mkdtempSync(join(tmpdir(), 'legacy-hold-report-'))
+      const disk = await makeInputHoldFixture(root, () => 0)
+      const notices: string[] = [], custody: unknown[][] = [], calls = makeStubCallLog()
+      let h!: EngineHarness
+      const client = makeStubClient({ ...calls, getFn: () => h.p().row })
+      if (mode === 'missing client') Object.assign(client, { getDelivery: undefined })
+      const options: Parameters<typeof makeEngineHarness>[0] = {
+        clientFor: async () => client, inputHolds: disk.store,
+        onCoveredBlocked: (key, _reason, ts, _seq, kind) => notices.push(buildCoveredDeliveryBlockedNotice({ key }, ts, kind)),
+        onSubmissionUnconfirmed: (...args) => { custody.push(args) },
+        onRow: () => mode === 'onRow hold',
+      }
+      try {
+        h = await harness(options)
+        Object.assign(h.p().row, { busy_send: 'covered', started_at: '1970-01-01T00:00:00.000Z' })
+        if (mode === 'disconnected') h.p().connected = false
+        if (mode === 'missing marker') h.p().row.labels = {}
+        if (mode === 'relay off') h.p().row.relay_mode = 'off'
+        const accepted = await h.queue.accept('alpha', slackInput())
+        if (accepted.status !== 'accepted') throw Error('fixture acceptance failed')
+        const { seq } = accepted, item = accepted.item!
+        if (mode !== 'unfixed') await h.queue.append('alpha', fixedRecord(seq, [item.accepted.text]))
+        await h.queue.append('alpha', sentRecord(seq, 1, 'text', { at: 0, session_id: h.p().row.session_id, transcript_path: '', transcript_size: 0 }))
+        if (mode !== 'durable plain') await h.queue.append('alpha', { v: 1, kind: 'submission-blocked', seq, attempt: 1, at: 0, reason: 'ad-input-unconfirmed' })
+        if (mode === 'covered block') await h.queue.append('alpha', { v: 1, kind: 'submission-blocked', seq, attempt: 1, at: 0, reason: 'damaged-submission' })
+        disk.store.load('alpha')
+        if (mode.startsWith('durable')) {
+          expect(disk.store.markUncertain('alpha', { instanceId: h.p().row.instance_id, sessionId: h.p().row.session_id,
+            rowStartedAt: h.p().row.started_at, launchStartedAt: h.p().row.launch_started_at ?? null },
+            'submission_unconfirmed', { seq, part: 1, attempt: 1 }).ok).toBe(true)
+        }
+        const custodyRecords = () => h.records().filter(r => r.kind === 'sent' || r.kind === 'submission-blocked')
+        const history = custodyRecords()
+        for (let run = 0; run < 2; run++) {
+          await h.tick(); await h.advance(3000)
+          expect(notices).toEqual(Array.from({ length: run + 1 }, () => buildCoveredDeliveryBlockedNotice({ key: 'alpha' }, item.accepted.ts,
+            mode === 'durable plain' ? 'receipt-undecided' : 'unknown-outcome')))
+          expect(notices.at(-1)).toContain(item.accepted.ts)
+          expect(notices.at(-1)).not.toContain('abandon-message')
+          expect(notices.at(-1)).toContain('held-legacy entry in docs/troubleshooting.md')
+          expect(calls.sendKeysCalls).toEqual([])
+          expect(custodyRecords()).toEqual(history)
+          expect(h.records().filter(r => ['submitted', 'delivered', 'refused'].includes(r.kind))).toEqual([])
+          expect(h.queue.openCount('alpha')).toBe(1)
+          expect(h.errors.filter(e => !(e instanceof Error && e.message.includes('unresolved legacy input')))).toEqual([])
+          if (mode.startsWith('durable')) expect(h.lifecycle.inputHeld('alpha')).toBe(true)
+          if (run === 0) {
+            options.inputHolds = disk.fresh()
+            options.inputHolds.load('alpha')
+            await h.restartServer()
+          }
+        }
+        expect(custody).toEqual([])
+        expect(await h.engine.abandonHead('alpha', seq)).toBe('abandoned')
+        expect(h.records().filter(r => r.kind === 'delivered' || r.kind === 'submitted')).toEqual([])
+        expect(calls.sendKeysCalls).toEqual([])
+        if (mode.startsWith('durable')) expect(options.inputHolds!.get('alpha').kind).toBe('record')
+        assertNoLeak([notices, custody, h.errors])
+      } finally { fs.rmSync(root, { recursive: true, force: true }) }
+    })
+})
+
 describe('b.r6d regression: covered production engine outcomes', () => {
   async function preparingCovered(resolveUserName: () => Promise<string>) {
     const calls = makeStubCallLog(), getAt: number[] = [], sendAt: number[] = []
@@ -4035,7 +5204,7 @@ describe('b.r6d regression: covered production engine outcomes', () => {
     expect(h.queue.item('alpha', item.accepted.seq)!.fixed).toBeDefined()
     expect(calls.sendKeysCalls).toHaveLength(1)
     expect(sendAt).toEqual([delay])
-    expect(calls.sendKeysCalls[0]).toMatchObject({ send_mode: 'wait_turn', confirmed_delivery: true })
+    expect(calls.sendKeysCalls[0]).toMatchObject({ send_mode: 'steer_turn', confirmed_delivery: true })
     expect(calls.sendKeysCalls[0]).not.toHaveProperty('no_enter')
     expect(calls.sendKeysCalls[0]).not.toHaveProperty('key')
     expect(h.errors).toEqual([])
@@ -4091,9 +5260,10 @@ describe('b.r6d regression: covered production engine outcomes', () => {
 
   test('b.9ty: same-run fixation preserves covered FIFO and one durable submission per item', async () => {
     const name = Promise.withResolvers<string>()
-    const { h, calls, script, terminal, item } = await preparingCovered(() => name.promise)
-    script.sendKeysResult = cannedBusyResult()
-    script.getDeliveryResult = cannedDeliveryLookup(cannedBusyResult())
+    const { h, calls, client, item } = await preparingCovered(() => name.promise)
+    const ad = makeCoveredAdSim({ row: () => ({ ...h.p().row, busy_send: 'covered' }), now: h.clock.now })
+    client.sendKeys = params => { calls.sendKeysCalls.push(params); return ad.client.sendKeys(params) }
+    client.getDelivery = params => { calls.getDeliveryCalls.push(params); return ad.client.getDelivery(params) }
     const successor = await h.accept('FIFO successor')
     const preparing = h.preparation.prepare('alpha', item)
     const ticking = h.tick()
@@ -4102,13 +5272,12 @@ describe('b.r6d regression: covered production engine outcomes', () => {
     await preparing; await ticking
     await h.clock.advance(DELIVERY_ROW_POLL_MS)
     const fixedHead = h.queue.item('alpha', item.accepted.seq)!.fixed!.parts[0]
-    expect(calls.sendKeysCalls.map(p => p.text)).toEqual([fixedHead])
-    expect(h.records().filter(r => r.kind === 'submitted').map(r => r.seq)).toEqual([item.accepted.seq])
+    expect(calls.sendKeysCalls.map(p => p.text)).toEqual([fixedHead, 'FIFO successor'])
+    expect(h.records().filter(r => r.kind === 'submitted').map(r => r.seq)).toEqual([item.accepted.seq, successor.accepted.seq])
     await h.clock.advance(DELIVERY_ROW_POLL_MS * 2)
-    expect(calls.sendKeysCalls.map(p => p.text)).toEqual([fixedHead])
+    expect(calls.sendKeysCalls.map(p => p.text)).toEqual([fixedHead, 'FIFO successor'])
     expect(h.queue.item('alpha', successor.accepted.seq)!.delivered).toBe(false)
-    script.getDeliveryResult = cannedDeliveryLookup(terminal)
-    script.sendKeysResult = terminal
+    expect(ad.boundary().map(m => m.body)).toEqual([fixedHead, 'FIFO successor'])
     await h.clock.advance(DELIVERY_ROW_POLL_MS * 3)
     expect(calls.sendKeysCalls.map(p => p.text)).toEqual([fixedHead, 'FIFO successor'])
     expect(h.records().filter(r => r.kind === 'submitted').map(r => r.seq)).toEqual([item.accepted.seq, successor.accepted.seq])
@@ -4140,19 +5309,22 @@ describe('b.r6d regression: covered production engine outcomes', () => {
     await h.until(() => h.queue.openCount('alpha') === 0)
     expect(calls.getDeliveryCalls).toEqual([{ caller_uuid: intent.caller_uuid, delivery_request_id: intent.delivery_request_id }])
     expect(acceptedInAd).toEqual(['faulted head', 'FIFO successor'])
-    expect(calls.sendKeysCalls.every(p => p.send_mode === 'wait_turn' && !p.key && !p.no_enter)).toBe(true)
+    expect(calls.sendKeysCalls.every(p => p.send_mode === 'steer_turn' && !p.key && !p.no_enter)).toBe(true)
     expect(h.records().filter(r => r.kind === 'delivered').map(r => r.seq)).toEqual([1, 2])
     expect(h.records().filter(r => r.kind === 'sent')).toEqual([])
   })
 
-  test.each(['wait_turn_raced', 'admission_unknown'])('covered %s selects info for normal hand-over and errors for failure', async reason => {
+  test.each((['wait_turn_raced', 'admission_unknown'] as const).flatMap(reason =>
+    (['next_step', 'after_turn'] as const).map(timing => [reason, timing] as const),
+  ))('covered %s at %s reports unconfirmed hand-over as info and failure as error', async (reason, timing) => {
     const infos: string[] = []
     const client = makeStubClient({ sendKeysResult: cannedBusyResult({ class: 'sent_unconfirmed', final: true, reason, wait: null }) })
-    const h = await harness({ clientFor: async () => client, onInfo: (_key, message) => infos.push(message) })
+    const h = await harness({ clientFor: async () => client, busySendTiming: () => timing, onInfo: (_key, message) => infos.push(message) })
     client.get = async () => ({ ...h.p().row, busy_send: 'covered' })
     await h.accept(); await h.tick()
     if (reason === 'wait_turn_raced') {
-      expect(infos).toEqual(['wait_turn_raced: AD completed the hand-over with its documented turn-boundary race'])
+      expect(infos).toEqual(['wait_turn_raced: hand-over is unconfirmed; the agent may not have taken it in; CSCB records it delivered and will not resend it automatically'])
+      expect(infos).toEqual([COVERED_WAIT_TURN_RACED_LOG])
       expect(infos.join()).not.toMatch(/Error| at /)
       expect(h.errors).toEqual([])
     } else {
@@ -4161,9 +5333,10 @@ describe('b.r6d regression: covered production engine outcomes', () => {
       expect(h.errors[0]).toBeInstanceOf(Error)
       expect(String(h.errors[0])).toContain('final-sent_unconfirmed')
     }
+    assertNoLeak({ infos, errors: h.errors })
   })
 
-  test.each([
+  test.each(([
     ['held', false, 'route_unavailable', false],
     ['queued', false, 'awaiting_proof', false],
     ['sent_unconfirmed', false, 'awaiting_proof', false],
@@ -4176,14 +5349,14 @@ describe('b.r6d regression: covered production engine outcomes', () => {
     ['sent_unconfirmed', true, 'confirmation_off', false],
     ['not_started', true, 'record_deleted', false],
     ['not_started', true, 'conversation_replaced', false],
-  ] as const)('%s Final=%s reason=%s completes=%s via covered transport only', async (klass, final, reason, complete) => {
+  ] as const).flatMap(row => (['next_step', 'after_turn'] as const).map(timing => [...row, timing] as const)))('%s Final=%s reason=%s completes=%s timing=%s via covered transport only', async (klass, final, reason, complete, timing) => {
     const calls = makeStubCallLog(), notices: string[] = []
     const client = makeStubClient({ ...calls, sendKeysResult: cannedBusyResult({ class: klass, final, reason, wait: final ? null : { reason, since: '2026-11-13T00:00:00Z' } }) })
-    const h = await harness({ clientFor: async () => client, onCoveredBlocked: (_key, reason) => notices.push(reason) })
+    const h = await harness({ clientFor: async () => client, busySendTiming: () => timing, onCoveredBlocked: (_key, reason) => notices.push(reason) })
     client.get = async () => ({ ...h.p().row, busy_send: 'covered' })
     await h.accept(); await h.tick()
     expect(calls.sendKeysCalls).toHaveLength(1)
-    expect(calls.sendKeysCalls[0]).toMatchObject({ send_mode: 'wait_turn', confirmed_delivery: true })
+    expect(calls.sendKeysCalls[0]).toMatchObject({ send_mode: timing === 'after_turn' ? 'wait_turn' : 'steer_turn', confirmed_delivery: true })
     expect(calls.sendKeysCalls[0]).not.toHaveProperty('no_enter')
     expect(calls.sendKeysCalls[0]).not.toHaveProperty('key')
     expect(h.queue.openCount('alpha')).toBe(complete ? 0 : 1)
@@ -4198,9 +5371,9 @@ describe('b.r6d regression: covered production engine outcomes', () => {
     const h = await harness({ clientFor: async () => client })
     client.get = async () => ({ ...h.p().row, busy_send: 'covered' })
     await h.accept('two parts', 'alpha', ['first', 'second']); await h.tick()
-    expect(calls.sendKeysCalls[0]).toMatchObject({ text: 'first', send_mode: 'wait_turn' })
-    expect(h.events.filter(e => e.type === 'delivered')).toHaveLength(1)
-    expect(h.events.filter(e => e.type === 'item-delivered')).toEqual([])
+    expect(calls.sendKeysCalls[0]).toMatchObject({ text: 'first', send_mode: 'steer_turn' })
+    expect(h.events.filter(e => e.type === 'delivered')).toHaveLength(2)
+    expect(h.events.filter(e => e.type === 'item-delivered')).toHaveLength(1)
     await h.advance(DELIVERY_ROW_POLL_MS)
     expect(calls.sendKeysCalls.map(p => p.text)).toEqual(['first', 'second'])
     expect(h.records().filter(r => r.kind === 'delivered')).toHaveLength(2)

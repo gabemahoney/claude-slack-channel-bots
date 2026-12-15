@@ -536,7 +536,7 @@ write_personas_config() {
   "personas": [
     {
       "name": "${PERSONA_A}",
-      "agent": "claude",
+      "agent": "claude", "agent_delivery": "typed",
       "credentials_file": "${CREDS}/alpha.json",
       "working_directory": "${WORK_A}",
       "claude_config_dir": "${SCENARIO_ROOT}/claude-config-a",
@@ -546,7 +546,7 @@ write_personas_config() {
     },
     {
       "name": "${PERSONA_B}",
-      "agent": "claude",
+      "agent": "claude", "agent_delivery": "typed",
       "credentials_file": "${CREDS}/beta.json",
       "working_directory": "${WORK_B}",
       "claude_config_dir": "${SCENARIO_ROOT}/claude-config-b",
@@ -1466,7 +1466,8 @@ note_worker "${STEP}" "${ID_A}"
 
 # ---------------------------------------------------------------------------
 # Leg 7: a pending row with no launch start; no keys, no kill, one post and
-# status-only re-checks; cleared with one bring-up retry once the harness's
+# status-only re-checks (two reads to qualify stable pending/no start);
+# cleared with one bring-up retry once the harness's
 # loop marks it missing. From agent-director 0.18.0 CSCB's own first read
 # marks it missing: no launch-start latch or hold, no loop.
 # ---------------------------------------------------------------------------
@@ -1541,8 +1542,10 @@ else
     sleep "${SETTLE_S}"
     MARK_HELD="$(ad_shim_mark)"
     window_any "${STEP}" "${MARK_L}" "${MARK_HELD}" "${ID_B}"
-    [[ "${WIN_VERBS[*]-}" == status ]] || fail "${STEP}: the re-check's calls were '${WIN_VERBS[*]-}', not one status"
-    [[ "${WIN_PPIDS[0]}" == "${SERVER_PID}" ]] || fail "${STEP}: its status has parent ${WIN_PPIDS[0]}, not the bot server ${SERVER_PID}"
+    [[ "${WIN_VERBS[*]-}" == "status status" ]] || fail "${STEP}: the stable no-start re-check's calls were '${WIN_VERBS[*]-}', not exactly two statuses"
+    for i in 0 1; do
+        [[ "${WIN_PPIDS[i]}" == "${SERVER_PID}" ]] || fail "${STEP}: status $(( i + 1 )) has parent ${WIN_PPIDS[i]}, not the bot server ${SERVER_PID}"
+    done
     window_calls "${STEP}" "${MARK_P}" "${MARK_HELD}" "${ID_B}"
     for verb in send-keys kill; do
         n="$(window_count "${verb}")"
@@ -1693,7 +1696,13 @@ for option in "${SCENARIO_AD_OWNER_OPTION}" "${SCENARIO_AD_PANE_OPTION}"; do
     echo "${TEST_NAME}: ${STEP}: ${n} agent-director tmux call(s) carry ${option}; none by a CSCB process"
 done
 
+assert_paired_boot_templates
 assert_no_server_tmux
 assert_no_cscb_include_finished
 assert_no_cscb_delete
+# A separate covered counterpart follows every unchanged Typed oracle.
+# shellcheck source=lib/covered-regressions.sh
+source "$(dirname "$0")/lib/covered-regressions.sh"
+run_covered_regression rename
+
 echo "PASS: ${TEST_NAME}"

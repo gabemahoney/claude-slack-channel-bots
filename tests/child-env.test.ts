@@ -1,4 +1,4 @@
-/** CSCB removes Slack credentials, inherited AD caller identity and its marker. */
+/** CSCB removes Slack credentials, inherited launch selectors and its marker. */
 import { afterEach, describe, expect, test } from 'bun:test'
 import { spawnSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -23,6 +23,56 @@ const PUBLIC_ENV = {
 const loadModule = () => import('../src/child-env.ts')
 const roots: string[] = []
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }) })
+
+describe('b.o72 inherited Claude config directory', () => {
+  test.each([undefined, false, true])('childEnv removes the selector (daemonChild=%s)', async daemonChild => {
+    const { childEnv } = await loadModule()
+    const options = daemonChild === undefined ? undefined : { daemonChild }
+    for (const selector of [undefined, '', '/scratch/starter-claude']) {
+      const source = {
+        ...PUBLIC_ENV,
+        CLAUDE_CONFIG_DIRECTORY: '/scratch/unrelated',
+        _CLI_DAEMON_CHILD: 'inherited-marker',
+        ...(selector === undefined ? {} : { CLAUDE_CONFIG_DIR: selector }),
+      }
+      const before = { ...source }
+      const result = childEnv(source, options)
+      expect(result).not.toHaveProperty('CLAUDE_CONFIG_DIR')
+      expect(result).toEqual({
+        ...PUBLIC_ENV,
+        CLAUDE_CONFIG_DIRECTORY: '/scratch/unrelated',
+        ...(daemonChild ? { _CLI_DAEMON_CHILD: '1' } : {}),
+      })
+      expect(result).not.toBe(source)
+      expect(source).toEqual(before)
+      expect(childEnv(result, options)).toEqual(result)
+    }
+  })
+
+  test.each([undefined, false, true])('scrubProcessEnv removes the selector in place (keepDaemonMarker=%s)', async keepDaemonMarker => {
+    const { scrubProcessEnv } = await loadModule()
+    const options = keepDaemonMarker === undefined ? undefined : { keepDaemonMarker }
+    for (const selector of [undefined, '', '/scratch/starter-claude']) {
+      const env: NodeJS.ProcessEnv = {
+        ...PUBLIC_ENV,
+        CLAUDE_CONFIG_DIRECTORY: '/scratch/unrelated',
+        _CLI_DAEMON_CHILD: 'inherited-marker',
+        ...(selector === undefined ? {} : { CLAUDE_CONFIG_DIR: selector }),
+      }
+      const alias = env
+      scrubProcessEnv(env, options)
+      expect(alias).not.toHaveProperty('CLAUDE_CONFIG_DIR')
+      expect(alias).toEqual({
+        ...PUBLIC_ENV,
+        CLAUDE_CONFIG_DIRECTORY: '/scratch/unrelated',
+        ...(keepDaemonMarker ? { _CLI_DAEMON_CHILD: 'inherited-marker' } : {}),
+      })
+      const once = { ...alias }
+      scrubProcessEnv(env, options)
+      expect(alias).toEqual(once)
+    }
+  })
+})
 
 describe('b.c13 child environment policy', () => {
   test.each([undefined, false, true])('b.z5q childEnv drops the inherited caller ID (daemonChild=%s)', async daemonChild => {
@@ -142,6 +192,7 @@ const client = await Client.create();
 process.env.SLACK_BOT_TOKEN = 'fake-not-a-token';
 process.env.GH_TOKEN = 'fake-not-a-token';
 process.env._CLI_DAEMON_CHILD = '1';
+process.env.CLAUDE_CONFIG_DIR = ${JSON.stringify(join(home, 'starter-claude'))};
 ${scrub ? `const { scrubProcessEnv } = await import(${JSON.stringify(resolve(import.meta.dir, '../src/child-env.ts'))}); scrubProcessEnv();` : ''}
 try { const result = await client.list({}); if (!Array.isArray(result.spawns)) process.exit(73); }
 finally { client.close(); }
@@ -158,13 +209,14 @@ finally { client.close(); }
   }
 
   test('control: an ordinary verb inherits unsanitized names after Client.create', () => {
-    expect(runLibrary(false)).toEqual(expect.arrayContaining(['SLACK_BOT_TOKEN', 'GH_TOKEN', '_CLI_DAEMON_CHILD']))
+    expect(runLibrary(false)).toEqual(expect.arrayContaining(['SLACK_BOT_TOKEN', 'GH_TOKEN', '_CLI_DAEMON_CHILD', 'CLAUDE_CONFIG_DIR']))
   })
 
   test('scrubbing process.env cleans a real library verb and preserves host GH_TOKEN', () => {
     const names = runLibrary(true)
     expect(names).not.toContain('SLACK_BOT_TOKEN')
     expect(names).not.toContain('_CLI_DAEMON_CHILD')
+    expect(names).not.toContain('CLAUDE_CONFIG_DIR')
     expect(names).toContain('GH_TOKEN')
   })
 })

@@ -1,28 +1,37 @@
+import type { BusySendTiming } from './config.ts'
+import { createDeliveryCallBudget, DeliveryBudgetWait, type DeliveryCallBudget } from './delivery-call-budget.ts'
+export { createDeliveryCallBudget, DeliveryBudgetWait, type DeliveryCallBudget } from './delivery-call-budget.ts'
+import { createOperationScope } from './operation-scope.ts'
 /** Durable one-part-at-a-time delivery executor.
  * All environment access is injected; importing this module does no I/O. */
 import type { Client, GetResult, SendKeysParams } from 'agent-director'
 import type { AbandonResult, DeliveryQueue, QueueItem, QueueRecord, SentRecord } from './delivery-queue.ts'
-import { createQueueItemReader, isOpenItem, isQueueItemClosed, itemOpenedAt } from './delivery-queue.ts'
+import { createQueueItemReader, isDeliveryStallItem, isOpenItem, isQueueItemClosed, itemOpenedAt } from './delivery-queue.ts'
 import { createQueueDeliveryReceiptReader, effectiveSends, type DeliveryReceiptReader, type ReceiptObservation } from './delivery-receipt.ts'
 import { type DeliveryLifecycle, type DeliveryClock, type CoveredReconnectRequest, type CoveredReconnectRun, systemDeliveryClock, NOT_NOW_RETRY_MS } from './delivery-lifecycle.ts'
 import { decideEngine, decideGate, firstSendGate, recoveryEnterGate, latestDeliveryAttempt, retypeGate, selectDeliveryTarget, NO_DELIVERY_PAIR, createDeliveryReading, createDeliveryPolicyState, type DeliveryPair, type DeliveryPolicyEngine, type DeliveryPolicyKnowledge, type DeliveryReading, type DeliveryTimer } from './delivery-policy.ts'
-import { submissionUnconfirmedFactsOf, type SubmissionUnconfirmedFacts, classifyAdError, isAdErrorInstance, classifyWithInvalidFlagsRecheck, type AdCall } from './ad-error-class.ts'
+import { deliveryStallErrorClassOf, type DeliveryStallErrorClass, submissionUnconfirmedFactsOf, type SubmissionUnconfirmedFacts, classifyAdError, isAdErrorInstance, classifyWithInvalidFlagsRecheck, type AdCall } from './ad-error-class.ts'
 import { ErrInvalidFlags, ErrSpawnNotFound, ErrSpawnNotInteractive, ErrSendKeysWhileRelayed, ErrRelayFallenBack, ErrDialogMaybeOpen, ErrPaneChanged, ErrSystemInstallDisappeared } from './agent-director-errors.ts'
-import { ENTER_DELAY_MS, RECEIPT_WAIT_MS, RETYPE_BACKOFF_MS, DELIVERY_MAX_AD_CALLS_PER_S, DELIVERY_ROW_POLL_MS } from './delivery-constants.ts'
+import { ENTER_DELAY_MS, RECEIPT_WAIT_MS, RETYPE_BACKOFF_MS, DELIVERY_ROW_POLL_MS } from './delivery-constants.ts'
+import { createCoveredDelivery, isCoveredRow, hasUnresolvedCoveredCustody, type CoveredClient, type CoveredLegacyHoldKind } from './covered-delivery.ts'
+import { coveredItemBlocked } from './covered-delivery-view.ts'
 import { agentProfileForRow } from './agent-profiles.ts'
 import { beginRunningAgentRead, observeRunningAgentRow, forgetRunningAgent, runningAgentProfileOf } from './running-agent.ts'
 import { captureMcpDeliveryEpoch, noteDeliveryReceiptConfirmed } from './mcp-delivery-state.ts'
 import { personaInstanceId } from './persona-identity.ts'
-import { createCoveredDelivery, isCoveredRow, hasUnresolvedCoveredCustody, type CoveredClient } from './covered-delivery.ts'
 import type { AdInputHoldStore } from './ad-input-holds.ts'
 import { AD_INPUT_UNCONFIRMED, captureQueuedInputLaunch, clearDeliveredInputHold, observeQueuedInputLaunch, unresolvedInputBlocks } from './ad-input-custody.ts'
+import { qualifyOwnRowRead, cancelOwnRowSettles, OwnRowSettleCancelled, beginOwnRowRead, type OwnRowSettleServices, type OwnRowReadOwnership } from './own-row-settle.ts'
+import { captureOwnRowObservation, type OwnRowObservation } from './own-row-observation.ts'
+import { runOutsideAttempts, ownRowRetryReadScope, ownRowRetryReadGoes } from './unavailable-retry.ts'
 
 export * from './delivery-policy.ts'
 export { createDeliveryLifecycle, NOT_NOW_RETRY_MS } from './delivery-lifecycle.ts'
 export type { DeliveryLifecycle, DeliveryClock } from './delivery-lifecycle.ts'
 
 export * from './delivery-constants.ts'
-export type DeliveryReason = 'state' | 'marker' | 'mcp' | 'relay-off' | 'held' | 'dialog-hold' | 'transcript-unreadable' | 'queue-unwritable' | 'not-now' | 'receipt' | 'backoff'
+export type DeliveryReason = 'state' | 'marker' | 'mcp' | 'relay-off' | 'held' | 'covered-held' | 'dialog-hold' | 'transcript-unreadable' | 'queue-unwritable' | 'not-now' | 'receipt' | 'backoff'
+export type DeliveryStallDetail = 'prepare' | 'receipt-only' | 'gate' | 'poll'
 /** Reporting only; never an input to delivery policy or permission to type. */
 export interface PartialReceiptEvidence { part: number; expectedBytes: number; receivedBytes: number }
 /** Safe operational facts; never composer or message body text. */
@@ -31,12 +40,15 @@ export interface DeliveryStatus {
   row?: string; marker: boolean; relay: boolean; connected: boolean; up: boolean
   latched: boolean; held: boolean; receiptWorking: boolean; dialogMaybeOpen: boolean
   reconnectDeferred: boolean
+  adWait?: string
   partialReceipt?: PartialReceiptEvidence
 }
 export type DeliveryTextRefusal =
   | { readonly kind: 'not_started'; readonly facts: Extract<SubmissionUnconfirmedFacts, { kind: 'not_started' }> }
   | { readonly kind: 'not-interactive' | 'row-absent' | 'invalid-flags' }
 export type DeliveryEngineEvent =
+  | { type: 'poll'; key: string; seq: number; reason: DeliveryReason; detail?: DeliveryStallDetail; status?: DeliveryStatus }
+  | { type: 'error'; key: string; seq: number; errorClass: DeliveryStallErrorClass }
   | { type: 'input-target-changed'; key: string; seq: number; part: number }
   | { type: 'input-refused'; key: string; seq: number; part: number; refusal: DeliveryTextRefusal }
   | { type: 'input-call-succeeded'; key: string; seq: number; part: number }
@@ -55,25 +67,29 @@ export type DeliveryEngineEvent =
 export type DeliveryClient = Pick<Client, 'get' | 'sendKeys'> & CoveredClient
 export interface DeliveryEngineDeps {
   queue: DeliveryQueue; lifecycle: DeliveryLifecycle
+  /** Timing for own-row qualification before delivery effects. */
+  ownRowSettle?: Partial<OwnRowSettleServices>
   inputHolds?: AdInputHoldStore
   clientFor(key: string): Promise<DeliveryClient>
   /** Production wraps every call in withOutageDetection using this client. */
-  call?<T>(key: string, verb: AdCall, client: DeliveryClient, run: (client: DeliveryClient) => Promise<T>): Promise<T>
+  call?<T>(key: string, verb: AdCall, client: DeliveryClient, run: (client: DeliveryClient) => Promise<T>, current?: () => boolean): Promise<T>
+  busySendTiming?(key: string): BusySendTiming
   instanceId(key: string): string
   persona(key: string): { cwd: string } | undefined
   isUp(key: string): boolean; isLatched(key: string): boolean; isHeld(key: string): boolean; isConnected(key: string): boolean
   prepare(key: string, item: QueueItem): Promise<void>
-  onRow?(key: string, row: GetResult): boolean
+  onRow?(key: string, row: GetResult, observation: OwnRowObservation): boolean
   /** shared replacement when a fresh own-row marker is unproved, under the engine's client and call budget. */
   inspectUpgrade?(key: string, row: GetResult, client: DeliveryClient, beforeCall: () => void): Promise<void>
   /** Ask AD's shared sweep to publish a provisional Claude transcript reference. */
-  refreshTranscript?(key: string, client: DeliveryClient, beforeCall: () => void): Promise<boolean>
+  refreshTranscript?(key: string, client: DeliveryClient, beforeCall: () => void, current: () => boolean): Promise<boolean>
   onReadError?(key: string, error: unknown, verb: 'get'): Promise<void>
   onError?(key: string, error: unknown): void
   onInfo?(key: string, message: string): void
-  onCoveredBlocked?(key: string, reason: string): void
+  onCoveredBlocked?(key: string, reason: string, legacyTs?: string, seq?: number, legacyHoldKind?: CoveredLegacyHoldKind): void
+  onCoveredOrderBreak?(key: string, ts: string, seq?: number): void
   onEvent?(event: DeliveryEngineEvent): void
-  onSubmissionUnconfirmed?(key: string, facts: SubmissionUnconfirmedFacts, row: GetResult): void
+  onSubmissionUnconfirmed?(key: string, facts: SubmissionUnconfirmedFacts, row: GetResult, seq?: number): void
   onKeyError?(key: string, error: unknown, row: GetResult): Promise<void>
   isRestartPendingOrActive(key: string): boolean
   scheduleRestart(key: string, cwd: string): void
@@ -97,21 +113,6 @@ export interface DeliveryEngines {
   running(key: string): boolean
   snapshot(key: string): DeliveryPolicyKnowledge | undefined
   status(key: string): DeliveryStatus | undefined
-}
-export class DeliveryBudgetWait extends Error { constructor(readonly delayMs: number) { super('Delivery call budget') } }
-/** Calling it records one call. `cover` records nothing: it throws until a
- * step's `calls` all fit the window together. */
-export interface DeliveryCallBudget { (): void; cover(calls: number): void }
-/** The sliding ten-second window counts every engine and deferred call. */
-export function createDeliveryCallBudget(now: () => number, callsPerSecond = DELIVERY_MAX_AD_CALLS_PER_S): DeliveryCallBudget {
-  const calls: number[] = [], limit = callsPerSecond * 10
-  function check(at: number, count: number): void {
-    while (calls.length && calls[0]! <= at - 10000) calls.shift()
-    // Calls leave in age order: wait for the one whose expiry makes room for all.
-    const over = calls.length + Math.min(count, limit) - limit
-    if (over > 0) throw new DeliveryBudgetWait(calls[over - 1]! + 10000 - at)
-  }
-  return Object.assign(() => { const at = now(); check(at, 1); calls.push(at) }, { cover: (count: number) => check(now(), count) })
 }
 // A key's fresh reads are spent only when the budget also covers the key:
 // a read whose key is then refused fills the window that the key waits on.
@@ -191,7 +192,7 @@ function setItemMember(values: number[], seq: number, present: boolean): void {
 }
 function createQueueSummary(queue: DeliveryQueue, key: string) {
   const read = createQueueItemReader(queue, key)
-  const items = new Map<number, QueueItem>(), open: number[] = [], custody = new Set<number>()
+  const items = new Map<number, QueueItem>(), open: number[] = [], stallOpen: number[] = [], custody = new Set<number>()
   const p = { accepted: [] as number[], fixed: [] as number[], sent: [] as DeliveryPolicyKnowledge['p']['sent'][number][], refused: [] as number[], delivered: [] as DeliveryPair[], withdrawn: [] as number[] }
   const parts: Record<number, number> = {}, holds: { item: number; kind: 'memory' | 'post' }[] = []
   // Immutable between membership changes, so a new executor can inherit the
@@ -202,6 +203,7 @@ function createQueueSummary(queue: DeliveryQueue, key: string) {
     items.set(seq, item)
     if (included && unresolvedInputBlocks(item).length) custody.add(seq); else custody.delete(seq)
     setItemMember(open, seq, isOpenItem(item))
+    setItemMember(stallOpen, seq, isDeliveryStallItem(item))
     setItemMember(p.accepted, seq, included)
     setItemMember(p.fixed, seq, included && !!item.fixed)
     setItemMember(p.withdrawn, seq, included && !!item.withdrawn)
@@ -215,6 +217,10 @@ function createQueueSummary(queue: DeliveryQueue, key: string) {
           const part = 'part' in r ? r.part : Array.from({ length: parts[seq]! }, (_, n) => n + 1).find(part => !item.records.some(record => record.kind === 'delivered' && record.part === part)) ?? 1
           sends.push({ item: seq, part, offset: 0, how: 'send_kind' in r ? r.send_kind : 'unknown', attempt: r.attempt })
           if (noKeys.has(r.attempt)) refused.push(sends.length)
+        } else if (r.kind === 'submitted' && !noKeys.has(r.attempt) && !item.records.some(done => done.kind === 'delivered' && done.part === r.part)) {
+          // Custody pins Typed's in-flight target, but never authorizes its
+          // transcript/recovery-Enter machinery as an ordinary sent record.
+          sends.push({ item: seq, part: r.part, offset: 0, attempt: r.attempt, covered: true })
         } else if (r.kind === 'delivered') delivered.push([r.seq, r.part])
         else if (r.kind === 'noticed') noticed = true
       }
@@ -236,7 +242,7 @@ function createQueueSummary(queue: DeliveryQueue, key: string) {
   function refresh(): number[] {
     const changed = read()
     if (changed.reset) {
-      items.clear(); open.length = 0; custody.clear()
+      items.clear(); open.length = 0; stallOpen.length = 0; custody.clear()
       for (const values of Object.values(p)) values.length = 0
       for (const seq of Object.keys(parts)) delete parts[Number(seq)]
       holds.length = 0; notices = []
@@ -257,34 +263,77 @@ function createQueueSummary(queue: DeliveryQueue, key: string) {
     }
     previousReceiptItem = target?.[0]
   }
-  return { p, parts, holds, items, open, custody, refresh, receiptOffsets, get notices() { return notices } }
+  return { p, parts, holds, items, open, stallOpen, custody, refresh, receiptOffsets, get notices() { return notices } }
 }
 export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines {
   const clock = deps.clock ?? systemDeliveryClock, life = deps.lifecycle, constants = deps.constants
   const ms = (name: 'ENTER_DELAY_MS' | 'RECEIPT_WAIT_MS', fallback: number): number => constants?.[name] ?? fallback
   interface State {
+    reportWait?: { reason: DeliveryReason; detail?: DeliveryStallDetail }; reportError?: DeliveryStallErrorClass; reportErrorSeq?: number; reportRunObserved?: boolean
     notifiedCustody: Set<string>; queueHeld?: boolean
     queue: ReturnType<typeof createQueueSummary>; noticesInitialized: boolean
     e: DeliveryPolicyEngine; reading: DeliveryReading; row?: GetResult; receipt?: ReceiptObservation; receiptConfirmation?: () => void
     reader: DeliveryReceiptReader; receiptTarget?: DeliveryPair; receiptAttempt?: number; deadlines: Partial<Record<DeliveryTimer, number>>; budget: DeliveryCallBudget
-    rowAt: number; notNowStep: number; retryStep: number; appendRetryStep: number; lastSeq?: number; lastPart?: number; transcriptReference?: string
+    rowAt: number; notNowStep: number; shortNotNowUsed: boolean; retryStep: number; appendRetryStep: number; lastSeq?: number; lastPart?: number; transcriptReference?: string
     partialReceipt?: PartialReceiptEvidence & { seq: number }; partialLaunch?: string; partialAfterAttempts: Map<number, number>
-    pending?: { record: QueueRecord; complete(): void }; lease?: () => void; timer?: unknown; busy?: Promise<void>; stopped: boolean
+    pending?: { record: QueueRecord; complete(): void }; lease?: () => void; timer?: unknown; busy?: Promise<void>; wakePending?: OwnRowReadOwnership; stopped: boolean
     relaunch: boolean; restarted?: boolean; gone?: { row: GetResult; handedOff?: boolean }; receiptWorking: boolean; pollAfter: number; snapshot?: DeliveryPolicyKnowledge; lastRetypeEvent?: number; dialogHold: boolean; dialogMaybeOpen: boolean; recoveringReconnect?: boolean
   }
   const states = new Map<string, State>(), budgets = new Map<string, DeliveryCallBudget>()
   const abandonTurns = new Map<string, Promise<void>>()
   const forgetting = new Set<string>()
-  // Blocked/empty executors retire without polling. Their queue-derived facts
+  const pendingLaunchWrites = new Map<string, Promise<void>>()
+  // Reconnect repair can precede the first State/tick. Keep its engine life
+  // separately so forget revokes queued work even while no executor exists.
+  const keyLifetimes = new Map<string, object>()
+  // Executors with no open target retire without polling; an undecided legacy
+  // receipt keeps its target open and is checked again on the ordinary timer.
+  // Retired executors' queue-derived facts
   // and change cursor live until persona teardown; rebuilds invalidate the
   // cursor inside createQueueItemReader, including while no executor is active.
   const summaries = new Map<string, ReturnType<typeof createQueueSummary>>()
   const covered = createCoveredDelivery({ queue: deps.queue, now: clock.now,
+    readLegacyReceipt: ({ key, row, item, part }) => {
+      const s = states.get(key)!
+      return s.reader.read(agentProfileForRow(row.agent)?.deliveryTranscript, row, item, part,
+        deps.receiptReader ? deps.queue.items(key) : undefined, s.partialAfterAttempts.get(item.accepted.seq))
+    },
     log: (key, reason) => deps.onError?.(key, new Error(reason)),
     info: deps.onInfo,
     notify: deps.onCoveredBlocked,
+    orderBreak: deps.onCoveredOrderBreak,
   })
   let stopped = false
+  // A tick is awaited work, even when its caller entered through reconnect
+  // recovery. Capture the exact caller once; downstream awaits must not adopt
+  // a new persona/engine lifetime after that caller has been revoked.
+  interface Operation { key: string; ownership: OwnRowReadOwnership; caller: ReturnType<typeof ownRowRetryReadScope>; open: boolean }
+  const operations = createOperationScope<Operation>()
+  function currentOperation(key: string): Operation | undefined {
+    const operation = operations.getStore()
+    return operation?.key === key && operation.open && operation.caller === ownRowRetryReadScope(key) ? operation : undefined
+  }
+  async function inOperation<T>(key: string, ownership: OwnRowReadOwnership, work: () => Promise<T>): Promise<T> {
+    const operation: Operation = { key, ownership, caller: ownRowRetryReadScope(key), open: true }
+    try { return await operations.run(operation, work) }
+    finally { operation.open = false }
+  }
+  function operationOwnership(key: string, s?: State): OwnRowReadOwnership {
+    const caller = ownRowRetryReadScope(key)
+    let lifetime = keyLifetimes.get(key)
+    if (!lifetime) { lifetime = {}; keyLifetimes.set(key, lifetime) }
+    const ownership = beginOwnRowRead(key, [lifetime, ...(s ? [s] : []), ...(caller ? [caller.owner] : [])])
+    const current = (): boolean => {
+      try { return !stopped && !s?.stopped && ownership.current() && (caller === undefined || caller.goes()) }
+      catch { return false }
+    }
+    return { owners: ownership.owners, current, check: () => { if (!current()) throw new OwnRowSettleCancelled() } }
+  }
+  function operationCurrent(key: string): boolean {
+    const operation = currentOperation(key)
+    return operation ? operation.ownership.current() : ownRowRetryReadGoes(key)
+  }
+  function checkOperation(key: string): void { if (!operationCurrent(key)) throw new OwnRowSettleCancelled() }
   const typed = new Set<string>()
   const reportedPartials = new Set<string>()
   function emit(event: DeliveryEngineEvent): void { try { void Promise.resolve(deps.onEvent?.(event)).catch(() => {}) } catch {} }
@@ -293,7 +342,7 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
     let queue = summaries.get(key)
     if (!queue) { queue = createQueueSummary(deps.queue, key); summaries.set(key, queue) }
     queue.receiptOffsets(undefined, 0, 0)
-    const s: State = { notifiedCustody: new Set(), queue, noticesInitialized: false, e: createDeliveryPolicyState(), reading: createDeliveryReading(), reader: deps.receiptReader?.() ?? createQueueDeliveryReceiptReader(deps.queue, key), partialAfterAttempts: new Map(), deadlines: {}, budget: budget(key), rowAt: -Infinity, notNowStep: 0, retryStep: 0, appendRetryStep: 0, stopped: false, relaunch: true, receiptWorking: false, pollAfter: 0, dialogHold: false, dialogMaybeOpen: false }
+    const s: State = { notifiedCustody: new Set(), queue, noticesInitialized: false, e: createDeliveryPolicyState(), reading: createDeliveryReading(), reader: deps.receiptReader?.() ?? createQueueDeliveryReceiptReader(deps.queue, key), partialAfterAttempts: new Map(), deadlines: {}, budget: budget(key), rowAt: -Infinity, notNowStep: 0, shortNotNowUsed: false, retryStep: 0, appendRetryStep: 0, stopped: false, relaunch: true, receiptWorking: false, pollAfter: 0, dialogHold: false, dialogMaybeOpen: false }
     states.set(key, s); life.engineRunning(key, true); return s
   }
   function receiptOnly(s: State, head: QueueItem, pair: DeliveryPair): boolean {
@@ -303,7 +352,7 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
     const id = `${s.e.target[0]}:${s.e.target[1]}`
     if (s.notifiedCustody.has(id) || !s.row) return
     s.notifiedCustody.add(id)
-    deps.onSubmissionUnconfirmed?.(key, facts, s.row)
+    deps.onSubmissionUnconfirmed?.(key, facts, s.row, s.e.target[0])
   }
   function release(s: State): void { s.lease?.(); s.lease = undefined; s.e.request = 'none' }
   function timers(s: State): void { for (const name of Object.keys(s.e.timers) as DeliveryTimer[]) s.e.timers[name] = Math.max(0, (s.deadlines[name] ?? 0) - clock.now()) }
@@ -329,13 +378,30 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
     const reported = reportedTarget(key, s)
     if (!reported) return undefined
     const { head, part } = reported
+    return itemStatus(key, s, head, part, covered.adWait(key, head, part))
+  }
+  function itemStatus(key: string, s: State, head: QueueItem, part: number, adWait?: string): DeliveryStatus {
     const deferred = life.deferred(key)
     const partial = s.partialReceipt
     const partialReceipt = partial?.seq === head.accepted.seq && partial.part === part
       ? { part: partial.part, expectedBytes: partial.expectedBytes, receivedBytes: partial.receivedBytes } : undefined
     return { key, seq: head.accepted.seq, count: s.queue.open.length, ageMs: Math.max(0, clock.now() - itemOpenedAt(head)), retypeCount: head.retypeCount,
       row: s.restarted === true ? (s.row?.state === 'ended' || s.row?.state === 'missing' ? s.row.state : 'absent') : s.row?.state, marker: s.row?.labels?.tag_prompt === '1', relay: s.row?.relay_mode === 'on', connected: deps.isConnected(key), up: deps.isUp(key),
-      latched: deps.isLatched(key), held: deps.isHeld(key), receiptWorking: s.receiptWorking, dialogMaybeOpen: s.dialogMaybeOpen, reconnectDeferred: !!deferred, partialReceipt }
+      latched: deps.isLatched(key), held: deps.isHeld(key), receiptWorking: s.receiptWorking, dialogMaybeOpen: s.dialogMaybeOpen, reconnectDeferred: !!deferred, adWait, partialReceipt }
+  }
+  /** SR-16's Head is queue order, independent of the dispatch target and
+   * SR-15's oldest unfinished Pair. Report only this item's own AD wait. */
+  function stallStatus(key: string, s: State): DeliveryStatus | undefined {
+    refreshQueue(s)
+    const head = s.queue.items.get(s.queue.stallOpen[0]!)
+    if (!head) return undefined
+    const part = (head.fixed?.parts.findIndex((_, index) => !head.records.some(r => r.kind === 'delivered' && r.part === index + 1)) ?? -1) + 1
+    return itemStatus(key, s, head, part, covered.headAdWait(key, head))
+  }
+  function stallReason(s: State, facts: DeliveryStatus | undefined, reason: DeliveryReason): DeliveryReason {
+    const head = facts && s.queue.items.get(facts.seq)
+    if (head && coveredItemBlocked(head)) return 'held'
+    return facts?.adWait ? 'covered-held' : reason
   }
   function resetPartialLaunch(key: string, s: State): void {
     // AD's observed transition excludes earlier sends even when a resumed
@@ -352,31 +418,100 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
     reportedPartials.add(identity)
     emit({ type: 'partial-receipt', key, ...s.partialReceipt })
   }
-  function wait(key: string, s: State, reason: DeliveryReason): void { const facts = status(key, s); if (facts) emit({ type: 'waiting', key, seq: facts.seq, reason, ageMs: facts.ageMs, status: facts }) }
-  function schedule(key: string, s: State, delay = DELIVERY_ROW_POLL_MS): void {
-    if (stopped || s.stopped) return
-    if (s.timer !== undefined) clock.clearTimeout(s.timer)
-    s.timer = clock.setTimeout(() => { s.timer = undefined; void api.tick(key) }, Math.max(1, delay))
+  function wait(key: string, s: State, reason: DeliveryReason): void {
+    const facts = stallStatus(key, s)
+    reason = stallReason(s, facts, reason)
+    s.reportWait = { reason }; s.reportRunObserved = true
+    // An adapter cooldown is not evidence that a local dispatch failure has
+    // recovered. Retain its safe diagnosis until a substantive result/exit.
+    if (reason !== 'covered-held' || facts?.adWait || facts?.seq !== s.reportErrorSeq) s.reportError = undefined
+    if (facts) {
+      if (s.reportError) emit({ type: 'error', key, seq: facts.seq, errorClass: s.reportError })
+      else emit({ type: 'waiting', key, seq: facts.seq, reason, ageMs: facts.ageMs, status: facts })
+    }
   }
-  async function ad<T>(key: string, s: State, verb: AdCall, run: (client: DeliveryClient) => Promise<T>): Promise<T> {
+  function poll(key: string, s: State, reason?: DeliveryReason, detail?: DeliveryStallDetail): void {
+    s.reportRunObserved = true
+    if (reason) s.reportWait = { reason, ...(detail ? { detail } : {}) }
+    try {
+      refreshQueue(s)
+      const stallHead = s.queue.items.get(s.queue.stallOpen[0]!)
+      // No delivery executor exists behind a Post Hold. Reporting observes its
+      // local queue facts independently; do not invent an engine target for it.
+      if (stallHead?.hold?.kind === 'post' && stallHead.hold.state === 'unresolved') return
+      const facts = stallStatus(key, s), seq = facts?.seq ?? s.queue.stallOpen[0]
+      if (seq === undefined) return
+      const ownReason = stallReason(s, facts, s.reportWait?.reason ?? 'state')
+      if (seq !== s.reportErrorSeq || facts?.adWait || stallHead && coveredItemBlocked(stallHead)) s.reportError = undefined
+      if (s.reportError) emit({ type: 'error', key, seq, errorClass: s.reportError })
+      else emit({ type: 'poll', key, seq, reason: ownReason, ...(s.reportWait?.detail && ownReason === s.reportWait.reason ? { detail: s.reportWait.detail } : {}), ...(facts ? { status: facts } : {}) })
+    } catch { /* reporting cannot interrupt the delivery executor */ }
+  }
+  function reportError(key: string, s: State, error: unknown): void {
+    s.reportError = deliveryStallErrorClassOf(error)
+    try { s.reportErrorSeq = stallStatus(key, s)?.seq ?? s.queue.stallOpen[0] }
+    catch { s.reportErrorSeq = s.queue.stallOpen[0] }
+    poll(key, s)
+  }
+  function schedule(key: string, s: State, delay = DELIVERY_ROW_POLL_MS): void {
+    if (stopped || s.stopped || !operationCurrent(key)) return
+    if (s.timer !== undefined) clock.clearTimeout(s.timer)
+    s.timer = runOutsideAttempts(() => clock.setTimeout(() => { s.timer = undefined; void api.tick(key) }, Math.max(1, delay)))
+  }
+  async function ad<T>(key: string, s: State, verb: AdCall, run: (client: DeliveryClient) => Promise<T>, sameClient?: DeliveryClient): Promise<T> {
     if (stopped || s.stopped) throw new Error('Delivery stopped')
-    const client = await deps.clientFor(key)
+    const ownership = currentOperation(key)?.ownership ?? operationOwnership(key, s)
+    ownership.check()
+    const client = sameClient ?? await deps.clientFor(key)
+    ownership.check()
     if (stopped || s.stopped) throw new Error('Delivery stopped')
     s.budget()
-    return deps.call ? deps.call(key, verb, client, run) : run(client)
+    try {
+      const result = await (deps.call ? deps.call(key, verb, client, run, ownership.current) : run(client))
+      ownership.check()
+      return result
+    } catch (error) { ownership.check(); throw error }
   }
   async function readRow(key: string, s: State, force = false): Promise<boolean> {
+    checkOperation(key)
+    const savingLaunch = pendingLaunchWrites.get(key)
+    if (savingLaunch) { await savingLaunch.catch(() => {}); checkOperation(key) }
     if (clock.now() - s.rowAt < DELIVERY_ROW_POLL_MS && s.row && !force) return true
     s.rowAt = clock.now()
     const runningAgentRead = beginRunningAgentRead(key)
     const current = () => !stopped && !s.stopped && states.get(key) === s && life.active(key) && runningAgentRead.current()
+    const ownership = currentOperation(key)?.ownership ?? operationOwnership(key, s)
+    const observation = captureOwnRowObservation(key)
+    const check = (): void => { ownership.check(); if (!current()) throw new OwnRowSettleCancelled() }
     try {
+      check()
       const holds = deps.inputHolds
       const prior = holds?.get(key)
       refreshQueue(s)
       const queuedBeforeRead = captureQueuedInputLaunch([...s.queue.custody].map(seq => s.queue.items.get(seq)!))
-      const row = await ad(key, s, 'get', client => client.get({ instance_id: deps.instanceId(key) }))
-      if (!current()) { s.rowAt = -Infinity; return false }
+      let readClient: DeliveryClient | undefined
+      const read = async () => {
+        const row = await ad(key, s, 'get', client => {
+          readClient ??= client
+          return readClient.get({ instance_id: deps.instanceId(key) })
+        }, readClient)
+        check()
+        if (row.instance_id === deps.instanceId(key)) await covered.observeLegacyLaunch(key, row, () => current() && ownership.current())
+        check()
+        return row
+      }
+      let row = await read()
+      check()
+      if (row.instance_id === deps.instanceId(key)) row = await qualifyOwnRowRead(row, read, {
+        owner: key, additionalOwners: [s], services: deps.ownRowSettle, ownership,
+        goes: () => ownership.current() && deps.persona(key) !== undefined && deps.isUp(key),
+      })
+      check()
+      if (stopped || s.stopped) return false
+      // Freeze latch ownership at response time: onRow runs after custody
+      // awaits, and an episode begun after this answer is never its own.
+      const ownedAtAnswer = observation.ownsCurrent()
+      const answered: OwnRowObservation = { ownsCurrent: () => ownedAtAnswer && observation.ownsCurrent() }
       if (row.instance_id !== deps.instanceId(key)) {
         // Neither a foreign row nor the cached own row can authorize receipts
         // after this failed observation. Keep custody for the next normal poll.
@@ -389,14 +524,16 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
       if (s.partialLaunch !== undefined && s.partialLaunch !== partialLaunch) resetPartialLaunch(key, s)
       s.partialLaunch = partialLaunch
       s.row = row
+      covered.observeRow(key, row)
       if (row.instance_id === deps.instanceId(key)) {
         // Save queued release evidence before the control hold can be unlinked.
         refreshQueue(s)
         if (holds && clearDeliveredInputHold(deps.queue, holds, key)) life.releaseInput(key)
         const released = await observeQueuedInputLaunch(deps.queue, key, row, queuedBeforeRead, {
           binding: prior?.kind === 'record' ? prior.record.binding : undefined, releasedDelivery: holds?.releasedDelivery(key),
-        }, () => !stopped && !s.stopped)
-        if (!current()) { s.rowAt = -Infinity; return false }
+        }, () => current() && ownership.current())
+        check()
+        if (stopped || s.stopped) return false
         if (holds && prior) {
           const observed = holds.observeLaunch(key, { instanceId: row.instance_id, state: row.state, rowStartedAt: row.started_at, sessionId: row.session_id, launchStartedAt: row.launch_started_at }, prior)
           if (observed.ok && observed.value === 'cleared') life.releaseInput(key)
@@ -404,19 +541,27 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
           if (held.kind === 'blocked' || (held.kind === 'record' && held.record.step === 'uncertain')) life.holdInput(key)
         }
         if (released && s.queueHeld) releaseQueueHold(key, s)
+        // Receipt-only, input-held and unfixed heads still report covered
+        // legacy custody. Reporting grants no lease, keys or receipt authority.
+        refreshQueue(s)
+        const target = reportedTarget(key, s)
+        if (target) covered.reportLegacyHold({ key, row, item: target.head, part: target.part, current: ownership.current })
       }
       if (row.state !== 'waiting' || !row.unproven_requests?.length || row.unproven_requests.some(r => r.decision === null)) s.dialogHold = false
       life.observeRow(key, row)
       if ((row.state === 'ended' || row.state === 'missing') && !life.coveredReconnectRun(key)) restart(key, s)
-      if (deps.onRow?.(key, row)) { wait(key, s, 'held'); return false }
+      if (deps.onRow?.(key, row, answered)) { check(); wait(key, s, 'held'); return false }
+      check()
       const markerMissing = row.labels?.tag_prompt !== '1'
       // this fresh own-row get already proves the current
       // marker. Independent send-gate reads still recheck it before keys.
       if (deps.inspectUpgrade && (markerMissing || row.instance_id !== deps.instanceId(key))) {
         if (markerMissing) release(s)
         const client = await deps.clientFor(key)
+        check()
         if (stopped || s.stopped) return false
         await deps.inspectUpgrade(key, row, client, s.budget)
+        check()
         if (stopped || s.stopped) return false
         if (markerMissing) {
           wait(key, s, 'marker')
@@ -431,8 +576,11 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
       return true
     } catch (error) {
       if (!current()) { s.rowAt = -Infinity; return false }
+      if (error instanceof OwnRowSettleCancelled) return false
+      if (!ownership.current()) return false
       if (error instanceof DeliveryBudgetWait) throw error
       await deps.onReadError?.(key, error, 'get')
+      check()
       if (stopped || s.stopped) return false
       deps.onError?.(key, error)
       if (isAdErrorInstance(error, ErrSpawnNotFound)) {
@@ -448,6 +596,7 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
         } else restart(key, s)
         wait(key, s, 'state')
       }
+      reportError(key, s, error)
       return false
     } finally {
       runningAgentRead.finish()
@@ -472,6 +621,7 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
     // A hold or refused sequence can outlive this AD life. Re-read even
     // inside the row cache window before using its old GONE evidence.
     const fresh = await readRow(key, s, true), row = s.row
+    checkOperation(key)
     if (s.gone !== gone) return
     if ((row && (row.session_id !== gone.row.session_id || row.launch_started_at !== gone.row.launch_started_at))) {
       s.gone = undefined; s.restarted = false; return
@@ -516,9 +666,10 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
   }
   async function observe(key: string, s: State, head: QueueItem, part: number, force = false): Promise<boolean> {
     if (!await readRow(key, s, force) || !s.row) return false
+    checkOperation(key)
     // A fresh capability observation dispatches before any legacy transcript
     // receipt or retype can settle a covered submission.
-    if (isCoveredRow(s.row) || hasUnresolvedCoveredCustody(head)) return false
+    if (isCoveredRow(s.row) || hasUnresolvedCoveredCustody(head)) { poll(key, s, 'held', 'receipt-only'); return false }
     let row = s.row
     let profile = agentProfileForRow(row.agent)
     const readReceipt = () => {
@@ -535,10 +686,13 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
       row.instance_id === deps.instanceId(key) && !['pending', 'ended', 'missing'].includes(row.state) &&
       (head.unknownSend || effectiveSends(head, part).length > 0)) {
       const client = await deps.clientFor(key)
+      checkOperation(key)
       if (stopped || s.stopped || !life.active(key) || !deps.isUp(key) || deps.isLatched(key) || deps.isHeld(key)) return false
-      if (!await deps.refreshTranscript(key, client, s.budget)) return false
+      if (!await deps.refreshTranscript(key, client, s.budget, operations.getStore()!.ownership.current)) return false
+      checkOperation(key)
       if (stopped || s.stopped || !life.active(key) || !deps.isUp(key) || deps.isLatched(key) || deps.isHeld(key)) return false
       if (!await readRow(key, s, true) || !s.row) return false
+      checkOperation(key)
       row = s.row
       profile = agentProfileForRow(row.agent)
       receipt = readReceipt()
@@ -566,6 +720,7 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
   async function revalidateKeys(key: string, s: State): Promise<boolean> {
     s.budget.cover(KEY_STEP_CALLS)
     const fresh = await readRow(key, s, true), row = s.row
+    checkOperation(key)
     const allowed = fresh && row && life.owner(key) === 'delivery' &&
       !s.relaunch && row.session_id === s.e.sessionSeen &&
       (s.e.phase === 'recovery-enter' ? recoveryEnterGate : firstSendGate)({ ...s.reading, row: row.state, marker: row.labels?.tag_prompt === '1',
@@ -602,6 +757,8 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
     if (sent.send_kind === 'retype' && s.lastRetypeEvent !== sent.attempt) { s.lastRetypeEvent = sent.attempt; emit({ type: 'retyped', key, seq: sent.seq, part: sent.part, count: deps.queue.item(key, sent.seq)?.retypeCount ?? s.e.retypes[sent.seq] ?? 0 }) }
   }
   async function keyError(key: string, s: State, error: unknown, textCall: boolean): Promise<void> {
+    const ownership = operations.getStore()!.ownership
+    ownership.check()
     if (error instanceof DeliveryBudgetWait) throw error
     const row = s.row!
     const facts = submissionUnconfirmedFactsOf(error, textCall ? 'text' : 'enter')
@@ -619,18 +776,24 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
           life.holdInput(key)
         }
         const record: QueueRecord = { v: 1, kind: 'submission-blocked', seq, attempt: s.e.attempt, at: clock.now(), reason: AD_INPUT_UNCONFIRMED }
-        try { await deps.queue.append(key, record); savedUncertainty = true }
-        catch (appendError) { queueWrite(s, record, () => {}); deps.onError?.(key, appendError) }
+        try { await deps.queue.append(key, record, ownership.current); savedUncertainty = true }
+        catch (appendError) { checkOperation(key); queueWrite(s, record, () => {}); deps.onError?.(key, appendError) }
+        checkOperation(key)
         s.e.phase = 'receipt'; release(s)
         if (!savedUncertainty) return // Retry persistence before reads or notices.
       }
       await readRow(key, s, true)
+      checkOperation(key)
       if (facts.kind !== 'not_started') {
         notifyCustody(key, s, facts)
         return
       }
       const steps = constants?.NOT_NOW_RETRY_MS ?? NOT_NOW_RETRY_MS
-      s.deadlines.notNow = clock.now() + steps[Math.min(s.notNowStep++, steps.length - 1)]!
+      // Only the first validated no-input text refusal gets a row-poll retry.
+      // It spends no ladder slot; a spell begun by another refusal stays there.
+      const shortRetry = textCall && s.notNowStep === 0 && !s.shortNotNowUsed
+      s.deadlines.notNow = clock.now() + (shortRetry ? DELIVERY_ROW_POLL_MS : steps[Math.min(s.notNowStep++, steps.length - 1)]!)
+      if (shortRetry) s.shortNotNowUsed = true
       s.e.phase = textCall ? 'refused' : 'enter'
       // A definite Enter refusal retains the known draft until its retry.
       // Never retry within the same tick or turn it into a receipt timeout.
@@ -646,7 +809,9 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
       if (kind) emit({ type: 'input-refused', key, seq: s.e.target[0], part: s.e.target[1], refusal: { kind } })
     }
     await deps.onKeyError?.(key, error, row)
+    checkOperation(key)
     if (isAdErrorInstance(error, ErrInvalidFlags) && !deps.onKeyError) await classifyWithInvalidFlagsRecheck(error)
+    checkOperation(key)
     if (isAdErrorInstance(error, ErrSpawnNotInteractive) || isAdErrorInstance(error, ErrSpawnNotFound)) {
       if (await readRow(key, s, true)) {
         if (s.row?.state === 'ended' || s.row?.state === 'missing') restart(key, s)
@@ -655,6 +820,7 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
     s.dialogMaybeOpen = isAdErrorInstance(error, ErrDialogMaybeOpen)
     if (s.dialogMaybeOpen) {
       const fresh = await readRow(key, s, true)
+      checkOperation(key)
       const requests = s.row?.unproven_requests
       s.dialogHold = fresh && s.row?.state === 'waiting' && !!requests?.length && requests.every(r => r.decision !== null)
       if (s.dialogHold) wait(key, s, 'dialog-hold')
@@ -666,15 +832,33 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
     wait(key, s, 'not-now')
   }
   async function run(key: string, s: State): Promise<void> {
+    const ownership = operations.getStore()!.ownership
     let nextDelay = DELIVERY_ROW_POLL_MS
     let observedPair: DeliveryPair | undefined, readyObserved = false, coveredChecked = false
+    async function prepareHead(head: QueueItem): Promise<boolean> {
+      poll(key, s, 'state', 'prepare')
+      await deps.prepare(key, head)
+      ownership.check()
+      // Preparation's wake arrives while this run is busy. Rebuild from
+      // the durable head now on either transport, unless it still needs retry.
+      if (!deps.queue.item(key, head.accepted.seq)?.fixed) return false
+      coveredChecked = false
+      return true
+    }
     try {
+      ownership.check()
+      s.reportRunObserved = false
+      if (!s.reportWait) poll(key, s, 'state')
+      const stallHead = s.queue.items.get(s.queue.stallOpen[0]!)
+      if (stallHead) covered.reportDurableHold({ key, item: stallHead, current: ownership.current })
       // A concurrent local hold may have delayed the GONE handoff. This
       // engine retains it only for the launch whose key call failed.
       await refreshGone(key, s, s.recoveringReconnect)
+      ownership.check()
       // Finish our own append/call continuations without replacing the key
       // reading. Every new operation obtains a fresh row and gate grant.
       for (let turns = 0; turns < 40 && !stopped && !s.stopped; turns++) {
+        ownership.check()
         let k = build(key, s), pair = selectDeliveryTarget(k), part = pair[1]
         const target = deps.queue.item(key, pair[0])
         const head = target && isOpenItem(target) ? target : undefined
@@ -682,48 +866,70 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
           release(s); states.delete(key); life.engineRunning(key, false); return
         }
         if (!s.pending && (!deps.isUp(key) || deps.isLatched(key) || deps.isHeld(key))) { release(s); wait(key, s, 'held'); break }
-        if (!s.pending && deps.queue.isWritable?.(key) === false) { release(s); wait(key, s, 'queue-unwritable'); nextDelay = RETYPE_BACKOFF_MS[0]; break }
-        // Covered dispatch takes the open FIFO head after the
+        if (!s.pending && deps.queue.isWritable?.(key) === false) {
+          // Covered Finals are re-fetched, never cached across runs. Repair
+          // a failed append's rollback first so the writability guard cannot
+          // prevent that fresh lookup and durable retry forever.
+          if (s.row && (isCoveredRow(s.row) || head && hasUnresolvedCoveredCustody(head)) && deps.queue.retryPendingWrites) {
+            await deps.queue.retryPendingWrites(key, ownership.current)
+            ownership.check()
+            if (deps.queue.isWritable?.(key) !== false) continue
+          }
+          release(s); wait(key, s, 'queue-unwritable'); nextDelay = RETYPE_BACKOFF_MS[0]; break
+        }
+        // Covered dispatch starts after the
         // held and writability gates, before any legacy observation. Typed
         // text keeps its Enter step; pressEnter refuses a covered row itself.
         const coveredHead = head
         if (coveredHead && !receiptOnly(s, coveredHead, pair) && !s.pending && !coveredChecked && s.e.phase !== 'enter' && s.e.phase !== 'recovery-enter') {
           coveredChecked = true
           if (!await readRow(key, s) || !s.row) { release(s); return }
+          ownership.check()
           if (isCoveredRow(s.row) || hasUnresolvedCoveredCustody(coveredHead)) {
-            if (!coveredHead.fixed) {
-              await deps.prepare(key, coveredHead)
-              // Preparation's wake arrives while this run is busy. Rebuild
-              // from the durable head now, unless preparation still needs retry.
-              if (deps.queue.item(key, coveredHead.accepted.seq)?.fixed) { coveredChecked = false; continue }
-              return
-            }
-            const part = coveredHead.fixed.parts.findIndex((_, i) => !coveredHead.records.some(r => r.kind === 'delivered' && r.part === i + 1)) + 1
+            const part = (coveredHead.fixed?.parts.findIndex((_, i) => !coveredHead.records.some(r => r.kind === 'delivered' && r.part === i + 1)) ?? 0) + 1
             if (s.e.target[0] !== coveredHead.accepted.seq || s.e.target[1] !== part) emit({ type: 'input-target-changed', key, seq: coveredHead.accepted.seq, part })
             s.e.target = [coveredHead.accepted.seq, part]
             if (life.owner(key) === 'free') s.lease = life.acquire(key, 'delivery')
-            let coveredAction: Awaited<ReturnType<typeof covered.step>>
+            if (!s.lease || life.owner(key) !== 'delivery') { wait(key, s, 'held'); return }
+            let coveredAction: Awaited<ReturnType<typeof covered.run>>
+            let headPreparationPending = false
             try {
-              coveredAction = await covered.step({ key, item: coveredHead, row: s.row, part,
+              coveredAction = await covered.run({ key, row: s.row, busySendTiming: deps.busySendTiming ? () => deps.busySendTiming!(key) : undefined,
+                current: ownership.current,
                 client: () => deps.clientFor(key),
+                cover: calls => s.budget.cover(calls),
                 requestReconnect: (identity, session) => {
-                  if (!stopped && !s.stopped && states.get(key) === s && life.active(key)) life.requestCoveredReconnect(key, identity, session)
+                  if (ownership.current() && states.get(key) === s && life.active(key)) life.requestCoveredReconnect(key, identity, session)
                 },
                 readRow: async () => await readRow(key, s, true) ? s.row : undefined,
-                ready: () => !stopped && !s.stopped && life.active(key) && life.owner(key) === 'delivery' && deps.isUp(key) && !deps.isLatched(key) && !deps.isHeld(key) && !life.inputHeld(key) && policyMcpSatisfied(s.row, deps.isConnected(key)) && s.row?.labels?.tag_prompt === '1' && s.row.relay_mode === 'on' && !['ended', 'missing', 'pending'].includes(s.row.state),
-                call: (verb, run) => ad(key, s, verb, run),
+                ready: () => ownership.current() && life.active(key) && life.owner(key) === 'delivery' && deps.isUp(key) && !deps.isLatched(key) && !deps.isHeld(key) && !life.inputHeld(key) && policyMcpSatisfied(s.row, deps.isConnected(key)) && s.row?.labels?.tag_prompt === '1' && s.row.relay_mode === 'on' && !['ended', 'missing', 'pending'].includes(s.row.state),
+                call: (verb, run) => {
+                  if (!s.lease || life.owner(key) !== 'delivery') throw new OwnRowSettleCancelled()
+                  return ad(key, s, verb, run)
+                },
                 prepareReceiptConfirmation: () => prepareReceiptConfirmation(key, s),
-                delivered: () => {
-                  emit({ type: 'delivered', key, seq: coveredHead.accepted.seq, part })
-                  const item = deps.queue.item(key, coveredHead.accepted.seq)
+                prepare: async item => {
+                  poll(key, s, 'state', 'prepare')
+                  await deps.prepare(key, item)
+                  headPreparationPending = s.queue.stallOpen[0] === item.accepted.seq && !deps.queue.item(key, item.accepted.seq)?.fixed
+                },
+                delivered: (completed, part) => {
+                  emit({ type: 'delivered', key, seq: completed.accepted.seq, part })
+                  const item = deps.queue.item(key, completed.accepted.seq)
                   if (item?.delivered) emit({ type: 'item-delivered', key, seq: item.accepted.seq, at: clock.now(), waitMs: Math.max(0, clock.now() - item.accepted.received_at) })
                 },
               })
             } finally { release(s); s.e.phase = 'ready' }
+            ownership.check()
             if (coveredAction !== 'legacy') {
               if ((!deps.isConnected(key) || life.coveredReconnect(key) || life.coveredReconnectRun(key)) && life.deferred(key)?.due && !s.recoveringReconnect) await life.retryReconnect(key)
-              wait(key, s, coveredAction === 'blocked' ? 'held' : 'receipt'); return
+              ownership.check()
+              if (headPreparationPending && coveredAction === 'waiting') { poll(key, s, 'state', 'prepare'); return }
+              wait(key, s, coveredAction === 'blocked' ? 'held' : coveredAction === 'waiting' ? 'covered-held' : 'receipt'); return
             }
+            // Reconciliation may have completed several parts or retired
+            // switch intents. Rebuild Typed's target before it can type.
+            continue
           }
         }
         const observedItem = head
@@ -732,12 +938,13 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
           emit({ type: 'input-target-changed', key, seq: head.accepted.seq, part })
           // Retype spacing belongs to the FIFO item, spanning its parts.
           if (s.lastSeq !== head.accepted.seq) s.retryStep = 0
-          s.lastSeq = head.accepted.seq; s.lastPart = part; s.lastRetypeEvent = undefined; s.e.target = pair; s.notNowStep = 0
+          s.lastSeq = head.accepted.seq; s.lastPart = part; s.lastRetypeEvent = undefined; s.e.target = pair; s.notNowStep = 0; s.shortNotNowUsed = false
           s.e.recoveryAttempt = undefined
         }
         if (!s.pending && observedItem && (s.e.phase === 'ready' || s.e.phase === 'receipt' || !s.row)
           && (!observedPair || observedPair[0] !== observedItem.accepted.seq || observedPair[1] !== observedPart || (s.e.phase === 'ready' && !readyObserved))) {
           if (!await observe(key, s, observedItem, observedPart)) { release(s); break }
+          ownership.check()
           // Pure transitions and durable appends consume this tick's reading.
           // The gate still obtains its own fresh observation below; do not
           // replace the engine reading again after that independent grant.
@@ -755,10 +962,12 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
         if (action === 'commitAppend') {
           const pending = s.pending!
           try {
-            await deps.queue.append(key, pending.record)
+            await deps.queue.append(key, pending.record, ownership.current)
+            ownership.check()
             if (s.pending === pending) s.pending = undefined
             s.e.appendBlocked = false; s.appendRetryStep = 0; pending.complete()
           } catch (error) {
+            ownership.check()
             s.e.appendBlocked = true; release(s); wait(key, s, 'queue-unwritable')
             const backoff = constants?.RETYPE_BACKOFF_MS ?? RETYPE_BACKOFF_MS
             s.deadlines.backoff = clock.now() + backoff[Math.min(s.appendRetryStep++, backoff.length - 1)]!
@@ -771,7 +980,7 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
           release(s); s.e.phase = 'ready'; s.e.sessionSeen = k.r.session
           s.relaunch = false; s.receiptWorking = false
           s.e.recoveryAttempt = undefined
-          s.e.retypes = {}; s.dialogHold = false; s.dialogMaybeOpen = false; s.retryStep = 0; s.notNowStep = 0
+          s.e.retypes = {}; s.dialogHold = false; s.dialogMaybeOpen = false; s.retryStep = 0; s.notNowStep = 0; s.shortNotNowUsed = false
           s.deadlines.backoff = 0; s.deadlines.notNow = 0; s.deadlines.enterDelay = 0
           continue
         }
@@ -798,7 +1007,7 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
         }
         if (action === 'fixText') {
           release(s)
-          try { await deps.prepare(key, head!) } catch (error) { wait(key, s, 'queue-unwritable'); deps.onError?.(key, error) }
+          try { if (await prepareHead(head!)) continue } catch (error) { ownership.check(); wait(key, s, 'queue-unwritable'); deps.onError?.(key, error) }
           break
         }
         if (action === 'requestGate') {
@@ -808,6 +1017,7 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
           // observation. The engine's prior external reading stays frozen.
           const saved = s.reading
           if (!await observe(key, s, observedItem!, observedPart, true)) { s.e.request = 'none'; s.reading = saved; break }
+          ownership.check()
           const gateKnowledge = build(key, s), choice = decideGate(gateKnowledge)
           if (selectDeliveryTarget(gateKnowledge).some((value, i) => value !== pair[i])) { release(s); continue }
           // A writer failure may have released an already-recorded attempt's
@@ -825,7 +1035,7 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
             s.lease = life.acquire(key, 'delivery')
             if (s.lease) { s.e.request = 'granted'; s.e.keyReading = { ...s.reading }; continue }
           }
-          s.e.request = 'none'; break
+          s.e.request = 'none'; poll(key, s, 'state', 'gate'); break
         }
         if (action === 'recordSend' || action === 'recordRecoveryEnter') {
           const retype = (effectiveSends(head!, part).length > 0 || head!.unknownSend)
@@ -844,10 +1054,11 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
           try {
             const params: SendKeysParams = { instance_id: deps.instanceId(key), text: head!.fixed!.parts[part - 1], no_enter: true }
             await ad(key, s, 'send-keys', client => client.sendKeys(params))
+            ownership.check()
             emit({ type: 'input-call-succeeded', key, seq: pair[0], part })
             if (part === 1 && effectiveSends(head!, part).at(-1)?.send_kind === 'text' && !typed.has(`${key}:${pair[0]}`)) { typed.add(`${key}:${pair[0]}`); emit({ type: 'first-typed', key, seq: pair[0], part }) }
             s.dialogMaybeOpen = false
-            s.notNowStep = 0; s.deadlines.notNow = 0; s.e.phase = 'enter'; s.deadlines.enterDelay = clock.now() + ms('ENTER_DELAY_MS', ENTER_DELAY_MS)
+            s.notNowStep = 0; s.shortNotNowUsed = false; s.deadlines.notNow = 0; s.e.phase = 'enter'; s.deadlines.enterDelay = clock.now() + ms('ENTER_DELAY_MS', ENTER_DELAY_MS)
           } catch (error) { await keyError(key, s, error, true) }
           if (s.e.phase === 'enter') { nextDelay = ms('ENTER_DELAY_MS', ENTER_DELAY_MS); break }
           continue
@@ -858,6 +1069,7 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
           const recovery = s.e.phase === 'recovery-enter'
           try {
             await ad(key, s, 'send-keys', client => client.sendKeys({ instance_id: deps.instanceId(key), key: 'Enter' }))
+            ownership.check()
             emit({ type: 'input-call-succeeded', key, seq: pair[0], part })
             // The durable intent precedes keys. A restart or any refused or
             // uncertain recovery retries Enter before it can append text.
@@ -891,6 +1103,7 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
           // This tick may be awaited by that same reconnect's recovery hook.
           // Let the enclosing attempt continue instead of joining its promise.
           if (!s.recoveringReconnect) await life.retryReconnect(key)
+          ownership.check()
           break
         }
         if (action === 'stopAbsent') { release(s); wait(key, s, 'state'); break }
@@ -911,10 +1124,14 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
         break
       }
     } catch (error) {
+      // Awaited continuations fail with cancellation before reaching here.
+      // Keep reporting a synchronous local failure that itself stopped the
+      // executor (for example, a durable custody-store failure).
+      if (error instanceof OwnRowSettleCancelled || !ownRowRetryReadGoes(key)) { release(s); return }
       // Typed text keeps its lease through a budget wait until its Enter.
       if (error instanceof DeliveryBudgetWait) { if (s.e.phase === 'enter' && life.owner(key) === 'delivery') s.e.request = 'none'; else release(s); nextDelay = error.delayMs }
-      else { release(s); deps.onError?.(key, error) }
-    } finally { if (states.get(key) === s && !stopped && !s.stopped) schedule(key, s, nextDelay) }
+      else { release(s); reportError(key, s, error); deps.onError?.(key, error) }
+    } finally { if (ownership.current() && states.get(key) === s && !stopped && !s.stopped) { if (!s.reportRunObserved) poll(key, s); schedule(key, s, nextDelay) } }
   }
   const api: DeliveryEngines = {
     abandonHead(key, seq) {
@@ -941,6 +1158,7 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
         try {
           const at = clock.now(), outcome = await deps.queue.abandon(key, seq, at)
           if (outcome !== 'abandoned') return outcome
+          covered.abandon(key, seq)
           // A released earlier Memory Hold can precede another item already
           // in flight. Abandoning it must not reset that other item's attempt.
           if (s && !s.stopped && (s.e.target[0] || s.lastSeq) === seq) {
@@ -952,7 +1170,7 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
             s.reading.records = []; s.reading.receipts = []; s.receiptWorking = false
             s.partialReceipt = undefined; s.partialAfterAttempts.delete(seq)
             s.lastSeq = undefined; s.lastPart = undefined; s.lastRetypeEvent = undefined
-            s.retryStep = 0; s.notNowStep = 0; s.appendRetryStep = 0
+            s.retryStep = 0; s.notNowStep = 0; s.shortNotNowUsed = false; s.appendRetryStep = 0
           }
           if (s) refreshQueue(s)
           // The final open item has no successor to wake. Retire locally,
@@ -971,63 +1189,86 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
       return result
     },
     wake(key) {
-      if (stopped || forgetting.has(key) || abandonTurns.has(key) || !deps.persona(key) || deps.queue.openCount(key) === 0) return
+      if (stopped || forgetting.has(key) || abandonTurns.has(key) || !operationCurrent(key) || !deps.persona(key) || deps.queue.openCount(key) === 0) return
       const s = states.get(key) ?? create(key)
       if (!s.busy) schedule(key, s, 1)
+      else {
+        // Admission has the same meaning as scheduling the autonomous timer:
+        // this wake now belongs to the current engine/persona lifetime. It
+        // neither inherits nor replaces the busy tick's cancelled caller.
+        s.wakePending = runOutsideAttempts(() => operationOwnership(key, s))
+      }
     },
     async tick(key) {
-      if (stopped || forgetting.has(key) || !deps.persona(key)) return
+      if (stopped || forgetting.has(key) || !operationCurrent(key) || !deps.persona(key)) return
       if (abandonTurns.has(key)) return abandonTurns.get(key)
       let s = states.get(key)
       if (!s) { if (!deps.queue.openCount(key)) return; s = create(key) }
       if (s.busy) return s.busy
       if (s.timer !== undefined) clock.clearTimeout(s.timer); s.timer = undefined
-      s.busy = run(key, s).finally(() => { s!.busy = undefined })
+      const ownership = currentOperation(key)?.ownership ?? operationOwnership(key, s)
+      s.busy = inOperation(key, ownership, () => run(key, s!)).finally(() => {
+        s!.busy = undefined
+        const wake = s!.wakePending
+        s!.wakePending = undefined
+        if (wake?.current() && states.get(key) === s) {
+          runOutsideAttempts(() => schedule(key, s!, 1))
+        }
+      })
       await s.busy
     },
     async recoverBeforeReconnect(key) {
+      const ownership = currentOperation(key)?.ownership ?? operationOwnership(key)
+      if (!ownership.current()) return false
       if (stopped || forgetting.has(key) || abandonTurns.has(key)) return false
-      // Recovery may expose retained work while its journal replacement is
-      // still pending. Reconnect owns a retry even when there is no open head;
-      // neither an empty queue nor AD waiting authorizes keys before repair.
-      if (deps.queue.isWritable?.(key) === false) {
-        try { await deps.queue.compact(key) } catch { return false }
-        if (deps.queue.isWritable?.(key) === false) return false
-      }
-      const open = deps.queue.items(key).filter(isOpenItem)
-      const head = open.find(i => i.unknownSend || i.records.some(r => r.kind === 'sent' && !i.records.some(refusal => refusal.kind === 'refused' && refusal.attempt === r.attempt))) ?? open[0]
-      if (!head || (!head.unknownSend && !head.records.some(r => r.kind === 'sent'))) return true
-      api.wake(key)
-      const s = states.get(key)!
-      const reconciled = (): boolean => {
-        // Retained GONE must be freshly reconciled by the serialized tick
-        // before reconnect may type or retry the checked sequence.
-        if (s.gone || deps.queue.isWritable?.(key) === false) return false
-        const k = build(key, s), pair = selectDeliveryTarget(k)
-        if (pair[0] === 0) return true
-        const attempt = latestDeliveryAttempt(k, pair)
-        // A failed read can release the lease before the receipt wait ends.
-        // Let the engine finish that wait, including a working-row extension.
-        return !s.pending && (life.owner(key) !== 'delivery' || life.inputHeld(key)) && (attempt === undefined ||
-          (s.e.phase === 'ready' && !s.receiptWorking && !s.relaunch &&
-            s.e.sessionSeen === s.row?.session_id && s.e.recoveryAttempt === attempt))
-      }
-      // A reconnect rerun from this engine cannot wait on its own tick.
-      if (s.busy) return reconciled()
-      s.recoveringReconnect = true
-      try { await api.tick(key) } finally { s.recoveringReconnect = false }
-      return reconciled()
+      return inOperation(key, ownership, async () => {
+        // Recovery may expose retained work while its journal replacement is
+        // still pending. Reconnect owns a retry even when there is no open head;
+        // neither an empty queue nor AD waiting authorizes keys before repair.
+        if (deps.queue.isWritable?.(key) === false) {
+          try { await deps.queue.compact(key, ownership.current) } catch { return false }
+          if (!ownership.current()) return false
+          if (deps.queue.isWritable?.(key) === false) return false
+        }
+        const open = deps.queue.items(key).filter(isOpenItem)
+        const head = open.find(i => i.unknownSend || i.records.some(r => r.kind === 'sent' && !i.records.some(refusal => refusal.kind === 'refused' && refusal.attempt === r.attempt))) ?? open[0]
+        if (!head || (!head.unknownSend && !head.records.some(r => r.kind === 'sent'))) return true
+        api.wake(key)
+        const s = states.get(key)!
+        const reconciled = (): boolean => {
+          // Retained GONE must be freshly reconciled by the serialized tick
+          // before reconnect may type or retry the checked sequence.
+          if (s.gone || deps.queue.isWritable?.(key) === false) return false
+          const k = build(key, s), pair = selectDeliveryTarget(k)
+          if (pair[0] === 0) return true
+          const attempt = latestDeliveryAttempt(k, pair)
+          // A failed read can release the lease before the receipt wait ends.
+          // Let the engine finish that wait, including a working-row extension.
+          return !s.pending && (life.owner(key) !== 'delivery' || life.inputHeld(key)) && (attempt === undefined ||
+            (s.e.phase === 'ready' && !s.receiptWorking && !s.relaunch &&
+              s.e.sessionSeen === s.row?.session_id && s.e.recoveryAttempt === attempt))
+        }
+        // A reconnect rerun from this engine cannot wait on its own tick.
+        if (s.busy) return reconciled()
+        s.recoveringReconnect = true
+        try { await api.tick(key) } finally { s.recoveringReconnect = false }
+        if (!ownership.current()) return false
+        return reconciled()
+      })
     },
     async forget(key) {
       forgetting.add(key)
+      const lifetime = keyLifetimes.get(key)
+      if (lifetime) cancelOwnRowSettles(lifetime)
+      keyLifetimes.delete(key)
       covered.forget(key)
       const s = states.get(key)
-      if (s) { s.stopped = true; if (s.timer !== undefined) clock.clearTimeout(s.timer); release(s) }
+      if (s) { s.stopped = true; cancelOwnRowSettles(s); if (s.timer !== undefined) clock.clearTimeout(s.timer); release(s) }
       await Promise.allSettled([s?.busy, abandonTurns.get(key)])
       states.delete(key); life.engineRunning(key, false)
       summaries.delete(key); life.forget(key); forgetting.delete(key)
     },
-    async stop() { stopped = true; const stoppingLife = life.stop(); for (const [key, s] of states) { s.stopped = true; if (s.timer !== undefined) clock.clearTimeout(s.timer); release(s); life.engineRunning(key, false) }; await Promise.allSettled([...states.values()].flatMap(s => s.busy ? [s.busy] : []).concat([...abandonTurns.values()])); await stoppingLife; states.clear(); summaries.clear() },
+    async stop() { stopped = true; const stoppingLaunchWrites = Promise.allSettled([...pendingLaunchWrites.values()]); const stoppingLife = life.stop(); for (const lifetime of keyLifetimes.values()) cancelOwnRowSettles(lifetime); keyLifetimes.clear(); for (const [key, s] of states) { s.stopped = true; cancelOwnRowSettles(s); if (s.timer !== undefined) clock.clearTimeout(s.timer); release(s); life.engineRunning(key, false) }; await Promise.allSettled([...states.values()].flatMap(s => s.busy ? [s.busy] : []).concat([...abandonTurns.values()])); await stoppingLife; await stoppingLaunchWrites; states.clear(); summaries.clear() },
     running: key => states.has(key),
     snapshot(key) {
       const s = states.get(key), k = s?.snapshot
@@ -1040,6 +1281,24 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
     },
     status: key => { const s = states.get(key); return s ? status(key, s) : undefined },
   }
+  // Session-manager can read pending while delivery is held for the launch.
+  // Pending reads and successful own resumes share the durable writer.
+  // Neither observation grants key authority or adds an AD call.
+  life.setLaunchObserver((key, observed) => {
+    if (stopped || forgetting.has(key)) return
+    let lifetime = keyLifetimes.get(key)
+    if (!lifetime) { lifetime = {}; keyLifetimes.set(key, lifetime) }
+    const current = () => !stopped && !forgetting.has(key) && keyLifetimes.get(key) === lifetime
+    const prior = pendingLaunchWrites.get(key)
+    const observation = observed.source === 'pending' ? { ...observed, row: { ...observed.row } } : { ...observed, binding: { ...observed.binding } }
+    const saving = (prior?.catch(() => {}) ?? Promise.resolve()).then(() => observation.source === 'pending'
+      ? covered.observeLegacyLaunch(key, observation.row, current)
+      : covered.observeResumedLaunch(key, observation.binding, observation.startedAfter, current))
+    pendingLaunchWrites.set(key, saving)
+    void saving.catch(error => { if (current()) deps.onError?.(key, error) }).finally(() => {
+      if (pendingLaunchWrites.get(key) === saving) pendingLaunchWrites.delete(key)
+    })
+  })
   life.setRelaunchObserver((key, row) => {
     const s = states.get(key)
     if (s) {
@@ -1057,19 +1316,30 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
     emit({ type: 'launch-first-waiting', key, sessionId: row.session_id ?? '', at: clock.now() })
   })
   life.setRecovery(api.recoverBeforeReconnect)
-  life.setReconnect(async key => {
-    if (stopped || !deps.persona(key) || (deps.isConnected(key) && !life.reconnectInput(key) && !life.coveredReconnect(key) && !life.coveredReconnectRun(key))) { life.clearDeferred(key); return }
-    const request = life.coveredReconnect(key), run = life.coveredReconnectRun(key)
-    if (!mayScheduleMcpReconnect(life, key, request, run)) { retireProfileSkippedReconnect(life, key, request, run); return }
-    // only the latch re-check may call
-    // agent-director while latched. Keep the reconnect for after the clear,
-    // and recheck after client creation awaits.
-    if (deps.isLatched(key)) { life.defer(key); return }
-    const client = await deps.clientFor(key)
-    if (stopped || !life.active(key)) return
-    if (!mayScheduleMcpReconnect(life, key, request, run)) { retireProfileSkippedReconnect(life, key, request, run); return }
-    if (deps.isLatched(key)) { life.defer(key); return }
-    await deps.reconnect(key, client, () => { if (stopped || !life.active(key)) throw new Error('Delivery stopped'); budget(key)() })
+  life.setReconnect(key => {
+    const ownership = operationOwnership(key)
+    return inOperation(key, ownership, async () => {
+      if (!ownership.current()) return
+      if (stopped || !deps.persona(key) || (deps.isConnected(key) && !life.reconnectInput(key) && !life.coveredReconnect(key) && !life.coveredReconnectRun(key))) { life.clearDeferred(key); return }
+      const request = life.coveredReconnect(key), run = life.coveredReconnectRun(key)
+      if (!mayScheduleMcpReconnect(life, key, request, run)) { retireProfileSkippedReconnect(life, key, request, run); return }
+      // only the latch re-check may call
+      // agent-director while latched. Keep the reconnect for after the clear,
+      // and while not up; recheck both after client creation awaits.
+      if (deps.isLatched(key)) { life.defer(key); return }
+      if (deps.isUp?.(key) === false) { life.defer(key); return }
+      let client: DeliveryClient
+      try { client = await deps.clientFor(key) }
+      catch (error) { if (ownership.current()) throw error; return }
+      if (!ownership.current()) return
+      if (stopped || !life.active(key)) return
+      if (!mayScheduleMcpReconnect(life, key, request, run)) { retireProfileSkippedReconnect(life, key, request, run); return }
+      if (deps.isLatched(key)) { life.defer(key); return }
+      if (deps.isUp?.(key) === false) { life.defer(key); return }
+      try {
+        await deps.reconnect(key, client, () => { ownership.check(); if (!life.active(key)) throw new OwnRowSettleCancelled(); budget(key)() })
+      } catch (error) { if (ownership.current() && !(error instanceof OwnRowSettleCancelled)) throw error }
+    })
   })
   return api
 }

@@ -9,10 +9,10 @@
  * `resolveSystemBinary()` and judges it with the one host-version decision,
  * `decideHostAdVersion` in `src/ad-version-gate.ts`: against the installed
  * client's minimum (`readClientMinVersion` in `src/install-check.ts`), then
- * CSCB's Phase 1 floor.
+ * CSCB's Phase 1 and Agent Delivery floors.
  *
  *   - pass: one stdout line naming the binary and its version; exit 0;
- *   - pass below the floor: the same line, plus the Phase 1 note as an
+ *   - pass below a CSCB floor: the same line, plus its release note as an
  *     `SR-2.5 (preflight) NOTE` block on stderr; exit 0;
  *   - fail (not found, version unreadable, below the client minimum, the
  *     client minimum unreadable, other): one `SR-2.5 (preflight)` diagnostic
@@ -39,6 +39,7 @@ import { resolveSystemBinary } from 'agent-director'
 import type { ResolveSystemBinaryResult } from 'agent-director'
 
 import {
+  buildAgentDeliveryHostNote,
   buildPhase1HostNote,
   decideHostAdVersion,
   HOST_VERSION_FAIL_BELOW_CLIENT_MINIMUM,
@@ -48,6 +49,7 @@ import {
   HOST_VERSION_FAIL_VERSION_UNREADABLE,
   HOST_VERSION_OUTCOME_FAIL,
   HOST_VERSION_OUTCOME_PASS_BELOW_FLOOR,
+  meetsPhase1Floor,
   PHASE1_FLOOR_VERSION,
   PHASE1_RUNBOOK_DOC,
   PHASE1_RUNBOOK_SECTION_TITLE,
@@ -60,7 +62,7 @@ import { readClientMinVersion, type InstallCheckFailure } from '../src/install-c
 /** The prefix of every SR-2.5 line: the pass line and each failure diagnostic. */
 export const SR25_PREFIX = 'SR-2.5 (preflight)'
 
-/** The prefix of the Phase 1 note block on stderr. */
+/** The prefix of a below-CSCB-floor note block on stderr. */
 export const SR25_NOTE_PREFIX = `${SR25_PREFIX} NOTE`
 
 /**
@@ -199,9 +201,11 @@ export async function runAdVersionCheck(deps: AdVersionCheckDeps): Promise<AdVer
   const passLine =
     `${SR25_PREFIX}: host agent-director ${outcome.version} at ${outcome.binaryPath} ` +
     `meets the agent-director client's minimum ${minimum}.`
+  const noteParts = { foundVersion: outcome.version, binaryPath: outcome.binaryPath }
   const stderr =
     outcome.kind === HOST_VERSION_OUTCOME_PASS_BELOW_FLOOR
-      ? [`${SR25_NOTE_PREFIX}: ${buildPhase1HostNote({ foundVersion: outcome.version, binaryPath: outcome.binaryPath })}`]
+      ? [`${SR25_NOTE_PREFIX}: ${meetsPhase1Floor(outcome.version)
+          ? buildAgentDeliveryHostNote(noteParts) : buildPhase1HostNote(noteParts)}`]
       : []
   return { exitCode: 0, stdout: [passLine], stderr }
 }

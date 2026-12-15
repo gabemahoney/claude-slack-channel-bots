@@ -19,3 +19,25 @@ export function expectedSetAsideLines(journal: string): number[] {
     return [index + 1]
   })
 }
+
+/** Expected rejected lines after the tidying restart. */
+export function expectedPostTidySetAsideLines(journal: string, boundary: string, checkpoint: string): number[] {
+  if (!boundary.endsWith('\n') || !checkpoint.endsWith('\n')) throw new Error('incomplete tidy evidence')
+  const before = boundary.slice(0, -1).split('\n').map(line => JSON.parse(line))
+  if (!before.length || before.some(row => !Number.isSafeInteger(row.seq) || row.seq < 0)) throw new Error('invalid tidy boundary')
+  // Validate the retained checkpoint, but never use its polling time as a delivery boundary.
+  checkpoint.slice(0, -1).split('\n').map(line => JSON.parse(line))
+  const rows = journal.split('\n').slice(0, -1).map(line => JSON.parse(line))
+  return expectedSetAsideLines(journal).filter(line => {
+    const row = rows[line - 1]
+    if (row.kind !== 'submitted') return false
+    // A completed item must lose its submitted rows in the tidy. An open
+    // item may keep or append them, even if a polled checkpoint sees them.
+    const fixed = before.find(prior => prior.kind === 'fixed' && prior.seq === row.seq)
+    const parts = fixed?.parts
+    const complete = before.some(prior => prior.kind === 'accepted' && prior.compact === 'key' && prior.seq === row.seq)
+      || (Array.isArray(parts) && parts.length > 0 && parts.every(part => typeof part === 'string' && part !== '')
+        && parts.every((_, index) => before.some(prior => prior.kind === 'delivered' && prior.seq === row.seq && prior.part === index + 1)))
+    return !complete
+  })
+}

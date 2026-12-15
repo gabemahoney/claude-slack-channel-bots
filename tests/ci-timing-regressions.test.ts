@@ -103,7 +103,7 @@ function shell(program: string, files: Record<string, string> = {}, inspect?: (r
       'set -euo pipefail', 'SCENARIO_ROOT="$HOME"', 'SCENARIO_AD_ROOT="$HOME"', 'SLACK_STATE_DIR="$HOME"',
       'fail() { printf "%s\\n" "$*" >&2; exit 1; }', program,
     ].join('\n')], {
-      env: hostSafeChildEnv(root, { tools: ['bash', 'jq', 'tail', 'grep', 'cat', 'wc', 'python3', 'bun', 'realpath', 'mv', 'mkdir', 'cp', 'basename'] }),
+      env: hostSafeChildEnv(root, { tools: ['bash', 'jq', 'tail', 'grep', 'cat', 'wc', 'python3', 'bun', 'realpath', 'mv', 'mkdir', 'cp', 'basename', 'mktemp'] }),
       encoding: 'utf8', timeout: 10000,
     })
     expect(result.error).toBeUndefined(); expect(result.signal).toBeNull()
@@ -113,6 +113,217 @@ function shell(program: string, files: Record<string, string> = {}, inspect?: (r
   } finally { rmSync(root, { recursive: true, force: true }) }
 }
 const jsonl = (rows: unknown[]) => rows.map(row => JSON.stringify(row)).join('\n') + '\n'
+
+test('SR8 unmatched diagnostics distinguish zero/two matches, store evidence and bounded output without content', () => {
+  const item = { key: 'alpha', channel: 'C12345', ts: '1000.000001', ordinal: 7, phase: 'roots', kind: 'stored', text: 'private body' }
+  const accepted = { v: 1, kind: 'accepted', seq: 9, channel: item.channel, ts: item.ts, text: 'private body' }
+  const bad = [{ measure: 'store', verdict: 'missing' }] as Result[]
+  const measures = [{ v: 1, kind: 'store', key: 'alpha', seq: 9, at_mono_ms: 1 }]
+  const queue = [{ ...accepted, compact: 'key', key: { chat_id: item.channel, ts: item.ts } },
+    { ...accepted, reminder_for: 8 }, { kind: 'sent' }, { kind: 'delivered' }, { kind: 'reply-reminder' }]
+  const zero = sr8Evidence.unmatchedItemRows(bad, [item], ['alpha'], { alpha: queue }, measures)
+  expect(zero).toEqual([
+    'recorded: sr8 diag diagnostic=unmatched persona=1 key=alpha ordinal=7 phase=roots kind=stored matches=0 store=yes compact_accepted=1 reminder_accepted=1 sent=1 delivered=1 reply_reminder=1',
+    'recorded: sr8 diag diagnostic=unmatched-count count=1 printed=1',
+  ])
+  const two = sr8Evidence.unmatchedItemRows(bad, [item], ['alpha'], { alpha: [accepted, { ...accepted, seq: 10 }] }, measures)
+  expect(two[0]).toContain('matches=2 store=yes')
+  expect(two[0]).toEndWith('match1=full:seq=9:received=same:delivered=no:hold_on=none:hold_state=none match2=full:seq=10:received=same:delivered=no:hold_on=none:hold_state=none')
+  expect(two[0]).not.toContain('compact_accepted')
+  expect(sr8Evidence.unmatchedItemRows(bad, [item], ['alpha'], { alpha: queue }, [])[0]).toContain('store=no')
+  expect(sr8Evidence.unmatchedItemRows(bad, [item], ['alpha'], { alpha: [] }, measures)[0]).toContain('store=unknown')
+  expect(sr8Evidence.unmatchedItemRows(bad, [item], ['alpha'], { alpha: [accepted] }, measures)).toEqual([])
+  expect(sr8Evidence.unmatchedItemRows([{ measure: 'store', verdict: 'pass' }] as Result[], [item], ['alpha'], { alpha: [] }, measures)).toEqual([])
+  const capped = sr8Evidence.unmatchedItemRows(bad, Array.from({ length: 25 }, (_, ordinal) => ({ ...item, ordinal })), ['alpha'], { alpha: [] })
+  expect(capped).toHaveLength(21); expect(capped[20]).toEndWith('count=25 printed=20')
+  for (const lines of [zero, two, capped]) { expect(lines.join()).not.toContain('private body'); assertNoLeak(lines) }
+  const source = readFileSync(join(import.meta.dir, 'integration/fixtures/sr8-evidence.ts'), 'utf8')
+  expect(source).toContain("unmatchedItemRows(results, items ?? [], keys, queues, measurements(join(dir, 'measurements.jsonl'), 0))")
+  expect(source).toContain('unmatchedItemRows(rows, plan.items.map(')
+})
+
+test.each(['union', 'reverse-order', 'distinct-seq', 'key-chat', 'key-ts', 'received', 'reversed-delivery', 'duplicate-full', 'duplicate-compact'])
+('SR8 decision-22 union counts one consistent acceptance through accounting, held admission and resolution: %s', async mode => {
+  const root = mkdtempSync(join(process.env.HOME!, 'sr8-union-control-'))
+  const item = { key: 'beta', channel: 'C12345', ts: '1000.000001', ordinal: 4200, phase: 'held', kind: 'stored', envelope_id: 'one', recovered_id: '-' }
+  const compact = { v: 1, kind: 'accepted', compact: 'key', seq: 1, key: { chat_id: item.channel, ts: item.ts }, received_at: 1796636147544, delivered_at: 1796636153138 }
+  const full = { v: 1, kind: 'accepted', seq: 1, channel: item.channel, ts: item.ts, received_at: compact.received_at,
+    hold: { on: 'post' }, source: 'slack', text: 'PRIVATE_TEXT' }
+  const queue: any[] = [{ v: 1, kind: 'accepted', seq: 0, compact: 'allocation' }, compact,
+    { v: 1, kind: 'reply-reminder', seq: 1, at: compact.delivered_at, state: 'observed' }, full,
+    { v: 1, kind: 'accepted', seq: 1, compact: 'allocation' }]
+  if (mode === 'reverse-order') queue.reverse()
+  if (mode === 'distinct-seq') compact.seq = 2
+  if (mode === 'key-chat') compact.key.chat_id = 'COTHER'
+  if (mode === 'key-ts') compact.key.ts = '1000.000002'
+  if (mode === 'received') compact.received_at++
+  if (mode === 'reversed-delivery') compact.delivered_at = compact.received_at - 1
+  if (mode === 'duplicate-full') queue.push({ ...full })
+  if (mode === 'duplicate-compact') queue.push(structuredClone(compact))
+  const valid = ['union', 'reverse-order'].includes(mode)
+  const rows = [{ v: 1, kind: 'store', store: 'post-hold', key: 'beta', seq: 1, at_mono_ms: 1 }]
+  try {
+    const accounting = accountingVerdicts([item], [{ event: 'push', envelope_id: 'one', label: 'beta', channel: item.channel, event_ts: item.ts }], [], [], { beta: queue }, 0)[0]
+    expect(accounting.verdict).toBe(valid ? 'pass' : 'fail')
+    const lines = sr8Evidence.unmatchedItemRows([{ measure: 'store', verdict: 'missing' }] as Result[], [item], ['alpha', 'beta'], { beta: queue }, rows)
+    if (valid) expect(lines).toEqual([])
+    else { expect(lines[0]).toContain('matches=' + (mode.startsWith('duplicate-') ? 3 : 2)); expect(lines[0]).toContain('match1=') }
+    expect(lines.join()).not.toContain('PRIVATE_TEXT'); assertNoLeak(lines)
+    const sr8 = source('fixtures/sr8-evidence.ts'), path = join(root, 'hold.ts')
+    writeFileSync(path, [
+      "import { existsSync, writeFileSync } from 'node:fs'", "import { join } from 'node:path'",
+      block(sr8, 'const acceptedFor =', '\nconst namedLines ='), 'export { acceptedFor }',
+      'export async function run(deps, ...args) { let clock = 0; const performance = { now: () => clock++ }; const { printer, measurements } = deps; const setTimeout = resume => resume()',
+      block(sr8, 'async function holdAdmission(', '\nasync function readFaultPlan('), 'return holdAdmission(...args) }',
+    ].join('\n'))
+    const hold = await import(path)
+    const merged = hold.acceptedFor(queue, item.channel, item.ts)
+    if (valid) expect(merged).toEqual([{ ...full, key: compact.key, delivered_at: compact.delivered_at }])
+    expect(await hold.run({ printer: () => jsonl(queue), measurements: () => rows }, [item], root, 'unused', 0, 10, root)).toBe(valid)
+    const file = join(root, 'resolution.jsonl')
+    writeFileSync(file, jsonl([{ v: 1, kind: 'post-hold-resolved', key: 'beta', seq: 1, at_mono_ms: 10, held_ms: 1 }]))
+    const pending = await sr8Evidence.waitHeldResolutions([item], file, 0, 0, { queues: () => ({ beta: queue }), now: () => 0, pause: async () => {} })
+    expect(pending).toEqual(valid ? [] : [{ key: 'beta', seq: 'ambiguous' }])
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
+test.each(['two-full', 'capped', 'poisoned'])('SR8 multi-match diagnostics bound and sanitize metadata: %s', mode => {
+  const secret = fakeToken(BOT_TOKEN_PREFIX, 'unmatched-metadata'), item = { key: 'alpha', channel: 'PRIVATE_CHANNEL', ts: 'PRIVATE_TS' }
+  const bad = [{ measure: 'accounting', verdict: 'fail' }] as Result[]
+  const queue = Array.from({ length: mode === 'capped' ? 7 : 2 }, (_, n) => ({ kind: 'accepted', seq: n + 11,
+    channel: item.channel, ts: item.ts, text: secret, key: { private: secret }, received_at: n,
+    ...(n ? { delivered_at: 0 } : {}), hold: { on: n ? 'post' : 'memory', state: n ? 'withdrawn' : 'held' } }))
+  if (mode === 'poisoned') Object.assign(queue[0], { seq: secret, received_at: secret, hold: { on: secret, state: secret } })
+  const lines = sr8Evidence.unmatchedItemRows(bad, [item], ['alpha'], { alpha: queue })
+  if (mode === 'two-full') expect(lines[0]).toEndWith(
+    'match1=full:seq=11:received=same:delivered=no:hold_on=memory:hold_state=held'
+    + ' match2=full:seq=12:received=diff:delivered=yes:hold_on=post:hold_state=withdrawn')
+  if (mode === 'capped') {
+    expect(lines[0].match(/ match\d=/g)).toHaveLength(4)
+    for (let n = 1; n <= 4; n++) expect(lines[0]).toContain(`match${n}=full:seq=${n + 10}:`)
+    expect(lines[0]).not.toContain('match5='); expect(lines[0]).toEndWith('matches_omitted=3')
+    expect(lines[0].length).toBeLessThan(700)
+  }
+  if (mode === 'poisoned') expect(lines[0]).toContain('match1=full:seq=unknown:received=same:delivered=no:hold_on=none:hold_state=none')
+  for (const value of [secret, 'PRIVATE_CHANNEL', 'PRIVATE_TS', 'private']) expect(lines.join()).not.toContain(value)
+  assertNoLeak(lines)
+})
+
+test('SR8 multi-match diagnostics preserve interleaved duplicate queue order', () => {
+  const item = { key: 'beta', channel: 'C12345', ts: '1000.000001' }
+  const queue = [11, 12, 11].map((seq, received_at) => ({ kind: 'accepted', seq, received_at, channel: item.channel, ts: item.ts }))
+  const lines = sr8Evidence.unmatchedItemRows([{ measure: 'accounting', verdict: 'fail' }] as Result[], [item], ['beta'], { beta: queue })
+  expect(lines[0].match(/seq=\d+/g)).toEqual(['seq=11', 'seq=12', 'seq=11'])
+  expect(lines[0]).toContain('matches=3')
+  expect(lines[0]).toContain('match2=full:seq=12:received=diff')
+  assertNoLeak(lines)
+})
+
+test('SR8 reduced queue copies only allowed non-content fields', () => {
+  const root = mkdtempSync(join(process.env.HOME!, 'sr8-retention-fields-'))
+  try {
+    const secret = 'private body', queue = { v: 1, kind: 'accepted', seq: 9, compact: 'key', reminder_for: 8,
+      channel: 'C12345', ts: '1000.000001', source: 'slack', hold: { on: 'post', state: 'held', text: secret, other: secret },
+      at: 1, received_at: 2, delivered_at: 3, attempt: 4, session_id: secret, text: secret, parts: [secret], files: [secret], sender: secret, arbitrary: secret }
+    writeFileSync(join(root, 'alpha.queue.jsonl'), jsonl([queue]))
+    const out = join(root, 'reduced')
+    sr8Evidence.reduceFailureQueues(root, out, ['alpha'])
+    const reduced = JSON.parse(readFileSync(join(out, 'alpha.queue.jsonl'), 'utf8'))
+    expect(Object.keys(reduced).sort()).toEqual(['v', 'kind', 'seq', 'compact', 'reminder_for', 'channel', 'ts', 'source', 'hold', 'at', 'received_at', 'delivered_at', 'attempt'].sort())
+    expect(reduced.hold).toEqual({ on: 'post', state: 'held' })
+    expect(JSON.stringify(reduced)).not.toContain(secret); assertNoLeak(reduced)
+    expect(sr8Evidence.reducedQueueRow({ kind: secret, source: secret, hold: { on: secret, state: secret }, channel: secret, ts: secret })).toEqual({})
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
+test.each(['pass', 'non-pass', 'raw-token', 'reduced-token'])(
+  'SR8 failure retention runs only after both token gates: %s', mode => {
+    const load = source('lib/membership-load.sh')
+    const result = shell([
+      declaration(load, 'membership_evidence_token_check'), declaration(load, 'membership_retain_failure_evidence'),
+      'OUT="$HOME/evidence" ROOT="$HOME" SCENARIO_SLACK_RECORD="$HOME/slack"',
+      'MEMBERSHIP_RESULTS_DIR="$HOME/results" TEST_NAME=test-45 CASE_KIND=first-hang KEYS=(alpha beta) E=unused',
+      'mkdir -p "$OUT" "$HOME/results"',
+      'count_token_like() { printf "check:%s\\n" "$*" >> "$HOME/trace"; case "$*" in',
+      `  *retained*) printf '${mode === 'reduced-token' ? 1 : 0}';; *) printf '${mode === 'raw-token' ? 1 : 0}';; esac; }`,
+      'bun() { printf "reduce\\n" >> "$HOME/trace"; mkdir -p "$OUT/retained"; printf "{}\\n" > "$OUT/retained/alpha.queue.jsonl"; printf "{}\\n" > "$OUT/retained/beta.queue.jsonl"; }',
+      `membership_retain_failure_evidence ${mode === 'pass' ? 0 : 1}`,
+    ].join('\n'), {}, root => {
+      const trace = existsSync(join(root, 'trace')) ? readFileSync(join(root, 'trace'), 'utf8').trim().split('\n') : []
+      if (mode === 'pass') expect(trace).toEqual([])
+      else {
+        expect(trace[0]).toStartWith('check:'); expect(trace[0]).not.toContain('/retained/')
+        if (mode === 'raw-token') expect(trace).toHaveLength(1)
+        else { expect(trace[1]).toBe('reduce'); expect(trace[2]).toContain('/retained/') }
+      }
+      expect(readdirSync(join(root, 'results')).sort()).toEqual(mode === 'non-pass' ? [
+        'test-45.sh.sr8-failure-1.jsonl', 'test-45.sh.sr8-failure-2.jsonl',
+      ] : [])
+    })
+    expect(result.status).toBe(['raw-token', 'reduced-token'].includes(mode) ? 1 : 0)
+    expect(result.stdout).toBe(mode === 'non-pass' ? 'recorded: sr8 diag diagnostic=failure-copy slot=1 case=first-hang content=queue key=alpha\nrecorded: sr8 diag diagnostic=failure-copy slot=2 case=first-hang content=queue key=beta\n' : ''); expect(result.stderr).toBe('')
+    expect(load).toContain('on_failure membership_retain_failure_evidence')
+    expect(load).toContain("membership_evidence_token_check || fail 'credential-like output in evidence'")
+  })
+test.each(['exact', 'missing', 'empty', 'duplicate', 'malformed', 'foreign-keys', 'wrong-persona', 'wrong-chat', 'wrong-ts'])
+('SR8 reduced compact identity requires a unique same-persona plan pair: %s', mode => {
+  const root = mkdtempSync(join(process.env.HOME!, 'sr8-compact-plan-'))
+  try {
+    const item = { key: mode === 'wrong-persona' ? 'beta' : 'alpha', channel: 'C12345', ts: '1000.000001' }
+    const key = { chat_id: mode === 'wrong-chat' ? 'CPRIVATE' : item.channel, ts: mode === 'wrong-ts' ? '777.000001' : item.ts, edited_ts: 'private body' }
+    const row = { kind: 'accepted', compact: 'key', seq: 1, key, text: 'private body', received_at: 1796622312653, delivered_at: 1796622313755 }
+    writeFileSync(join(root, 'alpha.queue.jsonl'), jsonl([row, { ...row, compact: 'allocation' }, { ...row, compact: 'reaction-key' }, { ...row, kind: 'sent' }]))
+    const planFile = join(root, 'fault-plan.json')
+    if (mode !== 'missing') writeFileSync(planFile, mode === 'malformed' ? '{' : JSON.stringify({ plan: {
+      keys: mode === 'foreign-keys' ? ['foreign'] : ['alpha'], items: mode === 'empty' ? [] : mode === 'duplicate' ? [item, item] : [item],
+    } }))
+    sr8Evidence.reduceFailureQueues(root, join(root, 'out'), ['alpha'], planFile)
+    const rows = readFileSync(join(root, 'out/alpha.queue.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line))
+    expect(rows[0]).toEqual({ kind: 'accepted', compact: 'key', seq: 1, received_at: row.received_at, delivered_at: row.delivered_at,
+      ...(mode === 'exact' ? { key: { chat_id: item.channel, ts: item.ts } } : {}) })
+    expect(rows.slice(1).every(row => row.key === undefined)).toBe(true)
+    expect(rows[1].compact).toBe('allocation'); expect(rows[2].compact).toBeUndefined()
+    expect(JSON.stringify(rows)).not.toContain('private body'); expect(JSON.stringify(rows)).not.toContain('CPRIVATE')
+    assertNoLeak(rows)
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
+test.each(['two-cases', 'last-slot', 'exhausted', 'bad-case', 'bad-key'])
+('SR8 actual failure-copy slots stay owned, free and bounded: %s', mode => {
+  const load = source('lib/membership-load.sh'), script = 'test-45-fmk-membership-load-burst.sh'
+  const run = shell([
+    declaration(load, 'membership_evidence_token_check'), declaration(load, 'membership_retain_failure_evidence'),
+    'OUT="$HOME/evidence" ROOT="$HOME" SCENARIO_SLACK_RECORD="$HOME/slack"',
+    `MEMBERSHIP_RESULTS_DIR="$HOME/results/shard-1" TEST_NAME=${script.slice(0, -3)} CASE_KIND=${mode === 'bad-case' ? 'foreign' : 'first-hang'} KEYS=(${mode === 'bad-key' ? '../foreign' : 'alpha beta'}) E=fixture`,
+    'mkdir -p "$OUT" "$MEMBERSHIP_RESULTS_DIR"',
+    'count_token_like() { printf 0; }',
+    'bun() { [[ "$*" == "fixture reduce-failure-queues $OUT $OUT/retained $OUT/fault-plan.json alpha beta" ]] || return 1; mkdir -p "$OUT/retained"; printf "alpha\\n" > "$OUT/retained/alpha.queue.jsonl"; printf "beta\\n" > "$OUT/retained/beta.queue.jsonl"; }',
+    ...(['last-slot', 'exhausted'].includes(mode) ? [`for ((n=1; n<=${mode === 'last-slot' ? 63 : 64}; n++)); do printf "prior\\n" > "$MEMBERSHIP_RESULTS_DIR/$TEST_NAME.sh.sr8-failure-$n.jsonl"; done`] : []),
+    'membership_retain_failure_evidence 1',
+    ...(mode === 'two-cases' ? ['CASE_KIND=later-hang', 'membership_retain_failure_evidence 1'] : []),
+  ].join('\n'), {}, root => {
+    const runDir = join(root, 'results'), shard = join(runDir, 'shard-1'), files = readdirSync(shard)
+    const inputs: IntegrityInputs = { runDir, expectedScripts: [script], assignment: [{ shard: 1, assigned: [script], expectedSeconds: 1, limitMinutes: 1 }],
+      shards: [], pinnedImageId: null, packageSha256: null, tarballPath: null, faults: [], firingRecords: [],
+      runState: { shardsScheduled: true, imageBuildFailed: false, stopTime: null } }
+    expect(checkResultsOwnership(inputs, readIntegrityEvidence(runDir, [1]))).toEqual([])
+    expect(files.length).toBe(['bad-case', 'bad-key'].includes(mode) ? 0 : mode === 'two-cases' ? 4 : 64)
+    for (let n = 1; n <= (mode === 'last-slot' ? 63 : mode === 'exhausted' ? 64 : 0); n++)
+      expect(readFileSync(join(shard, `${script}.sr8-failure-${n}.jsonl`), 'utf8')).toBe('prior\n')
+    if (mode === 'two-cases') for (let n = 1; n <= 4; n++)
+      expect(readFileSync(join(shard, `${script}.sr8-failure-${n}.jsonl`), 'utf8')).toBe(n % 2 ? 'alpha\n' : 'beta\n')
+    if (mode === 'last-slot') expect(readFileSync(join(shard, `${script}.sr8-failure-64.jsonl`), 'utf8')).toBe('alpha\n')
+  })
+  expect(run.status).toBe(['bad-case', 'bad-key'].includes(mode) ? 1 : 0); expect(run.stderr).toBe('')
+  const lines = run.stdout.trim().split('\n').filter(Boolean)
+  if (['last-slot', 'exhausted'].includes(mode)) {
+    expect(lines.filter(line => line === 'recorded: sr8 diag diagnostic=failure-copy-exhausted')).toHaveLength(1)
+    expect(lines).toHaveLength(mode === 'last-slot' ? 2 : 1)
+  } else if (mode === 'two-cases') {
+    expect(lines).toEqual([1, 2, 3, 4].map(n => `recorded: sr8 diag diagnostic=failure-copy slot=${n} case=${n <= 2 ? 'first' : 'later'}-hang content=queue key=${n % 2 ? 'alpha' : 'beta'}`))
+  } else expect(lines).toEqual([])
+})
+
 /** A measurement line exactly as the server's recorder serializes it. */
 const serverLine = (entry: TestMeasurement, at: number) => serializeTestMeasurement({ ...entry, v: 1, at_mono_ms: at } as TestMeasurementRecord)
 /** A completed Thread Memory compaction as the server writes it; `at_mono_ms` is its end. */
@@ -159,7 +370,7 @@ const receiptPrinter = test29EvidencePrinter()
 const queueControls = [
   'export SCENARIO_ROOT SLACK_STATE_DIR="$HOME/state"', 'SCENARIO_FIXTURES="$HOME"',
   'mkdir -p "$SLACK_STATE_DIR/queue"', 'require_ci_image() { :; }',
-  ...['_scenario_scratch_file', 'shared_queue_snapshot', 'shared_queue_receipts', 'shared_wait_queue_drained'].map(name => declaration(scenario, name)),
+  ...['_scenario_scratch_file', 'shared_queue_snapshot', 'shared_queue_receipts', '_scenario_queue_receipt_stderr_file', 'shared_wait_queue_drained'].map(name => declaration(scenario, name)),
   'audit_submissions() { :; }',
   ...['snapshot_queue', 'wait_queue_drained', 'queue_drain_snapshot'].map(name => declaration(test29, name)),
 ].join('\n')
@@ -170,7 +381,7 @@ const restartAssertion = block(test29, 'bun "${SCENARIO_FIXTURES}/fmk-texts.ts" 
 describe('retained timing regressions', () => {
   test.each([true, false])('shared queue drain emits evidence only on failure (complete=%s)', complete => {
     const result = shell([
-      polling, declaration(scenario, 'shared_wait_queue_drained'),
+      polling, declaration(scenario, '_scenario_queue_receipt_stderr_file'), declaration(scenario, 'shared_wait_queue_drained'),
       'require_ci_image() { :; }', 'DELIVERY_IDLE_WAIT_S=2', 'DELIVERY_MAX_WAIT_S=8',
       `shared_queue_receipts() { printf '%s\\n' '${JSON.stringify({ complete, progress: 1 })}'; }`,
       'shared_wait_queue_drained alpha original archive',
@@ -183,7 +394,7 @@ describe('retained timing regressions', () => {
   test.each(['fails', 'long', 'recovers', 'redirected'])('shared queue drain retains bounded printer failure only on timeout (%s)', mode => {
     const recovers = mode === 'recovers'
     const result = shell([
-      polling, declaration(scenario, 'shared_wait_queue_drained'),
+      polling, declaration(scenario, '_scenario_queue_receipt_stderr_file'), declaration(scenario, 'shared_wait_queue_drained'),
       'require_ci_image() { :; }', 'DELIVERY_IDLE_WAIT_S=2', 'DELIVERY_MAX_WAIT_S=8',
       // Substitutions run in a subshell: a file retains the first-call marker.
       `shared_queue_receipts() { if [[ ! -f "$HOME/failed" || "${mode}" == long ]]; then touch "$HOME/failed"; printf 'earlier stderr\\n%s\\n' "$(printf '%1100s' x)" >&2; return 1; fi; ${recovers ? "printf '%s\\n' '{\"complete\":true,\"progress\":2}'" : "printf 'last printer failure\\n' >&2; return 1"}; }`,
@@ -198,7 +409,7 @@ describe('retained timing regressions', () => {
 
   test('shared queue drain drops a printer failure once a later poll succeeds incomplete', () => {
     const result = shell([
-      polling, declaration(scenario, 'shared_wait_queue_drained'),
+      polling, declaration(scenario, '_scenario_queue_receipt_stderr_file'), declaration(scenario, 'shared_wait_queue_drained'),
       'require_ci_image() { :; }', 'DELIVERY_IDLE_WAIT_S=2', 'DELIVERY_MAX_WAIT_S=8',
       `shared_queue_receipts() { if [[ ! -f "$HOME/failed" ]]; then touch "$HOME/failed"; printf 'transient printer failure\\n' >&2; return 1; fi; printf '%s\\n' '{"complete":false,"progress":1}'; }`,
       'shared_wait_queue_drained alpha original archive',
@@ -1704,7 +1915,7 @@ describe('SR-8 additional cases (synthetic evidence only)', () => {
       .toEqual({ status: 0, stdout: 'recorded: sr8 seal verdict=pass\nafter\n', stderr: '' })
     // Every verdict command goes through it; setup and observation commands do not.
     const direct = [...load.matchAll(/bun "\$\{E\}" ([a-z-]+)/g)].map(m => m[1]).sort()
-    expect([...new Set(direct)]).toEqual(['bodies', 'burst', 'conditions', 'config', 'cpu-mark', 'diag-ack', 'envelope-times', 'fault-burst', 'fault-ids', 'fault-plan', 'fault-recover', 'held-resolved', 'member-cpu', 'plan', 'seed'])
+    expect([...new Set(direct)]).toEqual(['bodies', 'burst', 'conditions', 'config', 'cpu-mark', 'diag-ack', 'envelope-times', 'fault-burst', 'fault-ids', 'fault-plan', 'fault-recover', 'held-resolved', 'member-cpu', 'plan', 'reduce-failure-queues', 'seed'])
   })
   test('test-45/48 reopen observer prints AD rows, lifecycle, stub hook and MCP session fields only on a reopen failure', () => {
     const load = source('lib/membership-load.sh'), safe = load.match(/^REOPEN_SAFE='[\s\S]*?;'$/m)![0]
@@ -3810,6 +4021,103 @@ describe('SR-8 fault-aware composition and hold overlap (synthetic only)', () =>
     return e
   }
   const run = (e: FaultLoadEvidence) => faultLoadVerdicts(e, counts, THREAD_REPLY_HOLD_MS, percentile)
+  const compactKey = (item: FaultPlan['items'][number]) => ({ kind: 'accepted', compact: 'key', seq: item.ordinal + 1,
+    key: { chat_id: item.channel, ts: item.ts }, received_at: 1796622312653, delivered_at: 1796622313755 })
+  test.each([['faultLoadVerdicts', false], ['faultLoadVerdicts', true], ['faultWindow', false], ['faultWindow', true]] as const)
+  ('SR8 verdict work grows linearly with evidence rows (%s, closed-socket denial=%s)', (operation, denied) => {
+    const work = (size: number, operation: 'faultLoadVerdicts' | 'faultWindow') => {
+      const e = composed(denied), selected = new Map<string, number>()
+      e.plan.items = e.plan.items.filter(i => {
+        const group = `${i.key}:${i.phase}`, count = selected.get(group) ?? 0
+        selected.set(group, count + 1)
+        return i.phase === 'held' || count < size
+      })
+      const ordinals = new Set(e.plan.items.map(i => i.ordinal)), ids = new Set<string>()
+      e.ledger = e.ledger!.filter(l => ordinals.has(l.ordinal))
+      for (const l of e.ledger) if (l.envelope_id) ids.add(l.envelope_id)
+      e.stub = e.stub!.filter(r => r.event === 'push-refused'
+        ? e.ledger!.some(l => l.refusal && r.ts === iso(l.ordinal + 10))
+        : !r.envelope_id || ids.has(r.envelope_id))
+      e.times = e.times!.filter(t => ids.has(t.envelope_id)); e.during = e.during!.filter(t => ids.has(t.envelope_id))
+      const seqs = new Set(e.plan.items.map(i => i.ordinal + 1))
+      for (const key of e.plan.keys) for (const queues of [e.queues, e.duringQueues]) queues[key] = queues[key]!.filter(a => seqs.has(a.seq))
+      e.rows = e.rows!.filter(r => seqs.has(r.seq ?? r.seqs?.[0]!))
+      const reads: Record<string, number> = {}
+      const counted = <T extends object>(name: string, rows: T[]): T[] => {
+        reads[name] = 0
+        // Count row fields too: filter/map can create ordinary arrays, but a
+        // repeated scan of their rows must still count. No wall-clock budget.
+        return rows.map(row => new Proxy(row, { get(target, field, receiver) {
+          reads[name]++; return Reflect.get(target, field, receiver)
+        } }))
+      }
+      e.plan.items = counted('plan', e.plan.items)
+      e.ledger = counted('ledger', e.ledger!); e.stub = counted('stub', e.stub!)
+      e.times = counted('times', e.times!); e.during = counted('during', e.during!)
+      e.rows = counted('rows', e.rows!)
+      for (const key of e.plan.keys) {
+        e.queues[key] = counted(`queue:${key}`, e.queues[key]!)
+        e.duringQueues[key] = counted(`duringQueue:${key}`, e.duringQueues[key]!)
+      }
+      if (operation === 'faultLoadVerdicts') {
+        const rows = faultLoadVerdicts(e, { roots: size, replies: size, dropped: size }, THREAD_REPLY_HOLD_MS, percentile)
+        expect(rows.every(r => r.verdict === 'pass')).toBe(true)
+      } else expect(faultWindow(e)).toEqual({ start: 99, end: 1000 })
+      return reads
+    }
+    const small = work(8, operation), large = work(32, operation)
+    // Four times the workload permits five times the observed work per
+    // input family. Linear passes have room; per-item full scans approach 16x.
+    for (const name of Object.keys(small)) {
+      expect(large[name], `${operation}/${name}: ${small[name]} -> ${large[name]} row-field reads`).toBeLessThanOrEqual(5 * small[name])
+    }
+  })
+  test.each(['compact', 'missing-store', 'duplicate', 'allocation', 'other-compact', 'wrong-chat', 'wrong-ts', 'reversed',
+    'missing-received', 'missing-delivered', 'nonfinite', 'unsafe-seq', 'negative-seq', 'reminder'])
+  ('SR8 compact-key accounting and seq-bound store verdicts: %s', mode => {
+    const e = composed(), item = e.plan.items[0]!, queue = e.queues[item.key]!, full = queue.find(r => r.seq === 1)!
+    const compact: any = compactKey(item)
+    expect([item.key, compact.seq]).toEqual(['alpha', 1])
+    if (mode === 'allocation') compact.compact = 'allocation'
+    if (mode === 'other-compact') compact.compact = 'other'
+    if (mode === 'wrong-chat') compact.key.chat_id = 'COTHER'
+    if (mode === 'wrong-ts') compact.key.ts = 'different'
+    if (mode === 'reversed') compact.delivered_at = compact.received_at - 1
+    if (mode === 'missing-received') delete compact.received_at
+    if (mode === 'missing-delivered') delete compact.delivered_at
+    if (mode === 'nonfinite') compact.received_at = NaN
+    if (mode === 'unsafe-seq') compact.seq = Number.MAX_SAFE_INTEGER + 1
+    if (mode === 'negative-seq') compact.seq = -1
+    if (mode === 'reminder') compact.reminder_for = 1
+    queue.splice(queue.indexOf(full), 1, compact, { kind: 'reply-reminder', seq: 1, at: 1796622313830, delivered_at: compact.delivered_at })
+    if (mode === 'duplicate') queue.push({ ...full, seq: compact.seq + 1 })
+    if (mode === 'missing-store') e.rows = e.rows!.filter(r => !(r.kind === 'store' && r.key === item.key && r.seq === 1))
+    const verdicts = run(e), accounting = verdicts.find(r => r.measure === 'accounting')!, stores = verdicts.filter(r => r.measure === 'store')
+    expect(accounting.verdict).toBe(mode === 'duplicate' ? 'fail' : ['compact', 'missing-store'].includes(mode) ? 'pass' : 'missing')
+    expect(stores).toHaveLength(3)
+    expect(stores.map(r => r.verdict)).toEqual(mode === 'missing-store' ? ['missing', 'missing', 'pass']
+      : Array(3).fill(mode === 'compact' ? 'pass' : 'missing'))
+    expect(compact.text).toBeUndefined(); assertNoLeak(verdicts)
+  })
+  test('SR8 decision-22 held union preserves full fields across the complete fault composition', () => {
+    const e = composed(), item = e.plan.items.find(i => i.phase === 'held')!, queue = e.queues[item.key]!
+    const full = queue.find(r => r.ts === item.ts), compact = compactKey(item)
+    full.received_at = compact.received_at
+    queue.unshift(compact)
+    expect(run(e).every(r => r.verdict === 'pass')).toBe(true)
+    expect(faultWindow(e)).toEqual({ start: 99, end: 1000 })
+  })
+  test.each(['during-hang', 'dropped'])('SR8 compact-key acceptance makes the forbidden %s check stricter', mode => {
+    const e = composed(), item = e.plan.items.find(i => mode === 'during-hang' ? i.dependent && i.phase !== 'dropped' : !i.dependent && i.phase === 'dropped')!
+    if (mode === 'during-hang') e.duringQueues[item.key]!.push(compactKey(item))
+    else e.queues[item.key]!.push(compactKey(item))
+    const rows = run(e)
+    if (mode === 'during-hang') expect(rows.find(r => r.measure === 'fault-withheld')!.verdict).toBe('fail')
+    else {
+      expect(rows.find(r => r.measure === 'accounting')!.verdict).toBe('fail')
+      expect(rows.some(r => r.measure === 'ack-dropped' && r.verdict === 'fail')).toBe(true)
+    }
+  })
   test.each([false, true])('complete P/Q composition, closed-socket denial=%s, retains every attempt', denied => {
     const e = composed(denied), rows = run(e)
     expect(rows.every(r => r.verdict === 'pass')).toBe(true)

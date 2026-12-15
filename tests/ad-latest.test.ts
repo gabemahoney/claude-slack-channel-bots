@@ -3,14 +3,7 @@ import { describe, expect, spyOn, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { gunzipSync } from 'node:zlib'
-import {
-  AD_BASE_RECORD_MAX_BYTES, AD_CLIENT_MAX_BYTES, AD_HTTP_TIMEOUT_MS,
-  AD_INSTALLER_MAX_BYTES, AD_LATEST_DEADLINE_MS, AD_METADATA_MAX_BYTES,
-  AD_GITHUB_CREDENTIAL_MISSING_REASON, AD_GITHUB_CREDENTIAL_INVALID_REASON, AD_GITHUB_CREDENTIAL_REJECTED_REASON,
-  SECRET_MIN_LENGTH, adCredentialFailureReason, checkLatestAd, compareBaseAdRecord, fetchReleasedAd, formatAdCheckError, parseAdPins,
-  type AdCheckCode, type AdCheckResult, type AdCheckSource, type AdPinSources, type AdHttpOptions,
-  type AdCredentialProvider, type AdLatestDeps, type AdPins,
-} from '../scripts/lib/ad-latest.ts'
+import { AD_BASE_RECORD_MAX_BYTES, AD_CLIENT_MAX_BYTES, AD_HTTP_TIMEOUT_MS, AD_INSTALLER_MAX_BYTES, AD_LATEST_DEADLINE_MS, AD_METADATA_MAX_BYTES, AD_GITHUB_CREDENTIAL_MISSING_REASON, AD_GITHUB_CREDENTIAL_INVALID_REASON, AD_GITHUB_CREDENTIAL_REJECTED_REASON, SECRET_MIN_LENGTH, adCredentialFailureReason, checkLatestAd, compareBaseAdRecord, fetchReleasedAd, formatAdCheckError, parseAdPins, type AdCheckCode, type AdCheckResult, type AdCheckSource, type AdPinSources, type AdHttpOptions, type AdCredentialProvider, type AdLatestDeps, type AdPins, type AdCheckError } from '../scripts/lib/ad-latest.ts'
 import { createFakeClock } from './test-helpers/fake-clock.ts'
 import { assertNoLeak, fakeToken } from './test-helpers/credentials.ts'
 import {
@@ -18,6 +11,7 @@ import {
   AD_FIXTURE_OTHER_VERSION, adBytes, adIntegrity, adJson, makeAdLatestFixture, treeAdSources,
 } from './test-helpers/ad-latest.ts'
 import { CI_AD_CLIENT_SHA256, CI_AD_CLIENT_INTEGRITY, CI_AD_INSTALLER_SHA256, CI_AD_RUNTIME_VERSION } from './test-helpers/agent-director-versions.ts'
+import * as baseDiagnostics from '../scripts/lib/ad-latest.ts'
 
 function failure(result: AdCheckResult<unknown>, code: AdCheckCode, source?: AdCheckSource, field?: string) {
   publicResult(result)
@@ -144,12 +138,12 @@ describe('AD literal pin parser', () => {
   })
 })
 
-describe('latest released AD check', () => {
+describe('pinned published AD check', () => {
   test('pins the documented bounds once', () => {
     expect([AD_HTTP_TIMEOUT_MS, AD_LATEST_DEADLINE_MS, AD_METADATA_MAX_BYTES, AD_INSTALLER_MAX_BYTES, AD_CLIENT_MAX_BYTES, AD_BASE_RECORD_MAX_BYTES])
       .toEqual([15_000, 120_000, 1_048_576, 1_048_576, 8_388_608, 16_384])
   })
-  test.each([401, 403, 404, 429, 500, 503])('GitHub status %i is fatal, never a warning', async status => {
+  test.each([401, 403, 429, 500, 503])('GitHub status %i is fatal, never a warning', async status => {
     const f = makeAdLatestFixture()
     f.routes.set(f.urls.release, { status, body: adBytes('untrusted body') })
     const clock = createFakeClock()
@@ -175,14 +169,41 @@ describe('latest released AD check', () => {
       expect(clock.pendingCount()).toBe(0)
     })
 
-    test.each([AD_FIXTURE_OTHER_VERSION, AD_FIXTURE_NEWER_VERSION])('refuses runtime %s whether older or newer than latest', async version => {
-      const f = makeAdLatestFixture()
-      failure(await check({ ...f.pins, version }, { fetchAd: f.fetchAd, clock: createFakeClock() }), 'RUNTIME_NOT_LATEST', 'github-release')
+    test.each([true, false])('admits staged published pins with prerelease=%s while npm latest is older', async prerelease => {
+      const f = makeAdLatestFixture({ prerelease })
+      // State B has promoted GitHub only; state A has neither promoted.
+      if (!prerelease) f.routes.set(f.latestUrls.release, { status: 200, body: adJson(f.release) })
+      expect(f.urls.release).toBe(`https://api.github.com/repos/gabemahoney/agent-director/releases/tags/v${f.pins.version}`)
+      expect(f.urls.npm).toBe(`https://registry.npmjs.org/agent-director/${f.pins.clientVersion}`)
+      const result = await check(f.pins, { fetchAd: f.fetchAd, clock: createFakeClock() })
+      expect(result).toEqual({ ok: true, value: expect.objectContaining({ runtimeVersion: f.pins.version, clientVersion: f.pins.clientVersion }) })
+      expect(f.requests.map(r => r.url)).toEqual(orderedUrls(f))
     })
 
-    test('refuses a client different from npm latest', async () => {
+    test.each([AD_FIXTURE_OTHER_VERSION, AD_FIXTURE_NEWER_VERSION])('refuses pinned release metadata naming another runtime %s', async version => {
       const f = makeAdLatestFixture()
-      failure(await check({ ...f.pins, clientVersion: AD_FIXTURE_OTHER_VERSION }, { fetchAd: f.fetchAd, clock: createFakeClock() }), 'CLIENT_NOT_LATEST', 'npm-metadata')
+      f.routes.set(f.urls.release, { status: 200, body: adJson({ ...f.release, tag_name: `v${version}` }) })
+      failure(await check(f.pins, { fetchAd: f.fetchAd, clock: createFakeClock() }), 'METADATA_INVALID', 'github-release', 'tag_name')
+      expect(f.requests.map(r => r.url)).toEqual([f.urls.release])
+    })
+
+    test('refuses pinned npm metadata naming another client version', async () => {
+      const f = makeAdLatestFixture()
+      f.routes.set(f.urls.npm, { status: 200, body: adJson({ ...f.npm, version: AD_FIXTURE_OTHER_VERSION }) })
+      failure(await check(f.pins, { fetchAd: f.fetchAd, clock: createFakeClock() }), 'METADATA_INVALID', 'npm-metadata', 'version')
+      expect(f.requests.map(r => r.url)).toEqual([f.urls.release, f.urls.npm])
+    })
+
+    test.each(['release', 'npm', 'ref', 'tag', 'installer', 'tarball'] as const)('%s: a 404 distinguishes unpublished pins from other missing resources', async key => {
+      const f = makeAdLatestFixture()
+      f.routes.set(f.urls[key], { status: 404, body: adBytes('not published') })
+      const source = key === 'release' ? 'github-release' : key === 'npm' ? 'npm-metadata'
+        : key === 'ref' || key === 'tag' ? 'github-tag' : key === 'installer' ? 'installer' : 'npm-tarball'
+      const code = key === 'release' ? 'RUNTIME_NOT_PUBLISHED' : key === 'npm' ? 'CLIENT_NOT_PUBLISHED' : 'HTTP_STATUS'
+      const error = failure(await check(f.pins, { fetchAd: f.fetchAd, clock: createFakeClock() }), code, source)
+      expect(error).toEqual({ code, source, status: 404, ...(access === 'signed-in' ? { access } : {}) })
+      expect(formatAdCheckError(error)).toBe(`${code}: ${source}: HTTP 404${access === 'signed-in' ? ': signed-in' : ''}`)
+      expect(f.requests.map(r => r.url)).toEqual(orderedUrls(f).slice(0, orderedUrls(f).indexOf(f.urls[key]) + 1))
     })
 
     test('peels the annotated tag and refuses a different commit, despite target_commitish=main', async () => {
@@ -227,8 +248,7 @@ describe('latest released AD check', () => {
           : form === 'duplicate' ? [...f.release.assets, asset]
           : f.release.assets.map((a, i) => i !== index ? a : { name: a.name, ...(form === 'bad-digest' ? { digest: 'sha256:nope' } : {}) })
         f.routes.set(f.urls.release, { status: 200, body: adJson({ ...f.release, assets }) })
-        const error = failure(await check(f.pins, { fetchAd: f.fetchAd, clock: createFakeClock() }), 'METADATA_INVALID', 'github-release')
-        expect(error.field).toBeDefined()
+        failure(await check(f.pins, { fetchAd: f.fetchAd, clock: createFakeClock() }), 'METADATA_INVALID', 'github-release', index === 0 ? 'binarySha256' : 'adminSha256')
       }
     })
 
@@ -255,6 +275,14 @@ describe('latest released AD check', () => {
       const f = makeAdLatestFixture()
       f.routes.set(f.urls.tarball, { status: 200, body: adBytes('corrupt package bytes') })
       failure(await check(f.pins, { fetchAd: f.fetchAd, clock: createFakeClock() }), 'CLIENT_INTEGRITY_MISMATCH', 'npm-tarball')
+    })
+
+    test.each(['name', 'version'] as const)('npm missing/malformed %s is fatal', async field => {
+      for (const value of [undefined, 'invalid']) {
+        const f = makeAdLatestFixture()
+        f.routes.set(f.urls.npm, { status: 200, body: adJson({ ...f.npm, [field]: value }) })
+        failure(await check(f.pins, { fetchAd: f.fetchAd, clock: createFakeClock() }), 'METADATA_INVALID', 'npm-metadata')
+      }
     })
 
     test.each(['tarball', 'integrity', 'shasum'] as const)('npm missing/malformed %s is fatal', async field => {
@@ -311,7 +339,7 @@ describe('latest released AD check', () => {
       }
     })
 
-    test.each([{ draft: true }, { prerelease: true }, { tag_name: 'main' }])('rejects unreleased GitHub metadata %j', async patch => {
+    test.each([{ draft: true }, { draft: undefined }, { prerelease: undefined }, { prerelease: 'true' }, { tag_name: 'main' }, { tag_name: `v${CI_AD_RUNTIME_VERSION}-rc.1` }])('rejects malformed or draft GitHub metadata %j', async patch => {
       const f = makeAdLatestFixture()
       f.routes.set(f.urls.release, { status: 200, body: adJson({ ...f.release, ...patch }) })
       failure(await check(f.pins, { fetchAd: f.fetchAd, clock: createFakeClock() }), 'METADATA_INVALID', 'github-release')
@@ -355,7 +383,22 @@ describe('latest released AD check', () => {
   })
 })
 
-describe('latest released AD access transitions', () => {
+describe('pinned published AD access transitions', () => {
+  test.each(['release', 'npm'] as const)('%s 404 after a 429 fallback retains its unpublished code and signed-in access', async key => {
+    const { f, clock, credential, lookups, deps } = fallbackFixture('release', 429)
+    f.routes.set(f.urls[key], { status: 404, body: adBytes(credential) })
+    const result = await checkLatestAd(f.pins, deps)
+    const code = key === 'release' ? 'RUNTIME_NOT_PUBLISHED' : 'CLIENT_NOT_PUBLISHED'
+    const source = key === 'release' ? 'github-release' : 'npm-metadata'
+    expect(failure(result, code)).toEqual({ code, source, status: 404, access: 'signed-in' })
+    expect(f.requests.map(r => r.url)).toEqual([f.urls.release, ...orderedUrls(f).slice(0, key === 'release' ? 1 : 2)])
+    expect(f.requests[1]!.options.githubCredential).toBe(credential)
+    if (key === 'npm') expect(f.requests[2]!.options.githubCredential).toBeUndefined()
+    expect(lookups).toEqual([AD_LATEST_DEADLINE_MS])
+    expect(clock.pendingCount()).toBe(0)
+    publicResult(result, credential)
+  })
+
   test.each(githubRequests.flatMap(([key, source]) => [403, 429].map(status => [key, source, status] as const)))
   ('%s (%s) refused with %i: one retry, one lookup, then GitHub stays signed in', async (key, _source, status) => {
     const { f, clock, credential, lookups, deps } = fallbackFixture(key, status)
@@ -492,10 +535,10 @@ describe('latest released AD access transitions', () => {
     expect(clock.pendingCount()).toBe(0)
   })
 
-  test.each(['anonymous', 'signed-in'] as const)('%s checks observe a runtime or client release between invocations', async access => {
+  test.each(['anonymous', 'signed-in'] as const)('%s checks ignore newer latest releases and freshly verify pinned records on every invocation', async access => {
     for (const component of ['runtime', 'client'] as const) {
       const f = makeAdLatestFixture(), clock = createFakeClock(), lookups: number[] = []
-      const credentials = [fakeToken('', 'first-run'), fakeToken('', 'second-run')]
+      const credentials = [fakeToken('', 'first-run'), fakeToken('', 'second-run'), fakeToken('', 'third-run')]
       const deps: AdLatestDeps = { clock,
         fetchAd: async (url, options) => {
           const response = await f.fetchAd(url, options)
@@ -508,13 +551,11 @@ describe('latest released AD access transitions', () => {
       expect(first.ok).toBe(true)
       const firstRequests = f.requests.splice(0)
       expect(firstRequests.map(r => r.url)).toEqual(access === 'signed-in' ? [f.urls.release, ...orderedUrls(f)] : orderedUrls(f))
-      if (component === 'runtime') f.routes.set(f.urls.release, { status: 200, body: adJson({ ...f.release, tag_name: `v${AD_FIXTURE_NEWER_VERSION}` }) })
-      else f.routes.set(f.urls.npm, { status: 200, body: adJson({ ...f.npm, version: AD_FIXTURE_NEWER_VERSION }) })
+      if (component === 'runtime') f.routes.set(f.latestUrls.release, { status: 200, body: adJson({ ...f.release, tag_name: `v${AD_FIXTURE_NEWER_VERSION}` }) })
+      else f.routes.set(f.latestUrls.npm, { status: 200, body: adJson({ ...f.npm, version: AD_FIXTURE_NEWER_VERSION }) })
       const second = await checkLatestAd(f.pins, deps)
-      const error = failure(second, component === 'runtime' ? 'RUNTIME_NOT_LATEST' : 'CLIENT_NOT_LATEST', component === 'runtime' ? 'github-release' : 'npm-metadata')
-      expect(error.access).toBe(access === 'signed-in' ? 'signed-in' : undefined)
-      const urls = component === 'runtime' ? [f.urls.release] : [f.urls.release, f.urls.npm]
-      expect(f.requests.map(r => r.url)).toEqual(access === 'signed-in' ? [f.urls.release, ...urls] : urls)
+      expect(second).toEqual(first)
+      expect(f.requests.map(r => r.url)).toEqual(access === 'signed-in' ? [f.urls.release, ...orderedUrls(f)] : orderedUrls(f))
       expect(lookups).toEqual(access === 'signed-in' ? [AD_LATEST_DEADLINE_MS, AD_LATEST_DEADLINE_MS] : [])
       for (const [run, requests] of [firstRequests, f.requests].entries()) for (const [index, { url, options }] of requests.entries()) {
         expect(options.githubCredential).toBe(access === 'signed-in' && index > 0 && githubUrl(url) ? credentials[run] : undefined)
@@ -522,6 +563,11 @@ describe('latest released AD access transitions', () => {
       expect(clock.pendingCount()).toBe(0)
       publicResult(first)
       publicResult(second)
+      // Pinned records are still fetched afresh: do not cache a successful check.
+      if (component === 'runtime') f.routes.set(f.urls.release, { status: 200, body: adJson({ ...f.release, tag_name: `v${AD_FIXTURE_NEWER_VERSION}` }) })
+      else f.routes.set(f.urls.npm, { status: 200, body: adJson({ ...f.npm, version: AD_FIXTURE_NEWER_VERSION }) })
+      failure(await checkLatestAd(f.pins, deps), 'METADATA_INVALID', component === 'runtime' ? 'github-release' : 'npm-metadata', component === 'runtime' ? 'tag_name' : 'version')
+      expect(clock.pendingCount()).toBe(0)
     }
   })
 
@@ -538,7 +584,8 @@ describe('latest released AD access transitions', () => {
       /GitHub refused the gh sign-in/i, /sign gh in to GitHub again/i, /gh auth status/i,
     ]],
   ] as const)('%s credential reason explains the failed confirmation, cause and recovery', (_label, reason, requiredContent) => {
-    expect(reason).toMatch(/latest agent-director release could not be confirmed/i)
+    expect(reason).toMatch(/^the pinned agent-director release could not be confirmed: /)
+    expect(reason).not.toMatch(/latest/i)
     for (const content of requiredContent) expect(reason).toMatch(content)
     assertNoLeak(reason)
   })
@@ -553,6 +600,151 @@ describe('latest released AD access transitions', () => {
     expect(diagnostic).toBe(`${code}: github-release: HTTP ${status}${access ? ': signed-in' : ''}`)
     expect(adCredentialFailureReason(code)).toBe(reason)
     assertNoLeak({ diagnostic, reason })
+  })
+})
+
+describe('b.htp bounded base-read diagnostics', () => {
+  const image = 'cscb-ci-base:v12'
+  const immutable = `sha256:${'a'.repeat(64)}`
+  const labels = [
+    ['dockerfile-read', 'read docker/Dockerfile.test'],
+    ['base-image-name', 'resolve base image from docker/Dockerfile.test'],
+    ['image-inspect', 'docker image inspect'],
+    ['record-read', 'record read of /opt/agent-director/client/release.json via docker run'],
+    ['record-cleanup', 'cleanup after record read of /opt/agent-director/client/release.json via docker rm --force'],
+  ] as const
+
+  test.each([
+    ['controls and ANSI', '\u001b[31mCannot\u001b[0m\r\nconnect\tto\u0000 Docker\u2028daemon\u2029 now\u007f', 'Cannot connect to Docker daemon now'],
+    ['Error message', new Error('read\nfailed'), 'read failed'],
+    ['number', 42, '42'],
+    ['empty', ' \r\n\t\u001b[0m ', 'no error detail available'],
+    ['failed conversion', { toString() { throw new Error('conversion failed') } }, 'no error detail available'],
+  ])('sanitizes %s into a single useful line', (_name, cause, expected) => {
+    expect(baseDiagnostics.sanitizeAdBaseReadCause(cause)).toBe(expected)
+  })
+
+  test('caps cause at 512 Unicode code points including the truncation marker', () => {
+    expect(baseDiagnostics.AD_BASE_READ_CAUSE_MAX_CHARS).toBe(512)
+    expect(baseDiagnostics.AD_BASE_READ_CAUSE_TRUNCATION_MARKER).toBe(' [truncated]')
+    const marker = ' [truncated]'
+    const exact = '🙂'.repeat(512)
+    expect(baseDiagnostics.sanitizeAdBaseReadCause(exact)).toBe(exact)
+    const bounded = baseDiagnostics.sanitizeAdBaseReadCause(exact + 'x')
+    expect(bounded).toBe('🙂'.repeat(512 - marker.length) + marker)
+    expect([...bounded]).toHaveLength(512)
+  })
+
+  test.each([image, immutable])('constructs the precise contextual failure for %s', safeImage => {
+    expect(baseDiagnostics.createAdBaseReadError({ image: safeImage, operation: 'record-read', cause: new Error('cat:\nrecord missing'), exitCode: 7 })).toEqual({
+      code: 'BASE_RECORD_READ_FAILED', source: 'base',
+      baseRead: { image: safeImage, operation: 'record-read', reason: 'failed', cause: 'cat: record missing', exitCode: 7 },
+    })
+  })
+
+  test.each(['FROM unrelated\nunchecked', 'cscb-ci-base:v12; echo unchecked', `sha256:${'A'.repeat(64)}`, ''])('does not echo invalid image input %j', invalidImage => {
+    expect(baseDiagnostics.AD_BASE_READ_UNRESOLVED_IMAGE).toBe('cscb-ci-base:vN (unresolved)')
+    const error = baseDiagnostics.createAdBaseReadError({ image: invalidImage, operation: 'record-read', cause: 'failed' })
+    expect(error.baseRead?.image).toBe('cscb-ci-base:vN (unresolved)')
+  })
+
+  test.each([
+    ['absent', undefined], ['fractional', 1.5], ['NaN', NaN], ['infinite', Infinity],
+  ] as const)('omits %s exit code', (_label, exitCode) => {
+    const error = baseDiagnostics.createAdBaseReadError({ image, operation: 'image-inspect', cause: 'failed', exitCode })
+    expect(Object.hasOwn(error.baseRead!, 'exitCode')).toBe(false)
+  })
+
+  test.each([
+    'Cannot connect to the Docker daemon at unix:///var/run/docker.sock.',
+    'Is the docker daemon running?',
+    'connect /var/run/docker.sock: ECONNREFUSED',
+    'dial unix /var/run/docker.sock: connect: connection refused',
+  ])('recognizes a Docker connection failure: %s', cause => {
+    for (const operation of ['image-inspect', 'record-read', 'record-cleanup'] as const) {
+      expect(baseDiagnostics.createAdBaseReadError({ image, operation, cause }).baseRead?.reason).toBe('docker-unreachable')
+    }
+  })
+
+  test.each(['cat: connection refused', 'spawn docker ENOENT', 'docker: command not found', 'permission denied while connecting to Docker socket'])('keeps a nonconnection failure distinct: %s', cause => {
+    expect(baseDiagnostics.createAdBaseReadError({ image, operation: 'image-inspect', cause }).baseRead?.reason).toBe('failed')
+  })
+
+  test('classifies the full cause before truncation and only for Docker operations', () => {
+    const cause = `${'x'.repeat(baseDiagnostics.AD_BASE_READ_CAUSE_MAX_CHARS + 1)} Cannot connect to the Docker daemon`
+    const error = baseDiagnostics.createAdBaseReadError({ image, operation: 'record-read', cause })
+    expect(error.baseRead?.reason).toBe('docker-unreachable')
+    expect(error.baseRead?.cause).not.toContain('Docker daemon')
+    for (const operation of ['dockerfile-read', 'base-image-name'] as const) {
+      expect(baseDiagnostics.createAdBaseReadError({ image, operation, cause }).baseRead?.reason).toBe('failed')
+    }
+    expect(baseDiagnostics.createAdBaseReadError({ image, operation: 'image-inspect', cause: 'no image', reason: 'image-absent' }).baseRead?.reason).toBe('image-absent')
+  })
+
+  test.each(labels)('renders the fixed %s label, image, exit and normalized cause', (operation, label) => {
+    // Directly supplied context must get the same normalization as constructor output.
+    const error: AdCheckError = { code: 'BASE_RECORD_READ_FAILED', source: 'base', baseRead: {
+      image, operation, reason: 'failed', exitCode: 0, cause: '\u001b[31mread\u001b[0m\nfailed\u0000',
+    } }
+    expect(formatAdCheckError(error)).toBe(`BASE_RECORD_READ_FAILED: base: image=${image}: ${label}: exit 0: read failed`)
+    const marker = baseDiagnostics.AD_BASE_READ_CAUSE_TRUNCATION_MARKER
+    const retainedPrefix = 'x'.repeat(baseDiagnostics.AD_BASE_READ_CAUSE_MAX_CHARS - marker.length)
+    expect(formatAdCheckError({ ...error, baseRead: { ...error.baseRead!, cause: 'x'.repeat(baseDiagnostics.AD_BASE_READ_CAUSE_MAX_CHARS + 1) } })).toBe(
+      `BASE_RECORD_READ_FAILED: base: image=${image}: ${label}: exit 0: ${retainedPrefix}${marker}`)
+  })
+
+  test('never prints an unrecognized operation label', () => {
+    const error = { code: 'BASE_RECORD_READ_FAILED', source: 'base', baseRead: {
+      image, operation: 'untrusted-operation\ntext', reason: 'failed', cause: 'read failed',
+    } } as unknown as AdCheckError
+    expect(formatAdCheckError(error)).not.toContain('untrusted-operation')
+    expect(formatAdCheckError(error)).not.toContain('\n')
+  })
+
+  test.each([
+    { code: 'HTTP_FAILED', source: 'github-release', access: 'signed-in' },
+    { code: 'BASE_RECORD_READ_FAILED', source: 'base', access: 'signed-in' },
+    { code: 'BASE_RECORD_READ_FAILED', source: 'github-release' },
+    { code: 'BASE_RECORD_INVALID', source: 'base' },
+    { code: 'BASE_RECORD_MISMATCH', source: 'base' },
+  ] as const)('ignores fake base context on $code/$source/$access', fields => {
+    const secret = fakeToken('', 'fake-base-context')
+    const error: AdCheckError = { ...fields, baseRead: {
+      image: secret, operation: 'record-read', reason: 'docker-unreachable', cause: secret,
+    } }
+    const diagnostic = formatAdCheckError(error)
+    expect(diagnostic).toBe(`${fields.code}: ${fields.source}${'access' in fields ? ': signed-in' : ''}`)
+    expect(baseDiagnostics.adBaseReadFailureReason(error)).toBeUndefined()
+    assertNoLeak(diagnostic)
+  })
+
+  test('keeps bare base-read formatting and recovery context-free', () => {
+    const error: AdCheckError = { code: 'BASE_RECORD_READ_FAILED', source: 'base' }
+    expect(formatAdCheckError(error)).toBe('BASE_RECORD_READ_FAILED: base')
+    expect(baseDiagnostics.adBaseReadFailureReason(error)).toBeUndefined()
+  })
+
+  test('exports the exact operator recovery sentences', () => {
+    expect(baseDiagnostics.AD_BASE_READ_DOCKER_UNREACHABLE_REASON).toBe("Docker daemon unreachable (a sandboxed worker can't reach it); run prepare from an unsandboxed shell with Docker access and rerun the entire /ci/prepare path")
+    expect(baseDiagnostics.AD_BASE_READ_IMAGE_ABSENT_REASON).toBe('base image absent; build it with scripts/ci-base-build.sh, then rerun the entire /ci/prepare path')
+    expect(baseDiagnostics.AD_BASE_READ_DOCKERFILE_REASON).toBe('restore docker/Dockerfile.test with a FROM cscb-ci-base:vN line, then rerun the entire /ci/prepare path')
+    expect(baseDiagnostics.AD_BASE_READ_INSPECT_REASON).toBe('restore Docker access, verify the pinned base image, and rerun the entire /ci/prepare path')
+    expect(baseDiagnostics.AD_BASE_READ_RECORD_REASON).toBe('restore the pinned base record, rebuild the base when appropriate, and rerun the entire /ci/prepare path')
+    expect(baseDiagnostics.AD_BASE_READ_CLEANUP_REASON).toBe('restore Docker access and remove the temporary record-read container if needed, then rerun the entire /ci/prepare path')
+  })
+
+  test.each(labels)('selects recovery with reason priority over operation %s', (operation) => {
+    const reasons = {
+      'dockerfile-read': baseDiagnostics.AD_BASE_READ_DOCKERFILE_REASON,
+      'base-image-name': baseDiagnostics.AD_BASE_READ_DOCKERFILE_REASON,
+      'image-inspect': baseDiagnostics.AD_BASE_READ_INSPECT_REASON,
+      'record-read': baseDiagnostics.AD_BASE_READ_RECORD_REASON,
+      'record-cleanup': baseDiagnostics.AD_BASE_READ_CLEANUP_REASON,
+    }
+    const error: AdCheckError = { code: 'BASE_RECORD_READ_FAILED', source: 'base', baseRead: { image, operation, reason: 'failed', cause: 'failure' } }
+    expect(baseDiagnostics.adBaseReadFailureReason(error)).toBe(reasons[operation])
+    expect(baseDiagnostics.adBaseReadFailureReason({ ...error, baseRead: { ...error.baseRead!, reason: 'image-absent' } })).toBe(baseDiagnostics.AD_BASE_READ_IMAGE_ABSENT_REASON)
+    expect(baseDiagnostics.adBaseReadFailureReason({ ...error, baseRead: { ...error.baseRead!, reason: 'docker-unreachable' } })).toBe(baseDiagnostics.AD_BASE_READ_DOCKER_UNREACHABLE_REASON)
   })
 })
 
@@ -597,7 +789,7 @@ describe('released AD HTTP transport', () => {
   })
 
   test.each([
-    'https://registry.npmjs.org/agent-director/latest', 'https://example.invalid/release',
+    makeAdLatestFixture().urls.npm, 'https://example.invalid/release',
     'http://api.github.com/release', 'https://api.github.com:444/release',
     'https://api.github.com.example.invalid/release', 'https://raw.githubusercontent.com.example.invalid/install.sh',
     'https://user@api.github.com/release', 'https://user:pass@raw.githubusercontent.com/install.sh',

@@ -5,7 +5,7 @@
  * Scope: the settings file's path (defined in `src/ad-config-file.ts`),
  * table and key names, the defaults and minimums, the read with
  * agent-director's rule, the values in effect and
- * `[pause] timeout_seconds`; the waits derived from the
+ * `[pause] timeout_seconds` and `[state] settle_ms`; the waits derived from the
  * values in effect (G, the alert threshold and B), their whole-minute
  * rendering for notices, and the never-early wait helper that arms a derived
  * wait on an injected clock; agent-director's verb ceilings
@@ -22,8 +22,8 @@
  * server process's absolute, nonempty `process.env.HOME` at read time.
  * The file is parsed only with `smol-toml`, integers as `BigInt`, so a TOML
  * integer is told apart from a float such as `60.0` or `6e1`; CSCB never
- * parses TOML by hand. Every value is kept as the `bigint` read, with no
- * precision lost.
+ * parses TOML by hand. Unbounded values are kept as the `bigint` read;
+ * settle_ms is range-checked before its exact conversion to a number.
  *
  * agent-director's rule, applied to the whole read:
  * - a missing file gives every default; a missing key, or 0, gives that
@@ -44,13 +44,17 @@
  * positive TOML integer up to {@link AD_SETTING_INTEGER_MAX} is used as given;
  * any other value (0 included), or a `pause` that is not a table, is "not
  * used" and never refuses the read.
+ * `[state] settle_ms` is 0 when the file, table or key is missing, and a
+ * whole integer from 0 to 60000 otherwise. An invalid value or non-table
+ * `state` makes only settle_ms unknown, without refusing the other settings.
  *
  * An accepted read logs the nine `[tmux]` values in effect at the reader's
  * first accepted read and at each accepted read that changes them
  * ({@link buildAdSettingsValuesLine}); a change of
  * `[pause] timeout_seconds` alone logs nothing. A refused read changes no
  * value in effect: the reader keeps the values of
- * its last accepted read (the defaults at startup) and writes one log line
+ * its last accepted read (tmux/pause defaults and unknown settle_ms at
+ * startup) and writes one log line
  * per run of refused reads, at the first refused read after start or after
  * an accepted read ({@link buildAdSettingsRefusedReadLine}). The read raises
  * no outage, records no startup error and posts nothing: agent-director's
@@ -149,6 +153,12 @@ export const AD_PAUSE_TABLE = 'pause'
 
 /** `pause`'s configured wait, in {@link AD_PAUSE_TABLE}. */
 export const AD_PAUSE_TIMEOUT_KEY = 'timeout_seconds'
+
+/** AD's documented upper bound, in docs/configuration.md#settle-time-state
+ * (0.18.8 and 0.19.0): whole milliseconds from 0 to 60000, missing is 0.
+ * Use this bound as the wait when the configured settle time is unknown.
+ */
+export const AD_STATE_SETTLE_MAX_MS = 60_000
 
 /** The nine `[tmux]` keys, in the fixed order the rule checks them. */
 export const AD_TMUX_KEYS = [
@@ -257,16 +267,26 @@ export type AdPauseTimeout =
   | { readonly kind: 'used'; readonly seconds: bigint }
   | { readonly kind: 'not-used'; readonly found: string }
 
-/** The settings CSCB acts on: the nine `[tmux]` values in effect and `[pause] timeout_seconds`. */
+/** The settings CSCB acts on: tmux timings, pause timeout and state settling. */
 export interface AdSettingsInEffect {
   readonly tmux: AdTmuxValues
   readonly pauseTimeout: AdPauseTimeout
+  /** `[state] settle_ms`, exactly in 0..60000; undefined means unknown. */
+  readonly settleMs?: number
 }
 
-/** The values in effect before any accepted read, and after a missing file: every default. */
+/** AD's defaults after an accepted missing-file read, including settling off. */
 export const DEFAULT_AD_SETTINGS_IN_EFFECT: AdSettingsInEffect = Object.freeze({
   tmux: DEFAULT_AD_SETTINGS.tmux,
   pauseTimeout: Object.freeze({ kind: 'used', seconds: DEFAULT_AD_SETTINGS.pause.timeout_seconds }),
+  settleMs: 0,
+})
+
+// A refused first read cannot establish that AD has settling disabled.
+// Unlike the tmux defaults, a guessed zero could authorize a false latch.
+const INITIAL_AD_SETTINGS_IN_EFFECT: AdSettingsInEffect = Object.freeze({
+  ...DEFAULT_AD_SETTINGS_IN_EFFECT,
+  settleMs: undefined,
 })
 
 /** One read's outcome: accepted with the values it gives, or refused with a token-free reason. */
@@ -375,6 +395,17 @@ function readPauseTimeout(root: Record<string, unknown>): AdPauseTimeout {
   return { kind: 'not-used', found: describeValueKind(value) }
 }
 
+/** An invalid state setting leaves its wait unknown, without refusing tmux/pause. */
+function readStateSettleMs(root: Record<string, unknown>): number | undefined {
+  const table = ownValue(root, 'state')
+  if (table === undefined) return 0
+  if (!isTomlTable(table)) return undefined
+  const value = ownValue(table, 'settle_ms')
+  if (value === undefined) return 0
+  if (typeof value !== 'bigint' || value < 0n || value > BigInt(AD_STATE_SETTLE_MAX_MS)) return undefined
+  return Number(value)
+}
+
 /** agent-director's rule over a parsed file: the values it gives, or the first rule broken, in key order. */
 function applyAdSettingsRule(root: Record<string, unknown>): AdSettingsReadOutcome {
   const tmux = ownValue(root, AD_TMUX_TABLE)
@@ -387,7 +418,7 @@ function applyAdSettingsRule(root: Record<string, unknown>): AdSettingsReadOutco
     if (problem !== undefined) return { kind: 'refused', reason: problem }
   }
   const values = Object.freeze(Object.fromEntries(AD_TMUX_KEYS.map((key) => [key, reads[key].effective]))) as AdTmuxValues
-  return { kind: 'accepted', values: Object.freeze({ tmux: values, pauseTimeout: readPauseTimeout(root) }) }
+  return { kind: 'accepted', values: Object.freeze({ tmux: values, pauseTimeout: readPauseTimeout(root), settleMs: readStateSettleMs(root) }) }
 }
 
 /** Decodes the file's bytes as strict UTF-8: a byte sequence that is not UTF-8 is refused, never replaced. */
@@ -489,7 +520,7 @@ export interface AdSettingsReader {
    * writes the run's line if it is the run's first. Never throws.
    */
   read(): AdSettingsReadOutcome
-  /** The values in effect: those of the last accepted read, else the defaults. */
+  /** Last accepted values; before one, tmux/pause defaults and unknown settle_ms. */
   valuesInEffect(): AdSettingsInEffect
 }
 
@@ -518,7 +549,7 @@ export function readAdDisableAskUser(
 
 /** Build a reader over injected dependencies. Reads nothing until `read()`. */
 export function createAdSettingsReader(deps: AdSettingsReaderDeps): AdSettingsReader {
-  let inEffect: AdSettingsInEffect = DEFAULT_AD_SETTINGS_IN_EFFECT
+  let inEffect: AdSettingsInEffect = INITIAL_AD_SETTINGS_IN_EFFECT
   let hadAcceptedRead = false
   let inRefusedRun = false
 
@@ -606,9 +637,22 @@ export function installAdSettings(deps: Partial<AdSettingsReaderDeps> = {}): AdS
   return reader
 }
 
-/** The values in effect of the installed reader; the defaults when nothing is installed. */
+/** Installed values; before installation, tmux/pause defaults and unknown settle_ms. */
 export function adSettingsInEffect(): AdSettingsInEffect {
-  return installedReader?.valuesInEffect() ?? DEFAULT_AD_SETTINGS_IN_EFFECT
+  return installedReader?.valuesInEffect() ?? INITIAL_AD_SETTINGS_IN_EFFECT
+}
+
+/** AD's configured settle time, or undefined when the last accepted read cannot establish it. */
+export function adSettleMsInEffect(): number | undefined {
+  return adSettingsInEffect().settleMs
+}
+
+/** Effective settle wait: the known setting, else AD's documented maximum.
+ * See AD docs/configuration.md#settle-time-state (0.18.8 and 0.19.0).
+ * Reads cached settings only; it neither reads the file nor arms a timer.
+ */
+export function adSettleWaitMsInEffect(): number {
+  return adSettleMsInEffect() ?? AD_STATE_SETTLE_MAX_MS
 }
 
 /** @internal Test-only: remove the tick listener and forget the installed reader. */

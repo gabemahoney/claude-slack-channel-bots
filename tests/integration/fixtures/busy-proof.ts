@@ -1,6 +1,6 @@
 /** Native busy-turn evidence. Polling changes no membership, timing or receipt oracle. */
 import { basename } from 'node:path'
-import type { TranscriptEntry } from './transcript-receipts.ts'
+import { coveredPart, receiptTakes, type TranscriptEntry } from './transcript-receipts.ts'
 import { diagnosticValue, emitFailureEvidence, projectClaudeFailure } from '../../real-agent/ai-failure-diagnostics.ts'
 
 export const BUSY_PROOF_WAIT_MS = 180_000
@@ -52,7 +52,11 @@ export function assertBusyProof(snapshot: BusyProofSnapshot, seq: number,
   // The normal receipt audit supplies exact text, shim, durable receipt,
   // diagnostic and persona/session/path evidence for both messages.
   const audit=auditReceipts()
-  const takes=own.filter(e=>e.kind==='take-in'&&e.text!==undefined&&e.at>=item.received_at&&receiptTextMatches(e.text,fixed.parts[0]))
+  const delivered=j.find(r=>r.kind==='delivered'&&r.seq===item.seq&&r.part===1)
+  const covered=coveredPart(j,item.seq,1,delivered)
+  const takes=receiptTakes(own).filter(e=>e.at>=item.received_at&&(covered
+    ? e.kind==='covered-take-in'&&e.text===fixed.parts[0]
+    : e.kind==='take-in'&&e.text!==undefined&&receiptTextMatches(e.text,fixed.parts[0])))
   const take=takes[0]
   check(take&&take.path===use.path&&take.offset>use.offset&&Number.isFinite(take.at),'busy take-in has no same-session timestamp/identity')
   const ends=own.filter(e=>e.path===use.path&&e.offset>use.offset&&e.value?.type==='assistant'
@@ -80,6 +84,16 @@ export function assertBusyProof(snapshot: BusyProofSnapshot, seq: number,
   }
   const before=boundaries.filter(e=>e.offset<take.offset)
   check(before.length<=1&&messages.filter(e=>e.offset<take.offset).every(e=>e.at<=take.at),'busy message was taken in later than the next turn')
+  if (selected.busy_send_timing !== undefined) {
+    check(['next_step', 'after_turn'].includes(selected.busy_send_timing), 'unknown busy timing')
+    if (selected.busy_send_timing === 'next_step') {
+      check(before.length === 0, 'next_step message arrived after the running turn ended')
+      const nextTools = own.filter(e => e.path === use.path && e.offset > result.offset
+        && e.offset < boundaries[0]!.offset && blocks(e).some(b => b.type === 'tool_use'))
+      check(nextTools.length > 0 && take.offset < nextTools[0]!.offset,
+        'next_step message missed the next step inside the running turn')
+    } else check(before.length === 1, 'after_turn message arrived inside the running turn')
+  }
   return {tool_use_id:selected.id,tool_started_at:use.at,accepted_at:item.received_at,
     tool_result_at:result.at,taken_in_at:take.at,turn:before.length===0?'same':'next',duplicates:audit.duplicates}
 }

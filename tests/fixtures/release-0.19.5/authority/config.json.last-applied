@@ -1,0 +1,205 @@
+{
+  "format": "cscb-shared-channels-v1",
+  "revision": 4,
+  "source": {
+    "channel_mode": "strict",
+    "resume_enabled": true,
+    "stop_hook_bootstrap": false,
+    "personas": [
+      {
+        "name": "alpha",
+        "credentials_file": "~/alpha/credentials.json",
+        "working_directory": "~/alpha/work",
+        "claude_config_dir": "~/.claude",
+        "channels": [
+          {
+            "id": "C0R195ALPHA",
+            "delivery": "all"
+          }
+        ],
+        "permission_prompts": "C0R195ALPHA",
+        "dm": {
+          "enabled": false
+        },
+        "agent_delivery": "typed"
+      },
+      {
+        "name": "bravo",
+        "credentials_file": "~/bravo/credentials.json",
+        "working_directory": "~/bravo/work",
+        "claude_config_dir": "~/.claude",
+        "channels": [
+          {
+            "id": "C0R195BRAVO",
+            "delivery": "all"
+          }
+        ],
+        "permission_prompts": "C0R195BRAVO",
+        "dm": {
+          "enabled": false
+        },
+        "agent_delivery": "busy_send",
+        "model": "opus",
+        "effort": "high",
+        "busy_send_timing": "after_turn"
+      },
+      {
+        "name": "charlie",
+        "credentials_file": "~/charlie/credentials.json",
+        "working_directory": "~/charlie/work",
+        "claude_config_dir": "~/.claude",
+        "channels": [
+          {
+            "id": "C0R195CHARLIE",
+            "delivery": "all"
+          }
+        ],
+        "permission_prompts": "C0R195CHARLIE",
+        "dm": {
+          "enabled": false
+        },
+        "agent_delivery": "busy_send",
+        "busy_send_timing": "next_step",
+        "reaction_notices": false
+      }
+    ]
+  },
+  "sourceBytesBase64": "ewogICJjaGFubmVsX21vZGUiOiAic3RyaWN0IiwKICAicmVzdW1lX2VuYWJsZWQiOiB0cnVlLAogICJzdG9wX2hvb2tfYm9vdHN0cmFwIjogZmFsc2UsCiAgInBlcnNvbmFzIjogWwogICAgewogICAgICAibmFtZSI6ICJhbHBoYSIsCiAgICAgICJjcmVkZW50aWFsc19maWxlIjogIn4vYWxwaGEvY3JlZGVudGlhbHMuanNvbiIsCiAgICAgICJ3b3JraW5nX2RpcmVjdG9yeSI6ICJ+L2FscGhhL3dvcmsiLAogICAgICAiY2xhdWRlX2NvbmZpZ19kaXIiOiAifi8uY2xhdWRlIiwKICAgICAgImNoYW5uZWxzIjogWwogICAgICAgIHsKICAgICAgICAgICJpZCI6ICJDMFIxOTVBTFBIQSIsCiAgICAgICAgICAiZGVsaXZlcnkiOiAiYWxsIgogICAgICAgIH0KICAgICAgXSwKICAgICAgInBlcm1pc3Npb25fcHJvbXB0cyI6ICJDMFIxOTVBTFBIQSIsCiAgICAgICJkbSI6IHsKICAgICAgICAiZW5hYmxlZCI6IGZhbHNlCiAgICAgIH0sCiAgICAgICJhZ2VudF9kZWxpdmVyeSI6ICJ0eXBlZCIKICAgIH0sCiAgICB7CiAgICAgICJuYW1lIjogImJyYXZvIiwKICAgICAgImNyZWRlbnRpYWxzX2ZpbGUiOiAifi9icmF2by9jcmVkZW50aWFscy5qc29uIiwKICAgICAgIndvcmtpbmdfZGlyZWN0b3J5IjogIn4vYnJhdm8vd29yayIsCiAgICAgICJjbGF1ZGVfY29uZmlnX2RpciI6ICJ+Ly5jbGF1ZGUiLAogICAgICAiY2hhbm5lbHMiOiBbCiAgICAgICAgewogICAgICAgICAgImlkIjogIkMwUjE5NUJSQVZPIiwKICAgICAgICAgICJkZWxpdmVyeSI6ICJhbGwiCiAgICAgICAgfQogICAgICBdLAogICAgICAicGVybWlzc2lvbl9wcm9tcHRzIjogIkMwUjE5NUJSQVZPIiwKICAgICAgImRtIjogewogICAgICAgICJlbmFibGVkIjogZmFsc2UKICAgICAgfSwKICAgICAgImFnZW50X2RlbGl2ZXJ5IjogImJ1c3lfc2VuZCIsCiAgICAgICJtb2RlbCI6ICJvcHVzIiwKICAgICAgImVmZm9ydCI6ICJoaWdoIiwKICAgICAgImJ1c3lfc2VuZF90aW1pbmciOiAiYWZ0ZXJfdHVybiIKICAgIH0sCiAgICB7CiAgICAgICJuYW1lIjogImNoYXJsaWUiLAogICAgICAiY3JlZGVudGlhbHNfZmlsZSI6ICJ+L2NoYXJsaWUvY3JlZGVudGlhbHMuanNvbiIsCiAgICAgICJ3b3JraW5nX2RpcmVjdG9yeSI6ICJ+L2NoYXJsaWUvd29yayIsCiAgICAgICJjbGF1ZGVfY29uZmlnX2RpciI6ICJ+Ly5jbGF1ZGUiLAogICAgICAiY2hhbm5lbHMiOiBbCiAgICAgICAgewogICAgICAgICAgImlkIjogIkMwUjE5NUNIQVJMSUUiLAogICAgICAgICAgImRlbGl2ZXJ5IjogImFsbCIKICAgICAgICB9CiAgICAgIF0sCiAgICAgICJwZXJtaXNzaW9uX3Byb21wdHMiOiAiQzBSMTk1Q0hBUkxJRSIsCiAgICAgICJkbSI6IHsKICAgICAgICAiZW5hYmxlZCI6IGZhbHNlCiAgICAgIH0sCiAgICAgICJhZ2VudF9kZWxpdmVyeSI6ICJidXN5X3NlbmQiLAogICAgICAiYnVzeV9zZW5kX3RpbWluZyI6ICJuZXh0X3N0ZXAiLAogICAgICAicmVhY3Rpb25fbm90aWNlcyI6IGZhbHNlCiAgICB9CiAgXQp9Cg==",
+  "applied": {
+    "channel_mode": "strict",
+    "resume_enabled": true,
+    "stop_hook_bootstrap": false,
+    "personas": [
+      {
+        "name": "alpha",
+        "credentials_file": "~/alpha/credentials.json",
+        "working_directory": "~/alpha/work",
+        "claude_config_dir": "~/.claude",
+        "channels": [
+          {
+            "id": "C0R195ALPHA",
+            "delivery": "all"
+          }
+        ],
+        "permission_prompts": "C0R195ALPHA",
+        "dm": {
+          "enabled": false
+        },
+        "agent_delivery": "typed"
+      },
+      {
+        "name": "bravo",
+        "credentials_file": "~/bravo/credentials.json",
+        "working_directory": "~/bravo/work",
+        "claude_config_dir": "~/.claude",
+        "channels": [
+          {
+            "id": "C0R195BRAVO",
+            "delivery": "all"
+          }
+        ],
+        "permission_prompts": "C0R195BRAVO",
+        "dm": {
+          "enabled": false
+        },
+        "agent_delivery": "busy_send",
+        "model": "opus",
+        "effort": "high",
+        "busy_send_timing": "after_turn"
+      },
+      {
+        "name": "charlie",
+        "credentials_file": "~/charlie/credentials.json",
+        "working_directory": "~/charlie/work",
+        "claude_config_dir": "~/.claude",
+        "channels": [
+          {
+            "id": "C0R195CHARLIE",
+            "delivery": "all"
+          }
+        ],
+        "permission_prompts": "C0R195CHARLIE",
+        "dm": {
+          "enabled": false
+        },
+        "agent_delivery": "busy_send",
+        "busy_send_timing": "next_step",
+        "reaction_notices": false
+      }
+    ]
+  },
+  "personas": {
+    "alpha": {
+      "incarnation": "release-0195-incarnation-1",
+      "resetOrder": 1,
+      "declaration": {
+        "name": "alpha",
+        "credentials_file": "/nonexistent/cscb-0.19.5-home/alpha/credentials.json",
+        "working_directory": "/nonexistent/cscb-0.19.5-home/alpha/work"
+      },
+      "assignments": {
+        "C0R195ALPHA": {
+          "delivery": "all",
+          "order": 1
+        }
+      },
+      "membership": {},
+      "membershipEvents": {},
+      "leaves": {},
+      "removedDestinations": {}
+    },
+    "bravo": {
+      "incarnation": "release-0195-incarnation-2",
+      "resetOrder": 1,
+      "declaration": {
+        "name": "bravo",
+        "credentials_file": "/nonexistent/cscb-0.19.5-home/bravo/credentials.json",
+        "working_directory": "/nonexistent/cscb-0.19.5-home/bravo/work"
+      },
+      "assignments": {
+        "C0R195BRAVO": {
+          "delivery": "all",
+          "order": 1
+        }
+      },
+      "membership": {},
+      "membershipEvents": {},
+      "leaves": {},
+      "removedDestinations": {}
+    },
+    "charlie": {
+      "incarnation": "release-0195-incarnation-3",
+      "resetOrder": 1,
+      "declaration": {
+        "name": "charlie",
+        "credentials_file": "/nonexistent/cscb-0.19.5-home/charlie/credentials.json",
+        "working_directory": "/nonexistent/cscb-0.19.5-home/charlie/work"
+      },
+      "assignments": {
+        "C0R195CHARLIE": {
+          "delivery": "all",
+          "order": 1
+        }
+      },
+      "membership": {},
+      "membershipEvents": {},
+      "leaves": {},
+      "removedDestinations": {}
+    }
+  },
+  "retiredIdentities": {},
+  "pendingIntent": {},
+  "outcomes": {
+    "operatorReviews": {
+      "generation": 1,
+      "observed": "c51446174058ac45c1172c296e0780d5f23a98c9a91de05596c154cc7f525d92",
+      "outcomes": {
+        "601f7c6c119f2442f8fa7793e67078ceb03a9967a58445630be80139bab63a53": {
+          "generation": 1,
+          "status": "consumed",
+          "revision": 4
+        }
+      }
+    }
+  }
+}

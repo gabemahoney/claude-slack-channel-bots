@@ -1,11 +1,29 @@
+import { _setDeliveryLifecycle, killSessionConfigDirHeldLine, LAUNCH_START_LOG_RE, LIVENESS_STATUS_SITE, RECONNECT_STATUS_SITE, _buildIsSessionAliveAdapter, _buildKillSessionAdapter, _buildReconnectSessionAdapter, _runCallTimeoutStartStep, deferPendingRow, deferralNotPendingLine, deferringPendingRowGoneLine, deferringPendingRowLine, reconnectHeldOwnRowLine, reconnectLatchedGateLine, reconnectRetiredOldLifeLine, reconnectStatusCheckFailedLine, type DeferPendingRowAnswer, type DeferPendingRowOptions, _buildHandleInitialized, type HandleInitializedDeps } from '../src/server.ts'
+import { getFailureCount, _resetBackoffState, recordFailure } from '../src/backoff.ts'
+import { DEFAULT_AGENT_DIRECTOR_CALL_TIMEOUT_MS, MAX_AGENT_DIRECTOR_CALL_TIMEOUT_MS, MCP_SERVER_NAME, type Persona, type PersonaConfig, DEFAULT_REPLY_CHUNK_LIMIT, DEFAULT_REPLY_CHUNK_MODE, isSupportedPersona } from '../src/config.ts'
+import { APP_TOKEN_PREFIX, LEAK_SENTINEL, REDACTED_SENTINEL_TAIL, assertNoLeak, fakeToken, sentinelInMessage, writeCredentialsFile, writtenFile } from './test-helpers/credentials.ts'
 import { _resetRunningAgents } from '../src/running-agent.ts'
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, test, spyOn } from 'bun:test'
+import { setOwnRowSettleServices } from '../src/own-row-settle.ts'
+beforeEach(() => setOwnRowSettleServices({ effectiveWaitMs: () => 0 }))
+afterEach(() => setOwnRowSettleServices())
+import { Client as McpClient } from '@modelcontextprotocol/sdk/client/index.js'
+import { Server as McpServer } from '@modelcontextprotocol/sdk/server/index.js'
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
+import { CallToolRequestSchema, ListRootsRequestSchema } from '@modelcontextprotocol/sdk/types.js'
+import { pathToFileURL } from 'node:url'
+import * as mappingRegistry from '../src/registry.ts'
+import * as mappingRestart from '../src/restart.ts'
+import { createChannelDeliveryStore } from '../src/channel-delivery.ts'
+import { createPersonaUpPredicate } from '../src/persona-start.ts'
+import { botApplications, deliveryAttempt, makeMembershipHarness, membershipPage, SHARED_CHANNEL_IDS } from './test-helpers/shared-channels.ts'
 import { cannedReadPaneResult } from './test-helpers/ad-results.ts'
 import { createDeliveryLifecycle } from '../src/delivery-lifecycle.ts'
-import { _setDeliveryLifecycle } from '../src/server.ts'
-import { killSessionConfigDirHeldLine } from '../src/server.ts'
 import { CODEX_PROFILE } from '../src/agent-profiles.ts'
-import { recoverDeliveryGone, setDeliveryPersonaLookup } from '../src/session-manager.ts'
+import { recoverDeliveryGone, setDeliveryPersonaLookup, DEAD_SESSION_CAUSE_ROW_READ_FINISHED, ESCALATE_DEAD_EVIDENCE, ESCALATE_DEAD_ROW_ABSENT_AT_PANE_READ, PERSONA_KILL_STOP_CAUSE_RECHECK, PROMPT_ROW_SWEEP_AFTER_MS, SPAWN_ACTION_FRESH_RETIRED, _resetConfiguredPersonaQuery, _resetFindMissingMemo, _resetInFlightLaunches, _resetNotConnectedEpisodes, _resetNow, _resetOldLifeHolds, _resetRetiredKeyStore, _resetSpawnHomeDir, _setFindMissingMemoTtlMs, _setNow, _setSpawnHomeDir, carriedDeadEvidenceOf, escalateDeadSweepLine, forgetNotConnectedEpisode, isLaunchInFlight, pendingRowRuleAlreadyRanLine, pendingRowRuleNotInstalledLine, personaKillStoppedNoAlertsLine, promptRowSweepFinishedLine, reconnectTransientLine, setConfiguredPersonaQuery, setConflictLatch, setKillFailureAlerts, setOldLifeHolds, setRetiredKeyStore, setSessionNotifier, setStuckLaunchEpisodes, spawnForPersona, type DeadEvidenceSource, type EscalateDeadVerdict } from '../src/session-manager.ts'
+import { getSessionByPersona, registerSession, unregisterSession } from '../src/registry.ts'
+import { makeSessionServer, makeTransport } from './test-helpers/persona-routing-harness.ts'
+afterEach(() => setDeliveryPersonaLookup(() => undefined))
 
 import type { Client, ClientOptions, FindMissingParams, FindMissingResult, GetParams, KillParams, ReadPaneParams, ReadPaneResult, ResumeParams, SendKeysParams, SendKeysResult, SpawnParams, StatusParams, StatusResult } from 'agent-director'
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
@@ -50,7 +68,6 @@ import {
 } from '../src/agent-director-client.ts'
 import { ErrCwdNotFound } from '../src/agent-director-errors.ts'
 import { buildPersonaClientOrExit, type PersonaClientDeps } from '../src/agent-director-startup.ts'
-import { getFailureCount } from '../src/backoff.ts'
 import {
   KILL_OUTCOME_KILLED,
   KILL_OUTCOME_NOT_KILLED,
@@ -62,13 +79,6 @@ import {
   type KillFailure,
   type KillOutcome,
 } from '../src/checked-kill.ts'
-import {
-  DEFAULT_AGENT_DIRECTOR_CALL_TIMEOUT_MS,
-  MAX_AGENT_DIRECTOR_CALL_TIMEOUT_MS,
-  MCP_SERVER_NAME,
-  type Persona,
-  type PersonaConfig,
-} from '../src/config.ts'
 import {
   LATCH_CASE_LAUNCH_START_NOT_RECORDED,
   LATCH_ROW_STATE_NO_ROW,
@@ -189,8 +199,6 @@ import {
   type RetiredKeyStore,
 } from '../src/retired-keys.ts'
 import { RETIRED_ENTRY_CLEARING_STATES } from '../src/row-read-rules.ts'
-import { LAUNCH_START_LOG_RE, LIVENESS_STATUS_SITE, RECONNECT_STATUS_SITE, _buildIsSessionAliveAdapter, _buildKillSessionAdapter, _buildReconnectSessionAdapter, _runCallTimeoutStartStep, deferPendingRow, deferralNotPendingLine, deferringPendingRowGoneLine, deferringPendingRowLine, reconnectHeldOwnRowLine, reconnectLatchedGateLine, reconnectRetiredOldLifeLine, reconnectStatusCheckFailedLine, type DeferPendingRowAnswer, type DeferPendingRowOptions } from '../src/server.ts'
-import { DEAD_SESSION_CAUSE_ROW_READ_FINISHED, ESCALATE_DEAD_EVIDENCE, ESCALATE_DEAD_ROW_ABSENT_AT_PANE_READ, PERSONA_KILL_STOP_CAUSE_RECHECK, PROMPT_ROW_SWEEP_AFTER_MS, SPAWN_ACTION_FRESH_RETIRED, _resetConfiguredPersonaQuery, _resetFindMissingMemo, _resetInFlightLaunches, _resetNotConnectedEpisodes, _resetNow, _resetOldLifeHolds, _resetRetiredKeyStore, _resetSpawnHomeDir, _setFindMissingMemoTtlMs, _setNow, _setSpawnHomeDir, carriedDeadEvidenceOf, escalateDeadSweepLine, forgetNotConnectedEpisode, isLaunchInFlight, pendingRowRuleAlreadyRanLine, pendingRowRuleNotInstalledLine, personaKillStoppedNoAlertsLine, promptRowSweepFinishedLine, reconnectTransientLine, setConfiguredPersonaQuery, setConflictLatch, setKillFailureAlerts, setOldLifeHolds, setRetiredKeyStore, setSessionNotifier, setStuckLaunchEpisodes, spawnForPersona, type DeadEvidenceSource, type EscalateDeadVerdict } from '../src/session-manager.ts'
 import { escapeSlackControlCharacters } from '../src/slack-text-escape.ts'
 import {
   UNAVAILABLE_RETRY_CAUSE_CONFIG,
@@ -203,55 +211,8 @@ import {
   runInTimerRetry
 } from '../src/unavailable-retry.ts'
 import { writeAgentDirectorConfig } from './test-helpers/ad-settings.ts'
-import type { StubKillResult } from './test-helpers/agent-director-stub.ts'
-import {
-  SAMPLE_LAUNCH_START_FRACTIONAL,
-  SAMPLE_LAUNCH_START_NONE,
-  SAMPLE_LAUNCH_START_WHOLE,
-  cannedErr,
-  cannedFindMissing,
-  cannedGetResult,
-  cannedKillResult,
-  cannedStatusResult,
-  errCallTimeout,
-  errConfigMalformed,
-  errGeneric,
-  errInstanceIdCollision,
-  errInternal,
-  errInvalidFlags,
-  errSchemaMismatch,
-  errSendKeysWhileRelayed,
-  errSpawnNotFound,
-  errSpawnNotInteractive,
-  errSpawnNotResumable,
-  errSystemInstallDisappeared,
-  errTmuxCaptureFailed,
-  errTmuxKillFailed,
-  errTmuxNotAvailable,
-  errTmuxNotAvailableDifferentServer,
-  errTmuxSendKeys,
-  errTmuxSessionCreate,
-  errTmuxUnresponsive,
-  errUnknownErrorName,
-  errUnusableName,
-  holdFindMissing,
-  holdSpawns,
-  makeCloseCountingStubClient,
-  makeStubCallLog,
-  makeStubClient,
-  makeStubCreateClient,
-  makeStubResolveSystemBinary,
-  nonLatchingNotes,
-  provenanceNote,
-  stubCallCount,
-  unavailableForms,
-  type CannedResponse,
-  type CloseCountingStubClient,
-  type StubCallLog,
-  type StubClient,
-  type StubResolveSystemBinaryOutcome
-} from './test-helpers/agent-director-stub.ts'
-import { OLD_AD_VERSION, PHASE1_RC_VERSION } from './test-helpers/agent-director-versions.ts'
+import { type StubKillResult, SAMPLE_LAUNCH_START_FRACTIONAL, SAMPLE_LAUNCH_START_NONE, SAMPLE_LAUNCH_START_WHOLE, cannedErr, cannedFindMissing, cannedGetResult, cannedKillResult, cannedStatusResult, errCallTimeout, errConfigMalformed, errGeneric, errInstanceIdCollision, errInternal, errInvalidFlags, errSchemaMismatch, errSendKeysWhileRelayed, errSpawnNotFound, errSpawnNotInteractive, errSpawnNotResumable, errSystemInstallDisappeared, errTmuxCaptureFailed, errTmuxKillFailed, errTmuxNotAvailable, errTmuxNotAvailableDifferentServer, errTmuxSendKeys, errTmuxSessionCreate, errTmuxUnresponsive, errUnknownErrorName, errUnusableName, holdFindMissing, holdSpawns, makeCloseCountingStubClient, makeStubCallLog, makeStubClient, makeStubCreateClient, makeStubResolveSystemBinary, nonLatchingNotes, provenanceNote, stubCallCount, unavailableForms, type CannedResponse, type CloseCountingStubClient, type StubCallLog, type StubClient, type StubResolveSystemBinaryOutcome } from './test-helpers/agent-director-stub.ts'
+import { OLD_AD_VERSION, AGENT_DELIVERY_VERSION } from './test-helpers/agent-director-versions.ts'
 import {
   NO_LAUNCH_START_FORMS,
   NO_LAUNCH_START_FORM_NAMES,
@@ -264,15 +225,6 @@ import {
   launchStartRecord,
   tmuxTouchingCallsIn
 } from './test-helpers/conflict-cases.ts'
-import {
-  APP_TOKEN_PREFIX,
-  LEAK_SENTINEL,
-  REDACTED_SENTINEL_TAIL,
-  assertNoLeak,
-  fakeToken,
-  sentinelInMessage,
-  writeCredentialsFile,
-} from './test-helpers/credentials.ts'
 import { createFakeClock, type FakeClock } from './test-helpers/fake-clock.ts'
 import { useImmediateTypingLifecycle } from './test-helpers/legacy-typing.ts'
 import { PENDING_ROW_MODEL_NO_ROW, judgeMissingFromG, makePendingRowModel, type PendingRowModelOptions } from './test-helpers/pending-row-model.ts'
@@ -295,6 +247,26 @@ import {
   IDLE_PANE
 } from './test-helpers/working-row-panes.ts'
 useImmediateTypingLifecycle()
+
+const typedReconnectRegistrations = new Set<string>()
+function registerTypedConnection(key: string, cwd: string) {
+  typedReconnectRegistrations.add(key)
+  return registerSession(cwd, key, makeTransport(`typed-reconnect-${key}`), makeSessionServer([]))
+}
+/** Opt individual success cases into actual MCP evidence at the accepted Enter. */
+function connectOnReconnectEnter(key: string, cwd: string): void {
+  const client = getClient()
+  const sendKeys = client.sendKeys.bind(client)
+  client.sendKeys = async params => {
+    const result = await sendKeys(params)
+    if (params.instance_id === personaInstanceId(key) && params.key === 'Enter') registerTypedConnection(key, cwd)
+    return result
+  }
+}
+afterEach(() => {
+  for (const key of typedReconnectRegistrations) unregisterSession(key)
+  typedReconnectRegistrations.clear()
+})
 
 // ---------------------------------------------------------------------------
 // assertSendable()
@@ -1565,6 +1537,8 @@ describe('_buildReconnectSessionAdapter', () => {
     isLatched?: (key: string) => boolean
     /** When set, the outage state's trigger sink records every retry it is asked to arm here. */
     triggers?: Array<{ key: string; kind: string }>
+    /** Explicit fresh-connection evidence for this success case only. */
+    connectOnEnter?: boolean
   }): {
     adapter: ReturnType<typeof _buildReconnectSessionAdapter>
     statusCalls: StatusParams[]
@@ -1622,6 +1596,7 @@ describe('_buildReconnectSessionAdapter', () => {
       ...(triggers === undefined ? {} : { triggerSink: { arm: (key: string, cause: { kind: string }) => { triggers.push({ key, kind: cause.kind }); return true } } }),
     })
     setClientForTests(stub as unknown as Client)
+    if (opts.connectOnEnter) connectOnReconnectEnter('C1', dir)
     return {
       // The builder resolves the instance ID from the persona key alone
       // its persona lookup only locates a `working` row's
@@ -1712,6 +1687,7 @@ describe('_buildReconnectSessionAdapter', () => {
     mkdirSync(join(dir, 'home', '.claude'), { recursive: true })
     _setSpawnHomeDir(join(dir, 'home'))
     const config = makeStandInPersonaConfig({ c1: {} }, dir)
+    setDeliveryPersonaLookup(key => config.personas.filter(isSupportedPersona).find(p => p.key === key), () => config)
     // GONE: with nothing in flight this row escalates (i-b).
     const { adapter, stub, statusCalls, sendKeysCalls, findMissingCalls, readPaneCalls } = makeHarness({
       statusState: 'working',
@@ -1813,14 +1789,67 @@ describe('_buildReconnectSessionAdapter', () => {
   /** The escalate-dead sweep lines among `lines`. */
   const escalateDeadLines = (lines: readonly string[]): string[] => lines.filter((l) => l.startsWith('[slack] escalate-dead: persona='))
 
-  test("ok: one send-keys → 'success', with no sweep or notice", async () => {
-    const h = await reconnectCapturing({})
+  test("ok: text and Enter with a fresh MCP entry → 'success', with no sweep or notice", async () => {
+    const h = await reconnectCapturing({ connectOnEnter: true })
 
     expect(h.result).toBe('success')
     expect(h.sendKeysCalls).toEqual([{ instance_id: personaInstanceId('C1'), text: `/mcp reconnect ${MCP_SERVER_NAME}`, no_enter: true }, { instance_id: personaInstanceId('C1'), key: 'Enter' }])
     expect(h.findMissingCalls).toEqual([])
     expect(h.raised).toEqual([])
     assertNoLeak({ errArgs: h.errArgs })
+  })
+
+  test.each([false, true])('b.ehz: accepted text and Enter without a fresh MCP entry retain/arm adapter deferral (already deferred: %s)', async alreadyDeferred => {
+    const h = makeHarness({ getRow: cannedGetResult({ instance_id: 'cscb_C1', state: 'waiting', busy_send: 'not_covered', relay_mode: 'on' }) })
+    const clock = createFakeClock()
+    const life = createDeliveryLifecycle({ clock })
+    _setNow(clock.now)
+    _setDeliveryLifecycle({ ...life, pause: async ms => { await clock.advance(ms) } })
+    const raised: string[] = []
+    setSessionNotifier(key => { raised.push(key) })
+    if (alreadyDeferred) life.defer('C1')
+    try {
+      expect(getSessionByPersona('C1')).toBeUndefined()
+      const result = await h.adapter('C1')
+      expect({ result, deferred: life.deferred('C1') !== undefined }).toEqual({ result: 'transient', deferred: true })
+      expect(h.sendKeysCalls).toEqual([
+        { instance_id: 'cscb_C1', text: `/mcp reconnect ${MCP_SERVER_NAME}`, no_enter: true },
+        { instance_id: 'cscb_C1', key: 'Enter' },
+      ])
+      expect([h.findMissingCalls, h.readPaneCalls, h.killCalls, h.spawnCalls, h.resumeCalls, raised]).toEqual([[], [], [], [], [], []])
+      expect(life.owner('C1')).toBe('free')
+    } finally {
+      setSessionNotifier(undefined)
+      await life.stop()
+      _setDeliveryLifecycle(undefined)
+    }
+  })
+
+  test('b.ehz: a fresh MCP entry during adapter confirmation succeeds and clears deferral', async () => {
+    const h = makeHarness({})
+    const clock = createFakeClock()
+    const life = createDeliveryLifecycle({ clock })
+    _setNow(clock.now)
+    const prior = registerTypedConnection('C1', dir)
+    prior.connected = false
+    life.defer('C1')
+    _setDeliveryLifecycle({ ...life, pause: async ms => {
+      await clock.advance(ms)
+      if (h.sendKeysCalls.at(-1)?.key === 'Enter' && getSessionByPersona('C1') === prior) registerTypedConnection('C1', dir)
+    } })
+    try {
+      const result = await h.adapter('C1')
+      expect(result).toBe('success')
+      expect(getSessionByPersona('C1')).not.toBe(prior)
+      expect(getSessionByPersona('C1')?.connected).toBe(true)
+      expect(life.deferred('C1')).toBeUndefined()
+      expect(life.owner('C1')).toBe('free')
+      expect(h.sendKeysCalls).toHaveLength(2)
+      expect([h.findMissingCalls, h.killCalls, h.spawnCalls, h.resumeCalls]).toEqual([[], [], [], []])
+    } finally {
+      await life.stop()
+      _setDeliveryLifecycle(undefined)
+    }
   })
 
   test("(iv) GONE (ErrTmuxSendKeys) → dead-session → 'escalate-dead' after exactly one send-keys (no second try), firing exactly one memoized findMissing sweep (/ section) whose line carries the dead-session verdict's text; no notice", async () => {
@@ -2083,6 +2112,7 @@ describe('_buildReconnectSessionAdapter', () => {
 
   test('(v) the key passed selects the instance: a non-channel-form key probes and reconnects cscb_<key>', async () => {
     const { adapter, statusCalls, sendKeysCalls } = makeHarness({ statusState: 'waiting' })
+    connectOnReconnectEnter('ops_bot', dir)
 
     const result = await adapter('ops_bot')
 
@@ -2259,6 +2289,7 @@ describe('_buildReconnectSessionAdapter', () => {
       mkdirSync(join(dir, 'home', '.claude'), { recursive: true })
       _setSpawnHomeDir(join(dir, 'home'))
       const config = makeStandInPersonaConfig({ c1: {} }, dir)
+      setDeliveryPersonaLookup(key => config.personas.filter(isSupportedPersona).find(p => p.key === key), () => config)
       const h = makeHarness({ statusState: 'check_permission', paneError: paneGone() })
       // A launch whose tmux session is not created yet: its spawn is held open.
       const held = holdSpawns(h.stub)
@@ -2674,6 +2705,7 @@ describe('_buildReconnectSessionAdapter', () => {
       const latch = makeLatch(events)
       const h = makeHarness({ statusState: 'waiting', isLatched: latch.isLatched })
       noteCalls(h, latch, events, undefined)
+      connectOnReconnectEnter('C1', dir)
 
       const { result, errArgs } = await capturingErrorArgs(() => h.adapter('C1'))
 
@@ -2688,6 +2720,7 @@ describe('_buildReconnectSessionAdapter', () => {
       // The harness's stub and seams, with the adapter built without the query.
       const h = makeHarness({ statusState: 'waiting' })
       const adapter = _buildReconnectSessionAdapter(undefined)
+      connectOnReconnectEnter('C1', dir)
 
       const { result, errArgs } = await capturingErrorArgs(() => adapter('C1'))
 
@@ -2916,8 +2949,8 @@ describe('a latching own-row status at the liveness and reconnect adapters', () 
 
       expect([first, ...later].map((p) => p.result)).toEqual([LIVENESS_READING_UNKNOWN, LIVENESS_READING_UNKNOWN, LIVENESS_READING_UNKNOWN])
       expect(other.result).toEqual(LIVENESS_READING_LIVE)
-      expect(log.statusCalls.map((c) => c.instance_id)).toEqual(['cscb_C1', 'cscb_C2', 'cscb_C1', 'cscb_C1'])
-      expect(stubCallCount(log)).toBe(4)
+      expect(log.statusCalls.map((c) => c.instance_id)).toEqual(c.record('C1').latchCase === 'launch-start-not-recorded' ? ['cscb_C1', 'cscb_C1', 'cscb_C2', 'cscb_C1', 'cscb_C1', 'cscb_C1', 'cscb_C1'] : ['cscb_C1', 'cscb_C2', 'cscb_C1', 'cscb_C1'])
+      expect(stubCallCount(log)).toBe(c.record('C1').latchCase === 'launch-start-not-recorded' ? 7 : 4)
       expectLatchedOnce(c)
       expect(first.lines).toEqual([c.stepLine(LIVENESS_SITE, answer, 'the persona latched')])
       for (const p of later) {
@@ -2939,9 +2972,9 @@ describe('a latching own-row status at the liveness and reconnect adapters', () 
       const again = await run(() => runInAttempt('C1', 'recovery', () => adapter('C1')))
 
       expect([c1.result, again.result]).toEqual(['transient', 'transient'])
-      expect(log.statusCalls.map((c) => c.instance_id)).toEqual(['cscb_C1'])
+      expect(log.statusCalls.map((c) => c.instance_id)).toEqual(c.record('C1').latchCase === 'launch-start-not-recorded' ? ['cscb_C1', 'cscb_C1'] : ['cscb_C1'])
       expect(log.getCalls.map((c) => c.instance_id)).toEqual(['cscb_C1'])
-      expect(stubCallCount(log)).toBe(2)
+      expect(stubCallCount(log)).toBe(c.record('C1').latchCase === 'launch-start-not-recorded' ? 3 : 2)
       expect(tmuxTouchingCallsIn(log)).toEqual([])
       expectLatchedOnce(c)
       expect(c1.lines).toEqual([c.stepLine(RECONNECT_SITE, answer, 'the persona latched')])
@@ -2949,6 +2982,7 @@ describe('a latching own-row status at the liveness and reconnect adapters', () 
       expect(raised).toEqual([])
 
       // C2's waiting row: `/mcp reconnect` is typed into C2 alone.
+      connectOnReconnectEnter('C2', dir)
       const c2 = await run(() => runInAttempt('C2', 'recovery', () => adapter('C2')))
 
       expect(c2.result).toBe('success')
@@ -3016,8 +3050,8 @@ describe('a latching own-row status at the liveness and reconnect adapters', () 
       expect(latchLines.filter((line) => line.startsWith('[slack] conflict-latch: persona=C1 relatched'))).toHaveLength(1)
       expect(first.lines).toEqual([c.stepLine(site, answer, 'the persona relatched')])
       expect(again.lines).toEqual([c.stepLine(site, answer, 'the persona was already latched with this case')])
-      expect(log.statusCalls.map((s) => s.instance_id)).toEqual(['cscb_C1', 'cscb_C1'])
-      expect(stubCallCount(log)).toBe(2)
+      expect(log.statusCalls.map((s) => s.instance_id)).toEqual(c.record('C1').latchCase === 'launch-start-not-recorded' ? ['cscb_C1', 'cscb_C1', 'cscb_C1', 'cscb_C1'] : ['cscb_C1', 'cscb_C1'])
+      expect(stubCallCount(log)).toBe(c.record('C1').latchCase === 'launch-start-not-recorded' ? 4 : 2)
       expect(tmuxTouchingCallsIn(log)).toEqual([])
       expect(raised).toEqual([])
     },
@@ -3276,6 +3310,7 @@ describe('the liveness and reconnect adapters\' own-row step ends the stuck-laun
 
   test.each(ADAPTERS.flatMap(([name, adapter]) => LIVE_NOT_PENDING_STATES.map((state) => [name, state, adapter] as const)))('%s reading C1\'s row %s ends C1\'s episode silently, one ended line and nothing posted; C2\'s episode stays open', async (_name, state, adapter) => {
     install('C1', cannedStatusResult({ state }))
+    if (_name === 'the reconnect adapter' && state === 'waiting') connectOnReconnectEnter('C1', dir)
 
     await read(adapter, 'C1')
 
@@ -3424,6 +3459,7 @@ describe('the liveness and reconnect adapters clear a retired key\'s entry on it
 
   test('reconnect adapter, C1\'s row reading waiting with C1\'s mark set: success, /mcp reconnect typed into C1 once as today, and C1\'s entry is cleared with one line naming the read; C2\'s entry stays', async () => {
     const log = install(cannedStatusResult({ state: 'waiting' }))
+    connectOnReconnectEnter('C1', dir)
 
     expect(await reconnectRead('C1')).toBe('success')
 
@@ -3698,6 +3734,7 @@ describe('the reconnect adapter starts the live-row sequence for a retired key\'
     const key = marked ? p : q
     h.script({ getFn: ({ instance_id }) => personaRow(h, instance_id === personaInstanceId(p) ? p : q, { state: 'waiting' }) })
     if (marked) h.failRetiredKeyWrites(5)
+    connectOnReconnectEnter(key, personaOf(h, key).working_directory)
 
     expect(await reconnect(h, key)).toBe('success')
 
@@ -3726,7 +3763,7 @@ describe('the reconnect adapter starts the live-row sequence for a retired key\'
 
 /** The harness's applied-persona lookup, as `main()` gives the deferral the server's applied config. */
 function appliedLookupOf(h: RecoveryHarness): (key: string) => Persona | undefined {
-  return (key) => h.config.personas.find((persona) => persona.key === key)
+  return (key) => h.config.personas.filter(isSupportedPersona).find((persona) => persona.key === key)
 }
 
 /**
@@ -3911,7 +3948,7 @@ describe('deferPendingRow runs the pending-row rule only at a retry of the perso
 
     expect(await defer(h, p, true)).toBe('pending')
 
-    expect(ruleVerbCalls(h, p)).toEqual([0, 0, 1])
+    expect(ruleVerbCalls(h, p)).toEqual([0, 0, h.latch.isLatched(p) ? 2 : 1])
     expect(ruleLinesOf(h, p)).toEqual([])
     expect(goneLinesOf(h, p)).toEqual([])
     check(h, p, starts)
@@ -4013,6 +4050,7 @@ describe('the reconnect adapter starts the live-row sequence for a held own row 
     expect([getFailureCount(p), h.triggers, h.controller.isArmed(p)]).toEqual([0, [], false])
 
     h.script({ statusResult: cannedStatusResult({ state: 'waiting' }) })
+    connectOnReconnectEnter(q, personaOf(h, q).working_directory)
     expect(await reconnect(h, q)).toBe('success')
     expect(h.stub.calls.sendKeysCalls.map((call) => call.instance_id)).toEqual([personaInstanceId(q), personaInstanceId(q)])
   })
@@ -4476,7 +4514,7 @@ describe('_buildKillSessionAdapter: the checked kill\'s outcome', () => {
       resetAdVersionRecheckForTests()
       installAdVersionRecheck({
         resolveSystemBinary: makeStubResolveSystemBinary({ calls: resolveCalls, outcomes: [outcome] }),
-        baselineVersion: PHASE1_RC_VERSION,
+        baselineVersion: AGENT_DELIVERY_VERSION,
         recordStartupError: () => {},
         stop: (exitCode) => { stops.push(exitCode) },
         log: () => {},
@@ -4494,7 +4532,7 @@ describe('_buildKillSessionAdapter: the checked kill\'s outcome', () => {
     })
 
     test('the re-check passes → exactly one re-check and no stop; the UNCLASSIFIED non-success (from STATE, recheck pass); the timer armed once with the UNCLASSIFIED cause; reported once; nothing latched, no status read', async () => {
-      installRecheck({ version: PHASE1_RC_VERSION })
+      installRecheck({ version: AGENT_DELIVERY_VERSION })
       const err = errInvalidFlags('kill')
       install(err)
 
@@ -4679,6 +4717,7 @@ describe('_buildKillSessionAdapter: the checked kill\'s outcome', () => {
     mkdirSync(join(dir, 'home', '.claude'), { recursive: true })
     _setSpawnHomeDir(join(dir, 'home'))
     const config = makeStandInPersonaConfig({ c1: {} }, dir)
+    setDeliveryPersonaLookup(key => config.personas.filter(isSupportedPersona).find(p => p.key === key), () => config)
     const stub = install(errTmuxUnresponsive('kill'))
     const held = holdSpawns(stub)
     const launch = spawnForPersona(config.personas[0]!, config, false)
@@ -4874,5 +4913,641 @@ describe('reconnect adapter respects the checked delivery GONE recovery owner', 
       setDeliveryPersonaLookup(() => undefined)
       h.cleanup()
     }
+  })
+})
+
+// b.a4b: the production initialization orchestrator, real registry/authority
+// and SDK transport share a process. No HTTP server, model or AD binary runs.
+describe('native reconnect mapping (b.a4b)', () => {
+  let root: string
+  let members: ReturnType<typeof makeMembershipHarness>
+  let lines: string[]
+  let results: unknown[]
+  let clients: McpClient[]
+  let finishRoots: Array<() => void>
+  let initializations: Promise<void>[]
+  let consoleSpy: ReturnType<typeof spyOn>
+  let mappingTimers: FakeClock
+  let callOffsets: Record<string, number>
+  let deliveryStore: ReturnType<typeof createChannelDeliveryStore>
+  let attemptSpy: ReturnType<typeof spyOn>
+  let replyCalls: string[]
+  let finishSends: Array<() => void>
+  let originalCalls: Promise<unknown>[]
+
+  beforeEach(async () => {
+    root = realpathSync(mkdtempSync(join(tmpdir(), 'native-mapping-')))
+    lines = []; results = []; clients = []; finishRoots = []; initializations = []
+    mappingTimers = createFakeClock()
+    callOffsets = { alpha: 0, beta: 0 }
+    replyCalls = []
+    finishSends = []; originalCalls = []
+    consoleSpy = spyOn(console, 'error').mockImplementation((...args) => { lines.push(args.map(String).join(' ')) })
+    mappingRegistry._resetRegistry()
+    mappingRestart._resetRestartState()
+    _resetBackoffState()
+    members = makeMembershipHarness(root, {
+      realBringUp: true, names: ['alpha', 'beta'],
+      channels: [{ id: SHARED_CHANNEL_IDS.primary, delivery: 'all' }],
+    })
+    await members.start()
+    for (const key of ['alpha', 'beta']) {
+      members.h.stub(members.h.p(key)).script.inventory.push(membershipPage([SHARED_CHANNEL_IDS.primary]))
+    }
+    await members.scan()
+    for (const key of ['alpha', 'beta']) {
+      expect(members.membership.read(key, SHARED_CHANNEL_IDS.primary, 'open').kind).toBe('eligible')
+    }
+    deliveryStore = createChannelDeliveryStore(members.authority,
+      (key, channel) => members.membership.read(key, channel, 'open').kind === 'eligible')
+    attemptSpy = spyOn(deliveryStore, 'attempt')
+  })
+
+  afterEach(async () => {
+    try {
+      // Release a roots barrier even when the deliberately red assertion threw.
+      for (const finish of finishRoots) finish()
+      for (const finish of finishSends) finish()
+      await Promise.all(initializations)
+      await Promise.allSettled(originalCalls)
+      mappingRestart.cancelAllRestartTimers()
+      for (const client of clients) await client.close()
+      mappingRegistry._resetRegistry()
+      expect(mappingTimers.pendingCount()).toBe(0)
+      mappingRestart._resetRestartState()
+      _resetBackoffState()
+      assertNoLeak({ lines, results, membership: members.captured(), authority: writtenFile(members.authority.path) })
+    } finally {
+      attemptSpy.mockRestore()
+      await members.close()
+      consoleSpy.mockRestore()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  function toolDeps(): mappingRegistry.SessionToolDeps {
+    return {
+      getReplySettings: () => ({ reply_chunk_limit: DEFAULT_REPLY_CHUNK_LIMIT, reply_chunk_mode: DEFAULT_REPLY_CHUNK_MODE }),
+      getPersona: members.h.getPersona,
+      clientFor: members.h.clientFor,
+      inboxDir: join(root, 'inbox'),
+      resolveUserName: async (_key, id) => id,
+      consumeAck: () => false,
+      assertSendable: () => {},
+      serverPort: 0,
+      getChannelMode: () => 'open',
+      getChannelDelivery: () => deliveryStore,
+      readChannelMembership: members.membership.read,
+      isPersonaUp: createPersonaUpPredicate(members.h.manager, members.bringUps),
+      onReplyCall: key => { replyCalls.push(key) },
+      log: line => { lines.push(line) },
+    }
+  }
+
+  /** Initialize's real roots/list is parked until this session is released. */
+  async function pendingSession(id: string, rootsPath: string, options: {
+    init?: Partial<HandleInitializedDeps>
+    tool?: Partial<mappingRegistry.SessionToolDeps>
+    roots?: () => { roots: { uri: string }[] }
+    holdResponse?: boolean
+  } = {}) {
+    const roots = Promise.withResolvers<void>()
+    const rootsRequested = Promise.withResolvers<void>()
+    finishRoots.push(() => roots.resolve())
+    const deps = { ...toolDeps(), ...options.tool }
+    const [serverTransport, clientTransport] = InMemoryTransport.createLinkedPair()
+    // Registry routing uses the HTTP transport's sessionId; the linked SDK
+    // transport provides the actual wire and close in this in-process test.
+    const transport = Object.assign(serverTransport, { sessionId: id })
+    const sendResponse = Promise.withResolvers<void>()
+    const responseStarted = Promise.withResolvers<void>()
+    const handlerFinished = Promise.withResolvers<unknown>()
+    const toolResults: unknown[] = []
+    const wireEvents: string[] = []
+    finishSends.push(() => sendResponse.resolve())
+    const send = transport.send.bind(transport)
+    transport.send = async (message, sendOptions) => {
+      if ('result' in message && Array.isArray(message.result.content)) {
+        wireEvents.push('response-start')
+        responseStarted.resolve()
+        if (options.holdResponse) await sendResponse.promise
+        await send(message, sendOptions)
+        wireEvents.push('response-sent')
+      } else await send(message, sendOptions)
+    }
+    let closed = false
+    const close = transport.close.bind(transport)
+    transport.close = async () => {
+      if (!closed) { closed = true; wireEvents.push('close') }
+      await close()
+    }
+    const entry: mappingRegistry.SessionEntry = {
+      cwd: '', personaKey: '', transport: transport as any,
+      server: undefined as any, connected: true, peerPort: 0,
+    }
+    // Observe the real handler's return through the SDK's public registration
+    // API. On cancellation/connection loss the SDK suppresses the wire reply,
+    // so a client rejection alone cannot establish the handler's refusal text.
+    const setHandler = McpServer.prototype.setRequestHandler
+    const registration = spyOn(McpServer.prototype, 'setRequestHandler').mockImplementation(function(this: McpServer, schema: any, handler: any) {
+      if (schema !== CallToolRequestSchema) return setHandler.call(this, schema, handler)
+      return setHandler.call(this, schema, async (request: any, extra: any) => {
+        const result = await handler(request, extra)
+        toolResults.push(result); results.push(result); handlerFinished.resolve(result)
+        return result
+      })
+    } as typeof setHandler)
+    let server: ReturnType<typeof mappingRegistry.createSessionServer>
+    try { server = mappingRegistry.createSessionServer(entry, deps) }
+    finally { registration.mockRestore() }
+    entry.server = server
+    const pending = mappingRegistry.createPendingSession(id, entry.transport, server, entry, mappingTimers)
+    const closePending = () => mappingRegistry.closePendingSession(id, transport, {
+      removePending: mappingRegistry.removePendingSession, stopKeepAlive: () => {},
+    })
+    const initialize = _buildHandleInitialized({
+      getPersonas: () => members.authority.config().personas,
+      getIncarnation: key => members.authority.incarnation(key),
+      isRetiring: key => deps.getChannelDelivery!()!.isRetiring(key),
+      isShuttingDown: () => false,
+      waitForSseStream: async () => true,
+      listRoots: async server => {
+        // SDK 1.27 rejects requests on transport close without clearing their
+        // timeout. Abort this fixture-owned request on rejection to dispose it
+        // through the SDK's public cancellation API, without changing its error.
+        const request = new AbortController()
+        try { return await server.listRoots(undefined, { signal: request.signal }) }
+        catch (error) { request.abort(); throw error }
+      },
+      decideSessionAdmission: (cwd, personas) => mappingRegistry.decideSessionAdmission(cwd, personas, {
+        isPersonaUp: deps.isPersonaUp!, describeNotUp: () => 'not up', log: line => { lines.push(line) },
+      }),
+      getPendingSession: mappingRegistry.getPendingSession,
+      closePendingSession: (pendingId, pendingTransport) => mappingRegistry.closePendingSession(pendingId, pendingTransport, {
+        removePending: mappingRegistry.removePendingSession, stopKeepAlive: () => {},
+      }),
+      getSessionByPersona: mappingRegistry.getSessionByPersona,
+      registerSession: mappingRegistry.registerSession,
+      forgetNotConnectedEpisode: () => {},
+      registerMcpSessionId: mappingRegistry.registerMcpSessionId,
+      log: (...values) => { lines.push(values.map(String).join(' ')) },
+      ...options.init,
+    })
+    const initialized = Promise.withResolvers<void>()
+    server.oninitialized = () => {
+      const work = initialize(id, server)
+      initializations.push(work)
+      void work.then(initialized.resolve, initialized.reject)
+    }
+    await server.connect(serverTransport)
+    const client = new McpClient({ name: 'native-reconnect-test', version: '1' }, { capabilities: { roots: { listChanged: false } } })
+    clients.push(client)
+    client.setRequestHandler(ListRootsRequestSchema, async () => {
+      rootsRequested.resolve()
+      await roots.promise
+      return options.roots?.() ?? { roots: [{ uri: pathToFileURL(rootsPath).href }] }
+    })
+    await client.connect(clientTransport)
+    await rootsRequested.promise
+    return {
+      client, entry, pending, transport, server, closePending, toolResults, wireEvents,
+      handlerFinished: handlerFinished.promise, responseStarted: responseStarted.promise,
+      releaseSend: () => sendResponse.resolve(), closed: () => closed,
+      initialized: initialized.promise, release: () => roots.resolve(),
+    }
+  }
+
+  function slackCalls() {
+    return Object.fromEntries(['alpha', 'beta'].map(key => [key, members.h.stub(members.h.p(key)).callLog.slice(callOffsets[key])]))
+  }
+
+  function checkpointSlackCalls() {
+    for (const key of ['alpha', 'beta']) {
+      callOffsets[key] = members.h.stub(members.h.p(key)).callLog.length
+    }
+  }
+
+  function earlyCall(client: McpClient, name: 'reply' | 'set_channel_delivery', label: string, signal?: AbortSignal) {
+    let settled = false
+    const dispose = new AbortController()
+    const original = client.callTool({ name, arguments: name === 'reply'
+      ? { chat_id: SHARED_CHANNEL_IDS.primary, text: label }
+      : deliveryAttempt(label, SHARED_CHANNEL_IDS.primary, 'mentions') }, undefined, { signal: signal ?? dispose.signal })
+    originalCalls.push(original)
+    void original.then(result => { settled = true; results.push(result) }, error => {
+      dispose.abort() // Clear SDK request timers after a transport-loss rejection.
+      settled = true; results.push(String(error))
+    })
+    return { original, settled: () => settled }
+  }
+
+  test.each(['reply', 'set_channel_delivery'] as const)('2a %s: original early calls wait for their own roots, then run once for that persona', async name => {
+    const alpha = await pendingSession('early-alpha', members.h.p('alpha').working_directory)
+    const beta = await pendingSession('early-beta', members.h.p('beta').working_directory)
+    checkpointSlackCalls()
+    const before = readFileSync(members.authority.path)
+    const writesBefore = members.writes.length
+    const a = earlyCall(alpha.client, name, 'alpha-original')
+    const b = earlyCall(beta.client, name, 'beta-original')
+    // InMemoryTransport delivers in order. A subsequent ping round-trip is
+    // a protocol fence: the early request has reached the real handler, and
+    // an immediate refusal would already have settled. No timer is advanced.
+    await Promise.all([alpha.client.ping(), beta.client.ping()])
+    expect(slackCalls()).toEqual({ alpha: [], beta: [] })
+    expect(readFileSync(members.authority.path)).toEqual(before)
+    expect(members.writes).toHaveLength(writesBefore)
+    expect(attemptSpy.mock.calls).toEqual([])
+    expect(replyCalls).toEqual([])
+    expect(a.settled()).toBe(false)
+    expect(b.settled()).toBe(false)
+
+    // Reverse completion order prevents a shared/global gate from granting
+    // alpha's held request beta's authority.
+    beta.release()
+    await beta.initialized
+    const betaResult = await b.original
+    expect(betaResult.isError).toBeUndefined()
+    expect(a.settled()).toBe(false)
+    expect(mappingRegistry.getSessionByPersona('alpha')).toBeUndefined()
+    expect(mappingRegistry.getSessionByPersona('beta')).toBe(beta.entry)
+    if (name === 'reply') {
+      expect(replyCalls).toEqual(['beta'])
+      expect(slackCalls().alpha).toEqual([])
+      expect(members.h.stub(members.h.p('beta')).calls.postMessage.map(p => ({ channel: p.channel, text: 'text' in p ? p.text : undefined })))
+        .toEqual([{ channel: SHARED_CHANNEL_IDS.primary, text: 'beta-original' }])
+    } else {
+      expect(slackCalls()).toEqual({ alpha: [], beta: [] })
+      expect(botApplications(members.authority.snapshot()).map(r => r.key)).toEqual(['beta'])
+      expect(attemptSpy.mock.calls.map((args: unknown[]) => args[0])).toEqual(['beta'])
+    }
+
+    alpha.release()
+    await alpha.initialized
+    const alphaResult = await a.original
+    expect(alphaResult.isError).toBeUndefined()
+    expect(mappingRegistry.getSessionByPersona('alpha')).toBe(alpha.entry)
+    if (name === 'reply') {
+      expect(replyCalls).toEqual(['beta', 'alpha'])
+      for (const key of ['alpha', 'beta']) {
+        const stub = members.h.stub(members.h.p(key))
+        expect(slackCalls()[key]!.map(c => c.method)).toEqual(['chat.postMessage'])
+        expect(stub.calls.postMessage.map(p => ({ channel: p.channel, text: 'text' in p ? p.text : undefined })))
+          .toEqual([{ channel: SHARED_CHANNEL_IDS.primary, text: `${key}-original` }])
+      }
+      expect(readFileSync(members.authority.path)).toEqual(before)
+    } else {
+      expect(slackCalls()).toEqual({ alpha: [], beta: [] })
+      expect(botApplications(members.authority.snapshot()).map(r => ({ key: r.key, channel: r.channel, delivery: r.delivery })))
+        .toEqual(['beta', 'alpha'].map(key => ({ key, channel: SHARED_CHANNEL_IDS.primary, delivery: 'mentions' })))
+      expect(Object.values(members.authority.snapshot().outcomes.botAttempts ?? {})).toHaveLength(2)
+      expect(attemptSpy.mock.calls.map((args: unknown[]) => args[0])).toEqual(['beta', 'alpha'])
+    }
+  })
+
+  test.each(['reply', 'set_channel_delivery'] as const)('%s: unmatched roots refuse the original early call with exact text and no effects', async name => {
+    const unmatched = join(root, 'unmatched')
+    mkdirSync(unmatched)
+    const session = await pendingSession('unmatched', unmatched)
+    checkpointSlackCalls()
+    const before = readFileSync(members.authority.path), writesBefore = members.writes.length
+    const call = earlyCall(session.client, name, 'unmatched-original')
+    await session.client.ping()
+    session.release()
+    const result = await call.original
+    await session.initialized
+    expect(result.isError).toBe(true)
+    expect(result.content).toEqual([{ type: 'text', text: `Tool "${name}" refused: this session is not matched to a persona.` }])
+    expect(slackCalls()).toEqual({ alpha: [], beta: [] })
+    expect(readFileSync(members.authority.path)).toEqual(before)
+    expect(members.writes).toHaveLength(writesBefore)
+    expect(attemptSpy.mock.calls).toEqual([])
+    expect(replyCalls).toEqual([])
+    expect(mappingRegistry.getPendingSession('unmatched')).toBeUndefined()
+    expect(mappingRegistry.getSessionByPersona('alpha')).toBeUndefined()
+    expect(mappingRegistry.getSessionByPersona('beta')).toBeUndefined()
+  })
+
+  function invalidateMappedEntry(entry: mappingRegistry.SessionEntry, kind: 'disconnect' | 'replace' | 'incarnation') {
+    if (kind === 'disconnect') entry.connected = false
+    else if (kind === 'incarnation') entry.personaIncarnation = `${entry.personaIncarnation}-obsolete`
+    else mappingRegistry.registerSession(entry.cwd, entry.personaKey, {} as any, {} as any, entry.personaIncarnation)
+  }
+
+  async function expectBetaControl() {
+    const beta = await pendingSession('unaffected-beta', members.h.p('beta').working_directory)
+    const call = earlyCall(beta.client, 'reply', 'unaffected-beta')
+    await beta.client.ping()
+    expect(call.settled()).toBe(false)
+    beta.release()
+    await beta.initialized
+    expect((await call.original).isError).toBeUndefined()
+    expect(members.h.stub(members.h.p('beta')).calls.postMessage.map(post => 'text' in post ? post.text : undefined))
+      .toEqual(['unaffected-beta'])
+    expect(members.h.stub(members.h.p('beta')).callLog.slice(callOffsets.beta).map(call => call.method)).toEqual(['chat.postMessage'])
+  }
+
+  test.each((['disconnect', 'replace', 'incarnation'] as const).flatMap(kind =>
+    (['reply', 'set_channel_delivery'] as const).map(name => [kind, name] as const)))
+  ('TR1-1 post-wait: %s after mapping completes refuses held %s before any hook or effect', async (kind, name) => {
+    let mapped = false
+    const alpha = await pendingSession('invalidated-at-commit', members.h.p('alpha').working_directory, { init: {
+      completePendingSessionMapping: (pending, entry) => {
+        const completed = mappingRegistry.completePendingSessionMapping(pending, entry)
+        mapped = completed
+        if (completed) invalidateMappedEntry(entry, kind)
+        return completed
+      },
+    } })
+    const before = effectCheckpoint()
+    const call = earlyCall(alpha.client, name, 'obsolete-alpha')
+    await alpha.client.ping()
+    expect(call.settled()).toBe(false)
+    alpha.release()
+    await alpha.initialized
+    expect(mapped).toBe(true)
+    expectRefusal(await call.original, name)
+    expectNoHeldEffects(before)
+    await expectBetaControl()
+    expect(members.h.stub(members.h.p('alpha')).callLog.slice(callOffsets.alpha)).toEqual([])
+    expect(replyCalls).toEqual(['beta'])
+    expect(attemptSpy.mock.calls).toEqual([])
+    expect(readFileSync(members.authority.path)).toEqual(before.bytes)
+    expect(members.writes).toHaveLength(before.writes)
+  })
+
+  test.each(['disconnect', 'replace', 'incarnation'] as const)
+  ('TR1-1 post-hook: %s while the released reply hook is parked refuses before Slack or authority effects', async kind => {
+    const hook = Promise.withResolvers<void>()
+    const entered = Promise.withResolvers<void>()
+    finishSends.push(() => hook.resolve())
+    const alpha = await pendingSession('invalidated-in-hook', members.h.p('alpha').working_directory, { tool: {
+      onReplyCall: async key => { replyCalls.push(key); entered.resolve(); await hook.promise },
+    } })
+    const before = effectCheckpoint()
+    const call = earlyCall(alpha.client, 'reply', 'obsolete-alpha')
+    await alpha.client.ping()
+    expect(call.settled()).toBe(false)
+    alpha.release()
+    await alpha.initialized
+    await entered.promise
+    expect(mappingRegistry.getSessionByPersona('alpha')).toBe(alpha.entry)
+    expect(replyCalls).toEqual(['alpha'])
+    expect(slackCalls()).toEqual({ alpha: [], beta: [] })
+    invalidateMappedEntry(alpha.entry, kind)
+    hook.resolve()
+    expectRefusal(await call.original, 'reply')
+    expect(replyCalls).toEqual(['alpha'])
+    expect(slackCalls()).toEqual({ alpha: [], beta: [] })
+    expect(attemptSpy.mock.calls).toEqual([])
+    expect(readFileSync(members.authority.path)).toEqual(before.bytes)
+    expect(members.writes).toHaveLength(before.writes)
+    await expectBetaControl()
+    expect(members.h.stub(members.h.p('alpha')).callLog.slice(callOffsets.alpha)).toEqual([])
+    expect(replyCalls).toEqual(['alpha', 'beta'])
+    expect(attemptSpy.mock.calls).toEqual([])
+    expect(readFileSync(members.authority.path)).toEqual(before.bytes)
+  })
+
+  function mappingClock() {
+    return mappingTimers
+  }
+
+  function expectRefusal(result: unknown, name: string) {
+    expect(result).toMatchObject({ isError: true })
+    expect((result as { content: unknown }).content).toEqual([
+      { type: 'text', text: `Tool "${name}" refused: this session is not matched to a persona.` },
+    ])
+  }
+
+  function effectCheckpoint() {
+    checkpointSlackCalls()
+    return { bytes: readFileSync(members.authority.path), writes: members.writes.length }
+  }
+
+  function expectNoHeldEffects(before: ReturnType<typeof effectCheckpoint>) {
+    expect(slackCalls()).toEqual({ alpha: [], beta: [] })
+    expect(replyCalls).toEqual([])
+    expect(attemptSpy.mock.calls).toEqual([])
+    expect(readFileSync(members.authority.path)).toEqual(before.bytes)
+    expect(members.writes).toHaveLength(before.writes)
+  }
+
+  const refusalEndings = ['not-up', 'roots-rejected', 'roots-empty', 'changed-incarnation', 'retiring', 'shutdown', 'registry-reset'] as const
+  test.each(refusalEndings.flatMap(ending => (['reply', 'set_channel_delivery'] as const).map(name => [ending, name] as const)))
+  ('%s refuses a held %s through initialization with exact text and no effects, including after late roots', async (ending, name) => {
+    const clock = mappingClock()
+    let shutdown = false, changedLife = false
+    const session = await pendingSession(`negative-${ending}`, members.h.p('alpha').working_directory, {
+      init: {
+        isShuttingDown: () => shutdown,
+        getIncarnation: key => {
+          const incarnation = members.authority.incarnation(key)
+          return changedLife && key === 'alpha' ? `${incarnation}-next-life` : incarnation
+        },
+      },
+      roots: ending === 'roots-rejected' ? () => { throw new Error('fixture roots rejected') }
+        : ending === 'roots-empty' ? () => ({ roots: [] }) : undefined,
+    })
+    const before = effectCheckpoint()
+    const call = earlyCall(session.client, name, `held-${ending}`)
+    await session.client.ping()
+    expect(call.settled()).toBe(false)
+    expectNoHeldEffects(before)
+    if (ending === 'not-up') members.bringUps.cancel('alpha')
+    if (ending === 'changed-incarnation') changedLife = true
+    if (ending === 'retiring') deliveryStore.beginRetiring(['alpha'])
+    if (ending === 'shutdown') {
+      shutdown = true
+      mappingRegistry.refuseAllPendingSessionMappings()
+      expectRefusal(await call.original, name)
+      await mappingRegistry.drainPendingSessionResponses()
+    }
+    if (ending === 'registry-reset') {
+      mappingRegistry._resetRegistry()
+      expectRefusal(await call.original, name)
+    }
+    session.release()
+    expectRefusal(await call.original, name)
+    await session.initialized
+    expect(session.toolResults).toHaveLength(1)
+    expect(mappingRegistry.getPendingSession(session.pending.pendingId)).toBeUndefined()
+    expect(session.wireEvents).toEqual(['response-start', 'response-sent', 'close'])
+    expect(mappingRegistry.getSessionByPersona('alpha')).toBeUndefined()
+    expect(mappingRegistry.getSessionByPersona('beta')).toBeUndefined()
+    expectNoHeldEffects(before)
+    expect(clock.pendingCount()).toBe(0)
+  })
+
+  test.each(['reply', 'set_channel_delivery'] as const)('%s expires only its own wait at PENDING_SESSION_TOOL_WAIT_MS; a later independent call survives and the expired call is not replayed', async name => {
+    const clock = mappingClock()
+    const session = await pendingSession('expiry', members.h.p('alpha').working_directory)
+    const before = effectCheckpoint()
+    const call = earlyCall(session.client, name, 'expires-original')
+    await session.client.ping()
+    expect(call.settled()).toBe(false)
+    await clock.advance(mappingRegistry.PENDING_SESSION_TOOL_WAIT_MS - 1)
+    expect(call.settled()).toBe(false)
+    const sibling = earlyCall(session.client, name, 'independent-later-call')
+    await session.client.ping()
+    expect(sibling.settled()).toBe(false)
+    expectNoHeldEffects(before)
+    await clock.advance(1)
+    expectRefusal(await call.original, name)
+    expect(sibling.settled()).toBe(false)
+    expect(mappingRegistry.getPendingSession('expiry')).toBe(session.pending)
+    expect(session.closed()).toBe(false)
+    expectNoHeldEffects(before)
+    session.release()
+    await session.initialized
+    expect((await sibling.original).isError).toBeUndefined()
+    expect(mappingRegistry.getSessionByPersona('alpha')).toBe(session.entry)
+    expect(session.toolResults).toHaveLength(2)
+    expect(slackCalls().beta).toEqual([])
+    if (name === 'reply') {
+      expect(members.h.stub(members.h.p('alpha')).calls.postMessage.map(post => 'text' in post ? post.text : undefined))
+        .toEqual(['independent-later-call'])
+      expect(slackCalls().alpha!.map(call => call.method)).toEqual(['chat.postMessage'])
+      expect(replyCalls).toEqual(['alpha'])
+      expect(attemptSpy.mock.calls).toEqual([])
+      expect(readFileSync(members.authority.path)).toEqual(before.bytes)
+    } else {
+      expect(slackCalls().alpha).toEqual([])
+      expect(replyCalls).toEqual([])
+      expect(attemptSpy.mock.calls.map((args: unknown[]) => args[0])).toEqual(['alpha'])
+      expect(botApplications(members.authority.snapshot()).map(record => record.key)).toEqual(['alpha'])
+    }
+    expect(clock.pendingCount()).toBe(0)
+  })
+
+  test.each(['reply', 'set_channel_delivery'] as const)('%s request cancellation returns the exact refusal from the real handler with no effects or surviving wait', async name => {
+    const clock = mappingClock()
+    const session = await pendingSession('cancelled-call', members.h.p('alpha').working_directory)
+    const before = effectCheckpoint()
+    const abort = new AbortController()
+    const call = earlyCall(session.client, name, 'cancel-original', abort.signal)
+    const outcome = Promise.allSettled([call.original])
+    await session.client.ping()
+    expect(call.settled()).toBe(false)
+    abort.abort(new Error('fixture request cancelled'))
+    expectRefusal(await session.handlerFinished, name)
+    expect((await outcome)[0]!.status).toBe('rejected')
+    expect(session.wireEvents).toEqual([]) // The SDK does not send canceled responses.
+    expect(clock.pending().filter(timer => timer.delayMs === mappingRegistry.PENDING_SESSION_TOOL_WAIT_MS)).toEqual([])
+    expectNoHeldEffects(before)
+    session.release()
+    await session.initialized
+    expect(mappingRegistry.getSessionByPersona('alpha')).toBe(session.entry)
+    expect(session.toolResults).toHaveLength(1)
+    expectNoHeldEffects(before)
+    expect(clock.pendingCount()).toBe(0)
+  })
+
+  test.each(['reply', 'set_channel_delivery'] as const)('%s transport loss refuses the real handler and prevents late roots from promoting', async name => {
+    const clock = mappingClock()
+    const session = await pendingSession('lost-transport', members.h.p('alpha').working_directory)
+    const before = effectCheckpoint()
+    const call = earlyCall(session.client, name, 'lost-original')
+    const outcome = Promise.allSettled([call.original])
+    await session.client.ping()
+    expect(call.settled()).toBe(false)
+    await session.transport.close()
+    expectRefusal(await session.handlerFinished, name)
+    expect((await outcome)[0]!.status).toBe('rejected')
+    session.release()
+    await session.initialized
+    expect(session.toolResults).toHaveLength(1)
+    expect(mappingRegistry.getPendingSession('lost-transport')).toBeUndefined()
+    expect(mappingRegistry.getSessionByPersona('alpha')).toBeUndefined()
+    expectNoHeldEffects(before)
+    expect(clock.pendingCount()).toBe(0)
+  })
+
+  test.each(['reply', 'set_channel_delivery'] as const)('%s pending-close adapter drains the held refusal before closing, as required by DELETE and GET abort', async name => {
+    const clock = mappingClock()
+    const session = await pendingSession('intentional-close', members.h.p('alpha').working_directory, { holdResponse: true })
+    const before = effectCheckpoint()
+    const call = earlyCall(session.client, name, 'closed-original')
+    await session.client.ping()
+    expect(call.settled()).toBe(false)
+    const closing = session.closePending()
+    await session.responseStarted
+    expect(session.closed()).toBe(false)
+    expect(call.settled()).toBe(false)
+    expectRefusal(await session.handlerFinished, name)
+    expectNoHeldEffects(before)
+    session.releaseSend()
+    expectRefusal(await call.original, name)
+    await closing
+    expect(session.wireEvents).toEqual(['response-start', 'response-sent', 'close'])
+    session.release()
+    await session.initialized
+    expect(mappingRegistry.getSessionByPersona('alpha')).toBeUndefined()
+    expectNoHeldEffects(before)
+    expect(clock.pendingCount()).toBe(0)
+  })
+
+  test('the refusal drain closes at its bound if the response send cannot finish', async () => {
+    const clock = mappingClock()
+    const session = await pendingSession('blocked-drain', members.h.p('alpha').working_directory, { holdResponse: true })
+    const before = effectCheckpoint()
+    const call = earlyCall(session.client, 'reply', 'blocked-original')
+    const outcome = Promise.allSettled([call.original])
+    await session.client.ping()
+    const closing = session.closePending()
+    await session.responseStarted
+    expectRefusal(await session.handlerFinished, 'reply')
+    await clock.advance(mappingRegistry.PENDING_SESSION_REFUSAL_DRAIN_MS - 1)
+    expect(session.closed()).toBe(false)
+    await clock.advance(1)
+    await closing
+    expect(session.closed()).toBe(true)
+    expect((await outcome)[0]!.status).toBe('rejected')
+    session.releaseSend()
+    session.release()
+    await session.initialized
+    await clock.flush()
+    expect(session.wireEvents).toEqual(['response-start', 'close'])
+    expectNoHeldEffects(before)
+    expect(clock.pendingCount()).toBe(0)
+  })
+
+  test.each([0, 2])('2b: native promotion cancels pending restart and preserves %i recorded failures', async failures => {
+    const clock = mappingClock()
+    mappingRestart._setRestartNow(clock.now)
+    const restartBaseSeconds = 0.01
+    const restartWaitMs = 50 // Guide's short-real-restart exception; max backoff here is 40 ms.
+    mappingRestart._setCleanExitRelaunchDelay(restartBaseSeconds / 2)
+    const calls: string[] = []
+    mappingRestart.initRestart({
+      canRestart: createPersonaUpPredicate(members.h.manager, members.bringUps),
+      isSessionAlive: async key => { calls.push(`alive:${key}`); return LIVENESS_READING_LIVE },
+      isSessionConnected: key => mappingRegistry.getSessionByPersona(key)?.connected === true,
+      reconnectSession: async key => { calls.push(`reconnect:${key}`) },
+      launchSession: async key => { calls.push(`launch:${key}`); return true },
+      getRestartDelay: () => restartBaseSeconds,
+      isShuttingDown: () => false,
+      onCapReached: () => {},
+    })
+    for (let n = 0; n < failures; n++) recordFailure('alpha')
+    // Open/park roots before arming the short timer. Releasing roots and the
+    // promotion commit then run entirely through in-memory promise turns.
+    const session = await pendingSession('native-alpha', members.h.p('alpha').working_directory)
+    mappingRestart.scheduleRestart('alpha', members.h.p('alpha').working_directory)
+    expect(mappingRestart.isRestartPendingOrActive('alpha')).toBe(true)
+    session.release()
+    await session.initialized
+    expect(mappingRegistry.getSessionByPersona('alpha')).toBe(session.entry)
+    const pendingAfterConnect = mappingRestart.isRestartPendingOrActive('alpha')
+    const cancelLines = lines.filter(line => line === '[slack] Cancelled restart timer for persona=alpha')
+    const retainedFailures = getFailureCount('alpha')
+    await Bun.sleep(restartWaitMs)
+    expect(pendingAfterConnect).toBe(false)
+    expect(cancelLines).toEqual(['[slack] Cancelled restart timer for persona=alpha'])
+    expect(calls).toEqual([])
+    expect(retainedFailures).toBe(failures)
+    expect(getFailureCount('alpha')).toBe(failures)
+    expect(clock.pendingCount()).toBe(0)
+    // lastCleanExitRelaunchAt has no public reader. Its loop-guard regression
+    // belongs beside the primitive cancellation/history cases in restart.test.ts.
   })
 })

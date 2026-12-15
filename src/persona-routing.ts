@@ -459,15 +459,18 @@ export function createPersonaRouting(deps: PersonaRoutingDeps): PersonaRouting {
   function reportReceived(key: string, item: QueueItem, mode: 'live' | 'recovered' = 'live'): void {
     try { void Promise.resolve(deps.onReceived?.(key, item, mode)).catch(() => {}) } catch { /* reporting cannot prevent preparation */ }
   }
+  function serviceEligible(key: string): boolean {
+    try { return deps.getPersonaConfig()?.personas.some(p => p.key === key && isSupportedPersona(p)) === true } catch { return false }
+  }
   async function postAccepted(key: string, item: QueueItem, mode: 'live' | 'recovered'): Promise<void> {
-    if (!isOpenItem(item)) return
+    if (!serviceEligible(key) || !isOpenItem(item)) return
     const posted = postAcked.get(key) ?? new Set<number>()
     if (posted.has(item.accepted.seq)) return
     posted.add(item.accepted.seq); postAcked.set(key, posted)
     const config = deps.getPersonaConfig(), persona = config?.personas.find(p => p.key === key)
     const session = getSessionByPersona(key)
     if (mode === 'live' && persona && isSupportedPersona(persona) && config && (!session || !session.connected)) await handleLostMessage(persona, persona.working_directory, config)
-    if (postAcked.get(key) !== posted) return
+    if (!serviceEligible(key) || postAcked.get(key) !== posted) return
     await deps.prepare(key, item)
   }
   /** The persona reference for a key: its rendered name when applied, else the bare key. */
@@ -1066,11 +1069,13 @@ export function createPersonaRouting(deps: PersonaRoutingDeps): PersonaRouting {
     config: PersonaRoutingConfig,
   ): Promise<void> {
     const key = persona.key
+    if (!serviceEligible(key)) return
     const early = earlyQueries(key)
     // arm a stopped retry first, so the gated check sees it.
     armStoppedRetryBeforeDecision(key)
     const readRow = shouldReadRow(key, early)
     const rowReadPending = readRow ? await readRowOnce(persona) : false
+    if (!serviceEligible(key)) return
     // The read was awaited, so P's retry may have stopped meanwhile: ask again.
     if (readRow) armStoppedRetryBeforeDecision(key)
     // The final decision: every query is asked afresh here, after the read.

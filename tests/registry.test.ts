@@ -1,9 +1,9 @@
-import { refusePersona, supportedPersonaFor } from './test-helpers/persona-config.ts'
+import { refusePersona, supportedPersonaFor, refusedPersona, makePersona, makeMultiPersonaConfig, makeStandInPersonaConfig, writeConfigFile, type PersonaSpec } from './test-helpers/persona-config.ts'
 import { _assignFixture, fixtureThreadHybridSince, makeSharedAuthority } from './test-helpers/shared-channels.ts'
 import { createChannelDeliveryStore } from '../src/channel-delivery.ts'
 import { longLivedWebClientOptions } from '../src/persona-slack-clients.ts'
 import { durableWriteFileSync, DurableWriteUnsyncedError } from '../src/atomic-write.ts'
-import { CHANNEL_TARGET_STATE_UNRESOLVED, closePendingSession, decideSessionAdmission, dropPersonaSession, sessionHeldRefusalLine, sessionHeaderUnmatchedLine, type SessionAdmission, type SessionAdmissionIdentity, type SessionAdmissionOptions, registerSession, unregisterSession, unregisterByMcpSessionId, getSessionByPersona, registerMcpSessionId, resolveTransportForRequest, createPendingSession, getPendingSession, removePendingSession, getAllPendingSessions, createSessionServer, matchPersonaByRootsPath, checkPersonaTarget, FUNGIBLE_TARGET_REFUSAL, STRICT_TARGET_REFUSAL, THREAD_HYBRID_GLOSS, SET_CHANNEL_DELIVERY_DESCRIPTION, SET_CHANNEL_DELIVERY_DELIVERY_DESCRIPTION, isSlackHostedFileUrl, MCP_INSTRUCTIONS, MCP_INSTRUCTIONS_MAX_CHARS, SESSION_TOOL_DEFINITIONS, FETCH_MESSAGES_DESCRIPTION, FETCH_MESSAGES_CURSOR_DESCRIPTION, fetchMessagesCursorRefusal, SET_CHANNEL_DELIVERY_TOOL, slackRefusalToolErrorText, replyPartialFailureText, OWN_POST_UPLOAD_REFUSED, type PersonaTargetAction, type PersonaTargetCheck, _resetRegistry, type ReactClaimContext, type SessionEntry, type SessionToolDeps } from '../src/registry.ts'
+import { CHANNEL_TARGET_STATE_UNRESOLVED, closePendingSession, decideSessionAdmission, dropPersonaSession, sessionHeldRefusalLine, sessionHeaderUnmatchedLine, type SessionAdmission, type SessionAdmissionIdentity, type SessionAdmissionOptions, registerSession, unregisterSession, unregisterByMcpSessionId, getSessionByPersona, registerMcpSessionId, resolveTransportForRequest, createPendingSession, getPendingSession, removePendingSession, getAllPendingSessions, createSessionServer, matchPersonaByRootsPath, checkPersonaTarget, FUNGIBLE_TARGET_REFUSAL, STRICT_TARGET_REFUSAL, THREAD_HYBRID_GLOSS, SET_CHANNEL_DELIVERY_DESCRIPTION, SET_CHANNEL_DELIVERY_DELIVERY_DESCRIPTION, isSlackHostedFileUrl, MCP_INSTRUCTIONS, MCP_INSTRUCTIONS_MAX_CHARS, SESSION_TOOL_DEFINITIONS, FETCH_MESSAGES_DESCRIPTION, FETCH_MESSAGES_CURSOR_DESCRIPTION, fetchMessagesCursorRefusal, SET_CHANNEL_DELIVERY_TOOL, slackRefusalToolErrorText, replyPartialFailureText, OWN_POST_UPLOAD_REFUSED, type PersonaTargetAction, type PersonaTargetCheck, _resetRegistry, type ReactClaimContext, type SessionEntry, type SessionToolDeps, completePendingSessionMapping, refusePendingSessionMapping } from '../src/registry.ts'
 /**
  * registry.test.ts — Persona-keyed MCP session registry, not-up session
  * admission and drop, and persona-scoped Slack tools (
@@ -88,13 +88,6 @@ import { buildReactionHandoffFailedLine, type ReactionHandoffFailureReason } fro
 import { NAME_LOOKUP_TIMEOUT_MS } from '../src/tag-wrapper.ts'
 import { createFakeClock } from './test-helpers/fake-clock.ts'
 import { makeReactHandoffFixture, drainReactHandoff, type ReactHandoffFixture } from './test-helpers/react-handoff.ts'
-import {
-  makePersona,
-  makeMultiPersonaConfig,
-  makeStandInPersonaConfig,
-  writeConfigFile,
-  type PersonaSpec,
-} from './test-helpers/persona-config.ts'
 import { observeFileCompletions, withFileCompletions } from '../src/file-upload-observation.ts'
 import { holdOwnPostReady, makeRecordingOwnPostObserver, makeOwnPostHarness, type OwnPostHarness } from './test-helpers/own-post.ts'
 import type { DurableIoSettle } from './test-helpers/durable-io.ts'
@@ -352,6 +345,8 @@ async function openSession(entry: SessionEntry, deps: SessionToolDeps = h.deps) 
   openClients.push(client)
   return {
     client,
+    server,
+    transport: serverTransport,
     call: async (name: string, args: Record<string, unknown>) => {
       const result = (await client.callTool({ name, arguments: args })) as ToolResult
       h.results.push(result)
@@ -582,6 +577,17 @@ describe('resolveTransportForRequest', () => {
 // ---------------------------------------------------------------------------
 
 describe('pending sessions', () => {
+  /** The pending gate observes the same SDK transport that handles the call. */
+  async function openPendingSession(id: string) {
+    const stub = makePendingStub()
+    const session = await openSession(stub)
+    stub.transport = Object.assign(session.transport, { sessionId: id }) as any
+    stub.server = session.server
+    stub.connected = true
+    const pending = createPendingSession(id, stub.transport, stub.server, stub)
+    return { ...session, stub, pending }
+  }
+
   test('create / get / remove / list / reset', () => {
     const transport = makeTransport()
     const server = makeServer()
@@ -661,37 +667,80 @@ describe('pending sessions', () => {
     expect(stub.connected).toBe(true)
   })
 
-  test('a server built on a pending stub refuses tools until promotion, then uses the promoted persona client', async () => {
-    const stub = makePendingStub()
-    const session = await openSession(stub)
-    createPendingSession('pid-live', makeTransport(), makeServer(), stub)
+  test('a server built on a pending stub holds the original tool call until mapping completes, then uses the promoted persona client once', async () => {
+    const session = await openPendingSession('pid-live')
+    const original = session.call('reply', TOOL_ARGS.reply(A_ALL))
+    let settled = false
+    void original.then(() => { settled = true }, () => { settled = true })
+    try {
+      await session.client.ping()
+      expect(settled).toBe(false)
+      expect(totalSlackCalls()).toBe(0)
 
-    const before = await session.call('reply', TOOL_ARGS.reply(A_ALL))
-    expect(before.isError).toBe(true)
-    expect(before.content[0]!.text).toBe('Tool "reply" refused: this session is not matched to a persona.')
-    expect(totalSlackCalls()).toBe(0)
+      const entry = registerSession(h.alpha.working_directory, h.alpha.key, session.pending.pendingId)
+      // Promotion alone must not release a held call before HTTP routing and
+      // the rest of the initialization commit have completed.
+      await session.client.ping()
+      expect(settled).toBe(false)
+      expect(totalSlackCalls()).toBe(0)
+      registerMcpSessionId(session.pending.pendingId, h.alpha.key)
+      expect(completePendingSessionMapping(session.pending, entry)).toBe(true)
 
-    registerSession(h.alpha.working_directory, h.alpha.key, 'pid-live')
-    const after = await session.call('reply', TOOL_ARGS.reply(A_ALL))
+      const result = await original
+      expect(result.isError).toBeUndefined()
+      expect(stubOf(h.alpha).calls.postMessage).toHaveLength(1)
+      expect(slackCallCount(stubOf(h.beta))).toBe(0)
+    } finally {
+      refusePendingSessionMapping(session.pending)
+      await original
+    }
+  })
 
-    expect(after.isError).toBeUndefined()
-    expect(stubOf(h.alpha).calls.postMessage).toHaveLength(1)
-    expect(slackCallCount(stubOf(h.beta))).toBe(0)
+  test('a terminally unmatched pending session refuses the original call with the exact text and no Slack effect', async () => {
+    const session = await openPendingSession('pid-unmatched')
+    const original = session.call('reply', TOOL_ARGS.reply(A_ALL))
+    let settled = false
+    void original.then(() => { settled = true }, () => { settled = true })
+    try {
+      await session.client.ping()
+      expect(settled).toBe(false)
+      expect(totalSlackCalls()).toBe(0)
+      refusePendingSessionMapping(session.pending)
+      const result = await original
+      expect(result.isError).toBe(true)
+      expect(result.content).toEqual([{ type: 'text', text: 'Tool "reply" refused: this session is not matched to a persona.' }])
+      expect(totalSlackCalls()).toBe(0)
+    } finally {
+      refusePendingSessionMapping(session.pending)
+      await original
+    }
   })
 
   test('stand-in persona (key = channel ID) promoted from a pending stub replies to its channel', async () => {
     const standIn = makeStandInPersonaConfig({ C0STAND01: {} }, h.dir).personas[0]!
     h.personas.set(standIn.key, standIn)
     h.clients.set(standIn.key, makeStubSlack({ token: fakeToken(BOT_TOKEN_PREFIX, 'standin') }))
-    const stub = makePendingStub()
-    const session = await openSession(stub)
-    createPendingSession('pid-standin', makeTransport(), makeServer(), stub)
-    registerSession(standIn.working_directory, standIn.key, 'pid-standin')
+    const session = await openPendingSession('pid-standin')
+    const original = session.call('reply', TOOL_ARGS.reply('C0STAND01'))
+    let settled = false
+    void original.then(() => { settled = true }, () => { settled = true })
+    try {
+      await session.client.ping()
+      expect(settled).toBe(false)
+      expect(totalSlackCalls()).toBe(0)
+      const entry = registerSession(standIn.working_directory, standIn.key, session.pending.pendingId)
+      registerMcpSessionId(session.pending.pendingId, standIn.key)
+      expect(completePendingSessionMapping(session.pending, entry)).toBe(true)
 
-    const result = await session.call('reply', TOOL_ARGS.reply('C0STAND01'))
-
-    expect(result.isError).toBeUndefined()
-    expect(h.clients.get('C0STAND01')!.calls.postMessage.map((c) => c.channel)).toEqual(['C0STAND01'])
+      const result = await original
+      expect(result.isError).toBeUndefined()
+      expect(h.clients.get('C0STAND01')!.calls.postMessage.map((c) => c.channel)).toEqual(['C0STAND01'])
+      expect(slackCallCount(stubOf(h.alpha))).toBe(0)
+      expect(slackCallCount(stubOf(h.beta))).toBe(0)
+    } finally {
+      refusePendingSessionMapping(session.pending)
+      await original
+    }
   })
 })
 
@@ -852,6 +901,21 @@ describe('not-up personas: MCP session admission and drop', () => {
   }
 
   const rmDir = (a: Persona) => rmSync(a.working_directory, { recursive: true, force: true })
+
+  test('a refused declaration cannot replace its registered session even when the up query is stale', () => {
+    const existing = registered(h.alpha, 'mcp-alpha-old')
+    const { pending, stub } = pendingFor('mcp-alpha-new')
+    const refused = refusedPersona(h.alpha)
+    const lines: string[] = []
+    const options = { isPersonaUp: () => true, describeNotUp: () => 'stale up', log: (line: string) => void lines.push(line) }
+    expect(decideSessionAdmission(h.alpha.working_directory, [refused, h.beta], options)).toEqual({ kind: 'not-up', persona: refused })
+    expect(getSessionByPersona(h.alpha.key)).toBe(existing)
+    expect(existing.connected).toBe(true)
+    expect(routed('mcp-alpha-old')).toBe(existing)
+    expect(routed('mcp-alpha-new')).toBe(pending)
+    expect(stub.personaKey).toBe('')
+    expect(decideSessionAdmission(h.beta.working_directory, [refused, h.beta], options)).toEqual({ kind: 'admitted', persona: h.beta })
+  })
 
   test("a not-up persona's session is refused with exactly one line naming it and its cause; its older registered session is kept and the pending one is neither promoted nor mapped; an up persona is admitted with no line", () => {
     const existing = registered(h.alpha, 'mcp-alpha-old')
@@ -2216,7 +2280,7 @@ describe('call-time resolution', () => {
     '%s in %s mode observes an affected-only unsynced choice through the same MCP session', async (tool, mode) => {
       const input = { channel_mode: mode, personas: [h.alpha, h.beta].map(p => ({
         name: p.name, credentials_file: p.credentials_file, working_directory: p.working_directory,
-        channels: p.channels, permission_prompts: p.permission_prompts, dm: p.dm,
+        channels: p.channels, permission_prompts: p.permission_prompts, dm: p.dm, agent_delivery: p.agent_delivery,
       })) }
       const authority = makeSharedAuthority(h.stateDir, input, { write: (path, bytes) => {
         durableWriteFileSync(path, bytes)
@@ -2753,7 +2817,7 @@ describe('fetch_messages', () => {
   async function reader(mode: ChannelMode = 'strict', options: StubSlackOptions = {}) {
     const input = { channel_mode: mode, personas: [h.alpha, h.beta].map(p => ({
       name: p.name, credentials_file: p.credentials_file, working_directory: p.working_directory,
-      channels: p.channels, permission_prompts: p.permission_prompts, dm: p.dm,
+      channels: p.channels, permission_prompts: p.permission_prompts, dm: p.dm, agent_delivery: p.agent_delivery,
     })) }
     let failWrite = false
     const authority = makeSharedAuthority(h.stateDir, input, { write: (path, bytes) => {

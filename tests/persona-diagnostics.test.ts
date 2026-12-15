@@ -1,9 +1,8 @@
 import { describe, expect, test } from 'bun:test'
-import { channelDeliverySetCause, deliveryIdentity, formatPersonaDiagnostic, NO_STORED_CHOICE, openChannelCause, PERSONA_OPEN_CHANNEL, PERSONA_THREAD_STAMP_UNDECIDED, threadStampUndecidedCause } from '../src/persona-diagnostics.ts'
+import { channelDeliverySetCause, deliveryIdentity, formatPersonaDiagnostic, NO_STORED_CHOICE, openChannelCause, PERSONA_OPEN_CHANNEL, PERSONA_THREAD_STAMP_UNDECIDED, threadStampUndecidedCause, PERSONA_AGENT_REFUSED, personaAgentRefusedLogLine } from '../src/persona-diagnostics.ts'
 import { threadMemoryLoadAtApplyFailedLine } from '../src/persona-lifecycle.ts'
 import { assertNoLeak, LEAK_SENTINEL, REDACTED_SENTINEL_TAIL, sentinelInMessage } from './test-helpers/credentials.ts'
 import { injectedInput, slackInput } from './test-helpers/delivery-queue.ts'
-import { PERSONA_AGENT_REFUSED, personaAgentRefusedLogLine } from '../src/persona-diagnostics.ts'
 
 test('pins the Agent refusal startup class and normal server log line', () => {
   expect(PERSONA_AGENT_REFUSED).toBe('persona-agent-refused')

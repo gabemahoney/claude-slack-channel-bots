@@ -83,7 +83,7 @@ no_state_dir_pids() {
 # working directory (neither needs to exist for the loader).
 persona_head() {
     local name="$1" workdir="$2"
-    printf '"name": "%s", "agent": "claude", "credentials_file": "%s/creds/%s.json", "working_directory": "%s"' \
+    printf '"name": "%s", "agent": "claude", "agent_delivery": "busy_send", "credentials_file": "%s/creds/%s.json", "working_directory": "%s"' \
         "${name}" "${SCENARIO_ROOT}" "${name}" "${workdir}"
 }
 

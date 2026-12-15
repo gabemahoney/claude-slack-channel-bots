@@ -9,7 +9,7 @@ export interface QueueRow {
   hold?: { on: 'memory' | 'post'; root_unknown?: boolean }
 }
 export interface HookRecord {
-  command: string; event?: string; text_hash?: string; at?: string; instance_id?: string; session_id?: string
+  command: string; event?: string; text_hash?: string; at?: string; instance_id?: string; session_id?: string; wake_id?: string
 }
 export interface SubmissionIssue {
   reason: string; identity: string; at: string; matches: { seq: number; part: number; sent: QueueRow[] }[]
@@ -97,7 +97,7 @@ export function pairReceipt(queue: QueueRow[], hooks: HookRecord[], target?: { c
 }
 function pairReceiptInput(queue: QueueRow[], hooks: HookRecord[], target?: { channel: string; ts: string }, row?: WorkerRow): HookRecord | undefined {
   if (row?.busy_send === 'covered') hooks = hooks.filter(h => h.instance_id === row.instance_id)
-  const submitted = hooks.filter(r => r.command === 'submitted'), receipts = hooks.filter(r => r.command === 'receipt')
+  const submitted = hooks.filter(r => r.command === 'submitted'), receipts = hooks.filter(r => r.command === 'receipt' || row?.busy_send === 'covered' && r.command === 'receipt-only')
   // Check all submission identities even when older accepted rows compacted.
   if (submitted.some((r, i) => submitted.findIndex(s => s.text_hash === r.text_hash) !== i)) {
     throw new Error('already-receipted-or-duplicate submission')
@@ -258,6 +258,22 @@ export function workerTypedPart(row: WorkerRow, queue: readonly any[], hooks: Ho
       h.text_hash === textHash(fixed.parts[0]) && Number.isFinite(Number(h.at)) && Number(h.at) * 1000 >= r.at))
 }
 
+/** New evidence has an explicit wake identity. For old ordinary records,
+ * the stub publishes the whole callback prefix before worker submissions.
+ * A later callback therefore bounds the next wake; without callbacks only
+ * an own-hash Stop is admissible. Never borrow across that boundary. */
+function stopOfWake(take: HookRecord, stop: HookRecord, hooks: HookRecord[], manual: boolean): boolean {
+  if (typeof take.wake_id === 'string' && take.wake_id.length > 0) return stop.wake_id === take.wake_id
+  if (stop.wake_id) return false
+  if (manual) return stop.text_hash === take.text_hash
+  const position = hooks.indexOf(take)
+  const callbacks = hooks.map((h, index) => ({ h, index })).filter(({ h }) =>
+    h.instance_id === take.instance_id && h.session_id === take.session_id && h.command === 'covered-take-in')
+  const own = callbacks.filter(({ h, index }) => h.text_hash === take.text_hash && index <= position)
+  if (own.length !== 1) return stop.text_hash === take.text_hash
+  const next = callbacks.find(({ index }) => index > position)?.index ?? Infinity
+  return hooks.indexOf(stop) < next
+}
 /** Receipt evidence follows the worker take-in, not AD's earlier UPS sighting.
  * Manual FIFO additionally waits for its Stop control; receipt-only can prove
  * receipt without claiming the turn ended. Ordinary receipt is emitted only
@@ -274,7 +290,7 @@ export function coveredPartCompletion(row: WorkerRow, queue: readonly any[], hoo
   let completed = Math.max(delivered.at, Number(receipt.at) * 1000)
   if (requireStop) {
     const stop = hooks.find(h => h.instance_id === take.instance_id && h.session_id === take.session_id &&
-      (manual ? h.text_hash === take.text_hash && ['receipt', 'stop'].includes(h.command) : h.command === 'ordinary-stop') && h.event === 'Stop' &&
+      (manual ? ['receipt', 'stop'].includes(h.command) : h.command === 'ordinary-stop') && stopOfWake(take, h, hooks, manual) && h.event === 'Stop' &&
       Number.isFinite(Number(h.at)) && Number(h.at) >= Number(receipt.at))
     if (!stop) return undefined
     // FIFO's boundary is receipt + Stop, not when CSCB happened to journal
@@ -293,6 +309,67 @@ function coveredItemCompletion(row: WorkerRow, queue: readonly any[], hooks: Hoo
   })
   return completed.every((at: number | undefined) => at !== undefined) ? Math.max(...completed) : undefined
 }
+/** Observable SR-15 facts only. Pair order is physical submitted-record order,
+ * including Memory Hold release; current harness lookups cannot establish the
+ * engine's historical Proven/Uncertain state. Engine tests own that invariant. */
+export function coveredPairOrder(row: WorkerRow, queue: readonly any[], hooks: HookRecord[], seqs: readonly number[],
+  complete: boolean, failure: (reason: string) => void = () => {}): boolean {
+  const reject = (reason: string) => { failure(reason); return false }
+  const scoped = queue.filter(r => seqs.includes(r.seq))
+  if (!confirmedPairsHaveSingleOwner(queue) || scoped.some(r => ['refused', 'sent', 'submission-blocked'].includes(r.kind))) return reject('count/head-binding')
+  const parts = scoped.filter(r => r.kind === 'fixed').flatMap(r => (r.parts ?? []).map((text: string, i: number) => ({ seq: r.seq, part: i + 1, text })))
+  if (seqs.some(seq => scoped.filter(r => r.seq === seq && r.kind === 'fixed').length > 1) ||
+    new Set(parts.map(p => textHash(p.text))).size !== parts.length) return reject('count/head-binding')
+  const pairs = scoped.filter(r => r.kind === 'submitted')
+  if (complete && (!parts.length || pairs.length !== parts.length || seqs.some(seq => !parts.some(p => p.seq === seq)))) return reject('count/head-binding')
+  if (parts.some(p => pairs.filter(r => r.seq === p.seq && r.part === p.part).length > 1) ||
+    scoped.some(r => r.kind === 'delivered' && !pairs.some(p => p.seq === r.seq && p.part === r.part))) return reject('count/head-binding')
+  const worker = hooks.filter(h => h.instance_id === row.instance_id && parts.some(p => textHash(p.text) === h.text_hash))
+  if (auditSubmissions(scoped, worker).length || worker.some(h => ['submitted', 'covered-take-in', 'receipt', 'receipt-only', 'ordinary-receipt'].includes(h.command) &&
+    !pairs.some(p => parts.some(part => part.seq === p.seq && part.part === p.part && textHash(part.text) === h.text_hash)))) return reject('count/head-binding')
+  const streams: (number | undefined)[][] = [[], [], [], [], []]
+  const deliveredOrder: number[] = []
+  for (const intent of pairs) {
+    const part = parts.find(p => p.seq === intent.seq && p.part === intent.part)
+    if (!part || intent.instance_id !== row.instance_id || typeof intent.session_id !== 'string' || !intent.session_id || !Number.isFinite(intent.at)) return reject('count/head-binding')
+    const hs = worker.filter(h => h.text_hash === textHash(part.text))
+    if (hs.some(h => h.session_id !== intent.session_id || !Number.isFinite(Number(h.at)))) return reject('count/head-binding')
+    const takes = hs.filter(h => h.command === 'covered-take-in'), submits = hs.filter(h => h.command === 'submitted')
+    const receipts = hs.filter(h => ['receipt', 'receipt-only', 'ordinary-receipt'].includes(h.command))
+    const deliveries = scoped.filter(r => r.kind === 'delivered' && r.seq === intent.seq && r.part === intent.part)
+    if (takes.length > 1 || submits.length > 1 || receipts.length > 1 || deliveries.length > 1 ||
+      (complete && (submits.length !== 1 || receipts.length !== 1 || deliveries.length !== 1))) return reject('count/head-binding')
+    const take = takes[0], submit = submits[0], receipt = receipts[0], delivered = deliveries[0]
+    if ((take && Number(take.at) * 1000 < intent.at) || (submit && Number(submit.at) * 1000 < intent.at) ||
+      (take && submit && Number(take.at) > Number(submit.at)) ||
+      (receipt && (!submit || Number(receipt.at) < Number(submit.at))) ||
+      (receipt && !(submit!.event === 'UserPromptSubmit' ? ['receipt', 'receipt-only'].includes(receipt.command) : receipt.command === 'ordinary-receipt' && receipt.event === 'none')) ||
+      (delivered && (!Number.isFinite(delivered.at) || !coveredReceiptPart(row, queue, hooks, delivered, part.text)))) return reject('count/head-binding')
+    // An own Stop cannot be hidden by borrowing a later Stop of the batch.
+    const ownStops = hs.filter(h => h.event === 'Stop' && ['receipt', 'stop', 'ordinary-stop'].includes(h.command))
+    if (ownStops.some(h => !receipt || Number(h.at) < Number(receipt.at))) return reject('overtake')
+    const completion = delivered && receipt ? coveredPartCompletion(row, queue, hooks, delivered, part.text, complete) : undefined
+    if (complete && completion === undefined) return reject('count/head-binding')
+    streams[0]!.push(take ? Number(take.at) : undefined)
+    streams[1]!.push(submit ? Number(submit.at) : undefined)
+    streams[2]!.push(receipt ? Number(receipt.at) : undefined)
+    streams[3]!.push(delivered?.at)
+    streams[4]!.push(completion)
+    if (delivered) deliveredOrder.push(queue.indexOf(delivered))
+  }
+  // Missing take-in callbacks are permitted for a terminal-entered manual head.
+  // Other observed streams must be prefixes; holes cannot hide overtaking.
+  for (const [i, times] of streams.entries()) {
+    let previous = -Infinity, missing = false
+    for (const at of times) {
+      if (at === undefined) { if (i !== 0 && i !== 4) missing = true; continue }
+      if (!Number.isFinite(at) || at < previous || missing) return reject('overtake')
+      previous = at
+    }
+  }
+  if (deliveredOrder.some((at, i) => i > 0 && at < deliveredOrder[i - 1]!)) return reject('overtake')
+  return true
+}
 /** Covered assertions never erase refused/foreign/early custody attempts from
  * a negative check. Positive evidence binds request, part, exact worker hash
  * and session. The caller runs its original jq predicate on legacy rows. */
@@ -310,6 +387,21 @@ export function coveredScenarioAssertion(mode: string, row: WorkerRow, queue: re
       queue.some(r => r.kind === 'fixed' && r.seq === seq && r.parts?.some((text: string) => textHash(text) === h.text_hash)))
   if (mode === 'undispatched') return args.length > 0 && args.every(arg => undispatched(Number(arg)))
   if (mode === 'pending') { const seq = seqAt(args[0]!); return seq !== undefined && undispatched(seq) }
+  if (mode === 'held-items') {
+    const [holderText, ...targets] = args, holder = Number(holderText)
+    const text = queue.find(r => r.kind === 'fixed' && r.seq === holder)?.parts?.[0]
+    const take = typeof text === 'string' ? hooks.find(h => h.command === 'submitted' && h.event === 'UserPromptSubmit' &&
+      h.instance_id === row.instance_id && h.session_id === row.session_id && h.text_hash === textHash(text)) : undefined
+    if (!take || hooks.some(h => h.instance_id === row.instance_id && h.session_id === row.session_id &&
+      Number(h.at) >= Number(take.at) && h.event === 'Stop')) return reject('count/head-binding')
+    return targets.length > 0 && targets.every(arg => {
+      const seq = Number(arg), facts = queue.filter(r => r.seq === seq)
+      const hashes = facts.filter(r => r.kind === 'fixed').flatMap(r => (r.parts ?? []).map(textHash))
+      return Number.isSafeInteger(seq) && seq > holder && accepted.filter(r => r.seq === seq).length === 1 && !facts.some(r => ['sent', 'delivered', 'refused', 'submission-blocked'].includes(r.kind)) &&
+        !hooks.some(h => h.instance_id === row.instance_id && ['submitted', 'covered-take-in', 'receipt', 'receipt-only', 'ordinary-receipt'].includes(h.command) && hashes.includes(h.text_hash)) &&
+        coveredPairOrder(row, queue, hooks, [seq], false, failure) || reject('overtake')
+    })
+  }
   if (mode === 'held') {
     if (!confirmedPairsHaveSingleOwner(queue)) return reject('successor-intent')
     const head = seqAt(args[0]!), tail = args[1] === '-' ? undefined : seqAt(args[1]!)
@@ -317,32 +409,30 @@ export function coveredScenarioAssertion(mode: string, row: WorkerRow, queue: re
     const text = queue.find(r => r.kind === 'fixed' && r.seq === head)?.parts?.[0]
     const take = hooks.find(h => h.command === 'submitted' && h.event === 'UserPromptSubmit' &&
       h.instance_id === row.instance_id && h.session_id === row.session_id && h.text_hash === textHash(text))
-    const deliveries = queue.filter(r => r.kind === 'delivered' && r.seq === head)
-    if (deliveries.length && !deliveries.some(r => coveredReceiptPart(row, queue, hooks, r, text))) return reject('count/head-binding')
     if (!take || hooks.some(h => h.instance_id === take.instance_id && h.session_id === take.session_id &&
       h.text_hash === take.text_hash && ['receipt', 'receipt-only'].includes(h.command))) return reject('count/head-binding')
     const successors = accepted.filter(r => r.seq > head && (tail === undefined || r.seq === tail))
-    if (!(tail === undefined ? accepted.filter(r => r.seq >= head && r.reminder_for === undefined).length === Number(args[2]) : successors.length === 1) ||
-      hooks.filter(h => h.command === 'submitted' && h.instance_id === row.instance_id && h.text_hash === take.text_hash).length !== 1) return reject('count/head-binding')
+    if (!(tail === undefined ? accepted.filter(r => r.seq >= head && r.reminder_for === undefined).length === Number(args[2]) : successors.length === 1)) return reject('count/head-binding')
     if (auditSubmissions(queue.filter(r => r.seq >= head), hooks.filter(h => h.instance_id === row.instance_id &&
       h.command === 'submitted' && Number(h.at) >= Number(take.at))).length) return reject('count/head-binding')
+    const seqs = [head, ...successors.map(r => r.seq)]
+    if (queue.find(r => r.kind === 'submitted' && seqs.includes(r.seq))?.seq !== head) return reject('successor-intent')
+    if (!coveredPairOrder(row, queue, hooks, seqs, false, failure)) return false
     for (const item of successors) {
-      const facts = queue.filter(r => r.seq === item.seq), fixed = facts.filter(r => r.kind === 'fixed')
-      const hashes = fixed.flatMap(r => (r.parts ?? []).map(textHash))
-      if (facts.some(r => ['sent', 'delivered'].includes(r.kind)) || hooks.some(h =>
-        h.instance_id === row.instance_id && ['submitted', 'covered-take-in'].includes(h.command) && hashes.includes(h.text_hash))) return reject('overtake')
-      if (facts.some(r => ['refused', 'submission-blocked'].includes(r.kind))) return reject('successor-intent')
+      const facts = queue.filter(r => r.seq === item.seq), fixed = facts.find(r => r.kind === 'fixed')
       const intents = facts.filter(r => r.kind === 'submitted')
       if (!intents.length) continue
-      if (intents.length !== 1 || fixed.length !== 1 || fixed[0].parts?.length !== 1 || facts.some(r =>
-        ['refused', 'submission-blocked'].includes(r.kind))) return reject('successor-intent')
+      if (intents.length !== 1 || fixed?.parts?.length !== 1) return reject('successor-intent')
       const intent = intents[0]
+      if (intent.session_id !== row.session_id || intent.part !== 1 || !Number.isSafeInteger(intent.attempt) || intent.attempt < 1 ||
+        typeof intent.caller_uuid !== 'string' || !intent.caller_uuid || typeof intent.delivery_request_id !== 'string' || !intent.delivery_request_id) return reject('successor-intent')
+      // Actual worker take-in already proves acceptance. Otherwise require its
+      // own current Held Result, preserving the old durable-custody binding.
+      if (hooks.some(h => ['submitted', 'covered-take-in'].includes(h.command) && h.instance_id === row.instance_id &&
+        h.session_id === intent.session_id && h.text_hash === textHash(fixed.parts[0]))) continue
       const evidence = results.filter(r => r.caller_uuid === intent.caller_uuid && r.delivery_request_id === intent.delivery_request_id)
       const answer = evidence[0], result = answer?.result
-      if (intent.instance_id !== row.instance_id || intent.session_id !== row.session_id || intent.part !== 1 ||
-        !Number.isSafeInteger(intent.attempt) || intent.attempt < 1 || !Number.isFinite(intent.at) || intent.at < Number(take.at) * 1000 ||
-        typeof intent.caller_uuid !== 'string' || !intent.caller_uuid || typeof intent.delivery_request_id !== 'string' || !intent.delivery_request_id ||
-        evidence.length !== 1 || !Number.isFinite(answer?.at) || answer!.at < intent.at || answer?.lookup !== 'found' ||
+      if (evidence.length !== 1 || !Number.isFinite(answer?.at) || answer!.at < intent.at || answer?.lookup !== 'found' ||
         result?.caller_uuid !== intent.caller_uuid || result?.request_id !== intent.delivery_request_id || result?.instance_id !== row.instance_id ||
         result?.class !== 'held' || result.final !== false || result.resend_safe !== false || result.launch_token !== null) return reject('successor-intent')
     }
@@ -360,32 +450,7 @@ export function coveredScenarioAssertion(mode: string, row: WorkerRow, queue: re
       : accepted.filter(r => r.seq >= head! && r.reminder_for === undefined).map(r => r.seq)
     seqs.sort((a, b) => a - b)
     if (!seqs.length || (args[0] !== 'open' && seqs.length !== Number(args[1]))) return false
-    const completions = seqs.map(seq => coveredItemCompletion(row, queue, hooks, seq, true))
-    if (completions.some(at => at === undefined)) return reject('count/head-binding')
-    const scoped = queue.filter(r => seqs.includes(r.seq))
-    if (scoped.some(r => ['refused', 'sent', 'submission-blocked'].includes(r.kind)) ||
-      auditSubmissions(scoped, hooks.filter(h => h.instance_id === row.instance_id &&
-        scoped.some(r => r.kind === 'fixed' && r.parts?.some((text: string) => textHash(text) === h.text_hash)))).length) return reject('count/head-binding')
-    for (const seq of seqs) {
-      const parts = queue.filter(r => r.seq === seq && r.kind === 'fixed')
-      const intents = queue.filter(r => r.seq === seq && r.kind === 'submitted')
-      if (parts.length !== 1 || intents.length !== parts[0].parts.length || new Set(intents.map(r => r.part)).size !== intents.length ||
-        intents.some(r => r.instance_id !== row.instance_id || !Number.isFinite(r.at))) return reject('count/head-binding')
-    }
-    return seqs.slice(1).every((seq, i) => {
-      const fixed = queue.find(r => r.seq === seq && r.kind === 'fixed')
-      const attempts = queue.filter(r => r.seq === seq && r.kind === 'submitted')
-      if (!fixed || attempts.length !== fixed.parts.length || new Set(attempts.map(r => r.part)).size !== attempts.length) return reject('count/head-binding')
-      // A submitted intent may precede completion while AD holds custody.
-      // Compare every actual FileChanged take-in and worker submission, never
-      // the intent or the later delivered-journal publication time.
-      return fixed.parts.every((text: string, index: number) => {
-        const intent = attempts.find(r => r.part === index + 1)
-        const takes = hooks.filter(h => h.instance_id === row.instance_id && h.session_id === intent?.session_id &&
-          h.text_hash === textHash(text) && ['submitted', 'covered-take-in'].includes(h.command))
-        return takes.length > 0 && takes.every(h => Number.isFinite(Number(h.at)) && Number(h.at) * 1000 >= completions[i]!) || reject('overtake')
-      })
-    })
+    return coveredPairOrder(row, queue, hooks, seqs, true, failure)
   }
   return false
 }
@@ -562,7 +627,8 @@ async function runEvidence(): Promise<void> {
 }
 
 if (import.meta.main) {
-  let scenarioReason = 'count/head-binding'
+  let scenarioReason: string | undefined
+  let assertionReason: string | undefined
   let scenarioEvidence: { row?: WorkerRow; queue?: any[]; hooks?: HookRecord[]; results?: DeliveryObservation[] } = {}
   try {
     if (process.argv[2] === 'worker-scenario') {
@@ -581,9 +647,16 @@ if (import.meta.main) {
         const results = mode === 'held' ? (await readWorkerEvidence(key!, queue)).results ?? [] : []
         scenarioEvidence.results = results
         scenarioReason = 'count/head-binding'
-        if (!coveredScenarioAssertion(mode!, row, queue, hooks, args, reference, results, reason => { scenarioReason = reason })) throw new Error('covered scenario evidence failed')
+        if (!coveredScenarioAssertion(mode!, row, queue, hooks, args, reference, results, reason => { scenarioReason = assertionReason = reason })) {
+          assertionReason ??= 'count/head-binding'
+          scenarioReason = assertionReason
+          throw new Error('covered scenario evidence failed')
+        }
         console.log('covered')
       }
+    } else if (process.argv[2] === 'worker-route') {
+      const { row } = await readWorkerEvidence(process.argv[3]!)
+      console.log(row.busy_send === 'covered' ? 'covered' : 'legacy')
     } else if (process.argv[2] === 'worker-typed' || process.argv[2] === 'worker-receipt') {
       const { realpathSync } = await import('node:fs')
       const [mode, key, seqText, path] = process.argv.slice(2)
@@ -614,9 +687,9 @@ if (import.meta.main) {
     if (process.argv[2] === 'worker-scenario') {
       const e = scenarioEvidence
       if ((error as { evidenceReason?: string })?.evidenceReason === 'read-instability') scenarioReason = 'read-instability'
-      console.error('stub-submission-audit: ' + JSON.stringify(scenarioFailureEvidence(scenarioReason, e.row, e.queue, e.hooks, e.results)))
+      console.error('stub-submission-audit: ' + JSON.stringify(scenarioFailureEvidence(scenarioReason ?? 'count/head-binding', e.row, e.queue, e.hooks, e.results)))
     }
-    console.error('FAIL: stub-submission-audit: unreadable or invalid fixture evidence')
+    console.error('FAIL: stub-submission-audit: ' + (assertionReason ?? 'unreadable or invalid fixture evidence'))
     process.exitCode = 1
   }
 }

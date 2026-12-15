@@ -49,6 +49,7 @@ import { dirname, resolve } from 'node:path'
 
 import { SET_CHANNEL_DELIVERY_TOOL } from '../src/channel-delivery.ts'
 import {
+  AGENT_DELIVERY_VALUES,
   CHANNEL_ENTRY_KEYS,
   CHANNEL_MODES,
   DELIVERY_MODES,
@@ -66,6 +67,7 @@ import {
 import { flat, headingAnchors, headings, requiredSection, sectionRange, splitFences } from './test-helpers/markdown.ts'
 import { assertNoLeak } from './test-helpers/credentials.ts'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
+import { AGENT_DELIVERY_VERSION } from './test-helpers/agent-director-versions.ts'
 
 const REPO_ROOT = resolve(import.meta.dirname, '..')
 const SKILL_FILE = 'skills/setup-slack-channel-bots/SKILL.md'
@@ -442,9 +444,16 @@ const UPGRADE_LINK = '(../../docs/migration.md#upgrading-from-018x)'
 const code = (value: string) => '`' + value + '`'
 const AGENT_UPGRADE_LINK = '(../../docs/migration.md#upgrading-to-agent-selection)'
 const agentInventorySection = (doc: string) => requiredSection(doc, titled(3, 'Detect the server state'), SKILL_FILE)
+// The one-step upgrade (Q2, Task t2.1yd.7f.ob `## Decisions`): the optional-Agent
+// bridge was never published, so the skill names no preparation release. Only
+// 0.19.5 upgrades in one step; a 0.19.4 host arrives through the linked per-Bot
+// Agent Delivery procedure (the 0.19.4 route decision).
+const AGENT_DELIVERY_LINK = '(../../docs/migration.md#upgrading-to-per-bot-agent-delivery)'
+const AGENT_DELIVERY_ROUTE = /\b0\.19\.4\b[^.]*\[Upgrading to per-Bot Agent Delivery\]\(\.\.\/\.\.\/docs\/migration\.md#upgrading-to-per-bot-agent-delivery\)/i
 const AGENT_INVENTORY_REQUIREMENTS = [
   /existing setup/i,
-  /before upgrading[^.]*bridge 0\.19\.x/i,
+  /\bupgraded from 0\.19\.5\b/i,
+  AGENT_DELIVERY_ROUTE,
   /list every Bot whose entry lacks its own `agent` property/i,
   /add `"agent": "claude"`/i,
   /keeps its Conversation/i,
@@ -486,14 +495,15 @@ const AGENT_INVENTORY_CASES = [
     { name: 'charlie', agent: 'unsupported' }, { name: 'delta', agent: null }, { name: 'echo', agent: '' }] }, ['bravo']],
   ['none missing', { personas: [{ name: 'alpha', agent: 'claude' }, { name: 'bravo', agent: 'unsupported' }] }, []],
 ] as const
+const AGENT_INVENTORY_ROUTES = 'upgraded from 0.19.5, or from 0.19.4 through [Upgrading to per-Bot Agent Delivery]' + AGENT_DELIVERY_LINK
 const AGENT_INVENTORY_EXAMPLE = '### Detect the server state\n\n' +
-  'For an existing setup, before upgrading prepare on the bridge 0.19.x release, following [Upgrading to agent selection]' + AGENT_UPGRADE_LINK + '. ' +
+  'For an existing setup ' + AGENT_INVENTORY_ROUTES + ', follow [Upgrading to agent selection]' + AGENT_UPGRADE_LINK + '. ' +
   'List every Bot whose entry lacks its own `agent` property. Add `"agent": "claude"`; this keeps its Conversation. ' +
   'An explicitly supplied unsupported value is not a missing property. If none are missing, say so.\n\n' +
   '```sh\njq -r \'.personas[] | select(has("agent") | not) | .name\' "$STATE_DIR/config.json"\n```\n'
 
 describe('setup wizard: existing-setup Agent inventory', () => {
-  test('instructions cover every missing own declaration and lead with the linked bridge preparation', () => {
+  test('instructions cover every missing own declaration and lead with the linked one-step upgrade and 0.19.4 route', () => {
     expect(agentInventoryProblems(skill)).toEqual([])
     expect(brokenRepoLinks(agentInventorySection(skill))).toEqual([])
     // This step points at the maintained procedure, rather than repeating its gesture.
@@ -511,6 +521,11 @@ describe('setup wizard: existing-setup Agent inventory', () => {
       '### Detect the server state\n' + edited + '\n### Add a persona\n' + text.match(item)![0]]) {
       expect(agentInventoryProblems(doc)).toContain(String(item))
     }
+  })
+  test('sensitivity: inventory rejects the retired straight upgrade from 0.19.4, which skips the Agent Delivery procedure', () => {
+    const retired = AGENT_INVENTORY_EXAMPLE.replace(AGENT_INVENTORY_ROUTES, 'upgraded from 0.19.5 or 0.19.4 straight to this release')
+    expect(retired).not.toBe(AGENT_INVENTORY_EXAMPLE)
+    expect(agentInventoryProblems(retired)).toEqual([String(AGENT_DELIVERY_ROUTE)])
   })
   test('sensitivity: the shipped-command extractor rejects absent, duplicate and wrong-target commands', () => {
     expect(agentInventoryFilter(AGENT_INVENTORY_EXAMPLE)).toBe('.personas[] | select(has("agent") | not) | .name')
@@ -531,6 +546,204 @@ describe('setup wizard: existing-setup Agent inventory', () => {
     for (const [, config, expected] of AGENT_INVENTORY_CASES) {
       expect(listedAgentNames(agentInventoryFilter(AGENT_INVENTORY_EXAMPLE), config)).toEqual([...expected])
     }
+  })
+})
+
+const AGENT_DELIVERY_UPGRADE_LINK = '(../../docs/migration.md#upgrading-to-per-bot-agent-delivery)'
+const agentDeliveryInventory = (doc: string) => requiredSection(doc, titled(3, 'State directory and config.json'), SKILL_FILE)
+const serverDetection = (doc: string) => requiredSection(doc, titled(3, 'Detect the server state'), SKILL_FILE)
+
+/** Bound a bold state branch inside the heading-scoped detection step. */
+function setupStateBranch(doc: string, label: string): string {
+  const section = serverDetection(doc)
+  const marker = `**${label}:**`
+  const start = section.indexOf(marker)
+  if (start < 0) throw new Error(`${SKILL_FILE}: missing setup branch ${label}`)
+  const end = section.indexOf('**', start + marker.length)
+  return flat(section.slice(start + marker.length, end < 0 ? undefined : end))
+}
+
+function checkUpgradePreparation(doc: string): void {
+  const text = flat(serverDetection(doc))
+  expect(text).toMatch(/Before any edit, identify the installed package's release[\s\S]*`package\.json`[\s\S]*read-only `bun pm ls -g`/)
+  expect(text).toMatch(/verify the running server's release from its startup log and process start identity/)
+  expect(text).toMatch(/Replacing an installed package alone does not prove a running server changed release/)
+  expect(text).toMatch(/resolve unknown version\/state before directing version-dependent edits/)
+  expect(flat(agentDeliveryInventory(doc))).toContain('Missing `agent_delivery` alone does not identify a bridge host')
+  const branch = setupStateBranch(doc, 'Earlier setup preparing an upgrade')
+  expect(branch).toContain('[Upgrading to per-Bot Agent Delivery]' + AGENT_DELIVERY_UPGRADE_LINK)
+  expect(branch).toMatch(/bridge preparation and the coordinated current install/)
+  expect(branch).toMatch(/Operator handles runtime installation and server start\/stop; you never run them/)
+  expect(branch).toMatch(/running bridge[\s\S]*explicit choices[\s\S]*preview\/confirmation[\s\S]*`reload-applied`[\s\S]*applied values before the runbook continues/)
+  // The runbook owns installation order; keep executable and prose copies out.
+  expect(text).not.toMatch(/\b(?:bun|npm) (?:add|install)\b|stop --stop-bots|\binstall the (?:next|current) release\b|\bOperator (?:starts|stops|restarts|installs)\b|\b(?:install|start|run) (?:the )?(?:\d+\.\d+\.\d+ )?bridge\b/i)
+}
+
+function checkCurrentRepair(doc: string): void {
+  const branch = setupStateBranch(doc, 'Existing current-release setup')
+  expect(branch).toMatch(/for each Bot missing a choice, ask for `typed` or `busy_send` and write only `config\.json`/)
+  expect(branch).toMatch(/Confirm on the running current server through Step \d+, then verify `reload-applied`/)
+  expect(branch).toMatch(/each value in `config\.json\.last-applied` and the affected Bots' restored service/)
+  expect(branch).toContain('(../debug-slack-channel-bots/SKILL.md#persona-agent-refused)')
+  expect(branch).toContain('(../../docs/reload.md#what-a-confirmation-applies)')
+  expect(branch).toMatch(/Covered restoration may replace a worker while keeping its Conversation/)
+  expect(branch).not.toMatch(/\bbridge\b/i)
+  const effect = flat(requiredSection(doc, titled(3, 'How the change takes effect'), SKILL_FILE))
+  expect(effect).toMatch(/current-release refusal repair uses the ordinary confirmation below, without installing a bridge/)
+}
+
+function checkSetupAuthority(doc: string): void {
+  const detection = flat(serverDetection(doc))
+  expect(setupStateBranch(doc, 'Current server stopped, record present')).toMatch(/next Operator-managed start uses the last-applied record; disk edits remain pending for a fresh preview and confirmation/)
+  expect(setupStateBranch(doc, 'Fresh install, no record')).toMatch(/first-start case applies/)
+  expect(detection).toMatch(/Saving or restarting alone never confirms an edit on an adopted setup/)
+  expect(detection).toMatch(/never hand-edit its applied record or pending\/apply authority/)
+  expect(detection).toMatch(/change is already pending[\s\S]*tell the operator before adding to it[\s\S]*confirmation applies everything `config\.json` holds at that moment/)
+  const effect = requiredSection(doc, titled(3, 'How the change takes effect'), SKILL_FILE)
+  expect(flat(effect)).toMatch(/confirm only after reviewing all current pending edits, not just Agent Delivery/)
+  expect(flat(effect)).toMatch(/No last-applied record[\s\S]*first `claude-slack-channel-bots start` applies `config\.json` as it stands[\s\S]*operator starts it; you don't/)
+  expect(flat(effect)).toMatch(/Record present, server stopped[\s\S]*next start runs the last-applied configuration[\s\S]*stays pending[\s\S]*read the fresh preview and confirm as above/)
+  const limits = flat(requiredSection(doc, titled(2, 'Constraints'), SKILL_FILE))
+  expect(limits).toContain('NEVER start, stop or restart the server')
+  expect(limits).toMatch(/NEVER write `config\.json\.pending`, `config\.json\.apply` or `config\.json\.last-applied`/)
+  expect(limits).toMatch(/one exception: rename `config\.json\.pending` to `config\.json\.apply` when, and only when, the operator explicitly directs you to/)
+  // A retained prohibition must not hide contradictory advice added beside it.
+  const advice = sentenceUnits(serverDetection(doc) + '\n\n' + effect)
+    .filter(sentence => !/\b(?:never|does not|do not|don't)\b/i.test(sentence))
+  expect(advice.filter(sentence => /\b(?:sav(?:e|ing)|restart(?:ing)?)\b[^.]*\bconfirms?\b/i.test(sentence))).toEqual([])
+}
+
+describe('setup wizard: per-Bot Agent Delivery', () => {
+  test('asks for a choice and explains both values apart from channel delivery', () => {
+    const text = flat(personaStep(skill, 'Agent Delivery'))
+    expect(text).toMatch(/ask[^.]*choose[^.]*Agent Delivery/i)
+    for (const value of AGENT_DELIVERY_VALUES) expect(text).toContain(code('"' + value + '"'))
+    expect(text).toContain('Busy Send holds messages and hands them over when the Bot is ready')
+    expect(text).toContain('Typed types them in as a person would')
+    expect(text).toContain('needed where Busy Send is refused, such as the InferenceHub/Bedrock endpoint')
+    expect(text).toMatch(/neither[^.]*suggested[^.]*defaulted[^.]*recommended[^.]*pre-selected/i)
+    // Remove the prohibition, then catch positive default/recommendation wording.
+    const instructions = text.replace(/[^.]*neither[^.]*\./i, '')
+    expect(instructions).not.toMatch(/\b(?:default|recommend\w*|suggest\w*|pre-select\w*)\b/i)
+    expect(text).toContain("channel's `delivery`")
+    for (const value of DELIVERY_MODES) expect(text).toContain(code(value))
+    const titles = headings(addPersona()).map(h => h.text)
+    expect(titles.findIndex(t => titled(4, 'Agent Delivery').test(t)))
+      .toBeLessThan(titles.findIndex(t => titled(4, 'Declare the persona').test(t)))
+  })
+
+  test('the declared entry writes the Operator choice without pre-selecting either value', () => {
+    const section = personaStep(skill, 'Declare the persona')
+    expect(flat(section)).toMatch(/replace[^.]*`agent_delivery`[^.]*choice[^.]*Agent Delivery/i)
+    const entries = splitFences(section).blocks.filter(block => block.info === 'json')
+      .map(block => JSON.parse(block.body) as Record<string, unknown>)
+    expect(entries.length).toBeGreaterThan(0)
+    for (const entry of entries) {
+      expect(entry.agent_delivery).toBe('<chosen Agent Delivery>')
+      expect(sharedEntryProblems(entry)).toEqual([])
+    }
+  })
+
+  test('existing setups inventory every missing declaration before state-dependent edits', () => {
+    const section = agentDeliveryInventory(skill)
+    const text = flat(section)
+    expect(text).toContain('[Upgrading to per-Bot Agent Delivery]' + AGENT_DELIVERY_UPGRADE_LINK)
+    expect(brokenRepoLinks(section)).toEqual([])
+    expect(text).toMatch(/list every Claude Bot whose entry has no `agent_delivery`/i)
+    for (const value of AGENT_DELIVERY_VALUES) expect(text).toContain(code('"agent_delivery": "' + value + '"'))
+    expect(text).toMatch(/Operator's choice per Bot/i)
+    expect(text).toMatch(/neither value preselected/i)
+    expect(text).toMatch(/if none are missing[^.]*say so/i)
+    expect(text).toMatch(/For bridge preparation, make these edits only on the running bridge; for current-release repair, use the running current server/)
+    const detection = sectionRange(skill, titled(3, 'Detect the server state'))!
+    const migrationLinkLine = skill.slice(0, skill.indexOf(AGENT_DELIVERY_UPGRADE_LINK)).split('\n').length - 1
+    expect(migrationLinkLine).toBeLessThan(detection.start)
+  })
+
+  test('old state-directory checks are repeated after an Operator-managed move', () => {
+    const state = flat(agentDeliveryInventory(skill))
+    const detection = flat(serverDetection(skill))
+    expect(state).toMatch(/Locate the existing configuration below, then identify the installed and running release and server state in Step \d+ before any edit/)
+    expect(state).toContain('Use that old directory for the read-only checks in Step 3')
+    expect(detection).toContain('use that directory as `STATE_DIR` in the checks below')
+    expect(detection).toContain('locate the configuration again and repeat the server/record/pending checks above before any edit')
+    expect(state + detection).not.toMatch(/before (?:following )?any start instruction/i)
+  })
+
+  test.each([
+    ['earlier-release preparation links the upgrade after read-only release identification', checkUpgradePreparation],
+    ['current-release repair confirms on current CSCB and verifies restored service', checkCurrentRepair],
+    ['stopped adopted setups and fresh installs retain distinct confirmation authority', checkSetupAuthority],
+  ] as const)('%s', (_label, check) => check(skill))
+
+  test('the missing/old AD remedy links the current joint install without installing it', () => {
+    const section = flat(requiredSection(skill, titled(3, 'Verify agent-director is installed'), SKILL_FILE))
+    expect(section).toContain(`agent-director ${AGENT_DELIVERY_VERSION} or later for server start`)
+    expect(section).toContain('[Upgrading to per-Bot Agent Delivery]' + AGENT_DELIVERY_UPGRADE_LINK)
+    expect(section).toContain('`install-cscb` skill')
+    expect(section).toContain('A successful check with a note still does not admit server start')
+    expect(section).toContain('Phase 1 pointers describe historical prerequisites')
+    expect(section).toContain('This wizard changes nothing in either runtime installation')
+    expect(section).not.toMatch(/\b(?:bun|npm) (?:add|install)\b|curl\b/)
+  })
+
+  test.each([
+    ['installed release evidence', checkUpgradePreparation, /Before any edit, identify the installed package's release[\s\S]*?before directing version-dependent edits\./, ''],
+    ['missing choice is not bridge evidence', checkUpgradePreparation, /Missing `agent_delivery`\s+alone does not identify a bridge host\./, ''],
+    ['earlier-release upgrade referral', checkUpgradePreparation, /\[Upgrading to per-Bot Agent Delivery\]\([^)]*\)/g, 'the old instructions'],
+    ['bridge preparation applied-outcome verification', checkUpgradePreparation, /verifying\s+`reload-applied` and the applied values before the runbook continues/, 'continuing immediately'],
+    ['bridge-only current repair', checkCurrentRepair, /Confirm on the running\s+current server/, 'Confirm only on the running bridge'],
+    ['copied install/start/confirm/install sequence', checkUpgradePreparation, /do not duplicate\s+its installation sequence here\./, 'Install the bridge, start the bridge, confirm its preview, then install the current release.'],
+    ['current repair applied-value verification', checkCurrentRepair, /each value in\s+`config\.json\.last-applied`/, 'the edited input'],
+    ['current repair restored-service verification', checkCurrentRepair, /and the affected Bots' restored service/, ''],
+    ['Conversation kept during restoration', checkCurrentRepair, /while keeping its Conversation/, 'with a fresh Conversation'],
+    ['stopped adopted setup requires confirmation', checkSetupAuthority, /disk edits remain pending for a fresh preview\s+and confirmation/, 'disk edits apply automatically'],
+    ['fresh-install first-start scope', checkSetupAuthority, /\*\*No last-applied record\*\* \(a fresh install\)/, '**Any stopped server**'],
+    ['saving confirms', checkSetupAuthority, /Saving or restarting alone never confirms/, 'Saving alone confirms'],
+    ['restarting confirms', checkSetupAuthority, /Saving or restarting alone never confirms/, 'Restarting alone confirms'],
+    ['applied-record editing', checkSetupAuthority, /never hand-edit its applied record or pending\/apply authority/, 'hand-edit its applied record to apply the change'],
+    ['all pending edits require review', checkSetupAuthority, /confirm only after reviewing all current\s+pending edits, not just Agent Delivery/, 'confirm only Agent Delivery'],
+    ['explicit rename authority', checkSetupAuthority, /when, and only when, the operator explicitly directs\s+you to/, 'whenever convenient'],
+  ] as const)('self-check: rejects %s', (_label, check, from, to) => {
+    const edited = skill.replace(from, to)
+    expect(edited).not.toBe(skill)
+    expect(() => check(edited)).toThrow()
+  })
+
+  test.each([
+    ['current bridge instruction', checkCurrentRepair, 'Existing current-release setup', 'Before any edit, start the bridge.'],
+    ['save as confirmation', checkSetupAuthority, 'Current server stopped, record present', 'Saving alone confirms the pending edit.'],
+    ['restart as confirmation', checkSetupAuthority, 'Current server stopped, record present', 'Restarting alone confirms the pending edit.'],
+  ] as const)('self-check: retained safe wording cannot hide appended %s', (_label, check, branch, advice) => {
+    const marker = `**${branch}:**`
+    const edited = skill.replace(marker, marker + ' ' + advice)
+    expect(edited).not.toBe(skill)
+    expect(() => check(edited)).toThrow()
+  })
+
+  test.each([
+    ['all missing', [{ name: 'alpha' }, { name: 'bravo' }], ['alpha', 'bravo']],
+    ['mixed', [{ name: 'alpha', agent_delivery: 'typed' }, { name: 'bravo' },
+      { name: 'charlie', agent_delivery: 'busy_send' }, { name: 'delta', agent_delivery: null },
+      { name: 'echo', agent_delivery: '' }, { name: 'foxtrot', agent_delivery: 'unsupported' }], ['bravo']],
+    ['none missing', [{ name: 'alpha', agent_delivery: 'typed' }], []],
+  ] as const)('the shipped read-only inventory lists %s', (_label, personas, expected) => {
+    // Extract just the filter; never run a shell block or open its config path.
+    const commands = splitFences(agentDeliveryInventory(skill)).blocks.flatMap(block => block.body.split('\n'))
+      .filter(line => line.startsWith('jq -r '))
+    expect(commands).toHaveLength(1)
+    const match = /^jq -r '([^'\n]+)' "\$STATE_DIR\/config\.json"$/.exec(commands[0])
+    expect(match).not.toBeNull()
+    const home = mkdtempSync(resolve(tmpdir(), 'agent-delivery-inventory-'))
+    try {
+      const result = spawnSync('jq', ['-r', match![1]], {
+        input: JSON.stringify({ personas }), encoding: 'utf8', timeout: 5000,
+        env: hostSafeChildEnv(home, { tools: ['jq'] }),
+      })
+      assertNoLeak(result)
+      expect(result.status).toBe(0)
+      expect(result.stdout.trimEnd().split('\n').filter(Boolean)).toEqual([...expected])
+    } finally { rmSync(home, { recursive: true, force: true }) }
   })
 })
 const SETUP_RECORD_STATES = {

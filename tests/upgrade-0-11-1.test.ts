@@ -411,15 +411,17 @@ interface PlacedFixture {
 
 /**
  * Stage an explicitly adapted current-release working copy. The frozen 0.11.1
- * input remains unchanged; these cases protect unrelated strict-mode behavior,
- * not admission of an unchanged historical file. Write the adapted config, and each persona's credentials file (fake tokens)
+ * input, its bytes and SHA-256 pins remain unchanged; these cases protect
+ * unrelated strict-mode behavior, not admission of an unchanged historical file.
+ * The adaptation adds only the declarations a running Claude Bot requires: its
+ * `agent` and its Claude-only `agent_delivery`. Write the adapted config, and each persona's credentials file (fake tokens)
  * and working directory at the fixture's paths. The harness's file helpers
  * resolve a relative path against its root, so each `~/` path is expanded
  * under `h.home` first.
  */
 function currentReleaseInput(fixture: UpgradeFixture) {
   const input = structuredClone(fixture.input)
-  return { ...input, personas: input.personas.map(p => ({ ...p, agent: 'claude' })) }
+  return { ...input, personas: input.personas.map(p => ({ ...p, agent: 'claude', agent_delivery: 'busy_send' })) }
 }
 function currentReleaseBytes(fixture: UpgradeFixture): Buffer {
   return Buffer.from(JSON.stringify(currentReleaseInput(fixture), null, 2) + '\n')

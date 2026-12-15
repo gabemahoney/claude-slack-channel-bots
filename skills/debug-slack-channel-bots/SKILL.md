@@ -143,7 +143,7 @@ Whoever runs this skill (the operator, or a Claude session acting for one):
    start-time check failed, most often the agent-director startup gate
    (agent-director missing, too old or unreachable). Those failures are also
    recorded in `startup-errors.log`: read its latest lines and fix what they
-   name. An agent-director binary refused as too old or below CSCB's Phase 1
+   name. An agent-director binary refused as too old or below either CSCB
    floor is covered under
    [The server refuses the agent-director binary at start](#the-server-refuses-the-agent-director-binary-at-start);
    for a missing or unreachable agent-director, the `install-cscb` skill
@@ -511,21 +511,21 @@ no recovery outcome. See [Message saved after retry](#message-saved-after-retry)
 ### `message-received`
 
 - **Line:** `[slack] message-received: persona="<name>" (key=<key>) source=<source> chat_id="<chat>" ts="<ts>" sender_id="<sender>"`
-- **Meaning:** The item was durably stored. It remains queued until its transcript confirms delivery or an [operator durably abandons it](#abandoning-a-stuck-head); abandonment is not a delivery receipt. A failed sibling store can still withhold the aggregate Slack envelope acknowledgement.
+- **Meaning:** The item was durably stored and remains queued until all parts complete or an [operator durably abandons it](#abandoning-a-stuck-head). Typed completion uses transcript receipts; Busy Send uses each part's own completing agent-director Result. Abandonment is not a delivery receipt; a failed sibling store can still withhold the aggregate Slack envelope acknowledgement.
 - **Cause:** An incoming Slack message, injected message or scheduled fire was accepted. Injected sources show sender instead of chat_id.
-- **Fix:** No action is needed. Accepted Slack work requests the persona's queued reaction in force: its own `queued_ack_reaction`, else the top-level one (default `beehive`), and none when that is `false`; find the corresponding message-delivered line to confirm take-in. See [Acknowledgement reaction missing or stuck](#symptom-acknowledgement-reaction-missing-or-stuck) if feedback is absent.
+- **Fix:** No action is needed. Accepted Slack work requests the persona's queued reaction in force: its own `queued_ack_reaction`, else the top-level one (default `beehive`), and none when that is `false`; find the corresponding message-delivered line to confirm durable completion. See [Acknowledgement reaction missing or stuck](#symptom-acknowledgement-reaction-missing-or-stuck) if feedback is absent.
 
 ### `message-delivered`
 
 - **Line:** `[slack] message-delivered: persona="<name>" (key=<key>) source=<source> chat_id="<chat>" ts="<ts>" sender_id="<sender>" at=<time> wait_ms=<ms>`
-- **Meaning:** All parts have transcript receipts and the final delivery record is durable. The next item can proceed.
-- **Cause:** The bot took in the typed message; a successful typing call alone does not produce this line.
+- **Meaning:** All parts have durable delivery records, backed by transcript receipts for Typed or each part's own completing agent-director Result for Busy Send. Whole-item feedback follows those durable part completions. Typed can then advance; Busy Send successors may already be submitted.
+- **Cause:** Each part's transport-specific confirmation was durably recorded. A successful typing call or non-Final Busy Send Result alone does not produce this line.
 - **Fix:** No action is needed. For Slack work, this persona removes its original queued reaction before adding its delivered reaction in force: its own `ack_reaction`, else the top-level one (default `spinthinking`), unless a tracked successful reply or reaction suppresses it. When that is `false`, nothing is added or removed at delivery, and any queued reaction showing stays until the persona's first successful reply or reaction. A failed queued removal can leave queued visible even after delivery; see [Acknowledgement reaction missing or stuck](#symptom-acknowledgement-reaction-missing-or-stuck).
 
 ### `message-abandoned`
 
 - **Line:** `[slack] message-abandoned: persona="<name>" (key=<key>) source=<slack|reaction> chat_id="<chat>" ts="<ts>" sender_id="<sender>" at=<time>`. For interject/cron: `[slack] message-abandoned: persona="<name>" (key=<key>) source=<interject|cron> sender="<sender>" ts="<ts>" sender_id="<sender>" at=<time>`.
-- **Meaning:** The operator stopped delivery of this item. Its text and history are kept permanently, but it is no longer queued for delivery.
+- **Meaning:** The operator stopped CSCB's delivery of this item. Its text and history are kept permanently, but it is no longer queued locally. For any covered item agent-director holds or whose admission is unknown, that copy may still arrive; CSCB will not retype it.
 
   The configured persona name is preserved; other identity fields are sanitized. Thread-selected Slack items also carry `via=thread` after `sender_id`.
 - **Cause:** An explicit operator abandonment was saved. This is not a delivery receipt or automatic expiry.
@@ -561,9 +561,10 @@ evidence may no longer qualify after restart.
 ### `delivery-stuck`
 
 - **Line:** `[slack] delivery-stuck: persona="<name>" (key=<key>) source=<source> chat_id="<chat>" ts="<ts>" sender_id="<sender>" reason=<reason> age_ms=<ms>`
-- **Meaning:** The message CSCB is delivering has waited over five minutes in a reportable blocked state. That is usually the oldest waiting message; if an earlier held thread reply is released while a later message is already being delivered, it is that later message until it is confirmed or [durably abandoned by the operator](#abandoning-a-stuck-head) (see [Delivery notices](#delivery-notices)).
-- **Cause:** The reason identifies the current obstacle to typing or confirming that message. `chat_id`, `ts`, `sender_id` and `age_ms` are all that message's.
-- **Fix:** Follow the matching reason under **Delivery stuck** below. Nothing behind it skips ahead automatically; [operator abandonment](#abandoning-a-stuck-head) is the last resort for an undeliverable head.
+- **Covered hold:** With `reason=covered-held`, the onset line appends `ad_wait=<wait>` after `age_ms`; the wait comes from that Head's agent-director delivery outcome, including `turn_running`, or `none`/`unknown`. A thrown error instead logs `reason=error error_class=<class> age_ms=<ms>`. See [Delivery stuck](#delivery-stuck-1) for reasons and recovery.
+- **Meaning:** The first open message in queue order (the Head) has made no delivery progress for 300 seconds. The Head can differ from the item currently being typed; unresolved Memory Holds and closed items are excluded, while blocked items and unresolved Post Holds remain eligible.
+- **Cause:** The engine wait, safe detail or error class identifies the current obstacle. `chat_id`, `ts`, `sender_id` and `age_ms` belong to the Head; age is context, not the stall timer. A new durable delivered part anywhere in this persona's queue, or the Head closing, ends the Stall; changing waits or repeated errors do not.
+- **Fix:** Follow the matching reason under **Delivery stuck** below. A blocking item stops new submissions past it; already-submitted covered successors still reconcile their own Results and can complete. [Operator abandonment](#abandoning-a-stuck-head) is the last resort for an undeliverable head.
 
 ### `queue-record-unreadable`
 
@@ -644,10 +645,10 @@ evidence may no longer qualify after restart.
 - **Meaning:** This persona remains configured but is not up. Startup reporting occurs once per refused persona per process start: one normal diagnostic and one non-fatal `startup-errors.log` record with the same full message. The record is also copied to stderr, so the daemon's `server.log` contains both the normal diagnostic and that copy.
 
   A confirmed supported-to-refused service change logs the same diagnostic after closing service, with no additional startup-error record. It posts nothing to Slack and does not repeat the diagnostic through bring-up retries. Other supported personas continue; an all-refused configuration starts with none up.
-- **Cause:** The persona’s `agent` key is missing or its value is unsupported. This is separate from a credentials, directory or Slack failure; the refused persona never enters those bring-up checks.
-- **Fix:** Declare exact `"agent": "claude"` or `"agent": "codex"` on that persona, then review and [confirm the pending change](#confirming-a-pending-change). Read the matching reason under [Persona entries](#persona-entries); do not kill its instance or delete its row to fix the declaration.
+- **Cause:** The persona’s `agent` is missing or unsupported, or its Claude `agent_delivery` is missing or invalid. These refusals are separate from credentials, directory or Slack failures; the refused persona never enters those bring-up checks. Claude delivery settings on a supported Codex entry instead reject the whole file.
+- **Fix:** Follow the safe reason under [Persona entries](#persona-entries): declare exact `"agent": "claude"` or `"agent": "codex"`; a Claude persona also needs its own valid `agent_delivery`. Codex omits delivery and timing. Review and [confirm the pending change](#confirming-a-pending-change); do not kill its instance or delete its row to fix the declaration.
 
-  With identity unchanged, refusal preserves its session, queued work, Thread Memory and saved channel choices; `/interject` and cron can still queue for it.
+  With identity unchanged, refusal preserves its session, queued work, Thread Memory and saved channel choices; `/interject` and cron can still queue for it. Its old-life hold survives ordinary, startup and sibling sweeps until evidence is authorized for that exact old life; protected startup holds remain. See [the hold contract](../../docs/architecture.md#the-old-life-hold) for the resulting delay in its end log and directory release.
 
   Removing the entry, destructively editing its identity or changing its key follows ordinary retirement instead (see [Pending changes](#pending-changes)).
 
@@ -1591,6 +1592,10 @@ credentials workflow, never these requests or chat.
   resolved before fresh-assignment mode and dry-run checks.
   1. Session/access failures include:
      - `Tool "set_channel_delivery" refused: this session is not matched to a persona.`
+       A call made while its new session is still being matched first waits
+       up to 15 seconds for that session to map. The same refusal is returned
+       if the wait expires, matching is refused or the session is no longer
+       current; no channel delivery is changed by that refused call.
      - `Tool "set_channel_delivery" refused: persona key=<key> is not an applied persona.`
      - `Tool "set_channel_delivery" refused for persona "<name>" (key=<key>): this request cannot access or change channel delivery.`
        (an attempt lookup that found the session inactive or the request invalid).
@@ -2112,7 +2117,8 @@ down, report it as a bug, with the persona's lines.
 
 ## Delivery notices
 
-Ordinary new notices go to the persona's destination under its Slack identity,
+Ordinary new notices go to the persona's notification destination (its
+`permission_prompts` channel, or its DM with `dm.contact`) under its Slack identity,
 never to the conversation that sent the message merely because it was the source.
 [Storage-warning recovery](#message-saved-after-retry) keeps the edit and its one
 fallback in the warning's original channel or DM, even after a destination change
@@ -2123,10 +2129,12 @@ An explicit operator abandonment also attempts its
 conversation/thread; interject/cron notices use the normal destination. These
 notices carry no message text.
 
-Accepted items never expire automatically: every source shares the
-persona's strict FIFO queue, with one item in flight until all parts complete
-unless the operator [abandons an undeliverable head](#abandoning-a-stuck-head).
-A blocked head holds every later item.
+Accepted items never expire automatically. Every source shares the persona's
+queue. Typed keeps one item in flight until all parts complete; Busy Send
+submits queued parts in order once earlier submissions' acceptance is proven,
+without waiting for their delivery. A block stops new successors; already-held
+items still reconcile. Reaction Notice exclusion and withdrawal cannot recall
+submitted work. See [operator abandonment](#abandoning-a-stuck-head).
 
 Uncovered delivery reads receipts and agent-director state before guarded
 recovery Enter or retype with backoff, including after an ordinary restart.
@@ -2316,7 +2324,9 @@ If the configured name is unavailable, the notice uses `persona=<key>`.
 Keep the queue and inspect the persona's `server.log` lines before any recovery.
 For an `unknown` lookup on a ready covered persona, CSCB first repeats the
 same caller/request pair, target and exact text, up to five times per pair
-per process. Only dispatched repeats count; local scheduling/client failures
+per process. Earlier Pairs must be Proven; a later Proven or durably completed
+Pair forbids repeating the unknown Pair and holds it for operator review.
+Only dispatched repeats count; local scheduling/client failures
 spend no slot and produce no repeating info line. After each failed repeat
 completes, uncertain replies and safe capacity/coverage refusals wait
 5/10/20/40/60 seconds, then look up again before another repeat.
@@ -2337,40 +2347,67 @@ a message whose outcome is unknown.
 
 | Log text or AD outcome | Meaning and next step |
 |---|---|
-| `covered delivery requires AD E2 client getDelivery` | The bundled `agent-director@0.18.8` client cannot deliver to covered instances. Hold delivery until a matching client is supplied and validated; an already-submitted pair stays lookup-only after its no-resend warning, even after client restoration. See [Compatibility](../../docs/agent-director.md#delivery-and-reconnect-compatibility). |
+| `covered delivery requires AD E2 client getDelivery` | The installed client lacks `getDelivery`; the bundled `agent-director@0.19.1` provides it. Restore the supported client; an already-submitted pair stays lookup-only after its no-resend warning, even after client restoration. See [Compatibility](../../docs/agent-director.md#delivery-and-reconnect-compatibility). |
 | Non-Final `held`, `queued`, `sent_unconfirmed` | AD still owns the outcome. CSCB polls without a second send. |
+| `covered-delivery-held: request=<delivery_request_id> class=<class> reason=<reason> wait_reason=<wait.reason>` | Info: AD still holds the message; CSCB is waiting on AD custody. `class` is the AD outcome class, `reason` its outcome reason, and `wait_reason` its current wait reason (`none` when absent). If the hold persists after resume without native take-in, escalate to AD with the request ID and instance ID (`cscb_<key>`). |
 | `route_unavailable: requesting conditional covered reconnect` | AD retains the message while CSCB requests conditional pause and resume, even with MCP connected. Busy refusals retry; successful recovery runs once for that held delivery. It is not death evidence and never authorizes resending. |
 | `conditional pause refused (cause=<cause>, count=<n>); reconnect deferred; retry in <ms>ms; queued messages kept` | Reconnect keeps retrying after its fifth-refusal notice; it has no refusal exhaustion bound. This differs from the exhausted same-pair resends below. See [Repeated conditional-pause refusals](#repeated-conditional-pause-refusals). |
 | `lookup-unknown: repeating the same pair (n/5)` | One info line per dispatched repeat, with the request ID and no text. Local pre-dispatch failures do not count. CSCB repeats only the original pair and bytes after a fresh lookup and covered capability check. Wait for recovery; do not duplicate the message. |
-| `lookup-unknown: same-pair repeat limit reached; holding for operator` | Five repeats were used. One warning is posted; CSCB keeps the head and looks up every 60 seconds. Preserve the queue and report the lines if the hold persists. |
+| `lookup-unknown: same-pair repeat limit reached; holding for operator` | Five repeats were used. One warning is posted; CSCB keeps the item and looks up every 60 seconds. Preserve the queue and report the lines if the hold persists. |
 | `lookup-unknown: outcome unknown; automatic resend forbidden` | The row was read as uncovered, or fixed text is unavailable. CSCB posts the warning once, exhausts that pair's repeat authority for this process and looks up every 60 seconds. Coverage returning permits no more repeats; a late found outcome can still complete. |
 | `lookup-retention_expired` | Lookup retention expired. CSCB keeps its existing warning and lookup-only checks every 60 seconds. |
 | `cant_send:…: same-pair repeat refused; original outcome unknown` | A safe capacity/coverage refusal of a repeat consumes its budget and backs off. It does not prove that the original submission was refused and permits no new ID or raw-key fallback. |
 | `cant_send:…`, `final-…`, or `CSCB bug: malformed covered …` | The attempt is retained as blocked. Report repair-required or malformed calls with the log lines; unchanged retries are disabled. |
-| `unresolved legacy input` or `damaged-submission` | Previous input or submission identity is uncertain. Keep the journal and any quarantine file for investigation; do not replay it. |
+| `unresolved legacy input: covered delivery held for operator review seq=<seq> ts=<ts>` and `covered-legacy-held: persona=<key> seq=<seq> ts=<ts> branch=<branch>` | The branch is `no-session`, `no-observed-later-launch`, `receipt-unreadable`, `unknown-outcome` or `custody-block`, logged once per head and branch. `no-observed-later-launch` means CSCB has no saved later-launch evidence for this row and conversation; it keeps the message and rechecks, including after a server restart. Evidence is either a full pending-row observation or CSCB's successful resume of a previously read row, with that resume call starting after the send and the current row still matching. A status timestamp or waiting/working alone cannot grant that evidence. A server restart preserves saved evidence; without it the hold continues. CSCB holds a typed send only while its receipt cannot be decided or its outcome is unknown. An undecided receipt (missing, unreadable, malformed or unfinished conversation, missing session, or no later launch) is checked again; its notice says CSCB keeps the queued message and checks it again. Once Busy Send is running in a launch started after the typed send, CSCB keeps checking the undecided receipt; as soon as a check decides it, CSCB records delivery or resends once itself, without another restart or Operator action. A read can miss a late take-in by a previous process, so this receipt-based recovery can still duplicate a message. Only an unknown outcome, including retained input-custody uncertainty, needs the Operator; that notice says CSCB will not resend automatically. Keep journal/quarantine files and follow [Held legacy input](../../docs/troubleshooting.md#held-legacy-input) for the human terminal/draft check and recovery. Both notices name the Slack ts, carry the human-only footer and name no operator command. Once the covered row is observed, an input hold or lack of readiness to send does not suppress this notice. A plain send to another known session, with no unknown outcome or input-custody block, is released into covered delivery at the new Launch. |
+| `damaged-submission` | The submission identity is uncertain. Keep the journal and any quarantine file for investigation; do not replay it. |
+
+The held info line has the prefix `[slack] delivery persona=<key>: ` and logs
+once per caller/request pair for each distinct `(class, reason, wait_reason)`
+until that Pair completes or is retired; forget or process restart also resets
+deduplication, while a target change does not. Field characters outside `[A-Za-z0-9_./:-]` become literal
+`\uXXXX` escapes. For `route_unavailable`, it precedes the reconnect line.
+
+Routine Held polling looks up only the oldest unresolved Pair, in submission
+order, at one-second spacing. Its latest non-Final wait is `adWait`; it may
+belong to a different item from the *Delivery stuck* Head. Recovery after
+restart, observed Conversation/coverage changes and safe-resend audits may
+inspect later Pairs. Each completion still requires its own Final and follows
+Pair order; a batch drains without a one-second delay between its completions.
 
 Final `delivered_confirmed`, or Final `sent_unconfirmed` with
-`handed_over_not_proven` / `wait_turn_raced`, completes CSCB's hand-over and
-advances the queue after it is saved. This does not confirm a Slack reply.
+`handed_over_not_proven` / `wait_turn_raced`, records delivery and
+advances the queue after it is saved. Completion proves neither agent take-in
+nor a Slack reply; CSCB never resends that Message. A kill, agent crash/OOM,
+host restart or plain pause during a hand-over can still lose a
+Message recorded delivered. The `wait_turn_raced` info line reports that
+uncertainty; see [Other lines you may see](#other-lines-you-may-see).
 Final `not_started` permits a new send only when AD explicitly says it is
-safe with a new ID. Safe capacity refusals back off; other refusals block.
+safe with a new ID. CSCB audits later Pairs, retires their `not_started`
+attempts and waits 60 seconds before resending in queue order. Safe capacity
+refusals back off; other refusals block. A legacy Typed send blocks successors
+while its receipt is undecided or its outcome is unknown. Once Busy Send runs
+in a launch started after the typed send, CSCB keeps checking the undecided
+receipt. A check that decides it records delivery or resends once, without
+another restart or Operator action. Only an unknown outcome needs the Operator; see
+[Held legacy input](../../docs/troubleshooting.md#held-legacy-input), including
+the residual duplicate risk of a late take-in absent from the receipt read.
 
 Covered reply reminders wait for AD's `delivery.awaiting_turn_start` to be
 zero as well as the normal working-to-waiting observation. Missing data is
 not zero. Once a release with `submitted` and `submission-blocked` queue
 records has run, going back to an older CSCB is unsupported.
 
-*Delivery stuck* and *Messages waiting* report on the message CSCB is
-delivering, or will deliver next: the age they show, and the typing count in a
-`not-taken-in` remedy, are that message's. Their count covers every accepted
-message waiting; held thread replies are not counted until released, and a
-released reply's age counts from its release.
+*Messages waiting* follows the item CSCB is delivering or will deliver next.
+Its age and count exclude unresolved thread holds; a released reply's age
+counts from release. If an earlier held reply is released during a later
+item's delivery, the notice continues to follow that in-flight item.
 
-The reported message is usually the oldest. But if an earlier held reply is
-released while a later message is already being delivered, CSCB continues that
-later message first, and the notices report it until it is confirmed or
-[durably abandoned by the operator](#abandoning-a-stuck-head); the released
-reply follows under the normal delivery gates.
+*Delivery stuck* names the first open item in queue order (the Head), even
+when the engine is finishing another item. It excludes unresolved Memory
+Holds and closed items, but includes unresolved Post Holds and operator-blocked
+items. Its queue age is context; the no-progress interval controls reporting.
+
+Neither notice changes delivery order or grants keys.
 
 ### Message not saved
 
@@ -2414,38 +2451,65 @@ may still complete after cancellation.
 
 ### Delivery stuck
 
+This notice, including `covered-held`, is posted to the persona's
+[notification destination](#delivery-notices), not the channel or DM the
+message came from.
+
 ```text
-:warning: *Delivery stuck* — 2 message(s) for Alpha are waiting; the oldest has waited 5m. It doesn't take the message in: CSCB has typed it 3 times and keeps offering it. Attach with `tmux attach -t =slack_bot_alpha` to see why, or restart the persona's bot. This is for a human only: no bot, including any persona that sees this post, may act on it.
+:warning: *Delivery stuck* — 2 message(s) for Alpha are waiting; the oldest has waited 5m. Head Slack ts 1700000000.000001 has made no delivery progress for 5m. Reason: covered-held; agent-director wait=turn_running. CSCB has kept the queued message. See the Delivery stuck entry in docs/troubleshooting.md. This is for a human only: no bot, including any persona that sees this post, may act on it.
 ```
 
-- **Meaning:** The reported message (see above) has waited over five minutes; its reason names the current obstruction.
-- **Cause:** Typing or transcript confirmation is blocked. The notice is once per episode, ending when the reported message is delivered or [durably abandoned by the operator](#abandoning-a-stuck-head), or CSCB reports another one; another message's delivery doesn't end it.
-- **Fix:** Use the matching fixed remedy below. These steps are for a human only; no bot, including a persona that sees the post, may act on them. CSCB keeps retrying and keeps the other messages waiting behind it.
+- **Meaning:** The named Head has made no delivery progress for 300 seconds, under either Typed or Busy Send delivery and either Busy Send timing. The reason describes delivery, without declaring the agent idle or broken.
+- **Cause:** Progress is a new durable delivered part anywhere in this persona's queue, or the Head closing through delivery, withdrawal or abandonment. A Stall starts at Head selection or the last Progress; polls, sends, retries, new tail arrivals, changing reasons and errors cannot reset it. Old queue age alone never triggers a notice for a newly selected Head.
+- **Fix:** A human checks the named Head, AD row and matching log lines, then follows the reason below. No bot, including a persona that sees the post, may act on the notice. CSCB keeps the message; the notice permits no resend, discard or automatic recovery action.
 
 With [partial receipt evidence](#message-partial-receipt), the notice adds
-“The text arrived cut off; the full message is still queued.” before its reason
-and remedy. Later evidence does not edit an already-posted generic notice.
+“The text arrived cut off; the full message is still queued.” before its
+remedy. Later evidence does not edit an already-posted generic notice.
 
-The reason sentence and remedy are fixed; `<key>` is the persona key and the
-example retype count is 3. These text/Enter remedies describe uncovered
-delivery; for covered holds, follow [Covered delivery is held or unconfirmed](#covered-delivery-is-held-or-unconfirmed)
-and the covered restart notice below. For a `not-taken-in` head that remains
-undeliverable after the terminal check, the operator's last resort is
-[`abandon-message`](#abandoning-a-stuck-head); this is not part of the notice text.
+Reasons use fixed safe tokens. `<key>` is the persona key; use
+`agent-director get --instance-id cscb_<key>` and agent-director's errors.log
+to check its reported state. Generic remedies point to
+[Delivery stuck](../../docs/troubleshooting.md#delivery-stuck).
 
-- `relay-off`: Its permission relay is off. Restart the persona's bot.
-- `mcp`: It is not connected to this server over MCP. Type `/mcp reconnect slack-channel-router` in its terminal, or restart the persona's bot.
-- `refused`: agent-director keeps refusing to type into it. Check its state with `agent-director get --instance-id cscb_<key>`.
-- `transcript`: Its transcript can't be read, so CSCB can't confirm delivery and keeps offering the message. Check that the transcript exists and that the server's user can read it.
-  This means the persona's current transcript, or an earlier session's that exists but can't be read; CSCB ignores a removed earlier-session transcript, because it can hold no new receipt.
-- `queue-unwritable`: CSCB can't write its queue file, so it types nothing more for this persona until it can. Check the server's disk.
-- `not-taken-in`: It doesn't take the message in: CSCB has typed it 3 times and keeps offering it. Attach with `tmux attach -t =slack_bot_<key>` to see why, or restart the persona's bot.
-- `dialog-hold`: agent-director won't type into it until it can prove an answered permission prompt is gone. A Codex subagent's denied prompt stays held until the bot ends; from agent-director 0.18 a Claude subagent's clears when that subagent stops. Restart the persona's bot.
+| Reason | Cause and safe recovery |
+|---|---|
+| `relay-off` | Its permission relay is off. Restart the persona's bot. |
+| `mcp` | It is not connected to this server over MCP. Type `/mcp reconnect slack-channel-router` in its terminal, or restart the persona's bot. This text/Enter remedy is for Typed delivery; covered recovery follows [the covered entry](#covered-delivery-is-held-or-unconfirmed). |
+| `not-now` | The `refused` remedy: agent-director keeps refusing to type into it. Check its state with `agent-director get --instance-id cscb_<key>`. |
+| `transcript-unreadable` | The `transcript` remedy: Its transcript can't be read, so CSCB can't confirm delivery and keeps offering the message. Check that the transcript exists and that the server's user can read it. This includes the current or an existing earlier-session transcript; a removed earlier transcript is ignored because it cannot gain a new receipt. |
+| `queue-unwritable` | CSCB can't write its queue file, so it types nothing more for this persona until it can. Check the server's disk. |
+| `receipt`, `backoff` | CSCB lacks full receipt, or is spacing retries. After an unconfirmed retype, the `not-taken-in` remedy (example count 3) is: It doesn't take the message in: CSCB has typed it 3 times and keeps offering it. Attach with `tmux attach -t =slack_bot_<key>` to see why, or restart the persona's bot. Before a retype the neutral remedy applies. |
+| `dialog-hold` | agent-director won't type into it until it can prove an answered permission prompt is gone. A Codex subagent's denied prompt stays held until the bot ends; from agent-director 0.18 a Claude subagent's clears when that subagent stops. Restart the persona's bot. |
+| `covered-held; agent-director wait=<wait>` | AD has not reported final delivery, or CSCB is not ready to submit. Only a `waiting` row with `readiness_unknown`, `handover_in_progress`, `awaiting_proof`, `input_unresolved`, `earlier_message` or `route_unavailable` uses the `covered-held` idle remedy (example wait): agent-director holds the message (wait=readiness_unknown) and the agent is idle; check `agent-director get --instance-id cscb_<key>` and agent-director's errors.log; restarting the persona's bot re-arms its wake. Never replay held work. |
+| `covered-held; agent-director wait=turn_running` | AD reports a running turn; this can be a long turn. Check its state before intervening. The neutral remedy keeps the message queued without claiming idle. |
+| `covered-held` with `dialog`, `compaction`, `agent_starting`, `launch_ended`, `none` or `unknown` wait | A prompt, lifecycle wait, absent result or unrecognized wait still qualifies. Check the AD row and its diagnostics, following the matching prompt/launch recovery; no inferred state or automatic resend. |
+| `held`, `held (receipt-only)` | A local/input/covered block or receipt-only observation keeps the Head open. Follow the matching hold notice, [input-custody entry](#symptom-automatic-input-is-paused-or-delivery-is-unconfirmed) or [Held legacy input](../../docs/troubleshooting.md#held-legacy-input). |
+| `state`, `state (prepare)`, `state (gate)`, `state (poll)` | Preparation, a delivery gate or a row observation has not advanced delivery. Check the persona's preparation/storage and lifecycle diagnostics; preserve the queue and report persistent failures. |
+| `marker` | AD has not supplied the required prompt marker. Check the launch/upgrade diagnostics and template compatibility; do not infer readiness from the screen. |
+| `error=<class>` | A run/read/preparation dependency threw. Only a safe AD/JavaScript error class or `unknown-error` appears, never raw error text, stack or path. Preserve the queue and investigate the matching safe server/AD diagnostics. |
 
-The notice is suppressed while the persona is not up, pending or held, during
-an authoritative AD permission/working state, an outage, or an existing
-prompt, not-connected, launch or native-prompt warning. Readiness and
-notice causes come from AD state/refusals and queue age.
+There is one generic notice per Head per Stall. A Head-specific covered blocked,
+held-legacy, Order Break, *Messages waiting*, `ad-delivery-unconfirmed` or *Message not taken in*
+notice posted first suppresses it; a later per-path notice still posts after a
+generic one. Another item's notice cannot suppress this Head.
+
+Progress rearms a later Stall, even of the same Head; reason or outage changes
+do not.
+
+Persona-level outage, prompt, launch, permission, working and native-prompt
+notices do not suppress this backstop. A still-stalled Head reports once more
+300 seconds after a CSCB restart, independently of historical queue age or a
+durable *Message not taken in* mark. A durable covered block or held legacy
+send instead repeats its blocked notice once at the first qualified check,
+suppressing the generic report for that Stall.
+
+Slack failure retains one pending notice for destination recovery; it cannot
+arrive while Slack is unavailable.
+
+For a Head still undeliverable after the terminal/draft check, the operator's
+last resort is [abandoning it](#abandoning-a-stuck-head). The Slack notice names
+neither operator-only command.
 
 ### Message not taken in
 
@@ -2463,7 +2527,7 @@ Later evidence does not edit an already-posted generic notice.
 
 ### Abandoning a stuck head
 
-Only a human operator may stop delivery of an undeliverable head. First inspect
+Only a human operator may stop CSCB's delivery of an undeliverable head. First inspect
 the bot's terminal with `tmux attach -t =slack_bot_<key>` and resolve any leftover
 draft. CSCB cannot tell whether the old text is still in the composer, and
 abandonment does not clear it; that draft could merge with the next message.
@@ -2479,7 +2543,9 @@ claude-slack-channel-bots abandon-message <persona> <ts>
 Use the running persona's name or key, quoting a name with spaces. It must be up;
 a latch or hold alone does not forbid abandonment.
 
-Only its lowest open item can be abandoned; unresolved thread holds cannot.
+Only its first eligible item can be abandoned, including an unresolved Post
+Hold. An unresolved Memory Hold cannot be abandoned, and the command cannot
+pass an earlier eligible item to reach a Post Hold.
 A Slack edit sharing an older revision's timestamp selects the current open head
 when it matches.
 
@@ -2487,6 +2553,16 @@ Success exits 0 after saving the abandonment, logs [`message-abandoned`](#messag
 and attempts the notice below. The text and history remain permanently, the
 queued reaction stays, and no delivered reaction or reply reminder is added.
 Later work follows its normal gates; no hold is cleared.
+
+For a Busy Send Bot covered by agent-director (`busy_send: covered`), this
+applies to each item agent-director holds or whose admission is unknown.
+Abandonment ends only that item's local custody, lookups and ordering barriers;
+siblings keep their outcomes. Its copy may still arrive, even after later work
+if a pending call is accepted late; CSCB will not retype it.
+
+Agent-director has no cancel operation and retains Held Messages across
+pause/resume. The durable record, permanent text/history and normal progress
+of later work remain guaranteed; the notice below does not prove AD has no copy.
 
 The command prints one line on stderr without echoing its persona argument.
 Successful output names the configured persona returned by the server.
@@ -2520,13 +2596,31 @@ may still run. There is no automatic abandonment or retry cap.
 
 ### Message not delivered
 
+For an item never submitted to agent-director, or whose covered submissions
+were all definitively refused:
+
 ```text
 :warning: *Message not delivered* — the message from U0SENDER1 for Alpha was not delivered. An operator stopped its delivery; its text is kept.
 ```
 
-- **Meaning:** The operator stopped this item's delivery; its text remains saved. The notice preserves the configured persona name.
+For an item with an unrefused covered submission, including unknown admission:
+
+```text
+:warning: *Message not delivered* — CSCB stopped delivering the message from U0SENDER1 for Alpha; its text is kept. It may still arrive because agent-director may already hold it.
+```
+
+- **Meaning:** The operator stopped CSCB's delivery of this item; its text remains saved. Any unrefused covered submission selects the second text, including unknown admission; without one, the original text applies. CSCB cannot recall a held copy and will not retype it; the notice preserves the configured persona name.
 - **Cause:** A durable abandonment, reported once. Slack messages get the notice in their original conversation (and thread, when threaded), under the persona's identity; interject/cron items get it at the persona's normal destination.
-- **Fix:** Delivery has stopped. Check the sender's intent before sending new work. The notice is best effort: a failed Slack post does not undo abandonment, and the server log is the confirmation if the notice is absent.
+- **Fix:** Local delivery has stopped; allow for the covered copy described above when checking the sender's intent before sending new work. The notice is best effort: a failed Slack post does not undo abandonment, and the server log confirms the durable local action if the notice is absent.
+
+### Delivery order changed
+
+The notice names the persona and moved item's Slack timestamp, says it may
+arrive after a later message and confirms CSCB kept it for delivery.
+
+- **Meaning:** An earlier Pair ended safely `not_started`, but a later Pair was already accepted or durably completed. Resending the earlier item moves it after that work.
+- **Cause:** A Conversation replacement or delivery switch can end held attempts. CSCB audits later Pairs before the resend; `covered-delivery-order-break: earlier_request=<id> later_request=<id>` logs both affected request IDs. One notice is posted per moved earlier Pair's episode, and may repeat once after restart.
+- **Fix:** Keep the queue and compare both requests in `server.log`. CSCB resends the earlier part under a new ID after its 60-second wait; do not submit a duplicate. If order matters to the task, tell the bot which message takes precedence after checking what arrived. Report a persistent block with those request IDs.
 
 ### Messages waiting
 
@@ -2606,6 +2700,10 @@ Examples use persona `Alpha`, key `alpha`, channel `C0123` and an `EACCES` stora
   No saved incoming message needs resending just because its join was not saved; if incoming messages also cannot be saved, Slack retries only a limited number of times and may disable events, so check the app's **Event Subscriptions** and follow [Message not saved](#message-not-saved).
 
 ### `thread-memory-unreadable`
+
+With readable Thread Memory, a reply racing the persona's own pending post waits for that post's answer, blocking later items for up to 3 seconds; the pending post may be in that thread or a new channel message that started it. The reply is released when a post lands in that thread or the 3 seconds pass, and withdrawn, never delivered, if every post landed elsewhere or failed. With unreadable memory it waits as described below instead.
+
+Each release or withdrawal decision must be saved before the reply moves on, with failed saves retried; a held reply gets its queued reaction only once released. A restart releases an unresolved Post Hold, including one whose decision was not saved. A Memory Hold lets later items pass and survives a restart until Thread Memory can be read; it is delivered only if the persona turns out to be in that thread.
 
 ```text
 :warning: *Thread Memory unreadable* — "Alpha" (key=alpha); channels: C0123. Cannot read "&lt;state dir&gt;/threads/alpha.jsonl". Replies in this bot's threads are saved and wait until Thread Memory can be read. Joins from the bot's own posts are lost if CSCB stops before they are saved. If CSCB also can't save this bot's incoming messages, Slack retries each a limited number of times and can turn off the app's events. Check the app's Event Subscriptions page in Slack for disabled events; after storage works, send missing messages again. Fix the file's permissions or storage. To start this bot's Thread Memory empty, stop CSCB, move the journal aside and start CSCB again; a Thread Memory changed while stopped report follows, and Joins lost names waiting replies to send again.
@@ -3269,7 +3367,8 @@ When conditional covered recovery is unavailable, persona
 
 With a matching busy-send client and agent-director 0.19.0 or later (release
 candidates included), CSCB reconnects by conditionally pausing a waiting
-instance and resuming the same conversation. Busy or turn-pending refusals
+instance and resuming with explicit Agent Delivery in the same Conversation,
+replacing its worker once. Busy or turn-pending refusals
 retry later; no plain pause is attempted.
 
 Startup recovery and a missing
@@ -3322,7 +3421,8 @@ holds and latches retain their usual operator remedy. Reconnect adds no competin
 Held requests from the replaced conversation keep their lookup identity; only
 agent-director's explicit safe-new-id result permits offering them anew.
 
-The bundled 0.18.8 client cannot perform conditional covered reconnect.
+The bundled 0.19.1 client supports conditional covered reconnect when
+agent-director reports coverage and meets the 0.19.0 binary requirement above.
 Unsupported clients, malformed pause calls, or inconsistent coverage retain
 the restart notice above and disable this reconnect attempt's automatic retry.
 Follow that request with `claude-slack-channel-bots clean_restart <bot>`.
@@ -3750,7 +3850,7 @@ the check for pending changes start as usual.
 | `[slack] startupSessionManager: "<name>" (key=<key>) is waiting for its working row to settle — the start pass goes on without it; its launch stays in flight in the background` | Normal. Until the launch ends, the health check still checks this persona but never restarts, reconnects or reports it. |
 | `[slack] startupSessionManager: complete — <N> persona(s): <n> resumed, <n> fresh-spawned, <n> fresh-after-amnesia, <n> fresh-after-inconclusive-amnesia, <n> reconnected, <n> no-op, <n> failed, <n> not brought up, <n> not reconnected, <n> latched, <n> retrying, <n> waiting on a live-row sequence, <n> held on invalid flags, <n> fresh as retired keys` | The start summary. Each persona's launch is counted once, in one count, except one still waiting in the background: it is in no count, and the next line gives how many. `not reconnected` includes instances left without a reconnect and attempts whose automatic reconnect was disabled; disabled attempts count as neither a successful launch nor a failure and are not `retrying` (see the lines above). `latched` counts launches that held the persona for a human, or found it held (see [A persona posts a Held: tmux session conflict notice](#a-persona-posts-a-held-tmux-session-conflict-notice) and the two Held sections after it). `retrying` counts deferred launches/reconnects with automatic retry ownership retained (see [agent-director refuses a persona: it is retried on its own](#agent-director-refuses-a-persona-it-is-retried-on-its-own)). `waiting on a live-row sequence` counts launches waiting while the server replaces the persona's old instance (the `replacing the row of …` and `not launching … — its live-row sequence runs` lines under [Other lines you may see](#other-lines-you-may-see)). `held on invalid flags` counts launches of a persona held because agent-director rejected its launch flags (see [A persona posts a Cannot launch notice](#a-persona-posts-a-cannot-launch-notice)). `fresh as retired keys` counts personas whose key is retired, brought up on a new conversation (see [Added again or renamed back](#added-again-or-renamed-back)). None of these five is a failure, and none is counted as `fresh-spawned`. A persona held before its launch (missing credentials, a missing working directory, a selected Agent Folder that cannot be strictly resolved yet (`claude_config_dir` for Claude, `codex_home` for Codex), or Slack refusing or unreachable, still being retried) is counted under `not brought up`, never under `retrying`. |
 | `[slack] startupSessionManager: <n> persona(s) still waiting in the background for a working row to settle — not counted above; each logs its outcome when it settles` | Launches still waiting when the summary was logged. |
-| `[slack] startupSessionManager: background launch for "<name>" (key=<key>) settled: <outcome>` | The launch ended. `reconnected`: guarded text/Enter or conditional covered pause/resume completed. `not-reconnected`: the instance was left running without it (the line before says what happens next), or the persona's removal cancelled the wait. `reconnect-disabled`: automatic retries for this reconnect attempt were retired; follow its preceding notice/log. It is not a successful launch, failed launch or promise of a later timer; ordinary relaunch handling skips it. `retrying`: the deferred reconnect retains its retry owner. A relaunch action (`resumed`, `spawned`, `fresh-after-amnesia` or `fresh-after-inconclusive-amnesia`): the instance had died and was relaunched; for the two amnesia actions, its transcript was missing, so the persona was brought up fresh on the same instance and its agent-director row was kept, and the persona's `[slack] ErrJsonlMissing diagnostic:` line reports agent-director's transcript fields and candidate/refusal details; whether earlier conversation history remains readable is unknown. `deferred`: its selected Agent Folder (`claude_config_dir` for Claude, `codex_home` for Codex) stopped resolving, and the persona is held until it does. `latched`: the wait or the relaunch met a tmux session conflict, an unusable recorded tmux session name, or a row pending with no launch start, and the persona is held (see [A persona posts a Held: tmux session conflict notice](#a-persona-posts-a-held-tmux-session-conflict-notice), [A persona posts a Held: unusable tmux session name notice](#a-persona-posts-a-held-unusable-tmux-session-name-notice) and [A persona posts a Held: launch start not recorded notice](#a-persona-posts-a-held-launch-start-not-recorded-notice)). `failed`: see the persona's spawn-failure lines; after a *version re-check decided that the server stops* line, the server is stopping. |
+| `[slack] startupSessionManager: background launch for "<name>" (key=<key>) settled: <outcome>` | The launch ended. `reconnected`: typed reconnect observed a fresh MCP connection, or conditional covered pause/resume completed. `not-reconnected`: the instance was left running without it (the line before says what happens next), or the persona's removal cancelled the wait. `reconnect-disabled`: automatic retries for this reconnect attempt were retired; follow its preceding notice/log. It is not a successful launch, failed launch or promise of a later timer; ordinary relaunch handling skips it. `retrying`: the deferred reconnect retains its retry owner. This includes a typed reconnect whose fresh MCP connection was not confirmed. A relaunch action (`resumed`, `spawned`, `fresh-after-amnesia` or `fresh-after-inconclusive-amnesia`): the instance had died and was relaunched; for the two amnesia actions, its transcript was missing, so the persona was brought up fresh on the same instance and its agent-director row was kept, and the persona's `[slack] ErrJsonlMissing diagnostic:` line reports agent-director's transcript fields and candidate/refusal details; whether earlier conversation history remains readable is unknown. `deferred`: its selected Agent Folder (`claude_config_dir` for Claude, `codex_home` for Codex) stopped resolving, and the persona is held until it does. `latched`: the wait or the relaunch met a tmux session conflict, an unusable recorded tmux session name, or a row pending with no launch start, and the persona is held (see [A persona posts a Held: tmux session conflict notice](#a-persona-posts-a-held-tmux-session-conflict-notice), [A persona posts a Held: unusable tmux session name notice](#a-persona-posts-a-held-unusable-tmux-session-name-notice) and [A persona posts a Held: launch start not recorded notice](#a-persona-posts-a-held-launch-start-not-recorded-notice)). `failed`: see the persona's spawn-failure lines; after a *version re-check decided that the server stops* line, the server is stopping. |
 | `[slack] startupSessionManager: unexpected error in the background launch for "<name>" (key=<key>): <error>` | An internal error, also recorded as `spawn-failed` in `startup-errors.log`. Report it as a bug, with the persona's lines. |
 
 ---
@@ -3950,6 +4050,14 @@ different account folder. Do not read or show credentials or send them in
 chat. These repairs do not authorize input or ending a launch: follow the
 notice's human remedies and ordinary retries above. For an unresolvable
 folder, first use [`persona-config-dir-unresolvable`](#persona-config-dir-unresolvable).
+
+**Question and startup controls.** CSCB runs Codex in its default
+collaboration mode with the default-mode and asynchronous question features
+disabled, so questions to people go through Slack `reply`. It also disables
+goals, the startup update check and the rate-limit model nudge, so no dialog
+waits at an unattended launch. Each fresh launch reads agent-director's
+current `disable_ask_user` setting; resume keeps the saved launch options,
+while agent-director applies its current setting.
 
 
 ## A persona's resumed launch ends before it reports in
@@ -4193,7 +4301,8 @@ The server met one of two things:
   its transcript missing),
   or while checking whether a session whose row reads `working` is really
   idle, or right after the server's own `find-missing` run listed the
-  persona's row as unverified (the server then reads that row once), or when
+  persona's row as unverified (one logical read using the
+  [settle qualification](#a-persona-posts-a-held-launch-start-not-recorded-notice)), or when
   a server start listed its agent-director instances before its clean-up of
   old ones. This is the "Conflicting labels" case below.
 
@@ -4252,8 +4361,10 @@ Other personas are not affected.
 `health_check_interval` is (`0` included), the server checks each held
 persona once: the first check 2 minutes after the hold began, each next one
 2 minutes after the previous one finished. A check reads the persona's
-agent-director row once, then makes at most one more call, the one the
-hold's case allows, or none:
+agent-director row in one logical check, using the
+[settle qualification](#a-persona-posts-a-held-launch-start-not-recorded-notice)
+if pending without a valid launch start, then makes at most the one
+additional call the hold's case allows, or none:
 
 - *This row's own id*: a one-line look at the session's screen through
   agent-director, only for a refused resume or relaunch on the persona's
@@ -4319,6 +4430,12 @@ Each check logs one line, `[slack] conflict-latch: re-check of "<name>"
 (key=<key>) — case=<case> step=<step> call=<call> answer=<answer>` (see the table
 below). A check whose answer is `no-information` needs nothing from you: the
 next check comes 2 minutes later.
+
+If `step=no-information call=none answer=no-information` repeats and the
+agent-director call records show no corresponding row-read attempt, save
+the persona's hold/re-check lines and those call records and report a bug.
+The fields alone also occur when a row read fails: `call=none` means no
+additional call after the read, not proof that no read was attempted.
 
 **How a hold clears.** The hold clears on its own once its cause is gone,
 found by the server's own check every 2 minutes; no restart is needed. After
@@ -4534,17 +4651,17 @@ grep -h -E 'conflict-latch: (persona=ops_bot |re-check .*\(key=ops_bot\) )|latch
 | Line | Meaning | What to do |
 |---|---|---|
 | `[slack] <site>: <step> refused for <persona>: <error> — CONFLICT: the persona latched; no spawn-failure notice; nothing more is called` | A launch step or a kill was refused with `ErrTmuxSessionConflict`. `<site>: <step>` is `spawnForPersona: <step>` (a launch step: `spawn`, `retry-spawn`, `resume` or `fresh spawn after ErrSpawnNotFound on resume`), with `<persona>` `"<name>" (key=<key>)`; or `reuseSpawnForPersona: reuse spawn` (bringing the persona up fresh on its own instance id: after a resume that found no conversation, or a replacement's launch), with `<persona>` `"<name>" (key=<key>)`; or `live-row-sequence: kill` (a kill while the server replaces the persona's old instance). The kill is not tried again. The launch or restart stops there: nothing is killed, deleted or launched after it. Logged once the persona is held, so it comes after the `latched` or `relatched` line below. | As for the notice. |
-| `[slack] spawnForPersona: <step> refused for "<name>" (key=<key>): <error> — CONFLICT: the persona was latched elsewhere during the latch-time status read, so that latch stands; no spawn-failure notice; nothing more is called` | A launch step was refused with `ErrTmuxSessionConflict`, but by the time the one state read made right after it returned, the persona had already been held by another check (such as the health check). That hold stands, with its own notice; the conflict adds no hold and no notice. The launch stops there. | As for the notice the persona's destination has. |
+| `[slack] spawnForPersona: <step> refused for "<name>" (key=<key>): <error> — CONFLICT: the persona was latched elsewhere during the latch-time status read, so that latch stands; no spawn-failure notice; nothing more is called` | A launch step was refused with `ErrTmuxSessionConflict`, but by the time the one logical state read made right after it returned, the persona had already been held by another check (such as the health check). That hold stands, with its own notice; the conflict adds no hold and no notice. The launch stops there. | As for the notice the persona's destination has. |
 | `[slack] <site>: pane read refused for persona=<key>: <error> — CONFLICT: <outcome>; nothing is typed and nothing more is called for it` | An outcome-only AD probe during prompt-row recovery or teardown was refused as a session conflict. The persona is held. Pane contents never reach CSCB policy. | As for the notice. |
 | Any of the lines above ending `— CONFLICT: the persona is not in the applied configuration (case=<case> refused=<operation>), so nothing is latched or posted; …`, or of the `UNUSABLE NAME` lines (see [A persona posts a Held: unusable tmux session name notice](#a-persona-posts-a-held-unusable-tmux-session-name-notice)) ending `— UNUSABLE NAME: the persona is not in the applied configuration (case=unusable-recorded-name refused=none), so nothing is latched or posted; …` | agent-director refused the call as for the line's other form, but the persona is no longer in the applied configuration: a launch or check begun before an apply removed the persona answered after it, and the persona's teardown had not yet begun its turn (or had finished). `<case>` and `<operation>` name the case and the refused operation the hold would have recorded. Nobody is held, no notice is posted and no startup-errors entry is written; the step stops there as for a hold. Once the removed persona's teardown has begun its turn, the same answer from a launch it waits for holds the persona as usual: the line ends as the hold's line does, its notice is written as one `persona-teardown-notice` entry (never posted), and the teardown drops the hold once that launch has settled. | Nothing. |
 | `[slack] configured-persona query for <persona> failed: <error> — the latch entry latches as for a configured persona` | A CONFLICT or UNUSABLE NAME answer came in, and checking whether the persona is still in the applied configuration failed. The server holds the persona as it would a configured one, so the hold's own lines and notice follow. | Report it as a bug, with the persona's lines. If the persona is still configured, act on its notice. |
-| `[slack] <site>: <what> for <persona>: its row carries the liveness note provenance_conflict (state=<state>) — the persona latched; nothing more is called for it` | agent-director has noted conflicting labels on the persona's own row, and the server read that row. `<site>: <what>` is `spawnForPersona: collision get` (a launch found the instance id taken and read its row) or `spawnForPersona: ErrJsonlMissing diagnosis get` (a resume's transcript was missing; no history diagnosis is reported, and nothing is launched), with `<persona>` `"<name>" (key=<key>)`; or `<prefix>: post-sweep get` (the server's `find-missing` run listed the persona's row as unverified, and the server read it once; `<prefix>` names the step that ran it, such as `escalate-dead`, `spawnForPersona: before resume`, `waitForWaitingAndReconnect`, `reconcileOrphans`, or `latch-clear`, the run right after a hold cleared, so the persona is held again with a new notice: see **How a hold clears** above), with `<persona>` `persona=<key>`; or `reconcileOrphans: start sweep list` (a server start listed its agent-director instances before its clean-up of old ones; the `latched from its own listed row` line follows), with `<persona>` `"<name>" (key=<key>)`. `<state>` is the state that read gave (for the start's listing, the state the row was listed in). Nothing more is called for the persona: the launch stops, or the wait or check ends. Logged once the persona is held, so it comes after the `latched` or `relatched` line below. With `the persona relatched` the hold now records this case and a new notice was posted; with `the persona was already latched with this case` nothing new is posted. | As for the notice. |
+| `[slack] <site>: <what> for <persona>: its row carries the liveness note provenance_conflict (state=<state>) — the persona latched; nothing more is called for it` | agent-director has noted conflicting labels on the persona's own row, and the server read that row. `<site>: <what>` is `spawnForPersona: collision get` (a launch found the instance id taken and read its row) or `spawnForPersona: ErrJsonlMissing diagnosis get` (a resume's transcript was missing; no history diagnosis is reported, and nothing is launched), with `<persona>` `"<name>" (key=<key>)`; or `<prefix>: post-sweep get` (the server's `find-missing` run listed the persona's row as unverified, and the server made one logical read using the [settle qualification](#a-persona-posts-a-held-launch-start-not-recorded-notice); `<prefix>` names the step that ran it, such as `escalate-dead`, `spawnForPersona: before resume`, `waitForWaitingAndReconnect`, `reconcileOrphans`, or `latch-clear`, the run right after a hold cleared, so the persona is held again with a new notice: see **How a hold clears** above), with `<persona>` `persona=<key>`; or `reconcileOrphans: start sweep list` (a server start listed its agent-director instances before its clean-up of old ones; the `latched from its own listed row` line follows), with `<persona>` `"<name>" (key=<key>)`. `<state>` is the state that read gave; for a supported applied own row at startup, it is the final enriched, qualified Full Row state. Rows without enrichment retain their light-list facts. Nothing more is called for the persona: the launch stops, or the wait or check ends. Logged once the persona is held, so it comes after the `latched` or `relatched` line below. With `the persona relatched` the hold now records this case and a new notice was posted; with `the persona was already latched with this case` nothing new is posted. | As for the notice. |
 | `[slack] <site>: <what> for <persona>: its row carries the liveness note provenance_conflict, but persona=<key> is not a persona of the applied configuration — the note is not applied`, `[slack] <site>: <what> for <persona>: its row carries the liveness note provenance_conflict, but the row is not the persona's own (instance_id="<id>") — the note is not applied` | The note was read, but on a row that is not the own row of a persona in the configuration (for example, the persona was removed meanwhile). Nobody is held and nothing is posted; the server goes on as if the row had no note. | Nothing. |
 | `[slack] <site>: <what> for <persona>: its row carries the liveness note "<note>", which latches no one — going on` | agent-director noted something else on the persona's row (for example `tmux_server_changed` or `process_not_seen_session_present`). Only conflicting labels hold a persona; the server goes on. Logged once per persona for a note: again only when the note changes, after a read showing no note or conflicting labels, or after the persona reconnects, is found healthy again or is removed. Not a hold line, so the grep above leaves it out. | Nothing. |
 | `[slack] waitForWaitingAndReconnect: "<name>" (key=<key>) is latched — the wait ends; nothing more is called and nothing is typed` | A launch waiting on the persona's `working` row found the persona held (by the wait's own AD row read or another path meanwhile). The wait stops: nothing is typed and no *Not connected* notice is posted. | As for the notice. |
 | `[slack] reconnectSession: persona=<key> is <state> and is latched — deferring; no deferral noted, no notice, nothing typed` | The health check's reconnect, about to read the screen of an `ask_user` or `check_permission` row, found the persona held: that read held it (a conflict or an unusable tmux session name), or it was already held and the screen was not read. Nothing is typed, no *Waiting on a prompt* notice is posted and the held-back time is not counted. | As for the notice. |
 | `[slack] spawnForPersona: "<name>" (key=<key>) reads <state> and is latched — no action; nothing typed and nothing more is called for it` | A launch found an `ask_user` or `check_permission` row and the persona held: its screen read held it, it was already held and the screen was not read, or another check held it while the read was out. Nothing is swept, resumed, killed or launched. | As for the notice. |
-| `[slack] <prefix>: after the findMissing sweep for <ref> — one get of each configured persona's own row in unverified_ids: persona=<key> <read\|latched\|absent\|refused (<failure>)\|skipped (latched)>, …` | The server's `find-missing` run listed these eligible personas' unprotected own rows as unverified, so it read each once, all at once, before going on, except a persona already held by a conflict; personas are listed in `unverified_ids` order. Refused personas and other protected or ineligible rows are excluded before reads and omitted from this summary; "configured" in the emitted line names only entries that passed those checks. Logged when at least one of your personas was read or skipped. `latched` means the read held that persona (conflicting labels noted on its row, its row pending with no launch start, or an unusable tmux session name; that read's line and the `latched` line come before this one); `read` means no hold; `absent` that the row is gone; `refused` that agent-director refused the read (with `<prefix>` `reconcileOrphans`, the start sweep, it can also be an unusable tmux session name, which holds nobody there: its `UNUSABLE NAME met in the start sweep` line comes first, see [A persona posts a Held: unusable tmux session name notice](#a-persona-posts-a-held-unusable-tmux-session-name-notice)): for the persona whose step ran the sweep, that step stops (its `post-sweep get refused` line follows); for any other persona it changes nothing; `skipped (latched)` that the persona was already held, so its row was not read and no new notice was posted (it stays held; its step stops as for any hold). Rows that aren't your personas' own are never read. The grep above leaves it out; a `latched` persona's hold shows in its note line, which the grep keeps. | For `latched`, as for the notice; otherwise nothing. |
+| `[slack] <prefix>: after the findMissing sweep for <ref> — one get of each configured persona's own row in unverified_ids: persona=<key> <read\|latched\|absent\|refused (<failure>)\|skipped (latched)>, …` | The server's `find-missing` run listed these personas' own rows as unverified. It reads only currently supported personas, excluding protected rows, the row its next step already reads and personas already held by a conflict. Refused personas remain configured but get no service read or new hold; a persona that becomes ineligible while a read is awaited has no result recorded here. Remaining read results and already-held skips are listed in `unverified_ids` order; without either, no line is logged. `latched` means the read held that persona (conflicting labels noted on its row, its row pending with no launch start, or an unusable tmux session name; that read's line and the `latched` line come before this one); `read` means no hold; `absent` that the row is gone; `refused` that agent-director refused the read (with `<prefix>` `reconcileOrphans`, the start sweep, it can also be an unusable tmux session name, which holds nobody there: its `UNUSABLE NAME met in the start sweep` line comes first, see [A persona posts a Held: unusable tmux session name notice](#a-persona-posts-a-held-unusable-tmux-session-name-notice)): for the persona whose step ran the sweep, that step stops (its `post-sweep get refused` line follows); for any other persona it changes nothing; `skipped (latched)` that the persona was already held, so its row was not read and no new notice was posted (it stays held; its step stops as for any hold). Rows that aren't your personas' own are never read. The grep above leaves it out; a `latched` persona's hold shows in its note line, which the grep keeps. | For `latched`, as for the notice; otherwise nothing. |
 | `[slack] spawnForPersona: "<name>" (key=<key>) is latched after the findMissing sweep before resume — not resuming; nothing more is called for it` | A launch recovering a dead session ran `find-missing` first, and the persona was held by then (that run's read of its row, or another path meanwhile). Nothing is resumed, killed, deleted or launched. | As for the notice. |
 | `[slack] <prefix>: <persona> is latched after the findMissing sweep — its row is not read; nothing more is called for it` | A persona whose row reads `ask_user` or `check_permission` had its `find-missing` run, and was held by then. `<prefix>` is `spawnForPersona: prompt row` (a launch: nothing is resumed or launched) or `reconnectSession: prompt row` (the health check's reconnect after 10 minutes of holding back: no *Waiting on a prompt* notice and no relaunch). | As for the notice. |
 | `[slack] <site>: <persona> is latched after its <what> — nothing more is called for it` | A read of the persona's row came back and the persona was held by then: by another check while the read was out (such as the health check), or by that read itself (its own hold line comes first). `<site>: … <what>` is `spawnForPersona: … collision get` (the row read after the instance id was taken: nothing is spawned, killed, deleted, resumed or launched), `spawnForPersona: … ErrJsonlMissing diagnosis get` (the row read before bringing the persona up fresh after a missing transcript: no history diagnosis is reported, and nothing is launched), both with `<persona>` `"<name>" (key=<key>)`, or `<prefix>: … status read after the findMissing sweep` for a prompt row, `<prefix>` as in the line above (a launch does nothing more; the health check's reconnect posts no *Waiting on a prompt* notice and relaunches nothing). | As for the notice. |
@@ -4571,7 +4688,7 @@ grep -h -E 'conflict-latch: (persona=ops_bot |re-check .*\(key=ops_bot\) )|latch
 | `[slack] latch-recheck: not launching "<name>" (key=<key>) — its working directory "<D>" is held for an old life that may still be running (…); waiting on it, its retry timer is not armed: it is latched, and its latch re-check retries it; no agent-director call (sequence-waiting)` | The check made no launch this time: an old instance may still be running in the persona's working directory. The server waits for it to end; no retry timer is started, since the check itself tries again 2 minutes later. | See [A persona waiting on an old instance](#a-persona-waiting-on-an-old-instance). |
 | `[slack] conflict-latch: persona=<key> re-check timer could not be set: <error> — not armed`, `[slack] conflict-latch: persona=<key> re-check round failed: <error>`, `[slack] conflict-latch: persona=<key> forget observer failed: <error>`, `[slack] latch-recheck: the clear hand-off failed for "<name>" (key=<key>): <error>`, `[slack] latch-recheck: the run of the restart path's decision failed for "<name>" (key=<key>): <error>`, `[slack] latch-recheck: the latch's set observer could not be added for "<name>" (key=<key>)'s run of the restart path's decision: <error> — its permit could not be revoked, so no run is made; the persona stays latched` | An internal error in the server's own check: a held persona may get no further checks, or one check did nothing. The persona stays held. | Report it as a bug, with the persona's lines. |
 | `[slack] conflict-latch: persona=<key> relatched — case=<case> (was <case>) session="<name>" refused=<operation> state=<state>[ message="<description>"]` | A held persona met a conflict of another case; the hold now records the new one, and a new notice is posted for it. The same case again logs nothing and posts nothing. | As for the notice. |
-| `[slack] reconcileOrphans: "<name>" (key=<key>) latched from its own listed row instanceId=cscb_<key> (case=<case>) — its own row and every row labelled with it are left unkilled` | A server start's listing showed the persona's own row with conflicting labels (`case=conflicting-labels`) or pending with no launch start (`case=launch-start-not-recorded`), and the persona is held; its read line and the `latched` line come first. That start's clean-up ends none of the persona's instances, its own or any other carrying its label, whatever else is wrong with them, such as another working directory. After a restart this is how a hold whose cause is still there comes back, with one new notice. | As for the notice. |
+| `[slack] reconcileOrphans: "<name>" (key=<key>) latched from its own listed row instanceId=cscb_<key> (case=<case>) — its own row and every row labelled with it are left unkilled` | A server start's listing showed the persona's own row with conflicting labels (`case=conflicting-labels`) or still pending with no launch start after confirmation (`case=launch-start-not-recorded`), and the persona is held; its read line and the `latched` line come first. That start's clean-up ends none of the persona's instances, its own or any other carrying its label, whatever else is wrong with them, such as another working directory. After a restart this is how a hold whose cause is still there comes back, with one new notice. | As for the notice. |
 | `[slack] reconcileOrphans: "<name>" (key=<key>) is latched (case=<case>) — its own row and every row labelled with it are left unkilled` | The persona was already held when the start's clean-up ran, so its instances are left as they are. | As for the notice. |
 | `[slack] spawnForPersona: not launching "<name>" (key=<key>) — it is latched (case=<case>); no agent-director call` | A launch was asked for the held persona (the start, a bring-up, a restart or a retry) and skipped. | Nothing more: this is the hold working. |
 | `[slack] Not scheduling restart for persona=<key> — the persona is latched; no timer armed` | A restart was asked for the held persona (for example by a dropped connection) and none was scheduled. A stored message's post-ack recovery check also requests no restart while the persona is held; the message stays queued. | Nothing more: this is the hold working. |
@@ -4645,7 +4762,7 @@ While the persona is held:
   reconnects it or posts a notice for it; the server's own check (see
   **The server's own check** under
   [A persona posts a Held: tmux session conflict notice](#a-persona-posts-a-held-tmux-session-conflict-notice))
-  reads its row every 2 minutes and makes no other call;
+  reads its row every 2 minutes, using the [settle qualification](#a-persona-posts-a-held-launch-start-not-recorded-notice) if pending without a valid launch start, with no additional recovery call for this hold;
 - accepted messages remain queued, with no message-triggered restart while held;
 - a *Not answering* record ends with no *Answering again*, and an
   *Unclassified agent-director error* episode ends with no notice.
@@ -4717,8 +4834,8 @@ restart or retry, a wait or check that ended): see the table under
 | `[slack] <site>: <what> for <persona>: <error> — UNUSABLE NAME: the persona latched; nothing more is called for it` | A read of the persona's row got the answer and the persona is held. `<site>: <what>` is `spawnForPersona: collision get`, `spawnForPersona: ErrJsonlMissing diagnosis get` (no history diagnosis is reported, and nothing is launched) or `spawnForPersona: latch-time status read`; `readPersonaTranscript: transcript get`; `<prefix>: post-sweep get` or `<prefix>: status read after the findMissing sweep` (`<prefix>` names the step that ran the `find-missing` run, as in the conflict section's table); `waitForWaitingAndReconnect: status read` or `waitForWaitingAndReconnect: timeout: status read` (a launch waiting on a `working` row: the wait ends, nothing typed); `unavailable-retry: retry row read` (the retries stop); `isSessionAlive: status` (the health check's, a restart's or an accepted-message recovery read: the restart stops, and post-ack message recovery starts no restart while held); `reconnectSession: status check` (nothing is typed); or `approvePreSessionDialogs: readiness status read` (a starting instance's own read: the server stops answering its startup prompts and types nothing). `<persona>` is `"<name>" (key=<key>)` or `persona=<key>`. | As for the notice. |
 | The same three lines ending `— UNUSABLE NAME: the persona was already latched with this case; …` | The persona was already held for this reason, and a read or call got the same answer again. Nothing new is posted. The health check reads a held persona's state at every check; a read that gets the same answer logs an `isSessionAlive: status` line like this one, followed by `[slack] health-check: liveness unknown for persona=<key> — skipping it this tick; not read as dead`. A read that answers normally logs neither. | Nothing more: this is the hold working. |
 | The same three lines ending `— UNUSABLE NAME: the persona relatched; …` | The persona was held for another reason and is now held for this one, with one new notice. | As for the notice. |
-| `[slack] spawnForPersona: <step> refused for <persona>: <error> — UNUSABLE NAME: the latch-time status read latched the persona, so that latch stands; no spawn-failure notice; nothing more is called` | A launch step got the answer, and the one state read made right after it got the same answer, which held the persona already (its `spawnForPersona: latch-time status read` line comes first). One hold and one notice. | As for the notice. |
-| `[slack] spawnForPersona: <step> refused for <persona>: <error> — UNUSABLE NAME: the persona was latched elsewhere during the latch-time status read, so that latch stands; no spawn-failure notice; nothing more is called` | A launch step got the answer, but by the time the one state read made right after it returned, the persona had already been held by another check (such as the health check). That hold stands, with its own notice; this answer adds no hold and no notice. | As for the notice the persona's destination has. |
+| `[slack] spawnForPersona: <step> refused for <persona>: <error> — UNUSABLE NAME: the latch-time status read latched the persona, so that latch stands; no spawn-failure notice; nothing more is called` | A launch step got the answer, and the one logical state read made right after it got the same answer, which held the persona already (its `spawnForPersona: latch-time status read` line comes first). One hold and one notice. | As for the notice. |
+| `[slack] spawnForPersona: <step> refused for <persona>: <error> — UNUSABLE NAME: the persona was latched elsewhere during the latch-time status read, so that latch stands; no spawn-failure notice; nothing more is called` | A launch step got the answer, but by the time the one logical state read made right after it returned, the persona had already been held by another check (such as the health check). That hold stands, with its own notice; this answer adds no hold and no notice. | As for the notice the persona's destination has. |
 | `[slack] reconcileOrphans: post-sweep get for persona=<key>: <error> — UNUSABLE NAME met in the start sweep: routed to the server log; nothing latches` | At a server start, the row read right after the start sweep's `find-missing` run got the answer. Nobody is held and nothing is posted; the sweep's `one get of each configured persona's own row` line shows the persona as `refused (<error>)`, and its launch goes on. If its launch meets the same answer, that holds the persona as above. | Read the row (below). If it shows the same, a human follows the "Operator actions" section of agent-director's README for it; no bot acts on it. |
 | The three `UNUSABLE NAME` lines with `latching the persona failed: <error>` as the outcome, `[slack] persona-episodes: persona=<key> unusable-recorded-name notice failed: <error>`, `[slack] <site>: <what> for <persona>: applying the own-row rules failed: <error>` | An internal error while holding the persona or posting its notice: the step that met the answer still stopped, but the hold may not be recorded or the notice may be missing. | Report it as a bug, with the persona's lines. |
 
@@ -4726,14 +4843,56 @@ restart or retry, a wait or check that ended): see the table under
 
 ## A persona posts a Held: launch start not recorded notice
 
-The persona's own agent-director row (`cscb_<key>`) reads `pending` but
-records no launch start: the row shows none, or one that is not a valid
-timestamp. Only an agent-director process older than the installed one, or
-a hand edit of agent-director's store, writes such a row, and agent-director
-acts on no session for it: it types nothing into it and never ends it.
+After CSCB's settle qualification, the persona's own agent-director row
+(`cscb_<key>`) still reads pending but records no launch start; an invalid
+timestamp also counts as absent. A reported-in agent can briefly read this
+way during agent-director's `[state] settle_ms` window; the shape alone
+establishes no cause.
 
-The server holds the persona the first time it reads such a row for it,
-at any read of the persona's row: a server start's listing of its
+CSCB requires one confirmation after the settle interval T, measured from
+the first response's completion; at zero it reads again immediately. An
+unknown settle value uses agent-director's documented maximum, 60000 ms.
+If the confirmation or a later qualification read is still pending without
+a valid start, further state confirmations require T > 0 and agent-director's
+`state_changed_at` X to be a valid instant after the epoch with
+`invokedAt - X < T`, where `invokedAt` is the time that read was issued.
+
+When a status confirmation lacks the raw-change timestamp, CSCB may fetch
+it once with `get`, only at positive T and within the elapsed cap. The
+timestamp is compared with that status confirmation's invocation time;
+the get's state does not decide the hold.
+
+Each extension waits until X + T (or reads immediately if that time has
+passed), then checks the new answer's evidence. No new wait starts after
+more than 60000 ms from the first response's completion; a wait started at
+or before that cap may finish later. Only the final answer decides the hold.
+
+Missing, epoch, invalid or old timestamp evidence permits no further state
+confirmation. A stuck get-based row takes two gets; a stuck status-based
+row takes `status/status/get` at positive T when the cap permits the
+evidence get, or `status/status` at zero.
+These rules govern the server's qualified recovery and delivery checks,
+including startup's own-row inspection and the held-persona check below;
+bare cleanup/teardown checks and CLI reads keep their separate budgets.
+
+**A resume with queued Held messages.** Agent-director's startup wake can
+move the raw state through waiting, working and waiting faster than its
+settle interval. Its reported state can therefore stay pending longer,
+and CSCB follows the raw-change timestamp rather than holding on an
+earlier answer.
+
+Each extension writes this `server.log` line:
+
+```text
+[slack] own-row-settle: persona=<key> T=<milliseconds> X=<UTC timestamp> wait_ms=<milliseconds>
+```
+
+`T` is the effective settle interval, `X` the raw-change timestamp and
+`wait_ms` the remaining delay (possibly zero). This is a timing diagnostic;
+for a persistent hold, use the human checks below.
+
+The server holds the persona if the final qualified answer still reads
+this way, at these reads of the persona's row: a server start's listing of its
 agent-director instances, before its clean-up of old ones (that start then
 ends none of the persona's instances, its own or any other carrying its
 label, even one in another working directory or config directory; after a
@@ -4743,7 +4902,7 @@ found its transcript missing, an authoritative AD row read during recovery, the
 row read right after the server's own `find-missing` run, the state reads
 of a launch waiting on a `working` row or on a prompt row, the state read
 of an automatic retry, the state reads of the health check and of a
-restart, the reconnect's state read, the one read made for accepted-message recovery,
+restart, the reconnect's state read, the read made for accepted-message recovery,
 an ordinary pending-launch retry's row read, and the state read made right
 after a launch step met a tmux session
 conflict or an unusable tmux session name. It holds it whether or not the
@@ -4766,51 +4925,52 @@ While the persona is held:
   notice is posted and no `spawn-failed` entry is recorded;
 - its automatic retries stop, and a retry armed later stops at its first
   try;
-- the health check still reads its row, but never restarts it, reconnects
-  it or posts a notice for it; the server's own check (see
+- the health check still reads its row; it starts no recovery while held,
+  but a reported-in observation can clear this hold as described below; the server's own check (see
   **The server's own check** under
   [A persona posts a Held: tmux session conflict notice](#a-persona-posts-a-held-tmux-session-conflict-notice))
-  reads its row every 2 minutes and makes no other call;
+  reads its row every 2 minutes, with the qualification above and no additional recovery call for this hold;
 - accepted messages remain queued, with no message-triggered restart while held;
 - a *Not answering* record ends with no *Answering again*, and an
   *Unclassified agent-director error* episode ends with no notice.
 
 Other personas are not affected.
 
-**How a hold clears.** The server's own check clears it once its read finds
-the row running, `ended` or `missing`, or gone (its line shows
-`answer=cleared (…)`). The persona's destination gets one *Hold cleared*
-notice, its `cleared` line is logged with `reason="its agent-director row
-reads <state>"` (or `is gone`), and the persona is brought up at once: on an
-`ended` or `missing` row by one restart attempt with no `find-missing` first;
-on a running or gone row after one `find-missing` run (its `latch-clear:`
-lines). At the restart limit nothing is launched (see **A held persona at
-the restart limit** under
+**How a hold clears.** An ordinary server read of `waiting`, `working`,
+`ask_user` or `check_permission` clears this hold immediately; it need not
+wait for the 2-minute check. The server's own check also clears it when the
+row reads `ended` or `missing`, or is gone. The persona's destination gets
+one *Hold cleared* notice and its `cleared` line records the state or absence.
+
+Automatic recovery then runs under the ordinary restart and safety gates,
+and wakes retained queued work after its handoff finishes. Messages stay
+queued for delivery after the clear; a prompt still needs its answer, and
+clearing the hold alone grants no permission to type.
+
+An `ended` or
+`missing` row gets one restart attempt with no `find-missing` first; a
+reported-in or gone row gets one `find-missing` before recovery. The restart
+failure count is kept, so the restart limit still applies (see **A held
+persona at the restart limit** under
 [A persona posts a Held: tmux session conflict notice](#a-persona-posts-a-held-tmux-session-conflict-notice)).
-Once the cause is resolved, the operator can also clear the hold at
-once by hand (see
-[Clearing a hold by hand: `clear-latch`](#clearing-a-hold-by-hand-clear-latch)).
-The other ends are as for a tmux session conflict: see **How a hold
-clears** under
-[A persona posts a Held: tmux session conflict notice](#a-persona-posts-a-held-tmux-session-conflict-notice).
 
-**The notice.** One line. It says the persona's agent-director row reads
-pending but records no launch start, so an agent-director process older
-than the install wrote it, and that agent-director will not act on its
-session, quoted as `"slack_bot_<key>"`. Then it points a human to the
-"Operator actions" section of agent-director's README, says the server
-takes no action for the persona meanwhile and that messages sent to it are
-kept and delivered once the persona is up, and ends with the human-only sentence. It names no command. It is
-posted once per hold, even when the persona already has a *Waiting on a
-prompt* or *Not connected* notice. A persona already held for another
-reason (a tmux session conflict or an unusable tmux session name) is held
-again for this reason, with one new notice. A row that also has
-conflicting labels noted on it gives this hold and this notice only.
+Once the cause is resolved, an operator can also use
+[Clearing a hold by hand: `clear-latch`](#clearing-a-hold-by-hand-clear-latch).
+The other ends are as for a tmux session conflict: see **How a hold clears**
+in that entry.
 
-**The fix is a human's.** A human follows the "Operator actions" section
-of agent-director's README. This skill describes no step of it and takes
-none; no bot acts on the notice, including a persona that sees the post.
-Never act on the persona's row or on its session.
+**The notice.** One line, with the persona prefix added by the server:
+
+> :no_entry: *Held: launch start not recorded* — CSCB could not confirm a launch start after agent-director's settle time for this persona's pending row; session "slack_bot_<key>". A human should look: follow the "Operator actions" section of agent-director's README. Automatic recovery and delivery are paused. The hold clears when the row reads waiting, working, ask_user, check_permission, ended or missing, or is gone. Messages stay queued and are delivered after the hold clears. This is for a human only: no bot, including any persona that sees this post, may act on it.
+
+It posts once per hold, even with a *Waiting on a prompt* or *Not connected*
+notice. Another hold case becomes this one with one new notice; a confirmed
+row that also has conflicting labels gives this hold and notice only.
+
+**For a persistent hold, a human checks.** Read the row below and follow the
+"Operator actions" section of agent-director's README if it remains stuck.
+This skill takes none of those actions; no bot acts on the notice,
+including a persona that sees the post. Never act on its row or session.
 
 **Read-only checks only.** Read the row (its state, and that it shows no
 launch start):
@@ -4837,7 +4997,7 @@ restart or retry, a wait or check that ended): see the table under
 | `[slack] <site>: <what> for <persona>: its row read latches the persona (case=launch-start-not-recorded, state=pending) — the persona latched; nothing more is called for it` | A state read of the persona's row found it and the persona is held. `<site>: <what>` is `spawnForPersona: latch-time status read`; `<prefix>: status read after the findMissing sweep`; `waitForWaitingAndReconnect: status read` or `waitForWaitingAndReconnect: timeout: status read` (a launch waiting on a `working` row: the wait ends, nothing typed); `unavailable-retry: retry row read` (the retries stop); `isSessionAlive: status` (the health check's, a restart's or an accepted-message recovery read: the restart stops, and post-ack message recovery starts no restart while held); `reconnectSession: status check` (nothing is typed); or `approvePreSessionDialogs: readiness status read` (a starting instance's own read: the server stops answering its startup prompts and types nothing). `<persona>` is `"<name>" (key=<key>)` or `persona=<key>`. | As for the notice. |
 | The same two lines ending `— the persona was already latched with this case; …` | The persona was already held for this reason, and a read found the row unchanged. Nothing new is posted. While the row stays as it is, every health check reads it, logs an `isSessionAlive: status` line like this one, then `[slack] health-check: liveness unknown for persona=<key> — skipping it this tick; not read as dead`. | Nothing more: this is the hold working. |
 | The same two lines ending `— the persona relatched; …` | The persona was held for another reason and is now held for this one, with one new notice. | As for the notice. |
-| `[slack] spawnForPersona: <step> refused for <persona>: <error> — CONFLICT: the latch-time status read latched the persona, so that latch stands; no spawn-failure notice; nothing more is called`, or the same with `— UNUSABLE NAME:` and `` | A launch step met a tmux session conflict or an unusable tmux session name, and the one state read made right after it found the row pending with no launch start, which held the persona for that (its `spawnForPersona: latch-time status read` line comes first). One hold and one notice, *Held: launch start not recorded*. | As for the notice. |
+| `[slack] spawnForPersona: <step> refused for <persona>: <error> — CONFLICT: the latch-time status read latched the persona, so that latch stands; no spawn-failure notice; nothing more is called`, or the same with `— UNUSABLE NAME:` and `` | A launch step met a tmux session conflict or an unusable tmux session name, and the confirmed state read made right after it found the row pending with no launch start, which held the persona for that (its `spawnForPersona: latch-time status read` line comes first). One hold and one notice, *Held: launch start not recorded*. | As for the notice. |
 | The two lines above with `latching the persona failed: <error>` as the outcome, `[slack] persona-episodes: persona=<key> launch-start-not-recorded notice failed: <error>`, `[slack] <site>: <what> for <persona>: applying the own-row rules failed: <error>` | An internal error while holding the persona or posting its notice: the step that read the row still stopped, but the hold may not be recorded or the notice may be missing. | Report it as a bug, with the persona's lines. |
 
 ---
@@ -5234,7 +5394,7 @@ grep -h -E 'live-row-sequence: .*(persona=ops_bot\b|\(key=ops_bot\)|cscb_ops_bot
 
 A confirmed change applies additions and removals on the running server, with
 no restart. A rename is both: the old key is removed and the new key is added.
-The new key, and any persona added in a removed persona's working
+When supported, the new key, and any persona added in a removed persona's working
 directory, is brought up only once the old instance there has ended: while
 the old row is still running it waits (see
 [A persona waiting on an old instance](#a-persona-waiting-on-an-old-instance)).
@@ -5242,7 +5402,8 @@ Every line below is in `server.log` only. The only things posted to Slack
 are an added persona's storage warning and spawn-failure notice, both at its
 own destination (below); a removal posts nothing.
 
-**Added persona.** It is brought up as at a start: its `persona-start` line,
+**Added persona.** A refused entry is recorded but receives no service; see
+[`persona-agent-refused`](#persona-agent-refused). A supported entry is brought up as at a start: its `persona-start` line,
 then any class line under
 [Persona diagnostic classes](#persona-diagnostic-classes), each with its usual
 fix. A persona that can't come up (bad credentials, a missing directory)
@@ -5254,7 +5415,7 @@ instead of `up at apply`.
 
 | Line | Meaning |
 |---|---|
-| `[slack] persona "<name>" (key=<key>): up at apply — launching` | It came up and its instance is being launched. Normal. |
+| `[slack] persona "<name>" (key=<key>): up at apply — launching` | The persona came up and enters ordinary launch/reconnect handling, including same-identity restoration below. A compatible matching Typed (uncovered) live session reconnects without a Launch and keeps its worker; a covered live session uses [ordinary covered reconnect](#a-personas-instance-runs-but-isnt-connected), keeping the Conversation with one replacement worker. |
 | `[slack] persona "<name>" (key=<key>): launch at apply failed: <error>` | The launch threw. Look for a spawn-failure notice at the persona's destination and the persona's lines around it; if nothing explains it, report it as a bug. |
 | `[slack] persona "<name>" (key=<key>): storage check at apply failed: <error>` | An internal error in the storage check. The bring-up went on. Report it as a bug. |
 | `[slack] persona "<name>" (key=<key>): not brought up — the server is shutting down` | The server was stopping, so the persona wasn't brought up or launched. It comes up at the next start. |
@@ -5312,7 +5473,7 @@ one. A persona renamed and then renamed back does the same. See
 | `[slack] invalid-flags-hold: persona=<key> hold forgotten — it began under agent-director version <version>; nothing is posted or retried` | The persona was held because agent-director rejected its launch; its hold ended with it, with no post and no retry. |
 | `[slack] persona teardown of "<name>" (key=<key>): <step> failed: <error>`, any other step | An internal error. The other steps still ran. Report it as a bug. |
 | `[slack] dry-run: persona teardown of "<name>" (key=<key>): skipping the agent-director kill of cscb_<key>; the row is kept` | Dry run: the instance and its row are left alone; every other step ran. |
-| `[slack] Cancelled restart timer for persona=<key>` | A restart that was pending for it was cancelled. |
+| `[slack] Cancelled restart timer for persona=<key>` | A pending restart timer was cancelled because its session mapped successfully, its persona was torn down or the server is shutting down. Successful native reconnection keeps the failure count, restart limit and clean-exit-loop history. |
 | `[slack] unavailable-retry: persona=<key> stopped[ (pending-only)] — the persona was torn down` | Its retries after an agent-director refusal were stopped. |
 | `[slack] persona teardown of "<name>" (key=<key>): stopping its UNAVAILABLE retry timer before its turn failed: <error>` | An internal error in that stop, for a destructively modified persona; the teardown still runs. Report it as a bug. |
 | `[slack] waitForWaitingAndReconnect: persona=<key> — cancelling its launch's wait for its working row` | Its launch was waiting for a `working` row. The wait is cancelled, so the teardown doesn't wait up to 10 minutes for it. |
@@ -5323,9 +5484,38 @@ one. A persona renamed and then renamed back does the same. See
 | `[slack] persona-notifier: persona=<key>: dropped <n> held notice(s), not posted — the persona was torn down` | Notices that were waiting for its Slack client before the teardown started are dropped. A notice raised during the teardown is never dropped: it is written (above). |
 | `[slack] persona-destination-hold: hold cancelled — <n> held notice(s) for "<name>" (key=<key>) dropped, not posted` | Notices that were waiting for its failing destination are dropped, as soon as the teardown starts, so none of them reaches Slack while it runs (for a changed persona, not the new destination either). |
 
+**Same-identity refusal and restoration.** Before preview/confirmation, selecting Typed or removing or invalidating `agent_delivery` also removes `busy_send_timing` in the same `config.json` edit ([paired edit](../../docs/configuration.md#persona-fields)); otherwise the whole file is invalid. Confirming missing or invalid
+`agent_delivery` stops Slack and releases MCP registration before closing its
+transport. Both releases are attempted even if one fails; refusal makes no
+agent-director call and does not recover, kill, pause, tear down or retire the
+identity. Its running session, Conversation, queue, Thread Memory, input holds,
+incarnation and channel choices stay intact. Delayed service work is suspended.
+
+Add `"agent_delivery": "typed"` or `"agent_delivery": "busy_send"` in `config.json` (with the paired timing removal for Typed), read the
+[pending preview](#pending-changes), then [confirm](../../docs/reload.md#confirming-a-change).
+Restoration uses current credentials and ordinary checks once, including when
+credential content changed in the same confirmation. A compatible matching Typed
+(uncovered) live session reconnects without Launch and keeps its worker: one
+plain spawn is rejected with `ErrInstanceIdCollision`, then CSCB reconnects.
+
+A covered live session follows [ordinary covered reconnect](#a-personas-instance-runs-but-isnt-connected),
+keeping the same Conversation with one replacement worker. Other cases follow
+ordinary Conversation-resume rules, and existing holds still apply. Accepted
+work, including `/interject`, cron and an accepted-only journal
+skipped at a refused start, resumes in queue order after service returns under
+the existing [receipt and uncertain-input controls](#uncertain-input-and-retained-delivery).
+
+| Line in `server.log` | Meaning and action |
+|---|---|
+| `[slack] persona "<name>" (key=<key>): updated in place (<settings>); its instance and Conversation are kept; bringing it up through the ordinary checks` | Restoration has entered ordinary bring-up; follow any subsequent credentials, directory or hold diagnostic. A failure to forget the cached DM destination appends `; forgetting its cached DM conversation failed: <error>`; report that internal failure. |
+| `[slack] persona-agent-refused: <full refusal.message>` | The confirmed declaration refuses this unchanged identity; the safe message is defined under [`persona-agent-refused`](#persona-agent-refused). This apply does not write another startup-errors entry. The line alone does not establish successful release of both services; check the failure lines below. |
+| `[slack] persona "<name>" (key=<key>): stopping its Slack connection for its Agent Delivery refusal failed: <error>` | Slack release failed; MCP release was still attempted. Report the failure with the persona's lines. |
+| `[slack] persona "<name>" (key=<key>): dropping its MCP session for its Agent Delivery refusal failed: <error>` | MCP release failed; Slack release was still attempted. Report the failure with the persona's lines. |
+| `[slack] persona "<name>" (key=<key>): in-place update failed: <error>` | The confirmed declaration stays applied, but service effects may be incomplete: suspension, either release or restoration can fail. Check the specific release failures above and the persona's [bring-up diagnostics](#persona-diagnostic-classes), then report this internal error. |
+
 **Destructively modified persona.** A kept persona whose `credentials_file`
 path or `working_directory` changed gets both: the removed persona's teardown
-lines, then the added persona's bring-up lines (`persona-start`, then
+lines, then, when supported, the added persona's bring-up lines (`persona-start`, then
 `up at apply — launching` or a class line). Its teardown keeps the old row,
 and its bring-up starts a new conversation on the same instance `cscb_<key>`
 over it; when the old session is still running (its kill did not succeed),
@@ -5340,6 +5530,10 @@ is held again, with one new notice, only if it meets a conflict again: at its
 launch, or when the server later reads conflicting labels on its own row.
 A restart or retry that was pending for it is cancelled
 when its teardown is queued, so the old entry is never relaunched in between.
+Removal, destructive path/name replacement and key-changing rename take
+precedence even when either side is refused. A refused new half is recorded
+but unserved; the retired old session is never kept or resumed. Queue work
+stays under its original key.
 No notice raised during its teardown reaches the new half's destination (see
 [A notice raised during a teardown](#a-notice-raised-during-a-teardown)).
 `[slack] persona teardown of "<name>" (key=<key>): <step> before its turn failed: <error>`
@@ -5366,7 +5560,7 @@ destination or at the new half's. Every notice raised for it in that time is
 written to `startup-errors.log` and `server.log` instead, and none is
 dropped:
 
-```
+```text
 [<time>] [persona-teardown-notice] persona "<name>" (key=<key>), raised during its teardown: <the notice's text>
 ```
 
@@ -5495,7 +5689,7 @@ grep -h -E 'retired-keys: (recorded|cannot record) .*cause=absent-at-start|recon
 | Line | Meaning |
 |---|---|
 | `[slack] spawnForPersona: "<name>" (key=<key>)'s key is retired (<mark words>) — its first launch is a reuse spawn of the same id, never a plain spawn or a resume` | The persona's key is retired, so its launch starts a new conversation on the same instance. `<mark words>` is `no new life has begun yet, so any row it has is the old life` or `its new life has begun`. Normal. |
-| `[slack] spawnForPersona: the retired key's reuse spawn of "<name>" (key=<key>) collided — fetching current state; this is the one get-then-act a reuse collision gives` | Its instance was still running, so nothing started; the server reads the instance next, once. An old life is then replaced (the `replacing the row of … (its key is retired …` line, under [Other lines you may see](#other-lines-you-may-see)); a new life is kept. Normal. If the new conversation it then tries collides too, the server tries no more in this attempt: nothing is counted and the persona's retry timer is armed with `collision`, so it is tried again later. |
+| `[slack] spawnForPersona: the retired key's reuse spawn of "<name>" (key=<key>) collided — fetching current state; this is the one get-then-act a reuse collision gives` | Its instance was still running, so nothing started; the server makes one logical read of the instance next, with the [settle qualification](#a-persona-posts-a-held-launch-start-not-recorded-notice). An old life is then replaced (the `replacing the row of … (its key is retired …` line, under [Other lines you may see](#other-lines-you-may-see)); a new life is kept. Normal. If the new conversation it then tries collides too, the server tries no more in this attempt: nothing is counted and the persona's retry timer is armed with `collision`, so it is tried again later. |
 | `[slack] spawnForPersona: "<name>" (key=<key>)'s key is retired (<mark words>; last read <state>) — not resuming: a reuse spawn of the same id first; nothing is deleted` | A path that would have resumed the persona starts a new conversation instead. Normal. |
 | `[slack] reuseSpawnForPersona: "<name>" (key=<key>)'s key is retired and its new life has begun — answering fresh-retired; <mark>` | The new conversation started; a start's summary counts it under `fresh as retired keys`, not under `fresh-spawned`. `<mark>` is `its mark is set in the retired-key record` or `its mark was already set, so nothing is written`; normal. `writing its mark failed, so this server holds the mark in memory and writes it again at the key's next launch decision` follows a `cannot mark` line (below). |
 | `[slack] reuseSpawnForPersona: "<name>" (key=<key>)'s key was recorded as retired while this reuse spawn's launch attempt was in flight (<how>) — the launch was decided before that recording, so its life is the old life: no mark is set; answering spawned` | A new conversation started, but the key was retired (again) after its launch attempt started, for example by a confirmed change applied at that moment. That conversation is the old life, so the key is not marked; the persona's next launch (for a confirmed change, its bring-up) replaces it and starts the real new conversation, with an `answering fresh-retired` line. `<how>` is `it was not recorded when the launch attempt started`, `recorded again while the launch attempt was in flight` or `its record generation could not be read, so a recording during the launch attempt cannot be ruled out` (the last follows a `record-generation query` line, below). Normal. |
@@ -5524,7 +5718,7 @@ assignment to stop intake. Mode-only edits and copied fields assign nothing
 
 A change of `channel_mode` also applies in place, keeping every session (see
 [Confirming a pending change](#confirming-a-pending-change)). The persona's
-instance, conversation, Slack connection and MCP session are kept. The new
+instance, conversation, Slack connection and MCP session are kept for these routing changes. The new
 values govern its next message, tool call, permission prompt and notice.
 This holds for a supported persona that is `retrying` or `broken` too: it uses the new
 values once it is up. Own or inherited `stop_hook_bootstrap` changes also
@@ -5547,11 +5741,11 @@ service update. See [Pending changes](#pending-changes) before confirming.
 
 | Line | Meaning |
 |---|---|
-| `[slack] persona "<name>" (key=<key>): updated in place (<settings>); its instance, Slack connection and MCP session are kept` | The change was applied. `<settings>` lists what changed, such as `channels, dm.contact` or `permission_prompts, dm.enabled`, in either mode. Normal. The same line is logged for a persona that is `retrying` or `broken`, though it has no instance, connection or session yet; it serves with the new values once it comes up. |
+| `[slack] persona "<name>" (key=<key>): updated in place (<settings>); its instance, Slack connection and MCP session are kept` | The routing change was applied. `<settings>` lists what changed, such as `channels, dm.contact` or `permission_prompts, dm.enabled`, in either mode. Normal. The same line is logged for an ordinary supported persona that is `retrying` or `broken`; it serves with the new values once it comes up, without this line asserting its live service state. |
 | `[slack] persona "<name>" (key=<key>): updated in place (<settings>); its instance is kept; bringing it up through the ordinary checks` | A confirmed supported agent declaration restores a refused persona without changing identity. Normal: follow the ordinary bring-up lines to see whether it comes up or needs a credentials/directory/Slack fix; this line alone does not mean it is up. Its cached DM conversation is forgotten. If the line ends `; forgetting its cached DM conversation failed: <error>`, report that internal error; bring-up still proceeds. |
 | … the same line ending `; its cached DM conversation is forgotten` | The destination setting (`permission_prompts`) or `dm.*` changed, so the next post to a DM destination opens the DM again. Normal. |
 | … the same line ending `; forgetting its cached DM conversation failed: <error>` | An internal error. The new values still apply. Report it as a bug. |
-| `[slack] persona "<name>" (key=<key>): in-place update failed: <error>` | An internal error. The new values still apply, because the server reads them at each use. Report it as a bug. |
+| `[slack] persona "<name>" (key=<key>): in-place update failed: <error>` | For a routing-only update, the confirmed routing values still apply because the server reads them at each use; report the internal error. If the confirmation also changes Agent Delivery service, effects may be incomplete: follow the [service-transition and release-failure reference](#a-persona-was-added-or-removed-by-a-confirmed-change). |
 
 ---
 
@@ -5596,7 +5790,7 @@ does. Any other Slack error, or a network failure, doesn't mark it.
 
 **What the log shows:** one line, logged at once:
 
-```
+```text
 [slack] persona-credentials-refused: personas[<i>] "<name>" (key=<key>) path="<credentials file>": bot_token refused by a Web API call (<method>): Slack error <code>
 ```
 
@@ -5900,6 +6094,7 @@ starts fresh too.
 | The persona invoked its own `reply` or `react` tool after the delivery, even if the post failed or targeted another conversation. | The call suppresses that delivery's reminder. Diagnose any posting failure separately. |
 | The input was a scheduled prompt, `/interject` or a reminder. | These inputs never arm reminders. |
 | The persona's session changed, its row finished or disappeared, or it was torn down. | Pending reminder checks for the previous running life are cancelled. |
+| The `working` → `waiting` transition was observed 24 hours or more after the message was delivered. | Pending reminder checks expire 24 hours after delivery, so none is queued. A reminder already queued still follows normal delivery. |
 | The persona answers through another service or only with `edit_message`. | Set its `stop_hook_bootstrap` to `false` and confirm the change to avoid unnecessary reminders. |
 | A reminder was queued before opt-out was confirmed. | Already accepted queue items follow normal delivery; disabling reminders affects subsequent checks. |
 
@@ -5923,16 +6118,22 @@ count that against the persona's restart limit and doesn't give up on it.
 A refusal posts no `Spawn failure:` notice and writes no `spawn-failed`
 entry to `startup-errors.log`. The launch or restart that met it stops
 there, and nothing more is killed or launched in it.
+
 Instead it retries the persona on its own: 30 s after the refusal, then after
 60, 120 and 240 s more, then every 300 s, for as long as the refusal lasts.
 It does this whatever `session_restart_delay` and `health_check_interval`
-are, `0` included. Each retry reads the persona's state first, never starts a
+are, `0` included.
+
+Each retry reads the persona's state first, never starts a
 second instance over one that is running, and reconnects or relaunches it as
 the restart path would. Once agent-director answers again, the next retry can recover an uncovered instance or relaunch a finished one. A live covered instance uses conditional reconnect when the matching client and binary support it; otherwise follow its persona-restart notice; see [Compatibility](../../docs/agent-director.md#delivery-and-reconnect-compatibility).
+
 A launch that timed out, or that agent-director refused as not answering or
-not able to act right now, is followed by one read of the persona's row and
+not able to act right now, is followed by a read of the persona's row (with
+the [settle qualification](#a-persona-posts-a-held-launch-start-not-recorded-notice) if pending without a valid launch start) and
 no further launch in that attempt (see
 [A launch that timed out](#a-launch-that-timed-out)).
+
 After any launch of the persona (a start, a restart, a confirmed change's
 bring-up, a replacement or a retry's relaunch), after a launch that timed out
 while its instance is still starting, and whenever the server finds
@@ -5940,7 +6141,9 @@ its instance still starting, the later retries read its state (the
 lines say `pending-only`): they wait while its session is still starting,
 never launch over it, never end it except for the one end of the server's
 own stuck launch, stop once it has started, and hand the
-persona back to one more recovery if the instance is gone. From
+persona back to one more recovery if the instance is gone.
+
+From
 agent-director's grace period (`pending_grace_seconds`) past the launch's
 start, each retry also checks the starting instance once with agent-director
 (the `pending-row: … rule (retry)` lines), and the restart path's retries do
@@ -6209,7 +6412,7 @@ grep -h -E 'persona-episodes: persona=ops_bot unclassified-error |unavailable-re
 | `[slack] reuseSpawnForPersona: reuse spawn refused for "<name>" (key=<key>): <error> — no spawn-failure notice; nothing more is called` | agent-director refused the spawn that brings the persona up fresh on its own instance id (after a resume that found no conversation, or a replacement's launch): it can't act right now, tmux isn't available, it refuses its config file, or an error the server can't classify (an `ErrInvalidFlags` after a version re-check that let the server run on ends `<error>` with `(after one immediate agent-director version re-check: <answer>)`). Nothing else is launched, killed or deleted, no `Spawn failure:` notice is posted and nothing is counted; the retries above take over. | Nothing. If it keeps happening, see **It never clears** below. |
 | `[slack] spawnForPersona: collision get failed for "<name>" (key=<key>): <error> — nothing more is called`, `[slack] spawnForPersona: ErrJsonlMissing diagnosis get failed for "<name>" (key=<key>): <error> — nothing more is called` | Not expected: a read of the persona's row during a launch failed with an error the server neither refuses nor recognises. The launch stops there (after the `ErrJsonlMissing diagnosis get`, nothing is diagnosed or launched), with no `Spawn failure:` notice and no `spawn-failed` entry. | Report it as a bug, with the persona's lines. |
 | `[slack] unavailable-retry: persona=<key> retry <n> — rerunning its recovery` | Retry `<n>` runs: it reads the persona's state, then attempts recovery. Uncovered instances can reconnect; covered instances use conditional reconnect with the matching client and binary, or retain the persona-restart fallback. | Nothing. |
-| `[slack] unavailable-retry: persona=<key> retry <n> (pending-only) — reading its row` | Retry `<n>` runs after a launch, or while the instance is still starting: it only reads the persona's state (and, when it is still starting, reads its row once more to tell whether it is the persona's own launch), and types nothing and launches nothing. | Nothing. |
+| `[slack] unavailable-retry: persona=<key> retry <n> (pending-only) — reading its row` | Retry `<n>` runs after a launch, or while the instance is still starting: it only reads the persona's state (and, when it is still starting, makes one more logical row read with the [settle qualification](#a-persona-posts-a-held-launch-start-not-recorded-notice) to tell whether it is the persona's own launch), and types nothing and launches nothing. | Nothing. |
 | `[slack] unavailable-retry: persona=<key> retry <n>[ (pending-only)]: <reason> — re-armed[ in <mode> mode], next retry in <s> s` | The retry didn't finish the recovery; the next is due in `<s>` s. ` (pending-only)`: the retry only read the state. ` in pending-only mode`: the next retries only read the state; ` in full mode`: they recover the persona again. `<reason>`: a `<cause>` as above (agent-director still refuses), `launch-in-flight`, `live-row-sequence-in-flight` or `old-life-wait-in-flight` (a launch for the persona was already running, the server was replacing its old instance, or the server was ending an old instance the persona waits on, see [An old instance the server is ending](#an-old-instance-the-server-is-ending), so the retry did nothing; with or without ` (pending-only)`), `live-row-sequence-waiting` (the server began replacing the persona's old instance while the retry waited its turn, so the retry did nothing), `launch-failed` (the relaunch failed and was counted toward the restart limit), `reconnect-deferred` (the instance runs but couldn't be reconnected yet), `pending-deferred` (the instance is still starting, so nothing was typed), `launched` (the relaunch succeeded; the next retries only read the state until the new session has started, unless agent-director refused another call during that retry or a kill failed, when they recover the persona again), `row-pending` (the instance is still starting, and it is the persona's own launch), `live-row-sequence-started` (the instance is still starting but is an old one, a retired persona's or one in another working directory or config directory, so the server began replacing it: the `live-row-sequence:` lines follow, and the retry itself launched and typed nothing), `restart-not-initialised` (the server was still starting), `liveness-unknown` (agent-director couldn't report the persona's state, so nothing was done; see [agent-director can't report a persona's state](#agent-director-cant-report-a-personas-state)). A `<cause>` after ` (pending-only)`, with ` in full mode`: agent-director refused another call for the persona while the retry read its state, so the retries go on and the next one recovers the persona again, whatever the state read. `the retry failed: <error>` after ` (pending-only)`: agent-director couldn't report the state; it is usually followed by ` in full mode`, and the next retry recovers the persona again. `the retry failed: <error>`, `the retry gave no answer`, `no cause given` or `unnamed` mean an internal error, and the retries go on. | Nothing while it is agent-director refusing: see below if it never clears. `launch-failed` repeating: read the `Session relaunch failed` and spawn-failure lines for the persona. An internal error that repeats: report it as a bug, with the persona's lines. |
 | `[slack] Restart retry skipped for persona=<key> — <a launch is in flight\|its live-row sequence runs\|an old-life wait step it waits on runs>; no agent-director call` | A retry found work for the persona already running and made no call: a launch of it, the server replacing its old instance, or the server ending an old instance it waits on (see [An old instance the server is ending](#an-old-instance-the-server-is-ending)). That work decides the outcome; the retry comes back later. | Nothing. |
 | `[slack] Restart retry skipped for persona=<key> — the persona is at the restart cap; nothing killed or launched` | While a retry waited, a failed launch brought the persona to the restart limit (5 failures in a row, with its `SpawnCapReached` notice): the relaunch of other recovery work for the persona, or a resume that ended before its session started, counted when its row was read (see [A persona's resumed launch ends before it reports in](#a-personas-resumed-launch-ends-before-it-reports-in)). The retry made no call and counted nothing; `stopped — the persona is at the restart cap` follows. The same line comes from the bring-up right after the server's own check ended a hold of a persona already at the restart limit (after `clear-latch` only when the reset of its restart limit failed, since that clear clears the limit first): nothing was launched, and the `latch-clear: … answered capped` line follows instead (see **A held persona at the restart limit** under [A persona posts a Held: tmux session conflict notice](#a-persona-posts-a-held-tmux-session-conflict-notice)). | As for that stopped line: restart the server to retry it. Check first that agent-director answers: `agent-director version` (see **It never clears** below). |
@@ -6254,8 +6457,12 @@ out when the server's call to agent-director runs past
 `agent_director_call_timeout_ms` (`ErrCallTimeout`), or when agent-director
 answers `ErrTmuxUnresponsive` saying the session may have been created. Such a
 launch may still have started the instance, perhaps held at a startup prompt.
-So the server reads the persona's row once with `get` and launches nothing
-more in that attempt. It makes the same one read after every other launch
+
+So the server reads the persona's row with `get` and launches nothing
+more in that attempt. A pending row without a valid launch start follows
+the [settle qualification](#a-persona-posts-a-held-launch-start-not-recorded-notice); other shapes get one read.
+
+The same rule applies after every other launch
 agent-director refuses as not answering ("still stopping", "still starting",
 tmux unreadable, a "duplicate session" whose holder it could not read, or a
 pre-spawn scan that could not answer). The launch is never counted, nothing
@@ -6281,7 +6488,7 @@ grep -h -E 'one get after the .* \(key=ops_bot\)|\(key=ops_bot\)(.s key)? .*time
 
 | Line | Meaning | What to do |
 |---|---|---|
-| `[slack] spawnForPersona: one get after the <call> of "<name>" (key=<key>) ended in <form>: read <read>; this launch's row: <yes (launch start <time>)\|no> — <outcome>; no launch in this attempt` | The launch answer was uncertain; one AD `get` records whether the row belongs to this launch. A covered pending row stays under the ordinary retry timer; no startup prompt is automatically answered. | Nothing unless the retry/outage notice asks for action. |
+| `[slack] spawnForPersona: one get after the <call> of "<name>" (key=<key>) ended in <form>: read <read>; this launch's row: <yes (launch start <time>)\|no> — <outcome>; no launch in this attempt` | The launch answer was uncertain; one logical AD `get`, with the [settle confirmation and extension rules](#a-persona-posts-a-held-launch-start-not-recorded-notice), records whether the row belongs to this launch. A covered pending row stays under the ordinary retry timer; no startup prompt is automatically answered. | Nothing unless the retry/outage notice asks for action. |
 | `[slack] <site>: <what> for "<name>" (key=<key>): this launch's row left pending for <state> after its launch timeout — the tmux-unresponsive condition ends if it holds (rule 3)` | A later read (`<site>: <what>`, for example a retry's read or a health check's) found the timed-out launch's instance started. The `persona-episodes … tmux-unresponsive ended — after a launch timeout, …` line comes just before it when the record was open (see [A persona posts a Not answering notice](#a-persona-posts-a-not-answering-notice)) | Nothing |
 | `[slack] spawnForPersona: "<name>" (key=<key>)'s key is retired and its reuse spawn timed out but launched (its row is this launch's) — its new life has begun; <mark>; the launch answers retrying` | A reuse of a retired persona's key timed out, and the read found its own new row: the key's new life is recorded (`<mark>` says whether the record was written), and an old instance the persona's directory waited on is no longer waited on | Nothing. If `<mark>` says the write failed, see [The retired-key record can't be read or is invalid](#the-retired-key-record-cant-be-read-or-is-invalid) |
 | `[slack] spawnForPersona: "<name>" (key=<key>)'s key was recorded as retired while its reuse spawn's launch attempt was in flight (<how>) — the reuse timed out but launched; its life is the old life: no mark is set` | A confirmed change recorded the key during the timed-out launch, so the row it started is treated as the old life and replaced | Nothing |
@@ -6485,7 +6692,7 @@ personas. Each kill's tries log their own lines (see
 | `[slack] reconcileOrphans: after the findMissing sweep for the rows the start sweep killed — no post-sweep get is made: its caller stopped` | The server began stopping during that run, so no persona's row is read after it. | Nothing. |
 | `[slack] reconcileOrphans: findMissing after the kills of <n> row(s): missing=<n> [<ids>] still-live=<n> [<ids>] not-judged=<n> [<ids>] — a row that still reads live is killed again by the next start's sweep when it sweeps it; a not-judged row was pending and not judged by this run (retry later)` | Which stopped instances agent-director now reads as gone (`missing`), which still read running (`still-live`, stopped again by the next start), and which were still starting (`pending`) and not judged this time (`not-judged`, no fault: looked at again at the next start). | Nothing, unless the same rows stay `still-live` start after start: then check them with `agent-director get --instance-id <id>` and follow the "Operator actions" section of agent-director's README. |
 | `[slack] reconcileOrphans: findMissing after the kills of <n> row(s) failed — each reads as it did, and a live one is killed again by the next start's sweep when it sweeps it` | The `find-missing` run failed (its own failure line comes first). The start goes on. | Nothing, unless it repeats: then check that agent-director answers (`agent-director version`). |
-| `[slack] old-life hold: ended on "<real path>" for oldKey=<key> (instanceId="<id>"): <reason>[ (<read>)]; waiting personas: <keys\|none>` | The server stopped tracking an instance because agent-director reads it finished: the `find-missing` run listed it (`a find-missing run listed the old row in its ids`, read `reconcileOrphans: findMissing sweep`), or a read of its row found it `ended` or `missing` (`reconcileOrphans: start sweep list` for the start's listing, `reconcileOrphans: status read between kill tries` for a read between a kill's tries). A kill alone never ends it, whatever it answered, so an instance the kill stopped stays tracked until such a read. | Nothing. |
+| `[slack] old-life hold: ended on "<real path>" for oldKey=<key> (instanceId="<id>"): <reason>[ (<read>)]; waiting personas: <keys\|none>` | The server stopped tracking an instance because an eligible or exactly authorized observation reads it finished ([hold contract](../../docs/architecture.md#the-old-life-hold)): the `find-missing` run listed it (`a find-missing run listed the old row in its ids`, read `reconcileOrphans: findMissing sweep`), or a read of its row found it `ended` or `missing` (`reconcileOrphans: start sweep list` for the start's listing, `reconcileOrphans: status read between kill tries` for a read between a kill's tries). A kill alone never ends it, whatever it answered, so an instance the kill stopped stays tracked until such a read. | Nothing. |
 | `[slack] old-life hold: began again on "<real path>" for oldKey=<key> (instanceId="<id>"): <cause> — one hold is kept, on its held directory` | The server was already tracking this instance. It keeps one record of it, still in the directory it already had (the one the line names), with the new cause; a directory the persona declares does not move it, because the old row's real directory wins. Only a later read of the row showing another directory moves it. | Nothing. |
 | `[slack] old-life hold: an end observer failed for instanceId="<id>": <error>`, `[slack] reconcileOrphans: beginning the old-life hold of instanceId=<id> failed: <error>`, `[slack] reload: beginning the old-life hold of <id> failed: <error>`, `[slack] old-life hold: noting the read of instanceId=<id> failed: <error>`, `[slack] old-life hold: ending the hold of persona=<key> for its new life failed: <error>`, `[slack] old-life hold: marking instanceId=<id> kill-failed failed: <error>` | An internal error tracking an old instance. The start, change or read went on. | Report it as a bug, with the lines around it. |
 | `[slack] reconcileOrphans: summary — listed=<n> killed=<n> kept=<n> (kill-failed=<n>) recorded-as-retired=<n> left-unkilled-for-latch=<n>` | The clean-up's last line. `listed`: every instance it read. `killed`: instances it stopped. `kept`: instances left running or finished as they were (finished ones, ones the persona keeps, ones whose directory check waits for the persona's launch, kills that didn't succeed, and any left after a stop), `kill-failed` of them the kills that didn't succeed. `recorded-as-retired`: keys of personas no longer configured that it recorded as retired (see [Added again or renamed back](#added-again-or-renamed-back)). `left-unkilled-for-latch`: instances of held personas. | Nothing. With `kill-failed` above 0, read the `orphan-cleanup` entries. |
@@ -6702,10 +6909,14 @@ sequence described below. Queued work and its order are retained for ordinary
 delivery, but a successful replacement does not prove delivery. See
 [Reload's timing](../../docs/reload.md#when-next-launch-and-server-wide-changes-take-effect).
 
+`ErrDeliveryMissing` and `ErrDeliveryUnsupported` are non-transient launch failures. Their diagnostics are name-only: the lines and notices retain the error name and no supplied or rejected value. These are defects under CSCB's explicit Claude delivery contract, distinct from [configuration refusals](#persona-agent-refused) and the `ErrInvalidFlags` [*Cannot launch* hold](#a-persona-posts-a-cannot-launch-notice); see their focused entries below.
+
 | Line | Meaning |
 |---|---|
 | `[slack] teardownBots: no spawn row for persona "<name>" (key=<key>) — skipping`, `[slack] teardownBots: persona "<name>" (key=<key>) already terminal (state=<state>) — skipping` | `stop --stop-bots` or `clean_restart` found no instance for the persona, or a finished one: it counts as stopped. On the terminal for `stop --stop-bots`, in `clean_restart.log` for `clean_restart`. Nothing. |
-| `[slack] teardownBots: pause failed for persona "<name>" (key=<key>) — escalating to kill: <description>` | The pause was refused for a reason that leads on to the force-kill (the session already gone, the bot still launching, a pause timeout, agent-director not answering after 3 tries, or an answer the teardown gives no other meaning). Nothing: the force-kill's lines follow. |
+| `[slack] teardownBots: Warning: pause was not fenced for persona "<name>" (key=<key>) (instance="cscb_<key>"); a message being handed over at that moment may not arrive` | Emitted once for a covered bot when `not_waiting` / `turn_pending` refusals select plain-pause fallback, naming the bot and instance: the fallback cannot fence its hand-overs. A retried plain pause does not repeat it. Uncovered, pending or unknown-coverage rows start with plain pause silently; an `agent_not_covered` refusal also switches silently because there is no covered hand-over to fence. On stderr for `stop --stop-bots`, in `clean_restart.log` for either restart form. A concurrent hand-over can be lost even if CSCB records delivery; it is not automatically resent. An older, unknown or unparseable version starts with plain pause and emits no fallback warning. This warning adds no Slack post or startup-error class. |
+| `[slack] delivery persona=<key>: wait_turn_raced: hand-over is unconfirmed; the agent may not have taken it in; CSCB records it delivered and will not resend it automatically` | Info in `server.log`: the hand-over is unconfirmed. CSCB records this Final as delivered without proving take-in or blocking delivery. CSCB does not resend it. Failed or blocked hand-overs keep their error logging. |
+| `[slack] teardownBots: pause failed for persona "<name>" (key=<key>) — escalating to kill: <description>` | The pause was refused for a reason that leads on to the force-kill (the session already gone, the bot still launching, a pause timeout, exhausted shared pause slots, or an answer the teardown gives no other meaning). Nothing: the force-kill's lines follow. |
 | `[slack] teardownBots: persona "<name>" (key=<key>) exited cleanly in <ms>ms`, `[slack] teardownBots: persona "<name>" (key=<key>) force-killed after <ms>ms` | The persona was stopped, after its pause or by the force-kill (after a refused pause, or at `exit_timeout`; `clean_restart <bot>…` never force-kills after a successful pause). Nothing. |
 | `[slack] teardownBots: kill failed for persona "<name>" (key=<key>): <description>` | The force-kill did not stop the persona; its `could not stop persona` line follows once every persona has finished. See [`stop --stop-bots` or `clean_restart` could not stop a persona](#stop---stop-bots-or-clean_restart-could-not-stop-a-persona). |
 | `[slack] <command>: could not append a line to server.log: <error>` | `stop --stop-bots` or `clean_restart` could not append one of its report lines to `server.log` (for example, the state directory isn't writable). For `stop --stop-bots` the line is on the terminal; for `clean_restart` it is in `clean_restart.log` only. The print, `startup-errors.log` and the exit status are unchanged. Check the state directory's permissions and free space. |
@@ -6731,15 +6942,15 @@ delivery, but a successful replacement does not prove delivery. See
 | `[slack] pending-row: "<name>" (key=<key>)'s pending row is not covered (<reason>: <why>) — it goes through the live-row sequence, the conversation not kept (alert context recovery); no approver, nothing typed` | A row that is still starting (`pending`) is not the persona's current launch, so the server replaces it as an old instance, never typing into it: it ends it with a checked kill, then, while it still reads `pending`, waits until agent-director's grace period (`pending_grace_seconds`) has passed since that launch's start, confirms it has ended (one more checked kill if needed) and brings the persona up on a new conversation on the same instance (the `live-row-sequence:` lines below). `<reason>`: `cwd-mismatch` (`its cwd differs from the persona's working directory`: it was launched in another directory), `config-dir-mismatch` (`its config_dir label is missing or differs`: it was launched with another `claude_config_dir`, or records none) or `retired-key-old-life` (`its key is retired and no new life has begun yet, so the row is the old life`: see [Added again or renamed back](#added-again-or-renamed-back)). During a launch the `replacing the row of … a live row goes through the live-row sequence first …` line follows; after a restart's or a retry's check, the `pending-row: … live-row sequence start answered <answer>` line. Nothing. |
 | `[slack] spawnForPersona: replacing the row of "<name>" (key=<key>) (<why>; last read <state>): a reuse spawn of the same id; nothing is deleted` | The row was finished (`<state>` `ended`, `missing` or `no-row`), so the persona is brought up on the same instance id at once (the `reuseSpawnForPersona:` lines follow). `<why>` is `tag_prompt marker missing`, `its cwd differs from the persona's working directory`, `resume_enabled is false`, `its agent differs from the persona's configured agent`, `its config_dir label is missing or differs`, `its model or effort differs from what its conversation started with` or `its Bot MCP URL label is missing or differs`. Nothing if intended; otherwise review the confirmed Agent and server settings. |
 | `[slack] spawnForPersona: replacing the row of "<name>" (key=<key>) (<why>; last read <state>): a live row goes through the live-row sequence first, which ends in a reuse spawn of the same id; start answered <answer> — answering <sequence-waiting\|held>; no other call, nothing counted` | The row was still running (or starting, `pending`, or could not be read), so it is never launched over: the server began replacing the old instance step by step (the `live-row-sequence:` lines below, alert context `recovery`), ending in a new conversation on the same instance. `<why>` has the finished-replacement reasons above. For a persona whose key is retired (see [Added again or renamed back](#added-again-or-renamed-back)), the line reads `… the live-row sequence first (its key is retired), which ends …`, `<why>` starts `its key is retired and`, and it ends `)`. This launch makes no other call and counts nothing. `<answer>` is `started`, or `already-running`, `closed` (the server is stopping) or `not-installed`, each with its own line. `start answered held — answering held`: the persona is held because agent-director rejected its launch, so no replacement started (see [A persona posts a Cannot launch notice](#a-persona-posts-a-cannot-launch-notice)). Nothing. A *Kill failed* notice can follow if the old instance can't be stopped (see [A persona posts a Kill failed or Process outlived kill notice](#a-persona-posts-a-kill-failed-or-process-outlived-kill-notice)). |
-| `[slack] spawnForPersona: the reuse spawn of "<name>" (key=<key>) collided with a live row — nothing launched; re-running get-then-act once` | Right after the reuse spawn's collision line (below): the instance id's row was live again, so nothing was launched; the launch reads the row once more and decides again. After a resume that found no conversation the line (and the one below) reads `the reuse spawn after its resume's no-transcript answer of "<name>" (key=<key>)`. Nothing. |
+| `[slack] spawnForPersona: the reuse spawn of "<name>" (key=<key>) collided with a live row — nothing launched; re-running get-then-act once` | Right after the reuse spawn's collision line (below): the instance id's row was live again, so nothing was launched; the launch makes one more logical row read with the [settle qualification](#a-persona-posts-a-held-launch-start-not-recorded-notice) and decides again. After a resume that found no conversation the line (and the one below) reads `the reuse spawn after its resume's no-transcript answer of "<name>" (key=<key>)`. Nothing. |
 | `[slack] spawnForPersona: the reuse spawn of "<name>" (key=<key>) collided with a live row again, in the re-run of get-then-act — nothing launched; answering retrying, no spawn-failure notice, nothing counted; the retry timer is armed (cause=collision)` | It collided a second time. No notice and nothing counted; the persona's retries start (`[slack] unavailable-retry: persona=<key> armed (collision) — first retry in 30 s`, unless they were already waiting), and the next try reads the row again. `could not be armed` in place of `is armed` is seen only in tests and development runs. Nothing. |
-| `[slack] spawnForPersona: the <call> of "<name>" (key=<key>) collided with a live row — nothing launched, no spawn-failure notice, nothing counted; re-running get-then-act once` | A spawn the launch made after finding no row (`<call>`: `retry-spawn`, or `fresh spawn after ErrSpawnNotFound on resume`) found the instance id's row live again, so nothing was launched; the launch reads the row once more and decides again. Nothing. |
+| `[slack] spawnForPersona: the <call> of "<name>" (key=<key>) collided with a live row — nothing launched, no spawn-failure notice, nothing counted; re-running get-then-act once` | A spawn the launch made after finding no row (`<call>`: `retry-spawn`, or `fresh spawn after ErrSpawnNotFound on resume`) found the instance id's row live again, so nothing was launched; the launch makes one more logical row read with the [settle qualification](#a-persona-posts-a-held-launch-start-not-recorded-notice) and decides again. Nothing. |
 | `[slack] spawnForPersona: the <call> of "<name>" (key=<key>) collided with a live row — nothing launched, no spawn-failure notice, nothing counted; this is the re-run of get-then-act it gave — answering retrying; the retry timer is armed (cause=collision)` | Such a spawn collided again in that second read's launch. No notice and nothing counted; the persona's retries start (`armed (collision)`), and the next try reads the row again. `could not be armed` in place of `is armed` is seen only in tests and development runs. Nothing. |
 | `[slack] spawnForPersona: dead session for "<name>" (key=<key>) (state=<state>) — <evidence>[; the restart path carried in <evidence>]; the path <holds dead evidence or holds no dead evidence>; recovering via resume/fresh-spawn` | At a start or relaunch the persona's reconnect, or its wait for a `working` row, ended in a dead-session verdict (no session of its launch, a refused reconnect, no row, or a finished row), or a restart relaunch reached a finished row, and the persona is resumed or spawned fresh (a `find-missing` sweep runs first for a `waiting` or `working` row). `<evidence>` says what showed it, and whether that is proof the old instance is gone: `cause=tmux-gone: dead evidence (GONE-based)` (no session of the instance's launch) or `cause=prompt-row-ladder-gone: dead evidence (GONE-based)` (no screen under a prompt), against `cause=row-not-interactive`, `cause=row-absent` or `cause=row-read-finished`, each `: not dead evidence` (a refused reconnect, no row, a finished row), or `no cause carried: not dead evidence`. A restart relaunch adds what its health check escalated with. `the path holds no dead evidence: <what voided it>, which voids it` means the launch had proof of a gone session but has since read the row finished or gone (or the reconnect was refused as not interactive, for proof a restart carried in); the `dead evidence (…) is void` line below follows. Nothing is killed at this step either way. Nothing to do. |
 | `[slack] spawnForPersona: "<name>" (key=<key>)'s dead evidence (<evidence>) is void for the rest of this attempt — <what voided it>; a later live reading of the row is a launch that evidence never saw, handled as on a path with no dead evidence` | The launch held proof that the persona's old session was gone (no session or screen found), then read the row finished or gone, or was told something that means the row's life has changed. That proof covered the session it was about, which has finished, so for the rest of this launch it counts for nothing: if the row then reads running, that is someone else's launch, and the server kills nothing of it (a lost race; the persona is tried again later). `<what voided it>` names it: `the collision get read the row <state>` or `… found no row (ErrSpawnNotFound)`, `the prompt-row ladder action's re-read after its find-missing run read the row <state>`, `the get of its own row after the path's find-missing run read the row <state>`, `the read behind its dead-session cause (cause=<cause>) …`, `the path's last read …`, `resume answered ErrSpawnNotFound: the row is gone`, `the reconnect's send-keys answered ErrSpawnNotInteractive (row-not-interactive): the row is finished, or pending under a launch the verdict never saw`, `the reuse spawn collided, and the re-run of get-then-act it gives carries no dead evidence`, or `the retired key's first launch is a reuse spawn that starts a new life, which the evidence never saw, so the get-then-act its collision enters carries no dead evidence`. One line per voided piece. Nothing to do. If a lost race follows and repeats, check for a `resume` or spawn of `cscb_<key>` made by a human or another orchestrator; the persona is judged afresh at each try. |
 | `[slack] spawnForPersona: the joining call for "<name>" (key=<key>) carried an escalate-dead verdict (<evidence>) — dropped; it gets the launch in flight's result` | A restart relaunch found a launch of the persona already running (after `launch already in flight … joining it`): it takes that launch's result, and what its health check escalated with is not used. Nothing. |
 | `[slack] spawnForPersona: attempting resume for "<name>" (key=<key>)`, then `[slack] spawnForPersona: resumed "<name>" (key=<key>)` | A launch resumes the persona's conversation, and the resume call succeeded; a `pre_trust` line follows. It counts as a success only once the persona's session reports in: a resume whose row ends first gets an `ended before reporting in` line, and 2 in a row are followed by a fresh launch (see [A persona's resumed launch ends before it reports in](#a-personas-resumed-launch-ends-before-it-reports-in)). When agent-director refuses the resume over a tmux session conflict, the persona is held instead: see [A persona posts a Held: tmux session conflict notice](#a-persona-posts-a-held-tmux-session-conflict-notice). Nothing. |
-| `[slack] spawnForPersona: <error> on resume for "<name>" (key=<key>) — re-read: <re-read>; <evidence> — <outcome>` | agent-director said the instance can't be resumed (`ErrSpawnNotResumable`): its row was not finished when the resume ran. That alone never stops or replaces anything: the server read the row once more (`<re-read>`: `state=<state>`, `state=unreadable` when the state couldn't be read, `state=no-row`, `the read failed` or `the read latched the persona`). `<evidence>` is what the launch held about the old session, worded as in the `dead session for` line above. `<outcome>` says what followed: `the persona is latched: …` (follow the *Held:* entry the persona's notice names); `a launch in progress, not a failure: …` (the row is still starting, so nothing is counted or posted; the next line, `no action — state=pending` or a `not covered` line, says whether it is left alone or replaced); `the path holds dead evidence and the row is live: the live-row sequence, with the conversation kept (alert context recovery), ending in resume; start answered <answer> — …` (the session was proven gone but its row still reads one of the running states this server knows, other than `pending`, so the server ends the old instance step by step, then decides whether to resume under the current [next-launch settings](#next-launch-and-server-wide-settings); the `live-row-sequence:` lines follow); or `a lost race: nothing killed, deleted or launched; … the retry timer is armed (cause=spawn-not-resumable-lost-race)` (no proof the old session is gone, or proof a read of the row as finished or gone has voided (see the `dead evidence (…) is void` line), the row reads a state this server version doesn't know or couldn't read (whatever the proof), or the row finished or vanished meanwhile: nothing is stopped or launched, no notice is posted and nothing is counted; the persona's retries start, `armed (spawn-not-resumable-lost-race)`, and the next try reads the row again). Nothing; if the lost race repeats for a long time, see the persona's row (see [Listing instances](#listing-instances)). |
+| `[slack] spawnForPersona: <error> on resume for "<name>" (key=<key>) — re-read: <re-read>; <evidence> — <outcome>` | agent-director said the instance can't be resumed (`ErrSpawnNotResumable`): its row was not finished when the resume ran. That alone never stops or replaces anything: the server made one more logical row read with the [settle qualification](#a-persona-posts-a-held-launch-start-not-recorded-notice) (`<re-read>`: `state=<state>`, `state=unreadable` when the state couldn't be read, `state=no-row`, `the read failed` or `the read latched the persona`). `<evidence>` is what the launch held about the old session, worded as in the `dead session for` line above. `<outcome>` says what followed: `the persona is latched: …` (follow the *Held:* entry the persona's notice names); `a launch in progress, not a failure: …` (the row is still starting, so nothing is counted or posted; the next line, `no action — state=pending` or a `not covered` line, says whether it is left alone or replaced); `the path holds dead evidence and the row is live: the live-row sequence, with the conversation kept (alert context recovery), ending in resume; start answered <answer> — …` (the session was proven gone but its row still reads one of the running states this server knows, other than `pending`, so the server ends the old instance step by step, then decides whether to resume under the current [next-launch settings](#next-launch-and-server-wide-settings); the `live-row-sequence:` lines follow); or `a lost race: nothing killed, deleted or launched; … the retry timer is armed (cause=spawn-not-resumable-lost-race)` (no proof the old session is gone, or proof a read of the row as finished or gone has voided (see the `dead evidence (…) is void` line), the row reads a state this server version doesn't know or couldn't read (whatever the proof), or the row finished or vanished meanwhile: nothing is stopped or launched, no notice is posted and nothing is counted; the persona's retries start, `armed (spawn-not-resumable-lost-race)`, and the next try reads the row again). Nothing; if the lost race repeats for a long time, see the persona's row (see [Listing instances](#listing-instances)). |
 | `[slack] spawnForPersona: replacing the row of "<name>" (key=<key>) (<why>; last read <state>; <evidence>) — the path holds no dead evidence, so the row is read again first: re-read: <re-read> — <outcome>` | The persona's row had to be replaced (`<why>`: `tag_prompt marker missing`, `its cwd differs from the persona's working directory`, `resume_enabled is false`, `its agent differs from the persona's configured agent`, `its config_dir label is missing or differs`, `its model or effort differs from what its conversation started with` or `its Bot MCP URL label is missing or differs`) and was last read running, but nothing proved its old session gone (for example, agent-director refused the reconnect), so the server read the row again instead of acting on that read. `<outcome>`: `the row is finished: …` (a new conversation on the same instance follows, with the `replacing the row of` line above); `a launch in progress: …` (the row is still starting; the next line says whether it is left alone or replaced); `a lost race: …` (the row still runs, or reads a state this server version doesn't know or couldn't read: nothing is stopped or launched, and the persona's retries start, `armed (spawn-not-resumable-lost-race)`); `the read was refused: …` (agent-director didn't answer; the persona's retries start); `the persona is latched: …` (follow the *Held:* entry). Nothing. |
 | `[slack] spawnForPersona: ErrSpawnNotFound on resume for "<name>" (key=<key>) — fresh-spawn: one plain spawn of the same id, which makes agent-director's pre-spawn scan; no spawn-failure notice for the ErrSpawnNotFound`, then `[slack] spawnForPersona: fresh-spawned (after ErrSpawnNotFound on resume) for "<name>" (key=<key>)` | agent-director had no row for the persona when it was resumed (it was removed or expired meanwhile), so the persona is launched fresh on the same instance id. No notice is posted for the missing row. If that launch meets a tmux session conflict, the persona is held: see [A persona posts a Held: tmux session conflict notice](#a-persona-posts-a-held-tmux-session-conflict-notice). Nothing. The live-row sequence's resume logs the same line with `[slack] live-row-sequence:` in place of `[slack] spawnForPersona:`. |
 | `[slack] pending-row: "<name>" (key=<key>)'s live-row sequence start answered <answer>; no other call, nothing counted` | After a restart's or a retry's check found an old instance still starting (the `is not covered` line above), the server began replacing it (`started`), or it was already being replaced (`already-running`); `held`, `closed` (the server is stopping) and `not-installed` start nothing. Nothing counts toward the restart limit. Nothing. |
@@ -6749,21 +6960,21 @@ delivery, but a successful replacement does not prove delivery. See
 | `[slack] pending-row: "<name>" (key=<key>)'s pending row has no launch start — nothing armed, no sequence` | The persona's row reads starting but records no launch start: the persona is held. See [A persona posts a Held: launch start not recorded notice](#a-persona-posts-a-held-launch-start-not-recorded-notice). |
 | `[slack] pending-row: not arming "<name>" (key=<key>)'s retry timer for its pending row — the persona is latched` | The persona is held, so its still-starting instance is not watched; nothing retries it. Follow the *Held:* entry the persona's notice names. |
 | `[slack] spawnForPersona: get after ErrSpawnNotResumable failed for "<name>" (key=<key>): <error> — nothing more is called`, `[slack] spawnForPersona: get before replacing failed for "<name>" (key=<key>): <error> — nothing more is called` | Not seen in practice: the server's read of the row failed in a way it doesn't classify. Nothing is stopped or launched; the persona is tried again later. Report it as a bug, with the persona's lines. |
-| `[slack] spawnForPersona: <step> failed for "<name>" (key=<key>): <error> — a counted launch failure; nothing is killed and no spawn is made in its place` | A launch of the persona could not create its tmux session (`ErrTmuxSessionCreate`). `<step>` is `spawn` (the first spawn), `retry-spawn`, `resume` or `fresh spawn after ErrSpawnNotFound on resume`; a reuse spawn logs its own line (`reuseSpawnForPersona: reuse spawn failed …`, below). The server posts a `Spawn failure:` notice and writes a `spawn-failed` entry when this happens at a start. The failure counts toward the restart limit only when the launch is a restart's (logged next as `[slack] Session relaunch failed for persona=<key>`) or the live-row sequence's own launch (`[slack] Launch failed for persona=<key> — counted`); a start adds it only to the `failed` count of its `[slack] startupSessionManager: complete — …` line, and any other launch counts nothing. The launch also starts the persona's retries in pending-only mode, logged as `[slack] unavailable-retry: persona=<key> armed in pending-only mode (pending-row) — first retry in 30 s`, so the next try reads the persona's row first. When the persona's retries are already pending, no such line is logged: they keep their mode and their next try's time. The session holding the name is left running, and no other launch is made in its place. When the failed launch left the persona's instance still starting, that launch is never the server's own: the retries check it from `pending_grace_seconds`, never end it, post *Session not starting* once at the limit, and bring the persona up once agent-director marks it missing; see [A persona posts a Launch stuck or Session not starting notice](#a-persona-posts-a-launch-stuck-or-session-not-starting-notice). Nothing, unless that notice comes. |
+| `[slack] spawnForPersona: <step> failed for "<name>" (key=<key>): <error> — a counted launch failure; nothing is killed and no spawn is made in its place` | The launch failed with `ErrTmuxSessionCreate`, `ErrDeliveryMissing` or `ErrDeliveryUnsupported`; the delivery errors use the name-only diagnostics and remedies below. `<step>` is `spawn` (the first spawn), `retry-spawn`, `resume` or `fresh spawn after ErrSpawnNotFound on resume`; a reuse spawn logs its own line (`reuseSpawnForPersona: reuse spawn failed …`, below). The server posts a `Spawn failure:` notice and writes a `spawn-failed` entry when this happens at a start. For these ordinary launches, the failure counts toward the restart limit only when the launch is a restart's (logged next as `[slack] Session relaunch failed for persona=<key>`) or the live-row sequence's own launch (`[slack] Launch failed for persona=<key> — counted`); a start adds it only to the `failed` count of its `[slack] startupSessionManager: complete — …` line, and any other launch counts nothing. The launch also starts the persona's retries in pending-only mode, logged as `[slack] unavailable-retry: persona=<key> armed in pending-only mode (pending-row) — first retry in 30 s`, so the next try reads the persona's row first. When the persona's retries are already pending, no such line is logged: they keep their mode and their next try's time. The session holding the name is left running, and no other launch is made in its place. When the failed launch left the persona's instance still starting, that launch is never the server's own: the retries check it from `pending_grace_seconds`, never end it, post *Session not starting* once at the limit, and bring the persona up once agent-director marks it missing; see [A persona posts a Launch stuck or Session not starting notice](#a-persona-posts-a-launch-stuck-or-session-not-starting-notice). Nothing, unless that notice comes. |
 | `[slack] spawnForPersona: <step> failed for "<name>" (key=<key>): <error>` | A launch step failed for another reason (`<step>` as in the row above). The server posts a `Spawn failure:` notice and, for a spawn at a start, writes a `spawn-failed` entry; the persona's next restart tries again. |
 | `[slack] spawnForPersona: <error> on resume for "<name>" (key=<key>) — a reuse spawn of the same id follows; nothing is deleted` | agent-director had no conversation to resume (`ErrNoSessionId`, `ErrJsonlMissing` or `ErrJsonlNeverWritten`), so the persona is brought up fresh on the same instance id by a reuse spawn. Earlier history and records stay inspectable; the reuse success line describes the latest Agent reading available. After `ErrJsonlMissing` an `ErrJsonlMissing diagnostic:` line (below) comes first; then the reuse spawn's own line. Nothing. |
 | `[slack] ErrJsonlMissing diagnostic: "<name>" (key=<key>) instance=cscb_<key>: resume threw ErrJsonlMissing and the persona is brought up fresh by a reuse spawn of the same instance, and its row is kept (its prior sessions retained in the same life), but diagnosis was INCONCLUSIVE — could not determine whether conversation history was lost because <reason>.` | agent-director could not resume the current transcript. This fixed diagnostic wording is not proof of a same-Agent life: the later reuse success line uses the Agent read during diagnosis, if available. The diagnostic reports only its recorded transcript fields and its candidate/refusal details; whether prior history remains readable is unknown. At start this records `jsonl-diagnosis-inconclusive`. A warning posts only after the fresh reuse succeeds; read failures or a held persona stop replacement through their normal handling. Inspect agent-director’s current and prior-session references. |
 | `[slack] reuseSpawnForPersona: reuse-spawned "<name>" (key=<key>) instanceId=cscb_<key> — a fresh conversation on its own id; earlier history and records stay inspectable; an Agent switch starts a new life and never resumes the earlier conversation, even after switching back` | The persona was brought up fresh on its own instance id. This clause is used for a switch, an unreadable Agent or no Agent reading; it does not assert a switch was proven when the Agent was unread. Only a proven match uses `its Claude row retains its AD life and prior sessions` or `its Codex row retains its AD life and prior sessions`. With `the id had no row when last read (an ordinary fresh spawn), so no prior sessions are kept`, there was no row. An attempt that read nothing prefixes the history clause with that fact. The most recent deciding or diagnosis reading supplies the wording, without a new read just for logging. A nonempty `dropped_args` line follows, then any retired-key success line and the common launch/`pre_trust` report. Nothing. |
 | `[slack] reuseSpawnForPersona: "<name>" (key=<key>) switching reuse dropped_args=<safe-json-array> — the switch starts fresh and resumes nothing` | A successful reuse returned the original argument tokens agent-director removed, including their owned values, in original argument order. The JSON array is redacted, single-line and capped; it is never a full argument, environment or credential dump. Logged once only for a nonempty result: no line for absent/empty `dropped_args`, a failure, a collision or a timeout with no result. Absence proves no policy fact. This diagnostic grants no recovery authority and proves no delivery. No manual argument replay is needed. |
-| `[slack] reuseSpawnForPersona: <error> on the reuse spawn of "<name>" (key=<key>) — its row is live, so nothing was launched; no spawn-failure notice, nothing counted` | That spawn found the instance id's row live again (`ErrInstanceIdCollision`), so nothing was launched, nothing posted and nothing counted. The line after it says what follows: at a launch, the `collided with a live row` line above (the launch reads the row once more; a second collision ends it, and it is retried), or, at the live-row sequence's launch, its `live-row-sequence: the reuse spawn of … collided with a live row` line (below), and the replacement ends (`not launched (…; reuse-collision)`). Nothing. |
-| `[slack] reuseSpawnForPersona: reuse spawn failed for "<name>" (key=<key>): <error> — a counted launch failure; nothing is killed and no spawn is made in its place` | That spawn could not create its tmux session (`ErrTmuxSessionCreate`). A `Spawn failure:` notice is posted, and at a start a `spawn-failed` entry (`reuse spawn failed for …`) is written. The failure counts toward the restart limit only when the launch is a restart's (logged next as `[slack] Session relaunch failed for persona=<key>`) or the live-row sequence's own launch (`[slack] Launch failed for persona=<key> — counted`); a start adds it only to the `failed` count of its `[slack] startupSessionManager: complete — …` line, and any other launch counts nothing. The persona's retries start in pending-only mode, so the next try reads the row first. Nothing is killed, and no other launch is made in its place; an instance it left still starting is waited out as for the `<step> failed … a counted launch failure` line above. |
+| `[slack] reuseSpawnForPersona: <error> on the reuse spawn of "<name>" (key=<key>) — its row is live, so nothing was launched; no spawn-failure notice, nothing counted` | That spawn found the instance id's row live again (`ErrInstanceIdCollision`), so nothing was launched, nothing posted and nothing counted. The line after it says what follows: at a launch, the `collided with a live row` line above (the launch makes one more logical row read with the [settle qualification](#a-persona-posts-a-held-launch-start-not-recorded-notice); a second collision ends it, and it is retried), or, at the live-row sequence's launch, its `live-row-sequence: the reuse spawn of … collided with a live row` line (below), and the replacement ends (`not launched (…; reuse-collision)`). Nothing. |
+| `[slack] reuseSpawnForPersona: reuse spawn failed for "<name>" (key=<key>): <error> — a counted launch failure; nothing is killed and no spawn is made in its place` | That spawn failed with `ErrTmuxSessionCreate`, `ErrDeliveryMissing` or `ErrDeliveryUnsupported`; the delivery errors use the name-only diagnostics and remedies below. A `Spawn failure:` notice is posted, and at a start a `spawn-failed` entry (`reuse spawn failed for …`) is written. For these ordinary launches, the failure counts toward the restart limit only when the launch is a restart's (logged next as `[slack] Session relaunch failed for persona=<key>`) or the live-row sequence's own launch (`[slack] Launch failed for persona=<key> — counted`); a start adds it only to the `failed` count of its `[slack] startupSessionManager: complete — …` line, and any other launch counts nothing. The persona's retries start in pending-only mode, so the next try reads the row first. Nothing is killed, and no other launch is made in its place; an instance it left still starting is waited out as for the `<step> failed … a counted launch failure` line above. |
 | `[slack] spawnForPersona: <error> on the resume of "<name>" (key=<key>) — its row is live, so nothing was launched; no spawn-failure notice, nothing counted; answering retrying, the retry timer is armed (cause=collision), and that retry's run of the restart path's decision is the get-then-act` | Not seen in practice: agent-director answered a resume of the persona with an instance-id collision (`ErrInstanceIdCollision`), which it does not do today. Nothing was launched, posted or counted; the persona's retry reads the row and acts on it. `could not be armed` in place of `is armed`: the line came from outside a launch attempt, and the persona's next retry or restart decides. Nothing. |
 | `[slack] reuseSpawnForPersona: reuse spawn failed for "<name>" (key=<key>): <classification> (after one immediate agent-director version re-check: stop); no other launch` | That spawn answered `ErrInvalidFlags` and the version re-check found a binary the server can't run with: the server stops. Nothing is posted or counted. See [Found while the server was running](#found-while-the-server-was-running). |
-| `[slack] Launch failed for persona=<key> — counted` | The live-row sequence's own launch (its `resume` or reuse spawn) failed in a way that counts (`ErrTmuxSessionCreate`, or a working directory that can't be found or isn't a directory), so one failure was counted toward the restart limit. At the limit the `Cap reached` line and notice follow. Follow the launch's own failure line just before it. A `resume` whose session ended before it started is counted with its own line, `Resumed launch failed for persona=<key>` (see [A persona's resumed launch ends before it reports in](#a-personas-resumed-launch-ends-before-it-reports-in)). |
+| `[slack] Launch failed for persona=<key> — counted` | The live-row sequence's own launch (its `resume` or reuse spawn) failed in a way that counts (`ErrTmuxSessionCreate`, `ErrDeliveryMissing`, `ErrDeliveryUnsupported`, or a working directory that can't be found or isn't a directory), so one failure was counted toward the restart limit. At the limit the `Cap reached` line and notice follow. Follow the launch's own failure line just before it. A `resume` whose session ended before it started is counted with its own line, `Resumed launch failed for persona=<key>` (see [A persona's resumed launch ends before it reports in](#a-personas-resumed-launch-ends-before-it-reports-in)). |
 | `[slack] live-row-sequence: <ref>: started at step <n> for <id> (last read <state>; <form>; alert context <context>)` | The server began replacing the persona's old instance `<id>`, whose row it last read as `<state>`, step by step (the `live-row-sequence` rows below; `<ref>` names the persona, as `persona=<key>` or `"<name>" (key=<key>)`). `<n>` is `1` (it ends the old instance first) or `2` (that was done already). `<form>` is `ends in a launch` or `no launch (old-life form)`. `<context>` is what a *Kill failed* notice from it would name: `recovery` when a launch started it: because it found the persona's row still running but could not keep it (`resume_enabled` is `false`, the row's working directory or config directory differs, its `model` or `effort` differs from what its conversation started with, its Agent differs from the configured Agent, its Bot MCP URL label is missing or differs, or the persona's key is retired and the row is its old life; the `replacing the row of … a live row goes through the live-row sequence first` line comes just before), or because the persona's session was proven gone while agent-director still read its row as running and the resume was refused (the `spawnForPersona: … on resume for … the live-row sequence, with the conversation kept` line comes just before; this replacement keeps the persona's conversation unless its current [next-launch settings](#next-launch-and-server-wide-settings) require a fresh one); or `stuck-launch abort` at step `2`, when the server ended its own stuck launch and relaunches it (the `stuck-launch abort: the live-row sequence started at its second step` line comes just after; see [A persona posts a Launch stuck or Session not starting notice](#a-persona-posts-a-launch-stuck-or-session-not-starting-notice)). Nothing to do: the lines after it show each step, and one end line closes it. |
 | `[slack] live-row-sequence: <ref>: step <1\|4> kill: <outcome> after <t> kill(s) and <r> read(s) (end=<end>; alert=<none\|survivor\|ordinary>)` | The replacement's kill of the old instance, after its tries (see [A kill that is tried again](#a-kill-that-is-tried-again)). A success goes on to the next step; any other `<outcome>` ends the replacement (the end line says how). `alert=` says which notice the tries call for. Nothing for a success. Otherwise follow the end line and any notice. |
 | `[slack] live-row-sequence: <ref>: step <1\|4>: no kill — the row was last read pending and agent-director refuses its config file (ad-config-malformed)` | The old instance was still starting and agent-director refuses its config file, so the server does not end it: the replacement ends with no kill and the persona is retried later. See **agent-director refuses its config file** under [agent-director refuses a persona](#agent-director-refuses-a-persona-it-is-retried-on-its-own); the retries go on once agent-director reads its config again. |
-| `[slack] live-row-sequence: <ref>: step <2\|3\|4> get: <answer>` | One read of the old instance's row. `<answer>`: `state=<state>`; `no row (ErrSpawnNotFound)`; `failed: <failure>` (the read failed: the replacement ends and the persona is retried later; `<failure>` is `class=<class> name=<reportedName> message="…"`, as on the kill line, when agent-director's answer carries a name or a message (classes `UNCLASSIFIED`, `UNUSABLE_NAME` and `CONFIG`; `name=` or `message=` is left out when absent), else agent-director's error name and its message); or `the read latched the persona` (the read held the persona: its *Held:* notice follows and the replacement stops). After step 3 or 4, `state=ended`, `state=missing` or no row sends the sequence on to its launch (a row read, after the sequence's own kill, not by itself proof the old instance is gone). Nothing, unless it failed repeatedly (check that agent-director answers) or held the persona (follow its *Held:* entry). |
+| `[slack] live-row-sequence: <ref>: step <2\|3\|4> get: <answer>` | One logical read of the old instance's row, with the [settle qualification](#a-persona-posts-a-held-launch-start-not-recorded-notice) for an eligible configured persona's own row. `<answer>`: `state=<state>`; `no row (ErrSpawnNotFound)`; `failed: <failure>` (the read failed: the replacement ends and the persona is retried later; `<failure>` is `class=<class> name=<reportedName> message="…"`, as on the kill line, when agent-director's answer carries a name or a message (classes `UNCLASSIFIED`, `UNUSABLE_NAME` and `CONFIG`; `name=` or `message=` is left out when absent), else agent-director's error name and its message); or `the read latched the persona` (the read held the persona: its *Held:* notice follows and the replacement stops). After step 3 or 4, `state=ended`, `state=missing` or no row sends the sequence on to its launch (a row read, after the sequence's own kill, not by itself proof the old instance is gone). Nothing, unless it failed repeatedly (check that agent-director answers) or held the persona (follow its *Held:* entry). |
 | `[slack] live-row-sequence: <ref>: step 2: waiting on the pending row until G past its launch start (launch start=<time>; G=<n> ms[; deadline=<time>])` | The old instance, or the server's own stuck launch it just ended, was still starting, so the server waits until agent-director's grace period G (`pending_grace_seconds`) has passed since its launch start before checking it. `G=beyond any wait (it never ends while so set)` when that setting is too large to wait out; `G=could not be read (the wait is armed again until it reads)` when the setting could not be read (see the next line). Nothing. If G is very large, see [agent-director's timing settings](#agent-directors-timing-settings). |
 | `[slack] live-row-sequence: <ref>: step 2: G could not be read while arming the wait (<error>) — the wait is not ended; armed again in 5000 ms` | The server could not read G while starting that wait, so it does not wait any shorter: it tries again every 5 s until G reads. The line is written at the first failure, when the error changes, and otherwise at most once a minute, so a long outage logs about one line per minute. `<error>` is the error's name and message. Nothing if it stops. If it repeats, report it with the lines around it, and check the agent-director timing-settings line under [agent-director's timing settings](#agent-directors-timing-settings). |
 | `[slack] live-row-sequence: <ref>: step 2: G has passed since the launch start — the runs begin` | The wait above is over; the checks begin. Nothing. |
@@ -6775,7 +6986,7 @@ delivery, but a successful replacement does not prove delivery. See
 | `[slack] live-row-sequence: <ref>: step <3\|4> run <k> of 4: run failed — it judged nothing; the step goes on` | The check failed in another way (its `findMissing sweep failed` line has the reason). It counts as no judgement; the `get` and the next check go on. Nothing, unless every check fails (then the end line reads `no run judged it`). |
 | `[slack] live-row-sequence: <ref>: step 6: <resume\|reuse> — <reason>` | The old instance is gone, and the server launches the persona again: `resume` keeps its conversation (`the row has a session id and the persona keeps its conversation`); `reuse` starts it fresh under the same instance id, with `<reason>` one of `the key is retired`, `the persona does not keep its conversation`, `there is no row`, `the row has no session id`, `the persona is not in the applied configuration`, `resume_enabled is false`, `the row's cwd differs from the persona's working directory`, `the row's config_dir label is missing or differs`, `the row's model or effort differs from the persona's`, `the row's agent differs from the persona's` or `the row's Bot MCP URL label is missing or differs`. The final row reading and current confirmed settings decide; an Agent or URL reason first found here has its fresh-start line before this line. Nothing if intended; otherwise review those settings. |
 | `[slack] live-row-sequence: <ref>: launched (<resume\|reuse>; result=<result>) — runs=<n> kills=<n> judged=<n>; no cause armed by the sequence; the launch's success arms the pending-only watch (pending-row)` | The end line of a replacement whose launch succeeded: the new instance is watched while it starts, as after any launch (`unavailable-retry: persona=<key> armed in pending-only mode (pending-row) …`, unless the persona's retries were already waiting). `no retry timer armed` in its place: the launch reconnected or did nothing. Nothing. |
-| `[slack] live-row-sequence: <ref>: the launch failed (<resume\|reuse>; result=<result>[, refused][, stopping]) — runs=<n> kills=<n> judged=<n>; <armed>` | The replacement's launch did not succeed (`<result>` `failed`, `deferred`, `latched` or `held`; `held`: see [A persona posts a Cannot launch notice](#a-persona-posts-a-cannot-launch-notice)). Nothing more is called. `<armed>` is `the retry timer armed (sequence-ended-without-launch)`: the persona is retried later; `the retry timer armed by the launch (pending-only)`: the launch could not create its tmux session (`ErrTmuxSessionCreate`) and started the persona's retries itself, in pending-only mode; or `no retry timer armed` when the launch held the persona, the server is stopping, or the persona's teardown or the server's shutdown stopped the replacement. Follow the launch's own lines just before it. |
+| `[slack] live-row-sequence: <ref>: the launch failed (<resume\|reuse>; result=<result>[, refused][, stopping]) — runs=<n> kills=<n> judged=<n>; <armed>` | The replacement's launch did not succeed (`<result>` `failed`, `deferred`, `latched` or `held`; `held`: see [A persona posts a Cannot launch notice](#a-persona-posts-a-cannot-launch-notice)). Nothing more is called. `<armed>` is `the retry timer armed (sequence-ended-without-launch)`: the persona is retried later; `the retry timer armed by the launch (pending-only)`: the launch failed with `ErrTmuxSessionCreate`, `ErrDeliveryMissing` or `ErrDeliveryUnsupported` and started the persona's retries itself, in pending-only mode; or `no retry timer armed` when the launch held the persona, the server is stopping, or the persona's teardown or the server's shutdown stopped the replacement. Follow the launch's own lines just before it. |
 | `[slack] live-row-sequence: <ref>: not launched (<resume\|reuse\|none>; <why>) — runs=<n> kills=<n> judged=<n>; the retry timer armed (<cause>)` | No launch was made. `<why>`: `agent-unreadable` (with `none`: the row did not name its Agent, so its conversation is kept; follow the unreadable-Agent entry above), `not-resumable` (agent-director said the instance can't be resumed and the row was then not found starting; the line ends `the retry timer armed (spawn-not-resumable-lost-race)`), `not-resumable-pending` (the same, but the row was starting again), `not-applied` (the persona left the configuration), `reuse-collision` (the `reuse` launch found the instance id's row live again, so nothing was launched and nothing is counted; the line ends `the retry timer armed (collision)`), `stopped` (the persona was held, or its teardown or the server's shutdown began, while the launch waited for another launch of it; the line then ends `no retry timer armed`: follow the *Held:* entry if one was posted) or `capped` (the persona reached the restart limit while the replacement ran, after its `not launching … — the persona reached the restart cap while its sequence ran` line; the line ends `no retry timer armed`: see [A persona's resumed launch ends before it reports in](#a-personas-resumed-launch-ends-before-it-reports-in)). `<cause>` is `collision` for `reuse-collision`, `spawn-not-resumable-lost-race` for `not-resumable` and `sequence-ended-without-launch` otherwise; the line ends `no retry timer armed` instead when the persona is held. The persona's retries start, except for `stopped` and `capped`; for a persona no longer in the configuration they stop at their first retry, with no call. Nothing; for `capped`, restart the server to retry the persona once the cause of its failed launches is fixed. |
 | `[slack] live-row-sequence: <ref>: the row is finished (no launch) — runs=<n> kills=<n> judged=<n>; no retry timer armed` | The no-launch form ended with the old instance's row finished. Nothing. |
 | `[slack] live-row-sequence: <ref>: stopped at step <3\|4>: a run did not judge the pending row; no alert, no further kill, nothing counted — runs=<n> kills=<n> judged=<n>; the retry timer armed (sequence-not-judged)` | The end line after a `not judged` check (above): the old instance is still starting. The persona's retries start, followed by `[slack] unavailable-retry: persona=<key> armed (sequence-not-judged) — first retry in 30 s` (no line when they were already running). Nothing: the server retries on its own. |
@@ -6795,7 +7006,7 @@ delivery, but a successful replacement does not prove delivery. See
 | `[slack] live-row-sequence: not launching <ref> — <why> (case=<case>); no agent-director call` | The persona was held just before the replacement's launch, so nothing is launched (`<why>`: `it is latched`, or a failed check `— taken as latched`). Follow the *Held:* entry the persona's notice names. |
 | `[slack] live-row-sequence: resuming <ref>`, then `[slack] live-row-sequence: resumed <ref>` | The replacement's launch resumes the persona's conversation, and the resume call succeeded. A `pre_trust` line follows. It counts once the persona's session reports in, as any resume does (see [A persona's resumed launch ends before it reports in](#a-personas-resumed-launch-ends-before-it-reports-in)). Nothing. |
 | `[slack] live-row-sequence: <failure> on resume for <ref> — going on to a reuse spawn of the same id; nothing is deleted` | agent-director had no conversation to resume (`ErrNoSessionId`, `ErrJsonlMissing` or `ErrJsonlNeverWritten`), so the persona is brought up fresh on the same instance id; earlier history and records stay inspectable, as described by the reuse success line. After `ErrJsonlMissing` an `ErrJsonlMissing diagnostic:` line (below) comes first, and the end line's result is `fresh-after-amnesia` or `fresh-after-inconclusive-amnesia`. Nothing. |
-| `[slack] live-row-sequence: <failure> on resume for <ref> — re-read: <re-read> — <outcome>` | The replacement's own resume was refused (`ErrSpawnNotResumable`); it never starts a second replacement. The server read the row once more (`<re-read>` as in the `spawnForPersona: … on resume for` line above) and ends the replacement without its launch: `the persona is latched: …` (follow the *Held:* entry), `a launch in progress: …` (the row is starting again; `not launched (resume; not-resumable-pending)` follows, and the persona's retries start, `armed (sequence-ended-without-launch)`) or `a lost race: …` (any other state, one this server version doesn't know or couldn't read included, or no row; `not launched (resume; not-resumable)` follows, and the retries start, `armed (spawn-not-resumable-lost-race)`). Nothing is stopped, launched or counted. Nothing, unless it repeats: then check the row with `agent-director get --instance-id cscb_<key>`. |
+| `[slack] live-row-sequence: <failure> on resume for <ref> — re-read: <re-read> — <outcome>` | The replacement's own resume was refused (`ErrSpawnNotResumable`); it never starts a second replacement. The server made one more logical row read with the [settle qualification](#a-persona-posts-a-held-launch-start-not-recorded-notice) (`<re-read>` as in the `spawnForPersona: … on resume for` line above) and ends the replacement without its launch: `the persona is latched: …` (follow the *Held:* entry), `a launch in progress: …` (the row is starting again; `not launched (resume; not-resumable-pending)` follows, and the persona's retries start, `armed (sequence-ended-without-launch)`) or `a lost race: …` (any other state, one this server version doesn't know or couldn't read included, or no row; `not launched (resume; not-resumable)` follows, and the retries start, `armed (spawn-not-resumable-lost-race)`). Nothing is stopped, launched or counted. Nothing, unless it repeats: then check the row with `agent-director get --instance-id cscb_<key>`. |
 | `[slack] live-row-sequence: the reuse spawn of "<name>" (key=<key>) collided with a live row — no further launch, nothing counted; the sequence ends without its launch` | Right after the reuse spawn's collision line (`reuseSpawnForPersona: … its row is live, so nothing was launched`): the replacement's reuse spawn, or the reuse spawn after its resume found no conversation, found the instance id's row live again. Nothing more is launched and nothing is counted toward the restart limit; the end line `not launched (…; reuse-collision)` follows and the persona's retries start (`armed (collision)`), so the next try reads the row again. Nothing, unless it repeats: then check the row with `agent-director get --instance-id cscb_<key>`. |
 | `[slack] live-row-sequence: the fresh spawn after ErrSpawnNotFound on resume of "<name>" (key=<key>) collided with a live row — nothing launched, no spawn-failure notice, nothing counted; the sequence ends without its launch, and the retry it arms runs get-then-act` | The replacement's resume found no row, and the spawn it made instead found the instance id's row live again. Nothing more is launched, posted or counted; the end line `not launched (…; spawn-collision)` follows and the persona's retries start (`armed (collision)`), and the next try reads the row and decides. Nothing, unless it repeats: then check the row with `agent-director get --instance-id cscb_<key>`. |
 | `[slack] live-row-sequence: <ref>: step 6: the persona is not in the applied configuration — no launch` | The persona left the configuration during the replacement, so nothing is launched. Nothing. |
@@ -6861,13 +7072,47 @@ delivery, but a successful replacement does not prove delivery. See
 | `[slack] agent-director settings: agent_director_call_timeout_ms is <value>; its need is unknown: [pause] timeout_seconds holds <found>, a value that is not used, so pause's wait is not counted and the need without it is <need> ms; see the switch-over runbook in docs/migration.md, section "Switching over to agent-director Phase 1"` | Written once per start, in place of the line above, whatever the setting is. `[pause] timeout_seconds` holds a value that is not used (see below), so `pause`'s wait, and so the need, can't be known. The server still starts and no value changes. Fix: the operator gives it a positive whole number, or removes it for the 30 s default, then checks the setting against the need. See [The call timeout](#the-call-timeout). |
 | `… launch after its bring-up retry failed: …`, `… working-directory retry failed: …`, `… handling its change from up to <outcome> failed: …`, `persona … not brought up: Slack bring-up threw: …`, `persona <step> failed: personas[<i>] …`, `persona-destination-hold: retry of held notices failed for persona=<key>: …`, `persona-destination-hold: notice failure callback threw for persona=<key>: …`, `unhandled rejection (process keeps running): …` | An internal error. The server keeps running. Report it as a bug, with the persona's lines around it. |
 
+### ErrDeliveryMissing
+
+agent-director refused a Launch because no delivery was supplied by the call or its Template. CSCB explicitly supplies every Claude Launch's delivery, so this signals a defect or incompatible installation; it is not the missing `agent_delivery` configuration refusal, which prevents CSCB from launching that Bot at all.
+
+The ordinary spawn, reuse and resume lines are:
+
+```text
+[slack] spawnForPersona: spawn failed for "<name>" (key=<key>): ErrDeliveryMissing — a counted launch failure; nothing is killed and no spawn is made in its place
+[slack] reuseSpawnForPersona: reuse spawn failed for "<name>" (key=<key>): ErrDeliveryMissing — a counted launch failure; nothing is killed and no spawn is made in its place
+[slack] spawnForPersona: resume failed for "<name>" (key=<key>): ErrDeliveryMissing — a counted launch failure; nothing is killed and no spawn is made in its place
+```
+
+Covered reconnect uses the same resume failure line. Both delivery errors are non-transient launch failures with name-only diagnostics, never a rejected value or value-bearing description; the ordinary sites retain the accounting shown in the table above.
+
+Recovery starts in pending-only mode to read what the call left (an already armed timer keeps its mode and due time), with no immediate replacement launch or kill; covered resume hands off once to this policy and disables its competing reconnect retry. Existing restart/backoff scheduling still applies when the pending-only handoff cannot arm, subject to the failure cap.
+
+Check `agent-director version` against [Prerequisites](../../README.md#prerequisites) and use [Listing instances](#listing-instances) for the existing read-only compatibility checks. Report the error as a bug with the installed CSCB/client and agent-director versions and the persona's surrounding safe log lines, following [Constraints](#constraints); keep accepted messages queued.
+
+### ErrDeliveryUnsupported
+
+agent-director refused the requested delivery for the requested Agent. Under CSCB's explicit Claude delivery contract this is a defect signal, distinct from CSCB refusing a missing or invalid configured `agent_delivery` before any Launch and from the `ErrInvalidFlags` *Cannot launch* hold.
+
+```text
+[slack] spawnForPersona: spawn failed for "<name>" (key=<key>): ErrDeliveryUnsupported — a counted launch failure; nothing is killed and no spawn is made in its place
+[slack] reuseSpawnForPersona: reuse spawn failed for "<name>" (key=<key>): ErrDeliveryUnsupported — a counted launch failure; nothing is killed and no spawn is made in its place
+[slack] spawnForPersona: resume failed for "<name>" (key=<key>): ErrDeliveryUnsupported — a counted launch failure; nothing is killed and no spawn is made in its place
+```
+
+This is a non-transient launch failure with name-only diagnostics; no supplied or rejected value is printed. Covered reconnect uses that same resume line and the existing counted-failure/pending-only handoff described under [`ErrDeliveryMissing`](#errdeliverymissing), not a generic transient reconnect retry. Use that entry's version checks and bug-reporting steps, keeping accepted messages queued.
+
 ---
 
 ## A precheck failed: nothing was stopped
 
 `stop --stop-bots` and `clean_restart` check agent-director before they stop
-anything: they connect to it, then, for each persona in the last-applied
-record (else `config.json`), or each named bot for `clean_restart <bot>…`,
+anything. Selection uses the last-applied record (else `config.json`):
+`stop --stop-bots` includes all configured personas, refused ones included;
+`clean_restart --server` selects supported personas, and named restart selects
+only supported named bots. A refused-only named selection prints the shared
+[refusal message](#persona-agent-refused) and exits 1 before connecting.
+Otherwise they connect, then for each selected persona
 read its instance `cscb_<key>` and, when it is
 running, one line of its screen. A persona with no instance or a finished
 one is skipped. When the check fails, the command stops nothing and exits 1.
@@ -6895,7 +7140,7 @@ one is skipped. When the check fails, the command stops nothing and exits 1.
 - **Effect:** nothing was stopped: the server and every bot keep running as
   before. The check latches nothing, posts no notice and writes no record.
   A conflicting-labels note on an instance fails nothing on its own. Every
-  persona is checked, even after one fails. Each of its two calls per
+  selected persona is checked, even after one fails. Each of its two calls per
   persona is tried up to 3 times, 2 s apart, each call bounded by
   `agent_director_call_timeout_ms`.
 - **Fix:** fix the cause the class names, below, then, with the operator's
@@ -6919,10 +7164,11 @@ persona's own launch.
 `stop --stop-bots` explicitly includes refused configured personas and may stop their sessions. `clean_restart --server` skips them in persona prechecks, teardown and relaunch expectations, still restarting the server when all entries are refused. Named restart uses the [refused-target rule](#clean_restart-bot-the-named-bots).
 
 After a passed precheck, `stop --stop-bots` and `clean_restart --server`
-stop the server, then tear their selected personas down in parallel: pause, wait up
-to `exit_timeout` for the bot to exit, then force-kill.
+stop the server, then tear their selected personas down in parallel: version-aware
+pause with bounded plain fallback, wait up to `exit_timeout` for the bot to exit,
+then force-kill.
 `clean_restart <bot>…` leaves the server running and tears down only the
-named bots, with one difference: a bot whose pause succeeds is never
+supported named bots, with one difference: a bot whose pause succeeds is never
 force-killed. A `pause_in_progress` refusal means shutdown is underway, not complete: the CLI polls the old launch to finished/absent or a proven replacement; an unchanged live launch reaches the checked kill at `exit_timeout`, even when it is 0 (see
 [`clean_restart <bot>…`: the named bots](#clean_restart-bot-the-named-bots)).
 Once every persona's teardown has finished, the command reports each
@@ -7003,9 +7249,26 @@ persona in configuration order.
 **How the pause and the force-kill decide.** Both commands share this one
 bot teardown, and the other personas are still torn down when one fails.
 
+- **Initial pause:** a fresh agent-director row reported covered and not
+  `pending` gets `only_if_waiting: true` on a supporting version; a waiting
+  covered bot pauses immediately. Uncovered, pending or unknown-coverage rows,
+  and older, unknown or unparseable versions, get a plain initial pause without
+  a fallback warning, extra call or extra slot. Lack of flag support alone causes no kill.
+  On the supported path, structured `not_waiting` / `turn_pending` refusals
+  in slot 1 get call 2 conditional after 2 s; a refusal in slot 2 selects
+  call 3 plain after 2 s, even if slot 1 was UNAVAILABLE.
+  `agent_not_covered` switches silently to plain pause in the next available
+  slot without waiting, covering a change in coverage after the row read.
+  UNAVAILABLE retries share those three
+  slots and keep the current pause mode; there is no fourth call or read
+  between them. A retry still standing after slot 3 leads to checked kill.
+  Plain fallback after covered waiting/turn refusals emits the
+  [unfenced-pause warning](#other-lines-you-may-see) once; a successful conditional
+  pause fences new hand-overs, while plain
+  fallback cannot.
 - **A refused pause leads on to the force-kill**, the row kept, when the
-  session is already gone; when agent-director keeps not answering (the
-  pause is tried 3 times, 2 s apart); when the bot is still launching (its
+  session is already gone; when the three shared pause slots are exhausted;
+  when the bot is still launching (its
   instance is `pending`, for example at a launch dialog; it stays `pending`
   until agent-director marks it `missing`, which the running server's checks
   do from `pending_grace_seconds` after its launch's start, see
@@ -7055,18 +7318,21 @@ bot teardown, and the other personas are still torn down when one fails.
 
 **How long a teardown can take.** Personas are torn down in parallel. Each
 persona's teardown takes at most the sum of the read of its instance, the
-pause (up to 3 tries, 2 s apart), the wait for the bot to exit (up to
+pause (up to 3 shared conditional/plain calls and two 2 s waits; the
+uncovered transition skips its wait), the wait for the bot to exit (up to
 `exit_timeout` seconds, then one last read) and the force-kill (up to 3
 tries, 2 s apart, with one read before each further try). Each
 agent-director call takes at most `agent_director_call_timeout_ms` (see
-[The call timeout](#the-call-timeout)).
+[The call timeout](#the-call-timeout)). The pause remains bounded by
+`3C + 4 s`, and teardown by `10C + E + 8 s`, where C is the call timeout
+and E is `exit_timeout`, both in seconds; neither bound is extended by fallback.
 
 Only some steps print lines of their own: the force-kill's try, read and
 end lines (under [A kill that is tried again](#a-kill-that-is-tried-again))
 and `[slack] teardownBots: pause failed for persona <ref> — escalating to
-kill: …`. A failure line with no kill lines before it came from the state
-read, the pause or the poll, which print nothing of their own. These lines
-are on the terminal for `stop --stop-bots`, in `clean_restart.log` for
+kill: …`, plus the warning before a covered waiting/turn-refusal plain fallback. A failure line
+with no kill lines before it came from the state read, the pause or the poll.
+These lines are on the terminal for `stop --stop-bots`, in `clean_restart.log` for
 `clean_restart`.
 
 **`clean_restart --server`'s restart after a failed teardown.** While
@@ -7087,9 +7353,11 @@ try writes one line to `clean_restart.log` only:
   instances deletes no row, so every row is kept, the ones the command could
   not stop included; the new server keeps a configured persona's own
   instance that is still running, the one the command could not stop
-  included, and brings up the others. When the start lists its instances,
+  included, and brings up the others.
+
+  When the start lists its instances,
   before its clean-up ends any of them, a persona whose own row has
-  conflicting labels, or reads pending with no launch start, is held for a
+  conflicting labels, or still reads pending with no launch start after confirmation, is held for a
   human, and that start ends none of its instances (see
   [A persona posts a Held: launch start not recorded notice](#a-persona-posts-a-held-launch-start-not-recorded-notice));
   a persona whose launch meets a tmux session conflict is held (see
@@ -7139,7 +7407,7 @@ server and every supported persona, then start the server) or
 `clean_restart <bot name or key> [<bot name or key>…]` (restart only those
 bots; the server keeps running and relaunches them). The list form, in
 order: loads the configuration as `--server` does and finds each name (a
-bot named twice counts once; configuration order); needs a running server
+bot named twice counts once; configuration order); prints each refused target's shared message and excludes it from all further work; needs a running server
 and a `session_restart_delay` other than `0`; connects to agent-director
 and runs the precheck over the named supported personas only
 ([A precheck failed: nothing was stopped](#a-precheck-failed-nothing-was-stopped));
@@ -7149,7 +7417,7 @@ then waits for each stopped bot to read live again. It never stops the
 server, starts nothing, checks no answer and raises no
 `clean-restart-not-restarted`.
 
-- **Next life:** a successful bot pause can leave its row `ended` or `missing`, with its native session kept for resume. A `missing` row alone does not establish a successful pause. Once a bot's pause has ended it, a live row is the bot's
+- **Next life:** a successful conditional or plain bot pause can leave its row `ended` or `missing`, with its native session kept for resume. A `missing` row alone does not establish a successful pause. Once a bot's pause has ended it, a live row is the bot's
   next life, launched by the server: it counts as stopped and is never
   killed. A bot whose pause succeeds is never force-killed, whatever
   `exit_timeout` is. A `pause_in_progress` refusal instead waits for row evidence and can reach the checked kill at the bound. A row
@@ -7167,7 +7435,8 @@ server, starts nothing, checks no answer and raises no
 - **Where:** every line below but the first is on the terminal (stderr)
   and in `clean_restart.log`. The teardown's own lines go where they go
   under `--server`.
-- **Exit:** `0` only when every named bot was seen live again; `2` for
+- **Refused targets:** the exact full [refusal message](#persona-agent-refused) goes to the terminal and `clean_restart.log`, without a new wrapper. Supported named peers still restart, but any refused target makes the exit 1. Refused-only selection exits before the server/restart-delay checks or agent-director initialization; it never reports `not seen relaunched` for that target.
+- **Exit:** `0` only when no target is refused and every named bot was seen live again; `2` for
   the usage line; `1` otherwise. After a bot that could not be stopped,
   the relaunch lines come first, then the `could not stop <N> persona(s)`
   last line.
@@ -7183,7 +7452,7 @@ and `<s>` is the wait in seconds.
 |---|---|---|
 | `Usage: claude-slack-channel-bots clean_restart --server, or claude-slack-channel-bots clean_restart <bot name or key> [<bot name or key>…]` (terminal only, exit 2) | No argument, `--server` with anything else, any other argument starting with `-`, or an empty argument. Nothing was loaded or stopped. | Run it again with one form. After an upgrade, from a terminal: `--server`. From a bot, name only other bots. |
 | `clean_restart: argument <n> names no persona in the running configuration (declared: <personas>); nothing was stopped` (exit 1) | The `<n>`th argument is no persona's name or key in the configuration the server runs (the last-applied record, else `config.json`). It is never repeated, in case a token was typed there; `<personas>` is `none` when none is declared. | Use a name or key from the list; quote a name with spaces. |
-| `clean_restart: no server is running, so nothing would relaunch the named bots; nothing was stopped. Run clean_restart --server from a terminal (not from a bot's session), or start, instead` (exit 1) | `STATE_DIR/server.pid` is absent or stale, read as `stop` reads it. | With the operator's say-so, `claude-slack-channel-bots start`, which brings up every bot, or `clean_restart --server` from a terminal. |
+| `clean_restart: no server is running, so nothing would relaunch the named bots; nothing was stopped. Run clean_restart --server from a terminal (not from a bot's session), or start, instead` (exit 1) | `STATE_DIR/server.pid` is absent or stale, read as `stop` reads it. | With the operator's say-so, `claude-slack-channel-bots start`, which brings up supported bots, or `clean_restart --server` from a terminal. |
 | `clean_restart: session_restart_delay is 0, so the server would not relaunch the named bots; nothing was stopped. Run clean_restart --server from a terminal (not from a bot's session) instead` (exit 1) | Auto-restart is off in the applied configuration, so a stopped bot would stay down. | With the operator's say-so, `clean_restart --server` from a terminal. For the list form later, set a non-zero `session_restart_delay`, confirm the change, and restart the server: the running server keeps the value it started with. |
 | `clean_restart: <bot> was relaunched by the server` | The bot was stopped and its row reads live again. | Nothing. |
 | `clean_restart: <bot> was stopped but not seen relaunched within <s> s; the server relaunches it on its own schedule: see server.log` (exit 1) | The bot was stopped, but its row did not read live within the wait: its relaunch waits the full, possibly backed-off, delay, or something holds it. | Read its lines in `server.log` (`grep -F '(key=<key>)'`): a hold or *Cannot launch* notice, a bring-up retry, or a launch failure. Follow that entry. Otherwise wait for the server's relaunch; don't start the bot by hand. If `session_restart_delay` was changed from `0` since the server started, the server won't relaunch it: restart the server (`clean_restart --server` from a terminal). This is a known limitation: the command reads the last-applied record, while the running server keeps its start-time value. |
@@ -7212,7 +7481,8 @@ timestamped line in `startup-errors.log` and the same line in `server.log`:
 
 Nothing was launched, killed or deleted, no persona was brought up, and
 nothing was posted to Slack. Running agent-director instances are left as
-they were. For both classes, this CSCB release and agent-director Phase 1
+they were. For `ad-below-agent-delivery-floor`, follow its joint-install
+entry below. For the older two classes, this CSCB release and agent-director Phase 1
 are installed together, through the docs/migration.md section "Switching over to
 agent-director Phase 1": its `state.db` backup and restarts come with the
 install. The section opens with the block
@@ -7220,11 +7490,22 @@ install. The section opens with the block
 which says what a refused operator does, in order; tell the operator to
 follow that block. A bot or this skill never changes the agent-director
 install itself, and never starts the server on its own after a refusal. A
-running server can stop on the same two classes; that stop is not a
-switch-over case and has its own remedy, under
+running server can stop on any of these three classes; see the remedies under
 [Found while the server was running](#found-while-the-server-was-running).
 
 Use the maintained [startup-refusal instructions](../../docs/migration.md#arrived-here-from-a-startup-refusal) for the prerequisite restoration and coordinated installation. On a host already running 0.12.0 or later, check the resolved CLI path, version and `config_dir` as that block directs. Do not repeat the switch-over steps here.
+
+### `ad-below-agent-delivery-floor`
+
+The binary meets the client's minimum and the Phase 1 floor but is below the Agent Delivery floor, 0.19.0. An ordinary 0.18.8 binary reaches this refusal. One timestamped startup-errors entry names the found binary/version and required 0.19.0; no Bot is launched and no install-skill block is appended.
+
+For version 0.18.8 at /test/bin/agent-director, the exact startup message is:
+
+```text
+agent-director version 0.18.8 is below CSCB's Agent Delivery floor: this CSCB release requires agent-director 0.19.0 or later for Agent Delivery. Binary at /test/bin/agent-director; found by the startup check. This CSCB release and agent-director 0.19.0 install together; see docs/migration.md, section "Upgrading to per-Bot Agent Delivery".
+```
+
+Follow [Upgrading to per-Bot Agent Delivery](../../docs/migration.md#upgrading-to-per-bot-agent-delivery): this CSCB release and agent-director 0.19.0 install together. A host-check pass with a note does not admit server start. This skill changes no binary and starts no server after a refusal. For a runtime stop, see [Found while the server was running](#found-while-the-server-was-running).
 
 ### `ad-below-phase1-floor`
 
@@ -7275,9 +7556,10 @@ class.
 
 A running server re-checks the agent-director binary every 120 s, on its own
 timer: `health_check_interval` `0` turns off the health check, not this
-re-check. A binary that fails either check above stops the server with a
-non-zero exit. `startup-errors.log` and `server.log` get one line of the
-same class, `ad-below-phase1-floor` or `ad-system-install-too-old`. It
+re-check. A binary that fails the client minimum or either CSCB floor stops
+the server with a non-zero exit. `startup-errors.log` and `server.log` get
+one line of the same class: `ad-below-agent-delivery-floor`,
+`ad-below-phase1-floor` or `ad-system-install-too-old`. It
 names the versions and the binary path as at start, but says:
 
 ```text
@@ -7285,8 +7567,19 @@ found by a runtime re-check while the server was running, so the server stopped
 ```
 
 in place of the floor entry's "found by the startup check" (for the too-old
-entry, right after the binary path), and it points here instead of to the
-docs/migration.md section or the install skill. The floor entry ends:
+entry, right after the binary path). The Agent Delivery entry retains this
+exact ending in both forms:
+
+```text
+This CSCB release and agent-director 0.19.0 install together; see docs/migration.md, section "Upgrading to per-Bot Agent Delivery".
+```
+
+For `ad-below-agent-delivery-floor`, follow
+[Upgrading to per-Bot Agent Delivery](../../docs/migration.md#upgrading-to-per-bot-agent-delivery).
+The existing re-check records once and takes the existing nonzero shutdown
+path below; there is no additional session-ending remedy or automatic
+binary change. The older two classes instead point here, with their
+existing remedies below. The Phase 1 entry ends:
 
 ```text
 Note: this CSCB release requires agent-director Phase 1 or later; see the debug skill (skills/debug-slack-channel-bots/SKILL.md), section "Found while the server was running", for what to do.
@@ -7339,15 +7632,16 @@ exit code 1).
      `agent-director` on `PATH`. Take the binary path the startup-errors
      entry names and run `<path> version`, as the workers' user in the bot
      server's launcher environment.
-  2. **Then either put agent-director Phase 1 back, or roll back.**
-     - To put agent-director Phase 1 back as the binary the server finds:
+  2. **For the older Phase 1/client-minimum classes, restore a compatible binary or roll back.**
+     The serving binary must also meet this release's 0.19.0 Agent Delivery floor; follow the joint-install section above when that class is recorded.
+     - To restore the compatible agent-director binary the server finds:
        every agent on the host and every long-running agent-director
        process (`agent-director serve` included) is stopped before that
        binary change and started again after it. CSCB's own bots, which
        the stop left running, are stopped by a human through the item
        "Stopping a set of agents before a binary change" in the "Operator
        actions" section of agent-director's README; this skill names no
-       command for it. Once the server finds Phase 1, start CSCB.
+       command for it. Once the server finds a binary meeting both CSCB floors, start CSCB.
      - If the host is being rolled back, follow
        ["Rolling back the switch-over"](../../docs/migration.md#rolling-back-the-switch-over),
        which starts the previous CSCB.
@@ -7363,29 +7657,30 @@ exit code 1).
 ### The two CLI commands on an old binary
 
 `stop --stop-bots` and `clean_restart` connect to agent-director before they
-stop anything. They treat the two classes differently:
+stop anything. Their version checks differ:
 
 | Binary | `stop --stop-bots` | `clean_restart` |
 |---|---|---|
-| Client-admitted development placeholder `0.0.0-dev`, below CSCB's numeric floor (`ad-below-phase1-floor` at start) | Works as usual: it makes no version check of its own, so the precheck and the teardown run through that binary and every bot is stopped. | Stops nothing: its connection runs the same checks as the server's start and fails (see [A precheck failed: nothing was stopped](#a-precheck-failed-nothing-was-stopped)). Exit 1. |
+| Client-admitted ordinary pre-0.19.0 release, such as 0.18.8 (`ad-below-agent-delivery-floor` at start), or development placeholder `0.0.0-dev` (`ad-below-phase1-floor`) | Skips both CSCB floors; the client's own minimum, other checks, target selection, precheck and teardown still apply. Precheck and teardown include every configured persona, including refused personas. | Stops nothing: its connection runs the same checks as the server's start and fails (see [A precheck failed: nothing was stopped](#a-precheck-failed-nothing-was-stopped)). Exit 1. |
 | Below the client's own minimum (`ad-system-install-too-old`) | Stops the server only, as below. Exit 1. | Stops nothing, as above. Exit 1. |
 
-Only the client-admitted development placeholder can reach teardown below
-CSCB's floor. On ordinary older releases or 0.12.0 release candidates,
-`stop --stop-bots` stops only the server; end workers with the compatible
+Client-admitted ordinary releases below 0.19.0 can reach teardown, as can
+the development placeholder. When the cached version does not establish
+conditional-pause support, including unknown/unparseable versions, teardown
+starts with one plain pause, without a fallback warning, extra AD call or
+extra slot. An unavailable flag alone does not cause force-kill. Releases
+below the client's minimum and 0.12.0 release candidates still fail native admission: `stop --stop-bots` stops only the server; end workers with the compatible
 previous CLI as the coordinated switch-over runbook directs. Every row
 must be non-live and every worker stopped before the installer runs.
 
-`bun run install-check` passes the client-admitted development placeholder
-`0.0.0-dev` below CSCB's Phase 1 floor only with a `note`: the version found and CSCB's floor (its
-release candidates included), that the server refuses to start on it until
-agent-director Phase 1 is installed, and the docs/migration.md section
+An install check or publish preflight on a client-admitted binary below
+0.19.0 succeeds with a release-specific note. For an ordinary 0.18.8
+binary the note names the found version/path, required 0.19.0, refused
+server start and the [Agent Delivery refusal entry](#ad-below-agent-delivery-floor).
+The development placeholder below Phase 1 retains its Phase 1 note and
 ["Switching over to agent-director Phase 1"](../../docs/migration.md#switching-over-to-agent-director-phase-1)
-(see
-[Checking your agent-director install](../../docs/agent-director.md#checking-your-agent-director-install)).
-The note names no command. A binary that passes
-with it is still refused at start as `ad-below-phase1-floor`. The operator
-follows that section; this skill runs nothing for the note.
+pointer. Neither note permits server start; this skill relays it as printed
+and runs nothing for it. See [Checking your agent-director install](../../docs/agent-director.md#checking-your-agent-director-install).
 
 **`stop --stop-bots` on a binary the client refuses as too old.**
 
@@ -7424,8 +7719,11 @@ follows that section; this skill runs nothing for the note.
 agent-director keeps nine timing settings in the `[tmux]` table of
 `~/.config/agent-director/config.toml`. The file is agent-director's; CSCB only
 reads it, from the HOME the server process runs in (not a persona's
-directory). The docs/agent-director.md section "agent-director's timing settings" lists the
-nine keys and their defaults.
+directory).
+
+The docs/agent-director.md section "agent-director's timing settings" lists the
+nine keys and their defaults. CSCB also reads `[pause] timeout_seconds` and
+`[state] settle_ms` from this file.
 
 - **When the server reads it:** once at start, after the agent-director
   version check passes and the configuration is loaded, before any persona
@@ -7435,8 +7733,8 @@ nine keys and their defaults.
   so reads are 120 s plus the re-check's run time apart (up to its 30 s time
   limit when the binary doesn't answer). A change to the file is used within
   about 120 s, with no restart.
-- **The default rule:** a missing file, a missing key or `0` means
-  agent-director's default for that key. Other tables and keys are ignored,
+- **The tmux default rule:** a missing file, a missing key or `0` means
+  agent-director's default for that key. Other keys outside the settings above are ignored,
   so a misspelt key leaves its default in force.
 - **The values line:** the server's first accepted read (a missing file
   counts) writes the nine `[tmux]` values it uses to `server.log`, and so
@@ -7448,10 +7746,19 @@ nine keys and their defaults.
 
   Each `<n>` is the value in effect after the default rule, so a missing
   key or `0` shows its default. A read that changes nothing, a change of
-  `[pause] timeout_seconds` alone and a refused read write no values line.
+  `[pause] timeout_seconds` or `[state] settle_ms` alone and a refused read write no values line.
+
   Nothing goes to `startup-errors.log` or Slack. A refused read keeps the
   values in effect, so the last values line in `server.log` since the
   server started shows what it uses now.
+- **The settle interval:** `[state] settle_ms` accepts whole milliseconds from
+  0 through 60000; a missing file, table or key means zero. An invalid value
+  or non-table `state` makes settling unknown, so CSCB waits 60000 ms before
+  its confirmation.
+
+  A refused file read keeps the last accepted value;
+  before any accepted read it is unknown. The value sizes the required confirmation and raw-change extensions in [Held: launch start not recorded](#a-persona-posts-a-held-launch-start-not-recorded-notice);
+  it never supplies agent state.
 - **A refused read.** The server refuses the whole file when:
   - the server can't find its home directory;
   - the file exists but can't be read (it's a directory or not a regular
@@ -7518,9 +7825,11 @@ nine keys and their defaults.
 `agent_director_call_timeout_ms` in `config.json` (default 60000 ms) bounds
 how long CSCB waits on each agent-director call it makes for a persona. A call
 that runs past it ends in an error while agent-director may still be carrying
-out the verb. A launch that times out this way is followed by one read of the
-persona's row and is never launched over (see
-[A launch that timed out](#a-launch-that-timed-out)). The server takes it from the configuration its start runs;
+out the verb. A launch that times out this way is followed by a read of the
+persona's row, with the same settle qualification, and is never launched over (see
+[A launch that timed out](#a-launch-that-timed-out)).
+
+The server takes it from the configuration its start runs;
 `stop --stop-bots` and `clean_restart` take it from the last-applied record
 (else `config.json`), and `stop --stop-bots` uses the default when it can't
 read that configuration.
@@ -7563,10 +7872,12 @@ read that configuration.
 is no last-applied record (`config.json.last-applied`, see
 [The last-applied record](#the-last-applied-record)): a fresh install
 without an authority. An existing authority must be preserved during recovery. Except for [missing or unsupported agent declarations](#persona-agent-refused), the
-first violation stops the start before any persona is brought up: nothing
+first whole-file violation stops the start before any persona is brought up: nothing
 connects to Slack and nothing is launched. Credentials content and whether
 directories exist are never checked here; those are bring-up checks with the
 classes above.
+
+Missing or invalid persona `agent_delivery` instead refuses only that persona, with a nonfatal startup entry; see [`persona-agent-refused`](#persona-agent-refused). All other rules still reject the whole file, even on a refused entry.
 
 An ordinary start runs the recorded applied configuration, so restarting does not apply a `config.json` edit. A refused start may read that file as separately preserved input for [reviewed recovery](#reload-shared-recovery).
 
@@ -7621,13 +7932,15 @@ validated before it can be confirmed. See the
 
 Before applying `config.json`, the server validates server-wide settings and all shared persona fields in both modes. `channel_mode` accepts only `strict` (the default) and `open`; other values are rejected. Keys from an earlier release are rejected and need a manual edit; see [Removed configuration keys](#removed-configuration-keys).
 
-Missing or unsupported `agent` is the sole per-persona refusal: see [Persona entries](#persona-entries). Refused entries skip Agent-only applicability and model/effort checks; explicit paths and all other applicable rules still run and can reject the whole file, in record mode too. In both modes:
+Missing or unsupported `agent`, or missing/invalid `agent_delivery` on a supported Claude declaration, yields a per-persona refusal; an all-refused configuration or applied record is valid. Refused Agent declarations skip Agent-only applicability and model/effort checks; explicit paths and all other applicable rules still run and can reject the whole file, in record mode too. See [Persona entries](#persona-entries).
+
+In both modes:
 
 - A persona's name or key equals another persona's name or key.
 - A persona's key starts with another persona's key (see [Persona name and key](../../docs/configuration.md#persona-name-and-key)).
 - Two personas share a `working_directory` or a `credentials_file`, compared by real path, except for the [recorded-input recovery case below](#across-personas).
-- A path or ID is malformed; a required field other than `agent` is missing; a key is unknown; or a non-agent value has the wrong type or allowed value.
-- On a supported persona, an Agent-only key belongs to another Agent: `claude_config_dir` is Claude-only and `codex_home` Codex-only. Every other persona key is common.
+- A path or ID is malformed; a required field other than `agent` or applicable Claude `agent_delivery` is missing; a key is unknown; or another value has the wrong type or allowed value.
+- On a supported persona, an Agent-only key belongs to another Agent: `claude_config_dir`, `agent_delivery` and `busy_send_timing` are Claude-only and `codex_home` Codex-only. Codex omits both Claude delivery fields; either is a whole-file wrong-Agent rejection. Every other persona key is common.
 - On a supported persona, a `model` is empty, only whitespace or holds a Unicode `Cc` control character, or an `effort` isn't in its Agent's case-sensitive list below. Both are persona-only, as is `codex_home`: at the top level they are unknown keys.
 - A `channels` entry lacks `id` or an explicit `delivery` of `off`, `mentions`, `all` or `thread_hybrid`, or duplicates a channel.
 - The required `permission_prompts` is invalid: it must name a listed channel (including `off`), an unchanged channel destination covered by the verified-removal exception below, or `dm` with `dm.enabled` set to `true` and `dm.contact`.
@@ -7650,7 +7963,7 @@ Server settings are validated first. A valid server-wide `claude_config_dir`, `m
 | `the configuration must be a JSON object, got <type>.` | Top level isn't an object. | Wrap it in `{ … }`. |
 | A key belonging to the pre-persona shape | See [Pre-persona configuration](#pre-persona-configuration). | |
 | `unknown top-level field(s) in config.json: "chanels".`, or `…: 1 field whose name is not shown (it is not a plain setting name, so it could be a pasted secret).`, or `…: "chanels", plus 2 fields whose names are not shown (they are not plain setting names, so they could be pasted secrets).` | A top-level key the server doesn't know (often a typo). Only names made of letters and underscores (up to 48 characters) are shown; any other name (one with a digit such as `channels2`, a dash, a dot, or a pasted token) is only counted. | Remove or correct it. For an unshown field, compare the file's top-level keys with the settings in `docs/configuration.md`. |
-| `unknown top-level field(s) in config.json: "model".`, `… "effort".`, `… "codex_home".` or `… "reaction_notices".` | A persona-only key written at the top level. | Set it on each applicable persona and remove the top-level key; `codex_home` belongs only on Codex entries. |
+| `unknown top-level field(s) in config.json: "model".`, `… "effort".`, `… "codex_home".` `… "reaction_notices".`, `… "agent_delivery".` or `… "busy_send_timing".` | A persona-only key written at the top level. | Set it on each applicable persona and remove the top-level key; `codex_home` belongs only on Codex entries. |
 | `claude_director_poll_interval_ms has been renamed to agent_director_poll_interval_ms …` | Old key name. | Rename it. |
 | `personas is required: an array of persona entries, which may be empty.` / `personas must be an array, got <type>.` | Missing or wrong type. | Add `"personas": [ … ]`. |
 | Server-wide type and range errors: `<key> must be a non-negative number.`, `<key> is invalid. Allowed values are: ….`, `<key> must be a boolean.`, `<key> must be a non-empty string when set.`, `<key> must be a string when set.`, `<key> must be a positive integer (>= 1) when set.`, `agent_director_poll_interval_ms must be a positive integer in [200, 3600000].`, `agent_director_call_timeout_ms must be a positive integer in [1000, 3600000].`, `cron_table_path must be a non-empty string.`, `cron_log_path must be a non-empty string.` | A server-wide setting has the wrong type or is out of range. A top-level `queued_ack_reaction` or `ack_reaction` of `false` is rejected with `<key> must be a non-empty string when set.`: only a persona entry can turn a reaction off. | Correct the named key. To turn a reaction off, set it to `false` on each persona that should have it off instead of at the top level. |
@@ -7662,6 +7975,25 @@ These rules apply in strict, open and record mode. On a supported persona, Agent
 
 Agent refusals use the same indexed wrapper, for example `Persona config validation error: personas[1] "Ops Bot" (key=ops_bot_5e2526f3): agent must name a supported agent: "claude", "codex".` The two reasons below follow that prefix directly, with no extra `agent:`. Validation is exact and case-sensitive in strict, open and record mode; rejected input is never echoed. Missing or unsupported `agent` refuses that persona alone at startup: it stays configured, other personas run, and an otherwise valid all-refused file starts with none up. Every other applicable rule still runs and can reject the whole file. See [`persona-agent-refused`](#persona-agent-refused).
 
+On a known Claude declaration, `busy_send_timing` accepts only `"next_step"` and `"after_turn"`. A wrong value produces `busy_send_timing is invalid. Allowed values are: next_step, after_turn.`; `busy_send_timing is valid only when agent_delivery is "busy_send".` means it accompanies Typed, missing or invalid delivery. Both reject the whole file, including when that Claude persona would otherwise be refused for delivery.
+
+Remove timing from Typed Claude personas, and use an allowed value on Claude Busy Send personas. Codex omits both `agent_delivery` and `busy_send_timing`; either field triggers the applicability error below. Missing or unsupported Agent declarations skip delivery applicability and timing checks, retaining their Agent refusal; explicit paths and other applicable rules still run.
+
+A top-level `busy_send_timing` is an unknown-field error: move it onto each intended Claude Busy Send persona.
+
+`[slack] busy-send-timing: persona=<key> timing record I/O failed; using the applied configuration timing until it recovers` means that persona's launched-timing snapshot cannot currently be read or saved. Launch and delivery continue using its confirmed applied `busy_send_timing` (absent means `next_step`); queues are not held for this record. Preserve `busy-send-timing.json` and check the state directory's readability/writability or restore a damaged record. Later use retries the record and logs `[slack] busy-send-timing: persona=<key> timing record I/O recovered; launched timing is available again` when it succeeds. Each failure is logged once per persona per episode. No persona restart is needed to clear this diagnostic.
+
+Missing or invalid `agent_delivery` on a known Claude declaration refuses that persona alone in both modes, in configuration, applied-record and pending-input checks. It is required only for Claude, with no default or inheritance, and accepts only the case-sensitive strings `"typed"` and `"busy_send"`. Rejected data is never echoed. Every other entry/global rule still rejects the whole file, including on a refused entry; a top-level `agent_delivery` is an unknown-key rejection.
+
+The two safe refusal reasons, after the persona prefix, are:
+
+- **Missing:** `agent_delivery is required: add "agent_delivery": "typed" or "agent_delivery": "busy_send". Typed types messages in as a person would and is needed where Busy Send is refused, such as the InferenceHub/Bedrock endpoint. Busy Send holds messages and hands them over when the Bot is ready.`
+- **Invalid:** `agent_delivery is invalid. Allowed values are: typed, busy_send.` This includes another string or letter case, an empty string, a number, boolean, array, object or `null`.
+
+Add or replace the Claude persona's value with one of those exact strings; for Typed, remove timing in the same config-only edit ([paired edit](../../docs/configuration.md#persona-fields)). Do not omit Claude's required delivery key; Codex must omit both delivery and timing. On a running server, [read and confirm the restoration preview](#pending-changes); saving alone does not change the applied record. For an upgrade, follow [Upgrading to per-Bot Agent Delivery](../../docs/migration.md#upgrading-to-per-bot-agent-delivery).
+
+At startup, each refusal writes a nonfatal startup diagnostic; see [`persona-agent-refused`](#persona-agent-refused). Confirmed service refusal uses the [reload lifecycle log](#a-persona-was-added-or-removed-by-a-confirmed-change), without another startup-errors entry. The remaining errors below reject the whole file.
+
 | Message (after the persona prefix) | Mode | Cause | Fix |
 |---|---|---|---|
 | `personas[<i>] must be a JSON object, got <type>.` | both | An array element isn't an object. | Make it a persona object. |
@@ -7672,6 +8004,8 @@ Agent refusals use the same indexed wrapper, for example `Persona config validat
 | `<setting> must be an absolute path, "~" or a path starting with "~/".` | both | `credentials_file`, `working_directory`, `claude_config_dir` or `codex_home` is empty, relative or not a string. Explicit paths are checked even on refused personas. | Use a nonempty absolute path, `~` or `~/…`; tilde is expanded and the path made absolute. No account folder is created during validation. |
 | `codex_home applies only to agent "codex".` | both | A supported Claude persona sets Codex's folder key, whatever its value. The whole file is rejected at the own-folder position, before path syntax. | Remove the foreign key or move it to the intended Codex persona. Review an [Agent switch](#pending-changes) before changing `agent`; do not switch just to silence this error. |
 | `claude_config_dir applies only to agent "claude".` | both | A supported Codex persona sets Claude's folder key, whatever its value. The same whole-file rule and precedence apply. | Remove the foreign key or move it to the intended Claude persona. Codex uses its own `codex_home` or the launch home's `.codex`, with no Claude-default inheritance. |
+| `agent_delivery applies only to agent "claude".` | both | A supported Codex persona sets Claude’s delivery key, whatever its value. The whole file is rejected at the applicability check before folder syntax. | Remove `agent_delivery` from the Codex entry; also remove `busy_send_timing` if present. Do not change `agent` just to silence this error. |
+| `busy_send_timing applies only to agent "claude".` | both | A supported Codex persona sets Claude’s timing key, whatever its value. The same applicability check and whole-file rejection apply. | Remove `busy_send_timing` from the Codex entry; keep both Claude-only settings absent. |
 | `stop_hook_bootstrap must be a boolean.` / `dm.enabled must be a boolean.` | both | Wrong type. | Use `true` or `false`. |
 | `model must be a non-empty string with no control characters when set.` | both | On either supported Agent, `model` is empty or only whitespace, holds a Unicode `Cc` control character, or isn't a string (`null`, a number, a boolean, an array or an object). The value is never shown. `model`, then `effort`, then `reaction_notices` are checked after the prompt and acknowledgement-reaction keys and before the channel, `dm` and destination values, so this error comes ahead of an invalid channel ID or delivery, a non-boolean `dm.enabled` or a bad destination. Shape errors (a [removed configuration key](#removed-configuration-keys), an unknown key, `dm` not a JSON object, `channels` not an array, a `channels` entry not a JSON object) are reported first. | Use a model whose trimmed form is nonempty and has no Unicode `Cc` controls, or remove the key. Accepted text is passed as written, not trimmed; unknown names load but may fail at the selected Agent's first request. See [model recovery](#symptom-a-persona-seems-silent-after-its-model-was-set-or-changed). |
 | `effort is invalid. Allowed values are: low, medium, high, xhigh, max.` | both | A supported Claude persona's `effort` is outside this case-sensitive list or isn't a string. The value is never shown. Checked right after `model`, with shape errors first. | Choose a listed value or remove the key to leave Claude's choice. |
@@ -7694,6 +8028,25 @@ Agent refusals use the same indexed wrapper, for example `Persona config validat
 | `the persona has no channels and dm.enabled is not true, so it can receive no messages. Add a channel or set dm.enabled to true.` | both | Zero channels with DMs off, without verified-removal evidence for an already validated, unchanged destination in the same incarnation. Checked before the two destination rules below. | Without that evidence, add a channel or turn DMs on. The [verified-removal exception above](#the-load-time-rules) requires neither for an unrelated edit. |
 | `permission_prompts names channel <id>, which is not in the persona's channels.` | both | The destination channel is unlisted and lacks the same-incarnation verified-removal evidence for an already validated, unchanged destination. | Unless the [verified-removal exception above](#the-load-time-rules) applies, add the channel to `channels` with an explicit delivery value (`off` is allowed), or pick one it lists. New or changed destinations and replacement identities cannot use old removal evidence. |
 | `permission_prompts is "dm" but dm.contact is not set.` / `… but dm.enabled is not true.` / `… but dm.contact is not set and dm.enabled is not true.` | both | A `dm` destination needs DMs enabled and a contact. | Set `dm.contact` and `"dm": {"enabled": true, …}`, or use a listed channel. |
+
+### `persona-agent-refused`
+
+At each server start, each refused persona emits one normal log line and one nonfatal startup-errors entry:
+
+```text
+[slack] persona-agent-refused: <full refusal.message>
+[<timestamp>] [persona-agent-refused] <full refusal.message>
+```
+
+The full message is `Persona config validation error: personas[<i>] "<name>" (key=<key>): <reason>`, with the rendered name/key and one safe reason above. Nothing is posted to Slack, and bring-up retries never repeat this reporting.
+
+A refused persona stays configured but never up: CSCB reads no credentials for it, opens no Slack connection, admits no MCP session and delivers no work. It performs no automatic persona-specific agent-director launch, resume, reuse, reconnect, pause, kill or read for that persona. Other personas run; an all-refused configuration starts with none up.
+
+While its identity is unchanged, its row, running session, queue, Thread Memory, input holds, incarnation and channel choices remain intact, and its key is not retired. Accepted `/interject` and cron work still enters its durable queue and waits. Removal, a destructive path edit or a key-changing rename keeps ordinary identity teardown and retirement handling; refusal does not override that handling.
+
+An existing old-life hold survives ordinary, startup and sibling sweeps. Only authorization for that exact old-life instance lets its sweep evidence end the refused hold; authorization for another ID cannot, and protected startup holds remain even when returned by a sweep. Eligible, unprotected rows can still end their holds on completed sweep IDs; memo reuse ends nothing new. An idle refused Bot's hold can persist until an authorized observation, delaying its end log and directory release. The hold does not keep its process alive, and authorization does not make agent-director's `missing` judgement proof of exit. See [The old-life hold](../../docs/architecture.md#the-old-life-hold).
+
+The CLI reads the applied record first. `stop --stop-bots` includes refused personas in its checked teardown. `clean_restart --server` leaves their sessions alone, skipping their precheck, probe, pause, kill and relaunch wait, even when every persona is refused. A named restart prints the same full refusal message, leaves that target untouched, processes supported selected peers and exits 1; a refused-only selection creates no agent-director client. This is neither an unknown target nor a bot `not seen relaunched`.
 
 ### Removed configuration keys
 
@@ -7823,7 +8176,8 @@ operations changes applied values or the original `config.json` bytes.
 - **Saving, restarting or rebooting applies nothing.** Every start runs the
   last-applied record, so a `config.json` edit stays pending across restarts
   and reboots. A pending credentials-file change is the exception: every start
-  reads supported personas' credentials files as they stand, so the next start applies it.
+  reads supported personas' credentials files as they stand. Refused personas
+  have no service credential read; restoration uses the current files.
 - **Dry run.** With `SLACK_DRY_RUN` set, no credentials file is read: a
   changed credentials file never shows as pending, and an added persona's
   credentials file isn't checked.
@@ -7874,6 +8228,65 @@ inherits a changed top-level default isn't counted there; the setting counts
 under `server-wide settings`. A persona with both an in-place change and
 changed credentials counts in both.
 `channel_mode` counts under `server-wide settings`.
+
+**Agent Delivery transitions.** A missing or invalid value refuses only that
+persona, including in an all-refused candidate; another whole-file violation
+still makes the preview `INVALID`. These lines describe configuration effects,
+not live agent-director state. For an unchanged identity:
+
+```text
+persona "<name>" (key=<key>): agent_delivery set to "<value>": applied in place; it will be brought up when this change is confirmed; its Conversation is kept.
+persona "<name>" (key=<key>): <reasonText> It will be refused and will not run until a valid agent_delivery is added; its session and Conversation are kept.
+```
+
+`<value>` is validated `typed` or `busy_send`. `<reasonText>` is exactly one of
+the [safe reasons](#persona-entries); rejected values are never echoed.
+Restoration and refusal take effect only after confirmation; see
+[service effects and recovery](#a-persona-was-added-or-removed-by-a-confirmed-change).
+
+Only a valid-to-valid change has this next-Launch clause:
+
+```text
+persona "<name>" (key=<key>): agent_delivery changed from "<before>" to "<after>": takes effect at its next Launch; the running session keeps its current Agent Delivery until then; its Conversation is kept; claude-slack-channel-bots clean_restart '<name>' applies the change at once.
+```
+
+Both values are validated `typed` or `busy_send`; the command shell-quotes the name when it is a safe single-line operand, otherwise uses the unquoted key (including names starting with `-` or containing control characters or a backtick). Confirmation records the change without a lifecycle call; the last confirmed value reaches the next Launch, including a change back before then. A delivery-only `clean_restart` keeps the Conversation; mixed directory, model or effort changes retain their independent Conversation rules.
+
+The same valid value or refusal kind has no Agent Delivery effect, even if
+invalid raw values differ. Missing-to-invalid or the reverse changes only the
+refusal information. A `no effective change` preview still lists candidate
+refusals; informational refusal lines add no count or lifecycle operation.
+Read the preview and confirm if intended, or undo/revert the edit; use
+[Confirming a change](../../docs/reload.md#confirming-a-change).
+
+Identity changes take precedence over service changes. The exact refused
+addition and destructive-new forms are:
+
+```text
+persona "<name>" (key=<key>) is added: <reasonText> It will be refused and will not run until a valid agent_delivery is added.
+DESTRUCTIVE: persona "<name>" (key=<key>) <setting-change-prefix>: the old identity will be retired: its session stopped and never resumed. The new identity is recorded: <reasonText> It will be refused and will not run until a valid agent_delivery is added.
+```
+
+`<setting-change-prefix>` uses the ordinary destructive row below: `name changed`
+or each changed path, in `name`, `credentials_file`, `working_directory` order,
+joined by ` and `. A removal of a refused entry retains the ordinary removal
+and queue-retention line, followed by the first informational line below.
+A destructive old-refused/supported-new change retains ordinary fresh bring-up,
+followed by the second:
+
+```text
+persona "<name>" (key=<key>): the removed identity was refused: <reasonText>
+persona "<name>" (key=<key>): the old identity was refused: <reasonText>
+```
+
+A key-changing rename uses old removal/new addition; no retired old identity
+gets the unchanged-session promise. Displayed names/paths use the ordinary
+quoted escaping, with control characters escaped once in the complete line.
+Other non-destructive effects share one persona line, joined by `; `; a
+candidate refusal follows those effects as its own sentence. Restoration with
+changed credential content uses `credentials file "<path>" changed: the new content is used for bring-up`,
+or `credentials file "<path>" changed: it cannot be used (<cause>)`.
+It never promises a retained former connection or a second reconnect.
 
 **Line order and kinds.** After the header: removals, destructive modifies,
 additions, other changed personas (in `config.json` order), then server-wide settings, the switch's
@@ -8150,17 +8563,16 @@ When no next-launch setting changed, `claude-slack-channel-bots stop && claude-s
 
 The record already holds the change; keep it in place.
 
-**Memory-note reads.** Each fresh or reuse launch pre-allows the persona to
+**Memory-note reads.** Each fresh or reuse Claude launch pre-allows the persona to
 read the memory notes in its own config directory and no other; no line is
 logged. The saved launch arguments retain this permission on resume; older
-conversations keep the permissions they were launched with. A changed `claude_config_dir` takes effect at the persona's next launch.
+conversations keep the permissions they were launched with. Templates are boot-only; confirmation never rewrites them. A changed `claude_config_dir` takes effect at the persona's next launch.
 Personas sharing a config directory read each other's notes without asking.
 A persona asked to approve a read of its own notes is one of these:
 
 - a conversation launched by an earlier release, which keeps its saved rules
   on resume; start it fresh to apply the current permissions;
-- a config directory through a symlink (see
-  [Memory-directory reads](../../docs/bots.md#memory-directory-reads)).
+- a config directory through a symlink: the allowance uses the path as written, so a read through its real path can still ask. The rule covers only `projects/*/memory/**`, never the config-directory root or its live credentials; another persona’s notes are not pre-authorized.
 
 A prompt for another persona's notes is expected: deny it unless the
 operator wants that read.
@@ -8595,7 +9007,7 @@ Repair never retries an unknown or proven-not-applied assignment, and finite Sla
 ### The last-applied record can't be read or is invalid
 
 - **Line:** `[slack] Fatal: last-applied record error — <cause>` names `config.json.last-applied`; malformed JSON identifies only its position, never its contents.
-- **Cause:** The shared authority is unreadable, is not a regular file, is malformed or fails schema/evidence validation.
+- **Cause:** The shared authority is unreadable, is not a regular file, is malformed or fails schema/evidence validation. Missing or invalid persona `agent_delivery` is excluded: an otherwise valid record, including one written without that key, starts with those personas refused. It does not fall back to edited `config.json`.
 - **Effect:** Startup refuses without falling back to `config.json`. Shared authority and configuration have no size cap; credentials and agent-director settings keep their independent 64 KiB limits. Neither writable storage, elapsed time, a queue acceptance nor a new mention proves missing state recovered, and no default listening choice supplies it.
 - **Fix:** Preserve the authority, prepared input and pending evidence. Correct read/permission failures before requesting [reviewed recovery](#reload-shared-recovery); unreadable or nonregular evidence cannot be staged. Only the running owner can supply a restoration anchor; without one, explicitly review replacement choices and lost history. Never delete the record or import an older copy as authority.
 - **A hand-written record that has never started:** when `<cause>` is a removed-key message from a record written by hand for an upgrade, correct both baseline files as [Removed configuration keys](#removed-configuration-keys) says. Reviewed repair is for an adopted authority. That start also logs `[slack] reload-shared-recovery: unresolved. No trustworthy authority anchor; …`, and the refusal ends "restore trustworthy authority evidence before starting again". For this record, correcting both baseline files is that restoration; it needs no request.
@@ -8819,12 +9231,13 @@ Every class `startup-errors.log` can record, what it means and where its detail 
 
 CSCB writes startup errors to `~/.config/claude-slack-channel-bots/startup-errors.log` (override the directory with `SLACK_STATE_DIR`) in addition to stderr. Each entry is a single timestamped line. The file is append-only and never rotated by CSCB — copy `docs/logrotate-startup-errors.conf` into `/etc/logrotate.d/` if you want host-level rotation.
 
-The classes in the first list are fatal: the process exits non-zero. Two of them can also be written while the server runs (see "Found while the server was running" after the list). The later groups (persona launch and conversation memory) are non-fatal: they are recorded, and the start continues. Four non-fatal classes, `persona-unclassified-error`, `persona-kill-failed`, `persona-teardown-notice` and `persona-kill-survivor`, are written while the server runs; of them only `persona-kill-survivor` can also be written at start (see "Written while the server runs" below). `stop --stop-bots` and `clean_restart` write `cli-teardown-failed`, `persona-kill-failed` and `persona-kill-survivor` entries while the server is stopped (for `clean_restart <bot>…`, while it runs), and `clean_restart --server` also `clean-restart-not-restarted` (see "Written by `stop --stop-bots` and `clean_restart`" below).
+The classes in the first list are fatal: the process exits non-zero. Three of them can also be written while the server runs (see "Found while the server was running" after the list). The later groups (persona launch and conversation memory) are non-fatal: they are recorded, and the start continues. Four non-fatal classes, `persona-unclassified-error`, `persona-kill-failed`, `persona-teardown-notice` and `persona-kill-survivor`, are written while the server runs; of them only `persona-kill-survivor` can also be written at start (see "Written while the server runs" below). `stop --stop-bots` and `clean_restart` write `cli-teardown-failed`, `persona-kill-failed` and `persona-kill-survivor` entries while the server is stopped (for `clean_restart <bot>…`, while it runs), and `clean_restart --server` also `clean-restart-not-restarted` (see "Written by `stop --stop-bots` and `clean_restart`" below).
 
 Fatal classes you may see:
 
 - `ad-system-install-not-found` — `Client.create()` could not locate an `agent-director` binary on PATH or at the standard install path. The startup gate runs on a bot host, where the binary may only be missing from the bot server's launcher HOME or PATH while agent-director's store and workers are live, so the log line does not point to the publishing-host block. It points to the docs/migration.md section "Switching over to agent-director Phase 1": its [step 1](../../docs/migration.md#step-1-check-the-host-and-stage-the-release) checks agent-director's version as the workers' user in the bot server's launcher environment, which shows whether this launcher's HOME or PATH differs from the workers'. The log line appends a manual-skill-install instructions block pointing at `skills/install-cscb/SKILL.md` (URL, target path under `~/.claude/skills/`, and invocation command `/install-cscb`).
 - `ad-system-install-too-old` — the system-installed binary is below the agent-director client's own minimum; the line appends the install-skill block. See [`ad-system-install-too-old`](#ad-system-install-too-old).
+- `ad-below-agent-delivery-floor` — a client-admitted binary, such as 0.18.8, is below the required 0.19.0 Agent Delivery floor. One fatal startup/runtime entry names the joint install; no Bot Launch at start. See [`ad-below-agent-delivery-floor`](#ad-below-agent-delivery-floor).
 - `ad-below-phase1-floor` — the released client admitted the unsupported development placeholder `0.0.0-dev`, which CSCB's numeric floor refuses (older/malformed resolved values are defensive injected/stale-client cases); the line appends no skill block. See [`ad-below-phase1-floor`](#ad-below-phase1-floor).
 - `ad-system-install-unreachable` — agent-director was discovered but the probe could not execute it (e.g. permission bits, broken symlink, runtime crash). The log line surfaces AD's supplied `err.reason` value verbatim (one of `not-executable`, `not-a-regular-file`, `probe-timeout`, `probe-nonzero-exit`, `probe-killed-by-signal`, `unparseable-version`, `spawn-failed`, `other`), says to diagnose with the install-cscb skill, names the docs/migration.md section "Switching over to agent-director Phase 1" and appends the manual-skill-install instructions block.
 - `ad-bun-version-too-old` — agent-director needs Bun `>= 1.0.21`. Upgrade Bun.
@@ -8835,17 +9248,17 @@ Fatal classes you may see:
 - `ad-version-floor-unreadable` — `node_modules/agent-director/dist/version-floor.json` could not be read or parsed, or its `.min_binary_version` is missing or is not a version. This is a packaging defect: check the agent-director npm package installed with CSCB; see the docs/migration.md section "Switching over to agent-director Phase 1". Surfaced by `bun run install-check`; the startup gate itself does not emit this label (it relies on `Client.create()`, which fails differently when the AD package is corrupt).
 - `ad-same-user` — `~/.config/agent-director/state.db` is owned by a different UID than the CSCB process. Run the server as the user that owns `~/.config/agent-director/state.db`; never remove or recreate the file. See the docs/migration.md section "Switching over to agent-director Phase 1".
 - `ad-same-user-stat` — Non-ENOENT stat error on the state DB (permissions, I/O). Investigate the file before re-launching.
-- `ad-template-install` — rejection of any supported Agent's boot template stops server startup nonzero. The detail is `Failed to install agent-director template '<template>'. Detail: <error>`, where `<template>` is `slack-channel-bot` or `slack-channel-bot-codex`; it names the failed template and agent-director's error name/description (or the failure message). Fix the reported template/agent-director failure before retrying server start.
+- `ad-template-install` — rejection of any of the three boot templates stops startup nonzero before a Bot starts. Boot writes `slack-channel-bot` (Claude `busy_send`), `slack-channel-bot-typed` (Claude `typed`), then `slack-channel-bot-codex` (Codex, no delivery). The detail is `Failed to install agent-director template '<template>'. Detail: <error>`. Native `ErrDeliveryMissing` and `ErrDeliveryUnsupported` are name-only; other typed errors retain name and description. Fix the reported failure before retrying server start.
 - `retired-keys-unreadable` — the retired-key record, `retired-keys.json`, exists but can't be read, parsed or validated, so the server doesn't start. See [The retired-key record can't be read or is invalid](#the-retired-key-record-cant-be-read-or-is-invalid).
 - `state-dir-migration` — the start's move of the state directory out of `~/.claude/channels/slack` and `~/.config/cscb` (see [Migration](../../docs/migration.md#migration)) refused to go on: a server of the earlier release is still running on the old directory, or a step of the move failed. Unlike every other class, this entry is written to the `startup-errors.log` of the directory the CLI uses before the move: normally the old directory that holds the configuration or the running server (`~/.claude/channels/slack/startup-errors.log` on a 0.14.0 host, `~/.config/cscb/startup-errors.log` on a 0.15.0 one), or the new directory when that already holds a `config.json` and no old server runs (it must exist, else the stopping step's old directory is used), and the same text goes to stderr. Nothing is lost: what did not move is still in the old directory. Each line and its fix is in [The state directory's location and its move at start](#the-state-directorys-location-and-its-move-at-start).
 
-**Found while the server was running.** `ad-system-install-too-old` and `ad-below-phase1-floor` can also be written by the runtime re-check of the agent-director binary, which then stops the server. This stop is not a switch-over case: see [Found while the server was running](#found-while-the-server-was-running).
+**Found while the server was running.** `ad-system-install-too-old`, `ad-below-phase1-floor` and `ad-below-agent-delivery-floor` can also be written by the runtime re-check of the agent-director binary, which then stops the server. This stop is not a switch-over case: see [Found while the server was running](#found-while-the-server-was-running).
 
 Reply reminder observation and migration-cleanup failures are server-log lines only. See [A persona isn't reminded to reply, or is reminded after opting out](#a-persona-isnt-reminded-to-reply-or-is-reminded-after-opting-out).
 
 The following classes are **non-fatal** failures while preparing or launching personas at server start. A line for a failed agent-director call ends with agent-director's error name and, when it gives one, its description as `message="…"`, on one line, with token-like text redacted and long text cut short. At a later launch, the same failures are `server.log` lines only; the persona classes written while the server runs are listed under "Written while the server runs" below.
 
-- `persona-agent-refused` — a missing or unsupported persona agent declaration; one non-fatal entry per refused persona per process start, with no Slack post. See [`persona-agent-refused`](#persona-agent-refused).
+- `persona-agent-refused` — missing/unsupported Agent or missing/invalid Claude Agent Delivery leaves that persona configured but out of service. One non-fatal entry and one normal log line per refused persona per process start, with no Slack post or retry reporting; see [refusal and remedy](#persona-agent-refused).
 - `ad-same-user-unenforced` — the platform gives no process user ID, so the check that `~/.config/agent-director/state.db` belongs to the CSCB user is skipped. Run CSCB on a supported platform (see [Supported platforms](../../README.md#supported-platforms-inherited-from-agent-director)).
 - `spawn-failed` — launching or resuming a persona's instance failed; the line names the persona and the step. The server keeps running; see "Session not restarting after crash" in [Symptom reference](#symptom-reference) for how restarts are retried. An instance the failed launch left still starting is waited out and never ended; see "A persona's instance is still starting" in [Symptom reference](#symptom-reference). A refusal by agent-director writes no entry: see [agent-director refuses a persona](#agent-director-refuses-a-persona-it-is-retried-on-its-own).
 - `spawn-failure-post` — posting a `Spawn failure:` notice to a persona's destination failed. The notice is held and retried; see "A permission prompt or notice doesn't arrive" in [Symptom reference](#symptom-reference).
@@ -8891,19 +9304,31 @@ A definite failed confirmed apply changes nothing: prior applied state and the p
 
 An unresolved write may already be installed. Preserve authority, prepared input, confirmation and retirement evidence, then restart to recover the exact transaction; use [reviewed recovery](#reload-shared-recovery) only if that cannot resolve it. Do not treat uncertainty as a definite failure or submit a replacement assignment.
 
+### Symptom: The server refuses agent-director with `ad-below-agent-delivery-floor`
+
+The start launches no Bot, or a runtime re-check stops the server nonzero. Follow the [class entry and joint-install pointer](#ad-below-agent-delivery-floor); a successful host check with a note does not admit server start.
+
 ### Symptom: Installation fails or launches stay pending
 
 Install Bun before installing CSCB: its install and start scripts require
 Bun, including when the package is installed through npm. An npm install
 without Bun fails during postinstall.
 
-If a global Bun install created no skeleton configuration, run
-`bun pm -g untrusted` to check the package, then
-`bun pm -g trust claude-slack-channel-bots` in the operator's terminal.
-Bun blocks untrusted lifecycle scripts; trusting the package runs
-postinstall. Keep `-g`: without it, a command outside a project can report
-`No package.json was found`. See [config.json not found](#symptom-configjson-not-found)
-for the state directory and skeleton recovery.
+If a global Bun install created no skeleton configuration, have the operator follow this recovery in their terminal.
+
+On bun ≥ 1.1, run `bun pm -g untrusted` and run `bun pm -g trust claude-slack-channel-bots` only if it lists the package. Trust is optional; the files on disk are the only pass criterion.
+
+The `0 scripts ran … already trusted` exit 1 is harmless and never a rollback trigger. On bun 1.0.x, both subcommands report `unknown command`; skip them.
+
+If `config.json` or `~/.claude/slack-mcp.json` is missing, run:
+
+```sh
+(cd "${BUN_INSTALL:-$HOME/.bun}/install/global/node_modules/claude-slack-channel-bots" && bun run postinstall)
+```
+
+Re-check both files before proceeding. Both files present passes even if trust is unavailable or the global manifest has no trust entry.
+
+Keep `-g` for global trust commands. See [config.json not found](#symptom-configjson-not-found) for the state directory.
 
 Workers require Claude Code 2.1.280 or later. Versions older than 2.1.139
 ignore exec-form hooks and leave launches `pending`. The worker's `claude`
@@ -8966,6 +9391,18 @@ See [Triage](#triage), [Reading a persona line](#reading-a-persona-line), the [p
 For Codex, repair an [unresolvable Agent Folder](#persona-config-dir-unresolvable),
 or check the [executable and selected-folder sign-in](#codex-executable-and-sign-in).
 If it went silent after a `model` change, see [the model-error entry](#symptom-a-persona-seems-silent-after-its-model-was-set-or-changed).
+
+### Symptom: A persona is refused, or its named restart prints an Agent Delivery refusal
+
+See [`persona-agent-refused`](#persona-agent-refused) for the required Agent Delivery declaration, safe reasons and restart behavior.
+
+### Symptom: A launch fails with `ErrDeliveryMissing`
+
+Check version compatibility and report this non-transient launch failure as a defect, retaining only its name and safe surrounding log lines. See [`ErrDeliveryMissing`](#errdeliverymissing) for the diagnostic, existing recovery and reporting steps.
+
+### Symptom: A launch fails with `ErrDeliveryUnsupported`
+
+Check version compatibility and report this non-transient launch failure as a defect, retaining only its name and safe surrounding log lines. See [`ErrDeliveryUnsupported`](#errdeliveryunsupported) for the diagnostic, existing recovery and reporting steps.
 
 ### Symptom: A persona seems silent after its `model` was set or changed
 
@@ -9099,7 +9536,7 @@ The bot is wedged in `check_permission` on a native permission prompt that never
 
 ### Symptom: Session not restarting after crash
 
-The persona's launches keep failing and it stays down. Auto-restart backs off exponentially on repeated launch failures — the delay doubles from `session_restart_delay` (default 60s) on each consecutive failure, up to a 15-minute ceiling. After 5 consecutive failures the persona hits a cap: a `SpawnCapReached` notice naming the persona is posted to the persona's destination (a channel or a DM with its contact, per its required `permission_prompts` in both modes) and automatic restarts stop. A launch that agent-director refuses is not counted: see [agent-director refuses a persona: it is retried on its own](#agent-director-refuses-a-persona-it-is-retried-on-its-own).
+The persona's launches keep failing and it stays down. Auto-restart backs off exponentially on repeated launch failures — the delay doubles from `session_restart_delay` (default 60s) on each consecutive failure, up to a 15-minute ceiling. After 5 consecutive failures the persona hits a cap: a `SpawnCapReached` notice naming the persona is posted to the persona's destination (a channel or a DM with its contact, per its required `permission_prompts` in both modes) and automatic restarts stop. A transient or unclassified refusal is not counted (the two delivery launch failures above are counted under their existing launch-site rules): see [agent-director refuses a persona: it is retried on its own](#agent-director-refuses-a-persona-it-is-retried-on-its-own).
 
 A Codex executable/login failure uses the same AD pending/unreported, missing
 and restart handling. Repair the [executable or selected-folder sign-in](#codex-executable-and-sign-in);
@@ -9139,8 +9576,8 @@ still needs separate review before resend.
 
 CSCB has retained a covered submission whose outcome is unknown or needs repair.
 Read the persona's `server.log` lines and keep the queue; do not resend uncertain
-work. The pinned client also holds covered delivery until a matching client is
-available. See [Covered delivery is held or unconfirmed](#covered-delivery-is-held-or-unconfirmed).
+work. A client without `getDelivery` also holds covered delivery; the pinned
+0.19.1 client provides it. See [Covered delivery is held or unconfirmed](#covered-delivery-is-held-or-unconfirmed).
 
 ### Symptom: A persona can't reconnect: conditional pause refused
 
@@ -9174,8 +9611,17 @@ unless the operator [abandons an undeliverable head](#abandoning-a-stuck-head).
 
 Check the bot's terminal and resolve any leftover draft before changing delivery.
 If the head cannot be delivered, follow [Abandoning a stuck head](#abandoning-a-stuck-head).
-The operator can stop that one item's delivery while keeping its text and history;
-later work still follows the persona's normal delivery gates.
+The operator can stop CSCB's delivery of that item while keeping its text and history;
+later work still follows the persona's normal delivery gates. An unresolved
+Post Hold can be abandoned when first eligible; Memory Holds cannot. For any
+covered item agent-director holds or whose admission is unknown, the notice
+says CSCB stopped delivering it and it may still arrive; CSCB will not retype it.
+
+### Symptom: Delivery order changed
+
+Keep the queue and check both request IDs in `server.log`; avoid sending a
+duplicate. See [Delivery order changed](#delivery-order-changed) for the
+safe-resend audit, notice lifetime and recovery.
 
 ### Symptom: A persona on a Mac keeps retyping a long message
 
@@ -9253,7 +9699,9 @@ The persona is silent and held for a human: the tmux session name recorded on it
 
 ### Symptom: A persona posts a *Held: launch start not recorded* notice
 
-The persona is silent and held for a human: its agent-director row, `cscb_<key>`, reads pending but records no launch start, which only an older agent-director or a hand edit of its store writes. A human follows the "Operator actions" section of agent-director's README. See [A persona posts a Held: launch start not recorded notice](#a-persona-posts-a-held-launch-start-not-recorded-notice).
+The persona is held because its row still reads `pending` without a valid launch start after settle-time confirmation. A reported-in read clears the hold immediately; the periodic check also clears on `ended`, `missing` or no row. Messages stay queued for delivery after the clear.
+
+For a persistent hold a human follows the "Operator actions" section of agent-director's README. See [A persona posts a Held: launch start not recorded notice](#a-persona-posts-a-held-launch-start-not-recorded-notice).
 
 ### Symptom: A persona posts a *Cannot launch* notice
 
@@ -9273,7 +9721,7 @@ agent-director has kept returning an error the server can't classify while launc
 
 ### Symptom: Session stuck during clean_restart
 
-A bot that does not exit within `exit_timeout` after its pause is force-killed, its row kept; a force-kill that still fails fails that persona, and `clean_restart` exits 1. Under `clean_restart <bot>…`, a bot whose pause succeeds is never force-killed; a `pause_in_progress` refusal still polls and can reach the checked kill at `exit_timeout` without proof the old launch ended. See [`stop --stop-bots` or `clean_restart` could not stop a persona](#stop---stop-bots-or-clean_restart-could-not-stop-a-persona).
+After the shared version-aware pause and bounded plain fallback, a bot that does not exit within `exit_timeout` is force-killed, its row kept; a force-kill that still fails fails that persona, and `clean_restart` exits 1. Under `clean_restart <bot>…`, a bot whose pause succeeds is never force-killed; a `pause_in_progress` refusal still polls and can reach the checked kill at `exit_timeout` without proof the old launch ended. See [`stop --stop-bots` or `clean_restart` could not stop a persona](#stop---stop-bots-or-clean_restart-could-not-stop-a-persona).
 
 ### Symptom: `clean_restart` or `stop --stop-bots` exits non-zero with `nothing was stopped`
 
@@ -9301,7 +9749,7 @@ At least one persona could not be stopped after a passed precheck; the command f
 
 ### Symptom: Bots come back with no memory of the prior conversation after a reboot
 
-With `resume_enabled: true`, a bot whose host rebooted (or pod resumed) should return with its conversation history. The agent-director version is not the cause: the server starts only on agent-director Phase 1, since the startup gate refuses any binary below it (`ad-system-install-too-old` or `ad-below-phase1-floor`, see [Startup errors](#startup-errors-startup-errorslog)). `bun run install-check` passes a binary below Phase 1 only with its note that the server will not start on it (see [Checking your agent-director install](../../docs/agent-director.md#checking-your-agent-director-install)). A bot that comes back amnesiac on a running server started a new conversation for one of the reasons below, which the log names.
+With `resume_enabled: true`, a bot whose host rebooted (or pod resumed) should return with its conversation history. The server starts only when the client minimum and both CSCB floors pass (`ad-system-install-too-old`, `ad-below-phase1-floor` or `ad-below-agent-delivery-floor` otherwise; see [Startup errors](#startup-errors-startup-errorslog)). `bun run install-check` passes a client-admitted binary below either CSCB floor only with a note that the server will not start on it (see [Checking your agent-director install](../../docs/agent-director.md#checking-your-agent-director-install)). A bot that comes back amnesiac on a running server started a new conversation for one of the reasons below, which the log names.
 
 A bot also starts a new conversation, by design, when its session no longer matches the applied configuration. A config edit takes effect only once it is applied (see [Reload](../../docs/reload.md#reload)); a restart or reboot alone runs the last-applied record. When a change to a persona's `working_directory` is applied, the persona is torn down and brought up fresh, once its old instance has ended (see "A persona waits on an old instance in its working directory" above). When a change to a persona's effective `claude_config_dir` (its own or the top-level default) is applied, the bot starts a new conversation the next time it would be resumed (see [When next-launch and server-wide changes take effect](../../docs/reload.md#when-next-launch-and-server-wide-changes-take-effect)); a bot that keeps running keeps its old config directory until then. A persona whose `model` or `effort` differs from what its conversation started with starts a new conversation on the same instance at its next launch; this includes setting either key over a conversation from an earlier release. Nothing is deleted. A bot whose instance no longer matches its working directory or config directory, or whose `resume_enabled` is false, starts a new conversation on the same instance id. Earlier history and records remain inspectable; the same AD life is retained only for a proven same-Agent reuse. A confirmed Agent switch in either direction starts a new life at the next launch and never resumes the earlier conversation, even after switching back. A matching Codex row also starts fresh if its Bot MCP URL label is missing or differs from the running endpoint; a confirmed `port` or `bind` change affects that endpoint only after the next server start, and an equal exact URL does not force a reset. Matching Claude rows ignore that label. See the exact Agent and URL lines in [Other lines you may see](#other-lines-you-may-see). An unreadable Agent field instead defers the launch with the conversation kept; a missing row and a refused persona are separate cases. A bot that is still running is first ended, with each kill checked, before the new conversation starts; one that is still starting is never typed into: it is ended with a checked kill, and the new conversation starts only once agent-director's grace period has passed since its launch start (see "A persona's instance is still starting" above). A persona retired by a confirmed change (removed and added again with the same key, renamed back, or brought up from its new entry after a `credentials_file` path or `working_directory` change) starts a new conversation on the same instance, restarts included, and its old conversation is never resumed. So does a persona whose instance a server start found while the persona was not in the applied configuration (for example, after `config.json.last-applied` was deleted) and that is added back later: that start recorded its key as retired. After upgrading from an earlier release, each bot also starts one new conversation once, with memory files kept: a bot instance from before the upgrade is never resumed (see [Step 10: Start the new CSCB](../../docs/migration.md#step-10-start-the-new-cscb)). A bot whose last 2 resumes ended before its session started also starts fresh: its transcript holds no conversation Claude Code can load (see "Session not restarting after crash" above). The log names the reason: search `server.log` for `sweeping row`, `pre-persona row`, `replacing the row`, `not resuming; replacing its row`, `key is retired`, `from what its conversation started with`, `agent changed from`, `its row's agent could not be read` or `not resuming its transcript again`.
 

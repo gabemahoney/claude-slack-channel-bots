@@ -29,6 +29,14 @@ on_exit _real_usage_on_exit
 
 _real_debug_evidence_on_exit() {
     [[ -n "${REAL_AGENT_EVIDENCE_DIR:-}" ]] || return 0
+    if [[ "${1:-0}" -ne 0 ]]; then
+        # Retain only redacted refusal evidence, after teardown and before the
+        # scenario HOME/state directories disappear. Keep passing jobs small.
+        bun "${SCENARIO_FIXTURES}/../../real-agent/real-debug-log.ts" scenario \
+            "${REAL_AGENT_EVIDENCE_DIR}" "${SCENARIO_AD_SHIM_LOG:-}" \
+            ${_SCENARIO_STATE_DIRS[@]+"${_SCENARIO_STATE_DIRS[@]}"} \
+            || echo 'recorded: evidence incomplete (scenario logs)'
+    fi
     # Metadata only, after native teardown; collection loss is informational.
     bun "${SCENARIO_FIXTURES}/../../real-agent/real-debug-log.ts" check "${REAL_AGENT_EVIDENCE_DIR}" \
         || echo 'recorded: evidence incomplete (Claude debug)'
@@ -41,11 +49,21 @@ _real_capture_before_start() {
 }
 on_before_start _real_capture_before_start
 
-# real_prepare [version] [permission-allow-rule ...]
+# real_prepare [version] [--permission-relay|--ai-dont-ask] [permission-allow-rule ...]
+# --ai-dont-ask remains an alias for the default; relay tests opt out explicitly.
 real_prepare() {
     require_scenario_home real_prepare
     REAL_CLAUDE_VERSION="${1:-${REAL_AGENT_CLAUDE_VERSION:-2.1.296}}"
     (( $# == 0 )) || shift
+    # Non-relay scenarios have no operator to answer permission prompts.
+    # In the permission evaluator dontAsk converts only asks to denies, after
+    # rule/tool allows. Claude 2.1.280 additionally refuses script-initiated
+    # Agent forks; non-relay scenarios never request Agent or Task.
+    local permission_mode=dontAsk
+    case "${1:-}" in
+        --permission-relay) permission_mode=default; shift ;;
+        --ai-dont-ask) shift ;;
+    esac
     [[ "${REAL_CLAUDE_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail 'invalid native Claude version'
     REAL_CLAUDE="/opt/claude-code/${REAL_CLAUDE_VERSION}/claude"
     [[ -x "${REAL_CLAUDE}" ]] || fail "native Claude missing at ${REAL_CLAUDE}"
@@ -62,9 +80,9 @@ real_prepare() {
     actual="$("${REAL_CLAUDE}" --version)" || fail 'native Claude version check failed'
     [[ "${actual%% *}" == "${REAL_CLAUDE_VERSION}" ]] || fail 'native Claude version mismatch'
     printf 'recorded: native Claude %s\n' "${actual}"
-    python3 - "${HOME}" "${SCENARIO_AD_ROOT}/config.toml" "${REAL_CLAUDE}" "${REAL_CLAUDE_VERSION}" "$@" <<'PY'
+    python3 - "${HOME}" "${SCENARIO_AD_ROOT}/config.toml" "${REAL_CLAUDE}" "${REAL_CLAUDE_VERSION}" "${permission_mode}" "$@" <<'PY'
 import json, os, pathlib, re, sys
-home, config, native, version, *allow = sys.argv[1:]
+home, config, native, version, permission_mode, *allow = sys.argv[1:]
 p = pathlib.Path(config)
 old = p.read_text() if p.exists() else ''
 old = re.sub(r'(?ms)^\[launch\][^\[]*(?=^\[|\Z)', '', old)
@@ -78,7 +96,7 @@ p = pathlib.Path(home, '.claude.json')
 p.write_text(json.dumps(d))
 p.chmod(0o600)
 settings = {
-    'permissions':{'allow':allow, 'defaultMode':'default'},
+    'permissions':{'allow':allow, 'defaultMode':permission_mode},
     'autoUpdatesChannel':'stable', 'enableAllProjectMcpServers':True}
 model_pin = os.environ.get('REAL_AGENT_MODEL_PIN')
 if model_pin:
@@ -150,15 +168,18 @@ PY
 
 # Creates a persona and exposes REAL_{NAME,KEY,WORK,LABEL,CHANNEL,USER,
 # BOT_USER_ID,BOT_ID,CONFIG_DIR}; explicit stub identities support the mention cases.
-# An optional fourth argument, a real_config_dir directory, becomes the persona's
+# An optional fifth argument, a real_config_dir directory, becomes the persona's
 # claude_config_dir: its trust goes there, and the receipt, delivery and usage
 # helpers read its transcripts from REAL_PROJECTS_<key>, that directory's projects.
 # Call in the current shell so those values and the accumulated config survive.
-# Optional third argument selects an isolated work directory within this scenario.
+# Optional third argument selects a work directory, fourth the delivery and
+# fifth an isolated Claude config directory. Each argument has one meaning.
 real_persona() {
+    local delivery="${4:-busy_send}"
+    [[ "${delivery}" == typed || "${delivery}" == busy_send ]] || fail 'invalid fixture Agent Delivery'
     REAL_NAME="$1"
     REAL_KEY="$(persona_key "${REAL_NAME}")"
-    REAL_CONFIG_DIR="${4:-}"
+    REAL_CONFIG_DIR="${5:-}"
     REAL_LABEL="${REAL_KEY//_/}"
     REAL_CHANNEL="C0${REAL_LABEL^^}"
     REAL_USER="U0${REAL_LABEL^^}"
@@ -170,8 +191,8 @@ real_persona() {
     jq -n --arg bot "$(fake_token bot "${REAL_LABEL}")" --arg app "$(fake_token app "${REAL_LABEL}")" \
         '{bot_token:$bot,app_token:$app}' | write_file "${creds}" 600
     jq -cn --arg name "${REAL_NAME}" --arg creds "${creds}" --arg work "${REAL_WORK}" \
-        --arg channel "${REAL_CHANNEL}" --arg user "${REAL_USER}" --arg config "${REAL_CONFIG_DIR}" \
-        '{name:$name,agent: "claude", credentials_file:$creds,working_directory:$work,channels:[{id:$channel,delivery:"all"}],dm:{enabled:true,contact:$user},permission_prompts:"dm"}
+        --arg channel "${REAL_CHANNEL}" --arg user "${REAL_USER}" --arg delivery "${delivery}" --arg config "${REAL_CONFIG_DIR}" \
+        '{name:$name,agent: "claude", agent_delivery:$delivery,credentials_file:$creds,working_directory:$work,channels:[{id:$channel,delivery:"all"}],dm:{enabled:true,contact:$user},permission_prompts:"dm"}
          + (if $config == "" then {} else {claude_config_dir:$config} end)' >> "${REAL_PERSONAS}"
     jq -cn --arg token_label "${REAL_LABEL}" --arg user_id "${REAL_BOT_USER_ID}" --arg bot_id "${REAL_BOT_ID}" --arg channel "${REAL_CHANNEL}" \
         '{suffix:$token_label,label:$token_label,user_id:$user_id,bot_id:$bot_id,memberships:[$channel],auth:"ok",connections:"ok"}' >> "${REAL_TOKENS}"
@@ -203,7 +224,8 @@ real_start_stub() {
     jq -s '{tokens:.,default:{auth:"invalid_auth",connections:"invalid_auth"}}' "${REAL_TOKENS}" > "${dir}/control.json"
     bun "${SCENARIO_FIXTURES}/slack-stub-server.ts" --record "${SCENARIO_SLACK_RECORD}" \
         --control "${dir}/control.json" --ready-file "${dir}/ready.json" > "${dir}/out" 2>&1 &
-    track_pid "$!"
+    REAL_SLACK_STUB_PID="$!"
+    track_pid "${REAL_SLACK_STUB_PID}"
     wait_for_file "${dir}/ready.json" 20 'real Slack stub never became ready'
     CSCB_SLACK_API_URL="$(jq -r .api_url "${dir}/ready.json")"
     export CSCB_SLACK_API_URL
@@ -230,7 +252,96 @@ real_ad() {
     require_scenario_home real_ad
     "${SCENARIO_AD_ROOT}/bin/agent-director.real" "$@"
 }
+# real_ad_input <send-keys|pause> <instance-id> [arguments...]
+# Only an affirmative no-input refusal permits another write. Partial or
+# uncertain input must fail without replay, even when the row is waiting.
+real_ad_input() {
+    local verb="$1" instance="$2" capture row state rc deadline
+    shift 2
+    capture="$(mktemp -d)" || return
+    deadline=$(( $(_scenario_now_ms) + 30000 ))
+    while :; do
+        if real_ad "${verb}" --instance-id "${instance}" "$@" >"${capture}/stdout" 2>"${capture}/stderr"; then
+            cat "${capture}/stdout"
+            cat "${capture}/stderr" >&2
+            rm -r -- "${capture}"
+            return 0
+        else
+            rc=$?
+        fi
+        jq -es 'length == 1 and (.[0].err_details |
+            .outcome == "not_started" and .keys_sent == false and .bytes_attempted == 0)' \
+            "${capture}/stderr" >/dev/null 2>&1 || break
+        while :; do
+            sleep "${SCENARIO_POLL_S}"
+            (( $(_scenario_now_ms) < deadline )) || break 2
+            if ! row="$(real_ad status --instance-id "${instance}" 2>&1)"; then
+                printf '%s\n' "${row}" >&2
+                break 2
+            fi
+            if ! state="$(jq -ers 'if length == 1 and (.[0].state | type) == "string"
+                then .[0].state else error("invalid AD status") end' <<< "${row}" 2>/dev/null)"; then
+                printf '%s\n' "${row}" >&2
+                break 2
+            fi
+            # A slow state read must not authorize input past the deadline.
+            (( $(_scenario_now_ms) < deadline )) || break 2
+            [[ "${state}" == waiting ]] && break
+        done
+    done
+    cat "${capture}/stdout" "${capture}/stderr" >&2
+    rm -r -- "${capture}"
+    return "${rc}"
+}
 real_instance() { bun "${SCENARIO_FIXTURES}/fmk-texts.ts" personaInstanceId "$1"; }
+
+# Setup is a native unlabelled turn, never an accepted workload item. The
+# production forced-resume seam lets the hazard corpus keep resume_enabled
+# false: each hazard starts fresh, then resumes only its own seeded session.
+# All evidence is from AD, transcripts and the recorded production Launch.
+_real_resume_seed_completed() {
+    require_scenario_home _real_resume_seed_completed
+    local key="$1" identity="$2" before="$3" seed="$4" candidate="${3}.candidate"
+    real_ad get --instance-id "$(real_instance "${key}")" > "${candidate}" || return 1
+    bun "${SCENARIO_FIXTURES}/real-case-assertions.ts" resume-seed "${SLACK_STATE_DIR}" "${key}" \
+        "${SCENARIO_AD_SHIM_LOG}" "${HOME}/.claude/projects" "${identity}" "${candidate}" "${seed}" || return 1
+    jq '. + {fixture_observed_at_ms:(now*1000)}' "${candidate}" > "${before}"
+}
+real_prove_resume() {
+    require_ci_image real_prove_resume
+    require_scenario_home real_prove_resume
+    local key="$1" delivery="$2" before="${SCENARIO_ROOT}/resume-before.json" after="${SCENARIO_ROOT}/resume-after.json"
+    local route="${3-forced-before-start}"
+    case "${route}" in
+        forced-before-start|server-start) ;;
+        *) fail 'invalid resume proof route' ;;
+    esac
+    local identity="${SCENARIO_ROOT}/resume-identity.json" connection_line_base
+    local seed='Return {"status":"ready"} and finish this setup turn.'
+    real_ad get --instance-id "$(real_instance "${key}")" > "${identity}"
+    bun "${SCENARIO_FIXTURES}/real-case-assertions.ts" delivery-launch "${SLACK_STATE_DIR}" "${key}" \
+        "${SCENARIO_AD_SHIM_LOG}" "${HOME}/.claude/projects" "${identity}" "${delivery}"
+    real_ad_input send-keys "$(real_instance "${key}")" --text "${seed}" > /dev/null
+    wait_until 180 'resumable native setup turn did not complete' \
+        _real_resume_seed_completed "${key}" "${identity}" "${before}" "${seed}"
+    real_wait_idle "${key}"
+    stop_server --stop-bots
+    if [[ "${route}" == forced-before-start ]]; then
+        cscb_run env "DRIVER_PERSONA=${REAL_NAME}" "DRIVER_PERSONA_CHANNEL=${REAL_CHANNEL}" \
+            "DRIVER_WORKING_DIRECTORY=${REAL_WORK}" "DRIVER_AGENT_DELIVERY=${delivery}" "DRIVER_CONFIG_PATH=${SLACK_STATE_DIR}/config.json" \
+            bun "${SCENARIO_FIXTURES}/fmk-driver.ts" resume > "${SCENARIO_ROOT}/resume-driver.out" 2>&1
+        grep -q '^DRIVER: FORCED resume called=true action=resumed ' "${SCENARIO_ROOT}/resume-driver.out" \
+            || fail 'production forced resume failed; no fresh fallback is allowed'
+        real_wait_idle "${key}"
+    fi
+    connection_line_base="$(wc -l < "${SLACK_STATE_DIR}/server.log")"
+    start_server --live
+    real_wait_launch "${key}" '' "${connection_line_base}"
+    real_ad get --instance-id "$(real_instance "${key}")" > "${after}.candidate"
+    jq '. + {fixture_observed_at_ms:(now*1000)}' "${after}.candidate" > "${after}"
+    bun "${SCENARIO_FIXTURES}/real-case-assertions.ts" delivery-resume "${SLACK_STATE_DIR}" "${key}" \
+        "${SCENARIO_AD_SHIM_LOG}" "${HOME}/.claude/projects" "${before}" "${after}" "${delivery}" "${route}"
+}
 real_wait_launch() {
     # Persona names need not equal their derived key: match by key alone.
     # A replacement also needs AD to report a new native session. A still-live
@@ -401,7 +512,8 @@ _real_connected() {
     tail -n "+$((${3:-0}+1))" "${SLACK_STATE_DIR}/server.log" \
         | grep -F 'Session connected: persona ' | grep -qF "(key=$1)"
 }
-# real_wait_delivery <key> [count] [mode] [-- <case assertion...>]
+# real_wait_delivery <key> [count] [no-retype|exact-one-take-in] [-- <case assertion...>]
+# CSCB_RECEIPT_AUDIT_MODE supplies the scenario default, also read by case/admission helpers.
 real_wait_delivery() {
     _scenario_check_timeout "${REAL_DELIVERY_WAIT_S}" real_wait_delivery
     _scenario_check_timeout "${REAL_DELIVERY_MAX_WAIT_S}" real_wait_delivery
@@ -421,7 +533,7 @@ real_wait_delivery() {
     last_progress="${started}"
     while :; do
         # Progress never substitutes for the complete receipt/FIFO audit.
-        if bun "${REAL_RECEIPTS}" ready "${SLACK_STATE_DIR}" "$1" "${SCENARIO_AD_SHIM_LOG}" "${projects}" "${2:-}" "${3:-}"; then
+        if bun "${REAL_RECEIPTS}" ready "${SLACK_STATE_DIR}" "$1" "${SCENARIO_AD_SHIM_LOG}" "${projects}" "${2:-}" "${3:-${CSCB_RECEIPT_AUDIT_MODE:-}}"; then
             (( ${#assertion[@]} )) || return 0
             status=0
             "${assertion[@]}" || status=$?
@@ -430,7 +542,7 @@ real_wait_delivery() {
         fi
         now="$(_scenario_now_ms)"
         if (( now - started >= REAL_DELIVERY_MAX_WAIT_S * 1000 )); then reason=overall; break; fi
-        progress="$(bun "${REAL_RECEIPTS}" progress "${SLACK_STATE_DIR}" "$1" "${SCENARIO_AD_SHIM_LOG}" "${projects}" "${2:-}" "${3:-}")" || progress=''
+        progress="$(bun "${REAL_RECEIPTS}" progress "${SLACK_STATE_DIR}" "$1" "${SCENARIO_AD_SHIM_LOG}" "${projects}" "${2:-}" "${3:-${CSCB_RECEIPT_AUDIT_MODE:-}}")" || progress=''
         if [[ "${progress}" =~ ^[0-9]+$ ]] && (( progress > most )); then
             most="${progress}"
             last_progress="${now}"
@@ -445,7 +557,7 @@ real_wait_delivery() {
 _real_delivery_diagnostic() {
     local status="${SCENARIO_ROOT}/real-delivery-status.json" projects="REAL_PROJECTS_$1"
     real_ad status --instance-id "$(real_instance "$1")" > "${status}" 2>/dev/null || printf '{}\n' > "${status}"
-    bun "${REAL_RECEIPTS}" diagnostic "${SLACK_STATE_DIR}" "$1" "${SCENARIO_AD_SHIM_LOG}" "${!projects:-${HOME}/.claude/projects}" "${2:-}" "${3:-}" "${status}" \
+    bun "${REAL_RECEIPTS}" diagnostic "${SLACK_STATE_DIR}" "$1" "${SCENARIO_AD_SHIM_LOG}" "${!projects:-${HOME}/.claude/projects}" "${2:-}" "${3:-${CSCB_RECEIPT_AUDIT_MODE:-}}" "${status}" \
         || echo 'recorded: delivery receipt diagnostic unavailable'
     bun "${SCENARIO_FIXTURES}/real-observations.ts" "${status}" \
         || echo 'recorded: delivery AD diagnostic unavailable'
@@ -497,7 +609,7 @@ real_thread_personas() {
     REAL_WRITER_WORK="${REAL_WORK}"
     jq --slurpfile real "${REAL_PERSONAS}" '
       .personas |= map(. as $p | ($real | map(select(.name == $p.name)) | last) as $r |
-        . + {credentials_file:$r.credentials_file,working_directory:$r.working_directory,dm:$r.dm,permission_prompts:$r.permission_prompts}) |
+        . + {agent_delivery:$r.agent_delivery,credentials_file:$r.credentials_file,working_directory:$r.working_directory,dm:$r.dm,permission_prompts:$r.permission_prompts}) |
       . + {session_restart_delay:0,exit_timeout:5,stop_timeout:15,test_mcp_drop_endpoint:true}' "${config}" | write_config
     REAL_NAME="$(jq -r '.personas[0].name' "${config}")"
     REAL_KEY="$(persona_key "${REAL_NAME}")"

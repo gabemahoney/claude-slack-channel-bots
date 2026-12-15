@@ -1,4 +1,5 @@
-import { supportedPersonaFor } from './persona-config.ts'
+import { supportedPersonaFor, makeMultiPersonaConfig, type PersonaSpec } from './persona-config.ts'
+import { isSupportedPersona, channelModeOf, replySettingsOf, type ChannelMode, type Persona, type PersonaConfig, type PersonaConfigFs, type ReplySettings } from '../../src/config.ts'
 import { mkdtempSync } from 'node:fs'
 
 import { createDeliveryQueue, type QueueAccept, type QueueItem, type DeliveryQueueOptions } from '../../src/delivery-queue.ts'
@@ -16,15 +17,6 @@ import type { WebStandardStreamableHTTPServerTransport } from '@modelcontextprot
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
 
-import {
-  channelModeOf,
-  replySettingsOf,
-  type ChannelMode,
-  type Persona,
-  type PersonaConfig,
-  type PersonaConfigFs,
-  type ReplySettings,
-} from '../../src/config.ts'
 import { durableWriteFileSync } from '../../src/atomic-write.ts'
 import { createChannelDeliveryStore, type ChannelDeliveryStore } from '../../src/channel-delivery.ts'
 import { createSharedChannelAuthority, type SharedChannelAuthority } from '../../src/shared-channels.ts'
@@ -33,7 +25,7 @@ import { createPersonaRouting, type BotToolReactionInput, type BotToolReactionIn
 import { formatPersonaNotice, type PersonaNotifier } from '../../src/persona-notifier.ts'
 import type { PersonaDestinationHold } from '../../src/persona-destination-hold.ts'
 import { LOST_MESSAGE_STATES, type LostMessageState } from '../../src/lost-message.ts'
-import { createConflictLatch, type ConflictLatch } from '../../src/conflict-latch.ts'
+import { createConflictLatch, type ConflictLatch, LATCH_ROW_STATE_NO_ROW, REFUSED_OPERATION_PLAIN_SPAWN } from '../../src/conflict-latch.ts'
 import { createInvalidFlagsHold, type InvalidFlagsHold } from '../../src/invalid-flags-hold.ts'
 import {
   createPersonaEpisodes,
@@ -58,7 +50,6 @@ import { LIVENESS_READING_DEAD, type LivenessReading } from '../../src/liveness-
 import type { PersonaSerialize } from '../../src/persona-serializer.ts'
 import { KILL_OUTCOME_KILLED } from '../../src/checked-kill.ts'
 import { _resetBackoffState, isAtCap, recordFailure } from '../../src/backoff.ts'
-import { LATCH_ROW_STATE_NO_ROW, REFUSED_OPERATION_PLAIN_SPAWN } from '../../src/conflict-latch.ts'
 import { createPersonaUpPredicate } from '../../src/persona-start.ts'
 import type { PersonaConnectionStatus, PersonaEventProvenance } from '../../src/persona-connections.ts'
 import { _resetAckTracker, consumeAck } from '../../src/ack-tracker.ts'
@@ -69,7 +60,6 @@ import {
   type NameResolverWebClient,
   type SlackMessageEvent,
 } from '../../src/message-archive.ts'
-import { makeMultiPersonaConfig, type PersonaSpec } from './persona-config.ts'
 import { envelopeFlagOf, makeStubSlack, type EnvelopeOverrides, type StubSlack, type StubSlackOptions } from './slack-stub.ts'
 import { isRealHome, isUnder, osTempDir } from './host-safe-env.ts'
 import { makePersonaClients, posts, type PersonaClients } from './permission-relay-harness.ts'
@@ -78,7 +68,7 @@ import { createFakeClock, type FakeClock } from './fake-clock.ts'
 import { durableIo, type DurableIo } from './durable-io.ts'
 import { makeNotifierStack } from './persona-notifier.ts'
 import { errTmuxUnresponsive } from './agent-director-stub.ts'
-import { PHASE1_RC_VERSION } from './agent-director-versions.ts'
+import { AGENT_DELIVERY_VERSION } from './agent-director-versions.ts'
 import { conflictForPersona } from './conflict-cases.ts'
 import { makeThreadMemoryHarness, type ThreadMemoryHarness, type ThreadHarnessOptions } from './thread-memory.ts'
 import { eligibleMembership } from './fungible-decision.ts'
@@ -215,7 +205,7 @@ export const LOST_STATE_SETUPS: Readonly<Record<LostMessageState, LostStateSetup
   'cannot-launch': {
     opts: {},
     arrange: (h, key) => {
-      h.invalidFlagsHold.set(key, PHASE1_RC_VERSION)
+      h.invalidFlagsHold.set(key, AGENT_DELIVERY_VERSION)
       arranged(h.invalidFlagsHold.isHeld(key), 'P is not held on ErrInvalidFlags')
     },
     pending: false,
@@ -1419,7 +1409,7 @@ export function makeRoutingHarness(
 
   for (const key of keySet(opts.notUp)) notUp.add(key)
   // Held under the version a passing re-check reads, once `h` exists (the set logs to it).
-  for (const key of keySet(opts.heldOnInvalidFlags)) invalidFlagsHold.set(key, PHASE1_RC_VERSION)
+  for (const key of keySet(opts.heldOnInvalidFlags)) invalidFlagsHold.set(key, AGENT_DELIVERY_VERSION)
   initRestart(restartDeps)
   return h
 }

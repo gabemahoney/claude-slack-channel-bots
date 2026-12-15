@@ -2,7 +2,8 @@
 import { existsSync, readFileSync, mkdirSync, writeFileSync, rmSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import type { GetResult } from 'agent-director'
-import { auditReceipts, captureReceiptJournal, jsonLines, packedReceiptAdapters, personaTranscripts, readTranscripts, readShimLog, receiptJournal, receiptsRecord, shimWords, shimCommand, transcriptFiles, workloadItem, workloadItems, type TranscriptEntry } from './transcript-receipts.ts'
+import type { TranscriptEntry } from './transcript-receipts.ts'
+import { auditReceipts, receiptAuditMode, captureReceiptJournal, durableCoveredReceipt, jsonLines, packedReceiptAdapters, personaTranscripts, readTranscripts, readShimLog, receiptJournal, receiptTakes, receiptsRecord, shimSends, shimWords, shimCommand, transcriptFiles, workloadItem, workloadItems } from './transcript-receipts.ts'
 import { assertBusyProof, emitBusyProofFailure, pollBusyProof, type BusyProofSnapshot } from './busy-proof.ts'
 function check(value: unknown, reason: string): asserts value { if (!value) throw new Error(reason) }
 /** Exit status for a case whose complete receipt audit does not pass yet; its
@@ -11,28 +12,196 @@ function check(value: unknown, reason: string): asserts value { if (!value) thro
  * case's verdict. */
 const RECEIPTS_PENDING_EXIT = 75
 class ReceiptsPending extends Error {}
+const BACKGROUND_SLEEP_EXIT = 2
+class BackgroundSleep extends Error {}
 type KeyCall = { at: number; words: string[]; pid?: string; ppid?: string }
-function callArgument(call: KeyCall, flag: string): string | undefined {
+export function callArgument(call: KeyCall, flag: string): string | undefined {
   const { args } = shimCommand(call.words), at = args.indexOf(flag)
   return at >= 0 ? args[at + 1] : args.find(word => word.startsWith(flag + '='))?.slice(flag.length + 1)
 }
 /** Native busy-send booleans use =true; conditional pause/reuse use a bare
  * flag. Ambiguous, false or unknown values cannot prove either operation. */
-function trueCallFlag(call: KeyCall, flag: string): boolean {
+export function trueCallFlag(call: KeyCall, flag: string): boolean {
   const { args } = shimCommand(call.words)
   const entries = args.flatMap((word, at) => word === flag || word.startsWith(flag + '=') ? [{ word, at }] : [])
   if (entries.length !== 1) return false
   const { word, at } = entries[0]!
   return word === flag + '=true' || (word === flag && (args[at + 1] === undefined || args[at + 1]!.startsWith('--')))
 }
+
+/** An actual Launch and authoritative row, never coverage alone. */
+function assertNativeDeliveryArgs(call: KeyCall, delivery: string, timing: 'next_step' | 'after_turn') {
+  const { args } = shimCommand(call.words)
+  const values = (flag: string) => args.flatMap((word, i) => word === flag ? [args[i + 1]]
+    : word.startsWith(flag + '=') ? [word.slice(flag.length + 1)] : [])
+  check(JSON.stringify(values('--delivery')) === JSON.stringify([delivery]), 'Launch delivery is absent, duplicated or wrong')
+  check(!args.some(w => ['--confirmed-delivery', '--confirm-from-transcripts', '--busy-send-timing', '--allow-pending', '--confirmation-timeout', '--wait-for-delivery']
+    .some(flag => w === flag || w.startsWith(flag + '='))), 'Launch carries a forbidden default or input override')
+  const mode = delivery === 'busy_send' ? [timing === 'after_turn' ? 'wait_turn' : 'steer_turn'] : []
+  check(JSON.stringify(values('--send-mode')) === JSON.stringify(mode), 'Launch timing is absent, stale or wrong for its delivery')
+}
+export function assertDeliveryLaunch(row: any, calls: KeyCall[], instance: string, delivery: string, templates: Record<string, string>, timing: 'next_step' | 'after_turn' = 'next_step') {
+  check(delivery === 'typed' || delivery === 'busy_send', 'invalid expected delivery')
+  check(row?.instance_id === instance && row.agent === 'claude' && typeof row.session_id === 'string' && row.session_id.length > 0,
+    'delivery row has no own native session')
+  check(['waiting', 'working'].includes(row.state) && row.busy_send === (delivery === 'typed' ? 'not_covered' : 'covered'),
+    'delivery row has wrong coverage/state')
+  const launch = calls.filter(c => ['spawn', 'resume'].includes(shimCommand(c.words).verb!) && callArgument(c, '--instance-id') === instance).at(-1)
+  check(launch && callArgument(launch, '--delivery') === delivery, 'actual Launch omitted its own explicit delivery')
+  assertNativeDeliveryArgs(launch, delivery, timing)
+  if (shimCommand(launch.words).verb === 'spawn') check(callArgument(launch, '--template') === templates[delivery], 'actual spawn selected wrong Template')
+  return launch
+}
+
+export function assertDeliveryResume(before: any, after: any, calls: KeyCall[], instance: string, delivery: string, templates: Record<string, string>, serverLog = '', route = 'server-start', timing: 'next_step' | 'after_turn' = 'next_step') {
+  check(before?.instance_id === instance && typeof before.session_id === 'string' && before.session_id.length > 0
+    && typeof before.jsonl_path === 'string' && before.jsonl_path.length > 0
+    && after?.session_id === before.session_id && after.jsonl_path === before.jsonl_path, 'resume changed native conversation')
+  check(Number.isFinite(before.fixture_observed_at_ms), 'resume is missing its observation boundary')
+  const newer = calls.filter(c => c.at >= before.fixture_observed_at_ms)
+  check(route === 'server-start' || route === 'forced-before-start', 'unknown resume proof route')
+  const own = newer.filter(c => callArgument(c, '--instance-id') === instance && ['spawn', 'resume'].includes(shimCommand(c.words).verb!))
+  const resumes = own.filter(c => shimCommand(c.words).verb === 'resume'), probes = own.filter(c => shimCommand(c.words).verb === 'spawn')
+  check(resumes.length > 0, 'fresh fallback cannot prove a resume')
+  check(resumes.length === 1 && probes.length <= 1, 'resume proof has extra Launches')
+  const launch = assertDeliveryLaunch(after, resumes, instance, delivery, templates, timing)
+  check(shimCommand(launch.words).verb === 'resume', 'fresh fallback cannot prove a resume')
+  if (route === 'forced-before-start') check(Number.isFinite(after.fixture_observed_at_ms) && after.fixture_observed_at_ms > launch.at,
+    'forced resume lacks its final observation boundary')
+  if (probes.length) {
+    const probe = probes[0]!, args = shimCommand(probe.words).args
+    assertNativeDeliveryArgs(probe, delivery, timing)
+    check(Number.isFinite(probe.at) && Number.isFinite(launch.at), 'resume probe has no finite call times')
+    if (route === 'server-start') check(newer.indexOf(probe) < newer.indexOf(launch) && probe.at < launch.at,
+      'spawn probe did not precede resume')
+    else check(newer.indexOf(launch) < newer.indexOf(probe) && launch.at < probe.at && own.at(-1) === probe
+      && probe.at < after.fixture_observed_at_ms, 'forced startup probe did not follow its resume before observation')
+    check(!args.some(w => w === '--reuse-finished' || w.startsWith('--reuse-finished='))
+      && callArgument(probe, '--template') === templates[delivery] && callArgument(probe, '--delivery') === delivery,
+      'resume probe is not the expected plain spawn')
+    const key = instance.startsWith('cscb_') ? instance.slice(5) : undefined
+    const startUs = Math.round(probe.at * 1000), endUs = Math.round((route === 'server-start' ? launch.at : after.fixture_observed_at_ms) * 1000)
+    // Server stamps denote whole milliseconds; shim calls have microseconds.
+    // Preserve the server-start interval. Forced startup needs the entire
+    // stamp strictly between its trailing probe and final row observation.
+    check(key && serverLog.split('\n').some(line => {
+      const match = line.match(/^\[(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z)\] \[slack\] spawnForPersona: ErrInstanceIdCollision for "(?:[^"\\]|\\.)*" \(key=([^\s)]+)\) — fetching current state$/)
+      if (!match || match[2] !== key) return false
+      const at = Date.parse(match[1]!)
+      return Number.isFinite(at) && new Date(at).toISOString() === match[1] && (route === 'server-start'
+        ? at * 1000 >= startUs && (at + 1) * 1000 <= endUs
+        : at * 1000 > startUs && (at + 1) * 1000 < endUs)
+    }), 'spawn probe lacks bound collision evidence')
+  }
+  return launch
+}
+
+/** A fresh Launch may have no transcript. Only a refreshed, same-session row
+ * and the completed native setup turn can become the pre-resume snapshot. */
+export function assertCompletedResumeSeed(initial: any, row: any, all: TranscriptEntry[], instance: string, seed: string) {
+  check(initial?.instance_id === instance && initial.agent === 'claude' && typeof initial.session_id === 'string' && initial.session_id.length > 0
+    && row?.instance_id === instance && row.agent === 'claude' && row.session_id === initial.session_id
+    && ['waiting', 'working'].includes(row.state) && ['covered', 'not_covered'].includes(initial.busy_send)
+    && row.busy_send === initial.busy_send && typeof row.jsonl_path === 'string' && row.jsonl_path.length > 0,
+    'seed has no own same-session transcript/coverage')
+  const native = all.filter(e => e.path === row.jsonl_path && e.value?.sessionId === row.session_id && e.value.isSidechain !== true)
+  const covered = initial.busy_send === 'covered'
+  const seeds = covered ? receiptTakes(native).filter(e => e.kind === 'covered-take-in')
+    : native.filter(e => e.value.type === 'user' && e.value.message?.content === seed)
+  check(seeds.length === 1 && (!covered || seeds[0]!.text === seed), 'native setup input missing or duplicated')
+  check(native.some(e => e.offset > seeds[0]!.offset && e.value.type === 'assistant' && !e.value.isApiErrorMessage
+    && ['end_turn', 'stop_sequence'].includes(e.value.message?.stop_reason)
+    && Array.isArray(e.value.message?.content)
+    && e.value.message.content.some((b: any) => b.type === 'text' && typeof b.text === 'string' && b.text.trim().length > 0)), 'native setup turn incomplete')
+}
+
+/** Stub-worker integration proof of the covered reconnect route. Refused
+ * attempts in a wedge are not worker Launches; actual argv/count remains exact. */
+export function assertCoveredLifecycle(before: any, after: any, allCalls: KeyCall[], workers: any[], instance: string, templates: Record<string, string>) {
+  for (const row of [before, after]) check(row?.instance_id === instance && row.agent === 'claude' && row.state === 'waiting'
+    && row.busy_send === 'covered' && typeof row.session_id === 'string' && row.session_id.length > 0
+    && typeof row.jsonl_path === 'string' && row.jsonl_path.length > 0, 'covered lifecycle lacks its own waiting covered row')
+  check(after.session_id === before.session_id && after.jsonl_path === before.jsonl_path, 'covered reconnect changed native conversation')
+  for (const row of [before, after]) {
+    const process = row.fixture_process_identity
+    check(process?.instance_id === row.instance_id && process.session_id === row.session_id && process.tmux_session_name === row.tmux_session_name
+      && row.process_liveness === 'alive' && Number.isSafeInteger(process.pid)
+      && process.pid > 0 && process.pid === process.pane_pid && /^[0-9]+$/.test(String(process.proc_starttime))
+      && String(process.proc_starttime) === String(process.pane_starttime) && /^%[0-9]+$/.test(process.pane_id)
+      && /^[a-f0-9]{16}$/.test(process.launch_token), 'covered lifecycle lacks verified fixture process identity')
+  }
+  check(before.fixture_process_identity.pid !== after.fixture_process_identity.pid
+    && before.fixture_process_identity.launch_token !== after.fixture_process_identity.launch_token, 'covered reconnect did not replace its worker')
+  check(Number.isFinite(before.fixture_observed_at_ms) && /^[1-9][0-9]*$/.test(after.fixture_server_pid), 'covered reconnect lacks observation/caller boundary')
+  const calls = allCalls.filter(c => c.at >= before.fixture_observed_at_ms && c.ppid === after.fixture_server_pid
+    && callArgument(c, '--instance-id') === instance)
+  const allowed = new Set(['get', 'get-many', 'status', 'list', 'sweep', 'spawn', 'pause', 'resume'])
+  check(calls.every(c => allowed.has(shimCommand(c.words).verb!) || (before.fixture_fifo_drain === true
+    && shimCommand(c.words).verb === 'send-keys' && ['steer_turn', 'wait_turn'].includes(callArgument(c, '--send-mode') ?? '')
+    && trueCallFlag(c, '--confirmed-delivery') && !!callArgument(c, '--caller-uuid') && !!callArgument(c, '--delivery-request-id')
+    && !c.words.some(w => /^--(?:key|no-enter|allow-pending|expect-pane-sha256)(?:=|$)/.test(w)))), 'covered reconnect used keys or destructive recovery')
+  const pauses = calls.filter(c => shimCommand(c.words).verb === 'pause')
+  const resumes = calls.filter(c => shimCommand(c.words).verb === 'resume')
+  const probes = calls.filter(c => shimCommand(c.words).verb === 'spawn')
+  const retry = before.fixture_wedged === true
+  check(pauses.length >= 1 && resumes.length >= 1 && (retry || (pauses.length === 1 && resumes.length === 1)), 'covered reconnect lacks its exact pause/resume route')
+  check(pauses.every(c => trueCallFlag(c, '--only-if-waiting')), 'covered reconnect pause was not conditional')
+  check(pauses[0]!.at <= resumes[0]!.at && (!retry || Number.isFinite(before.fixture_unwedged_at_ms)
+    && resumes.some(c => c.at >= before.fixture_unwedged_at_ms)), 'covered reconnect order/recovery boundary is missing')
+  if (!retry) {
+    check(probes.length <= 1 && probes.every(c => c.at <= pauses[0]!.at && !c.words.some(w => w.startsWith('--reuse-finished'))), 'covered reconnect has extra/fresh fallback probes')
+  } else {
+    const routes = calls.filter(c => ['spawn', 'pause', 'resume'].includes(shimCommand(c.words).verb!))
+    check(JSON.stringify(routes.map(c => shimCommand(c.words).verb)) === JSON.stringify(['spawn', 'pause', 'resume', 'spawn', 'resume']),
+      'covered wedge must have exactly initial collision/pause/resume then recovery collision/resume')
+    check(routes.every((c, i) => i === 0 || c.at >= routes[i - 1]!.at)
+      && routes[2]!.at < before.fixture_unwedged_at_ms && routes[3]!.at >= before.fixture_unwedged_at_ms,
+      'covered wedge probes/routes cross the wrong attempt boundary')
+    check(probes.every(c => !c.words.some(w => /^--reuse-finished(?:=|$)/.test(w))), 'covered wedge probe used reuse')
+    const evidence = before.fixture_wedge_evidence
+    check(evidence?.instance_id === instance && evidence.failed_resume_at >= routes[2]!.at
+      && evidence.failed_resume_at <= before.fixture_unwedged_at_ms
+      && evidence.recovery_at >= before.fixture_unwedged_at_ms && evidence.recovery_at <= routes[3]!.at
+      && JSON.stringify(evidence.collision_times?.length) === '2'
+      && evidence.collision_times[0] >= routes[0]!.at && evidence.collision_times[0] <= routes[1]!.at
+      && evidence.collision_times[1] >= routes[3]!.at && evidence.collision_times[1] <= routes[4]!.at,
+      'covered wedge lacks exact failed-resume/recovery/collision observations')
+  }
+  for (const call of [...probes, ...resumes]) {
+    check(callArgument(call, '--delivery') === 'busy_send', 'covered reconnect Launch lost its explicit delivery')
+    if (shimCommand(call.words).verb === 'spawn') check(callArgument(call, '--template') === templates.busy_send, 'covered reconnect probe selected wrong Template')
+  }
+  const own = workers.filter(w => w.instance_id === instance)
+  check(Number.isSafeInteger(before.fixture_worker_launch_count) && own.length === before.fixture_worker_launch_count + 1,
+    'covered reconnect did not make exactly one actual worker Launch')
+  const argv: string[] = own.at(-1)?.argv ?? []
+  const ids = argv.flatMap((word, i) => word === '--resume' ? [argv[i + 1]] : word.startsWith('--resume=') ? [word.slice(9)] : [])
+  check(ids.length === 1 && ids[0] === before.session_id, 'covered reconnect worker did not natively resume the original session')
+  return { pauses: pauses.length, resumes: resumes.length, workers: 1, instance_id: instance, session_id: after.session_id, busy_send: after.busy_send }
+}
+
+/** Production diagnostics only; no pane parsing or inferred process state. */
+export function coveredWedgeEvidence(log: string, key: string, since: number) {
+  const events = log.split('\n').flatMap(line => {
+    const match = /^\[([^\]]+)\] (.*)$/.exec(line)
+    const at = match ? Date.parse(match[1]!) : NaN
+    return Number.isFinite(at) && at >= since ? [{ at, text: match![2]! }] : []
+  })
+  const failed = events.filter(e => e.text.startsWith(`[slack] persona-episodes: persona=${key} tmux-unresponsive started — resume failed: ErrTmuxUnresponsive `))
+  const recovery = events.filter(e => e.text.startsWith(`[slack] unavailable-retry: persona=${key} retry 1 — rerunning its recovery`))
+  const collisions = events.filter(e => e.text.startsWith('[slack] spawnForPersona: ErrInstanceIdCollision ')
+    && e.text.includes(`(key=${key}) — fetching current state`))
+  check(failed.length === 1 && recovery.length === 1 && collisions.length === 2, 'covered wedge production attempt diagnostics are missing/ambiguous')
+  return { instance_id: 'cscb_' + key, failed_resume_at: failed[0]!.at, recovery_at: recovery[0]!.at, collision_times: collisions.map(e => e.at) }
+}
 /** Bind a consumed fault to the actual covered send and its
  * pre-existing durable intent. No native screen or inferred state. */
 export function assertCoveredSendFault(journal: any[], calls: KeyCall[], faults: KeyCall[], instance: string, action = 'unknown-typed') {
-  const fault = faults.find(f => shimCommand(f.words).verb === 'send-keys' && f.words[1] === 'send_mode=wait_turn'
+  const fault = faults.find(f => shimCommand(f.words).verb === 'send-keys' && f.words[1] === 'send_mode=steer_turn'
     && f.words[2] === action && Number(f.words[3]) > 0 && f.pid)
   check(fault, 'covered send reply fault not consumed')
   const send = calls.find(c => c.pid === fault.pid && c.at <= fault.at && shimCommand(c.words).verb === 'send-keys'
-    && callArgument(c, '--instance-id') === instance && callArgument(c, '--send-mode') === 'wait_turn')
+    && callArgument(c, '--instance-id') === instance && callArgument(c, '--send-mode') === 'steer_turn')
   check(send, 'covered reply fault has no matching send call')
   const intent = journal.find(r => r.kind === 'submitted' && r.instance_id === instance
     && r.caller_uuid === callArgument(send, '--caller-uuid') && r.delivery_request_id === callArgument(send, '--delivery-request-id')
@@ -62,6 +231,61 @@ function pairMatches(call: KeyCall, intent: any) {
   return callArgument(call, '--caller-uuid') === intent.caller_uuid
     && callArgument(call, '--delivery-request-id') === intent.delivery_request_id
 }
+function expectedHeldSendMode(value: string): 'steer_turn' | 'wait_turn' {
+  check(value === 'steer_turn' || value === 'wait_turn', 'covered hold lacks its expected launched send mode')
+  return value
+}
+/** Hold assertions share one timeline/pair policy. Closeout reconstructs
+ * custody as of decide, excluding later completion from the live-pair query. */
+function assertHeldCoveredSends(journal: any[], calls: KeyCall[], instance: string, item: any, parts: string[], mark: number,
+  through: number, repeatLimit: number, expectedMode: 'steer_turn' | 'wait_turn', reason: string): number {
+  check(Number.isFinite(mark) && through >= mark, reason)
+  const bindings: {intent: any; refusal?: any}[] = [], pairs = new Set<string>()
+  for (let part = 1; part <= parts.length; part++) {
+    check(!journal.some(r => r.kind === 'delivered' && r.seq === item.seq && r.part === part
+      && (!Number.isFinite(r.at) || r.at <= through)), reason)
+    const intents = journal.filter(r => r.kind === 'submitted' && r.seq === item.seq && r.part === part
+      && (!Number.isFinite(r.at) || r.at <= through)).sort((a,b) => a.at-b.at)
+    const partBindings = intents.map(intent => {
+      check(intent.instance_id === instance && Number.isFinite(intent.at) && intent.at >= item.received_at
+        && typeof intent.caller_uuid === 'string' && intent.caller_uuid.length > 0
+        && typeof intent.delivery_request_id === 'string' && intent.delivery_request_id.length > 0, reason)
+      const pair = JSON.stringify([intent.caller_uuid,intent.delivery_request_id])
+      check(!pairs.has(pair), reason); pairs.add(pair)
+      const refused = journal.filter(r => r.kind === 'refused' && r.seq === item.seq && r.attempt === intent.attempt)
+      check(refused.length <= 1 && refused.every(r => Number.isFinite(r.at) && r.at >= intent.at), reason)
+      return {intent,refusal:refused.find(r => r.at <= through)}
+    })
+    // Resolve the sole live intent independently of any matching call. Every
+    // transition to another pair requires a prior, strictly earlier refusal.
+    check(partBindings.filter(b => !b.refusal).length <= 1, reason)
+    for (let i = 1; i < partBindings.length; i++) check(partBindings[i-1]!.refusal
+      && partBindings[i-1]!.refusal.at < partBindings[i]!.intent.at, reason)
+    bindings.push(...partBindings)
+  }
+  const sends = calls.filter(c => c.words.includes('send-keys')
+    && (!Number.isFinite(c.at) || (c.at >= mark && c.at <= through))), counts = new Map<string,number>()
+  for (const send of sends) {
+    const args = shimCommand(send.words).args
+    check(Number.isFinite(send.at) && shimCommand(send.words).verb === 'send-keys' && callArgument(send,'--instance-id') === instance
+      && callArgument(send, '--send-mode') === expectedMode && trueCallFlag(send,'--confirmed-delivery')
+      && !args.some(w => ['--no-enter','--key'].some(flag => w === flag || w.startsWith(flag+'='))), reason)
+    const selected = bindings.filter(b => pairMatches(send,b.intent))
+    check(selected.length === 1, reason)
+    const {intent,refusal} = selected[0]!
+    check(send.at >= intent.at && callArgument(send,'--text') === parts[intent.part-1]
+      && (!refusal || send.at < refusal.at), reason)
+    const pair = JSON.stringify([intent.caller_uuid,intent.delivery_request_id]), count = (counts.get(pair)??0)+1
+    counts.set(pair,count)
+    check(count <= 1+repeatLimit, reason)
+  }
+  return sends.length
+}
+async function packedCoveredRepeatLimit(): Promise<number> {
+  const {COVERED_UNKNOWN_REPEAT_LIMIT} = await import(join(resolve(process.env.CSCB_PKG_DIR??'/test-repo/node_modules/claude-slack-channel-bots'),'src/covered-delivery.ts'))
+  return COVERED_UNKNOWN_REPEAT_LIMIT
+}
+
 function assertCoveredPairSends(calls: KeyCall[], instance: string, intent: any, text: string) {
   // Count by pair OR exact bytes across all instances: changing either owner
   // cannot hide an extra delivery attempt.
@@ -69,7 +293,7 @@ function assertCoveredPairSends(calls: KeyCall[], instance: string, intent: any,
   const owned = sends.filter(c => callArgument(c, '--text') === text || pairMatches(c, intent))
   check(owned.length > 0 && owned.every(c => pairMatches(c, intent)
     && callArgument(c, '--instance-id') === instance && callArgument(c, '--text') === text
-    && callArgument(c, '--send-mode') === 'wait_turn'), 'covered repeat changed pair, target or fixed text')
+    && callArgument(c, '--send-mode') === 'steer_turn'), 'covered repeat changed pair, target or fixed text')
   check(!sends.some(c => c.at >= intent.at && callArgument(c, '--instance-id') === instance
     && (c.words.includes('--key') || c.words.includes('--no-enter'))), 'covered send used legacy key recovery')
 }
@@ -122,7 +346,7 @@ export function assertCoveredRefusals(journal: any[], calls: KeyCall[], faults: 
       check(refusal.length === 0, 'covered final intent was refused')
       const text = journal.find(r => r.kind === 'fixed' && r.seq === seq)?.parts?.[intent.part-1]
       check(calls.filter(c => shimCommand(c.words).verb === 'send-keys' && callArgument(c,'--instance-id') === instance && pairMatches(c,intent)
-        && callArgument(c,'--text') === text && callArgument(c,'--send-mode') === 'wait_turn').length === 1,
+        && callArgument(c,'--text') === text && callArgument(c, '--send-mode') === 'steer_turn').length === 1,
         'covered final intent lacks exactly one accepted send')
       assertCoveredReceipt(journal,intent)
     }
@@ -144,24 +368,52 @@ export function assertCoveredHoldWindow(calls: KeyCall[], instance: string, hold
     && ['pause', 'resume'].includes(shimCommand(c.words).verb!)), 'covered reconnect occurred inside delivery hold')
 }
 
+/** A call start alone is not admission proof. The adapter logs this line
+ * only after processing the Pair's own non-Final Result. Use the end of the
+ * logger's millisecond interval when comparing it with a durable intent. */
+function coveredRecoveryResultAt(intent: any, repeats: KeyCall[], key: string, serverLog: string): number {
+  if (!/^[A-Za-z0-9_./:-]+$/.test(intent.delivery_request_id)) return Infinity
+  const prefix = `[slack] delivery persona=${key}: covered-delivery-held: request=${intent.delivery_request_id} `
+  const observations = serverLog.split('\n').flatMap(line => {
+    const at = logLineAt(line), body = line.slice(line.indexOf('] ') + 2)
+    if (!Number.isFinite(at) || !body.startsWith(prefix) || !repeats.some(send => send.at <= at)
+      || !/^class=(held|queued|sent_unconfirmed) reason=\S+ wait_reason=\S+$/.test(body.slice(prefix.length))) return []
+    return [at + LOG_STAMP_MS]
+  })
+  return Math.min(...observations)
+}
+
 /** Same-pair recovery never grants a new delivery identity. The caller also
  * runs the complete shared receipt audit, including exact native takes/FIFO. */
 export function assertCoveredUnknownRecovery(journal: any[], calls: KeyCall[], faults: KeyCall[], instance: string,
-  seq: number, notices: any[], key: string, contracts: Pick<CoveredProofContracts, 'postedBlockedNotice'>, followSeq: number) {
+  seq: number, notices: any[], key: string, contracts: Pick<CoveredProofContracts, 'postedBlockedNotice'>, followSeq: number, serverLog = '') {
   const {fault, intent, text} = assertCoveredSendFault(journal, calls, faults, instance, 'unknown-untyped')
   check(intent.seq === seq, 'covered recovery fault belongs to another item')
   assertCoveredPairSends(calls, instance, intent, text)
-  check(calls.some((lookup, index) => lookup.at >= fault.at && shimCommand(lookup.words).verb === 'get-delivery'
-    && pairMatches(lookup, intent) && calls.slice(index + 1).some(send => send.at >= lookup.at && send.at > fault.at
-      && shimCommand(send.words).verb === 'send-keys' && pairMatches(send, intent))),
-    'covered unknown recovery has no same-pair repeat after lookup')
+  const repeats = calls.flatMap((lookup, index) => lookup.at >= fault.at && shimCommand(lookup.words).verb === 'get-delivery'
+    && pairMatches(lookup, intent) ? calls.slice(index + 1).filter(send => send.at >= lookup.at && send.at > fault.at
+      && shimCommand(send.words).verb === 'send-keys' && pairMatches(send, intent)) : [])
+  check(repeats.length > 0, 'covered unknown recovery has no same-pair repeat after lookup')
   const delivered = assertCoveredReceipt(journal, intent)
   const fixed = journal.find(r => r.kind === 'fixed' && r.seq === followSeq)
   const follow = journal.filter(r => r.kind === 'delivered' && r.seq === followSeq)
-  check(followSeq > seq && fixed?.parts?.length > 0 && fixed.parts.every((_: unknown, i: number) =>
-    follow.some(r => r.part === i + 1 && r.at >= delivered.at))
-    && journal.some(r => r.kind === 'submitted' && r.seq === followSeq && r.at >= delivered.at),
-    'covered follow-up was not delivered after recovered head')
+  check(followSeq > seq && fixed?.parts?.length > 0 && fixed.parts.every((_: unknown, i: number) => {
+    const own = follow.filter(r => r.part === i + 1)
+    return own.length === 1 && Number.isFinite(own[0].at) && own[0].at >= delivered.at
+      && journal.indexOf(own[0]) > journal.indexOf(delivered)
+  }), 'covered follow-up was not delivered after recovered head')
+  const submitted = journal.filter(r => r.kind === 'submitted' && r.seq === followSeq)
+  const resultAt = coveredRecoveryResultAt(intent, repeats, key, serverLog)
+  check(submitted.length > 0 && submitted.every(r => Number.isFinite(r.at) && (r.at >= resultAt ||
+    r.at >= delivered.at && journal.indexOf(r) > journal.indexOf(delivered) && repeats.some(send => send.at <= delivered.at))),
+    'covered follow-up was submitted before recovered head was Proven')
+  for (let part = 1; part <= fixed.parts.length; part++) {
+    const own = submitted.filter(r => r.part === part && r.instance_id === instance
+      && typeof r.caller_uuid === 'string' && r.caller_uuid.length > 0 && typeof r.delivery_request_id === 'string'
+      && follow.some(done => done.part === part && done.receipt?.uuid === r.delivery_request_id))
+    check(own.length === 1, 'covered follow-up lacks its own Pair receipt')
+    assertCoveredReceipt(journal, own[0])
+  }
   check(!notices.some(r => r.event === 'api' && r.method === 'chat.postMessage' && r.label === key.replaceAll('_','')
     && Date.parse(r.ts) >= fault.at && r.response_ts
     && r.text === contracts.postedBlockedNotice({key,name:key})), 'covered unknown recovery posted a blocked notice')
@@ -285,39 +537,58 @@ export function assertSubagentProvenGone(token: string, permission: any, row: an
   return { proven_gone_at: permission.proven_gone_at, decided_at: permission.decided_at ?? null }
 }
 
-/** Test 101's second no-stuck check only: an async main turn can queue a
- * reply reminder while the denied subagent still holds its dialog. That hold
- * can exceed the scenario's 3 s stuck interval. Every allowed item needs its
- * own exact acceptance identity and one delivery after AD's closeout proof. */
-function assertNoStuck(log: string, key: string, provenGoneAt?: string) {
-  const lines = log.split('\n'), notices = lines.filter(line => line.includes('delivery-stuck:'))
-  if (provenGoneAt === undefined) {
-    check(notices.length === 0, 'permission prompt raised Delivery stuck')
-    return
-  }
-  const proofAt = Date.parse(provenGoneAt)
-  check(Number.isFinite(proofAt), 'dialog-hold allowance has no readable AD proof time')
-  const events = lines.flatMap(line => {
-    const match = line.match(/^\[([^\]]+)\] \[slack\] (message-received|message-delivered): (.*)$/)
+/** SR-16: each report must name its Head, follow a full no-Progress Stall,
+ * and occur once in that Stall. Inputs accepted during the denied request's
+ * AD-reported open interval additionally require exact delivery after closeout.
+ * Earlier/later items retain the general checks, without inheriting that proof.
+ * `thresholdMs` comes from the package under test (or its explicit CI override).
+ */
+function assertNoStuck(log: string, key: string, thresholdMs: number, records: any[], deniedDialog?: { requestedAt: string; provenGoneAt: string }) {
+  const events = log.split('\n').flatMap(line => {
+    const match = line.match(/^\[([^\]]+)\] \[slack\] (message-received|message-delivered|delivery-stuck): (.*)$/)
     return match ? [{ at: Date.parse(match[1]!), kind: match[2], body: match[3]! }] : []
   })
-  for (const line of notices) {
-    const notice = line.match(/^\[([^\]]+)\] \[slack\] delivery-stuck: (.+) reason=dialog-hold age_ms=\d+$/)
-    check(notice, 'unexpected Delivery stuck outside the denied subagent dialog-hold allowance')
-    const identity = notice[2]!, noticedAt = Date.parse(notice[1]!)
-    const reminder = identity.match(/^persona=(.+) \(key=([^)]*)\) source=interject sender="reply-reminder" ts="(\d+\.\d+)" sender_id="reply-reminder"$/)
-    check(reminder && reminder[1] === JSON.stringify(key) && reminder[2] === key && Number.isFinite(noticedAt),
-      'Delivery stuck is not this persona\'s reply reminder')
-    const accepted = events.filter(event => event.kind === 'message-received' && event.body === identity)
-    check(accepted.length === 1 && Number.isFinite(accepted[0]!.at) && accepted[0]!.at < proofAt,
-      'dialog-hold item lacks one acceptance before the denied request was proven gone')
-    const delivered = events.filter(event => event.kind === 'message-delivered'
-      && (event.body === identity || event.body.startsWith(identity + ' ')))
-    check(delivered.length === 1, 'dialog-hold item was not delivered exactly once')
-    const completion = delivered[0]!, timing = completion.body.slice(identity.length).match(/^ at=(\d+) wait_ms=(\d+)$/)
-    check(timing && Number.isFinite(completion.at) && completion.at > proofAt
-      && Number.isSafeInteger(Number(timing[1])) && Number(timing[1]) > proofAt && completion.at >= noticedAt,
-      'dialog-hold item was not delivered after the denied request was proven gone')
+  const proofAt = deniedDialog === undefined ? undefined : Date.parse(deniedDialog.provenGoneAt)
+  const requestedAt = deniedDialog === undefined ? undefined : Date.parse(deniedDialog.requestedAt)
+  if (deniedDialog !== undefined) check(Number.isFinite(proofAt) && Number.isFinite(requestedAt) && requestedAt! < proofAt!,
+    'dialog-hold allowance has no readable AD request/proof interval')
+  const progress = records.filter(record => record.kind === 'delivered' && Number.isFinite(record.at))
+    .filter((record, index, all) => all.findIndex(other => other.seq === record.seq && other.part === record.part) === index)
+    .map(record => Number(record.at))
+  progress.push(...events.filter(event => event.kind === 'message-delivered' && event.body.includes(`(key=${key}) `)).map(event => event.at))
+  const noticed = new Set<string>()
+  const reasons = new Set(['held', 'state', 'marker', 'covered-held', 'receipt', 'backoff', 'not-now', 'relay-off', 'mcp',
+    'queue-unwritable', 'dialog-hold', 'transcript-unreadable', 'error'])
+  for (const event of events.filter(event => event.kind === 'delivery-stuck')) {
+    const notice = event.body.match(/^(persona=.+? sender_id="(?:[^"\\]|\\.)*") reason=([a-z-]+)(?: .*)?$/)
+    check(notice && reasons.has(notice[2]!) && Number.isFinite(event.at), 'Delivery stuck has no safe reason or exact item identity')
+    const identity = notice[1]!
+    check(identity.includes(`(key=${key}) `), 'Delivery stuck names another persona')
+    const accepted = events.filter(other => other.kind === 'message-received' && other.body === identity)
+    check(accepted.length === 1 && Number.isFinite(accepted[0]!.at), 'Delivery stuck item lacks one exact acceptance')
+    const receivedAt = accepted[0]!.at
+    // A successor's Stall starts when the earlier Head closes, not at its old acceptance.
+    const earlier = events.filter(other => other.kind === 'message-received' && (other.at < receivedAt || other.at === receivedAt && events.indexOf(other) < events.indexOf(accepted[0]!))
+      && other.body.includes(`(key=${key}) `))
+    const selectedAt = Math.max(receivedAt, ...earlier.map(other => {
+      const close = events.find(done => done.kind === 'message-delivered' && done.body.startsWith(other.body + ' '))
+      check(close && close.at <= event.at, 'Delivery stuck names an item behind an open Head')
+      return close.at
+    }))
+    const lastProgress = Math.max(selectedAt, ...progress.filter(at => at >= selectedAt && at <= event.at))
+    check(event.at - lastProgress >= thresholdMs, 'Delivery stuck before a full no-Progress Stall')
+    const stall = `${identity}\0${lastProgress}`
+    check(!noticed.has(stall), 'second Delivery stuck for the same item and Stall')
+    noticed.add(stall)
+    const delivered = events.filter(other => other.kind === 'message-delivered' && other.body.startsWith(identity + ' '))
+    check(delivered.every(other => other.at >= event.at), 'Delivery stuck names a closed item')
+    if (requestedAt !== undefined && proofAt !== undefined && receivedAt >= requestedAt && receivedAt < proofAt) {
+      check(delivered.length === 1, 'dialog-hold item was not delivered exactly once')
+      const completion = delivered[0]!, timing = completion.body.slice(identity.length).match(/^ at=(\d+) wait_ms=(\d+)$/)
+      check(timing && Number.isFinite(completion.at) && completion.at > proofAt
+        && Number.isSafeInteger(Number(timing[1])) && Number(timing[1]) > proofAt && completion.at >= event.at,
+        'dialog-hold item was not delivered after the denied request was proven gone')
+    }
   }
 }
 
@@ -442,14 +713,18 @@ function reconnectCallEvidence(calls: KeyCall[], key: string, after: number) {
   })
 }
 /** test-37 reconnect proof for the item whose first fixed part is `fixedText`:
- * Covered sends require a conditional pause, ordered resume and fresh MCP
- * connection. A definite no-transcript resume refusal instead requires its
+ * Covered sends normally require a conditional pause, ordered resume and fresh
+ * MCP connection. A definite no-transcript resume refusal instead requires its
  * same-id reuse call and successful reuse log before the fresh connection.
- * Every reconnect operation remains outside the gate-held interval.
+ * Every reconnect operation remains outside the gate-held interval. A gated
+ * covered send with no pair may use the native path below only with its own
+ * confirmed delivery identity and no own pause/resume/spawn or typed reconnect
+ * in [holdStart, the send), counting unusable call times as inside. A partial
+ * CSCB reconnect never qualifies as native recovery.
  * Uncovered sends require
  * a typed `/mcp reconnect` in [after, the item's first text call).
- * A gate-held case passes `holdStart`, the consumed Enter-delay fault's time
- * (`after` is its release). It always fails for a reconnect typed inside
+ * A gate-held case (covered or uncovered) passes `holdStart`, the consumed
+ * delay fault's time (`after` is its release). It always fails for a reconnect typed inside
  * [holdStart, after). Its only other accepted path is the native client's own
  * MCP re-init, which CSCB rightly does not type over (b.88t decision 7, a
  * proof change the user approved): every condition fails closed.
@@ -470,7 +745,7 @@ export function assertReconnectProof(fixedText: string, calls: KeyCall[], logLin
     // NaN times count as inside the hold.
     check(!calls.some(c => isTypedReconnect(c) && !(c.at < holdStart || c.at >= after)), 'MCP reconnect typed inside the gate hold')
   }
-  const covered = callArgument(sent, '--send-mode') === 'wait_turn'
+  const covered = ['steer_turn', 'wait_turn'].includes(callArgument(sent, '--send-mode') ?? '')
   if (covered) {
     check(trueCallFlag(sent, '--confirmed-delivery'), 'covered send is not confirmed-delivery=true')
     const instance = 'cscb_' + key
@@ -479,31 +754,39 @@ export function assertReconnectProof(fixedText: string, calls: KeyCall[], logLin
     check(!calls.some(c => callArgument(c, '--instance-id') === instance && shimCommand(c.words).verb === 'pause'
       && c.at >= after && c.at < sent.at && !trueCallFlag(c, '--only-if-waiting')), 'covered reconnect used an unconditional pause')
     const pairs = coveredReconnectPairs(calls, instance, after, sent.at)
-    check(pairs.length > 0, 'covered delivery lacks conditional pause then resume')
-    const pair = pairs.at(-1)!, lines = logLines.map(line => ({ line, at: logLineAt(line) }))
-    let launchAt = pair.resume.at
-    // Server logs record the native no-launch class and the completed reuse;
-    // neither a screen nor a guessed agent state supplies this evidence.
-    const refused = lines.filter(l => /\[slack\] spawnForPersona: Err(?:NoSessionId|JsonlNeverWritten|JsonlMissing) message=/.test(l.line)
-      && l.line.includes(`on resume for `) && l.line.includes(`(key=${key})`)
-      && Number.isFinite(l.at) && l.at >= pair.resume.at && l.at + LOG_STAMP_MS <= sent.at)
-    const spawns = calls.filter(c => shimCommand(c.words).verb === 'spawn' && callArgument(c, '--instance-id') === instance
-      && Number.isFinite(c.at) && c.at >= pair.resume.at && c.at < sent.at)
-    if (refused.length || spawns.length) {
-      check(spawns.length === 1 && trueCallFlag(spawns[0]!, '--reuse-finished'), 'covered no-transcript resume lacks one same-id reuse spawn')
-      const spawn = spawns[0]!
-      check(refused.some(l => l.at + LOG_STAMP_MS <= spawn.at), 'covered reuse lacks a definite no-transcript resume refusal')
-      const reused = lines.find(l => l.line.includes('[slack] reuseSpawnForPersona: reuse-spawned ')
-        && l.line.includes(`(key=${key}) instanceId=${instance} `) && Number.isFinite(l.at)
-        && l.at >= spawn.at && l.at + LOG_STAMP_MS <= sent.at)
-      check(reused, 'covered reuse lacks its successful same-id launch log')
-      launchAt = reused.at + LOG_STAMP_MS
+    if (gated && pairs.length === 0) {
+      check(!calls.some(c => callArgument(c, '--instance-id') === instance
+        && ['pause', 'resume', 'spawn'].includes(shimCommand(c.words).verb!)
+        && !(c.at < holdStart! || c.at >= sent.at)), 'native recovery window holds a partial CSCB reconnect')
+      check(!calls.some(c => isTypedReconnect(c) && !(c.at < holdStart! || c.at >= sent.at)), 'native recovery window holds a typed MCP reconnect')
+    } else {
+      check(pairs.length > 0, 'covered delivery lacks conditional pause then resume')
+      const pair = pairs.at(-1)!, lines = logLines.map(line => ({ line, at: logLineAt(line) }))
+      let launchAt = pair.resume.at
+      // Server logs record the native no-launch class and the completed reuse;
+      // neither a screen nor a guessed agent state supplies this evidence.
+      const refused = lines.filter(l => /\[slack\] spawnForPersona: Err(?:NoSessionId|JsonlNeverWritten|JsonlMissing) message=/.test(l.line)
+        && l.line.includes(`on resume for `) && l.line.includes(`(key=${key})`)
+        && Number.isFinite(l.at) && l.at >= pair.resume.at && l.at + LOG_STAMP_MS <= sent.at)
+      const spawns = calls.filter(c => shimCommand(c.words).verb === 'spawn' && callArgument(c, '--instance-id') === instance
+        && Number.isFinite(c.at) && c.at >= pair.resume.at && c.at < sent.at)
+      if (refused.length || spawns.length) {
+        check(spawns.length === 1 && trueCallFlag(spawns[0]!, '--reuse-finished'), 'covered no-transcript resume lacks one same-id reuse spawn')
+        const spawn = spawns[0]!
+        check(refused.some(l => l.at + LOG_STAMP_MS <= spawn.at), 'covered reuse lacks a definite no-transcript resume refusal')
+        const reused = lines.find(l => l.line.includes('[slack] reuseSpawnForPersona: reuse-spawned ')
+          && l.line.includes(`(key=${key}) instanceId=${instance} `) && Number.isFinite(l.at)
+          && l.at >= spawn.at && l.at + LOG_STAMP_MS <= sent.at)
+        check(reused, 'covered reuse lacks its successful same-id launch log')
+        launchAt = reused.at + LOG_STAMP_MS
+      }
+      const connected = lines.find(l =>
+        l.line.includes('[slack] Session connected: persona ') && l.line.includes(`(key=${key})`) &&
+        Number.isFinite(l.at) && l.at >= launchAt && l.at + LOG_STAMP_MS <= sent.at)
+      check(connected, 'covered delivery lacks fresh MCP connection after its launch')
+      return { path: 'covered' as const, at: pair.pause.at, sent: sent.at }
     }
-    const connected = lines.find(l =>
-      l.line.includes('[slack] Session connected: persona ') && l.line.includes(`(key=${key})`) &&
-      Number.isFinite(l.at) && l.at >= launchAt && l.at + LOG_STAMP_MS <= sent.at)
-    check(connected, 'covered delivery lacks fresh MCP connection after its launch')
-    return { path: 'covered' as const, at: pair.pause.at, sent: sent.at }
+
   }
   const typed = calls.filter(c => isTypedReconnect(c) && c.at >= after && c.at < sent.at)
   if (typed.length >= 1) return { path: 'typed' as const, at: typed[0]!.at, sent: sent.at }
@@ -556,7 +839,7 @@ export function shimCalls(text: string): KeyCall[] {
 }
 function blocks(e:any):any[] { return e.value?.type==='assistant'&&Array.isArray(e.value?.message?.content)?e.value.message.content:[] }
 
-type TemplateProfile = { readonly templateName: string; readonly agent: string }
+type TemplateProfile = { readonly templateName: string; readonly agent: string; readonly templates?: readonly { name: string; delivery?: string }[] }
 export type MemoryLaunch = {
   key: string; rule: string; configDir: string; otherRule: string; replyRule: string; kind: string
   claudeProfile: TemplateProfile; codexProfile: TemplateProfile
@@ -565,7 +848,8 @@ export type MemoryLaunch = {
  * Codex's installed template has no permission overlays or agent arguments.
  * A `spawn` leg needs a template and launches the persona only by plain spawn,
  * with its config directory and exactly its own rule; a `resume` leg only by a
- * resume that carries `--instance-id` alone. */
+ * resume that carries its current Claude delivery/timing and no prompt or
+ * permission overrides. Codex's separate template carries no delivery. */
 export function assertMemoryLaunchAllow(calls: readonly KeyCall[], e: MemoryLaunch) {
   const globals=['--store-path','--home','--tmux-command','--create-if-missing'], instance='cscb_'+e.key
   check(e.rule&&e.configDir&&e.otherRule&&e.rule!==e.otherRule,'memory-allow needs two distinct persona rules and a config directory')
@@ -581,27 +865,33 @@ export function assertMemoryLaunchAllow(calls: readonly KeyCall[], e: MemoryLaun
   check(e.kind==='resume'||templates.length>0,'no recorded make-template')
   let claudeTemplates=0
   for(const s of templates) {
-    if(exactly(s.values('--name'),e.claudeProfile.templateName)&&exactly(s.values('--agent'),e.claudeProfile.agent)) {
+    const variant = e.claudeProfile.templates?.find(t => exactly(s.values('--name'),t.name))
+    if(variant&&exactly(s.values('--agent'),e.claudeProfile.agent)) {
       claudeTemplates++
+      check(exactly(s.values('--delivery'),variant.delivery!),'Claude template has wrong delivery')
       check(exactly(s.values('--allow'),e.replyRule),'template allow is not the reply rule alone')
     } else {
       check(exactly(s.values('--name'),e.codexProfile.templateName)&&exactly(s.values('--agent'),e.codexProfile.agent),'unrecognized installed template')
-      check(!s.flags.some(w=>['--allow','--deny','--ask','--agent-args'].some(f=>w===f||w.startsWith(f+'=')))&&!s.words.includes('--'),
+      check(!s.flags.some(w=>['--delivery','--allow','--deny','--ask','--agent-args'].some(f=>w===f||w.startsWith(f+'=')))&&!s.words.includes('--'),
         'Codex template carries permissions or agent arguments')
     }
+    check(!s.flags.some(w=>['--agent-args','--send-mode','--confirmed-delivery','--confirm-from-transcripts'].some(f=>w===f||w.startsWith(f+'=')))&&!s.words.includes('--'),
+      'boot template carries persona arguments or delivery defaults')
   }
-  check(e.kind==='resume'||claudeTemplates>0,'no recorded Claude make-template')
+  check(e.kind==='resume'&&templates.length===0||templates.length===3&&claudeTemplates===2&&new Set(templates.map(s=>s.values('--name')[0])).size===3,
+    'boot templates missing, extra or duplicated')
   const launches=shapes.filter(s=>(s.verb==='spawn'||s.verb==='resume')&&s.values('--instance-id').includes(instance))
   check(launches.length>0,'persona has no recorded '+e.kind)
   if(e.kind==='resume') {
-    check(launches.every(s=>s.verb==='resume'&&s.words.length===3&&s.words[1]==='--instance-id'&&s.words[2]===instance),
-      'persona launch was not a resume by --instance-id alone')
+    check(launches.every(s=>s.verb==='resume'&&JSON.stringify(s.words)===JSON.stringify(['resume','--instance-id',instance,'--delivery','busy_send','--send-mode','steer_turn'])),
+      'persona launch was not a resume with current Claude delivery and timing alone')
   } else {
     check(launches.every(s=>s.verb==='spawn'&&!s.flags.includes('--reuse-finished')),'persona launch was not a plain spawn')
     check(launches.every(s=>s.values('--extra-env').includes('CLAUDE_CONFIG_DIR='+e.configDir)),'spawn lacks the persona config directory')
     check(!launches.some(s=>s.values('--allow').includes(e.otherRule)),"spawn carries another persona's rule")
     check(launches.every(s=>exactly(s.values('--allow'),e.rule)),'spawn allow is not exactly the persona rule')
   }
+  for (const s of launches) assertNativeDeliveryArgs({ at: 0, words: s.words }, 'busy_send', 'next_step')
   return { templates: templates.length, launches: launches.length }
 }
 
@@ -628,7 +918,7 @@ export function assertMemoryRead(own: readonly TranscriptEntry[], all: readonly 
 }
 
 async function main() {
-const [command, state, key, shim, root, arg = '', arg2 = '', arg3 = '', arg4 = ''] = process.argv.slice(2)
+const [command, state, key, shim, root, arg = '', arg2 = '', arg3 = '', arg4 = '', arg5 = ''] = process.argv.slice(2)
 function journal() { return jsonLines(join(state!, 'queue', `${key}.jsonl`)) }
 function cumulativeJournal() { return receiptJournal(state!, key!) }
 function calls() { return shimCalls(readShimLog(shim!)) }
@@ -655,7 +945,7 @@ async function confirmReceipts(expectedCount?: number) {
   // fault or bounded time window; checks that later evidence can only make
   // fail, never pass (such as unknown-proof's no read-pane after the fault),
   // stay unscoped.
-  try { return { ...auditReceipts({ stateDir: state!, key: key!, shimLog: shim!, transcripts, expectedCount }, readTranscripts(transcripts, adapters), adapters), transcripts: transcripts.length } }
+  try { return { ...auditReceipts({ stateDir: state!, key: key!, shimLog: shim!, transcripts, expectedCount, ...receiptAuditMode() }, readTranscripts(transcripts, adapters), adapters), transcripts: transcripts.length } }
   catch (error) { throw new ReceiptsPending('receipts pending: '+(error instanceof Error?error.message:'unknown')) }
 }
 try {
@@ -718,7 +1008,53 @@ try {
     check(!log.slice(baseline.logLines).some(line=>line.includes('message-delivered:')&&line.includes('(key='+key+')')),'delivery logged during DOWN interval')
     console.log('recorded: DOWN interval '+JSON.stringify({accepted:accepted.length,slack:10,interject:2,cron:1,refused_launches:launches.length,successful_launches:0,sends:0,deliveries:0}))
   } else if(command==='no-send') {
-    check(!calls().some(c=>c.at>=Number(arg)&&c.words.includes('send-keys')), 'keys typed during a hold')
+    const row=arg2&&existsSync(arg2)?JSON.parse(readFileSync(arg2,'utf8')):undefined
+    if(row?.busy_send!=='covered') {
+      check(!calls().some(c=>c.at>=Number(arg)&&c.words.includes('send-keys')), 'keys typed during a hold')
+    } else {
+      check(row.instance_id==='cscb_'+key&&Number.isFinite(Number(arg)), 'covered hold lacks its own row or mark')
+      const j=cumulativeJournal(),item=workloadItem(j,Number(arg3)),fixed=j.find(r=>r.kind==='fixed'&&r.seq===item.seq)
+      check(Array.isArray(fixed?.parts)&&fixed.parts.length>0,'held item has no fixed parts')
+      const own=personaTranscripts(key!,j,readFileSync(join(state!,'server.log'),'utf8').split('\n'),await entries())
+        .filter(e=>e.value?.isSidechain!==true)
+      check(!j.some(r=>r.kind==='delivered'&&r.seq===item.seq)
+        &&!receiptTakes(own).some(e=>fixed.parts.includes(e.text)),
+        'held item reached the agent during the permission hold')
+      const sendCount=assertHeldCoveredSends(j,calls(),row.instance_id,item,fixed.parts,Number(arg),Infinity,
+        await packedCoveredRepeatLimit(),expectedHeldSendMode(arg4),'keys typed during a hold')
+      console.log('recorded: covered permission hold '+JSON.stringify({ordinal:Number(arg3),sends:sendCount,deliveries:0,takes:0}))
+    }
+  } else if(command==='held-after-decision') {
+    const row=JSON.parse(readFileSync(arg3,'utf8'))
+    check(row?.busy_send==='covered'&&row.instance_id==='cscb_'+key,'held-after-decision requires a covered row')
+    const j=cumulativeJournal(),item=workloadItem(j,Number(arg)),fixed=j.find(r=>r.kind==='fixed'&&r.seq===item.seq)
+    check(Array.isArray(fixed?.parts)&&fixed.parts.length>0,'held item has no fixed parts')
+    const prefix='perm_allow_'+row.instance_id+'_'
+    const pushed=jsonLines(arg2).filter(r=>r.event==='push'&&r.event_type==='block_actions'&&r.label===key!.replaceAll('_','')
+      &&Array.isArray(r.actions)&&r.actions.length===1&&typeof r.actions[0]?.action_id==='string'&&r.actions[0].action_id.startsWith(prefix)).at(-1)
+    const token=pushed?.actions[0].action_id.slice(prefix.length)
+    const decisions=calls().filter(c=>pushed&&Number.isFinite(c.at)&&c.at>=Date.parse(pushed.ts)&&shimCommand(c.words).verb==='decide'
+      &&callArgument(c,'--request-token')===token&&callArgument(c,'--decision')==='allow')
+    check(typeof token==='string'&&token.length>0&&decisions.length===1,'held item lacks its Allow decision')
+    const decision=decisions[0]!,mark=Number(arg4)
+    check(arg4!==''&&Number.isFinite(mark)&&mark<=decision.at,'held closeout lacks its original hold mark')
+    const own=personaTranscripts(key!,j,readFileSync(join(state!,'server.log'),'utf8').split('\n'),await entries())
+      .filter(e=>e.value?.isSidechain!==true),nativeTakes=receiptTakes(own)
+    check(!nativeTakes.some(e=>fixed.parts.includes(e.text)&&(!Number.isFinite(e.at)||e.at<=decision.at)),
+      'held item reached the agent during the permission hold')
+    const completions=fixed.parts.map((_:string,index:number)=>{
+      const delivered=j.filter(r=>r.kind==='delivered'&&r.seq===item.seq&&r.part===index+1)
+      check(delivered.length===1&&Number.isFinite(delivered[0].at)&&delivered[0].at>decision.at,
+        'held item has no unique durable completion after decision')
+      return delivered[0]
+    })
+    assertHeldCoveredSends(j,calls(),row.instance_id,item,fixed.parts,mark,decision.at,
+      await packedCoveredRepeatLimit(),expectedHeldSendMode(arg5),'held item reached the agent during the permission hold')
+    for(const [index,text] of fixed.parts.entries()) {
+      const takes=nativeTakes.filter(e=>e.kind==='covered-take-in'&&e.text===text&&durableCoveredReceipt(j,key!,completions[index],e))
+      check(takes.length===1&&Number.isFinite(takes[0]!.at)&&takes[0]!.at>decision.at,'held item lacks an exact covered take-in after decision')
+    }
+    console.log('recorded: held item delivered and taken in after permission decision '+JSON.stringify({ordinal:Number(arg)}))
   } else if(command==='open') {
     const j=cumulativeJournal(),seq=workloadItem(j,Number(arg)).seq,f=j.find(r=>r.seq===seq&&r.kind==='fixed')
     check(f?.parts?.some((_:unknown,n:number)=>!j.some(r=>r.seq===seq&&r.kind==='delivered'&&r.part===n+1)),'expected head is already complete')
@@ -751,7 +1087,7 @@ try {
     const count=Number(arg);check(Number.isSafeInteger(count)&&count>0,'covered recovery needs a positive head ordinal')
     const result=await confirmReceipts(count+1), j=cumulativeJournal()
     assertCoveredUnknownRecovery(j,calls(),faultsSince(arg2),'cscb_'+key,workloadItem(j,count).seq,
-      jsonLines(arg3),key!,await packedCoveredProofContracts(),workloadItem(j,count+1).seq)
+      jsonLines(arg3),key!,await packedCoveredProofContracts(),workloadItem(j,count+1).seq,readFileSync(join(state!,'server.log'),'utf8'))
     check(result.duplicates===0,'covered unknown recovery produced duplicate take-ins')
     console.log('recorded: covered unknown recovered by same-pair repeat after lookup, one delivery, no blocked notice or duplicates, follow-up FIFO complete')
   } else if(command==='covered-lost-reply-proof') {
@@ -856,6 +1192,8 @@ try {
     const results=(id:string,path:string)=>own.filter(e=>e.path===path&&e.value?.type==='user'&&Array.isArray(e.value.message?.content)
       &&e.value.message.content.some((b:any)=>b.type==='tool_result'&&b.tool_use_id===id))
     if(command==='active-tool') {
+      if(own.some(e=>blocks(e).some((b:any)=>b.type==='tool_use'&&b.name==='Bash'&&b.input?.command===arg&&b.input.run_in_background===true)))
+        throw new BackgroundSleep('agent ran the requested sleep in the background')
       const uses=own.flatMap(e=>blocks(e).filter((b:any)=>b.type==='tool_use'&&b.name==='Bash'&&b.input?.command===arg&&typeof b.id==='string')
         .map((b:any)=>({entry:e,id:b.id}))).filter(u=>results(u.id,u.entry.path).length===0)
       check(uses.length===1,'named Bash tool is not uniquely active')
@@ -864,10 +1202,21 @@ try {
       writeFileSync(arg2,JSON.stringify({path:e.path,uuid:e.value.uuid,offset:e.offset,id,at:e.at,observed_at,command:arg}))
       console.log('recorded: active tool '+JSON.stringify({id,at:e.at,observed_at}))
     } else {
-      let latestAll=all
-      const prove=(snapshot:BusyProofSnapshot)=>assertBusyProof(snapshot,Number(arg2),
-        ()=>auditReceipts({stateDir:state!,key:key!,shimLog:shim!,transcripts:transcriptFiles(root!),expectedCount:2},latestAll,adapters),
+      let latestAll=all, proofSeq=Number(arg2)
+      const prove=(snapshot:BusyProofSnapshot)=>{
+        const seq=workloadItem(snapshot.journal,Number(arg2)).seq
+        proofSeq=seq
+        const timing=snapshot.selected.busy_send_timing
+        if(timing!==undefined){
+          const intent=snapshot.journal.find(r=>r.kind==='submitted'&&r.seq===seq&&r.part===1)
+          const sends=shimSends(readShimLog(shim!)).filter(c=>shimCommand(c.words).verb==='send-keys'
+            &&callArgument(c,'--caller-uuid')===intent?.caller_uuid&&callArgument(c,'--delivery-request-id')===intent?.delivery_request_id)
+          check(sends.length>0&&sends.every(c=>callArgument(c,'--send-mode')===(timing==='after_turn'?'wait_turn':'steer_turn')), 'busy timing send mode differs from launched choice')
+        }
+        return assertBusyProof(snapshot,seq,
+        ()=>auditReceipts({stateDir:state!,key:key!,shimLog:shim!,transcripts:transcriptFiles(root!),expectedCount:Number(arg2),...receiptAuditMode()},latestAll,adapters),
         adapters.receiptTextMatches)
+      }
       const initial={selected:JSON.parse(readFileSync(arg,'utf8')),journal:j,own}
       let first=true
       const read=async()=>{
@@ -878,7 +1227,7 @@ try {
           readFileSync(join(state!,'server.log'),'utf8').split('\n'),latestAll).filter(e=>e.value?.isSidechain!==true)}
       }
       const result=command==='busy-proof-wait'
-        ? await pollBusyProof(read,prove,(snapshot,timing,error)=>emitBusyProofFailure(snapshot,Number(arg2),timing,error))
+        ? await pollBusyProof(read,prove,(snapshot,timing,error)=>emitBusyProofFailure(snapshot,proofSeq,timing,error))
         : prove(initial)
       console.log('recorded: busy take-in '+JSON.stringify(result))
     }
@@ -921,18 +1270,70 @@ try {
     const proof=assertSubagentProvenGone(token,read(arg2),read(arg3),'cscb_'+key)
     console.log('recorded: denied subagent request proven gone at turn end '+JSON.stringify(proof))
   } else if(command==='no-stuck') {
-    // No arguments keeps the earlier permission-hold proof strict. The second
-    // check reuses the very same recorded Deny and AD reads as its closeout proof.
-    let provenGoneAt: string | undefined
+    // Both checks enforce SR-16. The second also keeps the exact Deny/AD closeout proof.
+    let deniedDialog: { requestedAt: string; provenGoneAt: string } | undefined
     if(arg!==''||arg2!==''||arg3!=='') {
       const [click,request,row]=[arg,arg2,arg3].map(path=>JSON.parse(readFileSync(path,'utf8')))
-      provenGoneAt=assertSubagentProvenGone(denyClickToken(click,'cscb_'+key),request,row,'cscb_'+key).proven_gone_at
+      const proof=assertSubagentProvenGone(denyClickToken(click,'cscb_'+key),request,row,'cscb_'+key)
+      deniedDialog={requestedAt:request.requested_at,provenGoneAt:proof.proven_gone_at}
     }
-    assertNoStuck(readFileSync(join(state!,'server.log'),'utf8'),key!,provenGoneAt)
+    const {DELIVERY_STUCK_AFTER_MS}=await import(join(resolve(process.env.CSCB_PKG_DIR??'/test-repo/node_modules/claude-slack-channel-bots'),'src/delivery-constants.ts'))
+    const configPath=join(state!,'config.json')
+    const override=existsSync(configPath)?JSON.parse(readFileSync(configPath,'utf8')).test_timer_overrides?.delivery_stuck_after_ms:undefined
+    const threshold=override??DELIVERY_STUCK_AFTER_MS
+    check(Number.isSafeInteger(threshold)&&threshold>0,'invalid Delivery stuck threshold')
+    const records=existsSync(join(state!,'queue',`${key}.jsonl`))?cumulativeJournal():[]
+    assertNoStuck(readFileSync(join(state!,'server.log'),'utf8'),key!,threshold,records,deniedDialog)
   } else if(command==='mention-body') {
     const j=cumulativeJournal(), a=j.filter(r=>r.kind==='accepted'&&!r.compact), m=a.find(r=>r.text.includes('<!here>'))
     check(m,'mention not stored');const f=j.find(r=>r.kind==='fixed'&&r.seq===m.seq)
     check(f?.parts.join('').includes(`<@${arg}> <!here> &lt;b&gt; <https://example.com|link>`),'mention body lost another mention, here or markup')
+  } else if(command==='covered-lifecycle') {
+    const { AGENT_DELIVERY_TEMPLATE_NAMES } = await import(join(resolve(process.env.CSCB_PKG_DIR??'/test-repo/node_modules/claude-slack-channel-bots'), 'src/agent-director-client.ts'))
+    const before = JSON.parse(readFileSync(arg, 'utf8')), after = JSON.parse(readFileSync(arg2, 'utf8'))
+    if (before.fixture_wedged === true) before.fixture_wedge_evidence = coveredWedgeEvidence(readFileSync(join(state!, 'server.log'), 'utf8'), key!, before.fixture_observed_at_ms)
+    const proof = assertCoveredLifecycle(before, after, calls(), jsonLines(arg3), 'cscb_'+key, AGENT_DELIVERY_TEMPLATE_NAMES)
+    check(existsSync(after.jsonl_path), 'covered reconnect transcript missing')
+    console.log('recorded: covered lifecycle '+JSON.stringify(proof))
+  } else if(command==='delivery-launch' || command==='delivery-resume') {
+    const { AGENT_DELIVERY_TEMPLATE_NAMES } = await import(join(resolve(process.env.CSCB_PKG_DIR??'/test-repo/node_modules/claude-slack-channel-bots'), 'src/agent-director-client.ts'))
+    const before = JSON.parse(readFileSync(arg, 'utf8'))
+    const after = command === 'delivery-resume' ? JSON.parse(readFileSync(arg2, 'utf8')) : before
+    const delivery = command === 'delivery-resume' ? arg3 : arg2
+    const launch = command === 'delivery-resume'
+      ? assertDeliveryResume(before, after, calls(), 'cscb_'+key, delivery, AGENT_DELIVERY_TEMPLATE_NAMES, readFileSync(join(state!,'server.log'),'utf8'), arg4 || 'server-start')
+      : assertDeliveryLaunch(after, calls(), 'cscb_'+key, delivery, AGENT_DELIVERY_TEMPLATE_NAMES)
+    if (command === 'delivery-resume') check(typeof after.jsonl_path === 'string' && existsSync(after.jsonl_path), 'native resume transcript missing')
+    console.log('recorded: delivery lifecycle '+JSON.stringify({phase:command,delivery,instance_id:after.instance_id,
+      session_id:after.session_id,busy_send:after.busy_send,verb:shimCommand(launch.words).verb,at:launch.at}))
+  } else if(command==='resume-seed') {
+    const initial = JSON.parse(readFileSync(arg,'utf8')), row = JSON.parse(readFileSync(arg2,'utf8'))
+    assertCompletedResumeSeed(initial, row, await entries(), 'cscb_'+key, arg3)
+    check(existsSync(row.jsonl_path), 'native setup transcript missing')
+    console.log('recorded: unlabelled setup turn completed before resume')
+  } else if(command==='covered-answer') {
+    await confirmReceipts()
+    const row=JSON.parse(readFileSync(arg2,'utf8')), j=cumulativeJournal(), item=workloadItem(j,Number(arg))
+    check(row.instance_id==='cscb_'+key && row.busy_send==='covered' && row.session_id
+      && typeof row.jsonl_path==='string' && existsSync(row.jsonl_path), 'answer is not covered or lacks its transcript')
+    const fixed=j.find(r=>r.kind==='fixed'&&r.seq===item.seq), all=await entries()
+    check(fixed?.parts?.length>0,'covered answer has no fixed parts')
+    for (const [index,text] of fixed.parts.entries()) {
+      const delivered=j.filter(r=>r.kind==='delivered'&&r.seq===item.seq&&r.part===index+1)
+      check(delivered.length===1,'covered answer has no unique durable completion')
+      const takes=receiptTakes(all).filter(e=>e.kind==='covered-take-in'&&e.text===text&&e.path===row.jsonl_path&&e.value.sessionId===row.session_id
+        && durableCoveredReceipt(j,key!,delivered[0],e))
+      check(takes.length===1,'covered answer lacks bound native take-in and AD delivery receipt')
+      const take=takes[0]!, intent=j.find(r=>r.kind==='submitted'&&r.seq===item.seq&&r.part===index+1
+        &&r.delivery_request_id===delivered[0].receipt.uuid&&r.session_id===row.session_id)
+      check(intent && calls().some(c=>shimCommand(c.words).verb==='send-keys'&&callArgument(c,'--instance-id')===row.instance_id
+        &&['steer_turn', 'wait_turn'].includes(callArgument(c, '--send-mode') ?? '')&&callArgument(c,'--caller-uuid')===intent.caller_uuid
+        &&callArgument(c,'--delivery-request-id')===intent.delivery_request_id), 'covered answer has no identity-bound Busy Send call')
+      check(all.some(e=>e.path===take.path&&e.offset>take.offset&&e.at>=take.at&&e.value.type==='assistant'
+        &&e.value.sessionId===row.session_id&&e.value.isSidechain!==true&&!e.value.isApiErrorMessage&&['end_turn','stop_sequence'].includes(e.value.message?.stop_reason)
+        &&blocks(e).some(b=>b.type==='text'&&typeof b.text==='string'&&b.text.trim().length>0)), 'covered native answer not complete')
+    }
+    console.log('recorded: covered native completed answer '+JSON.stringify({ordinal:Number(arg),session_id:row.session_id}))
   } else if(command==='same-conversation-resume') {
     const [before,after] = [arg,arg2].map(path => JSON.parse(readFileSync(path,'utf8')))
     check(before?.instance_id==='cscb_'+key && after?.instance_id===before.instance_id, 'resume has the wrong AD instance')
@@ -974,25 +1375,57 @@ try {
     if(outcome==='own') console.log('recorded: memory own-note read '+JSON.stringify({key,...shown}))
     if(outcome==='denied') console.log('recorded: memory other-note read denied '+JSON.stringify({key,...shown,entries:all.length}))
   } else if(command==='first-launch') {
-    const c=calls(), start=Number(arg), s=c.filter(c=>c.at>=start&&c.words.includes('send-keys')&&c.words.includes('cscb_'+key))
-    const text=s.filter(c=>c.words.includes('--no-enter')&&c.words.includes('--text'))
-    const enter=s.filter(c=>c.words.includes('--key')&&c.words.includes('Enter'))
-    check(text.length>=1&&enter.length>=1,'fresh launch has no text/Enter attempt')
-    const j=cumulativeJournal(), item=j.find(r=>r.kind==='accepted'&&!r.compact&&r.received_at>=start), fixed=j.find(r=>r.kind==='fixed'&&r.seq===item?.seq)
-    check(fixed?.parts?.length===1&&text.every(t=>t.words[t.words.indexOf('--text')+1]===fixed.parts[0]),'fresh launch text does not match its first message')
-    check(!j.some(r=>r.kind==='sent'&&r.seq===item.seq&&r.send_kind==='enter'),'fresh launch needed an Enter-only recovery')
-    const waiting=assertFirstLaunchWaiting(firstWaiting(),j.filter(r=>r.kind==='sent'&&r.seq===item.seq),key!,start,text[0]!.at)
-    let pending:typeof text[number]|undefined
-    const pauses:number[]=[]
-    for(const send of s) {
-      if(text.includes(send)) pending=send
-      if(enter.includes(send)) {
-        check(pending,'fresh launch needed an Enter-only retry')
-        check(send.at-pending.at>=500,'text/Enter pause shorter than 0.5 seconds')
-        pauses.push(send.at-pending.at);pending=undefined
+    const { personaKey } = await import(join(resolve(process.env.CSCB_PKG_DIR??'/test-repo/node_modules/claude-slack-channel-bots'), 'src/persona-identity.ts'))
+    const config=JSON.parse(readFileSync(join(state!,'config.json'),'utf8'))
+    const delivery=config.personas.find((p:any)=>personaKey(p.name)===key)?.agent_delivery
+    check(delivery==='typed'||delivery==='busy_send','fresh launch has no configured delivery mode')
+    if(delivery==='busy_send') {
+      const start=Number(arg), j=cumulativeJournal()
+      const item=j.find(r=>r.kind==='accepted'&&!r.compact&&r.received_at>=start)
+      const fixed=j.find(r=>r.kind==='fixed'&&r.seq===item?.seq)
+      check(fixed?.parts?.length===1,'fresh launch has no single fixed message')
+      const intents=j.filter(r=>r.kind==='submitted'&&r.seq===item.seq&&r.part===1&&r.at>=start)
+      check(intents.length>0,'fresh launch has no durable Busy Send submission')
+      const completed=j.filter(r=>r.kind==='delivered'&&r.seq===item.seq&&r.part===1
+        &&r.receipt?.path==='agent-director:get-delivery'&&typeof r.receipt.uuid==='string')
+      check(completed.length===1,'fresh launch has no matching Busy Send completion')
+      const intent=intents.find(r=>r.delivery_request_id===completed[0].receipt.uuid)
+      check(intent,'fresh launch has no durable Busy Send submission for its completion')
+      const refused=(prior:any,index:number)=>j.some((r:any,i:number)=>r.kind==='refused'&&r.seq===item.seq
+        &&r.attempt===prior.attempt&&(r.part===undefined||r.part===prior.part)&&i>index&&i<j.indexOf(intent))
+      check(intents.every(prior=>prior===intent||refused(prior,j.indexOf(prior))),
+        'fresh launch has an unrefused orphan Busy Send intent')
+      check(!j.some(r=>r.kind==='refused'&&r.seq===item.seq&&r.attempt===intent.attempt
+        &&(r.part===undefined||r.part===intent.part)),'fresh launch completed a refused Busy Send intent')
+      check(intent.instance_id==='cscb_'+key && typeof intent.session_id==='string'&&intent.session_id.length>0
+        && typeof intent.caller_uuid==='string'&&intent.caller_uuid.length>0
+        && typeof intent.delivery_request_id==='string'&&intent.delivery_request_id.length>0
+        && calls().some(c=>c.at>=start&&shimCommand(c.words).verb==='send-keys'
+          &&callArgument(c,'--instance-id')===intent.instance_id&&['steer_turn', 'wait_turn'].includes(callArgument(c, '--send-mode') ?? '')
+          &&callArgument(c,'--caller-uuid')===intent.caller_uuid&&callArgument(c,'--delivery-request-id')===intent.delivery_request_id
+          &&callArgument(c,'--text')===fixed.parts[0]),'fresh launch has no identity-bound Busy Send call')
+      console.log('recorded: fresh-launch Busy Send '+JSON.stringify({submissions:intents.length}))
+    } else {
+      const c=calls(), start=Number(arg), s=c.filter(c=>c.at>=start&&c.words.includes('send-keys')&&c.words.includes('cscb_'+key))
+      const text=s.filter(c=>c.words.includes('--no-enter')&&c.words.includes('--text'))
+      const enter=s.filter(c=>c.words.includes('--key')&&c.words.includes('Enter'))
+      check(text.length>=1&&enter.length>=1,'fresh launch has no text/Enter attempt')
+      const j=cumulativeJournal(), item=j.find(r=>r.kind==='accepted'&&!r.compact&&r.received_at>=start), fixed=j.find(r=>r.kind==='fixed'&&r.seq===item?.seq)
+      check(fixed?.parts?.length===1&&text.every(t=>t.words[t.words.indexOf('--text')+1]===fixed.parts[0]),'fresh launch text does not match its first message')
+      check(!j.some(r=>r.kind==='sent'&&r.seq===item.seq&&r.send_kind==='enter'),'fresh launch needed an Enter-only recovery')
+      const waiting=assertFirstLaunchWaiting(firstWaiting(),j.filter(r=>r.kind==='sent'&&r.seq===item.seq),key!,start,text[0]!.at)
+      let pending:typeof text[number]|undefined
+      const pauses:number[]=[]
+      for(const send of s) {
+        if(text.includes(send)) pending=send
+        if(enter.includes(send)) {
+          check(pending,'fresh launch needed an Enter-only retry')
+          check(send.at-pending.at>=500,'text/Enter pause shorter than 0.5 seconds')
+          pauses.push(send.at-pending.at);pending=undefined
+        }
       }
+      console.log('recorded: fresh-launch timing '+JSON.stringify({after_waiting_ms:text[0]!.at-waiting.at,enter_ms:pauses,text_attempts:text.length,duplicate_text_attempts:text.length-1}))
     }
-    console.log('recorded: fresh-launch timing '+JSON.stringify({after_waiting_ms:text[0]!.at-waiting.at,enter_ms:pauses,text_attempts:text.length,duplicate_text_attempts:text.length-1}))
   } else if(command==='posts') {
     const posts=jsonLines(arg).filter(r=>r.event==='api'&&r.method==='chat.postMessage')
     const wanted=JSON.parse(readFileSync(arg2,'utf8'))
@@ -1037,6 +1470,12 @@ try {
     check(found,'no JSON read-back for this case')
   } else if(command==='selfcheck') {
     const dir=join(state!,'receipt-controls');mkdirSync(join(dir,'queue'),{recursive:true})
+    // These first-launch controls exercise the Typed text/Enter path.
+    writeFileSync(join(dir,'config.json'),JSON.stringify({personas:[{
+      name:'control',agent: 'claude',agent_delivery:'typed',credentials_file:join(dir,'control-credentials.json'),
+      working_directory:dir,channels:[{id:'C0CONTROL1',delivery:'all'}],
+      dm:{enabled:false},permission_prompts:'C0CONTROL1',
+    }]}))
     const adapters=await packedReceiptAdapters(), transcript=join(dir,'session-control.jsonl'), log=join(dir,'shim.log')
     const texts=['<channel>one</channel>','<channel>two</channel>']
     // These are deliberately synthetic harness controls, never evidence for
@@ -1115,10 +1554,11 @@ try {
       'Enter-only recovery passed without the injected missed Enter')
     console.log('recorded: Enter-only recovery accepts duplicate text and requires the swallowed Enter')
     const invoke=(name:string,...args:string[])=>Bun.spawnSync([process.execPath,import.meta.path,name,dir,'control',log,dir,...args])
-    const expectControl=(name:string,run:()=>ReturnType<typeof invoke>,reason?:string)=>{
+    const expectControl=(name:string,run:()=>ReturnType<typeof invoke>,reason?:string,exitCode=1)=>{
       const result=run(), error=Buffer.from(result.stderr).toString()
-      // A rejection is a terminal verdict (1), never receipts pending.
-      check(reason?result.exitCode===1&&error.includes(reason):result.exitCode===0,`${name} control failed: ${error}`)
+      // Rejections use 1 unless explicitly testing a distinct terminal code;
+      // neither is receipts pending.
+      check(reason?result.exitCode===exitCode&&error.includes(reason):result.exitCode===0,`${name} control failed: ${error}`)
       console.log(`recorded: ${reason?'rejected':'passed'} ${name}`)
     }
     const downDir=join(dir,'down'), downRow=join(downDir,'row.json'), downLog=join(downDir,'shim.log')
@@ -1271,6 +1711,35 @@ try {
       const lines=texts.flatMap((_,i)=>[diagnostic('message-received',i,i===1?afterCheckpoint(4000):base+1000),diagnostic('message-delivered',i,i===1?afterCheckpoint(takeAt+1000):base+20000)])
       write(j,events as typeof originalTakes,[base+2000,afterCheckpoint(22000)],lines)
     }
+    writeBusy('active')
+    const addBackground=(command:string,patch:Record<string,unknown>={})=>{
+      const rows=jsonLines(transcript)
+      rows.push({...tool,...patch,uuid:'background-sleep-use',message:{...tool.message,content:[{type:'tool_use',id:'background-sleep-id',name:'Bash',input:{command,run_in_background:true}}]}})
+      // Background Bash returns immediately; a result must not hide this
+      // terminal choice from the observer (decision 37).
+      rows.push({...result,...patch,uuid:'background-sleep-result',message:{...result.message,content:[{type:'tool_result',tool_use_id:'background-sleep-id',content:'background task started'}]}})
+      writeFileSync(transcript,rows.map(r=>JSON.stringify(r)).join('\n')+'\n')
+    }
+    addBackground('sleep 20')
+    expectControl('background named sleep is terminal',()=>invoke('active-tool','sleep 20',checkpoint),'agent ran the requested sleep in the background',BACKGROUND_SLEEP_EXIT)
+    writeFileSync(transcript,jsonLines(transcript).filter(e=>e.uuid!=='sleep-use').map(e=>JSON.stringify(e)).join('\n')+'\n')
+    expectControl('completed background named sleep is terminal',()=>invoke('active-tool','sleep 20',checkpoint),'agent ran the requested sleep in the background',BACKGROUND_SLEEP_EXIT)
+    const backgroundRows=jsonLines(transcript)
+    backgroundRows.push(entry('assistant','background-final',24000,{role:'assistant',content:[{type:'text',text:'background sleep finished'}],stop_reason:'end_turn'}))
+    writeFileSync(transcript,backgroundRows.map(e=>JSON.stringify(e)).join('\n')+'\n')
+    expectControl('completed background stays terminal after final text',()=>invoke('active-tool','sleep 20',checkpoint),'agent ran the requested sleep in the background',BACKGROUND_SLEEP_EXIT)
+    check(!existsSync(checkpoint),'background sleep wrote a checkpoint')
+    writeBusy('active');addBackground('sleep 19')
+    expectControl('background different command leaves foreground sleep active',()=>invoke('active-tool','sleep 20',checkpoint))
+    writeBusy('active');addBackground('sleep 20',{isSidechain:true})
+    expectControl('sidechain background leaves foreground sleep active',()=>invoke('active-tool','sleep 20',checkpoint))
+    writeBusy('active');addBackground('sleep 20',{sessionId:'foreign-session'})
+    const foreignBackground=join(dir,'foreign-session.jsonl'), mixedBackground=jsonLines(transcript)
+    const isForeignBackground=(e:any)=>e.sessionId==='foreign-session'
+    writeFileSync(foreignBackground,mixedBackground.filter(isForeignBackground).map(e=>JSON.stringify(e)).join('\n')+'\n')
+    writeFileSync(transcript,mixedBackground.filter(e=>!isForeignBackground(e)).map(e=>JSON.stringify(e)).join('\n')+'\n')
+    expectControl('foreign persona background leaves foreground sleep active',()=>invoke('active-tool','sleep 20',checkpoint))
+    rmSync(foreignBackground)
     writeBusy('active')
     expectControl('active named sleep',()=>invoke('active-tool','sleep 20',checkpoint))
     // Keep the actual checkpoint produced by the precondition. The following
@@ -1425,7 +1894,7 @@ try {
       console.log('recorded: reconnect-proof AD calls ' + JSON.stringify(reconnectCallEvidence(calls(), key, Number(arg2))))
     } catch { console.log('recorded: reconnect-proof AD calls unavailable') }
   }
-  console.error('real-case-assertions: '+(error instanceof Error?error.message:'unknown'));process.exit(error instanceof ReceiptsPending?RECEIPTS_PENDING_EXIT:1)
+  console.error('real-case-assertions: '+(error instanceof Error?error.message:'unknown'));process.exit(error instanceof ReceiptsPending?RECEIPTS_PENDING_EXIT:error instanceof BackgroundSleep?BACKGROUND_SLEEP_EXIT:1)
 }
 
 }

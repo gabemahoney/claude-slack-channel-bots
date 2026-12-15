@@ -1,6 +1,8 @@
 # Per-persona delivery model
 
-CSCB relies on agent-director (AD) for agent state and does not parse an agent's TUI. Delivery, recovery Enter and reconnect require fresh AD `waiting` plus the existing persona, lifecycle, latch, hold, marker, relay and typing-gate guards. Normal delivery text and retypes also require connected MCP; recovery Enter may run while MCP is disconnected. Pane text, native transcript idle/turn ordering and compaction markers are not model observations. Exact own-message transcript receipts confirm delivery; successful key calls do not.
+This model covers Typed delivery. CSCB relies on agent-director (AD) for agent state and does not parse an agent's TUI. Typed delivery, recovery Enter and reconnect require fresh AD `waiting` plus the existing persona, lifecycle, latch, hold, marker, relay and typing-gate guards. Normal delivery text and retypes also require connected MCP; recovery Enter may run while MCP is disconnected. Pane text, native transcript idle/turn ordering and compaction markers are not model observations. Exact own-message transcript receipts confirm delivery; successful key calls do not.
+
+Covered Busy Send custody has a separate SR-15 Formal Model: Model Doc `t1.ozt.ae`, `artifacts/BusySendBursts.tla`, with its reductions, configurations and results retained beside it in that ticket. Consult that record for current checker evidence; this README makes no covered-path property-pass claim. `PersonaDelivery.tla` and its `OneInFlight` invariant prove no multi-Pair covered behavior.
 
 ## Files and evidence
 
@@ -23,7 +25,7 @@ CSCB relies on agent-director (AD) for agent state and does not parse an agent's
 
 ## State and decision map
 
-One persona owns a durable ordered queue, one active delivery target, a typing gate, timers, authoritative AD observations and exact own-message receipt facts. Personas are independent. The runtime map is in [architecture.md](../../docs/architecture.md#delivery-model-code-map). `delivery-policy.ts` exposes the pure engine/gate vocabulary; conformance renders explicit AD and receipt observations and checks production decisions.
+In the Typed path modeled here, one persona owns a durable ordered queue, one active delivery target, a typing gate, timers, authoritative AD observations and exact own-message receipt facts. Personas are independent. The runtime map is in [architecture.md](../../docs/architecture.md#delivery-model-code-map). `delivery-policy.ts` exposes the pure engine/gate vocabulary; conformance renders explicit AD and receipt observations and checks production decisions.
 
 An unconfirmed durable own send becomes eligible for a persisted recovery Enter after normal backoff and fresh AD waiting. Its durable attempt identity is retained; the volatile completion identity prevents repeating that recovery step within the same live engine. Enter is followed by a receipt wait, then full retype only while confirmation remains absent. Recovery precedes disconnected reconnect. Server restart forgets volatile identity, never durable accepted work. Refusals retain queued work and existing backoff.
 
@@ -35,7 +37,7 @@ Reconnect records input intent before text. Partial or uncertain input resumes w
 
 `MaxMemoryHolds` and `MaxPostHolds` bound which items may enter through `Accept` as `slack-hold` or `slack-post-hold`. Their durable commit acknowledges storage while keeping the reply outside deliverable work. `st.p.held` contains unresolved Memory Holds (parked Post Holds included), `st.p.posted` unresolved Post Holds and `st.p.withdrawn` withdrawn holds. `WithHolds` maps these into production `DeliveryPolicyKnowledge.holds`; `KnowledgeOf`, `HeadPair` and the model’s target choice map to `selectDeliveryTarget` in `src/delivery-policy.ts`.
 
-Memory Holds are passed while unresolved; a release makes the original sequence position eligible, after any already in-flight item finishes. Post Holds block their own position and everything behind it. The `ResolveMemoryHold` action records either transition `ResolveMemoryHold` (Memory Hold release or withdrawal) or `ResolvePostHold` (Post Hold release, withdrawal or parking into the Memory Hold set). These map to `memory-holds.ts` / `post-holds.ts` and the queue’s `resolveHolds`; resolution cannot overtake a pending send append or compaction rename. Start and same-run bring-up release unresolved unparked Post Holds; parked ones retain Memory Hold behavior.
+Memory Holds are passed while unresolved; in the Typed path a release makes the original sequence position eligible after any already in-flight item finishes. In covered delivery, outside this model, the released item is handed over after every item already in agent-director, in Pair acceptance order (SR-15). Post Holds block their own position and everything behind it. The `ResolveMemoryHold` action records either transition `ResolveMemoryHold` (Memory Hold release or withdrawal) or `ResolvePostHold` (Post Hold release, withdrawal or parking into the Memory Hold set). These map to `memory-holds.ts` / `post-holds.ts` and the queue’s `resolveHolds`; resolution cannot overtake a pending send append or compaction rename. Start and same-run bring-up release unresolved unparked Post Holds; parked ones retain Memory Hold behavior.
 
 ### Operator abandonment outside the model
 
@@ -105,7 +107,7 @@ python3 -B tests/test-helpers/delivery-local-evidence.py
 bun test tests/delivery-model-verdict.test.ts tests/delivery-model-conformance.test.ts
 ```
 
-The verdict suite uses disposable synthetic evidence and an injected scheduler. It checks missing, empty, malformed, incomplete and stale certificates, changed input bytes, wrong targets and tampered proof artifacts. The conformance suite checks the retained local proof and runtime replay independently.
+The verdict suite validates the original local corpus once and its relocated copy against the same expected summary, retaining the repository-write guard. It also uses disposable synthetic evidence and an injected scheduler to check missing, empty, malformed, incomplete and stale certificates, changed input bytes, wrong targets and tampered proof artifacts. The conformance suite checks the coverage inventory and replays every frozen state through production decisions, retaining its mutation controls.
 
 For a separately authorized fresh local checker run, select a new directory under ignored `spec/tla/ci/.runs/` and an absolute Java executable. For example:
 

@@ -1,15 +1,21 @@
+import { isSupportedPersona, type Persona, type PersonaConfig } from '../src/config.ts'
+import { setDeliveryPersonaLookup, inspectPersonaUpgrade, setSystemPromptPreparer, restartCapReachedNoticeText, setPersonaEligibilityQuery, _resetConfigDirFs, _resetConfiguredPersonaQuery, _resetFindMissingMemo, _resetInFlightLaunches, _resetNotConnectedEpisodes, _resetNow, _resetSpawnHomeDir, _setConfigDirFs, _setNow, _setSpawnHomeDir, applyOwnRowStatusStep, carriedDeadEvidenceOf, checkLaunchConfigDir, DEAD_EVIDENCE_VOIDED_BY_ROW_NOT_INTERACTIVE, DEAD_SESSION_CAUSE_ROW_READ_FINISHED, deadEvidenceVoidedLine, ESCALATE_DEAD_EVIDENCE, ESCALATE_DEAD_VERDICTS, FIND_MISSING_MEMO_TTL_MS, forgetLaunchCalls, isLaunchInFlight, isLiveRowSequenceRunning, launchSession as launchPersonaSession, notifyRestartCapReached, PROMPT_ROW_STATES, readPersonaOwnRow, RESUME_READ_NO_ROW, resumedLaunchFailedLine, resumeEndedUnreportedLine, sequenceLaunchAtCapLine, setConfigDirUnresolvableHook, setConfiguredPersonaQuery, setConflictLatch, setSessionNotifier, spawnForPersona, uncoveredPendingRowLine, UNREPORTED_RESUME_FALLBACK_AFTER, unreportedResumeFallbackLine, type CarriedDeadEvidence, type ConfigDirUnresolvableHook, type DeadEvidenceSource, type EscalateDeadVerdict, type OwnRowReadSite } from '../src/session-manager.ts'
+import { requireSupportedPersona, makeMultiPersonaConfig } from './test-helpers/persona-config.ts'
 import { SERVER_POST_METADATA } from './test-helpers/server-post.ts'
 import { REPLY_TOOL_PREALLOWED_LABEL } from '../src/reply-reminder.ts'
 import { cannedReadPaneResult } from './test-helpers/ad-results.ts'
 import { useImmediateTypingLifecycle } from './test-helpers/legacy-typing.ts'
 import { CLAUDE_PROFILE, CODEX_PROFILE, agentProfileFor, type SupportedAgent } from '../src/agent-profiles.ts'
 import { observeRunningAgentRow, runningAgentProfileOf, _resetRunningAgents } from '../src/running-agent.ts'
-import { agentSwitchFreshStartLine, agentUnreadableDeferLine } from '../src/live-row-sequence.ts'
+import { agentSwitchFreshStartLine, agentUnreadableDeferLine, LIVE_ROW_LAUNCH_REASON_KEEPS_CONVERSATION, LIVE_ROW_LAUNCH_RESUME, LIVE_ROW_LAUNCH_REUSE, LIVE_ROW_NOT_LAUNCHED_CAPPED, LIVE_ROW_OUTCOME_LAUNCHED, LIVE_ROW_OUTCOME_NOT_LAUNCHED, LIVE_ROW_SEQUENCE_ENTRY_GET, LIVE_ROW_SEQUENCE_SITE, liveRowSequenceStartLine } from '../src/live-row-sequence.ts'
 import { createLaunchPromptPreparer } from '../src/bot-system-prompt.ts'
 import { botMcpUrl, botMcpUrlLabelValue } from '../src/bot-mcp-url.ts'
-import { inspectPersonaUpgrade, setSystemPromptPreparer } from '../src/session-manager.ts'
-import { restartCapReachedNoticeText } from '../src/session-manager.ts'
 import { IDLE_PANE } from './test-helpers/working-row-panes.ts'
+import { createDeliveryLifecycle } from '../src/delivery-lifecycle.ts'
+import { _setDeliveryLifecycle, _buildIsSessionAliveAdapter, _buildKillSessionAdapter, _buildReconnectSessionAdapter, deferPendingRow, deferringPendingRowLine, LIVENESS_STATUS_SITE } from '../src/server.ts'
+import { getSessionByPersona, registerSession, unregisterSession } from '../src/registry.ts'
+import { makeSessionServer, makeTransport } from './test-helpers/persona-routing-harness.ts'
+import { ENTER_DELAY_MS, TYPED_RECONNECT_CONFIRM_MS, TYPED_RECONNECT_POLL_MS } from '../src/delivery-constants.ts'
 useImmediateTypingLifecycle()
 /**
  * restart.test.ts — Tests for auto-restart scheduling logic.
@@ -18,21 +24,25 @@ useImmediateTypingLifecycle()
  */
 
 import type { Client, FindMissingParams, KillParams, ReadPaneParams, ResumeParams, SendKeysParams, SpawnParams, SpawnResult, StatusParams, StatusResult } from 'agent-director'
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { AD_ERROR_CLASS_UNAVAILABLE, AD_ERROR_CLASS_UNCLASSIFIED, CSCB_UNKNOWN_ERROR_NAME } from '../src/ad-error-class.ts'
 import { installAdVersionRecheck, RECHECK_OUTCOME_PASS, RECHECK_OUTCOME_STOP, resetAdVersionRecheckForTests } from '../src/ad-version-gate.ts'
 import {
+  getClient,
   resetClientForTests,
   setClientForTests,
 } from '../src/agent-director-client.ts'
 import {
   _resetBackoffState,
   getFailureCount,
+  forgetFailures,
   isAtCap,
+  nextBackoffDelay,
   recordFailure,
+  shouldNotifyCap,
 } from '../src/backoff.ts'
 import {
   describeKillOutcome,
@@ -45,7 +55,6 @@ import {
   killOutcomeOf,
   type KillOutcome,
 } from '../src/checked-kill.ts'
-import type { Persona, PersonaConfig } from '../src/config.ts'
 import {
   conflictNoticeText,
   createConflictLatch,
@@ -60,17 +69,6 @@ import {
 import { _resetHealthCheckState, _runHealthCheckTickForTest, healthCheckAtCapSkipLine, initHealthCheck } from '../src/health-check.ts'
 import { createInvalidFlagsHold, INVALID_FLAGS_HOLD_LOG_PREFIX, type InvalidFlagsHold } from '../src/invalid-flags-hold.ts'
 import { KILL_FAILURE_ROUTE_NOT_CONFIGURED, KILL_FAILURE_VERSION_ORDINARY, PERSONA_KILL_FAILED_LABEL } from '../src/kill-failure-alert.ts'
-import {
-  LIVE_ROW_LAUNCH_REASON_KEEPS_CONVERSATION,
-  LIVE_ROW_LAUNCH_RESUME,
-  LIVE_ROW_LAUNCH_REUSE,
-  LIVE_ROW_NOT_LAUNCHED_CAPPED,
-  LIVE_ROW_OUTCOME_LAUNCHED,
-  LIVE_ROW_OUTCOME_NOT_LAUNCHED,
-  LIVE_ROW_SEQUENCE_ENTRY_GET,
-  LIVE_ROW_SEQUENCE_SITE,
-  liveRowSequenceStartLine
-} from '../src/live-row-sequence.ts'
 import {
   AGENT_DIRECTOR_PENDING_STATE,
   LIVENESS_DEAD_ROW_ENDED,
@@ -126,6 +124,7 @@ import {
   cleanExitLoopGuardLine,
   cleanExitRelaunchLine,
   holdRestartActive,
+  HUMAN_TRIGGER_DELAY_CEILING,
   initRestart,
   isRestartPendingOrActive,
   KILL_SESSION_NOT_KILLED_GUARD,
@@ -187,8 +186,6 @@ import {
   type RestartWorkOutcome,
   type SlowRecoveryOtherReason,
 } from '../src/restart.ts'
-import { _buildIsSessionAliveAdapter, _buildKillSessionAdapter, _buildReconnectSessionAdapter, deferPendingRow, deferringPendingRowLine, LIVENESS_STATUS_SITE } from '../src/server.ts'
-import { _resetConfigDirFs, _resetConfiguredPersonaQuery, _resetFindMissingMemo, _resetInFlightLaunches, _resetNotConnectedEpisodes, _resetNow, _resetSpawnHomeDir, _setConfigDirFs, _setNow, _setSpawnHomeDir, applyOwnRowStatusStep, carriedDeadEvidenceOf, checkLaunchConfigDir, DEAD_EVIDENCE_VOIDED_BY_ROW_NOT_INTERACTIVE, DEAD_SESSION_CAUSE_ROW_READ_FINISHED, deadEvidenceVoidedLine, ESCALATE_DEAD_EVIDENCE, ESCALATE_DEAD_VERDICTS, FIND_MISSING_MEMO_TTL_MS, forgetLaunchCalls, isLaunchInFlight, isLiveRowSequenceRunning, launchSession as launchPersonaSession, notifyRestartCapReached, PROMPT_ROW_STATES, readPersonaOwnRow, RESUME_READ_NO_ROW, resumedLaunchFailedLine, resumeEndedUnreportedLine, sequenceLaunchAtCapLine, setConfigDirUnresolvableHook, setConfiguredPersonaQuery, setConflictLatch, setSessionNotifier, spawnForPersona, uncoveredPendingRowLine, UNREPORTED_RESUME_FALLBACK_AFTER, unreportedResumeFallbackLine, type CarriedDeadEvidence, type ConfigDirUnresolvableHook, type DeadEvidenceSource, type EscalateDeadVerdict, type OwnRowReadSite } from '../src/session-manager.ts'
 import {
   createSlowRecoveryTracker,
   SLOW_RECOVERY_POST_THRESHOLD,
@@ -252,7 +249,7 @@ import {
   type StubSpawnResult,
   type UnavailableForm
 } from './test-helpers/agent-director-stub.ts'
-import { OLD_AD_VERSION, PHASE1_RC_VERSION } from './test-helpers/agent-director-versions.ts'
+import { OLD_AD_VERSION, AGENT_DELIVERY_VERSION } from './test-helpers/agent-director-versions.ts'
 import {
   launchStartRecord,
   NO_LAUNCH_START_FORM_NAMES,
@@ -268,7 +265,6 @@ import { DEAD_EVIDENCE_OF } from './test-helpers/dead-evidence.ts'
 import { createFakeClock, type FakeClock } from './test-helpers/fake-clock.ts'
 import { lineParts } from './test-helpers/line-parts.ts'
 import { beginApplyHold } from './test-helpers/old-life.ts'
-import { makeMultiPersonaConfig } from './test-helpers/persona-config.ts'
 import { makeConnectionHarness, type ConnectionHarness } from './test-helpers/persona-connection-harness.ts'
 import { makeNotifierHarness, type NotifierHarness } from './test-helpers/persona-notifier.ts'
 import {
@@ -296,6 +292,31 @@ import {
 import { observeLaunchCalls } from './test-helpers/launch-calls.ts'
 import { stubOpenedDmId, type StubWebMethod } from './test-helpers/slack-stub.ts'
 
+const reconnectFixtureRegistrations = new Set<string>()
+/** Register only the named positive control's fresh connection at accepted Enter. */
+function connectRestartOnEnter(key: string, cwd: string): void {
+  const client = getClient()
+  const sendKeys = client.sendKeys.bind(client)
+  client.sendKeys = async params => {
+    const result = await sendKeys(params)
+    if (params.instance_id === personaInstanceId(key) && params.key === 'Enter') {
+      reconnectFixtureRegistrations.add(key)
+      registerSession(cwd, key, makeTransport(`restart-fixture-${key}`), makeSessionServer([]))
+    }
+    return result
+  }
+}
+afterEach(() => {
+  for (const key of reconnectFixtureRegistrations) unregisterSession(key)
+  reconnectFixtureRegistrations.clear()
+})
+
+
+/** Bind the fixture's live applied authority separately from launch arguments. */
+function installAppliedLookup(getConfig: () => PersonaConfig, isApplied: (key: string) => boolean = () => true): void {
+  setDeliveryPersonaLookup(key => isApplied(key) ? getConfig().personas.filter(isSupportedPersona).find(p => p.key === key) : undefined, getConfig)
+}
+afterEach(() => setDeliveryPersonaLookup(() => undefined))
 
 function makeStubClient(options: Parameters<typeof makeBaseStubClient>[0] = {}) {
   return makeBaseStubClient({ readPaneResults: [cannedReadPaneResult(IDLE_PANE)], ...options })
@@ -817,6 +838,154 @@ afterEach(() => {
 })
 
 // ---------------------------------------------------------------------------
+// Restart timers follow the guide's short-real-timer exception. Only the
+// history clock is virtual; human-clamp arming is recorded synchronously.
+describe('session-connected restart cancellation (b.a4b)', () => {
+  const KEY = 'persona_connected'
+  const OTHER = 'persona_other'
+  const BASE_S = 60
+  let clock: FakeClock
+  let lines: string[]
+  let spies: Array<{ mockRestore(): void }>
+
+  beforeEach(() => {
+    clock = createFakeClock()
+    lines = []
+    spies = [
+      spyOn(console, 'error').mockImplementation((...args) => { lines.push(args.map(String).join(' ')) }),
+    ]
+    _setRestartNow(clock.now)
+    _setCleanExitRelaunchDelay(FAST_DELAY_S / 2)
+  })
+  afterEach(() => {
+    try {
+      _resetRestartState()
+      assertNoLeak(lines)
+    } finally { for (const spy of spies.reverse()) spy.mockRestore() }
+  })
+  const cancels = () => lines.filter(line => line.startsWith('[slack] Cancelled restart timer'))
+
+  test.each([false, true])('cancels a pending schedule (human-clamped=%s) and its check exactly once, leaving the other persona alone', async humanTrigger => {
+    const opts = { restartDelay: FAST_DELAY_S, isSessionAliveResult: LIVENESS_READING_LIVE, isSessionConnectedResult: true }
+    const deps = makeDeps(opts)
+    initRestart(deps)
+    scheduleRestart(OTHER, '/cwd/other')
+    if (humanTrigger) {
+      opts.restartDelay = BASE_S
+      const delays: number[] = []
+      const timer = spyOn(globalThis, 'setTimeout').mockImplementation(((_callback: unknown, delay: number) => {
+        delays.push(delay)
+        return 0
+      }) as unknown as typeof setTimeout)
+      try { scheduleRestart(KEY, '/cwd/connected', undefined, { humanTrigger: true }) }
+      finally { timer.mockRestore() }
+      expect(delays).toEqual([HUMAN_TRIGGER_DELAY_CEILING * 1000])
+    } else scheduleRestart(KEY, '/cwd/connected')
+    expect(isRestartPendingOrActive(KEY)).toBe(true)
+    expect(cancelRestartTimer(KEY, { reason: 'session-connected' })).toBe(true)
+    expect(isRestartPendingOrActive(KEY)).toBe(false)
+    expect(isRestartPendingOrActive(OTHER)).toBe(true)
+    expect(cancelRestartTimer(KEY, { reason: 'session-connected' })).toBe(false)
+    expect(cancelRestartTimer('never-scheduled', { reason: 'session-connected' })).toBe(false)
+    expect(cancels()).toEqual([`[slack] Cancelled restart timer for persona=${KEY}`])
+    await Bun.sleep(WAIT_MS)
+    expect(deps.isSessionAliveCalls).toEqual([OTHER, OTHER])
+    expect(deps.reconnectSessionCalls).toEqual([])
+    expect(deps.launchSessionCalls).toEqual([])
+    expect(deps.killSessionCalls).toEqual([])
+    expect(cancels()).toHaveLength(1)
+    expect(isRestartPendingOrActive(OTHER)).toBe(false)
+  })
+
+  test('retains the failure count and cap-notified latch; teardown still forgets them through its separate accounting reset', () => {
+    initRestart(makeDeps({ restartDelay: BASE_S }))
+    for (let n = 0; n < RESTART_FAILURE_CAP; n++) recordFailure(KEY)
+    expect(shouldNotifyCap(KEY, RESTART_FAILURE_CAP)).toBe(true)
+    scheduleRestart(KEY, '/cwd/connected')
+    expect(cancelRestartTimer(KEY, { reason: 'session-connected' })).toBe(true)
+    expect(getFailureCount(KEY)).toBe(RESTART_FAILURE_CAP)
+    expect(isAtCap(KEY, RESTART_FAILURE_CAP)).toBe(true)
+    expect(shouldNotifyCap(KEY, RESTART_FAILURE_CAP)).toBe(false)
+    expect(cancelRestartTimer(KEY)).toBe(false)
+    expect(getFailureCount(KEY)).toBe(RESTART_FAILURE_CAP)
+    forgetFailures(KEY) // Production teardown owns this separate reset.
+    expect(getFailureCount(KEY)).toBe(0)
+    expect(isAtCap(KEY, RESTART_FAILURE_CAP)).toBe(false)
+    for (let n = 0; n < RESTART_FAILURE_CAP; n++) recordFailure(KEY)
+    expect(shouldNotifyCap(KEY, RESTART_FAILURE_CAP)).toBe(true)
+  })
+
+  test('retains clean-exit relaunch history at connect, while default teardown cancellation resets the loop guard', async () => {
+    const deps = makeDeps({ restartDelay: BASE_S, isSessionAliveResult: LIVENESS_READING_DEAD_ENDED })
+    initRestart(deps)
+    scheduleRestart(KEY, '/cwd/connected')
+    await Bun.sleep(WAIT_MS)
+    expect(deps.launchSessionCalls.map(call => call.key)).toEqual([KEY])
+    scheduleRestart(KEY, '/cwd/connected')
+    expect(isRestartPendingOrActive(KEY)).toBe(true)
+    expect(cancelRestartTimer(KEY, { reason: 'session-connected' })).toBe(true)
+    scheduleRestart(KEY, '/cwd/connected')
+    expect(lines.filter(line => line === cleanExitLoopGuardLine(KEY, 0, BASE_S, BASE_S))).toHaveLength(2)
+    await Bun.sleep(WAIT_MS)
+    expect(deps.isSessionAliveCalls).toEqual([KEY, KEY])
+    expect(deps.launchSessionCalls.map(call => call.key)).toEqual([KEY])
+    expect(cancelRestartTimer(KEY)).toBe(true)
+    scheduleRestart(KEY, '/cwd/connected')
+    await Bun.sleep(WAIT_MS)
+    expect(deps.launchSessionCalls.map(call => call.key)).toEqual([KEY, KEY])
+    expect(isRestartPendingOrActive(KEY)).toBe(false)
+  })
+
+  test('invalidates a clean-exit probe that was awaiting liveness when the session connected', async () => {
+    const probe = Promise.withResolvers<LivenessReading>()
+    const entered = Promise.withResolvers<void>()
+    const deps = makeDeps({ restartDelay: BASE_S })
+    deps.isSessionAlive = async key => { deps.isSessionAliveCalls.push(key); entered.resolve(); return probe.promise }
+    initRestart(deps)
+    scheduleRestart(KEY, '/cwd/connected')
+    await entered.promise
+    expect(cancelRestartTimer(KEY, { reason: 'session-connected' })).toBe(true)
+    probe.resolve(LIVENESS_READING_DEAD_ENDED)
+    await Bun.sleep(WAIT_MS)
+    expect(deps.isSessionAliveCalls).toEqual([KEY])
+    expect(deps.launchSessionCalls).toEqual([])
+    expect(deps.reconnectSessionCalls).toEqual([])
+    expect(isRestartPendingOrActive(KEY)).toBe(false)
+  })
+
+  test.each(['active', 'serializer-queued'] as const)('leaves already-fired %s work active; its connected-session skip still prevents reconnect/launch', async mode => {
+    const hold = Promise.withResolvers<void>()
+    const entered = Promise.withResolvers<void>()
+    const opts: DepsOpts = { restartDelay: FAST_DELAY_S, isSessionAliveResult: LIVENESS_READING_LIVE }
+    const deps = makeDeps(opts)
+    let blocked: Promise<unknown> = Promise.resolve()
+    if (mode === 'serializer-queued') {
+      const serializer = createPersonaSerializer()
+      deps.serialize = serializer.run
+      blocked = serializer.run(KEY, async () => { entered.resolve(); await hold.promise })
+    } else {
+      const read = deps.isSessionAlive
+      deps.isSessionAlive = async key => { entered.resolve(); await hold.promise; return read(key) }
+    }
+    initRestart(deps)
+    scheduleRestart(KEY, '/cwd/connected', undefined, { humanTrigger: true })
+    await Bun.sleep(WAIT_MS)
+    await entered.promise
+    try {
+      expect(isRestartPendingOrActive(KEY)).toBe(true)
+      expect(cancelRestartTimer(KEY, { reason: 'session-connected' })).toBe(false)
+      expect(isRestartPendingOrActive(KEY)).toBe(true)
+      expect(cancels()).toEqual([])
+      opts.isSessionConnectedResult = true
+    } finally { hold.resolve(); await blocked; await clock.flush() }
+    expect(deps.isSessionAliveCalls).toEqual([KEY])
+    expect(deps.reconnectSessionCalls).toEqual([])
+    expect(deps.launchSessionCalls).toEqual([])
+    expect(lines).toContain(`[slack] Session already reconnected — skipping restart for persona=${KEY}`)
+    expect(isRestartPendingOrActive(KEY)).toBe(false)
+  })
+})
+
 // RestartDeps.serialize — a fired timer's work runs through the per-persona
 // lifecycle serializer. While it waits behind another
 // operation for the same persona the restart counts as active, and its
@@ -2186,6 +2355,7 @@ describe('not-up guard through the real relaunch gate and adapters: no agent-dir
     statuses = new Map([[a.key, UP], [b.key, UP]])
     outcomesUp = new Set([a.key, b.key])
     applied = new Set([a.key, b.key])
+    installAppliedLookup(() => config, key => applied.has(key))
     capCalls = []
     gateLines = []
     statusCalls = []
@@ -2261,6 +2431,7 @@ describe('not-up guard through the real relaunch gate and adapters: no agent-dir
     ['its bring-up outcome stopped being up (connection still up)', () => { outcomesUp.delete(a.key) }, 'its bring-up has not succeeded'],
   ])('A\'s restart, scheduled while up, fires after %s: A gets no status, send-keys, kill, delete, find-missing or spawn call and no count; B beside it is probed and reconnected as today', async (_label, flip, reason) => {
     recordFailure(a.key)
+    connectRestartOnEnter(b.key, b.working_directory)
     initRestart(makeRealDeps())
 
     scheduleRestart(a.key, a.working_directory)
@@ -2306,6 +2477,7 @@ describe('not-up guard through the real relaunch gate and adapters: no agent-dir
   ])('scheduleRestart for a key outside the applied set, still up and serving, arms no timer and makes no agent-director call; the gate logs the removal once; B, still applied, restarts as before — %s', async (_label, opts) => {
     recordFailure(a.key)
     applied.delete(a.key)
+    connectRestartOnEnter(b.key, b.working_directory)
     initRestart(makeRealDeps())
 
     scheduleRestart(a.key, a.working_directory, undefined, opts)
@@ -2340,6 +2512,7 @@ describe('not-up guard through the real relaunch gate and adapters: no agent-dir
   test('a restart armed while A is applied, whose key then leaves the applied set (still up and serving), fires with no probe, reconnect, kill or launch; its count and cap latch are unchanged and no cap notice is raised; B, still applied, restarts as before', async () => {
     // One failure short of the cap: a counted failure would cap and notify.
     for (let i = 0; i < RESTART_FAILURE_CAP - 1; i++) recordFailure(a.key)
+    connectRestartOnEnter(b.key, b.working_directory)
     initRestart(makeRealDeps())
 
     scheduleRestart(a.key, a.working_directory)
@@ -3354,7 +3527,7 @@ describe('the restart path\'s relaunch after each escalate-dead verdict meets Er
   function build(reach: VerdictReach, reread: (h: RecoveryHarness, persona: Persona) => Record<string, unknown>, codex = false) {
     const h = (harness = makeRecoveryHarness({ alertThresholdMs: false, ...(codex ? { personas: [{ agent: CODEX_PROFILE.agent }, {}] } : {}) }))
     if (h.config.personas.some(p => p.agent === CODEX_PROFILE.agent)) setSystemPromptPreparer(createLaunchPromptPreparer({ appliedConfig: () => h.config, stateDir: h.stateDir, removeLegacyReplyHooks: () => {}, log: line => h.errors.push(line) }))
-    const persona = h.config.personas[0]!
+    const persona = requireSupportedPersona(h.config.personas[0])
     const calls = h.stub.calls
     // P's row as its spawn wrote it, its Bot MCP URL label included (a Claude row ignores it).
     const spawnedLabels = { ...cannedGetResult({}, persona, h.home).labels, mcp_url: botMcpUrlLabelValue(botMcpUrl(h.config)) }
@@ -3443,7 +3616,7 @@ describe('a foreign launch after the restart path read the row ended is never ki
     ['the re-probe after a GONE-based escalate-dead', 're-probe'],
   ])('%s reads the row ended, then a foreign launch makes it pending before the launch → no kill is called on it; one collided spawn, the no-kill line', async (_label, at) => {
     const h = (harness = makeRecoveryHarness({ alertThresholdMs: false }))
-    const persona = h.config.personas[0]!
+    const persona = requireSupportedPersona(h.config.personas[0])
     const p = persona.key
     // The run's `status` read that finds the row `ended`: the first probe, or the re-probe after the probe and the adapter's own read.
     const endedRead = at === 'first probe' ? 1 : 3
@@ -4073,6 +4246,7 @@ describe('restart: one in-flight launch per persona', () => {
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), 'restart-inflight-'))
     config = makeMultiPersonaConfig([{ name: 'alpha_bot' }, { name: 'beta_bot' }], dir)
+    installAppliedLookup(() => config)
     ;[a, b] = config.personas as [Persona, Persona]
     holdIds = new Set()
     killCalls = []
@@ -4255,6 +4429,9 @@ describe('restart: the real launch adapter uses the applied configuration', () =
   let spawnCalls: SpawnParams[]
   let resumeCalls: ResumeParams[]
   let sendKeysCalls: SendKeysParams[]
+  let findMissingCalls: FindMissingParams[]
+  let killCalls: KillParams[]
+  const registered = new Set<string>()
 
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), 'restart-launch-'))
@@ -4264,6 +4441,8 @@ describe('restart: the real launch adapter uses the applied configuration', () =
     spawnCalls = []
     resumeCalls = []
     sendKeysCalls = []
+    findMissingCalls = []
+    killCalls = []
     errLines = []
     origConsoleError = console.error
     console.error = (...args: unknown[]) => { errLines.push(args.map(String).join(' ')) }
@@ -4281,6 +4460,9 @@ describe('restart: the real launch adapter uses the applied configuration', () =
     _resetOutageState()
     setSessionNotifier(undefined)
     _resetSpawnHomeDir()
+    _resetNow()
+    for (const key of registered) unregisterSession(key)
+    registered.clear()
     rmSync(dir, { recursive: true, force: true })
   })
 
@@ -4289,12 +4471,13 @@ describe('restart: the real launch adapter uses the applied configuration', () =
    * stop_hook_bootstrap and its own claude_config_dir, and a stub AD client whose row is gone (`row: 'gone'`,
    * the spawn succeeds) or `ended` (the spawn collides and the row resumes).
    */
-  function setup(stopHookBootstrap: boolean, row: 'gone' | 'ended' | 'waiting'): { config: PersonaConfig; a: Persona } {
+  function setup(stopHookBootstrap: boolean, row: 'gone' | 'ended' | 'waiting') {
     const config = makeMultiPersonaConfig(
       [{ name: 'Alpha Desk', claude_config_dir: configDir, stop_hook_bootstrap: stopHookBootstrap }],
       dir,
       { agent_director_poll_interval_ms: 1 },
     )
+    installAppliedLookup(() => config)
     const [a] = config.personas as [Persona]
     mkdirSync(a.working_directory, { recursive: true })
     const stub = observeLaunchCalls(makeStubClient({
@@ -4302,6 +4485,8 @@ describe('restart: the real launch adapter uses the applied configuration', () =
       spawnCalls,
       resumeCalls,
       sendKeysCalls,
+      findMissingCalls,
+      killCalls,
       spawnQueue: row === 'ended' ? [cannedErr<SpawnResult>(errInstanceIdCollision())] : undefined,
       getResult: cannedGetResult({ state: row === 'waiting' ? 'waiting' : 'ended' }, a, dir),
     }), (call) => {
@@ -4310,7 +4495,7 @@ describe('restart: the real launch adapter uses the applied configuration', () =
     _resetOutageState()
     initOutageState({ notify: () => {}, getClient: () => stub as unknown as Client })
     setClientForTests(stub as unknown as Client)
-    return { config, a }
+    return { config, a, stub }
   }
 
   /** Poll (foreground) until `cond` holds or `ms` elapse. */
@@ -4348,7 +4533,16 @@ describe('restart: the real launch adapter uses the applied configuration', () =
   })
 
   test('live session: the restart reconnects through the real adapter without launching', async () => {
-    const { a } = setup(true, 'waiting')
+    const { a, stub } = setup(true, 'waiting')
+    const sendKeys = stub.sendKeys.bind(stub)
+    stub.sendKeys = async params => {
+      const result = await sendKeys(params)
+      if (params.key === 'Enter') {
+        registered.add(a.key)
+        registerSession(a.working_directory, a.key, makeTransport('restart-live-connected'), makeSessionServer([]))
+      }
+      return result
+    }
     const deps = makeDeps({ isSessionAliveResult: LIVENESS_READING_LIVE })
     deps.reconnectSession = _buildReconnectSessionAdapter()
     initRestart(deps)
@@ -4363,6 +4557,131 @@ describe('restart: the real launch adapter uses the applied configuration', () =
     expect(spawnCalls).toEqual([])
   })
 
+  test.each([false, true])('b.ehz: restart accounting through the real adapter requires a fresh MCP entry (connects during confirmation: %s)', async connects => {
+    const { a } = setup(true, 'waiting')
+    const clock = createFakeClock()
+    const life = createDeliveryLifecycle({ clock })
+    _setNow(clock.now)
+    const prior = registerSession(a.working_directory, a.key, makeTransport('restart-disconnected'), makeSessionServer([]))
+    registered.add(a.key)
+    prior.connected = false
+    life.defer(a.key)
+    _setDeliveryLifecycle({ ...life, pause: async ms => {
+      await clock.advance(ms)
+      if (connects && sendKeysCalls.at(-1)?.key === 'Enter' && getSessionByPersona(a.key) === prior) {
+        registerSession(a.working_directory, a.key, makeTransport('restart-confirmed'), makeSessionServer([]))
+      }
+    } })
+    const deps = makeDeps({ isSessionAliveResult: LIVENESS_READING_LIVE })
+    deps.isSessionConnected = key => getSessionByPersona(key)?.connected === true
+    const adapter = _buildReconnectSessionAdapter()
+    deps.reconnectSession = async key => {
+      deps.reconnectSessionCalls.push(key)
+      return adapter(key)
+    }
+    initRestart(deps)
+    for (let count = 0; count < RESTART_FAILURE_CAP - 1; count++) recordFailure(a.key)
+    const accounting = () => ({ count: getFailureCount(a.key), capped: isAtCap(a.key, RESTART_FAILURE_CAP), delay: nextBackoffDelay(a.key, 1) })
+    const before = accounting()
+    try {
+      // The in-turn retry reaches restartWorkSteps without a real restart timer.
+      const outcome = await runRestartRetryInTurn(a.key, a.working_directory, () => false)
+      expect({ outcome, accounting: accounting(), deferred: life.deferred(a.key) !== undefined }).toEqual({
+        outcome: connects ? RESTART_OUTCOME_RECONNECTED : RESTART_OUTCOME_RECONNECT_DEFERRED,
+        accounting: connects ? { count: 0, capped: false, delay: nextBackoffDelay('unfailed-persona', 1) } : before,
+        deferred: !connects,
+      })
+      expect(getSessionByPersona(a.key)?.connected).toBe(connects)
+      if (connects) expect(getSessionByPersona(a.key)).not.toBe(prior)
+      else expect(getSessionByPersona(a.key)).toBe(prior)
+      expect(deps.reconnectSessionCalls).toEqual([a.key])
+      expect(sendKeysCalls.map(call => [call.instance_id, call.key ?? 'text'])).toEqual([
+        [personaInstanceId(a.key), 'text'], [personaInstanceId(a.key), 'Enter'],
+      ])
+      expect([deps.killSessionCalls, deps.launchSessionCalls, deps.onCapReachedCalls, deps.armRetryTimerCalls, findMissingCalls, killCalls, spawnCalls, resumeCalls, events]).toEqual([[], [], [], [], [], [], [], [], []])
+      expect(life.owner(a.key)).toBe('free')
+    } finally {
+      await life.stop()
+      _setDeliveryLifecycle(undefined)
+    }
+  })
+
+  test.each(['reactivate', 'replace lifecycle', 'stop', 'forget', 'lose eligibility'] as const)(
+    'b.ehz TR2: %s during adapter confirmation rejects a late connection without rearming or changing accounting', async cancellation => {
+      const { a } = setup(true, 'waiting')
+      const clock = createFakeClock()
+      const life = createDeliveryLifecycle({ clock })
+      const replacement = createDeliveryLifecycle({ clock })
+      const retries: string[] = []
+      for (const owner of [life, replacement]) owner.setReconnect(async key => { retries.push(key) })
+      _setNow(clock.now)
+      _setDeliveryLifecycle(life)
+      let eligible = true
+      setPersonaEligibilityQuery(() => eligible)
+      const deps = makeDeps({ isSessionAliveResult: LIVENESS_READING_LIVE })
+      const adapter = _buildReconnectSessionAdapter()
+      const answers: ReconnectSessionResult[] = []
+      deps.reconnectSession = async key => {
+        deps.reconnectSessionCalls.push(key)
+        const answer = await adapter(key)
+        answers.push(answer)
+        return answer
+      }
+      initRestart(deps)
+      for (let count = 0; count < RESTART_FAILURE_CAP - 1; count++) recordFailure(a.key)
+      const accounting = () => [getFailureCount(a.key), isAtCap(a.key, RESTART_FAILURE_CAP), nextBackoffDelay(a.key, 1)]
+      const before = accounting()
+      let work: Promise<RestartRetryOutcome> | undefined
+      let settled = false
+      try {
+        work = runRestartRetryInTurn(a.key, a.working_directory, () => false).then(result => { settled = true; return result })
+        await clock.flush()
+        await clock.advance(ENTER_DELAY_MS)
+        expect(sendKeysCalls.map(call => call.key ?? 'text')).toEqual(['text', 'Enter'])
+        expect(life.owner(a.key)).toBe('reconnect')
+        expect(life.deferred(a.key)).toBeUndefined()
+        expect(settled).toBe(false)
+        expect(clock.pending().map(timer => timer.delayMs)).toEqual([TYPED_RECONNECT_POLL_MS])
+        expect(getSessionByPersona(a.key)).toBeUndefined()
+        const keysBefore = [...sendKeysCalls]
+
+        if (cancellation === 'reactivate') { life.forget(a.key); life.activate(a.key) }
+        else if (cancellation === 'replace lifecycle') _setDeliveryLifecycle(replacement)
+        else if (cancellation === 'stop') void life.stop()
+        else if (cancellation === 'forget') life.forget(a.key)
+        else eligible = false
+        // This real connected entry arrives after cancellation, before the
+        // old confirmation resumes. It cannot authorize that invocation.
+        registered.add(a.key)
+        const late = registerSession(a.working_directory, a.key, makeTransport('restart-cancelled-late'), makeSessionServer([]))
+        expect(late.connected).toBe(true)
+        await clock.advance(TYPED_RECONNECT_POLL_MS)
+        expect(settled).toBe(true)
+        expect(await work).toBe(RESTART_OUTCOME_RECONNECT_DEFERRED)
+        expect(answers).toEqual(['transient'])
+        expect(accounting()).toEqual(before)
+        for (const owner of [life, replacement]) {
+          expect(owner.deferred(a.key)).toBeUndefined()
+          expect(owner.owner(a.key)).toBe('free')
+        }
+        expect(clock.pendingCount()).toBe(0)
+        // A late retry must not be hidden just beyond this poll.
+        await clock.advance(TYPED_RECONNECT_CONFIRM_MS)
+        expect(retries).toEqual([])
+        expect(clock.pendingCount()).toBe(0)
+        expect(sendKeysCalls).toEqual(keysBefore)
+        expect(deps.reconnectSessionCalls).toEqual([a.key])
+        expect([deps.killSessionCalls, deps.launchSessionCalls, deps.onCapReachedCalls, deps.armRetryTimerCalls, findMissingCalls, killCalls, spawnCalls, resumeCalls, events]).toEqual([[], [], [], [], [], [], [], [], []])
+      } finally {
+        await life.stop()
+        await replacement.stop()
+        await Promise.allSettled(work ? [work] : [])
+        setPersonaEligibilityQuery(undefined)
+        _setDeliveryLifecycle(undefined)
+      }
+    },
+  )
+
   // next-launch rows: restart.ts keeps no persona
   // values; each relaunch goes through the launch adapter, handed the applied
   // set at that moment (the server's `personaConfig`, which a confirmed
@@ -4373,6 +4692,7 @@ describe('restart: the real launch adapter uses the applied configuration', () =
       makeMultiPersonaConfig([{ name: 'Alpha Desk', claude_config_dir, stop_hook_bootstrap }], dir, { agent_director_poll_interval_ms: 1 })
     const before = configFor(configDir, true)
     let applied = before
+    installAppliedLookup(() => applied)
     const [a] = before.personas as [Persona]
     mkdirSync(a.working_directory, { recursive: true })
     // The row the first relaunch leaves behind, labelled for the old directory.
@@ -4484,6 +4804,7 @@ describe('a restart with an unresolvable claude_config_dir', () => {
       dir,
       { files: true, overrides: { agent_director_poll_interval_ms: 1 } },
     )
+    installAppliedLookup(() => h.config!)
     ;[a, b] = h.personas as [Persona, Persona]
     controllerLines = []
     gateLines = []
@@ -4921,6 +5242,7 @@ describe('the restart run arms the UNAVAILABLE retry timer, and a refused relaun
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), 'restart-unavailable-'))
     config = makeMultiPersonaConfig([{ name: 'alpha_bot' }, { name: 'beta_bot' }], dir)
+    installAppliedLookup(() => config)
     ;[p, q] = config.personas as [Persona, Persona]
     clock = createFakeClock()
     retryLines = []
@@ -5194,7 +5516,7 @@ describe('the restart run arms the UNAVAILABLE retry timer, and a refused relaun
     const stops: number[] = []
     installAdVersionRecheck({
       resolveSystemBinary: makeStubResolveSystemBinary({ outcomes: [{ version: OLD_AD_VERSION }] }),
-      baselineVersion: PHASE1_RC_VERSION,
+      baselineVersion: AGENT_DELIVERY_VERSION,
       recordStartupError: () => {},
       stop: (exitCode) => { stops.push(exitCode) },
       log: () => {},
@@ -5726,6 +6048,7 @@ describe('runRestartRetry reruns the restart decision without the delay gate or 
     beforeEach(() => {
       dir = mkdtempSync(join(tmpdir(), 'restart-retry-'))
       config = makeMultiPersonaConfig([{ name: 'alpha_bot' }], dir)
+      installAppliedLookup(() => config)
       ;[a] = config.personas as [Persona]
       log = makeStubCallLog()
       const stub = makeStubClient({ ...log, statusFn: () => (cannedStatusResult({ state: 'waiting' })) })
@@ -6410,7 +6733,7 @@ describe('on the recovery harness, a pending reading at either probe goes throug
    */
   function build(point: ProbePoint, rows: ReadonlyArray<(h: RecoveryHarness, key: string) => ReturnType<typeof personaRow>>, runs: () => number = () => 0) {
     const h = (harness = makeRecoveryHarness({ alertThresholdMs: false }))
-    const persona = h.config.personas[0]!
+    const persona = requireSupportedPersona(h.config.personas[0])
     const p = persona.key
     recordFailure(p)
     const pending = cannedStatusResult({ state: AGENT_DIRECTOR_PENDING_STATE, launch_started_at: START })
@@ -7240,7 +7563,7 @@ describe('the restart path makes no attempt for a persona held on ErrInvalidFlag
 
   test.each(SCHEDULE_ENTRIES)('%s for a held P arms no timer: one line, no probe, reconnect, kill or launch, nothing recorded; Q beside it restarts as before', async (_entry, opts) => {
     recordFailure(P)
-    hold.set(P, PHASE1_RC_VERSION)
+    hold.set(P, AGENT_DELIVERY_VERSION)
     const deps = heldDeps()
     initRestart(deps)
 
@@ -7257,7 +7580,7 @@ describe('the restart path makes no attempt for a persona held on ErrInvalidFlag
 
   test('the retry entry (runRestartRetry) for a held P answers held: nothing probed, reconnected, killed or launched, nothing recorded, one line; Q beside it restarts as before', async () => {
     recordFailure(P)
-    hold.set(P, PHASE1_RC_VERSION)
+    hold.set(P, AGENT_DELIVERY_VERSION)
     const deps = heldDeps()
     initRestart(deps)
 
@@ -7271,7 +7594,7 @@ describe('the restart path makes no attempt for a persona held on ErrInvalidFlag
 
   test('the retry entry for a held P at the cap and with a launch in flight answers held first: the in-flight, shutdown and relaunch checks are never asked', async () => {
     for (let i = 0; i < RESTART_FAILURE_CAP; i++) recordFailure(P)
-    hold.set(P, PHASE1_RC_VERSION)
+    hold.set(P, AGENT_DELIVERY_VERSION)
     const asked: string[] = []
     const deps = heldDeps()
     deps.isShuttingDown = () => { asked.push('shutdown'); return false }
@@ -7293,7 +7616,7 @@ describe('the restart path makes no attempt for a persona held on ErrInvalidFlag
 
     scheduleRestart(P, CWD[P]!)
     expect(isRestartPendingOrActive(P)).toBe(true)
-    hold.set(P, PHASE1_RC_VERSION)
+    hold.set(P, AGENT_DELIVERY_VERSION)
     await Bun.sleep(WAIT_MS)
 
     expect(outcomes).toEqual([{ key: P, outcome: RESTART_OUTCOME_HELD }])
@@ -7304,7 +7627,7 @@ describe('the restart path makes no attempt for a persona held on ErrInvalidFlag
     recordFailure(P)
     const deps = heldDeps({
       launchSession: async (key) => {
-        hold.set(key, PHASE1_RC_VERSION)
+        hold.set(key, AGENT_DELIVERY_VERSION)
         return 'skipped'
       },
     })
@@ -7329,7 +7652,7 @@ describe('the restart path makes no attempt for a persona held on ErrInvalidFlag
     const deps = heldDeps()
     deps.isSessionAlive = async (key) => {
       deps.isSessionAliveCalls.push(key)
-      hold.set(key, PHASE1_RC_VERSION)
+      hold.set(key, AGENT_DELIVERY_VERSION)
       return LIVENESS_READING_UNKNOWN
     }
     initRestart(deps)
@@ -8077,7 +8400,7 @@ describe('a restart run whose own liveness read latches P stops there', () => {
       harness = rig.h
 
       await expectLatchedThenOtherRelaunched(rig, run, {
-        calls: { statusCalls: 1 },
+        calls: { statusCalls: 2 },
         record: launchStartRecord,
         notice: launchStartNotRecordedNoticeText,
       })
@@ -8497,6 +8820,7 @@ describe('the latch re-check\'s own run of the restart path\'s decision (runRest
   })
 
   describe('through the real reconnect adapter over the stub', () => {
+    let dir: string
     let statusCalls: StatusParams[]
     let readPaneCalls: ReadPaneParams[]
     let sendKeysCalls: SendKeysParams[]
@@ -8504,6 +8828,7 @@ describe('the latch re-check\'s own run of the restart path\'s decision (runRest
     let onStatus: () => void
 
     beforeEach(() => {
+      dir = mkdtempSync(join(tmpdir(), 'restart-permitted-reconnect-'))
       statusCalls = []
       readPaneCalls = []
       sendKeysCalls = []
@@ -8527,6 +8852,7 @@ describe('the latch re-check\'s own run of the restart path\'s decision (runRest
       resetClientForTests()
       _resetOutageState()
       _resetFindMissingMemo()
+      rmSync(dir, { recursive: true, force: true })
     })
 
     test.each<[string, boolean, RestartRetryOutcome]>([
@@ -8537,6 +8863,7 @@ describe('the latch re-check\'s own run of the restart path\'s decision (runRest
       latchPersona(P)
       const { permit, refused } = permitUntilRefused(P)
       if (refuseAtRead) onStatus = () => relatch(P)
+      else connectRestartOnEnter(P, dir)
       const deps = latchedDeps({ isSessionAliveResult: LIVENESS_READING_LIVE })
       deps.reconnectSession = _buildReconnectSessionAdapter(undefined, (key) => latch.isLatched(key))
       initRestart(deps)
@@ -8933,7 +9260,7 @@ describe('a resumed launch counts once its row reports in, and resumes that end 
     expect(answers).toEqual([...entry.answers(p)])
     expect(counts).toEqual([...entry.counts])
     expect(countedLinesOf(h.errors, p)).toHaveLength(entry.countedLines)
-    expect(h.stub.calls.resumeCalls).toEqual(RUN.map(() => ({ instance_id: personaInstanceId(p) })))
+    expect(h.stub.calls.resumeCalls).toEqual(RUN.map(() => (codex ? { instance_id: personaInstanceId(p) } : { instance_id: personaInstanceId(p), delivery: 'busy_send', send_mode: 'steer_turn' })))
     expect(h.reuseSpawns()).toEqual([codex ? expect.objectContaining({ instance_id: personaInstanceId(p), reuse_finished: true,
       agent: CODEX_PROFILE.agent, extra_env: { CSCB_PERSONA: p, CSCB_CRONTABLE_PATH: h.config.cron_table_path, CODEX_HOME: join(h.home, '.codex') } }) : reuseSpawnOf(h, p)])
     expect(resumeEndedLinesOf(h.errors, ref)).toEqual(RUN.map((n) => resumeEndedUnreportedLine({ site: 'restart.test', what: 'observe resumed row' }, ref, MISSING, n)))
@@ -9319,6 +9646,7 @@ describe('a read that settles a resumed launch before its hand-over: nothing cou
     const configDir = join(dir, 'claude-config')
     mkdirSync(configDir)
     const config = makeMultiPersonaConfig([{ name: 'Alpha Desk', claude_config_dir: configDir }], dir, { agent_director_poll_interval_ms: 1 })
+    installAppliedLookup(() => config)
     const [a] = config.personas as [Persona]
     mkdirSync(a.working_directory, { recursive: true })
     const ref = renderPersonaRef(a.name, a.key)
@@ -9541,10 +9869,12 @@ describe('an Agent Switch through the restart path\'s relaunch, both directions'
     expect(agentLines).toEqual([agentUnreadableDeferLine(ref)])
   })
 
-  test.each([CLAUDE_PROFILE.agent, CODEX_PROFILE.agent])('the control: a %s Bot whose finished row matches resumes it with the instance id only', async (agent) => {
+  test.each([CLAUDE_PROFILE.agent, CODEX_PROFILE.agent])('the control: a %s Bot whose finished row matches resumes with current Claude delivery or Codex instance id only', async (agent) => {
     const { h, p, outcome, agentLines } = await relaunchOver(agent, agent)
     expect(outcome).toBe(RESTART_OUTCOME_LAUNCHED)
-    expect(h.stub.calls.resumeCalls).toEqual([{ instance_id: personaInstanceId(p) }])
+    expect(h.stub.calls.resumeCalls).toEqual([agent === CLAUDE_PROFILE.agent
+      ? { instance_id: personaInstanceId(p), delivery: 'busy_send', send_mode: 'steer_turn' }
+      : { instance_id: personaInstanceId(p) }])
     expect(agentLines).toEqual([])
   })
 })
@@ -9623,6 +9953,7 @@ describe('restart learns Running Agent through the existing full-row upgrade ins
     const key = h.keys[0]!, row = personaRow(h, key, { state: 'waiting', agent: running })
     h.script({ getResult: row, statusResult: cannedStatusResult({ state: 'waiting' }) })
     h.setConnected(key, connected)
+    if (expected === RESTART_OUTCOME_RECONNECTED) h.connectOnNextEnter(key)
     recordFailure(key)
     try {
       expect(runningAgentProfileOf(key)).toBeUndefined()

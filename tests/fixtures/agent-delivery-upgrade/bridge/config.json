@@ -1,0 +1,57 @@
+{
+  "channel_mode": "strict",
+  "resume_enabled": true,
+  "stop_hook_bootstrap": false,
+  "personas": [
+    {
+      "name": "alpha",
+      "credentials_file": "~/alpha/credentials.json",
+      "working_directory": "~/alpha/work",
+      "claude_config_dir": "~/.claude",
+      "channels": [
+        {
+          "id": "C0T75ALPHA",
+          "delivery": "all"
+        }
+      ],
+      "permission_prompts": "C0T75ALPHA",
+      "dm": {
+        "enabled": false
+      },
+      "agent_delivery": "typed"
+    },
+    {
+      "name": "bravo",
+      "credentials_file": "~/bravo/credentials.json",
+      "working_directory": "~/bravo/work",
+      "claude_config_dir": "~/.claude",
+      "channels": [
+        {
+          "id": "C0T75BRAVO",
+          "delivery": "all"
+        }
+      ],
+      "permission_prompts": "C0T75BRAVO",
+      "dm": {
+        "enabled": false
+      },
+      "agent_delivery": "busy_send"
+    },
+    {
+      "name": "charlie",
+      "credentials_file": "~/charlie/credentials.json",
+      "working_directory": "~/charlie/work",
+      "claude_config_dir": "~/.claude",
+      "channels": [
+        {
+          "id": "C0T75CHARLIE",
+          "delivery": "all"
+        }
+      ],
+      "permission_prompts": "C0T75CHARLIE",
+      "dm": {
+        "enabled": false
+      }
+    }
+  ]
+}

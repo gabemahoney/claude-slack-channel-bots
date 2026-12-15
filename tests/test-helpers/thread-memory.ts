@@ -1,3 +1,4 @@
+import { isSupportedPersona, type ChannelMode, type DeliveryMode, type PersonaConfigInput } from '../../src/config.ts'
 /** Thread Memory fixtures over production records, real files and the shared authority. */
 import * as fs from 'node:fs'
 import { join } from 'node:path'
@@ -9,7 +10,6 @@ import {
 } from '../../src/thread-memory-seal.ts'
 import { queuePath } from './delivery-queue.ts'
 import type { OwnPostJoins } from '../../src/own-post.ts'
-import type { ChannelMode, DeliveryMode, PersonaConfigInput } from '../../src/config.ts'
 import { createSharedChannelAuthority, parseSharedChannelState, type SharedChannelAuthority, type SharedChannelDeps } from '../../src/shared-channels.ts'
 import {
   createThreadMemory, isThreadMemoryRecord, parseThreadMemoryRecord, serializeThreadMemoryRecords,
@@ -279,7 +279,7 @@ export function makeThreadMemoryHarness(stateDir: string, options: ThreadHarness
   let retries: ThreadMemoryRetries | undefined, reporting: ReturnType<typeof createThreadMemoryReporting> | undefined
   const episodes = options.failureHandling ? createPersonaEpisodes({ clock, log: line => logs.push(line),
     sink(key, text, noticeOptions) {
-      const persona = authority.config().personas.find(p => p.key === key)
+      const persona = authority.config().personas.filter(isSupportedPersona).find(p => p.key === key)
       if (!persona) throw new Error('fixture notice needs an applied persona')
       posts.push({ key, text: formatPersonaNotice(persona, text, noticeOptions) })
     },
@@ -336,7 +336,7 @@ export function makeThreadMemoryHarness(stateDir: string, options: ThreadHarness
   })
   if (episodes) {
     reporting = createThreadMemoryReporting({ episodes, log: line => logs.push(line),
-      persona: key => authority.config().personas.find(p => p.key === key),
+      persona: key => authority.config().personas.filter(isSupportedPersona).find(p => p.key === key),
       threadHybridChannels: key => authority.threadView().threadHybridChannels(key), outage: key => memory.outage(key),
     })
     retries = createThreadMemoryRetries({ clock, canRun: options.canRun, flush: key => memory.flush(key), retryRead: key => memory.retryRead(key),

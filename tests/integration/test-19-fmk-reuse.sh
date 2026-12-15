@@ -197,7 +197,7 @@ printf '{"bot_token": "%s", "app_token": "%s"}\n' \
 # channel choice with <prefix>_DELIVERY; other legs keep all.
 t19_persona_json() {
     local n="$1_NAME" cr="$1_CREDS" w="$1_WORK" c="$1_CFG" ch="$1_CHANNEL" delivery="$1_DELIVERY"
-    printf '{"name": "%s", "agent": "claude", "credentials_file": "%s", "working_directory": "%s", "claude_config_dir": "%s", "channels": [{"id": "%s", "delivery": "%s"}], "permission_prompts": "%s"}' \
+    printf '{"name": "%s", "agent": "claude", "agent_delivery": "busy_send", "credentials_file": "%s", "working_directory": "%s", "claude_config_dir": "%s", "channels": [{"id": "%s", "delivery": "%s"}], "permission_prompts": "%s"}' \
         "${!n}" "${!cr}" "${!w}" "${!c}" "${!ch}" "${!delivery:-all}" "${!ch}"
 }
 
@@ -676,7 +676,7 @@ t19_leg() {
     t19_end_life "${p}" "${step}: the new life"
     t19_row_get "${id}" "${step}: unmessaged reused life before resume"
     t19_check_unmessaged_reuse "${step}" "${old_sid}"
-    ad_capture resume --instance-id "${id}"
+    ad_capture resume "${SCENARIO_CLAUDE_DELIVERY_ARGS[@]}" --instance-id "${id}"
     rc="${AD_RC}"
     if [[ "${rc}" == 0 ]] || ! jq -e -s --arg n "${JSONL_MISSING}" 'any(.[]; type == "object" and .err_name == $n)' "${AD_OUT}" "${AD_ERR}" > /dev/null 2>&1; then
         sed 's/^/  | /' "${AD_OUT}" "${AD_ERR}" >&2

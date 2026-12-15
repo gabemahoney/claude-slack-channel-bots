@@ -6,7 +6,8 @@
  *   - getClient(): Client                          — sync cached accessor for the singleton
  *   - setClient(client): void                       — install a pre-built Client (the startup module only)
  * - closeClient: void — idempotent shutdown for Event 11 and the persona-client swap
- *   - DEFAULT_STORE_PATH / DEFAULT_TEMPLATE_NAME    — paths CSCB pins
+ *   - DEFAULT_STORE_PATH                           — AD store path CSCB pins
+ *   - AGENT_DELIVERY_TEMPLATE_NAMES                 — Template names by validated delivery
  *   - resetClientForTests(): void                   — test-only handle reset
  *
  * Construction: AD 0.7.0+ exposes an async `Client.create()` factory; the
@@ -68,6 +69,9 @@ export const DEFAULT_STORE_PATH = '~/.config/agent-director/state.db'
 
 /** Name of the CSCB-shipped template. */
 export const DEFAULT_TEMPLATE_NAME = CLAUDE_PROFILE.templateName
+
+/** Profile-owned Claude Template variants; never a persona default. */
+export { AGENT_DELIVERY_TEMPLATE_NAMES } from './agent-profiles.ts'
 
 // ---------------------------------------------------------------------------
 // Singleton state

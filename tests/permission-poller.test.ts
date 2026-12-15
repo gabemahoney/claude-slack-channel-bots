@@ -1,5 +1,5 @@
-import { isSupportedPersona, isRefusedPersona } from '../src/config.ts'
-import { requireSupportedPersona, supportedPersonaFor, refusePersona } from './test-helpers/persona-config.ts'
+import { isSupportedPersona, isRefusedPersona, DM_DESTINATION, type Persona, type PersonaConfig } from '../src/config.ts'
+import { requireSupportedPersona, supportedPersonaFor, refusePersona, refusedPersona, makeMultiPersonaConfig, makePersona, makePersonaConfigInput } from './test-helpers/persona-config.ts'
 import { setPersonaEligibilityQuery } from '../src/session-manager.ts'
 /**
  * permission-poller.test.ts — poller behavior
@@ -181,7 +181,6 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } fr
 import { mkdtempSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
-import { DM_DESTINATION, type Persona, type PersonaConfig } from '../src/config.ts'
 import {
   _resetPollerState,
   LIST_RECOVERED_LINE,
@@ -246,7 +245,6 @@ import {
   makeStubCallLog,
   type CannedGetResult,
 } from './test-helpers/agent-director-stub.ts'
-import { makeMultiPersonaConfig, makePersona, makePersonaConfigInput } from './test-helpers/persona-config.ts'
 import { holdOwnPostReady, makeOwnPostHarness, makeRecordingOwnPostObserver, type OwnPostHarness } from './test-helpers/own-post.ts'
 import { configBytes, makeMembershipHarness, membershipPage } from './test-helpers/shared-channels.ts'
 import { THREAD_ROOTS } from './test-helpers/thread-memory.ts'
@@ -274,12 +272,7 @@ import {
   type PersonaClients,
   type TrailCapture,
 } from './test-helpers/permission-relay-harness.ts'
-import type { GetPermissionParams, GetPermissionResult } from '../src/agent-director-client.ts'
-import {
-  getClient as moduleGetClient,
-  resetClientForTests,
-  setClientForTests,
-} from '../src/agent-director-client.ts'
+import { type GetPermissionParams, type GetPermissionResult, getClient as moduleGetClient, resetClientForTests, setClientForTests } from '../src/agent-director-client.ts'
 import {
   ErrSystemInstallDisappeared,
   type Client as AgentDirectorClient,
@@ -587,6 +580,52 @@ function getResult(permission_requests?: PermissionRequestRow[] | null, persona:
     personaDir,
   )
 }
+
+describe('refused permission service', () => {
+  const refuseA = () => { config = { ...config, personas: config.personas.map(p => p.key === KEY_A ? refusedPersona(A) : p) } }
+  test('discovery and reconciliation leave refused tracked prompts intact while a healthy peer closes', async () => {
+    let visible = true
+    const gets: string[] = [], permissions: string[] = []
+    const ivl = startPoller(() => ({
+      list: async () => ({ spawns: [checkPermRow(A), checkPermRow(B)] }),
+      get: async ({ instance_id }: { instance_id: string }) => {
+        gets.push(instance_id)
+        const p = instance_id === INSTANCE_A ? A : B
+        return getResult(visible ? [cannedPermissionRequest({ request_token: p === A ? TOKEN_A : TOKEN_B })] : [], p)
+      },
+      getPermission: async ({ request_token }: { request_token: string }) => {
+        permissions.push(request_token)
+        return cannedGetPermissionResponse({ request_token, decision: 'allow', delivery: 'delivered' })
+      },
+    }))
+    await ivl.tick()
+    const kept = getLivePermission(INSTANCE_A, TOKEN_A), aCalls = [...methods(stubA)]
+    expect(kept).toBeDefined()
+    refuseA(); gets.length = 0; visible = false
+    await ivl.tick()
+    expect(gets).toEqual([INSTANCE_B])
+    expect(permissions).toEqual([TOKEN_B])
+    expect(methods(stubA)).toEqual(aCalls)
+    expect(getLivePermission(INSTANCE_A, TOKEN_A)).toBe(kept)
+    expect(getLivePermission(INSTANCE_B, TOKEN_B)).toBeUndefined()
+  })
+
+  test('an awaited discovery row settling after refusal cannot post or track its request', async () => {
+    const entered = Promise.withResolvers<void>(), held = Promise.withResolvers<ReturnType<typeof getResult>>()
+    const ivl = startPoller(() => ({ list: async () => ({ spawns: [checkPermRow(A), checkPermRow(B)] }),
+      get: async ({ instance_id }: { instance_id: string }) => {
+        if (instance_id === INSTANCE_A) { entered.resolve(); return held.promise }
+        return getResult([cannedPermissionRequest({ request_token: TOKEN_B })], B)
+      }, getPermission: async () => cannedGetPermissionResponse() }))
+    const tick = ivl.tick()
+    await entered.promise
+    refuseA(); held.resolve(getResult([cannedPermissionRequest({ request_token: TOKEN_A })], A))
+    await tick
+    expect(methods(stubA)).toEqual([])
+    expect(getLivePermission(INSTANCE_A, TOKEN_A)).toBeUndefined()
+    expect(getLivePermission(INSTANCE_B, TOKEN_B)).toBeDefined()
+  })
+})
 
 describe('b.sh3 A2 unknown permission post outcomes', () => {
   function scenario(withSibling = false) {

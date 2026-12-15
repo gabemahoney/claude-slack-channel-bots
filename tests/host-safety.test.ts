@@ -1706,7 +1706,10 @@ const FMK_TEXTS_PATH = join(INTEGRATION_DIR, 'fixtures', 'fmk-texts.ts')
  */
 const CODEX_DELIVERY_PATH = join(TESTS_DIR, 'real-agent', 'codex-delivery.ts')
 const UPGRADE_ENTRY_PATH = join(INTEGRATION_DIR, 'fixtures', 'shared-channel-upgrade-case.ts')
-const IMAGE_GUARDED_TS_PATHS: readonly string[] = [FMK_DRIVER_PATH, STUB_MCP_SESSION_PATH, SWITCH_OVER_PATH, FMK_TEXTS_PATH, CODEX_DELIVERY_PATH, join(INTEGRATION_DIR, 'fixtures', 'displayed-states.ts'), join(INTEGRATION_DIR, 'fixtures', 'shared-stub-permission.ts'), UPGRADE_ENTRY_PATH]
+const DELIVERY_UPGRADE_ENTRY_PATH = join(INTEGRATION_DIR, 'fixtures', 'agent-delivery-upgrade-case.ts')
+const IMAGE_GUARDED_TS_PATHS: readonly string[] = [FMK_DRIVER_PATH, STUB_MCP_SESSION_PATH, SWITCH_OVER_PATH, FMK_TEXTS_PATH, CODEX_DELIVERY_PATH, join(INTEGRATION_DIR, 'fixtures', 'displayed-states.ts'), join(INTEGRATION_DIR, 'fixtures', 'shared-stub-permission.ts'), UPGRADE_ENTRY_PATH, DELIVERY_UPGRADE_ENTRY_PATH, join(INTEGRATION_DIR, 'fixtures', 'busy-kill-resume-driver.ts'), join(INTEGRATION_DIR, 'fixtures', 'busy-kill-resume-stat.ts'), ...['legacy-native-input.ts', 'covered-custody-driver.ts', 'custody-gate-mcp.ts'].map(name => join(TESTS_DIR, 'real-agent', name))]
+// Dual-use helpers defer all CLI work to their import.meta.main block.
+const MAIN_ONLY_IMAGE_GUARDED_TS_PATHS = [join(TESTS_DIR, 'real-agent', 'pane-evidence.ts')]
 const CODEX_IMPORT_ONLY_PATHS = ['codex-guards.ts', 'codex-evidence.ts', 'codex-ai.ts', 'codex-gate.ts', 'codex-crash-barrier.ts'].map(name => join(TESTS_DIR, 'real-agent', name))
 // Every non-node static edge is exact and its destination is audited too.
 const CODEX_IMPORT_GRAPH: Record<string, readonly string[]> = {
@@ -2464,6 +2467,54 @@ function driverGuardFindings(file: string, source: string): string[] {
   return findings
 }
 
+/** A separate contract for dual-use helpers; whole-driver rules stay unchanged.
+ * At import time only node: imports and declarations may run. The sole main
+ * block must refuse outside the image before its first other statement. */
+function mainOnlyGuardFindings(file: string, source: string): string[] {
+  const sf = parse(source, file)
+  const findings = nodeOnlyImportFindings(file, sf, 'main-only-static-import', 'runs before the main-only image refusal')
+  let entries = 0
+  for (const statement of sf.statements) {
+    if (staticLoadOf(statement) !== undefined || ts.isFunctionDeclaration(statement)
+      || ts.isInterfaceDeclaration(statement) || ts.isTypeAliasDeclaration(statement)) continue
+    if (ts.isIfStatement(statement) && statement.expression.getText(sf) === 'import.meta.main'
+      && ts.isBlock(statement.thenStatement) && !statement.elseStatement) {
+      entries++
+      const first = statement.thenStatement.statements[0]
+      if (!first || !isDriverMarkerCheck(first, sf)) findings.push(`${file}:${finding(sf, statement, 'main-only-marker-first: CLI refusal must precede every other statement')}`)
+    } else findings.push(`${file}:${finding(sf, statement, 'main-only-import: executable statement at import time')}`)
+  }
+  if (entries !== 1) findings.push(`${file}:1: main-only-entry-count: expected one main-only CLI block`)
+  return findings
+}
+
+/** Execute only the actual top-level entry statements with inert fs/stdin/write
+ * boundaries. Declarations have no import-time effects, as the AST audit above
+ * requires. No image entrypoint, native process or filesystem action runs. */
+async function mainOnlyEntryProbe(source: string, main: boolean) {
+  const sf = parse(source), events: string[] = [], exited = {}
+  const executable = sf.statements.filter(statement => staticLoadOf(statement) === undefined
+    && !ts.isFunctionDeclaration(statement) && !ts.isInterfaceDeclaration(statement) && !ts.isTypeAliasDeclaration(statement))
+    .map(statement => statement.getText(sf)).join('\n').replaceAll('import.meta.main', 'main')
+  const context = {
+    main,
+    existsSync: (_path: string) => { events.push('marker'); return false },
+    openSync: () => { events.push('write'); return 1 },
+    writeFileSync: () => { events.push('write') },
+    closeSync: () => { events.push('close') },
+    constants: {},
+    retainPaneEvidence: async () => { events.push('write') },
+    Bun: { stdin: { text: async () => { events.push('stdin'); return '{"pane":"inert fixture"}' } } },
+    process: { argv: ['bun', 'pane-evidence.ts', '/inert/output'], exitCode: 0,
+      exit: (code: number) => { events.push('exit:' + code); throw exited } },
+  }
+  const program = `const { ${Object.keys(context).join(', ')} } = context; return (async () => { ${executable} })()`
+  const run = new Function('context', new Bun.Transpiler({ loader: 'ts' }).transformSync(program))
+  let unexpected = false
+  try { await run(context) } catch (error) { unexpected = error !== exited }
+  return { events, unexpected }
+}
+
 /** Every `tests/integration/test-*.sh`, read from the directory. */
 function integrationScripts(): string[] {
   return readdirSync(INTEGRATION_DIR, { withFileTypes: true })
@@ -2865,7 +2916,7 @@ describe('static audit: the /ci image marker and SCENARIO_ROOT checks come first
     })
 
     test('the audited files: the forced-call driver, the stub’s MCP session, the switch-over fixture, the scenario value printer and the upgrade entry, all present', () => {
-      expect(FILES).toEqual(['fmk-driver.ts', 'stub-mcp-session.ts', 'switch-over.ts', 'fmk-texts.ts', 'codex-delivery.ts', 'displayed-states.ts', 'shared-stub-permission.ts', 'shared-channel-upgrade-case.ts'])
+      expect(FILES).toEqual(['fmk-driver.ts', 'stub-mcp-session.ts', 'switch-over.ts', 'fmk-texts.ts', 'codex-delivery.ts', 'displayed-states.ts', 'shared-stub-permission.ts', 'shared-channel-upgrade-case.ts', 'agent-delivery-upgrade-case.ts', 'busy-kill-resume-driver.ts', 'busy-kill-resume-stat.ts', 'legacy-native-input.ts', 'covered-custody-driver.ts', 'custody-gate-mcp.ts'])
       for (const path of IMAGE_GUARDED_TS_PATHS) expect(existsSync(path)).toBe(true)
     })
 
@@ -2873,6 +2924,60 @@ describe('static audit: the /ci image marker and SCENARIO_ROOT checks come first
       expect(driverGuardFindings(relative(REPO_ROOT, path), readFileSync(path, 'utf-8'))).toEqual([])
     })
   })
+})
+
+describe('main-only image helper entry and import boundary', () => {
+  test('the closed main-only inventory retains pane-evidence.ts separately from whole drivers', () => {
+    expect(MAIN_ONLY_IMAGE_GUARDED_TS_PATHS.map(path => basename(path))).toEqual(['pane-evidence.ts'])
+    for (const path of MAIN_ONLY_IMAGE_GUARDED_TS_PATHS) {
+      expect(existsSync(path)).toBe(true)
+      expect(IMAGE_GUARDED_TS_PATHS).not.toContain(path)
+    }
+  })
+
+  for (const path of MAIN_ONLY_IMAGE_GUARDED_TS_PATHS) {
+    const file = relative(REPO_ROOT, path), source = readFileSync(path, 'utf8')
+    const refusal = "  if (!existsSync('/etc/cscb-ci-image')) process.exit(1)\n"
+    test('current main-only helper has node-only imports and guarded CLI work: ' + file, () => {
+      expect(mainOnlyGuardFindings(file, source)).toEqual([])
+      // Do not relax the whole-file rule to accommodate this dual-use module.
+      expect(driverGuardFindings(file, source).length).toBeGreaterThan(0)
+    })
+    test('importing the main-only helper executes no I/O: ' + file, async () => {
+      expect(mainOnlyGuardFindings(file, source)).toEqual([])
+      expect(await mainOnlyEntryProbe(source, false)).toEqual({ events: [], unexpected: false })
+    })
+    test('main-only CLI refuses before stdin or output outside the image: ' + file, async () => {
+      expect(mainOnlyGuardFindings(file, source)).toEqual([])
+      expect(await mainOnlyEntryProbe(source, true)).toEqual({ events: ['marker', 'exit:1'], unexpected: false })
+    })
+    test.each(['removed', 'after-stdin', 'after-write'])(
+      'main-only guard detects a refusal %s on a scratch copy', async mode => {
+        const root = mkdtempSync(join(tmpdir(), 'main-only-refusal-'))
+        try {
+          let changed = source.replace(refusal, '')
+          if (mode !== 'removed') changed = changed.replace("  let envelope = ''", (mode === 'after-stdin'
+            ? '  await Bun.stdin.text()\n' : "  await retainPaneEvidence('/inert/output', '{}', {})\n") + refusal + "  let envelope = ''")
+          expect(changed).not.toBe(source)
+          const copy = join(root, 'pane-evidence.ts'); writeFileSync(copy, changed)
+          const candidate = readFileSync(copy, 'utf8')
+          expectNamedFindings(mainOnlyGuardFindings(file, candidate), file, 'main-only-marker-first')
+          expect(await mainOnlyEntryProbe(candidate, true)).not.toEqual({ events: ['marker', 'exit:1'], unexpected: false })
+        } finally { rmSync(root, { recursive: true, force: true }) }
+      })
+    test.each([
+      ['relative static import', source + '\nimport "./unreviewed.ts"'],
+      ['type-only static import', source + '\nimport type { Value } from "./unreviewed.ts"'],
+      ['static re-export', source + '\nexport { value } from "./unreviewed.ts"'],
+      ['top-level I/O', source + "\nopenSync('/inert/output')"],
+      ['unguarded entry', source.replace('if (import.meta.main)', 'if (true)')],
+      ['import-time else', source + " else { openSync('/inert/output') }"],
+      ['zero exit', source.replace('process.exit(1)', 'process.exit(0)')],
+    ])('main-only import/entry audit rejects %s', (_name, changed) => {
+      expect(changed).not.toBe(source)
+      expect(mainOnlyGuardFindings(file, changed).length).toBeGreaterThan(0)
+    })
+  }
 })
 
 // ---------------------------------------------------------------------------
@@ -4439,7 +4544,9 @@ test('shared registered-hook controls bind the actual row and fail closed withou
      const waitForLifeExit = async life => { if (life.pid !== 123) throw Error('wrong life'); await auditContext.waitLifeExit() };`)
   const native = "await import(import.meta.resolve('agent-director', join(pkg, 'src/agent-director-client.ts')))"
   expect(declarations.split(native)).toHaveLength(2)
-  declarations = declarations.replace(native, `({ Client: { create: async (options) => {
+  // Load only the error constructor as a value; the client below stays inert.
+  declarations = declarations.replace(native, `({ AgentDirectorError: (await import(${JSON.stringify(import.meta.resolve('agent-director'))})).AgentDirectorError,
+    Client: { create: async (options) => {
     if (options.createIfMissing !== false || options.callTimeoutMs !== 5000) throw Error('client guard changed');
     return Object.create(auditClient);
   } } })`).replace("process.env.CSCB_PKG_DIR ?? '/test-repo/node_modules/claude-slack-channel-bots'", JSON.stringify(pkg))
@@ -4474,7 +4581,7 @@ test('shared registered-hook controls bind the actual row and fail closed withou
     mkdirSync(join(stateDir,'queue'))
     const config = join(stateDir,'config.json'), record = config+'.last-applied'
     function configFor(delay: number, cwd=work) {
-      const input = makePersonaConfigInput({session_restart_delay:delay,personas:[{name,agent:'claude',credentials_file:join(root,'credentials.json'),working_directory:cwd,channels:[{id:channel,delivery:'all'}],permission_prompts:channel}]},stateDir)
+      const input = makePersonaConfigInput({session_restart_delay:delay,personas:[{name,agent:'claude',agent_delivery:'busy_send',credentials_file:join(root,'credentials.json'),working_directory:cwd,channels:[{id:channel,delivery:'all'}],permission_prompts:channel}]},stateDir)
       const bytes=Buffer.from(JSON.stringify(input));writeFileSync(config,bytes)
       writeFileSync(record,serializeSharedChannelState(initialSharedChannelState(bytes,parsePersonaConfigBytes(bytes,config,stateDir))))
     }
@@ -4496,7 +4603,7 @@ test('shared registered-hook controls bind the actual row and fail closed withou
       setAuditClient(Object.assign(makeStubClient(), {
         async get() { calls.push('get'); gets++; change?.(); return structuredClone(row) },
         async sendKeys(args: any) { calls.push('send');assert.deepEqual(args,{instance_id:id,text:sentinel});if(sendError)throw Error('unknown');if(!stays)row.state='ended' },
-        async resume(args: any) { assert(oldLifeExited,'resume must follow old-life exit');calls.push('resume');assert.deepEqual(args,{instance_id:id});if(resumeError)throw Error('uncertain');if(!stays)row.state='waiting' },
+        async resume(args: any) { assert(oldLifeExited,'resume must follow old-life exit');calls.push('resume');assert.deepEqual(args,{instance_id:id,delivery:'busy_send'});if(resumeError)throw Error('uncertain');if(!stays)row.state='waiting' },
         async close() { calls.push('close') },
       }))
     }
@@ -4634,7 +4741,7 @@ test('shared registered-hook controls bind the actual row and fail closed withou
       const source=readFileSync(join(INTEGRATION_DIR,'fixtures/shared-stub-permission.ts'),'utf8')
       const assigned=[...source.matchAll(/failureStep = ([^\n]+)/g)].map(m=>m[1])
       assert(assigned.length>5&&assigned.every(v=>/^'[a-z :-]+'$/.test(v)),'every step label is a fixed literal')
-      assert.match(source,/^catch \{\n.*\n  console\.error\(`FAIL: shared-stub-permission: prerequisites, session binding or registered hook evidence failed \(step=\$\{failureStep\} state=\$\{failureState \?\? 'unknown'\}\)`\)$/m)
+      assert.match(source,/^catch \(error\) \{\n  Object\.assign\(failureFacts, adFailureFacts\(error\)\)\n.*\n  console\.error\(`FAIL: shared-stub-permission: prerequisites, session binding or registered hook evidence failed \(step=\$\{failureStep\} state=\$\{failureState \?\? 'unknown'\}\)`\)$/m)
     })
     await check('applied automatic restarts must be off; pending config cannot override',async()=>{
       reset();configFor(1);writeFileSync(config,'{}');await assert.rejects(invoke('notice-end'));assert.equal(calls.length,0)
@@ -4914,7 +5021,7 @@ test('shared registered-hook controls bind the actual row and fail closed withou
       expect(clock.now() - r.started).toBe(20000)
       expect(readFileSync(r.control, 'utf8')).toBe(`receipt:${receiptHash}\n`)
       expect(captured.slice(logged).map(args => JSON.parse(String(args[0])))).toEqual([{
-        instance_id: id, session_id: session, command: 'receipt', state: 'waiting' }])
+        instance_id: id, session_id: session, command: 'receipt', state: 'waiting', wake_ended: true, covered: false }])
       r.done()
     })
     await check('a late submission leaves the receipt observation its own unchanged bound, with one release', async () => {
@@ -4942,7 +5049,7 @@ test('shared registered-hook controls bind the actual row and fail closed withou
       expect(readFileSync(r.control, 'utf8')).toBe(`receipt:${receiptHash}\n`)
       expect(auditFailure()).toEqual({ step: 'registered hook evidence', state: 'waiting' })
       expect(auditMetadata()).toBe('shared-stub-permission: failure metadata command=receipt prior=0 bound=observation ' +
-        `deadline_ms=20000 submitted=1 receipt=0 records_read_at=${end} last_record_at=1794059070.251198 ` +
+        `deadline_ms=20000 held_read=pair read_instability=0 submitted=1 receipt=0 wake_stops=0 records_read_at=${end} last_record_at=1794059070.251198 ` +
         `elapsed_ms=20000 ad_read_at=${end} ad_state=waiting`)
       r.done()
       const late = receiptFixture()
@@ -5376,7 +5483,7 @@ function sharedShellControl(names: string[], body: string, options: {
     options.setup?.(root)
     const result = spawnSync('/bin/bash', ['--noprofile', '--norc', '-euc', 'source "$SCRIPT"', 'audit', ...(options.args ?? [])], {
       encoding: 'utf8', timeout: 4000,
-      env: hostSafeChildEnv(join(root, 'home'), { tools: ['realpath', 'jq', 'cat', 'mv', 'cp', 'mkdir', 'sha256sum', 'tr', 'python3'], extras: {
+      env: hostSafeChildEnv(join(root, 'home'), { tools: ['realpath', 'jq', 'cat', 'mv', 'cp', 'mkdir', 'sha256sum', 'tr', 'python3', 'mktemp'], extras: {
         SCRIPT: script, SCENARIO_ROOT: root, SLACK_STATE_DIR: join(root, 'state'), SCENARIO_FIXTURES: join(root, 'fixtures'),
         SCENARIO_SLACK_PUSH_S: '5', RECORD_WAIT_S: '10', SCENARIO_POLL_S: '0', TEST_NAME: 'audit', SCENARIO_TAG: 'audit',
         TRACE: join(root, 'trace'), CLOCK: join(root, 'clock'), COUNTER: join(root, 'counter'), TIMEOUTS: join(root, 'timeouts'),
@@ -5477,7 +5584,7 @@ shared_queue_receipts() {
 DELIVERY_IDLE_WAIT_S=3; DELIVERY_MAX_WAIT_S=7
 shared_wait_queue_drained alpha original archive
 `
-    const r = sharedShellControl(['_scenario_check_timeout', 'shared_wait_queue_drained'], body, { env: { PROBE_CASE: mode } })
+    const r = sharedShellControl(['_scenario_check_timeout', '_scenario_queue_receipt_stderr_file', 'shared_wait_queue_drained'], body, { env: { PROBE_CASE: mode } })
     expect(r.status === 0).toBe(mode === 'progressing')
     const reads: Record<string, number> = { progressing: 3, repeated: 4, regressed: 4, overall: 7, unreadable: 3 }
     expect(r.trace).toBe('read\n'.repeat(reads[mode]!))

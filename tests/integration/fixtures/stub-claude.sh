@@ -19,12 +19,16 @@
 # `receipt-only` writes the record and leaves the turn open (no Stop) until a
 # later `stop` fires Stop. While a turn is open no new message may be typed,
 # and `stop` without an open turn is refused (the stub exits 1).
-# FileChanged settings enable covered wait_turn transport: wake-file take-in,
+# FileChanged settings enable covered idle transport for either send mode: wake-file take-in,
 # exact Message receipts, wrapped UserPromptSubmit sightings and Stop. This
-# does not model the real composer or PostToolBatch steer (CSCB uses wait_turn).
+# does not model the real composer or PostToolBatch steer; native timing needs a real model.
 # Launch argv are recorded under flock, shell-quoted in stub-claude-launch-args
 # and as one JSON object per launch (cwd, instance_id, argv elements whole) in
 # stub-claude-launches.jsonl; --version only prints its pinned line.
+# An opt-in stub-claude-record-config-dir file beside the stub enables a
+# separate startup projection in stub-claude-config-dirs.jsonl: launch identity
+# and only CLAUDE_CONFIG_DIR's presence/value (absent is false/null). No other
+# environment values are recorded by this projection.
 
 set -uo pipefail
 
@@ -44,12 +48,20 @@ fi
 SETTINGS_JSON=""
 RESUME_SID=""
 MCP_CONFIG=""
+NATIVE_SESSION_ID=""
+NATIVE_DEBUG_FILE=""
 prev=""
 for arg in "$@"; do
     case "${prev}" in
         --settings)   SETTINGS_JSON="${arg}" ;;
         --resume)     RESUME_SID="${arg}" ;;
         --mcp-config) MCP_CONFIG="${arg}" ;;
+        --session-id) NATIVE_SESSION_ID="${arg}" ;;
+        --debug-file) NATIVE_DEBUG_FILE="${arg}" ;;
+    esac
+    case "${arg}" in
+        --session-id=*) NATIVE_SESSION_ID="${arg#*=}" ;;
+        --debug-file=*) NATIVE_DEBUG_FILE="${arg#*=}" ;;
     esac
     prev="${arg}"
 done
@@ -59,7 +71,7 @@ done
 # reuse the id agent-director passed. Claude Code stores transcripts at
 # ~/.claude/projects/<cwd-with-slashes-and-dots-as-dashes>/<session_id>.jsonl.
 # ---------------------------------------------------------------------------
-SESSION_ID="${RESUME_SID}"
+SESSION_ID="${RESUME_SID:-${NATIVE_SESSION_ID}}"
 if [[ -z "${SESSION_ID}" ]]; then
     SESSION_ID="$(cat /proc/sys/kernel/random/uuid 2>/dev/null \
         || python3 -c 'import uuid;print(uuid.uuid4())' 2>/dev/null \
@@ -69,6 +81,10 @@ fi
 REALCWD="$(pwd -P)"
 PROJ_KEY="$(printf '%s' "${REALCWD}" | sed 's#[/._]#-#g')"
 PROJ_DIR="${HOME}/.claude/projects/${PROJ_KEY}"
+if [[ -n "${NATIVE_SESSION_ID}" || -n "${NATIVE_DEBUG_FILE}" ]]; then
+    PROJ_KEY="$(printf '%s' "${REALCWD}" | sed 's/[^A-Za-z0-9-]/-/g')"
+    PROJ_DIR="${CLAUDE_CONFIG_DIR:-${HOME}/.claude}/projects/${PROJ_KEY}"
+fi
 TRANSCRIPT="${PROJ_DIR}/${SESSION_ID}.jsonl"
 
 ensure_transcript() {
@@ -132,6 +148,21 @@ if launch_record="$(jq -nc --arg cwd "${REALCWD}" --arg instance_id "${AGENT_DIR
         || printf 'stub-claude[%s]: could not record the launch in %s\n' "$$" "${STUB_LAUNCHES_FILE}" >&2
 else
     printf 'stub-claude[%s]: could not build the launch record for %s\n' "$$" "${STUB_LAUNCHES_FILE}" >&2
+fi
+
+if [[ -f "${STUB_DIR}/stub-claude-record-config-dir" ]]; then
+    config_dir_present=false
+    config_dir_value=null
+    if [[ -v CLAUDE_CONFIG_DIR ]]; then
+        config_dir_present=true
+        config_dir_value="$(printf '%s' "${CLAUDE_CONFIG_DIR}" | jq -Rs .)" || exit 1
+    fi
+    config_dir_record="$(jq -nc --arg cwd "${REALCWD}" \
+        --arg instance_id "${AGENT_DIRECTOR_INSTANCE_ID:-}" --arg session_id "${SESSION_ID}" \
+        --argjson present "${config_dir_present}" --argjson value "${config_dir_value}" \
+        '{cwd: $cwd, instance_id: $instance_id, session_id: $session_id, present: $present, value: $value}')" || exit 1
+    { /usr/bin/flock -x 9 && printf '%s\n' "${config_dir_record}" >&9; } \
+        9>> "${STUB_DIR}/stub-claude-config-dirs.jsonl" || exit 1
 fi
 
 MODE="${MODE_AT_ONCE}"
@@ -234,6 +265,36 @@ declare -A WAKE_PIDS=() WAKE_OFFSETS=() WAKE_FILES=()
 WAKE_SEQUENCE=0
 CAPTURE_START=0
 COVERED_TAKING=0
+MATCHER_POLL_DELAY_MS=-1
+# Test-73 opts into timing evidence for either watch registration route.
+record_wake_watch() {
+    local path="$1" route="$2" delay="$3" started="${4:-}" exited="${5:-}" registered="${EPOCHREALTIME}"
+    jq -nc --arg instance "${AGENT_DIRECTOR_INSTANCE_ID:-}" --arg session "${SESSION_ID}" \
+        --argjson pid "$$" --arg path "${path}" --arg route "${route}" --arg started "${started}" --arg exited "${exited}" \
+        --arg registered "${registered}" --argjson delay "${delay}" \
+        '{instance_id:$instance,session_id:$session,pid:$pid,path:$path,route:$route,delay_ms:$delay,
+          hook_start_ms:(if $started == "" then null else ($started|tonumber)*1000 end),
+          hook_exit_ms:(if $exited == "" then null else ($exited|tonumber)*1000 end),
+          watch_registered_ms:(($registered|tonumber)*1000)}' \
+        >> "${STUB_DIR}/stub-claude-watches.jsonl" || stub_self_exit fixture-io 1
+}
+register_matcher_wakes() {
+    local path
+    # AD's watch-only entries name literal absolute paths, not delivering
+    # commands. Observe them before SessionStart can make its single touch.
+    while IFS= read -r -d '' path; do
+        [[ ! -v 'WAKE_MTIMES[${path}]' ]] || continue
+        WAKE_PATHS+=("${path}")
+        WAKE_MTIMES["${path}"]="$(stat -c '%y' -- "${path}" 2>/dev/null)" || WAKE_MTIMES["${path}"]=""
+        if [[ -f "${STUB_DIR}/stub-claude-watch-delay-ms" ]]; then
+            IFS= read -r MATCHER_POLL_DELAY_MS < "${STUB_DIR}/stub-claude-watch-delay-ms" || stub_self_exit watch-delay 1
+            [[ "${MATCHER_POLL_DELAY_MS}" =~ ^(0|[1-9][0-9]{0,2})$ ]] && (( MATCHER_POLL_DELAY_MS <= 500 )) || stub_self_exit watch-delay 1
+            record_wake_watch "${path}" settings-matcher "${MATCHER_POLL_DELAY_MS}"
+        fi
+    done < <(jq -nj --argjson s "${SETTINGS_JSON}" '
+        [$s.hooks.FileChanged[]? | select(.hooks == []) | .matcher |
+          select(type == "string" and startswith("/"))] | unique[] | . + "\u0000"' 2>/dev/null)
+}
 if [[ -n "${SETTINGS_JSON}" ]]; then
     if jq -nj --argjson s "${SETTINGS_JSON}" --arg ev SessionStart \
         "${HOOK_ARGV_JQ}" > "${HOOK_FILE}" 2>/dev/null; then
@@ -249,6 +310,7 @@ if [[ -n "${SETTINGS_JSON}" ]]; then
     if (( ${#WAKE_HOOKS[@]} > 0 )); then
         COVERED=1
         stub_arm_exit_record
+        register_matcher_wakes
         for event in UserPromptSubmit Stop; do
             jq -nj --argjson s "${SETTINGS_JSON}" --arg ev "${event}" "${HOOK_ARGV_JQ}" > "${HOOK_FILE}" || stub_self_exit hook-settings 1
             case "${event}" in
@@ -278,7 +340,7 @@ SENTINEL="__CSCB_TEST_EXIT__"
 # Runs each argv as a direct child of this process, one after another, with
 # HOOK_FILE on stdin. A hook's exit status is not acted on.
 fire_hooks() {
-    local n
+    local n watch_delay=-1 hook_started='' hook_exited='' delay_seconds hook_rc
     while (( $# > 0 )); do
         n="$1"
         shift
@@ -286,7 +348,17 @@ fire_hooks() {
             return 0
         fi
         if (( ${CAPTURE_START:-0} )); then
+            # Preserve the legacy test-73 delayed-registration/retry probe.
+            # Matcher watches already have their setup baseline and are never
+            # reset here, even if SessionStart also supplies the same path.
+            if [[ -n "${STUB_DIR:-}" && -f "${STUB_DIR:-}/stub-claude-watch-delay-ms" ]]; then
+                IFS= read -r watch_delay < "${STUB_DIR}/stub-claude-watch-delay-ms" || stub_self_exit watch-delay 1
+                [[ "${watch_delay}" =~ ^(0|[1-9][0-9]{0,2})$ ]] && (( watch_delay <= 500 )) || stub_self_exit watch-delay 1
+                hook_started="${EPOCHREALTIME}"
+            fi
             "${@:1:n}" < "${HOOK_FILE}" > "${HOOK_FILE}.out" 2>/dev/null
+            hook_rc=$?
+            hook_exited="${EPOCHREALTIME}"
             # SessionStart can refire. Merge its paths without resetting mtime
             # observations, so a refire cannot deliver the same wake twice.
             local path
@@ -295,12 +367,20 @@ fire_hooks() {
                 if [[ ! -v 'WAKE_MTIMES[${path}]' ]]; then
                     WAKE_PATHS+=("${path}")
                     WAKE_MTIMES["${path}"]=""
+                    if (( watch_delay >= 0 )); then
+                        printf -v delay_seconds '0.%03d' "${watch_delay}"
+                        sleep "${delay_seconds}"
+                        WAKE_MTIMES["${path}"]="$(stat -c '%y' -- "${path}" 2>/dev/null)" || stub_self_exit watch-stat 1
+                        record_wake_watch "${path}" session-start "${watch_delay}" "${hook_started}" "${hook_exited}"
+                    fi
                 fi
             done < <(jq -sj '[.[] | .hookSpecificOutput.watchPaths[]? | select(type == "string")] | unique[] | . + "\u0000"' "${HOOK_FILE}.out" 2>/dev/null)
             rm -f "${HOOK_FILE}.out"
         else
             "${@:1:n}" < "${HOOK_FILE}" >/dev/null 2>&1
+            hook_rc=$?
         fi
+        if (( ${REPORT_BARRIER_ACTIVE:-0} && hook_rc != 0 )); then stub_self_exit report-barrier-hook 1; fi
         shift "${n}"
     done
 }
@@ -317,11 +397,39 @@ fire_session_start() {
     CAPTURE_START=0
 }
 
+# Test 24 opts in to passive metadata only. No raw input, settings, hook argv
+# or environment values are recorded; a missed/contended record stays unknown.
+stub_lifecycle_record() {
+    [[ -n "${STUB_DIR:-}" ]] || return 0
+    [[ -f "${STUB_DIR}/stub-claude-lifecycle-diagnostics" && ! -L "${STUB_DIR}/stub-claude-lifecycle-diagnostics" ]] || return 0
+    local event="$1" input_hash="" input_bytes=0 session_hash identity record file="${STUB_DIR}/stub-claude-lifecycle.jsonl"
+    [[ ! -L "${file}" && ( ! -e "${file}" || -f "${file}" ) ]] || return 0
+    identity="${AGENT_DIRECTOR_INSTANCE_ID:-}"
+    [[ "${identity}" =~ ^cscb_[a-zA-Z0-9_]{1,100}$ ]] || identity=unavailable
+    session_hash="$(printf '%s' "${SESSION_ID}" | sha256sum)" || return 0
+    session_hash="${session_hash%% *}"
+    if (( $# > 1 )); then
+        input_hash="$(printf '%s' "$2" | sha256sum)" || return 0
+        input_hash="${input_hash%% *}"
+        local LC_ALL=C
+        input_bytes=${#2}
+    fi
+    record="$(jq -nc --arg event "${event}" --arg id "${identity}" --arg session_hash "${session_hash}" \
+        --arg input_hash "${input_hash}" --argjson bytes "${input_bytes}" --argjson pid "$$" --arg at "${EPOCHREALTIME}" \
+        '{event:$event,instance_id:$id,pid:$pid,session_hash:$session_hash,at:$at,input_sha256:$input_hash,input_bytes:$bytes}')" || return 0
+    { /usr/bin/flock -n -x 9 && python3 -I -c 'import os,sys
+if os.fstat(9).st_size <= 65280: os.write(9,sys.argv[1].encode("ascii")+b"\n")' "${record}"; } \
+        9>> "${file}" 2>/dev/null || true
+    return 0
+}
+
 fire_session_end() {
     if (( ${#END_HOOKS[@]} > 0 )); then
+        stub_lifecycle_record session-end-dispatched
         printf '{"hook_event_name":"SessionEnd","session_id":"%s","cwd":"%s","transcript_path":"%s","reason":"exit"}\n' \
             "${SESSION_ID}" "${REALCWD}" "${TRANSCRIPT}" > "${HOOK_FILE}" \
             && fire_hooks "${END_HOOKS[@]}"
+        stub_lifecycle_record session-end-returned
         rm -f "${HOOK_FILE}"
     fi
 }
@@ -337,14 +445,24 @@ DISPLAY_NEXT=0
 # belong to the conversation, so never replay its consumed prefix in a new PID.
 # The legacy route keeps its original per-process cursor and file I/O.
 DISPLAY_CURSOR="${DISPLAY_CONTROL}.cursor"
-if (( COVERED )) && [[ -n "${RESUME_SID}" && "${MODE}" == "${MODE_DISPLAYED_STATES}" && -f "${DISPLAY_CURSOR}" ]]; then
-    [[ -f "${DISPLAY_CONTROL}" ]] || stub_self_exit cursor 1
+# Test 74 opts this private stub installation into conversation-owned controls
+# across both delivery directions. Ordinary legacy fixtures keep their cursor.
+# Covered resumes keep their own rule; the opt-in adds only the uncovered case.
+DISPLAY_PERSIST_CURSOR="${COVERED}"
+if [[ -f "${STUB_DIR}/stub-claude-switch-cursor" ]]; then DISPLAY_PERSIST_CURSOR=1; fi
+if [[ -n "${RESUME_SID}" ]] && { { (( COVERED )) && [[ -e "${DISPLAY_CONTROL}" || -e "${DISPLAY_CURSOR}" ]]; } \
+    || { (( DISPLAY_PERSIST_CURSOR )) && [[ "${MODE}" == "${MODE_DISPLAYED_STATES}" && -f "${DISPLAY_CURSOR}" ]]; }; }; then
+    [[ -f "${DISPLAY_CONTROL}" && -f "${DISPLAY_CURSOR}" ]] || stub_self_exit cursor 1
     mapfile -t cursor_lines < "${DISPLAY_CURSOR}"
     (( ${#cursor_lines[@]} == 1 )) && [[ "${cursor_lines[0]}" =~ ^(0|[1-9][0-9]{0,8})$ ]] || stub_self_exit cursor 1
     DISPLAY_NEXT="${cursor_lines[0]}"
 fi
 DISPLAY_TEXT=""
 DISPLAY_TEXT_HASH=""
+DISPLAY_TEXT_WAKE=""
+DISPLAY_PENDING_TEXTS=()
+DISPLAY_PENDING_HASHES=()
+DISPLAY_BATCH_HASHES=()
 # 1 between `receipt-only` and `stop`: the receipt written, Stop not yet fired.
 DISPLAY_STOP_DUE=0
 DISPLAY_AGENT_ID=""
@@ -352,8 +470,10 @@ declare -A DISPLAY_HOOK_PIDS=()
 display_record() {
     jq -nc --arg command "$1" --arg event "$2" --arg instance "${AGENT_DIRECTOR_INSTANCE_ID:-}" \
         --arg session "${SESSION_ID}" --argjson pid "${3:-$$}" --arg at "${EPOCHREALTIME}" --arg hash "${4:-${DISPLAY_TEXT_HASH:-}}" \
+        --arg wake "${COVERED_PROMPT_ID:-${DISPLAY_TEXT_WAKE:-}}" \
         '{command:$command,event:$event,instance_id:$instance,session_id:$session,pid:$pid,at:$at} +
-         (if $hash == "" then {} else {text_hash:$hash} end)' >> "${DISPLAY_RECORD}"
+         (if $hash == "" then {} else {text_hash:$hash} end) +
+         (if $wake == "" then {} else {wake_id:$wake} end)' >> "${DISPLAY_RECORD}"
 }
 display_payload() {
     jq -nc --arg event "$1" --arg session "${SESSION_ID}" --arg cwd "${REALCWD}" --arg path "${TRANSCRIPT}" --arg marker "${2:-}" --arg agent "${DISPLAY_AGENT_ID:-}" \
@@ -362,18 +482,18 @@ display_payload() {
 }
 display_controls() {
     [[ -f "${DISPLAY_CONTROL}" ]] || return 0
-    local commands=() command index token n pid
+    local commands=() command index token n pid receipt_hash
     # Consume only newline-terminated controls; an append in progress must
     # never advance DISPLAY_NEXT past a partial identity.
     while IFS= read -r command; do commands+=("${command}"); done < "${DISPLAY_CONTROL}"
-    if (( ${COVERED:-0} )); then
+    if (( ${DISPLAY_PERSIST_CURSOR:-0} )); then
         (( DISPLAY_NEXT <= ${#commands[@]} )) || stub_self_exit cursor 1
     fi
     while (( DISPLAY_NEXT < ${#commands[@]} )); do
         index="${DISPLAY_NEXT}"
         DISPLAY_NEXT=$(( DISPLAY_NEXT + 1 ))
         command="${commands[index]}"
-        if (( ${COVERED:-0} )); then
+        if (( ${DISPLAY_PERSIST_CURSOR:-0} )); then
             # Publish consumption before a hook can expose waiting and permit
             # conditional pause. Atomic replacement retains a complete cursor
             # even when SIGTERM lands here; receipt proof still needs its record.
@@ -381,6 +501,24 @@ display_controls() {
                 mv -f -- "${DISPLAY_CURSOR}.$$" "${DISPLAY_CURSOR}" || stub_self_exit cursor 1
         fi
         case "${command}" in
+            working)
+                # A registered-hook state fixture, not native input or a
+                # receipt. Used by the legacy normalization-only consumer.
+                DISPLAY_STOP_DUE=1
+                display_payload UserPromptSubmit
+                fire_hooks "${PROMPT_HOOKS[@]}"
+                display_record "${command}" UserPromptSubmit
+                ;;
+            term-resistant)
+                # Explicit owned shutdown fault. Publish only after TERM is
+                # ignored; no STOP/CONT assumption or AD response substitute.
+                trap '' TERM
+                display_record "${command}" none
+                ;;
+            term-normal)
+                trap - TERM
+                display_record "${command}" none
+                ;;
             subagent)
                 DISPLAY_AGENT_ID="fixture-background-subagent"
                 display_record "${command}" none
@@ -396,20 +534,38 @@ display_controls() {
                     stub_self_exit receipt-mismatch 1
                 fi
                 command=receipt
+                receipt_hash="${DISPLAY_TEXT_HASH}"
                 append_user_receipt "${DISPLAY_TEXT}"
-                DISPLAY_TEXT=""
-                display_payload Stop
-                fire_hooks "${STOP_HOOKS[@]}"
-                display_record "${command}" Stop
+                if [[ -n "${DISPLAY_PENDING_TEXTS[0]:-}" ]]; then
+                    DISPLAY_TEXT="${DISPLAY_PENDING_TEXTS[0]}"; DISPLAY_TEXT_HASH="${DISPLAY_PENDING_HASHES[0]}"
+                    DISPLAY_PENDING_TEXTS=("${DISPLAY_PENDING_TEXTS[@]:1}"); DISPLAY_PENDING_HASHES=("${DISPLAY_PENDING_HASHES[@]:1}")
+                else DISPLAY_TEXT=""; fi
+                if [[ -n "${DISPLAY_TEXT}" ]]; then
+                    # One prompt contains all Messages in the wake. Keep the
+                    # turn open until every member has its exact receipt.
+                    DISPLAY_STOP_DUE=1
+                    display_record receipt-only none "$$" "${receipt_hash}"
+                else
+                    DISPLAY_STOP_DUE=0
+                    display_payload Stop
+                    fire_hooks "${STOP_HOOKS[@]}"
+                    display_record "${command}" Stop "$$" "${receipt_hash}"
+                fi
                 ;;
             receipt-only)
                 [[ -n "${DISPLAY_TEXT}" ]] || stub_self_exit control 1
+                receipt_hash="${DISPLAY_TEXT_HASH}"
                 append_user_receipt "${DISPLAY_TEXT}"
-                DISPLAY_TEXT=""
+                if [[ -n "${DISPLAY_PENDING_TEXTS[0]:-}" ]]; then
+                    DISPLAY_TEXT="${DISPLAY_PENDING_TEXTS[0]}"; DISPLAY_TEXT_HASH="${DISPLAY_PENDING_HASHES[0]}"
+                    DISPLAY_PENDING_TEXTS=("${DISPLAY_PENDING_TEXTS[@]:1}"); DISPLAY_PENDING_HASHES=("${DISPLAY_PENDING_HASHES[@]:1}")
+                else DISPLAY_TEXT=""; fi
                 DISPLAY_STOP_DUE=1
-                display_record "${command}" none
+                display_record "${command}" none "$$" "${receipt_hash}"
                 ;;
             stop)
+                # An explicit Stop cannot skip an unreceipted batch member.
+                [[ -z "${DISPLAY_TEXT_WAKE:-}" || -z "${DISPLAY_TEXT:-}" ]] || stub_self_exit control 1
                 if (( DISPLAY_STOP_DUE != 1 )) && [[ -z "${DISPLAY_AGENT_ID:-}" || -z "${DISPLAY_HOOK_PIDS[1]:-}" ]]; then stub_self_exit control 1; fi
                 DISPLAY_STOP_DUE=0
                 display_payload Stop
@@ -699,17 +855,52 @@ trap 'close_key_reader; close_mcp_session; rm -f "${HOOK_FILE}" "${STATUS_OUT}" 
 
 REPORTED=0
 AWAITING_ENTER=0
+INPUT_LOOP_READY=0
+NATIVE_READY_WRITTEN=0
+# AD observes this debug marker before typing native input. Publish it only
+# after report-in and read-loop initialization; manual-start remains gated.
+stub_native_ready() {
+    [[ -n "${NATIVE_DEBUG_FILE}" ]] || return 0
+    (( REPORTED && INPUT_LOOP_READY && ! NATIVE_READY_WRITTEN )) || return 0
+    printf '%s\n' 'Terminal capabilities: stub composer ready' >> "${NATIVE_DEBUG_FILE}" || exit 1
+    NATIVE_READY_WRITTEN=1
+}
 # While the report-in delay runs: when SessionStart is due, in milliseconds
 # since the epoch; 0 otherwise.
 REPORT_DUE_MS=0
 
 report_in() {
+    # Opt-in, launch-owned SessionStart barrier for the settle-window case.
+    # Other modes/scenarios take the original path. A resumed conversation
+    # gets a different PID, so it cannot replay its predecessor's release.
+    local report_barrier=""
+    if [[ "${MODE}" == "${MODE_AT_ONCE}" && -f "${STUB_DIR}/stub-claude-report-barrier" ]]; then
+        (( ${#START_HOOKS[@]} > 0 )) || stub_self_exit report-barrier-hook 1
+        report_barrier="${STUB_DIR}/stub-claude-report-barrier.$$"
+        [[ ! -L "${report_barrier}.ready" && ! -e "${report_barrier}.ready" && ! -e "${report_barrier}.release" ]] \
+            || stub_self_exit report-barrier 1
+        jq -nc --arg instance "${AGENT_DIRECTOR_INSTANCE_ID:-}" --arg session "${SESSION_ID}" --argjson pid "$$" \
+            '{instance_id:$instance,session_id:$session,pid:$pid}' > "${report_barrier}.ready.tmp" || stub_self_exit report-barrier 1
+        mv "${report_barrier}.ready.tmp" "${report_barrier}.ready" || stub_self_exit report-barrier 1
+        local report_deadline=$(( SECONDS + 30 ))
+        until [[ -f "${report_barrier}.release" && ! -L "${report_barrier}.release" ]]; do
+            (( SECONDS < report_deadline )) || stub_self_exit report-barrier-timeout 1
+            sleep 0.02
+        done
+    fi
     REPORTED=1
     AWAITING_ENTER=0
+    REPORT_BARRIER_ACTIVE=0
+    [[ -z "${report_barrier}" ]] || REPORT_BARRIER_ACTIVE=1
     fire_session_start
+    REPORT_BARRIER_ACTIVE=0
+    if [[ -n "${report_barrier}" ]]; then
+        printf 'reported\n' > "${report_barrier}.reported" || stub_self_exit report-barrier 1
+    fi
     draw_composer
     open_mcp_session
     start_refire
+    stub_native_ready
 }
 
 # Read raw keys so literal LF belongs to a message and CR alone submits it.
@@ -821,13 +1012,26 @@ take_in() {
             submitted_hash="$(printf '%s' "${line}" | sha256sum)" || stub_self_exit fixture-io 1
             submitted_hash="${submitted_hash%% *}"
             if [[ -n "${DISPLAY_TEXT}" ]] || (( DISPLAY_STOP_DUE )); then
-                # Preserve the refused input without overwriting the held text's
-                # identity or firing any hook/receipt for the second input.
+                # Distinct members of this one decoded wake share a prompt.
+                # A second terminal input, another wake, or a repeated member
+                # still preserves the held identity and fails closed.
+                local seen duplicate=0
+                for seen in "${DISPLAY_BATCH_HASHES[@]:-}"; do
+                    [[ "${seen}" != "${submitted_hash}" ]] || duplicate=1
+                done
+                if (( ${COVERED_TAKING:-0} && ! duplicate )) && [[ -n "${COVERED_PROMPT_ID:-}" && "${DISPLAY_TEXT_WAKE:-}" == "${COVERED_PROMPT_ID}" ]]; then
+                    DISPLAY_PENDING_TEXTS+=("${line}"); DISPLAY_PENDING_HASHES+=("${submitted_hash}")
+                    DISPLAY_BATCH_HASHES+=("${submitted_hash}")
+                    display_record submitted UserPromptSubmit "$$" "${submitted_hash}"
+                    return 0
+                fi
                 display_record submitted none "$$" "${submitted_hash}"
                 stub_self_exit duplicate-held-input 1
             fi
             DISPLAY_TEXT="${line}"
             DISPLAY_TEXT_HASH="${submitted_hash}"
+            DISPLAY_TEXT_WAKE="${COVERED_PROMPT_ID:-}"
+            DISPLAY_BATCH_HASHES=("${submitted_hash}")
             if (( ! ${COVERED_TAKING:-0} )); then
                 display_payload UserPromptSubmit
                 fire_hooks "${PROMPT_HOOKS[@]}"
@@ -858,6 +1062,7 @@ take_in() {
 # handle_line <line>: the complete submitted composer (literal LFs retained).
 handle_line() {
     local line="$1"
+    stub_lifecycle_record input-consumed "${line}"
     take_in "${line}"
     if (( AWAITING_ENTER )); then
         clear_manual_start
@@ -894,6 +1099,8 @@ covered_take_body() {
         rest="${rest#*"${separator}"}"
     done
     messages+=("${rest}")
+    COVERED_PROMPT_SEQUENCE=$(( ${COVERED_PROMPT_SEQUENCE:-0} + 1 ))
+    COVERED_PROMPT_ID="${SESSION_ID}:$$:${COVERED_PROMPT_SEQUENCE}"
     # Record this exact, sole sentinel after decoding its covered take-in and
     # before UPS can publish working. Observers bind only new records from the
     # same worker; older end records in a resumed conversation prove nothing.
@@ -983,7 +1190,14 @@ reap_file_changed() {
     fi
 }
 poll_wakes() {
-    local path mtime
+    local path mtime delay_seconds
+    if (( ${MATCHER_POLL_DELAY_MS:--1} >= 0 )); then
+        # Test-73's matcher route delays the first poll, never registration
+        # or its baseline. No retry is needed for a touch in this window.
+        printf -v delay_seconds '0.%03d' "${MATCHER_POLL_DELAY_MS}"
+        sleep "${delay_seconds}"
+        MATCHER_POLL_DELAY_MS=-1
+    fi
     for path in "${WAKE_PATHS[@]}"; do
         reap_file_changed "${path}"
         # Do not acknowledge mtime changes until the previous firing's last
@@ -998,9 +1212,9 @@ poll_wakes() {
 }
 
 # Read loop. While report-in is delayed, each read waits until SessionStart
-# is due. While the re-fire
-# runs, each read waits at most until the next tick. A timeout cannot discard
-# a partially typed message: each completed key is already in the composer.
+# is due. While re-fire runs, each read waits at most until the next tick.
+# Bash may store a key and still return a timeout status. The shared
+# post-read path handles that key once before returning to the timing loop.
 handle_key() {
     case "$1" in
         $'\r')
@@ -1025,12 +1239,26 @@ handle_key() {
     return 0
 }
 
+stub_handle_read() {
+    local status="$1" value="$2"
+    if (( status == 0 || status > 128 )) && [[ -n "${value}" ]]; then
+        handle_key "${value}"
+        if [[ -f "${INPUT_CONSUMED_RECORD}" ]]; then
+            printf 'consumed\n' >> "${INPUT_CONSUMED_RECORD}"
+        fi
+    fi
+    # A timeout always returns to timing logic, with or without a key.
+    (( status == 0 || status > 128 ))
+}
+
 # The direct-composer self-check opts in by creating this per-process file
 # before sending input. A fixed record after each handled key provides a
 # consumption barrier without exposing message contents or reading the TUI.
 INPUT_CONSUMED_RECORD="${STUB_DIR}/stub-claude-input-consumed.$$"
+INPUT_LOOP_READY=1
+stub_native_ready
 while :; do
-    if (( COVERED && REPORTED )); then poll_wakes; fi
+    if (( COVERED && REPORTED )); then display_controls; poll_wakes; fi
     key=""
     if (( REPORT_DUE_MS > 0 )); then
         now_ms
@@ -1044,9 +1272,6 @@ while :; do
         printf -v wait_s '%d.%03d' $(( wait_ms / 1000 )) $(( wait_ms % 1000 ))
         IFS= read -r -N 1 -t "${wait_s}" key
         rc=$?
-        if (( rc > 128 )); then
-            continue
-        fi
     elif (( REFIRE_ON )); then
         now_ms
         wait_ms=$(( NEXT_TICK_MS - NOW_MS ))
@@ -1060,28 +1285,20 @@ while :; do
         printf -v wait_s '%d.%03d' $(( wait_ms / 1000 )) $(( wait_ms % 1000 ))
         IFS= read -r -N 1 -t "${wait_s}" key
         rc=$?
-        if (( rc > 128 )); then
-            continue
-        fi
     elif [[ "${MODE}" == "${MODE_DISPLAYED_STATES}" ]]; then
-        display_controls
+        (( COVERED )) || display_controls
         IFS= read -r -N 1 -t 0.1 key
         rc=$?
-        (( rc > 128 )) && continue
     elif (( COVERED )); then
         IFS= read -r -N 1 -t 0.1 key
         rc=$?
-        (( rc > 128 )) && continue
     else
         IFS= read -r -N 1 key
         rc=$?
     fi
-    # stdin closed (tmux pane killed): exit.
-    (( rc == 0 )) || break
-    handle_key "${key}"
-    if [[ -f "${INPUT_CONSUMED_RECORD}" ]]; then
-        printf 'consumed\n' >> "${INPUT_CONSUMED_RECORD}"
-    fi
+    # Every read, timed or blocking, takes the same lossless path. EOF/error
+    # ends the worker; timeout returns to the existing timing branches.
+    stub_handle_read "${rc}" "${key}" || break
 done
 
 stub_self_exit closed-stdin 0

@@ -1,11 +1,14 @@
-import { refusePersona } from './test-helpers/persona-config.ts'
+import { requireSupportedPersona, makeMultiPersonaConfig, makePersonaConfig, refusePersona, refusedPersona } from './test-helpers/persona-config.ts'
+import { _resetConfiguredPersonaQuery, _resetNotConnectedEpisodes, forgetNotConnectedEpisode, buildNotConnectedNotice, notifyAgentManagedNotConnected, notifyPersonaNotConnected, notifyDisconnectedWithAutoRestartDisabled, setDeliveryLifecycle, setDeliveryPersonaLookup, setConfiguredPersonaQuery, setConflictLatch, setSessionNotifier, inspectPersonaUpgrade } from '../src/session-manager.ts'
 import { _resetRunningAgents, recordRunningAgentLaunch, runningAgentOf, runningAgentProfileOf } from '../src/running-agent.ts'
 import { captureMcpDeliveryEpoch, clearMcpDeliveryState, forgetMcpDeliveryState, hasDeliveryReceiptSinceMcpConnected, noteDeliveryReceiptConfirmed, noteMcpConnected } from '../src/mcp-delivery-state.ts'
 import { createDeliveryLifecycle } from '../src/delivery-lifecycle.ts'
 import { makeNotifierHarness } from './test-helpers/persona-notifier.ts'
 import { CLAUDE_PROFILE, CODEX_PROFILE } from '../src/agent-profiles.ts'
-import { inspectPersonaUpgrade } from '../src/session-manager.ts'
 import { makeRecoveryHarness, personaRow, recordCallOrder, type RecoveryHarness } from './test-helpers/recovery-harness.ts'
+import { setOwnRowSettleServices } from '../src/own-row-settle.ts'
+beforeEach(() => setOwnRowSettleServices({ effectiveWaitMs: () => 0 }))
+afterEach(() => setOwnRowSettleServices())
 /**
  * health-check.test.ts — Tests for the periodic liveness poller.
  *
@@ -75,20 +78,6 @@ import { personaInstanceId } from '../src/persona-identity.ts'
 import { createPersonaRelaunchGate } from '../src/persona-start.ts'
 import { _buildIsSessionAliveAdapter, _buildStatRouteImpl } from '../src/server.ts'
 import {
-  _resetConfiguredPersonaQuery,
-  _resetNotConnectedEpisodes,
-  forgetNotConnectedEpisode,
-  buildNotConnectedNotice,
-  notifyAgentManagedNotConnected,
-  notifyPersonaNotConnected,
-  notifyDisconnectedWithAutoRestartDisabled,
-  setDeliveryLifecycle,
-  setDeliveryPersonaLookup,
-  setConfiguredPersonaQuery,
-  setConflictLatch,
-  setSessionNotifier
-} from '../src/session-manager.ts'
-import {
   SAMPLE_LAUNCH_START_FRACTIONAL,
   SAMPLE_LAUNCH_START_WHOLE,
   cannedStatusResult,
@@ -108,7 +97,6 @@ import {
   sentinelInMessage,
 } from './test-helpers/credentials.ts'
 import { createFakeClock } from './test-helpers/fake-clock.ts'
-import { makeMultiPersonaConfig, makePersonaConfig } from './test-helpers/persona-config.ts'
 import {
   makeConnectionHarness,
   type ConnectionHarness,
@@ -176,6 +164,13 @@ beforeAll(() => {
 
 afterAll(() => {
   rmSync(baseDir, { recursive: true, force: true })
+})
+
+test('health work excludes refused declarations and all-refused has no work', () => {
+  const config = makeMultiPersonaConfig([{ name: 'alpha' }, { name: 'beta' }], baseDir)
+  const [alpha, beta] = config.personas
+  expect(buildPersonaWorkList({ ...config, personas: [refusedPersona(alpha!), beta!] })).toEqual({ [beta!.key]: beta!.working_directory })
+  expect(buildPersonaWorkList({ ...config, personas: config.personas.map(p => refusedPersona(p)) })).toEqual({})
 })
 
 /** Work list for one single-channel persona per name, built as production builds it. */
@@ -3062,7 +3057,7 @@ describe('a tick whose own liveness read latches P', () => {
       const lines = await capturingErrors(() => runTicks(deps, 3))
 
       expect(deps.isSessionAliveCalls).toEqual([P, B, P, B, P, B])
-      expect(statusCalls).toEqual([P, B, P, B, P, B].map(personaInstanceId))
+      expect(statusCalls).toEqual((pAnswer instanceof Error ? [P, B, P, B, P, B] : [P, P, B, P, P, B, P, P, B]).map(personaInstanceId))
       const scheduledB = { key: B, cwd: personas[B]! }
       expect(deps.scheduleRestartCalls).toEqual([scheduledB, scheduledB, scheduledB])
       expect(notified).toEqual([])
@@ -3307,7 +3302,7 @@ describe('health refreshes Running Agent through its installed production reader
   test.each([CLAUDE_PROFILE.agent, CODEX_PROFILE.agent, undefined, 'unsupported'])(
     'an eligible tick learns row Agent %s after server memory reset', async agent => {
       h = makeRecoveryHarness({ harnessNow: true })
-      const key = h.keys[0]!, persona = h.config.personas[0]!
+      const key = h.keys[0]!, persona = requireSupportedPersona(h.config.personas[0])
       h.script({ getResult: personaRow(h, key, { state: 'waiting', agent }), statusResult: cannedStatusResult({ state: 'waiting' }) })
       const order = recordCallOrder(h)
       const deps = makeDeps({ personas: buildPersonaWorkList({ ...h.config, personas: [persona] }), isSessionConnectedResult: true })
@@ -3335,7 +3330,7 @@ describe('health refreshes Running Agent through its installed production reader
 
   test.each(['claude', 'codex', undefined] as const)('existing full-row inspection resolves %s for disconnected recovery after reset', async agent => {
     h = makeRecoveryHarness({ harnessNow: true, personas: [{ name: 'alpha', agent: agent === 'codex' ? 'claude' : 'codex' }] })
-    const key = h.keys[0]!, persona = h.config.personas[0]!
+    const key = h.keys[0]!, persona = requireSupportedPersona(h.config.personas[0])
     const life = createDeliveryLifecycle({ clock: createFakeClock() })
     setDeliveryLifecycle(life)
     h.script({ getResult: personaRow(h, key, { state: 'waiting', agent }), statusResult: cannedStatusResult({ state: 'waiting' }) })

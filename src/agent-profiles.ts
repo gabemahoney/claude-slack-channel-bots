@@ -1,6 +1,25 @@
 import { buildClaudeLaunchArgs, memoryReadAllowRuleForFolder, type ClaudeLaunchArgsInput } from './claude-launch-args.ts'
 import { buildCodexAgentArgs, MCP_PERSONA_HEADER, selectDeveloperInstructionsText } from './codex-launch-args.ts'
 import { BOT_MCP_URL_LABEL_PREFIX, botMcpUrlLabelValue } from './bot-mcp-url.ts'
+import type { AgentDelivery, BusySendTiming } from './config.ts'
+import type { SpawnParams } from 'agent-director'
+
+export const AGENT_DELIVERY_TEMPLATE_NAMES = {
+  busy_send: 'slack-channel-bot',
+  typed: 'slack-channel-bot-typed',
+} as const
+
+/** Shared by launch defaults and the explicit per-message covered send. */
+export function busySendModeFor(timing: BusySendTiming): 'steer_turn' | 'wait_turn' {
+  return timing === 'after_turn' ? 'wait_turn' : 'steer_turn'
+}
+
+export interface AgentDeliverySelection {
+  agent_delivery?: AgentDelivery
+  busy_send_timing?: BusySendTiming
+}
+
+export type AgentDeliveryLaunchParams = Pick<SpawnParams, 'delivery' | 'send_mode'> & { template: string }
 
 export interface SpawnEnvironmentPolicy {
   managedChannel: boolean
@@ -41,6 +60,9 @@ export interface AgentProfile {
   /** User skills folder relative to the postinstall home, independent of the Bot's Agent Folder. */
   userSkillsSubdir: string
   templateName: string
+  deliverySettings: boolean
+  templates: readonly { name: string; delivery?: AgentDelivery }[]
+  deliveryLaunchParams: (selection: AgentDeliverySelection) => AgentDeliveryLaunchParams
   templatePermissions: { allowReply: boolean; deny: readonly string[] }
   spawnEnvironment: SpawnEnvironmentPolicy
   readsDisableAskUserAtSpawn: boolean
@@ -83,6 +105,19 @@ export const CLAUDE_PROFILE = {
   signInCommand: 'claude auth login',
   userSkillsSubdir: '.claude/skills',
   templateName: 'slack-channel-bot',
+  deliverySettings: true,
+  templates: [
+    { name: AGENT_DELIVERY_TEMPLATE_NAMES.busy_send, delivery: 'busy_send' },
+    { name: AGENT_DELIVERY_TEMPLATE_NAMES.typed, delivery: 'typed' },
+  ],
+  deliveryLaunchParams(selection: AgentDeliverySelection): AgentDeliveryLaunchParams {
+    const delivery = selection.agent_delivery
+    if (delivery === undefined) throw new Error('Launch requires validated Agent Delivery')
+    return {
+      template: AGENT_DELIVERY_TEMPLATE_NAMES[delivery], delivery,
+      ...(delivery === 'busy_send' ? { send_mode: busySendModeFor(selection.busy_send_timing ?? 'next_step') } : {}),
+    }
+  },
   templatePermissions: { allowReply: true, deny: ['AskUserQuestion'] },
   spawnEnvironment: { managedChannel: true, promptSuggestionsOff: true, autoUpdaterOff: true, feedbackSurveyOff: true },
   readsDisableAskUserAtSpawn: false,
@@ -116,6 +151,11 @@ export const CODEX_PROFILE = {
   signInCommand: 'codex login',
   userSkillsSubdir: '.agents/skills',
   templateName: 'slack-channel-bot-codex',
+  deliverySettings: false,
+  templates: [{ name: 'slack-channel-bot-codex' }],
+  deliveryLaunchParams(_selection: AgentDeliverySelection): AgentDeliveryLaunchParams {
+    return { template: this.templateName }
+  },
   templatePermissions: { allowReply: false, deny: [] },
   spawnEnvironment: { managedChannel: false, promptSuggestionsOff: false, autoUpdaterOff: false, feedbackSurveyOff: false },
   readsDisableAskUserAtSpawn: true,
@@ -154,6 +194,7 @@ export function sessionIdentificationMethods(): readonly AgentProfile['mcpSessio
 
 type Profiles = typeof AGENT_PROFILES
 export type AgentFolderSetting = Profiles[SupportedAgent]['agentFolder']['settingKey']
+export type AgentOnlySetting = AgentFolderSetting | 'agent_delivery' | 'busy_send_timing'
 
 /** Each registered Agent carries only its own accepted settings, even structurally. */
 export type SupportedPersonaAgentFields = {
@@ -163,16 +204,27 @@ export type SupportedPersonaAgentFields = {
     effort?: Profiles[Agent]['effortLevels'][number]
   } & Partial<Record<Profiles[Agent]['agentFolder']['settingKey'], string>>
     & Partial<Record<Exclude<AgentFolderSetting, Profiles[Agent]['agentFolder']['settingKey']>, never>>
+    & (Profiles[Agent]['deliverySettings'] extends true
+      ? { agent_delivery: AgentDelivery; busy_send_timing?: BusySendTiming }
+      : { agent_delivery?: never; busy_send_timing?: never })
 }[SupportedAgent]
 
 /** One ownership table, in profile declaration order, derived from the descriptors. */
-export const AGENT_ONLY_SETTINGS = [...new Set(Object.values(AGENT_PROFILES).map(profile => profile.agentFolder.settingKey))]
+export const AGENT_FOLDER_SETTINGS = [...new Set(Object.values(AGENT_PROFILES).map(profile => profile.agentFolder.settingKey))]
   .map(settingKey => ({
     settingKey,
     applicableAgents: SUPPORTED_AGENTS.filter(agent => AGENT_PROFILES[agent].agentFolder.settingKey === settingKey),
   }))
 
-export function agentOnlySettingReason(settingKey: AgentFolderSetting, applicableAgents: readonly SupportedAgent[]): string {
+export const AGENT_ONLY_SETTINGS = [
+  ...AGENT_FOLDER_SETTINGS,
+  ...(['agent_delivery', 'busy_send_timing'] as const).map(settingKey => ({
+    settingKey,
+    applicableAgents: SUPPORTED_AGENTS.filter(agent => AGENT_PROFILES[agent].deliverySettings),
+  })),
+]
+
+export function agentOnlySettingReason(settingKey: AgentOnlySetting, applicableAgents: readonly SupportedAgent[]): string {
   return `${settingKey} applies only to agent ${applicableAgents.map(agent => JSON.stringify(agent)).join(', ')}.`
 }
 

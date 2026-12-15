@@ -6,7 +6,7 @@ cache as a separate image and don't get invalidated on every CSCB source edit.
 
 ## Images
 
-- **`cscb-ci-base:v11`** (built from `docker/Dockerfile.test.base`) — slow base
+- **`cscb-ci-base:v12`** (built from `docker/Dockerfile.test.base`) — slow base
   layers (apt deps incl. tmux, bun, nodejs, cozempic, agent-director and native
   Claude/Codex versions). Built lazily once per host. No checkout source
   inside; published CSCB tarballs are fixtures. From the repo build context
@@ -14,7 +14,7 @@ cache as a separate image and don't get invalidated on every CSCB source edit.
   `docker/install-real-codex.sh`, and no `package.json`. What it holds is in
   [What the base holds](#what-the-base-holds).
 - **The run's test image** (built from `docker/Dockerfile.test`,
-  `FROM cscb-ci-base:v11`) — adds `docker/entrypoint.sh`, `tests/`,
+  `FROM cscb-ci-base:v12`) — adds `docker/entrypoint.sh`, `tests/`,
   `testplans/`, the `testuser` account, and the `ENTRYPOINT`. It also copies
   the current tree's `docker/ad-client-check.sh` with mode `0755` over
   `/opt/agent-director/check/ad-client-check.sh`, refreshing the checker even
@@ -23,7 +23,7 @@ cache as a separate image and don't get invalidated on every CSCB source edit.
   tags it only `cscb-ci-run:<RUN_ID>-<PID>-test`, and removes it at the run's
   end (see [The run's images and tags](#the-runs-images-and-tags)). The build
   should complete in under 10 s on a warm base.
-- **`cscb-ci-live:v2`** (built from `docker/Dockerfile.live`, `FROM cscb-ci-base:v11`)
+- **`cscb-ci-live:v2`** (built from `docker/Dockerfile.live`, `FROM cscb-ci-base:v12`)
   — the `/ci-live` image (see [/ci-live](#ci-live-the-live-slack-acceptance-run)
   below). It adds Claude Code at a pinned version with auto-update off, the
   agent-director binary the runner stages, checked against the base's
@@ -35,12 +35,12 @@ cache as a separate image and don't get invalidated on every CSCB source edit.
   Built on every `/ci-live` run.
 
 - **The candidate test image** (`docker/Dockerfile.test.candidate`,
-  `FROM cscb-ci-base:v11`) — the explicit `/ci --ad-candidate-dist` overlay.
-  Its base passes the same strict latest/provenance gate before the candidate
+  `FROM cscb-ci-base:v12`) — the explicit `/ci --ad-candidate-dist` overlay.
+  Its base passes the same pinned-release/provenance gate before the candidate
   is installed; its verdict remains selective and cannot satisfy a release gate.
 
 - **The heavy run's image** (`docker/Dockerfile.real-agent`,
-  `FROM cscb-ci-base:v11`) — a self-contained packed `package.tgz`, tests and
+  `FROM cscb-ci-base:v12`) — a self-contained packed `package.tgz`, tests and
   `docker/real-agent-job.sh` and `docker/real-agent-codex-job.sh`, tagged `cscb-real-agent:<run-id>` and removed
   by `scripts/real-agent-matrix.ts`. Jobs select native Claude through
   agent-director, install runtime latest inside the container when needed,
@@ -64,9 +64,9 @@ build is a one-time per-host cost per version tag. `/ci` builds no
 not build the base: it stops (exit 2) and asks for one `/ci` run when the base
 is missing.
 
-The images run agent-director `0.18.8` (commit `f2c9ce525e3c37e41e4884818354ffe8e793c8fb`), pinned in
+The images run agent-director `0.19.1` (commit `67c534c165e51c4a4255f7499be25e53ca16bf5c`), pinned in
 `docker/Dockerfile.test.base` by `AD_VERSION` and `AD_COMMIT`. The npm client
-is independently pinned by `AD_CLIENT_VERSION` to `0.18.8`, matching CSCB's
+is independently pinned by `AD_CLIENT_VERSION` to `0.19.1`, matching CSCB's
 exact package and lockfile dependency. The host compatibility floor remains
 `0.12.0`; the client version is independent of that floor. A separate off-PATH `0.17.0` fixture exercises
 legacy displayed states, alongside the retained `0.10.0` migration fixtures.
@@ -100,13 +100,13 @@ Every path is readable by every user, `testuser` included, except the global cli
 
 | Path | What it is |
 |---|---|
-| `/opt/agent-director/bin/agent-director` | The current release's binary (agent-director `0.18.8`, commit `AD_COMMIT`), the image's default agent-director. Its directory holds nothing else and is first on the default `PATH` (`/opt/agent-director/bin:/usr/local/sbin:/usr/local/bin:…`). An fmk script (test-0, and every script whose name carries `-fmk-`) drops this directory from its `PATH` and installs its selected runtime into its own HOME; bun stays available. `/usr/local/bin` holds no agent-director. In the live image the runner's staged binary takes this path (see [The live image's agent-director](#the-live-images-agent-director)), and `docker/live/`'s scripts put this directory first on their `PATH` |
+| `/opt/agent-director/bin/agent-director` | The current release's binary (agent-director `0.19.1`, commit `AD_COMMIT`), the image's default agent-director. Its directory holds nothing else and is first on the default `PATH` (`/opt/agent-director/bin:/usr/local/sbin:/usr/local/bin:…`). An fmk script (test-0, and every script whose name carries `-fmk-`) drops this directory from its `PATH` and installs its selected runtime into its own HOME; bun stays available. `/usr/local/bin` holds no agent-director. In the live image the runner's staged binary takes this path (see [The live image's agent-director](#the-live-images-agent-director)), and `docker/live/`'s scripts put this directory first on their `PATH` |
 | `/opt/agent-director/admin/agent-director-admin` | The release's operator tool (`delete`, `kill-finished`), from the same install. It and its directory are mode 0755, so a scenario harness running as `testuser` can run it by this path; `install.sh --binary` takes it as `--admin-binary`, as the fmk harness's install does (`install_ad_release` in `tests/integration/lib/scenario.sh`). Never on `PATH`: the build fails if `command -v agent-director-admin` finds one |
-| `/opt/agent-director/install/install.sh` | The runtime release's install script (mode 0755), from agent-director's source tree at `v0.18.8`, checked against `AD_INSTALL_SH_SHA256`. Off `PATH`; its directory holds nothing else |
-| `/opt/agent-director/client/agent-director-0.18.8.tgz` | The independently pinned TypeScript client tarball (`AD_CLIENT_VERSION`), from npm, checked against `AD_CLIENT_TGZ_SHA256` |
+| `/opt/agent-director/install/install.sh` | The runtime release's install script (mode 0755), from agent-director's source tree at `v0.19.1`, checked against `AD_INSTALL_SH_SHA256`. Off `PATH`; its directory holds nothing else |
+| `/opt/agent-director/client/agent-director-0.19.1.tgz` | The independently pinned TypeScript client tarball (`AD_CLIENT_VERSION`), from npm, checked against `AD_CLIENT_TGZ_SHA256` |
 | `/opt/agent-director/client/release.json` | Runtime provenance: `version`, `commit`, `binary_sha256`, `admin_sha256`, `installer_sha256`; independent client provenance: `client_version`, `client_tarball` (the path above), `client_tarball_sha256` |
 | `/opt/agent-director/check/ad-client-check.sh` | The client-under-test check (`docker/ad-client-check.sh`, mode 0755; `ci-live/lib/ad-client-check.ts` exports the path as `AD_CLIENT_CHECK`). Off `PATH`, outside the binary's directory. See [The client under test](#the-client-under-test) |
-| `/root/.bun/install/global/node_modules/agent-director` | The global agent-director client: installed with `bun add -g --ignore-scripts agent-director@0.18.8` from npm at `AD_CLIENT_VERSION` (it has no dependencies), then checked against the current runtime with `ad-client-check.sh --client`. Root-only (`/root` is 0700): this base build and `docker/Dockerfile.live` read it, both as root; `testuser` cannot |
+| `/root/.bun/install/global/node_modules/agent-director` | The global agent-director client: installed with `bun add -g --ignore-scripts agent-director@0.19.1` from npm at `AD_CLIENT_VERSION` (it has no dependencies), then checked against the current runtime with `ad-client-check.sh --client`. Root-only (`/root` is 0700): this base build and `docker/Dockerfile.live` read it, both as root; `testuser` cannot |
 | `/opt/agent-director-0.17.0/` | Separate legacy displayed-state fixture: `bin/agent-director`, `admin/agent-director-admin`, `install/install.sh` and `release.json`. All off `PATH`. Its record holds `version`, `commit`, `binary_sha256`, `admin_sha256` and `installer_sha256`; no separate npm client. Test 43 installs it only into a fresh scenario HOME/store/socket |
 | `/opt/agent-director-0.10.0/bin/agent-director` | agent-director 0.10.0's binary, off `PATH` |
 | `/opt/agent-director-0.10.0/agent-director-0.10.0.tgz` | The published agent-director 0.10.0 client, from npm |
@@ -259,7 +259,7 @@ git -C "$CSCB_AD_SRC_DIR" show "v$AD_VERSION:skills/install-agent-director/insta
 GH_TOKEN="$(gh auth token)" docker build --network=host \
   --secret id=gh_token,env=GH_TOKEN --progress=quiet \
   --build-context agent-director-install="$AD_INSTALL_CTX" \
-  -f docker/Dockerfile.test.base -t cscb-ci-base:v11 .
+  -f docker/Dockerfile.test.base -t cscb-ci-base:v12 .
 rm -rf "$AD_INSTALL_CTX"
 ```
 
@@ -279,7 +279,7 @@ rm -rf "$AD_INSTALL_CTX"
   that message, and every other check's `ERROR:` line: rerun with
   `--progress=plain` to see which step failed and why.
 - **Check an image by counts only**, never by printing its history:
-  `docker history --no-trunc cscb-ci-base:v11 | grep -c GH_TOKEN=` prints `0`.
+  `docker history --no-trunc cscb-ci-base:v12 | grep -c GH_TOKEN=` prints `0`.
 - **Earlier tags are retired.** Nothing names `v4` or an earlier tag. Tags
   before `v4` took the token as a build-arg, so their image history held its
   value, as did every image built on them; they are removed from the hosts
@@ -302,6 +302,16 @@ or edits a store with `sqlite3` refuse without it too (see `tests/README.md`,
 Image marker).
 
 ## Credential env vars passed to the container
+
+Credential validation (stage 8) requires the selected Claude API key only
+when the run's scripts, including prerequisites, contain a `-fmk-real-`
+script outside the Codex filename classification. Full runs therefore
+still require it; test-1 plus test-41 and no-model selections admit with
+no key. Supplied API keys still reject empty, malformed or short values;
+in keyless selections both supplied families are checked. A nonempty
+`GH_TOKEN` shorter than eight characters also refuses any selection.
+With no selected API key, the Docker child and shard arguments omit every
+Claude variable, including model/base-URL inputs.
 
 `/ci` reads `CI_ANTHROPIC_API_KEY`, `CI_ANTHROPIC_BASE_URL` and
 `CI_ANTHROPIC_MODEL` directly on the host and forwards only defined variables through bare
@@ -327,11 +337,14 @@ against Anthropic's direct endpoint.
 `/ci-live` never reads the host's `ANTHROPIC_*`: its container gets them from
 `CI_ANTHROPIC_*` (see [Secrets](#secrets) below).
 
-## Strict latest agent-director check
+## Pinned agent-director release check
 
 Every `/ci` admission validates the tree's literal runtime and client pins,
-even with a cached base, for full, selective, injected and candidate runs. It compares
-`AD_VERSION` with GitHub Latest and `AD_CLIENT_VERSION` with npm `latest`,
+even with a cached base, for full, selective, injected and candidate runs. It verifies
+the GitHub release by tag `v<AD_VERSION>` and npm's
+`agent-director/<AD_CLIENT_VERSION>` version metadata. A GitHub pre-release
+is allowed; a draft is refused. The npm dist-tag does not matter, and a newer
+AD release does not invalidate a published pin. The check
 peels the release tag to `AD_COMMIT`, compares the binary/admin asset digests,
 hashes the installer at that commit, and verifies the npm tarball's registry
 and lockfile integrity and pinned SHA-256.
@@ -363,7 +376,7 @@ for the preferred configuration, or `gh auth login --hostname github.com`
 for the default fallback, then repeat its status check. Complete sign-in in
 your own terminal; do not display, copy or paste a token into chat.
 
-Each successful check requests the latest release, npm metadata, tag ref,
+Each successful check requests the pinned release by tag, npm version metadata, tag ref,
 each annotated-tag level, installer and npm tarball. Fallback adds at most
 one repeated GitHub request and one provider invocation (which may try both
 `gh` configurations); anonymous success makes only the original requests.
@@ -388,38 +401,60 @@ network-disabled container by the safely inspected immutable image ID. A base
 that appears during admission or has just been built is checked before the
 test image builds. A mismatched existing base FAILs; it is not silently rebuilt.
 
-`/publish prepare` runs the same fresh lookup and present-base check after
-preflight and before any version change, pack, commit, tag or manifest.
-`SR-2.8 (latest agent-director)`, exit **16**, is fatal even after a passing
+`/publish prepare` runs the fresh lookup and requires the pinned
+`cscb-ci-base:vN` image and its matching provenance **before Phase 1 preflight**
+(including install and the unit suite) and before any version change, pack,
+commit, tag or manifest. Run prepare from an **unsandboxed shell with Docker
+daemon access**: a sandboxed worker cannot reach Docker, and no sandbox
+exception is provided. An absent base fails prepare with "base image absent;
+build it"; `/ci` may instead build an absent base through its normal build path.
+`SR-2.8 (pinned agent-director release)`, exit **16**, is fatal even after a passing
 `/ci`. It does not change the host compatibility floor or install AD on the host.
 
 | Failure code | Meaning | Operator recovery |
 |---|---|---|
 | `PINS_UNREADABLE`, `PINS_INVALID` | Missing, unreadable or malformed pin sources. | Restore the Dockerfile, package and lockfile; use exact released versions and complete digests. |
 | `PACKAGE_PIN_MISMATCH`, `LOCK_PIN_MISMATCH` | Docker, package or lockfile client identity disagrees. | Update and commit the exact client dependency, lock entry/integrity and Docker client pins together. |
-| `RUNTIME_NOT_LATEST`, `CLIENT_NOT_LATEST` | The pinned release differs from GitHub Latest or npm `latest`, including a pin ahead of latest. | Update and verify the runtime/client pins together, bump the base tag, commit and rebuild. |
+| `RUNTIME_NOT_PUBLISHED` | GitHub release-by-tag returned 404: the pinned tag has no published release, or only a draft. | Publish the pinned AD release, then retry; a pre-release is sufficient. |
+| `CLIENT_NOT_PUBLISHED` | npm returned 404 for the pinned client version. | Publish that client version under any dist-tag, then retry. |
 | `COMMIT_MISMATCH` | The peeled release tag differs from `AD_COMMIT`. | Verify the release tag's commit and update the complete pin set before rebuilding. |
 | `RELEASE_DIGEST_MISMATCH`, `INSTALLER_DIGEST_MISMATCH` | Release asset metadata or installer bytes disagree with a runtime pin. | Verify provenance and update the affected pins together; rebuild the base. |
 | `CLIENT_INTEGRITY_MISMATCH`, `CLIENT_DIGEST_MISMATCH` | npm tarball bytes disagree with registry/lock integrity or the client SHA-256 pin. | Verify the published client and update the exact package, lock and Docker pins; rebuild. |
 | `GITHUB_CREDENTIAL_MISSING` | GitHub refused anonymous access and no `gh` sign-in was found, including a failed, empty or deadline-expired lookup. | Sign `gh` in to GitHub as above and check `gh auth status`, or retry after the anonymous allowance resets. |
 | `GITHUB_CREDENTIAL_INVALID` | The `gh` sign-in gave an unusable credential. | Sign `gh` in to GitHub again. |
 | `GITHUB_CREDENTIAL_REJECTED` | GitHub refused the `gh` sign-in with HTTP 401. | Sign `gh` in to GitHub again and check `gh auth status`. |
-| `HTTP_FAILED`, `HTTP_STATUS`, `HTTP_TIMEOUT`, `HTTP_BODY_TOO_LARGE`, `METADATA_INVALID` | A required lookup failed or its answer could not be validated; signed-in HTTP 403/429 remains `HTTP_STATUS`. | Restore GitHub/npm access or wait for service/rate-limit recovery, then retry. Do not bypass validation or accept unverified bytes. |
-| `BASE_RECORD_READ_FAILED`, `BASE_RECORD_INVALID`, `BASE_RECORD_MISMATCH` | The cached, appearing or just-built base has missing, unreadable, malformed or mismatched provenance. | Restore Docker access if needed and rebuild the pinned base through `scripts/ci-base-build.sh`; rerun only once it matches the tree. |
+| `METADATA_INVALID` | A release or npm record is malformed, names another version (`tag_name` / `version`), or identifies a draft. | Verify the pinned version's published metadata; retry only once it is valid. |
+| `HTTP_FAILED`, `HTTP_STATUS`, `HTTP_TIMEOUT`, `HTTP_BODY_TOO_LARGE` | A required lookup failed; signed-in HTTP 403/429 remains `HTTP_STATUS`. | Restore GitHub/npm access or wait for service/rate-limit recovery, then retry. Do not bypass validation or accept unverified bytes. |
+| `BASE_RECORD_READ_FAILED` | The diagnostic names the base image (or an unresolved-image placeholder), failing operation and bounded underlying cause, with an exit code when available. | Follow the matching recovery below. |
+| `BASE_RECORD_INVALID`, `BASE_RECORD_MISMATCH` | The cached, appearing or just-built base has malformed or mismatched provenance. | Rebuild the pinned base through `scripts/ci-base-build.sh`; rerun only once it matches the tree. |
 
-The `signed-in` diagnostic marker means the latest check had entered signed-in
+`BASE_RECORD_READ_FAILED` recovery depends on the cause and operation. Record
+read and cleanup diagnostics name `/opt/agent-director/client/release.json`.
+These are the shared `/ci`/prepare recovery sentences; the driving publish
+skill relays them verbatim and leaves the action to the operator.
+
+| Cause or operation | Operator recovery |
+|---|---|
+| Docker daemon connection failure | Docker daemon unreachable (a sandboxed worker can't reach it); run prepare from an unsandboxed shell with Docker access and rerun the entire /ci/prepare path |
+| Image inspection succeeded with no image | base image absent; build it with scripts/ci-base-build.sh, then rerun the entire /ci/prepare path |
+| Dockerfile read or base-image name resolution | restore docker/Dockerfile.test with a FROM cscb-ci-base:vN line, then rerun the entire /ci/prepare path |
+| Other image-inspection failure | restore Docker access, verify the pinned base image, and rerun the entire /ci/prepare path |
+| Record read | restore the pinned base record, rebuild the base when appropriate, and rerun the entire /ci/prepare path |
+| Record-read container cleanup | restore Docker access and remove the temporary record-read container if needed, then rerun the entire /ci/prepare path |
+
+The `signed-in` diagnostic marker means the pinned-release check had entered signed-in
 access; it can also accompany a later validation or npm failure and does not
 mean npm received the credential. All existing provenance and pin checks
 remain strict under either access mode.
 
-On each AD release, CI stays blocked until the updated pins and base are
-ready. Follow [the base bump procedure](#when-to-bump-the-base-image-version);
+When changing the AD pins, verify the published release and follow
+[the base bump procedure](#when-to-bump-the-base-image-version);
 retry lookup failures after their cause clears. The driving publish skill
 relays the diagnostic verbatim and leaves recovery to the operator.
 
 ## When to bump the base image version
 
-Bump `cscb-ci-base`'s version tag (next, `v11` → `v12`) whenever you change
+Bump `cscb-ci-base`'s version tag (next, `v12` → `v13`) whenever you change
 `docker/Dockerfile.test.base`, its pins included: the release's
 `AD_VERSION`, `AD_COMMIT`, `AD_SHA256`, `AD_ADMIN_SHA256`,
 `AD_INSTALL_SH_SHA256`, independent `AD_CLIENT_VERSION` and
@@ -465,7 +500,7 @@ differs from `BASE_IMAGE`, and when the base-build step has other than one
 `BASE_TAG` or does not build `docker/Dockerfile.test.base` under it. The
 `/ci` skill stays among those files only while it names a base tag. The audit
 also discovers every `FROM cscb-ci-base` in the image Dockerfiles, so a newly
-added consumer with a stale tag fails. Historical v9 and v10 negative fixtures stay unchanged.
+added consumer with a stale tag fails. Historical v9, v10 and v11 negative fixtures stay unchanged.
 
 The release is set in one place only, the Dockerfile's `ARG AD_VERSION`. The
 base-build step and the hand build above read it from there (with `sed`) to
@@ -505,7 +540,7 @@ the pin revision. A live-only pin change leaves `cscb-ci-base`'s tag alone.
 To simulate a fresh host, remove the base tag by its name, and nothing else:
 
 ```sh
-docker rmi cscb-ci-base:v11
+docker rmi cscb-ci-base:v12
 /ci   # with CSCB_AD_SRC_DIR set; or run the hand build above
 ```
 
@@ -520,7 +555,7 @@ build comes near it, raise an issue.
 After a `/ci` run, confirm the base layers are intact:
 
 ```sh
-docker history cscb-ci-base:v11
+docker history cscb-ci-base:v12
 ```
 
 Then edit a comment in (e.g.) `tests/integration/test-1-install-startup.sh`
@@ -533,7 +568,7 @@ docker build -f docker/Dockerfile.test -t "$WARM_TAG" .
 ```
 
 This should complete in seconds, and needs neither build context nor the
-token. `docker history cscb-ci-base:v11` should show the same layer IDs as
+token. `docker history cscb-ci-base:v12` should show the same layer IDs as
 before — proof the source edit didn't invalidate the base. Then remove the
 tag by its name:
 
@@ -616,11 +651,13 @@ into an early `NOT RUN`.
 
 **Resources and heavy execution.** Login-bearing containers set `--ulimit core=0`. Each Codex shard adds 2 GiB to the ordinary cap and reservation, currently 4 GiB memory and memory-swap, retaining 2 CPUs and 2,048 PIDs. Admission, concurrent-run commitments, cap reports and OOM accounting include the extra memory. The local heavy job uses the same 4 GiB/2 CPU/2,048 PID bounds, a 3-hour job timeout, exact login mount and verified final stopped/exit/cap reading. Its five AI criteria run three independent trials each; see [Codex gate and heavy AI](../tests/README.md#codex-gate-and-heavy-ai). Nothing carrying the login goes to a scheduler. `/ci-live` runs in its own container against the test workspace, with its existing credentials and isolation.
 
-The explicit coordinator option `--codex-only` selects those 15 local trials, skipping Claude jobs, runtime-latest fetching and Claude credential admission. It keeps the same Codex lease, UID/inspection, mount, token-scan, cleanup and interruption checks, including lease preservation when retirement is unresolved. Plan/results record `selection: codex-only`, empty Claude jobs and null Claude models/scheduler; its `REAL-AGENT-CODEX-VERDICT` and `REAL-AGENT-CODEX-PLAN` prefixes distinguish it from the default 76-invocation full selection. `--plan` accesses no Codex auth/config and establishes no acceptance.
+The explicit coordinator option `--codex-only` selects those 15 local trials, skipping Claude jobs, runtime-latest fetching and Claude credential admission. It keeps the same Codex lease, UID/inspection, mount, token-scan, cleanup and interruption checks, including lease preservation when retirement is unresolved. Plan/results record `selection: codex-only`, empty Claude jobs and null Claude models/scheduler; its `REAL-AGENT-CODEX-VERDICT` and `REAL-AGENT-CODEX-PLAN` prefixes distinguish it from the default full selection with its commit-derived invocation count. `--plan` accesses no Codex auth/config and establishes no acceptance.
 
 For a Claude-only compatibility gate, use `--claude-versions 2.1.304,2.1.280`.
-It runs all ten gates, four heavy scenarios and seven AI criteria three times
-per exact version (63 invocations each). It skips runtime-latest lookup and all
+It runs all ten gates, ten non-AI heavy scenarios and seven AI criteria three
+times per exact version, omitting unqualified scripts (currently Test 107 on
+2.1.280). Counts derive from the commit
+([Heavy inventory and invocation](../tests/README.md#heavy-inventory-and-invocation)). It skips runtime-latest lookup and all
 Codex login/config access, and cannot be combined with `--codex-only`.
 Plan/results record `selection: claude-only`, no local Codex jobs and a null
 Codex model. Its `REAL-AGENT-CLAUDE-VERDICT` certifies only those Claude trials.
@@ -954,7 +991,7 @@ The sweep never touches:
 
 - anything whose owner is alive;
 - any `cscb-live=1` container, or any container without `cscb-ci=1`;
-- any other tag shape, such as `cscb-ci:latest`, `cscb-ci-base:v11`,
+- any other tag shape, such as `cscb-ci:latest`, `cscb-ci-base:v12`,
   `cscb-ci-live:v2` or a lane tag like `cscb-ci-l5:m5`;
 - an image that still has a tag, or an image with no owner label;
 - any file beside the lock but a dead owner's reservation;
@@ -1258,6 +1295,9 @@ A separate per-request signal FIFO relays TERM, INT and HUP exactly, before
 and after the client learns the CLI PID. The first interruption sets a 5 s
 broker deadline before KILL and reaping of an unresponsive CLI, and a 6 s
 client deadline bounds interrupted submission and output-reader cleanup.
+Both FIFO readers retain partial lines across read timeouts. The harness
+bounds the broker client to 90 s, relays TERM on expiry and allows 10 s
+before KILL; a timeout prints captured start output and a step-named FAIL.
 
 Memory, PID and OOM figures stay the container's, as in any shard. While the
 measured server runs, `driver-cpu` requires exact server/driver placement,
@@ -1350,7 +1390,8 @@ at `/leak-shard-<k>` in shard j (see
 
 **Credentials.** The list includes only allowlisted names defined in the
 final Docker child environment, by bare name only (`--env <NAME>`).
-Unset names are omitted; explicitly empty values are retained. With CI
+Unset names are omitted; explicitly empty values are retained when a key is
+present. Without a selected key, all Claude variables are omitted. With CI
 inputs, both the child environment and the argument list omit the unused
 native Anthropic family; native translation happens inside the entrypoint.
 The list also names bare
@@ -2271,8 +2312,8 @@ sampled. `results.json` has them under
 
 ### The live image's agent-director
 
-The live image pairs the base's independently pinned npm client (`0.18.8`)
-with the current runtime (`0.18.8`): the build checks the staged binary
+The live image pairs the base's independently pinned npm client (`0.19.1`)
+with the current runtime (`0.19.1`): the build checks the staged binary
 against the runtime record and proves the client accepts it.
 
 - **The client.** The live image installs no agent-director client and reads
@@ -2316,7 +2357,7 @@ against the runtime record and proves the client accepts it.
   - Anything else (a missing or malformed release record, steps 1
     (tarball) to 4 (exports), a missing check script, the check's refusal or
     usage error):
-    `ERROR: the base image's global agent-director client or its ad-client check failed (the line above names what failed): the base image cscb-ci-base:v11 predates this tree's docker/Dockerfile.test.base or docker/ad-client-check.sh; bump the base image version as the When to bump the base image version section of docker/README.md describes`.
+    `ERROR: the base image's global agent-director client or its ad-client check failed (the line above names what failed): the base image cscb-ci-base:v12 predates this tree's docker/Dockerfile.test.base or docker/ad-client-check.sh; bump the base image version as the When to bump the base image version section of docker/README.md describes`.
 
   Whichever line it is, the run reports a `container` FAIL row for the failed
   build, `docker build of the live image failed (exit N)`, followed by what
@@ -2672,7 +2713,7 @@ Checks 30 to 34 use copies in `ci-live/checks/invited-checks.ts`: `modeSwitchPre
 |---|---|
 | Provisioning | A result row of its own (the stages above) |
 | Pre-flight, Part 1.4 install | Automated in the container. The install is `bun install -g --ignore-scripts` of the tarball, then `bun pm -g trust`; then `ad-client-check.sh --package "$PKG"` checks the agent-director client the installed package resolves, changing nothing (see [The client under test](#the-client-under-test)), before the package checksums Check S2 compares against |
-| Part 1.5 setup | The runner writes `config.json` and the system prompt as the wizard's answers would (a deviation noted in the results). `config.json` also sets `cron_table_path` to `/home/testuser/.config/claude-slack-channel-bots/crontab`, in the state directory (`CONTAINER_CRON_TABLE_PATH` in `ci-live/lib/live-config.ts`), which the wizard leaves out: that path is the default's own, written out so the run does not depend on the start's default-crontable preparation. Each persona's `credentials_file` names `~/.config/cscb-credentials/`, where the runner mounts the credentials read-only, not the wizard's `~/.config/claude-slack-channel-bots/`: the state directory sits beside the mount, so the server can write to it |
+| Part 1.5 setup | The runner writes `config.json` and the system prompt as the wizard's answers would (a deviation noted in the results), explicitly choosing `agent_delivery: "busy_send"` for each persona, matching the manual Part 1.5 answers. This is a fixture choice, not a product default. `config.json` also sets `cron_table_path` to `/home/testuser/.config/claude-slack-channel-bots/crontab`, in the state directory (`CONTAINER_CRON_TABLE_PATH` in `ci-live/lib/live-config.ts`), which the wizard leaves out: that path is the default's own, written out so the run does not depend on the start's default-crontable preparation. Each persona's `credentials_file` names `~/.config/cscb-credentials/`, where the runner mounts the credentials read-only, not the wizard's `~/.config/claude-slack-channel-bots/`: the state directory sits beside the mount, so the server can write to it |
 | S1 | `SKIPPED (manual only: the wizard chat)` |
 | S2, S3 | Automated, also in a dry run |
 | 1 to 6, 8 to 11, 13 | Automated |
@@ -2889,3 +2930,654 @@ not answer (see [The test mailbox](#the-test-mailbox)).
 
 Publishing `cscb-ci-base` to a registry (GHCR or similar) so fresh hosts pull
 instead of build — tracked under DR-3 of the contract.
+
+## The scheduler lanes (lane 2b and the heavy run)
+
+The development-only `scripts/sched-lanes/` kit moves the 17 burst workloads
+and the commit-derived heavy Claude inventory to the scheduler's test hosts.
+Test-41 and the commit-derived heavy Codex trials belong on
+**gmahoney-collab1**, in local disposable containers using that VM's own login. None runs on dev2. The kit is excluded
+from the npm package.
+
+### Commands and evidence
+
+The derived `plan.json` records `integrationScripts` excluding repeated test-1
+bootstrap and an exactly-once integration workload partition. Test 75 belongs
+to `otherLanes.local`, outside Lane 1; commits predating it have an empty Local
+list. The kit schedules only its burst/heavy/Codex jobs, not `otherLanes` entries.
+
+Run Local Test 75 separately in one network-capable disposable-container
+`/ci --ad-candidate-dist <agent-delivery-capable-dist> test-75` invocation during candidate
+qualification. It requires the exact published 0.19.4 bridge and verified
+historical AD artifacts; retain its code/package/runtime/client identities,
+SELECTIVE verdict and evidence location alongside the other lanes at the same
+commit. See [Test 75 and the complete partition](../tests/README.md#two-lane-integration-procedure).
+
+Use a full 40-hex commit and a new output directory. The driver archives that
+commit, packs it with `npm pack --ignore-scripts`, imports its classifiers
+and matrix, resolves Claude runtime-latest once, and generates self-contained
+image contexts. No working-tree source, credential, AD checkout or host path
+enters those contexts. Public AD downloads retain the commit's SHA-256 pins.
+The kit pins the 0.10.0 binary directly and refuses another
+`AD_PREV_VERSION` until its digest is reviewed; that release has no
+`SHA256SUMS` asset. The Bun and NodeSource bootstrap steps follow the archived
+base recipe unchanged, using the same policy as `/ci`.
+
+```sh
+bun scripts/sched-lanes/sched-lanes.ts FULL_40_HEX_COMMIT --output /absolute/run-dir --dry-run
+bun scripts/sched-lanes/sched-lanes.ts FULL_40_HEX_COMMIT --output /absolute/run-dir --resume
+```
+
+`--dry-run` does the public runtime-latest lookup and prepares contexts, but
+submits nothing. Real submission first passes the same pinned AD release check
+as `/ci`. An admission failure submits nothing. The default parts are
+`bursts,heavy,codex`; `--parts bursts` or `--parts bursts,heavy` can prove a
+subset, but without script selectors overall PASS always requires all three parts.
+
+Local preparation and resume exceptions use exact whole-message lookup in
+`PLANNING_REFUSALS` in `scripts/sched-lanes/plan.ts`. It covers fixed kit
+refusals for inventory/selection, models, runtime-latest, candidates,
+archive/context construction, output/locks, resume and collab1 checks.
+
+The stdout failure line, `verdict.json` reasons and `report.md` use the same
+reviewed literal when artifacts are written. Arbitrary commit, native and
+derived error text becomes `preparation/resume failed`; only complete list
+entries match, including for proof messages. An outer driver failure also
+prints `sched-lanes: <safe reason>` on stderr in both full and selective
+modes, with that same generic fallback for unmatched exceptions.
+
+Outer-failure artifacts are written only after taking the output lock and
+confirming there are no prior plan, job, command, verdict/report or collab1
+state/evidence records. Otherwise the failure is reported only on stdout
+and stderr, preserving existing records. If artifact writing fails, the
+original safe reason and exit 2 are preserved.
+
+Merge argument/directory dispatch reports a listed fixed refusal or
+`invalid merge directory`, exits 2 and writes no result artifacts at that
+boundary.
+
+Without script selection, the operator runs the separate Codex entry from a
+dev2 shell that has the bastion configuration and pinned SSH key, using the
+same commit/output:
+
+```sh
+bun scripts/sched-lanes/collab1-part.ts FULL_40_HEX_COMMIT --output /absolute/run-dir
+bun scripts/sched-lanes/sched-lanes.ts merge /absolute/run-dir
+```
+
+The main driver never uses SSH. The operator command uses plain
+`ssh gmahoney-collab1` and `scp`, with no host-key options, and streams a clean
+archive to a new run directory. `--resume` on the operator command only
+collects that existing run; it never launches it again. A host-key/bastion
+failure is FAIL. Neither command changes known_hosts.
+
+For local planning or transfer exceptions, the operator's
+`SCHED-LANES-COLLAB1 FAIL` line and, when writable, `collab1-failure.json`
+use the same exact refusal list, with `collab1 preparation or transfer failed`
+for unmatched errors. These failures exit 1. If the failure file cannot be
+saved, the line adds `; failure report could not be saved`.
+
+The remote parent and each run directory are mode 0700. Archive extraction
+and the runner use an explicit `umask 022`, retaining checkout modes (0644
+files, 0755 executables/directories) for container inputs and generated
+contexts.
+
+After SCP, the plain kit is made readable and its directories and executables
+traversable/executable before launch. The evidence directory stays 0700 and
+the manifest 0600 through their explicit creation modes.
+
+For an approved second attempt, use a new empty sibling output directory;
+the standalone operator command needs no scheduler `jobs.json` there:
+
+```sh
+bun scripts/sched-lanes/collab1-part.ts FULL_40_HEX_COMMIT --output /absolute/run-dir-collab1-a2
+bun scripts/sched-lanes/sched-lanes.ts merge /absolute/run-dir --collab1-dir /absolute/run-dir-collab1-a2
+```
+
+`--collab1-dir` selects only that directory's `collab1/` evidence. It never
+falls back to the scheduler directory's `collab1/`, or overwrites or removes
+the first attempt. The selected directory must exist, be absolute and differ
+from the scheduler directory (including through a symlink). All manifest,
+commit, digest, secret-scan and coverage checks still apply. Both verdict and
+report record the selected `collab1/` path. Without the option, merge uses
+the scheduler directory's `collab1/` as usual. An existing
+`collab1-state.json` still refuses a fresh operator start; `--resume` only
+collects that attempt.
+
+Test-1 plus test-41 and `--codex-only` require no Claude key or judge.
+The remote helper refuses before running any child if its login-shell
+environment contains any `CI_ANTHROPIC_*`, `ANTHROPIC_*` or `GH_TOKEN`
+variable, including an empty one. The operator transport forwards none.
+
+For a proof comparing the new runner with an older scheduler commit, the
+operator may run collab1 at a different full SHA and explicitly request:
+
+```sh
+bun scripts/sched-lanes/sched-lanes.ts merge /absolute/run-dir --collab1-commit FULL_40_HEX_COLLAB1_COMMIT
+```
+
+Combine `--collab1-commit` with `--collab1-dir` when that proof uses a separate
+attempt directory.
+
+This proof-only option checks Git object equality for `tests/integration`
+(including its libraries and fixtures), `tests/real-agent`, `tests/fixtures`,
+`tests/test-helpers`, `tests/runner.sh` and `tests/ci-durations.tsv` between
+both commits. Any difference or missing object refuses the merge. The
+verdict records `proofOnly: true`, both commits and each matching object
+hash; the report labels it as proof only. It is not a release gate. Normal
+merge requires the same commit in all three parts and never infers this
+exception from a manifest or an earlier merge.
+
+Proof mismatch reporting admits only complete reviewed messages for these
+six fixed test-input paths.
+
+Collab1 provides Docker, its existing owner-1000/mode-0600 Codex sign-in and
+`model = "gpt-6.1-sol"`, plus Bun on `~/.local/bin` (1.4.5 satisfies the
+repository's `>=1.0.21` requirement), git, node and npm. No Claude key,
+GitHub token or AD checkout is required or forwarded by this kit. The remote
+helper uses a login shell with `~/.local/bin` on PATH, then gives runners
+only PATH, HOME and a private TMPDIR. It checks the model with the commit's
+own config reader before each runner, never edits the config, and uses the
+containers' pinned Codex, never the VM's host Codex binary.
+
+The remote helper builds the base from public pinned AD assets, using
+`--network=host --progress=quiet` as in `ci-base-build.sh`, then runs
+the commit's `ci-run.ts` test-41 selection and
+`real-agent-matrix.ts --codex-only` sequentially. The read-write single-file
+mount, login lease, UID/owner/mode/inode checks, survivor-label refusal,
+core-dump limit and token scans remain the reference runners' responsibility.
+Nothing carrying a login goes to a scheduler; never copy a login or use a
+read-only mount. Dev2's login never leaves dev2, and collab1's never leaves
+collab1. If Docker registry/API connections time out, ask the sysadmin about
+the mtu=1460 network fix; the kit keeps the default bridge for test containers
+and does not apply that fix automatically.
+
+### Candidate agent-director dist
+
+For an AD release candidate, add `--ad-candidate-dist ABSOLUTE_DIR` to the
+run command. As with `/ci`, supply the option once, with a separate absolute
+directory value containing no ASCII control characters; `--ad-candidate-dist=DIR`
+is refused. Quote paths containing spaces.
+
+```sh
+bun scripts/sched-lanes/sched-lanes.ts FULL_40_HEX_COMMIT --output /absolute/candidate-run --ad-candidate-dist /absolute/ad-dist --dry-run
+bun scripts/sched-lanes/sched-lanes.ts FULL_40_HEX_COMMIT --output /absolute/candidate-run --ad-candidate-dist /absolute/ad-dist --resume
+```
+
+The dist requires readable regular files `agent-director` and `client.tgz`;
+`agent-director-admin` and `install.sh` are optional and must also be readable
+regular files when present. Symlinks and other non-regular inputs are refused.
+
+The archived commit must carry `docker/ad-candidate-overlay.sh` and
+`tests/integration/fixtures/install-candidate-client.sh`. The kit uses those
+copies and never executes candidate binaries or installers on the host.
+
+The recorded dist files are copied into `ad-candidate/` in both lane and
+heavy build contexts, with the archived overlay under `docker/` and the
+client fixture under `tests/integration/fixtures/`. The plan in `plan.json`
+and `jobs.json` records SHA-256 digests for the dist files and both helpers;
+context hashes bind their staged bytes.
+
+Each image has one classic Docker overlay block after the base recipe and
+before the lane layer: `COPY` the inputs, check their SHA-256s, run the
+archived overlay, then use `jq -e` to check `candidate_overlay == true`
+and the recorded artifact hashes. Temporary overlay inputs are removed;
+the installed candidate client tarball and release record remain for runtime
+checks. No BuildKit named context or `--mount` is used by this kit.
+
+A recorded run nonce and per-job cache key make each job execute its overlay
+block so its own `build.log` carries the identity output. In the heavy
+context, the copied `real-agent-job.sh` reinstalls the candidate client
+immediately after its runtime `bun install /tmp/package.tgz`, before the
+package/client check.
+
+Normal `--resume` requires the same candidate option, path, file bytes and
+optional-file presence, and verifies the retained copies. A changed dist is
+refused before submission; the recorded nonce is reused.
+
+`merge DIR` takes the candidate configuration from `jobs.json` and refuses
+`--ad-candidate-dist`. It revalidates the manifest against the retained
+lane/heavy copies and archived helpers, so the original dist directory is
+not needed for merge.
+
+Merge requires each required scheduler job's own retained `build.log` to
+contain the overlay's actual identity output:
+
+```text
+candidate AD overlay: runtime=<version> commit=<AD commit> client=<client version> (local dist)
+```
+
+Missing, malformed, conflicting or inconsistent identities fail the merge;
+a command line mentioning the marker is insufficient. The final line uses
+the validated build identity:
+
+```text
+SCHED-LANES SELECTIVE PASS|FAIL <CSCB commit> (AD candidate <version> <AD commit>; client <client version>)
+```
+
+A candidate PASS exits 3. Candidate `--dry-run` prints
+`SCHED-LANES SELECTIVE DRY-RUN`, labels identity as pending build, submits
+nothing and also exits 3. Failures before a build also label identity as
+pending build.
+
+Candidate runs never exit 0; FAIL exits 1 and
+preparation/admission/driver/INCOMPLETE failures exit 2. Invalid run arguments
+exit 64. Invalid merge arguments or an unreadable merge directory exit 2.
+
+INCOMPLETE retains the resume-only semantics below, with a `SELECTIVE`
+qualification.
+
+`verdict.json` records `selective: true`, candidate digests and the built
+identity; `report.md` labels the run non-gate. Without script selectors, the
+heavy summary is
+`REAL-AGENT-VERDICT SELECTIVE PASS|FAIL` with derived counts and
+`Codex not on candidate`.
+
+The collab1 Codex part remains on released AD with its own login and is
+reported as not on the candidate. Its existing coverage requirements still
+apply without script selection; no candidate artifacts are sent to collab1.
+
+The pinned AD release admission check (`strictLatestAd`) also applies.
+A candidate run, even with all parts passing, never replaces the ordinary
+release gate.
+
+### Per-script selection
+
+Use run-only `--scripts N,...` for scheduler bursts. For heavy work, pair
+`--claude-versions V1,V2` with `--heavy-scripts FILE,...`,
+`--ai-criteria N,...`, or both. AI criteria require versions;
+`--heavy-scripts` is optional when AI criteria are supplied.
+
+Supply separate comma-separated values, with no whitespace, control
+characters or empty entries; equals syntax, repeated options and duplicates
+are refused.
+
+`--scripts` accepts burst numbers or exact burst filenames from the archived
+commit. Test-41/collab1, Codex, non-lane scripts and unknown names are refused;
+a number and its filename in the same list are also a duplicate.
+
+```sh
+bun scripts/sched-lanes/sched-lanes.ts FULL_40_HEX_COMMIT --output /absolute/selected-run --scripts 44,45 --dry-run
+bun scripts/sched-lanes/sched-lanes.ts FULL_40_HEX_COMMIT --output /absolute/selected-run --scripts 44,45 --resume
+```
+
+`--heavy-scripts` takes exact basenames from the commit's `HEAVY_SCRIPTS`.
+Selected Claude versions must occur in its full planned inventory, including
+the resolved runtime-latest value. The literal `latest`, unknown versions and
+paths are refused; gate, AI and Codex filenames outside `HEAVY_SCRIPTS`
+remain invalid for `--heavy-scripts`.
+
+Run-only `--ai-criteria` accepts positive safe decimal integers without signs,
+leading zeroes or duplicates. Each criterion must occur in the archived
+commit's `AI_CRITERIA`; criteria are stored in that list's order, regardless
+of command-line order. Any planned Claude version is eligible, including
+versions outside the full run's AI container.
+
+Heavy selection also requires the archived `docker/real-agent-job.sh` to
+contain this exact support line once:
+
+```bash
+if [[ "${1:-}" == --keep-going ]]; then keep_going=1; shift; fi
+```
+
+Missing or unreadable files, symlinks, and missing or duplicate exact support
+lines refuse planning with `Commit lacks heavy keep-going support` before
+submission. Full runs and burst-only selections do not require this check.
+
+For heavy-script selection, the archived `selectedClaudePlan` must support
+its `heavyScripts` argument and return exactly three `default` trials per
+requested script and version. A matrix that ignores that argument is refused;
+the following requires a commit with compatible heavy-script selection:
+
+```sh
+bun scripts/sched-lanes/sched-lanes.ts FULL_40_HEX_COMMIT --output /absolute/selected-heavy --claude-versions 2.1.280,2.1.296 --heavy-scripts test-101-fmk-real-busy.sh --dry-run
+```
+
+AI selection requires the archived planner's AI-only criteria form to return
+exactly three `opus` trials per requested criterion and version. The kit
+checks the heavy-script and AI results separately, then combines each
+version's heavy-script trials followed by its AI trials into one `sel-N`
+job. A commit may support AI selection without supporting heavy-script
+selection.
+
+```sh
+bun scripts/sched-lanes/sched-lanes.ts FULL_40_HEX_COMMIT --output /absolute/selected-ai --claude-versions 2.1.296 --ai-criteria 12,20 --dry-run
+```
+
+This plans six `opus` invocations in one job. Adding
+`--heavy-scripts test-101-fmk-real-busy.sh` on a compatible commit gives nine:
+three `default` heavy-script trials, then six `opus` AI trials.
+
+The `opus` category uses `CI_ANTHROPIC_AI_MODEL`, which defaults to the required
+`CI_ANTHROPIC_MODEL`; `default` trials use `CI_ANTHROPIC_MODEL`. Wrong-model
+or missing result rows fail validation.
+
+AI selection uses these fixed refusals without echoing selector values or
+archived planner errors:
+
+| Reason | Trigger |
+|---|---|
+| `Invalid or duplicate AI criteria selection` | Malformed, empty, unsafe or duplicate numeric criteria. |
+| `AI criteria require Claude versions` | AI criteria supplied without versions. |
+| `Unknown AI criterion selection` | Criterion absent from the commit's `AI_CRITERIA`. |
+| `Commit lacks compatible AI-criteria selection` | Missing, throwing or incompatible AI planner, or mismatched invocation inventory. |
+
+CLI validation failures exit 64 before creating output artifacts. Planning
+refusals exit 2 before submission and retain the fixed reason in stdout,
+`report.md` and `verdict.json` when written. Missing values, equals syntax
+and repeated options retain the `Invalid option`/`Duplicate option` refusals.
+
+The kit plans and checks the full inventory first, including the reviewed
+floor and disk closure, before applying selectors. `plan.jobs` retains all
+22 full jobs; selected-heavy jobs have separate `sel-N` keys, disjoint from
+the full inventory, one per selected version in canonical version order.
+AI-only and combined selections use the same counterpart caps, timeout,
+keep-going and collection deadline described below.
+
+Selected bursts keep their full job keys, test-1 prerequisites and identical
+full-run submission arguments. Selected-heavy jobs inherit their full
+counterpart's caps, scheduler timeout and image family, with a selected
+matrix payload and separate job key. Their runner arguments add
+`--keep-going` immediately after the latest flag:
+`-- claude <version> <0|1> --keep-going <specs...>`, so a failed trial does
+not stop the remaining trials from running and reporting.
+
+Selected-heavy submissions also set
+`SCHED_DEADLINE_S=<job.deadlineSeconds - 600>` (currently 10,200 seconds
+within the three-hour scheduler timeout). At that deadline, `entry-heavy.sh`
+kills the runner's process group, then attempts evidence collection and
+prints `SCHED-LANES-HEAVY FAIL`.
+
+The 600-second reserve gives collection time before the scheduler timeout;
+the collector retains completed-trial evidence and interrupted-trial partial
+files, and missing results still fail. Full-run plans,
+contexts and submission commands, plus burst concurrency, isolation and
+placement checks, remain unchanged.
+
+Burst and heavy selectors may be combined. With explicit selectors,
+`--parts` filters only that selected set, and an empty effective selection
+is refused.
+
+Without selectors, `--parts` keeps its full-gate requirements;
+omitting parts cannot produce a selective PASS.
+
+Selectors may also combine with `--ad-candidate-dist`. The same digest,
+runtime client and per-job build-identity checks apply to every selected
+scheduler job; candidate identity is reported only when an overlay is used.
+
+`plan.json` and `jobs.json` persist canonical filenames, versions and supplied
+numeric `aiCriteria` under `selection`, with generated heavy jobs stored
+separately.
+
+Normal resume refuses changed, added or dropped selection members before any
+scheduler call, including adding or dropping the entire `aiCriteria` field.
+Numeric/name aliases for bursts and reordered equivalent lists, including AI
+criteria, are accepted.
+Runs without AI criteria retain their existing plan and selected-job bytes.
+
+`merge DIR` refuses all four selector options and reads the selection from
+`jobs.json`. It rechecks the full inventory and selected job contents,
+then validates only the selected jobs' retained evidence.
+
+Use a fresh output directory to execute a selection with this kit;
+submission-capable resume refuses a changed kit. Completed runs from an
+earlier kit can still be explicitly merged under the integrity checks below,
+provided their archived runner passes the support check when heavy work
+was selected. Merge never reruns trials or supplies evidence missing from
+an earlier fail-fast run.
+
+Unselected jobs and parts are reported as `not selected`; evidence for an
+unselected job fails. Script selection never includes collab1: do not run
+the separate Codex entry or supply `--collab1-dir`/`--collab1-commit` for a
+selected run, or create a `collab1/` evidence directory under its output.
+
+For merged selected-run results, `verdict.json` records `selective: true`,
+the canonical `selection` and per-job outcomes. Its `selectedCounts` and the
+heavy summary count selected heavy invocations; `inventoryCounts` in
+`plan.json` and `verdict.json` continues to describe the full inventory.
+
+For merged selected-run results, `report.md` lists the selection and job
+outcomes, so unexecuted work cannot be read as full coverage. With no heavy
+work selected, the heavy verdict is `not selected`.
+
+Preparation or resume failure verdicts include `selection` only after
+canonical validation succeeds; earlier failures omit it. These failure
+artifacts do not promise per-job outcomes, counts or a selection listing in
+`report.md`.
+
+Selected runs print `SCHED-LANES SELECTIVE PASS|FAIL|DRY-RUN <commit>`;
+PASS and dry preparation exit 3, never 0. Verdict FAIL exits 1;
+preparation/resume/driver/INCOMPLETE failures exit 2, invalid run arguments
+exit 64, and invalid merge arguments or an unreadable merge directory exit 2.
+
+Selection-only output has no AD candidate suffix; combining selection and an
+overlay retains the candidate identity suffix and Codex-not-on-candidate
+annotation. Every script-selected run is non-gate, even if all available
+scripts are selected, and never replaces the ordinary release gate.
+
+### Scheduler jobs
+
+| Work | Network and reason | CPUs / memory | Cgroups | Timeout |
+|---|---|---|---|---|
+| 17 bursts, each test-1 then one burst | off | 5 / 2 GiB | writable, private | measured formula below |
+| Three Claude heavy jobs: commit-derived invocations | on: model gateway, storage.googleapis.com for Claude binaries, registry.npmjs.org for package dependencies | 2 / 2 GiB | readonly | 3 h |
+
+The kit independently composes the expected heavy inventory from the archived
+commit's exported constants in `scripts/real-agent-matrix.ts`, then compares
+each container's ordered script/trial/model tuples with the commit's plan:
+
+- Three Claude containers run in `MATRIX_VERSIONS` order, then runtime-latest.
+  Each runs every archived `GATE_SLUGS` gate and every
+  `HEAVY_SCRIPTS` entry except `test-103-fmk-real-latency100.sh`, once with
+  model category `default`.
+- Only the pinned `AI_VERSION` container adds the latency script once with
+  `default` and three trials per `AI_CRITERIA` entry with category `opus`.
+  Runtime-latest gets neither addition, even if its version equals `AI_VERSION`.
+- Codex runs three `default` trials per `CODEX_AI_CRITERIA` entry on collab1.
+
+`GATE_SLUGS` must start with order, keys, compact, restarts, crash, mcp,
+cron, fidelity and downgrade, in that order. Additional safe, unique slugs
+may follow; slugs use lowercase letters, digits and hyphens.
+
+For each slug, the kit resolves exactly one `test-N-fmk-real-<slug>.sh`
+basename from the archived `tests/integration`, keeping slug order. Missing
+or duplicate matches refuse with
+`Heavy inventory disk closure drift: missing, unlisted or unsafe script`.
+A broken reviewed prefix or an unsafe/duplicate slug refuses with
+`Heavy inventory constants drift`.
+
+The reviewed inventory is a floor: every reviewed script/trial/model tuple
+must remain in its original container. The reviewed test-32 through test-40
+paths remain part of that floor; renumbering them still refuses with
+`Heavy reviewed inventory floor missing`.
+Test 108 (`test-108-fmk-real-idle-wake.sh`) is in the declared heavy inventory:
+one default-model invocation in each Claude container, selectable
+with `--heavy-scripts` and `--claude-versions` (three trials per selected version).
+It runs both timings and both pristine/setgid directory cases on fresh launches;
+the AD 91091c04 setgid wake failure remains a failing verdict even when the
+independent covered-held alert passes.
+
+Disk closure requires every archived
+`tests/real-agent/test-*-fmk-real-*.sh` to appear exactly where this rule puts
+it and every planned script to exist as a regular file. Native-version,
+duplicate, lane-partition and executor checks still apply.
+
+Counts derive from the validated archive; the top-level plan stays at 22
+jobs. For example, `864c2aac` has Claude counts `[12, 34, 12]` plus 15
+Codex invocations (73 total), while `13615fe6` has `[13, 35, 13]` plus 15
+Codex invocations (76 total), with memory mapped to `test-71-fmk-real-memory.sh`.
+
+Previously accepted nine-slug archives retain byte-identical plans,
+contexts and submission commands at equal inputs. Planning support does
+not establish a passing native gate; all existing execution and evidence
+checks still apply.
+
+Run caps come from the target commit's `/ci` constants. Image builds are
+uncapped, as in `/ci`; only runs are capped by the kit and reference runners.
+The scheduler's `build_memory` allowance is external scheduler policy, not a
+kit-imposed build cap; ask sysadmin if that allowance prevents a build.
+A burst's in-job deadline is the archived runner's
+`ceil(shardLimitMs(expected_seconds, null) / 1000)` seconds: currently
+`max(1800, 2 × expected_seconds + 900)`. Expected time includes test-1 and
+the selected script from `tests/ci-durations.tsv`. The scheduler timeout is
+`ceil((deadline_seconds + 600) / 60)` minutes, placing at least ten minutes
+for shutdown and evidence collection outside the full runner allowance.
+Heavy jobs retain the archived matrix's per-container timeout, currently
+three hours. Selected-heavy jobs stop their runner 600 seconds earlier for
+evidence collection, as described under [Per-script selection](#per-script-selection).
+Scheduler queue wait does not consume `--timeout`, which is the run timeout.
+
+Every image uses tini, disables core dumps and creates the performance lock.
+The generated burst entrypoint sets its writable test subtree's pids.max to
+2,048 and reports a refused write as failure. Readonly scheduler jobs keep
+4,096, looser than `/ci`'s 2,048: a regression spawning 2,049–4,096 tasks could
+pass there and fail locally. Collab1's reference runners keep 2,048.
+
+`BURST_ISOLATION` in `settings.ts` is the one-line isolation switch.
+`BURST_HOSTS` lists gmahoney-test, gmahoney-test2 and gmahoney-test3;
+`BURST_PARALLEL_LIMIT` is their count minus one, matching jobsched's cap on
+exclusive reservations plus active exclusive jobs when all three are reachable.
+
+| Mode | Submission and concurrency | Sharing risk |
+|---|---|---|
+| `exclusive-parallel` (default) | `--exclusive`, no `--host`; at most two bursts queued or running. Jobsched prefers an empty eligible host, otherwise reserves and drains one. | No other job from this scheduler shares its exclusive host. Unrelated processes and storage shared across hosts remain outside scheduler exclusivity. |
+| `exclusive-serial` | `--exclusive`, no `--host`; jobsched chooses the host. Only one burst is queued or running at a time. | The same exclusive-host boundary. |
+| `exclusive-per-host` | `--exclusive` plus a pinned `--host`, one queued or running burst per configured host. Jobsched admits at most two exclusive jobs with three reachable hosts; a pinned host must drain before its burst starts. | The same exclusive-host boundary; pinning can prolong queueing. |
+| `shared-per-host` | Pinned `--host`, one burst per configured host, no `--exclusive`. | Other jobs of any bot, including heavy and unit jobs, may share the host's CPU and disk; another bot's burst is not excluded. |
+
+Exclusivity is the default because run 2's test-58 store p99 reached 92.07 ms
+against the 50 ms limit (7.6 ms locally) during heavy co-tenancy. Test-44's
+1,755 s is comparable to its measured local 1,718.6 s and shows no slowdown.
+The tests, thresholds, deadlines and caps remain unchanged.
+
+Expect about 1 h 44 min for the bursts on two hosts in submission order:
+run 4 measured 10,019 s of burst tests; adding about 11 s of test-1 and a
+2 min image build per job gives 12,246 host-seconds, distributed as 6,003 s
+and 6,243 s. Heavy job-2 (about 1 h 47 min in run 4) runs alongside on the
+remaining host, so its duration can determine the combined wall time.
+Queueing behind other bots and host draining add time; fewer reachable
+hosts can reduce scheduler concurrency below the kit's two-burst limit.
+
+`BURST_HOST_MUTEX` stays null: a named host mutex would not exclude other
+bots' jobs, whereas `--exclusive` does. If explicitly enabled, the mutex
+delegates placement in per-host modes and retains the exclusive flags and
+unpinned modes' concurrency limits. The three heavy Claude jobs keep their
+existing non-exclusive options.
+
+`CLAUDE_SECRET` permanently selects
+`env:ANTHROPIC_API_KEY:CI_ANTHROPIC_API_KEY`. The driver reads only the named
+plain inputs `CI_ANTHROPIC_BASE_URL`, `CI_ANTHROPIC_MODEL` and optional
+`CI_ANTHROPIC_AI_MODEL`; it never reads or forwards host `ANTHROPIC_*` values.
+Mapping to `ANTHROPIC_*` occurs inside the Claude container. There is no
+OpenAI scheduler secret. `CODEX_HOST` and `CODEX_MODEL` name collab1 and
+`gpt-6.1-sol` in one place.
+
+### Resume and combined verdict
+
+Every scheduler job uses channel C0B1ZJJLJ9M, notify all and bot
+horde_dev_claude_slack_channel_bots. Image labels carry the full commit and
+part; scheduler names use a SHA prefix to fit its 40-character limit.
+`jobs.json` holds `burstIsolation`, the packed commit's package hash and a distinct random
+canary per burst, persisted before submission. Each submit intent and then
+its returned ID are persisted before waiting. A lost submit response is an unconfirmed intent: stop for manual
+reconciliation, never retry automatically. Resume checks the archived tree,
+contexts, kit and plan and continues only recorded submissions and unstarted
+host lanes. Submission-capable `--resume` refuses a changed isolation mode
+or kit; explicit
+`merge` may use a later kit only after every recorded job is terminal and
+every intent confirmed, preserves `jobs.json`, and records both
+`kit.runKitHash` and `kit.mergingKitHash` in the verdict and report labelled
+"merged by a later kit", with all existing integrity checks retained.
+In both unpinned modes, `requested_host` must be absent/null, `exclusive` must be
+true and `remote_host` must match a configured host by exact first label.
+A queued job may have no remote host yet and still holds a burst slot.
+Two non-terminal parallel bursts reporting the same host are an exclusivity
+breach and stop the driver. An unconfirmed remote stop keeps its slot held.
+When execution or resume observes completion, it records that host in
+`jobs.json`; subsequent evidence must match it. Merge itself stays read-only
+with respect to `jobs.json` and checks the actual host even if completion
+was not recorded before an interruption.
+
+Per-host modes check the recorded host against `requested_host`;
+`remote_host` may be the same short name or its FQDN with exactly that first
+label. `exclusive-per-host` also requires `exclusive: true`.
+The same validator checks
+final evidence in normal runs, resume, merge and proof-only merge; a terminal
+placement mismatch always fails. Mutex mode delegates host selection to
+the scheduler, retaining exclusivity checks. Older runs without
+`burstIsolation` are interpreted as `shared-per-host` for merge; they cannot
+resume under a different setting. A terminal build failure
+releases its host lane even when no container exit code exists.
+
+If the driver stops with a non-terminal or unqueryable recorded job, or an
+unconfirmed submit intent, it prints
+`SCHED-LANES INCOMPLETE <commit> <reason>; resume with --resume` and exits 2.
+It writes no merged verdict and removes any prior derived `verdict.json`
+and `report.md`, preserving `jobs.json`. This applies to `merge` too.
+Reconcile an unconfirmed submit intent manually before resuming; never
+resubmit it automatically. Final merge requires every recorded job to be
+terminal and every submit intent confirmed. A terminal failed job, a missing
+part or a driver error after jobs finish still produces FAIL.
+
+The merge writes `verdict.json`, `report.md`, heavy job JSON and failure
+JSONL, retaining logs and `/out` under `jobs/`. It checks succeeded/exit 0,
+resource caps, OOM notes and the scheduler verdict guard; exact lane protocol;
+the archived runner's canary, package hash, cross-job dependency set, result
+coverage, ownership and schedule checks; the commit's heavy matrix parsers/assertions; and all retrieved logs and
+files for `[REDACTED:`. Missing, truncated, unsafe, duplicate or extra evidence
+fails. Each burst retains its complete `/test-results` as
+`/out/runner/shard-1`, including canary, package hash, dependency fingerprint,
+result file and script logs. The merge checks this layout independently of
+the summary and searches every retained shard file for other jobs' canaries.
+A collection replaces its prior local copy so missing files cannot be filled
+from an older export. Scheduler raw container inspection is never read.
+Retained scheduler evidence is mode-normalized because jobsched skips
+setuid, setgid, sticky and world-writable `/out` members; original source
+modes are logged as `SCHED-LANES-EVIDENCE-MODE` lines before copying.
+The lane merge ignores diagnostic lines beginning with `SCHED-LANES-EVIDENCE-MODE`
+followed by a space; every other `SCHED-LANES` line is protocol.
+Hard-linked inputs become independent files; unsafe output, including paths
+deeper than 64 components relative to `/out`, fails collection.
+
+The runner's local Docker mount, namespace, image-ID and name-collision
+checks are adapted to scheduler ownership: package/tests are baked into
+per-job images from hashed archived contexts, results use a job-owned
+`/out` volume, and the merge binds status to the submitted job ID, name,
+context, network, caps and cgroup mode. Jobsched owns container namespaces,
+image selection and creation/name failures. There is no host tarball/results
+bind mount or common image ID across these jobs to compare. Fault injection
+is not supported by the kit. Scheduler secret redaction is checked in every
+retained file and log; no burst receives credentials.
+
+`collab1/` holds a manifest binding commit, hostname, model, start/end times,
+runner/report exits and evidence hash. Its report must exit 3 for test-41;
+the reference runner already applies all integrity checks before producing
+that verdict. The merge also rejects any recorded integrity skip or failure;
+its copied Codex results must pass the matrix's Codex assertions as well
+as its own verdict line. The runners scan login generations on collab1;
+the kit additionally applies the existing diagnostic secret scanner to
+copied evidence. Without script selection, missing or mismatched collab1
+evidence is FAIL.
+
+Collab1 evidence exceptions use the same exact refusal list inside
+`collab1 part missing or invalid: <reason>`; unmatched exceptions use
+`incomplete evidence` as the detail. Coverage/selection verdict exceptions
+also use that list, falling back to `preparation/resume failed`.
+
+For runs without a candidate overlay or script selection, the final line is
+`SCHED-LANES PASS|FAIL <commit>` with failure reasons.
+Exit 0 means complete PASS (or a separately marked dry run); 1 means FAIL;
+2 means INCOMPLETE or preparation/admission/resume failure.
+Invalid run arguments exit 64. Invalid merge arguments or an unreadable
+merge directory exit 2. Candidate and script-selected runs use the SELECTIVE
+forms above, with PASS and dry preparation exiting 3, never 0.
+`REAL-AGENT-VERDICT PASS|FAIL (<Claude count> Claude + <Codex count> Codex invocations)`
+covers the commit-derived inventory and appears on stdout and in `report.md`.
+`plan.json` and `verdict.json` expose the same derived `inventoryCounts`:
+`claudeByContainer`, `claude`, `codex` and `total`.
+A full release check also requires the same commit's lane 1, lane 2a,
+exclusive test-31 and separate Local test-75 verdicts, identities and evidence,
+accounted against the derived complete population. Selective sub-results never
+replace that combined gate or the outstanding Published-client FULL gate.
+`merge DIR` reads existing kit results and never submits work; it neither
+runs Local Test 75 nor establishes that external lane's pass.

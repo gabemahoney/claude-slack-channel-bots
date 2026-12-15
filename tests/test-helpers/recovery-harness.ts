@@ -1,4 +1,7 @@
 import { runningAgentProfileOf } from '../../src/running-agent.ts'
+import { requireSupportedPersona, makeMultiPersonaConfig, type SupportedPersonaConfig, type PersonaSpec } from './persona-config.ts'
+import { isSupportedPersona, replySettingsOf, type Persona, type PersonaConfig } from '../../src/config.ts'
+import { setPersonaEligibilityQuery, _resetConfiguredPersonaQuery, _resetPendingRowRule, buildPendingRowRuleDeps, forgetLaunchCalls, setPendingRowRule, _resetOldLifeHolds, _resetOldLifeWaitBindings, createOldLifeWaitUnclassifiedErrors, _resetRetiredKeyStore, _resetFindMissingMemo, _resetInvalidFlagsHold, _resetLiveRowSequenceRegistry, _resetNow, _setNow, buildLatchRecheck, clearByHandOf, type LatchRecheck, buildLiveRowSequenceDeps, cancelWorkingRowWait, createOldLifeHoldEndRetry, ensureOldLifeWait, forgetOldLifeWaits, isCscbOwnLaunch, isLaunchInFlight, isLiveRowSequenceRunning, isSequenceOrOldLifeWaitRunning, killPersonaInstanceForTeardown, latchRecheckAtCapLine, launchSession, liveRowSequenceGate, notifyRestartCapReached, oldLifeHeldDirectory, oldLifeHoldStep, ownLaunchRecordOf, personaRetryBlockCause, readPersonaRowState, readPersonaOwnRow, reconcileOrphans, retryPendingRowStep, setConfiguredPersonaQuery, setDeliveryPersonaLookup, setConflictLatch, setInvalidFlagsHold, setKillFailureAlerts, setLiveRowSequenceRegistry, setOldLifeHolds, setOldLifeWaitBindings, setPersonaKillKeepGoingQuery, setRetiredKeyStore, setSessionNotifier, setStuckLaunchEpisodes, spawnForPersona, startLiveRowSequence, stopLiveRowSequence, waitsOnKillFailedHold, whenLaunchSettled, type OrphanReconcileResult, type SpawnPersonaResult, type OwnRowReadSite } from '../../src/session-manager.ts'
 import { eligibleMembership } from './fungible-decision.ts'
 import { makeSharedAuthority } from './shared-channels.ts'
 import { createChannelDeliveryStore } from '../../src/channel-delivery.ts'
@@ -14,9 +17,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import type { WebClient } from '@slack/web-api'
-import type { Client, SpawnResult } from 'agent-director'
+import { type Client, type SpawnResult, type SpawnParams, type StatusResult } from 'agent-director'
 
-import type { SpawnParams, StatusResult } from 'agent-director'
 
 import {
   adAlertThresholdMsInEffect,
@@ -29,7 +31,6 @@ import {
   type NeverEarlyWaitClock,
 } from '../../src/ad-settings.ts'
 import { _resetBackoffState, doublingBackoffDelay, forgetFailures, isAtCap } from '../../src/backoff.ts'
-import { replySettingsOf, type Persona, type PersonaConfig } from '../../src/config.ts'
 import {
   bindConflictLatchHolds,
   bindConflictNotice,
@@ -135,7 +136,8 @@ import {
   type LiveRowSequenceStopReason,
   type RetiredKeyAttemptStart,
 } from '../../src/live-row-sequence.ts'
-import { decideSessionAdmission, getSessionByPersona, type SessionAdmission } from '../../src/registry.ts'
+import { decideSessionAdmission, getSessionByPersona, registerSession, unregisterSession, type SessionAdmission, type SessionEntry } from '../../src/registry.ts'
+import { makeSessionServer, makeTransport } from './persona-routing-harness.ts'
 import {
   _resetRestartState,
   initRestart,
@@ -152,74 +154,7 @@ import {
   deferPendingRow,
   type TmuxUnavailableRetryDeps,
 } from '../../src/server.ts'
-import {
-
-  _resetConfiguredPersonaQuery,
-
-  _resetPendingRowRule,
-  buildPendingRowRuleDeps,
-  forgetLaunchCalls,
-  setPendingRowRule,
-  _resetOldLifeHolds,
-  _resetOldLifeWaitBindings,
-  createOldLifeWaitUnclassifiedErrors,
-  _resetRetiredKeyStore,
-  _resetFindMissingMemo,
-  _resetInvalidFlagsHold,
-  _resetLiveRowSequenceRegistry,
-  _resetNow,
-
-  _setNow,
-
-  buildLatchRecheck,
-  clearByHandOf,
-  type LatchRecheck,
-  buildLiveRowSequenceDeps,
-  cancelWorkingRowWait,
-  createOldLifeHoldEndRetry,
-  ensureOldLifeWait,
-  forgetOldLifeWaits,
-  isCscbOwnLaunch,
-
-  isLaunchInFlight,
-  isLiveRowSequenceRunning,
-  isSequenceOrOldLifeWaitRunning,
-  killPersonaInstanceForTeardown,
-  latchRecheckAtCapLine,
-  launchSession,
-  liveRowSequenceGate,
-  notifyRestartCapReached,
-  oldLifeHeldDirectory,
-  oldLifeHoldStep,
-  ownLaunchRecordOf,
-  personaRetryBlockCause,
-  readPersonaRowState,
-  readPersonaOwnRow,
-  reconcileOrphans,
-  retryPendingRowStep,
-  setConfiguredPersonaQuery,
-  setConflictLatch,
-  setInvalidFlagsHold,
-  setKillFailureAlerts,
-  setLiveRowSequenceRegistry,
-  setOldLifeHolds,
-  setOldLifeWaitBindings,
-  setPersonaKillKeepGoingQuery,
-  setRetiredKeyStore,
-  setSessionNotifier,
-  setStuckLaunchEpisodes,
-  spawnForPersona,
-  startLiveRowSequence,
-
-  stopLiveRowSequence,
-  waitsOnKillFailedHold,
-  whenLaunchSettled,
-
-  type OrphanReconcileResult,
-  type SpawnPersonaResult,
-} from '../../src/session-manager.ts'
 import { durableWriteFileSync } from '../../src/atomic-write.ts'
-import type { OwnRowReadSite } from '../../src/session-manager.ts'
 import {
   createOldLifeHoldSet,
   readRetiredKeysAtStart,
@@ -286,7 +221,7 @@ import {
   type InvalidFlagsHold,
 } from '../../src/invalid-flags-hold.ts'
 import { writeAgentDirectorConfig, type AdConfigInput } from './ad-settings.ts'
-import { PHASE1_RC_VERSION } from './agent-director-versions.ts'
+import { AGENT_DELIVERY_VERSION } from './agent-director-versions.ts'
 import {
   cannedErr,
   cannedGetResult,
@@ -320,7 +255,6 @@ import {
 import { LEAK_SENTINEL, writtenFile } from './credentials.ts'
 import { createFakeClock, type FakeClock } from './fake-clock.ts'
 import { builtAround } from './line-parts.ts'
-import { makeMultiPersonaConfig, type SupportedPersonaConfig, type PersonaSpec } from './persona-config.ts'
 import { makeNotifierStack } from './persona-notifier.ts'
 import { launchStartText, type PendingRowModel } from './pending-row-model.ts'
 import { makeChannelMessage, makeStubSlack, type StubSlack } from './slack-stub.ts'
@@ -392,6 +326,8 @@ const SERVING: PersonaConnectionStatus = Object.freeze({ state: 'up', identity: 
 
 /** Options of `makeRecoveryHarness`; every one is optional. */
 export interface RecoveryHarnessOptions {
+  /** Read a real reload controller's applied authority at every launch/lookup. */
+  appliedConfig?: () => PersonaConfig
   /** Use the engine's isolated client and call budget in shared upgrade reads, as main() does. */
   deliveryScope?: DeliveryAdScope
   /** The retry action: `'scripted'` for the scripted action; the full-mode action when unset. */
@@ -755,7 +691,7 @@ export interface RecoveryHarness {
   /** Whether the session manager's clock (`_setNow`) is the harness clock (`options.harnessNow`). */
   readonly harnessNow: boolean
   readonly controller: UnavailableRetryController
-  readonly config: SupportedPersonaConfig
+  readonly config: PersonaConfig
   readonly keys: readonly string[]
   readonly home: string
   readonly stateDir: string
@@ -981,6 +917,9 @@ export interface RecoveryHarness {
   setUp(key: string, up: boolean): void
   /** Whether persona `key`'s session is registered as connected with its message stream; false at first. */
   setConnected(key: string, connected: boolean): void
+  /** Explicit success fixture: register a fresh MCP entry after this persona's
+   * next accepted Enter only. Refused keys never create connection evidence. */
+  connectOnNextEnter(key: string): void
 
   shutdown(): void
 
@@ -1057,12 +996,13 @@ export function makeRecoveryHarness(options: RecoveryHarnessOptions = {}): Recov
     lines.push(line)
   }
 
-  const config = makeMultiPersonaConfig(options.personas ?? [{}, {}], root, {
+  const config = options.appliedConfig?.() ?? makeMultiPersonaConfig(options.personas ?? [{}, {}], root, {
     session_restart_delay: options.sessionRestartDelay ?? 0,
     health_check_interval: options.healthCheckInterval ?? 0,
     ...(options.resumeEnabled === undefined ? {} : { resume_enabled: options.resumeEnabled }),
   })
   const keys = config.personas.map((persona) => persona.key)
+  const currentConfig = (): PersonaConfig => options.appliedConfig?.() ?? config
   for (const persona of config.personas) mkdirSync(persona.working_directory, { recursive: true })
 
   const capReached: string[] = []
@@ -1074,12 +1014,12 @@ export function makeRecoveryHarness(options: RecoveryHarnessOptions = {}): Recov
   const serializer = createPersonaSerializer()
 
   const appliedPersona = (key: string): Persona | undefined =>
-    applied.has(key) ? config.personas.find((persona) => persona.key === key) : undefined
-  const appliedConfig = (): SupportedPersonaConfig => ({ ...config, personas: config.personas.filter((persona) => applied.has(persona.key)) })
+    applied.has(key) ? currentConfig().personas.filter(isSupportedPersona).find((persona) => persona.key === key) : undefined
+  const appliedConfig = (): PersonaConfig => ({ ...currentConfig(), personas: currentConfig().personas.filter((persona) => applied.has(persona.key)) })
   // As main(): the relaunch gate and the up predicate decide over the same
   // connection status, bring-up outcome and live applied set.
   const upQuery: PersonaUpQuery = {
-    isUp: (key) => !down.has(key),
+    isUp: (key) => appliedPersona(key) !== undefined && !down.has(key),
     isApplied: (key) => applied.has(key),
   }
   const canRelaunch = createPersonaRelaunchGate({ status: () => SERVING }, log, upQuery)
@@ -1398,6 +1338,9 @@ export function makeRecoveryHarness(options: RecoveryHarnessOptions = {}): Recov
   const oldLifeHolds = createOldLifeHoldSet({ log: (line) => console.error(line) })
 
   const stub = installStubSpawnPath(home)
+  const connectOnEnter = new Set<string>()
+  const registeredConnections = new Map<string, SessionEntry>()
+  let connectionNumber = 0
   // an ordinary live terminal has an empty composer. Explicit
   // pane/error scripts replace this non-enumerable knob as usual.
   Object.defineProperty(stub.calls, 'readPaneResults', { value: [cannedReadPaneResult(IDLE_PANE)], writable: true, configurable: true, enumerable: false })
@@ -1417,6 +1360,20 @@ export function makeRecoveryHarness(options: RecoveryHarnessOptions = {}): Recov
         return call.apply(client, args)
       }
     }
+  }
+  const sendKeys = stub.client.sendKeys.bind(stub.client)
+  stub.client.sendKeys = async params => {
+    const answer = await sendKeys(params)
+    const key = keys.find(key => personaInstanceId(key) === params.instance_id)
+    if (params.key === 'Enter' && key !== undefined && connectOnEnter.delete(key)) {
+      const persona = appliedPersona(key)
+      if (!persona) throw new Error(`unapplied recovery persona ${key}`)
+      const entry = registerSession(persona.working_directory, key,
+        makeTransport(`recovery-confirmed-${++connectionNumber}`), makeSessionServer([]))
+      registeredConnections.set(key, entry)
+      connected.add(key)
+    }
+    return answer
   }
 
   // between laps and its cap timer are harness-clock timers, tracked here so
@@ -1444,6 +1401,7 @@ export function makeRecoveryHarness(options: RecoveryHarnessOptions = {}): Recov
   }
   _resetFindMissingMemo()
   const triggerSink: UnavailableRetryTriggerSink = {
+    isArmed: (key) => controller.isArmed(key),
     arm(key, cause) {
       triggers.push({ key, kind: cause.kind })
       return controller.arm(key, cause)
@@ -1589,7 +1547,9 @@ export function makeRecoveryHarness(options: RecoveryHarnessOptions = {}): Recov
   // As main installs it, beside the latch: a key counts as
   // configured while it is in the live applied set, so a note on a persona's
   // own row latches it and a key outside the set, or removed from it, does not.
-  setConfiguredPersonaQuery((key) => appliedPersona(key) !== undefined)
+  setDeliveryPersonaLookup(appliedPersona, appliedConfig)
+  setConfiguredPersonaQuery((key) => applied.has(key) && currentConfig().personas.some(persona => persona.key === key))
+  setPersonaEligibilityQuery((require('../../src/session-manager.ts') as typeof import('../../src/session-manager.ts')).personaServiceEligibility((key) => appliedPersona(key) !== undefined, (key) => applied.has(key) && currentConfig().personas.some(persona => persona.key === key)))
   // As main installs it, right after the configured-persona query: any key's own row read live other than pending while the store
   // has the key recorded with its mark set clears its entry.
   setRetiredKeyStore(retiredKeys)
@@ -1685,7 +1645,7 @@ export function makeRecoveryHarness(options: RecoveryHarnessOptions = {}): Recov
     // As main() binds it: the verdict an escalate-dead relaunch carries is
     // passed on unchanged, into the ladder.
     launchSession: (key, _cwd, _sessionId, deadEvidence) => launchSession(key, appliedConfig(), { canLaunch: canRelaunch, deadEvidence }),
-    getRestartDelay: () => config.session_restart_delay,
+    getRestartDelay: () => currentConfig().session_restart_delay,
     isShuttingDown: () => shuttingDown,
     // As main() binds it, after recording the key: the cap notice, the
     // silent end of the persona's unclassified-error episode, then the stop
@@ -2049,7 +2009,7 @@ export function makeRecoveryHarness(options: RecoveryHarnessOptions = {}): Recov
     const source = appliedConfig()
     mkdirSync(join(stateDir, 'routing-authority'), { recursive: true })
     const choices = createChannelDeliveryStore(makeSharedAuthority(join(stateDir, 'routing-authority'), {
-      ...source, personas: source.personas.map(({ key, index, own_settings, agentStatus, refusal, ...p }) => p),
+      ...source, personas: source.personas.map(requireSupportedPersona).map(({ key, index, own_settings, agentStatus, refusal, ...p }) => p),
     }))
     const core = createPersonaRouting({
       getChannelDelivery: () => choices,
@@ -2151,7 +2111,7 @@ export function makeRecoveryHarness(options: RecoveryHarnessOptions = {}): Recov
     clock,
     harnessNow,
     controller,
-    config,
+    get config() { return currentConfig() },
     keys,
     home,
     stateDir,
@@ -2215,7 +2175,7 @@ export function makeRecoveryHarness(options: RecoveryHarnessOptions = {}): Recov
     // As main runs it: over the applied configuration, on
     // the kill-retry clock, its shutdown query the shutting-down flag.
     startSweep: (isShuttingDown = () => shuttingDown) => drive(reconcileOrphans(appliedConfig(), killRetryClock, isShuttingDown)),
-    versionRecheck(initial = { version: PHASE1_RC_VERSION }) {
+    versionRecheck(initial = { version: AGENT_DELIVERY_VERSION }) {
       // As main() installs it: one re-check, never two (a leftover install
       // would answer the triggers instead of this one).
       if (lastAdVersionSeen() !== undefined) throw new Error('recovery harness: a version re-check is already installed')
@@ -2224,7 +2184,7 @@ export function makeRecoveryHarness(options: RecoveryHarnessOptions = {}): Recov
       const stops: number[] = []
       const installed = installAdVersionRecheck({
         resolveSystemBinary: () => makeStubResolveSystemBinary({ calls: resolves, outcomes: [current] })(),
-        baselineVersion: PHASE1_RC_VERSION,
+        baselineVersion: AGENT_DELIVERY_VERSION,
         // As main() binds it: the startup-errors entry, written under the
         // harness's state directory (`startupErrors()`).
         recordStartupError: (classLabel, message) => recordStartupError(classLabel, message),
@@ -2293,9 +2253,10 @@ export function makeRecoveryHarness(options: RecoveryHarnessOptions = {}): Recov
     },
 
     launch(key) {
-      const persona = config.personas.find((p) => p.key === key)
+      const current = currentConfig()
+      const persona = current.personas.filter(isSupportedPersona).find((p) => p.key === key)
       if (persona === undefined) throw new Error(`recovery harness: no configured persona ${JSON.stringify(key)}`)
-      return spawnForPersona(persona, config, true)
+      return spawnForPersona(persona, current, true)
     },
 
     killRetryClock,
@@ -2314,7 +2275,7 @@ export function makeRecoveryHarness(options: RecoveryHarnessOptions = {}): Recov
       unsubscribeVersionChanged = registerVersionChangedListener()
       installAdVersionRecheck({
         resolveSystemBinary: makeStubResolveSystemBinary({ calls: resolves, outcomes: [{ version }] }),
-        baselineVersion: PHASE1_RC_VERSION,
+        baselineVersion: AGENT_DELIVERY_VERSION,
         recordStartupError: () => {},
         stop: (exitCode) => {
           stops.push(exitCode)
@@ -2427,6 +2388,11 @@ export function makeRecoveryHarness(options: RecoveryHarnessOptions = {}): Recov
       else connected.delete(key)
     },
 
+    connectOnNextEnter(key) {
+      if (!keys.includes(key)) throw new Error(`unknown recovery persona ${key}`)
+      connectOnEnter.add(key)
+    },
+
     shutdown() {
       shuttingDown = true
       // As main's shutdown: every live-row sequence is
@@ -2506,7 +2472,7 @@ export function makeRecoveryHarness(options: RecoveryHarnessOptions = {}): Recov
     tickOnset: (tickStartedAt = clock.now()) => tmuxUnresponsive.onsetAtTick(tickStartedAt),
 
     setHealthCheckInterval(seconds) {
-      config.health_check_interval = seconds
+      currentConfig().health_check_interval = seconds
     },
 
     startupErrors,
@@ -2542,6 +2508,8 @@ export function makeRecoveryHarness(options: RecoveryHarnessOptions = {}): Recov
     }),
 
     cleanup() {
+      for (const [key, entry] of registeredConnections) if (getSessionByPersona(key) === entry) unregisterSession(key)
+      registeredConnections.clear(); connectOnEnter.clear()
 
       // through the trigger sink) after this; their timers go with them.
 
@@ -2580,6 +2548,7 @@ export function makeRecoveryHarness(options: RecoveryHarnessOptions = {}): Recov
       setStuckLaunchEpisodes(undefined)
       _resetPendingRowRule()
       _resetConfiguredPersonaQuery()
+      setDeliveryPersonaLookup(() => undefined)
       _resetRetiredKeyStore()
       removeHoldEndRetry()
       _resetOldLifeHolds()
@@ -2628,7 +2597,7 @@ function recordingNoticeEpisodes(
 
 /** Persona `key` of the harness's configuration. */
 export function personaOf(h: RecoveryHarness, key: string): Persona {
-  return h.config.personas.find((p) => p.key === key)!
+  return h.config.personas.filter(isSupportedPersona).find((p) => p.key === key)!
 }
 
 /**

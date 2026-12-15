@@ -315,6 +315,7 @@ import {
 } from './checked-kill.ts'
 import { isSupportedPersona, isRefusedPersona, type ConfiguredPersona, type PersonaFields, type Persona, type PersonaConfig } from './config.ts'
 import { personaAgentRefusedLogLine } from './persona-diagnostics.ts'
+import { sameSharedDeclaration } from './shared-channels.ts'
 import {
   KILL_RETRY_ALERT_NONE,
   KILL_RETRY_ALERT_ORDINARY,
@@ -419,6 +420,8 @@ export interface PersonaLifecycleDeps {
    * update's key is still applied.
    */
   appliedPersonas: () => readonly ConfiguredPersona[]
+  /** Existing shared-authority lifetime; unrelated membership publications keep it. */
+  incarnationFor?(key: string): string | undefined
   /** Dry run: the teardown makes no agent-director call. */
   dryRun: boolean
   /**
@@ -1136,8 +1139,10 @@ export function createPersonaLifecycle(deps: PersonaLifecycleDeps): PersonaLifec
     persona: Persona,
     applied: Pick<PersonaConfig, 'personas'>,
     options: ApplyBringUpOptions = {},
+    current: () => boolean = () => true,
   ): Promise<PersonaBringUpResultSummary> {
-    if (!eligible(persona)) return { outcome: 'broken', failures: [] }
+    const canContinue = () => current() && eligible(persona)
+    if (!canContinue()) return { outcome: 'broken', failures: [] }
     const ref = renderPersonaRef(persona.name, persona.key)
     const skipLine = `[slack] persona ${ref}: not brought up — the server is shutting down`
     // Shutdown has cancelled every bring-up and stopped every connection:
@@ -1156,19 +1161,23 @@ export function createPersonaLifecycle(deps: PersonaLifecycleDeps): PersonaLifec
         return { outcome: 'broken', failures: [] }
       }
     }
-    if (!eligible(persona)) return { outcome: 'broken', failures: [] }
+    if (!canContinue() || deps.isShuttingDown()) return { outcome: 'broken', failures: [] }
     try {
       deps.storageCheck(persona)
     } catch (err) {
       log(`[slack] persona ${ref}: storage check at apply failed: ${describeThrownValue(err)}`)
     }
+    if (!canContinue() || deps.isShuttingDown()) return { outcome: 'broken', failures: [] }
     try { await deps.loadThreadMemory?.(persona.key) } catch (err) {
       log(threadMemoryLoadAtApplyFailedLine(persona, err))
     }
     if (!eligible(persona)) return { outcome: 'broken', failures: [] }
     if (deps.isShuttingDown()) { log(skipLine); return { outcome: 'broken', failures: [] } }
-    const result = await deps.bringUps.bringUp(persona, applied.personas, { returnFromRefusal: options.returnFromRefusal })
-    if (result.outcome !== 'up' || !eligible(persona)) return result
+    if (!canContinue()) return { outcome: 'broken', failures: [] }
+    const result = options.returnFromRefusal
+      ? await deps.bringUps.bringUp(persona, applied.personas, { returnFromRefusal: true, current })
+      : await deps.bringUps.bringUp(persona, applied.personas)
+    if (result.outcome !== 'up' || !canContinue()) return result
     // Shutdown may have begun during the bring-up: no instance is launched.
     if (deps.isShuttingDown()) {
       log(skipLine)
@@ -1176,6 +1185,7 @@ export function createPersonaLifecycle(deps: PersonaLifecycleDeps): PersonaLifec
     }
     log(`[slack] persona ${ref}: up at apply — launching`)
     try {
+      if (!canContinue() || deps.isShuttingDown()) return { outcome: 'broken', failures: [] }
       await deps.launch(persona)
     } catch (err) {
       log(`[slack] persona ${ref}: launch at apply failed: ${describeThrownValue(err)}`)
@@ -1201,6 +1211,7 @@ export function createPersonaLifecycle(deps: PersonaLifecycleDeps): PersonaLifec
    * failed step is logged and the rest still run.
    */
   async function prepareRecovery(persona: Persona, applied: Pick<PersonaConfig, 'personas'>): Promise<PersonaBringUpResultSummary | undefined> {
+    if (!eligible(persona)) return { outcome: 'broken', failures: [] }
     const { key } = persona
     const prefix = `[slack] persona ${renderPersonaRef(persona.name, key)}`
     if (!isCredentialsBroken(deps.bringUps.state(key))) {
@@ -1261,6 +1272,7 @@ export function createPersonaLifecycle(deps: PersonaLifecycleDeps): PersonaLifec
       beforeSwap: forgetDm,
       // A reconnect left retrying took over after this operation resolved.
       onSwapped: (swap) => {
+        if (!eligible(persona)) return
         if (swap.late) log(reconnectedLine(swap.wasUp))
       },
     }
@@ -1297,12 +1309,31 @@ export function createPersonaLifecycle(deps: PersonaLifecycleDeps): PersonaLifec
   // In-place update
   // -------------------------------------------------------------------------
 
-  async function runUpdateInPlace(change: InPlaceApplyInput): Promise<void> {
+  /** Capture the authority's life before queueing. Membership publications may
+   * replace declarations, but a later incarnation cannot inherit this work. */
+  function transitionGuard(change: InPlaceApplyInput): () => boolean {
+    try {
+      const applied = deps.appliedPersonas().find(p => p.key === change.persona.key)
+      if (!applied || applied.agentStatus !== change.persona.agentStatus || !sameSharedDeclaration(applied, change.persona)) return () => false
+      const incarnation = deps.incarnationFor?.(applied.key)
+      return () => {
+        try {
+          if (deps.isShuttingDown()) return false
+          const live = deps.appliedPersonas().find(p => p.key === applied.key)
+          return !!live && live.agentStatus === applied.agentStatus && sameSharedDeclaration(live, applied) &&
+            (deps.incarnationFor ? deps.incarnationFor(applied.key) === incarnation : live === applied)
+        }
+        catch { return false }
+      }
+    } catch { return () => false }
+  }
+
+  async function runUpdateInPlace(change: InPlaceApplyInput, current: () => boolean): Promise<void> {
     const { settings } = change
     const { key } = change.persona
     let persona: ConfiguredPersona | undefined
     try {
-      if (deps.isShuttingDown()) return
+      if (deps.isShuttingDown() || !current()) return
       persona = deps.appliedPersonas().find(p => p.key === key)
       if (!persona) return
       if (change.agentChange?.kind === 'refuse') {
@@ -1310,22 +1341,21 @@ export function createPersonaLifecycle(deps: PersonaLifecycleDeps): PersonaLifec
         try { deps.suspendService?.(key) } catch (err) {
           log(`[slack] persona ${renderPersonaRef(persona.name, key)}: in-place update failed: ${describeThrownValue(err)}`)
         }
-        await deps.bringUps.bringUp(persona, deps.appliedPersonas())
-        if (!deps.isShuttingDown() && deps.appliedPersonas().some(p => p.key === key && isRefusedPersona(p))) {
-          log(personaAgentRefusedLogLine(persona.refusal.message))
-        }
+        if (!current()) return
+        try { await deps.bringUps.bringUp(persona, deps.appliedPersonas(), { current }) }
+        finally { if (current()) log(personaAgentRefusedLogLine(persona.refusal.message)) }
         return
       }
-      if (!isSupportedPersona(persona)) return
+      if (!isSupportedPersona(persona) || change.agentChange?.kind === 'refusal-changed') return
       if (change.agentChange?.kind === 'bring-up') {
-        // A fresh connection can represent changed credentials even at the
-        // same path; discard only its cached DM, never identity or holds.
         let line = agentServiceRestoredLine(persona, settings)
         try { deps.destinations.forget(key) } catch (err) {
           line += `; forgetting its cached DM conversation failed: ${describeThrownValue(err)}`
         }
+        if (!current()) return
         log(line)
-        await runBringUp(persona, { personas: [...deps.appliedPersonas()] }, { returnFromRefusal: true })
+        if (!current()) return
+        await runBringUp(persona, { personas: [...deps.appliedPersonas()] }, { returnFromRefusal: true }, current)
         return
       }
     } catch (err) {
@@ -1355,6 +1385,9 @@ export function createPersonaLifecycle(deps: PersonaLifecycleDeps): PersonaLifec
     },
     bringUp: (persona, applied, options) => deps.serialize(persona.key, () => runBringUp(persona, applied, options)),
     reconnectCredentials: (persona, applied) => deps.serialize(persona.key, () => runReconnectCredentials(persona, applied)),
-    updateInPlace: (change) => deps.serialize(change.persona.key, () => runUpdateInPlace(change)),
+    updateInPlace: (change) => {
+      const current = change.agentChange ? transitionGuard(change) : () => true
+      return deps.serialize(change.persona.key, () => runUpdateInPlace(change, current))
+    },
   }
 }

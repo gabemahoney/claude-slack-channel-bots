@@ -1,3 +1,6 @@
+import { sentinelInMessage, assertNoLeak } from './test-helpers/credentials.ts'
+import { SUPPORTED_AGENTS, agentProfileFor } from '../src/agent-profiles.ts'
+import { errDeliveryMissing, errDeliveryUnsupported, cannedMakeTemplate, errTemplateMalformed, errTemplateNameUnsafe, makeStubClient } from './test-helpers/agent-director-stub.ts'
 /**
  * agent-director-template.test.ts — template install.
  *
@@ -45,15 +48,9 @@ import {
   deriveMemoryReadAllowRule,
   installSlackChannelBotTemplate,
 } from '../src/agent-director-template.ts'
-import { parsePersonaConfigBytes, type PersonaConfig } from '../src/config.ts'
+import { parsePersonaConfigBytes, type PersonaConfig, AGENT_DELIVERY_VALUES, resolveServerStateDir } from '../src/config.ts'
 import { personaPromptFilePath } from '../src/persona-identity.ts'
-import {
-  cannedMakeTemplate,
-  errTemplateMalformed,
-  errTemplateNameUnsafe,
-  makeStubClient,
-} from './test-helpers/agent-director-stub.ts'
-import { assertNoLeak } from './test-helpers/credentials.ts'
+import { botSystemPromptPath } from '../src/bot-system-prompt.ts'
 import { makeMultiPersonaConfig, makePersona, makePersonaConfig, makePersonaConfigInput, type PersonaSpec } from './test-helpers/persona-config.ts'
 
 /**
@@ -77,6 +74,7 @@ function memoryRule(dir: string): string {
  */
 const REPLY_ONLY_TEMPLATE: MakeTemplateParams = {
   name: 'slack-channel-bot',
+  delivery: 'busy_send',
   relay_mode: 'on',
   label: ['service=cscb'],
   deny: ['AskUserQuestion'],
@@ -296,9 +294,10 @@ describe('installSlackChannelBotTemplate', () => {
       exit: () => { throw new Error('should not exit on success') },
     })
     expect(result).toStrictEqual({ path: '/home/u/.config/agent-director/templates/slack-channel-bot.toml' })
-    expect(makeTemplateCalls).toHaveLength(2)
+    expect(makeTemplateCalls).toHaveLength(3)
     expect(makeTemplateCalls[0]).toStrictEqual(REPLY_ONLY_TEMPLATE)
-    expect(makeTemplateCalls[1]).toStrictEqual({
+    expect(makeTemplateCalls[1]).toStrictEqual({ ...REPLY_ONLY_TEMPLATE, name: 'slack-channel-bot-typed', delivery: 'typed' })
+    expect(makeTemplateCalls[2]).toStrictEqual({
       name: 'slack-channel-bot-codex', relay_mode: 'on', label: ['service=cscb'],
       agent: 'codex', overwrite: true,
     })
@@ -310,7 +309,7 @@ describe('installSlackChannelBotTemplate', () => {
     ['ErrTemplateNameUnsafe', errTemplateNameUnsafe, 'ErrTemplateNameUnsafe'],
     ['non-typed Error', () => new Error('FFI handle invalid'), 'FFI handle invalid'],
   ]
-  test.each([0, 1].flatMap(at => rejections.map(row => [at, ...row] as const)))('template %s, %s → records one ad-template-install startup error naming it, and exits', async (at, _label, error, text) => {
+  test.each([0, 1, 2].flatMap(at => rejections.map(row => [at, ...row] as const)))('template %s, %s → records one ad-template-install startup error naming it, and exits', async (at, _label, error, text) => {
     const makeTemplateCalls: MakeTemplateParams[] = []
     const stub = makeStubClient({ makeTemplateCalls })
     const makeTemplate = stub.makeTemplate.bind(stub)
@@ -330,8 +329,76 @@ describe('installSlackChannelBotTemplate', () => {
     ).rejects.toThrow('__exit__')
     expect(exited).toBe(true)
     expect(recorded).toEqual([{ classLabel: 'ad-template-install', message: expect.stringContaining(text) }])
-    expect(makeTemplateCalls.map(call => call.name)).toEqual(['slack-channel-bot', 'slack-channel-bot-codex'].slice(0, at + 1))
+    expect(makeTemplateCalls.map(call => call.name)).toEqual(['slack-channel-bot', 'slack-channel-bot-typed', 'slack-channel-bot-codex'].slice(0, at + 1))
     expect(recorded[0]!.message).toContain(`template '${makeTemplateCalls[at]!.name}'`)
     assertNoLeak(recorded, 'recorded startup error')
+  })
+})
+
+
+describe('three boot Templates: readiness and independent failures', () => {
+  const templates = [
+    { ...REPLY_ONLY_TEMPLATE },
+    { ...REPLY_ONLY_TEMPLATE, name: 'slack-channel-bot-typed', delivery: 'typed' },
+    { name: 'slack-channel-bot-codex', agent: 'codex', relay_mode: 'on', label: ['service=cscb'], overwrite: true },
+  ] satisfies MakeTemplateParams[]
+
+  test('profile variants keep exact names and permissions, with no persona arguments or Agent Defaults', () => {
+    const actual = SUPPORTED_AGENTS.flatMap(agent => {
+      const profile = agentProfileFor(agent)
+      return profile.templates.map(variant => buildTemplateParams(profile, variant))
+    })
+    expect(actual).toEqual(templates)
+    for (const params of actual) for (const field of ['agent_args', 'send_mode', 'confirmed_delivery', 'confirm_from_transcripts', 'extra_env']) {
+      expect(Object.hasOwn(params, field)).toBe(false)
+    }
+    for (const field of ['delivery', 'allow', 'deny', 'ask']) expect(Object.hasOwn(actual[2]!, field)).toBe(false)
+  })
+
+  test.each([1, 2])('boot remains unready while installation %s is held', async held => {
+    const calls: MakeTemplateParams[] = [], entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>()
+    const client = makeStubClient({ makeTemplateCalls: calls, makeTemplateFn: async params => {
+      if (params.name === templates[held]!.name) { entered.resolve(); await release.promise }
+      return cannedMakeTemplate(join(baseDir, params.name + '.toml'))
+    } })
+    let ready = false
+    const work = installSlackChannelBotTemplate({ getClient: () => client,
+      recordStartupError: () => { throw new Error('unexpected startup error') }, exit: () => { throw new Error('unexpected exit') },
+    }).then(result => { ready = true; return result })
+    try {
+      await entered.promise
+      expect(calls).toEqual(templates.slice(0, held + 1))
+      expect(ready).toBe(false)
+    } finally { release.resolve(); await work }
+    expect(calls).toEqual(templates)
+    expect(await work).toEqual({ path: join(baseDir, 'slack-channel-bot.toml') })
+  })
+
+  test.each([0, 1, 2])('failure installing template %s is fatal and identifies it', async failed => {
+    const calls: MakeTemplateParams[] = [], entries: unknown[] = [], exits: number[] = []
+    const client = makeStubClient({ makeTemplateCalls: calls, makeTemplateFn: async params => {
+      if (params.name === templates[failed]!.name) throw errTemplateMalformed()
+      return cannedMakeTemplate(join(baseDir, params.name + '.toml'))
+    } })
+    await expect(installSlackChannelBotTemplate({ getClient: () => client,
+      recordStartupError: (label, message) => { entries.push({ label, message }) },
+      exit: code => { exits.push(code); throw new Error('fatal template install') },
+    })).rejects.toThrow('fatal template install')
+    expect(exits).toEqual([1])
+    expect(entries).toEqual([{ label: 'ad-template-install', message: expect.stringContaining(templates[failed]!.name) }])
+    expect(calls).toEqual(templates.slice(0, failed + 1))
+  })
+
+  // Decision 5 removes refresh and its failure outcomes. Boot retains the
+  // native error-class/no-payload boundary for every installed template.
+  test.each([errDeliveryMissing, errDeliveryUnsupported])('%p never leaks rejected delivery through boot diagnostics', async build => {
+    const entries: unknown[] = [], rejected = 'recognizable-rejected-delivery', name = build().errName
+    const error = build('make-template', `${rejected} ${sentinelInMessage('template-delivery')}`)
+    for (const field of ['message', 'errDescription', 'details']) Object.defineProperty(error, field, { get() { throw new Error('must not inspect rejected payload') } })
+    const client = makeStubClient({ makeTemplateError: error })
+    await expect(installSlackChannelBotTemplate({ getClient: () => client, recordStartupError: (label, message) => { entries.push({ label, message }) }, exit: () => { throw new Error('fatal') } })).rejects.toThrow('fatal')
+    expect(entries).toEqual([{ label: 'ad-template-install', message: expect.stringContaining(name) }])
+    expect(JSON.stringify(entries)).not.toContain(rejected)
+    assertNoLeak(entries)
   })
 })

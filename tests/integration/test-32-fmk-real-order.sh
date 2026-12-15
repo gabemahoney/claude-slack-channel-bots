@@ -112,7 +112,7 @@ real_fault resume '*' unknown-untyped 999999
 DOWN_ROW="${SCENARIO_ROOT}/order-down-row.json"
 real_ad get --instance-id "$(real_instance "${REAL_KEY}")" > "${DOWN_ROW}.before-pause"
 case_assert before-pause-transcript "${DOWN_ROW}.before-pause"
-real_ad pause --instance-id "$(real_instance "${REAL_KEY}")" >/dev/null
+real_ad_input pause "$(real_instance "${REAL_KEY}")" >/dev/null
 # set -e prevents this proof from being written if our own pause failed.
 printf '%s\n' "$(real_instance "${REAL_KEY}")" > "${DOWN_ROW}.pause-succeeded"
 real_ad get --instance-id "$(real_instance "${REAL_KEY}")" > "${DOWN_ROW}"
@@ -160,7 +160,7 @@ case "${ORDER_COVERAGE}" in
     covered)
         # Run the real confirmed send, lose only its reply, then recover the
         # durable caller/request pair through get-delivery (AD's contract).
-        real_fault send-keys send_mode=wait_turn unknown-typed 1 ;;
+        real_fault send-keys send_mode=steer_turn unknown-typed 1 ;;
     not_covered)
         real_fault send-keys key=Enter swallow 1
         real_fault send-keys no_enter swallow 1 ;;
@@ -309,5 +309,6 @@ for thread_mode in strict open; do
         "${REAL_THREAD_EVIDENCE}/operations.tsv" "${REAL_THREAD_EVIDENCE}/sample-intervals.tsv" "${REAL_THREAD_EVIDENCE}/n2.txt" || THREAD_OVERLAP_STATUS=1
     (( THREAD_N2_STATUS == 0 && THREAD_N4_STATUS == 0 && THREAD_N3_STATUS == 0 && THREAD_OVERLAP_STATUS == 0 )) || fail 'SR-8 real-thread evidence failed'
 done
+assert_paired_boot_templates
 real_finish "${REAL_KEY}"
 echo "PASS: ${TEST_NAME}"

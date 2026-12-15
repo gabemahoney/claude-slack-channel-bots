@@ -1,3 +1,4 @@
+import { refusedPersona, makeMultiPersonaConfig, refusePersona, type PersonaSpec } from './test-helpers/persona-config.ts'
 /** Configured storage persistence and AD transcript-reference diagnostics.
  * Paths, archives and homes are confined to each test's temporary directory. */
 import { describe, test, expect, afterEach, beforeEach, spyOn } from 'bun:test'
@@ -20,7 +21,6 @@ import { type PersonaConfig } from '../src/config.ts'
 import type { Client } from 'agent-director'
 import { _resetOutageState, initOutageState, getOutageFlags, setOutageFlag, raiseAdConfigMalformed } from '../src/outage-state.ts'
 import { buildTempArchiveDb } from './test-helpers/archive-db.ts'
-import { makeMultiPersonaConfig, refusePersona, type PersonaSpec } from './test-helpers/persona-config.ts'
 import { cannedGetResult, errConfigMalformed, errSpawnNotFound, errTmuxNotAvailable, makeStubClient, type CannedGetResult, type PersonaGetResultOverrides } from './test-helpers/agent-director-stub.ts'
 import {
   BOT_TOKEN_PREFIX,
@@ -125,6 +125,14 @@ describe('resolveJsonlRoots', () => {
       .toEqual([join(home, '.claude'), join(home, '.codex')])
     assertNoLeak(mixed)
   })
+  test('refused roots are excluded, and all-refused has no empty-config HOME fallback', () => {
+    const supported = makeMultiPersonaConfig([{ name: 'alpha', claude_config_dir: join(home, 'alpha') }, { name: 'beta', claude_config_dir: join(home, 'beta') }], home)
+    const config: PersonaConfig = { ...supported, personas: [refusedPersona(supported.personas[0]!), supported.personas[1]!] }
+    expect(resolveJsonlRoots(config, home)).toEqual([join(home, 'beta')])
+    config.personas[1] = refusedPersona(supported.personas[1]!)
+    expect(resolveJsonlRoots(config, home)).toEqual([])
+  })
+
   test('personas inheriting one top-level claude_config_dir dedup to one root', () => {
     const config = makeMultiPersonaConfig([{}, {}], makeTempDir(), { claude_config_dir: '/home/user/.claude-corp' })
     expect(resolveJsonlRoots(config, home)).toEqual(['/home/user/.claude-corp'])

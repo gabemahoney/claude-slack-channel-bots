@@ -499,6 +499,8 @@ const CREDENTIALS_HELPER = 'tests/test-helpers/credentials.ts'
  * SCREAMING_CASE constant from one of them makes a suite touching.
  */
 const SOURCE_SURFACES: [RegExp, string][] = [
+  [/^src\/busy-send-timing\.ts$/, 'selected launch timing persistence; fixed diagnostics, no credentials'],
+  [/^scripts\/sched-lanes\/(?:collab1(?:-part|-remote)?|context|plan|scheduler|sched-lanes|integrity|verdict)\.ts$/, 'scheduler and collab1 credential/config inputs, transport diagnostics and retained evidence/report outputs'],
   [/^src\/channel-membership(?:-scan|-readiness|-evidence)?\.ts$/, 'authenticated installation and durable membership evidence, API diagnostics and operator records'],
   [/^src\/codex-config-keys\.ts$/, 'the names-only Codex config scanner and authorized top-level host model reader'],
   [/^src\/config\.ts$/, 'the persona config loader and record validation'],
@@ -582,6 +584,10 @@ const HELPER_SURFACES: Record<string, Record<string, string>> = {
     materializeAgentUpgrade: 'copies historical configuration and state and creates fake credentials under a reload harness home',
     generateHistoricalCase: 'generates historical configuration and durable state through extracted release modules',
   },
+  'tests/test-helpers/reload-confirmation.ts': {
+    previewReload: 'writes a configuration file and runs real reload detection, capturing its pending preview and log',
+    confirmReload: 'writes a configuration file and runs real reload detection and confirmed application, leaving leak checks to the caller',
+  },
   'tests/test-helpers/authority-cost.ts': { makeAuthorityCostRig: 'builds authenticated reload and MCP composition over persona credentials and durable authority files' },
   'tests/test-helpers/thread-memory.ts': {
     populationConfig: 'builds SR-8 persona configuration through the shared channel builders',
@@ -621,7 +627,7 @@ const HELPER_SURFACES: Record<string, Record<string, string>> = {
 // them would execute their image entrypoints. Audit their source and captured
 // declaration controls instead of putting them in HELPER_SURFACES's imports.
 const IMAGE_CLIENT_SURFACES = {
-  'tests/integration/fixtures/shared-stub-permission.ts': 'reads registered permission outcomes and actual AD rows after the image guard; emits only bound identity, request token, decision and delivery metadata, with fixed failure text and no raw client errors',
+  'tests/integration/fixtures/shared-stub-permission.ts': 'reads registered permission outcomes and actual AD rows after the image guard; emits only bound identity, request token, decision and delivery metadata, with fixed failure text, validated err_name and fixed-vocabulary outcome/keys_sent for ErrSubmissionUnconfirmed; no raw client errors',
   'tests/integration/fixtures/stub-mcp-session.ts': 'holds MCP transports and captures SDK tool results; grouping, loss and replacement-session evidence contains request/session identity and HTTP status, never transport headers or credentials',
 } as const
 
@@ -1001,12 +1007,25 @@ describe('every suite that touches config, credentials or reload calls assertNoL
     expect(checked(failures, 'exemption failures')).toEqual([])
   })
 
-  test('every source surface has a reason and still names a module under src/ (none stale)', () => {
+  test('every source surface has a reason and still names a project module (none stale)', () => {
     const failures = SOURCE_SURFACES.flatMap(([re, reason]) => [
       ...(reason.trim() === '' ? [`${re.source}: surface has no reason`] : []),
-      ...(SOURCE_FILES.some((file) => re.test(file)) ? [] : [`${re.source}: stale surface: matches no module under src/`]),
+      ...([...SOURCE_FILES, ...SCHED_SOURCE_FILES].some((file) => re.test(file)) ? [] : [`${re.source}: stale surface: matches no registered project module`]),
     ])
     expect(checked(failures, 'source-surface failures')).toEqual([])
+  })
+
+  test('scheduler credential/report surfaces cannot omit leak checks', () => {
+    const suite = 'tests/sched-lanes.test.ts'
+    for (const module of ['collab1', 'collab1-part', 'collab1-remote', 'context', 'plan', 'scheduler', 'sched-lanes', 'integrity', 'verdict']) {
+      const source = `scripts/sched-lanes/${module}.ts`
+      expect(SCHED_SOURCE_FILES).toContain(source)
+      expect(SOURCE_SURFACES.filter(([pattern]) => pattern.test(source))).toHaveLength(1)
+      const unguarded = `import { exercise } from '../${source}'; exercise()`
+      expect(touchReasonsOf(suite, unguarded)).toHaveLength(1)
+      expect(callsAssertNoLeak(suite, unguarded)).toBe(false)
+      expect(callsAssertNoLeak(suite, unguarded + `; import { assertNoLeak } from './test-helpers/credentials.ts'; assertNoLeak(captured)`)).toBe(true)
+    }
   })
 
   test('membership functions and the composition helper require leak checks, while constants and types do not', () => {
@@ -1541,6 +1560,7 @@ describe('no token literal under tests/ (TEST-1)', () => {
 
 /** Every `.ts` file under src/, repo-relative, in sorted order. */
 const SOURCE_FILES = walk(join(ROOT, 'src')).map(repoPath).filter((file) => file.endsWith('.ts'))
+const SCHED_SOURCE_FILES = walk(join(ROOT, 'scripts/sched-lanes')).map(repoPath).filter((file) => file.endsWith('.ts'))
 
 /** Console methods whose arguments reach a log line verbatim. */
 const CONSOLE_METHODS = ['error', 'warn', 'log', 'info', 'debug']

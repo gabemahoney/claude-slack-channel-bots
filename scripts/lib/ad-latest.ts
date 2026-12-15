@@ -1,5 +1,6 @@
-/** Released AD provenance. Importing this module performs no I/O. */
+/** Pinned agent-director release provenance. Importing this module performs no I/O. */
 import { createHash } from 'node:crypto'
+import { stripVTControlCharacters } from 'node:util'
 
 export interface AdPins {
   readonly version: string; readonly commit: string
@@ -9,7 +10,7 @@ export interface AdPins {
 export interface AdPinSources { readonly dockerfile: string; readonly packageJson: string; readonly lockfile: string }
 export type AdCheckCode = 'PINS_UNREADABLE' | 'PINS_INVALID' | 'PACKAGE_PIN_MISMATCH' | 'LOCK_PIN_MISMATCH'
   | 'HTTP_FAILED' | 'HTTP_STATUS' | 'HTTP_TIMEOUT' | 'HTTP_BODY_TOO_LARGE' | 'METADATA_INVALID'
-  | 'RUNTIME_NOT_LATEST' | 'CLIENT_NOT_LATEST' | 'COMMIT_MISMATCH' | 'RELEASE_DIGEST_MISMATCH'
+  | 'RUNTIME_NOT_PUBLISHED' | 'CLIENT_NOT_PUBLISHED' | 'COMMIT_MISMATCH' | 'RELEASE_DIGEST_MISMATCH'
   | 'INSTALLER_DIGEST_MISMATCH' | 'CLIENT_INTEGRITY_MISMATCH' | 'CLIENT_DIGEST_MISMATCH'
   | 'BASE_RECORD_READ_FAILED' | 'BASE_RECORD_INVALID' | 'BASE_RECORD_MISMATCH'
   | 'GITHUB_CREDENTIAL_MISSING' | 'GITHUB_CREDENTIAL_INVALID' | 'GITHUB_CREDENTIAL_REJECTED'
@@ -18,6 +19,19 @@ export interface AdCheckError {
   readonly code: AdCheckCode; readonly source: AdCheckSource; readonly field?: string
   readonly expected?: string; readonly actual?: string; readonly status?: number
   readonly access?: 'signed-in'
+  readonly baseRead?: AdBaseReadDiagnostic
+}
+export const AD_BASE_READ_OPERATIONS = ['dockerfile-read', 'base-image-name', 'image-inspect', 'record-read', 'record-cleanup'] as const
+export type AdBaseReadOperation = typeof AD_BASE_READ_OPERATIONS[number]
+export const AD_BASE_READ_REASONS = ['failed', 'docker-unreachable', 'image-absent'] as const
+export type AdBaseReadReason = typeof AD_BASE_READ_REASONS[number]
+export interface AdBaseReadDiagnostic {
+  readonly image: string; readonly operation: AdBaseReadOperation; readonly reason: AdBaseReadReason
+  readonly cause: string; readonly exitCode?: number
+}
+export interface AdBaseReadErrorInput {
+  readonly image: string; readonly operation: AdBaseReadOperation; readonly cause: unknown
+  readonly reason?: AdBaseReadReason; readonly exitCode?: number
 }
 export type AdCheckResult<T> = { readonly ok: true; readonly value: T } | { readonly ok: false; readonly error: AdCheckError }
 export interface AdLatestClock {
@@ -52,8 +66,8 @@ export const AD_BASE_RECORD_MAX_BYTES = 16_384
 /** Shared with the CI runner's credential validation and output scans. */
 export const SECRET_MIN_LENGTH = 8
 const API = 'https://api.github.com/repos/gabemahoney/agent-director'
-export const AD_GITHUB_LATEST_URL = `${API}/releases/latest`
-export const AD_NPM_LATEST_URL = 'https://registry.npmjs.org/agent-director/latest'
+export const adGitHubReleaseUrl = (version: string) => `${API}/releases/tags/v${version}`
+export const adNpmVersionUrl = (version: string) => `https://registry.npmjs.org/agent-director/${version}`
 export const AD_BASE_RECORD_PATH = '/opt/agent-director/client/release.json'
 const VERSION = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/
 const COMMIT = /^[0-9a-f]{40}$/
@@ -136,6 +150,7 @@ function json(bytes: Uint8Array): Record<string, any> | undefined {
 }
 class CheckFailure { constructor(readonly error: AdCheckError) {} }
 
+/** Verify the pinned agent-director release, including published pre-releases. */
 export async function checkLatestAd(pins: AdPins, deps: AdLatestDeps): Promise<AdCheckResult<LatestAdEvidence>> {
   const deadline = deps.clock.now() + AD_LATEST_DEADLINE_MS
   let githubCredential: string | undefined
@@ -153,7 +168,12 @@ export async function checkLatestAd(pins: AdPins, deps: AdLatestDeps): Promise<A
       githubCredential = credential
       result = await request(url, source, max, deadline, deps, githubCredential)
     }
-    if (!result.ok) throw new CheckFailure(result.error)
+    if (!result.ok) {
+      const code = result.error.code === 'HTTP_STATUS' && result.error.status === 404
+        ? source === 'github-release' ? 'RUNTIME_NOT_PUBLISHED' : source === 'npm-metadata' ? 'CLIENT_NOT_PUBLISHED' : result.error.code
+        : result.error.code
+      throw new CheckFailure({ ...result.error, code })
+    }
     return result.value
   }
   const metadata = async (url: string, source: AdCheckSource): Promise<Record<string, any>> => {
@@ -161,12 +181,12 @@ export async function checkLatestAd(pins: AdPins, deps: AdLatestDeps): Promise<A
     return value ?? refuse('METADATA_INVALID', source)
   }
   try {
-    const release = await metadata(AD_GITHUB_LATEST_URL, 'github-release')
-    if (release.draft !== false || release.prerelease !== false || typeof release.tag_name !== 'string' || !VERSION.test(release.tag_name.slice(1)) || release.tag_name[0] !== 'v') refuse('METADATA_INVALID', 'github-release')
-    if (release.tag_name !== `v${pins.version}`) refuse('RUNTIME_NOT_LATEST', 'github-release')
-    const npm = await metadata(AD_NPM_LATEST_URL, 'npm-metadata')
+    const release = await metadata(adGitHubReleaseUrl(pins.version), 'github-release')
+    if (release.draft !== false || typeof release.prerelease !== 'boolean' || typeof release.tag_name !== 'string' || !VERSION.test(release.tag_name.slice(1)) || release.tag_name[0] !== 'v') refuse('METADATA_INVALID', 'github-release')
+    if (release.tag_name !== `v${pins.version}`) refuse('METADATA_INVALID', 'github-release', 'tag_name')
+    const npm = await metadata(adNpmVersionUrl(pins.clientVersion), 'npm-metadata')
     if (npm.name !== 'agent-director' || typeof npm.version !== 'string' || !VERSION.test(npm.version)) refuse('METADATA_INVALID', 'npm-metadata')
-    if (npm.version !== pins.clientVersion) refuse('CLIENT_NOT_LATEST', 'npm-metadata')
+    if (npm.version !== pins.clientVersion) refuse('METADATA_INVALID', 'npm-metadata', 'version')
     const tarballUrl = `https://registry.npmjs.org/agent-director/-/agent-director-${pins.clientVersion}.tgz`
     if (npm.dist?.tarball !== tarballUrl || typeof npm.dist.integrity !== 'string' || !INTEGRITY.test(npm.dist.integrity) ||
       typeof npm.dist.shasum !== 'string' || !COMMIT.test(npm.dist.shasum)) refuse('METADATA_INVALID', 'npm-metadata')
@@ -218,7 +238,68 @@ export function compareBaseAdRecord(pins: AdPins, bytes: Uint8Array): AdCheckRes
   return { ok: true, value: expected }
 }
 
-/** Print only trusted enum labels and validated comparison values. */
+export const AD_BASE_READ_CAUSE_MAX_CHARS = 512
+export const AD_BASE_READ_CAUSE_TRUNCATION_MARKER = ' [truncated]'
+export const AD_BASE_READ_UNRESOLVED_IMAGE = 'cscb-ci-base:vN (unresolved)'
+
+/** Only base-read callers supply external text; lookup exceptions never enter here. */
+function baseReadCauseText(cause: unknown): string {
+  try {
+    const text = cause instanceof Error ? cause.message : String(cause)
+    return stripVTControlCharacters(text).replace(/[\x00-\x1f\x7f-\x9f]/g, ' ').replace(/\s+/gu, ' ').trim() || 'no error detail available'
+  } catch { return 'no error detail available' }
+}
+export function sanitizeAdBaseReadCause(cause: unknown): string {
+  const chars = Array.from(baseReadCauseText(cause))
+  return chars.length <= AD_BASE_READ_CAUSE_MAX_CHARS ? chars.join('')
+    : chars.slice(0, AD_BASE_READ_CAUSE_MAX_CHARS - AD_BASE_READ_CAUSE_TRUNCATION_MARKER.length).join('') + AD_BASE_READ_CAUSE_TRUNCATION_MARKER
+}
+function baseReadImage(image: string): string {
+  return /^(?:cscb-ci-base:v[0-9]+|sha256:[0-9a-f]{64})$/.test(image) ? image : AD_BASE_READ_UNRESOLVED_IMAGE
+}
+export function createAdBaseReadError(input: AdBaseReadErrorInput): AdCheckError {
+  const text = baseReadCauseText(input.cause)
+  const docker = ['image-inspect', 'record-read', 'record-cleanup'].includes(input.operation)
+  const unreachable = /cannot connect to the docker daemon|is the docker daemon running\?/i.test(text)
+    || /ECONNREFUSED|connection refused/i.test(text) && /docker|docker\.sock/i.test(text)
+  return { code: 'BASE_RECORD_READ_FAILED', source: 'base', baseRead: {
+    image: baseReadImage(input.image), operation: input.operation,
+    reason: input.reason ?? (docker && unreachable ? 'docker-unreachable' : 'failed'),
+    cause: sanitizeAdBaseReadCause(text),
+    ...(Number.isInteger(input.exitCode) ? { exitCode: input.exitCode } : {}),
+  } }
+}
+const BASE_READ_OPERATION_LABELS: Record<AdBaseReadOperation, string> = {
+  'dockerfile-read': 'read docker/Dockerfile.test',
+  'base-image-name': 'resolve base image from docker/Dockerfile.test',
+  'image-inspect': 'docker image inspect',
+  'record-read': `record read of ${AD_BASE_RECORD_PATH} via docker run`,
+  'record-cleanup': `cleanup after record read of ${AD_BASE_RECORD_PATH} via docker rm --force`,
+}
+function baseReadDiagnostic(error: AdCheckError): AdBaseReadDiagnostic | undefined {
+  return error.code === 'BASE_RECORD_READ_FAILED' && error.source === 'base' && error.access !== 'signed-in'
+    && error.baseRead && Object.hasOwn(BASE_READ_OPERATION_LABELS, error.baseRead.operation) ? error.baseRead : undefined
+}
+export const AD_BASE_READ_DOCKER_UNREACHABLE_REASON = "Docker daemon unreachable (a sandboxed worker can't reach it); run prepare from an unsandboxed shell with Docker access and rerun the entire /ci/prepare path"
+export const AD_BASE_READ_IMAGE_ABSENT_REASON = 'base image absent; build it with scripts/ci-base-build.sh, then rerun the entire /ci/prepare path'
+export const AD_BASE_READ_DOCKERFILE_REASON = 'restore docker/Dockerfile.test with a FROM cscb-ci-base:vN line, then rerun the entire /ci/prepare path'
+export const AD_BASE_READ_INSPECT_REASON = 'restore Docker access, verify the pinned base image, and rerun the entire /ci/prepare path'
+export const AD_BASE_READ_RECORD_REASON = 'restore the pinned base record, rebuild the base when appropriate, and rerun the entire /ci/prepare path'
+export const AD_BASE_READ_CLEANUP_REASON = 'restore Docker access and remove the temporary record-read container if needed, then rerun the entire /ci/prepare path'
+export function adBaseReadFailureReason(error: AdCheckError): string | undefined {
+  const read = baseReadDiagnostic(error)
+  if (!read) return undefined
+  if (read.reason === 'docker-unreachable') return AD_BASE_READ_DOCKER_UNREACHABLE_REASON
+  if (read.reason === 'image-absent') return AD_BASE_READ_IMAGE_ABSENT_REASON
+  switch (read.operation) {
+    case 'dockerfile-read': case 'base-image-name': return AD_BASE_READ_DOCKERFILE_REASON
+    case 'image-inspect': return AD_BASE_READ_INSPECT_REASON
+    case 'record-read': return AD_BASE_READ_RECORD_REASON
+    case 'record-cleanup': return AD_BASE_READ_CLEANUP_REASON
+  }
+}
+
+/** Print trusted labels, validated comparisons and bounded base-only causes. */
 export function formatAdCheckError(error: AdCheckError): string {
   const parts: string[] = [error.code, error.source]
   if (error.field && /^[A-Za-z0-9_]+$/.test(error.field)) parts.push(error.field)
@@ -228,12 +309,18 @@ export function formatAdCheckError(error: AdCheckError): string {
     const v = error[field]
     if (v && (VERSION.test(v) || COMMIT.test(v) || SHA256.test(v) || INTEGRITY.test(v))) parts.push(`${field}=${v}`)
   }
+  const read = baseReadDiagnostic(error)
+  if (read) {
+    parts.push(`image=${baseReadImage(read.image)}`, BASE_READ_OPERATION_LABELS[read.operation])
+    if (Number.isInteger(read.exitCode)) parts.push(`exit ${read.exitCode}`)
+    parts.push(sanitizeAdBaseReadCause(read.cause))
+  }
   return parts.join(': ')
 }
 
-export const AD_GITHUB_CREDENTIAL_MISSING_REASON = 'the latest agent-director release could not be confirmed: GitHub refused anonymous access and no gh sign-in was found; sign gh in to GitHub as described in docker/README.md and check gh auth status, or retry after the anonymous allowance resets'
-export const AD_GITHUB_CREDENTIAL_INVALID_REASON = 'the latest agent-director release could not be confirmed: the gh sign-in gave an unusable credential; sign gh in to GitHub again'
-export const AD_GITHUB_CREDENTIAL_REJECTED_REASON = 'the latest agent-director release could not be confirmed: GitHub refused the gh sign-in; sign gh in to GitHub again and check gh auth status'
+export const AD_GITHUB_CREDENTIAL_MISSING_REASON = 'the pinned agent-director release could not be confirmed: GitHub refused anonymous access and no gh sign-in was found; sign gh in to GitHub as described in docker/README.md and check gh auth status, or retry after the anonymous allowance resets'
+export const AD_GITHUB_CREDENTIAL_INVALID_REASON = 'the pinned agent-director release could not be confirmed: the gh sign-in gave an unusable credential; sign gh in to GitHub again'
+export const AD_GITHUB_CREDENTIAL_REJECTED_REASON = 'the pinned agent-director release could not be confirmed: GitHub refused the gh sign-in; sign gh in to GitHub again and check gh auth status'
 
 /** Shared cause and recovery text; no external values enter these instructions. */
 export function adCredentialFailureReason(code: AdCheckCode): string | undefined {

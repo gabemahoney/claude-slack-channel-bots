@@ -1,3 +1,4 @@
+import { BUSY_SEND_TIMING_CHANGE_CLAUSE } from './reload-preview-clauses.ts'
 /**
  * reload-plan.ts — The structured change plan and the pending-change preview
  *
@@ -35,17 +36,20 @@
  * whether a persona's own Operator Prompt File can be read) is passed in by
  * the caller. The same plan always renders the same text.
  * The plan and every output hold persona keys and names, paths and setting
- * names only: never a token, credentials content or a digest.
+ * names and validated Agent Delivery values only: never a token,
+ * credentials content or a digest.
  *
  * SPDX-License-Identifier: MIT
  */
 
 import { queueRetentionClause } from './reload-preview-clauses.ts'
 import { botMcpUrl } from './bot-mcp-url.ts'
-import { AGENT_ONLY_SETTINGS, CLAUDE_PROFILE, agentProfileFor, sameAgentDeclaration, type SupportedAgent } from './agent-profiles.ts'
+import { AGENT_FOLDER_SETTINGS, CLAUDE_PROFILE, agentProfileFor, sameAgentDeclaration, type SupportedAgent } from './agent-profiles.ts'
 import { agentSwitchClause, AGENT_FOLDER_NEXT_LAUNCH_CLAUSE, mcpUrlChangeClause } from './reload-preview-clauses.ts'
 export { agentSwitchClause, AGENT_FOLDER_NEXT_LAUNCH_CLAUSE, mcpUrlChangeClause } from './reload-preview-clauses.ts'
 import { restoredAgentClause, REFUSED_AGENT_KEPT_CLAUSE } from './reload-preview-clauses.ts'
+import { agentDeliveryChangeClause, restoredAgentDeliveryClause, REFUSED_AGENT_CLAUSE, REFUSED_AGENT_DELIVERY_KEPT_CLAUSE } from './reload-preview-clauses.ts'
+export { agentDeliveryChangeClause } from './reload-preview-clauses.ts'
 import { REVIEW_OMISSION_CLAUSE, REVIEW_FUTURE_CLAUSE, REVIEW_RESET_CLAUSE, REVIEW_RETENTION_CLAUSE, REVIEW_ABSENCE_REPLACEMENT } from './reload-preview-clauses.ts'
 import type { ReviewedChannelEffect } from './shared-channels.ts'
 import type { MembershipReading } from './channel-membership.ts'
@@ -58,8 +62,8 @@ import {
   type ChannelMode,
   isSupportedPersona,
   isRefusedPersona,
-  missingPersonaAgentReason,
-  unsupportedPersonaAgentReason,
+  buildPersonaRefusalReason,
+  type AgentDelivery,
   type RefusedPersona,
   type ConfiguredPersona,
   type PersonaFields,
@@ -70,6 +74,7 @@ import { isCredentialsBroken, type PersonaBringUpState } from './persona-bringup
 import type { CredentialsDigest } from './persona-credentials.ts'
 import { escapeCause } from './persona-diagnostics.ts'
 import { renderPersonaRef } from './persona-identity.ts'
+import { shellQuoteSessionName } from './conflict-latch.ts'
 import { DESTRUCTIVE_PREFIX, DESTRUCTIVE_RETIRED_CLAUSE, REMOVED_RETIRED_CLAUSE } from './reload-preview-clauses.ts'
 
 // ---------------------------------------------------------------------------
@@ -251,8 +256,11 @@ export const IN_PLACE_SETTINGS = [
   'reaction_notices',
 ] as const
 
-/** A setting applied in place. `channels`: the set of channel IDs; `delivery`: a kept channel's mode. */
-export type InPlaceSetting = (typeof IN_PLACE_SETTINGS)[number] | 'agent'
+/** An ordinary setting applied in place. */
+type OrdinaryInPlaceSetting = (typeof IN_PLACE_SETTINGS)[number]
+
+/** Service transitions retain their setting name; supported delivery changes are next-launch only. */
+export type InPlaceSetting = OrdinaryInPlaceSetting | 'agent' | 'agent_delivery'
 
 /** The server-wide setting that picks the channel mode; it has a preview line of its own. */
 export const MODE_SWITCH_SETTING = 'channel_mode'
@@ -274,6 +282,8 @@ export const NEXT_LAUNCH_SETTINGS = [
   'queued_ack_reaction',
   'ack_reaction',
   'agent',
+  'agent_delivery',
+  'busy_send_timing',
 ] as const
 
 /** A setting that takes effect at the persona's next launch. */
@@ -333,6 +343,8 @@ export type OwnPromptFileProblem = string | FactUnknown
  * stopped and never resumed), then brought up fresh.
  */
 export interface DestructivePersonaChange extends ChangePlanPersonaRef {
+  /** Informational old-side refusal; identity retirement still takes precedence. */
+  previousRefusal?: RefusedPersonaChange
   /** The changed settings, in `DESTRUCTIVE_SETTINGS` order. */
   settings: DestructiveSetting[]
   /** The candidate's `credentials_file`. */
@@ -357,7 +369,7 @@ export interface InPlacePersonaChange extends ChangePlanPersonaRef {
 }
 
 export type AgentServiceChange =
-  | { kind: 'bring-up'; agent: SupportedAgent }
+  | { kind: 'bring-up'; agent: SupportedAgent; agentDelivery?: AgentDelivery }
   | { kind: 'refuse' }
   | { kind: 'refusal-changed' }
 
@@ -402,9 +414,11 @@ export interface NextLaunchPersonaChange extends ChangePlanPersonaRef {
   agentSwitch?: { before: SupportedAgent; after: SupportedAgent }
   /** Profile fact for a changed prompt: resume retains the conversation's instructions. */
   promptRequiresFreshConversation?: true
+  /** Both values come from supported entries, never from rejected input. */
+  agentDelivery?: { before?: AgentDelivery; after?: AgentDelivery }
   /**
    * Settings the persona's own entry changed, in `NEXT_LAUNCH_SETTINGS`
-   * order; a changed `model` or `effort` is always here.
+   * order; changed `model`, `effort` and supported `agent_delivery` are always here.
    */
   own: NextLaunchSetting[]
   /**
@@ -492,7 +506,7 @@ export interface ValidChangePlan {
   /** Candidate personas whose key the applied set lacks, in candidate order. */
   added: AddedPersonaChange[]
   /** Applied personas whose key the candidate lacks, in applied order. */
-  removed: Array<ChangePlanPersonaRef & { queueOpenCount?: number }>
+  removed: Array<ChangePlanPersonaRef & { queueOpenCount?: number; previousRefusal?: RefusedPersonaChange }>
   /** In candidate order; never also in `inPlace`, `credentials` or `nextLaunch`. */
   destructive: DestructivePersonaChange[]
   /** In candidate order. */
@@ -570,6 +584,10 @@ function refOf(persona: PersonaFields): ChangePlanPersonaRef {
   return { key: persona.key, name: persona.name, index: persona.index }
 }
 
+function refusalOf(persona: RefusedPersona): RefusedPersonaChange {
+  return { ...refOf(persona), reason: persona.refusal.reason, reasonText: buildPersonaRefusalReason(persona.refusal.reason) }
+}
+
 /**
  * The candidate personas whose key the applied set lacks, in candidate order.
  * Pure. These are the personas `buildChangePlan` classifies as added, so a
@@ -608,7 +626,7 @@ function sameFolderPathWith(facts: ChangePlanFacts): (a: unknown, b: unknown) =>
 function personaSectionChanges(before: ConfiguredPersona, after: ConfiguredPersona): InPlaceSetting[] {
   const was = new Map(before.channels.map((c) => [c.id, c.delivery]))
   const now = new Map(after.channels.map((c) => [c.id, c.delivery]))
-  const changed: Record<InPlaceSetting, boolean> = {
+  const changed: Record<OrdinaryInPlaceSetting, boolean> = {
     channels: was.size !== now.size || [...now.keys()].some((id) => !was.has(id)),
     delivery: [...now].some(([id, delivery]) => was.has(id) && was.get(id) !== delivery),
     permission_prompts: before.permission_prompts !== after.permission_prompts,
@@ -616,10 +634,8 @@ function personaSectionChanges(before: ConfiguredPersona, after: ConfiguredPerso
     'dm.contact': before.dm.contact !== after.dm.contact,
     stop_hook_bootstrap: before.stop_hook_bootstrap !== after.stop_hook_bootstrap,
     reaction_notices: before.reaction_notices !== after.reaction_notices,
-    agent: agentServiceChange(before, after) !== undefined,
   }
   const settings: InPlaceSetting[] = IN_PLACE_SETTINGS.filter((setting) => changed[setting])
-  if (changed.agent) settings.push('agent')
   return settings
 }
 
@@ -637,10 +653,19 @@ function sameAgentFolder(before: ConfiguredPersona, after: ConfiguredPersona, fa
 /** Refusal structure is normalized by config; rejected values never reach the plan. */
 function agentServiceChange(before: ConfiguredPersona, after: ConfiguredPersona): AgentServiceChange | undefined {
   if (isSupportedPersona(after)) {
-    return isRefusedPersona(before) ? { kind: 'bring-up', agent: after.agent } : undefined
+    if (!isRefusedPersona(before)) return undefined
+    const restoredDelivery = before.refusal.reason === 'agent_delivery_missing' || before.refusal.reason === 'agent_delivery_invalid'
+    return { kind: 'bring-up', agent: after.agent,
+      ...(restoredDelivery && after.agent_delivery !== undefined ? { agentDelivery: after.agent_delivery } : {}),
+    }
   }
   if (isSupportedPersona(before)) return { kind: 'refuse' }
   return before.refusal.reason !== after.refusal.reason ? { kind: 'refusal-changed' } : undefined
+}
+
+function serviceChangeSetting(before: ConfiguredPersona, after: ConfiguredPersona): 'agent' | 'agent_delivery' {
+  const reason = isRefusedPersona(after) ? after.refusal.reason : isRefusedPersona(before) ? before.refusal.reason : undefined
+  return reason === 'agent_delivery_missing' || reason === 'agent_delivery_invalid' ? 'agent_delivery' : 'agent'
 }
 
 /** Two values of one server-wide setting are equal (paths by real path, anything else by JSON value). */
@@ -674,16 +699,31 @@ function nextLaunchChanges(
   candidate: PersonaConfig,
   samePath: ReturnType<typeof samePathWith>,
   facts: ChangePlanFacts,
-): { own: NextLaunchSetting[]; inherited: NextLaunchSetting[] } {
+): Pick<NextLaunchPersonaChange, 'own' | 'inherited' | 'agentDelivery'> {
   const own: NextLaunchSetting[] = []
   const inherited: NextLaunchSetting[] = []
+  let agentDelivery: NextLaunchPersonaChange['agentDelivery']
   const promptOffThroughout = before.system_prompt_mode === 'none' && after.system_prompt_mode === 'none'
   for (const setting of NEXT_LAUNCH_SETTINGS) {
+    if (setting === 'agent_delivery') {
+      if (isSupportedPersona(before) && isSupportedPersona(after) && before.agent_delivery !== after.agent_delivery) {
+        own.push(setting)
+        agentDelivery = { before: before.agent_delivery, after: after.agent_delivery }
+      }
+      continue
+    }
+    if (setting === 'busy_send_timing') {
+      if (isSupportedPersona(before) && isSupportedPersona(after) &&
+          (!sameAgentDeclaration(before.agent, after.agent) ? before.busy_send_timing !== after.busy_send_timing :
+            (before.busy_send_timing ?? 'next_step') !== (after.busy_send_timing ?? 'next_step'))) own.push(setting)
+      continue
+    }
+
     if (setting === 'agent') {
       if (isSupportedPersona(before) && isSupportedPersona(after) && !sameAgentDeclaration(before.agent, after.agent)) own.push(setting)
       continue
     }
-    if (AGENT_ONLY_SETTINGS.some(({ settingKey }) => settingKey === setting)) {
+    if (AGENT_FOLDER_SETTINGS.some(({ settingKey }) => settingKey === setting)) {
       if (!isSupportedPersona(before) || !isSupportedPersona(after)) continue
       const folder = agentProfileFor(after.agent).agentFolder
       if (folder.settingKey !== setting || sameAgentFolder(before, after, facts)) continue
@@ -707,7 +747,7 @@ function nextLaunchChanges(
     const followsDefault = !same(topBefore, topAfter) && same(before[setting], topBefore) && same(after[setting], topAfter)
     ;(followsDefault ? inherited : own).push(setting)
   }
-  return { own, inherited }
+  return { own, inherited, ...(agentDelivery ? { agentDelivery } : {}) }
 }
 
 /** The next-launch settings whose change reaches a persona's Operator Prompt File. */
@@ -832,7 +872,10 @@ export function buildChangePlan(applied: PersonaConfig, candidate: ChangePlanCan
     valid: true,
     refused: [],
     added: [],
-    removed: applied.personas.filter((p) => !nextKeys.has(p.key)).map(p => ({ ...refOf(p), queueOpenCount: facts.queueOpenCount?.(p.key) ?? 0 })),
+    removed: applied.personas.filter((p) => !nextKeys.has(p.key)).map(p => ({
+      ...refOf(p), queueOpenCount: facts.queueOpenCount?.(p.key) ?? 0,
+      ...(isRefusedPersona(p) ? { previousRefusal: refusalOf(p) } : {}),
+    })),
     destructive: [],
     inPlace: [],
     credentials: [],
@@ -845,13 +888,7 @@ export function buildChangePlan(applied: PersonaConfig, candidate: ChangePlanCan
 
   for (const persona of next.personas) {
     const ref = refOf(persona)
-    if (isRefusedPersona(persona)) {
-      plan.refused.push({
-        ...ref,
-        reason: persona.refusal.reason,
-        reasonText: persona.refusal.reason === 'missing' ? missingPersonaAgentReason() : unsupportedPersonaAgentReason(),
-      })
-    }
+    if (isRefusedPersona(persona)) plan.refused.push(refusalOf(persona))
     const before = appliedByKey.get(persona.key)
     if (before === undefined) {
       const causes = facts.addedCannotComeUp?.get(persona.key) ?? []
@@ -867,6 +904,7 @@ export function buildChangePlan(applied: PersonaConfig, candidate: ChangePlanCan
     if (destructive.length > 0) {
       const change: DestructivePersonaChange = {
         ...ref,
+        ...(isRefusedPersona(before) ? { previousRefusal: refusalOf(before) } : {}),
         settings: destructive,
         credentials_file: persona.credentials_file,
         working_directory: persona.working_directory,
@@ -884,9 +922,10 @@ export function buildChangePlan(applied: PersonaConfig, candidate: ChangePlanCan
       continue
     }
     let changed = false
-    const settings = personaSectionChanges(before, persona)
+    const settings: InPlaceSetting[] = personaSectionChanges(before, persona)
+    const agentChange = agentServiceChange(before, persona)
+    if (agentChange) settings.push(serviceChangeSetting(before, persona))
     if (settings.length > 0) {
-      const agentChange = agentServiceChange(before, persona)
       plan.inPlace.push({ ...ref, settings, ...(agentChange ? { agentChange } : {}) })
       changed = true
     }
@@ -909,7 +948,7 @@ export function buildChangePlan(applied: PersonaConfig, candidate: ChangePlanCan
         change.agentSwitch = { before: before.agent, after: persona.agent }
       }
       const changedSettings = [...nextLaunch.own, ...nextLaunch.inherited]
-      if (AGENT_ONLY_SETTINGS.some(({ settingKey }) => changedSettings.includes(settingKey))) {
+      if (AGENT_FOLDER_SETTINGS.some(({ settingKey }) => changedSettings.includes(settingKey))) {
         const unresolvable = isSupportedPersona(persona) ? facts.configDirProblem?.(persona) : undefined
         if (unresolvable !== undefined) change.configDirUnresolvable = unresolvable
       }
@@ -926,7 +965,7 @@ export function buildChangePlan(applied: PersonaConfig, candidate: ChangePlanCan
   }
 
   for (const name of SERVER_SETTINGS) {
-    const same = AGENT_ONLY_SETTINGS.some(({ settingKey }) => settingKey === name)
+    const same = AGENT_FOLDER_SETTINGS.some(({ settingKey }) => settingKey === name)
       ? sameFolderPathWith(facts)(settingOf(applied, name), settingOf(next, name))
       : sameSetting(name, settingOf(applied, name), settingOf(next, name), samePath)
     if (same) continue
@@ -1060,6 +1099,7 @@ export const NO_EFFECTIVE_CHANGE = 'no effective change'
  */
 export { DESTRUCTIVE_PREFIX, DESTRUCTIVE_RETIRED_CLAUSE, REMOVED_RETIRED_CLAUSE }
 export { restoredAgentClause, REFUSED_AGENT_KEPT_CLAUSE }
+export { restoredAgentDeliveryClause, REFUSED_AGENT_CLAUSE }
 
 /** Start of an invalid candidate's preview. */
 export const INVALID_PREFIX = 'INVALID:'
@@ -1076,13 +1116,24 @@ export function restoredAgentLine(p: ChangePlanPersonaRef, agent: SupportedAgent
   return `${personaRef(p)}: ${restoredAgentClause(agent, CLAUDE_PROFILE.agent)}.`
 }
 
-function refusedAgentExplanation(p: RefusedPersonaChange): string {
-  return `${p.reasonText} ${REFUSED_AGENT_KEPT_CLAUSE}.`
+/** Complete unescaped lines; only renderPreviewLines applies escaping. */
+export function restoredAgentDeliveryLine(p: ChangePlanPersonaRef, value: AgentDelivery): string {
+  return `${personaRef(p)}: ${restoredAgentDeliveryClause(value)}; ${restoredAgentClause(CLAUDE_PROFILE.agent, CLAUDE_PROFILE.agent)}.`
 }
 
-/** Complete unescaped line using the config owner's reason sentences. */
+function refusedAgentExplanation(p: RefusedPersonaChange, kept = true): string {
+  const delivery = p.reason === 'agent_delivery_missing' || p.reason === 'agent_delivery_invalid'
+  const clause = delivery ? (kept ? REFUSED_AGENT_DELIVERY_KEPT_CLAUSE : REFUSED_AGENT_CLAUSE) :
+    (kept ? REFUSED_AGENT_KEPT_CLAUSE : 'It will not run until a supported agent is added')
+  return `${p.reasonText} ${clause}.`
+}
+
 export function refusedAgentLine(p: RefusedPersonaChange): string {
   return `${personaRef(p)}: ${refusedAgentExplanation(p)}`
+}
+
+export function previousRefusalLine(p: RefusedPersonaChange, identity: 'removed' | 'old'): string {
+  return `${personaRef(p)}: the ${identity} identity was refused: ${p.reasonText}`
 }
 
 /**
@@ -1187,7 +1238,7 @@ export function destructiveLine(p: DestructivePersonaChange, refused?: RefusedPe
   )
   if (refused) {
     return `${DESTRUCTIVE_PREFIX} ${personaRef(p)} ${what.join(' and ')}: the old identity will be retired: its session stopped and never resumed. ` +
-      `The new identity is recorded: ${refusedAgentExplanation(refused)}`
+      `The new identity is recorded: ${refusedAgentExplanation(refused, false)}`
   }
   return (
     `${DESTRUCTIVE_PREFIX} ${personaRef(p)} ${what.join(' and ')}: ${DESTRUCTIVE_RETIRED_CLAUSE}` +
@@ -1197,7 +1248,7 @@ export function destructiveLine(p: DestructivePersonaChange, refused?: RefusedPe
 
 /** An addition's preview line, each of its three forms ending with the own prompt file warning (`ownPromptFileWarning`). */
 function addedLine(p: AddedPersonaChange, refused?: RefusedPersonaChange): string {
-  if (refused) return `${personaRef(p)} is added: ${refusedAgentExplanation(refused)}`
+  if (refused) return `${personaRef(p)} is added: ${refusedAgentExplanation(refused, false)}`
   const warning = ownPromptFileWarning(p.ownPromptFileProblem)
   if (p.cannotComeUp === undefined) return `${personaRef(p)} is added; whether it can come up could not be checked${warning}.`
   if (p.cannotComeUp.length === 0) return `${personaRef(p)} is added: it will be brought up and launched${warning}.`
@@ -1211,7 +1262,7 @@ function addedLine(p: AddedPersonaChange, refused?: RefusedPersonaChange): strin
 export type NextLaunchLine = 'own' | 'top-level'
 
 /** The clause groups of the `NEXT_LAUNCH_SETTINGS`: each setting's effect is worded by its group. */
-type NextLaunchClauseGroup = 'claude_config_dir' | 'model_effort' | 'prompt' | 'reactions' | 'agent'
+type NextLaunchClauseGroup = 'claude_config_dir' | 'model_effort' | 'prompt' | 'reactions' | 'agent' | 'agent_delivery' | 'busy_send_timing'
 
 /** The one clause group of each next-launch setting. */
 const NEXT_LAUNCH_CLAUSE_GROUP = {
@@ -1224,6 +1275,8 @@ const NEXT_LAUNCH_CLAUSE_GROUP = {
   queued_ack_reaction: 'reactions',
   ack_reaction: 'reactions',
   agent: 'agent',
+  agent_delivery: 'agent_delivery',
+  busy_send_timing: 'busy_send_timing',
 } as const satisfies Record<NextLaunchSetting, NextLaunchClauseGroup>
 
 /** The clause groups of the inherited defaults: the only groups with a top-level line. */
@@ -1252,7 +1305,7 @@ const EARLIER_RELEASE_PROMPT_TIMING =
  * leaves that part out.
  */
 const NEXT_LAUNCH_CLAUSES: {
-  [G in NextLaunchClauseGroup]: (line: G extends TopLevelClauseGroup ? NextLaunchLine : 'own', earlierReleaseUnaffected: boolean, promptRequiresFreshConversation?: boolean) => string
+  [G in Exclude<NextLaunchClauseGroup, 'agent_delivery'>]: (line: G extends TopLevelClauseGroup ? NextLaunchLine : 'own', earlierReleaseUnaffected: boolean, promptRequiresFreshConversation?: boolean) => string
 } = {
   claude_config_dir: (line) => line === 'own' ? AGENT_FOLDER_NEXT_LAUNCH_CLAUSE :
     `takes effect at ${nextLaunchWhose(line)} next launch, which starts fresh (the conversation is not resumed), instance kept until then`,
@@ -1270,21 +1323,22 @@ const NEXT_LAUNCH_CLAUSES: {
   },
   reactions: (line) =>
     `takes effect at ${nextLaunchWhose(line)} next launch or the next server start, whichever comes first, instance kept`,
+  busy_send_timing: () => BUSY_SEND_TIMING_CHANGE_CLAUSE,
   model_effort: () =>
     'takes effect at its next launch, which starts fresh (the conversation is not resumed) unless its model and ' +
     'effort then match the ones its conversation started with, instance kept until then',
 }
 
 /**
- * The effect clause of a next-launch setting on `line`, as the preview words
+ * The directory/model/effort clause on `line`, as the preview words
  * it: the one builder of these clauses, so tests build their expected lines
  * from it. Only an inherited default has a top-level form.
  * `earlierReleaseUnaffected` selects the top-level prompt-key form without
  * the earlier-release part; it changes no other clause. Pure.
  */
 export function nextLaunchClause(setting: InheritedDefault, line: NextLaunchLine, earlierReleaseUnaffected?: boolean): string
-export function nextLaunchClause(setting: NextLaunchSetting, line: 'own', earlierReleaseUnaffected?: boolean): string
-export function nextLaunchClause(setting: NextLaunchSetting, line: NextLaunchLine, earlierReleaseUnaffected = false): string {
+export function nextLaunchClause(setting: Exclude<NextLaunchSetting, 'agent_delivery'>, line: 'own', earlierReleaseUnaffected?: boolean): string
+export function nextLaunchClause(setting: Exclude<NextLaunchSetting, 'agent_delivery'>, line: NextLaunchLine, earlierReleaseUnaffected = false): string {
   if (isInheritedDefault(setting)) return NEXT_LAUNCH_CLAUSES[NEXT_LAUNCH_CLAUSE_GROUP[setting]](line, earlierReleaseUnaffected)
   if (line !== 'own') throw new Error(`${setting} has no top-level next-launch clause`)
   return NEXT_LAUNCH_CLAUSES[NEXT_LAUNCH_CLAUSE_GROUP[setting]](line, earlierReleaseUnaffected)
@@ -1358,9 +1412,10 @@ function modifiedLine(
 ): string | undefined {
   const effects: string[] = []
   if (inPlace !== undefined) {
-    const settings = inPlace.settings.filter((setting) => setting !== 'agent')
+    const settings = inPlace.settings.filter((setting) => setting !== 'agent' && setting !== 'agent_delivery')
     if (settings.length > 0) effects.push(`${settings.join(', ')} changed: applied in place immediately, instance kept`)
     if (inPlace.agentChange?.kind === 'bring-up') {
+      if (inPlace.agentChange.agentDelivery !== undefined) effects.push(restoredAgentDeliveryClause(inPlace.agentChange.agentDelivery))
       effects.push(restoredAgentClause(inPlace.agentChange.agent, CLAUDE_PROFILE.agent))
     }
   }
@@ -1368,6 +1423,19 @@ function modifiedLine(
     for (const { group, settings } of nextLaunchGroups(nextLaunch.own)) {
       if (group === 'agent') {
         if (nextLaunch.agentSwitch) effects.push(agentSwitchClause(nextLaunch.agentSwitch.before, nextLaunch.agentSwitch.after, ref.key))
+        continue
+      }
+      if (group === 'agent_delivery') {
+        const values = nextLaunch.agentDelivery!
+        // Names beginning with '-' are CLI flags; escaped names would target
+        // different bytes. Keys are always safe, unambiguous CLI operands.
+        const quotedName = !ref.name.startsWith('-') && escapeCause(ref.name) === ref.name
+          ? shellQuoteSessionName(ref.name) : null
+        effects.push(agentDeliveryChangeClause(values.before, values.after, quotedName ?? ref.key, nextLaunch.agentSwitch !== undefined))
+        continue
+      }
+      if (group === 'busy_send_timing' && nextLaunch.agentSwitch) {
+        effects.push('busy_send_timing changed: takes effect with the agent switch')
         continue
       }
       const warning =
@@ -1546,8 +1614,14 @@ export function renderPreviewLines(plan: ChangePlan): string[] {
   }
   const lines = [`${PENDING_PREVIEW_TITLE} ${renderChangePlanCounts(changePlanCounts(plan))}.`]
   const refusedByKey = new Map(plan.refused.map(p => [p.key, p]))
-  lines.push(...plan.removed.map(removedLine))
-  lines.push(...plan.destructive.map(p => destructiveLine(p, refusedByKey.get(p.key))))
+  for (const p of plan.removed) {
+    lines.push(removedLine(p))
+    if (p.previousRefusal) lines.push(previousRefusalLine(p.previousRefusal, 'removed'))
+  }
+  for (const p of plan.destructive) {
+    lines.push(destructiveLine(p, refusedByKey.get(p.key)))
+    if (p.previousRefusal && !refusedByKey.has(p.key)) lines.push(previousRefusalLine(p.previousRefusal, 'old'))
+  }
   lines.push(...plan.added.map(p => addedLine(p, refusedByKey.get(p.key))))
 
   const inPlaceByKey = new Map(plan.inPlace.map((p) => [p.key, p]))

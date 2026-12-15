@@ -1,0 +1,193 @@
+{
+  "format": "cscb-shared-channels-v1",
+  "revision": 4,
+  "source": {
+    "channel_mode": "strict",
+    "resume_enabled": true,
+    "stop_hook_bootstrap": false,
+    "personas": [
+      {
+        "name": "alpha",
+        "credentials_file": "~/alpha/credentials.json",
+        "working_directory": "~/alpha/work",
+        "claude_config_dir": "~/.claude",
+        "channels": [
+          {
+            "id": "C0T75ALPHA",
+            "delivery": "all"
+          }
+        ],
+        "permission_prompts": "C0T75ALPHA",
+        "dm": {
+          "enabled": false
+        },
+        "agent_delivery": "typed"
+      },
+      {
+        "name": "bravo",
+        "credentials_file": "~/bravo/credentials.json",
+        "working_directory": "~/bravo/work",
+        "claude_config_dir": "~/.claude",
+        "channels": [
+          {
+            "id": "C0T75BRAVO",
+            "delivery": "all"
+          }
+        ],
+        "permission_prompts": "C0T75BRAVO",
+        "dm": {
+          "enabled": false
+        },
+        "agent_delivery": "busy_send"
+      },
+      {
+        "name": "charlie",
+        "credentials_file": "~/charlie/credentials.json",
+        "working_directory": "~/charlie/work",
+        "claude_config_dir": "~/.claude",
+        "channels": [
+          {
+            "id": "C0T75CHARLIE",
+            "delivery": "all"
+          }
+        ],
+        "permission_prompts": "C0T75CHARLIE",
+        "dm": {
+          "enabled": false
+        }
+      }
+    ]
+  },
+  "sourceBytesBase64": "ewogICJjaGFubmVsX21vZGUiOiAic3RyaWN0IiwKICAicmVzdW1lX2VuYWJsZWQiOiB0cnVlLAogICJzdG9wX2hvb2tfYm9vdHN0cmFwIjogZmFsc2UsCiAgInBlcnNvbmFzIjogWwogICAgewogICAgICAibmFtZSI6ICJhbHBoYSIsCiAgICAgICJjcmVkZW50aWFsc19maWxlIjogIn4vYWxwaGEvY3JlZGVudGlhbHMuanNvbiIsCiAgICAgICJ3b3JraW5nX2RpcmVjdG9yeSI6ICJ+L2FscGhhL3dvcmsiLAogICAgICAiY2xhdWRlX2NvbmZpZ19kaXIiOiAifi8uY2xhdWRlIiwKICAgICAgImNoYW5uZWxzIjogWwogICAgICAgIHsKICAgICAgICAgICJpZCI6ICJDMFQ3NUFMUEhBIiwKICAgICAgICAgICJkZWxpdmVyeSI6ICJhbGwiCiAgICAgICAgfQogICAgICBdLAogICAgICAicGVybWlzc2lvbl9wcm9tcHRzIjogIkMwVDc1QUxQSEEiLAogICAgICAiZG0iOiB7CiAgICAgICAgImVuYWJsZWQiOiBmYWxzZQogICAgICB9LAogICAgICAiYWdlbnRfZGVsaXZlcnkiOiAidHlwZWQiCiAgICB9LAogICAgewogICAgICAibmFtZSI6ICJicmF2byIsCiAgICAgICJjcmVkZW50aWFsc19maWxlIjogIn4vYnJhdm8vY3JlZGVudGlhbHMuanNvbiIsCiAgICAgICJ3b3JraW5nX2RpcmVjdG9yeSI6ICJ+L2JyYXZvL3dvcmsiLAogICAgICAiY2xhdWRlX2NvbmZpZ19kaXIiOiAifi8uY2xhdWRlIiwKICAgICAgImNoYW5uZWxzIjogWwogICAgICAgIHsKICAgICAgICAgICJpZCI6ICJDMFQ3NUJSQVZPIiwKICAgICAgICAgICJkZWxpdmVyeSI6ICJhbGwiCiAgICAgICAgfQogICAgICBdLAogICAgICAicGVybWlzc2lvbl9wcm9tcHRzIjogIkMwVDc1QlJBVk8iLAogICAgICAiZG0iOiB7CiAgICAgICAgImVuYWJsZWQiOiBmYWxzZQogICAgICB9LAogICAgICAiYWdlbnRfZGVsaXZlcnkiOiAiYnVzeV9zZW5kIgogICAgfSwKICAgIHsKICAgICAgIm5hbWUiOiAiY2hhcmxpZSIsCiAgICAgICJjcmVkZW50aWFsc19maWxlIjogIn4vY2hhcmxpZS9jcmVkZW50aWFscy5qc29uIiwKICAgICAgIndvcmtpbmdfZGlyZWN0b3J5IjogIn4vY2hhcmxpZS93b3JrIiwKICAgICAgImNsYXVkZV9jb25maWdfZGlyIjogIn4vLmNsYXVkZSIsCiAgICAgICJjaGFubmVscyI6IFsKICAgICAgICB7CiAgICAgICAgICAiaWQiOiAiQzBUNzVDSEFSTElFIiwKICAgICAgICAgICJkZWxpdmVyeSI6ICJhbGwiCiAgICAgICAgfQogICAgICBdLAogICAgICAicGVybWlzc2lvbl9wcm9tcHRzIjogIkMwVDc1Q0hBUkxJRSIsCiAgICAgICJkbSI6IHsKICAgICAgICAiZW5hYmxlZCI6IGZhbHNlCiAgICAgIH0KICAgIH0KICBdCn0K",
+  "applied": {
+    "channel_mode": "strict",
+    "resume_enabled": true,
+    "stop_hook_bootstrap": false,
+    "personas": [
+      {
+        "name": "alpha",
+        "credentials_file": "~/alpha/credentials.json",
+        "working_directory": "~/alpha/work",
+        "claude_config_dir": "~/.claude",
+        "channels": [
+          {
+            "id": "C0T75ALPHA",
+            "delivery": "all"
+          }
+        ],
+        "permission_prompts": "C0T75ALPHA",
+        "dm": {
+          "enabled": false
+        },
+        "agent_delivery": "typed"
+      },
+      {
+        "name": "bravo",
+        "credentials_file": "~/bravo/credentials.json",
+        "working_directory": "~/bravo/work",
+        "claude_config_dir": "~/.claude",
+        "channels": [
+          {
+            "id": "C0T75BRAVO",
+            "delivery": "all"
+          }
+        ],
+        "permission_prompts": "C0T75BRAVO",
+        "dm": {
+          "enabled": false
+        },
+        "agent_delivery": "busy_send"
+      },
+      {
+        "name": "charlie",
+        "credentials_file": "~/charlie/credentials.json",
+        "working_directory": "~/charlie/work",
+        "claude_config_dir": "~/.claude",
+        "channels": [
+          {
+            "id": "C0T75CHARLIE",
+            "delivery": "all"
+          }
+        ],
+        "permission_prompts": "C0T75CHARLIE",
+        "dm": {
+          "enabled": false
+        }
+      }
+    ]
+  },
+  "personas": {
+    "alpha": {
+      "incarnation": "delivery-upgrade-incarnation-1",
+      "resetOrder": 1,
+      "declaration": {
+        "name": "alpha",
+        "credentials_file": "/tmp/sd.5623ab37934e.xxjwfrll/generated-final/producer-home/alpha/credentials.json",
+        "working_directory": "/tmp/sd.5623ab37934e.xxjwfrll/generated-final/producer-home/alpha/work"
+      },
+      "assignments": {
+        "C0T75ALPHA": {
+          "delivery": "all",
+          "order": 1
+        }
+      },
+      "membership": {},
+      "membershipEvents": {},
+      "leaves": {},
+      "removedDestinations": {}
+    },
+    "bravo": {
+      "incarnation": "delivery-upgrade-incarnation-2",
+      "resetOrder": 1,
+      "declaration": {
+        "name": "bravo",
+        "credentials_file": "/tmp/sd.5623ab37934e.xxjwfrll/generated-final/producer-home/bravo/credentials.json",
+        "working_directory": "/tmp/sd.5623ab37934e.xxjwfrll/generated-final/producer-home/bravo/work"
+      },
+      "assignments": {
+        "C0T75BRAVO": {
+          "delivery": "all",
+          "order": 1
+        }
+      },
+      "membership": {},
+      "membershipEvents": {},
+      "leaves": {},
+      "removedDestinations": {}
+    },
+    "charlie": {
+      "incarnation": "delivery-upgrade-incarnation-3",
+      "resetOrder": 1,
+      "declaration": {
+        "name": "charlie",
+        "credentials_file": "/tmp/sd.5623ab37934e.xxjwfrll/generated-final/producer-home/charlie/credentials.json",
+        "working_directory": "/tmp/sd.5623ab37934e.xxjwfrll/generated-final/producer-home/charlie/work"
+      },
+      "assignments": {
+        "C0T75CHARLIE": {
+          "delivery": "all",
+          "order": 1
+        }
+      },
+      "membership": {},
+      "membershipEvents": {},
+      "leaves": {},
+      "removedDestinations": {}
+    }
+  },
+  "retiredIdentities": {},
+  "pendingIntent": {},
+  "outcomes": {
+    "operatorReviews": {
+      "generation": 1,
+      "observed": "395d17c3c885760de754bf35955e27a12ebe821d35bcbca920fa78ee6e4ae2e0",
+      "outcomes": {
+        "c87b1ddd1f17c38c2f4e479763e84c3a2aafaa4469e98bef6b3356360a8c3c80": {
+          "generation": 1,
+          "status": "consumed",
+          "revision": 4
+        }
+      }
+    }
+  }
+}

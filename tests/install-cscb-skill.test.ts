@@ -1,99 +1,13 @@
 /**
- * install-cscb-skill.test.ts — Structural verification for the install-cscb skill.
+ * Structural checks of the interactive install-cscb skill, using the shipped
+ * Markdown itself. Preserve diagnostic-only authority, all eight unreachable
+ * handlers, verbatim note relay and refusal, exact client pins, coupled
+ * installation/rollback and pointers without repeated runbook steps.
  *
- * The skill body is interactive markdown driven by Claude — there is no
- * behavioral unit test. But its STRUCTURE is asserted here: frontmatter
- * fields must be present, all eight UnreachableReason branch labels
- * (`UNREACHABLE_REASONS` from tests/test-helpers/install-check-fixtures.ts)
- * must appear in the body, each of the four install-check class labels
- * (imported from src/install-check-labels.ts) must be named, and there must
- * be no `default:`-only fallthrough construct that would collapse multiple
- * reasons.
- *
- * This catches accidental deletion of branches or frontmatter drift.
- *
- * Persona pointer: the "Next steps" section names personas and
- * their `cscb_<key>` instances and points to the setup wizard and the
- * debugging skill (both existing skills); the Notes say the skill never
- * touches the persona configuration; and nothing calls CSCB's configuration
- * routes or routing. Sections are found by title text through
- * tests/test-helpers/markdown.ts, which throws naming a missing heading. The
- * forbidden-term audit over shipped text lives in tests/shipped-docs.test.ts;
- * it is not repeated here.
- *
- * Too-old branch (C8): the `ad-system-install-too-old` branch,
- * found by its `###` heading naming the exported label, names the
- * switch-over runbook section in docs/migration.md (title from `PHASE1_RUNBOOK_SECTION_TITLE`) and
- * carries no agent-director upgrade or install command and no instruction to
- * run one. The forbidden forms are the shared upgrade forms
- * (tests/test-helpers/upgrade-forms.ts) plus the skill's own offers to run a
- * command, each checked against a synthetic string so a loosened pattern
- * fails (the shared rows' self-checks live in shipped-docs.test.ts). The
- * checks read that branch alone and it never names the not-found label.
- *
- * The other branches (the -gate design note
- * ): no branch names an install, re-install or upgrade command or runs the
- * installer, and each points to the switch-over runbook in docs/migration.md.
- *   - `ad-system-install-not-found` names the runbook section's publishing-host
- *     block by its heading (`PUBLISHING_HOST_BLOCK_HEADING`, from
- *     src/ad-version-gate.ts) and the section by its title, holds no
- *     fenced block, and carries no upgrade form and no offer to run a command.
- *   - `ad-version-floor-unreadable` names the client-package check (the first
- *     clause of `CLIENT_PACKAGE_REMEDY`, src/install-check.ts) and the section
- *     title, holds no fenced block, and carries no upgrade form (package-manager
- *     commands included) and no offer to run a command. `@latest` is checked
- *     over the whole skill (below), not per branch.
- *   - Each `ad-system-install-unreachable` reason, one case per reason, names
- *     the section title and carries no upgrade form (the re-install row
- *     included) and no file removal. `PROBE_COMMAND_SPAN`, the read-only probe
- *     the reasons name as what failed, is removed before the forms apply (as
- *     ruling C-1's spans in shipped-docs.test.ts); any other backticked
- *     agent-director command still fails. Only `not-executable` holds a fenced
- *     block, and it is `chmod +x` alone.
- * Self-checks edit an in-memory copy of the skill: a re-install, an upgrade,
- * an installer or a package-manager command put back into a branch fails
- * that branch's case.
- *
- * The pinned client, the install check's note, the coupling and the runbooks
- * (skill clause; design notes
- * ):
- *   - The pin: every `agent-director@<spec>` in the whole skill (a file-local
- *     extractor) equals `CI_AD_CLIENT_VERSION`, an exact release at or above
- *     `PHASE1_FLOOR_VERSION`, and equals `package.json`'s
- * `dependencies['agent-director']`, read from the file; there is
- *     at least one. No
- *     `@latest` and no other dist-tag appears anywhere in the skill. Self-checks
- *     build `@latest`, a caret range, a release candidate, build metadata,
- *     the floor and unequal releases from the shared
- *     versions; each is extracted and fails. The skill's whole prose carries
- *     no package-manager install command (the shared upgrade-forms row taken
- *     by its label; the skill runs no client install); self-checks put
- *     `bun add agent-director@<floor>` into the "This release and
- *     agent-director Phase 1" section, Step 5 and the Notes, and each fails.
- *   - The install check: Step 1's one fenced block runs the `package.json`
- *     script that runs `scripts/install-check.ts`, its name read from
- *     `package.json`.
- *   - The note: Step 1 has one bullet for a pass with a line under the
- *     install check's exported note label (`INSTALL_CHECK_NOTE_LABEL`). It
- *     says to relay the note as printed, that the server refuses to start
- *     until the switch-over (naming `PHASE1_RUNBOOK_SECTION_TITLE`), and to
- *     offer no command and run nothing; it carries no upgrade form and no
- *     offer to run a command. A Step 1 with no such bullet fails naming the
- *     count. Step 4 ends the loop on such a pass. "Next
- *     steps" says agent-director is ready only for a pass with no note line,
- *     and says it is not ready on a pass with one.
- * - The coupling: one case per clause of the contract statement (installed
- *     together; rolled back together; every agent on the host and every
- *     long-running agent-director process stopped before either binary
- *     change; started again after it), each self-checked against the
- *     statement with that clause dropped.
- *   - The runbooks: the skill names the docs/migration.md section of each runbook by its
- *     title (the switch-over title from `src/`, the rollback title from
- *     tests/test-helpers/runbooks.ts). No step title of either runbook section
- *     (collected with the helper's step matcher) appears in the skill, and the
- *     skill has no heading in the runbook step form.
- * The too-old clause of the contract is the too-old branch's block above; the
- * `access.json` ban for skills lives in tests/access-file-retired.test.ts.
+ * Note discriminators and destinations come from src/ad-version-gate.ts.
+ * In-memory mutations prove that swapped destinations, label-only or unknown
+ * note classification, commands and duplicated steps fail these checks.
+ * The shared shipped-description audit lives in shipped-docs.test.ts.
  *
  * SPDX-License-Identifier: MIT
  */
@@ -107,7 +21,20 @@ import type { UnreachableReason } from 'agent-director'
 import * as semver from 'semver'
 
 import { INSTALL_CHECK_NOTE_LABEL } from '../scripts/install-check.ts'
-import { PHASE1_FLOOR_VERSION, PHASE1_RUNBOOK_DOC, PHASE1_RUNBOOK_SECTION_TITLE, PUBLISHING_HOST_BLOCK_HEADING } from '../src/ad-version-gate.ts'
+import {
+  AGENT_DELIVERY_FLOOR_VERSION,
+  AGENT_DELIVERY_REQUIRED_PHRASE,
+  AGENT_DELIVERY_RUNBOOK_DOC,
+  AGENT_DELIVERY_RUNBOOK_SECTION_TITLE,
+  buildAgentDeliveryHostNote,
+  buildInstallCheckPhase1Note,
+  CLIENT_DEV_SENTINEL_VERSION,
+  INSTALL_CHECK_PHASE1_NOTE_PHRASE,
+  PHASE1_FLOOR_VERSION,
+  PHASE1_RUNBOOK_DOC,
+  PHASE1_RUNBOOK_SECTION_TITLE,
+  PUBLISHING_HOST_BLOCK_HEADING,
+} from '../src/ad-version-gate.ts'
 import { CLIENT_PACKAGE_REMEDY } from '../src/install-check.ts'
 import {
   AD_SYSTEM_INSTALL_NOT_FOUND,
@@ -115,9 +42,9 @@ import {
   AD_SYSTEM_INSTALL_UNREACHABLE,
   AD_VERSION_FLOOR_UNREADABLE,
 } from '../src/install-check-labels.ts'
-import { AD_FIXTURE_NEWER_VERSION, AD_FIXTURE_OTHER_VERSION, CI_AD_CLIENT_VERSION, OLD_AD_VERSION, PHASE1_RC_VERSION } from './test-helpers/agent-director-versions.ts'
+import { AD_FIXTURE_NEWER_VERSION, AD_FIXTURE_OTHER_VERSION, CI_AD_CLIENT_VERSION, OLD_AD_VERSION, PHASE1_RC_VERSION, PRE_AGENT_DELIVERY_AD_VERSION } from './test-helpers/agent-director-versions.ts'
 import { UNREACHABLE_REASONS } from './test-helpers/install-check-fixtures.ts'
-import { classHeading, flat, headings, requiredSection, splitFences } from './test-helpers/markdown.ts'
+import { classHeading, flat, headings, headingSlug, requiredSection, splitFences } from './test-helpers/markdown.ts'
 import { ROLLBACK_RUNBOOK_SECTION_TITLE, stepHeadingPrefix, stepNumberOf } from './test-helpers/runbooks.ts'
 import { type ForbiddenForm, UPGRADE_FORMS } from './test-helpers/upgrade-forms.ts'
 
@@ -274,16 +201,24 @@ const RUN_OFFER_FORMS: ForbiddenForm[] = [
 /** Every form the too-old branch must not carry: the shared upgrade forms and the skill's own. */
 const FORBIDDEN_TOO_OLD_FORMS: ForbiddenForm[] = [...UPGRADE_FORMS, ...RUN_OFFER_FORMS]
 
+/** The exact maintained pointer, not permission to offer an upgrade command. */
+const CURRENT_RUNBOOK_LINK = `[${AGENT_DELIVERY_RUNBOOK_SECTION_TITLE}](../../${AGENT_DELIVERY_RUNBOOK_DOC}#${headingSlug(AGENT_DELIVERY_RUNBOOK_SECTION_TITLE)})`
+
+/** Remove only the current runbook's exact title/link before command audits. */
+function withoutCurrentPointer(text: string): string {
+  return text.split(CURRENT_RUNBOOK_LINK).join('').split(AGENT_DELIVERY_RUNBOOK_SECTION_TITLE).join('')
+}
+
 describe(`install-cscb skill: the ${AD_SYSTEM_INSTALL_TOO_OLD} branch names the runbook and runs nothing`, () => {
   const branch = () => flat(classBranch(AD_SYSTEM_INSTALL_TOO_OLD))
 
-  test('the branch names the switch-over runbook section and its doc by title', () => {
-    expect(branch()).toContain(PHASE1_RUNBOOK_SECTION_TITLE)
-    expect(branch()).toContain(PHASE1_RUNBOOK_DOC)
+  test('the branch names the current joint-install runbook section and its doc by title', () => {
+    expect(branch()).toContain(AGENT_DELIVERY_RUNBOOK_SECTION_TITLE)
+    expect(branch()).toContain(AGENT_DELIVERY_RUNBOOK_DOC)
   })
 
   test.each(FORBIDDEN_TOO_OLD_FORMS)('the branch carries no %s', (_label, pattern) => {
-    expect(branch()).not.toMatch(pattern)
+    expect(withoutCurrentPointer(branch())).not.toMatch(pattern)
   })
 
   // The shared upgrade forms are self-checked in shipped-docs.test.ts; these
@@ -293,8 +228,8 @@ describe(`install-cscb skill: the ${AD_SYSTEM_INSTALL_TOO_OLD} branch names the 
   })
 
   test('self-check: no pattern matches the runbook pointer itself', () => {
-    const pointer = flat(`install agent-director by following the ${PHASE1_RUNBOOK_DOC} section "${PHASE1_RUNBOOK_SECTION_TITLE}". Offer no command and run nothing.`)
-    expect(FORBIDDEN_TOO_OLD_FORMS.filter(([, pattern]) => pattern.test(pointer)).map(([label]) => label)).toEqual([])
+    const pointer = flat(`install agent-director by following the ${AGENT_DELIVERY_RUNBOOK_DOC} section "${AGENT_DELIVERY_RUNBOOK_SECTION_TITLE}". Offer no command and run nothing.`)
+    expect(FORBIDDEN_TOO_OLD_FORMS.filter(([, pattern]) => pattern.test(withoutCurrentPointer(pointer))).map(([label]) => label)).toEqual([])
   })
 
   test('the branch holds no fenced code block', () => {
@@ -397,8 +332,8 @@ function reasonBranchProblems(reason: UnreachableReason, text: string = skillCon
   const scanned = branch.split(PROBE_COMMAND_SPAN).join('')
   const blocks = splitFences(raw).blocks.map((block) => block.body.trim())
   return [
-    ...lacks(branch, [PHASE1_RUNBOOK_SECTION_TITLE, PHASE1_RUNBOOK_DOC]),
-    ...formsIn(scanned, [...UPGRADE_FORMS, ...BRANCH_FORMS]),
+    ...lacks(branch, [AGENT_DELIVERY_RUNBOOK_SECTION_TITLE, AGENT_DELIVERY_RUNBOOK_DOC]),
+    ...formsIn(withoutCurrentPointer(scanned), [...UPGRADE_FORMS, ...BRANCH_FORMS]),
     ...(reason === CHMOD_REASON
       ? blocks.filter((body) => body !== CHMOD_COMMAND).map((body) => `a fenced block other than ${CHMOD_COMMAND}: ${body}`)
       : [...blocks.map((body) => `a fenced block: ${body}`), ...(RERUN_STEP_1.test(branch) ? ['loops back to Step 1'] : [])]),
@@ -420,8 +355,8 @@ function pointerBranchProblems(label: string, required: readonly string[], text:
   const raw = unquoted(classBranch(label, text))
   const branch = flat(raw)
   return [
-    ...lacks(branch, [PHASE1_RUNBOOK_SECTION_TITLE, PHASE1_RUNBOOK_DOC, ...required]),
-    ...formsIn(branch, [...FORBIDDEN_TOO_OLD_FORMS, ...BRANCH_FORMS]),
+    ...lacks(branch, [AGENT_DELIVERY_RUNBOOK_SECTION_TITLE, AGENT_DELIVERY_RUNBOOK_DOC, ...required]),
+    ...formsIn(withoutCurrentPointer(branch), [...FORBIDDEN_TOO_OLD_FORMS, ...BRANCH_FORMS]),
     ...splitFences(raw).blocks.map((block) => `a fenced block: ${block.body.trim()}`),
   ]
 }
@@ -525,7 +460,7 @@ const PACKAGE_MANAGER_FORM: ForbiddenForm = (() => {
 
 /** Each `##` section the self-check puts a client install into: [section title, its heading line]. */
 const CLIENT_INSTALL_SECTIONS: [title: string, heading: string][] = [
-  ['This release and agent-director Phase 1', '## This release and agent-director Phase 1\n'],
+  [`This release and agent-director ${AGENT_DELIVERY_FLOOR_VERSION}`, `## This release and agent-director ${AGENT_DELIVERY_FLOOR_VERSION}\n`],
   ['Next steps', '## Step 5 — Next steps\n'],
   ['Notes', '## Notes\n'],
 ]
@@ -638,6 +573,103 @@ function noteBullet(text: string = skillContent): string {
   return flat(unquoted(found[0]))
 }
 
+/** Read one named case inside the note bullet, excluding the shared ending. */
+function noteCase(label: string, text: string = skillContent): string {
+  const chunks = noteBullets(text)[0]?.split(/\n(?=  (?:\d+\. \*\*|Neither note))/) ?? []
+  const found = chunks.filter((chunk) => new RegExp(`^  \\d+\\. \\*\\*${escapeRegExp(label)} note:`).test(chunk))
+  if (found.length !== 1) throw new Error(`${SKILL_FILE}: expected one ${label} note case, found ${found.length}`)
+  return flat(found[0])
+}
+
+const NOTE_CASES = [
+  {
+    label: 'Phase 1',
+    phrase: INSTALL_CHECK_PHASE1_NOTE_PHRASE,
+    version: CLIENT_DEV_SENTINEL_VERSION,
+    destination: `Its printed destination is "${PHASE1_RUNBOOK_SECTION_TITLE}"`,
+    sourceNote: buildInstallCheckPhase1Note(CLIENT_DEV_SENTINEL_VERSION),
+  },
+  {
+    label: 'Agent Delivery',
+    phrase: AGENT_DELIVERY_REQUIRED_PHRASE,
+    version: PRE_AGENT_DELIVERY_AD_VERSION,
+    destination: `Its destination is ${CURRENT_RUNBOOK_LINK}`,
+    sourceNote: buildAgentDeliveryHostNote({ foundVersion: PRE_AGENT_DELIVERY_AD_VERSION, binaryPath: '/example/agent-director' }),
+  },
+]
+
+/** Each case must carry its own discriminator, sample version and destination. */
+function noteCaseProblems(label: string, text: string = skillContent): string[] {
+  const row = NOTE_CASES.find((row) => row.label === label)!
+  const branch = noteCase(label, text)
+  return lacks(branch, [row.phrase, row.version, row.destination, CURRENT_RUNBOOK_LINK])
+}
+
+const NOTE_HANDLING_CLAUSES: [label: string, pattern: RegExp, unsafeReplacement?: string][] = [
+  ['literal relay', new RegExp(`relay the note to the user exactly as printed after the ${escapeRegExp(NOTE_LABEL_SPAN)} label`)],
+  ['text-based classification', /Identify it by its actual distinguishing text/],
+  ['refusal', /Neither note admits server start/],
+  ['no command or action', /Offer no command and run nothing for either/],
+  ['loop termination', /end the loop and go to Step 5/],
+  ['unknown remains visible', /For unknown note text, keep it visible for diagnosis/],
+  ['unknown is not classified', /classify neither known branch and do not claim server readiness/, 'classify unknown text as Agent Delivery and claim server readiness'],
+  ['unknown runs nothing and ends', /run nothing and end/],
+  ['exit and label alone are insufficient', new RegExp(`Exit 0 or ${escapeRegExp(NOTE_LABEL_SPAN)} alone never selects a note's meaning`), `Exit 0 or ${NOTE_LABEL_SPAN} alone selects the Phase 1 branch`],
+]
+
+describe('install-cscb skill: distinguish the two source notes', () => {
+  test.each(NOTE_CASES)('$label: discriminator, sample version and destination are scoped to this case', ({ label, phrase, sourceNote }) => {
+    expect(sourceNote).toContain(phrase)
+    expect(noteCaseProblems(label)).toEqual([])
+  })
+
+  test.each(NOTE_CASES)('$label: removing its discriminator fails even while the other note is intact', ({ label, phrase }) => {
+    const edited = skillContent.replace(phrase, INSTALL_CHECK_NOTE_LABEL)
+    expect(edited).not.toBe(skillContent)
+    expect(noteCaseProblems(label, edited)).toContain(`lacks ${phrase}`)
+  })
+
+  test.each(NOTE_CASES)('$label: substituting the other source discriminator fails', ({ label, phrase }) => {
+    const other = NOTE_CASES.find((row) => row.label !== label)!
+    const edited = skillContent.replace(phrase, other.phrase)
+    expect(edited).not.toBe(skillContent)
+    expect(noteCaseProblems(label, edited)).toContain(`lacks ${phrase}`)
+  })
+
+  test.each(NOTE_CASES)('$label: routing it to the other note destination fails', ({ label, destination }) => {
+    const other = NOTE_CASES.find((row) => row.label !== label)!
+    const edited = skillContent.replace(destination, other.destination)
+    expect(edited).not.toBe(skillContent)
+    expect(noteCaseProblems(label, edited)).toContain(`lacks ${destination}`)
+  })
+
+  test('the development placeholder and historical ordinary release cannot trade branches', () => {
+    const edited = skillContent.replace(`\`${CLIENT_DEV_SENTINEL_VERSION}\``, '`exchanged-version`')
+      .replace(`Ordinary ${PRE_AGENT_DELIVERY_AD_VERSION}`, `Ordinary ${CLIENT_DEV_SENTINEL_VERSION}`)
+      .replace('`exchanged-version`', `\`${PRE_AGENT_DELIVERY_AD_VERSION}\``)
+    expect(edited).not.toBe(skillContent)
+    for (const { label } of NOTE_CASES) expect(noteCaseProblems(label, edited)).not.toEqual([])
+  })
+
+  test('historical ordinary release is Agent Delivery, not Phase 1; older ordinary releases fail', () => {
+    expect(noteCase('Agent Delivery')).toContain(`Ordinary ${PRE_AGENT_DELIVERY_AD_VERSION} takes this branch, not the Phase 1 branch`)
+    expect(noteCase('Phase 1')).toContain('ordinary releases below the client\'s minimum fail instead')
+    expect(noteCase('Phase 1')).toContain('retained pointer leads onward to the current')
+  })
+
+  test.each(NOTE_HANDLING_CLAUSES)('shared handling: %s (with mutation sensitivity)', (_label, pattern, replacement = 'omitted handling rule') => {
+    expect(noteBullet()).toMatch(pattern)
+    // Flatten this bullet before mutation so clauses wrapped in Markdown match.
+    const edited = skillContent.replace(noteBullets()[0], `${noteBullet().replace(pattern, replacement)}\n\n`)
+    expect(edited).not.toBe(skillContent)
+    expect(noteBullet(edited)).not.toMatch(pattern)
+  })
+
+  test.each(UPGRADE_FORMS)('the current pointer cannot hide %s in a note', (_label, pattern, sample) => {
+    expect(withoutCurrentPointer(`${noteBullet()} ${sample}`)).toMatch(pattern)
+  })
+})
+
 /** A sentence saying agent-director is ready. */
 const READY = /\bagent-director\b[^.]*\bis\s+(?:now\s+)?ready\b/i
 
@@ -663,9 +695,8 @@ describe("install-cscb skill: the install check and its note (hatch note )", () 
     expect(noteBullet()).toMatch(/\brelay\b[^.]*\bnote\b[^.]*\bas printed\b/i)
   })
 
-  test('the note bullet says the server refuses to start until the switch-over, naming the runbook section', () => {
-    expect(noteBullet()).toMatch(/\bserver refuses to start\b[^.]*\buntil the switch-over\b/i)
-    expect(noteBullet()).toContain(`${PHASE1_RUNBOOK_DOC} section "${PHASE1_RUNBOOK_SECTION_TITLE}"`)
+  test('neither known note admits server start', () => {
+    expect(noteBullet()).toMatch(/\bNeither note admits server start\b/)
   })
 
   test('the note bullet offers no command and runs nothing', () => {
@@ -673,24 +704,34 @@ describe("install-cscb skill: the install check and its note (hatch note )", () 
   })
 
   test.each(FORBIDDEN_TOO_OLD_FORMS)('the note bullet carries no %s', (_label, pattern) => {
-    expect(noteBullet()).not.toMatch(pattern)
+    expect(withoutCurrentPointer(noteBullet())).not.toMatch(pattern)
   })
 
   test(`Step 4 ends the loop on a pass with a ${NOTE_LABEL_SPAN} line`, () => {
     const step4 = section('Loop or exit')
     expect(step4).toContain(NOTE_LABEL_SPAN)
     expect(step4).toMatch(/\bends the loop\b/i)
+    expect(step4).toContain('Phase 1 versus Agent Delivery distinction')
+    expect(step4).toContain('relay the note as printed and its applicable pointer')
+    expect(step4).toContain('does not admit server start')
+    expect(step4).toContain('run nothing for it')
+    expect(step4).toContain('Leave unknown note text visible without guessing')
   })
 
   test(`"Next steps" says agent-director is ready only for a pass with no ${NOTE_LABEL_SPAN} line`, () => {
     const next = section('Next steps')
-    expect(next).toMatch(READY)
+    expect(next).toMatch(new RegExp(`On a pass with no ${escapeRegExp(NOTE_LABEL_SPAN)} line, the binary meets the host version checks`))
+    expect(next).toContain('This does not prove covered-delivery support')
     expect(unqualifiedReady(next)).toEqual([])
   })
 
   test(`"Next steps" says agent-director is not ready on a pass with a ${NOTE_LABEL_SPAN} line`, () => {
-    const sentences = section('Next steps').split(/(?<=\.)\s+/)
-    expect(sentences.filter((s) => s.includes(NOTE_LABEL_SPAN) && !NO_NOTE.test(s) && /\bagent-director is not ready\b/i.test(s))).not.toEqual([])
+    const withNote = section('Next steps').split(`On a pass with no ${NOTE_LABEL_SPAN} line`)[0]
+    expect(withNote).toContain(`On a pass whose output carries a ${NOTE_LABEL_SPAN} line`)
+    expect(withNote).toContain('Neither permits server start')
+    expect(withNote).toContain('Phase 1 retains its historical pointer leading onward to the current procedure; Agent Delivery points directly to that procedure')
+    expect(withNote).toContain('Unknown text requires diagnosis, not a readiness claim')
+    expect(withNote).toContain('End here with no action for the note')
   })
 
   test('self-check: an unqualified "ready" fails and a qualified one passes', () => {
@@ -708,19 +749,19 @@ describe("install-cscb skill: the install check and its note (hatch note )", () 
 
 /** coupling statement, as the clauses' self-checks read it. */
 const COUPLING_STATEMENT =
-  'This CSCB release and agent-director Phase 1 are installed, and rolled back, together. ' +
+  `This CSCB release and agent-director ${AGENT_DELIVERY_FLOOR_VERSION} are installed, and rolled back, together. ` +
   'Every agent on the host, with every long-running agent-director process, is stopped before either binary change and started again after it.'
 
 /** Each clause of the coupling statement: its label, its pattern over the skill's prose, and the statement with that clause dropped. */
 const COUPLING_CLAUSES: [label: string, pattern: RegExp, without: string][] = [
   [
     'installed together',
-    /\bthis (?:CSCB )?release and agent-director Phase 1 are installed\b[^.]*\btogether\b/i,
+    new RegExp(`\\bthis (?:CSCB )?release and agent-director ${escapeRegExp(AGENT_DELIVERY_FLOOR_VERSION)} are installed\\b[^.]*\\btogether\\b`, 'i'),
     COUPLING_STATEMENT.replace('installed, and rolled back,', 'rolled back'),
   ],
   [
     'rolled back together',
-    /\bthis (?:CSCB )?release and agent-director Phase 1 are\b[^.]*\brolled back\b[^.]*\btogether\b/i,
+    new RegExp(`\\bthis (?:CSCB )?release and agent-director ${escapeRegExp(AGENT_DELIVERY_FLOOR_VERSION)} are\\b[^.]*\\brolled back\\b[^.]*\\btogether\\b`, 'i'),
     COUPLING_STATEMENT.replace('installed, and rolled back,', 'installed'),
   ],
   [
@@ -749,18 +790,23 @@ describe('install-cscb skill: the coupled install and rollback (HO C15)', () => 
 
 const RUNBOOK_TEXT = readFileSync(resolve(import.meta.dirname, '..', PHASE1_RUNBOOK_DOC), 'utf-8')
 
-/** The two runbooks in docs/migration.md: [which, section title]. */
+/** Historical runbooks and the current procedures: all remain protected against copied steps. */
 const RUNBOOKS: [which: string, title: string][] = [
   ['switch-over', PHASE1_RUNBOOK_SECTION_TITLE],
   ['rollback', ROLLBACK_RUNBOOK_SECTION_TITLE],
+  ['current joint install', AGENT_DELIVERY_RUNBOOK_SECTION_TITLE],
+  ['current downgrade', 'Downgrading to an earlier release'],
 ]
 
-/** Each step heading's title in the `title` runbook section, without its `Step <n>: ` start. */
+/** Heading-step titles and bold numbered-step leads in a protected procedure. */
 function runbookStepTitles(title: string): string[] {
-  return headings(requiredSection(RUNBOOK_TEXT, `### ${title}`, PHASE1_RUNBOOK_DOC)).flatMap((h) => {
+  const raw = requiredSection(RUNBOOK_TEXT, `### ${title}`, PHASE1_RUNBOOK_DOC)
+  const headingSteps = headings(raw).flatMap((h) => {
     const n = stepNumberOf(h.title)
     return n === undefined ? [] : [h.title.slice(stepHeadingPrefix(n).length)]
   })
+  const listSteps = [...splitFences(raw).prose.matchAll(/^\d+\. \*\*([^*\n]+)\*\*/gm)].map((m) => m[1])
+  return [...headingSteps, ...listSteps]
 }
 
 /** Each runbook step title `text` repeats (case-insensitive, over its prose), as `"<section>": <step title>`. */
@@ -770,15 +816,23 @@ function repeatedSteps(text: string): string[] {
 }
 
 describe('install-cscb skill: the runbooks by title, their steps not repeated (hatch note )', () => {
-  test.each(RUNBOOKS)('dropping a runbook title: the skill names the %s runbook section of docs/migration.md by its title', (_which, title) => {
-    expect(skillProse).toContain(`${PHASE1_RUNBOOK_DOC} section "${title}"`)
+  test.each(RUNBOOKS.slice(2))('the skill links the %s procedure by title', (_which, title) => {
+    expect(skillProse).toContain(`[${title}](../../${AGENT_DELIVERY_RUNBOOK_DOC}#${headingSlug(title)})`)
+  })
+
+  test('the retained Phase 1 title is contextual and leads onward to the current procedure', () => {
+    const release = section(`This release and agent-director ${AGENT_DELIVERY_FLOOR_VERSION}`)
+    expect(release).toContain(PHASE1_RUNBOOK_SECTION_TITLE)
+    expect(release).toContain('historical or preparation pointers leading to the current procedure')
+    expect(release).toContain('does not install the current pair')
+    expect(release).toContain(CURRENT_RUNBOOK_LINK)
   })
 
   test.each(RUNBOOKS)('sanity: the %s runbook section yields at least one step', (_which, title) => {
     expect(runbookStepTitles(title).length).toBeGreaterThan(0)
   })
 
-  test('copying a runbook step: no step title of either runbook appears in the skill', () => {
+  test('copying a runbook step: no protected procedure step title appears in the skill', () => {
     expect(repeatedSteps(skillContent)).toEqual([])
   })
 

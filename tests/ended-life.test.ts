@@ -216,7 +216,7 @@ test('no recorded socket uses the caller socket, and unexpected tmux errors fail
 const shellSource = readFileSync(join(import.meta.dir, 'integration/test-24-fmk-stuck-launch.sh'), 'utf8')
 function shellControl(mode: string, action = 'poll', recordedSocket = true) {
   const root = mkdtempSync('/tmp/ended-life-shell-')
-  const declarations = ['worker_tmux_diagnostic', 'worker_tmux_no_server', 'worker_tmux_query', 'end_worker', 'ended_worker_gone'].map(name =>
+  const declarations = ['worker_tmux_diagnostic', 'worker_tmux_no_server', 'worker_tmux_query', 'end_worker_prepare_evidence', 'end_worker_evidence', 'end_worker', 'ended_worker_gone'].map(name =>
     shellSource.match(new RegExp(`^${name}\\(\\) \\{[\\s\\S]*?^\\}`, 'm'))?.[0] ?? '').join('\n')
   try {
     writeFileSync(join(root, 'fake-tmux'), `#!/bin/bash
@@ -266,10 +266,15 @@ fi
     const script = `set -euo pipefail
 root="$1"
 SCENARIO_ROOT="$root"
+SCENARIO_BIN="$root"
 SCENARIO_REAL_TMUX="$root/fake-tmux"
 SENTINEL=fixture-exit ENDED_WAIT_S=20 GONE_WAIT_S=10
 ${declarations}
 fail() { printf 'FAIL: %s\\n' "$1" >&2; exit 70; }
+require_ci_image() { :; }
+require_scenario_home() { :; }
+ad_trail_events() { :; }
+ad_capture() { AD_RC=1; }
 poll_row_of() { ROW_SESSION=exact-session; ROW_SOCKET=${recordedSocket ? "'/scratch/recorded socket'" : "''"}; }
 pid_alive() { [[ "$1" == 123 && ! -e "$root/dead" ]]; }
 row_of_reads() { : > "$root/poll"; [[ "$MODE" == process-live ]] || : > "$root/dead"; }
@@ -282,7 +287,7 @@ else
 fi
 `
     const result = spawnSync('bash', ['-c', script, 'ended-life-control', root, action], {
-      env: hostSafeChildEnv(root, { tools: ['bash', 'timeout', 'mktemp', 'head', 'rm'], extras: { MODE: mode } }),
+      env: hostSafeChildEnv(root, { tools: ['bash', 'timeout', 'mktemp', 'head', 'rm', 'wc', 'jq', 'sed'], extras: { MODE: mode } }),
       encoding: 'utf8', timeout: 6000,
     })
     expect(result.error).toBeUndefined(); expect(result.signal).toBeNull()

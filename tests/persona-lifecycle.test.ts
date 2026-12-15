@@ -1,5 +1,5 @@
-import { refusePersona } from './test-helpers/persona-config.ts'
-import type { ConfiguredPersona } from '../src/config.ts'
+import { refusePersona, makeMultiPersonaConfig, refusedPersona } from './test-helpers/persona-config.ts'
+import { type ConfiguredPersona, type Persona, type PersonaConfig } from '../src/config.ts'
 
 
 import { noticePost } from './test-helpers/server-post.ts'
@@ -45,7 +45,6 @@ import {
   type KillFailure,
   type KillOutcome,
 } from '../src/checked-kill.ts'
-import type { Persona, PersonaConfig } from '../src/config.ts'
 import {
   bindConflictNotice,
   CONFLICT_LATCH_SET_LATCHED,
@@ -106,6 +105,9 @@ import {
 } from '../src/outage-state.ts'
 import {
   createPersonaBringUpController,
+  createNotUpSessionDropper,
+  agentServiceReleaseFailedLine,
+  type PersonaBringUpControllerDeps,
   type CredentialsChangeConnections,
   type CredentialsChangeHooks,
   type CredentialsSwap,
@@ -124,6 +126,8 @@ import {
   PERSONA_CREDENTIALS_REFUSED,
   PERSONA_DIRECTORY_MISSING,
   PERSONA_SLACK_UNREACHABLE,
+  PERSONA_AGENT_REFUSED,
+  personaAgentRefusedLogLine,
 } from '../src/persona-diagnostics.ts'
 import {
   createKillFailureAlerts,
@@ -186,7 +190,7 @@ import {
   UNAVAILABLE_RETRY_STOP_TORN_DOWN, unavailableRetryStoppedLine, type UnavailableRetryController
 } from '../src/unavailable-retry.ts'
 import { type StubKillResult, cannedErr, cannedFindMissing, cannedGetResult, cannedKillResult, cannedOk, cannedStatusResult, errCallTimeout, errConfigMalformed, errGeneric, errInstanceIdCollision, errInternal, errInvalidFlags, errSpawnNotFound, errSpawnNotResumable, errTmuxCaptureFailed, errTmuxKillFailed, errTmuxNotAvailable, errTmuxSendKeys, errTmuxSessionConflict, errTmuxSessionCreate, errTmuxUnresponsive, errUnknownErrorName, errUnusableName, holdFindMissing, holdSpawns, makeStubCallLog, makeStubClient, makeStubResolveSystemBinary, SAMPLE_LAUNCH_START_NONE, stubCallCount, type CannedResponse, type StubResolveSystemBinaryOutcome } from './test-helpers/agent-director-stub.ts'
-import { DEV_PLACEHOLDER_VERSION, PHASE1_RC_VERSION } from './test-helpers/agent-director-versions.ts'
+import { DEV_PLACEHOLDER_VERSION, PHASE1_RC_VERSION, AGENT_DELIVERY_VERSION } from './test-helpers/agent-director-versions.ts'
 import {
   RESTART_KILL_CONFLICT_CASE_ROWS,
   RESTART_KILL_UNUSABLE_NAME_CASE_ROWS
@@ -194,7 +198,6 @@ import {
 import { APP_TOKEN_PREFIX, assertNoLeak, BOT_TOKEN_PREFIX, fakeToken, LEAK_SENTINEL, sentinelInMessage, writeCredentialsFile } from './test-helpers/credentials.ts'
 import { createFakeClock, type FakeClock } from './test-helpers/fake-clock.ts'
 import { holdOldAt, PRE_PERSONA_ID } from './test-helpers/old-life.ts'
-import { makeMultiPersonaConfig } from './test-helpers/persona-config.ts'
 import { makeConnectionHarness, type ConnectionHarness, type ConnectionHarnessOptions } from './test-helpers/persona-connection-harness.ts'
 import {
   makeNotifierHarness,
@@ -363,6 +366,8 @@ interface Fixture {
   /** Every recording `bringUps.changeCredentials` call's connections and hooks, in order. */
   changeCalls: Array<{ connections: CredentialsChangeConnections; hooks: CredentialsChangeHooks | undefined }>
 }
+
+
 
 function makeFixture(opts: FixtureOptions = {}): Fixture {
   const config = makeConfig()
@@ -597,6 +602,7 @@ function makeControllerStack(opts: {
   launch?: (p: Persona) => Promise<unknown>
   /** Further lifecycle dependency overrides. */
   overrides?: Partial<PersonaLifecycleDeps>
+  controllerOverrides?: Partial<PersonaBringUpControllerDeps>
 } = {}): ControllerStack {
   const h: ConnectionHarness = makeConnectionHarness([{ name: NAME_A }, { name: NAME_B }], dir, {
     files: true,
@@ -634,6 +640,7 @@ function makeControllerStack(opts: {
       launches.push(p.key)
       return opts.launch?.(p)
     },
+    ...opts.controllerOverrides,
   })
   h.onStatus = (key, status) => controller.onConnectionStatus(key, status)
   cleanups.push(async () => {
@@ -2343,8 +2350,8 @@ describe('persona teardown over the real ErrInvalidFlags hold: the key\'s hold a
   test('tearing held B down leaves B unheld with no hold episode open, posts nothing and retries nothing (one forget line); A\'s hold and posted episode stay; B added again and held anew posts exactly one new alert', async () => {
     const r = makeHeld()
     const [a, b] = [r.f.a.key, r.f.b.key]
-    expect(r.hold.set(a, PHASE1_RC_VERSION)).toBe(true)
-    expect(r.hold.set(b, PHASE1_RC_VERSION)).toBe(true)
+    expect(r.hold.set(a, AGENT_DELIVERY_VERSION)).toBe(true)
+    expect(r.hold.set(b, AGENT_DELIVERY_VERSION)).toBe(true)
     await flush()
     expect(r.posts).toEqual([alertFor(a), alertFor(b)])
     const aEpisode = r.episodes.view(a, PERSONA_EPISODE_KIND_INVALID_FLAGS_HOLD)
@@ -2363,14 +2370,14 @@ describe('persona teardown over the real ErrInvalidFlags hold: the key\'s hold a
     expect(r.posts).toEqual(postsBefore)
     expect(r.timerStops).toEqual(stopsBefore)
     // The forget's one line; no end, retry or post line.
-    expect(r.holdLines.slice(linesBefore.length)).toEqual([invalidFlagsHoldForgetLine(b, PHASE1_RC_VERSION)])
+    expect(r.holdLines.slice(linesBefore.length)).toEqual([invalidFlagsHoldForgetLine(b, AGENT_DELIVERY_VERSION)])
     expect(r.hold.isHeld(a)).toBe(true)
-    expect(r.hold.beganUnder(a)).toBe(PHASE1_RC_VERSION)
+    expect(r.hold.beganUnder(a)).toBe(AGENT_DELIVERY_VERSION)
     expect(r.episodes.view(a, PERSONA_EPISODE_KIND_INVALID_FLAGS_HOLD)).toEqual(aEpisode)
 
     // B added again starts unheld; a new ErrInvalidFlags holds it afresh, with one post.
-    expect(r.hold.set(b, PHASE1_RC_VERSION)).toBe(true)
-    expect(r.hold.set(b, PHASE1_RC_VERSION)).toBe(false)
+    expect(r.hold.set(b, AGENT_DELIVERY_VERSION)).toBe(true)
+    expect(r.hold.set(b, AGENT_DELIVERY_VERSION)).toBe(false)
     await flush()
     expect(r.posts.slice(postsBefore.length)).toEqual([alertFor(b)])
   })
@@ -2382,7 +2389,7 @@ describe('persona teardown over the real ErrInvalidFlags hold: the key\'s hold a
       // B's held launch: once released, its reuse spawn answers ErrInvalidFlags and holds B.
       launchInFlight: (hold) =>
         release.promise.then(async () => {
-          hold.set(r.f.b.key, PHASE1_RC_VERSION)
+          hold.set(r.f.b.key, AGENT_DELIVERY_VERSION)
           await flush()
           postsAtSettle = r.posts.length
         }),
@@ -2408,7 +2415,7 @@ describe('persona teardown over the real ErrInvalidFlags hold: the key\'s hold a
     expect(r.posts).toEqual([alertFor(b)])
 
     // B added again and held anew: a new episode, so exactly one new post.
-    expect(r.hold.set(b, PHASE1_RC_VERSION)).toBe(true)
+    expect(r.hold.set(b, AGENT_DELIVERY_VERSION)).toBe(true)
     await flush()
     expect(r.posts).toEqual([alertFor(b), alertFor(b)])
   })
@@ -2427,7 +2434,7 @@ describe('persona teardown over the real ErrInvalidFlags hold: the key\'s hold a
       // B's held reuse spawn: once released, it answers ErrInvalidFlags and holds B.
       launchInFlight: (hold) =>
         release.promise.then(async () => {
-          hold.set(r.f.b.key, PHASE1_RC_VERSION)
+          hold.set(r.f.b.key, AGENT_DELIVERY_VERSION)
           await flush()
         }),
     })
@@ -2457,7 +2464,7 @@ describe('persona teardown over the real ErrInvalidFlags hold: the key\'s hold a
     expect(h.totalPosts()).toBe(0)
 
     // The new half, up, meets ErrInvalidFlags itself: a new episode, its alert at its own destination.
-    expect(r.hold.set(b.key, PHASE1_RC_VERSION)).toBe(true)
+    expect(r.hold.set(b.key, AGENT_DELIVERY_VERSION)).toBe(true)
     await flush()
     expect(h.posts(b.key)).toEqual([noticePost(newHalf.permission_prompts!, formatPersonaNotice(newHalf, INVALID_FLAGS_HOLD_ALERT_TEXT))])
     expect(h.startupEntries()).toHaveLength(1)
@@ -3425,7 +3432,7 @@ describe('persona teardown over the real bounded-retry kill, outage state, notif
       resetAdVersionRecheckForTests()
       installAdVersionRecheck({
         resolveSystemBinary: makeStubResolveSystemBinary({ calls: resolveCalls, outcomes: [outcome] }),
-        baselineVersion: PHASE1_RC_VERSION,
+        baselineVersion: AGENT_DELIVERY_VERSION,
         recordStartupError: () => {},
         stop: (exitCode) => { stops.push(exitCode) },
         log: () => {},
@@ -3434,7 +3441,7 @@ describe('persona teardown over the real bounded-retry kill, outage state, notif
     }
 
     test.each([
-      ['passes (then UNCLASSIFIED)', { version: PHASE1_RC_VERSION }, RECHECK_OUTCOME_PASS, 0],
+      ['passes (then UNCLASSIFIED)', { version: AGENT_DELIVERY_VERSION }, RECHECK_OUTCOME_PASS, 0],
       ['decides that the server stops', { version: DEV_PLACEHOLDER_VERSION }, RECHECK_OUTCOME_STOP, 1],
     ] as const)('the re-check %s → exactly one re-check; the kill step fails with its line naming the re-check, no delete is made; nothing armed or reported', async (_label, outcome, recheck, stopCount) => {
       installRecheck(outcome)
@@ -3651,6 +3658,7 @@ describe('Thread Memory load at lifecycle bring-up', () => {
       f.trail.length = 0
       persona = { ...f.b, working_directory: join(dir, 'modified-work') }
     }
+    if (!f.applied.some(p => p.key === persona.key)) f.applied.push(persona)
     const k = persona.key
     const prefix = [
       ...(recovery ? [`bringUps.state:${k}`] : []),
@@ -4734,6 +4742,217 @@ describe('in-place update: forget the cached DM when its destination settings ch
 })
 
 // ---------------------------------------------------------------------------
+// Service transitions retain the identity; the real per-key serializer is
+// shared with the controller, so restoration must not submit a nested turn.
+// ---------------------------------------------------------------------------
+
+describe('Agent Delivery service transitions through the lifecycle serializer', () => {
+  const restore = (persona: Persona): InPlaceApplyInput => ({
+    persona, previous: refusedPersona(persona), settings: ['agent_delivery'], agentChange: { kind: 'bring-up', agent: 'claude', agentDelivery: persona.agent_delivery },
+  })
+  const refuse = (persona: ConfiguredPersona, previous: Persona): InPlaceApplyInput => ({
+    persona, previous, settings: ['agent_delivery'], agentChange: { kind: 'refuse' },
+  })
+
+  test.each(['removed', 'replaced', 'new incarnation', 'opposite status', 'shutdown'] as const)(
+    'a queued restoration becomes stale after %s: no cache, checks, connection, launch or log effect', async why => {
+      let applied: ConfiguredPersona[] = [], incarnation = 'first', shuttingDown = false
+      const f = makeFixture({ overrides: {
+        appliedPersonas: () => applied, incarnationFor: () => incarnation, isShuttingDown: () => shuttingDown,
+      } })
+      applied = [f.a, f.b]
+      const gate = Promise.withResolvers<void>()
+      const held = f.serializer.run(f.b.key, () => gate.promise)
+      const updating = f.lifecycle.updateInPlace(restore(f.b))
+      expect(await settled(updating)).toBe(false)
+      if (why === 'removed') applied = [f.a]
+      if (why === 'replaced') applied = [f.a, { ...f.b, working_directory: join(dir, 'replacement') }]
+      if (why === 'new incarnation') incarnation = 'second'
+      if (why === 'opposite status') applied = [f.a, refusedPersona(f.b)]
+      if (why === 'shutdown') shuttingDown = true
+      gate.resolve()
+      await held
+      await updating
+      expect(f.trail).toEqual([])
+      expect(f.lines).toEqual([])
+      expect(f.submitted).toEqual([f.b.key])
+    },
+  )
+
+  test('a queued refusal cannot release the later supported declaration, even with the same incarnation', async () => {
+    let applied: ConfiguredPersona[] = []
+    const f = makeFixture({ overrides: { appliedPersonas: () => applied, incarnationFor: () => 'same' } })
+    const refused = refusedPersona(f.b)
+    applied = [f.a, refused]
+    const gate = Promise.withResolvers<void>()
+    const held = f.serializer.run(f.b.key, () => gate.promise)
+    const updating = f.lifecycle.updateInPlace(refuse(refused, f.b))
+    applied = [f.a, f.b]
+    gate.resolve()
+    await held
+    await updating
+    expect(f.trail).toEqual([])
+    expect(f.lines).toEqual([])
+  })
+
+  test('a same-incarnation membership publication remains current; restoration settles in its one turn after storage, Thread Memory and controller checks', async () => {
+    let applied: ConfiguredPersona[] = []
+    const options: unknown[] = []
+    const f = makeFixture({ overrides: {
+      appliedPersonas: () => applied, incarnationFor: () => 'same',
+      loadThreadMemory: async key => { f.trail.push(`memory:${key}`) },
+      bringUps: {
+        cancel: () => { throw new Error('unexpected cancellation') }, state: () => undefined,
+        changeCredentials: async () => { throw new Error('unexpected reconnect') },
+        bringUp: async (p, full, opts) => {
+          expect(full).toEqual(applied)
+          expect(opts?.current?.()).toBe(true)
+          options.push(opts)
+          f.trail.push(`controller:${p.key}`)
+          return { outcome: 'up', failures: [] }
+        },
+      },
+    } })
+    applied = [f.a, f.b]
+    const gate = Promise.withResolvers<void>()
+    const held = f.serializer.run(f.b.key, () => gate.promise)
+    const updating = f.lifecycle.updateInPlace(restore(f.b))
+    applied = [f.a, { ...f.b }]
+    gate.resolve()
+    await held
+    await updating
+    expect(f.submitted).toEqual([f.b.key])
+    expect(options).toEqual([{ returnFromRefusal: true, current: expect.any(Function) }])
+    expect(f.trail).toEqual([
+      `destinations.forget:${f.b.key}`, `storageCheck:${f.b.key}`, `memory:${f.b.key}`, `controller:${f.b.key}`, `launch:${f.b.key}`,
+    ])
+    assertNoLeak({ lines: f.lines })
+  })
+
+  test.each(['storage', 'Thread Memory', 'controller completion'] as const)(
+    'replacement at %s fences the remainder of restoration', async boundary => {
+      let applied: ConfiguredPersona[] = [], incarnation = 'first'
+      const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>()
+      let caller: (() => boolean) | undefined
+      const f = makeFixture({ overrides: {
+        appliedPersonas: () => applied, incarnationFor: () => incarnation,
+        storageCheck: p => {
+          f.trail.push(`storage:${p.key}`)
+          if (boundary === 'storage') incarnation = 'second'
+        },
+        loadThreadMemory: async key => {
+          f.trail.push(`memory:${key}`)
+          if (boundary === 'Thread Memory') { entered.resolve(); await release.promise }
+        },
+        bringUps: {
+          cancel: () => {}, state: () => undefined, changeCredentials: async () => ({ kind: 'skipped' }),
+          bringUp: async (p, _full, opts) => {
+            f.trail.push(`controller:${p.key}`)
+            caller = opts?.current
+            entered.resolve()
+            await release.promise
+            return { outcome: 'up', failures: [] }
+          },
+        },
+      } })
+      applied = [f.a, f.b]
+      const updating = f.lifecycle.updateInPlace(restore(f.b))
+      if (boundary !== 'storage') {
+        await entered.promise
+        expect(await settled(updating)).toBe(false)
+        incarnation = 'second'
+        release.resolve()
+      }
+      await updating
+      expect(f.trail).toEqual([
+        `destinations.forget:${f.b.key}`, `storage:${f.b.key}`,
+        ...(boundary === 'storage' ? [] : [`memory:${f.b.key}`]),
+        ...(boundary === 'controller completion' ? [`controller:${f.b.key}`] : []),
+      ])
+      if (caller) expect(caller()).toBe(false)
+      expect(f.lines.some(line => line.includes('up at apply'))).toBe(false)
+      assertNoLeak({ lines: f.lines })
+    },
+  )
+
+  test('shutdown while the restoration closes its old connection prevents fresh checks and a later launch', async () => {
+    const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>()
+    let shuttingDown = false
+    const s = makeControllerStack({
+      overrides: { isShuttingDown: () => shuttingDown },
+      controllerOverrides: {
+        isShuttingDown: () => shuttingDown,
+        connections: {
+          status: key => s.h.manager.status(key),
+          stop: async key => { entered.resolve(); await release.promise; await s.h.manager.stop(key) },
+          bringUp: (p, tokens) => s.h.connections.bringUp(p, tokens),
+        },
+      },
+    })
+    const updating = s.f.lifecycle.updateInPlace(restore(s.b))
+    await entered.promise
+    shuttingDown = true
+    release.resolve()
+    await updating
+    expect(s.h.bringUpCalls).toEqual([])
+    expect(s.h.slack.buildsOf(s.b.key)).toEqual([])
+    expect(s.f.trail).toEqual([`destinations.forget:${s.b.key}`, `storageCheck:${s.b.key}`])
+    expect(s.launches).toEqual([])
+    expect(s.h.clock.pendingCount()).toBe(0)
+  })
+
+  test.each(['Slack stop', 'MCP drop'] as const)('%s rejection still attempts the other refusal release and reports the safe configured cause', async failing => {
+    const attempts: string[] = []
+    const error = failure()
+    const s = makeControllerStack({
+      overrides: { suspendService: key => { attempts.push(`suspend:${key}`) } },
+      controllerOverrides: {
+        connections: {
+          status: key => s.h.manager.status(key), bringUp: (p, tokens) => s.h.connections.bringUp(p, tokens),
+          stop: async key => { attempts.push(`stop:${key}`); if (failing === 'Slack stop') throw error; await s.h.manager.stop(key) },
+        },
+        onLeftUp: createNotUpSessionDropper({
+          drop: async key => { attempts.push(`drop:${key}`); if (failing === 'MCP drop') throw error; return true },
+          log: line => s.h.lines.push(line),
+        }),
+      },
+    })
+    await s.controller.bringUp(s.a, s.h.config!.personas)
+    await s.controller.bringUp(s.b, s.h.config!.personas)
+    const peer = s.h.clientFor(s.a.key)
+    const refused = refusedPersona(s.b)
+    s.h.config!.personas[1] = refused
+    await s.f.lifecycle.updateInPlace(refuse(refused, s.b))
+    expect(attempts).toEqual([`suspend:${s.b.key}`, `stop:${s.b.key}`, `drop:${s.b.key}`])
+    expect(s.controller.state(s.b.key)).toMatchObject({ outcome: 'broken', causes: { agent: { class: PERSONA_AGENT_REFUSED, cause: refused.refusal.message } } })
+    expect(s.h.lines).toContain(agentServiceReleaseFailedLine(s.b, failing === 'Slack stop' ? 'stopping its Slack connection' : 'dropping its MCP session', error))
+    expect(s.f.lines).toContain(personaAgentRefusedLogLine(refused.refusal.message))
+    expect(s.f.trail).toEqual([])
+    expect(s.h.clientFor(s.a.key)).toBe(peer)
+    expect(s.h.clock.pendingCount()).toBe(0)
+    assertNoLeak({ lines: s.h.lines, lifecycle: s.f.lines })
+  })
+
+  test('a held MCP drop completing after restoration logs nothing for the later lifetime', async () => {
+    const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<boolean>()
+    const s = makeControllerStack({ controllerOverrides: {
+      onLeftUp: createNotUpSessionDropper({ drop: () => { entered.resolve(); return release.promise }, log: line => s.h.lines.push(line) }),
+    } })
+    const refused = refusedPersona(s.b)
+    s.h.config!.personas[1] = refused
+    const updating = s.f.lifecycle.updateInPlace(refuse(refused, s.b))
+    await entered.promise
+    s.h.config!.personas[1] = s.b
+    const before = [...s.h.lines]
+    release.resolve(true)
+    await updating
+    expect(s.h.lines).toEqual(before)
+    expect(s.f.lines).toEqual([])
+    expect(s.f.trail).toEqual([])
+  })
+})
+
+// ---------------------------------------------------------------------------
 // The composition: the four per-persona operations and nothing else (no
 // template operation; a confirmed apply never rewrites the template).
 // ---------------------------------------------------------------------------
@@ -4764,6 +4983,7 @@ describe('persona teardown serialization', () => {
     // Publish B before its new bring-up, after the removed old life's teardown started.
     f.applied.push(f.b)
     // B's turn is held: a bring-up for B submitted now waits. A is independent.
+    f.applied.push(f.b)
     const bringUpB = f.lifecycle.bringUp(f.b, applied)
     await f.lifecycle.teardown(f.a)
     await f.lifecycle.bringUp(f.a, applied)

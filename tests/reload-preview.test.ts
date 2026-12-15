@@ -1,4 +1,5 @@
-import { resolvePersonaAgentFolder } from '../src/persona-identity.ts'
+import { requireClaudePersona, makeMultiPersonaConfig, makePersona, refusedPersona, requireSupportedPersona } from './test-helpers/persona-config.ts'
+import { resolvePersonaAgentFolder, personaKey, renderPersonaRef, resolvePersonaTarget } from '../src/persona-identity.ts'
 /**
  * reload-preview.test.ts — Tests for the structured change plan and the
  * pending-change preview in src/reload-plan.ts: `buildChangePlan`, `changePlanCounts`,
@@ -57,9 +58,11 @@ import { join } from 'node:path'
 import { CLAUDE_PROFILE, CODEX_PROFILE, agentProfileFor } from '../src/agent-profiles.ts'
 import { resetClientForTests, setClientForTests } from '../src/agent-director-client.ts'
 import { makeStubCallLog, makeStubClient } from './test-helpers/agent-director-stub.ts'
-import { restoredAgentClause as importFreeRestored, REFUSED_AGENT_KEPT_CLAUSE as importFreeRefused, agentSwitchClause as importFreeSwitch, AGENT_FOLDER_NEXT_LAUNCH_CLAUSE as importFreeFolder, mcpUrlChangeClause as importFreeMcp } from '../src/reload-preview-clauses.ts'
+import { restoredAgentClause as importFreeRestored, REFUSED_AGENT_KEPT_CLAUSE as importFreeRefused, agentSwitchClause as importFreeSwitch, AGENT_FOLDER_NEXT_LAUNCH_CLAUSE as importFreeFolder, mcpUrlChangeClause as importFreeMcp, REVIEW_OMISSION_CLAUSE, REVIEW_FUTURE_CLAUSE, REVIEW_RESET_CLAUSE, REVIEW_RETENTION_CLAUSE } from '../src/reload-preview-clauses.ts'
 import { OPERATOR_PROMPT_FILE_NOT_REGULAR } from '../src/bot-system-prompt.ts'
 import {
+  AGENT_DELIVERY_VALUES,
+  buildPersonaRefusalReason,
   channelModeOf,
   isSupportedPersona,
   missingPersonaAgentReason,
@@ -76,23 +79,26 @@ import {
   type PersonaConfig,
   type PersonaConfigInput,
   type PersonaInput,
+  type AgentDelivery,
+  type PersonaRefusalReason,
 } from '../src/config.ts'
 import type { PersonaBringUpState } from '../src/persona-bringup-controller.ts'
 import type { MembershipReading } from '../src/channel-membership.ts'
 import type { ReviewedChannelEffect } from '../src/shared-channels.ts'
 import { credentialsReadProblem } from '../src/persona-credentials.ts'
 import {
+  escapeCause,
   PERSONA_CONFIG_DIR_UNRESOLVABLE,
   PERSONA_CREDENTIALS_INVALID,
   PERSONA_CREDENTIALS_REFUSED,
   PERSONA_DIRECTORY_MISSING,
   PERSONA_SLACK_UNREACHABLE,
 } from '../src/persona-diagnostics.ts'
-import { REVIEW_OMISSION_CLAUSE, REVIEW_FUTURE_CLAUSE, REVIEW_RESET_CLAUSE, REVIEW_RETENTION_CLAUSE } from '../src/reload-preview-clauses.ts'
-import { renderPersonaRef } from '../src/persona-identity.ts'
+import * as previewClauses from '../src/reload-preview-clauses.ts'
 import type { PersonaBringUpStep } from '../src/persona-start.ts'
 import { applyStepInputs } from '../src/reload-apply.ts'
 import {
+  agentDeliveryChangeClause,
   buildChangePlan,
   agentSwitchClause,
   AGENT_FOLDER_NEXT_LAUNCH_CLAUSE,
@@ -121,6 +127,11 @@ import {
   PENDING_PREVIEW_TITLE,
   PROMPT_NO_INHERITOR_CLAUSE,
   removedLine,
+  restoredAgentDeliveryClause,
+  restoredAgentDeliveryLine,
+  previousRefusalLine,
+  REFUSED_AGENT_CLAUSE,
+  type RefusedPersonaChange,
   type AddedPersonaCause,
   type ChangePlan,
   type ChangePlanCandidate,
@@ -138,7 +149,6 @@ import {
   type ValidChangePlan,
 } from '../src/reload-plan.ts'
 import { assertNoLeak, BOT_TOKEN_PREFIX, fakeToken, LEAK_SENTINEL, makeCredentials } from './test-helpers/credentials.ts'
-import { makeMultiPersonaConfig, makePersona } from './test-helpers/persona-config.ts'
 
 // ---------------------------------------------------------------------------
 // Fixtures
@@ -389,7 +399,7 @@ const inPlaceLineOf = (change: InPlacePersonaChange): string => renderPreviewLin
 const SENTINEL_MODEL = `claude-${LEAK_SENTINEL}`
 
 /** One clause group's own next-launch effect: its changed keys, then the clause `nextLaunchClause` builds. */
-const ownNextLaunchEffect = (settings: NextLaunchSetting[]): string =>
+const ownNextLaunchEffect = (settings: Exclude<NextLaunchSetting, 'agent_delivery'>[]): string =>
   `${settings.join(', ')} changed: ${nextLaunchClause(settings[0]!, 'own')}`
 
 // ---------------------------------------------------------------------------
@@ -565,6 +575,306 @@ describe('destructive modify', () => {
 // ---------------------------------------------------------------------------
 // In place
 // ---------------------------------------------------------------------------
+
+describe('agent_delivery next-Launch preview', () => {
+  test.each([
+    ['typed', 'busy_send', 'persona "bravo" (key=bravo): agent_delivery changed from "typed" to "busy_send": takes effect at its next Launch; the running session keeps its current Agent Delivery until then; its Conversation is kept; claude-slack-channel-bots clean_restart \'bravo\' applies the change at once.'],
+    ['busy_send', 'typed', 'persona "bravo" (key=bravo): agent_delivery changed from "busy_send" to "typed": takes effect at its next Launch; the running session keeps its current Agent Delivery until then; its Conversation is kept; claude-slack-channel-bots clean_restart \'bravo\' applies the change at once.'],
+  ] as const)('%s to %s pins the entire preview line and import-free builder parity', (beforeValue, afterValue, expected) => {
+    const before = baseInput()
+    before.personas[1]!.agent_delivery = beforeValue
+    const after = structuredClone(before)
+    after.personas[1]!.agent_delivery = afterValue
+    const { lines } = previewBetween(parse(before), parse(after))
+    expect(lines).toEqual([header({ inPlace: 1 }), expected])
+    expect(agentDeliveryChangeClause).toBe(previewClauses.agentDeliveryChangeClause)
+    expect(`persona "bravo" (key=bravo): ${agentDeliveryChangeClause(beforeValue, afterValue, "'bravo'")}.`).toBe(expected)
+    expect(lines[1]).not.toContain('starts fresh')
+  })
+
+  test('one counted line per affected Bot in candidate order, escaped once, with no generic clause', () => {
+    const unusual = 'quo\'"te\\bot\n\t\r'
+    const before = baseInput()
+    before.personas[1]!.name = unusual
+    before.personas[1]!.agent_delivery = AGENT_DELIVERY_VALUES[0]
+    const after = structuredClone(before)
+    after.personas[0]!.agent_delivery = AGENT_DELIVERY_VALUES[0]
+    after.personas[1]!.agent_delivery = AGENT_DELIVERY_VALUES[1]
+    after.personas.reverse()
+    const { plan, lines } = previewBetween(parse(before), parse(after))
+    expect(plan.noEffectiveChange).toBe(false)
+    expect(changePlanCounts(plan)).toEqual(counts({ inPlace: 2 }))
+    expect(lines).toEqual([
+      header({ inPlace: 2 }),
+      escapeCause(`persona ${renderPersonaRef(unusual)}: agent_delivery changed from "typed" to "busy_send": takes effect at its next Launch; the running session keeps its current Agent Delivery until then; its Conversation is kept; claude-slack-channel-bots clean_restart ${personaKey(unusual)} applies the change at once.`),
+      `persona ${renderPersonaRef('alpha')}: ${agentDeliveryChangeClause('busy_send', 'typed', "'alpha'")}.`,
+    ])
+    expect(lines.every(line => !/[\r\n\t]/.test(line))).toBe(true)
+    expect(renderPreviewLogLines(plan, PENDING_FILE).slice(1)).toEqual(lines.slice(1).map(line => `[slack] reload-preview: ${line}`))
+  })
+
+  test.each([
+    { name: 'planner', target: "'planner'" },
+    { name: "O'Brien Bot", target: "'O'\\''Brien Bot'" },
+    { name: '--server', target: undefined },
+    { name: '-planner', target: undefined },
+    { name: 'control\n\t\r\u0000bot', target: undefined },
+    { name: 'line\u2028separator', target: undefined },
+    { name: 'tick`bot', target: undefined },
+  ])('a working one-line command target for $name preserves the Bot reference', ({ name, target }) => {
+    const before = baseInput()
+    before.personas[1]!.name = name
+    before.personas[1]!.agent_delivery = 'typed'
+    const after = structuredClone(before)
+    after.personas[1]!.agent_delivery = 'busy_send'
+    const candidate = parse(after)
+    const bot = candidate.personas[1]!
+    const { plan, lines } = previewBetween(parse(before), candidate)
+    const commandTarget = target ?? personaKey(name)
+    expect(lines).toEqual([
+      header({ inPlace: 1 }),
+      escapeCause(`persona ${renderPersonaRef(name)}: ${agentDeliveryChangeClause('typed', 'busy_send', commandTarget)}.`),
+    ])
+    expect(lines[1]).toEndWith(`claude-slack-channel-bots clean_restart ${commandTarget} applies the change at once.`)
+    expect(lines.every(line => !/[\p{Cc}\u2028\u2029]/u.test(line))).toBe(true)
+    expect(renderPreviewLogLines(plan, PENDING_FILE).slice(1)).toEqual(lines.slice(1).map(line => `[slack] reload-preview: ${line}`))
+    const operand = target === undefined ? bot.key : name
+    expect(resolvePersonaTarget(candidate, operand)).toBe(bot)
+    // cleanRestartFormOf is private: its documented named-Bot form accepts
+    // exactly nonempty operands that do not start with '-'.
+    expect(operand.length).toBeGreaterThan(0)
+    expect(operand).not.toStartWith('-')
+  })
+
+  test('same parsed declaration after whitespace, key-order and escaped-spelling rewrites keeps no-effective-change wording', () => {
+    const before = baseInput()
+    before.personas[0]!.agent_delivery = AGENT_DELIVERY_VALUES[0]
+    const rewritten = { ...before, personas: before.personas.map(p => Object.fromEntries(Object.entries(p).reverse())) }
+    const bytes = JSON.stringify(rewritten, null, 4).replace('"typed"', '"t\\u0079ped"')
+    expect(bytes).not.toBe(JSON.stringify(before))
+    expect(previewBetween(parse(before), parse(undefined, bytes)).lines).toEqual([NO_EFFECT_LINE])
+  })
+
+  test('mixed edits retain one Bot reference and each independent Conversation effect', () => {
+    const { plan, lines } = preview(edited(c => {
+      const b = entry(c, 'bravo')
+      b.agent_delivery = AGENT_DELIVERY_VALUES[0]
+      b.channels![1]!.delivery = 'all'
+      b.model = SENTINEL_MODEL
+    }), bravoRotated())
+    expect(changePlanCounts(plan)).toEqual(counts({ inPlace: 1, credentials: 1 }))
+    expect(lines).toEqual([
+      header({ inPlace: 1, credentials: 1 }),
+      'persona "bravo" (key=bravo): delivery changed: applied in place immediately, instance kept; ' +
+        `${ownNextLaunchEffect(['model'])}; ${agentDeliveryChangeClause('busy_send', 'typed', "'bravo'")}; ` +
+        `credentials file ${JSON.stringify(credentialsOf('bravo'))} changed: a new connection opens, then the old one closes, instance kept.`,
+    ])
+  })
+
+  test('added, removed and destructive Bots keep their ordinary precedence without a delivery-change clause', () => {
+    const before = baseInput()
+    before.personas[0]!.agent_delivery = AGENT_DELIVERY_VALUES[0]
+    before.personas[1]!.agent_delivery = AGENT_DELIVERY_VALUES[0]
+    const after = structuredClone(before)
+    after.personas.shift()
+    entry(after, 'bravo').agent_delivery = AGENT_DELIVERY_VALUES[1]
+    entry(after, 'bravo').working_directory = join(root, 'moved')
+    after.personas.push(persona('delta', 'C0D0001', { agent_delivery: AGENT_DELIVERY_VALUES[0] }))
+    const { plan, lines } = previewBetween(parse(before), parse(after))
+    expect(changePlanCounts(plan)).toEqual(counts({ added: 1, removed: 1, destructive: 1 }))
+    expect(lines).toHaveLength(4)
+    expect(lines[1]).toStartWith('DESTRUCTIVE: persona "alpha" (key=alpha) is removed')
+    expect(lines[2]).toStartWith('DESTRUCTIVE: persona "bravo" (key=bravo) working_directory changed')
+    expect(lines[3]).toBe('persona "delta" (key=delta) is added: it will be brought up and launched.')
+    expect(lines.join('\n')).not.toContain('agent_delivery changed from')
+  })
+})
+
+describe('refused agent_delivery previews', () => {
+  // The sole fixed-text pins for these effects. Config owns the reason sentences.
+  const refusalEffect = 'It will be refused and will not run until a valid agent_delivery is added'
+  const keptRefusalEffect = `${refusalEffect}; its session and Conversation are kept`
+  const restoredEffect = (value: AgentDelivery) =>
+    `agent_delivery set to ${JSON.stringify(value)}: applied in place`
+
+  function refusal(key: string, index: number, reason: PersonaRefusalReason = 'agent_delivery_missing'): RefusedPersonaChange {
+    return { ...ref(key, index), reason, reasonText: buildPersonaRefusalReason(reason) }
+  }
+
+  function refuse(config: PersonaConfig, key: string, reason: 'missing' | 'invalid' = 'missing'): void {
+    config.personas = config.personas.map(p => p.key === key ? refusedPersona(requireSupportedPersona(p), reason) : p)
+  }
+
+  /** All public rendered forms agree, including single escaping and the log suffix. */
+  function expectForms(plan: ValidChangePlan, lines: string[]): void {
+    expect(render(plan)).toEqual(lines)
+    expect(renderPreview(plan)).toBe(lines.join('\n'))
+    expect(renderPreviewLogLines(plan, PENDING_FILE)).toEqual(lines.map((line, i) =>
+      `[slack] reload-preview: ${line}${i === 0 ? ` (preview in ${JSON.stringify(PENDING_FILE)})` : ''}`))
+  }
+
+  test('import-free clauses and plan re-exports have one owner', () => {
+    expect(REFUSED_AGENT_CLAUSE).toBe(refusalEffect)
+    expect(previewClauses.REFUSED_AGENT_DELIVERY_KEPT_CLAUSE).toBe(keptRefusalEffect)
+    expect(previewClauses.REFUSED_AGENT_CLAUSE).toBe(REFUSED_AGENT_CLAUSE)
+    expect(previewClauses.REFUSED_AGENT_KEPT_CLAUSE).toBe(REFUSED_AGENT_KEPT_CLAUSE)
+    expect(previewClauses.restoredAgentDeliveryClause).toBe(restoredAgentDeliveryClause)
+  })
+
+  test.each([...AGENT_DELIVERY_VALUES])('restoration to %s pins the validated value and complete line', value => {
+    const before = applied(), after = applied()
+    refuse(before, 'bravo', value === 'typed' ? 'missing' : 'invalid')
+    after.personas[1] = { ...requireClaudePersona(requireSupportedPersona(after.personas[1])), agent_delivery: value }
+    const { plan } = previewBetween(before, after)
+    const line = `persona "bravo" (key=bravo): ${restoredEffect(value)}; ${restoredAgentClause(CLAUDE_PROFILE.agent, CLAUDE_PROFILE.agent)}.`
+    expect(restoredAgentDeliveryClause(value)).toBe(restoredEffect(value))
+    expect(restoredAgentDeliveryLine(ref('bravo', 1), value)).toBe(line)
+    expectForms(plan, [header({ inPlace: 1 }), line])
+  })
+
+  test.each((['claude', 'codex'] as const).flatMap(prior =>
+    (['missing', 'invalid'] as const).flatMap(reason => AGENT_DELIVERY_VALUES.map(value => ({ prior, reason, value }))),
+  ))('$prior through $reason delivery refusal restores $value with conditional Conversation preservation', ({ prior, reason, value }) => {
+    const raw = baseInput()
+    delete raw.personas[1]!.claude_config_dir
+    raw.personas[1]!.agent = prior
+    if (prior === 'codex') delete raw.personas[1]!.agent_delivery
+    const original = parse(raw)
+    raw.personas[1]!.agent = 'claude'
+    if (reason === 'missing') delete raw.personas[1]!.agent_delivery
+    else Object.assign(raw.personas[1]!, { agent_delivery: LEAK_SENTINEL })
+    const refused = parse(raw)
+    expect(previewBetween(original, refused).plan.refused.map(p => p.reason)).toEqual([
+      reason === 'missing' ? 'agent_delivery_missing' : 'agent_delivery_invalid',
+    ])
+    raw.personas[1]!.agent_delivery = value
+    const { plan } = previewBetween(refused, parse(raw))
+    expect(plan.destructive).toEqual([])
+    expectForms(plan, [header({ inPlace: 1 }),
+      `persona "bravo" (key=bravo): ${restoredEffect(value)}; ${restoredAgentClause(CLAUDE_PROFILE.agent, CLAUDE_PROFILE.agent)}.`])
+    expect(renderPreview(plan)).not.toContain('its Conversation is kept')
+    assertNoLeak(renderPreview(plan))
+  })
+
+  test.each(['missing', 'invalid'] as const)('%s refusal pins the safe reason and complete kept-identity line', kind => {
+    const after = applied()
+    refuse(after, 'bravo', kind)
+    const p = refusal('bravo', 1, kind === 'missing' ? 'agent_delivery_missing' : 'agent_delivery_invalid')
+    const line = `persona "bravo" (key=bravo): ${p.reasonText} ${keptRefusalEffect}.`
+    expect(refusedAgentLine(p)).toBe(line)
+    expectForms(previewBetween(applied(), after).plan, [header({ inPlace: 1 }), line])
+  })
+
+  test.each([false, true])('all-refused candidate (reason changed=%s) lists every refusal in candidate order without raw input', changed => {
+    const before = applied()
+    refuse(before, 'alpha')
+    refuse(before, 'bravo', 'invalid')
+    refuse(before, 'charlie', 'invalid')
+    const raw = baseInput()
+    delete (raw.personas[0] as Partial<PersonaInput>).agent_delivery
+    if (changed) Object.assign(raw.personas[0]!, { agent_delivery: fakeToken(BOT_TOKEN_PREFIX, 'new-refusal-kind') })
+    Object.assign(raw.personas[1]!, { agent_delivery: fakeToken(BOT_TOKEN_PREFIX, 'rejected') })
+    Object.assign(raw.personas[2]!, { agent_delivery: { rejected: LEAK_SENTINEL } })
+    raw.personas.reverse()
+    const { plan } = previewBetween(before, parse(raw))
+    const refusals = [refusal('charlie', 0, 'agent_delivery_invalid'), refusal('bravo', 1, 'agent_delivery_invalid'), refusal('alpha', 2, changed ? 'agent_delivery_invalid' : 'agent_delivery_missing')]
+    expect(plan.noEffectiveChange).toBe(!changed)
+    expect(plan.refused).toEqual(refusals)
+    expect(changePlanCounts(plan)).toEqual(counts({ inPlace: changed ? 1 : 0 }))
+    expectForms(plan, [changed ? header({ inPlace: 1 }) : NO_EFFECT_LINE, ...refusals.map(refusedAgentLine)])
+  })
+
+  test('an unrelated file violation still produces INVALID beside refused declarations', () => {
+    const raw = baseInput()
+    delete (raw.personas[0] as Partial<PersonaInput>).agent_delivery
+    Object.assign(raw, { unknown_config_setting: true })
+    let candidate: ChangePlanCandidate
+    try { parse(raw); throw new Error('fixture unexpectedly parsed') }
+    catch (err) {
+      if (!(err instanceof Error) || err.message === 'fixture unexpectedly parsed') throw err
+      candidate = { kind: 'invalid', error: err.message }
+    }
+    const plan = buildChangePlan(applied(), candidate, facts())
+    expect(plan.valid).toBe(false)
+    expect(render(plan)).toEqual([`INVALID: ${candidate.error} Nothing will be applied.`])
+  })
+
+  test('refused addition and destructive new identity have no kept-session promise', () => {
+    const after = edited(c => {
+      entry(c, 'bravo').working_directory = join(root, 'moved')
+      c.personas.push(persona('delta', 'C0D0001'))
+    })
+    refuse(after, 'bravo', 'invalid')
+    refuse(after, 'delta')
+    const { plan } = previewBetween(applied(), after)
+    const destructive = `DESTRUCTIVE: persona "bravo" (key=bravo) working_directory changed to ${JSON.stringify(join(root, 'moved'))}: the old identity will be retired: its session stopped and never resumed. ` +
+      `The new identity is recorded: ${refusal('bravo', 1, 'agent_delivery_invalid').reasonText} ${refusalEffect}.`
+    const addition = `persona "delta" (key=delta) is added: ${refusal('delta', 3).reasonText} ${refusalEffect}.`
+    expect(destructiveLine(bravoDestructive(['working_directory'], { working_directory: join(root, 'moved') }), refusal('bravo', 1, 'agent_delivery_invalid'))).toBe(destructive)
+    expectForms(plan, [header({ destructive: 1, added: 1 }), destructive, addition])
+  })
+
+  test('removed and destructive old refusals follow ordinary retirement lines with no additional counts', () => {
+    const before = applied()
+    refuse(before, 'alpha')
+    refuse(before, 'bravo', 'invalid')
+    const after = edited(c => {
+      c.personas.shift()
+      entry(c, 'bravo').working_directory = join(root, 'moved')
+    })
+    const oldRemoved = refusal('alpha', 0), oldDestructive = refusal('bravo', 1, 'agent_delivery_invalid')
+    const removedInfo = `persona "alpha" (key=alpha): the removed identity was refused: ${oldRemoved.reasonText}`
+    const oldInfo = `persona "bravo" (key=bravo): the old identity was refused: ${oldDestructive.reasonText}`
+    expect(previousRefusalLine(oldRemoved, 'removed')).toBe(removedInfo)
+    expect(previousRefusalLine(oldDestructive, 'old')).toBe(oldInfo)
+    const { plan } = previewBetween(before, after, facts({ queueOpenCount: key => key === 'alpha' ? 3 : 0 }))
+    expectForms(plan, [header({ removed: 1, destructive: 1 }),
+      removedLine({ ...ref('alpha', 0), queueOpenCount: 3 }), removedInfo,
+      destructiveLine(bravoDestructive(['working_directory'], { index: 0, working_directory: join(root, 'moved') })), oldInfo])
+  })
+
+  test('key-changing rename retires the refused old identity and records a refused new identity', () => {
+    const before = applied()
+    refuse(before, 'alpha')
+    const after = edited(c => { entry(c, 'alpha').name = 'renamed' })
+    refuse(after, 'renamed', 'invalid')
+    const p = refusal('renamed', 0, 'agent_delivery_invalid')
+    expectForms(previewBetween(before, after).plan, [header({ removed: 1, added: 1 }),
+      removedLine({ ...ref('alpha', 0), queueOpenCount: 0 }), previousRefusalLine(refusal('alpha', 0), 'removed'),
+      `persona "renamed" (key=renamed) is added: ${p.reasonText} ${REFUSED_AGENT_CLAUSE}.`])
+  })
+
+  test('mixed refusal and other settings share one escaped persona reference in pending and log forms', () => {
+    const name = 'quo"te\\bot\nnext\r\t'
+    const raw = baseInput()
+    raw.personas[1]!.name = name
+    const before = parse(raw)
+    raw.personas[1]!.channels![1]!.delivery = 'all'
+    raw.personas[1]!.model = SENTINEL_MODEL
+    Object.assign(raw.personas[1]!, { agent_delivery: fakeToken(BOT_TOKEN_PREFIX, 'invalid') })
+    raw.personas.reverse()
+    const after = parse(raw)
+    const { plan } = previewBetween(before, after)
+    expectForms(plan, [header({ inPlace: 1 }),
+      `persona ${renderPersonaRef(name)}: delivery changed: applied in place immediately, instance kept; ${ownNextLaunchEffect(['model'])}. ` +
+      `${buildPersonaRefusalReason('agent_delivery_invalid')} ${keptRefusalEffect}.`])
+    expect(renderPreview(plan)).not.toContain('personas[')
+  })
+
+  test.each([false, true])('restoration plus rotated credentials (unusable=%s) uses confirmed content once without reconnect claims', unusable => {
+    const before = applied()
+    refuse(before, 'bravo')
+    const after = edited(c => { entry(c, 'bravo').channels![1]!.delivery = 'all' })
+    const problem = unusable ? credentialsReadProblem({ ok: true, bytes: Buffer.from(JSON.stringify(makeCredentials({ bot_token: undefined }))) }) : undefined
+    if (unusable) expect(problem).toBeDefined()
+    const { plan } = previewBetween(before, after, bravoRotated({ problem }))
+    expectForms(plan, [header({ inPlace: 1, credentials: 1 }),
+      'persona "bravo" (key=bravo): delivery changed: applied in place immediately, instance kept; ' +
+      `${restoredAgentDeliveryClause(requireClaudePersona(requireSupportedPersona(after.personas[1])).agent_delivery)}; ${restoredAgentClause(CLAUDE_PROFILE.agent, CLAUDE_PROFILE.agent)}; ` +
+      `credentials file ${JSON.stringify(credentialsOf('bravo'))} changed: ${problem === undefined ? 'the new content is used for bring-up' : `it cannot be used (${problem})`}.`])
+    expect(renderPreview(plan)).not.toMatch(/old connection|reconnect|new connection opens|personas\[/)
+  })
+})
 
 describe('in-place changes', () => {
   test.each<[InPlaceSetting, (b: PersonaInput) => void]>([
@@ -1010,6 +1320,7 @@ describe('Agent service preview', () => {
     expect(lines.slice(1)).toEqual([
       removedLine(plan.removed[0]!),
       destructiveLine(plan.destructive[0]!),
+      previousRefusalLine(plan.destructive[0]!.previousRefusal!, 'old'),
       'persona "delta" (key=delta) is added: it will be brought up and launched.',
     ])
   })
@@ -1074,13 +1385,14 @@ describe('refused candidate preview forms', () => {
     const { plan, lines } = previewBetween(parse(before), parse(after))
     expect(changePlanCounts(plan)).toEqual(counts({ destructive: 1 }))
     expect(plan.inPlace).toEqual([])
-    expect(lines).toEqual([header({ destructive: 1 }), destructiveLine(plan.destructive[0]!, plan.refused[0])])
+    expect(lines).toEqual([header({ destructive: 1 }), destructiveLine(plan.destructive[0]!, plan.refused[0]),
+      ...(oldAgent === undefined && newAgent === 'claude' ? [previousRefusalLine(plan.destructive[0]!.previousRefusal!, 'old')] : [])])
     expect(lines.join(' ')).not.toContain('agent set to')
     if (newAgent !== 'claude') {
       expect(lines[1]).toBe(
         'DESTRUCTIVE: persona "bravo" (key=bravo) working_directory changed to ' + JSON.stringify(join(root, 'replacement')) +
         ': the old identity will be retired: its session stopped and never resumed. The new identity is recorded: ' +
-        (newAgent === undefined ? missingPersonaAgentReason() : unsupportedPersonaAgentReason()) + ' ' + REFUSED_AGENT_KEPT_CLAUSE + '.',
+        (newAgent === undefined ? missingPersonaAgentReason() : unsupportedPersonaAgentReason()) + ' It will not run until a supported agent is added.',
       )
       expect(lines.join(' ')).not.toContain('brought up fresh')
     }
@@ -1096,7 +1408,8 @@ describe('refused candidate preview forms', () => {
     expect(plan.removed[0]!.queueOpenCount).toBe(2)
     expect(lines).toEqual([
       header({ added: 1, removed: 1 }), removedLine(plan.removed[0]!),
-      'persona "delta" (key=delta) is added: ' + missingPersonaAgentReason() + ' ' + REFUSED_AGENT_KEPT_CLAUSE + '.',
+      previousRefusalLine(plan.removed[0]!.previousRefusal!, 'removed'),
+      'persona "delta" (key=delta) is added: ' + missingPersonaAgentReason() + ' It will not run until a supported agent is added.',
     ])
     expect(lines.join(' ')).not.toContain('launched')
   })
@@ -1340,7 +1653,7 @@ describe('next-launch changes', () => {
     expect(() => nextLaunchClause('model' as 'claude_config_dir', 'top-level')).toThrow()
   })
 
-  test.each<[string, NextLaunchSetting[], (b: PersonaInput) => void, (b: PersonaInput) => void]>([
+  test.each<[string, Array<'model' | 'effort'>, (b: PersonaInput) => void, (b: PersonaInput) => void]>([
     ['adding model', ['model'], () => {}, (b) => (b.model = SENTINEL_MODEL)],
     ['removing model', ['model'], (b) => (b.model = SENTINEL_MODEL), () => {}],
     ['changing model', ['model'], (b) => (b.model = 'opus'), (b) => (b.model = SENTINEL_MODEL)],
@@ -1971,7 +2284,7 @@ describe('a changed claude_config_dir that cannot be resolved warns, as an added
     )
   })
 
-  const modelEffortChanges: [NextLaunchSetting[], (b: PersonaInput) => void][] = [
+  const modelEffortChanges: [Array<'model' | 'effort'>, (b: PersonaInput) => void][] = [
     [['model'], (b) => (b.model = SENTINEL_MODEL)],
     [['effort'], (b) => (b.effort = 'high')],
     [
@@ -2741,8 +3054,8 @@ describe('Codex configuration previews', () => {
       `its running session is kept until then; clean_restart ${bot.key} applies it at once; ` +
       `that launch starts a new conversation on "${newAgent}", and the earlier conversation is not resumed, even after switching back`
     expect(agentSwitchClause(oldAgent, newAgent, bot.key)).toBe(clause)
-    expect(plan.nextLaunch[0]!.own).toEqual(['agent'])
-    expect(lines).toEqual([header({ inPlace: 1 }), `persona ${renderPersonaRef(bot.name, bot.key)}: ${clause}.`])
+    expect(plan.nextLaunch[0]!.own).toEqual(['agent', 'agent_delivery'])
+    expect(lines).toEqual([header({ inPlace: 1 }), `persona ${renderPersonaRef(bot.name, bot.key)}: ${clause}; agent_delivery ${toCodex ? 'removed' : 'set to "busy_send"'}: takes effect with the agent switch.`])
   })
 
   test.each([
@@ -3525,10 +3838,12 @@ describe('a combined edit', () => {
     const spies = (['log', 'error', 'warn', 'info', 'debug'] as const).map((m) => spyOn(console, m))
     const before = readdirSync(root, { recursive: true })
     const appliedConfig = applied()
+    appliedConfig.personas[1] = refusedPersona(requireSupportedPersona(appliedConfig.personas[1]))
     const snapshot = structuredClone(appliedConfig)
     const candidate = edited((c) => {
       c.personas.splice(0, 1)
       entry(c, 'bravo').append_system_prompt_file = promptFile
+      delete (entry(c, 'charlie') as Partial<PersonaInput>).agent_delivery
     })
     const candidateSnapshot = structuredClone(candidate)
     try {
@@ -3742,5 +4057,22 @@ describe('buildChangePlan calculates current and reviewed channel projections', 
     if (!plan.valid) throw new Error('expected valid review')
     expect(plan.sharedReview).toEqual({ generation: 4, channels: [{ ...effect, ...expected }] })
     render(plan)
+  })
+})
+
+
+describe('busy_send_timing preview', () => {
+  test.each(['after_turn', 'next_step'] as const)('%s takes effect only at next Launch and keeps the Conversation', timing => {
+    const before = applied(), after = parse(baseInput())
+    before.personas[1]!.busy_send_timing = timing === 'after_turn' ? 'next_step' : 'after_turn'
+    after.personas[1]!.busy_send_timing = timing
+    const plan = buildChangePlan(before, valid(after), facts())
+    expect(plan.valid).toBe(true)
+    expect(render(plan)).toContain('persona "bravo" (key=bravo): busy_send_timing changed: takes effect at its next Launch (fresh start or resume); the running session keeps its current Busy Send timing until then; its Conversation is kept.')
+  })
+  test('explicit next_step is equivalent to the absent default', () => {
+    const before = applied(), after = parse(baseInput())
+    after.personas[1]!.busy_send_timing = 'next_step'
+    expect(buildChangePlan(before, valid(after), facts())).toMatchObject({ noEffectiveChange: true })
   })
 })

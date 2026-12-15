@@ -1,24 +1,281 @@
-import { observeRunningAgentRow } from '../src/running-agent.ts'
-import { setPersonaEligibilityQuery, OWN_ROW_READ_SKIPPED, OWN_ROW_STATUS_SKIPPED } from '../src/session-manager.ts'
-import { isSupportedPersona } from '../src/config.ts'
-import { _resetRunningAgents, runningAgentOf, recordRunningAgentLaunch, type RunningAgentRowObservation } from '../src/running-agent.ts'
-import { refreshDeliveryTranscript } from '../src/session-manager.ts'
+import { observeRunningAgentRow, _resetRunningAgents, runningAgentOf, recordRunningAgentLaunch, type RunningAgentRowObservation } from '../src/running-agent.ts'
+import { setPersonaEligibilityQuery, OWN_ROW_READ_SKIPPED, OWN_ROW_STATUS_SKIPPED, refreshDeliveryTranscript, AGENT_SWITCH_WHY, MCP_URL_DIFFER_WHY, REUSE_SWITCH_HISTORY_CLAUSE, foldRowReading, inspectPersonaUpgrade, mcpUrlDiffers, orderRowReadings, pendingRowComparisonFor, type BotMcpUrlComparisonContext, configDirHoldFailedLine, configDirUnresolvedDuringLaunchLine, undecidedPendingRowLine, latchRecheckConfigDirLine, LAUNCH_CALL_END_LAUNCH_TIMEOUT, recoverDeliveryGone, setDeliveryPersonaLookup, setSystemPromptPreparer, _resetConfigDirFs, _resetConfiguredPersonaQuery, _resetFindMissingMemo, _resetInFlightLaunches, _resetLiveRowSequenceRegistry, _resetNotConnectedEpisodes, _resetNow, _resetSpawnHomeDir, _resetWaitForWaitingTimeoutMs, _setConfigDirFs, _setFindMissingMemoTtlMs, _setNow, _setSpawnHomeDir, _setWaitForWaitingTimeoutMs, AGENT_DIRECTOR_LIVE_STATES, buildLiveRowSequenceDeps, bypassingFindMissingSweep, cancelWorkingRowWait, CARRIED_DEAD_EVIDENCE_NONE, carriedDeadEvidenceOf, checkLaunchConfigDir, checkPromptRowDeferral, compareRowToPersona, ConfigDirUnresolvableError, DEAD_EVIDENCE_NONE, DEAD_EVIDENCE_READ_BY_COLLISION_GET, DEAD_EVIDENCE_READ_BY_PATH, DEAD_EVIDENCE_READ_BY_POST_SWEEP_GET, DEAD_EVIDENCE_READ_BY_PROMPT_ROW_REREAD, DEAD_EVIDENCE_VOIDED_BY_RESUME_NOT_FOUND, DEAD_EVIDENCE_VOIDED_BY_RETIRED_KEY_FIRST_LAUNCH, DEAD_EVIDENCE_VOIDED_BY_REUSE_COLLISION_RERUN, DEAD_EVIDENCE_VOIDED_BY_ROW_NOT_INTERACTIVE, DEAD_SESSION_CAUSE_PROMPT_ROW_LADDER_GONE, DEAD_SESSION_CAUSE_ROW_ABSENT, DEAD_SESSION_CAUSE_ROW_NOT_INTERACTIVE, DEAD_SESSION_CAUSE_ROW_READ_FINISHED, DEAD_SESSION_CAUSE_TMUX_GONE, DEAD_SESSION_CAUSES, deadEvidenceReadByCause, deadEvidenceVoidedLine, deadEvidenceVoidingRead, deadSessionRouteLine, decideNotResumable, describeDeadEvidence, describePersonaRowReread, ESCALATE_DEAD_EVIDENCE, ESCALATE_DEAD_ROW_ABSENT_AT_PANE_READ, ESCALATE_DEAD_VERDICTS, escalateDeadSweepLine, escalateDeadVerdictOfCause, FIND_MISSING_LATCHED, FIND_MISSING_MEMO_TTL_MS, FIND_MISSING_REFUSED, FIND_MISSING_ROW_JUDGED_ALIVE, FIND_MISSING_ROW_LEFT_LIVE, FIND_MISSING_ROW_MARKED_MISSING, FIND_MISSING_ROW_NOT_JUDGED, findMissingRunReadName, forgetNotConnectedEpisode, handleDeliveryKeyError, handleDeliveryReadError, isDeadEvidence, isLaunchInFlight, isLiveRowSequenceRunning, joinedLaunchDropsDeadEvidenceLine, JSONL_DIAGNOSIS_INCONCLUSIVE_ENTRY_CLASS, JSONL_DIAGNOSIS_REUSE_WORDING, KILL_CONTEXT_TEARDOWN, killPersonaInstance, killPersonaInstanceForTeardown, LAUNCH_VERB_RESUME, LAUNCH_VERB_REUSE_SPAWN, LAUNCH_VERB_SPAWN, launchForLiveRowSequence, launchSession, LIVE_ROW_START_NOT_INSTALLED, lostRaceOutcome, NOT_RESUMABLE_LATCHED, NOT_RESUMABLE_LOST_RACE, NOT_RESUMABLE_PENDING, NOT_RESUMABLE_PENDING_OUTCOME, NOT_RESUMABLE_SEQUENCE, notifyDisconnectedWithAutoRestartDisabled, notifyPersonaNotConnected, notifyRestartCapReached, notifySpawnFailure, notResumableSequenceOutcome, ORPHAN_CLEANUP_LIST_FAILED_LABEL, OWN_ROW_READ_ABSENT, OWN_ROW_READ_ROW, OWN_ROW_STATUS_ABSENT, OWN_ROW_STATUS_LATCHED, OWN_ROW_STATUS_REFUSED, OWN_ROW_STATUS_STATE, personaConfigDirLabelValue, plainSpawnCollisionLine, PRE_TRUST_LOG_PREFIX, preTrustLogLine, PROMPT_ROW_STATES, PROMPT_ROW_SWEEP_AFTER_MS, promptRowLadderAfterSweepLine, promptRowLadderLatchedLine, promptRowLadderNoActionLine, promptRowLadderNoPaneLine, promptRowLadderStoppingLine, readFindMissingRow, readPersonaOwnRow, readPersonaOwnRowStatus, readPersonaRowState, reconcileOrphans, RECONNECT_NOT_THIS_LAUNCH_NOTE, reconnectConflictLine, reconnectGoneLine, reconnectInvalidFlagsLine, reconnectLatchedLine, reconnectMcp, reconnectMcpWithCause, reconnectNotInteractiveLine, reconnectRowAbsentLine, reconnectStartLine, reconnectTransientLine, reconnectUnusableNameLine, REPLACE_REREAD_FINISHED_OUTCOME, REPLACE_REREAD_PENDING_OUTCOME, REPLACE_REREAD_REFUSED_OUTCOME, replaceRereadLine, resumeNotFoundSpawnLine, ROW_REREAD_FINISHED, ROW_REREAD_LATCHED, ROW_REREAD_LIVE, ROW_REREAD_PENDING, ROW_REREAD_REFUSED, ROW_REREAD_UNKNOWN, SEQUENCE_NOT_RESUMABLE_LOST_RACE_OUTCOME, sequenceLaunchAtCapLine, setConfigDirUnresolvableHook, setConfiguredPersonaQuery, setConflictLatch, setKillFailureAlerts, setSessionNotifier, SPAWN_CAP_REACHED_REMEDIATION, SPAWN_FAILURE_DEFAULT_REMEDIATION, SPAWN_NOT_FOUND_REMEDIATION, spawnFailureNoticeText, spawnForPersona, spawnNotResumableLine, startLiveRowSequence, STARTUP_ERROR_SPAWN_FAILED, startupSessionManager, stopLiveRowSequence, sweepDeadTmuxChannel, transientReconnectLine, WAIT_OUTCOME_LATCHED, waitEndedDisconnectedLine, waitEndedOnStateReport, waitForWaitingAndReconnect, waitForWaitingAndReconnectWithCause, waitPollStatusErrorLine, waitRowAbsentLine, waitRowFinishedLine, waitTimedOutUnreadReport, whenLaunchSettled, type CarriedDeadEvidence, type ConfigDirUnresolvableHook, type DeadEvidenceSource, type DeadSessionCause, type FindMissingRowReading, type LaunchVerb, type NotConnectedNotice, type OwnRowReadSite, type PersonaRowReread, type PersonaTeardownKillResult, type ReconnectResult, type SessionConflictLatch, type SpawnPersonaResult, type StartupPersonaOutcome, ORPHAN_CLEANUP_READ_FAILED_LABEL, startSweepHoldUnavailableLine, startSweepReadFailedLine, setOldLifeHolds, _forceResumeForPersona, _forceReuseSpawnForPersona, _resetInvalidFlagsHold, _resetOldLifeHolds, _resetOldLifeWaitBindings, _resetRetiredKeyStore, abortKillOwnStuckLaunch, buildOldLifeWaitDeps, buildPendingRowRuleDeps, COLLISION_GET_SITE, createOldLifeHoldEndRetry, createOldLifeWaitRecord, ensureOldLifeWait, forgetLaunchCalls, isCscbOwnLaunch, isOldLifeWaitRunningFor, isOwnRowOldLifeHeld, isSequenceOrOldLifeWaitRunning, JSONL_NO_CANDIDATES_TEXT, jsonlCandidatesInconclusiveNoticeText, jsonlCandidatesText, ladderRuleRetryingLine, LATCH_RECHECK_AT_CAP, LATCH_RECHECK_OBSERVER_FAILED, LATCH_RECHECK_STATUS_READ_SITE, latchedElsewhereDuringCallLine, latchedLaunchSkipLine, latchEntryQueryFailedLine, latchRecheckAtCapLine, latchRecheckNotUpLine, latchRecheckObserverFailedLine, LAUNCH_CALL_END_RETURNED, launchCallWindowOf, launchMetSendKeysNotInteractive, launchUnavailableFormText, LIVE_ROW_START_HELD, liveRowSequenceGate, NOT_LAUNCHED_FOR_SHUTDOWN, OLD_LIFE_HOLD_ARM_SKIPPED, OLD_LIFE_HOLD_END_NOT_RETRIED_HELD, OLD_LIFE_HOLD_END_NOT_RETRIED_LATCHED, OLD_LIFE_HOLD_END_NOT_RETRIED_NOT_APPLIED, OLD_LIFE_HOLD_END_NOT_RETRIED_NOT_UP, OLD_LIFE_HOLD_END_RETRY_FAILED_PREFIX, OLD_LIFE_HOLD_SKIPPED_TIMER_PHRASE, OLD_LIFE_WAIT_START_NOT_HELD, OLD_LIFE_WAIT_STOP_CAUSE_SHUTDOWN, OLD_LIFE_WAIT_STOP_CAUSE_TEARDOWN, OLD_LIFE_WAIT_STOP_CAUSE_UNKNOWN, oldLifeHeldDirectory, oldLifeHoldEndRetryLine, oldLifeHoldLaunchLine, oldLifeHoldStep, oldLifeWaitNotAppliedLine, oldLifeWaitNotStartedLine, oldLifeWaitRefusalLine, ownLaunchRecordOf, PERSONA_KILL_STOP_CAUSE_GENERIC, PERSONA_KILL_STOP_CAUSE_NOT_UP, PERSONA_KILL_STOP_CAUSE_RECHECK, PERSONA_KILL_STOP_CAUSE_SHUTDOWN, personaKillStoppedNoAlertsLine, personaRetryBlockCause, raisePersonaKillFailureAlert, reconnectHeldLine, recordSendKeysNotInteractive, retiredKeyReadingOf, REUSE_RECORDED_SINCE_GENERATION_UNREADABLE, REUSE_RECORDED_SINCE_NOT_RECORDED_AT_START, REUSE_RECORDED_SINCE_RECORDED_AGAIN, reuseInvalidFlagsHeldLine, reuseRecordedInFlightLine, reuseSpawnForPersona, runLatchRecheckRound, setInvalidFlagsHold, setLiveRowSequenceRegistry, setPersonaKillKeepGoingQuery, setRetiredKeyStore, setStuckLaunchEpisodes, SPAWN_ACTION_FRESH_RETIRED, SPAWN_ACTION_RETRYING, START_SWEEP_KILL_STATUS_SITE, START_VALUES_DIFFER_WHY, TAG_UPGRADE_WHY, UNREPORTED_RESUME_FALLBACK_AFTER, unreportedResumeFallbackLine, START_SWEEP_KILL_STOP_RECHECK, START_SWEEP_KILL_STOP_SHUTDOWN, START_SWEEP_LIST_SITE, START_SWEEP_SHUTDOWN_STOP_LINE, startLaunchNotStartedForShutdownLine, startStuckLaunchAbortSequence, startSweepKillFailedEntry, startSweepKillSucceededLine, startSweepLatchedFromOwnRowLine, startSweepLatchedLine, startSweepOutageNotRaisedLine, startSweepPostKillFailedLine, startSweepPostKillLine, startSweepStoppedKillLine, startSweepSummaryLine, startSweepSweepingRowLine, startupSummaryEnding, startupSummaryLine, TEARDOWN_KILL_STATUS_SITE, thisLaunchRowOf, type ForcedLaunchOutcome, type JsonlCandidate, type LatchRecheckRoundDeps, type OldLifeHoldWaitStart, type OrphanReconcileResult, type OwnLaunchRecord, type PersonaKillKeepGoingQuery, type ReuseRecordedSince, setSubmissionInputServices } from '../src/session-manager.ts'
+import { isSupportedPersona, MCP_SERVER_NAME, resolvePersonaConfig, resolveRealPath, resolveServerStateDir, type Persona, type PersonaConfig } from '../src/config.ts'
 import { CLAUDE_PROFILE, CODEX_PROFILE, ROW_AGENT_DIFFERENT, ROW_AGENT_MATCH, ROW_AGENT_UNREADABLE, agentProfileFor, type SupportedAgent } from '../src/agent-profiles.ts'
-import { AGENT_SWITCH_WHY, MCP_URL_DIFFER_WHY, REUSE_SWITCH_HISTORY_CLAUSE, foldRowReading, inspectPersonaUpgrade, mcpUrlDiffers, orderRowReadings, pendingRowComparisonFor, type BotMcpUrlComparisonContext } from '../src/session-manager.ts'
-import { agentSwitchFreshStartLine, agentUnreadableDeferLine, mcpUrlFreshStartLine } from '../src/live-row-sequence.ts'
+import { agentSwitchFreshStartLine, agentUnreadableDeferLine, mcpUrlFreshStartLine, createLiveRowSequenceStop, LIVE_ROW_ARM_ENDED, LIVE_ROW_ARM_LOST_RACE, LIVE_ROW_LAUNCH_ANSWER_LAUNCHED, LIVE_ROW_LAUNCH_REASON_KEEPS_CONVERSATION, LIVE_ROW_LAUNCH_REASON_RETIRED_KEY, LIVE_ROW_LAUNCH_RESUME, LIVE_ROW_LAUNCH_REUSE, LIVE_ROW_NOT_LAUNCHED_CAPPED, LIVE_ROW_NOT_LAUNCHED_NOT_APPLIED, LIVE_ROW_NOT_LAUNCHED_NOT_RESUMABLE, LIVE_ROW_NOT_LAUNCHED_REUSE_COLLISION, LIVE_ROW_NOT_LAUNCHED_SPAWN_COLLISION, LIVE_ROW_NOT_LAUNCHED_STOPPED, LIVE_ROW_OUTCOME_ABORTED, LIVE_ROW_OUTCOME_LAUNCHED, LIVE_ROW_OUTCOME_NOT_LAUNCHED, LIVE_ROW_OUTCOME_STOPPED, LIVE_ROW_READ_LATCHED, LIVE_ROW_READ_ROW, LIVE_ROW_RUN_LEFT_LIVE, LIVE_ROW_SEQUENCE_LOG_PREFIX, LIVE_ROW_SEQUENCE_NO_ROW, LIVE_ROW_START_STARTED, LIVE_ROW_STOP_LATCHED, LIVE_ROW_STOP_NOT_UP, LIVE_ROW_STOP_SHUTDOWN, LIVE_ROW_STOP_TEARDOWN, freshStartLine, liveRowSequenceStartLine, liveRowStopCauseText, runLiveRowSequence, type LiveRowSequenceLaunchKind, type LiveRowSequenceRequest, type RetiredKeyAttemptStart, LIVE_ROW_SEQUENCE_ENTRY_GET, LIVE_ROW_START_ALREADY_RUNNING, LIVE_ROW_START_CLOSED, type LiveRowSequenceRegistry, LIVE_ROW_READ_REFUSED, LIVE_ROW_RUN_MARKED_MISSING } from '../src/live-row-sequence.ts'
 import { BOT_MCP_URL_LABEL_KEY, botMcpUrl, botMcpUrlLabelValue } from '../src/bot-mcp-url.ts'
 import { botSystemPromptPath, createLaunchPromptPreparer } from '../src/bot-system-prompt.ts'
-import { personaPromptFilePath } from '../src/persona-identity.ts'
-import { configDirHoldFailedLine, configDirUnresolvedDuringLaunchLine, undecidedPendingRowLine, latchRecheckConfigDirLine } from '../src/session-manager.ts'
-import { refusePersona } from './test-helpers/persona-config.ts'
-import { requireSupportedPersona } from './test-helpers/persona-config.ts'
+import { personaPromptFilePath, configDirLabelValue, EFFORT_LABEL_KEY, MODEL_LABEL_KEY, PERSONA_INSTANCE_ID_PREFIX, personaInstanceId, personaKey, personaSpawnEnv, personaTmuxSessionName, PROMPT_SUGGESTION_OFF_ENV, renderPersonaRef, SERVICE_LABEL, startValueLabels, type StartLabelKey } from '../src/persona-identity.ts'
+import { refusePersona, requireSupportedPersona, refusedPersona, makeMultiPersonaConfig, makePersonaConfigInput, makeStandInPersonaConfig } from './test-helpers/persona-config.ts'
+import { confirmedPendingReads } from './test-helpers/confirmed-pending-reads.ts'
+import { createBusySendTimingStore, setBusySendTimingStore, launchedBusySendTiming } from '../src/busy-send-timing.ts'
+import { errDeliveryMissing, errDeliveryUnsupported, errDialogMaybeOpen, type ConflictCase as StubConflictCase, type StubDeleteParams, type StubKillResult, type StubSpawnResult, cannedErr, cannedFindMissing, cannedGetResult, cannedKillResult, cannedListRow, cannedOk, cannedPermissionRequest, cannedSpawnResult, cannedStatusResult, errCallTimeout, errConfigMalformed, errCwdNotADirectory, errCwdNotFound, errGeneric, errInstanceIdCollision, errInternal, errInvalidFlags, errJsonlMissing, errJsonlNeverWritten, errNoSessionId, errSchemaMismatch, errSendKeysWhileRelayed, errSpawnNotFound, errSpawnNotInteractive, errSpawnNotInteractiveLeftover, errSpawnNotInteractiveNoLaunchStart, errSpawnNotResumable, errSystemInstallDisappeared, errSystemInstallNotFound, errTmuxCaptureFailed, errTmuxKillFailed, errTmuxNotAvailable, errTmuxNotAvailableDifferentServer, errTmuxNotAvailableNewRowEnded, errTmuxSendKeys, errTmuxSessionConflict, errTmuxSessionCreate, errTmuxSessionCreateStaysPending, errTmuxUnresponsive, errTmuxUnresponsiveAfterDuplicateSession, errUnknownErrorName, errUnusableName, holdFindMissing, holdSpawns, KILL_FAILED_DESCRIPTIONS, makeStubCallLog, makeStubClient, makeStubResolveSystemBinary, nonLatchingNotes, PRE_TRUST_VALUES, provenanceNote, RESTORE_SENTENCES, SAMPLE_LAUNCH_START_DEFAULT, SAMPLE_LAUNCH_START_FRACTIONAL, SAMPLE_LAUNCH_START_NONE, SAMPLE_LAUNCH_START_WHOLE, STUB_INSTANCE_ID, STUB_TMUX_SESSION_NAME, stubCallCount, UNAVAILABLE_FORMS, unavailableForms, unknownNote, UNUSABLE_NAME_FAULTS, withRestoreSentence, type CannedGetResult, type CannedResponse, type CannedRowPersona, type FindMissingRowPlacement, type PersonaGetResultOverrides, type StubClient, type StubClientOptions, type StubResolveSystemBinaryOutcome, errSpawnNotPausable as errConditionalPause } from './test-helpers/agent-director-stub.ts'
+import { deliveryLaunchFailureNameOf, AD_ERROR_CLASS_CONFIG, AD_ERROR_CLASS_CONFLICT, AD_ERROR_CLASS_ENVIRONMENT, AD_ERROR_CLASS_UNAVAILABLE, AD_ERROR_CLASS_UNCLASSIFIED, AD_ERROR_CLASS_UNUSABLE_NAME, classifyAdError, describeAdErrorClassification, describeAdFailureForLog, describeAgentDirectorFailure, killFailedDescriptionOf, LAUNCH_TIMEOUT_FORM_CALL_TIMEOUT, LAUNCH_TIMEOUT_FORM_TMUX_UNRESPONSIVE, type AdErrorClass, type LaunchTimeoutForm } from '../src/ad-error-class.ts'
+import { OLD_LIFE_HOLD_CAUSE_APPLY_STEP_1, loadRetiredKeyStore, OLD_LIFE_HOLD_CAUSE_START_SWEEP_KILL, OLD_LIFE_HOLD_CAUSE_START_SWEEP_LISTING, OLD_LIFE_HOLD_END_FIND_MISSING_IDS, OLD_LIFE_HOLD_END_READ_ENDED, OLD_LIFE_HOLD_END_READ_MISSING, OLD_LIFE_HOLD_LOG_PREFIX, oldLifeHoldBeganLine, oldLifeHoldEndedLine, RETIRED_KEY_CAUSE_ABSENT_AT_START, RETIRED_KEY_CAUSE_REMOVED, RETIRED_KEYS_LOG_PREFIX, RETIRED_KEYS_WRITTEN, type OldLifeHold, type OldLifeHoldEndReason, createOldLifeHoldSet } from '../src/retired-keys.ts'
+import { OLD_LIFE_WAIT_SITE } from '../src/old-life-wait.ts'
+import * as personaService from '../src/session-manager.ts'
+
+describe('persona service eligibility composition', () => {
+  test.each([
+    { label: 'supported', supported: true, configured: true, expected: true },
+    { label: 'supported without configured identity', supported: true, configured: false, expected: true },
+    { label: 'refused', supported: false, configured: true, expected: false },
+    { label: 'removed', supported: false, configured: false, expected: true },
+    { label: 'supported short-circuits a throwing configured source', supported: true, configured: 'throws', expected: true },
+    { label: 'throwing supported source', supported: 'throws', configured: true, expected: 'throws' },
+    { label: 'unsupported with throwing configured source', supported: false, configured: 'throws', expected: 'throws' },
+  ] as const)('$label', ({ supported, configured, expected }) => {
+    const failure = new Error('service source unavailable'), calls: string[] = []
+    const query = personaService.personaServiceEligibility(key => {
+      calls.push(`supported:${key}`)
+      if (supported === 'throws') throw failure
+      return supported
+    }, key => {
+      calls.push(`configured:${key}`)
+      if (configured === 'throws') throw failure
+      return configured
+    })
+    if (expected === 'throws') expect(() => query('P')).toThrow(failure)
+    else expect(query('P')).toBe(expected)
+    expect(calls).toEqual(supported === true || supported === 'throws' ? ['supported:P'] : ['supported:P', 'configured:P'])
+  })
+})
+
+describe('Refused Bot service boundaries', () => {
+  afterEach(recoveryAfterEach)
+  const routes: Array<[string, (h: RecoveryHarness, p: string, stale: Persona) => Promise<unknown>]> = [
+    ['get', (_h, p) => readPersonaOwnRow(p, STATUS_READ_SITE)],
+    ['status', (_h, p) => readPersonaOwnRowStatus(p, STATUS_READ_SITE)],
+    ['pane', (_h, p) => personaService.readPersonaOwnPane(p, { nLines: 1, lastRead: WAITING_READ, site: 'refused test' })],
+    ['spawn', (h, _p, stale) => spawnForPersona(stale, h.config)],
+    ['restart launch', (h, p) => launchSession(p, h.config)],
+    ['forced resume', (h, _p, stale) => personaService._forceResumeForPersona(stale, h.config)],
+    ['forced reuse', (h, _p, stale) => personaService._forceReuseSpawnForPersona(stale, h.config)],
+    ['reconnect', (_h, p) => reconnectMcpWithCause(p, WAITING_READ)],
+    ['working-row wait', (h, p) => waitForWaitingAndReconnect(p, h.config)],
+    ['pending step', (_h, _p, stale) => personaService.readAndStepPendingRow(stale)],
+    ['retry row', (_h, p) => readPersonaRowState(p)],
+    ['attempt kill', (_h, p) => killPersonaInstance(p, { context: 'attempt' })],
+  ]
+  test.each(routes)('%s makes no service call or retry for a refused entry, even with a retained supported snapshot', async (_label, run) => {
+    const { h, p, b } = buildRecoveryCase()
+    const stale = harnessPersona(h, p)
+    h.config.personas[0] = refusedPersona(stale)
+    const row = harnessRow(h, stale, { state: 'waiting' })
+    h.script({ getResult: row })
+    const timers = h.clock.pendingCount()
+    await run(h, p, stale)
+    expect(stubCallCount(h.stub.calls)).toBe(0)
+    expect(h.clock.pendingCount()).toBe(timers)
+    expect(h.latch.isLatched(p)).toBe(false)
+    expect([h.notices, h.outageNotices, h.episodeNotices, h.capReached, h.attempts, h.triggers]).toEqual([[], [], [], [], [], []])
+    expect(await readPersonaOwnRow(p, STATUS_READ_SITE)).toEqual({ kind: 'skipped' })
+    expect(await readPersonaOwnRowStatus(p, STATUS_READ_SITE)).toEqual({ kind: 'skipped' })
+    expect((await h.launch(b)).action).toBe('spawned')
+    expect(h.stub.calls.spawnCalls.map(call => call.instance_id)).toEqual([personaInstanceId(b)])
+  })
+
+  test.each(['success', 'rejection'] as const)('an own get settling after refusal (%s) is skipped without observation, accounting or retries', async ending => {
+    const { h, p } = buildRecoveryCase()
+    const stale = harnessPersona(h, p)
+    recordFailure(p)
+    preSetAllFlags(p)
+    const before = { failures: getFailureCount(p), flags: [...getOutageFlags(p)], notices: [...h.outageNotices] }
+    const held = Promise.withResolvers<CannedGetResult>(), entered = Promise.withResolvers<void>()
+    const get = spyOn(h.stub.client, 'get').mockImplementation(params => {
+      h.stub.calls.getCalls.push(params); entered.resolve(); return held.promise
+    })
+    const reading = readPersonaOwnRow(p, STATUS_READ_SITE)
+    await entered.promise
+    h.config.personas[0] = refusedPersona(stale)
+    if (ending === 'success') held.resolve(harnessRow(h, stale, { state: 'ended' }))
+    else held.reject(errTmuxUnresponsive('get'))
+    try { expect(await reading).toEqual({ kind: 'skipped' }) } finally { get.mockRestore() }
+    expect(h.stub.calls.getCalls).toEqual([{ instance_id: personaInstanceId(p) }])
+    expect({ failures: getFailureCount(p), flags: [...getOutageFlags(p)], notices: h.outageNotices }).toEqual(before)
+    expect([h.notices, h.episodeNotices, h.capReached, h.attempts, h.triggers]).toEqual([[], [], [], [], []])
+    expect(h.latch.isLatched(p)).toBe(false)
+    expect(h.clock.pendingCount()).toBe(0)
+  })
+
+  test('the start sweep retains refused and protected stray holds while ending an eligible peer hold', async () => {
+    const { h, p, b } = buildRecoveryCase()
+    const own = listed(h, p), stray = listed(h, p, { instance_id: `${personaInstanceId(p)}_old` }), peer = listed(h, b, { cwd: h.home })
+    const unheld = listed(h, p, { instance_id: `${personaInstanceId(p)}_unheld` })
+    h.retireKey(p)
+    for (const row of [own, stray, peer]) h.beginOldLifeHold({ instanceId: row.instance_id, oldKey: row === own ? p : row === peer ? b : row.instance_id, directory: row.cwd, cause: OLD_LIFE_HOLD_CAUSE_APPLY_STEP_1 })
+    const bytes = readFileSync(h.retiredKeys.path), held = h.oldLifeHolds.snapshot()
+    preSetAllFlags(p)
+    const flags = [...getOutageFlags(p)], outageNotices = [...h.outageNotices]
+    h.config.personas[0] = refusedPersona(harnessPersona(h, p))
+    // Startup protection retains these holds even when the sweep returns their ids.
+    h.script({ findMissingResult: cannedFindMissing({ ids: [own.instance_id, stray.instance_id, unheld.instance_id, peer.instance_id] }) })
+    const swept = await sweepOver(h, [own, stray, unheld, peer])
+    expect(swept.result).toMatchObject({ listed: 4, kept: 3, killed: 1, recordedAsRetired: 0 })
+    expect(h.stub.calls.getCalls.map(c => c.instance_id)).toEqual([peer.instance_id])
+    expect(h.stub.calls.killCalls.map(c => c.instance_id)).toEqual([peer.instance_id])
+    expect(h.stub.calls.statusCalls).toEqual([])
+    expect(readFileSync(h.retiredKeys.path)).toEqual(bytes)
+    expect(h.oldLifeHolds.snapshot()).toEqual(held.filter(hold => hold.instanceId !== peer.instance_id))
+    expect(holdEndedLines(h)).toEqual(held.filter(hold => hold.instanceId === peer.instance_id).map(hold => oldLifeHoldEndedLine(hold, OLD_LIFE_HOLD_END_FIND_MISSING_IDS, findMissingRunReadName('reconcileOrphans'))))
+    expect([...getOutageFlags(p)]).toEqual(flags)
+    expect(h.latch.isLatched(p)).toBe(false)
+    expect([h.notices, h.outageNotices, h.capReached, h.triggers]).toEqual([[], outageNotices, [], []])
+  })
+
+  test.each(['own', 'stray'] as const)('an authorized %s sweep ends its target and eligible stray holds but retains another configured refused hold', async targetKind => {
+    const { h, p, b } = buildRecoveryCase()
+    const persona = harnessPersona(h, p)
+    const target = personaInstanceId(p) + (targetKind === 'stray' ? '_old' : ''), other = `${personaInstanceId(p)}_other`
+    // Strays use their instance id as the old key, as the sweep/wait builds it.
+    const oldKey = targetKind === 'stray' ? target : p
+    h.retireKey(p)
+    for (const instanceId of [target, other]) h.beginOldLifeHold({ instanceId, oldKey: instanceId === target ? oldKey : instanceId, directory: persona.working_directory, cause: OLD_LIFE_HOLD_CAUSE_APPLY_STEP_1 })
+    const siblingId = personaInstanceId(b)
+    h.beginOldLifeHold({ instanceId: siblingId, oldKey: b, directory: harnessPersona(h, b).working_directory, cause: OLD_LIFE_HOLD_CAUSE_APPLY_STEP_1 })
+    const held = h.oldLifeHolds.snapshot()
+    const bytes = readFileSync(h.retiredKeys.path)
+    h.config.personas[0] = refusedPersona(persona)
+    h.config.personas[1] = refusedPersona(harnessPersona(h, b))
+    const evidence = cannedFindMissing({ ids: [target, other, siblingId] })
+    h.script({ findMissingResult: evidence })
+    expect(await bypassingFindMissingSweep(oldKey, OLD_LIFE_WAIT_SITE, oldKey, {
+      oldLifeInstanceId: target,
+      outage: { oldLifeInstanceId: target, armsNothing: { personaConfigured: () => true } },
+    })).toEqual(evidence)
+    expect(h.oldLifeHolds.holdOf(target)).toBeUndefined()
+    expect(h.oldLifeHolds.holdOf(other)).toBeUndefined()
+    expect(h.oldLifeHolds.snapshot()).toEqual(held.filter(hold => hold.instanceId === siblingId))
+    expect(holdEndedLines(h)).toEqual(held.filter(hold => hold.instanceId !== siblingId).map(hold => oldLifeHoldEndedLine(hold, OLD_LIFE_HOLD_END_FIND_MISSING_IDS, findMissingRunReadName(OLD_LIFE_WAIT_SITE, true))))
+    expect(readFileSync(h.retiredKeys.path)).toEqual(bytes)
+    expect(h.stub.calls.findMissingCalls).toHaveLength(1)
+    expect([h.stub.calls.getCalls, h.stub.calls.statusCalls, h.stub.calls.killCalls, h.stub.calls.spawnCalls, h.triggers, h.notices]).toEqual([[], [], [], [], [], []])
+    expect(h.clock.pendingCount()).toBe(0)
+  })
+
+  test('a sibling sweep retains the refused hold and ends eligible removed-own and stray holds once; memo reuse changes nothing', async () => {
+    const { h, p, b } = buildRecoveryCase({ harnessNow: true })
+    const persona = harnessPersona(h, p)
+    const untouched = makeMultiPersonaConfig([{ name: 'untouched' }], h.home).personas[0]!
+    const own = personaInstanceId(p), removed = personaInstanceId('removed'), stray = `${own}_old`, other = `${own}_still_live`
+    for (const [instanceId, oldKey] of [[own, p], [removed, 'removed'], [stray, stray], [other, other]] as const) {
+      h.beginOldLifeHold({ instanceId, oldKey, directory: persona.working_directory, cause: OLD_LIFE_HOLD_CAUSE_APPLY_STEP_1 })
+    }
+    const held = h.oldLifeHolds.snapshot()
+    h.retireKey(p)
+    const bytes = readFileSync(h.retiredKeys.path)
+    preSetAllFlags(p)
+    const flags = [...getOutageFlags(p)], notices = [...h.outageNotices]
+    h.config.personas[0] = refusedPersona(persona)
+    h.config.personas.push(refusedPersona(untouched))
+    const evidence = cannedFindMissing({ ids: [own, removed, stray], unverified_ids: [personaInstanceId(untouched.key), other] })
+    h.script({ findMissingResult: evidence })
+    _setFindMissingMemoTtlMs(FIND_MISSING_MEMO_TTL_MS)
+    expect(await bypassingFindMissingSweep(b, 'refused sibling sweep')).toEqual(evidence)
+    const ended = held.filter(hold => hold.instanceId === removed || hold.instanceId === stray).map(hold => oldLifeHoldEndedLine(hold, OLD_LIFE_HOLD_END_FIND_MISSING_IDS, findMissingRunReadName('refused sibling sweep', true)))
+    expect(holdEndedLines(h)).toEqual(ended)
+    expect(h.oldLifeHolds.snapshot()).toEqual(held.filter(hold => hold.instanceId === own || hold.instanceId === other))
+    observeRunningAgentRow(b, harnessRow(h, harnessPersona(h, b), {}))
+    expect(await personaService.refreshDeliveryTranscript(b)).toBe(true)
+    expect(await personaService.refreshDeliveryTranscript(b)).toBe(true)
+    expect(h.stub.calls.findMissingCalls).toHaveLength(1)
+    expect(holdEndedLines(h)).toEqual(ended)
+    expect(h.oldLifeHolds.holdOf(personaInstanceId(untouched.key))).toBeUndefined()
+    expect(readFileSync(h.retiredKeys.path)).toEqual(bytes)
+    expect([...getOutageFlags(p)]).toEqual(flags)
+    expect(h.latch.isLatched(p)).toBe(false)
+    expect(h.latch.isLatched(untouched.key)).toBe(false)
+    expect([h.stub.calls.getCalls, h.stub.calls.statusCalls, h.stub.calls.killCalls, h.stub.calls.spawnCalls]).toEqual([[], [], [], []])
+    expect([h.outageNotices, h.notices, h.triggers, h.capReached]).toEqual([notices, [], [], []])
+    expect(h.clock.pendingCount()).toBe(0)
+  })
+
+  test('an authorized exact-target read ends a refused hold; another target grants no read or release', async () => {
+    const { h, p, b } = buildRecoveryCase()
+    const stale = harnessPersona(h, p), row = harnessRow(h, stale, { state: 'ended' })
+    h.beginOldLifeHold({ instanceId: row.instance_id, oldKey: p, directory: row.cwd, cause: OLD_LIFE_HOLD_CAUSE_APPLY_STEP_1 })
+    const held = h.oldLifeHolds.snapshot()
+    h.config.personas[0] = refusedPersona(stale)
+    h.script({ getResult: row })
+    expect(await readPersonaOwnRow(p, { ...STATUS_READ_SITE, oldLifeInstanceId: personaInstanceId(b) })).toEqual({ kind: 'skipped' })
+    expect(h.stub.calls.getCalls).toEqual([])
+    expect(h.oldLifeHolds.snapshot()).toEqual(held)
+    expect(holdEndedLines(h)).toEqual([])
+    expect(await readPersonaOwnRow(p, { ...STATUS_READ_SITE, oldLifeInstanceId: personaInstanceId(p) })).toEqual({ kind: OWN_ROW_READ_ROW, row, latched: false })
+    expect(h.stub.calls.getCalls).toEqual([{ instance_id: personaInstanceId(p) }])
+    expect(h.oldLifeHolds.snapshot()).toEqual([])
+    expect(holdEndedLines(h)).toHaveLength(1)
+    expect([h.stub.calls.statusCalls, h.stub.calls.killCalls, h.stub.calls.spawnCalls, h.stub.calls.resumeCalls, h.notices]).toEqual([[], [], [], [], []])
+    expect(h.triggers).toHaveLength(0)
+    expect(h.clock.pendingCount()).toBe(0)
+  })
+
+  type RecheckRoute = 'pane' | 'reconnect' | 'spawn' | 'resume' | 'reuse'
+  type RecheckChange = 'supported' | 'refused' | 'query throws' | 'refused with global stop'
+  const recheckCases: Array<[RecheckRoute, RecheckChange]> = (['pane', 'reconnect', 'spawn', 'resume', 'reuse'] as const)
+    .flatMap(route => (['supported', 'refused'] as const).map(change => [route, change] as [RecheckRoute, RecheckChange]))
+  recheckCases.push(['pane', 'query throws'], ['spawn', 'refused with global stop'])
+
+  test.each(recheckCases)('%s rechecks eligibility after a held version resolver: %s', async (route, change) => {
+    const { h, p } = buildRecoveryCase()
+    const persona = harnessPersona(h, p)
+    if (route === 'reuse') h.retireKey(p)
+    if (route === 'resume') h.script({ ...collided(h, persona, { state: 'ended' }), resumeError: errInvalidFlags('resume') })
+    else if (route === 'pane') h.script({ readPaneError: errInvalidFlags('read-pane') })
+    else if (route === 'reconnect') h.script({ sendKeysError: errInvalidFlags('send-keys') })
+    else h.script({ spawnError: errInvalidFlags('spawn') })
+    const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>()
+    const resolves: Array<object | undefined> = [], stops: number[] = []
+    const resolve = makeStubResolveSystemBinary({ calls: resolves, version: change === 'refused with global stop' ? DEV_PLACEHOLDER_VERSION : AGENT_DELIVERY_VERSION })
+    installAdVersionRecheck({
+      resolveSystemBinary: async () => { entered.resolve(); await release.promise; return resolve() },
+      baselineVersion: AGENT_DELIVERY_VERSION, clock: h.clock,
+      recordStartupError: () => {}, stop: code => { stops.push(code) }, log: line => { h.errors.push(line) },
+    })
+    const reading = route === 'pane'
+      ? runInAttempt(p, 'recovery', () => personaService.readPersonaOwnPane(p, { nLines: 1, lastRead: WAITING_READ, site: 'refused version recheck' }))
+      : route === 'reconnect'
+        ? runInAttempt(p, 'recovery', () => reconnectMcpWithCause(p, WAITING_READ))
+        : spawnForPersona(persona, h.config)
+    try {
+      await entered.promise
+      // Seed the state while the resolver is actually pending, then revoke the live declaration.
+      recordFailure(p)
+      preSetAllFlags(p)
+      const before = { failures: getFailureCount(p), flags: [...getOutageFlags(p)], notices: [...h.outageNotices], calls: stubCallCount(h.stub.calls) }
+      if (change === 'query throws') personaService.setPersonaEligibilityQuery(() => { throw new Error('eligibility unavailable') })
+      else if (change !== 'supported') h.config.personas[0] = refusedPersona(persona)
+      release.resolve()
+      const result = await reading
+      expect(resolves).toHaveLength(1)
+      expect(stops).toEqual(change === 'refused with global stop' ? [AD_VERSION_RECHECK_STOP_EXIT_CODE] : [])
+      expect({ failures: getFailureCount(p), flags: [...getOutageFlags(p)], notices: h.outageNotices, calls: stubCallCount(h.stub.calls) }).toEqual(before)
+      if (change === 'supported') {
+        expect(result).toMatchObject(route === 'pane' ? { kind: 'unclassified' } : route === 'reconnect' ? { outcome: 'transient' } : { action: route === 'reuse' ? 'held' : 'retrying' })
+        expect(h.invalidFlagsHold.isHeld(p)).toBe(route === 'reuse')
+        expect(h.unclassifiedErrorOpen(p)).toBe(route !== 'reuse')
+        expect(h.triggers).toHaveLength(route === 'reuse' ? 0 : 1)
+      } else {
+        expect(result).toEqual(route === 'pane' ? { kind: 'skipped' } : route === 'reconnect' ? { outcome: 'transient' } : { key: p, action: 'deferred' })
+        expect(h.invalidFlagsHold.isHeld(p)).toBe(false)
+        expect(h.unclassifiedErrorOpen(p)).toBe(false)
+        expect(h.latch.isLatched(p)).toBe(false)
+        expect([h.triggers, h.attempts, h.notices, h.episodeNotices, h.capReached, h.oldLifeHolds.snapshot()]).toEqual([[], [], [], [], [], []])
+        // The only surviving timer is the global version poll, unless it stopped globally.
+        expect(h.clock.pendingCount()).toBe(change === 'refused with global stop' ? 0 : 1)
+      }
+      assertNoLeak([h.errors, h.notices, h.outageNotices, h.episodeNotices])
+    } finally {
+      release.resolve()
+      await reading
+      resetAdVersionRecheckForTests()
+    }
+  })
+})
 import { SERVER_POST_METADATA } from './test-helpers/server-post.ts'
 import { REPLY_TOOL_PREALLOWED_LABEL } from '../src/reply-reminder.ts'
 import { makePendingRowModel, PENDING_ROW_MODEL_NO_ROW, judgeNotJudged } from './test-helpers/pending-row-model.ts'
-import { errDialogMaybeOpen, type ConflictCase as StubConflictCase, type StubDeleteParams, type StubKillResult, type StubSpawnResult, cannedErr, cannedFindMissing, cannedGetResult, cannedKillResult, cannedListRow, cannedOk, cannedPermissionRequest, cannedSpawnResult, cannedStatusResult, errCallTimeout, errConfigMalformed, errCwdNotADirectory, errCwdNotFound, errGeneric, errInstanceIdCollision, errInternal, errInvalidFlags, errJsonlMissing, errJsonlNeverWritten, errNoSessionId, errSchemaMismatch, errSendKeysWhileRelayed, errSpawnNotFound, errSpawnNotInteractive, errSpawnNotInteractiveLeftover, errSpawnNotInteractiveNoLaunchStart, errSpawnNotResumable, errSystemInstallDisappeared, errSystemInstallNotFound, errTmuxCaptureFailed, errTmuxKillFailed, errTmuxNotAvailable, errTmuxNotAvailableDifferentServer, errTmuxNotAvailableNewRowEnded, errTmuxSendKeys, errTmuxSessionConflict, errTmuxSessionCreate, errTmuxSessionCreateStaysPending, errTmuxUnresponsive, errTmuxUnresponsiveAfterDuplicateSession, errUnknownErrorName, errUnusableName, holdFindMissing, holdSpawns, KILL_FAILED_DESCRIPTIONS, makeStubCallLog, makeStubClient, makeStubResolveSystemBinary, nonLatchingNotes, PRE_TRUST_VALUES, provenanceNote, RESTORE_SENTENCES, SAMPLE_LAUNCH_START_DEFAULT, SAMPLE_LAUNCH_START_FRACTIONAL, SAMPLE_LAUNCH_START_NONE, SAMPLE_LAUNCH_START_WHOLE, STUB_INSTANCE_ID, STUB_TMUX_SESSION_NAME, stubCallCount, UNAVAILABLE_FORMS, unavailableForms, unknownNote, UNUSABLE_NAME_FAULTS, withRestoreSentence, type CannedGetResult, type CannedResponse, type CannedRowPersona, type FindMissingRowPlacement, type PersonaGetResultOverrides, type StubClient, type StubClientOptions, type StubResolveSystemBinaryOutcome, errSpawnNotPausable as errConditionalPause } from './test-helpers/agent-director-stub.ts'
 import { cannedReadPaneResult } from './test-helpers/ad-results.ts'
-import { LAUNCH_CALL_END_LAUNCH_TIMEOUT, recoverDeliveryGone, setDeliveryPersonaLookup, setSystemPromptPreparer, _resetConfigDirFs, _resetConfiguredPersonaQuery, _resetFindMissingMemo, _resetInFlightLaunches, _resetLiveRowSequenceRegistry, _resetNotConnectedEpisodes, _resetNow, _resetSpawnHomeDir, _resetWaitForWaitingTimeoutMs, _setConfigDirFs, _setFindMissingMemoTtlMs, _setNow, _setSpawnHomeDir, _setWaitForWaitingTimeoutMs, AGENT_DIRECTOR_LIVE_STATES, buildLiveRowSequenceDeps, bypassingFindMissingSweep, cancelWorkingRowWait, CARRIED_DEAD_EVIDENCE_NONE, carriedDeadEvidenceOf, checkLaunchConfigDir, checkPromptRowDeferral, compareRowToPersona, ConfigDirUnresolvableError, DEAD_EVIDENCE_NONE, DEAD_EVIDENCE_READ_BY_COLLISION_GET, DEAD_EVIDENCE_READ_BY_PATH, DEAD_EVIDENCE_READ_BY_POST_SWEEP_GET, DEAD_EVIDENCE_READ_BY_PROMPT_ROW_REREAD, DEAD_EVIDENCE_VOIDED_BY_RESUME_NOT_FOUND, DEAD_EVIDENCE_VOIDED_BY_RETIRED_KEY_FIRST_LAUNCH, DEAD_EVIDENCE_VOIDED_BY_REUSE_COLLISION_RERUN, DEAD_EVIDENCE_VOIDED_BY_ROW_NOT_INTERACTIVE, DEAD_SESSION_CAUSE_PROMPT_ROW_LADDER_GONE, DEAD_SESSION_CAUSE_ROW_ABSENT, DEAD_SESSION_CAUSE_ROW_NOT_INTERACTIVE, DEAD_SESSION_CAUSE_ROW_READ_FINISHED, DEAD_SESSION_CAUSE_TMUX_GONE, DEAD_SESSION_CAUSES, deadEvidenceReadByCause, deadEvidenceVoidedLine, deadEvidenceVoidingRead, deadSessionRouteLine, decideNotResumable, describeDeadEvidence, describePersonaRowReread, ESCALATE_DEAD_EVIDENCE, ESCALATE_DEAD_ROW_ABSENT_AT_PANE_READ, ESCALATE_DEAD_VERDICTS, escalateDeadSweepLine, escalateDeadVerdictOfCause, FIND_MISSING_LATCHED, FIND_MISSING_MEMO_TTL_MS, FIND_MISSING_REFUSED, FIND_MISSING_ROW_JUDGED_ALIVE, FIND_MISSING_ROW_LEFT_LIVE, FIND_MISSING_ROW_MARKED_MISSING, FIND_MISSING_ROW_NOT_JUDGED, findMissingRunReadName, forgetNotConnectedEpisode, handleDeliveryKeyError, handleDeliveryReadError, isDeadEvidence, isLaunchInFlight, isLiveRowSequenceRunning, joinedLaunchDropsDeadEvidenceLine, JSONL_DIAGNOSIS_INCONCLUSIVE_ENTRY_CLASS, JSONL_DIAGNOSIS_REUSE_WORDING, KILL_CONTEXT_TEARDOWN, killPersonaInstance, killPersonaInstanceForTeardown, LAUNCH_VERB_RESUME, LAUNCH_VERB_REUSE_SPAWN, LAUNCH_VERB_SPAWN, launchForLiveRowSequence, launchSession, LIVE_ROW_START_NOT_INSTALLED, lostRaceOutcome, NOT_RESUMABLE_LATCHED, NOT_RESUMABLE_LOST_RACE, NOT_RESUMABLE_PENDING, NOT_RESUMABLE_PENDING_OUTCOME, NOT_RESUMABLE_SEQUENCE, notifyDisconnectedWithAutoRestartDisabled, notifyPersonaNotConnected, notifyRestartCapReached, notifySpawnFailure, notResumableSequenceOutcome, ORPHAN_CLEANUP_LIST_FAILED_LABEL, OWN_ROW_READ_ABSENT, OWN_ROW_READ_ROW, OWN_ROW_STATUS_ABSENT, OWN_ROW_STATUS_LATCHED, OWN_ROW_STATUS_REFUSED, OWN_ROW_STATUS_STATE, personaConfigDirLabelValue, plainSpawnCollisionLine, PRE_TRUST_LOG_PREFIX, preTrustLogLine, PROMPT_ROW_STATES, PROMPT_ROW_SWEEP_AFTER_MS, promptRowLadderAfterSweepLine, promptRowLadderLatchedLine, promptRowLadderNoActionLine, promptRowLadderNoPaneLine, promptRowLadderStoppingLine, readFindMissingRow, readPersonaOwnRow, readPersonaOwnRowStatus, readPersonaRowState, reconcileOrphans, RECONNECT_NOT_THIS_LAUNCH_NOTE, reconnectConflictLine, reconnectGoneLine, reconnectInvalidFlagsLine, reconnectLatchedLine, reconnectMcp, reconnectMcpWithCause, reconnectNotInteractiveLine, reconnectRowAbsentLine, reconnectStartLine, reconnectTransientLine, reconnectUnusableNameLine, REPLACE_REREAD_FINISHED_OUTCOME, REPLACE_REREAD_PENDING_OUTCOME, REPLACE_REREAD_REFUSED_OUTCOME, replaceRereadLine, resumeNotFoundSpawnLine, ROW_REREAD_FINISHED, ROW_REREAD_LATCHED, ROW_REREAD_LIVE, ROW_REREAD_PENDING, ROW_REREAD_REFUSED, ROW_REREAD_UNKNOWN, SEQUENCE_NOT_RESUMABLE_LOST_RACE_OUTCOME, sequenceLaunchAtCapLine, setConfigDirUnresolvableHook, setConfiguredPersonaQuery, setConflictLatch, setKillFailureAlerts, setSessionNotifier, SPAWN_CAP_REACHED_REMEDIATION, SPAWN_FAILURE_DEFAULT_REMEDIATION, SPAWN_NOT_FOUND_REMEDIATION, spawnFailureNoticeText, spawnForPersona, spawnNotResumableLine, startLiveRowSequence, STARTUP_ERROR_SPAWN_FAILED, startupSessionManager, stopLiveRowSequence, sweepDeadTmuxChannel, transientReconnectLine, WAIT_OUTCOME_LATCHED, waitEndedDisconnectedLine, waitEndedOnStateReport, waitForWaitingAndReconnect, waitForWaitingAndReconnectWithCause, waitPollStatusErrorLine, waitRowAbsentLine, waitRowFinishedLine, waitTimedOutUnreadReport, whenLaunchSettled, type CarriedDeadEvidence, type ConfigDirUnresolvableHook, type DeadEvidenceSource, type DeadSessionCause, type FindMissingRowReading, type LaunchVerb, type NotConnectedNotice, type OwnRowReadSite, type PersonaRowReread, type PersonaTeardownKillResult, type ReconnectResult, type SessionConflictLatch, type SpawnPersonaResult, type StartupPersonaOutcome, ORPHAN_CLEANUP_READ_FAILED_LABEL, startSweepHoldUnavailableLine, startSweepReadFailedLine, setOldLifeHolds, _forceResumeForPersona, _forceReuseSpawnForPersona, _resetInvalidFlagsHold, _resetOldLifeHolds, _resetOldLifeWaitBindings, _resetRetiredKeyStore, abortKillOwnStuckLaunch, buildOldLifeWaitDeps, buildPendingRowRuleDeps, COLLISION_GET_SITE, createOldLifeHoldEndRetry, createOldLifeWaitRecord, ensureOldLifeWait, forgetLaunchCalls, isCscbOwnLaunch, isOldLifeWaitRunningFor, isOwnRowOldLifeHeld, isSequenceOrOldLifeWaitRunning, JSONL_NO_CANDIDATES_TEXT, jsonlCandidatesInconclusiveNoticeText, jsonlCandidatesText, ladderRuleRetryingLine, LATCH_RECHECK_AT_CAP, LATCH_RECHECK_OBSERVER_FAILED, LATCH_RECHECK_STATUS_READ_SITE, latchedElsewhereDuringCallLine, latchedLaunchSkipLine, latchEntryQueryFailedLine, latchRecheckAtCapLine, latchRecheckNotUpLine, latchRecheckObserverFailedLine, LAUNCH_CALL_END_RETURNED, launchCallWindowOf, launchMetSendKeysNotInteractive, launchUnavailableFormText, LIVE_ROW_START_HELD, liveRowSequenceGate, NOT_LAUNCHED_FOR_SHUTDOWN, OLD_LIFE_HOLD_ARM_SKIPPED, OLD_LIFE_HOLD_END_NOT_RETRIED_HELD, OLD_LIFE_HOLD_END_NOT_RETRIED_LATCHED, OLD_LIFE_HOLD_END_NOT_RETRIED_NOT_APPLIED, OLD_LIFE_HOLD_END_NOT_RETRIED_NOT_UP, OLD_LIFE_HOLD_END_RETRY_FAILED_PREFIX, OLD_LIFE_HOLD_SKIPPED_TIMER_PHRASE, OLD_LIFE_WAIT_START_NOT_HELD, OLD_LIFE_WAIT_STOP_CAUSE_SHUTDOWN, OLD_LIFE_WAIT_STOP_CAUSE_TEARDOWN, OLD_LIFE_WAIT_STOP_CAUSE_UNKNOWN, oldLifeHeldDirectory, oldLifeHoldEndRetryLine, oldLifeHoldLaunchLine, oldLifeHoldStep, oldLifeWaitNotAppliedLine, oldLifeWaitNotStartedLine, oldLifeWaitRefusalLine, ownLaunchRecordOf, PERSONA_KILL_STOP_CAUSE_GENERIC, PERSONA_KILL_STOP_CAUSE_NOT_UP, PERSONA_KILL_STOP_CAUSE_RECHECK, PERSONA_KILL_STOP_CAUSE_SHUTDOWN, personaKillStoppedNoAlertsLine, personaRetryBlockCause, raisePersonaKillFailureAlert, reconnectHeldLine, recordSendKeysNotInteractive, retiredKeyReadingOf, REUSE_RECORDED_SINCE_GENERATION_UNREADABLE, REUSE_RECORDED_SINCE_NOT_RECORDED_AT_START, REUSE_RECORDED_SINCE_RECORDED_AGAIN, reuseInvalidFlagsHeldLine, reuseRecordedInFlightLine, reuseSpawnForPersona, runLatchRecheckRound, setInvalidFlagsHold, setLiveRowSequenceRegistry, setPersonaKillKeepGoingQuery, setRetiredKeyStore, setStuckLaunchEpisodes, SPAWN_ACTION_FRESH_RETIRED, SPAWN_ACTION_RETRYING, START_SWEEP_KILL_STATUS_SITE, START_VALUES_DIFFER_WHY, TAG_UPGRADE_WHY, UNREPORTED_RESUME_FALLBACK_AFTER, unreportedResumeFallbackLine, START_SWEEP_KILL_STOP_RECHECK, START_SWEEP_KILL_STOP_SHUTDOWN, START_SWEEP_LIST_SITE, START_SWEEP_SHUTDOWN_STOP_LINE, startLaunchNotStartedForShutdownLine, startStuckLaunchAbortSequence, startSweepKillFailedEntry, startSweepKillSucceededLine, startSweepLatchedFromOwnRowLine, startSweepLatchedLine, startSweepOutageNotRaisedLine, startSweepPostKillFailedLine, startSweepPostKillLine, startSweepStoppedKillLine, startSweepSummaryLine, startSweepSweepingRowLine, startupSummaryEnding, startupSummaryLine, TEARDOWN_KILL_STATUS_SITE, thisLaunchRowOf, type ForcedLaunchOutcome, type JsonlCandidate, type LatchRecheckRoundDeps, type OldLifeHoldWaitStart, type OrphanReconcileResult, type OwnLaunchRecord, type PersonaKillKeepGoingQuery, type ReuseRecordedSince } from '../src/session-manager.ts'
-import { setSubmissionInputServices } from '../src/session-manager.ts'
 import { DeliveryBudgetWait } from '../src/delivery-engine.ts'
 import { makeInputHoldFixture } from './test-helpers/ad-input-holds.ts'
 
@@ -26,38 +283,20 @@ import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'fs'
 import { homedir, tmpdir } from 'os'
 import { join } from 'path'
-import { ENTER_DELAY_MS } from '../src/delivery-constants.ts'
+import { ENTER_DELAY_MS, TYPED_RECONNECT_CONFIRM_MS, TYPED_RECONNECT_POLL_MS } from '../src/delivery-constants.ts'
 import { createDeliveryLifecycle, NOT_NOW_RETRY_MS, type DeliveryLifecycle } from '../src/delivery-lifecycle.ts'
-import { createLiveRowSequenceStop, LIVE_ROW_ARM_ENDED, LIVE_ROW_ARM_LOST_RACE, LIVE_ROW_LAUNCH_ANSWER_LAUNCHED, LIVE_ROW_LAUNCH_REASON_KEEPS_CONVERSATION, LIVE_ROW_LAUNCH_REASON_RETIRED_KEY, LIVE_ROW_LAUNCH_RESUME, LIVE_ROW_LAUNCH_REUSE, LIVE_ROW_NOT_LAUNCHED_CAPPED, LIVE_ROW_NOT_LAUNCHED_NOT_APPLIED, LIVE_ROW_NOT_LAUNCHED_NOT_RESUMABLE, LIVE_ROW_NOT_LAUNCHED_REUSE_COLLISION, LIVE_ROW_NOT_LAUNCHED_SPAWN_COLLISION, LIVE_ROW_NOT_LAUNCHED_STOPPED, LIVE_ROW_OUTCOME_ABORTED, LIVE_ROW_OUTCOME_LAUNCHED, LIVE_ROW_OUTCOME_NOT_LAUNCHED, LIVE_ROW_OUTCOME_STOPPED, LIVE_ROW_READ_LATCHED, LIVE_ROW_READ_ROW, LIVE_ROW_RUN_LEFT_LIVE, LIVE_ROW_SEQUENCE_LOG_PREFIX, LIVE_ROW_SEQUENCE_NO_ROW, LIVE_ROW_START_STARTED, LIVE_ROW_STOP_LATCHED, LIVE_ROW_STOP_NOT_UP, LIVE_ROW_STOP_SHUTDOWN, LIVE_ROW_STOP_TEARDOWN, freshStartLine, liveRowSequenceStartLine, liveRowStopCauseText, runLiveRowSequence, type LiveRowSequenceLaunchKind, type LiveRowSequenceRequest, type RetiredKeyAttemptStart, LIVE_ROW_SEQUENCE_ENTRY_GET, LIVE_ROW_START_ALREADY_RUNNING, LIVE_ROW_START_CLOSED, type LiveRowSequenceRegistry } from '../src/live-row-sequence.ts'
 import { _buildReconnectSessionAdapter, _setDeliveryLifecycle as setDeliveryLifecycle } from '../src/server.ts'
 import { useImmediateTypingLifecycle } from './test-helpers/legacy-typing.ts'
 useImmediateTypingLifecycle()
 
 import type { Client, GetResult, ListRow, SpawnParams, StatusResult } from 'agent-director'
 import { UNUSABLE_RECORDED_NAME_PHRASE } from '../src/ad-description-phrases.ts'
-import {
-  AD_ERROR_CLASS_CONFIG,
-  AD_ERROR_CLASS_CONFLICT,
-  AD_ERROR_CLASS_ENVIRONMENT,
-  AD_ERROR_CLASS_UNAVAILABLE,
-  AD_ERROR_CLASS_UNCLASSIFIED,
-  AD_ERROR_CLASS_UNUSABLE_NAME,
-  classifyAdError,
-  describeAdErrorClassification,
-  describeAdFailureForLog,
-  describeAgentDirectorFailure,
-  killFailedDescriptionOf,
-  LAUNCH_TIMEOUT_FORM_CALL_TIMEOUT, LAUNCH_TIMEOUT_FORM_TMUX_UNRESPONSIVE,
-  type AdErrorClass,
-  type LaunchTimeoutForm
-} from '../src/ad-error-class.ts'
 import type { PreTrust } from '../src/ad-phase1-types.ts'
 import { adGraceMsInEffect, adLaunchBoundMsInEffect, installLaunchBoundFloorMs } from '../src/ad-settings.ts'
 import {
   AD_VERSION_RECHECK_INTERVAL_MS,
   AD_VERSION_RECHECK_STOP_EXIT_CODE,
   installAdVersionRecheck,
-  PHASE1_FLOOR_VERSION,
   RECHECK_OUTCOME_COULD_NOT_RUN,
   RECHECK_OUTCOME_NOT_RUNNING,
   RECHECK_OUTCOME_PASS,
@@ -92,7 +331,6 @@ import {
   killOutcomeOf,
   type KillOutcome,
 } from '../src/checked-kill.ts'
-import { MCP_SERVER_NAME, resolvePersonaConfig, resolveRealPath, resolveServerStateDir, type Persona, type PersonaConfig } from '../src/config.ts'
 import {
   CONFLICT_LATCH_SET_LATCHED,
   CONFLICT_LATCH_SET_RELATCHED,
@@ -230,21 +468,6 @@ import {
   type KillFailureRaiseInput,
   type UnclassifiedErrorSink,
 } from '../src/persona-episodes.ts'
-import {
-  configDirLabelValue,
-  EFFORT_LABEL_KEY,
-  MODEL_LABEL_KEY,
-  PERSONA_INSTANCE_ID_PREFIX,
-  personaInstanceId,
-  personaKey,
-  personaSpawnEnv,
-  personaTmuxSessionName,
-  PROMPT_SUGGESTION_OFF_ENV,
-  renderPersonaRef,
-  SERVICE_LABEL,
-  startValueLabels,
-  type StartLabelKey,
-} from '../src/persona-identity.ts'
 import type { PersonaNoticeOptions } from '../src/persona-notifier.ts'
 import { createPersonaRelaunchGate, type PersonaBringUpStep } from '../src/persona-start.ts'
 import * as restartModule from '../src/restart.ts'
@@ -263,7 +486,6 @@ import {
   RESTART_OUTCOME_RECONNECTED, RESTART_OUTCOME_REFUSED, RESTART_OUTCOME_SEQUENCE_WAITING,
   RESTART_OUTCOME_SHUTTING_DOWN, runRestartRetry, type LaunchSessionResult, type RestartRetryOutcome
 } from '../src/restart.ts'
-import { loadRetiredKeyStore, OLD_LIFE_HOLD_CAUSE_START_SWEEP_KILL, OLD_LIFE_HOLD_CAUSE_START_SWEEP_LISTING, OLD_LIFE_HOLD_END_FIND_MISSING_IDS, OLD_LIFE_HOLD_END_READ_ENDED, OLD_LIFE_HOLD_END_READ_MISSING, OLD_LIFE_HOLD_LOG_PREFIX, oldLifeHoldBeganLine, oldLifeHoldEndedLine, RETIRED_KEY_CAUSE_ABSENT_AT_START, RETIRED_KEY_CAUSE_REMOVED, RETIRED_KEYS_LOG_PREFIX, RETIRED_KEYS_WRITTEN, type OldLifeHold, type OldLifeHoldEndReason, createOldLifeHoldSet } from '../src/retired-keys.ts'
 import { RETIRED_ENTRY_CLEARING_STATES } from '../src/row-read-rules.ts'
 import { REDACTED_TOKEN_PLACEHOLDER, REDACTED_URL_PLACEHOLDER } from '../src/slack-log-redaction.ts'
 import { escapeSlackControlCharacters, unescapeSlackControlCharacters } from '../src/slack-text-escape.ts'
@@ -293,7 +515,7 @@ import {
   type UnavailableRetryRowRead,
   type UnavailableRetryTriggerSink
 } from '../src/unavailable-retry.ts'
-import { DEV_PLACEHOLDER_VERSION, PHASE1_RC_VERSION } from './test-helpers/agent-director-versions.ts'
+import { DEV_PLACEHOLDER_VERSION, PHASE1_RC_VERSION, AGENT_DELIVERY_VERSION, AGENT_DELIVERY_LATER_PATCH, CI_AD_RUNTIME_VERSION, COVERED_AD_VERSION, PRE_AGENT_DELIVERY_AD_VERSION } from './test-helpers/agent-director-versions.ts'
 import { buildTempArchiveDb, messagesSince } from './test-helpers/archive-db.ts'
 import {
   CONFLICT_CASE_ROWS,
@@ -337,8 +559,6 @@ import {
 } from './test-helpers/credentials.ts'
 import { DEAD_EVIDENCE_OF } from './test-helpers/dead-evidence.ts'
 import { createFakeClock, type FakeClock } from './test-helpers/fake-clock.ts'
-import { LIVE_ROW_READ_REFUSED, LIVE_ROW_RUN_MARKED_MISSING } from '../src/live-row-sequence.ts'
-import { OLD_LIFE_WAIT_SITE } from '../src/old-life-wait.ts'
 import { lineParts } from './test-helpers/line-parts.ts'
 import {
   absentRow,
@@ -353,7 +573,6 @@ import {
   type SweepRun
 } from './test-helpers/old-life.ts'
 import { makePersonaClients, makeTrailCapture, posts, startManualPoller } from './test-helpers/permission-relay-harness.ts'
-import { makeMultiPersonaConfig, makePersonaConfigInput, makeStandInPersonaConfig } from './test-helpers/persona-config.ts'
 import { makeConnectionHarness } from './test-helpers/persona-connection-harness.ts'
 import { makeNotifierHarness, type NotifierHarness } from './test-helpers/persona-notifier.ts'
 import {
@@ -433,6 +652,12 @@ import {
 // Test fixture helpers
 // ---------------------------------------------------------------------------
 
+/** Install the direct fixture's applied authority independently of the launch arguments. */
+function applyFixtureConfig<T extends PersonaConfig>(config: T): T {
+  setDeliveryPersonaLookup(key => config.personas.filter(isSupportedPersona).find(persona => persona.key === key), () => config)
+  return config
+}
+
 function installStub(opts: StubClientOptions = {}): StubClient {
   // A normal legacy session has a real empty composer; callers can still
   // script blank panes and can change this options object between calls.
@@ -440,6 +665,29 @@ function installStub(opts: StubClientOptions = {}): StubClient {
   const stub = makeStubClient(opts)
   setClientForTests(stub as unknown as Parameters<typeof setClientForTests>[0])
   return stub
+}
+
+/** Opt in only at a positive case's accepted Enter; never synthesize registry reads. */
+function freshTypedConnection(key: string, cwd: string): void {
+  registerSession(cwd, key, reconnectTransport('typed-reconnect'), reconnectServer([]))
+  typedConnectionKeys.add(key)
+}
+const typedConnectionKeys = new Set<string>()
+function connectTypedOnEnter(key: string, cwd: string): NonNullable<StubClientOptions['sendKeysFn']> {
+  return params => {
+    if (params.key === 'Enter') freshTypedConnection(key, cwd)
+    return {}
+  }
+}
+/** Preserve a case's scripted refusals; register only an Enter that actually succeeds. */
+function confirmAcceptedTypedEnter(key: string, cwd: string): void {
+  const client = getClient()
+  const sendKeys = client.sendKeys.bind(client)
+  client.sendKeys = async params => {
+    const result = await sendKeys(params)
+    if (params.instance_id === personaInstanceId(key) && params.key === 'Enter') freshTypedConnection(key, cwd)
+    return result
+  }
 }
 
 const JSONL_TRANSCRIPT_LOST_ENTRY_CLASS = 'jsonl-transcript-lost' // retired diagnostic: must stay absent
@@ -570,6 +818,8 @@ beforeEach(() => {
 afterEach(() => {
   _resetRunningAgents()
   setSystemPromptPreparer(undefined)
+  for (const key of typedConnectionKeys) unregisterSession(key)
+  typedConnectionKeys.clear()
 
   // none makes a call after this test's client and seams are put back.
   _resetInFlightLaunches()
@@ -591,6 +841,7 @@ afterEach(() => {
   setConflictLatch(undefined)
   // nor its own configured-persona query.
   _resetConfiguredPersonaQuery()
+  setDeliveryPersonaLookup(() => undefined)
   // nor a retired-key store.
   _resetRetiredKeyStore()
   // Every Launch Call records its persona's Reactions In Force.
@@ -627,7 +878,7 @@ const OTHER_DEST = 'C0OTHER03'
  * from a post to its destination) and a second one with its own destination.
  */
 function makeNoticeConfig(overrides: Partial<Omit<PersonaConfig, 'personas'>> = {}): PersonaConfig {
-  return makeMultiPersonaConfig(
+  return applyFixtureConfig(makeMultiPersonaConfig(
     [
       {
         name: NOTICE_NAME,
@@ -647,7 +898,7 @@ function makeNoticeConfig(overrides: Partial<Omit<PersonaConfig, 'personas'>> = 
     ],
     fixtureDir,
     overrides,
-  )
+  ))
 }
 
 /** The notice persona's `dm.contact` in the DM-destination config (a user ID, never posted to). */
@@ -867,10 +1118,10 @@ describe('spawnForPersona: fresh spawn parameters', () => {
     installStub({ spawnCalls })
     const configDir = fixtureSubdir('claude-corp')
     const workDir = fixtureSubdir('work')
-    const cfg = makeMultiPersonaConfig(
+    const cfg = applyFixtureConfig(makeMultiPersonaConfig(
       [{ name: 'Ops Bot', working_directory: workDir, claude_config_dir: configDir }],
       fixtureDir,
-    )
+    ))
     const key = personaKey('Ops Bot')
     expect(key).not.toBe('Ops Bot') // the name needs normalisation, so name and key differ
 
@@ -905,7 +1156,7 @@ describe('spawnForPersona: fresh spawn parameters', () => {
     const spawnCalls: import('agent-director').SpawnParams[] = []
     installStub({ spawnCalls })
     const home = useSpawnHome()
-    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir))
     expect(cfg.claude_config_dir).toBeUndefined()
 
     await spawnForPersona(personaOf(cfg, 'c'), cfg)
@@ -938,7 +1189,7 @@ describe('spawnForPersona: fresh spawn parameters', () => {
     const linkedHome = join(fixtureDir, 'linked-home')
     symlinkSync(target, linkedHome)
     _setSpawnHomeDir(linkedHome)
-    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir))
 
     await spawnForPersona(personaOf(cfg, 'c'), cfg)
 
@@ -955,7 +1206,7 @@ describe('spawnForPersona: fresh spawn parameters', () => {
     installStub({ spawnCalls })
     const home = useSpawnHome()
     const configured = fixtureSubdir('absolute-config')
-    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x', claude_config_dir: configured } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ c: { working_directory: '/x', claude_config_dir: configured } }, fixtureDir))
 
     await spawnForPersona(personaOf(cfg, 'c'), cfg)
 
@@ -970,7 +1221,7 @@ describe('spawnForPersona: fresh spawn parameters', () => {
     const home = useSpawnHome()
     const expanded = join(home, 'tilde-config')
     mkdirSync(expanded)
-    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x', claude_config_dir: '~/tilde-config' } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ c: { working_directory: '/x', claude_config_dir: '~/tilde-config' } }, fixtureDir))
 
     await spawnForPersona(personaOf(cfg, 'c'), cfg)
 
@@ -983,7 +1234,7 @@ describe('spawnForPersona: fresh spawn parameters', () => {
   test('extra_env passes the already-resolved cron_table_path through untouched (no recomputation)', async () => {
     const spawnCalls: import('agent-director').SpawnParams[] = []
     installStub({ spawnCalls })
-    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir, { cron_table_path: '/srv/resolved/absolute/crontable.md' })
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir, { cron_table_path: '/srv/resolved/absolute/crontable.md' }))
     await spawnForPersona(personaOf(cfg, 'c'), cfg)
     expect(spawnCalls[0].extra_env).toEqual({
       CSCB_PERSONA: 'c',
@@ -1002,7 +1253,7 @@ describe('spawnForPersona: fresh spawn parameters', () => {
     installStub({ spawnCalls })
     const home = useSpawnHome()
     const stateDir = fixtureSubdir(join('home', '.claude', 'channels', 'slack'))
-    const cfg = resolvePersonaConfig(makePersonaConfigInput({}, fixtureDir), stateDir, home, { env: {} })
+    const cfg = applyFixtureConfig(resolvePersonaConfig(makePersonaConfigInput({}, fixtureDir), stateDir, home, { env: {} }))
 
     await spawnForPersona(requireSupportedPersona(cfg.personas[0]), cfg)
 
@@ -1016,11 +1267,11 @@ describe('spawnForPersona: fresh spawn parameters', () => {
     const spawnCalls: import('agent-director').SpawnParams[] = []
     installStub({ spawnCalls })
     const perPersona = fixtureSubdir('per-persona')
-    const cfg = makeStandInPersonaConfig(
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig(
       { c: { working_directory: '/x', claude_config_dir: perPersona } },
       fixtureDir,
       { cron_table_path: '/srv/resolved/absolute/crontable.md' },
-    )
+    ))
     await spawnForPersona(personaOf(cfg, 'c'), cfg)
     expect(spawnCalls[0].extra_env).toEqual({
       CLAUDE_CONFIG_DIR: perPersona,
@@ -1053,11 +1304,11 @@ describe('spawnForPersona: config_dir label', () => {
   test('a per-persona directory overrides the top-level one in the label and the env', async () => {
     const top = fixtureSubdir('top-level')
     const per = fixtureSubdir('per-persona')
-    const cfg = makeMultiPersonaConfig(
+    const cfg = applyFixtureConfig(makeMultiPersonaConfig(
       [{ name: 'ops_bot', working_directory: '/x', claude_config_dir: per }],
       fixtureDir,
       { claude_config_dir: top },
-    )
+    ))
     const params = (await spawnAll(cfg)).get('ops_bot')!
     expect(params.label).toContain(configDirLabelFor(per))
     expect(params.label).not.toContain(configDirLabelFor(top))
@@ -1067,13 +1318,13 @@ describe('spawnForPersona: config_dir label', () => {
   test('two different directories give different labels', async () => {
     const one = fixtureSubdir('dir-one')
     const two = fixtureSubdir('dir-two')
-    const cfg = makeMultiPersonaConfig(
+    const cfg = applyFixtureConfig(makeMultiPersonaConfig(
       [
         { name: 'alpha', working_directory: '/x/a', claude_config_dir: one },
         { name: 'beta', working_directory: '/x/b', claude_config_dir: two },
       ],
       fixtureDir,
-    )
+    ))
     const byKey = await spawnAll(cfg)
     const alpha = byKey.get('alpha')!.label!.find((l) => l.startsWith('config_dir='))
     const beta = byKey.get('beta')!.label!.find((l) => l.startsWith('config_dir='))
@@ -1086,13 +1337,13 @@ describe('spawnForPersona: config_dir label', () => {
     const target = fixtureSubdir('real-config')
     const link = join(fixtureDir, 'config-link')
     symlinkSync(target, link)
-    const cfg = makeMultiPersonaConfig(
+    const cfg = applyFixtureConfig(makeMultiPersonaConfig(
       [
         { name: 'direct', working_directory: '/x/d', claude_config_dir: target },
         { name: 'via_link', working_directory: '/x/l', claude_config_dir: link },
       ],
       fixtureDir,
-    )
+    ))
     const byKey = await spawnAll(cfg)
     const direct = byKey.get('direct')!.label!.find((l) => l.startsWith('config_dir='))
     const viaLink = byKey.get('via_link')!.label!.find((l) => l.startsWith('config_dir='))
@@ -1105,7 +1356,7 @@ describe('spawnForPersona: config_dir label', () => {
 
   test('a configured path not created yet, with no symlink on it, gets the label of that path (its nearest existing ancestor\'s real path plus the rest)', async () => {
     const missing = join(fixtureDir, 'not-created', 'claude')
-    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x', claude_config_dir: missing } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ c: { working_directory: '/x', claude_config_dir: missing } }, fixtureDir))
     const params = (await spawnAll(cfg)).get('c')!
     expect(params.label).toContain(`config_dir=${configDirLabelValue(missing)}`)
   })
@@ -1133,7 +1384,7 @@ describe('spawnForPersona: persona identity', () => {
   test('an in-form name is its own key', async () => {
     const spawnCalls: import('agent-director').SpawnParams[] = []
     installStub({ spawnCalls })
-    const cfg = makeMultiPersonaConfig([{ name: 'ops_bot', working_directory: '/repo/ops' }], fixtureDir)
+    const cfg = applyFixtureConfig(makeMultiPersonaConfig([{ name: 'ops_bot', working_directory: '/repo/ops' }], fixtureDir))
 
     await spawnForPersona(personaOf(cfg, 'ops_bot'), cfg)
 
@@ -1146,11 +1397,11 @@ describe('spawnForPersona: persona identity', () => {
     const spawnCalls: import('agent-director').SpawnParams[] = []
     installStub({ spawnCalls })
     const topLevel = fixtureSubdir('top-level')
-    const cfg = makeStandInPersonaConfig(
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig(
       { c0example02: { name: 'C0EXAMPLE02', working_directory: '/repo/general' } },
       fixtureDir,
       { claude_config_dir: topLevel },
-    )
+    ))
 
     const result = await spawnForPersona(personaOf(cfg, 'c0example02'), cfg)
 
@@ -1181,7 +1432,7 @@ describe('spawnForPersona: persona identity', () => {
     const getCalls: import('agent-director').GetParams[] = []
     const resumeCalls: import('agent-director').ResumeParams[] = []
     const key = personaKey('General Chat')
-    const cfg = makeMultiPersonaConfig([{ name: 'General Chat', working_directory: '/x' }], fixtureDir)
+    const cfg = applyFixtureConfig(makeMultiPersonaConfig([{ name: 'General Chat', working_directory: '/x' }], fixtureDir))
     installStub({
       getCalls,
       resumeCalls,
@@ -1206,7 +1457,7 @@ describe('spawnForPersona: collision-then-act', () => {
     const spawnCalls: import('agent-director').SpawnParams[] = []
     const resumeCalls: import('agent-director').ResumeParams[] = []
     const killCalls: import('agent-director').KillParams[] = []
-    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir))
     installStub({
       spawnCalls,
       resumeCalls,
@@ -1227,7 +1478,7 @@ describe('spawnForPersona: collision-then-act', () => {
   test('ended state + ErrNoSessionId on resume → one reuse spawn of the same id, no delete', async () => {
     const spawnCalls: import('agent-director').SpawnParams[] = []
     const deleteCalls: StubDeleteParams[] = []
-    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir))
     installStub({
       spawnCalls,
       deleteCalls,
@@ -1254,7 +1505,7 @@ describe('spawnForPersona: collision-then-act', () => {
     const killCalls: import('agent-director').KillParams[] = []
     const deleteCalls: StubDeleteParams[] = []
     const resumeCalls: import('agent-director').ResumeParams[] = []
-    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir, { resume_enabled: false })
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir, { resume_enabled: false }))
     installStub({
       spawnCalls,
       killCalls,
@@ -1278,12 +1529,13 @@ describe('spawnForPersona: collision-then-act', () => {
 
   test('waiting state → reconnectMcp (sendKeys with /mcp reconnect)', async () => {
     const sendKeysCalls: import('agent-director').SendKeysParams[] = []
-    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir))
     installStub({
       sendKeysCalls,
       spawnQueue: [cannedErr<import('agent-director').SpawnResult>(errInstanceIdCollision())],
       getResult: personaRow(cfg, 'c', { state: 'waiting' }),
     })
+    confirmAcceptedTypedEnter('c', personaOf(cfg, 'c').working_directory)
     const result = await spawnForPersona(personaOf(cfg, 'c'), cfg)
     expect(result.action).toBe('reconnected')
     expect(sendKeysCalls).toHaveLength(2)
@@ -1292,7 +1544,7 @@ describe('spawnForPersona: collision-then-act', () => {
 
   test('pending/check_permission/ask_user → no-op', async () => {
     for (const state of ['pending', 'check_permission', 'ask_user']) {
-      const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir)
+      const cfg = applyFixtureConfig(makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir))
       installStub({
         spawnQueue: [cannedErr<import('agent-director').SpawnResult>(errInstanceIdCollision())],
         getResult: personaRow(cfg, 'c', { state }),
@@ -1314,7 +1566,7 @@ describe('spawnForPersona: collision-then-act', () => {
     const killCalls: import('agent-director').KillParams[] = []
     const deleteCalls: StubDeleteParams[] = []
     const home = useSpawnHome()
-    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir))
     installStub({
       spawnCalls,
       killCalls,
@@ -1385,7 +1637,7 @@ describe('spawnForPersona: collision-then-act', () => {
       ],
       getError: errSpawnNotFound(),
     })
-    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir))
     const result = await spawnForPersona(personaOf(cfg, 'c'), cfg)
     expect(result.action).toBe('spawned')
     expect(spawnCalls).toHaveLength(2)
@@ -1418,7 +1670,7 @@ describe('collision ladder: ErrInvalidFlags on resume makes one version re-check
     stops = []
     installAdVersionRecheck({
       resolveSystemBinary: makeStubResolveSystemBinary({ calls: resolveCalls }),
-      baselineVersion: PHASE1_RC_VERSION,
+      baselineVersion: AGENT_DELIVERY_VERSION,
       recordStartupError: () => {},
       stop: (exitCode) => { stops.push(exitCode) },
       log: () => {},
@@ -1439,7 +1691,7 @@ describe('collision ladder: ErrInvalidFlags on resume makes one version re-check
       killCalls: [] as import('agent-director').KillParams[],
       deleteCalls: [] as StubDeleteParams[],
     }
-    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir))
     installStub({
       ...calls,
       spawnQueue: [
@@ -1514,7 +1766,7 @@ describe('collision ladder: ErrInvalidFlags on resume makes one version re-check
     resetAdVersionRecheckForTests()
     installAdVersionRecheck({
       resolveSystemBinary: makeStubResolveSystemBinary({ calls: resolveCalls, outcomes: [outcome] }),
-      baselineVersion: PHASE1_RC_VERSION,
+      baselineVersion: AGENT_DELIVERY_VERSION,
       recordStartupError: () => {},
       stop: (exitCode) => { stops.push(exitCode) },
       log: () => {},
@@ -1684,7 +1936,7 @@ describe('compareRowToPersona', () => {
   ])('row cwd %s → cwdMatches=%p', (_label, expected, build) => {
     const f = compareFixture()
     const { rowCwd, personaWork } = build(f)
-    const persona = { agent: CLAUDE_PROFILE.agent, working_directory: personaWork, claude_config_dir: f.config }
+    const persona = { agent: CLAUDE_PROFILE.agent, agent_delivery: 'busy_send' as const, working_directory: personaWork, claude_config_dir: f.config }
     const row = { cwd: rowCwd, labels: { config_dir: personaConfigDirLabelValue(f.config, f.home) }, agent: CLAUDE_PROFILE.agent }
     expect(compareRowToPersona(row, persona, f.home).cwdMatches).toBe(expected)
   })
@@ -1717,7 +1969,7 @@ describe('compareRowToPersona', () => {
     const { label, configDir } = build(f)
     const labels: Record<string, string> = { service: 'cscb', persona: 'C' }
     if (label !== undefined) labels['config_dir'] = label
-    const result = compareRowToPersona({ cwd: f.work, labels, agent: CLAUDE_PROFILE.agent }, { agent: CLAUDE_PROFILE.agent, working_directory: f.work, claude_config_dir: configDir }, f.home)
+    const result = compareRowToPersona({ cwd: f.work, labels, agent: CLAUDE_PROFILE.agent }, { agent: CLAUDE_PROFILE.agent, agent_delivery: 'busy_send' as const, working_directory: f.work, claude_config_dir: configDir }, f.home)
     expect(result.configDirMatches).toBe(expected)
     expect(result.configDirLabel).toBe(label)
     // The expected label is the one a spawn of the persona writes.
@@ -1748,7 +2000,7 @@ describe('compareRowToPersona', () => {
     ['an earlier release\'s row against a persona with both', { model: 'Echidna', effort: 'medium' }, {}, [MODEL_LABEL_KEY, EFFORT_LABEL_KEY]],
   ])('Start Values: %s; the other fields as for the same row and persona with no Start Values', (_label, personaValues, rowValues, expected) => {
     const f = compareFixture()
-    const persona = { agent: CLAUDE_PROFILE.agent, working_directory: f.work, claude_config_dir: f.config }
+    const persona = { agent: CLAUDE_PROFILE.agent, agent_delivery: 'busy_send' as const, working_directory: f.work, claude_config_dir: f.config }
     const labels = { service: 'cscb', persona: 'C', tag_prompt: '1', config_dir: personaConfigDirLabelValue(f.config, f.home) }
 
     const result = compareRowToPersona({ cwd: f.work, labels: { ...labels, ...startLabelsOf(rowValues) }, agent: CLAUDE_PROFILE.agent }, { ...persona, ...personaValues }, f.home)
@@ -1773,7 +2025,7 @@ describe('compareRowToPersona', () => {
       agent_args: [`${MODEL_ARG_PREFIX}${argValues.model}`, `${EFFORT_ARG_PREFIX}${argValues.effort}`],
       agent: CLAUDE_PROFILE.agent,
     }
-    const persona = { agent: CLAUDE_PROFILE.agent, working_directory: f.work, claude_config_dir: f.config, model: 'Okapi', effort: 'high' as const }
+    const persona = { agent: CLAUDE_PROFILE.agent, agent_delivery: 'busy_send' as const, working_directory: f.work, claude_config_dir: f.config, model: 'Okapi', effort: 'high' as const }
     expect(compareRowToPersona(row, persona, f.home).startValuesDiffering).toEqual(expected)
   })
 
@@ -1889,7 +2141,7 @@ describe('collision ladder: cwd guard', () => {
   /** Persona `C` with working_directory `work` (a real temp directory by default), the seam home installed. */
   function guardConfig(work = fixtureSubdir('work')): { cfg: PersonaConfig; work: string } {
     useSpawnHome()
-    const cfg = makeStandInPersonaConfig({ c: { working_directory: work } }, fixtureDir, { agent_director_poll_interval_ms: 1 })
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ c: { working_directory: work } }, fixtureDir, { agent_director_poll_interval_ms: 1 }))
     return { cfg, work }
   }
 
@@ -1966,6 +2218,7 @@ describe('collision ladder: cwd guard', () => {
     const calls = newLadderCalls()
     // agent-director records the real path the spawn ran in.
     installCollision(personaRow(cfg, 'c', { state, cwd: realpathSync(real) }), calls)
+    if (state === 'waiting') confirmAcceptedTypedEnter('c', personaOf(cfg, 'c').working_directory)
 
     const result = await spawnForPersona(personaOf(cfg, 'c'), cfg)
 
@@ -2032,11 +2285,11 @@ function labelConfig(
 ): { cfg: PersonaConfig; home: string; configDir: string } {
   const home = useSpawnHome()
   const configDir = fixtureSubdir('claude-config')
-  const cfg = makeStandInPersonaConfig(
+  const cfg = applyFixtureConfig(makeStandInPersonaConfig(
     { c: { working_directory: fixtureSubdir('work'), claude_config_dir: configDir } },
     fixtureDir,
     { agent_director_poll_interval_ms: 1, ...overrides },
-  )
+  ))
   return { cfg, home, configDir }
 }
 
@@ -2161,11 +2414,11 @@ describe('collision ladder: config_dir guard before resume', () => {
       } else {
         real = linkClaudeDir(home)
       }
-      const cfg = makeStandInPersonaConfig(
+      const cfg = applyFixtureConfig(makeStandInPersonaConfig(
         { c: { working_directory: fixtureSubdir('work'), claude_config_dir: configDir } },
         fixtureDir,
         { agent_director_poll_interval_ms: 1 },
-      )
+      ))
       const labels = { ...personaRow(cfg, 'c').labels, config_dir: configDirLabelValue(real) }
       const calls = newLadderCalls()
       installResumeEntry('ended', personaRow(cfg, 'c', { labels }), calls)
@@ -2191,6 +2444,7 @@ describe('collision ladder: config_dir guard before resume', () => {
       ...calls,
       spawnQueue: [cannedErr<import('agent-director').SpawnResult>(errInstanceIdCollision())],
       getResult: personaRow(cfg, 'c', { state: 'waiting', labels: labelsFor('changed', cfg, home) }),
+      sendKeysFn: connectTypedOnEnter('c', personaOf(cfg, 'c').working_directory),
     })
 
     const result = await spawnForPersona(personaOf(cfg, 'c'), cfg)
@@ -2236,9 +2490,9 @@ describe('collision ladder: config_dir guard before resume', () => {
     const work = fixtureSubdir('work')
     const earlier = fixtureSubdir('top-level-config')
     const later = fixtureSubdir('persona-config')
-    const before = makeStandInPersonaConfig({ c: { working_directory: work } }, fixtureDir, { claude_config_dir: earlier })
+    const before = applyFixtureConfig(makeStandInPersonaConfig({ c: { working_directory: work } }, fixtureDir, { claude_config_dir: earlier }))
     expect(personaOf(before, 'c').claude_config_dir).toBe(earlier) // inherited
-    const after = makeStandInPersonaConfig({ c: { working_directory: work, claude_config_dir: later } }, fixtureDir, { claude_config_dir: earlier })
+    const after = applyFixtureConfig(makeStandInPersonaConfig({ c: { working_directory: work, claude_config_dir: later } }, fixtureDir, { claude_config_dir: earlier }))
     expect(personaOf(after, 'c').claude_config_dir).toBe(later) // overridden
     // The row a spawn under the earlier configuration left behind.
     const row = personaRow(before, 'c', { state: 'ended' })
@@ -2251,6 +2505,7 @@ describe('collision ladder: config_dir guard before resume', () => {
       spawnQueue: [cannedErr<import('agent-director').SpawnResult>(errInstanceIdCollision())],
       getResult: row,
     })
+    applyFixtureConfig(before)
     expect(await spawnForPersona(personaOf(before, 'c'), before)).toEqual({ key: 'c', action: 'resumed' })
     expect(controlResume).toHaveLength(1)
     resetClientForTests()
@@ -2269,6 +2524,7 @@ describe('collision ladder: config_dir guard before resume', () => {
       getResult: row,
     })
 
+    applyFixtureConfig(after)
     const result = await spawnForPersona(personaOf(after, 'c'), after)
 
     expect(result).toEqual({ key: 'c', action: 'spawned' })
@@ -2298,11 +2554,11 @@ describe('collision ladder: Start Values guard before resume', () => {
   /** Persona `c` with `values`, a real working directory and a real per-persona claude_config_dir; `overrides` go to the server-wide settings. */
   function valuesConfig(values: StartValues, overrides: Partial<Omit<PersonaConfig, 'personas'>> = {}): PersonaConfig {
     useSpawnHome()
-    return makeStandInPersonaConfig(
+    return applyFixtureConfig(makeStandInPersonaConfig(
       { c: { working_directory: fixtureSubdir('work'), claude_config_dir: fixtureSubdir('claude-config'), ...values } },
       fixtureDir,
       { agent_director_poll_interval_ms: 1, ...overrides },
-    )
+    ))
   }
 
   /** `c`'s row holding a conversation, its Start Labels written from `rowValues`; `overrides` win. */
@@ -2551,8 +2807,8 @@ const GUARD_INSTANCE = `${PERSONA_INSTANCE_ID_PREFIX}${GUARD_KEY}`
 // session. Its end-of-turn suggestion fork runs the session's PreToolUse
 // hooks and flips an idle persona's row to `working`, so every spawn a ladder
 // makes carries CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false in `extra_env`.
-// agent-director's resume takes only the instance ID and restores the env it
-// stored with the row at spawn, so a resume passes nothing else.
+// agent-director restores the env stored with the row at spawn. Codex resumes
+// pass only the instance ID; Claude also passes current delivery/timing, never env.
 // ---------------------------------------------------------------------------
 
 describe('prompt suggestions off on every launch', () => {
@@ -2659,7 +2915,7 @@ describe('prompt suggestions off on every launch', () => {
     expect(calls.spawnCalls).toHaveLength(path.spawns)
     expect(calls.resumeCalls).toHaveLength(path.resumes)
     for (const params of calls.spawnCalls) expect(params.extra_env?.[VAR]).toBe(OFF)
-    for (const params of calls.resumeCalls) expect(params).toEqual({ instance_id: 'cscb_c' })
+    for (const params of calls.resumeCalls) expect(params).toEqual({ instance_id: 'cscb_c', delivery: 'busy_send', send_mode: 'steer_turn' })
   })
 
   test('a row this version spawned resumes with it: agent-director restores the env stored at the spawn', async () => {
@@ -2786,11 +3042,11 @@ describe('launchSession: a key outside the applied set', () => {
     const readLog = captureStartupErrors()
     useSpawnHome()
     const configDir = fixtureSubdir('claude-config')
-    const cfg = makeMultiPersonaConfig(
+    const cfg = applyFixtureConfig(makeMultiPersonaConfig(
       [{ name: GUARD_NAME, working_directory: fixtureSubdir('work'), claude_config_dir: configDir }],
       fixtureDir,
       { agent_director_poll_interval_ms: 1 },
-    )
+    ))
     let appliedSet: readonly Persona[] = cfg.personas
     const events: LaunchEvent[] = []
     const calls = makeStubCallLog()
@@ -2862,9 +3118,9 @@ describe('next launch: the applied values at launch time (next-launch rows)', ()
     // Claude Code creates it at first launch; its parent's real path differs from the lexical one.
     const newDir = join(linkParent, 'claude-config-new')
     const configFor = (claude_config_dir: string, stop_hook_bootstrap: boolean) =>
-      makeMultiPersonaConfig([{ name: GUARD_NAME, working_directory: work, claude_config_dir, stop_hook_bootstrap }], fixtureDir, {
+      applyFixtureConfig(makeMultiPersonaConfig([{ name: GUARD_NAME, working_directory: work, claude_config_dir, stop_hook_bootstrap }], fixtureDir, {
         agent_director_poll_interval_ms: 1,
-      })
+      }))
     const before = configFor(oldDir, true)
     const after = configFor(newDir, false)
     let applied = before
@@ -2918,7 +3174,7 @@ describe('next launch: the applied values at launch time (next-launch rows)', ()
     useSpawnHome()
     const work = fixtureSubdir('work')
     const configFor = (values: StartValues) =>
-      makeMultiPersonaConfig([{ name: GUARD_NAME, working_directory: work, ...values }], fixtureDir, { agent_director_poll_interval_ms: 1 })
+      applyFixtureConfig(makeMultiPersonaConfig([{ name: GUARD_NAME, working_directory: work, ...values }], fixtureDir, { agent_director_poll_interval_ms: 1 }))
     const before = configFor({ model: 'Mongoose', effort: 'low' })
     const after = configFor({ model: 'Nilgai', effort: 'max' })
 
@@ -2967,7 +3223,7 @@ describe('next launch: the applied values at launch time (next-launch rows)', ()
 
 describe('spawnForPersona: fixed instance ID and one launch in flight per persona', () => {
   test('the same persona spawned twice in turn: both spawns use cscb_<key>; the second meets ErrInstanceIdCollision and resolves through the ladder', async () => {
-    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir))
     const spawnCalls: import('agent-director').SpawnParams[] = []
     const getCalls: import('agent-director').GetParams[] = []
     const sendKeysCalls: import('agent-director').SendKeysParams[] = []
@@ -2982,6 +3238,7 @@ describe('spawnForPersona: fixed instance ID and one launch in flight per person
       getResult: personaRow(cfg, 'c', { state: 'waiting' }),
     })
 
+    confirmAcceptedTypedEnter('c', personaOf(cfg, 'c').working_directory)
     const first = await spawnForPersona(personaOf(cfg, 'c'), cfg)
     const second = await spawnForPersona(personaOf(cfg, 'c'), cfg)
 
@@ -2994,7 +3251,7 @@ describe('spawnForPersona: fixed instance ID and one launch in flight per person
   })
 
   test('two overlapping calls for one persona make exactly one spawn and both get the same result', async () => {
-    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir))
     const held = holdSpawns(installStub({}))
     const persona = personaOf(cfg, 'c')
 
@@ -3015,7 +3272,7 @@ describe('spawnForPersona: fixed instance ID and one launch in flight per person
 
   test('a launchSession for K issued while startupSessionManager is launching K joins that launch: one spawn in total', async () => {
     captureStartupErrors()
-    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir))
     const held = holdSpawns(installStub({}))
 
     const start = startupSessionManager(cfg, { concurrency: 1 })
@@ -3030,7 +3287,7 @@ describe('spawnForPersona: fixed instance ID and one launch in flight per person
   })
 
   test('overlapping calls for two personas make one spawn each, and neither waits for the other', async () => {
-    const cfg = makeStandInPersonaConfig({ k: { working_directory: '/x/k' }, l: { working_directory: '/x/l' } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ k: { working_directory: '/x/k' }, l: { working_directory: '/x/l' } }, fixtureDir))
     const held = holdSpawns(installStub({}))
 
     const k = spawnForPersona(personaOf(cfg, 'k'), cfg)
@@ -3052,7 +3309,7 @@ describe('spawnForPersona: fixed instance ID and one launch in flight per person
   })
 
   test('isLaunchInFlight is true for a persona only while its launch is unsettled; other keys stay false', async () => {
-    const cfg = makeStandInPersonaConfig({ k: { working_directory: '/x/k' }, l: { working_directory: '/x/l' } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ k: { working_directory: '/x/k' }, l: { working_directory: '/x/l' } }, fixtureDir))
     const held = holdSpawns(installStub({}))
     expect(isLaunchInFlight('k')).toBe(false)
 
@@ -3068,7 +3325,7 @@ describe('spawnForPersona: fixed instance ID and one launch in flight per person
 
   test.each(['success', 'failed', 'a throw'] as const)('after a launch settles (%s), the next call for the persona starts a new ladder', async (settlement) => {
     captureStartupErrors()
-    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir))
     const spawnCalls: import('agent-director').SpawnParams[] = []
     const first =
       settlement === 'success'
@@ -3202,7 +3459,7 @@ describe('launch attempt: the retrying result and launchSession\'s \'refused\'',
   function installSpawnRejects(build: () => Error): { cfg: PersonaConfig; spawnCalls: import('agent-director').SpawnParams[] } {
     const spawnCalls: import('agent-director').SpawnParams[] = []
     installStub({ spawnCalls, spawnError: build() })
-    return { cfg: makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir), spawnCalls }
+    return { cfg: applyFixtureConfig(makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir)), spawnCalls }
   }
 
   test.each(SPAWN_ANSWERS)('the spawn answers %s: retrying iff a refusal armed the timer, for C only', async (_label, build, answer) => {
@@ -3247,7 +3504,7 @@ describe('launch attempt: the retrying result and launchSession\'s \'refused\'',
 
   test('a `get` error inside the ladder (the collision read, UNCLASSIFIED) arms a read error, and the launch answers retrying', async () => {
     installRecordingSink()
-    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir))
     installStub({ spawnError: errInstanceIdCollision(), getError: errInternal() })
 
     let result: Awaited<ReturnType<typeof spawnForPersona>> | undefined
@@ -3261,7 +3518,7 @@ describe('launch attempt: the retrying result and launchSession\'s \'refused\'',
 
   test('a joining call gets the ladder\'s retrying result; the timer is armed once', async () => {
     installRecordingSink()
-    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir))
     const held = holdSpawns(installStub({}))
     const persona = personaOf(cfg, 'c')
 
@@ -3283,7 +3540,7 @@ describe('launch attempt: the retrying result and launchSession\'s \'refused\'',
 
   test('a launchSession that joins the start pass\'s retrying launch answers \'refused\'; the start pass counts it under retrying, never failed', async () => {
     installRecordingSink()
-    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir))
     const held = holdSpawns(installStub({}))
 
     let startResult!: Awaited<ReturnType<typeof startupSessionManager>>
@@ -3311,14 +3568,14 @@ describe('launch attempt: the retrying result and launchSession\'s \'refused\'',
       if (params.instance_id === 'cscb_beta') throw errTmuxUnresponsive('spawn')
       return realSpawn(params)
     }
-    const cfg = makeMultiPersonaConfig(
+    const cfg = applyFixtureConfig(makeMultiPersonaConfig(
       [
         { name: 'alpha', working_directory: '/x1' },
         { name: 'beta', working_directory: '/x2' },
         { name: 'gamma', working_directory: '/x3' },
       ],
       fixtureDir,
-    )
+    ))
 
     let result!: Awaited<ReturnType<typeof startupSessionManager>>
     await withCapturedErr(async () => {
@@ -3829,14 +4086,14 @@ describe('reconcileOrphans: the start sweep by persona kills its live strays wit
     const betaReal = realpathSync(fixtureSubdir('beta-work'))
     const betaLink = join(fixtureDir, 'beta-link')
     symlinkSync(betaReal, betaLink)
-    const cfg = makeMultiPersonaConfig(
+    const cfg = applyFixtureConfig(makeMultiPersonaConfig(
       [
         { name: 'alpha', working_directory: fixtureSubdir('alpha-work') },
         { name: 'beta', working_directory: betaLink },
         { name: 'gamma', working_directory: fixtureSubdir('gamma-work') },
       ],
       fixtureDir,
-    )
+    ))
     return { cfg, home, betaReal }
   }
 
@@ -3907,14 +4164,14 @@ describe('reconcileOrphans: the start sweep by persona kills its live strays wit
     async (variant) => {
       const home = useSpawnHome()
       const broken = brokenWorkdir(variant)
-      const cfg = makeMultiPersonaConfig(
+      const cfg = applyFixtureConfig(makeMultiPersonaConfig(
         [
           { name: 'alpha', working_directory: fixtureSubdir('alpha-work') },
           { name: 'delta', working_directory: broken.workingDirectory },
           { name: 'gamma', working_directory: fixtureSubdir('gamma-work') },
         ],
         fixtureDir,
-      )
+      ))
       const alpha = personaOf(cfg, 'alpha')
       const delta = personaOf(cfg, 'delta')
       const gamma = personaOf(cfg, 'gamma')
@@ -3966,13 +4223,13 @@ describe('reconcileOrphans: the start sweep by persona kills its live strays wit
     const home = useSpawnHome()
     const first = brokenWorkdir('a missing directory, row cwd the configured path', 'first')
     const second = brokenWorkdir('a dangling symlink, row cwd its old real target', 'second')
-    const cfg = makeMultiPersonaConfig(
+    const cfg = applyFixtureConfig(makeMultiPersonaConfig(
       [
         { name: 'delta', working_directory: first.workingDirectory },
         { name: 'epsilon', working_directory: second.workingDirectory },
       ],
       fixtureDir,
-    )
+    ))
     const killCalls: import('agent-director').KillParams[] = []
     const deleteCalls: StubDeleteParams[] = []
     installStub({
@@ -4008,14 +4265,14 @@ describe('reconcileOrphans: the start sweep by persona kills its live strays wit
     const alphaWork = fixtureSubdir('alpha-work')
     const delta = brokenWorkdir('a missing directory, row cwd the configured path', 'delta')
     const epsilon = brokenWorkdir('a dangling symlink, row cwd its old real target', 'epsilon')
-    const cfg = makeMultiPersonaConfig(
+    const cfg = applyFixtureConfig(makeMultiPersonaConfig(
       [
         { name: 'alpha', working_directory: alphaWork },
         { name: 'delta', working_directory: delta.workingDirectory },
         { name: 'epsilon', working_directory: epsilon.workingDirectory },
       ],
       fixtureDir,
-    )
+    ))
     const killCalls: import('agent-director').KillParams[] = []
     const deleteCalls: StubDeleteParams[] = []
     installStub({
@@ -4236,7 +4493,7 @@ describe('reconcileOrphans: the start sweep by persona kills its live strays wit
       ['answers a survivor-naming ErrTmuxKillFailed, then a read of ended ends the tries', () => {
         const survivor = survivorNaming('sweep-survivor-then-ended')
         return {
-          script: { killQueue: [cannedErr(survivor)], statusQueue: [cannedOk(cannedStatusResult({ state: 'ended' }))] },
+          script: { killQueue: [cannedErr(survivor)], statusQueue: confirmedPendingReads([cannedOk(cannedStatusResult({ state: 'ended' }))]) },
           standing: { kind: KILL_OUTCOME_ROW_FINISHED, read: KILL_ROW_FINISHED_ENDED },
           tries: 1,
           reads: 1,
@@ -4327,7 +4584,7 @@ describe('reconcileOrphans: the start sweep by persona kills its live strays wit
         resetAdVersionRecheckForTests()
         installAdVersionRecheck({
           resolveSystemBinary: makeStubResolveSystemBinary({ calls: resolveCalls, outcomes: [outcome] }),
-          baselineVersion: PHASE1_RC_VERSION,
+          baselineVersion: AGENT_DELIVERY_VERSION,
           recordStartupError: () => {},
           stop: (exitCode) => { stops.push(exitCode) },
           log: () => {},
@@ -4345,7 +4602,7 @@ describe('reconcileOrphans: the start sweep by persona kills its live strays wit
       })
 
       test('the re-check passes → exactly one re-check, no stop; the row kept (no delete), counted kept with a failed kill, one orphan-cleanup entry naming the UNCLASSIFIED outcome and its re-check; nothing armed or reported', async () => {
-        installRecheck({ version: PHASE1_RC_VERSION })
+        installRecheck({ version: AGENT_DELIVERY_VERSION })
         const err = errInvalidFlags('kill')
 
         const r = await sweepOne('cscb_alpha_old', 'alpha', { killError: err })
@@ -5496,7 +5753,7 @@ describe('reconcileOrphans: the start sweep by persona kills its live strays wit
         ],
         [
           'the status read between the tries answers CONFIG, the shutdown begun as it was made',
-          () => ({ killQueue: [cannedErr(errTmuxUnresponsive('kill')), cannedOk(cannedKillResult(true))], statusQueue: [cannedErr(errConfigMalformed())] }),
+          () => ({ killQueue: [cannedErr(errTmuxUnresponsive('kill')), cannedOk(cannedKillResult(true))], statusQueue: confirmedPendingReads([cannedErr(errConfigMalformed())]) }),
           (h) => h.stub.calls.statusCalls.length > 0,
           AD_ERROR_CLASS_CONFIG,
           'status read between kill tries',
@@ -5729,7 +5986,7 @@ describe('collision ladder: a directory-broken persona keeps its row', () => {
   /** Persona `C` in `workingDirectory`, the seam home installed. */
   function brokenConfig(workingDirectory: string): PersonaConfig {
     useSpawnHome()
-    return makeStandInPersonaConfig({ c: { working_directory: workingDirectory } }, fixtureDir, { agent_director_poll_interval_ms: 1 })
+    return applyFixtureConfig(makeStandInPersonaConfig({ c: { working_directory: workingDirectory } }, fixtureDir, { agent_director_poll_interval_ms: 1 }))
   }
 
   /** `n` colliding spawns, then one that succeeds. */
@@ -5879,6 +6136,7 @@ describe('collision ladder: a directory-broken persona keeps its row', () => {
       expect(sweepLog).toContain(deferredSweepLine('c', 'c', broken.workingDirectory))
 
       broken.recreate()
+      if (action === 'reconnected') confirmAcceptedTypedEnter('c', personaOf(cfg, 'c').working_directory)
       const { result, errLog } = await launch(cfg)
 
       expect(result).toEqual({ key: 'c', action })
@@ -5970,11 +6228,11 @@ describe('an unresolvable claude_config_dir keeps the row and skips the launch',
     const readLog = captureStartupErrors()
     useSpawnHome()
     const configDir = fixtureSubdir('claude-config')
-    const cfg = makeMultiPersonaConfig(
+    const cfg = applyFixtureConfig(makeMultiPersonaConfig(
       [codex ? { name: GUARD_NAME, working_directory: fixtureSubdir('work'), agent: CODEX_PROFILE.agent, codex_home: configDir } : { name: GUARD_NAME, working_directory: fixtureSubdir('work'), claude_config_dir: configDir }],
       fixtureDir,
       { agent_director_poll_interval_ms: 1 },
-    )
+    ))
     const persona = personaOf(cfg, GUARD_KEY)
     if (codex) setSystemPromptPreparer(createLaunchPromptPreparer({ appliedConfig: () => cfg, stateDir: fixtureSubdir('prompts'), removeLegacyReplyHooks: () => {}, log: () => {} }))
     // The row the persona's last spawn left: its label matches the directory.
@@ -6183,13 +6441,13 @@ describe('an unresolvable claude_config_dir keeps the row and skips the launch',
     const readLog = captureStartupErrors()
     useSpawnHome()
     const aDir = fixtureSubdir('claude-config-a')
-    const cfg = makeMultiPersonaConfig(
+    const cfg = applyFixtureConfig(makeMultiPersonaConfig(
       [
         { name: 'Alpha Desk', working_directory: fixtureSubdir('work-a'), claude_config_dir: aDir },
         { name: 'Beta Ops', working_directory: fixtureSubdir('work-b'), claude_config_dir: fixtureSubdir('claude-config-b') },
       ],
       fixtureDir,
-    )
+    ))
     const [a, b] = cfg.personas as [Persona, Persona]
     const calls = makeStubCallLog()
     installStub(calls)
@@ -6228,11 +6486,11 @@ describe('an unresolvable claude_config_dir keeps the row and skips the launch',
     const expected = configDirLabelValue(join(realpathSync(realParent), 'nested', 'claude'))
     // A symlink on the path: the lexical label would differ.
     expect(expected).not.toBe(configDirLabelValue(configDir))
-    const cfg = makeStandInPersonaConfig(
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig(
       { c: { working_directory: fixtureSubdir('work'), claude_config_dir: configDir } },
       fixtureDir,
       { agent_director_poll_interval_ms: 1 },
-    )
+    ))
     const first = makeStubCallLog()
     installStub(first)
 
@@ -6308,7 +6566,7 @@ describe('compareRowToPersona and personaConfigDirLabelValue with an unresolvabl
     // The label the lexical fallback would have computed and matched.
     const row = { cwd: work, labels: { tag_prompt: '1', service: 'cscb', persona: 'C', config_dir: configDirLabelValue(configDir) }, agent: CLAUDE_PROFILE.agent }
 
-    const result = compareRowToPersona(row, { agent: CLAUDE_PROFILE.agent, working_directory: work, claude_config_dir: configDir }, home, undefined, fs)
+    const result = compareRowToPersona(row, { agent: CLAUDE_PROFILE.agent, agent_delivery: 'busy_send' as const, working_directory: work, claude_config_dir: configDir }, home, undefined, fs)
 
     expect(result).toEqual({
       cwdMatches: true,
@@ -6341,7 +6599,7 @@ describe('compareRowToPersona and personaConfigDirLabelValue with an unresolvabl
     const notYet = join(fixtureDir, 'not-created', 'claude')
     for (const configDir of [existing, notYet]) {
       const label = personaConfigDirLabelValue(configDir, home)
-      const persona = { agent: CLAUDE_PROFILE.agent, working_directory: work, claude_config_dir: configDir }
+      const persona = { agent: CLAUDE_PROFILE.agent, agent_delivery: 'busy_send' as const, working_directory: work, claude_config_dir: configDir }
       const matching = compareRowToPersona({ cwd: work, labels: { config_dir: label }, agent: CLAUDE_PROFILE.agent }, persona, home)
       expect(matching).toMatchObject({ configDirResolved: true, configDirMatches: true, expectedConfigDirLabel: label })
       const stale = compareRowToPersona({ cwd: work, labels: { config_dir: 'aaaaaaaaaaaa' }, agent: CLAUDE_PROFILE.agent }, persona, home)
@@ -6365,7 +6623,7 @@ describe('startupSessionManager', () => {
       if (callIdx === 2) throw new Error('boom')
       return realSpawn(params)
     }
-    const cfg = makeMultiPersonaConfig(
+    const cfg = applyFixtureConfig(makeMultiPersonaConfig(
       [
         // alpha is listed in two channels and still counts once.
         {
@@ -6380,7 +6638,7 @@ describe('startupSessionManager', () => {
         { name: 'gamma', working_directory: '/x3' },
       ],
       fixtureDir,
-    )
+    ))
     const result = await startupSessionManager(cfg, { concurrency: 1 })
     expect(result.succeeded + result.failed).toBe(3)
     expect(result.failed).toBe(1)
@@ -6398,7 +6656,7 @@ describe('startupSessionManager', () => {
   test('one persona listed in two channels produces exactly one spawn', async () => {
     const spawnCalls: import('agent-director').SpawnParams[] = []
     installStub({ spawnCalls })
-    const cfg = makeMultiPersonaConfig(
+    const cfg = applyFixtureConfig(makeMultiPersonaConfig(
       [
         {
           name: 'alpha',
@@ -6417,7 +6675,7 @@ describe('startupSessionManager', () => {
         },
       ],
       fixtureDir,
-    )
+    ))
 
     const result = await startupSessionManager(cfg)
 
@@ -6452,7 +6710,7 @@ describe('startupSessionManager', () => {
     installStub({ spawnError: launchFailure })
     const name = 'Ops "Prod" Bot'
     const key = personaKey(name)
-    const cfg = makeMultiPersonaConfig([{ name, working_directory: '/x/ops' }], fixtureDir)
+    const cfg = applyFixtureConfig(makeMultiPersonaConfig([{ name, working_directory: '/x/ops' }], fixtureDir))
     const lines: string[] = []
     const realError = console.error
     console.error = (...args: unknown[]) => { lines.push(args.map(String).join(' ')) }
@@ -6528,7 +6786,7 @@ describe('startupSessionManager: bring-up', () => {
     managers.push(h.manager)
     const [a, b] = h.personas as [Persona, Persona]
     const lines = h.lines
-    const cfg = h.config!
+    const cfg = applyFixtureConfig(h.config!)
     const bringUp = createPersonaBringUpController({
       connections: {
         bringUp: h.connections.bringUp,
@@ -6846,10 +7104,10 @@ describe('startupSessionManager: bring-up', () => {
   })
 
   test('without bringUp: launches go through the same pool in config order, at most `concurrency` at once', async () => {
-    const cfg = makeMultiPersonaConfig(
+    const cfg = applyFixtureConfig(makeMultiPersonaConfig(
       ['alpha', 'beta', 'gamma', 'delta'].map((name) => ({ name, working_directory: `/x/${name}` })),
       fixtureDir,
-    )
+    ))
     const held = holdSpawns(installStub({}))
     const launched = () => held.calls.map((p) => p.instance_id)
 
@@ -6896,7 +7154,7 @@ describe('ErrTmuxSendKeys at the reconnect + reconnect outcome', () => {
     const readLog = captureStartupErrors()
     const resumeCalls: import('agent-director').ResumeParams[] = []
     const sendKeysCalls: import('agent-director').SendKeysParams[] = []
-    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir))
     installStub({
       spawnQueue: [cannedErr<import('agent-director').SpawnResult>(errInstanceIdCollision())],
       getResult: personaRow(cfg, 'c', { state: 'waiting' }),
@@ -6922,7 +7180,7 @@ describe('ErrTmuxSendKeys at the reconnect + reconnect outcome', () => {
     const spawnCalls: import('agent-director').SpawnParams[] = []
     const sendKeysCalls: import('agent-director').SendKeysParams[] = []
     const getCalls: import('agent-director').GetParams[] = []
-    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir))
     installStub({
       sendKeysCalls,
       spawnCalls,
@@ -6933,7 +7191,7 @@ describe('ErrTmuxSendKeys at the reconnect + reconnect outcome', () => {
         cannedErr<import('agent-director').SpawnResult>(errInstanceIdCollision()),
         cannedOk<StubSpawnResult>({ instance_id: 'cscb_c' } as import('agent-director').SpawnResult),
       ],
-      getQueue: [cannedOk(personaRow(cfg, 'c', { state: 'waiting' })), cannedOk(personaRow(cfg, 'c', { state: 'waiting' })), cannedOk(personaRow(cfg, 'c', { state: 'waiting' }))],
+      getQueue: confirmedPendingReads([cannedOk(personaRow(cfg, 'c', { state: 'waiting' })), cannedOk(personaRow(cfg, 'c', { state: 'waiting' })), cannedOk(personaRow(cfg, 'c', { state: 'waiting' }))]),
       getResult: personaRow(cfg, 'c', { state: LIVENESS_DEAD_ROW_ENDED }),
       sendKeysError: errTmuxSendKeys(),
       resumeError: errSpawnNotResumable(), // stale `waiting` row rejects resume
@@ -6951,7 +7209,7 @@ describe('ErrTmuxSendKeys at the reconnect + reconnect outcome', () => {
     const readLog = captureStartupErrors()
     const sendKeysCalls: import('agent-director').SendKeysParams[] = []
     const spawnCalls: import('agent-director').SpawnParams[] = []
-    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir))
     installStub({
       sendKeysCalls,
       spawnCalls,
@@ -6978,7 +7236,7 @@ describe('ErrTmuxSendKeys at the reconnect + reconnect outcome', () => {
     // answers GONE — the 2026-09-18 post-reboot outage shape — AND the
     // resume recovery fails, so both must land in the failed bucket.
     const sendKeysCalls: import('agent-director').SendKeysParams[] = []
-    const cfg = makeStandInPersonaConfig({ c1: { working_directory: '/x1' }, c2: { working_directory: '/x2' } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ c1: { working_directory: '/x1' }, c2: { working_directory: '/x2' } }, fixtureDir))
     const stub = installStub({
       sendKeysCalls,
       spawnQueue: [
@@ -7148,7 +7406,7 @@ describe('waitForWaitingAndReconnect timeout liveness + dead-session recovery', 
       findMissingResult: cannedFindMissing(), // empty sweep — a genuinely-alive long-turn row is untouched
       statusResult: { state: 'working' } as import('agent-director').StatusResult, // process mid-long-turn
     })
-    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 })
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 }))
     const result = await waitForWaitingAndReconnect('c', cfg)
     expect(result).toBe('not-reconnected')
     expect(sendKeysCalls).toEqual([])
@@ -7167,7 +7425,7 @@ describe('waitForWaitingAndReconnect timeout liveness + dead-session recovery', 
       findMissingResult: cannedFindMissing(),
       statusResult: { state: 'working' } as import('agent-director').StatusResult, // stays live → up-front sweep does not short-circuit the loop
     })
-    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 })
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 }))
     const result = await waitForWaitingAndReconnect('c', cfg)
     expect(result).toBe('not-reconnected') // status live at timeout → left alive, nothing typed
     // Up-front sweep + fresh timeout sweep = 2 (TTL=0 defeats memo reuse).
@@ -7192,7 +7450,7 @@ describe('waitForWaitingAndReconnect timeout liveness + dead-session recovery', 
       statusFn: () =>
         ({ state: findMissingCalls.length >= 2 ? 'missing' : 'working' }) as import('agent-director').StatusResult,
     })
-    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 })
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 }))
     const result = await waitForWaitingAndReconnect('c', cfg)
     expect(result).toBe('dead-session')
   })
@@ -7237,7 +7495,7 @@ describe('waitForWaitingAndReconnect timeout liveness + dead-session recovery', 
         return calls.findMissingCalls.length >= 2 ? errUnusableName() : ({ state: 'working' } as import('agent-director').StatusResult)
       },
     })
-    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 })
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 }))
 
     let result: string | undefined
     const errLog = await withCapturedErr(async () => {
@@ -7298,6 +7556,7 @@ describe('waitForWaitingAndReconnect timeout liveness + dead-session recovery', 
     const readings: RowReading[] = [unavailable, unavailable, config, unavailable]
     const row = installWorkingRow(clock, { state: (r) => readings[r.statusCalls.length - 1] ?? 'waiting', pane: SPINNER_PANE, stepMs: 1_000 })
 
+    confirmAcceptedTypedEnter('c', personaOf(waitConfig(), 'c').working_directory)
     let result: string | undefined
     const errLog = await withCapturedErr(async () => {
       result = await waitForWaitingAndReconnect('c', waitConfig())
@@ -7398,7 +7657,7 @@ describe('waitForWaitingAndReconnect timeout liveness + dead-session recovery', 
     _setWaitForWaitingTimeoutMs(30)
     const resumeCalls: import('agent-director').ResumeParams[] = []
     const findMissingCalls: import('agent-director').FindMissingParams[] = []
-    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 })
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 }))
     installStub({
       spawnQueue: [cannedErr<import('agent-director').SpawnResult>(errInstanceIdCollision())],
       getResult: personaRow(cfg, 'c', { state: 'working' }),
@@ -7427,7 +7686,7 @@ describe('waitForWaitingAndReconnect timeout liveness + dead-session recovery', 
     const killCalls: import('agent-director').KillParams[] = []
     const spawnCalls: import('agent-director').SpawnParams[] = []
     const sendKeysCalls: import('agent-director').SendKeysParams[] = []
-    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 })
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 }))
     installStub({
       spawnCalls,
       killCalls,
@@ -7475,7 +7734,7 @@ describe('findMissing-before-resume on dead-session recovery', () => {
     const callLog: string[] = []
     const findMissingCalls: import('agent-director').FindMissingParams[] = []
     const resumeCalls: import('agent-director').ResumeParams[] = []
-    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir))
     installStub({
       callLog,
       findMissingCalls,
@@ -7507,7 +7766,7 @@ describe('findMissing-before-resume on dead-session recovery', () => {
     const callLog: string[] = []
     const findMissingCalls: import('agent-director').FindMissingParams[] = []
     const resumeCalls: import('agent-director').ResumeParams[] = []
-    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 })
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 }))
     installStub({
       callLog,
       findMissingCalls,
@@ -7537,7 +7796,7 @@ describe('findMissing-before-resume on dead-session recovery', () => {
   test('ended/missing path: resume called with NO findMissing call', async () => {
     const findMissingCalls: import('agent-director').FindMissingParams[] = []
     const resumeCalls: import('agent-director').ResumeParams[] = []
-    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir))
     installStub({
       findMissingCalls,
       resumeCalls,
@@ -7563,7 +7822,7 @@ describe('findMissing-before-resume on dead-session recovery', () => {
     const killCalls: import('agent-director').KillParams[] = []
     const deleteCalls: StubDeleteParams[] = []
     const spawnCalls: import('agent-director').SpawnParams[] = []
-    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir))
     installStub({
       findMissingCalls,
       resumeCalls,
@@ -7574,7 +7833,7 @@ describe('findMissing-before-resume on dead-session recovery', () => {
         cannedErr<import('agent-director').SpawnResult>(errInstanceIdCollision()),
         cannedOk<StubSpawnResult>({ instance_id: 'cscb_c' } as import('agent-director').SpawnResult),
       ],
-      getQueue: [cannedOk(personaRow(cfg, 'c', { state: 'waiting' }))],
+      getQueue: confirmedPendingReads([cannedOk(personaRow(cfg, 'c', { state: 'waiting' }))]),
       getResult: personaRow(cfg, 'c', { state: LIVENESS_DEAD_ROW_ENDED }),
       sendKeysError: errTmuxSendKeys(),
       findMissingError: errUnusableName(),
@@ -7597,7 +7856,7 @@ describe('findMissing-before-resume on dead-session recovery', () => {
     const resumeCalls: import('agent-director').ResumeParams[] = []
     const killCalls: import('agent-director').KillParams[] = []
     const deleteCalls: StubDeleteParams[] = []
-    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir, { resume_enabled: false })
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir, { resume_enabled: false }))
     installStub({
       findMissingCalls,
       resumeCalls,
@@ -7624,7 +7883,7 @@ describe('findMissing-before-resume on dead-session recovery', () => {
     const resumeCalls: import('agent-director').ResumeParams[] = []
     const spawnCalls: import('agent-director').SpawnParams[] = []
     const killCalls: import('agent-director').KillParams[] = []
-    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir))
     installStub({
       findMissingCalls,
       resumeCalls,
@@ -7685,7 +7944,7 @@ describe('waitForWaitingAndReconnect up-front findMissing sweep → fast dead-se
       findMissingResult: cannedFindMissing({ count: 1, ids: ['cscb_C'] }),
       statusFn: () => ({ state: findMissingCalls.length > 0 ? 'missing' : 'working' }) as import('agent-director').StatusResult,
     })
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 })
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 }))
 
     const result = await waitForWaitingAndReconnect('C', cfg)
 
@@ -7714,12 +7973,13 @@ describe('waitForWaitingAndReconnect up-front findMissing sweep → fast dead-se
     installStub({
       findMissingCalls,
       findMissingError: errUnusableName(),
-      statusQueue: [
+      statusQueue: confirmedPendingReads([
         cannedOk(cannedStatusResult({ state: 'working' })),
         cannedOk(cannedStatusResult({ state: 'waiting' })),
-      ],
+      ]),
     })
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 })
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 }))
+    confirmAcceptedTypedEnter('C', personaOf(cfg, 'C').working_directory)
     const result = await waitForWaitingAndReconnect('C', cfg)
 
     expect(findMissingCalls).toHaveLength(1) // attempted once, rejected
@@ -7743,7 +8003,7 @@ describe('waitForWaitingAndReconnect up-front findMissing sweep → fast dead-se
       findMissingResult: cannedFindMissing({ count: 1, ids: ['cscb_C'] }),
       statusFn: () => ({ state: findMissingCalls.length > 0 ? 'missing' : 'working' }) as import('agent-director').StatusResult,
     })
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 })
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 }))
 
     const first = await waitForWaitingAndReconnect('C', cfg)
     const second = await waitForWaitingAndReconnect('C', cfg)
@@ -7763,7 +8023,7 @@ describe('waitForWaitingAndReconnect up-front findMissing sweep → fast dead-se
       findMissingResult: cannedFindMissing({ count: 1, ids: ['cscb_C'] }),
       statusFn: () => ({ state: findMissingCalls.length > 0 ? 'missing' : 'working' }) as import('agent-director').StatusResult,
     })
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 })
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 }))
 
     await waitForWaitingAndReconnect('C', cfg)
     await waitForWaitingAndReconnect('C', cfg)
@@ -7779,13 +8039,14 @@ describe('waitForWaitingAndReconnect up-front findMissing sweep → fast dead-se
     installStub({
       findMissingCalls,
       findMissingError: errUnusableName(),
-      statusQueue: [
+      statusQueue: confirmedPendingReads([
         cannedOk(cannedStatusResult({ state: 'working' })),
         cannedOk(cannedStatusResult({ state: 'waiting' })),
-      ],
+      ]),
     })
-    const cfg = makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 })
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ C: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 }))
 
+    confirmAcceptedTypedEnter('C', personaOf(cfg, 'C').working_directory)
     await waitForWaitingAndReconnect('C', cfg)
     await waitForWaitingAndReconnect('C', cfg)
 
@@ -7983,7 +8244,7 @@ describe('waitForWaitingAndReconnect early-abort liveness verdict', () => {
     installStub({
       statusResult: { state } as import('agent-director').StatusResult,
     })
-    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 })
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 }))
     const result = await waitForWaitingAndReconnect('c', cfg)
     expect(result).toBe('dead-session')
   })
@@ -7996,7 +8257,7 @@ describe('waitForWaitingAndReconnect early-abort liveness verdict', () => {
       sendKeysCalls,
       statusResult: { state: 'ask_user' } as import('agent-director').StatusResult,
     })
-    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 })
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 }))
     const result = await waitForWaitingAndReconnect('c', cfg)
     expect(result).toBe('not-reconnected')
     expect(sendKeysCalls).toEqual([])
@@ -8006,7 +8267,7 @@ describe('waitForWaitingAndReconnect early-abort liveness verdict', () => {
     installStub({
       statusResult: { state: 'check_permission' } as import('agent-director').StatusResult,
     })
-    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 })
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 }))
     const result = await waitForWaitingAndReconnect('c', cfg)
     expect(result).toBe('not-reconnected')
   })
@@ -8032,7 +8293,7 @@ describe('waitForWaitingAndReconnect early-abort liveness verdict', () => {
   test('spawnForPersona working branch: transition to missing → resume recovery instead of misreported ok', async () => {
     captureStartupErrors()
     const resumeCalls: import('agent-director').ResumeParams[] = []
-    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 })
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1 }))
     installStub({
       spawnQueue: [cannedErr<import('agent-director').SpawnResult>(errInstanceIdCollision())],
       // the collision `get` reads the row working; later `get`s read it as `status` does.
@@ -8095,7 +8356,7 @@ function useFakeNow(): FakeClock {
 
 /** One persona `C` whose wait polls every 1 ms; `overrides` go to the whole config. */
 function waitConfig(overrides: Partial<Omit<PersonaConfig, 'personas'>> = {}): PersonaConfig {
-  return makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1, ...overrides })
+  return applyFixtureConfig(makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir, { agent_director_poll_interval_ms: 1, ...overrides }))
 }
 
 /** A persona's transcript file and the agent-director row fields that name it. */
@@ -8334,11 +8595,11 @@ describe('a row a findMissing sweep ended just before /mcp reconnect landed (Err
 
   /** Personas `A` and `B`, each launch polling every 1 ms. */
   function raceConfig(): PersonaConfig {
-    return makeStandInPersonaConfig(
+    return applyFixtureConfig(makeStandInPersonaConfig(
       { a: { working_directory: '/a' }, b: { working_directory: '/b' } },
       fixtureDir,
       { agent_director_poll_interval_ms: 1 },
-    )
+    ))
   }
 
   /**
@@ -8398,6 +8659,7 @@ describe('a row a findMissing sweep ended just before /mcp reconnect landed (Err
     const readLog = captureStartupErrors()
     const cfg = raceConfig()
     const race = installSweepRace(cfg)
+    confirmAcceptedTypedEnter('b', personaOf(cfg, 'b').working_directory)
 
     let results: Array<Awaited<ReturnType<typeof spawnForPersona>>> = []
     const errLog = await withCapturedErr(async () => {
@@ -8407,7 +8669,7 @@ describe('a row a findMissing sweep ended just before /mcp reconnect landed (Err
     expect(results).toEqual([{ key: 'a', action: 'resumed' }, { key: 'b', action: 'reconnected' }])
     // A's keystrokes were refused once, with no second try; B's landed.
     expect(race.sendKeysCalls).toEqual([{ instance_id: 'cscb_b', text: RECONNECT_TEXT, no_enter: true }, { instance_id: 'cscb_b', key: 'Enter' }])
-    expect(race.resumeCalls).toEqual([{ instance_id: 'cscb_a' }])
+    expect(race.resumeCalls).toEqual([{ instance_id: 'cscb_a', delivery: 'busy_send', send_mode: 'steer_turn' }])
     expect(readLog()).toBe('')
     expect(notices).toEqual([])
     expect(errLog.split('\n').filter((line) => line === refusedLine(renderPersonaRef('a', 'a')))).toEqual([])
@@ -8482,7 +8744,7 @@ describe('a row a findMissing sweep ended just before /mcp reconnect landed (Err
 
     expect(result).toEqual({ key: 'c', action: 'resumed' })
     expect(row.sendKeysCalls.map((c) => c.text)).toEqual([RECONNECT_TEXT])
-    expect(resumeCalls).toEqual([{ instance_id: 'cscb_c' }])
+    expect(resumeCalls).toEqual([{ instance_id: 'cscb_c', delivery: 'busy_send', send_mode: 'steer_turn' }])
     expect(readLog()).toBe('')
     expect(notices).toEqual([])
   })
@@ -8590,7 +8852,7 @@ describe('checkPromptRowDeferral', () => {
   })
 
   test('a launch for the persona ends its run, and so does the end of its not-connected episode', async () => {
-    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir))
     const findMissingCalls: import('agent-director').FindMissingParams[] = []
     installStub({ findMissingCalls, statusResult: { state: 'waiting' } as import('agent-director').StatusResult })
 
@@ -8659,6 +8921,7 @@ describe('a teardown cancels a launch\'s wait for a working row (cancelWorkingRo
     // Nothing in flight now: nothing to cancel, and a later wait runs as usual.
     expect(cancelWorkingRowWait('c')).toBe(false)
     row.state = 'waiting'
+    confirmAcceptedTypedEnter('c', personaOf(cfg, 'c').working_directory)
     expect(await waitForWaitingAndReconnect('c', cfg)).toBe('ok')
   })
 
@@ -8687,11 +8950,11 @@ describe('one persona waiting for its working row does not hold up the start pas
 
   /** Personas A and B; only A's first spawn collides with its `working` row. A's row reads `aState()`, B's `waiting`; `extra` adds stub answers. */
   function parkedA(pollMs: number, aState: () => RowReading, extra: StubClientOptions = {}) {
-    const cfg = makeStandInPersonaConfig(
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig(
       { a: { working_directory: '/x/a' }, b: { working_directory: '/x/b' } },
       fixtureDir,
       { agent_director_poll_interval_ms: pollMs },
-    )
+    ))
     const sendKeysCalls: import('agent-director').SendKeysParams[] = []
     installStub({
       ...extra,
@@ -8709,11 +8972,11 @@ describe('one persona waiting for its working row does not hold up the start pas
 
   test('REPRO: concurrency 1, A\'s working row stuck mid-turn — A\'s launch is parked (its slot freed, still in flight), B and C launch, and the pass returns counting A apart; A\'s outcome is logged when it settles', async () => {
     captureStartupErrors()
-    const cfg = makeStandInPersonaConfig(
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig(
       { a: { working_directory: '/x/a' }, b: { working_directory: '/x/b' }, c: { working_directory: '/x/c' } },
       fixtureDir,
       { agent_director_poll_interval_ms: 1 },
-    )
+    ))
     const spawnCalls: import('agent-director').SpawnParams[] = []
     const sendKeysCalls: import('agent-director').SendKeysParams[] = []
     let aState = 'working'
@@ -8727,6 +8990,7 @@ describe('one persona waiting for its working row does not hold up the start pas
       readPaneFn: () => cannedReadPaneResult(aState === 'working' ? SPINNER_PANE : IDLE_PANE),
     })
 
+    confirmAcceptedTypedEnter('a', personaOf(cfg, 'a').working_directory)
     let result: Awaited<ReturnType<typeof startupSessionManager>> | undefined
     let returnedWhileAWaits = false
     let aInFlightAtReturn = false
@@ -8845,7 +9109,7 @@ describe('invariants', () => {
 
   test('every spawn call site emits relay_mode=on', async () => {
     const spawnCalls: import('agent-director').SpawnParams[] = []
-    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir))
     installStub({
       spawnCalls,
       spawnQueue: [
@@ -9049,7 +9313,7 @@ describe('wrapper-migration: non-dialog outage cases (Group A)', () => {
     const clock = useFakeNow()
     rowFailingAtEveryRead(clock, new ErrSystemInstallDisappeared('status', BIN))
     observeRunningAgentRow('c', cannedGetResult({ instance_id: personaInstanceId('c'), agent: CLAUDE_PROFILE.agent }))
-    const cfg = makeStandInPersonaConfig({ c: { working_directory: CWD } }, fixtureDir, { agent_director_poll_interval_ms: 1 })
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ c: { working_directory: CWD } }, fixtureDir, { agent_director_poll_interval_ms: 1 }))
     const result = await waitForWaitingAndReconnect('c', cfg)
     expect(result).toBe('not-reconnected')
     expect(getOutageFlags('c').has('ad-unreachable')).toBe(true)
@@ -9064,7 +9328,7 @@ describe('wrapper-migration: non-dialog outage cases (Group A)', () => {
   // -------------------------------------------------------------------------
 
   test('site #9: the reuse spawn replacing a finished row (resume_enabled=false) ErrSystemInstallDisappeared → ad-unreachable, refused: no further launch, no kill or delete, no spawn-failure notice', async () => {
-    const cfg = makeStandInPersonaConfig({ c: { working_directory: CWD } }, fixtureDir, { resume_enabled: false })
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ c: { working_directory: CWD } }, fixtureDir, { resume_enabled: false }))
     const calls = newLadderCalls()
     installStub({
       ...calls,
@@ -9085,7 +9349,7 @@ describe('wrapper-migration: non-dialog outage cases (Group A)', () => {
 
   test('site #11: initial spawn ErrSystemInstallDisappeared → ad-unreachable, no spawn-failure notice', async () => {
     installStub({ spawnError: new ErrSystemInstallDisappeared('spawn', BIN) })
-    const cfg = makeStandInPersonaConfig({ c: { working_directory: CWD } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ c: { working_directory: CWD } }, fixtureDir))
     const result = await spawnForPersona(personaOf(cfg, 'c'), cfg)
     expect(result.action).toBe('failed')
     expect(getOutageFlags('c').has('ad-unreachable')).toBe(true)
@@ -9094,7 +9358,7 @@ describe('wrapper-migration: non-dialog outage cases (Group A)', () => {
 
   test('site #11b: initial spawn ErrCwdNotFound → cwd-unreachable with the persona working_directory as detail, no spawn-failure notice', async () => {
     installStub({ spawnError: new ErrCwdNotFound('spawn', 'ErrCwdNotFound', `cwd ${CWD} does not exist`) })
-    const cfg = makeStandInPersonaConfig({ c: { working_directory: CWD } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ c: { working_directory: CWD } }, fixtureDir))
     const result = await spawnForPersona(personaOf(cfg, 'c'), cfg)
     expect(result.action).toBe('failed')
     expect(getOutageFlags('c').has('cwd-unreachable')).toBe(true)
@@ -9113,7 +9377,7 @@ describe('wrapper-migration: non-dialog outage cases (Group A)', () => {
       spawnQueue: [cannedErr(errInstanceIdCollision())],
       getError: new ErrSystemInstallDisappeared('get', BIN),
     })
-    const cfg = makeStandInPersonaConfig({ c: { working_directory: CWD } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ c: { working_directory: CWD } }, fixtureDir))
     const result = await spawnForPersona(personaOf(cfg, 'c'), cfg)
     expect(result.action).toBe('failed')
     expect(getOutageFlags('c').has('ad-unreachable')).toBe(true)
@@ -9132,7 +9396,7 @@ describe('wrapper-migration: non-dialog outage cases (Group A)', () => {
       ],
       getError: errSpawnNotFound(),
     })
-    const cfg = makeStandInPersonaConfig({ c: { working_directory: CWD } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ c: { working_directory: CWD } }, fixtureDir))
     const result = await spawnForPersona(personaOf(cfg, 'c'), cfg)
     expect(result.action).toBe('failed')
     expect(getOutageFlags('c').has('ad-unreachable')).toBe(true)
@@ -9144,7 +9408,7 @@ describe('wrapper-migration: non-dialog outage cases (Group A)', () => {
   // -------------------------------------------------------------------------
 
   test('site #14: the reuse spawn replacing a finished row ErrCwdNotFound → cwd-unreachable, no spawn-failure notice', async () => {
-    const cfg = makeStandInPersonaConfig({ c: { working_directory: CWD } }, fixtureDir, { resume_enabled: false })
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ c: { working_directory: CWD } }, fixtureDir, { resume_enabled: false }))
     installStub({
       spawnQueue: [
         cannedErr(errInstanceIdCollision()),
@@ -9163,7 +9427,7 @@ describe('wrapper-migration: non-dialog outage cases (Group A)', () => {
   // -------------------------------------------------------------------------
 
   test('site #15: resume ErrSystemInstallDisappeared → ad-unreachable, no spawn-failure notice', async () => {
-    const cfg = makeStandInPersonaConfig({ c: { working_directory: CWD } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ c: { working_directory: CWD } }, fixtureDir))
     installStub({
       spawnQueue: [cannedErr(errInstanceIdCollision())],
       getResult: personaRow(cfg, 'c', { state: 'ended' }),
@@ -9180,7 +9444,7 @@ describe('wrapper-migration: non-dialog outage cases (Group A)', () => {
   // -------------------------------------------------------------------------
 
   test('site #16: reuse spawn after ErrNoSessionId ErrCwdNotFound → cwd-unreachable, no spawn-failure notice', async () => {
-    const cfg = makeStandInPersonaConfig({ c: { working_directory: CWD } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ c: { working_directory: CWD } }, fixtureDir))
     installStub({
       spawnQueue: [
         cannedErr(errInstanceIdCollision()),
@@ -9228,7 +9492,7 @@ describe('wrapper-migration: spawn/resume success-clear (Group C)', () => {
   test('site #11: initial spawn success clears all three flags + emits all-clear', async () => {
     setupFlags()
     installStub({})
-    const cfg = makeStandInPersonaConfig({ [CH]: { working_directory: CWD } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ [CH]: { working_directory: CWD } }, fixtureDir))
     const result = await spawnForPersona(personaOf(cfg, CH), cfg, false)
     expect(result.action).toBe('spawned')
     assertAllClear()
@@ -9247,7 +9511,7 @@ describe('wrapper-migration: spawn/resume success-clear (Group C)', () => {
       ],
       getError: errSpawnNotFound(),
     })
-    const cfg = makeStandInPersonaConfig({ [CH]: { working_directory: CWD } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ [CH]: { working_directory: CWD } }, fixtureDir))
     const result = await spawnForPersona(personaOf(cfg, CH), cfg, false)
     expect(result.action).toBe('spawned')
     assertAllClear()
@@ -9259,7 +9523,7 @@ describe('wrapper-migration: spawn/resume success-clear (Group C)', () => {
 
   test('site #14: the reuse spawn replacing a finished row (resume_enabled=false) clears all three flags', async () => {
     setupFlags()
-    const cfg = makeStandInPersonaConfig({ [CH]: { working_directory: CWD } }, fixtureDir, { resume_enabled: false })
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ [CH]: { working_directory: CWD } }, fixtureDir, { resume_enabled: false }))
     installStub({
       spawnQueue: [
         cannedErr(errInstanceIdCollision()),
@@ -9278,7 +9542,7 @@ describe('wrapper-migration: spawn/resume success-clear (Group C)', () => {
 
   test('site #15: resume success clears all three flags + emits all-clear', async () => {
     setupFlags()
-    const cfg = makeStandInPersonaConfig({ [CH]: { working_directory: CWD } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ [CH]: { working_directory: CWD } }, fixtureDir))
     installStub({
       spawnQueue: [cannedErr(errInstanceIdCollision())],
       getResult: personaRow(cfg, CH, { state: 'ended' }),
@@ -9294,7 +9558,7 @@ describe('wrapper-migration: spawn/resume success-clear (Group C)', () => {
 
   test('site #16: reuse spawn after ErrNoSessionId success clears all three flags', async () => {
     setupFlags()
-    const cfg = makeStandInPersonaConfig({ [CH]: { working_directory: CWD } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ [CH]: { working_directory: CWD } }, fixtureDir))
     installStub({
       spawnQueue: [
         cannedErr(errInstanceIdCollision()),
@@ -9375,8 +9639,8 @@ describe('ErrJsonlMissing amnesia diagnostic + honest counters', () => {
 
   test.each([0, 4, undefined])('archive count %s leaves history unverified, preserves the row, and counts the replacement separately', async archived => {
     const readLog = captureStartupErrors()
-    const cfg = makeStandInPersonaConfig({ [CH]: { working_directory: CWD } }, fixtureDir,
-      archived === undefined ? {} : { message_archive_db: makeArchiveWithMessagesSince('2026-09-20T05:00:00Z', archived) })
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ [CH]: { working_directory: CWD } }, fixtureDir,
+      archived === undefined ? {} : { message_archive_db: makeArchiveWithMessagesSince('2026-09-20T05:00:00Z', archived) }))
     const calls = newLadderCalls(), order: string[] = []
     const stub = installAmnesia({ cfg, ...calls, getResult: {
       jsonl_path: '/ad/opaque/current-rollout.jsonl', session_id: 'current-session', cwd: CWD,
@@ -9411,7 +9675,7 @@ describe('ErrJsonlMissing amnesia diagnostic + honest counters', () => {
     'history(/ad/current.jsonl)',
   ])('AD detail %s stays reported detail without reconstructing native candidates', async description => {
     const readLog = captureStartupErrors()
-    const cfg = makeStandInPersonaConfig({ [CH]: { working_directory: CWD } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ [CH]: { working_directory: CWD } }, fixtureDir))
     installAmnesia({ cfg, jsonlDescription: description, getResult: { session_id: 'current-session', jsonl_path: '/ad/opaque.jsonl' } })
     const errLog = await withCapturedErr(async () => {
       expect(await spawnForPersona(personaOf(cfg, CH), cfg, true)).toEqual({ key: CH, action: 'fresh-after-inconclusive-amnesia' })
@@ -9424,7 +9688,7 @@ describe('ErrJsonlMissing amnesia diagnostic + honest counters', () => {
 
   test('AD current-session candidates are reported in order; prior-session history is a separate reference', async () => {
     const readLog = captureStartupErrors()
-    const cfg = makeStandInPersonaConfig({ [CH]: { working_directory: CWD } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ [CH]: { working_directory: CWD } }, fixtureDir))
     const current = ['persisted /ad/current.jsonl (no such file or directory)', 'fallback /ad/alternate.jsonl (permission denied)']
     installAmnesia({ cfg, jsonlDescription: [...current, 'history /ad/old.jsonl (missing)'].join('; ') })
     await spawnForPersona(personaOf(cfg, CH), cfg, true)
@@ -9435,7 +9699,7 @@ describe('ErrJsonlMissing amnesia diagnostic + honest counters', () => {
 
   test('candidate descriptions are redacted and the persona notice escapes Slack markup once', async () => {
     const readLog = captureStartupErrors(), token = fakeToken(BOT_TOKEN_PREFIX, 'transcript-detail')
-    const cfg = makeStandInPersonaConfig({ [CH]: { working_directory: CWD } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ [CH]: { working_directory: CWD } }, fixtureDir))
     installAmnesia({ cfg, jsonlDescription: `persisted /ad/<@U00000001>&${token}.jsonl (missing)` })
     const errLog = await withCapturedErr(async () => { await spawnForPersona(personaOf(cfg, CH), cfg, true) })
     assertNoLeak({ log: readLog(), errLog, notices })
@@ -9447,9 +9711,9 @@ describe('ErrJsonlMissing amnesia diagnostic + honest counters', () => {
 
   test('an absent diagnosis row records uncertainty before reuse and deletes nothing', async () => {
     const readLog = captureStartupErrors()
-    const cfg = makeStandInPersonaConfig({ [CH]: { working_directory: CWD } }, fixtureDir), calls = newLadderCalls()
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ [CH]: { working_directory: CWD } }, fixtureDir)), calls = newLadderCalls()
     installStub({ ...calls, spawnQueue: [cannedErr(errInstanceIdCollision()), cannedOk({ instance_id: personaInstanceId(CH) })],
-      getQueue: [cannedOk(personaRow(cfg, CH, { state: 'ended' })), cannedErr(errSpawnNotFound())], resumeError: errJsonlMissing() })
+      getQueue: confirmedPendingReads([cannedOk(personaRow(cfg, CH, { state: 'ended' })), cannedErr(errSpawnNotFound())]), resumeError: errJsonlMissing() })
     expect(await spawnForPersona(personaOf(cfg, CH), cfg, true)).toEqual({ key: CH, action: 'fresh-after-inconclusive-amnesia' })
     expect(countStartupEntries(readLog(), JSONL_DIAGNOSIS_INCONCLUSIVE_ENTRY_CLASS)).toBe(1)
     expect(calls.deleteCalls).toEqual([])
@@ -9459,7 +9723,7 @@ describe('ErrJsonlMissing amnesia diagnostic + honest counters', () => {
 
   test('a failed reuse retains the diagnosis record and posts only the launch-failure notice', async () => {
     const readLog = captureStartupErrors()
-    const cfg = makeStandInPersonaConfig({ [CH]: { working_directory: CWD } }, fixtureDir), calls = newLadderCalls()
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ [CH]: { working_directory: CWD } }, fixtureDir)), calls = newLadderCalls()
     installStub({ ...calls, spawnQueue: [cannedErr(errInstanceIdCollision()), cannedErr(errTmuxSessionCreate())],
       getResult: personaRow(cfg, CH, { state: 'ended' }), resumeError: errJsonlMissing() })
     expect(await spawnForPersona(personaOf(cfg, CH), cfg, true)).toEqual({ key: CH, action: 'failed', countedClass: true })
@@ -9515,7 +9779,7 @@ describe('ErrJsonlNeverWritten → a lossless reuse spawn of the same id', () =>
     const spawnCalls: import('agent-director').SpawnParams[] = []
     const deleteCalls: StubDeleteParams[] = []
     const getCalls: import('agent-director').GetParams[] = []
-    const cfg = makeStandInPersonaConfig({ [CH]: { working_directory: CWD } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ [CH]: { working_directory: CWD } }, fixtureDir))
     installNeverWritten(cfg, { spawnCalls, deleteCalls, getCalls })
 
     const result = await spawnForPersona(personaOf(cfg, CH), cfg, true)
@@ -9540,7 +9804,7 @@ describe('ErrJsonlNeverWritten → a lossless reuse spawn of the same id', () =>
   // launchSession adapter returns false. The wedge was that loop, so assert at
   // the adapter boundary rather than replicating restart.ts's timer.
   test('launchSession adapter returns true → restart.ts records success, schedules no retry', async () => {
-    const cfg = makeStandInPersonaConfig({ [CH]: { working_directory: CWD } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ [CH]: { working_directory: CWD } }, fixtureDir))
     installNeverWritten(cfg)
 
     expect(await launchSession(CH, cfg)).toBe(true)
@@ -9559,7 +9823,7 @@ describe('ErrJsonlNeverWritten → a lossless reuse spawn of the same id', () =>
       if (typeof fn !== 'function') continue
       record[name] = (...args: unknown[]) => { verbs.push(name); return (fn as (...a: unknown[]) => unknown)(...args) }
     }
-    const cfg = makeStandInPersonaConfig({ [CH]: { working_directory: CWD } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ [CH]: { working_directory: CWD } }, fixtureDir))
 
     expect(await launchSession('C_UNKNOWN', cfg)).toBe(false)
 
@@ -9571,7 +9835,7 @@ describe('ErrJsonlNeverWritten → a lossless reuse spawn of the same id', () =>
   // the startup summary must stay honest — a never-written transcript is
   // an ordinary fresh spawn, not amnesia and not an undiagnosable one.
   test('startup counters: bucketed as freshSpawned, not amnesia and not failed', async () => {
-    const cfg = makeStandInPersonaConfig({ [CH]: { working_directory: CWD } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ [CH]: { working_directory: CWD } }, fixtureDir))
     installNeverWritten(cfg)
 
     const result = await startupSessionManager(cfg, { concurrency: 1 })
@@ -10513,7 +10777,7 @@ describe('killPersonaInstanceForTeardown: the persona teardown\'s bounded, check
     ['ErrSpawnNotFound', cannedErr(errSpawnNotFound()), KILL_ROW_FINISHED_NO_ROW],
   ])('a read between tries answering %s ends the tries as the row-finished success, with no further kill', async (_what, read, finished) => {
     const { h, p, b } = buildRecoveryCase()
-    h.script({ killError: errTmuxUnresponsive('kill'), statusQueue: [read] })
+    h.script({ killError: errTmuxUnresponsive('kill'), statusQueue: confirmedPendingReads([read]) })
 
     const result = await teardownKill(h, p, b, 1, 1)
 
@@ -10558,7 +10822,7 @@ describe('killPersonaInstanceForTeardown: the persona teardown\'s bounded, check
     const { h, p, b } = buildRecoveryCase()
     const err = make()
     const unavailable = errTmuxUnresponsive('kill')
-    h.script({ killError: unavailable, statusQueue: [cannedErr(err)] })
+    h.script({ killError: unavailable, statusQueue: confirmedPendingReads([cannedErr(err)]) })
 
     const result = await teardownKill(h, p, b, KILL_RETRY_TRIES, KILL_RETRY_TRIES - 1)
 
@@ -10578,7 +10842,7 @@ describe('killPersonaInstanceForTeardown: the persona teardown\'s bounded, check
     const { h, p, b } = buildRecoveryCase()
     const configErr = errConfigMalformed()
     const unavailable = errTmuxUnresponsive('kill')
-    h.script({ killError: unavailable, statusQueue: [cannedErr(configErr)] })
+    h.script({ killError: unavailable, statusQueue: confirmedPendingReads([cannedErr(configErr)]) })
     if (!configured) h.remove(p)
 
     const result = await teardownKill(h, p, b, KILL_RETRY_TRIES, KILL_RETRY_TRIES - 1)
@@ -10598,7 +10862,7 @@ describe('killPersonaInstanceForTeardown: the persona teardown\'s bounded, check
     const { h, p, b } = buildRecoveryCase()
     const configErr = errConfigMalformed()
     const unavailable = errTmuxUnresponsive('kill')
-    h.script({ killError: unavailable, statusQueue: [cannedOk(cannedStatusResult({ state: 'pending' })), cannedErr(configErr)] })
+    h.script({ killError: unavailable, statusQueue: confirmedPendingReads([cannedOk(cannedStatusResult({ state: 'pending' })), cannedErr(configErr)]) })
 
     const result = await teardownKill(h, p, b, 2, 2)
 
@@ -10857,7 +11121,7 @@ describe('readPersonaRowState: the retry timer\'s row read, one status call thro
 
     // tmux answers: B's keystrokes succeed.
     const sendKeysCalls: import('agent-director').SendKeysParams[] = []
-    installStub({ sendKeysCalls })
+    installStub({ sendKeysCalls, sendKeysFn: connectTypedOnEnter(B, fixtureDir) })
     let outcome: string | undefined
     await withCapturedErr(async () => {
       outcome = await reconnectMcp(B)
@@ -10978,7 +11242,7 @@ describe('whenLaunchSettled: waits for the key\'s launch in flight, never reject
   })
 
   test('K\'s launch held open: K\'s wait stays pending until the spawn is released, L\'s resolves at once; one spawn in total', async () => {
-    const cfg = makeStandInPersonaConfig({ k: { working_directory: '/x/k' } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ k: { working_directory: '/x/k' } }, fixtureDir))
     const held = holdSpawns(installStub({}))
 
     const launch = spawnForPersona(personaOf(cfg, 'k'), cfg)
@@ -10995,7 +11259,7 @@ describe('whenLaunchSettled: waits for the key\'s launch in flight, never reject
   })
 
   test('a launch whose promise rejects: the wait still resolves (never rejects), and a failed spawn settles it too', async () => {
-    const cfg = makeStandInPersonaConfig({ k: { working_directory: '/x/k' } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ k: { working_directory: '/x/k' } }, fixtureDir))
     captureStartupErrors()
     installStub({
       spawnQueue: [cannedErr<import('agent-director').SpawnResult>(errInstanceIdCollision())],
@@ -11035,7 +11299,7 @@ describe('agent-director failure text in startup records and the spawn-failure n
   /** Persona `alpha` in a real temp working directory, the seam home installed. */
   function orphanConfig(): { cfg: PersonaConfig; home: string } {
     const home = useSpawnHome()
-    return { cfg: makeMultiPersonaConfig([{ name: 'alpha', working_directory: fixtureSubdir('alpha-work') }], fixtureDir), home }
+    return { cfg: applyFixtureConfig(makeMultiPersonaConfig([{ name: 'alpha', working_directory: fixtureSubdir('alpha-work') }], fixtureDir)), home }
   }
 
   /** Stub alpha's sweep: one row with a wrong instance ID (swept and killed), its kill rejecting with `err`; answers the configuration and the row. */
@@ -11104,7 +11368,7 @@ describe('agent-director failure text in startup records and the spawn-failure n
   test('a spawn failing with a base AgentDirectorError whose errName is token-shaped (UNCLASSIFIED) and whose description holds a URL and a fake token is refused: no spawn-failed record and no notice; its one refusal line names its type and the redacted description once; nothing leaks', async () => {
     const readLog = captureStartupErrors()
     installStub({ spawnError: new AgentDirectorError('spawn', tokenErrName(), adDescription()) })
-    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir))
     let result: Awaited<ReturnType<typeof spawnForPersona>> | undefined
     const errLog = await withCapturedErr(async () => {
       result = await spawnForPersona(personaOf(cfg, 'c'), cfg)
@@ -11128,7 +11392,7 @@ describe('agent-director failure text in startup records and the spawn-failure n
     const readLog = captureStartupErrors()
     const launchFailureName = errTmuxSessionCreate('spawn').errName
     installStub({ spawnError: new ErrTmuxSessionCreate('spawn', launchFailureName, adDescription()) })
-    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir))
     const errLog = await withCapturedErr(async () => {
       await spawnForPersona(personaOf(cfg, 'c'), cfg)
     })
@@ -11484,7 +11748,7 @@ const RECONNECT_SITES: readonly LadderSite[] = [
     name: 'the reconnect of a working row once its wait reads it waiting',
     verb: 'send-keys',
     setup: fastPolls,
-    script: (h, p, err) => ({ ...collided(h, p, { state: 'waiting' }), getQueue: [cannedOk(harnessRow(h, p, { state: 'working' }))], statusResult: cannedStatusResult({ state: 'waiting' }), sendKeysError: err }),
+    script: (h, p, err) => ({ ...collided(h, p, { state: 'waiting' }), getQueue: confirmedPendingReads([cannedOk(harnessRow(h, p, { state: 'working' }))]), statusResult: cannedStatusResult({ state: 'waiting' }), sendKeysError: err }),
     calls: ladderCallsOf({ spawn: 1, sendKeys: 1 }),
     reconnectBranch: 'working',
   },
@@ -11501,7 +11765,7 @@ function jsonlMissingDiagnosisGets(
 ): RecoveryStubScript {
   return {
     spawnQueue: [cannedErr(errInstanceIdCollision())],
-    getQueue: [cannedOk(harnessRow(h, persona, { state: 'ended' })), diagnosis],
+    getQueue: confirmedPendingReads([cannedOk(harnessRow(h, persona, { state: 'ended' })), diagnosis]),
     resumeError: errJsonlMissing(),
   }
 }
@@ -11537,8 +11801,8 @@ function buildRecoveryCase(options?: RecoveryHarnessOptions): { h: RecoveryHarne
  * could not run; none when none runs.
  */
 const HOLDING_RECHECKS: ReadonlyArray<readonly [string, string, StubResolveSystemBinaryOutcome | undefined, string | undefined]> = [
-  ['passes with a version not seen before', RECHECK_OUTCOME_PASS, { version: PHASE1_FLOOR_VERSION }, PHASE1_FLOOR_VERSION],
-  ['cannot run', RECHECK_OUTCOME_COULD_NOT_RUN, { throws: errSystemInstallNotFound() }, PHASE1_RC_VERSION],
+  ['passes with a version not seen before', RECHECK_OUTCOME_PASS, { version: AGENT_DELIVERY_LATER_PATCH }, AGENT_DELIVERY_LATER_PATCH],
+  ['cannot run', RECHECK_OUTCOME_COULD_NOT_RUN, { throws: errSystemInstallNotFound() }, AGENT_DELIVERY_VERSION],
   ['is not running (none installed)', RECHECK_OUTCOME_NOT_RUNNING, undefined, undefined],
 ]
 
@@ -11855,12 +12119,12 @@ describe('the live-row sequence\'s kill of a row read live at a replacement site
     ['P\'s own row pending with no launch start', cannedOk(cannedStatusResult({ state: 'pending', launch_started_at: SAMPLE_LAUNCH_START_NONE })), { latchCase: LATCH_CASE_LAUNCH_START_NOT_RECORDED, rowState: latchRowStateRead('pending') }],
   ])('a read between tries answering %s latches P and ends the tries with no further kill: the sequence stops for the latch; no get, launch or delete, nothing armed', async (_label, read, record) => {
     const { h, p } = buildRecoveryCase()
-    scriptLiveRowElsewhere(h, p, { killError: errTmuxUnresponsive('kill'), statusQueue: [read] })
+    scriptLiveRowElsewhere(h, p, { killError: errTmuxUnresponsive('kill'), statusQueue: confirmedPendingReads([read]) })
 
     expect(await launchThroughSequence(h, p)).toMatchObject({ kind: LIVE_ROW_OUTCOME_STOPPED, reason: LIVE_ROW_STOP_LATCHED })
 
     expect(ladderCallsMade(h)).toEqual(ladderCallsOf({ spawn: 1, kill: 1 }))
-    expect(h.stub.calls.statusCalls).toHaveLength(1)
+    expect(h.stub.calls.statusCalls).toHaveLength(read.kind === 'resolve' ? 2 : 1)
     expect(h.stub.calls.getCalls).toHaveLength(1)
     expect(h.latch.record(p)).toMatchObject(record)
     expect(h.triggers.filter((t) => t.kind === UNAVAILABLE_RETRY_CAUSE_UNAVAILABLE)).toEqual([])
@@ -11980,11 +12244,11 @@ describe('the kill-failure alert at the live-row sequence\'s kill of a row read 
   // cause (a read inside the sequence's attempt) and the reuse
   // spawn's pending-only watch.
   test.each<[string, RecoveryStubScript, number, readonly string[]]>([
-    ['a read of ended', { statusQueue: [cannedOk(cannedStatusResult({ state: 'ended' }))] }, 1, []],
-    ['a read of missing', { statusQueue: [cannedOk(cannedStatusResult({ state: 'missing' }))] }, 1, []],
-    ['a read answering ErrSpawnNotFound', { statusQueue: [cannedErr(errSpawnNotFound())] }, 1, []],
+    ['a read of ended', { statusQueue: confirmedPendingReads([cannedOk(cannedStatusResult({ state: 'ended' }))]) }, 1, []],
+    ['a read of missing', { statusQueue: confirmedPendingReads([cannedOk(cannedStatusResult({ state: 'missing' }))]) }, 1, []],
+    ['a read answering ErrSpawnNotFound', { statusQueue: confirmedPendingReads([cannedErr(errSpawnNotFound())]) }, 1, []],
     ['a second try\'s success with kill_sent true after a live read', { killQueue: [cannedErr(survivorErr()), cannedOk(cannedKillResult(true))] }, 2, []],
-    ['a second try\'s success with kill_sent true after a failed read', { killQueue: [cannedErr(survivorErr()), cannedOk(cannedKillResult(true))], statusQueue: [cannedErr(errCallTimeout('status'))] }, 2, [UNAVAILABLE_RETRY_CAUSE_UNAVAILABLE]],
+    ['a second try\'s success with kill_sent true after a failed read', { killQueue: [cannedErr(survivorErr()), cannedOk(cannedKillResult(true))], statusQueue: confirmedPendingReads([cannedErr(errCallTimeout('status'))]) }, 2, [UNAVAILABLE_RETRY_CAUSE_UNAVAILABLE]],
     ['a second try\'s success with kill_sent false', { killQueue: [cannedErr(survivorErr()), cannedOk(cannedKillResult(false))] }, 2, []],
     ['a second try answering ErrSpawnNotFound', { killQueue: [cannedErr(survivorErr()), cannedErr(errSpawnNotFound())] }, 2, []],
   ])('a survivor-naming ErrTmuxKillFailed, then %s: one survivor version at P\'s destination quoting it, posted before the sequence\'s reuse spawn, which follows; no kill-failure episode opens', async (_label, script, kills, armed) => {
@@ -12009,12 +12273,12 @@ describe('the kill-failure alert at the live-row sequence\'s kill of a row read 
   test('after the survivor version, a later ordinary kill failure for P still posts its alert', async () => {
     const { h, p } = buildRecoveryCase()
     const survivor = survivorErr()
-    scriptLiveRowElsewhere(h, p, { killQueue: [cannedErr(survivor)], statusQueue: [cannedOk(cannedStatusResult({ state: 'ended' }))] })
+    scriptLiveRowElsewhere(h, p, { killQueue: [cannedErr(survivor)], statusQueue: confirmedPendingReads([cannedOk(cannedStatusResult({ state: 'ended' }))]) })
     await launchThroughSequence(h, p)
 
     const err = errTmuxKillFailed(undefined, 'no-session-no-kill')
     // An authoritative live-row replacement still performs its own checked kill.
-    scriptLiveRowElsewhere(h, p, { killQueue: [], killError: err, statusQueue: [], statusError: undefined })
+    scriptLiveRowElsewhere(h, p, { killQueue: [], killError: err, statusQueue: confirmedPendingReads([]), statusError: undefined })
     await launchThroughSequence(h, p)
 
     expect(h.episodeNotices).toEqual([killFailureNotice(p, survivorAlertContent(p, survivor)), killFailureNotice(p, ordinaryAlertContent(p, { last: err }))])
@@ -12032,7 +12296,7 @@ describe('the kill-failure alert at the live-row sequence\'s kill of a row read 
   ])('%s, then a read between tries that latches P: no second kill; P\'s hold post, then one ordinary alert quoting that description with the latched closing; no retry timer for P', async (_label, makeErr, read) => {
     const { h, p } = buildRecoveryCase()
     const err = makeErr()
-    scriptLiveRowElsewhere(h, p, { killQueue: [cannedErr(err)], statusQueue: [read] })
+    scriptLiveRowElsewhere(h, p, { killQueue: [cannedErr(err)], statusQueue: confirmedPendingReads([read]) })
 
     expect(await launchThroughSequence(h, p)).toMatchObject({ kind: LIVE_ROW_OUTCOME_STOPPED, reason: LIVE_ROW_STOP_LATCHED })
 
@@ -12046,7 +12310,7 @@ describe('the kill-failure alert at the live-row sequence\'s kill of a row read 
   // than ErrTmuxKillFailed calls for no alert.
   test('an ErrTmuxUnresponsive first try with no survivor-naming failure, then a read that latches P: no second kill and no alert of either version; P latched with its own post only', async () => {
     const { h, p } = buildRecoveryCase()
-    scriptLiveRowElsewhere(h, p, { killQueue: [cannedErr(errTmuxUnresponsive('kill'))], statusQueue: [cannedErr(errUnusableName())] })
+    scriptLiveRowElsewhere(h, p, { killQueue: [cannedErr(errTmuxUnresponsive('kill'))], statusQueue: confirmedPendingReads([cannedErr(errUnusableName())]) })
 
     expect(await launchThroughSequence(h, p)).toMatchObject({ kind: LIVE_ROW_OUTCOME_STOPPED, reason: LIVE_ROW_STOP_LATCHED })
 
@@ -12062,7 +12326,7 @@ describe('the kill-failure alert at the live-row sequence\'s kill of a row read 
   test('a survivor-naming ErrTmuxKillFailed, then a read of ended with P removed from the applied configuration meanwhile: one persona-kill-survivor entry with the recovery context; nothing posted', async () => {
     const { h, p } = buildRecoveryCase()
     const survivor = survivorErr()
-    scriptLiveRowElsewhere(h, p, { killQueue: [cannedErr(survivor)], statusQueue: [cannedOk(cannedStatusResult({ state: 'ended' }))] })
+    scriptLiveRowElsewhere(h, p, { killQueue: [cannedErr(survivor)], statusQueue: confirmedPendingReads([cannedOk(cannedStatusResult({ state: 'ended' }))]) })
     const status = h.stub.client.status.bind(h.stub.client)
     h.stub.client.status = async (params) => {
       try {
@@ -12424,7 +12688,7 @@ describe('the shared own-row status and get reads end P\'s kill-failure episode,
     const alert = killFailureNotice(p, ordinaryAlertContent(p, { last: err }))
     expect(h.episodeNotices).toEqual([alert])
     expect(h.killFailureOpen(p)).toBe(true)
-    h.script({ statusQueue: [], killError: undefined })
+    h.script({ statusQueue: confirmedPendingReads([]), killError: undefined })
     return alert
   }
 
@@ -13019,7 +13283,7 @@ const LATCH_SPAWN_SITES: readonly LatchSite[] = [
     verb: 'spawn',
     script: (h, p, err) => ({
       spawnQueue: [cannedErr(errInstanceIdCollision()), cannedErr(err)],
-      getQueue: [cannedOk(harnessRow(h, p, { state: 'ended' })), cannedOk(harnessRow(h, p, { state: 'missing' }))],
+      getQueue: confirmedPendingReads([cannedOk(harnessRow(h, p, { state: 'ended' })), cannedOk(harnessRow(h, p, { state: 'missing' }))]),
       resumeError: errJsonlMissing(),
     }),
     calls: ladderCallsOf({ spawn: 2, resume: 1 }),
@@ -13352,7 +13616,7 @@ describe('a CONFLICT at any spawn or resume of the collision ladder latches the 
     const row = reuseSpawnScanRows()[0]!
     const script: RecoveryStubScript = {
       spawnQueue: [cannedErr(errInstanceIdCollision()), cannedErr(row.build())],
-      getQueue: [cannedOk(harnessRow(h, harnessPersona(h, p), { state: 'ended' })), cannedErr(errSpawnNotFound())],
+      getQueue: confirmedPendingReads([cannedOk(harnessRow(h, harnessPersona(h, p), { state: 'ended' })), cannedErr(errSpawnNotFound())]),
       resumeError: errJsonlMissing(),
     }
     h.script(script)
@@ -13433,7 +13697,7 @@ describe('the session manager\'s latch install', () => {
     const spawnCalls: import('agent-director').SpawnParams[] = []
     const statusCalls: import('agent-director').StatusParams[] = []
     installStub({ spawnQueue: [cannedErr(row.build())], spawnCalls, statusCalls })
-    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir))
 
     let result: SpawnPersonaResult | undefined
     const errLog = await withCapturedErr(async () => {
@@ -13477,7 +13741,7 @@ describe('the session manager\'s latch install', () => {
     }
     setConflictLatch(latch)
     installStub({ spawnError: row.build(), statusError: errSpawnNotFound() })
-    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir))
 
     let result: SpawnPersonaResult | undefined
     const errLog = await withCapturedErr(async () => {
@@ -13521,7 +13785,7 @@ describe('the session manager\'s latch install', () => {
     const latch = latchOf(sets)
     setConflictLatch(latch)
     setConfiguredPersonaQuery((key) => key === 'c')
-    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir))
     const calls = makeStubCallLog()
     installStub({ ...calls, spawnQueue: [cannedErr(errInstanceIdCollision())], getResult: personaRow(cfg, 'c', { state: 'ended', liveness_note: provenanceNote }) })
 
@@ -13566,7 +13830,7 @@ describe('the session manager\'s latch install', () => {
     setConflictLatch(latch)
     const calls = makeStubCallLog()
     installStub(calls)
-    const cfg = makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir)
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig({ c: { working_directory: '/x' } }, fixtureDir))
 
     let started: SpawnPersonaResult | undefined
     let restarted: SpawnPersonaResult | undefined
@@ -13827,9 +14091,9 @@ describe('a provenance_conflict note on a configured persona\'s own row latches 
     if (removedWorking) deadlineAtStart(h)
     h.script(site.script(h, harnessPersona(h, p), { ...noted, liveness_note: provenanceNote }))
 
-    expect(await h.launch(p)).toEqual({ key: p, action: removedWorking ? 'not-reconnected' : site.plain.action })
+    expect(await h.launch(p)).toEqual({ key: p, action: _label.startsWith('P is not in the applied') ? 'deferred' : site.plain.action })
 
-    expect(ladderCallsMade(h)).toEqual(removedWorking ? ladderCallsOf({ spawn: 1 }) : site.plain.calls)
+    expect(ladderCallsMade(h)).toEqual(_label.startsWith('P is not in the applied') ? ladderCallsOf({}) : site.plain.calls)
     expectNoNoteLatch(h)
   })
 
@@ -14059,7 +14323,7 @@ describe('(hatch A2): the gets leaves alone latch no one and keep their behaviou
     const ivl = startManualPoller({
       getClient: () => h.stub.client as unknown as ReturnType<PollerDeps['getClient']>,
       clientFor: makePersonaClients((key) => (key === p ? slack : undefined)).clientFor,
-      getPersona: (key) => h.config.personas.find((candidate) => candidate.key === key),
+      getPersona: (key) => h.config.personas.filter(isSupportedPersona).find((candidate) => candidate.key === key),
       getPersonaConfig: () => h.config,
       emitTrail: trail.emit,
     })
@@ -14192,7 +14456,7 @@ describe('bypassing findMissing runs, the memo window on the session manager\'s 
     console.error = (...args: unknown[]) => {
       lines.push(args.map(String).join(' '))
     }
-    cfg = makeStandInPersonaConfig({ [C]: { working_directory: '/x' } }, fixtureDir)
+    cfg = applyFixtureConfig(makeStandInPersonaConfig({ [C]: { working_directory: '/x' } }, fixtureDir))
   })
 
   afterEach(() => {
@@ -14848,7 +15112,7 @@ describe('after a run the server makes, one get of each configured persona\'s ow
 
     await reconcileOrphans(h.config)
 
-    expect(getIds(h)).toEqual([SWEPT_OLD_ID, personaInstanceId(p)])
+    expect(getIds(h)).toEqual([SWEPT_OLD_ID, personaInstanceId(p), personaInstanceId(p)])
     expect(postRunReadsOf(h)).toBe(`persona=${p} latched`)
     expectLatchedOnce(h, p, launchStartLatch(p, row))
     expect(sweptRowBuckets(h.errors)).toEqual(['missing'])
@@ -14866,12 +15130,12 @@ describe('a persona latched by a run\'s get stops its caller\'s path', () => {
     const persona = harnessPersona(h, p)
     h.script({
       spawnQueue: [cannedErr(errInstanceIdCollision())],
-      getQueue: [
+      getQueue: confirmedPendingReads([
         cannedOk(harnessRow(h, persona, { state: 'waiting' })),
         cannedOk(harnessRow(h, persona, { state: 'waiting' })),
         cannedOk(harnessRow(h, persona, { state: 'waiting' })),
         cannedOk(harnessRow(h, persona, { state: 'waiting', liveness_note: provenanceNote })),
-      ],
+      ]),
       sendKeysError: errTmuxSendKeys(),
       findMissingResult: unverifiedRowsOf(p),
     })
@@ -14891,10 +15155,10 @@ describe('a persona latched by a run\'s get stops its caller\'s path', () => {
     const persona = harnessPersona(h, p)
     h.script({
       spawnQueue: [cannedErr(errInstanceIdCollision())],
-      getQueue: [
+      getQueue: confirmedPendingReads([
         cannedOk(harnessRow(h, persona, { state: 'check_permission' })),
         cannedOk(harnessRow(h, persona, { state: 'check_permission', liveness_note: provenanceNote })),
-      ],
+      ]),
       findMissingResult: unverifiedRowsOf(p),
     })
     const order = recordCallOrder(h)
@@ -14955,7 +15219,7 @@ describe('a failed post-run get of the caller\'s own row stops the caller\'s att
   function b4dkPostRunGet(h: RecoveryHarness, p: string, err: Error): RecoveryStubScript {
     return {
       spawnQueue: [cannedErr(errInstanceIdCollision())],
-      getQueue: [cannedOk(harnessRow(h, harnessPersona(h, p), { state: 'waiting' })), cannedOk(harnessRow(h, harnessPersona(h, p), { state: 'waiting' })), cannedOk(harnessRow(h, harnessPersona(h, p), { state: 'waiting' })), cannedErr(err)],
+      getQueue: confirmedPendingReads([cannedOk(harnessRow(h, harnessPersona(h, p), { state: 'waiting' })), cannedOk(harnessRow(h, harnessPersona(h, p), { state: 'waiting' })), cannedOk(harnessRow(h, harnessPersona(h, p), { state: 'waiting' })), cannedErr(err)]),
       sendKeysError: errTmuxSendKeys(),
       findMissingResult: unverifiedRowsOf(p),
     }
@@ -15652,7 +15916,7 @@ describe('the collision ladder\'s action on a prompt row (launchOnPromptRow): on
     resetAdVersionRecheckForTests()
     installAdVersionRecheck({
       resolveSystemBinary: makeStubResolveSystemBinary({ outcomes: [{ version: DEV_PLACEHOLDER_VERSION }] }),
-      baselineVersion: PHASE1_RC_VERSION,
+      baselineVersion: AGENT_DELIVERY_VERSION,
       recordStartupError: () => {},
       stop: (exitCode) => { stops.push(exitCode) },
       log: () => {},
@@ -16281,18 +16545,18 @@ const LAUNCH_START_GET_SITES: readonly LaunchStartGetSite[] = [
   {
     name: 'the collision get',
     script: (_h, _p, row) => ({ spawnQueue: [cannedErr(errInstanceIdCollision())], getResult: row }),
-    order: ['spawn', 'get'],
+    order: ['spawn', 'get', 'get'],
     whole: true,
     calls: ladderCallsOf({ spawn: 1 }),
-    gets: 1,
+    gets: 2,
   },
   {
     name: 'the ErrJsonlMissing diagnosis get (the collision get read ended)',
     script: (h, p, row) => jsonlMissingDiagnosisGets(h, p, cannedOk(row)),
-    order: ['spawn', 'get', 'resume', 'get'],
+    order: ['spawn', 'get', 'resume', 'get', 'get'],
     whole: true,
     calls: ladderCallsOf({ spawn: 1, resume: 1 }),
-    gets: 2,
+    gets: 3,
   },
 
   {
@@ -16301,14 +16565,14 @@ const LAUNCH_START_GET_SITES: readonly LaunchStartGetSite[] = [
     name: 'the get after unverified_ids (the sweep before resume)',
     script: (h, p, row) => ({
       spawnQueue: [cannedErr(errInstanceIdCollision())],
-      getQueue: [cannedOk(harnessRow(h, p, { state: 'waiting' })), cannedOk(harnessRow(h, p, { state: 'waiting' })), cannedOk(harnessRow(h, p, { state: 'waiting' })), cannedOk(row)],
+      getQueue: confirmedPendingReads([cannedOk(harnessRow(h, p, { state: 'waiting' })), cannedOk(harnessRow(h, p, { state: 'waiting' })), cannedOk(harnessRow(h, p, { state: 'waiting' })), cannedOk(row)]),
       sendKeysError: errTmuxSendKeys(),
       findMissingResult: unverifiedRowsOf(p.key),
     }),
-    order: ['findMissing', 'get'],
+    order: ['findMissing', 'get', 'get'],
     whole: false,
     calls: ladderCallsOf({ spawn: 1, sendKeys: 1 }),
-    gets: 4,
+    gets: 5,
   },
 ]
 
@@ -16354,7 +16618,7 @@ describe('a configured persona\'s own pending row with no launch start latches i
 
     expect(await h.launch(p)).toStrictEqual({ key: p, action: 'latched' })
 
-    expect(order).toEqual(['spawn', 'get'])
+    expect(order).toEqual(['spawn', 'get', 'get'])
     expect(h.errors.filter((line) => line.includes(`: its row carries the liveness note ${provenanceNote}`))).toEqual([])
     expectLatchedOnce(h, p, launchStartLatch(p, row))
 
@@ -16369,7 +16633,7 @@ describe('a configured persona\'s own pending row with no launch start latches i
     h.script({
       spawnQueue: [cannedErr(errInstanceIdCollision())],
       getFn: (params) =>
-        params.instance_id !== pId ? errSpawnNotFound() : ++pGets === 2 ? row.build(persona, h.home) : harnessRow(h, persona, { state: 'ended' }),
+        params.instance_id !== pId ? errSpawnNotFound() : ++pGets >= 2 ? row.build(persona, h.home) : harnessRow(h, persona, { state: 'ended' }),
       resumeError: errJsonlMissing(),
     })
 
@@ -16398,7 +16662,7 @@ describe('a configured persona\'s own pending row with no launch start latches i
 
     expect(await bypassingFindMissingSweep(p, BYPASS_SITE)).toBe(FIND_MISSING_LATCHED)
 
-    expect([...getIds(h)].sort()).toEqual([pId, personaInstanceId(b)].sort())
+    expect([...getIds(h)].sort()).toEqual([pId, pId, personaInstanceId(b)].sort())
     expect(postRunReadsOf(h)).toBe(`persona=${p} latched, persona=${b} read`)
     expect(h.latch.isLatched(b)).toBe(false)
     expectLatchedOnce(h, p, launchStartLatch(p, row))
@@ -16460,14 +16724,14 @@ const LAUNCH_START_STATUS_SITES: readonly LaunchStartStatusSite[] = [
 describe('a configured persona\'s own pending row with no launch start latches it at each of the session manager\'s status sites', () => {
   afterEach(recoveryAfterEach)
 
-  test.each(byName(launchStartRowsOf('status')))('the shared own-row status read, %s: latched with pending, from one status call; P latched once, one post', async (_name, row) => {
+  test.each(byName(launchStartRowsOf('status')))('the shared own-row status read, %s: latched with pending, from two qualified status calls; P latched once, one post', async (_name, row) => {
     const { h, p } = buildRecoveryCase()
     h.script({ statusResult: row.build(harnessPersona(h, p), h.home) })
 
     expect(await readPersonaOwnRowStatus(p, STATUS_READ_SITE)).toStrictEqual({ kind: OWN_ROW_STATUS_LATCHED, rowState: row.rowState })
 
-    expect(h.stub.calls.statusCalls).toEqual([{ instance_id: personaInstanceId(p) }])
-    expect(h.stub.callCount()).toBe(1)
+    expect(h.stub.calls.statusCalls).toEqual([{ instance_id: personaInstanceId(p) }, { instance_id: personaInstanceId(p) }])
+    expect(h.stub.callCount()).toBe(2)
     expectLatchedOnce(h, p, launchStartLatch(p, row))
   })
 
@@ -16502,15 +16766,15 @@ describe('a configured persona\'s own pending row with no launch start latches i
     await expectLaunchedByNoPath(h, p, b, script)
   })
 
-  test.each(byName(launchStartCurrentLifeOf('status')))('the retry timer\'s row read (readPersonaRowState), %s: P latched with pending; a pending-only retry makes that one call and stops with the latch\'s reason, handing nothing to the restart path', async (_name, row) => {
+  test.each(byName(launchStartCurrentLifeOf('status')))('the retry timer\'s row read (readPersonaRowState), %s: P latched with pending; a pending-only retry makes those two calls and stops with the latch\'s reason, handing nothing to the restart path', async (_name, row) => {
     const { h, p } = buildRecoveryCase()
     h.script({ statusResult: row.build(harnessPersona(h, p), h.home) })
     h.controller.armPendingOnly(p)
 
     await retryNow(h, p)
 
-    expect(h.stub.calls.statusCalls).toEqual([{ instance_id: personaInstanceId(p) }])
-    expect(h.stub.callCount()).toBe(1)
+    expect(h.stub.calls.statusCalls).toEqual([{ instance_id: personaInstanceId(p) }, { instance_id: personaInstanceId(p) }])
+    expect(h.stub.callCount()).toBe(2)
     expect(h.stops.filter((stop) => stop.key === p).map((stop) => stop.reason)).toEqual([UNAVAILABLE_RETRY_STOP_LATCHED])
     expect(h.restartAsks).toEqual([])
     expectLatchedOnce(h, p, launchStartLatch(p, row))
@@ -16531,7 +16795,7 @@ describe('a configured persona\'s own pending row with no launch start latches i
 
     expect(await h.launch(p)).toStrictEqual({ key: p, action: 'latched' })
 
-    expect(order).toEqual(['spawn', 'status'])
+    expect(order).toEqual(['spawn', 'status', 'status'])
     const conflictLines = conflictLinesIn(h.errors, p)
     expect(conflictLines).toHaveLength(1)
     expect(conflictLines[0]).toContain(' — CONFLICT: the latch-time status read latched the persona, so that latch stands; ')
@@ -16548,7 +16812,7 @@ describe('a configured persona\'s own pending row with no launch start latches i
 
     expect(await h.launch(p)).toStrictEqual({ key: p, action: 'latched' })
 
-    expect(order).toEqual(['spawn', 'status'])
+    expect(order).toEqual(['spawn', 'status', 'status'])
     const lines = unusableNameLinesOf(h, p)
     expect(lines).toHaveLength(1)
     expect(lines[0]).toContain(' — UNUSABLE NAME: the latch-time status read latched the persona, so that latch stands; ')
@@ -16579,7 +16843,7 @@ describe('(hatch A2): the gets leaves alone latch no one on a pending row with n
     const ivl = startManualPoller({
       getClient: () => h.stub.client as unknown as ReturnType<PollerDeps['getClient']>,
       clientFor: makePersonaClients((key) => (key === p ? slack : undefined)).clientFor,
-      getPersona: (key) => h.config.personas.find((candidate) => candidate.key === key),
+      getPersona: (key) => h.config.personas.filter(isSupportedPersona).find((candidate) => candidate.key === key),
       getPersonaConfig: () => h.config,
       emitTrail: trail.emit,
     })
@@ -16702,7 +16966,7 @@ describe('a retired key\'s own row read live other than pending with its mark se
 
   test('the ladder\'s collision get reading P\'s own row waiting with P\'s mark set clears P\'s entry, and the ladder reconnects as it does today: one spawn, one send-keys, reconnected', async () => {
     const { h, p, b } = retiredBuild()
-    h.script(collided(h, harnessPersona(h, p), { state: 'waiting' }))
+    h.script({ ...collided(h, harnessPersona(h, p), { state: 'waiting' }), sendKeysFn: connectTypedOnEnter(p, harnessPersona(h, p).working_directory) })
 
     expect(await h.launch(p)).toStrictEqual({ key: p, action: 'reconnected' })
 
@@ -16854,7 +17118,7 @@ describe('a clear whose write fails leaves the entry and changes nothing the sit
     const path = h.retiredKeys.path
     const before = readFileSync(path)
     h.failRetiredKeyWrites(4)
-    h.script(collided(h, harnessPersona(h, p), { state: 'waiting' }))
+    h.script({ ...collided(h, harnessPersona(h, p), { state: 'waiting' }), sendKeysFn: connectTypedOnEnter(p, harnessPersona(h, p).working_directory) })
 
     expect(await h.launch(p)).toStrictEqual({ key: p, action: 'reconnected' })
 
@@ -16938,7 +17202,7 @@ const HOLD_READ_SITES: ReadonlyArray<readonly [string, HoldReadSite]> = [
   ['the persona teardown kill\'s status read between tries', {
     read: holdReadName(TEARDOWN_KILL_STATUS_SITE),
     run: (h, p, answer) => {
-      h.script({ killError: errTmuxUnresponsive('kill'), statusQueue: [holdStatusAnswer(answer)] })
+      h.script({ killError: errTmuxUnresponsive('kill'), statusQueue: confirmedPendingReads([holdStatusAnswer(answer)]) })
       return h.drive(killPersonaInstanceForTeardown(p, { clock: h.killRetryClock }))
     },
     directory: (h, p) => harnessPersona(h, p).working_directory,
@@ -16949,7 +17213,7 @@ const HOLD_READ_SITES: ReadonlyArray<readonly [string, HoldReadSite]> = [
       h.script({
         listResult: { spawns: [cannedListRow({ cwd: h.home }, harnessPersona(h, p), h.home)] },
         killQueue: [cannedErr(errTmuxUnresponsive('kill')), cannedOk(cannedKillResult(true))],
-        statusQueue: [holdStatusAnswer(answer)],
+        statusQueue: confirmedPendingReads([holdStatusAnswer(answer)]),
       })
       return h.startSweep()
     },
@@ -17213,7 +17477,7 @@ describe('reconnectMcpWithCause makes one send-keys and decides its answer by cl
   function installRecheck(outcome?: StubResolveSystemBinaryOutcome): void {
     installAdVersionRecheck({
       resolveSystemBinary: makeStubResolveSystemBinary({ calls: resolveCalls, ...(outcome === undefined ? {} : { outcomes: [outcome] }) }),
-      baselineVersion: PHASE1_RC_VERSION,
+      baselineVersion: AGENT_DELIVERY_VERSION,
       recordStartupError: () => {},
       stop: (exitCode) => { stops.push(exitCode) },
       log: () => {},
@@ -17226,9 +17490,10 @@ describe('reconnectMcpWithCause makes one send-keys and decides its answer by cl
    * its caller's last read, over `script`. Answers the result, every call
    * from then on in order (the stub's verbs) and P's reference.
    */
-  async function reconnectOnce(script: RecoveryStubScript, lastRead: LatchRowState = WAITING_READ) {
+  async function reconnectOnce(script: RecoveryStubScript, lastRead: LatchRowState = WAITING_READ, confirmed = false) {
     const { h, p } = buildRecoveryCase()
     h.script(script)
+    if (confirmed) confirmAcceptedTypedEnter(p, harnessPersona(h, p).working_directory)
     const order = recordCallOrder(h)
     const ref = renderPersonaRef(p, p)
     const result = await runInAttempt(p, 'recovery', () => reconnectMcpWithCause(p, lastRead, ref))
@@ -17252,7 +17517,7 @@ describe('reconnectMcpWithCause makes one send-keys and decides its answer by cl
   }
 
   test('success: ok', async () => {
-    const { h, p, ref, order, result } = await reconnectOnce({})
+    const { h, p, ref, order, result } = await reconnectOnce({}, WAITING_READ, true)
 
     expect(result).toStrictEqual({ outcome: 'ok' } satisfies ReconnectResult)
     expectOneSendKeysOnly(h, p, order)
@@ -17597,7 +17862,7 @@ describe('dead evidence, the launch wait\'s dead-session cause and the verdict a
   async function launchCarrying(h: RecoveryHarness, p: string, reach: RecoveryStubScript, carried: CarriedDeadEvidence | undefined) {
     h.script({
       ...reach,
-      getQueue: [cannedOk(reach.getResult!), ...(reach.sendKeysError ? [cannedOk(reach.getResult!), cannedOk(reach.getResult!)] : [])],
+      getQueue: confirmedPendingReads([cannedOk(reach.getResult!), ...(reach.sendKeysError ? [cannedOk(reach.getResult!), cannedOk(reach.getResult!)] : [])]),
       getResult: harnessRow(h, harnessPersona(h, p), { state: LIVENESS_DEAD_ROW_ENDED }),
       resumeError: errSpawnNotResumable(),
     })
@@ -17692,18 +17957,53 @@ describe('the ladder\'s waiting and working branches map the reconnect\'s answer
 
   /** The ladder branch, with the stub answers that reach its reconnect (the working branch through its wait's poll reading `waiting`). */
   const BRANCHES: ReadonlyArray<readonly [string, (h: RecoveryHarness, p: Persona) => RecoveryStubScript, ((h: RecoveryHarness) => void) | undefined]> = [
-    ['waiting', (h, p) => collided(h, p, { state: 'waiting' }), undefined],
-    ['working (the wait\'s poll reads waiting)', (h, p) => ({ ...collided(h, p, { state: 'waiting' }), getQueue: [cannedOk(harnessRow(h, p, { state: 'working' }))], statusResult: cannedStatusResult({ state: 'waiting' }) }), fastPolls],
+    ['waiting', (h, p) => collided(h, p, { state: 'waiting', relay_mode: 'on', busy_send: 'not_covered' }), undefined],
+    ['working (the wait\'s poll reads waiting)', (h, p) => ({ ...collided(h, p, { state: 'waiting', relay_mode: 'on', busy_send: 'not_covered' }), getQueue: confirmedPendingReads([cannedOk(harnessRow(h, p, { state: 'working', relay_mode: 'on', busy_send: 'not_covered' }))]), statusResult: cannedStatusResult({ state: 'waiting' }) }), fastPolls],
   ]
 
   test.each(BRANCHES)('%s: ok → reconnected, after one send-keys', async (_branch, reach, setup) => {
-    const { h, p } = buildRecoveryCase()
+    const { h, p } = buildRecoveryCase({ harnessNow: true })
     setup?.(h)
-    h.script(reach(h, harnessPersona(h, p)))
+    const life = createDeliveryLifecycle({ clock: h.clock })
+    setDeliveryLifecycle({ ...life, pause: async ms => { await h.clock.advance(ms) } })
+    try {
+      life.defer(p)
+      h.script({ ...reach(h, harnessPersona(h, p)), sendKeysFn: connectTypedOnEnter(p, harnessPersona(h, p).working_directory) })
 
-    expect(await h.launch(p)).toStrictEqual({ key: p, action: 'reconnected' })
-    expect(ladderCallsMade(h)).toEqual(ladderCallsOf({ spawn: 1, sendKeys: 2 }))
+      expect(await h.launch(p)).toStrictEqual({ key: p, action: 'reconnected' })
+      expect(ladderCallsMade(h)).toEqual(ladderCallsOf({ spawn: 1, sendKeys: 2 }))
+      expect(life.deferred(p)).toBeUndefined()
+      expect(life.owner(p)).toBe('free')
+    } finally {
+      await life.stop()
+      setDeliveryLifecycle(undefined)
+    }
   })
+
+  test.each(BRANCHES.flatMap(([branch, reach, setup]) => [false, true].map(deferred => ({ branch, reach, setup, deferred }))))(
+    'b.ehz $branch, already deferred=$deferred: accepted keys without a fresh MCP entry keep the ladder retrying', async ({ reach, setup, deferred }) => {
+      const { h, p } = buildRecoveryCase({ harnessNow: true })
+      setup?.(h)
+      const life = createDeliveryLifecycle({ clock: h.clock })
+      // Both the Enter delay and confirmation polling advance the same clock.
+      setDeliveryLifecycle({ ...life, pause: async ms => { await h.clock.advance(ms) } })
+      try {
+        if (deferred) life.defer(p)
+        h.script({ ...reach(h, harnessPersona(h, p)), sendKeysFn: () => ({}) })
+        const result = await h.launch(p)
+        expect(ladderCallsMade(h)).toEqual(ladderCallsOf({ spawn: 1, sendKeys: 2 }))
+        expect({ action: result.action, deferred: life.deferred(p) !== undefined }).toEqual({ action: 'retrying', deferred: true })
+        expect(life.owner(p)).toBe('free')
+        expect(life.inputHeld(p)).toBe(false)
+        expect(getFailureCount(p)).toBe(0)
+        expect(h.stub.calls.readPaneCalls).toEqual([])
+        expect(h.errors.join('\n')).not.toContain('nothing was typed')
+      } finally {
+        await life.stop()
+        setDeliveryLifecycle(undefined)
+      }
+    },
+  )
 
   /** The row state the ladder read on `branch`, which its dead-session route's line names. */
   const branchState = (branch: string): string => (branch === 'waiting' ? 'waiting' : 'working')
@@ -17789,7 +18089,7 @@ describe('the ladder\'s waiting and working branches map the reconnect\'s answer
     const stops: number[] = []
     installAdVersionRecheck({
       resolveSystemBinary: makeStubResolveSystemBinary({ outcomes: [{ version: DEV_PLACEHOLDER_VERSION }] }),
-      baselineVersion: PHASE1_RC_VERSION,
+      baselineVersion: AGENT_DELIVERY_VERSION,
       recordStartupError: () => {},
       stop: (exitCode) => { stops.push(exitCode) },
       log: () => {},
@@ -17861,7 +18161,7 @@ describe('step 6, the sequence-launch entry, its reuse spawn and the sequence\'s
 
   /** The entry's launch of persona `key` of the harness, of `kind`. */
   const launchEntry = (h: RecoveryHarness, key: string, kind: LiveRowSequenceLaunchKind) =>
-    launchForLiveRowSequence(harnessPersona(h, key), h.config, { kind, lastRead: LAST_READ })
+    launchForLiveRowSequence(harnessPersona(h, key), h.config, { kind, lastRead: LAST_READ, runningAgent: harnessPersona(h, key).agent })
 
   /** The calls no case of the entry makes: a delete, a kill or a spawn. */
   const destructiveCalls = (h: RecoveryHarness) => [h.stub.calls.deleteCalls, h.stub.calls.killCalls, h.stub.calls.spawnCalls]
@@ -17920,7 +18220,7 @@ describe('step 6, the sequence-launch entry, its reuse spawn and the sequence\'s
     hold.release(id)
     expect(await first).toEqual({ key: p, action: 'spawned' })
     expect(await entry).toEqual({ key: p, action: 'resumed' })
-    expect(h.stub.calls.resumeCalls).toEqual([{ instance_id: id }])
+    expect(h.stub.calls.resumeCalls).toEqual([{ instance_id: id, delivery: 'busy_send', send_mode: 'steer_turn' }])
     expect(isLaunchInFlight(p)).toBe(false)
 
   })
@@ -17937,7 +18237,7 @@ describe('step 6, the sequence-launch entry, its reuse spawn and the sequence\'s
       await hold.entered(id)
       const order = recordCallOrder(h)
       const stop = createLiveRowSequenceStop()
-      const entry = launchForLiveRowSequence(harnessPersona(h, p), h.config, { kind: LIVE_ROW_LAUNCH_RESUME, lastRead: LAST_READ, stop })
+      const entry = launchForLiveRowSequence(harnessPersona(h, p), h.config, { kind: LIVE_ROW_LAUNCH_RESUME, lastRead: LAST_READ, runningAgent: harnessPersona(h, p).agent, stop })
       await h.clock.flush()
       expect(order).toEqual([])
 
@@ -17986,7 +18286,7 @@ describe('step 6, the sequence-launch entry, its reuse spawn and the sequence\'s
     expect(await launchEntry(h, p, LIVE_ROW_LAUNCH_RESUME)).toEqual({ key: p, action })
 
     expect(order.slice(0, calls.length)).toEqual([...calls])
-    expect(h.stub.calls.resumeCalls).toEqual([{ instance_id: personaInstanceId(p) }])
+    expect(h.stub.calls.resumeCalls).toEqual([{ instance_id: personaInstanceId(p), delivery: 'busy_send', send_mode: 'steer_turn' }])
     expect(h.reuseSpawns()).toEqual([reuseSpawnOf(h, p)])
     expect(destructiveCalls(h)).toEqual([[], [], [...h.reuseSpawns()]])
     // The diagnosis's one line and its one notice, each carrying the reuse wording.
@@ -18397,7 +18697,7 @@ describe('step 6, the sequence-launch entry, its reuse spawn and the sequence\'s
     const { h, p } = buildRecoveryCase()
     const persona = harnessPersona(h, p)
     const row = cannedGetResult({}, persona, h.home)
-    h.script({ getQueue: [cannedOk(row), cannedOk(cannedGetResult({ liveness_note: provenanceNote }, persona, h.home))] })
+    h.script({ getQueue: confirmedPendingReads([cannedOk(row), cannedOk(cannedGetResult({ liveness_note: provenanceNote }, persona, h.home))]) })
 
     expect(await h.sequenceDeps.readRow(p, renderPersonaRef(p, p))).toEqual({ kind: LIVE_ROW_READ_ROW, row })
     expect(await h.sequenceDeps.readRow(p, renderPersonaRef(p, p))).toEqual({ kind: LIVE_ROW_READ_LATCHED })
@@ -18473,11 +18773,12 @@ describe('step 6, the sequence-launch entry, its reuse spawn and the sequence\'s
     })
     expect(h.stub.callCount()).toBe(0)
 
-    expect(await h.sequenceDeps.launch(b, LIVE_ROW_LAUNCH_RESUME, noRow, renderPersonaRef(b, b))).toEqual({
+    const ended = harnessRow(h, harnessPersona(h, b), ENDED_WITH_SESSION)
+    expect(await h.sequenceDeps.launch(b, LIVE_ROW_LAUNCH_RESUME, { kind: 'state', state: ended.state, row: ended }, renderPersonaRef(b, b))).toEqual({
       kind: LIVE_ROW_LAUNCH_ANSWER_LAUNCHED,
       result: { key: b, action: 'resumed' },
     })
-    expect(h.stub.calls.resumeCalls).toEqual([{ instance_id: personaInstanceId(b) }])
+    expect(h.stub.calls.resumeCalls).toEqual([{ instance_id: personaInstanceId(b), delivery: 'busy_send', send_mode: 'steer_turn' }])
 
   })
 
@@ -18628,13 +18929,13 @@ describe('ErrTmuxSessionCreate is one counted launch failure that kills nothing,
 
   /** A launch site meeting `ErrTmuxSessionCreate`: the answers that bring the launch there, and the stub calls it makes, in order. */
   interface LaunchFailureSite {
-    script(h: RecoveryHarness, key: string): RecoveryStubScript
+    script(h: RecoveryHarness, key: string, failure?: (verb?: string) => Error): RecoveryStubScript
     readonly order: readonly string[]
   }
 
-  const FIRST_SPAWN: LaunchFailureSite = { script: () => ({ spawnError: errTmuxSessionCreate('spawn') }), order: ['spawn'] }
+  const FIRST_SPAWN: LaunchFailureSite = { script: (_h, _key, failure = errTmuxSessionCreate) => ({ spawnError: failure('spawn') }), order: ['spawn'] }
   const ENDED_ROW_RESUME: LaunchFailureSite = {
-    script: (h, key) => ({ ...collided(h, harnessPersona(h, key), ENDED_WITH_SESSION), resumeError: errTmuxSessionCreate('resume') }),
+    script: (h, key, failure = errTmuxSessionCreate) => ({ ...collided(h, harnessPersona(h, key), ENDED_WITH_SESSION), resumeError: failure('resume') }),
     order: ['spawn', 'get', 'resume'],
   }
 
@@ -18648,11 +18949,11 @@ describe('ErrTmuxSessionCreate is one counted launch failure that kills nothing,
     ['the first spawn', FIRST_SPAWN],
     [
       'the retry spawn after the collision get answers ErrSpawnNotFound',
-      { script: () => ({ spawnQueue: [cannedErr(errInstanceIdCollision()), cannedErr(errTmuxSessionCreate('spawn'))], getError: errSpawnNotFound() }), order: ['spawn', 'get', 'spawn'] },
+      { script: (_h, _key, failure = errTmuxSessionCreate) => ({ spawnQueue: [cannedErr(errInstanceIdCollision()), cannedErr(failure('spawn'))], getError: errSpawnNotFound() }), order: ['spawn', 'get', 'spawn'] },
     ],
     [
       'the spawn after resume answers ErrSpawnNotFound',
-      { script: (h, key) => ({ ...collided(h, harnessPersona(h, key), ENDED_WITH_SESSION, errTmuxSessionCreate('spawn')), resumeError: errSpawnNotFound() }), order: ['spawn', 'get', 'resume', 'spawn'] },
+      { script: (h, key, failure = errTmuxSessionCreate) => ({ ...collided(h, harnessPersona(h, key), ENDED_WITH_SESSION, failure('spawn')), resumeError: errSpawnNotFound() }), order: ['spawn', 'get', 'resume', 'spawn'] },
     ],
     ['a resume of an ended row', ENDED_ROW_RESUME],
   ]
@@ -18664,7 +18965,7 @@ describe('ErrTmuxSessionCreate is one counted launch failure that kills nothing,
       // The entry is no start-pass launch: it writes no entry and counts its failure itself.
       'a reuse spawn (the live-row sequence\'s launch entry)',
       {
-        script: () => ({ spawnError: errTmuxSessionCreate('spawn') }),
+        script: (_h, _key, failure = errTmuxSessionCreate) => ({ spawnError: failure('spawn') }),
         order: ['spawn'],
         launch: (h, key) =>
           launchForLiveRowSequence(harnessPersona(h, key), h.config, { kind: LIVE_ROW_LAUNCH_REUSE, lastRead: latchRowStateRead(LIVENESS_DEAD_ROW_ENDED) }),
@@ -18675,31 +18976,53 @@ describe('ErrTmuxSessionCreate is one counted launch failure that kills nothing,
       // the plain spawn after the entry's resume answers ErrSpawnNotFound, through the one plain-spawn outcome handler.
       'the plain spawn after the live-row sequence\'s launch entry\'s resume answers ErrSpawnNotFound',
       {
-        script: () => ({ resumeError: errSpawnNotFound(), spawnError: errTmuxSessionCreate('spawn') }),
+        script: (_h, _key, failure = errTmuxSessionCreate) => ({ resumeError: errSpawnNotFound(), spawnError: failure('spawn') }),
         order: ['resume', 'spawn'],
         launch: (h, key) =>
-          launchForLiveRowSequence(harnessPersona(h, key), h.config, { kind: LIVE_ROW_LAUNCH_RESUME, lastRead: latchRowStateRead(LIVENESS_DEAD_ROW_ENDED) }),
+          launchForLiveRowSequence(harnessPersona(h, key), h.config, { kind: LIVE_ROW_LAUNCH_RESUME, lastRead: latchRowStateRead(LIVENESS_DEAD_ROW_ENDED), runningAgent: harnessPersona(h, key).agent }),
         entries: 0,
       },
     ],
   ]
 
-  test.each(LAUNCH_FAILURE_SITES)(', ErrTmuxSessionCreate from %s: one launch call there and none in its place, no kill of any kind, a counted failed result (never refused), one spawn-failure notice, and P\'s timer armed at once in pending-only mode', async (_name, site) => {
+  test.each(LAUNCH_FAILURE_SITES.flatMap(([label, site]) => [errTmuxSessionCreate, errDeliveryMissing, errDeliveryUnsupported].map(build => [label, site, build] as const)))('native launch failure from %s: one launch call there and none in its place, no kill of any kind, a counted failed result (never refused), one spawn-failure notice, and P\'s timer armed at once in pending-only mode', async (_name, site, build) => {
     const { h, p, b } = buildRecoveryCase()
-    h.script(site.script(h, p))
+    const rejected = 'recognizable-rejected-delivery'
+    const failure = (verb?: string) => {
+      if (build === errTmuxSessionCreate) return build(verb)
+      const error = build(verb, `${rejected} ${sentinelInMessage('launch-refused')}`)
+      Object.defineProperty(error, 'details', { get() { throw new Error('must not inspect rejected details') } })
+      return error
+    }
+    h.script(site.script(h, p, failure))
     const order = recordCallOrder(h)
 
     expect(await site.launch(h, p)).toStrictEqual({ key: p, action: 'failed', countedClass: true, pendingOnlyArmed: true })
 
     expect(order).toEqual([...site.order])
     expect([h.stub.calls.killCalls, h.stub.calls.deleteCalls]).toEqual([[], []])
-    expect(h.notices).toEqual([{ key: p, text: expect.stringContaining(`\`${errTmuxSessionCreate().errName}\``) }])
+    expect(h.notices).toEqual([{ key: p, text: expect.stringContaining(`\`${build().errName}\``) }])
     expect(h.startupErrors().filter((entry) => entry.includes(`[${STARTUP_ERROR_SPAWN_FAILED}]`))).toHaveLength(site.entries)
     expect(h.triggers).toEqual([{ key: p, kind: UNAVAILABLE_RETRY_CAUSE_PENDING_ROW }])
     expect(h.controller.view(p)).toMatchObject({ phase: 'waiting', mode: UNAVAILABLE_RETRY_MODE_PENDING_ONLY, causes: [UNAVAILABLE_RETRY_CAUSE_PENDING_ROW] })
     // Only the entry counts its own launch's failure; the restart path counts its launches' (tests/restart.test.ts).
     expect(getFailureCount(p)).toBe(site.entries === 0 ? 1 : 0)
     expect(personaCallCounts(h, b)).toEqual({})
+    if (build !== errTmuxSessionCreate) {
+      const safeName = deliveryLaunchFailureNameOf(build())!
+      const diagnostic = h.errors.filter(line => line.includes('a counted launch failure'))
+      expect(diagnostic).toHaveLength(1)
+      expect(diagnostic[0]).toContain(safeName)
+      expect(JSON.stringify([h.errors, h.notices, h.startupErrors()])).not.toContain(rejected)
+      assertNoLeak(h.captured())
+      const before = [h.stub.calls.spawnCalls.length, h.stub.calls.resumeCalls.length]
+      h.script({ getResult: cannedGetResult( { instance_id: personaInstanceId(p), state: 'pending', busy_send: 'covered' }, harnessPersona(h, p), h.home), statusResult: cannedStatusResult({ state: 'pending' }) })
+      await retryNow(h, p)
+      expect([h.stub.calls.spawnCalls.length, h.stub.calls.resumeCalls.length]).toEqual(before)
+      expect(h.stub.calls.killCalls).toEqual([])
+      expect(h.stub.calls.deleteCalls).toEqual([])
+      expect(getFailureCount(p)).toBe(site.entries === 0 ? 1 : 0)
+    }
   })
 
   test.each(LADDER_SITES)(', ErrTmuxSessionCreate from %s through the restart path\'s launchSession: it answers false once (counted by the restart path, never \'refused\'), with no kill and no launch after it', async (_name, site) => {
@@ -18759,7 +19082,7 @@ describe('ErrTmuxSessionCreate is one counted launch failure that kills nothing,
     expect(await h.launch(p)).toEqual({ key: p, action: 'resumed' })
 
     expect(calls.slice(0, 3)).toEqual(['spawn', 'get', 'resume'])
-    expect(h.stub.calls.resumeCalls).toEqual([{ instance_id: personaInstanceId(p) }])
+    expect(h.stub.calls.resumeCalls).toEqual([{ instance_id: personaInstanceId(p), delivery: 'busy_send', send_mode: 'steer_turn' }])
     expect(h.stub.calls.spawnCalls).toHaveLength(1)
     expect('reuse_finished' in h.stub.calls.spawnCalls[0]!).toBe(false)
     expect(h.reuseSpawns()).toEqual([])
@@ -18899,7 +19222,7 @@ describe('resume\'s no-transcript answers go on to one reuse spawn of the same i
     h.script({ ...script(h, p), resumeError: errJsonlMissing() })
     const order = recordCallOrder(h)
 
-    expect(await launchForLiveRowSequence(harnessPersona(h, p), h.config, { kind: LIVE_ROW_LAUNCH_RESUME, lastRead: latchRowStateRead(LIVENESS_DEAD_ROW_ENDED) })).toStrictEqual<unknown>({ key: p, ...answer })
+    expect(await launchForLiveRowSequence(harnessPersona(h, p), h.config, { kind: LIVE_ROW_LAUNCH_RESUME, lastRead: latchRowStateRead(LIVENESS_DEAD_ROW_ENDED), runningAgent: harnessPersona(h, p).agent })).toStrictEqual<unknown>({ key: p, ...answer })
 
     expect(order).toEqual(['resume', 'get'])
     expect([h.stub.calls.spawnCalls, h.stub.calls.deleteCalls, h.stub.calls.killCalls, h.notices]).toEqual([[], [], [], []])
@@ -19093,7 +19416,7 @@ describe('each replacement site replaces P\'s row with no delete: a finished row
     site.setup?.(h)
     h.script({
       spawnQueue: [cannedErr(errInstanceIdCollision())],
-      getQueue: [cannedOk<GetResult>(harnessRow(h, harnessPersona(h, p), site.row(h, p))), ...(site.script?.sendKeysError ? [cannedOk<GetResult>(harnessRow(h, harnessPersona(h, p), site.row(h, p))), cannedOk<GetResult>(harnessRow(h, harnessPersona(h, p), site.row(h, p)))] : [])],
+      getQueue: confirmedPendingReads([cannedOk<GetResult>(harnessRow(h, harnessPersona(h, p), site.row(h, p))), ...(site.script?.sendKeysError ? [cannedOk<GetResult>(harnessRow(h, harnessPersona(h, p), site.row(h, p))), cannedOk<GetResult>(harnessRow(h, harnessPersona(h, p), site.row(h, p)))] : [])]),
       getResult: site.finished === undefined ? endedWithSession(h, p) : harnessRow(h, harnessPersona(h, p), site.finished(h, p)),
       ...site.script,
       ...extra,
@@ -19156,7 +19479,7 @@ describe('each replacement site replaces P\'s row with no delete: a finished row
     const persona = harnessPersona(h, p)
     h.script({
       spawnQueue: [cannedErr(errInstanceIdCollision())],
-      getQueue: [cannedOk<GetResult>(harnessRow(h, persona, route.row(h, p, LIVE))), cannedOk<GetResult>(harnessRow(h, persona, route.row(h, p, LIVE))), cannedOk<GetResult>(harnessRow(h, persona, route.row(h, p, LIVE))), cannedOk<GetResult>(harnessRow(h, persona, route.row(h, p, reread)))],
+      getQueue: confirmedPendingReads([cannedOk<GetResult>(harnessRow(h, persona, route.row(h, p, LIVE))), cannedOk<GetResult>(harnessRow(h, persona, route.row(h, p, LIVE))), cannedOk<GetResult>(harnessRow(h, persona, route.row(h, p, LIVE))), cannedOk<GetResult>(harnessRow(h, persona, route.row(h, p, reread)))]),
       getResult: endedWithSession(h, p),
       ...NOT_INTERACTIVE_WAITING,
     })
@@ -19242,7 +19565,7 @@ describe('each replacement site replaces P\'s row with no delete: a finished row
     const err = unavailableAt('get')
     h.script({
       spawnQueue: [cannedErr(errInstanceIdCollision())],
-      getQueue: [cannedOk<GetResult>(harnessRow(h, persona, route.row(h, p, LIVE))), cannedOk<GetResult>(harnessRow(h, persona, route.row(h, p, LIVE))), cannedOk<GetResult>(harnessRow(h, persona, route.row(h, p, LIVE))), cannedErr<GetResult>(err)],
+      getQueue: confirmedPendingReads([cannedOk<GetResult>(harnessRow(h, persona, route.row(h, p, LIVE))), cannedOk<GetResult>(harnessRow(h, persona, route.row(h, p, LIVE))), cannedOk<GetResult>(harnessRow(h, persona, route.row(h, p, LIVE))), cannedErr<GetResult>(err)]),
       ...NOT_INTERACTIVE_WAITING,
     })
     const order = recordCallOrder(h)
@@ -19489,7 +19812,7 @@ describe('each replacement site replaces P\'s row with no delete: a finished row
     const persona = harnessPersona(h, p)
     h.script({
       ...collided(h, persona, { state }),
-      getQueue: [cannedOk<GetResult>(harnessRow(h, persona, { state })), ...(script.sendKeysError ? [cannedOk<GetResult>(harnessRow(h, persona, { state })), cannedOk<GetResult>(harnessRow(h, persona, { state }))] : [])],
+      getQueue: confirmedPendingReads([cannedOk<GetResult>(harnessRow(h, persona, { state })), ...(script.sendKeysError ? [cannedOk<GetResult>(harnessRow(h, persona, { state })), cannedOk<GetResult>(harnessRow(h, persona, { state }))] : [])]),
       getResult: harnessRow(h, persona, { state: LIVENESS_DEAD_ROW_ENDED }),
       ...script,
       resumeError: errSpawnNotResumable(),
@@ -19943,7 +20266,7 @@ describe('resume\'s outcome table at resumeOrFreshSpawn, one case per row; HO re
     const row = CONFLICT_CASE_ROWS.find((caseRow) => caseRow.site === 'plain spawn' && caseRow.stubCase === 'scan-leftover')!
     h.script({
       spawnQueue: [cannedErr(errInstanceIdCollision()), cannedErr(row.build())],
-      getQueue: [cannedOk<GetResult>(harnessRow(h, harnessPersona(h, p), ENDED_WITH_SESSION))],
+      getQueue: confirmedPendingReads([cannedOk<GetResult>(harnessRow(h, harnessPersona(h, p), ENDED_WITH_SESSION))]),
       getError: errSpawnNotFound(),
       resumeError: errSpawnNotFound(),
     })
@@ -20075,7 +20398,7 @@ describe('ErrSpawnNotResumable\'s one re-read through the shared own-row read de
     const persona = harnessPersona(h, p)
     h.script({
       spawnQueue: [cannedErr(errInstanceIdCollision())],
-      getQueue: [cannedOk<GetResult>(harnessRow(h, persona, { state: path === 'dead evidence' ? 'waiting' : LIVENESS_DEAD_ROW_ENDED })), ...(path === 'dead evidence' ? [cannedOk<GetResult>(harnessRow(h, persona, { state: 'waiting' })), cannedOk<GetResult>(harnessRow(h, persona, { state: 'waiting' }))] : []), reread],
+      getQueue: confirmedPendingReads([cannedOk<GetResult>(harnessRow(h, persona, { state: path === 'dead evidence' ? 'waiting' : LIVENESS_DEAD_ROW_ENDED })), ...(path === 'dead evidence' ? [cannedOk<GetResult>(harnessRow(h, persona, { state: 'waiting' })), cannedOk<GetResult>(harnessRow(h, persona, { state: 'waiting' }))] : []), reread]),
       getResult: harnessRow(h, persona, ENDED_WITH_SESSION),
       resumeQueue: [cannedErr(errSpawnNotResumable())],
       ...(path === 'dead evidence' ? { sendKeysError: errTmuxSendKeys() } : {}),
@@ -20152,7 +20475,7 @@ describe('ErrSpawnNotResumable\'s one re-read through the shared own-row read de
 
     expect(await h.launch(p)).toStrictEqual({ key: p, action: 'latched' })
 
-    expect(order).toEqual(['spawn', 'get', 'get', 'get', 'sendKeys', 'findMissing', 'resume', 'get'])
+    expect(order).toEqual(['spawn', 'get', 'get', 'get', 'sendKeys', 'findMissing', 'resume', 'get', ...(_name.startsWith('a pending row') ? ['get'] : [])])
     expect(h.latch.isLatched(p)).toBe(true)
     expect([h.sequenceRunning(p), getFailureCount(p), h.notices]).toEqual([false, 0, []])
     expect(notResumableLines(h, p)).toEqual([expect.stringContaining(` — re-read: ${describePersonaRowReread({ kind: ROW_REREAD_LATCHED })}; `)])
@@ -20385,7 +20708,7 @@ describe('an ErrSpawnNotResumable on a row re-read waiting starts the live-row s
     const persona = harnessPersona(h, p)
     h.script({
       spawnQueue: [cannedErr(errInstanceIdCollision())],
-      getQueue: [cannedOk<GetResult>(harnessRow(h, persona, { state: path.collision })), ...(path.collision === 'working' && !path.script.statusError ? [cannedOk<GetResult>(harnessRow(h, persona, { state: path.script.statusResult?.state ?? 'waiting' }))] : []), ...(path.script.sendKeysError ? [cannedOk<GetResult>(harnessRow(h, persona, { state: 'waiting' })), cannedOk<GetResult>(harnessRow(h, persona, { state: 'waiting' }))] : []), cannedOk<GetResult>(harnessRow(h, persona, { state: rereadState }))],
+      getQueue: confirmedPendingReads([cannedOk<GetResult>(harnessRow(h, persona, { state: path.collision })), ...(path.collision === 'working' && !path.script.statusError ? [cannedOk<GetResult>(harnessRow(h, persona, { state: path.script.statusResult?.state ?? 'waiting' }))] : []), ...(path.script.sendKeysError ? [cannedOk<GetResult>(harnessRow(h, persona, { state: 'waiting' })), cannedOk<GetResult>(harnessRow(h, persona, { state: 'waiting' }))] : []), cannedOk<GetResult>(harnessRow(h, persona, { state: rereadState }))]),
       getResult: harnessRow(h, persona, ENDED_WITH_SESSION),
       resumeQueue: [cannedErr(errSpawnNotResumable())],
       ...path.script,
@@ -20431,7 +20754,7 @@ describe('an ErrSpawnNotResumable on a row re-read waiting starts the live-row s
       kills: 1,
     })
     expect(fromResume(order)).toEqual(['resume', 'get', 'kill', 'get', 'findMissing', 'get', 'resume'])
-    expect(h.stub.calls.resumeCalls).toEqual([{ instance_id: id }, { instance_id: id }])
+    expect(h.stub.calls.resumeCalls).toEqual([{ instance_id: id, delivery: 'busy_send', send_mode: 'steer_turn' }, { instance_id: id, delivery: 'busy_send', send_mode: 'steer_turn' }])
     expect([h.reuseSpawns(), h.stub.calls.spawnCalls.length, getFailureCount(p)]).toEqual([[], 1, 0])
     // Nothing armed but the step-6 resume's pending-only watch.
     expectOnlyPendingRowWatch(h, p)
@@ -20482,7 +20805,7 @@ describe('an ErrSpawnNotResumable on a row re-read waiting starts the live-row s
     const ended = cannedOk<GetResult>(harnessRow(h, persona, ENDED_WITH_SESSION))
     // The collision get, the ladder's re-read, the sequence's two gets, then step 6's re-read.
     scriptPath(h, p, PATH_CAUSES[0]!, {
-      getQueue: [cannedOk<GetResult>(harnessRow(h, persona, { state: 'waiting' })), cannedOk<GetResult>(harnessRow(h, persona, { state: 'waiting' })), cannedOk<GetResult>(harnessRow(h, persona, { state: 'waiting' })), cannedOk<GetResult>(harnessRow(h, persona, { state: 'waiting' })), ended, ended, cannedOk<GetResult>(harnessRow(h, persona, { state }))],
+      getQueue: confirmedPendingReads([cannedOk<GetResult>(harnessRow(h, persona, { state: 'waiting' })), cannedOk<GetResult>(harnessRow(h, persona, { state: 'waiting' })), cannedOk<GetResult>(harnessRow(h, persona, { state: 'waiting' })), cannedOk<GetResult>(harnessRow(h, persona, { state: 'waiting' })), ended, ended, cannedOk<GetResult>(harnessRow(h, persona, { state }))]),
       resumeQueue: [cannedErr(errSpawnNotResumable()), cannedErr(errSpawnNotResumable())],
     })
     const order = recordCallOrder(h)
@@ -20619,7 +20942,7 @@ describe('an ErrSpawnNotResumable on a row re-read waiting starts the live-row s
     {
       // the collision get found no row; the plain spawn after it collides.
       name: 'the collision get answers ErrSpawnNotFound and the plain spawn after it collides',
-      script: (h, p) => ({ spawnQueue: [collides(), collides()], getQueue: [cannedErr<GetResult>(errSpawnNotFound()), waitingOf(h, p), waitingOf(h, p), waitingOf(h, p), waitingOf(h, p)] }),
+      script: (h, p) => ({ spawnQueue: [collides(), collides()], getQueue: confirmedPendingReads([cannedErr<GetResult>(errSpawnNotFound()), waitingOf(h, p), waitingOf(h, p), waitingOf(h, p), waitingOf(h, p)]) }),
       calls: ['spawn', 'get', 'spawn', 'get', 'get', 'get', 'resume', 'get'],
       voided: { pieces: [CARRIED_GONE], by: deadEvidenceVoidingRead(DEAD_EVIDENCE_READ_BY_COLLISION_GET, LATCH_ROW_STATE_NO_ROW) },
     },
@@ -20628,7 +20951,7 @@ describe('an ErrSpawnNotResumable on a row re-read waiting starts the live-row s
       name: 'the reconnect answers GONE, resume answers ErrSpawnNotFound and the plain spawn after it collides',
       script: (h, p) => ({
         spawnQueue: [collides(), collides()],
-        getQueue: [waitingOf(h, p), waitingOf(h, p), waitingOf(h, p), waitingOf(h, p), waitingOf(h, p), waitingOf(h, p), waitingOf(h, p)],
+        getQueue: confirmedPendingReads([waitingOf(h, p), waitingOf(h, p), waitingOf(h, p), waitingOf(h, p), waitingOf(h, p), waitingOf(h, p), waitingOf(h, p)]),
         sendKeysQueue: [cannedErr(errTmuxSendKeys())],
         resumeQueue: [cannedErr(errSpawnNotFound()), cannedErr(errSpawnNotResumable())],
       }),
@@ -20640,7 +20963,7 @@ describe('an ErrSpawnNotResumable on a row re-read waiting starts the live-row s
       name: 'the collision get reads ended, resume answers ErrNoSessionId and the reuse spawn after it collides',
       script: (h, p) => ({
         spawnQueue: [collides(), collides()],
-        getQueue: [endedOf(h, p), waitingOf(h, p), waitingOf(h, p), waitingOf(h, p), waitingOf(h, p)],
+        getQueue: confirmedPendingReads([endedOf(h, p), waitingOf(h, p), waitingOf(h, p), waitingOf(h, p), waitingOf(h, p)]),
         resumeQueue: [cannedErr(errNoSessionId()), cannedErr(errSpawnNotResumable())],
       }),
       calls: ['spawn', 'get', 'resume', 'spawn', 'get', 'get', 'get', 'resume', 'get'],
@@ -20651,7 +20974,7 @@ describe('an ErrSpawnNotResumable on a row re-read waiting starts the live-row s
       name: 'the reconnect answers GONE, resume answers ErrNoSessionId and the reuse spawn after it collides',
       script: (h, p) => ({
         spawnQueue: [collides(), collides()],
-        getQueue: [waitingOf(h, p), waitingOf(h, p), waitingOf(h, p), waitingOf(h, p), waitingOf(h, p), waitingOf(h, p), waitingOf(h, p)],
+        getQueue: confirmedPendingReads([waitingOf(h, p), waitingOf(h, p), waitingOf(h, p), waitingOf(h, p), waitingOf(h, p), waitingOf(h, p), waitingOf(h, p)]),
         sendKeysQueue: [cannedErr(errTmuxSendKeys())],
         resumeQueue: [cannedErr(errNoSessionId()), cannedErr(errSpawnNotResumable())],
       }),
@@ -20711,7 +21034,7 @@ describe('an ErrSpawnNotResumable on a row re-read waiting starts the live-row s
     h.retireKey(p, { mark: true })
     h.script({
       spawnQueue: [collides()],
-      getQueue: [waitingOf(h, p), waitingOf(h, p), waitingOf(h, p), waitingOf(h, p)],
+      getQueue: confirmedPendingReads([waitingOf(h, p), waitingOf(h, p), waitingOf(h, p), waitingOf(h, p)]),
       getResult: harnessRow(h, harnessPersona(h, p), ENDED_WITH_SESSION),
       sendKeysError: errSpawnNotInteractive('send-keys'),
       resumeQueue: [cannedErr(errSpawnNotResumable())],
@@ -20747,7 +21070,7 @@ describe('an ErrSpawnNotResumable on a row re-read waiting starts the live-row s
     const { h, p } = buildRecoveryCase()
     h.script({
       spawnQueue: [collides()],
-      getQueue: [waitingOf(h, p), waitingOf(h, p), waitingOf(h, p), read(h, p), waitingOf(h, p)],
+      getQueue: confirmedPendingReads([waitingOf(h, p), waitingOf(h, p), waitingOf(h, p), read(h, p), waitingOf(h, p)]),
       getResult: harnessRow(h, harnessPersona(h, p), ENDED_WITH_SESSION),
       sendKeysError: errTmuxSendKeys(),
       findMissingResult: listing(p, 'unverified_ids'),
@@ -20776,7 +21099,7 @@ describe('an ErrSpawnNotResumable on a row re-read waiting starts the live-row s
     const sweeps = h.stub.calls.findMissingCalls.length
     h.script({
       spawnQueue: [collides()],
-      getQueue: [waitingOf(h, p), waitingOf(h, p), waitingOf(h, p), waitingOf(h, p)],
+      getQueue: confirmedPendingReads([waitingOf(h, p), waitingOf(h, p), waitingOf(h, p), waitingOf(h, p)]),
       getResult: harnessRow(h, harnessPersona(h, p), ENDED_WITH_SESSION),
       sendKeysError: errTmuxSendKeys(),
       resumeQueue: [cannedErr(errSpawnNotResumable())],
@@ -20804,7 +21127,7 @@ describe('an ErrSpawnNotResumable on a row re-read waiting starts the live-row s
     h.script({
       spawnQueue: [collides()],
       // the get after the run reads the same life ended, its labels as they were.
-      getQueue: [cannedOk<GetResult>(harnessRow(h, persona, relabelledRow(h, persona, 'waiting'))), cannedOk<GetResult>(harnessRow(h, persona, relabelledRow(h, persona, 'waiting'))), cannedOk<GetResult>(harnessRow(h, persona, relabelledRow(h, persona, 'waiting'))), cannedOk<GetResult>(harnessRow(h, persona, { ...ENDED_WITH_SESSION, labels: relabelledRow(h, persona, 'waiting').labels }))],
+      getQueue: confirmedPendingReads([cannedOk<GetResult>(harnessRow(h, persona, relabelledRow(h, persona, 'waiting'))), cannedOk<GetResult>(harnessRow(h, persona, relabelledRow(h, persona, 'waiting'))), cannedOk<GetResult>(harnessRow(h, persona, relabelledRow(h, persona, 'waiting'))), cannedOk<GetResult>(harnessRow(h, persona, { ...ENDED_WITH_SESSION, labels: relabelledRow(h, persona, 'waiting').labels }))]),
       sendKeysError: errTmuxSendKeys(),
       findMissingResult: listing(p, 'unverified_ids'),
     })
@@ -20824,7 +21147,7 @@ describe('an ErrSpawnNotResumable on a row re-read waiting starts the live-row s
     const err = conflictRowsFor('resume').find((row) => row.latchCase === LATCH_CASE_LEFTOVER)!.build()
     h.script({
       spawnQueue: [collides()],
-      getQueue: [waitingOf(h, p), waitingOf(h, p), waitingOf(h, p), endedOf(h, p)],
+      getQueue: confirmedPendingReads([waitingOf(h, p), waitingOf(h, p), waitingOf(h, p), endedOf(h, p)]),
       sendKeysError: errTmuxSendKeys(),
       findMissingResult: listing(p, 'unverified_ids'),
       resumeError: err,
@@ -20847,7 +21170,7 @@ describe('an ErrSpawnNotResumable on a row re-read waiting starts the live-row s
   ])('resume_enabled false, the collision get reading ended, %s: one reuse spawn of the same id, no re-read, sequence or kill', async (_label, carried) => {
     const { h, p } = buildRecoveryCase()
     noResume(h)
-    h.script({ spawnQueue: [collides()], getQueue: [endedOf(h, p)] })
+    h.script({ spawnQueue: [collides()], getQueue: confirmedPendingReads([endedOf(h, p)]) })
     const order = recordCallOrder(h)
     const ref = renderPersonaRef(p, p)
 
@@ -20905,7 +21228,7 @@ describe('every launch path for a held persona answers held with no agent-direct
     // The harness's request carries no persona reference, so the line names P by its key.
     ['the sequence start entry (startLiveRowSequence)', (h, p) => startLiveRowSequence(h.sequenceRequest(p, { lastReadState: cannedStatusResult().state })), () => LIVE_ROW_START_HELD, startLiveRowSequence.name, (p) => `persona=${p}`],
     ['the sequence-launch entry\'s reuse', (h, p) => launchForLiveRowSequence(harnessPersona(h, p), h.config, { kind: LIVE_ROW_LAUNCH_REUSE, lastRead: LAST_READ }), (p) => ({ key: p, action: 'held' }), launchForLiveRowSequence.name],
-    ['the sequence-launch entry\'s resume', (h, p) => launchForLiveRowSequence(harnessPersona(h, p), h.config, { kind: LIVE_ROW_LAUNCH_RESUME, lastRead: LAST_READ }), (p) => ({ key: p, action: 'held' }), launchForLiveRowSequence.name],
+    ['the sequence-launch entry\'s resume', (h, p) => launchForLiveRowSequence(harnessPersona(h, p), h.config, { kind: LIVE_ROW_LAUNCH_RESUME, lastRead: LAST_READ, runningAgent: harnessPersona(h, p).agent }), (p) => ({ key: p, action: 'held' }), launchForLiveRowSequence.name],
   ]
 
   test.each(HELD_PATHS)('%s for a held P: its held answer, with zero stub calls and one held line; no launch, kill or delete, nothing counted, recorded, armed or posted, no second alert; Q launches normally afterwards', async (_label, call, answer, site, refOf = (key: string) => renderPersonaRef(key, key)) => {
@@ -21036,15 +21359,15 @@ describe('end to end: a forced reuse getting ErrInvalidFlags with a passing bina
     recoveryAfterEach()
   })
 
-  /** A passing version other than the baseline (`PHASE1_RC_VERSION`): the floor itself. */
-  const NEW_VERSION = PHASE1_FLOOR_VERSION
+  /** A passing patch after the modern baseline (`AGENT_DELIVERY_VERSION`). */
+  const NEW_VERSION = AGENT_DELIVERY_LATER_PATCH
 
   test('a cwd mismatch on a finished row forces a reuse; held with one alert; several backoff waits and re-check intervals at the same version make no call for P; the version changes and the next re-check retries P once, at that clock time, by one reuse, and P comes up; a second ErrInvalidFlags begins a new hold with one new alert', async () => {
     const { h, p, b } = buildRecoveryCase()
-    const rc = h.versionRecheck({ version: PHASE1_RC_VERSION })
+    const rc = h.versionRecheck({ version: AGENT_DELIVERY_VERSION })
     await holdThroughReuse(h, p)
     expect(rc.resolves).toHaveLength(1)
-    expect(h.invalidFlagsHold.beganUnder(p)).toBe(PHASE1_RC_VERSION)
+    expect(h.invalidFlagsHold.beganUnder(p)).toBe(AGENT_DELIVERY_VERSION)
     expect(h.episodeNotices).toEqual([holdAlert(p)])
     const held = personaCallCounts(h, p)
 
@@ -21070,7 +21393,7 @@ describe('end to end: a forced reuse getting ErrInvalidFlags with a passing bina
     expect(h.attempts).toEqual([])
     expect(h.reuseSpawns().slice(reusesBefore)).toEqual([reuseSpawnOf(h, p)])
     expect(h.episodeNotices).toEqual([holdAlert(p)])
-    expect(h.lines.filter((line) => line === invalidFlagsHoldEndLine(p, PHASE1_RC_VERSION, NEW_VERSION))).toHaveLength(1)
+    expect(h.lines.filter((line) => line === invalidFlagsHoldEndLine(p, AGENT_DELIVERY_VERSION, NEW_VERSION))).toHaveLength(1)
 
     // A new ErrInvalidFlags after that: a new hold, under the version now seen, with one new alert.
     await holdThroughReuse(h, p)
@@ -21122,7 +21445,7 @@ describe('only a reuse holds; a plain spawn\'s and a resume\'s ErrInvalidFlags h
   // row: the resume's ErrInvalidFlags keeps the re-check, then UNCLASSIFIED.
   test('the ladder\'s resume answering ErrInvalidFlags with a passing re-check: exactly one re-check, refused and reported to P\'s unclassified-error episode; P is not held and nothing is posted', async () => {
     const { h, p } = buildRecoveryCase()
-    const rc = h.versionRecheck({ version: PHASE1_RC_VERSION })
+    const rc = h.versionRecheck({ version: AGENT_DELIVERY_VERSION })
     h.script({ ...collided(h, harnessPersona(h, p), { state: LIVENESS_DEAD_ROW_ENDED }), resumeError: errInvalidFlags('resume') })
     const order = recordCallOrder(h)
 
@@ -21422,7 +21745,7 @@ describe('a recorded key is launched by a reuse spawn at every launch path, neve
     expect(markOf(h, p)).toEqual([true, false, false])
 
     // The launch decision's write and the collision get's clear both fail; P is still read as marked.
-    h.script({ ...collided(h, harnessPersona(h, p), { state: 'waiting' }), getError: undefined, statusError: undefined })
+    h.script({ ...collided(h, harnessPersona(h, p), { state: 'waiting' }), getError: undefined, statusError: undefined, sendKeysFn: connectTypedOnEnter(p, harnessPersona(h, p).working_directory) })
     expect(await h.launch(p)).toStrictEqual({ key: p, action: 'reconnected' })
     expect(starts).toEqual([])
     expect(h.stub.calls.sendKeysCalls).toHaveLength(2)
@@ -21463,7 +21786,7 @@ describe('a recorded key is launched by a reuse spawn at every launch path, neve
     const { h, p, b } = retiredLaunchBuild(true)
     const starts = recordSequenceStarts()
     if (state === 'waiting') h.failRetiredKeyWrites(4)
-    h.script(collided(h, harnessPersona(h, p), { state }))
+    h.script({ ...collided(h, harnessPersona(h, p), { state }), sendKeysFn: connectTypedOnEnter(p, harnessPersona(h, p).working_directory) })
 
     expect(await h.launch(p)).toStrictEqual({ key: p, action })
 
@@ -21472,7 +21795,7 @@ describe('a recorded key is launched by a reuse spawn at every launch path, neve
     expect(starts).toEqual([])
     expect(h.retiredEntry(p)).toMatchObject({ recorded: true, marked: true })
 
-    h.script(collided(h, harnessPersona(h, b), { state }))
+    h.script({ ...collided(h, harnessPersona(h, b), { state }), sendKeysFn: connectTypedOnEnter(b, harnessPersona(h, b).working_directory) })
     expect(await h.launch(b)).toStrictEqual({ key: b, action })
     // A marked key's pending row is its new life, covered as B's is: both watched pending-only.
     if (state === AGENT_DIRECTOR_PENDING_STATE) {
@@ -21493,7 +21816,7 @@ describe('a recorded key is launched by a reuse spawn at every launch path, neve
       [personaInstanceId(b), undefined],
       [personaInstanceId(p), true],
     ])
-    expect(h.stub.calls.resumeCalls).toEqual([{ instance_id: personaInstanceId(b) }])
+    expect(h.stub.calls.resumeCalls).toEqual([{ instance_id: personaInstanceId(b), delivery: 'busy_send', send_mode: 'steer_turn' }])
     expect(h.retiredEntry(b).recorded).toBe(false)
 
   })
@@ -21999,7 +22322,7 @@ const START_RESULT_ROWS: ReadonlyArray<readonly [string, StartResultRow]> = [
         const persona = harnessPersona(h, p)
         h.script({
           spawnQueue: [cannedErr(errInstanceIdCollision())],
-          getQueue: [cannedOk<GetResult>(harnessRow(h, persona, ENDED_WITH_SESSION)), cannedOk<GetResult>(harnessRow(h, persona, { state: 'waiting' }))],
+          getQueue: confirmedPendingReads([cannedOk<GetResult>(harnessRow(h, persona, ENDED_WITH_SESSION)), cannedOk<GetResult>(harnessRow(h, persona, { state: 'waiting' }))]),
           resumeQueue: [cannedErr(errSpawnNotResumable())],
         })
       },
@@ -22081,10 +22404,10 @@ describe('the start pass counts each launch result once, in its own count, and l
     const armed: string[] = []
     initOutageState({ getClient, notify: () => {}, triggerSink: { arm: (key) => { armed.push(key); return true } } })
     const configDir = fixtureSubdir('claude-config')
-    const cfg = makeStandInPersonaConfig(
+    const cfg = applyFixtureConfig(makeStandInPersonaConfig(
       { l: { working_directory: '/x/l' }, r: { working_directory: '/x/r' }, d: { working_directory: fixtureSubdir('deferred-work'), claude_config_dir: configDir } },
       fixtureDir,
-    )
+    ))
     setConfigDirUnresolvableHook(() => false)
     _setConfigDirFs({ realpath: realpathFailingUnder(configDir, () => true) })
     const spawnCalls: import('agent-director').SpawnParams[] = []
@@ -22377,7 +22700,7 @@ describe('old-life sweep authority survives refusal only for its captured target
     const { h, p, b } = buildRecoveryCase({ personas: [{ name: 'P' }, { name: 'B' }, { name: 'C' }] })
     const c = h.keys[2]!, id = personaInstanceId(p), otherId = personaInstanceId(c)
     const targetHold = beginApplyHold(h, p, b), otherHold = beginApplyHold(h, c)
-    const applied: PersonaConfig = { ...h.config, personas: h.config.personas.map(persona => persona.key === b ? persona : refusePersona(persona)) }
+    const applied: PersonaConfig = { ...h.config, personas: h.config.personas.map(persona => persona.key === b ? persona : refusePersona(requireSupportedPersona(persona))) }
     setPersonaEligibilityQuery(key => applied.personas.some(persona => persona.key === key && isSupportedPersona(persona)))
     const deps = oldLifeDeps(h, p)
     const atReads: Array<{ id: string; holds: readonly OldLifeHold[] }> = []
@@ -22572,6 +22895,7 @@ describe('(): a launch of P refused because a wait runs on its own row arms P\'s
     expect(await launchSession(p, h.config)).toBe('refused')
 
     expect([getFailureCount(p), h.notices, h.controller.isArmed(p)]).toEqual([0, [], wait])
+    if (wait) confirmAcceptedTypedEnter(p, harnessPersona(h, p).working_directory)
     await release()
   })
 
@@ -22715,6 +23039,7 @@ describe('(): the old-life gate at the launch entries, the start pass\'s count, 
     // the hold's end retries an applied P; a key outside the applied set is never recorded.
     expect(h.oldLifeHolds.holdOf(personaInstanceId(p))?.waiting).toEqual(applied ? [p] : [])
 
+    confirmAcceptedTypedEnter(b, harnessPersona(h, b).working_directory)
     expect(await reconnectMcpWithCause(b, latchRowStateRead('waiting'))).toEqual({ outcome: 'ok' })
     expect(h.stub.calls.sendKeysCalls).toEqual([
       { instance_id: personaInstanceId(b), text: RECONNECT_TEXT, no_enter: true },
@@ -22985,7 +23310,7 @@ const PLAIN_SPAWN_SITES: Readonly<Record<PlainSpawnSiteKey, PlainSpawnSite>> = {
   first: {
     key: 'first',
     name: 'the ladder\'s first spawn',
-    script: (_h, _p, answer, after) => ({ spawnQueue: plainSpawnAnswer(answer), getQueue: [...after] }),
+    script: (_h, _p, answer, after) => ({ spawnQueue: plainSpawnAnswer(answer), getQueue: confirmedPendingReads([...after]) }),
     launch: (h, p) => h.launch(p),
     calls: ['spawn'],
   },
@@ -22994,7 +23319,7 @@ const PLAIN_SPAWN_SITES: Readonly<Record<PlainSpawnSiteKey, PlainSpawnSite>> = {
     name: 'the retry spawn after the collision get answers ErrSpawnNotFound',
     script: (_h, _p, answer, after) => ({
       spawnQueue: [cannedErr(errInstanceIdCollision()), ...plainSpawnAnswer(answer)],
-      getQueue: [cannedErr(errSpawnNotFound()), ...after],
+      getQueue: confirmedPendingReads([cannedErr(errSpawnNotFound()), ...after]),
     }),
     launch: (h, p) => h.launch(p),
     calls: ['spawn', 'get', 'spawn'],
@@ -23004,7 +23329,7 @@ const PLAIN_SPAWN_SITES: Readonly<Record<PlainSpawnSiteKey, PlainSpawnSite>> = {
     name: 'the spawn after resume answers ErrSpawnNotFound (resumeOrFreshSpawn)',
     script: (h, p, answer, after) => ({
       spawnQueue: [cannedErr(errInstanceIdCollision()), ...plainSpawnAnswer(answer)],
-      getQueue: [cannedOk<GetResult>(harnessRow(h, harnessPersona(h, p), ENDED_WITH_SESSION)), ...after],
+      getQueue: confirmedPendingReads([cannedOk<GetResult>(harnessRow(h, harnessPersona(h, p), ENDED_WITH_SESSION)), ...after]),
       resumeError: errSpawnNotFound(),
     }),
     launch: (h, p) => h.launch(p),
@@ -23013,8 +23338,8 @@ const PLAIN_SPAWN_SITES: Readonly<Record<PlainSpawnSiteKey, PlainSpawnSite>> = {
   entry: {
     key: 'entry',
     name: 'the spawn after the live-row sequence\'s launch entry\'s resume answers ErrSpawnNotFound',
-    script: (_h, _p, answer, after) => ({ spawnQueue: plainSpawnAnswer(answer), getQueue: [...after], resumeError: errSpawnNotFound() }),
-    launch: (h, p) => launchForLiveRowSequence(harnessPersona(h, p), h.config, { kind: LIVE_ROW_LAUNCH_RESUME, lastRead: ENDED_READ }),
+    script: (_h, _p, answer, after) => ({ spawnQueue: plainSpawnAnswer(answer), getQueue: confirmedPendingReads([...after]), resumeError: errSpawnNotFound() }),
+    launch: (h, p) => launchForLiveRowSequence(harnessPersona(h, p), h.config, { kind: LIVE_ROW_LAUNCH_RESUME, lastRead: ENDED_READ, runningAgent: harnessPersona(h, p).agent }),
     calls: ['resume', 'spawn'],
   },
 }
@@ -23148,7 +23473,7 @@ describe('the ladder\'s pending step on P\'s covered row runs the rule once only
   test.each(RULE_GETS)('inside a retry, the rule\'s get reading %s: the ladder answers %s, with one retrying line for a gone row; nothing launched, killed, counted or posted; no arm beyond the step\'s', async (_what, ruleGet, action, gone) => {
     const { h, p } = buildRecoveryCase()
     await pastSampleGrace(h)
-    h.script({ ...collided(h, harnessPersona(h, p), { state: AGENT_DIRECTOR_PENDING_STATE }), getQueue: [cannedOk<GetResult>(pendingRowOf(h, p)), ruleGet(h, p)] })
+    h.script({ ...collided(h, harnessPersona(h, p), { state: AGENT_DIRECTOR_PENDING_STATE }), getQueue: confirmedPendingReads([cannedOk<GetResult>(pendingRowOf(h, p)), ruleGet(h, p)]) })
     const order = recordCallOrder(h)
 
     expect(await runInTimerRetry(p, () => h.launch(p))).toStrictEqual({ key: p, action })
@@ -23166,7 +23491,7 @@ describe('the ladder\'s pending step on P\'s covered row runs the rule once only
     const { h, p } = buildRecoveryCase()
     await pastSampleGrace(h)
     const err = unavailableAt('get')
-    h.script({ ...collided(h, harnessPersona(h, p), { state: AGENT_DIRECTOR_PENDING_STATE }), getQueue: [cannedOk<GetResult>(pendingRowOf(h, p)), cannedErr<GetResult>(err)] })
+    h.script({ ...collided(h, harnessPersona(h, p), { state: AGENT_DIRECTOR_PENDING_STATE }), getQueue: confirmedPendingReads([cannedOk<GetResult>(pendingRowOf(h, p)), cannedErr<GetResult>(err)]) })
 
     expect(await runInTimerRetry(p, () => h.launch(p))).toStrictEqual({ key: p, action: SPAWN_ACTION_RETRYING })
 
@@ -23197,7 +23522,7 @@ describe('the ladder\'s pending step on P\'s covered row runs the rule once only
     const persona = harnessPersona(h, p)
     h.script({
       spawnQueue: [cannedErr(errInstanceIdCollision())],
-      getQueue: [cannedOk<GetResult>(harnessRow(h, persona, ENDED_WITH_SESSION)), cannedOk<GetResult>(pendingRowOf(h, p))],
+      getQueue: confirmedPendingReads([cannedOk<GetResult>(harnessRow(h, persona, ENDED_WITH_SESSION)), cannedOk<GetResult>(pendingRowOf(h, p))]),
       getResult: pendingRowOf(h, p),
       resumeQueue: [cannedErr(errSpawnNotResumable())],
     })
@@ -23245,7 +23570,7 @@ describe('the record of CSCB\'s own launch, its set and forget points, and the o
       return resume(params)
     }
 
-    await launchForLiveRowSequence(harnessPersona(h, p), h.config, { kind: LIVE_ROW_LAUNCH_RESUME, lastRead: ENDED_READ })
+    await launchForLiveRowSequence(harnessPersona(h, p), h.config, { kind: LIVE_ROW_LAUNCH_RESUME, lastRead: ENDED_READ, runningAgent: harnessPersona(h, p).agent })
     await h.settle()
 
     expect(atCall).toEqual([undefined])
@@ -23292,7 +23617,7 @@ describe('the record of CSCB\'s own launch, its set and forget points, and the o
     h.script({ resumeError: error() })
     const atCall = recordsAtResume(h, p)
 
-    await launchForLiveRowSequence(harnessPersona(h, p), h.config, { kind: LIVE_ROW_LAUNCH_RESUME, lastRead: ENDED_READ })
+    await launchForLiveRowSequence(harnessPersona(h, p), h.config, { kind: LIVE_ROW_LAUNCH_RESUME, lastRead: ENDED_READ, runningAgent: harnessPersona(h, p).agent })
     await h.settle()
 
     expect(atCall).toEqual([[undefined, undefined]])
@@ -23307,7 +23632,7 @@ describe('the record of CSCB\'s own launch, its set and forget points, and the o
     h.script({ resumeError: errInstanceIdCollision() })
     const atCall = recordsAtResume(h, p, () => forgetLaunchCalls(p))
 
-    await launchForLiveRowSequence(harnessPersona(h, p), h.config, { kind: LIVE_ROW_LAUNCH_RESUME, lastRead: ENDED_READ })
+    await launchForLiveRowSequence(harnessPersona(h, p), h.config, { kind: LIVE_ROW_LAUNCH_RESUME, lastRead: ENDED_READ, runningAgent: harnessPersona(h, p).agent })
     await h.settle()
 
     expect(atCall).toEqual([[undefined, undefined]])
@@ -23454,7 +23779,7 @@ describe('the abort kill of CSCB\'s own stuck launch (abortKillOwnStuckLaunch) a
 
   test.each<[string, RecoveryStubScript, number, Parameters<typeof describeKillOutcome>[0]]>([
     ['the row already gone (ErrSpawnNotFound)', { killError: errSpawnNotFound() }, 0, { kind: KILL_OUTCOME_ROW_GONE }],
-    ['ErrTmuxUnresponsive, then a read of ended', { killError: errTmuxUnresponsive('kill'), statusQueue: [cannedOk(cannedStatusResult({ state: 'ended' }))] }, 1, { kind: KILL_OUTCOME_ROW_FINISHED, read: KILL_ROW_FINISHED_ENDED }],
+    ['ErrTmuxUnresponsive, then a read of ended', { killError: errTmuxUnresponsive('kill'), statusQueue: confirmedPendingReads([cannedOk(cannedStatusResult({ state: 'ended' }))]) }, 1, { kind: KILL_OUTCOME_ROW_FINISHED, read: KILL_ROW_FINISHED_ENDED }],
   ])('%s: succeeded with no kill_sent; no alert, nothing latched', async (_label, script, reads, outcome) => {
     const { h, p } = buildRecoveryCase()
     h.script(script)
@@ -23501,7 +23826,7 @@ describe('the abort kill of CSCB\'s own stuck launch (abortKillOwnStuckLaunch) a
     const { h, p } = buildRecoveryCase()
     const err = make()
     const configErr = errConfigMalformed()
-    h.script({ killError: err, statusQueue: [cannedErr(configErr)] })
+    h.script({ killError: err, statusQueue: confirmedPendingReads([cannedErr(configErr)]) })
 
     expect(await abortKill(h, p, 1, 1, { armed: [UNAVAILABLE_RETRY_CAUSE_CONFIG] })).toEqual(answer(err))
 
@@ -23556,7 +23881,7 @@ describe('the abort kill of CSCB\'s own stuck launch (abortKillOwnStuckLaunch) a
   // that decides the server stops answers stopped (the abort not used).
   test('ErrInvalidFlags whose one re-check passes: try-later as UNCLASSIFIED after one try; no alert, nothing latched, no stop asked', async () => {
     const { h, p } = buildRecoveryCase()
-    const { resolves, stops } = h.recheckAnswers(PHASE1_RC_VERSION)
+    const { resolves, stops } = h.recheckAnswers(AGENT_DELIVERY_VERSION)
     const err = errInvalidFlags('kill')
     h.script({ killError: err })
 
@@ -24498,6 +24823,7 @@ describe('(hatch A3): the re-check\'s run of the restart path\'s decision clears
     h.setConnected(p, connected)
     observeRunningAgentRow(p, harnessRow(h, harnessPersona(h, p), { agent: CLAUDE_PROFILE.agent }))
     h.script(bothRead(cannedStatusResult().state))
+    if (!connected) confirmAcceptedTypedEnter(p, harnessPersona(h, p).working_directory)
     const order = recordCallOrder(h)
 
     await h.advanceToRecheck()
@@ -24865,7 +25191,7 @@ interface ReactionsLaunchSite {
 
 const viaLadder = async (h: RecoveryHarness, persona: Persona): Promise<unknown> => (await spawnForPersona(persona, h.config, true)).action
 const viaLiveRowEntry = async (h: RecoveryHarness, persona: Persona): Promise<unknown> =>
-  (await launchForLiveRowSequence(persona, h.config, { kind: LIVE_ROW_LAUNCH_RESUME, lastRead: ENDED_READ })).action
+  (await launchForLiveRowSequence(persona, h.config, { kind: LIVE_ROW_LAUNCH_RESUME, lastRead: ENDED_READ, runningAgent: persona.agent })).action
 const viaForcedResume = async (h: RecoveryHarness, persona: Persona): Promise<unknown> => (await _forceResumeForPersona(persona, h.config)).called
 const viaForcedReuse = async (h: RecoveryHarness, persona: Persona): Promise<unknown> => (await _forceReuseSpawnForPersona(persona, h.config)).called
 
@@ -24920,7 +25246,7 @@ const promptWarningLines = (h: RecoveryHarness): string[] => h.errors.filter((li
 
 /** Launch Calls refused or failed: ErrInstanceIdCollision, CONFLICT, other errors, and a failed prompt preparation. Each ends with no further Launch Call that returns. */
 const UNRECORDED_SITES: ReadonlyArray<readonly [string, ReactionsLaunchSite]> = [
-  ['ErrInstanceIdCollision at the first spawn, the collision get reading a live row (no further Launch Call)', { script: (h, p) => collided(h, harnessPersona(h, p), { state: 'waiting' }), launch: viaLadder, answer: 'reconnected', calls: ['spawn'] }],
+  ['ErrInstanceIdCollision at the first spawn, the collision get reading a live row (no further Launch Call)', { setup: h => confirmAcceptedTypedEnter(h.keys[0]!, harnessPersona(h, h.keys[0]!).working_directory), script: (h, p) => collided(h, harnessPersona(h, p), { state: 'waiting' }), launch: viaLadder, answer: 'reconnected', calls: ['spawn'] }],
   ['ErrInstanceIdCollision at the plain spawn after the live-row entry\'s resume answers ErrSpawnNotFound', { script: (h, p) => PLAIN_SPAWN_SITES.entry.script(h, p, errInstanceIdCollision(), []), launch: viaLiveRowEntry, answer: LIVE_ROW_OUTCOME_NOT_LAUNCHED, calls: ['resume', 'spawn'] }],
   ['ErrInstanceIdCollision at the forced reuse spawn', { script: () => ({ spawnQueue: [cannedErr(errInstanceIdCollision())] }), launch: viaForcedReuse, answer: true, calls: ['spawn'] }],
   [`a CONFLICT at ${LATCH_SPAWN_SITES[0]!.name}`, { script: conflictAtSite(LATCH_SPAWN_SITES[0]!), launch: viaLadder, answer: 'latched', calls: ['spawn'] }],
@@ -24990,7 +25316,7 @@ describe('each Launch Call replaces its persona\'s Reactions In Force record wit
 
       expect(launchCallsIn(order)).toEqual([...site.calls])
       expect(launchCallWindowOf(p)?.end).toBe(LAUNCH_CALL_END_RETURNED)
-      expect(runningAgentOf(p)).toBe(site.launch === viaForcedResume || site.launch === viaLiveRowEntry ? undefined : harnessPersona(h, p).agent)
+      expect(runningAgentOf(p)).toBe(site.launch === viaForcedResume ? undefined : harnessPersona(h, p).agent)
       expect(reactionsInForceOf(p, undefined)).toStrictEqual(CALL_REACTIONS)
       expect(reactionsInForceOf(b, undefined)).toBe(bRecord)
     },
@@ -25303,7 +25629,7 @@ describe('automatic reconnect and startup typing entry points', () => {
   test.each(entries.map(entry => [entry] as const))('%s holds the gate from text through delayed Enter and releases it on success', async entry => {
     const f = entryFixture()
     const sentAt: number[] = []
-    f.options.sendKeysFn = () => { sentAt.push(clock.now()); return {} }
+    f.options.sendKeysFn = params => { sentAt.push(clock.now()); if (params.key === 'Enter') freshTypedConnection('c', personaOf(f.cfg, 'c').working_directory); return {} }
     const work = f.run(entry)
     await clock.flush()
     expect(f.calls.sendKeysCalls).toEqual([{ instance_id: personaInstanceId('c'), text: RECONNECT_TEXT, no_enter: true }])
@@ -25333,6 +25659,7 @@ describe('automatic reconnect and startup typing entry points', () => {
 
   test('a gate-busy reconnect retries through the real adapter on its own timer with health checks disabled', async () => {
     const f = entryFixture()
+    f.options.sendKeysFn = connectTypedOnEnter('c', personaOf(f.cfg, 'c').working_directory)
     const cfg = waitConfig({ health_check_interval: 0 })
     const persona = personaOf(cfg, 'c')
     const reconnect = _buildReconnectSessionAdapter(key => key === 'c' ? persona : undefined)
@@ -25494,6 +25821,7 @@ describe('guard: reconnect final awaited get', () => {
 
   test.each(['direct', 'restart'] as const)('%s: unchanged marked waiting row sends exactly one delayed Enter and clears deferral', async entry => {
     const f = fixture(entry)
+    confirmAcceptedTypedEnter(f.p, harnessPersona(f.h, f.p).working_directory)
     life.defer(f.p)
     const { work } = await f.reachFinalRead()
     f.release.resolve()
@@ -25537,7 +25865,7 @@ describe('production delivery error effects', () => {
 
   test.each((['key', 'get', 'read-pane'] as const).flatMap(site => [false, true].map(stop => ({ site, stop }))))('$site InvalidFlags rechecks once, stop=$stop', async ({ site, stop }) => {
     const { h, p, b } = buildRecoveryCase()
-    const recheck = h.recheckAnswers(stop ? DEV_PLACEHOLDER_VERSION : PHASE1_RC_VERSION)
+    const recheck = h.recheckAnswers(stop ? DEV_PLACEHOLDER_VERSION : AGENT_DELIVERY_VERSION)
     const error = errInvalidFlags(site === 'key' ? 'send-keys' : site)
     if (site === 'key') await handleDeliveryKeyError(p, error, harnessRow(h, personaOf(h.config, p), { state: 'waiting' }))
     else await handleDeliveryReadError(p, error, site)
@@ -25578,6 +25906,7 @@ describe('reconnect continuation preserves partial command input', () => {
             if (fault === 'unknown-enter' && enters === 1) return errCallTimeout('send-keys')
             if (fault === 'refused-enter' && enters === 1) return errDialogMaybeOpen()
             submitted.push(input)
+            freshTypedConnection(p, harnessPersona(h, p).working_directory)
             input = ''
           }
           return {}
@@ -25626,7 +25955,7 @@ describe('b.6ik reconnect call-budget refusals', () => {
       sendKeysFn: params => {
         trace.push({ kind: params.no_enter ? 'text' : 'Enter', budget: budgetCalls })
         if (params.no_enter) input += params.text
-        else if (params.key === 'Enter') { submitted.push(input); input = '' }
+        else if (params.key === 'Enter') { submitted.push(input); input = ''; freshTypedConnection(p, harnessPersona(h, p).working_directory) }
         return {}
       },
     })
@@ -25737,7 +26066,7 @@ describe('delivery GONE handoff preserves recovery guards', () => {
       const [p, q] = h.keys as [string, string]
       const life = createDeliveryLifecycle({ clock: h.clock })
       setDeliveryLifecycle(life)
-      setDeliveryPersonaLookup(key => h.config.personas.find(persona => persona.key === key))
+      setDeliveryPersonaLookup(key => h.config.personas.filter(isSupportedPersona).find(persona => persona.key === key))
       const starts = recordSequenceStarts()
       let release: (() => void) | undefined
       try {
@@ -25848,15 +26177,79 @@ describe('CI round 3: create-timeout recovery uses the first retry past B', () =
 })
 
 // Covered reconnect keeps unsupported clients on the notice-only path.
-import { CI_AD_RUNTIME_VERSION, COVERED_AD_VERSION } from './test-helpers/agent-director-versions.ts'
 import { createDeliveryAdScope } from '../src/delivery-ad-scope.ts'
 import { registerSession, unregisterSession } from '../src/registry.ts'
 import { makeTransport as reconnectTransport, makeSessionServer as reconnectServer } from './test-helpers/persona-routing-harness.ts'
 
+describe('b.ehz CR1: a retired confirmation cannot adopt a newer reconnect lease', () => {
+  test.each(['fresh connection', 'past deadline without connection'] as const)(
+    '%s: the retired reconnect is cancelled and leaves the newer reconnect deferral unchanged', async evidence => {
+      const { h, p } = buildRecoveryCase({ harnessNow: true })
+      const life = createDeliveryLifecycle({ clock: h.clock })
+      setDeliveryLifecycle(life)
+      let row = harnessRow(h, harnessPersona(h, p), { state: 'waiting', relay_mode: 'on', busy_send: 'not_covered' })
+      const releaseText = Promise.withResolvers<void>()
+      let texts = 0, newerTextHeld = false
+      let first: Promise<ReconnectResult> | undefined, newer: Promise<ReconnectResult> | undefined
+      h.script({
+        getFn: () => row,
+        sendKeysFn: async params => {
+          if (params.no_enter && ++texts === 2) {
+            newerTextHeld = true
+            await releaseText.promise
+          }
+          return {}
+        },
+      })
+      try {
+        first = reconnectMcpWithCause(p, WAITING_READ)
+        await h.clock.flush()
+        await h.clock.advance(ENTER_DELAY_MS)
+        expect(h.stub.calls.sendKeysCalls.map(call => call.text ?? call.key)).toEqual([RECONNECT_TEXT, 'Enter'])
+        expect(h.clock.pending().map(timer => timer.delayMs)).toContain(TYPED_RECONNECT_POLL_MS)
+
+        // A new AD life retires A. B then acquires its own real reconnect
+        // lease and stays suspended in text submission before A polls again.
+        row = { ...row, session_id: `${row.session_id}-replacement` }
+        life.observeRow(p, { ...row, state: 'pending' })
+        if (evidence === 'fresh connection') freshTypedConnection(p, harnessPersona(h, p).working_directory)
+        newer = reconnectMcpWithCause(p, WAITING_READ)
+        await h.clock.flush()
+        expect(newerTextHeld).toBe(true)
+        expect(life.owner(p)).toBe('reconnect')
+        // The fresh entry is B's baseline, not evidence for B's unfinished
+        // command. Only B owns whether this deferral exists or is changed.
+        if (evidence === 'fresh connection') life.defer(p)
+        const deferredBefore = life.deferred(p)
+        const keysBefore = [...h.stub.calls.sendKeysCalls]
+        expect(keysBefore.map(call => call.text ?? call.key)).toEqual([RECONNECT_TEXT, 'Enter', RECONNECT_TEXT])
+
+        await h.clock.advance(evidence === 'fresh connection'
+          ? TYPED_RECONNECT_POLL_MS
+          : TYPED_RECONNECT_CONFIRM_MS + TYPED_RECONNECT_POLL_MS)
+        const result = await first
+        expect({ result, deferred: life.deferred(p) }).toEqual({
+          result: { outcome: 'connection-unconfirmed', cancelled: true }, deferred: deferredBefore,
+        })
+        expect(h.stub.calls.sendKeysCalls).toEqual(keysBefore)
+        expect(life.owner(p)).toBe('reconnect')
+        expect(life.reconnectInput(p)).toBeDefined()
+        expect(h.stub.calls.readPaneCalls).toEqual([])
+      } finally {
+        await life.stop()
+        releaseText.resolve()
+        await Promise.allSettled([first, newer].filter(work => work !== undefined))
+        setDeliveryLifecycle(undefined)
+        recoveryAfterEach()
+      }
+    },
+  )
+})
+
 describe('covered production reconnect and compatibility fallback', () => {
   function buildCoveredRecoveryCase(options?: RecoveryHarnessOptions) {
     const result = buildRecoveryCase(options)
-    setDeliveryPersonaLookup(key => result.h.config.personas.find(persona => persona.key === key), () => result.h.config)
+    setDeliveryPersonaLookup(key => result.h.config.personas.find((persona): persona is Persona => persona.key === key && isSupportedPersona(persona)), () => result.h.config)
     return result
   }
   /** Materialize the running conversation's files, then edit both operator sources. */
@@ -25899,7 +26292,7 @@ describe('covered production reconnect and compatibility fallback', () => {
   test('b.6hj server adapter does not rearm an unsupported covered pause', async () => {
     const { h, p } = buildCoveredRecoveryCase()
     life = createDeliveryLifecycle({ clock: h.clock }); setDeliveryLifecycle(life)
-    h.script({ getResult: harnessRow(h, harnessPersona(h, p), { state: 'waiting', busy_send: 'covered' }), statusResult: cannedStatusResult({ state: 'waiting' }) })
+    h.script({ binaryVersion: PRE_AGENT_DELIVERY_AD_VERSION, getResult: harnessRow(h, harnessPersona(h, p), { state: 'waiting', busy_send: 'covered' }), statusResult: cannedStatusResult({ state: 'waiting' }) })
     life.defer(p)
     expect(await _buildReconnectSessionAdapter(key => harnessPersona(h, key))(p)).toBe('transient')
     expect(life.deferred(p)).toBeUndefined()
@@ -25913,7 +26306,7 @@ describe('covered production reconnect and compatibility fallback', () => {
     h.script({ binaryVersion: capable ? undefined : COVERED_AD_VERSION })
     let paused = false, pauses = 0, resumes = 0
     const scoped = makeStubClient({
-      binaryVersion: capable ? COVERED_AD_VERSION : CI_AD_RUNTIME_VERSION,
+      binaryVersion: capable ? COVERED_AD_VERSION : PRE_AGENT_DELIVERY_AD_VERSION,
       getFn: () => ({ ...row, state: paused ? 'ended' : 'waiting' }),
       pauseFn: () => { paused = true; pauses++; return {} },
       resumeFn: () => { resumes++; return { instance_id: row.instance_id } },
@@ -25942,7 +26335,7 @@ describe('covered production reconnect and compatibility fallback', () => {
       const run = _buildReconnectSessionAdapter(key => harnessPersona(h, key))
       expect(await run(p)).toBe('success')
       expect(h.stub.calls.pauseCalls).toEqual([{ instance_id: row.instance_id, only_if_waiting: true }])
-      expect(h.stub.calls.resumeCalls).toEqual([{ instance_id: row.instance_id }])
+      expect(h.stub.calls.resumeCalls).toEqual([{ instance_id: row.instance_id, delivery: 'busy_send', send_mode: 'steer_turn' }])
       forgetNotConnectedEpisode(p)
       life.requestCoveredReconnect(p, 'held-request', row.session_id)
       expect(life.coveredReconnect(p)).toBeUndefined()
@@ -25964,7 +26357,7 @@ describe('covered production reconnect and compatibility fallback', () => {
       resumeFn: () => { life!.requestCoveredReconnect(p, 'new-request', row.session_id); return { instance_id: row.instance_id } },
     })
     life.requestCoveredReconnect(p, 'old-request', row.session_id)
-    expect(await _buildReconnectSessionAdapter(key => harnessPersona(h, key))(p)).toBe('success')
+    expect(await _buildReconnectSessionAdapter(key => harnessPersona(h, key))(p)).toBe('transient')
     expect(life.coveredReconnect(p)?.identity).toBe('new-request')
     expect(life.deferred(p)).toEqual({ due: false })
   })
@@ -25984,7 +26377,7 @@ describe('covered production reconnect and compatibility fallback', () => {
     })
     expect(await reconnectMcpWithCause(p, WAITING_READ)).toEqual({ outcome: 'ok' })
     expect(order).toEqual(['get-waiting', 'get-waiting', 'pause', 'get-ended', 'resume'])
-    expect(h.stub.calls.resumeCalls).toEqual([{ instance_id: row.instance_id }])
+    expect(h.stub.calls.resumeCalls).toEqual([{ instance_id: row.instance_id, delivery: 'busy_send', send_mode: 'steer_turn' }])
     expect(h.stub.calls.sendKeysCalls).toEqual([]); expect(h.stub.calls.killCalls).toEqual([])
     expect(h.notices).toEqual([]); expect(life.owner(p)).toBe('free')
     expect(atResume).toEqual([true, true])
@@ -26019,7 +26412,7 @@ describe('covered production reconnect and compatibility fallback', () => {
     life.defer(p)
     expect(h.clock.pendingCount()).toBeGreaterThan(0)
     const row = harnessRow(h, harnessPersona(h, p), { state: 'waiting', busy_send: 'covered' })
-    h.script({ getResult: row })
+    h.script({ binaryVersion: PRE_AGENT_DELIVERY_AD_VERSION, getResult: row })
     const first = reconnectMcpWithCause(p, WAITING_READ)
     await h.clock.flush()
     try { expect(h.stub.calls.sendKeysCalls).toEqual([]) }
@@ -26109,7 +26502,7 @@ describe('b.r6d covered reconnect factory E6 seam', () => {
     if (boundary === 'get') expect(h.calls.includes('pause')).toBe(false)
     expect(h.notices).toEqual([])
   })
-  test.each([undefined, 'not_covered'] as const)('enabled E6 preserves uncovered %s legacy path', async busy_send => {
+  test.each(['not_covered'] as const)('enabled E6 preserves uncovered %s legacy path', async busy_send => {
     const h = await fixture(true); h.input.row = { ...h.input.row, busy_send }
     expect(await h.run()).toBe('legacy'); expect(h.calls).toEqual([])
   })
@@ -26275,7 +26668,7 @@ describe('b.r6d enabled production reconnect callbacks: lifecycle leases', () =>
       expect(newer).not.toBe(old)
     }
     release.resolve()
-    expect(await work).toEqual({ outcome: 'profile-skipped' })
+    expect(await work).toEqual({ outcome: scenario === 'newer run' ? 'transient' : 'profile-skipped' })
     expect(life.coveredReconnectRun(key)).toBe(newer)
     if (scenario === 'uncertain old Launch') {
       expect(old.resumeAttempt).toBe(attempt)
@@ -26316,7 +26709,7 @@ describe('b.r6d enabled production reconnect callbacks: lifecycle leases', () =>
         await clock.advance(20_000)
         return row
       } })
-    expect(result).toEqual({ outcome: 'transient', retryDisabled: true })
+    expect(result).toEqual({ outcome: 'transient' })
     expect(life.coveredReconnect(key)).toBe(request)
     expect(life.coveredReconnectRun(key)).toBe(run)
     expect(replaced === 'request' ? request !== oldRequest : run !== oldRun).toBe(true)
@@ -26329,7 +26722,7 @@ describe('b.r6d enabled production reconnect callbacks: lifecycle leases', () =>
     assertNoLeak([result, calls, log, notices])
   })
 
-  test('a persona removed before covered resume defers without opening a launch window', async () => {
+  test('a persona removed before covered resume retires its continuation without opening a launch window', async () => {
     const key = 'r6d-removed', calls = makeStubCallLog()
     const persona = makeStandInPersonaConfig({ [key]: {} }, fixtureDir).personas[0]!
     life = createDeliveryLifecycle({ clock: createFakeClock() })
@@ -26341,12 +26734,44 @@ describe('b.r6d enabled production reconnect callbacks: lifecycle leases', () =>
     expect(await runEnabledReconnectBranch({ key, row, life, client, log: [], notices: [], launches,
       get persona() { return paused ? undefined : persona },
       readRow: async () => paused ? { ...row, state: 'ended' } : row,
-    })).toEqual({ outcome: 'transient' })
+    })).toEqual({ outcome: 'transient', retryDisabled: true })
     expect(calls.pauseCalls).toHaveLength(1)
     expect(calls.resumeCalls).toEqual([])
     expect(launches).toEqual([])
     expect(life.owner(key)).toBe('free')
-    expect(life.deferred(key)).toEqual({ due: false })
+    expect(life.deferred(key)).toBeUndefined()
+    expect(life.coveredReconnectRun(key)).toBeUndefined()
+  })
+
+  test.each(['read', 'write'] as const)('timing snapshot %s failure cannot change a leased reconnect resume outcome', async failure => {
+    const h = makeRecoveryHarness({ personas: [{ busy_send_timing: 'after_turn' }], harnessNow: true })
+    const key = h.keys[0]!
+    life = createDeliveryLifecycle({ clock: h.clock })
+    setDeliveryLifecycle(life)
+    let row = harnessRow(h, harnessPersona(h, key), { busy_send: 'covered', state: 'waiting', session_id: 'timing-session' })
+    const timingLogs: string[] = []
+    setBusySendTimingStore(createBusySendTimingStore({
+      read: () => { if (failure === 'read') throw Error('inert timing read failure'); return undefined },
+      write: () => { if (failure === 'write') throw Error('inert timing write failure') },
+    }, { appliedTiming: () => 'after_turn', log: (_key, line) => timingLogs.push(line) }))
+    h.script({ getFn: () => row,
+      pauseFn: () => { row = { ...row, state: 'ended' }; return {} },
+      resumeFn: params => {
+        expect(params).toEqual({ instance_id: row.instance_id, delivery: 'busy_send', send_mode: 'wait_turn' })
+        expect(life!.owner(key)).toBe('reconnect')
+        expect(launchedBusySendTiming(key)).toBe('after_turn')
+        return { instance_id: row.instance_id, pre_trust: 'skipped' }
+      },
+    })
+    try {
+      expect(await reconnectMcpWithCause(key, WAITING_READ)).toEqual({ outcome: 'ok' })
+      expect(h.stub.calls.pauseCalls).toEqual([{ instance_id: row.instance_id, only_if_waiting: true }])
+      expect(h.stub.calls.resumeCalls).toEqual([{ instance_id: row.instance_id, delivery: 'busy_send', send_mode: 'wait_turn' }])
+      expect(h.stub.calls.killCalls).toEqual([]); expect(h.stub.calls.sendKeysCalls).toEqual([])
+      expect(life.owner(key)).toBe('free')
+      expect(timingLogs).toHaveLength(1)
+      assertNoLeak([h.captured(), timingLogs])
+    } finally { await life.stop(); setDeliveryLifecycle(undefined); setBusySendTimingStore(undefined); h.cleanup() }
   })
 
   test('ownership revoked during paused-row read prevents resume and does not release a newer lease', async () => {
@@ -26678,7 +27103,7 @@ describe('the Agent step at the collision ladder\'s resume site (start and resta
     expect(await h.launch(p)).toStrictEqual({ key: p, action: 'resumed' })
 
     expect(launchAndReads(order)).toEqual(['spawn', 'get', 'resume'])
-    expect([h.stub.calls.resumeCalls, h.reuseSpawns(), agentStepLines(h, ref)]).toEqual([[{ instance_id: personaInstanceId(p) }], [], []])
+    expect([h.stub.calls.resumeCalls, h.reuseSpawns(), agentStepLines(h, ref)]).toEqual([[{ instance_id: personaInstanceId(p), ...(agent === CLAUDE_PROFILE.agent ? { delivery: 'busy_send', send_mode: 'steer_turn' } : {}) }], [], []])
   })
 
   test.each(BOTH_AGENTS)('a %s Bot over the other Agent\'s live waiting row whose reconnect answers GONE: after the sweep, one switch line and the live-row sequence (no resume), ending in one reuse naming the Bot\'s Agent; one switch line in all', async (agent) => {
@@ -28866,7 +29291,8 @@ describe('Running Agent launch provenance and asynchronous wiring', () => {
     // Use the direct production reuse entry; the ordinary forced entry joins
     // an in-flight call and cannot create this overlapping window.
     h.stub.client.spawn = spawn
-    const next = { ...harnessPersona(h, p), agent: CLAUDE_PROFILE.agent, effort: undefined } as Persona
+    const next = { ...harnessPersona(h, p), agent: CLAUDE_PROFILE.agent, agent_delivery: 'busy_send', effort: undefined } as Persona
+    h.config.personas = h.config.personas.map(persona => persona.key === p ? next : persona)
     await reuseSpawnForPersona(next, h.config, { isStartup: false, lastRead: undefined })
     const window = launchCallWindowOf(p)
     h.stub.client.spawn = spawn
@@ -28952,6 +29378,7 @@ describe('direct MCP profile guards preserve the exact typing boundary', () => {
       return change ? cannedGetResult({ ...row, agent }) : row
     } })
     try {
+      if (keys === 2) confirmAcceptedTypedEnter(p, harnessPersona(h, p).working_directory)
       const work = reconnectMcpWithCause(p, WAITING_READ)
       await h.clock.flush()
       await h.clock.advance(ENTER_DELAY_MS)
@@ -28962,7 +29389,7 @@ describe('direct MCP profile guards preserve the exact typing boundary', () => {
         ...(keys > 1 ? [{ instance_id: row.instance_id, key: 'Enter' }] : []),
       ])
       expect([h.stub.calls.statusCalls, h.stub.calls.readPaneCalls, h.stub.calls.pauseCalls, h.stub.calls.resumeCalls, h.stub.calls.killCalls, h.stub.calls.spawnCalls]).toEqual([[], [], [], [], [], []])
-      expect(life.reconnectInput(p)).toEqual(keys === 1 ? { session: row.session_id, launchStartedAt: row.launch_started_at } : undefined)
+      expect(life.reconnectInput(p)).toEqual(keys === 1 ? { session: row.session_id, launchStartedAt: row.launch_started_at, connectionBaseline: { entry: undefined } } : undefined)
       expect(life.owner(p)).toBe('free')
       expect(life.deferred(p)).toBeUndefined()
       expect([h.notices, h.controller.isArmed(p), getFailureCount(p)]).toEqual([[], false, 0])

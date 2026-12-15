@@ -38,7 +38,7 @@ import { basename, dirname, isAbsolute, join, resolve } from 'path'
 
 import { jsonSyntaxErrorOffset, positionAt } from './json-position.ts'
 import {
-  AGENT_ONLY_SETTINGS, CLAUDE_PROFILE, EFFORT_LEVELS, SUPPORTED_AGENTS,
+  AGENT_ONLY_SETTINGS, AGENT_FOLDER_SETTINGS, CLAUDE_PROFILE, EFFORT_LEVELS, SUPPORTED_AGENTS,
   agentOnlySettingApplies, agentOnlySettingReason, agentProfileFor, effortInvalidReason, isSupportedAgent,
   type AgentFolderSetting, type SupportedPersonaAgentFields,
 } from './agent-profiles.ts'
@@ -233,6 +233,50 @@ export function missingPersonaAgentReason(): string {
 export function unsupportedPersonaAgentReason(): string {
   return `agent must name a supported agent: ${SUPPORTED_AGENTS.map(agent => JSON.stringify(agent)).join(', ')}.`
 }
+/** Allowed persona `agent_delivery` declarations. */
+export const AGENT_DELIVERY_VALUES = ['typed', 'busy_send'] as const
+
+export const BUSY_SEND_TIMING_VALUES = ['next_step', 'after_turn'] as const
+export type BusySendTiming = (typeof BUSY_SEND_TIMING_VALUES)[number]
+export const BUSY_SEND_TIMING_REQUIRES_BUSY_SEND = 'busy_send_timing is valid only when agent_delivery is "busy_send".'
+
+/** The invalid-setting reason, derived only from the allowed values and never from rejected input. */
+export function buildAgentDeliveryInvalidReason(): string {
+  return `agent_delivery is invalid. Allowed values are: ${AGENT_DELIVERY_VALUES.join(', ')}.`
+}
+
+const AGENT_DELIVERY_MEANINGS: Record<AgentDelivery, string> = {
+  typed: 'Typed types messages in as a person would and is needed where Busy Send is refused, such as the InferenceHub/Bedrock endpoint.',
+  busy_send: 'Busy Send holds messages and hands them over when the Bot is ready.',
+}
+
+export function buildAgentDeliveryMissingReason(): string {
+  const declarations = AGENT_DELIVERY_VALUES.map(value => `"agent_delivery": ${JSON.stringify(value)}`)
+  return `agent_delivery is required: add ${declarations.join(' or ')}. ${AGENT_DELIVERY_VALUES.map(value => AGENT_DELIVERY_MEANINGS[value]).join(' ')}`
+}
+
+export type PersonaRefusalReason = 'missing' | 'unsupported' | 'agent_delivery_missing' | 'agent_delivery_invalid'
+
+/** Decide once from the raw entry; no rejected value leaves the parser. */
+export function personaRefusalReason(raw: Record<string, unknown>): PersonaRefusalReason | undefined {
+  if (!Object.hasOwn(raw, 'agent')) return 'missing'
+  if (!isSupportedAgent(raw.agent)) return 'unsupported'
+  if (!agentProfileFor(raw.agent).deliverySettings) return undefined
+  if (!Object.hasOwn(raw, 'agent_delivery')) return 'agent_delivery_missing'
+  const value = raw.agent_delivery
+  return typeof value === 'string' && AGENT_DELIVERY_VALUES.includes(value as AgentDelivery)
+    ? undefined : 'agent_delivery_invalid'
+}
+
+export function buildPersonaRefusalReason(reason: PersonaRefusalReason): string {
+  switch (reason) {
+    case 'missing': return missingPersonaAgentReason()
+    case 'unsupported': return unsupportedPersonaAgentReason()
+    case 'agent_delivery_missing': return buildAgentDeliveryMissingReason()
+    case 'agent_delivery_invalid': return buildAgentDeliveryInvalidReason()
+  }
+}
+
 
 /** Default `reply_chunk_mode`: today's reply-tool default. */
 export const DEFAULT_REPLY_CHUNK_MODE: ReplyChunkMode = 'newline'
@@ -272,6 +316,8 @@ export const PERSONA_ENTRY_KEYS: readonly (keyof PersonaInput)[] = [
   'system_prompt_mode',
   'queued_ack_reaction',
   'ack_reaction',
+  'agent_delivery',
+  'busy_send_timing',
 ]
 
 /**
@@ -506,6 +552,9 @@ export type ReplyChunkMode = (typeof REPLY_CHUNK_MODES)[number]
 /** A persona's effort level. */
 export type EffortLevel = (typeof EFFORT_LEVELS)[number]
 
+/** A supported persona's required Agent Delivery declaration. */
+export type AgentDelivery = (typeof AGENT_DELIVERY_VALUES)[number]
+
 /** A channel entry as written in the file. Both keys are required. */
 export interface ChannelEntryInput {
   /** Slack channel ID matching `CHANNEL_ID_RE`. */
@@ -645,7 +694,9 @@ export type Persona = Omit<PersonaFields, 'model' | 'effort' | AgentFolderSettin
 export interface RefusedPersona extends PersonaFields {
   agentStatus: 'refused'
   agent?: never
-  refusal: { reason: 'missing' | 'unsupported'; message: string }
+  agent_delivery?: never
+  busy_send_timing?: BusySendTiming
+  refusal: { reason: PersonaRefusalReason; message: string }
 }
 
 export type ConfiguredPersona = Persona | RefusedPersona
@@ -1424,13 +1475,13 @@ function parsePersonaAgentFolders(
   if (supported) {
     for (const setting of AGENT_ONLY_SETTINGS) {
       const { settingKey, applicableAgents } = setting
-      if (raw[settingKey] !== undefined && !agentOnlySettingApplies(setting, agent)) {
+      if (Object.hasOwn(raw, settingKey) && !agentOnlySettingApplies(setting, agent)) {
         throw ruleError(style, agentOnlySettingReason(settingKey, applicableAgents))
       }
     }
   }
   const folders: Partial<Record<AgentFolderSetting, string>> = {}
-  for (const { settingKey } of AGENT_ONLY_SETTINGS) {
+  for (const { settingKey } of AGENT_FOLDER_SETTINGS) {
     if (raw[settingKey] !== undefined) folders[settingKey] = parsePersonaPath(raw[settingKey], settingKey, home, style)
   }
   if (supported) {
@@ -1568,6 +1619,12 @@ function parsePersonaEntry(
   const effort = raw['effort']
   if (profile && effort !== undefined && !(profile.effortLevels as readonly unknown[]).includes(effort)) {
     throw ruleError(style, effortInvalidReason(profile.agent))
+
+  }
+  const busySendTiming = profile?.deliverySettings ? raw['busy_send_timing'] : undefined
+  if (profile?.deliverySettings && Object.hasOwn(raw, 'busy_send_timing')) {
+    checkAllowedValue(busySendTiming, 'busy_send_timing', BUSY_SEND_TIMING_VALUES, style)
+    if (raw['agent_delivery'] !== 'busy_send') throw ruleError(style, BUSY_SEND_TIMING_REQUIRES_BUSY_SEND)
   }
   const ownReactionNotices = raw['reaction_notices']
   if (ownReactionNotices !== undefined) checkBoolean(ownReactionNotices, 'reaction_notices', style)
@@ -1589,8 +1646,8 @@ function parsePersonaEntry(
     permission_prompts,
     ...folders,
     stop_hook_bootstrap: (ownStopHook as boolean | undefined) ?? inherited.stop_hook_bootstrap,
-    ...(model !== undefined ? { model } : {}),
-    ...(effort !== undefined ? { effort } : {}),
+    ...(profile && model !== undefined ? { model } : {}),
+    ...(profile && effort !== undefined ? { effort } : {}),
     reaction_notices: (ownReactionNotices as boolean | undefined) ?? true,
     ...(append_system_prompt_file !== undefined ? { append_system_prompt_file } : {}),
     system_prompt_mode: (ownPromptMode as string | undefined) ?? inherited.system_prompt_mode,
@@ -1598,13 +1655,15 @@ function parsePersonaEntry(
     ack_reaction: (ownAck as PersonaReaction | undefined) ?? inherited.ack_reaction,
     own_settings: ownSettingsOf(raw),
   }
-  if (Object.hasOwn(raw, 'agent') && isSupportedAgent(agent)) {
-    // All profile-dependent fields were validated above, in the required rule order.
-    return { ...fields, agentStatus: 'supported', agent } as Persona
+  const reason = personaRefusalReason(raw)
+  if (reason !== undefined) {
+    return { ...fields, ...(busySendTiming !== undefined ? { busy_send_timing: busySendTiming as BusySendTiming } : {}),
+      agentStatus: 'refused', refusal: { reason, message: ruleError(style, buildPersonaRefusalReason(reason)).message } }
   }
-  const reason = Object.hasOwn(raw, 'agent') ? 'unsupported' : 'missing'
-  const message = ruleError(style, reason === 'missing' ? missingPersonaAgentReason() : unsupportedPersonaAgentReason()).message
-  return { ...fields, agentStatus: 'refused', refusal: { reason, message } }
+  return { ...fields, agentStatus: 'supported', agent,
+    ...(profile?.deliverySettings ? { agent_delivery: raw.agent_delivery as AgentDelivery,
+      ...(busySendTiming !== undefined ? { busy_send_timing: busySendTiming as BusySendTiming } : {}) } : {}),
+  } as Persona
 }
 
 // ---------------------------------------------------------------------------

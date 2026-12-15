@@ -488,6 +488,9 @@ try:
     local = load(REPO / "tests/test-helpers/delivery-local-evidence.py", "verdict_local_evidence")
     summary = readonly(local.validate)
     coverage = json.loads((REPO / "tests/fixtures/delivery-traces/coverage.json").read_text())
+    expected = dict(traces=coverage["summary"]["traces"], states=coverage["summary"]["states"],
+                    controls=40, actions=len(coverage["engineActions"]), faults=26, flaps=4)
+    assert summary == expected, summary
     assert coverage["certification"] is False
     relocated = SCRATCH / "relocated-checkout/spec/tla"
     for name in coverage["inputs"]:
@@ -499,7 +502,7 @@ try:
     local.SOURCE = relocated
     local.DESTINATION = relocated.parents[1] / "tests/fixtures/delivery-traces"
     assert not (relocated / "ci/.runs").exists()
-    assert readonly(local.validate) == summary
+    assert readonly(local.validate) == expected
     assert not (relocated / "ci/.runs").exists()
 finally:
     assert committed_state(SOURCE) == before, "committed evidence/source state changed"

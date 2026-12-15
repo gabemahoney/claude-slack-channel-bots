@@ -6,6 +6,7 @@ import type { GetResult } from 'agent-director'
 import { createDeliveryQueue, REPLY_REMINDER_KEEP_MS, type AcceptedInput, type ReplyReminderQueue, type QueueItem } from '../src/delivery-queue.ts'
 import { createReplyReminders, REPLY_REMINDER_TEXT, REPLY_REMINDER_POLL_MS, REPLY_TOOL_PREALLOWED_LABEL, type ReplyReminders } from '../src/reply-reminder.ts'
 import { cannedGetResult } from './test-helpers/agent-director-stub.ts'
+import { cannedDeliveryFacts } from './test-helpers/ad-results.ts'
 import { makeMultiPersonaConfig } from './test-helpers/persona-config.ts'
 import { createFakeClock } from './test-helpers/fake-clock.ts'
 import { durableIo, failFileSyncs, type DurableIo } from './test-helpers/durable-io.ts'
@@ -751,12 +752,12 @@ describe('b.r6d regression: covered turn-start reminders', () => {
   test.each([undefined, 1, 2])('awaiting_turn_start=%s never treats waiting as a completed turn', async pending => {
     const q = await open(), h = harness(q)
     await send(q)
-    await h.monitor.observe('alpha', h.row('working', { busy_send: 'covered', delivery: { awaiting_turn_start: 0 } }))
-    await h.monitor.observe('alpha', h.row('waiting', { busy_send: 'covered', delivery: pending === undefined ? undefined : { awaiting_turn_start: pending } }))
+    await h.monitor.observe('alpha', h.row('working', { busy_send: 'covered', delivery: cannedDeliveryFacts({ awaiting_turn_start: 0 }) }))
+    await h.monitor.observe('alpha', h.row('waiting', { busy_send: 'covered', delivery: pending === undefined ? undefined : cannedDeliveryFacts({ awaiting_turn_start: pending }) }))
     expect(nudges(q)).toEqual([])
     expect(h.prepared).toEqual([])
     // Consuming the pending input exposes the retained working → waiting edge.
-    await h.monitor.observe('alpha', h.row('waiting', { busy_send: 'covered', delivery: { awaiting_turn_start: 0 } }))
+    await h.monitor.observe('alpha', h.row('waiting', { busy_send: 'covered', delivery: cannedDeliveryFacts({ awaiting_turn_start: 0 }) }))
     expect(nudges(q)).toHaveLength(1)
     expect(h.prepared).toHaveLength(1)
     expect(nudges(q)[0]!.accepted.item_id).toMatch(/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/)
@@ -766,10 +767,10 @@ describe('b.r6d regression: covered turn-start reminders', () => {
     const q = await open(), h = harness(q)
     await send(q)
     await h.monitor.observe('alpha', h.row('working', { busy_send: 'covered' }))
-    await h.monitor.observe('alpha', h.row('waiting', { busy_send: 'covered', delivery: { awaiting_turn_start: 0 } }))
+    await h.monitor.observe('alpha', h.row('waiting', { busy_send: 'covered', delivery: cannedDeliveryFacts({ awaiting_turn_start: 0 }) }))
     expect(nudges(q)).toEqual([])
-    await h.monitor.observe('alpha', h.row('working', { busy_send: 'covered', delivery: { awaiting_turn_start: 0 } }))
-    await h.monitor.observe('alpha', h.row('waiting', { busy_send: 'covered', delivery: { awaiting_turn_start: 0 } }))
+    await h.monitor.observe('alpha', h.row('working', { busy_send: 'covered', delivery: cannedDeliveryFacts({ awaiting_turn_start: 0 }) }))
+    await h.monitor.observe('alpha', h.row('waiting', { busy_send: 'covered', delivery: cannedDeliveryFacts({ awaiting_turn_start: 0 }) }))
     expect(nudges(q)).toHaveLength(1)
   })
 
@@ -797,10 +798,10 @@ describe('b.r6d regression: covered handover reminder candidates', () => {
     await q.append('alpha', { ...deliveredRecord(seq), ad: { launch_token: 'launch-b', session_id: 'session', evidence_kind: null } })
     expect(q.replyReminderItems('alpha')).toContainEqual(expect.objectContaining({ seq, session_id: 'session', delivery_attempts: [1] }))
     await q.compact('alpha')
-    await h.monitor.observe('alpha', h.row('working', { busy_send: 'covered', delivery: { awaiting_turn_start: 0 } }))
-    await h.monitor.observe('alpha', h.row('waiting', { busy_send: 'covered', delivery: { awaiting_turn_start: 1 } }))
+    await h.monitor.observe('alpha', h.row('working', { busy_send: 'covered', delivery: cannedDeliveryFacts({ awaiting_turn_start: 0 }) }))
+    await h.monitor.observe('alpha', h.row('waiting', { busy_send: 'covered', delivery: cannedDeliveryFacts({ awaiting_turn_start: 1 }) }))
     expect(nudges(q)).toEqual([])
-    await h.monitor.observe('alpha', h.row('waiting', { busy_send: 'covered', delivery: { awaiting_turn_start: 0 } }))
+    await h.monitor.observe('alpha', h.row('waiting', { busy_send: 'covered', delivery: cannedDeliveryFacts({ awaiting_turn_start: 0 }) }))
     expect(nudges(q)).toHaveLength(1); expect(h.prepared).toHaveLength(1)
   })
   test('a reply before covered Final settles only its submitted attempt', async () => {
@@ -808,8 +809,8 @@ describe('b.r6d regression: covered handover reminder candidates', () => {
     expect(q.replyCallTargets('alpha')).toEqual([{ seq, attempts: [1] }])
     await h.monitor.noteReplyCall('alpha')
     await q.append('alpha', { ...deliveredRecord(seq), ad: { launch_token: 'launch-a', session_id: 'session', evidence_kind: null } })
-    await h.monitor.observe('alpha', h.row('working', { busy_send: 'covered', delivery: { awaiting_turn_start: 0 } }))
-    await h.monitor.observe('alpha', h.row('waiting', { busy_send: 'covered', delivery: { awaiting_turn_start: 0 } }))
+    await h.monitor.observe('alpha', h.row('working', { busy_send: 'covered', delivery: cannedDeliveryFacts({ awaiting_turn_start: 0 }) }))
+    await h.monitor.observe('alpha', h.row('waiting', { busy_send: 'covered', delivery: cannedDeliveryFacts({ awaiting_turn_start: 0 }) }))
     expect(nudges(q)).toEqual([])
     expect(q.replyReminderItems('alpha')).toEqual([])
   })

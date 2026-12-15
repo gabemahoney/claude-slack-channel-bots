@@ -1,9 +1,12 @@
 /** Recorded test-101 diagnostics and synthetic AD/subagent proof; no native agent or credentials. */
 import { afterEach, expect, test } from 'bun:test'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assertDenialEligible, assertSubagentProvenGone, denyClickToken } from './integration/fixtures/real-case-assertions.ts'
+import { DELIVERY_STUCK_AFTER_MS } from '../src/delivery-constants.ts'
+import { assertNoLeak } from './test-helpers/credentials.ts'
+import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
 import { runFixture } from './test-helpers/test33-receipt-boundary.ts'
 
 const roots: string[] = []
@@ -120,8 +123,10 @@ const reminderDelivery = dialogHoldLog.split('\n').find(line => line.includes('m
 const reminderNotice = dialogHoldLog.split('\n').find(line => line.includes('delivery-stuck:'))!
 function dialogHoldReplay(log = dialogHoldLog, requestChanges: Record<string, unknown> = {}) {
   const h = files({ click: click(`perm_deny_${INSTANCE}_${settled.request_token}`),
-    request: permission({ request_token: settled.request_token, ...gone, ...requestChanges }) })
+    request: permission({ request_token: settled.request_token, requested_at: '2026-11-24T09:06:24Z', ...gone, ...requestChanges }) })
   writeFileSync(join(h.root, 'server.log'), log)
+  // This measured historical fixture explicitly ran test-101's lowered threshold.
+  writeFileSync(join(h.root, 'config.json'), JSON.stringify({ test_timer_overrides: { delivery_stuck_after_ms: 3000 } }))
   return { ...h, run: () => cli(h, 'no-stuck', h.click, h.request, h.row) }
 }
 
@@ -130,15 +135,38 @@ test('regression: test-101 permits the recorded pre-proof reply-reminder dialog 
   expect(result).toMatchObject({ code: 0, err: [] })
 })
 
-test('the permission-hold no-stuck check still rejects the recorded notice without the scoped AD proof', async () => {
-  const h = dialogHoldReplay()
-  expect(await cli(h, 'no-stuck')).toMatchObject({ code: 1, err: ['real-case-assertions: permission prompt raised Delivery stuck'] })
+function completedStall(identity: string, receivedAt: number, threshold: number) {
+  const line = (at: number, kind: string, detail = '') => `[${new Date(at).toISOString()}] [slack] ${kind}: ${identity}${detail}\n`
+  return line(receivedAt, 'message-received')
+    + line(receivedAt + threshold, 'delivery-stuck', ` reason=covered-held age_ms=${threshold} ad_wait=turn_running`)
+    + line(receivedAt + threshold + 1000, 'message-delivered', ` at=${receivedAt + threshold + 1000} wait_ms=${threshold + 1000}`)
+}
+
+test('round 3 mixed history keeps earlier completed Stalls outside the later denied-dialog proof', async () => {
+  const identity = 'persona="busy" (key=busy) source=slack chat_id="D0BUSY" ts="1795511160.000001" sender_id="U0BUSY"'
+  const earlier = completedStall(identity, Date.parse('2026-11-24T09:06:00Z'), 3000)
+  const h = dialogHoldReplay(earlier + dialogHoldLog), result = await h.run()
+  expect(result).toMatchObject({ code: 0, err: [] })
+  assertNoLeak({ earlier, result })
 })
 
-test('scoped no-stuck binds each of two pre-proof reminders to its own post-proof delivery', async () => {
+test('round 3 an item accepted after denied-dialog proof gets the general Head/Stall checks', async () => {
+  const identity = 'persona="busy" (key=busy) source=slack chat_id="D0BUSY" ts="1795511220.000001" sender_id="U0BUSY"'
+  const later = completedStall(identity, Date.parse('2026-11-24T09:07:00Z'), 3000)
+  const h = dialogHoldReplay(dialogHoldLog + later), result = await h.run()
+  expect(result).toMatchObject({ code: 0, err: [] })
+  assertNoLeak({ later, result })
+})
+
+test('SR-16 accepts the measured full-Stall report during permission hold without requiring a future AD proof', async () => {
+  const h = dialogHoldReplay()
+  expect(await cli(h, 'no-stuck')).toMatchObject({ code: 0, err: [] })
+})
+
+test('SR-16 rejects a report for a second reminder still behind the open Head', async () => {
   const second = dialogHoldLog.split('\n').filter(line => line.includes('source=interject'))
     .map(line => line.replace('ts="1795511186.855000"', 'ts="1795511186.856000"')).join('\n')
-  expect((await dialogHoldReplay(dialogHoldLog + second + '\n').run()).code).toBe(0)
+  expect((await dialogHoldReplay(dialogHoldLog + second + '\n').run()).code).toBe(1)
 })
 
 test('no-stuck passes with no notices, with and without the scoped AD proof', async () => {
@@ -152,14 +180,15 @@ test.each([
   ['unreadable proof', { proven_gone_at: 'later' }],
   ['another request', { request_token: TOKEN }],
   ['still held', { unproven_since: gone.decided_at }],
+  ['missing request onset', { requested_at: null }],
+  ['unreadable request onset', { requested_at: 'later' }],
+  ['request onset after proof', { requested_at: '2026-11-24T09:07:00Z' }],
 ] as const)('scoped no-stuck rejects %s', async (_name, requestChanges) => {
   expect((await dialogHoldReplay(dialogHoldLog, requestChanges).run()).code).toBe(1)
 })
 
 test.each([
   ['another reason', dialogHoldLog.replace('reason=dialog-hold', 'reason=receipt-wait')],
-  ['another source', dialogHoldLog.replaceAll('source=interject', 'source=cron')],
-  ['another sender', dialogHoldLog.replaceAll('sender="reply-reminder"', 'sender="other"')],
   ['accepted after proof', dialogHoldLog.replace('09:06:26.859Z', '09:06:30.174Z')],
   ['accepted exactly at proof', dialogHoldLog.replace('09:06:26.859Z', '09:06:30.173Z')],
   ['never delivered', dialogHoldLog.replace(reminderDelivery + '\n', '')],
@@ -171,6 +200,64 @@ test.each([
   ['another persona', dialogHoldLog.replaceAll('(key=busy)', '(key=other)')],
 ] as const)('scoped no-stuck rejects %s', async (_name, log) => {
   expect((await dialogHoldReplay(log).run()).code).toBe(1)
+})
+
+function stallReplay(options: { afterMs?: number; duplicate?: boolean; wrongItem?: boolean; progressAt?: number } = {}) {
+  const h = files({}), start = REQUESTED_MS
+  const identity = 'persona="busy" (key=busy) source=slack chat_id="D0BUSY" ts="1797000043.173039" sender_id="U0BUSY"'
+  const line = (at: number, kind: string, body: string) => `[${new Date(at).toISOString()}] [slack] ${kind}: ${body}`
+  const after = options.afterMs ?? DELIVERY_STUCK_AFTER_MS
+  const notice = line(start + after, 'delivery-stuck', `${options.wrongItem ? identity.replace('1797000043.173039', '1797000043.999999') : identity} reason=covered-held age_ms=${after} ad_wait=turn_running`)
+  const log = [line(start, 'message-received', identity), notice,
+    ...(options.duplicate ? [line(start + after + 1, 'delivery-stuck', `${identity} reason=covered-held age_ms=${after + 1} ad_wait=compaction`)] : [])].join('\n') + '\n'
+  writeFileSync(join(h.root, 'server.log'), log)
+  if (options.progressAt !== undefined) {
+    mkdirSync(join(h.root, 'queue'))
+    writeFileSync(join(h.root, 'queue/busy.jsonl'), [
+      { v: 1, kind: 'accepted', seq: 1, source: 'slack', channel: 'D0BUSY', ts: '1797000043.173039', user: 'U0BUSY', received_at: start },
+      { v: 1, kind: 'delivered', seq: 1, part: 1, at: start + options.progressAt },
+    ].map(row => JSON.stringify(row)).join('\n') + '\n')
+  }
+  return { ...h, log, run: () => cli(h, 'no-stuck') }
+}
+
+test('SR-16 permission hold accepts one report naming its item after 300 seconds without Progress', async () => {
+  const h = stallReplay(), result = await h.run()
+  expect(result).toMatchObject({ code: 0, err: [] })
+  assertNoLeak({ log: h.log, result })
+})
+
+test.each([
+  ['early', { afterMs: DELIVERY_STUCK_AFTER_MS - 1 }, 'before a full no-Progress Stall'],
+  ['duplicate in the same Stall', { duplicate: true }, 'second Delivery stuck'],
+  ['another item', { wrongItem: true }, 'lacks one exact acceptance'],
+  ['part Progress less than 300 seconds ago', { progressAt: DELIVERY_STUCK_AFTER_MS - 1 }, 'before a full no-Progress Stall'],
+])('SR-16 permission hold rejects a report that is %s', async (_label, options, reason) => {
+  const h = stallReplay(options), result = await h.run()
+  expect(result.code).toBe(1)
+  expect(result.err.join(' ')).toContain(reason)
+  assertNoLeak({ log: h.log, result })
+})
+
+test('SR-16 a full new Stall after durable part Progress may report again for the same open item', async () => {
+  const h = stallReplay({ afterMs: DELIVERY_STUCK_AFTER_MS * 2, progressAt: DELIVERY_STUCK_AFTER_MS })
+  // An earlier report belongs to the Stall before the durable part arrived.
+  const beforeProgress = h.log.split('\n').find(line => line.includes('delivery-stuck:'))!
+    .replace(new Date(REQUESTED_MS + DELIVERY_STUCK_AFTER_MS * 2).toISOString(), new Date(REQUESTED_MS + DELIVERY_STUCK_AFTER_MS).toISOString())
+  // Put Progress one ms after that first report and a full interval before the second.
+  const records = readFileSync(join(h.root, 'queue/busy.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line))
+  records[1].at++
+  writeFileSync(join(h.root, 'queue/busy.jsonl'), records.map(record => JSON.stringify(record)).join('\n') + '\n')
+  const final = h.log.replace(new Date(REQUESTED_MS + DELIVERY_STUCK_AFTER_MS * 2).toISOString(), new Date(REQUESTED_MS + DELIVERY_STUCK_AFTER_MS * 2 + 1).toISOString())
+  writeFileSync(join(h.root, 'server.log'), beforeProgress + '\n' + final)
+  expect(await h.run()).toMatchObject({ code: 0, err: [] })
+})
+
+test.each([
+  ['source', dialogHoldLog.replaceAll('source=interject', 'source=cron')],
+  ['sender', dialogHoldLog.replaceAll('sender="reply-reminder"', 'sender="other"')],
+])('SR-16 checks exact acceptance and delivery for any item %s', async (_label, log) => {
+  expect((await dialogHoldReplay(log).run()).code).toBe(0)
 })
 
 test('CLI deny-token prints only the token; subagent-proven-gone records the proof', async () => {
@@ -227,16 +314,16 @@ test('test-101 proves message eight still open after the kill with the server st
   const text = await Bun.file(join(import.meta.dir, 'real-agent/test-101-fmk-real-busy.sh')).text()
   const six = text.indexOf('real_wait_delivery "${REAL_KEY}" 6')
   const at = (needle: string) => { const i = text.indexOf(needle, six); expect(i).toBeGreaterThan(six); return i }
-  const sleep = "case_assert active-tool 'sleep 20 20 20' "
+  const sleep = "busy_active_tool 'sleep 20 20 20' "
   const order = [
-    at('case_assert no-stuck'),
-    at("real_dm \"${REAL_LABEL}\" 'Run exactly sleep 20 20 20 with Bash now.'"),
+    at('case_check no-stuck'),
+    at("real_dm \"${REAL_LABEL}\" 'Run exactly sleep 20 20 20 with Bash now, in the foreground (do not set run_in_background).'"),
     at(`wait_until 180 'recovery sleep never observed active' ${sleep}"\${SCENARIO_ROOT}/recovery-tool.json"`),
     at("real_dm \"${REAL_LABEL}\" 'message held across busy recovery'"),
     at('case_assert accepted 8'),
     // Setup snapshot just before the kill: the sleep has no result yet, and eight is open.
     at(`${sleep}"\${SCENARIO_ROOT}/recovery-tool-at-kill.json"`),
-    at('case_assert open 8'),
+    at('case_check open 8'),
     at('real_kill_and_reconcile "${REAL_KEY}"'),
     at('start_server --live'),
     at('real_wait_relaunch "${REAL_KEY}"'),
@@ -247,12 +334,12 @@ test('test-101 proves message eight still open after the kill with the server st
   expect(text[order[5]! - 1]).toBe('\n')
   const lines = (from: number, to: number) => text.slice(from, to).split('\n').filter(line => line && !line.startsWith('#'))
   expect(lines(order[5]!, order[7]!))
-    .toEqual([`${sleep}"\${SCENARIO_ROOT}/recovery-tool-at-kill.json"`, 'case_assert open 8', "echo 'recorded: busy kill/recovery started'"])
+    .toEqual([`${sleep}"\${SCENARIO_ROOT}/recovery-tool-at-kill.json"`, 'case_check open 8', "echo 'recorded: busy kill/recovery started'"])
   // The proof: between the kill (agent killed, server stopped) and the restart,
   // a bare open check must pass, so a completion before the kill fails the run.
   expect(lines(order[7]!, order[8]!)).toEqual([
     'real_kill_and_reconcile "${REAL_KEY}"',
-    'case_assert open 8',
+    'case_check open 8',
     "echo 'recorded: message eight open after kill, server stopped'",
   ])
   // real_kill_and_reconcile stops the server, so nothing can complete eight before the check.
@@ -267,15 +354,44 @@ test('test-101 proves message eight still open after the kill with the server st
   // Nothing new is sent after the eighth DM: recovery must deliver it itself.
   expect(text.slice(order[3]! + 1, order.at(-1)!)).not.toContain('real_dm')
   // The sleep is pre-allowed, so no prompt is left open for the resumed session.
-  expect(text).toContain("real_prepare \"${REAL_AGENT_CLAUDE_VERSION:-2.1.296}\" 'Bash(sleep *)'")
+  expect(text).toContain("real_prepare \"${REAL_AGENT_CLAUDE_VERSION:-2.1.296}\" --permission-relay 'Bash(sleep *)'")
   expect(text).not.toContain('permission-probe again')
   // Native Claude blocks a lone foreground `sleep N` with N >= 25: every
   // requested sleep is several arguments or a single one under 25 s.
-  for (const [, args] of text.matchAll(/'Run exactly sleep ([\d ]+) with Bash now\.'/g)) {
+  for (const [, args] of text.matchAll(/'Run exactly sleep ([\d ]+) with Bash now, in the foreground \(do not set run_in_background\)\.'/g)) {
     const seconds = args!.trim().split(/\s+/).map(Number)
     expect(seconds.length > 1 || seconds[0]! < 25).toBe(true)
   }
-  expect([...text.matchAll(/'Run exactly sleep ([\d ]+) with Bash now\.'/g)].map(m => m[1])).toEqual(['20', '20 20 20'])
+  expect([...text.matchAll(/'Run exactly sleep ([\d ]+) with Bash now, in the foreground \(do not set run_in_background\)\.'/g)].map(m => m[1])).toEqual(['20 20 20'])
+})
+
+test.each([0,1,2].flatMap(status => (['next_step','after_turn'] as const).map(timing => ({status,timing}))))('test-101 active-tool wrapper handles exit $status, $timing through the actual wait without wall-clock polling',({status,timing})=>{
+  const root=mkdtempSync(join(tmpdir(),'busy-active-wrapper-'));roots.push(root)
+  const checkpoint=join(root,'checkpoint.json');writeFileSync(checkpoint,'{}')
+  const script=readFileSync(join(import.meta.dir,'real-agent/test-101-fmk-real-busy.sh'),'utf8')
+  const wrapper=script.match(/^busy_active_tool\(\) \{[\s\S]*?^\}/m)?.[0]
+  expect(wrapper).toBeDefined()
+  const scenario=readFileSync(join(import.meta.dir,'integration/lib/scenario.sh'),'utf8')
+  const polling=['_scenario_poll_until','_scenario_check_timeout','wait_until'].map(name=>{
+    const body=scenario.match(new RegExp(`^${name}\\(\\) \\{[\\s\\S]*?^\\}`,'m'))?.[0]
+    expect(body).toBeDefined();return body!
+  }).join('\n')
+  const r=Bun.spawnSync(['bash','-c',[
+    'set -euo pipefail',`TIMING=${timing}`,wrapper!,polling,'_scenario_now_ms() { printf 1000; }','SCENARIO_POLL_S=0.1',
+    // A second poll is forbidden for terminal status, and observable for 1.
+    "sleep() { printf 'POLL\\n'; exit 91; }",
+    `case_assert() { printf 'CASE:%s\\n' "$*"; return ${status}; }`,
+    `fail() { printf 'FAIL:%s\\n' "$*"; exit 1; }`,
+    "wait_until 180 'sleep not active' busy_active_tool 'sleep 20' \"$1\"",
+    "printf 'CONTINUED\\n'",
+  ].join('\n'),'inert-active-wrapper',checkpoint],{env:hostSafeChildEnv(root,{tools:['bash','jq','mv']}),stdout:'pipe',stderr:'pipe'})
+  expect(r.stderr.toString()).toBe('')
+  expect(r.exitCode).toBe(status===0?0:status===2?1:91)
+  expect(r.stdout.toString()).toBe(`CASE:active-tool sleep 20 ${checkpoint}\n`+(status===0?'CONTINUED\n':status===2?'FAIL:agent ran the requested sleep in the background\n':'POLL\n'))
+  expect(script).toContain('Never use run_in_background. Otherwise acknowledge OK.')
+  expect(JSON.parse(readFileSync(checkpoint,'utf8'))).toEqual(status===0?{busy_send_timing:timing}:{})
+  expect(script.match(/Run exactly four separate sequential Bash calls of sleep 20, each in the foreground\./g)).toHaveLength(2)
+  expect(script.match(/wait_until 180 '[^']*' busy_active_tool /g)).toHaveLength(3)
 })
 
 test('test-101 reads the denied request, then the row, before its next DM and passes that proof only to the second no-stuck check', async () => {
@@ -284,10 +400,10 @@ test('test-101 reads the denied request, then the row, before its next DM and pa
   const at = (needle: string) => { const i = text.indexOf(needle, settled); expect(i).toBeGreaterThan(settled); return i }
   const permissionRead = at('real_ad get-permission --request-token "${DENY_TOKEN}"')
   const rowRead = at('real_ad get --instance-id')
-  const proof = at('case_assert subagent-proven-gone')
+  const proof = at('case_check subagent-proven-gone')
   const dm = at("real_dm \"${REAL_LABEL}\" 'message after denied subagent request'")
   const delivered = at('real_wait_delivery "${REAL_KEY}" 6')
-  const noStuck = at('case_assert no-stuck "${SCENARIO_ROOT}/deny-click.json" "${SCENARIO_ROOT}/denied-request.json" "${SCENARIO_ROOT}/denied-row.json"')
+  const noStuck = at('case_check no-stuck "${SCENARIO_ROOT}/deny-click.json" "${SCENARIO_ROOT}/denied-request.json" "${SCENARIO_ROOT}/denied-row.json"')
   const kill = at('real_kill_and_reconcile')
   expect(at('real_wait_idle "${REAL_KEY}"')).toBeLessThan(permissionRead)
   expect([permissionRead, rowRead, proof, dm, delivered, noStuck, kill]).toEqual([permissionRead, rowRead, proof, dm, delivered, noStuck, kill].sort((a, b) => a - b))
@@ -296,8 +412,51 @@ test('test-101 reads the denied request, then the row, before its next DM and pa
   expect(text.indexOf('real_wait_delivery "${REAL_KEY}" 8', relaunch)).toBeGreaterThan(relaunch)
   expect(text).not.toContain('dialog-notice')
   // The earlier permission-hold proof and the measured timer stay exact.
-  expect(text.match(/^case_assert no-stuck$/gm)).toHaveLength(1)
+  expect(text.match(/^case_check no-stuck$/gm)).toHaveLength(1)
   expect(text).toContain('real_write_config \'{"test_timer_overrides":{"delivery_stuck_after_ms":3000}}\'')
+})
+
+test.each([0,1,2,75])('decision40 case_check preserves the assertion exit %s in its FAIL diagnostic',status=>{
+  const root=mkdtempSync(join(tmpdir(),'case-check-'));roots.push(root)
+  const script=readFileSync(join(import.meta.dir,'real-agent/test-101-fmk-real-busy.sh'),'utf8')
+  const wrapper=script.match(/^case_check\(\) \{[^\n]*\}/m)?.[0]
+  expect(wrapper).toBeDefined()
+  const scenario=readFileSync(join(import.meta.dir,'integration/lib/scenario.sh'),'utf8')
+  const fail=scenario.match(/^fail\(\) \{[\s\S]*?^\}/m)?.[0]
+  expect(fail).toBeDefined()
+  const r=Bun.spawnSync(['bash','-c',[
+    'set -euo pipefail','TEST_NAME=test-101-fmk-real-busy',wrapper!,fail!,
+    `case_assert() { if [[ ${status} -ne 0 ]]; then printf 'oracle reason\\n' >&2; fi; return ${status}; }`,
+    'case_check no-send marker row.json 4',"printf 'CONTINUED\\n'",
+  ].join('\n')],{env:hostSafeChildEnv(root,{tools:['bash']}),stdout:'pipe',stderr:'pipe'})
+  expect(r.exitCode).toBe(status===0?0:1)
+  expect(r.stdout.toString()).toBe(status===0?'CONTINUED\n':'')
+  expect(r.stderr.toString()).toBe(status===0?'':`oracle reason\nFAIL: test-101-fmk-real-busy: case assertion no-send failed (exit ${status})\n`)
+})
+
+test('decision40 test-101 has no bare case_assert outside its permitted wrappers',()=>{
+  const script=readFileSync(join(import.meta.dir,'real-agent/test-101-fmk-real-busy.sh'),'utf8')
+  const allowed=new Set(['case_assert','case_check','busy_active_tool','busy_denial_settled','denial_eligible'])
+  const bare=(text:string)=>text.replace(/^(\w+)\(\) \{(?:[^\n]*\}\n|[\s\S]*?^\}\n)/gm,(definition,name)=>{
+    if(/\bcase_assert\b/.test(definition)) expect(allowed.has(name)).toBe(true)
+    return definition.includes('case_assert')&&allowed.has(name)?'':definition
+  }).match(/^\s*case_assert\b|(?:;|&&|\|\|)\s*case_assert\b/gm)??[]
+  expect(bare(script)).toEqual([])
+  expect(bare(script+'\ncase_assert no-stuck\n')).toHaveLength(1)
+  expect([...script.matchAll(/^case_check (\S+)/gm)].map(m=>m[1])).toEqual([
+    'delivery-launch','busy-proof-wait','no-send','no-stuck','held-after-decision','subagent-proven-gone','no-stuck','open','open','delivery-resume','busy-proof-wait','delivery-resume','launches',
+  ])
+  expect(script).not.toMatch(/^wait_until[^\n]*case_check/m)
+  expect(script).toContain('case_assert active-tool "$@" || rc=$?')
+  expect(script).toContain('&& case_assert denial-eligible')
+  expect(script).toContain('case_check no-send "${MARK}" "${SCENARIO_ROOT}/busy-fresh-row.json" 4 "${LAUNCHED_SEND_MODE}"')
+  expect(script).toContain('LAUNCHED_SEND_MODE=steer_turn; [[ "${TIMING}" != after_turn ]] || LAUNCHED_SEND_MODE=wait_turn')
+  expect(script).toContain('case_check held-after-decision 4 "${SCENARIO_SLACK_RECORD}" "${SCENARIO_ROOT}/busy-fresh-row.json" "${MARK}" "${LAUNCHED_SEND_MODE}"')
+  const relay=script.indexOf("wait_until 180 'Allow click did not reach CSCB relay'")
+  const delivered=script.indexOf('real_wait_delivery "${REAL_KEY}" 4',relay)
+  const after=script.indexOf('case_check held-after-decision 4 "${SCENARIO_SLACK_RECORD}" "${SCENARIO_ROOT}/busy-fresh-row.json" "${MARK}"',delivered)
+  const idle=script.indexOf('real_wait_idle "${REAL_KEY}"',after)
+  expect(relay).toBeGreaterThan(0);expect(delivered).toBeGreaterThan(relay);expect(after).toBeGreaterThan(delivered);expect(idle).toBeGreaterThan(after)
 })
 
 test('test-32 pre-allows only the harmless router acknowledgements; reply stays CSCB\'s launch pair', async () => {

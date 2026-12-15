@@ -1,20 +1,18 @@
 import { eligibleMembership } from './test-helpers/fungible-decision.ts'
 import { KILL_RETRY_TRIES } from '../src/kill-retry.ts'
-import { livenessReadingForStatus } from '../src/liveness-reading.ts'
+import { livenessReadingForStatus, LIVENESS_READING_LIVE, LIVENESS_READING_PENDING, LIVENESS_READING_UNKNOWN, LIVENESS_READING_DEAD, AGENT_DIRECTOR_PENDING_STATE, LIVENESS_DEAD_ROW_ENDED, LIVENESS_DEAD_ROW_MISSING } from '../src/liveness-reading.ts'
 import type { Persona } from '../src/config.ts'
 import type { LostMessageState } from '../src/lost-message.ts'
-import { LIVENESS_READING_LIVE, LIVENESS_READING_PENDING, LIVENESS_READING_UNKNOWN } from '../src/liveness-reading.ts'
-import { isAtCap } from '../src/backoff.ts'
-import { LIVENESS_READING_DEAD } from '../src/liveness-reading.ts'
-import { RESTART_FAILURE_CAP } from '../src/restart.ts'
-import { HOLD_LATCH_CASES, LATCH_CASE_LEFTOVER, LATCH_ROW_STATE_UNREADABLE, REFUSED_OPERATION_NONE, REFUSED_OPERATION_PLAIN_SPAWN, LATCH_ROW_STATE_NO_ROW } from '../src/conflict-latch.ts'
+import { isAtCap, recordFailure } from '../src/backoff.ts'
+import { RESTART_FAILURE_CAP, HUMAN_TRIGGER_DELAY_CEILING, initRestart, isRestartPendingOrActive, restartOldLifeHeldLine, runRestartRetry, scheduleRestart } from '../src/restart.ts'
+import { HOLD_LATCH_CASES, LATCH_CASE_LEFTOVER, LATCH_ROW_STATE_UNREADABLE, REFUSED_OPERATION_NONE, REFUSED_OPERATION_PLAIN_SPAWN, LATCH_ROW_STATE_NO_ROW, latchRowStateRead } from '../src/conflict-latch.ts'
 import { PERSONA_EPISODE_KIND_UNCLASSIFIED_ERROR, TMUX_UNRESPONSIVE_END_TICK } from '../src/persona-episodes.ts'
-import { OUTAGE_CLASS_ORDER, clearOutageFlag, raiseAdConfigMalformed, raiseTmuxUnavailable, setOutageFlag } from '../src/outage-state.ts'
+import { OUTAGE_CLASS_ORDER, clearOutageFlag, raiseAdConfigMalformed, raiseTmuxUnavailable, setOutageFlag, getOutageFlags, type OutageClass } from '../src/outage-state.ts'
 import { createPersonaRelaunchGate } from '../src/persona-start.ts'
 import type { PersonaConnectionStatus } from '../src/persona-connections.ts'
-import { makeAppMention, makeDm, mentionText, stubOpenedDmId, type StubSlackOptions } from './test-helpers/slack-stub.ts'
-import { CONFLICT_CASE_ROWS, conflictForPersona } from './test-helpers/conflict-cases.ts'
-import { putAtRestartCap, LOST_MESSAGE_STATES, LOST_STATE_SETUPS, NEVER_FIRE_RESTART_DELAY_S, ROW_READ_REJECTS, ROW_READ_REJECTION_REDACTED, type RoutingHarnessOptions, type RowReadAnswer } from './test-helpers/persona-routing-harness.ts'
+import { makeAppMention, makeDm, mentionText, stubOpenedDmId, type StubSlackOptions, makeChannelMessage, type SlackEvent } from './test-helpers/slack-stub.ts'
+import { CONFLICT_CASE_ROWS, conflictForPersona, LAUNCH_START_ABSENT_PERSONA_KEY } from './test-helpers/conflict-cases.ts'
+import { putAtRestartCap, LOST_MESSAGE_STATES, LOST_STATE_SETUPS, NEVER_FIRE_RESTART_DELAY_S, ROW_READ_REJECTS, ROW_READ_REJECTION_REDACTED, type RoutingHarnessOptions, type RowReadAnswer, makeRestartDeps, makeRoutingHarness, observedMembership, resetRoutingState, waitFor, type RoutingHarness } from './test-helpers/persona-routing-harness.ts'
 
 
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
@@ -22,32 +20,11 @@ import { observeRunningAgentRow } from '../src/running-agent.ts'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { PHASE1_FLOOR_VERSION } from '../src/ad-version-gate.ts'
-import { recordFailure } from '../src/backoff.ts'
-import {
-  latchRowStateRead
-} from '../src/conflict-latch.ts'
+import { AGENT_DELIVERY_LATER_PATCH } from './test-helpers/agent-director-versions.ts'
 import { LIVE_ROW_LAUNCH_REASON_RETIRED_KEY, LIVE_ROW_LAUNCH_REUSE, LIVE_ROW_OUTCOME_LAUNCHED, liveRowSequenceStartLine } from '../src/live-row-sequence.ts'
-import {
-  AGENT_DIRECTOR_PENDING_STATE,
-  LIVENESS_DEAD_ROW_ENDED,
-  LIVENESS_DEAD_ROW_MISSING
-} from '../src/liveness-reading.ts'
-import {
-  getOutageFlags,
-  type OutageClass
-} from '../src/outage-state.ts'
 import { PENDING_ROW_REASON_CWD_MISMATCH, PENDING_ROW_REASON_RETIRED_OLD_LIFE, type PendingRowNotCoveredReason } from '../src/pending-row.ts'
 import { personaInstanceId, renderPersonaRef } from '../src/persona-identity.ts'
 import { createPersonaSerializer, type PersonaSerializer } from '../src/persona-serializer.ts'
-import {
-  HUMAN_TRIGGER_DELAY_CEILING,
-  initRestart,
-  isRestartPendingOrActive,
-  restartOldLifeHeldLine,
-  runRestartRetry,
-  scheduleRestart
-} from '../src/restart.ts'
 import { OLD_LIFE_HOLD_CAUSE_APPLY_STEP_1, RETIRED_KEY_CAUSE_REMOVED } from '../src/retired-keys.ts'
 import { LIVENESS_STATUS_SITE } from '../src/server.ts'
 import {
@@ -85,17 +62,8 @@ import {
   type CannedGetResult,
   type FindMissingHold
 } from './test-helpers/agent-director-stub.ts'
-import { LAUNCH_START_ABSENT_PERSONA_KEY } from './test-helpers/conflict-cases.ts'
 import { assertNoLeak } from './test-helpers/credentials.ts'
 import { absentRow } from './test-helpers/old-life.ts'
-import {
-  makeRestartDeps,
-  makeRoutingHarness,
-  observedMembership,
-  resetRoutingState,
-  waitFor,
-  type RoutingHarness
-} from './test-helpers/persona-routing-harness.ts'
 import {
   expectLostMessageReports,
   expectPendingOnlyWatch,
@@ -119,10 +87,6 @@ import {
   type RecoveryHarnessOptions
 } from './test-helpers/recovery-harness.ts'
 import { readRetiredKeysRecord, retiredKeysRecordOf, type RetiredKeySeed } from './test-helpers/retired-keys.ts'
-import {
-  makeChannelMessage,
-  type SlackEvent
-} from './test-helpers/slack-stub.ts'
 import { indicesOf, stripComments } from './test-helpers/source-audit.ts'
 
 // ---------------------------------------------------------------------------
@@ -672,7 +636,7 @@ describe('state 3, an item accepted while P is held on ErrInvalidFlags reports c
     await expectLostMessageReports(h, key, 'cannot-launch')
 
     // The retry at once meets an UNAVAILABLE answer at its first spawn: refused, P's timer armed, P not up.
-    rc.answer({ version: PHASE1_FLOOR_VERSION })
+    rc.answer({ version: AGENT_DELIVERY_LATER_PATCH })
     h.script({ spawnQueue: [], spawnError: unavailableAt('spawn'), statusResult: cannedStatusResult({ state: LIVENESS_DEAD_ROW_ENDED }) })
     await h.advance(rc.nextDueAt()! - h.clock.now())
     await h.settle()

@@ -71,7 +71,7 @@ print(json.dumps({
     "personas": [
         {
             "name": alpha,
-            "agent": "claude",
+            "agent": "claude", "agent_delivery": "busy_send",
             "credentials_file": root + "/credentials-alpha.json",
             "working_directory": alpha_dir,
             "channels": [{"id": channel, "delivery": "all"}],
@@ -79,7 +79,7 @@ print(json.dumps({
         },
         {
             "name": bravo,
-            "agent": "claude",
+            "agent": "claude", "agent_delivery": "busy_send",
             "credentials_file": root + "/credentials-bravo.json",
             "working_directory": bravo_dir,
             "dm": {"enabled": True, "contact": contact},

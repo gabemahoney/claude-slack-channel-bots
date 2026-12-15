@@ -1,3 +1,4 @@
+import { qualifyOwnRowRead, cancelOwnRowSettles, OwnRowSettleCancelled } from '../src/own-row-settle.ts'
 import { useImmediateTypingLifecycle } from './test-helpers/legacy-typing.ts'
 useImmediateTypingLifecycle()
 
@@ -8,10 +9,9 @@ import { join } from 'node:path'
 
 import { AD_ERROR_CLASS_UNAVAILABLE, LAUNCH_TIMEOUT_FORM_CALL_TIMEOUT } from '../src/ad-error-class.ts'
 import { CLAUDE_PROFILE, CODEX_PROFILE, ROW_AGENT_MATCH } from '../src/agent-profiles.ts'
-import { PENDING_ROW_REASON_TAG_PROMPT_MISSING } from '../src/pending-row.ts'
-import { compareRowToPersona } from '../src/session-manager.ts'
+import { PENDING_ROW_REASON_TAG_PROMPT_MISSING, armPendingRowWait, decidePendingRowCover, decidePendingRowStepThree, describeLaunchStartForLog, endStuckLaunchEpisode, isPendingRowAged, isPendingWithNoLaunchStart, isStuckLaunchEpisodeEndState, parseLaunchStart, PENDING_ROW_AGE_AT_B, PENDING_ROW_AGE_FROM_G, PENDING_ROW_AGE_NO_LAUNCH_START, PENDING_ROW_AGE_YOUNGER_THAN_G, PENDING_ROW_COVERED, PENDING_ROW_GET_ABSENT, PENDING_ROW_GET_LATCHED, PENDING_ROW_GET_REFUSED, PENDING_ROW_GET_ROW, PENDING_ROW_NO_LAUNCH_START, PENDING_ROW_NOT_COVERED, PENDING_ROW_READING_GONE, PENDING_ROW_READING_LATCHED, PENDING_ROW_READING_LIVE, PENDING_ROW_READING_PENDING, PENDING_ROW_READING_READ_REFUSED, PENDING_ROW_READING_RUN_REFUSED, PENDING_ROW_READING_UNKNOWN_STATE, PENDING_ROW_REASON_CONFIG_DIR_MISMATCH, PENDING_ROW_REASON_CONFIG_DIR_UNRESOLVED, PENDING_ROW_REASON_CWD_MISMATCH, PENDING_ROW_REASON_CWD_UNRESOLVED, PENDING_ROW_REASON_RETIRED_OLD_LIFE, PENDING_ROW_RELAUNCH_KEPT, PENDING_ROW_RULE_LOG_HEAD, PENDING_ROW_RULE_ORIGIN_RETRY, PENDING_ROW_RUN_FAILED, PENDING_ROW_RUN_JUDGED_ALIVE, PENDING_ROW_RUN_LATCHED, PENDING_ROW_RUN_LEFT_LIVE, PENDING_ROW_RUN_MARKED_MISSING, PENDING_ROW_RUN_NOT_JUDGED, PENDING_ROW_RUN_REFUSED, PENDING_ROW_STEP3_CONFIG_MALFORMED, PENDING_ROW_STEP3_HELD, PENDING_ROW_STEP3_LATCHED, PENDING_ROW_STEP3_RELAUNCH, PENDING_ROW_STEP3_TMUX_UNAVAILABLE, PENDING_ROW_UNDECIDED, PENDING_ROW_WAIT_NOT_ARMED, pendingRowAgeOf, postStuckLaunchHeld, postStuckLaunchRelaunching, readPendingRowRun, STUCK_LAUNCH_ABORT_KILL_FAILED, STUCK_LAUNCH_ABORT_KILL_SUCCEEDED, STUCK_LAUNCH_ABORT_KILL_TRY_LATER, STUCK_LAUNCH_ABORT_SKIP_POST_FAILED, STUCK_LAUNCH_ALREADY_POSTED, STUCK_LAUNCH_END_LAUNCH_REMEDY_LINE, STUCK_LAUNCH_HELD_HEAD, STUCK_LAUNCH_HUMAN_ONLY_LINE, STUCK_LAUNCH_MARK_HELD, STUCK_LAUNCH_MARK_RELAUNCHING, STUCK_LAUNCH_NOT_POSTED_CLOSED, STUCK_LAUNCH_NOT_STARTED_BY_CSCB_CLAUSE, STUCK_LAUNCH_POST_FAILED, STUCK_LAUNCH_POSTED, STUCK_LAUNCH_RELAUNCHING_HEAD, STUCK_LAUNCH_SUPPRESSED, stuckLaunchAbortKillLine, stuckLaunchAbortSkippedLine, stuckLaunchAttachRemedyLine, stuckLaunchEndRowLiveReason, stuckLaunchEpisodeEndedLine, stuckLaunchEpisodeEndFailedLine, stuckLaunchHeldText, stuckLaunchListRemedyLine, stuckLaunchOutageQueryFailedLine, stuckLaunchPostFailedLine, stuckLaunchPostLine, stuckLaunchRelaunchingText, type PendingRowComparison, type PendingRowCover, type PendingRowCoverInput, type PendingRowFields, type PendingRowNotCoveredReason, type PendingRowRuleGet, type PendingRowRuleInput, type PendingRowRunPlacement, type PendingRowRunReading, type PendingRowStepThree, type PendingRowStepThreeInput, type PendingRowUndecidedReason, type PendingRowWaitArmed, type StuckLaunchAbortKillAnswer, type StuckLaunchPostAnswer, type StuckLaunchPostEpisodes, type StuckLaunchPosterDeps, type StuckLaunchTextMark } from '../src/pending-row.ts'
+import { compareRowToPersona, setSystemPromptPreparer, _resetConfigDirFs, _resetFindMissingMemo, _setConfigDirFs, _setFindMissingMemoTtlMs, buildPendingRowRuleDeps, isCscbOwnLaunch, LAUNCH_CALL_END_LAUNCH_TIMEOUT, ownLaunchRecordOf, pendingRowComparisonFor, pendingRowRuleNoEpisodesLine, pendingRowRuleNoEpisodesRelaunchingLine, PERSONA_KILL_STOP_CAUSE_NOT_UP, readPersonaOwnRow, setStuckLaunchEpisodes, type RowPersonaComparison } from '../src/session-manager.ts'
 import { createLaunchPromptPreparer } from '../src/bot-system-prompt.ts'
-import { setSystemPromptPreparer } from '../src/session-manager.ts'
 import {
   AD_SETTING_INTEGER_MAX,
   AD_WAIT_NEVER_ENDS,
@@ -40,7 +40,6 @@ import {
   LIVENESS_DEAD_ROW_NO_ROW,
 } from '../src/liveness-reading.ts'
 import { clearOutageFlag, getOutageFlags } from '../src/outage-state.ts'
-import { armPendingRowWait, decidePendingRowCover, decidePendingRowStepThree, describeLaunchStartForLog, endStuckLaunchEpisode, isPendingRowAged, isPendingWithNoLaunchStart, isStuckLaunchEpisodeEndState, parseLaunchStart, PENDING_ROW_AGE_AT_B, PENDING_ROW_AGE_FROM_G, PENDING_ROW_AGE_NO_LAUNCH_START, PENDING_ROW_AGE_YOUNGER_THAN_G, PENDING_ROW_COVERED, PENDING_ROW_GET_ABSENT, PENDING_ROW_GET_LATCHED, PENDING_ROW_GET_REFUSED, PENDING_ROW_GET_ROW, PENDING_ROW_NO_LAUNCH_START, PENDING_ROW_NOT_COVERED, PENDING_ROW_READING_GONE, PENDING_ROW_READING_LATCHED, PENDING_ROW_READING_LIVE, PENDING_ROW_READING_PENDING, PENDING_ROW_READING_READ_REFUSED, PENDING_ROW_READING_RUN_REFUSED, PENDING_ROW_READING_UNKNOWN_STATE, PENDING_ROW_REASON_CONFIG_DIR_MISMATCH, PENDING_ROW_REASON_CONFIG_DIR_UNRESOLVED, PENDING_ROW_REASON_CWD_MISMATCH, PENDING_ROW_REASON_CWD_UNRESOLVED, PENDING_ROW_REASON_RETIRED_OLD_LIFE, PENDING_ROW_RELAUNCH_KEPT, PENDING_ROW_RULE_LOG_HEAD, PENDING_ROW_RULE_ORIGIN_RETRY, PENDING_ROW_RUN_FAILED, PENDING_ROW_RUN_JUDGED_ALIVE, PENDING_ROW_RUN_LATCHED, PENDING_ROW_RUN_LEFT_LIVE, PENDING_ROW_RUN_MARKED_MISSING, PENDING_ROW_RUN_NOT_JUDGED, PENDING_ROW_RUN_REFUSED, PENDING_ROW_STEP3_CONFIG_MALFORMED, PENDING_ROW_STEP3_HELD, PENDING_ROW_STEP3_LATCHED, PENDING_ROW_STEP3_RELAUNCH, PENDING_ROW_STEP3_TMUX_UNAVAILABLE, PENDING_ROW_UNDECIDED, PENDING_ROW_WAIT_NOT_ARMED, pendingRowAgeOf, postStuckLaunchHeld, postStuckLaunchRelaunching, readPendingRowRun, STUCK_LAUNCH_ABORT_KILL_FAILED, STUCK_LAUNCH_ABORT_KILL_SUCCEEDED, STUCK_LAUNCH_ABORT_KILL_TRY_LATER, STUCK_LAUNCH_ABORT_SKIP_POST_FAILED, STUCK_LAUNCH_ALREADY_POSTED, STUCK_LAUNCH_END_LAUNCH_REMEDY_LINE, STUCK_LAUNCH_HELD_HEAD, STUCK_LAUNCH_HUMAN_ONLY_LINE, STUCK_LAUNCH_MARK_HELD, STUCK_LAUNCH_MARK_RELAUNCHING, STUCK_LAUNCH_NOT_POSTED_CLOSED, STUCK_LAUNCH_NOT_STARTED_BY_CSCB_CLAUSE, STUCK_LAUNCH_POST_FAILED, STUCK_LAUNCH_POSTED, STUCK_LAUNCH_RELAUNCHING_HEAD, STUCK_LAUNCH_SUPPRESSED, stuckLaunchAbortKillLine, stuckLaunchAbortSkippedLine, stuckLaunchAttachRemedyLine, stuckLaunchEndRowLiveReason, stuckLaunchEpisodeEndedLine, stuckLaunchEpisodeEndFailedLine, stuckLaunchHeldText, stuckLaunchListRemedyLine, stuckLaunchOutageQueryFailedLine, stuckLaunchPostFailedLine, stuckLaunchPostLine, stuckLaunchRelaunchingText, type PendingRowComparison, type PendingRowCover, type PendingRowCoverInput, type PendingRowFields, type PendingRowNotCoveredReason, type PendingRowRuleGet, type PendingRowRuleInput, type PendingRowRunPlacement, type PendingRowRunReading, type PendingRowStepThree, type PendingRowStepThreeInput, type PendingRowUndecidedReason, type PendingRowWaitArmed, type StuckLaunchAbortKillAnswer, type StuckLaunchPostAnswer, type StuckLaunchPostEpisodes, type StuckLaunchPosterDeps, type StuckLaunchTextMark } from '../src/pending-row.ts'
 import { describeThrownValue } from '../src/persona-connection-errors.ts'
 import { createPersonaEpisodes, killFailureStoppedRetryText, PERSONA_EPISODE_KIND_STUCK_LAUNCH, type PersonaEpisodes } from '../src/persona-episodes.ts'
 import {
@@ -56,7 +55,6 @@ import type { PersonaTeardownWindowState } from '../src/persona-notifier.ts'
 import { MAX_TIMER_DELAY_MS } from '../src/persona-retry-schedule.ts'
 import { OLD_LIFE_HOLD_CAUSE_START_SWEEP_KILL } from '../src/retired-keys.ts'
 import { decideOwnRowRead, ROW_READ_LAUNCH_START_NOT_RECORDED } from '../src/row-read-rules.ts'
-import { _resetConfigDirFs, _resetFindMissingMemo, _setConfigDirFs, _setFindMissingMemoTtlMs, buildPendingRowRuleDeps, isCscbOwnLaunch, LAUNCH_CALL_END_LAUNCH_TIMEOUT, ownLaunchRecordOf, pendingRowComparisonFor, pendingRowRuleNoEpisodesLine, pendingRowRuleNoEpisodesRelaunchingLine, PERSONA_KILL_STOP_CAUSE_NOT_UP, readPersonaOwnRow, setStuckLaunchEpisodes, type RowPersonaComparison } from '../src/session-manager.ts'
 import {
   UNAVAILABLE_RETRY_AGAIN_ROW_PENDING,
   UNAVAILABLE_RETRY_AGAIN_SEQUENCE_STARTED,
@@ -646,7 +644,7 @@ describe('a configured persona\'s own pending row with no launch start latches t
 
   test.each(OWN_ROWS)('%s', async (_name, row) => {
     const { persona, home } = personaP()
-    expect(decideOwnRowRead(row.decisionInput(persona, home))).toEqual(ROW_READ_LAUNCH_START_NOT_RECORDED)
+    expect(decideOwnRowRead({ ...row.decisionInput(persona, home), launchStartQualified: true })).toEqual(ROW_READ_LAUNCH_START_NOT_RECORDED)
 
     const raw = row.build(persona, home).launch_started_at
     expect(isPendingRowAged(raw, 0, Number.MAX_SAFE_INTEGER)).toBe(false)
@@ -698,6 +696,7 @@ function coverInput(
   const launch = 'launch' in options ? options.launch : SAMPLE_LAUNCH_START_WHOLE
   const [, getRow] = ROW_FORMS.find(([form]) => form === 'get row')!
   return {
+    launchStartQualified: true,
     row: getRow({ state: AGENT_DIRECTOR_PENDING_STATE, launch_started_at: launch }),
     ownConfigured: options.ownConfigured ?? true,
     retired: options.retired ?? NOT_RECORDED,
@@ -2032,7 +2031,7 @@ describe('the pending-row rule on the recovery harness', () => {
     expect(h.controller.isArmed(p)).toBe(false)
     await h.advance(2 * adLaunchBoundMsInEffect())
     await h.settle()
-    expect(row.calls.map((call) => call.verb)).toEqual(['spawn', 'get'])
+    expect(row.calls.map((call) => call.verb)).toEqual(['spawn', 'get', 'get'])
     expect([h.stub.calls.readPaneCalls, h.callTimes('findMissing'), heldPostsOf(h, p)]).toEqual([[], [], []])
   })
 
@@ -2226,7 +2225,7 @@ describe('CSCB\'s own stuck launch at B: the relaunching post, one checked kill,
   ])(', a resumed launch CSCB started, held at an unrecognised prompt, %s: at B one relaunching post, one kill with kill_sent true, the sequence from step 2 (no step-1 kill) and a resume of the same row; nothing counted', async (_label, judgment) => {
     const { h, p, row } = ownStuckLaunchOf({ judgment })
     const launchStart = await launchOwnPending(h, row)
-    expect(h.stub.calls.resumeCalls).toEqual([{ instance_id: row.instanceId }])
+    expect(h.stub.calls.resumeCalls).toEqual([{ instance_id: row.instanceId, delivery: 'busy_send', send_mode: 'steer_turn' }])
 
     const atB = await abortRoundAtB(h, p, row, ABORT_ORIGIN_RETRY)
 
@@ -2236,7 +2235,7 @@ describe('CSCB\'s own stuck launch at B: the relaunching post, one checked kill,
     expect(abortKillLinesOf(h, p)).toEqual([killedLineStart(p, true)])
     // The resume of the same row (its session id kept), and no reuse spawn or delete.
     expect(row.getRow().session_id).toBe(OWN_SESSION_ID)
-    expect(h.stub.calls.resumeCalls).toEqual([{ instance_id: row.instanceId }, { instance_id: row.instanceId }])
+    expect(h.stub.calls.resumeCalls).toEqual([{ instance_id: row.instanceId, delivery: 'busy_send', send_mode: 'steer_turn' }, { instance_id: row.instanceId, delivery: 'busy_send', send_mode: 'steer_turn' }])
     expect([h.reuseSpawns(), h.stub.calls.deleteCalls]).toEqual([[], []])
     expect(relaunchingPostsOf(h, p)).toEqual([relaunchingTextOf(p)])
     expect([heldPostsOf(h, p), otherNoticesOf(h, p), getFailureCount(p)]).toEqual([[], [], 0])
@@ -2617,9 +2616,32 @@ describe('a failed launch\'s pending row, never CSCB\'s own, waited out through 
     expect(recovered.at).toBeLessThan(launchStartMs + adLaunchBoundMsInEffect())
     // The round's lap, run and get read the row missing; then the restart decision's plain spawn collides, its get reads the row and it resumes.
     expect(recovered.verbs.slice(0, LAP_RUN_ROUND.length + 3)).toEqual([...LAP_RUN_ROUND, 'spawn', 'get', 'resume'])
-    expect(h.stub.calls.resumeCalls).toEqual([{ instance_id: row.instanceId }])
+    expect(h.stub.calls.resumeCalls).toEqual([{ instance_id: row.instanceId, delivery: 'busy_send', send_mode: 'steer_turn' }])
     expect([row.getRow().session_id, h.reuseSpawns(), row.callTimes('kill')]).toEqual([OWN_SESSION_ID, [], []])
     expect([heldPostsOf(h, p), relaunchingPostsOf(h, p), getFailureCount(p)]).toEqual([[], [], 0])
     expect(dispatcherBugWordingIn(h)).toEqual([])
+  })
+})
+
+
+describe('own-row qualification cancellation', () => {
+  test.each(['while waiting', 'during the fresh read'] as const)('%s discards the candidate and cancels its timer', async phase => {
+    const clock = createFakeClock(), owner = {}
+    let reads = 0, release: () => void = () => {}
+    const fresh = new Promise<void>(resolve => { release = resolve })
+    const work = qualifyOwnRowRead({ state: 'pending', launch_started_at: undefined }, async () => {
+      reads++
+      await fresh
+      return { state: 'waiting', launch_started_at: undefined }
+    }, { owner, goes: () => true, services: { clock, effectiveWaitMs: () => 1500 } })
+    // Attach the rejection assertion before cancellation can settle the work.
+    const rejected = work.then(() => undefined, error => error)
+    await clock.flush()
+    if (phase === 'during the fresh read') await clock.advance(1500)
+    cancelOwnRowSettles(owner)
+    release()
+    expect(await rejected).toBeInstanceOf(OwnRowSettleCancelled)
+    expect(reads).toBe(phase === 'while waiting' ? 0 : 1)
+    expect(clock.pendingCount()).toBe(0)
   })
 })

@@ -759,6 +759,7 @@ export function killRetryTryLine(
 /** A read's answer, for its line: the state, or the class and the redacted failure. */
 function describeRead(read: KillRetryRead): string {
   switch (read.kind) {
+    case KILL_RETRY_READ_SKIPPED: return 'skipped'
     case KILL_RETRY_READ_STATE:
       return `state=${renderState(read.state)}`
     case KILL_RETRY_READ_NO_ROW:

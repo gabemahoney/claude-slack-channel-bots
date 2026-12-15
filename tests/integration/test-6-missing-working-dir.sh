@@ -95,7 +95,7 @@ import json, sys
 def persona(name, workdir, channel, **extra):
     entry = {
         "name": name,
-        "agent": "claude",
+        "agent": "claude", "agent_delivery": "busy_send",
         "credentials_file": root + "/credentials-" + name + ".json",
         "working_directory": workdir,
         "channels": [{"id": channel, "delivery": "all"}],

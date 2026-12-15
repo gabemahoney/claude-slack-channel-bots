@@ -2,7 +2,8 @@ import { CLAUDE_PROFILE, CODEX_PROFILE } from '../src/agent-profiles.ts'
 import { _resetRunningAgents, observeRunningAgentRow } from '../src/running-agent.ts'
 import { personaInstanceId } from '../src/persona-identity.ts'
 import { cannedGetResult } from './test-helpers/agent-director-stub.ts'
-import { supportedPersonaFor } from './test-helpers/persona-config.ts'
+import { supportedPersonaFor, makeMultiPersonaConfig, makePersonaConfigInput, writeConfigFile } from './test-helpers/persona-config.ts'
+import { isSupportedPersona, loadPersonaConfig, resolvePersonaConfig, type PersonaConfig } from '../src/config.ts'
 /** fault-route admission, startup capture and real SDK disconnect. */
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
@@ -10,7 +11,6 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import ts from 'typescript'
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js'
-import { loadPersonaConfig, resolvePersonaConfig, type PersonaConfig } from '../src/config.ts'
 import { createChannelDeliveryStore } from '../src/channel-delivery.ts'
 import {
   _resetRegistry, createPendingSession, createSessionServer, getPendingSession,
@@ -24,7 +24,6 @@ import { MEMBERSHIP_READINESS_ROUTE } from '../src/channel-membership-readiness.
 import { ABANDON_MESSAGE_ROUTE } from '../src/abandon-message.ts'
 import { assertNoLeak, BOT_TOKEN_PREFIX, fakeToken, sentinelInMessage, writtenFile } from './test-helpers/credentials.ts'
 import { runInFakeHome } from './test-helpers/fake-home-subprocess.ts'
-import { makeMultiPersonaConfig, makePersonaConfigInput, writeConfigFile } from './test-helpers/persona-config.ts'
 import { makeReloadHarness } from './test-helpers/reload-harness.ts'
 import { makeSharedAuthority } from './test-helpers/shared-channels.ts'
 
@@ -198,7 +197,11 @@ describe('production startup gate and transport lifecycle', () => {
   })
   test.each([CLAUDE_PROFILE.agent, CODEX_PROFILE.agent, undefined])('SDK DELETE closes only the selected connection; Running Agent %p selects recovery', async runningAgent => {
     _resetRunningAgents()
-    config.personas[0]!.agent = CODEX_PROFILE.agent
+    // alpha's configured Agent is Codex, built as the loader builds a Codex entry:
+    // flipping a Claude persona's agent would keep its Claude-only agent_delivery,
+    // which a Codex Bot may not name.
+    config = makeMultiPersonaConfig([{ name: 'alpha', agent: CODEX_PROFILE.agent }, { name: 'beta' }], dir)
+    expect(config.personas[0]).not.toHaveProperty('agent_delivery')
     observeRunningAgentRow(config.personas[0]!.key, cannedGetResult({ instance_id: personaInstanceId(config.personas[0]!.key), agent: runningAgent as never }))
     const restarts: Array<[string, string]> = []
     const recover = _buildRestartDisconnectedPersona({

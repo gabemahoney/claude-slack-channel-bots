@@ -67,7 +67,7 @@
 
 import type { WebClient } from '@slack/web-api'
 
-import { isSupportedPersona, type ConfiguredPersona, type Persona } from './config.ts'
+import { isSupportedPersona, isRefusedPersona, type ConfiguredPersona, type Persona } from './config.ts'
 import {
   checkPersonaLocalBringUp,
   checkPersonaWorkingDirectory,
@@ -127,14 +127,10 @@ export interface PersonaConnectDeps {
 /** What the connection seams read about the applied personas. */
 export type AppliedPersonaKeysGetter = () => { personas: readonly ConfiguredPersona[] } | null | undefined
 
-/** Called once by process startup, independently of bring-up pools and retries. */
-export function reportRefusedPersonas(
-  personas: readonly ConfiguredPersona[],
-  log: PersonaDiagnosticLogger,
-  recordError: (kind: string, message: string) => void,
-): void {
+/** Process-start reporting only; retries never call this entry. */
+export function reportRefusedPersonas(personas: readonly ConfiguredPersona[], log: PersonaDiagnosticLogger, recordError: (kind: string, message: string) => void): void {
   for (const persona of personas) {
-    if (isSupportedPersona(persona)) continue
+    if (!isRefusedPersona(persona)) continue
     log(personaAgentRefusedLogLine(persona.refusal.message))
     recordError(PERSONA_AGENT_REFUSED, persona.refusal.message)
   }
@@ -256,7 +252,7 @@ export function isPersonaClientServing(status: PersonaConnectionStatus | undefin
 
 /** Whether `key` is an applied persona's key right now. */
 function isApplied(getPersonaConfig: AppliedPersonaKeysGetter, key: string): boolean {
-  return getPersonaConfig()?.personas.some((p) => p.key === key && isSupportedPersona(p)) ?? false
+  try { return getPersonaConfig()?.personas.some((p) => p.key === key && isSupportedPersona(p)) ?? false } catch { return false }
 }
 
 /**
@@ -299,8 +295,10 @@ export function createPersonaIdentityLookup(
  * notices; a no-op when none are held. Other statuses do
  * nothing. Returns the flush promise, which never rejects.
  */
-export function createPersonaUpFlushListener(notifier: Pick<PersonaNotifier, 'flush'>): PersonaStatusListener {
-  return (key, status) => (status.state === 'up' ? notifier.flush(key) : undefined)
+export function createPersonaUpFlushListener(notifier: Pick<PersonaNotifier, 'flush'>, isEligible: (key: string) => boolean = () => true): PersonaStatusListener {
+  return (key, status) => {
+    try { if (status.state === 'up' && isEligible(key)) return notifier.flush(key) } catch { /* eligibility fails closed */ }
+  }
 }
 
 /**
@@ -375,10 +373,13 @@ function isPersonaUpGiven(
   outcomes: PersonaUpQuery | undefined,
 ): boolean {
   return (
-    (outcomes?.isEligible?.(key) ?? true) &&
-    isPersonaClientServing(status) &&
+    personaServiceEligible(key, outcomes) && isPersonaClientServing(status) &&
     (outcomes === undefined || (outcomes.isUp(key) && isPersonaApplied(key, outcomes)))
   )
+}
+
+function personaServiceEligible(key: string, outcomes: PersonaUpQuery | undefined): boolean {
+  try { return outcomes?.isEligible?.(key) ?? true } catch { return false }
 }
 
 /** Whether `key` is in the applied set per `outcomes.isApplied`; every key is, without the query. */
@@ -427,6 +428,7 @@ export function createPersonaRelaunchGate(
 ): (key: string) => boolean {
   const lastLogged = new Map<string, string>()
   return (key) => {
+    if (isPersonaApplied(key, outcomes) && !personaServiceEligible(key, outcomes)) return false
     // The up predicate's check, over the one status read; the status is
     // reused below only to word the refusal line.
     const status = connections.status(key)

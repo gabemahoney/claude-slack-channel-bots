@@ -1,5 +1,8 @@
 #!/usr/bin/env bun
-import { createAdInputHoldStore, createAdInputHoldIo } from './ad-input-holds.ts'
+import { qualifyPersonaOwnRowRead, ownRowObservationAt } from './session-manager.ts'
+import { OwnRowSettleCancelled, closeOwnRowReads } from './own-row-settle.ts'
+import { openBusySendTimingStore, setBusySendTimingStore, launchedBusySendTiming } from './busy-send-timing.ts'
+import { createAdInputHoldStore, createAdInputHoldIo, type AdInputHoldStore } from './ad-input-holds.ts'
 import { clearDeliveredInputHold } from './ad-input-custody.ts'
 import { noteMcpConnected, forgetMcpDeliveryState, clearMcpDeliveryState, hasDeliveryReceiptSinceMcpConnected } from './mcp-delivery-state.ts'
 import { runningAgentProfileOf } from './running-agent.ts'
@@ -71,7 +74,7 @@ import { scrubProcessEnv } from './child-env.ts'
 import type { Client } from 'agent-director'
 import { createDeliveryEngines, createDeliveryLifecycle, mayScheduleMcpReconnect, ownsMcpReconnect, retireProfileSkippedReconnect, type McpReconnectOwnership, type DeliveryEngines, type DeliveryLifecycle, type DeliveryEngineEvent } from './delivery-engine.ts'
 import { createDeliveryAdScope } from './delivery-ad-scope.ts'
-import { buildCoveredDeliveryBlockedNotice } from './covered-delivery.ts'
+import { buildCoveredDeliveryBlockedNotice, buildCoveredOrderBreakNotice } from './covered-delivery.ts'
 import { setDeliveryLifecycle, getDeliveryLifecycle, setDeliveryPersonaLookup, inspectPersonaUpgrade, isTagUpgradePending, hasNotConnectedEpisode, applyDeliveryOwnRowRead, handleDeliveryKeyError, handleDeliveryReadError, recoverDeliveryGone, refreshDeliveryTranscript } from './session-manager.ts'
 import type { WebClient } from '@slack/web-api'
 import { join, resolve } from 'path'
@@ -85,6 +88,7 @@ import {
   resolveServerConfigPath,
   resolveServerStateDir,
   type Persona,
+  type ConfiguredPersona,
   isSupportedPersona,
   isRefusedPersona,
   type PersonaConfig,
@@ -159,6 +163,7 @@ import {
   setConfigDirUnresolvableHook,
   setConfiguredPersonaQuery,
   setPersonaEligibilityQuery,
+  personaServiceEligibility,
   setConflictLatch,
   setInvalidFlagsHold,
   setLiveRowSequenceRegistry,
@@ -328,6 +333,7 @@ import {
   createUnavailableRetryController,
   holdsLatchRecheckPermit,
   isInsideTimerRetry,
+  ownRowRetryReadGoes,
   runDetachedRecoveryAttempt,
   runOutsideAttempts,
   UNAVAILABLE_RETRY_CAUSE_ENVIRONMENT,
@@ -379,6 +385,10 @@ import {
   removePendingSession,
   getAllPendingSessions,
   closePendingSession,
+  completePendingSessionMapping,
+  refusePendingSessionMapping,
+  refuseAllPendingSessionMappings,
+  drainPendingSessionResponses,
   type ClosePendingSessionDeps,
   type SessionToolDeps,
   type SessionEntry,
@@ -1012,13 +1022,14 @@ function initPendingSession(personaHeader: string | null): { pendingId: string; 
     onsessioninitialized: (_mcpSessionId) => {
       // Transport-level init. Identity admission happens via server.oninitialized.
     },
-    onsessionclosed: (mcpSessionId) => {
+    onsessionclosed: async (mcpSessionId) => {
       stopSseKeepAlive(transport)
       // Session closed — clean up pending or registered state
       const pending = getPendingSession(mcpSessionId)
       if (pending) {
         removePendingSession(mcpSessionId)
         console.error(`[slack] Session disconnected: pending (not yet matched to a persona)`)
+        await closePendingSession(mcpSessionId, transport, pendingSessionCloseDeps)
         return
       }
       const key = unregisterByMcpSessionId(mcpSessionId)
@@ -1050,9 +1061,9 @@ function initPendingSession(personaHeader: string | null): { pendingId: string; 
   createPendingSession(pendingId, transport, server, entryStub)
 
   // Wire server to transport
-  server.connect(transport).catch((err) => {
+  server.connect(transport).catch(async (err) => {
     console.error(`[slack] Error connecting MCP server for pending session "${pendingId}":`, err)
-    removePendingSession(pendingId)
+    await closePendingSession(pendingId, transport, pendingSessionCloseDeps)
   })
 
   return { pendingId, transport }
@@ -1098,104 +1109,149 @@ const pendingSessionCloseDeps: ClosePendingSessionDeps<WebStandardStreamableHTTP
   stopKeepAlive: stopSseKeepAlive,
 }
 
-async function handleInitialized(
-  pendingId: string,
-  server: import('@modelcontextprotocol/sdk/server/index.js').Server,
-  personaHeader: string | null,
-  startingLives: ReadonlyMap<string, string | undefined>,
-): Promise<void> {
-  // Keep the exact pending entry across any roots awaits and check it before promotion.
-  const pendingEntry = getPendingSession(pendingId)
-  if (!pendingEntry) {
-    console.error(`[slack] Pending session "${pendingId}" disappeared before roots resolution`)
-    return
-  }
+export interface HandleInitializedDeps {
+  /** Applied configuration and authority facts, read where the initialization flow needs them. */
+  getPersonas(): readonly ConfiguredPersona[]
+  getIncarnation(key: string): string | undefined
+  isRetiring(key: string): boolean | undefined
+  /** Live shutdown query, checked after waits and before promotion. */
+  isShuttingDown(): boolean
+  /** Transport adapters; production keeps the existing SSE and SDK roots-request timeouts. */
+  waitForSseStream: typeof waitForSseStream
+  listRoots(server: Pick<import('@modelcontextprotocol/sdk/server/index.js').Server, 'listRoots'>): Promise<{ roots: { uri: string }[] }>
+  /** Roots admission over the live up predicate and old-life directory hold. */
+  decideSessionAdmission: (identity: SessionAdmissionIdentity, personas: readonly ConfiguredPersona[]) => ReturnType<typeof decideSessionAdmission>
+  getPendingSession: typeof getPendingSession
+  closePendingSession(pendingId: string, transport: WebStandardStreamableHTTPServerTransport): Promise<void>
+  getSessionByPersona: typeof getSessionByPersona
+  registerSession: typeof registerSession
+  forgetNotConnectedEpisode: typeof forgetNotConnectedEpisode
+  registerMcpSessionId: typeof registerMcpSessionId
+  /** Defaults are the real registry/restart functions, including in seam callers. */
+  completePendingSessionMapping?: typeof completePendingSessionMapping
+  refusePendingSessionMapping?: typeof refusePendingSessionMapping
+  cancelRestartTimer?: typeof cancelRestartTimer
+  noteMcpConnected?: typeof noteMcpConnected
+  log(...values: unknown[]): void
+}
 
-  const choice = choosePendingSessionIdentity(personaHeader)
-  let identity: SessionAdmissionIdentity
-  if (choice.kind === 'header') {
-    identity = choice
-  } else {
-    // Roots require a GET SSE stream; header identity requires neither.
-    const sseReady = await waitForSseStream(pendingEntry.transport)
-    if (!sseReady) {
-      console.error(`[slack] Timed out waiting for SSE stream from session "${pendingId}" — disconnecting`)
-      await closePendingSession(pendingId, pendingEntry.transport, pendingSessionCloseDeps)
+/**
+ * Initialization orchestration over injected transport, admission and registry
+ * operations. The production binding below reads its holders at call time.
+ * Only the synchronous promotion commit releases held tools; every other
+ * ending refuses its gate before closing the transport.
+ * @internal
+ */
+export function _buildHandleInitialized(
+  deps: HandleInitializedDeps,
+): (pendingId: string, server: Pick<import('@modelcontextprotocol/sdk/server/index.js').Server, 'listRoots'>, personaHeader?: string | null, initialLives?: ReadonlyMap<string, string | undefined>) => Promise<void> {
+  const completeMapping = deps.completePendingSessionMapping ?? completePendingSessionMapping
+  const refuseMapping = deps.refusePendingSessionMapping ?? refusePendingSessionMapping
+  const cancelRestart = deps.cancelRestartTimer ?? cancelRestartTimer
+  return async (pendingId, server, personaHeader = null, initialLives) => {
+    const pendingEntry = deps.getPendingSession(pendingId)
+    if (!pendingEntry) {
+      deps.log(`[slack] Pending session "${pendingId}" disappeared before roots resolution`)
       return
     }
-
-    let roots: { uri: string }[]
-
+    const current = () => !deps.isShuttingDown() && deps.getPendingSession(pendingId) === pendingEntry &&
+      pendingEntry.stub?.connected !== false
+    let committed = false
     try {
-      const result = await server.listRoots()
-      roots = result.roots
-    } catch (err) {
-      console.error(`[slack] roots/list failed for pending session "${pendingId}":`, err)
-      const pending = getPendingSession(pendingId)
-      if (pending) await closePendingSession(pendingId, pending.transport, pendingSessionCloseDeps)
-      return
-    }
+      const startingLives = initialLives ?? new Map(deps.getPersonas().map(persona =>
+        [persona.key, deps.getIncarnation(persona.key)]))
+      if (!current()) return
 
-    if (!roots.length) {
-      console.error(`[slack] Pending session "${pendingId}" reported no roots — disconnecting`)
-      const pending = getPendingSession(pendingId)
-      if (pending) await closePendingSession(pendingId, pending.transport, pendingSessionCloseDeps)
-      return
-    }
+      const choice = choosePendingSessionIdentity(personaHeader)
+      let identity: SessionAdmissionIdentity
+      if (choice.kind === 'header') {
+        identity = choice
+      } else {
+        // Only roots identity waits for SSE and asks for roots.
+        const sseReady = await deps.waitForSseStream(pendingEntry.transport)
+        if (!sseReady) {
+          deps.log(`[slack] Timed out waiting for SSE stream from session "${pendingId}" — disconnecting`)
+          return
+        }
+        if (!current()) return
+        let roots: { uri: string }[]
+        try { roots = (await deps.listRoots(server)).roots }
+        catch (err) {
+          deps.log(`[slack] roots/list failed for pending session "${pendingId}":`, err)
+          return
+        }
+        if (!current()) return
+        if (!roots.length) {
+          deps.log(`[slack] Pending session "${pendingId}" reported no roots — disconnecting`)
+          return
+        }
+        identity = { kind: 'roots', rootsPath: resolve(expandTilde(fileURLToPath(roots[0]!.uri))) }
+      }
+      const admission = deps.decideSessionAdmission(identity, deps.getPersonas())
+      if (admission.kind !== 'admitted') {
+        if (admission.kind === 'unmatched' && identity.kind === 'roots') {
+          deps.log(`[slack] Session connected with CWD "${resolveRealPath(identity.rootsPath)}" — no matching persona`)
+        }
+        return
+      }
 
-    // fileURLToPath decodes the first root, retaining the existing tilde/path rules.
-    const rawCwd = fileURLToPath(roots[0].uri)
-    const rootsPath = resolve(expandTilde(rawCwd))
-    identity = { kind: 'roots', rootsPath }
+      const { persona } = admission
+      const realCwd = resolveRealPath(identity.kind === 'header' ? persona.working_directory : identity.rootsPath)
+      const incarnation = deps.getIncarnation(persona.key)
+      if (!incarnation || startingLives.get(persona.key) !== incarnation || deps.isRetiring(persona.key) || !current()) return
+      const ref = renderPersonaRef(persona.name, persona.key)
+      const existingSession = deps.getSessionByPersona(persona.key)
+
+      // No await in this commit: tools wake only after routing and restart
+      // state both refer to this newly registered session.
+      const entry = deps.registerSession(realCwd, persona.key, pendingId, undefined, incarnation)
+      ;(deps.noteMcpConnected ?? noteMcpConnected)(persona.key)
+      deps.forgetNotConnectedEpisode(persona.key)
+      deps.registerMcpSessionId(pendingId, persona.key)
+      cancelRestart(persona.key, { reason: 'session-connected' })
+      if (!completeMapping(pendingEntry, entry)) return
+      committed = true
+
+      if (existingSession) {
+        deps.log(`[slack] Session replaced existing connection for persona ${ref}`)
+      }
+      deps.log(`[slack] Session connected: persona ${ref} cwd="${realCwd}"`)
+    } finally {
+      // Includes malformed roots, thrown admission/registration dependencies,
+      // shutdown and a pending entry closed or replaced during either await.
+      if (!committed) {
+        refuseMapping(pendingEntry)
+        await deps.closePendingSession(pendingId, pendingEntry.transport)
+      }
+    }
   }
+}
 
-  // Both identities share the held-directory and supported/up decision.
-  // The hold set is read at call time; before main() installs it nothing is held.
-  // A refused session is disconnected like an unmatched one; the persona's
-  // registered session, if any, is left as it is.
-  const admission = decideSessionAdmission(identity, personaConfig?.personas ?? [], {
+/** The initialization handler used by every production session's oninitialized callback. */
+const handleInitialized = _buildHandleInitialized({
+  getPersonas: () => personaConfig?.personas ?? [],
+  getIncarnation: key => channelDeliveryStore?.authority.incarnation(key),
+  isRetiring: key => channelDeliveryStore?.isRetiring(key),
+  isShuttingDown: () => shuttingDown,
+  waitForSseStream,
+  listRoots: server => server.listRoots(),
+  decideSessionAdmission: (identity, personas) => decideSessionAdmission(identity, personas, {
     isPersonaUp,
     describeNotUp: describePersonaNotUpByKey,
     log: (line) => console.error(line),
     heldDirectory: oldLifeHeldDirectory,
-  })
-
-  if (admission.kind !== 'admitted') {
-    if (admission.kind === 'unmatched' && identity.kind === 'roots') {
-      const realCwd = resolveRealPath(identity.rootsPath)
-      console.error(`[slack] Session connected with CWD "${realCwd}" — no matching persona`)
-    }
-    const pending = getPendingSession(pendingId)
-    if (pending) await closePendingSession(pendingId, pending.transport, pendingSessionCloseDeps)
-    return
-  }
-
-  const { persona } = admission
-  if (getPendingSession(pendingId) !== pendingEntry) return
-  const incarnation = channelDeliveryStore?.authority.incarnation(persona.key)
-  if (!incarnation || startingLives.get(persona.key) !== incarnation || channelDeliveryStore?.isRetiring(persona.key)) {
-    await closePendingSession(pendingId, pendingEntry.transport, pendingSessionCloseDeps)
-    return
-  }
-  // Header identity records the configured directory, never an observed client cwd.
-  const realCwd = resolveRealPath(identity.kind === 'header' ? persona.working_directory : identity.rootsPath)
-  const ref = renderPersonaRef(persona.name, persona.key)
-  const existingSession = getSessionByPersona(persona.key)
-
-  // Promote pending → registered (removes from pendingSessionMap internally;
-  // the pending stub becomes the registered entry).
-  registerSession(realCwd, persona.key, pendingId, undefined, incarnation)
-  noteMcpConnected(persona.key)
-  forgetNotConnectedEpisode(persona.key)
-
-  // Register MCP session ID for future HTTP request routing
-  registerMcpSessionId(pendingId, persona.key)
-
-  if (existingSession) {
-    console.error(`[slack] Session replaced existing connection for persona ${ref}`)
-  }
-  console.error(`[slack] Session connected: persona ${ref} cwd="${realCwd}"`)
-}
+  }),
+  getPendingSession,
+  closePendingSession: (pendingId, transport) => closePendingSession(pendingId, transport, pendingSessionCloseDeps),
+  getSessionByPersona,
+  registerSession,
+  forgetNotConnectedEpisode,
+  registerMcpSessionId,
+  completePendingSessionMapping,
+  refusePendingSessionMapping,
+  cancelRestartTimer,
+  log: (...values) => console.error(...values),
+})
 
 // ---------------------------------------------------------------------------
 // Inbound delivery per persona
@@ -1254,10 +1310,10 @@ function dispatchThreadMemoryReport(value: BufferedThreadMemoryEvent): void {
     }
   } catch { /* reporting must not reach a store or skip its retry consumer */ }
 }
-function threadMemoryEligible(key: string): boolean {
-  return !personaConfig?.personas.some(persona => persona.key === key && isRefusedPersona(persona))
-}
 /** The existing lifecycle window fences old events as well as armed work. */
+function threadMemoryEligible(key: string): boolean {
+  return !personaConfig?.personas.some(p => p.key === key && isRefusedPersona(p))
+}
 function threadMemoryWorkAllowed(key: string): boolean {
   return !shuttingDown && !personaEpisodes?.isClosed() && (personaEpisodes?.teardownWindowState(key) ?? 'none') === 'none' &&
     threadMemoryEligible(key)
@@ -1621,6 +1677,7 @@ let cronScheduler: CronScheduler | null = null
 async function shutdown(reason: string, exitCode = 0): Promise<void> {
   if (shuttingDown) return
   shuttingDown = true
+  refuseAllPendingSessionMappings()
   // No new message read or intake from here; an intake already started is
   // awaited below, before preparation and the queue stop.
   const reactHandoffDrained = reactHandoff?.stop()
@@ -1653,6 +1710,7 @@ async function shutdown(reason: string, exitCode = 0): Promise<void> {
   // every latched persona's re-check timer stops and none is
   // armed again, so no re-check round is due after this; a round already in
   // its turn finishes and schedules nothing. Before the client is released.
+  closeOwnRowReads()
   latchRecheckTimers?.stopAll()
   // every persona's notice episodes end silently, which
   // cancels every tmux-unresponsive alert check and ends every
@@ -1678,6 +1736,7 @@ async function shutdown(reason: string, exitCode = 0): Promise<void> {
 
   console.error(`[slack] Shutting down: ${reason}`)
 
+  await drainPendingSessionResponses()
   if (httpServer) {
     console.error('[slack] Stopping HTTP server')
     httpServer.stop(true)
@@ -1687,6 +1746,7 @@ async function shutdown(reason: string, exitCode = 0): Promise<void> {
   // finish fixation and drain the shared writers after every
   // synchronous stop above, before closing the transports and clients.
   const remindersStopping = replyReminders?.stop()
+  deliveryReporting?.stop()
   const deliveryStopping = deliveryEngines?.stop()
   clearMcpDeliveryState()
   memoryHolds?.stop()
@@ -1920,8 +1980,14 @@ export function _buildIsSessionAliveAdapter(
     if (!persona) return LIVENESS_READING_DEAD
     if (!isSupportedPersona(persona)) return LIVENESS_READING_UNKNOWN
     const instance_id = personaInstanceId(key)
+    const at = ownRowObservationAt(key, { ...LIVENESS_STATUS_SITE, actGoes: () => getPersonaConfig()?.personas.some(p => p.key === key && isSupportedPersona(p)) === true })
     try {
-      const r = await getClient().status({ instance_id })
+      at.readOwnership!.check()
+      const client = getClient()
+      const read = () => client.status({ instance_id })
+      const readSettleEvidence = () => client.get({ instance_id })
+      const r = await qualifyPersonaOwnRowRead(key, await read(), read, at, readSettleEvidence)
+      at.readOwnership!.check()
       if (!getPersonaConfig()?.personas.some(p => p.key === key && isSupportedPersona(p))) return LIVENESS_READING_UNKNOWN
       // a `status` is not tmux-touching, so its success never
       // clears `tmux-unavailable`. It reads agent-director's store, so it
@@ -1932,13 +1998,14 @@ export function _buildIsSessionAliveAdapter(
       // latched the persona reads `unknown`. the same step
       // ends an old-life hold on cscb_<key> when the row reads `ended` or
       // `missing`; a live reading, `pending` included, keeps it.
-      if (applyOwnRowStatusStep(key, { result: r }, LIVENESS_STATUS_SITE)) return livenessLatchedReading()
+      if (applyOwnRowStatusStep(key, { result: r }, at)) return livenessLatchedReading()
       const reading = livenessReadingForStatus(r)
       if (reading.kind === LIVENESS_UNKNOWN) {
         console.error(`[slack] isSessionAlive: status answered a state CSCB does not know for persona=${key} — read as unknown, not dead`)
       }
       return reading
     } catch (err) {
+      if (err instanceof OwnRowSettleCancelled || !at.readOwnership!.current()) return LIVENESS_READING_UNKNOWN
       if (!getPersonaConfig()?.personas.some(p => p.key === key && isSupportedPersona(p))) return LIVENESS_READING_UNKNOWN
       // inside a restart run (a recovery attempt) a status
       // error arms the persona's retry timer, whatever the reading below.
@@ -1952,7 +2019,7 @@ export function _buildIsSessionAliveAdapter(
       // (the own-row `status` step) and reads `unknown`, never `dead`.
       // the same step ends an old-life hold on cscb_<key> on
       // `ErrSpawnNotFound` (no row); any other error keeps it.
-      if (applyOwnRowStatusStep(key, { thrown: err }, LIVENESS_STATUS_SITE)) return livenessLatchedReading()
+      if (applyOwnRowStatusStep(key, { thrown: err }, at)) return livenessLatchedReading()
       return statusErrorReading(key, err)
     }
   }
@@ -2147,13 +2214,15 @@ export function _buildReconnectSessionAdapter(
   options: { noNotice?: boolean } = {},
 ):(key: string) => Promise<'success' | ReconnectEscalateDead | 'transient' | 'pending' | 'profile-skipped'> {
   // `key` is the persona key.
-  const run = async (key: string, deferMcpReconnect: () => void, ownership: McpReconnectOwnership): Promise<'success' | ReconnectEscalateDead | 'transient' | 'pending' | 'retry-disabled' | 'profile-skipped'> => {
+  const run = async (key: string, deferMcpReconnect: () => void, ownership: McpReconnectOwnership): Promise<'success' | ReconnectEscalateDead | 'transient' | 'pending' | 'retry-disabled' | 'profile-skipped' | 'confirmation-cancelled'> => {
     const life = ownership.life
     const ownsReconnect = () => ownsMcpReconnect(getDeliveryLifecycle(), key, ownership)
+    if (!ownRowRetryReadGoes(key)) return 'confirmation-cancelled'
     if (!ownsReconnect()) return 'transient'
     if (stopExpiredCoveredReconnect(key)) return 'retry-disabled'
     prepareSubmissionInput(key)
     const upgrade = await inspectPersonaUpgrade(key, getPersona?.(key) ?? appliedPersona(key))
+    if (!ownRowRetryReadGoes(key)) return 'confirmation-cancelled'
     if (!ownsReconnect()) return 'transient'
     if (upgrade !== 'current') {
       // The inspection's refusal/replacement retains its own outcome and retry
@@ -2164,28 +2233,39 @@ export function _buildReconnectSessionAdapter(
     if (getSessionByPersona(key)?.connected === true && !life?.reconnectInput(key) && !life?.inputHeld(key) && !life?.coveredReconnect(key) && !life?.coveredReconnectRun(key)) { life?.clearDeferred(key); return 'success' }
     if (life?.owner(key) !== undefined && life.owner(key) !== 'free') { deferMcpReconnect(); return 'transient' }
     if (life && !await life.recoverBeforeReconnect(key)) { deferMcpReconnect(); return 'transient' }
+    if (!ownRowRetryReadGoes(key)) return 'confirmation-cancelled'
     if (!ownsReconnect()) return 'transient'
     let state: string
     // a `pending` row's raw launch start, for `deferPendingRow`.
     let launchStartedAt: string | undefined
+    const at = ownRowObservationAt(key, RECONNECT_STATUS_SITE)
     try {
+      at.readOwnership!.check()
       const instance_id = personaInstanceId(key)
-      const st = await withOutageDetection(key, undefined, 'status', (client) =>
-        client.status({ instance_id }),
-      )
+      let readClient: ReturnType<typeof getClient> | undefined
+      const read = () => withOutageDetection(key, undefined, 'status', (client) => {
+        readClient = client
+        return client.status({ instance_id })
+      }, { ...(readClient ? { client: readClient } : {}), isShuttingDown: () => !at.readOwnership!.current() })
+      const readSettleEvidence = () => withOutageDetection(key, undefined, 'get', client => client.get({ instance_id }), {
+        client: readClient, isShuttingDown: () => !at.readOwnership!.current(),
+      })
+      const st = await qualifyPersonaOwnRowRead(key, await read(), read, at, readSettleEvidence)
+      at.readOwnership!.check()
       // the own-row rules over this answer; a read that
       // latched the persona types nothing. the same step ends
       // an old-life hold on cscb_<key> when the row reads `ended` or
       // `missing`; a live reading, `pending` included, keeps it.
-      if (applyOwnRowStatusStep(key, { result: st }, RECONNECT_STATUS_SITE)) return reconnectLatchedByRead()
+      if (applyOwnRowStatusStep(key, { result: st }, at)) return reconnectLatchedByRead()
       state = st.state
       launchStartedAt = pendingLaunchStartOf(st)
     } catch (err) {
+      if (err instanceof OwnRowSettleCancelled || !at.readOwnership!.current()) return 'transient'
       // an UNUSABLE NAME answer latches the persona
       // (the own-row `status` step); nothing is typed. the
       // same step ends an old-life hold on cscb_<key> on `ErrSpawnNotFound`
       // (no row); any other error keeps it.
-      if (applyOwnRowStatusStep(key, { thrown: err }, RECONNECT_STATUS_SITE)) return reconnectLatchedByRead()
+      if (applyOwnRowStatusStep(key, { thrown: err }, at)) return reconnectLatchedByRead()
       // nothing is known about the session, so nothing is typed.
       console.error(reconnectStatusCheckFailedLine(key, describeAdFailureForLog(err)))
       return 'transient'
@@ -2267,7 +2347,9 @@ export function _buildReconnectSessionAdapter(
     if (!ownsReconnect()) return 'transient'
     const result = await reconnectMcpWithCause(key, latchRowStateRead(state), undefined, { ownership })
     if (result.outcome === 'profile-skipped') return 'profile-skipped'
+    if (!ownRowRetryReadGoes(key)) return 'confirmation-cancelled'
     if (result.outcome === 'ok') return 'success'
+    if (result.outcome === 'connection-unconfirmed') return result.cancelled ? 'confirmation-cancelled' : 'transient'
     if (result.outcome === 'transient' && result.retryDisabled) return 'retry-disabled'
     if (result.outcome === 'dead-session') {
       // trigger the internal memoized findMissing sweep before
@@ -2290,6 +2372,7 @@ export function _buildReconnectSessionAdapter(
       // so no re-probe, kill or relaunch follows.
       const verdict = escalateDeadVerdictOfCause(result.deadCause)
       const sweep = await sweepDeadTmuxChannelWithCause(key, verdict)
+      if (!ownRowRetryReadGoes(key)) return 'confirmation-cancelled'
       if (sweep.refused) return 'transient'
       // the answer carries the verdict swept with;
       // only `dead-session` (`tmux-gone`) is dead evidence. A refusal as not
@@ -2301,6 +2384,7 @@ export function _buildReconnectSessionAdapter(
     return 'transient'
   }
   return async key => {
+    if (!ownRowRetryReadGoes(key)) return 'transient'
     const life = getDeliveryLifecycle(), request = life?.coveredReconnect(key), runBefore = life?.coveredReconnectRun(key)
     const ownership = { life, request, run: runBefore }
     // Every deferral, including those after run's awaits, belongs to these
@@ -2311,6 +2395,7 @@ export function _buildReconnectSessionAdapter(
     }
     if (mayScheduleMcpReconnect(life, key, request, runBefore) && life?.deferred(key)) life.defer(key)
     const result = await run(key, deferMcpReconnect, ownership)
+    if (!ownRowRetryReadGoes(key) || result === 'confirmation-cancelled') return 'transient'
     if (!ownsMcpReconnect(getDeliveryLifecycle(), key, ownership)) return result === 'retry-disabled' ? 'transient' : result
     if (result === 'profile-skipped') { retireProfileSkippedReconnect(life, key, request, runBefore); return result }
     if (result === 'retry-disabled') { if (!life?.coveredReconnect(key) && !life?.coveredReconnectRun(key)) life?.clearDeferred(key); return 'transient' }
@@ -2601,6 +2686,7 @@ async function promptRowReconnectVerdict(
     lastRead: latchRowStateRead(state),
     site: PROMPT_ROW_PANE_READ_SITE,
   })
+  if (!ownRowRetryReadGoes(key)) return 'transient'
   if (!ownsMcpReconnect(getDeliveryLifecycle(), key, ownership) || read.kind === 'skipped') return 'transient'
   if (read.kind === PANE_READ_LATCHED) {
     console.error(promptRowLatchedLine(key, state))
@@ -2660,6 +2746,7 @@ async function promptRowDeferral(
   const profile = runningAgentProfileOf(key)
   if (!profile || profile.recoversOwnMcpSession) return 'profile-skipped'
   const deferral = await checkPromptRowDeferral(key, state)
+  if (!ownRowRetryReadGoes(key)) return 'transient'
   if (!ownsMcpReconnect(getDeliveryLifecycle(), key, ownership)) return 'transient'
   if (deferral === 'escalate') return escalateDeadWith(DEAD_SESSION_CAUSE_ROW_READ_FINISHED)
   if (deferral === 'refused') return 'transient'
@@ -2940,6 +3027,7 @@ async function escalateRowWithNoPane(
   verdict: EscalateDeadVerdict,
   latchedNow: () => boolean,
 ): Promise<ReconnectEscalateDead | 'transient'> {
+  if (!ownRowRetryReadGoes(key)) return 'transient'
   if (latchedNow()) return 'transient'
   const sweep = await sweepDeadTmuxChannelWithCause(key, verdict)
   return sweep.refused ? 'transient' : escalateDeadWith(verdict)
@@ -2960,6 +3048,37 @@ async function escalateRowWithNoPane(
 // server calls roots/list and matches the CWD, by real path, to the working
 // directory of exactly one applied persona.
 // ---------------------------------------------------------------------------
+
+export interface InputHoldLoaderDeps {
+  getAppliedPersona: (key: string) => Persona | undefined
+  inputHolds: AdInputHoldStore
+  deliveryQueue: ReplyReminderQueue
+  deliveryLifecycle: Pick<DeliveryLifecycle, 'rememberReconnectInput' | 'holdInput'>
+  noticeEpisodes: Pick<PersonaEpisodes, 'begin' | 'post'>
+}
+
+/** Build the production startup/bring-up loader without reading or changing any hold until called. */
+export function createInputHoldLoader({ getAppliedPersona, inputHolds, deliveryQueue, deliveryLifecycle, noticeEpisodes }: InputHoldLoaderDeps): (key: string) => void {
+  const loadedInputKeys = new Set<string>()
+  const loadInputHold = (key: string): void => {
+    if (!getAppliedPersona(key) || loadedInputKeys.has(key)) return
+    const loaded = inputHolds.load(key)
+    // A crash intent alone restores the pre-hold startup path. Remove it
+    // before either writer starts; a failed durable removal remains blocked.
+    if (loaded.kind === 'record' && ['text-intent', 'enter-intent'].includes(loaded.record.step)) inputHolds.clear(key, loaded.record.revision)
+    clearDeliveredInputHold(deliveryQueue!, inputHolds, key)
+    const reading = inputHolds.get(key)
+    loadedInputKeys.add(key)
+    if (reading.kind === 'record' && reading.record.step === 'text-ready') {
+      deliveryLifecycle!.rememberReconnectInput(key, { session: reading.record.binding.sessionId, launchStartedAt: reading.record.binding.launchStartedAt })
+    } else if (reading.kind === 'blocked' || (reading.kind === 'record' && reading.record.step === 'uncertain')) {
+      deliveryLifecycle!.holdInput(key)
+      noticeEpisodes.begin(key, 'ad-input-unconfirmed')
+      noticeEpisodes.post(key, 'ad-input-unconfirmed', buildAdInputHoldNotice(getAppliedPersona(key) ?? { key }, inputHolds.path(key)))
+    }
+  }
+  return loadInputHold
+}
 
 export async function main(): Promise<void> {
   // Bugs the state directory's default sits outside ~/.claude
@@ -3295,7 +3414,7 @@ export async function main(): Promise<void> {
     // set, once the last-applied rewrite has succeeded.
     oldLifeHolds,
     // A retired key's react hand-off is cancelled first, as at persona teardown.
-    stopDelivery: async (key) => { reactHandoff?.forget(key); const stopping = deliveryEngines?.forget(key); deliveryLifecycle?.forget(key); const remindersStopping = replyReminders?.forget(key); await Promise.all([stopping, remindersStopping]) },
+    stopDelivery: async (key) => { reactHandoff?.forget(key); const stopping = deliveryEngines?.forget(key); deliveryReporting?.forget(key); deliveryLifecycle?.forget(key); const remindersStopping = replyReminders?.forget(key); await Promise.all([stopping, remindersStopping]) },
     // Confirmed apply step 1 marks retiring keys through the shared-authority
     // adapter; the reviewed authority transaction applies choice changes.
     // Read the holder at call time. Applying before it is bound is unexpected
@@ -3379,7 +3498,7 @@ export async function main(): Promise<void> {
   const start = reload.resolveStart()
   if (start.kind === 'refused') process.exit(1)
   personaConfig = start.config
-  setPersonaEligibilityQuery(key => !personaConfig?.personas.some(persona => persona.key === key && isRefusedPersona(persona)))
+  setPersonaEligibilityQuery(personaServiceEligibility(key => getAppliedPersona(key) !== undefined, key => personaConfig?.personas.some(persona => persona.key === key) ?? false))
   reportRefusedPersonas(personaConfig.personas, line => console.error(line), recordStartupError)
   threadMemory.readAtStart()
   await threadMemorySeal.loadAtStart(threadMemory.journalFacts())
@@ -3648,6 +3767,7 @@ export async function main(): Promise<void> {
   // bound below), and shutdown() stops every timer. The health tick is not
   // handed it.
   const latchRecheck = buildLatchRecheck({
+    wakeDelivery: key => deliveryQueueWake.wake(key),
     latch: conflictLatch,
     clock: SYSTEM_PERSONA_CONNECTION_CLOCK,
     intervalMs: testTimers.latchRecheckIntervalMs,
@@ -4022,7 +4142,7 @@ export async function main(): Promise<void> {
     }),
     stuckAfterMs: testTimers.deliveryStuckAfterMs,
     log: line => console.error(line),
-    notify: (key, text) => personaNotifier.notify(key, text),
+    notify: (key, text, options) => personaNotifier.notify(key, text, options),
     queued: createQueuedAckCallback({ getReaction: key => stageReactionOf(key, 'queued_ack_reaction'), clientFor, queue: deliveryQueue! }),
     delivered: createDeliveryAckCallback({ getReaction: key => stageReactionOf(key, 'ack_reaction'), clientFor, queue: deliveryQueue! }),
   })
@@ -4059,27 +4179,14 @@ export async function main(): Promise<void> {
     onError: error => console.error(`[slack] deferred reconnect failed: ${describeThrownValue(error)}`),
   })
   setDeliveryLifecycle(deliveryLifecycle)
+  setBusySendTimingStore(openBusySendTimingStore(STATE_DIR, {
+    appliedTiming: key => getAppliedPersona(key)?.busy_send_timing ?? 'next_step',
+    log: (_key, line) => console.error(line),
+  }))
   const inputHolds = createAdInputHoldStore({ stateDir: STATE_DIR, now: Date.now, io: createAdInputHoldIo() })
-  const loadedInputKeys = new Set<string>()
-  const loadInputHold = (key: string): void => {
-    if (!getAppliedPersona(key) || loadedInputKeys.has(key)) return
-    const loaded = inputHolds.load(key)
-    // A crash intent alone restores the pre-hold startup path. Remove it
-    // before either writer starts; a failed durable removal remains blocked.
-    if (loaded.kind === 'record' && ['text-intent', 'enter-intent'].includes(loaded.record.step)) inputHolds.clear(key, loaded.record.revision)
-    clearDeliveredInputHold(deliveryQueue!, inputHolds, key)
-    const reading = inputHolds.get(key)
-    loadedInputKeys.add(key)
-    if (reading.kind === 'record' && reading.record.step === 'text-ready') {
-      deliveryLifecycle!.rememberReconnectInput(key, { session: reading.record.binding.sessionId, launchStartedAt: reading.record.binding.launchStartedAt })
-    } else if (reading.kind === 'blocked' || (reading.kind === 'record' && reading.record.step === 'uncertain')) {
-      deliveryLifecycle!.holdInput(key)
-      noticeEpisodes.begin(key, 'ad-input-unconfirmed')
-      noticeEpisodes.post(key, 'ad-input-unconfirmed', buildAdInputHoldNotice(getAppliedPersona(key) ?? { key }, inputHolds.path(key)))
-    }
-  }
-  for (const persona of personaConfig.personas.filter(isSupportedPersona)) loadInputHold(persona.key)
-  setSubmissionInputServices({ holds: inputHolds, prepare: loadInputHold, released: key => { noticeEpisodes.end(key, 'ad-input-unconfirmed') }, log: line => console.error(line), notify: (key, text) => {
+  const prepareInputHold = createInputHoldLoader({ getAppliedPersona, inputHolds, deliveryQueue: deliveryQueue!, deliveryLifecycle, noticeEpisodes })
+  for (const persona of personaConfig.personas.filter(isSupportedPersona)) prepareInputHold(persona.key)
+  setSubmissionInputServices({ holds: inputHolds, prepare: prepareInputHold, released: key => { noticeEpisodes.end(key, 'ad-input-unconfirmed') }, log: line => console.error(line), notify: (key, text) => {
     noticeEpisodes.begin(key, 'ad-input-unconfirmed')
     noticeEpisodes.post(key, 'ad-input-unconfirmed', text)
   } })
@@ -4088,9 +4195,10 @@ export async function main(): Promise<void> {
   const deferredReconnect = _buildReconnectSessionAdapter(getAppliedPersona, key => conflictLatch.isLatched(key), getAppliedPersona, { noNotice: true })
   deliveryEngines = createDeliveryEngines({
     queue: deliveryQueue!, lifecycle: deliveryLifecycle, inputHolds,
-    clientFor: key => { loadInputHold(key); return deliveryClients!.clientFor(key) },
-    call: (key, verb, client, run) => withOutageDetection(key, undefined, verb, c => run(c), { client: client as Client, armsNothing: { personaConfigured: () => !!getAppliedPersona(key) } }),
+    clientFor: key => { prepareInputHold(key); return deliveryClients!.clientFor(key) },
+    call: (key, verb, client, run, current) => withOutageDetection(key, undefined, verb, c => run(c), { client: client as Client, isShuttingDown: () => shuttingDown || current?.() === false, armsNothing: { personaConfigured: () => !!getAppliedPersona(key) } }),
     instanceId: personaInstanceId,
+    busySendTiming: launchedBusySendTiming,
     persona: key => { const p = getAppliedPersona(key); return p ? { cwd: p.working_directory } : undefined },
     isUp: key => !shuttingDown && isPersonaUp(key),
     isLatched: key => conflictLatch.isLatched(key),
@@ -4100,20 +4208,27 @@ export async function main(): Promise<void> {
     // is still acknowledging it. Only post-ack intake/recovery may start
     // name lookups; an unfixed head waits for that owner's durable wake.
     prepare: (key, item) => deliveryPreparation!.owns(key, item.accepted.seq) ? deliveryPreparation!.prepare(key, item) : Promise.resolve(),
-    onRow: (key, row) => {
-      const held = applyDeliveryOwnRowRead(key, row)
-      if (!held) void replyReminders?.observe(key, row)
+    onRow: (key, row, observation) => {
+      const held = applyDeliveryOwnRowRead(key, row, observation)
+      if (!held && ownRowRetryReadGoes(key)) void replyReminders?.observe(key, row)
       return held
     },
     inspectUpgrade: (key, _row, client, beforeCall) => deliveryScope.run(key, client as Client, beforeCall, async () => { await inspectPersonaUpgrade(key, getAppliedPersona(key)) }),
-    refreshTranscript: (key, client, beforeCall) => deliveryScope.run(key, client as Client, beforeCall, () => refreshDeliveryTranscript(key)),
+    refreshTranscript: (key, client, beforeCall, current) => deliveryScope.run(key, client as Client, beforeCall, () => refreshDeliveryTranscript(key, current)),
     onKeyError: handleDeliveryKeyError,
-    onSubmissionUnconfirmed: (key, facts, row) => {
+    onSubmissionUnconfirmed: (key, facts, row, seq) => {
       console.error(buildAdInputOutcomeLine({ personaRef: key, site: 'delivery', facts, state: row.state }))
       noticeEpisodes.begin(key, 'ad-delivery-unconfirmed')
-      noticeEpisodes.post(key, 'ad-delivery-unconfirmed', buildAdDeliveryUnconfirmedNotice(getAppliedPersona(key) ?? { key }))
+      if (noticeEpisodes.post(key, 'ad-delivery-unconfirmed', buildAdDeliveryUnconfirmedNotice(getAppliedPersona(key) ?? { key })) && seq !== undefined) deliveryReporting?.noticePosted(key, seq, 'ad-delivery-unconfirmed')
     },
-    onCoveredBlocked: key => { void personaNotifier.notify(key, buildCoveredDeliveryBlockedNotice(getAppliedPersona(key) ?? { key })) },
+    onCoveredBlocked: (key, _reason, legacyTs, seq, legacyHoldKind) => {
+      if (seq !== undefined) deliveryReporting?.noticePosted(key, seq, legacyTs ? 'held-legacy' : 'covered-blocked')
+      void personaNotifier.notify(key, buildCoveredDeliveryBlockedNotice(getAppliedPersona(key) ?? { key }, legacyTs, legacyHoldKind))
+    },
+    onCoveredOrderBreak: (key, ts, seq) => {
+      if (seq !== undefined) deliveryReporting?.noticePosted(key, seq, 'order-break')
+      void personaNotifier.notify(key, buildCoveredOrderBreakNotice(getAppliedPersona(key) ?? { key }, ts))
+    },
     onReadError: handleDeliveryReadError,
     isRestartPendingOrActive, scheduleRestart,
     recoverGone: recoverDeliveryGone,
@@ -4141,13 +4256,19 @@ export async function main(): Promise<void> {
   replyReminders = createReplyReminders({
     queue: deliveryQueue!,
     getRow: async (key, current) => {
+      const at = ownRowObservationAt(key, { site: 'reply reminder', what: 'get', actGoes: current })
       try {
+        at.readOwnership!.check()
         const client = await deliveryClients!.clientFor(key)
         if (!current()) return undefined
-        const row = await withOutageDetection(key, undefined, 'get', c => c.get({ instance_id: personaInstanceId(key) }), { client: client as Client, runningAgentReadGoes: current, armsNothing: { personaConfigured: () => !!getAppliedPersona(key) } })
+        at.readOwnership!.check()
+        const read = () => withOutageDetection(key, undefined, 'get', c => c.get({ instance_id: personaInstanceId(key) }), { client: client as Client, runningAgentReadGoes: () => current() && at.readOwnership!.current(), isShuttingDown: () => !at.readOwnership!.current() || !current(), armsNothing: { personaConfigured: () => !!getAppliedPersona(key) } })
+        const row = await qualifyPersonaOwnRowRead(key, await read(), read, at)
+        at.readOwnership!.check()
         if (!current()) return undefined
-        return applyDeliveryOwnRowRead(key, row) ? undefined : row
+        return applyDeliveryOwnRowRead(key, row, at.observation) ? undefined : row
       } catch (error) {
+        if (error instanceof OwnRowSettleCancelled || !at.readOwnership!.current()) return undefined
         if (!current()) return undefined
         await handleDeliveryReadError(key, error, 'get')
         throw error
@@ -4204,7 +4325,7 @@ export async function main(): Promise<void> {
     serialize: personaLifecycle.run,
     onStatus: composePersonaStatusListeners(
       (key, status) => { membershipStatus?.(key, status); membershipReadiness?.report(key) },
-      createPersonaUpFlushListener(personaNotifier),
+      createPersonaUpFlushListener(personaNotifier, key => getAppliedPersona(key) !== undefined),
       (key, status) => bringUps?.onConnectionStatus(key, status),
       // Apply recovery runs once the apply's steps settle, which can be before
       // a retried bring-up reaches up. Restore retained feedback with the
@@ -4233,6 +4354,7 @@ export async function main(): Promise<void> {
   const personaBringUps = createPersonaBringUpController({
     connections: manager,
     isShuttingDown: () => shuttingDown,
+    incarnationFor: key => channelDeliveryStore?.authority.incarnation(key),
     dryRun: isDryRun(),
     log: (line) => console.error(line),
     // The persona set applied now: a retry re-checks against
@@ -4262,12 +4384,14 @@ export async function main(): Promise<void> {
 
   personaLifecycleOps = createPersonaLifecycle({
     serialize: personaLifecycle.run,
+    incarnationFor: key => channelDeliveryStore?.authority.incarnation(key),
     bringUps: personaBringUps,
     connections: manager,
     suspendService: key => {
       // Keep the delivery/input lifetime and accepted work. Only its delayed
       // service attempts end; all admission guards read the refused config.
       deliveryLifecycle?.clearDeferred(key)
+      deliveryReporting?.suspend(key)
       cancelRestartTimer(key)
       retryTimers.stop(key, UNAVAILABLE_RETRY_STOP_NOT_UP)
     },
@@ -4299,7 +4423,7 @@ export async function main(): Promise<void> {
     log: (line) => console.error(line),
     whenLaunchSettled,
     // The react hand-off's cancel comes first: called at submission and again in the teardown's turn.
-    stopDelivery: async (key) => { reactHandoff?.forget(key); membershipScanner?.stop(key); membershipReadiness?.forget(key); const stopping = deliveryEngines?.forget(key); deliveryLifecycle?.forget(key); const remindersStopping = replyReminders?.forget(key); await Promise.all([stopping, remindersStopping]) },
+    stopDelivery: async (key) => { reactHandoff?.forget(key); membershipScanner?.stop(key); membershipReadiness?.forget(key); const stopping = deliveryEngines?.forget(key); deliveryReporting?.forget(key); deliveryLifecycle?.forget(key); const remindersStopping = replyReminders?.forget(key); await Promise.all([stopping, remindersStopping]) },
     stopLiveRowSequence: (key) => stopLiveRowSequence(key, LIVE_ROW_STOP_TEARDOWN),
     // a teardown cancels a launch's wait for a `working` row rather
     // than wait it out (up to 10 min).
@@ -4375,8 +4499,8 @@ export async function main(): Promise<void> {
     // each persona's destination through its client. It does
     // not wait for any persona: one with no client yet is skipped.
     startPermissionPoller({
+      isPersonaEligible: key => getAppliedPersona(key) !== undefined,
       getClient,
-      isPersonaEligible: key => !personaConfig?.personas.some(persona => persona.key === key && isRefusedPersona(persona)),
       clientFor,
       destinations: personaDestinations,
       destinationHold: personaDestinationHold,
@@ -4517,6 +4641,11 @@ export async function main(): Promise<void> {
             // after this GET request started (the SSE stream opens before
             // roots/list completes). Also guards against double-fire if
             // onsessionclosed already ran from an explicit DELETE.
+            const pending = getPendingSession(mcpSessionId)
+            if (pending) {
+              void closePendingSession(mcpSessionId, pending.transport, pendingSessionCloseDeps)
+              return
+            }
             const key = unregisterByMcpSessionId(mcpSessionId)
             if (key) restartDisconnectedPersona(key, ' (SSE abort)')
           })

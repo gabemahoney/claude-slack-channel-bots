@@ -1,4 +1,20 @@
-import { cannedDecideResult } from './test-helpers/agent-director-stub.ts'
+import { requireSupportedPersona, type PersonaSpec } from './test-helpers/persona-config.ts'
+import { createPersonaUpPredicate, createPersonaUpFlushListener } from '../src/persona-start.ts'
+
+test('the up predicate checks current eligibility even with stale serving and bring-up facts', () => {
+  let eligible = true
+  const up = createPersonaUpPredicate({ status: () => ({ state: 'up', identity: { botUserId: 'U_REFUSED_TEST', botId: 'B_REFUSED_TEST' } }) }, {
+    isUp: () => true, isApplied: () => true, isEligible: () => eligible,
+  })
+  expect(up('alpha')).toBe(true)
+  eligible = false
+  expect(up('alpha')).toBe(false)
+  const throwing = createPersonaUpPredicate({ status: () => ({ state: 'up', identity: { botUserId: 'U_REFUSED_TEST', botId: 'B_REFUSED_TEST' } }) }, {
+    isUp: () => true, isApplied: () => true, isEligible: () => { throw new Error('unavailable declaration') },
+  })
+  expect(throwing('alpha')).toBe(false)
+})
+import { cannedDecideResult, cannedGetResultPlural, cannedListRow, cannedPermissionRequest } from './test-helpers/agent-director-stub.ts'
 /**
  * persona-connection-wiring.test.ts — Each persona's connection feeds its own
  * pipeline and click handler, and the server's Slack seams resolve to the
@@ -95,14 +111,12 @@ import * as slackRetryPolicy from '../src/persona-slack-clients.ts'
 import { watchWebClientAuth } from '../src/persona-web-api-watch.ts'
 import { createFakeClock } from './test-helpers/fake-clock.ts'
 
-import type { Persona } from '../src/config.ts'
+import { type Persona, credentialsFilesToProtect, DEFAULT_REPLY_CHUNK_LIMIT, DEFAULT_REPLY_CHUNK_MODE } from '../src/config.ts'
 import { createChannelDeliveryStore } from '../src/channel-delivery.ts'
 import { makeSharedAuthority } from './test-helpers/shared-channels.ts'
-import { observedMembership } from './test-helpers/persona-routing-harness.ts'
-import { credentialsFilesToProtect, DEFAULT_REPLY_CHUNK_LIMIT, DEFAULT_REPLY_CHUNK_MODE } from '../src/config.ts'
+import { observedMembership, NEVER_FIRE_RESTART_DELAY_S, makeRestartDeps, makeSessionServer, makeTransport, resetRoutingState, waitFor } from './test-helpers/persona-routing-harness.ts'
 import { assertSendable } from '../src/lib.ts'
 import { createPersonaEventRouter, type PersonaEventRouterDeps } from '../src/persona-event-router.ts'
-import { createPersonaUpFlushListener } from '../src/persona-start.ts'
 import {
   dryRunPersonaIdentity,
   type PersonaConnectionStatus,
@@ -133,7 +147,6 @@ import { createSessionServer, registerSession, type SessionToolDeps } from '../s
 import { consumeAck } from '../src/ack-tracker.ts'
 import { personaInstanceId, renderPersonaRef } from '../src/persona-identity.ts'
 import { makeConnectionHarness, type ConnectionHarness } from './test-helpers/persona-connection-harness.ts'
-import type { PersonaSpec } from './test-helpers/persona-config.ts'
 import {
   ENVELOPE_FLAG_FORMS,
   makeAppMention,
@@ -151,16 +164,7 @@ import {
   updates,
   type TrailCapture,
 } from './test-helpers/permission-relay-harness.ts'
-import {
-  NEVER_FIRE_RESTART_DELAY_S,
-  makeRestartDeps,
-  makeSessionServer,
-  makeTransport,
-  resetRoutingState,
-  waitFor,
-} from './test-helpers/persona-routing-harness.ts'
 import { initRestart } from '../src/restart.ts'
-import { cannedGetResultPlural, cannedListRow, cannedPermissionRequest } from './test-helpers/agent-director-stub.ts'
 import {
   APP_TOKEN_PREFIX,
   BOT_TOKEN_PREFIX,
@@ -283,7 +287,7 @@ function harness(opts: Parameters<typeof makeConnectionHarness>[2] = {}): Connec
 function managedRouting(h: ConnectionHarness, opts: Parameters<typeof makeManagedRouting>[2] = {}) {
   const config = h.config!
   const store = createChannelDeliveryStore(makeSharedAuthority(dir, {
-    ...config, personas: config.personas.map(({ key, index, own_settings, agentStatus, refusal, ...p }) => p),
+    ...config, personas: config.personas.map(requireSupportedPersona).map(({ key, index, own_settings, agentStatus, refusal, ...p }) => p),
   }))
   const managed = makeManagedRouting(h, dir, {
     getChannelDelivery: () => store,

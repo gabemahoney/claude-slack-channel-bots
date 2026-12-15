@@ -8,12 +8,41 @@ set -euo pipefail
 TEST_NAME="test-40-fmk-real-downgrade"
 source "$(dirname "$0")/lib/scenario.sh"
 source "$(dirname "$0")/lib/real-scenario.sh"
+source "$(dirname "$0")/lib/historical-ad.sh"
+source "$(dirname "$0")/lib/joint-ad-rollback.sh"
 PRINTER="${SCENARIO_FIXTURES}/fmk-texts.ts"
 EVIDENCE="${SCENARIO_ROOT}/downgrade-evidence"
 mkdir -p "${EVIDENCE}"
 RECORD_WAIT_S=30
 DELIVERY_IDLE_WAIT_S=180
 DELIVERY_MAX_WAIT_S=1800
+# Retain redacted stopped-boundary/checkpoint evidence if any later step fails.
+export_downgrade_evidence() {
+    [[ "${1:-0}" -ne 0 ]] || return 0
+    local destination=''
+    if [[ -n "${REAL_AGENT_EVIDENCE_DIR:-}" ]]; then destination="${REAL_AGENT_EVIDENCE_DIR}/downgrade-evidence"; fi
+    bun -e '
+const { readFileSync, writeFileSync, mkdirSync, existsSync } = await import("node:fs")
+const { join } = await import("node:path")
+const { debugLogRedactor } = await import(process.argv[3])
+const redact = debugLogRedactor(process.env)
+if (process.argv[2]) mkdirSync(process.argv[2], { recursive: true, mode: 0o700 })
+for (const name of ["queue-tidy-boundary.jsonl", "queue-tidied.jsonl"]) {
+  const source = join(process.argv[1], name)
+  if (!existsSync(source)) continue
+  const content = readFileSync(source, "utf8").split("\n").map(redact).join("\n")
+  if (process.argv[2]) writeFileSync(join(process.argv[2], name), content, { flag: "wx", mode: 0o600 })
+  else {
+    console.log(`--- BEGIN downgrade-evidence/${name} ---`)
+    process.stdout.write(content)
+    if (!content.endsWith("\n")) console.log()
+    console.log(`--- END downgrade-evidence/${name} ---`)
+  }
+}
+' "${EVIDENCE}" "${destination}" "${SCENARIO_FIXTURES}/../../real-agent/real-debug-log.ts" \
+        || echo 'recorded: evidence incomplete (downgrade snapshots)'
+}
+on_failure export_downgrade_evidence
 printed() { bun "${PRINTER}" "$@" || fail "printer entry $1 failed"; }
 # Explicit stopped fixture transition: retain the current-format authority
 # and reviewed inputs separately, and restore those exact bytes after the
@@ -232,10 +261,42 @@ copy_pre_tidy() {
     shared_queue_snapshot "${PRE_TIDY_SNAPSHOT}" "${REAL_KEY}"
     cmp -s -- "${QUEUE_JOURNAL}" "${PRE_TIDY}" && all_delivered_in "${PRE_TIDY_SNAPSHOT}" waiting
 }
+# Wait across more than one reminder poll, then recheck both bytes and drain.
+copy_tidy_boundary() {
+    cp -- "${QUEUE_JOURNAL}" "${EVIDENCE}/queue-settle.jsonl" || return 1
+    sleep "${REMINDER_SETTLE_S}" || return 1
+    cmp -s -- "${QUEUE_JOURNAL}" "${EVIDENCE}/queue-settle.jsonl" || return 1
+    queue_all_delivered || return 1
+    shared_queue_snapshot "${EVIDENCE}/queue-before-tidy.jsonl" "${REAL_KEY}" || return 1
+    # Draining and snapshot reads can overlap a reminder append too. A change
+    # anywhere in this lap retries the entire interval, never a drain alone.
+    cmp -s -- "${QUEUE_JOURNAL}" "${EVIDENCE}/queue-settle.jsonl"
+}
 quarantined() { compgen -G "${QUARANTINE_GLOB}" > /dev/null; }
 earlier_rejected_lines() {
     bun -e 'const fs = await import("node:fs"); const m = await import(process.argv[1]); const lines = fs.readFileSync(process.argv[2], "utf8").split("\n"); if (lines.pop() !== "") process.exit(2); lines.forEach((line, i) => { if (!m.parseQueueRecord(line)) console.log(i + 1) })' \
         "${EARLIER_PKG}/src/delivery-queue.ts" "$1"
+}
+tidied_failure() {
+    # Failure-only projection: never emit journal contents or arbitrary values.
+    bun -e '
+const { readFileSync } = await import("node:fs")
+try {
+  const rows = readFileSync(process.argv[1], "utf8").split("\n")
+  const kinds = ["accepted", "fixed", "submitted", "submission-blocked", "sent", "delivered", "refused", "reply-reminder", "noticed", "abandoned", "released", "hold-withdrawn", "parked", "withdrawn"]
+  for (const entry of readFileSync(process.argv[2], "utf8").split("\n").filter(Boolean)) {
+    const line = Number(entry)
+    if (!/^[1-9][0-9]*$/.test(entry) || !Number.isSafeInteger(line) || line > rows.length) throw 0
+    let row
+    try { row = JSON.parse(rows[line - 1]) } catch { row = {} }
+    const kind = kinds.includes(row?.kind) ? row.kind : "other"
+    const seq = Number.isSafeInteger(row?.seq) && row.seq >= 0 ? row.seq : "unknown"
+    const reminder = row !== null && typeof row === "object" && Object.hasOwn(row, "reminder_for") ? "yes" : "no"
+    console.log(`recorded: downgrade rejected line=${line} kind=${kind} seq=${seq} reminder_for=${reminder}`)
+  }
+} catch { console.log("recorded: downgrade rejected diagnostic=unavailable"); process.exit(1) }
+' "${QUEUE_JOURNAL}" "${EVIDENCE}/tidied-rejected-lines" 2>/dev/null || true
+    fail "$@"
 }
 downgrade_coverage() {
     local instance row
@@ -449,11 +510,19 @@ wait_until 30 'thread_hybrid change was not applied' no_thread_hybrid_applied
 echo 'recorded: R55 step 1 every thread_hybrid channel changed and confirmed'
 wait_until 120 'a Thread Memory outage report was not followed by recovered' thread_memory_recovered
 echo 'recorded: R55 step 1 every Thread Memory outage report followed by recovered'
+wait_until 180 'received items were not all delivered before tidy' queue_all_delivered
 real_wait_idle "${REAL_KEY}"
-shared_queue_snapshot "${EVIDENCE}/queue-before-tidy.jsonl" "${REAL_KEY}"
+# src/reply-reminder.ts exports the poll (currently 1000 ms); round up and
+# add a full second so the stability interval is strictly longer.
+reminder_poll_ms="$(printed REPLY_REMINDER_POLL_MS)"
+REMINDER_SETTLE_S="$(( (reminder_poll_ms + 999) / 1000 + 1 ))"
+wait_until 180 'queue never settled across the reply-reminder poll before tidy' copy_tidy_boundary
 jq -se 'any(.[]; .kind == "released") and any(.[]; .kind == "hold-withdrawn")' "${EVIDENCE}/queue-before-tidy.jsonl" > /dev/null \
     || fail 'no resolved holds for the restart to tidy'
 stop_server
+# A stopped raw journal includes every pre-restart allocation, even one that
+# compaction removes. Open items may retain or append submitted rows.
+cp -- "${QUEUE_JOURNAL}" "${EVIDENCE}/queue-tidy-boundary.jsonl"
 start_server --live
 wait_membership_complete "${REAL_KEY}"
 wait_until 30 'restart did not tidy the queue' queue_tidied
@@ -473,17 +542,17 @@ wait_until 30 'supported current confirmation not settled' confirmation_settled 
 snapshot_current_downgrade
 real_wait_idle "${REAL_KEY}"
 DOWNGRADE_INSTANCE="$(real_instance "${REAL_KEY}")"
-capture_live_downgrade_session "${EVIDENCE}/before-agent-removal.json" || fail 'no live session before Agent removal'
+capture_live_downgrade_session "${EVIDENCE}/before-agent-removal.json" || fail 'no live session before agent removal'
 REFUSAL_MARK="$(ad_shim_mark)"
 jq '.personas |= map(del(.agent))' "${SLACK_STATE_DIR}/config.json" | write_config
-wait_for_file "${SLACK_STATE_DIR}/config.json.pending" 30 'Agent removal preview absent'
+wait_for_file "${SLACK_STATE_DIR}/config.json.pending" 30 'agent removal preview absent'
 cp -- "${SLACK_STATE_DIR}/config.json.pending" "${EVIDENCE}/agent-removal.preview"
-[[ -s "${EVIDENCE}/agent-removal.preview" ]] || fail 'Agent removal preview empty'
+[[ -s "${EVIDENCE}/agent-removal.preview" ]] || fail 'agent removal preview empty'
 bun -e 'const fs = await import("node:fs"); const { REFUSED_AGENT_KEPT_CLAUSE } = await import(process.argv[1]); if (!fs.readFileSync(process.argv[2], "utf8").includes(REFUSED_AGENT_KEPT_CLAUSE)) process.exit(1)' \
     "${CSCB_PKG_DIR}/src/reload-preview-clauses.ts" "${EVIDENCE}/agent-removal.preview" || fail 'preview does not explain refusal with the session kept'
 mv "${SLACK_STATE_DIR}/config.json.pending" "${SLACK_STATE_DIR}/config.json.apply"
-wait_until 30 'Agent removal was not confirmed and applied' confirmation_settled missing
-current_agents_are missing || fail 'confirmed source or applied declarations retain Agent or lost resume=false'
+wait_until 30 'agent removal was not confirmed and applied' confirmation_settled missing
+current_agents_are missing || fail 'confirmed source or applied declarations retain agent or lost resume=false'
 capture_live_downgrade_session "${EVIDENCE}/after-agent-removal.json" || fail 'refusal stopped the live session'
 cmp -s -- "${EVIDENCE}/before-agent-removal.json" "${EVIDENCE}/after-agent-removal.json" || fail 'refusal replaced the live session'
 REFUSAL_END="$(ad_shim_mark)"
@@ -506,9 +575,20 @@ printf '{"private":true,"dependencies":{"claude-slack-channel-bots":"file:%s"}}\
 EARLIER_PKG="${INSTALL}/node_modules/claude-slack-channel-bots"
 old_reference_with_phase_two
 prepare_stopped_downgrade
-# The earlier release's own parser, standing in for main's, takes every tidied record.
-earlier_rejected_lines "${QUEUE_JOURNAL}" > "${EVIDENCE}/tidied-rejected-lines" || fail 'earlier queue reader failed'
-[[ ! -s "${EVIDENCE}/tidied-rejected-lines" ]] || fail 'earlier release cannot read a tidied queue record'
+# The earlier parser takes every tidied record. A later covered delivery may
+# add submitted records for items still open at the stopped boundary.
+earlier_rejected_lines "${QUEUE_JOURNAL}" > "${EVIDENCE}/tidied-rejected-lines" || tidied_failure 'earlier queue reader failed'
+bun -e '
+const { readFileSync } = await import("node:fs")
+const { expectedPostTidySetAsideLines } = await import(process.argv[4])
+try {
+  for (const line of expectedPostTidySetAsideLines(readFileSync(process.argv[1], "utf8"),
+    readFileSync(process.argv[2], "utf8"), readFileSync(process.argv[3], "utf8"))) console.log(line)
+} catch { process.exit(1) }
+' "${QUEUE_JOURNAL}" "${EVIDENCE}/queue-tidy-boundary.jsonl" "${EVIDENCE}/queue-tidied.jsonl" "${SCENARIO_FIXTURES}/downgrade-set-aside.ts" \
+    > "${EVIDENCE}/tidied-expected-lines" 2>/dev/null || tidied_failure 'invalid post-tidy set-aside expectation'
+cmp -s "${EVIDENCE}/tidied-rejected-lines" "${EVIDENCE}/tidied-expected-lines" \
+    || tidied_failure 'earlier release cannot read a tidied queue record'
 restore_pre_tidy_queue
 set_aside_failure() {
     local name
@@ -533,6 +613,7 @@ cmp -s "${EVIDENCE}/set-aside-lines" "${EVIDENCE}/decision-lines" || set_aside_f
 mapfile -t SET_ASIDE < "${EVIDENCE}/set-aside-lines"
 sha256sum "${THREAD_JOURNAL}" "${SEAL}" > "${EVIDENCE}/thread-memory.sha256"
 ls -A "${SLACK_STATE_DIR}/threads" > "${EVIDENCE}/thread-memory-files"
+joint_ad_rollback
 CURRENT_CLI="${SCENARIO_CLI}"
 SCENARIO_CLI="${INSTALL}/node_modules/.bin/claude-slack-channel-bots"
 OLD_MARK="$(ad_shim_mark)"
@@ -542,7 +623,7 @@ echo 'recorded: R55 step 3 server and bot stopped; prior release installed; nati
 # The production-format snapshot reader validates records without replaying holds.
 COVERED_LIMIT_BASELINE="${EVIDENCE}/covered-limit-before-start.jsonl"
 shared_queue_snapshot "${COVERED_LIMIT_BASELINE}" "${REAL_KEY}"
-start_server --live
+joint_ad_start_historical
 real_wait_launch "${REAL_KEY}"
 # Its actual recorded templates must be its own launch contract (its router
 # route), never 0.16.1's development-channels flag; resume=false means no resume.
@@ -623,6 +704,7 @@ sha256sum -c --quiet "${EVIDENCE}/thread-memory.sha256" || fail 'earlier release
 ls -A "${SLACK_STATE_DIR}/threads" | cmp -s - "${EVIDENCE}/thread-memory-files" || fail 'earlier release changed the Thread Memory directory'
 restore_stopped_downgrade
 current_agents_are supported || fail 'current restoration lost supported Agents or applied resume=false'
+joint_ad_restore
 # Upgrading again runs the current build: the earlier loader rejects the
 # restored current-format authority.
 SCENARIO_CLI="${CURRENT_CLI}"

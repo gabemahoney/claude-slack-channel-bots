@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-import { parseAdPins, checkLatestAd, compareBaseAdRecord, formatAdCheckError, adCredentialFailureReason, fetchReleasedAd, SECRET_MIN_LENGTH, AD_BASE_RECORD_MAX_BYTES, AD_BASE_RECORD_PATH, type AdPins, type AdCheckError, type AdFetch, type AdBaseRecordRead } from './lib/ad-latest.ts'
+import { parseAdPins, checkLatestAd, compareBaseAdRecord, formatAdCheckError, adCredentialFailureReason, createAdBaseReadError, adBaseReadFailureReason, fetchReleasedAd, SECRET_MIN_LENGTH, AD_BASE_RECORD_MAX_BYTES, AD_BASE_RECORD_PATH, type AdPins, type AdCheckError, type AdFetch, type AdBaseRecordRead } from './lib/ad-latest.ts'
 export type { AdBaseRecordRead } from './lib/ad-latest.ts'
 export { SECRET_MIN_LENGTH } from './lib/ad-latest.ts'
 /**
@@ -365,17 +365,29 @@ export function safeRunnerSpawn(request: SpawnRequest): SpawnedChild {
   })() }
 }
 
+export interface AdBaseRecordReaderDeps {
+  readonly spawn: SpawnFn
+  readonly env: ChildEnvironmentSource
+  readonly worktreeRoot: string
+}
 /** Bounded file read from a previously inspected immutable base. No mounts or container environment overrides. */
-export async function readRealAdBaseRecord(imageId: string): Promise<AdBaseRecordRead> {
-  const fail = (): AdBaseRecordRead => ({ ok: false, error: { code: 'BASE_RECORD_READ_FAILED', source: 'base' } })
-  if (!/^sha256:[0-9a-f]{64}$/.test(imageId)) return fail()
+export async function readRealAdBaseRecord(imageId: string, deps?: AdBaseRecordReaderDeps): Promise<AdBaseRecordRead> {
+  const fail = (cause: unknown, exitCode?: number, operation: 'record-read' | 'record-cleanup' = 'record-read'): AdBaseRecordRead =>
+    ({ ok: false, error: createAdBaseReadError({ image: imageId, operation, cause, exitCode }) })
+  if (!/^sha256:[0-9a-f]{64}$/.test(imageId)) return { ok: false, error: createAdBaseReadError({ image: '', operation: 'record-read', cause: 'invalid immutable base image ID' }) }
+  const spawn = deps?.spawn ?? safeRunnerSpawn
   const name = `cscb-ad-record-${cryptoRandomBytes(12).toString('hex')}`
-  const common = { env: childEnvironment(process.env), cwd: resolve(import.meta.dir, '..'), ownProcessGroup: true, maxOutputBytes: AD_BASE_RECORD_MAX_BYTES, timeoutMs: 20_000 }
+  const common = { env: childEnvironment(deps?.env ?? process.env), cwd: deps?.worktreeRoot ?? resolve(import.meta.dir, '..'), ownProcessGroup: true, maxOutputBytes: AD_BASE_RECORD_MAX_BYTES, timeoutMs: 20_000 }
+  let read: AdBaseRecordRead
   try {
-    const result = await safeRunnerSpawn({ ...common, argv: ['docker', 'run', '--rm', '--name', name, '--pull=never', '--network=none', '--read-only', '--cap-drop=ALL', '--security-opt=no-new-privileges', '--entrypoint', '/usr/bin/cat', imageId, AD_BASE_RECORD_PATH] }).result
-    return result.exitCode === 0 && result.stdout.length <= AD_BASE_RECORD_MAX_BYTES && result.stderr === '' ? { ok: true, bytes: result.stdout } : fail()
-  } catch { return fail() }
-  finally { await safeRunnerSpawn({ ...common, timeoutMs: 5000, argv: ['docker', 'rm', '--force', name] }).result }
+    const result = await spawn({ ...common, argv: ['docker', 'run', '--rm', '--name', name, '--pull=never', '--network=none', '--read-only', '--cap-drop=ALL', '--security-opt=no-new-privileges', '--entrypoint', '/usr/bin/cat', imageId, AD_BASE_RECORD_PATH] }).result
+    read = result.stdout.length > AD_BASE_RECORD_MAX_BYTES ? fail(`base record exceeds ${AD_BASE_RECORD_MAX_BYTES}-byte limit`, result.exitCode)
+      : result.exitCode !== 0 || result.stderr !== '' ? fail(result.stderr || `docker run exited ${result.exitCode} with no error output`, result.exitCode)
+      : { ok: true, bytes: result.stdout }
+  } catch (cause) { read = fail(cause) }
+  try { await spawn({ ...common, timeoutMs: 5000, argv: ['docker', 'rm', '--force', name] }).result }
+  catch (cause) { if (read.ok) return fail(cause, undefined, 'record-cleanup') }
+  return read
 }
 
 /** A thrown value's message on one line. */
@@ -1450,7 +1462,7 @@ export interface RunState {
   baseImage: BaseImageCheck | null
   /** The base-build token step 4 found (), a secret credential; null when step 4 looked none up (the base present) or found none. */
   baseBuildToken: string | null
-  /** Latest-check credential, retained only in memory for output scans; never a build input. */
+  /** Pinned agent-director release credential, retained only in memory for output scans; never a build input. */
   latestCheckCredential: string | null
   /** The clock moment packing started (), where the build time starts; null until step 5 starts. */
   packingStartedAtMs: number | null
@@ -2229,7 +2241,14 @@ function usesCiAnthropic(env: ChildEnvironmentSource): boolean {
  * operator's unused native family into a CI container. No host env mutation. */
 function shardChildEnvironment(env: ChildEnvironmentSource): Record<string, string> {
   const child = childEnvironment(env)
-  if (usesCiAnthropic(env)) {
+  const ci = usesCiAnthropic(env)
+  if (!env[ci ? 'CI_ANTHROPIC_API_KEY' : 'ANTHROPIC_API_KEY']) {
+    // A keyless selection must not activate the entrypoint's Claude routing,
+    // even when a model/base URL (or an unrelated family variable) is set.
+    for (const name of Object.keys(child)) {
+      if (/^(CI_)?ANTHROPIC_/.test(name)) delete child[name]
+    }
+  } else if (ci) {
     for (const name of ['ANTHROPIC_API_KEY', 'ANTHROPIC_BASE_URL', 'ANTHROPIC_MODEL']) delete child[name]
   }
   return child
@@ -2299,7 +2318,7 @@ export async function lookUpBaseBuildToken(spawn: SpawnFn, env: ChildEnvironment
 export interface SecretSetExtras {
   /** The base-build token, when step 4 looked one up; null or absent otherwise. */
   readonly baseBuildToken?: string | null
-  /** Latest-check lookup value, including unusable values, only at the minimum scan length. */
+  /** Pinned agent-director release lookup value, including unusable values, only at the minimum scan length. */
   readonly latestCheckCredential?: string | null
   /** Variables later passed to a shard that hold a key or token, by name; `ANTHROPIC_BASE_URL` and `ANTHROPIC_MODEL` are skipped. */
   readonly shardVariables?: Readonly<Record<string, string | undefined>>
@@ -2307,8 +2326,8 @@ export interface SecretSetExtras {
 
 /**
  * The secret credentials' values: `ANTHROPIC_API_KEY`;
- * `GH_TOKEN` when set; the base-build token when one was looked up; a latest-check
- * value at least SECRET_MIN_LENGTH characters long; and the extra shard
+ * `GH_TOKEN` when set; the base-build token when one was looked up; a pinned agent-director release
+ * lookup value at least SECRET_MIN_LENGTH characters long; and the extra shard
  * variables' values. Never an empty string, and never the value
  * of `ANTHROPIC_BASE_URL` or `ANTHROPIC_MODEL` as such.
  */
@@ -5378,18 +5397,26 @@ function missingApiKeyCause(key: string | undefined, baseUrl: string | undefined
  * runner's environment: `ANTHROPIC_API_KEY` missing (unset, empty, or not
  * beginning `sk-ant-` while `ANTHROPIC_BASE_URL` is unset), else bad (shorter
  * than the minimum); then `GH_TOKEN` bad when set, not empty and shorter than
- * the minimum. At most one failure per variable, missing before bad. Pure.
+ * the minimum. With requireApiKey=false, check only supplied keys (both
+ * families), still rejecting empty/bad values and a short GH_TOKEN. At most
+ * one failure per variable, missing before bad. Pure.
  */
-export function checkCredentials(env: ChildEnvironmentSource): CredentialFailure[] {
+export function checkCredentials(env: ChildEnvironmentSource, requireApiKey = true): CredentialFailure[] {
   const failures: CredentialFailure[] = []
   // Select one coherent credential family. An explicitly empty CI key must
   // refuse, never fall back to the operator's personal credential.
-  const ci = usesCiAnthropic(env)
-  const variable = ci ? 'CI_ANTHROPIC_API_KEY' : API_KEY_VARIABLE
-  const key = env[variable]
-  const cause = missingApiKeyCause(key, env[ci ? 'CI_ANTHROPIC_BASE_URL' : BASE_URL_VARIABLE])
-  if (cause !== null) failures.push({ kind: 'missing', variable, reason: missingApiKeyReason(cause, variable) })
-  else if (key !== undefined && isShortSecret(key)) failures.push({ kind: 'bad', variable, reason: badCredentialReason(variable) })
+  const variables: Exclude<CheckedCredential, 'GH_TOKEN'>[] = requireApiKey
+    ? [usesCiAnthropic(env) ? 'CI_ANTHROPIC_API_KEY' : API_KEY_VARIABLE]
+    : ['CI_ANTHROPIC_API_KEY', API_KEY_VARIABLE]
+  for (const variable of variables) {
+    const key = env[variable]
+    // No-model/Codex selections need no key, but supplied keys still undergo
+    // the same validation, including empty values and either family.
+    if (!requireApiKey && key === undefined) continue
+    const cause = missingApiKeyCause(key, env[variable === 'CI_ANTHROPIC_API_KEY' ? 'CI_ANTHROPIC_BASE_URL' : BASE_URL_VARIABLE])
+    if (cause !== null) failures.push({ kind: 'missing', variable, reason: missingApiKeyReason(cause, variable) })
+    else if (key !== undefined && isShortSecret(key)) failures.push({ kind: 'bad', variable, reason: badCredentialReason(variable) })
+  }
   const ghToken = env[GH_TOKEN_VARIABLE]
   if (ghToken !== undefined && ghToken !== '' && isShortSecret(ghToken)) {
     failures.push({ kind: 'bad', variable: GH_TOKEN_VARIABLE, reason: badCredentialReason(GH_TOKEN_VARIABLE) })
@@ -5478,6 +5505,12 @@ function readPrerequisiteParses(worktreeRoot: string, scripts: readonly Script[]
   return { ok: true, value: parses }
 }
 
+/** The real-model filename convention used by ad-gate's selection and
+ * tests/README.md, excluding the existing Codex-login classification. */
+export function isClaudeScript(fileName: string): boolean {
+  return fileName.includes('-fmk-real-') && !isCodexScript(fileName)
+}
+
 /**
  * Validation, step 2 of the run sequence: stage 1, the
  * arguments (`argumentStage`); the worktree's `tests/integration` read afresh
@@ -5530,7 +5563,7 @@ export function validateRun(args: readonly string[], worktreeRoot: string, env: 
   const faultFailures = checkFaults(invocation.givenFaults, scripts, runScripts, effectiveShards)
   if (faultFailures.length > 0) return refused(stageRefusal(faultFailures))
 
-  const credentialFailures = checkCredentials(env)
+  const credentialFailures = checkCredentials(env, runScripts.some(script => isClaudeScript(script.fileName)))
   if (credentialFailures.length > 0) return refused(stageRefusal(credentialFailures))
 
   return {
@@ -10154,23 +10187,24 @@ async function checkBaseBuildPrerequisites(deps: BaseImageDeps, state: BaseImage
 }
 
 export function adLatestRefusalReason(error: AdCheckError): string {
-  const recovery = adCredentialFailureReason(error.code) ?? 'update and commit pins or restore lookup access, rebuild the base and rerun /ci/prepare'
-  return `latest agent-director: ${formatAdCheckError(error)}; ${recovery}`
+  const recovery = adBaseReadFailureReason(error) ?? adCredentialFailureReason(error.code) ?? 'update and commit pins or restore lookup access, rebuild the base and rerun /ci/prepare'
+  return `pinned agent-director release: ${formatAdCheckError(error)}; ${recovery}`
 }
 function readAdPins(root: string) {
   try { return parseAdPins({ dockerfile: readFileSync(join(root, 'docker/Dockerfile.test.base'), 'utf8'), packageJson: readFileSync(join(root, 'package.json'), 'utf8'), lockfile: readFileSync(join(root, 'bun.lock'), 'utf8') }) }
   catch { return { ok: false as const, error: { code: 'PINS_UNREADABLE' as const, source: 'pins' as const } } }
 }
-async function validateAdBase(deps: BaseImageDeps, imageId: string, pins: AdPins): Promise<AdCheckError | undefined> {
+async function validateAdBase(deps: BaseImageDeps, imageId: string, pins: AdPins, image: string): Promise<AdCheckError | undefined> {
   try {
     const read = await deps.readAdBaseRecord(imageId)
-    if (!read.ok) return read.error
+    if (!read.ok) return read.error.code === 'BASE_RECORD_READ_FAILED' && read.error.source === 'base' && read.error.access !== 'signed-in'
+      ? createAdBaseReadError({ operation: 'record-read', cause: 'base record reader returned no failure detail', ...read.error.baseRead, image }) : read.error
     const compared = compareBaseAdRecord(pins, read.bytes)
     return compared.ok ? undefined : compared.error
-  } catch { return { code: 'BASE_RECORD_READ_FAILED', source: 'base' } }
+  } catch (cause) { return createAdBaseReadError({ image, operation: 'record-read', cause }) }
 }
 /**
- * Step 4 first confirms latest AD, looking up a credential only on refused
+ * Step 4 first confirms the pinned agent-director release, looking up a credential only on refused
  * anonymous GitHub access. It then inspects and validates the base, recording
  * its state and the clock moment when missing. A missing base checks its
  * prerequisites separately and retains its own base-build token.
@@ -10195,7 +10229,7 @@ export async function checkBaseImage(deps: BaseImageDeps, state: BaseImageRunSta
   const found = await inspectImage(baseImageDockerContext(deps), image)
   if (!found.ok) return refused(baseImageCheckFailedReason(image, found.error))
   if (found.value !== null) {
-    const error = await validateAdBase(deps, found.value.id, pins.value)
+    const error = await validateAdBase(deps, found.value.id, pins.value, image)
     if (error) return adFailed(error)
     const check: BaseImageCheck = { kind: 'present', image }
     state.baseImage = check
@@ -10505,7 +10539,7 @@ export async function runBaseBuild(deps: BaseBuildDeps, state: BaseBuildRunState
   if (!pins.ok) return validationFailure(pins.error)
   const again = await inspectImage(baseImageDockerContext(deps), base.image)
   if (again.ok && again.value !== null) {
-    const error = await validateAdBase(deps, again.value.id, pins.value)
+    const error = await validateAdBase(deps, again.value.id, pins.value, base.image)
     if (error) return validationFailure(error)
     logBaseBuildLine(log, baseBuiltMeanwhileLine(base.image))
     return { kind: 'not-run', why: 'present-at-recheck' }
@@ -10524,8 +10558,9 @@ export async function runBaseBuild(deps: BaseBuildDeps, state: BaseBuildRunState
 
   if (exit.exitCode === 0) {
     const built = await inspectImage(baseImageDockerContext(deps), base.image)
-    if (!built.ok || !built.value) return validationFailure({ code: 'BASE_RECORD_READ_FAILED', source: 'base' })
-    const error = await validateAdBase(deps, built.value.id, pins.value)
+    if (!built.ok) return validationFailure(createAdBaseReadError({ image: base.image, operation: 'image-inspect', cause: built.error, exitCode: built.exitCode ?? undefined }))
+    if (!built.value) return validationFailure(createAdBaseReadError({ image: base.image, operation: 'image-inspect', reason: 'image-absent', cause: 'docker image inspect returned no image' }))
+    const error = await validateAdBase(deps, built.value.id, pins.value, base.image)
     if (error) return validationFailure(error)
     return { kind: 'built', run }
   }
@@ -11935,6 +11970,7 @@ export function shardRunPlan(input: ShardRunPlanInput): ShardRunPlan {
   const imageId = imageIdOperand(shardImageId(input.faults, input.shard, input.pinnedImageId, input.driftImageId))
   const codex = input.assigned.some(isCodexScript)
   const driver = input.assigned.some(isBurstDriverScript)
+  const env = shardChildEnvironment(input.env ?? {})
   if (codex && (!input.codexLoginSource || input.assigned.length !== 2 || !isTestOneName(input.assigned[0]!))) throw new Error('Codex shard requires validated login and dedicated assignment')
   if (!codex && input.codexLoginSource) throw new Error('Ordinary shard cannot mount Codex login')
   const mounts = [...shardMounts(input.faults, input.runDir, input.shard, input.tarballPath),
@@ -11960,7 +11996,7 @@ export function shardRunPlan(input: ShardRunPlanInput): ShardRunPlan {
     ...(driver ? ['--init', '--cgroupns', DRIVER_SHARD_CGROUPNS, '--security-opt', DRIVER_SHARD_SECURITY_OPT] : []),
     ...(codex ? ['--ulimit', 'core=0'] : []),
     ...mounts.flatMap((mount) => ['--mount', bindMountValue(mount)]),
-    ...SHARD_ENV_NAMES.filter((envName) => input.env?.[envName] !== undefined).flatMap((envName) => ['--env', envName]),
+    ...SHARD_ENV_NAMES.filter((envName) => env[envName] !== undefined).flatMap((envName) => ['--env', envName]),
     imageId,
     ...runnerArguments,
   ]
@@ -14443,7 +14479,7 @@ function ownedShardFileNames(inputs: IntegrityInputs, shard: number): Set<string
     ...integrityAssigned(inputs, shard).map((fileName) => `${fileName}${SCRIPT_LOG_SUFFIX}`),
     // Failure-only SR-8 recorder copies, bounded by the retention fixture.
     ...integrityAssigned(inputs, shard).filter(isBurstDriverScript).flatMap(fileName =>
-      Array.from({ length: 64 }, (_, index) => `${fileName}.sr8-measurements-${index + 1}.jsonl`)),
+      Array.from({ length: 64 }, (_, index) => ['measurements', 'failure'].map(kind => `${fileName}.sr8-${kind}-${index + 1}.jsonl`)).flat()),
   ])
 }
 
@@ -14470,9 +14506,9 @@ function runDirOwnershipFailures(inputs: IntegrityInputs, runDir: EvidenceListin
  * Check 6, `results-ownership`: a shard subdirectory
  * holds only its `canary.txt`, `result.txt`, `package.sha256`,
  * `dependency-fingerprint.txt`, `docker.log` and the logs of its assigned
- * scripts, plus at most 64 named SR-8 measurement files per assigned burst
- * script, each a regular file; every other entry, a directory or a link
- * included, fails naming the shard. The run directory holds only
+ * scripts, plus at most 64 named SR-8 measurement files and 64 named failure
+ * queue copies per assigned burst script, each a regular file; every other
+ * entry, a directory or a link included, fails naming the shard. The run directory holds only
  * `status.json`, `runner.log`, the directory `package/` (whose contents are
  * not judged) and the run's shard subdirectories; every other entry fails
  * naming the run directory.

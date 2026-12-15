@@ -32,7 +32,7 @@ RESTART_COVERAGE="$(real_busy_send "${REAL_KEY}")" || exit 1
 case "${RESTART_COVERAGE}" in
     covered)
         FAULT_MARK="$(ad_shim_mark)"
-        real_fault send-keys send_mode=wait_turn cant-send=held_count 2
+        real_fault send-keys send_mode=steer_turn cant-send=held_count 2
         ;;
     not_covered)
     real_fault send-keys no_enter swallow 1

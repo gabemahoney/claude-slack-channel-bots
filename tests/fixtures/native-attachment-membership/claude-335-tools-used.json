@@ -1,0 +1,11 @@
+{
+  "description": "Native Claude Code tools-used bookkeeping record (b.xgk). Untimed, no uuid; written when the session's loaded deferred-tool registry is non-empty and changed since the last stamp. tools lists the registry's tool names (loaded definitions, like ToolSearch tool_reference blocks), not tool executions.",
+  "provenance": {
+    "static": "Claude Code 2.1.332 bundled JS, read without executing: appendEntry({type:\"tools-used\",tools:<registry>.names(),sessionId}); branch writer {type:\"tools-used\",sessionId,tools:[...toolsUsedAtEntry]}. Same session writer in the binary with sha256 86dc1fcc69498159eaf15f446613e847010f9036bfbbdffd4c49350be8489ada.",
+    "observed_2_1_335": "12 redacted failure-evidence records, at:null, sessionId present, no uuid: jobs j20261203140857-d53948, j20261203140859-fbd393, j20261203140901-583f20 (CC 2.1.335 sha256 bddfd8542422b9ffa26d9d21e5cad439fa825a211ec471cbe36b79ba51fbd848). Raw 2.1.335 record keys not captured; the oracle accepts only this exact shape and fails closed otherwise."
+  },
+  "shapes": [
+    { "name": "reply-loaded", "record": { "type": "tools-used", "tools": ["mcp__slack-channel-router__reply"], "sessionId": "session" } },
+    { "name": "several-loaded", "record": { "type": "tools-used", "tools": ["mcp__slack-channel-router__reply", "mcp__slack-channel-router__fetch_messages"], "sessionId": "session" } }
+  ]
+}

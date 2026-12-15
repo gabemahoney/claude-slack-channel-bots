@@ -1,8 +1,9 @@
-/** Temporary SRD t1.kii.kn surface until AD publishes its E2 client.
- * No runtime shim: 0.12 drops these options. Covered delivery requires the
- * matching client's getDelivery method; package.json deliberately stays pinned.
+/** Local SRD t1.kii.kn result shapes pending replacement with client types.
+ * The pinned 0.19.1 client natively declares GetResult.busy_send and delivery,
+ * SendKeysParams' busy-send options and PauseParams.only_if_waiting, and
+ * provides getDelivery. No module augmentation is needed; these local shapes
+ * remain until the separate client-type replacement.
  */
-import 'agent-director'
 
 export interface BusyDeliveryResult {
   caller_uuid?: string; request_id?: string
@@ -23,21 +24,7 @@ export interface CantSendDetails {
 }
 export type NotPausableCause = 'not_waiting' | 'turn_pending' | 'pause_in_progress' | 'pause_uncertain' | 'exit_uncertain' | 'agent_not_covered'
 
-declare module 'agent-director' {
-  interface GetResult {
-    busy_send?: 'covered' | 'not_covered'
-    delivery?: { awaiting_turn_start: number }
-  }
-  interface SendKeysParams {
-    send_mode?: 'wait_turn' | 'steer_turn'
-    confirmed_delivery?: boolean
-    caller_uuid?: string
-    delivery_request_id?: string
-  }
-  interface PauseParams { only_if_waiting?: boolean }
-}
-
-/** Optional until the matching runtime client is installed. Never polyfilled. */
+/** Optional for clients without getDelivery. Never polyfilled. */
 export interface BusySendClient {
   getDelivery?(params: { caller_uuid: string; delivery_request_id: string }): Promise<BusyDeliveryLookup>
 }

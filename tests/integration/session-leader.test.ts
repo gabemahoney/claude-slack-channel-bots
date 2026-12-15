@@ -70,7 +70,6 @@ describe('isSessionLeader stat parsing on a real detached child', () => {
         stdout: 'pipe',
         stderr: 'ignore',
         env: hostSafeChildEnv(scratchDir, { tools: ['bun'] }),
-        // @ts-expect-error Bun typings may lag; detached is honored at runtime.
         detached: true,
       })
       let out: string

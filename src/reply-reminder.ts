@@ -2,6 +2,7 @@
 import type { GetResult } from 'agent-director'
 import type { ReplyReminderQueue, QueueItem, ReplyCallTarget } from './delivery-queue.ts'
 import { systemDeliveryClock, type DeliveryClock } from './delivery-lifecycle.ts'
+import { runOutsideAttempts } from './unavailable-retry.ts'
 
 export const REPLY_REMINDER_TEXT = "You received a Slack message and you haven't replied. If you meant to answer in Slack, do it now with the reply tool. Ask people questions with reply, never at the terminal. If no reply is needed, just end your turn."
 export const REPLY_REMINDER_POLL_MS = 1000
@@ -40,7 +41,7 @@ export function createReplyReminders(deps: {
   function schedule(key: string, s: State, ms = deps.pollMs ?? REPLY_REMINDER_POLL_MS): void {
     cancelTimer(s)
     if (stopped || s.busy || !pending(key, s)) return
-    s.timer = clock.setTimeout(() => { s.timer = undefined; void tick(key, s) }, ms)
+    s.timer = runOutsideAttempts(() => clock.setTimeout(() => { s.timer = undefined; void tick(key, s) }, ms))
   }
   async function flush(key: string, s: State): Promise<void> {
     if (s.cancel) { await deps.queue.cancelReplyReminders(key); s.cancel = false }
@@ -67,9 +68,9 @@ export function createReplyReminders(deps: {
   function run(key: string, s: State, work: () => Promise<void>): Promise<void> {
     cancelTimer(s)
     let queued: Promise<void>
-    queued = (s.busy ?? Promise.resolve()).then(work).catch(error => deps.onError(key, error)).finally(() => {
+    queued = runOutsideAttempts(() => (s.busy ?? Promise.resolve()).then(work).catch(error => deps.onError(key, error)).finally(() => {
       if (s.busy === queued) { s.busy = undefined; schedule(key, s) }
-    })
+    }))
     s.busy = queued
     return queued
   }

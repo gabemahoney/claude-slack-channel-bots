@@ -8,9 +8,10 @@ import { afterEach, describe, expect, test } from 'bun:test'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import * as fs from 'node:fs'
 import { createDeliveryPreparation, type DeliveryPreparation } from '../src/delivery-intake.ts'
 import type { DeliveryEngineEvent } from '../src/delivery-engine.ts'
-import type { DeliveryQueue, FixedRecord, QueueItem, QueueRecord, ReactionAcceptedInput, WithdrawnRecord } from '../src/delivery-queue.ts'
+import { QueueAppendCancelled, type DeliveryQueue, type FixedRecord, type QueueItem, type QueueRecord, type ReactionAcceptedInput, type WithdrawnRecord } from '../src/delivery-queue.ts'
 import { createPersonaRouting } from '../src/persona-routing.ts'
 import { RETYPE_BACKOFF_MS } from '../src/delivery-constants.ts'
 import { buildReactionMessageUnknownLine, buildReactionWithdrawnLine } from '../src/reaction-preparation-diagnostics.ts'
@@ -24,7 +25,7 @@ import { assertNoLeak, LEAK_SENTINEL, sentinelInMessage, writtenFile } from './t
 import { makeSharedAuthority } from './test-helpers/shared-channels.ts'
 import { createChannelDeliveryStore } from '../src/channel-delivery.ts'
 import { observedMembership } from './test-helpers/persona-routing-harness.ts'
-import { durableIo, heldStep } from './test-helpers/durable-io.ts'
+import { durableIo, heldStep, holdFirstSync } from './test-helpers/durable-io.ts'
 
 const harnesses: EngineHarness[] = []
 const preparations: DeliveryPreparation[] = []
@@ -513,6 +514,203 @@ async function unfixed(h: EngineHarness, text: string) {
   if (result.status !== 'accepted' || !result.item) throw new Error('fixture unfixed acceptance failed')
   return result.item
 }
+
+describe('preparation on service restoration', () => {
+  const diskRecords = () => [1, 2].map(seq => acceptedRecord(seq, injectedInput({ text: `disk ${seq}`, ts: `${seq}.000000` }), START))
+
+  test.each(['recovery-first', 'injection-first'] as const)('%s shares replay loading without taking current-run ACK or answer ownership', async order => {
+    let eligible = false, loads = 0
+    const h = await harness({ canMaintain: () => eligible, seedQueue: root => seedQueue(root, diskRecords()) })
+    const p = preparer(h), loading = heldStep(), entered = heldStep()
+    releases.push(loading.release)
+    const load = h.queue.loadForRecovery!.bind(h.queue)
+    h.queue.loadForRecovery = async (key, current) => {
+      loads++
+      const boundary = await load(key, current)
+      entered.release()
+      await loading.promise
+      return boundary
+    }
+    expect(h.queue.items('alpha')).toEqual([])
+    let recovering: Promise<void> | undefined
+    if (order === 'recovery-first') {
+      eligible = true
+      recovering = p.preparation.reclaim(['alpha'])
+      await entered.promise
+    }
+    const injected = await p.preparation.accept('alpha', injectedInput({ text: 'answer held' }))
+    const slack = await h.queue.accept('alpha', slackInput({ text: 'ACK held' }))
+    expect([injected.status, slack.status]).toEqual(['accepted', 'accepted'])
+    if (slack.status !== 'accepted') throw new Error('fixture acceptance failed')
+    eligible = true
+    recovering ??= p.preparation.reclaim(['alpha'])
+    await entered.promise
+    const joined = p.preparation.reclaim(['alpha'])
+    expect(loads).toBe(1)
+    loading.release()
+    await Promise.all([recovering, joined])
+    expect(h.records().filter(r => r.kind === 'fixed').map(r => r.seq)).toEqual([1, 2])
+    expect(p.preparation.owns('alpha', 3)).toBe(false)
+    expect(p.preparation.owns('alpha', 4)).toBe(false)
+    expect(lookups(p)).toBe(0)
+    expect(h.clock.pending().map(t => t.delayMs)).toEqual([0])
+    await h.clock.runNext()
+    expect(h.queue.item('alpha', 3)!.fixed).toBeDefined()
+    expect(h.queue.item('alpha', 4)!.fixed).toBeUndefined()
+    await p.preparation.prepare('alpha', slack.item!)
+    expect(h.records().filter(r => r.kind === 'fixed').map(r => r.seq)).toEqual([1, 2, 3, 4])
+    expect(p.wakes).toEqual(['alpha', 'alpha', 'alpha', 'alpha'])
+    expect(h.clock.pendingCount()).toBe(0)
+  })
+
+  test.each(['read', 'quarantine', 'repair'] as const)('%s failure retains one bounded autonomous recovery owner and permits a healthy peer', async fault => {
+    let eligible = false, fail = true, path = '', faults = 0
+    const io = durableIo({ base: { ...fs,
+      readFileSync(file: fs.PathOrFileDescriptor, ...args: unknown[]) {
+        if (fail && fault === 'read' && String(file) === path) { faults++; throw new Error('EIO replay read') }
+        return (fs.readFileSync as Function)(file, ...args)
+      },
+      openSync(...args: Parameters<typeof fs.openSync>) {
+        if (fail && fault === 'repair' && String(args[0]).startsWith(path + '.') && String(args[0]).endsWith('.tmp')) { faults++; throw new Error('EIO replay repair') }
+        return fs.openSync(...args)
+      },
+    } as typeof fs, before(step) {
+      if (fail && fault === 'quarantine' && step.op === 'fsync' && step.path.includes('.unreadable-')) { faults++; throw new Error('EIO replay quarantine') }
+    } })
+    const h = await harness({ keys: ['alpha', 'beta'], queueFs: io.fs, canMaintain: key => key === 'beta' || eligible,
+      seedQueue: root => { path = queuePath(root); seedQueue(root, [diskRecords()[0]!, '{"v":99,"kind":"accepted","seq":9}\n']) } })
+    const p = preparer(h)
+    eligible = true
+    await Promise.all([p.preparation.reclaim(['alpha']), p.preparation.reclaim(['alpha'])])
+    // Quarantine's failed append also attempts its rollback fsync; repair
+    // fails once on load and once on preparation's first append.
+    expect(faults).toBe(fault === 'read' ? 1 : 2)
+    expect(h.queue.item('alpha', 1)?.fixed).toBeUndefined()
+    expect(h.clock.pending().map(t => t.delayMs)).toEqual([RETYPE_BACKOFF_MS[0]])
+    const peer = await h.queue.accept('beta', injectedInput({ text: 'healthy' }))
+    if (peer.status !== 'accepted') throw new Error('fixture peer acceptance failed')
+    await p.preparation.prepare('beta', peer.item!)
+    expect(p.wakes).toEqual(['beta'])
+    fail = false
+    await h.clock.advance(RETYPE_BACKOFF_MS[0])
+    expect(h.queue.item('alpha', 1)!.fixed).toBeDefined()
+    expect(h.records().filter(r => r.kind === 'fixed')).toHaveLength(1)
+    expect(p.preparation.owns('alpha', 1)).toBe(false)
+    expect(p.wakes).toEqual(['beta', 'alpha'])
+    expect(h.clock.pendingCount()).toBe(0)
+  })
+
+  test.each(['forget', 'stop'] as const)('%s cancels recovery backoff and leaves no late load or rearm', async how => {
+    let eligible = false, reads = 0, path = ''
+    const h = await harness({ canMaintain: () => eligible, seedQueue: root => { path = queuePath(root); seedQueue(root, diskRecords()) },
+      queueFs: { ...fs, readFileSync(file: fs.PathOrFileDescriptor, ...args: unknown[]) {
+        if (String(file) === path) { reads++; throw new Error('EIO replay read') }
+        return (fs.readFileSync as Function)(file, ...args)
+      } } as typeof fs })
+    const p = preparer(h)
+    eligible = true
+    await p.preparation.reclaim(['alpha'])
+    expect(reads).toBe(1)
+    expect(h.clock.pending().map(t => t.delayMs)).toEqual([RETYPE_BACKOFF_MS[0]])
+    if (how === 'stop') await p.preparation.stop()
+    else p.preparation.forget('alpha')
+    await h.clock.advance(RETYPE_BACKOFF_MS.at(-1)! * 2)
+    expect(reads).toBe(1)
+    expect(h.clock.pendingCount()).toBe(0)
+    expect(p.wakes).toEqual([])
+  })
+
+  test.each(['ordinary', 'reaction'] as const)('refusal before deferred %s reads leaves work open for restoration with its stored facts', async kind => {
+    let eligible = true
+    const h = await harness({ canMaintain: () => eligible }), p = preparer(h)
+    const accepted = await h.queue.accept('alpha', kind === 'reaction' ? botToolReaction({ mode: 'open' }) : slackInput())
+    if (accepted.status !== 'accepted') throw new Error('fixture acceptance failed')
+    const preparing = p.preparation.prepare('alpha', accepted.item!)
+    eligible = false
+    await preparing
+    expect(lookups(p)).toBe(0)
+    expect(outcomes(h)).toEqual([])
+    expect(p.wakes).toEqual([])
+    expect(p.logs).toEqual([])
+    expect(h.queue.isWritable!('alpha')).toBe(true)
+    expect(h.clock.pendingCount()).toBe(0)
+    p.stub.script.replies.push(exact())
+    p.stub.script.info.push(conversation(PUBLIC))
+    eligible = true
+    await p.preparation.reclaim(['alpha'])
+    const fixed = h.queue.item('alpha', 1)!.fixed!
+    expect(fixed).toBeDefined()
+    if (kind === 'reaction') {
+      expect(fixed.parts).toEqual(buildTagParts(notice({ user: STORED_B_NAME, user_id: B_USER })))
+      expect(h.queue.item('alpha', 1)!.accepted).toMatchObject({ mode: 'open', reactor_persona_name: STORED_B_NAME })
+      expect(p.resolved).toEqual([])
+    }
+    expect(p.wakes).toEqual(['alpha'])
+    expect(h.clock.pendingCount()).toBe(0)
+  })
+
+  test('restoration joining a cancelled append acquires one retry and progresses without another reclaim', async () => {
+    let eligible = true
+    const gate = holdFirstSync(path => path.endsWith('/alpha.jsonl'), { armed: false })
+    releases.push(gate.gate.release)
+    const h = await harness({ canMaintain: () => eligible, queueFs: gate.io.fs })
+    const item = await unfixed(h, 'cancelled then restored'), cancelled = heldStep(), releaseCancellation = heldStep()
+    releases.push(releaseCancellation.release)
+    const append = h.queue.append.bind(h.queue)
+    h.queue.append = async (key, record, current) => {
+      try { await append(key, record, current) }
+      catch (error) {
+        if (error instanceof QueueAppendCancelled) { cancelled.release(); await releaseCancellation.promise }
+        throw error
+      }
+    }
+    const p = preparer(h)
+    gate.state.armed = true
+    const accepting = h.queue.accept('alpha', injectedInput({ text: 'intake still owns this' }))
+    await gate.reached()
+    const preparing = p.preparation.prepare('alpha', item)
+    await h.clock.flush()
+    eligible = false
+    gate.gate.release()
+    await accepting
+    await cancelled.promise
+    expect(outcomes(h)).toEqual([])
+    eligible = true
+    const restoring = p.preparation.reclaim(['alpha'])
+    await h.clock.flush()
+    expect(p.preparation.owns('alpha', 1)).toBe(true)
+    releaseCancellation.release()
+    await Promise.all([preparing, restoring])
+    expect(p.wakes).toEqual([])
+    expect(h.clock.pending().map(t => t.delayMs)).toEqual([RETYPE_BACKOFF_MS[0]])
+    await h.clock.advance(RETYPE_BACKOFF_MS[0])
+    expect(h.queue.item('alpha', 1)!.fixed).toBeDefined()
+    expect(h.queue.item('alpha', 2)!.fixed).toBeUndefined()
+    expect(p.wakes).toEqual(['alpha'])
+    expect(h.clock.pendingCount()).toBe(0)
+    expect(h.queue.isWritable!('alpha')).toBe(true)
+  })
+
+  test('refusal after a real outcome write starts keeps its publication but suppresses late reports and wakes', async () => {
+    let eligible = true
+    const gate = holdFirstSync(path => path.endsWith('/alpha.jsonl'), { armed: false })
+    releases.push(gate.gate.release)
+    const h = await harness({ canMaintain: () => eligible, queueFs: gate.io.fs }), p = preparer(h)
+    const item = await acceptReaction(h, reaction())
+    p.stub.script.replies.push(exact(SERVER_POST))
+    p.stub.script.info.push(conversation(PUBLIC))
+    gate.state.armed = true
+    const preparing = p.preparation.prepare('alpha', item)
+    await gate.reached()
+    eligible = false
+    gate.gate.release()
+    await preparing
+    expect(outcomes(h)).toEqual([withdrawal(1, 'server-post', START)])
+    expect(p.logs).toEqual([])
+    expect(p.wakes).toEqual([])
+    expect(h.clock.pendingCount()).toBe(0)
+  })
+})
 
 describe('b.gkw preparation admission lifecycle', () => {
   test('a rejected first append leaves the next ready preparation able to submit and wake only after its durable store', async () => {

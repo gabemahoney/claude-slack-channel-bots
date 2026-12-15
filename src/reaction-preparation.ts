@@ -26,7 +26,7 @@ const FUNGIBLE_MODE: ChannelMode = 'open'
 export type ReactionPreparationDecision =
   | { kind: 'fixed'; user: string; channel_name: string; thread_ts?: string; messageUnknown: boolean }
   | { kind: 'withdrawn'; reason: ReactionWithdrawalReason; failed_condition?: ReactionFungibleCondition }
-  /** No decision: a skipped lookup must be tried afresh, never treated as unknown. */
+  /** Eligibility ended; no policy decision was made and the item stays open. */
   | { kind: 'cancelled' }
 
 export interface ReactionLookupCancelled { state: 'cancelled' }
@@ -79,7 +79,7 @@ export interface ReactionMessageReadOptions {
   lookupTimeoutMs: number
   /** Aborting it settles the read as `cancelled` at once; a read not yet started is never made. */
   signal?: AbortSignal
-  /** Checked in the deferred turn immediately before issuing the read. */
+  /** Checked immediately before the deferred Slack call. */
   current?: () => boolean
 }
 
@@ -90,7 +90,7 @@ export interface ReactionLookupDeps {
   clock: ReactionLookupClock
   /** Each lookup's own bound; callers default it to NAME_LOOKUP_TIMEOUT_MS. */
   lookupTimeoutMs: number
-  /** Live preparation eligibility; a false/throwing query cancels the lookup. */
+  /** False or throwing cancels preparation without an unknown-message decision. */
   current?: () => boolean
 }
 
@@ -152,7 +152,7 @@ function bounded<T>(
       signal?.removeEventListener('abort', onAbort)
       resolve(value())
     }
-    if (signal?.aborted) return finish(cancelled)
+    if (signal?.aborted || !lookupAllowed(bound.current)) return finish(cancelled)
     signal?.addEventListener('abort', onAbort)
     timer = bound.clock.setTimeout(() => finish(timedOut), bound.lookupTimeoutMs)
     Promise.resolve().then<T | typeof NOT_STARTED>(() => {
@@ -170,6 +170,7 @@ function bounded<T>(
  * does not relabel it.
  */
 export function resolveReactionReactorName(key: string, accepted: ReactionAcceptedRecord, deps: ReactionLookupDeps): Promise<string | ReactionLookupCancelled> {
+  if (!lookupAllowed(deps.current)) return Promise.resolve({ state: 'cancelled' })
   // The queue admits a `bot-tool` record only with a non-empty persona name.
   if (accepted.origin === 'bot-tool') return Promise.resolve(accepted.reactor_persona_name!)
   const user = accepted.user
@@ -215,7 +216,7 @@ export function lookupReactionMessage(client: WebClient, channel: string, messag
   )
 }
 
-/** Cancellation is not an unknown message and must bypass the decision. */
+/** Cancellation bypasses the decision; it is never an unknown message. */
 function messageFactsOf(read: ReactionMessageRead): ReactionMessageFacts | ReactionLookupCancelled {
   if (read.state === 'cancelled') return read
   if (read.state === 'refused') return { state: 'refused', code: read.code }

@@ -1,4 +1,4 @@
-import { requireSupportedPersona } from './test-helpers/persona-config.ts'
+import { requireSupportedPersona, refusedPersona, makeMultiPersonaConfig, type PersonaSpec } from './test-helpers/persona-config.ts'
 import { _assignFixture, fixtureThreadHybridSince, configBytes, makeSharedAuthority, makeMembershipHarness, membershipPage, sharedRecoveryRequest } from './test-helpers/shared-channels.ts'
 /** Durable intake of Slack messages and reactions, and of other personas' react-tool reactions: decision wiring, persona isolation, ack boundary and immutable preparation. */
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
@@ -33,7 +33,6 @@ import { createChannelDeliveryStore } from '../src/channel-delivery.ts'
 import { makeReloadHarness } from './test-helpers/reload-harness.ts'
 import { formatPersonaDiagnostic, PERSONA_OPEN_CHANNEL, openChannelCause, PERSONA_THREAD_STAMP_UNDECIDED, threadStampUndecidedCause } from '../src/persona-diagnostics.ts'
 import { createPersonaEpisodes } from '../src/persona-episodes.ts'
-import { makeMultiPersonaConfig, type PersonaSpec } from './test-helpers/persona-config.ts'
 import { initRestart, isRestartPendingOrActive } from '../src/restart.ts'
 import { createQueuedAckCallback, createDeliveryAckCallback } from '../src/ack-tracker.ts'
 import { makeEngineHarness } from './test-helpers/delivery-engine.ts'
@@ -3043,6 +3042,18 @@ describe('reaction intake', () => {
     for (const p of h.all) { expect(records(h, p.persona.name)).toEqual([]); expect(p.stub.callLog).toEqual([]) }
     expect(h.received).toEqual([])
   }
+
+  test('refused message and reaction intake leave queues untouched while the healthy peer accepts', async () => {
+    const h = rh()
+    h.config = { ...h.config!, personas: h.config!.personas.map(p => p.name === 'alpha' ? refusedPersona(requireSupportedPersona(p)) : p) }
+    await h.receive(makeChannelMessage({ channel: CA }), ['alpha'])
+    await h.receiveReaction(reaction(), 'alpha')
+    expect(records(h)).toEqual([])
+    expect(h.p('alpha').stub.callLog).toEqual([])
+    await h.receive(makeChannelMessage({ channel: CB }), ['beta'])
+    expect(full(records(h, 'beta'))).toHaveLength(1)
+    expect(records(h)).toEqual([])
+  })
 
   test.each([
     { type: 'reaction_added', change: 'added', reactor: { user: HUMAN }, id: HUMAN, lookups: USER_LOOKUPS },

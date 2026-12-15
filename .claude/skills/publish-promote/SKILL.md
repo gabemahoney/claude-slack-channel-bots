@@ -27,7 +27,7 @@ The LLM driving /publish promote MUST NOT, in response to any failure:
 
 ## Invocation
 
-```
+```text
 /publish promote
 ```
 
@@ -35,7 +35,7 @@ No arguments. The bump kind, target version, commit SHA, tag, and tarball path a
 
 ## Procedure
 
-1. **Run `bash scripts/publish-promote.sh` with the Bash tool's maximum timeout (`timeout: 600000`, i.e. 600s).** The default 120s tool timeout is shorter than the SR-6.1 registry poll alone (a 10-minute window), so the default would kill the script mid-poll — after publish has already happened. The script reads `.publish-state.json`, verifies every precondition (manifest present and well-formed, HEAD matches, tag exists locally, package.json version matches, tarball file exists on disk with matching sha1), then idempotently pushes the commit, publishes the tarball, pushes the tag, polls the registry, sanitizes the global package.json, checks for a shadowing install (SR-7.0), removes any prior global install, reinstalls from npm, verifies, closes the postinstall trust gap (SR-7.4b), and snapshots the working tree (SR-7.5). On exit 0, relay the success summary the script printed to stdout (the manifest has been deleted — the release is complete). On any non-zero exit, relay stderr verbatim and stop.
+1. **Run `bash scripts/publish-promote.sh` with the Bash tool's maximum timeout (`timeout: 600000`, i.e. 600s).** The default 120s tool timeout is shorter than the SR-6.1 registry poll alone (a 10-minute window), so the default would kill the script mid-poll — after publish has already happened. The script reads `.publish-state.json`, verifies every precondition (manifest present and well-formed, HEAD matches, tag exists locally, package.json version matches, tarball file exists on disk with matching sha1), then idempotently pushes the commit, publishes the tarball, pushes the tag, polls the registry, sanitizes the global package.json, checks for a shadowing install (SR-7.0), removes any prior global install, reinstalls from npm, verifies, attempts postinstall trust and checks the files (SR-7.4b), and snapshots the working tree (SR-7.5). On exit 0, relay the success summary the script printed to stdout (the manifest has been deleted — the release is complete). On any non-zero exit, relay stderr verbatim and stop.
 
 The LLM driving /publish promote MUST NOT execute any bash command outside of `bash scripts/publish-promote.sh`. Recovery commands named in stderr are for the operator.
 
@@ -57,7 +57,29 @@ Tool timeout during the poll (no exit code, no SR-X.Y block): even at 600s, a sl
 
 SR-7.0 (pre-install shadow check) has no exit code of its own — it runs before the remove/install step and never fails the release. It resolves `claude-slack-channel-bots` on PATH as promote found it, and warns on stderr when that resolves outside the prefix promote is about to install into (a second bun global prefix, or a symlink farm pointing at a repo checkout). The warning carries the shared shadow report: the PATH entry, the symlink chain, the resolved path, the expected prefix, and the exact manual remediation. It only warns because aborting before the install would leave the host with the stale copy *and* no new install — strictly worse. Operator action: clear the shadowing install per the report's commands. If the shadowing copy still resolves on PATH after the install, SR-7.4 exits 72 with the same report, after the release has published (the version is on npm, the commit and tag are on origin), so that exit neither undoes nor blocks the release; the fix is still to remove the shadowing copy. An SR-7.0 warning on an otherwise-green run therefore means the new version did land and won PATH. The LLM relays the warning verbatim and keeps going; it must not run any of the remediation commands itself.
 
-SR-7.4b (postinstall trust) has no exit code of its own — it runs after SR-7.4 verification succeeds and never fails the release. Bun blocks a package's postinstall unless the global manifest lists it in `trustedDependencies`, so on a fresh global prefix the install succeeds while `src/postinstall.ts` never runs. The block adds the trust entry when it is missing (`bun pm -g trust claude-slack-channel-bots`), then checks that the two files postinstall scaffolds that the server and its persona sessions need exist: `config.json` under the state dir (`$SLACK_STATE_DIR`, default `~/.config/claude-slack-channel-bots`), which `start` requires, and `~/.claude/slack-mcp.json`, the default MCP config persona sessions are launched with. The debugging-skill link postinstall also creates is a convenience and is not checked. If either file is still missing it prints a stderr WARNING naming the missing ones, with one consequence sentence per missing file, and exits 0 anyway — the release is published, tagged and verified, and the artifacts are skeletons an operator recreates in one command. Operator action: rerun `bun pm -g trust claude-slack-channel-bots`, confirm it prints a `✓ [postinstall]` line, and re-check the paths (trust swallows the postinstall's stdout, so the files on disk are the proof). Left without `config.json`, `claude-slack-channel-bots start` later dies with "missing prerequisite: config.json"; left without `slack-mcp.json`, persona sessions launched with the default `mcp_config_path` cannot reach the server's MCP endpoint. The LLM relays the warning verbatim and keeps going.
+SR-7.4b (postinstall trust) has no exit code of its own — it runs after SR-7.4 verification succeeds and never fails the release. When the global manifest lacks the package's trust entry, the block attempts `bun pm -g trust claude-slack-channel-bots`; a refusal is tolerated.
+
+It then checks the two files postinstall scaffolds: `config.json` under the state directory (`$SLACK_STATE_DIR`, default `~/.config/claude-slack-channel-bots`) and `~/.claude/slack-mcp.json`. The debugging-skill link is a convenience and is not checked.
+
+If either file is missing, the block prints a stderr WARNING naming the missing files and one consequence per missing file, then exits 0 anyway. The release is published, tagged and verified; the missing skeletons need operator recovery.
+
+Operator recovery:
+
+On bun ≥ 1.1, run `bun pm -g untrusted` and run `bun pm -g trust claude-slack-channel-bots` only if it lists the package. Trust is optional; the files on disk are the only pass criterion.
+
+The `0 scripts ran … already trusted` exit 1 is harmless and never a rollback trigger. On bun 1.0.x, both subcommands report `unknown command`; skip them.
+
+If `config.json` or `~/.claude/slack-mcp.json` is missing, run:
+
+```sh
+(cd "${BUN_INSTALL:-$HOME/.bun}/install/global/node_modules/claude-slack-channel-bots" && bun run postinstall)
+```
+
+Re-check both files before proceeding. Both files present passes even if trust is unavailable or the global manifest has no trust entry.
+
+Without `config.json`, `claude-slack-channel-bots start` dies with "missing prerequisite: config.json". Without `slack-mcp.json`, persona sessions using the default `mcp_config_path` cannot reach the server's MCP endpoint.
+
+The LLM relays the warning verbatim and keeps going; it must not execute the recovery commands itself.
 
 SR-7.5 (post-verify working-tree snapshot) has no exit code of its own — it runs after verification succeeds and never fails the release. The script snapshots which files are dirty at start, so it can distinguish promote-induced dirt from operator dirt. It reverts `package.json` / `bun.lock` only when they were clean at start and dirty after (promote-induced transitive-dep range drift), printing the success line only if that `git checkout` actually succeeded. `package.json` / `bun.lock` dirt that pre-existed promote is deliberately left untouched with a stderr NOTE, protecting intentional operator edits. Any other dirty file, or a revert that failed, gets a loud stderr warning. Every path still exits 0 (the release is already published, tagged, and verified); the operator decides whether the remaining dirt is load-bearing.
 

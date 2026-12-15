@@ -16,7 +16,7 @@ import { makeDeferredWebApiCall } from './test-helpers/slack-stub.ts'
 import { endedTurn, promptEntry, replyEntry, writeTranscript } from './test-helpers/working-row-panes.ts'
 import { readThreads, threadPath } from './test-helpers/thread-memory.ts'
 import { makeReloadHarness, NO_RUN_ACTIVITY, type ReloadHarness, type ReloadRun, type ReloadRunOptions } from './test-helpers/reload-harness.ts'
-import { AGENT_UPGRADE_FIXTURES, AGENT_UPGRADE_REVISIONS, materializeAgentUpgrade, readAgentUpgradeManifest, sha256,
+import { AGENT_UPGRADE_FIXTURES, AGENT_UPGRADE_REVISIONS, materializeAgentUpgrade, readAgentUpgradeManifest, sha256, withAgentUpgradeDelivery,
   type HistoricalBot, type UpgradeRelease } from './test-helpers/agent-selection-upgrade.ts'
 
 const manifest = readAgentUpgradeManifest()
@@ -38,12 +38,28 @@ function arrange(release: UpgradeRelease) {
   const historical = readFileSync(join(fixture.evidence, 'config.json.last-applied'), 'utf8')
   expect(h.readRecord()!.toString()).toBe(historical.split(fixture.metadata.generationHome).join(h.home))
   expect(h.readConfig()).toEqual(readFileSync(join(fixture.evidence, 'config.json')))
-  return { h, ...fixture }
+  // The raw generation and the relocated copy above stay measured evidence.
+  // Contemporary behavior tests declare Typed in a separate scratch copy;
+  // neither bridge's Agent choice nor 0.19.1's absent Agent is changed.
+  const input = withAgentUpgradeDelivery(fixture.input)
+  const record = JSON.parse(h.readRecord()!.toString())
+  const authority = structuredClone(record.personas)
+  record.source = withAgentUpgradeDelivery(record.source)
+  record.applied = withAgentUpgradeDelivery(record.applied)
+  record.sourceBytesBase64 = Buffer.from(JSON.stringify(withAgentUpgradeDelivery(
+    JSON.parse(Buffer.from(record.sourceBytesBase64, 'base64').toString()),
+  ))).toString('base64')
+  h.writeConfig(input); h.writeRecordBytes(JSON.stringify(record))
+  expect(record.personas).toEqual(authority)
+  expect(fixture.input.personas.every(p => !Object.hasOwn(p, 'agent_delivery'))).toBe(true)
+  expect(historical).toBe(readFileSync(join(fixture.evidence, 'config.json.last-applied'), 'utf8'))
+  return { h, ...fixture, input }
 }
 
 async function start(h: ReloadHarness, options: Pick<ReloadRunOptions, 'threadMemory' | 'slack' | 'lookupTimeoutMs'> = {}) {
   const reads: string[] = []
   const run = await h.startDetecting({ realLifecycle: true, realLaunch: true, delivery: true, threadMemory: {}, ...options,
+    onReconnectEnter: (_key, register) => { register() },
     bringUpFs: { openFile(path) { reads.push(path); return DEFAULT_CREDENTIALS_FS.openFile(path) } } })
   runs.push(run)
   expect(run.outcome.kind).toBe('applied')
@@ -233,7 +249,7 @@ test('bridge confirmation retains each Conversation, queue and Thread Memory thr
   expect(second.run.delivery!.errors).toEqual([])
 })
 
-test('untouched 0.19.1 omissions are isolated, then selective confirmation and mixed restart restore the original Conversations', async () => {
+test('0.19.1 Agent omissions are isolated with contemporary Typed declarations, then selective confirmation and mixed restart restore the original Conversations', async () => {
   const { h, metadata, input, sealFs } = arrange('0.19.1')
   const [alpha, bravo] = metadata.bots as [HistoricalBot, HistoricalBot]
   const initialRecord = h.readRecord()
@@ -278,6 +294,7 @@ const RETAINED_SLACK = ['retained Slack first', 'retained Slack second']
 async function recoveryFixture() {
   const h = makeReloadHarness(); harnesses.push(h)
   const personas = ['alpha', 'bravo'].map((key, index) => h.persona(key, {
+    agent_delivery: 'typed',
     claude_config_dir: join(h.home, key, 'config'),
     channels: [{ id: `CRECOVER${index + 1}`, delivery: 'all' }], permission_prompts: `CRECOVER${index + 1}`,
   }))

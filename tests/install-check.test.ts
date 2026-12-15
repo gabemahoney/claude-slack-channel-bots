@@ -83,6 +83,9 @@ import {
   buildInstallCheckPhase1Note,
   buildSystemInstallTooOldMessage,
   HOST_VERSION_FAIL_OTHER,
+  buildAgentDeliveryHostNote,
+  meetsPhase1Floor,
+  meetsAgentDeliveryFloor,
   INSTALL_CHECK_PHASE1_NOTE_PHRASE,
   PHASE1_RUNBOOK_SECTION_TITLE,
   PUBLISHING_HOST_BLOCK_HEADING,
@@ -115,6 +118,9 @@ import {
 import {
   BELOW_CLIENT_MIN_VERSION,
   CLIENT_MIN_VERSION,
+  AGENT_DELIVERY_VERSION,
+  AGENT_DELIVERY_LATER_PATCH,
+  PRE_AGENT_DELIVERY_AD_VERSION,
   DEV_PLACEHOLDER_VERSION,
   DEV_UNPARSEABLE_VERSION,
   FLOOR_SUBPATH,
@@ -131,12 +137,14 @@ import {
 } from './test-helpers/credentials.ts'
 import {
   cannedFailureResult,
+  cannedSuccessResult,
   makeMalformedFloorJson,
   makeMissingFieldFloorJson,
   makeVersionFloorJson,
   UNREACHABLE_REASONS,
 } from './test-helpers/install-check-fixtures.ts'
 import { flat } from './test-helpers/markdown.ts'
+import { withoutAgentDeliveryRunbookSpan } from './test-helpers/ad-version-entries.ts'
 import { INSTALL_OR_REMOVAL_FORMS, UPGRADE_FORMS } from './test-helpers/upgrade-forms.ts'
 
 // ---------------------------------------------------------------------------
@@ -146,7 +154,7 @@ import { INSTALL_OR_REMOVAL_FORMS, UPGRADE_FORMS } from './test-helpers/upgrade-
 /** A distinct host binary path per case, so a result shows the path it was given is passed through. */
 const binaryPath = (label: string): string => join(tmpdir(), 'cscb-install-check', label, 'agent-director')
 
-/** Resolved versions the client's strict rule cannot parse. */
+/** Resolved versions CSCB's strict rule cannot parse. */
 const UNPARSEABLE_VERSIONS: ReadonlyArray<[label: string, version: string]> = [
   ['leading v on the client minimum', `v${CLIENT_MIN_VERSION}`],
   ['leading v on the Phase 1 release candidate', `v${PHASE1_RC_VERSION}`],
@@ -267,12 +275,13 @@ afterEach(() => {
 // Passing binaries
 // ---------------------------------------------------------------------------
 
-describe('runInstallCheck: a binary at the Phase 1 floor passes with no note', () => {
-  test('CLIENT_MIN_VERSION: success, path and version echoed, floor is the client minimum, no note', async () => {
+describe('runInstallCheck: Agent Delivery host floor', () => {
+  test.each([CLIENT_MIN_VERSION, PRE_AGENT_DELIVERY_AD_VERSION, AGENT_DELIVERY_VERSION, AGENT_DELIVERY_LATER_PATCH])('%s: one resolver call, success with the release-specific note only below the serving floor', async version => {
     const path = binaryPath('released-floor')
-    const { result, calls } = await check({ version: CLIENT_MIN_VERSION, path })
-    expect(result).toEqual({ ok: true, binaryPath: path, binaryVersion: CLIENT_MIN_VERSION, floor: CLIENT_MIN_VERSION })
-    if (result.ok) expect('note' in result).toBe(false)
+    const { result, calls } = await check({ version, path })
+    const note = meetsAgentDeliveryFloor(version) ? {} : { note: buildAgentDeliveryHostNote({ foundVersion: version, binaryPath: path }) }
+    expect(result).toEqual({ ok: true, binaryPath: path, binaryVersion: version, floor: CLIENT_MIN_VERSION, ...note })
+    expect(result).toEqual(cannedSuccessResult({ binaryVersion: version, binaryPath: path }))
     expect(calls).toHaveLength(1)
   })
 })
@@ -767,7 +776,7 @@ describe('the forbidden forms the sweep adds: self-checks', () => {
 describe('runInstallCheck: no message and no note advises upgrading, re-installing or installing agent-director, or removing a file', () => {
   /** Every case above, as a (floor seed, resolver) pair. */
   const SWEEP: ReadonlyArray<[label: string, floor: string | InstallCheckFailure, resolve: InstallCheckResolveSystemBinary]> = [
-    ...[PHASE1_RC_VERSION, OLD_AD_VERSION, DEV_PLACEHOLDER_VERSION, CLIENT_MIN_VERSION, BELOW_CLIENT_MIN_VERSION].map(
+    ...[PHASE1_RC_VERSION, OLD_AD_VERSION, DEV_PLACEHOLDER_VERSION, CLIENT_MIN_VERSION, BELOW_CLIENT_MIN_VERSION, PRE_AGENT_DELIVERY_AD_VERSION, AGENT_DELIVERY_VERSION].map(
       (version): [string, string, InstallCheckResolveSystemBinary] => [
         `resolved ${version}`,
         CLIENT_MIN_VERSION,
@@ -802,7 +811,8 @@ describe('runInstallCheck: no message and no note advises upgrading, re-installi
       resetCacheForTests()
       setFloorForTests(floor)
       const result = await runInstallCheck({ resolveSystemBinary: resolve })
-      const text = result.ok ? result.note : result.message
+      const raw = result.ok ? result.note : result.message
+      const text = raw !== undefined && result.ok && meetsPhase1Floor(result.binaryVersion) && !meetsAgentDeliveryFloor(result.binaryVersion) ? withoutAgentDeliveryRunbookSpan(raw) : raw
       if (text === undefined) continue
       texts.push(text)
       expect({ label, upgradeAgentDirector: /upgrade\s+agent-director/i.test(text) }).toEqual({
@@ -813,7 +823,7 @@ describe('runInstallCheck: no message and no note advises upgrading, re-installi
         expect({ label, form, matches: pattern.test(flat(text)) }).toEqual({ label, form, matches: false })
       }
     }
-    // Every case but the one passing with no note produced a text to check.
+    // Exactly the modern passing control has no note.
     expect(texts).toHaveLength(SWEEP.length - 1)
   })
 })

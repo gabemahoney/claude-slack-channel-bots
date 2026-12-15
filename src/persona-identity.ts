@@ -375,6 +375,8 @@ export type PersonaSpawnEnvInput = PersonaSpawnEnvBase & (
  * fixed unattended controls; an always-set folder uses the supplied strict
  * real path. The legacy input retains the original environment and order.
  * Resume restores the environment agent-director stored at spawn.
+ * Existing tmux globals may supply an omitted selector; explicit spawn overrides
+ * never carry HOME or secrets.
  */
 export function personaSpawnEnv(input: PersonaSpawnEnvInput): Record<string, string> {
   const folder = input.agentFolder ?? CLAUDE_PROFILE.agentFolder

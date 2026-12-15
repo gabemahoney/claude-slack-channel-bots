@@ -406,7 +406,7 @@ step_first_life() {
   "personas": [
     {
       "name": "${U_NAME}",
-      "agent": "claude",
+      "agent": "claude", "agent_delivery": "busy_send",
       "credentials_file": "${creds}/${U_KEY}.json",
       "working_directory": "${U_WORK}",
       "channels": [{ "id": "${U_CHANNEL}", "delivery": "all" }],
@@ -493,7 +493,7 @@ step_other_row() {
     dir="$(make_workdir other)"
     stub_mode "${dir}" "${STUB_MODE_AT_ONCE}"
     stub_mode "${dir}" "${STUB_MODE_SILENT}"
-    ad_capture spawn --agent claude --cwd "${dir}" --instance-id "${OTHER_ID}" --tmux-session-name "${OTHER_SESSION}" --no-pre-trust
+    ad_capture spawn "${SCENARIO_CLAUDE_DELIVERY_ARGS[@]}" --agent claude --cwd "${dir}" --instance-id "${OTHER_ID}" --tmux-session-name "${OTHER_SESSION}" --no-pre-trust
     if (( AD_RC != 0 )); then
         sed 's/^/  | /' "${AD_OUT}" "${AD_ERR}" >&2
         fail "${step}: the harness spawn of ${OTHER_ID} exited ${AD_RC}"
@@ -843,6 +843,7 @@ fi
 echo "${TEST_NAME}: end: the shim's log holds one delete, at line $(field_of 1 "${DELETES}"), from the scenario's own shell"
 stop_tracked_pid "${SLACK_STUB_PID}" 10 "the Slack stub did not exit on SIGTERM"
 
+assert_paired_boot_templates
 assert_no_server_tmux
 assert_no_cscb_include_finished
 assert_no_cscb_delete

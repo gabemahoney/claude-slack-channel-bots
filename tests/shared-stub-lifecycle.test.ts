@@ -2,12 +2,156 @@ import { expect, test } from 'bun:test'
 import { CLAUDE_PROFILE } from '../src/agent-profiles.ts'
 import { installLifecycleTrace, lifecycleProjection, reconnectLogProjection, waitForCoveredReconnect, type LifecycleSnapshot } from './integration/fixtures/shared-stub-lifecycle.ts'
 import { COVERED_RESUME_RESUMED, createCoveredReconnect } from '../src/covered-delivery.ts'
-import { pairReceipt, textHash } from './integration/fixtures/stub-submission-audit.ts'
+import { pairReceipt, textHash, coveredScenarioAssertion } from './integration/fixtures/stub-submission-audit.ts'
 import { assertNoLeak, fakeToken, BOT_TOKEN_PREFIX } from './test-helpers/credentials.ts'
-import { readFileSync, readdirSync } from 'node:fs'
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
 import { createFakeClock } from './test-helpers/fake-clock.ts'
 import * as lifecycle from './integration/fixtures/shared-stub-lifecycle.ts'
+
+function separateWakeEvidence() {
+  const before = { ...snapshot(), observedAt: 2000 }, current = snapshot()
+  const head = { instance_id: before.row.instance_id, session_id: before.row.session_id, pid: 10,
+    text_hash: textHash('head'), at: '2.1', covered: true, wake_ended: true, restart_at: 2000 }
+  const tail = { command: 'covered-take-in', event: 'FileChanged', pid: 10, at: '2.2',
+    instance_id: head.instance_id, session_id: head.session_id, text_hash: textHash('tail') }
+  const stop = { ...head, command: 'receipt', event: 'Stop' }
+  return { before, head, tail, stop, current: { ...current, hooks: [stop, tail], submittedAt: [1000, 1500] } }
+}
+
+test('b.sb5: a pre-crash Held tail taken by the old worker after the head Stop must be released before reconnect', async () => {
+  const { before, current, head } = separateWakeEvidence()
+  const row = { ...before.row, busy_send: 'covered' }
+  const queue = ['head', 'tail'].flatMap((text, i) => [{ kind: 'accepted', seq: i + 1, ts: text },
+    { kind: 'fixed', seq: i + 1, parts: [text] }, { kind: 'submitted', seq: i + 1, part: 1, attempt: 1,
+      at: 1000 + 500 * i, ...row, caller_uuid: 'caller', delivery_request_id: `request-${i + 1}` }])
+  const submittedHead = { ...head, at: '1.1', command: 'submitted', event: 'UserPromptSubmit' }
+  // Before restart (2.0), the tail has its own affirmative durable Held Pair
+  // and no worker take-in. Reuse the integration oracle to bind that premise.
+  expect(coveredScenarioAssertion('held', row, queue, [submittedHead], ['head', 'tail', '2'], [], [{
+    caller_uuid: 'caller', delivery_request_id: 'request-2', at: 1600, lookup: 'found',
+    result: { caller_uuid: 'caller', request_id: 'request-2', instance_id: row.instance_id,
+      class: 'held', final: false, resend_safe: false, launch_token: null },
+  }])).toBe(true)
+  const clock = createFakeClock(), actions: string[] = []
+  const wait = waitForCoveredReconnect(before, { observe: async () => current, trace() {}, now: clock.now,
+    sleep: ms => new Promise<void>(resolve => { clock.setTimeout(resolve, ms) }), timeoutMs: 300,
+    afterReceipt: head,
+  }).then(s => { actions.push(s.life?.pid === 10 ? 'release-old-wake' : 'reconnect'); return s })
+  const finished = wait.catch(() => undefined)
+  await clock.advance(300)
+  await finished
+  expect(actions).toEqual(['release-old-wake'])
+  const after = { ...snapshot('waiting', true), reconnectedAt: 3000, submittedAt: [1000, 1500, 3100] }
+  const replacement = await waitForCoveredReconnect(before, { observe: async () => after, trace() {},
+    now: clock.now, sleep: async () => { throw Error('unexpected wait') }, restartAt: 2000 })
+  expect(replacement.life?.pid).toBe(20)
+  expect(clock.pendingCount()).toBe(0)
+  assertNoLeak({ actions, replacement })
+})
+
+test('b.sb5: no tail take-in yet waits for the connected replacement before the tail receipt', async () => {
+  const before = snapshot(), current = snapshot()
+  const receipt = { ...before.row, pid: 10, text_hash: textHash('head'), at: '2.1',
+    covered: true, wake_ended: true, restart_at: 2000 }
+  const hooks = [{ ...receipt, command: 'receipt', event: 'Stop' }]
+  const clock = createFakeClock(), seen: number[] = []
+  let reads = 0
+  const wait = waitForCoveredReconnect(before, { observe: async () => {
+    const s = ++reads === 1 ? current : snapshot('working', true)
+    return { ...s, hooks, submittedAt: reads === 1 ? [1000] : [1000, 2400], reconnectedAt: reads === 1 ? undefined : 2300 }
+  }, trace: s => { seen.push(s.life!.pid) }, now: clock.now,
+    sleep: ms => new Promise<void>(resolve => { clock.setTimeout(resolve, ms) }), afterReceipt: receipt })
+  await clock.advance(100)
+  expect((await wait).life?.pid).toBe(20)
+  expect(seen).toEqual([10, 20])
+  expect(clock.pendingCount()).toBe(0)
+})
+
+test.each([undefined, 2500])('b.sb5: a new Pair before MCP reconnect fails even if the old worker takes it in (connect=%s)', async reconnectedAt => {
+  const f = separateWakeEvidence(), actions: string[] = []
+  const current = { ...f.current, submittedAt: [1500, 2200], reconnectedAt }
+  await expect(waitForCoveredReconnect(f.before, { observe: async () => current, trace() {}, now: () => 0,
+    sleep: async () => { throw Error('unexpected wait') }, restartAt: 2000, afterReceipt: f.head })
+    .then(() => { actions.push('release-old-wake') })).rejects.toThrow('submission-before-mcp-reconnect')
+  expect(actions).toEqual([])
+})
+
+test('b.sb5: reconnect timeout identifies the old worker wake after the head Stop', async () => {
+  const { before, current } = separateWakeEvidence()
+  let failure: any
+  try { await waitForCoveredReconnect(before, { observe: async () => current, trace() {}, now: () => 0,
+    sleep: async () => { throw Error('unexpected wait') }, timeoutMs: 0 }) } catch (error) { failure = error }
+  expect(failure.message).toBe('reconnect-timeout')
+  expect(failure.facts).toMatchObject({ cause: 'deferred-by-old-worker-wake', pid: 10, connections: 1 })
+  assertNoLeak(failure.facts)
+})
+
+test.each(['pid', 'instance', 'session', 'earlier-time', 'earlier-record', 'head-stop-hash', 'head-stop-time', 'same-hash', 'released-wake'])(
+  'TR2: residual-wake selector refuses %s evidence without releasing the old worker', async fault => {
+    const f = separateWakeEvidence(), actions: string[] = []
+    if (fault === 'pid') f.tail.pid = 99
+    if (fault === 'instance') f.tail.instance_id = 'cscb_other'
+    if (fault === 'session') f.tail.session_id = 'other'
+    if (fault === 'earlier-time') f.tail.at = '2.0'
+    if (fault === 'earlier-record') f.current.hooks.reverse()
+    if (fault === 'head-stop-hash') f.stop.text_hash = textHash('other')
+    if (fault === 'head-stop-time') f.stop.at = '2.0'
+    if (fault === 'same-hash') f.tail.text_hash = f.head.text_hash
+    if (fault === 'released-wake') f.current.hooks.push({ ...f.stop, text_hash: f.tail.text_hash, at: '2.3' })
+    await expect(waitForCoveredReconnect(f.before, { observe: async () => f.current, trace() {}, now: () => 0,
+      sleep: async () => { throw Error('unexpected wait') }, timeoutMs: 0, afterReceipt: f.head, restartAt: 2000 })
+      .then(() => { actions.push('release-old-wake') })).rejects.toThrow(fault.startsWith('head-stop-') ? 'reconnect-receipt' : 'reconnect-timeout')
+    expect(actions).toEqual([])
+  })
+
+test.each([
+  ['released-old', 'prior-worker-still-live'], ['replacement-no-mcp', 'new-mcp-connection-missing'],
+  ['gone', 'worker-not-live'], ['replacement-controls', 'controls-not-consumed'],
+] as const)('CR2: historical residual wake cannot mask the current %s blocker', async (shape, cause) => {
+  const f = separateWakeEvidence()
+  f.current.hooks.push({ ...f.stop, text_hash: f.tail.text_hash, at: '2.3' })
+  const current: LifecycleSnapshot = { ...f.current }
+  if (shape.startsWith('replacement')) Object.assign(current, snapshot('working', true))
+  if (shape === 'replacement-no-mcp') current.connections = []
+  if (shape === 'gone') { current.row = { ...current.row, state: 'missing' }; current.life = undefined }
+  if (shape === 'replacement-controls') current.controls++
+  let failure: any
+  try { await waitForCoveredReconnect(f.before, { observe: async () => current, trace() {}, now: () => 0,
+    sleep: async () => { throw Error('unexpected wait') }, timeoutMs: 0 }) } catch (error) { failure = error }
+  expect(failure.message).toBe('reconnect-timeout')
+  expect(failure.facts.cause).toBe(cause)
+  assertNoLeak(failure.facts)
+})
+
+test.each([
+  ['separate', true, 'old-wake', ['reconnect-tail', 'release-old-wake', 'reconnect-wait'], 'true'],
+  ['no-tail-yet', true, 'reconnected', ['reconnect-tail', 'reconnect-wait'], 'false'],
+  ['one-wake', false, '', [], 'false'],
+] as const)('b.sb5: shell receipt ordering for %s', (_shape, wakeEnded, observation, expected, output) => {
+  const home = mkdtempSync(join(tmpdir(), 'sb5-shell-'))
+  try {
+    const source = readFileSync(join(import.meta.dir, 'integration/lib/shared-channel-recovery.sh'), 'utf8')
+    const helper = source.slice(source.indexOf('reconnect_after_receipt() {'), source.indexOf('\ndelivered_original()'))
+    const receipt = JSON.stringify({ covered: true, wake_ended: wakeEnded })
+    const script = `set -euo pipefail
+      declare -A MANUAL=([p]=true) WORK=([p]=work) KEY=([p]=p) RECONNECT_MARK=([p]=mark)
+      fail() { printf '%s\\n' "$*" >&2; exit 1; }
+      shared_stub_permission() { printf '%s\\n' "$1" >> "${home}/events"; if [[ "$1" == reconnect-tail ]]; then printf '%s\\n' '${observation}'; fi; }
+      shared_stub_receipt_wake() { printf '%s\\n' release-old-wake >> "${home}/events"; }
+      ${helper}
+      reconnect_after_receipt p '${receipt}' 2000
+    `
+    const result = Bun.spawnSync(['bash', '-c', script], { env: hostSafeChildEnv(home, { tools: ['bash', 'jq'] }), timeout: 2000 })
+    expect(result.exitCode).toBe(0)
+    expect(result.stderr.toString()).toBe('')
+    expect(result.stdout.toString().trim()).toBe(output)
+    expect(readdirSync(home).includes('events') ? readFileSync(join(home, 'events'), 'utf8').trim().split('\n') : []).toEqual([...expected])
+    assertNoLeak([result.stdout.toString(), result.stderr.toString()])
+  } finally { rmSync(home, { recursive: true, force: true }) }
+})
 
 test('R12 reconnect summary joins only the covered predecessor PID/session/time and never implies an absent attempt', () => {
   const summarize = (lifecycle as any).reconnectWindowSummary
@@ -81,6 +225,7 @@ async function runBarrier(fault = 'none') {
       if (fault === 'cwd') s.row.cwd = '/other'
       if (fault === 'cursor') s.cursor = 3
       if (fault === 'old-connection') s.connections = before.connections
+      if (fault === 'controls') s.controls++
       return s
     } })
   return { before, wait, trace, calls, clock }
@@ -123,16 +268,21 @@ test('lifecycle trace whitelists hook, AD, worker and cursor facts without text 
     state_changed_at: 'invalid', failure_reason: 'other', process_liveness: 'other' })
   assertNoLeak(output)
 })
-test.each(['no-resume', 'dead', 'old-connection', 'session', 'persona', 'cwd', 'cursor'])(
+test.each(['no-resume', 'dead', 'old-connection', 'controls', 'session', 'persona', 'cwd', 'cursor'])(
   'covered reconnect fails closed and bounded: %s', async fault => {
     const f = await runBarrier(fault)
     let failure: unknown
     const rejected = f.wait.catch(error => { failure = error })
-    const timeout = ['no-resume', 'dead', 'old-connection'].includes(fault)
+    const timeout = ['no-resume', 'dead', 'old-connection', 'controls'].includes(fault)
     if (timeout) await f.clock.advance(400)
     await rejected
     expect(failure).toBeInstanceOf(Error)
     expect((failure as Error).message).toBe(timeout ? 'reconnect-timeout' : fault === 'cursor' ? 'reconnect-cursor' : 'reconnect-identity')
+    const timeoutCauses: Partial<Record<typeof fault, string>> = {
+      'no-resume': 'prior-worker-still-live', dead: 'worker-not-live',
+      'old-connection': 'new-mcp-connection-missing', controls: 'controls-not-consumed',
+    }
+    if (timeout) expect((failure as any).facts.cause).toBe(timeoutCauses[fault])
     expect(f.clock.now()).toBe(timeout ? 400 : 0)
     expect(f.clock.pendingCount()).toBe(0)
     expect(f.calls).toEqual(['pause', 'resume'])

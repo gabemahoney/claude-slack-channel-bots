@@ -1,5 +1,6 @@
 /** Shared ownership of every automatic keystroke. */
 import { NOT_NOW_RETRY_MS } from './delivery-constants.ts'
+import { ownRowRetryReadGoes, runDetachedRecoveryAttempt, runOutsideAttempts } from './unavailable-retry.ts'
 
 export { NOT_NOW_RETRY_MS } from './delivery-constants.ts'
 export interface DeliveryClock {
@@ -12,7 +13,16 @@ export const systemDeliveryClock: DeliveryClock = {
 }
 export type TypingOwner = 'delivery' | 'reconnect'
 export interface DeliveryRowObservation { state: string; instance_id?: string; started_at?: string; session_id?: string; launch_started_at?: string | null }
-export interface ReconnectInput { session: string; launchStartedAt?: string | null }
+export interface DeliveryRowBinding { readonly instance_id: string; readonly started_at: string; readonly session_id: string }
+export type DeliveryLaunchObservation =
+  | { readonly source: 'pending'; readonly row: DeliveryRowObservation }
+  | { readonly source: 'resume-returned'; readonly binding: DeliveryRowBinding; readonly startedAfter: number }
+export interface ReconnectInput {
+  session: string
+  launchStartedAt?: string | null
+  /** Process-local identity from before text; absent on a recovered durable draft. */
+  connectionBaseline?: { readonly entry: object | undefined }
+}
 export interface CoveredReconnectRequest { readonly identity: string; readonly session: string }
 export interface CoveredReconnectRun {
   readonly session: string
@@ -42,12 +52,16 @@ export interface DeliveryLifecycle {
   pause(ms: number): Promise<void>
   activate(key: string): void
   observeRow(key: string, row: DeliveryRowObservation): void
+  rowBinding(key: string): DeliveryRowBinding | undefined
+  observeResumedLaunch(key: string, binding: DeliveryRowBinding, startedAfter: number): void
+  setLaunchObserver(callback: (key: string, observation: DeliveryLaunchObservation) => void): void
   setRelaunchObserver(callback: (key: string, row: DeliveryRowObservation) => void): void
   setFirstWaitingObserver(callback: (key: string, row: DeliveryRowObservation) => void): void
   matchesRow(key: string, row: DeliveryRowObservation): boolean
   hasWaited(key: string): boolean
   owner(key: string): TypingOwner | 'free'
   acquire(key: string, owner: TypingOwner): (() => void) | undefined
+  ownsLease(key: string, release: (() => void) | undefined): boolean
   reconnectInput(key: string): ReconnectInput | undefined
   rememberReconnectInput(key: string, input: ReconnectInput): void
   clearReconnectInput(key: string): void
@@ -67,9 +81,10 @@ export function createDeliveryLifecycle(options: {
   onError?: (error: unknown) => void
 }): DeliveryLifecycle {
   const clock = options.clock ?? systemDeliveryClock
-  interface State { coveredRun?: CoveredReconnectRun; covered?: CoveredReconnectRequest & { done?: boolean }; inputHeld?: boolean; state?: string; session?: string; launchStartedAt?: string | null; waited: boolean; owner: TypingOwner | 'free'; lease?: object; running: boolean; disabled?: boolean; deferred?: { dueAt: number }; timer?: unknown; reconnecting?: Promise<void>; reconnectInput?: ReconnectInput }
+  interface State { rowBinding?: DeliveryRowBinding; coveredRun?: CoveredReconnectRun; covered?: CoveredReconnectRequest & { done?: boolean }; inputHeld?: boolean; state?: string; session?: string; launchStartedAt?: string | null; waited: boolean; owner: TypingOwner | 'free'; lease?: object; running: boolean; disabled?: boolean; deferred?: { dueAt: number }; timer?: unknown; reconnecting?: Promise<void>; reconnectInput?: ReconnectInput }
   const states = new Map<string, State>()
   let stopped = false, reconnect: ((key: string) => Promise<void>) | undefined, recovery: ((key: string) => Promise<boolean>) | undefined
+  let launchObserver: ((key: string, observation: DeliveryLaunchObservation) => void) | undefined
   let relaunchObserver: ((key: string, row: DeliveryRowObservation) => void) | undefined
   let firstWaitingObserver: ((key: string, row: DeliveryRowObservation) => void) | undefined
   const pauses = new Map<unknown, () => void>()
@@ -85,15 +100,22 @@ export function createDeliveryLifecycle(options: {
     retire?.()
   }
   function arm(key: string, s: State): void {
+    if (!ownRowRetryReadGoes(key)) return
     cancel(s)
     // A retained control draft owns its continuation even if MCP connects
     // before Enter. The engine cannot append delivery text to that draft.
     if (stopped || s.disabled || s.coveredRun?.exhausted || s.inputHeld || !s.deferred || (s.running && !s.reconnectInput) || !reconnect) return
-    s.timer = clock.setTimeout(() => { s.timer = undefined; void api.retryReconnect(key).catch(error => options.onError?.(error)).finally(() => arm(key, s)) }, Math.max(1, s.deferred.dueAt - clock.now()))
+    // Accepted recovery belongs to this lifecycle. Native timers must not
+    // retain the initiating retry's authority after that retry stops.
+    const delayMs = Math.max(1, s.deferred.dueAt - clock.now())
+    s.timer = runOutsideAttempts(() => clock.setTimeout(() => {
+      s.timer = undefined
+      void api.retryReconnect(key).catch(error => options.onError?.(error)).finally(() => arm(key, s))
+    }, delayMs))
   }
   const api: DeliveryLifecycle = {
     beginCoveredReconnect(key, session) {
-      if (!api.active(key)) return undefined
+      if (!ownRowRetryReadGoes(key) || !api.active(key)) return undefined
       const s = state(key)
       if (!s.coveredRun || s.coveredRun.session !== session) { retireRun(s); s.coveredRun = { session, request: api.coveredReconnect(key) } }
       return s.coveredRun
@@ -106,7 +128,7 @@ export function createDeliveryLifecycle(options: {
       if (!api.coveredReconnect(key)) api.clearDeferred(key)
     },
     requestCoveredReconnect(key, identity, session) {
-      if (!api.active(key)) return
+      if (!ownRowRetryReadGoes(key) || !api.active(key)) return
       const s = state(key)
       if (s.coveredRun?.exhausted) return
       if (s.session !== undefined && s.session !== session) return
@@ -132,6 +154,11 @@ export function createDeliveryLifecycle(options: {
     activate(key) { state(key).disabled = false },
     observeRow(key, row) {
       const s = state(key)
+      // Only actual full rows supply a binding; status never completes one.
+      if (row.instance_id !== undefined || row.started_at !== undefined || row.session_id !== undefined) {
+        s.rowBinding = row.instance_id && row.started_at && row.session_id
+          ? { instance_id: row.instance_id, started_at: row.started_at, session_id: row.session_id } : undefined
+      }
       if (s.covered && row.session_id !== undefined && row.session_id !== s.covered.session) {
         s.covered = undefined
         api.clearDeferred(key)
@@ -146,6 +173,7 @@ export function createDeliveryLifecycle(options: {
           row.instance_id && row.started_at && row.launch_started_at) {
         s.coveredRun.replacementLaunch = { instance: row.instance_id, rowStartedAt: row.started_at, startedAt: row.launch_started_at }
       }
+      if (row.state === 'pending') launchObserver?.(key, { source: 'pending', row })
       const changed = (['pending', 'ended', 'missing'].includes(row.state) && row.state !== s.state) ||
         (s.session !== undefined && row.session_id !== undefined && row.session_id !== s.session)
       if (changed) {
@@ -166,6 +194,11 @@ export function createDeliveryLifecycle(options: {
         s.reconnectInput = undefined
       }
     },
+    rowBinding(key) { const b = state(key).rowBinding; return b && { ...b } },
+    observeResumedLaunch(key, binding, startedAfter) {
+      if (api.active(key)) launchObserver?.(key, { source: 'resume-returned', binding: { ...binding }, startedAfter })
+    },
+    setLaunchObserver(callback) { launchObserver = callback },
     setRelaunchObserver(callback) { relaunchObserver = callback },
     setFirstWaitingObserver(callback) { firstWaitingObserver = callback },
     matchesRow(key, row) {
@@ -174,18 +207,20 @@ export function createDeliveryLifecycle(options: {
     },
     hasWaited: key => state(key).waited,
     owner: key => state(key).owner,
+    ownsLease: (key, release) => api.active(key) && release !== undefined && state(key).lease === release,
     acquire(key, owner) {
       const s = state(key)
       if (stopped || s.disabled || s.inputHeld || s.owner !== 'free' || (owner === 'delivery' && s.reconnectInput)) return undefined
-      const lease = {}; s.owner = owner; s.lease = lease
-      return () => { if (s.lease === lease) { s.owner = 'free'; s.lease = undefined } }
+      const release = () => { if (s.lease === release) { s.owner = 'free'; s.lease = undefined } }
+      s.owner = owner; s.lease = release
+      return release
     },
     reconnectInput: key => state(key).reconnectInput,
     rememberReconnectInput(key, input) { if (api.active(key)) state(key).reconnectInput = input },
     clearReconnectInput(key) { state(key).reconnectInput = undefined },
     deferred(key) { const d = state(key).deferred; return d ? { due: clock.now() >= d.dueAt } : undefined },
     defer(key) {
-      if (stopped || state(key).disabled || state(key).coveredRun?.exhausted) return
+      if (!ownRowRetryReadGoes(key) || stopped || state(key).disabled || state(key).coveredRun?.exhausted) return
       const s = state(key)
       s.deferred = { dueAt: clock.now() + (s.coveredRun?.retryDelayMs ?? NOT_NOW_RETRY_MS[0]) }
       arm(key, s)
@@ -194,16 +229,17 @@ export function createDeliveryLifecycle(options: {
     engineRunning(key, running) { const s = state(key); s.running = running; if (running) s.disabled = false; arm(key, s) },
     setReconnect(callback) { reconnect = callback; for (const [key, s] of states) arm(key, s) },
     async retryReconnect(key) {
+      if (!ownRowRetryReadGoes(key)) return
       const s = state(key)
       if (stopped || s.disabled || s.coveredRun?.exhausted || s.inputHeld || !s.deferred || s.deferred.dueAt > clock.now() || !reconnect) return
       if (s.reconnecting) return s.reconnecting
       s.deferred.dueAt = clock.now() + (s.coveredRun?.retryDelayMs ?? NOT_NOW_RETRY_MS[0])
-      s.reconnecting = Promise.resolve().then(() => reconnect!(key)).finally(() => { s.reconnecting = undefined })
+      s.reconnecting = runDetachedRecoveryAttempt(key, () => Promise.resolve().then(() => reconnect!(key))).finally(() => { s.reconnecting = undefined })
       await s.reconnecting
     },
     setRecovery(callback) { recovery = callback },
     recoverBeforeReconnect: key => recovery?.(key) ?? Promise.resolve(true),
-    forget(key) { const s = state(key); retireRun(s); s.covered = undefined; s.disabled = true; cancel(s); s.deferred = undefined; s.reconnectInput = undefined; s.running = false; s.lease = undefined; s.owner = 'free' },
+    forget(key) { const s = state(key); retireRun(s); s.covered = undefined; s.disabled = true; s.rowBinding = undefined; cancel(s); s.deferred = undefined; s.reconnectInput = undefined; s.running = false; s.lease = undefined; s.owner = 'free' },
     async stop() { stopped = true; for (const s of states.values()) { cancel(s); retireRun(s); s.covered = undefined; s.deferred = undefined } for (const [timer, resolve] of pauses) { clock.clearTimeout(timer); resolve() }; pauses.clear(); await Promise.allSettled([...states.values()].flatMap(s => s.reconnecting ? [s.reconnecting] : [])) },
   }
   return api

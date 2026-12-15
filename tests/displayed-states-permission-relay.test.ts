@@ -1,4 +1,5 @@
-import { supportedPersonaFor, requireSupportedPersona } from './test-helpers/persona-config.ts'
+import { supportedPersonaFor, requireSupportedPersona, makeMultiPersonaConfig } from './test-helpers/persona-config.ts'
+import { isSupportedPersona, type Persona, type PersonaConfig } from '../src/config.ts'
 /**
  * displayed-states-permission-relay.test.ts — the permission poller relays a
  * prompt whatever Displayed State agent-director 0.16 and 0.17.0 show over
@@ -34,7 +35,6 @@ import { mkdtempSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import type { Client, GetParams, GetPermissionParams, ListParams } from 'agent-director'
-import type { Persona, PersonaConfig } from '../src/config.ts'
 import { _resetPollerState, getLivePermission, stopPermissionPoller, type PermissionRequestRow } from '../src/permission-poller.ts'
 import { _resetTrailFdForTests } from '../src/permission-trail.ts'
 import { personaInstanceId, personaKey } from '../src/persona-identity.ts'
@@ -50,7 +50,6 @@ import {
   makeStubClient,
 } from './test-helpers/agent-director-stub.ts'
 import { assertNoLeak } from './test-helpers/credentials.ts'
-import { makeMultiPersonaConfig } from './test-helpers/persona-config.ts'
 import { makeStubSlack, type StubSlack } from './test-helpers/slack-stub.ts'
 import { makePersonaClients, makeTrailCapture, posts, startManualPoller, updates } from './test-helpers/permission-relay-harness.ts'
 

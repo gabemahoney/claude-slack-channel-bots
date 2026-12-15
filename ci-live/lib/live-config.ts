@@ -37,6 +37,7 @@ export const ROLE_TEXT =
 export interface PersonaEntry {
   agent: 'claude'
   name: string
+  agent_delivery: 'busy_send'
   credentials_file: string
   working_directory: string
   channels?: { id: string; delivery: 'off' | 'mentions' | 'all' | 'thread_hybrid' }[]
@@ -72,10 +73,11 @@ export function switchFilter(on: boolean): string {
 /** Whether a configuration selects open mode, including the strict default. */
 export const SWITCH_VALUE_JQ = `((.${SWITCH_KEY} // "strict") == "open")`
 
-function base(letter: PersonaLetter): Pick<PersonaEntry, 'agent' | 'name' | 'credentials_file' | 'working_directory'> {
+function base(letter: PersonaLetter): Pick<PersonaEntry, 'agent' | 'name' | 'credentials_file' | 'working_directory' | 'agent_delivery'> {
   return {
     name: personaName(letter),
     agent: 'claude',
+    agent_delivery: 'busy_send',
     credentials_file: `~/.config/cscb-credentials/${credentialsFileName(letter)}`,
     working_directory: `~/cscb-live/${letter}`,
   }

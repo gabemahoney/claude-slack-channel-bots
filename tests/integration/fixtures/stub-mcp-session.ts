@@ -19,6 +19,22 @@
  * USAGE
  * -----
  *   bun stub-mcp-session.ts <mcp-config> <working-directory>
+ *   bun stub-mcp-session.ts <mcp-config> <working-directory> --early-call <id>
+ *
+ * `--early-call` selects exactly one prewritten tools/call request by ID
+ * from this directory's request file (no group, loss or replacement). After
+ * initialize it submits that original call immediately, while GET/roots run
+ * concurrently. Roots release is ordered only after client-side fetch
+ * submission of the tool POST, independently of its result; there is no
+ * server-side arrival acknowledgment. For 2a, the leg cannot fail on fixed
+ * code, but may not reach the race on a reverted build. The deterministic
+ * regression uses the real SDK and a protocol fence in tests/server.test.ts,
+ * describe 'native reconnect mapping (b.a4b)'. The normal result
+ * record retains the exact answer; no call is retried. Session observations
+ * add initialized, early_http_submitted, roots_released, roots_accepted and
+ * early_complete, bound to that ID/session. `connected` still means roots
+ * accepted in both modes. SIGTERM or a refused connection disposes the early
+ * client's transport and records disposed. Normal mode keeps its roots wait.
  *
  *   <mcp-config>         what `claude --mcp-config` was given: a file path
  *                        (a leading `~/` is the home directory) or inline
@@ -554,9 +570,10 @@ function resultText(result: unknown): string {
 }
 
 async function main(argv: readonly string[]): Promise<number> {
-  const [configArg, cwd] = argv
-  if (configArg === undefined || configArg === '' || cwd === undefined || cwd === '') {
-    say('usage: bun stub-mcp-session.ts <mcp-config> <working-directory>')
+  const [configArg, cwd, earlyFlag, earlyId] = argv
+  if (configArg === undefined || configArg === '' || cwd === undefined || cwd === '' ||
+      (argv.length > 2 && (earlyFlag !== '--early-call' || !earlyId || argv.length !== 4))) {
+    say('usage: bun stub-mcp-session.ts <mcp-config> <working-directory> [--early-call <id>]')
     return USAGE_EXIT
   }
   let url: string | undefined
@@ -578,6 +595,22 @@ async function main(argv: readonly string[]): Promise<number> {
   const sessionsPath = recordPath(SESSIONS_PREFIX, key)
   const concurrencyPath = join(CLIENT_DIR, `${CONCURRENCY_PREFIX}${key}${CONCURRENCY_SUFFIX}`)
   const readArguments = argumentsFileReader(CLIENT_DIR, key)
+  let earlyRequest: StubRequest | undefined
+  if (earlyFlag !== undefined) {
+    try {
+      const lines = readFileSync(requestsPath, 'utf8').split('\n')
+      lines.pop() // Only complete lines, just as in the ordinary poll.
+      const matches = lines.map(line => parseRequest(line, readArguments))
+        .filter((request): request is StubRequest => !('invalid' in request) && request.id === earlyId)
+      const request = matches[0]
+      if (matches.length !== 1 || request?.method !== 'tools/call' || request.group !== undefined ||
+          request.lose_response || request.session_role !== undefined) throw new Error('early-call needs one ordinary tool request')
+      earlyRequest = request
+    } catch (err) {
+      say(`could not select early-call request: ${describe(err)}`)
+      return USAGE_EXIT
+    }
+  }
 
   const { Client } = await importSdk('client/index.js')
   const { StreamableHTTPClientTransport } = await importSdk('client/streamableHttp.js')
@@ -627,10 +660,23 @@ async function main(argv: readonly string[]): Promise<number> {
   }
 
   /** A fresh negotiated session, used initially and after a lost response. */
-  const connect = async (reason: 'start' | 'lost_response' | 'replacement'): Promise<void> => {
+  const connect = async (reason: 'start' | 'lost_response' | 'replacement', early?: StubRequest): Promise<void> => {
+    // Initialize the ordinary skip/result bookkeeping BEFORE any early call.
+    // An unreadable record or reused ID must never become a fresh submission.
+    if (early) {
+      answered ??= readAnsweredIds(resultsPath)
+      if (answered === undefined) throw new Error('cannot read results before early-call')
+      if (answered.has(early.id)) throw new Error('early-call ID already has a result; not run')
+    }
     let rootsRequestId: string | number | undefined
     let finishRoots: (error?: Error) => void = () => {}
     const rootsReady = new Promise<Error | undefined>((resolve) => { finishRoots = resolve })
+    let releaseRoots: (error?: Error) => void = () => {}
+    const earlySubmitted = new Promise<Error | undefined>((resolve) => { releaseRoots = resolve })
+    let submitted = false
+    const earlyObservation = (event: string): void => {
+      if (early) appendLine(sessionsPath, { event, id: early.id, session_id: sessionTransport.sessionId, pid: process.pid })
+    }
     const sessionClient = new Client({ ...CLIENT_INFO }, { capabilities: { roots: { listChanged: false } } })
     const sessionTransport = new StreamableHTTPClientTransport(new URL(url), {
       fetch: async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
@@ -649,7 +695,16 @@ async function main(argv: readonly string[]): Promise<number> {
         }
         let response: Response
         try {
-          response = await fetch(input, init)
+          // Order client-side submission before roots release, without
+          // proving server arrival (see the early-call coverage limits above).
+          // Awaiting response headers can deadlock a correctly held call.
+          const responsePending = fetch(input, init)
+          if (early && request?.id === early.id && message?.method === 'tools/call') {
+            submitted = true
+            earlyObservation('early_http_submitted')
+            releaseRoots()
+          }
+          response = await responsePending
           observe('http_headers', { http_status: response.status })
         } catch (err) {
           observe('http_error')
@@ -658,6 +713,7 @@ async function main(argv: readonly string[]): Promise<number> {
           if (binding) httpInFlight.delete(request!.id)
         }
         if (rootsRequestId !== undefined && message?.id === rootsRequestId && 'result' in message) {
+          if (response.ok) earlyObservation('roots_accepted')
           finishRoots(response.ok ? undefined : new Error('server refused the roots reply'))
         }
         if (request?.method !== 'tools/call' || !request.lose_response ||
@@ -681,6 +737,11 @@ async function main(argv: readonly string[]): Promise<number> {
     })
     sessionClient.setRequestHandler(ListRootsRequestSchema, async (_request: unknown, extra: { requestId: string | number }) => {
       rootsRequestId = extra.requestId
+      if (early) {
+        const failure = await earlySubmitted
+        if (failure) throw failure
+        earlyObservation('roots_released')
+      }
       return { roots: [{ uri: pathToFileURL(cwd).href, name: cwd }] }
     })
     sessionClient.fallbackNotificationHandler = async (notification: { method: string; params?: Record<string, unknown> }) => {
@@ -695,10 +756,18 @@ async function main(argv: readonly string[]): Promise<number> {
     client = sessionClient
     transport = sessionTransport
     await client.connect(transport)
-    // initialize alone does not register the persona. The next request may
-    // already be in this poll, so wait for the actual roots exchange, not a
-    // guessed delay or a retry of a tool that could have side effects.
-    const rootsTimer = setTimeout(() => finishRoots(new Error('timed out waiting for the roots reply')), ROOTS_READY_TIMEOUT_MS)
+    earlyObservation('initialized')
+    // Waiting for roots is this fixture's normal readiness convention, not
+    // an MCP protocol requirement. Early mode keeps the ORIGINAL call's
+    // promise while independently servicing GET/roots; neither mode retries.
+    const originalCall = early ? runRequest(early, sessionClient, sessionTransport).finally(() => {
+      if (!submitted) releaseRoots(new Error('early-call ended before HTTP submission'))
+    }) : undefined
+    const rootsTimer = setTimeout(() => {
+      const failure = new Error('timed out waiting for the roots reply')
+      releaseRoots(failure)
+      finishRoots(failure)
+    }, ROOTS_READY_TIMEOUT_MS)
     try {
       const failure = await Promise.race([rootsReady, ended.then(() => new Error('client ended during connection'))])
       if (failure) throw failure
@@ -709,6 +778,14 @@ async function main(argv: readonly string[]): Promise<number> {
     if (typeof transport.sessionId !== 'string' || transport.sessionId === '') throw new Error('connected without a session ID')
     appendLine(sessionsPath, { event: 'connected', session_id: transport.sessionId, reason, pid: process.pid })
     say(`connected to ${url} as ${cwd} (session ${transport.sessionId}, parent ${parent})`)
+    if (originalCall) {
+      // 30 s leaves room for the product's bounded mapping wait and result
+      // drain, while a wedged SDK call cannot keep this bootstrap alive.
+      const earlyTimer = setTimeout(() => end(1, 'timed out waiting for the original early-call result'), ROOTS_READY_TIMEOUT_MS * 3)
+      try { await Promise.race([originalCall, ended]) }
+      finally { clearTimeout(earlyTimer) }
+      if (polling) earlyObservation('early_complete')
+    }
   }
 
   /** Call one request over the session and append its result line. */
@@ -961,10 +1038,15 @@ async function main(argv: readonly string[]): Promise<number> {
   }, PARENT_CHECK_MS)
 
   try {
-    await connect('start')
+    await connect('start', earlyRequest)
   } catch (err) {
     clearInterval(parentCheck)
     say(`could not connect to ${url}: ${describe(err)}`)
+    if (earlyRequest && client! && transport!) {
+      end(1, 'early-call connection failed')
+      await client.close()
+      appendLine(sessionsPath, { event: 'disposed', id: earlyRequest.id, session_id: transport.sessionId, pid: process.pid })
+    }
     return 1
   }
   const pinger = setInterval(() => {
@@ -983,6 +1065,10 @@ async function main(argv: readonly string[]): Promise<number> {
   clearInterval(parentCheck)
   polling = false
   if (pollTimer !== undefined) clearTimeout(pollTimer)
+  if (earlyRequest) {
+    await client.close()
+    appendLine(sessionsPath, { event: 'disposed', id: earlyRequest.id, session_id: transport.sessionId, pid: process.pid })
+  }
   return code
 }
 

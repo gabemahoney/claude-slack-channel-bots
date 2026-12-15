@@ -90,14 +90,22 @@ run_displayed_states() {
     export CSCB_SLACK_API_URL
     [[ "${CSCB_SLACK_API_URL}" =~ ^http://127\.0\.0\.1:[0-9]+/api/$ ]] || fail "Slack stub is not loopback"
     jq -nc --arg name "${name}" --arg work "${work}" --arg channel "${channel}" --arg creds "${creds}" \
-        --argjson port "${SCENARIO_PORT}" '{personas:[{name:$name,working_directory:$work,agent: "claude", credentials_file:$creds,
+        --argjson port "${SCENARIO_PORT}" '{personas:[{name:$name,working_directory:$work,agent: "claude", agent_delivery:"typed",credentials_file:$creds,
           channels:[{id:$channel,delivery:"all"}],permission_prompts:$channel,dm:{enabled:false}}],
           bind:"127.0.0.1",port:$port,health_check_interval:0,exit_timeout:5}' | write_config
-    start_server --live > "${SCENARIO_ROOT}/displayed-start.out" 2>&1
-    wait_for_log "$(completion_match 1)" 150 "displayed-state persona startup did not complete"
-    # Keep the actual bot, but stop the server so every driver leg owns a
-    # fresh permission tracker and cannot borrow a server's earlier post.
-    stop_server > "${SCENARIO_ROOT}/displayed-stop.out" 2>&1
+    if [[ "${contract}" == legacy ]]; then
+        # Harness-owned legacy worker. No serving startup or serving client
+        # factory is admitted on this runtime. Teardown remains supported.
+        ad_capture spawn --agent claude --instance-id "${instance}" --cwd "${work}" \
+            --tmux-session-name "${instance}" --relay-mode on --no-pre-trust \
+            --label service=cscb --label "persona=${key}"
+        (( AD_RC == 0 )) || fail 'legacy normalization fixture launch failed'
+    else
+        start_server --live > "${SCENARIO_ROOT}/displayed-start.out" 2>&1
+        wait_for_log "$(completion_match 1)" 150 "displayed-state persona startup did not complete"
+        # A fresh tracker cannot borrow a server's earlier post.
+        stop_server > "${SCENARIO_ROOT}/displayed-stop.out" 2>&1
+    fi
     wait_until 30 "registered SessionStart did not provide waiting/session/transcript" displayed_worker_ready "${instance}"
     # Fake credentials travel only through the environment, never argv.
     local -x DISPLAY_BOT_TOKEN
@@ -108,7 +116,15 @@ run_displayed_states() {
     cscb_run bun "${SCENARIO_FIXTURES}/displayed-states.ts" "${contract}" \
         > "${SCENARIO_ROOT}/displayed-driver.out" 2>&1 \
         || fail "${contract}: real displayed-state consumer assertions"
+    if [[ "${contract}" == legacy ]]; then
+        cscb_run "${SCENARIO_CLI}" stop --stop-bots > "${SCENARIO_ROOT}/displayed-teardown.out" 2>&1 \
+            || fail 'legacy stop --stop-bots teardown failed'
+        [[ ! -e "${SLACK_STATE_DIR}/server.pid" ]] || fail 'legacy normalization started a serving daemon'
+        [[ "$(cscb_ad_count spawn)" == 0 && "$(cscb_ad_count resume)" == 0 ]] \
+            || fail 'legacy normalization caused a CSCB Launch'
+    fi
     # Hooks have fallen back and the read loop is responsive; ordinary harness
     # teardown owns ending the tracked worker on the private socket.
+    if [[ "${contract}" == current ]]; then assert_paired_boot_templates; fi
     stop_tracked_pid "${stub_pid}" 10 "displayed-state Slack stub failed to stop"
 }

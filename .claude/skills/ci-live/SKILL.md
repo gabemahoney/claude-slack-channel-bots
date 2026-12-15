@@ -9,7 +9,7 @@ allowed-tools: [Bash]
 
 The live, pre-deploy acceptance run of CSCB: the automated checks from the
 checked-in scenario `testplans/live-acceptance.md` (a local scenario document), against the **test workspace** only (never a production workspace),
-in a fresh container built from the `/ci` base (`cscb-ci-base:v11`), with the
+in a fresh container built from the `/ci` base (`cscb-ci-base:v12`), with the
 package under test installed the way a customer installs it. The production
 bots on this host are never touched: the container has its own HOME, config,
 tmux, agent-director store and port, runs on the default docker network (no
@@ -76,14 +76,14 @@ installed Google Chrome, headless; no browser download):
 ## Procedure
 
 1. Check docker (`docker info`) and the `/ci` base image with
-   `bun scripts/safe-docker-inspect.ts docker image inspect cscb-ci-base:v11`.
+   `bun scripts/safe-docker-inspect.ts docker image inspect cscb-ci-base:v12`.
    If inspection fails, stop and relay the failure; never fall back to
    raw Docker inspection. If the base is confirmed missing, `/ci` builds
    it when its prerequisites pass; inspect it again through the wrapper
    before continuing. A later `/ci` gate failure is still a failure.
-   `/ci` admission FAILs stale runtime/client pins, digest or cached-base
-   mismatch and any failed latest lookup; there is no warning, offline path
-   or override. Follow [the strict-check failure codes and recovery](../../../docker/README.md#strict-latest-agent-director-check):
+   `/ci` admission FAILs unpublished runtime/client pins, digest or cached-base
+   mismatch and any failed pinned-release lookup; there is no warning, offline path
+   or override. Follow [the strict-check failure codes and recovery](../../../docker/README.md#pinned-agent-director-release-check):
    update/commit pins and rebuild the base, or restore lookup access and retry
    later. This live run's staged-binary check does not replace that gate.
    Then fetch the binary both

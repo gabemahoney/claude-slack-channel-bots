@@ -301,7 +301,7 @@ write_config << EOF
   "personas": [
     {
       "name": "${NAME}",
-      "agent": "claude",
+      "agent": "claude", "agent_delivery": "busy_send",
       "credentials_file": "${CREDS}",
       "working_directory": "${WORK_DIR}",
       "claude_config_dir": "${CLAUDE_CONFIG}",

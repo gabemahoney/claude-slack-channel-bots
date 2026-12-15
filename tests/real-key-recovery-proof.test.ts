@@ -3,13 +3,13 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync, readFileSync } from 'nod
 import { spawnSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { assertFirstLaunchWaiting, assertMemoryLaunchAllow, assertMemoryRead, assertResetKeyRecovery, assertSameConversationReplyPermission, assertSwallowedEnterRecovery, assertUnknownKeyRecovery, shimCalls } from './integration/fixtures/real-case-assertions.ts'
+import { assertFirstLaunchWaiting, assertMemoryLaunchAllow, assertMemoryRead, assertResetKeyRecovery, assertSameConversationReplyPermission, assertSwallowedEnterRecovery, assertUnknownKeyRecovery, shimCalls, assertCoveredUnknownRecovery } from './integration/fixtures/real-case-assertions.ts'
 import { CLAUDE_PROFILE, CODEX_PROFILE } from '../src/agent-profiles.ts'
 import type { TranscriptEntry } from './integration/fixtures/transcript-receipts.ts'
 import { makeEngineHarness } from './test-helpers/delivery-engine.ts'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
 import { cannedGetResult } from './test-helpers/agent-director-stub.ts'
-import { makePersonaConfig } from './test-helpers/persona-config.ts'
+import { makePersona, makePersonaConfig, makePersonaConfigInput } from './test-helpers/persona-config.ts'
 import { assertNoLeak, BOT_TOKEN_PREFIX, fakeToken } from './test-helpers/credentials.ts'
 import { buildPersonaAgentArgs, REPLY_TOOL_ALLOW_RULE } from '../src/agent-director-template.ts'
 import { REPLY_TOOL_PREALLOWED_LABEL } from '../src/reply-reminder.ts'
@@ -55,6 +55,7 @@ describe('fresh launch late AD identity', () => {
   afterEach(() => { rmSync(home, { recursive: true, force: true }) })
   async function cli(f: Fixture) {
     mkdirSync(join(home, 'queue'), { recursive: true })
+    writeFileSync(join(home, 'config.json'), JSON.stringify(makePersonaConfigInput({ personas: [makePersona({ name: 'control', agent_delivery: 'typed' }, home)] }, home)))
     const journal = [{ kind: 'accepted', seq: 1, received_at: start, text: 'message' }, fixed, ...f.sends]
     writeFileSync(join(home, 'queue/control.jsonl'), journal.map(r => JSON.stringify(r)).join('\n') + '\n')
     writeFileSync(join(home, 'server.log'), f.observations.map(r => '[slack] delivery-launch-first-waiting: ' + JSON.stringify(r)).join('\n') + '\n')
@@ -146,6 +147,57 @@ describe('fresh launch late AD identity', () => {
       if (mode === 'missing reply') actual.pop()
       expect((await posts(actual)).code).toBe(1)
     })
+})
+
+describe('busy_send first-launch CLI', () => {
+  let home: string
+  beforeEach(() => { home = mkdtempSync(join(tmpdir(), 'first-launch-busy-')) })
+  afterEach(() => { rmSync(home, { recursive: true, force: true }) })
+  type BusyOptions = { wrongIdentity?: 'caller_uuid' | 'delivery_request_id'; refusal?: 'before-send' | 'ad';
+    missingCompletion?: boolean; orphan?: boolean; noCall?: boolean; repeat?: boolean; wrongRefusal?: 'seq' | 'attempt' | 'part' }
+  async function cli(options: BusyOptions = {}) {
+    const retry = options.refusal || options.orphan
+    const intent = { kind: 'submitted', seq: 1, part: 1, attempt: retry ? 2 : 1, at: 1200,
+      caller_uuid: 'fixture-caller', delivery_request_id: 'fixture-request', instance_id: instance, session_id: 'native-session' }
+    const prior = { ...intent, attempt: 1, at: 1100, delivery_request_id: 'fixture-prior-request' }
+    const pair = { ...intent, ...(options.wrongIdentity ? { [options.wrongIdentity]: 'foreign-identity' } : {}) }
+    const rows: any[] = [{ kind: 'accepted', seq: 1, received_at: 1000, text: 'message' }, fixed]
+    if (retry) rows.push(prior)
+    if (options.refusal) rows.push({ kind: 'refused', seq: 1, attempt: 1, at: 1150,
+      ...(options.wrongRefusal ? { [options.wrongRefusal]: 99 } : {}) })
+    rows.push(intent)
+    if (!options.missingCompletion) rows.push({ kind: 'delivered', seq: 1, part: 1, at: 1300,
+      receipt: { path: 'agent-director:get-delivery', uuid: intent.delivery_request_id } })
+    const send = (at: number, pair: typeof intent) => `call\t${at / 1000}\t123\t1\tbun\tsend-keys --instance-id ${instance} --text message --send-mode steer_turn --confirmed-delivery=true --caller-uuid ${pair.caller_uuid} --delivery-request-id ${pair.delivery_request_id}\n`
+    const calls = (options.refusal === 'ad' ? send(1101, prior) : '')
+      + (options.noCall ? '' : send(1201, pair)) + (options.repeat ? send(1250, pair) : '')
+    mkdirSync(join(home, 'queue'))
+    writeFileSync(join(home, 'queue/control.jsonl'), rows.map(r => JSON.stringify(r)).join('\n') + '\n')
+    writeFileSync(join(home, 'config.json'), JSON.stringify(makePersonaConfigInput({ personas: [makePersona({ name: 'control', agent_delivery: 'busy_send' }, home)] }, home)))
+    writeFileSync(join(home, 'shim.log'), calls)
+    return runFixture('fixtures/real-case-assertions.ts', ['first-launch', home, 'control', join(home, 'shim.log'), home, '1000'])
+  }
+  test.each([{}, { refusal: 'before-send' }, { refusal: 'ad' }, { repeat: true }] as const)(
+    'accepts a completing bound send with refused-attempt or same-pair history: %j', async options => {
+      const result = await cli(options)
+      expect(result.code).toBe(0); expect(result.err).toEqual([]); expect(result.out).toHaveLength(1)
+    })
+  test.each(['caller_uuid', 'delivery_request_id'] as const)('rejects a foreign %s', async field => {
+    const result = await cli({ wrongIdentity: field })
+    expect(result.code).toBe(1)
+    expect(result.err).toEqual(['real-case-assertions: fresh launch has no identity-bound Busy Send call'])
+  })
+  test.each([
+    [{ missingCompletion: true }, 'fresh launch has no matching Busy Send completion'],
+    [{ noCall: true }, 'fresh launch has no identity-bound Busy Send call'],
+    [{ orphan: true }, 'fresh launch has an unrefused orphan Busy Send intent'],
+    ...(['seq', 'attempt', 'part'] as const).map(wrongRefusal => [
+      { refusal: 'before-send', wrongRefusal }, 'fresh launch has an unrefused orphan Busy Send intent',
+    ] as const),
+  ] as const)('rejects incomplete or unretired evidence: %j', async (options, reason) => {
+    const result = await cli(options)
+    expect(result.code).toBe(1); expect(result.err).toEqual(['real-case-assertions: ' + reason])
+  })
 })
 
 describe('same-conversation reply permission proof', () => {
@@ -474,14 +526,20 @@ const memoryDir = (key: string) => `/scenario/claude-config/${key}`
 const memoryRule = (key: string) => `Read(//${memoryDir(key).slice(1)}/projects/*/memory/**)`
 type SpawnShape = { allow?: string[]; env?: string[]; flags?: string[]; instanceKey?: string }
 const memoryWords = {
-  template: (allow = [REPLY_TOOL_ALLOW_RULE]) => ['--store-path', '/store', 'make-template', '--name', CLAUDE_PROFILE.templateName, '--agent', CLAUDE_PROFILE.agent, '--overwrite',
-    ...allow.flatMap(rule => ['--allow', rule]), '--agent-args', '--model'],
-  spawn: (key: string, s: SpawnShape = {}) => ['--store-path', '/store', 'spawn', '--cwd', `/work/${key}`, '--template', 'cscb',
-    '--instance-id', 'cscb_' + (s.instanceKey ?? key), ...(s.flags ?? []),
+  template: (allow = [REPLY_TOOL_ALLOW_RULE], delivery: 'typed' | 'busy_send' = 'busy_send') =>
+    ['--store-path', '/store', 'make-template', '--name', CLAUDE_PROFILE.templates.find(t => t.delivery === delivery)!.name,
+      '--agent', CLAUDE_PROFILE.agent, '--relay-mode', 'on', '--overwrite', '--delivery', delivery,
+      '--label', 'service=cscb', ...allow.flatMap(rule => ['--allow', rule]), '--deny', 'AskUserQuestion'],
+  codexTemplate: () => ['make-template', '--name', CODEX_PROFILE.templateName, '--agent', CODEX_PROFILE.agent,
+    '--relay-mode', 'on', '--overwrite', '--label', 'service=cscb'],
+  spawn: (key: string, s: SpawnShape = {}) => ['--store-path', '/store', 'spawn', '--cwd', `/work/${key}`, '--template', CLAUDE_PROFILE.templateName,
+    '--instance-id', 'cscb_' + (s.instanceKey ?? key), '--delivery', 'busy_send', '--send-mode', 'steer_turn', ...(s.flags ?? []),
     ...(s.env ?? ['CLAUDE_CONFIG_DIR=' + memoryDir(key)]).flatMap(env => ['--extra-env', env]),
     ...(s.allow ?? [memoryRule(key)]).flatMap(rule => ['--allow', rule]), '--', '--model', 'native'],
-  resume: (key: string, extra: string[] = []) => ['--store-path', '/store', 'resume', '--instance-id', 'cscb_' + key, ...extra],
+  resume: (key: string, extra: string[] = []) => ['--store-path', '/store', 'resume', '--instance-id', 'cscb_' + key,
+    '--delivery', 'busy_send', '--send-mode', 'steer_turn', ...extra],
 }
+const memoryTemplates = (allow = [REPLY_TOOL_ALLOW_RULE]) => [memoryWords.template(allow), memoryWords.template(undefined, 'typed'), memoryWords.codexTemplate()]
 function memoryLaunch(words: string[][], kind = 'spawn') {
   return assertMemoryLaunchAllow(words.map((w, at) => ({ at, words: w })), {
     key: 'memory_a', rule: memoryRule('memory_a'), configDir: memoryDir('memory_a'), otherRule: memoryRule('memory_b'),
@@ -490,72 +548,77 @@ function memoryLaunch(words: string[][], kind = 'spawn') {
 }
 
 describe('memory gate launch calls (memory-allow)', () => {
-  const freshLeg = () => [memoryWords.template(), memoryWords.spawn('memory_a'), memoryWords.spawn('memory_b')]
+  const freshLeg = () => [...memoryTemplates(), memoryWords.spawn('memory_a'), memoryWords.spawn('memory_b')]
 
   test('a spawn leg accepts the reply-only template and a plain spawn with exactly its own rule', () => {
-    expect(memoryLaunch(freshLeg())).toEqual({ templates: 1, launches: 1 })
+    expect(memoryLaunch(freshLeg())).toEqual({ templates: 3, launches: 1 })
   })
 
-  const codexTemplate = () => ['make-template', '--name', CODEX_PROFILE.templateName, '--agent', CODEX_PROFILE.agent, '--overwrite', '--relay-mode', 'on', '--label', 'service=cscb']
-  test('mixed boot validates both templates while preserving the Claude memory leg', () => {
-    expect(memoryLaunch([...freshLeg(), codexTemplate()])).toEqual({ templates: 2, launches: 1 })
-    expect(memoryLaunch([memoryWords.template(), codexTemplate(), memoryWords.resume('memory_a')], 'resume')).toEqual({ templates: 2, launches: 1 })
-    expect(() => memoryLaunch([codexTemplate(), memoryWords.spawn('memory_a')])).toThrow('no recorded Claude make-template')
+  const codexTemplate = memoryWords.codexTemplate
+  const withCodex = (words: string[]) => [...freshLeg().filter(w => !w.includes(CODEX_PROFILE.templateName)), words]
+  test('mixed boot validates all three templates while preserving the Claude memory leg', () => {
+    expect(memoryLaunch(freshLeg())).toEqual({ templates: 3, launches: 1 })
+    expect(memoryLaunch([...memoryTemplates(), memoryWords.resume('memory_a')], 'resume')).toEqual({ templates: 3, launches: 1 })
+    expect(() => memoryLaunch([codexTemplate(), memoryWords.spawn('memory_a')])).toThrow('boot templates missing, extra or duplicated')
   })
 
   test('memory-allow CLI loads profile facts from CSCB_PKG_DIR for mixed templates', async () => {
     const home = mkdtempSync(join(tmpdir(), 'memory-allow-profiles-')), log = join(home, 'shim.log')
     try {
-      writeFileSync(log, [...freshLeg(), codexTemplate()].map((words, i) =>
+      writeFileSync(log, freshLeg().map((words, i) =>
         ['call', String(i + 1), '2', '1', 'bun', words.join(' ')].join('\t')).join('\n') + '\n')
       const result = await runFixture('fixtures/real-case-assertions.ts', [
         'memory-allow', home, 'memory_a', log, home, memoryRule('memory_a'), memoryDir('memory_a'), memoryRule('memory_b'), 'spawn',
       ])
       expect(result).toEqual({ code: 0, err: [], out: ['recorded: memory launch allow ' + JSON.stringify({
         key: 'memory_a', kind: 'spawn', template_allow: [REPLY_TOOL_ALLOW_RULE], spawn_allow: [memoryRule('memory_a')],
-        templates: 2, launches: 1,
+        templates: 3, launches: 1,
       })] })
     } finally { rmSync(home, { recursive: true, force: true }) }
   })
 
   test.each(['--allow', '--deny', '--ask', '--agent-args'])('mixed boot rejects Codex %s instead of ignoring the second template', flag => {
-    expect(() => memoryLaunch([...freshLeg(), [...codexTemplate(), flag, 'unexpected']])).toThrow('Codex template carries permissions or agent arguments')
-    expect(() => memoryLaunch([...freshLeg(), [...codexTemplate(), `${flag}=unexpected`]])).toThrow('Codex template carries permissions or agent arguments')
+    expect(() => memoryLaunch(withCodex([...codexTemplate(), flag, 'unexpected']))).toThrow('Codex template carries permissions or agent arguments')
+    expect(() => memoryLaunch(withCodex([...codexTemplate(), `${flag}=unexpected`]))).toThrow('Codex template carries permissions or agent arguments')
   })
 
   test('mixed boot rejects the wrong Agent, an unknown template and trailing arguments', () => {
-    expect(() => memoryLaunch([...freshLeg(), codexTemplate().map(word => word === CODEX_PROFILE.agent ? CLAUDE_PROFILE.agent : word)])).toThrow('unrecognized installed template')
-    expect(() => memoryLaunch([...freshLeg(), codexTemplate().map(word => word === CODEX_PROFILE.templateName ? 'unknown' : word)])).toThrow('unrecognized installed template')
-    expect(() => memoryLaunch([...freshLeg(), [...codexTemplate(), '--', 'unexpected']])).toThrow('Codex template carries permissions or agent arguments')
+    expect(() => memoryLaunch(withCodex(codexTemplate().map(word => word === CODEX_PROFILE.agent ? CLAUDE_PROFILE.agent : word)))).toThrow('unrecognized installed template')
+    expect(() => memoryLaunch(withCodex(codexTemplate().map(word => word === CODEX_PROFILE.templateName ? 'unknown' : word)))).toThrow('unrecognized installed template')
+    expect(() => memoryLaunch(withCodex([...codexTemplate(), '--', 'unexpected']))).toThrow('Codex template carries permissions or agent arguments')
   })
 
   test.each([
-    ['an extra template rule', [memoryWords.template([REPLY_TOOL_ALLOW_RULE, memoryRule('memory_a')]), memoryWords.spawn('memory_a')], 'template allow is not the reply rule alone'],
+    ['an extra template rule', [...memoryTemplates([REPLY_TOOL_ALLOW_RULE, memoryRule('memory_a')]), memoryWords.spawn('memory_a')], 'template allow is not the reply rule alone'],
     ['no template', [memoryWords.spawn('memory_a')], 'no recorded make-template'],
-    ['no spawn of this persona', [memoryWords.template(), memoryWords.spawn('memory_b')], 'persona has no recorded spawn'],
-    ["the other persona's rule on its spawn", [memoryWords.template(), memoryWords.spawn('memory_a', { allow: [memoryRule('memory_a'), memoryRule('memory_b')] })], "spawn carries another persona's rule"],
-    ['two allows of its own rule', [memoryWords.template(), memoryWords.spawn('memory_a', { allow: [memoryRule('memory_a'), memoryRule('memory_a')] })], 'spawn allow is not exactly the persona rule'],
-    ['no allow', [memoryWords.template(), memoryWords.spawn('memory_a', { allow: [] })], 'spawn allow is not exactly the persona rule'],
-    ['a resume where a spawn is expected', [memoryWords.template(), memoryWords.spawn('memory_a'), memoryWords.resume('memory_a')], 'persona launch was not a plain spawn'],
-    ['a reuse spawn', [memoryWords.template(), memoryWords.spawn('memory_a', { flags: ['--reuse-finished'] })], 'persona launch was not a plain spawn'],
-    ['a missing CLAUDE_CONFIG_DIR', [memoryWords.template(), memoryWords.spawn('memory_a', { env: [] })], 'spawn lacks the persona config directory'],
-    ["the other persona's CLAUDE_CONFIG_DIR", [memoryWords.template(), memoryWords.spawn('memory_a', { env: ['CLAUDE_CONFIG_DIR=' + memoryDir('memory_b')] })], 'spawn lacks the persona config directory'],
+    ['no spawn of this persona', [...memoryTemplates(), memoryWords.spawn('memory_b')], 'persona has no recorded spawn'],
+    ["the other persona's rule on its spawn", [...memoryTemplates(), memoryWords.spawn('memory_a', { allow: [memoryRule('memory_a'), memoryRule('memory_b')] })], "spawn carries another persona's rule"],
+    ['two allows of its own rule', [...memoryTemplates(), memoryWords.spawn('memory_a', { allow: [memoryRule('memory_a'), memoryRule('memory_a')] })], 'spawn allow is not exactly the persona rule'],
+    ['no allow', [...memoryTemplates(), memoryWords.spawn('memory_a', { allow: [] })], 'spawn allow is not exactly the persona rule'],
+    ['a resume where a spawn is expected', [...memoryTemplates(), memoryWords.spawn('memory_a'), memoryWords.resume('memory_a')], 'persona launch was not a plain spawn'],
+    ['a reuse spawn', [...memoryTemplates(), memoryWords.spawn('memory_a', { flags: ['--reuse-finished'] })], 'persona launch was not a plain spawn'],
+    ['a missing CLAUDE_CONFIG_DIR', [...memoryTemplates(), memoryWords.spawn('memory_a', { env: [] })], 'spawn lacks the persona config directory'],
+    ["the other persona's CLAUDE_CONFIG_DIR", [...memoryTemplates(), memoryWords.spawn('memory_a', { env: ['CLAUDE_CONFIG_DIR=' + memoryDir('memory_b')] })], 'spawn lacks the persona config directory'],
   ] as const)('a spawn leg rejects %s', (_, words, reason) => {
     expect(() => memoryLaunch(words.map(w => [...w]))).toThrow(reason)
   })
 
-  test('a resume leg accepts a resume carrying --instance-id alone, with or without a template', () => {
+  test('a resume leg accepts a resume carrying only current Claude delivery and timing, with or without boot templates', () => {
     expect(memoryLaunch([memoryWords.resume('memory_a')], 'resume')).toEqual({ templates: 0, launches: 1 })
-    expect(memoryLaunch([memoryWords.template(), memoryWords.resume('memory_a')], 'resume')).toEqual({ templates: 1, launches: 1 })
+    expect(memoryLaunch([...memoryTemplates(), memoryWords.resume('memory_a')], 'resume')).toEqual({ templates: 3, launches: 1 })
   })
 
   test.each([
-    ['a spawn where a resume is expected', [memoryWords.spawn('memory_a')], 'persona launch was not a resume by --instance-id alone'],
-    ['a resume with another flag', [memoryWords.resume('memory_a', ['--allow', memoryRule('memory_a')])], 'persona launch was not a resume by --instance-id alone'],
+    ['a spawn where a resume is expected', [memoryWords.spawn('memory_a')], 'persona launch was not a resume with current Claude delivery and timing alone'],
+    ['a resume with another flag', [memoryWords.resume('memory_a', ['--allow', memoryRule('memory_a')])], 'persona launch was not a resume with current Claude delivery and timing alone'],
     ['no resume of this persona', [memoryWords.resume('memory_b')], 'persona has no recorded resume'],
-    ['an extra template rule', [memoryWords.template([REPLY_TOOL_ALLOW_RULE, memoryRule('memory_b')]), memoryWords.resume('memory_a')], 'template allow is not the reply rule alone'],
+    ['an extra template rule', [...memoryTemplates([REPLY_TOOL_ALLOW_RULE, memoryRule('memory_b')]), memoryWords.resume('memory_a')], 'template allow is not the reply rule alone'],
   ] as const)('a resume leg rejects %s', (_, words, reason) => {
     expect(() => memoryLaunch(words.map(w => [...w]), 'resume')).toThrow(reason)
+  })
+
+  test.each([0, 1, 2])('rejects missing boot variant %s', missing => {
+    expect(() => memoryLaunch([...memoryTemplates().filter((_, i) => i !== missing), memoryWords.spawn('memory_a')])).toThrow('boot templates missing, extra or duplicated')
   })
 
   test.each(['', 'reuse'])('rejects launch kind %p', kind => {
@@ -595,7 +658,7 @@ describe('memory gate reads only CSCB-parented agent-director calls', () => {
   // An earlier leg's spawn before the mark, then the fresh leg's CSCB calls and
   // a harness spawn of persona A (as a pre-seeded earlier-release row would be).
   const earlier = line(100.5, 50, CSCB, memoryWords.spawn('memory_a', { allow: [memoryRule('memory_b')] }))
-  const leg = [line(101, 51, CSCB, memoryWords.template()), line(102, 52, CSCB, memoryWords.spawn('memory_a')),
+  const leg = [...memoryTemplates().map((words, i) => line(101 + i / 10, 51 + i * 10, CSCB, words)), line(102, 52, CSCB, memoryWords.spawn('memory_a')),
     line(103, 53, HARNESS, memoryWords.spawn('memory_a', { allow: [], env: [] })), line(104, 54, CSCB, memoryWords.spawn('memory_b'))]
   const launchCheck = (cscbPids: number[]) => {
     writeFileSync(join(root, 'shim.log'), earlier + leg.join(''))
@@ -620,19 +683,19 @@ describe('memory gate reads only CSCB-parented agent-director calls', () => {
       `args:/scenario/claude-config/memory_b/projects ${memoryRule('memory_b')} ${memoryDir('memory_b')} ${memoryRule('memory_a')} spawn`,
     ])
     for (const key of ['memory_a', 'memory_b']) {
-      expect(seen(key).map(c => c.pid)).toEqual(['51', '52', '54'])
-      expect(check(seen(key), key, key === 'memory_a' ? 'memory_b' : 'memory_a')).toEqual({ templates: 1, launches: 1 })
+      expect(seen(key).map(c => c.pid)).toEqual(['51', '61', '71', '52', '54'])
+      expect(check(seen(key), key, key === 'memory_a' ? 'memory_b' : 'memory_a')).toEqual({ templates: 3, launches: 1 })
     }
     // The same check fails on each line the window drops: the earlier leg's
     // spawn before the mark, and the harness's spawn.
-    const cscbLeg = leg.filter((_, n) => n !== 2).join('')
+    const cscbLeg = leg.filter((_, n) => n !== 4).join('')
     expect(() => check(shimCalls(earlier + cscbLeg), 'memory_a', 'memory_b')).toThrow("spawn carries another persona's rule")
     expect(() => check(shimCalls(leg.join('')), 'memory_a', 'memory_b')).toThrow('spawn lacks the persona config directory')
   })
 
   test("a harness spawn counts once its parent is a recorded CSCB process", () => {
     const { seen } = launchCheck([CSCB, HARNESS])
-    expect(seen('memory_a').map(c => c.pid)).toEqual(['51', '52', '53', '54'])
+    expect(seen('memory_a').map(c => c.pid)).toEqual(['51', '61', '71', '52', '53', '54'])
     expect(() => check(seen('memory_a'), 'memory_a', 'memory_b')).toThrow('spawn lacks the persona config directory')
   })
 
@@ -665,7 +728,7 @@ describe('memory gate reads only CSCB-parented agent-director calls', () => {
       extract(gate, 'memory_projects'), final])
     expect(child.error).toBeUndefined(); expect(child.signal).toBeNull(); expect(child.stderr).toBe(''); expect(child.status).toBe(0)
     expect(child.stdout).toBe(`shim:${root}/memory-cases/run-shim.log\n`)
-    expect(shimCalls(readFileSync(join(root, 'seen-launches.log'), 'utf8')).map(c => c.pid)).toEqual(['50', '51', '52', '54'])
+    expect(shimCalls(readFileSync(join(root, 'seen-launches.log'), 'utf8')).map(c => c.pid)).toEqual(['50', '51', '61', '71', '52', '54'])
   })
 
   test('no real-case-assertions.ts command that judges agent-director calls gets the whole shim log', () => {
@@ -738,5 +801,59 @@ describe('memory gate note reads (memory-own, memory-denied, memory-attempted)',
     ['own', nonce, 0], ['own', '', mark], ['denied', '', mark], ['attempted', '', Number.NaN],
   ] as const)('%s rejects nonce %p with mark %p', (outcome, n, m) => {
     expect(() => read(returned(), outcome, undefined, n, m)).toThrow('invalid memory case arguments')
+  })
+})
+
+// Recorded shape from 41cc62/00fd5e: the proving repeat returns Held, then
+// the successor is submitted before both completions drain in Pair order.
+describe('SR-15 covered unknown-recovery send-ahead evidence', () => {
+  const request = 'cscb/keys/head/1', followRequest = 'cscb/keys/follow/1'
+  function fixture() {
+    const intent = { kind: 'submitted', seq: 12, part: 1, attempt: 1, at: 1000,
+      instance_id: 'cscb_keys', session_id: 'native', caller_uuid: 'caller', delivery_request_id: request }
+    const follow = { ...intent, seq: 13, at: 1200, delivery_request_id: followRequest }
+    const receipt = (i: typeof intent, at: number) => ({ kind: 'delivered', seq: i.seq, part: 1, at,
+      receipt: { path: 'agent-director:get-delivery', uuid: i.delivery_request_id }, ad: { session_id: 'native' } })
+    const journal: any[] = [intent, { kind: 'fixed', seq: 12, parts: ['head bytes'] }, follow,
+      { kind: 'fixed', seq: 13, parts: ['follow bytes'] }, receipt(intent, 2000), receipt(follow, 2014)]
+    const words = ['send-keys', '--instance-id', 'cscb_keys', '--send-mode', 'steer_turn',
+      '--text', 'head bytes', '--caller-uuid', 'caller', '--delivery-request-id', request]
+    const calls = [{ at: 1001, pid: 'first', words },
+      { at: 1012, pid: 'lookup', words: ['get-delivery', '--caller-uuid', 'caller', '--delivery-request-id', request] },
+      { at: 1100, pid: 'repeat', words }]
+    const faults = [{ at: 1006, pid: 'first', words: ['send-keys', 'send_mode=steer_turn', 'unknown-untyped', '1'] }]
+    const resultAt = 1115
+    const resultLine = (at = resultAt, id = request, persona = 'keys') => `[${new Date(at).toISOString()}] [slack] delivery persona=${persona}: covered-delivery-held: request=${id} class=held reason=readiness_unknown wait_reason=readiness_unknown`
+    return { intent, follow, journal, calls, faults, logs: [resultLine()], resultLine }
+  }
+  function prove(f: ReturnType<typeof fixture>) {
+    return assertCoveredUnknownRecovery(f.journal, f.calls, f.faults, 'cscb_keys', 12, [], 'keys',
+      { postedBlockedNotice: () => 'blocked notice' }, 13, f.logs.join('\n'))
+  }
+  test('accepts a follow-up submitted after a proving repeat Result and before head delivery', () => {
+    const f = fixture()
+    expect(f.follow.at).toBeLessThan(f.journal.find(r => r.kind === 'delivered').at)
+    expect(() => prove(f)).not.toThrow()
+  })
+  test.each(['before-repeat', 'before-result', 'missing-result', 'foreign-request', 'foreign-persona',
+    'pre-repeat-result', 'ambiguous-stamp', 'missing-follow-receipt', 'wrong-follow-receipt',
+    'duplicate-follow-receipt', 'follow-before-head', 'tied-completions-reversed'] as const)('rejects %s', mode => {
+    const f = fixture()
+    if (mode === 'before-repeat') f.follow.at = 1099
+    if (mode === 'before-result') f.follow.at = 1114
+    if (mode === 'missing-result') f.logs = []
+    if (mode === 'foreign-request') f.logs = [f.resultLine(1115, 'foreign')]
+    if (mode === 'foreign-persona') f.logs = [f.resultLine(1115, request, 'foreign')]
+    if (mode === 'pre-repeat-result') f.logs = [f.resultLine(1099)]
+    if (mode === 'ambiguous-stamp') f.follow.at = 1115 // Result lies in [1115,1116).
+    if (mode === 'missing-follow-receipt') f.journal.pop()
+    if (mode === 'wrong-follow-receipt') f.journal.at(-1).receipt.uuid = request
+    if (mode === 'duplicate-follow-receipt') f.journal.push({ ...f.journal.at(-1) })
+    if (mode === 'follow-before-head') f.journal.at(-1).at = 1999
+    if (mode === 'tied-completions-reversed') {
+      f.journal.at(-1).at = 2000
+      const head = f.journal.splice(4, 1)[0]; f.journal.push(head)
+    }
+    expect(() => prove(f)).toThrow()
   })
 })

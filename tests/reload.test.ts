@@ -1,6 +1,5 @@
-import { requireClaudePersona } from './test-helpers/persona-config.ts'
-import { readAppliedPersonaConfig } from '../src/reload.ts'
-import { requireSupportedPersona } from './test-helpers/persona-config.ts'
+import { requireClaudePersona, requireSupportedPersona, makeMultiPersonaConfig } from './test-helpers/persona-config.ts'
+import { readAppliedPersonaConfig, RELOAD_APPLIED, RELOAD_INVALID, RELOAD_NOOP, RELOAD_NOTHING_PENDING, RELOAD_PREVIEW, RELOAD_RECORD_WRITE_FAILED, RELOAD_STALE_CONFIRMATION, reloadRetiredKeysPutBackClause, reloadSharedAuthorityApplyFailedLine, reloadSharedAuthorityStartFailedLine, reloadSharedAuthorityStartLine } from '../src/reload.ts'
 import { reviewLedger, reviewOutcomeLine, RELOAD_REVIEW_OUTCOME } from '../src/reload-review.ts'
 import { applicationState, withIndependentDestination } from './test-helpers/shared-channels.ts'
 import { queueRetentionClause, RECOVERY_PRESERVATION } from '../src/reload-preview-clauses.ts'
@@ -80,12 +79,13 @@ import { existsSync, mkdirSync, readdirSync, rmSync, statSync, symlinkSync, writ
 import { dirname, join } from 'node:path'
 
 import { SET_CHANNEL_DELIVERY_TOOL } from '../src/channel-delivery.ts'
-import { CLAUDE_PROFILE, CODEX_PROFILE } from '../src/agent-profiles.ts'
+import { CLAUDE_PROFILE, CODEX_PROFILE, agentProfileFor } from '../src/agent-profiles.ts'
 import { checkPersonaConfigDir } from '../src/persona-bringup.ts'
-import { configDirClearedContinuing } from '../src/persona-bringup-controller.ts'
+import { configDirClearedContinuing, type PersonaBringUpOutcome, type PersonaCredentialsChangeResult } from '../src/persona-bringup-controller.ts'
 import { DurableWriteUnsyncedError } from '../src/atomic-write.ts'
 import { errnoSuffix, CREDENTIALS_UNREADABLE_MARKER } from '../src/persona-credentials.ts'
 import {
+  buildAgentDeliveryInvalidReason,
   channelModeOf,
   configReadFailurePredicate,
   DEFAULT_PERSONA_CONFIG_FS,
@@ -98,11 +98,9 @@ import {
   type PersonaInput,
 } from '../src/config.ts'
 import { personaTmuxSessionName, renderPersonaRef } from '../src/persona-identity.ts'
-import { agentProfileFor } from '../src/agent-profiles.ts'
 import { agentSwitchFreshStartLine, mcpUrlFreshStartLine } from '../src/live-row-sequence.ts'
 import { botMcpUrl, botMcpUrlLabelValue } from '../src/bot-mcp-url.ts'
 import { MCP_URL_DIFFER_WHY } from '../src/session-manager.ts'
-import type { PersonaBringUpOutcome, PersonaCredentialsChangeResult } from '../src/persona-bringup-controller.ts'
 import {
   formatCredentialsChangeFailed,
   type CredentialsChangeKept,
@@ -111,19 +109,6 @@ import {
   PERSONA_CREDENTIALS_MISSING,
   PERSONA_CREDENTIALS_REFUSED,
 } from '../src/persona-diagnostics.ts'
-import {
-  RELOAD_APPLIED,
-  RELOAD_INVALID,
-  RELOAD_NOOP,
-  RELOAD_NOTHING_PENDING,
-  RELOAD_PREVIEW,
-  RELOAD_RECORD_WRITE_FAILED,
-  RELOAD_STALE_CONFIRMATION,
-  reloadRetiredKeysPutBackClause,
-  reloadSharedAuthorityApplyFailedLine,
-  reloadSharedAuthorityStartFailedLine,
-  reloadSharedAuthorityStartLine,
-} from '../src/reload.ts'
 import {
   APPLY_STEPS,
   lifecycleApplySlots,
@@ -162,7 +147,6 @@ import {
 } from './test-helpers/credentials.ts'
 import { stubCallCount } from './test-helpers/agent-director-stub.ts'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
-import { makeMultiPersonaConfig } from './test-helpers/persona-config.ts'
 import {
   makeReloadHarness,
   mkfifoAvailable,
@@ -1612,6 +1596,7 @@ async function expectHeldInvalidAppliesNothing(
   candidate: unknown,
   error: string,
   mode: ChannelMode,
+  operatorWritten?: string[],
 ): Promise<void> {
   const applied = run.controller.applied()
   const cp = run.checkpoint()
@@ -1620,7 +1605,7 @@ async function expectHeldInvalidAppliesNothing(
   await run.ticks.ticks(20)
 
   // Checked first, while the pending file exists: captured() holds it as a written file.
-  assertNoLeak(run.captured())
+  assertNoLeak({ ...run.captured(), ...(operatorWritten ? { server: h.serverSideFiles(...operatorWritten) } : {}) })
   expect(h.pendingLines()).toEqual(invalidPreview(error))
   expect(run.since(cp)).toEqual(pendingWritten([invalidLogged(error)]))
   expect(run.logsOf(RELOAD_PREVIEW)).toEqual([])
@@ -1642,6 +1627,7 @@ async function expectHeldInvalidAppliesNothing(
   expect(h.pendingLines()).toEqual(invalidPreview(error))
   // The rewritten pending file is checked while it exists.
   expectNoPostNoLeak(run)
+  if (operatorWritten) assertNoLeak(h.serverSideFiles(...operatorWritten))
 
   const later = run.checkpoint()
   await run.ticks.ticks(5)
@@ -4559,6 +4545,85 @@ describe('refused declarations at startup', () => {
     const before = JSON.parse(authorityBefore!.toString()), after = JSON.parse(h.readRecord()!.toString())
     expect({ source: after.source, personas: after.personas }).toEqual({ source: before.source, personas: before.personas })
     expectNoPostNoLeak(run)
+  })
+})
+
+describe('agent_delivery at the startup and pending-change consumers', () => {
+  test('startup keeps a rejected declaration configured and brings up only its healthy peer', async () => {
+    const [alpha, bravo] = materialized('alpha', 'bravo')
+    const rejected = 'unsupported-delivery'
+    h.writeConfig({
+      personas: [{ ...alpha!, agent_delivery: 'typed' }, { ...bravo!, agent_delivery: rejected }],
+    })
+    const run = await h.start()
+    expect(run.outcome).toMatchObject({ kind: 'applied', source: 'config' })
+    expect(run.controller.applied()!.config.personas.map(p => p.agentStatus)).toEqual(['supported', 'refused'])
+    expect(broughtUp(run)).toEqual(keysOf('alpha'))
+    expect(run.lifecycle.keys('launch')).toEqual(keysOf('alpha'))
+    expect(JSON.stringify(run.controller.applied()!.config)).not.toContain(rejected)
+    expectNoPostNoLeak(run)
+  })
+
+  test('a pending refused declaration is valid input, leaves applied work untouched, and probes only supported credentials', async () => {
+    const { run, personas: [alpha, bravo], recordBytes } = await running(['alpha', 'bravo'])
+    const rejected = fakeToken(APP_TOKEN_PREFIX, 'agent-delivery-pending')
+    const cp = run.checkpoint()
+    const reads = run.tickCredentialsReads.length
+    h.writeConfig({ personas: [alpha!, { ...bravo!, agent_delivery: rejected }] })
+    await run.ticks.tick()
+    expect(run.invalidLines()).toEqual([])
+    expect(run.previewEmissionCount()).toBe(1)
+    expect(run.since(cp).lifecycle).toEqual([])
+    expect(applicationState(h.readRecord()!)).toEqual(applicationState(recordBytes))
+    expect(run.lastPreviewText()).toEqual(h.pendingLines())
+    expect(JSON.stringify(run.lastPreviewText())).not.toContain(rejected)
+    const unchanged = run.checkpoint()
+    await run.ticks.ticks(5)
+    expect(run.since(unchanged)).toEqual(NO_RUN_ACTIVITY)
+    expect(run.tickCredentialsReads.slice(reads)).toContain(alpha!.credentials_file)
+    expect(run.tickCredentialsReads.slice(reads)).not.toContain(bravo!.credentials_file)
+    expectNoPostNoLeak(run)
+  })
+
+  test('a bridge-written record missing delivery starts refused without falling back to edited config', async () => {
+    const [alpha, bravo] = materialized('alpha', 'bravo')
+    const { agent_delivery, ...historical } = bravo!
+    h.writeRecordBytes(JSON.stringify({ personas: [alpha!, historical] }))
+    h.writeConfig({ personas: [alpha!, { ...bravo!, agent_delivery: 'typed' }] })
+    const run = await h.start()
+    expect(run.outcome).toMatchObject({ kind: 'applied', source: 'record' })
+    const recorded = run.controller.applied()!.config
+    expect(recorded.personas.map(p => [p.key, p.agentStatus])).toEqual([[h.key('alpha'), 'supported'], [h.key('bravo'), 'refused']])
+    expect(recorded.personas[1]!.refusal?.reason).toBe('agent_delivery_missing')
+    expect(readAppliedPersonaConfig(h.paths.config, h.home).personas).toEqual(recorded.personas)
+    expect(broughtUp(run)).toEqual(keysOf('alpha'))
+    expect(run.lifecycle.keys('launch')).toEqual(keysOf('alpha'))
+    expectNoPostNoLeak(run)
+  })
+
+  test.each(['strict', 'open'] as const)('%s: each new agent_delivery-only pending state emits one complete counted preview without applying', async channel_mode => {
+    const [alpha, bravo] = materialized('alpha', 'bravo')
+    h.writeRecord({ channel_mode, personas: [alpha!, bravo!] })
+    h.writeConfig({ channel_mode, personas: [alpha!, bravo!] })
+    const run = await h.startDetecting()
+    await run.ticks.tick()
+    const before = applicationState(h.readRecord()!)
+    for (const [index, value] of (['typed'] as const).entries()) {
+      const cp = run.checkpoint()
+      h.writeConfig({ channel_mode, personas: [alpha!, { ...bravo!, agent_delivery: value }] })
+      await run.ticks.tick()
+      expect(h.pendingHeader()).toBe(previewHeader({ inPlace: 1 }))
+      expect(h.pendingLines()!.filter(line => line.startsWith(`${personaRef('bravo')}:`))).toHaveLength(1)
+      expect(run.lastPreviewText()).toEqual(h.pendingLines())
+      expect(run.since(cp)).toEqual(pendingWritten())
+      expect(run.previewEmissionCount()).toBe(index + 1)
+      expect(applicationState(h.readRecord()!)).toEqual(before)
+      expect(run.appliedConfigs).toEqual([])
+      expectNoPostNoLeak(run)
+      const unchanged = run.checkpoint()
+      await run.ticks.ticks(5)
+      expect(run.since(unchanged)).toEqual(NO_RUN_ACTIVITY)
+    }
   })
 })
 

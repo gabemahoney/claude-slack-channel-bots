@@ -165,10 +165,12 @@ import { describeThrownValue } from './persona-connection-errors.ts'
 import {
   holdsLatchRecheckPermit,
   isInsideLatchRecheck,
+  ownRowRetryReadGoes,
   latchRecheckScopeOf,
   readRetryBlockCause,
   retryBlockSkipText,
   runInAttempt,
+  runOutsideAttempts,
   runInLatchRecheck,
   type LatchRecheckPermit,
   type RetryBlockCause,
@@ -941,7 +943,7 @@ export type LaunchSessionResult = boolean | 'skipped' | 'refused' | typeof LAUNC
 // Module-scoped state
 // ---------------------------------------------------------------------------
 
-const pendingRestartTimers = new Map<string, ReturnType<typeof setTimeout>>()
+const pendingRestartTimers = new Map<string, unknown>()
 /**
  * Per persona key, how many restart works (a fired timer's, a retry entry's)
  * are running or waiting for their serializer turn. A key is active while its
@@ -955,7 +957,7 @@ const activeLaunches = new Map<string, number>()
  * until it fires, its check runs its work early, or it is replaced or
  * cancelled (its check goes with it).
  */
-const cleanExitCheckTimers = new Map<string, ReturnType<typeof setTimeout>>()
+const cleanExitCheckTimers = new Map<string, unknown>()
 /**
  * Per persona key, when (`restartNow()`, milliseconds) its last clean-exit
  * relaunch ran: the clean-exit loop guard. A restart scheduled
@@ -966,6 +968,15 @@ const cleanExitCheckTimers = new Map<string, ReturnType<typeof setTimeout>>()
 const lastCleanExitRelaunchAt = new Map<string, number>()
 /** The clean-exit check's delay in seconds: `CLEAN_EXIT_RELAUNCH_DELAY` unless a test overrides it. */
 let cleanExitRelaunchDelay = CLEAN_EXIT_RELAUNCH_DELAY
+interface RestartTimerClock {
+  setTimeout(callback: () => void, ms: number): unknown
+  clearTimeout(handle: unknown): void
+}
+const systemRestartTimerClock: RestartTimerClock = {
+  setTimeout: (callback, ms) => setTimeout(callback, ms),
+  clearTimeout: handle => clearTimeout(handle as ReturnType<typeof setTimeout>),
+}
+let restartTimerClock = systemRestartTimerClock
 /**
  * The clean-exit loop guard's clock, in milliseconds: when a
  * clean-exit relaunch ran and how long ago. `Date.now` unless a test
@@ -1031,6 +1042,7 @@ export function scheduleRestart(
   sessionId?: string,
   opts?: { humanTrigger?: boolean },
 ): void {
+  if (!ownRowRetryReadGoes(key)) return
   if (!deps) {
     console.error('[slack] scheduleRestart: deps not initialized — skipping')
     return
@@ -1089,14 +1101,14 @@ export function scheduleRestart(
   // so the older restart never fires early.
   const existing = pendingRestartTimers.get(key)
   if (existing !== undefined) {
-    clearTimeout(existing)
+    restartTimerClock.clearTimeout(existing)
     pendingRestartTimers.delete(key)
   }
   clearCleanExitCheck(key)
 
   console.error(`[slack] Scheduling restart for persona=${key} in ${delay}s (backoff)`)
 
-  const timer = setTimeout(() => runRestartTimer(key, cwd, sessionId), delay * 1000)
+  const timer = runOutsideAttempts(() => restartTimerClock.setTimeout(() => runRestartTimer(key, cwd, sessionId), delay * 1000))
 
   pendingRestartTimers.set(key, timer)
 
@@ -1148,7 +1160,7 @@ function armCleanExitCheck(
   key: string,
   cwd: string,
   sessionId: string | undefined,
-  timer: ReturnType<typeof setTimeout>,
+  timer: unknown,
   delay: number,
   baseDelay: number,
 ): void {
@@ -1159,7 +1171,7 @@ function armCleanExitCheck(
     console.error(cleanExitLoopGuardLine(key, Math.round(sinceMs / 1000), baseDelay, delay))
     return
   }
-  const check = setTimeout(() => runCleanExitCheck(key, cwd, sessionId, timer, delay), cleanExitRelaunchDelay * 1000)
+  const check = runOutsideAttempts(() => restartTimerClock.setTimeout(() => runCleanExitCheck(key, cwd, sessionId, timer, delay), cleanExitRelaunchDelay * 1000))
   cleanExitCheckTimers.set(key, check)
 }
 
@@ -1183,7 +1195,7 @@ async function runCleanExitCheck(
   key: string,
   cwd: string,
   sessionId: string | undefined,
-  timer: ReturnType<typeof setTimeout>,
+  timer: unknown,
   delay: number,
 ): Promise<void> {
   cleanExitCheckTimers.delete(key)
@@ -1214,7 +1226,7 @@ async function runCleanExitCheck(
     return
   }
   console.error(cleanExitRelaunchLine(key, delay))
-  clearTimeout(timer)
+  restartTimerClock.clearTimeout(timer)
   lastCleanExitRelaunchAt.set(key, restartNow())
   await runRestartTimer(key, cwd, sessionId)
 }
@@ -1305,7 +1317,7 @@ export function cleanExitLoopGuardLine(key: string, sinceSeconds: number, baseDe
 function clearCleanExitCheck(key: string): void {
   const check = cleanExitCheckTimers.get(key)
   if (check === undefined) return
-  clearTimeout(check)
+  restartTimerClock.clearTimeout(check)
   cleanExitCheckTimers.delete(key)
 }
 
@@ -1583,6 +1595,7 @@ async function runRestartWork(d: RestartDeps, key: string, cwd: string, sessionI
 
 /** The steps of `runRestartWork`, inside its recovery attempt. */
 async function restartWorkSteps(d: RestartDeps, key: string, cwd: string, sessionId: string | undefined): Promise<RestartWorkOutcome> {
+  if (!ownRowRetryReadGoes(key)) return RESTART_OUTCOME_RECONNECT_DEFERRED
   // read before any of the work's reads, for the cap checks before
   // relaunch (`skipIfCapReachedDuringWork`).
   const belowCapAtStart = !isAtCap(key, RESTART_FAILURE_CAP)
@@ -1607,6 +1620,8 @@ async function restartWorkSteps(d: RestartDeps, key: string, cwd: string, sessio
   if (skipIfHeldForOldLife(d, key)) return RESTART_OUTCOME_SEQUENCE_WAITING
 
   const probe = await probeLiveness(d, key)
+
+  if (!ownRowRetryReadGoes(key)) return RESTART_OUTCOME_RECONNECT_DEFERRED
 
   // Asked again after the liveness probe: it is an async agent-director
   // call, and the persona may have stopped being up while it ran. This is
@@ -1642,7 +1657,10 @@ async function restartWorkSteps(d: RestartDeps, key: string, cwd: string, sessio
   }
 
   // markerless rows never self-heal through the connected shortcut.
-  if (probe.kind !== LIVENESS_DEAD && await d.inspectUpgrade?.(key)) return RESTART_OUTCOME_RECONNECT_DEFERRED
+  if (probe.kind !== LIVENESS_DEAD) {
+    const upgrading = await d.inspectUpgrade?.(key)
+    if (!ownRowRetryReadGoes(key) || upgrading) return RESTART_OUTCOME_RECONNECT_DEFERRED
+  }
 
   // the row reads `pending`, so its session has not started.
   // It goes to the `pending` deferral whatever the session's connection
@@ -1658,6 +1676,7 @@ async function restartWorkSteps(d: RestartDeps, key: string, cwd: string, sessio
   if (probe.kind === LIVENESS_PENDING) {
     tellSlowRecovery(d, key, 'noteOther', RESTART_SLOW_RECOVERY_OTHER_PENDING_PROBE)
     goneAfterDeferral = await deferPending(d, key, probe)
+    if (!ownRowRetryReadGoes(key)) return RESTART_OUTCOME_RECONNECT_DEFERRED
     if (goneAfterDeferral === undefined) return RESTART_OUTCOME_PENDING_DEFERRED
     console.error(pendingDeferralGoneLine(key, goneAfterDeferral))
     tellSlowRecovery(d, key, 'noteDead')
@@ -1692,9 +1711,11 @@ async function restartWorkSteps(d: RestartDeps, key: string, cwd: string, sessio
     try {
       reconnectResult = await d.reconnectSession(key)
     } catch (err) {
+      if (!ownRowRetryReadGoes(key)) return RESTART_OUTCOME_RECONNECT_DEFERRED
       console.error(`[slack] restart: reconnectSession failed for persona=${key}: ${describeThrownValue(err)}`)
       reconnectResult = undefined
     }
+    if (!ownRowRetryReadGoes(key)) return RESTART_OUTCOME_RECONNECT_DEFERRED
 
     if (reconnectResult === 'profile-skipped') return RESTART_OUTCOME_PROFILE_SKIPPED
     // a run whose reconnect ends with any verdict other than
@@ -1774,6 +1795,7 @@ async function restartWorkSteps(d: RestartDeps, key: string, cwd: string, sessio
     if (skipIfSequenceRunning(d, key, 'after its escalate-dead reconnect')) return RESTART_OUTCOME_SEQUENCE_WAITING
     if (skipIfHeldForOldLife(d, key, 'after its escalate-dead reconnect')) return RESTART_OUTCOME_SEQUENCE_WAITING
     const reprobed = await reprobeDeadAfterEscalate(d, key)
+    if (!ownRowRetryReadGoes(key)) return RESTART_OUTCOME_RECONNECT_DEFERRED
     if (typeof reprobed === 'string') return reprobed
     deadRead = reprobed
   }
@@ -1805,9 +1827,11 @@ async function restartWorkSteps(d: RestartDeps, key: string, cwd: string, sessio
       ? await d.launchSession(key, cwd, sessionId)
       : await d.launchSession(key, cwd, sessionId, deadEvidence)
   } catch (err) {
+    if (!ownRowRetryReadGoes(key)) return RESTART_OUTCOME_RECONNECT_DEFERRED
     console.error(`[slack] restart: launchSession threw for persona=${key}: ${describeThrownValue(err)}`)
     ok = false
   }
+  if (!ownRowRetryReadGoes(key)) return RESTART_OUTCOME_RECONNECT_DEFERRED
 
   if (ok === 'skipped') {
     // the launch met a CONFLICT and the persona
@@ -2009,6 +2033,7 @@ function deadReadingOf(probe: LivenessProbe): DeadLivenessReading {
  */
 async function reprobeDeadAfterEscalate(d: RestartDeps, key: string): Promise<RestartWorkOutcome | DeadLivenessReading> {
   const probe = await probeLiveness(d, key)
+  if (!ownRowRetryReadGoes(key)) return RESTART_OUTCOME_RECONNECT_DEFERRED
 
   if (d.isShuttingDown()) {
     console.error(`[slack] Skipping restart — server is shutting down (persona=${key})`)
@@ -2038,6 +2063,7 @@ async function reprobeDeadAfterEscalate(d: RestartDeps, key: string): Promise<Re
       tellSlowRecovery(d, key, 'noteOther', RESTART_SLOW_RECOVERY_OTHER_PENDING_REPROBE)
       // the re-probe's `pending` goes to the deferral too.
       const gone = await deferPending(d, key, probe)
+      if (!ownRowRetryReadGoes(key)) return RESTART_OUTCOME_RECONNECT_DEFERRED
       if (gone === undefined) return RESTART_OUTCOME_PENDING_DEFERRED
       // at a retry, the deferral read the row gone;
       // the relaunch follows in this run, with no kill for a row read finished.
@@ -2146,6 +2172,7 @@ async function deferPending(d: RestartDeps, key: string, probe: LivenessProbe): 
     const answer = await d.deferPendingRow(key, pendingLivenessReading(probe.launchStartedAt))
     return isDeadRowRead(answer) ? answer : undefined
   } catch (err) {
+    if (!ownRowRetryReadGoes(key)) return undefined
     console.error(pendingDeferralFailedLine(key, describeThrownValue(err)))
     return undefined
   }
@@ -2457,14 +2484,19 @@ function skipIfNotUp(d: RestartDeps, key: string): boolean {
 // cancelAllRestartTimers
 // ---------------------------------------------------------------------------
 
+/** Shared diagnostic for a canceled pending restart timer. */
+export function cancelledRestartTimerLine(key: string): string {
+  return `[slack] Cancelled restart timer for persona=${key}`
+}
+
 /** Cancel every pending restart timer, with every clean-exit check, so none fires early. */
 export function cancelAllRestartTimers(): void {
   for (const [key, timer] of pendingRestartTimers) {
-    clearTimeout(timer)
-    console.error(`[slack] Cancelled restart timer for persona=${key}`)
+    restartTimerClock.clearTimeout(timer)
+    console.error(cancelledRestartTimerLine(key))
   }
   pendingRestartTimers.clear()
-  for (const check of cleanExitCheckTimers.values()) clearTimeout(check)
+  for (const check of cleanExitCheckTimers.values()) restartTimerClock.clearTimeout(check)
   cleanExitCheckTimers.clear()
 }
 
@@ -2482,16 +2514,17 @@ export function cancelAllRestartTimers(): void {
  * `lastCleanExitRelaunchAt`), timer pending or not, so a persona torn down
  * and brought up again starts fresh. Records no success or failure and
  * posts nothing; logs the cancelled-timer line only when a timer was
- * pending. Returns whether one was.
+ * pending. Returns whether one was. On session connection, the clean-exit
+ * loop-guard history is retained; teardown retains its original reset behavior.
  */
-export function cancelRestartTimer(key: string): boolean {
+export function cancelRestartTimer(key: string, options?: { reason: 'session-connected' }): boolean {
   clearCleanExitCheck(key)
-  lastCleanExitRelaunchAt.delete(key)
+  if (options?.reason !== 'session-connected') lastCleanExitRelaunchAt.delete(key)
   const timer = pendingRestartTimers.get(key)
   if (timer === undefined) return false
-  clearTimeout(timer)
+  restartTimerClock.clearTimeout(timer)
   pendingRestartTimers.delete(key)
-  console.error(`[slack] Cancelled restart timer for persona=${key}`)
+  console.error(cancelledRestartTimerLine(key))
   return true
 }
 
@@ -2509,16 +2542,17 @@ export function isRestartPendingOrActive(key: string): boolean {
 
 export function _resetRestartState(): void {
   for (const timer of pendingRestartTimers.values()) {
-    clearTimeout(timer)
+    restartTimerClock.clearTimeout(timer)
   }
   pendingRestartTimers.clear()
   for (const check of cleanExitCheckTimers.values()) {
-    clearTimeout(check)
+    restartTimerClock.clearTimeout(check)
   }
   cleanExitCheckTimers.clear()
   lastCleanExitRelaunchAt.clear()
   cleanExitRelaunchDelay = CLEAN_EXIT_RELAUNCH_DELAY
   restartNow = () => Date.now()
+  restartTimerClock = systemRestartTimerClock
   activeLaunches.clear()
   deps = null
 }
@@ -2532,3 +2566,6 @@ export function _setCleanExitRelaunchDelay(seconds: number): void {
 export function _setRestartNow(now: () => number): void {
   restartNow = now
 }
+
+/** Test-only timer injection; reset clears its timers before restoring the system clock. */
+export function _setRestartTimerClock(clock: RestartTimerClock): void { restartTimerClock = clock }

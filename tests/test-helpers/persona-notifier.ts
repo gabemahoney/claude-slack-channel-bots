@@ -1,4 +1,5 @@
-import { isSupportedPersona } from '../../src/config.ts'
+import { isSupportedPersona, type Persona, type PersonaConfig } from '../../src/config.ts'
+import { requireSupportedPersona } from './persona-config.ts'
 /**
  * test-helpers/persona-notifier.ts — The real per-persona notifier over stub
  * Slack clients (with).
@@ -85,7 +86,6 @@ import { join } from 'node:path'
 
 import type { WebClient } from '@slack/web-api'
 
-import type { Persona, PersonaConfig } from '../../src/config.ts'
 import { createPersonaDestinationHold, type PersonaDestinationHold } from '../../src/persona-destination-hold.ts'
 import { createPersonaDestinations, type DestinationConfig, type PersonaDestinations } from '../../src/persona-destination.ts'
 import { renderPersonaRef } from '../../src/persona-identity.ts'

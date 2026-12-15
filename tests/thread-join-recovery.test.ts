@@ -1,11 +1,12 @@
 import { requireSupportedPersona } from './test-helpers/persona-config.ts'
-import { _assignFixture, fixtureThreadHybridSince } from './test-helpers/shared-channels.ts'
+import { _assignFixture, fixtureThreadHybridSince, SHARED_CHANNEL_IDS, membershipPage } from './test-helpers/shared-channels.ts'
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { SERVER_POST_METADATA } from './test-helpers/server-post.ts'
 import { appendFileSync, existsSync, readFileSync } from 'node:fs'
-import type { ChannelMode, DeliveryMode, PersonaInput } from '../src/config.ts'
-import { buildMessageNotSavedNotice, buildMessageSavedAfterRetryNotice } from '../src/delivery-notices.ts'
-import { QUEUE_COMPACT_INTERVAL_MS } from '../src/delivery-queue.ts'
+import { type ChannelMode, type DeliveryMode, type PersonaInput, MCP_SERVER_NAME } from '../src/config.ts'
+import { buildMessageNotSavedNotice, buildMessageSavedAfterRetryNotice, buildDeliveryStuckNotice } from '../src/delivery-notices.ts'
+import { QUEUE_COMPACT_INTERVAL_MS, isDeliveryStallItem } from '../src/delivery-queue.ts'
+import { DELIVERY_STUCK_AFTER_MS } from '../src/delivery-constants.ts'
 import { personaInstanceId, renderPersonaRef } from '../src/persona-identity.ts'
 import { formatPersonaNotice } from '../src/persona-notifier.ts'
 import { buildThreadMemoryChangedWhileStoppedNotice, buildThreadMemoryNotSavedNotice, buildThreadMemoryRecoveredNotice } from '../src/thread-memory-reports.ts'
@@ -14,7 +15,6 @@ import { assertNoLeak, writtenFile } from './test-helpers/credentials.ts'
 import { makeEngineHarness, type EngineHarness } from './test-helpers/delivery-engine.ts'
 import { queuePath, readQueue, sentRecord, tornRecord } from './test-helpers/delivery-queue.ts'
 import { makeReloadHarness, type ReloadHarness, type ReloadRun, type ReloadRunOptions } from './test-helpers/reload-harness.ts'
-import { SHARED_CHANNEL_IDS, membershipPage } from './test-helpers/shared-channels.ts'
 import { makeChannelMessage, makeMembershipEvent, mentionText, broadcastText, stubOpenedDmId } from './test-helpers/slack-stub.ts'
 import { THREAD_ROOTS, readThreads, threadFsControls, threadPath } from './test-helpers/thread-memory.ts'
 
@@ -27,7 +27,8 @@ let engines: EngineHarness[]
 let sequence: number
 let personas: PersonaInput[]
 type ReportKind = 'not-saved' | 'recovered' | 'unclean'
-type ExpectedReport = ReportKind | { kind: ReportKind; channels: string[] } | { kind: 'message-not-saved'; sender: string }
+type ExpectedReport = { kind: 'message-not-saved'; sender: string } | ReportKind | { kind: ReportKind; channels: string[] }
+  | { kind: 'stuck'; count: number; ageMs: number; ts: string; stallMs: number }
 let expectedReports: Map<ReloadRun, Record<string, ExpectedReport[]>>
 const afterCrash: Record<string, ExpectedReport[]> = { alpha: ['unclean'], bravo: ['unclean'] }
 
@@ -64,6 +65,9 @@ function expectReports(run: ReloadRun, expected: Record<string, ExpectedReport[]
     const ref = renderPersonaRef(persona.name, persona.key)
     const texts = (expected[persona.key] ?? []).map(report => {
       if (typeof report !== 'string' && report.kind === 'message-not-saved') return buildMessageNotSavedNotice(ref, report.sender)
+      if (typeof report !== 'string' && report.kind === 'stuck') return buildDeliveryStuckNotice(
+        ref, persona.key, report.count, report.ageMs, 'stalled', 1, false, undefined,
+        { ts: report.ts, stallMs: report.stallMs, reason: { kind: 'wait', engine: 'state' } })
       const kind = typeof report === 'string' ? report : report.kind
       const channels = typeof report === 'string' ? [channel, neighbor] : report.channels
       if (kind === 'unclean') return buildThreadMemoryChangedWhileStoppedNotice(ref, channels, 'unclean')
@@ -504,7 +508,11 @@ describe.each(['strict', 'open'] as const)('%s join recovery', mode => {
       h.materialize(persona); personas.push(persona)
     }
     setup(mode)
-    let run = await start({ realLaunch: true })
+    const relaunchOptions: ReloadRunOptions = {
+      realLaunch: true,
+      onReconnectEnter: (_key, register) => { register() },
+    }
+    let run = await start(relaunchOptions)
     await intake(run, 'mention')
     await intake(run, 'broadcast', { thread: THREAD_ROOTS.secondary })
     await intake(run, 'mention', { target: neighbor, thread: THREAD_ROOTS.third })
@@ -545,14 +553,44 @@ describe.each(['strict', 'open'] as const)('%s join recovery', mode => {
       expect(run.since(cp).slackCalls).toEqual([])
       await check()
       const before = run.composition!.instanceCallsOf('bravo').length
+      const priorSession = run.session('alpha')
+      const keysBefore = run.composition!.agentDirector.sendKeysCalls.length
       expect(await run.relaunch('alpha')).toBe(true)
+      expect(run.composition!.agentDirector.sendKeysCalls.slice(keysBefore)).toEqual([
+        { instance_id: personaInstanceId('alpha'), text: `/mcp reconnect ${MCP_SERVER_NAME}`, no_enter: true },
+        { instance_id: personaInstanceId('alpha'), key: 'Enter' },
+      ])
+      expect(run.session('alpha')).not.toBe(priorSession)
+      expect(run.session('alpha')?.connected).toBe(true)
       expect(run.composition!.instanceCallsOf('bravo')).toHaveLength(before)
       await check()
       await crash(run)
-      run = await start({ realLaunch: true })
+      run = await start(relaunchOptions)
       await check()
     }
+    // All four eligible Heads are stalled; expectReports used to stop at alpha's
+    // first unexpected post, hiding the equally valid reports for the others.
+    expectReports(run, afterCrash)
+    const stalled = run.serverConfig()!.personas.flatMap(persona => {
+      const head = run.queued(persona.key).find(isDeliveryStallItem)
+      return head ? [{ key: persona.key, head, count: run.queue.openCount(persona.key) }] : []
+    })
+    expect(stalled.map(({ key, head, count }) => [key, count, head.accepted.ts])).toEqual([
+      ['alpha', 19, '1700000100.000001'], ['bravo', 1, '1700000100.000004'],
+      ['mentions', 16, '1700000100.000009'], ['all', 16, '1700000100.000011'],
+    ])
+    const reportAt = run.clock.now() + DELIVERY_STUCK_AFTER_MS
+    const afterStall: Record<string, ExpectedReport[]> = { ...afterCrash }
+    for (const { key, head, count } of stalled) {
+      expect(head.records.some(record => record.kind === 'delivered')).toBe(false)
+      afterStall[key] = [...(afterCrash[key] ?? []), {
+        kind: 'stuck', count, ts: head.accepted.ts, ageMs: reportAt - head.accepted.received_at,
+        stallMs: DELIVERY_STUCK_AFTER_MS,
+      }]
+    }
+    expectedReports.set(run, afterStall)
     await run.clock.advance(QUEUE_COMPACT_INTERVAL_MS * 24 * 31)
+    expectReports(run, afterStall)
     await check()
     const other = readFileSync(threadPath(h.stateDir, 'bravo'))
     const at = run.membershipClock.now() + 100
@@ -575,6 +613,6 @@ describe.each(['strict', 'open'] as const)('%s join recovery', mode => {
     expect(run.queued('alpha').at(-1)!.accepted.via).toBe('thread')
     expect(view(run, 'alpha', THREAD_ROOTS.secondary)).toBe('not-joined')
     expectReports(runs[0]!, {})
-    for (const restarted of runs.slice(1)) expectReports(restarted, afterCrash)
+    for (const restarted of runs.slice(1)) expectReports(restarted, restarted === run ? afterStall : afterCrash)
   }, 20_000)
 })

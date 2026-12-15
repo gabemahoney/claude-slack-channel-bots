@@ -1301,6 +1301,7 @@ describe('the wait and a live-row sequence never run at once on one instance id'
     const hold = holdFindMissing(h.stub.client)
     beginApplyHold(h, p)
     h.script({ getResult: personaRow(h, p) })
+    h.connectOnNextEnter(p)
     const id = personaInstanceId(p)
     const outcome = h.startOldLifeWait(id)
     await h.driveSequence(hold.entered(1))
@@ -1828,7 +1829,9 @@ describe('a wait on a configured persona\'s own row stops at that persona\'s lat
 
     expect(await h.runOldLifeWait(old.instanceId)).toMatchObject({ kind: LIVE_ROW_OUTCOME_STOPPED, reason: LIVE_ROW_STOP_LATCHED, kills: 1 })
 
-    expect(order).toEqual(['kill', 'status'])
+    // A configured own no-start row needs its one fresh confirmation before latching.
+    expect(order).toEqual(['kill', 'status', 'status'])
+    expect(h.stub.calls.statusCalls.map(call => call.instance_id)).toEqual([old.instanceId, old.instanceId])
     expect(h.latch.isLatched(p)).toBe(true)
     expect(h.oldLifeHolds.holdOf(old.instanceId)?.killFailed).toBe(true)
     expect(waitsOnKillFailedHold(p)).toBe(true)
@@ -1843,12 +1846,14 @@ describe('a wait on a configured persona\'s own row stops at that persona\'s lat
     const order = recordCallOrder(h)
 
     expect(await h.runOldLifeWait(old.instanceId)).toMatchObject({ kind: LIVE_ROW_OUTCOME_STOPPED, reason: LIVE_ROW_STOP_LATCHED })
-    expect([order, h.latch.isLatched(p)]).toEqual([['kill', 'get'], true])
+    // Both gets name the held own row; its stable no-start answer is qualified once.
+    expect([order, h.latch.isLatched(p)]).toEqual([['kill', 'get', 'get'], true])
+    expect(h.stub.calls.getCalls.map(call => call.instance_id)).toEqual([old.instanceId, old.instanceId])
     const calls = h.stub.callCount()
 
     expect(await h.runOldLifeWait(old.instanceId)).toMatchObject({ kind: LIVE_ROW_OUTCOME_STOPPED, reason: LIVE_ROW_STOP_LATCHED, kills: 0 })
 
-    expect([order, h.stub.callCount()]).toEqual([['kill', 'get'], calls])
+    expect([order, h.stub.callCount()]).toEqual([['kill', 'get', 'get'], calls])
     expect(h.oldLifeHolds.holdOf(old.instanceId)?.killFailed).toBe(false)
     expect([oldLifeArms(h), h.controller.isArmed(p), getFailureCount(p)]).toEqual([[], false, 0])
     expect(latchedLines(h, p)).toHaveLength(2)

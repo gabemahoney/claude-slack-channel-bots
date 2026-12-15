@@ -1,6 +1,6 @@
 /** Synthetic controls for real-scenario accounting; no native agent or credentials. */
 import { CLAUDE_PROFILE } from '../src/agent-profiles.ts'
-import { afterEach, expect, test } from 'bun:test'
+import { afterEach, expect, test, describe } from 'bun:test'
 import { spawn } from 'node:child_process'
 import { createInterface } from 'node:readline'
 import * as fs from 'node:fs'
@@ -13,19 +13,22 @@ import { receiptTextMatches } from '../src/delivery-receipt.ts'
 import { buildTagParts } from '../src/tag-wrapper.ts'
 import { createReplyReminders, REPLY_REMINDER_TEXT } from '../src/reply-reminder.ts'
 import { NOT_NOW_RETRY_MS } from '../src/delivery-constants.ts'
-import { COVERED_DELIVERY_RETRY_MS, buildCoveredDeliveryBlockedNotice } from '../src/covered-delivery.ts'
+import { COVERED_DELIVERY_RETRY_MS, COVERED_UNKNOWN_REPEAT_LIMIT, buildCoveredDeliveryBlockedNotice } from '../src/covered-delivery.ts'
 import { formatPersonaNotice } from '../src/persona-notifier.ts'
 import { createFakeClock } from './test-helpers/fake-clock.ts'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
+import { runInFakeHome } from './test-helpers/fake-home-subprocess.ts'
 import { CLAUDE_COVERED_FORM_A_FIXTURE_VERSION, CLAUDE_COVERED_FORM_B_VERSION, CLAUDE_COVERED_UNEXAMINED_VERSION } from './fixtures/claude-covered-versions.ts'
 import { assertNoLeak } from './test-helpers/credentials.ts'
 import { acceptedRecord, deliveredRecord, fixedRecord, heldSlackInput, injectedInput, memoryHold, postHold, sentRecord, slackInput } from './test-helpers/delivery-queue.ts'
 import { eligibleChannels, populationChannels, SR8_POPULATION_CHANNEL_COUNT } from './test-helpers/thread-memory.ts'
 import { cannedGetResult } from './test-helpers/agent-director-stub.ts'
+import { cannedDeliveryFacts } from './test-helpers/ad-results.ts'
 import { makeMultiPersonaConfig } from './test-helpers/persona-config.ts'
 import { promptEntry } from './test-helpers/working-row-panes.ts'
-import { packageReceiptAdapters, profileReceiptAdapters, auditReceipts, captureReceiptJournal, deliveryFailureEvidence, jsonLines, readTranscripts, receiptJournal, receiptProgress, reportUsage, threadLatency, threadSampleIntervals, THREAD_N2_MIN_SAMPLES, THREAD_N2_TYPING_MS, THREAD_N2_DELIVERY_MS, workloadItem, workloadItems, type ShimSend, type ThreadLatencyOptions } from './integration/fixtures/transcript-receipts.ts'
+import { packageReceiptAdapters, profileReceiptAdapters, auditReceipts, captureReceiptJournal, deliveryFailureEvidence, jsonLines, readTranscripts, receiptJournal, receiptProgress, reportUsage, threadLatency, threadSampleIntervals, THREAD_N2_MIN_SAMPLES, THREAD_N2_TYPING_MS, THREAD_N2_DELIVERY_MS, workloadItem, workloadItems, type ShimSend, type ThreadLatencyOptions, receiptAuditMode, durableCoveredReceipt, lastDeliveredUserTurn, personaTranscripts, readShimLog, receiptTakes, shimWords, shimCommand } from './integration/fixtures/transcript-receipts.ts'
 import { ADMISSION_ROW_MAX_REQUESTS, checkAc76Admission, connectionVersion, projectAdmissionRow, type AdmissionAdapters, type AdmissionOptions } from './integration/fixtures/ac76-admission.ts'
+import { callArgument } from './integration/fixtures/real-case-assertions.ts'
 import { runFixture, runRealSlice, runTest33Slice, SITE_SLICES, type RealSlice, type Site, type Test33Leg, type Test33Result } from './test-helpers/test33-receipt-boundary.ts'
 
 test('package receipt adapter loads the current profile parser and exact matcher', async () => {
@@ -503,6 +506,149 @@ async function fixture(seed = true, projects = false, sessionId = 'session') {
     audit: () => auditReceipts(options, entries(), adapters) }
 }
 
+test.each(['matched', 'consumed-before-refusal', 'caller-mismatch', 'request-mismatch', 'unrefused', 'other-seq', 'other-part', 'no-ids', 'only-refused'])(
+  'b.xb2 refused covered send followed by Typed preserves exact binding: %s', async mode => {
+    const h = await fixture(false)
+    await h.send(slackInput())
+    await h.send(slackInput({ ts: '1700000000.000002', key: { chat_id: 'C0TEST001', ts: '1700000000.000002' } }))
+    h.options.expectedCount = 2
+    const rows = jsonLines(h.journal), first = rows.find(r => r.kind === 'accepted' && r.seq === 1)
+    const second = rows.find(r => r.kind === 'accepted' && r.seq === 2)
+    // Both inputs were accepted before the first completed, as in multi-held.
+    second.received_at = first.received_at
+    const sent = rows.find(r => r.kind === 'sent' && r.seq === 2)
+    const early = rows.find(r => r.kind === 'sent' && r.seq === 1).at + 1
+    sent.attempt = 2
+    const submitted = { v: 1, kind: 'submitted', seq: mode === 'other-seq' ? 1 : 2,
+      part: mode === 'other-part' ? 2 : 1, attempt: mode === 'other-seq' ? 7 : 1, at: early,
+      caller_uuid: 'refused-caller', delivery_request_id: 'refused-request', instance_id: 'cscb_alpha',
+      session_id: mode === 'consumed-before-refusal' ? 'covered-before-session' : 'session' }
+    rows.push(submitted)
+    if (mode !== 'unrefused') rows.push({ v: 1, kind: 'refused', seq: submitted.seq, attempt: submitted.attempt, at: early + 1 })
+    const text = rows.find(r => r.kind === 'fixed' && r.seq === 2).parts[0]
+    const ids = mode === 'no-ids' ? '' : ` --caller-uuid ${mode === 'caller-mismatch' ? 'other-caller' : submitted.caller_uuid}`
+      + ` --delivery-request-id ${mode === 'request-mismatch' ? 'other-request' : submitted.delivery_request_id}`
+    const shim = `call\t${early / 1000}\tcovered-refusal\t1\tbun\tsend-keys --instance-id cscb_alpha --text ${text.replace(/[^a-zA-Z0-9]/g, (c: string) => '\\' + c)}${ids}\n`
+    const calls = readFileSync(h.shimLog, 'utf8').split('\n').filter(line => mode !== 'only-refused' || !line.includes('\t2-0\t'))
+    writeFileSync(h.shimLog, calls.join('\n') + shim)
+    writeFileSync(h.journal, rows.map(r => JSON.stringify(r)).join('\n') + '\n')
+    const log = join(h.options.stateDir, 'server.log')
+    writeFileSync(log, readFileSync(log, 'utf8').split('\n').map(line => line.includes('message-received:') && line.includes(`ts=${JSON.stringify(second.ts)}`)
+      ? line.replace(/^\[[^\]]+\]/, `[${new Date(first.received_at).toISOString()}]`) : line).join('\n'))
+    if (mode === 'consumed-before-refusal') {
+      const path = join(h.options.stateDir, submitted.session_id + '.jsonl')
+      writeFileSync(path, JSON.stringify({ ...promptEntry(wakePrefix + '[agent-director: message 1 of 1]\n' + text + wakeSuffix),
+        version: CLAUDE_COVERED_FORM_A_FIXTURE_VERSION, origin: { kind: 'task-notification', producer: 'session-task' },
+        sessionId: submitted.session_id, uuid: 'contradictory-covered-take', timestamp: new Date(early).toISOString() }) + '\n')
+      h.options.transcripts.push(path)
+      const own = personaTranscripts('alpha', rows, readFileSync(log, 'utf8').split('\n'), readTranscripts(h.options.transcripts, h.adapters))
+      expect(receiptTakes(own).filter(t => t.kind === 'covered-take-in')).toMatchObject([{ text, at: early }])
+      expect(early).toBeLessThan(rows.find(r => r.kind === 'delivered' && r.seq === 1).at)
+    }
+    const audit = () => auditReceipts({ ...h.options, exactOneTakeIn: true }, readTranscripts(h.options.transcripts, h.adapters), h.adapters)
+    if (mode === 'matched') expect(audit()).toMatchObject({ items: 2, duplicates: 0 })
+    else expect(audit).toThrow(mode === 'only-refused' ? 'Item 2 part 1 has no shim send'
+      : mode === 'unrefused' ? 'Item 2 part 1 has no exact transcript receipt' : 'Successor send preceded prior receipt/delivery log')
+  })
+
+test.each([-1, -0.001])('round43 ignores an identical prior-state send %s ms before this state starts', async offset => {
+  const h = await fixture(false)
+  await h.send(slackInput())
+  h.options.expectedCount = 1
+  const log = join(h.options.stateDir, 'server.log'), original = readFileSync(log, 'utf8')
+  const received = jsonLines(h.journal).find(r => r.kind === 'accepted').received_at, start = received - 5
+  // Non-timestamped and invalid-prefixed lines precede the first valid stamp;
+  // a later server restart must not move this state's lower bound forward.
+  writeFileSync(log, `[slack] startup\n[not-a-time] ignored\n[${new Date(start).toISOString()}] [slack] server-started\n${original}[${new Date(h.now() + 100).toISOString()}] [slack] server-started\n`)
+  const calls = readFileSync(h.shimLog, 'utf8')
+  const earlier = calls.trimEnd().replace(/^call\t[^\t]+/, `call\t${(start + offset) / 1000}`)
+  writeFileSync(h.shimLog, earlier + '\n' + calls)
+  expect(auditReceipts({ ...h.options, noRetype: true }, h.entries(), h.adapters))
+    .toMatchObject({ items: 1, duplicates: 0, timings: [{ seq: 1, typing_ms: 10, delivery_ms: 20 }] })
+})
+
+test.each([0, 0.001])('round43 retains a same-text send %s ms after state start but before receipt', async offset => {
+  const h = await fixture(false)
+  await h.send(slackInput())
+  h.options.expectedCount = 1
+  const log = join(h.options.stateDir, 'server.log'), start = 995
+  writeFileSync(log, `[${new Date(start).toISOString()}] [slack] server-started\n` + readFileSync(log, 'utf8'))
+  const calls = readFileSync(h.shimLog, 'utf8')
+  writeFileSync(h.shimLog, calls.trimEnd().replace(/^call\t[^\t]+/, `call\t${(start + offset) / 1000}`) + '\n' + calls)
+  expect(h.audit).toThrow('Missing, invalid or negative typing measurement')
+  expect(deliveryFailureEvidence(h.options, h.entries(), h.adapters).reason).toBe('negative-typing')
+})
+
+test('round43 includes a valid send exactly at the state start', async () => {
+  const h = await fixture(false)
+  await h.send(slackInput())
+  h.options.expectedCount = 1
+  const log = join(h.options.stateDir, 'server.log'), sent = jsonLines(h.journal).find(r => r.kind === 'sent')
+  writeFileSync(log, `[${new Date(sent.at).toISOString()}] [slack] server-started\n` + readFileSync(log, 'utf8'))
+  expect(h.audit()).toMatchObject({ items: 1, timings: [{ typing_ms: 10 }] })
+})
+
+test.each(['', '[slack] no stamp\n', '[not-a-time] [slack] startup\n', '[2026-02-30T00:00:00.000Z] [slack] startup\n'])
+('round43 fails closed without a valid state-start timestamp: %j', async log => {
+  const h = await fixture(false)
+  await h.send(slackInput())
+  h.options.expectedCount = 1
+  expect(h.audit()).toMatchObject({ items: 1 })
+  const path = join(h.options.stateDir, 'server.log')
+  // Keep diagnosticTime's valid receive/delivery measurements, but leave no
+  // canonical stamp that could establish the state's send-selection boundary.
+  const diagnostics = readFileSync(path, 'utf8').replace(/Z\]/g, '+00:00]')
+  writeFileSync(path, log + diagnostics)
+  expect(h.audit).toThrow('Missing valid state-start timestamp')
+  expect(deliveryFailureEvidence(h.options, h.entries(), h.adapters).reason).toBe('missing-state-start')
+})
+
+test('round43b empty server.log retains the missing-receive-log diagnostic', async () => {
+  const h = await fixture(false)
+  await h.send(slackInput())
+  h.options.expectedCount = 1
+  writeFileSync(join(h.options.stateDir, 'server.log'), '')
+  expect(h.audit).toThrow('Item 1 has no valid message-received timestamp')
+  expect(deliveryFailureEvidence(h.options, h.entries(), h.adapters).reason).toBe('missing-receive-log')
+})
+
+test.each([
+  ['negative-typing', 'Missing, invalid or negative typing measurement'],
+  ['successor-send-order', 'Successor send preceded prior receipt/delivery log'],
+  ['no-unrefused-send', 'Item 1 part 1 has no unrefused shim send'],
+  ['invalid-delivery-timestamp', 'Invalid durable delivery timestamp'],
+  ['inconsistent-delivery-measurement', 'Negative or inconsistent delivery measurement'],
+  ['invalid-reminder-timestamp', 'Invalid reminder acceptance timestamp'],
+] as const)('round43 names the audit-owned %s failure', async (reason, message) => {
+  const h = await fixture(reason !== 'no-unrefused-send')
+  if (reason === 'no-unrefused-send') {
+    await h.send(slackInput(), 'refused')
+    h.options.expectedCount = 1
+  }
+  expect(h.audit().items).toBe(h.options.expectedCount)
+  const rows = jsonLines(h.journal), log = join(h.options.stateDir, 'server.log')
+  const first = rows.find(r => r.kind === 'accepted' && r.seq === 1)
+  if (reason === 'negative-typing') {
+    writeFileSync(log, `[${new Date(0).toISOString()}] [slack] server-started\n` + readFileSync(log, 'utf8'))
+    writeFileSync(h.shimLog, readFileSync(h.shimLog, 'utf8').replace(/^call\t[^\t]+/, `call\t${(first.received_at - 0.001) / 1000}`))
+  }
+  if (reason === 'successor-send-order' || reason === 'inconsistent-delivery-measurement') {
+    const at = reason === 'successor-send-order' ? rows.find(r => r.kind === 'sent' && r.seq === 2).at + 1 : first.received_at + 1
+    writeFileSync(log, readFileSync(log, 'utf8').split('\n').map(line =>
+      line.includes('message-delivered:') && line.includes(`ts=${JSON.stringify(first.ts)}`)
+        ? line.replace(/^\[[^\]]+\]/, `[${new Date(at).toISOString()}]`) : line).join('\n'))
+  }
+  if (reason === 'no-unrefused-send') writeFileSync(h.shimLog, readFileSync(h.shimLog, 'utf8').split('\n')[0]! + '\n')
+  if (reason === 'invalid-delivery-timestamp') rows.find(r => r.kind === 'delivered' && r.seq === 1).at = null
+  // Coercible for the provenance comparison, but not a finite numeric time.
+  if (reason === 'invalid-reminder-timestamp') rows.find(r => r.kind === 'accepted' && r.reminder_for === 1).received_at = '999999'
+  writeFileSync(h.journal, rows.map(r => JSON.stringify(r)).join('\n') + '\n')
+  expect(h.audit).toThrow(message)
+  const evidence = deliveryFailureEvidence(h.options, h.entries(), h.adapters)
+  expect(evidence.reason).toBe(reason)
+  expect(JSON.stringify(evidence)).not.toContain('<channel')
+})
+
 // AD 8e95f63a internal/store/busy_send_capabilities.go:119-126. These
 // literals are independent fixtures for its measured Claude Wait Turn shape.
 const wakePrefix = '<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>\n<system-reminder>\nStop hook blocking error from command "FileChanged": '
@@ -530,7 +676,7 @@ async function coveredReceiptFixture(count = 2, batched = false, input = (i: num
   writeFileSync(h.shimLog, readFileSync(h.shimLog, 'utf8').split('\n').map(line => {
     if (!line) return line
     const seq = line.split('\t')[2]!.split('-')[0]
-    return line.replace('--no-enter', `--send-mode wait_turn --confirmed-delivery --caller-uuid caller --delivery-request-id delivery-${seq}`)
+    return line.replace('--no-enter', `--send-mode steer_turn --confirmed-delivery --caller-uuid caller --delivery-request-id delivery-${seq}`)
   }).join('\n'))
   const save = () => {
     writeFileSync(h.journal, rows.map(r => JSON.stringify(r)).join('\n') + '\n')
@@ -539,6 +685,513 @@ async function coveredReceiptFixture(count = 2, batched = false, input = (i: num
   save()
   return { ...h, rows, takes, original, save }
 }
+
+/** Concurrent submissions with tied clocks: physical Pair order is independent
+ * of seq and timestamp. All take-ins belong to one native batch. */
+async function burstReceiptFixture(order = [1, 2, 3], multipart = false) {
+  const h = await coveredReceiptFixture(3)
+  const intents = h.rows.filter(r => r.kind === 'submitted')
+  const completions = h.rows.filter(r => r.kind === 'delivered')
+  for (const r of h.rows) {
+    if (r.kind === 'accepted') r.received_at = 1000
+    if (r.kind === 'submitted') r.at = 1010
+    if (r.kind === 'delivered') r.at = 1100
+  }
+  if (multipart) {
+    h.rows.find(r => r.kind === 'fixed' && r.seq === 1).parts.push(h.rows.find(r => r.kind === 'fixed' && r.seq === 2).parts[0])
+    for (const r of [...intents, ...completions]) if (r.seq === 2) { r.seq = 1; r.part = 2 }
+    h.rows.splice(0, h.rows.length, ...h.rows.filter(r => !(r.seq === 2 && ['accepted', 'fixed'].includes(r.kind))))
+    // Keep the allocated seq represented without inventing another input.
+    for (const r of h.rows) if (r.seq === 3) r.seq = 2
+    h.options.expectedCount = 2
+  }
+  const metadata = h.rows.filter(r => !['submitted', 'delivered'].includes(r.kind))
+  h.rows.splice(0, h.rows.length, ...metadata, ...order.map(i => intents[i - 1]), ...order.map(i => completions[i - 1]))
+  const texts = order.map(i => h.original[i - 1].message.content)
+  h.takes.splice(0, h.takes.length, { ...h.takes[0], timestamp: new Date(1050).toISOString(), message: { role: 'user',
+    content: wakePrefix + texts.map((text, i) => `[agent-director: message ${i + 1} of ${texts.length}]\n${text}`).join('\n\n') + wakeSuffix } })
+  const calls = readFileSync(h.shimLog, 'utf8').trimEnd().split('\n')
+  writeFileSync(h.shimLog, order.map(i => calls[i - 1]!.replace(/^call\t[^\t]+/, 'call\t1.01')).join('\n') + '\n')
+  const log = join(h.options.stateDir, 'server.log')
+  writeFileSync(log, readFileSync(log, 'utf8').split('\n')
+    .map(line => line.replace(/^\[[^\]]+\]/, `[${new Date(line.includes('message-received') ? 1000 : 1100).toISOString()}]`)).join('\n'))
+  h.save()
+  return h
+}
+
+test.each([false, true])('b.zww covered burst accepts all submissions before completion (multipart=%s)', async multipart => {
+  const h = await burstReceiptFixture([1, 2, 3], multipart)
+  expect(h.audit()).toMatchObject({ items: multipart ? 2 : 3, duplicates: 0 })
+  expect(receiptProgress(h.options, h.entries(), h.adapters)).toBe(3)
+})
+
+test('b.zww released Memory Hold audits B,C,A Pair order with tied clocks, including compaction', async () => {
+  const h = await burstReceiptFixture([2, 3, 1])
+  expect(h.audit()).toMatchObject({ items: 3, duplicates: 0 })
+  expect(receiptProgress(h.options, h.entries(), h.adapters)).toBe(3)
+  writeFileSync(h.journal, JSON.stringify({ v: 1, kind: 'accepted', compact: 'allocation', seq: 3 }) + '\n')
+  expect(receiptJournal(h.options.stateDir, 'alpha').filter(r => r.kind === 'submitted').map(r => r.seq)).toEqual([2, 3, 1])
+  expect(h.audit()).toMatchObject({ items: 3, duplicates: 0 })
+  expect(receiptProgress(h.options, h.entries(), h.adapters)).toBe(3)
+})
+
+test('b.zww same-Pair repeat allows one take-in while noRetype remains strict', async () => {
+  const h = await burstReceiptFixture()
+  appendFileSync(h.shimLog, readFileSync(h.shimLog, 'utf8').split('\n')[0] + '\n')
+  expect(auditReceipts({ ...h.options, exactOneTakeIn: true }, h.entries(), h.adapters)).toMatchObject({ items: 3, duplicates: 0 })
+  expect(() => auditReceipts({ ...h.options, noRetype: true }, h.entries(), h.adapters)).toThrow('Text fidelity case retyped')
+})
+
+test('b.zww completion orders by the successful attempt after earlier refused history', async () => {
+  const h = await burstReceiptFixture([2, 3, 1])
+  const success = h.rows.find(r => r.kind === 'submitted' && r.seq === 1)!
+  const old = { ...success, delivery_request_id: 'retired', attempt: 1 }
+  success.attempt = 2
+  const first = h.rows.findIndex(r => r.kind === 'submitted')
+  h.rows.splice(first, 0, old, { v: 1, kind: 'refused', seq: 1, attempt: 1, at: 1010 })
+  const call = readFileSync(h.shimLog, 'utf8').trimEnd().split('\n').find(line => line.includes('--delivery-request-id delivery-1'))!
+  appendFileSync(h.shimLog, call.replace('--delivery-request-id delivery-1', '--delivery-request-id retired') + '\n')
+  h.save()
+  expect(auditReceipts({ ...h.options, exactOneTakeIn: true }, h.entries(), h.adapters)).toMatchObject({ items: 3, duplicates: 0 })
+  expect(receiptProgress(h.options, h.entries(), h.adapters)).toBe(3)
+  expect(() => auditReceipts({ ...h.options, noRetype: true }, h.entries(), h.adapters)).toThrow('Text fidelity case retyped')
+  h.rows.find(r => r.kind === 'delivered' && r.seq === 1).receipt.uuid = 'retired'
+  h.save()
+  expect(h.audit).toThrow('Durable receipt does not identify matching take-in')
+})
+
+test('b.zww identical covered parts consume distinct exact batch slots', async () => {
+  const h = await burstReceiptFixture()
+  const texts = h.original.map(r => r.message.content), common = texts[0]!
+  for (const fixed of h.rows.filter(r => r.kind === 'fixed')) fixed.parts = [common]
+  h.takes[0].message.content = h.takes[0].message.content.replace(texts[1]!, common).replace(texts[2]!, common)
+  let calls = readFileSync(h.shimLog, 'utf8')
+  const quote = (text: string) => text.replace(/[^a-zA-Z0-9]/g, c => '\\' + c)
+  for (const text of texts.slice(1)) calls = calls.replace(quote(text), quote(common))
+  writeFileSync(h.shimLog, calls); h.save()
+  expect(auditReceipts({ ...h.options, exactOneTakeIn: true }, h.entries(), h.adapters)).toMatchObject({ items: 3, duplicates: 0 })
+  expect(receiptProgress(h.options, h.entries(), h.adapters)).toBe(3)
+  // A single exact slot cannot stand in for all three identical parts.
+  h.takes[0].message.content = wakePrefix + '[agent-director: message 1 of 1]\n' + common + wakeSuffix
+  h.save()
+  expect(h.audit).toThrow()
+  expect(receiptProgress(h.options, h.entries(), h.adapters)).toBe(1)
+})
+
+test.each(['audit', 'ready', 'diagnostic'])('b.zww exact-one-take-in CLI reaches %s without rejecting same-Pair repeats', async command => {
+  const h = await burstReceiptFixture()
+  appendFileSync(h.shimLog, readFileSync(h.shimLog, 'utf8').split('\n')[0] + '\n')
+  const run = () => runFixture('fixtures/transcript-receipts.ts', [command, h.options.stateDir, 'alpha', h.shimLog, h.options.stateDir, '3', 'exact-one-take-in'])
+  expect(await run()).toMatchObject({ code: 0, err: [] })
+  h.takes.push({ ...h.takes[0], uuid: 'extra' }); h.save()
+  const extra = await run()
+  if (command === 'diagnostic') {
+    expect(extra.code).toBe(0)
+    expect(extra.out.join(' ')).toContain('"reason":"duplicate-take-in"')
+  } else expect(extra.code).toBe(1)
+})
+
+test('b.zww receipt mode keeps defaults and explicit strictness distinct', () => {
+  expect(receiptAuditMode('')).toEqual({})
+  expect(receiptAuditMode('exact-one-take-in')).toEqual({ exactOneTakeIn: true })
+  expect(receiptAuditMode('no-retype')).toEqual({ noRetype: true })
+  expect(() => receiptAuditMode('unknown')).toThrow('Invalid receipt audit mode')
+})
+
+test.each(['swapped', 'foreign receipt', 'missing receipt', 'extra take-in', 'missing completion'])('b.zww covered burst rejects %s', async fault => {
+  const h = await burstReceiptFixture()
+  if (fault === 'swapped') h.takes[0].message.content = h.takes[0].message.content.replace(h.original[0].message.content, 'PLACEHOLDER')
+    .replace(h.original[1].message.content, h.original[0].message.content).replace('PLACEHOLDER', h.original[1].message.content)
+  if (fault === 'foreign receipt') h.rows.find(r => r.kind === 'delivered').receipt.uuid = 'foreign'
+  if (fault === 'missing receipt') h.takes.length = 0
+  if (fault === 'extra take-in') h.takes.push({ ...h.takes[0], uuid: 'extra', timestamp: new Date(1060).toISOString() })
+  if (fault === 'missing completion') h.rows.splice(h.rows.findIndex(r => r.kind === 'delivered'), 1)
+  h.save()
+  expect(() => auditReceipts({ ...h.options, exactOneTakeIn: true }, h.entries(), h.adapters)).toThrow()
+  if (fault === 'extra take-in') expect(h.audit()).toMatchObject({ duplicates: 3 })
+})
+
+// Binary-derived 2.1.332 layout, NOT YET NATIVELY MEASURED on the target versions.
+function postToolBatchTake(take: any) {
+  const { message, origin, ...identity } = take
+  return { ...identity, type: 'attachment', isSidechain: false, attachment: {
+    type: 'hook_additional_context', content: [message.content.slice(wakePrefix.length, -wakeSuffix.length)],
+    hookName: 'PostToolBatch', hookEvent: 'PostToolBatch', toolUseID: 'fixture-tool', accountMemoryBatch: [],
+  } }
+}
+
+test.each([1, 13])('PostToolBatch receipt audits %s exact batch parts and attributes the completed delivery', async count => {
+  const h = await coveredReceiptFixture(count, true)
+  h.takes[0] = postToolBatchTake(h.takes[0])
+  if (count === 1) delete h.takes[0].isSidechain
+  h.save()
+  expect(h.audit()).toMatchObject({ items: count, duplicates: 0 })
+  expect(receiptProgress(h.options, h.entries(), h.adapters)).toBe(count)
+  const own = personaTranscripts('alpha', h.rows, [], h.entries())
+  expect(lastDeliveredUserTurn('alpha', h.rows, own, h.adapters)?.value.uuid).toBe(h.takes[0].uuid)
+})
+
+test.each([
+  ...['hookEvent', 'hookName'].flatMap(field => ['PostToolUse', 'Stop', 'SessionStart', 'UserPromptSubmit', 'tool.call', undefined]
+    .map(value => ({ fault: `${field}=${value}`, field, value }))),
+  ...['attachment type', 'record type', 'sidechain', 'subagent path', 'multiple strings', 'empty array', 'nonstring', 'not array',
+    'leading whitespace', 'trailing whitespace', 'bad numbering', 'ambiguous batch', 'wrong session', 'wrong basename',
+    'one byte different', 'missing intent', 'wrong request'].map(fault => ({ fault, field: '', value: undefined })),
+])('PostToolBatch receipt rejects $fault', async ({ fault, field, value }) => {
+  const h = await coveredReceiptFixture(1), take = postToolBatchTake(h.takes[0])
+  h.takes[0] = take
+  const attachment = take.attachment, content = attachment.content[0]
+  if (field) (attachment as any)[field] = value
+  if (fault === 'attachment type') attachment.type = 'queued_command'
+  if (fault === 'record type') take.type = 'user'
+  if (fault === 'sidechain') take.isSidechain = true
+  if (fault === 'multiple strings') attachment.content.push(content)
+  if (fault === 'empty array') attachment.content = []
+  if (fault === 'nonstring') (attachment as any).content = [42]
+  if (fault === 'not array') (attachment as any).content = content
+  if (fault === 'leading whitespace') attachment.content[0] = ' ' + content
+  if (fault === 'trailing whitespace') attachment.content[0] = content + ' '
+  if (fault === 'bad numbering') attachment.content[0] = content.replace('message 1 of 1', 'message 2 of 1')
+  if (fault === 'ambiguous batch') attachment.content[0] = content.replace('message 1 of 1', 'message 1 of 2')
+    + '\n\n[agent-director: message 2 of 2]\nsecond\n\n[agent-director: message 2 of 2]\nthird'
+  if (fault === 'wrong session') take.sessionId = 'foreign'
+  if (fault === 'one byte different') attachment.content[0] = content.replace('covered 0', 'covered 1')
+  if (fault === 'missing intent') h.rows.splice(h.rows.findIndex(r => r.kind === 'submitted'), 1)
+  if (fault === 'wrong request') h.rows.find(r => r.kind === 'delivered')!.receipt.uuid = 'foreign'
+  h.save()
+  const entries = h.entries()
+  if (fault === 'wrong basename') entries[0]!.path = join(h.options.stateDir, 'foreign.jsonl')
+  if (fault === 'subagent path') {
+    entries[0]!.path = join(h.options.stateDir, 'subagents/session.jsonl')
+    expect(receiptTakes(entries)).toEqual([])
+  }
+  expect(() => auditReceipts(h.options, entries, h.adapters)).toThrow()
+  expect(receiptProgress(h.options, entries, h.adapters)).toBe(0)
+  const own = personaTranscripts('alpha', h.rows, [], entries)
+  expect(lastDeliveredUserTurn('alpha', h.rows, own, h.adapters)).toBeUndefined()
+})
+
+// Decision 40: AD can hold a covered send while a permission is open.
+// These are complete CLI controls over inert, independently saved records.
+async function permissionCustodyFixture(sendMode: 'steer_turn' | 'wait_turn' = 'steer_turn') {
+  const h=await coveredReceiptFixture(4),intent=h.rows.find(r=>r.kind==='submitted'&&r.seq===4)!
+  const delivery=h.rows.find(r=>r.kind==='delivered'&&r.seq===4)!,take=h.takes.find(r=>r.uuid==='take-4')!
+  const mark=intent.at-1,decided=intent.at+100.25,token='b7158631-4e16-447a-9bf1-981066ab3e31'
+  const rowPath=join(h.options.stateDir,'hold-row.json'),slack=join(h.options.stateDir,'hold-slack.jsonl')
+  const adRow={instance_id:'cscb_alpha',busy_send:'covered',session_id:'session',jsonl_path:h.transcript}
+  writeFileSync(rowPath,JSON.stringify(adRow))
+  writeFileSync(slack,JSON.stringify({event:'push',event_type:'block_actions',label:'alpha',ts:new Date(decided-2).toISOString(),
+    actions:[{type:'button',action_id:`perm_allow_cscb_alpha_${token}`} ]})+'\n')
+  if(sendMode==='wait_turn') writeFileSync(h.shimLog,readFileSync(h.shimLog,'utf8').replaceAll('--send-mode steer_turn','--send-mode wait_turn'))
+  const originalCalls=readFileSync(h.shimLog,'utf8'),heldCall=originalCalls.split('\n').find(l=>l.includes('--delivery-request-id delivery-4'))!
+  const decisionCall=`call\t${decided/1000}\tallow\t1\tbun\tdecide --request-token ${token} --decision allow\n`
+  h.rows.splice(h.rows.indexOf(delivery),1);h.takes.splice(h.takes.indexOf(take),1)
+  // The target is ordinal four, not the latest accepted original.
+  h.rows.push({...h.rows.find(r=>r.kind==='accepted'&&r.seq===4),seq:5,text:'later original',ts:'later-original',received_at:intent.at+50})
+  h.save()
+  const run=(command:string,...args:string[])=>runFixture('fixtures/real-case-assertions.ts',[command,h.options.stateDir,'alpha',h.shimLog,h.options.stateDir,...args])
+  const complete=()=>{
+    delivery.at=Math.ceil(decided)+11;take.timestamp=new Date(Math.ceil(decided)+10).toISOString()
+    h.rows.push(delivery);h.takes.push(take);h.save();writeFileSync(h.shimLog,originalCalls+decisionCall)
+  }
+  const mutateSend=(mutate:(line:string)=>string)=>writeFileSync(h.shimLog,readFileSync(h.shimLog,'utf8').replace(heldCall,mutate(heldCall)))
+  return {...h,intent,delivery,take,mark,decided,token,rowPath,adRow,slack,heldCall,originalCalls,decisionCall,complete,mutateSend,
+    hold:()=>run('no-send',String(mark),rowPath,'4',sendMode),after:()=>run('held-after-decision','4',slack,rowPath,String(mark),sendMode)}
+}
+
+test('PostToolBatch held-after-decision consumes the shared exact receipt recognizer', async () => {
+  const h = await permissionCustodyFixture('steer_turn'); h.complete()
+  const take = postToolBatchTake(h.take)
+  delete h.take.message; delete h.take.origin; Object.assign(h.take, take); h.save()
+  expect(await h.after()).toMatchObject({ code: 0, err: [] })
+  h.take.attachment.content[0] += ' '; h.save()
+  expect(await h.after()).toMatchObject({ code: 1, err: ['real-case-assertions: held item lacks an exact covered take-in after decision'] })
+  h.take.attachment.content[0] = take.attachment.content[0].slice(0, -1)
+  h.take.timestamp = h.decided; h.save()
+  expect(await h.after()).toMatchObject({ code: 1, err: ['real-case-assertions: held item reached the agent during the permission hold'] })
+  h.rows.splice(h.rows.indexOf(h.delivery), 1); h.save()
+  expect(await h.hold()).toMatchObject({ code: 1, err: ['real-case-assertions: held item reached the agent during the permission hold'] })
+})
+
+describe.each(['steer_turn','wait_turn'] as const)('decision40 launched mode %s', sendMode => {
+test('decision40 covered no-send permits only AD custody of the named held item',async()=>{
+  const h=await permissionCustodyFixture(sendMode)
+  expect(await h.hold()).toMatchObject({code:0,err:[]})
+})
+test('decision40 covered no-send permits the contract-bounded same-pair repeats',async()=>{
+  const h=await permissionCustodyFixture(sendMode)
+  writeFileSync(h.shimLog,h.originalCalls+Array(COVERED_UNKNOWN_REPEAT_LIMIT).fill(h.heldCall+'\n').join(''))
+  expect(await h.hold()).toMatchObject({code:0,err:[]})
+})
+test.each(['no-enter','key','equals key','no send mode','unconfirmed','false confirmation','other item','other instance','missing intent',
+  'wrong caller','wrong request','wrong text','wrong send mode','too many repeats'])('decision40 covered no-send rejects %s',async mode=>{
+  const h=await permissionCustodyFixture(sendMode)
+  if(mode==='no-enter') h.mutateSend(l=>l+' --no-enter')
+  if(mode==='key') h.mutateSend(l=>l+' --key Enter')
+  if(mode==='equals key') h.mutateSend(l=>l+' --key=Enter')
+  if(mode==='no send mode') h.mutateSend(l=>l.replace(`--send-mode ${sendMode}`,''))
+  if(mode==='unconfirmed') h.mutateSend(l=>l.replace('--confirmed-delivery',''))
+  if(mode==='false confirmation') h.mutateSend(l=>l.replace('--confirmed-delivery','--confirmed-delivery=false'))
+  if(mode==='other item') h.mutateSend(l=>l.replace('delivery-4','delivery-3'))
+  if(mode==='other instance') h.mutateSend(l=>l.replace('--instance-id cscb_alpha','--instance-id cscb_foreign'))
+  if(mode==='missing intent') h.rows.splice(h.rows.indexOf(h.intent),1)
+  if(mode==='wrong send mode') h.mutateSend(l=>l.replace(`--send-mode ${sendMode}`, `--send-mode ${sendMode==='steer_turn'?'wait_turn':'steer_turn'}`))
+  if(mode==='wrong caller') h.mutateSend(l=>l.replace('--caller-uuid caller','--caller-uuid foreign'))
+  if(mode==='wrong request') h.mutateSend(l=>l.replace('delivery-4','foreign-request'))
+  if(mode==='wrong text') h.mutateSend(l=>l.replace('--text ', '--text foreign'))
+  if(mode==='too many repeats') writeFileSync(h.shimLog,h.originalCalls+Array(COVERED_UNKNOWN_REPEAT_LIMIT+1).fill(h.heldCall+'\n').join(''))
+  h.save()
+  expect(await h.hold()).toMatchObject({code:1,err:['real-case-assertions: keys typed during a hold']})
+})
+test.each(['delivered','take-in'])('decision40 covered no-send rejects %s while the prompt is open',async mode=>{
+  const h=await permissionCustodyFixture(sendMode)
+  if(mode==='delivered') h.rows.push(h.delivery)
+  else h.takes.push(h.take)
+  h.save()
+  expect(await h.hold()).toMatchObject({code:1,err:['real-case-assertions: held item reached the agent during the permission hold']})
+})
+test.each(['not_covered','missing row'])('decision40 legacy no-send remains strict with %s',async mode=>{
+  const h=await permissionCustodyFixture(sendMode)
+  if(mode==='missing row') rmSync(h.rowPath)
+  else writeFileSync(h.rowPath,JSON.stringify({...h.adRow,busy_send:'not_covered'}))
+  expect(await h.hold()).toMatchObject({code:1,err:['real-case-assertions: keys typed during a hold']})
+  writeFileSync(h.shimLog,'')
+  expect(await h.hold()).toMatchObject({code:0,err:[]})
+})
+test('decision40 covered held-after-decision proves native take-in and durable AD completion after Allow',async()=>{
+  const h=await permissionCustodyFixture(sendMode);h.complete()
+  expect(await h.after()).toMatchObject({code:0,err:[]})
+})
+test.each(['delivered before','delivered at decision','take-in before','take-in at decision','text mismatch','missing take-in','missing delivery',
+  'foreign receipt','wrong receipt request','missing intent','wrong decision token','foreign Allow','not Allow','legacy row'])(
+  'decision40 held-after-decision rejects %s',async mode=>{
+    const h=await permissionCustodyFixture(sendMode);h.complete()
+    if(mode==='delivered before') h.delivery.at=h.decided-1
+    if(mode==='delivered at decision') h.delivery.at=h.decided
+    if(mode==='take-in before') h.take.timestamp=h.decided-1
+    if(mode==='take-in at decision') h.take.timestamp=h.decided
+    if(mode==='text mismatch') h.take.message.content=h.take.message.content.replace(wakeSuffix,'different'+wakeSuffix)
+    if(mode==='missing take-in') h.takes.splice(h.takes.indexOf(h.take),1)
+    if(mode==='missing delivery') h.rows.splice(h.rows.indexOf(h.delivery),1)
+    if(mode==='foreign receipt') h.delivery.receipt.path=h.transcript
+    if(mode==='wrong receipt request') h.delivery.receipt.uuid='foreign'
+    if(mode==='missing intent') h.rows.splice(h.rows.indexOf(h.intent),1)
+    if(mode==='wrong decision token') writeFileSync(h.shimLog,h.originalCalls+h.decisionCall.replace(h.token,'foreign'))
+    if(mode==='foreign Allow') writeFileSync(h.slack,readFileSync(h.slack,'utf8').replace('perm_allow_cscb_alpha_','perm_allow_cscb_foreign_'))
+    if(mode==='not Allow') writeFileSync(h.shimLog,h.originalCalls+h.decisionCall.replace('--decision allow','--decision deny'))
+    if(mode==='legacy row') writeFileSync(h.rowPath,JSON.stringify({...h.adRow,busy_send:'not_covered'}))
+    h.save()
+    const r=await h.after()
+    expect(r.code).toBe(1)
+    expect(r.err.join('\n')).not.toContain('unknown lane-1 assertion')
+    expect(r.err.join('\n')).toContain(mode==='legacy row'?'held-after-decision requires a covered row':
+      ['wrong decision token','foreign Allow','not Allow'].includes(mode)?'held item lacks its Allow decision':
+      ['delivered before','delivered at decision','missing delivery'].includes(mode)?'held item has no unique durable completion after decision':
+      ['take-in before','take-in at decision','missing intent'].includes(mode)?'held item reached the agent during the permission hold':
+      'held item lacks an exact covered take-in after decision')
+  })
+  test('held-after-decision rejects the other send mode despite valid completion and receipt', async () => {
+    const h=await permissionCustodyFixture(sendMode);h.complete()
+    h.mutateSend(l=>l.replace(`--send-mode ${sendMode}`,`--send-mode ${sendMode==='steer_turn'?'wait_turn':'steer_turn'}`))
+    expect(await h.after()).toMatchObject({code:1,err:['real-case-assertions: held item reached the agent during the permission hold']})
+  })
+
+})
+
+
+const holdCustodyVerdict='real-case-assertions: held item reached the agent during the permission hold'
+const holdSendVerdict='real-case-assertions: keys typed during a hold'
+function custodyCallAt(call:string,at:number) {const fields=call.split('\t');fields[1]=String(at/1000);return fields.join('\t')}
+
+test.each(['hold','closeout'].flatMap(stage=>['legacy','batch slot 2'].map(shape=>[stage,shape])))(
+  'TR29-1 %s rejects early own %s take-in even with a later valid covered take',async(stage,shape)=>{
+    const h=await permissionCustodyFixture();if(stage==='closeout') h.complete()
+    const text=h.rows.find(r=>r.kind==='fixed'&&r.seq===4)!.parts[0]
+    const early={...h.take,uuid:'early-native',timestamp:h.decided-1,message:{role:'user',content:text}}
+    if(shape==='legacy') delete early.origin
+    else early.message.content=wakePrefix+'[agent-director: message 1 of 2]\nother input\n\n[agent-director: message 2 of 2]\n'+text+wakeSuffix
+    h.takes.push(early);h.save()
+    const expanded=receiptTakes(h.entries()).filter(e=>e.value.uuid==='early-native')
+    if(shape==='legacy') expect(expanded[0]!.kind).toBe('take-in')
+    else {expect(expanded).toHaveLength(2);expect(expanded[1]!.text).toBe(text)}
+    expect(await (stage==='hold'?h.hold():h.after())).toMatchObject({code:1,err:[holdCustodyVerdict]})
+  })
+test.each(['legacy','batch slot 2'])('TR29-1 closeout rejects an own %s take-in exactly at decision',async shape=>{
+  const h=await permissionCustodyFixture();h.complete()
+  const text=h.rows.find(r=>r.kind==='fixed'&&r.seq===4)!.parts[0]
+  const early={...h.take,uuid:'equal-native',timestamp:h.decided,message:{role:'user',content:text}}
+  if(shape==='legacy') delete early.origin
+  else early.message.content=wakePrefix+'[agent-director: message 1 of 2]\nother input\n\n[agent-director: message 2 of 2]\n'+text+wakeSuffix
+  h.takes.push(early);h.save()
+  expect(await h.after()).toMatchObject({code:1,err:[holdCustodyVerdict]})
+})
+test.each(['typed','key','foreign','unbound'])('TR29-1 closeout rechecks a %s send introduced between snapshot and Allow',async kind=>{
+  const h=await permissionCustodyFixture()
+  expect(await h.hold()).toMatchObject({code:0,err:[]})
+  h.complete()
+  let call=custodyCallAt(h.heldCall,h.intent.at+50)
+  if(kind==='typed') call+=' --no-enter'
+  if(kind==='key') call+=' --key Enter'
+  if(kind==='foreign') call=call.replace('--instance-id cscb_alpha','--instance-id cscb_foreign')
+  if(kind==='unbound') call=call.replace('--caller-uuid caller','--caller-uuid unbound')
+  writeFileSync(h.shimLog,readFileSync(h.shimLog,'utf8').replace(h.decisionCall,call+'\n'+h.decisionCall))
+  expect(await h.after()).toMatchObject({code:1,err:[holdCustodyVerdict]})
+})
+test.each(['foreign','sidechain'])('TR29-1 closeout excludes %s legacy input from own main-session custody',async kind=>{
+  const h=await permissionCustodyFixture();h.complete()
+  const early={...h.take,uuid:'unowned-native',timestamp:h.decided-1,message:{role:'user',content:h.rows.find(r=>r.kind==='fixed'&&r.seq===4)!.parts[0]}}
+  delete early.origin
+  if(kind==='foreign') early.sessionId='foreign-session'
+  else early.isSidechain=true
+  h.takes.push(early);h.save()
+  expect(await h.after()).toMatchObject({code:0,err:[]})
+})
+test.each(['hold','closeout'].flatMap(stage=>['second pair','split excess','unsent competing pair'].map(kind=>[stage,kind])))(
+  'TR29-2 %s rejects %s independently of the calls individual pair matches',async(stage,kind)=>{
+    const h=await permissionCustodyFixture();if(stage==='closeout') h.complete()
+    const other={...h.intent,attempt:2,at:h.intent.at+1,delivery_request_id:h.intent.delivery_request_id+'/retry-2'}
+    h.rows.push(other);h.save()
+    const call=custodyCallAt(h.heldCall.replace(h.intent.delivery_request_id,other.delivery_request_id),h.intent.at+2)
+    const extras=kind==='unsent competing pair'?'':Array(kind==='split excess'?COVERED_UNKNOWN_REPEAT_LIMIT+1:1).fill(call+'\n').join('')
+    writeFileSync(h.shimLog,stage==='closeout'?readFileSync(h.shimLog,'utf8').replace(h.decisionCall,extras+h.decisionCall):h.originalCalls+extras)
+    expect(await (stage==='hold'?h.hold():h.after())).toMatchObject({code:1,err:[stage==='hold'?holdSendVerdict:holdCustodyVerdict]})
+  })
+test.each(['after','equal'])('TR29-2 no-send rejects a retired pair call %s to its refusal timestamp',async when=>{
+  const h=await permissionCustodyFixture(),refusedAt=h.intent.at+5
+  h.rows.push({v:1,kind:'refused',seq:4,attempt:h.intent.attempt,at:refusedAt});h.save()
+  h.mutateSend(l=>custodyCallAt(l,refusedAt+(when==='after'?1:0)))
+  expect(await h.hold()).toMatchObject({code:1,err:[holdSendVerdict]})
+})
+test.each(['hold','closeout'])('TR29-2 %s permits proven refused history followed by one live retry-N pair',async stage=>{
+  const h=await permissionCustodyFixture();if(stage==='closeout') h.complete()
+  const retry={...h.intent,attempt:2,at:h.intent.at+10,delivery_request_id:h.intent.delivery_request_id+'/retry-2'}
+  h.rows.push({v:1,kind:'refused',seq:4,attempt:h.intent.attempt,at:h.intent.at+5},retry)
+  h.delivery.receipt.uuid=retry.delivery_request_id;h.save()
+  const retryCall=custodyCallAt(h.heldCall.replace(h.intent.delivery_request_id,retry.delivery_request_id),retry.at)+'\n'
+  writeFileSync(h.shimLog,h.originalCalls+retryCall+(stage==='closeout'?h.decisionCall:''))
+  expect(await (stage==='hold'?h.hold():h.after())).toMatchObject({code:0,err:[]})
+})
+
+// Test 101's covered answer uses the actual oracle branch, not a copied
+// predicate. Malformed controls isolate its verdict after the separate receipt
+// audit; the passing fixture also traverses that audit through the complete CLI.
+const coveredAnswerSource = readFileSync(join(import.meta.dir, 'integration/fixtures/real-case-assertions.ts'), 'utf8')
+const coveredAnswerStart = coveredAnswerSource.indexOf("  } else if(command==='covered-answer') {")
+const coveredAnswerEnd = coveredAnswerSource.indexOf("  } else if(command==='same-conversation-resume')", coveredAnswerStart)
+if (coveredAnswerStart < 0 || coveredAnswerEnd <= coveredAnswerStart) throw new Error('covered-answer branch missing')
+const coveredAnswerBody = coveredAnswerSource.slice(coveredAnswerStart, coveredAnswerEnd).replace(/^  } else /, '') + '}'
+const runCoveredAnswerBranch = new Function('h', 'helpers', new Bun.Transpiler({ loader: 'ts' }).transformSync(`
+  const { existsSync, readFileSync, durableCoveredReceipt, receiptTakes, workloadItem, shimCommand, callArgument } = helpers
+  const command='covered-answer', key='alpha', arg='1', arg2=h.rowPath
+  const check=(value,reason)=>{if(!value)throw new Error(reason)}
+  const cumulativeJournal=()=>h.rows, entries=async()=>h.entries(), calls=()=>h.calls()
+  const blocks=e=>e.value?.type==='assistant'&&Array.isArray(e.value.message?.content)?e.value.message.content:[]
+  const confirmReceipts=async()=>{}, console={log(){}}
+  return (async()=>{${coveredAnswerBody}})()
+`))
+async function coveredAnswerFixture(batched = false) {
+  const h = await coveredReceiptFixture(batched ? 2 : 1, batched)
+  // Put a genuine record before the wake, so preserving the wake's own byte
+  // offset is observable rather than a vacuous comparison of zero offsets.
+  h.takes.unshift({ type:'system', uuid:'prefix', sessionId:'session', timestamp:new Date(900).toISOString(), subtype:'init' })
+  h.takes.push({ type:'assistant', uuid:'answer', sessionId:'session', timestamp:new Date(1100).toISOString(),
+    message:{ role:'assistant', content:[{type:'text',text:'OK'}], stop_reason:'end_turn' } })
+  h.save()
+  const rowPath=join(h.options.stateDir,'covered-row.json')
+  const row={instance_id:'cscb_alpha',busy_send:'covered',session_id:'session',jsonl_path:h.transcript}
+  writeFileSync(rowPath,JSON.stringify(row))
+  return { ...h, rowPath, row, calls:()=>readShimLog(h.shimLog).split('\n').filter(l=>l.startsWith('call\t')).map(l=>{
+    const f=l.split('\t');return {at:Number(f[1])*1000,words:shimWords(f[5]!)}
+  }) }
+}
+const coveredAnswerHelpers = { existsSync, readFileSync, durableCoveredReceipt, receiptTakes, workloadItem, shimCommand, callArgument }
+
+test('covered-answer accepts an AD wake and later native answer through the complete CLI', async()=>{
+  const h=await coveredAnswerFixture()
+  expect(h.audit()).toMatchObject({items:1,duplicates:0})
+  const raw=h.entries(),wake=raw.find(e=>e.value.uuid==='take-1')!,take=receiptTakes(raw).find(e=>e.kind==='covered-take-in')!
+  expect(wake.kind).toBe('other')
+  expect(take.offset).toBe(wake.offset);expect(take.offset).toBeGreaterThan(0)
+  expect(take.value).toBe(wake.value)
+  const r=await runFixture('fixtures/real-case-assertions.ts',['covered-answer',h.options.stateDir,'alpha',h.shimLog,h.options.stateDir,'1',h.rowPath])
+  expect(r).toEqual({code:0,err:[],out:['recorded: covered native completed answer '+JSON.stringify({ordinal:1,session_id:'session'})]})
+  await runCoveredAnswerBranch(h,coveredAnswerHelpers)
+})
+
+test('AU1-1 covered-answer accepts the target in batch wake slot 2 through the complete CLI',async()=>{
+  const h=await coveredAnswerFixture(true)
+  expect(h.audit()).toMatchObject({items:2,duplicates:0})
+  const takes=receiptTakes(h.entries()),fixed=h.rows.filter(r=>r.kind==='fixed')
+  expect(takes).toHaveLength(2)
+  expect(takes.map(e=>e.text)).toEqual(fixed.map(r=>r.parts[0]))
+  expect(takes[0]!.offset).toBe(takes[1]!.offset)
+  const r=await runFixture('fixtures/real-case-assertions.ts',['covered-answer',h.options.stateDir,'alpha',h.shimLog,h.options.stateDir,'2',h.rowPath])
+  expect(r).toEqual({code:0,err:[],out:['recorded: covered native completed answer '+JSON.stringify({ordinal:2,session_id:'session'})]})
+})
+
+const coveredTakeFailure='covered answer lacks bound native take-in and AD delivery receipt'
+const coveredCallFailure='covered answer has no identity-bound Busy Send call'
+const coveredAnswerFailure='covered native answer not complete'
+test.each([
+  ['wrong text',coveredTakeFailure],['inexact text',coveredTakeFailure],['foreign path',coveredTakeFailure],['foreign session',coveredTakeFailure],
+  ['no AD receipt',coveredTakeFailure],['duplicate wake',coveredTakeFailure],['wrong caller',coveredCallFailure],['wrong request',coveredCallFailure],
+  ['no later end_turn text',coveredAnswerFailure],['nonterminal tool_use answer',coveredAnswerFailure],['null stop reason answer',coveredAnswerFailure],
+  ['sidechain answer',coveredAnswerFailure],['API error answer',coveredAnswerFailure],
+  ['no delivered row','covered answer has no unique durable completion'],['duplicate delivered row','covered answer has no unique durable completion'],
+  ['legacy typed take-in',coveredTakeFailure],['malformed wake',coveredTakeFailure],['foreign wake origin',coveredTakeFailure],['foreign wake session',coveredTakeFailure],
+])('covered-answer rejects %s with its own unchanged message',async(mode,reason)=>{
+  const h=await coveredAnswerFixture()
+  expect(h.audit()).toMatchObject({items:1,duplicates:0})
+  const wake=h.takes.find(e=>e.uuid==='take-1')!,answer=h.takes.find(e=>e.uuid==='answer')!,delivered=h.rows.find(r=>r.kind==='delivered')!
+  if(mode==='wrong text') wake.message.content=wake.message.content.replace(h.rows.find(r=>r.kind==='fixed')!.parts[0],'wrong text')
+  if(mode==='inexact text') wake.message.content=wake.message.content.replace(wakeSuffix,' '+wakeSuffix)
+  if(mode==='foreign path') {h.row.jsonl_path=join(h.options.stateDir,'foreign.jsonl');writeFileSync(h.row.jsonl_path,'')}
+  if(mode==='foreign session') h.row.session_id='foreign'
+  if(mode==='no AD receipt') delivered.receipt.path=h.transcript
+  if(mode==='duplicate wake') h.takes.splice(2,0,{...wake,uuid:'duplicate-wake'})
+  if(mode==='wrong caller'||mode==='wrong request') writeFileSync(h.shimLog,readFileSync(h.shimLog,'utf8').replace(
+    mode==='wrong caller'?'--caller-uuid caller':'--delivery-request-id delivery-1',mode==='wrong caller'?'--caller-uuid foreign':'--delivery-request-id foreign'))
+  if(mode==='no later end_turn text') answer.message.content=[]
+  const nonterminal=mode==='nonterminal tool_use answer'||mode==='null stop reason answer'
+  if(nonterminal) {
+    answer.message.stop_reason=mode==='nonterminal tool_use answer'?'tool_use':null
+    expect(answer.message.content).toEqual([{type:'text',text:'OK'}])
+  }
+  if(mode==='sidechain answer') answer.isSidechain=true
+  if(mode==='API error answer') answer.isApiErrorMessage=true
+  if(mode==='no delivered row') h.rows.splice(h.rows.indexOf(delivered),1)
+  if(mode==='duplicate delivered row') h.rows.push({...delivered})
+  if(mode==='legacy typed take-in') {delete wake.origin;wake.message.content=h.rows.find(r=>r.kind==='fixed')!.parts[0]}
+  if(mode==='malformed wake') wake.message.content=wake.message.content.replace('message 1 of 1','message 1 of 2')
+  if(mode==='foreign wake origin') wake.origin={kind:'foreign-notification',producer:'session-task'}
+  if(mode==='foreign wake session') wake.sessionId='foreign-session'
+  h.save();writeFileSync(h.rowPath,JSON.stringify(h.row))
+  if(mode==='legacy typed take-in') expect(h.entries().filter(e=>e.kind==='take-in')).toHaveLength(1)
+  const verdict=runCoveredAnswerBranch(h,coveredAnswerHelpers)
+  if(nonterminal) await expect(verdict).rejects.toMatchObject({message:coveredAnswerFailure})
+  else await expect(verdict).rejects.toThrow(reason)
+})
+
+test('real-case-assertions selfcheck retains exit-1 rejections and background-sleep terminal controls', async()=>{
+  const h=await fixture(false),fixtures=join(import.meta.dir,'integration/fixtures')
+  // Run only the synthetic control CLI. Relocate its image marker and packed
+  // module path into scratch, retaining every assertion and child invocation.
+  const cli=join(h.options.stateDir,'tests/integration/fixtures/real-case-assertions.ts'),marker=join(h.options.stateDir,'ci-image')
+  mkdirSync(dirname(cli),{recursive:true});mkdirSync(join(h.options.stateDir,'tests/fixtures'),{recursive:true})
+  writeFileSync(marker,'')
+  writeFileSync(join(h.options.stateDir,'tests/fixtures/claude-covered-versions.ts'),readFileSync(join(import.meta.dir,'fixtures/claude-covered-versions.ts')))
+  writeFileSync(join(dirname(cli),'transcript-receipts.ts'),readFileSync(join(fixtures,'transcript-receipts.ts'),'utf8').replaceAll("'/etc/cscb-ci-image'",JSON.stringify(marker)))
+  writeFileSync(cli,readFileSync(join(fixtures,'real-case-assertions.ts'),'utf8').replaceAll("'/etc/cscb-ci-image'",JSON.stringify(marker))
+    .replaceAll("'./busy-proof.ts'",JSON.stringify(join(fixtures,'busy-proof.ts'))))
+  const child=runInFakeHome({scriptPath:cli,args:['selfcheck',h.options.stateDir],home:h.options.stateDir,
+    stateDir:h.options.stateDir,env:{CSCB_PKG_DIR:dirname(import.meta.dir)},tools:['bun']})
+  expect(child.observedHomedir).toBe(h.options.stateDir)
+  expect({status:child.status,stderr:child.stderr}).toEqual({status:0,stderr:''})
+  for(const line of ['rejected background named sleep is terminal','passed active named sleep',
+    'passed background different command leaves foreground sleep active','rejected completed sleep precondition',
+    'rejected completed background named sleep is terminal','rejected completed background stays terminal after final text',
+    'passed sidechain background leaves foreground sleep active','passed foreign persona background leaves foreground sleep active']) expect(child.payloadStdout).toContain('recorded: '+line)
+})
 
 // b.cny artifacts/real-wake-rows.md: test-32 heavy2 identity and decoded
 // FileChanged stderr. Version comes from its job/billing header; the old
@@ -568,6 +1221,9 @@ test('b.cny covered progress follows held intent order rather than seq order', a
   h.rows.find(r => r.kind === 'delivered' && r.seq === 1).at = later + 20
   h.takes[0].timestamp = later + 10
   h.takes.reverse()
+  // A released hold appends its Pair after the already-submitted successor.
+  const intent = h.rows.splice(h.rows.findIndex(r => r.kind === 'submitted' && r.seq === 1), 1)[0]
+  h.rows.push(intent)
   h.save()
   expect(receiptProgress(h.options, h.entries(), h.adapters)).toBe(2)
 })
@@ -646,6 +1302,9 @@ test('covered and legacy receipts coexist after a definitely refused covered att
   delete delivered.ad
   delivered.receipt = { path: h.transcript, uuid: h.original[1].uuid }
   h.takes[1] = h.original[1]
+  // The refused covered call is not the later Typed dispatch. Retain both.
+  const coveredSend = readFileSync(h.shimLog, 'utf8').split('\n').find(line => line.includes('--delivery-request-id delivery-2'))!
+  appendFileSync(h.shimLog, coveredSend.replace('--send-mode steer_turn --confirmed-delivery --caller-uuid caller --delivery-request-id delivery-2', '--no-enter') + '\n')
   h.save()
   expect(h.audit()).toMatchObject({ items: 2, duplicates: 0 })
   expect(receiptProgress(h.options, h.entries(), h.adapters)).toBe(2)
@@ -802,6 +1461,38 @@ test('b.61y normal slow reply resolves before timeout and admits exactly one nex
   expect({ polls, dms, reasons }).toEqual({ polls: 1, dms: 1, reasons: ['candidates', 'ready'] })
 })
 
+test.each(['no-progress', 'overall'])('b.xb2 %s watchdog retains the safe ready-audit classifier in leg output', async mode => {
+  const h = await fixture(false, true)
+  await h.send(slackInput())
+  h.options.expectedCount = 1
+  // Keep a real audit-owned failure and real classifier, with private native text in the input files.
+  writeFileSync(h.shimLog, '')
+  const evidence = deliveryFailureEvidence(h.options, h.entries(), h.adapters)
+  expect(evidence.reason).toBe('missing-shim-send')
+  let polls = 0
+  const result = await runRealShell(h.options.stateDir, [
+    'REAL_RECEIPTS=receipts', 'SCENARIO_FIXTURES=fixtures',
+    `REAL_DELIVERY_WAIT_S=${mode === 'no-progress' ? 1 : 3}`, `REAL_DELIVERY_MAX_WAIT_S=${mode === 'overall' ? 1 : 3}`,
+    'bun() { case "$2" in ready) return 1;; progress) echo 0;; diagnostic) bridge diagnostic;; *) :;; esac; }',
+  ], 'real_wait_delivery alpha 1 > "$HOME/leg.log"', async request => {
+    if (request[0] === 'now') return String(polls * 1000)
+    if (request[0] === 'poll') { polls++; return 'ok' }
+    if (request[0] === 'ad') return '{}'
+    if (request[0] === 'diagnostic') return 'recorded: delivery diagnostic ' + JSON.stringify(evidence)
+    throw new Error('Unexpected watchdog boundary')
+  })
+  expect(result.code).toBe(1); expect(result.signal).toBe(null)
+  expect(result.stderr).toContain(`(${mode} watchdog;`)
+  const output = readFileSync(join(h.options.stateDir, 'leg.log'), 'utf8')
+  const lines = output.trim().split('\n')
+  expect(lines).toHaveLength(1)
+  expect(JSON.parse(lines[0]!.slice('recorded: delivery diagnostic '.length)).reason).toBe('missing-shim-send')
+  expect(output).not.toContain(h.options.stateDir)
+  expect(output).not.toContain('<channel')
+  expect(output).not.toContain('Error:')
+  assertNoLeak([result, output])
+})
+
 // A whole run costs at most about 0.5 s here (test103's ~100 bridged samples),
 // so its tests keep Bun's 5 s default. The child's limit sits below that with
 // room for the kill and its output to close, so a stuck script fails on the
@@ -877,7 +1568,7 @@ async function routedFaultScript(script: number, coverage: string | undefined, o
       ...(typeof omitConsumption === 'number' ? [`[[ \"$fault_step\" != ${omitConsumption} ]] || return 0`] : []),
       'local i match action count matches previous arg',
       'for i in "${!rules[@]}"; do', 'read -r match action count <<< "${rules[i]}"',
-      `set -- send-keys --instance-id cscb_alpha --text body ${coveredSend ? '--send-mode wait_turn --caller-uuid caller --delivery-request-id request' : '--no-enter --key Enter'}`,
+      `set -- send-keys --instance-id cscb_alpha --text body ${coveredSend ? '--send-mode steer_turn --caller-uuid caller --delivery-request-id request' : '--no-enter --key Enter'}`,
       'matches=0', shimMatcherCase(),
       'if (( matches )); then',
       'consumed+=("$action"); bridge consumed "$action" >/dev/null',
@@ -913,12 +1604,12 @@ for (const script of [33, 35, 36, 37, 104]) {
     const rules = r.requests.filter(r => r[0] === 'rule').map(r => r.slice(1))
     const covered = coverage === 'covered'
     const want: Record<number, string[][]> = covered ? {
-      33: [['send_mode=wait_turn','unknown-typed','1'], ['send_mode=wait_turn','cant-send=held_count','1'],
-        ['send_mode=wait_turn','cant-send=held_count','3'], ['send_mode=wait_turn','cant-send=held_count','3'],
-        ['send_mode=wait_turn','cant-send=held_count','1'], ['send_mode=wait_turn','unknown-typed','1'],
-        ['send_mode=wait_turn','unknown-typed','1'], ['send_mode=wait_turn','unknown-untyped','1']],
-      35: [['send_mode=wait_turn','cant-send=held_count','2']], 36: [['send_mode=wait_turn','delay=10000','1']],
-      37: [['send_mode=wait_turn','delay=5000','1']], 104: [['send_mode=wait_turn','unknown-typed','1']],
+      33: [['send_mode=steer_turn','unknown-typed','1'], ['send_mode=steer_turn','cant-send=held_count','1'],
+        ['send_mode=steer_turn','cant-send=held_count','3'], ['send_mode=steer_turn','cant-send=held_count','3'],
+        ['send_mode=steer_turn','cant-send=held_count','1'], ['send_mode=steer_turn','unknown-typed','1'],
+        ['send_mode=steer_turn','unknown-typed','1'], ['send_mode=steer_turn','unknown-untyped','1']],
+      35: [['send_mode=steer_turn','cant-send=held_count','2']], 36: [['send_mode=steer_turn','delay=10000','1']],
+      37: [['send_mode=steer_turn','delay=5000','1']], 104: [['send_mode=steer_turn','unknown-typed','1']],
     } : {
       33: [['key=Enter','swallow','1'], ['no_enter','swallow','1'], ['no_enter','swallow','3'], ['no_enter','swallow','3'],
         ['no_enter','swallow','1'], ['no_enter','unknown-typed','1'], ['no_enter','unknown-untyped','1'], ['key=Enter','swallow','1']],
@@ -961,21 +1652,21 @@ test('b.it1 covered reset re-arms the remaining refusal as exactly one count', a
   expect(keyFault).toBeDefined()
   const faults = join(h.options.stateDir,'shim.faults')
   // Two of the initial three refusals have been consumed before the kill.
-  writeFileSync(faults,'send-keys send_mode=wait_turn cant-send=held_count 1 cscb_alpha:1796234766.391180\n')
+  writeFileSync(faults,'send-keys send_mode=steer_turn cant-send=held_count 1 cscb_alpha:1796234766.391180\n')
   const r = Bun.spawnSync(['bash','-c',[
     'set -euo pipefail', 'REAL_KEY=alpha', 'SCENARIO_AD_SHIM_LOG="$HOME/shim.log"',
     'real_instance() { echo cscb_alpha; }', keyFault!,
-    'key_fault send_mode=wait_turn cant-send=held_count 1 1796234766.391180',
+    'key_fault send_mode=steer_turn cant-send=held_count 1 1796234766.391180',
   ].join('\n')], {env:hostSafeChildEnv(h.options.stateDir,{tools:['bash','flock','python3']})})
   expect(r.exitCode).toBe(0)
-  expect(readFileSync(faults,'utf8')).toBe('send-keys send_mode=wait_turn cant-send=held_count 1 cscb_alpha:1796234766.391180\n')
+  expect(readFileSync(faults,'utf8')).toBe('send-keys send_mode=steer_turn cant-send=held_count 1 cscb_alpha:1796234766.391180\n')
 })
 
 test('b.it1 exact covered argv never matches legacy Enter/text rules, with optional identity target', async () => {
   const h = await fixture(false)
   const args = ['send-keys', '--instance-id', 'cscb_keys', '--text', '<channel message_id="1796234766.391180">one swallowed Enter</channel>',
-    '--delivery-request-id', 'cscb/keys/item/1', '--send-mode', 'wait_turn', '--confirmed-delivery=true', '--caller-uuid', 'caller']
-  for (const target of ['', 'cscb_keys:1796234766.391180']) for (const [match, expected] of [['key=Enter',0],['no_enter',0],['send_mode=wait_turn',1],['instance=cscb_keys',1],['instance=foreign',0]] as const) {
+    '--delivery-request-id', 'cscb/keys/item/1', '--send-mode', 'steer_turn', '--confirmed-delivery=true', '--caller-uuid', 'caller']
+  for (const target of ['', 'cscb_keys:1796234766.391180']) for (const [match, expected] of [['key=Enter',0],['no_enter',0],['send_mode=steer_turn',1],['instance=cscb_keys',1],['instance=foreign',0]] as const) {
     // Include the target predicate, the same header the shim retains for Enter.
     const source = readFileSync(join(import.meta.dir, 'integration/fixtures/agent-director-shim.sh'), 'utf8')
     const from = source.indexOf('        if [[ -n "${target}" ]]; then', source.indexOf('        (( matches )) || continue'))
@@ -1017,9 +1708,9 @@ function prefixedShimCalls(log: string): string {
 function coveredVerbFixture() {
   const intent = {kind:'submitted',seq:1,part:1,attempt:1,at:1000,instance_id:'cscb_alpha',session_id:'session',caller_uuid:'caller',delivery_request_id:'pair'}
   const text='fixed text', pair=['--caller-uuid','caller','--delivery-request-id','pair']
-  const send={at:1001,pid:'send',ppid:'old',words:['--store-path','/scratch/state.db','send-keys','--instance-id','cscb_alpha','--send-mode','wait_turn','--text',text,...pair]}
+  const send={at:1001,pid:'send',ppid:'old',words:['--store-path','/scratch/state.db','send-keys','--instance-id','cscb_alpha','--send-mode','steer_turn','--text',text,...pair]}
   const lookup={at:12000,pid:'lookup',ppid:'new',words:['--store-path','/scratch/state.db','get-delivery',...pair]}
-  const fault=(action:string)=>({at:1002,pid:'send',words:['send-keys','send_mode=wait_turn',action,'1']})
+  const fault=(action:string)=>({at:1002,pid:'send',words:['send-keys','send_mode=steer_turn',action,'1']})
   const delivered={kind:'delivered',seq:1,part:1,at:13000,receipt:{path:'agent-director:get-delivery',uuid:'pair'},ad:{session_id:'session'}}
   return {intent,text,pair,send,lookup,fault,delivered,journal:[intent,{kind:'fixed',seq:1,parts:[text]},delivered]}
 }
@@ -1141,7 +1832,7 @@ test.each(['complete','store-prefix','no-lookup','pre-restart-lookup','old-serve
   'b.it1 covered-crash-proof: %s', async mode => {
     const h = await coveredReceiptFixture(2), lines = readFileSync(h.shimLog,'utf8').trim().split('\n')
     const pid = lines[0]!.split('\t')[2]
-    lines.push(`fault\t1.011\t${mode === 'wrong-fault-pid' ? 'foreign' : pid}\t1\tbun\tsend-keys send_mode=wait_turn delay=10000 1`)
+    lines.push(`fault\t1.011\t${mode === 'wrong-fault-pid' ? 'foreign' : pid}\t1\tbun\tsend-keys send_mode=steer_turn delay=10000 1`)
     if (mode !== 'no-lookup') lines.push(`call\t${mode === 'pre-restart-lookup' ? 2 : 12}\tpost-crash\t${mode === 'old-server-lookup' ? 1 : 2}\tbun\tget-delivery --caller-uuid caller --delivery-request-id delivery-1`)
     if (mode === 'same-pair-repeat') lines.push(lines[0]!.replace(/^call\t[^\t]+\t[^\t]+/, 'call\t12.001\trepeat'))
     if (mode.startsWith('duplicate')) lines.push(lines[0]!.replace('delivery-1',mode === 'duplicate-text' ? 'different' : 'delivery-1').replace(/\t[^\t]+\t1\tbun/, '\tpost-crash\t1\tbun'))
@@ -1170,7 +1861,7 @@ test.each(['complete','store-prefix','short-base','short-second','short-third','
       h.rows.push({...original,at,attempt:i+1,delivery_request_id:id})
       lines.push(send.replace(/^call\t[^\t]+\t[^\t]+/,`call\t${at/1000}\tp${i}`).replace('delivery-1',id))
       if (i<3) {
-        lines.push(`fault\t${(at+1)/1000}\tp${i}\t1\tbun\tsend-keys send_mode=wait_turn cant-send=held_count ${3-i}`)
+        lines.push(`fault\t${(at+1)/1000}\tp${i}\t1\tbun\tsend-keys send_mode=steer_turn cant-send=held_count ${3-i}`)
         if (!(mode === 'missing-refused' && i === 1)) h.rows.push({v:1,kind:'refused',seq:1,attempt:i+1,at:at+2})
       }
     }
@@ -1201,13 +1892,13 @@ test.each(['complete','old-session','old-gap','short-gap'])( 'b.it1 covered-rese
   if (mode === 'complete') expect(run).not.toThrow(); else expect(run).toThrow()
 })
 
-test.each(['complete','store-prefix','posted-text-cli','no-repeat','different-pair','new-id','other-instance','different-bytes',
+test.each(['complete','store-prefix','posted-text-cli','send-ahead','before-proven','early-no-result','no-repeat','different-pair','new-id','other-instance','different-bytes',
   'duplicate-take','duplicate-delivery','blocked-notice','raw-body','foreign-label','pre-fault-notice','no-receipt','fault-not-consumed','observed-hold'])(
   'b.b7m covered-unknown-recovery-proof: %s', async mode => {
     const h=await coveredReceiptFixture(2), log=readFileSync(h.shimLog,'utf8').trim().split('\n')
     const send=log[0]!, pid=send.split('\t')[2]
     const repeat=send.replace(/^call\t[^\t]+\t[^\t]+/,'call\t1.014\trepeat')
-    const scoped=[send, ...(mode==='fault-not-consumed'?[]:['fault\t1.011\t'+pid+'\t1\tbun\tsend-keys send_mode=wait_turn unknown-untyped 1']),
+    const scoped=[send, ...(mode==='fault-not-consumed'?[]:['fault\t1.011\t'+pid+'\t1\tbun\tsend-keys send_mode=steer_turn unknown-untyped 1']),
       'call\t1.012\tlookup\t1\tbun\tget-delivery --caller-uuid caller --delivery-request-id delivery-1']
     if (!['no-repeat','observed-hold'].includes(mode)) scoped.push(
       mode==='different-pair'?repeat.replace('caller','foreign'):
@@ -1218,6 +1909,16 @@ test.each(['complete','store-prefix','posted-text-cli','no-repeat','different-pa
     if(mode==='duplicate-take') h.takes.push({...h.takes[0],uuid:'extra'})
     if(mode==='duplicate-delivery') h.rows.push({...h.rows.find(r=>r.kind==='delivered')!})
     if(mode==='no-receipt') h.rows.find(r=>r.kind==='delivered')!.receipt.uuid='wrong'
+    if(['send-ahead','before-proven','early-no-result'].includes(mode)) {
+      const follow=h.rows.find(r=>r.kind==='submitted'&&r.seq===2)!
+      const done=h.rows.find(r=>r.kind==='delivered'&&r.seq===1)!
+      done.at=follow.at+5 // The follow-up is submitted while the head is still Held.
+      const path=join(h.options.stateDir,'server.log')
+      const resultAt=mode==='before-proven'?follow.at+1:1015
+      writeFileSync(path,readFileSync(path,'utf8').replace(/^\[[^\]]+\](?= \[slack\] message-delivered:)/m,`[${new Date(done.at).toISOString()}]`)
+        +(mode==='early-no-result'?'':`[${new Date(resultAt).toISOString()}] [slack] delivery persona=alpha: covered-delivery-held: request=delivery-1 class=held reason=readiness_unknown wait_reason=readiness_unknown\n`))
+    }
+
     if(mode==='observed-hold') {
       h.rows.splice(0,h.rows.length,...h.rows.filter(r=>r.seq===1 && r.kind!=='delivered')); h.takes.splice(0)
       scoped.splice(3)
@@ -1230,7 +1931,7 @@ test.each(['complete','store-prefix','posted-text-cli','no-repeat','different-pa
     writeFileSync(notices, ['blocked-notice','raw-body','foreign-label','pre-fault-notice','observed-hold'].includes(mode)?JSON.stringify(notice)+'\n':'')
     writeFileSync(h.shimLog,mode==='store-prefix'?prefixedShimCalls(scoped.join('\n')+'\n'):scoped.join('\n')+'\n');h.save()
     const args=['covered-unknown-recovery-proof',h.options.stateDir,'alpha',h.shimLog,h.options.stateDir,'1','0',notices]
-    const passes=['complete','store-prefix','posted-text-cli','raw-body','foreign-label','pre-fault-notice'].includes(mode)
+    const passes=['complete','store-prefix','posted-text-cli','send-ahead','raw-body','foreign-label','pre-fault-notice'].includes(mode)
     if(mode==='posted-text-cli') {
       // Complete CLI with only marker/import relocation; actual package policy
       // loader, native wrapper parser and shared FIFO receipt audit all run.
@@ -1253,6 +1954,7 @@ test.each(['complete','store-prefix','posted-text-cli','no-repeat','different-pa
       const r=await runFixture('fixtures/real-case-assertions.ts',args)
       expect({code:r.code,err:r.err}).toMatchObject({code:passes?0:['no-receipt','observed-hold'].includes(mode)?75:1})
       if(mode==='no-repeat') expect(r.err).toEqual(['real-case-assertions: covered unknown recovery has no same-pair repeat after lookup'])
+      if(['before-proven','early-no-result'].includes(mode)) expect(r.err).toEqual(['real-case-assertions: covered follow-up was submitted before recovered head was Proven'])
       if(mode==='blocked-notice') expect(r.err).toEqual(['real-case-assertions: covered unknown recovery posted a blocked notice'])
       if(mode==='duplicate-take') expect(r.err).toEqual(['real-case-assertions: covered unknown recovery produced duplicate take-ins'])
     }
@@ -1286,7 +1988,7 @@ test.each(['working-before-waiting','early-old-session','store-prefix'])('b.it1 
   const call=(at:number,pid:string,request:string)=>send.replace(/^call\t[^\t]+\t[^\t]+/,`call\t${at/1000}\t${pid}`).replace('delivery-1',request)
   // Mark starts at this post-restart refusal. The early old-session intent is
   // outside that fault mark but inside the restart window and must be checked.
-  const lines=[call(first,'refused',id),`fault\t${(first+1)/1000}\trefused\t1\tbun\tsend-keys send_mode=wait_turn cant-send=held_count 1`,call(retry,'accepted',finalId)]
+  const lines=[call(first,'refused',id),`fault\t${(first+1)/1000}\trefused\t1\tbun\tsend-keys send_mode=steer_turn cant-send=held_count 1`,call(retry,'accepted',finalId)]
   writeFileSync(h.shimLog,mode==='store-prefix'?prefixedShimCalls(lines.join('\n')+'\n'):lines.join('\n')+'\n');h.save()
   writeFileSync(join(h.options.stateDir,'new.jsonl'),readFileSync(h.transcript))
   const server=join(h.options.stateDir,'server.log')
@@ -1338,7 +2040,7 @@ async function orderFaultLeg(coverage: string | undefined, options: { coveredSen
   const start = text.indexOf('# Twenty queued items:'), end = text.indexOf('# Admit each sample', start)
   if (start < 0 || end < start) throw new Error('Missing test32 fault leg boundary')
   const covered = options.coveredSend ?? coverage === 'covered'
-  const args = covered ? '--text body --send-mode wait_turn --caller-uuid caller --delivery-request-id request'
+  const args = covered ? '--text body --send-mode steer_turn --caller-uuid caller --delivery-request-id request'
     : '--text body --no-enter'
   const result = await runRealShell(h.options.stateDir, [
     'REAL_KEY=alpha', 'REAL_LABEL=alpha', 'REAL_KILLED_ROW="$HOME/killed.json"', 'rules=()', 'consumed=""',
@@ -1367,7 +2069,7 @@ async function orderFaultLeg(coverage: string | undefined, options: { coveredSen
 test.each([undefined, 'not_covered', 'covered'])('test32 fault leg consumes a transport-correct fault with AD coverage %s', async coverage => {
   const r = await orderFaultLeg(coverage)
   expect({ code: r.code, signal: r.signal, stderr: r.stderr }).toEqual({ code: 0, signal: null, stderr: '' })
-  expect(r.requests).toContainEqual(['rule', coverage === 'covered' ? 'send_mode=wait_turn' : 'no_enter', coverage === 'covered' ? 'unknown-typed' : 'swallow', '1'])
+  expect(r.requests).toContainEqual(['rule', coverage === 'covered' ? 'send_mode=steer_turn' : 'no_enter', coverage === 'covered' ? 'unknown-typed' : 'swallow', '1'])
   expect(r.requests).toContainEqual(['consumed', coverage === 'covered' ? 'unknown-typed' : 'swallow'])
   expect(r.requests).toContainEqual(['kill', 'alpha'])
   expect(r.requests.some(r => r[0] === 'delivery' && r[1] === 'alpha' && r[2] === '34')).toBe(true)
@@ -1388,12 +2090,12 @@ test('test32 covered leg refuses to continue unless its fault was consumed', asy
 })
 
 test.each([
-  [['--send-mode', 'wait_turn'], 1], [['--send-mode=wait_turn'], 1],
-  [['--send-mode', 'steer_turn'], 0], [['--text', 'wait_turn', '--no-enter'], 0],
+  [['--send-mode', 'steer_turn'], 1], [['--send-mode=steer_turn'], 1],
+  [['--send-mode', 'wait_turn'], 0], [['--text', 'steer_turn', '--no-enter'], 0],
 ] as const)('covered shim matcher uses actual send-mode arguments %j', async (args, expected) => {
   const h = await fixture(false)
   const result = Bun.spawnSync(['bash', '-c', [
-    'set -euo pipefail', 'match=send_mode=wait_turn', 'matches=0', shimMatcherCase(), 'printf "%s" "$matches"',
+    'set -euo pipefail', 'match=send_mode=steer_turn', 'matches=0', shimMatcherCase(), 'printf "%s" "$matches"',
   ].join('\n'), 'inert-argument-matcher', ...args], { env: hostSafeChildEnv(h.options.stateDir, { tools: ['bash'] }) })
   expect(result.exitCode).toBe(0)
   expect(result.stdout.toString()).toBe(String(expected))
@@ -1404,7 +2106,7 @@ test.each(['complete', 'store-prefix', 'no-fault', 'no-lookup', 'wrong-lookup-pa
     const h = await coveredReceiptFixture(1)
     let log = readFileSync(h.shimLog, 'utf8')
     const pid = log.split('\t')[2]
-    const fault = `fault\t1.011\t${mode === 'wrong-fault-pid' ? 'foreign' : pid}\t1\tbun\tsend-keys send_mode=wait_turn unknown-typed 1\n`
+    const fault = `fault\t1.011\t${mode === 'wrong-fault-pid' ? 'foreign' : pid}\t1\tbun\tsend-keys send_mode=steer_turn unknown-typed 1\n`
     if (mode !== 'no-fault') log += fault
     if (mode !== 'no-lookup') log += `call\t1.012\tlookup\t1\tbun\tget-delivery --caller-uuid caller --delivery-request-id ${mode === 'wrong-lookup-pair' ? 'foreign' : 'delivery-1'}\n`
     if (mode === 'duplicate-send') log += log.split('\n')[0] + '\n'
@@ -1978,8 +2680,8 @@ async function downgradeReceiptFixture(kind: 'memory' | 'post' | 'released', tid
   }
   expect(await accept(slackInput({ text: 'joined root', via: 'mention' }))).toBe(1)
   await deliver(1)
-  await queue.observeReplyReminders(key, { state: 'working', session_id: 'session', launch_started_at: 'launch' }, REPLY_REMINDER_TEXT, true, () => true)
-  const reminder = await queue.observeReplyReminders(key, { state: 'waiting', session_id: 'session', launch_started_at: 'launch' }, REPLY_REMINDER_TEXT, true, () => true)
+  await queue.observeReplyReminders(key, { state: 'working', busy_send: 'not_covered', session_id: 'session', launch_started_at: 'launch' }, REPLY_REMINDER_TEXT, true, () => true)
+  const reminder = await queue.observeReplyReminders(key, { state: 'waiting', busy_send: 'not_covered', session_id: 'session', launch_started_at: 'launch' }, REPLY_REMINDER_TEXT, true, () => true)
   expect(reminder.map(item => item.accepted.seq)).toEqual([2])
   await deliver(2)
   await restart()
@@ -2839,7 +3541,7 @@ async function replacementReceiptFixture(replacement = true, followers = false, 
     now += 10
     expect(await step()).toBe('waiting')
     if (a.seq === 1) faults.push({ at: now + 1, pid: 'send-1', ppid: 'before-crash',
-      words: ['send-keys', 'send_mode=wait_turn', 'delay=10000', '1'] })
+      words: ['send-keys', 'send_mode=steer_turn', 'delay=10000', '1'] })
     // Lose the adapter's in-memory state, then resolve the same pair by lookup.
     adapter = makeAdapter()
     now += 10_000
@@ -2865,7 +3567,7 @@ async function replacementReceiptFixture(replacement = true, followers = false, 
   await send('1700000000.000001', replacement)
   if (followers) {
     await send('1700000000.000002')
-    const observed = { ...row(), delivery: { awaiting_turn_start: 0 } }
+    const observed = { ...row(), delivery: cannedDeliveryFacts({ awaiting_turn_start: 0 }) }
     const reminders = await queue.observeReplyReminders('alpha', { ...observed, state: 'working' }, REPLY_REMINDER_TEXT, true, () => true)
     // A waiting observation after working injects the real reminder acceptances.
     const waitingReminders = await queue.observeReplyReminders('alpha', observed, REPLY_REMINDER_TEXT, true, () => true)

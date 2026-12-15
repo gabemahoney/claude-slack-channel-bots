@@ -18,6 +18,12 @@ for (let i = Number(verbIndex) + 1; i < argv.length; i++) {
   else if (i + 1 < argv.length && !argv[i + 1].startsWith('--')) options[arg] = argv[++i]
   else options[arg] = true
 }
+// The native client's explicit boolean flag uses --confirmed-delivery=true.
+// Normalize its two boolean values, retaining strict rejection of false,
+// missing or malformed confirmation by the unchanged admission assertion.
+if (options['--confirmed-delivery'] === 'true' || options['--confirmed-delivery'] === 'false') {
+  options['--confirmed-delivery'] = options['--confirmed-delivery'] === 'true'
+}
 const config = JSON.parse(readFileSync(control, 'utf8'))
 if (!['get', 'send-keys', 'get-delivery'].includes(verb)) process.exit(75)
 function save() {
@@ -53,6 +59,7 @@ if (verb === 'get') {
   delete row.busy_send
   if (coverage !== 'absent') row.busy_send = coverage
   row.delivery = { awaiting_turn_start: 0 }
+  if (config.lookup === 'held_idle') row.state = 'waiting'
   if (config.fallback_needs_get) { delete config.fallback_needs_get; save() }
   answer(row)
 }
@@ -63,7 +70,7 @@ if (verb === 'send-keys') {
   }
   const forbidden = ['--key', '--no-enter', '--request-token', '--as', '--expect-pane-sha256', '--n-lines']
   if (forbidden.some(key => key in options) || !options['--text']) error('ErrInvalidFlags')
-  assert.equal(options['--send-mode'], 'wait_turn', 'missing wait_turn')
+  assert.equal(options['--send-mode'], config.send_mode ?? 'steer_turn', 'wrong busy-send timing')
   assert.equal(options['--confirmed-delivery'], true, 'missing confirmation')
   assert(caller && request, 'missing custody identity')
   if (config.send === 'agent_not_covered') {
@@ -80,12 +87,22 @@ if (verb === 'send-keys') {
   }
   config.pairs ??= {}
   const result = fixtureBusyResult({ instance_id: config.instance_id, caller_uuid: String(caller), request_id: String(request) }, false)
+  if (config.lookup === 'held_idle') {
+    result.reason = 'readiness_unknown'
+    result.wait = { reason: 'readiness_unknown', since: new Date().toISOString() }
+    result.session_id = config.session_id ?? result.session_id
+  }
   config.pairs[pair] = { text: options['--text'], instance_id: options['--instance-id'], result }
   config.message_count = (config.message_count ?? 0) + 1
   save()
   answer(result)
 }
 if (!owned) answer({ lookup: 'unknown', result: null })
+if (config.lookup === 'held_idle') {
+  config.lookup_count = (config.lookup_count ?? 0) + 1
+  save()
+  answer({ lookup: 'found', result: owned.result })
+}
 if (!owned.result.final) {
   owned.result = fixtureBusyResult({ instance_id: owned.instance_id, caller_uuid: String(caller), request_id: String(request) }, true)
   save()

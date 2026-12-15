@@ -87,6 +87,7 @@ export function makePersona(overrides: Partial<PersonaInput> = {}, baseDir: stri
   return {
     name,
     agent: 'claude',
+    ...(overrides.agent === undefined || overrides.agent === CLAUDE_PROFILE.agent ? { agent_delivery: 'busy_send' as const } : {}),
     ...defaultPersonaPaths(name, baseDir),
     channels: [{ id: DEFAULT_CHANNEL_ID, delivery: 'all' }],
     dm: { enabled: false },
@@ -108,11 +109,23 @@ export function makePersonaConfigInput(
 /** Ordinary builders produce supported personas; raw refusal cases go through the loader. */
 export type SupportedPersonaConfig = Omit<PersonaConfig, 'personas'> & { personas: Persona[] }
 
+/** Deliberate refusal fixtures go through the real parser, including its safe diagnostic. */
+export function refusedPersona(persona: Persona, declaration: 'missing' | 'invalid' = 'missing'): RefusedPersona {
+  const { key, index, own_settings, agentStatus, refusal, agent_delivery, busy_send_timing, ...raw } = requireClaudePersona(persona)
+  const config = parsePersonaConfigBytes(JSON.stringify({ personas: [{ ...raw,
+    ...(declaration === 'invalid' ? { agent_delivery: null } : {}),
+  }] }), 'refused fixture', persona.working_directory)
+  const parsed = config.personas[0]!
+  if (isSupportedPersona(parsed)) throw new Error('fixture requires a refused persona')
+  return { ...parsed, index }
+}
+
 export function makePersonaConfig(overrides?: Partial<SupportedPersonaConfig>, baseDir?: string): SupportedPersonaConfig
 export function makePersonaConfig(overrides: Partial<PersonaConfig>, baseDir?: string): PersonaConfig
 export function makePersonaConfig(overrides: Partial<PersonaConfig> = {}, baseDir: string = tmpdir()): PersonaConfig {
   const input = makePersona({}, baseDir)
   const persona: Persona = {
+    agent_delivery: input.agent_delivery,
     index: 0,
     agentStatus: 'supported',
     agent: input.agent,
@@ -188,13 +201,14 @@ export function makeMultiPersonaConfig(
     const name = spec.name ?? `${DEFAULT_NAME}_${index + 1}`
     const channels = spec.channels ?? [{ id: `C0TEST${String(index + 1).padStart(3, '0')}`, delivery: 'all' as const }]
     const permissionPrompts = 'permission_prompts' in spec ? spec.permission_prompts! : (channels[0]?.id ?? DM_DESTINATION)
-    const agentFields = spec.agent === undefined ? { ...spec, agent: CLAUDE_PROFILE.agent } : spec
+    const agentFields = spec.agent === 'codex'
+      ? { ...spec, agent: 'codex' as const }
+      : { ...spec, agent: CLAUDE_PROFILE.agent, agent_delivery: spec.agent_delivery ?? 'busy_send' as const }
     const folder = agentProfileFor(spec.agent ?? CLAUDE_PROFILE.agent).agentFolder
     const inherited = inheritedOwnSettings(base)
     const persona: Persona = {
       index,
       agentStatus: 'supported',
-      agent: 'claude',
       name,
       key: personaKey(name),
       ...defaultPersonaPaths(name, baseDir),

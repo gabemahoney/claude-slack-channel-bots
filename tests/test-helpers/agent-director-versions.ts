@@ -1,12 +1,14 @@
 /**
  * agent-director-versions.ts — the shared agent-director versions tests check
- * against CSCB's Phase 1 floor, and the minimum Claude Code version
+ * against CSCB's Phase 1 and Agent Delivery floors, and the minimum Claude Code version
  * CSCB supports with agent-director.
  *
  * Tests import every agent-director version they check from here or from
  * `src/`, never as a literal, so a change to the floor constant
- * (`PHASE1_FLOOR_VERSION` in `src/ad-version-gate.ts`) moves every case with
- * it.
+ * (in `src/ad-version-gate.ts`) moves its behavioral fixtures with it.
+ * Modern passing fixtures use AGENT_DELIVERY_VERSION and its derived later
+ * versions; PHASE1_RC_VERSION guards the older floor only. CI/release
+ * identities remain independent of both serving floors.
  *
  * Against the floor:
  *   - passes: `PHASE1_RC_VERSION` (the version the Phase 1 release
@@ -47,33 +49,66 @@ import { fileURLToPath } from 'node:url'
 
 import { DEV_SENTINEL_VERSION } from 'agent-director'
 
-import { compareAdVersions, PHASE1_FLOOR_VERSION } from '../../src/ad-version-gate.ts'
+import { AGENT_DELIVERY_FLOOR_VERSION, compareAdVersions, PHASE1_FLOOR_VERSION } from '../../src/ad-version-gate.ts'
 
 /** The floor RC passes CSCB's numeric comparison; the released native client rejects it first. */
 export const PHASE1_RC_VERSION = `${PHASE1_FLOOR_VERSION}-rc.1`
 
+/** Modern passing fixtures follow the serving floor; historical release identities below stay fixed. */
+export const AGENT_DELIVERY_VERSION = AGENT_DELIVERY_FLOOR_VERSION
+export const AGENT_DELIVERY_RC_VERSION = `${AGENT_DELIVERY_FLOOR_VERSION}-rc.1`
+const DELIVERY_CORE = AGENT_DELIVERY_FLOOR_VERSION.split('.').map(Number) as [number, number, number]
+export const AGENT_DELIVERY_LATER_PATCH = `${DELIVERY_CORE[0]}.${DELIVERY_CORE[1]}.${DELIVERY_CORE[2] + 1}`
+export const AGENT_DELIVERY_LATER_MINOR = `${DELIVERY_CORE[0]}.${DELIVERY_CORE[1] + 1}.0`
+
 /** The last agent-director release before Phase 1; the released client rejects it before CSCB's floor. */
 export const OLD_AD_VERSION = '0.10.0'
 
+/** Released pre-Agent-Delivery binary for historical floor/capability controls, independent of CI pins. */
+export const PRE_AGENT_DELIVERY_AD_VERSION = '0.18.8'
+
+/** Frozen historical 0.18.8 runtime for Tests 20, 40 and 75 (PM-OM-1).
+ * Measurements: docker/Dockerfile.test.base:207–211 before the Published-client
+ * gate moved the CI pins. Each is one literal export, so fmk-texts.ts's
+ * `preAgentDeliveryRelease` printer can read it without executing source.
+ * Never derive these from the moving CI_AD_* release identity. */
+export const PRE_AGENT_DELIVERY_AD_COMMIT = 'f2c9ce525e3c37e41e4884818354ffe8e793c8fb'
+export const PRE_AGENT_DELIVERY_AD_BINARY_SHA256 = '39a2ee907d5561b7a16764a7a919f6cf381596f21741e3505565cb7866085e82'
+export const PRE_AGENT_DELIVERY_AD_ADMIN_SHA256 = '7c6a27da2eb513361616d3a98f9e563360305a24f3f11f20face8e36a9d3730c'
+export const PRE_AGENT_DELIVERY_AD_INSTALLER_SHA256 = '696dde6e05f421c9bb4d2b0450944de588d5397522737d35762c519318903eec'
+export const HISTORICAL_AGENT_DELIVERY_AD_RELEASE = Object.freeze({
+  version: PRE_AGENT_DELIVERY_AD_VERSION,
+  commit: PRE_AGENT_DELIVERY_AD_COMMIT,
+  binary_sha256: PRE_AGENT_DELIVERY_AD_BINARY_SHA256,
+  admin_sha256: PRE_AGENT_DELIVERY_AD_ADMIN_SHA256,
+  installer_sha256: PRE_AGENT_DELIVERY_AD_INSTALLER_SHA256,
+})
+
+/** Frozen npm `dist.integrity` of the historical agent-director@0.18.8 client
+ * package. Test 75 pins the installed and registry client to it; the registry
+ * publishes no gitHead for agent-director, so source provenance stays with the
+ * frozen commit's installer and artifact digests. Never derive from CI_AD_*. */
+export const PRE_AGENT_DELIVERY_AD_CLIENT_INTEGRITY = 'sha512-2oby1UXq3EXPIGVnjhBESFXuHFM4gLpiKbLQR/Q2k+vg3Wd7b60gh7MZaQQId6JLasrpR2l9+oFHKEt3tybs4A=='
+
 /** b.iy3's approved release-gate runtime, independent of CSCB's client/floor. */
-export const CI_AD_RUNTIME_VERSION = '0.18.8'
+export const CI_AD_RUNTIME_VERSION = '0.19.1'
 /** Conditional covered pause and busy-send client fixture. */
 export const COVERED_AD_VERSION = '0.19.0'
 export const COVERED_AD_RC_VERSION = `${COVERED_AD_VERSION}-rc.1`
 /** Peeled release tag; a checkout's HEAD is not runtime provenance. */
-export const CI_AD_RUNTIME_COMMIT = 'f2c9ce525e3c37e41e4884818354ffe8e793c8fb'
+export const CI_AD_RUNTIME_COMMIT = '67c534c165e51c4a4255f7499be25e53ca16bf5c'
 /** Published client identity, independent of the host compatibility floor. */
-export const CI_AD_CLIENT_VERSION = '0.18.8'
+export const CI_AD_CLIENT_VERSION = '0.19.1'
 /** Unequal released identities for latest-check and exact-pin rejection controls. */
 export const AD_FIXTURE_OTHER_VERSION = '0.18.7'
-export const AD_FIXTURE_NEWER_VERSION = '0.18.9'
+export const AD_FIXTURE_NEWER_VERSION = '0.19.2'
 /** Inert CLI probe identity for the busy-send candidate decoder controls. */
 export const BUSY_SEND_AD_CANDIDATE_VERSION = '0.19.0-rc.kii.e2'
-export const CI_AD_BINARY_SHA256 = '39a2ee907d5561b7a16764a7a919f6cf381596f21741e3505565cb7866085e82'
-export const CI_AD_ADMIN_SHA256 = '7c6a27da2eb513361616d3a98f9e563360305a24f3f11f20face8e36a9d3730c'
-export const CI_AD_INSTALLER_SHA256 = '696dde6e05f421c9bb4d2b0450944de588d5397522737d35762c519318903eec'
-export const CI_AD_CLIENT_SHA256 = '35fc7769872d3fc926748c80fa3251beec7a36505ea530c017471326a828d475'
-export const CI_AD_CLIENT_INTEGRITY = 'sha512-2oby1UXq3EXPIGVnjhBESFXuHFM4gLpiKbLQR/Q2k+vg3Wd7b60gh7MZaQQId6JLasrpR2l9+oFHKEt3tybs4A=='
+export const CI_AD_BINARY_SHA256 = '2f18e4ec4647bce5410a221b92f613455af57c0520c2c24a7d2e5f84c1ca19e6'
+export const CI_AD_ADMIN_SHA256 = 'acbb7b7bcaaf90d1a613dced8dc1b728f6b6e0839960d17820e12e9c02847da3'
+export const CI_AD_INSTALLER_SHA256 = '9abff0f676f1d74969b7d25518684cce7a2bc11eb7574cbe50ac9226c60d71c2'
+export const CI_AD_CLIENT_SHA256 = '39cdaa1af2c8447797c6781f4bada1e4a10f19bc37d1b9f0a6a241442d951fde'
+export const CI_AD_CLIENT_INTEGRITY = 'sha512-Qx0vJhMyjO2gustKFoCIFhxRWbzPKyZ8fvpeqKidXOsQs1ahivSG61aLt91Lw25rNF5lJ9iIU0Cr3R6EpzURlA=='
 
 /** Last release with displayed values in state and aged permission prompts. */
 export const LEGACY_DISPLAYED_STATE_AD_VERSION = '0.17.0'

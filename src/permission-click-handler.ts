@@ -212,6 +212,8 @@ async function renderPromptUpdate(
   blocks: unknown[],
   verdictTag: ClosureVerdictTag,
 ): Promise<boolean> {
+  const eligible = () => { try { const current = deps.getPersona(persona.key); return !!current && isSupportedPersona(current) } catch { return false } }
+  if (!eligible()) return false
   const web = deps.clientFor(persona.key)
   if (!web) {
     logDeps(
@@ -240,9 +242,11 @@ async function renderPromptUpdate(
       text,
       blocks: blocks as never,
     })
+    if (!eligible()) return false
     emit({ ...envelope, ok: true })
     return true
   } catch (err) {
+    if (!eligible()) return false
     // failures land in BOTH server.log and the trail JSONL.
     logDeps(
       deps,
@@ -336,8 +340,8 @@ export async function handlePermissionClick(
   // A forwarded click can outlive persona teardown while decide is pending.
   const registrationCurrent = permissionPromptRegistrationGuard(persona.key)
   const isCurrent = () => {
-    const current = deps.getPersona(persona.key)
-    return registrationCurrent() && current !== undefined && isSupportedPersona(current)
+    if (!registrationCurrent()) return false
+    try { const current = deps.getPersona(persona.key); return !!current && isSupportedPersona(current) } catch { return false }
   }
   // Treat the envelope as a pair: never combine a clicked channel with the
   // primary's timestamp. Ownership checks above precede discovery.

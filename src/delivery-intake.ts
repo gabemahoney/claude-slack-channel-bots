@@ -41,10 +41,10 @@ export interface DeliveryPreparation {
   recover(keys?: readonly string[]): Promise<void>
   /**
    * Recovery while intake runs: starts each key's current life and prepares
-   * under it only the open items replayed from disk, already fixed or claimed
-   * (handed to `prepare`, or an injected accept past its zero-delay boundary),
-   * so work a forget cancelled is fixed again while a Slack item still
-   * awaiting its ack stays with its intake.
+   * under it only the open items replayed from disk, already fixed or claimed (handed to
+   * `prepare`, or an injected accept past its zero-delay boundary), so work a
+   * forget cancelled is fixed again while a Slack item still awaiting its ack
+   * stays with its intake.
    */
   reclaim(keys: readonly string[]): Promise<void>
   /** Injected intake only; Slack uses queue.accept then calls prepare after its ack. */
@@ -61,7 +61,7 @@ interface ReactionOutcome { record: FixedRecord | WithdrawnRecord; messageUnknow
  */
 interface PreparationLife {
   ended: boolean
-  /** Owns recovery even before disk replay exposes any item to claim. */
+  /** Own recovery before even the first disk read has exposed an item. */
   readonly recovery: { step: number; timer?: unknown; loading?: Promise<number | undefined> }
   readonly inFlight: Map<number, Promise<void>>
   readonly retries: Map<number, { step: number; timer?: unknown }>
@@ -96,9 +96,11 @@ export function createDeliveryPreparation(deps: DeliveryPreparationDeps): Delive
     }
     return life
   }
-  // Stop drains ready writes (and ordinary lookups); refusal pauses the same
-  // life, whereas forget ends it. Neither refusal nor forget may issue writes.
-  const canWrite = (key: string, life: PreparationLife): boolean => !life.ended && (deps.queue.canPrepare?.(key) ?? true)
+  // Refusal pauses this life; forget ends it. Stop retains its ordinary
+  // drain contract for already-started lookups and ready writes.
+  const canWrite = (key: string, life: PreparationLife): boolean => {
+    try { return !life.ended && (deps.queue.canPrepare?.(key) ?? true) } catch { return false }
+  }
   const current = (key: string, life: PreparationLife): boolean => !stopped && canWrite(key, life)
   function claim(key: string, seq: number): void {
     let seqs = claimed.get(key)
@@ -268,10 +270,9 @@ export function createDeliveryPreparation(deps: DeliveryPreparationDeps): Delive
       if (settled) release(key, seq)
     }).finally(() => {
       life.inFlight.delete(seq); running.delete(work)
-      // A restoring reclaim may have joined this cancelled attempt. Hand its
-      // responsibility to one bounded retry before the shared promise settles,
-      // including when eligibility returned after fix's unsettled result.
-      // Rejections take the same retry path and still propagate to the caller.
+      // Restoration may have joined a cancelled lookup. Before that shared
+      // promise settles, hand any unfixed claim to one bounded retry, even
+      // when cancellation returned normally rather than throwing.
       if (!needsRetry || !current(key, life)) return
       const fresh = deps.queue.item(key, seq)
       if (!fresh || fresh.fixed || !isOpenItem(fresh)) return
@@ -288,6 +289,7 @@ export function createDeliveryPreparation(deps: DeliveryPreparationDeps): Delive
     try { if (current(key, life)) deps.onPending?.(key) } catch { /* ownership notification cannot undo accepted work */ }
     return work
   }
+
   async function reclaim(key: string, life: PreparationLife): Promise<void> {
     const keepGoing = () => current(key, life)
     if (!keepGoing()) return
@@ -296,19 +298,15 @@ export function createDeliveryPreparation(deps: DeliveryPreparationDeps): Delive
     try {
       if (!loading) {
         if (recovery.timer !== undefined) { clock.clearTimeout(recovery.timer); recovery.timer = undefined }
-        // Share only the loading phase. A later restoration must also be able
-        // to reclaim items while an earlier preparation lookup is outstanding.
+        // Share loading only. An old cancelled lookup must not prevent a
+        // restoration from recovering other eligible work in this life.
         recovery.loading = loading = deps.queue.loadForRecovery?.(key, keepGoing) ?? Promise.resolve(0)
       }
       recoveredThrough = await loading
-    } catch { /* The queue reports the fault; this life owns its retry. */ }
-    finally {
-      if (recovery.loading === loading) recovery.loading = undefined
-    }
+    } catch { /* The queue reports the fault; this life owns the retry. */ }
+    finally { if (recovery.loading === loading) recovery.loading = undefined }
     if (!keepGoing()) return
     if (recoveredThrough === undefined) {
-      // Also covers eligibility returning while a cancelled load settles.
-      // Concurrent reclaim callers share a single retry for this life.
       if (recovery.timer === undefined) {
         const spacing = deps.retryBackoffMs ?? RETYPE_BACKOFF_MS
         recovery.timer = clock.setTimeout(() => {

@@ -1,3 +1,4 @@
+import { ErrDeliveryMissing, ErrDeliveryUnsupported, AgentDirectorError, ERR_SCHEMA_MIGRATION_REQUIRED_NAME, ERR_SCHEMA_MISMATCH_NAME, ERR_SPAWN_NOT_FOUND_NAME, ERR_STORE_OPEN_NAME, ERR_TMUX_KILL_FAILED_NAME, ERR_TMUX_SESSION_CONFLICT_NAME, ERR_TMUX_UNRESPONSIVE_NAME, ErrCallTimeout, ErrCwdNotADirectory, ErrCwdNotFound, ErrInstanceIdCollision, ErrInvalidFlags, ErrJsonlMissing, ErrJsonlNeverWritten, ErrNoSessionId, ErrSpawnNotFound, ErrSpawnNotInteractive, ErrSpawnNotPausable, ErrSpawnNotResumable, ErrTmuxCaptureFailed, ErrTmuxKillFailed, ErrTmuxNotAvailable, ErrTmuxSendKeys, ErrTmuxSessionConflict, ErrTmuxSessionCreate, ErrTmuxUnresponsive, ErrUnknownErrorName, PHASE1_ONLY_ERR_NAMES, STORE_OPEN_ERR_NAMES, ErrCantSend } from '../src/agent-director-errors.ts'
 import { ErrInternal, ErrConfigMalformed, ErrSchemaMismatch } from 'agent-director'
 /**
  * ad-error-class.test.ts — the one classifier of agent-director errors
@@ -128,98 +129,12 @@ import {
   type AdVersionRecheckTriggerAnswer,
 } from '../src/ad-version-gate.ts'
 import { resetClientForTests, setClientForTests } from '../src/agent-director-client.ts'
-import {
-  AgentDirectorError,
-  ERR_SCHEMA_MIGRATION_REQUIRED_NAME,
-  ERR_SCHEMA_MISMATCH_NAME,
-  ERR_SPAWN_NOT_FOUND_NAME,
-  ERR_STORE_OPEN_NAME,
-  ERR_TMUX_KILL_FAILED_NAME,
-  ERR_TMUX_SESSION_CONFLICT_NAME,
-  ERR_TMUX_UNRESPONSIVE_NAME,
-  ErrCallTimeout,
-  ErrCwdNotADirectory,
-  ErrCwdNotFound,
-  ErrInstanceIdCollision,
-  ErrInvalidFlags,
-  ErrJsonlMissing,
-  ErrJsonlNeverWritten,
-  ErrNoSessionId,
-  ErrSpawnNotFound,
-  ErrSpawnNotInteractive,
-  ErrSpawnNotPausable,
-  ErrSpawnNotResumable,
-  ErrTmuxCaptureFailed,
-  ErrTmuxKillFailed,
-  ErrTmuxNotAvailable,
-  ErrTmuxSendKeys,
-  ErrTmuxSessionConflict,
-  ErrTmuxSessionCreate,
-  ErrTmuxUnresponsive,
-  ErrUnknownErrorName,
-  PHASE1_ONLY_ERR_NAMES,
-  STORE_OPEN_ERR_NAMES,
-} from '../src/agent-director-errors.ts'
 import { REQUIRED_ERR_NAMES } from '../src/agent-director-startup.ts'
 import { AD_BELOW_PHASE1_FLOOR } from '../src/install-check.ts'
 import { MAX_LOGGED_MESSAGE_LENGTH } from '../src/persona-connection-errors.ts'
 import { REDACTED_TOKEN_PLACEHOLDER } from '../src/slack-log-redaction.ts'
-import {
-  CONFLICT_CASES,
-  KILL_FAILED_DESCRIPTIONS,
-  STUB_RESOLVE_DEFAULT_PATH,
-  STUB_SURVIVOR_PIDS,
-  STUB_WORKER_PID,
-  STUB_TMUX_SESSION_ID,
-  STUB_TMUX_SESSION_NAME,
-  STUB_TMUX_SOCKET_PATH,
-  UNUSABLE_NAME_FAULTS,
-  errCallTimeout,
-  errConfigMalformed,
-  errCwdNotADirectory,
-  errCwdNotFound,
-  errGeneric,
-  errInstanceIdCollision,
-  errInternal,
-  errInvalidFlags,
-  errJsonlMissing,
-  errJsonlNeverWritten,
-  errNoSessionId,
-  errSchemaMismatch,
-  errSendKeysWhileRelayed,
-  errSpawnNotFound,
-  errSpawnNotInteractive,
-  errSpawnNotInteractiveLeftover,
-  errSpawnNotInteractiveNoLaunchStart,
-  errSpawnNotPausable,
-  errSpawnNotResumable,
-  errSystemInstallDisappeared,
-  errTmuxCaptureFailed,
-  errTmuxKillFailed,
-  NEW_ROW_ENDED_RETRY,
-  errTmuxNotAvailable,
-  errTmuxNotAvailableDifferentServer,
-  errTmuxNotAvailableNewRowEnded,
-  errTmuxSendKeys,
-  errTmuxSessionConflict,
-  errTmuxSessionCreate,
-  errTmuxUnresponsive,
-  errTmuxUnresponsiveAfterDuplicateSession,
-  errTmuxUnresponsiveLaunchTimeout,
-  errTmuxUnresponsiveNewRowEnded,
-  errTmuxUnresponsiveStillStarting,
-  errTmuxUnresponsiveStillStopping,
-  errUnknownErrorName,
-  errUnusableName,
-  makeStubCallLog,
-  makeStubClient,
-  makeStubResolveSystemBinary,
-  stubCallCount,
-  type ConflictCase,
-  type ConflictOptions,
-  type StubResolveSystemBinaryOutcome,
-} from './test-helpers/agent-director-stub.ts'
-import { OLD_AD_VERSION, PHASE1_RC_VERSION } from './test-helpers/agent-director-versions.ts'
+import { CONFLICT_CASES, KILL_FAILED_DESCRIPTIONS, STUB_RESOLVE_DEFAULT_PATH, STUB_SURVIVOR_PIDS, STUB_WORKER_PID, STUB_TMUX_SESSION_ID, STUB_TMUX_SESSION_NAME, STUB_TMUX_SOCKET_PATH, UNUSABLE_NAME_FAULTS, errCallTimeout, errConfigMalformed, errCwdNotADirectory, errCwdNotFound, errGeneric, errInstanceIdCollision, errInternal, errInvalidFlags, errJsonlMissing, errJsonlNeverWritten, errNoSessionId, errSchemaMismatch, errSendKeysWhileRelayed, errSpawnNotFound, errSpawnNotInteractive, errSpawnNotInteractiveLeftover, errSpawnNotInteractiveNoLaunchStart, errSpawnNotPausable, errSpawnNotResumable, errSystemInstallDisappeared, errTmuxCaptureFailed, errTmuxKillFailed, NEW_ROW_ENDED_RETRY, errTmuxNotAvailable, errTmuxNotAvailableDifferentServer, errTmuxNotAvailableNewRowEnded, errTmuxSendKeys, errTmuxSessionConflict, errTmuxSessionCreate, errDeliveryMissing, errDeliveryUnsupported, errTmuxUnresponsive, errTmuxUnresponsiveAfterDuplicateSession, errTmuxUnresponsiveLaunchTimeout, errTmuxUnresponsiveNewRowEnded, errTmuxUnresponsiveStillStarting, errTmuxUnresponsiveStillStopping, errUnknownErrorName, errUnusableName, makeStubCallLog, makeStubClient, makeStubResolveSystemBinary, stubCallCount, type ConflictCase, type ConflictOptions, type StubResolveSystemBinaryOutcome, errCantSend } from './test-helpers/agent-director-stub.ts'
+import { OLD_AD_VERSION, AGENT_DELIVERY_VERSION } from './test-helpers/agent-director-versions.ts'
 import {
   BOT_TOKEN_PREFIX,
   LEAK_SENTINEL,
@@ -335,6 +250,8 @@ const ROWS: readonly Row[] = [
   ['errTmuxNotAvailableDifferentServer', () => errTmuxNotAvailableDifferentServer(), AD_ERROR_CLASS_ENVIRONMENT],
   ['errTmuxNotAvailableNewRowEnded', () => errTmuxNotAvailableNewRowEnded(), AD_ERROR_CLASS_ENVIRONMENT],
   // LAUNCH FAILURE
+  ['ErrDeliveryMissing', () => errDeliveryMissing(), AD_ERROR_CLASS_LAUNCH_FAILURE],
+  ['ErrDeliveryUnsupported', () => errDeliveryUnsupported(), AD_ERROR_CLASS_LAUNCH_FAILURE],
   ['errTmuxSessionCreate (spawn)', () => errTmuxSessionCreate('spawn'), AD_ERROR_CLASS_LAUNCH_FAILURE],
   ['errTmuxSessionCreate (resume)', () => errTmuxSessionCreate('resume'), AD_ERROR_CLASS_LAUNCH_FAILURE],
   // STATE
@@ -557,6 +474,8 @@ const BY_CLASS_ROWS: readonly ClassRow[] = [
   [ErrUnknownErrorName, () => errUnknownErrorName(), AD_ERROR_CLASS_UNAVAILABLE],
   [ErrTmuxSessionConflict, () => errTmuxSessionConflict('resume', 'own-id'), AD_ERROR_CLASS_CONFLICT],
   [ErrTmuxNotAvailable, () => errTmuxNotAvailable(), AD_ERROR_CLASS_ENVIRONMENT],
+  [ErrDeliveryMissing, () => errDeliveryMissing(), AD_ERROR_CLASS_LAUNCH_FAILURE],
+  [ErrDeliveryUnsupported, () => errDeliveryUnsupported(), AD_ERROR_CLASS_LAUNCH_FAILURE],
   [ErrTmuxSessionCreate, () => errTmuxSessionCreate(), AD_ERROR_CLASS_LAUNCH_FAILURE],
   [ErrSpawnNotFound, () => errSpawnNotFound(), AD_ERROR_CLASS_STATE],
   [ErrInstanceIdCollision, () => errInstanceIdCollision(), AD_ERROR_CLASS_STATE],
@@ -2172,7 +2091,7 @@ describe('describeAdFailureForLog', () => {
 // The ErrInvalidFlags step
 // ---------------------------------------------------------------------------
 
-const PASS: AdVersionRecheckTriggerAnswer = { kind: RECHECK_OUTCOME_PASS, version: PHASE1_RC_VERSION, binaryPath: STUB_RESOLVE_DEFAULT_PATH }
+const PASS: AdVersionRecheckTriggerAnswer = { kind: RECHECK_OUTCOME_PASS, version: AGENT_DELIVERY_VERSION, binaryPath: STUB_RESOLVE_DEFAULT_PATH }
 const STOP: AdVersionRecheckTriggerAnswer = { kind: RECHECK_OUTCOME_STOP, classLabel: AD_BELOW_PHASE1_FLOOR, message: 'refused' }
 const COULD_NOT_RUN: AdVersionRecheckTriggerAnswer = { kind: RECHECK_OUTCOME_COULD_NOT_RUN, description: 'the binary could not be resolved' }
 const NOT_RUNNING: AdVersionRecheckTriggerAnswer = { kind: RECHECK_OUTCOME_NOT_RUNNING }
@@ -2201,7 +2120,7 @@ function installStubRecheck(outcomes?: readonly StubResolveSystemBinaryOutcome[]
   const stops: number[] = []
   installAdVersionRecheck({
     resolveSystemBinary: makeStubResolveSystemBinary(outcomes ? { calls: resolveCalls, outcomes } : { calls: resolveCalls }),
-    baselineVersion: PHASE1_RC_VERSION,
+    baselineVersion: AGENT_DELIVERY_VERSION,
     recordStartupError: () => {},
     stop: (code) => { stops.push(code) },
     log: () => {},
@@ -2246,7 +2165,7 @@ describe('classifyWithInvalidFlagsRecheck', () => {
   })
 
   test.each([
-    ['passes', [{ version: PHASE1_RC_VERSION }], RECHECK_OUTCOME_PASS, 0],
+    ['passes', [{ version: AGENT_DELIVERY_VERSION }], RECHECK_OUTCOME_PASS, 0],
     ['stops', [{ version: OLD_AD_VERSION }], RECHECK_OUTCOME_STOP, 1],
   ] as const)('through E3\'s installed re-check, which %s: one resolve, then UNCLASSIFIED', async (_label, outcomes, kind, stopCount) => {
     const rig = installStubRecheck(outcomes)
@@ -2311,8 +2230,6 @@ describe('classifyAdError: pure', () => {
   })
 })
 
-import { errCantSend } from './test-helpers/agent-director-stub.ts'
-import { ErrCantSend } from '../src/agent-director-errors.ts'
 describe('b.r6d regression: structured busy-send errors', () => {
   test('b.1w4 B: AD exit_uncertain with signal_sent true is a known not-pausable cause', async () => {
     const { notPausableCauseOf } = await import('../src/ad-error-class.ts')
@@ -2322,11 +2239,11 @@ describe('b.r6d regression: structured busy-send errors', () => {
     expect<string | undefined>(notPausableCauseOf(error)).toBe('exit_uncertain')
   })
 
-  test.each(['fixture-envelope', 'direct-envelope'] as const)('%s pinned-client CantSend preserves machine facts and limit/result without description parsing', async form => {
+  test.each(['fixture-native', 'direct-envelope'] as const)('%s pinned-client CantSend preserves machine facts and limit/result without description parsing', async form => {
     const { cantSendDetailsOf } = await import('../src/ad-error-class.ts')
     const facts = { class: 'cant_send' as const, reason: 'held_bytes', resend_safe: true, retry_with: 'new_send', limit: { actual: 101, allowed: 100 } }
-    const error = form === 'fixture-envelope' ? errCantSend(facts) : new ErrUnknownErrorName('ErrCantSend', { err_name: 'ErrCantSend', err_details: facts })
-    expect(error).toBeInstanceOf(form === 'fixture-envelope' && ErrCantSend ? ErrCantSend : ErrUnknownErrorName)
+    const error = form === 'fixture-native' ? errCantSend(facts) : new ErrUnknownErrorName('ErrCantSend', { err_name: 'ErrCantSend', err_details: facts })
+    expect(error).toBeInstanceOf(form === 'fixture-native' ? ErrCantSend : ErrUnknownErrorName)
     expect(cantSendDetailsOf(error)).toEqual(facts)
   })
   test.each([
@@ -2355,5 +2272,21 @@ describe('b.r6d regression: structured busy-send errors', () => {
     const { notPausableCauseOf } = await import('../src/ad-error-class.ts')
     expect(notPausableCauseOf(errSpawnNotPausable('pause', cause))).toBe(cause)
     expect(notPausableCauseOf(errSpawnNotPausable())).toBeUndefined()
+  })
+})
+
+
+describe('native delivery refusals disclose only the fixed class name', () => {
+  test.each([['ErrDeliveryMissing', errDeliveryMissing], ['ErrDeliveryUnsupported', errDeliveryUnsupported]] as const)('%s ignores misleading names, rejected values and hostile diagnostic accessors', (name, build) => {
+    const rejected = 'recognizable-rejected-delivery'
+    for (const hostile of [false, true]) {
+      const value = build('resume', `${rejected} ${sentinelInMessage('delivery-refused')}`)
+      Object.defineProperty(value, 'errName', { value: 'ErrTmuxUnresponsive' })
+      if (hostile) for (const field of ['name', 'message', 'errDescription', 'details']) Object.defineProperty(value, field, { get() { throw new Error('must not read rejected payload') } })
+      expect(classifyAdError(value).errorClass).toBe(AD_ERROR_CLASS_LAUNCH_FAILURE)
+      expect(describeAgentDirectorFailure(value)).toBe(name)
+      expect(describeAdFailureForLog(value)).toBe(name)
+      assertNoLeak([describeAgentDirectorFailure(value), describeAdFailureForLog(value)])
+    }
   })
 })

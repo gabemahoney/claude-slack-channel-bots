@@ -500,19 +500,41 @@ t13_resume_reported() {
 # pending` through the harness call, from a subshell of the scenario's shell,
 # one after another from before the start until the stop file exists. Sample
 # <n> leaves <n>.out, <n>.err and <n>.at (its start and end in epoch
-# microseconds, and its exit status); a list in flight when the stop file
-# appears finishes first.
+# microseconds, and its exit status). After the list, <n>.ids records its
+# pending IDs; <n>.gets/<ordinal>.out/.err/.rc capture a get of each one.
+# A sample in flight when the stop file appears finishes its gets first.
 PENDING_SAMPLES="${SCENARIO_ROOT}/pending-samples"
 # Bound on the sampler ending once the stop file exists, in seconds.
 SAMPLER_STOP_S=30
+pending_sample_ids() {
+    # IDs become lines in a manifest, never filenames. Reject missing IDs and
+    # control characters rather than silently skipping a pending sighting.
+    jq -r '.spawns[] | select(.state == "pending") | .instance_id
+        | if type == "string" and test("^[^\u0000-\u001f\u007f]+$") then .
+          else error("invalid pending instance_id") end' "$1"
+}
 pending_sampler() {
-    local n=0 from rc
+    local n=0 from rc id ordinal dir
     while [[ ! -e "${PENDING_SAMPLES}/stop" ]]; do
         n=$(( n + 1 ))
         from="$(now_us)"
         rc=0
         ad list --state pending > "${PENDING_SAMPLES}/${n}.out" 2> "${PENDING_SAMPLES}/${n}.err" || rc=$?
+        # These bounds describe list alone: gets may find rows already moved
+        # on and cannot extend the interval used by samples_inside_pending.
         printf '%s %s %s\n' "${from}" "$(now_us)" "${rc}" > "${PENDING_SAMPLES}/${n}.at"
+        (( rc == 0 )) || continue
+        pending_sample_ids "${PENDING_SAMPLES}/${n}.out" > "${PENDING_SAMPLES}/${n}.ids" \
+            || fail "step 10: the pending sample ${n} has no readable pending IDs"
+        dir="${PENDING_SAMPLES}/${n}.gets"
+        mkdir "${dir}" || fail "step 10: could not create ${dir}"
+        ordinal=0
+        while IFS= read -r id; do
+            ordinal=$(( ordinal + 1 ))
+            rc=0
+            ad get --instance-id "${id}" > "${dir}/${ordinal}.out" 2> "${dir}/${ordinal}.err" || rc=$?
+            printf '%s\n' "${rc}" > "${dir}/${ordinal}.rc"
+        done < "${PENDING_SAMPLES}/${n}.ids"
     done
 }
 sampler_gone() {
@@ -539,15 +561,39 @@ persona_slack_traffic() {
 }
 
 # check_pending_samples: over the sampler's samples, fail unless each exited
-# 0 with a spawns array, and every row still pending has a launch_started_at.
-# AD caller-contract.md:110-113: list returns its fixed selection after recovery,
-# so rows in other states have moved on; skip and count those sightings.
+# 0 with a spawns array, and each associated get still pending has a
+# launch_started_at. List may return Light Rows; only get supplies that field.
+# List keeps its fixed selection after recovery. Count rows moved on in list
+# or in the following get, while pending sightings/intervals use list alone.
 # Sets SAMPLES, MOVED_ON (row sightings) and SEEN_PENDING (pending sightings by id).
 declare -A SEEN_PENDING=()
 SAMPLES=0
 MOVED_ON=0
+check_pending_get() {
+    local n="$1" ordinal="$2" id="$3" from="$4" to="$5" base rc state
+    base="${PENDING_SAMPLES}/${n}.gets/${ordinal}"
+    [[ -s "${base}.rc" ]] && read -r rc < "${base}.rc" \
+        || fail "step 10: the pending sample ${n} has no get exit status for ${id}"
+    [[ "${rc}" =~ ^[0-9]+$ ]] \
+        || fail "step 10: the pending sample ${n} has an invalid get exit status for ${id}"
+    (( rc == 0 )) \
+        || fail "step 10: the pending sample ${n} get of ${id} exited ${rc}: $(head -c 300 "${base}.err")"
+    jq -e -s --arg id "${id}" 'length == 1 and (.[0] | type == "object"
+        and .instance_id == $id
+        and (.state | IN("pending", "waiting", "working", "ask_user", "check_permission", "ended", "missing")))' \
+        "${base}.out" > /dev/null 2>&1 \
+        || fail "step 10: the pending sample ${n} has no valid get row for ${id}"
+    state="$(jq -r '.state' "${base}.out")" \
+        || fail "step 10: the pending sample ${n} could not read get state for ${id}"
+    if [[ "${state}" != pending ]]; then
+        MOVED_ON=$(( MOVED_ON + 1 ))
+    else
+        jq -e '.launch_started_at != null' "${base}.out" > /dev/null \
+            || fail "step 10: the pending sample ${n} (${from} to ${to}) get shows a pending row without a launch_started_at: ${id} (pending, launch_started_at none)"
+    fi
+}
 check_pending_samples() {
-    local at from to rc n out bad id moved
+    local at from to rc n out id moved ids captured_ids ordinal
     SAMPLES=0
     MOVED_ON=0
     SEEN_PENDING=()
@@ -560,17 +606,23 @@ check_pending_samples() {
         (( rc == 0 )) || fail "step 10: the pending sample ${n} (agent-director list --state pending) exited ${rc}: $(head -c 300 "${PENDING_SAMPLES}/${n}.err")"
         jq -e '.spawns | type == "array"' "${out}" > /dev/null 2>&1 \
             || fail "step 10: the pending sample ${n} printed no spawns array: $(head -c 300 "${out}")"
-        bad="$(jq -r '[.spawns[] | select(.state == "pending" and (.launch_started_at // null) == null)
-            | "\(.instance_id) (\(.state), launch_started_at \(.launch_started_at // "none"))"] | join(", ")' "${out}")" \
-            || fail "step 10: could not read the pending sample ${n}"
-        [[ -z "${bad}" ]] || fail "step 10: the pending sample ${n} (${from} to ${to}) shows pending row(s) without a launch_started_at: ${bad}"
+        ids="$(pending_sample_ids "${out}")" \
+            || fail "step 10: the pending sample ${n} has no readable pending IDs"
+        [[ -f "${PENDING_SAMPLES}/${n}.ids" ]] \
+            || fail "step 10: the pending sample ${n} has no get ID manifest"
+        captured_ids="$(< "${PENDING_SAMPLES}/${n}.ids")"
+        [[ "${captured_ids}" == "${ids}" ]] \
+            || fail "step 10: the pending sample ${n} get IDs do not match its list"
         moved="$(jq '[.spawns[] | select(.state != "pending")] | length' "${out}")" \
             || fail "step 10: could not count moved-on rows in the pending sample ${n}"
         MOVED_ON=$(( MOVED_ON + moved ))
+        ordinal=0
         while IFS= read -r id; do
             [[ -n "${id}" ]] || continue
+            ordinal=$(( ordinal + 1 ))
             SEEN_PENDING["${id}"]=$(( ${SEEN_PENDING[${id}]:-0} + 1 ))
-        done < <(jq -r '.spawns[] | select(.state == "pending") | .instance_id' "${out}")
+            check_pending_get "${n}" "${ordinal}" "${id}" "${from}" "${to}"
+        done <<< "${ids}"
         SAMPLES=$(( SAMPLES + 1 ))
     done
     (( SAMPLES > 0 )) || fail "step 10: the pending sampler took no sample"
@@ -875,7 +927,7 @@ for cid in "${CHANNELS[@]}"; do
     mkdir -p "${SCENARIO_ROOT}/claude-config/${name}" || fail "step 1: could not create ${name}'s Claude config directory"
     personas="$(jq -c --arg n "${name}" --arg cid "${cid}" --arg w "${CWD_OF[${cid}]}" \
         --arg creds "${OLD_STATE_DIR}/credentials-${name}.json" --arg cfg "${SCENARIO_ROOT}/claude-config/${name}" \
-        '. + [{name: $n, agent: "claude", credentials_file: $creds, working_directory: $w, claude_config_dir: $cfg,
+        '. + [{name: $n, agent: "claude", agent_delivery:"busy_send",credentials_file: $creds, working_directory: $w, claude_config_dir: $cfg,
                channels: [{id: $cid, delivery: "all"}], permission_prompts: $cid}]' <<< "${personas}")"
 done
 jq -n --argjson p "${personas}" --argjson port "${SCENARIO_PORT}" --argjson tick "${HEALTH_CHECK_INTERVAL_S}" \
@@ -1328,8 +1380,8 @@ wait_for_log "$(completion_match "${#PERSONA_IDS[@]}")" "${left_s}" "step 10: th
 expect_completion "${#PERSONA_IDS[@]}" "step 10: every persona starts fresh once" \
     "0 resumed" "${#PERSONA_IDS[@]} fresh-spawned" "0 not brought up"
 
-# The launch-start check: every row a sample showed pending has a launch
-# start, and each persona's row was pending from its launch until its
+# The launch-start check: get each list-pending sighting and require a launch
+# start if still pending. Each persona's row was pending from its launch until its
 # SessionStart (the trail); every sample taken wholly inside the stretch the
 # row provably read pending shows it.
 check_pending_samples
@@ -1342,7 +1394,7 @@ for id in "${PERSONA_IDS[@]}"; do
     seen+="${seen:+; }${id}: seen pending in ${SEEN_PENDING[${id}]:-0}, ${INSIDE} sample(s) wholly between its earliest pending sample end (${PENDING_FROM_US}) and latest pending sample start (${PENDING_TO_US} epoch microseconds)"
     record "the trail for row ${id}: ${TRAIL_NOTE}"
 done
-result="every pending row in ${SAMPLES} sample(s) of agent-director list --state pending has a launch_started_at; skipped ${MOVED_ON} moved-on row sighting(s); ${seen}"
+result="gets of pending IDs from ${SAMPLES} sample(s) of agent-director list --state pending have a launch_started_at whenever still pending; skipped ${MOVED_ON} moved-on row sighting(s); ${seen}"
 # The post-install check's result goes to the switch-over log, as the runbook
 # says, and nowhere else.
 record "post-install check: ${result}"

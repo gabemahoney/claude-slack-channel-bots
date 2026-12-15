@@ -1,6 +1,7 @@
-import { refusePersona, supportedPersonaFor } from './test-helpers/persona-config.ts'
+import { refusePersona, supportedPersonaFor, refusedPersona, makeMultiPersonaConfig } from './test-helpers/persona-config.ts'
+import { type ConfiguredPersona, isSupportedPersona, type Persona } from '../src/config.ts'
 import { expectNoMetadata } from './test-helpers/server-post.ts'
-import { cannedDecideResult, stubCallCount } from './test-helpers/agent-director-stub.ts'
+import { cannedDecideResult, stubCallCount, cannedGetResultPlural, cannedGetPermissionResponse, cannedListRow, cannedPermissionRequest, errAlreadyDecided, errAmbiguousRequest, errGeneric, errInvalidFlags, errNoOpenPermissionRequest, errPermissionRequestNotFound, errRelayFallenBack, makeStubResolveSystemBinary, type StubResolveSystemBinaryOutcome } from './test-helpers/agent-director-stub.ts'
 import { makeReloadHarness, type ReloadRun } from './test-helpers/reload-harness.ts'
 /**
  * permission-click-handler.test.ts — click → decide path under
@@ -99,31 +100,14 @@ import {
   stopPermissionPoller,
 } from '../src/permission-poller.ts'
 import { _resetTrailFdForTests } from '../src/permission-trail.ts'
-import type { Persona } from '../src/config.ts'
 import type { GetPermissionParams } from '../src/agent-director-client.ts'
 import type { PersonaConnectionStatus } from '../src/persona-connections.ts'
 import { createPersonaUpPredicate } from '../src/persona-start.ts'
 import { personaInstanceId, renderPersonaRef } from '../src/persona-identity.ts'
 import { createPersonaDestinations } from '../src/persona-destination.ts'
 import { createPersonaDestinationHold } from '../src/persona-destination-hold.ts'
-import {
-  cannedGetResultPlural,
-  cannedGetPermissionResponse,
-  cannedListRow,
-  cannedPermissionRequest,
-  errAlreadyDecided,
-  errAmbiguousRequest,
-  errGeneric,
-  errInvalidFlags,
-  errNoOpenPermissionRequest,
-  errPermissionRequestNotFound,
-  errRelayFallenBack,
-  makeStubResolveSystemBinary,
-  type StubResolveSystemBinaryOutcome,
-} from './test-helpers/agent-director-stub.ts'
-import { PHASE1_RC_VERSION } from './test-helpers/agent-director-versions.ts'
+import { AGENT_DELIVERY_VERSION } from './test-helpers/agent-director-versions.ts'
 import { createFakeClock, type FakeClock } from './test-helpers/fake-clock.ts'
-import { makeMultiPersonaConfig } from './test-helpers/persona-config.ts'
 import { makeDeferredWebApiCall, makeStubSlack, openedDm, type StubSlack } from './test-helpers/slack-stub.ts'
 import {
   APP_TOKEN_PREFIX,
@@ -236,7 +220,7 @@ interface Harness {
   getPersonaCalls: string[]
   getPersona: (key: string) => Persona | undefined
   /** Replace the applied persona with this key, as a reload would (read by `getPersona` from then on). */
-  applyPersona: (persona: Persona) => void
+  applyPersona: (persona: ConfiguredPersona) => void
   removePersona: (key: string) => void
 }
 
@@ -264,7 +248,7 @@ function makeHarness(): Harness {
   const stubD = makeStubSlack({ leakMarker: LEAK_SENTINEL })
   const stubs = new Map([[personaA.key, stubA], [personaB.key, stubB], [personaD.key, stubD]])
   const clients = makePersonaClients((key) => stubs.get(key))
-  const byKey = new Map(config.personas.map((p) => [p.key, p]))
+  const byKey = new Map<string, ConfiguredPersona>(config.personas.map((p) => [p.key, p]))
   const getPersonaCalls: string[] = []
   return {
     dir,
@@ -279,7 +263,7 @@ function makeHarness(): Harness {
     stubD,
     clients,
     getPersonaCalls,
-    getPersona: (key) => { getPersonaCalls.push(key); return byKey.get(key) },
+    getPersona: (key) => { getPersonaCalls.push(key); const p = byKey.get(key); return p && isSupportedPersona(p) ? p : undefined },
     applyPersona: (persona) => { byKey.set(persona.key, persona) },
     removePersona: (key) => { byKey.delete(key) },
   }
@@ -560,6 +544,25 @@ function expectCopyRepaints(stub: StubSlack, targets: Array<{ channel: string; m
 }
 
 describe('b.sh3 A2 duplicate permission copies', () => {
+  test.each(['delivered', 'not_confirmed'] as const)('refusal during an awaited click suppresses late %s service and preserves other tracked state', async delivery => {
+    const held = Promise.withResolvers<void>()
+    const s = await duplicatePromptScenario({ originalOnly: true, pending: delivery === 'not_confirmed', decideWait: held.promise })
+    const click = s.click('allow')
+    await s.decideStarted
+    h.applyPersona(refusedPersona(s.persona))
+    const decisions = s.decisions.slice(), before = updatesOn(s.stub).slice()
+    s.closeNeighbour()
+    try { await s.ivl.tick() } finally { held.resolve(); await click }
+    expect(s.decisions).toEqual(decisions)
+    expect(updatesOn(s.stub)).toEqual(before)
+    expect(getLivePermission(s.instance, TOKEN_B)).toBe(s.siblingEntry)
+    expect(getLivePermission(h.instanceB, TOKEN_C)).toBeUndefined()
+    await s.click('deny')
+    expect(s.decisions).toEqual(decisions)
+    expect(s.permissionCalls).toEqual([{ request_token: TOKEN_C }])
+    assertNoLeak({ logs: s.logs, trail: s.trail.events })
+  })
+
   test.each(['delivered', 'not_confirmed'] as const)('b.sh3 deferred retry post preserves the clicked original and %s delivery state', async delivery => {
     const pending = delivery === 'not_confirmed'
     const s = await duplicatePromptScenario({ originalOnly: true, pending })
@@ -2353,7 +2356,7 @@ describe('handlePermissionClick — decide ErrInvalidFlags version re-check', ()
     const clock = createFakeClock()
     const installed = installAdVersionRecheck({
       resolveSystemBinary: makeStubResolveSystemBinary({ calls, outcomes }),
-      baselineVersion: PHASE1_RC_VERSION,
+      baselineVersion: AGENT_DELIVERY_VERSION,
       recordStartupError: (classLabel) => { startupErrors.push(classLabel) },
       stop: (code) => { stops.push(code) },
       log: (line) => { recheckLogs.push(line) },

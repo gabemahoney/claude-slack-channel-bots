@@ -110,7 +110,7 @@
  * is made by the package's production code for the forced call. It removes
  * no row and ends no session, before or after that call.
  */
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync, realpathSync } from 'node:fs'
 import { join } from 'node:path'
 
 if (!existsSync('/etc/cscb-ci-image')) {
@@ -244,7 +244,7 @@ async function preparePersona(context: ForcedCallContext): Promise<PreparedPerso
         personas: [
           {
             name,
-            agent: 'claude',
+            agent: 'claude', agent_delivery: process.env.DRIVER_AGENT_DELIVERY ?? 'busy_send',
             credentials_file: UNUSED_CREDENTIALS_FILE,
             working_directory: workingDirectory,
             channels: [{ id: channel, delivery: 'all' }],
@@ -260,9 +260,21 @@ async function preparePersona(context: ForcedCallContext): Promise<PreparedPerso
     driverFail(`config: the package's resolver refused the persona: ${err instanceof Error ? err.message : String(err)}`)
   }
   const key = personaKey(name)
-  const persona = config.personas.find((p) => p.key === key)
+  let persona = config.personas.find((p) => p.key === key)
   if (config.personas.length !== 1 || persona === undefined) {
     driverFail(`config: expected one persona with key ${key}, got ${config.personas.length}`)
+  }
+  // A real-agent lifecycle proof must retain the actual prompt/peer/channel
+  // configuration. Original forced-call scenarios keep the one-persona
+  // resolver and its assertions above. This optional input is contained and
+  // resolved again by production before any client or Launch is constructed.
+  if (process.env.DRIVER_CONFIG_PATH) {
+    const path = realpathSync(process.env.DRIVER_CONFIG_PATH)
+    const root = realpathSync(requiredEnv('SCENARIO_ROOT'))
+    if (!path.startsWith(root + '/')) driverFail('DRIVER_CONFIG_PATH is outside the scenario')
+    config = resolvePersonaConfig(JSON.parse(readFileSync(path, 'utf8')), workingDirectory)
+    persona = config.personas.find((entry) => entry.key === key)
+    if (persona === undefined) driverFail('applied fixture config has no requested persona')
   }
   if (!isSupportedPersona(persona)) driverFail('config: expected a supported persona')
 
@@ -291,6 +303,8 @@ async function preparePersona(context: ForcedCallContext): Promise<PreparedPerso
       console.error(`[${DRIVER_NAME}] outage-notice persona=${noticeKey}: ${text}`)
     },
   })
+  const installDeliveryLookup = await packageFunction<(lookup: (key: string) => unknown, config: () => unknown) => void>(context, 'session-manager.ts', 'setDeliveryPersonaLookup')
+  installDeliveryLookup((wanted) => config.personas.find((entry) => entry.key === wanted && isSupportedPersona(entry)), () => config)
   // b.omv SR-7.2: the integration driver installs the daemon's launch gate,
   // the package's own launch prompt preparer.
   const createLaunchPrompt = await packageFunction<(deps: object) => (persona: unknown) => readonly string[]>(

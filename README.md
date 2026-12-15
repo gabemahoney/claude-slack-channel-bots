@@ -8,19 +8,23 @@ Each persona has a saved delivery choice for each channel; in both modes, its no
 
 ## Quick Start
 
-Install [Bun](https://bun.sh) before installing CSCB. For installation problems, see [Troubleshooting](docs/troubleshooting.md#troubleshooting).
+Install [Bun](https://bun.sh) and check [Prerequisites](#prerequisites) first. Existing Bot installations follow [Upgrading to per-Bot Agent Delivery](docs/migration.md#upgrading-to-per-bot-agent-delivery); for a first setup, use the order below. For installation problems, see [Troubleshooting](docs/troubleshooting.md#troubleshooting).
 
-1. **Install globally via bun:**
+1. **Install the exact current pair:** follow steps 1–3 of [Upgrading to per-Bot Agent Delivery](docs/migration.md#upgrading-to-per-bot-agent-delivery), using its no-Bots branch. Return here at step 2 before the first server start; that procedure installs the pinned package, so no second package installation is needed.
+
+2. **Ensure the postinstall files exist:**
+
+   On bun ≥ 1.1, run `bun pm -g untrusted` and run `bun pm -g trust claude-slack-channel-bots` only if it lists the package. Trust is optional; the files on disk are the only pass criterion.
+
+   The `0 scripts ran … already trusted` exit 1 is harmless and never a rollback trigger. On bun 1.0.x, both subcommands report `unknown command`; skip them.
+
+   If `config.json` or `~/.claude/slack-mcp.json` is missing, run:
 
    ```sh
-   bun install -g claude-slack-channel-bots
+   (cd "${BUN_INSTALL:-$HOME/.bun}/install/global/node_modules/claude-slack-channel-bots" && bun run postinstall)
    ```
 
-2. **Trust the package so postinstall runs:**
-
-   ```sh
-   bun pm -g trust claude-slack-channel-bots
-   ```
+   Re-check both files before proceeding. Both files present passes even if trust is unavailable or the global manifest has no trust entry.
 
    Postinstall creates skeleton config files in `~/.config/claude-slack-channel-bots/` (or `SLACK_STATE_DIR` when set and non-empty) and `~/.claude/slack-mcp.json`. For an installed copy, it links both `setup-slack-channel-bots` and `debug-slack-channel-bots` into `~/.claude/skills/` and `~/.agents/skills/`, keeping existing real files and directories.
 
@@ -28,21 +32,19 @@ Install [Bun](https://bun.sh) before installing CSCB. For installation problems,
 
    In a Claude Code session, enter `/setup-slack-channel-bots`; in a Codex session, enter `$setup-slack-channel-bots`. These are session inputs. The [wizard](skills/setup-slack-channel-bots/SKILL.md) asks which Agent each new persona will run on, independently of the Agent hosting setup.
 
-   The wizard walks you through one persona at a time: creating and installing the persona's Slack app from `slack-app-manifest.yml`, setting its name and avatar, and inviting it to its channels, which you do in Slack; declaring the persona in `config.json`, which the wizard writes; and writing its credentials file, which you do in your terminal. Tokens go only into the wizard's [credentials command](skills/setup-slack-channel-bots/SKILL.md#credentials-command), `claude-slack-channel-bots credentials <persona>`, which you run in your own terminal, never into the chat. On a running server, the wizard explains how to confirm the pending change (see [Changing the configuration](#changing-the-configuration)).
+   Get an app configuration token at [Your Apps](https://api.slack.com/apps), under **Your App Configuration Tokens** → **Generate Token**, and let the coding agent create and configure each persona's Slack app from `slack-app-manifest.yml`, including its app and bot names. [Slack documents](https://docs.slack.dev/authentication/tokens/#configuration-tokens) this token as specific to one user and workspace, solely for the manifest APIs; it can manage that user's apps, including deleting them, and [expires after 12 hours with a refresh token for renewal](https://docs.slack.dev/app-manifests/configuring-apps-with-app-manifests/).
+
+   The wizard's [Slack app step](skills/setup-slack-channel-bots/SKILL.md#52-slack-app-create-name-avatar-install) gives a no-echo terminal command for the configuration and refresh token files (mode 600), then creates one app per persona; creating the app by hand stays available as the fallback. You still upload its avatar, **Install to Workspace** for the `xoxb-` token, generate the `connections:write` app-level `xapp-` token and invite the app to channels in Slack. The wizard writes the persona in `config.json`; you write its bot and app-level tokens with the wizard's [credentials command](skills/setup-slack-channel-bots/SKILL.md#credentials-command), `claude-slack-channel-bots credentials <persona>`, in your own terminal. Every token goes only into its terminal command, never into the chat. On a running server, the wizard explains how to confirm the pending change (see [Changing the configuration](#changing-the-configuration)).
 
    An existing app needs one manifest update and reinstall; follow [Update and reinstall an existing app](skills/setup-slack-channel-bots/SKILL.md#update-and-reinstall-an-existing-app) for its current-app verification and readback.
 
 4. **Or create your personas by hand:**
 
-   Skip this step if the wizard created them. Create one Slack app per persona from `slack-app-manifest.yml`. Write each app's tokens to its own credentials file, then list the personas in `config.json`. See [A first configuration](#a-first-configuration), and [Personas (config.json)](docs/configuration.md#personas-configjson) and [Credentials files](docs/configuration.md#credentials-files) for the full reference.
+   Skip this step if the wizard created them. For one Slack app per persona, prefer the configuration token and coding agent path above; otherwise use **Create New App** → **From a manifest** with `slack-app-manifest.yml` as the manual fallback. List the personas in `config.json` and write each app's tokens to its own credentials file with the terminal credentials command, never into the chat. See [A first configuration](#a-first-configuration), and [Personas (config.json)](docs/configuration.md#personas-configjson) and [Credentials files](docs/configuration.md#credentials-files) for the full reference.
 
-   For an existing app, add any missing `reaction_added` and `reaction_removed` bot events and the `mpim:read` bot scope, then reinstall it; before the receiving persona's app has the reaction-event subscriptions in place, that persona gets no notices for reactions by people or other apps, though other personas served by this CSCB server deliberately using `react` still bring notices. See [Migration](docs/migration.md#migration) for existing-app instructions and [Reaction Notices](docs/bots.md#reaction-notices) for behavior.
+   For an existing app, use [Update and reinstall an existing app](skills/setup-slack-channel-bots/SKILL.md#update-and-reinstall-an-existing-app) to add any missing `reaction_added` and `reaction_removed` bot events and the `mpim:read` bot scope, then reinstall it; before the receiving persona's app has the reaction-event subscriptions in place, that persona gets no notices for reactions by people or other apps, though other personas served by this CSCB server deliberately using `react` still bring notices. See [Migration](docs/migration.md#migration) for existing-app instructions and [Reaction Notices](docs/bots.md#reaction-notices) for behavior.
 
-5. **Start the server:**
-
-   ```sh
-   claude-slack-channel-bots start
-   ```
+5. **Start and verify:** once the postinstall file check, configuration, every Claude persona's explicit Agent Delivery choice and terminal-only credentials are complete, continue at step 4 of [Upgrading to per-Bot Agent Delivery](docs/migration.md#upgrading-to-per-bot-agent-delivery) for the first start and service checks.
 
 ---
 
@@ -50,7 +52,7 @@ Install [Bun](https://bun.sh) before installing CSCB. For installation problems,
 
 - [Bun](https://bun.sh) `>= 1.0.21` (agent-director minimum)
 - [Claude Code](https://claude.ai/code) 2.1.280 or later for the workers, installed and authenticated: CSCB's supported minimum and the version the fleet runs. The `claude` on the workers' `PATH` must be Claude Code's native binary or a wrapper that `exec`s it. See [Troubleshooting](docs/troubleshooting.md#troubleshooting) for launches that stay `pending`.
-- [`agent-director`](https://github.com/gabemahoney/agent-director) 0.12.0 or later, **installed system-wide**. Check it with `bun run install-check`; see [Checking your agent-director install](docs/agent-director.md#checking-your-agent-director-install). For an existing installation, follow [Migration](docs/migration.md#migration), including [Upgrading from 0.18.x](docs/migration.md#upgrading-from-018x) and the switch-over and rollback runbooks.
+- [`agent-director`](https://github.com/gabemahoney/agent-director) 0.19.0 or later, **installed system-wide**, for server start and Bot Launches; the bundled client is `agent-director@0.19.1`. Follow [Upgrading to per-Bot Agent Delivery](docs/migration.md#upgrading-to-per-bot-agent-delivery) for the current pair and [Downgrading to an earlier release](docs/migration.md#downgrading-to-an-earlier-release) for its way back. Only hosts needing 0.18.x schema preparation also use [Upgrading from 0.18.x](docs/migration.md#upgrading-from-018x). Check with `bun run install-check`; a pass with a note still refuses server start. See [Checking your agent-director install](docs/agent-director.md#checking-your-agent-director-install).
 - [tmux](https://github.com/tmux/tmux) 3.2 or later, with `remain-on-exit` off. agent-director runs it; CSCB starts no tmux process. agent-director does not depend on tmux's `base-index` or `pane-base-index`, so their values don't matter.
 - Slack workspace admin access (to create and configure one Slack app per persona)
 
@@ -80,6 +82,7 @@ Consult [agent-director's documentation](https://github.com/gabemahoney/agent-di
       "agent": "claude",
       "credentials_file": "~/.config/claude-slack-channel-bots/planner-credentials.json",
       "working_directory": "~/projects/alpha",
+      "agent_delivery": "typed",
       "channels": [
         { "id": "C0123456789", "delivery": "all" }
       ],
@@ -91,6 +94,7 @@ Consult [agent-director's documentation](https://github.com/gabemahoney/agent-di
 
 - `credentials_file` holds the persona's two Slack tokens. Write it with `claude-slack-channel-bots credentials planner` in your own terminal; it asks for the tokens and checks them with Slack.
 - `working_directory` must exist; the persona's Claude instance runs there.
+- `agent_delivery` is required on every Claude persona: choose `"typed"` or `"busy_send"`, with no default. Codex omits both `agent_delivery` and `busy_send_timing`. See [Agent Delivery](docs/configuration.md#personas-configjson) for their meanings.
 - `channels` is the shared list in both modes, each entry choosing `off`, `mentions`, `all` or `thread_hybrid`; see [Delivery values in both modes](docs/channel-modes.md#delivery-values-in-both-modes) for their meaning. Invite the persona's Slack app to each channel it should serve.
 - `permission_prompts` is where the persona's permission prompts and notices go: one of its channels, or `"dm"` with a `dm` section.
 
@@ -102,11 +106,11 @@ Replace the channel ID and paths with your own. [Configuration](docs/configurati
 
 | Command | What it does |
 |---|---|
-| `claude-slack-channel-bots start` | Starts the server in the background. It brings up each supported persona’s bot. |
+| `claude-slack-channel-bots start` | Starts the server in the background and brings up supported personas. |
 | `claude-slack-channel-bots stop` | Stops the server. The bots keep running and are picked up by the next start. |
-| `claude-slack-channel-bots stop --stop-bots` | Stops the server, then each bot, keeping its conversation for the next start. |
-| `claude-slack-channel-bots clean_restart --server` | Stops the server and its supported personas, then starts them again. Conversations resume unless a [confirmed next-launch change](docs/reload.md#when-next-launch-and-server-wide-changes-take-effect) starts a persona fresh. Run it from a terminal, not from a bot. |
-| `claude-slack-channel-bots clean_restart <bot> [<bot>…]` | Restarts only the named supported personas; the running server relaunches them. Naming the bot you run it from takes that bot down too, and the command with it; the server relaunches it. |
+| `claude-slack-channel-bots stop --stop-bots` | Stops the server, then all configured bots, including refused ones, keeping their conversations for the next start. |
+| `claude-slack-channel-bots clean_restart --server` | Restarts the server and supported bots. Conversations resume unless a [confirmed next-launch change](docs/reload.md#when-next-launch-and-server-wide-changes-take-effect) starts a persona fresh. Run it from a terminal, not from a bot. |
+| `claude-slack-channel-bots clean_restart <bot> [<bot>…]` | Restarts supported named bots; the running server relaunches them. Naming the bot you run it from takes that bot down too, and the command with it; the server relaunches it. |
 | `claude-slack-channel-bots credentials <persona>` | Writes one persona's credentials file from your terminal. |
 | `claude-slack-channel-bots clear-latch <persona>` | Ends one persona's hold once a human has fixed its cause. |
 
@@ -114,7 +118,7 @@ Replace the channel ID and paths with your own. [Configuration](docs/configurati
 
 Talk to a persona in its channels or, when its `dm.enabled` is `true`, by direct message. When its Claude instance needs a tool approved, an **Allow** / **Deny** prompt is posted to its destination, its `permission_prompts` (see [Permission Relay](docs/bots.md#permission-relay)).
 
-CSCB durably queues accepted messages and types them into the persona’s terminal. Delivery is ordered and at-least-once: the next item waits for transcript confirmation of the previous one, and an unconfirmed item may appear again. For retained input, see [delivery recovery](docs/troubleshooting.md#troubleshooting). The bot answers with `reply`; see [How a persona receives messages](docs/bots.md#how-a-persona-receives-messages).
+CSCB durably queues accepted messages for ordered, at-least-once delivery; an unconfirmed item may appear again. The bot answers with `reply`. See [How a persona receives messages](docs/bots.md#how-a-persona-receives-messages) for Typed and Busy Send delivery, and [delivery recovery](docs/troubleshooting.md#troubleshooting) for retained input.
 
 ### Changing the configuration
 

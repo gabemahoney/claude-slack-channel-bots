@@ -17,8 +17,9 @@
  * rename(2), shipped in agent-director v0.4.3).
  *
  * On any rejection — `ErrTemplateMalformed`, `ErrTemplateNameUnsafe`, any
- * other `AgentDirectorError`, or a non-typed throw — the boot install records
- * a fatal startup error and exits non-zero. The template is load-bearing.
+ * other `AgentDirectorError`, or a non-typed throw — either boot install
+ * records a fatal startup error naming its Template and exits non-zero.
+ * All installs must succeed before boot continues.
  *
  * Only the boot install writes the templates; a confirmed configuration
  * change never rewrites them. They carry no `agent_args`: every spawn passes
@@ -35,6 +36,7 @@ import {
   AgentDirectorError,
 } from './agent-director-errors.ts'
 import { getClient } from './agent-director-client.ts'
+import { deliveryLaunchFailureNameOf } from './ad-error-class.ts'
 import { CLAUDE_PROFILE, SUPPORTED_AGENTS, agentProfileFor, type AgentProfile } from './agent-profiles.ts'
 import { buildClaudeLaunchArgs, memoryReadAllowRuleForFolder } from './claude-launch-args.ts'
 export { MODEL_ARG_PREFIX, EFFORT_ARG_PREFIX } from './claude-launch-args.ts'
@@ -155,8 +157,7 @@ export function buildPersonaAgentArgs(
 }
 
 /**
- * Build the `MakeTemplateParams` for the slack-channel-bot template.
- * Exported for direct testing.
+ * Build one profile-owned boot template. Exported for direct testing.
  *
  * Its `allow` holds only the reply rule: each spawn passes its persona's
  * Memory-Read Rule as its own `allow` (`deriveMemoryReadAllowRule`), so the
@@ -165,9 +166,9 @@ export function buildPersonaAgentArgs(
  * (`buildPersonaAgentArgs`), and agent-director replaces the template's
  * wholesale.
  */
-export function buildTemplateParams(profile: AgentProfile = CLAUDE_PROFILE): MakeTemplateParams {
+export function buildTemplateParams(profile: AgentProfile = CLAUDE_PROFILE, variant = profile.templates[0]!): MakeTemplateParams {
   return {
-    name: profile.templateName,
+    ...variant,
     relay_mode: 'on',
     label: ['service=cscb'],
     ...(profile.templatePermissions.deny.length ? { deny: [...profile.templatePermissions.deny] } : {}),
@@ -194,6 +195,8 @@ export function buildTemplateParams(profile: AgentProfile = CLAUDE_PROFILE): Mak
  * agent-director log line.
  */
 function describeTemplateFailure(err: unknown): string {
+  const deliveryFailure = deliveryLaunchFailureNameOf(err)
+  if (deliveryFailure !== undefined) return deliveryFailure
   return err instanceof AgentDirectorError ? `${err.errName}: ${err.errDescription}` : untypedMessage(err)
 }
 
@@ -214,8 +217,11 @@ export async function installSlackChannelBotTemplate(
     makeTemplate: (p: MakeTemplateParams) => Promise<MakeTemplateResult>
   }
   let firstResult: MakeTemplateResult | undefined
-  for (const agent of SUPPORTED_AGENTS) {
-    const params = buildTemplateParams(agentProfileFor(agent))
+  const templates = SUPPORTED_AGENTS.flatMap(agent => {
+    const profile = agentProfileFor(agent)
+    return profile.templates.map(variant => buildTemplateParams(profile, variant))
+  })
+  for (const params of templates) {
     try {
       const result = await client.makeTemplate(params)
       firstResult ??= result

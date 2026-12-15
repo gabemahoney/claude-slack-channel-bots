@@ -141,7 +141,7 @@ emit_config() {
   "personas": [
     {
       "name": "${ALPHA}",
-      "agent": "claude",
+      "agent": "claude", "agent_delivery": "busy_send",
       "credentials_file": "${SCENARIO_ROOT}/credentials-alpha.json",
       "working_directory": "$1",
       "channels": [{ "id": "${A1}", "delivery": "${alpha_delivery}" }],
@@ -149,7 +149,7 @@ emit_config() {
     },
     {
       "name": "${BRAVO}",
-      "agent": "claude",
+      "agent": "claude", "agent_delivery": "busy_send",
       "credentials_file": "${SCENARIO_ROOT}/credentials-bravo.json",
       "working_directory": "${BRAVO_DIR}",
       "channels": [{ "id": "${B1}", "delivery": "all" }],

@@ -105,3 +105,7 @@ tests check identity and logical queue/Thread Memory contents, account for
 delivery consumption and require exact per-Bot text/receipt sessions. They never
 copy or re-accept historical work to make restoration pass. The partially
 confirmed 0.19.1 progression is current-release state, not another old fixture.
+
+## Contemporary merge adapter
+
+The frozen histories above remain byte-for-byte provenance. `withAgentUpgradeDelivery` adds `agent_delivery: "typed"` only to contemporary scratch config/source/applied copies consumed by the merged required-delivery loader, preserving each original Agent omission or declaration. Original evidence, journals, identities and hashes remain unchanged. This adapter is test setup, not evidence of a published bridge accepting both schemas or an operator migration procedure.

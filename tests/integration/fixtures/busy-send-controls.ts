@@ -9,6 +9,8 @@ import { spawnSync } from 'node:child_process'
 import { assertBusyFixtureResult } from './busy-result.ts'
 import { checkBusyPackedConsumer, checkBusyShimConsumer } from './busy-send-consumer-controls.ts'
 
+const sendMode = process.argv[2] ?? 'steer_turn'
+assert(sendMode === 'steer_turn' || sendMode === 'wait_turn', 'invalid control send mode')
 const root = mkdtempSync(join(tmpdir(), 'cscb-busy-controls-'))
 try {
   const shim = join(root, 'agent-director'), control = join(root, 'agent-director-busy-send.json')
@@ -19,7 +21,7 @@ try {
   chmodSync(shim, 0o755)
   const real = join(root, 'agent-director.real')
   writeFileSync(real, '#!/bin/bash\nprintf \'{"instance_id":"own","state":"waiting","busy_send":"covered"}\\n\'\n', { mode: 0o755 })
-  const configure = (value: object) => writeFileSync(control, JSON.stringify(value))
+  const configure = (value: object) => writeFileSync(control, JSON.stringify({ ...value, ...(sendMode === 'wait_turn' ? { send_mode: sendMode } : {}) }))
   function run(args: string[], code = 0): any {
     const result = spawnSync(shim, args, { encoding: 'utf8', timeout: 3000 })
     assert.equal(result.status, code, result.stderr)
@@ -31,7 +33,7 @@ try {
   assert.equal(run(['get', '--instance-id', 'other']).busy_send, 'covered')
   configure({ instance_id: 'own', busy_send: 'not_covered' })
   assert.equal(run(['get', '--instance-id', 'own']).busy_send, 'not_covered')
-  const request = ['send-keys', '--instance-id', 'own', '--text', 'exact\n🙂 bytes', '--send-mode', 'wait_turn',
+  const request = ['send-keys', '--instance-id', 'own', '--text', 'exact\n🙂 bytes', '--send-mode', sendMode,
     '--confirmed-delivery', '--caller-uuid', 'caller', '--delivery-request-id', 'request']
   configure({ instance_id: 'own', busy_send: 'covered', send: 'agent_not_covered' })
   const refusal = run(request, 1)
@@ -41,6 +43,17 @@ try {
   assert.equal(run(['get', '--instance-id', 'own']).busy_send, 'not_covered')
   configure({ instance_id: 'own', busy_send: 'covered' })
   assert.equal(run([...request, '--no-enter'], 1).err_name, 'ErrInvalidFlags')
+  const wrongMode = [...request]
+  wrongMode[wrongMode.indexOf('--send-mode') + 1] = sendMode === 'steer_turn' ? 'wait_turn' : 'steer_turn'
+  const wrong = spawnSync(shim, wrongMode, { encoding: 'utf8', timeout: 3000 })
+  assert.equal(wrong.status, 1)
+  assert.equal(wrong.stdout, '')
+  assert.match(wrong.stderr, /wrong busy-send timing/)
+  const beforeAdmission = JSON.parse(readFileSync(control, 'utf8'))
+  assert.equal(beforeAdmission.message_count ?? 0, 0)
+  assert.equal(Object.keys(beforeAdmission.pairs ?? {}).length, 0)
+  console.log(`recorded: wrong-mode refusal preserved empty custody (${sendMode})`)
+
   const held = run(request)
   assertBusyFixtureResult(held)
   assert.equal(held.class, 'held')
@@ -61,9 +74,9 @@ try {
     const incomplete = { ...final }; delete incomplete[field]
     assert.throws(() => assertBusyFixtureResult(incomplete), `accepted incomplete ${field}`)
   }
-  await checkBusyPackedConsumer(root, held, final)
+  await checkBusyPackedConsumer(root, held, final, sendMode)
   const incompleteFinal = { ...final }; delete incompleteFinal.launch_token
-  await assert.rejects(() => checkBusyPackedConsumer(root, held, incompleteFinal), /shim Final must pass the production journal validator/)
+  await assert.rejects(() => checkBusyPackedConsumer(root, held, incompleteFinal, sendMode), /shim Final must pass the production journal validator/)
   console.log('recorded: packed queue/engine accepts complete held/Final and rejects the pre-repair incomplete Final')
   configure({ instance_id: 'own', busy_send: 'covered', lookup: 'unknown' })
   assert.equal(run(request, 1).err_name, 'ErrInternal', 'unknown fault precedes admission')
@@ -74,7 +87,7 @@ try {
   assert.equal(run(changed, 1).err_details.reason, 'id_conflict')
   assert.equal(JSON.parse(readFileSync(control, 'utf8')).message_count, 1)
   const calls = readFileSync(join(root, 'agent-director-shim.log'), 'utf8').trimEnd().split('\n')
-  assert.equal(calls.length, 20)
+  assert.equal(calls.length, 21)
   assert(calls.every(line => line.startsWith('call\t')))
   console.log('recorded: busy-send shim controls passed (scope, absent/not_covered, fresh-get barrier, no raw keys, held/final/unknown, same-pair repeat, foreign pair and changed-byte controls)')
   // Covered waiting get rows, like legacy waiting rows, omit launch identity.
@@ -104,7 +117,7 @@ try {
     configure({ instance_id: 'own', busy_send: 'covered',
       send: mode === 'fallback' ? 'agent_not_covered' : 'held', lookup: mode.startsWith('unknown') ? mode : 'final' })
     writeFileSync(legacyRow.jsonl_path, '')
-    await checkBusyShimConsumer(root, mode, invoke)
+    await checkBusyShimConsumer(root, mode, invoke, sendMode)
   }
   console.log('recorded: actual shim get from a legacy waiting row reaches fallback, held/Final and unknown through the packed engine')
 } finally { rmSync(root, { recursive: true, force: true }) }

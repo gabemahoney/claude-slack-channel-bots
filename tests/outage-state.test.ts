@@ -41,8 +41,8 @@
 import { SERVER_POST_METADATA } from './test-helpers/server-post.ts'
 import { _resetRunningAgents, runningAgentOf, recordRunningAgentLaunch } from '../src/running-agent.ts'
 import { CLAUDE_PROFILE, CODEX_PROFILE } from '../src/agent-profiles.ts'
-import { personaInstanceId } from '../src/persona-identity.ts'
-import { cannedGetResult, cannedStatusResult } from './test-helpers/agent-director-stub.ts'
+import { personaInstanceId, renderPersonaRef } from '../src/persona-identity.ts'
+import { cannedGetResult, cannedStatusResult, STUB_INSTANCE_ID, STUB_TMUX_SOCKET_PATH, errCallTimeout, errConfigMalformed, errCwdNotADirectory, errCwdNotFound, errGeneric, errInstanceIdCollision, errInternal, errInvalidFlags, errSchemaMismatch, errSpawnNotFound, errSpawnNotResumable, errSystemInstallDisappeared, errTmuxCaptureFailed, errTmuxKillFailed, errTmuxNotAvailable, errTmuxNotAvailableDifferentServer, errTmuxSendKeys, errTmuxUnresponsive, errUnknownErrorName, errUnusableName, makeStubCallLog, makeStubClient, makeStubResolveSystemBinary, type StubCallLog, type StubClientOptions, unavailableForms } from './test-helpers/agent-director-stub.ts'
 import { describe, test, expect, beforeEach, afterEach, spyOn } from 'bun:test'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -72,6 +72,7 @@ import {
   reportAgentDirectorError,
   reportDeferredUnavailable,
   reportUnclassifiedAtSite,
+  setOutageEligibilityQuery,
   ALL_CLEAR_TEMPLATE,
   ONSET_TEMPLATES,
   outageNoticeFailedLine,
@@ -87,7 +88,6 @@ import {
   type OutageNoticeOptions,
 } from '../src/outage-state.ts'
 import { DIFFERENT_TMUX_SERVER_PHRASE } from '../src/ad-description-phrases.ts'
-import { renderPersonaRef } from '../src/persona-identity.ts'
 import { LIVENESS_LIVE } from '../src/liveness-reading.ts'
 import {
   AD_CALL_KILL_ROW_NOT_READ_LIVE,
@@ -112,36 +112,6 @@ import {
   type TmuxUnresponsiveSink,
 } from '../src/persona-episodes.ts'
 import {
-  STUB_INSTANCE_ID,
-  STUB_TMUX_SOCKET_PATH,
-  errCallTimeout,
-  errConfigMalformed,
-  errCwdNotADirectory,
-  errCwdNotFound,
-  errGeneric,
-  errInstanceIdCollision,
-  errInternal,
-  errInvalidFlags,
-  errSchemaMismatch,
-  errSpawnNotFound,
-  errSpawnNotResumable,
-  errSystemInstallDisappeared,
-  errTmuxCaptureFailed,
-  errTmuxKillFailed,
-  errTmuxNotAvailable,
-  errTmuxNotAvailableDifferentServer,
-  errTmuxSendKeys,
-  errTmuxUnresponsive,
-  errUnknownErrorName,
-  errUnusableName,
-  makeStubCallLog,
-  makeStubClient,
-  makeStubResolveSystemBinary,
-  type StubCallLog,
-  type StubClientOptions,
-  unavailableForms,
-} from './test-helpers/agent-director-stub.ts'
-import {
   UNAVAILABLE_RETRY_CAUSE_CONFIG,
   UNAVAILABLE_RETRY_CAUSE_ENVIRONMENT,
   UNAVAILABLE_RETRY_CAUSE_KILL_FAILED,
@@ -161,7 +131,7 @@ import { MAX_LOGGED_MESSAGE_LENGTH, describeThrownValue } from '../src/persona-c
 import { PHASE1_RUNBOOK_SECTION_TITLE, RECHECK_OUTCOME_NOT_RUNNING, RECHECK_OUTCOME_PASS, createAdVersionRecheck } from '../src/ad-version-gate.ts'
 import { UPGRADE_FORMS } from './test-helpers/upgrade-forms.ts'
 import { flat } from './test-helpers/markdown.ts'
-import { PHASE1_RC_VERSION } from './test-helpers/agent-director-versions.ts'
+import { AGENT_DELIVERY_VERSION } from './test-helpers/agent-director-versions.ts'
 import { createFakeClock } from './test-helpers/fake-clock.ts'
 import { lineParts } from './test-helpers/line-parts.ts'
 import { makeMultiPersonaConfig } from './test-helpers/persona-config.ts'
@@ -2934,7 +2904,7 @@ describe('the ad-config-malformed outage ()', () => {
     const recheckLog: string[] = []
     const recheck = createAdVersionRecheck({
       resolveSystemBinary: makeStubResolveSystemBinary(),
-      baselineVersion: PHASE1_RC_VERSION,
+      baselineVersion: AGENT_DELIVERY_VERSION,
       recordStartupError: (classLabel) => { records.push(classLabel) },
       stop: (exitCode) => { stops.push(exitCode) },
       log: (line) => { recheckLog.push(line) },
@@ -3245,6 +3215,31 @@ describe('UNCLASSIFIED is reported to the unclassified sink in P\'s attempt only
   function invalidFlagsStep(err: ReturnType<typeof errInvalidFlags>) {
     return classifyWithInvalidFlagsRecheck(err, async () => ({ kind: RECHECK_OUTCOME_NOT_RUNNING }))
   }
+
+  test.each(['refused', 'query throws'] as const)('the shared site entry suppresses %s persona reporting but still reports a supported peer', async refusal => {
+    const err = errInvalidFlags('resume')
+    const { classification } = await invalidFlagsStep(err)
+    const h = makeUnclassifiedHarness()
+    setOutageFlag(P1, 'tmux-unavailable')
+    const before = { flags: [...getOutageFlags(P1)], emissions: [...h.emissions] }
+    setOutageEligibilityQuery(key => {
+      if (key !== P1) return true
+      if (refusal === 'query throws') throw new Error('eligibility unavailable')
+      return false
+    })
+    try {
+      expect(await runIn('inside P\'s attempt', () => reportUnclassifiedAtSite(P1, err, 'resume', classification)))
+        .toEqual({ result: false, lastError: undefined })
+      expect([h.arms, h.reports, h.starts, h.ends, h.cleared]).toEqual([[], [], [], [], []])
+      expect({ flags: [...getOutageFlags(P1)], emissions: h.emissions }).toEqual(before)
+      expect(await runIn('inside Q\'s attempt', () => reportUnclassifiedAtSite(P2, err, 'resume', classification)))
+        .toEqual({ result: true, lastError: { verb: 'resume', causeKind: UNAVAILABLE_RETRY_CAUSE_UNCLASSIFIED, armed: true } })
+      expect(armsOf(h.arms, err)).toEqual([{ key: P2, kind: UNAVAILABLE_RETRY_CAUSE_UNCLASSIFIED, same: true }])
+      expect(h.reports).toEqual([{ key: P2, error: err, classification }])
+      expect({ flags: [...getOutageFlags(P1)], emissions: h.emissions }).toEqual(before)
+      assertNoLeak([h.emissions, h.starts, h.ends, h.cleared])
+    } finally { setOutageEligibilityQuery(undefined) }
+  })
 
   test.each([...CONTEXTS])('the site entry after the resume path\'s ErrInvalidFlags, %s: inside P\'s attempt it arms the UNCLASSIFIED cause and reports once with the step\'s classification (the wrapper reported and armed nothing); elsewhere nothing', async (context) => {
     const err = errInvalidFlags('resume')

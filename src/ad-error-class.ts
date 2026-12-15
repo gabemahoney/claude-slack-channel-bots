@@ -17,7 +17,8 @@
  *                   tmux session name" (`UNUSABLE_RECORDED_NAME_PHRASE`)
  *   CONFIG          ErrConfigMalformed
  *   ENVIRONMENT     ErrTmuxNotAvailable
- *   LAUNCH_FAILURE  ErrTmuxSessionCreate
+ *   LAUNCH_FAILURE  ErrTmuxSessionCreate, ErrDeliveryMissing,
+ *                   ErrDeliveryUnsupported
  *   STATE           ErrSpawnNotFound, ErrInstanceIdCollision,
  *                   ErrSpawnNotResumable, ErrSpawnNotInteractive,
  *                   ErrSpawnNotPausable, ErrNoSessionId, ErrJsonlMissing,
@@ -158,6 +159,8 @@ import {
   ErrCantSend,
   ErrCwdNotADirectory,
   ErrCwdNotFound,
+  ErrDeliveryMissing,
+  ErrDeliveryUnsupported,
   ErrInstanceIdCollision,
   ErrInvalidFlags,
   ErrJsonlMissing,
@@ -340,6 +343,18 @@ export const AD_ERROR_CLASSES = [
 /** One class label. */
 export type AdErrorClass = (typeof AD_ERROR_CLASSES)[number]
 
+/** Slack-safe delivery diagnosis. Never reflect an error's mutable name or message. */
+export type DeliveryStallErrorClass = AdErrorClass | 'TypeError' | 'RangeError' | 'Error' | 'unknown-error'
+export function deliveryStallErrorClassOf(error: unknown): DeliveryStallErrorClass {
+  if (isAgentDirectorError(error)) return classifyAdError(error).errorClass
+  try {
+    if (error instanceof TypeError) return 'TypeError'
+    if (error instanceof RangeError) return 'RangeError'
+    if (error instanceof Error) return 'Error'
+  } catch { /* hostile thrown values have no diagnostic authority */ }
+  return 'unknown-error'
+}
+
 // ---------------------------------------------------------------------------
 // Classes and names
 // ---------------------------------------------------------------------------
@@ -401,6 +416,8 @@ const CLASS_BY_ERROR_CLASS: ReadonlyArray<readonly [AdErrorConstructor, AdErrorC
   [ErrTmuxSessionConflict, AD_ERROR_CLASS_CONFLICT],
   [ErrTmuxNotAvailable, AD_ERROR_CLASS_ENVIRONMENT],
   [ErrTmuxSessionCreate, AD_ERROR_CLASS_LAUNCH_FAILURE],
+  [ErrDeliveryMissing, AD_ERROR_CLASS_LAUNCH_FAILURE],
+  [ErrDeliveryUnsupported, AD_ERROR_CLASS_LAUNCH_FAILURE],
   [ErrSpawnNotFound, AD_ERROR_CLASS_STATE],
   [ErrInstanceIdCollision, AD_ERROR_CLASS_STATE],
   [ErrSpawnNotResumable, AD_ERROR_CLASS_STATE],
@@ -529,13 +546,13 @@ export function submissionUnconfirmedFactsOf(error: unknown, step: AdInputStep):
   } catch { return unknown('malformed-details') }
 }
 
-/** Accept the installed client's native class or the pinned client's unknown
+/** Accept the installed client's native class or an explicit legacy unknown-name
  * envelope. Neither named base errors nor malformed policy facts grant retry.
  */
 export function cantSendDetailsOf(value: unknown): CantSendDetails | undefined {
   try {
     const legacy = isAdErrorInstance(value, ErrUnknownErrorName) && readProp(value, 'unknownName') === 'ErrCantSend'
-    const native = ErrCantSend !== undefined && isAdErrorInstance(value, ErrCantSend)
+    const native = isAdErrorInstance(value, ErrCantSend)
     if (!legacy && !native) return undefined
     const details = legacy ? readProp(readProp(value, 'envelope'), 'err_details') : readProp(value, 'errDetails')
     const reason = readProp(details, 'reason'), retry = readProp(details, 'retry_with')
@@ -713,6 +730,8 @@ export function describeAdErrorClassification(classification: AdErrorClassificat
  * throws.
  */
 export function describeAgentDirectorFailure(err: unknown): string {
+  const deliveryFailure = deliveryLaunchFailureNameOf(err)
+  if (deliveryFailure !== undefined) return deliveryFailure
   try {
     if (isAgentDirectorError(err) && isSafeIdentifier(err.errName)) {
       const message = describeLogMessage(err.errDescription)
@@ -722,6 +741,17 @@ export function describeAgentDirectorFailure(err: unknown): string {
     /* a throwing property read falls back to the generic describer */
   }
   return describeThrownValue(err)
+}
+
+/**
+ * Native Agent Delivery launch failures carry no value into diagnostics.
+ * Return the class's fixed name without reading its name, description or details.
+ * A base error or unknown-name envelope grants no native-class recognition.
+ */
+export function deliveryLaunchFailureNameOf(err: unknown): string | undefined {
+  if (isAdErrorInstance(err, ErrDeliveryMissing)) return 'ErrDeliveryMissing'
+  if (isAdErrorInstance(err, ErrDeliveryUnsupported)) return 'ErrDeliveryUnsupported'
+  return undefined
 }
 
 /**

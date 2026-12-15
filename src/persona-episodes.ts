@@ -359,6 +359,7 @@ import {
   UNAVAILABLE_RETRY_STOP_TMUX_UNAVAILABLE_CLEARED,
   UNAVAILABLE_RETRY_STOP_TMUX_UNRESPONSIVE_ENDED,
   UNAVAILABLE_RETRY_TERMINAL_STOPS,
+  runOutsideAttempts,
 } from './unavailable-retry.ts'
 
 /**
@@ -1383,7 +1384,7 @@ export function createTmuxUnresponsiveCondition(deps: TmuxUnresponsiveConditionD
       const opened = episodes.view(key, kind)
       if (opened === undefined) return false
       const { episode, startedAt } = opened
-      const cancel = armNeverEarlyWait(episodes.clock, startedAt, () => threshold() + 1, () => fireAlert(key, episode))
+      const cancel = runOutsideAttempts(() => armNeverEarlyWait(episodes.clock, startedAt, () => threshold() + 1, () => fireAlert(key, episode)))
       alerts.set(key, { episode, cancel })
       episodes.whenClosed(key, kind, () => cancelPendingAlert(key, episode))
       return true

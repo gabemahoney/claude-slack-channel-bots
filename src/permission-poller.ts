@@ -1052,7 +1052,9 @@ async function postWedgeWarning(
     return false
   }
   const emit = deps.emitTrail ?? defaultEmitTrail
-  const result = await attempt.post(persona, web, { text }, { surface: 'warning', onPosted })
+  if (!personaEligible(deps, persona.key)) return false
+  const result = await attempt.post(persona, web, { text }, { surface: 'warning', onPosted: () => { if (personaEligible(deps, persona.key)) onPosted?.() } })
+  if (!personaEligible(deps, persona.key)) return false
   if (result.outcome === 'refused' || result.outcome === 'cancelled') return false
   if (result.outcome === 'posted') {
     onPosted?.()
@@ -1191,6 +1193,10 @@ function reconcileWedgeStates(
   }
 }
 
+function personaEligible(deps: PollerDeps, key: string): boolean {
+  try { return deps.isPersonaEligible?.(key) ?? true } catch { return false }
+}
+
 async function runTick(deps: PollerDeps): Promise<void> {
   if (tickInFlight) {
     skippedTicks++
@@ -1271,7 +1277,7 @@ async function runTick(deps: PollerDeps): Promise<void> {
         // then is skipped exactly as a row naming no applied persona is.
         const reResolve = (): boolean => {
           const current = deps.getPersona(persona.key)
-          if (current && deps.isPersonaUp(current.key) && deps.isPersonaEligible?.(current.key) !== false) {
+          if (current && personaEligible(deps, current.key) && deps.isPersonaUp(current.key)) {
             persona = current
             return true
           }
@@ -1280,7 +1286,7 @@ async function runTick(deps: PollerDeps): Promise<void> {
           wedgeSkippedThisTick.add(row.instance_id)
           return false
         }
-        if (deps.isPersonaEligible?.(persona.key) === false) continue
+        if (!personaEligible(deps, persona.key)) continue
         if (!deps.isPersonaUp(persona.key)) {
           // no get, no prompt, no wedge tick for a persona that is
           // not up; its requests stay open, so hold its live entries and wedge
@@ -1313,6 +1319,7 @@ async function runTick(deps: PollerDeps): Promise<void> {
             client.get({ instance_id: row.instance_id })
           )) as unknown as GetResultWithPermissionRequests
         } catch (err) {
+          if (!reResolve()) continue
           // ErrSpawnNotFound is a POSITIVE observation the spawn is gone — it left
           // check_permission, so let reconcileWedgeStates re-arm it (do NOT
           // exempt). Every other error is a transient read failure: exempt the
@@ -1340,7 +1347,7 @@ async function runTick(deps: PollerDeps): Promise<void> {
           // tracked prompts and wedge state from false reconciliation.
           emitRowDecision(deps, 'non_conforming_skipped', row.instance_id, undefined)
           if (!reResolve()) continue
-        if (got.permission_requests === null || got.permission_requests === undefined) continue
+          if (got.permission_requests === null || got.permission_requests === undefined) continue
         }
 
         // F4: an EMPTY (but conforming) array is a spawn sitting in
@@ -1352,6 +1359,7 @@ async function runTick(deps: PollerDeps): Promise<void> {
           if (!reResolve()) continue
           wedgeObservedEmpty.add(row.instance_id)
           await observeWedgeCandidate(deps, row.instance_id, persona)
+          if (!reResolve()) continue
         }
 
         // A main Stop may leave a background subagent's request awaiting an
@@ -1377,7 +1385,9 @@ async function runTick(deps: PollerDeps): Promise<void> {
             hasOpenRequests: permissions.length > 0,
           })
         }
+        if (!reResolve()) continue
         for (const perm of permissions) {
+          if (!reResolve()) break
           const key = makeCompositeKey(row.instance_id, perm.request_token)
           if (seenComposite.has(key)) continue
           seenComposite.add(key)
@@ -1387,7 +1397,9 @@ async function runTick(deps: PollerDeps): Promise<void> {
           try {
             const tracked = livePermissions.get(key)
             if (tracked && perm.delivery === 'fallen_back' && !tracked.relayFallbackShown) {
-              tracked.relayFallbackShown = await renderClosureUpdate(deps, tracked, 'relay_fallen_back')
+              const rendered = await renderClosureUpdate(deps, tracked, 'relay_fallen_back')
+              if (!isCurrentPermission(deps, tracked)) break
+              tracked.relayFallbackShown = rendered
             }
             if (tracked) {
               emitRowDecision(deps, 'already_tracked', row.instance_id, perm.request_token)
@@ -1427,12 +1439,13 @@ async function runTick(deps: PollerDeps): Promise<void> {
     // held even when its spawn was not listed this tick.
     const isHeld = (personaKey: string) => isHeldForNotUpPersona(deps, personaKey)
     reconcileWedgeStates(wedgeObservedEmpty, wedgeSkippedThisTick, isHeld)
-    forgetUnobservedUnposted(seenComposite, wedgeSkippedThisTick)
+    forgetUnobservedUnposted(deps, seenComposite, wedgeSkippedThisTick)
 
     // newly-closed reconciliation. Collect first, then reconcile —
     // avoids mutating the map while iterating it.
     const closedEntries: LivePermission[] = []
     for (const [key, entry] of livePermissions) {
+      if (!personaEligible(deps, entry.personaKey)) continue
       // Discovered copies require reconciliation only while their persona
       // remains applied. Never retain an unrenderable removed-persona orphan.
       // Legacy singleton rows keep their existing not-applied protection.
@@ -1484,7 +1497,9 @@ async function runTick(deps: PollerDeps): Promise<void> {
         if (info.delivery === 'not_confirmed') continue
         if (info.delivery === 'fallen_back' && (info.pane_answer === 'none' || info.pane_answer === 'intent')) {
           if (!entry.relayFallbackShown) {
-            entry.relayFallbackShown = await renderClosureUpdate(deps, entry, 'relay_fallen_back')
+            const rendered = await renderClosureUpdate(deps, entry, 'relay_fallen_back')
+            if (!isCurrentPermission(deps, entry)) continue
+            entry.relayFallbackShown = rendered
           }
           continue
         }
@@ -1533,7 +1548,7 @@ function noteNotUpSkip(deps: PollerDeps, persona: Pick<Persona, 'name' | 'key'>)
  * opened when it is. A persona no longer applied is not held.
  */
 function isHeldForNotUpPersona(deps: PollerDeps, personaKey: string): boolean {
-  if (deps.isPersonaEligible?.(personaKey) === false) return true
+  if (!personaEligible(deps, personaKey)) return true
   const persona = deps.getPersona(personaKey)
   if (!persona || deps.isPersonaUp(personaKey)) return false
   noteNotUpSkip(deps, persona)
@@ -1543,6 +1558,7 @@ function isHeldForNotUpPersona(deps: PollerDeps, personaKey: string): boolean {
 /** Close the skip episode of every persona that is up again (or no longer applied), logging its end line once. */
 function endNotUpSkips(deps: PollerDeps): void {
   for (const key of [...notUpSkipping]) {
+    if (!personaEligible(deps, key)) continue
     const persona = deps.getPersona(key)
     if (persona && !deps.isPersonaUp(key)) continue
     notUpSkipping.delete(key)
@@ -1577,6 +1593,7 @@ function resolveRowPersona(deps: PollerDeps, row: ListRow): RowPersona {
     return { kind: 'no_label' }
   }
   const persona = deps.getPersona(key)
+  if (!personaEligible(deps, key)) return { kind: 'not_applied' }
   if (!persona) {
     logRowNotApplied(deps, row, key)
     return { kind: 'not_applied' }
@@ -1630,12 +1647,12 @@ function logFailureOnce(deps: PollerDeps, record: Set<string>, compositeKey: str
  * tracked (its prompt's trail event threw, or its closing threw) is kept; a
  * closing-failure record is forgotten when its entry is dropped.
  */
-function forgetUnobservedUnposted(seenComposite: Set<string>, skippedThisTick: Set<string>): void {
+function forgetUnobservedUnposted(deps: PollerDeps, seenComposite: Set<string>, skippedThisTick: Set<string>): void {
   for (const record of perRequestRecords()) {
     for (const compositeKey of [...record.keys()]) {
       if (seenComposite.has(compositeKey) || livePermissions.has(compositeKey)) continue
       const instanceId = compositeKey.slice(0, compositeKey.indexOf('\x00'))
-      if (skippedThisTick.has(instanceId)) continue
+      if (skippedThisTick.has(instanceId) || (instanceId.startsWith('cscb_') && !personaEligible(deps, instanceId.slice('cscb_'.length)))) continue
       record.delete(compositeKey)
     }
   }
@@ -1670,6 +1687,7 @@ async function dispatchPermissionPrompt(
   if (permission.decision !== null && permission.delivery === 'delivered') return
   const rejection = payloadRejections.get(compositeKey)
   if (rejection?.stage === 'skipped' || postedWithoutTs.has(compositeKey)) return
+  if (!personaEligible(deps, persona.key)) return
   const ref = renderPersonaRef(persona.name, persona.key)
   const destinations = destinationsFor(deps)
   const refusal = destinations.refusalOf(persona)
@@ -1823,7 +1841,8 @@ async function postPermissionPrompt(
   const compositeKey = makeCompositeKey(row.instance_id, permission.request_token)
   // A configuration swap alone retains the legacy returned singleton;
   // actual forget/teardown or reset invalidates this registration.
-  const isCurrent = permissionPromptRegistrationGuard(persona.key)
+  const registrationCurrent = permissionPromptRegistrationGuard(persona.key)
+  const isCurrent = () => registrationCurrent() && personaEligible(deps, persona.key)
   let registered = false
   // Registered at the success response despite join bookkeeping faults and
   // before hold or trail bookkeeping, so a posted prompt stays answerable and is never posted again.
@@ -1993,7 +2012,7 @@ function buildVerdictRendering(tag: VerdictTag): { text: string; blocks: unknown
 
 /** A forgotten/replaced entry cannot render or drop a later life's state. */
 function isCurrentPermission(deps: PollerDeps, entry: LivePermission): boolean {
-  return livePermissions.get(makeCompositeKey(entry.instanceId, entry.requestToken)) === entry &&
+  return personaEligible(deps, entry.personaKey) && livePermissions.get(makeCompositeKey(entry.instanceId, entry.requestToken)) === entry &&
     (!entry.reconcileCopies || deps.getPersona(entry.personaKey) !== undefined)
 }
 

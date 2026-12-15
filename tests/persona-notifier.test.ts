@@ -1,5 +1,5 @@
-import { isRefusedPersona } from '../src/config.ts'
-import { requireSupportedPersona } from './test-helpers/persona-config.ts'
+import { isRefusedPersona, DM_DESTINATION, type Persona } from '../src/config.ts'
+import { requireSupportedPersona, makeMultiPersonaConfig, makeStandInPersonaConfig } from './test-helpers/persona-config.ts'
 /**
  * persona-notifier.test.ts — Per-persona server notices.
  *
@@ -76,7 +76,6 @@ import { join } from 'node:path'
 import type { WebClient } from '@slack/web-api'
 import ts from 'typescript'
 
-import { DM_DESTINATION, type Persona } from '../src/config.ts'
 import { LATCH_CASE_LEFTOVER, conflictNoticeText } from '../src/conflict-latch.ts'
 import { PERSONA_KILL_SURVIVOR_LABEL } from '../src/kill-failure-alert.ts'
 import type { OutageClass } from '../src/outage-state.ts'
@@ -110,7 +109,6 @@ import type { ThreadMemoryEvent } from '../src/thread-memory.ts'
 import { personaKey, renderPersonaRef } from '../src/persona-identity.ts'
 import { escapeSlackControlCharacters, unescapeSlackControlCharacters } from '../src/slack-text-escape.ts'
 import { createFakeClock } from './test-helpers/fake-clock.ts'
-import { makeMultiPersonaConfig, makeStandInPersonaConfig } from './test-helpers/persona-config.ts'
 import { makeNotifierHarness, teardownNoticeEntry, teardownNoticeLine, type NotifierHarness } from './test-helpers/persona-notifier.ts'
 import { asWebClient, makeDeferredWebApiCall, stubOpenedDmId, type SettledWebApiOutcome, type WebApiOutcome } from './test-helpers/slack-stub.ts'
 import { holdOwnPostReady, makeOwnPostHarness, makeRecordingOwnPostObserver } from './test-helpers/own-post.ts'

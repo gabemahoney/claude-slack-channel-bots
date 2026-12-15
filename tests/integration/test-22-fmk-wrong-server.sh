@@ -330,7 +330,7 @@ write_config << EOF
   "personas": [
     {
       "name": "${PERSONA_NAME}",
-      "agent": "claude",
+      "agent": "claude", "agent_delivery": "busy_send",
       "credentials_file": "${CREDS}/wrong.json",
       "working_directory": "${WORK}",
       "claude_config_dir": "${CONFIG_DIR}",
@@ -572,6 +572,7 @@ n="$(cscb_ad_count_between "${MARK_LATCH}" - spawn)"
 stop_server --stop-bots
 stop_tracked_pid "${SLACK_STUB_PID}" 10 "${STEP}: the Slack stub did not exit on SIGTERM"
 
+assert_paired_boot_templates
 assert_no_server_tmux
 assert_no_cscb_include_finished
 assert_no_cscb_delete

@@ -1,0 +1,63 @@
+{
+  "channel_mode": "strict",
+  "resume_enabled": true,
+  "stop_hook_bootstrap": false,
+  "personas": [
+    {
+      "name": "alpha",
+      "credentials_file": "~/alpha/credentials.json",
+      "working_directory": "~/alpha/work",
+      "claude_config_dir": "~/.claude",
+      "channels": [
+        {
+          "id": "C0R195ALPHA",
+          "delivery": "all"
+        }
+      ],
+      "permission_prompts": "C0R195ALPHA",
+      "dm": {
+        "enabled": false
+      },
+      "agent_delivery": "typed"
+    },
+    {
+      "name": "bravo",
+      "credentials_file": "~/bravo/credentials.json",
+      "working_directory": "~/bravo/work",
+      "claude_config_dir": "~/.claude",
+      "channels": [
+        {
+          "id": "C0R195BRAVO",
+          "delivery": "all"
+        }
+      ],
+      "permission_prompts": "C0R195BRAVO",
+      "dm": {
+        "enabled": false
+      },
+      "agent_delivery": "busy_send",
+      "model": "opus",
+      "effort": "high",
+      "busy_send_timing": "after_turn"
+    },
+    {
+      "name": "charlie",
+      "credentials_file": "~/charlie/credentials.json",
+      "working_directory": "~/charlie/work",
+      "claude_config_dir": "~/.claude",
+      "channels": [
+        {
+          "id": "C0R195CHARLIE",
+          "delivery": "all"
+        }
+      ],
+      "permission_prompts": "C0R195CHARLIE",
+      "dm": {
+        "enabled": false
+      },
+      "agent_delivery": "busy_send",
+      "busy_send_timing": "next_step",
+      "reaction_notices": false
+    }
+  ]
+}

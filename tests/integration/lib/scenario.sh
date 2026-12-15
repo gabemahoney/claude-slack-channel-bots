@@ -1500,6 +1500,9 @@ SCENARIO_STOP_WAIT_S=15
 # Bound on the CLI's `stop` itself, in seconds (as the trap's stop).
 SCENARIO_STOP_CLI_S=90
 
+# Bound on the burst-shard broker client, in seconds.
+SCENARIO_START_CLI_S=90
+
 # Lines of each server.log the trap prints when the script failed.
 SCENARIO_LOG_TAIL_LINES=40
 
@@ -1584,10 +1587,13 @@ SCENARIO_MCP_SERVER_NAME=slack-channel-router
 
 # The closing assertions every fmk script ends with.
 SCENARIO_CLOSING_ASSERTIONS=(assert_no_server_tmux assert_no_cscb_include_finished assert_no_cscb_delete)
-# D1 drives the delivery modules without a CSCB server. Only these exact
-# entrypoints use its independent positive controls; all others keep the
-# server-backed assertions above.
+# These exact entrypoints have no CSCB server. Tests 43 and 107 use their
+# recorded teardown caller; D1 uses its delivery controls. All others keep
+# the server-backed assertions above.
 case "${TEST_NAME}" in
+    test-43-fmk-displayed-legacy | test-107-fmk-real-legacy-input)
+        SCENARIO_CLOSING_ASSERTIONS=(assert_no_server_tmux assert_legacy_teardown_no_finished assert_no_cscb_delete)
+        ;;
     test-41-fmk-real-codex | test-111-fmk-real-codex-ai-ac11 | test-112-fmk-real-codex-ai-ac12 | test-115-fmk-real-codex-ai-ac15 | test-120-fmk-real-codex-ai-ac20 | test-206-fmk-real-codex-ai-ac106)
         SCENARIO_CLOSING_ASSERTIONS=(assert_codex_d1_safety)
         ;;
@@ -2412,7 +2418,7 @@ run_start() {
     fi
     set +e
     if [[ -p /run/cscb-burst-driver-server/requests ]]; then
-        env "${env_args[@]}" bash "${SCENARIO_FIXTURES}/server-start.sh" start > "${START_OUT}" 2>&1
+        timeout -k 10 "${SCENARIO_START_CLI_S}" env "${env_args[@]}" bash "${SCENARIO_FIXTURES}/server-start.sh" start > "${START_OUT}" 2>&1
     else
         (cd "${SCENARIO_REPO}" && _scenario_cscb_exec start env "${env_args[@]}" "${SCENARIO_CLI}" start) > "${START_OUT}" 2>&1
     fi
@@ -2432,6 +2438,9 @@ start_server() {
     run_start "$@"
     if [[ "${START_RC}" -ne 0 ]]; then
         cat "${START_OUT}" >&2
+        if [[ "${START_RC}" -eq 124 || "${START_RC}" -eq 137 ]]; then
+            fail "start in ${SLACK_STATE_DIR} did not finish within ${SCENARIO_START_CLI_S}s"
+        fi
         fail "start in ${SLACK_STATE_DIR} exited ${START_RC}"
     fi
     # `start` returns once the daemon wrote its PID file (it is then
@@ -2559,7 +2568,7 @@ _scenario_cscb_exec() {
 # cannot be written.
 _scenario_note_servers() {
     [[ "${SCENARIO_FMK}" == 1 && -n "${_SCENARIO_REAL_CSCB_RECORD:-}" ]] || return 0
-    local dirs=(${_SCENARIO_STATE_DIRS[@]+"${_SCENARIO_STATE_DIRS[@]}"}) dir pid st argv=()
+    local dirs=(${_SCENARIO_STATE_DIRS[@]+"${_SCENARIO_STATE_DIRS[@]}"}) dir pid st line argv=()
     [[ -n "${SLACK_STATE_DIR:-}" ]] && dirs+=("${SLACK_STATE_DIR}")
     for dir in ${dirs[@]+"${dirs[@]}"}; do
         [[ -f "${dir}/server.pid" ]] || continue
@@ -2573,6 +2582,9 @@ _scenario_note_servers() {
         mapfile -d '' -t argv 2> /dev/null < "/proc/${pid}/cmdline" || true
         _scenario_record_proc server "${pid}" "${st}" "$(_scenario_start_epoch "${st}")" \
             ${argv[@]+"${argv[@]}"} || return 1
+        # Bind passive server-log evidence to this exact server lifetime.
+        printf -v line 'state\t%s\t%s\t%s' "${pid}" "${st}" "${dir}"
+        _scenario_record_append "${line}" || return 1
     done
     return 0
 }
@@ -2655,6 +2667,13 @@ tmux_shim_mode() {
     local mode="${1:-}" delay="${2:-}" m known=0
     local t text
     [[ "${SCENARIO_FMK}" == 1 ]] || fail "tmux_shim_mode: the tmux shim is for fmk scripts only"
+    if [[ "${mode}" == slow-create && "${3:-}" == --targets ]]; then
+        (( $# == 4 )) && [[ -n "$4" && "$4" != *[[:cntrl:]]* \
+            && "${delay}" =~ ^[0-9]+([.][0-9]+)?$ ]] || fail 'tmux_shim_mode: invalid private slow-create target'
+        # Publish mode, delay and exact new-session target as one version.
+        printf 'slow-create %s\n%s\n' "${delay}" "$4" | write_file "${SCENARIO_TMUX_SHIM_MODE_FILE}"
+        return 0
+    fi
     # fail-kill's target list (a harness addition): `fail-kill --targets <target>...`, one target per line after
     # the mode line.
     if [[ "${delay}" == --targets ]]; then
@@ -3091,6 +3110,12 @@ install_ad_release() {
     printf '%s  %s\n' "${admin_digest}" "${SCENARIO_AD_ROOT}/admin/agent-director-admin.real" \
         | sha256sum --check --status || fail "${step}: installed admin digest mismatch"
     SCENARIO_INSTALLED_AD_RECORD="${SCENARIO_RELEASE_RECORD}"
+    # Historical fixtures keep their original argv. Modern fixture-origin
+    # launches choose Typed explicitly; this is no production default.
+    SCENARIO_CLAUDE_DELIVERY_ARGS=()
+    if ad_release_at_least "$(bun "${SCENARIO_FIXTURES}/fmk-texts.ts" AGENT_DELIVERY_FLOOR_VERSION)"; then
+        SCENARIO_CLAUDE_DELIVERY_ARGS=(--delivery typed)
+    fi
 }
 
 # Deliberate pre-0.12 contract: old installs use the old layout, flags and
@@ -4250,7 +4275,7 @@ _scenario_ad_settings_value() {
 
 # Deliberate pre-0.12 contract: settings live beside the real old binary until migration.
 write_ad_settings() {
-    local step="write_ad_settings $*" pause="" have_pause=0 pairs=() state_pairs=() seen=" " key value path dir real_root real_dir content
+    local step="write_ad_settings $*" pause="" have_pause=0 pairs=() state_pairs=() seen=" " key value path dir real_root real_dir content settle_max
     require_ci_image "${step}"
     require_scenario_home "${step}"
     [[ "${SCENARIO_FMK}" == 1 ]] || fail "${step}: the scenario HOME's agent-director settings are for fmk scripts only"
@@ -4261,11 +4286,20 @@ write_ad_settings() {
                 key="${2%%=*}"
                 value="${2#*=}"
                 case "${key}" in
-                    needs_intelligence_timeout_seconds | idle_screen_timeout_seconds) ;;
+                    needs_intelligence_timeout_seconds | idle_screen_timeout_seconds)
+                        [[ "${value}" =~ ^[1-9][0-9]{0,9}$ ]] && (( value <= 9223372036 )) \
+                            || fail "${step}: state timeout must be an integer from 1 to 9223372036 seconds"
+                        ;;
+                    settle_ms)
+                        # Test 26 alone opts in; keep the shared harness default
+                        # and the AD release-gate filter configuration unchanged.
+                        settle_max="$(bun "${SCENARIO_FIXTURES}/fmk-texts.ts" AD_STATE_SETTLE_MAX_MS)" \
+                            || fail "${step}: cannot read AD_STATE_SETTLE_MAX_MS"
+                        [[ "${settle_max}" =~ ^[1-9][0-9]{0,8}$ && "${value}" =~ ^(0|[1-9][0-9]{0,8})$ ]] && (( value <= settle_max )) \
+                            || fail "${step}: settle_ms must be integer milliseconds within AD_STATE_SETTLE_MAX_MS"
+                        ;;
                     *) fail "${step}: unsupported state timeout key" ;;
                 esac
-                [[ "${value}" =~ ^[1-9][0-9]{0,9}$ ]] && (( value <= 9223372036 )) \
-                    || fail "${step}: state timeout must be an integer from 1 to 9223372036 seconds"
                 [[ "${seen}" != *" state:${key} "* ]] || fail "${step}: state timeout ${key} is given twice"
                 seen+=" state:${key} "
                 state_pairs+=("${key} = ${value}")
@@ -5132,11 +5166,13 @@ _scenario_to_us() {
 # An entry's window runs from its `from` time to the earliest `gone` time of
 # the same PID and start time.
 _scenario_record_load() {
-    local file="$1" lines=() line kind a b c d key i=0
+    local file="$1" lines=() line kind a b c d words key i=0
     local -A gone=()
     _SR_ROLE=()
     _SR_FROM=()
     _SR_UNTIL=()
+    _SR_ARGV=()
+    _SR_START=()
     declare -gA _SR_BY_PID=()
     [[ -f "${file}" ]] || return 0
     mapfile -t lines < "${file}"
@@ -5149,11 +5185,13 @@ _scenario_record_load() {
         fi
     done
     for line in ${lines[@]+"${lines[@]}"}; do
-        IFS=$'\t' read -r kind a b c d _ <<< "${line}"
+        IFS=$'\t' read -r kind a b c d words <<< "${line}"
         [[ "${kind}" == proc && "${b}" =~ ^[0-9]+$ ]] && _scenario_to_us "${d}" || continue
         _SR_ROLE[i]="${a}"
         _SR_FROM[i]="${_SCENARIO_US}"
         _SR_UNTIL[i]="${gone[${b}:${c}]:-}"
+        _SR_ARGV[i]="${words}"
+        _SR_START[i]="${c}"
         _SR_BY_PID["${b}"]+=" ${i}"
         i=$(( i + 1 ))
     done
@@ -5418,7 +5456,9 @@ assert_no_cscb_include_finished() {
     for i in "${!lines[@]}"; do
         _scenario_split_line "${lines[i]}"
         [[ "${_L_KIND}" == call ]] || continue
-        if _scenario_role_at "${_L_PPID}" "${_L_US}" && [[ "${_SCENARIO_ROLE}" == server ]]; then
+        if [[ ( "${TEST_NAME:-}" == test-43-fmk-displayed-legacy || "${TEST_NAME:-}" == test-107-fmk-real-legacy-input ) && "${_SCENARIO_INCLUDE_FINISHED_CONTROL:-server}" == legacy-teardown ]]; then
+            if _scenario_legacy_stop_parent "${_L_PPID}" "${_L_US}"; then control=1; fi
+        elif _scenario_role_at "${_L_PPID}" "${_L_US}" && [[ "${_SCENARIO_ROLE}" == server ]]; then
             control=1
         fi
         _scenario_decode_words
@@ -5434,9 +5474,36 @@ assert_no_cscb_include_finished() {
     done
     (( ${#bad[@]} == 0 )) \
         || _scenario_offending "${step}" "${SCENARIO_AD_SHIM_LOG}" "run a finished-row kill (kill-finished, or kill with --include-finished) from a parent other than the scenario's own shell or a subshell of it" "${bad[@]}"
-    (( control )) \
-        || fail "${step}: positive control: no invocation in ${SCENARIO_AD_SHIM_LOG} (${#lines[@]} line(s)) has a bot server the scenario started as its parent (its version probe), so the shim's log shows no call CSCB made"
+    if (( ! control )); then
+        if [[ ( "${TEST_NAME:-}" == test-43-fmk-displayed-legacy || "${TEST_NAME:-}" == test-107-fmk-real-legacy-input ) && "${_SCENARIO_INCLUDE_FINISHED_CONTROL:-server}" == legacy-teardown ]]; then
+            fail "${step}: positive control: no invocation in ${SCENARIO_AD_SHIM_LOG} has the recorded CSCB stop --stop-bots process as its parent"
+        fi
+        fail "${step}: positive control: no invocation in ${SCENARIO_AD_SHIM_LOG} (${#lines[@]} line(s)) has a bot server the scenario started as its parent (its version probe), so the shim's log shows no call CSCB made"
+    fi
     _scenario_closing_ran "${step}"
+}
+
+# Tests 43 and 107 have no serving startup. Their control is an actual shim call
+# from the exact stop --stop-bots invocation recorded by cscb_run.
+_scenario_legacy_stop_parent() {
+    local pid="$1" us="$2" i argv=()
+    for i in ${_SR_BY_PID[${pid}]:-}; do
+        [[ "${_SR_ROLE[i]}" == run ]] || continue
+        (( us >= _SR_FROM[i] )) || continue
+        [[ -z "${_SR_UNTIL[i]}" ]] || (( us <= _SR_UNTIL[i] )) || continue
+        _scenario_eval_words argv "${_SR_ARGV[i]}" || continue
+        if (( ${#argv[@]} == 3 )) && [[ "${argv[0]}" == "${SCENARIO_CLI}" && "${argv[1]}" == stop && "${argv[2]}" == --stop-bots ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+assert_legacy_teardown_no_finished() {
+    [[ "${TEST_NAME}" == test-43-fmk-displayed-legacy || "${TEST_NAME}" == test-107-fmk-real-legacy-input ]] || fail 'legacy teardown control is only for test-43 and test-107'
+    local _SCENARIO_INCLUDE_FINISHED_CONTROL=legacy-teardown
+    assert_no_cscb_include_finished
+    _scenario_closing_ran assert_legacy_teardown_no_finished
 }
 
 assert_no_cscb_delete() {
@@ -5853,6 +5920,171 @@ _scenario_log_mark() {
 
 ad_shim_mark() {
     _scenario_log_mark ad_shim_mark "${SCENARIO_AD_SHIM_LOG}"
+}
+
+# Resolve a call to exactly one recorded server lifetime and its state binding.
+# Shim-call and process-record times both have us precision; reload ordering
+# is established separately by positions in the SAME shim log, never log time.
+_scenario_template_life() {
+    local parent="$1" us="$2" i kind pid st dir life=''
+    _SCENARIO_TEMPLATE_LIFE=''
+    _SCENARIO_TEMPLATE_STATE=''
+    for i in ${_SR_BY_PID[${parent}]:-}; do
+        [[ "${_SR_ROLE[i]}" == server ]] || continue
+        (( us >= _SR_FROM[i] )) || continue
+        [[ -z "${_SR_UNTIL[i]}" ]] || (( us <= _SR_UNTIL[i] )) || continue
+        life="${parent}:${_SR_START[i]}"
+        [[ -z "${_SCENARIO_TEMPLATE_LIFE}" || "${_SCENARIO_TEMPLATE_LIFE}" == "${life}" ]] || return 1
+        _SCENARIO_TEMPLATE_LIFE="${life}"
+    done
+    [[ -n "${_SCENARIO_TEMPLATE_LIFE}" ]] || return 1
+    while IFS=$'\t' read -r kind pid st dir; do
+        [[ "${kind}" == state && "${pid}:${st}" == "${_SCENARIO_TEMPLATE_LIFE}" ]] || continue
+        [[ -z "${_SCENARIO_TEMPLATE_STATE}" || "${_SCENARIO_TEMPLATE_STATE}" == "${dir}" ]] || return 1
+        _SCENARIO_TEMPLATE_STATE="${dir}"
+    done < "${SCENARIO_CSCB_RECORD}"
+    [[ -n "${_SCENARIO_TEMPLATE_STATE}" ]]
+}
+
+# Confirmation cuts alone join the shim's data-inode lock (the writer uses
+# flock -x 9 on its append descriptor). Read through that locked descriptor;
+# an incomplete final record can never become part of a later reload window.
+_scenario_reload_mark() {
+    [[ "${SCENARIO_FMK}" == 1 ]] || return 1
+    (
+        flock -s 9 || exit 1
+        [[ "${SCENARIO_AD_SHIM_LOG}" -ef /dev/fd/9 ]] || exit 1
+        python3 -I -c 'import sys
+count = 0
+last = b""
+for block in iter(lambda: sys.stdin.buffer.read(65536), b""):
+    count += block.count(b"\n")
+    last = block[-1:]
+if last and last != b"\n":
+    sys.exit(1)
+print(count)
+' <&9 || exit 1
+        [[ "${SCENARIO_AD_SHIM_LOG}" -ef /dev/fd/9 ]] || exit 1
+    ) 9< "${SCENARIO_AD_SHIM_LOG}"
+}
+
+# Confirm one pending file, retaining passive line-count cuts in the AD shim
+# log immediately before rename and after the supplied completion observer.
+# The observer is the caller's existing wait, with its existing bound. Require
+# one new applied completion in this state and the same live server throughout.
+confirm_reload_with_marks() {
+    local step="$1" config="$2" pid st life before after applied baseline line
+    shift 2
+    require_scenario_home confirm_reload_with_marks
+    [[ "${config}" == "${SLACK_STATE_DIR}/config.json" && $# -gt 0 ]] || fail "${step}: invalid reload confirmation"
+    _scenario_query_prep confirm_reload_with_marks
+    pid="$(server_pid)"
+    st="$(_scenario_proc_starttime "${pid}")"
+    [[ "${pid}" =~ ^[0-9]+$ && "${st}" =~ ^[0-9]+$ ]] || fail "${step}: no live server for reload"
+    _scenario_to_us "${EPOCHREALTIME/,/.}" || fail "${step}: invalid observation time"
+    _scenario_template_life "${pid}" "${_SCENARIO_US}" || fail "${step}: server has no unique recorded lifetime/state"
+    life="${_SCENARIO_TEMPLATE_LIFE}"
+    [[ "${life}" == "${pid}:${st}" && "${_SCENARIO_TEMPLATE_STATE}" == "${SLACK_STATE_DIR}" ]] || fail "${step}: reload state/server mismatch"
+    applied="$(matcher '[slack] reload-applied:' "\"${SLACK_STATE_DIR}/config.json.last-applied\"")"
+    baseline="$(count_log "${applied}")"
+    before="$(_scenario_reload_mark)" || fail "${step}: could not take complete locked before-cut"
+    mv -- "${config}.pending" "${config}.apply" || fail "${step}: could not confirm the reload"
+    "$@" || fail "${step}: reload completion observer failed"
+    after="$(_scenario_reload_mark)" || fail "${step}: could not take complete locked after-cut"
+    [[ "$(count_log "${applied}")" == "$(( baseline + 1 ))" ]] || fail "${step}: no unique fresh applied completion"
+    [[ "$(server_pid)" == "${pid}" && "$(_scenario_proc_starttime "${pid}")" == "${st}" ]] || fail "${step}: server lifetime changed during reload"
+    (( after >= before )) || fail "${step}: shim log shrank during reload"
+    printf -v line 'reload\t%s\t%s\t%s\t%s\t%s\t%s' "${pid}" "${st}" "${before}" "${after}" "${SLACK_STATE_DIR}" "${SCENARIO_AD_SHIM_LOG}"
+    _scenario_record_append "${line}" || fail "${step}: could not record reload marks"
+}
+
+# Select exactly one physically enclosing reload window for this lifetime.
+# Existing marks are cuts after N complete lines: both calls must be > before
+# and <= after. No timestamp, including an overlapping millisecond, substitutes.
+_scenario_template_window() {
+    local life="$1" state="$2" pos="$3" limit="$4" kind pid st before after dir log n=0 matches=0
+    _SCENARIO_TEMPLATE_WINDOW=''
+    while IFS=$'\t' read -r kind pid st before after dir log; do
+        n=$(( n + 1 ))
+        [[ "${kind}" == reload && "${pid}:${st}" == "${life}" ]] || continue
+        [[ "${dir}" == "${state}" && "${log}" == "${SCENARIO_AD_SHIM_LOG}" ]] || continue
+        [[ "${before}" =~ ^[0-9]+$ && "${after}" =~ ^[0-9]+$ ]] || return 1
+        (( after >= before && after <= limit )) || return 1
+        _scenario_in_window "${pos}" "${before}" "${after}" || continue
+        matches=$(( matches + 1 ))
+        _SCENARIO_TEMPLATE_WINDOW="${life}:${n}"
+    done < "${SCENARIO_CSCB_RECORD}"
+    (( matches == 1 ))
+}
+
+# The legacy helper name is retained for its callers. Each server life installs
+# busy-send Claude, typed Claude and Codex exactly once, before any apply. A
+# version-refused life has version probes alone and installs no templates.
+assert_paired_boot_templates() {
+    require_scenario_home assert_paired_boot_templates
+    _scenario_query_prep assert_paired_boot_templates
+    local typed busy codex reply rows pos at parent verb id args ordinal count=0 life state limit i
+    local kind pid st before after dir log previous words=() expected=()
+    local -A seen=() active=() versions=() states=() last_boot=() last_after=()
+    typed="$(bun "${SCENARIO_FIXTURES}/fmk-texts.ts" AGENT_DELIVERY_TEMPLATE_NAMES typed)"
+    busy="$(bun "${SCENARIO_FIXTURES}/fmk-texts.ts" AGENT_DELIVERY_TEMPLATE_NAMES busy_send)"
+    codex="$(bun "${SCENARIO_FIXTURES}/fmk-texts.ts" AGENT_DELIVERY_TEMPLATE_NAMES codex)"
+    reply="$(bun "${SCENARIO_FIXTURES}/fmk-texts.ts" REPLY_TOOL_ALLOW_RULE)"
+    rows="$(_scenario_cscb_ad_rows assert_paired_boot_templates '' '' - -)"
+    limit="$(_scenario_reload_mark)" || fail 'Template audit requires a complete locked shim log'
+    while IFS=$'\t' read -r pos at parent verb id args; do
+        [[ -n "${pos}" ]] || continue
+        _scenario_to_us "${at}" || fail 'Template call has invalid time'
+        # Other registered CSCB callers (CLI/driver) cannot supply a server boot.
+        _scenario_role_at "${parent}" "${_SCENARIO_US}" || fail 'Template audit call has no recorded caller'
+        [[ "${_SCENARIO_ROLE}" == server ]] || continue
+        _scenario_template_life "${parent}" "${_SCENARIO_US}" || fail 'Template call has no unique server lifetime/state'
+        life="${_SCENARIO_TEMPLATE_LIFE}"; state="${_SCENARIO_TEMPLATE_STATE}"
+        states[${life}]="${state}"
+        if [[ "${verb}" == version ]]; then versions[${life}]=1; continue; fi
+        active[${life}]=1
+        [[ "${verb}" == make-template ]] || continue
+        ordinal=$(( ${seen[${life}]:-0} + 1 ))
+        case "${ordinal}" in
+            1) expected=(--name "${busy}" --agent claude --relay-mode on --overwrite --delivery busy_send --label service=cscb --allow "${reply}" --deny AskUserQuestion) ;;
+            2) expected=(--name "${typed}" --agent claude --relay-mode on --overwrite --delivery typed --label service=cscb --allow "${reply}" --deny AskUserQuestion) ;;
+            3) expected=(--name "${codex}" --agent codex --relay-mode on --overwrite --label service=cscb) ;;
+            *) fail 'Template call after the three boot installs (apply refresh is forbidden)' ;;
+        esac
+        _scenario_eval_words words "${args}" || fail 'Template argv cannot be decoded'
+        (( ${#words[@]} == ${#expected[@]} )) || fail 'Template argv has missing or extra fields/defaults/arguments'
+        for i in "${!expected[@]}"; do
+            [[ "${words[i]}" == "${expected[i]}" ]] || fail 'Template argv differs from the exact boot variant'
+        done
+        seen[${life}]="${ordinal}"; last_boot[${life}]="${pos}"
+        count=$(( count + 1 ))
+    done <<< "${rows}"
+    (( count >= 3 )) || fail 'no three-Template boot positive control'
+    for pid in "${!_SR_BY_PID[@]}"; do
+      for i in ${_SR_BY_PID[${pid}]}; do
+        [[ "${_SR_ROLE[i]}" == server ]] || continue
+        life="${pid}:${_SR_START[i]}"
+        if [[ -n "${active[${life}]:-}" ]]; then
+            [[ "${seen[${life}]:-0}" == 3 ]] || fail 'Template calls omit a server life or boot variant'
+        else
+            [[ -n "${versions[${life}]:-}" && "${seen[${life}]:-0}" == 0 ]] || fail 'Template-free server has no version-refusal evidence'
+        fi
+      done
+    done
+    # Keep the confirmation's locked physical cuts and lifetime/state binding.
+    # Since every install is a boot install, all must precede each before-cut.
+    while IFS=$'\t' read -r kind pid st before after dir log; do
+        [[ "${kind}" == reload ]] || continue
+        life="${pid}:${st}"
+        [[ "${seen[${life}]:-0}" == 3 && "${states[${life}]:-}" == "${dir}" && "${log}" == "${SCENARIO_AD_SHIM_LOG}" ]] \
+            || fail 'Template apply evidence has a foreign lifetime/state/shim binding'
+        [[ "${before}" =~ ^[0-9]+$ && "${after}" =~ ^[0-9]+$ ]] || fail 'Template apply evidence has invalid physical cuts'
+        previous="${last_after[${life}]:-${last_boot[${life}]}}"
+        (( before >= last_boot[${life}] && after >= before && after <= limit && before >= previous )) \
+            || fail 'Template apply evidence overlaps, precedes boot or exceeds the complete log'
+        last_after[${life}]="${after}"
+    done < "${SCENARIO_CSCB_RECORD}"
+    echo "recorded: three boot Templates per server life; zero apply refresh (${count} calls, outside delivery windows)"
 }
 
 tmux_shim_mark() {
@@ -7180,6 +7412,20 @@ shared_stub_permission() {
     stub="$(_scenario_stub_dir shared_stub_permission)" || exit 1
     bun "${SCENARIO_FIXTURES}/shared-stub-permission.ts" "${stub}" "$@"
 }
+# Release a whole current wake, observing each exact Message before the next
+# append. receipt itself stays one Message per call for identity-bound users.
+shared_stub_receipt_wake() {
+    require_ci_image shared_stub_receipt_wake
+    # Shared-mode callers retain the container HOME/store. The receipt
+    # observer validates its scenario scratch paths on every release.
+    local result
+    while :; do
+        result="$(shared_stub_permission receipt "$@")" || return 1
+        if jq -e '.wake_ended == true' <<< "${result}" > /dev/null; then printf '%s\n' "${result}"; return 0; fi
+        jq -e '.covered == true and .wake_ended == false' <<< "${result}" > /dev/null \
+            || fail 'unobserved manual wake release'
+    done
+}
 shared_stub_permission_setup() {
     require_ci_image shared_stub_permission_setup
     _scenario_scratch_file "${SCENARIO_ROOT}/stub-hooks-tmp-probe"
@@ -7269,12 +7515,18 @@ shared_queue_receipts() {
     bun "${SCENARIO_FIXTURES}/fmk-texts.ts" sharedQueueReceipts "${key}" "${SLACK_STATE_DIR}/server.log" \
         "${SLACK_STATE_DIR}/queue/${key}.jsonl" "${originals}" "$@"
 }
+# Set the caller's variable to a retained queue-receipt stderr evidence file.
+_scenario_queue_receipt_stderr_file() {
+    local -n _scenario_stderr_file="$1"
+    _scenario_stderr_file="$(mktemp "${SCENARIO_ROOT:?}/queue-receipt-XXXXXX.stderr")" \
+        || fail 'shared_wait_queue_drained: could not create stderr evidence'
+}
 shared_wait_queue_drained() {
     require_ci_image shared_wait_queue_drained
     local key="$1" originals="$2"; shift 2
     local idle="${DELIVERY_IDLE_WAIT_S:?}" overall="${DELIVERY_MAX_WAIT_S:?}" started last now status progress most=0 failure=''
-    local stderr_file="${SCENARIO_ROOT:?}/queue-receipt-${BASHPID}-${RANDOM}.stderr"
-    ( set -C; : > "${stderr_file}" ) || fail 'shared_wait_queue_drained: could not create stderr evidence'
+    local stderr_file
+    _scenario_queue_receipt_stderr_file stderr_file
     _scenario_check_timeout "${idle}" shared_wait_queue_drained
     _scenario_check_timeout "${overall}" shared_wait_queue_drained
     started="$(_scenario_now_ms)"; last="${started}"
@@ -7944,4 +8196,64 @@ shared_queued_count() {
     require_ci_image shared_queued_count
     shared_queue_items "$1" | jq -s --arg c "$2" --arg ts "$3" --arg via "${4:-}" \
         '[.[]|select(.channel==$c and .ts==$ts and ($via=="" or .via==$via))]|length'
+}
+
+
+# Covered reconnect proof snapshots use authoritative rows and real stub argv.
+# Harness reads are outside the production call projection used by the proof.
+covered_lifecycle_process_matches() {
+    require_ci_image covered_lifecycle_process_matches
+    require_scenario_home covered_lifecycle_process_matches
+    [[ "$1" =~ ^[1-9][0-9]*$ && "$2" =~ ^[0-9]+$ && -O "/proc/$1" ]] || return 1
+    [[ "$(_scenario_proc_starttime "$1")" == "$2" ]]
+}
+covered_lifecycle_row_snapshot() {
+    require_ci_image covered_lifecycle_row_snapshot
+    require_scenario_home covered_lifecycle_row_snapshot
+    _scenario_tmux_check covered_lifecycle_row_snapshot
+    local id="$1" output="$2" recorded pid start pane token name sid panes store owner count=0 got_name got_pane got_pid
+    _scenario_check_instance_id covered_lifecycle_row_snapshot "${id}"
+    ad_capture get --instance-id "${id}"
+    (( AD_RC == 0 )) || return 1
+    recorded="$(_scenario_store_read covered_lifecycle_row_snapshot \
+        "SELECT instance_id, session_id, tmux_session_name, launch_token, pid, proc_starttime, pane_id, pane_pid, pane_starttime FROM spawns WHERE instance_id = '${id}'" json)" || return 1
+    recorded="$(jq -ce --slurpfile row "${AD_OUT}" 'select(length==1)|.[0]|
+        select(.instance_id==$row[0].instance_id and .session_id==$row[0].session_id and .tmux_session_name==$row[0].tmux_session_name and
+          $row[0].process_liveness=="alive" and (.pid|type)=="number" and .pid>0 and .pid==.pane_pid and
+          (.proc_starttime|tostring|test("^[0-9]+$")) and (.proc_starttime|tostring)==(.pane_starttime|tostring) and
+          (.pane_id|test("^%[0-9]+$")) and (.launch_token|test("^[0-9a-f]{16}$")))' <<< "${recorded}")" || return 1
+    pid="$(jq -r .pid <<< "${recorded}")"; start="$(jq -r .proc_starttime <<< "${recorded}")"
+    pane="$(jq -r .pane_id <<< "${recorded}")"; token="$(jq -r .launch_token <<< "${recorded}")"
+    name="$(jq -r .tmux_session_name <<< "${recorded}")"
+    covered_lifecycle_process_matches "${pid}" "${start}" || return 1
+    panes="$(_scenario_tmux list-panes -a -F '#{session_id} #{session_name} #{pane_id} #{pane_pid}')" || return 1
+    store="$(ad_store_id)" || return 1
+    while read -r sid got_name got_pane got_pid; do
+        [[ "${got_name}" == "${name}" && "${got_pane}" == "${pane}" && "${got_pid}" == "${pid}" ]] || continue
+        owner="$(_scenario_tmux show-options -qv -t "${sid}" @ad_owner)" || return 1
+        [[ "${owner}" == "ad1 ${token} ${sid} ${id} ${store}" ]] || return 1
+        owner="$(_scenario_tmux show-options -p -qv -t "${pane}" @ad_pane)" || return 1
+        [[ "${owner}" == "${token} ${pane}" ]] || return 1
+        count=$(( count + 1 ))
+    done <<< "${panes}"
+    (( count == 1 )) && covered_lifecycle_process_matches "${pid}" "${start}" || return 1
+    jq -e --argjson process "${recorded}" '. + {fixture_process_identity:$process}' "${AD_OUT}" > "${output}"
+}
+
+covered_lifecycle_snapshot() {
+    require_ci_image covered_lifecycle_snapshot
+    require_scenario_home covered_lifecycle_snapshot
+    local id="$1" output="$2" server="$3" count file="${SCENARIO_BIN}/stub-claude-launches.jsonl"
+    covered_lifecycle_row_snapshot "${id}" "${output}.row" || return 1
+    count="$(flock -s "${file}" jq -s --arg id "${id}" '[.[]|select(.instance_id==$id)]|length' "${file}")" || return 1
+    jq -e --arg id "${id}" --arg server "${server}" --argjson count "${count}" '
+      select(.instance_id==$id and .state=="waiting" and .busy_send=="covered") |
+      . + {fixture_observed_at_ms:(now*1000),fixture_worker_launch_count:$count,fixture_server_pid:$server}' \
+        "${output}.row" > "${output}"
+}
+covered_lifecycle_assert() {
+    require_ci_image covered_lifecycle_assert
+    require_scenario_home covered_lifecycle_assert
+    bun "${SCENARIO_FIXTURES}/real-case-assertions.ts" covered-lifecycle "${SLACK_STATE_DIR}" "$1" \
+        "${SCENARIO_AD_SHIM_LOG}" "${HOME}/.claude/projects" "$2" "$3" "${SCENARIO_BIN}/stub-claude-launches.jsonl"
 }

@@ -1,8 +1,7 @@
 import { CLAUDE_PROFILE, agentProfileFor, isSupportedAgent } from '../../src/agent-profiles.ts'
-import { isSupportedPersona, isRefusedPersona } from '../../src/config.ts'
-import { supportedPersonaFor } from './persona-config.ts'
+import { isSupportedPersona, isRefusedPersona, resolveRealPath, channelModeOf, parsePersonaConfigBytes, DM_DESTINATION, MAX_RELOAD_FILE_BYTES, replySettingsOf, type Persona, type PersonaFields, type PersonaConfig, type PersonaConfigFs, type PersonaInput, type ReplySettings, MCP_SERVER_NAME } from '../../src/config.ts'
+import { supportedPersonaFor, makePersona } from './persona-config.ts'
 import { buildChangePlan, reviewedChannelLine, DESTRUCTIVE_PREFIX, PENDING_PREVIEW_TITLE, type FactUnknown, type InPlaceSetting } from '../../src/reload-plan.ts'
-import { resolveRealPath, channelModeOf, parsePersonaConfigBytes, DM_DESTINATION, MAX_RELOAD_FILE_BYTES, replySettingsOf, type Persona, type PersonaFields, type PersonaConfig, type PersonaConfigFs, type PersonaInput, type ReplySettings } from '../../src/config.ts'
 import { reviewIntentLine, buildReviewRequest, composeReviewRequest, REVIEW_REQUEST_SUFFIX, type ReviewRequest, type OperatorAssignment } from '../../src/reload-request.ts'
 import { createChannelMembership, type ChannelMembership } from '../../src/channel-membership.ts'
 import { createMembershipScanner, membershipConnectionListener, type MembershipScanner } from '../../src/channel-membership-scan.ts'
@@ -12,7 +11,7 @@ import { createMemoryHoldResolver, type MemoryHoldResolver, type MemoryHoldEvent
 import { createPostHoldResolver, type PostHoldResolver, type PostHoldEvent, type StoredPostHold } from '../../src/post-holds.ts'
 import { createDeliveryReporting } from '../../src/delivery-notices.ts'
 import { createOriginalConversationPoster } from '../../src/notice-correction.ts'
-import { setDeliveryLifecycle, _resetConfiguredPersonaQuery, _resetFindMissingMemo, _resetInFlightLaunches, _resetInvalidFlagsHold, _resetLiveRowSequenceRegistry, _resetOldLifeHolds, _resetOldLifeWaitBindings, _resetRetiredKeyStore, _resetSpawnHomeDir, _setSpawnHomeDir, buildLiveRowSequenceDeps, checkLaunchConfigDir, createOldLifeHoldEndRetry, forgetOldLifeWaits, isLiveRowSequenceRunning, isOwnRowOldLifeHeld, oldLifeHeldDirectory, personaRetryBlockCause, killPersonaInstanceForTeardown, launchSession, oldLifeHoldStep, personaConfigDirLabelValue, setConfigDirUnresolvableHook, setConfiguredPersonaQuery, setConflictLatch, setInvalidFlagsHold, setLiveRowSequenceRegistry, setOldLifeHolds, setOldLifeWaitBindings, setRetiredKeyStore, setSessionNotifier, SPAWN_ACTION_FRESH_RETIRED, spawnForPersona, startLiveRowSequence, stopLiveRowSequence, waitsOnKillFailedHold, whenLaunchSettled, type SpawnPersonaResult, setSystemPromptPreparer } from '../../src/session-manager.ts'
+import { setDeliveryLifecycle, _resetConfiguredPersonaQuery, _resetFindMissingMemo, _resetInFlightLaunches, _resetInvalidFlagsHold, _resetLiveRowSequenceRegistry, _resetOldLifeHolds, _resetOldLifeWaitBindings, _resetRetiredKeyStore, _resetSpawnHomeDir, _setSpawnHomeDir, buildLiveRowSequenceDeps, checkLaunchConfigDir, createOldLifeHoldEndRetry, forgetOldLifeWaits, isLiveRowSequenceRunning, isOwnRowOldLifeHeld, oldLifeHeldDirectory, personaRetryBlockCause, killPersonaInstanceForTeardown, launchSession, oldLifeHoldStep, personaConfigDirLabelValue, setConfigDirUnresolvableHook, setConfiguredPersonaQuery, setConflictLatch, setInvalidFlagsHold, setLiveRowSequenceRegistry, setOldLifeHolds, setOldLifeWaitBindings, setRetiredKeyStore, setSessionNotifier, SPAWN_ACTION_FRESH_RETIRED, spawnForPersona, startLiveRowSequence, stopLiveRowSequence, waitsOnKillFailedHold, whenLaunchSettled, type SpawnPersonaResult, setSystemPromptPreparer, setDeliveryPersonaLookup, setPersonaEligibilityQuery } from '../../src/session-manager.ts'
 import { createThreadMemory, type ThreadMemory, type ThreadMemoryEvent, type ThreadMemoryOptions } from '../../src/thread-memory.ts'
 import { createThreadMemorySeal, type ThreadMemorySeal, type ThreadMemorySealEvent, type ThreadMemorySealOptions } from '../../src/thread-memory-seal.ts'
 import { createThreadMemoryRetries, type ThreadMemoryRetries, type ThreadMemoryRetryEvent } from '../../src/thread-memory-retry.ts'
@@ -201,7 +200,6 @@ import { createFakeClock, type FakeClock } from './fake-clock.ts'
 import { durableIo } from './durable-io.ts'
 import { makeManualInterval } from './permission-relay-harness.ts'
 import { makeFifo as makeFifoAt, mkfifoAvailable } from './fifo.ts'
-import { makePersona } from './persona-config.ts'
 import { makeConnectionHarness, type ConnectionHarness } from './persona-connection-harness.ts'
 import { makeNotifierStack } from './persona-notifier.ts'
 import { makeSessionServer, makeTransport, type ChannelNotification } from './persona-routing-harness.ts'
@@ -439,6 +437,8 @@ export interface LifecycleTimelineEntry {
 }
 
 export interface RealLifecycleComposition {
+  /** The existing composed Template call, exposed for a controllable write gate. */
+  readonly client: Pick<ReturnType<typeof makeStubClient>, 'makeTemplate'>
   /** The composition the recorder's `teardown`, `updateInPlace`, `reconnectCredentials` and `bringUp` call. */
   readonly lifecycle: PersonaLifecycle
   /** Every agent-director verb call, by verb (`killCalls`, `deleteCalls`, …). */
@@ -1024,7 +1024,7 @@ export interface ReloadRunOptions {
    * binding's own, so a case can make the server's post-apply work fail
    * (a rejected promise) or never settle.
    */
-  onApplySettled?: (config: PersonaConfig) => unknown
+  onApplySettled?: (config: PersonaConfig, serviceKeys: readonly string[]) => unknown
   /**
    * The bound of the preparation's name and reaction lookups, on `run.clock`
    * (production's `NAME_LOOKUP_TIMEOUT_MS` by default). A case that holds a
@@ -1067,6 +1067,9 @@ export interface ReloadRunOptions {
   launchPromptPreparer?: boolean
   /** With `realLifecycle`: options for the agent-director stub (e.g. `killError`). Its call captures are the harness's own. */
   agentDirector?: StubClientOptions
+  /** Explicit success fixture: called only after an accepted reconnect text
+   * and Enter. Calling register creates fresh MCP evidence for that persona. */
+  onReconnectEnter?: (key: string, register: () => SessionEntry) => void
 
   leaveSpawnsPending?: (id: string) => boolean
   /**
@@ -1179,6 +1182,12 @@ export interface ReloadDeliveryDriver {
    * bound included).
    */
   until(predicate: () => boolean, limitMs?: number): Promise<void>
+  /**
+   * Advance only the fake clock, settling its registered I/O and promise
+   * continuations. Never tick or wake an engine: autonomous progress must
+   * come from production timers. Throws at the virtual-time bound.
+   */
+  untilClockOnly(predicate: () => boolean, limitMs?: number): Promise<void>
 }
 
 /** One server start over the harness's files; see the file comment. */
@@ -2104,6 +2113,7 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
         dryRun,
         stubOptions: Object.fromEntries([...tokensByName.keys()].map((name, i) => [name, { appId: `A0RELOAD${i}`, ...runOpts.slack?.[name] }])),
         incarnationFor: key => controller.sharedChannels()?.incarnation(key),
+        isEligible: key => getAppliedPersona(key) !== undefined,
         canRevalidateMembership: key => !stopped && channelDeliveryStore?.isRetiring(key) === false && bringUps.canRevalidateMembership(key),
         tokens: Object.fromEntries(tokensByName),
         ...(serializer === undefined ? {} : { serialize: serializer.run }),
@@ -2180,6 +2190,7 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
       log,
       fs: runOpts.bringUpFs,
       isShuttingDown: () => stopped,
+      incarnationFor: key => controller.sharedChannels()?.incarnation(key),
       launch: (persona) => launch(persona, 'retry'),
       // As server.ts wires it: a persona's claude_config_dir is checked
       // before its Slack step, and re-checked while it is held, exactly as
@@ -2207,6 +2218,7 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
     const isPersonaUp = createPersonaUpPredicate(connections.manager, {
       isUp: (key) => bringUps.isUp(key),
       isApplied: (key) => bringUps.isApplied(key),
+      isEligible: key => getAppliedPersona(key) !== undefined,
     })
     // server.ts's relaunch gate (the restart module and its launch).
     const relaunchGate = createPersonaRelaunchGate(connections.manager, log, bringUps)
@@ -2270,8 +2282,11 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
     // their started steps wherever it yields, never for steps a test holds.
     const queueIo = durableIo({ base: runOpts.threadMemory?.queueFs })
     connections.clock.settleOn(queueIo)
+    const memoryEligible = (key: string) => !serverConfig()?.personas.some(p => p.key === key && p.agentStatus === 'refused')
+    const memoryWorkAllowed = (key: string) => memoryEligible(key) && !stopped && !episodes.isClosed() && episodes.teardownWindowState(key) === 'none'
     const queue = createDeliveryQueue({
-      stateDir, now: connections.clock.now, fs: queueIo.fs, canMaintain: key => memoryEligible(key), onEvent: event => {
+      canMaintain: memoryWorkAllowed,
+      stateDir, now: connections.clock.now, fs: queueIo.fs, onEvent: event => {
         queueEvents.push(event)
         reporting?.queueEvent(event)
         runOpts.threadMemory?.onQueueEvent?.(event)
@@ -2318,8 +2333,6 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
       if (!threadMemoryReporting) bufferedReports.push(report)
       else { try { report() } catch { /* observer isolation */ } }
     }
-    const memoryEligible = (key: string) => !serverConfig()?.personas.some(persona => persona.key === key && isRefusedPersona(persona))
-    const memoryWorkAllowed = (key: string) => !stopped && !episodes.isClosed() && episodes.teardownWindowState(key) === 'none' && memoryEligible(key)
     const threadMemorySeal = runOpts.threadMemory === undefined ? undefined : createThreadMemorySeal({
       stateDir, fs: runOpts.threadMemory.sealFs, canRun: memoryEligible,
       queueJournalPath: key => join(stateDir, 'queue', `${key}.jsonl`),
@@ -2409,11 +2422,14 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
         dispatchReport(() => threadMemoryReporting?.retryEvent(event, outage))
       },
     })
-    // Recovery waits until resolveStart installs the full applied configuration.
-    let queueReady = Promise.resolve()
+    // Production resolves the configured set before any durable recovery.
+    // Keep the existing readiness seam for callers that build before starting.
+    const queueRecovery = Promise.withResolvers<void>()
+    const queueReady = queueRecovery.promise
     /** With `opts.delivery`, the run's engines and their lifecycle (built with the composition below). */
     let engines: DeliveryEngines | undefined
     let deliveryLifecycle: DeliveryLifecycle | undefined
+    let launchLifecycle: DeliveryLifecycle | undefined
     /** Per key, the ack holds `run.holdAck` asked for, oldest first. */
     const ackHolds = new Map<string, Array<{ enter: () => void; released: Promise<void> }>>()
     /** With `opts.delivery`: its captures for `run.captured()`. */
@@ -2597,7 +2613,7 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
     connections.onEvent = createPersonaEventRouter({ routing, membership: { observe: (...args) => membership?.observe(...args) ?? false }, clientFor, getPersona: getAppliedPersona, log })
     connections.onStatus = composePersonaStatusListeners(
       (key, status) => membershipStatus?.(key, status),
-      createPersonaUpFlushListener(noticeStack.notifier),
+      createPersonaUpFlushListener(noticeStack.notifier, key => getAppliedPersona(key) !== undefined),
       (key, status) => bringUps.onConnectionStatus(key, status),
       (key, status) => { if (status.state === 'up' && memoryWorkAllowed(key)) ownPostLookups?.kick(key) },
       (key, status) => { if (status.state === 'up') reporting?.reconcileQueued(key) },
@@ -2776,6 +2792,15 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
         errors,
         owns: (name, seq) => preparation.owns(personaKey(name), seq),
         transcripts: (name) => [...(transcripts.get(personaInstanceId(personaKey(name))) ?? [])],
+        async untilClockOnly(predicate, limitMs = 300_000) {
+          const clock = connections.clock
+          const end = clock.now() + limitMs
+          await clock.flush()
+          while (!predicate() && clock.now() < end) {
+            await clock.advanceTo(Math.min(end, clock.now() + DELIVERY_ROW_POLL_MS / 2))
+          }
+          if (!predicate()) throw new Error(`reload-harness: clock-only delivery condition was not reached by ${clock.now()} ms`)
+        },
         async until(predicate, limitMs = 300_000) {
           const clock = connections.clock
           const end = clock.now() + limitMs
@@ -2786,7 +2811,7 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
           while (!predicate() && clock.now() < end) {
             await clock.advanceTo(Math.min(end, clock.now() + DELIVERY_ROW_POLL_MS / 2))
             // An engine whose tick waits on a held preparation stays busy; the others go on.
-            for (const persona of serverConfig()?.personas ?? []) {
+            for (const persona of serverConfig()?.personas.filter(isSupportedPersona) ?? []) {
               if (built.running(persona.key)) await Promise.race([built.tick(persona.key), turns()])
             }
           }
@@ -2808,6 +2833,7 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
       /** Whether a spawn of `id` leaves its row `pending` (`opts.leaveSpawnsPending`); none by default. */
       const spawnsLeftPending = (id: string): boolean => runOpts.leaveSpawnsPending?.(id) === true
       const stub = makeStubClient({ ...runOpts.agentDirector, ...agentDirector })
+      const reconnectDrafts = new Set<string>()
       /** Log `call`, run `body`, and note on `call` how it ended. */
       async function tracked<T>(call: AgentDirectorCall, body: () => Promise<T>): Promise<T> {
         agentDirectorCalls.push(call)
@@ -2920,7 +2946,15 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
           })
         },
         sendKeys: (params: Parameters<typeof stub.sendKeys>[0]) =>
-          tracked({ verb: 'sendKeys', id: params.instance_id }, () => stub.sendKeys(params)),
+          tracked({ verb: 'sendKeys', id: params.instance_id }, async () => {
+            const result = await stub.sendKeys(params)
+            if (params.no_enter && params.text === `/mcp reconnect ${MCP_SERVER_NAME}`) reconnectDrafts.add(params.instance_id)
+            if (params.key === 'Enter' && reconnectDrafts.delete(params.instance_id)) {
+              const persona = serverConfig()?.personas.filter(isSupportedPersona).find(p => personaInstanceId(p.key) === params.instance_id)
+              if (persona) runOpts.onReconnectEnter?.(persona.key, () => registerRunSession(persona.name))
+            }
+            return result
+          }),
         readPane: (params: Parameters<typeof stub.readPane>[0]) =>
           tracked({ verb: 'readPane', id: params.instance_id }, () => stub.readPane(params)),
         findMissing: (params: Parameters<typeof stub.findMissing>[0]) =>
@@ -3017,8 +3051,10 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
         appliedPersonas: () => controller.applied()?.config.personas ?? [],
         dryRun,
         isShuttingDown: () => stopped,
+        incarnationFor: key => controller.sharedChannels()?.incarnation(key),
         suspendService: rec('suspendService', key => {
           deliveryLifecycle?.clearDeferred(key)
+          reporting?.suspend(key)
           cancelRestartTimer(key)
           retryTimers?.stop(key, UNAVAILABLE_RETRY_STOP_NOT_UP)
         }),
@@ -3055,7 +3091,7 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
           for (const key of keys) calls.push(['resetOutageState', key])
         },
         forgetPersonaPrompts: rec('forgetPersonaPrompts', () => 0),
-        dropSession: rec('dropSession', async () => undefined),
+        dropSession: rec('dropSession', dropPersonaSession),
         // As main binds it: the
         // teardown's kill with the bounded retry, its waits between tries on
         // the run's fake clock (`run.clock`), never a real timer; there is no
@@ -3392,8 +3428,6 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
      * path over its own failure seam and its deletes the run's delete.
      */
     function loadChannelDeliveryForStart(start: PersonaConfig): void {
-      threadMemory?.readAtStart()
-      queueReady = threadMemory ? threadMemorySeal!.loadAtStart(threadMemory.journalFacts()).then(() => queue.start()) : queue.start()
       const authority = controller.sharedChannels()
       if (!authority) throw new Error('reload-harness: resolved start has no shared authority')
       channelDeliveryStore = createChannelDeliveryStore(authority, (key, channel) =>
@@ -3515,10 +3549,10 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
       // As main binds it: once the apply's steps have settled, the
       // preparation reclaims the applied keys' claimed work under their lives
       // now, detached (its promise is the controller's, which awaits nothing).
-      onApplySettled: (config) => {
+      onApplySettled: (config, serviceKeys) => {
         settledConfigs.push(config)
-        const reclaiming = preparation.reclaim(config.personas.map((p) => p.key))
-        const observed = runOpts.onApplySettled?.(config)
+        const reclaiming = preparation.reclaim(serviceKeys)
+        const observed = runOpts.onApplySettled?.(config, serviceKeys)
         return observed === undefined ? reclaiming : observed
       },
     })
@@ -3860,13 +3894,13 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
         outcome = controller.resolveStart()
         if (outcome.kind === 'applied') {
           startConfig = outcome.config
-          // As main() records them: each persona's Reactions In Force from the
-          // start configuration, before any connection or launch.
           for (const persona of outcome.config.personas) recordReactionsInForce(persona)
+          threadMemory?.readAtStart()
+          void (threadMemory ? threadMemorySeal!.loadAtStart(threadMemory.journalFacts()).then(() => queue.start()) : queue.start()).then(queueRecovery.resolve, queueRecovery.reject)
           // One store per run, loaded at main()'s point: after the resolution,
           // before the template install and the start bring-up pass.
           if (channelDeliveryStore === undefined) loadChannelDeliveryForStart(outcome.config)
-        }
+        } else queueRecovery.resolve()
         return outcome
       },
       startDetection: () => controller.startDetection(),
@@ -4032,6 +4066,7 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
       if (stopped) return
       stopped = true
       await run.acksSettled()
+      if (outcome === undefined) queueRecovery.resolve()
       // As main, whose shutdown follows its awaited queue start: a start's disk waits never outlive the run.
       // Its failure, if any, is the start's or routing's to report.
       await queueReady.catch(() => {})
@@ -4070,7 +4105,7 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
         queueIntervalLive = false
         connections.clock.clearTimeout(queueTimer)
         for (const key of queue.keys()) threadMemory?.forget(key)
-        for (const persona of serverConfig()?.personas ?? []) dropPersonaSession(persona.key)
+        for (const persona of serverConfig()?.personas.filter(isSupportedPersona) ?? []) dropPersonaSession(persona.key)
       }
       // The server stopped at `opts.stopBeforeWrite`: nothing it wrote after that point survives.
       if (stopImage !== undefined && !stopImagePutBack) {
@@ -4110,6 +4145,7 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
       retryTimers?.close(UNAVAILABLE_RETRY_STOP_SHUTDOWN)
       for (const client of toolClients.values()) await client.close()
       await connections.manager.stopAll()
+      await launchLifecycle?.stop()
     }
     if (realLaunch) installLaunchSeams()
     runs.push(run)
@@ -4124,7 +4160,12 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
       launchSeamsInstalled = true
       // This simulated process uses standalone reconnects. A stopped engine
       // installed by an earlier suite must not supply its closed gate here.
-      setDeliveryLifecycle(undefined)
+      // Successful typed-reconnect fixtures use the run's virtual clock for
+      // the text/Enter pause as well as the connection confirmation.
+      if (runOpts.onReconnectEnter) {
+        launchLifecycle = createDeliveryLifecycle({ clock: connections.clock })
+        setDeliveryLifecycle({ ...launchLifecycle, pause: async ms => { await connections.clock.advance(ms) } })
+      } else setDeliveryLifecycle(undefined)
       captureConsole({ lines: logs, live: () => !stopped })
       setClientForTests(composition!.client as Parameters<typeof setClientForTests>[0])
       _setSpawnHomeDir(home)
@@ -4148,7 +4189,9 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
       // As main installs it beside the latch: a key counts
       // as configured while the run's applied configuration holds it, read at
       // each call, so a note on a configured persona's own row latches it.
-      setConfiguredPersonaQuery((key) => getAppliedPersona(key) !== undefined)
+      setDeliveryPersonaLookup(getAppliedPersona, serverConfig)
+      setConfiguredPersonaQuery((key) => serverConfig()?.personas.some(p => p.key === key) ?? false)
+      setPersonaEligibilityQuery((require('../../src/session-manager.ts') as typeof import('../../src/session-manager.ts')).personaServiceEligibility((key) => getAppliedPersona(key) !== undefined, (key) => serverConfig()?.personas.some(p => p.key === key) ?? false))
       // As main() installs it right after the configured-persona query
       // the run's one retired-key store,
       // the controller's, so a launch reads the keys apply step 1 records, a
@@ -4579,6 +4622,7 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
           setConflictLatch(undefined)
           _resetInvalidFlagsHold()
           _resetConfiguredPersonaQuery()
+          setDeliveryPersonaLookup(() => undefined)
           _resetRetiredKeyStore()
           installedRetiredKeys = undefined
           _resetOldLifeHolds()

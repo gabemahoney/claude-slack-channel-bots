@@ -1,6 +1,6 @@
-import { thisLaunchRowOf, timedOutReuseNewLifeLine } from '../src/session-manager.ts'
-import { recordSequenceStarts } from './test-helpers/recovery-harness.ts'
-import { errInstanceIdCollision } from './test-helpers/agent-director-stub.ts'
+import { thisLaunchRowOf, timedOutReuseNewLifeLine, readPersonaRowState, RETRY_ROW_READ_SITE, SPAWN_ACTION_FRESH_RETIRED, SPAWN_ACTION_RETRYING } from '../src/session-manager.ts'
+import { recordSequenceStarts, makeRecoveryHarness, personaOf, personaRow, recordCallOrder, retiredEntryClearedLine, retiredKeyLinesIn, retryNow, reuseSpawnOf, scriptTimedLaunch, type RecoveryHarness, type TimedLaunch, type TimedLaunchOptions } from './test-helpers/recovery-harness.ts'
+import { errInstanceIdCollision, cannedGetResult, cannedListRow, cannedStatusResult, errSpawnNotFound, provenanceNote } from './test-helpers/agent-director-stub.ts'
 
 
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
@@ -86,9 +86,7 @@ import {
   type RowReadDecision,
   type RowReadRow,
 } from '../src/row-read-rules.ts'
-import { readPersonaRowState, RETRY_ROW_READ_SITE, SPAWN_ACTION_FRESH_RETIRED, SPAWN_ACTION_RETRYING } from '../src/session-manager.ts'
 import { recordStartupError } from '../src/startup-errors.ts'
-import { cannedGetResult, cannedListRow, cannedStatusResult, errSpawnNotFound, provenanceNote } from './test-helpers/agent-director-stub.ts'
 import {
   LAUNCH_START_ANOTHER_CALLERS_ID,
   LAUNCH_START_READ_SHAPES,
@@ -102,20 +100,6 @@ import { makeFifo, mkfifoAvailable } from './test-helpers/fifo.ts'
 import { hostSafeChildEnv, osTempDir } from './test-helpers/host-safe-env.ts'
 import { lineParts } from './test-helpers/line-parts.ts'
 import { readStartupEntries, type StartupEntry } from './test-helpers/persona-notifier.ts'
-import {
-  makeRecoveryHarness,
-  personaOf,
-  personaRow,
-  recordCallOrder,
-  retiredEntryClearedLine,
-  retiredKeyLinesIn,
-  retryNow,
-  reuseSpawnOf,
-  scriptTimedLaunch,
-  type RecoveryHarness,
-  type TimedLaunch,
-  type TimedLaunchOptions
-} from './test-helpers/recovery-harness.ts'
 import {
   readRetiredKeysRecord,
   retiredKeysRecordOf,
@@ -1264,7 +1248,7 @@ const ownRow = (shape: LaunchStartReadShape, key: string, fields: RowFields): Ro
 
 /** The rule's decision over a read made for `key`, its mark answered by `store`, as the shared reads ask it. */
 function decide(store: RetiredKeyStore, key: string, row: RowReadRow, configured: boolean): RowReadDecision {
-  return decideOwnRowRead({ key, row, configured, retiredMarked: store.isMarked(key) })
+  return decideOwnRowRead({ key, row, configured, launchStartQualified: true, retiredMarked: store.isMarked(key) })
 }
 
 /** A store over a record holding `seed`. */
@@ -1332,7 +1316,7 @@ describe('the entry-clear decision over one read of a key\'s row', () => {
     const decision = decide(store, 'alpha', row, configured)
 
     expect(decision.clearRetiredEntry).toBeUndefined()
-    expect(decision).toEqual(decideOwnRowRead({ key: 'alpha', row, configured, retiredMarked: false }))
+    expect(decision).toEqual(decideOwnRowRead({ key: 'alpha', row, configured, launchStartQualified: true, retiredMarked: false }))
   })
 
   test.each(LAUNCH_START_READ_SHAPES.flatMap((shape) => OTHER_KEY_READS.map(([name, key, rowId]) => [shape, name, key, rowId] as const)))(

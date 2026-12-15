@@ -406,15 +406,29 @@ test('removing diagnostic additions preserves the approved AD-state-only scenari
   // plus b.j77's shared closing rule and AC91 DM/thread closing clauses,
   // and b.yej's one-object rule for reply or text there and in AC11's own prompt,
   // plus b.vc7's body-only byte-for-byte rule for AC11/AC12/AC20.
+  // Includes om.da's mandatory fresh/resumed Typed phases and unlabelled native setup,
+  // plus b.dpv's guarded AD input call forms for AC23/AC106 (text and oracles unchanged)
+  // and b.uuw's reviewed --ai-dont-ask real_prepare option and
+  // --require-dont-ask readback flag. Reversing only b.dpv's and b.uuw's
+  // argument changes recovers the prior approved SHA-256 41700357f69b98ca1c9e83215471ddfdb52559245160b7ecc7361107f7cd821b
+  // (which, without om.da's phases, was main's 7d3a1a84b568fe1930da72aad43337f99c1c7eea592d513b422bf030407cc53d);
+  // prompts, inputs, diagnostic gates, existing checks and bounds are unchanged.
   // Only the two diagnostic gates are removed,
   // so every other byte stays pinned; AC20's grouping is unchanged.
-  // b.9n7 port (b.wnx): reviewed wrapping of the hazard isolation proof in
+  // t2.x2y.rw.ay's reviewed one-clause attributes wording (outer <channel> tag,
+  // source included, none omitted) moves the prior approved SHA-256
+  // 0dc3d933ce7a3798b3da955af23bdc3257e68add6a33228533437792a4ab478a; the
+  // stripped bytes equal those approved bytes with exactly that clause replaced.
+  // Task t2.x2y.rw.up: reviewed the AC23-only addition to the Typed selector.
+  // Reversing that one condition restores 7d727790a499e0ce7e2d78f6b31984f9b8232afff658bf1f088b87a9082efd3e;
+  // /compact, both stages, every wait, prompt, input and oracle stay byte-identical.
+  // b.9n7 (also ported by b.wnx on b.ptr): reviewed wrapping of the hazard isolation proof in
   // `real_wait_delivery KEY n --` (with its two-line comment), so the proof
   // retries on receipts-pending before the next case stops the server.
   // Reversing only that hunk restores the prior approved SHA-256
-  // 96ab1e2bd7f158cf8a98d5e14e5c244b3147d77b4d43c78d2b7c32b97834b6cc;
+  // 9dd759afdd66a44f7a0b6dfcfb74e5f2309221cbaa2a7e49cef0577f36b9010b;
   // the proof's arguments, prompts, inputs and every other wait are unchanged.
-  expect(createHash('sha256').update(scenario.replace(caseGate, '').replace(waitGate, '')).digest('hex')).toBe('180d7d122a9ef941759ffe5315acf4ae496dbf69b9763292ae290d35e36d42e9')
+  expect(createHash('sha256').update(scenario.replace(caseGate, '').replace(waitGate, '')).digest('hex')).toBe('cb67a884f347163bee7e89593cc3c1cdbadb34f660c7970272486afe28a053e5')
 })
 
 function procStat(pid: number, state = 'S', started = '111', comm = 'native ) spaced') {

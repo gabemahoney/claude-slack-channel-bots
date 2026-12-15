@@ -31,7 +31,7 @@ memory_add_persona() {
     note="${dir}/projects/${MEMORY_SLUG}/memory/note.md"
     mkdir -p "${note%/*}"
     printf 'Memory gate note for %s.\nNonce: %s\n' "${name}" "${nonce}" > "${note}"
-    real_persona "${name}" "${MEMORY_PROMPT}" "" "${dir}"
+    real_persona "${name}" "${MEMORY_PROMPT}" "" busy_send "${dir}"
     MEMORY_DIR[${REAL_KEY}]="${dir}"
     MEMORY_WORK[${REAL_KEY}]="${REAL_WORK}"
     MEMORY_NOTE[${REAL_KEY}]="${note}"
@@ -78,7 +78,7 @@ memory_check_dirs() {
 # Setup only; one server start follows it. A later leg can add personas to
 # MEMORY_PERSONAS, or launch rows through real_ad, before that start.
 memory_setup() {
-    real_prepare
+    real_prepare "${REAL_AGENT_CLAUDE_VERSION:-2.1.296}" --permission-relay
     local name
     for name in "${MEMORY_PERSONAS[@]}"; do memory_add_persona "${name}"; done
     memory_check_dirs
@@ -201,8 +201,8 @@ memory_case() {
 # memory_check_launch_calls <leg> <shim mark> spawn|resume
 # The calls the outcomes rely on, from CSCB's own calls since the leg's mark:
 # CSCB's template allow is the reply rule alone; in a spawn leg each persona
-# is launched by plain spawn with exactly its own rule, in a resume leg by
-# a resume carrying --instance-id alone.
+# is launched by plain spawn with exactly its own rule. A Claude resume passes
+# its current delivery and timing; only a Codex resume carries --instance-id alone.
 memory_check_launch_calls() {
     local leg="$1" mark="$2" kind="$3" snapshot="${SCENARIO_ROOT}/memory-cases/$1-shim.log" key other
     mkdir -p "${snapshot%/*}"
