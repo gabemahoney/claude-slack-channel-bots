@@ -311,7 +311,7 @@ real_prove_resume() {
     require_ci_image real_prove_resume
     require_scenario_home real_prove_resume
     local key="$1" delivery="$2" before="${SCENARIO_ROOT}/resume-before.json" after="${SCENARIO_ROOT}/resume-after.json"
-    local route="${3-forced-before-start}"
+    local route="${3-forced-before-start}" timing="${4-}"
     case "${route}" in
         forced-before-start|server-start) ;;
         *) fail 'invalid resume proof route' ;;
@@ -320,7 +320,7 @@ real_prove_resume() {
     local seed='Return {"status":"ready"} and finish this setup turn.'
     real_ad get --instance-id "$(real_instance "${key}")" > "${identity}"
     bun "${SCENARIO_FIXTURES}/real-case-assertions.ts" delivery-launch "${SLACK_STATE_DIR}" "${key}" \
-        "${SCENARIO_AD_SHIM_LOG}" "${HOME}/.claude/projects" "${identity}" "${delivery}"
+        "${SCENARIO_AD_SHIM_LOG}" "${HOME}/.claude/projects" "${identity}" "${delivery}" "${timing}"
     real_ad_input send-keys "$(real_instance "${key}")" --text "${seed}" > /dev/null
     wait_until 180 'resumable native setup turn did not complete' \
         _real_resume_seed_completed "${key}" "${identity}" "${before}" "${seed}"
@@ -340,7 +340,7 @@ real_prove_resume() {
     real_ad get --instance-id "$(real_instance "${key}")" > "${after}.candidate"
     jq '. + {fixture_observed_at_ms:(now*1000)}' "${after}.candidate" > "${after}"
     bun "${SCENARIO_FIXTURES}/real-case-assertions.ts" delivery-resume "${SLACK_STATE_DIR}" "${key}" \
-        "${SCENARIO_AD_SHIM_LOG}" "${HOME}/.claude/projects" "${before}" "${after}" "${delivery}" "${route}"
+        "${SCENARIO_AD_SHIM_LOG}" "${HOME}/.claude/projects" "${before}" "${after}" "${delivery}" "${route}" "${timing}"
 }
 real_wait_launch() {
     # Persona names need not equal their derived key: match by key alone.

@@ -1077,7 +1077,7 @@ t18_cycle_section() {
     mkdir -p "${CYCLE_DIR}"
     on_failure t18_cycle_diagnostics
     t18_value restore_clause restoredAgentDeliveryClause busy_send
-    t18_value refuse_clause REFUSED_AGENT_KEPT_CLAUSE
+    t18_value refuse_clause REFUSED_AGENT_DELIVERY_KEPT_CLAUSE
     t18_value collision adErrorName ErrInstanceIdCollision
     t18_value CYCLE_APPLIED reloadAppliedLogLine 0 0 0 1 0 0 "${SLACK_STATE_DIR}/config.json"
 

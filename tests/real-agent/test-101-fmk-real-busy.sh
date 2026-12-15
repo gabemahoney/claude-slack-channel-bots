@@ -75,7 +75,7 @@ real_start_stub
 start_server --live
 real_wait_launch "${REAL_KEY}"
 real_ad get --instance-id "$(real_instance "${REAL_KEY}")" > "${SCENARIO_ROOT}/busy-fresh-launch.json"
-case_check delivery-launch "${SCENARIO_ROOT}/busy-fresh-launch.json" busy_send
+case_check delivery-launch "${SCENARIO_ROOT}/busy-fresh-launch.json" busy_send "${TIMING}"
 real_dm "${REAL_LABEL}" 'Run exactly four separate sequential Bash calls of sleep 20, each in the foreground. Do not combine calls, use background execution, or end the turn until all four finish. Then acknowledge OK.'
 wait_until 180 'preallowed sleep tool never observed active' busy_active_tool 'sleep 20' "${SCENARIO_ROOT}/busy-tool.json"
 real_dm "${REAL_LABEL}" 'Acknowledge this message without cancelling the remaining separate foreground sleep calls; finish them before ending the turn.'
@@ -171,7 +171,7 @@ start_server --live
 real_wait_relaunch "${REAL_KEY}"
 real_wait_delivery "${REAL_KEY}" 8
 real_ad get --instance-id "$(real_instance "${REAL_KEY}")" > "${SCENARIO_ROOT}/busy-resume-after.json"
-case_check delivery-resume "${SCENARIO_ROOT}/busy-resume-before.json" "${SCENARIO_ROOT}/busy-resume-after.json" busy_send
+case_check delivery-resume "${SCENARIO_ROOT}/busy-resume-before.json" "${SCENARIO_ROOT}/busy-resume-after.json" busy_send server-start "${NEXT_TIMING}"
 wait_until 180 'resumed Busy Send native answer incomplete' case_assert covered-answer 8 "${SCENARIO_ROOT}/busy-resume-after.json"
 echo 'recorded: busy kill/recovery completed'
 TIMING="${NEXT_TIMING}"
@@ -184,7 +184,7 @@ real_wait_delivery "${REAL_KEY}" 10
 real_wait_idle "${REAL_KEY}"
 case_check busy-proof-wait "${SCENARIO_ROOT}/busy-resumed-tool.json" 10
 real_ad get --instance-id "$(real_instance "${REAL_KEY}")" > "${SCENARIO_ROOT}/busy-final-row.json"
-case_check delivery-resume "${SCENARIO_ROOT}/busy-resume-before.json" "${SCENARIO_ROOT}/busy-final-row.json" busy_send
+case_check delivery-resume "${SCENARIO_ROOT}/busy-resume-before.json" "${SCENARIO_ROOT}/busy-final-row.json" busy_send server-start "${TIMING}"
 
 
 case_check launches

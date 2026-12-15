@@ -981,6 +981,31 @@ async function sharedPrinterControl(run: (fixture: {
   }
 }
 
+test('Test 18 delivery-refusal selector prints the production delivery effect, rejecting the old agent selector', () => sharedPrinterControl(async ({ printer }) => {
+  const script = readFileSync(join(REPO_ROOT, 'tests/integration/test-18-fmk-wedged.sh'), 'utf8')
+  const cycle = script.match(/^t18_cycle_section\(\) \{[\s\S]*?^\}/m)?.[0]
+  expect(cycle).toBeDefined()
+  const selectors = [...cycle!.matchAll(/^\s*t18_value refuse_clause (\w+)\s*$/gm)]
+  expect(selectors).toHaveLength(1)
+  const selected = selectors[0]![1]!
+  const expected = reloadPreviewClauses.REFUSED_AGENT_DELIVERY_KEPT_CLAUSE
+  const ref = { name: 'refused', key: 'refused', index: 0, reasonText: '' }
+  const deliveryEffect = reloadPlan.refusedAgentLine({ ...ref, reason: 'agent_delivery_missing' })
+  const agentEffect = reloadPlan.refusedAgentLine({ ...ref, reason: 'missing' })
+  const verify = async (selector: string) => {
+    const printed = await printer.entryValue(selector, [])
+    assert.equal(printed, expected, 'Test 18 must select the delivery-refusal effect')
+    assert.equal(deliveryEffect.includes(printed), true)
+    assert.equal(agentEffect.includes(printed), false)
+  }
+  await verify(selected)
+  // Both exports and printer entries exist, so export/kind checks alone
+  // cannot catch the original selector. Exercise that exact regression.
+  expect(await printer.entryValue('REFUSED_AGENT_KEPT_CLAUSE', []))
+    .toBe(reloadPreviewClauses.REFUSED_AGENT_KEPT_CLAUSE)
+  await expect(verify('REFUSED_AGENT_KEPT_CLAUSE')).rejects.toThrow('Test 18 must select the delivery-refusal effect')
+}))
+
 test('SR-8 printer entries print the current package exports', () => sharedPrinterControl(async ({ printer, scratch }) => {
   const path = join(scratch, 'configured state', testMeasurements.TEST_MEASUREMENTS_FILE_NAME)
   const rows: Array<[string, string[], string | number]> = [

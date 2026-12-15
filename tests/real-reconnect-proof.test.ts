@@ -550,9 +550,9 @@ describe('Agent Delivery lifecycle and scenario controls', () => {
     ...(verb === 'spawn' ? ['--template', names[delivery as keyof typeof names]] : [])] })
   test.each(['typed', 'busy_send'])('actual %s Launch and same-conversation resume; missing/foreign/stale/fresh controls fail', delivery => {
     const current = row(delivery), fresh = call('spawn', delivery), resume = call('resume', delivery)
-    expect(assertDeliveryLaunch(current, [fresh], 'own', delivery, names)).toBe(fresh)
+    expect(assertDeliveryLaunch(current, [fresh], 'own', delivery, names, 'next_step')).toBe(fresh)
     const before = { ...current, fixture_observed_at_ms: 10 }
-    expect(assertDeliveryResume(before, current, [resume], 'own', delivery, names)).toBe(resume)
+    expect(assertDeliveryResume(before, current, [resume], 'own', delivery, names, '', 'server-start', 'next_step')).toBe(resume)
     for (const mutate of [
       (r: any, c: any[]) => { r.busy_send = 'unknown' },
       (r: any, c: any[]) => { r.instance_id = 'foreign' },
@@ -561,13 +561,13 @@ describe('Agent Delivery lifecycle and scenario controls', () => {
       (r: any, c: any[]) => { c[0].words[c[0].words.indexOf('--template') + 1] = 'wrong' },
     ]) {
       const r = structuredClone(current), c = [structuredClone(fresh)]; mutate(r,c)
-      expect(() => assertDeliveryLaunch(r,c,'own',delivery,names)).toThrow()
+      expect(() => assertDeliveryLaunch(r,c,'own',delivery,names,'next_step')).toThrow()
     }
-    expect(() => assertDeliveryResume(before, { ...current, session_id: 'replacement' }, [resume], 'own', delivery, names)).toThrow()
-    expect(() => assertDeliveryResume(before, current, [fresh], 'own', delivery, names)).toThrow('fresh fallback')
-    expect(() => assertDeliveryResume(before, current, [{ ...resume, at: 5 }], 'own', delivery, names)).toThrow()
-    expect(() => assertDeliveryResume(before, current, [resume, { ...resume, at: 21 }], 'own', delivery, names)).toThrow('extra Launches')
-    expect(() => assertDeliveryResume({ ...before, jsonl_path: null }, { ...current, jsonl_path: null }, [resume], 'own', delivery, names)).toThrow('native conversation')
+    expect(() => assertDeliveryResume(before, { ...current, session_id: 'replacement' }, [resume], 'own', delivery, names, '', 'server-start', 'next_step')).toThrow()
+    expect(() => assertDeliveryResume(before, current, [fresh], 'own', delivery, names, '', 'server-start', 'next_step')).toThrow('fresh fallback')
+    expect(() => assertDeliveryResume(before, current, [{ ...resume, at: 5 }], 'own', delivery, names, '', 'server-start', 'next_step')).toThrow()
+    expect(() => assertDeliveryResume(before, current, [resume, { ...resume, at: 21 }], 'own', delivery, names, '', 'server-start', 'next_step')).toThrow('extra Launches')
+    expect(() => assertDeliveryResume({ ...before, jsonl_path: null }, { ...current, jsonl_path: null }, [resume], 'own', delivery, names, '', 'server-start', 'next_step')).toThrow('native conversation')
   })
 
   const collisionRoute = () => {
@@ -580,9 +580,53 @@ describe('Agent Delivery lifecycle and scenario controls', () => {
     return {base,instance,current,before:{...current,fixture_observed_at_ms:base+10},fresh,probe,resume,get,
       calls:[fresh,probe,get,resume],line,log:line()}
   }
+  test.each(['next_step', 'after_turn'] as const)('lifecycle CLI checks fresh %s and the opposite recovery timing, including both Launches', async timing => {
+    const root = mkdtempSync(join(tmpdir(), 'delivery-timing-cli-')), h = collisionRoute()
+    const before = join(root, 'before.json'), after = join(root, 'after.json'), shim = join(root, 'shim.log')
+    const next = timing === 'next_step' ? 'after_turn' : 'next_step'
+    const setMode = (call: { words: string[] }, expected: string) => {
+      call.words[call.words.indexOf('--send-mode') + 1] = expected === 'after_turn' ? 'wait_turn' : 'steer_turn'
+    }
+    const writeCalls = () => writeFileSync(shim, h.calls.map((c, i) =>
+      `call\t${(c.at / 1000).toFixed(6)}\t${i + 1}\t1\tbun\t${c.words.join(' ')}`).join('\n') + '\n')
+    const run = (phase: 'launch' | 'resume', expected: string[]) => runFixture('fixtures/real-case-assertions.ts', [
+      'delivery-' + phase, root, 'busy', shim, root, before,
+      ...(phase === 'resume' ? [after, 'busy_send', 'server-start'] : ['busy_send']), ...expected,
+    ])
+    const reject = async (phase: 'launch' | 'resume', expected: string[], reason: string) => {
+      const result = await run(phase, expected)
+      expect(result.code).toBe(1)
+      expect(result.err.join('\n')).toContain(reason)
+    }
+    try {
+      h.current.jsonl_path = join(root, 'native-session.jsonl'); h.before.jsonl_path = h.current.jsonl_path
+      writeFileSync(h.current.jsonl_path, '')
+      writeFileSync(before, JSON.stringify(h.before)); writeFileSync(after, JSON.stringify(h.current))
+      writeFileSync(join(root, 'server.log'), h.log)
+      setMode(h.fresh, timing)
+      // The first assertion sees only the fresh Launch; recovery switches the
+      // expectation independently, as test-101 does after confirming config.
+      h.calls = [h.fresh]; writeCalls()
+      expect(await run('launch', [timing])).toMatchObject({ code: 0, err: [] })
+      await reject('launch', [next], 'Launch timing is absent, stale or wrong')
+      setMode(h.probe, next); setMode(h.resume, next)
+      h.calls = [h.fresh, h.probe, h.get, h.resume]; writeCalls()
+      expect(await run('resume', [next])).toMatchObject({ code: 0, err: [] })
+      await reject('resume', [timing], 'Launch timing is absent, stale or wrong')
+      for (const call of [h.probe, h.resume]) {
+        setMode(call, timing); writeCalls()
+        await reject('resume', [next], 'Launch timing is absent, stale or wrong')
+        setMode(call, next)
+      }
+      writeCalls()
+      for (const phase of ['launch', 'resume'] as const) for (const expected of [[], ['invalid']]) {
+        await reject(phase, expected, 'expected Busy Send timing must be next_step or after_turn')
+      }
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  })
   test('AU1-2 normal startup collision probe followed by one same-conversation resume passes',()=>{
     const h=collisionRoute()
-    expect(assertDeliveryResume(h.before,h.current,h.calls,h.instance,'busy_send',names,h.log)).toBe(h.resume)
+    expect(assertDeliveryResume(h.before,h.current,h.calls,h.instance,'busy_send',names,h.log,'server-start','next_step')).toBe(h.resume)
   })
   test.each([
     'no collision evidence','foreign collision key','prefix-sharing collision key','collision before probe','collision after resume',
@@ -610,7 +654,7 @@ describe('Agent Delivery lifecycle and scenario controls', () => {
     if(mode==='changed session') h.current.session_id='new-session'
     if(mode==='changed path') h.current.jsonl_path='/scratch/foreign.jsonl'
     if(mode==='stale boundary') h.before.fixture_observed_at_ms=h.base
-    expect(()=>assertDeliveryResume(h.before,h.current,h.calls,h.instance,'busy_send',names,h.log)).toThrow()
+    expect(()=>assertDeliveryResume(h.before,h.current,h.calls,h.instance,'busy_send',names,h.log,'server-start','next_step')).toThrow()
   })
   test('AU1-2 delivery-resume CLI passes its own server log into the collision proof',async()=>{
     const root=mkdtempSync(join(tmpdir(),'resume-collision-cli-')),h=collisionRoute()
@@ -619,7 +663,7 @@ describe('Agent Delivery lifecycle and scenario controls', () => {
     writeFileSync(h.current.jsonl_path,'')
     writeFileSync(before,JSON.stringify(h.before));writeFileSync(after,JSON.stringify(h.current))
     writeFileSync(shim,h.calls.map((c,i)=>`call\t${(c.at/1000).toFixed(6)}\t${i+1}\t1\tbun\t${c.words.join(' ')}`).join('\n')+'\n')
-    const run=()=>runFixture('fixtures/real-case-assertions.ts',['delivery-resume',root,'busy',shim,root,before,after,'busy_send'])
+    const run=()=>runFixture('fixtures/real-case-assertions.ts',['delivery-resume',root,'busy',shim,root,before,after,'busy_send','server-start','next_step'])
     try {
       writeFileSync(log,h.log)
       expect(await run()).toMatchObject({code:0,err:[]})
@@ -643,20 +687,20 @@ describe('Agent Delivery lifecycle and scenario controls', () => {
   }
   test.each(['typed','busy_send'])('AU2-1 explicit forced-before-start %s route returns the actual resume',delivery=>{
     const h=forcedRoute(delivery)
-    expect(assertDeliveryResume(h.before,h.current,h.calls,h.instance,delivery,names,h.log,'forced-before-start')).toBe(h.resume)
+    expect(assertDeliveryResume(h.before,h.current,h.calls,h.instance,delivery,names,h.log,'forced-before-start','next_step')).toBe(h.resume)
   })
   test('forced busy_send resume followed by the real covered reconnect still rejects extra Launches', () => {
     const h = forcedRoute('busy_send')
     const pause = { at: h.base + 30, words: ['pause', '--instance-id', h.instance, '--only-if-waiting'] }
     const reconnect = { at: h.base + 31, words: ['resume', '--instance-id', h.instance, '--delivery', 'busy_send'] }
     expect(() => assertDeliveryResume(h.before, h.current, [h.fresh, h.resume, h.probe, pause, reconnect],
-      h.instance, 'busy_send', names, h.log, 'forced-before-start')).toThrow('resume proof has extra Launches')
+      h.instance, 'busy_send', names, h.log, 'forced-before-start', 'next_step')).toThrow('resume proof has extra Launches')
   })
   test('busy_send server-start proves one resume after its bound collision probe', () => {
     const h = forcedRoute('busy_send')
     const resume = { ...h.resume, at: h.base + 30 }
     expect(assertDeliveryResume(h.before, h.current, [h.fresh, h.probe, resume], h.instance,
-      'busy_send', names, h.log, 'server-start')).toBe(resume)
+      'busy_send', names, h.log, 'server-start', 'next_step')).toBe(resume)
   })
   test.each(['absent collision','foreign collision','collision before probe','collision after observation','collision overlaps probe','collision overlaps observation',
     'missing final bound','nonfinite final bound','reuse flag','equals reuse flag','wrong template','wrong delivery','two probes','two resumes',
@@ -689,7 +733,7 @@ describe('Agent Delivery lifecycle and scenario controls', () => {
     })
   test('AU2-1 forced keyword rejects test-101 probe-before-resume ordering',()=>{
     const h=collisionRoute(),after={...h.current,fixture_observed_at_ms:h.base+30}
-    expect(()=>assertDeliveryResume(h.before,after,h.calls,h.instance,'busy_send',names,h.log,'forced-before-start')).toThrow()
+    expect(()=>assertDeliveryResume(h.before,after,h.calls,h.instance,'busy_send',names,h.log,'forced-before-start','next_step')).toThrow()
   })
   test('AU2-1 CLI route is declared explicitly rather than inferred from Typed delivery',async()=>{
     const root=mkdtempSync(join(tmpdir(),'forced-route-cli-')),h=forcedRoute()
@@ -706,6 +750,22 @@ describe('Agent Delivery lifecycle and scenario controls', () => {
   })
 
   const realScenario = readFileSync(join(import.meta.dir, 'integration/lib/real-scenario.sh'), 'utf8')
+  test.each(['next_step', 'after_turn'])('test-101 forwards fresh %s and confirmed recovery timing to each lifecycle check', timing => {
+    const root = mkdtempSync(join(tmpdir(), 'test101-timing-'))
+    const script = readFileSync(join(import.meta.dir, 'real-agent/test-101-fmk-real-busy.sh'), 'utf8')
+    const lines = script.match(/^(?:TIMING=|NEXT_TIMING=|case_check delivery-(?:launch|resume)\b).*$/gm) ?? []
+    expect(lines).toHaveLength(6)
+    try {
+      const result = spawnSync('bash', ['-c', [
+        'set -euo pipefail', 'SCENARIO_ROOT="$HOME"',
+        'case_check() { printf "%s\\t%s\\n" "$1" "${!#}"; }', ...lines,
+      ].join('\n'), 'test101-timing', timing], { encoding: 'utf8', timeout: 2000,
+        env: hostSafeChildEnv(root, { tools: ['bash'] }) })
+      const next = timing === 'next_step' ? 'after_turn' : 'next_step'
+      expect(result.status).toBe(0); expect(result.stderr).toBe('')
+      expect(result.stdout).toBe(`delivery-launch\t${timing}\ndelivery-resume\t${next}\ndelivery-resume\t${next}\n`)
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  })
   test.each([undefined, 'forced-before-start', 'server-start', 'invalid-route'])(
     'resume helper declares route %s and calls only the selected resume owner', route => {
       const root = mkdtempSync(join(tmpdir(), 'resume-owner-'))
@@ -727,9 +787,9 @@ cscb_run() { printf 'forced\\n' >> "$HOME/calls"; printf 'DRIVER: FORCED resume 
 start_server() { printf 'start:%s\\n' "$*" >> "$HOME/calls"; }
 real_wait_launch() { printf 'connection:%s\\n' "$*" >> "$HOME/calls"; }
 jq() { printf '{}\\n'; }
-bun() { if [[ "$2" == delivery-resume ]]; then printf 'route:%s\\n' "${'${@: -1}'}" >> "$HOME/calls"; fi; }
+bun() { if [[ "$2" == delivery-resume ]]; then printf 'route:%s timing:%s\\n' "${'${10}'}" "${'${11}'}" >> "$HOME/calls"; fi; }
 ${helper![0]}
-real_prove_resume seed ${route === 'server-start' ? 'busy_send' : 'typed'} ${route ?? ''}
+real_prove_resume seed ${route === 'server-start' ? 'busy_send' : 'typed'} ${route ?? ''} ${route === 'server-start' ? 'after_turn' : ''}
 `
         const result = spawnSync('/bin/bash', ['-c', program], { encoding: 'utf8', timeout: 5000,
           env: hostSafeChildEnv(root, { tools: ['wc', 'grep'], extras: { SCENARIO_ROOT: root, SCENARIO_FIXTURES: root,
@@ -742,7 +802,7 @@ real_prove_resume seed ${route === 'server-start' ? 'busy_send' : 'typed'} ${rou
           expect(result.status).toBe(0); expect(result.stderr).toBe('')
           expect(readFileSync(join(root, 'calls'), 'utf8')).toBe('idle\nstop:--stop-bots\n'
             + (route === 'server-start' ? '' : 'forced\nidle\n')
-            + 'start:--live\nconnection:seed  0\nroute:' + (route ?? 'forced-before-start') + '\n')
+            + 'start:--live\nconnection:seed  0\nroute:' + (route ?? 'forced-before-start') + ' timing:' + (route === 'server-start' ? 'after_turn' : '') + '\n')
         }
       } finally { rmSync(root, { recursive: true, force: true }) }
     })
@@ -779,7 +839,7 @@ import { join, resolve } from 'node:path'
 import { assertDeliveryLaunch, assertDeliveryResume, assertCompletedResumeSeed } from ${JSON.stringify(join(import.meta.dir, 'integration/fixtures/real-case-assertions.ts'))}
 import { AGENT_DELIVERY_TEMPLATE_NAMES as names } from ${JSON.stringify(join(import.meta.dir, '../src/agent-director-client.ts'))}
 import { shimCommand } from ${JSON.stringify(join(import.meta.dir, 'integration/fixtures/transcript-receipts.ts'))}
-const [command,state,key,,, arg='', arg2='', arg3='', arg4=''] = process.argv.slice(3)
+const [command,state,key,,, arg='', arg2='', arg3='', arg4='', arg5=''] = process.argv.slice(3)
 function check(value:unknown, reason:string): asserts value { if(!value) throw Error(reason) }
 const delivery=${JSON.stringify(delivery)},callPath=${JSON.stringify(join(root,'lifecycle-calls.json'))}
 const ownCall=(verb:string,at:number)=>({at,words:[verb,'--instance-id','cscb_'+key,'--delivery',delivery,...(delivery==='busy_send'?['--send-mode','steer_turn']:[]),...(verb==='spawn'?['--template',names[delivery as keyof typeof names]]:[])]})
@@ -831,7 +891,7 @@ jq() {
   else command jq "$@"; fi
 }
 ${seedHelpers}
-real_prove_resume seed ${delivery}
+real_prove_resume seed ${delivery} forced-before-start next_step
 `
     try {
       const result = spawnSync('bash', ['-c', code], { encoding: 'utf8', timeout: 4000,

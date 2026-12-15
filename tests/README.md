@@ -1582,6 +1582,18 @@ probe before the single actual resume, expected template/delivery, no reuse
 flag and an own-key collision log whose whole millisecond lies inside the
 probe-to-resume window. No fresh fallback is allowed.
 
+The lifecycle CLI takes `delivery-launch <row.json> <delivery> [timing]`
+or `delivery-resume <before.json> <after.json> <delivery> <route> [timing]`
+after its usual state/key/shim/transcript-root arguments. Busy Send requires
+an explicit `next_step` or `after_turn`; absent or invalid timing fails.
+Typed needs no timing. Test 101 passes its initial leg's timing for the fresh
+Launch and the confirmed opposite timing for both the recovery probe and
+resume, retaining that new timing for its final check. Test 109 passes its
+selected timing through `real_prove_resume`'s fourth argument. The AI Typed
+callers retain their existing arguments. No-model CLI controls in
+`real-reconnect-proof.test.ts` accept both legs and reject a wrong fresh,
+probe or resume mode, plus missing/invalid expectations.
+
 Its `no-send <MARK> <row.json> <ordinal>` retains the legacy branch: any later
 `send-keys` fails, including with a missing row. Covered holds allow only the
 held item's confirmed busy sends in the selected mode with exact fixed text, submitted
@@ -5190,6 +5202,13 @@ script cannot import TypeScript and never retypes a notice text, class
 label, version or settings value that `src/` exports, so it asks the
 printer, which prints the installed package's own export: a constant as it
 is, or a builder's output for the given arguments.
+
+Test 18's delivery-refusal cycle reads `REFUSED_AGENT_DELIVERY_KEPT_CLAUSE`
+from `reload-preview-clauses.ts`; the separate `REFUSED_AGENT_KEPT_CLAUSE`
+continues to describe agent refusal, including Test 40's removal preview.
+`fmk-texts-entries.test.ts` reads Test 18's actual cycle selector and runs its
+registered printer entry against the production delivery-refusal preview;
+the original agent-refusal selector fails this no-model control.
 
 - Usage: `bun "${SCENARIO_FIXTURES}/fmk-texts.ts" <entry> [<arg>...]`, run in
   the scenario's own shell (the printer is not a CSCB process, so not through

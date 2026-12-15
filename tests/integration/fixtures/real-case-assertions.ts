@@ -30,7 +30,9 @@ export function trueCallFlag(call: KeyCall, flag: string): boolean {
 }
 
 /** An actual Launch and authoritative row, never coverage alone. */
-function assertNativeDeliveryArgs(call: KeyCall, delivery: string, timing: 'next_step' | 'after_turn') {
+function assertNativeDeliveryArgs(call: KeyCall, delivery: string, timing?: string) {
+  check(timing === 'next_step' || timing === 'after_turn' || (delivery === 'typed' && timing === undefined),
+    'expected Busy Send timing must be next_step or after_turn')
   const { args } = shimCommand(call.words)
   const values = (flag: string) => args.flatMap((word, i) => word === flag ? [args[i + 1]]
     : word.startsWith(flag + '=') ? [word.slice(flag.length + 1)] : [])
@@ -40,7 +42,7 @@ function assertNativeDeliveryArgs(call: KeyCall, delivery: string, timing: 'next
   const mode = delivery === 'busy_send' ? [timing === 'after_turn' ? 'wait_turn' : 'steer_turn'] : []
   check(JSON.stringify(values('--send-mode')) === JSON.stringify(mode), 'Launch timing is absent, stale or wrong for its delivery')
 }
-export function assertDeliveryLaunch(row: any, calls: KeyCall[], instance: string, delivery: string, templates: Record<string, string>, timing: 'next_step' | 'after_turn' = 'next_step') {
+export function assertDeliveryLaunch(row: any, calls: KeyCall[], instance: string, delivery: string, templates: Record<string, string>, timing?: string) {
   check(delivery === 'typed' || delivery === 'busy_send', 'invalid expected delivery')
   check(row?.instance_id === instance && row.agent === 'claude' && typeof row.session_id === 'string' && row.session_id.length > 0,
     'delivery row has no own native session')
@@ -53,7 +55,7 @@ export function assertDeliveryLaunch(row: any, calls: KeyCall[], instance: strin
   return launch
 }
 
-export function assertDeliveryResume(before: any, after: any, calls: KeyCall[], instance: string, delivery: string, templates: Record<string, string>, serverLog = '', route = 'server-start', timing: 'next_step' | 'after_turn' = 'next_step') {
+export function assertDeliveryResume(before: any, after: any, calls: KeyCall[], instance: string, delivery: string, templates: Record<string, string>, serverLog = '', route = 'server-start', timing?: string) {
   check(before?.instance_id === instance && typeof before.session_id === 'string' && before.session_id.length > 0
     && typeof before.jsonl_path === 'string' && before.jsonl_path.length > 0
     && after?.session_id === before.session_id && after.jsonl_path === before.jsonl_path, 'resume changed native conversation')
@@ -1300,11 +1302,12 @@ try {
     const before = JSON.parse(readFileSync(arg, 'utf8'))
     const after = command === 'delivery-resume' ? JSON.parse(readFileSync(arg2, 'utf8')) : before
     const delivery = command === 'delivery-resume' ? arg3 : arg2
+    const timing = (command === 'delivery-resume' ? arg5 : arg3) || undefined
     const launch = command === 'delivery-resume'
-      ? assertDeliveryResume(before, after, calls(), 'cscb_'+key, delivery, AGENT_DELIVERY_TEMPLATE_NAMES, readFileSync(join(state!,'server.log'),'utf8'), arg4 || 'server-start')
-      : assertDeliveryLaunch(after, calls(), 'cscb_'+key, delivery, AGENT_DELIVERY_TEMPLATE_NAMES)
+      ? assertDeliveryResume(before, after, calls(), 'cscb_'+key, delivery, AGENT_DELIVERY_TEMPLATE_NAMES, readFileSync(join(state!,'server.log'),'utf8'), arg4 || 'server-start', timing)
+      : assertDeliveryLaunch(after, calls(), 'cscb_'+key, delivery, AGENT_DELIVERY_TEMPLATE_NAMES, timing)
     if (command === 'delivery-resume') check(typeof after.jsonl_path === 'string' && existsSync(after.jsonl_path), 'native resume transcript missing')
-    console.log('recorded: delivery lifecycle '+JSON.stringify({phase:command,delivery,instance_id:after.instance_id,
+    console.log('recorded: delivery lifecycle '+JSON.stringify({phase:command,delivery,timing,instance_id:after.instance_id,
       session_id:after.session_id,busy_send:after.busy_send,verb:shimCommand(launch.words).verb,at:launch.at}))
   } else if(command==='resume-seed') {
     const initial = JSON.parse(readFileSync(arg,'utf8')), row = JSON.parse(readFileSync(arg2,'utf8'))

@@ -951,7 +951,8 @@ test.each(['next_step-fresh', 'next_step-resume', 'after_turn-fresh', 'after_tur
     expect(lines.indexOf('ctl held')).toBeLessThan(lines.indexOf('ctl release seed'))
     expect(lines.indexOf('ctl head')).toBeLessThan(lines.indexOf('ctl release head'))
     expect(lines.indexOf('ctl release head')).toBeLessThan(lines.indexOf('ctl final'))
-    expect(lines.filter(l => l === 'resume key busy_send server-start')).toHaveLength(leg.endsWith('resume') ? 1 : 0)
+    expect(lines.filter(l => l.startsWith('resume '))).toEqual(leg.endsWith('resume')
+      ? [`resume key busy_send server-start ${leg.split('-')[0]}`] : [])
   })
 test('switch shell dry run retains both switches and the legacy in-flight precondition', () => {
   const multi = dryLeg('test-110-fmk-real-delivery-switch.sh', 'multi-held')
