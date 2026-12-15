@@ -27,8 +27,8 @@
 #   2 version        the client's package version is the record's client_version, a
 #                    plain major.minor.patch (no pre-release); with
 #                    --package, the package's dependency on agent-director
-#                    is exactly that version; the independent package
-#                    runtime floors are checked at step 6;
+#                    is exactly that version and meets every CSCB floor;
+#                    the runtime floors are also checked at step 6;
 #   3 content        the client's files equal that tarball's;
 #   4 exports        the client exports the required Phase 1 and submission
 #                    safety classes, each an AgentDirectorError class;
@@ -186,6 +186,18 @@ for (const name of ["PHASE1_FLOOR_VERSION", "AGENT_DELIVERY_FLOOR_VERSION", "COD
     fi
     mapfile -t CSCB_FLOORS < "${SCRATCH}/p1.out"
     [ "${#CSCB_FLOORS[@]}" -eq 3 ] || fail '2 (version)' 'invalid package runtime floors'
+    if [[ "${CANDIDATE}" != true ]]; then
+        IFS=. read -r -a PIN_PARTS <<< "${PIN}"
+        for floor_index in "${!CSCB_FLOORS[@]}"; do
+            IFS=. read -r -a CSCB_PARTS <<< "${CSCB_FLOORS[floor_index]}"
+            for i in 0 1 2; do
+                if ((10#${PIN_PARTS[i]} > 10#${CSCB_PARTS[i]})); then break; fi
+                if ((10#${PIN_PARTS[i]} < 10#${CSCB_PARTS[i]})); then
+                    fail '2 (version)' "package pin ${PIN} below CSCB ${CSCB_FLOOR_NAMES[floor_index]} floor ${CSCB_FLOORS[floor_index]}"
+                fi
+            done
+        done
+    fi
 fi
 
 # --- 3 content -----------------------------------------------------------

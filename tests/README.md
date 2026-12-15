@@ -14,16 +14,16 @@ to run each kind safely and how the integration suite is laid out.
 
 ## Pinned AD release and uncertain-input coverage
 
-The base `cscb-ci-base:v12` pins AD runtime and client `0.19.1` independently
+The base `cscb-ci-base:v14` pins AD runtime and client `0.20.0` independently
 of the retained Phase 1 floor `0.12.0` and additional Agent Delivery serving
 floor (see [the floor reference](../docs/agent-director.md#delivery-and-reconnect-compatibility)). Runtime provenance is release commit
-`67c534c165e51c4a4255f7499be25e53ca16bf5c`, verified binary/admin/installer
+`81f209ca19ee2bfb7792246739c6e34e9a08beef`, verified binary/admin/installer
 hashes and the npm client's separate tarball hash/integrity. The legacy
 `0.17.0` fixture fetches and verifies its own installer. See [the base records](../docker/README.md#what-the-base-holds)
 and [pinned-release failure codes/recovery](../docker/README.md#pinned-agent-director-release-check).
 Every `/ci` admission and prepare recheck FAILs lookup, pin, digest or cached
-base drift without an offline path or override; candidate uses the same v12
-base. The next coordinated base bump is v12 to v13.
+base drift without an offline path or override; candidate uses the same v14
+base. The next coordinated base bump is v14 to v15.
 
 Epic 3's logical qualification runtime/client is the frozen AD RC satisfying
 the Agent Delivery floor, through `/ci --ad-candidate-dist`, while the
@@ -477,10 +477,10 @@ tests/
                                    # the server; a re-check that cannot run logs once and changes nothing; an ErrInvalidFlags reuse holds or stops; the floor's
                                    # release-candidate form launches; development builds (`0.0.0-dev`, `dev`) are refused, launching nothing; CSCB judges the
                                    # binary's version, never the client's package version (see fmk scenarios below)
-                                   # Also verifies actual 0.18.8 refusal in a separate fresh HOME/store with the candidate client:
+                                   # Also verifies actual 0.18.8 refusal in a separate fresh HOME/store with the current client:
                                    # version probes only, one Agent Delivery floor record and no Bot/session/Slack service
                                    # Contained codex-start/codex-runtime stand-ins pass the earlier floors but fail Codex Bots: exact new-class messages,
-                                   # no session work at refusal, one runtime nonzero stop, unchanged worker/row and restored candidate runtime.
+                                   # no session work at refusal, one runtime nonzero stop, unchanged worker/row and restored current runtime.
     test-21-fmk-teardown.sh # original Typed teardown-fault cases, plus covered uncertainty/checked-kill refusal and healthy peer; first launch: fake Slack credentials and daemon marker stay out of an unseeded tmux server; fake GH_TOKEN passes.
                                    # HO §7 scenario 9, fmk: teardowns that meet a conflict stop nothing; a pending persona's teardown escalates to a kill;
                                    # after a passing precheck a teardown whose kills fail restarts the server under clean_restart --server and leaves it stopped under
@@ -2009,7 +2009,7 @@ Only the CI-image marker is substituted in the isolated child; receipt audits,
 production parsers, CLI logic and stdout/stderr remain real. These host cases
 need no container, installed package, native agent or model call.
 
-Run these controls only in the marked `cscb-ci-base:v12` image or a CI test
+Run these controls only in the marked `cscb-ci-base:v14` image or a CI test
 image derived from it (see
 `docker/README.md`), which supplies Bun, Python 3, Bash and jq. Set
 `AI_CONTROLS_PACKAGE` to the absolute `package/` directory extracted from a
@@ -2026,7 +2026,7 @@ docker run --rm --network none --memory 512m --cpus 1 --pids-limit 128 \
   --mount type=bind,src="$PWD/tests",dst=/tests,readonly \
   --mount type=bind,src="$AI_CONTROLS_PACKAGE",dst=/control/package,readonly \
   --mount type=bind,src="$PWD/node_modules",dst=/control/node_modules,readonly \
-  --entrypoint /usr/local/bin/bun cscb-ci-base:v12 \
+  --entrypoint /usr/local/bin/bun cscb-ci-base:v14 \
   /tests/real-agent/ai-readback-controls.ts
 ```
 
@@ -3071,7 +3071,7 @@ root, with the existing base image available (no pull/build):
     --mount "type=bind,src=$PWD/tests/runner.sh,dst=/source/runner.sh,readonly" \
     --mount "type=bind,src=$PWD/tests/runner-keep-going-controls.py,dst=/controls.py,readonly" \
     --mount "type=bind,src=$CI_CONTROL_LOCK,dst=/run/cscb-ci-performance.lock,readonly" \
-    --entrypoint /usr/bin/python3 cscb-ci-base:v12 /controls.py
+    --entrypoint /usr/bin/python3 cscb-ci-base:v14 /controls.py
 )
 ```
 
@@ -3087,8 +3087,8 @@ marker. Inspect images/containers only through the safe inspection wrapper.
 Test 74 follows Test 72 among this branch's current scripts, with only
 `# ci-requires: test-1`. It belongs to the ordinary Scheduler lane (no native
 agent/model calls or package download). Its script and helper are contained
-in the candidate image; invoke it through `/ci --ad-candidate-dist … test-74`
-on the frozen RC and matching client. It does not run on the host.
+in the ordinary test image; invoke it through `/ci test-74`
+on the published runtime and matching client. It does not run on the host.
 
 | Switch scenario | Prerequisite | Lane | Duration |
 |---|---|---|---|
@@ -3113,7 +3113,7 @@ SELECTIVE qualification remains distinct from the published-client FULL gate.
 Test 75 (`test-75-fmk-agent-delivery-upgrade.sh`, prerequisite `test-1`) runs
 in one disposable Local-lane container because it retrieves the exact
 published bridge package and pinned historical AD artifacts. Invoke it through
-`/ci --ad-candidate-dist <agent-delivery-capable-dist> test-75`; no model calls or
+`/ci test-75`; no model calls or
 `-fmk-real-` leg is required. Its actual verdict stays SELECTIVE. The fixture's
 [README](fixtures/agent-delivery-upgrade/README.md) records producer commit,
 layout, generation, path relocations, package provenance, safety and receipt
@@ -3341,12 +3341,12 @@ continues to mean every integration script.
 ### Version-specific displayed-state coverage (b.iy3)
 
 Tests 42 and 43 depend on test-1 and use fresh fmk HOME, store and tmux socket.
-Test 42 selects the image’s current runtime (committed base 0.19.1; a candidate
+Test 42 selects the image’s current runtime (committed base 0.20.0; a candidate
 overlay when one is given). Test 43 selects separately verified off-PATH
 0.17.0 through `SCENARIO_AD_START=0.17.0`, without downgrading the current store
-or changing the installed candidate client. Both check the default image and
-selected runtime against their version/commit/digest records. The frozen-RC run
-must prove both displayed-state paths; retain code/package identity, the candidate
+or changing the installed current client. Both check the default image and
+selected runtime against their version/commit/digest records. The published-release run
+must prove both displayed-state paths; retain code/package identity, the current
 client and each selected runtime's version/commit/digest, plus each invocation's
 verdict and evidence location with the gate records.
 
@@ -3748,10 +3748,10 @@ fmk mode. Sourcing also:
   `install_ad_legacy_displayed`, which installs the separately verified
   legacy displayed-state fixture only into a fresh agent-director directory,
   using this scenario's isolated HOME, store and tmux socket. The default
-  `release` selects the image's recorded runtime (committed base 0.19.1;
+  `release` selects the image's recorded runtime (committed base 0.20.0;
   candidate overlay when one is given); a shared-mode script that sets
   `SCENARIO_AD_START` fails. Current-package candidate legs use the matching candidate
-  client; package/lock pins are 0.19.1. Test 20 separately installs verified
+  client; package/lock pins are 0.20.0. Test 20 separately installs verified
   real 0.18.8 in a fresh HOME/store for its floor refusal without changing that client;
 - writes no agent-director `config.toml`, so agent-director runs on its
   default settings. Scenarios 10, 20 (Test 23) and 24 (Test 26) are the exceptions: they
@@ -3852,7 +3852,7 @@ Each change to the install goes through one helper:
   runbook step that runs its own install command calls `reshim_ad` after it.
   A dangling admin link is checked and refused too. Test 0's
   `versioned_reshim` leg builds a private versioned runtime/admin fixture
-  from the image's release artifacts, so both the 0.19.1 base and candidate
+  from the image's release artifacts, so both the 0.20.0 base and candidate
   images exercise re-shimming this layout.
 - `swap_ad_binary <release|0.10.0|<abs-path>>` replaces only the binary behind
   the shim at the standard path (the release's, 0.10.0's, or a stand-in
@@ -4394,7 +4394,7 @@ The contract for a scenario:
 These hold for every fmk script:
 
 - It runs on the image's recorded runtime/client, with committed base pins
-  0.19.1, or a candidate overlay when one is given,
+  0.20.0, or a candidate overlay when one is given,
   unless it selects the
   0.10.0 migration fixture or the isolated 0.17.0 displayed-state fixture
   through `SCENARIO_AD_START`. It runs at
@@ -4694,13 +4694,13 @@ not a scenario.
 
 Test 20 checks all three serving floors and retains its client-minimum/hold controls.
 Its actual 0.18.8 refusal leg uses a separate fresh contained HOME/store and
-verified downloaded binary/admin/installer because the candidate image overlay
-replaces the base executable. It keeps the candidate client so this branch's new
+verified downloaded binary/admin/installer, independently of the image's current
+executable. It keeps the current client so this branch's new
 imports load. Exactly one `ad-below-agent-delivery-floor` record names 0.19.0
 and the joint install; version probes only, no Bot/session/Slack service, and
-the parent candidate runtime is verified afterward. No stand-in supplies this
-actual historical-runtime proof. The frozen-RC run must prove this refusal and
-parent-runtime restoration; retain code/package, candidate runtime/client and
+the parent current runtime is verified afterward. No stand-in supplies this
+actual historical-runtime proof. The published-release run must prove this refusal and
+parent-runtime restoration; retain code/package, current runtime/client and
 historical binary/admin/installer identities with the per-invocation verdict
 and evidence location in the gate records.
 
@@ -4740,7 +4740,7 @@ step; every other change replaces only the binary behind it:
 
 | Leg | Behind the shim, in order |
 |---|---|
-| set-up | the selected current runtime (committed base 0.19.1; a candidate overlay when one is given) |
+| set-up | the selected current runtime (committed base 0.20.0; a candidate overlay when one is given) |
 | 8a | 0.10.0 (`swap_ad_binary 0.10.0`), then the release |
 | 8b | the release; nothing at the standard path (`hide_ad_install` moves the shim and the binary aside, and no `agent-director` is on the server's PATH); the stand-in reporting no parseable version (`restore_ad_install_with_stand_in unparseable pass`); the release |
 | 8c | 0.10.0, then the release once the server has stopped |
@@ -4913,8 +4913,8 @@ report, no daemon running, only `version` calls through the shim since the
 start (the shim log is read whole, since the refused daemon never wrote its
 PID file), no new tmux session and no new stub record line.
 
-The committed base holds the 0.19.1 runtime and separate 0.17.0 and 0.10.0
-fixtures. Serving checks require 0.20.0 or later (0.20.0-rc.1 included), so the old base runtime correctly refuses without an overlay. The package pin remains 0.19.1 until the published-pin task; a 0.20.0 active client/runtime may coexist with it only in candidate mode. Candidate package checks still enforce the native minimum, all three CSCB floors, content, hashes and runtime identity; only exact package-pin equality and version syntax are relaxed. Overlay results, even using a published dist, remain SELECTIVE/non-gate evidence; native collab1 Codex and final published gates keep their existing restrictions. Candidate qualification overlays the selected current runtime/client, while
+The committed base holds the 0.20.0 runtime and separate 0.17.0 and 0.10.0
+fixtures. The committed package pin and runtime both meet the 0.20.0 serving floor without an overlay. Future candidate runs may overlay the selected current runtime/client. Candidate package checks still enforce the native minimum, all three CSCB floors, content, hashes and runtime identity; only exact package-pin equality and version syntax are relaxed. Overlay results, even using a published dist, remain SELECTIVE/non-gate evidence; native collab1 Codex and final published gates keep their existing restrictions. Scenario
 23a still uses the stand-in reporting `<next-patch-above-floor>-rc.1`, the form
 8d's passing wrapper reports, to test prerelease comparison. That stand-in is
 not the actual-old-runtime refusal proof. `dev` is not a CSCB constant: the script quotes it, citing

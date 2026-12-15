@@ -7,6 +7,7 @@ import { describe, expect, test } from 'bun:test'
 import { spawnSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
+import { tmpdir } from 'node:os'
 import { AGENT_DELIVERY_FLOOR_VERSION, CODEX_BOTS_FLOOR_VERSION, PHASE1_FLOOR_VERSION } from '../src/ad-version-gate.ts'
 import { BELOW_CLIENT_MIN_VERSION, CLIENT_MIN_VERSION, PRE_CODEX_BOTS_AD_VERSION, CODEX_BOTS_VERSION, CODEX_BOTS_RC_VERSION, CI_AD_CLIENT_VERSION, CI_AD_RUNTIME_COMMIT, CI_AD_RUNTIME_VERSION, OLD_AD_VERSION, PRE_AGENT_DELIVERY_AD_VERSION } from './test-helpers/agent-director-versions.ts'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
@@ -21,7 +22,7 @@ function block(text: string, start: string, end: string): string {
 }
 
 function shell(program: string, extras: Record<string, string> = {}, files: Record<string, string> = {}) {
-  const home = mkdtempSync('/tmp/cscb-ad-runtime-')
+  const home = mkdtempSync(join(tmpdir(), 'cscb-ad-runtime-'))
   try {
     for (const [name, contents] of Object.entries(files)) {
       mkdirSync(dirname(join(home, name)), { recursive: true })
@@ -31,7 +32,7 @@ function shell(program: string, extras: Record<string, string> = {}, files: Reco
       cwd: repo,
       env: hostSafeChildEnv(home, {
         tools: ['bash', 'bun', 'head', 'jq', 'cat', 'sed', 'mktemp', 'rm'],
-        extras: { SLACK_STATE_DIR: join(home, 'state'), ...extras },
+        extras: { TMPDIR: tmpdir(), SLACK_STATE_DIR: join(home, 'state'), ...extras },
       }),
       encoding: 'utf8', timeout: 3000,
     })
@@ -79,6 +80,7 @@ source scripts/ci-base-build.sh
     ['latest client above the host floor', CI_AD_CLIENT_VERSION, CI_AD_CLIENT_VERSION, PHASE1_FLOOR_VERSION, 0],
     ['client differs from its record', PHASE1_FLOOR_VERSION, CI_AD_CLIENT_VERSION, PHASE1_FLOOR_VERSION, 1],
     ['package pin differs from its client', CI_AD_CLIENT_VERSION, PHASE1_FLOOR_VERSION, PHASE1_FLOOR_VERSION, 1],
+    ['matching package/client below the highest floor', PRE_CODEX_BOTS_AD_VERSION, PRE_CODEX_BOTS_AD_VERSION, PHASE1_FLOOR_VERSION, 1],
   ] as const)('client provenance: %s', (_label, clientVersion, packagePin, floor, exitCode) => {
     const check = source('docker/ad-client-check.sh')
     const result = shell(`
@@ -96,7 +98,7 @@ bun() { printf '%s\n' "$PACKAGE_FLOOR" "$DELIVERY_FLOOR" "$CODEX_FLOOR"; }
 ${block(check, '# --- 2 version', '# --- 3 content')}
 `, {
       AD_VERSION: CI_AD_RUNTIME_VERSION,
-      AD_CLIENT_VERSION: CI_AD_CLIENT_VERSION,
+      AD_CLIENT_VERSION: clientVersion === PRE_CODEX_BOTS_AD_VERSION ? PRE_CODEX_BOTS_AD_VERSION : CI_AD_CLIENT_VERSION,
       PACKAGE_FLOOR: floor,
       DELIVERY_FLOOR: AGENT_DELIVERY_FLOOR_VERSION,
       CODEX_FLOOR: CODEX_BOTS_FLOOR_VERSION,
@@ -104,6 +106,9 @@ ${block(check, '# --- 2 version', '# --- 3 content')}
     expect(result.status).toBe(exitCode)
     if (exitCode === 0) expect(result.stderr).toBe('')
     else expect(result.stderr).toContain('2 (version)')
+    if (clientVersion === PRE_CODEX_BOTS_AD_VERSION) {
+      expect(result.stderr).toContain(`package pin ${PRE_CODEX_BOTS_AD_VERSION} below CSCB Codex Bots floor ${CODEX_BOTS_FLOOR_VERSION}`)
+    }
   })
 
   test.each([

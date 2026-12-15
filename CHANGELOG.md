@@ -6,6 +6,8 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
 
 ## Unreleased
 
+- The bundled client and CI runtime now use published agent-director 0.20.0 (commit `81f209ca`); the CI base is `cscb-ci-base:v14`. Rebuild it with `scripts/ci-base-build.sh` before running CI. See [the pinned-release check](docker/README.md#pinned-agent-director-release-check).
+
 - Agent Delivery and `busy_send_timing` are Claude-only: Codex uses typed delivery and omits both keys. Boot installs three templates without `agent_args`; confirmed apply never refreshes them.
 
   Each Claude launch/resume supplies current delivery and Busy Send `send_mode`; Codex resume carries only its instance ID. See [launch construction](docs/architecture.md#server-managed-startup-event-1) and the [Agent](docs/migration.md#upgrading-to-agent-selection) and [Delivery](docs/migration.md#upgrading-to-per-bot-agent-delivery) migration procedures.
@@ -14,7 +16,7 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
 
 ### Breaking changes
 
-- Every serving client now requires agent-director 0.20.0 or later (0.20.0-rc.N included), even with only Claude Bots. A binary passing the older floors but below this one produces `ad-below-codex-bots-floor` at startup or a runtime stop; host checks still pass with a note. Follow the maintained [coordinated installation](docs/migration.md#upgrading-to-per-bot-agent-delivery) before starting; the exact client pin remains `agent-director@0.19.1`.
+- Every serving client now requires agent-director 0.20.0 or later (0.20.0-rc.N included), even with only Claude Bots. A binary passing the older floors but below this one produces `ad-below-codex-bots-floor` at startup or a runtime stop; host checks still pass with a note. Follow the maintained [coordinated installation](docs/migration.md#upgrading-to-per-bot-agent-delivery) before starting; the exact client pin is `agent-director@0.20.0`.
 
 - Every persona now requires `agent`; supported values are exact `"claude"` and `"codex"`. Upgrade from 0.19.5 straight to this release; a 0.19.4 host follows [Upgrading to per-Bot Agent Delivery](docs/migration.md#upgrading-to-per-bot-agent-delivery), which installs this release. Either way, this release refuses each Bot until you add `"agent": "claude"` to every Bot, read the preview and confirm, then verify successful application; follow [Upgrading to agent selection](docs/migration.md#upgrading-to-agent-selection).
 

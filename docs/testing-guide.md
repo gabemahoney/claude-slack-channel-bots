@@ -590,7 +590,7 @@ Header/roots admission in `src/server.ts` and `src/registry.ts` adds no agent-di
 
 MCP policy/recovery changes in `src/delivery-engine.ts`, `src/session-manager.ts`, `src/covered-delivery.ts`, `src/health-check.ts`, `src/restart.ts`, `src/server.ts` and `src/unavailable-retry.ts` retain every gate above. Modules without a separate row follow their mapped session paths. Receipt epochs are memory-only; profile checks reuse existing full-row reads and invocation ownership adds no probe or timer. No numerical, cadence, provenance, kill/launch or per-persona boundary is relaxed.
 
-The current harnesses above carry Claude workers. Injected production unit/composition harnesses, including `tests/delivery-engine-budget.test.ts`, can independently select Codex configuration and actual rows, both switch directions and unknown identity. They support, rather than replace, mandatory Test 32, companion Test 42, full Unit Tests and /ci. The pinned client/image is AD 0.19.1. Codex stays pending before its first prompt; synthetic capability fixtures do not establish native readiness. Isolated Test 41 is neither Test 32 N3 nor Epic 6 live Bot acceptance. Do not relabel a Claude worker, send a bootstrap prompt, use `allow_pending`, add special grace or substitute a later client to manufacture Codex coverage. Shared harness/script changes belong to their assigned owner; no budget-script change is implied here.
+The current harnesses above carry Claude workers. Injected production unit/composition harnesses, including `tests/delivery-engine-budget.test.ts`, can independently select Codex configuration and actual rows, both switch directions and unknown identity. They support, rather than replace, mandatory Test 32, companion Test 42, full Unit Tests and /ci. The pinned client/image is AD 0.20.0. Codex stays pending before its first prompt; synthetic capability fixtures do not establish native readiness. Isolated Test 41 is neither Test 32 N3 nor Epic 6 live Bot acceptance. Do not relabel a Claude worker, send a bootstrap prompt, use `allow_pending`, add special grace or substitute a later client to manufacture Codex coverage. Shared harness/script changes belong to their assigned owner; no budget-script change is implied here.
 
 `tests/permission-poller.test.ts` pins first-sighting/change/idle read counts,
 tracked-request polling, missing timestamps, reset/unlisted-row forgetting
@@ -687,8 +687,8 @@ The test process imports no client value, changes no PATH, never sets its own `C
 
 ### Pinned-release and uncertain-input regressions
 
-The current base is `cscb-ci-base:v12`: runtime and exact client `0.19.1`,
-release commit `67c534c165e51c4a4255f7499be25e53ca16bf5c`. These committed pins
+The current base is `cscb-ci-base:v14`: runtime and exact client `0.20.0`,
+release commit `81f209ca19ee2bfb7792246739c6e34e9a08beef`. These committed pins
 are independent of the client minimum, retained `0.12.0` Phase 1 floor and
 additional `0.19.0` Agent Delivery serving floor. The legacy `0.17.0` fixture verifies its own installer.
 `ci-live-docker.test.ts` discovers every base consumer, the candidate included,
@@ -724,11 +724,10 @@ The integration scripts and real-agent fixtures run inside the Docker CI harness
 
 Shell-script jq programs must run on jq 1.6. Never name a jq variable after a jq keyword (see `JQ_KEYWORDS` in `tests/fmk-source-audit.test.ts`); build evidence objects from CLI bindings with explicit `key: $variable` pairs, never `{name}` shorthand, which reads input fields. Cover extracted jq predicates with host-safe unit cases showing both true and false outcomes; `shell jq keyword audit and Test 18 executable programs` in that suite audits keyword variables and executes Test 18's jq programs.
 
-The `cscb-ci-base:v12` runtime is AD 0.19.1, independently pinned from CSCB's
-0.19.1 npm client, the installed client's minimum, the retained 0.12.0 Phase 1
-floor and additional 0.19.0 Agent Delivery serving floor. The published 0.19.1
-release replaced Epic 3's frozen-RC candidate overlay as the committed base at
-the Published-client gate; these descriptions supply no runtime verdict.
+The `cscb-ci-base:v14` runtime is AD 0.20.0, independently pinned from CSCB's
+0.20.0 npm client, the installed client's minimum, the retained 0.12.0 Phase 1
+floor, 0.19.0 Agent Delivery floor and 0.20.0 Codex Bots floor. The published 0.20.0
+release is the committed base; these descriptions supply no runtime verdict.
 
 Test 42 exercises the selected current runtime's serving startup, delivery-client
 normalization, receipt extension and permission-poller HTTP posts. Test 43 uses
@@ -800,13 +799,13 @@ Test 75 (`test-75-fmk-agent-delivery-upgrade.sh`, prerequisite `test-1`) is a
 Local-lane stub-worker scenario, counted exactly once in the planner's
 `otherLanes.local` and absent from Lane 1 and scheduled jobs. Run it separately
 in one network-capable disposable container with
-`/ci --ad-candidate-dist <agent-delivery-capable-dist> test-75`; retain its SELECTIVE
+`/ci test-75`; retain its SELECTIVE
 verdict and identities alongside the other lanes' same-commit evidence.
 The exact published bridge 0.19.4 with real,
 hash-verified AD 0.18.8 first starts all three Conversations and receipts its
 historical queues. After bridge `stop --stop-bots`, authoritative stopped rows
 and verified exited agent/pane processes, one scratch installation path and
-the same store receive `PACKAGE_TGZ`, the exact candidate client and the RC's
+the same store receive `PACKAGE_TGZ`, the pinned published client and release's
 real installer/migrations. Alpha/Bravo must resume identical native sessions
 with their own explicit `typed`/`busy_send` Launch values and authoritative
 `not_covered`/`covered` observations. Charlie's absent key causes exactly one
@@ -829,8 +828,8 @@ successful own-value resume. Early EXIT scans cover success/failure output and
 every Slack API record's explicit `args_token_like=false` before releasing
 deferred diagnostics; intentional credential/package inputs are excluded.
 
-The committed runtime/client pins are the published 0.19.1 and the base is
-`cscb-ci-base:v12`, moved at the Published-client gate. Before that gate,
+The committed runtime/client pins are published 0.20.0 on
+`cscb-ci-base:v14`. The earlier Published-client gate used 0.19.1 on v12. Before that gate,
 Epic 3 kept the pins at 0.18.8 on `cscb-ci-base:v11` and qualified on the
 frozen RC binary and matching client in disposable candidate images, with
 Compile, Unit Tests and commit checks on an uncommitted client overlay recorded
@@ -859,10 +858,10 @@ native `--resume` argv reject fresh fallback or extra/out-of-order probes.
 
 Test 20's actual-old-runtime leg acquires and verifies the real 0.18.8 release
 binary/admin/installer into a separate fresh contained HOME/store, retaining
-the candidate client: the overlay replaced the base executable, and the pinned
-client cannot load this branch's new imports. During the refused CSCB start it requires version probes only,
+the pinned current client, independently of the historical runtime.
+During the refused CSCB start it requires version probes only,
 no Bot/session/Slack service and exactly one `ad-below-agent-delivery-floor`
-record naming 0.19.0 and the joint install, then verifies the parent candidate
+record naming 0.19.0 and the joint install, then verifies the parent current
 runtime is intact. A stand-in cannot qualify this leg. Keep its Phase 1,
 client-minimum and hold controls and the [floor call boundary](#agent-director-call-budget-checks).
 
@@ -1115,7 +1114,7 @@ decoder against an inert executable, then tests refusal fallback/capacity retry
 and conditional-pause details through CSCB. It reads the candidate only and
 does not prove native-agent transport or enable conditional pause.
 
-The 0.20.0 client/runtime (0.20.0-rc.1 included) can run through the candidate overlay while the committed client and CI pins remain 0.19.1. A serving run on that old runtime correctly refuses. Candidate package checks relax exact pin equality and version syntax only: native minimum, all three CSCB floors, hashes, content and runtime identity still apply. Record these runs as SELECTIVE/non-gate evidence, including a published dist used through the overlay; final published gating and native collab1 Codex retain their separate restrictions.
+The committed 0.20.0 client/runtime meets the serving floor without an overlay. Future candidate runs can use the retained overlay mechanism. Candidate package checks relax exact pin equality and version syntax only: native minimum, all three CSCB floors, hashes, content and runtime identity still apply. Record these runs as SELECTIVE/non-gate evidence, including a published dist used through the overlay; final published gating and native collab1 Codex retain their separate restrictions.
 
 Scenario runtime provenance accepts prerelease/build suffixes only when
 the release record has boolean `candidate_overlay: true`. Ordinary records
@@ -2224,7 +2223,7 @@ through `tests/integration/fixtures/fmk-texts.ts`, never copied script limits.
 | Durable acceptance | p99 below 50 ms over all burst acceptance stores, accepted and held items included; exclude post-ACK fixation appends from the count and percentile. Every membership group also checks each persona separately. |
 | Real-agent latency (N2) | After storage, typing p95 at most 2 seconds and receipt-confirmed delivery p95 at most 10 seconds. |
 | Held-reply resolution | Strict limit: `THREAD_REPLY_HOLD_MS` from CSCB's receipt of the Event plus that hold's own durable resolution append. Pass when excess over this limit is at most 100 ms; fail above it. Every `post-hold` line prints signed `excess_ms` and `allowance_ms`, including failed or missing results. |
-| Agent-director calls (N3) | At most `DELIVERY_MAX_AD_CALLS_PER_S` × 10 (40) per persona in every sliding half-open 10-second window of the measured phase, and none in the observed empty-queue interval (`empty_calls` must be 0). The fixture conservatively counts every CSCB call in its per-instance evidence, excluding harness calls. On the pinned agent-director 0.19.1, `list` doesn't show unproven requests, so one turn-end read is required to catch b.92q's race. Test 32 opens the empty-queue window one poll interval plus a 1000 ms margin after the final turn-end transition, conservatively waiting from its observation of that transition; the margin covers list/get latency and dispatch. Separately, `n3-turn-end` asserts at most 1 counted `get` per persona from AD's final `state_changed_at` to that idle boundary; those reads still count toward the sliding rate limit. Follow-up: when CSCB moves to an agent-director whose `list` exposes unproven requests, drop the turn-end read and return to the original window. |
+| Agent-director calls (N3) | At most `DELIVERY_MAX_AD_CALLS_PER_S` × 10 (40) per persona in every sliding half-open 10-second window of the measured phase, and none in the observed empty-queue interval (`empty_calls` must be 0). The fixture conservatively counts every CSCB call in its per-instance evidence, excluding harness calls. On the pinned agent-director 0.20.0, `list` doesn't show unproven requests, so one turn-end read is required to catch b.92q's race. Test 32 opens the empty-queue window one poll interval plus a 1000 ms margin after the final turn-end transition, conservatively waiting from its observation of that transition; the margin covers list/get latency and dispatch. Separately, `n3-turn-end` asserts at most 1 counted `get` per persona from AD's final `state_changed_at` to that idle boundary; those reads still count toward the sliding rate limit. Follow-up: when CSCB moves to an agent-director whose `list` exposes unproven requests, drop the turn-end read and return to the original window. |
 | Hung name fallback (N4) | Strict limit: `NAME_LOOKUP_TIMEOUT_MS` (2 seconds). Pass when excess is at most the same 100 ms allowance; fail above it. Every `n4` line prints `fallback_ms`, `excess_ms` and `allowance_ms`. |
 | Startup load | Record the measured start's external start-to-ready time with the seeded Joined Thread count; no pass bound. `population` is per persona; `joined` is the total across recipients. |
 

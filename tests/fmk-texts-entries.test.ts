@@ -916,8 +916,7 @@ function sharedPrinterEvidence() {
 async function sharedPrinterControl(run: (fixture: {
   scratch: string; pkg: string; body: string; printer: any; evidence: ReturnType<typeof sharedPrinterEvidence>; variant?: string
 }) => Promise<void>, isolated = false, variant?: string) {
-  mkdirSync('/tmp/c9', { recursive: true })
-  const scratch = mkdtempSync('/tmp/c9/shared-printer-audit-'), pkg = REPO_ROOT
+  const scratch = mkdtempSync(join(tmpdir(), 'shared-printer-audit-')), pkg = REPO_ROOT
   const previousRoot = process.env.SCENARIO_ROOT
   const source = readFileSync(PRINTER_PATH, 'utf8')
   writeFileSync(join(scratch, 'printer-source.ts'), source)

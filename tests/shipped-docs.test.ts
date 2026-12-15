@@ -13598,7 +13598,7 @@ const RC_EVIDENCE_ROWS: readonly (readonly [file: string, row: DocRow])[] = [
     ci('The frozen-RC native run must prove the unchanged barriers'), ci('code/package, runtime/client and native identities'), ci('per-invocation verdicts and evidence locations'), ci('durations only from those retained measurements'),
   ]]],
   [TESTS_README_FILE, ['historical refusal', sectionOf(TESTS_README_FILE, '#### Scenario 8: test-20'), [
-    ci('The frozen-RC run must prove this refusal and parent-runtime restoration'), ci('code/package, candidate runtime/client'), ci('historical binary/admin/installer identities'), ci('per-invocation verdict and evidence location in the gate records'),
+    ci('The published-release run must prove this refusal and parent-runtime restoration'), ci('code/package, current runtime/client'), ci('historical binary/admin/installer identities'), ci('per-invocation verdict and evidence location in the gate records'),
   ]]],
 ]
 

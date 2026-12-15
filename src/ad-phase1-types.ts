@@ -6,7 +6,7 @@
  * client's own result type, as a type. Every Phase 1 result and parameter
  * field (`kill_sent`, `launch_started_at`, `liveness_note`, `pre_trust`,
  * `reuse_finished`) is the client's own declaration, read through the
- * client's types (`KillResult`, `StatusResult`, `GetResult`, `ListRow`,
+ * client's types (`KillResult`, `StatusResult`, `GetResult`,
  * `SpawnResult`, `ResumeResult`, `SpawnParams`); this module declares no
  * field. `SpawnParams.reuse_finished` is the reuse spawn's flag, which the 0.11.0 client emits as `--reuse-finished` for
  * `reuse_finished: true` (its spawn flag builder,
