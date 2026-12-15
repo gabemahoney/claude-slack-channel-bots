@@ -181,7 +181,8 @@ import {
   type ClassRecord,
   type OutageClass,
 } from '../src/outage-state.ts'
-import { stuckLaunchHeldText, stuckLaunchRelaunchingText } from '../src/pending-row.ts'
+import { STUCK_LAUNCH_HUMAN_ONLY_LINE, stuckLaunchAttachRemedyLine, stuckLaunchHeldText, stuckLaunchRelaunchingText, type StuckLaunchReadinessFields } from '../src/pending-row.ts'
+import { CLAUDE_PROFILE, CODEX_PROFILE, CODEX_READINESS_VERSION_UNQUALIFIED_LINE, CODEX_READINESS_RESUME_GOAL_LINE, CODEX_READINESS_UNKNOWN_LINE } from '../src/agent-profiles.ts'
 import { buildPromptPostedWithoutTsLine, buildWedgeWarningText } from '../src/permission-poller.ts'
 import { describeThrownValue, MAX_LOGGED_MESSAGE_LENGTH, describeSlackCallFailure } from '../src/persona-connection-errors.ts'
 import { buildHoldSettleFailedLine } from '../src/persona-destination-hold.ts'
@@ -637,17 +638,41 @@ function startupErrorEntries(): NoticeEntry[] {
   ]
 }
 
-/** the stuck-launch posts. */
+/** All stuck-launch forms stay in the one notice catalogue. */
+const STUCK_LAUNCH_FORMS = [
+  { label: 'relaunching', builder: stuckLaunchRelaunchingText.name, render: (row?: StuckLaunchReadinessFields) => stuckLaunchRelaunchingText(KEY, adLaunchBoundMs(DEFAULT_AD_SETTINGS_IN_EFFECT), row) },
+  { label: 'held with attach', builder: stuckLaunchHeldText.name, render: (row?: StuckLaunchReadinessFields) => stuckLaunchHeldText(KEY, SAMPLE_LAUNCH_START_DEFAULT, false, row) },
+  { label: 'held without attach', builder: stuckLaunchHeldText.name, render: (row?: StuckLaunchReadinessFields) => stuckLaunchHeldText(KEY, SAMPLE_LAUNCH_START_DEFAULT, true, row) },
+] as const
+const UNKNOWN_READINESS_INPUTS: readonly (readonly [label: string, reason: string])[] = [
+  ['benign unknown', 'READINESS-RAW-SENTINEL-7f3a'],
+  ['token-bearing unknown', fakeToken(BOT_TOKEN_PREFIX, 'readiness')],
+  ['known prefix', 'prefix-version_unqualified'],
+  ['known suffix', 'resume_goal-suffix'],
+  ['leading whitespace', ' version_unqualified'],
+  ['trailing whitespace', 'resume_goal '],
+  ['case change', 'VERSION_UNQUALIFIED'],
+  ['empty string', ''],
+  ['markup', '<!channel>&<@U0READINESS>'],
+  ['newline', 'resume_goal\nREADINESS-INJECTED-LINE'],
+]
+const STUCK_LAUNCH_READINGS: readonly {
+  label: string; row?: StuckLaunchReadinessFields; expected?: string; raw?: string
+}[] = [
+  { label: 'legacy no row' },
+  { label: 'version_unqualified', row: { agent: CODEX_PROFILE.agent, readiness_unavailable: 'version_unqualified' }, expected: CODEX_READINESS_VERSION_UNQUALIFIED_LINE },
+  { label: 'resume_goal', row: { agent: CODEX_PROFILE.agent, readiness_unavailable: 'resume_goal' }, expected: CODEX_READINESS_RESUME_GOAL_LINE },
+  ...UNKNOWN_READINESS_INPUTS.map(([label, raw]) => ({ label, raw, row: { agent: CODEX_PROFILE.agent, readiness_unavailable: raw }, expected: CODEX_READINESS_UNKNOWN_LINE })),
+  { label: 'absent reason', row: { agent: CODEX_PROFILE.agent } },
+  { label: 'Claude version reason', row: { agent: CLAUDE_PROFILE.agent, readiness_unavailable: 'version_unqualified' } },
+  { label: 'Claude resume reason', row: { agent: CLAUDE_PROFILE.agent, readiness_unavailable: 'resume_goal' } },
+  { label: 'Claude unknown reason', row: { agent: CLAUDE_PROFILE.agent, readiness_unavailable: fakeToken(BOT_TOKEN_PREFIX, 'claude-readiness') } },
+  { label: 'missing Agent', row: { readiness_unavailable: 'version_unqualified' } },
+  { label: 'unsupported Agent', row: { agent: 'cursor', readiness_unavailable: 'resume_goal' } },
+]
 function stuckLaunchEntries(): NoticeEntry[] {
-  return [
-    entry("stuck-launch", 'stuckLaunchRelaunchingText', 'relaunching, default B', () =>
-      stuckLaunchRelaunchingText(KEY, adLaunchBoundMs(DEFAULT_AD_SETTINGS_IN_EFFECT)),
-    ),
-    entry("stuck-launch", 'stuckLaunchHeldText', 'held, with the attach line', () => stuckLaunchHeldText(KEY, SAMPLE_LAUNCH_START_DEFAULT, false)),
-    entry("stuck-launch", 'stuckLaunchHeldText', 'held, not started by CSCB (no attach line)', () =>
-      stuckLaunchHeldText(KEY, SAMPLE_LAUNCH_START_DEFAULT, true),
-    ),
-  ]
+  return STUCK_LAUNCH_FORMS.flatMap(form => STUCK_LAUNCH_READINGS.map(reading =>
+    entry('stuck-launch', form.builder, `${form.label}: ${reading.label}`, () => form.render(reading.row))))
 }
 
 /** the `ad-config-malformed` onset. */
@@ -1319,6 +1344,8 @@ const GUARDED_IDS = ['common', 'routing', 'teardown', 'conflict', 'latch-recover
  * Each has a catalogue entry.
  */
 const NAMED_SLACK_NOTICES: readonly string[] = Object.freeze([
+  stuckLaunchRelaunchingText.name,
+  stuckLaunchHeldText.name,
   'buildCoveredReconnectRefusedNotice',
   buildWedgeWarningText.name,
   'ONSET_TEMPLATES',
@@ -1465,6 +1492,23 @@ describe('a Slack notice quoting agent-director escapes its description exactly 
 })
 
 describe('the notice catalogue is complete (to, and every named Slack notice)', () => {
+  test('every stuck-launch form covers both reasons, every unknown boundary and every no-line control', () => {
+    // Independent required dimensions: deleting a form or reading from the
+    // catalogue generator cannot silently shrink its completeness assertion.
+    const required = ['relaunching', 'held with attach', 'held without attach'].flatMap(form => [
+      'legacy no row', 'version_unqualified', 'resume_goal', 'benign unknown', 'token-bearing unknown',
+      'known prefix', 'known suffix', 'leading whitespace', 'trailing whitespace', 'case change',
+      'empty string', 'markup', 'newline', 'absent reason', 'Claude version reason', 'Claude resume reason',
+      'Claude unknown reason', 'missing Agent', 'unsupported Agent',
+    ].map(reason => `${form}: ${reason}`))
+    const variants = (entries: readonly NoticeEntry[]) => entries.filter(e => e.group === 'stuck-launch').map(e => e.variant).sort()
+    expect(variants(NOTICE_CATALOGUE)).toEqual(required.sort())
+    for (const variant of required) {
+      expect(variants(NOTICE_CATALOGUE.filter(e => e.group !== 'stuck-launch' || e.variant !== variant))).not.toEqual(required)
+    }
+    expect(NAMED_SLACK_NOTICES).toContain(stuckLaunchRelaunchingText.name)
+    expect(NAMED_SLACK_NOTICES).toContain(stuckLaunchHeldText.name)
+  })
   test('every id has a catalogue entry or a not-applicable reason, never both', () => {
     const catalogued = new Set(NOTICE_CATALOGUE.map((e) => e.group))
     expect(GUARDED_IDS.filter((id) => !catalogued.has(id) && NOT_APPLICABLE[id] === undefined)).toEqual([])
@@ -1547,6 +1591,48 @@ describe('the notice catalogue is complete (to, and every named Slack notice)', 
         raw: false,
         twice: false,
       })
+    }
+  })
+})
+
+describe('profile-owned Readiness Reason in the catalogued stuck-launch notices', () => {
+  test.each(STUCK_LAUNCH_FORMS.flatMap(form => STUCK_LAUNCH_READINGS.map(reading => ({
+    title: `${form.label}: ${reading.label}`, form, reading,
+  }))))('$title', ({ title, form, reading }) => {
+    const entries = NOTICE_CATALOGUE.filter(e => e.group === 'stuck-launch' && e.variant === title)
+    expect(entries).toHaveLength(1)
+    const text = entries[0]!.render()
+    assertNoLeak(text)
+    const reasonless = form.render()
+    const line = reading.expected
+    const reasonLines = text.split('\n').filter(value => value.startsWith('Readiness Reason:'))
+    expect(reasonLines).toEqual(line === undefined ? [] : [line])
+    if (line === undefined) {
+      expect(text).toBe(reasonless)
+    } else {
+      expect(text.split(line)).toHaveLength(2)
+      expect(text.split(STUCK_LAUNCH_HUMAN_ONLY_LINE)).toHaveLength(2)
+      expect(text).toMatch(HUMAN_ONLY_SENTENCE)
+      if (form.label === 'relaunching') {
+        expect(reasonless).toEndWith(' Nothing is needed.')
+        expect(text).toBe([reasonless.replace(/ Nothing is needed\.$/, ''), line, STUCK_LAUNCH_HUMAN_ONLY_LINE].join('\n'))
+        expect(text).not.toContain('Nothing is needed.')
+      } else {
+        // Removing only the inserted line restores all existing remedies.
+        expect(text.replace(`\n${line}`, '')).toBe(reasonless)
+      }
+    }
+    if (form.label !== 'relaunching') {
+      expect(text.includes(stuckLaunchAttachRemedyLine(KEY))).toBe(form.label === 'held with attach')
+      expect(text.includes(`tmux attach -t ${tmuxExactSessionTarget(personaTmuxSessionName(KEY))}`)).toBe(form.label === 'held with attach')
+    }
+    if (reading.raw) {
+      // A token redactor is insufficient: benign/escaped/trimmed/quoted raw
+      // input must not cross this boundary either. Compare full unknown output.
+      expect(text.includes(reading.raw)).toBe(false)
+      expect(text.includes(escapeSlackControlCharacters(reading.raw))).toBe(false)
+      expect(reasonLines).toEqual([CODEX_READINESS_UNKNOWN_LINE])
+      expect(text).not.toContain(REDACTED_TOKEN_PLACEHOLDER)
     }
   })
 })

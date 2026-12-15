@@ -326,6 +326,8 @@ const SERVING: PersonaConnectionStatus = Object.freeze({ state: 'up', identity: 
 
 /** Options of `makeRecoveryHarness`; every one is optional. */
 export interface RecoveryHarnessOptions {
+  /** Forward actual episode posts to an additional recording/production notice sink. */
+  episodeNoticeSink?: (key: string, text: string) => void
   /** Read a real reload controller's applied authority at every launch/lookup. */
   appliedConfig?: () => PersonaConfig
   /** Use the engine's isolated client and call budget in shared upgrade reads, as main() does. */
@@ -1113,6 +1115,7 @@ export function makeRecoveryHarness(options: RecoveryHarnessOptions = {}): Recov
   const episodes = createPersonaEpisodes({
     sink: (key, text) => {
       episodeNotices.push({ key, text })
+      options.episodeNoticeSink?.(key, text)
     },
     log,
     clock,

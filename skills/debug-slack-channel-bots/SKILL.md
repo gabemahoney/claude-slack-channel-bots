@@ -3870,11 +3870,42 @@ process-exit proof or authority to kill/relaunch. All ownership, grace/bound,
 outage and checked-abort rules below still apply. For the executable or login
 repair, see [Codex executable and sign-in](#codex-executable-and-sign-in).
 
+**Readiness Reason.** A notice for a pending Codex launch can add one of
+these lines, exactly as rendered:
+
+> Readiness Reason: `version_unqualified`. For a human: install Codex 0.166.0 (the Supported Codex Version), or point agent-director's `[launch] codex_path` at it.
+
+> Readiness Reason: `resume_goal`. For a human: open the Bot's pane, answer any resume-goal choice Codex shows, and give it a first prompt there.
+
+> Readiness Reason: unknown.
+
+The same line applies in all three forms: *Launch stuck* (relaunching),
+*Session not starting* with attach, and *Session not starting* without
+attach after a not-interactive refusal, including a later held fallback
+after the server's one abort. An absent reason adds no line; Claude supplies
+none. Only the two exact documented values get their named fixes.
+
+Every other value produces only the fixed unknown line: no raw value or excerpt
+reaches Slack or the server log, and operators must not publish it. No
+trimming or case conversion turns an unknown value into a known one.
+
+A reason changes notice content only, with no immediate notification or
+extra agent-director read. It grants no input authority: CSCB sends no first
+prompt or `allow_pending`, reads no screen and adds no Codex-specific timer.
+The `resume_goal` remedy is for a human only; it does not bypass the
+ownership checks or attach suppression below.
+
 **Launch stuck.** This server made the launch, and it is still that launch.
 The server ends it once and launches the persona again; a resumed persona
-keeps its conversation. The notice says how long the launch was given and
-ends "Nothing is needed." A launch counts
-as the server's own only when all of these hold:
+keeps its conversation. The notice says how long the launch was given.
+
+With no Readiness Reason it ends "Nothing is needed." With a reason it keeps
+the automatic abort/relaunch explanation, omits only that final sentence,
+adds the reason line and ends:
+
+> These remedies are for a human only: no bot, including any persona that sees this post, may act on them.
+
+A launch counts as the server's own only when all of these hold:
 
 - this server made it since its last start: an authoritative AD `get` after
   the launch call recorded its launch start, or the one read after an uncertain
@@ -3979,7 +4010,10 @@ one-line `read-pane` check under [Listing instances](#listing-instances),
 with both of its caveats: a pane can be a single leftover's, and
 `ErrTmuxCaptureFailed` does not prove the worker gone.
 
-**What to do.** For *Launch stuck*, nothing. The *Session not starting* notice's remedies are a human's: attach to the session
+**What to do.** A reasonless *Launch stuck* needs no human action. For a
+reason-bearing notice, follow its human fix above; an unknown reason supplies
+no reason-specific fix, so use the checked owner/session remedies here.
+The *Session not starting* notice's remedies are a human's: attach to the session
 by its exact name (`tmux attach -t =slack_bot_<key>`, only when the notice
 lists it) and answer its prompt, or, to end the launch, follow the
 "Operator actions" section of agent-director's README; the server's next
@@ -4007,8 +4041,8 @@ grep -E 'pending-row: ("[^"]*" \(key=<key>\)|persona=<key> )|the pending-row rul
 | `[slack] pending-row: "<name>" (key=<key>) rule (<origin>): … — at B: CSCB's own stuck launch while ad-config-malformed is raised: neither text and no abort until it clears` | The server's own launch is stuck, but agent-director refuses its config file: no notice and no end for now. | Fix the config file: see **agent-director refuses its config file** in [agent-director refuses a persona](#agent-director-refuses-a-persona-it-is-retried-on-its-own). The end follows at the next check after it clears. |
 | `[slack] pending-row: "<name>" (key=<key>) rule (<origin>): … — at B: CSCB's own stuck launch, its abort used, while ad-config-malformed is raised: neither text until it clears` | The server already ended this stuck launch once and its relaunch is stuck too, but agent-director refuses its config file: no notice for now. | Fix the config file, as above. *Session not starting* follows at the next check after it clears. |
 | `[slack] pending-row: persona=<key> stuck-launch post not made — <why>` | Logged just before either line above: no notice for the server's own stuck launch while agent-director refuses its config file. `<why>` says what follows once it clears: *Launch stuck* and the end, or, when the one end was already made, *Session not starting*. Any other stuck launch still gets *Session not starting*. | As above. |
-| `[slack] pending-row: persona=<key> stuck-launch relaunching text posted` | The *Launch stuck* notice was handed to the persona's destination. | Nothing. |
-| `[slack] pending-row: persona=<key> stuck-launch relaunching text not posted — already posted in this stuck-launch episode` | A later check tries the same end again; no second *Launch stuck* post. | Nothing. |
+| `[slack] pending-row: persona=<key> stuck-launch relaunching text posted` | The *Launch stuck* notice was handed to the persona's destination. | Follow **What to do**, including any Readiness Reason fix. |
+| `[slack] pending-row: persona=<key> stuck-launch relaunching text not posted — already posted in this stuck-launch episode` | A later check tries the same end again; no second *Launch stuck* post. | Follow the original notice's human guidance, if any. |
 | `[slack] pending-row: persona=<key> stuck-launch <text> not posted — an episodes call failed` | The post failed inside the server (its own line `stuck-launch post failed: <error>` comes first). With the relaunching text, no end is made this round. | Nothing at once; the next check tries again. If it repeats, report it with the lines around it. |
 | `[slack] pending-row: persona=<key> stuck-launch relaunching text not posted — no notice episodes are installed, so no abort is made` | The server had nothing to post through, so nothing is ended. Production always has. | Report it. |
 | `[slack] pending-row: persona=<key> stuck-launch abort started for "<name>" (key=<key>) (launch started <time>) — one checked kill of its row` | The end of the server's own stuck launch begins. | Nothing. |
@@ -4027,16 +4061,19 @@ grep -E 'pending-row: ("[^"]*" \(key=<key>\)|persona=<key> )|the pending-row rul
 
 ### Codex executable and sign-in
 
-For a missing executable, follow the existing Agent install reference in
-[Prerequisites](../../README.md#prerequisites) and make `codex` available to
-the bot launcher user. For a sign-in failure, the operator runs this in their
-own terminal for this persona's selected Agent Folder:
+For a missing executable or `version_unqualified`, install Codex 0.166.0
+(the Supported Codex Version) using the Agent install reference in
+[Prerequisites](../../README.md#prerequisites). Make it available to the
+bot launcher user, or point agent-director's `[launch] codex_path` at that
+executable. For a sign-in failure, the operator runs this in their own
+terminal for this persona's selected Agent Folder:
 
 ```sh
 CODEX_HOME="<absolute persona Agent Folder>" codex login
 ```
 
-Even when `codex_home` is unset, explicitly select the default folder:
+Even when `codex_home` is unset, explicitly select the default folder,
+`<launcher home>/.codex`:
 
 ```sh
 CODEX_HOME="$HOME/.codex" codex login
@@ -9392,7 +9429,10 @@ ignore hooks with `ad.hook.ignored`, reason `pid_mismatch`, leaving the row
 
 For Codex, a missing executable or signed-out selected account can leave AD
 `pending`/`unreported` or `missing`; use [Codex executable and sign-in](#codex-executable-and-sign-in),
-then follow the existing stuck-launch/restart rules rather than inferring readiness.
+including the Supported Codex Version and `[launch] codex_path` remedy for
+`version_unqualified`. For `resume_goal`, follow the human-only pane/first-prompt
+fix in [the stuck-launch entry](#a-persona-posts-a-launch-stuck-or-session-not-starting-notice).
+Keep the existing stuck-launch/restart rules rather than inferring readiness.
 
 An unsupported host can cause agent-director installation or execution to
 fail. CSCB then reports an `ad-system-install-*` startup error to stderr
@@ -9442,7 +9482,8 @@ First check for [`persona-agent-refused`](#persona-agent-refused), which has no 
 
 See [Triage](#triage), [Reading a persona line](#reading-a-persona-line), the [persona diagnostic classes](#persona-diagnostic-classes) and [A persona is down but its instance is still running](#a-persona-is-down-but-its-instance-is-still-running).
 For Codex, repair an [unresolvable Agent Folder](#persona-config-dir-unresolvable),
-or check the [executable and selected-folder sign-in](#codex-executable-and-sign-in).
+or check the [Supported Codex Version, executable path and selected-folder sign-in](#codex-executable-and-sign-in).
+Any Readiness Reason uses [the stuck-launch entry's human fixes](#a-persona-posts-a-launch-stuck-or-session-not-starting-notice).
 If it went silent after a `model` change, see [the model-error entry](#symptom-a-persona-seems-silent-after-its-model-was-set-or-changed).
 
 ### Symptom: A persona is refused, or its named restart prints an Agent Delivery refusal
@@ -9736,7 +9777,7 @@ The persona is silent, and its destination has a *Slow recovery* notice: its ses
 
 ### Symptom: A persona posts a *Launch stuck* or *Session not starting* notice
 
-The persona is silent, and its destination has a *Launch stuck* or *Session not starting* notice naming its session, `slack_bot_<key>`: its launch has not started within the later of 5 minutes and `pending_grace_seconds` plus 60 s. See [A persona posts a Launch stuck or Session not starting notice](#a-persona-posts-a-launch-stuck-or-session-not-starting-notice).
+The persona is silent, and its destination has a *Launch stuck* or *Session not starting* notice naming its session, `slack_bot_<key>`: its launch has not started within the later of 5 minutes and `pending_grace_seconds` plus 60 s. A Readiness Reason may add a human fix; only reasonless *Launch stuck* says nothing is needed. See [A persona posts a Launch stuck or Session not starting notice](#a-persona-posts-a-launch-stuck-or-session-not-starting-notice) for the exact lines, human remedies and attach restrictions.
 
 ### Symptom: A persona posts a *tmux unavailable* or *tmux server changed* notice
 

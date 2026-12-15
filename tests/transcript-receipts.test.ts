@@ -1259,6 +1259,91 @@ test.each([false, true])('covered receipt audit proves 13 exact parts through do
   expect(deliveryFailureEvidence(h.options, h.entries(), h.adapters).sessionTakeins).toBe(batched ? 1 : 13)
 })
 
+// AD 0.20.0, 81f209ca docs/caller-contract.md:703-713: startup/resume
+// use these exact labels with the same envelope. Synthetic contract controls;
+// the redacted failed native log does not establish its exact label or body.
+test.each(['SessionStart:startup', 'SessionStart:resume'])(
+  'AD 0.20.0 %s: a two-part wake after an earlier receipt passes audit, progress and diagnostics', async event => {
+    const h = await coveredReceiptFixture(3)
+    const texts = h.original.map(t => t.message.content)
+    const content = wakePrefix.replace('"FileChanged"', `"${event}"`)
+      + '[agent-director: message 1 of 2]\n' + texts[1]
+      + '\n\n[agent-director: message 2 of 2]\n' + texts[2] + wakeSuffix
+    h.takes.splice(1, 2, { ...h.takes[2], message: { role: 'user', content } })
+    h.save()
+    const entries = h.entries(), takes = receiptTakes(entries).filter(t => t.kind === 'covered-take-in')
+    expect(takes.map(t => t.text)).toEqual(texts)
+    expect(takes[1]!.offset).toBe(takes[2]!.offset)
+    expect(takes[0]!.offset).toBeLessThan(takes[1]!.offset)
+    expect(auditReceipts({ ...h.options, exactOneTakeIn: true }, entries, h.adapters)).toMatchObject({ items: 3, duplicates: 0 })
+    expect(receiptProgress(h.options, entries, h.adapters)).toBe(3)
+    const ready = deliveryFailureEvidence(h.options, entries, h.adapters)
+    expect(ready).toMatchObject({ reason: 'audit-now-ready-after-deadline', sessionTakeins: 2, open: 0 })
+    const own = personaTranscripts('alpha', h.rows, readFileSync(join(h.options.stateDir, 'server.log'), 'utf8').split('\n'), entries)
+    expect(lastDeliveredUserTurn('alpha', h.rows, own, h.adapters)?.text).toBe(texts[2])
+    // Test 32's shipped proof must accept the same resumed batch, while still
+    // requiring the consumed fault and lookup of the exact existing Pair.
+    const shim = readFileSync(h.shimLog, 'utf8'), second = shim.trim().split('\n')[1]!.split('\t')
+    const at = Number(second[1])
+    appendFileSync(h.shimLog, `fault\t${at + 0.001}\t${second[2]}\t1\tbun\tsend-keys send_mode=steer_turn unknown-typed 1\n`
+      + `call\t${at + 0.002}\tlookup\t1\tbun\tget-delivery --caller-uuid caller --delivery-request-id delivery-2\n`)
+    const proof = await runFixture('fixtures/real-case-assertions.ts', ['covered-lost-reply-proof', h.options.stateDir, 'alpha', h.shimLog,
+      h.options.stateDir, '3', '0'])
+    expect(proof).toMatchObject({ code: 0, err: [] })
+    expect(proof.out.join('\n')).toContain('recorded: covered lost reply recovered by lookup')
+
+    // An exact native batch slot cannot stand in for an absent durable AD completion.
+    h.rows.splice(h.rows.findIndex(r => r.kind === 'delivered' && r.seq === 3), 1)
+    h.save()
+    expect(h.audit).toThrow()
+    expect(receiptProgress(h.options, h.entries(), h.adapters)).toBe(2)
+    const open = deliveryFailureEvidence(h.options, h.entries(), h.adapters)
+    expect(open).toMatchObject({ reason: 'open-part', sessionTakeins: 2, head: { seq: 3, exactReceipts: 1 } })
+    for (const text of texts) expect(JSON.stringify({ ready, open })).not.toContain(text)
+    assertNoLeak({ ready, open })
+  },
+)
+
+test.each(['SessionStart:startup', 'SessionStart:resume'].flatMap(event => [
+  'changed-label', 'near-label', 'leading-text', 'trailing-text', 'wrong-summary', 'wrong-suffix',
+  'foreign-origin', 'foreign-kind', 'missing-producer', 'system-role', 'sidechain', 'foreign-session', 'wrong-request', 'wrong-instance', 'wrong-caller',
+  'altered-byte', 'reordered-batch', 'duplicate-separator', 'ambiguous-count', 'duplicate-wake',
+].map(fault => [event, fault] as const)))(
+  'AD 0.20.0 %s retains strict receipt rejection for %s', async (event, fault) => {
+    const h = await coveredReceiptFixture(2, true), take = h.takes[0]!
+    take.message.content = take.message.content.replace('"FileChanged"', `"${event}"`)
+    if (fault === 'changed-label') take.message.content = take.message.content.replace(event, 'SessionStart:clear')
+    if (fault === 'near-label') take.message.content = take.message.content.replace(event, event + ':extra')
+    if (fault === 'leading-text') take.message.content = 'extra' + take.message.content
+    if (fault === 'trailing-text') take.message.content += 'extra'
+    if (fault === 'wrong-summary') take.message.content = take.message.content.replace('Stop hook feedback', 'other feedback')
+    if (fault === 'wrong-suffix') take.message.content = take.message.content.replace(wakeSuffix, '\n</other-reminder>')
+    if (fault === 'foreign-origin') take.origin.producer = 'foreign'
+    if (fault === 'foreign-kind') take.origin.kind = 'foreign-notification'
+    if (fault === 'missing-producer') delete take.origin.producer
+    if (fault === 'system-role') { take.type = 'system'; take.message.role = 'system' }
+    if (fault === 'sidechain') take.isSidechain = true
+    if (fault === 'foreign-session') take.sessionId = 'foreign'
+    if (fault === 'wrong-request') h.rows.find(r => r.kind === 'delivered')!.receipt.uuid = 'foreign'
+    if (fault === 'wrong-instance') h.rows.find(r => r.kind === 'submitted')!.instance_id = 'cscb_foreign'
+    if (fault === 'wrong-caller') h.rows.find(r => r.kind === 'submitted')!.caller_uuid = 'foreign'
+    if (fault === 'altered-byte') take.message.content = take.message.content.replace('covered 0', 'covered 0 ')
+    if (fault === 'reordered-batch') {
+      const [a, b] = h.original.map(t => t.message.content)
+      take.message.content = wakePrefix.replace('"FileChanged"', `"${event}"`)
+        + '[agent-director: message 1 of 2]\n' + b + '\n\n[agent-director: message 2 of 2]\n' + a + wakeSuffix
+    }
+    if (fault === 'duplicate-separator') take.message.content = take.message.content.replace(wakeSuffix, '\n\n[agent-director: message 2 of 2]\nextra' + wakeSuffix)
+    if (fault === 'ambiguous-count') take.message.content = take.message.content.replace('message 1 of 2', 'message 1 of 3')
+    if (fault === 'duplicate-wake') h.takes.push({ ...take, uuid: 'duplicate-wake' })
+    h.save()
+    expect(() => auditReceipts({ ...h.options, exactOneTakeIn: true }, h.entries(), h.adapters)).toThrow()
+    // Progress counts unique durable own slots; the final audit additionally
+    // rejects duplicates and mismatched shim caller identity.
+    expect(receiptProgress(h.options, h.entries(), h.adapters)).toBeLessThanOrEqual(['duplicate-wake', 'wrong-caller'].includes(fault) ? 2 : 1)
+  },
+)
+
 test.each(['no-take', 'wrong-prefix', 'wrong-suffix', 'raw-system-tag', 'raw-task-tag', 'escaped-system-tag', 'escaped-task-tag',
   'wrong-uuid', 'wrong-session', 'wrong-submission-session', 'no-submission', 'legacy-path', 'no-ad', 'foreign-origin', 'sidechain',
   'wrong-order', 'bad-separator', 'wrong-instance', 'foreign-transcript-session', 'legacy-take', 'before-submission'])(

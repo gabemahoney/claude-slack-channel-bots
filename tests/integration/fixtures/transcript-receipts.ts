@@ -397,6 +397,23 @@ function receiptParts(journal: readonly any[], accepted: readonly any[]) {
 // This is test evidence, never agent state.
 export const claudeWakePrefix = '<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>\n<system-reminder>\nStop hook blocking error from command "FileChanged": '
 export const claudeWakeSuffix = '\n</system-reminder>'
+// Published AD 0.20.0 (81f209ca), docs/caller-contract.md:703-713.
+// Only these finite exact envelopes are qualified here; this supplies no
+// authority for a system-role continuation or an arbitrary SessionStart label.
+const claudeWakeHead = '<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>\n<system-reminder>\nStop hook blocking error from command "'
+const claudeWakeEnvelopes = [
+  ['FileChanged', claudeWakePrefix],
+  ['SessionStart:startup', claudeWakeHead + 'SessionStart:startup": '],
+  ['SessionStart:resume', claudeWakeHead + 'SessionStart:resume": '],
+] as const
+function claudeWakeEnvelope(text: unknown) {
+  return typeof text === 'string' && text.endsWith(claudeWakeSuffix)
+    ? claudeWakeEnvelopes.find(([, prefix]) => text.startsWith(prefix)) : undefined
+}
+/** Safe structural metadata only, never receipt identity, content or AD state. */
+export function claudeWakeEvent(text: unknown): 'FileChanged' | 'SessionStart:startup' | 'SessionStart:resume' | undefined {
+  return claudeWakeEnvelope(text)?.[0]
+}
 function coveredBatchTexts(body: string): string[] {
   if (['</system-reminder>', '&lt;/system-reminder>', '</task-notification>', '<\\/task-notification>'].some(tag => body.includes(tag))) return []
   const first = body.match(/^\[agent-director: message 1 of ([1-9]\d*)\]\n/)
@@ -434,8 +451,9 @@ function coveredTexts(entry: TranscriptEntry): string[] {
       Reflect.ownKeys(origin).length !== 1 || !Object.hasOwn(origin, 'kind')) return []
   } else if (origin.producer !== 'session-task') return []
   const text = v.message.content
-  if (!text.startsWith(claudeWakePrefix) || !text.endsWith(claudeWakeSuffix)) return []
-  return coveredBatchTexts(text.slice(claudeWakePrefix.length, -claudeWakeSuffix.length))
+  const envelope = claudeWakeEnvelope(text)
+  if (!envelope) return []
+  return coveredBatchTexts(text.slice(envelope[1].length, -claudeWakeSuffix.length))
 }
 export function receiptTakes(entries: readonly TranscriptEntry[]): TranscriptEntry[] {
   return entries.flatMap(e => {

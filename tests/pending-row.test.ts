@@ -8,7 +8,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { AD_ERROR_CLASS_UNAVAILABLE, LAUNCH_TIMEOUT_FORM_CALL_TIMEOUT } from '../src/ad-error-class.ts'
-import { CLAUDE_PROFILE, CODEX_PROFILE, ROW_AGENT_MATCH } from '../src/agent-profiles.ts'
+import { CLAUDE_PROFILE, CODEX_PROFILE, CODEX_READINESS_VERSION_UNQUALIFIED_LINE, CODEX_READINESS_RESUME_GOAL_LINE, CODEX_READINESS_UNKNOWN_LINE, ROW_AGENT_MATCH } from '../src/agent-profiles.ts'
+import type { StuckLaunchReadinessFields } from '../src/pending-row.ts'
+import { recordSendKeysNotInteractive } from '../src/session-manager.ts'
+import { makeNotifierHarness, teardownNoticeEntry, type NotifierHarness } from './test-helpers/persona-notifier.ts'
+import { makeReloadHarness, type ReloadRun } from './test-helpers/reload-harness.ts'
+import { requireSupportedPersona } from './test-helpers/persona-config.ts'
 import { PENDING_ROW_REASON_TAG_PROMPT_MISSING, armPendingRowWait, decidePendingRowCover, decidePendingRowStepThree, describeLaunchStartForLog, endStuckLaunchEpisode, isPendingRowAged, isPendingWithNoLaunchStart, isStuckLaunchEpisodeEndState, parseLaunchStart, PENDING_ROW_AGE_AT_B, PENDING_ROW_AGE_FROM_G, PENDING_ROW_AGE_NO_LAUNCH_START, PENDING_ROW_AGE_YOUNGER_THAN_G, PENDING_ROW_COVERED, PENDING_ROW_GET_ABSENT, PENDING_ROW_GET_LATCHED, PENDING_ROW_GET_REFUSED, PENDING_ROW_GET_ROW, PENDING_ROW_NO_LAUNCH_START, PENDING_ROW_NOT_COVERED, PENDING_ROW_READING_GONE, PENDING_ROW_READING_LATCHED, PENDING_ROW_READING_LIVE, PENDING_ROW_READING_PENDING, PENDING_ROW_READING_READ_REFUSED, PENDING_ROW_READING_RUN_REFUSED, PENDING_ROW_READING_UNKNOWN_STATE, PENDING_ROW_REASON_CONFIG_DIR_MISMATCH, PENDING_ROW_REASON_CONFIG_DIR_UNRESOLVED, PENDING_ROW_REASON_CWD_MISMATCH, PENDING_ROW_REASON_CWD_UNRESOLVED, PENDING_ROW_REASON_RETIRED_OLD_LIFE, PENDING_ROW_RELAUNCH_KEPT, PENDING_ROW_RULE_LOG_HEAD, PENDING_ROW_RULE_ORIGIN_RETRY, PENDING_ROW_RUN_FAILED, PENDING_ROW_RUN_JUDGED_ALIVE, PENDING_ROW_RUN_LATCHED, PENDING_ROW_RUN_LEFT_LIVE, PENDING_ROW_RUN_MARKED_MISSING, PENDING_ROW_RUN_NOT_JUDGED, PENDING_ROW_RUN_REFUSED, PENDING_ROW_STEP3_CONFIG_MALFORMED, PENDING_ROW_STEP3_HELD, PENDING_ROW_STEP3_LATCHED, PENDING_ROW_STEP3_RELAUNCH, PENDING_ROW_STEP3_TMUX_UNAVAILABLE, PENDING_ROW_UNDECIDED, PENDING_ROW_WAIT_NOT_ARMED, pendingRowAgeOf, postStuckLaunchHeld, postStuckLaunchRelaunching, readPendingRowRun, STUCK_LAUNCH_ABORT_KILL_FAILED, STUCK_LAUNCH_ABORT_KILL_SUCCEEDED, STUCK_LAUNCH_ABORT_KILL_TRY_LATER, STUCK_LAUNCH_ABORT_SKIP_POST_FAILED, STUCK_LAUNCH_ALREADY_POSTED, STUCK_LAUNCH_END_LAUNCH_REMEDY_LINE, STUCK_LAUNCH_HELD_HEAD, STUCK_LAUNCH_HUMAN_ONLY_LINE, STUCK_LAUNCH_MARK_HELD, STUCK_LAUNCH_MARK_RELAUNCHING, STUCK_LAUNCH_NOT_POSTED_CLOSED, STUCK_LAUNCH_NOT_STARTED_BY_CSCB_CLAUSE, STUCK_LAUNCH_POST_FAILED, STUCK_LAUNCH_POSTED, STUCK_LAUNCH_RELAUNCHING_HEAD, STUCK_LAUNCH_SUPPRESSED, stuckLaunchAbortKillLine, stuckLaunchAbortSkippedLine, stuckLaunchAttachRemedyLine, stuckLaunchEndRowLiveReason, stuckLaunchEpisodeEndedLine, stuckLaunchEpisodeEndFailedLine, stuckLaunchHeldText, stuckLaunchListRemedyLine, stuckLaunchOutageQueryFailedLine, stuckLaunchPostFailedLine, stuckLaunchPostLine, stuckLaunchRelaunchingText, type PendingRowComparison, type PendingRowCover, type PendingRowCoverInput, type PendingRowFields, type PendingRowNotCoveredReason, type PendingRowRuleGet, type PendingRowRuleInput, type PendingRowRunPlacement, type PendingRowRunReading, type PendingRowStepThree, type PendingRowStepThreeInput, type PendingRowUndecidedReason, type PendingRowWaitArmed, type StuckLaunchAbortKillAnswer, type StuckLaunchPostAnswer, type StuckLaunchPostEpisodes, type StuckLaunchPosterDeps, type StuckLaunchTextMark } from '../src/pending-row.ts'
 import { compareRowToPersona, setSystemPromptPreparer, _resetConfigDirFs, _resetFindMissingMemo, _setConfigDirFs, _setFindMissingMemoTtlMs, buildPendingRowRuleDeps, isCscbOwnLaunch, LAUNCH_CALL_END_LAUNCH_TIMEOUT, ownLaunchRecordOf, pendingRowComparisonFor, pendingRowRuleNoEpisodesLine, pendingRowRuleNoEpisodesRelaunchingLine, PERSONA_KILL_STOP_CAUSE_NOT_UP, readPersonaOwnRow, setStuckLaunchEpisodes, type RowPersonaComparison } from '../src/session-manager.ts'
 import { createLaunchPromptPreparer } from '../src/bot-system-prompt.ts'
@@ -75,11 +80,13 @@ import {
   errCallTimeout,
   errConfigMalformed,
   errInstanceIdCollision,
+  errSpawnNotFound,
   errTmuxKillFailed,
   errTmuxNotAvailable,
   errTmuxSessionCreateStaysPending,
   errTmuxUnresponsive,
   holdFindMissing,
+  provenanceNote,
   SAMPLE_LAUNCH_START_FRACTIONAL,
   SAMPLE_LAUNCH_START_WHOLE,
   SAMPLE_LAUNCH_STARTS,
@@ -126,6 +133,7 @@ import {
   personaOf,
   reArmedLine,
   recordSequenceStarts,
+  recordCallOrder,
   retryLinesOf,
   retryNow,
   scriptModelLaunch,
@@ -916,6 +924,14 @@ describe('the stuck-launch post\'s texts, pinned', () => {
     expect(stuckLaunchRelaunchingText(key, adLaunchBoundMsInEffect())).toBe(relaunchingAtDefaults)
     expect(stuckLaunchHeldText(key, SAMPLE_LAUNCH_START_FRACTIONAL, false)).toBe(held)
     expect(stuckLaunchHeldText(key, SAMPLE_LAUNCH_START_FRACTIONAL, true)).toBe(heldNoAttachLine)
+    const reasonRow = { agent: CODEX_PROFILE.agent, readiness_unavailable: 'resume_goal' }
+    expect(stuckLaunchRelaunchingText(key, adLaunchBoundMsInEffect(), reasonRow)).toBe(
+      [relaunchingAtDefaults.replace(' Nothing is needed.', ''), CODEX_READINESS_RESUME_GOAL_LINE, STUCK_LAUNCH_HUMAN_ONLY_LINE].join('\n'),
+    )
+    for (const [flagged, baseline] of [[false, held], [true, heldNoAttachLine]] as const) {
+      const [head, ...remedies] = baseline.split('\n')
+      expect(stuckLaunchHeldText(key, SAMPLE_LAUNCH_START_FRACTIONAL, flagged, reasonRow)).toBe([head, CODEX_READINESS_RESUME_GOAL_LINE, ...remedies].join('\n'))
+    }
 
     installSettings({ tmux: { pending_grace_seconds: 300n } })
     expect(stuckLaunchRelaunchingText(key, adLaunchBoundMsInEffect())).toBe(relaunchingAtGrace300)
@@ -1541,6 +1557,21 @@ describe('pendingRowAgeOf: the rule\'s step from the launch start, G before B, w
 describe('readPendingRowRun: the round\'s reading of its run and its get; never step 3 on an earlier read', () => {
   const pendingGet: PendingRowRuleGet = { kind: PENDING_ROW_GET_ROW, state: AGENT_DIRECTOR_PENDING_STATE, launchStartedAt: SAMPLE_LAUNCH_START_WHOLE }
   const refusedErr = errCallTimeout('get')
+
+  test('each pending reading carries only that full get\'s Agent and reason; omission after a reason-bearing read clears both', () => {
+    const fields = { agent: CODEX_PROFILE.agent, readiness_unavailable: 'resume_goal' }
+    expect(readPendingRowRun(PENDING_ROW_RUN_NOT_JUDGED, { ...pendingGet, ...fields })).toEqual({
+      kind: PENDING_ROW_READING_PENDING, judged: false, launchStartedAt: SAMPLE_LAUNCH_START_WHOLE, ...fields,
+    })
+    expect(readPendingRowRun(PENDING_ROW_RUN_NOT_JUDGED, pendingGet)).toEqual({
+      kind: PENDING_ROW_READING_PENDING, judged: false, launchStartedAt: SAMPLE_LAUNCH_START_WHOLE,
+    })
+    for (const state of [LIVENESS_DEAD_ROW_ENDED, 'waiting', 'starting']) {
+      const reading = readPendingRowRun(PENDING_ROW_RUN_NOT_JUDGED, { ...pendingGet, ...fields, state })
+      expect(reading).not.toHaveProperty('readiness_unavailable')
+      expect(reading).not.toHaveProperty('agent')
+    }
+  })
 
   test.each<[string, PendingRowRunPlacement, PendingRowRuleGet, PendingRowRunReading]>([
     ['the run latched P (the get is never read)', PENDING_ROW_RUN_LATCHED, pendingGet, { kind: PENDING_ROW_READING_LATCHED }],
@@ -2621,6 +2652,326 @@ describe('a failed launch\'s pending row, never CSCB\'s own, waited out through 
   })
 })
 
+
+// The reason is content of an existing Full Row read, never recovery authority.
+// Keep the model's recording and all production dependency builders in this path.
+function scriptReadinessRound(
+  h: RecoveryHarness,
+  row: PendingRowModel,
+  initial: StuckLaunchReadinessFields,
+  current: StuckLaunchReadinessFields,
+): void {
+  let postSweep = false
+  wrapModelKnob(h, 'findMissingFn', model => async params => {
+    const result = await model(params)
+    postSweep = true
+    return result
+  })
+  wrapModelKnob(h, 'getFn', model => params => {
+    const result = model(params)
+    if (params.instance_id !== row.instanceId || !result || result instanceof Error || result.state !== AGENT_DIRECTOR_PENDING_STATE) return result
+    const fields = postSweep ? current : initial
+    postSweep = false
+    // Explicit undefined removes optional fields; the canned builder owns malformed-wire typing.
+    return cannedGetResult({ ...result, agent: undefined, readiness_unavailable: undefined, ...fields })
+  })
+}
+
+const readinessRelaunchPosts = (h: RecoveryHarness, p: string): string[] =>
+  h.episodeNotices.filter(n => n.key === p && n.text.startsWith(STUCK_LAUNCH_RELAUNCHING_HEAD)).map(n => n.text)
+
+const CODEX_REASON = { agent: CODEX_PROFILE.agent, readiness_unavailable: 'resume_goal' } as const
+const BENIGN_READINESS_SENTINEL = 'untrusted-readiness-payload-should-stay-inside-ad'
+const READINESS_ROWS: ReadonlyArray<readonly [string, StuckLaunchReadinessFields, string | undefined]> = [
+  ['version', { ...CODEX_REASON, readiness_unavailable: 'version_unqualified' }, CODEX_READINESS_VERSION_UNQUALIFIED_LINE],
+  ['resume goal', CODEX_REASON, CODEX_READINESS_RESUME_GOAL_LINE],
+  ['unknown benign payload', { ...CODEX_REASON, readiness_unavailable: BENIGN_READINESS_SENTINEL.repeat(20) }, CODEX_READINESS_UNKNOWN_LINE],
+  ['unknown fake credential', { ...CODEX_REASON, readiness_unavailable: fakeToken(BOT_TOKEN_PREFIX, 'readiness') }, CODEX_READINESS_UNKNOWN_LINE],
+  ['near known', { ...CODEX_REASON, readiness_unavailable: 'resume_goal_extra' }, CODEX_READINESS_UNKNOWN_LINE],
+  ['case', { ...CODEX_REASON, readiness_unavailable: 'RESUME_GOAL' }, CODEX_READINESS_UNKNOWN_LINE],
+  ['whitespace', { ...CODEX_REASON, readiness_unavailable: ' resume_goal ' }, CODEX_READINESS_UNKNOWN_LINE],
+  ['empty', { ...CODEX_REASON, readiness_unavailable: '' }, CODEX_READINESS_UNKNOWN_LINE],
+  ['markup/newline', { ...CODEX_REASON, readiness_unavailable: `<@U123>\n${BENIGN_READINESS_SENTINEL}&` }, CODEX_READINESS_UNKNOWN_LINE],
+  ['omitted reason', { agent: CODEX_PROFILE.agent }, undefined],
+  ['Claude', { agent: CLAUDE_PROFILE.agent, readiness_unavailable: 'resume_goal' }, undefined],
+  ['omitted Agent', { readiness_unavailable: 'resume_goal' }, undefined],
+  ['unsupported Agent', { agent: 'future-agent', readiness_unavailable: 'resume_goal' }, undefined],
+]
+
+describe('current readiness through production pending recovery dependencies', () => {
+  afterEach(cleanUpRuleHarness)
+
+  test.each(READINESS_ROWS.flatMap(([label, fields, line]) => ['held', 'held without attach', 'own abort'].map(variant => [
+    `${label}, ${variant}`, fields, line, variant === 'own abort', variant === 'held without attach',
+  ] as const)))(
+    '%s: post-sweep fields reach real Slack and log-only sinks with no raw diagnostics or added calls',
+    async (_label, fields, reasonLine, own, noAttach) => {
+      let notifier: NotifierHarness | undefined
+      const sinkWork: Promise<void>[] = []
+      const harness = {
+        // This is the actual post supplied by buildPendingRowRuleDeps, not a reconstructed notice.
+        episodeNoticeSink(key: string, text: string) {
+          if (!notifier) throw new Error('notice before notifier installed')
+          sinkWork.push(notifier.notifier.notify(key, text))
+          // Also exercise the real log-only routing boundary. Its synchronous route
+          // finishes before closing the window, so it changes no recovery gate.
+          const window = notifier.openTeardown({ name: personaOf(h, key).name, key })
+          try { sinkWork.push(notifier.notifier.notify(key, text)) } finally { window.close() }
+        },
+      }
+      const started: { h: RecoveryHarness; p: string; row?: PendingRowModel } = own ? ownStuckLaunchOf({}, ABORT_ORIGIN_RETRY, harness) : ruleHarnessOf(harness)
+      const { h, p } = started
+      const row = started.row ?? await ORIGIN_START_PASS.begin(h, p, {})
+      if (own) await launchOwnPending(h, row)
+      if (noAttach) recordSendKeysNotInteractive(p, row.launchStartedAt())
+      notifier = makeNotifierHarness(h.config, { clock: h.clock })
+      try {
+        await retryUntilB(h, p, row)
+        // Prior observations disagree in both fields. Neither may select the notice.
+        scriptReadinessRound(h, row, { agent: CLAUDE_PROFILE.agent, readiness_unavailable: 'version_unqualified' }, fields)
+        const calls = recordCallOrder(h)
+        let postsBeforeKill: string[] | undefined
+        wrapModelKnob(h, 'killFn', model => params => {
+          postsBeforeKill = readinessRelaunchPosts(h, p)
+          return model(params)
+        })
+        await retryDriven(h, p)
+        await Promise.all(sinkWork)
+
+        const expected = own
+          ? stuckLaunchRelaunchingText(p, adLaunchBoundMsInEffect(), fields)
+          : stuckLaunchHeldText(p, row.launchStartedAt(), noAttach, fields)
+        const texts = own ? readinessRelaunchPosts(h, p) : heldPostsOf(h, p)
+        expect(texts).toEqual([expected])
+        expect(expected.split('\n').filter(line => line.startsWith('Readiness Reason:'))).toEqual(reasonLine ? [reasonLine] : [])
+        expect(notifier.posts(p)).toHaveLength(1)
+        expect(notifier.posts(p)[0]!.text).toContain(expected)
+        expect(notifier.totalPosts()).toBe(1)
+        expect(notifier.startupEntries()).toEqual([teardownNoticeEntry(personaOf(h, p), expected)])
+        expect(calls).toEqual(own ? ABORT_ROUND_TO_RESUME.map(v => v === 'find-missing' ? 'findMissing' : v) : ['status', 'get', 'findMissing', 'get'])
+        expect(h.stub.calls.readPaneCalls).toEqual([])
+        expect(h.stub.calls.sendKeysCalls).toEqual([])
+        if (own) {
+          expect(postsBeforeKill).toEqual([expected])
+          expect(row.callTimes('kill')).toHaveLength(1)
+        } else expect(row.callTimes('kill')).toEqual([])
+        const captured = { recovery: h.captured(), logs: notifier.logs, posts: notifier.allPosts(), entries: notifier.startupEntries() }
+        assertNoLeak(captured)
+        // A token redactor cannot hide an accidental echo/truncation of benign AD data.
+        const recorded = JSON.stringify(captured)
+        for (const excerpt of ['untrusted', 'payload-should', 'inside-ad', 'U123']) expect(recorded).not.toContain(excerpt)
+        if (reasonLine === CODEX_READINESS_UNKNOWN_LINE && fields.readiness_unavailable) {
+          expect(recorded).not.toContain(fields.readiness_unavailable)
+        }
+      } finally { notifier.cleanup() }
+    },
+  )
+
+  test.each([false, true])('omission after an earlier reason-bearing read does not retain it; own abort=%s', async own => {
+    const started: { h: RecoveryHarness; p: string; row?: PendingRowModel } = own ? ownStuckLaunchOf() : ruleHarnessOf()
+    const { h, p } = started
+    const row = started.row ?? await ORIGIN_START_PASS.begin(h, p, {})
+    if (own) await launchOwnPending(h, row)
+    // All the rounds between G and B see the reason, then the acting get omits it.
+    let omit = false
+    wrapModelKnob(h, 'getFn', model => params => {
+      const result = model(params)
+      if (!result || result instanceof Error || params.instance_id !== row.instanceId) return result
+      return cannedGetResult({ ...result, agent: CODEX_PROFILE.agent, readiness_unavailable: omit ? undefined : 'resume_goal' })
+    })
+    await retryUntilB(h, p, row)
+    expect(h.episodeNotices).toEqual([])
+    omit = true
+    await retryDriven(h, p)
+    const texts = own ? readinessRelaunchPosts(h, p) : heldPostsOf(h, p)
+    expect(texts).toEqual([own ? stuckLaunchRelaunchingText(p, adLaunchBoundMsInEffect()) : stuckLaunchHeldText(p, row.launchStartedAt(), false)])
+  })
+
+  test.each([false, true])('the initial full get has a different known reason; only the post-sweep reason posts, own abort=%s', async own => {
+    const started: { h: RecoveryHarness; p: string; row?: PendingRowModel } = own ? ownStuckLaunchOf() : ruleHarnessOf()
+    const { h, p } = started
+    const row = started.row ?? await ORIGIN_START_PASS.begin(h, p, {})
+    if (own) await launchOwnPending(h, row)
+    await retryUntilB(h, p, row)
+    scriptReadinessRound(h, row, { ...CODEX_REASON, readiness_unavailable: 'version_unqualified' }, CODEX_REASON)
+    await retryDriven(h, p)
+    expect(own ? readinessRelaunchPosts(h, p) : heldPostsOf(h, p)).toEqual([
+      own ? stuckLaunchRelaunchingText(p, adLaunchBoundMsInEffect(), CODEX_REASON) : stuckLaunchHeldText(p, row.launchStartedAt(), false, CODEX_REASON),
+    ])
+  })
+
+  test.each([undefined, 'future-agent', CLAUDE_PROFILE.agent].flatMap(agent => [false, true].map(own => [String(agent), own, agent] as const)))(
+    'configured Codex, current Running Agent %s, own abort=%s: never substitute the configured profile', async (_label, own, agent) => {
+      const options = { personas: [{ agent: CODEX_PROFILE.agent }, {}] }
+      const started: { h: RecoveryHarness; p: string; row?: PendingRowModel } = own ? ownStuckLaunchOf({}, ABORT_ORIGIN_RETRY, options) : ruleHarnessOf(options)
+      const { h, p } = started
+      const row = started.row ?? await ORIGIN_START_PASS.begin(h, p, {})
+      if (own) await launchOwnPending(h, row)
+      await retryUntilB(h, p, row)
+      scriptReadinessRound(h, row, CODEX_REASON, { agent, readiness_unavailable: 'resume_goal' })
+      await retryDriven(h, p)
+      expect(own ? readinessRelaunchPosts(h, p) : heldPostsOf(h, p)).toEqual([
+        own ? stuckLaunchRelaunchingText(p, adLaunchBoundMsInEffect()) : stuckLaunchHeldText(p, row.launchStartedAt(), false),
+      ])
+    },
+  )
+
+  test.each(['failed', 'refused', 'absent', 'latched', 'shutdown'].flatMap(outcome => [false, true].map(own => [`${outcome}, own abort=${own}`, outcome, own] as const)))(
+    '%s: the last reason-bearing read gives no authority after the current reading is unavailable', async (_label, outcome, own) => {
+      const started: { h: RecoveryHarness; p: string; row?: PendingRowModel } = own ? ownStuckLaunchOf({ row: CODEX_REASON }) : ruleHarnessOf()
+      const { h, p } = started
+      const row = started.row ?? await ORIGIN_START_PASS.begin(h, p, { row: CODEX_REASON })
+      if (own) await launchOwnPending(h, row)
+      await retryUntilB(h, p, row)
+      let afterSweep = false
+      wrapModelKnob(h, 'findMissingFn', model => async params => {
+        const result = await model(params)
+        afterSweep = true
+        if (outcome === 'shutdown') h.shutdown()
+        return result
+      })
+      wrapModelKnob(h, 'getFn', model => params => {
+        const result = model(params)
+        if (!afterSweep || params.instance_id !== row.instanceId || !result || result instanceof Error) return result
+        afterSweep = false
+        if (outcome === 'failed') return errCallTimeout('get')
+        if (outcome === 'refused') return errTmuxNotAvailable(undefined, 'get')
+        if (outcome === 'absent') return errSpawnNotFound()
+        if (outcome === 'latched') return cannedGetResult({ ...result, liveness_note: provenanceNote })
+        return result
+      })
+      await retryDriven(h, p)
+      expect([heldPostsOf(h, p), readinessRelaunchPosts(h, p), row.callTimes('kill')]).toEqual([[], [], []])
+      expect(h.stub.calls.sendKeysCalls).toEqual([])
+      expect(h.stub.calls.readPaneCalls).toEqual([])
+    },
+  )
+
+  test('a different post-sweep launch gets its own age and evidence, losing the earlier own-launch authority', async () => {
+    const { h, p, row } = ownStuckLaunchOf({ row: CODEX_REASON })
+    await launchOwnPending(h, row)
+    await retryUntilB(h, p, row)
+    let replaced = false
+    wrapModelKnob(h, 'findMissingFn', model => async params => {
+      const result = await model(params)
+      if (!replaced) { row.setLaunchStartedAt(launchStartText(h.clock.now())); replaced = true }
+      return result
+    })
+    scriptReadinessRound(h, row, CODEX_REASON, { agent: CLAUDE_PROFILE.agent })
+    await retryDriven(h, p)
+    expect([heldPostsOf(h, p), readinessRelaunchPosts(h, p), row.callTimes('kill')]).toEqual([[], [], []])
+    expect(isCscbOwnLaunch(p, row.launchStartedAt())).toBe(false)
+    await retryUntilB(h, p, row)
+    await retryDriven(h, p)
+    expect(heldPostsOf(h, p)).toEqual([stuckLaunchHeldText(p, row.launchStartedAt(), false)])
+    expect(row.callTimes('kill')).toEqual([])
+  })
+
+  test('after the one own abort a changed reason can post only the independent held mark, with no second abort', async () => {
+    const { h, p, row } = ownStuckLaunchOf({ row: CODEX_REASON })
+    await launchOwnPending(h, row)
+    await abortRoundAtB(h, p, row, ABORT_ORIGIN_RETRY)
+    const first = readinessRelaunchPosts(h, p)
+    expect(first).toEqual([stuckLaunchRelaunchingText(p, adLaunchBoundMsInEffect(), CODEX_REASON)])
+    const changed = { ...CODEX_REASON, readiness_unavailable: 'version_unqualified' }
+    scriptReadinessRound(h, row, CODEX_REASON, changed)
+    await retryUntilB(h, p, row)
+    await retryDriven(h, p)
+    await retryDriven(h, p)
+    expect(heldPostsOf(h, p)).toEqual([stuckLaunchHeldText(p, row.launchStartedAt(), false, changed)])
+    expect(readinessRelaunchPosts(h, p)).toEqual(first)
+    expect(row.callTimes('kill')).toHaveLength(1)
+  })
+
+  test('a fresh controller reconnecting to an existing reason-bearing row uses its fresh reading, without inheriting ownership', async () => {
+    const { h, p, row } = ownStuckLaunchOf({ row: CODEX_REASON })
+    await launchOwnPending(h, row)
+    await h.restartServer(p)
+    row.scriptLaunches(errInstanceIdCollision())
+    await h.launch(p)
+    await h.settle()
+    scriptReadinessRound(h, row, CODEX_REASON, { agent: CLAUDE_PROFILE.agent })
+    await retryUntilB(h, p, row)
+    await retryDriven(h, p)
+    expect(heldPostsOf(h, p)).toEqual([stuckLaunchHeldText(p, row.launchStartedAt(), false)])
+    expect([readinessRelaunchPosts(h, p), row.callTimes('kill')]).toEqual([[], []])
+  })
+
+  test.each([CLAUDE_PROFILE.agent, CODEX_PROFILE.agent])('a confirmed but unlaunched switch from %s uses the existing row\'s Running Agent', async beforeAgent => {
+    const reload = makeReloadHarness()
+    let reloadRun: ReloadRun | undefined
+    try {
+      const before = reload.persona('alpha', { agent: beforeAgent })
+      reload.materialize(before)
+      const settings = { session_restart_delay: 0, health_check_interval: 0 }
+      reload.writeConfig({ ...settings, personas: [before] })
+      const run = reloadRun = await reload.startDetecting()
+      const cp = run.checkpoint()
+      const afterAgent = beforeAgent === CLAUDE_PROFILE.agent ? CODEX_PROFILE.agent : CLAUDE_PROFILE.agent
+      const after = reload.persona('alpha', { agent: afterAgent })
+      reload.writeConfig({ ...settings, personas: [after] })
+      await run.ticks.tick()
+      expect(run.since(cp).lifecycle).toEqual([])
+      expect(run.slackPosts()).toEqual([])
+      await (await run.confirmPending()).applying
+      expect(run.since(cp).lifecycle).toEqual([])
+      expect(run.slackPosts()).toEqual([])
+      expect(requireSupportedPersona(run.controller.applied()!.config.personas[0]!).agent).toBe(afterAgent)
+      // The ordinary reload machinery has confirmed authority; it has not launched an agent.
+      const { h, p } = ruleHarnessOf({ appliedConfig: () => run.controller.applied()!.config })
+      const fields = { agent: beforeAgent, readiness_unavailable: 'resume_goal' }
+      const row = await ORIGIN_START_PASS.begin(h, p, { row: fields })
+      await retryUntilB(h, p, row)
+      await retryDriven(h, p)
+      expect(heldPostsOf(h, p)).toEqual([stuckLaunchHeldText(p, row.launchStartedAt(), false, fields)])
+      expect([readinessRelaunchPosts(h, p), row.callTimes('kill'), h.stub.calls.resumeCalls]).toEqual([[], [], []])
+      assertNoLeak(h.captured())
+    } finally {
+      try { if (reloadRun) assertNoLeak(reloadRun.captured()) }
+      finally {
+        try { cleanUpRuleHarness() }
+        finally { await reload.cleanup() }
+      }
+    }
+  })
+
+  test('a reason-bearing held launch keeps grace, bound and episode marks; a changed reason is no new post, a live row ends the episode', async () => {
+    const { h, p } = ruleHarnessOf()
+    const row = await ORIGIN_START_PASS.begin(h, p, { row: CODEX_REASON })
+    const rounds = await runRounds(h, p, row, 6)
+    for (const round of rounds) {
+      expect(round.verbs).toEqual(round.at < row.launchStartMs()! + adGraceMsInEffect() ? READ_ONLY_ROUND : LAP_RUN_ROUND)
+      expect(round.posts).toBe(round.at < row.launchStartMs()! + adLaunchBoundMsInEffect() ? 0 : 1)
+    }
+    const first = heldPostsOf(h, p)
+    expect(first).toEqual([stuckLaunchHeldText(p, row.launchStartedAt(), false, CODEX_REASON)])
+    scriptReadinessRound(h, row, CODEX_REASON, { ...CODEX_REASON, readiness_unavailable: 'version_unqualified' })
+    await retryNow(h, p)
+    expect(heldPostsOf(h, p)).toEqual(first)
+    expect(h.episodes.openKeys(PERSONA_EPISODE_KIND_STUCK_LAUNCH)).toEqual([p])
+    row.setState('waiting')
+    await retryDriven(h, p)
+    expect(h.episodes.openKeys(PERSONA_EPISODE_KIND_STUCK_LAUNCH)).toEqual([])
+    expect(h.stub.calls.sendKeysCalls).toEqual([])
+  })
+
+  test('the no-attach mark is scoped to this launch; both held forms carry their current reason', async () => {
+    const { h, p } = ruleHarnessOf()
+    const row = await ORIGIN_START_PASS.begin(h, p, { row: CODEX_REASON })
+    // This production recorder is called only on authoritative ErrSpawnNotInteractive.
+    // It avoids manufacturing a forbidden pending send merely to reach the mark.
+    recordSendKeysNotInteractive(p, row.launchStartedAt())
+    await retryUntilB(h, p, row)
+    await retryNow(h, p)
+    expect(heldPostsOf(h, p)).toEqual([stuckLaunchHeldText(p, row.launchStartedAt(), true, CODEX_REASON)])
+    h.episodes.end(p, PERSONA_EPISODE_KIND_STUCK_LAUNCH)
+    row.setLaunchStartedAt(launchStartText(h.clock.now()))
+    await retryUntilB(h, p, row)
+    await retryNow(h, p)
+    expect(heldPostsOf(h, p).at(-1)).toBe(stuckLaunchHeldText(p, row.launchStartedAt(), false, CODEX_REASON))
+    expect(h.stub.calls.sendKeysCalls).toEqual([])
+  })
+})
 
 describe('own-row qualification cancellation', () => {
   test.each(['while waiting', 'during the fresh read'] as const)('%s discards the candidate and cancels its timer', async phase => {

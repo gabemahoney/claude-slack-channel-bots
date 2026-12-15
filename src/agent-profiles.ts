@@ -2,7 +2,7 @@ import { buildClaudeLaunchArgs, memoryReadAllowRuleForFolder, type ClaudeLaunchA
 import { buildCodexAgentArgs, MCP_PERSONA_HEADER, selectDeveloperInstructionsText } from './codex-launch-args.ts'
 import { BOT_MCP_URL_LABEL_PREFIX, botMcpUrlLabelValue } from './bot-mcp-url.ts'
 import type { AgentDelivery, BusySendTiming } from './config.ts'
-import type { SpawnParams } from 'agent-director'
+import type { GetResult, SpawnParams } from 'agent-director'
 
 export const AGENT_DELIVERY_TEMPLATE_NAMES = {
   busy_send: 'slack-channel-bot',
@@ -57,6 +57,8 @@ export interface AgentProfile {
   instructionFileName: string
   /** Operator-run command, with agentFolder.environmentKey set to the selected Agent Folder, including its default. */
   signInCommand: string
+  /** Fixed, unescaped notice text only; never echo an undocumented AD reason. */
+  readinessReasonLine: (reason: GetResult['readiness_unavailable']) => string | undefined
   /** User skills folder relative to the postinstall home, independent of the Bot's Agent Folder. */
   userSkillsSubdir: string
   templateName: string
@@ -93,6 +95,13 @@ export const EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max'] as const
 export const CODEX_EFFORT_LEVELS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'] as const
 export const MODEL_INVALID_REASON = 'model must be a non-empty string with no control characters when set.'
 
+export const SUPPORTED_CODEX_VERSION = '0.166.0'
+export const CODEX_READINESS_VERSION_UNQUALIFIED_LINE =
+  `Readiness Reason: \`version_unqualified\`. For a human: install Codex ${SUPPORTED_CODEX_VERSION} (the Supported Codex Version), or point agent-director's \`[launch] codex_path\` at it.`
+export const CODEX_READINESS_RESUME_GOAL_LINE =
+  "Readiness Reason: `resume_goal`. For a human: open the Bot's pane, answer any resume-goal choice Codex shows, and give it a first prompt there."
+export const CODEX_READINESS_UNKNOWN_LINE = 'Readiness Reason: unknown.'
+
 const modelRule = {
   accepts: (value: unknown): value is string => typeof value === 'string' && value.trim() !== '' && !/\p{Cc}/u.test(value),
   reason: MODEL_INVALID_REASON,
@@ -103,6 +112,7 @@ export const CLAUDE_PROFILE = {
   displayName: 'Claude',
   instructionFileName: 'CLAUDE.md',
   signInCommand: 'claude auth login',
+  readinessReasonLine: (_reason: GetResult['readiness_unavailable']): undefined => undefined,
   userSkillsSubdir: '.claude/skills',
   templateName: 'slack-channel-bot',
   deliverySettings: true,
@@ -149,6 +159,14 @@ export const CODEX_PROFILE = {
   displayName: 'Codex',
   instructionFileName: 'AGENTS.md',
   signInCommand: 'codex login',
+  readinessReasonLine(reason: GetResult['readiness_unavailable']): string | undefined {
+    if (reason === undefined) return undefined
+    switch (reason) {
+      case 'version_unqualified': return CODEX_READINESS_VERSION_UNQUALIFIED_LINE
+      case 'resume_goal': return CODEX_READINESS_RESUME_GOAL_LINE
+      default: return CODEX_READINESS_UNKNOWN_LINE
+    }
+  },
   userSkillsSubdir: '.agents/skills',
   templateName: 'slack-channel-bot-codex',
   deliverySettings: false,

@@ -66,17 +66,21 @@ function entry(offset: number, value: any, path = '/private/session.jsonl'): Tra
   return { offset, path, value, at: offset, kind: 'other' }
 }
 
-test('b.cny Claude wake diagnostics retain version and only exact wrapper booleans', async () => {
+test('Claude wake diagnostics retain version, exact wrapper booleans and a bounded event without bodies', async () => {
   const root = mkdtempSync(join(tmpdir(), 'wake-evidence-'))
   try {
     const prefix = '<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>\n<system-reminder>\nStop hook blocking error from command "FileChanged": '
     const suffix = '\n</system-reminder>', secret = fakeToken('sk-'), body = 'PRIVATE WAKE ' + secret
-    const cases: [unknown, boolean, boolean][] = [
-      [prefix + body + suffix, true, true],
-      ['extra' + prefix + body + suffix, false, true],
-      [prefix + body + suffix + 'extra', true, false],
-      [body, false, false], [null, false, false], [undefined, false, false],
-      [[{ type: 'text', text: prefix + body + suffix }], false, false],
+    const cases: [unknown, boolean, boolean, string][] = [
+      [prefix + body + suffix, true, true, 'FileChanged'],
+      ...(['SessionStart:startup', 'SessionStart:resume'] as const).map(event =>
+        [prefix.replace('"FileChanged"', `"${event}"`) + body + suffix, false, true, event] as [unknown, boolean, boolean, string]),
+      [prefix.replace('"FileChanged"', '"SessionStart:clear"') + body + suffix, false, true, 'unrecognized'],
+      [prefix.replace('"FileChanged"', `"${secret}"`) + body + suffix, false, true, 'unrecognized'],
+      ['extra' + prefix + body + suffix, false, true, 'unrecognized'],
+      [prefix + body + suffix + 'extra', true, false, 'unrecognized'],
+      [body, false, false, 'unrecognized'], [null, false, false, 'unrecognized'], [undefined, false, false, 'unrecognized'],
+      [[{ type: 'text', text: prefix + body + suffix }], false, false, 'unrecognized'],
     ]
     const transcripts = join(root, 'transcripts'); mkdirSync(transcripts)
     writeFileSync(join(transcripts, 'session.jsonl'), cases.map(([content]) => JSON.stringify({
@@ -87,12 +91,12 @@ test('b.cny Claude wake diagnostics retain version and only exact wrapper boolea
     const output = readFileSync(join(root, 'real-agent-failures.jsonl'), 'utf8')
     const retained = output.trim().split('\n').map(line => JSON.parse(line).record)
     expect(retained).toHaveLength(cases.length)
-    for (const [i, [, starts, ends]] of cases.entries()) {
+    for (const [i, [, starts, ends, event]] of cases.entries()) {
       expect(retained[i]).toMatchObject({ version: CLAUDE_COVERED_FORM_B_VERSION, message: {
-        contentStartsWithClaudeWakePrefix: starts, contentEndsWithClaudeWakeSuffix: ends,
+        contentStartsWithClaudeWakePrefix: starts, contentEndsWithClaudeWakeSuffix: ends, claudeWakeEvent: event,
       } })
       expect(Object.keys(retained[i].message).sort()).toEqual([
-        'content', 'contentEndsWithClaudeWakeSuffix', 'contentStartsWithClaudeWakePrefix', 'role',
+        'claudeWakeEvent', 'content', 'contentEndsWithClaudeWakeSuffix', 'contentStartsWithClaudeWakePrefix', 'role',
       ])
     }
     expect(retained[0].message.content).toBe('<text withheld>')

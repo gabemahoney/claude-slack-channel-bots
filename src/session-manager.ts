@@ -11350,7 +11350,10 @@ async function readPendingRowRuleRow(key: string, ref: string): Promise<PendingR
   switch (read.kind) {
     case OWN_ROW_READ_ROW:
       if (read.latched) return { kind: PENDING_ROW_GET_LATCHED }
-      return { kind: PENDING_ROW_GET_ROW, state: read.row.state, launchStartedAt: pendingLaunchStartOf(read.row) }
+      return {
+        kind: PENDING_ROW_GET_ROW, state: read.row.state, launchStartedAt: pendingLaunchStartOf(read.row),
+        agent: read.row.agent, readiness_unavailable: read.row.readiness_unavailable,
+      }
     case OWN_ROW_READ_ABSENT:
       return { kind: PENDING_ROW_GET_ABSENT }
     case OWN_ROW_READ_LATCHED:
@@ -11519,13 +11522,13 @@ export function buildPendingRowRuleDeps(input: PendingRowRuleDepsInput): Pending
     isLatched: (key) => personaLatchedNow(key),
     isTmuxUnavailableRaised: tmuxUnavailableRaised,
     isConfigMalformedRaised: configMalformedRaised,
-    postRelaunching: (key) => {
+    postRelaunching: (key, row) => {
       const episodes = episodesNow()
       if (episodes === undefined) {
         log(pendingRowRuleNoEpisodesRelaunchingLine(key))
         return STUCK_LAUNCH_POST_FAILED
       }
-      return postStuckLaunchRelaunching({ episodes, tmuxUnavailableRaised, log }, key, adLaunchBoundMsInEffect())
+      return postStuckLaunchRelaunching({ episodes, tmuxUnavailableRaised, log }, key, adLaunchBoundMsInEffect(), row)
     },
     episodes: {
       whenClosed: (key, kind, dispose) => episodesNow()?.whenClosed(key, kind, dispose) === true,
@@ -11548,13 +11551,13 @@ export function buildPendingRowRuleDeps(input: PendingRowRuleDepsInput): Pending
     readRow: (key, ref) => readPendingRowRuleRow(key, ref),
     isTmuxUnavailableRaised: tmuxUnavailableRaised,
     isConfigMalformedRaised: configMalformedRaised,
-    postHeld: (key, launchStart, metNotInteractive) => {
+    postHeld: (key, launchStart, metNotInteractive, row) => {
       const episodes = episodesNow()
       if (episodes === undefined) {
         log(pendingRowRuleNoEpisodesLine(key))
         return STUCK_LAUNCH_POST_FAILED
       }
-      return postStuckLaunchHeld({ episodes, tmuxUnavailableRaised, log }, key, launchStart, metNotInteractive)
+      return postStuckLaunchHeld({ episodes, tmuxUnavailableRaised, log }, key, launchStart, metNotInteractive, row)
     },
     ownLaunch,
   }

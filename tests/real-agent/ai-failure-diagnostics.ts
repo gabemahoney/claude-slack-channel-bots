@@ -2,7 +2,7 @@
 import { closeSync, constants, existsSync, openSync, readFileSync, writeFileSync } from 'node:fs'
 import { basename, join, relative } from 'node:path'
 import type { TranscriptEntry } from '../integration/fixtures/transcript-receipts.ts'
-import { claudeWakePrefix, claudeWakeSuffix } from '../integration/fixtures/transcript-receipts.ts'
+import { claudeWakePrefix, claudeWakeSuffix, claudeWakeEvent } from '../integration/fixtures/transcript-receipts.ts'
 import { taskNotificationFields } from './native-task-notification.ts'
 
 export const AI_FAILURE_PREFIX = 'real-agent-failure-evidence: '
@@ -173,6 +173,7 @@ export function projectClaudeFailure(entry: TranscriptEntry) {
     message: { ...fields(m, ['id', 'role', 'model', 'stop_reason']), ...errorFields(m),
       contentStartsWithClaudeWakePrefix: typeof m?.content === 'string' && m.content.startsWith(claudeWakePrefix),
       contentEndsWithClaudeWakeSuffix: typeof m?.content === 'string' && m.content.endsWith(claudeWakeSuffix),
+      claudeWakeEvent: claudeWakeEvent(m?.content) ?? 'unrecognized',
       content: contentMetadata(m?.content, v?.type === 'assistant' && m?.role === 'assistant') } }, m?.content)
 }
 export function projectCodexFailure(entry: TranscriptEntry) {

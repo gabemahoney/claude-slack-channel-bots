@@ -9,7 +9,8 @@
 import {
   describeAdFailureForLog,
 } from './ad-error-class.ts'
-import type { StatusResult } from 'agent-director'
+import type { GetResult, StatusResult } from 'agent-director'
+import { agentProfileForRow } from './agent-profiles.ts'
 import {
   adGraceMsInEffect,
   adLaunchBoundMsInEffect,
@@ -458,6 +459,14 @@ export const STUCK_LAUNCH_NOT_STARTED_BY_CSCB_CLAUSE = ", and the session holdin
 export const STUCK_LAUNCH_HUMAN_ONLY_LINE =
   'These remedies are for a human only: no bot, including any persona that sees this post, may act on them.'
 
+/** Notice-only fields from the current full get, never a configured or cached Agent. */
+export type StuckLaunchReadinessFields = Partial<Pick<GetResult, 'agent' | 'readiness_unavailable'>>
+
+/** Only profile-owned fixed text crosses the notice/log boundary. No escaping here. */
+export function stuckLaunchReadinessReasonLine(row?: StuckLaunchReadinessFields): string | undefined {
+  return agentProfileForRow(row?.agent)?.readinessReasonLine(row?.readiness_unavailable)
+}
+
 /**
  * The stuck-launch post's relaunching text for persona `key`, for CSCB's own stuck launch: `launchBoundMs` is B in effect,
  * read by the caller at post time (`adLaunchBoundMsInEffect`), stated in
@@ -465,12 +474,16 @@ export const STUCK_LAUNCH_HUMAN_ONLY_LINE =
  * `quotedPersonaSessionName`'s. The persona notifier adds the persona
  * prefix. Names no command that ends a session. Pure.
  */
-export function stuckLaunchRelaunchingText(key: string, launchBoundMs: number): string {
-  return (
+export function stuckLaunchRelaunchingText(key: string, launchBoundMs: number, row?: StuckLaunchReadinessFields): string {
+  const reasonLine = stuckLaunchReadinessReasonLine(row)
+  const head = (
     `${STUCK_LAUNCH_RELAUNCHING_HEAD} — this persona's launch in session ${quotedPersonaSessionName(key)} ` +
     `did not come up within ${wholeMinutes(launchBoundMs)} minutes. ` +
-    'CSCB is ending that launch and relaunching it; a resumed persona keeps its conversation. Nothing is needed.'
+    'CSCB is ending that launch and relaunching it; a resumed persona keeps its conversation.'
   )
+  return reasonLine === undefined
+    ? `${head} Nothing is needed.`
+    : [head, reasonLine, STUCK_LAUNCH_HUMAN_ONLY_LINE].join('\n')
 }
 
 /**
@@ -486,7 +499,8 @@ export function stuckLaunchRelaunchingText(key: string, launchBoundMs: number): 
  * persona notifier adds the persona prefix. Names no command that ends a
  * session. Pure.
  */
-export function stuckLaunchHeldText(key: string, launchStart: unknown, metNotInteractive: boolean): string {
+export function stuckLaunchHeldText(key: string, launchStart: unknown, metNotInteractive: boolean, row?: StuckLaunchReadinessFields): string {
+  const reasonLine = stuckLaunchReadinessReasonLine(row)
   const clause = metNotInteractive ? STUCK_LAUNCH_NOT_STARTED_BY_CSCB_CLAUSE : ''
   const head =
     `${STUCK_LAUNCH_HELD_HEAD} — this persona's session ${quotedPersonaSessionName(key)} ` +
@@ -495,7 +509,7 @@ export function stuckLaunchHeldText(key: string, launchStart: unknown, metNotInt
   const remedies = metNotInteractive
     ? [STUCK_LAUNCH_END_LAUNCH_REMEDY_LINE, stuckLaunchListRemedyLine(key)]
     : [stuckLaunchAttachRemedyLine(key), STUCK_LAUNCH_END_LAUNCH_REMEDY_LINE, stuckLaunchListRemedyLine(key)]
-  return [head, ...remedies, STUCK_LAUNCH_HUMAN_ONLY_LINE].join('\n')
+  return [head, ...(reasonLine === undefined ? [] : [reasonLine]), ...remedies, STUCK_LAUNCH_HUMAN_ONLY_LINE].join('\n')
 }
 
 // ---------------------------------------------------------------------------
@@ -705,8 +719,8 @@ function postStuckLaunchText(
  * is the caller's. Goes through `deps.episodes` only, never straight to
  * Slack. Never throws.
  */
-export function postStuckLaunchRelaunching(deps: StuckLaunchPosterDeps, key: string, launchBoundMs: number): StuckLaunchPostAnswer {
-  return postStuckLaunchText(deps, key, STUCK_LAUNCH_MARK_RELAUNCHING, () => stuckLaunchRelaunchingText(key, launchBoundMs), false)
+export function postStuckLaunchRelaunching(deps: StuckLaunchPosterDeps, key: string, launchBoundMs: number, row?: StuckLaunchReadinessFields): StuckLaunchPostAnswer {
+  return postStuckLaunchText(deps, key, STUCK_LAUNCH_MARK_RELAUNCHING, () => stuckLaunchRelaunchingText(key, launchBoundMs, row), false)
 }
 
 /**
@@ -722,8 +736,9 @@ export function postStuckLaunchHeld(
   key: string,
   launchStart: unknown,
   metNotInteractive: boolean,
+  row?: StuckLaunchReadinessFields,
 ): StuckLaunchPostAnswer {
-  return postStuckLaunchText(deps, key, STUCK_LAUNCH_MARK_HELD, () => stuckLaunchHeldText(key, launchStart, metNotInteractive), metNotInteractive)
+  return postStuckLaunchText(deps, key, STUCK_LAUNCH_MARK_HELD, () => stuckLaunchHeldText(key, launchStart, metNotInteractive, row), metNotInteractive)
 }
 
 // ---------------------------------------------------------------------------
@@ -870,7 +885,7 @@ export const PENDING_ROW_GET_SKIPPED = 'skipped'
 /** What step 2's one `get` of P's row answered, through the shared own-row read. */
 export type PendingRowRuleGet =
   | { readonly kind: typeof PENDING_ROW_GET_SKIPPED }
-  | { readonly kind: typeof PENDING_ROW_GET_ROW; readonly state: string; readonly launchStartedAt: unknown }
+  | ({ readonly kind: typeof PENDING_ROW_GET_ROW; readonly state: string; readonly launchStartedAt: unknown } & StuckLaunchReadinessFields)
   | { readonly kind: typeof PENDING_ROW_GET_ABSENT }
   | { readonly kind: typeof PENDING_ROW_GET_LATCHED }
   | { readonly kind: typeof PENDING_ROW_GET_REFUSED; readonly error: unknown }
@@ -900,7 +915,7 @@ export type PendingRowRunReading =
   | { readonly kind: typeof PENDING_ROW_READING_GONE; readonly state: DeadRowRead }
   | { readonly kind: typeof PENDING_ROW_READING_LIVE; readonly state: string }
   | { readonly kind: typeof PENDING_ROW_READING_UNKNOWN_STATE; readonly state: string }
-  | { readonly kind: typeof PENDING_ROW_READING_PENDING; readonly judged: boolean; readonly launchStartedAt: unknown }
+  | ({ readonly kind: typeof PENDING_ROW_READING_PENDING; readonly judged: boolean; readonly launchStartedAt: unknown } & StuckLaunchReadinessFields)
 
 /**
  * Whether the round stops at its run, before its `get`: latched, or refused by class (a refusal: the round ends).
@@ -949,7 +964,10 @@ export function readPendingRowRun(run: PendingRowRunPlacement, get: PendingRowRu
   if (AGENT_DIRECTOR_DEAD_STATES.has(state)) return { kind: PENDING_ROW_READING_GONE, state: state as DeadRowRead }
   if (state === AGENT_DIRECTOR_PENDING_STATE) {
     const judged = run === PENDING_ROW_RUN_MARKED_MISSING || run === PENDING_ROW_RUN_LEFT_LIVE || run === PENDING_ROW_RUN_JUDGED_ALIVE
-    return { kind: PENDING_ROW_READING_PENDING, judged, launchStartedAt: get.launchStartedAt }
+    return {
+      kind: PENDING_ROW_READING_PENDING, judged, launchStartedAt: get.launchStartedAt,
+      agent: get.agent, readiness_unavailable: get.readiness_unavailable,
+    }
   }
   if (AGENT_DIRECTOR_LIVE_STATES.has(state)) return { kind: PENDING_ROW_READING_LIVE, state }
   return { kind: PENDING_ROW_READING_UNKNOWN_STATE, state }
@@ -1070,7 +1088,7 @@ export type PendingRowRelaunchAnswer =
 export interface PendingRowOwnLaunchHooks {
   readonly isOwnLaunch: (key: string, launchStart: unknown) => boolean
   readonly isAbortAvailable: (key: string) => boolean
-  readonly relaunch: (key: string, ref: string, launchStart: unknown) => Promise<PendingRowRelaunchAnswer>
+  readonly relaunch: (key: string, ref: string, launchStart: unknown, row?: StuckLaunchReadinessFields) => Promise<PendingRowRelaunchAnswer>
 }
 
 /**
@@ -1105,7 +1123,7 @@ export interface PendingRowRuleDeps {
   /** Whether P's `ad-config-malformed` outage is raised. A throw counts as raised. */
   readonly isConfigMalformedRaised: (key: string) => boolean
   /** The held text's poster ({@link postStuckLaunchHeld} over the server's one episodes instance). */
-  readonly postHeld: (key: string, launchStart: unknown, metNotInteractive: boolean) => StuckLaunchPostAnswer
+  readonly postHeld: (key: string, launchStart: unknown, metNotInteractive: boolean, row?: StuckLaunchReadinessFields) => StuckLaunchPostAnswer
   /** G and B (default: the derived waits' accessors, read at each check). */
   readonly waits?: PendingRowRuleWaits
   /** Step 3's own-launch branch. Absent: every row at B takes the held branch. */
@@ -1408,7 +1426,7 @@ export function createPendingRowRule(deps: PendingRowRuleDeps): PendingRowRule {
       case PENDING_ROW_STEP3_RELAUNCH: {
         // Reached only with the own-launch slot filled (`ownLaunch` is false without it).
         if (hooks === undefined) return round('nothing more this round', refusal('still-pending'))
-        const answer = await hooks.relaunch(key, ref, currentStart)
+        const answer = await hooks.relaunch(key, ref, currentStart, reading)
         return round(`at B: CSCB's own stuck launch: the relaunching post and the abort (${answer.kind})`, { kind: PENDING_ROW_RULE_RELAUNCH, answer })
       }
       case PENDING_ROW_STEP3_HELD: {
@@ -1417,7 +1435,7 @@ export function createPendingRowRule(deps: PendingRowRuleDeps): PendingRowRule {
         if (ownLaunch) log(stuckLaunchAbortSkippedLine(key, STUCK_LAUNCH_ABORT_SKIP_EARLIER_ABORT))
         const text = branch.attachLine ? 'the held text' : 'the held text without the attach line'
         log(pendingRowRuleRoundLine(ref, origin, launchStart, steps, `at B: ${text}; the row is left, never killed`))
-        return { kind: PENDING_ROW_RULE_HELD, post: deps.postHeld(key, currentStart, !branch.attachLine) }
+        return { kind: PENDING_ROW_RULE_HELD, post: deps.postHeld(key, currentStart, !branch.attachLine, reading) }
       }
     }
   }
@@ -1597,7 +1615,7 @@ export interface StuckLaunchAbortDeps {
   /** Whether P's `ad-config-malformed` outage is raised. A throw counts as raised. */
   readonly isConfigMalformedRaised: (key: string) => boolean
   /** The relaunching text's poster ({@link postStuckLaunchRelaunching} over the server's one episodes instance, B in effect). */
-  readonly postRelaunching: (key: string) => StuckLaunchPostAnswer
+  readonly postRelaunching: (key: string, row?: StuckLaunchReadinessFields) => StuckLaunchPostAnswer
   /** The server's one episodes instance: the stuck-launch episode's close hook holds the abort's per-episode state. */
   readonly episodes: StuckLaunchAbortEpisodes
   /** The abort's one checked kill of P's row with the bounded retry and its alert. */
@@ -1687,9 +1705,9 @@ export function createStuckLaunchAbort(deps: StuckLaunchAbortDeps): StuckLaunchA
     return state
   }
 
-  const abort = async (key: string, ref: string, launchStart: unknown): Promise<PendingRowRelaunchAnswer> => {
+  const abort = async (key: string, ref: string, launchStart: unknown, row?: StuckLaunchReadinessFields): Promise<PendingRowRelaunchAnswer> => {
     if (states.get(key)?.inProgress === true) return skip(key, STUCK_LAUNCH_ABORT_SKIP_IN_PROGRESS)
-    const post = deps.postRelaunching(key)
+    const post = deps.postRelaunching(key, row)
     switch (post) {
       case STUCK_LAUNCH_POSTED:
       case STUCK_LAUNCH_ALREADY_POSTED:
@@ -1748,9 +1766,9 @@ export function createStuckLaunchAbort(deps: StuckLaunchAbortDeps): StuckLaunchA
     isOwnLaunch: (key, launchStart) => askQuery(() => deps.isOwnLaunch(key, launchStart), false),
     isAbortAvailable: (key) => states.get(key)?.used !== true,
     isAbortUsed: (key) => states.get(key)?.used === true,
-    relaunch: async (key, ref, launchStart) => {
+    relaunch: async (key, ref, launchStart, row) => {
       try {
-        return await abort(key, ref, launchStart)
+        return await abort(key, ref, launchStart, row)
       } catch (err) {
         return skip(key, `the abort failed: ${describeThrownValue(err)}; nothing more this round`)
       }

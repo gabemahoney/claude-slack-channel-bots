@@ -1,7 +1,7 @@
 import { CODEX_BOTS_REQUIRED_PHRASE, CODEX_BOTS_UPGRADE_INSTRUCTION, buildBelowCodexBotsFloorMessage, FOUND_BY_RUNTIME_RECHECK } from '../src/ad-version-gate.ts'
 import { AD_BELOW_CODEX_BOTS_FLOOR } from '../src/install-check-labels.ts'
 import { PRE_CODEX_BOTS_AD_VERSION } from './test-helpers/agent-director-versions.ts'
-import { CLAUDE_PROFILE, CODEX_PROFILE, SUPPORTED_AGENTS, agentProfileFor } from '../src/agent-profiles.ts'
+import { CLAUDE_PROFILE, CODEX_PROFILE, SUPPORTED_AGENTS, SUPPORTED_CODEX_VERSION, CODEX_READINESS_VERSION_UNQUALIFIED_LINE, CODEX_READINESS_RESUME_GOAL_LINE, CODEX_READINESS_UNKNOWN_LINE, agentProfileFor } from '../src/agent-profiles.ts'
 import { AGENT_DELIVERY_TEMPLATE_NAMES, DEFAULT_STORE_PATH } from '../src/agent-director-client.ts'
 import { deliveryLaunchFailureNameOf, AD_ERROR_CLASS_CONFLICT, AD_ERROR_CLASS_UNAVAILABLE } from '../src/ad-error-class.ts'
 import { errDeliveryMissing, errDeliveryUnsupported, errTmuxKillFailed, KILL_FAILED_DESCRIPTIONS, STUB_SURVIVOR_PIDS } from './test-helpers/agent-director-stub.ts'
@@ -7447,11 +7447,11 @@ function troubleshootingEntry(readme: string, titlePart: string): string {
 /** A section of `file`'s text under `heading`, flattened (a row's passage). */
 const sectionOf = (file: string, heading: HeadingMatch) => (text: string) => flat(requiredSection(text, heading, file))
 
-/** The one unit (`textUnits`) of `file`'s section under `heading` that opens with `lead`, link targets dropped (a row's passage). */
-const unitOf = (file: string, heading: HeadingMatch, lead: string) => (text: string) => {
+/** The one unit (`textUnits`) of `file`'s section under `heading` that opens with `lead`, link targets dropped unless `links` (a row's passage). */
+const unitOf = (file: string, heading: HeadingMatch, lead: string, links = false) => (text: string) => {
   const units = textUnits(requiredSection(text, heading, file)).filter((unit) => unit.startsWith(lead))
   if (units.length !== 1) throw new Error(`${file} ${String(heading)}: ${units.length} units open with "${lead}", expected 1`)
-  return linkTexts(units[0])
+  return links ? units[0] : linkTexts(units[0])
 }
 
 /**
@@ -12533,6 +12533,46 @@ const AGENT_REUPGRADE_ELEMENT = 'the re-upgrade from 0.19.5 is the linked one-st
 const REUPGRADE_FROM_0195 = /\bfrom 0\.19\.5\b[^.]*\bone-step upgrade\b[^.]*\[Upgrading to agent selection\]\(#upgrading-to-agent-selection\)/i
 const REUPGRADE_FROM_0194 = /\bfrom 0\.19\.4 or earlier\b[^.]*\binstall the 0\.19\.4 bridge\b/i
 const AGENT_DOC_ROWS: readonly (readonly [file: string, row: DocRow])[] = [
+  [DEBUG_SKILL_FILE, [
+    'Readiness Reason: every profile-owned fix stays in the stuck-launch entry',
+    sectionOf(DEBUG_SKILL_FILE, LAUNCH_STUCK_SKILL_HEADING),
+    [CODEX_READINESS_VERSION_UNQUALIFIED_LINE, CODEX_READINESS_RESUME_GOAL_LINE, CODEX_READINESS_UNKNOWN_LINE],
+  ]],
+  [TROUBLESHOOTING_DOC, [
+    'Readiness Reason: every profile-owned fix stays in the stuck-launch entry',
+    unitOf(TROUBLESHOOTING_DOC, TROUBLESHOOTING_HEADING, '**A persona posts a *Launch stuck* or *Session not starting* notice**', true),
+    [
+      () => code(codeSpans(CODEX_READINESS_VERSION_UNQUALIFIED_LINE)[0]!),
+      `install ${CODEX_PROFILE.displayName} ${SUPPORTED_CODEX_VERSION}`,
+      code('[launch] codex_path'),
+      () => code(codeSpans(CODEX_READINESS_RESUME_GOAL_LINE)[0]!),
+      /a human opens the Bot.s pane/i, /answers any resume-goal choice/i, /gives it a first prompt there/i,
+      CODEX_READINESS_UNKNOWN_LINE,
+      docLink(TROUBLESHOOTING_DOC, DEBUG_SKILL_FILE, headingSlug(`Symptom: ${LAUNCH_STUCK_SKILL_HEADING.slice('## '.length)}`)),
+    ],
+  ]],
+  [DEBUG_SKILL_FILE, ['Readiness Reason: grace, bound and human-only instructions remain unchanged', sectionOf(DEBUG_SKILL_FILE, LAUNCH_STUCK_SKILL_HEADING), [
+    `the later of ${DIALOG_READY_TIMEOUT_MS / 60_000} minutes`, code('pending_grace_seconds'),
+    `plus ${AD_LAUNCH_BOUND_GRACE_ADDEND_SECONDS} s`,
+    /no screen is read and no startup Enter is sent/i,
+    /for a human only|remedies are a human.s/i, /never launches over it/i,
+  ]]],
+  [DEBUG_SKILL_FILE, ['Readiness Reason: supported executable and selected-folder sign-in fixes', sectionOf(DEBUG_SKILL_FILE, '### Codex executable and sign-in'), [
+    `${CODEX_PROFILE.displayName} ${SUPPORTED_CODEX_VERSION}`, 'Supported Codex Version',
+    code('[launch] codex_path'),
+    `${CODEX_PROFILE.agentFolder.environmentKey}="<absolute persona Agent Folder>" ${CODEX_PROFILE.signInCommand}`,
+    /bot launcher user/i, /explicitly select the default folder/i,
+  ]]],
+  [TROUBLESHOOTING_DOC, ['Readiness Reason: sign-in selects the Bot Agent Folder',
+    unitOf(TROUBLESHOOTING_DOC, TROUBLESHOOTING_HEADING, 'For Codex,'), [
+    code(CODEX_PROFILE.signInCommand), code(CODEX_PROFILE.agentFolder.environmentKey), /explicitly set/i, /persona.s folder/i,
+  ]]],
+  [ARCHITECTURE_FILE, ['Adding an Agent item (k) owns Readiness Reason fixes in the profile', text => {
+    const section = requiredSection(text, '## Adding an Agent', ARCHITECTURE_FILE)
+    const rows = firstTable(section).rows.filter(([fact]) => /\(k\)/.test(fact))
+    if (rows.length !== 1) throw new Error('Adding an Agent requires exactly one item (k)')
+    return flat(rows[0].join(' '))
+  }, ['readinessReasonLine', 'src/agent-profiles.ts', /Readiness Reason/i, /fix/i, /unknown/i]]],
   [CONFIGURATION_DOC, ['required supported declaration and per-persona refusal', sectionOf(CONFIGURATION_DOC, '## Personas (config.json)'), [
     code('agent'), /required/i, code('"claude"'), /supported/i,
     /refus/i, /other (?:Bots|personas)/i,

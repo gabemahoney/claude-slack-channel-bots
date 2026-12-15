@@ -2,6 +2,7 @@ import { expect, expectTypeOf, test } from 'bun:test'
 import { isAbsolute, relative, resolve } from 'node:path'
 import { AGENT_ONLY_SETTINGS, AGENT_PROFILES, CLAUDE_PROFILE, CODEX_PROFILE, CODEX_EFFORT_LEVELS, EFFORT_LEVELS, MODEL_INVALID_REASON, ROW_AGENT_DIFFERENT, ROW_AGENT_MATCH, ROW_AGENT_UNREADABLE, SUPPORTED_AGENTS, agentProfileFor, agentProfileForRow, compareRowAgent, isSupportedAgent, sameRowAgentComparison, sessionIdentificationMethods, supportedRowAgentOf, type AgentProfile, type RowAgentComparison, type SupportedAgent } from '../src/agent-profiles.ts'
 import { MCP_PERSONA_HEADER } from '../src/codex-launch-args.ts'
+import { SUPPORTED_CODEX_VERSION, CODEX_READINESS_VERSION_UNQUALIFIED_LINE, CODEX_READINESS_RESUME_GOAL_LINE, CODEX_READINESS_UNKNOWN_LINE } from '../src/agent-profiles.ts'
 import type { Persona, PersonaInput, RefusedPersona } from '../src/config.ts'
 import { BOT_TOKEN_PREFIX, assertNoLeak, fakeToken } from './test-helpers/credentials.ts'
 
@@ -10,12 +11,32 @@ const CODEX = CODEX_PROFILE.agent
 /** An identifiable Row Agent this release does not support; it must never be carried or printed. */
 const UNSUPPORTED_ROW_AGENT = 'cursor-ROWAGENT-SENTINEL-7f3a'
 
+test('Readiness Reason wording and Supported Codex Version are pinned once', () => {
+  expect(SUPPORTED_CODEX_VERSION).toBe('0.166.0')
+  expect(CODEX_READINESS_VERSION_UNQUALIFIED_LINE).toBe(`Readiness Reason: \`version_unqualified\`. For a human: install Codex ${SUPPORTED_CODEX_VERSION} (the Supported Codex Version), or point agent-director's \`[launch] codex_path\` at it.`)
+  expect(CODEX_READINESS_RESUME_GOAL_LINE).toBe("Readiness Reason: `resume_goal`. For a human: open the Bot's pane, answer any resume-goal choice Codex shows, and give it a first prompt there.")
+  expect(CODEX_READINESS_UNKNOWN_LINE).toBe('Readiness Reason: unknown.')
+})
+
+test.each([
+  ['version_unqualified', CODEX_READINESS_VERSION_UNQUALIFIED_LINE],
+  ['resume_goal', CODEX_READINESS_RESUME_GOAL_LINE],
+  [undefined, undefined],
+  ['new-benign-readiness-sentinel', CODEX_READINESS_UNKNOWN_LINE],
+  ['', CODEX_READINESS_UNKNOWN_LINE],
+] as const)('profiles own the Readiness Reason decision: %s', (reason, expected) => {
+  const rendered = { codex: CODEX_PROFILE.readinessReasonLine(reason), claude: CLAUDE_PROFILE.readinessReasonLine(reason) }
+  assertNoLeak(rendered)
+  expect(rendered).toEqual({ codex: expected, claude: undefined })
+})
+
 test('registered Agents retain their launch identities and profile declarations', () => {
   expect(CLAUDE_PROFILE).toEqual({
     agent: 'claude',
     displayName: 'Claude',
     instructionFileName: 'CLAUDE.md',
     signInCommand: 'claude auth login',
+    readinessReasonLine: expect.any(Function),
     userSkillsSubdir: '.claude/skills',
     templateName: 'slack-channel-bot',
     deliverySettings: true,
@@ -47,6 +68,7 @@ test('registered Agents retain their launch identities and profile declarations'
     displayName: 'Codex',
     instructionFileName: 'AGENTS.md',
     signInCommand: 'codex login',
+    readinessReasonLine: expect.any(Function),
     userSkillsSubdir: '.agents/skills',
     templateName: 'slack-channel-bot-codex',
     deliverySettings: false,

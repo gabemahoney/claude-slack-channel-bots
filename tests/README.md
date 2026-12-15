@@ -86,6 +86,18 @@ Those are the canonical queue/shared-authority input contracts; the inventory
 also describes exact byte/shutdown assertions and isolated jq projections.
 See [Bounded costs](../docs/testing-guide.md#bounded-costs) for the own-root skew pin.
 
+Readiness Reason coverage stays in the existing unit suites:
+`agent-profiles.test.ts` pins profile fixes; `notice-texts.test.ts` checks all
+three stuck-launch forms in its single catalogue; `pending-row.test.ts`
+drives current post-sweep Agent/reason readings through production recovery
+and the real Slack/log-only notifier sinks. Unknown-value redaction and
+unchanged ownership, timing, input and call boundaries are checked there;
+`shipped-docs.test.ts` checks the matching operator guidance with omission
+controls. These injected tests establish no native Codex readiness proof.
+
+Retain the [mapped call-budget checks](../docs/testing-guide.md#agent-director-call-budget-checks),
+including Test 32's sliding ten-second and verified-empty-queue limits.
+
 During the Agent Delivery overlay window, Compile, Unit Tests, Lint (none)
 and commit checks require the Main Agent's uncommitted scratch client overlay,
 recorded on Epic 3 Progress: b.7ff before freeze, the exact RC client afterward.

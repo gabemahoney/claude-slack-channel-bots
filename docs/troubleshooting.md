@@ -6,7 +6,7 @@ The `debug-slack-channel-bots` skill has an entry for every persona log class, e
 
 **A persona posts a *Configuration change not applied* notice** Fix storage, review the fresh preview and confirm afresh. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-posts-a-configuration-change-not-applied-notice).
 
-**Installation fails or launches stay pending** Check Bun, global package trust, the supported host and the selected Agent's executable/sign-in; for Claude, also check its version and launcher. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-installation-fails-or-launches-stay-pending).
+**Installation fails or launches stay pending** Check Bun, global package trust, the supported host and the selected Agent's executable/sign-in; for Codex, check [Codex 0.166.0, `[launch] codex_path` and selected-folder sign-in](../skills/debug-slack-channel-bots/SKILL.md#codex-executable-and-sign-in); for Claude, check its version and launcher. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-installation-fails-or-launches-stay-pending).
 
 **The server refuses agent-director with `ad-below-codex-bots-floor`** Install agent-director 0.20.0 or later, then start CSCB through the [coordinated procedure](migration.md#upgrading-to-per-bot-agent-delivery). This is fatal at start or runtime re-check, including with only Claude Bots. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-the-server-refuses-agent-director-with-ad-below-codex-bots-floor).
 
@@ -34,7 +34,7 @@ Check that both configured emoji exist in the workspace, whether the persona's o
 
 **A persona doesn't come up or doesn't answer** Accepted messages remain queued while its instance is unavailable. Check for `persona-agent-refused` first; otherwise find its key on its `persona-start` line in `server.log` and read its lines: each names a class (such as `persona-credentials-invalid` or `persona-directory-missing`) and the file or directory to fix. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-doesnt-come-up-or-doesnt-answer).
 
-For Codex, repair an [unresolvable Agent Folder](../skills/debug-slack-channel-bots/SKILL.md#persona-config-dir-unresolvable), or run `codex login` with `CODEX_HOME` explicitly set to that persona's folder, including the default `<launcher home>/.codex`: [executable and sign-in fix](../skills/debug-slack-channel-bots/SKILL.md#codex-executable-and-sign-in).
+For Codex, repair an [unresolvable Agent Folder](../skills/debug-slack-channel-bots/SKILL.md#persona-config-dir-unresolvable), or check Codex 0.166.0 / `[launch] codex_path` and `codex login` with `CODEX_HOME` explicitly set to that persona's folder, including the default `<launcher home>/.codex`: [executable and sign-in fix](../skills/debug-slack-channel-bots/SKILL.md#codex-executable-and-sign-in).
 
 **A persona is refused, or its named restart prints an Agent Delivery refusal** Add or correct that Claude persona's required `agent_delivery` in the configuration; other personas can run. The same [old-life hold rules](architecture.md#the-old-life-hold) apply while it is refused. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-is-refused-or-its-named-restart-prints-an-agent-delivery-refusal).
 
@@ -130,7 +130,7 @@ Covered reconnect handles a missing or never-written current transcript by bring
 
 **A persona posts a *Slow recovery* notice** agent-director has not yet marked the gone session's row ended or missing; the server relaunches the persona once it does. Nothing is needed unless it persists; then read the row with `agent-director get --instance-id cscb_<key>`. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-posts-a-slow-recovery-notice).
 
-**A persona posts a *Launch stuck* or *Session not starting* notice** The launch did not start in time; a missing Codex executable or signed-out account uses the same notices ([selected-folder sign-in fix](../skills/debug-slack-channel-bots/SKILL.md#codex-executable-and-sign-in)). *Launch stuck*: the server ended its own launch and relaunched it, and nothing is needed. *Session not starting*: a human answers its startup prompt (`tmux attach -t =slack_bot_<key>`) or ends the launch through agent-director's "Operator actions". [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-posts-a-launch-stuck-or-session-not-starting-notice).
+**A persona posts a *Launch stuck* or *Session not starting* notice** Follow any Readiness Reason: `version_unqualified` means install Codex 0.166.0 or select it with `[launch] codex_path`; `resume_goal` means a human opens the Bot's pane, answers any resume-goal choice and gives it a first prompt there; other values show only `Readiness Reason: unknown.` *Launch stuck* keeps its automatic relaunch explanation; only its reasonless form needs no human action. For *Session not starting*, follow the checked owner/session remedies and attach only if the notice lists it; see the [full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-posts-a-launch-stuck-or-session-not-starting-notice) and [selected-folder sign-in fix](../skills/debug-slack-channel-bots/SKILL.md#codex-executable-and-sign-in).
 
 **A persona posts a *tmux unavailable* or *tmux server changed* notice** *tmux unavailable*: install or repair tmux. *tmux server changed*: a human follows the "Operator actions" section of agent-director's README, and leaves tmux alone. The server retries meanwhile and posts *All clear.* once tmux answers. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-posts-a-tmux-unavailable-or-tmux-server-changed-notice).
 
@@ -167,13 +167,11 @@ Covered reconnect handles a missing or never-written current transcript by bring
 **Session crashes on resume with "sandbox required but unavailable"** A regression in some Claude Code releases (for example v2.1.120). Set `resume_enabled: false` in `config.json`, confirm the change and restart the server; bots then always start a new conversation. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-session-crashes-on-resume-with-sandbox-required-but-unavailable).
 
 ---
-
 ## Delivery stuck
 
 A delivery head with no progress for 300 seconds gets a notice naming its Slack timestamp and reason, once per Stall and once more if still stalled after a CSCB restart. A human follows the [reason's recovery steps and reporting rules](../skills/debug-slack-channel-bots/SKILL.md#delivery-stuck-1); that entry covers notice precedence and durable blocked-notice replay. CSCB keeps the message; the notice grants no resend authority.
 
 ---
-
 ## Held legacy input
 
 A previous typed send is held only while its receipt cannot be decided or its outcome is unknown. For an undecided receipt, the notice says CSCB keeps the message and checks it again. Once Busy Send is running in a launch started after the typed send, CSCB keeps checking the undecided receipt. As soon as a check decides it, CSCB records delivery or resends once itself, without another restart or Operator action. A receipt can miss a late take-in by a previous bot process, so this recovery can still duplicate a message.
