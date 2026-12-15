@@ -1,4 +1,4 @@
-import { requireSupportedPersona } from './persona-config.ts'
+import { personaInputOf, requireSupportedPersona } from './persona-config.ts'
 import { isSupportedPersona } from '../../src/config.ts'
 import { setPersonaEligibilityQuery } from '../../src/session-manager.ts'
 import { eligibleMembership } from './fungible-decision.ts'
@@ -2076,7 +2076,7 @@ export function makeRecoveryHarness(options: RecoveryHarnessOptions = {}): Recov
     const source = appliedConfig()
     mkdirSync(join(stateDir, 'routing-authority'), { recursive: true })
     const choices = createChannelDeliveryStore(makeSharedAuthority(join(stateDir, 'routing-authority'), {
-      ...source, personas: source.personas.map(requireSupportedPersona).map(({ key, index, agentStatus, refusal, ...p }) => p),
+      ...source, personas: source.personas.map(requireSupportedPersona).map(personaInputOf),
     }))
     const core = createPersonaRouting({
       getChannelDelivery: () => choices,

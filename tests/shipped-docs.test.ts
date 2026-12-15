@@ -971,13 +971,15 @@ describe('README.md', () => {
     const naming = (...settings: readonly string[]) => (row: Row) =>
       settings.every((s) => codeSpans(row.change).includes(s))
 
-    /** each next-launch setting keeps the instance until the persona's next launch. */
+    /** Next-launch settings keep the instance; reactions also take effect at server start. */
     const NEXT_LAUNCH_SESSION: Record<NextLaunchSetting, string> = {
       claude_config_dir: 'Kept until the next launch',
       model: 'Kept until the next launch',
       effort: 'Kept until the next launch',
       agent_delivery: 'Kept until the next launch',
       busy_send_timing: 'Kept until the next launch',
+      queued_ack_reaction: 'Kept',
+      ack_reaction: 'Kept',
     }
 
     /**
@@ -1108,7 +1110,16 @@ describe('README.md', () => {
      * obligation also fails independently when cut from its row.
      */
     describe('self-checks, on edited copies', () => {
-      const NEW_ROWS: readonly Expected[] = [SWITCH_ROW, SHARED_REVIEW_ROW, AGENT_DELIVERY_ROW]
+      const NEW_ROWS: ReadonlyArray<readonly [label: string, expected: () => Expected]> = [
+        [SWITCH_ROW.label, () => SWITCH_ROW],
+        [SHARED_REVIEW_ROW.label, () => SHARED_REVIEW_ROW],
+        [AGENT_DELIVERY_ROW.label, () => AGENT_DELIVERY_ROW],
+        ...['queued_ack_reaction', 'ack_reaction'].map(label => [label, () => {
+          const matches = EXPECTED.nextLaunch.filter(row => row.label === label)
+          expect(matches).toHaveLength(1)
+          return matches[0]!
+        }] as const),
+      ]
 
       /** `text` with `edit` applied to the raw line of the one table row `expected` finds; an edit to '' removes the line. */
       function withRowEdited(text: string, expected: Expected, edit: (line: string) => string): string {
@@ -1132,9 +1143,10 @@ describe('README.md', () => {
         [`with ${DESTRUCTIVE_PREFIX} in its Once confirmed cell`, (line) => line.replace(/^(\|[^|]+\| )/, `$1Previewed ${DESTRUCTIVE_PREFIX} `)],
       ]
 
-      test.each(NEW_ROWS.flatMap((expected) => EDITS.map(([how, edit]) => [expected.label, how, expected, edit] as const)))(
+      test.each(NEW_ROWS.flatMap(([label, expected]) => EDITS.map(([how, edit]) => [label, how, expected, edit] as const)))(
         'the row for %s, %s, fails its case',
-        (_label, _how, expected, edit) => {
+        (_label, _how, getExpected, edit) => {
+          const expected = getExpected()
           const edited = withRowEdited(reloadDoc, expected, edit)
           expect(edited).not.toBe(reloadDoc)
           expect(rowProblems(rowsOf(edited), expected)).not.toEqual([])

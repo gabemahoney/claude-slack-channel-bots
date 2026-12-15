@@ -12,7 +12,7 @@ The `debug-slack-channel-bots` skill has an entry for every persona log class, e
 
 **config.json not found** With no last-applied record, `start` exits with `missing prerequisite: config.json not found at <path>, and no config.json.last-applied at <path>`. Run `bun src/postinstall.ts` from the installed package directory to create the skeleton, or create the file, and check that `SLACK_STATE_DIR` names the directory you populated. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-configjson-not-found).
 
-**The server won't start: last-applied record error** `server.log` shows `[slack] Fatal: last-applied record error —`: the record can't be read or is invalid. For a removed-key message from a hand-written record that has never started, correct both baseline files as the [removed-keys entry](../skills/debug-slack-channel-bots/SKILL.md#removed-configuration-keys) says; reviewed repair is for an adopted authority. Otherwise preserve authority and prepared input; use [reviewed restore or explicit replacement](../skills/debug-slack-channel-bots/SKILL.md#reload-shared-recovery), including the refused-start preview. A repaired `thread_hybrid` choice starts with no Joined Threads. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-the-server-wont-start-last-applied-record-error).
+**The server won't start: last-applied record error** Preserve authority and prepared input, then use [reviewed recovery](../skills/debug-slack-channel-bots/SKILL.md#reload-shared-recovery) for the named record error. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-the-server-wont-start-last-applied-record-error).
 
 **The server won't start: `reload-record-write-failed`** A definite failure applied nothing: make the directory holding `config.json` writable, not full and syncable, then start again. An unresolved write may be installed: preserve the authority and prepared input and restart to recover it, using reviewed repair only if that fails. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-the-server-wont-start-reload-record-write-failed).
 
@@ -32,7 +32,7 @@ The `debug-slack-channel-bots` skill has an entry for every persona log class, e
 
 **A persona seems silent after its `model` was set or changed** Correct the name (or remove `model`) in `config.json`, confirm the change, then run `claude-slack-channel-bots clean_restart <bot>` to start the persona fresh. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-seems-silent-after-its-model-was-set-or-changed).
 
-**Acknowledgement reaction missing or stuck** Check that both configured emoji exist in the workspace and the confirmed settings took effect at server start; use `message-delivered` to confirm delivery when Slack reaction calls fail. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-acknowledgement-reaction-missing-or-stuck).
+**Acknowledgement reaction missing or stuck** Check the persona's own name or Off, otherwise its inherited default, enabled emoji availability, and whether the confirmed value reached its next Launch or server start. Use `message-delivered` to confirm delivery. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-acknowledgement-reaction-missing-or-stuck).
 
 **A Reaction Notice has no thread timestamp** Check for `reaction-message-unknown` and restore Slack read access; an unthreaded message also omits `thread_ts`. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-reaction-notice-has-no-thread-timestamp).
 
@@ -102,86 +102,59 @@ Later messages wait until the bot takes it in or an operator abandons it. [Full 
 
 **A persona posts a *Joins lost* notice** A new @mention in a thread puts the bot back in it; send each listed message again if it was meant for the bot. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-posts-a-joins-lost-notice).
 
-**A persona posts a *Thread Memory changed while stopped* notice**
-Check the threads the bot should be in; a new @mention puts it back in one. Never delete Thread Memory files to clear it. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-posts-a-thread-memory-changed-while-stopped-notice).
+**A persona posts a *Thread Memory changed while stopped* notice** Check the expected threads and @mention the bot to rejoin missing ones; never delete Thread Memory files to clear the notice. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-posts-a-thread-memory-changed-while-stopped-notice).
 
-**A persona posts a *Thread Memory recovered* notice**
-No action is needed. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-posts-a-thread-memory-recovered-notice).
+**A persona posts a *Thread Memory recovered* notice** No action is needed. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-posts-a-thread-memory-recovered-notice).
 
-**A Thread Memory line in server.log with no notice**
-For storage-failure lines, check the named file's disk, mount and permissions and leave the file in place. The healthy `thread-memory-compaction-recovered`, `thread-memory-seal-saved` and `thread-memory-holds-resolved` lines need no repair. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-thread-memory-line-in-serverlog-with-no-notice).
+**A Thread Memory line in server.log with no notice** For storage failures, repair the named disk, mount or permissions and keep the file; healthy completion lines need no action. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-thread-memory-line-in-serverlog-with-no-notice).
 
-**A persona posts a *Channel state unresolved* notice**
-Follow the named cause's storage or repair step; affected messages stay held, and any message Slack stopped retrying must be sent again. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-posts-a-channel-state-unresolved-notice).
+**A persona posts a *Channel state unresolved* notice** Repair the named storage or state problem, then resend any message Slack stopped retrying. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-posts-a-channel-state-unresolved-notice).
 
-**A persona posts a *Channel membership evidence unresolved* notice**
-Only reviewed recovery settles a history gap; for a scan problem, make the named repair. Send again any message Slack stopped retrying. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-posts-a-channel-membership-evidence-unresolved-notice).
+**A persona posts a *Channel membership evidence unresolved* notice** Repair the named scan problem or use reviewed recovery for a history gap, then resend messages Slack stopped retrying. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-posts-a-channel-membership-evidence-unresolved-notice).
 
-**A persona posts a *Channel state recovered* notice**
-No further repair is needed; send again any message Slack stopped retrying meanwhile. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-posts-a-channel-state-recovered-notice).
+**A persona posts a *Channel state recovered* notice** Send again any message Slack stopped retrying; no further repair is needed. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-posts-a-channel-state-recovered-notice).
 
-**A persona posts a *Waiting on a prompt* or *Not connected* notice**
-The instance is disconnected; accepted messages are kept. Follow the notice: a covered instance asks for a persona restart when conditional recovery is unavailable; an uncovered instance can be reconnected manually by a human after answering any prompt. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-posts-a-waiting-on-a-prompt-or-not-connected-notice).
+**A persona posts a *Waiting on a prompt* or *Not connected* notice** Follow the notice: a covered instance may need a persona restart; for an uncovered instance, a human answers the prompt and reconnects it. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-posts-a-waiting-on-a-prompt-or-not-connected-notice).
 
-**A persona posts a *Not answering*, *Still not answering* or *Answering again* notice**
-agent-director or tmux is not answering for this persona's session; the server keeps retrying and posts *Answering again* when it recovers. After *Still not answering*, a human checks tmux and agent-director with read-only commands only. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-posts-a-not-answering-still-not-answering-or-answering-again-notice).
+**A persona posts a *Not answering*, *Still not answering* or *Answering again* notice** After *Still not answering*, a human checks tmux and agent-director with read-only commands; the server keeps retrying. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-posts-a-not-answering-still-not-answering-or-answering-again-notice).
 
-**A persona posts a *Slow recovery* notice**
-agent-director has not yet marked the gone session's row ended or missing; the server relaunches the persona once it does. Nothing is needed unless it persists; then read the row with `agent-director get --instance-id cscb_<key>`. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-posts-a-slow-recovery-notice).
+**A persona posts a *Slow recovery* notice** Wait for automatic recovery; if it persists, read the row with `agent-director get --instance-id cscb_<key>`. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-posts-a-slow-recovery-notice).
 
-**A persona posts a *Launch stuck* or *Session not starting* notice**
-The launch did not start in time. *Launch stuck*: the server ended its own launch and relaunched it, and nothing is needed. *Session not starting*: a human answers its startup prompt (`tmux attach -t =slack_bot_<key>`) or ends the launch through agent-director's "Operator actions". [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-posts-a-launch-stuck-or-session-not-starting-notice).
+**A persona posts a *Launch stuck* or *Session not starting* notice** *Launch stuck* needs no action; for *Session not starting*, a human answers the startup prompt or follows agent-director’s "Operator actions". [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-posts-a-launch-stuck-or-session-not-starting-notice).
 
-**A persona posts a *tmux unavailable* or *tmux server changed* notice**
-*tmux unavailable*: install or repair tmux. *tmux server changed*: a human follows the "Operator actions" section of agent-director's README, and leaves tmux alone. The server retries meanwhile and posts *All clear.* once tmux answers. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-posts-a-tmux-unavailable-or-tmux-server-changed-notice).
+**A persona posts a *tmux unavailable* or *tmux server changed* notice** A human repairs unavailable tmux or follows agent-director’s "Operator actions" for a changed server; automatic retries continue. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-posts-a-tmux-unavailable-or-tmux-server-changed-notice).
 
-**A persona posts a *Held: tmux session conflict* notice**
-The server holds the persona and launches nothing for it. A human follows the "Operator actions" section of agent-director's README for the session the notice names; the server's check every 2 minutes, or `claude-slack-channel-bots clear-latch <persona>`, then ends the hold. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-posts-a-held-tmux-session-conflict-notice).
+**A persona posts a *Held: tmux session conflict* notice** A human follows agent-director’s "Operator actions" for the named session, then lets the server recheck or uses `clear-latch`. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-posts-a-held-tmux-session-conflict-notice).
 
-**A persona posts a *Held: unusable tmux session name* notice**
-The persona's row, `cscb_<key>`, records a tmux session name that can't be used (a hand edit of agent-director's store). A human follows the "Operator actions" section of agent-director's README, ending its processes first and verifying their exit before removing the row; a finished row alone does not prove exit. The hold clears once the row is gone. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-posts-a-held-unusable-tmux-session-name-notice).
+**A persona posts a *Held: unusable tmux session name* notice** A human follows agent-director’s "Operator actions", independently verifying process exit before removing the row; a finished row alone proves no exit. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-posts-a-held-unusable-tmux-session-name-notice).
 
-**A persona posts a *Held: launch start not recorded* notice**
-The row still reads `pending` with no valid launch start after a settle-time confirmation. If it stays held, a human follows agent-director's README "Operator actions"; an ordinary read of `waiting`, `working`, `ask_user` or `check_permission`, or a re-check finding `ended`, `missing` or no row, clears it. Messages stay queued for delivery after the clear. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-posts-a-held-launch-start-not-recorded-notice).
+**A persona posts a *Held: launch start not recorded* notice** If the hold persists, a human follows agent-director’s "Operator actions"; queued messages wait for the hold to clear. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-posts-a-held-launch-start-not-recorded-notice).
 
-**A persona posts a *Cannot launch* notice**
-agent-director rejected the launch's flags (`ErrInvalidFlags`), so the installed agent-director may not match this release. A human checks it against the [Prerequisites](../README.md#prerequisites) and installs it as the docs/migration.md section "Switching over to agent-director Phase 1" describes; the hold ends when the binary changes or the server restarts. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-posts-a-cannot-launch-notice).
+**A persona posts a *Cannot launch* notice** Have a human check the installed agent-director against [Prerequisites](../README.md#prerequisites) and repair the rejected launch flags. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-posts-a-cannot-launch-notice).
 
-**A persona posts a *Kill failed* or *Process outlived kill* notice**
-*Kill failed*: the old worker may still run, and nothing is launched over it; a human looks with `agent-director read-pane --instance-id <id>`, ends it with `agent-director kill --instance-id <id>` and checks the result; on an error, don't delete or respawn. *Process outlived kill*: the persona comes back as usual; the process it names is for a human to check. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-posts-a-kill-failed-or-process-outlived-kill-notice).
+**A persona posts a *Kill failed* or *Process outlived kill* notice** For *Kill failed*, a human checks the old worker and the result of any agent-director kill; on an error, don't delete or respawn. For *Process outlived kill*, a human checks the named process. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-posts-a-kill-failed-or-process-outlived-kill-notice).
 
-**A persona posts an *agent-director refuses its config file* notice**
-A human fixes `~/.config/agent-director/config.toml` following agent-director's documentation; an *All clear.* notice naming `ad-config-malformed` confirms it. A working `agent-director version` proves nothing here. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-posts-an-agent-director-refuses-its-config-file-notice).
+**A persona posts an *agent-director refuses its config file* notice** A human repairs `~/.config/agent-director/config.toml` using agent-director’s documentation and waits for the matching *All clear.* notice. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-posts-an-agent-director-refuses-its-config-file-notice).
 
-**A persona posts an *Unclassified agent-director error* notice**
-agent-director returned an error the server can't classify; the server keeps retrying. A human checks the host's agent-director and the persona's lines in `server.log`; the next retry recovers the persona once agent-director answers normally. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-posts-an-unclassified-agent-director-error-notice).
+**A persona posts an *Unclassified agent-director error* notice** A human checks the installed agent-director and the persona’s `server.log` lines while automatic retries continue. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-posts-an-unclassified-agent-director-error-notice).
 
-**Session stuck during clean_restart**
-Read `clean_restart.log` and follow the [full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-session-stuck-during-clean_restart); an [unfenced-pause warning](../skills/debug-slack-channel-bots/SKILL.md#other-lines-you-may-see) means a message being handed over may be lost.
+**Session stuck during clean_restart** Read `clean_restart.log` and follow the [full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-session-stuck-during-clean_restart), including its unfenced-pause warning.
 
-**`clean_restart` or `stop --stop-bots` exits non-zero with `nothing was stopped`**
-The precheck failed, so the server and every bot keep running. Fix the cause each `precheck failed for persona` line names (see [Precheck before stopping bots](cli.md#precheck-before-stopping-bots)), then run the command again. For `clean_restart <bot>…`, a line naming an argument, no running server or `session_restart_delay is 0` is a refusal, not a precheck failure; it says what to run instead. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-clean_restart-or-stop---stop-bots-exits-non-zero-with-nothing-was-stopped).
+**`clean_restart` or `stop --stop-bots` exits non-zero with `nothing was stopped`** Fix the named precheck failure before retrying; the server and bots remain running. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-clean_restart-or-stop---stop-bots-exits-non-zero-with-nothing-was-stopped).
 
-**`clean_restart` exits 2 with `Usage:`**
-It needs `--server` (the server and supported bots) or the names of the bots to restart; a bare `clean_restart` stops nothing. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-clean_restart-exits-2-with-usage).
+**`clean_restart` exits 2 with `Usage:`** Use `--server` or name the bots to restart; a bare `clean_restart` stops nothing. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-clean_restart-exits-2-with-usage).
 
-**The server and every bot are down after `clean_restart --server` run from a bot**
-The command ended with the bot's session before it started the server. Start it from a terminal with `claude-slack-channel-bots start`; from a bot, name only other bots. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-the-server-and-every-bot-are-down-after-clean_restart---server-run-from-a-bot).
+**The server and every bot are down after `clean_restart --server` run from a bot** Start from a terminal with `claude-slack-channel-bots start`; bots may run named restart only for other bots. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-the-server-and-every-bot-are-down-after-clean_restart---server-run-from-a-bot).
 
-**`clean_restart <bot>…` says a bot was `not seen relaunched`**
-The bot was stopped, and the server relaunches it on its own schedule; its `server.log` lines say when or why not. If `session_restart_delay` was changed from `0` since the server started, the server won't relaunch it: restart the server (`clean_restart --server` from a terminal). [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-clean_restart-bot-says-a-bot-was-not-seen-relaunched).
+**`clean_restart <bot>…` says a bot was `not seen relaunched`** Read the bot’s `server.log` lines for its relaunch schedule or refusal; a pending restart-delay change may require a server restart. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-clean_restart-bot-says-a-bot-was-not-seen-relaunched).
 
-**`stop --stop-bots` exits non-zero with `only the server was stopped`**
-The installed agent-director is below the client's own minimum, so only the server was stopped. Follow the docs/migration.md section "Switching over to agent-director Phase 1". [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-stop---stop-bots-exits-non-zero-with-only-the-server-was-stopped).
+**`stop --stop-bots` exits non-zero with `only the server was stopped`** Restore a compatible agent-director installation before retrying the bot stop. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-stop---stop-bots-exits-non-zero-with-only-the-server-was-stopped).
 
-**`clean_restart` or `stop --stop-bots` exits non-zero with `could not stop`**
-Each `could not stop persona` line names a persona, its session and the class of the failure. Fix the cause and run the command again; rows are never deleted. If `clean_restart --server` says the server was not started, start it with `claude-slack-channel-bots start` once `agent-director version` answers. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-clean_restart-or-stop---stop-bots-exits-non-zero-with-could-not-stop).
+**`clean_restart` or `stop --stop-bots` exits non-zero with `could not stop`** Fix the failure each persona line names and retry, keeping rows; start the server from a terminal if the command left it stopped. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-clean_restart-or-stop---stop-bots-exits-non-zero-with-could-not-stop).
 
-**Bots come back with no memory of the prior conversation after a reboot**
-A bot starts a new conversation when its session no longer matches the applied configuration, when it was retired by a confirmed change, once after an upgrade, or after 2 resumes in a row that failed. A persona whose `model` or `effort` differs from what its conversation started with starts a new conversation on the same instance at its next launch; this includes setting either key over a conversation from an earlier release. Nothing is deleted. Search `server.log` for `sweeping row`, `pre-persona row`, `replacing the row`, `not resuming; replacing its row`, `key is retired`, `from what its conversation started with` or `not resuming its transcript again` to see which. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-bots-come-back-with-no-memory-of-the-prior-conversation-after-a-reboot).
+**Bots come back with no memory of the prior conversation after a reboot** Check the persona’s `server.log` reason for starting fresh, such as retirement, changed launch settings or repeated failed resume; old history is kept. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-bots-come-back-with-no-memory-of-the-prior-conversation-after-a-reboot).
 
-**Session crashes on resume with "sandbox required but unavailable"**
-A regression in some Claude Code releases (for example v2.1.120). Set `resume_enabled: false` in `config.json`, confirm the change and restart the server; bots then always start a new conversation. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-session-crashes-on-resume-with-sandbox-required-but-unavailable).
+**Session crashes on resume with "sandbox required but unavailable"** Set `resume_enabled: false`, confirm and restart to use fresh conversations while the Claude Code regression is resolved. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-session-crashes-on-resume-with-sandbox-required-but-unavailable).
 
 ---
 

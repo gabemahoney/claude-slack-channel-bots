@@ -68,7 +68,7 @@ import {
   type NameResolverWebClient,
   type SlackMessageEvent,
 } from '../../src/message-archive.ts'
-import { makeMultiPersonaConfig, type PersonaSpec } from './persona-config.ts'
+import { personaInputOf, makeMultiPersonaConfig, type PersonaSpec } from './persona-config.ts'
 import { envelopeFlagOf, makeStubSlack, type EnvelopeOverrides, type StubSlack, type StubSlackOptions } from './slack-stub.ts'
 import { isRealHome, isUnder, osTempDir } from './host-safe-env.ts'
 import { makePersonaClients, posts, type PersonaClients } from './permission-relay-harness.ts'
@@ -1200,7 +1200,7 @@ export function makeRoutingHarness(
   // its lines in `h.logs` and each write recorded before it is made.
   {
     const stateDir = opts.channelDelivery?.stateDir ?? mkdtempSync(join(baseDir, 'routing-authority-'))
-    const raw = { ...config, personas: config.personas.map(({ index, key, agentStatus, refusal, ...persona }) => persona) }
+    const raw = { ...config, personas: config.personas.map(personaInputOf) }
     const state = readSharedState(stateDir) ?? initialSharedState(stateDir, raw)
     h.channelDelivery = createChannelDeliveryStore(opts.channelDelivery?.authority ?? createSharedChannelAuthority(sharedChannelPath(stateDir), state, {
       write(path, bytes) { h.channelDeliveryWrites.push(path); durableWriteFileSync(path, bytes) },

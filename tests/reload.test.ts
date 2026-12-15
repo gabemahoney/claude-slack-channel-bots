@@ -127,7 +127,7 @@ import {
 import { composePendingFile, PENDING_FILE_HEADER, reloadFingerprint } from '../src/reload-fingerprint.ts'
 import { createReloadTickDriver } from '../src/reload-timer.ts'
 import { channelDeliveryDeclarativeRefusal } from '../src/registry.ts'
-import { DESTRUCTIVE_PREFIX, DESTRUCTIVE_RETIRED_CLAUSE, MODE_SWITCH_SETTING, REMOVED_RETIRED_CLAUSE } from '../src/reload-plan.ts'
+import { DESTRUCTIVE_PREFIX, DESTRUCTIVE_RETIRED_CLAUSE, MODE_SWITCH_SETTING, nextLaunchClause, REMOVED_RETIRED_CLAUSE } from '../src/reload-plan.ts'
 import { OLD_LIFE_HOLD_LOG_PREFIX, RETIRED_KEYS_LOG_PREFIX } from '../src/retired-keys.ts'
 import {
   APP_TOKEN_PREFIX,
@@ -4293,6 +4293,45 @@ async function expectInvalidCandidateStaysClean(
   expect(run.since(later)).toEqual(NO_RUN_ACTIVITY)
   return run
 }
+
+describe('reaction settings at the pending-change boundary', () => {
+  test('own and inherited reaction edits emit once per pending state, keep the overriding peer out, and apply nothing', async () => {
+    const { run, personas: [alpha, bravo, charlie], recordBytes } = await running(['alpha', 'bravo', 'charlie'])
+    const applied = run.controller.applied()
+    // Charlie keeps its old Effective value by overriding the edited default.
+    const peer = h.persona('charlie', { queued_ack_reaction: run.serverConfig()!.queued_ack_reaction })
+    for (const [index, ack_reaction] of ([false, 'own-delivered'] as const).entries()) {
+      const cp = run.checkpoint()
+      h.writeConfig({ queued_ack_reaction: 'inherited-queued', personas: [{ ...alpha!, ack_reaction }, bravo!, peer] })
+      await run.ticks.tick()
+
+      expect(h.pendingLines()).toEqual([
+        previewHeader({ inPlace: 1, settings: 1 }),
+        `${personaRef('alpha')}: ack_reaction changed: ${nextLaunchClause('ack_reaction', 'own')}.`,
+        `server-wide setting queued_ack_reaction changed: inherited by ${renderPersonaRef('alpha', h.key('alpha'))}, ${renderPersonaRef('bravo', h.key('bravo'))}; ${nextLaunchClause('queued_ack_reaction', 'top-level')}.`,
+        ...h.reviewLines(),
+      ])
+      expect(run.since(cp)).toEqual(pendingWritten())
+      expect(run.lastPreviewText()).toEqual(h.pendingLines())
+      expect(run.previewEmissionCount()).toBe(index + 1)
+      expect(run.controller.applied()).toBe(applied)
+      expect(applicationState(h.readRecord()!)).toEqual(applicationState(recordBytes))
+      expect(run.appliedConfigs).toEqual([])
+      expectNoPostNoLeak(run)
+      assertNoLeak(h.serverSideFiles(h.paths.config, alpha!.credentials_file, bravo!.credentials_file, charlie!.credentials_file))
+
+      const unchanged = run.checkpoint()
+      await run.ticks.ticks(5)
+      expect(run.since(unchanged)).toEqual(NO_RUN_ACTIVITY)
+    }
+  })
+
+  test.each(['queued_ack_reaction', 'ack_reaction'] as const)('%s rejected content stays private through detection and confirmed INVALID', async setting => {
+    await expectInvalidCandidateStaysClean(alpha => ({
+      file: configOf({ ...alpha, [setting]: { pasted: [fakeToken(BOT_TOKEN_PREFIX, setting), { value: sentinelInMessage(setting, APP_TOKEN_PREFIX) }] } }),
+    }), `personas[0] "alpha" (key=${h.key('alpha')}): ${setting} must be a non-empty string or false when set.`)
+  })
+})
 
 describe('agent_delivery at the startup and pending-change consumers', () => {
   test('startup keeps a rejected declaration configured and brings up only its healthy peer', async () => {

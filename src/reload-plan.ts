@@ -249,10 +249,10 @@ export const MODE_SWITCH_SETTING = 'channel_mode'
 
 /**
  * The settings that take effect at the persona's next launch, in the order
- * they are reported. `claude_config_dir` may be set on the persona or
- * inherited; `model`, `effort` and `agent_delivery` are set per persona only.
+ * they are reported. `claude_config_dir` and acknowledgement reactions may
+ * be set on the persona or inherited; the other settings are persona-only.
  */
-export const NEXT_LAUNCH_SETTINGS = ['claude_config_dir', 'model', 'effort', 'agent_delivery', 'busy_send_timing'] as const
+export const NEXT_LAUNCH_SETTINGS = ['claude_config_dir', 'model', 'effort', 'agent_delivery', 'busy_send_timing', 'queued_ack_reaction', 'ack_reaction'] as const
 
 /** A setting that takes effect at the persona's next launch. */
 export type NextLaunchSetting = (typeof NEXT_LAUNCH_SETTINGS)[number]
@@ -261,7 +261,7 @@ export type NextLaunchSetting = (typeof NEXT_LAUNCH_SETTINGS)[number]
  * The next-launch settings in `PERSONA_TOP_LEVEL_KEYS`: the top-level
  * settings a persona inherits when its entry omits them.
  */
-export const INHERITED_DEFAULTS = ['claude_config_dir'] as const satisfies readonly NextLaunchSetting[]
+export const INHERITED_DEFAULTS = ['claude_config_dir', 'queued_ack_reaction', 'ack_reaction'] as const satisfies readonly NextLaunchSetting[]
 
 /** A next-launch setting with a top-level value a persona can inherit. */
 export type InheritedDefault = (typeof INHERITED_DEFAULTS)[number]
@@ -997,7 +997,7 @@ function addedLine(p: AddedPersonaChange, refused?: RefusedPersonaChange): strin
 export type NextLaunchLine = 'own' | 'top-level'
 
 /** The clause groups of the `NEXT_LAUNCH_SETTINGS`: each setting's effect is worded by its group. */
-type NextLaunchClauseGroup = 'claude_config_dir' | 'model_effort' | 'agent_delivery' | 'busy_send_timing'
+type NextLaunchClauseGroup = 'claude_config_dir' | 'model_effort' | 'agent_delivery' | 'busy_send_timing' | 'reactions'
 
 /** The one clause group of each next-launch setting. */
 const NEXT_LAUNCH_CLAUSE_GROUP = {
@@ -1006,6 +1006,8 @@ const NEXT_LAUNCH_CLAUSE_GROUP = {
   effort: 'model_effort',
   agent_delivery: 'agent_delivery',
   busy_send_timing: 'busy_send_timing',
+  queued_ack_reaction: 'reactions',
+  ack_reaction: 'reactions',
 } as const satisfies Record<NextLaunchSetting, NextLaunchClauseGroup>
 
 /** The clause groups of the `INHERITED_DEFAULTS`: the only groups with a top-level line. */
@@ -1029,13 +1031,15 @@ const NEXT_LAUNCH_CLAUSES: {
   claude_config_dir: (line) =>
     `takes effect at ${nextLaunchWhose(line)} next launch, which starts fresh (the conversation is not resumed), instance kept until then`,
   busy_send_timing: () => BUSY_SEND_TIMING_CHANGE_CLAUSE,
+  reactions: (line) =>
+    `takes effect at ${nextLaunchWhose(line)} next launch or the next server start, whichever comes first, instance kept`,
   model_effort: () =>
     'takes effect at its next launch, which starts fresh (the conversation is not resumed) unless its model and ' +
     'effort then match the ones its conversation started with, instance kept until then',
 }
 
 /**
- * The directory/model/effort clause on `line`, as the preview words
+ * A next-launch setting's clause on `line`, as the preview words
  * it: the one builder of these clauses, so tests build their expected lines
  * from it. Only an inherited default has a top-level form; delivery uses
  * `agentDeliveryChangeClause` with validated plan metadata. Pure.
@@ -1214,7 +1218,8 @@ function settingLine(s: ServerSettingChange): string {
   }
   if (s.inheritedBy.length === 0) return `${prefix} ${recorded}; no persona inherits it, so no instance is affected.`
   const who = s.inheritedBy.map((p) => renderPersonaRef(p.name, p.key)).join(', ')
-  return `${prefix} inherited by ${who}; ${nextLaunchClause(s.name, 'top-level')}${inheritedConfigDirWarnings(s.inheritedBy)}.`
+  const warnings = s.name === 'claude_config_dir' ? inheritedConfigDirWarnings(s.inheritedBy) : ''
+  return `${prefix} inherited by ${who}; ${nextLaunchClause(s.name, 'top-level')}${warnings}.`
 }
 
 /**

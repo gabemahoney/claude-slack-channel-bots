@@ -1,4 +1,4 @@
-import { refusedPersona } from './test-helpers/persona-config.ts'
+import { personaInputOf, refusedPersona } from './test-helpers/persona-config.ts'
 import { requireSupportedPersona } from './test-helpers/persona-config.ts'
 import { _assignFixture, fixtureThreadHybridSince } from './test-helpers/shared-channels.ts'
 /** Durable intake of Slack messages and reactions, and of other personas' react-tool reactions: decision wiring, persona isolation, ack boundary and immutable preparation. */
@@ -66,7 +66,7 @@ function harness(opts: Parameters<typeof makeRoutingHarness>[2] = {}) {
 // Actual shared projection plus explicit current positives for the low-level
 // queue tests. Neither the selector nor the intake algorithm is replaced.
 function selectionInputs(config: ReturnType<typeof makeMultiPersonaConfig>, channels: string[]) {
-  const input = { ...config, personas: config.personas.map(({ key, index, agentStatus, refusal, ...p }) => p) }
+  const input = { ...config, personas: config.personas.map(personaInputOf) }
   const store = createChannelDeliveryStore(makeSharedAuthority(dir, input))
   return { getChannelDelivery: () => store, membership: observedMembership(Object.fromEntries(config.personas.map(p => [p.key, channels]))) }
 }

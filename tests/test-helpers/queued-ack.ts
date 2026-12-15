@@ -1,3 +1,4 @@
+import { personaInputOf } from './persona-config.ts'
 /** real intake/queue/engine/reporting/reply/react, in-process Slack and AD. */
 import { Client as McpClient } from '@modelcontextprotocol/sdk/client/index.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
@@ -27,7 +28,7 @@ export async function makeQueuedAckHarness(options: { onReplyCall?: (key: string
   const settings = { queued_ack_reaction: DEFAULT_QUEUED_ACK_REACTION, ack_reaction: DEFAULT_ACK_REACTION, reply_chunk_limit: DEFAULT_REPLY_CHUNK_LIMIT, reply_chunk_mode: DEFAULT_REPLY_CHUNK_MODE }
   Object.assign(n.config, settings)
   const authority = makeSharedAuthority(e.root, { ...n.config,
-    personas: n.config.personas.map(({ key, index, agentStatus, refusal, ...persona }) => persona),
+    personas: n.config.personas.map(personaInputOf),
   })
   const choices = createChannelDeliveryStore(authority)
   // Independent positive observations for the acknowledgement fixture. The

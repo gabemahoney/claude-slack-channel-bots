@@ -70,12 +70,29 @@ export function requireSupportedPersona(persona: ConfiguredPersona | undefined):
   return persona
 }
 
+/** File-form entry: drop resolved metadata and keep only own reaction values.
+ * The caller keeps the configuration's top-level defaults alongside it. */
+export function personaInputOf(persona: Persona): PersonaInput {
+  const { key, index, agentStatus, refusal, own_settings, queued_ack_reaction, ack_reaction, ...input } = persona
+  return {
+    ...input,
+    ...(own_settings.queued_ack_reaction ? { queued_ack_reaction } : {}),
+    ...(own_settings.ack_reaction ? { ack_reaction } : {}),
+  }
+}
+
 /** Deliberate refusal fixtures go through the real parser, including its safe diagnostic. */
 export function refusedPersona(persona: Persona, declaration: 'missing' | 'invalid' = 'missing'): RefusedPersona {
-  const { key, index, agentStatus, refusal, agent_delivery, ...raw } = persona
-  const config = parsePersonaConfigBytes(JSON.stringify({ personas: [{ ...raw,
-    ...(declaration === 'invalid' ? { agent_delivery: null } : {}),
-  }] }), 'refused fixture', persona.working_directory)
+  const { index, own_settings, queued_ack_reaction, ack_reaction } = persona
+  const { agent_delivery, ...raw } = personaInputOf(persona)
+  const config = parsePersonaConfigBytes(JSON.stringify({
+    ...(!own_settings.queued_ack_reaction ? { queued_ack_reaction } : {}),
+    ...(!own_settings.ack_reaction ? { ack_reaction } : {}),
+    personas: [{
+      ...raw,
+      ...(declaration === 'invalid' ? { agent_delivery: null } : {}),
+    }],
+  }), 'refused fixture', persona.working_directory)
   const parsed = config.personas[0]!
   if (isSupportedPersona(parsed)) throw new Error('fixture requires a refused persona')
   return { ...parsed, index }
@@ -98,6 +115,9 @@ export function makePersonaConfig(overrides: Partial<PersonaConfig> = {}, baseDi
     dm: { enabled: false },
     stop_hook_bootstrap: true,
     reaction_notices: true,
+    queued_ack_reaction: overrides.queued_ack_reaction ?? DEFAULT_QUEUED_ACK_REACTION,
+    ack_reaction: overrides.ack_reaction ?? DEFAULT_ACK_REACTION,
+    own_settings: { queued_ack_reaction: false, ack_reaction: false },
   }
   return {
     personas: [persona],
@@ -154,6 +174,12 @@ export function makeMultiPersonaConfig(
       stop_hook_bootstrap: base.stop_hook_bootstrap,
       reaction_notices: true,
       ...spec,
+      queued_ack_reaction: spec.queued_ack_reaction ?? base.queued_ack_reaction ?? DEFAULT_QUEUED_ACK_REACTION,
+      ack_reaction: spec.ack_reaction ?? base.ack_reaction ?? DEFAULT_ACK_REACTION,
+      own_settings: spec.own_settings ?? {
+        queued_ack_reaction: spec.queued_ack_reaction !== undefined,
+        ack_reaction: spec.ack_reaction !== undefined,
+      },
     }
     if (claudeConfigDir !== undefined) persona.claude_config_dir = claudeConfigDir
     else delete persona.claude_config_dir

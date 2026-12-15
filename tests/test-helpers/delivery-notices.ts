@@ -16,7 +16,7 @@ import type { ChannelMode } from '../../src/config.ts'
 import { registerSession, unregisterSession, type SessionEntry } from '../../src/registry.ts'
 import { createOwnPostJoins, createOwnPostObserver, ownPostChoice, ownPostEligibility, pendingOwnPostViews, type OwnPostJoins, type OwnPostObserver } from '../../src/own-post.ts'
 import { createPostHoldResolver, type PostHoldResolver } from '../../src/post-holds.ts'
-import { makeMultiPersonaConfig, type PersonaSpec } from './persona-config.ts'
+import { personaInputOf, makeMultiPersonaConfig, type PersonaSpec } from './persona-config.ts'
 import { makeNoticeAlertsRig, makeNotifierHarness } from './persona-notifier.ts'
 import { makeQueue, slackInput, deliveredRecord, readQueue } from './delivery-queue.ts'
 import { makeSharedAuthority } from './shared-channels.ts'
@@ -148,7 +148,7 @@ export async function makeStorageNoticeHarness(options: {
   // Intake selects only from the shared authority's applied choices and the
   // persona's current membership, in both Channel Modes.
   const authority = makeSharedAuthority(n.root, { ...n.config,
-    personas: n.config.personas.map(({ key, index, agentStatus, refusal, ...persona }) => persona),
+    personas: n.config.personas.map(personaInputOf),
   })
   const choices = createChannelDeliveryStore(authority)
   const membership = observedMembership(Object.fromEntries(n.config.personas.map(p => [p.key, p.channels.map(c => c.id)])))
