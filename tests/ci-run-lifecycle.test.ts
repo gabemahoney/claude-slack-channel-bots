@@ -2911,6 +2911,7 @@ describe('image preparation: the run\'s images and tags', () => {
         expect(testBuild.failure).toBeNull()
         const pinned = rig.state.images.pinnedId
         expect(pinned).not.toBeNull()
+        if (pinned === null) throw new Error('expected the test image to be pinned')
         const spec = faultBuildSpec(role)
         answerExport(rig, imageRunner.derivedImageBuildArgs(spec), indexOutput, ids.index, spec.tag)
         const build = await imageRunner.buildFaultImage(exportContext(rig, 'streamed'), rig.state, role)
