@@ -13,12 +13,41 @@ import { makeCoveredAdSim } from './test-helpers/covered-ad-sim.ts'
 import { makeBusyHarness } from './test-helpers/busy-send.ts'
 import { cannedBusyResult, cannedDeliveryLookup, errTmuxUnresponsive, errCallTimeout } from './test-helpers/agent-director-stub.ts'
 import { buildCoveredOrderBreakLog, COVERED_DELIVERY_RETRY_MS } from '../src/covered-delivery.ts'
+import * as deliveryConstants from '../src/delivery-constants.ts'
 
 const harnesses: EngineHarness[] = []
 afterEach(async () => { for (const h of harnesses.splice(0).reverse()) await h.cleanup() })
 async function harness(options: Parameters<typeof makeEngineHarness>[0] = {}) { const h = await makeEngineHarness(options); harnesses.push(h); return h }
 
 const WINDOW_MS = 10000, LIMIT = DELIVERY_MAX_AD_CALLS_PER_S * 10
+
+test('b.63q shutdown keeps the Typed draft call budget spent by ordinary delivery', async () => {
+  const h = await harness()
+  for (let n = 0; n < 20; n++) await h.accept(`budget before shutdown ${n}`)
+  h.p().keyHook = params => {
+    if (params.key === 'Enter') h.clock.setTimeout(() => h.engine.wake('alpha'), 1)
+    return undefined
+  }
+  await h.tick()
+  // Find the real burst's draft whose Enter cannot fit beside its fresh get.
+  // Prior production calls, rather than a second synthetic budget, fill it.
+  const window = () => h.calls.filter(c => c.at > h.clock.now() - WINDOW_MS)
+  while (!(h.engine.snapshot('alpha')?.e.phase === 'enter' && window().length >= LIMIT - 1) && h.clock.now() < WINDOW_MS / 2) await h.clock.advance(100)
+  expect(h.engine.snapshot('alpha')?.e.phase).toBe('enter')
+  expect(window().length).toBeGreaterThanOrEqual(LIMIT - 1)
+  const calls = [...h.calls], keys = [...h.keyCalls()], started = h.clock.now()
+  let settled = false
+  const settling = h.engine.settleForShutdown().then(() => { settled = true })
+  expect(calls[0]!.at + WINDOW_MS - started).toBeGreaterThan(deliveryConstants.TYPED_SHUTDOWN_SETTLE_MS)
+  await h.clock.advance(deliveryConstants.TYPED_SHUTDOWN_SETTLE_MS)
+  expect(settled).toBe(true)
+  await settling
+  expect(h.calls).toEqual(calls)
+  expect(h.keyCalls()).toEqual(keys)
+  expect(busiestWindow(h)).toBeLessThanOrEqual(LIMIT)
+  expect(h.queue.openCount('alpha')).toBeGreaterThan(0)
+  expect(h.clock.pending()).toEqual([])
+})
 
 /** The most calls any 10-second window ending at a call holds. */
 function busiestWindow(h: EngineHarness): number {

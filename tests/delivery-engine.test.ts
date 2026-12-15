@@ -1,5 +1,5 @@
 import { MCP_SERVER_NAME } from '../src/config.ts'
-import type { Client } from 'agent-director'
+import type { Client, GetResult } from 'agent-director'
 import { createDeliveryAdScope } from '../src/delivery-ad-scope.ts'
 import { COVERED_WAIT_TURN_RACED_LOG } from '../src/covered-delivery.ts'
 import { refreshDeliveryTranscript } from '../src/session-manager.ts'
@@ -25,6 +25,9 @@ import { noticedRecord, sentRecord, refusedRecord, deliveredRecord, fixedRecord,
 import type { AcceptedRecord, HoldField, HoldOutcome, QueueRecord, ReactionAcceptedInput } from '../src/delivery-queue.ts'
 import { createDeliveryPolicyState, createDeliveryReading, decideEngine, decideGate, NO_DELIVERY_PAIR, selectDeliveryTarget, type DeliveryPair, type DeliveryPolicyKnowledge } from '../src/delivery-policy.ts'
 import { DELIVERY_STUCK_AFTER_MS } from '../src/delivery-constants.ts'
+import * as deliveryConstants from '../src/delivery-constants.ts'
+import { TYPED_SHUTDOWN_LOG_PREFIX } from '../src/delivery-shutdown.ts'
+import { beginOwnRowRead, closeOwnRowReads, openOwnRowReads, quiesceOwnRowReads } from '../src/own-row-settle.ts'
 import { THREAD_CHANNELS, THREAD_ROOTS } from './test-helpers/thread-memory.ts'
 import { assertNoLeak, LEAK_SENTINEL } from './test-helpers/credentials.ts'
 import { makeRecoveryHarness, personaOf, personaRow, retryNow } from './test-helpers/recovery-harness.ts'
@@ -44,6 +47,364 @@ afterEach(async () => {
 async function harness(options: Parameters<typeof makeEngineHarness>[0] = {}) { const h = await makeEngineHarness(options); harnesses.push(h); return h }
 async function start(h: EngineHarness, key = 'alpha') { await h.tick(key) }
 async function delivered(h: EngineHarness, key = 'alpha') { await h.until(() => h.queue.openCount(key) === 0) }
+
+describe('b.63q bounded Typed shutdown settling', () => {
+  const body = 'shutdown draft FIRST\n  middle line <&>\nLAST distinct line'
+  const terminalRecords = (h: EngineHarness) => h.records().filter(r => ['delivered', 'abandoned', 'refused'].includes(r.kind))
+
+  test.each(['text-to-Enter gap', 'Enter deferred to receipt'] as const)('%s: fresh waiting settles exactly one Enter without advancing FIFO', async phase => {
+    const h = await harness({ appendComposerText: true }), p = h.p()
+    await h.accept(body); await h.accept('successor must stay queued'); await h.tick()
+    expect(h.textCalls().map(c => c.params.text)).toEqual([body])
+    p.row.state = 'working'; p.autoReceipt = false
+    if (phase === 'Enter deferred to receipt') {
+      await h.clock.advance(ENTER_DELAY_MS)
+      expect(h.engine.snapshot('alpha')?.e.phase).toBe('receipt')
+    } else expect(h.engine.snapshot('alpha')?.e.phase).toBe('enter')
+    const offset = h.calls.length, started = h.clock.now()
+    // Production's ordinary service admission reads shutdown as down.
+    p.up = false
+    const settling = h.engine.settleForShutdown()
+    await h.clock.flush()
+    expect(h.keyCalls()).toHaveLength(1)
+    p.row.state = 'waiting'
+    await h.clock.advance(DELIVERY_ROW_POLL_MS)
+    await settling
+    expect(h.clock.now() - started).toBeLessThanOrEqual(deliveryConstants.TYPED_SHUTDOWN_SETTLE_MS)
+    expect(h.calls.slice(offset).map(c => c.verb)).toContain('get')
+    expect(h.keyCalls().map(c => c.params)).toEqual([
+      { instance_id: 'cscb_alpha', text: body, no_enter: true },
+      { instance_id: 'cscb_alpha', key: 'Enter' },
+    ])
+    expect(terminalRecords(h)).toEqual([])
+    expect(h.queue.openCount('alpha')).toBe(2)
+    expect(h.events.filter(e => e.type === 'delivered' || e.type === 'item-delivered')).toEqual([])
+    const calls = [...h.calls]
+    await h.clock.advance(deliveryConstants.TYPED_SHUTDOWN_SETTLE_MS)
+    expect(h.calls).toEqual(calls)
+    expect(h.clock.pending()).toEqual([])
+    expect(h.errors).toEqual([])
+  })
+
+  test.each(['same surviving launch', 'later launch'] as const)('%s: deadline retains fixed FIFO work and restart delivers its exact body once', async launch => {
+    const h = await harness({ appendComposerText: true }), p = h.p(), submitted: string[] = []
+    await h.accept(body); await h.accept('successor'); await h.tick()
+    p.row.state = 'working'
+    await h.clock.advance(ENTER_DELAY_MS)
+    expect(h.engine.snapshot('alpha')?.e.phase).toBe('receipt')
+    let settled = false
+    const started = h.clock.now()
+    const settling = h.engine.settleForShutdown().then(() => { settled = true })
+    await h.clock.advance(deliveryConstants.TYPED_SHUTDOWN_SETTLE_MS - 1)
+    expect(settled).toBe(false)
+    await h.clock.advance(1)
+    expect(settled).toBe(true)
+    await settling
+    expect(h.clock.now() - started).toBe(deliveryConstants.TYPED_SHUTDOWN_SETTLE_MS)
+    expect(h.keyCalls().map(c => c.params.text ?? c.params.key)).toEqual([body])
+    expect(p.box).toBe(body)
+    expect(terminalRecords(h)).toEqual([])
+    expect(h.queue.items('alpha').filter(i => !i.delivered).map(i => i.accepted.seq)).toEqual([1, 2])
+    expect(h.queue.item('alpha', 1)!.fixed!.parts).toEqual([body])
+    await h.queue.compact('alpha')
+    // stop() + reopen is deliberately separate from settleForShutdown():
+    // a restart must not grant a second settling opportunity to the old life.
+    if (launch === 'later launch') { p.box = ''; p.row.session_id = 'replacement-session' }
+    p.keyHook = params => { if (params.key === 'Enter' && p.box) submitted.push(p.box); return undefined }
+    p.row.state = 'waiting'
+    const offset = h.calls.length
+    await h.restartServer()
+    if (launch === 'later launch') h.lifecycle.observeRow('alpha', { state: 'pending', session_id: p.row.session_id })
+    await delivered(h)
+    expect(submitted).toEqual([body, 'successor'])
+    expect(h.textCalls().map(c => c.params.text)).toEqual(launch === 'same surviving launch' ? [body, 'successor'] : [body, body, 'successor'])
+    const recovery = h.calls.slice(offset), firstKey = recovery.findIndex(c => c.verb === 'send-keys')
+    expect(firstKey).toBeGreaterThan(0)
+    expect(recovery.slice(0, firstKey).some(c => c.verb === 'get')).toBe(true)
+    expect(h.records().filter(r => r.kind === 'delivered').map(r => r.seq)).toEqual([1, 2])
+    expect(h.records().filter(r => r.kind === 'abandoned')).toEqual([])
+    expect(h.events.filter(e => e.type === 'item-delivered').map(e => e.seq)).toEqual([1, 2])
+    expect(h.errors).toEqual([])
+  })
+
+  test('empty, accepted-only and Enter-dispatched peers add zero shutdown calls', async () => {
+    const h = await harness({ keys: ['alpha', 'empty', 'accepted', 'entered'] })
+    await h.queue.accept('accepted', injectedInput({ text: 'not fixed' }))
+    await h.tick('accepted'); await h.tick('empty')
+    await h.accept('Enter already sent', 'entered')
+    h.p('entered').autoReceipt = false
+    await h.tick('entered'); await h.clock.advance(ENTER_DELAY_MS)
+    expect(h.keyCalls('entered').map(c => c.params.key ?? 'text')).toEqual(['text', 'Enter'])
+    await h.accept(body); await h.tick()
+    const before = [...h.calls]
+    const settling = h.engine.settleForShutdown()
+    await h.clock.advance(ENTER_DELAY_MS)
+    await settling
+    for (const key of ['empty', 'accepted', 'entered']) expect(h.calls.filter(c => c.key === key)).toEqual(before.filter(c => c.key === key))
+    expect(h.keyCalls().map(c => c.params.key ?? 'text')).toEqual(['text', 'Enter'])
+    expect(h.errors).toEqual([])
+  })
+
+  test.each([['get', false], ['Enter', false], ['get', true], ['Enter', true]] as const)('late %s completion after the deadline (ordinary stop=%s) cannot rearm work', async (operation, stopFirst) => {
+    const late = Promise.withResolvers<void>()
+    const notices: string[] = []
+    let hold = false, entered = false
+    const h = await harness({ onInfo: (_key, line) => { notices.push(line) }, onSubmissionUnconfirmed: () => { notices.push('uncertain') }, call: async (_key, verb, client, run) => {
+      // Dispatch to the real shared stub, then retain just its response.
+      const result = await run(client)
+      if (hold && verb === (operation === 'get' ? 'get' : 'send-keys')) { entered = true; await late.promise }
+      return result
+    } })
+    await h.accept(body); await h.tick()
+    h.p().autoReceipt = false
+    hold = true
+    let settled = false
+    const started = h.clock.now()
+    const settling = h.engine.settleForShutdown().then(() => { settled = true })
+    try {
+      await h.clock.advance(ENTER_DELAY_MS)
+      expect(entered).toBe(true)
+      await h.clock.advanceTo(started + deliveryConstants.TYPED_SHUTDOWN_SETTLE_MS)
+      expect(settled).toBe(true)
+      await settling
+      expect(h.clock.pending()).toEqual([])
+      if (stopFirst) {
+        let stopped = false
+        const stopping = h.engine.stop().then(() => { stopped = true })
+        await h.clock.flush()
+        expect(stopped).toBe(true) // the remote response is still unresolved
+        await stopping
+      }
+      const calls = [...h.calls], events = [...h.events], records = h.records(), priorNotices = [...notices], errors = [...h.errors]
+      late.resolve(); await h.clock.flush()
+      await h.clock.advance(deliveryConstants.TYPED_SHUTDOWN_SETTLE_MS * 2)
+      expect(h.calls).toEqual(calls)
+      expect(h.events).toEqual(events)
+      expect(h.records()).toEqual(records)
+      expect(notices).toEqual(priorNotices)
+      expect(h.errors).toEqual(errors)
+      expect(h.clock.pending()).toEqual([])
+      expect(terminalRecords(h)).toEqual([])
+    } finally { late.resolve(); await h.clock.flush() }
+  })
+
+  test('three candidates share one deadline while a ready sibling settles independently', async () => {
+    const keys = ['alpha', 'beta', 'ready'], h = await harness({ keys })
+    for (const key of keys) { await h.accept(`draft ${key}`, key); await h.tick(key); h.p(key).autoReceipt = false }
+    h.p('alpha').row.state = h.p('beta').row.state = 'working'
+    let settled = false
+    const started = h.clock.now(), settling = h.engine.settleForShutdown().then(() => { settled = true })
+    await h.clock.advance(ENTER_DELAY_MS)
+    expect(h.keyCalls('ready').map(c => c.params.key ?? c.params.text)).toEqual(['draft ready', 'Enter'])
+    expect(settled).toBe(false)
+    await h.clock.advanceTo(started + deliveryConstants.TYPED_SHUTDOWN_SETTLE_MS - 1)
+    expect(settled).toBe(false)
+    await h.clock.advance(1)
+    expect(settled).toBe(true)
+    await settling
+    for (const key of keys) {
+      expect(h.keyCalls(key).map(c => c.params.key ?? c.params.text)).toEqual(key === 'ready' ? [`draft ${key}`, 'Enter'] : [`draft ${key}`])
+      expect(h.queue.openCount(key)).toBe(1)
+      expect(h.records(key).filter(r => ['delivered', 'refused', 'abandoned'].includes(r.kind))).toEqual([])
+    }
+    expect(h.clock.now() - started).toBe(deliveryConstants.TYPED_SHUTDOWN_SETTLE_MS)
+    expect(h.clock.pending()).toEqual([])
+  })
+
+  test.each(['latch', 'hold', 'MCP', 'marker', 'relay', 'session', 'lease', 'coverage'] as const)('%s changing during a fresh shutdown read prevents Enter', async guard => {
+    const late = Promise.withResolvers<void>()
+    let hold = false, entered = false, replacementLease: (() => void) | undefined
+    const h = await harness({ call: async (_key, verb, client, run) => {
+      const result = await run(client)
+      if (hold && verb === 'get') {
+        entered = true
+        await late.promise
+        const row = result as GetResult
+        if (guard === 'marker') row.labels = { ...row.labels, tag_prompt: '0' }
+        if (guard === 'relay') row.relay_mode = 'off'
+        if (guard === 'session') row.session_id = 'replacement-session'
+        if (guard === 'coverage') row.busy_send = 'covered'
+      }
+      return result
+    } })
+    try {
+      await h.accept(body); await h.tick(); hold = true
+      const offset = h.calls.length, settling = h.engine.settleForShutdown()
+      await h.clock.advance(ENTER_DELAY_MS)
+      expect(entered).toBe(true)
+      if (guard === 'latch') h.p().latched = true
+      if (guard === 'hold') h.p().held = true
+      if (guard === 'MCP') h.p().connected = false
+      if (guard === 'lease') {
+        h.lifecycle.forget('alpha'); h.lifecycle.activate('alpha')
+        replacementLease = h.lifecycle.acquire('alpha', 'reconnect')
+        expect(replacementLease).toBeDefined()
+      }
+      late.resolve(); await h.clock.flush()
+      await h.clock.advance(deliveryConstants.TYPED_SHUTDOWN_SETTLE_MS)
+      await settling
+      expect(h.calls.slice(offset).map(c => c.verb)).toEqual(['get'])
+      expect(h.keyCalls().map(c => c.params.text ?? c.params.key)).toEqual([body])
+      expect(h.queue.openCount('alpha')).toBe(1)
+      expect(terminalRecords(h)).toEqual([])
+      if (guard === 'lease') expect(h.lifecycle.ownsLease('alpha', replacementLease)).toBe(true)
+      expect(h.clock.pending()).toEqual([])
+      expect(h.errors).toEqual([])
+    } finally { replacementLease?.(); late.resolve(); await h.clock.flush() }
+  })
+
+  test('explicit Enter uncertainty retains custody without another shutdown read or notice', async () => {
+    const notices: string[] = [], h = await harness({ onSubmissionUnconfirmed: () => { notices.push('uncertain') } })
+    await h.accept(body); await h.tick()
+    const offset = h.calls.length
+    h.p().keyHook = params => params.key === 'Enter' ? errSubmissionUnconfirmed({ outcome: 'not_started', keys_sent: true,
+      submission_confirmed: false, enter_may_have_been_sent: true }) : undefined
+    const settling = h.engine.settleForShutdown()
+    await h.clock.advance(deliveryConstants.TYPED_SHUTDOWN_SETTLE_MS); await settling
+    expect(h.calls.slice(offset).map(c => c.verb)).toEqual(['get', 'send-keys'])
+    expect(h.records().filter(r => r.kind === 'submission-blocked')).toMatchObject([{ seq: 1, attempt: 1, reason: 'ad-input-unconfirmed' }])
+    expect(terminalRecords(h)).toEqual([])
+    expect(h.queue.openCount('alpha')).toBe(1)
+    expect(notices).toEqual([])
+    expect(h.clock.pending()).toEqual([])
+  })
+
+  test('lifecycle reconnect quiescence cancels timers and admission while preserving the delivery lease', async () => {
+    const h = await harness(), life = h.lifecycle, reconnected: string[] = []
+    const lease = life.acquire('alpha', 'delivery')
+    expect(lease).toBeDefined()
+    life.setReconnect(async key => { reconnected.push(key) })
+    life.defer('beta')
+    expect(h.clock.pendingCount()).toBe(1)
+    life.quiesceReconnects()
+    expect(life.active('alpha')).toBe(true)
+    expect(life.ownsLease('alpha', lease)).toBe(true)
+    expect(life.deferred('beta')).toBeUndefined()
+    expect(h.clock.pending()).toEqual([])
+    life.defer('beta')
+    await h.clock.advance(NOT_NOW_RETRY_MS[0] * 2)
+    await life.retryReconnect('beta')
+    expect(reconnected).toEqual([])
+    expect(life.acquire('alpha', 'reconnect')).toBeUndefined()
+    expect(life.ownsLease('alpha', lease)).toBe(true)
+    expect(h.clock.pending()).toEqual([])
+    lease?.()
+  })
+
+  for (const observation of ['pending', 'ended', 'missing', 'resume-returned'] as const) {
+    test.each(['gap', 'working poll', 'outstanding get'] as const)(`${observation} during %s permanently revokes the old shutdown draft`, async phase => {
+      const late = Promise.withResolvers<void>()
+      let hold = false, getHeld = false
+      const h = await harness({ appendComposerText: true, call: async (_key, verb, client, run) => {
+        const result = await run(client)
+        if (hold && verb === 'get') { getHeld = true; await late.promise }
+        return result
+      } })
+      try {
+        await h.accept('old worker draft'); await h.tick()
+        const p = h.p(); p.autoReceipt = false
+        if (phase === 'working poll') { p.row.state = 'working'; await h.clock.advance(ENTER_DELAY_MS) }
+        const offset = h.calls.length, records = h.records(), events = [...h.events]
+        hold = phase === 'outstanding get'
+        const settling = h.engine.settleForShutdown()
+        await h.clock.flush()
+        if (hold) { await h.clock.advance(ENTER_DELAY_MS); expect(getHeld).toBe(true) }
+        const atRevocation = h.calls.length
+        if (observation === 'resume-returned') h.lifecycle.observeResumedLaunch('alpha', {
+          instance_id: p.row.instance_id, started_at: p.row.started_at, session_id: p.row.session_id,
+        }, h.clock.now() + 1)
+        else h.lifecycle.observeRow('alpha', { ...p.row, state: observation,
+          ...(observation === 'pending' ? { launch_started_at: new Date(h.clock.now() + 1).toISOString() } : {}),
+        })
+        // The later waiting answer deliberately restores the same native
+        // conversation and omits the pending-only launch-start projection.
+        p.row.state = 'waiting'; h.lifecycle.observeRow('alpha', p.row)
+        p.box = 'replacement composer must stay untouched'
+        late.resolve(); await h.clock.flush()
+        await h.clock.advance(deliveryConstants.TYPED_SHUTDOWN_SETTLE_MS); await settling
+        expect(h.keyCalls().map(c => c.params.text ?? c.params.key)).toEqual(['old worker draft'])
+        expect(h.calls).toHaveLength(atRevocation)
+        expect(h.calls.slice(offset).map(c => c.verb)).toEqual(phase === 'gap' ? [] : ['get'])
+        expect(p.box).toBe('replacement composer must stay untouched')
+        expect(h.queue.openCount('alpha')).toBe(1)
+        expect(h.queue.item('alpha', 1)!.fixed!.parts).toEqual(['old worker draft'])
+        expect(h.records()).toEqual(records)
+        expect(h.events).toEqual(events)
+        expect(h.clock.pending()).toEqual([])
+        await h.engine.settleForShutdown(); await h.clock.advance(DELIVERY_ROW_POLL_MS)
+        expect(h.calls).toHaveLength(atRevocation)
+      } finally { late.resolve(); await h.clock.flush() }
+    })
+  }
+
+  test.each(['zero candidates', 'accepted Enter', 'working deadline', 'read refusal', 'relaunch cancellation', 'late Enter'] as const)('%s emits one metadata-only shutdown begin/end pair', async mode => {
+    const lines: string[] = [], late = Promise.withResolvers<void>()
+    let shuttingDown = false
+    const secretBody = `${LEAK_SENTINEL} private draft\n  private composer bytes`
+    const h = await harness({ onShutdownInfo: line => { lines.push(line) }, call: async (_key, verb, client, run) => {
+      const result = await run(client)
+      if (shuttingDown && mode === 'late Enter' && verb === 'send-keys') await late.promise
+      return result
+    } })
+    try {
+      if (mode !== 'zero candidates') { await h.accept(secretBody); await h.tick(); h.p().autoReceipt = false }
+      if (mode === 'working deadline') h.p().row.state = 'working'
+      if (mode === 'read refusal') h.p().getError = errTmuxUnresponsive('get', secretBody)
+      shuttingDown = true
+      const settling = h.engine.settleForShutdown()
+      await h.clock.flush()
+      if (mode === 'relaunch cancellation') h.lifecycle.observeRow('alpha', { ...h.p().row, state: 'pending' })
+      await h.clock.advance(deliveryConstants.TYPED_SHUTDOWN_SETTLE_MS); await settling
+      expect(lines).toHaveLength(2)
+      expect(lines[0]).toBe(`${TYPED_SHUTDOWN_LOG_PREFIX} begin candidates=${mode === 'zero candidates' ? 0 : 1}`)
+      const endPrefix = `${TYPED_SHUTDOWN_LOG_PREFIX} end outcomes=`
+      expect(lines[1]).toStartWith(endPrefix)
+      expect(JSON.parse(lines[1]!.slice(endPrefix.length))).toEqual(mode === 'zero candidates' ? [] : [{
+        persona: 'alpha',
+        outcome: mode === 'accepted Enter' || mode === 'late Enter' ? 'enter-dispatched' : mode === 'relaunch cancellation' ? 'cancelled' : 'unsettled',
+        reason_class: mode === 'accepted Enter' ? 'accepted' : mode === 'read refusal' ? 'UNAVAILABLE' : mode === 'relaunch cancellation' ? 'launch-changed' : 'deadline',
+      }])
+      expect(h.queue.items('alpha').filter(item => item.delivered)).toEqual([])
+      assertNoLeak(lines)
+      const saved = [...lines]
+      late.resolve(); await h.clock.flush(); await h.engine.settleForShutdown()
+      await h.clock.advance(deliveryConstants.TYPED_SHUTDOWN_SETTLE_MS * 2)
+      expect(lines).toEqual(saved)
+      expect(h.clock.pending()).toEqual([])
+      assertNoLeak(lines)
+    } finally { late.resolve(); await h.clock.flush() }
+  })
+
+  test.each(['before worker continuation', 'text-to-Enter gap', 'after working poll'] as const)('b.63q CR2 composition opening %s revokes the old shutdown worker', async phase => {
+    openOwnRowReads()
+    const h = await harness({ appendComposerText: true })
+    try {
+      await h.accept('composition retained draft'); await h.tick(); h.p().autoReceipt = false
+      if (phase === 'after working poll') h.p().row.state = 'working'
+      const offset = h.calls.length, records = h.records(), settling = h.engine.settleForShutdown()
+      quiesceOwnRowReads()
+      if (phase !== 'before worker continuation') await h.clock.flush()
+      if (phase === 'after working poll') await h.clock.advance(ENTER_DELAY_MS)
+      const atOpen = h.calls.length
+      openOwnRowReads()
+      const fresh = beginOwnRowRead('replacement-composition-reader')
+      expect(fresh.current()).toBe(true)
+      h.p().row.state = 'waiting'
+      await h.clock.advance(deliveryConstants.TYPED_SHUTDOWN_SETTLE_MS + DELIVERY_ROW_POLL_MS)
+      await settling
+      expect(h.keyCalls().map(c => c.params.text ?? c.params.key)).toEqual(['composition retained draft'])
+      expect(h.calls).toHaveLength(atOpen)
+      expect(h.calls.slice(offset).map(c => c.verb)).toEqual(phase === 'after working poll' ? ['get'] : [])
+      expect(h.p().box).toBe('composition retained draft')
+      expect(h.queue.openCount('alpha')).toBe(1)
+      expect(h.records()).toEqual(records)
+      expect(fresh.current()).toBe(true)
+      expect(beginOwnRowRead('replacement-composition-next').current()).toBe(true)
+      expect(h.clock.pending()).toEqual([])
+      expect(h.errors).toEqual([])
+    } finally { closeOwnRowReads(); openOwnRowReads() }
+  })
+})
 
 describe('b.aaa legacy preparation wake', () => {
   test.each(['delayed preparation', 'plain after late preparation'] as const)('%s types immediately after in-run preparation', async scenario => {

@@ -6345,6 +6345,7 @@ const ENTRIES: Readonly<Record<string, Entry>> = joinEntryTables({
   restartCapReachedNoticeText: builderEntry('session-manager.ts', 'restartCapReachedNoticeText', []),
   // b.omv SR-5.4: reconnect's text and Enter use the production delay.
   ENTER_DELAY_MS: constantEntry('delivery-constants.ts', 'ENTER_DELAY_MS'),
+  TYPED_SHUTDOWN_SETTLE_MS: constantEntry('delivery-constants.ts', 'TYPED_SHUTDOWN_SETTLE_MS'),
   // Scenario 8 (test-20-fmk-old-binary.sh).
   classifyAdError: adErrorClass,
   // Scenario 23 (test-20-fmk-old-binary.sh).

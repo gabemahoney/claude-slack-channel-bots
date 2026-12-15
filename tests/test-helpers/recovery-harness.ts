@@ -1241,8 +1241,8 @@ export function makeRecoveryHarness(options: RecoveryHarnessOptions = {}): Recov
   // three holds are recorded in `latchEvents`; the slow-recovery and
   // stuck-launch ends are not (their effects are read through `slowRecovery`
   // and `episodes`), so a latch's events are the set, three holds and the
-  // notice. The session manager's installer comes with the other installs
-  // below.
+  // notice. The session manager installs this latch before building its
+  // re-check service, matching production's read-lifetime boundary.
   const latchEvents: RecoveryLatchEvent[] = []
   const latch = createConflictLatch({ log })
   const hold = (key: string, name: RecoveryLatchHold): void => {
@@ -1287,7 +1287,8 @@ export function makeRecoveryHarness(options: RecoveryHarnessOptions = {}): Recov
     ),
     bindConflictNotice(latch, noticeEpisodes),
   ]
-  // As main builds it, right after the notice: the latch
+  setConflictLatch(latch)
+  // As main builds it, after installing the latch: the latch
   // re-check through the session manager's one builder, over the latch, the
   // harness clock (each re-check timer tracked, so `latchRecheck.nextDueAt`
   // and `advanceToRecheck` find it), the harness's serializer (main()'s
@@ -1558,9 +1559,6 @@ export function makeRecoveryHarness(options: RecoveryHarnessOptions = {}): Recov
   setSessionNotifier((key, text) => {
     notices.push({ key, text })
   })
-  // As main() installs it, before any launch: the collision ladder latches
-  // through it and launches no latched persona.
-  setConflictLatch(latch)
   // As main installs it, before any launch: a reuse
   // spawn's ErrInvalidFlags holds the persona through it, and no held
   // persona's launch makes an agent-director call.

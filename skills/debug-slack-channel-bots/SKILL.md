@@ -2065,6 +2065,31 @@ Recorded AD input uncertainty instead holds the attempt receipt-only until
 receipt settlement or release. Covered delivery uses agent-director's hand-over
 outcome; its unresolved custody does not permit replay.
 
+### Typed shutdown settle
+
+On `SIGTERM` or `SIGINT`, the server gives queued Typed drafts one shared window of up to three seconds to submit before it closes connections. A candidate has a successful text call with no Enter dispatched and is up, unlatched and unheld at signal entry; it can receive at most one guarded Enter once agent-director reports the same launch waiting. Busy Send work, reconnect drafts, already-entered messages and empty or accepted-only queues get no new shutdown calls.
+
+The server writes one metadata-only pair to `server.log`:
+
+```text
+[slack] typed-shutdown-settle: begin candidates=1
+[slack] typed-shutdown-settle: end outcomes=[{"persona":"<key>","outcome":"enter-dispatched","reason_class":"accepted"}]
+```
+
+`candidates` counts admitted drafts. With none, the lines carry `candidates=0` and `outcomes=[]`. Each outcome contains only the persona key, `outcome` and `reason_class`:
+
+| Outcome | Meaning and next step |
+|---|---|
+| `enter-dispatched` | One Enter was attempted; it may have been refused or may finish later. `accepted` means the call replied successfully, `pending` means no reply yet. Neither proves delivery; restart checks receipts. |
+| `unsettled` | No shutdown Enter was dispatched. The work remains queued for restart recovery. |
+| `cancelled` | Read ownership or launch authority was revoked. The work remains queued for restart recovery. |
+
+`reason_class` records a local boundary (`deadline`, `state`, `guard`, `lease`, `coverage`, `budget`, `read-refused`, `read-cancelled`, `launch-changed`) or a classified AD/exception class. These lines contain no message, draft, raw row, pane or exception body and create no Slack notice.
+
+The window waits for no receipt or whole turn, and `stop_timeout` can end the server sooner. A call already dispatched can land later; the end line closes the server's wait, not the remote call. The runtime version-refusal stop has no submission window.
+
+An unsettled draft is retained ordinary work, separate from [recorded AD uncertainty](#uncertain-input-and-retained-delivery). On the same uncovered launch, restart recovery checks receipts before a guarded Enter for the surviving draft; on a later launch, receipt checks decide redelivery. No shutdown outcome alone marks the item delivered or abandons it.
+
 ### Uncertain input and retained delivery
 
 `ErrSubmissionUnconfirmed` is an input outcome, not evidence the agent died.

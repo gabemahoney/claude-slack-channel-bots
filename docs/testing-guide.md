@@ -5,13 +5,14 @@ For lane 2b and the heavy run on the shared development box, follow
 One exclusive 5-CPU batch runs test-1, the 17 bursts in ascending order and
 test-31 last. Commit-derived heavy Claude invocations run on scheduler hosts;
 test-41 and the commit-derived Codex trials run through the operator
-entry on collab1, using its own login and gpt-6.1-sol.
+entry on gmahoney-test2, using its own login and gpt-6.1-sol.
 
 The main driver never uses SSH. All three kit parts
 must pass, with unchanged assertions and Codex credential isolation; the full
 check also requires Lane 1, Lane 2a and separate Local Test 75 evidence at
 the same commit; the batch supplies Test 31 evidence.
 The remote helper refuses all Claude environment variables and `GH_TOKEN`.
+Other `GH_TOKEN`-prefixed variables are omitted from its child environments.
 
 The proof-only commit exception and its test-tree equality check are documented
 with that procedure; normal full-check evidence requires one commit.
@@ -1601,7 +1602,7 @@ carry job/version identity. Subsequent version jobs and Codex run after scenario
 failures; admission/build, interruption and container cleanup failures remain
 fatal. A full PASS still requires every original invocation to pass.
 
-Codex admission and the scratch-config policy are documented once in [docker/README.md](../docker/README.md#codex-admission-login-and-scratch-lifecycle). Never read actual host credentials or settings in host unit tests: use `makeFakeCodexHome` and `makeFakeCodexLogin` from `tests/test-helpers/ci-run.ts`, injected dependencies and `assertNoLeak`. The names-only `CODEX_HOST_CONFIG_KEYS` projection is plain runtime environment metadata, never host values. Supply the same `CI_ANTHROPIC_*` environment directly to the `/ci` runner and every verdict-reader call; the local heavy coordinator reads those CI names directly. Codex is always local, contained and excluded from scheduler jobs. For the full check its local containers run on gmahoney-collab1 with that VM's own login and gpt-6.1-sol, never on dev2. The operator entry and combined merge are in [the scheduler lanes procedure](../docker/README.md#the-scheduler-lanes-lane-2b-and-the-heavy-run); no Claude key is needed there, and any Claude environment variable or `GH_TOKEN` is refused. `/ci-live` retains its own container and test workspace.
+Codex admission and the scratch-config policy are documented once in [docker/README.md](../docker/README.md#codex-admission-login-and-scratch-lifecycle). Never read actual host credentials or settings in host unit tests: use `makeFakeCodexHome` and `makeFakeCodexLogin` from `tests/test-helpers/ci-run.ts`, injected dependencies and `assertNoLeak`. The names-only `CODEX_HOST_CONFIG_KEYS` projection is plain runtime environment metadata, never host values. Supply the same `CI_ANTHROPIC_*` environment directly to the `/ci` runner and every verdict-reader call; the local heavy coordinator reads those CI names directly. Codex is always local, contained and excluded from scheduler jobs. For the full check its local containers run on gmahoney-test2 with that VM's own login and gpt-6.1-sol, never on dev2. The operator entry and combined merge are in [the scheduler lanes procedure](../docker/README.md#the-scheduler-lanes-lane-2b-and-the-heavy-run); no Claude key is needed there, and any Claude environment variable or exact `GH_TOKEN` is refused. Other `GH_TOKEN`-prefixed variables are omitted from its child environments. `/ci-live` retains its own container and test workspace.
 
 Only test 41 and the five named Codex heavy entrypoints select `assert_codex_d1_safety` as their closing assertion. Require no CSCB server or process record, positive harness spawn/send and agent-director tmux calls, no tmux outside the harness-to-agent-director chain, and no finished-row kills or deletes; empty or malformed logs fail. The assertion must pass in the script's own shell, and the EXIT trap rechecks the original logs after cleanup.
 
@@ -2905,6 +2906,14 @@ Require `connection-unconfirmed` to preserve deferred retries in the ladder, res
 
 Cover preparation completing inside a busy engine run on both legacy typed and covered delivery. Drive delayed lookups and intake's early preparation wake with the injected clock; require the first send at fixation without an added row poll. Check per-persona call counts and zero AD calls after the queue drains (`delivery-engine.test.ts`), alongside the budget-wait cases in `delivery-engine-budget.test.ts`.
 
+For signal shutdown, drive `settleForShutdown()` with the shared fake clock and the retained call budget: only successful Typed text with no dispatched Enter is eligible, with one shared `TYPED_SHUTDOWN_SETTLE_MS` deadline and at most one guarded Enter per candidate. Cover the original text-to-Enter delay, working-to-waiting and deadline paths, refused/late reads and keys, budget exhaustion, launch/hold/connection changes, and zero new calls for covered, already-entered, empty and accepted-only peers. Keep observed pending/ended/missing and successful-resume revocation at entry, during the delay and during polling, including a later waiting row with identical fields.
+
+In `server-startup-wiring.test.ts`, compose the extracted real startup/shutdown statements with the bring-up controller, real latch service, global own-row read module and delivery engine for both signals. Preserve production order: hold/notice binding, latch installation, service build, re-check binding.
+
+Require immediate cancellation of old reads/qualification, refusal of new ordinary reads, shutdown-only admission during settling and full closure afterward; default/runtime-refusal stops admit neither path. Retain stale-service/replacement/opening controls, including a default close after the current service's own quiescence, and metadata-only begin/end logs with late-result/leak negatives.
+
+Test 76 (`test-76-fmk-typed-shutdown.sh`, Lane 1) exercises real server/AD with stub workers: successful Enter-before-teardown ordering, deadline retention, exact restart redelivery/FIFO and an empty peer's zero shutdown calls. It supplies no native-Claude composer-clearing claim; keep Test 32 and mapped Tests 42, 26, 21 and 72, with unchanged idle/turn-end/sliding call budgets. Unit redelivery controls cover both same-launch receipt-first Enter and later-launch receipt-first full delivery, with no new queue record kind.
+
 For ordinary in-flight sends without recorded AD uncertainty, including reopened unrefused sends, assert receipt and fresh AD reads before durable `send_kind: enter` recovery after backoff, then the receipt window and a full retype only if an exact receipt remains absent. Cover a restart between text and Enter and a restart during a retry episode. A queue `ad-input-unconfirmed` block or per-persona `uncertain` hold instead requires receipt-only custody without automatic Enter/retype, including after a failed AD read or an interrupted queue-block append after the hold was saved.
 
 Test observed new-launch release into the normal guards, and exact late-receipt settlement separately from release; see [Uncertain input and retained delivery](../skills/debug-slack-channel-bots/SKILL.md#uncertain-input-and-retained-delivery). Receipts confirm only CSCB's full own text; native queue, turn, task and compaction records supply no state. No screen fixtures, native glyph classifiers or leftover-text cleanup tests belong in CSCB.
@@ -3770,6 +3779,7 @@ Import each numerical bound from `src/`; only its pin case types the number besi
 | Retained NFC suffix work | | `TAG_NFC_MAX_SUFFIX_UNITS` (`src/tag-wrapper.ts`) | `tests/tag-wrapper.test.ts`, suffix pin and conservative escape boundary; long-mark watchdog |
 | Own-root clock skew for pending own posts | | `OWN_ROOT_CLOCK_SKEW_MS` (`src/delivery-constants.ts`) | `tests/delivery-decision.test.ts`, `own-root clock skew bound is pinned` (sole numerical pin) |
 | Delivery text refusal log volume: one per refusal kind per item/part episode; successful input and matching completion/cleanup reset it | | count rule (closed refusal kinds) | tests/delivery-notices.test.ts, tests/persona-episodes.test.ts |
+| Signal-only Typed shutdown: one shared deadline, at most one Enter per admitted draft, no new call for non-candidates | | `TYPED_SHUTDOWN_SETTLE_MS` (`src/delivery-constants.ts`); count rules | tests/delivery-engine.test.ts, tests/delivery-engine-budget.test.ts, tests/server-startup-wiring.test.ts; integration Test 76 |
 | Latch re-check interval | | `LATCH_RECHECK_INTERVAL_MS` | tests/conflict-latch.test.ts |
 | Latch re-check: one logical read using the [shared settle qualification](architecture.md#reads-of-a-personas-own-row), then at most the one call its case names; the probe reads one line; a latched resume's or reuse's probe or retry runs only on a reading of its row ended or missing | | count rule; `PROBE_PANE_READ_LINES` | tests/conflict-latch.test.ts |
 | Version re-check interval | | `AD_VERSION_RECHECK_INTERVAL_MS` | tests/ad-version-gate.test.ts |

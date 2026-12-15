@@ -1,6 +1,8 @@
 
 /** Production timing and load bounds; replay injects these. */
 export const ENTER_DELAY_MS = 500
+/** One fleet-wide opportunity to submit already-typed drafts before signal shutdown. */
+export const TYPED_SHUTDOWN_SETTLE_MS = 3000
 /** Typed reconnect succeeds only after a distinct connected registry entry appears. */
 export const TYPED_RECONNECT_CONFIRM_MS = 10_000
 export const TYPED_RECONNECT_POLL_MS = 100

@@ -20,17 +20,15 @@ Startup failures exit 1: `[slack] Fatal: configuration error —` plus the loade
 
 Reads `STATE_DIR/server.pid` and sends `SIGTERM` to the process.
 
-Behavior by case:
-
 - **PID file missing:** prints `server is not running` and exits 0.
 - **Stale PID file** (process no longer running): removes the PID file and `server.port`, prints `server is not running (removed stale PID file)`, exits 0.
 - **Live process:** sends `SIGTERM`, polls for exit for up to `stop_timeout` seconds (default 30s), read from the last-applied record when there is one. Prints `[slack] Server stopped.` on clean exit. Escalates to `SIGKILL` if the process does not exit within `stop_timeout`, then prints `[slack] Server killed.` once it has exited. Either way, it removes the PID file and `server.port` (see [PID file](#pid-file)).
 
-Plain `stop` leaves the managed bots running — they are meant to survive a server restart. Pass `--stop-bots` to gracefully exit the bots too:
+On `SIGTERM`, before closing connections, the server gives already-typed queued messages one shared window of up to three seconds to submit: at most one Enter per eligible draft, only when agent-director reports the bot waiting. It waits for no agent reply or whole turn; unsubmitted work stays queued for receipt checks and redelivery after restart.
 
-```sh
-claude-slack-channel-bots stop --stop-bots
-```
+The `stop_timeout` limit still applies. See [shutdown log lines](../skills/debug-slack-channel-bots/SKILL.md#typed-shutdown-settle).
+
+Plain `stop` leaves the managed bots running — they are meant to survive a server restart. Pass `--stop-bots` to gracefully exit the bots too.
 
 This follows `clean_restart --server`'s order. It runs the [precheck](#precheck-before-stopping-bots) first, and stops nothing if it fails. When it passes, the server is stopped first, so it can't relaunch a just-exited bot mid-teardown and lose that bot's `ended` row and history. Bot teardown then runs for every configured persona, including refused ones, in the last-applied record (or in `config.json` when there is no record), addressing its instance as `cscb_<key>`: pause the bot, conditionally only when agent-director reports it covered and not `pending` and supports the flag, with the compatibility path and bounded fallback described [below](#what-the-command-prints-when-a-bot-cant-be-stopped), poll until it exits (or up to `exit_timeout` seconds), then force-kill on timeout. Rows are never deleted, preserving each `session_id` for conversation resume. A successful conditional pause fences new hand-overs; plain pause, force-kill or a host restart can still lose a message recorded as delivered. See the [warning and delivery limits](../skills/debug-slack-channel-bots/SKILL.md#other-lines-you-may-see).
 
@@ -51,7 +49,7 @@ claude-slack-channel-bots clean_restart <bot name or key> [<bot name or key>…]
 
 ### `clean_restart --server`
 
-Runs the [precheck](#precheck-before-stopping-bots), then stops the server, gracefully exits supported personas' Claude Code sessions, and starts the server again.
+Runs the [precheck](#precheck-before-stopping-bots), then stops the server, gracefully exits supported personas' Claude Code sessions, and starts the server again. The server stop includes the [bounded submission window](#claude-slack-channel-bots-stop) before bot teardown.
 
 For each supported persona in the last-applied record (or in `config.json` when there is no record), it pauses the persona's instance, `cscb_<key>`, through agent-director, using the shared [conditional/compatibility policy and bounded fallback](#what-the-command-prints-when-a-bot-cant-be-stopped), then waits until the instance has ended or is missing, or its row is gone. A bot that has not exited within `exit_timeout` seconds (default 120s) is force-killed. Teardown kills but never deletes each row, preserving its `session_id` so bots resume their conversation history on the next start. All selected personas are processed in parallel. After the server restarts, it decides for each supported persona whether to resume its conversation or start a fresh one.
 

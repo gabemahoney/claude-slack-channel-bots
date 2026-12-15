@@ -18,6 +18,7 @@ import { appendTranscript, codexPromptEntry, endedTurn, promptEntry, replyEntry,
 export async function makeEngineHarness(options: { busySendTiming?: DeliveryEngineDeps['busySendTiming']; onInfo?(key: string, message: string): void; keys?: string[]; constants?: DeliveryEngineDeps['constants']; stateDir?: string; queue?: DeliveryQueue; queueFs?: DeliveryQueueOptions['fs']; configuredAgent?: 'claude' | 'codex'; clientFor?: DeliveryEngineDeps['clientFor']; isUp?: DeliveryEngineDeps['isUp']; isHeld?: DeliveryEngineDeps['isHeld']; onRow?: DeliveryEngineDeps['onRow']; inspectUpgrade?: DeliveryEngineDeps['inspectUpgrade']; refreshTranscript?: DeliveryEngineDeps['refreshTranscript']; onEvent?: DeliveryEngineDeps['onEvent']; onCoveredBlocked?: DeliveryEngineDeps['onCoveredBlocked']
   onCoveredOrderBreak?: DeliveryEngineDeps['onCoveredOrderBreak']
   onSubmissionUnconfirmed?: DeliveryEngineDeps['onSubmissionUnconfirmed']
+  onShutdownInfo?: DeliveryEngineDeps['onShutdownInfo']
   canMaintain?: DeliveryQueueOptions['canMaintain']
   queueOnEvent?: DeliveryQueueOptions['onEvent']
   /** Seed real journal bytes before the queue's startup recovery. */
@@ -32,6 +33,11 @@ export async function makeEngineHarness(options: { busySendTiming?: DeliveryEngi
   /** Preparation fault/hold seam; ordinary consumers retain the real owner. */
   prepare?: DeliveryEngineDeps['prepare']
   clock?: ReturnType<typeof createFakeClock>
+  isUpForShutdown?: DeliveryEngineDeps['isUpForShutdown']
+  isServingForShutdown?: DeliveryEngineDeps['isServingForShutdown']
+  isConnected?: DeliveryEngineDeps['isConnected']
+  /** Model native text insertion without hiding a surviving draft by replacement. */
+  appendComposerText?: boolean
   scheduleRestart?: DeliveryEngineDeps['scheduleRestart']
   /** Preparation's Slack client and name lookup, withdrawal time, log, persona and part limit; `clientFor` above is the engine's AD client. */
   preparation?: Partial<Pick<DeliveryPreparationDeps, 'clientFor' | 'resolveUserName' | 'now' | 'log' | 'persona' | 'tagMaxBytes'>> } = {}) {
@@ -73,7 +79,7 @@ export async function makeEngineHarness(options: { busySendTiming?: DeliveryEngi
         calls.push({ key, verb: 'send-keys', at: clock.now(), params: { ...params } }); order.push(`keys:${key}`)
         const error = await state.keyHook?.(params)
         if (error) return error
-        if (params.no_enter) state.box = params.text ?? ''
+        if (params.no_enter) state.box = (options.appendComposerText ? state.box : '') + (params.text ?? '')
         else if (params.key === 'Enter') {
           if (state.lostEnters > 0) state.lostEnters--
           else {
@@ -106,11 +112,12 @@ export async function makeEngineHarness(options: { busySendTiming?: DeliveryEngi
       persona: key => personas.get(key)?.state.applied ? { cwd: root, agent: options.configuredAgent ?? (personas.get(key)!.state.row.agent === 'codex' ? 'codex' : 'claude') } : undefined,
       // Composed controller tests bind the actual persona-up predicate here.
       isUp: options.isUp ?? (key => personas.get(key)?.state.up ?? false), isLatched: key => personas.get(key)?.state.latched ?? false,
-      isHeld: options.isHeld ?? (key => personas.get(key)?.state.held ?? false), isConnected: key => personas.get(key)?.state.connected ?? false,
+      isUpForShutdown: options.isUpForShutdown, isServingForShutdown: options.isServingForShutdown,
+      isHeld: options.isHeld ?? (key => personas.get(key)?.state.held ?? false), isConnected: options.isConnected ?? (key => personas.get(key)?.state.connected ?? false),
       prepare: options.prepare ?? ((key, item) => preparation.owns(key, item.accepted.seq) ? preparation.prepare(key, item) : Promise.resolve()),
       isRestartPendingOrActive: key => personas.get(key)?.state.restartPending ?? false, scheduleRestart: options.scheduleRestart ?? ((key, cwd) => restarts.push({ key, cwd })),
       reconnect: options.reconnect ?? (async (key, _client, beforeCall) => { beforeCall(); calls.push({ key, verb: 'reconnect', at: clock.now(), params: {} }) }),
-      onInfo: options.onInfo, onCoveredBlocked: options.onCoveredBlocked, onCoveredOrderBreak: options.onCoveredOrderBreak, onSubmissionUnconfirmed: options.onSubmissionUnconfirmed, onRow: options.onRow, inspectUpgrade: options.inspectUpgrade, refreshTranscript: options.refreshTranscript, onEvent: event => { events.push(event); options.onEvent?.(event) }, onError: (_key, error) => errors.push(error),
+      onInfo: options.onInfo, onShutdownInfo: options.onShutdownInfo, onCoveredBlocked: options.onCoveredBlocked, onCoveredOrderBreak: options.onCoveredOrderBreak, onSubmissionUnconfirmed: options.onSubmissionUnconfirmed, onRow: options.onRow, inspectUpgrade: options.inspectUpgrade, refreshTranscript: options.refreshTranscript, onEvent: event => { events.push(event); options.onEvent?.(event) }, onError: (_key, error) => errors.push(error),
       onReadError: options.onReadError,
       onKeyError: options.onKeyError ?? (async (_key, error) => { errors.push(error) }),
     })

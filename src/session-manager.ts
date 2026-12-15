@@ -1,5 +1,5 @@
 import { ownRowRetryReadGoes, ownRowRetryReadScope, runWithOwnRowRecoveryScope } from './unavailable-retry.ts'
-import { qualifyOwnRowRead, launchStartQualified, OwnRowSettleCancelled, cancelOwnRowSettles, cancelAllOwnRowSettles, beginOwnRowRead, openOwnRowReads, closeOwnRowReads, onOwnRowReadCancelled, type OwnRowReadOwnership } from './own-row-settle.ts'
+import { qualifyOwnRowRead, launchStartQualified, OwnRowSettleCancelled, cancelOwnRowSettles, cancelAllOwnRowSettles, beginOwnRowRead, openOwnRowReads, closeOwnRowReads, quiesceOwnRowReads, claimOwnRowReadService, onOwnRowReadCancelled, type OwnRowReadOwnership } from './own-row-settle.ts'
 import { captureOwnRowObservation, setOwnRowObservationLatch, type OwnRowObservation } from './own-row-observation.ts'
 import { launchWithBusySendTiming } from './busy-send-timing.ts'
 import { submissionUnconfirmedFactsOf, type SubmissionUnconfirmedFacts } from './ad-error-class.ts'
@@ -1483,7 +1483,11 @@ export type SessionConflictLatch = Pick<ConflictLatch, 'isLatched' | 'record' | 
  * query counts the key.
  */
 let conflictLatch: SessionConflictLatch | undefined
-let observationClear: { readonly latch: object; readonly stop: () => void; readonly observe: (key: string, row: RowReadRow, at: OwnRowReadSite) => void } | undefined
+let observationClear: {
+  readonly latch: object
+  readonly stop: () => void
+  readonly observe: (key: string, row: RowReadRow, at: OwnRowReadSite) => void
+} | undefined
 function clearLaunchStartHoldOnObservation(key: string, row: RowReadRow, at: OwnRowReadSite): void {
   const observer = observationClear
   if (observer && observer.latch === conflictLatch && row.instance_id === personaInstanceId(key) && ownRowActGoes(key, at) && !isInsideLatchRecheck(key)) {
@@ -18749,6 +18753,9 @@ export interface LatchRecheckInput {
 
 /** The re-check as built: its timers, the one clear entry and the after-clear sequence over it. */
 export interface LatchRecheck extends LatchRecheckController {
+  /** Signal shutdown cancels all existing reads immediately, admitting only
+   * the bounded delivery continuation until the server closes reads fully. */
+  readonly stopAll: (options?: { readonly allowShutdownDelivery?: boolean }) => void
   /**
    * The one clear entry (`createLatchClear` over the latch, the notice
    * episodes and these timers' stop): every clear goes through it.
@@ -18807,6 +18814,7 @@ export interface LatchRecheck extends LatchRecheckController {
 export function buildLatchRecheck(input: LatchRecheckInput): LatchRecheck {
   let controller: LatchRecheckController | undefined
   let stopped = false
+  let deferredReadClose = false
   const handoffs = new Set<() => void>()
   const stopObservations = (): void => { stopped = true; for (const release of [...handoffs]) release() }
   const clear = createLatchClear({
@@ -18849,6 +18857,7 @@ export function buildLatchRecheck(input: LatchRecheckInput): LatchRecheck {
   } }
   observationClear?.stop()
   observationClear = observer
+  const ownsReadService = claimOwnRowReadService()
   // Only the clear by hand resets the restart failure count: the re-check's
   // own clears get `sequenceDeps`, which carries no reset.
   const byHandDeps: LatchClearSequenceDeps =
@@ -18863,7 +18872,18 @@ export function buildLatchRecheck(input: LatchRecheckInput): LatchRecheck {
   })
   return {
     ...controller,
-    stopAll: () => { stopObservations(); controller?.stopAll(); if (observationClear === observer) { observationClear = undefined; closeOwnRowReads() } },
+    stopAll: (options) => {
+      stopObservations(); controller?.stopAll()
+      if (!ownsReadService()) return
+      if (observationClear === observer) {
+        observationClear = undefined
+        if (options?.allowShutdownDelivery === true) { deferredReadClose = true; quiesceOwnRowReads() }
+        else closeOwnRowReads()
+      } else if (deferredReadClose && options?.allowShutdownDelivery !== true) {
+        deferredReadClose = false
+        closeOwnRowReads()
+      }
+    },
     clear,
     clearAndRecover: (key, reason) => runLatchClearSequence(key, reason, byHandDeps),
   }

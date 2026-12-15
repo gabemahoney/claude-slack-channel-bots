@@ -10,6 +10,8 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
 
 - After a downgrade to 0.19.5, the immediately preceding release, every message this release accepted stays deliverable and replays there, including messages accepted while their persona's queued reaction was Off; 0.19.5 may add its own queued reaction to those. After upgrading again, a queued reaction 0.19.5 recorded on a message counts as that message's own, so the usual cleanup removes it. This holds for 0.19.5 only and lifts none of the queue restrictions in the [downgrade precaution](docs/migration.md#downgrading-to-an-earlier-release).
 
+- Release operators: the scheduler lanes' Codex part now runs on `gmahoney-test2` with that host's own login; `/ci` memory preflight falls back to the process's own cgroup when the namespace root has no `memory.max`; image builds also accept containerd manifest targets. Burst isolation now defaults to `exclusive-per-host`, pinning each exclusive batch to `gmahoney-test` or `gmahoney-test3`; unpinned modes remain explicit options. Use the operator entry and pinned SSH configuration described in [scheduler lanes](docker/README.md#the-scheduler-lanes-lane-2b-and-the-heavy-run) (b.r8k).
+
 - Release operators: scheduler bursts now run only through the exclusive batch kits. `sched-lanes` runs `test-1`, all 17 bursts and `test-31` last in one 5-CPU job; selected timing work uses `sel-bursts`. Finish old seventeen-burst-job run directories with their original kit.
 
   The AD gate uses one exclusive 5-CPU timing batch per release/role through one invocation-wide slot, checks actual exclusivity and retains up to 1 GiB of output. Timing qualification requires a complete runner SHA-256 in `REVIEWED_TIMING_RUNNER_SHA256`; supporting another runner requires full review and a hash update. Its approximate shard-choice estimate now includes serialized timing work.
@@ -19,6 +21,10 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
 - Fixed Busy Send holding a previous Typed send indefinitely because unrelated older transcripts had been removed or could no longer contain its receipt. Current and recorded-send transcripts remain required; a decided receipt records delivery or permits one covered resend. The `covered-legacy-held` log now distinguishes `receipt-incomplete` from `receipt-unavailable` and identifies incomplete candidates and reasons. See [Held legacy input](docs/troubleshooting.md#held-legacy-input) (b.ehq).
 
 - Release operators: `/publish prepare` now runs `SR-2.8` before Phase 1 preflight and requires an unsandboxed shell with Docker daemon access. Prepare requires the pinned base to exist; `/ci` may still build an absent base. `BASE_RECORD_READ_FAILED` now names the image, operation and cause, with distinct Docker-unreachable and "base image absent; build it" recovery; see [the pinned-release check](docker/README.md#pinned-agent-director-release-check) (b.htp).
+
+### Fixed
+
+- Signal shutdown now gives already-typed queued messages one shared window of up to three seconds for a guarded Enter before connections close, including the server stop before `stop --stop-bots` and `clean_restart --server`. Unsubmitted work stays queued for receipt checks and redelivery after restart. The metadata-only `typed-shutdown-settle` lines report the attempt; shutdown waits for no whole turn (b.63q).
 
 ---
 
