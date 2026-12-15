@@ -3,8 +3,9 @@ import { personaInputOf } from './persona-config.ts'
 import { Client as McpClient } from '@modelcontextprotocol/sdk/client/index.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
 import { _resetAckTracker, createQueuedAckCallback, createDeliveryAckCallback, consumeAck } from '../../src/ack-tracker.ts'
-import { DEFAULT_ACK_REACTION, DEFAULT_QUEUED_ACK_REACTION, DEFAULT_REPLY_CHUNK_LIMIT, DEFAULT_REPLY_CHUNK_MODE } from '../../src/config.ts'
-import { createDeliveryReporting, type DeliveryReportingDeps } from '../../src/delivery-notices.ts'
+import { DEFAULT_ACK_REACTION, DEFAULT_QUEUED_ACK_REACTION, DEFAULT_REPLY_CHUNK_LIMIT, DEFAULT_REPLY_CHUNK_MODE, type PersonaReaction, type ReplySettings } from '../../src/config.ts'
+import { _resetReactionsInForce, reactionsInForceOf } from '../../src/persona-reactions.ts'
+import { createDeliveryReporting, createQueuedRestorationListener, type DeliveryReportingDeps } from '../../src/delivery-notices.ts'
 import { createOriginalConversationPoster } from '../../src/notice-correction.ts'
 import { createDeliveryPreparation } from '../../src/delivery-intake.ts'
 import type { QueueItem } from '../../src/delivery-queue.ts'
@@ -19,9 +20,15 @@ import { observedMembership } from './persona-routing-harness.ts'
 import { createChannelDeliveryStore } from '../../src/channel-delivery.ts'
 import { asWebClient, makeChannelMessage, makeDeferredWebApiCall, type DeferredWebApiCall, type StubWebClient } from './slack-stub.ts'
 
-type AckCallback = (key: string, item: QueueItem) => Promise<void>
-/** `onReplyCall`: bound into the session servers' tool deps, as the server binds the reply-reminder monitor's. */
+type AckCallback = (key: string, item: QueueItem, finalReceipt?: boolean) => Promise<void>
+/** One stage call reporting made, in call order: its persona, item and, for queued, whether the final receipt reported it. */
+export interface StageReport { stage: 'queued' | 'delivered'; key: string; seq: number; finalReceipt?: boolean }
+/**
+ * `onReplyCall`: bound into the session servers' tool deps, as the server binds the reply-reminder monitor's.
+ * The Reactions In Force module is reset at construction, restart and cleanup, as a server start begins with no record.
+ */
 export async function makeQueuedAckHarness(options: { onReplyCall?: (key: string) => void | Promise<void> } = {}) {
+  _resetReactionsInForce()
   let reporting: ReturnType<typeof createDeliveryReporting> | undefined
   const e = await makeEngineHarness({ keys: ['alpha', 'beta'], onEvent: event => reporting?.engineEvent(event) })
   const n = await makeDeliveryNoticeHarness({ queue: e.queue, leakMarker: LEAK_SENTINEL })
@@ -85,11 +92,24 @@ export async function makeQueuedAckHarness(options: { onReplyCall?: (key: string
   const clientFor = (key: string) => clientOverrides.get(key) ?? n.h.stub(key).web
   const unavailableClients = new Set<string>()
   const ackClientFor = (key: string) => unavailableClients.has(key) ? undefined : clientFor(key)
-  const queued = createQueuedAckCallback({ getReaction: () => settings.queued_ack_reaction, clientFor: ackClientFor, queue: e.queue })
-  const delivered = createDeliveryAckCallback({ getReaction: () => settings.ack_reaction, clientFor: ackClientFor, queue: e.queue })
-  function watch(callback: AckCallback): AckCallback {
-    return (key, item) => {
-      const work = callback(key, item)
+  // Each persona's own applied reactions (`h.setReactions`); a persona with
+  // none of its own inherits `settings`' pair, read at call time.
+  const own = new Map<string, { queued_ack_reaction?: PersonaReaction; ack_reaction?: PersonaReaction }>()
+  const applied = (key: string) => n.config.personas.some(p => p.key === key) ? {
+    queued_ack_reaction: own.get(key)?.queued_ack_reaction ?? settings.queued_ack_reaction,
+    ack_reaction: own.get(key)?.ack_reaction ?? settings.ack_reaction,
+  } : undefined
+  // The shared per-persona lookup, as server.ts's reactionsInForceFor binds it
+  // to intake, both stages and the tools: a recorded Launch first, else the
+  // persona's applied reactions.
+  const reactionsInForce = (key: string) => reactionsInForceOf(key, applied(key))
+  const queued = createQueuedAckCallback({ reactionsInForce, clientFor: ackClientFor, queue: e.queue })
+  const delivered = createDeliveryAckCallback({ reactionsInForce, clientFor: ackClientFor, queue: e.queue })
+  const reports: StageReport[] = []
+  function watch(stage: StageReport['stage'], callback: AckCallback): AckCallback {
+    return (key, item, finalReceipt) => {
+      reports.push({ stage, key, seq: item.accepted.seq, ...(stage === 'queued' ? { finalReceipt: finalReceipt === true } : {}) })
+      const work = callback(key, item, finalReceipt)
       pending.add(work)
       void work.finally(() => pending.delete(work)).catch(() => {})
       return work
@@ -100,12 +120,14 @@ export async function makeQueuedAckHarness(options: { onReplyCall?: (key: string
     persona: key => n.config.personas.find(p => p.key === key), state: () => ({ up: true }),
     log: line => n.logs.push(line), notify: (key, text) => n.h.notifier.notify(key, text),
     postOriginalNotice: createOriginalConversationPoster({ clientFor: key => asWebClient(clientFor(key)) }),
-    queued: watch(queued), delivered: watch(delivered), now: e.clock.now,
+    queued: watch('queued', queued), delivered: watch('delivered', delivered), now: e.clock.now,
   }
   reporting = createDeliveryReporting(deps)
+  // server.ts's production up-restoration listener, over this harness's current reporting.
+  const restoreQueued = createQueuedRestorationListener(() => reporting)
   const routing = createPersonaRouting({
     getChannelDelivery: () => choices, membership,
-    getPersonaConfig: () => ({ ...n.config, ...settings }), getBotIdentity: () => ({ botUserId: 'U0BOT001', botId: 'B0BOT001' }),
+    getPersonaConfig: () => n.config, reactionsInForce, getBotIdentity: () => ({ botUserId: 'U0BOT001', botId: 'B0BOT001' }),
     queue: e.queue, prepare: e.preparation.prepare, onReceived: (key, item) => reporting!.received(key, item),
     archive: () => {}, log: line => n.logs.push(line), now: e.clock.now,
   })
@@ -114,9 +136,14 @@ export async function makeQueuedAckHarness(options: { onReplyCall?: (key: string
   })
   const event = { ...makeChannelMessage({ text: 'queued body' }), channel: 'C0ALPHA01', ts: '1700000000.000001' }
   const h = {
-    e, n, settings, routing, event, order, snapshots, failures, clientOverrides, unavailableClients, applyReaction,
+    e, n, settings, reactionsInForce, routing, event, order, reports, snapshots, failures, clientOverrides, unavailableClients, applyReaction,
     get reporting() { return reporting! },
     get envelopeAcks() { return envelopeAcks },
+    /** Give `key` its own applied Queued and/or Delivered Reaction (a name, or false for Off), read at each later call. */
+    setReactions(key: string, choice: { queued?: PersonaReaction; delivered?: PersonaReaction }) {
+      own.set(key, { ...own.get(key), ...(choice.queued !== undefined ? { queued_ack_reaction: choice.queued } : {}),
+        ...(choice.delivered !== undefined ? { ack_reaction: choice.delivered } : {}) })
+    },
     stub: (key = 'alpha') => n.h.stub(key),
     visible(key = 'alpha', ts = event.ts as string, channel = event.channel as string) {
       return [...(visible.get(reactionKey(key, channel, ts)) ?? [])]
@@ -137,13 +164,19 @@ export async function makeQueuedAckHarness(options: { onReplyCall?: (key: string
       await e.until(() => e.queue.openCount(key) === 0)
       await e.clock.flush()
     },
-    async restartServer(recoverFirst = true) {
+    /** `beforeReopen` runs on the state directory once the old queue has stopped, before the new one opens it. */
+    async restartServer(recoverFirst = true, beforeReopen?: (stateDir: string) => void) {
       await Promise.allSettled([...pending])
-      _resetAckTracker()
+      _resetAckTracker(); _resetReactionsInForce()
       reporting = createDeliveryReporting(deps)
       // Reopen the actual journal and rebuild the engine; Slack state survives.
-      await e.restartServer()
+      await e.restartServer(beforeReopen)
       if (recoverFirst) await h.recover()
+      await e.clock.flush()
+    },
+    /** Persona `key`'s connection reports up: server.ts's restoration listener runs. */
+    async up(key = 'alpha') {
+      restoreQueued(key, { state: 'up', identity: { botUserId: 'U0BOT001', botId: 'B0BOT001' } })
       await e.clock.flush()
     },
     async recover() {
@@ -170,6 +203,7 @@ export async function makeQueuedAckHarness(options: { onReplyCall?: (key: string
       await e.cleanup()
       assertNoLeak({ logs: n.logs, posts: n.h.allPosts() })
       await n.cleanup()
+      _resetReactionsInForce()
     },
   }
   async function callTool(name: string, args: Record<string, unknown>, key: string) {
@@ -177,8 +211,9 @@ export async function makeQueuedAckHarness(options: { onReplyCall?: (key: string
     if (!client) {
       const server = createSessionServer(entries.get(key)!, {
         getChannelDelivery: () => choices,
-        assertSendable: () => {}, getReplySettings: () => settings,
-        getPersona: personaKey => n.config.personas.find(p => p.key === personaKey),
+        // Chunk-only, as server.ts's getReplySettings: the tools read reactions only through reactionsInForce.
+        assertSendable: () => {}, getReplySettings: (): ReplySettings => ({ reply_chunk_limit: settings.reply_chunk_limit, reply_chunk_mode: settings.reply_chunk_mode }),
+        getPersona: personaKey => n.config.personas.find(p => p.key === personaKey), reactionsInForce,
         clientFor: personaKey => asWebClient(clientFor(personaKey)),
         resolveUserName: async (_key, user) => user, inboxDir: e.root,
         consumeAck, serverPort: 0, log: line => n.logs.push(line), onReplyCall: options.onReplyCall,

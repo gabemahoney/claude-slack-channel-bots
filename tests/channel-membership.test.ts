@@ -559,8 +559,9 @@ test('retained recipient gets original queued feedback while another membership 
   const managed = makeManagedRouting(f.h, f.stateDir, { membership: f.membership, getChannelDelivery: () => createChannelDeliveryStore(f.authority), onReceived: (key, item) => { pending.push(received(key, item)) } })
   let clientAvailable = true
   const clientFor = (key: string) => clientAvailable ? f.h.clientFor(key) : undefined
-  received = createQueuedAckCallback({ queue: managed.queue, clientFor, getReaction: () => 'hourglass' })
-  const delivered = createDeliveryAckCallback({ queue: managed.queue, clientFor, getReaction: () => 'eyes' })
+  const reactionsInForce = () => ({ queued_ack_reaction: 'hourglass', ack_reaction: 'eyes' })
+  received = createQueuedAckCallback({ queue: managed.queue, clientFor, reactionsInForce })
+  const delivered = createDeliveryAckCallback({ queue: managed.queue, clientFor, reactionsInForce })
   const e = await makeEngineHarness({ stateDir: f.stateDir, queue: managed.queue, keys: ['alpha', 'beta'], onEvent: event => {
     if (event.type === 'item-delivered') pending.push(delivered(event.key, managed.queue.items(event.key).find(item => item.accepted.seq === event.seq)!))
   } })
@@ -1259,8 +1260,10 @@ test('actual socket gap recovers missed leave/join while idle and restores queue
   const pending: Promise<void>[] = []
   const episodes = createPersonaEpisodes({ clock: f.h.clock, log: line => f.lines.push(line), sink: () => {} })
   const managed = makeManagedRouting(f.h, f.stateDir, { membership: f.membership, getChannelDelivery: () => createChannelDeliveryStore(f.authority), onReceived: (key, item) => reporting.received(key, item) })
-  const queued = createQueuedAckCallback({ queue: managed.queue, clientFor: f.h.clientFor, getReaction: () => f.h.config!.queued_ack_reaction })
-  const delivered = createDeliveryAckCallback({ queue: managed.queue, clientFor: f.h.clientFor, getReaction: () => 'eyes' })
+  // The current queued value, which the test changes after acceptance.
+  const reactionsInForce = () => ({ queued_ack_reaction: f.h.config!.queued_ack_reaction!, ack_reaction: 'eyes' })
+  const queued = createQueuedAckCallback({ queue: managed.queue, clientFor: f.h.clientFor, reactionsInForce })
+  const delivered = createDeliveryAckCallback({ queue: managed.queue, clientFor: f.h.clientFor, reactionsInForce })
   const reporting = createDeliveryReporting({ queue: managed.queue, episodes, persona: f.h.getPersona,
     postOriginalNotice: createOriginalConversationPoster({ clientFor: f.h.clientFor }),
     state: key => ({ up: f.bringUps.isUp(key) }), log: line => f.lines.push(line), notify: () => {},

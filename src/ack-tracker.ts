@@ -5,9 +5,22 @@
  * Replies, reactions and teardown cancel pending stages synchronously and clean
  * up the captured reaction/client after outstanding mutations settle.
  *
+ * Each stage reads the persona's own Reactions In Force, an emoji name or Off.
+ * The queued stage uses the record's stored name first; a record marked
+ * `queued_ack_reaction_off` with no name gets nothing, and only a record with
+ * neither field adopts the persona's current Queued Reaction (nothing when
+ * that is Off). A delivered stage whose Delivered Reaction is Off makes no
+ * Slack call: it marks the entry delivered, keeps ownership of the recorded
+ * Queued Reaction for the first reply to remove, and records that no
+ * Delivered Reaction was added. A queued stage for an item closed only by
+ * delivery may then still add the recorded Queued Reaction, first or as a
+ * retry, unless a reply or react already answered the message; a Delivered
+ * Reaction added or being added blocks it, so queued never downgrades it.
+ *
  * SPDX-License-Identifier: MIT
  */
-import { isOpenItem, type DeliveryQueue, type QueueItem } from './delivery-queue.ts'
+import { isClosedOnlyByDelivery, isOpenItem, type AcceptedRecord, type DeliveryQueue, type QueueItem } from './delivery-queue.ts'
+import type { ReactionsInForce } from './persona-reactions.ts'
 
 export const EARLY_REPLY_EXPIRY_MS = 24 * 60 * 60 * 1000
 const ACK_EXPIRY_MS = 30 * 24 * 60 * 60 * 1000
@@ -20,6 +33,8 @@ interface AckEntry extends Identity {
   legacy: boolean
   pending: number
   delivered?: boolean
+  /** The final receipt was reported with the Delivered Reaction Off: no Delivered Reaction was added. */
+  noDeliveredReaction?: boolean
   stages: Partial<Record<Stage, Promise<void>>>
 }
 interface Reaction {
@@ -35,7 +50,14 @@ interface AckSlot {
   tail?: Promise<void>
 }
 export interface DeliveryAckDeps {
-  getReaction(): string | undefined
+  /**
+   * Persona `key`'s Reactions In Force (production: the shared per-persona
+   * lookup, `reactionsInForceOf` over the applied persona). Each stage reads
+   * its own reaction, an emoji name or `false` for Off; the queued stage also
+   * reads the Delivered Reaction for a stage reported with the final receipt.
+   * Undefined when there is no applied persona: no reaction at all.
+   */
+  reactionsInForce(key: string): ReactionsInForce | undefined
   /** Production supplies the queue for adopting older accepted records. */
   queue?: Pick<DeliveryQueue, 'rememberQueuedReaction'>
   clientFor(key: string): {
@@ -117,16 +139,24 @@ function restoreQueued(key: string, personaKey: string, priorQueued?: Reaction):
   return slot
 }
 
+/** Delivered intent: `withReaction` false only for the Delivered Reaction Off, which adds none. */
+function markDelivered(entry: AckEntry, withReaction: boolean): void {
+  entry.delivered = true
+  entry.noDeliveredReaction = !withReaction
+}
+
 function addStage(personaKey: string, channelId: string, messageTs: string, stage: Stage, reaction: Reaction, priorQueued?: Reaction): Promise<void> {
   pruneExpired()
   const key = makeKey(personaKey, channelId, messageTs)
   if (successfulReplies.has(key) && !priorQueued) return Promise.resolve()
   const slot = restoreQueued(key, personaKey, priorQueued), entry = slot.entry!
-  if (stage === 'delivered') entry.delivered = true
+  if (stage === 'delivered') markDelivered(entry, true)
   if (entry.answered) return cleanup(key, slot, entry)
   if (entry.stages[stage]) return entry.stages[stage]!
-  // A delayed acceptance notification must never downgrade delivery.
-  if (stage === 'queued' && entry.delivered) return entry.stages.delivered ?? Promise.resolve()
+  // A delayed acceptance notification must never downgrade delivery. With no
+  // Delivered Reaction added (Off at the final receipt) it still adds the
+  // Queued Reaction, which then stays until the first reply.
+  if (stage === 'queued' && entry.delivered && !entry.noDeliveredReaction) return entry.stages.delivered ?? Promise.resolve()
   entry.pending++
   const live = () => slot.entry === entry && !entry.answered
   const work = serialize(key, slot, async () => {
@@ -180,27 +210,91 @@ function slackReaction(web: NonNullable<ReturnType<DeliveryAckDeps['clientFor']>
       (error.code === 'slack_webapi_request_error' || error.code === 'slack_webapi_http_error'),
   }
 }
-function createAckCallback(deps: DeliveryAckDeps, stage: Stage): (key: string, item: QueueItem) => Promise<void> {
-  return async (key, item) => {
+/** The recorded Queued Reaction of `accepted`, whose ownership a stage restores; its removal asks for a client only when it runs. */
+function priorQueuedOf(deps: DeliveryAckDeps, key: string, accepted: AcceptedRecord, web?: ReturnType<DeliveryAckDeps['clientFor']>): Reaction | undefined {
+  const queuedName = accepted.queued_ack_reaction
+  if (!queuedName || !accepted.channel) return undefined
+  return {
+    name: queuedName,
+    add: async () => {},
+    remove: async () => {
+      const owner = web ?? deps.clientFor(key)
+      if (!owner) throw new Error('Reaction client unavailable')
+      await slackReaction(owner, accepted.channel!, accepted.ts, queuedName).remove()
+    },
+  }
+}
+
+/**
+ * The queued stage's name for `accepted`: its stored name, which wins over
+ * `queued_ack_reaction_off`; nothing for a record marked Off; for a record
+ * with neither, the persona's current Queued Reaction In Force (nothing when
+ * that is Off or there is none), which the stage adopts durably first.
+ */
+function queuedStageName(accepted: AcceptedRecord, reactions: ReactionsInForce | undefined): string | undefined {
+  if (accepted.queued_ack_reaction) return accepted.queued_ack_reaction
+  if (accepted.queued_ack_reaction_off === true) return undefined
+  return reactions?.queued_ack_reaction || undefined
+}
+
+/**
+ * Whether a queued stage may still run for `item`, which is no longer open:
+ * only for one closed by delivery alone (not withdrawn, abandoned or still
+ * held) whose message no reply or react has answered, when no Delivered
+ * Reaction was added or is being added. Either the entry records that none
+ * was (Off at the final receipt), or, for the stage reported with the final
+ * receipt before its delivered stage has run, the persona's Delivered Reaction
+ * In Force is Off.
+ */
+function lateQueuedAllowed(personaKey: string, item: QueueItem, reactions: ReactionsInForce | undefined, finalReceipt: boolean): boolean {
+  const accepted = item.accepted
+  if (!isClosedOnlyByDelivery(item) || !accepted.channel) return false
+  pruneExpired()
+  const key = makeKey(personaKey, accepted.channel, accepted.ts)
+  const entry = slots.get(key)?.entry
+  if (successfulReplies.has(key) || entry?.answered) return false
+  if (entry?.delivered) return entry.noDeliveredReaction === true
+  return finalReceipt && reactions?.ack_reaction === false
+}
+
+/**
+ * The delivered stage with the Delivered Reaction Off: no Slack call and no
+ * client. Restore ownership of the recorded Queued Reaction `prior` (if any),
+ * mark the entry delivered and record that no Delivered Reaction was added,
+ * so the first correlated reply or react removes what is showing. When one
+ * already answered the message, remove the recorded Queued Reaction now, as
+ * `addStage` cleans up an answered entry.
+ */
+function markDeliveredWithoutReaction(personaKey: string, channelId: string, messageTs: string, prior?: Reaction): Promise<void> {
+  pruneExpired()
+  const key = makeKey(personaKey, channelId, messageTs)
+  if (successfulReplies.has(key) && !prior) return Promise.resolve()
+  const slot = restoreQueued(key, personaKey, prior), entry = slot.entry!
+  markDelivered(entry, false)
+  return entry.answered ? cleanup(key, slot, entry) : Promise.resolve()
+}
+
+/** `finalReceipt`: the queued stage is reported with the item's final receipt, before its delivered stage. */
+function createAckCallback(deps: DeliveryAckDeps, stage: Stage): (key: string, item: QueueItem, finalReceipt?: boolean) => Promise<void> {
+  return async (key, item, finalReceipt = false) => {
     const accepted = item.accepted
+    if (accepted.source !== 'slack' || !accepted.channel) return
+    const reactions = deps.reactionsInForce(key)
+    if (stage === 'delivered' ? !item.delivered : !isOpenItem(item) && !lateQueuedAllowed(key, item, reactions, finalReceipt)) return
     const queuedName = accepted.queued_ack_reaction
-    const name = stage === 'queued' ? queuedName ?? deps.getReaction() : deps.getReaction()
-    if (accepted.source !== 'slack' || !accepted.channel || !name || (stage === 'delivered' ? !item.delivered : !isOpenItem(item))) return
+    const name = stage === 'queued' ? queuedStageName(accepted, reactions) : reactions?.ack_reaction
+    if (name === false) {
+      await markDeliveredWithoutReaction(key, accepted.channel, accepted.ts, priorQueuedOf(deps, key, accepted))
+      return
+    }
+    if (!name) return
     const web = deps.clientFor(key)
-    const prior: Reaction | undefined = queuedName ? {
-      name: queuedName,
-      add: async () => {},
-      remove: async () => {
-        const owner = web ?? deps.clientFor(key)
-        if (!owner) throw new Error('Reaction client unavailable')
-        await slackReaction(owner, accepted.channel!, accepted.ts, queuedName).remove()
-      },
-    } : undefined
+    const prior = priorQueuedOf(deps, key, accepted, web)
     if (!web) {
       if (prior) {
         pruneExpired()
         const slot = restoreQueued(makeKey(key, accepted.channel, accepted.ts), key, prior)
-        if (stage === 'delivered') slot.entry!.delivered = true
+        if (stage === 'delivered') markDelivered(slot.entry!, true)
       }
       return
     }

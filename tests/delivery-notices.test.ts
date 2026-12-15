@@ -689,7 +689,8 @@ test.each((['memory', 'post'] as const).flatMap(kind => (['released head', 'late
   expect(r.delivered.map(d => d.item.accepted.seq)).toEqual([later.accepted.seq, head.accepted.seq])
   expect(r.queue.item(r.alpha, unresolved.accepted.seq)?.fixed).toBeUndefined()
   expect(r.queue.item(r.alpha, withdrawn.accepted.seq)?.fixed).toBeUndefined()
-  expect(r.queued).toEqual([])
+  // SR-3.8: each final receipt forwards its item's queued stage once, for the tracker to decide; no hold is forwarded.
+  expect(r.queued.map(q => [q.item.accepted.seq, q.finalReceipt])).toEqual([[later.accepted.seq, true], [head.accepted.seq, true]])
 })
 
 // SR-16 tracks the queue Head separately from the engine's in-flight receipt target.
@@ -1305,7 +1306,8 @@ describe('Reaction Items: the queue store-failure path and delivered diagnostics
     expect(r.logs).toEqual([receivedLine(r, slack), deliveredLine(slack), deliveredLine(kept)])
     expect(r.logs[2]).toContain(` source=reaction chat_id="C0ALPHA01" ts="${kept.accepted.ts}" sender_id="U0REACTOR" `)
     expect(r.delivered.map(({ item }) => item.accepted.seq)).toEqual([slack.accepted.seq, kept.accepted.seq])
-    expect(r.queued).toEqual([])
+    // SR-3.8: the Slack control's final receipt forwards its queued stage; the Reaction Item's never does.
+    expect(r.queued.map(({ item, finalReceipt }) => [item.accepted.seq, finalReceipt])).toEqual([[slack.accepted.seq, true]])
     expect(r.queue.item(r.alpha, withdrawn.accepted.seq)).toMatchObject({ withdrawn: { reason: 'conversation-unknown' }, delivered: false })
   })
 })

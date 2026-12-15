@@ -40,13 +40,15 @@ These top-level fields apply to the whole server. Confirmed changes take effect 
 
 **Custom emoji must exist in the Slack workspace before you configure them.** Check each enabled name in its persona's workspace; `spinthinking` is custom.
 
-Top-level defaults are queued `beehive` and delivered `spinthinking`, accepting nonempty strings only (`false`, blank strings and `null` are invalid). Each [persona field](configuration.md#persona-fields) independently overrides its default with a name or JSON `false` (Off).
+Top-level defaults are queued `beehive` and delivered `spinthinking`, accepting nonempty strings only (`false`, blank strings and `null` are invalid). Each [persona field](configuration.md#persona-fields) independently overrides its default with a name or JSON `false` (Off). A persona without its own key inherits the top-level value, including one you changed from the built-in default.
 
 CSCB removes the queued reaction before adding the delivered reaction. Operator abandonment leaves an existing queued reaction in place and adds no delivered reaction. Setting both names alike keeps one reaction through both stages; dropped messages, injected messages and Reaction Notices get neither, and a held thread reply gets its queued reaction only once released.
 
 The first successful `reply` text post or file upload carrying the original `message_id`, or that persona's successful `react` on the message, clears that persona's actual stage without delaying the tool. A `react` with the stage's own emoji keeps that reaction.
 
-Own and inherited reaction changes take effect after [confirmation](reload.md#what-a-confirmation-applies) at the persona's next Launch or the next server start, whichever comes first. Confirmation keeps the bot running and connected with its conversation. Outstanding work retains its original queued name across restarts and setting changes, including when queued feedback is restored after reconnect; its delivered stage uses the setting in effect at delivery.
+With a persona's queued reaction Off, nothing is added at storage, and an enabled delivered reaction still appears at delivery. With its delivered reaction Off, nothing is added at delivery, and any queued reaction, including one first restored after delivery, stays until that reply or reaction clears it. With both Off only this feedback stops: delivery, reply reminders, lost-message recovery and delivery notices work as usual.
+
+Own and inherited reaction changes take effect after [confirmation](reload.md#what-a-confirmation-applies) at the persona's next Launch or the next server start, whichever comes first. Confirmation keeps the bot running and connected with its conversation. Outstanding work keeps the queued name or Off it was accepted with through holds, restarts and setting changes, including when queued feedback is restored after reconnect; its delivered stage uses the setting in force at delivery.
 
 A reply or reaction before delivery suppresses later stages: early answers are remembered for 24 hours and pending/completed reaction tracking lasts 30 days in memory. Restart loses reply suppression, so already answered retained work can acquire a reaction again. For missing or lingering reactions, see [Troubleshooting](troubleshooting.md#troubleshooting).
 

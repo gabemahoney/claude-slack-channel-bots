@@ -9,16 +9,19 @@ import { createOriginalConversationPoster } from '../src/notice-correction.ts'
 import { assertNoLeak, writtenFile } from './test-helpers/credentials.ts'
 import { makeEngineHarness, type EngineHarness } from './test-helpers/delivery-engine.ts'
 import { makeDeliveryNoticeHarness, type DeliveryNoticeHarness } from './test-helpers/delivery-notices.ts'
-import { reactionInput, deliveredRecord, queuePath, sentRecord, slackInput } from './test-helpers/delivery-queue.ts'
+import { reactionInput, deliveredRecord, heldSlackInput, memoryHold, queuePath, sentRecord, slackInput } from './test-helpers/delivery-queue.ts'
 import { makeQueuedAckHarness, type QueuedAckHarness } from './test-helpers/queued-ack.ts'
-import { asWebClient, makeStubSlack } from './test-helpers/slack-stub.ts'
+import { asWebClient, makeStubSlack, type DeferredWebApiCall } from './test-helpers/slack-stub.ts'
+import { _resetReactionsInForce } from '../src/persona-reactions.ts'
 import type { GetResult } from 'agent-director'
 import { createReplyReminders, REPLY_TOOL_PREALLOWED_LABEL, type ReplyReminders } from '../src/reply-reminder.ts'
 import { cannedGetResult } from './test-helpers/agent-director-stub.ts'
 const engines: EngineHarness[] = [], notices: DeliveryNoticeHarness[] = []
 const queuedHarnesses: QueuedAckHarness[] = [], reminderMonitors: ReplyReminders[] = []
-beforeEach(_resetAckTracker)
-afterEach(async () => { for (const m of reminderMonitors.splice(0)) await m.stop(); for (const h of queuedHarnesses.splice(0)) await h.cleanup(); for (const n of notices.splice(0)) { assertNoLeak({ logs: n.logs, posts: n.h.allPosts() }); await n.cleanup() }; for (const e of engines.splice(0)) await e.cleanup(); _resetAckTracker() })
+/** The stage callbacks' per-persona lookup: queued `hourglass` and this delivered name, for every persona. */
+const inForce = (delivered: string) => () => ({ queued_ack_reaction: 'hourglass', ack_reaction: delivered })
+beforeEach(() => { _resetAckTracker(); _resetReactionsInForce() })
+afterEach(async () => { for (const m of reminderMonitors.splice(0)) await m.stop(); for (const h of queuedHarnesses.splice(0)) await h.cleanup(); for (const n of notices.splice(0)) { assertNoLeak({ logs: n.logs, posts: n.h.allPosts() }); await n.cleanup() }; for (const e of engines.splice(0)) await e.cleanup(); _resetAckTracker(); _resetReactionsInForce() })
 
 async function setup() {
   let reporting: ReturnType<typeof createDeliveryReporting> | undefined
@@ -27,7 +30,7 @@ async function setup() {
   reporting = createDeliveryReporting({ queue: e.queue, episodes: n.rig.episodes, persona: key => n.config.personas.find(p => p.key === key), state: () => ({ up: true }),
     postOriginalNotice: createOriginalConversationPoster({ clientFor: key => asWebClient(n.h.stub(key).web) }),
     log: line => n.logs.push(line), notify: (key, text) => n.h.notifier.notify(key, text),
-    delivered: createDeliveryAckCallback({ getReaction: () => 'white_check_mark', clientFor: key => n.h.stub(key).web }),
+    delivered: createDeliveryAckCallback({ reactionsInForce: inForce('white_check_mark'), clientFor: key => n.h.stub(key).web }),
   })
   return { e, n, reporting }
 }
@@ -61,7 +64,7 @@ test.each(['configured', 'disabled', 'no-client', 'injected', 'incomplete'] as c
   const item = { ...result.item, delivered: kind !== 'incomplete', accepted: { ...result.item.accepted, ...(kind === 'injected' ? { source: 'cron' as const, channel: undefined, sender: 'scheduled' } : {}) } }
   let reaction: string | undefined = 'hourglass'
   const clientKeys: string[] = []
-  const delivered = createDeliveryAckCallback({ getReaction: () => reaction, clientFor: key => { clientKeys.push(key); return kind === 'no-client' ? undefined : n.h.stub(key).web } })
+  const delivered = createDeliveryAckCallback({ reactionsInForce: () => reaction === undefined ? undefined : inForce(reaction)(), clientFor: key => { clientKeys.push(key); return kind === 'no-client' ? undefined : n.h.stub(key).web } })
   // Settings are consulted on delivery, including a change after construction.
   reaction = kind === 'disabled' ? undefined : 'white_check_mark'
   await delivered('beta', item)
@@ -88,7 +91,7 @@ test.each(['reply', 'teardown'] as const)('%s racing an add removes it after Sla
   const calls: string[] = []
   const args = { channel: 'C0TEST001', timestamp: '1', name: 'white_check_mark' }
   const item = { accepted: { ...slackInput({ ts: '1' }), v: 1 as const, kind: 'accepted' as const, seq: 1, received_at: 0, ts: '1' }, records: [], delivered: true, unknownSend: false, retypeCount: 0, nextAttempt: 1 }
-  const delivered = createDeliveryAckCallback({ getReaction: () => args.name, clientFor: key => {
+  const delivered = createDeliveryAckCallback({ reactionsInForce: inForce(args.name), clientFor: key => {
     expect(key).toBe('alpha')
     return { reactions: {
       add: async got => { expect(got).toEqual(args); calls.push('add'); await hold },
@@ -227,7 +230,7 @@ test('concurrent duplicate envelopes and received/delivered notifications never 
   const delivered = h.e.events.find(event => event.type === 'item-delivered')!
   h.reporting.engineEvent(delivered); h.reporting.engineEvent(delivered)
   await h.receive()
-  await createQueuedAckCallback({ getReaction: () => h.settings.queued_ack_reaction, clientFor: key => h.stub(key).web })('alpha', staleAccepted)
+  await createQueuedAckCallback({ reactionsInForce: h.reactionsInForce, clientFor: key => h.stub(key).web })('alpha', staleAccepted)
   expect(h.stub().calls.reactionsAdd.map(call => call.name)).toEqual([h.settings.queued_ack_reaction, h.settings.ack_reaction])
   expectOnlyOneStage(h)
 })
@@ -495,14 +498,15 @@ test('identical stage emojis keep one reaction through delivery and remove it on
   expectOnlyOneStage(h)
 })
 
-test.each(['queued', 'delivered'] as const)('reply removes captured %s emoji on its original client after settings/client change', async stage => {
+// SR-3.6: captured cleanup keeps its original name and client, whatever alpha's own reactions become, Off included.
+test.each((['queued', 'delivered'] as const).flatMap(stage => (['other names', 'Off'] as const).map(change => ({ stage, change }))))(
+  'reply removes captured $stage emoji on its original client after a client change and a change of both reactions to $change', async ({ stage, change }) => {
   const h = await queuedSetup()
   await h.receive()
   if (stage === 'delivered') await h.deliver()
   const name = stage === 'queued' ? h.settings.queued_ack_reaction : h.settings.ack_reaction
   const removedBefore = h.stub().calls.reactionsRemove.length
-  h.settings.queued_ack_reaction = 'next_queue'
-  h.settings.ack_reaction = 'next_delivery'
+  h.setReactions('alpha', change === 'Off' ? { queued: false, delivered: false } : { queued: 'next_queue', delivered: 'next_delivery' })
   const replacement = makeStubSlack()
   h.clientOverrides.set('alpha', replacement.web)
   expect((await h.reply()).isError).toBeUndefined()
@@ -533,7 +537,7 @@ test('teardown and reacceptance serialize old cleanup before the new life reacti
   const h = await queuedSetup(), held = h.hold('reactionsAdd')
   await h.receive()
   forgetPersonaAcks('alpha')
-  const newLife = createQueuedAckCallback({ getReaction: () => h.settings.queued_ack_reaction, clientFor: key => h.stub(key).web })('alpha', h.item())
+  const newLife = createQueuedAckCallback({ reactionsInForce: h.reactionsInForce, clientFor: key => h.stub(key).web })('alpha', h.item())
   await h.e.clock.flush()
   expect(h.stub().calls.reactionsAdd).toHaveLength(1)
   held.settle(); await newLife
@@ -715,7 +719,7 @@ test.each(['reply', 'teardown'] as const)('metadata: %s during legacy adoption c
   }
   const accepted = await h.e.queue.accept('alpha', slackInput({ channel: h.event.channel, ts: h.event.ts, key: { chat_id: h.event.channel, ts: h.event.ts } }))
   if (accepted.status === 'failed' || !accepted.item) throw new Error('legacy store failed')
-  const queued = createQueuedAckCallback({ queue: h.e.queue, getReaction: () => h.settings.queued_ack_reaction, clientFor: key => h.stub(key).web })
+  const queued = createQueuedAckCallback({ queue: h.e.queue, reactionsInForce: h.reactionsInForce, clientFor: key => h.stub(key).web })
   const originalName = h.settings.queued_ack_reaction
   const oldLife = queued('alpha', accepted.item)
   let newLife: Promise<void> | undefined
@@ -754,6 +758,221 @@ test.each(['reply', 'teardown'] as const)('metadata: %s during legacy adoption c
   expectOnlyOneStage(h)
 })
 
+/** The harness event's channel and ts, with `name`: the original target of every ack reaction call. */
+const target = (h: QueuedAckHarness, name: string) => ({ channel: h.event.channel as string, timestamp: h.event.ts as string, name })
+/** `key`'s message-received lines. */
+const receivedLines = (h: QueuedAckHarness, key = 'alpha') => h.n.logs.filter(line => line.includes(MESSAGE_RECEIVED) && line.includes(h.n.ref(key)))
+/** The stage calls reporting made for `key`'s item `seq`, in order. */
+const reportsFor = (h: QueuedAckHarness, seq: number, key = 'alpha'): Array<Record<string, unknown>> =>
+  h.reports.filter(report => report.key === key && report.seq === seq).map(({ stage, finalReceipt }) => finalReceipt === undefined ? { stage } : { stage, finalReceipt })
+/** A queued stage report at acceptance, recovery or reconcile; the final receipt's queued report, then its delivered stage. */
+const QUEUED = { stage: 'queued', finalReceipt: false }, RECEIPT = [{ stage: 'queued', finalReceipt: true }, { stage: 'delivered' }]
+
+// SR-3.2–SR-3.5: each persona's own Reactions In Force for one message fanned out to both, on each persona's own client.
+test("one message fanned out to two personas gets each persona's own stages on its own client; each reply clears only its own", async () => {
+  const h = await queuedSetup()
+  h.setReactions('alpha', { queued: 'alpha_queue', delivered: 'alpha_done' })
+  h.setReactions('beta', { queued: false, delivered: 'beta_done' })
+  await h.routing.receive(h.event, async () => {}, ['alpha', 'beta']); await h.e.clock.flush()
+  expect(h.item('alpha').accepted.queued_ack_reaction).toBe('alpha_queue')
+  expect(h.item('beta').accepted).toMatchObject({ queued_ack_reaction_off: true })
+  expect(h.item('beta').accepted.queued_ack_reaction).toBeUndefined()
+  expect([h.visible('alpha'), h.visible('beta')]).toEqual([['alpha_queue'], []])
+  await h.deliver('alpha'); await h.deliver('beta')
+  expect([h.visible('alpha'), h.visible('beta')]).toEqual([['alpha_done'], ['beta_done']])
+  expect((await h.reply({}, 'beta')).isError).toBeUndefined()
+  expect([h.visible('alpha'), h.visible('beta')]).toEqual([['alpha_done'], []])
+  expect((await h.reply()).isError).toBeUndefined()
+  expect(h.visible('alpha')).toEqual([])
+  expect(h.order.filter(step => /^(add|remove):/.test(step))).toEqual([
+    'add:alpha:alpha_queue', 'remove:alpha:alpha_queue', 'add:alpha:alpha_done', 'add:beta:beta_done', 'remove:beta:beta_done', 'remove:alpha:alpha_done'])
+  expect([h.stub().calls.reactionsAdd, h.stub().calls.reactionsRemove]).toEqual([[target(h, 'alpha_queue'), target(h, 'alpha_done')], [target(h, 'alpha_queue'), target(h, 'alpha_done')]])
+  expect([h.stub('beta').calls.reactionsAdd, h.stub('beta').calls.reactionsRemove]).toEqual([[target(h, 'beta_done')], [target(h, 'beta_done')]])
+  expectOnlyOneStage(h)
+})
+
+// SR-3.4–SR-3.6: with the Delivered Reaction Off, the final receipt makes no Slack call and needs no client. The Queued Reaction
+// stays until the first successful correlated answer removes it on its original client, or keeps it as a react's own emoji.
+const DELIVERED_OFF_ANSWERS = [
+  { answer: 'a text reply', clientAtReceipt: true },
+  { answer: 'a file-only reply', clientAtReceipt: false },
+  { answer: 'a react with another emoji', clientAtReceipt: true },
+  { answer: "a react with the Queued Reaction's own emoji", clientAtReceipt: false },
+]
+test.each(DELIVERED_OFF_ANSWERS)('with the Delivered Reaction Off, $answer is what clears the Queued Reaction (a client at the receipt: $clientAtReceipt)', async ({ answer, clientAtReceipt }) => {
+  const h = await queuedSetup(), name = h.settings.queued_ack_reaction
+  h.setReactions('alpha', { delivered: false })
+  await h.receive()
+  const seq = h.item().accepted.seq
+  if (!clientAtReceipt) h.unavailableClients.add('alpha')
+  await h.deliver()
+  expect(h.e.records().filter(record => record.kind === 'delivered').map(record => record.seq)).toEqual([seq])
+  expect(reportsFor(h, seq)).toEqual([QUEUED, ...RECEIPT])
+  expect([h.stub().calls.reactionsAdd, h.stub().calls.reactionsRemove, h.visible()]).toEqual([[target(h, name)], [], [name]])
+  // A later change to alpha's reactions: cleanup keeps the name captured at the add.
+  h.setReactions('alpha', { queued: 'next_queue', delivered: 'next_delivery' })
+  const react = answer.startsWith('a react'), kept = answer === "a react with the Queued Reaction's own emoji"
+  if (kept) h.stub().script.reactionsAdd.push({ kind: 'platform', error: 'already_reacted' })
+  const file = join(h.e.root, 'reply.txt'); writeFileSync(file, 'attachment')
+  const result = !react ? await h.reply(answer === 'a file-only reply' ? { text: '', files: [file] } : {}) : await h.react(kept ? { emoji: name } : {})
+  expect(result.isError).toBeUndefined()
+  await h.e.clock.flush()
+  const shown = react ? [kept ? name : 'thumbsup'] : []
+  expect(h.visible()).toEqual(shown)
+  expect(h.stub().calls.reactionsRemove).toEqual(kept ? [] : [target(h, name)])
+  if (answer === 'a file-only reply') expect([h.stub().calls.postMessage, h.stub().calls.filesUploadV2.length]).toEqual([[], 1])
+  // A connection up, a repeated final report and Slack's redelivery add nothing back.
+  h.unavailableClients.delete('alpha'); await h.up('alpha')
+  h.reporting.engineEvent(h.e.events.find(event => event.type === 'item-delivered')!); await h.receive()
+  expect(h.visible()).toEqual(shown)
+  expect(h.stub().calls.reactionsAdd).toEqual([target(h, name), ...(react ? [target(h, kept ? name : 'thumbsup')] : [])])
+  expect(receivedLines(h)).toHaveLength(1)
+  expect(h.stub('beta').callLog).toEqual([])
+  expectOnlyOneStage(h, shown[0])
+})
+
+// SR-3.8: with the Delivered Reaction Off, an item closed only by delivery still gets the Queued Reaction stored at its acceptance:
+// first reported with its final receipt, or retried by the production connection-up listener after a failed or client-less add.
+// Reporting only forwards (no AD call, journal write or timer), and the sibling persona's work goes on while the late add waits.
+const LATE_QUEUED = [
+  { path: 'first reported with its final receipt after a restart', answer: 'reply' },
+  { path: 'client-less at acceptance and at its receipt, then added at connection up', answer: 'reply' },
+  { path: 'refused at acceptance and at its receipt, then added at connection up', answer: 'react' },
+]
+test.each(LATE_QUEUED)('Delivered Off: an item $path shows its original Queued Reaction until its first $answer', async ({ path, answer }) => {
+  const h = await queuedSetup(), name = h.settings.queued_ack_reaction
+  const restart = path.startsWith('first'), refused = { kind: 'platform', error: 'internal_error' } as const
+  h.setReactions('alpha', { delivered: false })
+  if (path.startsWith('client-less')) h.unavailableClients.add('alpha')
+  if (path.startsWith('refused')) h.stub().script.reactionsAdd.push(refused, refused)
+  await h.receive()
+  const seq = h.item().accepted.seq
+  // Changed after acceptance: the late add still uses the stored name.
+  h.setReactions('alpha', { queued: 'next_queue' })
+  let held: DeferredWebApiCall
+  if (restart) {
+    // Sent but not durably delivered; the restarted server delivers it before any recovery report.
+    h.e.failAppend('delivered'); h.e.p().row.state = 'waiting'
+    await h.e.tick(); await h.e.until(() => h.e.errors.length > 0)
+    held = h.hold('reactionsAdd')
+    await h.restartServer(false); await h.deliver()
+  } else {
+    await h.deliver()
+    h.unavailableClients.delete('alpha')
+    // No timer retries the add, however long the item stays delivered.
+    await h.e.advance(60_000)
+    expect(h.stub().calls.reactionsAdd).toEqual(path.startsWith('refused') ? [target(h, name), target(h, name)] : [])
+    held = h.hold('reactionsAdd')
+    const before = { ad: h.e.calls.length, journal: readFileSync(queuePath(h.e.root)), timers: h.e.clock.pendingCount() }
+    await h.up('alpha')
+    expect({ ad: h.e.calls.length, journal: readFileSync(queuePath(h.e.root)), timers: h.e.clock.pendingCount() }).toEqual(before)
+  }
+  const journal = readFileSync(queuePath(h.e.root))
+  // Reported at acceptance, then with the final receipt before its delivered stage, then (after a failed add) at the up.
+  expect(reportsFor(h, seq)).toEqual(restart ? [QUEUED, ...RECEIPT] : [QUEUED, ...RECEIPT, QUEUED])
+  await flushUntil(h, () => h.stub().calls.reactionsAdd.length === (restart ? 2 : path.startsWith('refused') ? 3 : 1))
+  expect(h.stub().calls.reactionsAdd.at(-1)).toEqual(target(h, name))
+  // While alpha's late add waits on Slack, beta's intake and delivery go on, on beta's own client.
+  expect(held.settled).toBe(false)
+  expect(h.stub('beta').callLog).toEqual([])
+  await h.receive('beta'); await h.deliver('beta')
+  expect([h.stub('beta').calls.reactionsAdd, h.visible('beta')]).toEqual([[target(h, h.settings.queued_ack_reaction), target(h, h.settings.ack_reaction)], [h.settings.ack_reaction]])
+  // Slack still shows the previous life's add after the restart.
+  held.settle(restart ? { kind: 'platform', error: 'already_reacted' } : undefined); await h.e.clock.flush()
+  expect(h.visible()).toEqual([name])
+  expect((answer === 'reply' ? await h.reply() : await h.react()).isError).toBeUndefined(); await h.e.clock.flush()
+  expect(h.visible()).toEqual(answer === 'react' ? ['thumbsup'] : [])
+  expect(h.stub().calls.reactionsRemove).toEqual([target(h, name)])
+  expect(h.stub().calls.reactionsAdd.filter(add => add.name !== name)).toEqual(answer === 'react' ? [target(h, 'thumbsup')] : [])
+  // One received line per server life, none from the late paths; alpha's journal is untouched by them.
+  expect(receivedLines(h)).toHaveLength(restart ? 2 : 1)
+  expect(readFileSync(queuePath(h.e.root))).toEqual(journal)
+  expectOnlyOneStage(h, 'thumbsup')
+})
+
+// SR-3.8 controls. alpha's add at acceptance finds no client, so only a late add could show its Queued Reaction: none follows an
+// answer, closure other than by delivery alone, or a named Delivered Reaction added or being added, even after a change to Off.
+const LATE_QUEUED_CONTROLS = [
+  'a reply answered the message before its receipt', 'a react claimed the message before its receipt', 'the item was abandoned',
+  'the item is still held', "the item's hold was withdrawn",
+  'its named Delivered Reaction was added, then the Delivered Reaction turned Off', 'its named Delivered Reaction is still being added',
+]
+test.each(LATE_QUEUED_CONTROLS)('no late Queued Reaction at connection up when %s', async control => {
+  const h = await queuedSetup(), name = h.settings.queued_ack_reaction, ack = h.settings.ack_reaction
+  const named = control.startsWith('its named'), heldItem = control.includes('held') || control.includes('hold')
+  if (!named) h.setReactions('alpha', { delivered: false })
+  h.unavailableClients.add('alpha')
+  let seq: number, adding: DeferredWebApiCall | undefined
+  if (heldItem) {
+    const channel = h.event.channel as string, ts = h.event.ts as string
+    const input = heldSlackInput(memoryHold(h.e.clock.now()), { channel, ts, key: { chat_id: channel, ts }, queued_ack_reaction: name })
+    const stored = await h.e.queue.acceptDecided('alpha', input.key!, () => ({ store: input }), { channel, root: input.hold!.thread_ts })
+    if (stored.status !== 'accepted' || !stored.item) throw new Error('held store failed')
+    seq = stored.item.accepted.seq
+    h.reporting.holdStored('alpha')
+    if (control === "the item's hold was withdrawn") await h.e.queue.resolveHolds('alpha', [{ seq, outcome: 'withdrawn', at: h.e.clock.now() }])
+  } else {
+    await h.receive(); seq = h.item().accepted.seq
+    if (control.startsWith('a reply')) expect((await h.reply()).isError).toBeUndefined()
+    if (control.startsWith('a react')) expect((await h.react()).isError).toBeUndefined()
+    if (control === 'the item was abandoned') { expect(await h.e.engine.abandonHead('alpha', seq)).toBe('abandoned'); await h.e.clock.flush() }
+    else {
+      if (named) h.unavailableClients.delete('alpha')
+      if (control.endsWith('still being added')) adding = h.hold('reactionsAdd')
+      await h.deliver()
+      expect(h.e.records().filter(record => record.kind === 'delivered').map(record => record.seq)).toEqual([seq])
+      if (control.endsWith('turned Off')) h.setReactions('alpha', { delivered: false })
+    }
+  }
+  h.unavailableClients.delete('alpha')
+  const ad = h.e.calls.length
+  await h.up('alpha')
+  expect(h.e.calls).toHaveLength(ad)
+  if (adding) { expect(adding.settled).toBe(false); adding.settle(); await h.e.clock.flush() }
+  // Reporting forwards only items closed by delivery alone; the tracker declines the answered and named ones.
+  expect(reportsFor(h, seq)).toEqual(heldItem ? [] : control === 'the item was abandoned' ? [QUEUED] : [QUEUED, ...RECEIPT, QUEUED])
+  expect(h.stub().calls.reactionsAdd.filter(add => add.name === name)).toEqual([])
+  expect(h.stub().calls.reactionsAdd).toEqual(named ? [target(h, ack)] : control.startsWith('a react') ? [target(h, 'thumbsup')] : [])
+  expect(h.visible()).toEqual(named ? [ack] : control.startsWith('a react') ? ['thumbsup'] : [])
+  expect(receivedLines(h)).toHaveLength(heldItem ? 0 : 1)
+  expect(h.stub('beta').callLog).toEqual([])
+})
+
+// SR-3.7: with both reactions Off, delivery and its logs, the reply reminder (driven by AD-stub row observations, never by a
+// reaction), reply-call recording and chunking (by the chunk-only ReplySettings) and an abandoned message's notice are unchanged.
+test('with both reactions Off, a message is delivered and logged, its reminder nudges, a reply call is recorded and chunked, and an abandoned message gets its notice, with no reaction call', async () => {
+  const { h, monitor, prepared, errors, row, nudges, reminderStates } = await reminderSetup(true)
+  h.setReactions('alpha', { queued: false, delivered: false })
+  await h.receive(); await h.deliver()
+  const item = h.item(), seq = item.accepted.seq, identity = deliveryIdentity(item.accepted)
+  expect(item.accepted).toMatchObject({ queued_ack_reaction_off: true })
+  expect(h.e.records().filter(record => record.kind === 'delivered').map(record => record.seq)).toEqual([seq])
+  const delivered = h.e.events.find(event => event.type === 'item-delivered')!
+  expect(h.n.logs.filter(line => line.includes(MESSAGE_RECEIVED) || line.includes(MESSAGE_DELIVERED))).toEqual([
+    buildDeliveryDiagnostic(MESSAGE_RECEIVED, h.n.ref(), identity), buildDeliveryDiagnostic(MESSAGE_DELIVERED, h.n.ref(), identity, `at=${delivered.at} wait_ms=${delivered.waitMs}`)])
+  expect((h.e.realQueue as ReplyReminderQueue).replyReminderItems('alpha').map(record => record.seq)).toEqual([seq])
+  await monitor.observe('alpha', row('working')); await monitor.observe('alpha', row('waiting'))
+  expect(errors).toEqual([])
+  expect(nudges().map(nudge => [nudge.accepted.reminder_for, nudge.accepted.sender, nudge.fixed !== undefined])).toEqual([[seq, 'reply-reminder', true]])
+  expect(prepared).toEqual([nudges()[0]!.accepted.seq])
+  expect(reminderStates(seq).at(-1)).toBe('nudged')
+  h.settings.reply_chunk_limit = 6
+  h.settings.reply_chunk_mode = 'length'
+  expect((await h.reply({ text: 'abcdefghijkl' })).isError).toBeUndefined()
+  expect(h.order.filter(step => step.startsWith('reply-call'))).toEqual(['reply-call:alpha', 'reply-call-recorded:alpha'])
+  expect(h.stub().calls.postMessage.map(call => 'text' in call ? call.text : undefined)).toEqual(['abcdef', 'ghijkl'])
+  // The nudge reaches the agent; a later message abandoned by the operator, while the agent works, still gets its notice where it was sent.
+  await h.deliver()
+  h.e.p().row.state = 'working'
+  await h.receive('alpha', { ts: '1700000000.000002', text: 'later message' })
+  expect(await h.e.engine.abandonHead('alpha', h.item('alpha', '1700000000.000002').accepted.seq)).toBe('abandoned'); await h.e.clock.flush()
+  expect(h.n.h.posts('alpha').filter(post => post.text?.includes('*Message not delivered*')).map(post => post.channel)).toEqual([h.event.channel])
+  expect(h.n.logs.filter(line => line.startsWith('[slack] message-abandoned:'))).toHaveLength(1)
+  for (const key of ['alpha', 'beta']) expect(h.stub(key).callLog.filter(call => call.method.startsWith('reactions.'))).toEqual([])
+  expect(h.snapshots).toEqual([])
+  assertNoLeak({ errors, journal: writtenFile(queuePath(h.e.root)) })
+})
+
 async function acceptOn(e: EngineHarness, input: AcceptedInput): Promise<number> {
   const result = await e.queue.accept('alpha', input)
   if (result.status !== 'accepted') throw new Error('fixture acceptance failed')
@@ -772,8 +991,8 @@ test('both production callbacks skip a Reaction Item at its queued and final dur
     queue: { rememberQueuedReaction: (key: string, seq: number, name: string) => { adoptions.push(seq); return e.queue.rememberQueuedReaction(key, seq, name) } },
     clientFor: (key: string) => { clientKeys.push(key); return n.h.stub(key).web },
   }
-  const queued = createQueuedAckCallback({ ...deps, getReaction: () => 'hourglass' })
-  const delivered = createDeliveryAckCallback({ ...deps, getReaction: () => 'white_check_mark' })
+  const queued = createQueuedAckCallback({ ...deps, reactionsInForce: inForce('white_check_mark') })
+  const delivered = createDeliveryAckCallback({ ...deps, reactionsInForce: inForce('white_check_mark') })
   // Reporting may call either stage with the current durable item.
   const bothStages = async (seq: number) => { await queued('alpha', e.queue.item('alpha', seq)!); await delivered('alpha', e.queue.item('alpha', seq)!) }
   const untouched = (key: string) => ({ added: n.h.stub(key).calls.reactionsAdd, removed: n.h.stub(key).calls.reactionsRemove })

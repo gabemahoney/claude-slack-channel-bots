@@ -1306,7 +1306,6 @@ describe('loadPersonaConfig', () => {
     test('loaded defaults are queued beehive and delivered spinthinking', () => {
       const config = load(makePersonaConfigInput({}, dir))
       expect(config).toMatchObject({ queued_ack_reaction: 'beehive', ack_reaction: 'spinthinking' })
-      expect(replySettingsOf(config)).toMatchObject({ queued_ack_reaction: 'beehive', ack_reaction: 'spinthinking' })
     })
 
     test.each([
@@ -1317,7 +1316,6 @@ describe('loadPersonaConfig', () => {
     ])('acknowledgement stages can be configured independently: %j', (settings, expected) => {
       const config = load({ ...makePersonaConfigInput({}, dir), ...settings })
       expect(config).toMatchObject(expected)
-      expect(replySettingsOf(config)).toMatchObject(expected)
     })
 
     test.each(REACTION_KEYS.flatMap(key => ['', '   ', null, 0, true, false, [LEAK_SENTINEL], { value: LEAK_SENTINEL }].map(value => ({ key, value }))))(
@@ -1328,16 +1326,17 @@ describe('loadPersonaConfig', () => {
       },
     )
 
-    test('reply settings keep the server-start reactions while applied personas inherit the candidate values', () => {
+    test('reply settings carry no reactions while applied personas inherit the candidate values', () => {
       const start = load({ ...makePersonaConfigInput({}, dir), queued_ack_reaction: 'start_queue', ack_reaction: 'start_delivery' })
       const next = load({ ...makePersonaConfigInput({}, dir), queued_ack_reaction: 'next_queue', ack_reaction: 'next_delivery' })
       const inEffect = configInEffect(start, next)
-      expect(replySettingsOf(inEffect)).toMatchObject({ queued_ack_reaction: 'start_queue', ack_reaction: 'start_delivery' })
       expect(inEffect.personas[0]).toMatchObject({
         queued_ack_reaction: 'next_queue', ack_reaction: 'next_delivery',
         own_settings: { queued_ack_reaction: false, ack_reaction: false },
       })
-      expect(replySettingsOf(next)).toMatchObject({ queued_ack_reaction: 'next_queue', ack_reaction: 'next_delivery' })
+      for (const config of [start, next, inEffect]) {
+        expect(Object.keys(replySettingsOf(config)).sort()).toEqual(['reply_chunk_limit', 'reply_chunk_mode'])
+      }
       assertNoLeak({ start, next, inEffect })
     })
 

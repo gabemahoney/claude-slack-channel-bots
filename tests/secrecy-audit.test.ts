@@ -519,6 +519,7 @@ const SOURCE_SURFACES: [RegExp, string][] = [
   [/^src\/persona-diagnostics\.ts$/, 'the credentials diagnostic lines'],
   [/^src\/persona-start\.ts$/, "the start bring-up, which checks a persona's credentials and hands its tokens to the connection manager"],
   [/^src\/persona-lifecycle\.ts$/, 'the persona lifecycle, which tears down, brings up and reconnects personas on a confirmed change'],
+  [/^src\/persona-reactions\.ts$/, "the persona Reactions In Force, which copies each persona's two Effective reaction values from the start and launch configuration and feeds them to every Slack reaction call"],
   [/^src\/slack-log-redaction\.ts$/, 'the Slack log redactor, whose input can hold tokens and URLs'],
   [/^src\/reaction-log-fields\.ts$/, 'the shared reaction log renderer, whose fields can hold Slack tokens and URLs and whose persona references carry configured names'],
   [/^src\/reload[\w-]*\.ts$/, 'the reload controller, preview or apply'],
@@ -1113,6 +1114,28 @@ describe('every suite that touches config, credentials or reload calls assertNoL
     expect(touchReasons(suite).some(reason => reason.includes('src/test-mcp-drop.ts'))).toBe(true)
     const consumers = SUITES.filter(file => touchReasons(file).some(reason => reason.includes('src/test-mcp-drop.ts')))
     expect(consumers.length).toBeGreaterThan(0)
+    expect(consumers.map(file => [file, callsAssertNoLeak(file), file in EXEMPT])).toEqual(consumers.map(file => [file, true, false]))
+  })
+
+  test('the Reactions In Force module is a source surface: its functions touch; its types alone do not; every consumer leak-checks', () => {
+    const module = 'src/persona-reactions.ts', suite = 'tests/persona-reactions.test.ts'
+    expect(SOURCE_SURFACES.filter(([re]) => re.test(module))).toHaveLength(1)
+    expect(SOURCE_FILES).toContain(module)
+    for (const code of [
+      "import { recordReactionsInForce } from '../src/persona-reactions.ts'",
+      "import { reactionsInForceOf as lookup } from '../src/persona-reactions.ts'",
+      "import { forgetReactionsInForce, type ReactionsInForce } from '../src/persona-reactions.ts'",
+      "import { _resetReactionsInForce } from '../src/persona-reactions.ts'",
+      "import * as reactions from '../src/persona-reactions.ts'",
+      "const reactions = await import('../src/persona-reactions.ts')",
+    ]) expect(touchReasonsOf(suite, code)).toEqual([expect.stringContaining(`from ${module}: the persona Reactions In Force`)])
+    for (const code of [
+      "import type { ReactionsInForce, ReactionsSource } from '../src/persona-reactions.ts'",
+      "import { type ReactionsInForce } from '../src/persona-reactions.ts'",
+      "import type * as PersonaReactions from '../src/persona-reactions.ts'",
+    ]) expect(touchReasonsOf(suite, code)).toEqual([])
+    const consumers = SUITES.filter(file => touchReasons(file).some(reason => reason.includes(module)))
+    expect(consumers).toContain(suite)
     expect(consumers.map(file => [file, callsAssertNoLeak(file), file in EXEMPT])).toEqual(consumers.map(file => [file, true, false]))
   })
 

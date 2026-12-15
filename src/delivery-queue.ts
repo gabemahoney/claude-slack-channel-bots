@@ -62,6 +62,14 @@ export interface AcceptedInput {
   reminder_for?: number
   /** Original queued emoji, retained with open work across configuration changes. */
   queued_ack_reaction?: string
+  /**
+   * Set by intake on a Slack record, with no `queued_ack_reaction`, when the
+   * receiving persona's Queued Reaction In Force was Off at acceptance. Such a
+   * record never gets a Queued Reaction and is never adopted. A record that
+   * also carries a name (an earlier release adopted its own) replays as a
+   * named record: the name wins.
+   */
+  queued_ack_reaction_off?: true
   /** Join saved by this acceptance until Thread Memory saves its own copy. */
   thread_join?: QueueThreadJoin
   hold?: HoldField
@@ -87,7 +95,7 @@ export interface ReactionAcceptedInput extends AcceptedInput {
   change: ReactionChange; emoji: string; origin: ReactionOrigin; mode: ChannelMode; reaction_key: ReactionKey
   /** Required for origin `bot-tool`: the reacting Bot's persona name at hand-off. */
   reactor_persona_name?: string
-  key?: undefined; queued_ack_reaction?: undefined; reminder_for?: undefined; files?: undefined
+  key?: undefined; queued_ack_reaction?: undefined; queued_ack_reaction_off?: undefined; reminder_for?: undefined; files?: undefined
 }
 interface BaseRecord { v: 1; seq: number }
 export interface AcceptedRecord extends BaseRecord, AcceptedInput {
@@ -190,6 +198,10 @@ export class QueueNotWithdrawable extends Error {}
 /** A preparation caller or its service eligibility ended before a write began. */
 export class QueueAppendCancelled extends Error {}
 export function isOpenItem(item: QueueItem): boolean { return !isQueueItemClosed(item) && (!item.hold || item.hold.state === 'released') }
+/** Closed only by its final receipt: delivered, never withdrawn or abandoned, and not still held. */
+export function isClosedOnlyByDelivery(item: QueueItem): boolean {
+  return item.delivered && item.withdrawn === undefined && item.abandoned === undefined && (!item.hold || item.hold.state === 'released')
+}
 /** Operator abandonment also permits the unresolved Post Hold blocking delivery. */
 export function isAbandonmentTarget(item: QueueItem): boolean {
   return isOpenItem(item) || !isQueueItemClosed(item) && item.hold?.kind === 'post' && item.hold.state === 'unresolved'
@@ -259,7 +271,12 @@ export interface DeliveryQueue {
   abandon(key: string, seq: number, at: number): Promise<AbandonResult>
   /** One durable caller identity per state directory; lazy, before covered sends. */
   callerUuid?(): string
-  /** Adopt pre-two-stage accepted work before its first queued Slack mutation. */
+  /**
+   * Adopt pre-two-stage accepted work before its first queued Slack mutation:
+   * a record with no name and no Off mark gets `name` written durably and
+   * returned; a named record returns its own name; a name-less record marked
+   * `queued_ack_reaction_off` returns undefined and writes nothing.
+   */
   rememberQueuedReaction(key: string, seq: number, name: string): Promise<string | undefined>
   lookupSlackKey(key: string, slackKey: SlackKey): QueueAcceptResult | undefined
   lookupReactionKey(key: string, reactionKey: ReactionKey): QueueAcceptResult | undefined
@@ -414,6 +431,8 @@ export function isQueueRecord(value: unknown): value is QueueRecord {
       if (r.attempt_high_watermark !== undefined && !integer(r.attempt_high_watermark)) return false
       if (r.item_id !== undefined && (!str(r.item_id) || !r.item_id)) return false
       if (r.queued_ack_reaction !== undefined && (!str(r.queued_ack_reaction) || !r.queued_ack_reaction.trim())) return false
+      // Off at acceptance: exactly `true`, on a Slack record only. With a name as well, the name wins.
+      if (r.queued_ack_reaction_off !== undefined && (r.queued_ack_reaction_off !== true || r.source !== 'slack')) return false
       if (r.thread_join !== undefined && (r.source !== 'slack' || !oneOf(['mention', 'broadcast'], r.via) || !isQueueThreadJoin(r.thread_join))) return false
       if (r.hold !== undefined && (r.source !== 'slack' || r.via !== 'thread' || r.thread_join !== undefined || !isHoldField(r.hold))) return false
       if (r.released_at !== undefined && !number(r.released_at)) return false
@@ -1452,6 +1471,8 @@ export function createDeliveryQueue(options: DeliveryQueueOptions): ReplyReminde
         const j = journal(key), item = j.items.get(seq)
         if (!item || item.accepted.source !== 'slack') return undefined
         if (item.accepted.queued_ack_reaction) return item.accepted.queued_ack_reaction
+        // Off at acceptance: never adopted, so it never gets a Queued Reaction.
+        if (item.accepted.queued_ack_reaction_off === true) return undefined
         // Delivery may have completed while reporting waited for its turn.
         if (!isOpenItem(item)) return undefined
         const accepted = { ...item.accepted, queued_ack_reaction: name }

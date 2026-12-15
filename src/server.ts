@@ -228,7 +228,7 @@ import { createPersonaDestinations } from './persona-destination.ts'
 import { createPersonaDestinationHold } from './persona-destination-hold.ts'
 import { createSlowRecoveryTracker } from './slow-recovery.ts'
 import { createCoveredReconnectRefusals } from './covered-reconnect-refusals.ts'
-import { createDeliveryReporting } from './delivery-notices.ts'
+import { createDeliveryReporting, createQueuedRestorationListener } from './delivery-notices.ts'
 import { createOriginalConversationPoster } from './notice-correction.ts'
 import { ABANDON_MESSAGE_ROUTE, handleAbandonMessage } from './abandon-message.ts'
 import { createSharedStateReporting } from './shared-state-reports.ts'
@@ -360,6 +360,7 @@ import { forgetFailures, isAtCap as backoffIsAtCap } from './backoff.ts'
 import { isDryRun } from './tokens.ts'
 import { checkPidConflict, writePidFile, removePidFile } from './pid.ts'
 import { createQueuedAckCallback, createDeliveryAckCallback, consumeAck, claimReactAnswer, forgetPersonaAcks } from './ack-tracker.ts'
+import { reactionsInForceOf, recordReactionsInForce, type ReactionsInForce } from './persona-reactions.ts'
 import {
   openArchiveDatabase,
   createPersonaArchiveWriter,
@@ -756,6 +757,7 @@ const sessionToolDeps: SessionToolDeps = {
   assertSendable,
   getReplySettings,
   getPersona: getAppliedPersona,
+  reactionsInForce: reactionsInForceFor,
   clientFor,
   inboxDir: INBOX_DIR,
   resolveUserName: resolvePersonaUserName,
@@ -1371,6 +1373,7 @@ const personaRouting = createPersonaRouting({
     request: key => channelMembership?.request(key),
   },
   getPersonaConfig: () => personaConfig,
+  reactionsInForce: reactionsInForceFor,
   getBotIdentity: identityFor,
   queue: {
     accept: (key, input) => {
@@ -1553,12 +1556,24 @@ function getAppliedPersona(key: string): Persona | undefined {
 }
 
 /**
- * The server-wide reply settings: `queued_ack_reaction`, `ack_reaction`,
- * `reply_chunk_limit` and `reply_chunk_mode`, read from `personaConfig` at
- * call time. A confirmed apply keeps their start-time values (`configInEffect`),
- * so they change only at the next start. Before main resolves
- * the start: no reaction and the default chunking (`replySettingsOf`). The one source for the
- * queued/delivered callbacks and the `reply` tool.
+ * Persona `key`'s Reactions In Force: the pair its live server-start
+ * Activation or Bring-Up recorded (`persona-reactions.ts`), else the applied
+ * persona's own Effective pair, else undefined (no reaction). The one
+ * per-persona reaction lookup: intake's queued name, the queued and delivered
+ * acknowledgement stages, and the `react`/`reply` tools' delivered name and
+ * legacy removal all read it at call time.
+ */
+function reactionsInForceFor(key: string): ReactionsInForce | undefined {
+  return reactionsInForceOf(key, getAppliedPersona(key))
+}
+
+/**
+ * The server-wide reply chunking: `reply_chunk_limit` and `reply_chunk_mode`,
+ * read from `personaConfig` at call time. A confirmed apply keeps their
+ * start-time values (`configInEffect`), so they change only at the next start.
+ * Before main resolves the start: the default chunking (`replySettingsOf`).
+ * The `reply` tool's one chunking source; reactions come from
+ * `reactionsInForceFor`.
  */
 function getReplySettings(): ReplySettings {
   return replySettingsOf(personaConfig)
@@ -3418,6 +3433,10 @@ export async function main(): Promise<void> {
   const start = reload.resolveStart()
   if (start.kind === 'refused') process.exit(1)
   personaConfig = start.config
+  // each applied persona's Reactions In Force from the start configuration's
+  // Effective values, before queue replay, any callback or any Launch Call;
+  // a confirmed apply records none itself.
+  for (const persona of start.config.personas) recordReactionsInForce(persona)
   setPersonaEligibilityQuery(personaServiceEligibility(key => getAppliedPersona(key) !== undefined, key => personaConfig?.personas.some(persona => persona.key === key) ?? false))
   reportRefusedPersonas(personaConfig.personas, line => console.error(line), recordStartupError)
   threadMemory.readAtStart()
@@ -3485,11 +3504,13 @@ export async function main(): Promise<void> {
     }
   }
   // startup failure is local; every launch retries the write and fails closed.
-  const prepareSystemPrompt = (key: string): void => {
+  // A launch passes its Launch Call's one Persona, whose config dir the
+  // legacy reply-hook cleanup uses; the server-start preparation has none.
+  const prepareSystemPrompt = (persona: Persona | 'server-start'): void => {
+    const key = persona === 'server-start' ? persona : persona.key
     try {
       if (personaConfig === null) throw new Error('persona configuration unavailable')
-      const persona = personaConfig.personas.find(persona => persona.key === key)
-      if (persona) removeLegacyReplyHooks([persona.claude_config_dir])
+      if (persona !== 'server-start') removeLegacyReplyHooks([persona.claude_config_dir])
       prepareBotSystemPrompt(personaConfig, STATE_DIR)
     } catch (err) {
       const code = redactSlackLogText(queueErrorCode(err))
@@ -4057,8 +4078,8 @@ export async function main(): Promise<void> {
     stuckAfterMs: testTimers.deliveryStuckAfterMs,
     log: line => console.error(line),
     notify: (key, text, options) => personaNotifier.notify(key, text, options),
-    queued: createQueuedAckCallback({ getReaction: () => getReplySettings().queued_ack_reaction, clientFor, queue: deliveryQueue! }),
-    delivered: createDeliveryAckCallback({ getReaction: () => getReplySettings().ack_reaction, clientFor, queue: deliveryQueue! }),
+    queued: createQueuedAckCallback({ reactionsInForce: reactionsInForceFor, clientFor, queue: deliveryQueue! }),
+    delivered: createDeliveryAckCallback({ reactionsInForce: reactionsInForceFor, clientFor, queue: deliveryQueue! }),
   })
   sharedStateReporting = createSharedStateReporting({
     episodes: noticeEpisodes, persona: getAppliedPersona,
@@ -4244,7 +4265,7 @@ export async function main(): Promise<void> {
       // Apply recovery runs once the apply's steps settle, which can be before
       // a retried bring-up reaches up. Restore retained feedback with the
       // usable client, on initial success and background retry alike.
-      (key, status) => { if (status.state === 'up') deliveryReporting?.reconcileQueued(key) },
+      createQueuedRestorationListener(() => deliveryReporting),
       (key, status) => { if (status.state === 'up' && threadMemoryWorkAllowed(key)) ownPostLookups?.kick(key) },
     ),
   })

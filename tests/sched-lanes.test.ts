@@ -556,7 +556,7 @@ describe('scheduler plan and options', () => {
     expect(p.otherLanes.lane1).not.toContain(upgrade)
     expect(p.otherLanes.lane1.map(ci.fileNameNumber)).toEqual([
       2, 3, 4, 0, 5, 6, 7, 8, 9, 10, 12, 14, 15, 16, 17, 18, 19, 20, 21, 22,
-      23, 24, 25, 26, 27, 28, 29, 30, 42, 43, 46, 49, 50, 65, 66, 67, 68, 69, 72, 73, 74,
+      23, 24, 25, 26, 27, 28, 29, 30, 42, 43, 46, 49, 50, 65, 66, 67, 68, 69, 72, 73, 74, 77,
     ])
     expect(p.otherLanes.lane2a).toHaveLength(11)
     expect(p.otherLanes.exclusive).toEqual([])

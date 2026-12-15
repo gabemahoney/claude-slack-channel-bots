@@ -611,7 +611,7 @@ describe('durable queued reaction metadata', () => {
     seedQueue(dir, [accepted()])
     const q = await open({ fs: seam }), slack = makeStubSlack()
     const item = q.item('alpha', 1)!, bytes = fs.readFileSync(queuePath(dir))
-    const queued = createQueuedAckCallback({ queue: q, getReaction: () => 'custom_queue', clientFor: () => slack.web })
+    const queued = createQueuedAckCallback({ queue: q, reactionsInForce: () => ({ queued_ack_reaction: 'custom_queue', ack_reaction: 'white_check_mark' }), clientFor: () => slack.web })
     failing = true
     await queued('alpha', item)
     expect(failures).toBe(1)
@@ -629,6 +629,121 @@ describe('durable queued reaction metadata', () => {
     await q.stop()
     expect((await open()).item('alpha', 1)!.accepted.queued_ack_reaction).toBe('custom_queue')
     assertNoLeak(slack.callLog)
+  })
+
+  // SR-3.3: Off at acceptance is the exact marker `true`, on a full Slack record only.
+  const offRecord = (overrides: Partial<AcceptedRecord> = {}): AcceptedRecord => ({ ...accepted(), queued_ack_reaction_off: true, ...overrides })
+  const namedLookup = () => ({ queued_ack_reaction: 'custom_queue', ack_reaction: 'white_check_mark' }) as const
+
+  test('replay keeps a true Off marker, which adoption and the queued stage never name; with a valid name as well, the name wins', async () => {
+    const both = offRecord({ seq: 2, ts: '1700000000.000002', key: { chat_id: 'C0TEST001', ts: '1700000000.000002' }, queued_ack_reaction: 'original_queue' })
+    seedQueue(dir, [offRecord(), both])
+    const q = await open(), slack = makeStubSlack(), bytes = fs.readFileSync(queuePath(dir))
+    expect(q.item('alpha', 1)!.accepted).toMatchObject(offRecord())
+    expect(q.item('alpha', 1)!.accepted.queued_ack_reaction).toBeUndefined()
+    expect(q.item('alpha', 2)!.accepted).toMatchObject(both)
+    expect(await q.rememberQueuedReaction('alpha', 1, 'custom_queue')).toBeUndefined()
+    expect(await q.rememberQueuedReaction('alpha', 2, 'custom_queue')).toBe('original_queue')
+    const queued = createQueuedAckCallback({ queue: q, reactionsInForce: namedLookup, clientFor: () => slack.web })
+    for (const seq of [1, 2]) await queued('alpha', q.item('alpha', seq)!)
+    expect(slack.calls.reactionsAdd).toEqual([{ channel: 'C0TEST001', timestamp: both.ts, name: 'original_queue' }])
+    expect(slack.callLog.map(c => c.method)).toEqual(['reactions.add'])
+    expect(fs.readFileSync(queuePath(dir))).toEqual(bytes)
+    expect(q.openCount('alpha')).toBe(2)
+  })
+
+  const markerRows: [string, Record<string, unknown>, unknown][] = [
+    ...[false, null, 1, 'true', {}].map((marker): [string, Record<string, unknown>, unknown] => [`a Slack record marked ${JSON.stringify(marker)}`, { ...accepted() }, marker]),
+    ...([
+      ['an interject record', { ...accepted(), source: 'interject', sender: 'interject', key: undefined }],
+      ['a cron record', { ...accepted(), source: 'cron', sender: 'cron', key: undefined }],
+      ['a Reaction Item record', acceptedRecord(1, reactionInput(), 1000)],
+      ['a compacted key', { v: 1, kind: 'accepted', seq: 1, compact: 'key', key: slackInput().key, received_at: 1000, delivered_at: 1000 }],
+      ['an allocation', { v: 1, kind: 'accepted', seq: 1, compact: 'allocation' }],
+      ['a compacted reaction key', { v: 1, kind: 'accepted', seq: 1, compact: 'reaction-key', reaction_key: reactionInput().reaction_key, received_at: 1000, closed_at: 1000 }],
+    ] as [string, Record<string, unknown>][]).map(([label, base]): [string, Record<string, unknown>, unknown] => [`${label} marked true`, base, true]),
+  ]
+  test.each(markerRows)('quarantines %s by the existing unreadable-record policy instead of replaying it', async (_label, base, marker) => {
+    expect(isQueueRecord(base)).toBe(true)
+    const record = { ...base, queued_ack_reaction_off: marker }
+    expect(isQueueRecord(record)).toBe(false)
+    const line = JSON.stringify(record) + '\n'
+    expect(parseQueueRecord(line)).toBeUndefined()
+    seedQueue(dir, [line, { ...accepted(), seq: 2 }])
+    const q = await open(), findings = q.startupFindings()
+    expect(findings).toMatchObject([{ type: 'record-unreadable', key: 'alpha', line: 1, alert: true }])
+    const finding = findings[0]!
+    if (finding.type !== 'record-unreadable') throw new Error('expected marker quarantine')
+    expect(fs.readFileSync(finding.quarantinePath, 'utf8')).toBe(line)
+    expect(q.items('alpha').map(item => item.accepted.seq)).toEqual([2])
+    expect(q.openCount('alpha')).toBe(1)
+  })
+
+  test('a name-less Off acceptance, plain or held then released, is never adopted and never gains a queued mutation live, after replay or after compaction', async () => {
+    const clock = createFakeClock({ start: THREAD_TIME })
+    let q = await open({ now: clock.now })
+    expect((await q.accept('alpha', slackInput({ queued_ack_reaction_off: true }))).status).toBe('accepted')
+    const held = heldSlackInput(memoryHold(clock.now()), { queued_ack_reaction_off: true })
+    const stored = await q.acceptDecided('alpha', held.key, () => ({ store: held }), { channel: held.channel!, root: held.hold!.thread_ts })
+    if (stored.status !== 'accepted') throw new Error('held Off acceptance failed')
+    await q.resolveHolds('alpha', [{ seq: stored.item!.accepted.seq, outcome: 'released', at: clock.now() }])
+    const slack = makeStubSlack()
+    for (const stage of ['live', 'replay', 'compacted'] as const) {
+      if (stage === 'compacted') await q.compact('alpha')
+      if (stage !== 'live') { await q.stop(); q = await open({ now: clock.now }) }
+      const bytes = fs.readFileSync(queuePath(dir))
+      const queued = createQueuedAckCallback({ queue: q, reactionsInForce: namedLookup, clientFor: () => slack.web })
+      expect(q.items('alpha')).toHaveLength(2)
+      for (const item of q.items('alpha')) {
+        expect(item.accepted).toMatchObject({ source: 'slack', queued_ack_reaction_off: true })
+        expect(item.accepted.queued_ack_reaction).toBeUndefined()
+        expect(await q.rememberQueuedReaction('alpha', item.accepted.seq, 'custom_queue')).toBeUndefined()
+        await queued('alpha', item)
+      }
+      expect(q.openCount('alpha')).toBe(2)
+      expect(fs.readFileSync(queuePath(dir))).toEqual(bytes)
+      // Retained open work keeps its full records, marker included, in the same journal version. A reopen compacts
+      // as start-up does (src/delivery-queue.ts start), so after replay too the released hold is folded into
+      // `released_at`; the compact summaries (the allocation) never carry the marker.
+      const folded = stage !== 'live', full = readQueue(dir).filter(r => r.kind === 'accepted' && !('compact' in r))
+      expect(full).toMatchObject([{ v: 1, queued_ack_reaction_off: true },
+        { v: 1, queued_ack_reaction_off: true, ...(folded ? { released_at: clock.now() } : { hold: { on: 'memory' } }) }])
+      if (folded) expect(full[1]).not.toHaveProperty('hold')
+      expect(readQueue(dir).filter(r => r.kind === 'accepted' && 'compact' in r).map(r => 'queued_ack_reaction_off' in r || 'queued_ack_reaction' in r)).toEqual(folded ? [false] : [])
+    }
+    expect(slack.callLog).toEqual([])
+  })
+
+  test('an older record with neither field adopts nothing and gets no Queued Reaction while the current Queued Reaction is Off', async () => {
+    seedQueue(dir, [accepted()])
+    const q = await open(), slack = makeStubSlack(), item = q.item('alpha', 1)!, bytes = fs.readFileSync(queuePath(dir))
+    await createQueuedAckCallback({ queue: q, reactionsInForce: () => ({ queued_ack_reaction: false, ack_reaction: 'white_check_mark' }), clientFor: () => slack.web })('alpha', item)
+    expect(slack.callLog).toEqual([])
+    expect(q.item('alpha', 1)).toEqual(item)
+    expect(fs.readFileSync(queuePath(dir))).toEqual(bytes)
+  })
+
+  test("while one persona's adoption write is held, another persona adopts and adds its own name first; neither adds before its name is durable", async () => {
+    const hold = holdFirstRewriteWrite(path => path.includes(`${join('queue', 'alpha.jsonl')}.`), { armed: false })
+    seedQueue(dir, [accepted()]); seedQueue(dir, [accepted()], 'beta')
+    const q = await open({ fs: hold.fs }), clients = { alpha: makeStubSlack(), beta: makeStubSlack() }
+    const queued = createQueuedAckCallback({ queue: q, reactionsInForce: key => ({ queued_ack_reaction: `${key}_queue`, ack_reaction: 'white_check_mark' }),
+      clientFor: key => clients[key as keyof typeof clients].web })
+    const add = (name: string) => [{ channel: 'C0TEST001', timestamp: '1700000000.000001', name }]
+    hold.state.armed = true
+    const alpha = queued('alpha', q.item('alpha', 1)!)
+    await hold.reached()
+    await queued('beta', q.item('beta', 1)!)
+    expect(clients.beta.calls.reactionsAdd).toEqual(add('beta_queue'))
+    expect(clients.alpha.callLog).toEqual([])
+    expect(q.item('alpha', 1)!.accepted.queued_ack_reaction).toBeUndefined()
+    hold.gate.release()
+    await alpha
+    expect(clients.alpha.calls.reactionsAdd).toEqual(add('alpha_queue'))
+    expect(clients.beta.callLog).toHaveLength(1)
+    await q.stop()
+    const replay = await open()
+    expect(['alpha', 'beta'].map(key => replay.item(key, 1)!.accepted.queued_ack_reaction)).toEqual(['alpha_queue', 'beta_queue'])
   })
 })
 test('real file acceptance fsyncs file and new directory, enforces permissions and survives restart', async () => {

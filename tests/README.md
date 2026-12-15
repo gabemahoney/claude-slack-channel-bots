@@ -657,6 +657,7 @@ tests/
                                    # same-store stopped joint install of PACKAGE_TGZ + exact RC client/runtime;
                                    # own-value resumes/coverage, isolated missing-key refusal, confirmation-only
                                    # restoration and same-Conversation refused-time FIFO receipts; gate evidence records each RC run
+    test-77-fmk-persona-reactions.sh # per-persona reactions: alpha's false/false makes no reaction call; bravo's inherited queued then delivered reactions, cleared by its first correlated reply, on one shared message in strict and open mode and on its own DM
     lib/
       membership-load.sh           # selected strict/open fault group, fresh 100,000-join cases and unchanged per-case verdicts
       shared-channel-recovery.sh   # independent production-path setup, observations and cumulative recovery closure

@@ -13,13 +13,16 @@ import { describe, test, expect, beforeEach, afterEach, jest, spyOn } from 'bun:
 import { trackAck, consumeAck, claimReactAnswer, forgetPersonaAcks, _resetAckTracker, addDeliveryAck, EARLY_REPLY_EXPIRY_MS, createQueuedAckCallback, createDeliveryAckCallback } from '../src/ack-tracker.ts'
 import { DEFAULT_ACK_REACTION, DEFAULT_QUEUED_ACK_REACTION } from '../src/config.ts'
 import type { AcceptedInput, QueueItem } from '../src/delivery-queue.ts'
-import { slackInput } from './test-helpers/delivery-queue.ts'
+import type { ReactionsInForce } from '../src/persona-reactions.ts'
+import { memoryHold, slackInput } from './test-helpers/delivery-queue.ts'
 import { THREAD_ROOTS, THREAD_STAMP } from './test-helpers/thread-memory.ts'
 import { makeStubSlack } from './test-helpers/slack-stub.ts'
 import { createFakeClock, type FakeClock } from './test-helpers/fake-clock.ts'
 import { makeQueuedAckHarness, type QueuedAckHarness } from './test-helpers/queued-ack.ts'
 
 type Triple = [personaKey: string, channelId: string, messageTs: string]
+/** Both default reactions in force, for the stage callbacks' per-persona lookup. */
+const DEFAULT_REACTIONS = { queued_ack_reaction: DEFAULT_QUEUED_ACK_REACTION, ack_reaction: DEFAULT_ACK_REACTION }
 
 function threadAckItem(ts: string, overrides: Partial<AcceptedInput> = {}): QueueItem {
   return {
@@ -33,8 +36,8 @@ function threadAckItem(ts: string, overrides: Partial<AcceptedInput> = {}): Queu
 describe('joined thread reaction identity', () => {
   test('a root mention and its thread-selected reply keep separate queued and delivered reactions', async () => {
     const slack = makeStubSlack()
-    const queued = createQueuedAckCallback({ getReaction: () => DEFAULT_QUEUED_ACK_REACTION, clientFor: () => slack.web })
-    const delivered = createDeliveryAckCallback({ getReaction: () => DEFAULT_ACK_REACTION, clientFor: () => slack.web })
+    const queued = createQueuedAckCallback({ reactionsInForce: () => DEFAULT_REACTIONS, clientFor: () => slack.web })
+    const delivered = createDeliveryAckCallback({ reactionsInForce: () => DEFAULT_REACTIONS, clientFor: () => slack.web })
     const root = threadAckItem(THREAD_ROOTS.primary, { via: 'mention',
       thread_join: { thread_ts: THREAD_ROOTS.primary, stamp: { ...THREAD_STAMP }, at: 1000 } })
     const reply = threadAckItem(THREAD_ROOTS.secondary)
@@ -58,8 +61,8 @@ describe('joined thread reaction identity', () => {
 
   test('the same thread-selected reply is consumed independently for two joined personas', async () => {
     const stubs = { alpha: makeStubSlack(), beta: makeStubSlack() }
-    const queued = createQueuedAckCallback({ getReaction: () => DEFAULT_QUEUED_ACK_REACTION, clientFor: key => stubs[key as keyof typeof stubs].web })
-    const delivered = createDeliveryAckCallback({ getReaction: () => DEFAULT_ACK_REACTION, clientFor: key => stubs[key as keyof typeof stubs].web })
+    const queued = createQueuedAckCallback({ reactionsInForce: () => DEFAULT_REACTIONS, clientFor: key => stubs[key as keyof typeof stubs].web })
+    const delivered = createDeliveryAckCallback({ reactionsInForce: () => DEFAULT_REACTIONS, clientFor: key => stubs[key as keyof typeof stubs].web })
     const reply = threadAckItem(THREAD_ROOTS.secondary)
     const args = (name: string) => ({ channel: reply.accepted.channel!, timestamp: reply.accepted.ts, name })
     for (const key of ['alpha', 'beta']) {
@@ -415,5 +418,39 @@ describe('claimReactAnswer — the react claim', () => {
     if (kind === 'teardown') forgetPersonaAcks('A')
     else _resetAckTracker()
     expect([claimReactAnswer(...T, 'thumbsup'), claimReactAnswer(...sibling, 'thumbsup')]).toEqual([false, kind === 'teardown'])
+  })
+})
+
+// SR-3.8: the queued stage for an item that is no longer open adds its stored Queued Reaction only when the item was closed by
+// delivery alone, no reply or react answered it, and no Delivered Reaction was added or is being added: the entry records the
+// Delivered Reaction Off, or (no delivered stage yet) the stage is the final receipt's while Delivered is Off.
+describe('a queued stage for an item that is no longer open', () => {
+  const NAMED: ReactionsInForce = { queued_ack_reaction: 'other_queue', ack_reaction: DEFAULT_ACK_REACTION }
+  const OFF: ReactionsInForce = { ...NAMED, ack_reaction: false }
+  const item = (overrides: Partial<QueueItem> = {}): QueueItem => ({ ...threadAckItem('1700000000.000101'), ...overrides })
+  const hold = (state: 'unresolved' | 'released' | 'withdrawn') => ({ field: memoryHold(1000), kind: 'memory' as const, state, ...(state === 'unresolved' ? {} : { at: 1000 }) })
+  const ROWS: Array<{ case: string; item: QueueItem; reactions: ReactionsInForce; finalReceipt: boolean; before?: 'reply' | 'Off delivered stage' | 'named delivered stage'; added: boolean }> = [
+    { case: 'closed by delivery, reported with its final receipt while Delivered is Off', item: item({ delivered: true }), reactions: OFF, finalReceipt: true, added: true },
+    { case: 'closed by delivery after its hold was released, with its final receipt while Off', item: item({ delivered: true, hold: hold('released') }), reactions: OFF, finalReceipt: true, added: true },
+    { case: 'closed by delivery, retried after its Off delivered stage', item: item({ delivered: true }), reactions: OFF, finalReceipt: false, before: 'Off delivered stage', added: true },
+    { case: 'closed by delivery, reported without its final receipt and with no delivered stage', item: item({ delivered: true }), reactions: OFF, finalReceipt: false, added: false },
+    { case: 'closed by delivery, with its final receipt while Delivered is named', item: item({ delivered: true }), reactions: NAMED, finalReceipt: true, added: false },
+    { case: 'closed by delivery, retried after its named delivered stage though Delivered is now Off', item: item({ delivered: true }), reactions: OFF, finalReceipt: false, before: 'named delivered stage', added: false },
+    { case: 'closed by delivery, answered by a reply first', item: item({ delivered: true }), reactions: OFF, finalReceipt: true, before: 'reply', added: false },
+    { case: 'abandoned', item: item({ abandoned: { v: 1, kind: 'abandoned', seq: 1, at: 1000 } }), reactions: OFF, finalReceipt: true, added: false },
+    { case: 'withdrawn from its hold', item: item({ hold: hold('withdrawn') }), reactions: OFF, finalReceipt: true, added: false },
+    { case: 'still held', item: item({ hold: hold('unresolved') }), reactions: OFF, finalReceipt: true, added: false },
+  ]
+  test.each(ROWS)('an item $case: its stored Queued Reaction is added=$added', async ({ item: closed, reactions, finalReceipt, before, added }) => {
+    const slack = makeStubSlack(), deps = { reactionsInForce: () => reactions, clientFor: () => slack.web }
+    const { channel, ts } = closed.accepted, args = { channel: channel!, timestamp: ts, name: DEFAULT_QUEUED_ACK_REACTION }
+    if (before === 'reply') expect(consumeAck('alpha', channel!, ts)).toBe(false)
+    if (before === 'Off delivered stage') await createDeliveryAckCallback(deps)('alpha', closed)
+    if (before === 'named delivered stage') await createDeliveryAckCallback({ ...deps, reactionsInForce: () => NAMED })('alpha', closed)
+    const adds = slack.calls.reactionsAdd.length
+    await createQueuedAckCallback(deps)('alpha', closed, finalReceipt)
+    // Always the stored name, never the persona's current one.
+    expect(slack.calls.reactionsAdd.slice(adds)).toEqual(added ? [args] : [])
+    expect(slack.calls.reactionsRemove).toEqual(before === 'named delivered stage' ? [args] : [])
   })
 })

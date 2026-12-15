@@ -79,8 +79,10 @@ import {
   type Persona,
   type ConfiguredPersona,
   isSupportedPersona,
+  type PersonaReaction,
   type ReplySettings,
 } from './config.ts'
+import type { ReactionsInForce } from './persona-reactions.ts'
 import { channelDeliveryFor } from './delivery-decision.ts'
 import { chunkText, sanitizeFilename } from './lib.ts'
 import { renderPersonaRef } from './persona-identity.ts'
@@ -848,10 +850,19 @@ export interface SessionToolDeps {
   /** File exfiltration guard — throws when the file must not be sent */
   assertSendable: (filePath: string) => void
   /**
-   * The server-wide reply settings: reply chunking and the
-   * ack reaction name. Their start-time values; a reload does not change them.
+   * The server-wide reply chunking settings (`reply_chunk_limit` and
+   * `reply_chunk_mode`): their start-time values; a reload does not change
+   * them.
    */
   getReplySettings: () => ReplySettings
+  /**
+   * Persona `key`'s Reactions In Force (production: the shared per-persona
+   * lookup, `reactionsInForceOf` over the applied persona). A legacy tracked
+   * acknowledgement's removal uses its Delivered Reaction and makes no Slack
+   * call when that is Off. Undefined, or absent: the calling persona's own
+   * Effective `ack_reaction`.
+   */
+  reactionsInForce?(key: string): ReactionsInForce | undefined
   /** The current applied persona with this key, or undefined when there is none */
   getPersona: (key: string) => Persona | undefined
   /** The persona's validated Slack Web client, or undefined when it has none */
@@ -1677,8 +1688,17 @@ export function createSessionServer(
     }
   }
 
-  /** A legacy tracked ack's removal through the caller's client; `kept` (a react's emoji) is never removed. */
-  function legacyAckRemoval(web: WebClient, chatId: string, messageId: string, ackReaction: string | undefined, kept?: string): () => Promise<unknown> {
+  /** The calling persona's Delivered Reaction In Force: an emoji name, or `false` for Off. */
+  function deliveredReactionOf(persona: Persona): PersonaReaction {
+    return (deps.reactionsInForce?.(persona.key) ?? persona).ack_reaction
+  }
+
+  /**
+   * A legacy tracked ack's removal through the caller's client: the persona's
+   * Delivered Reaction In Force, with no Slack call when it is Off; `kept` (a
+   * react's emoji) is never removed.
+   */
+  function legacyAckRemoval(web: WebClient, chatId: string, messageId: string, ackReaction: PersonaReaction | undefined, kept?: string): () => Promise<unknown> {
     return async () => {
       if (ackReaction && ackReaction !== kept) await web.reactions.remove({ channel: chatId, timestamp: messageId, name: ackReaction })
     }
@@ -1689,9 +1709,9 @@ export function createSessionServer(
    * own ack reaction, so a held reaction call never delays the remaining
    * content or the tool result.
    */
-  function releaseAck(persona: Persona, web: WebClient, chatId: string, messageId: string, ackReaction: string | undefined): void {
+  function releaseAck(persona: Persona, web: WebClient, chatId: string, messageId: string): void {
     try {
-      void Promise.resolve(consumeAck(persona.key, chatId, messageId, legacyAckRemoval(web, chatId, messageId, ackReaction))).catch(() => {})
+      void Promise.resolve(consumeAck(persona.key, chatId, messageId, legacyAckRemoval(web, chatId, messageId, deliveredReactionOf(persona)))).catch(() => {})
     } catch { /* reaction cleanup cannot fail a successful tool call */ }
   }
 
@@ -1703,7 +1723,7 @@ export function createSessionServer(
    * change the tool result.
    */
   function claimReact(persona: Persona, web: WebClient, botUserId: string | undefined, chatId: string, messageId: string, emoji: string): void {
-    const removeLegacy = legacyAckRemoval(web, chatId, messageId, getReplySettings().ack_reaction, emoji)
+    const removeLegacy = legacyAckRemoval(web, chatId, messageId, deliveredReactionOf(persona), emoji)
     let alreadyHeld = true
     try {
       alreadyHeld = (deps.claimReactAnswer ?? claimReactAnswer)(persona.key, chatId, messageId, emoji, removeLegacy)
@@ -1768,7 +1788,7 @@ export function createSessionServer(
         const filesOnly = text === '' && hasFiles
         const chunks = filesOnly ? [] : chunkText(text, settings.reply_chunk_limit, settings.reply_chunk_mode)
         const clearAck = () => {
-          if (messageId) releaseAck(persona, web, chatId, messageId, settings.ack_reaction)
+          if (messageId) releaseAck(persona, web, chatId, messageId)
         }
 
         let lastTs = ''

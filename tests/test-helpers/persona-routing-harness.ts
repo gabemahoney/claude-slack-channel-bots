@@ -487,7 +487,7 @@ export interface RoutingHarnessOptions {
   onNotify?: Readonly<Record<string, NotifyHook>>
   /** Per-name stub options, merged over the leak marker. */
   stubOptions?: Readonly<Record<string, StubSlackOptions>>
-  /** The `ack_reaction` the reply settings source (`getReplySettings`) returns to the routing and `h.reply`; default none. */
+  /** The Delivered Reaction In Force `h.reply`'s legacy acknowledgement removal reads for every persona; default Off (no Slack call). */
   ackReaction?: string
   /** The archive DB the archive seam writes to; the seam is a no-op without one. */
   archiveDb?: Database
@@ -999,8 +999,12 @@ export function makeRoutingHarness(
     log,
     ownPosts,
   })
-  // The one reply settings source for the inbound ack step and `h.reply`, as server.ts.
-  const getReplySettings = (): ReplySettings => ({ ...replySettingsOf(null), ack_reaction: opts.ackReaction })
+  // `h.reply`'s chunking source and per-persona reaction lookup, as server.ts binds the tools'.
+  const getReplySettings = (): ReplySettings => replySettingsOf(null)
+  const reactionsInForce: NonNullable<SessionToolDeps['reactionsInForce']> = key => {
+    const persona = getPersona(key)
+    return persona && { queued_ack_reaction: persona.queued_ack_reaction, ack_reaction: opts.ackReaction ?? false }
+  }
 
   async function reply(name: string, args: Record<string, unknown>): Promise<void> {
     const { persona } = byName(name)
@@ -1009,6 +1013,7 @@ export function makeRoutingHarness(
       assertSendable: () => {},
       getReplySettings,
       getPersona,
+      reactionsInForce,
       clientFor: webClientFor,
       inboxDir: join(baseDir, 'inbox'),
       resolveUserName: async (_key, userId) => userId,

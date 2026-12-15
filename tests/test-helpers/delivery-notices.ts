@@ -45,7 +45,8 @@ export async function makeDeliveryNoticeHarness(options: {
   const h = makeNotifierHarness(config, { leakMarker: options.leakMarker, ownPosts: options.ownPosts, clock: options.clock })
   const rig = makeNoticeAlertsRig(h, { logDir: root, omitStderr: true })
   const logs: string[] = [], blocked: { key: string; rule: 'menu' | 'input' }[] = [], delivered: { key: string; item: QueueItem }[] = []
-  const queued: { key: string; item: QueueItem }[] = []
+  /** Each queued-stage call; `finalReceipt` is the reporting layer's third argument (true from final-delivery reporting). */
+  const queued: { key: string; item: QueueItem; finalReceipt?: boolean }[] = []
   const states = new Map(config.personas.map(p => [p.key, { up: true } as DeliveryReportState]))
   const queueIo = durableIo({ base: options.fs })
   h.clock.settleOn(queueIo)
@@ -54,7 +55,7 @@ export async function makeDeliveryNoticeHarness(options: {
     log: line => logs.push(line), notify: (key: string, text: string, noticeOptions?: PersonaNoticeOptions) => h.notifier.notify(key, text, noticeOptions),
     postOriginalNotice: createOriginalConversationPoster({ clientFor: key => asWebClient(h.stub(key).web), ownPosts: options.ownPosts }),
     delivered: (key, item) => { delivered.push({ key, item }) }, now: h.clock.now,
-    ...(options.holds || options.recordQueued ? { queued: (key: string, item: QueueItem) => { queued.push({ key, item }) } } : {}),
+    ...(options.holds || options.recordQueued ? { queued: (key: string, item: QueueItem, finalReceipt?: boolean) => { queued.push({ key, item, finalReceipt }) } } : {}),
   })
   const [alpha, beta] = config.personas.map(p => p.key) as [string, string]
   const unregisterReader = beforeDeliveryQueueClose(queue, () => reporting.stop?.())

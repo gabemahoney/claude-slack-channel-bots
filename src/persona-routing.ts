@@ -4,7 +4,6 @@
  * release; nothing before the ack waits on a post's outcome. */
 import {
   CHANNEL_ID_RE,
-  DEFAULT_QUEUED_ACK_REACTION,
   channelModeOf,
   type ChannelMode,
   type Persona,
@@ -62,6 +61,7 @@ import {
   type ReactionIntakePersona,
 } from './reaction-intake-diagnostics.ts'
 import { OWN_ROOT_CLOCK_SKEW_MS } from './delivery-constants.ts'
+import type { ReactionsInForce } from './persona-reactions.ts'
 import type { ThreadMemory, ThreadJoin, ThreadMemoryStampState } from './thread-memory.ts'
 import type { PostHoldResolver } from './post-holds.ts'
 import type { OwnPostJoins } from './own-post.ts'
@@ -147,7 +147,7 @@ export type BotToolReactionIntakeResult =
  * delay, and the `channel_mode` switch, read through
  * `channelModeOf` at each event.
  */
-export type PersonaRoutingConfig = Pick<PersonaConfig, 'personas' | 'session_restart_delay' | 'channel_mode'> & Partial<Pick<PersonaConfig, 'queued_ack_reaction'>>
+export type PersonaRoutingConfig = Pick<PersonaConfig, 'personas' | 'session_restart_delay' | 'channel_mode'>
 export interface RoutingThreadJoins extends Pick<ThreadMemory, 'hasSavedJoin' | 'clock' | 'addJoin' | 'saveJoins'> {
   stamp(key: string, channel: string): ThreadMemoryStampState | undefined
 }
@@ -218,6 +218,14 @@ export interface PersonaRoutingDeps {
   membership?: Pick<ChannelMembership, 'read' | 'hasUnresolved' | 'request'>
   /** The applied persona config, read at call time; null or undefined when there is none. */
   getPersonaConfig(): PersonaRoutingConfig | null | undefined
+  /**
+   * Persona P's Reactions In Force (production: the shared per-persona lookup,
+   * `reactionsInForceOf` over the applied persona), read by the intake
+   * decision that builds P's accepted Slack record, so the record keeps P's
+   * Queued Reaction name, or Off, as it was at acceptance. Undefined, or
+   * absent: P's own Effective `queued_ack_reaction`.
+   */
+  reactionsInForce?(key: string): ReactionsInForce | undefined
   /**
    * P's bot identity (bot user ID and bot ID; the placeholder identity in dry
    * run), or undefined when it is not known.
@@ -674,7 +682,7 @@ export function createPersonaRouting(deps: PersonaRoutingDeps): PersonaRouting {
       if (membership.kind === 'ineligible') return
       if (membership.kind === 'unresolved' || (run.provenance && !run.provenance.isCurrent())) { requestMembership(run, key); return }
     }
-    const input = acceptedInput(ev, slackKey, config, decision.via)
+    const input = acceptedInput(ev, slackKey, persona, decision.via)
     try {
       const result = await deps.queue.accept(key, input)
       if (result.status === 'failed') { run.storeFailed = true; return }
@@ -889,7 +897,7 @@ export function createPersonaRouting(deps: PersonaRoutingDeps): PersonaRouting {
     const membership = deps.membership?.read(key, slackKey.chat_id, mode)
     if (membership?.kind === 'ineligible') return selection
     if (membership?.kind === 'unresolved' || (provenance && !provenance.isCurrent())) return { ...selection, requestMembership: true }
-    selection.input = acceptedInput(ev, slackKey, config, decision.via)
+    selection.input = acceptedInput(ev, slackKey, persona, decision.via)
     const joins = deps.joins, root = ev['thread_ts'] === undefined ? ev['ts'] : ev['thread_ts']
     if (decision.action === 'hold') {
       const stamp = joins?.stamp(key, slackKey.chat_id)
@@ -936,7 +944,15 @@ export function createPersonaRouting(deps: PersonaRoutingDeps): PersonaRouting {
     log(formatPersonaDiagnostic({ class: PERSONA_THREAD_STAMP_UNDECIDED, name: persona.name, key: persona.key, index: persona.index, cause: threadStampUndecidedCause(slackKey.chat_id) }))
   }
 
-  function acceptedInput(ev: Record<string, unknown>, slackKey: SlackKey, config: PersonaRoutingConfig, via: string): AcceptedInput {
+  /**
+   * The receiving persona's accepted Slack record. It keeps that persona's
+   * Queued Reaction In Force as it is now, at the intake decision: the emoji
+   * name as `queued_ack_reaction`, or Off as `queued_ack_reaction_off` with no
+   * name. Nothing later (commit, preparation, a hold's release, replay)
+   * reads the setting again for this record.
+   */
+  function acceptedInput(ev: Record<string, unknown>, slackKey: SlackKey, persona: Persona, via: string): AcceptedInput {
+    const queued = (deps.reactionsInForce?.(persona.key) ?? persona).queued_ack_reaction
     const stringField = (field: string) => typeof ev[field] === 'string' ? ev[field] as string : undefined
     const profile = ev['bot_profile']
     const files = Array.isArray(ev['files']) ? ev['files'].filter(f => typeof f === 'object' && f !== null).map(f => ({
@@ -946,7 +962,7 @@ export function createPersonaRouting(deps: PersonaRoutingDeps): PersonaRouting {
     })) : undefined
     return {
       source: 'slack', key: slackKey, channel: slackKey.chat_id, ts: slackKey.ts,
-      queued_ack_reaction: config.queued_ack_reaction ?? DEFAULT_QUEUED_ACK_REACTION,
+      ...(queued === false ? { queued_ack_reaction_off: true as const } : { queued_ack_reaction: queued }),
       channel_type: stringField('channel_type'), thread_ts: stringField('thread_ts'), edited_ts: slackKey.edited_ts,
       user: stringField('user'), bot_id: stringField('bot_id'), username: stringField('username'),
       bot_profile_name: typeof profile === 'object' && profile !== null && 'name' in profile && typeof profile.name === 'string' ? profile.name : undefined,

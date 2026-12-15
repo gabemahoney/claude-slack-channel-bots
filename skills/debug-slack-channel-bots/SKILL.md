@@ -511,14 +511,14 @@ no recovery outcome. See [Message saved after retry](#message-saved-after-retry)
 - **Line:** `[slack] message-received: persona="<name>" (key=<key>) source=<source> chat_id="<chat>" ts="<ts>" sender_id="<sender>"`
 - **Meaning:** The item was durably stored and remains queued until all parts complete or an [operator durably abandons it](#abandoning-a-stuck-head). Typed completion uses transcript receipts; Busy Send uses each part's own completing agent-director Result. Abandonment is not a delivery receipt; a failed sibling store can still withhold the aggregate Slack envelope acknowledgement.
 - **Cause:** An incoming Slack message, injected message or scheduled fire was accepted. Injected sources show sender instead of chat_id.
-- **Fix:** No action is needed. Accepted Slack work requests `queued_ack_reaction` (default `beehive`); find the corresponding message-delivered line for durable completion. See [Acknowledgement reaction missing or stuck](#symptom-acknowledgement-reaction-missing-or-stuck) if feedback is absent.
+- **Fix:** No action is needed; the line means durable acceptance even when the persona's queued reaction is Off. Accepted Slack work otherwise gets that reaction (the persona's own name or the inherited `queued_ack_reaction`, default `beehive`); find the corresponding message-delivered line for durable completion, since neither a visible emoji nor its absence proves agent state or delivery. See [Acknowledgement reaction missing or stuck](#symptom-acknowledgement-reaction-missing-or-stuck) if feedback is absent.
 
 ### `message-delivered`
 
 - **Line:** `[slack] message-delivered: persona="<name>" (key=<key>) source=<source> chat_id="<chat>" ts="<ts>" sender_id="<sender>" at=<time> wait_ms=<ms>`
 - **Meaning:** All parts have durable delivery records, backed by transcript receipts for Typed or each part's own completing agent-director Result for Busy Send. Whole-item feedback follows those durable part completions. Typed can then advance; Busy Send successors may already be submitted.
 - **Cause:** Each part's transport-specific confirmation was durably recorded. A successful typing call or non-Final Busy Send Result alone does not produce this line.
-- **Fix:** No action is needed. For Slack work, this persona removes its original queued reaction before adding `ack_reaction` (default `spinthinking`), unless a tracked successful reply or reaction suppresses it. A failed queued removal can leave queued visible even after delivery; see [Acknowledgement reaction missing or stuck](#symptom-acknowledgement-reaction-missing-or-stuck).
+- **Fix:** No action is needed; the line is logged with the persona's delivered reaction Off too. For Slack work, this persona removes its original queued reaction before adding its delivered reaction (its own name or the inherited `ack_reaction`, default `spinthinking`), unless a tracked successful reply or reaction suppresses it; with the delivered reaction Off, the original queued reaction stays until the persona's first successful correlated `reply` or `react`. Neither a visible emoji nor its absence proves agent state or delivery, and a failed queued removal can leave queued visible even after delivery; see [Acknowledgement reaction missing or stuck](#symptom-acknowledgement-reaction-missing-or-stuck).
 
 ### `message-abandoned`
 
