@@ -3602,6 +3602,8 @@ export const IMAGE_ID_PATTERN = /^sha256:[0-9a-f]{64}$/
 export const CONTAINER_ID_PATTERN = /^[0-9a-f]{64}$/
 /** A build's own report of its image ID in `--progress=plain` output (BuildKit, the classic image store): `#<n> writing image sha256:<hex> done`; group 1 is the ID. */
 export const BUILD_IMAGE_ID_PATTERN = /\bwriting image (sha256:[0-9a-f]{64})\b/
+/** Containerd export targets: group 1 marks an index, group 2 is its digest; never a config or attestation. */
+const BUILD_EXPORTED_TARGET_PATTERN = /\bexporting manifest( list)? (sha256:[0-9a-f]{64})(?=\s|$)/
 /** The progress option of both builds: plain text lines, which reach the runner log and carry the image ID. */
 export const BUILD_PROGRESS_OPTION = '--progress=plain'
 /** The prefix of the runner-log line that holds a `docker run` argument list, as JSON, ahead of its spawn. */
@@ -4480,6 +4482,25 @@ function lastReportedImageId(text: string): string | null {
   return imageId
 }
 
+interface BuildExportTargets {
+  manifest: string | null
+  index: string | null
+}
+
+/** Shared by streamed and buffered progress, keeping the index distinct from its platform manifest. */
+function recordBuildExportTarget(targets: BuildExportTargets, line: string): void {
+  const match = BUILD_EXPORTED_TARGET_PATTERN.exec(line)
+  if (match?.[2] === undefined) return
+  if (match[1] === undefined) targets.manifest = match[2]
+  else targets.index = match[2]
+}
+
+/** Only used when no classic writing-image ID was reported. */
+function exportedBuildImageId(targets: BuildExportTargets, text: string): string | null {
+  for (const line of text.split('\n')) recordBuildExportTarget(targets, line)
+  return targets.index ?? targets.manifest
+}
+
 /** A build that could not be started. */
 function buildNotStarted(error: string): ImageBuild {
   return {
@@ -4493,7 +4514,8 @@ function buildNotStarted(error: string): ImageBuild {
 /**
  * Starts a build in a process group of its own. Each output line goes to the
  * log as it arrives (a log that throws loses only that line); the image ID is
- * the last one the build's own output reports. `end()` sends SIGKILL to the
+ * the last classic writing-image ID, otherwise the exported index or manifest
+ * target, from the build's own output. `end()` sends SIGKILL to the
  * whole group; a build that then exits without its image is `ended`. Once the
  * build has settled, `end()` sends nothing and answers `no-such-process`.
  */
@@ -4511,10 +4533,12 @@ function startImageBuild(
   }
   const { argv } = request
   let reportedId: string | null = null
+  const exportedTargets: BuildExportTargets = { manifest: null, index: null }
   let ended = false
   const onOutputLine = (line: string): void => {
     const match = BUILD_IMAGE_ID_PATTERN.exec(line)
     if (match?.[1] !== undefined) reportedId = match[1]
+    recordBuildExportTarget(exportedTargets, line)
     try {
       log(line)
     } catch {
@@ -4537,7 +4561,8 @@ function startImageBuild(
   }
   const result = settleDocker(child.result).then((done): ImageBuildResult => {
     settled = true
-    const imageId = reportedId ?? lastReportedImageId(`${dockerText(done.stdout)}\n${done.stderr}`)
+    const output = `${dockerText(done.stdout)}\n${done.stderr}`
+    const imageId = reportedId ?? lastReportedImageId(output) ?? exportedBuildImageId(exportedTargets, output)
     if (done.exitCode === 0 && imageId !== null) return { kind: 'built', imageId }
     if (ended) return { kind: 'ended', exitCode: done.exitCode }
     if (done.exitCode === 0) return { kind: 'failed', exitCode: 0, error: `${dockerOperationName(argv)}: its output reported no image ID` }

@@ -1606,7 +1606,10 @@ images.
 - **Pinning.** After admission, the runner builds the test image once, from
   `docker/Dockerfile.test` with the worktree as context, its output in the
   runner log, and pins it by the ID that build printed, never by a tag
-  lookup. Shards start from the pinned ID (the `image-drift` fault's shard
+  lookup. It uses the classic `writing image` ID when present; otherwise the
+  exported manifest-list digest, or the ordinary manifest digest when no list
+  is exported. Config and attestation export lines are ignored. Shards start
+  from the pinned ID (the `image-drift` fault's shard
   from the drift image), so a build or retag from any worktree meanwhile
   cannot change their image. The drift and retag images are built `FROM`
   the run's `-test` tag, since BuildKit does not accept an

@@ -5697,7 +5697,11 @@ image, operation, bounded single-line cause and an optional exit code through
 context only for base-source `BASE_RECORD_READ_FAILED` errors outside signed-in
 access. GitHub/npm exception text is not attached to base-read diagnostics.
 
-`scripts/ci-run.ts` prepares one pinned image and reserves the entire selected
+`scripts/ci-run.ts` pins the build's classic writing-image ID when present,
+otherwise its exported manifest-list digest, falling back to an ordinary
+manifest digest. Config and attestation export lines are ignored. Test and derived
+drift/retag builds share this selection for streamed and buffered progress.
+The runner prepares one pinned image and reserves the entire selected
 workload before starting two independent tracks. Track A starts ordinary
 shards without a Codex lease; Track B acquires the existing login lease,
 checks the login/model, survivors and image UID, then starts dedicated
