@@ -149,6 +149,7 @@ import {
   latchRecoveryReasonRowReads,
   latchRecoveryText,
   launchStartNotRecordedNoticeText,
+  resumeOutcomeUnobservedNoticeText,
   unusableNameNoticeText,
   type ConflictLatchCase,
   type LatchKind,
@@ -698,7 +699,10 @@ function unusableNameEntries(): NoticeEntry[] {
 
 /** the launch-start-not-recorded post. */
 function launchStartEntries(): NoticeEntry[] {
-  return [entry("launch-start-missing", 'launchStartNotRecordedNoticeText', 'the post', () => launchStartNotRecordedNoticeText(KEY))]
+  return [
+    entry("launch-start-missing", 'launchStartNotRecordedNoticeText', 'the post', () => launchStartNotRecordedNoticeText(KEY)),
+    entry('common', resumeOutcomeUnobservedNoticeText.name, 'uncertain resumed outcome', resumeOutcomeUnobservedNoticeText),
+  ]
 }
 
 /** the re-bound socket's `tmux-unavailable` onset and its (existing) all-clear. */
@@ -1329,6 +1333,7 @@ const GUARDED_IDS = ['common', 'routing', 'teardown', 'conflict', 'latch-recover
  * Each has a catalogue entry.
  */
 const NAMED_SLACK_NOTICES: readonly string[] = Object.freeze([
+  resumeOutcomeUnobservedNoticeText.name,
   'buildCoveredReconnectRefusedNotice',
   buildWedgeWarningText.name,
   'ONSET_TEMPLATES',

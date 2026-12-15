@@ -31,17 +31,31 @@ try {
     writeFileSync(file, '')
     const record = (event: string, fields: Record<string, unknown>) => appendFileSync(file, JSON.stringify({ at_ms: Date.now(), event, iteration, ...fields }) + '\n')
     let acceptedClass = 'not-submitted', lastAnswer: any = null, observer: ReturnType<typeof Bun.spawn> | undefined
-    async function ad(verb: string, args: string[] = []) {
-      const started = performance.now(), at = Date.now()
-      const child = Bun.spawn([binary!, verb, ...args], { stdout: 'pipe', stderr: 'pipe', timeout: 35_000 })
-      const [stdout, stderr, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited])
-      const completed = performance.now()
-      let answer: any
-      try { answer = JSON.parse(stdout) } catch { answer = null }
-      // Preserve reply bytes, including the final LF; parsed answer is only a convenience.
-      record('ad', { verb, args, started_at_ms: at, elapsed_ms: completed - started, code, stdout, stderr, answer })
-      if (code !== 0 || answer === null) throw new Error(`${verb} failed (exit ${code}); see verbatim reply`)
-      return { answer, completed }
+    async function ad(verb: string, args: string[] = [], deadline = Infinity) {
+      // Harness reads only, matching scenario.sh's ad_capture policy. Keep
+      // every attempt in evidence. Timed consumers pass their absolute
+      // deadline; expired replies are diagnostic only, never observations.
+      for (let attempt = 1; ; attempt++) {
+        const started = performance.now(), at = Date.now()
+        if (started >= deadline) return { answer: null, completed: started, late: true }
+        const child = Bun.spawn([binary!, verb, ...args], { stdout: 'pipe', stderr: 'pipe', timeout: 35_000 })
+        const [stdout, stderr, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited])
+        const completed = performance.now()
+        let answer: any
+        try { answer = JSON.parse(stdout) } catch { answer = null }
+        // Preserve reply bytes, including the final LF; parsed answer is only a convenience.
+        const late = completed > deadline
+        record('ad', { verb, args, started_at_ms: at, elapsed_ms: completed - started, code, stdout, stderr, answer, late })
+        if (late) return { answer: null, completed, late: true }
+        let errorName: unknown
+        try { errorName = JSON.parse(stderr).err_name } catch { /* Not a retryable envelope. */ }
+        if (code !== 0 && ['get', 'list', 'status'].includes(verb) && errorName === 'ErrStoreBusy' && attempt < 5) {
+          await Bun.sleep(Math.min(250, Math.max(0, deadline - completed)))
+          continue
+        }
+        if (code !== 0 || answer === null) throw new Error(`${verb} failed (exit ${code}); see verbatim reply`)
+        return { answer, completed }
+      }
     }
     const identity = ['--instance-id', instance]
     const watches = () => rows(join(stubDir!, 'stub-claude-watches.jsonl')).filter(r => r.instance_id === instance)
@@ -53,9 +67,14 @@ try {
       return watch
     }
     const records = (session: string) => rows(join(stubDir!, `stub-claude-hooks.${session}.jsonl`)).filter(r => r.instance_id === instance)
-    async function until(label: string, fn: () => Promise<any>) {
+    async function until(label: string, fn: (deadline: number) => Promise<any>) {
       const deadline = performance.now() + 30_000
-      do { const value = await fn(); if (value) return value; await Bun.sleep(50) } while (performance.now() < deadline)
+      do {
+        const value = await fn(deadline)
+        if (performance.now() > deadline) break
+        if (value) return value
+        await Bun.sleep(Math.min(50, Math.max(0, deadline - performance.now())))
+      } while (performance.now() < deadline)
       throw new Error(label)
     }
     async function killAndReconcile() {
@@ -89,8 +108,10 @@ try {
       writeFileSync(join(stubDir!, 'stub-claude-watch-delay-ms'), '0\n')
       await ad('spawn', [...identity, '--agent', 'claude', '--delivery', 'busy_send', '--cwd', work!,
         '--tmux-session-name', instance, '--no-pre-trust', '--relay-mode', 'on', '--label', 'tag_prompt=1'])
-      const initial = await until('stub never reported waiting/covered with a wake path', async () => {
-        const row = (await ad('get', identity)).answer, watch = watches().at(-1)
+      const initial = await until('stub never reported waiting/covered with a wake path', async deadline => {
+        const reply = await ad('get', identity, deadline)
+        if (reply.late) return false
+        const row = reply.answer, watch = watches().at(-1)
         return row.state === 'waiting' && row.busy_send === 'covered' && row.session_id && watch?.session_id === row.session_id && watch
       })
       checkWatch(initial, 0)
@@ -98,8 +119,10 @@ try {
       const seed = `test-73 foreground turn ${iteration} ${randomUUID()}`
       await ad('send-keys', [...identity, '--text', seed, '--send-mode', 'wait_turn', '--confirmed-delivery=true',
         '--caller-uuid', caller, '--delivery-request-id', `t73-seed/${randomUUID()}`])
-      await until('seed never entered its busy turn', async () => {
-        const row = (await ad('get', identity)).answer
+      await until('seed never entered its busy turn', async deadline => {
+        const reply = await ad('get', identity, deadline)
+        if (reply.late) return false
+        const row = reply.answer
         const submissions = records(session).filter(r => r.command === 'submitted' && r.text_hash === hash(seed))
         return row.state === 'working' && proof.isConsumedKillResumeTake(submissions, { pid: initial.pid, session })
       })
@@ -127,34 +150,53 @@ try {
       let launch: { pid: number; token: string; session: string } | undefined, newWatch: any, receipted = false
       const takes = () => records(session).filter(r => r.command === 'submitted' && r.text_hash === textHash)
       async function observe(origin: number, duration: number, phase: string) {
+        const deadline = origin + duration
+        let answer: any = null, observedTakes: any[] = [], changes: any[] = []
         for (let sample = 0; sample <= duration / proof.KILL_RESUME_POLL_MS; sample++) {
-          await sleepUntil(origin + sample * proof.KILL_RESUME_POLL_MS)
-          lastAnswer = (await ad('get-delivery', ['--caller-uuid', caller, '--delivery-request-id', request])).answer
-          newWatch ??= watches().find(r => r.pid !== initial.pid)
-          if (newWatch) {
+          const at = origin + sample * proof.KILL_RESUME_POLL_MS
+          if (at >= deadline) break
+          await sleepUntil(at)
+          if (performance.now() >= deadline) break
+          const delivery = await ad('get-delivery', ['--caller-uuid', caller, '--delivery-request-id', request], deadline)
+          if (delivery.late) break
+          const watch = newWatch ?? watches().find(r => r.pid !== initial.pid)
+          let observedLaunch = launch
+          if (watch) {
+            const newWatch = watch // validate the candidate before publishing it
             checkWatch(newWatch, delay)
             if (newWatch.session_id !== session || newWatch.path === initial.path
               || !resolve(newWatch.path).startsWith(join(process.env.HOME!, '.config/agent-director/launch') + '/')) throw new Error('resume did not own a new same-session wake path')
-            if (!launch) {
-              const row = (await ad('get', identity)).answer
+            if (!observedLaunch) {
+              const reply = await ad('get', identity, deadline)
+              if (reply.late) break
+              const row = reply.answer
               if (['waiting', 'working'].includes(row.state) && row.session_id === session && row.busy_send === 'covered') {
-                launch = { pid: newWatch.pid, token: basename(dirname(newWatch.path)), session }
-                record('new-launch-reported', { ...launch, watch: newWatch, row })
+                observedLaunch = { pid: newWatch.pid, token: basename(dirname(newWatch.path)), session }
+                record('new-launch-reported', { ...observedLaunch, watch: newWatch, row })
               }
             }
           }
           const currentTakes = takes()
+          const currentChanges = rows(statFile).filter(r => r.path === watch?.path && r.event === 'mtime-change')
+          if (performance.now() > deadline) { record('late-sample', { phase, sample }); break }
+          // Publish only a whole in-window sample. The final verdict uses
+          // these frozen arrays, never a fresh read after the window closes.
+          launch = observedLaunch; newWatch = watch
+          answer = lastAnswer = delivery.answer; observedTakes = currentTakes; changes = currentChanges
           record('take-in', { phase, sample, takes: currentTakes, consumed: proof.isConsumedKillResumeTake(currentTakes, launch) })
           if (!receipted && proof.isConsumedKillResumeTake(currentTakes, launch)) {
             appendFileSync(control, `receipt:${textHash}\n`); receipted = true
           }
           if (observer!.exitCode !== null) throw new Error('stat observer ended before observation window')
         }
+        // Never begin diagnostic force early merely because the last
+        // scheduled in-window sample has completed.
+        await sleepUntil(deadline)
+        return { answer, takes: observedTakes, changes, launch, watch: newWatch }
       }
-      await observe(resumed.completed, proof.KILL_RESUME_OBSERVE_MS, 'before-force')
-      const beforeForceAnswer = lastAnswer, beforeForceTakes = takes()
-      const changes = rows(statFile).filter(r => r.path === newWatch?.path && r.event === 'mtime-change')
-      const classification = proof.classifyKillResume(beforeForceAnswer, beforeForceTakes, launch, changes, newWatch?.watch_registered_ms)
+      const before = await observe(resumed.completed, proof.KILL_RESUME_OBSERVE_MS, 'before-force')
+      const beforeForceAnswer = before.answer, beforeForceTakes = before.takes, changes = before.changes
+      const classification = proof.classifyKillResume(beforeForceAnswer, beforeForceTakes, before.launch, changes, before.watch?.watch_registered_ms)
       // Force is diagnostic only. It can never repair the original verdict.
       failed ||= classification !== 'delivered-new-launch'
       record('classification-before-force', { classification, answer: beforeForceAnswer, takes: beforeForceTakes,
@@ -162,13 +204,14 @@ try {
         watch: newWatch, wake_mtime_changes: changes, class: beforeForceAnswer?.result?.class,
         reason: beforeForceAnswer?.result?.reason, wait_reason: beforeForceAnswer?.result?.wait?.reason })
       let force: any = null
+      let postForceTakes = beforeForceTakes
       if (beforeForceAnswer?.lookup === 'found' && beforeForceAnswer.result?.final === false) {
         const at = Date.now()
         force = await client.forceDelivery({ instance_id: instance }) // Once, RC client; no send/new pair.
         record('force-delivery', { started_at_ms: at, answer: force, json: JSON.stringify(force) })
-        await observe(performance.now(), proof.KILL_RESUME_FORCE_OBSERVE_MS, 'after-force')
+        const after = await observe(performance.now(), proof.KILL_RESUME_FORCE_OBSERVE_MS, 'after-force')
+        postForceTakes = after.takes; lastAnswer = after.answer
       }
-      const postForceTakes = takes()
       record('post-force', { force_result: force, answer: lastAnswer, takes: postForceTakes,
         consumed: proof.isConsumedKillResumeTake(postForceTakes, launch) })
       writeFileSync(stop, '')
@@ -177,7 +220,7 @@ try {
       await killAndReconcile()
       const detail = { class: beforeForceAnswer?.result?.class, reason: beforeForceAnswer?.result?.reason,
         wait_reason: beforeForceAnswer?.result?.wait?.reason, launch, watch_route: newWatch?.route,
-        pre_force_consumed: proof.isConsumedKillResumeTake(beforeForceTakes, launch),
+        pre_force_consumed: proof.isConsumedKillResumeTake(beforeForceTakes, before.launch),
         post_force_consumed: proof.isConsumedKillResumeTake(postForceTakes, launch) }
       appendFileSync(summary, [iteration, delay, proof.KILL_RESUME_KILL_OFFSET_MS, actualKillOffset, acceptedClass,
         classification, JSON.stringify(beforeForceAnswer), newWatch?.hook_start_ms ?? '', newWatch?.hook_exit_ms ?? '',

@@ -146,6 +146,8 @@ import {
   readPersonaOwnPane,
   readAndStepPendingRow,
   readPersonaRowState,
+  requestResumeConnectionRead,
+  markResumeIntentionallyStopped,
   reconcileOrphans,
   retryPendingRowStep,
   runPendingRowRuleAtRetry,
@@ -416,6 +418,7 @@ import {
   serverPortWriteFailedLine,
   writeServerPortRecord,
 } from './clear-latch.ts'
+import { handleNamedRestart, NAMED_RESTART_ROUTE } from './clean-restart-intent.ts'
 import { handleTestMcpDrop, TEST_MCP_DROP_ROUTE, TEST_MCP_DROP_START_LINE } from './test-mcp-drop.ts'
 import { createCronScheduler, type CronScheduler } from './cron-scheduler.ts'
 import { repointLogging } from './logging.ts'
@@ -1084,6 +1087,11 @@ const pendingSessionCloseDeps: ClosePendingSessionDeps<WebStandardStreamableHTTP
   stopKeepAlive: stopSseKeepAlive,
 }
 
+/** The argument is a redacted thrown-value description. Pure. */
+export function resumeObservationRequestFailedLine(key: string, failure: string): string {
+  return `[slack] requesting a resumed-launch observation for persona=${key} failed: ${failure}`
+}
+
 export interface HandleInitializedDeps {
   /** Applied configuration and authority facts, read where the initialization flow needs them. */
   getPersonas(): readonly ConfiguredPersona[]
@@ -1106,6 +1114,7 @@ export interface HandleInitializedDeps {
   completePendingSessionMapping?: typeof completePendingSessionMapping
   refusePendingSessionMapping?: typeof refusePendingSessionMapping
   cancelRestartTimer?: typeof cancelRestartTimer
+  requestResumeConnectionRead?: typeof requestResumeConnectionRead
   log(...values: unknown[]): void
 }
 
@@ -1122,6 +1131,7 @@ export function _buildHandleInitialized(
   const completeMapping = deps.completePendingSessionMapping ?? completePendingSessionMapping
   const refuseMapping = deps.refusePendingSessionMapping ?? refusePendingSessionMapping
   const cancelRestart = deps.cancelRestartTimer ?? cancelRestartTimer
+  const observeResume = deps.requestResumeConnectionRead ?? requestResumeConnectionRead
   return async (pendingId, server) => {
     const pendingEntry = deps.getPendingSession(pendingId)
     if (!pendingEntry) {
@@ -1184,6 +1194,12 @@ export function _buildHandleInitialized(
       cancelRestart(persona.key, { reason: 'session-connected' })
       if (!completeMapping(pendingEntry, entry)) return
       committed = true
+      try {
+        observeResume(persona.key, () => !deps.isShuttingDown() &&
+          deps.getIncarnation(persona.key) === incarnation && !deps.isRetiring(persona.key))
+      } catch (err) {
+        deps.log(resumeObservationRequestFailedLine(persona.key, describeThrownValue(err)))
+      }
 
       if (existingSession) {
         deps.log(`[slack] Session replaced existing connection for persona ${ref}`)
@@ -1223,6 +1239,7 @@ const handleInitialized = _buildHandleInitialized({
   completePendingSessionMapping,
   refusePendingSessionMapping,
   cancelRestartTimer,
+  requestResumeConnectionRead,
   log: (...values) => console.error(...values),
 })
 
@@ -4527,6 +4544,14 @@ export async function main(): Promise<void> {
         return handleClearLatch(req, server.requestIP(req)?.address, {
           getPersonaConfig: () => personaConfig,
           clearByHand,
+        })
+      }
+
+      if (url.pathname === NAMED_RESTART_ROUTE) {
+        return handleNamedRestart(req, server.requestIP(req)?.address, {
+          getPersonaConfig: () => personaConfig,
+          isShuttingDown: () => shuttingDown,
+          markIntentionallyStopped: markResumeIntentionallyStopped,
         })
       }
 

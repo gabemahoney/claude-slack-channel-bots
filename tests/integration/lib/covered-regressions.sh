@@ -271,7 +271,7 @@ covered_regression_setup() {
     wait_until 90 'covered native setup did not report waiting/covered' covered_regression_ready
     wait_for_log "$(session_connected_match "${COV_NAME}")" 60 'covered native route did not connect'
     wait_membership_complete "${COV_NAME}"
-    covered_lifecycle_snapshot "${COV_ID}" "${COV_DIR}/before.json" "${SERVER_PID}"
+    covered_lifecycle_snapshot "${COV_ID}" "${COV_DIR}/before.json" "${SERVER_PID}" || fail "covered lifecycle snapshot: ${COVERED_LIFECYCLE_FAILURE:-unavailable}"
     COV_SESSION="$(jq -r .session_id "${COV_DIR}/before.json")"
     COV_NATIVE_SESSION="$(jq -r .tmux_session_name "${COV_DIR}/before.json")"
     if [[ "${case_name}" == teardown || "${case_name}" == abandon ]]; then
@@ -280,7 +280,7 @@ covered_regression_setup() {
     if [[ "${peer}" != none ]]; then
         wait_for_log "$(session_connected_match "${COV_PEER_NAME}")" 60 'covered regression peer did not connect'
         wait_membership_complete "${COV_PEER_NAME}"
-        covered_lifecycle_row_snapshot "${COV_PEER_ID}" "${COV_DIR}/peer-before.json" || fail 'peer verified launch identity unavailable'
+        covered_lifecycle_row_snapshot "${COV_PEER_ID}" "${COV_DIR}/peer-before.json" || fail "covered lifecycle row snapshot: ${COVERED_LIFECYCLE_FAILURE:-unavailable}"
     fi
 }
 
@@ -288,11 +288,11 @@ covered_regression_reconnect() {
     require_ci_image covered_regression_reconnect
     require_scenario_home covered_regression_reconnect
     stop_server
-    covered_lifecycle_snapshot "${COV_ID}" "${COV_DIR}/before.json" "${SERVER_PID}"
+    covered_lifecycle_snapshot "${COV_ID}" "${COV_DIR}/before.json" "${SERVER_PID}" || fail "covered lifecycle snapshot: ${COVERED_LIFECYCLE_FAILURE:-unavailable}"
     covered_regression_start
     wait_for_count "$(session_connected_match "${COV_NAME}")" 2 90 'covered reconnect has no new route'
     wait_until 60 'covered reconnect did not return waiting' covered_regression_ready
-    covered_lifecycle_snapshot "${COV_ID}" "${COV_DIR}/after.json" "${SERVER_PID}"
+    covered_lifecycle_snapshot "${COV_ID}" "${COV_DIR}/after.json" "${SERVER_PID}" || fail "covered lifecycle snapshot: ${COVERED_LIFECYCLE_FAILURE:-unavailable}"
     covered_lifecycle_assert "${COV_KEY}" "${COV_DIR}/before.json" "${COV_DIR}/after.json"
 }
 
@@ -383,7 +383,7 @@ covered_regression_teardown() {
             [[ -n "${SERVER_PID}" && "${SERVER_PID}" != "${pid}" ]] && pid_alive "${SERVER_PID}" || fail 'failed covered clean_restart did not restart after AD answered'
             printf '%s\n' "${SERVER_PID}" >> "${COV_DIR}/server"
             wait_until 60 'healthy covered peer did not return' covered_regression_ready "${COV_PEER_ID}"
-            covered_lifecycle_row_snapshot "${COV_PEER_ID}" "${COV_DIR}/row.json" || fail 'healthy peer has no verified process identity'
+            covered_lifecycle_row_snapshot "${COV_PEER_ID}" "${COV_DIR}/row.json" || fail "covered lifecycle row snapshot: ${COVERED_LIFECYCLE_FAILURE:-unavailable}"
             jq -e --argjson old "${peer_before}" '.session_id==$old.session_id and
               .fixture_process_identity.pid!=$old.fixture_process_identity.pid and .busy_send=="covered"' "${COV_DIR}/row.json" > /dev/null || fail 'healthy peer lost its Conversation/resume'
             [[ "$(ad_cscb_calls "${COV_PEER_ID}" "${call_mark}" - | awk -F '\t' '$4=="resume" && $6 ~ /--delivery busy_send/ {n++} END {print n+0}')" == 1 ]] || fail 'healthy peer lacks its explicit covered resume'
@@ -440,7 +440,7 @@ covered_regression_latch() {
     [[ "${back}" == null ]] || fail 'covered note identity was not restored from its fixture state'
     wait_for_count "$(session_connected_match "${COV_NAME}")" 2 90 'covered clear did not reconnect'
     wait_until 60 'covered cleared row did not return waiting/covered' covered_regression_ready
-    covered_lifecycle_snapshot "${COV_ID}" "${COV_DIR}/after.json" "${SERVER_PID}"
+    covered_lifecycle_snapshot "${COV_ID}" "${COV_DIR}/after.json" "${SERVER_PID}" || fail "covered lifecycle snapshot: ${COVERED_LIFECYCLE_FAILURE:-unavailable}"
     covered_lifecycle_assert "${COV_KEY}" "${COV_DIR}/before.json" "${COV_DIR}/after.json"
     stop_server --stop-bots
 }
@@ -450,7 +450,7 @@ covered_regression_rename() {
     require_scenario_home covered_regression_rename
     covered_regression_setup rename typed
     stop_server
-    covered_lifecycle_snapshot "${COV_ID}" "${COV_DIR}/before.json" "${SERVER_PID}"
+    covered_lifecycle_snapshot "${COV_ID}" "${COV_DIR}/before.json" "${SERVER_PID}" || fail "covered lifecycle snapshot: ${COVERED_LIFECYCLE_FAILURE:-unavailable}"
     local renamed="${SCENARIO_TAG}covered-renamed" unrelated="${SCENARIO_TAG}covered-unrelated" identity current mark calls latch_head relatch_head clear_head round_line
     "${SCENARIO_REAL_TMUX}" rename-session -t "=${COV_NATIVE_SESSION}" "${renamed}"
     "${SCENARIO_REAL_TMUX}" new-session -d -s "${unrelated}" cat
@@ -492,7 +492,7 @@ covered_regression_rename() {
         covered_regression_rename_recovered
     fi
     wait_for_count "$(session_connected_match "${COV_PEER_NAME}")" 2 60 'covered rename peer did not keep serving'
-    covered_lifecycle_row_snapshot "${COV_PEER_ID}" "${COV_DIR}/peer-after.json" || fail 'covered rename peer identity is unverified'
+    covered_lifecycle_row_snapshot "${COV_PEER_ID}" "${COV_DIR}/peer-after.json" || fail "covered lifecycle row snapshot: ${COVERED_LIFECYCLE_FAILURE:-unavailable}"
     jq -e --slurpfile old "${COV_DIR}/peer-before.json" \
         '.session_id==$old[0].session_id and .fixture_process_identity==$old[0].fixture_process_identity and
           .tmux_session_name==$old[0].tmux_session_name and .state=="waiting" and .busy_send=="not_covered"' "${COV_DIR}/peer-after.json" > /dev/null || fail 'covered rename replaced its healthy retained-worker sibling'
@@ -507,7 +507,7 @@ covered_regression_rename() {
 covered_regression_rename_recovered() {
     wait_until 60 'covered renamed row did not return covered/waiting' covered_regression_ready
     wait_for_count "$(session_connected_match "${COV_NAME}")" 2 90 'covered renamed recovery lacks its own MCP connection'
-    covered_lifecycle_snapshot "${COV_ID}" "${COV_DIR}/after.json" "${SERVER_PID}"
+    covered_lifecycle_snapshot "${COV_ID}" "${COV_DIR}/after.json" "${SERVER_PID}" || fail "covered lifecycle snapshot: ${COVERED_LIFECYCLE_FAILURE:-unavailable}"
     covered_lifecycle_assert "${COV_KEY}" "${COV_DIR}/before.json" "${COV_DIR}/after.json"
 }
 

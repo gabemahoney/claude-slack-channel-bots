@@ -122,7 +122,9 @@ import type { FullModeRetryDeps, RetryRunGateDeps, UnavailableRetryController, U
 import { ownRowRetryReadGoes, runWithOwnRowRecoveryScope } from '../src/unavailable-retry.ts'
 import type { QueueAcceptResult, ReactionKey } from '../src/delivery-queue.ts'
 import { makeStubCallLog } from './test-helpers/agent-director-stub.ts'
-import { assertNoLeak, writtenFile } from './test-helpers/credentials.ts'
+import { assertNoLeak, writtenFile, sentinelInMessage } from './test-helpers/credentials.ts'
+import { resumeObservationRequestFailedLine } from '../src/server.ts'
+import { describeThrownValue } from '../src/persona-connection-errors.ts'
 import { makeEngineHarness, type EngineHarness } from './test-helpers/delivery-engine.ts'
 import { inputBinding, makeInputHoldFixture } from './test-helpers/ad-input-holds.ts'
 import { buildAdInputHoldNotice } from '../src/ad-input-notices.ts'
@@ -5968,6 +5970,8 @@ describe('server.ts refuses service to a persona that is not up', () => {
       expect(binding.get(name)).toBe(name)
       expect(importSource(SERVER_CODE, name)).toBe(name === 'cancelRestartTimer' ? './restart.ts' : './registry.ts')
     }
+    expect(binding.get('requestResumeConnectionRead')).toBe('requestResumeConnectionRead')
+    expect(importSource(SERVER_CODE, 'requestResumeConnectionRead')).toBe('./session-manager.ts')
   })
 
   /** The top-level arguments of every `closePendingSession(…)` call in `code`, in order. */
@@ -6028,6 +6032,7 @@ describe('server.ts refuses service to a persona that is not up', () => {
       const effects: string[] = [], cleanup: string[] = []
       const registrations: Parameters<HandleInitializedDeps['registerSession']>[] = []
       const cancellations: Parameters<NonNullable<HandleInitializedDeps['cancelRestartTimer']>>[] = []
+      const resumeReads: Parameters<NonNullable<HandleInitializedDeps['requestResumeConnectionRead']>>[] = []
       const rootsCalls: unknown[] = [], admissionCalls: unknown[][] = []
       const closeEntered = Promise.withResolvers<void>(), closeRelease = Promise.withResolvers<void>()
       releases.push(() => closeRelease.resolve())
@@ -6093,6 +6098,7 @@ describe('server.ts refuses service to a persona that is not up', () => {
         forgetNotConnectedEpisode: () => { effects.push('forget') },
         registerMcpSessionId: (...args) => { effects.push('http-index'); initializationRegistry.registerMcpSessionId(...args) },
         cancelRestartTimer: (...args) => { effects.push('cancel'); cancellations.push(args); return false },
+        requestResumeConnectionRead: (...args) => { effects.push('resume-read'); resumeReads.push(args) },
         completePendingSessionMapping: (...args) => { effects.push('complete'); return initializationRegistry.completePendingSessionMapping(...args) },
         refusePendingSessionMapping: entry => {
           expect(entry).toBe(pending)
@@ -6111,7 +6117,7 @@ describe('server.ts refuses service to a persona that is not up', () => {
         work.push(result)
         return result
       }
-      return { config, persona: persona!, neighbour: neighbour!, lives, retiring, effects, cleanup, registrations,
+      return { config, persona: persona!, neighbour: neighbour!, lives, retiring, effects, cleanup, registrations, resumeReads,
         cancellations, rootsCalls, admissionCalls, existing, pending, stub, transport, server, deps,
         closeEntered: closeEntered.promise, releaseClose: () => closeRelease.resolve(), settled: () => settled, start }
     }
@@ -6233,7 +6239,10 @@ describe('server.ts refuses service to a persona that is not up', () => {
     test('a successful guard carries exactly the matched incarnation through registration, HTTP index, cancellation and completion, without refusal or close', async () => {
       const h = fixture()
       expect(await h.start()).toBeUndefined()
-      expect(h.effects).toEqual(['register', 'forget', 'http-index', 'cancel', 'complete'])
+      expect(h.effects).toEqual(['register', 'forget', 'http-index', 'cancel', 'complete', 'resume-read'])
+      expect(h.resumeReads).toHaveLength(1)
+      expect(h.resumeReads[0]![0]).toBe(h.persona.key)
+      expect(h.resumeReads[0]![1]!()).toBe(true)
       expect(h.registrations).toEqual([[h.persona.working_directory, h.persona.key, h.pending.pendingId, undefined, h.lives.get(h.persona.key)]])
       expect(h.cancellations).toEqual([[h.persona.key, { reason: 'session-connected' }]])
       expect(h.admissionCalls).toEqual([[h.persona.working_directory, h.config.personas]])
@@ -6246,6 +6255,29 @@ describe('server.ts refuses service to a persona that is not up', () => {
       expect(initializationRegistry.resolveTransportForRequest(new Request('http://localhost/mcp', {
         headers: { 'mcp-session-id': h.pending.pendingId },
       }))).toBe(h.stub)
+    })
+
+    test.each(['shutdown', 'replaced', 'retiring'] as const)('the requested resume read loses its authority when the persona is %s', async change => {
+      const h = fixture()
+      await h.start()
+      const current = h.resumeReads[0]![1]!
+      expect(current()).toBe(true)
+      if (change === 'shutdown') h.deps.isShuttingDown = () => true
+      else if (change === 'replaced') h.lives.set(h.persona.key, 'new-incarnation')
+      else h.retiring.add(h.persona.key)
+      expect(current()).toBe(false)
+    })
+
+    test('a failed resume-observation request cannot undo a completed mapping', async () => {
+      const h = fixture()
+      const failure = new Error(sentinelInMessage('observation failed'))
+      h.deps.requestResumeConnectionRead = () => { throw failure }
+      expect(await h.start()).toBeUndefined()
+      expect(initializationRegistry.getSessionByPersona(h.persona.key)).toBe(h.stub)
+      expect(h.stub.connected).toBe(true)
+      expect(h.cleanup).toEqual([])
+      expect(logs).toContainEqual([resumeObservationRequestFailedLine(h.persona.key, describeThrownValue(failure))])
+      assertNoLeak(logs)
     })
 
     test('an entry absent before initialization performs no admission, promotion, cancellation or close', async () => {

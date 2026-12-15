@@ -698,6 +698,7 @@ import {
   CONFLICT_NOTICE_HUMAN_ONLY_LINE,
   LATCH_CASE_NOT_THIS_LAUNCH,
   LATCH_CASE_OWN_ID,
+  LATCH_CASE_RESUME_OUTCOME_UNOBSERVED,
   LATCH_ROW_STATE_KIND_NO_ROW,
   LATCH_ROW_STATE_KIND_READ,
   LATCH_ROW_STATE_KIND_UNREADABLE,
@@ -1545,6 +1546,7 @@ interface LatchGateReading {
  * Logs nothing (the gate logs one line); never throws.
  */
 function latchGateReadingOf(key: string): LatchGateReading | undefined {
+  if (resumeOutcomeHolds.has(key)) return { latchCase: LATCH_CASE_RESUME_OUTCOME_UNOBSERVED }
   const latch = conflictLatch
   if (latch === undefined) return undefined
   let latched: boolean
@@ -9337,7 +9339,8 @@ async function resumeOrFreshSpawn(
   // Nothing is deleted. A reuse that does not succeed leaves the run as it
   // is, so the next attempt makes the reuse again, not a resume.
   const endedInARow = resumesEndedUnreported.get(key) ?? 0
-  if (endedInARow >= UNREPORTED_RESUME_FALLBACK_AFTER) {
+  if (resumeOutcomeHolds.has(key)) return { key, action: 'latched' }
+  if (endedInARow >= UNREPORTED_RESUME_FALLBACK_AFTER && (resumesEndedAmbiguous.get(key) ?? 0) === 0) {
     console.error(unreportedResumeFallbackLine(ref, endedInARow))
     return reuseFinishedRow(run, UNREPORTED_RESUME_REUSE_WHAT, () =>
       reuseSpawnForPersona(persona, config, { isStartup, lastRead, retiredAtStart: run.retiredAtStart }),
@@ -9532,10 +9535,14 @@ interface ResumeSite<R> {
 async function resumeAtSite<R>(site: ResumeSite<R>): Promise<SpawnPersonaResult | R> {
   const { persona, isStartup, ref, lastRead, head } = site
   const { key } = persona
+  const connectionObservation: ResumeConnectionObservation = {}
   try {
-    const launched: ResumeResult = await launchPrepared(persona, ref, 'resume', (client) =>
-      callWithBusySendTiming(key, () => client.resume(buildCurrentResumeParams(key)), 'resume'),
-    )
+    const launched: ResumeResult = await launchPrepared(persona, ref, 'resume', (client) => {
+      // An admitted connection may arrive before AD's resume reply. It only
+      // requests a later read, associated with this actual call, never state.
+      resumeConnectionObservations.set(key, connectionObservation)
+      return callWithBusySendTiming(key, () => client.resume(buildCurrentResumeParams(key)), 'resume')
+    })
     console.error(`${head} resumed ${ref}`)
     // a latch re-check's retry that was not refused clears the
     clearLatchBeforeOutcome(key)
@@ -9543,8 +9550,15 @@ async function resumeAtSite<R>(site: ResumeSite<R>): Promise<SpawnPersonaResult 
     // reads `pending` from the resume until its session reports in (HO C5),
     // spawn.
     afterLaunchSucceeded(key, ref, LAUNCH_VERB_RESUME, launched)
+    if (resumeConnectionObservations.get(key) === connectionObservation) {
+      connectionObservation.record = unreportedResumes.get(key)
+      if (connectionObservation.record && connectionObservation.hadMcpAdmission) connectionObservation.record.hadMcpAdmission = true
+      if (connectionObservation.record && connectionObservation.intentionallyStopped) connectionObservation.record.intentionallyStopped = true
+      if (connectionObservation.current) requestResumeConnectionRead(key, connectionObservation.current)
+    }
     return { key, action: 'resumed' }
   } catch (err) {
+    if (resumeConnectionObservations.get(key) === connectionObservation) resumeConnectionObservations.delete(key)
     const promptFailure = promptFailureResult(key, err)
     if (promptFailure) return promptFailure
     // a latch re-check's retry whose answer is definite clears
@@ -9579,19 +9593,89 @@ async function resumeAtSite<R>(site: ResumeSite<R>): Promise<SpawnPersonaResult 
  */
 export const UNREPORTED_RESUME_FALLBACK_AFTER = 2
 
+/** Unobserved connected outcomes are bounded without discarding their transcript. */
+export const AMBIGUOUS_RESUME_HOLD_AFTER = 2
+
+type ResumeOutcome = 'reported' | 'silent' | 'ambiguous' | 'intentional'
+
 /**
  * A resumed launch of a persona whose result waits on its row.
  * `counted`: a counting site handed the result to the record
  * (`countResumeWhenSettled`), so it is counted once a read settles it.
- * `reportedIn`: how a read settled it (true: its row reported in; false: it
- * ended before reporting in); absent while unsettled. `ownKills`: CSCB's own
+ * `outcome`: absent while unsettled; AD report-in, silent end, ambiguous
+ * connected end, or an intentional stop. Only the first two count.
+ * `ownKills`: CSCB's own
  * kills of its row running now (`withResumeHeldForOwnKill`); while above 0,
  * no read settles it as ended.
  */
 interface UnreportedResume {
   counted: boolean
-  reportedIn?: boolean
+  outcome?: ResumeOutcome
   ownKills: number
+  connectionReadClaimed?: boolean
+  hadMcpAdmission?: boolean
+  intentionallyStopped?: boolean
+}
+
+/** Cancellation/bookkeeping for one resume call; never evidence of AD state. */
+interface ResumeConnectionObservation {
+  record?: UnreportedResume
+  hadMcpAdmission?: boolean
+  intentionallyStopped?: boolean
+  /** A connection requested observation, possibly before the resume returned. */
+  current?: () => boolean
+}
+const resumeConnectionObservations = new Map<string, ResumeConnectionObservation>()
+
+/**
+ * A successfully promoted MCP connection requests one shared AD read of its
+ * unsettled resume. Connection alone settles nothing. Early requests wait
+ * for that actual resume's successful reply; pending/refused reads leave
+ * later observation to the existing pending-row watch.
+ */
+export function requestResumeConnectionRead(key: string, current: () => boolean = () => true): void {
+  if (!current()) return
+  const observation = resumeConnectionObservations.get(key)
+  if (!observation) return
+  observation.hadMcpAdmission = true
+  if (!observation.record) {
+    observation.current = current
+    return
+  }
+  const record = observation.record
+  if (unreportedResumes.get(key) !== record || record.outcome !== undefined) return
+  record.hadMcpAdmission = true
+  if (record.connectionReadClaimed) return
+  record.connectionReadClaimed = true
+  const goes = () => resumeConnectionObservations.get(key) === observation &&
+    unreportedResumes.get(key) === record && record.outcome === undefined && current()
+  // Independent work leaves the launch/retry/engine contexts. The deferred
+  // dispatch keeps AD outside the synchronous MCP promotion commit.
+  void runOutsideAttempts(async () => {
+    await Promise.resolve()
+    if (!goes() || unreportedResumes.get(key) !== record || record.outcome !== undefined) return
+    await readPersonaOwnRow(key, { site: 'MCP connected', what: 'observe resumed row', actGoes: goes })
+  }).catch(err => {
+    console.error(resumeConnectionReadFailedLine(keyRef(key), describeThrownValue(err)))
+  })
+}
+
+/** Redacted unexpected observation failure; no agent state is inferred. Pure. */
+export function resumeConnectionReadFailedLine(ref: string, failure: string): string {
+  return `[slack] observing the resumed launch of ${ref} after MCP connection failed: ${failure}`
+}
+
+/** Mark only the current resume call or its unsettled record, before the CLI stops it. */
+export function markResumeIntentionallyStopped(key: string): void {
+  const observation = resumeConnectionObservations.get(key)
+  if (observation && observation.record === undefined) {
+    // This actual call has not returned its record yet. Prefer it over an
+    // older unsettled record still present while the new resume is pending.
+    observation.intentionallyStopped = true
+    return
+  }
+  const record = unreportedResumes.get(key)
+  if (record && record.outcome === undefined) record.intentionallyStopped = true
 }
 
 /**
@@ -9607,14 +9691,36 @@ interface UnreportedResume {
 const unreportedResumes = new Map<string, UnreportedResume>()
 
 /**
- * Per persona key, how many of its resumes in a row ended before their row
- * reported in, which the collision ladder compares with
+ * Per persona key, how many silent resumes ended in the unresolved
+ * transcript streak. Ambiguous outcomes do not erase this count. The ladder compares it with
  * `UNREPORTED_RESUME_FALLBACK_AFTER` before a `resume`. Forgotten when a read
  * finds the row live out of `pending`, at a plain or reuse spawn's success (a
  * fresh life, on a new transcript), at the persona's teardown
  * (`forgetLaunchCalls`) and by `_resetInFlightLaunches`.
  */
 const resumesEndedUnreported = new Map<string, number>()
+const resumesEndedAmbiguous = new Map<string, number>()
+const resumeOutcomeHolds = new Set<string>()
+
+/** Explicit operator reset, never a synthetic launch success. */
+function forgetResumeHistory(key: string): void {
+  unreportedResumes.delete(key)
+  resumeConnectionObservations.delete(key)
+  resumesEndedUnreported.delete(key)
+  resumesEndedAmbiguous.delete(key)
+  resumeOutcomeHolds.delete(key)
+}
+
+function holdUnobservedResume(key: string, state: string): void {
+  if (resumeOutcomeHolds.has(key)) return
+  resumeOutcomeHolds.add(key)
+  conflictLatch?.set(key, {
+    latchCase: LATCH_CASE_RESUME_OUTCOME_UNOBSERVED,
+    refusedOperation: REFUSED_OPERATION_NONE,
+    rowState: state === RESUME_READ_NO_ROW ? LATCH_ROW_STATE_NO_ROW : latchRowStateRead(state),
+    sessionName: personaTmuxSessionName(key),
+  })
+}
 
 /**
  * The state `settleResumeOnRead` names for a read that found no row
@@ -9638,12 +9744,13 @@ function noteLaunchForResumeCount(key: string, verb: LaunchVerb): void {
   }
   unreportedResumes.delete(key)
   resumesEndedUnreported.delete(key)
+  resumesEndedAmbiguous.delete(key)
 }
 
 
 async function withResumeHeldForOwnKill<R extends { readonly outcome: unknown }>(key: string, kill: () => Promise<R>): Promise<R> {
   const held = unreportedResumes.get(key)
-  if (held === undefined || held.reportedIn !== undefined) return kill()
+  if (held === undefined || held.outcome !== undefined) return kill()
   held.ownKills++
   let ended = false
   try {
@@ -9652,7 +9759,7 @@ async function withResumeHeldForOwnKill<R extends { readonly outcome: unknown }>
     return result
   } finally {
     held.ownKills--
-    if (ended && held.reportedIn === undefined && unreportedResumes.get(key) === held) unreportedResumes.delete(key)
+    if (ended && held.outcome === undefined && unreportedResumes.get(key) === held) unreportedResumes.delete(key)
   }
 }
 
@@ -9668,7 +9775,7 @@ function countResumeWhenSettled(key: string): void {
   const record = unreportedResumes.get(key)
   if (record === undefined || record.counted) return
   record.counted = true
-  if (record.reportedIn !== undefined) countSettledResume(key, record.reportedIn)
+  if (record.outcome !== undefined) countSettledResume(key, record.outcome)
 }
 
 /**
@@ -9699,17 +9806,19 @@ export function resumeCountFailedLine(ref: string, failure: string): string {
 
 /**
  * Count persona `key`'s resumed launch once, settled and handed over:
- * its record is forgotten, then a report-in is a success and an end before it
- * a counted launch failure (`recordLaunchResultOutsideRestartWork`, the cap
+ * its record is forgotten, then a report-in is a success and a silent end
+ * a counted launch failure. Ambiguous and intentional ends count neither.
+ * (`recordLaunchResultOutsideRestartWork`, the cap
  * notice at the cap), with its line (`resumedLaunchFailedLine`); a count that
  * throws (a throwing cap notice, after the failure is recorded and the cap
  * latch set) logs `resumeCountFailedLine`. Never throws.
  */
-function countSettledResume(key: string, reportedIn: boolean): void {
+function countSettledResume(key: string, outcome: ResumeOutcome): void {
   if (!personaEligibleNow(key)) return
   unreportedResumes.delete(key)
+  if (outcome === 'ambiguous' || outcome === 'intentional') return
   try {
-    recordLaunchResultOutsideRestartWork(key, reportedIn, resumedLaunchFailedLine(key))
+    recordLaunchResultOutsideRestartWork(key, outcome === 'reported', resumedLaunchFailedLine(key))
   } catch (err) {
     console.error(resumeCountFailedLine(keyRef(key), describeThrownValue(err)))
   }
@@ -9723,10 +9832,11 @@ function countSettledResume(key: string, reportedIn: boolean): void {
  *
  * [slack] <site>: <what> for <ref>: its resumed launch ended before reporting in (state=<state>) — <n> resume(s) in a row ended so; at <N> the ladder makes a reuse spawn in place of a resume
  */
-export function resumeEndedUnreportedLine(at: OwnRowReadSite, ref: string, state: string, endedInARow: number): string {
+export function resumeEndedUnreportedLine(at: OwnRowReadSite, ref: string, state: string, endedInARow: number, hadAmbiguity = false): string {
   return (
     `[slack] ${at.site}: ${at.what} for ${ref}: its resumed launch ended before reporting in (state=${state}) — ` +
-    `${endedInARow} resume(s) in a row ended so; at ${UNREPORTED_RESUME_FALLBACK_AFTER} the ladder makes a reuse spawn in place of a resume`
+    (hadAmbiguity ? `${endedInARow} silent resume(s) in the unresolved transcript streak; an unresolved connected outcome prevents a fresh fallback; the conversation is kept` :
+      `${endedInARow} resume(s) in a row ended so; at ${UNREPORTED_RESUME_FALLBACK_AFTER} the ladder makes a reuse spawn in place of a resume`)
   )
 }
 
@@ -9743,19 +9853,32 @@ function settleResumeOnRead(key: string, answer: { readonly state: unknown } | {
     }
     const reportedIn = state !== AGENT_DIRECTOR_PENDING_STATE && AGENT_DIRECTOR_LIVE_STATES.has(state)
     if (!reportedIn && state !== RESUME_READ_NO_ROW && !AGENT_DIRECTOR_DEAD_STATES.has(state)) return
-    if (reportedIn) resumesEndedUnreported.delete(key)
+    if (reportedIn) {
+      resumesEndedUnreported.delete(key)
+      resumesEndedAmbiguous.delete(key)
+    }
     const record = unreportedResumes.get(key)
-    if (record === undefined || record.reportedIn !== undefined) return
+    if (record === undefined || record.outcome !== undefined) return
     // CSCB's own kill of the row runs: a finished row is that kill's end, no
     // failed resume (`withResumeHeldForOwnKill`).
     if (!reportedIn && record.ownKills > 0) return
-    record.reportedIn = reportedIn
-    if (!reportedIn) {
+    record.outcome = reportedIn ? 'reported' : record.intentionallyStopped ? 'intentional' : record.hadMcpAdmission ? 'ambiguous' : 'silent'
+    if (record.outcome === 'intentional') {
+      unreportedResumes.delete(key)
+      return
+    }
+    if (record.outcome === 'ambiguous') {
+      resumesEndedAmbiguous.set(key, (resumesEndedAmbiguous.get(key) ?? 0) + 1)
+    } else if (record.outcome === 'silent') {
       const endedInARow = (resumesEndedUnreported.get(key) ?? 0) + 1
       resumesEndedUnreported.set(key, endedInARow)
-      console.error(resumeEndedUnreportedLine(at, at.ref ?? keyRef(key), state, endedInARow))
+      console.error(resumeEndedUnreportedLine(at, at.ref ?? keyRef(key), state, endedInARow, (resumesEndedAmbiguous.get(key) ?? 0) > 0))
     }
-    if (record.counted) countSettledResume(key, reportedIn)
+    const ambiguous = resumesEndedAmbiguous.get(key) ?? 0
+    if (ambiguous >= AMBIGUOUS_RESUME_HOLD_AFTER || (ambiguous > 0 && (resumesEndedUnreported.get(key) ?? 0) >= UNREPORTED_RESUME_FALLBACK_AFTER)) {
+      holdUnobservedResume(key, state)
+    }
+    if (record.counted) countSettledResume(key, record.outcome)
   } catch {
     /* the rule never changes what the read answers */
   }
@@ -11344,7 +11467,9 @@ export function setSystemPromptPreparer(prepare: ((persona: Persona) => void) | 
   systemPromptPreparer = prepare
 }
 class SystemPromptPreparationError extends Error {}
+class ResumeOutcomeHeld extends Error {}
 function promptFailureResult(key: string, err: unknown): SpawnPersonaResult | undefined {
+  if (err instanceof ResumeOutcomeHeld) return { key, action: 'latched' }
   if (err instanceof PersonaEligibilityChanged || !personaEligibleNow(key)) return { key, action: 'deferred' }
   if (!(err instanceof SystemPromptPreparationError)) return undefined
   return { key, action: SPAWN_ACTION_RETRYING }
@@ -11426,14 +11551,12 @@ export function launchCallWindowOf(key: string): LaunchCallWindowRecord | undefi
  * flight has settled). Silent; never throws.
  */
 export function forgetLaunchCalls(key: string): void {
+  // Teardown starts a fresh accounting history without counting its stop.
+  forgetResumeHistory(key)
   launchCallWindows.delete(key)
   thisLaunchRows.delete(key)
   notInteractiveLaunches.delete(key)
   ownLaunches.delete(key)
-  // the teardown's kill ends any resumed launch, which is not a
-  // failed one, and a persona brought up again starts a fresh run.
-  unreportedResumes.delete(key)
-  resumesEndedUnreported.delete(key)
   // a persona brought up again starts from its applied Effective reactions
   // until its first recorded Launch Call end.
   forgetReactionsInForce(key)
@@ -11574,6 +11697,7 @@ async function launchCallWithWindow<T>(
   call: (client: Client) => Promise<T>,
 ): Promise<T> {
   const { key } = persona
+  if (resumeOutcomeHolds.has(key)) throw new ResumeOutcomeHeld()
   if (!ownRowRetryReadGoes(key) || !personaEligibleNow(key)) throw new PersonaEligibilityChanged()
   try {
     systemPromptPreparer?.(persona)
@@ -11585,20 +11709,34 @@ async function launchCallWithWindow<T>(
   deliveryLifecycle?.activate(key)
   const keptThisLaunchRow = thisLaunchRows.get(key)
   const keptOwnLaunch = ownLaunches.get(key)
+  const keptResumeObservation = resumeConnectionObservations.get(key)
   thisLaunchRows.delete(key)
   ownLaunches.delete(key)
   const launchLife = deliveryLifecycle
   const resumeBinding = verb === 'resume' ? launchLife?.rowBinding(key) : undefined
   const started: LaunchCallWindowRecord = { verb, startMs: _now() }
   launchCallWindows.set(key, started)
+  // A later actual launch revokes an earlier connection read, including a
+  // late response still in qualification. Its AD answer belongs to that call.
+  resumeConnectionObservations.delete(key)
   let result: T
   try {
-    result = await withSpawnDetection(key, workingDirectory, verb, call)
+    result = await withSpawnDetection(key, workingDirectory, verb, client => {
+      if (resumeOutcomeHolds.has(key)) throw new ResumeOutcomeHeld()
+      return call(client)
+    })
   } catch (err) {
     if (err instanceof PersonaEligibilityChanged || !ownRowRetryReadGoes(key) || !personaEligibleNow(key)) throw new PersonaEligibilityChanged()
     tellForcedLaunchObserver(key, { threw: true, error: err })
     if (isLaunchTimeoutError(err, verb) && endLaunchCallWindow(key, started, LAUNCH_CALL_END_LAUNCH_TIMEOUT)) recordReactionsInForce(persona)
-    if (isAdErrorInstance(err, ErrInstanceIdCollision)) restoreLaunchRecords(key, started, keptThisLaunchRow, keptOwnLaunch)
+    if (isAdErrorInstance(err, ErrInstanceIdCollision)) {
+      restoreLaunchRecords(key, started, keptThisLaunchRow, keptOwnLaunch)
+      // A colliding probe started no launch. Preserve the resume it found,
+      // unless teardown or a later call has already replaced this window.
+      if (launchCallWindows.get(key) === started && !resumeConnectionObservations.has(key) && keptResumeObservation) {
+        resumeConnectionObservations.set(key, keptResumeObservation)
+      }
+    }
     throw err
   }
   if (!ownRowRetryReadGoes(key) || !personaEligibleNow(key)) throw new PersonaEligibilityChanged()
@@ -11736,6 +11874,8 @@ const inFlightLaunches = new Map<string, Promise<SpawnPersonaResult>>()
 
 
 export function _resetInFlightLaunches(): void {
+  resumesEndedAmbiguous.clear()
+  resumeOutcomeHolds.clear()
   cancelAllOwnRowSettles()
   inFlightLaunches.clear()
   tagUpgradeCandidates.clear()
@@ -11748,6 +11888,7 @@ export function _resetInFlightLaunches(): void {
   unreportedResumes.clear()
   resumesEndedUnreported.clear()
   _resetReactionsInForce()
+  resumeConnectionObservations.clear()
   for (const wait of workingRowWaits.values()) {
     wait.cancelled = true
     wait.wake()
@@ -17606,6 +17747,7 @@ export async function runLatchRecheckRound(key: string, deps: LatchRecheckRoundD
   if (!personaEligibleNow(key)) return
   const record = latchRecordOf(deps.latch, key)
   if (record === undefined) return
+  if (record.latchCase === LATCH_CASE_RESUME_OUTCOME_UNOBSERVED) return
   const found = appliedPersonaOf(deps.appliedConfig, key)
   const ref = found === undefined ? keyRef(key) : personaRef(found.persona)
   let decidedRecord = record
@@ -18860,8 +19002,13 @@ export function buildLatchRecheck(input: LatchRecheckInput): LatchRecheck {
   const ownsReadService = claimOwnRowReadService()
   // Only the clear by hand resets the restart failure count: the re-check's
   // own clears get `sequenceDeps`, which carries no reset.
-  const byHandDeps: LatchClearSequenceDeps =
-    input.resetRestartFailures === undefined ? sequenceDeps : { ...sequenceDeps, resetRestartFailures: input.resetRestartFailures }
+  const byHandDeps: LatchClearSequenceDeps = {
+    ...sequenceDeps,
+    resetRestartFailures: key => {
+      forgetResumeHistory(key)
+      input.resetRestartFailures?.(key)
+    },
+  }
   controller = createLatchRecheckController({
     clock: input.clock,
     intervalMs: input.intervalMs,
