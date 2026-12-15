@@ -279,6 +279,7 @@ async function command(args: readonly string[], options: CliOptions = {}) {
   const unused = (name: string) => (): never => { misused.push(name); throw new Error(`unexpected CLI dependency: ${name}`) }
   class Exit extends Error { constructor(readonly code: number) { super('test exit') } }
   const deps: CliDeps = {
+    dialNamedRestart: async () => { throw new Error('unexpected named restart') },
     spawnSync: unused('spawnSync'), spawnDaemon: unused('spawnDaemon'), openLogAppend: unused('openLogAppend'), closeFd: unused('closeFd'), initLogging: unused('initLogging'),
     existsSync: path => { reads.push(path); return files.has(path) },
     readFileSync: path => { reads.push(path); if (options.unreadablePort && path.endsWith('server.port')) throw new Error(sentinelInMessage('read')); return files.get(path)! },

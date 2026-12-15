@@ -20,12 +20,12 @@
  *     (`listLineUnsafe`), decided from the name as given before it is
  *     redacted; the unredacted name is never kept;
  * - the case ({@link LatchCase}): one of the contract nine CONFLICT cases,
- *     unrecognised text, or one of the two hold cases, "unusable recorded
- *     name" and "launch start not recorded";
+ *     unrecognised text, or a hold: "unusable recorded name", "launch start
+ *     not recorded" or "resume outcome unobserved";
  *   - the refused operation ({@link RefusedOperation}): a plain spawn, a
  *     reuse spawn or a `resume`; P's bring-up by the restart path's decision
  *     (a note latch); P's next check or recovery (a pane verb or a kill);
- *     none (the two hold cases);
+ *     none (the hold cases);
  *   - the row's state when the latch was set ({@link LatchRowState}): a state
  *     read, no row (`ErrSpawnNotFound`), or unreadable; an unreadable state
  *     counts as live ({@link rowStateCountsAsLive});
@@ -83,6 +83,11 @@
  * reconnect adapters in `src/server.ts`), which latch through `set` with
  * this input. The re-check's step-1 read latches through the same shared
  * reads, so through the same input.
+ *
+ * The resume outcome unobserved hold records repeated admitted resumes
+ * that ended without an observed AD report-in. It posts its own notice and
+ * requires an explicit operator clear; no automatic re-check is armed, and
+ * relatching into it cancels any older re-check timer.
  *
  * The notices: {@link conflictNoticeText}
  * builds the CONFLICT notice's body from a CONFLICT latch's record, from the
@@ -218,6 +223,7 @@ import {
 import {
   PERSONA_EPISODE_KIND_CONFLICT,
   PERSONA_EPISODE_KIND_LAUNCH_START_NOT_RECORDED,
+  PERSONA_EPISODE_KIND_RESUME_OUTCOME_UNOBSERVED,
   PERSONA_EPISODE_KIND_UNUSABLE_RECORDED_NAME,
   type PersonaEpisodeKind,
   type PersonaEpisodes,
@@ -264,6 +270,9 @@ export const LATCH_CASE_UNUSABLE_RECORDED_NAME = 'unusable-recorded-name'
  */
 export const LATCH_CASE_LAUNCH_START_NOT_RECORDED = 'launch-start-not-recorded'
 
+/** Local accounting uncertainty, requiring an operator clear and no polling. */
+export const LATCH_CASE_RESUME_OUTCOME_UNOBSERVED = 'resume-outcome-unobserved'
+
 /**
  * The CONFLICT case words in the contract order: the first whose phrase a
  * description contains decides its case. "no pane 0.0" is withdrawn (HO rev
@@ -288,10 +297,11 @@ export type RecognisedConflictCase = (typeof CONFLICT_CASE_ORDER)[number]['latch
 /** A CONFLICT latch's case: a recognised case or unrecognised text. */
 export type ConflictLatchCase = RecognisedConflictCase | typeof LATCH_CASE_UNRECOGNISED
 
-/** The two hold cases: each posts its own notice under its own episode kind ({@link HOLD_NOTICES}). */
+/** Hold cases each post their own notice under their own episode kind ({@link HOLD_NOTICES}). */
 export const HOLD_LATCH_CASES = Object.freeze([
   LATCH_CASE_UNUSABLE_RECORDED_NAME,
   LATCH_CASE_LAUNCH_START_NOT_RECORDED,
+  LATCH_CASE_RESUME_OUTCOME_UNOBSERVED,
 ] as const)
 
 /** A hold case. */
@@ -300,14 +310,14 @@ export type HoldLatchCase = (typeof HOLD_LATCH_CASES)[number]
 /** Any case a latch records. */
 export type LatchCase = ConflictLatchCase | HoldLatchCase
 
-/** Every case a latch records: the nine CONFLICT cases in the contract order, unrecognised text, then the two hold cases. */
+/** Every case a latch records: CONFLICT cases in contract order, unrecognised text, then holds. */
 export const LATCH_CASES: readonly LatchCase[] = Object.freeze([
   ...CONFLICT_CASE_ORDER.map((entry) => entry.latchCase),
   LATCH_CASE_UNRECOGNISED,
   ...HOLD_LATCH_CASES,
 ])
 
-/** True when `latchCase` is one of the two hold cases. */
+/** True when `latchCase` is a hold case. */
 export function isHoldLatchCase(latchCase: LatchCase): latchCase is HoldLatchCase {
   return (HOLD_LATCH_CASES as readonly LatchCase[]).includes(latchCase)
 }
@@ -387,7 +397,7 @@ export const REFUSED_OPERATION_RESUME = 'resume'
 export const REFUSED_OPERATION_BRING_UP = 'bring-up'
 /** P's next check or recovery, decided afresh from its row by the restart path's decision: a pane verb's or a kill's CONFLICT. */
 export const REFUSED_OPERATION_NEXT_CHECK_OR_RECOVERY = 'next-check-or-recovery'
-/** None: the two hold cases, whose re-check reads only `status`. */
+/** No refused operation: a local hold, with status-only or operator-only recovery. */
 export const REFUSED_OPERATION_NONE = 'none'
 
 /** Every refused operation names. */
@@ -1366,6 +1376,10 @@ export interface HoldNotice {
  * ({@link launchStartNotRecordedNoticeText}).
  */
 export const HOLD_NOTICES: Readonly<Record<HoldLatchCase, HoldNotice>> = Object.freeze({
+  [LATCH_CASE_RESUME_OUTCOME_UNOBSERVED]: Object.freeze({
+    episodeKind: PERSONA_EPISODE_KIND_RESUME_OUTCOME_UNOBSERVED,
+    text: () => resumeOutcomeUnobservedNoticeText(),
+  }),
   [LATCH_CASE_UNUSABLE_RECORDED_NAME]: Object.freeze({
     episodeKind: PERSONA_EPISODE_KIND_UNUSABLE_RECORDED_NAME,
     text: (key: string, record: ConflictLatchRecord) => unusableNameNoticeText(key, record.description),
@@ -1375,6 +1389,11 @@ export const HOLD_NOTICES: Readonly<Record<HoldLatchCase, HoldNotice>> = Object.
     text: (key: string) => launchStartNotRecordedNoticeText(key),
   }),
 })
+
+/** This local policy hold claims neither successful nor failed transcript loading. Pure. */
+export function resumeOutcomeUnobservedNoticeText(): string {
+  return 'Connected resumes ended before agent-director was observed reporting them live. Their outcome is uncertain. Automatic recovery is held for operator resolution; the conversation is kept.'
+}
 
 /**
  * The notice episode kind of each latch kind, one per kind: CONFLICT (every
@@ -1861,6 +1880,7 @@ function retiredAware(call: LatchRecheckCall, retiredKeyRecorded: boolean): Latc
 export function decideLatchRecheck(input: LatchRecheckDecisionInput): LatchRecheckDecision {
   const { record, reading, retiredKeyRecorded } = input
   const { latchCase, refusedOperation } = record
+  if (latchCase === LATCH_CASE_RESUME_OUTCOME_UNOBSERVED) return decided(RECHECK_STEP_NO_INFORMATION, RECHECK_ACTION_NONE)
   if (reading.kind === RECHECK_READING_FAILED) return decided(RECHECK_STEP_NO_INFORMATION, RECHECK_ACTION_NONE)
   if (reading.kind === RECHECK_READING_NO_ROW) {
     if (latchCase === LATCH_CASE_NOT_THIS_LAUNCH) {
@@ -2328,7 +2348,8 @@ export function createLatchRecheckController(deps: LatchRecheckControllerDeps): 
   }
 
   return {
-    observer: ({ key, outcome }) => {
+    observer: ({ key, outcome, record }) => {
+      if (record.latchCase === LATCH_CASE_RESUME_OUTCOME_UNOBSERVED) { stop(key); return }
       if (outcome === CONFLICT_LATCH_SET_LATCHED) arm(key)
     },
     arm,

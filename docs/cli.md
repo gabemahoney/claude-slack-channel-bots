@@ -84,7 +84,15 @@ Either outcome exits 1 and preserves all rows. A named restart leaves the server
 
 `clean_restart <bot>…` selects bots by name or key in the configuration the server runs (quote a name with spaces), each once, in configuration order. It never stops the server or another bot and starts nothing: the running server relaunches each bot it stops. It needs a running server (`STATE_DIR/server.pid`) and a `session_restart_delay` other than `0` (the recorded value: after changing it from `0`, restart the server first), then runs the [precheck](#precheck-before-stopping-bots) over supported named bots only; nothing is stopped until every check has passed. It then runs the bot teardown over supported named bots, never killing a bot's next life, and waits for each stopped bot to read live again, up to 90 s or `session_restart_delay` plus 30 s, whichever is longer.
 
+Before teardown, the CLI also requires a PID-matching `STATE_DIR/server.port` and one acknowledgement from the running server per selected bot, in configuration order, with up to 30 seconds for each. All selected bots must acknowledge before any is paused or killed. The CLI connects directly to `127.0.0.1` at the recorded port, ignoring proxies; the server must listen on `127.0.0.1` or `0.0.0.0`.
+
+The acknowledgement prevents the current launch's intentional stop from counting as a failed resume. It applies only to that launch and does not clear an existing [resume-outcome hold](../skills/debug-slack-channel-bots/SKILL.md#an-unobserved-connected-resume-outcome).
+
+A command terminated after acknowledgement, including by stopping its own bot, can leave at most one launch end per acknowledged bot uncounted.
+
 Each supported selected bot then gets one line, on the terminal and in `clean_restart.log`: relaunched, or not seen relaunched within the wait. It exits 0 when every named bot is supported and was seen live again, and 1 otherwise. A name matching no persona, no running server, or a `session_restart_delay` of `0` exits 1 with one line saying `nothing was stopped`; the name is never repeated. A failed precheck, or a bot that can't be stopped, prints the [same lines](#what-the-command-prints-when-a-bot-cant-be-stopped) as `--server`, but no alert, since the server keeps running. The debugging skill's ["`clean_restart <bot>…`: the named bots"](../skills/debug-slack-channel-bots/SKILL.md#clean_restart-bot-the-named-bots) has every line, its cause and its fix.
+
+A missing/stale port record, refused or invalid acknowledgement, connection error or timeout exits 1 with `[slack] clean_restart: the running server did not acknowledge the named restart; no bots were stopped`. No selected bot is paused or killed. Check the running server and its loopback listener, then retry; see the [named-restart diagnostics](../skills/debug-slack-channel-bots/SKILL.md#clean_restart-bot-the-named-bots).
 
 A refused named target prints its shared refusal message to the terminal and `clean_restart.log` and stays untouched. Supported selected peers still restart; any refused target makes the command exit 1, even if all peers relaunch. A refused-only selection exits before initializing the agent-director client. Refusal is distinct from an unknown target or `not seen relaunched`; see the [refusal remedy](../skills/debug-slack-channel-bots/SKILL.md#persona-agent-refused).
 
@@ -127,7 +135,7 @@ On a running server, a new or replaced credentials file waits for confirmation l
 
 ## `claude-slack-channel-bots clear-latch`
 
-Ends one persona's hold on the running server, whichever of these held it: a *Held: tmux session conflict*, *Held: unusable tmux session name* or *Held: launch start not recorded* notice (see "How a hold ends" under [Troubleshooting](troubleshooting.md#troubleshooting)). A *Cannot launch* hold is not one of these: `clear-latch` does not end it and answers that the persona `was not latched` (see "A persona posts a *Cannot launch* notice" under [Troubleshooting](troubleshooting.md#troubleshooting)).
+Ends one persona's hold on the running server, whichever of these held it: a *Held: tmux session conflict*, *Held: unusable tmux session name* or *Held: launch start not recorded* notice, or the [unobserved connected-resume outcome notice](../skills/debug-slack-channel-bots/SKILL.md#an-unobserved-connected-resume-outcome) (see "How a hold ends" under [Troubleshooting](troubleshooting.md#troubleshooting)). A *Cannot launch* hold is not one of these: `clear-latch` does not end it and answers that the persona `was not latched` (see "A persona posts a *Cannot launch* notice" under [Troubleshooting](troubleshooting.md#troubleshooting)).
 
 ```sh
 claude-slack-channel-bots clear-latch <persona>
@@ -135,27 +143,17 @@ claude-slack-channel-bots clear-latch <persona>
 
 `<persona>` is the persona's name or its key in the configuration the server runs; quote a name with spaces for your shell. Only that persona's hold is cleared.
 
-Use it once a human has resolved the hold's cause through the "Operator actions" section of agent-director's README: it brings the persona back at once instead of at the server's own check every 2 minutes, and it ends a hold that check cannot clear, such as one on a description the server does not recognise. It is for a human only: no bot is offered it. No restart is needed.
+Use it once a human has resolved the hold's cause through the "Operator actions" section of agent-director's README: it brings the persona back at once instead of at the server's own check every 2 minutes, and it ends a hold that check cannot clear, such as one on a description the server does not recognise. It is for a human only: no bot is offered it. No restart is needed. The connected-resume outcome hold has no automatic check: after review, explicitly clear it to retry the retained conversation.
 
-When the persona was held, its destination gets one recovery notice, *Conflict cleared* or *Hold cleared*, and the server brings the persona up at once. If the cause is still there, the persona is held again, with one new notice. Ending a hold also clears the persona's restart limit, so a held persona that had reached the limit is brought up too (see "A held persona at the restart limit" under "How a hold ends" in [Troubleshooting](troubleshooting.md#troubleshooting)). For a persona that is not held, `clear-latch` changes nothing, its restart limit included.
+When the persona was held, its destination gets one recovery notice, *Conflict cleared* or *Hold cleared*, and the server brings the persona up at once. If the cause is still there, the persona is held again, with one new notice. Ending a hold also resets resume recovery history and the persona's restart limit, so a held persona that had reached the limit is brought up too (see "A held persona at the restart limit" under "How a hold ends" in [Troubleshooting](troubleshooting.md#troubleshooting)). For a persona that is not held, `clear-latch` changes nothing, its restart limit included.
 
-It prints one line on stderr and never repeats its argument:
-
-| Line | Exit | When |
-|---|---|---|
-| `Usage: claude-slack-channel-bots clear-latch <persona name or key>` | `2` | Not given exactly one non-empty argument. |
-| `clear-latch: no server is running` | `1` | `STATE_DIR/server.pid` is absent, unreadable or stale, read as `stop` reads it. |
-| `clear-latch: the server did not answer: <cause>` | `1` | The server could not be reached. `<cause>` says why: `server.port is absent`, `server.port could not be read`, `server.port is malformed`, `server.port holds a PID or port out of range` or `server.port was written by another process` (see [PID file](#pid-file)); the connection failed, for example `Error: connect ECONNREFUSED 127.0.0.1:<port>`; or the server gave an unexpected answer, `HTTP <status>`. Check that the server is running and its `bind` (below). |
-| `clear-latch: the server did not confirm within 30 s; the clear is queued and may still run. Check this persona's latch in the server log before trying again.` | `1` | No answer came within 30 s, for example while work for the persona was still running; the clear may still run. Look for the persona's `conflict-latch: persona=<key> cleared` line in `server.log` before running the command again. |
-| `clear-latch: no persona in the running configuration has that name or key` | `1` | No persona of the configuration the server runs has that name or key. Nothing changed. |
-| `clear-latch: cleared the latch of persona "<name>" (key=<key>)` | `0` | The persona was held; the hold and its restart limit are cleared. |
-| `clear-latch: persona "<name>" (key=<key>) was not latched; nothing changed` | `0` | The persona was not held, or only by a *Cannot launch* hold, which this command does not end. Its restart limit is unchanged. |
+It prints one line on stderr without repeating the argument: `cleared the latch of persona "<name>" (key=<key>)` or `persona "<name>" (key=<key>) was not latched; nothing changed`, prefixed `clear-latch:`. Both exit 0; invalid usage exits 2, and no server, bad port record, unknown persona, refusal or a 30-second unconfirmed wait exits 1. A timed-out clear may still run: check the persona's latch in `server.log` before retrying. [Every output and remedy](../skills/debug-slack-channel-bots/SKILL.md#clearing-a-hold-by-hand-clear-latch).
 
 It reaches the server at `127.0.0.1`, at the port the running server recorded in `server.port`, not at the `port` of `config.json`. It connects directly and ignores proxy environment variables such as `HTTP_PROXY`, so its argument never leaves the host. So the server's `bind` must be `127.0.0.1` (the default) or `0.0.0.0`.
 
 On any other `bind` the command cannot reach the server. An ordinary reported-in observation can still clear a *Held: launch start not recorded* hold without that listener; see [how that hold clears](../skills/debug-slack-channel-bots/SKILL.md#a-persona-posts-a-held-launch-start-not-recorded-notice).
 
-For other latch kinds, a hold ends only by the server's own check every 2 minutes, by the persona's teardown (removing it, or a destructive change to it), or by a server restart, which drops every hold.
+The connected-resume outcome hold stays held even after incidental live evidence. For other automatically checked latch kinds, a hold ends only by the server's own check every 2 minutes, by the persona's teardown (removing it, or a destructive change to it), or by a server restart, which drops every hold.
 
 It needs no agent-director, reads no configuration file and writes or removes no file.
 
@@ -189,24 +187,9 @@ An existing queued reaction stays; abandonment adds no delivered reaction or rep
 
 One line goes to stderr; the persona argument is never echoed. Successful output names the configured persona returned by the server.
 
-| Line | Exit | When |
-|---|---|---|
-| `Usage: claude-slack-channel-bots abandon-message <persona name or key> <ts>` | `2` | Arguments are missing, extra, empty or have an invalid timestamp. |
-| `abandon-message: abandoned message <seq> for persona "<name>" (key=<key>); its text is kept` | `0` | Abandonment is durable. |
-| `abandon-message: no server is running` | `1` | PID file absent, unreadable, malformed or stale. |
-| `abandon-message: the server did not answer: <cause>` | `1` | Port-record, connection or response failure; causes below. |
-| `abandon-message: the server did not answer: HTTP 409` | `1` | No eligible head remains, such as when targeting an unresolved Memory Hold in a queue containing only unresolved Memory Holds. Nothing is abandoned. |
-| `abandon-message: the server did not confirm within 30 s; the request may still run. Check the server log before trying again.` | `1` | No answer within 30 seconds; check for `message-abandoned` before retrying. |
-| `abandon-message: no persona in the running configuration has that name or key` | `1` | Unknown persona. |
-| `abandon-message: the persona is not up; nothing abandoned` | `1` | Persona is down. |
-| `abandon-message: no queued message has that ts` | `1` | No retained item matches. |
-| `abandon-message: the message was already delivered; nothing abandoned` | `1` | Matching item is delivered. |
-| `abandon-message: the message is not the head; the head has ts <head_ts>` | `1` | The item is not first eligible for abandonment. `<head_ts>` names the current eligible head, including an unresolved Post Hold. |
-| `abandon-message: the message was already abandoned; nothing changed` | `1` | Matching item was abandoned. |
-| `abandon-message: a key operation is in flight; retry after it finishes` | `1` | Delivery/lifecycle work makes the operation busy. |
-| `[slack] abandon-message: the request failed: <description>` | `1` | Unexpected CLI failure; description is sanitized. |
+Exit codes: `0` once abandonment is durable; `2` for missing/extra/empty arguments or an invalid timestamp; `1` for refusal or an unconfirmed result. The line identifies successful abandonment or its refusal (unknown persona/item, persona down, delivered/already-abandoned/non-head item, or an operation in flight). Nothing is abandoned on refusal.
 
-`<cause>` is `server.port is absent`, `server.port could not be read`, `server.port is malformed`, `server.port holds a PID or port out of range`, `server.port was written by another process`, a sanitized connection error such as `Error: connect ECONNREFUSED 127.0.0.1:<port>`, or `HTTP <status>` for an unexpected answer. No response body is printed.
+A 30-second timeout means the request may still run: check `message-abandoned` in `server.log` before retrying. Port/connection errors and unexpected HTTP statuses print a safe cause without the response body. [Exact outputs and recovery](../skills/debug-slack-channel-bots/SKILL.md#abandoning-a-stuck-head).
 
 The CLI makes one direct request to `127.0.0.1` at the PID-matching recorded port, ignoring proxy settings; `bind` must be `127.0.0.1` or `0.0.0.0`. It reads no configuration file and changes no local file.
 
@@ -218,4 +201,4 @@ The PID file is stored at `STATE_DIR/server.pid` (default: `~/.config/claude-sla
 
 Beside it, `STATE_DIR/server.port` records the server's process ID and the port it actually listens on. The server writes it once it is listening and removes it on shutdown.
 
-A start that finds a stale PID file removes a stale `server.port` with it, and `stop` removes it with the PID file. `clear-latch` and `abandon-message` read it to find the server, using it only when its process ID matches `server.pid`.
+A start that finds a stale PID file removes a stale `server.port` with it, and `stop` removes it with the PID file. `clear-latch`, `abandon-message` and named `clean_restart` read it to find the server, using it only when its process ID matches `server.pid`.
