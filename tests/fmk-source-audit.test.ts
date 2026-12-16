@@ -3242,8 +3242,11 @@ printf 'RESULT=%s' "$?"`, ['jq', 'cp'])
   test.each(['clean', 'leak', 'diagnostics'])(
     'test-18 cycle retains FIFO inputs and summaries only after the leak gate: %s', mode => {
       const files = ['r.history.jsonl', 'r.transcript.jsonl', 'r.identity.json', 'r.original.jsonl', 'r.receipts.json',
+        'r.mcp.json', 'r.sessions.jsonl',
         'r.fifo-1.json', 'r.fifo-1.json.err', 'r.fifo-2.json', 'r.fifo-2.json.err']
-      for (const file of files) writeFileSync(join(home, file), '{}\n')
+      for (const file of files.filter(file => file !== 'r.sessions.jsonl')) writeFileSync(join(home, file), '{}\n')
+      const sessionRows = '{"event":"connected"}\n{"event":'
+      writeFileSync(join(home, 'source-sessions.jsonl'), sessionRows)
       const source = cycleSource()
       // Substitute only the container's output location; all retention and
       // leak-gate control flow is the actual helper, with inert CI boundaries.
@@ -3252,7 +3255,8 @@ printf 'RESULT=%s' "$?"`, ['jq', 'cp'])
       const output = shell(`${keep}
 ${helper('t18_cycle_leaks', source)}
 ${helper('t18_cycle_diagnostics', source)}
-CYCLE_DIR="$HOME" SCENARIO_STUB_DIR="$HOME" TEST_NAME=test-18 R_LABEL=target
+CYCLE_DIR="$HOME" SCENARIO_STUB_DIR="$HOME" TEST_NAME=test-18 R_LABEL=target R_WORK="$HOME/work"
+_scenario_session_file() { printf '%s\\n' "$HOME/source-sessions.jsonl"; }
 require_ci_image() { :; }
 require_scenario_home() { :; }
 t18_isolation_leaks() { :; }
@@ -3268,7 +3272,8 @@ printf 'RESULT=%s' "$?"`, ['jq', 'cp', 'mkdir'])
         expect(output).toContain('captured evidence contains token-like text')
       } else {
         expect(readdirSync(join(home, 'kept')).sort()).toEqual(files.sort())
-        for (const file of files) expect(readFileSync(join(home, 'kept', file), 'utf8')).toBe('{}\n')
+        for (const file of files) expect(readFileSync(join(home, 'kept', file), 'utf8'))
+          .toBe(file === 'r.sessions.jsonl' ? sessionRows : '{}\n')
       }
     })
   test.each(['0.10.0', '0.11.0', '0.11.9', '0.12.0'])('install-stage contract for %s selects argv, SQL and result keys together', (version) => {

@@ -878,6 +878,21 @@ t18_cycle_new_mcp() {
     [[ "$(jq -r .session_id <<< "${session}")" != "$2" ]]
 }
 
+# A fixture's connected record can precede production admission (even for a
+# refused probe). Bind the baseline to this setup's mapped and admitted ID.
+t18_cycle_admitted_mcp() {
+    local session session_id mapped connected
+    [[ "${2:-}" =~ ^[1-9][0-9]*$ ]] || return 1
+    session="$(t18_cycle_mcp "${R_WORK}")" || return 1
+    session_id="$(jq -r .session_id <<< "${session}")"
+    [[ "${session_id}" != "$1" ]] || return 1
+    mapped="$(last_log_line "$(matcher "[registry] Mapped MCP session ID \"${session_id}\" to persona=${R_KEY}")")"
+    connected="$(last_log_line "$(session_connected_match "${R_NAME}")")"
+    [[ -n "${mapped}" && -n "${connected}" ]] || return 1
+    [[ "${mapped}" -gt "$2" && "${connected}" -gt "${mapped}" ]] || return 1
+    printf '%s\n' "${session}" > "${CYCLE_DIR}/r.mcp.json"
+}
+
 # Test the captured session's actual HTTP routing, without reconnecting a client.
 t18_cycle_mcp_status() {
     curl -sS --max-time 3 -o "${CYCLE_DIR}/released-mcp.json" -w '%{http_code}' \
@@ -1043,10 +1058,13 @@ t18_cycle_keep_fifo_evidence() {
     require_ci_image t18_cycle_keep_fifo_evidence
     require_scenario_home t18_cycle_keep_fifo_evidence
     [[ -n "${CYCLE_DIR:-}" ]] || return 0
+    local sessions
+    sessions="$(_scenario_session_file "${R_WORK}" sessions)"
+    [[ ! -f "${sessions}" ]] || cp -- "${sessions}" "${CYCLE_DIR}/r.sessions.jsonl"
     t18_cycle_leaks
     local output=/test-results/test-18-cycle-fifo file
     mkdir -p "${output}"
-    for file in r.history.jsonl r.transcript.jsonl r.identity.json r.original.jsonl r.receipts.json; do
+    for file in r.history.jsonl r.transcript.jsonl r.identity.json r.original.jsonl r.receipts.json r.mcp.json r.sessions.jsonl; do
         [[ ! -f "${CYCLE_DIR}/${file}" ]] || cp -- "${CYCLE_DIR}/${file}" "${output}/${file}"
     done
     for file in "${CYCLE_DIR}"/r.fifo-*.json "${CYCLE_DIR}"/r.fifo-*.json.err; do
@@ -1069,8 +1087,8 @@ t18_cycle_keep_restore_trace() {
 }
 
 t18_cycle_section() {
-    local restore_clause refuse_clause old_peer from refused_from restore_from to calls
-    local discovery_from ready_from
+    local restore_clause refuse_clause old_peer old_target from refused_from restore_from to calls
+    local discovery_from ready_from setup_log_mark
     local first second text n code envelope ts peer_text spawn_count collision collision_before
     local started="${EPOCHREALTIME/,/.}"
     CYCLE_DIR="${SCENARIO_ROOT}/refusal-cycle"
@@ -1092,14 +1110,18 @@ t18_cycle_section() {
     jq '.personas[0].agent_delivery="busy_send"' "${SLACK_STATE_DIR}/config.json" | write_config
     t18_cycle_review setup "${restore_clause}"
     discovery_from="$(ad_shim_mark)"
+    old_target="$(t18_cycle_mcp "${R_WORK}" | jq -r .session_id)" || old_target=''
+    setup_log_mark="$(last_log_line "$(matcher '')")"
+    [[ "${setup_log_mark}" =~ ^[1-9][0-9]*$ ]] || fail 'cycle: setup log boundary is missing or invalid'
     t18_cycle_confirm setup
-    wait_until "${START_WAIT_S}" 'cycle: initially refused target never gained MCP service' t18_cycle_new_mcp "${R_WORK}" ''
+    wait_until "${START_WAIT_S}" 'cycle: initially refused target never gained MCP service' t18_cycle_new_mcp "${R_WORK}" "${old_target}"
+    wait_until "${START_WAIT_S}" 'cycle: target MCP session was not admitted after setup' \
+        t18_cycle_admitted_mcp "${old_target}" "${setup_log_mark}"
     wait_until "${ROW_WAIT_S}" 'cycle: target did not report waiting' t18_row_is "${R_ID}" waiting
     wait_membership_complete "${R_NAME}"
     ready_from="$(ad_shim_mark)"
     t18_cycle_identity "${R_ID}" > "${CYCLE_DIR}/r.identity.json"
     t18_cycle_identity "${S_ID}" > "${CYCLE_DIR}/s.identity.json"
-    t18_cycle_mcp "${R_WORK}" > "${CYCLE_DIR}/r.mcp.json"
     t18_cycle_mcp "${S_WORK}" > "${CYCLE_DIR}/s.mcp.json"
     slack_stub_records ws-open "label=${R_LABEL}" | jq -s 'last' > "${CYCLE_DIR}/r.socket.json"
     slack_stub_records ws-open "label=${S_LABEL}" | jq -s 'last' > "${CYCLE_DIR}/s.socket.json"
@@ -1107,6 +1129,7 @@ t18_cycle_section() {
     CYCLE_SLACK_MARK="$(_scenario_complete_jsonl "${STUB_RECORD}" | jq -s 'map(.seq) | max')"
     [[ "$(slack_stub_record_count ws-open "label=${R_LABEL}")" == 1 ]] || fail 'cycle: target setup did not open one socket'
     [[ "$(slack_stub_record_count ws-close "label=${R_LABEL}")" == 0 ]] || fail 'cycle: target socket already closed'
+    [[ "$(t18_cycle_mcp_status)" == 200 ]] || fail 'cycle: admitted baseline MCP session was not serving before preview'
 
     cp -- "${SLACK_STATE_DIR}/config.json.last-applied" "${CYCLE_DIR}/refuse.before"
     jq 'del(.personas[0].agent_delivery)' "${SLACK_STATE_DIR}/config.json" | write_config
