@@ -6,6 +6,8 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
 
 ## Unreleased
 
+- Development only: add the serving Codex integration gate, `test-78-fmk-real-codex-bot.sh`, covering channel/DM delivery, Slack tools, relay, edited instructions, queued Agent Switch, per-Bot reminders, recovery and N3; native qualification remains at the merge gate. See [Test 78](tests/README.md#serving-codex-bot-test-78).
+
 - Development only: CI images move to Codex `0.166.0` and `cscb-ci-base:v15`; the native harness uses published agent-director `0.20.0` readiness before input and binds session/path evidence afterward. Capture transfer verification and final native qualification remain pending; see [Codex gate and heavy AI](tests/README.md#codex-gate-and-heavy-ai).
 
 - Release operators: the scheduler lanes' Codex part now runs on `gmahoney-test2` with that host's own login; `/ci` memory preflight falls back to the process's own cgroup when the namespace root has no `memory.max`; image builds also accept containerd manifest targets. Burst isolation now defaults to `exclusive-per-host`, pinning each exclusive batch to `gmahoney-test` or `gmahoney-test3`; unpinned modes remain explicit options. Use the operator entry and pinned SSH configuration described in [scheduler lanes](docker/README.md#the-scheduler-lanes-lane-2b-and-the-heavy-run) (b.r8k).

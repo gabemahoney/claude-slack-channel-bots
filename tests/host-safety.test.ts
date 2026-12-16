@@ -144,6 +144,7 @@
 
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import assert from 'node:assert/strict'
 import { makeStubClient } from './test-helpers/agent-director-stub.ts'
 import { assertNoLeak } from './test-helpers/credentials.ts'
@@ -1734,6 +1735,7 @@ const CODEX_IMPORT_GRAPH: Record<string, readonly string[]> = {
   'tests/integration/fixtures/transcript-receipts.ts': ['../../fixtures/claude-covered-versions.ts'],
   'tests/integration/fixtures/downgrade-set-aside.ts': [],
   'tests/integration/fixtures/downgrade-covered-limit.ts': [],
+  'tests/integration/fixtures/codex-bot-records.ts': ['../../real-agent/codex-evidence.ts'],
   'tests/fixtures/claude-covered-versions.ts': [],
   'src/codex-config-keys.ts': [],
 }
@@ -3347,6 +3349,181 @@ describe('SR-8 evidence execution boundaries', () => {
 })
 
 describe('Codex executable inventory and import safety', () => {
+  test('Codex Bot shell chain admits the image, scratch home, model and login before native preparation', () => {
+    const entry = readFileSync(join(INTEGRATION_DIR, 'test-78-fmk-real-codex-bot.sh'), 'utf8')
+    expect(shellEntryFindings('test-78-fmk-real-codex-bot.sh', entry)).toEqual([])
+    const steps = (text: string) => shellLogicalLines(text).filter(line => !isShellNonStep(line)).map(line => line.text.trim())
+    expect(steps(entry).slice(0, 3)).toEqual(['source "$(dirname "$0")/lib/scenario.sh"',
+      'source "$(dirname "$0")/lib/codex-bot-scenario.sh"', 'bot_prepare'])
+    const source = readFileSync(join(INTEGRATION_DIR, 'lib/codex-bot-scenario.sh'), 'utf8')
+    const expected = [
+      '[[ -z "${TMUX+x}" && "${TMUX_TMPDIR:-}" == "${SCENARIO_ROOT}"/* ]] || fail \'private tmux required\'',
+      '[[ "${CODEX_TEST_MODEL:-}" == gpt-6.1-sol ]] || fail \'gate requires the operator-admitted model\'',
+      '[[ -f /run/codex-login/auth.json ]] || fail \'dedicated login mount missing\'',
+      'cp "${SCENARIO_FIXTURES}/codex-bot-native.sh" "${SCENARIO_BIN}/codex-bot-native"',
+      'chmod 700 "${SCENARIO_BIN}/codex-bot-native"', 'bot_assert prepare',
+    ]
+    const audit = (text: string) => {
+      if (JSON.stringify(steps(text).slice(0, 2)) !== JSON.stringify(['require_ci_image codex-bot-scenario', 'require_scenario_home codex-bot-scenario'])) return false
+      const body = /^bot_prepare\(\) \{\n([\s\S]*?)^\}/m.exec(text)?.[1] ?? ''
+      return JSON.stringify(steps(body).slice(0, expected.length)) === JSON.stringify(expected)
+    }
+    expect(audit(source)).toBe(true)
+    for (const changed of [source.replace('require_ci_image codex-bot-scenario', ''),
+      source.replace('require_scenario_home codex-bot-scenario', ''), ...expected.slice(0, 3).map(guard => source.replace(guard, '')),
+      source.replace('bot_prepare() {', 'bot_prepare() {\ncodex --version')]) {
+      expect(changed).not.toBe(source); expect(audit(changed)).toBe(false)
+    }
+  })
+  test('Codex Bot reviewed inputs and native helper inventory cannot drift silently', () => {
+    const files = ['integration/test-78-fmk-real-codex-bot.sh', 'integration/lib/codex-bot-scenario.sh',
+      ...['assertions.ts', 'records.ts', 'file-host.ts', 'native.sh'].map(name => `integration/fixtures/codex-bot-${name}`)]
+    const manifest = JSON.parse(readFileSync(join(TESTS_DIR, 'real-agent/fixtures/input-audit.json'), 'utf8')).codex_bot
+    const sources = Object.fromEntries(files.map(file => [file, readFileSync(join(TESTS_DIR, file), 'utf8')]))
+    const audit = (record: any, inputs: Record<string, string>): string[] => {
+      const failures: string[] = []
+      if (!record || record.gate !== files[0] || record.model !== 'gpt-6.1-sol' || !record.review?.trim()) return ['missing Codex Bot input review']
+      if (!Array.isArray(record.sources) || JSON.stringify(record.sources.map((s: any) => s.path)) !== JSON.stringify(files)) return ['Codex Bot source inventory changed']
+      for (const item of record.sources) {
+        if (typeof inputs[item.path] !== 'string' || !item.reason?.trim()
+          || createHash('sha256').update(inputs[item.path] ?? '').digest('hex') !== item.sha256) failures.push(`Codex Bot input review stale: ${item.path}`)
+      }
+      return failures
+    }
+    expect(audit(manifest, sources)).toEqual([])
+    const actual = filesUnder(INTEGRATION_DIR, path => /(?:\/codex-bot-[^/]+\.(?:ts|sh)|\/test-78-[^/]+\.sh)$/.test(path))
+      .map(path => relative(TESTS_DIR, path)).sort()
+    expect(actual).toEqual([...files].sort())
+    for (const change of [
+      (copy: any) => { copy.sources.pop() },
+      (copy: any) => { copy.sources.push(copy.sources[0]) },
+      (copy: any) => { copy.sources[0].sha256 = '0'.repeat(64) },
+      (copy: any) => { copy.sources[0].reason = '' },
+      (copy: any) => { copy.model = 'unreviewed-model' },
+    ]) {
+      const copy = structuredClone(manifest); change(copy)
+      expect(audit(copy, sources).length).toBeGreaterThan(0)
+    }
+    for (const file of files) expect(audit(manifest, { ...sources, [file]: sources[file] + '\nnew model-visible input or access\n' }).length).toBeGreaterThan(0)
+    assertNoLeak(audit(manifest, sources))
+  })
+  test('Codex Bot native selector guards every access and preserves the serving argv', () => {
+    const source = readFileSync(join(INTEGRATION_DIR, 'fixtures/codex-bot-native.sh'), 'utf8')
+    const expected = [
+      `[[ -f /etc/cscb-ci-image ]] || { echo 'codex-bot-native requires the CI image' >&2; exit 70; }`,
+      '[[ -n "${SCENARIO_ROOT:-}" && "${HOME:-}" == "${SCENARIO_ROOT}"/* ]] || exit 70',
+      'if [[ $# != 1 || "$1" != --version ]]; then',
+      '[[ "${CODEX_HOME:-}" == "${HOME}/.codex" ]] || exit 70',
+      'fi',
+      'unset NODE_EXTRA_CA_CERTS HTTPS_PROXY NO_PROXY',
+      'native="$(env -u TMUX -u TMUX_PANE bun /tests/integration/fixtures/codex-bot-assertions.ts selector "$@")" || exit 70',
+      'if [[ $# == 1 && "$1" == --version ]]; then exec "${native}" "$@"; fi',
+      `policy=(-c 'cli_auth_credentials_store="file"' -c 'tui.show_tooltips=false' -a on-request -s workspace-write)`,
+      'if [[ "${1:-}" == resume ]]; then',
+      'exec "${native}" "$1" "$2" "${policy[@]}" "${@:3}"',
+      'fi',
+      'exec "${native}" "${policy[@]}" "$@"',
+    ]
+    const audit = (text: string) => JSON.stringify(shellLogicalLines(text).filter(line => !isShellNonStep(line)).map(line => line.text.trim())) === JSON.stringify(expected)
+    expect(audit(source)).toBe(true)
+    for (const changed of [source.replace(expected[0]!, ''), source.replace(expected[1]!, ''),
+      source.replace(expected[3]!, ''), source.replace('"$@"', '"startup prompt" "$@"'),
+      'codex --version\n' + source, source.replace(' selector "$@")', ' unchecked "$@")'),
+      source.replace('"${@:3}"', '')]) {
+      expect(changed).not.toBe(source); expect(audit(changed)).toBe(false)
+    }
+  })
+  test('Codex Bot dynamic import graph is explicitly reviewed behind containment', () => {
+    const expected: Record<string, string[]> = {
+      'codex-bot-assertions.ts': ["'../../real-agent/codex-guards.ts'", "join(pkg, 'src/codex-config-keys.ts')",
+        "'./codex-bot-records.ts'", "'./transcript-receipts.ts'", "join(pkg, 'src/agent-profiles.ts')",
+        "'./codex-bot-file-host.ts'", "join(pkg, 'src/permission-action-id.ts')", "join(pkg, 'src/permission-action-id.ts')", "join(pkg, 'src/permission-action-id.ts')"],
+      'codex-bot-file-host.ts': ["'../../real-agent/codex-guards.ts'"],
+      'codex-bot-records.ts': [],
+    }
+    const imports = (text: string) => {
+      const sf = parse(text), loads: string[] = []
+      forEachNode(sf, node => {
+        if (ts.isCallExpression(node) && (node.expression.kind === ts.SyntaxKind.ImportKeyword
+          || ts.isIdentifier(node.expression) && node.expression.text === 'require')) loads.push(node.arguments.map(arg => arg.getText(sf)).join(','))
+      })
+      return loads
+    }
+    for (const [file, loads] of Object.entries(expected)) {
+      const source = readFileSync(join(INTEGRATION_DIR, 'fixtures', file), 'utf8')
+      expect(imports(source)).toEqual(loads)
+      expect(imports(source + "\nasync function unreviewed() { await import('./new-native-driver.ts') }")).not.toEqual(loads)
+    }
+  })
+  test('Codex Bot observation CLI checks containment before package/process access and stays out of host imports', () => {
+    const file = 'tests/integration/fixtures/codex-bot-assertions.ts', source = readFileSync(join(REPO_ROOT, file), 'utf8')
+    const audit = (text: string) => {
+      const sf = parse(text, file), failures: string[] = [], compact = (s: string) => s.replace(/\s+/g, ' ').trim()
+      const entry = sf.statements.at(-1)!
+      if (compact(entry.getText(sf).replace(/^\s*\/\/.*$/gm, '')) !== compact(`if (import.meta.main) main().catch(() => {
+        console.error('FAIL: codex-bot evidence-unavailable-or-rejected'); process.exitCode = 1
+      })`)) failures.push('observation CLI dispatch changed')
+      failures.push(...codexHelperFindings(file, text.slice(0, entry.getStart(sf))))
+      const main = sf.statements.find(s => ts.isFunctionDeclaration(s) && s.name?.text === 'main') as ts.FunctionDeclaration | undefined
+      const prefix = main?.body?.statements.slice(0, 5).map(s => compact(s.getText(sf)))
+      if (JSON.stringify(prefix) !== JSON.stringify([
+        "if (!existsSync('/etc/cscb-ci-image')) throw new Error('image-required')",
+        "const guard = await import('../../real-agent/codex-guards.ts')",
+        'const paths = guard.codexContainment(process.env, realpathSync)',
+        "const pkg = realpathSync(process.env.CSCB_PKG_DIR ?? '/test-repo/node_modules/claude-slack-channel-bots')",
+        "if (!guard.under('/test-repo/node_modules', pkg)) throw new Error('packed-package-required')",
+      ])) failures.push('observation CLI image/scratch checks must precede package/process access')
+      return failures
+    }
+    expect(audit(source)).toEqual([])
+    for (const changed of [source.replace('if (import.meta.main)', 'if (true)'),
+      source.replace("if (!existsSync('/etc/cscb-ci-image')) throw new Error('image-required')", ''),
+      source.replace('const paths = guard.codexContainment(process.env, realpathSync)', 'const paths = {} as any'),
+      source.replace('async function main() {', 'async function main() { const pkg = process.env.CSCB_PKG_DIR;'),
+      "import './unreviewed.ts'\n" + source,
+    ]) { expect(changed).not.toBe(source); expect(audit(changed).length).toBeGreaterThan(0) }
+    const findings: string[] = []
+    for (const path of hostTestFiles()) forEachNode(parseFile(path), node => {
+      const load = moduleLoadOf(node)
+      if (load?.endsWith('/codex-bot-assertions.ts')) findings.push(relative(REPO_ROOT, path))
+    })
+    expect(findings).toEqual([])
+  })
+  test('Codex Bot file host defers all access until its guarded CLI', () => {
+    const file = 'tests/integration/fixtures/codex-bot-file-host.ts', source = readFileSync(join(REPO_ROOT, file), 'utf8')
+    const audit = (text: string) => {
+      const sf = parse(text, file), failures: string[] = [], compact = (s: string) => s.replace(/\s+/g, ' ').trim()
+      const entry = sf.statements.at(-1)!
+      const expected = compact(`if (import.meta.main) main().catch(() => {
+        console.error('FAIL: codex-bot-file-host contained-transport-unavailable'); process.exitCode = 1
+      })`)
+      if (compact(entry.getText(sf)) !== expected) failures.push('file host CLI dispatch changed')
+      // Only this exact dispatch is removed; every other statement/import is
+      // inspected by the existing import-safety audit, without executing it.
+      failures.push(...codexHelperFindings(file, text.slice(0, entry.getStart(sf))))
+      const main = sf.statements.find(s => ts.isFunctionDeclaration(s) && s.name?.text === 'main') as ts.FunctionDeclaration | undefined
+      const prefix = main?.body?.statements.slice(0, 5).map(s => compact(s.getText(sf)))
+      const guarded = [
+        "if (!existsSync('/etc/cscb-ci-image')) throw new Error('image-required')",
+        "const { codexContainment, under } = await import('../../real-agent/codex-guards.ts')",
+        'const paths = codexContainment(process.env, realpathSync)',
+        "const dir = resolve(process.argv[3] ?? '')",
+        "if (!under(paths.root, dir) || lstatSync(dir).isSymbolicLink() || realpathSync(dir) !== dir) throw new Error('scratch-required')",
+      ]
+      if (JSON.stringify(prefix) !== JSON.stringify(guarded)) failures.push('file host image/scratch checks must precede access')
+      expect(CODEX_IMPORT_GRAPH['tests/real-agent/codex-guards.ts']).toEqual([])
+      return failures
+    }
+    expect(audit(source)).toEqual([])
+    for (const changed of [
+      source.replace('if (import.meta.main)', 'if (true)'),
+      source.replace("if (!existsSync('/etc/cscb-ci-image')) throw new Error('image-required')", ''),
+      source.replace('const paths = codexContainment(process.env, realpathSync)', 'const paths = {} as any'),
+      source.replace('async function main() {', "async function main() { Bun.spawn(['native']);"),
+      "import './unreviewed.ts'\n" + source,
+      "Bun.spawn(['native'])\n" + source,
+    ]) { expect(changed).not.toBe(source); expect(audit(changed).length).toBeGreaterThan(0) }
+  })
   test('dual-use admission fixture has only its reviewed receipt edge and erased queue types', () => {
     const file = 'tests/integration/fixtures/ac76-admission.ts'
     const source = readFileSync(join(REPO_ROOT, file), 'utf8')

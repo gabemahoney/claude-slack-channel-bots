@@ -401,6 +401,8 @@ See the testing guide's [fixture assignment contract](../docs/testing-guide.md#f
 
 ```text
 tests/
+  codex-bot-evidence.test.ts       # serving receipt/tool/recovery oracles, native-policy guards and independent leg failures; synthetic controls only
+  slack-stub-server-files.test.ts # opt-in upload/download evidence, loopback HTTPS trust/routing and redaction controls
   agent-delivery-upgrade.test.ts    # historical bytes, materializer/generator refusals; proven resumes, final exact take-ins and success/failure leak controls
   fixtures/
     codex-0.166.0/                # receipt-records.jsonl: native projections; provenance.json: source/transforms and pending transfer verification (see Codex gate and heavy AI)
@@ -684,7 +686,10 @@ tests/
                                    # restoration and same-Conversation refused-time FIFO receipts; gate evidence records each RC run
     test-76-fmk-typed-shutdown.sh  # Lane 1, real server/AD with stub workers: bounded Typed shutdown settling, timeout retention,
                                    # exact restart redelivery/FIFO and zero shutdown calls for the empty peer
+    test-78-fmk-real-codex-bot.sh  # serving Codex 0.166.0 with stub-Claude peer and fake Slack; 21 independent legs,
+                                   # native receipts/tools/relay/instructions/recovery/switching and Codex N3; operator-only on gmahoney-test2
     lib/
+      codex-bot-scenario.sh        # Test 78 production config/launch and fake Slack workloads, lifecycle steps and Test 32 N3 oracle
       membership-load.sh           # selected strict/open fault group, fresh 100,000-join cases and unchanged per-case verdicts
       shared-channel-recovery.sh   # independent production-path setup, observations and cumulative recovery closure
       covered-regressions.sh       # guarded covered counterparts for Tests 21/23/28/42/69, after original Typed checks
@@ -692,6 +697,10 @@ tests/
       real-scenario.sh             # native agent setup, minimal permissions, exact evidence, faults, bounds and once-only EXIT accounting
       scenario.sh                  # shared helper sourced by Test 0 and Tests 5 onwards; SCENARIO_START_ENV supplies fake-only start overrides (see Scenario helper below)
     fixtures/
+      codex-bot-assertions.ts      # image/private-home guarded CLI: AD-bound native observations, usage and closed failure reasons
+      codex-bot-records.ts         # import-safe receipt, tool, recovery, routing and required-leg evidence checks
+      codex-bot-native.sh          # guarded native selector: file login, on-request/workspace-write policy on spawn and resume; no prompt
+      codex-bot-file-host.ts       # contained HTTPS/CONNECT fixture, per-run CA and byte-count/digest evidence
       agent-delivery-switch.ts     # import-safe switch evidence and guarded image executor; shared queue/stub audits, no pane parsing
       typed-shutdown-proof.ts      # Test 76 queue/worker/shim metadata oracle, run with Bun; exact draft/FIFO/shutdown assertions
       agent-delivery-upgrade-case.ts # marker-first adapter: frozen identity, source check, read-only materializer and bridge-owned runtime settings
@@ -2467,7 +2476,7 @@ Under b.e37, fresh validated own-row AD `waiting` can precede hook-owned session
 
 After genuine input, require the authoritative nonempty session and contained AD `jsonl_path`, same-Conversation continuity and fresh-case/unique-session isolation; never recompute a Codex path. Native answer/completion checks verify evidence and never authorize keys.
 
-Test 41 retains basic destinations and ten interleaved sources, FIFO, swallowed text/Enter faults, actual child SIGKILL between successful text and Enter with durable recovery, exact tagged/trailing text, duplicate/usage reporting and closing safety. It does not measure server-backed Codex N3; [Test 32 and the call-budget mapping](../docs/testing-guide.md#agent-director-call-budget-checks) remain separate.
+Test 41 retains basic destinations and ten interleaved sources, FIFO, swallowed text/Enter faults, actual child SIGKILL between successful text and Enter with durable recovery, exact tagged/trailing text, duplicate/usage reporting and closing safety. Serving Codex evidence and N3 belong to [Test 78](#serving-codex-bot-test-78); [Test 32 and its mapped companions](../docs/testing-guide.md#agent-director-call-budget-checks) remain required for their paths.
 
 The five additional heavy scripts live under `tests/real-agent/`, outside `/ci` discovery. `codex-ai-scenario.sh` sources the shared scenario guards, validates the selected model and explicit independent trial 1–3, then calls the same D1 driver. The default full selection in `scripts/real-agent-matrix.ts` executes all five at three trials each alongside the commit-derived Claude jobs, and requires the host login/model too; see [Heavy inventory and invocation](#heavy-inventory-and-invocation) for the full population.
 
@@ -2662,6 +2671,65 @@ Host-safety audits pin the thirteen-module import graph, including `codex-crash-
 
 See [the testing guide](../docs/testing-guide.md#real-agent-evidence-and-heavy-runner) before adding an execution surface or import. Controls are unpaid and cannot supply native acceptance.
 
+#### Serving Codex Bot (Test 78)
+
+[`integration/test-78-fmk-real-codex-bot.sh`](integration/test-78-fmk-real-codex-bot.sh) runs the packed CSCB server with one real Codex Bot, one typed stub-Claude peer and fake Slack. It uses production configuration, reviewed apply, launch, delivery, MCP and relay paths on published AD 0.20.0 and Codex 0.166.0, with gpt-6.1-sol. The stub proves coexistence, routing and the Claude side of Agent Switch; existing real-Claude gates supply native Claude evidence.
+
+Only bootstrap Test 1 is an implicit prerequisite, so Test 78 is independently selectable from Test 41. It remains in discovery and the image inventory but is excluded from the implicit local full selection; the operator's combined selection runs both gates in dedicated login-bearing shards. Use [the operator procedure](../docker/README.md#commands-and-evidence), never a host-native invocation.
+
+Unit controls and plans establish no native acceptance or measured duration. Qualification belongs to the final commit/package/image/runtime/client merge gate, which requires Test 78 even after a local full-selection PASS.
+
+The [scenario helper](integration/lib/codex-bot-scenario.sh) records each of these 21 legs independently; a failing leg stays failed while subsequent legs run. Setup, final evidence and cleanup failures also fail the script.
+
+| Legs | Required evidence |
+|---|---|
+| `delivery-strict`, `delivery-open` | Three channel and three DM inputs per mode: ordered exact receipts/completions, queued-before-delivered reactions by authoritative stub sequence, prompt-free replies to the exact destinations and separate peer traffic. |
+| `tools` | Successful native reply, exact edit of its own post, reaction, history containing that post, and open-mode channel-delivery changes with ignored/restored intake. |
+| `files` | Native upload and attachment download, attempted independently, with matching digests/counts and contained transport evidence. |
+| `relay-allow`, `relay-deny` | Exact shell command shown in Slack; request token, click and delivered decision bound to the allowed or denied filesystem effect. |
+| `question` | Question in Slack and a reply to the person's answer in its thread. |
+| `schedule-interject` | Actual cron acceptance followed by interjection, with ordered native receipts/completion. |
+| `reminder`, `reminder-opt-out` | One reminder after silent completion, then none throughout the observed due interval after the confirmed per-Bot opt-out, with the server default still enabled. |
+| `instructions-shared`, `instructions-own`, `instructions-agent` | Source-only signatures from inherited shared Operator instructions, the Bot's own Operator file and its `AGENTS.md`, without Recall; edits distinguish cold resume from a fresh Conversation. MCP instructions replace neither Operator file. |
+| `restart-server`, `restart-clean`, `restart-stop-start`, `restart-death` | Same Conversation and remembered conversation-only fact across server restart, named `clean_restart`, `stop --stop-bots`/start and session death; first ordinary input and instruction-tail use afterward. |
+| `mcp-recovery` | First input after same-port server replacement reaches the surviving Codex process before its own MCP re-initialization; exact reply through the new session. |
+| `switch-claude`, `switch-codex` | Each direction preserves the old running row across confirmation and the first server restart, then carries accepted, undelivered input through a second restart to the new Agent/session; the independent peer remains unchanged. |
+| `n3` | Test 32's attributed call stream and sliding/turn-end/empty-queue oracle for the serving Codex Bot; see [call-budget checks](../docs/testing-guide.md#agent-director-call-budget-checks). |
+
+The Operator signatures occur beyond byte 16,384 in UTF-8 and never in workload prompts; the own-file tail is checked again after each restart and return to Codex, while `AGENTS.md` supplies a distinct signature. Spawn, reuse and resume receive ordinary first input only after AD readiness, with no startup prompt, `allow_pending`, pane oracle or Codex Busy Send.
+
+The own-instructions leg checks fresh-Conversation identity only after the first real instruction input, exact receipt, completed native turn and expected instruction-derived reply. Readiness may lack a session; the completed input must belong to the newly published AD session, never the old or another Bot's session. Its temporary `resume_enabled=false` setting is restored on success or failure, preserving a failed leg and failing on restoration failure.
+
+Within `instructions-agent`, the original Agent-file turn establishes the Conversation before the gate makes file-only edits to source-only signatures in both `AGENTS.md` and the selected own Operator file; these edits create no configuration review. Instruction loading is established by explicit, verified launches: a cold resume of that same Conversation must use the edited Agent-file signature and the original Operator signature, then a fresh Conversation must use the edited Operator signature. Actual `resume_enabled` and `session_restart_delay` configuration changes retain production review/apply, and the resume-setting restoration covers failures in this extended leg.
+
+Each restart saves its own AD row, observation time and exact selector-log prefix. Clean restart, stop/start and session death require a changed AD `started_at` within that transition, the same native session/path and exactly one matching own-session resume before the first native take-in; an earlier leg's resume cannot qualify. Server-only restart requires the unchanged native launch and no selector invocation in that interval.
+
+Named `clean_restart`, including the instruction-edit cold resume, temporarily enables `session_restart_delay` for the explicit operation, then restores zero on success or failure. Restoration preserves command failures and fails the leg if it cannot restore the setting; it does not enable reconnect before the server-only recovery input.
+
+Agent Switch separates old-life preservation from queued-restart proof. After the first restart, AD must confirm the paused old launch's same-life `ended` row with automatic restart disabled before the accepted, undispatched input is checkpointed. The second server restart lets production startup launch the selected Agent and deliver that waiting input.
+
+Both directions require the sole exact session-bound receipt, durable send/delivery and attributed typed send on the new Agent, with no matching old-Agent receipt, loss or duplicate. The Claude direction uses the canonical stub's structured receipt and AD waiting, and permits no Slack output from that stub turn; the Codex direction additionally requires completed native tool/reply evidence and instruction-tail use. Saved switch evidence is rechecked against full histories and old/new transcripts during later observations and final closure.
+
+`codex-bot-assertions.ts` binds observations to AD's native session/path; `codex-bot-records.ts` verifies the accepted/fixed/sent/delivered chain, exact native take-in offsets, one attributed typed send, FIFO, own-turn completion, model and positive usage. Native tool calls/results and independent Slack effects must agree on destination, thread and content. `recorded: codex-bot native=0.166.0 model=gpt-6.1-sol`, the package/client/runtime line, per-leg verdicts, `duplicates:` and `tokens:` identify the result; fixed failure reasons never echo arbitrary evidence.
+
+Every `chat.postMessage` and `files.completeUploadExternal` record must match exactly one explicit expected effect by method, Bot, channel, thread or intentional top-level destination, payload, success and time window. Expectations follow completed own-turn evidence or the AD-bound permission checks; there is no generic lifecycle-notice or peer-output exemption. Routing checks compare the complete population before any text/thread filtering and repeat after server shutdown.
+
+MCP recovery uses existing timestamped access, initialized and admission logs, with a complete saved log prefix after stop and a different server process on the same port. The required order is first accepted input/native take-in, old-session request on the fresh server, unambiguously attributed anonymous initialization, then a distinct session admitted to the same persona and the successful own-turn reply through it. The unknown-session 404 follows the fresh registry's existing branch and its `server-startup-wiring.test.ts` control; no raw status/header instrumentation is added.
+
+Missing links or overlapping anonymous initializations fail closed; a separately mapped peer initialization is allowed only when unambiguous. Server PID/start ticks identify only CSCB's replacement process; all agent state comes from AD.
+
+The file fixture generates a per-run CA in private scratch and routes only `files.slack.com:443` through a loopback CONNECT listener, with normal TLS validation and trust limited to the CSCB process. Native/AD children and the stub peer shed the CA/proxy variables; production URL, redirect and bearer rules stay in force. Opt-in Slack `file_evidence` retains upload digests/counts and completed file IDs; download proof records the path, bearer presence and bytes served, never bearer values or exported file bytes.
+
+For stub-Claude, a contained wrapper clears those trust/proxy variables and execs the unchanged canonical `stub-claude.sh` beside its unchanged `stub-mcp-session.ts`. A bounded unit control verifies both copied files and the wrapper.
+
+Upload completion records its validated destination from `channel_id`; invalid channel/thread values become fixed markers. Upload proof checks unfiltered completion records against the exact Bot/channel/thread/file ID, bytes/digest and successful own native `reply`, including its file path and destination arguments, within that call/result and completed turn. Download has its own independent verification and cannot supply the upload's time window.
+
+Private HOME and the mode-0700 Agent Folder, explicit `codex_home`, exact auth symlink, native-written config provenance and final checks follow the [canonical login/scratch policy](../docker/README.md#codex-admission-login-and-scratch-lifecycle). The guarded selector applies file-login, on-request and workspace-write policy to both spawn and resume without replacing CSCB's arguments. Source changes require re-review of the `codex_bot` manifest and guarded import graph, with no host-test import of the executable observer.
+
+Test 78 runs `assert_no_server_tmux`, `assert_no_cscb_include_finished` and `assert_no_cscb_delete` in its own shell before PASS, with the existing EXIT cleanup recheck. It never uses the six-entry D1 closing-assertion exception: Test 41's no-server/no-reply rules apply only to D1.
+
+Usage and scratch checks run on exit; scenario cleanup retires the file host and removes its private CA/key material. No login, settings, raw transcript or Agent Folder belongs in retained artifacts.
+
 ### fmk scenarios
 
 The startup sweep makes one service-filtered `list`, then selected Full Row `get` enrichment for each supported, unprotected applied persona's own `cscb_<key>` instance, live or finished, before its latch/cwd verdict. A stray gets one `get` just before its own kill when a hold needs its directory; kept pre-persona rows and strays swept with no hold set get none. Unconfigured own-ID rows use light identity/state facts for retired-entry clears; their note-only diagnostics need no read. Ambiguous own-row reads retain the shared settle confirmation budget. Refused-protected rows receive no get. Sweep call counts include the selected startup reads; test-32's delivery measurement windows start after the sweep.
@@ -2670,6 +2738,8 @@ Each fmk scenario of agent-director's handoff to CSCB, §7 (lifecycle scenario),
 is one script, named here; scenario 14 has no script, and scenario 17 is a
 closing assertion of server-backed fmk scripts. Test 0 is the harness's
 self-check, not a scenario.
+
+The separate [serving Codex Bot gate](#serving-codex-bot-test-78) uses the same server-backed closing assertions and cleanup checks.
 
 Migration fixtures stop all workers and sessions with the still-installed CLI, reconcile every row to `ended` or `missing`, and verify those exact terminal states and metadata survive the released installer. Any later live coverage rebuilds its fixtures after upgrade; no agent runs across installation.
 
@@ -3102,12 +3172,15 @@ per Codex script plus an ordinary shard when ordinary units are selected
   longest first into the ordinary shard with the smallest expected total, from the
   duration table (see Script names, prerequisites and canonical order, and
   The duration table).
-- **Dedicated Codex unit.** A Codex script's unit contains only that script,
-  with no prerequisite beyond test-1; its shard runs exactly test-1 and it.
-  The current full run needs at least 2 shards; a Codex-only selective run may
-  use one. Only dedicated shards get the login mount.
+- **Dedicated Codex unit:** its shard runs exactly test-1 and that script,
+  with no other prerequisite; only dedicated shards get the login mount.
+  The implicit local full selection includes Test 41 and excludes operator-only
+  Test 78, so its minimum is two shards: one Codex and one ordinary.
+  Selecting either Codex gate alone may use one; both need two dedicated
+  shards, plus an ordinary shard if ordinary work is also selected.
 - **Independent tracks.** Ordinary shards form Track A; dedicated login
-  shards form Track B (test-41 today). Shared preparation reserves the whole
+  shards form Track B (test-41, plus test-78 when explicitly selected).
+  Shared preparation reserves the whole
   workload, then A starts while B waits for login. B releases its lease
   after protected retirement/postcheck/scans while A can continue. Neither
   track alone is a full gate. See [Codex lifecycle](../docker/README.md#codex-admission-login-and-scratch-lifecycle).
@@ -3437,7 +3510,7 @@ credentials.
 The credential stage requires the selected Claude API key only
 when the run's scripts, including prerequisites, contain a `-fmk-real-`
 script outside the Codex filename classification. Full runs therefore
-still require it; test-1 plus test-41 and no-model selections admit with
+still require it; test-1 plus either or both Codex gates and no-model selections admit with
 no key. Supplied API keys still reject empty, malformed or short values;
 in keyless selections both supplied families are checked. A nonempty
 `GH_TOKEN` shorter than eight characters also refuses any selection.
@@ -3462,6 +3535,11 @@ Any SCRIPT argument makes the run selective; with none, it is a full run.
 A SCRIPT is a number form (`test-3`) or a whole file name
 (`test-3-cozempic-restart.sh`).
 
+The implicit local full selection excludes only `test-78-fmk-real-codex-bot.sh`;
+Test 41 remains included. Discovery and image checks still cover Test 78, and
+the [combined Epic gate](#two-lane-integration-procedure) requires its explicit
+operator evidence.
+
 A number form matches only the script with
 exactly that number, so `test-2` never matches `test-20`. A script named more
 than once, in either form or both, runs once.
@@ -3471,10 +3549,14 @@ naming it, before the admission lock or any build. When several match
 nothing, the first is the refusal and the others follow as detail lines, in
 argument order.
 
-The run's scripts are the selected scripts, their declared prerequisites
+The run's scripts are the local full population or explicitly selected scripts, their declared prerequisites
 (added automatically, and transitively), and test-1, which is always added.
 They run in canonical order. `/ci test-3` runs test-1, test-2 and test-3, in
 that order, in one shard: test-2 and test-3 are one unit.
+
+The operator-only exclusion is by exact filename, not test number. A dependency
+on that gate is still followed and checked; invalid prerequisite/isolation
+groupings fail rather than silently omitting required work.
 
 A selective run uses the same validation, units and effective N as a full
 run, counted over the run's scripts, so `/ci test-1` (no unit) and
@@ -3506,7 +3588,7 @@ absent from Lane 1; historical commits without Test 75 have an empty Local list.
 |---|---|
 | Lane 1 | Scheduler no-model scripts, excluding bursts, native tests, test-13/test-47, test-75 and batch-only test-31. |
 | Lane 2a | Existing scheduler native Claude/package-install lane, including test-13 and test-47. |
-| Lane 2b | `sched-lanes`: one exclusive 5-CPU batch, test-1 then 17 bursts ascending and test-31 last; operator-run test-41 on gmahoney-test2. |
+| Lane 2b | `sched-lanes`: one exclusive 5-CPU batch, test-1 then 17 bursts ascending and test-31 last; operator-run test-41 and test-78 in separate shards on gmahoney-test2. Twenty workloads, excluding bootstrap. |
 | Heavy | `sched-lanes`: commit-derived Claude invocations on scheduler hosts plus commit-derived operator-run Codex trials on gmahoney-test2. |
 | Local | Test 75 in one disposable-container `/ci` invocation; see Test 75 above. |
 
@@ -3514,11 +3596,13 @@ Use the [scheduler lanes](../docker/README.md#the-scheduler-lanes-lane-2b-and-th
 resume and `merge DIR`. The main driver never uses SSH. A missing or failed
 collab1 part prevents PASS.
 
-Its runners need no Claude key, and the remote
-helper refuses any Claude environment variable or exact `GH_TOKEN`; other
-`GH_TOKEN`-prefixed variables are omitted from its child environments. Every workload
-belongs to one lane, with unchanged assertions,
-trial counts and pass rules. The kit does not execute `otherLanes` entries;
+Its Codex runners use the [keyless operator environment](../docker/README.md#commands-and-evidence).
+Every workload belongs to one lane, with unchanged assertions,
+trial counts and pass rules. The seven planned jobs comprise four scheduler
+jobs and three operator-host jobs (two integration gates and 15 Codex heavy trials).
+
+Neither Codex gate enters Claude discovery/version multiplication or heavy AI criteria.
+The kit does not execute `otherLanes` entries;
 `merge DIR` alone neither runs Local Test 75 nor establishes its pass.
 
 Retain
@@ -3565,7 +3649,8 @@ lane or every integration script; a selective PASS has reader exit **3**.
 The caller judges complete combined coverage under its recorded authorization.
 Do not turn individual verdicts into default-full PASS or change exit codes,
 gate eligibility or cap eligibility. With no SCRIPT arguments, default-full
-continues to mean every integration script.
+means the implicit local population described under [Selective runs](#selective-runs);
+the combined Epic gate additionally requires operator-only Test 78 evidence.
 
 ### Version-specific displayed-state coverage (b.iy3)
 
@@ -6121,17 +6206,24 @@ variable for the integration suite only (see Environment Variables in
   its source has no token-like literal, and it never writes or prints a token
   value (only the token's kind and the first 12 hex digits of its SHA-256) or
   a control `suffix`.
-- It has no `bun test` suite of its own; Test 10 exercises it end to end,
-  Tests 29 and 50 exercise its push control end to end (see below), Test 50 its `users`, `channels` and `replies` lookups, Test 0's `slack_stub_record` leg checks the record's text cut and token
-  replacement. In that same once-invoked leg, a bounded multi-file
+- [`slack-stub-server-files.test.ts`](slack-stub-server-files.test.ts) covers
+  configured-reply metadata, legacy and opt-in upload digest/destination
+  records, exact file-share evidence and bounded synthetic TLS/CONNECT controls.
+  Native file-transfer acceptance remains separate, in the
+  [Test 78 serving gate](#serving-codex-bot-test-78).
+- Test 0's `slack_stub_record` leg checks the record's text cut and token
+  replacement. In this once-invoked leg, a bounded multi-file
   `files.completeUploadExternal` request must answer `ok: true` with every
   distinct requested file ID and exact title in request order; exact answer
   equality rejects a first-file-only response. The leg restores the API override
   and scans records and captured output for leaks on success and failure.
-  This is contained Test 0 evidence, separate from the wiring unit probe's real
+
+  This contained Test 0 evidence is separate from the unit suite, the wiring unit probe's real
   `filesUploadV2` request/forwarding checks and registry reply-files confirmation
-  and ownership checks. Test 20's whole-text checks exercise its
-  `chat.postMessage` record.
+  and ownership checks.
+- Test 10 exercises the stub end to end; Tests 29 and 50 exercise its push
+  control end to end (see below), and Test 50 its `users`, `channels` and
+  `replies` lookups. Test 20's whole-text checks exercise its `chat.postMessage` record.
 
 The push control. `POST /_push` sends one Socket Mode
 `events_api` envelope, shaped as Slack's, to a persona's open WebSocket, so a

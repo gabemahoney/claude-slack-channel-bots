@@ -1,0 +1,527 @@
+/** Test 78 acceptance oracles. Importing performs no I/O or native calls.
+ * Inputs remain private; return values/errors contain only fixed labels/counts. */
+import { projectCodexRollout, type CodexRollout, type CodexWindow } from '../../real-agent/codex-evidence.ts'
+
+export const BOT_LEGS = [
+  'delivery-strict', 'delivery-open', 'tools', 'files', 'relay-allow', 'relay-deny', 'question',
+  'schedule-interject', 'reminder', 'reminder-opt-out', 'instructions-shared', 'instructions-own', 'instructions-agent',
+  'restart-server', 'restart-clean', 'restart-stop-start', 'restart-death', 'mcp-recovery',
+  'switch-claude', 'switch-codex', 'n3',
+] as const
+export type BotLeg = typeof BOT_LEGS[number]
+export function requireEvidence(ok: unknown, reason: string): asserts ok {
+  if (!ok) throw new Error(reason)
+}
+export type ParseReceipt = (value: unknown) => { kind: string; text?: string; uuid?: string }
+export interface NativeBinding { instance: string; session: string; path: string; bytes: Buffer }
+export interface NativeTake { session: string; path: string; offset: number; at: number; uuid?: string; text: string }
+
+/** Read only the supported interactive launch grammar. AD appends paired -c
+ * hook settings and readiness options after CSCB's self-contained options. */
+export function verifyLaunchArguments(args: readonly string[], key: string) {
+  const resume = args[0] === 'resume'
+  if (resume) requireEvidence(/^[A-Za-z0-9_-]+$/.test(args[1] ?? ''), 'resume-session-missing')
+  const options = args.slice(resume ? 2 : 0)
+  requireEvidence(options.length > 0, 'launch-options-missing')
+  for (let i = 0; i < options.length; i++) {
+    const option = options[i]
+    if (/^--(?:config|disable|model)=.+/s.test(option)) continue
+    if (['--no-daemon', '--no-alt-screen', '--dangerously-bypass-hook-trust'].includes(option)) continue
+    if (option === '-c' && /^[A-Za-z_][\w.]*=.+/s.test(options[i + 1] ?? '')) { i++; continue }
+    if (option === '--enable' && options[i + 1] === 'write_stdin_approval') { i++; continue }
+    throw new Error('unexpected-native-launch-argument')
+  }
+  requireEvidence(options.some(arg => arg.includes('.tools.reply.approval_mode="approve"'))
+    && options.some(arg => arg.includes('X-CSCB-Persona') && arg.includes(`"${key}"`)), 'native-policy-missing')
+  return { resume }
+}
+
+/** Serving turns can end after a Slack tool result without terminal prose.
+ * Require the own started/context/receipt/completion chain and real usage;
+ * never manufacture an assistant answer to fit the D1 readback oracle. */
+export function completedServingTurn(rollout: CodexRollout, window: CodexWindow) {
+  requireEvidence(rollout.session === window.session && !rollout.incomplete && Number.isSafeInteger(window.offset)
+    && window.offset >= 0 && window.offset <= rollout.size && Number.isFinite(window.sentAt), 'completion-window-invalid')
+  const after = rollout.records.filter(r => r.offset >= window.offset)
+  const index = after.findIndex(r => r.type === 'response_item' && r.role === 'user' && r.text === window.text && r.at! >= window.sentAt)
+  requireEvidence(index >= 0, 'completion-input-missing')
+  const receipt = after[index]
+  const startIndex = after.slice(0, index).map(r => r.type === 'event_msg' && r.kind === 'task_started').lastIndexOf(true)
+  requireEvidence(startIndex >= 0, 'completion-start-missing')
+  const next = after.findIndex((r, i) => i > index && (r.role === 'user' || r.kind === 'task_started'))
+  const turn = after.slice(startIndex, next < 0 ? undefined : next), start = turn[0]
+  const contexts = turn.filter(r => r.type === 'turn_context')
+  const completed = turn.filter(r => r.type === 'event_msg' && r.kind === 'task_complete')
+  requireEvidence(start.turn && start.at! >= window.sentAt && contexts.length > 0 && contexts.every(r => r.model === window.model && r.at! >= window.sentAt)
+    && completed.length === 1 && completed[0].turn === start.turn && completed[0].offset > receipt.offset
+    && completed[0].at! >= receipt.at! && completed[0].at! <= window.sentAt + 180000
+    && turn.every(r => r.turn === undefined || r.turn === start.turn) && !turn.some(r => r.failed), 'completion-chain-invalid')
+  const terminal = turn.filter(r => r.offset > receipt.offset && r.offset < completed[0].offset)
+  requireEvidence(terminal.every(r => Number.isFinite(r.at) && r.at! >= receipt.at! && r.at! <= completed[0].at!), 'completion-time-invalid')
+  requireEvidence(terminal.some(r => r.role === 'assistant' || r.kind === 'function_call_output'), 'completion-output-missing')
+  const usage = terminal.filter(r => r.usage).at(-1)?.usage
+  requireEvidence(usage && usage.input > 0 && usage.output > 0, 'completion-usage-missing')
+  return { receipt, completion: completed[0], answer: terminal.filter(r => r.role === 'assistant').map(r => r.text ?? '').join('') }
+}
+
+export function nativeRecords(binding: NativeBinding, parse: ParseReceipt) {
+  let rollout: ReturnType<typeof projectCodexRollout>
+  try { rollout = projectCodexRollout(binding.bytes, binding.session) } catch { throw new Error('native-ownership-invalid') }
+  requireEvidence(!rollout.incomplete, 'native-record-incomplete')
+  const takes: NativeTake[] = []
+  const raw: { offset: number; at: number; value: any }[] = []
+  let offset = 0
+  for (const line of binding.bytes.toString('utf8').split('\n').slice(0, -1)) {
+    let value: any
+    try { value = JSON.parse(line) } catch { throw new Error('native-record-invalid') }
+    const at = typeof value.timestamp === 'number' ? value.timestamp : Date.parse(value.timestamp ?? '')
+    const result = parse(value)
+    if (result.kind === 'take-in') {
+      requireEvidence(Number.isFinite(at) && typeof result.text === 'string', 'native-take-invalid')
+      takes.push({ session: binding.session, path: binding.path, offset, at, text: result.text!, uuid: result.uuid })
+    }
+    raw.push({ offset, at, value }); offset += Buffer.byteLength(line) + 1
+  }
+  return { rollout, takes, raw }
+}
+
+/** Full durable history, including reminders, is mandatory. Never infer a
+ * session/path from a filename: every binding was read from this Bot's AD row. */
+export function verifyBotReceipts(input: {
+  instance: string; journal: readonly any[]; bindings: readonly NativeBinding[]; parse: ParseReceipt; model: string
+  sends: readonly { text: string; at: number; instanceId?: string }[]
+}) {
+  const { journal, instance } = input
+  const accepted = journal.filter(r => r.kind === 'accepted' && !r.compact).sort((a, b) => a.seq - b.seq)
+  requireEvidence(accepted.length > 0 && new Set(accepted.map(r => r.seq)).size === accepted.length, 'accepted-history-invalid')
+  requireEvidence(input.bindings.length > 0 && input.bindings.every(b => b.instance === instance && b.session && b.path)
+    && new Set(input.bindings.map(b => b.session)).size === input.bindings.length
+    && new Set(input.bindings.map(b => b.path)).size === input.bindings.length, 'native-binding-invalid')
+  const native = input.bindings.map(b => ({ binding: b, ...nativeRecords(b, input.parse) }))
+  let previousAt = -Infinity, previousDelivered = -Infinity, parts = 0
+  const used = new Set<string>(), completions: { seq: number; session: string; at: number; receiptAt: number; text: string }[] = []
+  for (const item of accepted) {
+    requireEvidence(Number.isSafeInteger(item.seq) && Number.isFinite(item.received_at), 'acceptance-invalid')
+    if (item.reminder_for !== undefined) requireEvidence(item.source === 'interject' && item.sender === 'reply-reminder'
+      && accepted.some(other => other.seq === item.reminder_for && other.source === 'slack' && other.seq < item.seq), 'reminder-provenance-invalid')
+    const fixed = journal.filter(r => r.kind === 'fixed' && r.seq === item.seq)
+    requireEvidence(fixed.length === 1 && Array.isArray(fixed[0].parts) && fixed[0].parts.length > 0, 'fixed-parts-missing')
+    for (const [index, text] of fixed[0].parts.entries()) {
+      const part = index + 1
+      const sends = journal.filter(r => r.kind === 'sent' && r.seq === item.seq && r.part === part)
+      const delivered = journal.filter(r => r.kind === 'delivered' && r.seq === item.seq && r.part === part)
+      requireEvidence(sends.length === 1 && sends[0].send_kind === 'text' && !sends[0].unknown_outcome, 'duplicate-or-uncertain-send')
+      requireEvidence(delivered.length === 1, 'durable-receipt-missing-or-duplicate')
+      const sent = sends[0], done = delivered[0]
+      requireEvidence(Number.isFinite(sent.at) && sent.at >= item.received_at && sent.at >= previousDelivered
+        && Number.isFinite(done.at) && done.at >= sent.at, 'typed-fifo-invalid')
+      const owner = native.find(n => n.binding.path === done.receipt?.path)
+      requireEvidence(owner && typeof sent.session_id === 'string' && typeof sent.transcript_path === 'string'
+        && Number.isSafeInteger(sent.transcript_size) && sent.transcript_size >= 0
+        && (!sent.session_id || sent.session_id === owner.binding.session)
+        && (!sent.transcript_path || sent.transcript_path === owner.binding.path), 'durable-session-mismatch')
+      const hits = native.flatMap(n => n.takes).filter(t => t.text === text && t.at >= item.received_at)
+      requireEvidence(hits.length === 1, 'native-take-missing-or-duplicate')
+      const take = hits[0], identity = `${take.path}:${take.offset}`
+      requireEvidence(take.path === done.receipt.path && take.session === owner.binding.session
+        && done.receipt.offset === take.offset && (!done.receipt.uuid || done.receipt.uuid === take.uuid)
+        && !used.has(identity) && take.at >= previousAt && take.at >= sent.at && take.at <= done.at, 'receipt-binding-or-order-invalid')
+      const typed = input.sends.filter(s => s.instanceId === instance && s.text === text && s.at >= item.received_at)
+      requireEvidence(typed.length === 1 && typed[0].at >= previousDelivered && typed[0].at <= take.at, 'attributed-send-invalid')
+      // A model turn is independent evidence; successful typing is insufficient.
+      let complete: ReturnType<typeof completedServingTurn>
+      try { complete = completedServingTurn(owner.rollout, { session: owner.binding.session,
+        offset: sent.transcript_size ?? 0, sentAt: sent.at, text, model: input.model }) }
+      catch { throw new Error('native-completion-invalid') }
+      used.add(identity); previousAt = take.at; previousDelivered = done.at; parts++
+      requireEvidence(complete.receipt.offset === take.offset, 'completion-receipt-mismatch')
+      completions.push({ seq: item.seq, session: take.session, at: complete.completion.at!, receiptAt: take.at, text: complete.answer })
+    }
+  }
+  return { originals: accepted.filter(a => a.reminder_for === undefined).length,
+    reminders: accepted.filter(a => a.reminder_for !== undefined).length, parts, duplicates: 0, completions }
+}
+
+/** Native tool requests and their corresponding results inside one own turn.
+ * The caller also verifies the independent Slack/production effect. */
+export function verifyNativeTools(raw: readonly { at: number; value: any }[], since: number, until: number, names: readonly string[]) {
+  requireEvidence(Number.isFinite(since) && Number.isFinite(until) && until >= since, 'tool-window-invalid')
+  const window = raw.filter(r => r.at >= since && r.at <= until), rows = window.map(r => r.value.payload)
+  const outputs: { name: string; output: any; arguments: string; at: number; resultAt: number }[] = []
+  for (const name of names) {
+    const calls = rows.filter(p => p?.type === 'function_call' && typeof p.name === 'string' && p.name.endsWith(`__${name}`))
+    requireEvidence(calls.length > 0 && new Set(calls.map(p => p.call_id)).size === calls.length, 'native-tool-result-missing')
+    for (const call of calls) {
+      const results = rows.filter(r => r?.type === 'function_call_output' && r.call_id === call.call_id)
+      requireEvidence(typeof call.call_id === 'string' && results.length === 1 && rows.indexOf(results[0]) > rows.indexOf(call)
+        && typeof results[0].output === 'string', 'native-tool-result-missing')
+      let output: any
+      try { output = JSON.parse(results[0].output) } catch { throw new Error('native-tool-result-invalid') }
+      requireEvidence(output && Array.isArray(output.content) && output.isError !== true, 'native-tool-result-invalid')
+      outputs.push({ name, output, arguments: call.arguments, at: window[rows.indexOf(call)].at, resultAt: window[rows.indexOf(results[0])].at })
+    }
+  }
+  return outputs
+}
+
+export function verifyToolEffects(operations: readonly any[], outputs: readonly { name: string; output: any }[], channel: string, incomingTs: string) {
+  const posts = operations.filter(r => r.method === 'chat.postMessage' && r.channel === channel && r.text === 'TOOLS78-FIRST')
+  requireEvidence(posts.length === 1 && typeof posts[0].response_ts === 'string', 'own-post-missing')
+  requireEvidence(operations.some(r => r.method === 'chat.update' && r.channel === channel && r.message_ts === posts[0].response_ts
+    && r.text === 'TOOLS78-EDITED'), 'edit-effect-missing')
+  requireEvidence(operations.some(r => r.method === 'reactions.add' && r.channel === channel && r.name === 'white_check_mark'
+    && r.timestamp === incomingTs), 'native-reaction-effect-missing')
+  requireEvidence(operations.some(r => r.method === 'conversations.history' && r.channel === channel), 'history-request-missing')
+  // The existing opt-in history fixture records posts, not subsequent edits.
+  const histories = outputs.filter(r => r.name === 'fetch_messages').flatMap(r => r.output.content).filter(r => r.type === 'text')
+  requireEvidence(histories.some(r => {
+    try {
+      const messages = JSON.parse(r.text)
+      return Array.isArray(messages) && messages.some(m => m.ts === posts[0].response_ts && m.text === 'TOOLS78-FIRST')
+    } catch { return false }
+  }), 'history-content-missing')
+}
+
+export function verifyLongInstruction(bytes: Buffer, signature: string) {
+  const marker = Buffer.from(signature), offset = bytes.indexOf(marker)
+  requireEvidence(signature.length > 8 && bytes.length < 131072 && offset > 16384
+    && bytes.indexOf(marker, offset + marker.length) === -1, 'long-prompt-tail-missing')
+}
+
+export interface ExpectedSlackOutput {
+  method: 'chat.postMessage' | 'files.completeUploadExternal'
+  label: string; channel: string; thread: string | null; since: number; until: number
+  text?: string; fileIds?: readonly string[]
+}
+
+/** All message posts and completed file shares, not a text/thread-filtered
+ * subset. Each expected effect comes from an asserted own turn or AD-bound
+ * permission prompt; no generic server-notice or peer-output exemption. */
+export function verifyOutputPopulation(records: readonly any[], expected: readonly ExpectedSlackOutput[]) {
+  const posts = records.filter(r => r.event === 'api' && ['chat.postMessage', 'files.completeUploadExternal'].includes(r.method))
+  requireEvidence(posts.length === expected.length, 'unexpected-output-count')
+  const matched = new Set<number>()
+  for (const output of expected) {
+    requireEvidence(Number.isFinite(output.since) && Number.isFinite(output.until) && output.since <= output.until, 'output-window-invalid')
+    const hits = posts.map((post, index) => ({ post, index })).filter(({ post }) => {
+      const at = Date.parse(post.ts)
+      return post.method === output.method && post.label === output.label && post.channel === output.channel
+        && (post.thread_ts ?? null) === output.thread && post.answer === 'ok' && at >= output.since && at <= output.until
+        && (output.method === 'chat.postMessage' ? post.text === output.text : JSON.stringify(post.file_ids) === JSON.stringify(output.fileIds))
+    })
+    requireEvidence(hits.length === 1 && !matched.has(hits[0].index), 'output-destination-or-count-invalid')
+    matched.add(hits[0].index)
+  }
+}
+
+export function verifyRouting(journals: Record<string, readonly any[]>, records: readonly any[], expected: readonly { key: string; ts: string; channel: string; accepted: boolean }[], outputs: readonly ExpectedSlackOutput[] = []) {
+  requireEvidence(expected.length > 0, 'routing-expectations-missing')
+  for (const input of expected) {
+    for (const [key, journal] of Object.entries(journals)) {
+      const hits = journal.filter(r => r.kind === 'accepted' && !r.compact && r.source === 'slack' && r.ts === input.ts)
+      requireEvidence(hits.length === (key === input.key && input.accepted ? 1 : 0)
+        && hits.every(r => r.channel === input.channel), 'cross-bot-or-duplicate-intake')
+    }
+    requireEvidence(!records.some(r => r.event === 'api' && r.method === 'chat.postMessage' && r.thread_ts === input.ts
+      && (r.label !== input.key || r.channel !== input.channel || !input.accepted)), 'cross-bot-post')
+  }
+  verifyOutputPopulation(records, outputs)
+}
+
+export function verifySlackReply(records: readonly any[], input: {
+  label: string; channel: string; thread: string; text: string; since: number
+}) {
+  const posts = records.filter(r => r.event === 'api' && r.method === 'chat.postMessage' && r.text === input.text && Date.parse(r.ts) >= input.since)
+  requireEvidence(posts.length === 1 && posts[0].answer === 'ok' && posts[0].label === input.label
+    && posts[0].channel === input.channel && posts[0].thread_ts === input.thread, 'reply-destination-or-count-invalid')
+  return posts[0]
+}
+
+export function verifyReactions(records: readonly any[], input: { label: string; channel: string; ts: string; queued: string; delivered: string }) {
+  const sequence: number[] = []
+  for (const name of [input.queued, input.delivered]) {
+    const hits = records.filter(r => r.event === 'api' && r.method === 'reactions.add' && r.timestamp === input.ts && r.name === name)
+    requireEvidence(hits.length === 1 && hits[0].label === input.label && hits[0].channel === input.channel && hits[0].answer === 'ok', 'reaction-binding-invalid')
+    requireEvidence(Number.isSafeInteger(hits[0].seq) && hits[0].seq > 0, 'reaction-sequence-invalid')
+    sequence.push(hits[0].seq)
+  }
+  requireEvidence(sequence[0] < sequence[1], 'reaction-order-invalid')
+}
+
+export function verifyDeliveryMode(mode: string, entries: readonly { ts: string; answer: string }[], journal: readonly any[], completions: readonly { seq: number; receiptAt: number }[]) {
+  requireEvidence(['strict', 'open'].includes(mode) && entries.length === 6 && new Set(entries.map(e => e.ts)).size === 6, 'delivery-mode-population-invalid')
+  let previousSeq = -1, previousTake = -Infinity
+  for (const [i, entry] of entries.entries()) {
+    const route = i < 3 ? 'channel' : 'dm', channel = i < 3 ? 'C0CODEX78' : 'D0CODEX78'
+    const hits = journal.filter(r => r.kind === 'accepted' && !r.compact && r.source === 'slack' && r.ts === entry.ts)
+    requireEvidence(entry.answer === `${mode}-${route}-${i % 3 + 1}` && hits.length === 1 && hits[0].channel === channel, 'delivery-mode-destination-invalid')
+    const done = completions.filter(c => c.seq === hits[0].seq)
+    requireEvidence(done.length === 1 && hits[0].seq > previousSeq && Number.isFinite(done[0].receiptAt) && done[0].receiptAt >= previousTake,
+      'delivery-mode-order-invalid')
+    previousSeq = hits[0].seq; previousTake = done[0].receiptAt
+  }
+}
+
+export interface SwitchQueued { row: any; item: any; observedAt: number; records: any[] }
+export function verifySwitchQueued(before: any, row: any, journal: readonly any[], ts: string, at: number): SwitchQueued {
+  requireEvidence(before?.instance_id && row?.instance_id === before.instance_id && row.agent === before.agent
+    && row.session_id && row.session_id === before.session_id && row.started_at === before.started_at && row.state === 'ended', 'switch-old-life-not-ended')
+  const items = journal.filter(r => r.kind === 'accepted' && !r.compact && r.source === 'slack' && r.ts === ts)
+  requireEvidence(items.length === 1 && Number.isSafeInteger(items[0].seq) && items[0].seq > 0
+    && Number.isFinite(at) && Number.isFinite(items[0].received_at) && items[0].received_at <= at,
+    'switch-queued-input-missing')
+  const item = items[0]
+  requireEvidence(journal.filter(r => r.seq === item.seq).every(r => ['accepted', 'fixed'].includes(r.kind)), 'switch-input-already-dispatched')
+  return { row, item, observedAt: at, records: journal.filter(r => r.seq === item.seq) }
+}
+
+/** Both Agent directions use the same durable/typed receipt contract. Native
+ * Codex completion/tools are additionally checked by verifyBotReceipts/reply;
+ * the approved Claude stub proves exact structured take-in and AD waiting. */
+export function verifySwitchDelivery(input: {
+  before: any; after: any; queued: SwitchQueued; agent: string; journal: readonly any[];
+  takes: readonly NativeTake[]; sends: readonly { text: string; at: number; instanceId?: string }[]
+}) {
+  const { before, after, queued, journal, takes, sends } = input
+  // Recovery may add the queue's attempt watermark; receiptJournal uses the
+  // same normalization. Every original identity/payload field must survive.
+  const acceptance = (item: any) => JSON.stringify({ ...item, attempt_high_watermark: undefined })
+  requireEvidence(queued?.item && queued?.row, 'switch-queued-proof-missing')
+  const retained = verifySwitchQueued(before, queued.row, queued.records, queued.item.ts, queued.observedAt)
+  requireEvidence(acceptance(retained.item) === acceptance(queued.item), 'switch-queued-input-changed')
+  const start = Date.parse(after?.started_at ?? '')
+  requireEvidence(['claude', 'codex'].includes(input.agent) && after.agent === input.agent && before.agent !== after.agent
+    && after.state === 'waiting' && before.instance_id === after.instance_id && before.session_id && after.session_id
+    && before.session_id !== after.session_id && before.jsonl_path !== after.jsonl_path && after.jsonl_path
+    && Number.isFinite(start) && start >= queued.observedAt && after.started_at !== before.started_at, 'agent-switch-not-fresh')
+  const accepted = journal.filter(r => r.kind === 'accepted' && !r.compact && r.seq === queued.item.seq)
+  requireEvidence(accepted.length === 1 && acceptance(accepted[0]) === acceptance(queued.item), 'switch-queued-input-changed')
+  const records = journal.filter(r => r.seq === queued.item.seq && !(r.kind === 'accepted' && r.compact)), fixed = records.filter(r => r.kind === 'fixed')
+  requireEvidence(records.every(r => ['accepted', 'fixed', 'sent', 'delivered'].includes(r.kind))
+    && fixed.length === 1 && Array.isArray(fixed[0].parts) && fixed[0].parts.length > 0
+    && fixed[0].parts.every((p: unknown) => typeof p === 'string' && p.length > 0)
+    && records.length === 2 + fixed[0].parts.length * 2, 'switch-queued-input-lost')
+  let previous = queued.observedAt
+  for (const [index, text] of fixed[0].parts.entries()) {
+    const part = index + 1, sent = records.filter(r => r.kind === 'sent' && r.part === part), done = records.filter(r => r.kind === 'delivered' && r.part === part)
+    const hits = takes.filter(t => t.text === text && t.at >= queued.item.received_at)
+    requireEvidence(sent.length === 1 && done.length === 1 && hits.length === 1, 'switch-receipt-missing-or-duplicate')
+    const s = sent[0], d = done[0], take = hits[0]
+    requireEvidence(s.send_kind === 'text' && !s.unknown_outcome && Number.isFinite(s.at) && s.at >= start && s.at >= previous
+      && typeof s.session_id === 'string' && typeof s.transcript_path === 'string' && Number.isSafeInteger(s.transcript_size) && s.transcript_size >= 0
+      && (!s.session_id || s.session_id === after.session_id) && (!s.transcript_path || s.transcript_path === after.jsonl_path)
+      && take.session === after.session_id && take.path === after.jsonl_path && Number.isFinite(take.at) && take.at >= s.at
+      && Number.isFinite(d.at) && d.at >= take.at && Number.isSafeInteger(take.offset) && take.offset >= s.transcript_size
+      && d.receipt?.path === take.path && d.receipt?.offset === take.offset && (!d.receipt.uuid || d.receipt.uuid === take.uuid), 'switch-receipt-wrong-life')
+    const typed = sends.filter(s => s.instanceId === after.instance_id && s.text === text && s.at >= queued.item.received_at)
+    requireEvidence(typed.length === 1 && typed[0].at >= start && typed[0].at <= take.at, 'switch-send-wrong-life')
+    previous = d.at
+  }
+  return queued.item.seq as number
+}
+
+export function verifyContinuation(before: any, after: any, oldFact: string, newAnswer: string, fresh = false) {
+  requireEvidence(before?.instance_id && before.instance_id === after?.instance_id && before.session_id && after.session_id
+    && (fresh ? before.session_id !== after.session_id : before.session_id === after.session_id), 'conversation-identity-invalid')
+  requireEvidence(oldFact.length > 8 && (fresh ? !newAnswer.includes(oldFact) : newAnswer.includes(oldFact)), 'conversation-behavior-invalid')
+}
+
+/** Readiness may have no conversation. Freshness is checked only after the
+ * first real input has a receipt and completion in this AD-observed session. */
+export function verifyFreshConversation(before: any, after: any, complete: { session: string } | undefined) {
+  requireEvidence(before.instance_id && before.instance_id === after.instance_id && before.agent === 'codex' && after.agent === 'codex'
+    && before.session_id && after.session_id && after.jsonl_path && before.session_id !== after.session_id
+    && after.state === 'waiting' && complete?.session === after.session_id, 'fresh-conversation-missing')
+}
+
+export function verifyLifecycleTransition(input: {
+  before: any; after: any; since: number; until: number; takeAt: number; kind: string
+  launches: readonly { at: number; instance: string; resume: boolean; session: string | null }[]
+}) {
+  const { before, after, since, until, takeAt, kind } = input
+  requireEvidence(['server', 'clean', 'stop-start', 'death'].includes(kind) && Number.isFinite(since) && since <= takeAt && takeAt <= until,
+    'transition-window-invalid')
+  requireEvidence(before.instance_id && before.instance_id === after.instance_id && before.agent === 'codex' && after.agent === 'codex'
+    && before.session_id && before.session_id === after.session_id && before.jsonl_path === after.jsonl_path && after.state === 'waiting', 'transition-conversation-changed')
+  const launches = input.launches.filter(r => r.at >= since && r.at <= until)
+  if (kind === 'server') {
+    requireEvidence(before.started_at && before.started_at === after.started_at && launches.length === 0, 'server-restarted-native-launch')
+  } else {
+    const start = Date.parse(after.started_at ?? '')
+    requireEvidence(before.started_at && before.started_at !== after.started_at && Number.isFinite(start) && start >= since && start <= takeAt,
+      'native-relaunch-missing')
+    requireEvidence(launches.length === 1 && launches[0].instance === after.instance_id && launches[0].resume === true
+      && launches[0].session === before.session_id && launches[0].at <= takeAt, 'transition-resume-missing')
+  }
+}
+
+const MCP_RECOVERY_REASONS = [
+  'log-invalid', 'log-boundary-lost', 'checkpoint-missing', 'old-admission-missing',
+  'server-identity-invalid', 'server-unchanged', 'port-changed', 'native-changed',
+  'input-not-first', 'input-order-invalid', 'old-session-missing', 'new-admission-missing',
+  'new-admission-ambiguous', 'session-reused', 'persona-changed', 'init-unbound',
+  'init-before-input', 'init-order-invalid', 'reply-missing', 'reply-session-invalid', 'cross-post',
+] as const
+
+/** Closed diagnostics only; native/HTTP values and arbitrary exceptions never escape. */
+export function botEvidenceFailureReason(error: unknown): string {
+  return error instanceof Error && MCP_RECOVERY_REASONS.some(reason => error.message === `mcp-recovery-${reason}`)
+    ? error.message : 'evidence-unavailable-or-rejected'
+}
+
+export type McpAccess = { kind: 'access'; at: number; line: number; session: string | null; method: string }
+export type McpAdmission = { kind: 'admitted'; at: number; line: number; session: string; persona: string }
+export type McpLogEvent = McpAccess | McpAdmission | { kind: 'initialized'; at: number; line: number; session: string }
+export interface BotServerIdentity { pid: number; startTicks: string; port: number; observedAt: number }
+
+/** Timestamped production logging.ts lines, not terminal text or a new seam. */
+export function mcpLogEvents(text: string): McpLogEvent[] {
+  requireEvidence(!text || text.endsWith('\n'), 'mcp-recovery-log-invalid')
+  const events: McpLogEvent[] = []
+  for (const [line, raw] of text.split('\n').entries()) {
+    if (!raw.includes('[slack] HTTP ') && !raw.includes('[registry] Mapped MCP session ID ')
+      && !/\[slack\] Session ".*" initialized/.test(raw)) continue
+    const timed = /^\[([^\]]+)\] (.*)$/.exec(raw), at = Date.parse(timed?.[1] ?? '')
+    requireEvidence(timed && Number.isFinite(at), 'mcp-recovery-log-invalid')
+    const access = /^\[slack\] HTTP ([A-Z]+) (\/[^ ]*) session=(\(none\)|[A-Za-z0-9_-]{1,128})$/.exec(timed[2])
+    const admitted = /^\[registry\] Mapped MCP session ID "([A-Za-z0-9_-]{1,128})" to persona=([a-z0-9_-]+)$/.exec(timed[2])
+    const initialized = /^\[slack\] Session "([A-Za-z0-9_-]{1,128})" initialized$/.exec(timed[2])
+    requireEvidence(access || admitted || initialized, 'mcp-recovery-log-invalid')
+    if (access && access[2] === '/mcp') events.push({ kind: 'access', at, line, method: access[1], session: access[3] === '(none)' ? null : access[3] })
+    if (admitted) events.push({ kind: 'admitted', at, line, session: admitted[1], persona: admitted[2] })
+    if (initialized) events.push({ kind: 'initialized', at, line, session: initialized[1] })
+  }
+  requireEvidence(events.every((e, i) => i === 0 || e.at >= events[i - 1].at), 'mcp-recovery-log-invalid')
+  return events
+}
+
+export function lastMcpAdmission(log: string, key: string): McpAdmission {
+  const admission = mcpLogEvents(log).filter((e): e is McpAdmission => e.kind === 'admitted' && e.persona === key).at(-1)
+  requireEvidence(admission, 'mcp-recovery-old-admission-missing')
+  return admission
+}
+
+/** Correlate anonymous init accesses only where the trace is unambiguous.
+ * Each first access with a newly issued ID consumes one outstanding init.
+ * Overlapping anonymous inits stay unbound for the entire ambiguous group;
+ * neither proximity nor the order in which their responses finish resolves it. */
+function mcpInitializers(events: McpLogEvent[], previous: McpLogEvent[]) {
+  const seen = new Set(previous.flatMap(e => e.session === null ? [] : [e.session]))
+  const initializers = new Map<string, McpAccess | undefined>()
+  let pending: McpAccess[] = [], ambiguous = false
+  for (const event of events) {
+    if (event.kind !== 'access') continue
+    if (event.method === 'POST' && event.session === null) { pending.push(event); if (pending.length > 1) ambiguous = true }
+    if (event.session !== null && !seen.has(event.session)) {
+      seen.add(event.session)
+      initializers.set(event.session, !ambiguous && pending.length === 1 ? pending[0] : undefined)
+      pending.shift()
+      if (pending.length === 0) ambiguous = false
+    }
+  }
+  return initializers
+}
+
+/** Existing access/admission records plus actual own-turn native evidence.
+ * The observer supplies a log slice cut while the old server was stopped.
+ * A changed server process has a fresh in-memory registry: server.ts's
+ * unknown-session route is pinned by server-startup-wiring.test.ts. */
+export function verifyMcpRecovery(input: {
+  key: string; before: { server: BotServerIdentity; native: any; log: string; session: string }
+  after: { server: BotServerIdentity; native: any; log: string }
+  journal: readonly any[]; seq: number; takeAt: number; completeAt: number
+  native: readonly { at: number; value: any }[]; slack: readonly any[]; replyText: string
+}) {
+  const { before, after, key, takeAt, completeAt } = input
+  for (const s of [before.server, after.server]) requireEvidence(Number.isSafeInteger(s.pid) && s.pid > 0
+    && /^[1-9][0-9]*$/.test(s.startTicks) && Number.isSafeInteger(s.port) && s.port > 0 && s.port <= 65535
+    && Number.isFinite(s.observedAt), 'mcp-recovery-server-identity-invalid')
+  requireEvidence(before.server.pid !== after.server.pid || before.server.startTicks !== after.server.startTicks, 'mcp-recovery-server-unchanged')
+  requireEvidence(before.server.port === after.server.port, 'mcp-recovery-port-changed')
+  requireEvidence(before.native.instance_id === `cscb_${key}` && before.native.instance_id === after.native.instance_id
+    && before.native.agent === 'codex' && after.native.agent === 'codex' && before.native.session_id
+    && before.native.session_id === after.native.session_id && before.native.started_at && before.native.started_at === after.native.started_at
+    && before.native.jsonl_path && before.native.jsonl_path === after.native.jsonl_path, 'mcp-recovery-native-changed')
+  const previous = mcpLogEvents(before.log), old = lastMcpAdmission(before.log, key)
+  requireEvidence(old.session === before.session && old.at <= before.server.observedAt, 'mcp-recovery-old-admission-missing')
+  const accepted = input.journal.filter(r => r.kind === 'accepted' && !r.compact && r.received_at >= before.server.observedAt).sort((a, b) => a.seq - b.seq)
+  const item = accepted.find(r => r.seq === input.seq)
+  requireEvidence(item && item === accepted[0] && item.source === 'slack', 'mcp-recovery-input-not-first')
+  const delivered = input.journal.filter(r => r.kind === 'delivered' && r.seq === input.seq)
+  requireEvidence(after.server.observedAt > before.server.observedAt && Number.isFinite(takeAt) && Number.isFinite(completeAt)
+    && item.received_at >= after.server.observedAt && takeAt >= item.received_at && completeAt >= takeAt
+    && delivered.length === 1 && delivered[0].at >= takeAt && delivered[0].at <= completeAt, 'mcp-recovery-input-order-invalid')
+  const events = mcpLogEvents(after.log).filter(e => e.at <= completeAt)
+  const lost = events.find((e): e is McpAccess => e.kind === 'access' && e.method === 'POST' && e.session === old.session && e.at >= takeAt)
+  requireEvidence(lost, 'mcp-recovery-old-session-missing')
+  const mapped = events.filter((e): e is McpAdmission => e.kind === 'admitted' && e.persona === key)
+  if (mapped.length === 0 && events.some(e => e.kind === 'admitted' && e.line > lost.line)) throw new Error('mcp-recovery-persona-changed')
+  requireEvidence(mapped.length > 0, 'mcp-recovery-new-admission-missing')
+  requireEvidence(mapped.length === 1, 'mcp-recovery-new-admission-ambiguous')
+  const admitted = mapped[0]
+  requireEvidence(admitted.session !== old.session, 'mcp-recovery-session-reused')
+  const init = mcpInitializers(events, previous).get(admitted.session)
+  requireEvidence(init, 'mcp-recovery-init-unbound')
+  requireEvidence(init.at > takeAt, 'mcp-recovery-init-before-input')
+  const initialized = events.filter(e => e.kind === 'initialized' && e.session === admitted.session)
+  requireEvidence(init.line > lost.line && initialized.length === 1 && initialized[0].line > init.line
+    && admitted.line > initialized[0].line, 'mcp-recovery-init-order-invalid')
+
+  const native = input.native.filter(r => r.at >= takeAt && r.at <= completeAt)
+  const calls = native.filter(r => r.value.payload?.type === 'function_call' && r.value.payload.name?.endsWith('__reply'))
+  requireEvidence(calls.length === 1, 'mcp-recovery-reply-missing')
+  const call = calls[0]
+  let args: any
+  try { args = JSON.parse(call.value.payload.arguments) } catch { throw new Error('mcp-recovery-reply-missing') }
+  requireEvidence(args.chat_id === item.channel && args.thread_ts === item.ts && args.text === input.replyText, 'mcp-recovery-reply-missing')
+  try { verifyNativeTools(native, takeAt, completeAt, ['reply']) } catch { throw new Error('mcp-recovery-reply-missing') }
+  const output = native.find(r => r.value.payload?.type === 'function_call_output' && r.value.payload.call_id === call.value.payload.call_id)!
+  const slack = input.slack.filter(r => Date.parse(r.ts) >= after.server.observedAt && Date.parse(r.ts) <= completeAt)
+  let post: any
+  try { post = verifySlackReply(slack, { label: key, channel: item.channel, thread: item.ts, text: input.replyText, since: call.at }) }
+  catch { throw new Error('mcp-recovery-reply-missing') }
+  requireEvidence(!slack.some(r => r.event === 'api' && r.method === 'chat.postMessage' && r !== post
+    && (r.label === key || r.thread_ts === item.ts)), 'mcp-recovery-cross-post')
+  const postAt = Date.parse(post.ts)
+  const request = events.filter((e): e is McpAccess => e.kind === 'access' && e.method === 'POST'
+    && (e.session === old.session || e.session === admitted.session) && e.at >= call.at && e.at <= postAt).at(-1)
+  requireEvidence(request && request.session === admitted.session && request.line > admitted.line && postAt <= output.at
+    && !events.some(e => e.kind === 'access' && e.method === 'POST' && e.session === old.session
+      && e.line > admitted.line && e.at <= output.at), 'mcp-recovery-reply-session-invalid')
+  return { serverChanged: true, samePort: true, inputBeforeInit: true, oldSessionUsed: true,
+    reinitialized: true, samePersona: true, replyOnNewSession: true }
+}
+
+export function verifyPermission(input: {
+  before: any; after: any; instance: string; command: string; decision: 'allow' | 'deny'; prompt: any; click: any; effect: boolean
+  parseAction(id: string): { instanceId: string; requestToken: string; decision: string } | null
+}) {
+  const { before, after, prompt, click } = input
+  requireEvidence(before?.request_token && before.request_token === after?.request_token && before.decision == null
+    && after.decision === input.decision && after.delivery === 'delivered', 'permission-decision-invalid')
+  let tool: any
+  try { tool = JSON.parse(before.tool_input) } catch { throw new Error('permission-command-invalid') }
+  const command = Array.isArray(tool?.command) ? tool.command.at(-1) : tool?.command ?? tool?.cmd
+  requireEvidence(command === input.command, 'permission-command-invalid')
+  const blocks = prompt?.blocks
+  requireEvidence(Array.isArray(blocks) && blocks.some((b: any) => typeof b?.text?.text === 'string' && b.text.text.includes(input.command)), 'permission-summary-invalid')
+  const actions = blocks.flatMap((b: any) => Array.isArray(b.elements) ? b.elements : [])
+  requireEvidence(actions.some((a: any) => {
+    const parsed = typeof a.action_id === 'string' ? input.parseAction(a.action_id) : null
+    return parsed !== null && parsed.requestToken === before.request_token && parsed.instanceId === input.instance && parsed.decision === input.decision
+      && click?.event === 'push' && click.actions?.some((clicked: any) => clicked.action_id === a.action_id) && click.message_ts === prompt.response_ts
+  }), 'permission-click-invalid')
+  requireEvidence(input.effect === (input.decision === 'allow'), 'permission-effect-invalid')
+}
+
+export function verifyLegs(records: readonly any[]) {
+  requireEvidence(records.length === BOT_LEGS.length, 'required-leg-missing-or-duplicate')
+  for (const leg of BOT_LEGS) requireEvidence(records.filter(r => r.leg === leg && r.verdict === 'PASS').length === 1, 'required-leg-failed')
+  return { legs: BOT_LEGS.length, verdict: 'PASS' as const }
+}
+
+/** Fixed failures only, never echo an arbitrary native/Slack/credential value. */
+export function safeLegResult(leg: string, passed: boolean) {
+  requireEvidence((BOT_LEGS as readonly string[]).includes(leg), 'unknown-leg')
+  return { leg: leg as BotLeg, verdict: passed ? 'PASS' : 'FAIL' }
+}

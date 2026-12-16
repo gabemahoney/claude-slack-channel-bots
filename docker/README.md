@@ -395,7 +395,7 @@ Image marker).
 Credential validation (stage 8) requires the selected Claude API key only
 when the run's scripts, including prerequisites, contain a `-fmk-real-`
 script outside the Codex filename classification. Full runs therefore
-still require it; test-1 plus test-41 and no-model selections admit with
+still require it; test-1 plus either or both Codex gates and no-model selections admit with
 no key. Supplied API keys still reject empty, malformed or short values;
 in keyless selections both supplied families are checked. A nonempty
 `GH_TOKEN` shorter than eight characters also refuses any selection.
@@ -675,10 +675,14 @@ scripts in up to 6 capped, isolated shards, normally all from one test image
 it builds per run.
 
 Track A runs scripts that need no Codex login. Track B runs login-bearing
-scripts (test-41 today), each with its own test-1. After shared preparation,
-A starts while B waits for its exclusive login lease. The merged full gate
-requires complete passing coverage from both tracks plus integrity and
-cleanup checks; neither a completed track nor a selective rerun is a full PASS.
+scripts, each with its own test-1: test-41 in the implicit local full selection,
+and test-78 only when explicitly selected by the operator.
+
+After shared preparation, A starts while B waits for its exclusive login lease.
+The local runner verdict requires complete passing coverage of its selection
+plus integrity and cleanup checks; neither a completed track nor a selective
+rerun is a full PASS. The combined Epic gate also requires the operator's
+Test 78 evidence through the [scheduler lanes procedure](#the-scheduler-lanes-lane-2b-and-the-heavy-run).
 
 Default execution is fail-fast within each shard. `--keep-going` retains all
 failures and continues independent scripts after verified cleanup; failed or
@@ -715,7 +719,11 @@ path can wait until that limit rather than report immediate completion.
 
 ### Codex admission, login and scratch lifecycle
 
-A selected `-fmk-real-codex` script gets its own shard containing exactly test-1 and that script. Its prerequisite unit may contain nothing else. A mixed ordinary/Codex run needs at least one ordinary shard in addition to each dedicated shard; the current full run therefore refuses `--shards 1`. A selection of only test 41 and test-1 may use one shard, but remains selective and cannot establish a full gate result. Automatic admission reduces N only as far as this isolation minimum.
+A selected `-fmk-real-codex` script gets its own shard containing exactly test-1 and that script, with no other prerequisite. Test 41 and Test 78 are independently selectable: either alone may use one shard, while both require two dedicated shards. Such selections remain SELECTIVE and cannot establish a full gate result.
+
+A mixed ordinary/Codex run also needs at least one ordinary shard. With no SCRIPT arguments, the implicit local full selection includes Test 41 and excludes only `test-78-fmk-real-codex-bot.sh`, so its isolation minimum is two shards. An explicit selection containing both Codex gates and ordinary work needs at least three; automatic admission never drops below the selection's isolation minimum.
+
+Discovery and image checks still require Test 78, and both full and selective selections retain transitive prerequisites. An unrelated filename numbered 78 is not excluded; a dependency on the operator-only gate is not silently dropped and remains subject to prerequisite/isolation validation.
 
 **Host model and key projection.** Both runners use non-empty `CODEX_HOME`, otherwise `$HOME/.codex`, and require a readable, well-formed `config.toml` with a non-empty top-level `model` string matching `[A-Za-z0-9._:/-]+`. There is no inherited override, profile-only selection or fallback model. The bounded scanner decodes only that value; other values, including native metadata values, are lexically skipped. It projects only key paths into `CODEX_HOST_CONFIG_KEYS` (plain environment metadata, at most 128 KiB), alongside plain `CODEX_TEST_MODEL`. Parsing is bounded to 1 MiB, 2,048 paths, depth 32 and 256-byte key segments; malformed or ambiguous TOML/projection refuses admission. The container validates the projection too. Never print host settings or environment values.
 
@@ -955,20 +963,20 @@ reading.
 with a 64 GiB pod limit:
 
 - C is 54.4 GiB, so the shards may use 53.4 GiB minus U and the commitments.
-- 6 shards pass the memory fit while U plus the commitments is at most
-  41.4 GiB, and 5 up to 43.4 GiB.
+- With the implicit local full selection's one Codex shard adding 2 GiB,
+  6 shards pass the memory fit while U plus the commitments is at most
+  39.4 GiB, and 5 up to 41.4 GiB.
 - While a `/ci-live` run is active, C is 40 GiB and that run counts 13 GiB,
   so no `/ci` run fits once U is above 24 GiB.
-- The complete split burst workload population exceeds the maximum shard
-  count. A default full run can therefore fit at most 2 shards in an otherwise
-  unoccupied CPU budget: admission reserves 4 + 6 = 10 CPUs; 3 shards would
-  need 15 and 4 would need 20.
-
-  At its isolation minimum of two shards, the dedicated Codex shard and one
-  ordinary shard, it still reserves 10 CPUs, leaving 2 of the 12. A second
-  default full run cannot fit beside it.
-- Selective runs depend on their selected burst population; two is not a
-  universal cap. A run without burst scripts takes 2 CPUs a shard, so a
+- The implicit local full selection includes Test 41 and excludes operator-only
+  Test 78. It can auto-admit two shards, one dedicated Codex and one ordinary,
+  reserving `2 × 2 + 3 × min(2, burst scripts) = 10` of the 12 CPUs under the
+  unchanged conservative formula, provided the other fits pass.
+  The combined Epic gate still requires Test 78 through the
+  [operator procedure](#commands-and-evidence).
+- Selective runs depend on their selected burst population. The two-gate
+  Codex selection has no burst scripts and reserves 4 CPUs and 8 GiB for its
+  two shards, before other admission allowances. A run without burst scripts takes 2 CPUs a shard, so a
   6-shard run holds all 12 CI CPUs and leaves none for another run.
 
 **The memory watchdog** checks U every 30 s against C less 0.5 GiB
@@ -3049,7 +3057,7 @@ workloads in ascending order and test-31 last in one exclusive 5-CPU timing
 batch, alongside the commit-derived heavy Claude inventory on scheduler hosts.
 Leads must use this kit for scheduler bursts (the AD gate kit for AD release
 gates): no ad hoc burst submissions, shared 5-CPU bursts or separate ACK job.
-Test-41 and the commit-derived heavy Codex trials belong on
+Test-41, Test-78 and the commit-derived heavy Codex trials belong on
 **gmahoney-test2**, in local disposable containers using that VM's own login.
 
 None runs on dev2. The kit is excluded
@@ -3120,6 +3128,8 @@ bun scripts/sched-lanes/collab1-part.ts FULL_40_HEX_COMMIT --output /absolute/ru
 bun scripts/sched-lanes/sched-lanes.ts merge /absolute/run-dir
 ```
 
+The operator entry selects `--shards 2 test-41-fmk-real-codex.sh test-78-fmk-real-codex-bot.sh` in the archived `ci-run.ts`. Its canonical script list is test-1/test-41/test-78, with test-1 first in each dedicated shard: four physical script executions. Require the exact lane verdict `SELECTIVE (test-1 test-41 test-78): PASS` and reader exit 3; this is combined-gate evidence, never a standalone full-suite PASS.
+
 The main driver never uses SSH. The operator command uses plain
 `ssh gmahoney-test2` and `scp`, with no host-key options, and streams a clean
 archive to a new run directory. `--resume` on the operator command only
@@ -3159,9 +3169,9 @@ the scheduler directory's `collab1/` as usual. An existing
 `collab1-state.json` still refuses a fresh operator start; `--resume` only
 collects that attempt.
 
-Test-1 plus test-41 and `--codex-only` require no Claude key or judge.
+The two Codex gates and `--codex-only` require no Claude key or judge.
 The remote helper refuses before running any child if its login-shell
-environment contains any `CI_ANTHROPIC_*`, `ANTHROPIC_*` or `GH_TOKEN`
+environment contains any `CI_ANTHROPIC_*`, `ANTHROPIC_*`, `CI_OPENAI_*`, `OPENAI_*` or exact `GH_TOKEN`
 variable, including an empty one. Other `GH_TOKEN`-prefixed variables are
 omitted from every remote child environment. The operator transport forwards none.
 
@@ -3198,7 +3208,7 @@ containers' pinned Codex, never the VM's host Codex binary.
 
 The remote helper builds the base from public pinned AD assets, using
 `--network=host --progress=quiet` as in `ci-base-build.sh`, then runs
-the commit's `ci-run.ts` test-41 selection and
+the commit's `ci-run.ts` two-gate selection and
 `real-agent-matrix.ts --codex-only` sequentially. The read-write single-file
 mount, login lease, UID/owner/mode/inode checks, survivor-label refusal,
 core-dump limit and token scans remain the reference runners' responsibility.
@@ -3525,11 +3535,23 @@ Disk closure requires every archived
 it and every planned script to exist as a regular file. Native-version,
 duplicate, lane-partition and executor checks still apply.
 
-Counts derive from the validated archive; the top-level plan has six
-jobs: four scheduler jobs (one timing batch, three heavy) and two collab1 jobs.
-For example, `864c2aac` has Claude counts `[12, 34, 12]` plus 15
-Codex invocations (73 total), while `13615fe6` has `[13, 35, 13]` plus 15
-Codex invocations (76 total), with memory mapped to `test-71-fmk-real-memory.sh`.
+Counts derive from the validated archive; the top-level plan has seven
+jobs: four scheduler jobs (one timing batch, three heavy) and three operator-host
+jobs (test-41, test-78 and Codex heavy). Lane 2b contains 20 workloads:
+test-31, the 17 bursts and the two Codex gates, excluding repeated test-1.
+
+The serving Codex gate adds no Claude or heavy invocation: the current heavy
+population is `[18, 41, 19]` Claude invocations plus 15 Codex trials, 93 total.
+Both Codex gates are excluded from native Claude discovery and version multiplication;
+the five Codex heavy criteria still run three trials each.
+
+Each operator-host integration job retains 4 GiB and 2 CPUs. Until a contained
+measurement exists for Test 78, planning uses `/ci`'s supported 2,400-second
+missing-duration estimate plus test-1, then the existing timeout formula;
+this is an estimate, not native timing, and adds no duration-table row.
+
+Expanded DM, instruction-edit and queued-switch coverage is expected to add
+about 3–5 minutes; that increase is an unmeasured planning estimate.
 
 Heavy invocation tuples and caps remain derived from the archive. Batch
 planning intentionally changes full-plan/context/command bytes; planning
@@ -3687,14 +3709,22 @@ is not supported by the kit. Scheduler secret redaction is checked in every
 retained file and log; no burst receives credentials.
 
 `collab1/` holds a manifest binding commit, hostname, model, start/end times,
-runner/report exits and evidence hash. Its report must exit 3 for test-41;
-the reference runner already applies all integrity checks before producing
-that verdict. The merge also rejects any recorded integrity skip or failure;
-its copied Codex results must pass the matrix's Codex assertions as well
-as its own verdict line. The runners scan login generations on gmahoney-test2;
-the kit additionally applies the existing diagnostic secret scanner to
-copied evidence. Without script selection, missing or mismatched collab1
-evidence is FAIL.
+runner/report exits and evidence hash. Qualification requires the exact two-gate
+invocation above, canonical test-1/test-41/test-78 passing rows and two distinct,
+normally ended dedicated shards, with test-1 first in each.
+
+Requested/effective/admitted/started shard counts must all be two, with no faults,
+skipped checks, integrity failures or cleanup failures. The retained verdict and
+JSON verdict must agree on `SELECTIVE (test-1 test-41 test-78): PASS`, with
+report exit 3, and the Test 78 shard log must contain exactly one
+`recorded: codex-bot native=0.166.0 model=gpt-6.1-sol` identity line.
+
+The copied heavy JSON/log/verdict must also establish all 15 Codex trials under
+the matrix's assertions and package identity. Missing, old test-41-only, failed,
+skipped or misbound serving-gate evidence cannot establish the expanded PASS.
+The runners scan original/refreshed login generations on gmahoney-test2;
+the kit additionally scans copied diagnostics, and missing or mismatched
+collab1 evidence fails the combined check.
 
 Collab1 evidence exceptions use the same exact refusal list inside
 `collab1 part missing or invalid: <reason>`; unmatched exceptions use

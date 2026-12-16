@@ -269,7 +269,7 @@ function evidence(p: Plan, output: string, jobs = p.jobs.filter(j => j.executor 
 }
 
 describe('b.4uo exclusive timing batch regressions', () => {
-  test('archived full plan has one ordered batch, table-derived deadline, six jobs and four scheduler admissions', async () => {
+  test('archived full plan has one ordered batch, table-derived deadline, seven jobs and four scheduler admissions', async () => {
     const f = await driverFixture(), p = f.p, batches = p.jobs.filter(j => j.part === 'bursts')
     expect(batches).toHaveLength(1)
     const batch = batches[0]!
@@ -284,11 +284,11 @@ describe('b.4uo exclusive timing batch regressions', () => {
     expect(batch.deadlineSeconds).toBe(timeout.deadlineSeconds)
     expect(batch.timeoutMinutes).toBe(timeout.timeoutMinutes)
     expect(timeout).toEqual({ deadlineSeconds: 19960, timeoutMinutes: 343 })
-    expect(p.jobs).toHaveLength(6)
+    expect(p.jobs).toHaveLength(7)
     expect(p.jobs.filter(j => j.executor === 'scheduler')).toHaveLength(4)
     expect(p.otherLanes.exclusive).toEqual([])
     const partition = [...Object.values(p.otherLanes).flat(), ...p.jobs.filter(j => !j.matrix && !j.codex).flatMap(j => j.scripts.slice(1))]
-    for (const n of [31, 41, 75]) expect(partition.filter(file => ci.fileNameNumber(file) === n)).toHaveLength(1)
+    for (const n of [31, 41, 75, 78]) expect(partition.filter(file => ci.fileNameNumber(file) === n)).toHaveLength(1)
     expect(f.archived.ci.sortCanonical(partition)).toEqual(p.integrationScripts)
     const s = state(p), args = submitArgs(f.root, s, batch, BURST_HOSTS[0])
     expect(jobName(p, batch)).toBe(`sl-${p.commit.slice(0, 20)}-bursts`)
@@ -553,7 +553,11 @@ describe('scheduler plan and options', () => {
   test('exact commit inventory, container shapes, partition and measured timeouts', () => {
     const p = plan()
     expect(p.jobs.filter(j => j.part === 'bursts')).toHaveLength(1)
-    expect(p.jobs.filter(j => j.part === 'codex' && !j.codex)).toHaveLength(1)
+    expect(p.jobs.filter(j => j.part === 'codex' && !j.codex).map(j => [j.key, j.scripts])).toEqual([
+      ['test-41', ['test-1-install-startup.sh', 'test-41-fmk-real-codex.sh']],
+      ['test-78', ['test-1-install-startup.sh', 'test-78-fmk-real-codex-bot.sh']],
+    ])
+    expect(p.jobs.filter(j => j.executor === 'scheduler').every(j => !j.scripts.includes('test-78-fmk-real-codex-bot.sh'))).toBe(true)
     expectHeavyContents(p, matrix)
     const upgrade = 'test-75-fmk-agent-delivery-upgrade.sh'
     expect(p.otherLanes.local).toEqual([upgrade])
@@ -569,7 +573,7 @@ describe('scheduler plan and options', () => {
     expect(p.integrationScripts).toEqual(integration)
     const partition = [...Object.values(p.otherLanes).flat(), ...p.jobs.filter(j => !j.matrix && !j.codex).flatMap(j => j.scripts.slice(1))]
     expect(ci.sortCanonical(partition)).toEqual(integration)
-    expect(p.jobs).toHaveLength(6)
+    expect(p.jobs).toHaveLength(7)
     expect(p.jobs.some(j => j.scripts.includes(upgrade))).toBe(false)
     expect(() => assertCoverage(p, modules)).not.toThrow()
     for (const job of p.jobs.filter(j => !j.matrix && !j.codex)) expect(job.timeoutMinutes * 60 - job.deadlineSeconds).toBeGreaterThanOrEqual(600)
@@ -1276,7 +1280,9 @@ describe('clean commit and collab1 operator boundary', () => {
   }, SLOW_DRIVER_CASE_TIMEOUT_MS)
   test('an archive without the apt helper COPY stages no future helper in scheduler or collab1 contexts', async () => {
     const root = scratch(), commit = '24163acdbfff0c985f2a76522c5298243df27b15'
-    const tree = archiveCommit(repo, commit, root), archived = await commitModules(tree)
+    const tree = archiveCommit(repo, commit, root)
+    addCodexBotFixture(tree)
+    const archived = await commitModules(tree)
     const p = makePlan(tree, archived, { ...plan(), commit })
     // Even a file present in this writable archive copy is not an input unless
     // its base COPY requests it. A live-kit fallback must not leak it in.
@@ -1515,13 +1521,21 @@ function laneFrom(root: string) { return JSON.parse(readFileSync(join(root, 'col
 function collabFixture(root: string, p: Plan, codexVersion: string = codex.CODEX_VERSION) {
     const base = join(root, 'collab1'), files = join(base, 'evidence')
     mkdirSync(join(files, 'lane'), { recursive: true }); mkdirSync(join(files, 'heavy'))
-    const laneJob = p.jobs.find(j => j.key === 'test-41')!
-    const line = 'SELECTIVE (test-1 test-41): PASS'
+    const laneJobs = ['test-41', 'test-78'].map(key => p.jobs.find(j => j.key === key)!)
+    const line = 'SELECTIVE (test-1 test-41 test-78): PASS'
+    const scripts = ci.sortCanonical([...new Set(laneJobs.flatMap(job => job.scripts))])
     const lane = makeResults({ runId: '20261206t000000z-unit0001', pid: 1234, codexModel: CODEX_MODEL,
       invocation: { args: CODEX_CI_ARGS, selective: true, faults: [] }, verdict: line,
-      scripts: laneJob.scripts.map(script => ({ script, shard: 1, result: 'pass', seconds: 1, failLine: null })) })
+      scripts: scripts.map(script => ({ script, shard: script === 'test-78-fmk-real-codex-bot.sh' ? 2 : 1, result: 'pass', seconds: 1, failLine: null })),
+      shardCount: { requested: 2, effective: 2, admitted: 2, started: 2, reasons: [] },
+      shards: laneJobs.map((job, i) => ({ shard: i + 1, assigned: job.scripts, expectedSeconds: job.expectedSeconds, limitMinutes: job.timeoutMinutes,
+        endedNormally: true, end: 'normal', seconds: 2, anonPeak: { bytes: 1, pageCacheBytes: 0, mark: null }, peakPids: 1,
+        final: { oomKilled: false, oomKillCount: 0 }, failedReadings: 0,
+        packageSha256: 'b'.repeat(64), dependencyFingerprint: 'c'.repeat(64), imageId: 'sha256:' + 'd'.repeat(64), inspection: null, inspectionError: null })) })
     writeFileSync(join(files, 'lane/results.json'), ci.serializeResults(lane))
     writeFileSync(join(files, 'lane/verdict.txt'), line + '\n')
+    mkdirSync(join(files, 'lane/shard-2'))
+    writeFileSync(join(files, 'lane/shard-2/test-78-fmk-real-codex-bot.sh.log'), `recorded: codex-bot native=${codexVersion} model=${CODEX_MODEL}\n`)
     const rows = p.jobs.find(j => j.codex)!.codex!.invocations.map(i => ({ agent: 'codex', completed: true, script: i.script, trial: i.trial, version: codexVersion,
       model: CODEX_MODEL, exit: 0, reported: true, duplicates: 0, tokens: { input: 1, output: 1, cache_read: 0, cache_creation: 0 } }))
     writeFileSync(join(files, 'heavy/job-codex.json'), JSON.stringify({ selection: 'codex-only', codexModel: CODEX_MODEL, packageSha256: 'b'.repeat(64), results: rows }))
@@ -1533,6 +1547,59 @@ function collabFixture(root: string, p: Plan, codexVersion: string = codex.CODEX
 }
 
 describe('retained evidence adapters', () => {
+  test.each(['old-selection', 'missing', 'duplicate', 'extra', 'failed', 'notrun', 'malformed', 'wrong-shard', 'shared-shard', 'missing-bootstrap',
+    'unfinished-shard', 'reduced-admission', 'cleanup', 'skipped', 'wrong-commit', 'wrong-model', 'wrong-version', 'old-verdict',
+    'bot-version', 'bot-model', 'bot-identity-duplicate', 'bot-log-missing', 'json-verdict'] as const)
+    ('keyless test-78 evidence rejects %s and fails the combined verdict', async damage => {
+      const root = scratch(), p = plan(), fixture = collabFixture(root, p)
+      const lane = laneFrom(root), gate = lane.scripts.find(row => row.script === 'test-78-fmk-real-codex-bot.sh')!
+      // Mutations affect only this case's independently constructed evidence.
+      const changed: any = structuredClone(lane)
+      const newGate = changed.scripts.find((row: ci.ResultsScript) => row.script === gate.script)
+      if (damage === 'old-selection') { changed.invocation.args = ['--shards', '1', 'test-41-fmk-real-codex.sh']; changed.scripts.pop() }
+      if (damage === 'missing') changed.scripts.pop()
+      if (damage === 'duplicate') changed.scripts.push({ ...newGate })
+      if (damage === 'extra') changed.scripts.push({ ...newGate, script: 'test-999-fmk-extra.sh' })
+      if (damage === 'failed') newGate.result = 'fail'
+      if (damage === 'notrun') newGate.result = 'notrun'
+      if (damage === 'malformed') delete newGate.result
+      if (damage === 'wrong-shard') newGate.shard = 1
+      if (damage === 'shared-shard') { changed.shards[0].assigned.push(gate.script); changed.shards.pop() }
+      if (damage === 'missing-bootstrap') changed.shards[1].assigned.shift()
+      if (damage === 'unfinished-shard') changed.shards[1].endedNormally = false
+      if (damage === 'reduced-admission') changed.shardCount.admitted = 1
+      if (damage === 'cleanup') changed.cleanupFailures.push('fixture retirement failed')
+      if (damage === 'skipped') changed.skippedChecks.push('package-hash')
+      if (damage === 'wrong-commit') fixture.m.commit = 'e'.repeat(40)
+      if (damage === 'wrong-model') changed.codexModel = 'wrong-model'
+      if (damage === 'wrong-version') {
+        const path = join(fixture.files, 'heavy/job-codex.json'), heavy = JSON.parse(readFileSync(path, 'utf8'))
+        heavy.results[0].version = '0.0.1'; writeFileSync(path, JSON.stringify(heavy))
+      }
+      if (damage === 'old-verdict') writeFileSync(join(fixture.files, 'lane/verdict.txt'), 'SELECTIVE (test-1 test-41): PASS\n')
+      const botLog = join(fixture.files, 'lane/shard-2/test-78-fmk-real-codex-bot.sh.log')
+      if (damage === 'bot-version') writeFileSync(botLog, `recorded: codex-bot native=0.0.1 model=${CODEX_MODEL}\n`)
+      if (damage === 'bot-model') writeFileSync(botLog, `recorded: codex-bot native=${codex.CODEX_VERSION} model=wrong\n`)
+      if (damage === 'bot-identity-duplicate') writeFileSync(botLog, readFileSync(botLog, 'utf8').repeat(2))
+      if (damage === 'bot-log-missing') rmSync(botLog)
+      if (damage === 'json-verdict') changed.verdict = 'SELECTIVE (test-1 test-41): PASS'
+      writeFileSync(join(fixture.files, 'lane/results.json'), JSON.stringify(changed))
+      fixture.m.exportHash = treeDigest(fixture.files); fixture.write()
+      const collab = await readCollabEvidence(root, p, modules, repo)
+      expect(collab.problems.length).toBeGreaterThan(0)
+      const verdict = mergeVerdict(root, p, evidence(p, root), modules, collab, identity(p))
+      expect(verdict.parts.codex).toBe('FAIL'); expect(verdict.heavy).toBe('FAIL'); expect(verdict.outcome).toBe('FAIL')
+      assertNoLeak({ collab, verdict, files: writtenFile(join(root, 'collab1')) })
+    })
+
+  test('complete keyless two-gate evidence passes while heavy retains exactly 15 trials', async () => {
+    const root = scratch(), p = plan()
+    const fixture = collabFixture(root, p), collab = await readCollabEvidence(root, p, modules, repo)
+    expect(CODEX_CI_ARGS).toEqual(['--shards', '2', 'test-41-fmk-real-codex.sh', 'test-78-fmk-real-codex-bot.sh'])
+    expect(collab.problems).toEqual([]); expect(collab.results).toHaveLength(15)
+    expect(mergeVerdict(root, p, evidence(p, root), modules, collab, identity(p)).outcome).toBe('PASS')
+    assertNoLeak({ collab, evidence: writtenFile(fixture.files) })
+  })
   test('partial recollection cannot borrow a missing record from an earlier complete copy', async () => {
     const root = scratch(), p = plan(), s = state(p), all = evidence(p, root), first = all[0]!
     s.jobs = { [first.key]: { phase: 'submitted', id: first.id, host: BURST_HOSTS[0] } }
@@ -1679,6 +1746,7 @@ async function proofCommitFixture(): Promise<ProofFixture> {
 async function driverFixture(editTree?: (tree: string) => void, recordedPlan?: Plan, sourceRepo = repo, inputCommit?: string) {
   const root = scratch()
   const commit = inputCommit ?? fixtureGit(sourceRepo, root, 'rev-parse', 'HEAD'), tree = archiveFixtureCopy(sourceRepo, commit, root)
+  if (inputCommit === NINE_GATE_COMMIT) addCodexBotFixture(tree)
   editTree?.(tree)
   const archived = await commitModules(tree)
   const p = recordedPlan ? { ...recordedPlan, commit } : makePlan(tree, archived, { commit, latest: '2.1.999', parts: [...PARTS], model: 'fixture/model', aiModel: 'fixture/ai', baseUrl: 'https://example.invalid' })
@@ -2097,7 +2165,9 @@ describe('AD candidate overlay regression', () => {
   }, SLOW_DRIVER_CASE_TIMEOUT_MS)
   test('historical context bytes differ only by explicit apt and batch-entry transitions', async () => {
     const commit = '24163acdbfff0c985f2a76522c5298243df27b15', before = scratch(), after = scratch()
-    const tree = archiveCommit(repo, commit, before), archived = await commitModules(tree)
+    const tree = archiveCommit(repo, commit, before)
+    addCodexBotFixture(tree)
+    const archived = await commitModules(tree)
     const p = makePlan(tree, archived, { ...plan(), commit })
     const committed: typeof import('../scripts/sched-lanes/context.ts') = await import(join(tree, 'scripts/sched-lanes/context.ts'))
     const expected = committed.prepareContexts(tree, before, p), actual = prepareContexts(tree, after, p)
@@ -2881,17 +2951,20 @@ describe('per-script selection regression', () => {
     expect(calls).toEqual([])
     expect(JSON.parse(readFileSync(join(f.root, 'jobs.json'), 'utf8'))).toEqual(s)
   }, SLOW_DRIVER_CASE_TIMEOUT_MS)
-  test('fixed historical plan changes only the explicit batching/schema transition; unrelated jobs and heavy command bytes remain exact', async () => {
+  test('fixed historical plan changes only the explicit batching/schema and Codex Bot transitions; unrelated jobs and heavy command bytes remain exact', async () => {
     const root = scratch(), commit = '770b2ef1c9e90dad7c2d469bd1fdb17839cd94d7'
     const tree = archiveCommit(repo, commit, root), archived = await commitModules(tree)
     const { latest, parts, model, aiModel, baseUrl } = plan()
     const input = { commit, latest, parts, model, aiModel, baseUrl }
     const before = await import(join(tree, 'scripts/sched-lanes/plan.ts')) as typeof planApi
     const previousScheduler = await import(join(tree, 'scripts/sched-lanes/scheduler.ts')) as typeof import('../scripts/sched-lanes/scheduler.ts')
-    const baseline = before.makePlan(tree, archived, input), current = makePlan(tree, archived, input)
+    const baseline = before.makePlan(tree, archived, input)
+    const currentTree = join(root, 'current-tree')
+    cpSync(tree, currentTree, { recursive: true }); addCodexBotFixture(currentTree)
+    const currentModules = await commitModules(currentTree), current = makePlan(currentTree, currentModules, input)
     expect(Object.hasOwn(baseline, 'integrationScripts')).toBe(false)
     expect(Object.hasOwn(baseline.otherLanes, 'local')).toBe(false)
-    const integration = archived.ci.sortCanonical(readdirSync(join(tree, 'tests/integration'))
+    const integration = archived.ci.sortCanonical(readdirSync(join(currentTree, 'tests/integration'))
       .filter(file => archived.ci.SCRIPT_FILE_NAME_PATTERN.test(file) && archived.ci.fileNameNumber(file) !== 1))
     const oldBursts = baseline.jobs.filter(j => j.part === 'bursts')
     expect(oldBursts).toHaveLength(17)
@@ -2900,10 +2973,14 @@ describe('per-script selection regression', () => {
     const scripts = [oldBursts[0]!.scripts[0]!, ...oldBursts.map(j => j.scripts[1]!), ack]
     const seconds = batchSeconds(tree, scripts)
     const batch = { ...oldBursts[0]!, key: 'bursts', scripts, expectedSeconds: seconds, ...jobTimeout(seconds, archived.ci) }
-    // Deliberate b.4uo transition, independent of the new planner: replace
-    // seventeen timing jobs, move ACK inside, preserve every other byte.
+    // Independent transition oracle: one timing batch, ACK inside, and the
+    // dedicated Codex Bot job. Every unrelated job/command remains exact.
+    const originalCodex = baseline.jobs.find(job => job.key === 'test-41')!
+    const nativeSeconds = batchSeconds(tree, [originalCodex.scripts[0]!]) + archived.ci.DEFAULT_ESTIMATE_SECONDS
+    const bot = { ...originalCodex, key: 'test-78', scripts: [originalCodex.scripts[0]!, 'test-78-fmk-real-codex-bot.sh'],
+      expectedSeconds: nativeSeconds, ...jobTimeout(nativeSeconds, archived.ci) }
     const expected = { ...baseline, integrationScripts: integration,
-      jobs: [batch, ...baseline.jobs.filter(j => j.part !== 'bursts')],
+      jobs: [batch, ...baseline.jobs.filter(j => j.part !== 'bursts').flatMap(job => job.key === 'test-41' ? [job, bot] : [job])],
       otherLanes: { ...baseline.otherLanes, exclusive: [], local: [] } }
     expect(current).toEqual(expected)
     const beforeDir = join(root, 'baseline'), afterDir = join(root, 'current')
@@ -2920,7 +2997,7 @@ describe('per-script selection regression', () => {
     for (const parts of [['bursts'], ['heavy'], ['bursts', 'heavy']] as Plan['parts'][]) {
       const p = { ...current, parts }
       expect(selectJobs(p)).toEqual(current.jobs.filter(j => j.executor === 'scheduler' && parts.includes(j.part)))
-      expect(mergeVerdict(root, p, evidence(p, root), archived, goodCollab, identity(p)).outcome).toBe('FAIL')
+      expect(mergeVerdict(root, p, evidence(p, root), currentModules, goodCollab, identity(p)).outcome).toBe('FAIL')
     }
     assertNoLeak({ current, args })
   })
@@ -3148,10 +3225,19 @@ const TEN_GATE_FILES = [
   'test-71-fmk-real-memory.sh',
 ]
 const GATE_DISK_REFUSAL = 'Heavy inventory disk closure drift: missing, unlisted or unsafe script'
+// Historical Claude-growth fixtures acquire only the new Codex lane input and
+// classifier; their original Claude inventories and assertions stay unchanged.
+function addCodexBotFixture(tree: string) {
+  writeFileSync(join(tree, 'tests/integration/test-78-fmk-real-codex-bot.sh'), '#!/bin/bash\nexit 0\n')
+  const path = join(tree, 'scripts/real-agent-matrix.ts'), text = readFileSync(path, 'utf8')
+  if (text.includes("!n.endsWith('-codex.sh')")) writeFileSync(path,
+    "import { isCodexScript } from './codex-login.ts'\n" + text.replace("!n.endsWith('-codex.sh')", '!isCodexScript(n)').replace(/^#!.*\n/, ''))
+}
 function tenGateFixture() {
   // Keep the committed source until file teardown; each case edits its own
   // fresh archive, so no mutated matrix/module state is shared between tests.
   const root = committedFixtureSeed('ten-gate', NINE_GATE_COMMIT, tree => {
+    addCodexBotFixture(tree)
     editMatrix(tree, "'downgrade'] as const", "'downgrade', 'memory'] as const")
     editMatrix(tree, 'Expected exactly nine Claude real gate scripts', 'Expected exactly ten Claude real gate scripts')
     cpSync(join(tree, 'tests/integration', TEN_GATE_FILES[0]!), join(tree, 'tests/integration', TEN_GATE_FILES[9]!))
@@ -3163,6 +3249,7 @@ function tenGateFixture() {
 async function gateArchive(inputCommit?: string, edit?: (tree: string) => void) {
   const source = inputCommit ? { tree: repo, commit: inputCommit } : tenGateFixture()
   const { commit } = source, output = scratch(), tree = archiveFixtureCopy(source.tree, commit, output)
+  if (inputCommit) addCodexBotFixture(tree)
   edit?.(tree)
   const archived = await commitModules(tree)
   const inputs = { commit, latest: '2.1.999', parts: [...PARTS], model: 'fixture/model', aiModel: 'fixture/ai', baseUrl: 'https://example.invalid' }
@@ -3212,16 +3299,39 @@ function tenGateHeavy(m: typeof matrix, latest: string): matrix.MatrixJob[] {
 
 describe('extra real gate inventory regression', () => {
   beforeAll(() => { tenGateFixture() }, SLOW_DRIVER_CASE_TIMEOUT_MS)
-  // One timing batch; test-41 and Codex AI give two collab1 jobs,
-  // plus three Claude containers = six jobs (four scheduler).
+  test('Codex Bot registration preserves heavy counts and uses the missing-duration fallback only on its native lane', async () => {
+    const f = await gateArchive(), p = makePlan(f.tree, f.archived, f.inputs)
+    const gate = p.jobs.find(job => job.key === 'test-78')!
+    expect(gate.executor).toBe('collab1'); expect(gate.part).toBe('codex')
+    expect(gate.scripts).toEqual(['test-1-install-startup.sh', 'test-78-fmk-real-codex-bot.sh'])
+    const table = f.archived.ci.parseDurationTable({ kind: 'text', text: readFileSync(join(f.tree, 'tests/ci-durations.tsv'), 'utf8') }, gate.scripts)
+    expect(table.entries.has('test-78')).toBe(false)
+    expect(gate.expectedSeconds).toBe(table.entries.get('test-1')! + f.archived.ci.DEFAULT_ESTIMATE_SECONDS)
+    expect(gate.memory).toBe(f.archived.ci.SHARD_MEMORY_CAP_BYTES + f.archived.codex.CODEX_EXTRA_MEMORY_BYTES)
+    expect(p.jobs.filter(job => job.executor === 'scheduler').every(job => !job.scripts.includes(gate.scripts[1]!))).toBe(true)
+    expect(p.jobs.find(job => job.codex)!.codex!.invocations).toHaveLength(15)
+    for (const mutate of [
+      (saved: Plan) => { saved.jobs = saved.jobs.filter(job => job.key !== 'test-78') },
+      (saved: Plan) => { saved.jobs.find(job => job.key === 'test-78')!.executor = 'scheduler' },
+      (saved: Plan) => { saved.jobs.find(job => job.key === 'test-78')!.scripts[1] = 'test-78-fmk-real-other.sh' },
+      (saved: Plan) => { saved.jobs.find(job => job.key === 'test-78')!.scripts[0] = 'test-2-dryrun-spawn-skip.sh' },
+      (saved: Plan) => { saved.jobs.find(job => job.key === 'test-41')!.scripts.push(gate.scripts[1]!) },
+    ]) {
+      const saved = JSON.parse(JSON.stringify(p)) as Plan
+      mutate(saved); expect(() => assertCoverage(saved, f.archived)).toThrow()
+    }
+    assertNoLeak(p)
+  })
+  // One timing batch; test-41, test-78 and Codex AI give three collab1 jobs,
+  // plus three Claude containers = seven jobs (four scheduler).
   // Ten gates + three common heavy scripts = 13; AI adds latency + 7*3 = 35.
   // Five Codex criteria * three trials = 15: 13+35+13+15 = 76.
   // An eleventh gate adds one per Claude container: 14+36+14+15 = 79.
   test.each(['2.1.999', '2.1.296'])('fixture archive plans ten exact gates and derived counts with latest %s', async latest => {
     const f = await gateArchive(), p = makePlan(f.tree, f.archived, { ...f.inputs, latest })
-    expect(p.jobs).toHaveLength(6)
+    expect(p.jobs).toHaveLength(7)
     expect(p.jobs.filter(job => job.part === 'bursts')).toHaveLength(1)
-    expect(p.jobs.filter(job => job.executor === 'collab1')).toHaveLength(2)
+    expect(p.jobs.filter(job => job.executor === 'collab1')).toHaveLength(3)
     expect(p.jobs.filter(job => job.matrix).map(job => job.matrix)).toEqual(tenGateHeavy(f.archived.matrix, latest))
     for (const job of p.jobs.filter(job => job.matrix)) {
       expect(job.matrix!.invocations.filter(row => row.script.startsWith('integration/')))
@@ -3246,7 +3356,7 @@ describe('extra real gate inventory regression', () => {
     expect(result).toEqual({ code: 0, stdout: 'SCHED-LANES DRY-RUN ' + f.commit + ': contexts and plan ready; no jobs submitted\n', stderr: '' })
     const saved = JSON.parse(readFileSync(join(output, 'plan.json'), 'utf8')) as Plan & { inventoryCounts: ReturnType<typeof planApi.inventoryCounts> }
     expect(saved.inventoryCounts).toEqual({ claudeByContainer: [13, 35, 13], claude: 61, codex: 15, total: 76 })
-    expect(saved.jobs).toHaveLength(6); expect(Object.hasOwn(saved, 'selection')).toBe(false)
+    expect(saved.jobs).toHaveLength(7); expect(Object.hasOwn(saved, 'selection')).toBe(false)
     const commands = JSON.parse(readFileSync(join(output, 'commands.json'), 'utf8')) as string[][]
     const recorded = JSON.parse(readFileSync(join(output, 'jobs.json'), 'utf8')) as RunState
     const jobs = saved.jobs.filter(job => job.executor === 'scheduler')
@@ -3427,6 +3537,7 @@ describe('extra real gate inventory regression', () => {
 // Every ref/index/object write is inside this disposable repository.
 async function refusalFixture(edit?: (tree: string) => void) {
   const seed = committedFixtureSeed('refusal', NINE_GATE_COMMIT, tree => {
+    addCodexBotFixture(tree)
     cpSync(join(repo, 'scripts/sched-lanes'), join(tree, 'scripts/sched-lanes'), { recursive: true })
   })
   const root = scratch(); copyFixtureSeed(seed, root)
@@ -3485,7 +3596,7 @@ describe('kit refusal literal reporting', () => {
     "Unexpected selected-heavy job records",
     "Duplicate selected job key",
     "Commit lacks compatible heavy-script selection",
-    "Lane 2b coverage drift: expected exactly 19 scripts (31,41,44,45,48,51–64)",
+    "Lane 2b coverage drift: expected exactly 20 scripts (31,41,44,45,48,51–64,78)",
     "Lane 2b executor partition drift",
     "Lane overlap",
     "Lane job must run test-1 then one or more scripts",
@@ -3568,7 +3679,8 @@ describe('kit refusal literal reporting', () => {
     "collab1 times invalid",
     "collab1 evidence missing or changed",
     "collab1 lane results malformed",
-    "collab1 test-1/test-41 incomplete",
+    "collab1 test-1/test-41/test-78 incomplete",
+    "collab1 test-78 native identity differs",
     "collab1 lane verdict failed",
     "collab1 heavy metadata differs",
     "collab1 heavy log/results differ",
@@ -4248,19 +4360,21 @@ describe('keyless collab1 and explicit proof merge', () => {
       expect(calls.map(call => [call.tool, call.args[0]])).toEqual([
         ['bun', 'install'], ['docker', 'build'], ['bun', 'scripts/ci-run.ts'], ['bun', 'scripts/ci-verdict.ts'], ['bun', 'scripts/real-agent-matrix.ts'],
       ])
-      for (const call of calls) expect(call.names.filter(name => name.startsWith('GH_TOKEN'))).toEqual([])
+      for (const call of calls) expect(call.names.filter(name => /^(?:GH_TOKEN|(?:CI_)?(?:ANTHROPIC|OPENAI)_)/.test(name))).toEqual([])
+      expect(calls.find(call => call.args[0] === 'scripts/ci-run.ts')!.args.slice(2)).toEqual(CODEX_CI_ARGS)
+      expect(calls.find(call => call.args[0] === 'scripts/ci-verdict.ts')!.args.slice(5)).toEqual(CODEX_CI_ARGS)
       expect(calls.some(call => call.tool === 'codex')).toBe(false)
     }
   })
 
   test('remote guard refuses every forbidden family member, even empty, without exposing values', () => {
     expect(() => requireKeylessEnvironment({ HOME: '/fixture/home', PATH: '/fixture/bin' })).not.toThrow()
-    for (const name of ['CI_ANTHROPIC_API_KEY', 'CI_ANTHROPIC_MODEL', 'CI_ANTHROPIC_FUTURE', 'ANTHROPIC_API_KEY', 'ANTHROPIC_BASE_URL', 'ANTHROPIC_AUTH_TOKEN', 'GH_TOKEN']) {
+    for (const name of ['CI_ANTHROPIC_API_KEY', 'CI_ANTHROPIC_MODEL', 'CI_ANTHROPIC_FUTURE', 'ANTHROPIC_API_KEY', 'ANTHROPIC_BASE_URL', 'ANTHROPIC_AUTH_TOKEN', 'OPENAI_API_KEY', 'CI_OPENAI_API_KEY', 'OPENAI_FUTURE', 'GH_TOKEN']) {
       for (const value of ['', fakeToken('sk-ant-', 'remote-refusal')]) {
         let caught: unknown
         try { requireKeylessEnvironment({ [name]: value }) } catch (error) { caught = error }
         expect(caught).toBeInstanceOf(Error)
-        expect((caught as Error).message).toBe('collab1 requires all CI_ANTHROPIC_*, ANTHROPIC_* and GH_TOKEN variables unset')
+        expect((caught as Error).message).toBe('collab1 requires all CI_ANTHROPIC_*, ANTHROPIC_*, CI_OPENAI_*, OPENAI_* and GH_TOKEN variables unset')
         assertNoLeak(caught)
         if (value) expect(() => assertNoLeak(new Error((caught as Error).message + value))).toThrow()
       }

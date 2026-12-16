@@ -6310,8 +6310,9 @@ Gate validation requires the ordered nine-slug prefix plus safe, unique
 extras, with exactly one matching archived integration basename per slug.
 `assertCoverage` rebuilds that filename view from the full Plan's lane
 partition, independently of matrix rows. Counts grow with the validated
-inventory while the full Plan keeps six jobs: one scheduler `bursts` batch,
-three scheduler Claude jobs and two collab1 jobs.
+inventory while the full Plan keeps seven jobs: four scheduler jobs (one
+`bursts` batch and three Claude heavy jobs) and three operator-host jobs
+(test-41, test-78 and the Codex heavy job).
 
 The batch runs test-1,
 17 bursts ascending and test-31 last, with 5 CPUs, 2 GiB memory, 20 GiB disk
@@ -6428,12 +6429,22 @@ Container creation, isolation and per-job image ownership belong to jobsched;
 this boundary never consumes raw Docker inspection.
 
 `collab1-part.ts` is a separate operator-only SSH/SCP entry. Its remote
-helper runs the reference test-41 and Codex-only runners sequentially with
-collab1's own login and model, preserving their lease and integrity checks.
-It builds the base without resource caps as `/ci` does; the reference runners
-retain their container run caps.
-It refuses any Claude credential/routing variable or GH_TOKEN; no login
-leaves the VM. `collab1.ts` validates the copied manifest, results and scans.
+helper runs the reference integration runner with test-41 and test-78 in two
+dedicated Codex shards, then the Codex-only heavy runner, using gmahoney-test2's
+own login and model with the existing lease and integrity checks. It builds
+the base without resource caps as `/ci` does; the reference runners retain
+their container run caps.
+
+Local coverage follows the [implicit local selection](../tests/README.md#selective-runs).
+The operator integration result remains SELECTIVE, and the combined gate
+requires both operator integration gates.
+See the [Test 78 serving reference](../tests/README.md#serving-codex-bot-test-78)
+for its packed-server scenario and private evidence helpers.
+
+The remote helper enforces the [keyless operator environment contract](../docker/README.md#commands-and-evidence),
+including Claude/OpenAI-family and exact `GH_TOKEN` refusals; no login leaves
+the VM. `collab1.ts` validates the copied manifest, results and scans.
+
 `merge --collab1-dir` reads a separate attempt's `collab1/` only, records that
 path and preserves the scheduler directory's original collab1 evidence.
 The main driver only reads that evidence and never performs SSH.

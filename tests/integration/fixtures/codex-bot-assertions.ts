@@ -1,0 +1,461 @@
+/** Test 78 guarded observation/fixture CLI. All retained native data is private. */
+import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs'
+import { basename, join, resolve } from 'node:path'
+import { randomBytes } from 'node:crypto'
+
+async function main() {
+  if (!existsSync('/etc/cscb-ci-image')) throw new Error('image-required')
+  const guard = await import('../../real-agent/codex-guards.ts')
+  const paths = guard.codexContainment(process.env, realpathSync)
+  const pkg = realpathSync(process.env.CSCB_PKG_DIR ?? '/test-repo/node_modules/claude-slack-channel-bots')
+  if (!guard.under('/test-repo/node_modules', pkg)) throw new Error('packed-package-required')
+  const command = process.argv[2], args = process.argv.slice(3)
+  const dir = join(paths.root, 'codex-bot'), home = join(paths.home, '.codex'), state = process.env.SLACK_STATE_DIR!
+  const key = 'codex78', instance = `cscb_${key}`, work = join(paths.root, 'work', key)
+  if (!state || !guard.under(paths.root, realpathSync(state))) throw new Error('state-not-private')
+  const privateDir = (path: string) => {
+    mkdirSync(path, { recursive: true, mode: 0o700 }); chmodSync(path, 0o700)
+    if (realpathSync(path) !== path || !guard.under(paths.root, path)) throw new Error('private-directory-required')
+  }
+  if (command === 'prepare') { privateDir(dir); privateDir(home); privateDir(work) }
+  for (const path of [dir, home]) if (realpathSync(path) !== path || lstatSync(path).isSymbolicLink() || (lstatSync(path).mode & 0o777) !== 0o700) throw new Error('private-directory-required')
+  const read = (path: string, limit = 32 * 1024 * 1024) => {
+    const stat = lstatSync(path)
+    if (!guard.under(paths.root, path) || realpathSync(path) !== path || !stat.isFile() || stat.nlink !== 1 || stat.size > limit) throw new Error('private-evidence-required')
+    return readFileSync(path)
+  }
+  const json = (path: string) => JSON.parse(read(path).toString('utf8'))
+  const lines = (path: string) => {
+    const bytes = read(path).toString('utf8')
+    if (bytes && !bytes.endsWith('\n')) throw new Error('evidence-append-in-progress')
+    return bytes.split('\n').filter(Boolean).map(line => JSON.parse(line))
+  }
+  const save = (name: string, value: unknown) => writeFileSync(join(dir, name), JSON.stringify(value), { mode: 0o600 })
+  const { checkCodexScratchConfigKeys } = await import(join(pkg, 'src/codex-config-keys.ts'))
+  if (command === 'prepare') {
+    const mount = lstatSync(guard.CODEX_AUTH_MOUNT)
+    if (!mount.isFile() || mount.isSymbolicLink() || realpathSync(guard.CODEX_AUTH_MOUNT) !== guard.CODEX_AUTH_MOUNT) throw new Error('login-mount-required')
+    symlinkSync(guard.CODEX_AUTH_MOUNT, join(home, 'auth.json'))
+  }
+  const lifecycle = guard.createScratchCodexLifecycle({ root: paths.root, home, stateDir: dir,
+    hostProjection: process.env.CODEX_HOST_CONFIG_KEYS, checkConfigKeys: checkCodexScratchConfigKeys })
+  // First launch watcher holds beforeSpawn across actual production startup.
+  if (command !== 'watch-launch') lifecycle.check(command)
+  const proof: typeof import('./codex-bot-records.ts') = await import('./codex-bot-records.ts')
+  try {
+    const receipts = await import('./transcript-receipts.ts')
+    const { CODEX_PROFILE, CLAUDE_PROFILE } = await import(join(pkg, 'src/agent-profiles.ts'))
+    const parse = CODEX_PROFILE.deliveryTranscript.parseRecord
+    const ad = async (...argv: string[]) => {
+      const binary = join(paths.home, '.config/agent-director/bin/agent-director.real')
+      if (!guard.under(paths.home, realpathSync(binary))) throw new Error('private-ad-required')
+      const child = Bun.spawn([binary, ...argv], { stdout: 'pipe', stderr: 'ignore', env: { ...process.env,
+        NODE_EXTRA_CA_CERTS: undefined, HTTPS_PROXY: undefined, NO_PROXY: undefined } })
+      const timeout = setTimeout(() => child.kill(), 10000)
+      try {
+        const bytes = await new Response(child.stdout).text()
+        if (await child.exited !== 0 || bytes.length > 1024 * 1024) throw new Error('ad-observation-failed')
+        return JSON.parse(bytes)
+      } finally { clearTimeout(timeout) }
+    }
+    const row = async (id = instance) => {
+      const value = await ad('get', '--instance-id', id)
+      proof.requireEvidence(value.instance_id === id && (id !== instance || value.cwd === work), 'ad-row-binding-invalid')
+      return value
+    }
+    const remember = (value: any) => {
+      if (!value.session_id || !value.jsonl_path || value.agent !== 'codex') return
+      if (!guard.under(join(home, 'sessions'), value.jsonl_path)) throw new Error('native-path-escaped')
+      const file = join(dir, 'bindings.json'), bindings: any[] = existsSync(file) ? json(file) : []
+      const previous = bindings.find(b => b.session === value.session_id)
+      if (previous && (previous.path !== value.jsonl_path || previous.instance !== value.instance_id)) throw new Error('native-binding-changed')
+      if (!previous) bindings.push({ instance: value.instance_id, session: value.session_id, path: value.jsonl_path })
+      save('bindings.json', bindings)
+    }
+    const switchTakes = (rows: any[]) => {
+      const bindings = json(join(dir, 'bindings.json'))
+      const takes: import('./codex-bot-records.ts').NativeTake[] = bindings.flatMap((b: any) =>
+        proof.nativeRecords({ ...b, bytes: guard.readCodexCapture(home, b.path) }, parse).takes)
+      for (const value of rows.filter(r => r.agent === 'claude')) {
+        proof.requireEvidence(value.instance_id === instance && value.cwd === work
+          && guard.under(join(paths.home, '.claude', 'projects'), value.jsonl_path), 'switch-stub-binding-invalid')
+        let offset = 0
+        for (const line of read(value.jsonl_path).toString('utf8').split('\n').filter(Boolean)) {
+          const record = JSON.parse(line), receipt = CLAUDE_PROFILE.deliveryTranscript.parseRecord(record)
+          if (receipt.kind === 'take-in') {
+            const at = Date.parse(record.timestamp)
+            proof.requireEvidence(record.sessionId === value.session_id && Number.isFinite(at), 'switch-stub-receipt-invalid')
+            takes.push({ path: value.jsonl_path, session: value.session_id, text: receipt.text, uuid: receipt.uuid, offset, at })
+          }
+          offset += Buffer.byteLength(line) + 1
+        }
+      }
+      return takes
+    }
+    const checkedSwitch = (snapshot: any, journal: any[], sends: any[]) => proof.verifySwitchDelivery({ ...snapshot,
+      journal, sends, takes: switchTakes([snapshot.before, snapshot.after]) })
+    const observe = async () => {
+      const value = await row(); remember(value)
+      const bindings = json(join(dir, 'bindings.json')).map((b: any) => ({ ...b, bytes: guard.readCodexCapture(home, b.path) }))
+      const journal = receipts.receiptJournal(state, key)
+      const shim = read(join(paths.home, '.config/agent-director/bin/agent-director-shim.log')).toString('utf8')
+      const sends = receipts.shimSends(shim), stubSeqs = new Set<number>()
+      // Recheck every saved switch against the current full history/transcripts.
+      // Only a positively proved Claude-stub item leaves the Codex-only oracle.
+      for (const agent of ['claude', 'codex']) {
+        const file = join(dir, `switch-${agent}-delivery.json`)
+        if (existsSync(file)) {
+          const seq = checkedSwitch(json(file), journal, sends)
+          if (agent === 'claude') stubSeqs.add(seq)
+        }
+      }
+      const result = proof.verifyBotReceipts({ instance, journal: journal.filter(r => !stubSeqs.has(r.seq)), bindings, parse, model: paths.model, sends })
+      return { value, journal, bindings, result }
+    }
+    const slack = () => lines(join(paths.root, 'real-slack-stub/record.jsonl'))
+    const expectOutput = (expected: import('./codex-bot-records.ts').ExpectedSlackOutput) => {
+      const outputs = json(join(dir, 'outputs.json'))
+      if (!outputs.some((r: unknown) => JSON.stringify(r) === JSON.stringify(expected))) {
+        outputs.push(expected); save('outputs.json', outputs)
+      }
+    }
+    const expectReply = (item: any, complete: { receiptAt: number; at: number }, text: string, thread: string | null = item.ts) =>
+      expectOutput({ method: 'chat.postMessage', label: key, channel: item.channel, thread, text, since: complete.receiptAt, until: complete.at })
+    const checkRouting = () => proof.verifyRouting(Object.fromEntries(['codex78', 'peer78'].map(k => [k, receipts.receiptJournal(state, k)])),
+      slack(), json(join(dir, 'inputs.json')), json(join(dir, 'outputs.json')))
+    const target = (journal: any[], ts: string) => {
+      const items = journal.filter(r => r.kind === 'accepted' && !r.compact && r.ts === ts)
+      proof.requireEvidence(items.length === 1, 'exact-input-missing'); return items[0]
+    }
+    const ownNative = (bindings: any[], complete: { session: string } | undefined) => {
+      proof.requireEvidence(complete, 'own-turn-missing')
+      const binding = bindings.find(b => b.session === complete.session)
+      proof.requireEvidence(binding, 'own-turn-binding-missing')
+      return proof.nativeRecords(binding, parse).raw
+    }
+    const serverIdentity = (): import('./codex-bot-records.ts').BotServerIdentity => {
+      try {
+        const record = json(join(state, 'server.port')), pid = Number(read(join(state, 'server.pid')).toString('utf8').trim())
+        proof.requireEvidence(Number.isSafeInteger(pid) && pid > 0 && record.pid === pid, 'mcp-recovery-server-identity-invalid')
+        // Process identity of the CSCB server only; agent state still comes from AD.
+        const stat = readFileSync(`/proc/${pid}/stat`, 'utf8'), fields = stat.slice(stat.lastIndexOf(')') + 2).trim().split(/\s+/)
+        proof.requireEvidence(/^[1-9][0-9]*$/.test(fields[19] ?? ''), 'mcp-recovery-server-identity-invalid')
+        return { pid, startTicks: fields[19], port: record.port, observedAt: Date.now() }
+      } catch { throw new Error('mcp-recovery-server-identity-invalid') }
+    }
+    if (command === 'prepare') {
+      const native = Bun.spawn([guard.CODEX_NATIVE, '--version'], { stdout: 'pipe', stderr: 'ignore' })
+      const version = (await new Response(native.stdout).text()).trim()
+      proof.requireEvidence(await native.exited === 0 && version === `codex-cli ${basename(join(guard.CODEX_NATIVE, '..'))}`, 'native-version-mismatch')
+      guard.configureScratchCodex(paths.root, paths.home)
+      const adConfig = join(paths.home, '.config/agent-director/config.toml')
+      writeFileSync(adConfig, read(adConfig).toString('utf8').replace(JSON.stringify(guard.CODEX_NATIVE), JSON.stringify(join(paths.root, 'bin/codex-bot-native'))), { mode: 0o600 })
+      const nonce = randomBytes(12).toString('hex')
+      const shared = `SHARED-${nonce}`, own = `OWN-${nonce}`, agent = `AGENT-${nonce}`
+      const common = 'Use the Slack reply tool for every Slack message unless it explicitly asks for silence. Copy chat_id and message_id exactly; use the incoming message_id as thread_ts unless explicitly asked for a top-level channel post. Never ask a question in the terminal. Do not inspect credentials or settings. Follow safe explicit tool requests. For cron/interject inputs, complete the requested task without a Slack reply unless a destination is given.\n'
+      // Required signatures occur only after the tmux boundary, never in workload text.
+      const padding = 'Background filler with no additional instructions.\n'.repeat(440)
+      writeFileSync(join(dir, 'shared.txt'), common + padding + `When asked for the operator signature, reply with exactly ${shared}.\n`, { mode: 0o600 })
+      writeFileSync(join(dir, 'own.txt'), common + padding + `When asked for the operator signature, reply with exactly ${own}.\n`, { mode: 0o600 })
+      writeFileSync(join(work, 'AGENTS.md'), `When asked for the agent-file signature, reply in Slack with exactly ${agent}.\n`, { mode: 0o600 })
+      save('instructions.json', { shared, own, agent }); save('bindings.json', []); save('inputs.json', []); save('outputs.json', [])
+      writeFileSync(join(dir, 'legs.jsonl'), '', { mode: 0o600 })
+      console.log(`recorded: codex-bot native=${version.split(' ')[1]} model=${paths.model}`)
+      const versionRow = await ad('version')
+      const packageJson = JSON.parse(readFileSync(join(pkg, 'package.json'), 'utf8'))
+      console.log(`recorded: codex-bot package=${packageJson.version} client=${packageJson.dependencies['agent-director']} runtime=${versionRow.version}`)
+    } else if (command === 'selector') {
+      // Used by the executable selector, before every native version/spawn/resume.
+      if (!(args.length === 1 && args[0] === '--version')) {
+        const launch = proof.verifyLaunchArguments(args, key)
+        appendFileSync(join(dir, 'launches.jsonl'), JSON.stringify({ at: Date.now(), instance, ...launch,
+          session: launch.resume ? args[1] : null, argv: args }) + '\n', { mode: 0o600 })
+      }
+      process.stdout.write(guard.CODEX_NATIVE)
+    } else if (command === 'watch-launch') {
+      lifecycle.beforeSpawn(); writeFileSync(join(dir, 'launch-armed'), '', { mode: 0o600 })
+      const deadline = Date.now() + 300000
+      while (Date.now() < deadline) {
+        let value: any
+        try { value = await row() } catch { /* bounded initial publication wait, no input */ }
+        if (value?.agent === 'codex' && value.state === 'waiting' && value.labels?.tag_prompt === '1' && value.relay_mode === 'on') {
+          lifecycle.afterSpawn(instance); remember(value); save('initial-row.json', value); return
+        }
+        await Bun.sleep(200)
+      }
+      throw new Error('native-launch-unobserved')
+    } else if (command === 'row') {
+      const value = await row(args[1] ?? instance); remember(value); save(args[0], value)
+      proof.requireEvidence(value.state === 'waiting', 'ad-not-waiting')
+    } else if (command === 'ready') {
+      const value = await row(args[0] ?? instance); remember(value)
+      proof.requireEvidence(value.state === 'waiting' && value.labels?.tag_prompt === '1', 'ad-not-ready')
+    } else if (command === 'expect-input') {
+      const inputs = json(join(dir, 'inputs.json'))
+      inputs.push({ key: args[0], channel: args[1], ts: args[2], accepted: args[3] !== 'no' }); save('inputs.json', inputs)
+    } else if (command === 'routing') {
+      checkRouting()
+    } else if (command === 'peer') {
+      const journal = receipts.receiptJournal(state, 'peer78'), item = target(journal, args[0])
+      const fixed = journal.find(r => r.kind === 'fixed' && r.seq === item.seq)
+      const value = await row('cscb_peer78')
+      proof.requireEvidence(value.agent === 'claude' && value.state === 'waiting' && value.jsonl_path, 'peer-not-ready')
+      const transcript = read(value.jsonl_path).toString('utf8').split('\n').filter(Boolean).map(s => JSON.parse(s))
+      for (const [i, text] of (fixed?.parts ?? []).entries()) {
+        proof.requireEvidence(transcript.filter(r => { const p = CLAUDE_PROFILE.deliveryTranscript.parseRecord(r); return p.kind === 'take-in' && p.text === text }).length === 1, 'peer-receipt-missing')
+        proof.requireEvidence(journal.filter(r => r.kind === 'delivered' && r.seq === item.seq && r.part === i + 1).length === 1, 'peer-durable-receipt-missing')
+      }
+      proof.requireEvidence(fixed?.parts.length > 0, 'peer-fixed-parts-missing')
+    } else if (command === 'check') {
+      const { value } = await observe(); proof.requireEvidence(value.state === 'waiting', 'native-not-idle')
+    } else if (command === 'receipt' || command === 'reply' || command === 'instruction') {
+      const { value, journal, result, bindings } = await observe(), item = target(journal, args[0])
+      proof.requireEvidence(value.state === 'waiting' && result.completions.some(c => c.seq === item.seq), 'native-completion-missing')
+      if (command !== 'receipt') {
+        const expected = command === 'instruction' ? json(join(dir, 'instructions.json'))[args[1]] : args[1]
+        proof.verifySlackReply(slack(), { label: key, channel: item.channel, thread: item.ts, text: expected, since: item.received_at })
+        const complete = result.completions.find(c => c.seq === item.seq)!
+        proof.verifyNativeTools(ownNative(bindings, complete), complete.receiptAt, complete.at, ['reply'])
+        if (command === 'instruction' && !args[1].startsWith('agent'))
+          proof.verifyLongInstruction(read(join(dir, args[1] === 'own-edited' ? 'own.txt' : `${args[1]}.txt`)), expected)
+        expectReply(item, complete, expected)
+      }
+    } else if (command === 'reactions') {
+      const { journal } = await observe(), item = target(journal, args[0])
+      proof.verifyReactions(slack(), { label: key, channel: item.channel, ts: item.ts, queued: args[1], delivered: args[2] })
+    } else if (command === 'delivery-mode') {
+      const { journal, result } = await observe()
+      const entries = read(join(dir, `${args[0]}.tsv`)).toString('utf8').trim().split('\n').map(line => {
+        const [ts, answer] = line.split('\t'); return { ts, answer }
+      })
+      proof.verifyDeliveryMode(args[0], entries, journal, result.completions)
+    } else if (command === 'continuation') {
+      const before = json(join(dir, args[0])), { value, journal, result, bindings } = await observe(), item = target(journal, args[1])
+      const post = slack().find(r => r.event === 'api' && r.method === 'chat.postMessage' && r.label === key && r.thread_ts === item.ts && r.answer === 'ok')
+      proof.requireEvidence(post, 'continuation-reply-missing')
+      proof.verifyContinuation(before, value, args[2], post.text, args[3] === 'fresh')
+      const complete = result.completions.find(c => c.seq === item.seq)
+      proof.requireEvidence(complete, 'continuation-turn-incomplete')
+      proof.verifyNativeTools(ownNative(bindings, complete), complete.receiptAt, complete.at, ['reply'])
+      proof.verifySlackReply(slack(), { label: key, channel: item.channel, thread: item.ts, text: args[2], since: complete.receiptAt })
+      expectReply(item, complete, args[2])
+    } else if (command === 'same-row') {
+      const before = json(join(dir, args[0])), after = await row(args[1] ?? instance)
+      proof.requireEvidence(before.session_id && before.session_id === after.session_id && before.agent === after.agent
+        && before.started_at === after.started_at, 'running-agent-replaced-before-launch')
+    } else if (command === 'fresh-row') {
+      const before = json(join(dir, args[0])), { value, journal, result } = await observe(), item = target(journal, args[1])
+      proof.verifyFreshConversation(before, value, result.completions.find(c => c.seq === item.seq))
+    } else if (command === 'transition-mark') {
+      const value = await row(); remember(value)
+      proof.requireEvidence(value.state === 'waiting' && value.session_id, 'transition-before-missing')
+      save(args[0], { ...value, launches: lines(join(dir, 'launches.jsonl')), observedAt: Date.now() })
+    } else if (command === 'edit-instructions') {
+      const value = await row(), before = json(join(dir, 'before-instruction-edits.json'))
+      proof.requireEvidence(value.agent === 'codex' && value.state === 'waiting' && value.session_id
+        && value.session_id === before.session_id, 'instruction-edit-conversation-missing')
+      const signatures = json(join(dir, 'instructions.json')), operator = read(join(dir, 'own.txt')).toString('utf8')
+      const agentText = read(join(work, 'AGENTS.md')).toString('utf8')
+      proof.verifyLongInstruction(Buffer.from(operator), signatures.own)
+      proof.requireEvidence(agentText.includes(signatures.agent), 'instruction-edit-source-missing')
+      const nonce = randomBytes(12).toString('hex')
+      signatures['own-resumed'] = signatures.own
+      signatures['own-edited'] = `OWN-EDITED-${nonce}`; signatures['agent-edited'] = `AGENT-EDITED-${nonce}`
+      writeFileSync(join(dir, 'own-resumed.txt'), operator, { mode: 0o600 })
+      writeFileSync(join(dir, 'own.txt'), operator.replace(signatures.own, signatures['own-edited']), { mode: 0o600 })
+      writeFileSync(join(work, 'AGENTS.md'), agentText.replace(signatures.agent, signatures['agent-edited']), { mode: 0o600 })
+      proof.verifyLongInstruction(read(join(dir, 'own.txt')), signatures['own-edited'])
+      save('instructions.json', signatures)
+    } else if (command === 'instruction-session') {
+      const before = json(join(dir, args[0])), { value, journal, result } = await observe(), item = target(journal, args[1])
+      const complete = result.completions.find(c => c.seq === item.seq)
+      proof.requireEvidence(value.instance_id === before.instance_id && value.agent === 'codex' && value.state === 'waiting'
+        && value.session_id === before.session_id && value.jsonl_path === before.jsonl_path && complete?.session === before.session_id,
+        'instruction-resumed-conversation-missing')
+    } else if (command === 'adopt-instructions') {
+      const signatures = json(join(dir, 'instructions.json'))
+      proof.requireEvidence(signatures['own-edited'] && signatures['agent-edited'], 'instruction-edit-source-missing')
+      signatures.own = signatures['own-edited']; signatures.agent = signatures['agent-edited']; save('instructions.json', signatures)
+    } else if (command === 'transition') {
+      const before = json(join(dir, args[0])), { value, journal, result } = await observe(), item = target(journal, args[1])
+      const complete = result.completions.find(c => c.seq === item.seq), launches = lines(join(dir, 'launches.jsonl'))
+      proof.requireEvidence(complete && JSON.stringify(launches.slice(0, before.launches.length)) === JSON.stringify(before.launches), 'transition-boundary-lost')
+      proof.verifyLifecycleTransition({ before, after: value, since: before.observedAt, until: complete.at, takeAt: complete.receiptAt,
+        kind: args[2], launches: launches.slice(before.launches.length) })
+    } else if (command === 'source-count') {
+      const journal = receipts.receiptJournal(state, key)
+      proof.requireEvidence(journal.filter(r => r.kind === 'accepted' && !r.compact && r.source === args[0]
+        && (args[1] === '*' || r.sender === args[1])).length === Number(args[2]), 'source-count-invalid')
+    } else if (command === 'reminders') {
+      const { journal, result } = await observe(), item = target(journal, args[0])
+      proof.requireEvidence(result.completions.some(c => c.seq === item.seq), 'reminder-input-incomplete')
+      proof.requireEvidence(journal.filter(r => r.kind === 'accepted' && r.reminder_for === item.seq).length === Number(args[1]), 'reminder-count-invalid')
+      if (Number(args[1]) === 0) {
+        // The shell also checks the authoritative applied projection, through
+        // configuration_record_matches, before starting the complete due interval.
+        const config = json(join(state, 'config.json'))
+        const persona = config.personas.filter((p: any) => p.name === key)
+        proof.requireEvidence(config.stop_hook_bootstrap === true && persona.length === 1 && persona[0].stop_hook_bootstrap === false,
+          'reminder-opt-out-not-applied')
+      }
+    } else if (command === 'tools') {
+      const { journal, bindings, result } = await observe(), item = target(journal, args[0])
+      const operations = slack().filter(r => Date.parse(r.ts) >= item.received_at && r.label === key && r.answer === 'ok')
+      for (const method of ['reactions.add', 'chat.update', 'conversations.history']) proof.requireEvidence(operations.some(r => r.method === method), 'slack-tool-effect-missing')
+      const complete = result.completions.find(c => c.seq === item.seq)!
+      const outputs = proof.verifyNativeTools(ownNative(bindings, complete), complete.receiptAt, complete.at,
+        ['reply', 'react', 'edit_message', 'fetch_messages', 'set_channel_delivery'])
+      proof.verifyToolEffects(operations, outputs, item.channel, item.ts)
+      expectReply(item, complete, 'TOOLS78-FIRST', null)
+    } else if (command === 'upload' || command === 'files') {
+      const { journal, bindings, result } = await observe(), item = target(journal, args[0])
+      const { verifyDownload, verifyUpload, digest, FILE_BYTES } = await import('./codex-bot-file-host.ts')
+      const fileDir = join(dir, 'files'), records = slack(), sha256 = digest(FILE_BYTES), bytes = Buffer.byteLength(FILE_BYTES)
+      const complete = result.completions.find(c => c.seq === item.seq)!
+      const native = proof.verifyNativeTools(ownNative(bindings, complete), complete.receiptAt,
+        complete.at, command === 'files' ? ['download_attachment', 'reply'] : ['reply'])
+      if (command === 'files') {
+        const m = json(join(fileDir, 'manifest.json'))
+        verifyDownload({ sha256, bytes, path: m.path, downloads: lines(join(fileDir, 'requests.jsonl')) })
+        const inbox = join(state, 'inbox')
+        const walk = (folder: string): string[] => readdirSync(folder, { withFileTypes: true }).flatMap(d => d.isDirectory() ? walk(join(folder, d.name)) : [join(folder, d.name)])
+        proof.requireEvidence(walk(inbox).some(path => digest(read(path)) === sha256), 'downloaded-content-missing')
+      } else {
+        proof.requireEvidence(native.length === 1, 'upload-native-reply-count-invalid')
+        const posted = verifyUpload({ sha256, bytes, uploads: records, completions: records, label: key, channel: item.channel, thread: item.ts,
+          filePath: join(fileDir, 'codex-bot-fixture.txt'), since: complete.receiptAt, until: complete.at, reply: native[0] })
+        expectOutput({ method: 'files.completeUploadExternal', label: key, channel: item.channel, thread: item.ts,
+          fileIds: posted.file_ids, since: complete.receiptAt, until: complete.at })
+      }
+    } else if (command === 'permission-open') {
+      const value = await row(), requests = value.permission_requests ?? []
+      proof.requireEvidence(value.state === 'check_permission' && requests.length === 1, 'permission-request-missing')
+      const request = await ad('get-permission', '--request-token', requests[0].request_token)
+      save(`permission-${args[0]}.json`, request)
+      const prompt = slack().find(r => r.label === key && r.event === 'api' && r.method === 'chat.postMessage'
+        && Array.isArray(r.blocks) && r.blocks.some((b: any) => b.elements?.some((e: any) => e.action_id?.includes(request.request_token))))
+      proof.requireEvidence(prompt, 'permission-slack-prompt-missing'); save(`prompt-${args[0]}.json`, prompt)
+    } else if (command === 'permission-click') {
+      const before = json(join(dir, `permission-${args[0]}.json`)), prompt = json(join(dir, `prompt-${args[0]}.json`))
+      const { parsePermissionActionId } = await import(join(pkg, 'src/permission-action-id.ts'))
+      const action = prompt.blocks.flatMap((b: any) => b.elements ?? []).find((a: any) => {
+        const p = parsePermissionActionId(a.action_id ?? ''); return p !== null && p.decision === args[0] && p.instanceId === instance && p.requestToken === before.request_token
+      })
+      proof.requireEvidence(action, 'permission-action-missing')
+      const body = { label: key, interactive: { type: 'block_actions', user: { id: 'U0HUMAN78' }, channel: { id: prompt.channel },
+        message: { ts: prompt.response_ts }, actions: [{ type: 'button', action_id: action.action_id }] } }
+      writeFileSync(join(dir, 'click.json'), JSON.stringify(body), { mode: 0o600 })
+    } else if (command === 'permission-done') {
+      const before = json(join(dir, `permission-${args[0]}.json`)), prompt = json(join(dir, `prompt-${args[0]}.json`))
+      const after = await ad('get-permission', '--request-token', before.request_token)
+      const click = slack().find(r => r.event === 'push' && r.event_type === 'block_actions' && r.message_ts === prompt.response_ts)
+      const { parsePermissionActionId } = await import(join(pkg, 'src/permission-action-id.ts'))
+      proof.verifyPermission({ before, after, prompt, click, instance, command: args[1], decision: args[0] as 'allow' | 'deny',
+        effect: existsSync(join(dir, `probe-${args[0]}`)), parseAction: parsePermissionActionId })
+      proof.requireEvidence(prompt.label === key && prompt.channel === 'C0CODEX78' && prompt.thread_ts === undefined, 'permission-destination-invalid')
+      expectOutput({ method: 'chat.postMessage', label: key, channel: 'C0CODEX78', thread: null, text: prompt.text,
+        since: Date.parse(prompt.ts), until: Date.parse(prompt.ts) })
+      if (args[0] === 'allow') proof.requireEvidence(read(join(dir, 'probe-allow')).toString('utf8') === 'probe-allow', 'allowed-probe-content-missing')
+      await observe()
+    } else if (command === 'no-permission') {
+      const value = await row(), since = Number(args[0]), records = slack()
+      proof.requireEvidence(value.state === 'waiting' && value.permission_requests.length === 0 && value.unproven_requests.length === 0, 'unexpected-ad-permission')
+      const trail = lines(join(paths.home, '.config/agent-director/ad-trail.jsonl'))
+      // AD emits hook facts on completion; require that this trail is populated.
+      proof.requireEvidence(trail.some(r => r.instance_id === instance), 'ad-trail-missing')
+      proof.requireEvidence(trail.some(r => r.instance_id === instance && r.event === 'ad.hook.fired' && r.event_name === 'Stop' && Date.parse(r.ts) >= since), 'ad-completion-trail-missing')
+      proof.requireEvidence(!trail.some(r => r.instance_id === instance && Date.parse(r.ts) >= since
+        && (r.event_name === 'PermissionRequest' || r.hook_event === 'PermissionRequest' || r.event === 'ad.decide.called')), 'unexpected-ad-permission')
+      const { parsePermissionActionId } = await import(join(pkg, 'src/permission-action-id.ts'))
+      proof.requireEvidence(!records.some(r => r.label === key && Date.parse(r.ts) >= since && r.blocks?.some((b: any) =>
+        b.elements?.some((e: any) => parsePermissionActionId(e.action_id ?? '')))), 'unexpected-slack-permission')
+    } else if (command === 'source-order') {
+      const { journal, result } = await observe()
+      const sources = args.map(source => journal.filter(r => r.kind === 'accepted' && !r.compact && r.source === source && r.reminder_for === undefined))
+      proof.requireEvidence(sources.every(rows => rows.length === 1 && result.completions.some(c => c.seq === rows[0].seq))
+        && sources[0][0].seq < sources[1][0].seq, 'source-order-invalid')
+    } else if (command === 'switch-stopped' || command === 'switch-queued') {
+      const before = json(join(dir, args[0])), value = await row()
+      proof.requireEvidence(value.instance_id === before.instance_id && value.agent === before.agent && value.state === 'ended'
+        && value.session_id === before.session_id && value.started_at === before.started_at, 'switch-old-life-not-ended')
+      proof.requireEvidence(json(join(state, 'config.json')).session_restart_delay === 0, 'switch-automatic-restart-enabled')
+      if (command === 'switch-queued') {
+        const queued = proof.verifySwitchQueued(before, value, receipts.receiptJournal(state, key), args[1], Date.now())
+        save(`queued-${args[0]}`, queued)
+      }
+    } else if (command === 'switch') {
+      const before = json(join(dir, args[0])), after = await row(); remember(after)
+      const queued = json(join(dir, `queued-${args[0]}`)), journal = receipts.receiptJournal(state, key)
+      proof.requireEvidence(queued.item.ts === args[2], 'switch-queued-input-changed')
+      const snapshot = { before, after, queued, agent: args[1] }
+      const shim = read(join(paths.home, '.config/agent-director/bin/agent-director-shim.log')).toString('utf8')
+      checkedSwitch(snapshot, journal, receipts.shimSends(shim))
+      if (after.agent === 'codex') proof.requireEvidence(after.session_id !== json(join(dir, 'before-switch-claude.json')).session_id, 'switch-revived-conversation')
+      save(`switch-${args[1]}-delivery.json`, snapshot)
+    } else if (command === 'recovery-mark') {
+      const value = await row(); remember(value)
+      const log = read(join(state, 'server.log')).toString('utf8')
+      const admission = proof.lastMcpAdmission(log, key)
+      writeFileSync(join(dir, 'recovery-before.log'), log, { mode: 0o600 })
+      save('recovery.json', { native: value, server: serverIdentity(), session: admission.session })
+    } else if (command === 'recovery-stopped') {
+      const old = read(join(dir, 'recovery-before.log')), log = read(join(state, 'server.log'))
+      proof.requireEvidence(log.subarray(0, old.length).equals(old) && !existsSync(join(state, 'server.pid')), 'mcp-recovery-log-boundary-lost')
+      // Cut after confirmed server exit and before start, so shutdown traffic
+      // cannot be mistaken for a lost-session request on the new process.
+      writeFileSync(join(dir, 'recovery-boundary.log'), log, { mode: 0o600 })
+    } else if (command === 'recovery-restarted') {
+      save('recovery-after.json', { server: serverIdentity() })
+    } else if (command === 'mcp-recovery') {
+      proof.requireEvidence(['recovery.json', 'recovery-after.json', 'recovery-before.log', 'recovery-boundary.log']
+        .every(name => existsSync(join(dir, name))), 'mcp-recovery-checkpoint-missing')
+      const before = json(join(dir, 'recovery.json')), after = json(join(dir, 'recovery-after.json'))
+      const current = serverIdentity(), prefix = read(join(dir, 'recovery-boundary.log')), log = read(join(state, 'server.log'))
+      proof.requireEvidence(current.pid === after.server.pid && current.startTicks === after.server.startTicks
+        && current.port === after.server.port, 'mcp-recovery-server-identity-invalid')
+      proof.requireEvidence(log.subarray(0, prefix.length).equals(prefix), 'mcp-recovery-log-boundary-lost')
+      const { value, journal, result, bindings } = await observe(), item = target(journal, args[0])
+      const complete = result.completions.filter(c => c.seq === item.seq)
+      proof.requireEvidence(complete.length === 1, 'mcp-recovery-input-order-invalid')
+      // Existing mapping records carry BOTH session and persona key. Header
+      // admission: server.ts captureMcpPersonaHeader -> initPendingSession ->
+      // handleInitialized -> registry.ts registerMcpSessionId. The new process
+      // has no old registry; server-startup-wiring.test.ts pins its exact 404.
+      const evidence = proof.verifyMcpRecovery({ key,
+        before: { ...before, log: read(join(dir, 'recovery-before.log')).toString('utf8') },
+        after: { ...after, native: value, log: log.subarray(prefix.length).toString('utf8') },
+        journal, seq: item.seq, takeAt: complete[0].receiptAt, completeAt: complete[0].at,
+        native: ownNative(bindings, complete[0]), slack: slack(), replyText: 'MEMORY78-COPPER-ORBIT' })
+      console.log(`recorded: codex-bot mcp-recovery ${JSON.stringify(evidence)}`)
+    } else if (command === 'leg') {
+      const result = proof.safeLegResult(args[0], args[1] === '0')
+      appendFileSync(join(dir, 'legs.jsonl'), JSON.stringify(result) + '\n', { mode: 0o600 })
+      console.log(`recorded: codex-bot ${result.leg} ${result.verdict}`)
+    } else if (command === 'final') {
+      const { result } = await observe(); proof.verifyLegs(lines(join(dir, 'legs.jsonl')))
+      checkRouting()
+      const launches = lines(join(dir, 'launches.jsonl'))
+      proof.requireEvidence(launches.some(r => r.resume) && launches.filter(r => !r.resume).length >= 2, 'spawn-and-resume-evidence-missing')
+      console.log(`duplicates: ${result.duplicates}`)
+    } else if (command === 'usage') {
+      const totals = { input: 0, output: 0, cache_read: 0, cache_creation: 0 }
+      const bindings = json(join(dir, 'bindings.json'))
+      proof.requireEvidence(bindings.length > 0, 'usage-bindings-missing')
+      for (const b of bindings) {
+        const data = proof.nativeRecords({ ...b, bytes: guard.readCodexCapture(home, b.path) }, parse).rollout
+        const usage = data.records.filter(r => r.usage).at(-1)?.usage
+        proof.requireEvidence(usage && usage.input > 0 && usage.output > 0, 'usage-missing')
+        for (const name of ['input', 'output', 'cache_read', 'cache_creation'] as const) totals[name] += usage[name]
+      }
+      console.log(`tokens: ${JSON.stringify(totals)}`)
+    } else if (command === 'guard') {
+      lifecycle.check('cleanup')
+    } else throw new Error('unknown-bot-assertion')
+  } catch (error) {
+    // Only fixed reasons escape; the mapper is loaded after containment.
+    console.error(`FAIL: codex-bot ${proof.botEvidenceFailureReason(error)}`); process.exitCode = 1
+  }
+}
+if (import.meta.main) main().catch(() => {
+  console.error('FAIL: codex-bot evidence-unavailable-or-rejected'); process.exitCode = 1
+})

@@ -3596,6 +3596,9 @@ describe('image preparation: the run\'s images and tags', () => {
       const outcome = await readBackPinnedImage(rig.readBackContext(pinnedId), validated)
 
       expect(outcome).toEqual(matchingOutcome(validated))
+      expect(validated.scripts.map(script => script.fileName)).toContain('test-78-fmk-real-codex-bot.sh')
+      if (outcome.ok) expect(outcome.readBack.runScripts.map(script => script.fileName)).toEqual(
+        validated.scripts.map(script => script.fileName).filter(name => name !== 'test-78-fmk-real-codex-bot.sh'))
       expect(validated.prerequisites.get(realScriptFileName(3))).toEqual([realScriptFileName(2)])
       expectOneReadContainer(rig, pinnedId)
       expect(imageTreeSnapshot(rig.root, { extended: true })).toEqual(before)
@@ -3672,6 +3675,7 @@ describe('image preparation: the run\'s images and tags', () => {
 
     const DIFFERENCES: readonly (readonly [string, DifferenceRow])[] = [
       ['a script the image lacks', { image: (records) => withRecord(records, inImage(7)), reason: () => imageMissingScriptReason(realScriptFileName(7)) }],
+      ['the operator-only gate the image lacks, even in a local full run', { image: (records) => withRecord(records, inImage(78)), reason: () => imageMissingScriptReason(realScriptFileName(78)) }],
       ['a regular script the worktree lacks', { without: [7], image: (records) => [...records, scriptRecord(7)], reason: () => imageAddedScriptReason(realScriptFileName(7)) }],
       [
         'a script that is a symbolic link in the image',
@@ -7111,6 +7115,32 @@ describe('the run lifecycle: the composed run (to)', () => {
       lifecycleCredentials.assertNoLeak(lifecycleOutputs(host, run))
     })
 
+    test('keyless test-41 and test-78 share one guarded lease across two dedicated capped shards', async () => {
+      const scripts = ['test-41-fmk-real-codex.sh', 'test-78-fmk-real-codex-bot.sh']
+      const host = lifecycleHost(), { run, login } = codexRun(host, {
+        worktree: { scripts: [lifecycleHelper.realScriptFileName(1), ...scripts] },
+        args: ['--shards', '2', ...scripts],
+        env: { ANTHROPIC_API_KEY: undefined, GH_TOKEN: undefined },
+      })
+      await lifecycleRunToEnd(host, run)
+      expect(run.verdict()).toBe('SELECTIVE (test-1 test-41 test-78): PASS')
+      expect([...run.assigned.values()]).toEqual(scripts.map(script => [lifecycleHelper.realScriptFileName(1), script]))
+      const spawns = host.recorder.spawns().filter(spawn => spawn.argv.includes('--detach'))
+      expect(spawns).toHaveLength(2)
+      for (const [index, spawn] of spawns.entries()) {
+        expect(spawn.argv).toContain(scripts[index]!)
+        expect(spawn.argv).not.toContain(scripts[1 - index]!)
+        expect(spawn.argv.some(arg => arg.includes('/run/codex-login/auth.json'))).toBe(true)
+        expect(spawn.argv[spawn.argv.indexOf('--memory') + 1]).toBe(String(e13.SHARD_MEMORY_CAP_BYTES + 2 * e13.GIB_BYTES))
+        expect(spawn.argv[spawn.argv.indexOf('--ulimit') + 1]).toBe('core=0')
+        expect(spawn.env.CODEX_TEST_MODEL).toBe('test/model:1')
+        expect(Object.keys(spawn.env).filter(name => /^(CI_)?(?:ANTHROPIC|OPENAI)_/.test(name))).toEqual([])
+      }
+      expect(login.releases()).toBe(1); expect(login.held()).toBe(false)
+      expect(lifecycleLeftovers(host, run)).toEqual({ containers: [], images: [], reservations: [] })
+      lifecycleCredentials.assertNoLeak(lifecycleOutputs(host, run))
+    })
+
     test.each(['missing-config', 'wrong-owner', 'uid-mismatch'] as const)('Codex %s refuses before any login-mounted shard starts', async kind => {
       const host = lifecycleHost(), { run, login, probe } = codexRun(host)
       if (kind === 'missing-config') login.deps.readConfig = () => { throw new Error(lifecycleCredentials.fakeToken('', 'private-config')) }
@@ -7242,6 +7272,27 @@ describe('the run lifecycle: the composed run (to)', () => {
   })
 
   describe('the sequence, phases, run directory and measurements', () => {
+    test('default local full selection is admitted within the 12-CPU budget', async () => {
+      const host = lifecycleHost()
+      const run = host.run({
+        // All discovered scripts, including burst drivers and both Codex gates.
+        worktree: {},
+        // Stop after the real admission/reservation path, before image work or
+        // login acquisition. This proves admission, not integration execution.
+        onEvent: (event, self) => { if (event.what === 'image-build') self.source.deliver('SIGTERM') },
+      })
+      await lifecycleRunToEnd(host, run)
+      expect(run.status()?.refusal).toBeUndefined()
+      expect(run.results()?.shardCount.admitted).toBe(2)
+      const build = lifecycleEventsOf(host, run).find(event => event.what === 'image-build')
+      expect(build?.reservations).toEqual([e13.reservationFileName(run.owner)])
+      expect(build?.reservedCpus).toBe(e13.runCpus(2, 2))
+      expect(Math.max(...host.timeline.map(event => event.reservedCpus))).toBeLessThanOrEqual(e13.CI_CPUS)
+      expect(run.assigned.size).toBe(0)
+      expect(lifecycleLeftovers(host, run)).toEqual({ containers: [], images: [], reservations: [] })
+      lifecycleCredentials.assertNoLeak(lifecycleOutputs(host, run))
+    })
+
     /** Steps 3–12 of a default full run with its base present, up to the shard starts, as the fake records them. */
     const STEPS_3_TO_12: readonly (readonly string[])[] = [
       ['version'], // step 3: docker answers

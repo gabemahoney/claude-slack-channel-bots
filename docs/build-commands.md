@@ -57,7 +57,9 @@ with a candidate overlay, and never replace the ordinary release gate.
 Merge reads the persisted selection and refuses selector options; collab1
 is not selected and its evidence is refused.
 
-Without script selection, the operator runs `bun scripts/sched-lanes/collab1-part.ts <full-commit-sha> --output <same-dir>` from a dev2 shell with the pinned bastion SSH configuration, then `bun scripts/sched-lanes/sched-lanes.ts merge <same-dir>`. This runs test-41 and the commit-derived Codex trials on gmahoney-test2 with its own login; the main driver never uses SSH. A missing or failed collab1 result is FAIL. The remote helper refuses any Claude environment variable or exact `GH_TOKEN`; other `GH_TOKEN`-prefixed variables are omitted from its child environments. No key or login is forwarded.
+Without script selection, the operator runs `bun scripts/sched-lanes/collab1-part.ts <full-commit-sha> --output <same-dir>` from a dev2 shell with the pinned bastion SSH configuration, then `bun scripts/sched-lanes/sched-lanes.ts merge <same-dir>`. This runs test-41, test-78 and the commit-derived Codex heavy trials on gmahoney-test2 with its own login; the main driver never uses SSH. Missing or failed evidence for either gate or the heavy trials is FAIL.
+
+Follow the [operator selection and keyless environment contract](../docker/README.md#commands-and-evidence), including refusal of Claude/OpenAI variable families and exact `GH_TOKEN`. No key or login is forwarded; candidate exclusion, SELECTIVE/non-gate scope and the same-commit evidence contract remain required. The implicit local full selection excludes Test 78, so its PASS cannot replace the required operator evidence.
 
 
 ## Model check

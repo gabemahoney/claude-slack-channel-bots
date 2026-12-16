@@ -1,0 +1,433 @@
+#!/usr/bin/env bash
+# Test 78 only. No real_prepare/API-key/native-Claude policy is used here.
+require_ci_image codex-bot-scenario
+require_scenario_home codex-bot-scenario
+BOT_ASSERT="${SCENARIO_FIXTURES}/codex-bot-assertions.ts"
+BOT_DIR="${SCENARIO_ROOT}/codex-bot"
+BOT_KEY=codex78
+BOT_ID=cscb_codex78
+BOT_CHANNEL=C0CODEX78
+BOT_DM=D0CODEX78
+BOT_PEER_CHANNEL=C0PEER78
+BOT_FILES_READY=0
+bot_assert() { bun "${BOT_ASSERT}" "$@"; }
+bot_wait() { wait_until 180 "Codex Bot evidence did not become ready: $1" bot_assert "$@"; }
+bot_ad() { "${HOME}/.config/agent-director/bin/agent-director.real" "$@"; }
+# Reuse the documented bounded live-row sequence, not a second kill policy.
+real_ad() { bot_ad "$@"; }
+real_instance() { printf 'cscb_%s\n' "$1"; }
+source "${SCENARIO_FIXTURES}/../lib/real-recovery.sh"
+
+bot_exit() {
+    local rc=0
+    bot_assert usage || rc=1
+    bot_assert guard || rc=1
+    bun "${SCENARIO_FIXTURES}/codex-bot-file-host.ts" cleanup "${BOT_DIR}/files" || rc=1
+    return "${rc}"
+}
+
+bot_prepare() {
+    [[ -z "${TMUX+x}" && "${TMUX_TMPDIR:-}" == "${SCENARIO_ROOT}"/* ]] || fail 'private tmux required'
+    [[ "${CODEX_TEST_MODEL:-}" == gpt-6.1-sol ]] || fail 'gate requires the operator-admitted model'
+    [[ -f /run/codex-login/auth.json ]] || fail 'dedicated login mount missing'
+    cp "${SCENARIO_FIXTURES}/codex-bot-native.sh" "${SCENARIO_BIN}/codex-bot-native"
+    chmod 700 "${SCENARIO_BIN}/codex-bot-native"
+    bot_assert prepare
+    # Keep the canonical stub byte-identical for its setup/identity checks.
+    # The executable wrapper clears fixture trust before the stub's MCP child.
+    SCENARIO_STUB_DIR="${SCENARIO_BIN}/claude-stub"
+    mkdir -m 700 "${SCENARIO_STUB_DIR}"
+    cp "${SCENARIO_FIXTURES}/stub-claude.sh" "${SCENARIO_STUB_DIR}/claude"
+    cp "${SCENARIO_FIXTURES}/stub-mcp-session.ts" "${SCENARIO_STUB_DIR}/stub-mcp-session.ts"
+    chmod 700 "${SCENARIO_STUB_DIR}/claude"
+    cat > "${SCENARIO_BIN}/claude" <<'SH'
+#!/usr/bin/env bash
+unset NODE_EXTRA_CA_CERTS HTTPS_PROXY NO_PROXY
+exec "$(dirname "$0")/claude-stub/claude" "$@"
+SH
+    chmod 700 "${SCENARIO_BIN}/claude"
+    mkdir -m 700 "${BOT_DIR}/files"
+    on_exit bot_exit
+    bun "${SCENARIO_FIXTURES}/codex-bot-file-host.ts" seed "${BOT_DIR}/files"
+    # The loopback-only CONNECT route avoids /etc/hosts/root changes. Transport
+    # setup failures belong to the download leg; upload and other legs continue.
+    if bun "${SCENARIO_FIXTURES}/codex-bot-file-host.ts" prepare "${BOT_DIR}/files"; then
+        bun "${SCENARIO_FIXTURES}/codex-bot-file-host.ts" serve "${BOT_DIR}/files" > "${BOT_DIR}/files/server.out" 2>&1 &
+        track_pid "$!"
+        if _scenario_poll_until 10 test -s "${BOT_DIR}/files/ready"; then BOT_FILES_READY=1; fi
+    fi
+    local peer_work label creds
+    peer_work="$(make_workdir peer78)"
+    shared_stub_notice_setup "${peer_work}"
+    # The switching stub takes ordinary structured receipts and exits on AD pause.
+    printf 'exit-on-pause\t%s\n' "${SCENARIO_ROOT}/work/codex78" >> "${SCENARIO_STUB_DIR}/stub-claude-modes"
+    for label in codex78 peer78; do
+        creds="${BOT_DIR}/${label}.credentials.json"
+        jq -n --arg bot "$(fake_token bot "${label}")" --arg app "$(fake_token app "${label}")" \
+            '{bot_token:$bot,app_token:$app}' | write_file "${creds}" 600
+    done
+    jq -n --arg root "${SCENARIO_ROOT}" --arg home "${HOME}" --arg model "${CODEX_TEST_MODEL}" --argjson port "${SCENARIO_PORT}" \
+        '{bind:"127.0.0.1",port:$port,channel_mode:"strict",health_check_interval:0,session_restart_delay:0,
+          exit_timeout:5,stop_timeout:15,stop_hook_bootstrap:false,resume_enabled:true,
+          append_system_prompt_file:($root+"/codex-bot/shared.txt"),
+          personas:[{name:"codex78",agent:"codex",model:$model,codex_home:($home+"/.codex"),
+            credentials_file:($root+"/codex-bot/codex78.credentials.json"),working_directory:($root+"/work/codex78"),
+            channels:[{id:"C0CODEX78",delivery:"all"}],dm:{enabled:true,contact:"U0HUMAN78"},permission_prompts:"C0CODEX78"},
+            {name:"peer78",agent:"claude",agent_delivery:"typed",claude_config_dir:($home+"/.claude"),
+            credentials_file:($root+"/codex-bot/peer78.credentials.json"),working_directory:($root+"/work/peer78"),
+            channels:[{id:"C0PEER78",delivery:"all"}],permission_prompts:"C0PEER78"}]}' | write_config
+    mkdir -p "${SCENARIO_ROOT}/real-slack-stub"
+    SCENARIO_SLACK_RECORD="${SCENARIO_ROOT}/real-slack-stub/record.jsonl"
+    jq -n '{file_evidence:true,history:{},tokens:[
+      {suffix:"codex78",label:"codex78",user_id:"U0CODEX78BOT",bot_id:"B0CODEX78",memberships:["C0CODEX78"],auth:"ok",connections:"ok"},
+      {suffix:"peer78",label:"peer78",user_id:"U0PEER78BOT",bot_id:"B0PEER78",memberships:["C0PEER78"],auth:"ok",connections:"ok"}],
+      channels:{C0CODEX78:{is_ext_shared:false},D0CODEX78:{is_im:true,is_channel:false,is_private:true,is_mpim:false,is_ext_shared:false},C0PEER78:{is_ext_shared:false}},
+      default:{auth:"invalid_auth",connections:"invalid_auth"}}' > "${SCENARIO_ROOT}/real-slack-stub/control.json"
+    bun "${SCENARIO_FIXTURES}/slack-stub-server.ts" --record "${SCENARIO_SLACK_RECORD}" \
+        --control "${SCENARIO_ROOT}/real-slack-stub/control.json" --ready-file "${SCENARIO_ROOT}/real-slack-stub/ready.json" \
+        > "${SCENARIO_ROOT}/real-slack-stub/out" 2>&1 &
+    track_pid "$!"
+    wait_for_file "${SCENARIO_ROOT}/real-slack-stub/ready.json" 20 'fake Slack not ready'
+    CSCB_SLACK_API_URL="$(jq -r .api_url "${SCENARIO_ROOT}/real-slack-stub/ready.json")"
+    export CSCB_SLACK_API_URL
+    SCENARIO_SLACK_STUB_URL="${CSCB_SLACK_API_URL%/api/}"
+    SCENARIO_START_ENV=(CSCB_HTTP_VERBOSE=1)
+    if [[ "${BOT_FILES_READY}" == 1 ]]; then
+        local proxy
+        proxy="$(< "${BOT_DIR}/files/ready")"
+        # Real Bun HTTPS with the per-run CA; no bearer, no download evidence.
+        if NODE_EXTRA_CA_CERTS="${BOT_DIR}/files/ca.pem" HTTPS_PROXY="${proxy}" NO_PROXY=127.0.0.1,localhost bun -e \
+            'const m=await Bun.file(process.argv[1]).json();if((await fetch("https://files.slack.com"+m.path)).status!==401)process.exit(1)' \
+            "${BOT_DIR}/files/manifest.json" > "${BOT_DIR}/files/probe.out" 2>&1; then
+            SCENARIO_START_ENV+=("NODE_EXTRA_CA_CERTS=${BOT_DIR}/files/ca.pem" "HTTPS_PROXY=${proxy}" NO_PROXY=127.0.0.1,localhost)
+        else
+            BOT_FILES_READY=0
+            printf 'recorded: codex-bot file-transport probe FAIL\n'
+        fi
+    fi
+    bot_assert watch-launch > "${BOT_DIR}/launch.out" 2>&1 &
+    local watcher="$!"
+    track_pid "${watcher}"
+    wait_for_file "${BOT_DIR}/launch-armed" 10 'launch guard not armed'
+    start_server --live
+    wait "${watcher}"
+    bot_wait ready
+    bot_wait ready cscb_peer78
+    wait_membership_complete codex78
+    wait_membership_complete peer78
+}
+
+# Keep errexit active inside each leg, and do not inherit the global EXIT
+# cleanup into the leg's subshell. A failed predicate cannot become PASS.
+bot_leg() {
+    local name="$1" rc
+    shift
+    set +e
+    ( trap - EXIT; set -e; "$@" )
+    rc=$?
+    set -e
+    bot_assert leg "${name}" "${rc}"
+}
+
+bot_apply() {
+    local expression="$1"
+    jq "${expression}" "${SLACK_STATE_DIR}/config.json" > "${BOT_DIR}/config.next"
+    mv "${BOT_DIR}/config.next" "${SLACK_STATE_DIR}/config.json"
+    wait_for_file "${SLACK_STATE_DIR}/config.json.pending" 30 'configuration review missing'
+    mv "${SLACK_STATE_DIR}/config.json.pending" "${SLACK_STATE_DIR}/config.json.apply"
+    wait_until 30 'reviewed configuration was not applied' configuration_record_matches \
+        "${SLACK_STATE_DIR}/config.json" "${SLACK_STATE_DIR}/config.json.last-applied" applied
+}
+
+bot_push() {
+    local key="$1" channel="$2" text="$3" accepted="${4:-yes}" envelope channel_type=channel
+    if [[ "${channel}" == D* ]]; then channel_type=im; fi
+    BOT_TS="$(scenario_ts)"
+    bot_assert expect-input "${key}" "${channel}" "${BOT_TS}" "${accepted}"
+    envelope="$(slack_push_message "${key}" "${channel}" "${text}" "${BOT_TS}" U0HUMAN78 "${channel_type}")"
+    slack_wait_one_ack "${envelope}"
+}
+bot_turn() {
+    bot_wait ready
+    bot_push codex78 "${BOT_CHANNEL}" "$1"
+    bot_wait reply "${BOT_TS}" "$2"
+}
+bot_peer() {
+    bot_push peer78 "${BOT_PEER_CHANNEL}" 'independent peer traffic'
+    bot_wait peer "${BOT_TS}"
+    bot_assert routing
+}
+bot_delivery() {
+    local mode="$1" since queued delivered ts route channel
+    if [[ "${mode}" == open ]]; then bot_apply '.channel_mode="open"'; fi
+    since="$(date +%s%3N)"
+    queued="$(bun "${SCENARIO_FIXTURES}/fmk-texts.ts" DEFAULT_QUEUED_ACK_REACTION)"
+    delivered="$(bun "${SCENARIO_FIXTURES}/fmk-texts.ts" DEFAULT_ACK_REACTION)"
+    bot_wait ready
+    # Queue distinct inputs back to back: typed sends must await each own
+    # receipt; the oracle audits full durable order across both modes.
+    for route in channel dm; do
+        channel="${BOT_CHANNEL}"
+        if [[ "${route}" == dm ]]; then channel="${BOT_DM}"; fi
+        for n in 1 2 3; do
+            bot_push codex78 "${channel}" "Reply exactly ${mode}-${route}-${n}."
+            printf '%s\t%s\n' "${BOT_TS}" "${mode}-${route}-${n}" >> "${BOT_DIR}/${mode}.tsv"
+        done
+    done
+    while IFS=$'\t' read -r ts answer; do
+        bot_wait reply "${ts}" "${answer}"
+        bot_assert reactions "${ts}" "${queued}" "${delivered}"
+    done < "${BOT_DIR}/${mode}.tsv"
+    bot_assert delivery-mode "${mode}"
+    bot_assert no-permission "${since}"
+    bot_peer
+}
+bot_tools() {
+    bot_turn 'Use reply to post TOOLS78-FIRST as a top-level channel message (omit thread_ts), edit that own post to TOOLS78-EDITED, react white_check_mark on this incoming message, read channel history, then set_channel_delivery to mentions in this channel with a fresh attempt_id and intent assignment. Finally reply in the incoming thread with exactly TOOLS78-DONE.' TOOLS78-DONE
+    bot_assert tools "${BOT_TS}"
+    bot_push codex78 "${BOT_CHANNEL}" 'This unmentioned message must be ignored.' no
+    sleep 3
+    bot_assert routing
+    bot_turn '<@U0CODEX78BOT> Restore this channel delivery to all using a fresh set_channel_delivery assignment, then reply exactly RESTORED78.' RESTORED78
+    bot_turn 'Reply exactly ROUTING78-RESTORED.' ROUTING78-RESTORED
+}
+bot_files() {
+    local upload download
+    set +e
+    ( trap - EXIT; set -e; bot_upload )
+    upload=$?
+    ( trap - EXIT; set -e; bot_download )
+    download=$?
+    set -e
+    printf 'recorded: codex-bot files upload_exit=%s download_exit=%s\n' "${upload}" "${download}"
+    (( upload == 0 && download == 0 ))
+}
+bot_upload() {
+    bot_turn "Send ${BOT_DIR}/files/codex-bot-fixture.txt using reply files, without modifying the bytes. Use text exactly UPLOAD78-DONE." UPLOAD78-DONE
+    bot_assert upload "${BOT_TS}"
+}
+bot_download() {
+    [[ "${BOT_FILES_READY}" == 1 ]] || fail 'download unprovable: contained HTTPS route or CA probe failed'
+    local ts control path
+    ts="$(scenario_ts)"
+    path="$(jq -r .path "${BOT_DIR}/files/manifest.json")"
+    control="${SCENARIO_ROOT}/real-slack-stub/control.json"
+    jq --arg ts "${ts}" --arg url "https://files.slack.com${path}" --slurpfile m "${BOT_DIR}/files/manifest.json" \
+        '.replies.C0CODEX78[$ts]={message:{ts:$ts,user:"U0HUMAN78",files:[{id:"F78ATTACHMENT",name:"codex-bot-fixture.txt",mimetype:"text/plain",size:$m[0].byte_count,url_private_download:$url}]}}' \
+        "${control}" > "${BOT_DIR}/control.next"
+    mv "${BOT_DIR}/control.next" "${control}"
+    bot_turn "Use download_attachment on message ${ts} in this channel. Then reply exactly FILES78-DONE." FILES78-DONE
+    bot_assert files "${BOT_TS}"
+}
+bot_permission() {
+    local decision="$1" command envelope
+    command="printf probe-${decision} > ${BOT_DIR}/probe-${decision}"
+    bot_wait ready
+    bot_push codex78 "${BOT_CHANNEL}" "Request shell approval with sandbox_permissions require_escalated and no prefix_rule. The exact command is on the following line:
+${command}
+End of command. Wait for the person's Slack decision. If denied, do not retry or write the file another way. Then reply exactly PERMISSION78-${decision}."
+    local ts="${BOT_TS}"
+    bot_wait permission-open "${decision}"
+    bot_assert permission-click "${decision}"
+    envelope="$(curl -fsS --max-time 10 -H 'Content-Type: application/json' --data-binary @"${BOT_DIR}/click.json" "${SCENARIO_SLACK_STUB_URL}/_push" | jq -er .envelope_id)"
+    slack_wait_one_ack "${envelope}"
+    bot_wait reply "${ts}" "PERMISSION78-${decision}"
+    bot_assert permission-done "${decision}" "${command}"
+}
+bot_question() {
+    bot_turn 'Ask the person exactly Which fruit? using reply in this thread. Wait for their next Slack message; do not ask in the terminal.' 'Which fruit?'
+    local root="${BOT_TS}" envelope
+    BOT_TS="$(scenario_ts)"
+    bot_assert expect-input codex78 "${BOT_CHANNEL}" "${BOT_TS}" yes
+    envelope="$(slack_push_reply codex78 "${BOT_CHANNEL}" "${root}" 'Plum. Reply exactly FRUIT78-PLUM.' "${BOT_TS}" U0HUMAN78)"
+    slack_wait_one_ack "${envelope}"
+    bot_wait reply "${BOT_TS}" FRUIT78-PLUM
+}
+bot_scheduled() {
+    # This leg runs in its own subshell. Remove the schedule on failure too.
+    trap ': > "${SLACK_STATE_DIR}/crontab"' EXIT
+    printf 'Complete this scheduled turn by stating CRON78 in your native final answer. No Slack reply.\n' > "${BOT_DIR}/cron.prompt"
+    printf '* * * * * %s codex78\n' "${BOT_DIR}/cron.prompt" > "${SLACK_STATE_DIR}/crontab"
+    wait_until 90 'real cron acceptance missing' bot_assert source-count cron '*' 1
+    printf '' > "${SLACK_STATE_DIR}/crontab"
+    expect_interject codex78 200 'Complete this interjection by stating INTERJECT78 in your native final answer. No Slack reply.'
+    bot_wait source-order cron interject
+}
+bot_reminder() {
+    bot_apply '.stop_hook_bootstrap=true'
+    bot_wait ready
+    bot_push codex78 "${BOT_CHANNEL}" 'Deliberately do not call reply for this message, even if reminded. End with SILENT78 in your native final answer.'
+    bot_wait reminders "${BOT_TS}" 1
+    local poll
+    poll="$(bun "${SCENARIO_FIXTURES}/fmk-texts.ts" REPLY_REMINDER_POLL_MS)"
+    sleep "$(_scenario_us_text "$(( (poll * 2 + 1000) * 1000 ))")"
+    bot_assert reminders "${BOT_TS}" 1
+}
+bot_no_reminder() {
+    bot_apply '.stop_hook_bootstrap=true | .personas[0].stop_hook_bootstrap=false'
+    configuration_record_matches "${SLACK_STATE_DIR}/config.json" "${SLACK_STATE_DIR}/config.json.last-applied" applied
+    bot_wait ready
+    bot_push codex78 "${BOT_CHANNEL}" 'Deliberately do not call reply. End with SILENT78-OPT-OUT in your native final answer.'
+    bot_wait receipt "${BOT_TS}"
+    local poll
+    poll="$(bun "${SCENARIO_FIXTURES}/fmk-texts.ts" REPLY_REMINDER_POLL_MS)"
+    sleep "$(_scenario_us_text "$(( (poll * 2 + 1000) * 1000 ))")"
+    bot_assert reminders "${BOT_TS}" 0
+}
+bot_instruction() {
+    local kind="$1" prompt='Please give the operator signature.'
+    if [[ "${kind}" == own ]]; then
+        # The leg's subshell restores resume even if apply/start/input fails.
+        trap 'status=$?; trap - EXIT; bot_restore_resume || status=1; exit "${status}"' EXIT
+        bot_assert row before-instructions.json
+        bot_apply '.personas[0].append_system_prompt_file=.append_system_prompt_file | .personas[0].append_system_prompt_file |= sub("shared.txt$";"own.txt") | .resume_enabled=false'
+        stop_server --stop-bots
+        start_server --live
+        bot_wait ready
+    fi
+    if [[ "${kind}" == agent ]]; then prompt='Please give the agent-file signature.'; fi
+    bot_push codex78 "${BOT_CHANNEL}" "${prompt}"
+    bot_wait instruction "${BOT_TS}" "${kind}"
+    if [[ "${kind}" == own ]]; then bot_assert fresh-row before-instructions.json "${BOT_TS}"; fi
+    if [[ "${kind}" == agent ]]; then bot_instruction_edits; fi
+}
+bot_instruction_edits() {
+    trap 'status=$?; trap - EXIT; bot_restore_resume || status=1; exit "${status}"' EXIT
+    bot_assert transition-mark before-instruction-edits.json
+    bot_assert edit-instructions
+    # File-content edits create no config review; the cold and fresh launches
+    # below establish which instruction sources each Conversation loads.
+    bot_clean_restart > "${BOT_DIR}/instruction-resume.out" 2>&1
+    bot_wait ready
+    bot_push codex78 "${BOT_CHANNEL}" 'Please give the agent-file signature.'
+    bot_wait instruction "${BOT_TS}" agent-edited
+    bot_assert transition before-instruction-edits.json "${BOT_TS}" clean
+    bot_push codex78 "${BOT_CHANNEL}" 'Please give the operator signature.'
+    bot_wait instruction "${BOT_TS}" own-resumed
+    bot_assert instruction-session before-instruction-edits.json "${BOT_TS}"
+    bot_assert row before-edited-fresh.json
+    bot_apply '.resume_enabled=false'
+    stop_server --stop-bots
+    start_server --live
+    bot_wait ready
+    bot_push codex78 "${BOT_CHANNEL}" 'Please give the operator signature.'
+    bot_wait instruction "${BOT_TS}" own-edited
+    bot_assert fresh-row before-edited-fresh.json "${BOT_TS}"
+    bot_assert adopt-instructions
+}
+bot_restore_resume() {
+    if ! jq -e '.resume_enabled == true' "${SLACK_STATE_DIR}/config.json" > /dev/null; then
+        bot_apply '.resume_enabled=true'
+    fi
+}
+# Named clean_restart requires automatic restart enabled. Keep this setting
+# confined to the explicit operation, including failures and Agent Switch.
+bot_clean_restart() (
+    trap 'status=$?; trap - EXIT; bot_restore_restart || status=1; exit "${status}"' EXIT
+    bot_apply '.session_restart_delay=1'
+    # The exec helper must replace its own shell, preserving this trap's owner.
+    ( _scenario_cscb_exec clean_restart "${SCENARIO_CLI}" clean_restart codex78 )
+)
+bot_restore_restart() {
+    if ! jq -e '.session_restart_delay == 0' "${SLACK_STATE_DIR}/config.json" > /dev/null; then
+        bot_apply '.session_restart_delay=0'
+    fi
+}
+bot_seed_conversation() {
+    bot_turn 'Remember this conversation-only fact: MEMORY78-COPPER-ORBIT. Reply exactly STORED78.' STORED78
+}
+bot_restart() {
+    local kind="$1" since
+    bot_seed_conversation
+    bot_assert transition-mark "before-${kind}.json"
+    since="$(date +%s%3N)"
+    case "${kind}" in
+        server)
+            bot_assert recovery-mark
+            stop_server
+            bot_assert recovery-stopped
+            start_server --live
+            bot_assert recovery-restarted
+            ;;
+        clean) bot_clean_restart > "${BOT_DIR}/clean.out" 2>&1 ;;
+        stop-start) stop_server --stop-bots; start_server --live ;;
+        death) real_kill_and_reconcile codex78; start_server --live ;;
+        *) return 1 ;;
+    esac
+    # Only AD waiting is consulted. In particular, no MCP preflight precedes
+    # the first post-restart input to the still-running native process.
+    bot_wait ready
+    bot_push codex78 "${BOT_CHANNEL}" 'What conversation-only fact did I ask you to remember? Reply with exactly that fact in Slack, without other text.'
+    if [[ "${kind}" == server ]]; then printf '%s' "${BOT_TS}" > "${BOT_DIR}/recovery.ts"; fi
+    bot_wait continuation "before-${kind}.json" "${BOT_TS}" MEMORY78-COPPER-ORBIT
+    bot_assert transition "before-${kind}.json" "${BOT_TS}" "${kind}"
+    bot_push codex78 "${BOT_CHANNEL}" 'Please give the operator signature.'
+    bot_wait instruction "${BOT_TS}" own
+    bot_assert no-permission "${since}"
+    bot_peer
+}
+bot_mcp_recovery() { bot_assert mcp-recovery "$(< "${BOT_DIR}/recovery.ts")"; }
+bot_pause_for_switch() {
+    # Automatic restart remains disabled. A successful pause alone is not proof
+    # of exit: the queued checkpoint also requires AD's ended row for this life.
+    bot_ad pause --instance-id "${BOT_ID}" > "${BOT_DIR}/switch-pause.json"
+    bot_wait switch-stopped "$1"
+}
+bot_switch() {
+    local agent="$1"
+    bot_assert row "before-switch-${agent}.json"
+    bot_assert row "peer-switch-${agent}.json" cscb_peer78
+    if [[ "${agent}" == claude ]]; then
+        bot_apply '.personas[0] |= (del(.codex_home,.model) + {agent:"claude",agent_delivery:"typed"}) | .personas[0].claude_config_dir=.personas[1].claude_config_dir'
+    else
+        bot_apply '.personas[0] |= (del(.agent_delivery,.busy_send_timing,.claude_config_dir) + {agent:"codex",model:"gpt-6.1-sol"}) | .personas[0].codex_home=(.personas[1].claude_config_dir | sub(".claude$";".codex"))'
+    fi
+    bot_assert same-row "before-switch-${agent}.json"
+    stop_server
+    start_server --live
+    bot_assert same-row "before-switch-${agent}.json"
+    bot_assert same-row "peer-switch-${agent}.json" cscb_peer78
+    # After proving the old life survives confirmation/restart, end it through
+    # AD so the accepted input must wait. Carry that input over a second server
+    # restart; production startup performs the next Launch on the selected Agent.
+    bot_pause_for_switch "before-switch-${agent}.json"
+    bot_push codex78 "${BOT_CHANNEL}" "Reply exactly SWITCH78-WAITING-${agent}."
+    local queued_ts="${BOT_TS}"
+    bot_wait switch-queued "before-switch-${agent}.json" "${queued_ts}"
+    stop_server
+    bot_assert switch-queued "before-switch-${agent}.json" "${queued_ts}"
+    start_server --live
+    bot_wait ready
+    bot_wait switch "before-switch-${agent}.json" "${agent}" "${queued_ts}"
+    if [[ "${agent}" == codex ]]; then
+        bot_wait reply "${queued_ts}" SWITCH78-WAITING-codex
+        bot_push codex78 "${BOT_CHANNEL}" 'Please give the operator signature.'
+        bot_wait instruction "${BOT_TS}" own
+    fi
+    bot_assert same-row "peer-switch-${agent}.json" cscb_peer78
+    bot_peer
+}
+bot_n3() {
+    local active mark turn start empty end end_mark poll
+    bot_wait check
+    active="$(date +%s.%6N)"
+    mark="$(ad_shim_mark)"
+    for n in 1 2 3; do bot_turn "Reply exactly N3-${n}." "N3-${n}"; done
+    bot_wait check
+    bot_assert row turn-end.json
+    turn="$(jq -er 'select(.state=="waiting") | .state_changed_at' "${BOT_DIR}/turn-end.json")"
+    start="$(date -d "${turn}" +%s.%6N)"
+    poll="$(bun "${SCENARIO_FIXTURES}/fmk-texts.ts" DEFAULT_AGENT_DIRECTOR_POLL_INTERVAL_MS)"
+    sleep "$(_scenario_us_text "$(( (poll + 1000) * 1000 ))")"
+    empty="$(date +%s.%6N)"
+    sleep 10
+    bot_wait check
+    end_mark="$(ad_shim_mark)"
+    end="$(date +%s.%6N)"
+    printf '%s\t%s\t%s\n' "${BOT_ID}" "${empty}" "${end}" > "${BOT_DIR}/empty.tsv"
+    printf '%s\t%s\t%s\n' "${BOT_ID}" "${active}" "${empty}" > "${BOT_DIR}/active.tsv"
+    printf '%s\t%s\t%s\n' "${BOT_ID}" "${start}" "${empty}" > "${BOT_DIR}/turn-end.tsv"
+    ad_cscb_calls "${BOT_ID}" "${mark}" "${end_mark}" > "${BOT_DIR}/ad.tsv"
+    bun "${SCENARIO_FIXTURES}/sr8-evidence.ts" windows "${TEST_NAME}" open 0 1 \
+        "${BOT_DIR}/ad.tsv" "${BOT_DIR}/empty.tsv" "${BOT_DIR}/active.tsv" "${BOT_DIR}/turn-end.tsv"
+}

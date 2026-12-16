@@ -4,10 +4,10 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { baseDockerfile, command, preparationEnv, stageUbuntuAptHelper, treeDigest } from './context.ts'
 import { saveJson } from './scheduler.ts'
-import { CODEX_HOST, CODEX_MODEL } from './settings.ts'
+import { CODEX_HOST, CODEX_MODEL, CODEX_CI_ARGS, CODEX_GATE_SCRIPTS } from './settings.ts'
 import { fullCommit, planningRefusalReason, type Modules, type Plan } from './plan.ts'
 
-export const CODEX_CI_ARGS = ['--shards', '1', 'test-41-fmk-real-codex.sh']
+export { CODEX_CI_ARGS } from './settings.ts'
 export interface CollabManifest {
   version: 1; commit: string; hostname: string; model: string; startedAt: string; endedAt: string
   laneExit: number | null; reportExit: number | null; heavyExit: number | null
@@ -115,15 +115,28 @@ export async function readCollabEvidence(output: string, plan: Plan, modules: Mo
     const diagnostics: typeof import('../../tests/real-agent/ai-failure-diagnostics.ts') = await import(pathToFileURL(join(tree, 'tests/real-agent/ai-failure-diagnostics.ts')).href)
     if (scanCopiedFiles(files, diagnostics.scrubDiagnosticText)) evidence.problems.push('collab1 copied evidence failed existing secret scanner')
     const lane = modules.ci.parseResults(readFileSync(join(files, 'lane/results.json'), 'utf8'))
-    const job = plan.jobs.find(j => j.key === 'test-41')!
+    const jobs = CODEX_GATE_SCRIPTS.map(script => plan.jobs.find(j => j.executor === 'collab1' && !j.codex && j.scripts[1] === script))
     if (!lane.ok) throw new Error('collab1 lane results malformed')
     const r = lane.value
+    const scripts = modules.ci.sortCanonical([...new Set(jobs.flatMap(j => j?.scripts ?? []))])
     if (r.codexModel !== CODEX_MODEL || r.failures.length || r.cleanupFailures.length || r.skippedChecks.length || r.invocation.faults.length || !r.invocation.selective
       || JSON.stringify(r.invocation.args) !== JSON.stringify(CODEX_CI_ARGS)
-      || JSON.stringify(r.scripts.map(s => s.script)) !== JSON.stringify(job.scripts) || r.scripts.some(s => s.result !== 'pass')) throw new Error('collab1 test-1/test-41 incomplete')
+      || jobs.some(j => !j) || JSON.stringify(r.scripts.map(s => s.script)) !== JSON.stringify(scripts) || r.scripts.some(s => s.result !== 'pass')
+      || r.shardCount.requested !== 2 || r.shardCount.effective !== 2 || r.shardCount.admitted !== 2 || r.shardCount.started !== 2
+      || r.shards.length !== 2 || new Set(r.shards.map(s => s.shard)).size !== 2
+      || jobs.some(job => {
+        const shards = r.shards.filter(s => JSON.stringify(s.assigned) === JSON.stringify(job!.scripts))
+        return shards.length !== 1 || !shards[0]!.endedNormally || r.scripts.find(s => s.script === job!.scripts[1])?.shard !== shards[0]!.shard
+      })) throw new Error('collab1 test-1/test-41/test-78 incomplete')
     const reader: typeof import('../ci-verdict.ts') = await import(pathToFileURL(join(tree, 'scripts/ci-verdict.ts')).href)
-    const judged = reader.judgeFirstLine(CODEX_CI_ARGS, readFileSync(join(files, 'lane/verdict.txt'), 'utf8').split('\n')[0]!)
+    const verdictLine = readFileSync(join(files, 'lane/verdict.txt'), 'utf8').split('\n')[0]!
+    const judged = reader.judgeFirstLine(CODEX_CI_ARGS, verdictLine)
+    if (r.verdict !== verdictLine) throw new Error('collab1 lane verdict failed')
     if (!judged.valid || !judged.pass || !judged.selective || judged.injected) throw new Error('collab1 lane verdict failed')
+    const bot = r.scripts.find(s => s.script === CODEX_GATE_SCRIPTS[1])!
+    const botLog = readFileSync(modules.ci.shardScriptLogPath(join(files, 'lane', `${modules.ci.SHARD_DIR_PREFIX}${bot.shard}`), bot.script), 'utf8')
+    const native = botLog.split('\n').filter(line => line.startsWith('recorded: codex-bot native='))
+    if (native.length !== 1 || native[0] !== `recorded: codex-bot native=${modules.codex.CODEX_VERSION} model=${CODEX_MODEL}`) throw new Error('collab1 test-78 native identity differs')
     const heavy = JSON.parse(readFileSync(join(files, 'heavy/job-codex.json'), 'utf8'))
     if (heavy.selection !== 'codex-only' || heavy.codexModel !== CODEX_MODEL || !/^[a-f0-9]{64}$/.test(heavy.packageSha256)) throw new Error('collab1 heavy metadata differs')
     evidence.results = heavy.results.map((row: unknown) => modules.matrix.parseResultLine(`real-agent-result: ${JSON.stringify(row)}`))

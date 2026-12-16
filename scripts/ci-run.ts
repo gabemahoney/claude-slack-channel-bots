@@ -4916,18 +4916,23 @@ export function selectScripts(scriptArguments: readonly string[], scripts: reado
  */
 export type PrerequisiteMap = ReadonlyMap<string, readonly string[]>
 
+/** These gates run through the operator's explicit selection, not the local
+ * implicit full population. Keep discovery/image inventory and prerequisite
+ * validation complete; this is a selection boundary, not a resource exception. */
+const OPERATOR_ONLY_SCRIPTS: readonly string[] = ['test-78-fmk-real-codex-bot.sh']
+
 /**
  * The run's scripts (Terms), in canonical order: for a
- * full run, every script of the list; for a selective run, the selected
- * scripts, their prerequisites followed transitively through `prerequisites`,
+ * full run, the local population; for a selective run, the selected scripts.
+ * Both include their prerequisites followed transitively through `prerequisites`
  * and test-1. Throws when a prerequisite names no script of the list, which
  * stage 6 refuses before this is asked.
  */
 export function runScriptsOf(selection: ScriptSelection, scripts: readonly Script[], prerequisites: PrerequisiteMap): Script[] {
-  if (selection.kind === 'full') return sortScriptsCanonical(scripts)
   const byFileName = new Map(scripts.map((script) => [script.fileName, script] as const))
   const included = new Map<string, Script>()
-  const pending: Script[] = [...selection.selected]
+  const pending: Script[] = selection.kind === 'full'
+    ? scripts.filter(script => !OPERATOR_ONLY_SCRIPTS.includes(script.fileName)) : [...selection.selected]
   for (let script = pending.pop(); script !== undefined; script = pending.pop()) {
     if (included.has(script.fileName)) continue
     included.set(script.fileName, script)

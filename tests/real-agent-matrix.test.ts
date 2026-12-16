@@ -17,7 +17,7 @@ import { CPUS_PER_SHARD, SHARD_MEMORY_CAP_BYTES, SHARD_PIDS_LIMIT } from '../scr
 import * as ciRunner from '../scripts/ci-run.ts'
 import { assertNoLeak, fakeToken, writtenFile } from './test-helpers/credentials.ts'
 import { makeFakeCodexHome, probeFlock } from './test-helpers/ci-run.ts'
-import { CODEX_VERSION, CODEX_LOGIN_TARGET, CODEX_EXTRA_MEMORY_BYTES, codexLoginContainerListArgs } from '../scripts/codex-login.ts'
+import { CODEX_VERSION, CODEX_LOGIN_TARGET, CODEX_EXTRA_MEMORY_BYTES, codexLoginContainerListArgs, isCodexScript } from '../scripts/codex-login.ts'
 import { createFakeClock } from './test-helpers/fake-clock.ts'
 import { LIVE_CLAUDE_CODE_VERSION, MIN_CLAUDE_CODE_VERSION } from './test-helpers/agent-director-versions.ts'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
@@ -152,7 +152,7 @@ describe('heavy planning and result validation', () => {
 
   test('discovers exactly ten Claude gates in stable order, independently of directory order and Codex', () => {
     expect(GATE_SLUGS).toEqual(['order', 'keys', 'compact', 'restarts', 'crash', 'mcp', 'cron', 'fidelity', 'downgrade', 'memory'])
-    const discovered = discoverGateScripts([...gateNames().reverse(), 'test-41-fmk-real-codex.sh', 'helper.sh'])
+    const discovered = discoverGateScripts([...gateNames().reverse(), 'test-41-fmk-real-codex.sh', 'test-78-fmk-real-codex-bot.sh', 'helper.sh'])
     expect(discovered).toEqual(gateNames().map(n => `integration/${n}`))
     expect(discovered.at(-1)).toBe(memoryGate)
     expect(() => discoverGateScripts(gateNames().slice(1))).toThrow('exactly ten')
@@ -172,7 +172,7 @@ describe('heavy planning and result validation', () => {
   test('the committed integration directory holds exactly the GATE_SLUGS real Claude gates', () => {
     // Names only: no script runs. A new gate without a GATE_SLUGS entry fails here, not in a paid heavy run.
     const names = readdirSync(join(import.meta.dir, 'integration'))
-    const real = names.filter(n => /^test-\d+-fmk-real-[a-z0-9-]+\.sh$/.test(n) && !n.endsWith('-codex.sh'))
+    const real = names.filter(n => /^test-\d+-fmk-real-[a-z0-9-]+\.sh$/.test(n) && !isCodexScript(n))
     expect(real.map(n => n.replace(/^test-\d+-fmk-real-|\.sh$/g, '')).sort()).toEqual([...GATE_SLUGS].sort())
     expect(discoverGateScripts(names)).toEqual(gateNames().map(n => `integration/${n}`))
   })

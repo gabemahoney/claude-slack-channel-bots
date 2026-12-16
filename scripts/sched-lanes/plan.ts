@@ -4,7 +4,7 @@ import { pathToFileURL } from 'node:url'
 import type * as Ci from '../ci-run.ts'
 import type * as Matrix from '../real-agent-matrix.ts'
 import type * as Codex from '../codex-login.ts'
-import { CODEX_MODEL, PARTS, type Part } from './settings.ts'
+import { CODEX_MODEL, CODEX_GATE_SCRIPTS, PARTS, type Part } from './settings.ts'
 
 export interface Modules { ci: typeof Ci; matrix: typeof Matrix; codex: typeof Codex }
 export async function commitModules(tree: string): Promise<Modules> {
@@ -49,10 +49,10 @@ export function jobTimeout(expected: number, ci: Pick<typeof Ci, 'shardLimitMs'>
   if (timeoutMinutes > 720) throw new Error('Timeout exceeds scheduler limit')
   return { timeoutMinutes, deadlineSeconds }
 }
-const LANE2B = [31, 41, 44, 45, 48, ...Array.from({ length: 14 }, (_, i) => 51 + i)]
+const LANE2B = [31, 41, 44, 45, 48, ...Array.from({ length: 14 }, (_, i) => 51 + i), 78]
 // Independent reviewed timing inventory; collab1 stages this kit without
 // the host's ci-run module. The archive's classifiers are checked below.
-const TIMING_NUMBERS = LANE2B.filter(number => number !== 41)
+const TIMING_NUMBERS = LANE2B.filter(number => number !== 41 && number !== 78)
 const TIMING_BATCH_CPUS = 5
 function scriptNumber(script: string): number { return Number(/^test-([1-9][0-9]*)-/.exec(script)?.[1]) }
 const BATCH_SHAPE_REFUSAL = 'Lane job must run test-1 then one or more scripts'
@@ -110,7 +110,7 @@ const PLANNING_REFUSALS = [
   ...Object.values(AI_SELECTION_REFUSALS),
   HEAVY_KEEP_GOING_REFUSAL,
   'COMMIT must be a full 40-hex SHA', 'Missing positive duration estimate', 'Invalid committed shard limit', 'Timeout exceeds scheduler limit',
-  'Lane 2b coverage drift: expected exactly 19 scripts (31,41,44,45,48,51–64)', 'Lane 2b executor partition drift',
+  'Lane 2b coverage drift: expected exactly 20 scripts (31,41,44,45,48,51–64,78)', 'Lane 2b executor partition drift',
   'Lane overlap', 'Integration lane coverage drift', 'Local lane coverage drift', BATCH_SHAPE_REFUSAL, 'Duplicate or missing planned job', TIMING_POLICY_REFUSAL,
   'Heavy executor partition drift', 'Duplicate heavy invocation', 'No test-1', 'Burst/Codex overlap', 'Lane prerequisites changed',
   // Selectors and driver arguments.
@@ -151,7 +151,8 @@ const PLANNING_REFUSALS = [
   'collab1 manifest missing or malformed', 'collab1 manifest identity differs', 'collab1 export hash missing',
   'Existing collab1 evidence differs; never overlay it', 'collab1 SCP evidence failed', 'Incomplete collab1 evidence transfer',
   'Unsafe collab1 evidence entry', 'collab1 proof scheduler commit differs', 'collab1 identity/model differs', 'collab1 times invalid',
-  'collab1 evidence missing or changed', 'collab1 lane results malformed', 'collab1 test-1/test-41 incomplete',
+  'collab1 evidence missing or changed', 'collab1 lane results malformed', 'collab1 test-1/test-41/test-78 incomplete',
+  'collab1 test-78 native identity differs',
   'collab1 lane verdict failed', 'collab1 heavy metadata differs', 'collab1 heavy log/results differ', 'collab1 heavy verdict missing or failed',
   // The complete finite COLLAB_PROOF_PATHS inventory, not an arbitrary path suffix.
   'collab1 proof tests differ: tests/integration', 'collab1 proof tests differ: tests/real-agent',
@@ -374,12 +375,13 @@ function applySelection(tree: string, plan: Plan, modules: Modules, request: Scr
 export function assertCoverage(plan: Plan, modules: Modules): void {
   const lane = plan.jobs.filter(j => !j.matrix && !j.codex)
   const numbers = lane.flatMap(j => j.scripts.slice(1).map(modules.ci.fileNameNumber)).sort((a, b) => a! - b!)
-  if (JSON.stringify(numbers) !== JSON.stringify(LANE2B)) throw new Error('Lane 2b coverage drift: expected exactly 19 scripts (31,41,44,45,48,51–64)')
+  if (JSON.stringify(numbers) !== JSON.stringify(LANE2B)) throw new Error('Lane 2b coverage drift: expected exactly 20 scripts (31,41,44,45,48,51–64,78)')
   const batches = lane.filter(j => j.part === 'bursts' && j.executor === 'scheduler')
   if (batches.length !== 1 || batches[0]!.key !== 'bursts' || batches[0]!.scripts.length !== 19
     || !modules.ci.isAckBurstScript(batches[0]!.scripts.at(-1)!)
     || plan.otherLanes.exclusive.length !== 0
-    || lane.filter(j => j.part === 'codex' && j.executor === 'collab1' && j.scripts.length === 2 && modules.ci.fileNameNumber(j.scripts[1]!) === 41).length !== 1) throw new Error('Lane 2b executor partition drift')
+    || CODEX_GATE_SCRIPTS.some(script => lane.filter(j => j.part === 'codex' && j.executor === 'collab1' && j.scripts.length === 2
+      && j.key === `test-${modules.ci.fileNameNumber(script)}` && j.scripts[1] === script).length !== 1)) throw new Error('Lane 2b executor partition drift')
   assertTimingBatch(batches[0]!)
   const names = lane.flatMap(j => j.scripts.slice(1))
   const local = plan.otherLanes.local
@@ -393,7 +395,7 @@ export function assertCoverage(plan: Plan, modules: Modules): void {
   const codex = plan.jobs.filter(j => j.codex !== undefined)
   if (claude.length !== 3 || claude.some(j => !j.matrix || j.codex) || codex.length !== 1 || codex[0]!.matrix
     || codex[0]!.part !== 'codex' || codex[0]!.codex!.agent !== 'codex' || codex[0]!.codex!.localOnly !== true) throw new Error(HEAVY_REFUSALS.shape)
-  if (new Set(plan.jobs.map(j => j.key)).size !== 6 || plan.jobs.length !== 6) throw new Error('Duplicate or missing planned job')
+  if (new Set(plan.jobs.map(j => j.key)).size !== 7 || plan.jobs.length !== 7) throw new Error('Duplicate or missing planned job')
   if (claude.some(j => j.executor !== 'scheduler') || codex[0]!.executor !== 'collab1') throw new Error('Heavy executor partition drift')
   const required = heavyInventory(modules.matrix, plan.latest, [...names, ...outside])
   const actual = [...claude, ...codex].map(j => (j.matrix?.invocations ?? j.codex!.invocations).map(i => `${i.script}:${i.trial}:${i.model}`))
@@ -421,8 +423,9 @@ export function makePlan(tree: string, modules: Modules, input: Omit<Plan, 'jobs
   const prerequisites = ci.checkPrerequisiteHeaders(scriptObjects, names.map(n => ci.parsePrerequisiteLines(n, readFileSync(join(tree, 'tests/integration', n), 'utf8'))))
   if (!prerequisites.ok || [...bursts, ...ack, ...codexScripts].some(n => (prerequisites.prerequisites.get(n) ?? []).length > 0)) throw new Error('Lane prerequisites changed')
   const lane = (workloads: string[], isCodex: boolean): Job => {
-    // Require measured entries, rather than silently accepting the planner's fallback.
-    const estimate = (n: string) => durations.entries.get(ci.fileNameNumberForm(n)!) ?? NaN
+    // Timing gates require measured entries. Native Codex gates use /ci's
+    // supported missing-duration estimate until a contained run measures them.
+    const estimate = (n: string) => isCodex ? durations.estimates.get(n) ?? NaN : durations.entries.get(ci.fileNameNumberForm(n)!) ?? NaN
     const expectedSeconds = estimate(test1) + workloads.reduce((sum, script) => sum + estimate(script), 0)
     return { key: isCodex ? `test-${ci.fileNameNumber(workloads[0]!)}` : 'bursts', part: isCodex ? 'codex' : 'bursts', executor: isCodex ? 'collab1' : 'scheduler', scripts: [test1, ...workloads], expectedSeconds,
       memory: ci.SHARD_MEMORY_CAP_BYTES + (isCodex ? codex.CODEX_EXTRA_MEMORY_BYTES : 0), cpus: ci.CPUS_PER_SHARD + (isCodex ? 0 : ci.DRIVER_CPUS),

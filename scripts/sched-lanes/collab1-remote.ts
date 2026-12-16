@@ -4,14 +4,14 @@ import { hostname } from 'node:os'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { treeDigest } from './context.ts'
-import { CODEX_HOST, CODEX_MODEL } from './settings.ts'
+import { CODEX_HOST, CODEX_MODEL, CODEX_CI_ARGS } from './settings.ts'
 
 export function verifyModel(selected: string, expected: string): void {
   if (selected !== expected) throw new Error('Codex model must be gpt-6.1-sol; config is never edited')
 }
 export function requireKeylessEnvironment(env: NodeJS.ProcessEnv): void {
-  if (Object.keys(env).some(name => /^(CI_)?ANTHROPIC_/.test(name) || name === 'GH_TOKEN')) {
-    throw new Error('collab1 requires all CI_ANTHROPIC_*, ANTHROPIC_* and GH_TOKEN variables unset')
+  if (Object.keys(env).some(name => /^(CI_)?(?:ANTHROPIC_|OPENAI_)/.test(name) || name === 'GH_TOKEN')) {
+    throw new Error('collab1 requires all CI_ANTHROPIC_*, ANTHROPIC_*, CI_OPENAI_*, OPENAI_* and GH_TOKEN variables unset')
   }
 }
 /** Children inherit tools and the local login home, never login-shell tokens. */
@@ -24,7 +24,7 @@ export async function buildBase(root: string, tag: string, run: (argv: string[],
 }
 export function remoteFailureReason(error: unknown): string {
   // Only our fixed messages, never external output, config or token contents.
-  const known = ['collab1 requires all CI_ANTHROPIC_*, ANTHROPIC_* and GH_TOKEN variables unset', 'collab1 ci-run validation refused', 'Codex model must be gpt-6.1-sol; config is never edited', 'base build failed', 'secret scan refused evidence export']
+  const known = ['collab1 requires all CI_ANTHROPIC_*, ANTHROPIC_*, CI_OPENAI_*, OPENAI_* and GH_TOKEN variables unset', 'collab1 ci-run validation refused', 'Codex model must be gpt-6.1-sol; config is never edited', 'base build failed', 'secret scan refused evidence export']
   return error instanceof Error && known.includes(error.message) ? error.message : 'collab1 setup, runner or evidence failed; inspect locally'
 }
 export async function remoteMain(root: string, commit: string, model: string): Promise<void> {
@@ -53,7 +53,7 @@ export async function remoteMain(root: string, commit: string, model: string): P
     const load = (name: string) => import(pathToFileURL(join(tree, 'scripts', name)).href)
     const ci: typeof import('../ci-run.ts') = await load('ci-run.ts')
     const codex: typeof import('../codex-login.ts') = await load('codex-login.ts')
-    const args = ['--shards', '1', 'test-41-fmk-real-codex.sh']
+    const args = CODEX_CI_ARGS
     if (!ci.validateRun(args, tree, env).ok) throw new Error('collab1 ci-run validation refused')
     const deps = codex.realCodexLoginDeps(path => {
       const opened = ci.openLockFile(path)

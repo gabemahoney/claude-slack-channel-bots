@@ -503,6 +503,7 @@ const SOURCE_SURFACES: [RegExp, string][] = [
   [/^scripts\/sched-lanes\/(?:collab1(?:-part|-remote)?|context|plan|scheduler|sched-lanes|integrity|verdict)\.ts$/, 'scheduler and collab1 credential/config inputs, transport diagnostics and retained evidence/report outputs'],
   [/^src\/channel-membership(?:-scan|-readiness|-evidence)?\.ts$/, 'authenticated installation and durable membership evidence, API diagnostics and operator records'],
   [/^src\/codex-config-keys\.ts$/, 'the names-only Codex config scanner and authorized top-level host model reader'],
+  [/^tests\/integration\/fixtures\/codex-bot-(?:records|file-host)\.ts$/, 'Codex Bot native/Slack evidence and bearer-protected file-transfer evidence'],
   [/^src\/config\.ts$/, 'the persona config loader and record validation'],
   [/^src\/shared-channels\.ts$/, 'the durable applied configuration, source input and persona identity authority'],
   [/^src\/shared-state-reports\.ts$/, 'shared-state notice builders and reporter carry authority failure text, configured identities and paths into Slack notices and diagnostic lines'],
@@ -1010,7 +1011,7 @@ describe('every suite that touches config, credentials or reload calls assertNoL
   test('every source surface has a reason and still names a project module (none stale)', () => {
     const failures = SOURCE_SURFACES.flatMap(([re, reason]) => [
       ...(reason.trim() === '' ? [`${re.source}: surface has no reason`] : []),
-      ...([...SOURCE_FILES, ...SCHED_SOURCE_FILES].some((file) => re.test(file)) ? [] : [`${re.source}: stale surface: matches no registered project module`]),
+      ...([...SOURCE_FILES, ...SCHED_SOURCE_FILES, ...CODEX_BOT_SOURCE_FILES].some((file) => re.test(file)) ? [] : [`${re.source}: stale surface: matches no registered project module`]),
     ])
     expect(checked(failures, 'source-surface failures')).toEqual([])
   })
@@ -1026,6 +1027,23 @@ describe('every suite that touches config, credentials or reload calls assertNoL
       expect(callsAssertNoLeak(suite, unguarded)).toBe(false)
       expect(callsAssertNoLeak(suite, unguarded + `; import { assertNoLeak } from './test-helpers/credentials.ts'; assertNoLeak(captured)`)).toBe(true)
     }
+  })
+
+  test('Codex Bot native and file evidence requires leak checks without exemptions', () => {
+    const suite = 'tests/codex-bot-evidence.test.ts'
+    for (const source of CODEX_BOT_SOURCE_FILES) {
+      expect(SOURCE_SURFACES.filter(([pattern]) => pattern.test(source))).toHaveLength(1)
+      for (const code of [`import { verify as use } from './${source.slice('tests/'.length)}'; use()`,
+        `const use = await import('./${source.slice('tests/'.length)}')`]) {
+        expect(touchReasonsOf(suite, code)).toHaveLength(1)
+        expect(callsAssertNoLeak(suite, code)).toBe(false)
+        expect(callsAssertNoLeak(suite, code + "; import { assertNoLeak } from './test-helpers/credentials.ts'; assertNoLeak(captured)")).toBe(true)
+      }
+      expect(touchReasonsOf(suite, `import type { Evidence } from './${source.slice('tests/'.length)}'`)).toEqual([])
+    }
+    expect(TOUCHING).toContain(suite)
+    expect(callsAssertNoLeak(suite)).toBe(true)
+    expect(suite in EXEMPT).toBe(false)
   })
 
   test('membership functions and the composition helper require leak checks, while constants and types do not', () => {
@@ -1561,6 +1579,7 @@ describe('no token literal under tests/ (TEST-1)', () => {
 /** Every `.ts` file under src/, repo-relative, in sorted order. */
 const SOURCE_FILES = walk(join(ROOT, 'src')).map(repoPath).filter((file) => file.endsWith('.ts'))
 const SCHED_SOURCE_FILES = walk(join(ROOT, 'scripts/sched-lanes')).map(repoPath).filter((file) => file.endsWith('.ts'))
+const CODEX_BOT_SOURCE_FILES = TEST_FILES.map(repoPath).filter(file => /^tests\/integration\/fixtures\/codex-bot-(?:records|file-host)\.ts$/.test(file))
 
 /** Console methods whose arguments reach a log line verbatim. */
 const CONSOLE_METHODS = ['error', 'warn', 'log', 'info', 'debug']

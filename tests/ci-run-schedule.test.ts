@@ -1314,6 +1314,17 @@ describe('the memory guard: dedicated Codex shards', () => {
     assertNoLeak(schedule)
   })
 
+  test('the real keyless operator selection runs test-1 first on each of two isolated Codex shards', () => {
+    const scripts = ['test-41-fmk-real-codex.sh', 'test-78-fmk-real-codex-bot.sh']
+    const built = buildWorktree(root, { scripts: [realScriptFileName(1), ...scripts] })
+    const args = ['--shards', '2', ...scripts], run = validated(built.root, args)
+    const schedule = scheduleRun({ pinned: built.scriptFileNames, table: readFileText(built.durationTablePath), units: run.units, invocation: run.invocation, shards: 2 })
+    expect(schedule.assignment.map(shard => shard.assigned)).toEqual(scripts.map(script => [realScriptFileName(1), script]))
+    const refused = validateRun(['--shards', '1', ...scripts], built.root, {})
+    expect(refused.ok).toBe(false)
+    assertNoLeak({ schedule, refused })
+  })
+
   test('explicit too-small shard count refuses before scheduling instead of sharing the login', () => {
     const built = buildWorktree(root, { scripts: [realScriptFileName(1), realScriptFileName(2), codex] })
     const result = validateRun(['--shards', '1'], built.root, {})

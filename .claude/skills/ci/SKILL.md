@@ -10,11 +10,16 @@ allowed-tools: [Bash]
 This suite never connects to Slack. The live Slack acceptance run against the
 test workspace is `/ci-live` (`.claude/skills/ci-live/SKILL.md`).
 
-`/ci` runs every integration script in `tests/integration` in up to 6 capped,
-isolated docker shards. The host runner, `scripts/ci-run.ts`, does all the
-work. The verdict reader, `scripts/ci-verdict.ts`, decides the outcome. This
+`/ci` runs the selected integration scripts in up to 6 capped, isolated docker
+shards. With no SCRIPT arguments, it uses the
+[implicit local full selection](../../../tests/README.md#selective-runs),
+which includes Test 41 and excludes only `test-78-fmk-real-codex-bot.sh`.
+Discovery/image checks and transitive prerequisite validation still cover Test 78.
+
+The host runner, `scripts/ci-run.ts`, does all the work. The verdict reader,
+`scripts/ci-verdict.ts`, decides the outcome. This
 skill only launches the runner, polls it, stops it if it outlives its
-deadline, and relays the reader's report. It holds no verdict mapping of its
+deadline, and relays the reader's report; it holds no verdict mapping of its
 own.
 
 Run every command below from the worktree root, the directory that holds
@@ -55,18 +60,18 @@ Argument rules:
 For the full check on this shared development box, use the
 [scheduler lanes kit](../../../docker/README.md#the-scheduler-lanes-lane-2b-and-the-heavy-run)
 for one exclusive 5-CPU timing batch (test-1, 17 bursts ascending, test-31
-last) and 58 heavy Claude invocations, and its separate operator
-entry for test-41 and the 15 heavy Codex trials on gmahoney-test2. No login
+last) and commit-derived heavy Claude invocations, and its separate operator
+entry for test-41, test-78 and the 15 heavy Codex trials on gmahoney-test2. No login
 leaves its owning host, and no Codex work goes to the scheduler. The ordinary
-`/ci` runner below remains the unchanged local reference on gmahoney-test2.
+`/ci` runner below remains the local reference on gmahoney-test2.
 
 ### Testing a candidate agent-director dist
 
 Use `/ci --ad-candidate-dist '/absolute/path/to/dist' test-68` for the
-synthetic dual-path scenario, or omit SCRIPT to exercise all scripts against
+synthetic dual-path scenario, or omit SCRIPT to exercise the implicit local selection against
 the overlay. The ordinary `/ci` image and package dependency pins are unchanged.
 Candidate runs use the existing SELECTIVE verdict/exit-code rules (PASS exits
-3), even when every script runs; they never replace the default full gate.
+3), including without SCRIPT arguments; they never replace the default full gate.
 
 Supply a trusted Linux amd64 dist directory containing regular files:
 
@@ -114,7 +119,7 @@ Cheap standalone controls, requiring no Docker or native agent:
 
 Run kinds:
 
-- `/ci` with no arguments is the default full run: every script, as many
+- `/ci` with no arguments is the default local full run: the selection above, as many
   shards as admission allows up to 6, default limits, no faults. It is what
   `/publish` and `/publish-prepare` run.
 - A full run (no SCRIPT or candidate overlay) without `--inject` is gate-eligible, with or without
@@ -139,13 +144,15 @@ resolve transitive prerequisites before launching:
   batch, test-1 then 17 bursts ascending and test-31 last, plus three heavy
   Claude jobs. No ad hoc/shared burst submissions or separate ACK job;
   retain the committed caps and 3,000 ms ACK limit.
-- **Collab1:** the operator entry runs test-41 and the 15 heavy Codex trials
-  in local disposable containers, with that VM's own login. The main driver
-  reads the returned evidence and never uses SSH. A missing collab1 result
-  fails the combined verdict. No login goes to a scheduler or leaves its
-  host. This selection needs no Claude key; the remote helper refuses any
-  Claude environment variable or exact `GH_TOKEN`. Other `GH_TOKEN`-prefixed
-  variables are omitted from its child environments; the transport forwards none.
+- **Collab1:** the operator entry runs test-41 and test-78 in two dedicated
+  Codex shards, then the 15 heavy Codex trials, using gmahoney-test2's own login.
+  The main driver reads the returned evidence and never uses SSH. Missing or
+  failed evidence for either integration gate or the heavy trials fails the
+  combined verdict.
+
+  Follow the [keyless operator environment contract](../../../docker/README.md#commands-and-evidence),
+  including Claude/OpenAI-family and exact `GH_TOKEN` refusals. No login
+  leaves its host, and the transport forwards no credentials.
 
 Every workload must appear in exactly one lane; test-1 is mandatory bootstrap
 repeated in every shard/invocation. If prerequisite closure crosses lanes,
@@ -157,8 +164,8 @@ Use existing SCRIPT arguments and the launch/wait/report procedure below.
 Every such invocation stays `SELECTIVE`, including a whole lane or an explicit
 whole-list selection: PASS has reader exit **3**, no default-full success line
 and no valid cap-source claim. No individual selection suffices for the
-integration gate. With no SCRIPT arguments, `/ci` still runs every integration
-script.
+integration gate; the combined gate requires Test 78 operator evidence in
+addition to the implicit local population.
 
 ### Optional diagnostics
 
@@ -473,8 +480,10 @@ shard container.
 ## The parallel run
 
 - **Independent tracks.** Track A contains ordinary scripts and takes no
-  Codex login lease. Track B contains only login-bearing scripts (test-41
-  today), each with test-1 in its dedicated shard. After shared packing,
+  Codex login lease. Track B contains only login-bearing scripts (test-41,
+  plus test-78 when explicitly selected), each with test-1 in its dedicated shard.
+
+  After shared packing,
   admission and image preparation, A starts while B waits for login. B
   releases the lease after its containers retire and its postchecks and
   scans run, even while A continues. Neither track alone is a full gate.
@@ -529,10 +538,12 @@ Detail: [`tests/README.md`'s Script names, prerequisites and canonical order](..
   smaller of requested N and the number of scheduling units, at least 1.
   `/ci test-1` therefore runs one shard.
 - Each Codex login script needs one dedicated shard. If ordinary units
-  are selected too, they need at least one additional shard. With the
-  current single Codex entry, a mixed run, including a full run, needs
-  at least 2 shards. `--shards 1` for that selection is refused before
-  admission; selecting only the Codex entry and test-1 may use one shard.
+  are selected too, they need at least one additional shard. Either gate
+  alone may use one shard; both require two dedicated shards, or at least
+  three shards when ordinary work is also selected.
+
+  The implicit local full selection needs at least two shards. A lower
+  `--shards` value than the selection's isolation minimum is refused before admission.
 - With neither `--shards` nor `--inject`, admission chooses the largest
   fitting N down to that isolation minimum, rather than always down to
   1. It refuses if the minimum cannot fit. This choice does not change
@@ -703,7 +714,7 @@ passes on unchanged.
   login described below, without an additional API credential.
 - The credential stage requires a Claude key only when the run, including
   prerequisites, contains a `-fmk-real-` script outside the Codex filename
-  classification. Test-1 plus test-41 and no-model selections need no key.
+  classification. Test-1 plus either or both Codex gates and no-model selections need no key.
   Any supplied key is still checked (both families in keyless selections),
   and a supplied empty key or nonempty short `GH_TOKEN` still refuses.
   Without a selected key, no Claude variable is passed to shards.

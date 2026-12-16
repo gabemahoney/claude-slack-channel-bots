@@ -1420,7 +1420,7 @@ describe('validation: validation stages 2–8', () => {
         writeFileSync(join(heavy, name), minimalScriptText(name))
       const run = validated(wt)
       expect(namesOf(run.scripts)).toEqual(realScriptFileNames())
-      expect(namesOf(run.runScripts)).toEqual(realScriptFileNames())
+      expect(namesOf(run.runScripts)).toEqual(realScriptFileNames().filter(name => name !== 'test-78-fmk-real-codex-bot.sh'))
     })
 
     test.each(['test-5.sh', 'test-05-x.sh', 'test-x-y.sh'])('%s breaks the naming rule: the run is refused naming it', async (name) => {
@@ -1551,11 +1551,26 @@ describe('validation: validation stages 2–8', () => {
       expect(namesOf(validated(wt, [scriptFile(6), numberForm(10)]).runScripts)).toEqual(files(1, 5, 6, 10))
     })
 
-    test("a full run's scripts are every script", () => {
-      const run = validated(worktree())
+    test.each([[], ['--shards', '2'], ['--inject', 'retag']].map(args => ({ args })))('a local full run excludes only the operator-only gate, args $args', ({ args }) => {
+      const run = validated(worktree(), args)
 
       expect(run.selection).toEqual({ kind: 'full' })
-      expect(namesOf(run.runScripts)).toEqual(realScriptFileNames())
+      expect(namesOf(run.scripts)).toEqual(realScriptFileNames())
+      expect(namesOf(run.runScripts)).toEqual(realScriptFileNames().filter(name => name !== 'test-78-fmk-real-codex-bot.sh'))
+      expect(namesOf(run.runScripts)).toContain('test-41-fmk-real-codex.sh')
+    })
+
+    test('the local full exclusion matches the exact operator filename, not its number', () => {
+      const other = 'test-78-fmk-unrelated.sh'
+      const run = validated(worktree({ without: [78], extraScripts: [other] }))
+      expect(namesOf(run.runScripts)).toContain(other)
+    })
+
+    test('local full selection does not drop a prerequisite on an operator-only gate', () => {
+      const result = validateRun([], worktree({ extraScripts: [
+        { fileName: 'test-79-fmk-dependent.sh', prerequisites: [{ names: [78] }] },
+      ] }), {})
+      expect(result).toEqual({ ok: false, refusal: stageRefusalOf(['Codex login scripts must have no prerequisites beyond test-1']) })
     })
   })
 
@@ -1690,10 +1705,10 @@ describe('validation: validation stages 2–8', () => {
   describe('scheduling units, the effective N and the current tree', () => {
     const UNIT_ROWS: readonly (readonly [string, Readonly<Record<number, readonly PrerequisiteLine[]>>, () => readonly string[], () => readonly (readonly number[])[]])[] = [
       [
-        'scripts with no link are one unit each, and test-1 is in none',
+        'local scripts with no link are one unit each; test-1 and the operator-only gate are in none',
         {},
         () => [],
-        () => realScriptNumbers().filter((n) => n !== 1).map((n) => [n]),
+        () => realScriptNumbers().filter((n) => n !== 1 && n !== 78).map((n) => [n]),
       ],
       ['a chain of three forms one unit in canonical order', { 7: [{ names: [6] }], 6: [{ names: [5] }] }, () => [numberForm(7)], () => [[5, 6, 7]]],
       ['two scripts sharing a prerequisite form one unit holding it once', { 6: [{ names: [5] }], 7: [{ names: [5] }] }, () => [numberForm(7), numberForm(6)], () => [[5, 6, 7]]],
@@ -1715,14 +1730,14 @@ describe('validation: validation stages 2–8', () => {
       // contract the inputs of `shards: 2 of 4 (2 scheduling unit(s))`.
       ['--shards 4 over 2 units: the unit count', () => ['--shards', '4', numberForm(5), numberForm(6)], () => ({ requested: 4, units: 2, effective: 2 })],
       ['--shards 2 over 3 units: the requested N', () => ['--shards', '2', numberForm(5), numberForm(6), numberForm(7)], () => ({ requested: 2, units: 3, effective: 2 })],
-      ['a default run over many units: the default', () => [], () => ({ requested: MAX_SHARDS, units: realScriptNumbers().length - 1, effective: MAX_SHARDS })],
+      ['a default run over many units: the default', () => [], () => ({ requested: MAX_SHARDS, units: realScriptNumbers().length - 2, effective: MAX_SHARDS })],
     ] as const)('the effective N is the smaller of the requested N and the unit count, at least the lowest N: %s', (_label, args, expected) => {
       const run = validated(worktree(), args())
 
       expect({ requested: run.requestedShards, units: run.units.length, effective: run.effectiveShards }).toEqual(expected())
     })
 
-    test('the current tree, copied from the repository, passes every stage with every script and test-2 and test-3 in one unit', () => {
+    test('the current tree keeps complete discovery, local selection and test-2 and test-3 in one unit', () => {
       const source = join(REPO_ROOT, INTEGRATION_DIR_PATH)
       const entries = readdirSync(source, { withFileTypes: true }).filter((entry) => matchesScriptGlob(entry.name))
       expect(entries.filter((entry) => !entry.isFile()).map((entry) => entry.name)).toEqual([])
@@ -1733,8 +1748,9 @@ describe('validation: validation stages 2–8', () => {
       const run = validated(join(copy, '..', '..'))
 
       expect(run.scripts.map(script => script.fileName).sort()).toEqual(entries.map(entry => entry.name).sort())
-      // test-1 is a shard prelude; test-2 and test-3 share the one non-singleton unit below.
-      expect(run.units.length).toBe(entries.length - 2)
+      expect(namesOf(run.runScripts).sort()).toEqual(entries.map(entry => entry.name).filter(name => name !== 'test-78-fmk-real-codex-bot.sh').sort())
+      // test-1 is a prelude, test-78 is operator-only, and test-2/3 share a unit.
+      expect(run.units.length).toBe(entries.length - 3)
       expect(unitsOf(run).filter((unit) => unit.length > 1)).toEqual([files(2, 3)])
       expect(run.prerequisites.get(scriptFile(3))).toEqual(files(2))
     })
@@ -1798,8 +1814,8 @@ describe('validation: validation stages 2–8', () => {
       ['--shards 3 --inject kill:4', () => ['--shards', '3', '--inject', 'kill:4'], () => ['kill:4', '4', 3]],
       ['test-2 --inject kill:2, effective N 1', () => [numberForm(2), '--inject', 'kill:2'], () => ['kill:2', '2', 1]],
       ['kill:0', () => ['--inject', 'kill:0'], () => ['kill:0', '0', MAX_SHARDS]],
-      ['image-drift above the effective N', () => ['--shards', '2', '--inject', 'image-drift:3'], () => ['image-drift:3', '3', 2]],
-      ['a leak whose second number alone is out of range', () => ['--shards', '2', '--inject', 'leak:1,3'], () => ['leak:1,3', '3', 2]],
+      ['image-drift above the effective N', () => [numberForm(5), numberForm(6), '--shards', '2', '--inject', 'image-drift:3'], () => ['image-drift:3', '3', 2]],
+      ['a leak whose second number alone is out of range', () => [numberForm(5), numberForm(6), '--shards', '2', '--inject', 'leak:1,3'], () => ['leak:1,3', '3', 2]],
       ['a shard number past 2^53, named by its typed digits', () => ['--inject', `kill:${HUGE_DIGITS}`], () => [`kill:${HUGE_DIGITS}`, HUGE_DIGITS, MAX_SHARDS]],
       [
         'kill:3 with the maximum N requested over 2 units: the effective N, not the requested N',
@@ -1836,6 +1852,7 @@ describe('validation: validation stages 2–8', () => {
       expect(isClaudeScript('test-999-fmk-real-new-scenario.sh')).toBe(true)
       expect(isClaudeScript('test-999-fmk-real-codex.sh')).toBe(false)
       expect(isClaudeScript('test-999-fmk-real-codex-ai-ac11.sh')).toBe(false)
+      expect(isClaudeScript('test-78-fmk-real-codex-bot.sh')).toBe(false)
       expect(isClaudeScript('test-999-fmk-no-model.sh')).toBe(false)
     })
 
@@ -1848,6 +1865,16 @@ describe('validation: validation stages 2–8', () => {
       const run = validated(worktree(), args, {})
       const selected = args.at(-1)!
       expect(namesOf(run.runScripts)).toEqual(selected === 'test-1' ? files(1) : files(1, Number(selected.slice(5))))
+    })
+
+    test('keyless Codex Bot selection needs only test-1 and two dedicated shards', () => {
+      const wt = worktree()
+      const args = ['--shards', '2', 'test-41-fmk-real-codex.sh', 'test-78-fmk-real-codex-bot.sh']
+      const run = validated(wt, args, {})
+      expect(namesOf(run.runScripts)).toEqual(files(1, 41, 78))
+      expect(run.effectiveShards).toBe(2)
+      expect(validateRun(['--shards', '1', ...args.slice(2)], wt, {}).ok).toBe(false)
+      assertNoLeak(run)
     })
 
     test('a Claude prerequisite makes an otherwise no-model selection require a key', async () => {
@@ -2087,7 +2114,7 @@ describe('validation: validation stages 2–8', () => {
       {
         label: "stage 7, the faults: argument order, a leak's k before its j",
         options: () => ({}),
-        args: () => ['--inject', 'fail:test-999', '--shards', '2', '--inject', 'leak:4,3', '--inject', 'kill:5'],
+        args: () => [numberForm(5), numberForm(6), '--inject', 'fail:test-999', '--shards', '2', '--inject', 'leak:4,3', '--inject', 'kill:5'],
         reasons: () => [
           faultScriptMissingReason('fail:test-999', 'test-999'),
           faultShardOutOfRangeReason('leak:4,3', '4', 2),

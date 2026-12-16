@@ -15,5 +15,8 @@ export const BURST_ISOLATION: BurstIsolation = 'exclusive-per-host'
 export const CLAUDE_SECRET = 'env:ANTHROPIC_API_KEY:CI_ANTHROPIC_API_KEY'
 export const CODEX_HOST = 'gmahoney-test2'
 export const CODEX_MODEL = 'gpt-6.1-sol'
+// Fixed integration inventory; each script owns a separate login-bearing shard.
+export const CODEX_GATE_SCRIPTS = ['test-41-fmk-real-codex.sh', 'test-78-fmk-real-codex-bot.sh'] as const
+export const CODEX_CI_ARGS = ['--shards', '2', ...CODEX_GATE_SCRIPTS]
 export const PARTS = ['bursts', 'heavy', 'codex'] as const
 export type Part = typeof PARTS[number]

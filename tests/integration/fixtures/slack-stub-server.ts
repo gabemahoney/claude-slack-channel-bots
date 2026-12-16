@@ -532,6 +532,35 @@ export interface StubRepliesMessage {
   thread_ts?: string
   metadata?: { event_type: string; event_payload?: Record<string, unknown> }
   blocks?: Record<string, unknown>[]
+  /** Opt-in synthetic attachments served by the contained HTTPS fixture. */
+  files?: StubReplyFile[]
+}
+
+export interface StubReplyFile {
+  id: string
+  name: string
+  mimetype: 'text/plain'
+  size: number
+  url_private?: string
+  url_private_download?: string
+}
+
+/** Keep arbitrary URLs, names and headers out of configured file evidence. */
+export function checkedReplyFiles(value: unknown): StubReplyFile[] {
+  const invalid = (): never => { throw new Error('control.replies files are invalid') }
+  if (!Array.isArray(value) || !value.length || value.length > 8) return invalid()
+  return value.map(file => {
+    if (!isObject(file) || Object.keys(file).some(key => !['id', 'name', 'mimetype', 'size', 'url_private', 'url_private_download'].includes(key))
+      || typeof file.id !== 'string' || !/^F[A-Z0-9]{1,40}$/.test(file.id)
+      || typeof file.name !== 'string' || !/^[a-z0-9_-]{1,64}\.txt$/.test(file.name)
+      || file.mimetype !== 'text/plain' || !Number.isSafeInteger(file.size) || (file.size as number) < 0 || (file.size as number) > 1024 * 1024
+      || (file.url_private === undefined && file.url_private_download === undefined)) return invalid()
+    for (const key of ['url_private', 'url_private_download']) {
+      if (file[key] !== undefined && (typeof file[key] !== 'string'
+        || !/^https:\/\/files\.slack\.com\/cscb-fixture\/[a-f0-9]{32}\/[a-z0-9_-]{1,64}\.txt$/.test(file[key] as string))) return invalid()
+    }
+    return structuredClone(file) as unknown as StubReplyFile
+  })
 }
 
 /** One exact-ts `conversations.replies` answer: a message, a Slack error, or (`{}`) no message. */
@@ -553,6 +582,8 @@ export interface StubReactionPair {
 
 /** The whole control document. */
 export interface StubControl {
+  /** Test 78 only: retain payload digests/counts, never upload bytes. */
+  file_evidence?: boolean
   tokens?: StubTokenRule[]
   default?: StubAnswers
   users?: Record<string, { name?: string; real_name?: string; profile?: { display_name?: string; real_name?: string } }>
@@ -754,6 +785,9 @@ function checkRepliesMessage(value: unknown): StubRepliesMessage {
       case 'blocks':
         if (!Array.isArray(data) || data.length > 50 || !data.every(isObject)) throw new Error(`${where}.blocks must be a list of at most 50 objects`)
         break
+      case 'files':
+        checkedReplyFiles(data)
+        break
       default:
         throw new Error(`${where} has an unknown field`)
     }
@@ -856,6 +890,10 @@ function checkAnswers(value: unknown, where: string): StubAnswers {
 export function parseControl(value: unknown): StubControl {
   if (!isObject(value)) throw new Error('control must be a JSON object')
   const control: StubControl = {}
+  if (value.file_evidence !== undefined) {
+    if (typeof value.file_evidence !== 'boolean') throw new Error('control.file_evidence must be boolean')
+    control.file_evidence = value.file_evidence
+  }
   if (value.tokens !== undefined) {
     if (!Array.isArray(value.tokens)) throw new Error('control.tokens must be an array')
     control.tokens = value.tokens.map((entry, i) => {
@@ -1731,8 +1769,22 @@ export function startSlackStub(options: SlackStubOptions): SlackStub {
       }
 
       if (path.startsWith('/upload/')) {
-        await req.arrayBuffer()
-        record('upload', { file_id: path.slice('/upload/'.length) })
+        if (control.file_evidence) {
+          if (!/^F[A-Z0-9]{1,40}$/.test(path.slice('/upload/'.length))) return new Response('invalid file ID', { status: 400 })
+          // Slack's SDK uses multipart; direct-upload clients may send raw bytes.
+          let bytes: ArrayBuffer
+          if (req.headers.get('content-type')?.startsWith('multipart/form-data')) {
+            const form = await req.formData(), file = form.get('file')
+            if (!(file instanceof Blob)) return new Response('missing file', { status: 400 })
+            bytes = await file.arrayBuffer()
+          } else bytes = await req.arrayBuffer()
+          if (bytes.byteLength > 1024 * 1024) return new Response('fixture too large', { status: 413 })
+          record('upload', { file_id: path.slice('/upload/'.length), byte_count: bytes.byteLength,
+            sha256: createHash('sha256').update(new Uint8Array(bytes)).digest('hex') })
+        } else {
+          await req.arrayBuffer()
+          record('upload', { file_id: path.slice('/upload/'.length) })
+        }
         return new Response('OK')
       }
 
@@ -1767,6 +1819,18 @@ export function startSlackStub(options: SlackStubOptions): SlackStub {
       if (args.user !== undefined) fields.user = args.user
       if (args.thread_ts !== undefined) fields.thread_ts = recordedText(method, args.thread_ts)
       if (args.text !== undefined) fields.text = recordedText(method, args.text)
+      if (control.file_evidence && method === 'chat.update' && args.ts !== undefined) fields.message_ts = recordedText(method, args.ts)
+      if (control.file_evidence && method === 'files.completeUploadExternal') {
+        // The SDK names this channel_id, not channel. Retain only validated
+        // destinations in the opt-in evidence; never echo arbitrary fields.
+        fields.channel = CHANNEL_ID_RE.test(args.channel_id ?? '') ? args.channel_id : 'invalid'
+        fields.thread_ts = args.thread_ts === undefined ? null : /^\d+\.\d+$/.test(args.thread_ts) ? args.thread_ts : 'invalid'
+        try {
+          const files: unknown = JSON.parse(args.files ?? '')
+          fields.file_ids = Array.isArray(files) ? files.map(file => isObject(file) && typeof file.id === 'string'
+            && /^F[A-Z0-9]+$/.test(file.id) ? file.id : 'invalid') : []
+        } catch { fields.file_ids = [] }
+      }
       if (args.blocks !== undefined && (method === 'chat.postMessage' || method === 'chat.update')) fields.blocks = recordedBlocks(args.blocks)
       fields.args_token_like = Object.entries(args).some(([k, v]) => k !== 'token' && TOKEN_LIKE.test(v))
 
