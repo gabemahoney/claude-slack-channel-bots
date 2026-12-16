@@ -1,6 +1,6 @@
 
 
-import type { GetResult, ListRow, StatusResult } from 'agent-director'
+import type { GetResult, StatusResult } from 'agent-director'
 import {
   AGENT_DIRECTOR_DEAD_STATES,
   AGENT_DIRECTOR_LIVE_STATES,
@@ -136,6 +136,7 @@ import {
   type CannedRowPersona,
   type ConflictCase,
   type ConflictOptions,
+  type FullListRow,
   type StubCallLog,
   type UnusableNameFault,
 } from './agent-director-stub.ts'
@@ -1807,11 +1808,16 @@ export function reconnectUnusableNameRowsAt(lastRead: ReconnectLastRead): readon
 // The launch start not recorded
 // ---------------------------------------------------------------------------
 
-/** What each read shape answers, as the stub's canned builders build it. */
+/**
+ * What each read shape answers, as the stub's canned builders build it. A
+ * `list` row is a full list fixture: agent-director's `list` answers its
+ * Light Row, and the server reads the row's launch start and note through
+ * `get`, which serves the fixture's full fields.
+ */
 export interface LaunchStartReadResults {
   readonly status: StatusResult
   readonly get: CannedGetResult
-  readonly list: ListRow
+  readonly list: FullListRow
 }
 
 /** A read the server makes of a row: `status`, `get` or `list`. */

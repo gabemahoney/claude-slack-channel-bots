@@ -309,7 +309,7 @@ describe('AD transcript references', () => {
   test('rotated status warns with uncertainty and never promises readable prior sessions', async () => {
     const h = referenceHarness()
     await h.run({ getRow: async () => h.row(undefined, { transcript_status: 'rotated', jsonl_path: '',
-      prior_sessions: [{ session_id: 'old', jsonl_path: join(h.configDir, 'missing-history.jsonl') }] }) })
+      prior_sessions: [{ session_id: 'old', jsonl_path: join(h.configDir, 'missing-history.jsonl'), recorded_at: '2026-05-24T12:30:00Z' }] }) })
     expect(h.errors).toHaveLength(1)
     expect(h.errors[0]!.key).toBe('jsonl-transcript-reference-warning')
     expect(h.errors[0]!.message).toContain('prior_sessions=1')

@@ -16,15 +16,15 @@ import {
   ErrInstanceIdCollision, ErrTmuxSessionNameEmpty, ErrTmuxSessionNameInvalid, ErrTmuxSessionNameTooLong,
   ErrSpawnNotFound, ErrTmuxNotAvailable, ErrTmuxSessionCreate, ErrTmuxSendKeys,
   ErrTmuxCaptureFailed, ErrTmuxUnresponsive, ErrTmuxSessionConflict, ErrTmuxKillFailed,
-  ErrSpawnNotInteractive, ErrSubmissionUnconfirmed, ErrSendKeysWhileRelayed, ErrCantSend,
+  ErrSpawnNotInteractive, ErrRowChanged, ErrSubmissionUnconfirmed, ErrSendKeysWhileRelayed, ErrCantSend,
   ErrDeliveryUnsupported, ErrDeliveryMissing, ErrSendAcceptedForceFailed, ErrSpawnNotPausable,
-  ErrPauseTimeout, ErrListInvalidLabel, ErrTemplateNameUnsafe, ErrTemplateNotFound,
+  ErrPauseTimeout, ErrListInvalidLabel, ErrTemplateNameUnsafe, ErrTemplateNotFound, ErrTemplateUnreadable,
   ErrTemplateMalformed, ErrTemplateExists, ErrTemplateAgentMissing, ErrProbeUnsupported,
   ErrSpawnNotResumable, ErrNoSessionId, ErrJsonlMissing, ErrJsonlNeverWritten,
   ErrRelayModeOff, ErrRelayFallenBack, ErrPaneChanged, ErrPaneAnswerInProgress,
   ErrClaimTooSoon, ErrDialogMaybeOpen, ErrCodexTurnErrored, ErrInvalidDecision,
   ErrNoOpenPermissionRequest, ErrAlreadyDecided, ErrPermissionRequestNotFound, ErrAmbiguousRequest,
-  ErrStoreBusy, ErrMissingRequestToken, ErrInvalidFlags, ErrTooManyIds,
+  ErrStoreBusy, ErrMissingRequestToken, ErrInvalidFlags, ErrInvalidNotes, ErrTooManyIds,
   ErrConfigMalformed, ErrStoreOpen, ErrSchemaMismatch, ErrSchemaMigrationRequired,
   ErrOldLayout, ErrUnknownVerb, ErrJSONMarshal, ErrTrailWrite,
   ErrInternal,
@@ -49,15 +49,15 @@ const transport = {
   ErrInstanceIdCollision, ErrTmuxSessionNameEmpty, ErrTmuxSessionNameInvalid, ErrTmuxSessionNameTooLong,
   ErrSpawnNotFound, ErrTmuxNotAvailable, ErrTmuxSessionCreate, ErrTmuxSendKeys,
   ErrTmuxCaptureFailed, ErrTmuxUnresponsive, ErrTmuxSessionConflict, ErrTmuxKillFailed,
-  ErrSpawnNotInteractive, ErrSubmissionUnconfirmed, ErrSendKeysWhileRelayed, ErrCantSend,
+  ErrSpawnNotInteractive, ErrRowChanged, ErrSubmissionUnconfirmed, ErrSendKeysWhileRelayed, ErrCantSend,
   ErrDeliveryUnsupported, ErrDeliveryMissing, ErrSendAcceptedForceFailed, ErrSpawnNotPausable,
-  ErrPauseTimeout, ErrListInvalidLabel, ErrTemplateNameUnsafe, ErrTemplateNotFound,
+  ErrPauseTimeout, ErrListInvalidLabel, ErrTemplateNameUnsafe, ErrTemplateNotFound, ErrTemplateUnreadable,
   ErrTemplateMalformed, ErrTemplateExists, ErrTemplateAgentMissing, ErrProbeUnsupported,
   ErrSpawnNotResumable, ErrNoSessionId, ErrJsonlMissing, ErrJsonlNeverWritten,
   ErrRelayModeOff, ErrRelayFallenBack, ErrPaneChanged, ErrPaneAnswerInProgress,
   ErrClaimTooSoon, ErrDialogMaybeOpen, ErrCodexTurnErrored, ErrInvalidDecision,
   ErrNoOpenPermissionRequest, ErrAlreadyDecided, ErrPermissionRequestNotFound, ErrAmbiguousRequest,
-  ErrStoreBusy, ErrMissingRequestToken, ErrInvalidFlags, ErrTooManyIds,
+  ErrStoreBusy, ErrMissingRequestToken, ErrInvalidFlags, ErrInvalidNotes, ErrTooManyIds,
   ErrConfigMalformed, ErrStoreOpen, ErrSchemaMismatch, ErrSchemaMigrationRequired,
   ErrOldLayout, ErrUnknownVerb, ErrJSONMarshal, ErrTrailWrite,
   ErrInternal,
@@ -957,12 +957,12 @@ ErrExperimentalAgentDisabled ErrAgentCapabilityUnsupported ErrModelMissing ErrHo
 ErrLaunchGuardRefused ErrAgentMissing ErrAgentInvalid ErrAgentArgsMismatch ErrPermissionsUnsupported ErrInstanceIdCollision
 ErrTmuxSessionNameEmpty ErrTmuxSessionNameInvalid ErrTmuxSessionNameTooLong ErrSpawnNotFound ErrTmuxNotAvailable ErrTmuxSessionCreate
 ErrTmuxSendKeys ErrTmuxCaptureFailed ErrTmuxUnresponsive ErrTmuxSessionConflict ErrTmuxKillFailed ErrSpawnNotInteractive
-ErrSubmissionUnconfirmed ErrSendKeysWhileRelayed ErrCantSend ErrDeliveryUnsupported ErrDeliveryMissing ErrSendAcceptedForceFailed
-ErrSpawnNotPausable ErrPauseTimeout ErrListInvalidLabel ErrTemplateNameUnsafe ErrTemplateNotFound ErrTemplateMalformed
+ErrRowChanged ErrSubmissionUnconfirmed ErrSendKeysWhileRelayed ErrCantSend ErrDeliveryUnsupported ErrDeliveryMissing ErrSendAcceptedForceFailed
+ErrSpawnNotPausable ErrPauseTimeout ErrListInvalidLabel ErrTemplateNameUnsafe ErrTemplateNotFound ErrTemplateUnreadable ErrTemplateMalformed
 ErrTemplateExists ErrTemplateAgentMissing ErrProbeUnsupported ErrSpawnNotResumable ErrNoSessionId ErrJsonlMissing ErrJsonlNeverWritten
 ErrRelayModeOff ErrRelayFallenBack ErrPaneChanged ErrPaneAnswerInProgress ErrClaimTooSoon ErrDialogMaybeOpen ErrCodexTurnErrored
 ErrInvalidDecision ErrNoOpenPermissionRequest ErrAlreadyDecided ErrPermissionRequestNotFound ErrAmbiguousRequest ErrStoreBusy
-ErrMissingRequestToken ErrInvalidFlags ErrTooManyIds ErrConfigMalformed ErrStoreOpen ErrSchemaMismatch ErrSchemaMigrationRequired
+ErrMissingRequestToken ErrInvalidFlags ErrInvalidNotes ErrTooManyIds ErrConfigMalformed ErrStoreOpen ErrSchemaMismatch ErrSchemaMigrationRequired
 ErrOldLayout ErrUnknownVerb ErrJSONMarshal ErrTrailWrite ErrInternal`.split(/\s+/)
 function adError(name: string): unknown {
   if (name === 'base-impostor') return Object.assign(new transport.AgentDirectorError('get', 'ErrStoreBusy', wrongValue), { name: 'ErrStoreBusy' })

@@ -136,7 +136,9 @@ import { dirname, join, resolve } from 'node:path'
 import ts from 'typescript'
 
 // Light list rows must be narrowed before the start sweep can consume them.
-// The released client's ListRow still declares fields newer binaries omit.
+// The pinned client's ListRow is the Light Row. The sweep may use only these
+// fields, so a list answer from an older supported binary, which still
+// carries Full Row fields, never feeds the sweep.
 const LIGHT_LIST_FIELDS = new Set([
   'instance_id', 'state', 'displayed_state', 'parent_id', 'labels', 'agent',
   'family_state', 'state_changed_at', 'prompt_marker', 'integration_mode',

@@ -8,7 +8,7 @@ The `debug-slack-channel-bots` skill has an entry for every persona log class, e
 
 **Installation fails or launches stay pending** Check Bun, the global package trust, the supported host, and the worker's Claude Code version and launcher. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-installation-fails-or-launches-stay-pending).
 
-**The server refuses agent-director with `ad-below-agent-delivery-floor`** Install this CSCB release and agent-director 0.19.0 together, following [Upgrading to per-Bot Agent Delivery](migration.md#upgrading-to-per-bot-agent-delivery). This is fatal at start or runtime re-check. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-the-server-refuses-agent-director-with-ad-below-agent-delivery-floor).
+**The server refuses agent-director with `ad-below-agent-delivery-floor`** Install this CSCB release and agent-director 0.21.1 together, following [Upgrading to per-Bot Agent Delivery](migration.md#upgrading-to-per-bot-agent-delivery). This is fatal at start or runtime re-check. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-the-server-refuses-agent-director-with-ad-below-agent-delivery-floor).
 
 **config.json not found** With no last-applied record, `start` exits with `missing prerequisite: config.json not found at <path>, and no config.json.last-applied at <path>`. Run `bun src/postinstall.ts` from the installed package directory to create the skeleton, or create the file, and check that `SLACK_STATE_DIR` names the directory you populated. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-configjson-not-found).
 
@@ -76,7 +76,7 @@ The `debug-slack-channel-bots` skill has an entry for every persona log class, e
 
 **Bot alive but silently unresponsive (MCP disconnected)** Accepted messages remain queued. For an uncovered instance the health check normally reconnects it within 3–5 minutes; covered instances with a matching client and agent-director 0.19.0 or later reconnect by conditional pause and resume. Unsupported clients ask a human to restart the persona. For an uncovered instance with `session_restart_delay` set to `0`, a *Not connected* notice reports the disconnection. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-bot-alive-but-silently-unresponsive-mcp-disconnected).
 
-**Delivery is blocked or its hand-over is unconfirmed** Keep the queue, do not resend uncertain work, and read the persona's `server.log` lines. A client without covered-delivery support also holds delivery; the pinned 0.19.1 client supports it. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-delivery-is-blocked-or-its-hand-over-is-unconfirmed).
+**Delivery is blocked or its hand-over is unconfirmed** Keep the queue, do not resend uncertain work, and read the persona's `server.log` lines. A client without covered-delivery support also holds delivery; the pinned 0.21.1 client supports it. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-delivery-is-blocked-or-its-hand-over-is-unconfirmed).
 
 **Recovery is unconfirmed** Automatic reconnect checks have stopped after an uncertain resume. The persona may already be connected; keep the queue and check `server.log` before restarting it. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-recovery-is-unconfirmed).
 

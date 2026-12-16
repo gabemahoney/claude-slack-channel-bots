@@ -38,7 +38,7 @@ import { buildAdInputOutcomeLine } from '../src/ad-input-notices.ts'
 import { classifyAdError, describeAdFailureForLog, submissionUnconfirmedFactsOf } from '../src/ad-error-class.ts'
 import { handleDeliveryKeyError, reconnectTransientLine } from '../src/session-manager.ts'
 import { NOT_NOW_RETRY_MS } from '../src/delivery-constants.ts'
-import { errSubmissionUnconfirmed, errSpawnNotInteractive, errSpawnNotFound, errInvalidFlags, errSendKeysWhileRelayed, errPaneChanged, errDialogMaybeOpen, cannedBusyResult } from './test-helpers/agent-director-stub.ts'
+import { errSubmissionUnconfirmed, errSpawnNotInteractive, errSpawnNotFound, errInvalidFlags, errSendKeysWhileRelayed, errPaneChanged, errDialogMaybeOpen, cannedBusyResult, priorSessionWithoutRecordedAt } from './test-helpers/agent-director-stub.ts'
 import { makeRecoveryHarness } from './test-helpers/recovery-harness.ts'
 import { AGENT_DELIVERY_VERSION, DEV_PLACEHOLDER_VERSION } from './test-helpers/agent-director-versions.ts'
 const runs: DeliveryNoticeHarness[] = []
@@ -1504,7 +1504,7 @@ test.each([false, true])('b.eh9 an aged head reports one Stall across working an
   try {
     r = await makeDeliveryNoticeHarness({ queue: e.queue, clock: e.clock }); runs.push(r)
     const p = e.p()
-    if (gonePrior) p.row.prior_sessions = [{ jsonl_path: join(e.root, 'gone-prior.jsonl'), session_id: 'gone-prior' }]
+    if (gonePrior) p.row.prior_sessions = [priorSessionWithoutRecordedAt({ jsonl_path: join(e.root, 'gone-prior.jsonl'), session_id: 'gone-prior' })]
     p.autoReceipt = false; p.row.state = 'working'
     const item = await e.accept('hello from slack')
     e.engine.wake('alpha')

@@ -17,7 +17,7 @@ import { applyDeliveryOwnRowRead, handleDeliveryKeyError, recoverDeliveryGone, s
 import { LIVE_ROW_LAUNCH_REASON_KEEPS_CONVERSATION, LIVE_ROW_LAUNCH_RESUME, LIVE_ROW_OUTCOME_LAUNCHED } from '../src/live-row-sequence.ts'
 import { KILL_RETRY_TRIES } from '../src/kill-retry.ts'
 import { UNAVAILABLE_RETRY_MODE_PENDING_ONLY, UNAVAILABLE_RETRY_RUN_NOW_ARMED, UNAVAILABLE_RETRY_RUN_NOW_CLOSED, UNAVAILABLE_RETRY_RUN_NOW_RAN, UNAVAILABLE_RETRY_RUN_NOW_RUNNING, UNAVAILABLE_RETRY_STOP_ROW_LIVE, type UnavailableRetryController, type UnavailableRetryRunNowResult } from '../src/unavailable-retry.ts'
-import { cannedFindMissing, cannedStatusResult, cannedPermissionRequest, errCallTimeout, errConfigMalformed, errDialogMaybeOpen, errInstanceIdCollision, errInternal, errInvalidFlags, errPaneChanged, errRelayFallenBack, errSendKeysWhileRelayed, errSpawnNotFound, errSpawnNotInteractive, errSubmissionUnconfirmed, errSystemInstallDisappeared, errTmuxNotAvailable, errTmuxSendKeys, errTmuxSessionConflict, errTmuxUnresponsive, errUnusableName } from './test-helpers/agent-director-stub.ts'
+import { cannedFindMissing, cannedStatusResult, cannedPermissionRequest, errCallTimeout, errConfigMalformed, errDialogMaybeOpen, errInstanceIdCollision, errInternal, errInvalidFlags, errPaneChanged, errRelayFallenBack, errSendKeysWhileRelayed, errSpawnNotFound, errSpawnNotInteractive, errSubmissionUnconfirmed, errSystemInstallDisappeared, errTmuxNotAvailable, errTmuxSendKeys, errTmuxSessionConflict, errTmuxUnresponsive, errUnusableName, priorSessionWithoutRecordedAt } from './test-helpers/agent-director-stub.ts'
 import { makeEngineHarness, type EngineHarness } from './test-helpers/delivery-engine.ts'
 import { makeCoveredAdSim } from './test-helpers/covered-ad-sim.ts'
 import { partialReceiptText, partialReceiptSuffix } from './test-helpers/partial-receipt.ts'
@@ -2138,7 +2138,7 @@ describe('fresh send guards', () => {
       writeTranscript(oldPath, [{ ...promptEntry(partialReceiptSuffix),
         sessionId: location === 'prior session' ? 'prior-session' : p.row.session_id,
         timestamp: new Date(h.clock.now() - 1).toISOString() }])
-      if (location === 'prior session') p.row.prior_sessions = [{ jsonl_path: prior, session_id: 'prior-session' }]
+      if (location === 'prior session') p.row.prior_sessions = [priorSessionWithoutRecordedAt({ jsonl_path: prior, session_id: 'prior-session' })]
       else { p.row.jsonl_path = ''; p.row.transcript_status = 'never_written' }
       await h.accept(partialReceiptText)
       await h.tick(); await h.advance(ENTER_DELAY_MS + DELIVERY_ROW_POLL_MS)
@@ -4715,7 +4715,7 @@ describe('b.cy9 round 2 receipt decision at a covered Launch', () => {
       // nor parser error text may cross the log/notice boundary.
       fs.appendFileSync(h.path, `{${LEAK_SENTINEL} parser-private-detail\n{"unfinished":"${LEAK_SENTINEL}`)
       const gone = join(h.adapter!.root, 'permanently-gone-history.jsonl')
-      h.row.prior_sessions = [{ session_id: 'prior', jsonl_path: gone }]
+      h.row.prior_sessions = [priorSessionWithoutRecordedAt({ session_id: 'prior', jsonl_path: gone })]
       const infos: string[] = [], logs: string[] = [], notices: string[] = []
       const makeAdapter = () => {
         const reader = mode === 'io' ? createDeliveryReceiptReader({ fs: { ...fs,
@@ -4777,10 +4777,10 @@ describe('b.cy9 round 2 receipt decision at a covered Launch', () => {
     test.each(['gone', 'malformed', 'unfinished'] as const)(`engine b.ehq: ${timing} irrelevant %s history resends once (restart after intent=${restartAfterIntent})`, async mode => {
       const h = await fixture('engine', timing), ad = h.simulator()
       const history = join(h.engine!.root, 'irrelevant-history.jsonl')
-      h.row.prior_sessions = [{ session_id: 'old-history', jsonl_path: history,
+      h.row.prior_sessions = [mode === 'gone'
         // Missing metadata must not turn gone history into a required path.
-        ...(mode === 'gone' ? {} : { recorded_at: '1969-12-31T23:59:00Z' }),
-      }]
+        ? priorSessionWithoutRecordedAt({ session_id: 'old-history', jsonl_path: history })
+        : { session_id: 'old-history', jsonl_path: history, recorded_at: '1969-12-31T23:59:00Z' }]
       if (mode === 'malformed') fs.writeFileSync(history, `{${LEAK_SENTINEL} parser-private-detail\n`)
       if (mode === 'unfinished') fs.writeFileSync(history, `{"unfinished":"${LEAK_SENTINEL}`)
       let interrupted = false
@@ -4842,7 +4842,7 @@ describe('b.cy9 round 2 receipt decision at a covered Launch', () => {
       const present = join(h.engine!.root, 'present-prior.jsonl')
       const gone = [join(h.engine!.root, 'gone-prior-1.jsonl'), join(h.engine!.root, 'gone-prior-2.jsonl')]
       writeTranscript(present, endedTurn())
-      h.row.prior_sessions = [present, ...gone].map((jsonl_path, i) => ({ session_id: `prior-${i}`, jsonl_path }))
+      h.row.prior_sessions = [present, ...gone].map((jsonl_path, i) => priorSessionWithoutRecordedAt({ session_id: `prior-${i}`, jsonl_path }))
       await h.observePending()
       expect(h.item().records.filter(r => r.kind === 'legacy-launch-observed')).toMatchObject([{ session_id: h.row.session_id }])
       const next = [await h.next(), await h.next()]
