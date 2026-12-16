@@ -197,6 +197,8 @@ export {
   ErrTmuxSessionNameTooLong,
   ErrOldLayout,
   ErrUnknownVerb,
+  ErrStoreBusy,
+  ErrTrailWrite,
   ErrCantSend,
   ErrExperimentalAgentDisabled,
   ErrAgentCapabilityUnsupported,

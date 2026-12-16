@@ -66,6 +66,53 @@ across restart without confirming delivery. Keep exact-receipt and reviewed
 manual queue recovery separate; see [human recovery](../skills/debug-slack-channel-bots/SKILL.md#uncertain-input-and-retained-delivery).
 No pane-text classification or new idle polling supplies proof.
 
+## Live apt fail-over probe
+
+The opt-in [apt fail-over kit](fixtures/apt-failover/README.md) exercises the
+real shared helper and real apt in scheduler builds. It is separate from
+`bun test` and needs network access during the build, with no credentials or
+model environment. See [the helper contract](../docker/README.md#bounded-ubuntu-apt-builds)
+for production mirror order and bounds.
+
+From the worktree root, prepare a fresh context under scratch storage:
+
+```sh
+apt_probe_root=$(mktemp -d "${TMPDIR:-/tmp}/cscb-apt-probe.XXXXXX")
+python3 -B -I tests/fixtures/apt-failover/prepare.py "$apt_probe_root/context"
+```
+
+Compare the printed helper SHA-256 with the build's `sha256sum` line. On a
+configured scheduler host, submit that context using the installed `jobsched`
+command and an allowed channel:
+
+```sh
+jobsched submit --context "$apt_probe_root/context" --name apt-failover \
+  --channel <allowed-channel-id> --network on --receiver worker \
+  --cpus 4 --memory 8g --disk 10g --timeout 1m -- /bin/true
+jobsched wait --timeout 9m <job-id>
+jobsched results <job-id>
+```
+
+Builds always have network; `--network` selects the subsequent run's network.
+All assertions run in three Dockerfile RUN steps, so a failed build fails the
+probe even though the run command is `/bin/true`. Retain the complete build
+log, job ID, helper digest and each scenario's verdict/elapsed time; if wait
+expires, wait again for a terminal result.
+
+The kit checks a good-mirror control, 404 → silent → real-mirror rotation
+(two update timeouts before attempt 3 succeeds), and 404 → real per-file
+fall-through within attempt 1 with a fresh package. Its README defines the
+separate elapsed windows, outer watchdogs and evidence assertions; use those
+rather than a single build-time threshold.
+
+The Main Agent ran job `j20261214194247-f9f1bd` successfully with helper
+SHA-256 `f73c2def1a7d4ce690425420e7864d7d0ecf0e0062567dac65f6a8b80e4ccff0`:
+control 7 s, rotation 67 s (update exit 124 on attempts 1 and 2, success on
+attempt 3), and per-file fall-through 6 s inside attempt 1. This proves those
+live paths for that helper and mirror at that time; it supplies no `/ci` or
+TLA certification, install-error fallback proof, or guarantee that every
+public mirror is healthy or the production budgets fit every package set.
+
 ## Running the unit suite
 
 Run `bun test` with a scratch HOME and state directory, and with the token
@@ -552,7 +599,7 @@ tests/
                                    # ~/.config/claude-slack-channel-bots. Each layout checks the files at the new directory, each old name a link to it (the
                                    # 0.15.0 link to ~/.config/cscb repointed straight at it), exactly the layout's `state-migrate:` lines and no state-migrate
                                    # warning, and that the CLI's `stop` finds the server
-    test-31-fmk-ack-burst.sh # /, exclusive performance guard; isolated test-1 + test-31 --exclusive scheduler job; fmk mode: explicit membership/readiness before 1,000 concurrent Slack events for one silent stub persona, every actual WebSocket ACK
+    test-31-fmk-ack-burst.sh # /, exclusive performance guard; test-31 last in the one --exclusive scheduler timing batch; fmk mode: explicit membership/readiness before 1,000 concurrent Slack events for one silent stub persona, every actual WebSocket ACK
                                    # within 3,000 ms of its pre-send monotonic timestamp; exactly 1,000 items remain outstanding with no typing, receipts or model calls
     test-32-fmk-real-order.sh      # real Claude: start-pass refusal while down, queued FIFO/faults/restart, 20-DM and strict/open thread-selected latency at 100,000 threads with two personas
     test-33-fmk-real-keys.sh       # swallowed text/Enter, repeated misses, unknown outcomes and 5,000-byte multipart recovery;
@@ -634,6 +681,8 @@ tests/
                                    # same-store stopped joint install of PACKAGE_TGZ + exact RC client/runtime;
                                    # own-value resumes/coverage, isolated missing-key refusal, confirmation-only
                                    # restoration and same-Conversation refused-time FIFO receipts; gate evidence records each RC run
+    test-76-fmk-typed-shutdown.sh  # Lane 1, real server/AD with stub workers: bounded Typed shutdown settling, timeout retention,
+                                   # exact restart redelivery/FIFO and zero shutdown calls for the empty peer
     lib/
       membership-load.sh           # selected strict/open fault group, fresh 100,000-join cases and unchanged per-case verdicts
       shared-channel-recovery.sh   # independent production-path setup, observations and cumulative recovery closure
@@ -643,6 +692,7 @@ tests/
       scenario.sh                  # shared helper sourced by Test 0 and Tests 5 onwards; SCENARIO_START_ENV supplies fake-only start overrides (see Scenario helper below)
     fixtures/
       agent-delivery-switch.ts     # import-safe switch evidence and guarded image executor; shared queue/stub audits, no pane parsing
+      typed-shutdown-proof.ts      # Test 76 queue/worker/shim metadata oracle, run with Bun; exact draft/FIFO/shutdown assertions
       agent-delivery-upgrade-case.ts # marker-first adapter: frozen identity, source check, read-only materializer and bridge-owned runtime settings
       displayed-states.ts          # current packed poller/engine; legacy installed-module normalization for teardown; real AD/hook controls
       covered-regression-assertions.ts # pure bound Result, retained abandonment and unrelated-session observers; image-only CLI
@@ -727,13 +777,17 @@ test-4, each when present; then every other script by ascending number, so
 test-12. Each shard runs test-1 first, then its assigned scripts in that
 order (see Script names, prerequisites and canonical order, and Sharding).
 Test-31 takes the exclusive performance guard after retiring test-1's
-baseline daemon; scheduler lane 1 gives test-1 + test-31 its own `--exclusive`
-job, including ad-gate. It appears in no ordinary scheduler shard.
+baseline daemon; scheduler kits put it last in the one `--exclusive` timing
+batch after test-1 and the bursts, including ad-gate.
+
+It appears in no ordinary scheduler shard.
 Test 69 follows Test 68 in canonical order and belongs to scheduler lane 1:
 no native model, burst driver or network install, and only universal test-1
 as a prerequisite. Its duration-table value of 180 seconds is an **unmeasured
 estimate**, allowing two production-timed receipt/retype windows, successor
-delivery and setup/cleanup. Replace it with the scheduler run's measurement.
+delivery and setup/cleanup.
+
+Replace it with the scheduler run's measurement.
 
 A new scenario script needs no runner edit, but this layout names every
 `tests/integration/test-*.sh` on disk and no other script:
@@ -1378,7 +1432,7 @@ plus the operator-run collab1 Codex part, with invocation counts derived from
 the commit's exported matrix constants and checked against the reviewed
 floor and archived script inventory.
 These test containers never run on dev2. The local runner below remains the
-reference and runs the Codex selection on collab1.
+reference and runs the Codex selection on gmahoney-test2.
 
 The heavy leg must pass once on the final build before this work is
 complete, and again before any release that changes the delivery path,
@@ -1996,6 +2050,16 @@ AC12 hazards), and immediate failure without a further stop on exit 1.
 
 These controls start no native agent and establish no AI acceptance result.
 
+Final corpus and AC15 post-idle read-back records run under `real_wait_delivery`,
+as does the diagnostic AC20 record after its completion observer succeeds.
+The ordinary and AC11 spoof CLIs return 75 while their strict receipt audit
+fails; only a passing audit admits the unchanged answer/no-obedience checks.
+Pending reminders and permanent receipt gaps share the existing no-progress
+and overall watchdogs. `real-ai-covered-readback.test.ts` drives the actual
+ordinary/diagnostic record caller, wait and CLI against accepted-undelivered reminder evidence,
+later delivery, a persistent diagnostic gap and a wrong answer; its clock and
+ready snapshot are inert. Spoof controls preserve 75 through the shell caller.
+
 The controls also invoke the actual `ai-readback.ts` CLI with packed
 receipt parsers, queue journals, shim sends and engine diagnostics. Fourteen
 negative controls require rejection of exact JSON that the unchanged shared
@@ -2215,7 +2279,7 @@ and its image; failed cleanup fails the run. Child process groups are
 terminated on timeout/interruption, with bounded output drain. It runs no
 scheduler work from this reference runner. The scheduler contract is the committed 2 GiB/2 CPU/3 h Claude
 job in `scripts/sched-lanes/`. Its three jobs run on scheduler test hosts;
-Codex's 4 GiB/2 CPU/2,048 PID local containers run on collab1, with no login
+Codex's 4 GiB/2 CPU/2,048 PID local containers run on gmahoney-test2, with no login
 transport. See [scheduler lanes](../docker/README.md#the-scheduler-lanes-lane-2b-and-the-heavy-run)
 for the combined gate and operator step.
 
@@ -2387,7 +2451,7 @@ integration check.
 ### Codex gate and heavy AI
 
 For the full check, these local disposable containers run only on the
-dedicated gmahoney-collab1 VM, with its own login and gpt-6.1-sol model.
+dedicated gmahoney-test2 VM, with its own login and gpt-6.1-sol model.
 Nothing carrying a login leaves that VM or goes to the scheduler; dev2 runs
 no Codex test. The [scheduler lanes](../docker/README.md#the-scheduler-lanes-lane-2b-and-the-heavy-run) instructions explain the operator entry,
 merged verdict and keyless collab1 environment requirements.
@@ -2420,7 +2484,7 @@ The Codex corpus prompt requires attribute values XML-decoded exactly once (`&qu
 
 The `native completion and answer oracle` poll retries pending evidence: a partial trailing JSONL record, no exact post-send take-in yet, or no terminal marker for its own started turn yet. Only a complete snapshot can make a rejection final through an own `task_complete`, `error` or `turn_aborted`; a refusal, classifier/fallback record, wrong model or invalid completion then fails immediately without weakening any completion or answer assertion.
 
-Failures emit `recorded: codex-oracle {"case":"case_13","reason":"read-back-differs","fields":["attributes.user"]}` through the existing redaction. Fields are fixed schema names only; values, answer text and invented JSON keys are never recorded.
+Oracle rejections emit `recorded: codex-oracle {"case":"case_13","reason":"read-back-differs","fields":["attributes.user"]}` through the existing redaction. Fields are fixed schema names only; values, answer text and invented JSON keys are never recorded.
 
 | Fixed reason | Meaning / fixed fields |
 |---|---|
@@ -2441,7 +2505,105 @@ The multipart callback latches its first fatal failure and original part/check s
 
 Cleanup retirement runs its original bounded sweep and row-state verification independently of the scenario latch, preserving the first scenario failure and stage. Only a failure of that verification reports a retirement cleanup failure; later harness sends remain blocked.
 
-Pending observations retain the 180 s bound, measured from the durable send for item completion. `codex-bound.step` names the actual poll and `codex-failure.stage` names its AI case and current step, including multipart completion timeouts.
+Pending observations retain the 180 s bound, measured from the durable send for item completion. `codex-bound.step` names the actual poll; scenario completion failures name their AI case and current step in `codex-failure.stage`, including multipart completion timeouts.
+
+#### Codex harness AD read retries
+
+Only `get` and `find-missing` rejections inside a harness `poll()` check can be retried, including the two post-retirement reads in `retire()` and cleanup's diagnostic final-state get. The allowed classes are below; citations are to agent-director 0.19.1's `docs/caller-contract.md` at commit `67c534c165e51c4a4255f7499be25e53ca16bf5c`:
+
+| Class | Contract lines / retry basis |
+|---|---|
+| `ErrStoreBusy` | `:49-55`, `:241-249`: retry within existing call allowances; store/lock contention can fail `get` and `find-missing` reads. |
+| `ErrCallTimeout` | `:101-102`: the verb may still complete; check the row first. For a read, the next read supplies that check. |
+| `ErrTmuxUnresponsive` | `:25-27`: retry with backoff and a cap; the existing poll interval and bound supply them. |
+
+`ErrTmuxKillFailed` stays fatal here: it is a `kill` result, and kill calls remain one-shot. Every other class is outside this closed read-retry policy: unknown outcomes, configuration/layout failures and refusals require their own contract handling, rather than another poll attempt.
+
+Recognition uses only the shared context's association of the exact rejection with `ad-get-failed` or `ad-find-missing-failed` and an allowed `adErrorClass`. Identity mismatches, damaged records, filesystem failures, unknown/unassociated errors and every non-read call are never retried; scenario checks still fail on the first such error.
+
+These reads reuse the same poll loop, with separate bounds:
+
+| Read | Scope | Bound | `step` | Stage |
+|---|---|---|---|---|
+| `retire()` post-retirement rollout | scenario | 30000 ms | `retired rollout` | `<label>-retire`, without an AI-case prefix |
+| `retire()` retired row state | scenario | 30000 ms | `retired row state` | `<label>-retire`, without an AI-case prefix |
+| Cleanup final-state get | cleanup | 10000 ms per live instance | `final AD state` | Unchanged |
+
+Cleanup's final-state read writes the projected state after recovery, or `{instance, unavailable: true}` in `real-final-states.jsonl` on expiry or a non-transient rejection. It adds no `codex-failure` and leaves the stage, oracle latch, first-failure record/snapshot and exit status unchanged. The production engine's own reads keep their existing handling.
+
+Retries keep the original `end` and 250 ms interval. A latched fatal oracle wins before any retry sleep in scenario polls, including both `retire()` reads; cleanup retirement and the diagnostic final-state get remain independent of that latch. A transient rejection at or beyond the deadline starts no further sleep.
+
+On expiry, `codex-bound` is recorded first. If the final attempt rejected transiently, the poll rethrows that exact rejection, so scenario failures name `ad-get-failed` or `ad-find-missing-failed` with `adErrorClass`; a final not-ready attempt instead gives `observation-bound-exceeded`, even after earlier transient errors. The diagnostic final-state get catches the rejection and records the instance as unavailable.
+
+Each poll that recognizes at least one transient rejection attempts one supplementary `codex-ad-retry` record on exit, including when the bound or a latched oracle ends it before its retry. Counts measure recognized transient rejections by class, including the last before a bound or oracle abort, not extra attempts. Its fixed keys are `step` and `retries`, with exactly `ErrStoreBusy`, `ErrCallTimeout` and `ErrTmuxUnresponsive` counts, each a nonnegative integer capped at 1000000; no private values enter it.
+
+At scenario bound expiry with recognized transient rejections, record order is `codex-bound`, `codex-ad-retry`, then `codex-failure`; diagnostic final-state expiry adds no failure record. The retry record is best effort: a failed write never replaces the poll's return or rejection. A poll that recognized no transient rejections writes no retry record; the reason catalogue and snapshot schema are unchanged.
+
+#### Codex harness failure catalogue
+
+`recorded: codex-failure` contains `stage`, `key`, `errorClass`, `reason` and `detail`, through the existing redaction. `errorClass` keeps the four transport labels `ErrDialogMaybeOpen`, `ErrInvalidFlags`, `ErrSendKeysWhileRelayed` and `ErrRelayFallenBack`, otherwise `other`; read `reason` and `detail` to identify the site. `codex-failure.ts` supplies the shared mapper for this record and the crash checkpoint's error class, preserving the original AD rejection for the production engine's class handling.
+
+For example, a failed rollout read emits only the fixed site and errno:
+
+```text
+recorded: codex-failure {"stage":"AI-AC11-case_15-native completion and answer oracle","key":null,"errorClass":"other","reason":"rollout-read-failed","detail":{"code":"ENOENT"}}
+```
+
+The closed reason catalogue includes the unchanged oracle reasons above. A latched oracle rejection carries that reason (including `oracle-rejected`) into `codex-failure`, with empty detail. The remaining reasons are:
+
+| Fixed reasons | Meaning / permitted detail |
+|---|---|
+| `ad-get-failed`, `ad-send-keys-failed`, `ad-kill-failed`, `ad-find-missing-failed`, `ad-spawn-failed`, `ad-close-failed`, `ad-client-create-failed` | Failed AD verb; `{adErrorClass}` from the facade rule below |
+| `ad-row-identity-mismatch` | `{fields}`: ordered unique names from `instance_id`, `agent`, `labels.tag_prompt`, `relay_mode`, `cwd`; never their values |
+| `rollout-path-unavailable` | `{condition}`: `jsonl-path-missing`, `session-id-missing` or `outside-sessions-root` |
+| `rollout-path-resolution-failed`, `rollout-read-failed`, `input-path-resolution-failed`, `input-read-failed` | `{code}`: a platform errno name or `unknown-errno` |
+| `rollout-record-damaged` | `{offset}`: byte offset, integer from 0 through 33,554,432 |
+| `rollout-session-invalid`, `rollout-session-ownership-mismatch`, `rollout-session-ownership-missing`, `rollout-session-ownership-absent-at-eof` | Invalid session, conflicting owner, record before ownership, or EOF without the expected owner; `{}` |
+| `observation-bound-exceeded`, `rollout-observation-bound-exceeded` | Poll deadline or 32 MiB rollout bound; `{}` |
+| `input-path-unavailable` | `{condition}`: `input-path-missing` or `outside-scratch-root` |
+| `input-record-damaged`, `input-not-array`, `driver-command-invalid` | Invalid private input or driver command; `{}` |
+| `native-row-restart-required`, `unexpected-mcp-reconnect`, `queue-acceptance-missing`, `durable-send-missing` | Driver lifecycle/delivery assertion; `{}` |
+| `final-rollout-incomplete`, `final-rollout-model-mismatch`, `final-rollout-usage-missing`, `native-rollouts-missing` | Final native evidence assertion; `{}` |
+| `whole-text-fault-unconsumed`, `crash-input-pair-not-durable`, `crash-boundary-not-before-enter`, `crash-sigkill-unconfirmed`, `gate-items-still-open`, `gate-inventory-incomplete`, `crash-worker-boundary-escaped` | Gate/crash driver assertion; `{}` |
+| `ai-criterion-or-trial-invalid`, `ai-conversation-not-fresh`, `ai-corpus-incomplete`, `production-wrapper-mismatch`, `multipart-durable-part-missing`, `multipart-submission-order-mismatch`, `multipart-part-count-mismatch`, `second-dm-submission-missing`, `ai-items-still-open` | AI driver assertion; `{}` |
+| `ad-client-contract-invalid` | Startup-only binary path/minimum-version contract failure; `{}` |
+| `private-directory-ancestor-invalid`, `private-directory-invalid`, `scratch-lifecycle-unprepared`, `login-or-shim-contract-invalid`, `codex-home-mode-invalid`, `native-codex-version-mismatch` | Contained preparation/lifecycle assertion; `{}` |
+| `shim-call-invalid`, `gate-rollout-incomplete`, `gate-delivery-audit-empty`, `gate-fixed-item-ambiguous`, `gate-send-or-delivery-missing`, `gate-receipt-path-mismatch`, `gate-receipt-takein-mismatch`, `gate-receipt-send-window-missing`, `gate-first-receipts-out-of-order` | Gate receipt/inventory assertion; `{}` |
+| `gate-send-window-invalid`, `gate-send-before-predecessor-delivery`, `gate-durable-text-shim-send-missing`, `gate-actual-text-before-predecessor-delivery`, `gate-delivered-event-missing`, `gate-delivered-diagnostic-ambiguous`, `gate-diagnostic-time-invalid` | Gate send/FIFO/diagnostic assertion; `{}` |
+| `recovery-item-missing`, `recovery-delivery-missing`, `recovery-lost-text-not-retyped`, `recovery-enter-missing`, `recovery-exact-body-retyped` | Durable recovery assertion; `{}` |
+| `multipart-successor-before-acknowledgement`, `multipart-unacknowledged-part-replaced`, `independent-reference-tag-invalid`, `ai-corpus-criterion-invalid`, `ai-body-recipe-invalid` | Multipart sequencing or independent AI fixture assertion; `{}` |
+| `multipart-acknowledgement-count-mismatch`, `multipart-part-byte-bound-exceeded`, `multipart-part-identity-mismatch`, `multipart-acknowledgement-not-json`, `multipart-acknowledgement-mismatch`, `multipart-acknowledgement-order-mismatch`, `multipart-boundaries-mismatch`, `multipart-reassembly-mismatch` | Multipart acknowledgement/reassembly assertion; `{}` |
+| `crash-protocol-invalid`, `crash-worker-exited-before-boundary`, `crash-marker-boundary-mismatch`, `crash-boundary-observation-bound-exceeded`, `crash-checkpoint-invalid` | Crash protocol/checkpoint assertion; `{}` |
+| `unclassified-harness-error` | Global fallback, including unexpected non-Error throws; `{}` |
+
+AD class labels come only from `src/agent-director-errors.ts`'s named re-exports, recognized through `isAdErrorInstance`. Facade classes keep their fixed labels; the pinned client's other native classes and unknown rejections use `unknown-ad-error`.
+
+Never infer a class from an error's name/message or copy its envelope; `ErrUnknownErrorName` retains only its own facade label. Detail rejects extra keys and values outside its reason's schema.
+
+#### Codex failure snapshot and retention
+
+Each caught scenario failure attempts an atomic write to `<scenario root>/codex-delivery-state/failure-evidence/codex-failure-<mode>.json` before cleanup stops the engine or kills native rows. Modes are `ai`, `gate`, `observe`, `crash-worker`, `start`, `deliver`, `recover` and `unknown`. Pre-containment refusals and the crash-worker's intentional SIGKILL are exempt; trusted startup failures emit `codex-startup-failure {errorClass,reason,detail}` without a snapshot, before any native agent exists.
+
+The version-1 schema has exactly these fields; `row` and `rollout` may be null when no observation is available:
+
+| Field | Fixed projection |
+|---|---|
+| `version`, `mode`, `failure` | `1`, a mode above, and exactly `{errorClass,reason,detail}` from the shared mapper |
+| `rollout` | `{size,incomplete,recordCount,lastRecordKind,lastRecordOffset}`; size in bytes, nonnegative safe integer capped at 2,147,483,647; count and offset bounded by 33,554,432; offset may be null |
+| `rollout.incomplete` | Boolean after parsing starts; null before parsing, including an oversize read. A damaged complete record keeps false and the successfully parsed prefix |
+| `rollout.lastRecordKind` | Null before any record; otherwise `session_meta`, `turn_context`, `message`, `task_started`, `task_complete`, `token_count`, `item_completed`, `thread_settings_applied`, `world_state`, `error`, `turn_aborted`, `function_call`, `function_call_output`, `custom_tool_call`, `custom_tool_call_output`, `user_shell_command` or `unknown` |
+| `row` | `{state,matched,jsonlPathPresent,sessionIdPresent}`; presence and match values are booleans. `matched` has exactly the five identity field names in the catalogue |
+| `row.state` | `pending`, `waiting`, `working`, `ask_user`, `check_permission`, `ended`, `missing`, `paused` or the `unreadable` fallback |
+
+Summaries come from the actual in-memory AD/file observations, with no diagnostic re-read. A changed instance, session or rollout path clears the rollout summary before resolution/read; an unchanged context keeps the last good summary if a later read fails. The first fatal callback latch freezes its diagnostic, stage and snapshot; selection requires a present latch and `Object.is` on the thrown value, including NaN and undefined.
+
+If cleanup alone fails, its first caught failure attempts the same snapshot and emits one `codex-failure` with stage `cleanup: engine stop`, `cleanup: native row kill`, `cleanup: transport close` or `cleanup: auth contract`. A preceding scenario or cleanup failure keeps its record and snapshot; later cleanup failures add neither. A snapshot write failure prints exactly `recorded: codex failure snapshot unavailable`, while preserving the original failure, exit status and remaining cleanup.
+
+The snapshot is at most 4,096 bytes, published by private temporary-file rename with file mode exactly 0600 in an owned `failure-evidence` directory whose permission bits must be 0700; special directory bits are ignored, including S_ISGID inherited from a setgid parent. Unsafe existing files/directories are refused without mode repair.
+
+The shell failure hook passes that folder only for Codex, after the final-states argument to `ai-failure-diagnostics.ts capture`; capture strictly reprojects each fixed mode file, refusing unsafe, oversized, changed or invalid data. Valid snapshots become `event: "codex-failure-snapshot"` records in retained `real-agent-failures.jsonl`; absent/invalid files emit only `status: "missing"` or `status: "invalid"` for that event. CLI calls without the folder and Claude capture keep their existing behavior.
+
+The no-value boundary applies to `codex-failure`, the snapshot and its retained projection: no native error text, paths, session IDs, row values, rollout content or argument text. Existing transcript projections and driver records keep their established, separately scrubbed contract; these diagnostics do not change their retained fields.
 
 Each trial emits exactly one `duplicates:` line, `tokens:` with input/output/cache-read/cache-creation counts, `recorded: codex-model <name>`, `recorded: codex-completed true` and `recorded: codex-auth-symlink true`. The coordinator validates native version, actual model, completion, usage and trial identity, records `job-codex.json`, and includes observed duplicate/token totals on failure too. Bounded polls use 120 s ordinarily, 180 s for delivery/completion and 300 s for launch; no unchanged automatic paid retry is permitted.
 
@@ -2457,11 +2619,27 @@ The host login is only the existing single read-write mounted file; the private 
 
 Use [the runner's full admission and retirement contract](../docker/README.md#codex-admission-login-and-scratch-lifecycle): selected top-level host model, bounded plain `CODEX_HOST_CONFIG_KEYS`, UID/owner-0600 checks, dedicated test-1/Codex shard, shared 30-minute login lease, survivor refusal, core dumps disabled, additional 2 GiB memory and before/after token scans. Codex always runs in local disposable containers, never a scheduler job. Supply the same `CI_ANTHROPIC_*` environment directly to the `/ci` runner and every verdict-reader call; `/ci-live` stays in its own container and test workspace. Never export scratch homes or access actual credentials from host tests.
 
-The four synthetic Codex suites are `codex-config-keys.test.ts`, `codex-delivery-controls.test.ts`, `codex-ai-controls.test.ts` and `codex-gate-controls.test.ts`. They cover strict bounded child checkpoints, atomic markers, both durable pair IDs, marker-first consistent reads, diagnostics before kill, completed multipart acknowledgements and compaction-preserved FIFO evidence.
+The six synthetic Codex suites are `codex-config-keys.test.ts`, `codex-delivery-controls.test.ts`, `codex-ai-controls.test.ts`, `codex-gate-controls.test.ts`, `codex-failure-controls.test.ts` and `codex-failure-snapshot.test.ts`. They cover strict bounded child checkpoints, atomic markers, both durable pair IDs, marker-first consistent reads, diagnostics before kill, completed multipart acknowledgements and compaction-preserved FIFO evidence.
+
+`codex-failure-controls.test.ts` extracts the actual driver/helper throw sites and catch, tests the facade/unknown split across all 86 pinned AD classes with original rejection identity, oracle and global fallbacks, undefined/NaN latch selection and leak checks. Startup controls execute the real `startupFailure` before packed bindings and after facade-context installation.
+
+Round-2 controls execute the actual waiting, completion and cleanup retirement polls: recovery and bound exhaustion for each retryable class, rollout-row and `find-missing` recovery, mixed counts, the 1000000 cap and a final not-ready result. Negative controls keep every other facade class, unknown/primitive/non-AD errors, identity mismatch, damaged records and non-read rejections immediately fatal.
+
+They also require oracle precedence before retry sleep, no further sleep when a transient read spends the deadline, and exactly 250 ms with time remaining. Retry-record write failures must preserve the original bound rejection or latched oracle diagnostic and frozen snapshot; leak checks cover the records and retained failure.
+
+`codex-failure-snapshot.test.ts` checks every mode's actual catch/cleanup ordering, first-failure retention, context changes, strict private bounded atomic files and writer failure. Unsafe existing folder/file modes must be refused with their modes and bytes unchanged.
+
+`ai-failure-diagnostics.test.ts` checks the Codex-only retention argument, strict reprojection and retained snapshot secrecy. Both shell adapters execute the extracted real CLI block to verify snapshot-folder forwarding for Codex and its absence for Claude.
+
+These controls use synthetic inputs, with no native acceptance claim.
 
 `codex-ai-controls.test.ts` executes the driver's completion polls and actual multipart callback through the production engine with synthetic rollouts and a simulated clock, checking immediate safe rejections, terminal native failures, unchanged pending-turn bounds, accurate stages and blocked later sends. `codex-delivery-controls.test.ts` also requires each AI prompt's `case` label for criteria 15 and 106 to equal its oracle's; actual SIGKILL stays between successful text return and Enter.
 
-Host-safety audits pin the eight-module import graph, including `codex-crash-barrier.ts`, guarded driver/crash-worker and exactly five heavy entrypoints plus shared helper; secrecy audits retain leak checks for config/model readers, fake login helpers and control suites. `delivery-receipt.test.ts` checks failure-only Claude delivery projections, fixed reasons, secret sentinels and unchanged FAIL/cleanup ordering. `fmk-launch-pending-dialog-wait.test.ts` checks test 26's exact existing recovery-result poll within `LOG_WAIT_S=30` before `get_line`, preserving counts, outcomes and timing bounds. See [the testing guide](../docs/testing-guide.md#real-agent-evidence-and-heavy-runner) before adding an execution surface or import. Controls are unpaid and cannot supply native acceptance.
+Host-safety audits pin the thirteen-module import graph, including `codex-crash-barrier.ts`, `codex-failure.ts` and `codex-failure-snapshot.ts`, guarded driver/crash-worker and exactly five heavy entrypoints plus shared helper; secrecy audits retain leak checks for config/model readers, fake login helpers and control suites.
+
+`delivery-receipt.test.ts` checks failure-only Claude delivery projections, fixed reasons, secret sentinels and unchanged FAIL/cleanup ordering. `fmk-launch-pending-dialog-wait.test.ts` checks test 26's exact existing recovery-result poll within `LOG_WAIT_S=30` before `get_line`, preserving counts, outcomes and timing bounds.
+
+See [the testing guide](../docs/testing-guide.md#real-agent-evidence-and-heavy-runner) before adding an execution surface or import. Controls are unpaid and cannot supply native acceptance.
 
 ### fmk scenarios
 
@@ -3305,37 +3483,52 @@ absent from Lane 1; historical commits without Test 75 have an empty Local list.
 
 | Lane | Execution |
 |---|---|
-| Lane 1 | Scheduler no-model scripts, excluding bursts, native tests, test-13/test-47, test-75 and exclusive test-31. |
+| Lane 1 | Scheduler no-model scripts, excluding bursts, native tests, test-13/test-47, test-75 and batch-only test-31. |
 | Lane 2a | Existing scheduler native Claude/package-install lane, including test-13 and test-47. |
-| Exclusive | Scheduler test-1 then test-31, separately. |
-| Lane 2b | `sched-lanes`: 17 exclusive scheduler bursts, two at a time by default, plus operator-run test-41 on collab1. |
-| Heavy | `sched-lanes`: commit-derived Claude invocations on scheduler hosts plus commit-derived operator-run Codex trials on collab1. |
+| Lane 2b | `sched-lanes`: one exclusive 5-CPU batch, test-1 then 17 bursts ascending and test-31 last; operator-run test-41 on gmahoney-test2. |
+| Heavy | `sched-lanes`: commit-derived Claude invocations on scheduler hosts plus commit-derived operator-run Codex trials on gmahoney-test2. |
 | Local | Test 75 in one disposable-container `/ci` invocation; see Test 75 above. |
 
 Use the [scheduler lanes](../docker/README.md#the-scheduler-lanes-lane-2b-and-the-heavy-run) instructions for submission, operator handoff,
 resume and `merge DIR`. The main driver never uses SSH. A missing or failed
-collab1 part prevents PASS. Its runners need no Claude key, and the remote
-helper refuses any Claude environment variable or `GH_TOKEN`. Every workload
+collab1 part prevents PASS.
+
+Its runners need no Claude key, and the remote
+helper refuses any Claude environment variable or exact `GH_TOKEN`; other
+`GH_TOKEN`-prefixed variables are omitted from its child environments. Every workload
 belongs to one lane, with unchanged assertions,
 trial counts and pass rules. The kit does not execute `otherLanes` entries;
-`merge DIR` alone neither runs Local Test 75 nor establishes its pass. Retain
+`merge DIR` alone neither runs Local Test 75 nor establishes its pass.
+
+Retain
 its separate same-commit script list, runtime/package/client identities,
 SELECTIVE verdict and evidence in the complete-population accounting alongside
-Lane 1, Lane 2a, exclusive Test 31 and the kit parts. Keep the original local reference runners.
+Lane 1, Lane 2a and the kit parts (including Test 31 in the batch). Keep the original local reference runners.
 
-Burst isolation defaults to `exclusive-parallel`: two unpinned exclusive
-bursts, with host placement owned by jobsched. Run 4's measured burst times
-plus test-1 and image builds give about 1 h 44 min in submission order on
-two hosts; heavy job-2 (about 1 h 47 min in run 4) runs alongside on the
-remaining host. Queueing behind other bots and host draining add time.
-Run 2's test-58 store p99 failure (92.07 ms against 50 ms) under co-tenancy
-motivates exclusivity without changing thresholds or deadlines; test-44's
-1,755 s is comparable to its measured local 1,718.6 s and shows no slowdown.
-Bursts use `--exclusive` because a host mutex would not exclude other bots'
-jobs. Exclusivity covers this scheduler's jobs, not unrelated processes or
-storage shared across hosts. The linked scheduler-lanes mode table describes
-`exclusive-serial`, pinned `exclusive-per-host` and `shared-per-host` as well;
-queue wait does not consume the run timeout.
+Leads must run scheduler bursts only through the exclusive batch kit:
+`sched-lanes`, or the AD gate kit for AD release gates. No ad hoc scheduler
+burst submissions, non-exclusive 5-CPU burst jobs or separate test-31 jobs.
+Full kit PASS requires every burst and test-31; selected runs cover only the
+requested scripts, normalized into one `sel-bursts` batch with ACK last.
+
+
+Burst isolation defaults to `exclusive-per-host`, with one batch outstanding
+through queueing and execution, pinned by `--host` to gmahoney-test or
+gmahoney-test3 and retaining `--exclusive`. The unpinned `exclusive-serial`
+and `exclusive-parallel` modes remain explicit options;
+`shared-per-host` timing submissions are refused. Scheduler evidence
+must confirm actual exclusivity at merge.
+
+Exclusivity covers this scheduler's
+jobs, not unrelated processes or storage shared across hosts.
+
+The define-bug probes ran two batches in 49 and 57 minutes. No single-batch
+runtime measurement exists yet; those two-batch results do not predict this
+gate's wall time. Queueing, builds and host draining add time; queue wait does
+not consume the run timeout.
+
+See the linked kit procedure for resources,
+summed deadlines and old-run refusal.
 
 Leave `CSCB_TEST_DIAGNOSTICS` unset for gate measurements. Retain each lane's
 script list, commit, diagnostic state, actual verdict and run evidence.
@@ -6026,9 +6219,11 @@ transcript tag before cleanup.
 ### Slack acknowledgement burst
 
 `test-31-fmk-ack-burst.sh` runs through CI containers with an exclusive
-performance guard under `/ci`, or test-1 + test-31 alone in a scheduler
-`--exclusive` job. It uses no burst driver. It has one silent
-stub bot and production delivery timers. It submits 1,000 distinct events
+performance guard under `/ci`, or last in the kit's one `--exclusive`
+scheduler timing batch after test-1 and the bursts. It uses no burst driver.
+It has one silent stub bot and production delivery timers.
+
+It submits 1,000 distinct events
 concurrently, without waiting for an ACK between submissions. Each has a
 unique envelope ID and event ID; the intended channel/timestamp set must
 match all 1,000 durable acceptances exactly. Before submission, explicit

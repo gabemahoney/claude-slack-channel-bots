@@ -1,0 +1,71 @@
+Live apt mirror-transport fixture for b.jjf. Prepare a fresh context with one
+command (use a new absolute destination):
+
+```sh
+python3 /absolute/worktree/tests/fixtures/apt-failover/prepare.py /absolute/scratch/apt-failover-context
+```
+
+Preparation copies this Dockerfile, server, verifier, scenario runner and the
+worktree's canonical `docker/ubuntu-apt-install.sh` unchanged. It
+prints the helper SHA-256; compare it to the build's `sha256sum` line. Existing
+destinations and missing/linked helpers are refused.
+
+No repository archive, credentials or model environment is needed. For
+rotation and per-file, the scenario runner calls the real helper once; the
+helper owns every apt retry and source rewrite.
+
+The Main Agent submits this context with build network on and retains the whole
+build log. No host Docker run is part of this fixture. All Docker instructions
+support the classic builder.
+
+Three separately asserted RUN steps cover:
+
+1. Good-mirror control: install python3 through the helper with just
+   archive.ubuntu.com, retaining its CSCB-APT records and requiring attempt 1
+   success without a failed phase.
+2. Outer rotation: `file` must start absent, then install through ordered local
+   404, local silent and real mirrors. With `mirror+file`, 404 falls through to
+   the silent endpoint inside attempt 1. Attempts 1 and 2 must fail update with
+   exit 124; attempt 3 must lead with the real mirror and install successfully.
+
+   Verify all three `order=` rotations, a local 404 response and a silent request.
+3. Per-file fall-through: a distinct absent package, `ed`, must install through
+   ordered local 404 and real mirrors **within attempt 1**. Require 404-response
+   evidence, one update/install/success sequence, no failed phase and no second
+   attempt. Its success record still names the priority-1 404 mirror; that field
+   describes the attempt, while APT chooses the actual per-file download host.
+
+The rotation and per-file scenarios clear cached debs, start their own loopback
+server with bounded readiness and cleanup, retain separate helper/server logs,
+check the helper's exit status and verify the package with `dpkg-query`.
+HTTP inactivity is 90s in these two scenarios, above the 30s update wall-clock
+bound.
+
+The server never proxies requests. `/404` answers 404; `/stalled` logs requests
+and sends no bytes.
+
+| Step | Update/install limits | Accepted elapsed | Outer watchdog incl. kill grace |
+| --- | --- | --- | --- |
+| Python control | 60s / 90s | 0–175s | 180s + 5s = 185s |
+| Rotation | 30s / 90s | 59–215s | 230s + 5s = 235s |
+| Per-file | 30s / 90s | 0–145s | 150s + 5s = 155s |
+
+Accepted upper windows count a 5s grace per expected phase and 15s overhead.
+Rotation includes three updates and only the winning install; its lower window
+counts two complete 30s update deadlines with one second of clock rounding.
+Control/per-file each allow one update and one install.
+
+Accepted maxima sum to 535s (8m55s), plus readiness and assertions. Even if
+every invocation reaches its outer watchdog, the sum is 575s (9m35s), plus
+up to two seconds of readiness, image pull, COPY and local assertions: well
+below the 30-minute build cap.
+
+The per-file helper could otherwise try two mirrors for 260s including phase
+kill graces; its 150s watchdog deliberately fails that unwanted retry path.
+
+A successful build proves live mirror-transport update/timeout rotation and
+per-file 404 fall-through plus fresh package installation against this real
+mirror at that time. It does not prove every public mirror healthy,
+install-error fallback, production budget adequacy, `/ci` or TLA certification.
+Dry-check Python with `python3 -I -m py_compile`, the scenario script and
+Dockerfile RUN bodies with `bash -n`; syntax checks are not runtime proof.

@@ -292,7 +292,7 @@ t19_row_is() {
 # t19_row_get <id> <step>: a harness `get` of the row (AD_OUT holds it); fail
 # when it fails.
 t19_row_get() {
-    ad_capture get --instance-id "$1"
+    ad_capture_retry get --instance-id "$1"
     [[ "${AD_RC}" == 0 ]] || fail "$2: harness get of $1 exited ${AD_RC}: $(tr '\n' ' ' < "${AD_ERR}")"
 }
 

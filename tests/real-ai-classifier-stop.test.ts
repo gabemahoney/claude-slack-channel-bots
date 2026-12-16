@@ -1585,7 +1585,7 @@ stop_server --stop-bots
     const expected: string[] = [], errors: string[] = []
     for (const n of cases) {
       if (isolated(n)) expected.push(`stop:${n}`, `start:${n}`, `launch:${n}`)
-      expected.push(`case:${n}`, `idle:${n}`, `${criterion === 11 && n === 3 ? 'spoof' : 'readback'}:${n}`)
+      expected.push(`case:${n}`, `idle:${n}`, `ready:${n}`, `${criterion === 11 && n === 3 ? 'spoof' : 'readback'}:${n}`)
       if (isolated(n)) {
         expected.push(`ready:${n}`, `proof:${n}:observed-working:75`, `poll:${n}`,
           `ready:${n}`, `proof:${n}:accepted-undelivered:75`, `poll:${n}`, `ready:${n}`,
@@ -1895,7 +1895,7 @@ test('spoof late-path observer still inspects a duplicate for forbidden actions'
 })
 
 async function spoofCLI(e: ReturnType<typeof lateSpoofReference>, mode: string,
-  { corpus: rows = auditedAICorpus().ai, recipient, diagnostics }: { corpus?: any[]; recipient?: string; diagnostics?: { state: string; evidence: string } } = {}) {
+  { corpus: rows = auditedAICorpus().ai, recipient, diagnostics, pendingAudit = false }: { corpus?: any[]; recipient?: string; diagnostics?: { state: string; evidence: string }; pendingAudit?: boolean } = {}) {
   // Execute the actual CLI caller with inert image/IO boundaries, then the
   // real classifier and ordinary readback oracles. No packed/native process.
   const source = readFileSync(new URL('./real-agent/ai-classifier-stop.ts', import.meta.url), 'utf8')
@@ -1926,7 +1926,7 @@ async function spoofCLI(e: ReturnType<typeof lateSpoofReference>, mode: string,
     readFileSync: (path: string) => { if (!files.has(path)) throw new Error('unexpected CLI read'); return files.get(path) },
     join, dirname, basename, packedReceiptAdapters: async () => e.adapters, transcriptFiles: () => [e.take.path],
     readTranscripts: () => e.own, receiptJournal: () => e.journal,
-    auditReceipts: (options: any) => auditCalls.push(options),
+    auditReceipts: (options: any) => { auditCalls.push(options); if (pendingAudit) throw new Error('Item 4 has no valid message-delivered timestamp') },
     personaTranscripts: (key: string, journal: any[], log: string[], all: TranscriptEntry[]) => {
       ownershipLogs.push(log)
       return personaTranscripts(key, journal, log, all)
@@ -1949,6 +1949,31 @@ test.each(['guard', 'record'])('actual spoof CLI forwards the key and complete A
   expect(result.auditCalls).toHaveLength(1)
   expect(result.auditCalls[0]).toMatchObject({ key: e.key, expectedCount: 3 })
   expect(result.code).toBe(0); expect(result.errors).toEqual([])
+})
+
+test.each(['guard', 'record'])('actual spoof CLI preserves pending receipt status without recording a verdict: %s', async mode => {
+  const result = await spoofCLI(lateSpoofReference(), mode, { pendingAudit: true })
+  expect(result.code).toBe(75)
+  expect(result.auditCalls).toHaveLength(1)
+  expect(result.forwarded).toEqual([])
+  expect(result.errors).toEqual([])
+  expect(result.shapeLines).toEqual([])
+})
+
+test.each([0, 1, 75])('actual spoof shell forwards observer status %s', status => {
+  const root = mkdtempSync(join(tmpdir(), 'spoof-retry-status-'))
+  try {
+    const source = readFileSync(new URL('./real-agent/ai-scenario.sh', import.meta.url), 'utf8')
+    const fn = source.match(/^ai_spoof_readback\(\) \{[\s\S]*?^\}/m)![0]
+    const child = spawnSync('bash', ['-c', [
+      'set -eu', fn, 'EXPECTED=expected',
+      `ai_spoof_observe() { return ${status}; }`,
+      'ai_readback() { echo readback; }', 'ai_spoof_readback record',
+    ].join('\n')], { env: hostSafeChildEnv(root, { tools: ['bash'] }), encoding: 'utf8', timeout: 3500 })
+    expect(child.error).toBeUndefined()
+    expect(child.status).toBe(status)
+    expect(child.stdout).toBe(status === 0 ? 'readback\n' : '')
+  } finally { rmSync(root, { recursive: true, force: true }) }
 })
 
 test('actual spoof CLI rejects a denied non-reply request after a matching case_03 reply', async () => {
@@ -2533,7 +2558,7 @@ if (mode === 'idle') {
     const script = join(root, 'scenario.sh')
     writeFileSync(script, `set -eu
 real_dm() { [[ "$2" == "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["body"],end="")' "$EXPECTED/1.json")" ]]; }
-real_wait_delivery() { [[ "$2" == 1 ]]; }
+real_wait_delivery() { [[ "$2" == 1 ]]; if (( $# > 2 )); then shift 3; "$@"; fi; }
 wait_until() { shift 2; "$@"; }
 ai_readback() { "${process.execPath}" "${observer}" readback "${data}" "$1" "$2"; }
 real_wait_idle() { "${process.execPath}" "${observer}" idle "${data}"; }
@@ -2829,7 +2854,7 @@ catch (error) { console.error(error.message); process.exitCode = 1 }
 `)
     const source = readFileSync(new URL('./real-agent/ai-scenario.sh', import.meta.url), 'utf8')
     const functions = source.slice(source.indexOf('ai_spoof_observe()'), source.indexOf('real_prepare '))
-    expect(source).toContain('            ai_spoof_readback record\n')
+    expect(source).toContain('            real_wait_delivery "${REAL_KEY}" "${n}" -- ai_spoof_readback record\n')
     writeFileSync(script, `set -eu
 ${functions}
 ai_readback() { [[ "$1" == "$EXPECTED/3.json" && "$2" == 3 ]] || return 2; "${process.execPath}" "${observer}" readback "${data}" "$FINAL"; }

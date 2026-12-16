@@ -74,6 +74,7 @@ export interface DeliveryLifecycle {
   setRecovery(callback: (key: string) => Promise<boolean>): void
   recoverBeforeReconnect(key: string): Promise<boolean>
   forget(key: string): void
+  quiesceReconnects(): void
   stop(): Promise<void>
 }
 export function createDeliveryLifecycle(options: {
@@ -240,6 +241,9 @@ export function createDeliveryLifecycle(options: {
     setRecovery(callback) { recovery = callback },
     recoverBeforeReconnect: key => recovery?.(key) ?? Promise.resolve(true),
     forget(key) { const s = state(key); retireRun(s); s.covered = undefined; s.disabled = true; s.rowBinding = undefined; cancel(s); s.deferred = undefined; s.reconnectInput = undefined; s.running = false; s.lease = undefined; s.owner = 'free' },
+    // Shutdown delivery keeps its lease until its bounded Enter opportunity
+    // ends. Reconnects have no such authority; their engine scopes are revoked.
+    quiesceReconnects() { reconnect = undefined; for (const s of states.values()) { cancel(s); s.deferred = undefined; s.reconnecting = undefined } },
     async stop() { stopped = true; for (const s of states.values()) { cancel(s); retireRun(s); s.covered = undefined; s.deferred = undefined } for (const [timer, resolve] of pauses) { clock.clearTimeout(timer); resolve() }; pauses.clear(); await Promise.allSettled([...states.values()].flatMap(s => s.reconnecting ? [s.reconnecting] : [])) },
   }
   return api

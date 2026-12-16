@@ -2837,6 +2837,116 @@ describe('image preparation: the run\'s images and tags', () => {
       return { result, state: rig.state, logLines: rig.logLines, images: rig.docker.images(), operations: rig.docker.operations(), runDir: imageWrittenFile(rig.runDir) }
     }
 
+    describe('build export targets', () => {
+      // Distinct config, platform, attestation and index hashes catch choosing the wrong object.
+      const ids = { classic: `sha256:${'11'.repeat(32)}`, config: `sha256:${'22'.repeat(32)}`,
+        manifest: `sha256:${'33'.repeat(32)}`, attestation: `sha256:${'44'.repeat(32)}`, index: `sha256:${'55'.repeat(32)}` }
+      const indexOutput = [
+        `#12 exporting manifest ${ids.manifest} done`,
+        `#12 exporting config ${ids.config} done`,
+        `#12 exporting attestation manifest ${ids.attestation} done`,
+        `#12 exporting manifest list ${ids.index} done`,
+        '#12 naming to docker.io/library/example:test done',
+        '#12 unpacking to docker.io/library/example:test done',
+      ]
+
+      /** Force either delivery path, so a working buffered path cannot hide a broken stream parser. */
+      function exportContext(rig: ImageRig, mode: 'streamed' | 'buffered'): imageRunner.RunImagesContext {
+        return { ...rig.imagesContext, docker: { ...rig.dockerContext, spawn: request => {
+          if (request.argv[1] !== 'build') return rig.recorder.spawn(request)
+          const child = rig.recorder.spawn({ ...request, onOutputLine: mode === 'buffered' ? undefined : request.onOutputLine })
+          return mode === 'buffered' ? child : { ...child, result: child.result.then(result => ({ ...result, stdout: new Uint8Array(), stderr: '' })) }
+        } } }
+      }
+
+      function answerExport(rig: ImageRig, argv: readonly string[], output: readonly string[], id: string | null, tag: string, exitCode = 0): void {
+        rig.recorder.answer(argv, { stderr: output.join('\n') + '\n', exitCode,
+          sideEffect: () => { if (id !== null && exitCode === 0) rig.docker.addImage({ id, tags: [tag], labels: { [imageRunner.OWNER_LABEL]: ownerValue() } }) } })
+      }
+
+      const cases: readonly { name: string; output: readonly string[]; id: string | null }[] = [
+        { name: 'classic writing-image unchanged', output: [`#12 writing image ${ids.classic} done`], id: ids.classic },
+        { name: 'containerd index', output: indexOutput, id: ids.index },
+        { name: 'manifest after index keeps the index', output: [...indexOutput, `#12 exporting manifest ${ids.manifest} done`], id: ids.index },
+        { name: 'containerd single manifest', output: indexOutput.slice(0, 3), id: ids.manifest },
+        { name: 'classic recognition takes priority', output: [`#1 writing image ${ids.classic} done`, ...indexOutput], id: ids.classic },
+        { name: 'config only refuses', output: [`#12 exporting config ${ids.config} done`], id: null },
+        { name: 'attestation only refuses', output: [`#12 exporting attestation manifest ${ids.attestation} done`], id: null },
+        { name: 'malformed digest refuses', output: [`#12 exporting manifest list ${ids.index}0 done`, '#12 exporting manifest sha256:abc done'], id: null },
+        { name: 'no ID refuses', output: ['#12 DONE 0.0s'], id: null },
+      ]
+
+      for (const mode of ['streamed', 'buffered'] as const) {
+        test.each([...cases])(`${mode}: $name`, async ({ output, id }) => {
+          const rig = makeE8Rig()
+          const argv = imageRunner.testImageBuildArgs(testBuildSpec(rig))
+          answerExport(rig, argv, output, id, testTag())
+          const report = await imageRunner.buildTestImage(exportContext(rig, mode), rig.state)
+          expect(report.outcome).toEqual(id === null ? { kind: 'failed', exitCode: 0 } : { kind: 'built', imageId: id })
+          expect(rig.state.images.pinnedId).toBe(id)
+          expect(report.failure === null).toBe(id !== null)
+          expect(rig.recorder.argvs()).toEqual([argv])
+          expect(rig.recorder.spawns()[0]!.ownProcessGroup).toBe(true)
+          expect(rig.logLines).toEqual(mode === 'streamed' ? [...output] : [])
+          imageAssertNoLeak(imageOutputs(rig, report))
+        })
+      }
+
+      test('a nonzero exit still refuses a containerd target', async () => {
+        const rig = makeE8Rig()
+        answerExport(rig, imageRunner.testImageBuildArgs(testBuildSpec(rig)), indexOutput, ids.index, testTag(), 7)
+        const results = await imageRunner.buildTestImage(exportContext(rig, 'streamed'), rig.state)
+        expect(results.outcome).toEqual({ kind: 'failed', exitCode: 7 })
+        expect(rig.state.images.pinnedId).toBeNull()
+        imageAssertNoLeak(imageOutputs(rig, results))
+      })
+
+      test.each(['drift', 'retag'] as const)('derived %s build uses the containerd index', async role => {
+        const rig = makeE8Rig()
+        const testBuild = await imageRunner.buildTestImage(rig.imagesContext, rig.state)
+        expect(testBuild.failure).toBeNull()
+        const pinned = rig.state.images.pinnedId
+        expect(pinned).not.toBeNull()
+        if (pinned === null) throw new Error('expected the test image to be pinned')
+        const spec = faultBuildSpec(role)
+        answerExport(rig, imageRunner.derivedImageBuildArgs(spec), indexOutput, ids.index, spec.tag)
+        const build = await imageRunner.buildFaultImage(exportContext(rig, 'streamed'), rig.state, role)
+        expect(build).toEqual({ kind: 'built', imageId: ids.index })
+        expect(roleId(rig, role)).toBe(ids.index)
+        expect(rig.docker.image(testTag())?.id).toBe(pinned)
+        const move = role === 'retag' ? await imageRunner.moveTestTagToRetagImage(rig.imagesContext, rig.state) : null
+        if (move !== null) {
+          expect(move.kind).toBe('moved')
+          expect(rig.docker.image(testTag())?.id).toBe(ids.index)
+        }
+        const results = { testBuild, build, move }
+        imageAssertNoLeak(imageOutputs(rig, results))
+      })
+
+      test.each([true, false])('container image matches the pinned index: %s', async matches => {
+        const rig = makeE8Rig()
+        answerExport(rig, imageRunner.testImageBuildArgs(testBuildSpec(rig)), indexOutput, ids.index, testTag())
+        const build = await imageRunner.buildTestImage(exportContext(rig, 'streamed'), rig.state)
+        expect(rig.state.images.pinnedId).toBe(ids.index)
+        const image = matches ? ids.index : rig.docker.addImage({ id: ids.config })
+        const name = 'export-target-container'
+        rig.docker.addContainer({ name, image })
+        const inspection = await imageRunner.readContainerInspection(rig.dockerContext, name)
+        if (!inspection.ok || inspection.value === null) throw new Error('expected constructed container inspection')
+        expect(inspection.value.imageId).toBe(image)
+        const canary = 'a'.repeat(32)
+        const inputs: imageRunner.IntegrityInputs = { runDir: rig.runDir, expectedScripts: [], assignment: null,
+          pinnedImageId: rig.state.images.pinnedId, packageSha256: null, tarballPath: null, faults: [], firingRecords: [],
+          runState: { shardsScheduled: true, imageBuildFailed: false, stopTime: null },
+          shards: [{ shard: 1, endedNormally: true, canary, inspection: inspection.value,
+            start: { kind: 'started', shard: 1, imageId: ids.index, mounts: [], nameInUse: false, canary, startedAtMs: IMAGE_START_MS } }] }
+        const integrity = imageRunner.checkImageDrift(inputs)
+        expect(integrity).toEqual(matches ? [] : [imageRunner.integrityFailure('image-drift', "shard-1's image is not the pinned image", 1)])
+        const results = { build, inspection, integrity }
+        imageAssertNoLeak(imageOutputs(rig, results))
+      })
+    })
+
     describe('the test image: build and pin', () => {
       test('the test build is spawned once from docker/Dockerfile.test with the worktree as context, in its own process group, its output in the runner log, carrying exactly the run\'s owner label', async () => {
         const rig = makeE8Rig()

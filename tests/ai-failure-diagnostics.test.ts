@@ -3,10 +3,11 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, sym
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { spawnSync } from 'node:child_process'
+import ts from 'typescript'
 import { assertNativeSpoofResponse } from './real-agent/ai-classifier-stop.ts'
 import { captureFailureEvidence, claudeFailureRecords, diagnosticValue, emitFailureEvidence, projectClaudeFailure, projectCodexFailure, projectFailureState, scenarioFailureRecords, retainFailureLine, scrubDiagnosticText } from './real-agent/ai-failure-diagnostics.ts'
 import type { TranscriptEntry } from './integration/fixtures/transcript-receipts.ts'
-import { assertNoLeak, fakeToken, BOT_TOKEN_PREFIX, APP_TOKEN_PREFIX, writtenFile } from './test-helpers/credentials.ts'
+import { assertNoLeak, fakeToken, BOT_TOKEN_PREFIX, APP_TOKEN_PREFIX, LEAK_SENTINEL, writtenFile } from './test-helpers/credentials.ts'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
 import { CLAUDE_COVERED_FORM_B_VERSION } from './fixtures/claude-covered-versions.ts'
 
@@ -492,6 +493,33 @@ test('non-reply tool input bounds depth, field count, nodes and total serialized
   expect(retained[6][15]).toBe(15); expect(retained[6][16]).toBe('[truncated]')
 })
 
+/** Execute the actual guarded CLI block, with only its fixed image-marker
+ * check admitted. Imports remain import-safe. The capture observer forwards
+ * every argument unchanged to the real helper and records its entry for the
+ * parent; all argv destructuring and CLI routing come from the source AST. */
+function writeDiagnosticsCliAdapter(file: string, captureMark: string) {
+  const module = resolve('tests/real-agent/ai-failure-diagnostics.ts'), source = readFileSync(module, 'utf8')
+  const tree = ts.createSourceFile(module, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
+  const main = tree.statements.find((s): s is ts.IfStatement => ts.isIfStatement(s) && s.expression.getText(tree) === 'import.meta.main')
+  if (!main) throw new Error('diagnostics CLI block not found')
+  const body = new Bun.Transpiler({ loader: 'ts' }).transformSync(`
+    const { process, console, existsSync, readFileSync, captureFailureEvidence, projectFailureState,
+      diagnosticValue, emitFailureEvidence } = deps;
+    return (async () => ${main.thenStatement.getText(tree)})();
+  `)
+  writeFileSync(file, `import { existsSync as diskExists, readFileSync, writeFileSync } from 'node:fs';
+import * as diagnostics from ${JSON.stringify(module)};
+const scenarioRoot = process.env.SCENARIO_ROOT;
+const capture = new Proxy(diagnostics.captureFailureEvidence, { apply(target, receiver, args) {
+  if (!diskExists(scenarioRoot)) throw new Error('capture ran after cleanup');
+  writeFileSync(${JSON.stringify(captureMark)}, JSON.stringify({ agent: args[0], snapshotDirectory: args[5] ?? null }));
+  return Reflect.apply(target, receiver, args);
+} });
+await new Function('deps', ${JSON.stringify(body)})({ ...diagnostics, process: { argv: process.argv }, console,
+  existsSync: path => path === '/etc/cscb-ci-image' ? true : diskExists(path), readFileSync, captureFailureEvidence: capture });
+`)
+}
+
 test.each([[0, false], [1, false], [0, true]] as const)('shared cleanup retains every native case, initial status=%s, late failure=%s', (status, late) => {
   const root = mkdtempSync(join(tmpdir(), 'real-cleanup-')), scenario = join(root, 'scenario'), home = join(scenario, 'home')
   try {
@@ -502,14 +530,8 @@ test.each([[0, false], [1, false], [0, true]] as const)('shared cleanup retains 
       toolDenialKind: 'permission-rule', toolDenialEndsTurn: true, message: { content: [{ type: 'tool_result', tool_use_id: 'probe', is_error: true, content: 'PRIVATE RESULT' }] } }) + '\n')
     const harness = readFileSync(resolve('tests/integration/lib/scenario.sh'), 'utf8')
     const cleanup = harness.slice(harness.indexOf('_scenario_cleanup() {'), harness.indexOf('\n# ---------------------------------------------------------------------------\n# Polling', harness.indexOf('_scenario_cleanup() {')))
-    const helper = join(root, 'capture.ts')
-    // Exercise the actual shared shell hooks and exported capture; only the
-    // production container-marker guard is replaced by this isolated adapter.
-    writeFileSync(helper, `import { existsSync, readFileSync } from 'node:fs'; import { captureFailureEvidence, projectFailureState } from ${JSON.stringify(resolve('tests/real-agent/ai-failure-diagnostics.ts'))};
-if (!existsSync(process.env.SCENARIO_ROOT!)) throw new Error('capture ran after cleanup');
-const [command, agent, root, scenario, trial, panes] = process.argv.slice(2);
-if (command === 'state') console.log(JSON.stringify(projectFailureState(JSON.parse(readFileSync(root, 'utf8')))));
-else await captureFailureEvidence(agent, root, {scenario, trial}, panes);`)
+    const helper = join(root, 'capture.ts'), captureMark = join(root, 'capture-entry.json')
+    writeDiagnosticsCliAdapter(helper, captureMark)
     const personas = join(scenario, 'personas.jsonl')
     writeFileSync(personas, JSON.stringify({ name: 'native' }) + '\n')
     const script = join(root, 'cleanup.sh')
@@ -537,6 +559,8 @@ exit ${status}
       SCENARIO_ROOT: scenario, SLACK_STATE_DIR: scenario, TEST_NAME: 'test-101-native', REAL_PERSONAS: personas, REAL_AGENT_TRIAL: '1',
     } }) })
     const failed = status !== 0 || late
+    expect(existsSync(captureMark)).toBe(failed)
+    if (failed) expect(JSON.parse(readFileSync(captureMark, 'utf8'))).toEqual({ agent: 'claude', snapshotDirectory: null })
     expect(result.status).toBe(failed ? 1 : 0)
     expect(result.stderr).toBe(late ? 'FAIL: test-101-native: exit hook late_failure failed (exit 1)\n' : '')
     expect(existsSync(scenario)).toBe(false)
@@ -548,10 +572,144 @@ exit ${status}
       expect(statSync(file).mode & 0o777).toBe(0o600)
       expect(records.filter(r => r.event === 'transcript')).toHaveLength(2)
       expect(text).toContain('permission-rule'); expect(text).toContain('child'); expect(text).toContain('end_turn')
-      expect(records.find(r => r.event === 'ad-state').state).toEqual({ state: 'working', family_state: 'working' })
+      expect(records.find(r => r.event === 'ad-state').state).toEqual({ state: 'working', family_state: 'working', key: 'native' })
+      expect(records.some(r => r.event === 'codex-failure-snapshot')).toBe(false)
       expect(text).toContain('PRIVATE MESSAGE') // assistant text is retained
       expect(text).not.toContain('PRIVATE RESULT')
     }
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
+// b.tkq: exercise the shared shell owner, not copies of the tiny entrypoints.
+// The optional snapshot directory is the sixth capture helper argument, after
+// the existing injectable emitter; the CLI receives it after final states.
+const snapshotModes = ['ai', 'gate', 'observe', 'crash-worker', 'start', 'deliver', 'recover', 'unknown'] as const
+function retentionSnapshot(mode = 'ai') {
+  return { version: 1, mode, failure: { errorClass: 'other', reason: 'rollout-record-damaged', detail: { offset: 120 } },
+    rollout: { size: 140, incomplete: false, recordCount: 2, lastRecordKind: 'message', lastRecordOffset: 65 },
+    row: { state: 'working', matched: { instance_id: true, agent: true, 'labels.tag_prompt': true, relay_mode: true, cwd: true },
+      jsonlPathPresent: true, sessionIdPresent: true } }
+}
+const retentionCases = [
+  ['failure', 7, false, 'valid'], ['success', 0, false, 'valid'], ['late-cleanup', 0, true, 'valid'],
+  ['invalid', 7, false, 'invalid'], ['missing', 7, false, 'missing'], ['bounded', 7, false, 'bounded'],
+] as const
+test.each(retentionCases)('Codex shared cleanup %s captures fixed snapshots before deletion and preserves status', async (_name, status, late, shape) => {
+  const root = mkdtempSync(join(tmpdir(), 'codex-cleanup-')), scenario = join(root, `scenario-${LEAK_SENTINEL}`), home = join(scenario, 'home')
+  const privatePath = join(home, '.codex/sessions/private-rollout'), privateSession = `session-${LEAK_SENTINEL}`, privateBody = `body-${LEAK_SENTINEL}`
+  try {
+    const snapshots = join(scenario, 'codex-delivery-state/failure-evidence')
+    mkdirSync(join(home, '.codex/sessions'), { recursive: true }); mkdirSync(snapshots, { recursive: true, mode: 0o700 })
+    const disk = [retentionSnapshot('gate'), retentionSnapshot('crash-worker')]
+    if (shape === 'valid' || shape === 'bounded') for (const value of disk) {
+      writeFileSync(join(snapshots, `codex-failure-${value.mode}.json`), JSON.stringify(value), { mode: 0o600 })
+    }
+    if (shape === 'invalid') writeFileSync(join(snapshots, 'codex-failure-ai.json'), JSON.stringify({ ...retentionSnapshot(),
+      path: privatePath, session: privateSession, content: privateBody }), { mode: 0o600 })
+    if (shape === 'bounded') {
+      for (let i = 0; i < 40; i++) writeFileSync(join(snapshots, `codex-failure-foreign-${i}.json`), JSON.stringify({ content: privateBody }), { mode: 0o600 })
+      for (const mode of snapshotModes.filter(m => m !== 'gate' && m !== 'crash-worker')) {
+        writeFileSync(join(snapshots, `codex-failure-${mode}.json`), JSON.stringify(retentionSnapshot(mode)), { mode: 0o600 })
+      }
+    }
+    // No transcript fixture is needed: these assertions concern only the new
+    // value-free snapshot record, independently of legacy transcript retention.
+    writeFileSync(join(scenario, 'real-final-states.jsonl'), '{"state":"ended"}\n', { mode: 0o600 })
+    const harness = readFileSync(resolve('tests/integration/lib/scenario.sh'), 'utf8')
+    const begin = harness.indexOf('_scenario_cleanup() {')
+    const cleanup = harness.slice(begin, harness.indexOf('\n# ---------------------------------------------------------------------------\n# Polling', begin))
+    const helper = join(root, 'capture.ts'), captureMark = join(root, 'capture-before-delete')
+    writeDiagnosticsCliAdapter(helper, captureMark)
+    const script = join(root, 'cleanup.sh')
+    writeFileSync(script, `set -eu
+SCENARIO_FMK=0
+_SCENARIO_STATE_DIRS=()
+_SCENARIO_SERVER_PIDS=()
+_SCENARIO_TRACKED_PIDS=()
+_SCENARIO_EXIT_HOOKS=(${late ? 'late_failure' : ''})
+_SCENARIO_BEFORE_CLEANUP_HOOKS=()
+_SCENARIO_FAILURE_HOOKS=()
+on_before_cleanup() { _SCENARIO_BEFORE_CLEANUP_HOOKS+=("$1"); }
+on_failure() { _SCENARIO_FAILURE_HOOKS+=("$1"); }
+late_failure() { return 1; }
+source ${JSON.stringify(resolve('tests/integration/lib/real-failure.sh'))}
+REAL_FAILURE_HELPER=${JSON.stringify(helper)}
+${cleanup}
+trap _scenario_cleanup EXIT
+exit ${status}
+`)
+    const result = spawnSync('bash', [script], { encoding: 'utf8', timeout: 10000,
+      env: hostSafeChildEnv(home, { tools: ['bash', 'bun', 'rm'], extras: {
+        SCENARIO_ROOT: scenario, SLACK_STATE_DIR: scenario, TEST_NAME: 'test-111-codex', REAL_AGENT_TRIAL: '2', REAL_FAILURE_AGENT: 'codex',
+      } }) })
+    expect(result.error).toBeUndefined()
+    expect(result.status).toBe(status || (late ? 1 : 0))
+    expect(existsSync(scenario)).toBe(false)
+    const failed = status !== 0 || late
+    if (!failed) { expect(result.stdout).toBe(''); expect(existsSync(captureMark)).toBe(false); return }
+    expect(JSON.parse(readFileSync(captureMark, 'utf8'))).toEqual({ agent: 'codex', snapshotDirectory: snapshots })
+    const redacted: string[] = []
+    for (const line of result.stdout.split('\n')) retainFailureLine(root, line, text => { redacted.push(text); return text.replaceAll('test-111-codex', 'masked-scenario') })
+    const file = join(root, 'real-agent-failures.jsonl')
+    expect(statSync(file).mode & 0o777).toBe(0o600)
+    const records = readFileSync(file, 'utf8').trim().split('\n').map(line => JSON.parse(line))
+    const retained = records.filter(r => r.event === 'codex-failure-snapshot')
+    expect(retained.length).toBeGreaterThan(0); expect(retained.length).toBeLessThanOrEqual(8)
+    expect(retained.every(r => r.scenario === 'masked-scenario')).toBe(true)
+    expect(redacted.filter(line => JSON.parse(line).event === 'codex-failure-snapshot')).toHaveLength(retained.length)
+    if (shape === 'valid' || shape === 'bounded') {
+      const sm = await import(resolve('tests/real-agent/codex-failure-snapshot.ts'))
+      for (const original of disk) {
+        const record = retained.find(r => r.snapshot?.mode === original.mode)
+        expect(record?.snapshot).toEqual(sm.projectCodexFailureSnapshot(original))
+      }
+      if (shape === 'bounded') expect(retained.filter(r => r.snapshot)).toHaveLength(8)
+    } else expect(retained.some(r => r.status === shape && !r.snapshot)).toBe(true)
+    const text = readFileSync(file, 'utf8')
+    assertNoLeak({ stdout: result.stdout, stderr: result.stderr, retained: writtenFile(file), redacted })
+    for (const marker of [scenario, privatePath, privateSession, privateBody]) {
+      expect(text).not.toContain(marker); expect(result.stdout + result.stderr).not.toContain(marker)
+    }
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
+test.each(['extra-root', 'extra-detail', 'unknown-kind', 'unknown-ad-class', 'symlink', 'oversize'] as const)(
+  'Codex capture reprojects hostile %s on disk independently of its writer', async shape => {
+    const root = mkdtempSync(join(tmpdir(), 'codex-capture-'))
+    try {
+      const transcripts = join(root, 'transcripts'), folder = join(root, 'failure-evidence')
+      mkdirSync(transcripts); mkdirSync(folder, { mode: 0o700 })
+      const snapshot: any = retentionSnapshot(), privateValue = `private-${LEAK_SENTINEL}`
+      if (shape === 'extra-root') snapshot.content = privateValue
+      if (shape === 'extra-detail') snapshot.failure.detail.path = privateValue
+      if (shape === 'unknown-kind') snapshot.rollout.lastRecordKind = 'UnknownSafeLookingKind'
+      if (shape === 'unknown-ad-class') snapshot.failure = { errorClass: 'other', reason: 'ad-get-failed', detail: { adErrorClass: 'UnknownSafeLookingClass' } }
+      const file = join(folder, 'codex-failure-ai.json'), bytes = shape === 'oversize' ? JSON.stringify(snapshot) + ' '.repeat(4097) : JSON.stringify(snapshot)
+      if (shape === 'symlink') {
+        const target = join(root, 'outside'); writeFileSync(target, bytes, { mode: 0o600 }); symlinkSync(target, file)
+      } else writeFileSync(file, bytes, { mode: 0o600 })
+      const lines: string[] = []
+      await Reflect.apply(captureFailureEvidence, undefined, ['codex', transcripts, { scenario: 'control' }, join(root, 'absent-states'), (line: string) => lines.push(line), folder])
+      const records = lines.map(line => JSON.parse(line.slice('real-agent-failure-evidence: '.length)))
+      const snapshots = records.filter(r => r.event === 'codex-failure-snapshot')
+      expect(snapshots.some(r => r.status === 'invalid' && !r.snapshot)).toBe(true)
+      for (const line of lines) retainFailureLine(root, line, text => text)
+      assertNoLeak({ lines, retained: writtenFile(join(root, 'real-agent-failures.jsonl')) })
+      const text = readFileSync(join(root, 'real-agent-failures.jsonl'), 'utf8')
+      for (const marker of [file, privateValue, 'UnknownSafeLookingKind', 'UnknownSafeLookingClass']) expect(text).not.toContain(marker)
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  })
+
+test.each(['claude', 'codex'] as const)('capture does not infer a snapshot directory for %s without the optional argument', async agent => {
+  const root = mkdtempSync(join(tmpdir(), 'capture-explicit-'))
+  try {
+    const folder = join(root, 'codex-delivery-state/failure-evidence'), transcripts = join(root, 'home/.codex/sessions')
+    mkdirSync(folder, { recursive: true, mode: 0o700 }); mkdirSync(transcripts, { recursive: true })
+    writeFileSync(join(folder, 'codex-failure-ai.json'), JSON.stringify(retentionSnapshot()), { mode: 0o600 })
+    const lines: string[] = []
+    await captureFailureEvidence(agent, transcripts, { scenario: 'control' }, join(root, 'absent'), line => lines.push(line))
+    expect(lines.some(line => JSON.parse(line.slice('real-agent-failure-evidence: '.length)).event === 'codex-failure-snapshot')).toBe(false)
+    assertNoLeak(lines)
   } finally { rmSync(root, { recursive: true, force: true }) }
 })
 

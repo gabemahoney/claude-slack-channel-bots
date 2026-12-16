@@ -2,12 +2,12 @@
  * Delivery assertions never require assistant prose or turn completion. */
 import { completeShimLog, refusedTextSends, shimWords } from '../integration/fixtures/transcript-receipts.ts'
 import type { CodexRollout } from './codex-evidence.ts'
-import { requireEvidence } from './codex-ai.ts'
+import { requireHarnessEvidence } from './codex-failure.ts'
 
 export function codexShimCalls(log: string) {
   return completeShimLog(log).split('\n').filter(line => line.startsWith('call\t')).map(line => {
     const fields = line.split('\t')
-    requireEvidence(fields.length === 6 && Number.isFinite(Number(fields[1])), 'invalid shim call')
+    requireHarnessEvidence(fields.length === 6 && Number.isFinite(Number(fields[1])), 'invalid shim call', 'shim-call-invalid')
     const words = shimWords(fields[5]!)
     const arg = (key: string) => { const i = words.indexOf(key); return i < 0 ? undefined : words[i + 1] }
     return { at: Number(fields[1]) * 1000, pid: Number(fields[2]), parent: Number(fields[3]), words,
@@ -40,50 +40,50 @@ export function auditCodexDelivery(options: {
   const prefix = options.completedPrefix ?? []
   const lastPrefixSeq = prefix.filter(r => r.kind === 'accepted' && !r.compact).at(-1)?.seq ?? -1
   const journal = [...prefix, ...options.journal.filter(r => r.seq > lastPrefixSeq)]
-  requireEvidence(!rollout.incomplete, 'partial native transcript')
+  requireHarnessEvidence(!rollout.incomplete, 'partial native transcript', 'gate-rollout-incomplete')
   const accepted = journal.filter(r => r.kind === 'accepted' && !r.compact)
-  requireEvidence(accepted.length > 0, 'empty delivery audit')
+  requireHarnessEvidence(accepted.length > 0, 'empty delivery audit', 'gate-delivery-audit-empty')
   const calls = codexShimCalls(options.shim).filter(c => c.instance === instance && c.words.includes('send-keys'))
   const firstReceipts: number[] = []
   let duplicates = 0, previousJournalIndex = -1, previousEventAt = -Infinity, previousReceipt = -1
   for (const a of accepted) {
     const fixed = journal.filter(r => r.seq === a.seq && r.kind === 'fixed')
-    requireEvidence(fixed.length === 1 && fixed[0].parts.length > 0, 'missing/ambiguous fixed item')
+    requireHarnessEvidence(fixed.length === 1 && fixed[0].parts.length > 0, 'missing/ambiguous fixed item', 'gate-fixed-item-ambiguous')
     let lastDeliveredAt = -Infinity
     for (const [index, text] of fixed[0].parts.entries()) {
       const part = index + 1
       const sends = journal.filter(r => r.seq === a.seq && r.part === part && r.kind === 'sent' && !r.unknown_outcome)
       const delivered = journal.filter(r => r.seq === a.seq && r.part === part && r.kind === 'delivered')
-      requireEvidence(sends.length && delivered.length === 1, 'open item or missing send')
+      requireHarnessEvidence(sends.length && delivered.length === 1, 'open item or missing send', 'gate-send-or-delivery-missing')
       const d = delivered[0]
-      requireEvidence(d.receipt.path === path, 'foreign receipt path')
+      requireHarnessEvidence(d.receipt.path === path, 'foreign receipt path', 'gate-receipt-path-mismatch')
       const receipt = rollout.records.find(r => r.offset === d.receipt.offset)
-      requireEvidence(receipt?.type === 'response_item' && receipt.role === 'user' && receipt.text === text
-        && receipt.at !== undefined && receipt.at >= a.received_at && receipt.at <= d.at, 'receipt is not exact own user take-in')
-      requireEvidence(sends.some(s => inWindow(s, receipt, a.received_at)), 'receipt has no own send window')
+      requireHarnessEvidence(receipt?.type === 'response_item' && receipt.role === 'user' && receipt.text === text
+        && receipt.at !== undefined && receipt.at >= a.received_at && receipt.at <= d.at, 'receipt is not exact own user take-in', 'gate-receipt-takein-mismatch')
+      requireHarnessEvidence(sends.some(s => inWindow(s, receipt, a.received_at)), 'receipt has no own send window', 'gate-receipt-send-window-missing')
       const copies = rollout.records.filter(r => r.type === 'response_item' && r.role === 'user' && r.text === text
         && sends.some(s => inWindow(s, r, a.received_at)))
-      requireEvidence(copies.length > 0 && copies[0]!.offset > previousReceipt, 'first receipts are out of acceptance order')
+      requireHarnessEvidence(copies.length > 0 && copies[0]!.offset > previousReceipt, 'first receipts are out of acceptance order', 'gate-first-receipts-out-of-order')
       firstReceipts.push(copies[0]!.offset); previousReceipt = copies[0]!.offset; duplicates += copies.length - 1
       for (const send of sends) {
-        requireEvidence(ownSend(send) && send.at >= a.received_at && send.at <= d.at, 'foreign or invalid send window')
-        requireEvidence(journal.indexOf(send) > previousJournalIndex && send.at >= previousEventAt, 'next send preceded predecessor message-delivered')
-        if (send.send_kind !== 'enter') requireEvidence(calls.some(c => c.text === text && c.noEnter && c.at >= send.at
-          && c.at >= previousEventAt && c.at <= d.at), 'durable text has no actual shim send')
+        requireHarnessEvidence(ownSend(send) && send.at >= a.received_at && send.at <= d.at, 'foreign or invalid send window', 'gate-send-window-invalid')
+        requireHarnessEvidence(journal.indexOf(send) > previousJournalIndex && send.at >= previousEventAt, 'next send preceded predecessor message-delivered', 'gate-send-before-predecessor-delivery')
+        if (send.send_kind !== 'enter') requireHarnessEvidence(calls.some(c => c.text === text && c.noEnter && c.at >= send.at
+          && c.at >= previousEventAt && c.at <= d.at), 'durable text has no actual shim send', 'gate-durable-text-shim-send-missing')
       }
       const actual = calls.filter(c => c.text === text)
-      requireEvidence(actual.every(c => c.at >= previousEventAt), 'actual next text preceded predecessor message-delivered')
+      requireHarnessEvidence(actual.every(c => c.at >= previousEventAt), 'actual next text preceded predecessor message-delivered', 'gate-actual-text-before-predecessor-delivery')
       previousJournalIndex = journal.indexOf(d)
       lastDeliveredAt = Math.max(lastDeliveredAt, d.at)
     }
     const deliveredEvents = events.filter(e => e.type === 'item-delivered' && e.seq === a.seq && e.instance === instance)
-    requireEvidence(deliveredEvents.length === 1 && deliveredEvents[0].at >= lastDeliveredAt, 'message-delivered event missing')
+    requireHarnessEvidence(deliveredEvents.length === 1 && deliveredEvents[0].at >= lastDeliveredAt, 'message-delivered event missing', 'gate-delivered-event-missing')
     const location = a.source === 'slack' ? `chat_id=${JSON.stringify(a.channel)}` : `sender=${JSON.stringify(a.sender)}`
     const logs = options.log.split('\n').filter(line => line.includes('[slack] message-delivered:')
       && line.includes(`(key=${options.key})`) && line.includes(`source=${a.source} ${location} ts=${JSON.stringify(a.ts)} `))
-    requireEvidence(logs.length === 1 && logs[0]!.includes(` at=${deliveredEvents[0].at} `), 'official message-delivered diagnostic missing or ambiguous')
+    requireHarnessEvidence(logs.length === 1 && logs[0]!.includes(` at=${deliveredEvents[0].at} `), 'official message-delivered diagnostic missing or ambiguous', 'gate-delivered-diagnostic-ambiguous')
     const loggedAt = Date.parse(/^\[([^\]]+)\]/.exec(logs[0]!)?.[1] ?? '')
-    requireEvidence(Number.isFinite(loggedAt) && loggedAt >= deliveredEvents[0].at, 'official diagnostic time invalid')
+    requireHarnessEvidence(Number.isFinite(loggedAt) && loggedAt >= deliveredEvents[0].at, 'official diagnostic time invalid', 'gate-diagnostic-time-invalid')
     previousEventAt = loggedAt
   }
   return { duplicates, firstReceipts, items: accepted.length }
@@ -112,7 +112,7 @@ export function assertCodexRecovery(journal: any[], seq: number, kind: 'retype' 
   const sends = journal.filter(r => r.seq === seq && r.kind === 'sent' && !r.unknown_outcome)
   const fixed = journal.find(r => r.seq === seq && r.kind === 'fixed')
   const calls = codexShimCalls(shim).filter(c => c.instance === instance)
-  requireEvidence(fixed && sends.length, 'recovery item missing')
+  requireHarnessEvidence(fixed && sends.length, 'recovery item missing', 'recovery-item-missing')
   const sent = calls.filter(c => fixed.parts.includes(c.text))
   // b.88t: a text send AD refused typed nothing. As in the receipt audit, a
   // call is excused only inside its own part's refused text attempt window,
@@ -124,10 +124,10 @@ export function assertCodexRecovery(journal: any[], seq: number, kind: 'retype' 
   })
   const texts = sent.filter((_, i) => !refused.has(i))
   const delivered = journal.find(r => r.seq === seq && r.kind === 'delivered' && r.part === 1)
-  requireEvidence(delivered, 'recovery delivery missing')
-  if (kind === 'retype') requireEvidence(sends.some(r => r.send_kind === 'retype') && texts.length >= 2
-    && texts.some(c => c.at <= delivered.at && sends.some(r => r.send_kind === 'retype' && c.at >= r.at)), 'lost text was not retyped')
-  if (kind === 'enter') requireEvidence(sends.some(r => r.send_kind === 'enter' && r.at <= delivered.at) && texts.length === 1
-    && calls.some(c => c.key === 'Enter' && sends.some(r => r.send_kind === 'enter' && c.at >= r.at && c.at <= delivered.at)), 'durable recovery Enter missing')
-  if (kind === 'no-retype') requireEvidence(sends.every(r => r.send_kind !== 'retype') && texts.length === 1, 'exact body was retyped')
+  requireHarnessEvidence(delivered, 'recovery delivery missing', 'recovery-delivery-missing')
+  if (kind === 'retype') requireHarnessEvidence(sends.some(r => r.send_kind === 'retype') && texts.length >= 2
+    && texts.some(c => c.at <= delivered.at && sends.some(r => r.send_kind === 'retype' && c.at >= r.at)), 'lost text was not retyped', 'recovery-lost-text-not-retyped')
+  if (kind === 'enter') requireHarnessEvidence(sends.some(r => r.send_kind === 'enter' && r.at <= delivered.at) && texts.length === 1
+    && calls.some(c => c.key === 'Enter' && sends.some(r => r.send_kind === 'enter' && c.at >= r.at && c.at <= delivered.at)), 'durable recovery Enter missing', 'recovery-enter-missing')
+  if (kind === 'no-retype') requireHarnessEvidence(sends.every(r => r.send_kind !== 'retype') && texts.length === 1, 'exact body was retyped', 'recovery-exact-body-retyped')
 }

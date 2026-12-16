@@ -12,7 +12,7 @@ import { pathToFileURL } from 'node:url'
 import { openLockFile } from '../ci-run.ts'
 import { archiveCommit, prepareContexts, preparationEnv, snapshotCandidate, treeDigest, verifyCandidateContexts } from './context.ts'
 import { AI_SELECTION_REFUSALS, commitModules, fullCommit, inventoryCounts, makePlan, planningRefusalReason, selectedJobs, selectionMatches, selectedParts, type Modules, type Plan, type ScriptSelection } from './plan.ts'
-import { hasUnfinishedJobs, newState, recordedIsolation, runJobs, saveJson, submitArgs, unpinnedBursts, type RunState, type Scheduler, type Status } from './scheduler.ts'
+import { assertTimingSubmission, hasUnfinishedJobs, newState, recordedIsolation, runJobs, saveJson, submitArgs, unpinnedBursts, type RunState, type Scheduler, type Status } from './scheduler.ts'
 import { BURST_ISOLATION, JOBSCHED, type BurstIsolation } from './settings.ts'
 import { mergeVerdict, type CandidateIdentity, type Evidence, type Verdict } from './verdict.ts'
 
@@ -247,6 +247,10 @@ export async function writeVerdict(output: string, tree: string, plan: Plan, ver
   const last = `${resultLine(plan.commit, verdict.outcome, selective, verdict.candidate, !!plan.candidate)}${verdict.reasons.length ? ` ${verdict.reasons.join('; ')}` : ''}`
   await Bun.write(join(output, 'report.md'), [`# Scheduler lanes: ${plan.commit}`, '', heavyLine, '',
     ...kitReport(kit), `Collab1 directory: ${directory}`, '',
+    ...selectedJobs(plan).filter(job => job.part === 'bursts').flatMap(job => [
+      `Timing batch ${job.key}: ${job.cpus} CPUs, ${job.expectedSeconds} expected seconds, ${job.timeoutMinutes} minute timeout; scheduler exclusivity required.`,
+      `Scripts in execution order: ${job.scripts.join(', ')}`, '',
+    ]),
     ...(plan.candidate ? ['Candidate run: non-gate evidence. Collab1 Codex: not on candidate.', ''] : []),
     ...(plan.selection ? [`Selection (non-gate): ${JSON.stringify(plan.selection)}`, '', ...Object.entries(verdict.jobs ?? {}).map(([key, result]) => `- ${key}: ${result}`), ''] : []),
     ...(collab.proof ? [`Proof only: collab1 ran ${collab.proof.collab1Commit}; executed test trees/inputs are byte-identical to scheduler commit ${plan.commit}. This is not a release gate.`, ''] : []),
@@ -322,12 +326,20 @@ export async function execute(options: Options, mergeOnly = false, merge: MergeO
   try {
     if (options.resume) {
       state = JSON.parse(readFileSync(statePath, 'utf8')) as RunState
+      // A new batch cannot reuse old job IDs, canaries or retained evidence.
+      // Refuse before any status/collection call or replacement report write.
+      const batches = state.plan.jobs.filter(job => job.part === 'bursts')
+      if (batches.length !== 1 || batches[0]!.key !== 'bursts') {
+        process.stdout.write(`${resultLine(commit, 'FAIL', selectiveRun(state.plan), null, !!state.plan.candidate)} Recorded plan differs from the commit; finish old runs with their original kit\n`)
+        return 2
+      }
       if (!mergeOnly && !selectionMatches(state.plan, options.selection)) {
         process.stdout.write(`${resultLine(commit, 'FAIL', selectiveRun(state.plan) || options.selection !== undefined, null, !!state.plan.candidate)} Resume script selection differs\n`)
         return 2
       }
       if (state.version !== 1 || state.plan.commit !== commit || JSON.stringify(state.plan.parts) !== JSON.stringify(options.parts)) throw new Error('Resume options differ')
       if (!mergeOnly && recordedIsolation(state) !== burstIsolation) throw new Error('Burst isolation changed since this run; review before resume')
+      if (!mergeOnly) assertTimingSubmission(state)
       const mergingKitHash = treeDigest(import.meta.dir)
       if (!mergeOnly && mergingKitHash !== state.kitHash) throw new Error('Kit changed since this run; review before resume')
       // Explicit merge is read-only with respect to submissions and jobs.json.
@@ -357,6 +369,7 @@ export async function execute(options: Options, mergeOnly = false, merge: MergeO
       kit = { runKitHash: state.kitHash, mergingKitHash: state.kitHash }
       saveJson(join(output, 'plan.json'), { ...plan, inventoryCounts: inventoryCounts(plan) })
     }
+    if (!mergeOnly) assertTimingSubmission(state)
     if (options.dryRun) {
       // Record commands privately: stdout prints no caller environment values.
       saveJson(join(output, 'commands.json'), selectedJobs(state.plan).map(j => submitArgs(output, state!, j, j.part === 'bursts' && !unpinnedBursts(recordedIsolation(state!)) && state!.mutex === null ? state!.hosts[0]! : null)))

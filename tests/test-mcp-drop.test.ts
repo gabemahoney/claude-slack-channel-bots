@@ -22,6 +22,8 @@ import { handleTestMcpDrop, TEST_MCP_DROP_ROUTE, TEST_MCP_DROP_START_LINE, testM
 import { INTERJECT_BODY_CAP_BYTES } from '../src/interject.ts'
 import { MEMBERSHIP_READINESS_ROUTE } from '../src/channel-membership-readiness.ts'
 import { ABANDON_MESSAGE_ROUTE } from '../src/abandon-message.ts'
+import { handleNamedRestart, NAMED_RESTART_ROUTE } from '../src/clean-restart-intent.ts'
+import { markResumeIntentionallyStopped } from '../src/session-manager.ts'
 import { assertNoLeak, BOT_TOKEN_PREFIX, fakeToken, sentinelInMessage, writtenFile } from './test-helpers/credentials.ts'
 import { runInFakeHome } from './test-helpers/fake-home-subprocess.ts'
 import { makeReloadHarness } from './test-helpers/reload-harness.ts'
@@ -57,18 +59,23 @@ let config: PersonaConfig
 let logs: string[]
 let closed: string[]
 let captured: unknown[]
+let namedRestartCalls: number
 const transports: WebStandardStreamableHTTPServerTransport[] = []
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'mcp-drop-'))
   config = makeMultiPersonaConfig([{ name: 'alpha' }, { name: 'beta' }], dir)
   logs = []; closed = []; captured = []
+  namedRestartCalls = 0
   _resetRegistry()
 })
 afterEach(async () => {
   stopAllKeepAliveTimers()
   for (const transport of transports.splice(0)) await transport.close()
   _resetRegistry()
-  try { assertNoLeak({ logs, captured }) }
+  try {
+    expect(namedRestartCalls).toBe(0)
+    assertNoLeak({ logs, captured })
+  }
   finally { rmSync(dir, { recursive: true, force: true }) }
 })
 function request(body: unknown = { persona: config.personas[0]!.key }, method = 'POST', headers?: HeadersInit): Request {
@@ -167,6 +174,11 @@ function listener(start: PersonaConfig) {
   `, {
     start, console: { error: (line: string) => logs.push(line) },
     TEST_MCP_DROP_ROUTE, TEST_MCP_DROP_START_LINE, handleTestMcpDrop, MEMBERSHIP_READINESS_ROUTE, ABANDON_MESSAGE_ROUTE,
+    NAMED_RESTART_ROUTE, shuttingDown: false, markResumeIntentionallyStopped,
+    handleNamedRestart: (...args: Parameters<typeof handleNamedRestart>) => {
+      namedRestartCalls++
+      return handleNamedRestart(...args)
+    },
     getSessionByPersona, resolveTransportForRequest,
     isHttpVerbose: () => false, CLEAR_LATCH_ROUTE: '/clear-latch',
     unregisterByMcpSessionId, restartDisconnectedPersona: () => {},

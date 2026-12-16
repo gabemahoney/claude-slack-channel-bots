@@ -31,7 +31,8 @@ FROM ubuntu:22.04
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-RUN apt-get update && apt-get install -y \
+COPY ubuntu-apt-install.sh /opt/cscb-ci/ubuntu-apt-install.sh
+RUN bash /opt/cscb-ci/ubuntu-apt-install.sh install \
     curl \
     git \
     gosu \
@@ -53,8 +54,7 @@ ARG BUN_VERSION=1.4.2
 RUN curl -fsSL https://bun.sh/install | bash -s "bun-v${BUN_VERSION}" && cp /root/.bun/bin/bun /usr/local/bin/bun \
     && bun --version
 
-RUN curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
-    && apt-get install -y nodejs \
+RUN bash /opt/cscb-ci/ubuntu-apt-install.sh nodesource-20 \
     && rm -rf /var/lib/apt/lists/*
 
 RUN pip install cozempic

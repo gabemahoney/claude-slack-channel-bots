@@ -13,7 +13,7 @@ import { botMcpUrl, botMcpUrlLabelValue } from '../src/bot-mcp-url.ts'
 import { IDLE_PANE } from './test-helpers/working-row-panes.ts'
 import { createDeliveryLifecycle } from '../src/delivery-lifecycle.ts'
 import { _setDeliveryLifecycle, _buildIsSessionAliveAdapter, _buildKillSessionAdapter, _buildReconnectSessionAdapter, deferPendingRow, deferringPendingRowLine, LIVENESS_STATUS_SITE } from '../src/server.ts'
-import { getSessionByPersona, registerSession, unregisterSession } from '../src/registry.ts'
+import { createPendingSession, getPendingSession, getSessionByPersona, registerMcpSessionId, registerSession, removePendingSession, unregisterSession } from '../src/registry.ts'
 import { makeSessionServer, makeTransport } from './test-helpers/persona-routing-harness.ts'
 import { ENTER_DELAY_MS, TYPED_RECONNECT_CONFIRM_MS, TYPED_RECONNECT_POLL_MS } from '../src/delivery-constants.ts'
 useImmediateTypingLifecycle()
@@ -28,6 +28,10 @@ import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { markResumeIntentionallyStopped, AMBIGUOUS_RESUME_HOLD_AFTER, requestResumeConnectionRead, resumeConnectionReadFailedLine } from '../src/session-manager.ts'
+import { LATCH_CASE_RESUME_OUTCOME_UNOBSERVED, LATCH_CASE_LAUNCH_START_NOT_RECORDED, REFUSED_OPERATION_NONE, resumeOutcomeUnobservedNoticeText } from '../src/conflict-latch.ts'
+import { handleNamedRestart, NAMED_RESTART_ROUTE } from '../src/clean-restart-intent.ts'
 import { AD_ERROR_CLASS_UNAVAILABLE, AD_ERROR_CLASS_UNCLASSIFIED, CSCB_UNKNOWN_ERROR_NAME } from '../src/ad-error-class.ts'
 import { installAdVersionRecheck, RECHECK_OUTCOME_PASS, RECHECK_OUTCOME_STOP, resetAdVersionRecheckForTests } from '../src/ad-version-gate.ts'
 import {
@@ -186,6 +190,7 @@ import {
   type RestartWorkOutcome,
   type SlowRecoveryOtherReason,
 } from '../src/restart.ts'
+import { _buildHandleInitialized } from '../src/server.ts'
 import {
   createSlowRecoveryTracker,
   SLOW_RECOVERY_POST_THRESHOLD,
@@ -9130,6 +9135,7 @@ describe('a resumed launch counts once its row reports in, and resumes that end 
       expect(h.stub.calls.deleteCalls).toEqual([])
       assertNoLeak(h.captured())
     } finally {
+      for (const key of h.keys) unregisterSession(key)
       h.cleanup()
     }
     expect(h.clock.pendingCount()).toBe(0)
@@ -9211,6 +9217,538 @@ describe('a resumed launch counts once its row reports in, and resumes that end 
     if (outcome === RESTART_OUTCOME_LAUNCHED) await readPersonaOwnRow(key, { site: 'restart.test', what: 'observe resumed row', ref: loop.refOf(key) })
     return outcome
   }
+
+  /** Admit through the production promotion, with registry and resume bookkeeping intact. */
+  async function promoteConnection(loop: ResumeLoop, key = loop.p, admitted = true): Promise<void> {
+    const { h } = loop
+    const id = `resume-connection-${key}-${h.stub.calls.resumeCalls.length}`
+    const transport = makeTransport(id)
+    const server = makeSessionServer([])
+    createPendingSession(id, transport, server)
+    await _buildHandleInitialized({
+      getPersonas: () => h.config.personas,
+      getIncarnation: k => `resume-life-${k}`,
+      isRetiring: () => false,
+      isShuttingDown: () => false,
+      waitForSseStream: async () => true,
+      listRoots: async () => ({ roots: [{ uri: pathToFileURL(loop.cwdOf(key)).href }] }),
+      decideSessionAdmission: identity => h.admitSession(identity),
+      getPendingSession,
+      closePendingSession: async pendingId => { removePendingSession(pendingId); await transport.close() },
+      getSessionByPersona,
+      registerSession,
+      forgetNotConnectedEpisode: () => {},
+      registerMcpSessionId,
+      cancelRestartTimer,
+      log: () => {},
+    })(id, server)
+    expect(getSessionByPersona(key)?.connected === true).toBe(admitted)
+    await h.clock.flush()
+  }
+
+  test('connected resumes keep their conversation across external restarts before the pending watch reads them', async () => {
+    let row: StatusResult['state'] = MISSING
+    const loop = buildResumeLoop(() => row)
+    const { h, p, q } = loop
+    const answers: unknown[] = []
+    const alive = _buildIsSessionAliveAdapter(() => h.config)
+    try {
+      for (let launch = 0; launch <= N; launch++) {
+        answers.push(await h.launch(p))
+        row = 'waiting'
+        await promoteConnection(loop)
+        // The named CLI restart ends the worker outside the server's own kill scope.
+        row = 'ended'
+        unregisterSession(p)
+        await alive(p)
+      }
+      expect(answers).toEqual(Array.from({ length: N + 1 }, () => ({ key: p, action: 'resumed' })))
+      expect(h.stub.calls.resumeCalls).toHaveLength(N + 1)
+      expect(h.reuseSpawns()).toEqual([])
+      expect(resumeEndedLinesOf(h.errors, `persona=${p}`)).toEqual([])
+      expect(personaCallCounts(h, q)).toEqual({})
+      // No fake time elapsed: the existing delayed pending watch did not supply a live read.
+      expect(h.controller.view(p)?.refusals).toBe(0)
+    } finally {
+      unregisterSession(p)
+    }
+  })
+
+  test.each(['pending', 'refused', 'late'] as const)('acknowledged named restarts keep the conversation beyond the silent bound with a %s connection read', async mode => {
+    let row: StatusResult['state'] | Error = MISSING
+    const loop = buildResumeLoop(() => row)
+    const { h, p, q } = loop
+    const get = h.stub.client.get.bind(h.stub.client)
+    let release: (() => void) | undefined
+    let hold = false
+    h.stub.client.get = async params => {
+      if (hold) { hold = false; await new Promise<void>(resolve => { release = resolve }) }
+      return get(params)
+    }
+    recordFailure(p)
+    for (let i = 0; i < N + 2; i++) {
+      row = MISSING
+      expect(await launchPersonaSession(p, h.config)).toBe(LAUNCH_RESUMED_UNREPORTED)
+      row = mode === 'refused' ? errCallTimeout('get') : AGENT_DIRECTOR_PENDING_STATE
+      hold = mode === 'late'
+      await promoteConnection(loop)
+      for (let duplicate = 0; duplicate < 2; duplicate++) {
+        const response = await handleNamedRestart(new Request(`http://localhost${NAMED_RESTART_ROUTE}`, {
+          method: 'POST', body: JSON.stringify({ persona: p }),
+        }), '127.0.0.1', { getPersonaConfig: () => h.config, isShuttingDown: () => false, markIntentionallyStopped: markResumeIntentionallyStopped })
+        expect(response.status).toBe(200)
+      }
+      row = 'ended'
+      unregisterSession(p)
+      await readPersonaOwnRow(p, { site: 'named restart', what: 'terminal read' })
+      release?.(); release = undefined
+      await h.clock.flush()
+      expect(getFailureCount(p)).toBe(1) // neither failure nor synthetic success
+      expect(h.latch.isLatched(p)).toBe(false)
+    }
+    expect(h.stub.calls.resumeCalls).toHaveLength(N + 2)
+    expect(h.reuseSpawns()).toEqual([])
+    expect(personaCallCounts(h, q)).toEqual({})
+  })
+
+  test.each([false, true])('a named ACK before the resume reply exempts that call only (MCP admitted=%s)', async admitted => {
+    let row: StatusResult['state'] = MISSING
+    const loop = buildResumeLoop(() => row, { harness: { latchRecheck: true } })
+    const { h, p, q } = loop
+    const resume = h.stub.client.resume.bind(h.stub.client)
+    for (let i = 0; i <= AMBIGUOUS_RESUME_HOLD_AFTER; i++) {
+      row = MISSING
+      const entered = Promise.withResolvers<void>(), reply = Promise.withResolvers<void>()
+      h.stub.client.resume = async params => {
+        const result = await resume(params)
+        entered.resolve()
+        await reply.promise
+        return result
+      }
+      const launch = launchPersonaSession(p, h.config)
+      try {
+        await entered.promise
+        row = AGENT_DIRECTOR_PENDING_STATE
+        if (admitted) await promoteConnection(loop)
+        const before = personaCallCounts(h, p)
+        const ack = await handleNamedRestart(new Request(`http://localhost${NAMED_RESTART_ROUTE}`, {
+          method: 'POST', body: JSON.stringify({ persona: p }),
+        }), '127.0.0.1', { getPersonaConfig: () => h.config, isShuttingDown: () => false, markIntentionallyStopped: markResumeIntentionallyStopped })
+        expect(ack.status).toBe(200)
+        expect(callCountsSince(personaCallCounts(h, p), before)).toEqual({})
+        row = 'ended'
+      } finally { reply.resolve() }
+      expect(await launch).toBe(LAUNCH_RESUMED_UNREPORTED)
+      await h.clock.flush()
+      await readPersonaOwnRow(p, { site: 'early named ACK', what: 'terminal read' })
+      unregisterSession(p)
+      expect(getFailureCount(p)).toBe(0)
+      expect(h.latch.isLatched(p)).toBe(false)
+    }
+    h.stub.client.resume = resume
+    // A later call receives no old exemption, with or without MCP on the
+    // acknowledged calls. No live answer or fresh spawn resets history.
+    row = MISSING
+    expect(await launchPersonaSession(p, h.config)).toBe(LAUNCH_RESUMED_UNREPORTED)
+    await readPersonaOwnRow(p, { site: 'newer unmarked call', what: 'terminal read' })
+    expect(getFailureCount(p)).toBe(1)
+    expect(h.latch.isLatched(p)).toBe(false)
+    expect(h.stub.calls.resumeCalls).toHaveLength(AMBIGUOUS_RESUME_HOLD_AFTER + 2)
+    expect(h.reuseSpawns()).toEqual([])
+    expect(personaCallCounts(h, q)).toEqual({})
+  })
+
+  test.each(['refusal', 'teardown', 'reset'] as const)('an early named ACK is discarded on resume %s before a later unmarked call', async invalidation => {
+    let row: StatusResult['state'] = MISSING
+    const loop = buildResumeLoop(() => row)
+    const { h, p, q } = loop
+    const resume = h.stub.client.resume.bind(h.stub.client)
+    const entered = Promise.withResolvers<void>(), reply = Promise.withResolvers<void>()
+    h.stub.client.resume = async params => {
+      const result = await resume(params)
+      entered.resolve()
+      await reply.promise
+      if (invalidation === 'refusal') throw errTmuxSessionCreate('resume')
+      return result
+    }
+    const launch = launchPersonaSession(p, h.config)
+    try {
+      await entered.promise
+      markResumeIntentionallyStopped(p)
+      if (invalidation === 'teardown') forgetLaunchCalls(p)
+      else if (invalidation === 'reset') _resetInFlightLaunches()
+    } finally { reply.resolve() }
+    await launch
+    await readPersonaOwnRow(p, { site: 'invalidated early ACK', what: 'terminal read' })
+    h.stub.client.resume = resume
+    const before = getFailureCount(p)
+    expect(before).toBe(invalidation === 'refusal' ? 0 : 1)
+    expect(await launchPersonaSession(p, h.config)).toBe(LAUNCH_RESUMED_UNREPORTED)
+    await readPersonaOwnRow(p, { site: 'later unmarked call', what: 'terminal read' })
+    expect(getFailureCount(p)).toBe(before + 1)
+    expect(h.reuseSpawns()).toEqual([])
+    expect(personaCallCounts(h, q)).toEqual({})
+  })
+
+  test.each([['silent', 'ambiguous', 'silent'], ['ambiguous', 'silent', 'ambiguous']] as const)('mixed unresolved history %s/%s/%s holds and never authorizes reuse', async (...history) => {
+    let row: StatusResult['state'] = MISSING
+    const loop = buildResumeLoop(() => row, { harness: { latchRecheck: true } })
+    const { h, p, q } = loop
+    for (const outcome of history) {
+      row = MISSING
+      expect(await launchPersonaSession(p, h.config)).toBe(LAUNCH_RESUMED_UNREPORTED)
+      if (outcome === 'ambiguous') {
+        row = AGENT_DIRECTOR_PENDING_STATE // Codex ordering: no first prompt
+        await promoteConnection(loop)
+      }
+      row = 'ended'
+      unregisterSession(p)
+      await readPersonaOwnRow(p, { site: 'mixed history', what: 'terminal read' })
+    }
+    expect(h.latch.record(p)?.latchCase).toBe(LATCH_CASE_RESUME_OUTCOME_UNOBSERVED)
+    expect(h.latchRecheck.isArmed(p)).toBe(false)
+    const before = personaCallCounts(h, p)
+    expect(await h.launch(p)).toEqual({ key: p, action: 'latched' })
+    await h.advance(60_000)
+    expect(callCountsSince(personaCallCounts(h, p), before)).toEqual({})
+    expect(h.reuseSpawns()).toEqual([])
+    expect(personaCallCounts(h, q)).toEqual({})
+    expect(h.episodeNotices).toEqual([{ key: p, text: resumeOutcomeUnobservedNoticeText() }])
+    expect(h.errors).toContain(resumeEndedUnreportedLine({ site: 'mixed history', what: 'terminal read' }, `persona=${p}`, 'ended', history.filter(outcome => outcome === 'silent').length, true))
+  })
+
+  test('the ambiguity bound is pinned', () => {
+    expect(AMBIGUOUS_RESUME_HOLD_AFTER).toBe(2)
+  })
+
+  test('an admitted resume whose connection read lands only after an external stop is ambiguous even without count hand-over', async () => {
+    let row: StatusResult['state'] = MISSING
+    const loop = buildResumeLoop(() => row, { harness: { latchRecheck: true } })
+    const { h, p, q } = loop
+    const get = h.stub.client.get.bind(h.stub.client)
+    for (let i = 0; i < AMBIGUOUS_RESUME_HOLD_AFTER; i++) {
+      row = MISSING
+      expect(await h.launch(p)).toEqual({ key: p, action: 'resumed' }) // no count hand-over
+      const gate = Promise.withResolvers<void>()
+      let hold = true
+      h.stub.client.get = async params => {
+        if (hold) { hold = false; await gate.promise }
+        return get(params)
+      }
+      await promoteConnection(loop)
+      row = 'ended'; unregisterSession(p)
+      gate.resolve()
+      await h.clock.flush()
+      await readPersonaOwnRow(p, { site: 'duplicate', what: 'terminal read' })
+      expect(getFailureCount(p)).toBe(0)
+    }
+    expect(h.latch.record(p)?.latchCase).toBe(LATCH_CASE_RESUME_OUTCOME_UNOBSERVED)
+    expect(h.episodeNotices).toEqual([{ key: p, text: resumeOutcomeUnobservedNoticeText() }])
+    expect(h.latchRecheck.isArmed(p)).toBe(false)
+    expect(await h.launch(p)).toEqual({ key: p, action: 'latched' })
+    expect(h.reuseSpawns()).toEqual([])
+    expect(personaCallCounts(h, q)).toEqual({})
+  })
+
+  test('relatching from an automatically checked case into the resume outcome hold cancels the older timer', async () => {
+    const loop = buildResumeLoop(() => 'waiting', { harness: { latchRecheck: true } })
+    const { h, p } = loop
+    h.latchSet.set(p, { latchCase: LATCH_CASE_LAUNCH_START_NOT_RECORDED, refusedOperation: REFUSED_OPERATION_NONE, rowState: latchRowStateRead(AGENT_DIRECTOR_PENDING_STATE) })
+    expect(h.latchRecheck.isArmed(p)).toBe(true)
+    h.latchSet.set(p, { latchCase: LATCH_CASE_RESUME_OUTCOME_UNOBSERVED, refusedOperation: REFUSED_OPERATION_NONE, rowState: latchRowStateRead('ended') })
+    expect(h.latchRecheck.isArmed(p)).toBe(false)
+    await h.advance(60_000)
+    expect(personaCallCounts(h, p)).toEqual({})
+  })
+
+  test('a named mark does not exempt a newer resume and an authoritative live answer still counts success', async () => {
+    let row: StatusResult['state'] = MISSING
+    const { h, p } = buildResumeLoop(() => row)
+    recordFailure(p)
+    await launchPersonaSession(p, h.config)
+    markResumeIntentionallyStopped(p)
+    row = 'waiting'
+    await readPersonaOwnRow(p, { site: 'named mark', what: 'live read' })
+    expect(getFailureCount(p)).toBe(0)
+    row = MISSING
+    await launchPersonaSession(p, h.config)
+    await readPersonaOwnRow(p, { site: 'new resume', what: 'terminal read' })
+    expect(getFailureCount(p)).toBe(1)
+  })
+
+  test('an explicit clear resets both unresolved runs before recovery while a live read alone does not release a hold', async () => {
+    let row: StatusResult['state'] = MISSING
+    const loop = buildResumeLoop(() => row, { harness: { latchRecheck: true } })
+    const { h, p } = loop
+    for (let i = 0; i < AMBIGUOUS_RESUME_HOLD_AFTER; i++) {
+      row = MISSING
+      await launchPersonaSession(p, h.config)
+      row = AGENT_DIRECTOR_PENDING_STATE
+      await promoteConnection(loop)
+      row = 'ended'; unregisterSession(p)
+      await readPersonaOwnRow(p, { site: 'hold', what: 'terminal read' })
+    }
+    row = 'waiting'
+    await readPersonaOwnRow(p, { site: 'hold', what: 'incidental live read' })
+    expect(await h.launch(p)).toEqual({ key: p, action: 'latched' })
+    row = MISSING
+    expect(await h.latchRecheck.clearByHand(p)).toBe(true)
+    await h.serializer.whenIdle(p); await h.settle()
+    expect(h.latch.isLatched(p)).toBe(false)
+    expect(h.stub.calls.resumeCalls).toHaveLength(AMBIGUOUS_RESUME_HOLD_AFTER + 1)
+    expect(h.reuseSpawns()).toEqual([])
+    await readPersonaOwnRow(p, { site: 'after clear', what: 'silent terminal read' })
+    expect(getFailureCount(p)).toBe(1)
+    expect(h.latch.isLatched(p)).toBe(false)
+  })
+
+  test('operator clear resets a populated mixed history without an intervening live answer', async () => {
+    let row: StatusResult['state'] = MISSING
+    const loop = buildResumeLoop(() => row, { harness: { latchRecheck: true } })
+    const { h, p, q } = loop
+    for (const outcome of ['silent', 'ambiguous', 'silent']) {
+      row = MISSING
+      expect(await launchPersonaSession(p, h.config)).toBe(LAUNCH_RESUMED_UNREPORTED)
+      if (outcome === 'ambiguous') {
+        row = AGENT_DIRECTOR_PENDING_STATE
+        await promoteConnection(loop)
+      }
+      row = 'ended'; unregisterSession(p)
+      await readPersonaOwnRow(p, { site: 'populated mixed history', what: 'terminal read' })
+    }
+    expect(getFailureCount(p)).toBe(2)
+    expect(h.latch.record(p)?.latchCase).toBe(LATCH_CASE_RESUME_OUTCOME_UNOBSERVED)
+    expect(h.reuseSpawns()).toEqual([])
+    row = MISSING
+    expect(await h.latchRecheck.clearByHand(p)).toBe(true)
+    await h.serializer.whenIdle(p); await h.settle()
+    expect(getFailureCount(p)).toBe(0)
+    expect(h.latch.isLatched(p)).toBe(false)
+    expect(h.stub.calls.resumeCalls).toHaveLength(4)
+    // The clear's recovery resumed the existing transcript; its first new
+    // silent end is the start of a new streak and does not re-hold it.
+    await readPersonaOwnRow(p, { site: 'after mixed clear', what: 'first silent end' })
+    expect(getFailureCount(p)).toBe(1)
+    expect(h.latch.isLatched(p)).toBe(false)
+    expect(await launchPersonaSession(p, h.config)).toBe(LAUNCH_RESUMED_UNREPORTED)
+    row = AGENT_DIRECTOR_PENDING_STATE
+    await promoteConnection(loop)
+    row = 'ended'; unregisterSession(p)
+    await readPersonaOwnRow(p, { site: 'after mixed clear', what: 'first ambiguous end' })
+    expect(getFailureCount(p)).toBe(1)
+    expect(h.latch.isLatched(p)).toBe(false)
+    expect(h.stub.calls.resumeCalls).toHaveLength(5)
+    expect(h.reuseSpawns()).toEqual([])
+    expect(h.stub.calls.deleteCalls).toEqual([])
+    expect(personaCallCounts(h, q)).toEqual({})
+  })
+
+  test('unexpected detached observation failure is redacted and leaves the launch unsettled', async () => {
+    const { h, p } = buildResumeLoop(() => AGENT_DIRECTOR_PENDING_STATE)
+    await launchPersonaSession(p, h.config)
+    const error = new Error(sentinelInMessage('observation'))
+    let calls = 0
+    requestResumeConnectionRead(p, () => { if (++calls > 1) throw error; return true })
+    await h.clock.flush()
+    const line = resumeConnectionReadFailedLine(`persona=${p}`, describeThrownValue(error))
+    expect(h.errors).toContain(line)
+    assertNoLeak(line)
+    expect(getFailureCount(p)).toBe(0)
+  })
+
+  test.each(['down', 'unapplied'] as const)('an ineligible %s persona cannot request the observation; its eligible peer can', async mode => {
+    const loop = buildResumeLoop(() => 'waiting')
+    const { h, p, q } = loop
+    await h.launch(p); await h.launch(q)
+    if (mode === 'down') h.setUp(p, false)
+    else h.remove(p)
+    const before = personaCallCounts(h, p)
+    await promoteConnection(loop, p, false)
+    expect(callCountsSince(personaCallCounts(h, p), before)).toEqual({})
+    const peerBefore = personaCallCounts(h, q)
+    await promoteConnection(loop, q)
+    expect(callCountsSince(personaCallCounts(h, q), peerBefore)).toEqual({ getCalls: 1 })
+  })
+
+  test('MCP observations add no calls without an unsettled resume, and one get only after a resume, even with repeated connections', async () => {
+    const loop = buildResumeLoop(() => 'waiting')
+    const { h, p, q } = loop
+    await promoteConnection(loop)
+    expect(personaCallCounts(h, p)).toEqual({})
+    recordFailure(p)
+    expect(await launchPersonaSession(p, h.config)).toBe(LAUNCH_RESUMED_UNREPORTED)
+    const before = personaCallCounts(h, p)
+    expect(getFailureCount(p)).toBe(1)
+    await promoteConnection(loop)
+    expect(callCountsSince(personaCallCounts(h, p), before)).toEqual({ getCalls: 1 })
+    expect(getFailureCount(p)).toBe(0)
+    await promoteConnection(loop)
+    expect(callCountsSince(personaCallCounts(h, p), before)).toEqual({ getCalls: 1 })
+    expect(personaCallCounts(h, q)).toEqual({})
+    // A successful fresh spawn starts no resumed-launch observation.
+    h.script({ spawnFn: params => cannedSpawnResult(params.instance_id!, 'ok') })
+    expect(await h.launch(p)).toEqual({ key: p, action: 'spawned' })
+    const fresh = personaCallCounts(h, p)
+    await promoteConnection(loop)
+    expect(callCountsSince(personaCallCounts(h, p), fresh)).toEqual({})
+  })
+
+  test.each([false, true])('MCP connection before the resume reply requests no read until success, then one get (resume refuses=%s)', async refuses => {
+    const loop = buildResumeLoop(() => 'waiting')
+    const { h, p } = loop
+    const entered = Promise.withResolvers<void>(), reply = Promise.withResolvers<void>()
+    const resume = h.stub.client.resume.bind(h.stub.client)
+    h.stub.client.resume = async params => {
+      const result = await resume(params)
+      entered.resolve()
+      await reply.promise
+      if (refuses) throw errTmuxSessionCreate('resume')
+      return result
+    }
+    recordFailure(p)
+    const launch = launchPersonaSession(p, h.config)
+    try {
+      await entered.promise
+      const before = personaCallCounts(h, p)
+      await promoteConnection(loop)
+      await promoteConnection(loop)
+      expect(callCountsSince(personaCallCounts(h, p), before)).toEqual({})
+      expect(getFailureCount(p)).toBe(1)
+      reply.resolve()
+      await launch
+      await h.clock.flush()
+      expect(callCountsSince(personaCallCounts(h, p), before)).toEqual(refuses ? {} : { getCalls: 1 })
+      expect(getFailureCount(p)).toBe(refuses ? 1 : 0)
+      await promoteConnection(loop)
+      expect(callCountsSince(personaCallCounts(h, p), before)).toEqual(refuses ? {} : { getCalls: 1 })
+    } finally {
+      reply.resolve()
+      await launch
+    }
+  })
+
+  test('a connection get that is still pending leaves success to the existing pending-only watch', async () => {
+    let row: StatusResult['state'] = AGENT_DIRECTOR_PENDING_STATE
+    const loop = buildResumeLoop(() => row)
+    const { h, p } = loop
+    recordFailure(p)
+    expect(await launchPersonaSession(p, h.config)).toBe(LAUNCH_RESUMED_UNREPORTED)
+    const before = personaCallCounts(h, p)
+    await promoteConnection(loop)
+    expect(callCountsSince(personaCallCounts(h, p), before)).toEqual({ getCalls: 1 })
+    expect(getFailureCount(p)).toBe(1)
+    await promoteConnection(loop)
+    expect(callCountsSince(personaCallCounts(h, p), before)).toEqual({ getCalls: 1 })
+    row = 'waiting'
+    const watch = h.controller.view(p)!
+    await h.advance(watch.dueAt! - h.clock.now())
+    expect(callCountsSince(personaCallCounts(h, p), before)).toEqual({ getCalls: 1, statusCalls: 1 })
+    expect(getFailureCount(p)).toBe(0)
+    expect(h.controller.isArmed(p)).toBe(false)
+  })
+
+  test('a plain spawn collision that keeps the existing pending resume does not discard its connection observation', async () => {
+    let row: StatusResult['state'] = AGENT_DIRECTOR_PENDING_STATE
+    const loop = buildResumeLoop(() => row)
+    const { h, p } = loop
+    recordFailure(p)
+    expect(await launchPersonaSession(p, h.config)).toBe(LAUNCH_RESUMED_UNREPORTED)
+    expect(await h.launch(p)).toEqual({ key: p, action: 'no-op' })
+    const before = personaCallCounts(h, p)
+    row = 'waiting'
+    await promoteConnection(loop)
+    expect(callCountsSince(personaCallCounts(h, p), before)).toEqual({ getCalls: 1 })
+    expect(getFailureCount(p)).toBe(0)
+  })
+
+  test('an ambiguous connection get uses the shared two-get qualification before latching, with no reconnect polling', async () => {
+    const loop = buildResumeLoop(() => AGENT_DIRECTOR_PENDING_STATE)
+    const { h, p } = loop
+    expect(await h.launch(p)).toEqual({ key: p, action: 'resumed' })
+    h.script({ getFn: () => personaRow(h, p, { state: AGENT_DIRECTOR_PENDING_STATE, launch_started_at: undefined }) })
+    const before = personaCallCounts(h, p)
+    await promoteConnection(loop)
+    expect(callCountsSince(personaCallCounts(h, p), before)).toEqual({ getCalls: 2 })
+    expect(h.latch.isLatched(p)).toBe(true)
+    await promoteConnection(loop)
+    expect(callCountsSince(personaCallCounts(h, p), before)).toEqual({ getCalls: 2 })
+    expect(getFailureCount(p)).toBe(0)
+  })
+
+  test.each<[string, () => StatusResult['state'] | Error, boolean]>([
+    ['pending', () => AGENT_DIRECTOR_PENDING_STATE, false],
+    ['unknown', () => 'future-state' as StatusResult['state'], false],
+    ['refused', () => errCallTimeout('get'), false],
+    ['ended', () => 'ended' as const, true],
+    ['missing', () => MISSING, true],
+    ['absent', () => errSpawnNotFound(), true],
+  ])('MCP connection is no success when AD reads %s; ambiguous ends hold without replacing the conversation', async (_name, answer, _terminal) => {
+    let row: StatusResult['state'] | Error = answer()
+    const loop = buildResumeLoop(() => row)
+    const { h, p } = loop
+    const alive = _buildIsSessionAliveAdapter(() => h.config)
+    for (let launch = 0; launch < AMBIGUOUS_RESUME_HOLD_AFTER; launch++) {
+      row = MISSING
+      expect(await launchPersonaSession(p, h.config)).toBe(LAUNCH_RESUMED_UNREPORTED)
+      row = answer()
+      const before = personaCallCounts(h, p)
+      await promoteConnection(loop)
+      await promoteConnection(loop)
+      expect(callCountsSince(personaCallCounts(h, p), before)).toEqual({ getCalls: 1 })
+      expect(getFailureCount(p)).toBe(0)
+      row = MISSING
+      await alive(p)
+      expect(getFailureCount(p)).toBe(0)
+    }
+    expect(h.latch.record(p)?.latchCase).toBe(LATCH_CASE_RESUME_OUTCOME_UNOBSERVED)
+    expect(await h.launch(p)).toEqual({ key: p, action: 'latched' })
+    expect(h.stub.calls.resumeCalls).toHaveLength(AMBIGUOUS_RESUME_HOLD_AFTER)
+    expect(h.reuseSpawns()).toHaveLength(0)
+    const before = personaCallCounts(h, p)
+    await promoteConnection(loop)
+    expect(callCountsSince(personaCallCounts(h, p), before)).toEqual({})
+  })
+
+  test.each(['teardown', 'reset', 'new launch'] as const)('a late connection get cannot settle or clear the run after %s', async ending => {
+    let row: StatusResult['state'] = 'waiting'
+    const loop = buildResumeLoop(() => row)
+    const { h, p } = loop
+    expect(await h.launch(p)).toEqual({ key: p, action: 'resumed' })
+    const get = h.stub.client.get.bind(h.stub.client)
+    const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>()
+    let held = false
+    h.stub.client.get = async params => {
+      const result = await get(params)
+      if (!held) {
+        held = true
+        entered.resolve()
+        await release.promise
+      }
+      return result
+    }
+    try {
+      await promoteConnection(loop)
+      await entered.promise
+      if (ending === 'teardown') forgetLaunchCalls(p)
+      else if (ending === 'reset') _resetInFlightLaunches()
+      else {
+        row = MISSING
+        expect(await h.launch(p)).toEqual({ key: p, action: 'resumed' })
+      }
+      recordFailure(p)
+      release.resolve()
+      await h.clock.flush()
+      expect(getFailureCount(p)).toBe(1)
+      // A new record gets its own observation; discarded records do not.
+      const before = personaCallCounts(h, p)
+      row = 'waiting'
+      await promoteConnection(loop)
+      expect(callCountsSince(personaCallCounts(h, p), before)).toEqual(ending === 'new launch' ? { getCalls: 1 } : {})
+    } finally {
+      release.resolve()
+      await h.clock.flush()
+    }
+  })
 
   // The regression (the silent loop): the resumes went on, about every 90 s at default timings.
 

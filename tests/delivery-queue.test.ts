@@ -7,7 +7,8 @@ import { assertNoLeak, LEAK_SENTINEL } from './test-helpers/credentials.ts'
 import { makeDeliveryNoticeHarness, type DeliveryNoticeHarness } from './test-helpers/delivery-notices.ts'
 import { MAX_RELOAD_FILE_BYTES } from '../src/config.ts'
 import { createFakeClock, type FakeClock } from './test-helpers/fake-clock.ts'
-import { durableIo, failFileSyncs, holdFirstSync, type DurableStep } from './test-helpers/durable-io.ts'
+import { durableIo, failFileSyncs, holdFirstSync, holdFirstRewriteWrite, heldStep, type DurableStep } from './test-helpers/durable-io.ts'
+import { THREAD_MEMORY_REWRITE_CHUNK_BYTES, THREAD_MEMORY_REWRITE_FSYNC_BYTES } from '../src/delivery-constants.ts'
 import { yieldToEventLoop } from '../src/durable-journal.ts'
 import * as journal from '../src/durable-journal.ts'
 import { createDeliveryPreparation } from '../src/delivery-intake.ts'
@@ -215,11 +216,9 @@ describe('restored queue replay and preparation custody', () => {
         if (failing && fault === 'read' && String(path) === queuePath(dir)) throw new Error('EIO recovery read')
         return (fs.readFileSync as Function)(path, ...args)
       },
-      openSync(...args: Parameters<typeof fs.openSync>) {
-        if (failing && fault === 'repair' && String(args[0]).endsWith('.tmp')) throw new Error('EIO recovery repair')
-        return fs.openSync(...args)
-      },
-    } as typeof fs, before(step) {
+    } as typeof fs, beforeMetadata(step) {
+      if (step.op === 'open' && failing && fault === 'repair' && step.path.endsWith('.tmp')) throw new Error('EIO recovery repair')
+    }, before(step) {
       if (failing && fault === 'quarantine' && step.op === 'fsync' && step.path.includes('.unreadable-')) throw new Error('EIO recovery quarantine')
     } })
     const q = await open({ fs: io.fs, canMaintain: () => eligible, onEvent: event => events.push(event) })
@@ -767,12 +766,9 @@ describe('durable queued reaction metadata', () => {
 
   test.each(['write', 'fsync', 'rename', 'directory-sync'] as const)('failed %s while adopting legacy work permits no queued Slack mutation; recovery retries durably', async step => {
     let failing = false, failures = 0
-    const seam = durableIo({ base: { ...fs,
-      writeSync(fd: number, buffer: Uint8Array, offset: number, length: number, position: number | null) {
-        if (failing && step === 'write') { failures++; throw new Error('EIO metadata write') }
-        return fs.writeSync(fd, buffer, offset, length, position)
-      },
-    } as typeof fs, before(durable) {
+    const seam = durableIo({ beforeWrite(write) {
+      if (failing && step === 'write') { expect(write.form).toBe('callback'); failures++; throw new Error('EIO metadata write') }
+    }, before(durable) {
       if (!failing) return
       if (durable.op === 'rename') {
         if (step === 'rename') { failures++; throw new Error('EIO metadata rename') }
@@ -1175,22 +1171,17 @@ describe('b.2is torn-tail recovery', () => {
     const original = fs.readFileSync(queuePath(dir))
     const paths = new Map<number, string>()
     let fail = true, failures = 0, renames = 0, syncingRename = false
-    const rewriteTemp = (fd: number) => paths.get(fd)?.startsWith(queuePath(dir) + '.') === true && paths.get(fd)!.endsWith('.tmp')
+    const rewriteTemp = (fd: number) => io.paths.get(fd)?.startsWith(queuePath(dir) + '.') === true && io.paths.get(fd)!.endsWith('.tmp')
     const fault = () => { failures++; throw new Error('EIO recovery rewrite ' + failure) }
-    const seam = durableIo({ base: {
-      ...fs,
-      openSync(...args: Parameters<typeof fs.openSync>) {
-        if (fail && failure === 'temp-open' && String(args[0]).startsWith(queuePath(dir) + '.') && String(args[0]).endsWith('.tmp')) fault()
-        const fd = fs.openSync(...args); paths.set(fd, String(args[0])); return fd
-      },
-      writeSync(fd: number, bytes: Uint8Array, offset: number, length: number) {
-        if (fail && failure === 'temp-write' && rewriteTemp(fd)) {
-          fs.writeSync(fd, bytes, offset, Math.min(7, length))
-          fault()
-        }
-        return fs.writeSync(fd, bytes, offset, length)
-      },
-    } as typeof fs, before(step) {
+    const io = durableIo({ beforeMetadata(step) {
+      if (step.op === 'open' && fail && failure === 'temp-open' && step.path.startsWith(queuePath(dir) + '.') && step.path.endsWith('.tmp')) fault()
+    }, beforeWrite(write) {
+      if (fail && failure === 'temp-write' && rewriteTemp(write.fd)) {
+        expect(write.form).toBe('callback')
+        fs.writeSync(write.fd, write.bytes, write.offset, Math.min(7, write.length))
+        fault()
+      }
+    }, before(step) {
       if (step.op === 'rename') {
         if (fail && failure === 'rename' && step.to === queuePath(dir)) fault()
         // The rename's callback follows this hook; it has happened before the next sync.
@@ -1204,7 +1195,8 @@ describe('b.2is torn-tail recovery', () => {
         syncingRename = false
         if (fail && failure === 'directory-fsync') fault()
       }
-    } }).fs
+    } })
+    const seam = io.fs
     const events: QueueEvent[] = []
     let q = await recover({ fs: seam, onEvent: event => { events.push(event) } })
     expect(failures).toBe(1)
@@ -1269,13 +1261,12 @@ describe('b.2is torn-tail recovery', () => {
     const torn = '{"v":1,"kind":"accepted","seq":3,'
     seedQueue(dir, [first, torn])
     let fail = failRewrite, rewriteFailures = 0
-    const seam = { ...fs, openSync(...args: Parameters<typeof fs.openSync>) {
-      if (fail && String(args[0]).endsWith('.tmp') && args[1] === 'wx') {
+    const seam = durableIo({ beforeMetadata(step) {
+      if (step.op === 'open' && fail && step.path.endsWith('.tmp') && step.flags === 'wx') {
         rewriteFailures++
         throw Object.assign(new Error('injected ENOSPC opening rewrite temp'), { code: 'ENOSPC' })
       }
-      return fs.openSync(...args)
-    } } as typeof fs
+    } }).fs
     const q = await recover({ fs: seam })
     expect(rewriteFailures).toBe(failRewrite ? 1 : 0)
     const initial = findings(q)
@@ -1339,10 +1330,9 @@ describe('b.2is torn-tail recovery', () => {
     const torn = '{"v":1,"kind":"sent","seq":1,"attempt":7,'
     seedQueue(dir, [first, fixedRecord(1, ['fixed 🙂']), torn])
     let fail = true, rewriteFailures = 0
-    const seam = { ...fs, openSync(...args: Parameters<typeof fs.openSync>) {
-      if (fail && String(args[0]).endsWith('.tmp') && args[1] === 'wx') { rewriteFailures++; throw new Error('ENOSPC rewrite unavailable') }
-      return fs.openSync(...args)
-    } } as typeof fs
+    const seam = durableIo({ beforeMetadata(step) {
+      if (step.op === 'open' && fail && step.path.endsWith('.tmp') && step.flags === 'wx') { rewriteFailures++; throw new Error('ENOSPC rewrite unavailable') }
+    } }).fs
     const q = await recover({ fs: seam })
     expect(rewriteFailures).toBe(1)
     const quarantines = copies()
@@ -1371,12 +1361,11 @@ describe('b.2is repair composed with the durable journal and thread facts', () =
   function recordingFs(failRewrite: () => boolean = () => false) {
     const paths = new Map<number, string>(), truncations: string[] = [], renames: string[] = []
     const seam = durableIo({ base: { ...fs,
-      openSync(...args: Parameters<typeof fs.openSync>) {
-        if (failRewrite() && String(args[0]).endsWith('.tmp') && args[1] === 'wx') throw Object.assign(new Error('injected ENOSPC opening the repair rewrite'), { code: 'ENOSPC' })
-        const fd = fs.openSync(...args); paths.set(fd, String(args[0])); return fd
-      },
+      openSync(...args: Parameters<typeof fs.openSync>) { const fd = fs.openSync(...args); paths.set(fd, String(args[0])); return fd },
       ftruncateSync(fd: number, length?: number) { truncations.push(paths.get(fd) ?? `fd:${fd}`); return fs.ftruncateSync(fd, length) },
-    } as typeof fs, before(step) { if (step.op === 'rename') renames.push(step.to!) } }).fs
+    } as typeof fs, beforeMetadata(step) {
+      if (step.op === 'open' && failRewrite() && step.path.endsWith('.tmp') && step.flags === 'wx') throw Object.assign(new Error('injected ENOSPC opening the repair rewrite'), { code: 'ENOSPC' })
+    }, before(step) { if (step.op === 'rename') renames.push(step.to!) } }).fs
     return { fs: seam, truncations, renames }
   }
   const quarantined = (key = 'alpha') => fs.readdirSync(join(dir, 'queue')).filter(name => name.startsWith(`${key}.unreadable-`))
@@ -2590,6 +2579,85 @@ describe('decided acceptance owns the persona writer turn', () => {
 })
 
 describe('writer turns that wait on the disk', () => {
+  test('b.x3e metadata: a held queue temp open lets the event loop turn and another persona accept durably', async () => {
+    const gate = heldStep(), entered = Promise.withResolvers<void>()
+    let armed = false, completed = false
+    const io = durableIo({ beforeMetadata(step) {
+      if (armed && step.op === 'open' && step.form === 'callback' && step.path.startsWith(`${queuePath(dir)}.`) && step.flags === 'wx') {
+        armed = false; entered.resolve(); return gate.promise
+      }
+    } })
+    const q = await open({ fs: io.fs })
+    expect(await q.accept('alpha', injectedInput())).toMatchObject({ status: 'accepted', seq: 1 })
+    await q.compact('alpha')
+    const image = fs.readFileSync(queuePath(dir))
+    armed = true
+    const rewriting = q.compact('alpha').then(() => { completed = true })
+    try {
+      expect(await Promise.race([entered.promise.then(() => 'held'), rewriting.then(() => 'completed')])).toBe('held')
+      await yieldToEventLoop()
+      expect(completed).toBe(false)
+      expect(fs.readFileSync(queuePath(dir))).toEqual(image)
+      expect(await q.accept('beta', injectedInput({ text: 'saved during temp open' }))).toMatchObject({ status: 'accepted', seq: 1 })
+      expect(readQueue(dir, 'beta')[0]).toMatchObject({ text: 'saved during temp open' })
+      expect(completed).toBe(false)
+    } finally { gate.release(); await rewriting }
+    expect(completed).toBe(true); expect(fs.readFileSync(queuePath(dir))).toEqual(image)
+    expect(q.openCount('alpha')).toBe(1); expect(q.openCount('beta')).toBe(1)
+    expect(io.paths.size).toBe(0)
+    expect(fs.readdirSync(join(dir, 'queue')).sort()).toEqual(['alpha.jsonl', 'beta.jsonl'])
+  })
+
+  test('b.x3e: queue compaction lets another persona save while a rewrite piece is still being written', async () => {
+    const h = holdFirstRewriteWrite(path => path.startsWith(`${queuePath(dir)}.`) && path.endsWith('.tmp'), { armed: false })
+    const q = await open({ fs: h.fs })
+    expect(await q.accept('alpha', injectedInput())).toMatchObject({ status: 'accepted', seq: 1 })
+    h.writes.length = 0; h.state.armed = true
+    const before = fs.readFileSync(queuePath(dir))
+    let completed = false
+    const rewriting = q.compact('alpha').then(() => { completed = true })
+    try {
+      await h.reached()
+      await yieldToEventLoop()
+      expect(h.writes[0]?.completed).toBe(false)
+      expect(completed).toBe(false)
+      expect(fs.readFileSync(queuePath(dir))).toEqual(before)
+      expect(await q.accept('beta', injectedInput({ text: 'saved during the rewrite write' })))
+        .toMatchObject({ status: 'accepted', seq: 1 })
+      expect(readQueue(dir, 'beta').filter(record => record.kind === 'accepted')).toHaveLength(1)
+      expect(h.writes).toHaveLength(1)
+      expect(h.writes[0]?.completed).toBe(false)
+      expect(completed).toBe(false)
+    } finally { h.gate.release(); await rewriting }
+    expect(h.writes[0]?.completed).toBe(true)
+    expect(q.openCount('alpha')).toBe(1)
+    expect(q.openCount('beta')).toBe(1)
+  })
+
+  test('b.x3e: queue compaction writes bounded pieces and preserves the exact image including its odd remainder', async () => {
+    const h = holdFirstRewriteWrite(path => path.startsWith(`${queuePath(dir)}.`) && path.endsWith('.tmp'), { armed: false })
+    const q = await open({ fs: h.fs })
+    const text = 'é🙂'.repeat(Math.ceil(2 * THREAD_MEMORY_REWRITE_FSYNC_BYTES / Buffer.byteLength('é🙂'))) + '-end'
+    expect(await q.accept('alpha', injectedInput({ text }))).toMatchObject({ status: 'accepted', seq: 1 })
+    await q.compact('alpha')
+    const image = fs.readFileSync(queuePath(dir))
+    expect(image.length).toBeGreaterThan(2 * THREAD_MEMORY_REWRITE_FSYNC_BYTES)
+    expect(image.length % THREAD_MEMORY_REWRITE_CHUNK_BYTES).not.toBe(0)
+    h.writes.length = 0; h.io.steps.length = 0
+    await q.compact('alpha')
+    expect(h.writes.map(write => write.requested)).toEqual(Array.from(
+      { length: Math.ceil(image.length / THREAD_MEMORY_REWRITE_CHUNK_BYTES) },
+      (_, i) => Math.min(THREAD_MEMORY_REWRITE_CHUNK_BYTES, image.length - i * THREAD_MEMORY_REWRITE_CHUNK_BYTES),
+    ))
+    expect(fs.readFileSync(queuePath(dir))).toEqual(image)
+    const temp = h.writes[0]!.path
+    expect(h.io.steps.map(step => [step.op, step.path])).toEqual([
+      ['fsync', temp], ['rename', temp], ['fsync', join(dir, 'queue')],
+    ]) // Queue chunking retains its final-only file-fsync cadence, even over two MiB.
+    expect(q.items('alpha')[0]?.accepted.text).toBe(text)
+    expect(fs.readdirSync(join(dir, 'queue'))).toEqual(['alpha.jsonl'])
+  })
+
   test('an accept stays unpublished and unanswered until its directory sync completes', async () => {
     const h = holdFirstSync(path => path === join(dir, 'queue'))
     const q = await open({ fs: h.io.fs })
@@ -2988,12 +3056,9 @@ describe('Memory Hold queue records', () => {
   }
   // Both readers compact at start. Reject only writes to inspect their loaded
   // state before compaction removes delivered items or rewrites released holds.
-  const readOnlyFs = { ...fs,
-    openSync(path: fs.PathLike, flags: fs.OpenMode, mode?: fs.Mode) {
-      if (typeof flags !== 'string' || /[wa+]/.test(flags)) throw new Error('read-only replay')
-      return fs.openSync(path, flags, mode)
-    },
-  } as typeof fs
+  const readOnlyFs = durableIo({ beforeMetadata(step) {
+    if (step.op === 'open' && (typeof step.flags !== 'string' || /[wa+]/.test(step.flags))) throw new Error('read-only replay')
+  } }).fs
 
   test.each([['memory', false], ['memory', true], ['post', false], ['post', true]] as const)('one accepting append protects an in-flight %s hold; store failure=%p', async (kind, fail) => {
     const clock = createFakeClock({ start: THREAD_TIME }), writes: Buffer[] = [], events: QueueEvent[] = []

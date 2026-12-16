@@ -560,12 +560,17 @@ export function completedAIReadback({ seq: ordinal, expected, journal, own, adap
 }
 
 if (import.meta.main) {
+  // real_wait_delivery retries receipt snapshots under its existing bounds.
+  const RECEIPTS_PENDING_EXIT = 75
+  class ReceiptsPending extends Error {}
   try {
     check(existsSync('/etc/cscb-ci-image'), 'AI readback requires the CI image')
     const [state, key, shim, root, expectedPath, ordinal, permissionCheck] = process.argv.slice(2)
     const adapters = await packedReceiptAdapters(), paths = transcriptFiles(root!)
     const all = readTranscripts(paths, adapters), journal = receiptJournal(state!, key!)
-    auditReceipts({ stateDir: state!, key: key!, shimLog: shim!, transcripts: paths }, all, adapters)
+    try {
+      auditReceipts({ stateDir: state!, key: key!, shimLog: shim!, transcripts: paths }, all, adapters)
+    } catch (error) { throw new ReceiptsPending(error instanceof Error ? error.message : 'receipt audit failed') }
     const log = readFileSync(join(state!, 'server.log'), 'utf8').split('\n')
     const own = personaTranscripts(key!, journal, log, all)
     const expected = JSON.parse(readFileSync(expectedPath!, 'utf8'))
@@ -580,6 +585,8 @@ if (import.meta.main) {
       trial: process.env.REAL_AGENT_TRIAL, case: expected.case, ...result }))
   } catch (error) {
     reportNativeShapeFailure(error, process.argv[2], process.env.REAL_AGENT_EVIDENCE_DIR, console.log)
-    console.error(error instanceof Error ? error.message : 'AI readback unavailable'); process.exitCode = 1
+    const pending = error instanceof ReceiptsPending
+    console.error((pending ? 'receipts pending: ' : '') + (error instanceof Error ? error.message : 'AI readback unavailable'))
+    process.exitCode = pending ? RECEIPTS_PENDING_EXIT : 1
   }
 }

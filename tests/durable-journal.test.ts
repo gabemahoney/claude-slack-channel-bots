@@ -7,7 +7,7 @@ import {
   type AppendRollback, type DurableAppendTiming,
 } from '../src/durable-journal.ts'
 import { THREAD_MEMORY_REWRITE_CHUNK_BYTES, THREAD_MEMORY_REWRITE_FSYNC_BYTES } from '../src/delivery-constants.ts'
-import { durableIo, heldStep, type DurableStepForm } from './test-helpers/durable-io.ts'
+import { durableIo, heldStep, type ByteWrite, type DurableStepForm } from './test-helpers/durable-io.ts'
 
 let root: string, dir: string, path: string
 beforeEach(() => {
@@ -19,21 +19,26 @@ afterEach(() => fs.rmSync(root, { recursive: true, force: true }))
 
 type Op = { step: string; path: string; flags?: fs.OpenMode; mode?: fs.Mode; length?: number; form?: DurableStepForm }
 /** Real scratch files, with faults before the chosen operation (close faults close first).
- * `sync` and `rename` are recorded in whichever form, callback or blocking, the journal used.
+ * Metadata, byte writes, fsync and rename record the form the journal used.
  * A `readFile` fault fails before any real call and names no syscall; `failReadAfterOpen`
  * opens the file for real, then fails with the given code and syscall. */
 function recordingFs() {
-  const ops: Op[] = [], paths = new Map<number, string>()
+  const ops: Op[] = []
   const errors = new Map<string, Error>()
   const control = {
     maxChunk: Infinity,
+    writeDispatchError: undefined as Error | undefined,
     stat: undefined as fs.Stats | undefined,
     fileStat: undefined as fs.Stats | undefined,
     failReadAfterOpen: undefined as { code: string; syscall: string } | undefined,
     fail: (_op: Op): boolean => false,
     before: (_op: Op): void => {},
-    /** A callback `sync` or `rename` waits for the returned promise. */
+    beforeWrite: (_write: ByteWrite): void => {},
+    afterWrite: (_write: ByteWrite, _written: number): void => {},
+    /** Any callback durability or metadata step waits for the returned promise. */
     hold: (_op: Op): Promise<void> | undefined => undefined,
+    /** Hold a successful metadata callback after the real filesystem effect. */
+    holdAfter: (_op: Op, _result: unknown): Promise<void> | undefined => undefined,
   }
   function record(op: Op) {
     ops.push(op)
@@ -44,31 +49,28 @@ function recordingFs() {
       throw error
     }
   }
-  const fdPath = (fd: number) => paths.get(fd)!
+  const fdPath = (fd: number) => io.paths.get(fd)!
   const base = { ...fs,
-    mkdirSync(p: fs.PathLike, options: fs.MakeDirectoryOptions) { record({ step: 'mkdir', path: String(p), mode: options.mode }); return fs.mkdirSync(p, options) },
-    statSync(p: fs.PathLike) { record({ step: 'stat', path: String(p) }); return control.stat ?? fs.statSync(p) },
+    statSync(p: fs.PathLike) { return control.stat ?? fs.statSync(p) },
+    stat(p: fs.PathLike, cb: (error: NodeJS.ErrnoException | null, stat?: fs.Stats) => void) {
+      if (control.stat) { queueMicrotask(() => cb(null, control.stat)); return }
+      fs.stat(p, cb)
+    },
     fstatSync(fd: number) { record({ step: 'fstat', path: fdPath(fd) }); return control.fileStat ?? fs.fstatSync(fd) },
-    chmodSync(p: fs.PathLike, mode: fs.Mode) { record({ step: 'chmod', path: String(p), mode }); fs.chmodSync(p, mode) },
-    openSync(p: fs.PathLike, flags: fs.OpenMode, mode?: fs.Mode) {
-      record({ step: 'open', path: String(p), flags, mode })
-      const fd = fs.openSync(p, flags, mode); paths.set(fd, String(p)); return fd
-    },
-    closeSync(fd: number) {
-      const p = fdPath(fd); fs.closeSync(fd); paths.delete(fd)
-      record({ step: 'close', path: p })
-    },
     writeSync(fd: number, bytes: Uint8Array, offset: number, length: number) {
-      record({ step: 'write', path: fdPath(fd), length })
       if (control.maxChunk <= 0) return control.maxChunk
       return fs.writeSync(fd, bytes, offset, Math.min(length, control.maxChunk))
+    },
+    write(fd: number, bytes: Uint8Array, offset: number, length: number, position: number | null, cb: (error: NodeJS.ErrnoException | null, written: number, bytes: Uint8Array) => void) {
+      if (control.writeDispatchError) throw control.writeDispatchError
+      if (control.maxChunk <= 0) { queueMicrotask(() => cb(null, control.maxChunk, bytes)); return }
+      fs.write(fd, bytes, offset, Math.min(length, control.maxChunk), position, cb)
     },
     readSync(fd: number, bytes: Uint8Array, offset: number, length: number, position: number) {
       record({ step: 'read', path: fdPath(fd), length }); return fs.readSync(fd, bytes, offset, length, position)
     },
     fchmodSync(fd: number, mode: fs.Mode) { record({ step: 'fchmod', path: fdPath(fd), mode }); fs.fchmodSync(fd, mode) },
     ftruncateSync(fd: number, length = 0) { record({ step: 'truncate', path: fdPath(fd), length }); fs.ftruncateSync(fd, length) },
-    unlinkSync(p: fs.PathLike) { record({ step: 'unlink', path: String(p) }); fs.unlinkSync(p) },
     readFileSync(p: fs.PathLike) {
       record({ step: 'readFile', path: String(p) })
       const failure = control.failReadAfterOpen
@@ -77,12 +79,23 @@ function recordingFs() {
       throw Object.assign(new Error(`${failure.code} injected ${failure.syscall}`), failure)
     },
   } as typeof fs
-  const io = durableIo({ base, before(step) {
+  const metadataOp = (step: { op: string; path: string; form: DurableStepForm; flags?: fs.OpenMode; mode?: fs.Mode }): Op =>
+    ({ step: step.op, path: step.path, form: step.form, flags: step.flags, mode: step.mode })
+  const io = durableIo({ base, beforeMetadata(step) {
+    if (step.op === 'close') return control.hold(metadataOp(step))
+    const op = metadataOp(step); record(op); return control.hold(op)
+  }, afterMetadata(step, result) {
+    if (step.op === 'close') record(metadataOp(step))
+    return control.holdAfter(metadataOp(step), result)
+  }, beforeWrite(write) {
+    record({ step: 'write', path: fdPath(write.fd), length: write.length, form: write.form })
+    control.beforeWrite(write)
+  }, afterWrite(write, written) { control.afterWrite(write, written) }, before(step) {
     const op: Op = { step: step.op === 'fsync' ? 'sync' : 'rename', path: step.path, form: step.form }
     record(op)
     return control.hold(op)
   } })
-  return { fs: io.fs, io, ops, paths, errors, control }
+  return { fs: io.fs, io, ops, paths: io.paths, errors, control }
 }
 function journal(seam: typeof fs = fs, directoryMode = 0o700, fileMode = 0o600) {
   return createDurableJournal({ dir, parentDir: root, directoryMode, fileMode, fs: seam })
@@ -105,15 +118,160 @@ test('compaction sync scope crosses no-op reconciliation and pauses only after r
   expect(events).toEqual([]) // an already-resolved promise is not a macrotask boundary
   const gate = Promise.withResolvers<void>()
   r.control.hold = op => op.step === 'sync' && op.path.endsWith('.tmp') ? gate.promise : undefined
-  r.control.before = op => { if (op.step === 'write') expect(events).toEqual([]) }
+  r.control.before = op => { if (op.step === 'write') expect(events).toEqual(['pause', 'resume', 'pause', 'resume', 'pause']) }
   const pending = j.rewrite(path, Buffer.from('new-image\n'), scope)
   expect(events).toEqual(['pause'])
+  await quiesce(r)
+  expect(events).toEqual(['pause', 'resume', 'pause', 'resume', 'pause', 'resume', 'pause'])
   expect(fs.existsSync(path)).toBe(false)
   gate.resolve(); await pending
-  expect(events).toEqual(['pause', 'resume', 'pause', 'resume', 'pause', 'resume'])
+  expect(events).toEqual(Array.from({ length: 10 }, () => ['pause', 'resume']).flat())
   expect(read().toString()).toBe('new-image\n')
   expect(durableSteps(r.ops).map(op => op.step)).toEqual(['sync', 'rename', 'sync'])
 })
+
+describe('rewrite metadata stays off the event loop', () => {
+  const metadata = new Set(['stat', 'mkdir', 'chmod', 'open', 'close', 'unlink'])
+  test.each((['queue rewrite', 'Thread Memory rewriteChunks'] as const).flatMap(form =>
+    (['cold', 'warm'] as const).map(ensure => [form, ensure] as const)))(
+    'b.x3e metadata: %s uses no Sync metadata on %s ensure', async (form, ensure) => {
+      const r = recordingFs(), j = journal(r.fs), image = Buffer.from('exact é🙂 image\n')
+      if (ensure === 'warm') await j.ensureDir()
+      r.ops.length = 0
+      r.control.before = op => {
+        if (metadata.has(op.step) && op.form === 'sync') throw new Error(`Sync rewrite metadata reached: ${op.step}`)
+      }
+      if (form === 'queue rewrite') await j.rewrite(path, image)
+      else await j.rewriteChunks(path, [image.subarray(0, 3), image.subarray(3)])
+      const operations = r.ops.filter(op => metadata.has(op.step))
+      expect(operations.length).toBeGreaterThan(0)
+      expect(operations.filter(op => op.form !== 'callback')).toEqual([])
+      expect(operations.map(op => op.step)).toEqual(ensure === 'cold'
+        ? ['mkdir', 'stat', 'chmod', 'open', 'close', 'open', 'close', 'open', 'close', 'unlink']
+        : ['stat', 'open', 'close', 'open', 'close', 'unlink'])
+      expect(read()).toEqual(image); expect(r.paths.size).toBe(0)
+      expect(fs.readdirSync(dir)).toEqual(['alpha.jsonl'])
+    },
+  )
+
+  test.each(['promise append', 'blocking append'] as const)('%s keeps its cold and warm metadata synchronous', async form => {
+    const r = recordingFs(), j = journal(r.fs), bytes = Buffer.from('saved\n')
+    r.control.before = op => {
+      if (metadata.has(op.step) && op.form === 'callback') throw new Error(`Append metadata changed form: ${op.step}`)
+    }
+    const append = () => form === 'promise append' ? j.durableAppend(path, bytes) : j.durableAppendSync(path, bytes)
+    await append()
+    const cold = r.ops.filter(op => metadata.has(op.step))
+    expect(cold.map(op => op.step)).toEqual(['mkdir', 'stat', 'chmod', 'open', 'close', 'open', 'open', 'close', 'close'])
+    expect(cold.every(op => op.form === 'sync')).toBe(true)
+    r.ops.length = 0
+    await append()
+    expect(r.ops.filter(op => metadata.has(op.step)).map(op => [op.step, op.form])).toEqual([
+      ['stat', 'sync'], ['open', 'sync'], ['close', 'sync'],
+    ])
+    expect(read()).toEqual(Buffer.concat([bytes, bytes])); expect(r.paths.size).toBe(0)
+  })
+
+  test.each(['mkdir', 'stat', 'chmod', 'open', 'close'] as const)(
+    'cold rewrite metadata %s failures preserve the original error and bytes and retry without leaks', async failure => {
+      const r = recordingFs(), j = journal(r.fs), old = Buffer.from('old\n'), image = Buffer.from('new\n')
+      seed(old)
+      r.control.fail = op => op.form === 'callback' && op.step === failure && op.path === (failure === 'open' || failure === 'close' ? root : dir)
+      let caught: unknown
+      try { await j.rewrite(path, image) } catch (error) { caught = error }
+      expect(caught).toBeDefined(); expect(caught).toBe(r.errors.get(failure))
+      expect(r.ops.filter(op => op.step === failure && op.form === 'callback')).toHaveLength(1)
+      expect(read()).toEqual(old); expect(r.paths.size).toBe(0); expect(r.io.busy()).toBe(false)
+      expect(fs.readdirSync(dir)).toEqual(['alpha.jsonl'])
+      r.control.fail = () => false
+      await j.rewrite(path, image)
+      expect(read()).toEqual(image); expect(r.paths.size).toBe(0)
+    },
+  )
+
+  test.each(['stat', 'open', 'close', 'unlink'] as const)(
+    'b.x3e metadata: a held callback %s leaves the loop and another journal free, and completion waits for it', async boundary => {
+      const r = recordingFs(), j = journal(r.fs), old = Buffer.from('old\n'), image = Buffer.from('new\n')
+      await j.durableAppend(path, old); r.ops.length = 0
+      const gate = heldStep(), entered = Promise.withResolvers<void>()
+      let armed = true, completed = false
+      r.control.hold = op => {
+        if (!armed || op.form !== 'callback' || op.step !== boundary ||
+          (boundary !== 'stat' && !op.path.endsWith('.tmp'))) return
+        armed = false; entered.resolve(); return gate.promise
+      }
+      const rewriting = j.rewrite(path, image).then(() => { completed = true })
+      try {
+        expect(await Promise.race([entered.promise.then(() => 'held'), rewriting.then(() => 'completed')])).toBe('held')
+        await yieldToEventLoop()
+        expect(completed).toBe(false)
+        expect(read()).toEqual(boundary === 'unlink' ? image : old)
+        const peer = join(dir, 'beta.jsonl')
+        await j.durableAppend(peer, Buffer.from('peer saved\n'))
+        expect(fs.readFileSync(peer)).toEqual(Buffer.from('peer saved\n'))
+        expect(completed).toBe(false)
+      } finally { gate.release(); await rewriting }
+      expect(completed).toBe(true); expect(read()).toEqual(image); expect(r.paths.size).toBe(0)
+    },
+  )
+})
+
+test.each(['cleared', 'superseded'] as const)(
+  'CR3-1: a %s directory cache during warm stat takes normal ensure and preserves all three journals', async mode => {
+    const r = recordingFs(), j = journal(r.fs)
+    const alphaPath = path, betaPath = join(dir, 'beta.jsonl'), gammaPath = join(dir, 'gamma.jsonl')
+    const alphaImage = Buffer.from('alpha\n'), betaImage = Buffer.from('beta\n'), gammaImage = Buffer.from('gamma\n')
+    const mkdir = { ...heldStep(), reached: Promise.withResolvers<void>() }
+    const gammaStat = { ...heldStep(), reached: Promise.withResolvers<void>() }
+    const alphaStat = { ...heldStep(), reached: Promise.withResolvers<void>() }
+    let mkdirCalls = 0, statCalls = 0, alphaCompleted = false
+    r.control.holdAfter = (op, result) => {
+      if (op.form !== 'callback') return
+      if (op.step === 'mkdir' && ++mkdirCalls === 1) {
+        expect(result).toBe(dir) // The real cold mkdir created the directory, but alpha has not received that result.
+        expect(fs.statSync(dir).isDirectory()).toBe(true)
+        mkdir.reached.resolve(); return mkdir.promise
+      }
+      if (op.step === 'stat') {
+        expect((result as fs.Stats).isDirectory()).toBe(true)
+        const gate = ++statCalls === 1 ? gammaStat : statCalls === 2 ? alphaStat : undefined
+        if (gate) { gate.reached.resolve(); return gate.promise }
+      }
+    }
+    const alpha = j.rewrite(alphaPath, alphaImage).then(() => { alphaCompleted = true })
+    alpha.catch(() => {})
+    let gamma: Promise<void> | undefined
+    try {
+      await mkdir.reached.promise
+      expect(alphaCompleted).toBe(false)
+      expect(r.io.busy()).toBe(false) // A completed native call with held callback delivery is not runnable I/O.
+      await j.durableAppend(betaPath, betaImage)
+      expect(fs.readFileSync(betaPath)).toEqual(betaImage)
+      gamma = j.rewrite(gammaPath, gammaImage); gamma.catch(() => {})
+      await gammaStat.reached.promise // Gamma observed beta's published cache and completed its warm native stat.
+      expect(statCalls).toBe(1); expect(mkdirCalls).toBe(1)
+      mkdir.release() // Alpha receives the non-undefined creation result and invalidates beta's cache.
+      await alphaStat.reached.promise
+      expect(alphaCompleted).toBe(false); expect(statCalls).toBe(2); expect(mkdirCalls).toBe(1)
+      if (mode === 'superseded') { alphaStat.release(); await alpha; expect(alphaCompleted).toBe(true) }
+      gammaStat.release()
+      await gamma
+      expect(fs.readFileSync(gammaPath)).toEqual(gammaImage)
+      expect(mkdirCalls).toBe(2) // Gamma must take normal ensure after either clearing or replacement of its witness.
+      expect(statCalls).toBe(3)
+      if (mode === 'cleared') { expect(alphaCompleted).toBe(false); alphaStat.release() }
+      await alpha
+      expect(fs.readFileSync(alphaPath)).toEqual(alphaImage)
+      expect(fs.readFileSync(betaPath)).toEqual(betaImage)
+      expect(fs.readFileSync(gammaPath)).toEqual(gammaImage)
+      expect(fs.readdirSync(dir).sort()).toEqual(['alpha.jsonl', 'beta.jsonl', 'gamma.jsonl'])
+      expect(r.paths.size).toBe(0); expect(r.io.busy()).toBe(false); expect(r.io.held()).toBe(0)
+    } finally {
+      mkdir.release(); gammaStat.release(); alphaStat.release()
+      await Promise.allSettled([alpha, gamma])
+    }
+  },
+)
 
 describe('directory durability and modes', () => {
   test.each(['async', 'sync'] as const)('%s appends set mode once per journal file, reopen and replacement', async form => {
@@ -655,14 +813,15 @@ describe('whole-file rewrite', () => {
   test.each([Infinity, 2])('SR-9.11: chunked image writes yield between bounded contiguous slices, including odd remainder and short writes (%s)', async maxWrite => {
     const r = recordingFs(), chunk = 7, image = Buffer.from('é🙂-odd-image-end!\n')
     r.control.maxChunk = maxWrite
-    const writes: Array<{ start: number; requested: number; bytes: Buffer }> = [], turns: number[] = []
+    const writes: Array<{ start: number; requested: number; offset: number; bytes: Buffer }> = [], turns: number[] = []
     let turn = 0
-    const seam = { ...r.fs, writeSync(fd: number, bytes: Uint8Array, offset: number, length: number) {
-      const start = fs.fstatSync(fd).size, n = r.fs.writeSync(fd, bytes, offset, length)
-      writes.push({ start, requested: length, bytes: Buffer.from(bytes.subarray(offset, offset + n)) }); turns.push(turn)
+    let start = 0
+    r.control.beforeWrite = write => { start = fs.fstatSync(write.fd).size }
+    r.control.afterWrite = ({ bytes, offset, length }, n) => {
+      writes.push({ start, requested: length, offset, bytes: Buffer.from(bytes.subarray(offset, offset + n)) }); turns.push(turn)
       setImmediate(() => { turn++ })
-      return n
-    } } as typeof fs
+    }
+    const seam = r.fs
     const j = createDurableJournal({ dir, parentDir: root, directoryMode: 0o700, fileMode: 0o600, fs: seam, rewriteChunkBytes: chunk })
     seed('previous image\n'); await j.ensureDir(); r.ops.length = 0
     const pending = j.rewrite(path, image)
@@ -678,14 +837,18 @@ describe('whole-file rewrite', () => {
     }
     expect(covered).toBe(image.length)
     expect(Buffer.concat(writes.map(w => w.bytes)).equals(image)).toBe(true)
-    const expectedLengths: number[] = []
+    const expectedLengths: number[] = [], expectedOffsets: number[] = []
     for (let offset = 0; offset < image.length; offset += chunk) {
-      for (let left = Math.min(chunk, image.length - offset); left > 0; left -= Math.min(left, maxWrite)) expectedLengths.push(left)
+      const size = Math.min(chunk, image.length - offset)
+      for (let left = size; left > 0; left -= Math.min(left, maxWrite)) { expectedLengths.push(left); expectedOffsets.push(size - left) }
     }
     expect(writes.map(w => w.requested)).toEqual(expectedLengths)
+    expect(writes.map(w => w.offset)).toEqual(expectedOffsets)
+    expect(r.ops.filter(op => op.step === 'write').every(op => op.form === 'callback')).toBe(true)
     for (let i = 1; i < writes.length; i++) {
       if (writes[i]!.start % chunk === 0) expect(turns[i]!).toBeGreaterThan(turns[i - 1]!)
-      else expect(turns[i]).toBe(turns[i - 1])
+      // Short retries await real callbacks and may span turns within a piece;
+      // their exact suffix offsets and request lengths are checked above.
     }
     expect(read()).toEqual(image)
     const temp = r.ops.find(op => op.step === 'open' && op.flags === 'wx')!.path
@@ -699,7 +862,27 @@ describe('whole-file rewrite', () => {
     expect(read()).toEqual(Buffer.concat([image, image]))
   })
 
-  test('SR-9.11: a journal without rewriteChunkBytes retains the queue whole-image write', async () => {
+  test.each(['zero', 'negative', 'dispatch throw'] as const)('a rewrite %s write result preserves the original journal, cleans up and retries', async failure => {
+    const r = recordingFs(), j = journal(r.fs), old = Buffer.from('old\n'), image = Buffer.from('replacement\n')
+    await j.durableAppend(path, old); r.ops.length = 0
+    const injected = new Error('EIO injected write dispatch')
+    if (failure === 'dispatch throw') r.control.writeDispatchError = injected
+    else r.control.maxChunk = failure === 'zero' ? 0 : -1
+    let caught: unknown
+    try { await j.rewrite(path, image) } catch (error) { caught = error }
+    if (failure === 'dispatch throw') expect(caught).toBe(injected)
+    else expect(caught).toMatchObject({ message: 'Short queue write' })
+    expect(r.ops.filter(op => op.step === 'write').map(op => op.form)).toEqual(['callback'])
+    expect(read()).toEqual(old)
+    expect(r.paths.size).toBe(0); expect(r.io.busy()).toBe(false)
+    expect(fs.readdirSync(dir)).toEqual(['alpha.jsonl'])
+    r.control.writeDispatchError = undefined; r.control.maxChunk = Infinity
+    await j.rewrite(path, image)
+    expect(read()).toEqual(image)
+    expect(r.paths.size).toBe(0); expect(fs.readdirSync(dir)).toEqual(['alpha.jsonl'])
+  })
+
+  test('SR-9.11: a journal without rewriteChunkBytes retains an unchunked whole-image write', async () => {
     const r = recordingFs(), j = journal(r.fs), image = Buffer.from('a whole queue image\né🙂\n')
     await j.ensureDir(); r.ops.length = 0
     await j.rewrite(path, image)
@@ -752,6 +935,7 @@ describe('whole-file rewrite', () => {
         return op.step === step && (target === 'temp' ? temp : op.path === dir)
       }
       await expect(j.rewrite(path, next)).rejects.toThrow('EIO injected')
+      if (failure === 'partial-write') expect(r.ops.filter(op => op.step === 'write' && op.path.endsWith('.tmp')).map(op => op.form)).toEqual(['callback', 'callback'])
       expect(read()).toEqual(failure.endsWith('-directory') ? next : old)
       expect(fs.readdirSync(dir)).toEqual(['alpha.jsonl'])
       expect(r.paths.size).toBe(0)
@@ -770,10 +954,10 @@ describe('chunk-list rewrite', () => {
   const pieceSize = 7
   async function capture(rewriteChunkBytes?: number) {
     const r = recordingFs(), writes: Array<{ bytes: Uint8Array; offset: number; length: number }> = []
-    const seam = { ...r.fs, writeSync(fd: number, bytes: Uint8Array, offset: number, length: number) {
+    r.control.beforeWrite = ({ bytes, offset, length }) => {
       writes.push({ bytes, offset, length })
-      return r.fs.writeSync(fd, bytes, offset, length)
-    } } as typeof fs
+    }
+    const seam = r.fs
     const j = createDurableJournal({ dir, parentDir: root, directoryMode: 0o700, fileMode: 0o600, fs: seam, rewriteChunkBytes })
     await j.ensureDir(); r.ops.length = 0
     return { r, j, writes }
@@ -866,6 +1050,52 @@ describe('chunk-list rewrite', () => {
     } finally { for (const gate of gates) gate.release(); await rewriting }
   })
 
+  test('a supplied rewrite pacer runs after each inter-piece turn and blocks the next write until released', async () => {
+    const { r, j, writes } = await capture(pieceSize), image = Buffer.alloc(3 * pieceSize, 97)
+    seed('original\n')
+    const gates = Array.from({ length: 2 }, () => ({ ...heldStep(), entered: Promise.withResolvers<void>() }))
+    let turns = 0, paced = 0
+    r.control.afterWrite = () => { setImmediate(() => { turns++ }) }
+    const rewriting = j.rewriteChunks(path, [image], undefined, () => {
+      expect(turns).toBeGreaterThan(paced)
+      const gate = gates[paced++]!; gate.entered.resolve(); return gate.promise
+    })
+    try {
+      for (const [i, gate] of gates.entries()) {
+        expect(await Promise.race([gate.entered.promise.then(() => 'paced'), rewriting.then(() => 'completed')])).toBe('paced')
+        expect(writes).toHaveLength(i + 1)
+        expect(read()).toEqual(Buffer.from('original\n'))
+        const trace = rewriteTrace(r.ops)
+        await yieldToEventLoop(); await r.io.idle()
+        expect(rewriteTrace(r.ops)).toEqual(trace)
+        expect(writes).toHaveLength(i + 1)
+        gate.release()
+      }
+      await rewriting
+      expect(paced).toBe(2); expect(writes).toHaveLength(3); expect(read()).toEqual(image)
+      expect(rewriteTrace(r.ops)).toEqual(['open:temp', ...Array(3).fill('write:temp'), 'sync:temp', 'close:temp',
+        'rename:temp', 'open:directory', 'sync:directory', 'close:directory', 'unlink:temp'])
+      expect(r.paths.size).toBe(0)
+    } finally { for (const gate of gates) gate.release(); await rewriting }
+  })
+
+  test('a rejected rewrite pacer preserves the original error and image, closes and removes its temp, and permits retry', async () => {
+    const { r, j, writes } = await capture(pieceSize), image = Buffer.alloc(3 * pieceSize, 98), old = Buffer.from('original\n')
+    seed(old)
+    const error = new Error('fixture pacing refused')
+    let calls = 0, caught: unknown
+    try { await j.rewriteChunks(path, [image], undefined, () => { calls++; return Promise.reject(error) }) }
+    catch (failure) { caught = failure }
+    expect(caught).toBe(error); expect(calls).toBe(1); expect(writes).toHaveLength(1)
+    expect(read()).toEqual(old)
+    expect(rewriteTrace(r.ops)).toEqual(['open:temp', 'write:temp', 'close:temp', 'unlink:temp'])
+    expect(r.paths.size).toBe(0); expect(r.io.busy()).toBe(false)
+    expect(fs.readdirSync(dir)).toEqual(['alpha.jsonl'])
+    await j.rewriteChunks(path, [image])
+    expect(read()).toEqual(image); expect(r.paths.size).toBe(0)
+    expect(fs.readdirSync(dir)).toEqual(['alpha.jsonl'])
+  })
+
   test.each([
     ['aligned boundaries', [7, 7, 7]],
     ['one crossed boundary', [4, 10, 6]],
@@ -938,6 +1168,7 @@ describe('chunk-list rewrite', () => {
       expect(caught).toBeDefined()
       expect(caught).toBe(r.errors.get(failure))
       expect(caught).toMatchObject({ code: 'EIO', message: `EIO injected ${failure}` })
+      if (failure === 'write') expect(r.ops.filter(op => op.step === 'write' && op.path.endsWith('.tmp')).map(op => op.form)).toEqual(['callback', 'callback'])
       const writeCount = failure === 'write' ? 2 : Math.ceil(image.length / pieceSize)
       const expected = ['open:temp', ...Array(writeCount).fill('write:temp'),
         ...(failure === 'write' ? [] : ['sync:temp']), 'close:temp',
@@ -953,7 +1184,7 @@ describe('chunk-list rewrite', () => {
     expect(traces[1]).toEqual(traces[0])
   })
 
-  test.each([23, 2.5 * syncInterval])('rewrite without rewriteChunkBytes borrows its whole input without copying or yielding (%i bytes)', async length => {
+  test.each([23, 2.5 * syncInterval])('rewrite without rewriteChunkBytes borrows its whole input without copying or inter-piece yields (%i bytes)', async length => {
     const { r, j, writes } = await capture()
     const image = new Uint8Array(new ArrayBuffer(length + 8), 3, length)
     image.set(Buffer.from('a whole queue image\n'))
@@ -976,7 +1207,7 @@ describe('chunk-list rewrite', () => {
 })
 
 describe('disk waits run on the I/O pool; only read-time quarantine blocks', () => {
-  test('every promise operation waits only through callback fsync and rename; the blocking append runs the same steps through the Sync forms', async () => {
+  test('promise rewrites wait through callback writes, fsync and rename; the blocking append uses the Sync forms', async () => {
     const r = recordingFs(), j = journal(r.fs), rollback: AppendRollback = {}
     seed('old\n')
     r.control.fail = op => op.path === path && (op.step === 'sync' || op.step === 'truncate')
@@ -990,6 +1221,7 @@ describe('disk waits run on the I/O pool; only read-time quarantine blocks', () 
     await j.ensureDir()
     expect(durableSteps(r.ops).length).toBeGreaterThan(0)
     expect(durableSteps(r.ops).filter(op => op.form !== 'callback')).toEqual([])
+    expect(r.ops.filter(op => op.step === 'write' && op.path.endsWith('.tmp')).map(op => op.form)).toEqual(['callback'])
     // A fresh journal: the blocking form's steps, path for path, match the callback form's,
     // the first append syncing the directory and the next only the file.
     const asyncRun = recordingFs()

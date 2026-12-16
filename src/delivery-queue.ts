@@ -7,6 +7,7 @@ import { randomUUID } from 'node:crypto'
 import { durableWriteFileSync, DurableWriteUnsyncedError } from './atomic-write.ts'
 import { PERSONA_KEY_RE } from './persona-identity.ts'
 import { cloneJournalData, createDurableJournal, splitJournalLines, type AppendRollback } from './durable-journal.ts'
+import { THREAD_MEMORY_REWRITE_CHUNK_BYTES } from './delivery-constants.ts'
 import type { ChannelStamp } from './shared-channels.ts'
 import type { ChannelMode } from './config.ts'
 
@@ -587,7 +588,8 @@ export function createDeliveryQueue(options: DeliveryQueueOptions): ReplyReminde
   const monotonicNow = options.monotonicNow ?? (() => performance.now())
   let measureTimings = options.measureTimings === true
   const dir = join(options.stateDir, 'queue')
-  const { ensureDir, durableAppend, reconcileRollback, rewrite, read, opened } = createDurableJournal({ dir, parentDir: options.stateDir, directoryMode: QUEUE_DIRECTORY_MODE, fileMode: QUEUE_FILE_MODE, fs })
+  const { ensureDir, durableAppend, reconcileRollback, rewrite, read, opened } = createDurableJournal({ dir, parentDir: options.stateDir, directoryMode: QUEUE_DIRECTORY_MODE, fileMode: QUEUE_FILE_MODE, fs,
+    rewriteChunkBytes: THREAD_MEMORY_REWRITE_CHUNK_BYTES, rewritePeriodicFsync: false })
   const journals = new Map<string, Journal>()
   const pendingLoadedAfterStart = new Set<string>()
   // Items and hold entries are replaced on changes, including rebuilds. Weak

@@ -22,11 +22,15 @@
 import { testSyncWorkStart, testSyncWorkEnd } from './test-stall-attribution.ts'
 import { randomBytes } from 'node:crypto'
 import {
+  close,
   closeSync,
   fsyncSync,
+  open,
   openSync,
   renameSync,
   rmSync,
+  stat,
+  unlink,
   unlinkSync,
   writeFileSync,
   writeSync,
@@ -64,6 +68,12 @@ export function atomicWriteFileSync(path: string, contents: string): void {
  * when tests run as root).
  */
 export interface DurableWriteFs {
+  /** Callback metadata for asynchronous writers. Blocking-only providers can
+   * omit these; the synchronous primitives below never call them. */
+  open?: typeof open
+  close?: typeof close
+  unlink?: typeof unlink
+  stat?: typeof stat
   /** Open `path` with `flags` (`'wx'` for the temporary file, `'r'` for the directory). */
   openSync(path: string, flags: string): number
   /** Write from `buffer[offset, offset + length)`; returns the bytes written. */
@@ -76,6 +86,7 @@ export interface DurableWriteFs {
 
 /** The real `node:fs` calls, looked up at call time. */
 const NODE_DURABLE_WRITE_FS: DurableWriteFs = {
+  open, close, unlink, stat,
   openSync: (path, flags) => openSync(path, flags),
   writeSync: (fd, buffer, offset, length) => writeSync(fd, buffer, offset, length),
   fsyncSync: (fd) => fsyncSync(fd),

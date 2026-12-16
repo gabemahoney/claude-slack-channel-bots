@@ -54,10 +54,11 @@ Argument rules:
 
 For the full check on this shared development box, use the
 [scheduler lanes kit](../../../docker/README.md#the-scheduler-lanes-lane-2b-and-the-heavy-run)
-for the 17 bursts and 58 heavy Claude invocations, and its separate operator
-entry for test-41 and the 15 heavy Codex trials on gmahoney-collab1. No login
+for one exclusive 5-CPU timing batch (test-1, 17 bursts ascending, test-31
+last) and 58 heavy Claude invocations, and its separate operator
+entry for test-41 and the 15 heavy Codex trials on gmahoney-test2. No login
 leaves its owning host, and no Codex work goes to the scheduler. The ordinary
-`/ci` runner below remains the unchanged local reference on collab1.
+`/ci` runner below remains the unchanged local reference on gmahoney-test2.
 
 ### Testing a candidate agent-director dist
 
@@ -133,14 +134,18 @@ Recheck the current script listing and runner driver classification, then
 resolve transitive prerequisites before launching:
 
 - **Scheduler:** ordinary no-model lane 1, native Claude/package-install lane
-  2a, and exclusive test-31 keep their separate jobs. Use `sched-lanes` for
-  the 17 bursts and three heavy Claude jobs, retaining the committed caps.
+  2a keep their separate jobs. Leads run scheduler bursts only through
+  `sched-lanes` (the AD gate kit for AD release gates): one exclusive 5-CPU
+  batch, test-1 then 17 bursts ascending and test-31 last, plus three heavy
+  Claude jobs. No ad hoc/shared burst submissions or separate ACK job;
+  retain the committed caps and 3,000 ms ACK limit.
 - **Collab1:** the operator entry runs test-41 and the 15 heavy Codex trials
   in local disposable containers, with that VM's own login. The main driver
   reads the returned evidence and never uses SSH. A missing collab1 result
   fails the combined verdict. No login goes to a scheduler or leaves its
   host. This selection needs no Claude key; the remote helper refuses any
-  Claude environment variable or `GH_TOKEN`, and forwards none.
+  Claude environment variable or exact `GH_TOKEN`. Other `GH_TOKEN`-prefixed
+  variables are omitted from its child environments; the transport forwards none.
 
 Every workload must appear in exactly one lane; test-1 is mandatory bootstrap
 repeated in every shard/invocation. If prerequisite closure crosses lanes,

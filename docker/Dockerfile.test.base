@@ -2,8 +2,8 @@
 #
 # Source-independent layers shared by the /ci image (docker/Dockerfile.test)
 # and the /ci-live image (docker/Dockerfile.live). From the repo build context
-# it reads docker/ad-client-check.sh and the native agent installers (no
-# package.json). Built once
+# it reads docker/ubuntu-apt-install.sh, docker/ad-client-check.sh and the
+# native agent installers (no package.json). Built once
 # per host by the base-build step, scripts/ci-base-build.sh:
 #
 #   docker build --network=host --secret id=gh_token,env=GH_TOKEN \
@@ -83,7 +83,8 @@ ENV DEBIAN_FRONTEND=noninteractive
 # real bots through it). sqlite3: the harness's store edits and reads.
 # file: install.sh's pre-flight. The marker /etc/cscb-ci-image is written in
 # this layer.
-RUN apt-get update && apt-get install -y \
+COPY docker/ubuntu-apt-install.sh /opt/cscb-ci/ubuntu-apt-install.sh
+RUN bash /opt/cscb-ci/ubuntu-apt-install.sh install \
     curl \
     git \
     gosu \
@@ -104,8 +105,7 @@ RUN apt-get update && apt-get install -y \
 RUN curl -fsSL https://bun.sh/install | bash && cp /root/.bun/bin/bun /usr/local/bin/bun
 
 # Node 20 — daemon-under-test runs on Node.
-RUN curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
-    && apt-get install -y nodejs \
+RUN bash /opt/cscb-ci/ubuntu-apt-install.sh nodesource-20 \
     && rm -rf /var/lib/apt/lists/*
 
 # Cozempic — Test 3 probes for it on PATH.

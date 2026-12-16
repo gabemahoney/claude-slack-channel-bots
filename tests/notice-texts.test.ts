@@ -135,6 +135,7 @@ import {
   teardownErrorReportOf,
   teardownFailureLine,
 } from '../src/cli-teardown.ts'
+import { resumeOutcomeUnobservedNoticeText } from '../src/conflict-latch.ts'
 import { DELIVERY_STUCK_AFTER_MS, THREAD_MEMORY_NOTICE_MAX_CHARS } from '../src/delivery-constants.ts'
 import {
   buildDeliveryStuckNotice,
@@ -702,7 +703,10 @@ function unusableNameEntries(): NoticeEntry[] {
 
 /** the launch-start-not-recorded post. */
 function launchStartEntries(): NoticeEntry[] {
-  return [entry("launch-start-missing", 'launchStartNotRecordedNoticeText', 'the post', () => launchStartNotRecordedNoticeText(KEY))]
+  return [
+    entry("launch-start-missing", 'launchStartNotRecordedNoticeText', 'the post', () => launchStartNotRecordedNoticeText(KEY)),
+    entry('common', resumeOutcomeUnobservedNoticeText.name, 'uncertain resumed outcome', resumeOutcomeUnobservedNoticeText),
+  ]
 }
 
 /** the re-bound socket's `tmux-unavailable` onset and its (existing) all-clear. */
@@ -1346,6 +1350,7 @@ const GUARDED_IDS = ['common', 'routing', 'teardown', 'conflict', 'latch-recover
 const NAMED_SLACK_NOTICES: readonly string[] = Object.freeze([
   stuckLaunchRelaunchingText.name,
   stuckLaunchHeldText.name,
+  resumeOutcomeUnobservedNoticeText.name,
   'buildCoveredReconnectRefusedNotice',
   buildWedgeWarningText.name,
   'ONSET_TEMPLATES',

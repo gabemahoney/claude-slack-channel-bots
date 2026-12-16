@@ -10,7 +10,8 @@ cache as a separate image and don't get invalidated on every CSCB source edit.
   layers (apt deps incl. tmux, bun, nodejs, cozempic, agent-director and native
   Claude/Codex versions). Built lazily once per host. No checkout source
   inside; published CSCB tarballs are fixtures. From the repo build context
-  it reads `docker/ad-client-check.sh`, `docker/install-real-agents.sh` and
+  it reads `docker/ubuntu-apt-install.sh`, `docker/ad-client-check.sh`,
+  `docker/install-real-agents.sh` and
   `docker/install-real-codex.sh`, and no `package.json`. What it holds is in
   [What the base holds](#what-the-base-holds).
 - **The run's test image** (built from `docker/Dockerfile.test`,
@@ -94,6 +95,91 @@ the base build by hand (e.g. the cold-cache path below), pass
 `--network=host` too if you hit a fetch failure, and always the token secret
 and the build context below.
 
+## Bounded Ubuntu apt builds
+
+`docker/ubuntu-apt-install.sh` is the shared build helper, copied to
+`/opt/cscb-ci/ubuntu-apt-install.sh`. Invoke it with Bash:
+
+```sh
+bash /opt/cscb-ci/ubuntu-apt-install.sh install [--no-install-recommends] PACKAGE...
+bash /opt/cscb-ci/ubuntu-apt-install.sh nodesource-20
+```
+
+`install` refreshes indexes and installs the requested packages. Each
+`nodesource-20` attempt first runs `dpkg --configure -a`, then the upstream
+NodeSource 20 setup pipeline, sharing the bounded setup phase. It then clears
+setup indexes, runs the bounded update, and runs install-phase dpkg recovery
+before installing `nodejs`.
+
+The helper accepts Ubuntu's `VERSION_CODENAME`, writes
+`mirror+file:/etc/apt/mirrors/ubuntu.list` sources for the base, updates and
+security suites, and replaces stock Ubuntu sources while preserving other
+third-party source files.
+
+The default mirror order is `http://mirrors.mit.edu/ubuntu`,
+`http://mirrors.edge.kernel.org/ubuntu`, then `http://archive.ubuntu.com/ubuntu`.
+
+Each attempt lists all mirrors with priorities 1 through N, lowest first.
+APT falls through per file on errors or inactivity; if a phase fails or
+reaches its wall limit, the next attempt rotates the entire order left once
+and clears indexes. Attempts equal the number of mirrors; the first success
+ends the loop.
+
+APT retries are zero, HTTP and HTTPS inactivity limits are 10 s, and
+`Dpkg::Use-Pty` is zero. Every install first runs `dpkg --configure -a` to
+resume interrupted work; recovery and install share one wall limit. Both the
+setup and install recovery shells ignore TERM, with KILL after the five-second
+grace if needed.
+
+Dockerfiles retain responsibility for final index cleanup.
+
+| Override | Default | Meaning |
+|---|---|---|
+| `CSCB_APT_MIRRORS` | The three URLs above | Single line of HTTP(S) mirrors separated by spaces/tabs, in initial priority order |
+| `CSCB_APT_UPDATE_SECONDS` | `30` | Update wall limit (U), using `apt-get --error-on=any update` |
+| `CSCB_APT_INSTALL_SECONDS` | `90` | Dpkg recovery plus install wall limit (I) |
+| `CSCB_APT_SETUP_SECONDS` | `45` | Dpkg recovery plus NodeSource setup pipeline wall limit (S), including its apt work |
+| `CSCB_APT_HTTP_SECONDS` | `10` | HTTP/HTTPS inactivity limit |
+| `CSCB_APT_ROOT` | `/` | Absolute source/config/list root for isolated fixtures; does not chroot apt |
+
+All four bounds must be positive integer seconds without a suffix (for example,
+`30`, not `30s`, `0` or `1.5`).
+
+Each network-bearing phase uses `timeout -k 5s`. With three mirrors, the
+conservative bounds including kill grace are `3 × (30+5+90+5) = 390 s` for
+packages and `3 × (45+5+30+5+90+5) = 540 s` for NodeSource: **930 s (15m30s)**
+across the base's two apt steps, leaving room within the scheduler's 30-minute
+build cap for other steps. Overrides change these totals.
+
+These limits use the job-scheduler README's “Bounded apt in job builds”
+mechanism with measured CSCB budgets. Measurement job
+`j20261214185902-31ee67` had good-mirror updates at most 6.4 s, base installs
+at most 19 s, NodeSource setup at most 19.3 s and nodejs download at most
+40.2 s. The recipe's 120/300 s limits alone allow 21.5 minutes per apt step,
+which would exceed the build cap across these two steps.
+
+The ordinary base build reads the helper from the repository context.
+Sched-lanes stages the archived helper into lane/heavy and Collab1 base
+contexts only when that archived Dockerfile has its canonical COPY; a missing
+or linked requested helper fails preparation. Historical commits without that
+COPY keep their original recipe.
+
+The AD gate stages the current kit's helper at the context root and includes
+it in stale-context and kit-provenance checks; all generated Dockerfiles
+remain compatible with the classic builder. The TLA job image still uses its
+existing apt recipe (follow-up b.4ix).
+
+`CSCB-APT` diagnostics name `attempt`, its priority-1 `mirror`, and `phase`
+(`setup`, `update`, `install`); each attempt's first line adds `order=`.
+The mirror field is the attempt's first choice, not proof of which host served
+a file.
+
+Failed phases report `result=failed exit=...`; success reports
+`result=success` (exit 0), exhausted attempts `result=exhausted` (exit 1),
+and invalid arguments/configuration or local setup `result=invalid` with a
+reason (exit 2). See [the opt-in live fixture](../tests/README.md#live-apt-fail-over-probe)
+for runtime evidence and its limits.
+
 ## What the base holds
 
 Every path is readable by every user, `testuser` included, except the global client under `/root`, which is root-only.
@@ -115,6 +201,7 @@ Every path is readable by every user, `testuser` included, except the global cli
 | `/opt/codex/0.159.2/codex` | Native ELF from the Codex platform npm package, off PATH; build requires `codex-cli 0.159.2`. Selected explicitly by the isolated D1 gate and local heavy harness |
 | `/opt/cscb-ci/install-real-agents.sh`, `/opt/cscb-ci/install-real-codex.sh` | Marked-image-only native installers; the Claude installer also supports the heavy job's resolved latest |
 | `/opt/claude-slack-channel-bots-0.18.0/claude-slack-channel-bots-0.18.0.tgz` and `release.json` | Published downgrade fixture, separate from the retained 0.10.0 fixture. Publication: `2026-10-21T08:49:18.397Z`; SHA-256: `16d102793cc62395b771c431078b4124267b3d11cb8b56e84c48e8910d096b62`. Build checks the hash/version; record includes registry provenance |
+| `/opt/cscb-ci/ubuntu-apt-install.sh` | Shared bounded Ubuntu apt build helper (`docker/ubuntu-apt-install.sh`); see [bounds and interface](#bounded-ubuntu-apt-builds) |
 | `/etc/cscb-ci-image` | The image marker (see [Image marker](#image-marker)) |
 
 It also installs `sqlite3` (the harness's store reads and edits) and `file`
@@ -463,7 +550,7 @@ Bump `cscb-ci-base`'s version tag (next, `v14` → `v15`) whenever you change
 `AD_CLIENT_TGZ_SHA256`, the legacy fixture's `AD_LEGACY_*` pins, and the 0.10.0 legs'
 `AD_PREV_VERSION` and `CSCB_PREV_VERSION`, the downgrade fixture's
 `CSCB_DOWNGRADE_VERSION`/`CSCB_DOWNGRADE_SHA256`, native agent versions, or
-its repo inputs `docker/ad-client-check.sh`, `docker/install-real-agents.sh`
+its repo inputs `docker/ubuntu-apt-install.sh`, `docker/ad-client-check.sh`, `docker/install-real-agents.sh`
 and `docker/install-real-codex.sh`. The scoped exception is the per-run
 checker overlay for ordinary `/ci`, including test-13: `Dockerfile.test`
 copies the current checker without a coordinated base-tag bump. This does
@@ -521,7 +608,7 @@ skill types a commit, and when an image file, the base-build step, a
 
 Common reasons to bump: a new agent-director release, a change of the 0.10.0
 or downgrade pins, native agent versions/installers, a change to
-`docker/ad-client-check.sh`, bumping the bun
+`docker/ubuntu-apt-install.sh` or `docker/ad-client-check.sh`, bumping the bun
 installer, changing the nodejs major, adding/removing an apt package, or
 changing the cozempic install.
 
@@ -611,11 +698,13 @@ After verified cleanup it returns to shared ownership for later work.
 The guard coordinates these managed builds and scripts, not unrelated host
 work or the heavy coordinator. It preserves native latency's 20 samples and
 p95 limits (typing start 2 s, delivery 10 s). Lock controls do not establish
-native latency acceptance; use actual native results. Test-31 keeps its
+native latency acceptance; use actual native results.
+
+Test-31 keeps its
 3,000 ms ACK deadline and records append/fsync/ACK and host/container
 `io-pressure` evidence before asserting it; unavailable pressure files are
-explicit. Scheduler runs, including ad-gate, put test-1 + test-31 alone in a
-`--exclusive` job, absent from ordinary shards. Existing shard/run
+explicit. Scheduler runs, including ad-gate, put test-31 last in the one
+`--exclusive` timing batch, after test-1 and the bursts, absent from ordinary shards. Existing shard/run
 deadlines bound guard waits, so contention can still fail a run.
 
 On unsafe cleanup the shard does not unlock for subsequent work. Final
@@ -697,14 +786,18 @@ finishing a track or releasing the login lease does not free that capacity
 early. Track A's freedom from the login lease does not waive CPU, memory,
 disk, ownership or performance-guard checks.
 
-**Pod memory.** The pod figures come from the cgroup-namespace root, never
-from a cgroup on the runner's own path:
+**Pod memory.** The pod figures use `/sys/fs/cgroup` when its `memory.max`
+exists. Only when that file is absent, the runner selects its own cgroup
+from the single v2 membership line in `/proc/self/cgroup`, contained under
+`/sys/fs/cgroup`. Admission and later memory samples share that directory;
+ancestors are never searched. Missing, unreadable or malformed readings
+refuse the run with the path tried.
 
 | Figure | What it is |
 |---|---|
-| L, the pod limit | The root's `memory.max`. A root with no limit (`max`) is a failed reading, and the run is refused |
-| U, the pod non-reclaimable memory | The larger of `anon + shmem` and `active_anon + inactive_anon + unevictable` from the root's `memory.stat`. Admission and the memory watchdog use this figure |
-| W, the diagnostic pod working set | The root's `memory.current` minus the `inactive_file` value of its `memory.stat`, never below 0. Messages split it into anon (`anon`), active page cache (`active_file`) and the rest |
+| L, the pod limit | The selected directory's `memory.max`. No limit (`max`) is a failed reading, and the run is refused |
+| U, the pod non-reclaimable memory | The larger of `anon + shmem` and `active_anon + inactive_anon + unevictable` from the selected directory's `memory.stat`. Admission and the memory watchdog use this figure |
+| W, the diagnostic pod working set | The selected directory's `memory.current` minus the `inactive_file` value of its `memory.stat`, never below 0. Messages split it into anon (`anon`), active page cache (`active_file`) and the rest |
 | A container's memory | Its working set (`memory.current` minus `inactive_file`, never below 0) from its own cgroup, found from the container itself |
 
 U excludes reclaimable file cache, including active page cache. The two
@@ -1189,8 +1282,9 @@ server it measures. `BURST_DRIVER_SCRIPTS` in `scripts/ci-run.ts` recognizes
 the thread-burst and membership-load filename families, including suffixed
 membership groups; see the canonical [suite inventory](../tests/README.md#layout).
 Recovery groups, ACK-only test-31 and model scripts do not use this driver.
-Test-31 uses the exclusive performance guard and its own `--exclusive`
-scheduler job instead. Its `docker run` adds
+
+Test-31 uses the exclusive performance guard and runs last in the scheduler
+kit's `--exclusive` timing batch. A local burst-driver shard's `docker run` adds
 four things to an ordinary shard's:
 
 | Flag | Why |
@@ -1514,7 +1608,10 @@ images.
 - **Pinning.** After admission, the runner builds the test image once, from
   `docker/Dockerfile.test` with the worktree as context, its output in the
   runner log, and pins it by the ID that build printed, never by a tag
-  lookup. Shards start from the pinned ID (the `image-drift` fault's shard
+  lookup. It uses the classic `writing image` ID when present; otherwise the
+  exported manifest-list digest, or the ordinary manifest digest when no list
+  is exported. Config and attestation export lines are ignored. Shards start
+  from the pinned ID (the `image-drift` fault's shard
   from the drift image), so a build or retag from any worktree meanwhile
   cannot change their image. The drift and retag images are built `FROM`
   the run's `-test` tag, since BuildKit does not accept an
@@ -1634,6 +1731,7 @@ kit is development-only; none of it is in the npm package.
 |---|---|
 | `scripts/ad-gate/ad-gate.ts` | The driver: prepares each AD role's context, plans the shards, submits one job per shard, waits, collects each job's evidence, judges it, and writes `verdict.json` and `report.md` |
 | `scripts/ad-gate/prepare.sh` | Fetches one context's inputs into its `inputs/` directory and writes `inputs/manifest.json` |
+| `docker/ubuntu-apt-install.sh` | Shared bounded apt helper staged at the context root; part of kit provenance and stale-context checks |
 | `scripts/ad-gate/template/Dockerfile` | The job image (see [The job image](#the-job-image)) |
 | `scripts/ad-gate/template/entry.sh` | The job's entry point: the filter regression, then the tag's `tests/runner.sh` on the shard's scripts, then the lines the driver reads |
 | `scripts/ad-gate/template/filter-regression.ts`, `perm-stub-claude.sh` | The permission filter regression and its stub `claude`: a real candidate row held in a fallen-back permission request past the default 30 s must still be listed by the shipped CSCB's prompt query |
@@ -1650,10 +1748,10 @@ kit is development-only; none of it is in the npm package.
   serves both.
 - **The releases.** npm's `latest` CSCB by default; `--cscb-version` names
   others. Ordinary candidate shards across releases run together as scheduler
-  slots allow; burst shards share one slot across every release and both
+  slots allow; exclusive timing batches share one slot across every release and both
   candidate/reference roles. Each release is judged when its own candidate
   jobs end; if it needs a reference, that reference is prepared then and
-  submitted under the same burst rule while other releases keep running.
+  submitted under the same timing-slot rule while other releases keep running.
 
 ### One scheduler job per shard
 
@@ -1687,33 +1785,60 @@ one verdict.
   `--durations` table win, entry by entry.
 - Every shard runs test-1 first. A prerequisite unit goes whole into one
   shard, so test-2 and test-3 stay together; test-42 and test-43 need only
-  test-1. Units go longest first into the shard with the smallest total, and
-  the same inputs give the same plan.
+  test-1. Timing units form one batch; ordinary units go longest first into
+  the ordinary shard with the smallest total. The same inputs give the same plan.
 - `--shards N` overrides the count, from 1 to 6. Otherwise, after preparing
   every candidate and just before submission, the driver reads
   `jobsched list --json --limit 1` once. Free slots are
   `max(0, active_slots_limit − active_slots_used − queued)`: queued jobs
   take slots first because the scheduler is FIFO.
-- `fastestShardCount` chooses N from 4 to 6 for each release to minimise
-  `ceil(releases × N / max(free, 1)) × workSeconds / N`, with fewer jobs on
-  a tie. This compares how many rounds all releases need on the shared
-  slots, rather than dividing the slots evenly. The estimate omits burst
-  serialization.
+- `fastestShardCount` compares 4–6 shards per release, choosing fewer jobs
+  on a tie. It counts unique ordinary plus timing script work, with test-1
+  bootstrap counted once and attributed to timing when both classes exist.
 
-  `workSeconds` is the longest release's planned script time, with test-1
-  counted once. It sizes the estimate; the chosen N depends only on free
-  slots and release count. Each release uses at most its number of units.
+  Timing work is summed across releases into one reserved slot; balanced
+  ordinary shards use the remaining slots. With one effective free slot,
+  all work runs serially; with more, the estimate is the greater of timing
+  and ordinary completion, never less than the summed timing work.
+
+  This is an approximate script-time estimate: it excludes builds, repeated
+  shard bootstraps, filter overhead, queueing and reference work. It balances
+  ordinary pieces rather than simulating indivisible prerequisite units or
+  scheduler dispatch. For the real inventory, four free slots choose four
+  shards and estimate 9,530 s for one release or 19,060 s for two.
 - The choice, slot reading and estimate go in `state.json`'s `shardChoice`,
-  the log and `report.md`. `--resume` reuses a recorded choice without
+  the log and `report.md`; `estimate.timingSeconds`, when present, records
+  summed serialized timing work. `--resume` reuses a recorded choice without
   rereading slots. A dry run reads and prints the choice without recording
   it, so a real `--resume` after it reads slots again at submission.
-- Test-31 has a dedicated job with test-1 first and `--exclusive`, absent
-  from every ordinary shard. This reserves one requested shard; a mixed
-  selection with `--shards 1` needs two jobs. ACK-only runs use one job.
+- One exclusive 5-CPU timing batch per release/role runs test-1, bursts in
+  canonical order, then test-31 last. Timing classification follows the
+  workload even when the historical manifest has no driver split. This
+  reserves one requested shard; a mixed selection with `--shards 1` needs
+  two jobs.
+
+  ACK-only runs use one exclusive 5-CPU job.
+- Before any candidate submission, the driver checks every timing candidate's
+  complete archived `tests/runner.sh` SHA-256 against the frozen
+  `REVIEWED_TIMING_RUNNER_SHA256` allowlist in `scripts/ad-gate/ad-gate.ts`.
+  It checks timing references before their submissions; ordinary-only
+  selections need no timing qualification.
+
+  The one entry, `1632fab888035df0375b3752ee0abbb3a4af5ada73198735f4d049a6d738a5c1`,
+  covers v0.19.2–v0.19.5 and current main. Missing, non-regular, unreadable or
+  unknown runners fail before submission with `unsupported test-31 ACK batch`,
+  the CSCB version and the observed hash (`unavailable` if no hash can be read).
+
+  Review the complete runner implementation before adding its hash; matching
+  cleanup/lock snippets is insufficient. A maintained unit test pins this
+  repo's runner hash to the allowlist, so a change to `tests/runner.sh` requires
+  that review and hash update. Never patch an archived runner or split ACK
+  into another job.
 - The filter regression runs in exactly one candidate shard: the one with
   the smallest expected total, the lowest k on a tie.
 - A subset (a reference run, or `--only`) plans the named scripts, their
-  prerequisites and test-1. Reference subsets use `--shards` when given,
+  prerequisites and test-1; it does not add unselected bursts or ACK. Reference
+  subsets use `--shards` when given,
   otherwise up to six shards, and have no filter regression.
 - Each plan is checked for coverage before it is submitted and again when
   the evidence is judged.
@@ -1784,45 +1909,30 @@ The template's `Dockerfile` mirrors the `/ci` image at the tag
 Each shard is one job:
 
 ```text
-jobsched submit --context <ctx> --name adg-<cscb version>-<cand|ref>-s<k> --channel <id> --network off [--cgroups writable] --cpus <2|burst CPUs> --memory 4g --disk 20g --timeout <m>m --env GATE_FILTER=<0|1> --env GATE_DEADLINE_S=<s> [--env GATE_INJECT_FAIL=<files>] -- <the shard's scripts>
+jobsched submit --context <ctx> --name adg-<cscb version>-<cand|ref>-s<k> --channel <id> --network off [--exclusive] [--cgroups writable] --cpus <2|5> --memory 4g --disk 20g [--out-max 1g] --timeout <m>m --env GATE_FILTER=<0|1> --env GATE_DEADLINE_S=<s> [--env GATE_INJECT_FAIL=<files>] -- <the shard's scripts>
 ```
 
-- **Burst-driver shards.** A shard holding a burst-driver script
-  (`isBurstDriverScript` in `scripts/ci-run.ts`: test-44, 45, 48 and 51–64
-  at v0.19.1) of a tag whose `docker/entrypoint.sh` splits the driver's CPU
-  (`split_driver_cpu`, v0.19.0 on) gets `--cgroups writable` and that tag's
-  own CI burst-shard CPUs, `CPUS_PER_SHARD + DRIVER_CPUS` from the tag's
-  `scripts/ci-run.ts`: 4 for v0.19.1, 3 for v0.19.0. The current tree uses
-  5 CPUs and the server-only/harness split described in
-  [Burst-driver shards](#burst-driver-shards); historical tags keep their own
-  constants and layout.
+- **Timing batches.** Each gets `--exclusive --cpus 5 --memory 4g --disk 20g`
+  and `--out-max 1g`, including ACK-only work and tags without a driver split.
+  A burst-bearing batch additionally gets `--cgroups writable` when the
+  tag's entrypoint splits the driver's CPU. Ordinary shards retain 2 CPUs,
+  4 GiB and the read-only cgroup.
 
-  The scheduler then runs it in a private cgroup namespace with its own
-  cgroup writable, which the entrypoint needs to keep the server's quota
-  apart from the driver's (see
-  [Burst-driver shards](#burst-driver-shards)); its `driver-cpu` verdict is
-  otherwise `missing`. `prepare.sh` records the CPUs and the tag's
-  `BURST_DRIVER_SCRIPTS` source as the manifest's `burst_driver`; it fails
-  unless each of `DRIVER_CPUS`, `CPUS_PER_SHARD` and `BURST_DRIVER_SCRIPTS`
-  is declared exactly once and the entrypoint splits, or, for a tag with no
-  `DRIVER_CPUS`, unless the entrypoint does not split (`burst_driver`
-  null: that tag's CI ran these scripts in ordinary shards, and so does the
-  gate).
+  `prepare.sh` records the tag's `CPUS_PER_SHARD + DRIVER_CPUS` and
+  `BURST_DRIVER_SCRIPTS` pattern as `burst_driver`, or null for a tag with
+  no split. Historical declarations of 3, 4 or 5 CPUs remain historical
+  facts; actual timing jobs always request 5. A mismatched pattern or a
+  declaration above the approved size of 5 is refused.
 
-  The driver refuses a tag whose pattern is not the kit's own, and a
-  `burst_driver` asking for more than the scheduler's maximum of 8 CPUs. A
-  shard with no burst-driver script keeps `--cpus 2` and the scheduler's
-  read-only cgroup, and no such shard ever gets `--cgroups writable`.
+  Writable cgroups let
+  the tag keep the server's quota apart from the driver's; without them a
+  driver-bearing split's `driver-cpu` verdict is `missing`.
 
-  At v0.19.x, though, the burst scripts take about a third of the tag's
-  measured time, so in practice every planned shard holds one: a full
-  gate's candidate shards all run as burst-driver shards (six planned
-  shards at v0.19.1, each with 4 CPUs, submitted serially), as does each
-  reference shard holding a burst script;
-  only an `--only` subset or a reference rerun without one gets 2-CPU
-  shards. Each shard's CPUs and cgroup setting, as `jobsched status`
-  reports them, are in `report.md`'s shard table and `verdict.json`'s
-  `jobs`.
+  `report.md` and `verdict.json`'s `jobs` record actual CPUs, cgroups and
+  exclusivity. Every timing result requires exactly 5 CPUs and actual
+  `exclusive: true`; false, missing or unrecognized exclusivity fails
+  provenance. Missing/unrecognized values are null in JSON and unknown in
+  the Markdown report.
 
   The job has no `--init` (the scheduler offers none), so
   `entry.sh` must stay PID 1 and start the tag's `entrypoint.sh` as a
@@ -1843,47 +1953,40 @@ jobsched submit --context <ctx> --name adg-<cscb version>-<cand|ref>-s<k> --chan
 
 - m is ⌈(2 × the shard's expected seconds + 1800) ÷ 60⌉, and s is
   m × 60 − 600, so the verdict line prints before the scheduler's timeout.
-  A plan that needs a timeout over jobsched's 12 h is refused.
+  A 9,530-second batch gets 348 minutes and a 20,280-second runner
+  deadline. A plan that needs a timeout over jobsched's 12 h is refused.
 - The driver submits available shards longest first across releases; ties
   go to the earlier release, then the lowest shard number. Ordinary shards
   remain concurrent.
 
-  Burst shards are submitted serially: a queued or
-  running burst holds the single slot until its job ends, across every
+  Timing batches are submitted serially: a queued or
+  running batch holds the invocation-wide slot until its job ends, across every
   release and candidate/reference role. `--resume` reuses saved job IDs
-  and preserves that slot; dry-run output identifies the serial burst
-  shards. The driver waits on all submitted pending jobs together with
+  and preserves that slot, including saved reference jobs; dry-run output
+  identifies the exclusive 5-CPU timing batches. A default passing gate has
+  one timing admission.
+
+  R releases need at most R + F, where F ≤ R is the
+  number of reference batches needed for failed timing work. The driver
+  waits on all submitted pending jobs together with
   `jobsched wait --timeout 20m` in a loop, and records each shard's queue,
   build and run times.
-- **4 GiB per shard, and 2 CPUs for a shard with no burst-driver script**
-  (a burst-driver shard gets the tag's burst CPUs, above). The scheduler
-  admits jobs by slot and memory, not CPUs: `--cpus` caps a container's CPU
-  time and reserves nothing, so shards can contend for the host's CPUs. Six
-  concurrent ordinary shards reserve 24 GiB; the serial burst lane needs
-  one shard's 4 GiB at a time.
+- **4 GiB per shard.** Ordinary shards retain their concurrency and 2 CPUs;
+  the single exclusive timing slot uses one 5-CPU shard at a time. Host
+  exclusivity excludes other jobs from this scheduler, not unrelated
+  processes or storage shared across hosts.
+- **Wall-time estimate.** The [planning estimate](#planning) includes
+  serialized timing work and cannot fall below it. Build, repeated-bootstrap,
+  filter, queueing and reference work add time.
 
-  The hand-built gate reserved 28 GiB for each of its four serial jobs.
-  Measured on AD 0.17.5 against CSCB 0.18.6: shard peaks were 194.2 to
-  408.6 MiB, the filter shard highest; the serial run peaked at 440 MiB.
-  In that run, per-script times on 2 CPUs matched the 4-CPU serial run
-  within about 1 s (test-24: 1498 s).
-- **Wall-time estimate.** `fastestShardCount`'s slot estimate omits burst
-  serialization. A burst-bearing gate's elapsed script time includes the
-  sum of its serial burst-shard durations; build, setup, queueing and any
+  A slot reading is a snapshot, not a reservation. Zero free slots is
+  estimated as one effective slot without predicting when it becomes free.
+- **Measured wall time.** No single-batch gate measurement exists yet.
+  Define-bug's two 4-CPU probe batches ran 49 and 57 minutes; those are not a
+  measurement of the current one-batch gate. Queueing, build/setup and
   reference work add time.
 
-  A slot reading is a snapshot, not a reservation, and zero free slots is
-  estimated as one slot without predicting when it will become free.
-- **Measured wall time.** AD 0.17.5 against CSCB 0.18.6 took 62.6 min with
-  shard runs of 24.0–32.3 min and queue waits up to 33.6 min. A repeat using
-  its `measured-durations.tsv` balanced the shard runs to 28.5–29.8 min and
-  took 59.5 min, with two shards queued 8.6 and 29.1 min.
-
-  About 30 min with
-  six free slots is inferred from that repeat's timings, not a measured
-  idle-scheduler result. A reference adds its own queue, build and run, and
-  can overlap other releases' remaining candidate jobs under the same
-  single-burst-slot rule.
+  A slot reading is not a reservation.
 
 ### entry.sh's variables and lines
 
@@ -1980,7 +2083,8 @@ incomplete reference run never becomes a pass.
   come from the tag's `scripts/ci-run.ts` (see
   [Resources and wall time](#resources-and-wall-time)). The manifest holds
   names, versions, SHA-256s, that fixture's publication time and those
-  resources only.
+  historical resource declarations only; timing submissions use the
+  approved 5-CPU size.
 - **Before submitting,** the driver checks that the manifest names this CSCB
   version, tests from the tag's commit, the role's expected AD version and
   its `ad_role`, and that each input file matches its recorded SHA-256 (the
@@ -1994,7 +2098,8 @@ incomplete reference run never becomes a pass.
 - **After the run,** each job's `ad-gate: manifest:` line must equal its
   context's manifest. Each job's name (`adg-<v>-<cand|ref>-s<k>`) and
   context directory must be its shard's and its role's, and every job of a
-  role must report the same, present `context_sha256`.
+  role must report the same, present `context_sha256`. A timing batch must
+  also report `exclusive: true` and exactly 5 CPUs.
 - **`verdict.json` records** the kit's revision, whether its files differ
   from it, the SHA-256 of each template file, `prepare.sh`, the driver and
   `scripts/ci-run.ts`, and each job's `context_sha256`.
@@ -2935,10 +3040,15 @@ instead of build — tracked under DR-3 of the contract.
 
 ## The scheduler lanes (lane 2b and the heavy run)
 
-The development-only `scripts/sched-lanes/` kit moves the 17 burst workloads
-and the commit-derived heavy Claude inventory to the scheduler's test hosts.
+The development-only `scripts/sched-lanes/` kit runs test-1, the 17 burst
+workloads in ascending order and test-31 last in one exclusive 5-CPU timing
+batch, alongside the commit-derived heavy Claude inventory on scheduler hosts.
+Leads must use this kit for scheduler bursts (the AD gate kit for AD release
+gates): no ad hoc burst submissions, shared 5-CPU bursts or separate ACK job.
 Test-41 and the commit-derived heavy Codex trials belong on
-**gmahoney-collab1**, in local disposable containers using that VM's own login. None runs on dev2. The kit is excluded
+**gmahoney-test2**, in local disposable containers using that VM's own login.
+
+None runs on dev2. The kit is excluded
 from the npm package.
 
 ### Commands and evidence
@@ -3007,7 +3117,7 @@ bun scripts/sched-lanes/sched-lanes.ts merge /absolute/run-dir
 ```
 
 The main driver never uses SSH. The operator command uses plain
-`ssh gmahoney-collab1` and `scp`, with no host-key options, and streams a clean
+`ssh gmahoney-test2` and `scp`, with no host-key options, and streams a clean
 archive to a new run directory. `--resume` on the operator command only
 collects that existing run; it never launches it again. A host-key/bastion
 failure is FAIL. Neither command changes known_hosts.
@@ -3048,7 +3158,8 @@ collects that attempt.
 Test-1 plus test-41 and `--codex-only` require no Claude key or judge.
 The remote helper refuses before running any child if its login-shell
 environment contains any `CI_ANTHROPIC_*`, `ANTHROPIC_*` or `GH_TOKEN`
-variable, including an empty one. The operator transport forwards none.
+variable, including an empty one. Other `GH_TOKEN`-prefixed variables are
+omitted from every remote child environment. The operator transport forwards none.
 
 For a proof comparing the new runner with an older scheduler commit, the
 operator may run collab1 at a different full SHA and explicitly request:
@@ -3088,8 +3199,8 @@ the commit's `ci-run.ts` test-41 selection and
 mount, login lease, UID/owner/mode/inode checks, survivor-label refusal,
 core-dump limit and token scans remain the reference runners' responsibility.
 Nothing carrying a login goes to a scheduler; never copy a login or use a
-read-only mount. Dev2's login never leaves dev2, and collab1's never leaves
-collab1. If Docker registry/API connections time out, ask the sysadmin about
+read-only mount. Dev2's login never leaves dev2, and test2's never leaves
+test2. If Docker registry/API connections time out, ask the sysadmin about
 the mtu=1460 network fix; the kit keeps the default bridge for test containers
 and does not apply that fix automatically.
 
@@ -3178,7 +3289,7 @@ heavy summary is
 
 The collab1 Codex part remains on released AD with its own login and is
 reported as not on the candidate. Its existing coverage requirements still
-apply without script selection; no candidate artifacts are sent to collab1.
+apply without script selection; no candidate artifacts are sent to gmahoney-test2.
 
 The pinned AD release admission check (`strictLatestAd`) also applies.
 A candidate run, even with all parts passing, never replaces the ordinary
@@ -3195,13 +3306,13 @@ Supply separate comma-separated values, with no whitespace, control
 characters or empty entries; equals syntax, repeated options and duplicates
 are refused.
 
-`--scripts` accepts burst numbers or exact burst filenames from the archived
-commit. Test-41/collab1, Codex, non-lane scripts and unknown names are refused;
+`--scripts` accepts burst numbers, 31, or exact timing-script filenames from
+the archived commit. Test-41/collab1, Codex, non-lane scripts and unknown names are refused;
 a number and its filename in the same list are also a duplicate.
 
 ```sh
-bun scripts/sched-lanes/sched-lanes.ts FULL_40_HEX_COMMIT --output /absolute/selected-run --scripts 44,45 --dry-run
-bun scripts/sched-lanes/sched-lanes.ts FULL_40_HEX_COMMIT --output /absolute/selected-run --scripts 44,45 --resume
+bun scripts/sched-lanes/sched-lanes.ts FULL_40_HEX_COMMIT --output /absolute/selected-run --scripts 44,45,31 --dry-run
+bun scripts/sched-lanes/sched-lanes.ts FULL_40_HEX_COMMIT --output /absolute/selected-run --scripts 44,45,31 --resume
 ```
 
 `--heavy-scripts` takes exact basenames from the commit's `HEAVY_SCRIPTS`.
@@ -3272,13 +3383,17 @@ and repeated options retain the `Invalid option`/`Duplicate option` refusals.
 
 The kit plans and checks the full inventory first, including the reviewed
 floor and disk closure, before applying selectors. `plan.jobs` retains all
-22 full jobs; selected-heavy jobs have separate `sel-N` keys, disjoint from
+six full jobs; selected-heavy jobs have separate `sel-N` keys, disjoint from
 the full inventory, one per selected version in canonical version order.
 AI-only and combined selections use the same counterpart caps, timeout,
 keep-going and collection deadline described below.
 
-Selected bursts keep their full job keys, test-1 prerequisites and identical
-full-run submission arguments. Selected-heavy jobs inherit their full
+Selected bursts and/or test-31 form one `sel-bursts` job, stored as
+`selectedBurstJob`. It runs test-1 once, only selected bursts in ascending
+order and ACK last when requested. It keeps the full batch's caps and
+exclusivity; its deadline sums only those selected estimates plus test-1.
+
+Selected-heavy jobs inherit their full
 counterpart's caps, scheduler timeout and image family, with a selected
 matrix payload and separate job key. Their runner arguments add
 `--keep-going` immediately after the latest flag:
@@ -3310,24 +3425,25 @@ scheduler job; candidate identity is reported only when an overlay is used.
 
 `plan.json` and `jobs.json` persist canonical filenames, versions and supplied
 numeric `aiCriteria` under `selection`, with generated heavy jobs stored
-separately.
+separately; `selectedBurstJob` records the selected timing batch.
 
 Normal resume refuses changed, added or dropped selection members before any
 scheduler call, including adding or dropping the entire `aiCriteria` field.
 Numeric/name aliases for bursts and reordered equivalent lists, including AI
-criteria, are accepted.
-Runs without AI criteria retain their existing plan and selected-job bytes.
+criteria, are accepted with the same selected plan.
 
 `merge DIR` refuses all four selector options and reads the selection from
 `jobs.json`. It rechecks the full inventory and selected job contents,
 then validates only the selected jobs' retained evidence.
 
 Use a fresh output directory to execute a selection with this kit;
-submission-capable resume refuses a changed kit. Completed runs from an
-earlier kit can still be explicitly merged under the integrity checks below,
-provided their archived runner passes the support check when heavy work
-was selected. Merge never reruns trials or supplies evidence missing from
-an earlier fail-fast run.
+submission-capable resume refuses a changed kit. This kit refuses resume and
+merge of old seventeen-burst-job run directories, preserving their records.
+Finish them with the kit at their own commit.
+
+Compatible batch runs may be
+merged by a later kit under the integrity checks below; merge never reruns
+trials or supplies missing evidence.
 
 Unselected jobs and parts are reported as `not selected`; evidence for an
 unselected job fails. Script selection never includes collab1: do not run
@@ -3362,7 +3478,7 @@ scripts are selected, and never replaces the ordinary release gate.
 
 | Work | Network and reason | CPUs / memory | Cgroups | Timeout |
 |---|---|---|---|---|
-| 17 bursts, each test-1 then one burst | off | 5 / 2 GiB | writable, private | measured formula below |
+| One `bursts` batch: test-1, 17 bursts ascending, test-31 last | off | 5 / 2 GiB | writable, private | summed formula below |
 | Three Claude heavy jobs: commit-derived invocations | on: model gateway, storage.googleapis.com for Claude binaries, registry.npmjs.org for package dependencies | 2 / 2 GiB | readonly | 3 h |
 
 The kit independently composes the expected heavy inventory from the archived
@@ -3376,7 +3492,7 @@ each container's ordered script/trial/model tuples with the commit's plan:
 - Only the pinned `AI_VERSION` container adds the latency script once with
   `default` and three trials per `AI_CRITERIA` entry with category `opus`.
   Runtime-latest gets neither addition, even if its version equals `AI_VERSION`.
-- Codex runs three `default` trials per `CODEX_AI_CRITERIA` entry on collab1.
+- Codex runs three `default` trials per `CODEX_AI_CRITERIA` entry on gmahoney-test2.
 
 `GATE_SLUGS` must start with order, keys, compact, restarts, crash, mcp,
 cron, fidelity and downgrade, in that order. Additional safe, unique slugs
@@ -3405,28 +3521,36 @@ Disk closure requires every archived
 it and every planned script to exist as a regular file. Native-version,
 duplicate, lane-partition and executor checks still apply.
 
-Counts derive from the validated archive; the top-level plan stays at 22
-jobs. For example, `864c2aac` has Claude counts `[12, 34, 12]` plus 15
+Counts derive from the validated archive; the top-level plan has six
+jobs: four scheduler jobs (one timing batch, three heavy) and two collab1 jobs.
+For example, `864c2aac` has Claude counts `[12, 34, 12]` plus 15
 Codex invocations (73 total), while `13615fe6` has `[13, 35, 13]` plus 15
 Codex invocations (76 total), with memory mapped to `test-71-fmk-real-memory.sh`.
 
-Previously accepted nine-slug archives retain byte-identical plans,
-contexts and submission commands at equal inputs. Planning support does
-not establish a passing native gate; all existing execution and evidence
-checks still apply.
+Heavy invocation tuples and caps remain derived from the archive. Batch
+planning intentionally changes full-plan/context/command bytes; planning
+support alone establishes no passing native gate.
 
 Run caps come from the target commit's `/ci` constants. Image builds are
 uncapped, as in `/ci`; only runs are capped by the kit and reference runners.
 The scheduler's `build_memory` allowance is external scheduler policy, not a
 kit-imposed build cap; ask sysadmin if that allowance prevents a build.
-A burst's in-job deadline is the archived runner's
+
+A batch's in-job deadline is the archived runner's
 `ceil(shardLimitMs(expected_seconds, null) / 1000)` seconds: currently
 `max(1800, 2 × expected_seconds + 900)`. Expected time includes test-1 and
-the selected script from `tests/ci-durations.tsv`. The scheduler timeout is
+every assigned workload from `tests/ci-durations.tsv`, once each. The full
+batch sums to 9,530 seconds: a 19,960-second runner deadline and a 343-minute
+scheduler timeout.
+
+Each batch has 20 GiB disk and a 1 GiB output cap.
+The scheduler timeout is
 `ceil((deadline_seconds + 600) / 60)` minutes, placing at least ten minutes
 for shutdown and evidence collection outside the full runner allowance.
 Heavy jobs retain the archived matrix's per-container timeout, currently
-three hours. Selected-heavy jobs stop their runner 600 seconds earlier for
+three hours.
+
+Selected-heavy jobs stop their runner 600 seconds earlier for
 evidence collection, as described under [Per-script selection](#per-script-selection).
 Scheduler queue wait does not consume `--timeout`, which is the run timeout.
 
@@ -3436,43 +3560,36 @@ The generated burst entrypoint sets its writable test subtree's pids.max to
 4,096, looser than `/ci`'s 2,048: a regression spawning 2,049–4,096 tasks could
 pass there and fail locally. Collab1's reference runners keep 2,048.
 
-`BURST_ISOLATION` in `settings.ts` is the one-line isolation switch.
-`BURST_HOSTS` lists gmahoney-test, gmahoney-test2 and gmahoney-test3;
-`BURST_PARALLEL_LIMIT` is their count minus one, matching jobsched's cap on
-exclusive reservations plus active exclusive jobs when all three are reachable.
+`BURST_ISOLATION` in `settings.ts` defaults to `exclusive-per-host`;
+`BURST_PARALLEL_LIMIT` is 1. One timing batch stays outstanding through queueing
+and execution. `BURST_HOSTS` lists gmahoney-test and gmahoney-test3, keeping
+default burst placement off the dedicated Codex host gmahoney-test2.
 
-| Mode | Submission and concurrency | Sharing risk |
-|---|---|---|
-| `exclusive-parallel` (default) | `--exclusive`, no `--host`; at most two bursts queued or running. Jobsched prefers an empty eligible host, otherwise reserves and drains one. | No other job from this scheduler shares its exclusive host. Unrelated processes and storage shared across hosts remain outside scheduler exclusivity. |
-| `exclusive-serial` | `--exclusive`, no `--host`; jobsched chooses the host. Only one burst is queued or running at a time. | The same exclusive-host boundary. |
-| `exclusive-per-host` | `--exclusive` plus a pinned `--host`, one queued or running burst per configured host. Jobsched admits at most two exclusive jobs with three reachable hosts; a pinned host must drain before its burst starts. | The same exclusive-host boundary; pinning can prolong queueing. |
-| `shared-per-host` | Pinned `--host`, one burst per configured host, no `--exclusive`. | Other jobs of any bot, including heavy and unit jobs, may share the host's CPU and disk; another bot's burst is not excluded. |
+| Mode | Submission and concurrency |
+|---|---|
+| `exclusive-serial` | Explicit unpinned option: one `--exclusive` batch; jobsched chooses an empty host or reserves and drains one. |
+| `exclusive-parallel` | Compatibility spelling for the same one unpinned exclusive batch; no extra concurrency. |
+| `exclusive-per-host` (default) | One `--exclusive` batch pinned with `--host` to a configured burst host; pinning may prolong queueing. |
+| `shared-per-host` | Recognized for diagnosis; timing submission is refused. |
 
-Exclusivity is the default because run 2's test-58 store p99 reached 92.07 ms
-against the 50 ms limit (7.6 ms locally) during heavy co-tenancy. Test-44's
-1,755 s is comparable to its measured local 1,718.6 s and shows no slowdown.
-The tests, thresholds, deadlines and caps remain unchanged.
+Exclusivity prevents other jobs from this scheduler sharing the host, not
+unrelated processes or storage shared across hosts. Keep the 5-CPU driver
+headroom and timing thresholds. Define-bug's two probe batches ran 49 and 57
+minutes; no single-batch runtime measurement exists yet.
 
-Expect about 1 h 44 min for the bursts on two hosts in submission order:
-run 4 measured 10,019 s of burst tests; adding about 11 s of test-1 and a
-2 min image build per job gives 12,246 host-seconds, distributed as 6,003 s
-and 6,243 s. Heavy job-2 (about 1 h 47 min in run 4) runs alongside on the
-remaining host, so its duration can determine the combined wall time.
-Queueing behind other bots and host draining add time; fewer reachable
-hosts can reduce scheduler concurrency below the kit's two-burst limit.
+Queueing, builds
+and host draining add time.
 
-`BURST_HOST_MUTEX` stays null: a named host mutex would not exclude other
-bots' jobs, whereas `--exclusive` does. If explicitly enabled, the mutex
-delegates placement in per-host modes and retains the exclusive flags and
-unpinned modes' concurrency limits. The three heavy Claude jobs keep their
-existing non-exclusive options.
+`BURST_HOST_MUTEX` stays null: a host mutex does not exclude other bots'
+jobs. Enabling it delegates placement in per-host mode and retains
+exclusivity and the single-batch limit. Heavy Claude jobs stay non-exclusive.
 
 `CLAUDE_SECRET` permanently selects
 `env:ANTHROPIC_API_KEY:CI_ANTHROPIC_API_KEY`. The driver reads only the named
 plain inputs `CI_ANTHROPIC_BASE_URL`, `CI_ANTHROPIC_MODEL` and optional
 `CI_ANTHROPIC_AI_MODEL`; it never reads or forwards host `ANTHROPIC_*` values.
 Mapping to `ANTHROPIC_*` occurs inside the Claude container. There is no
-OpenAI scheduler secret. `CODEX_HOST` and `CODEX_MODEL` name collab1 and
+OpenAI scheduler secret. `CODEX_HOST` and `CODEX_MODEL` name gmahoney-test2 and
 `gpt-6.1-sol` in one place.
 
 ### Resume and combined verdict
@@ -3481,11 +3598,15 @@ Every scheduler job uses channel C0B1ZJJLJ9M, notify all and bot
 horde_dev_claude_slack_channel_bots. Image labels carry the full commit and
 part; scheduler names use a SHA prefix to fit its 40-character limit.
 `jobs.json` holds `burstIsolation`, the packed commit's package hash and a distinct random
-canary per burst, persisted before submission. Each submit intent and then
-its returned ID are persisted before waiting. A lost submit response is an unconfirmed intent: stop for manual
+canary per batch key (`bursts` or `sel-bursts`), persisted before submission.
+
+Each submit intent and its returned ID are persisted before waiting.
+A lost submit response is an unconfirmed intent: stop for manual
 reconciliation, never retry automatically. Resume checks the archived tree,
 contexts, kit and plan and continues only recorded submissions and unstarted
-host lanes. Submission-capable `--resume` refuses a changed isolation mode
+host lanes.
+
+Submission-capable `--resume` refuses a changed isolation mode
 or kit; explicit
 `merge` may use a later kit only after every recorded job is terminal and
 every intent confirmed, preserves `jobs.json`, and records both
@@ -3494,22 +3615,30 @@ every intent confirmed, preserves `jobs.json`, and records both
 In both unpinned modes, `requested_host` must be absent/null, `exclusive` must be
 true and `remote_host` must match a configured host by exact first label.
 A queued job may have no remote host yet and still holds a burst slot.
-Two non-terminal parallel bursts reporting the same host are an exclusivity
-breach and stop the driver. An unconfirmed remote stop keeps its slot held.
+
+A timing batch reporting absent or false exclusivity fails placement
+validation, including at merge. An unconfirmed remote stop keeps its slot held.
 When execution or resume observes completion, it records that host in
-`jobs.json`; subsequent evidence must match it. Merge itself stays read-only
+`jobs.json`; subsequent evidence must match it.
+
+Merge itself stays read-only
 with respect to `jobs.json` and checks the actual host even if completion
 was not recorded before an interruption.
 
 Per-host modes check the recorded host against `requested_host`;
 `remote_host` may be the same short name or its FQDN with exactly that first
 label. `exclusive-per-host` also requires `exclusive: true`.
-The same validator checks
+The same validator requires actual `exclusive: true` and checks
 final evidence in normal runs, resume, merge and proof-only merge; a terminal
-placement mismatch always fails. Mutex mode delegates host selection to
-the scheduler, retaining exclusivity checks. Older runs without
-`burstIsolation` are interpreted as `shared-per-host` for merge; they cannot
-resume under a different setting. A terminal build failure
+placement mismatch always fails.
+
+Mutex mode delegates host selection to
+the scheduler, retaining exclusivity checks. Old seventeen-burst-job plans
+are refused before status collection or
+report replacement; finish them with their original kit. A compatible batch
+record with absent/shared isolation cannot supply passing timing evidence.
+
+A terminal build failure
 releases its host lane even when no container exit code exists.
 
 If the driver stops with a non-terminal or unqueryable recorded job, or an
@@ -3523,15 +3652,16 @@ terminal and every submit intent confirmed. A terminal failed job, a missing
 part or a driver error after jobs finish still produces FAIL.
 
 The merge writes `verdict.json`, `report.md`, heavy job JSON and failure
-JSONL, retaining logs and `/out` under `jobs/`. It checks succeeded/exit 0,
-resource caps, OOM notes and the scheduler verdict guard; exact lane protocol;
-the archived runner's canary, package hash, cross-job dependency set, result
-coverage, ownership and schedule checks; the commit's heavy matrix parsers/assertions; and all retrieved logs and
-files for `[REDACTED:`. Missing, truncated, unsafe, duplicate or extra evidence
-fails. Each burst retains its complete `/test-results` as
-`/out/runner/shard-1`, including canary, package hash, dependency fingerprint,
-result file and script logs. The merge checks this layout independently of
-the summary and searches every retained shard file for other jobs' canaries.
+JSONL, retaining logs and `/out` under `jobs/`. It checks scheduler state/caps/OOM,
+exact lane protocol, result coverage, ownership and schedule evidence, heavy
+matrix assertions and retrieved files for `[REDACTED:`. Missing, truncated,
+unsafe, duplicate or extra evidence fails.
+
+The batch retains its complete `/test-results` at `/out/runner/shard-1`.
+Merge requires its expected canary and package hash, complete script evidence
+and a well-formed dependency fingerprint. With one timing batch, the fingerprint
+has no independent expected-value or peer-equality check.
+
 A collection replaces its prior local copy so missing files cannot be filled
 from an older export. Scheduler raw container inspection is never read.
 Retained scheduler evidence is mode-normalized because jobsched skips
@@ -3557,7 +3687,7 @@ runner/report exits and evidence hash. Its report must exit 3 for test-41;
 the reference runner already applies all integrity checks before producing
 that verdict. The merge also rejects any recorded integrity skip or failure;
 its copied Codex results must pass the matrix's Codex assertions as well
-as its own verdict line. The runners scan login generations on collab1;
+as its own verdict line. The runners scan login generations on gmahoney-test2;
 the kit additionally applies the existing diagnostic secret scanner to
 copied evidence. Without script selection, missing or mismatched collab1
 evidence is FAIL.
@@ -3571,16 +3701,21 @@ For runs without a candidate overlay or script selection, the final line is
 `SCHED-LANES PASS|FAIL <commit>` with failure reasons.
 Exit 0 means complete PASS (or a separately marked dry run); 1 means FAIL;
 2 means INCOMPLETE or preparation/admission/resume failure.
-Invalid run arguments exit 64. Invalid merge arguments or an unreadable
+Invalid run arguments exit 64.
+
+Invalid merge arguments or an unreadable
 merge directory exit 2. Candidate and script-selected runs use the SELECTIVE
 forms above, with PASS and dry preparation exiting 3, never 0.
 `REAL-AGENT-VERDICT PASS|FAIL (<Claude count> Claude + <Codex count> Codex invocations)`
 covers the commit-derived inventory and appears on stdout and in `report.md`.
+
 `plan.json` and `verdict.json` expose the same derived `inventoryCounts`:
 `claudeByContainer`, `claude`, `codex` and `total`.
 A full release check also requires the same commit's lane 1, lane 2a,
-exclusive test-31 and separate Local test-75 verdicts, identities and evidence,
+separate Local test-75 verdicts, identities and evidence, with test-31 PASS
+already required inside the kit batch,
 accounted against the derived complete population. Selective sub-results never
 replace that combined gate or the outstanding Published-client FULL gate.
+
 `merge DIR` reads existing kit results and never submits work; it neither
 runs Local Test 75 nor establishes that external lane's pass.

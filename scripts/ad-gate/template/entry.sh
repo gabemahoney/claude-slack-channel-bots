@@ -166,7 +166,8 @@ for f in "${TESTS}"/test-1-*.sh; do chosen[${f##*/}]=1; done
 for name in "${!chosen[@]}"; do
     if [[ "${name}" == test-3-* ]]; then for f in "${TESTS}"/test-2-*.sh; do chosen[${f##*/}]=1; done; fi
 done
-# Canonical order: test-1, test-2, test-3, test-4, then ascending number.
+# Run prerequisites in canonical order, with ACK last to retire the baseline
+# only after every burst. The kit checks the archived runner's ACK guard.
 scripts=()
 for n in 1 2 3 4; do
     for name in "${!chosen[@]}"; do [[ "$(number_of "${name}")" == "${n}" ]] && scripts+=("${name}"); done
@@ -174,8 +175,11 @@ done
 while IFS= read -r name; do scripts+=("${name}"); done < <(
     for name in "${!chosen[@]}"; do
         n="$(number_of "${name}")"
-        (( n >= 1 && n <= 4 )) || printf '%s %s\n' "${n}" "${name}"
+        (( (n >= 1 && n <= 4) || n == 31 )) || printf '%s %s\n' "${n}" "${name}"
     done | sort -n | cut -d' ' -f2)
+for name in "${!chosen[@]}"; do
+    [[ "$(number_of "${name}")" != 31 ]] || scripts+=("${name}")
+done
 say "scripts (${#scripts[@]}): ${scripts[*]}"
 
 # GATE_INJECT_FAIL: each name must be a file name this shard runs.

@@ -1,13 +1,28 @@
 #!/usr/bin/env bash
-# One lane-2b job: the commit's runner, test-1 then one script.
+# One timing batch: the commit's runner, test-1 then workloads, ACK last.
 set -uo pipefail
 # shellcheck source=common.sh
 source /opt/sched-lanes/common.sh
-[[ $# == 2 && "$1" == test-1-* ]] || setup_fail 'expected test-1 and one script'
+[[ $# -ge 2 && "$1" == test-1-* ]] || setup_fail 'expected test-1 then one or more scripts'
 [[ "${SCHED_DEADLINE_S:-}" =~ ^[1-9][0-9]*$ ]] || setup_fail 'missing deadline'
 scripts=("$@")
+declare -A assigned=()
+previous=0
 for name in "${scripts[@]}"; do
     [[ "$name" =~ ^test-[0-9]+-[a-z0-9-]+\.sh$ && -f "/tests/integration/$name" ]] || setup_fail 'invalid script'
+    [[ -z "${assigned[$name]:-}" ]] || setup_fail 'duplicate script'
+    number="${name#test-}"; number="${number%%-*}"
+    [[ "$number" =~ ^[1-9][0-9]*$ ]] || setup_fail 'invalid script number'
+    if (( ${#assigned[@]} > 0 )); then
+        [[ "$number" != 1 ]] || setup_fail 'duplicate bootstrap'
+        case "$number" in 31|44|45|48|5[1-9]|6[0-4]) ;; *) setup_fail 'invalid timing workload' ;; esac
+        if [[ "$number" == 31 ]]; then
+            [[ "$name" == "${scripts[-1]}" ]] || setup_fail 'ACK must run last'
+        else
+            (( number > previous )) || setup_fail 'scripts out of order'
+        fi
+    fi
+    assigned[$name]=1; previous=$number
 done
 [[ -w /sys/fs/cgroup/cgroup.subtree_control && "${SCHED_PIDS_LIMIT:-}" =~ ^[1-9][0-9]*$ ]] || setup_fail 'burst requires writable private cgroup and PID cap'
 for name in "${scripts[@]}"; do printf 'SCHED-LANES-EXPECT %s\n' "$name"; done

@@ -1,6 +1,7 @@
 /** Job-2's FileChanged take-in and completed reply, using the production parser. */
 import { afterEach, describe, expect, test } from 'bun:test'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { receiptTextMatches } from '../src/delivery-receipt.ts'
@@ -12,6 +13,7 @@ import { auditReceipts, personaTranscripts, readTranscripts, receiptTakes } from
 import * as receiptEvidence from './integration/fixtures/transcript-receipts.ts'
 import { completedAIReadback } from './real-agent/ai-readback.ts'
 import * as readbackOracle from './real-agent/ai-readback.ts'
+import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
 
 const roots: string[] = []
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }) })
@@ -86,6 +88,114 @@ test('job-2 covered reply passes the receipt audit and completed read-back oracl
   expect(completedAIReadback(e)).toEqual({ seq: 1, part: 1, receipt_uuid: 'take',
     session_id: h.rows[1].sessionId, actual_model: e.model })
 })
+
+// Azure AC20's failure shape: the original is complete, then its reminder
+// arrives between the ready audit and the post-idle record audit. Drive the
+// actual ordinary/diagnostic caller, wait and CLI; only image/installed-adapter
+// loading, prior ready/completion snapshots and clock are inert.
+test.each(['post-idle', 'diagnostic'].flatMap(caller =>
+  ['settles', 'never delivers', 'missing diagnostic', 'wrong readback'].map(outcome => [caller, outcome])))(
+  '%s record settles an in-flight reply reminder: %s', (caller, outcome) => {
+    const h = coveredReadback(), e = h.evidence(), tests = join(import.meta.dir)
+    const q = (s: string) => "'" + s.replace(/'/g, "'\\''") + "'"
+    const declaration = (source: string, name: string) => {
+      const match = source.match(new RegExp(`^${name}\\(\\) \\{[\\s\\S]*?^\\}`, 'm'))
+      expect(match).not.toBeNull()
+      return match![0]
+    }
+    const shell = readFileSync(join(tests, 'real-agent/ai-scenario.sh'), 'utf8')
+    const diagnosticShell = readFileSync(join(tests, 'real-agent/ac20-diagnostics.sh'), 'utf8')
+    const wait = readFileSync(join(tests, 'integration/lib/real-scenario.sh'), 'utf8')
+    const source = readFileSync(join(tests, 'real-agent/ai-readback.ts'), 'utf8')
+    const main = source.slice(source.indexOf('if (import.meta.main) {'))
+    writeFileSync(join(h.root, 'ai-readback.ts'), `
+import { existsSync as actualExistsSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { auditReceipts, personaTranscripts, profileReceiptAdapters, readTranscripts, receiptJournal, transcriptFiles, workloadItem } from ${JSON.stringify(join(tests, 'integration/fixtures/transcript-receipts.ts'))}
+import { completedAIReadback, reportNativeShapeFailure } from ${JSON.stringify(join(tests, 'real-agent/ai-readback.ts'))}
+import { AI_FAILURE_PREFIX, scrubDiagnosticText, reportFailureOnce } from ${JSON.stringify(join(tests, 'real-agent/ai-failure-diagnostics.ts'))}
+import { receiptTextMatches } from ${JSON.stringify(join(tests, '../src/delivery-receipt.ts'))}
+import { CLAUDE_PROFILE } from ${JSON.stringify(join(tests, '../src/agent-profiles.ts'))}
+const existsSync = (path: string) => path === '/etc/cscb-ci-image' || actualExistsSync(path)
+const packedReceiptAdapters = async () => profileReceiptAdapters(CLAUDE_PROFILE.deliveryTranscript, receiptTextMatches)
+function check(value: unknown, reason: string): asserts value { if (!value) throw new Error(reason) }
+${main}
+`)
+    const expected = join(h.root, '1.json')
+    writeFileSync(expected, JSON.stringify(outcome === 'wrong readback' ? { ...e.expected, body: 'wrong' } : e.expected))
+    mkdirSync(join(h.root, '.claude'))
+    symlinkSync(h.transcriptRoot, join(h.root, '.claude/projects'))
+    const at = 1796740100000, ts = '1796740100.000000', reminder = '<channel source="slack-channel-router">Please reply</channel>'
+    const request = 'cscb/aiac11/reminder/1', sessionId = h.rows[1].sessionId
+    h.journal.push({ kind: 'accepted', seq: 2, source: 'interject', sender: 'reply-reminder', reminder_for: 1, received_at: at, ts },
+      { kind: 'fixed', seq: 2, parts: [reminder] },
+      { kind: 'submitted', seq: 2, part: 1, attempt: 1, at: at + 1, caller_uuid: 'caller',
+        instance_id: `cscb_${h.key}`, session_id: sessionId, delivery_request_id: request })
+    const diagnostic = (kind: string, time: number) => `[${new Date(time).toISOString()}] [slack] ${kind}: persona="${h.key}" (key=${h.key}) source=interject sender="reply-reminder" ts="${ts}" sender_id="reply-reminder"`
+    e.log.push(diagnostic('message-received', at))
+    h.evidence()
+    writeFileSync(join(h.root, 'server.log'), e.log.join('\n') + '\n')
+    // Save the exact failing snapshot before preparing the later delivery.
+    const pendingQueue = readFileSync(join(h.root, 'queue', h.key + '.jsonl'), 'utf8')
+    const pendingTranscript = readFileSync(h.path, 'utf8')
+    const pendingLog = readFileSync(join(h.root, 'server.log'), 'utf8')
+    h.journal.push({ kind: 'delivered', seq: 2, part: 1, at: at + 3,
+      receipt: { path: 'agent-director:get-delivery', uuid: request }, ad: { session_id: sessionId } })
+    h.rows.push({ ...h.rows[1], uuid: 'reminder-take', parentUuid: 'final', timestamp: at + 2,
+      message: { role: 'user', content: h.rows[1].message.content.replace(h.text, reminder) } })
+    h.evidence()
+    if (outcome !== 'missing diagnostic') e.log.push(diagnostic('message-delivered', at + 4))
+    writeFileSync(join(h.root, 'settled-log'), e.log.join('\n') + '\n')
+    writeFileSync(join(h.root, 'settled-queue'), readFileSync(join(h.root, 'queue', h.key + '.jsonl')))
+    writeFileSync(join(h.root, 'settled-transcript'), readFileSync(h.path))
+    writeFileSync(join(h.root, 'queue', h.key + '.jsonl'), pendingQueue)
+    writeFileSync(h.path, pendingTranscript)
+    writeFileSync(join(h.root, 'server.log'), pendingLog)
+    const start = shell.indexOf('        real_wait_idle "${REAL_KEY}"\n')
+    const end = shell.indexOf('        if [[ "${FIXTURE}"', start)
+    expect(start).toBeGreaterThan(0)
+    expect(end).toBeGreaterThan(start)
+    const script = [
+      'set -eu', `REAL_KEY=${h.key}`, 'AI_CRITERION=20', 'n=1', `EXPECTED=${q(h.root)}`,
+      'REAL_RECEIPTS=receipts', 'SCENARIO_AD_SHIM_LOG=shim',
+      `SCENARIO_AD_SHIM_LOG=${q(h.shimLog)}`, 'REAL_DELIVERY_WAIT_S=3', 'REAL_DELIVERY_MAX_WAIT_S=5', 'SCENARIO_POLL_S=1', 'clock=0',
+      '_scenario_check_timeout() { :; }', '_scenario_now_ms() { echo "$clock"; }',
+      'fail() { echo "$*" >&2; exit 1; }', '_real_delivery_diagnostic() { echo diagnostic; }',
+      'real_wait_idle() { :; }', declaration(wait, 'real_wait_delivery'), declaration(shell, 'ai_readback'),
+      'REAL_AGENT_AC20_DIAGNOSTICS=decision21c', 'AC20_DIAGNOSTIC_HELPER=diagnostic', 'AC20_DIAGNOSTIC_DIR=owned',
+      declaration(diagnosticShell, 'real_ac20_diagnostic_readback'),
+      // The ready audit can succeed on an older snapshot. The actual record
+      // CLI sees the newer reminder on every attempt, including after retry.
+      `bun() { if [[ "$1" == receipts ]]; then [[ "$2" != progress ]] || echo 1; elif [[ "$1" == diagnostic ]]; then [[ "$2" == wait && "$4" == 0 ]] || return 2; echo completion-proven; else local status=0; ${q(process.execPath)} "$@" || status=$?; echo "record-exit:$status" >&2; return "$status"; fi; }`,
+      `sleep() { clock=$((clock+1000)); ${outcome === 'never delivers' ? ':' : `cp "$HOME/settled-log" "$HOME/server.log"; cp "$HOME/settled-queue" "$HOME/queue/${h.key}.jsonl"; cp "$HOME/settled-transcript" ${q(h.path)}`}; }`,
+      caller === 'diagnostic' ? 'real_ac20_diagnostic_readback "$EXPECTED/1.json" 1' : shell.slice(start, end), 'echo record-complete',
+    ].join('\n')
+    const scriptPath = join(h.root, 'ai-scenario.sh')
+    writeFileSync(scriptPath, script)
+    const result = spawnSync('/bin/bash', [scriptPath], {
+      env: hostSafeChildEnv(h.root, { tools: ['cp'], extras: { SLACK_STATE_DIR: h.root, REAL_AGENT_MODEL_PIN: e.model } }),
+      encoding: 'utf8', timeout: 3500,
+    })
+    expect(result.error).toBeUndefined()
+    expect(result.stderr).toContain('no valid message-delivered timestamp')
+    expect(result.stderr).toContain('record-exit:75')
+    if (caller === 'diagnostic') expect(result.stdout.match(/completion-proven/g)).toHaveLength(1)
+    if (outcome === 'settles') {
+      expect(result.status).toBe(0)
+      expect(result.stderr).toContain('record-exit:0')
+      expect(result.stdout).toContain('record-complete')
+    } else {
+      expect(result.status).toBe(1)
+      expect(result.stdout).not.toContain('record-complete')
+      if (outcome === 'wrong readback') {
+        expect(result.stderr).toContain('AI read-back field differs')
+        expect(result.stderr.match(/record-exit:75/g)).toHaveLength(1)
+        expect(result.stderr.match(/record-exit:1\n/g)).toHaveLength(1)
+        expect(result.stderr).not.toContain('watchdog')
+      }
+      else expect(result.stderr).toContain('no-progress watchdog')
+    }
+  })
 
 const missingReceipt = 'AI readback has missing/ambiguous own receipt'
 test.each([

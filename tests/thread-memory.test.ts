@@ -14,6 +14,7 @@ import { basename, join, relative } from 'node:path'
 import { THREAD_MEMORY_LOOKUP_METHODS, MetadataCancelledError, classifyMetadataFailure, createMetadataAttempts, metadataRetryDelay, THREAD_MEMORY_JOIN_SAVE_WINDOW_MS as JOIN_SAVE_WINDOW_MS, THREAD_MEMORY_JOIN_SAVE_MAX_REQUESTS as JOIN_SAVE_MAX_REQUESTS, type MetadataFailure, createThreadMemory, isThreadMemoryRecord, parseThreadMemoryRecord, serializeThreadMemoryRecords, THREAD_MEMORY_COMPACTION_SLICE, THREAD_MEMORY_DIRECTORY_MODE, THREAD_MEMORY_FILE_MODE, normaliseOwnPostText, ownPostDigest, type OwnPostIntent, type ThreadJoin, type ThreadMemory, type ThreadMemoryCompaction } from '../src/thread-memory.ts'
 import { THREAD_MEMORY_LOOKUP_DEADLINE_MS, THREAD_MEMORY_RETRY_MAX_MS, THREAD_MEMORY_RETRY_MIN_MS, THREAD_MEMORY_NOTICE_MAX_CHARS, THREAD_MEMORY_REWRITE_CHUNK_BYTES, THREAD_MEMORY_REWRITE_FSYNC_BYTES, THREAD_MEMORY_COMPACT_BACKLOG_MAX_MS } from '../src/delivery-constants.ts'
 import { makeBacklogMemory } from './test-helpers/thread-memory-backlog.ts'
+import * as deliveryConstants from '../src/delivery-constants.ts'
 import { makeRoutingHarness, observedMembership, resetRoutingState, NEVER_FIRE_RESTART_DELAY_S, type RoutingHarness } from './test-helpers/persona-routing-harness.ts'
 import { makeChannelMessage, mentionText, INITIAL_CREDENTIALS, slackHttpError, slackPlatformError, slackRateLimited, makeDeferredWebApiCall, makeStubSlack } from './test-helpers/slack-stub.ts'
 import { createFakeClock } from './test-helpers/fake-clock.ts'
@@ -37,7 +38,7 @@ import { makeOwnPostHarness, type OwnPostHarness } from './test-helpers/own-post
 import { channelPopulation, makeSharedAuthority, membershipPage, readSharedState, FIXTURE_THREAD_HYBRID_SINCE_PREFIX } from './test-helpers/shared-channels.ts'
 import { makeReloadHarness, type ReloadRun } from './test-helpers/reload-harness.ts'
 import { acceptedRecord, deliveredRecord, fixedRecord, injectedInput, makeQueue, queuePath, seedQueue, slackInput, memoryHold, heldSlackInput } from './test-helpers/delivery-queue.ts'
-import { durableIo } from './test-helpers/durable-io.ts'
+import { durableIo, holdFirstRewriteWrite } from './test-helpers/durable-io.ts'
 import { MEMBERSHIP_PAGE_LIMIT, MEMBERSHIP_RETRY_MIN_MS } from '../src/channel-membership-retry.ts'
 import { _resetRegistry } from '../src/registry.ts'
 import { _resetAckTracker } from '../src/ack-tracker.ts'
@@ -294,7 +295,7 @@ describe('Thread Memory store', () => {
     expect(savedJoins(h).at(-1)!.seq).toBe(highWater + 1)
   })
 
-  test.each(['writeSync', 'fsync', 'rename'] as const)('pre-rename compaction %s failure leaves original bytes and keeps memory usable', async op => {
+  test.each(['write', 'fsync', 'rename'] as const)('pre-rename compaction %s failure leaves original bytes and keeps memory usable', async op => {
     const h = fixture(); await h.start()
     await h.memory.saveJoins('alpha', [h.fact()]); const before = journalBytes(h)
     const error = h.io.fail(op)
@@ -2635,7 +2636,7 @@ describe('SR-9.11 Thread Memory maintenance beside acceptance', () => {
     }
     for (const h of runs.splice(0)) { await h.close(); expect(h.clock.pendingCount()).toBe(0) }
   })
-  const writes = (h: Awaited<ReturnType<typeof setup>>, key = 'alpha') => h.io.calls.filter(c => c.op === 'writeSync' && c.path.startsWith(`${threadPath(h.stateDir, key)}.`))
+  const writes = (h: Awaited<ReturnType<typeof setup>>, key = 'alpha') => h.io.calls.filter(c => c.op === 'write' && c.path.startsWith(`${threadPath(h.stateDir, key)}.`))
 
   test('a maintenance backlog wait leaves the memory writer free for a durable join save', async () => {
     const h = await setup(); await h.start(); await h.dirty(); h.reset()
@@ -2754,9 +2755,9 @@ describe('SR-9.11 Thread Memory maintenance beside acceptance', () => {
     await h.clock.advance(1)
     temp.release(); await complete; await h.seal.flush()
     expect(h.bytes().equals(expected)).toBe(true)
-    const operations = h.io.calls.filter(c => ['writeSync', 'fsync', 'rename'].includes(c.op))
+    const operations = h.io.calls.filter(c => ['write', 'writeSync', 'fsync', 'rename'].includes(c.op))
     const tempPath = writes(h)[0]!.path
-    const steps = [...writes(h).map(c => `writeSync:${c.path}`), `fsync:${tempPath}`, `rename:${tempPath}`, `fsync:${join(h.stateDir, 'threads')}`]
+    const steps = [...writes(h).map(c => `write:${c.path}`), `fsync:${tempPath}`, `rename:${tempPath}`, `fsync:${join(h.stateDir, 'threads')}`]
     expect(operations.map(c => `${c.op}:${c.path}`)).toEqual(steps)
     expect(h.sealCalls).toEqual([{ key: 'alpha', steps }])
     expect(h.completed).toEqual([{ key: 'alpha', startMonoMs: started, writeStartMonoMs: started, endMonoMs: started + 1, outcome: 'rewritten' }])
@@ -2849,11 +2850,10 @@ describe('SR-9.11 Thread Memory maintenance beside acceptance', () => {
 
   test.each(['strict', 'open'] as const)('%s intake reaches a partial rewrite, decides, stores and acks before it completes; its memory append waits', async mode => {
     resetRoutingState()
-    const dir = mkdtempSync(join(tmpdir(), 'thread-memory-intake-rewrite-')), io = threadFsControls(dir), base = io.fs
+    const dir = mkdtempSync(join(tmpdir(), 'thread-memory-intake-rewrite-')), io = threadFsControls(dir)
     const slices: Buffer[] = [], order: string[] = [], first = Promise.withResolvers<void>()
     let atFirstWrite: (() => void) | undefined, partialBytes = 0, decisionBytes = 0, tempPath = '', receive: Promise<void> | undefined
-    const seam = { ...base, writeSync(fd: number, bytes: Uint8Array, offset: number, length: number, position?: number | null) {
-      const written = base.writeSync(fd, bytes, offset, length, position), call = io.calls.at(-1)!
+    io.control.afterWrite = ({ bytes, offset }, written, call) => {
       if (call.path.endsWith('.tmp') && atFirstWrite) {
         slices.push(Buffer.from(bytes.subarray(offset, offset + written)))
         tempPath = call.path; partialBytes = statSync(call.path).size
@@ -2861,10 +2861,9 @@ describe('SR-9.11 Thread Memory maintenance beside acceptance', () => {
         order.push('first-slice'); submit(); first.resolve()
       } else if (call.path.endsWith('.tmp')) slices.push(Buffer.from(bytes.subarray(offset, offset + written)))
       else if (call.path === threadPath(dir)) order.push('memory-append')
-      return written
-    } } as typeof base
+    }
     const h = makeRoutingHarness([{ name: 'alpha', channels: [{ id: C.primary, delivery: 'thread_hybrid' }], dm: { enabled: true } }], dir,
-      { mode, threadMemory: { fs: { ...io, fs: seam } }, membership: observedMembership({ alpha: [C.primary] }), restartDelayS: NEVER_FIRE_RESTART_DELAY_S })
+      { mode, threadMemory: { fs: io }, membership: observedMembership({ alpha: [C.primary] }), restartDelayS: NEVER_FIRE_RESTART_DELAY_S })
     const temp = io.hold('fsync', 'alpha', { match: p => p.endsWith('.tmp') })
     const run: typeof routingRuns[number] = { h, dir, release: temp.release }; routingRuns.push(run)
     await h.ready()
@@ -2968,6 +2967,13 @@ describe('SR-9.11 Thread Memory maintenance beside acceptance', () => {
           resume(); await h.clock.flush()
         }
         if (fsHeld) { temp.release(); fsHeld = false; await h.clock.flush() }
+        const pacing = h.clock.pending().filter(t => t.delayMs === deliveryConstants.THREAD_MEMORY_REWRITE_BACKLOG_PAUSE_MS)
+        if (pacing.length) {
+          expect(h.queue.hasAcceptanceBacklog!('alpha')).toBe(true)
+          await h.clock.advanceTo(Math.min(...pacing.map(t => t.dueAt)))
+          expect(h.queue.hasAcceptanceBacklog!('alpha')).toBe(true)
+          expect(cleared).toBe(false)
+        }
         await h.clock.flush()
       }
       expect(h.completed.map(c => c.outcome)).toEqual(['rewritten'])
@@ -2988,7 +2994,188 @@ describe('SR-9.11 Thread Memory maintenance beside acceptance', () => {
   })
 })
 
+describe('b.x3e Thread Memory rewrite pacing', () => {
+  const pause = () => deliveryConstants.THREAD_MEMORY_REWRITE_BACKLOG_PAUSE_MS
+  const runs: Awaited<ReturnType<typeof makeBacklogMemory>>[] = []
+  const turn = () => new Promise<void>(resolve => setImmediate(resolve))
+  const writes = (h: typeof runs[number]) => h.io.calls.filter(c => c.op === 'write' && c.path.endsWith('.tmp'))
+  const timers = (h: typeof runs[number]) => h.clock.pending().filter(t => t.delayMs === pause())
+  afterEach(async () => { for (const h of runs.splice(0)) await h.close() })
+  async function prepared(keys = ['alpha'], options: Parameters<typeof makeBacklogMemory>[1] = {}, large = true) {
+    const h = await makeBacklogMemory(keys, options); runs.push(h); await h.start()
+    if (large) {
+      const facts = Array.from({ length: 8 * THREAD_MEMORY_COMPACTION_SLICE }, () => h.fact())
+      expect(await h.memory.saveJoins('alpha', facts)).toEqual({ kind: 'saved' })
+    }
+    const image = h.image()
+    if (large) expect(image.length).toBeGreaterThan(THREAD_MEMORY_REWRITE_FSYNC_BYTES)
+    else expect(image.length).toBeLessThan(THREAD_MEMORY_REWRITE_CHUNK_BYTES)
+    h.reset()
+    return { h, image, pieces: Math.ceil(image.length / THREAD_MEMORY_REWRITE_CHUNK_BYTES) }
+  }
+  function expectImageAndDurability(h: typeof runs[number], image: Buffer) {
+    expect(h.bytes().equals(image)).toBe(true)
+    const expected: string[] = []
+    for (let written = 0, unsynced = 0; written < image.length;) {
+      const bytes = Math.min(THREAD_MEMORY_REWRITE_CHUNK_BYTES, image.length - written)
+      written += bytes; unsynced += bytes; expected.push('write:temp')
+      if (unsynced >= THREAD_MEMORY_REWRITE_FSYNC_BYTES && written < image.length) { expected.push('fsync:temp'); unsynced = 0 }
+    }
+    expected.push('fsync:temp', 'rename:temp', 'fsync:directory')
+    expect(h.io.calls.filter(c => ['write', 'writeSync', 'fsync', 'rename'].includes(c.op))
+      .map(c => `${c.op}:${c.path.endsWith('.tmp') ? 'temp' : 'directory'}`)).toEqual(expected)
+    expect(h.completed.map(c => c.outcome)).toEqual(['rewritten'])
+    expect(readdirSync(join(h.stateDir, 'threads')).filter(name => name.endsWith('.tmp'))).toEqual([])
+    expect(timers(h)).toEqual([]); expect(h.backlogWaitCount()).toBe(0)
+  }
+  function firstWrite(h: typeof runs[number]) {
+    const first = Promise.withResolvers<void>()
+    h.io.control.afterWrite = (_write, _written, call) => { if (call.path.endsWith('.tmp')) first.resolve() }
+    return first.promise
+  }
+
+  test('the requested rewrite backlog pause is 5 ms', () => { expect(pause()).toBe(5) })
+
+  test.each(['timer', 'early clear'] as const)('b.x3e mechanism B: an acceptance fsync gets the next piece boundary until %s, with exact bytes and durability', async finish => {
+    const { h, image, pieces } = await prepared(), backlog = await h.backlog()
+    const scheduled = spyOn(h.clock, 'setTimeout'), first = firstWrite(h)
+    let completed = false
+    const rewriting = h.memory.compact('alpha').then(() => { completed = true })
+    try {
+      await first
+      expect(scheduled.mock.calls.filter(([, ms]) => ms === pause())).toHaveLength(0) // No pause before the first piece.
+      for (let boundary = 1; boundary < pieces; boundary++) {
+        await h.clock.flush(); await turn(); await h.clock.flush()
+        expect(writes(h)).toHaveLength(boundary) // Step-(1)-only source dispatches the next piece here.
+        expect(completed).toBe(false)
+        expect(h.queue.hasAcceptanceBacklog!('alpha')).toBe(true)
+        expect(h.backlogWaitCount()).toBe(1)
+        expect(timers(h).map(t => [t.delayMs, t.dueAt - h.clock.now()])).toEqual([[pause(), pause()]])
+        const at = h.clock.now()
+        await h.clock.advance(pause() - 1)
+        expect(writes(h)).toHaveLength(boundary)
+        expect(h.backlogWaitCount()).toBe(1)
+        if (finish === 'early clear') {
+          backlog.release(); expect((await backlog.pending).status).toBe('accepted')
+          await rewriting
+          expect(h.clock.now()).toBe(at + pause() - 1)
+          break
+        }
+        await h.clock.advance(1)
+        expect(h.queue.hasAcceptanceBacklog!('alpha')).toBe(true)
+        expect(h.backlogWaitCount()).toBe(0)
+        expect(timers(h)).toEqual([])
+        expect(writes(h)).toHaveLength(boundary + 1)
+      }
+      await rewriting
+      expect(scheduled.mock.calls.filter(([, ms]) => ms === pause())).toHaveLength(finish === 'timer' ? pieces - 1 : 1)
+      expect(writes(h)).toHaveLength(pieces) // No pause after the last piece.
+      expectImageAndDurability(h, image)
+      if (finish === 'timer') expect(h.queue.hasAcceptanceBacklog!('alpha')).toBe(true)
+    } finally { scheduled.mockRestore(); backlog.release(); await backlog.pending; await rewriting }
+  })
+
+  test.each(['no backlog', 'other persona', 'one piece'] as const)('%s adds no pacing timer or subscription', async mode => {
+    const { h, image } = await prepared(mode === 'other persona' ? ['alpha', 'beta'] : ['alpha'], {}, mode !== 'one piece')
+    const backlog = mode === 'no backlog' ? undefined : await h.backlog(mode === 'other persona' ? 'beta' : 'alpha')
+    const scheduled = spyOn(h.clock, 'setTimeout')
+    try {
+      await h.memory.compact('alpha')
+      expect(scheduled.mock.calls.filter(([, ms]) => ms === pause())).toHaveLength(0)
+      expectImageAndDurability(h, image)
+      if (backlog) expect(h.queue.hasAcceptanceBacklog!(mode === 'other persona' ? 'beta' : 'alpha')).toBe(true)
+    } finally { scheduled.mockRestore(); backlog?.release(); await backlog?.pending }
+  })
+
+  test.each(['synchronous notification', 'clear without notification'] as const)('clear-on-subscribe race: %s cancels its timer and listener', async race => {
+    let active = false, subscriptions = 0, removals = 0
+    const { h, image, pieces } = await prepared(['alpha'], { acceptanceBacklog: {
+      has: key => key === 'alpha' && active,
+      onCleared(key, callback) {
+        expect(key).toBe('alpha'); subscriptions++; active = false
+        if (race === 'synchronous notification') callback()
+        return () => { removals++ }
+      },
+    } })
+    active = true
+    const scheduled = spyOn(h.clock, 'setTimeout')
+    try {
+      await h.memory.compact('alpha')
+      expect(subscriptions).toBe(1); expect(removals).toBe(1)
+      expect(scheduled.mock.calls.filter(([, ms]) => ms === pause())).toHaveLength(1)
+      expect(h.clock.now()).toBe(0); expect(writes(h)).toHaveLength(pieces)
+      expectImageAndDurability(h, image)
+    } finally { scheduled.mockRestore() }
+  })
+
+  test('a failed next-piece write retains the original and leaves no pacing timer, listener or temp', async () => {
+    const { h, image } = await prepared(), backlog = await h.backlog(), first = firstWrite(h)
+    const before = h.bytes(), rewriting = h.memory.compact('alpha')
+    try {
+      await first; await h.clock.flush(); await turn(); await h.clock.flush()
+      expect(writes(h)).toHaveLength(1); expect(timers(h)).toHaveLength(1); expect(h.backlogWaitCount()).toBe(1)
+      const error = h.io.fail('write', 'alpha', { times: 1, match: path => path.endsWith('.tmp') })
+      await h.clock.advance(pause()); await rewriting
+      expect(writes(h)).toHaveLength(2)
+      expect(h.events.at(-1)).toMatchObject({ type: 'compaction-failed', error })
+      expect(h.bytes()).toEqual(before); expect(h.completed).toEqual([])
+      expect(timers(h)).toEqual([]); expect(h.backlogWaitCount()).toBe(0)
+      expect(readdirSync(join(h.stateDir, 'threads')).filter(name => name.endsWith('.tmp'))).toEqual([])
+      backlog.release(); await backlog.pending; h.io.heal(); h.reset()
+      await h.memory.compact('alpha'); expectImageAndDurability(h, image)
+    } finally { backlog.release(); await backlog.pending; await rewriting }
+  })
+
+  test('a subscription setup failure preserves its error and old journal and clears the pacing timer', async () => {
+    let active = false, subscriptions = 0
+    const error = new Error('fixture backlog subscribe refused')
+    const { h } = await prepared(['alpha'], { acceptanceBacklog: { has: () => active,
+      onCleared() { subscriptions++; throw error },
+    } })
+    const before = h.bytes(); active = true
+    await h.memory.compact('alpha')
+    expect(subscriptions).toBe(1); expect(writes(h)).toHaveLength(1)
+    expect(h.events.at(-1)).toMatchObject({ type: 'compaction-failed', error })
+    expect(h.bytes()).toEqual(before); expect(h.completed).toEqual([])
+    expect(timers(h)).toEqual([]); expect(h.backlogWaitCount()).toBe(0)
+    expect(readdirSync(join(h.stateDir, 'threads')).filter(name => name.endsWith('.tmp'))).toEqual([])
+  })
+})
+
 describe('Thread Memory compaction in slices', () => {
+  test('b.x3e: Thread Memory compaction lets queue acceptance finish while a rewrite piece is still being written', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'thread-memory-'))
+    const io = threadFsControls(dir)
+    const slow = holdFirstRewriteWrite(path => path.startsWith(`${threadPath(dir)}.`) && path.endsWith('.tmp'),
+      { armed: false, base: io.fs })
+    const h = fixture({ seal: true, fs: { ...io, fs: slow.fs } }, dir)
+    await h.start()
+    const fact = h.fact()
+    expect(await h.memory.saveJoins('alpha', [fact])).toEqual({ kind: 'saved' })
+    await h.memory.compact('alpha')
+    const before = journalBytes(h)
+    slow.writes.length = 0; slow.state.armed = true
+    let completed = false
+    const rewriting = h.memory.compact('alpha').then(() => { completed = true })
+    try {
+      await slow.reached()
+      await new Promise<void>(resolve => setImmediate(resolve))
+      expect(slow.writes[0]?.completed).toBe(false)
+      expect(completed).toBe(false)
+      expect(journalBytes(h)).toEqual(before)
+      expect(await h.queue!.accept('alpha', injectedInput({ text: 'saved during the rewrite write' })))
+        .toMatchObject({ status: 'accepted', seq: 1 })
+      expect(readFileSync(queuePath(dir), 'utf8')).toContain('saved during the rewrite write')
+      expect(slow.writes).toHaveLength(1)
+      expect(slow.writes[0]?.completed).toBe(false)
+      expect(completed).toBe(false)
+    } finally { slow.gate.release(); await rewriting }
+    expect(slow.writes[0]?.completed).toBe(true)
+    expect(journalBytes(h)).toEqual(before)
+    expectOnlySavedJoin(h, fact)
+    expect(h.events.filter(event => event.type === 'compaction-failed')).toEqual([])
+  })
+
   test('THREAD_MEMORY_REWRITE_CHUNK_BYTES is 256 KiB (SR-2.4.5)', () => {
     expect(THREAD_MEMORY_REWRITE_CHUNK_BYTES).toBe(262_144)
   })
@@ -3005,13 +3192,12 @@ describe('Thread Memory compaction in slices', () => {
   }>()
   function rewriteFixture(options: ThreadHarnessOptions = {}, dir = mkdtempSync(join(tmpdir(), 'thread-memory-'))) {
     const io = options.fs ?? threadFsControls(dir), base = io.fs
-    const fs = { ...base, writeSync(fd: number, bytes: Uint8Array, offset: number, length: number, position?: number | null) {
-      const start = base.fstatSync(fd).size
-      const written = base.writeSync(fd, bytes, offset, length, position)
-      rewriteWrites.set(io.calls.at(-1)!, { start, position, bytes: Buffer.from(bytes.subarray(offset, offset + written)) })
-      return written
-    } } as typeof base
-    return fixture({ ...options, fs: { ...io, fs } }, dir)
+    const starts = new WeakMap<object, number>()
+    io.control.beforeWrite = (write, call) => { starts.set(call, base.fstatSync(write.fd).size) }
+    io.control.afterWrite = ({ bytes, offset, position }, written, call) => {
+      rewriteWrites.set(call, { start: starts.get(call)!, position, bytes: Buffer.from(bytes.subarray(offset, offset + written)) })
+    }
+    return fixture({ ...options, fs: io }, dir)
   }
   const rootOf = (i: number) => `1700000000.${100_000 + i}`
   const isTemp = (h: ThreadMemoryHarness) => (path: string) => path.startsWith(`${threadPath(h.stateDir)}.`) && path.endsWith('.tmp')
@@ -3047,10 +3233,10 @@ describe('Thread Memory compaction in slices', () => {
   }
   // Record the real durability boundaries, including their order before entryCompacted.
   const operations = (h: ThreadMemoryHarness) => h.io.calls
-    .filter(c => ['writeSync', 'fsync', 'rename'].includes(c.op))
+    .filter(c => ['write', 'writeSync', 'fsync', 'rename'].includes(c.op))
     .map(c => `${c.op}:${isTemp(h)(c.path) ? 'temp' : c.path === join(h.stateDir, 'threads') ? 'directory' : c.path === h.stateDir ? 'parent' : 'journal'}`)
   function fullRewrite(h: ThreadMemoryHarness, image: Uint8Array = journalBytes(h)) {
-    const calls = h.io.calls.filter(c => c.op === 'writeSync' && isTemp(h)(c.path))
+    const calls = h.io.calls.filter(c => c.op === 'write' && isTemp(h)(c.path))
     expect(calls.length).toBeGreaterThan(0)
     expect(new Set(calls.map(c => c.path)).size).toBe(1)
     let covered = 0, unsynced = 0
@@ -3065,7 +3251,7 @@ describe('Thread Memory compaction in slices', () => {
       expect(write.bytes.equals(image.subarray(covered, covered + write.bytes.length))).toBe(true)
       covered += write.bytes.length
       unsynced += write.bytes.length
-      steps.push('writeSync:temp')
+      steps.push('write:temp')
       if (unsynced === THREAD_MEMORY_REWRITE_FSYNC_BYTES && covered < image.length) {
         steps.push('fsync:temp'); unsynced = 0
       }
@@ -3132,17 +3318,13 @@ describe('Thread Memory compaction in slices', () => {
     const turns: Array<{ copied: number; written: number }> = []
     let measuring = false, maintenance: (() => void) | undefined
     const writes: Array<{ key: string; bytes: number }> = []
-    const base = io.fs, fs = { ...base,
-      writeSync(fd: number, bytes: Uint8Array, offset: number, length: number, position?: number | null) {
-        const written = base.writeSync(fd, bytes, offset, length, position)
-        if (measuring) {
-          turns.at(-1)!.written += written
-          const path = io.calls.at(-1)!.path
-          writes.push({ key: keys.find(key => path.startsWith(`${threadPath(dir, key)}.`)) ?? '<unexpected>', bytes: written })
-        }
-        return written
-      },
-    } as typeof base
+    io.control.afterWrite = (_write, written, { path }) => {
+      if (measuring) {
+        turns.at(-1)!.written += written
+        writes.push({ key: keys.find(key => path.startsWith(`${threadPath(dir, key)}.`)) ?? '<unexpected>', bytes: written })
+      }
+    }
+    const fs = io.fs
     const seal = createThreadMemorySeal({ stateDir: dir, queueJournalPath: key => queuePath(dir, key),
       appliedKeys: () => keys, threadHybrid: () => true, created: () => true })
     const memory = createThreadMemory({ stateDir: dir, fs, seal, now: clock.now, monotonicNow: clock.now,
@@ -3180,7 +3362,7 @@ describe('Thread Memory compaction in slices', () => {
       const sealSpy = spyOn(seal, 'entryCompacted').mockImplementation((key, storeId, lastRecordNumber) => {
         sealed.push({ key, lastRecordNumber, steps: io.calls.filter(c =>
           (c.path.startsWith(`${threadPath(dir, key)}.`) || c.path === join(dir, 'threads')) &&
-          ['writeSync', 'fsync', 'rename'].includes(c.op)).map(c => `${c.op}:${c.path === join(dir, 'threads') ? 'directory' : 'temp'}`) })
+          ['write', 'writeSync', 'fsync', 'rename'].includes(c.op)).map(c => `${c.op}:${c.path === join(dir, 'threads') ? 'directory' : 'temp'}`) })
         return entryCompacted(key, storeId, lastRecordNumber)
       })
       restoreSeal = () => sealSpy.mockRestore()
@@ -3225,7 +3407,7 @@ describe('Thread Memory compaction in slices', () => {
         const notification = sealed.find(s => s.key === key)!
         expect(notification.lastRecordNumber).toBe(count + 2)
         // Shared-directory syncs from the other persona may interleave.
-        expect(notification.steps.filter(s => s !== 'fsync:directory').slice(-3)).toEqual(['writeSync:temp', 'fsync:temp', 'rename:temp'])
+        expect(notification.steps.filter(s => s !== 'fsync:directory').slice(-3)).toEqual(['write:temp', 'fsync:temp', 'rename:temp'])
         expect(notification.steps.at(-1)).toBe('fsync:directory')
       }
       expect(writes.every(w => keys.includes(w.key) && w.bytes > 0 && w.bytes <= THREAD_MEMORY_REWRITE_CHUNK_BYTES)).toBe(true)
@@ -3614,7 +3796,7 @@ describe('Thread Memory compaction in slices', () => {
 
     test.each(['write', 'file fsync', 'rename', 'directory fsync'] as const)('a rewrite failing at %s certifies nothing for the next maintenance pass', async step => {
       const { h, probe } = await established()
-      const op = step === 'write' ? 'writeSync' : step === 'rename' ? 'rename' : 'fsync'
+      const op = step === 'write' ? 'write' : step === 'rename' ? 'rename' : 'fsync'
       const error = h.io.fail(op, 'alpha', { match: step === 'directory fsync' ? p => p === join(h.stateDir, 'threads') : isTemp(h) })
       await h.memory.compact('alpha')
       expect(probe.completed).toEqual([]); expect(probe.sealed).toEqual([])
@@ -3679,7 +3861,7 @@ describe('Thread Memory compaction in slices', () => {
       expect(probe.completed.map(c => [c.key, c.outcome]).sort()).toEqual([['alpha', 'rewritten'], ['beta', 'rewritten']])
       for (const key of ['alpha', 'beta']) {
         expect(h.io.calls.filter(c => c.path.startsWith(`${threadPath(h.stateDir, key)}.`) &&
-          ['writeSync', 'fsync', 'rename'].includes(c.op)).map(c => c.op)).toEqual(['writeSync', 'fsync', 'rename'])
+          ['write', 'writeSync', 'fsync', 'rename'].includes(c.op)).map(c => c.op)).toEqual(['write', 'fsync', 'rename'])
       }
       expect(h.io.calls.filter(c => c.op === 'fsync' && c.path === join(h.stateDir, 'threads'))).toHaveLength(2)
       expect(probe.sealed.map(c => c.key).sort()).toEqual(['alpha', 'beta'])
@@ -3696,8 +3878,8 @@ describe('Thread Memory compaction in slices', () => {
         now = 100
       } finally { held.release(); await loading }
       expect(probe.completed).toEqual([{ key: 'beta', startMonoMs: 16, writeStartMonoMs: 17, endMonoMs: 100, outcome: 'rewritten' }])
-      expect(h.io.calls.filter(c => ['writeSync', 'fsync', 'rename'].includes(c.op)).map(c => c.op))
-        .toEqual(['writeSync', 'fsync', 'rename', 'fsync'])
+      expect(h.io.calls.filter(c => ['write', 'writeSync', 'fsync', 'rename'].includes(c.op)).map(c => c.op))
+        .toEqual(['write', 'fsync', 'rename', 'fsync'])
       expect(probe.sealed.map(c => c.key)).toEqual(['beta'])
     })
 
@@ -3729,12 +3911,12 @@ describe('Thread Memory compaction in slices', () => {
     test('rewrite write start follows the yielding image build and precedes its first chunk', async () => {
       let now = 10
       const { h } = await large('alternate', { monotonicNow: () => now })
-      const probe = observe(h), writeSync = h.io.fs.writeSync.bind(h.io.fs)
-      spies.push(spyOn(h.io.fs, 'writeSync').mockImplementation(((fd: number, bytes: Uint8Array, offset: number, length: number, position?: number | null) => {
-        const written = writeSync(fd, bytes, offset, length, position)
-        if (isTemp(h)(h.io.calls.at(-1)!.path)) now = 30
-        return written
-      }) as typeof h.io.fs.writeSync))
+      const probe = observe(h), afterWrite = h.io.control.afterWrite
+      h.io.control.afterWrite = (write, written, call) => {
+        afterWrite(write, written, call)
+        if (isTemp(h)(call.path)) now = 30
+      }
+      spies.push({ mockRestore() { h.io.control.afterWrite = afterWrite } })
       // The build must yield before writing even its first piece.
       setImmediate(() => { now = 20 })
       await h.memory.compact('alpha')

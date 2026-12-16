@@ -587,7 +587,9 @@
 #                                      its parent is the scenario's own shell ($$), as the shim logs
 #   ad_capture <arg>...                the same, as a direct child of the shell; set AD_RC, AD_OUT
 #                                      (stdout file) and AD_ERR (stderr file); never fails on the
-#                                      call's status
+#                                      call's status. One attempt, including dynamic argv.
+#   ad_capture_retry <arg>...          opt-in captured get/list/status ErrStoreBusy retry, at most five
+#                                      attempts, retaining each reply. Not for timed/counting consumers.
 #   ad_admin <arg>...                  `ad` for agent-director-admin at the admin path (its shim):
 #   ad_admin_capture <arg>...          and `ad_capture` for it. agent-director-admin is the
 #                                      operator tool that holds `kill-finished` and `delete`; a
@@ -3313,11 +3315,29 @@ ad() {
 ad_capture() {
     require_ci_image "ad_capture $*"
     require_scenario_home "ad_capture $*"
-    _SCENARIO_AD_COUNT=$(( _SCENARIO_AD_COUNT + 1 ))
-    AD_OUT="${SCENARIO_ROOT}/ad.${_SCENARIO_AD_COUNT}.out"
-    AD_ERR="${SCENARIO_ROOT}/ad.${_SCENARIO_AD_COUNT}.err"
-    AD_RC=0
-    "${SCENARIO_AD_ROOT}/bin/agent-director" "$@" > "${AD_OUT}" 2> "${AD_ERR}" || AD_RC=$?
+    local attempt=1 max_attempts="${_SCENARIO_AD_CAPTURE_ATTEMPTS:-1}"
+    while :; do
+        _SCENARIO_AD_COUNT=$(( _SCENARIO_AD_COUNT + 1 ))
+        AD_OUT="${SCENARIO_ROOT}/ad.${_SCENARIO_AD_COUNT}.out"
+        AD_ERR="${SCENARIO_ROOT}/ad.${_SCENARIO_AD_COUNT}.err"
+        AD_RC=0
+        "${SCENARIO_AD_ROOT}/bin/agent-director" "$@" > "${AD_OUT}" 2> "${AD_ERR}" || AD_RC=$?
+        (( AD_RC != 0 && attempt < max_attempts )) || break
+        case "${1:-}" in get | list | status) ;; *) break ;; esac
+        # AD caller-contract.md, active row checks: a read may return
+        # ErrStoreBusy on contention/allowance expiry. Never retry CSCB calls,
+        # lifecycle/input verbs, malformed errors or another error class.
+        jq -es 'length==1 and .[0].err_name=="ErrStoreBusy"' "${AD_ERR}" > /dev/null 2>&1 || break
+        attempt=$(( attempt + 1 ))
+        sleep 0.25
+    done
+}
+
+ad_capture_retry() {
+    require_ci_image "ad_capture_retry $*"
+    require_scenario_home "ad_capture_retry $*"
+    local _SCENARIO_AD_CAPTURE_ATTEMPTS=5
+    ad_capture "$@"
 }
 
 ad_admin() {
@@ -8211,10 +8231,24 @@ covered_lifecycle_row_snapshot() {
     require_ci_image covered_lifecycle_row_snapshot
     require_scenario_home covered_lifecycle_row_snapshot
     _scenario_tmux_check covered_lifecycle_row_snapshot
-    local id="$1" output="$2" recorded pid start pane token name sid panes store owner count=0 got_name got_pane got_pid
+    local id="$1" output="$2" recorded pid start pane token name sid panes store owner count=0 got_name got_pane got_pid attempt liveness
     _scenario_check_instance_id covered_lifecycle_row_snapshot "${id}"
-    ad_capture get --instance-id "${id}"
-    (( AD_RC == 0 )) || return 1
+    # Wait only for AD's own process verdict; unknown is never treated as alive.
+    # Forty reads with 250 ms spacing bound contention without changing any
+    # production deadline or adopting an unverified process identity.
+    for (( attempt=1; attempt<=40; attempt++ )); do
+        COVERED_LIFECYCLE_FAILURE="${id}: authoritative get failed"
+        ad_capture get --instance-id "${id}"
+        (( AD_RC == 0 )) || return 1
+        COVERED_LIFECYCLE_FAILURE="${id}: malformed or foreign authoritative row"
+        liveness="$(jq -er --arg id "${id}" 'select(.instance_id==$id) | .process_liveness |
+          select(.=="alive" or .=="unknown" or .=="dead")' "${AD_OUT}")" || return 1
+        [[ "${liveness}" != alive ]] || break
+        COVERED_LIFECYCLE_FAILURE="${id}: AD process_liveness=${liveness}; alive required (attempt ${attempt}/40)"
+        [[ "${liveness}" == unknown ]] && (( attempt < 40 )) || return 1
+        sleep 0.25
+    done
+    COVERED_LIFECYCLE_FAILURE="${id}: recorded identity or process/pane ownership mismatch"
     recorded="$(_scenario_store_read covered_lifecycle_row_snapshot \
         "SELECT instance_id, session_id, tmux_session_name, launch_token, pid, proc_starttime, pane_id, pane_pid, pane_starttime FROM spawns WHERE instance_id = '${id}'" json)" || return 1
     recorded="$(jq -ce --slurpfile row "${AD_OUT}" 'select(length==1)|.[0]|
@@ -8245,7 +8279,10 @@ covered_lifecycle_snapshot() {
     require_scenario_home covered_lifecycle_snapshot
     local id="$1" output="$2" server="$3" count file="${SCENARIO_BIN}/stub-claude-launches.jsonl"
     covered_lifecycle_row_snapshot "${id}" "${output}.row" || return 1
+    COVERED_LIFECYCLE_FAILURE="${id}: worker launch count unavailable"
     count="$(flock -s "${file}" jq -s --arg id "${id}" '[.[]|select(.instance_id==$id)]|length' "${file}")" || return 1
+    # shellcheck disable=SC2034 # read by the covered-regressions.sh caller on failure
+    COVERED_LIFECYCLE_FAILURE="${id}: snapshot requires own waiting/covered row and writable output"
     jq -e --arg id "${id}" --arg server "${server}" --argjson count "${count}" '
       select(.instance_id==$id and .state=="waiting" and .busy_send=="covered") |
       . + {fixture_observed_at_ms:(now*1000),fixture_worker_launch_count:$count,fixture_server_pid:$server}' \

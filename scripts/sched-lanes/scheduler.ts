@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto'
 import { closeSync, fsyncSync, openSync, renameSync, unlinkSync, writeSync } from 'node:fs'
 import { durableWriteFileSync } from '../../src/atomic-write.ts'
 import { join } from 'node:path'
-import { selectedJobs, type Job, type Plan } from './plan.ts'
+import { assertTimingBatch, isTimingJob, selectedJobs, TIMING_POLICY_REFUSAL, type Job, type Plan } from './plan.ts'
 import { BOT, BURST_HOSTS, BURST_HOST_MUTEX, BURST_ISOLATION, BURST_PARALLEL_LIMIT, CHANNEL, CLAUDE_SECRET, CODEX_HOST, type BurstIsolation } from './settings.ts'
 
 const HEAVY_EVIDENCE_RESERVE_SECONDS = 600
@@ -36,19 +36,27 @@ export function recordedIsolation(state: Pick<RunState, 'burstIsolation'>): Burs
 export function unpinnedBursts(isolation: BurstIsolation): boolean {
   return isolation === 'exclusive-parallel' || isolation === 'exclusive-serial'
 }
+/** Validate every timing intent before any scheduler call or persisted submit. */
+export function assertTimingSubmission(state: Pick<RunState, 'plan' | 'burstIsolation'>): void {
+  const jobs = selectedJobs(state.plan), timing = jobs.filter(isTimingJob)
+  if (timing.length > 1) throw new Error('Lane 2b executor partition drift')
+  if (timing.length && recordedIsolation(state) === 'shared-per-host') throw new Error(TIMING_POLICY_REFUSAL)
+  for (const job of timing) assertTimingBatch(job)
+}
 function configuredHost(remote: string | null | undefined, hosts: string[]): string | undefined {
   return typeof remote === 'string' && Array.isArray(hosts) ? hosts.find(host => remote === host || remote.startsWith(host + '.')) : undefined
 }
 
 /** Execution and final merge enforce the same persisted placement contract. */
 export function placementProblem(job: Job, status: Status, state?: PlacementState): string | null {
-  if (job.part !== 'bursts') return null
+  if (!isTimingJob(job)) return null
+  try { assertTimingBatch(job) } catch { return 'Lane 2b executor partition drift' }
   const record = state?.jobs?.[job.key]
   if (!state || !record || record.phase !== 'submitted' || !record.id || record.id !== status.id) return 'Burst placement has no matching persisted job'
   let isolation: BurstIsolation
   try { isolation = recordedIsolation(state) } catch { return 'Invalid burst isolation mode' }
   if (state.mutex !== null && (typeof state.mutex !== 'string' || state.mutex.length === 0)) return 'Burst placement mode missing'
-  if (isolation !== 'shared-per-host' && status.exclusive !== true) return 'Burst exclusive placement not confirmed'
+  if (isolation === 'shared-per-host' || status.exclusive !== true) return 'Burst exclusive placement not confirmed'
   if (unpinnedBursts(isolation)) {
     if (status.requested_host != null) return 'Unpinned burst has a requested host'
     // A queued job has not been placed yet; it still occupies a burst slot.
@@ -72,6 +80,11 @@ export function jobName(plan: Plan, job: Job): string { return `sl-${plan.commit
 export function jobContext(output: string, job: Job): string { return join(output, job.matrix || job.codex ? 'heavy' : 'lane') }
 export function submitArgs(output: string, state: RunState, job: Job, host: string | null): string[] {
   if (job.executor !== 'scheduler') throw new Error('Codex jobs belong on collab1, never the scheduler')
+  assertTimingSubmission(state)
+  if (isTimingJob(job)) {
+    if (recordedIsolation(state) === 'shared-per-host') throw new Error(TIMING_POLICY_REFUSAL)
+    assertTimingBatch(job)
+  }
   if (job.memory % 1024 ** 3 !== 0) throw new Error('Unsupported non-GiB committed memory cap')
   const selectedHeavy = state.plan.selection !== undefined && job.part === 'heavy' && job.matrix !== undefined && /^sel-[1-9][0-9]*$/.test(job.key)
   const args = ['submit', '--context', jobContext(output, job), '--dockerfile', `Dockerfile.${job.key}`, '--name', jobName(state.plan, job),
@@ -80,7 +93,7 @@ export function submitArgs(output: string, state: RunState, job: Job, host: stri
     '--timeout', job.timeoutMinutes % 60 === 0 ? `${job.timeoutMinutes / 60}h` : `${job.timeoutMinutes}m`]
   if (job.part === 'bursts') {
     const isolation = recordedIsolation(state)
-    if (isolation !== 'shared-per-host') args.push('--exclusive')
+    args.push('--exclusive')
     if (unpinnedBursts(isolation) && host !== null) throw new Error('Unpinned burst cannot request a host')
     if (state.mutex !== null) args.push('--host-mutex', state.mutex)
     else if (!unpinnedBursts(isolation)) {
@@ -106,11 +119,12 @@ export function submitArgs(output: string, state: RunState, job: Job, host: stri
   return args
 }
 export function newState(plan: Plan, treeHash: string, contexts: Record<string, string>, burstIsolation = BURST_ISOLATION): RunState {
-  return { version: 1, canaries: Object.fromEntries(plan.jobs.filter(j => j.part === 'bursts').map(j => [j.key, randomBytes(plan.canaryBytes).toString('hex')])), plan, treeHash, kitHash: '', packageSha256: '', contexts, burstIsolation, mutex: BURST_HOST_MUTEX, hosts: [...BURST_HOSTS], claudeSecret: CLAUDE_SECRET, codexHost: CODEX_HOST, latestChecked: false, jobs: {} }
+  return { version: 1, canaries: Object.fromEntries([...plan.jobs, ...(plan.selectedBurstJob ? [plan.selectedBurstJob] : [])].filter(j => j.part === 'bursts').map(j => [j.key, randomBytes(plan.canaryBytes).toString('hex')])), plan, treeHash, kitHash: '', packageSha256: '', contexts, burstIsolation, mutex: BURST_HOST_MUTEX, hosts: [...BURST_HOSTS], claudeSecret: CLAUDE_SECRET, codexHost: CODEX_HOST, latestChecked: false, jobs: {} }
 }
 
 /** Each persisted intent is consumed once, even if submit's reply is lost. */
 export async function runJobs(output: string, state: RunState, scheduler: Scheduler, save: () => void): Promise<void> {
+  assertTimingSubmission(state)
   if (!state.latestChecked) throw new Error('Pinned AD admission has not passed')
   const isolation = recordedIsolation(state)
   const unpinned = unpinnedBursts(isolation)

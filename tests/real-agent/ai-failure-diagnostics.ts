@@ -4,6 +4,7 @@ import { basename, join, relative } from 'node:path'
 import type { TranscriptEntry } from '../integration/fixtures/transcript-receipts.ts'
 import { claudeWakePrefix, claudeWakeSuffix, claudeWakeEvent, coveredBatchSlotCount } from '../integration/fixtures/transcript-receipts.ts'
 import { taskNotificationFields } from './native-task-notification.ts'
+import { CODEX_FAILURE_MODES, readCodexFailureSnapshot } from './codex-failure-snapshot.ts'
 
 export const AI_FAILURE_PREFIX = 'real-agent-failure-evidence: '
 const sensitiveCredentialKey = /key|token|secret|password|credential/i
@@ -229,7 +230,7 @@ export function emitFailureEvidence(scope: Record<string, unknown>, records: unk
   for (const record of records) emit(AI_FAILURE_PREFIX + scrubDiagnosticText(JSON.stringify({ ...scope, event: 'transcript', record })))
 }
 
-export async function captureFailureEvidence(agent: 'claude' | 'codex', root: string, scope: Record<string, unknown>, states: string, emit = console.log) {
+export async function captureFailureEvidence(agent: 'claude' | 'codex', root: string, scope: Record<string, unknown>, states: string, emit = console.log, snapshotDirectory?: string) {
   emitFailureEvidence({ ...scope, agent }, await scenarioFailureRecords(root, agent), emit)
   let snapshots: unknown[] = []
   try { snapshots = readFileSync(states, 'utf8').split('\n').filter(Boolean).map(line => {
@@ -238,6 +239,13 @@ export async function captureFailureEvidence(agent: 'claude' | 'codex', root: st
   }) }
   catch { /* Missing AD state remains explicit even when transcript capture succeeds. */ }
   for (const state of snapshots.length ? snapshots : [{ unavailable: true }]) emit(AI_FAILURE_PREFIX + scrubDiagnosticText(JSON.stringify({ ...scope, agent, event: 'ad-state', state })))
+  if (agent === 'codex' && snapshotDirectory !== undefined) {
+    for (const mode of CODEX_FAILURE_MODES) {
+      const result = readCodexFailureSnapshot(join(snapshotDirectory, `codex-failure-${mode}.json`))
+      emit(AI_FAILURE_PREFIX + scrubDiagnosticText(JSON.stringify({ ...scope, agent, event: 'codex-failure-snapshot',
+        ...(result.status === 'valid' ? { snapshot: result.value } : { status: result.status }) })))
+    }
+  }
 }
 
 /** Called by the coordinator before deleting a failed job's container. The
@@ -254,12 +262,12 @@ export function retainFailureLine(output: string, line: string, redact: (value: 
 if (import.meta.main) {
   try {
     if (!existsSync('/etc/cscb-ci-image')) throw new Error('CI image required')
-    const [command, agent, root, scenario, trial, states] = process.argv.slice(2)
+    const [command, agent, root, scenario, trial, states, snapshotDirectory] = process.argv.slice(2)
     if (command === 'state') {
       const value = JSON.parse(readFileSync(root!, 'utf8'))
       console.log(JSON.stringify({ key: diagnosticValue(scenario), ...projectFailureState(value) }))
     } else if (command === 'capture' && (agent === 'claude' || agent === 'codex')) {
-      await captureFailureEvidence(agent, root!, { scenario, trial }, states!)
+      await captureFailureEvidence(agent, root!, { scenario, trial }, states!, console.log, snapshotDirectory)
     } else throw new Error('Unknown diagnostic command')
   } catch {
     if (process.argv[2] === 'state') console.log(JSON.stringify({ unavailable: true }))

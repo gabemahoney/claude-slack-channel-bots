@@ -2,7 +2,7 @@
 import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { baseDockerfile, command, preparationEnv, treeDigest } from './context.ts'
+import { baseDockerfile, command, preparationEnv, stageUbuntuAptHelper, treeDigest } from './context.ts'
 import { saveJson } from './scheduler.ts'
 import { CODEX_HOST, CODEX_MODEL } from './settings.ts'
 import { fullCommit, planningRefusalReason, type Modules, type Plan } from './plan.ts'
@@ -47,7 +47,9 @@ export function remoteDirectory(commit: string, id: string): string {
 export function sshArgs(command: string): string[] { return ['ssh', CODEX_HOST, command] }
 export function stageCollabKit(tree: string, stage: string): void {
   mkdirSync(join(stage, 'base/docker'), { recursive: true })
-  writeFileSync(join(stage, 'base/Dockerfile'), baseDockerfile(readFileSync(join(tree, 'docker/Dockerfile.test.base'), 'utf8')))
+  const base = readFileSync(join(tree, 'docker/Dockerfile.test.base'), 'utf8')
+  stageUbuntuAptHelper(tree, join(stage, 'base'), base)
+  writeFileSync(join(stage, 'base/Dockerfile'), baseDockerfile(base))
   for (const name of ['ad-client-check.sh', 'install-real-agents.sh', 'install-real-codex.sh']) copyFileSync(join(tree, 'docker', name), join(stage, 'base/docker', name))
   for (const name of ['collab1-remote.ts', 'context.ts', 'plan.ts', 'settings.ts']) copyFileSync(join(import.meta.dir, name), join(stage, name))
 }

@@ -44,7 +44,7 @@ import { QUEUE_COMPACT_INTERVAL_MS } from './delivery-queue.ts'
 import { DurableUnlinkUnsyncedError } from './atomic-write.ts'
 import type { ThreadMemoryJournalFact, ThreadMemoryJournalFacts, ThreadMemorySealPort, ThreadMemoryStoreIdentity } from './thread-memory-seal.ts'
 import { createDurableJournal, splitJournalLines, removeTornTail, yieldToEventLoop, type AppendRollback } from './durable-journal.ts'
-import { THREAD_MEMORY_LOOKUP_DEADLINE_MS, THREAD_MEMORY_RETRY_MAX_MS, THREAD_MEMORY_RETRY_MIN_MS, THREAD_MEMORY_COMPACT_BACKLOG_MAX_MS, THREAD_MEMORY_REWRITE_CHUNK_BYTES } from './delivery-constants.ts'
+import { THREAD_MEMORY_LOOKUP_DEADLINE_MS, THREAD_MEMORY_RETRY_MAX_MS, THREAD_MEMORY_RETRY_MIN_MS, THREAD_MEMORY_COMPACT_BACKLOG_MAX_MS, THREAD_MEMORY_REWRITE_CHUNK_BYTES, THREAD_MEMORY_REWRITE_BACKLOG_PAUSE_MS } from './delivery-constants.ts'
 import type { PersonaConnectionClock } from './persona-connections.ts'
 import { SLACK_ERROR_CODE_RE, WEB_API_AUTH_FAILURE_ERRORS, slackRetryAfterSeconds } from './persona-slack-validation.ts'
 import { sameChannelStamp, type ChannelStamp } from './shared-channels.ts'
@@ -1133,6 +1133,34 @@ export function createThreadMemory(options: ThreadMemoryOptions): ThreadMemory {
   function newHeader(j: MemoryJournal): ThreadMemoryHeader {
     return { v: 1, kind: 'header', seq: 0, storeId: randomUUID(), digestKey: randomBytes(32).toString('hex'), highWater: j.highWater }
   }
+  /** A started image keeps progressing under sustained intake: wait at most
+   * one bounded timer per boundary, or less when this persona's backlog clears. */
+  async function paceRewrite(key: string): Promise<void> {
+    const backlog = options.acceptanceBacklog
+    if (!backlog?.has(key)) return
+    await new Promise<void>(resolve => {
+      let done = false, unsubscribe: (() => void) | undefined
+      let timeout: ReturnType<PersonaConnectionClock['setTimeout']> | undefined
+      const finish = () => {
+        if (done) return
+        done = true
+        if (timeout !== undefined) maintenanceClock.clearTimeout(timeout)
+        unsubscribe?.()
+        resolve()
+      }
+      try {
+        timeout = maintenanceClock.setTimeout(finish, THREAD_MEMORY_REWRITE_BACKLOG_PAUSE_MS)
+        unsubscribe = backlog.onCleared(key, finish)
+        // A subscribing adapter may notify synchronously.
+        if (done) unsubscribe()
+        else if (!backlog.has(key)) finish()
+      } catch (error) {
+        if (timeout !== undefined) maintenanceClock.clearTimeout(timeout)
+        unsubscribe?.()
+        throw error
+      }
+    })
+  }
   function observeCompaction(key: string, startMonoMs: number | undefined, outcome: ThreadMemoryCompaction['outcome'], writeStartMonoMs?: number): void {
     if (!compactionObserver || startMonoMs === undefined) return
     try { compactionObserver({ key, startMonoMs, endMonoMs: monotonicNow(), outcome,
@@ -1193,7 +1221,7 @@ export function createThreadMemory(options: ThreadMemoryOptions): ThreadMemory {
       if (!chunks || !current(key, j)) return
       scope?.phase('thread-compact-write')
       const writeStartMonoMs = compactionObserver ? monotonicNow() : undefined
-      await io.rewriteChunks(pathFor(key), chunks, scope)
+      await io.rewriteChunks(pathFor(key), chunks, scope, () => paceRewrite(key))
       scope?.phase('thread-compact-publish')
       j.header = header; j.hasRecords = true
       // Bind proof to the pre-build version: a change during any await makes

@@ -95,7 +95,10 @@ For full checks, run lane 2b and the heavy matrix with the development-only
 bun scripts/sched-lanes/sched-lanes.ts FULL_40_HEX_COMMIT --output /absolute/run-dir
 ```
 
-The 17 bursts and 58 Claude invocations run on scheduler test hosts. An
+Leads must run scheduler bursts only through this exclusive batch kit (the
+AD gate kit for AD release gates). One 5-CPU job runs test-1, the 17 bursts
+ascending and test-31 last; no ad hoc/shared burst submissions or separate ACK
+job. The 58 Claude invocations run on scheduler test hosts. An
 operator with the pinned bastion SSH configuration then runs the Codex part
 from their dev2 shell, using the same commit and output directory:
 
@@ -104,16 +107,25 @@ bun scripts/sched-lanes/collab1-part.ts FULL_40_HEX_COMMIT --output /absolute/ru
 bun scripts/sched-lanes/sched-lanes.ts merge /absolute/run-dir
 ```
 
-Test-41 and the 15 Codex trials run on gmahoney-collab1 with its own login
+Test-41 and the 15 Codex trials run on gmahoney-test2 with its own login
 and gpt-6.1-sol. None of these workloads runs on dev2; the main driver never
 uses SSH. No key or login is forwarded. Follow the linked kit contract for
 caps, burst isolation, evidence and resume.
 
+Every PR changing `tests/runner.sh` must review the complete implementation
+for safe timing-batch cleanup and lock ordering, then add its SHA-256 to frozen
+`REVIEWED_TIMING_RUNNER_SHA256` in `scripts/ad-gate/ad-gate.ts`. A maintained
+unit test pins the repo's runner hash to that list; matching snippets is
+insufficient. Release leads must use a runner whose reviewed hash is recorded
+or obtain that review and hash update before a timing gate.
+
 Require `SCHED-LANES PASS` and `REAL-AGENT-VERDICT PASS`, plus passing lane 1,
-lane 2a and exclusive test-31 evidence at the same commit. Check complete,
+lane 2a evidence at the same commit; the kit batch includes test-31 PASS. Check complete,
 nonoverlapping integration coverage apart from repeated test-1. Missing,
 failed or unfinished work fails the combined gate; a subset or dry run
-establishes no release verdict. The explicit `--collab1-commit` exception is
+establishes no release verdict.
+
+The explicit `--collab1-commit` exception is
 for proof comparisons only: even a passing proof with byte-identical tests
 is not release evidence. The local runners remain references, and these
 test results do not change release approval requirements.

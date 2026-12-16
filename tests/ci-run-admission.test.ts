@@ -1876,6 +1876,7 @@ import {
   ciLiveRealRunLockPath,
   ciLiveTempDir,
   cpuFits,
+  createPodCgroupBinding,
   runCpus,
   CPU_REFUSAL_ADVICE,
   decideAdmission,
@@ -2160,6 +2161,91 @@ describe('admission: admission readings, /ci-live, commitments, fits and refusal
   // -------------------------------------------------------------------------
 
   describe('pod memory, the ceiling and container figures', () => {
+    function ownCgroupRig(membership = '0::/kubepods/runner\n', rootLimit = false) {
+      const rig = makeAdmission({
+        pod: { limitGib: 64, workingSetGib: 30, anonGib: 12, activeFileGib: 15 },
+        runnerCgroup: { path: '/kubepods/runner', pod: { limitGib: 8, workingSetGib: 3, anonGib: 1, activeFileGib: 1 } },
+      })
+      if (!rootLimit) rig.built.cgroups.change('/', CGROUP_FILE.max, { kind: 'removed' })
+      const selfReads: string[] = []
+      const deps = {
+        ...rig.input.deps,
+        readCgroupFile: (path: string, file: string) => {
+          const read = rig.built.cgroups.readCgroupFile(path, file)
+          return !read.ok && !existsSync(rig.built.cgroups.pathOf(path, file)) ? { ...read, code: 'ENOENT' } : read
+        },
+        readSelfCgroup: () => { selfReads.push('/proc/self/cgroup'); return { ok: true as const, value: membership } },
+      }
+      return { rig, deps: createPodCgroupBinding(deps), selfReads }
+    }
+
+    test('own-cgroup fallback: namespace-root memory.max takes priority', () => {
+      const { rig, deps, selfReads } = ownCgroupRig('malformed', true)
+      const read = readPodMemory(deps)
+      expect(read.ok && read.value.limitBytes).toBe(gibToBytes(64))
+      expect(read.ok && read.value.workingSet.bytes).toBe(gibToBytes(30))
+      expect(selfReads).toEqual([])
+      expect(new Set(rig.built.cgroups.reads().map(read => read.cgroupPath))).toEqual(new Set(['/']))
+    })
+
+    test('own-cgroup fallback: node-root layout uses one directory for limit and later working-set samples', () => {
+      const { rig, deps, selfReads } = ownCgroupRig()
+      const read = readPodMemory(deps)
+      expect(read.ok && read.value.limitBytes).toBe(gibToBytes(8))
+      expect(read.ok && read.value.workingSet.bytes).toBe(gibToBytes(3))
+      if (!read.ok) throw new Error('expected own-cgroup memory reading')
+      rig.built.cgroups.writeFile('/', CGROUP_FILE.max, `${gibToBytes(64)}\n`)
+      expect(readPodWorkingSet(deps)).toEqual(okReading(read.value.workingSet))
+      expect(selfReads).toEqual(['/proc/self/cgroup'])
+      expect(rig.built.cgroups.reads().filter(read => read.fileName !== CGROUP_FILE.max).every(read => read.cgroupPath === '/kubepods/runner')).toBe(true)
+    })
+
+    test.each(['garbled', '0::relative', '0::/../../outside', '0::/kubepods/../outside', '0::/one\n0::/two\n', '1:memory:/old\n0::/kubepods/runner\n'])('own-cgroup fallback refuses malformed membership %j', membership => {
+      const { deps } = ownCgroupRig(membership)
+      const read = readPodMemory(deps)
+      expect(read.ok).toBe(false)
+      if (!read.ok) expect(read.error).toContain('/proc/self/cgroup')
+    })
+
+    test.each(['missing', 'unreadable', 'max'] as const)('own-cgroup fallback refuses %s own limit without walking ancestors', kind => {
+      const { rig, deps } = ownCgroupRig()
+      rig.built.cgroups.writeFile('/kubepods', CGROUP_FILE.max, `${gibToBytes(16)}\n`)
+      rig.built.cgroups.change('/kubepods/runner', CGROUP_FILE.max,
+        kind === 'missing' ? { kind: 'removed' } : kind === 'unreadable' ? { kind: 'unreadable' } : { kind: 'garbled', text: 'max\n' })
+      const read = readPodMemory(deps)
+      expect(read.ok).toBe(false)
+      if (!read.ok) expect(read.error).toContain('/sys/fs/cgroup/kubepods/runner/memory.max')
+      expect(rig.built.cgroups.reads().some(read => read.cgroupPath === '/kubepods')).toBe(false)
+    })
+
+    test('own-cgroup fallback refuses a missing membership file', () => {
+      const { deps } = ownCgroupRig()
+      const read = readPodMemory(createPodCgroupBinding({ ...deps, readSelfCgroup: () => ({ ok: false as const, error: 'ENOENT' }) }))
+      expect(read.ok).toBe(false)
+      if (!read.ok) expect(read.error).toContain('/proc/self/cgroup')
+    })
+
+    test('own-cgroup fallback refuses an unreadable root limit without reading membership', () => {
+      const { rig, deps, selfReads } = ownCgroupRig('0::/kubepods/runner', true)
+      rig.built.cgroups.change('/', CGROUP_FILE.max, { kind: 'unreadable' })
+      const read = readPodMemory(deps)
+      expect(read.ok).toBe(false)
+      if (!read.ok) expect(read.error).toContain('/sys/fs/cgroup/memory.max')
+      expect(selfReads).toEqual([])
+    })
+
+    test('own-cgroup fallback isolates separate bindings that share a membership reader', () => {
+      const first = ownCgroupRig()
+      const second = ownCgroupRig('unused', true)
+      const secondDeps = createPodCgroupBinding({ ...second.deps, readSelfCgroup: first.deps.readSelfCgroup })
+      const firstRead = readPodMemory(first.deps)
+      const secondRead = readPodMemory(secondDeps)
+      expect(firstRead.ok && firstRead.value.limitBytes).toBe(gibToBytes(8))
+      expect(secondRead.ok && secondRead.value.limitBytes).toBe(gibToBytes(64))
+      expect(secondRead.ok && secondRead.value.workingSet.bytes).toBe(gibToBytes(30))
+      expect(second.rig.built.cgroups.reads().some(read => read.cgroupPath === '/' && read.fileName === CGROUP_FILE.max)).toBe(true)
+    })
+
     test('L and W come from the namespace root, not from a cgroup on the runner\'s own path with a smaller limit', () => {
       const rig = makeAdmission({
         pod: { limitGib: POD_LIMIT_GIB, workingSetGib: 30, anonGib: 12, activeFileGib: 15, inactiveFileGib: 4 },

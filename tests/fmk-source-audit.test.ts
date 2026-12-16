@@ -717,7 +717,7 @@ const SRC_FILES = readSourceFiles(SRC_DIR)
 describe('one source audit over every src/ file', () => {
   test('the real src/ has no finding, every listed non-literal start among them', () => {
     expect(SRC_FILES.map(([name]) => name)).toEqual(expect.arrayContaining(['cli.ts', 'session-manager.ts', 'server.ts', 'reply-reminder.ts', AGENT_RULE_OWNER,
-      'busy-send-timing.ts', 'ad-busy-send-types.ts', 'covered-delivery-view.ts', 'delivery-call-budget.ts']))
+      'busy-send-timing.ts', 'ad-busy-send-types.ts', 'covered-delivery-view.ts', 'delivery-call-budget.ts', 'clean-restart-intent.ts', 'delivery-shutdown.ts']))
     expect(auditSources(SRC_FILES, NON_LITERAL_STARTS)).toEqual([])
   })
 

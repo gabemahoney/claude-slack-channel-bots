@@ -208,13 +208,14 @@ test.each(['0.18.0', '0.17.4'])('test 19 leg G reads its pending launch without 
     'AD_OUT="$SCENARIO_ROOT/read.json" AD_RC=0 ROW_WAIT_S=1 id=fixture step=fixture',
     `ad_store_peek() { printf '%s\\n' ${quote(row)}; }`,
     `ad_capture() { printf '%s\\n' "$1" >> "$SCENARIO_ROOT/calls"; printf '%s\\n' ${quote(row)} > "$AD_OUT"; }`,
+    `ad_capture_retry() { [[ "$*" == 'get --instance-id fixture' ]] || fail 'unexpected retry read'; printf 'retry:%s\\n' "$1" >> "$SCENARIO_ROOT/calls"; printf '%s\\n' ${quote(row)} > "$AD_OUT"; }`,
     'wait_until() { shift 2; "$@"; }',
     ...['t19_row_state', 't19_row_is', 't19_row_get', 't19_row_pending_launched'].map(name => declaration(source, name)),
     reads,
     't19_row_is "$id" pending',
     '[[ "$launch_start" == 2026-11-10T23:00:00.000Z ]] || fail "lost launch timestamp"',
     release === '0.18.0' ? '[[ ! -s "$SCENARIO_ROOT/calls" ]] || fail "active harness read contaminated attribution"'
-      : '[[ -s "$SCENARIO_ROOT/calls" ]] || fail "legacy reads changed"',
+      : `[[ "$(< "$SCENARIO_ROOT/calls")" == ${quote('status\nretry:get\nstatus')} ]] || fail "legacy read order/helper/count changed"`,
   ].join('\n'))
   expect(result.status).toBe(0)
 })

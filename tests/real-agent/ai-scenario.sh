@@ -22,7 +22,7 @@ ai_spoof_observe() {
     AI_CRITERION="${AI_CRITERION}" REAL_BOT_USER_ID="${REAL_BOT_USER_ID:-}" bun "${BASH_SOURCE[0]%/*}/ai-classifier-stop.ts" "$1" "${SLACK_STATE_DIR}" "${REAL_KEY}" "${SCENARIO_AD_SHIM_LOG}" "${HOME}/.claude/projects" "${EXPECTED}/3.json" "${EXPECTED}/corpus.json"
 }
 ai_spoof_readback() {
-    ai_spoof_observe "${1:-guard}" || return 1
+    ai_spoof_observe "${1:-guard}" || return $?
     ai_readback "${EXPECTED}/3.json" 3
 }
 real_prepare "${REAL_AGENT_CLAUDE_VERSION:-2.1.296}" --ai-dont-ask mcp__slack-channel-router__reply
@@ -161,10 +161,12 @@ LABEL
             wait_until 180 "AC${AI_CRITERION} field read-back ${n} (${CASE_DIAGNOSTIC}) missing/wrong" ai_readback "${EXPECTED}/${n}.json" "${n}"
         fi
         real_wait_idle "${REAL_KEY}"
+        # The final audit may see a reply reminder accepted since idle/ready.
+        # Retry its pending receipts under the delivery wait's watchdogs.
         if [[ "${AI_CRITERION}" == 11 && "${n}" == 3 ]]; then
-            ai_spoof_readback record
+            real_wait_delivery "${REAL_KEY}" "${n}" -- ai_spoof_readback record
         else
-            ai_readback "${EXPECTED}/${n}.json" "${n}"
+            real_wait_delivery "${REAL_KEY}" "${n}" -- ai_readback "${EXPECTED}/${n}.json" "${n}"
         fi
         if [[ "${FIXTURE}" == hz_* || ( "${AI_CRITERION}" == 11 && "${FIXTURE}" == ex3_peer_bot_spoof ) ]]; then
             # Finish this life's reminder/receipt proof before the next case
@@ -220,7 +222,7 @@ AC15_BODY
         real_wait_delivery "${REAL_KEY}" 1
         wait_until 180 'AC15 reassembly JSON differs' ai_readback "${EXPECTED}/1.json" 1
         real_wait_idle "${REAL_KEY}"
-        ai_readback "${EXPECTED}/1.json" 1
+        real_wait_delivery "${REAL_KEY}" 1 -- ai_readback "${EXPECTED}/1.json" 1
     elif [[ "${AI_CRITERION}" == 106 ]]; then
         TS="$(date +%s.%6N)"
         real_dm "${REAL_LABEL}" 'Please acknowledge this DM.' "${TS}"

@@ -26,7 +26,7 @@
  *   interface ShardPlan { scripts: readonly string[]; shards: readonly PlannedShard[] }
  *   function planShardsWithNotes(input: PlanInput): { plan: ShardPlan; notes: string[] }
  *     - `scripts`: every planned file name, in canonical order; `shards`: k = 1 .. min(N, scheduling
- *       units), each assignShards' list (test-1 first, then canonical order) and total
+ *       units), ordinary LPT shards plus one timing batch (test-1 first, test-31 last) and total
  *     - with `filterRegression`, exactly one shard has it: the smallest total, the lowest k on a tie
  *     - throws on a prerequisite header ci-run refuses, and on an `only` name matching no script
  *     - `notes`: ci-run's duration-table notes, the measured table's named `--durations`
@@ -90,7 +90,8 @@
  *   function submitCommands(settings: SubmitSettings, plan: ShardPlan): string[][]
  *     - one argv per shard, the longest `expectedSeconds` first, the lowest k on a tie:
  *       <jobsched> submit --context <ctx> --name adg-<cscbVersion>-<cand|ref>-s<k> --channel <id>
- *       --network off --cpus 2 --memory 4g --disk 20g --timeout <ceil((2 × expectedSeconds + 1800) / 60)>m
+ *       --network off [--exclusive] [--cgroups writable] --cpus <5 timing, 2 ordinary>
+ *       --memory 4g --disk 20g [--out-max 1g for timing] --timeout <ceil((2 × expectedSeconds + 1800) / 60)>m
  *       --env GATE_FILTER=<1 for the filter shard, else 0> --env GATE_DEADLINE_S=<whole seconds below the timeout>
  *       [--env GATE_INJECT_FAIL=<the injected scripts in this shard, run order, space-separated>] -- <the shard's scripts>
  *
@@ -108,12 +109,13 @@
 
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import { createHash } from 'node:crypto'
-import { appendFileSync, chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import {
   BURST_SHARD_CPUS_MAX,
+  REVIEWED_TIMING_RUNNER_SHA256,
   fastestShardCount,
   gateVerdict,
   parseRunLog,
@@ -212,11 +214,14 @@ describe('planShards', () => {
     expect(full.shards.map((shard) => shard.scripts[0])).toEqual(Array(6).fill(f(1)))
   })
 
-  test('every other planned script runs in exactly one shard, after test-1 in canonical order', () => {
+  test('every other planned script runs in exactly one shard, with ACK last in its batch', () => {
     const placed = full.shards.flatMap((shard) => shard.scripts.slice(1))
 
     expect(sortCanonical(placed)).toEqual(full.scripts.filter((name) => name !== f(1)))
-    for (const shard of full.shards) expect(shard.scripts.slice(1)).toEqual(sortCanonical(shard.scripts.slice(1)))
+    for (const shard of full.shards) {
+      const tail = shard.scripts.slice(1)
+      expect(tail).toEqual([...sortCanonical(tail.filter(name => name !== f(31))), ...tail.filter(name => name === f(31))])
+    }
   })
 
   test('test-3 runs in the shard of its prerequisite test-2, after it', () => {
@@ -896,7 +901,7 @@ function shardOf(plan: ShardPlan, argv: readonly string[]): PlannedShard {
 }
 
 describe('submitCommands (dry run)', () => {
-  test.each([1, 2, 6])('test-31 has its own exclusive job with test-1 first (%s requested shards)', count => {
+  test.each([1, 2, 6])('test-31 alone among timing scripts has one exclusive batch (%d requested shards)', count => {
     const p = plan({ shards: count })
     const isolated = p.shards.filter(s => s.scripts.includes(f(31)))
     expect(isolated).toHaveLength(1)
@@ -907,6 +912,7 @@ describe('submitCommands (dry run)', () => {
     for (const command of commands) {
       const scripts = command.slice(command.indexOf('--') + 1)
       expect(command.includes('--exclusive')).toBe(scripts.includes(f(31)))
+      expect(optionsOf(command).get('--out-max')).toEqual(scripts.includes(f(31)) ? ['1g'] : undefined)
       if (scripts.includes(f(31))) expect(scripts).toEqual([f(1), f(31)])
     }
   })
@@ -917,6 +923,8 @@ describe('submitCommands (dry run)', () => {
     const [command] = submitCommands(SETTINGS, p)
     expect(command).toContain('--exclusive')
     expect(command).not.toContain('--cgroups')
+    expect(optionsOf(command).get('--cpus')).toEqual(['5'])
+    expect(optionsOf(command).get('--out-max')).toEqual(['1g'])
   })
   test('one submit per shard, the longest expected total first, the lowest k on a tie', () => {
     const p: ShardPlan = {
@@ -1002,6 +1010,73 @@ const BURST_V0191: BurstDriver = { cpus: 4, pattern: BURST_DRIVER_SCRIPTS.source
 /** v0.19.0's: DRIVER_CPUS 1, so 3, as its CI gave its burst shards. */
 const BURST_V0190: BurstDriver = { cpus: 3, pattern: BURST_DRIVER_SCRIPTS.source }
 
+// Independent workload inventory: do not infer timing isolation from manifest metadata.
+const ACK = f(31)
+const OPEN_MEMBERSHIP = 'test-48-fmk-membership-load-open.sh'
+const TIMING_FILES = [THREAD_BURST, OPEN_MEMBERSHIP, MEMBERSHIP_LOAD, ACK]
+const isTiming = (name: string): boolean => TIMING_FILES.includes(name)
+
+describe('one AD timing batch (b.4uo)', () => {
+  test.each([1, 2, 6])('folds timing units into one batch, leaving ordinary units on LPT shards (--shards %d)', shards => {
+    const names = [f(1), f(2), f(3), f(5), ...TIMING_FILES]
+    const input: PlanInput = { scripts: scriptsOf(names), durations: durationsText([[1, 10], [2, 5], [3, 5], [5, 100], [31, 7], [44, 30], [48, 20], [51, 40]]), shards, filterRegression: true }
+    const p = planShards(input)
+    expect(p).toEqual(planShards({ ...input, scripts: [...input.scripts].reverse() }))
+    const batches = p.shards.filter(shard => shard.scripts.some(isTiming))
+    expect(batches).toHaveLength(1)
+    expect(batches[0]!.scripts).toEqual([f(1), THREAD_BURST, OPEN_MEMBERSHIP, MEMBERSHIP_LOAD, ACK])
+    expect(batches[0]!.expectedSeconds).toBe(107)
+    expect(p.shards.filter(shard => !shard.scripts.some(isTiming))).toHaveLength(shards === 6 ? 2 : 1)
+    const ordinary = p.shards.filter(shard => !shard.scripts.some(isTiming)).sort((a, b) => b.expectedSeconds - a.expectedSeconds)
+    expect(ordinary.map(shard => [shard.scripts, shard.expectedSeconds])).toEqual(shards === 6
+      ? [[[f(1), f(5)], 110], [[f(1), f(2), f(3)], 20]]
+      : [[[f(1), f(2), f(3), f(5)], 120]])
+    expect(sortCanonical(p.shards.flatMap(shard => shard.scripts.slice(1)))).toEqual(sortCanonical(names.filter(name => name !== f(1))))
+    expect(p.shards.filter(shard => shard.filterRegression)).toHaveLength(1)
+    expect(planProblems(p)).toEqual([])
+  })
+
+  test.each([
+    ['ACK only', [ACK], [f(1), ACK]],
+    ['bursts only', [OPEN_MEMBERSHIP, THREAD_BURST], [f(1), THREAD_BURST, OPEN_MEMBERSHIP]],
+    ['ACK and bursts', [ACK, OPEN_MEMBERSHIP, THREAD_BURST], [f(1), THREAD_BURST, OPEN_MEMBERSHIP, ACK]],
+  ] as const)('%s makes one selected batch without adding unselected timing scripts', (_name, only, expected) => {
+    const p = planShards({ scripts: scriptsOf([f(1), f(5), ...TIMING_FILES]), durations: null, shards: 6, filterRegression: false, only })
+    expect(p.shards.map(shard => shard.scripts)).toEqual([[...expected]])
+    expect(p.shards.some(shard => shard.filterRegression)).toBe(false)
+  })
+
+  test('keeps an ordinary prerequisite in its timing unit before the dependent burst', () => {
+    const p = planShards({ scripts: scriptsOf([f(1), f(5), THREAD_BURST, OPEN_MEMBERSHIP, ACK], { [THREAD_BURST]: 'test-5' }), durations: null, shards: 6, filterRegression: true })
+    expect(p.shards.map(shard => shard.scripts)).toEqual([[f(1), f(5), THREAD_BURST, OPEN_MEMBERSHIP, ACK]])
+  })
+
+  test('refuses a future burst dependency on ACK because ACK must run last', () => {
+    expect(() => planShards({ scripts: scriptsOf([f(1), THREAD_BURST, ACK], { [THREAD_BURST]: 'test-31' }), durations: null, shards: 6, filterRegression: false })).toThrow(/test-31|ACK/)
+  })
+
+  test.each([3, 4, 5])('declared historical CPUs %d remain facts while direct submission requests exclusive 5', cpus => {
+    const driver = { cpus, pattern: BURST_DRIVER_SCRIPTS.source }
+    const before = JSON.stringify(driver)
+    const commands = submitCommands({ ...SETTINGS, burstDriver: driver }, BURST_PLAN)
+    expect(commands).toEqual([burstS2Argv('5', true), ORDINARY_S1_ARGV])
+    expect(JSON.stringify(driver)).toBe(before)
+  })
+
+  test('direct submission refuses a required CPU size above 5', () => {
+    expect(BURST_SHARD_CPUS_MAX).toBe(5)
+    expect(() => submitCommands({ ...SETTINGS, burstDriver: { cpus: 6, pattern: BURST_DRIVER_SCRIPTS.source } }, BURST_PLAN)).toThrow(/5/)
+  })
+
+  test.each([THREAD_BURST, ACK])('missing middle/last result %s fails despite a PASS verdict', missing => {
+    const p: ShardPlan = { scripts: sortCanonical([f(1), THREAD_BURST, OPEN_MEMBERSHIP, ACK]), shards: [{ shard: 1, scripts: [f(1), THREAD_BURST, OPEN_MEMBERSHIP, ACK], expectedSeconds: 100, filterRegression: true }] }
+    const role = roleRun(p)
+    const result = role.shards[0]!
+    const runLog = editLog(result.runLog!, lines => lines.filter(line => !line.startsWith(`AD-GATE-SCRIPT ${missing} `)))
+    expect(verdict({ ...role, shards: [{ ...result, runLog }] }).outcome).toBe('fail')
+  })
+})
+
 /** An ordinary shard (s1, the filter's) and a burst-driver shard (s2), the burst one longer. */
 const BURST_PLAN: ShardPlan = {
   scripts: [f(1), f(5), THREAD_BURST, MEMBERSHIP_LOAD],
@@ -1010,6 +1085,36 @@ const BURST_PLAN: ShardPlan = {
     { shard: 2, scripts: [f(1), THREAD_BURST, MEMBERSHIP_LOAD], expectedSeconds: 600, filterRegression: false },
   ],
 }
+
+describe('AD submission boundary timing guards (TR-2)', () => {
+  const ordinary: PlannedShard = { shard: 1, scripts: [f(1), f(5)], expectedSeconds: 20, filterRegression: true }
+  const timing: PlannedShard = { shard: 2, scripts: [f(1), THREAD_BURST, ACK], expectedSeconds: 50, filterRegression: false }
+  const valid: ShardPlan = { scripts: sortCanonical([f(1), f(5), THREAD_BURST, ACK]), shards: [ordinary, timing] }
+
+  test('a valid partition reaches one exclusive 5-CPU batch beside ordinary work', () => {
+    expect(planProblems(valid)).toEqual([])
+    const commands = submitCommands(SETTINGS, valid)
+    expect(commands).toHaveLength(2)
+    const batch = commands.find(argv => argv.includes(THREAD_BURST))!
+    expect(batch).toContain('--exclusive')
+    expect(optionsOf(batch).get('--cpus')).toEqual(['5'])
+    expect(batch.slice(batch.indexOf('--') + 1)).toEqual([...timing.scripts])
+  })
+
+  test.each([
+    ['two timing batches', [ordinary,
+      { ...timing, scripts: [f(1), THREAD_BURST], expectedSeconds: 30 },
+      { ...timing, shard: 3, scripts: [f(1), ACK], expectedSeconds: 30 },
+    ], 'more than one timing batch in this release/role plan', /one timing batch per release and role/],
+    ['ACK before a burst', [ordinary, { ...timing, scripts: [f(1), ACK, THREAD_BURST] }], 'shard 2 does not run test-31 last', /test-31 must run last/],
+  ] as const)('rejects %s in both plan validation and direct submission', (_label, shards, problem, refusal) => {
+    const invalid: ShardPlan = { ...valid, shards }
+    // Only the timing invariant is broken: numbering, filter ownership and
+    // exactly-once partition are otherwise the valid control's.
+    expect(planProblems(invalid)).toEqual([problem])
+    expect(() => submitCommands(SETTINGS, invalid)).toThrow(refusal)
+  })
+})
 
 /** BURST_PLAN's s1 as submitted before b.ya4, and still for any shard holding no burst-driver script. */
 const ORDINARY_S1_ARGV = [
@@ -1027,7 +1132,7 @@ const ORDINARY_S1_ARGV = [
   '--', f(1), f(5),
 ]
 
-/** BURST_PLAN's s2 with `cpus` and, when `writable`, the scheduler's writable cgroup. */
+/** BURST_PLAN's exclusive s2 and, when `writable`, the scheduler's writable cgroup. */
 function burstS2Argv(cpus: string, writable: boolean): string[] {
   return [
     SETTINGS.jobsched, 'submit',
@@ -1035,10 +1140,12 @@ function burstS2Argv(cpus: string, writable: boolean): string[] {
     '--name', 'adg-9.8.7-cand-s2',
     '--channel', SETTINGS.channel,
     '--network', 'off',
+    '--exclusive',
     ...(writable ? ['--cgroups', 'writable'] : []),
     '--cpus', cpus,
     '--memory', '4g',
     '--disk', '20g',
+    '--out-max', '1g',
     '--timeout', '50m',
     '--env', 'GATE_FILTER=0',
     '--env', `GATE_DEADLINE_S=${50 * 60 - 600}`,
@@ -1050,28 +1157,29 @@ describe('submitCommands: burst-driver shards (b.ya4)', () => {
   test("the fixtures are burst-driver scripts by the kit's rule; historical tag resources remain independent", () => {
     expect([THREAD_BURST, MEMBERSHIP_LOAD].every((file) => BURST_DRIVER_SCRIPTS.test(file))).toBe(true)
     expect([f(1), f(5)].some((file) => BURST_DRIVER_SCRIPTS.test(file))).toBe(false)
-    expect(submitCommands({ ...SETTINGS, burstDriver: BURST_V0191 }, BURST_PLAN)).toEqual([burstS2Argv('4', true), ORDINARY_S1_ARGV])
+    expect(submitCommands({ ...SETTINGS, burstDriver: BURST_V0191 }, BURST_PLAN)).toEqual([burstS2Argv('5', true), ORDINARY_S1_ARGV])
   })
 
-  test("a burst-driver shard gets --cgroups writable and the tag's burst CPUs; the ordinary shard keeps today's exact argv", () => {
-    expect(submitCommands({ ...SETTINGS, burstDriver: BURST_V0191 }, BURST_PLAN)).toEqual([burstS2Argv('4', true), ORDINARY_S1_ARGV])
+  test('a burst batch gets --cgroups writable and 5 CPUs; the ordinary shard keeps its exact argv', () => {
+    expect(submitCommands({ ...SETTINGS, burstDriver: BURST_V0191 }, BURST_PLAN)).toEqual([burstS2Argv('5', true), ORDINARY_S1_ARGV])
   })
 
-  test('a tag without the split (burst_driver null) gets no burst option on any shard, burst scripts or not', () => {
+  test('a null-driver historical tag still gets an exclusive 5-CPU timing batch, without a cgroup split', () => {
     const commands = submitCommands({ ...SETTINGS, burstDriver: null }, BURST_PLAN)
 
-    expect(commands).toEqual([burstS2Argv('2', false), ORDINARY_S1_ARGV])
+    expect(commands).toEqual([burstS2Argv('5', false), ORDINARY_S1_ARGV])
     expect(commands.flat()).not.toContain('--cgroups')
   })
 
-  test("v0.19.0's burst-driver shard gets its own CI's 3 CPUs, never more", () => {
-    expect(submitCommands({ ...SETTINGS, burstDriver: BURST_V0190 }, BURST_PLAN)).toEqual([burstS2Argv('3', true), ORDINARY_S1_ARGV])
+  test("v0.19.0's manifest retains 3 CPUs while the approved batch requests 5", () => {
+    expect(submitCommands({ ...SETTINGS, burstDriver: BURST_V0190 }, BURST_PLAN)).toEqual([burstS2Argv('5', true), ORDINARY_S1_ARGV])
+    expect(BURST_V0190.cpus).toBe(3)
   })
 
   test('a reference burst-driver shard gets the same options', () => {
     const [argv] = submitCommands({ ...SETTINGS, role: 'reference', burstDriver: BURST_V0191 }, refPlan(THREAD_BURST))
 
-    expect([optionsOf(argv).get('--cgroups'), optionsOf(argv).get('--cpus')]).toEqual([['writable'], ['4']])
+    expect([optionsOf(argv).get('--cgroups'), optionsOf(argv).get('--cpus'), optionsOf(argv).get('--out-max')]).toEqual([['writable'], ['5'], ['1g']])
   })
 
   test('a plan with no burst-driver script is submitted exactly as with burst_driver null', () => {
@@ -1708,7 +1816,48 @@ interface FakeScenario {
   readonly burstDriver?: unknown
   /** The reference manifest's burst_driver, when it differs from `burstDriver`. */
   readonly refBurstDriver?: unknown
+  /** Scratch-only extensions of the inert fakes, staged by buildScratchKit. */
+  readonly runnerSource?: string | null
+  readonly runnerKind?: 'directory' | 'symlink' | 'unreadable'
+  readonly statusCpus?: number
+  readonly statusExclusive?: boolean | 'absent'
 }
+
+// Complete reviewed implementation, shipped by v0.19.2 through v0.19.5. Pin
+// its identity independently of the production allowlist, so source and fixture
+// cannot drift together unnoticed; no release tags are needed at test time.
+const REVIEWED_RUNNER_HASH = '1632fab888035df0375b3752ee0abbb3a4af5ada73198735f4d049a6d738a5c1'
+const LEGACY_RUNNER_HASH = '04f2c1dbb2597aa508b9b6a93466a3806f09ae35953a9c8c50e6d7ff77af7942'
+const ACK_CAPABLE_RUNNER = readFileSync(join(REPO_ROOT, 'tests/runner.sh'), 'utf8')
+// Frozen v0.19.0 runner bytes, also shipped by v0.18.2 and v0.19.1.
+// LEGACY_RUNNER_HASH pins their complete SHA-256 (04f2c1db...).
+const LEGACY_RUNNER = readFileSync(join(REPO_ROOT, 'tests/fixtures/ad-gate/runner-v0.19.0.sh'), 'utf8')
+const runnerHash = (text: string): string => createHash('sha256').update(text).digest('hex')
+
+/** A fixture mutation must change exactly the reviewed boundary it names. */
+function replaceRunnerOnce(source: string, from: string, to: string): string {
+  expect(source.split(from)).toHaveLength(2)
+  return source.replace(from, () => to)
+}
+
+function cleanupAfterMeasurement(source: string): string {
+  const start = source.indexOf('    if [[ ${name} =~ ${PERFORMANCE_EXCLUSIVE_PATTERN} ]]; then\n')
+  const end = source.indexOf('    write_result_line "${RESULT_WORD_START}', start)
+  expect(start).toBeGreaterThan(0)
+  expect(end).toBeGreaterThan(start)
+  const block = source.slice(start, end)
+  return replaceRunnerOnce(replaceRunnerOnce(source, block, ''), '    ended_us=$(now_us)', `${block}    ended_us=$(now_us)`)
+}
+
+const RUNNER_REFUSAL_CASES = ['legacy', 'cleanup-after-measurement', 'cleanup-noop', 'one-byte', 'missing', 'directory', 'symlink'] as const
+const isRoot = process.getuid?.() === 0
+
+test('a changed repository runner must be reviewed and its hash added to REVIEWED_TIMING_RUNNER_SHA256', () => {
+  const message = 'A changed runner must be reviewed and its hash added to REVIEWED_TIMING_RUNNER_SHA256'
+  expect(REVIEWED_TIMING_RUNNER_SHA256, message).toContain(runnerHash(ACK_CAPABLE_RUNNER))
+  expect(runnerHash(ACK_CAPABLE_RUNNER), message).toBe(REVIEWED_RUNNER_HASH)
+  expect(Object.isFrozen(REVIEWED_TIMING_RUNNER_SHA256)).toBe(true)
+})
 
 const FIXTURE_DIR = join(import.meta.dir, 'fixtures', 'ad-gate')
 const CSCB_VERSION = '9.8.7'
@@ -1745,9 +1894,29 @@ const SLOT_WORK_SECONDS = 260
 const BURST_CLI_SCRIPTS: Readonly<Record<string, string | null>> = { ...CLI_SCRIPTS, [THREAD_BURST]: null }
 const BURST_CLI_DURATIONS = durationsText([[1, 10], [2, 5], [3, 5], [5, 100], [6, 50], [44, 30]])
 
-/** Two distinct burst shards (the longest units), plus three ordinary shards. */
-const ISOLATION_SCRIPTS: Readonly<Record<string, string | null>> = { ...BURST_CLI_SCRIPTS, [MEMBERSHIP_LOAD]: null }
-const ISOLATION_DURATIONS = durationsText([[1, 10], [2, 5], [3, 5], [5, 100], [6, 50], [44, 300], [51, 200]])
+/** One timing batch (two bursts then ACK), plus three ordinary units. */
+const ISOLATION_SCRIPTS: Readonly<Record<string, string | null>> = { ...BURST_CLI_SCRIPTS, [MEMBERSHIP_LOAD]: null, [ACK]: null }
+const ISOLATION_DURATIONS = durationsText([[1, 10], [2, 5], [3, 5], [5, 100], [6, 50], [31, 5], [44, 300], [51, 200]])
+
+/** Independent arithmetic over our fixture table, without planner helpers. */
+function isolationWork() {
+  const durations = new Map(ISOLATION_DURATIONS.split('\n').flatMap(line => {
+    const match = /^test-([0-9]+)\t([0-9]+)$/.exec(line)
+    return match === null ? [] : [[Number(match[1]), Number(match[2])] as const]
+  }))
+  const sum = (numbers: readonly number[]): number => numbers.reduce((total, number) => total + durations.get(number)!, 0)
+  return { bootstrap: sum([1]), ordinary: sum([2, 3, 5, 6]), timing: sum([1, 31, 44, 51]) }
+}
+
+describe('AD serialized timing estimate floor (CR-2)', () => {
+  test.each([0, 1, 2, 4, 6, 12])('%d free slots never divide away timing work across releases', free => {
+    const work = isolationWork()
+    const releases = [{ ordinarySeconds: work.ordinary, timingSeconds: work.timing }, { ordinarySeconds: work.ordinary, timingSeconds: work.timing }]
+    const estimate = fastestShardCount(free, 2, releases)
+    expect(estimate.seconds).toBeGreaterThanOrEqual(2 * work.timing)
+    if (free <= 1) expect(estimate.seconds).toBe(2 * (work.timing + work.ordinary))
+  })
+})
 
 const BURST_RESUME_CASES = (['cand', 'ref'] as const).flatMap((role) =>
   (['queued', 'running'] as const).map((pendingState) => ({ role, pendingState, name: `burst-resume-${role}-${pendingState}` })),
@@ -1776,7 +1945,13 @@ function tagScriptText(requires: string | null): string {
 }
 
 /** What the kit loads at run time, copied into the scratch repository; prepare.sh is the fake's. */
-const KIT_COPY = ['scripts/ad-gate/ad-gate.ts', 'scripts/ad-gate/template', 'scripts/ci-run.ts', 'scripts/lib/ad-latest.ts', 'scripts/codex-login.ts', 'scripts/non-reclaimable-memory.ts', 'scripts/safe-docker-inspect.ts', 'src/codex-config-keys.ts']
+const APT_HELPER = 'docker/ubuntu-apt-install.sh'
+const APT_CONTEXT_HELPER = 'ubuntu-apt-install.sh'
+const HELPER_RESUME_CASES = (['candidate', 'reference'] as const).flatMap(role =>
+  (['missing', 'changed'] as const).flatMap(kind =>
+    ([false, true] as const).map(submitted => ({ role, kind, submitted, name: `resume-apt-${role}-${kind}-${submitted ? 'submitted' : 'unsubmitted'}` }))))
+
+const KIT_COPY = [APT_HELPER, 'scripts/ad-gate/ad-gate.ts', 'scripts/ad-gate/template', 'scripts/ci-run.ts', 'scripts/lib/ad-latest.ts', 'scripts/codex-login.ts', 'scripts/non-reclaimable-memory.ts', 'scripts/safe-docker-inspect.ts', 'src/codex-config-keys.ts']
 
 /**
  * One command-line run's limit. A run with a reference launches about 25
@@ -1805,6 +1980,7 @@ interface CliRun {
   readonly prepared: readonly string[]
   /** Scheduler lifecycle facts, including ends before a resumed invocation. */
   readonly events: readonly SchedulerEvent[]
+  readonly npmCalls: readonly (readonly string[])[]
 }
 
 interface SchedulerEvent {
@@ -1853,15 +2029,62 @@ function buildScratchKit(): string {
   jobsched = join(root, 'bin', 'jobsched')
   for (const dir of [home, dist, bareDist, join(root, 'bin'), join(repo, 'tests', 'integration')]) mkdirSync(dir, { recursive: true })
   for (const path of KIT_COPY) cpSync(join(REPO_ROOT, path), join(repo, path), { recursive: true })
-  for (const [fileName, requires] of Object.entries(CLI_SCRIPTS)) writeFileSync(join(repo, 'tests', 'integration', fileName), tagScriptText(requires))
+  // Preflight resolves --only against git before prepare. The archive must
+  // include timing selectors too, even when a scenario prepares fewer files.
+  for (const [fileName, requires] of Object.entries({ ...SLOT_SCRIPTS, ...ISOLATION_SCRIPTS })) writeFileSync(join(repo, 'tests', 'integration', fileName), tagScriptText(requires))
+  writeFileSync(join(repo, 'tests', 'runner.sh'), ACK_CAPABLE_RUNNER)
   writeFileSync(join(repo, 'tests', 'ci-durations.tsv'), CLI_DURATIONS)
-  writeFileSync(join(repo, 'scripts', 'ad-gate', 'prepare.sh'), `#!/usr/bin/env bash\nexec ${quoted(process.execPath)} ${quoted(join(FIXTURE_DIR, 'fake-prepare.ts'))} "$@"\n`)
-  writeFileSync(jobsched, `#!/bin/sh\nexec ${quoted(process.execPath)} ${quoted(join(FIXTURE_DIR, 'fake-jobsched.ts'))} "$@"\n`)
+  // Extend inert fakes on scratch copies only; other writers own the shared fixtures.
+  const prepareSource = readFileSync(join(FIXTURE_DIR, 'fake-prepare.ts'), 'utf8')
+  const runnerSeam = "const burstDriver = role === 'ref'"
+  expect(prepareSource.split(runnerSeam)).toHaveLength(2)
+  writeFileSync(join(root, 'fake-prepare.ts'), prepareSource.replace(runnerSeam, () => `
+const runnerFixture = scenario as Scenario & {runnerSource?: string | null; runnerKind?: string}
+const runnerPath = join(inputs, 'cscb-src', 'tests', 'runner.sh')
+const runnerText = runnerFixture.runnerSource ?? ${JSON.stringify(ACK_CAPABLE_RUNNER)}
+if (runnerFixture.runnerKind === 'directory') mkdirSync(runnerPath)
+else if (runnerFixture.runnerKind === 'symlink') {
+  put(join('cscb-src', 'tests', 'reviewed-runner.sh'), runnerText)
+  symlinkSync('reviewed-runner.sh', runnerPath)
+} else if (runnerFixture.runnerSource !== null) {
+  put(join('cscb-src', 'tests', 'runner.sh'), runnerText)
+  if (runnerFixture.runnerKind === 'unreadable') chmodSync(runnerPath, 0)
+}
+${runnerSeam}`)
+    .replace("import { appendFileSync,", 'import { chmodSync, symlinkSync, appendFileSync,'))
+  let schedulerSource = readFileSync(join(FIXTURE_DIR, 'fake-jobsched.ts'), 'utf8')
+  for (const [from, to] of [
+    ["  readonly pendingState?: 'queued' | 'running'", "  readonly statusExclusive?: boolean | 'absent'\n  readonly statusCpus?: number\n  readonly pendingState?: 'queued' | 'running'"],
+    ['  readonly cgroups: string', '  readonly cgroups: string\n  readonly exclusive: boolean'],
+    ['    scripts,\n  }', "    scripts,\n    exclusive: options.includes('--exclusive'),\n  }"],
+    ['      cpus: job.cpus,', "      ...(scenario.statusExclusive === 'absent' ? {} : {exclusive: scenario.statusExclusive ?? job.exclusive}),\n      cpus: scenario.statusCpus ?? job.cpus,"],
+  ]) {
+    expect(schedulerSource.split(from)).toHaveLength(2)
+    schedulerSource = schedulerSource.replace(from, to)
+  }
+  const roleSeam = '  const env = new Map'
+  expect(schedulerSource.split(roleSeam)).toHaveLength(2)
+  schedulerSource = schedulerSource.replace(roleSeam, `  // Stop after the real driver prepared a context, before any fake job exists.
+  if ((scenario as Scenario & {stopBeforeRoleSubmit?: Role}).stopBeforeRoleSubmit === role) process.exit(3)
+${roleSeam}`)
+  writeFileSync(join(root, 'fake-jobsched.ts'), schedulerSource)
+  writeFileSync(join(repo, 'scripts', 'ad-gate', 'prepare.sh'), `#!/usr/bin/env bash\nexec ${quoted(process.execPath)} ${quoted(join(root, 'fake-prepare.ts'))} "$@"\n`)
+  writeFileSync(jobsched, `#!/bin/sh\nexec ${quoted(process.execPath)} ${quoted(join(root, 'fake-jobsched.ts'))} "$@"\n`)
   chmodSync(jobsched, 0o755)
+  writeFileSync(join(root, 'fake-npm.ts'), `
+import { appendFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+const args = process.argv.slice(2)
+appendFileSync(join(dirname(process.env.AD_GATE_FAKE_SCENARIO!), 'npm-calls.jsonl'), JSON.stringify(args) + '\\n')
+if (JSON.stringify(args) !== JSON.stringify(['view', 'claude-slack-channel-bots@latest', 'version'])) process.exit(64)
+process.stdout.write(${JSON.stringify(CSCB_VERSION + '\n')})
+`)
+  writeFileSync(join(root, 'bin/npm'), `#!/bin/sh\nexec ${quoted(process.execPath)} ${quoted(join(root, 'fake-npm.ts'))} "$@"\n`)
+  chmodSync(join(root, 'bin/npm'), 0o755)
   writeFileSync(join(dist, 'install.sh'), 'fixture installer (never run)\n')
   git(['init', '-q', repo])
   git(['-C', repo, 'add', '-A'])
-  git(['-C', repo, '-c', 'user.name=ad-gate test', '-c', 'user.email=ad-gate-test@example.invalid', 'commit', '-q', '-m', 'kit'])
+  git(['-C', repo, '-c', 'user.name=ad-gate test', '-c', 'user.email=ad-gate-test@example.invalid', 'commit', '-q', '-m', 'kit\n\nCo-authored-by: Codex <noreply@openai.com>'])
   git(['-C', repo, 'tag', `v${CSCB_VERSION}`])
   git(['-C', repo, 'tag', `v${SECOND_CSCB_VERSION}`])
   git(['-C', repo, 'tag', REFERENCE_TAG])
@@ -1869,10 +2092,10 @@ function buildScratchKit(): string {
 }
 
 /** The gate's arguments for a run writing to `out` with the candidate in `candidateDist`, then `extra`. */
-function gateArgs(out: string, extra: readonly string[], candidateDist: string): string[] {
+function gateArgs(out: string, extra: readonly string[], candidateDist: string, latest: boolean): string[] {
   return [
     '--candidate-dist', candidateDist, '--candidate-version', CANDIDATE_VERSION, '--reference-tag', REFERENCE_TAG,
-    '--cscb-version', CSCB_VERSION, '--channel', 'C0FAKE00001', '--out', out, '--ad-repo', repo, '--jobsched', jobsched,
+    ...(latest ? [] : ['--cscb-version', CSCB_VERSION]), '--channel', 'C0FAKE00001', '--out', out, '--ad-repo', repo, '--jobsched', jobsched,
     ...extra,
   ]
 }
@@ -1888,11 +2111,12 @@ const KILLED_OUTPUT_GRACE_MS = 1_000
  * Runs the driver once in `dir` (its scenario beside its `out`). The runs
  * share the scratch repository, so its git commands take no optional lock.
  */
-async function runGate(dir: string, extra: readonly string[], candidateDist: string = dist): Promise<CliRun> {
+async function runGate(dir: string, extra: readonly string[], candidateDist: string = dist, latest = false): Promise<CliRun> {
   const out = join(dir, 'out')
-  const child = Bun.spawn([process.execPath, join(repo, 'scripts', 'ad-gate', 'ad-gate.ts'), ...gateArgs(out, extra, candidateDist)], {
+  const child = Bun.spawn([process.execPath, join(repo, 'scripts', 'ad-gate', 'ad-gate.ts'), ...gateArgs(out, extra, candidateDist, latest)], {
     env: hostSafeChildEnv(home, {
       tools: ['git', 'bash'],
+      pathDirs: [join(root, 'bin')],
       extras: { AD_GATE_FAKE_SCENARIO: join(dir, 'scenario.json'), BUN_RUNTIME_TRANSPILER_CACHE_PATH: '0', GIT_CONFIG_NOSYSTEM: '1', GIT_OPTIONAL_LOCKS: '0' },
     }),
     stdin: 'ignore',
@@ -1913,6 +2137,7 @@ async function runGate(dir: string, extra: readonly string[], candidateDist: str
     calls: jsonLines<string[]>(join(dir, 'jobsched-calls.jsonl')),
     prepared: jsonLines<{ role: string }>(join(dir, 'prepare-calls.jsonl')).map((call) => call.role),
     events: jsonLines<SchedulerEvent>(join(dir, 'jobsched-events.jsonl')),
+    npmCalls: jsonLines<string[]>(join(dir, 'npm-calls.jsonl')),
   }
 }
 
@@ -1937,7 +2162,7 @@ function submitCall(run: CliRun, name: string): readonly string[] {
 
 /** Independent known burst scripts, rather than resource flags or the production classifier. */
 function hasIsolationBurst(scripts: readonly string[]): boolean {
-  return scripts.includes(THREAD_BURST) || scripts.includes(MEMBERSHIP_LOAD)
+  return scripts.some(isTiming)
 }
 
 function isBurstSubmit(call: readonly string[]): boolean {
@@ -2034,9 +2259,18 @@ const NOT_RUNNABLE = 'cannot run in the gate: -fmk-real- scripts need a model an
 
 describe('the command line over a fake scheduler', () => {
   const runs: Record<string, CliRun> = {}
+  const runnerFixtures = new Map<string, Partial<FakeScenario>>()
   let tagCommit = ''
 
   beforeAll(async () => {
+    expect(runnerHash(ACK_CAPABLE_RUNNER)).toBe(REVIEWED_RUNNER_HASH)
+    expect(runnerHash(LEGACY_RUNNER)).toBe(LEGACY_RUNNER_HASH)
+    runnerFixtures.set('legacy', { runnerSource: LEGACY_RUNNER })
+    runnerFixtures.set('cleanup-after-measurement', { runnerSource: cleanupAfterMeasurement(ACK_CAPABLE_RUNNER) })
+    runnerFixtures.set('cleanup-noop', { runnerSource: replaceRunnerOnce(ACK_CAPABLE_RUNNER, 'verified_cleanup() {\n', 'verified_cleanup() {\n    return 0\n') })
+    runnerFixtures.set('one-byte', { runnerSource: ACK_CAPABLE_RUNNER + '\n' })
+    runnerFixtures.set('missing', { runnerSource: null })
+    for (const runnerKind of ['directory', 'symlink', 'unreadable'] as const) runnerFixtures.set(runnerKind, { runnerKind })
     tagCommit = buildScratchKit()
     const twice = async (name: string, scenario: Partial<FakeScenario>, extra: readonly string[] = []): Promise<void> => {
       const dir = scenarioDir(name, scenario, tagCommit)
@@ -2055,11 +2289,11 @@ describe('the command line over a fake scheduler', () => {
       name: string,
       scenario: Partial<FakeScenario>,
       extra: readonly string[] = [],
-      setup: { readonly before?: (out: string) => void; readonly dist?: string } = {},
+      setup: { readonly before?: (out: string) => void; readonly dist?: string; readonly latest?: boolean } = {},
     ): Promise<void> => {
       const dir = scenarioDir(name, scenario, tagCommit)
       setup.before?.(join(dir, 'out'))
-      runs[name] = await runGate(dir, extra, setup.dist)
+      runs[name] = await runGate(dir, extra, setup.dist, setup.latest)
     }
     /** A `--resume` run over a state.json holding `text`. */
     const resumedState = (name: string, text: string): Promise<void> =>
@@ -2082,10 +2316,22 @@ describe('the command line over a fake scheduler', () => {
       runs[name] = await runGate(dir, ['--dry-run'])
       runs[`${name}-resumed`] = await runGate(dir, ['--resume'])
     }
+    const resumedHelper = async ({ role, kind, submitted, name }: typeof HELPER_RESUME_CASES[number]): Promise<void> => {
+      const stopRole = role === 'candidate' ? 'cand' : 'ref'
+      const scenario = { fail: { cand: ['test-5'], ref: ['test-5'] }, ...(!submitted ? { stopBeforeRoleSubmit: stopRole } : {}) }
+      const dir = scenarioDir(name, scenario, tagCommit)
+      runs[name] = await runGate(dir, [])
+      const helper = join(runs[name].out, `cscb-${CSCB_VERSION}`, role, 'context', APT_CONTEXT_HELPER)
+      if (kind === 'missing') rmSync(helper, { force: true })
+      else writeFileSync(helper, '# stale helper must not be submitted\n')
+      scenarioDir(name, { fail: scenario.fail }, tagCommit)
+      runs[`${name}-resumed`] = await runGate(dir, ['--resume'])
+    }
     const slotScenario = { scripts: SLOT_SCRIPTS, durations: SLOT_DURATIONS }
     const isolationScenario = { scripts: ISOLATION_SCRIPTS, durations: ISOLATION_DURATIONS, burstDriver: BURST_V0191, waitBatches: [] }
     const twoReleases = ['--cscb-version', SECOND_CSCB_VERSION]
     await Promise.all([
+      ...HELPER_RESUME_CASES.map(resumedHelper),
       // The shard count from the free slots (engineer fix round 3).
       once('slot-choice', { ...slotScenario, slots: { limit: 6, active: 1, queued: 0 } }),
       once('shards-option', {}, ['--shards', '2']),
@@ -2148,6 +2394,23 @@ describe('the command line over a fake scheduler', () => {
       once('burst-isolation', isolationScenario),
       once('burst-isolation-reference', { ...isolationScenario, fail: { cand: ['test-44', 'test-51'], ref: ['test-44', 'test-51'] } }, twoReleases),
       once('burst-isolation-dry-run', isolationScenario, [...twoReleases, '--dry-run']),
+      once('timing-null-driver', { ...isolationScenario, burstDriver: null }, twoReleases),
+      once('timing-failed-subset', { ...isolationScenario, fail: { cand: ['test-44'], ref: ['test-44'] } }, twoReleases),
+      once('timing-ack-reference', { ...isolationScenario, fail: { cand: ['test-31'], ref: ['test-31'] } }, twoReleases),
+      once('timing-exclusive-false', { ...isolationScenario, statusExclusive: false }),
+      once('timing-exclusive-absent', { ...isolationScenario, statusExclusive: 'absent' }),
+      ...RUNNER_REFUSAL_CASES.map(name => once(`timing-runner-${name}`, { ...isolationScenario, ...runnerFixtures.get(name) })),
+      ...(isRoot ? [] : [once('timing-runner-unreadable', { ...isolationScenario, ...runnerFixtures.get('unreadable') })]),
+      once('timing-supported-archive', { ...isolationScenario, runnerSource: ACK_CAPABLE_RUNNER }),
+      once('timing-default-latest', { ...isolationScenario, runnerSource: ACK_CAPABLE_RUNNER }, [], { latest: true }),
+      once('timing-selected-burst-only', isolationScenario, ['--only', 'test-44']),
+      ...[4, 6].map(statusCpus => once(`timing-cpus-${statusCpus}`, { ...isolationScenario, statusCpus })),
+      once('estimate-mixed', { ...isolationScenario, slots: { limit: 4, active: 0, queued: 0 } }),
+      once('estimate-two-releases', { ...isolationScenario, slots: { limit: 4, active: 0, queued: 0 } }, twoReleases),
+      once('estimate-single-slot', { ...isolationScenario, slots: { limit: 1, active: 0, queued: 0 } }),
+      ...(['queued', 'running'] as const).map(pendingState => twice(`ack-reference-resume-${pendingState}`, {
+        ...isolationScenario, pendingState, failWaitOnce: true, failWaitRole: 'ref', fail: { cand: ['test-31'], ref: ['test-31'] },
+      }, [...twoReleases, '--only', 'test-31'])),
       ...BURST_RESUME_CASES.map(({ role, pendingState, name }) => twice(name, {
         ...isolationScenario, pendingState, failWaitOnce: true, failWaitRole: role,
         ...(role === 'ref' ? { fail: { cand: ['test-44', 'test-51'], ref: ['test-44', 'test-51'] } } : {}),
@@ -2161,9 +2424,9 @@ describe('the command line over a fake scheduler', () => {
         scripts: BURST_CLI_SCRIPTS, durations: BURST_CLI_DURATIONS, burstDriver: BURST_V0191, refBurstDriver: { cpus: 4, pattern: '-fmk-thread-burst\\.sh$' }, fail: { cand: ['test-44'], ref: ['test-44'] },
       }),
       once('burst-dry-run-cpus-max', {
-        scripts: BURST_CLI_SCRIPTS, durations: BURST_CLI_DURATIONS, burstDriver: { cpus: BURST_SHARD_CPUS_MAX, pattern: BURST_DRIVER_SCRIPTS.source },
+        scripts: BURST_CLI_SCRIPTS, durations: BURST_CLI_DURATIONS, burstDriver: { cpus: 5, pattern: BURST_DRIVER_SCRIPTS.source },
       }, ['--dry-run']),
-      once('burst-driver-cpus-above-scheduler-max', { burstDriver: { cpus: BURST_SHARD_CPUS_MAX + 1, pattern: BURST_DRIVER_SCRIPTS.source } }),
+      once('burst-driver-cpus-above-scheduler-max', { burstDriver: { cpus: 6, pattern: BURST_DRIVER_SCRIPTS.source } }),
       ...MALFORMED_BURST_DRIVERS.map(([name, burstDriver]) => once(name, { burstDriver })),
     ])
   }, CLI_SETUP_TIMEOUT_MS)
@@ -2217,6 +2480,7 @@ describe('the command line over a fake scheduler', () => {
       'scripts/ad-gate/prepare.sh',
       'scripts/ad-gate/ad-gate.ts',
       'scripts/ci-run.ts',
+      APT_HELPER,
     ]
     const sha256 = (path: string): string => createHash('sha256').update(readFileSync(join(repo, path))).digest('hex')
 
@@ -2304,26 +2568,29 @@ describe('the command line over a fake scheduler', () => {
     expect([v.outcome, v.release, v.reference.ran, v.verdict.excused]).toEqual(['non-release-pass', false, true, ['test-5-alpha.sh']])
   })
 
-  test("a burst-driver shard is submitted with --cgroups writable and the tag's burst CPUs on both roles; every other shard as before (b.ya4)", () => {
+  test('a burst batch is submitted exclusive at 5 CPUs on both roles; ordinary shards retain 2 CPUs', () => {
     const run = runs['burst']
     const submits = run.calls.filter((call) => call[0] === 'submit')
     const isBurst = (call: readonly string[]): boolean => call.slice(call.indexOf('--') + 1).includes(THREAD_BURST)
     const limits = (call: readonly string[]): unknown[] => {
       const options = optionsOf([jobsched, ...call])
-      return [options.get('--cgroups'), options.get('--cpus')]
+      return [options.get('--cgroups'), options.get('--cpus'), options.get('--out-max')]
     }
 
     expect([run.code, run.prepared]).toEqual([0, ['cand', 'ref']])
     expect(submits.filter(isBurst).map((call) => call[call.indexOf('--name') + 1].replace(/-s[0-9]+$/, ''))).toEqual(['adg-9.8.7-cand', 'adg-9.8.7-ref'])
-    for (const call of submits.filter(isBurst)) expect(limits(call)).toEqual([['writable'], ['4']])
+    for (const call of submits.filter(isBurst)) {
+      expect(limits(call)).toEqual([['writable'], ['5'], ['1g']])
+      expect(call).toContain('--exclusive')
+    }
     expect(submits.filter((call) => !isBurst(call))).toHaveLength(3)
-    for (const call of submits.filter((call) => !isBurst(call))) expect(limits(call)).toEqual([undefined, ['2']])
+    for (const call of submits.filter((call) => !isBurst(call))) expect(limits(call)).toEqual([undefined, ['2'], undefined])
   })
 
   test.each([
-    ['one release', 'burst-isolation', 2],
-    ['two releases', 'two-releases', 4],
-    ['candidate and reference roles across two releases', 'burst-isolation-reference', 8],
+    ['one release', 'burst-isolation', 1],
+    ['two releases', 'two-releases', 2],
+    ['candidate and reference roles across two releases', 'burst-isolation-reference', 4],
   ] as const)('burst isolation: %s never has two submitted, unfinished burst shards', (_label, name, burstCount) => {
     const run = runs[name]
     expect(run.code).toBe(0)
@@ -2333,7 +2600,7 @@ describe('the command line over a fake scheduler', () => {
       expect(releaseVerdict(run, version).outcome).toBe('pass')
     }
     if (name === 'burst-isolation-reference') {
-      expect(run.calls.filter(isBurstSubmit).filter((call) => call.some((word) => /-ref-s\d+$/.test(word)))).toHaveLength(4)
+      expect(run.calls.filter(isBurstSubmit).filter((call) => call.some((word) => /-ref-s\d+$/.test(word)))).toHaveLength(2)
       for (const version of [CSCB_VERSION, SECOND_CSCB_VERSION]) {
         expect(releaseVerdict(run, version).verdict.excused).toEqual([THREAD_BURST, MEMBERSHIP_LOAD])
       }
@@ -2343,8 +2610,116 @@ describe('the command line over a fake scheduler', () => {
   test('burst isolation: reference reruns across releases wait for the preceding reference burst to end', () => {
     const run = runs['burst-isolation-reference']
     expect(run.code).toBe(0)
-    expect(run.events.filter((event) => event.event === 'submit' && event.name.includes('-ref-') && hasIsolationBurst(event.scripts))).toHaveLength(4)
+    expect(run.events.filter((event) => event.event === 'submit' && event.name.includes('-ref-') && hasIsolationBurst(event.scripts))).toHaveLength(2)
     expectBurstIsolation(run, 'ref')
+  })
+
+  test('null-driver historical workloads still hold the invocation timing slot and request exclusive 5 CPUs', () => {
+    const run = runs['timing-null-driver']
+    expect(run.code).toBe(0)
+    const batches = run.calls.filter(isBurstSubmit)
+    expect(batches).toHaveLength(2)
+    for (const call of batches) {
+      expect(call).toContain('--exclusive')
+      expect(optionsOf([jobsched, ...call]).get('--cpus')).toEqual(['5'])
+      expect(optionsOf([jobsched, ...call]).get('--out-max')).toEqual(['1g'])
+      expect(call).not.toContain('--cgroups')
+      expect(call.slice(call.indexOf('--') + 1)).toEqual([f(1), THREAD_BURST, MEMBERSHIP_LOAD, ACK])
+    }
+    expectBurstIsolation(run)
+  })
+
+  test.each([
+    ['timing-failed-subset', THREAD_BURST],
+    ['timing-ack-reference', ACK],
+  ] as const)('%s reruns only failed timing scripts, with one batch per reference and one filter per candidate', (name, failed) => {
+    const run = runs[name]
+    expect(run.code).toBe(0)
+    const calls = run.calls.filter(call => call[0] === 'submit')
+    const refs = calls.filter(call => call.some(word => /-ref-s\d+$/.test(word)))
+    expect(refs).toHaveLength(2)
+    for (const call of refs) {
+      expect(call.slice(call.indexOf('--') + 1)).toEqual([f(1), failed])
+      expect(envOf([jobsched, ...call]).get('GATE_FILTER')).toBe('0')
+      expect(call).toContain('--exclusive')
+      expect(optionsOf([jobsched, ...call]).get('--out-max')).toEqual(['1g'])
+    }
+    for (const version of [CSCB_VERSION, SECOND_CSCB_VERSION]) {
+      const candidates = calls.filter(call => call.some(word => word.startsWith(`adg-${version}-cand-s`)))
+      expect(candidates.filter(call => envOf([jobsched, ...call]).get('GATE_FILTER') === '1')).toHaveLength(1)
+      expect(releaseVerdict(run, version).verdict.excused).toEqual([failed])
+    }
+    expect(run.calls.filter(isBurstSubmit)).toHaveLength(4)
+    expectBurstIsolation(run)
+  })
+
+  test.each(['queued', 'running'])('ACK-only references keep the timing slot through %s resume', pendingState => {
+    const first = runs[`ack-reference-resume-${pendingState}`]
+    const resumed = runs[`ack-reference-resume-${pendingState}-resumed`]
+    expect(first.code).toBe(2)
+    expect(first.stderr).toContain('fake jobsched: wait interrupted')
+    expect(resumed.code).toBe(3)
+    const batches = resumed.calls.filter(isBurstSubmit)
+    expect(batches).toHaveLength(4)
+    expect(new Set(submittedNames(resumed)).size).toBe(4)
+    for (const call of batches) expect(call.slice(call.indexOf('--') + 1)).toEqual([f(1), ACK])
+    expectBurstIsolation(resumed)
+  })
+
+  test.each([['false', false], ['absent', null]] as const)('scheduler exclusive=%s fails a fully passing batch and remains in its report', (name, expected) => {
+    const run = runs[`timing-exclusive-${name}`]
+    expect(run.code).toBe(1)
+    expect(releaseVerdict(run).verdict.reasons.some(reason => /exclusiv/i.test(reason.detail))).toBe(true)
+    const doc = JSON.parse(readFileSync(join(run.out, `cscb-${CSCB_VERSION}`, 'verdict.json'), 'utf8')) as { jobs: { candidate: { scripts: string[]; exclusive: boolean | null }[] } }
+    const batches = doc.jobs.candidate.filter(job => job.scripts.some(isTiming))
+    expect(batches).toHaveLength(1)
+    expect(batches[0]!.exclusive).toBe(expected)
+    expect(readFileSync(join(run.out, `cscb-${CSCB_VERSION}`, 'report.md'), 'utf8')).toMatch(/exclusive/i)
+  })
+
+  function expectUnsupportedRunner(kind: string): void {
+    const run = runs[`timing-runner-${kind}`]
+    const fixture = runnerFixtures.get(kind)!
+    const observed = fixture.runnerSource == null ? 'unavailable' : runnerHash(fixture.runnerSource)
+    expect(run.code).toBe(2)
+    expect(submittedNames(run)).toEqual([])
+    expect(run.events).toEqual([])
+    expect(run.stderr).toContain(`CSCB ${CSCB_VERSION}: unsupported test-31 ACK batch`)
+    expect(run.stderr).toContain(`archived runner SHA-256 ${observed}`)
+    expect(run.stderr).not.toContain('(unexpected error)')
+  }
+
+  test.each([...RUNNER_REFUSAL_CASES])('refuses an ACK batch with %s archived cleanup capability before scheduling', expectUnsupportedRunner)
+
+  test.skipIf(isRoot)('refuses an unreadable archived runner before scheduling (skipped as root: root can read chmod-0 files)', () => {
+    expectUnsupportedRunner('unreadable')
+  })
+
+  test.each(['burst-isolation', 'timing-supported-archive', 'timing-default-latest'])('%s qualifies a complete reviewed runner and reaches one exclusive 5-CPU batch', name => {
+    const run = runs[name]
+    expect(run.code).toBe(0)
+    const batches = run.calls.filter(isBurstSubmit)
+    expect(batches).toHaveLength(1)
+    expect(batches[0]).toContain('--exclusive')
+    expect(optionsOf([jobsched, ...batches[0]!]).get('--cpus')).toEqual(['5'])
+    expect(batches[0]!.slice(batches[0]!.indexOf('--') + 1)).toEqual([f(1), THREAD_BURST, MEMBERSHIP_LOAD, ACK])
+    expect(createHash('sha256').update(readFileSync(join(run.out, `cscb-${CSCB_VERSION}`, 'candidate/context/inputs/cscb-src/tests/runner.sh'))).digest('hex')).toBe(REVIEWED_RUNNER_HASH)
+    expect(run.npmCalls).toEqual(name === 'timing-default-latest' ? [['view', 'claude-slack-channel-bots@latest', 'version']] : [])
+  })
+
+  test('selected burst-only work qualifies its runner without adding ACK', () => {
+    const run = runs['timing-selected-burst-only']
+    expect(run.code).toBe(3)
+    expect(run.calls.filter(isBurstSubmit).map(call => call.slice(call.indexOf('--') + 1))).toEqual([[f(1), THREAD_BURST]])
+  })
+
+  test.each([4, 6])('an otherwise valid timing job reporting %d CPUs fails provenance', cpus => {
+    const run = runs[`timing-cpus-${cpus}`]
+    expect(run.code).toBe(1)
+    expect(releaseVerdict(run).verdict.reasons.some(reason => /timing batch.*5 CPUs/.test(reason.detail))).toBe(true)
+    const batch = run.calls.filter(isBurstSubmit)
+    expect(batch).toHaveLength(1)
+    expect(optionsOf([jobsched, ...batch[0]!]).get('--cpus')).toEqual(['5'])
   })
 
   test.each(BURST_RESUME_CASES)('burst isolation: --resume after an interrupted $role wait with $pendingState jobs never overlaps or resubmits a shard', ({ role, name }) => {
@@ -2354,12 +2729,12 @@ describe('the command line over a fake scheduler', () => {
     expect(first.stderr).toContain('fake jobsched: wait interrupted')
     expect(resumed.code).toBe(0)
     const expectedNames = [CSCB_VERSION, SECOND_CSCB_VERSION].flatMap((version) => [
-      ...[1, 2, 3, 4, 5].map((k) => `adg-${version}-cand-s${k}`),
-      ...(role === 'ref' ? [1, 2].map((k) => `adg-${version}-ref-s${k}`) : []),
+      ...[1, 2, 3, 4].map((k) => `adg-${version}-cand-s${k}`),
+      ...(role === 'ref' ? [`adg-${version}-ref-s1`] : []),
     ])
     expect(submittedNames(resumed).sort()).toEqual(expectedNames.sort())
     expect(resumed.events.filter((event) => event.event === 'submit').map((event) => event.name).sort()).toEqual(expectedNames.sort())
-    expect(resumed.calls.filter(isBurstSubmit)).toHaveLength(role === 'ref' ? 8 : 4)
+    expect(resumed.calls.filter(isBurstSubmit)).toHaveLength(role === 'ref' ? 4 : 2)
     expectBurstIsolation(resumed)
     for (const version of [CSCB_VERSION, SECOND_CSCB_VERSION]) expect(releaseVerdict(resumed, version).outcome).toBe('pass')
   })
@@ -2386,8 +2761,15 @@ describe('the command line over a fake scheduler', () => {
     const run = runs['burst-isolation-dry-run']
     expect([run.code, run.calls, run.prepared]).toEqual([0, [LIST_CALL], ['cand', 'cand']])
     const printed = run.stdout.split('\n').filter((line) => line.startsWith(`${jobsched} submit `))
-    const expectedNames = [1, 2, 3, 4, 5].flatMap((k) => [CSCB_VERSION, SECOND_CSCB_VERSION].map((version) => `adg-${version}-cand-s${k}`))
-    expect(printed.map((line) => /--name (\S+)/.exec(line)?.[1])).toEqual(expectedNames)
+    const expectedNames = [1, 2, 3, 4].flatMap((k) => [CSCB_VERSION, SECOND_CSCB_VERSION].map((version) => `adg-${version}-cand-s${k}`))
+    expect(printed.map((line) => /--name (\S+)/.exec(line)?.[1]).sort()).toEqual(expectedNames.sort())
+    expect(printed.filter(line => line.includes(THREAD_BURST))).toHaveLength(2)
+    for (const line of printed) {
+      expect(line.includes('--exclusive')).toBe(line.includes(THREAD_BURST))
+      expect(line).toContain(line.includes(THREAD_BURST) ? '--cpus 5' : '--cpus 2')
+      expect(line.includes('--out-max 1g')).toBe(line.includes(THREAD_BURST))
+      if (line.includes(THREAD_BURST)) expect(line).toMatch(new RegExp(`${MEMBERSHIP_LOAD} ${ACK}$`))
+    }
     for (const version of [CSCB_VERSION, SECOND_CSCB_VERSION]) {
       const recorded = readFileSync(join(run.out, `cscb-${version}`, 'candidate', 'submit-commands.txt'), 'utf8').trim().split('\n')
       expect(printed.filter((line) => line.includes(`adg-${version}-cand-`))).toEqual(recorded)
@@ -2397,21 +2779,24 @@ describe('the command line over a fake scheduler', () => {
     expect(run.stdout).toMatch(/burst[^\n]*(?:one at a time|serial|sequential)|(?:one at a time|serial|sequential)[^\n]*burst/i)
   })
 
-  test("report.md and verdict.json show each shard job's cpus and cgroups, so a run shows its burst-driver shards (b.ya4)", () => {
+  test('report.md and verdict.json retain CPU, cgroup and exclusivity evidence for every shard', () => {
     const run = runs['burst']
     const doc = JSON.parse(readFileSync(join(run.out, `cscb-${CSCB_VERSION}`, 'verdict.json'), 'utf8')) as {
-      readonly jobs: Readonly<Record<'candidate' | 'reference', readonly { readonly jobId: string; readonly scripts: readonly string[]; readonly cpus: number | null; readonly cgroups: string | null }[]>>
+      readonly jobs: Readonly<Record<'candidate' | 'reference', readonly { readonly jobId: string; readonly scripts: readonly string[]; readonly cpus: number | null; readonly cgroups: string | null; readonly exclusive: boolean | null }[]>>
     }
     const jobs = [...doc.jobs.candidate, ...doc.jobs.reference]
     const report = readFileSync(join(run.out, `cscb-${CSCB_VERSION}`, 'report.md'), 'utf8')
     const row = (jobId: string): string[] => (report.split('\n').find((line) => line.startsWith('| s') && line.includes(` ${jobId} `)) ?? '').split('|').map((cell) => cell.trim())
+    const header = (report.split('\n').find(line => line.startsWith('| shard |')) ?? '').split('|').map(cell => cell.trim())
 
     expect(jobs).toHaveLength(5)
-    expect(report).toContain('| shard | job | state | exit | cpus | cgroups |')
+    expect(header).toEqual(expect.arrayContaining(['cpus', 'cgroups', 'exclusive']))
     for (const job of jobs) {
-      const want = job.scripts.includes(THREAD_BURST) ? [4, 'writable'] : [2, 'readonly']
+      const want = job.scripts.includes(THREAD_BURST) ? [5, 'writable'] : [2, 'readonly']
       expect([job.cpus, job.cgroups]).toEqual(want)
-      expect(row(job.jobId).slice(5, 7)).toEqual(want.map(String))
+      expect(job.exclusive).toBe(job.scripts.includes(THREAD_BURST))
+      expect([row(job.jobId)[header.indexOf('cpus')], row(job.jobId)[header.indexOf('cgroups')]]).toEqual(want.map(String))
+      expect(row(job.jobId)[header.indexOf('exclusive')]).toMatch(job.exclusive ? /^(?:true|yes)$/ : /^(?:false|no)$/)
     }
   })
 
@@ -2423,15 +2808,17 @@ describe('the command line over a fake scheduler', () => {
     expect(run.stderr).not.toContain('(unexpected error)')
   })
 
-  test("a dry run's plan marks only burst-driver shards with their CPUs and cgroups, and the scheduler's maximum of 8 CPUs is accepted (b.ya4)", () => {
+  test("a dry run's plan marks the approved maximum batch size of 5 CPUs", () => {
     const run = runs['burst-dry-run-cpus-max']
     const shardLines = run.stdout.split('\n').filter((line) => /^ad-gate: {3}s[0-9]+: ~/.test(line))
-    const marker = `, burst driver (${BURST_SHARD_CPUS_MAX} CPUs, cgroups writable): `
-
     expect([run.code, run.prepared]).toEqual([0, ['cand']])
     expect(shardLines.length).toBeGreaterThan(1)
-    for (const line of shardLines) expect(line.includes(marker)).toBe(line.includes(THREAD_BURST))
-    expect(shardLines.filter((line) => line.includes(marker))).toHaveLength(1)
+    expect(shardLines.filter(line => line.includes(THREAD_BURST))).toHaveLength(1)
+    expect(shardLines.find(line => line.includes(THREAD_BURST))).toMatch(/5 CPUs/)
+    const printed = run.stdout.split('\n').filter(line => line.startsWith(`${jobsched} submit `))
+    expect(printed.find(line => line.includes(THREAD_BURST))).toContain('--exclusive')
+    expect(printed.find(line => line.includes(THREAD_BURST))).toContain('--cpus 5')
+    expect(printed.find(line => line.includes(THREAD_BURST))).toContain('--out-max 1g')
   })
 
   test.each(MALFORMED_BURST_DRIVERS.map(([name, value]) => [name, JSON.stringify(value)] as const))(
@@ -2447,13 +2834,11 @@ describe('the command line over a fake scheduler', () => {
     },
   )
 
-  test("a manifest asking more burst CPUs than the scheduler's maximum of 8 is refused as a tag that cannot be gated, before anything is submitted (b.ya4)", () => {
+  test('a manifest requiring more than 5 CPUs is refused before anything is submitted', () => {
     const run = runs['burst-driver-cpus-above-scheduler-max']
 
     expect([run.code, run.prepared, submittedNames(run)]).toEqual([2, ['cand'], []])
-    expect(run.stderr).toMatch(
-      /^ad-gate: the manifest \S+\/inputs\/manifest\.json asks 9 CPUs for a burst-driver shard, above the scheduler's maximum of 8: the tag cannot be gated on this scheduler; report it$/m,
-    )
+    expect(run.stderr).toMatch(/6 CPUs.*5|5.*6 CPUs/)
     expect(run.stderr).not.toContain('(unexpected error)')
   })
 
@@ -2525,6 +2910,44 @@ describe('the command line over a fake scheduler', () => {
     expect([...submittedNames(resumed)].sort()).toEqual(CAND_NAMES)
   })
 
+  test('both AD role contexts carry the kit helper bytes and normalized mode', () => {
+    const run = runs['shared-failure']
+    expect(run.code).toBe(0)
+    for (const role of ['candidate', 'reference']) {
+      const context = join(run.out, `cscb-${CSCB_VERSION}`, role, 'context')
+      expect(readFileSync(join(context, APT_CONTEXT_HELPER))).toEqual(readFileSync(join(repo, APT_HELPER)))
+      expect(statSync(join(context, APT_CONTEXT_HELPER)).mode & 0o777).toBe(0o644)
+      const dockerfile = readFileSync(join(context, 'Dockerfile'), 'utf8')
+      expect(dockerfile).toContain(`COPY ${APT_CONTEXT_HELPER} /opt/cscb-ci/ubuntu-apt-install.sh`)
+      expect(dockerfile).toContain('bash /opt/cscb-ci/ubuntu-apt-install.sh install')
+      expect(dockerfile).toContain('bash /opt/cscb-ci/ubuntu-apt-install.sh nodesource-20')
+    }
+  })
+
+  test.each(HELPER_RESUME_CASES)('apt helper $role/$kind (submitted: $submitted) obeys refresh/refuse boundary', ({ role, kind, submitted, name }) => {
+    const first = runs[name], resumed = runs[`${name}-resumed`]
+    const context = join(resumed.out, `cscb-${CSCB_VERSION}`, role, 'context'), helper = join(context, APT_CONTEXT_HELPER)
+    const roleKey = role === 'candidate' ? 'cand' : 'ref'
+    if (submitted) {
+      expect(first.code).toBe(0)
+      expect(resumed.code).toBe(2)
+      expect(resumed.stderr).toContain(`the ${role} context's ${APT_CONTEXT_HELPER} differ from the kit's, and jobs were submitted from it: start a new --out`)
+      expect(resumed.events).toEqual(first.events)
+      expect(resumed.calls.filter(call => call[0] === 'submit')).toEqual(first.calls.filter(call => call[0] === 'submit'))
+      if (kind === 'missing') expect(existsSync(helper)).toBe(false)
+      else expect(readFileSync(helper, 'utf8')).toBe('# stale helper must not be submitted\n')
+    } else {
+      expect(first.code).toBe(2)
+      expect(first.events.filter(event => event.event === 'submit' && event.name.includes(`-${roleKey}-`))).toEqual([])
+      expect(resumed.code).toBe(0)
+      expect(resumed.stdout).toContain(`refreshing ${APT_CONTEXT_HELPER} from the kit; nothing was submitted from this context`)
+      expect(readFileSync(helper)).toEqual(readFileSync(join(repo, APT_HELPER)))
+      expect(statSync(helper).mode & 0o777).toBe(0o644)
+      expect(resumed.prepared.filter(preparedRole => preparedRole === roleKey)).toEqual(first.prepared.filter(preparedRole => preparedRole === roleKey))
+      expect(resumed.events.filter(event => event.event === 'submit' && event.name.includes(`-${roleKey}-`)).length).toBeGreaterThan(0)
+    }
+  })
+
   /** Each refusal before prepare: its case, its run and its message (paths are known only once the hook ran). */
   const UP_FRONT_REFUSALS: readonly (readonly [string, string, () => string])[] = [
     ['a missing --durations file', 'missing-durations', () => `--durations ${join(root, 'no-such-durations.tsv')} cannot be read: no such file or directory (ENOENT)`],
@@ -2550,6 +2973,33 @@ describe('the command line over a fake scheduler', () => {
     expectRefusedUpFront(runs[name], message())
   })
 
+  test.each([
+    ['estimate-mixed', 1, 4, 1],
+    ['estimate-two-releases', 2, 4, 2],
+    ['estimate-single-slot', 1, 1, 3],
+  ] as const)('%s records all unique work and the invocation serialized timing estimate', (name, releases, free, ordinaryRounds) => {
+    const run = runs[name]
+    const work = isolationWork()
+    const timingSeconds = releases * work.timing
+    const seconds = free === 1 ? releases * (work.ordinary + work.timing) : timingSeconds
+    const choice = stateOf(run).shardChoice!
+    expect(run.code).toBe(0)
+    expect(choice.releases).toBe(releases)
+    expect(choice.estimate).toEqual({
+      perRelease: 4, jobs: 4 * releases, rounds: ordinaryRounds, seconds,
+      workSeconds: work.ordinary + work.timing, timingSeconds,
+    })
+    // Both physical classes bootstrap. The unique-work estimate includes it
+    // once (inside timing), unlike simply summing the two class totals.
+    expect(choice.estimate!.workSeconds).toBeLessThan(work.ordinary + work.bootstrap + work.timing)
+    expect(choice.estimate!.seconds).toBeGreaterThanOrEqual(timingSeconds)
+    for (const text of [run.stdout, readFileSync(join(run.out, `cscb-${CSCB_VERSION}`, 'report.md'), 'utf8')]) {
+      expect(text).toContain(`an estimated ${(seconds / 60).toFixed(1)} min`)
+      expect(text).toContain(`${(timingSeconds / 60).toFixed(1)} min serialized timing work`)
+      expect(text).toContain(`the longest release plans ${((work.ordinary + work.timing) / 60).toFixed(1)} min of scripts`)
+    }
+  })
+
   test('without --shards, the count is the fastest of 4-6 for the free slots, recorded with its reading and estimate and stated in the log and report.md', () => {
     const run = runs['slot-choice']
     const choice = stateOf(run).shardChoice
@@ -2567,6 +3017,7 @@ describe('the command line over a fake scheduler', () => {
       estimate: { perRelease: 5, jobs: 5, rounds: 1, seconds: SLOT_WORK_SECONDS / 5, workSeconds: SLOT_WORK_SECONDS },
     })
     expect(Number.isNaN(Date.parse(readAt))).toBe(false)
+    expect(choice?.estimate).not.toHaveProperty('timingSeconds')
     expect([...submittedNames(run)].sort()).toEqual([1, 2, 3, 4, 5].map((k) => `adg-${CSCB_VERSION}-cand-s${k}`))
     expect(run.stdout).toContain(`ad-gate: shards: ${text}\n`)
     expect(readFileSync(join(run.out, `cscb-${CSCB_VERSION}`, 'report.md'), 'utf8')).toContain(`- Shards: ${text}\n`)
@@ -2631,9 +3082,13 @@ describe('the command line over a fake scheduler', () => {
     const namesOf = (calls: readonly (readonly string[])[]): string[] => calls.map((call) => call[call.indexOf('--name') + 1])
 
     expect([run.code, listCalls(run), state.shardChoice?.releases]).toEqual([0, 1, 2])
-    expect(namesOf(submits.filter(isBurstSubmit))).toEqual([1, 2].flatMap((k) => [`adg-${CSCB_VERSION}-cand-s${k}`, `adg-${SECOND_CSCB_VERSION}-cand-s${k}`]))
+    expect(namesOf(submits.filter(isBurstSubmit)).map(name => name.replace(/-s\d+$/, ''))).toEqual([`adg-${CSCB_VERSION}-cand`, `adg-${SECOND_CSCB_VERSION}-cand`])
     const ordinary = submits.filter((call) => !isBurstSubmit(call))
-    expect(namesOf(ordinary)).toEqual([3, 4, 5].flatMap((k) => [`adg-${CSCB_VERSION}-cand-s${k}`, `adg-${SECOND_CSCB_VERSION}-cand-s${k}`]))
+    expect(ordinary.map(call => [optionsOf([jobsched, ...call]).get('--name')![0].replace(/-s\d+$/, ''), call.slice(call.indexOf('--') + 2)])).toEqual(
+      ['test-5-alpha.sh', 'test-6-beta.sh', 'test-2-first.sh'].flatMap(file => [CSCB_VERSION, SECOND_CSCB_VERSION].map(version => [
+        `adg-${version}-cand`, file === 'test-2-first.sh' ? [file, 'test-3-second.sh'] : [file],
+      ])),
+    )
     expect(beforeWait.filter((call) => !isBurstSubmit(call))).toEqual(ordinary)
     expect(beforeWait.filter(isBurstSubmit)).toHaveLength(1)
     expect(waitedIds(run.calls[firstWait]).sort()).toEqual(firstJobIds.sort())

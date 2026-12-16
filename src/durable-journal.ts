@@ -115,9 +115,11 @@ export function cloneJournalData<T>(value: T): T {
 
 export interface DurableJournalOptions {
   dir: string; parentDir: string; directoryMode: number; fileMode: number; fs?: typeof nodeFs
-  /** Opt-in for Thread Memory rewrites. Appends and queue rewrites retain
-   * their existing whole-buffer write. */
+  /** Bound each rewrite piece; appends retain their whole-buffer write. */
   rewriteChunkBytes?: number
+  /** Chunked rewrites fsync periodically by default. Queue rewrites disable
+   * this to retain their final-file-fsync-only cadence. */
+  rewritePeriodicFsync?: boolean
 }
 
 // ---------------------------------------------------------------------------
@@ -143,10 +145,20 @@ let appendTimer: DurableAppendTimer | undefined
 export function setDurableAppendTimer(timer: DurableAppendTimer | undefined): void { appendTimer = timer }
 
 /** Sequences yield disk waits to the I/O pool (or, for read-time quarantine
- * only, run them blocking). Thread Memory rewrites also yield event-loop
- * turns between bounded synchronous writes. */
-type DurableStep = { op: 'fsync'; fd: number; target: 'file' | 'dir' } | { op: 'rename'; from: string; to: string } | { op: 'yield' }
-type DurableSteps = Generator<DurableStep, void, void>
+ * only, run them blocking). Chunked rewrites also yield event-loop turns
+ * between bounded callback writes. */
+type DurableStep =
+  | { op: 'fsync'; fd: number; target: 'file' | 'dir' }
+  | { op: 'rename'; from: string; to: string }
+  | { op: 'write'; fd: number; bytes: Uint8Array }
+  | { op: 'stat'; path: string }
+  | { op: 'mkdir'; path: string; mode: number }
+  | { op: 'chmod'; path: string; mode: number }
+  | { op: 'open'; path: string; flags: string; mode?: number }
+  | { op: 'close'; fd: number }
+  | { op: 'unlink'; path: string }
+  | { op: 'yield'; afterYield?: () => Promise<void> }
+type DurableSteps = Generator<DurableStep, void, unknown>
 interface StepTimes { now(): number; fileFsyncMs: number; dirFsyncMs: number; fsyncs: number }
 interface FileIdentity { dev: number; ino: number; birthtimeMs: number }
 const sameFile = (a: FileIdentity, b: FileIdentity) => a.dev === b.dev && a.ino === b.ino && a.birthtimeMs === b.birthtimeMs
@@ -188,17 +200,29 @@ export function createDurableJournal(options: DurableJournalOptions) {
       }
     } finally { testSyncWorkEnd(start, 'journal-sync-recovery') }
   }
-  function perform(step: DurableStep): Promise<void> {
-    if (step.op === 'yield') return yieldToEventLoop()
+  function perform(step: DurableStep): Promise<unknown> {
+    if (step.op === 'yield') return step.afterYield ? yieldToEventLoop().then(step.afterYield) : yieldToEventLoop()
+    if (step.op === 'write') return writeAllAsync(step.fd, step.bytes)
     return new Promise((resolve, reject) => {
-      const done = (error: NodeJS.ErrnoException | null) => { if (error) reject(error); else resolve() }
-      if (step.op === 'fsync') fs.fsync(step.fd, done)
-      else fs.rename(step.from, step.to, done)
+      const done = (error: NodeJS.ErrnoException | null, value?: unknown) => { if (error) reject(error); else resolve(value) }
+      switch (step.op) {
+        case 'fsync': fs.fsync(step.fd, done); break
+        case 'rename': fs.rename(step.from, step.to, done); break
+        case 'stat': fs.stat(step.path, done); break
+        case 'mkdir': fs.mkdir(step.path, { recursive: true, mode: step.mode }, done); break
+        case 'chmod': fs.chmod(step.path, step.mode, done); break
+        case 'open':
+          if (step.mode === undefined) fs.open(step.path, step.flags, done)
+          else fs.open(step.path, step.flags, step.mode, done)
+          break
+        case 'close': fs.close(step.fd, done); break
+        case 'unlink': fs.unlink(step.path, done); break
+      }
     })
   }
-  function nextStep(steps: DurableSteps): IteratorResult<DurableStep, void> {
+  function nextStep(steps: DurableSteps, value?: unknown): IteratorResult<DurableStep, void> {
     const start = testSyncWorkStart()
-    try { return steps.next() } finally { testSyncWorkEnd(start, 'journal-sync-step') }
+    try { return steps.next(value) } finally { testSyncWorkEnd(start, 'journal-sync-step') }
   }
   function failedStep(steps: DurableSteps, error: unknown): IteratorResult<DurableStep, void> {
     const start = testSyncWorkStart()
@@ -208,14 +232,15 @@ export function createDurableJournal(options: DurableJournalOptions) {
     for (let next = nextStep(steps); !next.done;) {
       const started = times?.now()
       scope?.pause()
-      try { await perform(next.value) } catch (error) { scope?.resume(); next = failedStep(steps, error); continue }
+      let value: unknown
+      try { value = await perform(next.value) } catch (error) { scope?.resume(); next = failedStep(steps, error); continue }
       scope?.resume()
       if (times && started !== undefined && next.value.op === 'fsync') {
         const ms = times.now() - started
         times.fsyncs++
         if (next.value.target === 'dir') times.dirFsyncMs += ms; else times.fileFsyncMs += ms
       }
-      next = nextStep(steps)
+      next = nextStep(steps, value)
     }
   }
   async function timedAppend(timer: DurableAppendTimer, path: string, bytes: Uint8Array, rollback?: AppendRollback, scope?: TestSyncWorkScope): Promise<void> {
@@ -230,34 +255,46 @@ export function createDurableJournal(options: DurableJournalOptions) {
         fileFsyncMs: times.fileFsyncMs, dirFsyncMs: times.dirFsyncMs, fsyncs: times.fsyncs, atMonoMs })
     } catch { /* a measurement cannot change a durable append's outcome */ }
   }
-  function* syncDir(path: string): DurableSteps { const fd = fs.openSync(path, 'r'); try { yield { op: 'fsync', fd, target: 'dir' } } finally { fs.closeSync(fd) } }
-  function* syncJournalDir(): DurableSteps {
+  function* syncDir(path: string, asyncMetadata = false): DurableSteps {
+    const fd = asyncMetadata ? (yield { op: 'open', path, flags: 'r' }) as number : fs.openSync(path, 'r')
+    try { yield { op: 'fsync', fd, target: 'dir' } }
+    finally {
+      if (asyncMetadata) yield { op: 'close', fd }
+      else fs.closeSync(fd)
+    }
+  }
+  function* syncJournalDir(asyncMetadata = false): DurableSteps {
     const started = ++tick
-    yield* syncDir(dir)
+    yield* syncDir(dir, asyncMetadata)
     durableBefore = Math.max(durableBefore, started)
   }
-  function* ensureDirSteps(): DurableSteps {
-    if (durableDirectory) {
+  function* ensureDirSteps(asyncMetadata = false): DurableSteps {
+    const cachedDirectory = durableDirectory, cachedGeneration = directoryGeneration
+    if (cachedDirectory) {
       // A directory still known durable, with its identity and mode, exists:
       // mkdir would create nothing, and the walk below would return here.
+      // A callback stat may overlap another persona's cache invalidation.
       let stat: nodeFs.Stats | undefined
-      try { stat = fs.statSync(dir) } catch { /* the full ensure below decides */ }
-      if (stat?.isDirectory() && stat.dev === durableDirectory.dev && stat.ino === durableDirectory.ino &&
+      try { stat = asyncMetadata ? (yield { op: 'stat', path: dir }) as nodeFs.Stats : fs.statSync(dir) } catch { /* the full ensure below decides */ }
+      if (durableDirectory === cachedDirectory && directoryGeneration === cachedGeneration &&
+          stat?.isDirectory() && stat.dev === cachedDirectory.dev && stat.ino === cachedDirectory.ino &&
           (stat.mode & 0o7777) === options.directoryMode) return
     }
     // A recreated directory may reuse the cached device/inode identity.
-    if (fs.mkdirSync(dir, { recursive: true, mode: options.directoryMode }) !== undefined) { durableDirectory = undefined; fileModes.clear(); entries.clear(); directoryGeneration++ }
-    const stat = fs.statSync(dir)
+    const created = asyncMetadata ? yield { op: 'mkdir', path: dir, mode: options.directoryMode } : fs.mkdirSync(dir, { recursive: true, mode: options.directoryMode })
+    if (created !== undefined) { durableDirectory = undefined; fileModes.clear(); entries.clear(); directoryGeneration++ }
+    const stat = asyncMetadata ? (yield { op: 'stat', path: dir }) as nodeFs.Stats : fs.statSync(dir)
     // Every file in a replaced directory is new to this run.
     if (seenDirectory && (seenDirectory.dev !== stat.dev || seenDirectory.ino !== stat.ino)) entries.clear()
     seenDirectory = { dev: stat.dev, ino: stat.ino }
     if (durableDirectory?.dev === stat.dev && durableDirectory.ino === stat.ino && (stat.mode & 0o7777) === options.directoryMode) return
     durableDirectory = undefined
     const generation = ++directoryGeneration
-    fs.chmodSync(dir, options.directoryMode)
+    if (asyncMetadata) yield { op: 'chmod', path: dir, mode: options.directoryMode }
+    else fs.chmodSync(dir, options.directoryMode)
     // Persist a new/replaced journal directory before any acceptance.
     // Publish this identity only after success; a failed sync remains retryable.
-    yield* syncDir(options.parentDir)
+    yield* syncDir(options.parentDir, asyncMetadata)
     if (generation === directoryGeneration) durableDirectory = { dev: stat.dev, ino: stat.ino }
   }
   function writeAll(fd: number, bytes: Uint8Array): void {
@@ -266,6 +303,18 @@ export function createDurableJournal(options: DurableJournalOptions) {
       let offset = 0
       while (offset < bytes.length) { const n = fs.writeSync(fd, bytes, offset, bytes.length - offset); if (n <= 0) throw new Error('Short queue write'); offset += n }
     } finally { testSyncWorkEnd(start, 'journal-write') }
+  }
+  async function writeAllAsync(fd: number, bytes: Uint8Array): Promise<void> {
+    let offset = 0
+    while (offset < bytes.length) {
+      const n = await new Promise<number>((resolve, reject) => {
+        fs.write(fd, bytes, offset, bytes.length - offset, null, (error, written) => {
+          if (error) reject(error); else resolve(written)
+        })
+      })
+      if (n <= 0) throw new Error('Short queue write')
+      offset += n
+    }
   }
   function ensureFileMode(path: string, fd: number, stat: nodeFs.Stats): void {
     const previous = fileModes.get(path)
@@ -328,32 +377,34 @@ export function createDurableJournal(options: DurableJournalOptions) {
     }
     if (length) yield parts.length === 1 ? parts[0]! : Buffer.concat(parts, length)
   }
-  function* rewriteSteps(path: string, chunks: readonly Uint8Array[]): DurableSteps {
+  function* rewriteSteps(path: string, chunks: readonly Uint8Array[], betweenPieces?: () => Promise<void>): DurableSteps {
     const temp = `${path}.${randomUUID()}.tmp`
-    yield* ensureDirSteps()
+    yield* ensureDirSteps(true)
     try {
-      const fd = fs.openSync(temp, 'wx', options.fileMode)
+      const fd = (yield { op: 'open', path: temp, flags: 'wx', mode: options.fileMode }) as number
       try {
         const length = chunks.reduce((sum, bytes) => sum + bytes.length, 0)
         let written = 0, unsynced = 0
         for (const piece of rewritePieces(chunks)) {
-          writeAll(fd, piece); written += piece.length; unsynced += piece.length
-          // Only chunked Thread Memory rewrites bound write-behind. Leave an
-          // ending boundary to the final fsync, and keep every piece's yield.
-          if (options.rewriteChunkBytes !== undefined && unsynced >= THREAD_MEMORY_REWRITE_FSYNC_BYTES && written < length) {
+          yield { op: 'write', fd, bytes: piece }
+          written += piece.length; unsynced += piece.length
+          // Chunking and periodic sync are independent: queue rewrites keep
+          // their final fsync only. Leave an ending boundary to the final
+          // fsync, and keep every piece's yield.
+          if (options.rewriteChunkBytes !== undefined && options.rewritePeriodicFsync !== false && unsynced >= THREAD_MEMORY_REWRITE_FSYNC_BYTES && written < length) {
             yield { op: 'fsync', fd, target: 'file' }
             unsynced = 0
           }
-          if (written < length) yield { op: 'yield' }
+          if (written < length) yield { op: 'yield', afterYield: betweenPieces }
         }
         yield { op: 'fsync', fd, target: 'file' }
-      } finally { fs.closeSync(fd) }
+      } finally { yield { op: 'close', fd } }
       // A failed rename may have replaced the entry or left no file, so the
       // path is untracked until its next opening, a creating append's included.
       try { yield { op: 'rename', from: temp, to: path } } catch (error) { entries.delete(path); throw error }
       entries.set(path, { opened: ++tick })
-      yield* syncJournalDir()
-    } finally { try { fs.unlinkSync(temp) } catch { /* rename consumed temp */ } }
+      yield* syncJournalDir(true)
+    } finally { try { yield { op: 'unlink', path: temp } } catch { /* rename consumed temp */ } }
   }
   function* reconcileSteps(path: string, j: AppendRollback): DurableSteps {
     if (j.pendingRollback !== undefined) {
@@ -376,8 +427,9 @@ export function createDurableJournal(options: DurableJournalOptions) {
     reconcileRollback: (path: string, j: AppendRollback, scope?: TestSyncWorkScope): Promise<void> => run(reconcileSteps(path, j), undefined, scope),
     rewrite: (path: string, bytes: Uint8Array, scope?: TestSyncWorkScope): Promise<void> => run(rewriteSteps(path, [bytes]), undefined, scope),
     /** Thread Memory's immutable image snapshot. Keep its buffers unchanged until
-     * completion; rewriteChunkBytes bounds each write and yields between pieces. */
-    rewriteChunks: (path: string, chunks: readonly Uint8Array[], scope?: TestSyncWorkScope): Promise<void> => run(rewriteSteps(path, chunks), undefined, scope),
+     * completion; rewriteChunkBytes bounds each write and yields between pieces.
+     * An optional pacer runs after each inter-piece yield, outside sync scopes. */
+    rewriteChunks: (path: string, chunks: readonly Uint8Array[], scope?: TestSyncWorkScope, betweenPieces?: () => Promise<void>): Promise<void> => run(rewriteSteps(path, chunks, betweenPieces), undefined, scope),
     /** The caller's read of the file at `path`. A successful open is an opening
      * even if the read then fails, so a failure counts only when it names a
      * step after the open. Any other failure, ENOENT or one naming no syscall

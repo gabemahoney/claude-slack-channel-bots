@@ -1,6 +1,8 @@
 
 /** Production timing and load bounds; replay injects these. */
 export const ENTER_DELAY_MS = 500
+/** One fleet-wide opportunity to submit already-typed drafts before signal shutdown. */
+export const TYPED_SHUTDOWN_SETTLE_MS = 3000
 /** Typed reconnect succeeds only after a distinct connected registry entry appears. */
 export const TYPED_RECONNECT_CONFIRM_MS = 10_000
 export const TYPED_RECONNECT_POLL_MS = 100
@@ -37,9 +39,11 @@ export const THREAD_MEMORY_NOTICE_MAX_CHARS = 4000
  * SR-8.2 burst evidence sets this value under SR-2.4.5; see Bug b.gkw
  * ## Validation. */
 export const THREAD_MEMORY_COMPACT_BACKLOG_MAX_MS = 100
-/** Bound each synchronous temp-image write before yielding to socket I/O. */
+/** Bound each callback temp-image write before yielding to socket I/O. */
 export const THREAD_MEMORY_REWRITE_CHUNK_BYTES = 256 * 1024
 /** Bound unsynced temp-image bytes with a separate async fsync every four pieces. */
 export const THREAD_MEMORY_REWRITE_FSYNC_BYTES = 4 * THREAD_MEMORY_REWRITE_CHUNK_BYTES
+/** Maximum requested quiet window between rewrite pieces during acceptance. */
+export const THREAD_MEMORY_REWRITE_BACKLOG_PAUSE_MS = 5
 /** Bound shared-state notices; their diagnostics retain the entire channel list. */
 export const SHARED_STATE_NOTICE_MAX_CHANNELS = 20

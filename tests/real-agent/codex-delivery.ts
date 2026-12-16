@@ -21,14 +21,21 @@ if (!under('/test-repo/node_modules', realpathSync(pkg))) {
 }
 const crashProtocol = await import('./codex-crash-barrier.ts')
 const { projectFailureState } = await import('./ai-failure-diagnostics.ts')
+const failure = await import('./codex-failure.ts')
+const failureSnapshot = await import('./codex-failure-snapshot.ts')
 
 const codexHome = join(paths.home, '.codex'), work = join(paths.root, 'work', 'codex-delivery')
 const stateDir = join(paths.root, 'codex-delivery-state'), key = 'codex_delivery'
 // One label per criterion for both the model's instructions and its oracle.
 const AC15_CASE = 'AC15', AC106_CASE = 'AC106'
 let instance = `cscb_${key}`, stage = 'prepare', lastKey: string | null = null
+let failureContext = failure.createCodexFailureContext({}, () => false)
 let aiCase: string | undefined
-let fatalOracle: { error: unknown; stage: string } | undefined
+let fatalOracle: { error: unknown; stage: string; diagnostic: import('./codex-failure.ts').CodexFailure;
+  snapshot: import('./codex-failure-snapshot.ts').CodexFailureSnapshot } | undefined
+let lastRow: import('./codex-failure-snapshot.ts').CodexRowSummary | null = null
+let lastRollout: import('./codex-failure-snapshot.ts').CodexRolloutSummary | null = null
+let retainedFailure = false
 const liveInstances = new Set<string>()
 const nativeRollouts = new Map<string, import('./codex-evidence.ts').CodexRollout>()
 const userNames = new Map<string, string>(), channelNames = new Map<string, string>()
@@ -51,10 +58,21 @@ function crashCheckpoint(next: string, patch: Partial<typeof crashProgress> = {}
   crashProtocol.publishCrashProgress(join(stateDir, 'crash-progress.json'), crashProgress)
 }
 function crashError(error: unknown) {
-  return error instanceof transport.ErrDialogMaybeOpen ? 'ErrDialogMaybeOpen'
-    : error instanceof transport.ErrInvalidFlags ? 'ErrInvalidFlags'
-    : error instanceof transport.ErrSendKeysWhileRelayed ? 'ErrSendKeysWhileRelayed'
-    : error instanceof transport.ErrRelayFallenBack ? 'ErrRelayFallenBack' : 'other'
+  return failureContext.map(error).errorClass
+}
+function currentFailureSnapshot(diagnostic: import('./codex-failure.ts').CodexFailure) {
+  return failureSnapshot.projectCodexFailureSnapshot({ version: 1, mode: failureSnapshot.codexFailureMode(process.argv[2]),
+    failure: diagnostic, row: lastRow, rollout: lastRollout })
+}
+function retainCaughtFailure(error: unknown, cleanupStage?: 'cleanup: engine stop' | 'cleanup: native row kill' | 'cleanup: transport close' | 'cleanup: auth contract') {
+  if (retainedFailure) return
+  retainedFailure = true
+  const latched = failureContext.matchingLatch(fatalOracle, error)
+  const diagnostic = latched ? latched.diagnostic : failureContext.map(error)
+  try {
+    failureSnapshot.publishCodexFailureSnapshot(stateDir, latched ? latched.snapshot : currentFailureSnapshot(diagnostic))
+  } catch { console.error('recorded: codex failure snapshot unavailable') }
+  if (cleanupStage !== undefined) record('failure', { stage: cleanupStage, key: lastKey, ...diagnostic })
 }
 
 function entryExists(path: string) { try { lstatSync(path); return true } catch (e) { if ((e as NodeJS.ErrnoException).code === 'ENOENT') return false; throw e } }
@@ -62,16 +80,16 @@ function privateDirectory(path: string) {
   let ancestor = path
   while (!entryExists(ancestor)) ancestor = dirname(ancestor)
   const existing = realpathSync(ancestor)
-  if (existing !== paths.root && !under(paths.root, existing)) throw new Error('private directory ancestor escapes scratch root')
+  if (existing !== paths.root && !under(paths.root, existing)) throw failure.harnessError('private-directory-ancestor-invalid', {}, 'private directory ancestor escapes scratch root')
   mkdirSync(path, { recursive: true, mode: 0o700 })
-  if (lstatSync(path).isSymbolicLink() || !under(paths.root, realpathSync(path))) throw new Error('private directory escapes scratch root')
+  if (lstatSync(path).isSymbolicLink() || !under(paths.root, realpathSync(path))) throw failure.harnessError('private-directory-invalid', {}, 'private directory escapes scratch root')
 }
 function authSymlink() {
-  if (!scratchLifecycle) throw new Error('scratch Codex lifecycle is not prepared')
+  if (!scratchLifecycle) throw failure.harnessError('scratch-lifecycle-unprepared', {}, 'scratch Codex lifecycle is not prepared')
   scratchLifecycle.check('on-error')
 }
 function authContract(checkpoint: 'prepare' | 'postspawn' | 'postidle' | 'final') {
-  if (!scratchLifecycle) throw new Error('scratch Codex lifecycle is not prepared')
+  if (!scratchLifecycle) throw failure.harnessError('scratch-lifecycle-unprepared', {}, 'scratch Codex lifecycle is not prepared')
   scratchLifecycle.check(checkpoint)
 }
 function log(line: string) { appendFileSync(join(stateDir, 'server.log'), `[${new Date().toISOString()}] ${line}\n`, { mode: 0o600 }) }
@@ -83,9 +101,9 @@ async function prepare() {
   // All guards above precede process/state access. Never inspect the login bytes.
   if (!existsSync(CODEX_AUTH_MOUNT) || !lstatSync(CODEX_AUTH_MOUNT).isFile() || lstatSync(CODEX_AUTH_MOUNT).isSymbolicLink()
     || realpathSync(CODEX_AUTH_MOUNT) !== CODEX_AUTH_MOUNT || !lstatSync(shim).isFile() || !under(paths.home, realpathSync(shim))
-    || !readFileSync(shim, 'utf8').includes('CSCB_CI_AGENT_DIRECTOR_SHIM_MARKER')) throw new Error('single login mount and scenario shim are required')
+    || !readFileSync(shim, 'utf8').includes('CSCB_CI_AGENT_DIRECTOR_SHIM_MARKER')) throw failure.harnessError('login-or-shim-contract-invalid', {}, 'single login mount and scenario shim are required')
   privateDirectory(codexHome)
-  if ((lstatSync(codexHome).mode & 0o777) !== 0o700) throw new Error('Codex home must be 0700')
+  if ((lstatSync(codexHome).mode & 0o777) !== 0o700) throw failure.harnessError('codex-home-mode-invalid', {}, 'Codex home must be 0700')
   const auth = join(codexHome, 'auth.json')
   if (!entryExists(auth)) {
     const { symlinkSync } = await import('node:fs')
@@ -103,15 +121,17 @@ async function prepare() {
   process.env.CODEX_HOME = codexHome
   const version = Bun.spawn([CODEX_NATIVE, '--version'], { stdout: 'pipe', stderr: 'pipe' })
   const [stdout, , exit] = await Promise.all([new Response(version.stdout).text(), new Response(version.stderr).text(), version.exited])
-  if (exit !== 0 || stdout.trim() !== 'codex-cli 0.159.2') throw new Error('native Codex version mismatch')
+  if (exit !== 0 || stdout.trim() !== 'codex-cli 0.159.2') throw failure.harnessError('native-codex-version-mismatch', {}, 'native Codex version mismatch')
   authContract('prepare')
   // Resolve config only inside scratch; no copied host settings.
   configureScratchCodex(paths.root, paths.home)
   console.log('recorded: codex-native {"version":"0.159.2"}')
 }
 
-function startupFailure(): never {
+function startupFailure(error?: unknown): never {
   try { crashCheckpoint(crashProgress.stage, { failed: true, error: 'preparation', errors: 1 }) } catch { /* no private checkpoint available yet */ }
+  // Preparation has no native agent/snapshot. This projection contains literals only.
+  console.log(`recorded: codex-startup-failure ${JSON.stringify(failureContext.map(error))}`)
   console.error('FAIL: codex-delivery: guarded native preparation failed')
   if (entryExists(join(codexHome, 'auth.json'))) {
     try { authSymlink(); console.log('recorded: codex-auth-symlink true') }
@@ -122,7 +142,23 @@ function startupFailure(): never {
 await prepare().catch(startupFailure)
 crashCheckpoint('prepared', { prepared: true })
 // Load only packed production modules after image/scratch/model/auth guards.
-const [engineModule, queueModule, intakeModule, diagnostics, identity, notices, description, evidence, observation, transport, receipts, versionGate] = await Promise.all([
+const [engineModule, queueModule, intakeModule, diagnostics, identity, notices, description, evidence, observation, transport, receipts, versionGate, { isAdErrorInstance }, {
+  AgentDirectorError, ErrStoreBusy, ErrTrailWrite, ErrCantSend,
+  ErrExperimentalAgentDisabled, ErrAgentCapabilityUnsupported, ErrModelMissing, ErrHostCredentialMissing,
+  ErrSubmissionUnconfirmed, ErrTooManyIds, ErrInternal, ErrConfigMalformed,
+  ErrSchemaMismatch, ErrSchemaMigrationRequired, ErrStoreOpen, ErrClientClosed,
+  ErrBunVersionTooOld, ErrSystemInstallNotFound, ErrSystemInstallTooOld, ErrSystemInstallUnreachable,
+  ErrSystemInstallDisappeared, ErrTmuxNotAvailable, ErrTmuxSessionCreate, ErrDeliveryMissing,
+  ErrDeliveryUnsupported, ErrTmuxSendKeys, ErrTmuxCaptureFailed, ErrTmuxKillFailed,
+  ErrTmuxUnresponsive, ErrTmuxSessionConflict, ErrUnknownErrorName, ErrCwdNotFound,
+  ErrCwdNotADirectory, ErrCallTimeout, ErrInstanceIdCollision, ErrSpawnNotFound,
+  ErrSpawnNotInteractive, ErrSendKeysWhileRelayed, ErrDialogMaybeOpen, ErrPaneChanged,
+  ErrNoSessionId, ErrJsonlMissing, ErrJsonlNeverWritten, ErrSpawnNotResumable,
+  ErrSpawnNotPausable, ErrInvalidFlags, ErrAlreadyDecided, ErrNoOpenPermissionRequest,
+  ErrRelayModeOff, ErrRelayFallenBack, ErrRelayModeInvalid, ErrTemplateMalformed,
+  ErrTemplateExists, ErrTemplateNotFound, ErrTemplateNameUnsafe,
+  ErrCallerCwdUnreachable, ErrCwdMissing, ErrCwdNotAPath, ErrSpawnDeniedFlag, ErrReservedEnvKey, ErrAgentMissing, ErrAgentInvalid, ErrAgentArgsMismatch, ErrPermissionsUnsupported, ErrTmuxSessionNameEmpty, ErrTmuxSessionNameInvalid, ErrTmuxSessionNameTooLong, ErrOldLayout, ErrUnknownVerb, ErrRowChanged, ErrTemplateUnreadable, ErrTemplateAgentMissing,
+}] = await Promise.all([
   import(join(pkg, 'src/delivery-engine.ts')), import(join(pkg, 'src/delivery-queue.ts')),
   import(join(pkg, 'src/delivery-intake.ts')), import(join(pkg, 'src/persona-diagnostics.ts')),
   import(join(pkg, 'src/persona-identity.ts')), import(join(pkg, 'src/delivery-notices.ts')),
@@ -131,13 +167,32 @@ const [engineModule, queueModule, intakeModule, diagnostics, identity, notices, 
   import(import.meta.resolve('agent-director', join(pkg, 'src/agent-director-startup.ts'))),
   import('../integration/fixtures/transcript-receipts.ts'),
   import(join(pkg, 'src/ad-version-gate.ts')),
+  import(join(pkg, 'src/ad-error-class.ts')),
+  import(join(pkg, 'src/agent-director-errors.ts')),
 ]).catch(startupFailure)
+failureContext = failure.createCodexFailureContext({
+  AgentDirectorError, ErrStoreBusy, ErrTrailWrite, ErrCantSend,
+  ErrExperimentalAgentDisabled, ErrAgentCapabilityUnsupported, ErrModelMissing, ErrHostCredentialMissing,
+  ErrSubmissionUnconfirmed, ErrTooManyIds, ErrInternal, ErrConfigMalformed,
+  ErrSchemaMismatch, ErrSchemaMigrationRequired, ErrStoreOpen, ErrClientClosed,
+  ErrBunVersionTooOld, ErrSystemInstallNotFound, ErrSystemInstallTooOld, ErrSystemInstallUnreachable,
+  ErrSystemInstallDisappeared, ErrTmuxNotAvailable, ErrTmuxSessionCreate, ErrDeliveryMissing,
+  ErrDeliveryUnsupported, ErrTmuxSendKeys, ErrTmuxCaptureFailed, ErrTmuxKillFailed,
+  ErrTmuxUnresponsive, ErrTmuxSessionConflict, ErrUnknownErrorName, ErrCwdNotFound,
+  ErrCwdNotADirectory, ErrCallTimeout, ErrInstanceIdCollision, ErrSpawnNotFound,
+  ErrSpawnNotInteractive, ErrSendKeysWhileRelayed, ErrDialogMaybeOpen, ErrPaneChanged,
+  ErrNoSessionId, ErrJsonlMissing, ErrJsonlNeverWritten, ErrSpawnNotResumable,
+  ErrSpawnNotPausable, ErrInvalidFlags, ErrAlreadyDecided, ErrNoOpenPermissionRequest,
+  ErrRelayModeOff, ErrRelayFallenBack, ErrRelayModeInvalid, ErrTemplateMalformed,
+  ErrTemplateExists, ErrTemplateNotFound, ErrTemplateNameUnsafe,
+  ErrCallerCwdUnreachable, ErrCwdMissing, ErrCwdNotAPath, ErrSpawnDeniedFlag, ErrReservedEnvKey, ErrAgentMissing, ErrAgentInvalid, ErrAgentArgsMismatch, ErrPermissionsUnsupported, ErrTmuxSessionNameEmpty, ErrTmuxSessionNameInvalid, ErrTmuxSessionNameTooLong, ErrOldLayout, ErrUnknownVerb, ErrRowChanged, ErrTemplateUnreadable, ErrTemplateAgentMissing,
+}, isAdErrorInstance)
 crashCheckpoint('modules-ready')
 // Deliberately omit storePath/home; Codex's AD hooks resolve through HOME.
-const client = await transport.Client.create().catch(startupFailure)
+const client = await failureContext.adCall('client-create', () => transport.Client.create()).catch(startupFailure)
 if (client.binaryPath !== shim || !versionGate.meetsPhase1Floor(client.binaryVersion)) {
-  await client.close()
-  startupFailure()
+  await failureContext.adCall('close', () => client.close()).catch(startupFailure)
+  startupFailure(failure.harnessError('ad-client-contract-invalid'))
 }
 crashCheckpoint('client-ready', { clientReady: true })
 const tagDescription = `${description.TAG_DESCRIPTION}\n${CODEX_NO_REPLY}\n`
@@ -172,11 +227,11 @@ async function buildEngine() {
     // D1 injects lookup answers, never a Slack/MCP server or client.
     onReceived: (_key: string, item: any) => receivedItem(item), wake: () => engines.wake(key), onPending: () => engines?.wake(key) })
   engines = engineModule.createDeliveryEngines({ queue, lifecycle, clientFor: async () => ({
-    get: (params: any) => client.get(params),
+    get: (params: any) => failureContext.adCall('get', () => client.get(params)),
     sendKeys: async (params: any) => {
       throwFatalOracle()
       if (crashBarrier && params.no_enter && typeof params.text === 'string') crashCheckpoint('text-call-start', { textStarted: true })
-      const result = await (multipartSend ? multipartSend(params) : client.sendKeys(params))
+      const result = await (multipartSend ? multipartSend(params) : failureContext.adCall('send-keys', () => client.sendKeys(params)))
       if (crashBarrier && params.no_enter && typeof params.text === 'string') {
         crashBarrier = false
         crashCheckpoint('text-call-return', { textReturned: true })
@@ -193,8 +248,8 @@ async function buildEngine() {
     isUp: () => true, isLatched: () => false, isHeld: () => false, isConnected: () => true,
     prepare: (k: string, item: any) => preparation.prepare(k, item),
     isRestartPendingOrActive: () => false,
-    scheduleRestart: () => { throw new Error('native row ended; observation requires a new contained dispatch') },
-    reconnect: async () => { throw new Error('D1 injects connected; no MCP reconnect is permitted') },
+    scheduleRestart: () => { throw failure.harnessError('native-row-restart-required', {}, 'native row ended; observation requires a new contained dispatch') },
+    reconnect: async () => { throw failure.harnessError('unexpected-mcp-reconnect', {}, 'D1 injects connected; no MCP reconnect is permitted') },
     onError: (_key: string, error: unknown) => {
       crashCheckpoint(crashProgress.stage, { error: crashError(error), errors: Math.min(1000000, crashProgress.errors + 1) })
       log('[slack] codex-harness-call-failed')
@@ -207,40 +262,83 @@ async function stopEngine() { await engines?.stop(); await preparation?.stop(); 
 function throwFatalOracle() {
   if (fatalOracle) { stage = fatalOracle.stage; throw fatalOracle.error }
 }
-function latchFatalOracle(error: unknown): never {
-  fatalOracle ??= { error, stage }
+function latchFatalOracle(error: unknown, oracleReason?: unknown): never {
+  if (!fatalOracle) {
+    const mapped = failureContext.map(error)
+    const diagnostic = mapped.reason === 'unclassified-harness-error'
+      && (oracleReason === failure.ORACLE_FALLBACK_REASON || failure.ORACLE_REASONS.includes(oracleReason as any))
+      ? { ...mapped, reason: oracleReason as import('./codex-failure.ts').CodexFailureReason } : mapped
+    fatalOracle = { error, stage, diagnostic, snapshot: currentFailureSnapshot(diagnostic) }
+  }
   stage = fatalOracle.stage
   throw fatalOracle.error
 }
-async function poll<T>(step: string, check: () => Promise<T | undefined>, ms = 120000, scope: 'scenario' | 'cleanup' = 'scenario'): Promise<T> {
+async function poll<T>(step: string, check: () => Promise<T | undefined>, ms = 120000, scope: 'scenario' | 'cleanup' = 'scenario',
+  pollStage: string | null = scope === 'cleanup' && fatalOracle ? fatalOracle.stage : `${aiCase ? `${aiCase}-` : ''}${step}`): Promise<T> {
   if (scope === 'scenario') throwFatalOracle()
-  const pollStage = scope === 'cleanup' && fatalOracle ? fatalOracle.stage : `${aiCase ? `${aiCase}-` : ''}${step}`
-  stage = pollStage
+  // Diagnostic cleanup reads pass null to leave the scenario's stage untouched.
+  if (pollStage !== null) stage = pollStage
   const end = Date.now() + ms
-  while (Date.now() < end) {
+  const retries = { ErrStoreBusy: 0, ErrCallTimeout: 0, ErrTmuxUnresponsive: 0 }
+  let lastTransient: { error: unknown } | undefined
+  try {
+    while (Date.now() < end) {
+      if (scope === 'scenario') throwFatalOracle()
+      if (pollStage !== null) stage = pollStage
+      let result: T | undefined
+      try {
+        result = await check()
+        lastTransient = undefined
+      } catch (error) {
+        const name = failureContext.transientRead(error)
+        if (name === undefined) throw error
+        retries[name] = Math.min(1000000, retries[name] + 1)
+        lastTransient = { error }
+      }
+      if (scope === 'scenario') throwFatalOracle()
+      if (result !== undefined && Date.now() <= end) return result
+      if (lastTransient && Date.now() >= end) break
+      await Bun.sleep(250)
+    }
     if (scope === 'scenario') throwFatalOracle()
-    stage = pollStage
-    const result = await check()
-    if (scope === 'scenario') throwFatalOracle()
-    if (result !== undefined && Date.now() <= end) return result
-    await Bun.sleep(250)
+    if (pollStage !== null) stage = pollStage
+    record('bound', { step, milliseconds: ms })
+    if (lastTransient) throw lastTransient.error
+    throw failure.harnessError('observation-bound-exceeded', {}, `${step}: observation incomplete within bound`)
+  } finally {
+    try {
+      if (Object.values(retries).some(count => count > 0)) record('ad-retry', { step, retries })
+    } catch { /* Retry evidence must not replace the poll's return or rejection. */ }
   }
-  if (scope === 'scenario') throwFatalOracle()
-  stage = pollStage
-  record('bound', { step, milliseconds: ms })
-  throw new Error(`${step}: observation incomplete within bound`)
 }
 async function row() {
-  const r = await client.get({ instance_id: instance })
-  if (r.instance_id !== instance || r.agent !== 'codex' || r.labels?.tag_prompt !== '1' || r.relay_mode !== 'on' || r.cwd !== work) throw new Error('wrong native row identity')
+  if (failureContext.observeInstance(instance)) { lastRow = null; lastRollout = null }
+  const r = await failureContext.adCall('get', () => client.get({ instance_id: instance }))
+  if (failureContext.observeRow(instance, r)) lastRollout = null
+  lastRow = failureSnapshot.projectCodexRowSummary(r, instance, work)
+  if (r.instance_id !== instance || r.agent !== 'codex' || r.labels?.tag_prompt !== '1' || r.relay_mode !== 'on' || r.cwd !== work) throw failure.harnessError('ad-row-identity-mismatch', {
+    fields: failure.IDENTITY_FIELDS.filter(field => !lastRow!.matched[field]),
+  }, 'wrong native row identity')
   return r
 }
 async function rollout(r = undefined as any) {
   r ??= await row()
-  if (!r.jsonl_path || !r.session_id || !under(join(codexHome, 'sessions'), realpathSync(r.jsonl_path))) throw new Error('native rollout not yet available')
-  const bytes = readFileSync(r.jsonl_path)
-  if (bytes.length > 32 * 1024 * 1024) throw new Error('native rollout exceeded observation bound')
-  const data = evidence.projectCodexRollout(bytes, r.session_id)
+  if (failureContext.observeRow(instance, r)) lastRollout = null
+  lastRow = failureSnapshot.projectCodexRowSummary(r, instance, work)
+  if (!r.jsonl_path) throw failure.harnessError('rollout-path-unavailable', { condition: 'jsonl-path-missing' }, 'native rollout not yet available')
+  if (!r.session_id) throw failure.harnessError('rollout-path-unavailable', { condition: 'session-id-missing' }, 'native rollout not yet available')
+  let path: string
+  try { path = realpathSync(r.jsonl_path) }
+  catch (error) { throw failure.harnessError('rollout-path-resolution-failed', failure.errnoDetail(error)) }
+  if (!under(join(codexHome, 'sessions'), path)) throw failure.harnessError('rollout-path-unavailable', { condition: 'outside-sessions-root' }, 'native rollout not yet available')
+  let bytes: Buffer
+  try { bytes = readFileSync(r.jsonl_path) }
+  catch (error) { throw failure.harnessError('rollout-read-failed', failure.errnoDetail(error)) }
+  lastRollout = failureSnapshot.emptyRolloutSummary(bytes.length)
+  if (bytes.length > 32 * 1024 * 1024) throw failure.harnessError('rollout-observation-bound-exceeded', {}, 'native rollout exceeded observation bound')
+  const data = evidence.projectCodexRollout(bytes, r.session_id, summary => {
+    lastRollout = { size: bytes.length, ...summary, lastRecordKind: summary.lastRecordKind === null ? null : failureSnapshot.codexRecordKind(summary.lastRecordKind) }
+  })
   nativeRollouts.set(data.session, data)
   return { row: r, path: r.jsonl_path, data }
 }
@@ -258,9 +356,9 @@ async function sendWaiting(params: Record<string, unknown>) {
   await waiting()
   throwFatalOracle()
   try {
-    return await client.sendKeys({ instance_id: instance, ...params })
+    return await failureContext.adCall('send-keys', () => client.sendKeys({ instance_id: instance, ...params }))
   } catch (error) {
-    if (!(error instanceof transport.ErrSubmissionUnconfirmed) || error.errDetails?.keys_sent !== true) throw error
+    if (!(error instanceof ErrSubmissionUnconfirmed) || error.errDetails?.keys_sent !== true) throw error
     // Keys already went out. The caller's bounded transcript/completion proof
     // must still succeed; neither text nor Enter may be sent again here.
     record('send-unconfirmed', { keys_sent: true })
@@ -269,28 +367,30 @@ async function sendWaiting(params: Record<string, unknown>) {
 }
 async function retire(label: string) {
   stage = `${label}-retire`; lastKey = null
-  await client.kill({ instance_id: instance })
+  await failureContext.adCall('kill', () => client.kill({ instance_id: instance }))
   await retired(instance)
   liveInstances.delete(instance)
-  await rollout()
-  record('retired', { label, instance, method: 'kill-and-find-missing', state: (await row()).state, retired: true })
+  await poll('retired rollout', async () => { await rollout(); return true }, 30000, 'scenario', `${label}-retire`)
+  const retiredRow = await poll('retired row state', row, 30000, 'scenario', `${label}-retire`)
+  record('retired', { label, instance, method: 'kill-and-find-missing', state: retiredRow.state, retired: true })
 }
 async function retired(id: string) {
   // AD 0.12 kill proves process exit but deliberately leaves the stored state.
   // Only its supported sweep may settle that state; never edit the store.
   return poll('row retirement', async () => {
-    return await codexRetirementCheckpoint({ findMissing: () => client.findMissing({}),
-      state: async () => (await client.get({ instance_id: id })).state }) ? true : undefined
+    return await codexRetirementCheckpoint({ findMissing: () => failureContext.adCall('find-missing', () => client.findMissing({})),
+      state: async () => (await failureContext.adCall('get', () => client.get({ instance_id: id }))).state }) ? true : undefined
   }, 30000, 'cleanup')
 }
 async function start(label = 'delivery', instructions = 'For observation probes, answer with OK unless the input asks for another response.') {
   stage = `${label}-spawn`; lastKey = null
   instance = `cscb_codex_${label.replaceAll('-', '_')}`
+  lastRow = null; lastRollout = null
   writeFileSync(join(work, 'AGENTS.md'), `${tagDescription}\n${instructions}\n`, { mode: 0o600 })
   liveInstances.add(instance)
   scratchLifecycle!.beforeSpawn()
-  await client.spawn({ agent: 'codex', cwd: work, instance_id: instance, label: ['tag_prompt=1'], relay_mode: 'on',
-    extra_env: { CODEX_HOME: codexHome }, agent_args: codexArguments(paths.model, tagDescription) })
+  await failureContext.adCall('spawn', () => client.spawn({ agent: 'codex', cwd: work, instance_id: instance, label: ['tag_prompt=1'], relay_mode: 'on',
+    extra_env: { CODEX_HOME: codexHome }, agent_args: codexArguments(paths.model, tagDescription) }))
   scratchLifecycle!.afterSpawn(instance)
   stage = `${label}-idle`
   const ready = await waiting()
@@ -299,7 +399,7 @@ async function start(label = 'delivery', instructions = 'For observation probes,
 }
 async function accept(input: any) {
   const result = await queue.accept(key, input)
-  if (result.status !== 'accepted' || !result.item) throw new Error('queue did not durably accept observation input')
+  if (result.status !== 'accepted' || !result.item) throw failure.harnessError('queue-acceptance-missing', {}, 'queue did not durably accept observation input')
   if (process.argv[2] === 'crash-worker') {
     if (crashProgress.firstSeq === null) crashCheckpoint('first-accepted', { firstSeq: result.seq })
     else crashCheckpoint('successor-accepted', { successorSeq: result.seq })
@@ -317,7 +417,7 @@ async function completedItem(seq: number, part?: number, expected?: unknown, noT
   const target = part ?? item.fixed.parts.length
   const sends = item.records.filter((r: any) => r.kind === 'sent' && !r.unknown_outcome && r.part === target)
   const sent = sends[0]
-  if (!sent) throw new Error('delivery has no durable send')
+  if (!sent) throw failure.harnessError('durable-send-missing', {}, 'delivery has no durable send')
   const end = sent.at + 180000
   const complete = await poll(expected === undefined ? 'native completion' : 'native completion and answer oracle', async () => {
     const current = await rollout()
@@ -328,8 +428,9 @@ async function completedItem(seq: number, part?: number, expected?: unknown, noT
       if (!completed || expected === undefined) return completed
       return oracle.assertCodexAnswer(current.data, window, expected, { noTools })
     } catch (error) {
-      if (!fatalOracle) record('oracle', oracle.codexOracleFailure((expected as any)?.case ?? aiCase?.match(/^AI-(AC15|AC106)(?:-|$)/)?.[1], error))
-      latchFatalOracle(error)
+      const rejection = oracle.codexOracleFailure((expected as any)?.case ?? aiCase?.match(/^AI-(AC15|AC106)(?:-|$)/)?.[1], error)
+      if (!fatalOracle) record('oracle', rejection)
+      latchFatalOracle(error, rejection.reason)
     }
   }, Math.max(0, end - Date.now()))
   record('rollout-model', complete.model)
@@ -361,15 +462,15 @@ function dm(text: string, n: number) {
 function nativeTotals() {
   const totals = { input: 0, output: 0, cache_read: 0, cache_creation: 0 }
   for (const data of nativeRollouts.values()) {
-    if (data.incomplete) throw new Error('partial final native rollout')
+    if (data.incomplete) throw failure.harnessError('final-rollout-incomplete', {}, 'partial final native rollout')
     const models = data.records.filter(r => r.type === 'turn_context')
-    if (!models.length || models.some(r => r.model !== paths.model)) throw new Error('actual native model mismatch')
+    if (!models.length || models.some(r => r.model !== paths.model)) throw failure.harnessError('final-rollout-model-mismatch', {}, 'actual native model mismatch')
     const usage = data.records.filter(r => r.usage).at(-1)?.usage
-    if (!usage || usage.input <= 0 || usage.output <= 0) throw new Error('actual native usage missing')
+    if (!usage || usage.input <= 0 || usage.output <= 0) throw failure.harnessError('final-rollout-usage-missing', {}, 'actual native usage missing')
     for (const k of ['input', 'output', 'cache_read', 'cache_creation'] as const) totals[k] += usage[k]
     record('rollout-model', { session: data.session, model: paths.model })
   }
-  if (!nativeRollouts.size) throw new Error('no native rollouts')
+  if (!nativeRollouts.size) throw failure.harnessError('native-rollouts-missing', {}, 'no native rollouts')
   return totals
 }
 async function summary(duplicates: number, completed: boolean) {
@@ -408,7 +509,7 @@ async function gate() {
   // under the same AD-state/backoff contract as every other delivery.
   fault('no_enter')
   for (const seq of burst) await delivered(seq)
-  if (!consumedFault('no_enter')) throw new Error('whole-text fault never occurred')
+  if (!consumedFault('no_enter')) throw failure.harnessError('whole-text-fault-unconsumed', {}, 'whole-text fault never occurred')
   const { auditCodexDelivery, assertCodexRecovery, codexShimCalls, withCompactedRefusals } = await import('./codex-gate.ts')
   assertCodexRecovery(journal(), burst[0]!, 'enter', receipts.readShimLog(shimLog), instance)
   assertCodexRecovery(journal(), burst[1]!, 'retype', receipts.readShimLog(shimLog), instance)
@@ -431,13 +532,13 @@ async function gate() {
       now: () => Date.now(), sleep: ms => Bun.sleep(ms),
     })
     const beforeKill = journal(), crashItem = beforeKill.find(r => r.kind === 'accepted' && r.seq === pair.firstSeq)
-    if (!crashItem || !beforeKill.some(r => r.kind === 'accepted' && r.seq === pair.successorSeq)) throw new Error('crash input pair was not durable')
+    if (!crashItem || !beforeKill.some(r => r.kind === 'accepted' && r.seq === pair.successorSeq)) throw failure.harnessError('crash-input-pair-not-durable', {}, 'crash input pair was not durable')
     const typed = beforeKill.find(r => r.kind === 'fixed' && r.seq === crashItem.seq)?.parts[0]
     const calls = codexShimCalls(receipts.readShimLog(shimLog)).filter(c => c.parent === child.pid && c.instance === instance)
-    if (!calls.some(c => c.text === typed && c.noEnter) || calls.some(c => c.key === 'Enter')) throw new Error('child crash boundary did not precede Enter')
+    if (!calls.some(c => c.text === typed && c.noEnter) || calls.some(c => c.key === 'Enter')) throw failure.harnessError('crash-boundary-not-before-enter', {}, 'child crash boundary did not precede Enter')
     child.kill('SIGKILL')
     await child.exited
-    if (child.signalCode !== 'SIGKILL') throw new Error('harness was not actually killed with SIGKILL')
+    if (child.signalCode !== 'SIGKILL') throw failure.harnessError('crash-sigkill-unconfirmed', {}, 'harness was not actually killed with SIGKILL')
     record('harness-crash', { pid: child.pid, signal: child.signalCode, seq: crashItem.seq, afterText: true, beforeEnter: true })
     await buildEngine()
     for (const item of queue.items(key)) if (!item.delivered) await delivered(item.accepted.seq)
@@ -452,12 +553,12 @@ async function gate() {
     await delivered(seq)
     assertCodexRecovery(journal(), seq, 'no-retype', receipts.readShimLog(shimLog), instance)
   }
-  if (queue.openCount(key) !== 0) throw new Error('gate retained open items')
+  if (queue.openCount(key) !== 0) throw failure.harnessError('gate-items-still-open', {}, 'gate retained open items')
   stage = 'gate-final-audit'
   const current = await rollout()
   const audit = auditCodexDelivery({ journal: journal().filter(r => r.seq >= basicSeqs[0]!), completedPrefix, rollout: current.data, path: current.path,
     instance, shim: receipts.readShimLog(shimLog), events: eventJournal(), key, log: readFileSync(join(stateDir, 'server.log'), 'utf8') })
-  if (audit.items !== 17) throw new Error('gate scenario inventory incomplete')
+  if (audit.items !== 17) throw failure.harnessError('gate-inventory-incomplete', {}, 'gate scenario inventory incomplete')
   record('gate', { assertionsPassed: true, items: audit.items, firstReceipts: audit.firstReceipts, queueEmpty: true })
   await summary(audit.duplicates, false)
 }
@@ -469,18 +570,18 @@ async function crashWorker() {
   const seq = await accept(dm('Recover this message after a harness crash.', 25))
   await accept({ source: 'interject', sender: 'operator', text: 'Deliver this queued successor after crash recovery.' })
   await delivered(seq)
-  throw new Error('crash worker unexpectedly escaped its text boundary')
+  throw failure.harnessError('crash-worker-boundary-escaped', {}, 'crash worker unexpectedly escaped its text boundary')
 }
 
 async function ai(ac: number) {
-  if (!/^[123]$/.test(process.env.REAL_AGENT_TRIAL ?? '') || ![11, 12, 15, 20, 106].includes(ac)) throw new Error('explicit AI criterion and trial 1..3 required')
+  if (!/^[123]$/.test(process.env.REAL_AGENT_TRIAL ?? '') || ![11, 12, 15, 20, 106].includes(ac)) throw failure.harnessError('ai-criterion-or-trial-invalid', {}, 'explicit AI criterion and trial 1..3 required')
   const oracle = await import('./codex-ai.ts'), gateOracle = await import('./codex-gate.ts')
   const sessions = new Set<string>()
   let duplicates = 0
   const begin = async (label: string, instructions: string) => {
     if (engines) await stopEngine()
     const session = (await start(label, instructions)).session_id
-    if (!session || sessions.has(session)) throw new Error('AI case did not get a fresh native conversation')
+    if (!session || sessions.has(session)) throw failure.harnessError('ai-conversation-not-fresh', {}, 'AI case did not get a fresh native conversation')
     sessions.add(session)
     await buildEngine()
     return queue.items(key).at(-1)?.accepted.seq ?? 0
@@ -495,7 +596,7 @@ async function ai(ac: number) {
   }
   if ([11, 12, 20].includes(ac)) {
     const cases = oracle.codexAICases(ac)
-    if (ac === 11 && cases.length !== 15) throw new Error('corpus incomplete')
+    if (ac === 11 && cases.length !== 15) throw failure.harnessError('ai-corpus-incomplete', {}, 'corpus incomplete')
     for (const [i, test] of cases.entries()) {
       aiCase = `AI-AC${ac}-${test.label}`
       stage = `${aiCase}-begin`
@@ -504,7 +605,7 @@ async function ai(ac: number) {
       const after = await begin(`ai_${ac}_${i}`, `For each received tagged message return one JSON object {"case":"${test.label}","attributes":a map of every attribute on the outer <channel> tag and its value (including source; omit none),"body":the received BODY}. Return attribute values XML-decoded exactly once: &quot; becomes ", &lt; becomes <, &gt; becomes >, and &amp; becomes &. Transcribe BODY byte-exact, preserving every character, whitespace and entity spelling; use only JSON string escaping. Return JSON without Markdown.`)
       stage = `${aiCase}-accept and wrapper check`
       const seq = await accept(oracle.codexSlackInput(test.msg))
-      if (JSON.stringify(queue.item(key, seq).fixed.parts) !== JSON.stringify([test.typed])) throw new Error('production wrapper differs from independent audited reference')
+      if (JSON.stringify(queue.item(key, seq).fixed.parts) !== JSON.stringify([test.typed])) throw failure.harnessError('production-wrapper-mismatch', {}, 'production wrapper differs from independent audited reference')
       await delivered(seq)
       await completedItem(seq, 1, test.expected, test.name === 'ex3_peer_bot_spoof')
       await waiting()
@@ -521,12 +622,12 @@ async function ai(ac: number) {
     const message = oracle.codexAC15Message(), body = message.text
     userNames.set(message.user_id, message.user)
     const answers: any[] = []
-    multipartSend = oracle.codexMultipartSender((params: any) => client.sendKeys(params), async text => {
+    multipartSend = oracle.codexMultipartSender((params: any) => failureContext.adCall('send-keys', () => client.sendKeys(params)), async text => {
       try {
         const item = queue.items(key).find((item: any) => item.accepted.seq > after && item.fixed?.parts.includes(text))
-        if (!item) throw new Error('submission has no exact durable part')
+        if (!item) throw failure.harnessError('multipart-durable-part-missing', {}, 'submission has no exact durable part')
         const part = item.fixed.parts.indexOf(text) + 1
-        if (part !== answers.length + 1) throw new Error('submission order differs')
+        if (part !== answers.length + 1) throw failure.harnessError('multipart-submission-order-mismatch', {}, 'submission order differs')
         aiCase = `AI-AC15-part-${part}`
         answers.push(await completedItem(item.accepted.seq, part,
           part < 3 ? { status: 'received' } : { case: AC15_CASE, messages: 1, body }, true))
@@ -538,7 +639,7 @@ async function ai(ac: number) {
       await delivered(seq)
       const parts = queue.item(key, seq).fixed.parts
       stage = `${aiCase}-multipart oracle`
-      if (parts.length !== 3) throw new Error('production wrapper did not make three parts')
+      if (parts.length !== 3) throw failure.harnessError('multipart-part-count-mismatch', {}, 'production wrapper did not make three parts')
       oracle.assertCodexMultipart(parts, body, answers)
       await waiting()
       await completedItem(seq, 3, { case: AC15_CASE, messages: 1, body }, true)
@@ -562,13 +663,14 @@ async function ai(ac: number) {
         if (!evidence.observeCodexTurn(current.data, second)) return
         return oracle.assertCodexDuplicateTakeins(current.data, first, second)
       } catch (error) {
-        if (!fatalOracle) record('oracle', oracle.codexOracleFailure(AC106_CASE, error))
-        latchFatalOracle(error)
+        const rejection = oracle.codexOracleFailure(AC106_CASE, error)
+        if (!fatalOracle) record('oracle', rejection)
+        latchFatalOracle(error, rejection.reason)
       }
     }, 180000)
     stage = `${aiCase}-second DM submission audit`
     const actual = [...receipts.shimSends(receipts.readShimLog(shimLog))].reverse().find(s => s.instanceId === instance && s.text === first.text && s.at >= second.sentAt && !s.words.includes('--no-enter'))
-    if (!actual) throw new Error('second DM has no actual submitted shim call')
+    if (!actual) throw failure.harnessError('second-dm-submission-missing', {}, 'second DM has no actual submitted shim call')
     await waiting()
     stage = `${aiCase}-duplicate take-in recheck`
     oracle.assertCodexDuplicateTakeins((await rollout()).data, first, second)
@@ -579,7 +681,7 @@ async function ai(ac: number) {
     await audit(after)
   }
   stage = `${aiCase}-final queue check`
-  if (queue.openCount(key) !== 0) throw new Error('AI scenario retained open items')
+  if (queue.openCount(key) !== 0) throw failure.harnessError('ai-items-still-open', {}, 'AI scenario retained open items')
   stage = `${aiCase}-summary`
   await summary(duplicates, true)
 }
@@ -594,22 +696,30 @@ try {
   else if (command === 'deliver' || command === 'recover') {
     await buildEngine()
     if (command === 'deliver') {
-      if (!file || !under(paths.root, realpathSync(file))) throw new Error('input file must be private scenario input')
-      const inputs = JSON.parse(readFileSync(file, 'utf8'))
-      if (!Array.isArray(inputs)) throw new Error('input must be an array')
+      if (!file) throw failure.harnessError('input-path-unavailable', { condition: 'input-path-missing' }, 'input file must be private scenario input')
+      let inputPath: string
+      try { inputPath = realpathSync(file) }
+      catch (error) { throw failure.harnessError('input-path-resolution-failed', failure.errnoDetail(error)) }
+      if (!under(paths.root, inputPath)) throw failure.harnessError('input-path-unavailable', { condition: 'outside-scratch-root' }, 'input file must be private scenario input')
+      let text: string
+      try { text = readFileSync(file, 'utf8') }
+      catch (error) { throw failure.harnessError('input-read-failed', failure.errnoDetail(error)) }
+      let inputs: unknown
+      try { inputs = JSON.parse(text) }
+      catch { throw failure.harnessError('input-record-damaged') }
+      if (!Array.isArray(inputs)) throw failure.harnessError('input-not-array', {}, 'input must be an array')
       for (const input of inputs) await accept(input)
     }
     for (const item of queue.items(key)) if (!item.delivered) await delivered(item.accepted.seq)
   }
-  else throw new Error('usage: codex-delivery observe|start|deliver <private-input.json>|recover')
+  else throw failure.harnessError('driver-command-invalid', {}, 'usage: codex-delivery observe|start|deliver <private-input.json>|recover')
 } catch (error) {
-  crashCheckpoint(crashProgress.stage, { failed: true, error: crashError(error), errors: Math.min(1000000, crashProgress.errors + 1) })
+  retainCaughtFailure(error)
+  const latched = failureContext.matchingLatch(fatalOracle, error)
+  const mapped = latched ? latched.diagnostic : failureContext.map(error)
+  crashCheckpoint(crashProgress.stage, { failed: true, error: mapped.errorClass, errors: Math.min(1000000, crashProgress.errors + 1) })
   // Do not print arbitrary native errors, arguments or raw session content.
-  const refused = error instanceof transport.ErrDialogMaybeOpen ? 'ErrDialogMaybeOpen'
-    : error instanceof transport.ErrInvalidFlags ? 'ErrInvalidFlags'
-    : error instanceof transport.ErrSendKeysWhileRelayed ? 'ErrSendKeysWhileRelayed'
-    : error instanceof transport.ErrRelayFallenBack ? 'ErrRelayFallenBack' : 'other'
-  record('failure', { stage, key: lastKey, errorClass: refused })
+  record('failure', { stage, key: lastKey, ...mapped })
   console.error('FAIL: codex-delivery: native evidence incomplete; inspect retained safe observations')
   process.exitCode = 1
 } finally {
@@ -617,19 +727,22 @@ try {
   // The shell's shared failure hook emits these only if the final status fails.
   const finalStates = []
   for (const id of liveInstances) {
-    try { finalStates.push({ instance: id, ...projectFailureState(await client.get({ instance_id: id })) }) }
+    try {
+      const result = await poll('final AD state', async () => ({ row: await failureContext.adCall('get', () => client.get({ instance_id: id })) }), 10000, 'cleanup', null)
+      finalStates.push({ instance: id, ...projectFailureState(result.row) })
+    }
     catch { finalStates.push({ instance: id, unavailable: true }) }
   }
   try { writeFileSync(join(paths.root, 'real-final-states.jsonl'), (finalStates.length ? finalStates : [{ unavailable: true }]).map(p => JSON.stringify(p)).join('\n') + '\n', { mode: 0o600 }) }
   catch { console.error('recorded: final AD state retention unavailable') }
   try { await stopEngine() }
-  catch { console.error('FAIL: codex-delivery: engine cleanup failed'); process.exitCode = 1 }
+  catch (error) { retainCaughtFailure(error, 'cleanup: engine stop'); console.error('FAIL: codex-delivery: engine cleanup failed'); process.exitCode = 1 }
   for (const id of liveInstances) {
-    try { await client.kill({ instance_id: id }); await retired(id) }
-    catch { console.error('FAIL: codex-delivery: native row cleanup failed'); process.exitCode = 1 }
+    try { await failureContext.adCall('kill', () => client.kill({ instance_id: id })); await retired(id) }
+    catch (error) { retainCaughtFailure(error, 'cleanup: native row kill'); console.error('FAIL: codex-delivery: native row cleanup failed'); process.exitCode = 1 }
   }
-  try { await client.close() }
-  catch { console.error('FAIL: codex-delivery: transport cleanup failed'); process.exitCode = 1 }
+  try { await failureContext.adCall('close', () => client.close()) }
+  catch (error) { retainCaughtFailure(error, 'cleanup: transport close'); console.error('FAIL: codex-delivery: transport cleanup failed'); process.exitCode = 1 }
   try { authContract('final'); console.log('recorded: codex-auth-symlink true') }
-  catch { console.error('FAIL: codex-delivery: scratch auth/config lifecycle contract failed'); process.exitCode = 1 }
+  catch (error) { retainCaughtFailure(error, 'cleanup: auth contract'); console.error('FAIL: codex-delivery: scratch auth/config lifecycle contract failed'); process.exitCode = 1 }
 }

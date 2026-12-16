@@ -593,7 +593,10 @@ interface Overrides {
    * which fails the case, and rejects.
    */
   dialClearLatch?: CliDeps['dialClearLatch']
+  dialNamedRestart?: CliDeps['dialNamedRestart']
 }
+
+import { handleNamedRestart, namedRestartNotAcknowledgedLine, NAMED_RESTART_WAIT_MS } from '../src/clean-restart-intent.ts'
 
 interface Bundle {
   deps: CliDeps
@@ -690,7 +693,10 @@ function makeDeps(o: Overrides = {}): Bundle {
   const unlinked: string[] = []
   const dialCalls: Bundle['dialCalls'] = []
   let startServerCalled = false
-  if (o.serverPid !== undefined) writeFileSync(pidPath, `${o.serverPid}\n`)
+  if (o.serverPid !== undefined) {
+    writeFileSync(pidPath, `${o.serverPid}\n`)
+    if (!existsSync(serverPortFilePath(stateDir))) writeServerPortRecord(serverPortFilePath(stateDir), { pid: o.serverPid, port: 23456 })
+  }
   const stateEnv = { SLACK_STATE_DIR: stateDir }
   const deps: CliDeps = {
     spawnSync: (cmd, args, env?: NodeJS.ProcessEnv) => {
@@ -826,6 +832,7 @@ function makeDeps(o: Overrides = {}): Bundle {
       return o.directorList ? o.directorList() : []
     },
     dialAbandonMessage: async () => { throw new Error('precondition: no command in this fixture dials abandon-message') },
+    dialNamedRestart: async (port, key) => o.dialNamedRestart ? o.dialNamedRestart(port, key) : { status: 200, body: JSON.stringify({ ok: true, persona: key }) },
     dialClearLatch: async (port, persona) => {
       dialCalls.push([port, persona])
       events.push('dialClearLatch')
@@ -2699,6 +2706,56 @@ describe('clean_restart — --server or the named bots', () => {
       initClient: async () => {},
       ...o,
     })
+
+  test('named restart composes the real operator handler and acknowledges every selected key before any pause', async () => {
+    const rows = relaunchingRows().overrides
+    const marked: string[] = []
+    const b = bundle({ ...rows,
+      dialNamedRestart: async (_port, key) => {
+        const answer = await handleNamedRestart(new Request('http://localhost', {
+          method: 'POST', body: JSON.stringify({ persona: key }),
+        }), '127.0.0.1', {
+          getPersonaConfig: () => twoBots(), isShuttingDown: () => false,
+          markIntentionallyStopped: key => { marked.push(key) },
+        })
+        return { status: answer.status, body: await answer.text() }
+      },
+      directorPause: async id => {
+        expect(marked).toEqual([personaKey(OTHER_BOT), personaKey(CALLER_BOT)])
+        await rows.directorPause!(id)
+      },
+    })
+    await settled(createCli(b.deps).clean_restart([OTHER_BOT, CALLER_BOT]))
+    expect(b.pauseCalls).toEqual([otherId(), callerId()])
+    expect(b.exitCodes).toEqual([])
+  })
+
+  test.each(['refused', 'wrong key', 'malformed', 'failed', 'timeout', 'stale PID', 'no port'] as const)('named restart with %s has no ACK and stops no row', async failure => {
+    const late = Promise.withResolvers<{ status: number; body: string }>()
+    let calls = 0
+    const b = bundle({ ...relaunchingRows().overrides,
+      dialNamedRestart: async (_port, key) => {
+        calls++
+        if (failure === 'failed') throw new Error(sentinelInMessage('dial'))
+        if (failure === 'timeout') return late.promise
+        return failure === 'refused' ? { status: 503, body: sentinelInMessage('refusal') }
+          : { status: 200, body: failure === 'malformed' ? sentinelInMessage('malformed') : JSON.stringify({ ok: true, persona: key + '-other' }) }
+      },
+    })
+    if (failure === 'no port') rmSync(serverPortFilePath(stateDir))
+    if (failure === 'stale PID') writeServerPortRecord(serverPortFilePath(stateDir), { pid: SERVER_PID + 1, port: 23456 })
+    const start = b.clock.now()
+    await settled(createCli(b.deps).clean_restart([OTHER_BOT]))
+    late.resolve({ status: 200, body: JSON.stringify({ ok: true, persona: personaKey(OTHER_BOT) }) })
+    await b.clock.flush()
+    expect(b.pauseCalls).toEqual([])
+    expect(b.killCalls).toEqual([])
+    expect(b.spawnCalls).toEqual([])
+    expect(b.exitCodes).toEqual([1])
+    expect(stderr).toContain(namedRestartNotAcknowledgedLine())
+    expect(calls).toBe(failure === 'stale PID' || failure === 'no port' ? 0 : 1)
+    if (failure === 'timeout') expect(b.clock.now() - start).toBe(NAMED_RESTART_WAIT_MS)
+  })
 
   test.each([1, 3])('named clean_restart preserves and reconciles %i Held Pairs through the switching resume', async count => {
     const key = personaKey(OTHER_BOT)

@@ -487,6 +487,16 @@ describe('inherited TMUX_TMPDIR', () => {
 // ---------------------------------------------------------------------------
 
 describe('runInFakeHome', () => {
+  test('script mode forwards checked fixture PATH directories and observes its home', () => {
+    const bin = dirUnder('fixture-bin'), script = join(root, 'path-probe.ts'), tool = join(bin, 'fixture-tool')
+    writeFileSync(tool, '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+    writeFileSync(script, "process.stdout.write(JSON.stringify(Bun.which('fixture-tool')))\n")
+    const result = runInFakeHome({ scriptPath: script, home: root, tools: [], pathDirs: [bin], timeoutMs: 3000 })
+    expect(result.observedHomedir).toBe(root)
+    expect(result.status).toBe(0)
+    expect(JSON.parse(result.payloadStdout)).toBe(tool)
+    assertNoLeak(result)
+  })
   test('throws for the real home before any child starts', () => {
     // A child that ran would import this module first, and importing it writes the marker.
     const marker = join(root, 'child-ran')
@@ -1710,14 +1720,16 @@ const DELIVERY_UPGRADE_ENTRY_PATH = join(INTEGRATION_DIR, 'fixtures', 'agent-del
 const IMAGE_GUARDED_TS_PATHS: readonly string[] = [FMK_DRIVER_PATH, STUB_MCP_SESSION_PATH, SWITCH_OVER_PATH, FMK_TEXTS_PATH, CODEX_DELIVERY_PATH, join(INTEGRATION_DIR, 'fixtures', 'displayed-states.ts'), join(INTEGRATION_DIR, 'fixtures', 'shared-stub-permission.ts'), UPGRADE_ENTRY_PATH, DELIVERY_UPGRADE_ENTRY_PATH, join(INTEGRATION_DIR, 'fixtures', 'busy-kill-resume-driver.ts'), join(INTEGRATION_DIR, 'fixtures', 'busy-kill-resume-stat.ts'), ...['legacy-native-input.ts', 'covered-custody-driver.ts', 'custody-gate-mcp.ts'].map(name => join(TESTS_DIR, 'real-agent', name))]
 // Dual-use helpers defer all CLI work to their import.meta.main block.
 const MAIN_ONLY_IMAGE_GUARDED_TS_PATHS = [join(TESTS_DIR, 'real-agent', 'pane-evidence.ts')]
-const CODEX_IMPORT_ONLY_PATHS = ['codex-guards.ts', 'codex-evidence.ts', 'codex-ai.ts', 'codex-gate.ts', 'codex-crash-barrier.ts'].map(name => join(TESTS_DIR, 'real-agent', name))
+const CODEX_IMPORT_ONLY_PATHS = ['codex-guards.ts', 'codex-evidence.ts', 'codex-ai.ts', 'codex-gate.ts', 'codex-crash-barrier.ts', 'codex-failure.ts', 'codex-failure-snapshot.ts'].map(name => join(TESTS_DIR, 'real-agent', name))
 // Every non-node static edge is exact and its destination is audited too.
 const CODEX_IMPORT_GRAPH: Record<string, readonly string[]> = {
   'tests/real-agent/codex-guards.ts': [],
-  'tests/real-agent/codex-evidence.ts': [],
-  'tests/real-agent/codex-ai.ts': ['./ai-fixture-audit.ts', './codex-evidence.ts'],
-  'tests/real-agent/codex-gate.ts': ['../integration/fixtures/transcript-receipts.ts', './codex-evidence.ts', './codex-ai.ts'],
-  'tests/real-agent/codex-crash-barrier.ts': [],
+  'tests/real-agent/codex-evidence.ts': ['./codex-failure.ts'],
+  'tests/real-agent/codex-ai.ts': ['./ai-fixture-audit.ts', './codex-evidence.ts', './codex-failure.ts'],
+  'tests/real-agent/codex-gate.ts': ['../integration/fixtures/transcript-receipts.ts', './codex-evidence.ts', './codex-failure.ts'],
+  'tests/real-agent/codex-crash-barrier.ts': ['./codex-failure.ts'],
+  'tests/real-agent/codex-failure.ts': [],
+  'tests/real-agent/codex-failure-snapshot.ts': ['./codex-failure.ts'],
   'tests/real-agent/ai-fixture-audit.ts': [],
   'tests/integration/fixtures/transcript-receipts.ts': ['../../fixtures/claude-covered-versions.ts'],
   'tests/integration/fixtures/downgrade-set-aside.ts': [],
@@ -3218,7 +3230,7 @@ function codexProcessFindings(source: string): string[] {
   }
   order(top, ["if (!existsSync('/etc/cscb-ci-image'))", "paths = codexContainment(process.env, realpathSync)",
     "if (!under('/test-repo/node_modules', realpathSync(pkg)))", 'await prepare().catch(startupFailure)',
-    "import(join(pkg, 'src/delivery-engine.ts'))", 'await transport.Client.create().catch(startupFailure)'], 'guard order')
+    "import(join(pkg, 'src/delivery-engine.ts'))", "await failureContext.adCall('client-create', () => transport.Client.create()).catch(startupFailure)"], 'guard order')
   order(body('prepare'), ["!existsSync(CODEX_AUTH_MOUNT)", "authContract('prepare')", "Bun.spawn([CODEX_NATIVE, '--version']"], 'version guard')
   const spawns: string[] = []
   forEachNode(sf, node => {
@@ -3233,7 +3245,7 @@ function codexProcessFindings(source: string): string[] {
     "r.kind === 'accepted' && r.seq === pair.firstSeq", "r.kind === 'accepted' && r.seq === pair.successorSeq",
     "c.parent === child.pid && c.instance === instance", "calls.some(c => c.key === 'Enter')",
     "child.kill('SIGKILL')", 'await child.exited', "child.signalCode !== 'SIGKILL'", "record('harness-crash'", 'await buildEngine()'], 'actual crash boundary')
-  order(body('buildEngine'), ['const result = await (multipartSend ? multipartSend(params) : client.sendKeys(params))', "if (crashBarrier && params.no_enter && typeof params.text === 'string')",
+  order(body('buildEngine'), ["const result = await (multipartSend ? multipartSend(params) : failureContext.adCall('send-keys', () => client.sendKeys(params)))", "if (crashBarrier && params.no_enter && typeof params.text === 'string')",
     "crashCheckpoint('text-call-return', { textReturned: true })", "crashProtocol.publishCrashProgress(join(stateDir, 'crash-after-text.json'), crashProgress)",
     'await new Promise(() => {})', 'return result'], 'text barrier')
   order(body('ai'), ["} else if (ac === 15)", 'multipartSend = oracle.codexMultipartSender',
@@ -3442,7 +3454,7 @@ describe('Codex executable inventory and import safety', () => {
     ['graceful signal', "child.kill('SIGKILL')", "child.kill('SIGTERM')"],
     ['unverified signal', "child.signalCode !== 'SIGKILL'", 'false'],
     ['text return unblocked', 'await new Promise(() => {})', 'await Promise.resolve()'],
-    ['multipart pacing bypassed', 'const result = await (multipartSend ? multipartSend(params) : client.sendKeys(params))', 'const result = await client.sendKeys(params)'],
+    ['multipart pacing bypassed', "const result = await (multipartSend ? multipartSend(params) : failureContext.adCall('send-keys', () => client.sendKeys(params)))", "const result = await failureContext.adCall('send-keys', () => client.sendKeys(params))"],
     ['new process', "const child = Bun.spawn(", "Bun.spawn(['unexpected'])\n  const child = Bun.spawn("],
   ])('process audit catches %s', (_label, before, after) => {
     const source = readFileSync(CODEX_DELIVERY_PATH, 'utf8'), changed = source.replaceAll(before!, after!)

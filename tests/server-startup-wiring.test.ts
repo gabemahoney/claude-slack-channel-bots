@@ -47,6 +47,7 @@ import { recordStartupError } from '../src/startup-errors.ts'
 import { configInEffect, type ReloadControllerDeps } from '../src/reload.ts'
 import type * as ConflictLatchModule from '../src/conflict-latch.ts'
 import type { ConflictLatch, ConflictLatchDeps, ConflictLatchHolds, LatchRecheckController } from '../src/conflict-latch.ts'
+import { bindLatchRecheck, createConflictLatch, LATCH_RECHECK_INTERVAL_MS } from '../src/conflict-latch.ts'
 import type { HealthCheckDeps } from '../src/health-check.ts'
 import type * as InvalidFlagsHoldModule from '../src/invalid-flags-hold.ts'
 import type {
@@ -75,7 +76,7 @@ import { createThreadMemoryReporting, buildThreadMemorySealNotSavedLine, buildTh
 import { createThreadMemorySeal } from '../src/thread-memory-seal.ts'
 import { createPersonaEpisodes, type KillFailureAlerts, type KillFailureAlertsDeps, type PersonaEpisodes, type PersonaEpisodesDeps, type TmuxUnresponsiveCondition, type TmuxUnresponsiveConditionDeps, type UnclassifiedErrorEpisodes, type UnclassifiedErrorEpisodesDeps } from '../src/persona-episodes.ts'
 import { formatPersonaNotice, type PersonaNotifier } from '../src/persona-notifier.ts'
-import { THREAD_MEMORY_RETRY_MIN_MS, THREAD_MEMORY_RETRY_MAX_MS, THREAD_MEMORY_NOTICE_MAX_CHARS } from '../src/delivery-constants.ts'
+import { THREAD_MEMORY_RETRY_MIN_MS, THREAD_MEMORY_RETRY_MAX_MS, THREAD_MEMORY_NOTICE_MAX_CHARS, ENTER_DELAY_MS, DELIVERY_ROW_POLL_MS, TYPED_SHUTDOWN_SETTLE_MS } from '../src/delivery-constants.ts'
 import type * as ThreadJoinRecoveryModule from '../src/thread-join-recovery.ts'
 import { recoverQueuedJoins } from '../src/thread-join-recovery.ts'
 import type * as ThreadMemorySealModule from '../src/thread-memory-seal.ts'
@@ -97,18 +98,24 @@ import type * as ServerModule from '../src/server.ts'
 import { _buildHandleInitialized, createInputHoldLoader, type HandleInitializedDeps, type RestartDisconnectedPersonaDeps, type TmuxUnavailableRetryDeps } from '../src/server.ts'
 import { personaServiceEligibility } from '../src/session-manager.ts'
 import type * as SessionManagerModule from '../src/session-manager.ts'
-import type { LatchRecheckInput, OldLifeHoldEndRetryDeps, OldLifeWaitBindings, PendingRowRuleDepsInput, PendingRowRuleInstall } from '../src/session-manager.ts'
+import type { LatchRecheck, LatchRecheckInput, OldLifeHoldEndRetryDeps, OldLifeWaitBindings, PendingRowRuleDepsInput, PendingRowRuleInstall } from '../src/session-manager.ts'
+import { buildLatchRecheck, setConflictLatch } from '../src/session-manager.ts'
+import { beginOwnRowRead, beginShutdownOwnRowRead, closeOwnRowReads, openOwnRowReads, onOwnRowReadCancelled, qualifyOwnRowRead, OwnRowSettleCancelled } from '../src/own-row-settle.ts'
 import type { ShutdownDeadlineDeps } from '../src/shutdown-deadline.ts'
 import type * as SlowRecoveryModule from '../src/slow-recovery.ts'
 import type { SlowRecoveryTracker, SlowRecoveryTrackerDeps } from '../src/slow-recovery.ts'
 import type * as UnavailableRetryModule from '../src/unavailable-retry.ts'
 import type { FullModeRetryDeps, RetryRunGateDeps, UnavailableRetryController, UnavailableRetryDeps } from '../src/unavailable-retry.ts'
+import { ownRowRetryReadGoes, runWithOwnRowRecoveryScope } from '../src/unavailable-retry.ts'
 import { makeStubCallLog } from './test-helpers/agent-director-stub.ts'
-import { assertNoLeak, writtenFile } from './test-helpers/credentials.ts'
-import { makeEngineHarness } from './test-helpers/delivery-engine.ts'
+import { assertNoLeak, writtenFile, sentinelInMessage } from './test-helpers/credentials.ts'
+import { resumeObservationRequestFailedLine } from '../src/server.ts'
+import { describeThrownValue } from '../src/persona-connection-errors.ts'
+import { makeEngineHarness, type EngineHarness } from './test-helpers/delivery-engine.ts'
 import { inputBinding, makeInputHoldFixture } from './test-helpers/ad-input-holds.ts'
 import { buildAdInputHoldNotice } from '../src/ad-input-notices.ts'
 import { createDeliveryLifecycle } from '../src/delivery-engine.ts'
+import type { DeliveryEngineDeps } from '../src/delivery-engine.ts'
 import { makeDeliveryNoticeHarness } from './test-helpers/delivery-notices.ts'
 import { deliveredRecord, heldSlackInput, injectedInput, memoryHold, makeQueue, queuePath, reactionInput, readQueue, refusedRecord, sentRecord, slackInput } from './test-helpers/delivery-queue.ts'
 import { threadJoin, threadHeader, seedThreads, threadFsControls, threadSealFsControls, threadConfig, threadPath, THREAD_PERSONAS, THREAD_ROOTS, THREAD_CHANNELS, THREAD_STAMP } from './test-helpers/thread-memory.ts'
@@ -270,6 +277,587 @@ function serverFunction(name: string, code = SERVER_CODE): string {
   expect(functions).toHaveLength(1)
   return functions[0]!.getText(tree).replace(/^export /, '')
 }
+
+type ShutdownEngineInputs = Pick<DeliveryEngineDeps, 'isUp' | 'isUpForShutdown' | 'isServingForShutdown' | 'isHeld' | 'isConnected'>
+
+/** Full production shutdown and its actual engine admission expressions share
+ * the same shutdown flag. Holder overrides can use real lifecycle services. */
+function shutdownWiring(bindings: Record<string, unknown>) {
+  const optional = [
+    'reactHandoff', 'sharedStateReporting', 'unsubscribeSharedStateReporting',
+    'membershipScanner', 'channelMembership', 'membershipReadiness', 'reloadController',
+    'cronScheduler', 'liveRowSequences', 'unavailableRetry', 'latchRecheckTimers',
+    'personaEpisodes', 'threadMemoryReporting', 'oldLifeWaitUnclassifiedErrors',
+    'personaInvalidFlagsHold', 'bringUps', 'httpServer', 'replyReminders', 'deliveryReporting',
+    'memoryHolds', 'postHolds', 'unsubscribePostHolds', 'deliveryPreparation',
+    'deliveryQueue', 'threadMemoryRetries', 'ownPostLookups', 'ownPostJoins',
+    'unsubscribeThreadMemory', 'threadMemory', 'threadMemorySeal', 'testMeasurements',
+    'unsubscribeTestMeasurements', 'connections',
+  ]
+  const noop = () => {}
+  const props = onlyCallProps('createDeliveryEngines')
+  return expression<() => { run(reason: string, exitCode?: number): Promise<void>; isShuttingDown(): boolean; inputs: ShutdownEngineInputs }>(`() => {
+    let shuttingDown = false;
+    let ${optional.map(name => `${name} = holders.${name}`).join(', ')};
+    ${serverFunction('shutdown')}
+    return { run: shutdown, isShuttingDown: () => shuttingDown, inputs: {
+      ${['isUp', 'isUpForShutdown', 'isServingForShutdown', 'isHeld', 'isConnected'].map(name => `${name}: (${props.get(name)})`).join(',')}
+    } };
+  }`, {
+    refuseAllPendingSessionMappings: noop, stopPermissionPoller: noop, stopHealthCheck: noop,
+    disposeAdVersionRecheck: noop, cancelAllRestartTimers: noop,
+    UNAVAILABLE_RETRY_STOP_SHUTDOWN: 'shutdown',
+    closeOwnRowReads: noop,
+    personaDestinationHold: { cancelAll: noop }, stopAllKeepAliveTimers: noop,
+    console: { error: noop }, drainPendingSessionResponses: async () => {},
+    deliveryClients: undefined,
+    setSubmissionInputServices: noop, clearNotConnectedEpisodes: noop,
+    clearMcpDeliveryState: noop, setDeliveryLifecycle: noop,
+    getAllPendingSessions: () => [], getAllSessions: () => [], closeClient: noop,
+    removeServerPortRecord: noop, SERVER_PORT_FILE: 'unused', removePidFile: noop, PID_FILE: 'unused',
+    process: { exit: noop },
+    isPersonaUp: () => false, clientFor: () => undefined,
+    invalidFlagsHold: { isHeld: () => false }, personaKillFailureAlerts: undefined,
+    waitsOnKillFailedHold: () => false, isOwnRowOldLifeHeld: () => false, isLiveRowSequenceRunning: () => false,
+    getSessionByPersona: () => undefined,
+    holders: bindings, ...bindings,
+  })()
+}
+
+test.each(['SIGTERM', 'SIGINT'])('b.63q %s shutdown awaits draft settling before own-row reads and delivery stop close', async signal => {
+  const order: string[] = [], release = Promise.withResolvers<void>()
+  const wiring = shutdownWiring({
+    deliveryEngines: {
+      async settleForShutdown() { order.push('settle'); await release.promise; order.push('settled') },
+      async stop() { order.push('engine-stop') },
+    },
+    deliveryClients: { async close() { order.push('clients-close') } },
+    closeOwnRowReads: () => order.push('close-own-row-reads'),
+    process: { exit: (code: number) => order.push(`exit:${code}`) },
+  })
+  const stopping = wiring.run(`received ${signal}`)
+  try {
+    await createFakeClock().flush()
+    expect(order).toEqual(['settle'])
+  } finally { release.resolve(); await stopping }
+  expect(order).toEqual(['settle', 'settled', 'close-own-row-reads', 'engine-stop', 'clients-close', 'exit:0'])
+})
+
+describe('b.63q signal-entry admission through the real bring-up controller', () => {
+  const modes = ['SIGTERM', 'SIGINT', 'not up at entry', 'InvalidFlags held', 'kill-failure held', 'live-row held', 'MCP disconnect', 'Slack disconnect', 'runtime refusal', 'cancelled retry'] as const
+  test.each([...modes])('%s retains only entry admission and live connection guards', async mode => {
+    let wiring!: ReturnType<typeof shutdownWiring>, h!: EngineHarness
+    let signalEntered = false, synchronousStopsDone = false, revivedUp = false, retryGoes = true
+    let held: 'InvalidFlags held' | 'kill-failure held' | 'live-row held' | undefined
+    const trace: string[] = [], late = Promise.withResolvers<void>()
+    let heldRead = false, settlingCalls = 0
+    const firstShutdownCall = () => {
+      expect(synchronousStopsDone).toBe(true)
+      expect(controller.isUp('alpha')).toBe(false)
+      expect(up('alpha')).toBe(false)
+      expect(conn.clientFor('alpha')).toBeDefined()
+      expect(h.p().connected).toBe(true)
+    }
+    h = await makeEngineHarness({ keys: ['alpha', 'empty'], appendComposerText: true,
+      isUp: key => wiring.inputs.isUp(key), isUpForShutdown: key => wiring.inputs.isUpForShutdown!(key),
+      isServingForShutdown: key => wiring.inputs.isServingForShutdown!(key),
+      isHeld: key => wiring.inputs.isHeld(key),
+      isConnected: key => wiring.inputs.isConnected(key),
+      clientFor: async key => { if (signalEntered) { firstShutdownCall(); trace.push('client') }; return h.client(key) },
+      call: async (_key, verb, client, run) => {
+        if (signalEntered) {
+          firstShutdownCall()
+          if (verb !== 'get' && verb !== 'send-keys') throw new Error('unexpected shutdown AD verb')
+          trace.push(verb)
+        }
+        const result = await run(client)
+        if (signalEntered && verb === 'get' && (mode === 'MCP disconnect' || mode === 'Slack disconnect')) {
+          heldRead = true; await late.promise
+        }
+        return result
+      },
+    })
+    const conn = makeConnectionHarness([{ name: 'alpha' }], h.root, { files: true })
+    const controller = createPersonaBringUpController({ connections: conn.manager, clock: conn.clock, dryRun: false,
+      checkConfigDir: () => ({ ok: true }), appliedPersonas: () => conn.personas,
+      launch: async () => {}, log: line => conn.lines.push(line),
+    })
+    const up = createPersonaUpPredicate(conn.manager, {
+      isUp: key => revivedUp || controller.isUp(key), isApplied: key => controller.isApplied(key), isEligible: key => controller.isEligible(key),
+    })
+    const clearHold = (kind: typeof held) => { if (held === kind) held = undefined }
+    wiring = shutdownWiring({
+      isPersonaUp: up, clientFor: conn.clientFor,
+      invalidFlagsHold: { isHeld: () => held === 'InvalidFlags held' },
+      personaKillFailureAlerts: { isOpen: () => held === 'kill-failure held' },
+      isLiveRowSequenceRunning: () => held === 'live-row held',
+      getSessionByPersona: (key: string) => ({ connected: h.p(key).connected }),
+      personaInvalidFlagsHold: { forgetAll: () => clearHold('InvalidFlags held') },
+      personaEpisodes: { close: () => clearHold('kill-failure held') },
+      liveRowSequences: { async close() { clearHold('live-row held') } },
+      bringUps: { cancelAll() { controller.cancelAll(); trace.push('bring-ups-cancelled') } },
+      stopAllKeepAliveTimers() { synchronousStopsDone = true; trace.push('synchronous-stops-done'); if (mode === 'not up at entry') revivedUp = true },
+      closeOwnRowReads: () => { trace.push('own-row-close') },
+      deliveryEngines: { ...h.engine,
+        settleForShutdown: () => { settlingCalls++; return h.engine.settleForShutdown() },
+        stop: async () => { trace.push('engine-stop'); await h.engine.stop() },
+      },
+      process: { exit: (code: number) => { trace.push(`exit:${code}`) } },
+    })
+    try {
+      await controller.bringUp(conn.p('alpha'), conn.personas)
+      expect(controller.isUp('alpha')).toBe(true)
+      expect(up('alpha')).toBe(true)
+      await h.accept('signal draft\n  exact final line'); await h.accept('successor')
+      await h.tick(); await h.tick('empty')
+      expect(h.textCalls().map(c => c.params.text)).toEqual(['signal draft\n  exact final line'])
+      h.p().row.state = 'working'; h.p().autoReceipt = false
+      await h.clock.advance(ENTER_DELAY_MS)
+      expect(h.engine.snapshot('alpha')?.e.phase).toBe('receipt')
+      if (mode === 'not up at entry') { controller.cancel('alpha'); expect(up('alpha')).toBe(false) }
+      if (mode === 'InvalidFlags held' || mode === 'kill-failure held' || mode === 'live-row held') held = mode
+      const offset = h.calls.length, emptyCalls = h.calls.filter(c => c.key === 'empty'), started = h.clock.now()
+      signalEntered = true
+      const reason = mode === 'runtime refusal' ? 'the runtime version re-check refused the agent-director binary (see startup-errors.log)' : `received ${mode === 'SIGINT' ? 'SIGINT' : 'SIGTERM'}`
+      const exitCode = mode === 'runtime refusal' ? AD_VERSION_RECHECK_STOP_EXIT_CODE : 0
+      const stopping = mode === 'cancelled retry'
+        ? runWithOwnRowRecoveryScope('alpha', { owner: {}, goes: () => retryGoes }, () => wiring.run(reason, exitCode))
+        : wiring.run(reason, exitCode)
+      retryGoes = false
+      // The whole synchronous cancellation prefix ran before a client/get.
+      expect(trace).toEqual(['bring-ups-cancelled', 'synchronous-stops-done'])
+      expect(h.calls).toHaveLength(offset)
+      expect(controller.isUp('alpha')).toBe(false)
+      if (mode === 'not up at entry') expect(up('alpha')).toBe(true)
+      else expect(up('alpha')).toBe(false)
+      expect(held).toBeUndefined()
+      await h.clock.flush()
+      if (mode === 'MCP disconnect' || mode === 'Slack disconnect') {
+        expect(heldRead).toBe(true)
+        if (mode === 'MCP disconnect') h.p().connected = false
+        else { await conn.manager.stop('alpha'); expect(conn.clientFor('alpha')).toBeUndefined() }
+        late.resolve()
+      }
+      h.p().row.state = 'waiting'
+      await h.clock.advance(DELIVERY_ROW_POLL_MS)
+      await stopping
+      const delivers = mode === 'SIGTERM' || mode === 'SIGINT' || mode === 'cancelled retry'
+      expect(settlingCalls).toBe(mode === 'runtime refusal' ? 0 : 1)
+      expect(h.keyCalls().map(c => c.params.text ?? c.params.key)).toEqual(delivers ? ['signal draft\n  exact final line', 'Enter'] : ['signal draft\n  exact final line'])
+      expect(h.calls.filter(c => c.key === 'empty')).toEqual(emptyCalls)
+      if (delivers) {
+        expect(h.calls.slice(offset).map(c => c.verb)).toEqual(['get', 'get', 'send-keys'])
+        expect(trace.indexOf('get')).toBeGreaterThan(trace.indexOf('synchronous-stops-done'))
+        expect(trace.indexOf('own-row-close')).toBeGreaterThan(trace.lastIndexOf('send-keys'))
+      } else if (mode !== 'MCP disconnect' && mode !== 'Slack disconnect') expect(h.calls).toHaveLength(offset)
+      else expect(h.calls.slice(offset).map(c => c.verb)).toEqual(['get'])
+      expect(trace.at(-1)).toBe(`exit:${exitCode}`)
+      expect(h.clock.now() - started).toBeLessThanOrEqual(TYPED_SHUTDOWN_SETTLE_MS)
+      expect(h.queue.openCount('alpha')).toBe(2)
+      expect(h.records().filter(r => ['delivered', 'refused', 'abandoned'].includes(r.kind))).toEqual([])
+      expect(h.clock.pending()).toEqual([])
+      expect(runWithOwnRowRecoveryScope('alpha', { owner: {}, goes: () => retryGoes }, () => ownRowRetryReadGoes('alpha'))).toBe(false)
+      expect(h.errors).toEqual([])
+    } finally {
+      late.resolve()
+      try { await h.clock.flush() }
+      finally {
+        controller.cancelAll()
+        try { await conn.manager.stopAll() }
+        finally {
+          try {
+            const slack = conn.stub(conn.p('alpha'))
+            assertNoLeak({ lines: conn.lines, results: conn.statuses,
+              slack: { calls: slack.calls, callLog: slack.callLog, identity: slack.identity, activity: conn.slack.activity },
+              trace, calls: h.calls, events: h.events, errors: h.errors,
+            })
+          } finally { await h.cleanup() }
+        }
+      }
+    }
+  })
+})
+
+function uninstalledShutdownLatch(clock: ReturnType<typeof createFakeClock>, latch = createConflictLatch({ log() {} })) {
+  const episodes = createPersonaEpisodes({ clock, log() {}, sink() {} })
+  const service = buildLatchRecheck({ clock, latch,
+    episodes, appliedConfig: () => undefined, log() {}, serialize: async (_key, work) => work(),
+  })
+  return { latch, service, dispose() { service.stopAll(); episodes.close() } }
+}
+
+/** Execute main's actual installation statements so the fixture cannot omit
+ * the setter or conceal a change to the production startup order. */
+function latchStartupStatements() {
+  const tree = ts.createSourceFile('server.ts', SERVER_CODE, ts.ScriptTarget.Latest, true)
+  const main = tree.statements.find((node): node is ts.FunctionDeclaration => ts.isFunctionDeclaration(node) && node.name?.text === 'main')!
+  const names = ['buildLatchRecheck', 'bindLatchRecheck', 'setConflictLatch']
+  const statements = main.body!.statements.flatMap(statement => {
+    const calls = ts.isVariableStatement(statement) ? statement.declarationList.declarations.map(declaration => declaration.initializer)
+      : ts.isExpressionStatement(statement) ? [statement.expression] : []
+    return calls.flatMap(call => call && ts.isCallExpression(call) && ts.isIdentifier(call.expression) && names.includes(call.expression.text)
+      ? [{ name: call.expression.text, at: statement.getStart(tree), code: statement.getText(tree) }] : [])
+  })
+  expect(statements.map(statement => statement.name).sort()).toEqual([...names].sort())
+  return statements
+}
+
+function shutdownLatch(clock: ReturnType<typeof createFakeClock>, provisional?: (service: LatchRecheck) => void) {
+  setConflictLatch(undefined)
+  const latch = createConflictLatch({ log() {} }), episodes = createPersonaEpisodes({ clock, log() {}, sink() {} })
+  const service = expression<() => LatchRecheck>(`() => {
+    ${latchStartupStatements().map(statement => statement.code).join('\n')}
+    return ${constOf('buildLatchRecheck')};
+  }`, {
+    [constOf('createConflictLatch')]: latch,
+    buildLatchRecheck: (input: LatchRecheckInput) => {
+      if (provisional) provisional(buildLatchRecheck(input))
+      return buildLatchRecheck(input)
+    },
+    bindLatchRecheck, setConflictLatch,
+    SYSTEM_PERSONA_CONNECTION_CLOCK: clock, testTimers: { latchRecheckIntervalMs: LATCH_RECHECK_INTERVAL_MS },
+    personaLifecycle: { run: async <T,>(_key: string, work: () => T | Promise<T>) => work() },
+    personaConfig: undefined, noticeEpisodes: episodes, console: { error() {} },
+    deliveryQueueWake: { wake() {} }, canRelaunch: () => true, backoffIsAtCap: () => false,
+    RESTART_FAILURE_CAP: 1, forgetFailures() {},
+  })()
+  return { latch, service, dispose() { service.stopAll(); episodes.close(); setConflictLatch(undefined) } }
+}
+
+describe('b.63q complete shutdown with the real latch service and process read gate', () => {
+  test.each(['SIGTERM', 'SIGINT', 'runtime refusal'])('%s cancels ordinary reads before bounded delivery and fully closes afterward', async mode => {
+    openOwnRowReads()
+    let wiring!: ReturnType<typeof shutdownWiring>, h!: EngineHarness, up = true, readHeld = false
+    const release = Promise.withResolvers<void>(), trace: string[] = []
+    h = await makeEngineHarness({
+      isUp: key => wiring.inputs.isUp(key), isUpForShutdown: key => wiring.inputs.isUpForShutdown!(key),
+      isServingForShutdown: key => wiring.inputs.isServingForShutdown!(key), isConnected: key => wiring.inputs.isConnected(key),
+      call: async (_key, verb, client, run) => {
+        const result = await run(client)
+        if (wiring.isShuttingDown()) {
+          expect(trace).toContain('latch-stop')
+          expect(beginOwnRowRead('ordinary-during-ad-call').current()).toBe(false)
+          trace.push(String(verb))
+          if (verb === 'get') { readHeld = true; await release.promise }
+        }
+        return result
+      },
+    })
+    const latch = shutdownLatch(h.clock)
+    const oldRead = beginOwnRowRead('ordinary-before-shutdown')
+    const qualificationOwner = beginOwnRowRead('unrelated-qualification')
+    let cancelledAt: number | undefined, qualificationError: unknown, confirmations = 0
+    const qualifying = qualifyOwnRowRead({ state: 'pending', launch_started_at: null }, async () => {
+      confirmations++; return { state: 'waiting', launch_started_at: null }
+    }, { owner: 'unrelated-qualification', ownership: qualificationOwner, goes: () => true,
+      services: { clock: h.clock, effectiveWaitMs: () => TYPED_SHUTDOWN_SETTLE_MS * 10 },
+    }).catch(error => { qualificationError = error; cancelledAt = h.clock.now() })
+    let newOrdinary!: ReturnType<typeof beginOwnRowRead>, duringShutdown!: ReturnType<typeof beginShutdownOwnRowRead>
+    let stopAt: number | undefined, stopMode: Parameters<LatchRecheck['stopAll']>[0], settleCalls = 0, stopping: Promise<void> | undefined
+    const mcp = { cwd: h.root, connected: true, transport: { async close() { trace.push('mcp-close') } } }
+    wiring = shutdownWiring({
+      isPersonaUp: () => up, clientFor: () => ({}), getSessionByPersona: () => mcp,
+      bringUps: { cancelAll() { up = false } },
+      latchRecheckTimers: { stopAll(options: Parameters<LatchRecheck['stopAll']>[0]) {
+        stopMode = options; latch.service.stopAll(options); stopAt = h.clock.now(); trace.push('latch-stop')
+        newOrdinary = beginOwnRowRead('ordinary-after-latch-stop')
+        duringShutdown = beginShutdownOwnRowRead('shutdown-after-latch-stop')
+      } },
+      closeOwnRowReads() { closeOwnRowReads(); trace.push('full-read-close') },
+      httpServer: { stop() { trace.push('http-close') } },
+      getAllSessions: () => [mcp],
+      deliveryEngines: { ...h.engine,
+        settleForShutdown() { settleCalls++; return h.engine.settleForShutdown() },
+        async stop() { trace.push('engine-stop'); await h.engine.stop() },
+      },
+      deliveryClients: { async close() { trace.push('clients-close') } },
+      process: { exit: (code: number) => { trace.push(`exit:${code}`) } },
+    })
+    try {
+      await h.accept('full shutdown draft'); await h.tick(); h.p().autoReceipt = false
+      expect(oldRead.current()).toBe(true)
+      const offset = h.calls.length, started = h.clock.now(), signal = mode !== 'runtime refusal'
+      const reason = signal ? `received ${mode}` : 'the runtime version re-check refused the agent-director binary (see startup-errors.log)'
+      const exitCode = signal ? 0 : AD_VERSION_RECHECK_STOP_EXIT_CODE
+      stopping = wiring.run(reason, exitCode)
+      const atSynchronousStop = { old: oldRead.current(), qualification: qualificationOwner.current(), ordinary: newOrdinary.current(), shutdown: duringShutdown.current() }
+      await h.clock.flush()
+      expect(atSynchronousStop.old).toBe(false)
+      expect(qualificationError).toBeInstanceOf(OwnRowSettleCancelled)
+      await qualifying
+      if (signal) await h.clock.advance(ENTER_DELAY_MS)
+      // Capture the server while its real candidate read is unresolved.
+      const whileWaiting = { held: readHeld, ordinary: beginOwnRowRead('while-server-awaits').current(),
+        shutdown: duringShutdown.current(), mcp: mcp.connected, trace: [...trace] }
+      release.resolve(); await h.clock.flush(); await stopping
+      expect(h.keyCalls().map(c => c.params.text ?? c.params.key)).toEqual(signal ? ['full shutdown draft', 'Enter'] : ['full shutdown draft'])
+      expect(h.calls.slice(offset).map(c => c.verb)).toEqual(signal ? ['get', 'send-keys'] : [])
+      expect(stopMode).toEqual({ allowShutdownDelivery: signal })
+      expect(settleCalls).toBe(signal ? 1 : 0)
+      expect(atSynchronousStop).toEqual({ old: false, qualification: false, ordinary: false, shutdown: signal })
+      expect(stopAt).toBe(started)
+      expect(cancelledAt).toBe(started)
+      expect(qualificationError).toBeInstanceOf(OwnRowSettleCancelled)
+      expect(confirmations).toBe(0)
+      if (signal) {
+        expect(whileWaiting).toMatchObject({ held: true, ordinary: false, shutdown: true, mcp: true })
+        expect(whileWaiting.trace).not.toContain('full-read-close')
+        expect(whileWaiting.trace).not.toContain('engine-stop')
+        expect(trace.indexOf('full-read-close')).toBeGreaterThan(trace.indexOf('send-keys'))
+      }
+      for (const close of ['http-close', 'engine-stop', 'clients-close', 'mcp-close']) expect(trace.indexOf(close)).toBeGreaterThan(trace.indexOf('full-read-close'))
+      expect(beginOwnRowRead('after-full-close').current()).toBe(false)
+      expect(beginShutdownOwnRowRead('after-full-close').current()).toBe(false)
+      expect(mcp.connected).toBe(false)
+      expect(trace.at(-1)).toBe(`exit:${exitCode}`)
+      openOwnRowReads()
+      for (const token of [oldRead, qualificationOwner, newOrdinary, duringShutdown]) expect(token.current()).toBe(false)
+      expect(h.queue.openCount('alpha')).toBe(1)
+      expect(h.records().filter(r => ['delivered', 'abandoned', 'refused'].includes(r.kind))).toEqual([])
+      expect(h.clock.pending()).toEqual([])
+      assertNoLeak(trace)
+    } finally {
+      release.resolve(); closeOwnRowReads(); await h.clock.advance(TYPED_SHUTDOWN_SETTLE_MS)
+      await stopping; await qualifying; latch.dispose(); await h.cleanup(); openOwnRowReads()
+    }
+  })
+
+  test.each([undefined, { allowShutdownDelivery: false }])('default/false latch stop fully closes both admissions: %j', options => {
+    openOwnRowReads()
+    const latch = shutdownLatch(createFakeClock()), old = beginOwnRowRead('before-default-stop')
+    try {
+      latch.service.stopAll(options)
+      expect(old.current()).toBe(false)
+      expect(beginOwnRowRead('ordinary-after-default-stop').current()).toBe(false)
+      expect(beginShutdownOwnRowRead('shutdown-after-default-stop').current()).toBe(false)
+      openOwnRowReads(); expect(old.current()).toBe(false)
+    } finally { latch.dispose(); closeOwnRowReads(); openOwnRowReads() }
+  })
+
+  test('default stop after quiescence closes reads, but a stale service cannot close its replacement', () => {
+    openOwnRowReads()
+    const first = uninstalledShutdownLatch(createFakeClock())
+    let stale: ReturnType<typeof uninstalledShutdownLatch> | undefined, replacement: ReturnType<typeof uninstalledShutdownLatch> | undefined
+    try {
+      first.service.stopAll({ allowShutdownDelivery: true })
+      const shutdown = beginShutdownOwnRowRead('signal-read')
+      expect(shutdown.current()).toBe(true)
+      first.service.stopAll()
+      expect(shutdown.current()).toBe(false)
+      expect(beginShutdownOwnRowRead('after-repeated-stop').current()).toBe(false)
+      openOwnRowReads(); expect(shutdown.current()).toBe(false)
+      stale = uninstalledShutdownLatch(createFakeClock())
+      stale.service.stopAll({ allowShutdownDelivery: true })
+      openOwnRowReads()
+      replacement = uninstalledShutdownLatch(createFakeClock())
+      const ordinary = beginOwnRowRead('replacement-normal'), fresh = beginShutdownOwnRowRead('replacement-shutdown')
+      stale.service.stopAll()
+      expect(ordinary.current()).toBe(true)
+      expect(fresh.current()).toBe(true)
+      replacement.service.stopAll()
+      expect(ordinary.current()).toBe(false)
+      expect(fresh.current()).toBe(false)
+    } finally { first.dispose(); stale?.dispose(); replacement?.dispose(); closeOwnRowReads(); openOwnRowReads() }
+  })
+})
+
+describe('b.63q CR3 production latch installation', () => {
+  test('CR3 source order installs before building and binding the read service', () => {
+    const steps = latchStartupStatements(), build = steps.find(step => step.name === 'buildLatchRecheck')!, bind = steps.find(step => step.name === 'bindLatchRecheck')!
+    expect(steps.map(step => step.name)).toEqual(['setConflictLatch', 'buildLatchRecheck', 'bindLatchRecheck'])
+    expect(bind.at).toBeGreaterThan(build.at)
+    expect(onlyCallArgs('setConflictLatch')).toEqual([constOf('createConflictLatch')])
+    for (const step of steps) {
+      expect(atMainTopLevel(SERVER_CODE, step.at)).toBe(true)
+      for (const start of latchStartPass()) expect(step.at).toBeLessThan(start)
+    }
+    expect(indicesOf(/\bawait\b/g, SERVER_CODE.slice(steps[0]!.at, steps.at(-1)!.at))).toEqual([])
+  })
+
+  test('production-installed service signal stop followed by default stop closes both read paths', () => {
+    const latch = shutdownLatch(createFakeClock()), old = beginOwnRowRead('installed-service-old')
+    try {
+      latch.service.stopAll({ allowShutdownDelivery: true })
+      const refused = beginOwnRowRead('ordinary-during-signal'), worker = beginShutdownOwnRowRead('signal-worker')
+      expect(old.current()).toBe(false)
+      expect(refused.current()).toBe(false)
+      expect(worker.current()).toBe(true)
+      latch.service.stopAll()
+      expect(worker.current()).toBe(false)
+      expect(beginOwnRowRead('ordinary-after-default').current()).toBe(false)
+      expect(beginShutdownOwnRowRead('shutdown-after-default').current()).toBe(false)
+      openOwnRowReads()
+      for (const token of [old, refused, worker]) expect(token.current()).toBe(false)
+    } finally { latch.dispose(); closeOwnRowReads(); openOwnRowReads() }
+  })
+
+  test.each(['same latch setter', 'undefined reset', 'direct open'])('%s after successful startup cannot restore the retired service', boundary => {
+    const latch = shutdownLatch(createFakeClock())
+    try {
+      latch.service.stopAll({ allowShutdownDelivery: true })
+      if (boundary === 'same latch setter') setConflictLatch(latch.latch)
+      else if (boundary === 'undefined reset') setConflictLatch(undefined)
+      else openOwnRowReads()
+      const fresh = beginOwnRowRead('new-composition')
+      latch.service.stopAll()
+      expect(fresh.current()).toBe(true)
+      expect(beginOwnRowRead('new-composition-next').current()).toBe(true)
+    } finally { latch.dispose(); closeOwnRowReads(); openOwnRowReads() }
+  })
+
+  test.each(['direct open', 'undefined reset', 'signal stopped'])('%s before a pending installation cannot restore the retired service', boundary => {
+    setConflictLatch(undefined)
+    const latch = uninstalledShutdownLatch(createFakeClock())
+    try {
+      if (boundary === 'direct open') openOwnRowReads()
+      else if (boundary === 'undefined reset') setConflictLatch(undefined)
+      else latch.service.stopAll({ allowShutdownDelivery: true })
+      bindLatchRecheck(latch.latch, latch.service)
+      setConflictLatch(latch.latch)
+      const fresh = beginOwnRowRead('after-retired-service-install')
+      latch.service.stopAll()
+      expect(fresh.current()).toBe(true)
+      expect(beginOwnRowRead('after-retired-service-next').current()).toBe(true)
+    } finally { latch.dispose(); setConflictLatch(undefined); closeOwnRowReads(); openOwnRowReads() }
+  })
+
+  test('only the current matching service binds when two provisional services share a latch', () => {
+    let retired!: LatchRecheck
+    const current = shutdownLatch(createFakeClock(), service => { retired = service })
+    try {
+      retired.stopAll({ allowShutdownDelivery: true })
+      expect(beginOwnRowRead('ordinary-before-current-stop').current()).toBe(true)
+      current.service.stopAll({ allowShutdownDelivery: true })
+      const worker = beginShutdownOwnRowRead('current-service-worker')
+      expect(beginOwnRowRead('ordinary-after-current-stop').current()).toBe(false)
+      expect(worker.current()).toBe(true)
+      retired.stopAll()
+      expect(worker.current()).toBe(true)
+      current.service.stopAll()
+      expect(worker.current()).toBe(false)
+      expect(beginShutdownOwnRowRead('after-current-default-stop').current()).toBe(false)
+    } finally { retired.stopAll(); current.dispose(); closeOwnRowReads(); openOwnRowReads() }
+  })
+
+  test('a service built after latch installation cannot regain authority on a later matching setter', () => {
+    setConflictLatch(undefined)
+    const latch = createConflictLatch({ log() {} })
+    setConflictLatch(latch)
+    const service = uninstalledShutdownLatch(createFakeClock(), latch)
+    try {
+      bindLatchRecheck(latch, service.service)
+      setConflictLatch(latch)
+      const fresh = beginOwnRowRead('later-installation')
+      service.service.stopAll({ allowShutdownDelivery: true })
+      expect(fresh.current()).toBe(true)
+      expect(beginOwnRowRead('later-installation-next').current()).toBe(true)
+    } finally { service.dispose(); setConflictLatch(undefined); closeOwnRowReads(); openOwnRowReads() }
+  })
+
+  test.each(['direct open', 'nested matching setter'])('CR5 cancellation callback %s cannot restore older service authority', boundary => {
+    setConflictLatch(undefined)
+    const service = uninstalledShutdownLatch(createFakeClock()), old = beginOwnRowRead({})
+    let fresh: ReturnType<typeof beginOwnRowRead> | undefined, callbacks = 0
+    const detach = onOwnRowReadCancelled(old, () => {
+      callbacks++
+      if (boundary === 'direct open') openOwnRowReads()
+      else setConflictLatch(service.latch)
+      fresh = beginOwnRowRead('nested-composition')
+    })
+    try {
+      setConflictLatch(service.latch)
+      expect(callbacks).toBe(1)
+      expect(old.current()).toBe(false)
+      expect(fresh?.current()).toBe(true)
+      service.service.stopAll()
+      expect(fresh?.current()).toBe(true)
+      service.service.stopAll({ allowShutdownDelivery: true })
+      expect(fresh?.current()).toBe(true)
+      expect(beginOwnRowRead('nested-composition-next').current()).toBe(true)
+    } finally { detach(); service.dispose(); setConflictLatch(undefined); closeOwnRowReads(); openOwnRowReads() }
+  })
+})
+
+describe('b.63q CR2 service lifetime', () => {
+  test('a stale deferred close stays inert after the replacement service quiesces', () => {
+    openOwnRowReads()
+    const a = uninstalledShutdownLatch(createFakeClock())
+    let b: ReturnType<typeof uninstalledShutdownLatch> | undefined
+    try {
+      a.service.stopAll({ allowShutdownDelivery: true })
+      b = uninstalledShutdownLatch(createFakeClock())
+      a.service.stopAll() // Inert now must also mean inert after B's stop.
+      expect(beginShutdownOwnRowRead('before-b-quiesces').current()).toBe(true)
+      b.service.stopAll({ allowShutdownDelivery: true })
+      const active = beginShutdownOwnRowRead('newer-service-worker')
+      expect(active.current()).toBe(true)
+      a.service.stopAll()
+      expect(active.current()).toBe(true)
+      expect(beginShutdownOwnRowRead('newer-service-next').current()).toBe(true)
+      expect(beginOwnRowRead('ordinary-still-refused').current()).toBe(false)
+    } finally { a.dispose(); b?.dispose(); setConflictLatch(undefined); closeOwnRowReads(); openOwnRowReads() }
+  })
+
+  const reopen = ['setConflictLatch reset', 'direct open'] as const
+  const histories = ['after signal stop', 'first default stop', 'first signal stop'] as const
+  test.each(reopen.flatMap(boundary => histories.map(history => [boundary, history] as const)))('%s fences an old service\'s %s', (boundary, history) => {
+    openOwnRowReads()
+    const a = uninstalledShutdownLatch(createFakeClock())
+    try {
+      if (history === 'after signal stop') a.service.stopAll({ allowShutdownDelivery: true })
+      if (boundary === 'setConflictLatch reset') setConflictLatch(undefined)
+      else openOwnRowReads()
+      const active = beginOwnRowRead('new-composition')
+      expect(active.current()).toBe(true)
+      if (history === 'first signal stop') a.service.stopAll({ allowShutdownDelivery: true })
+      else a.service.stopAll()
+      expect(active.current()).toBe(true)
+      expect(beginOwnRowRead('new-composition-next').current()).toBe(true)
+      expect(beginShutdownOwnRowRead('new-composition-shutdown').current()).toBe(true)
+    } finally { a.dispose(); setConflictLatch(undefined); closeOwnRowReads(); openOwnRowReads() }
+  })
+
+  test('reopening without a close permanently revokes a current shutdown token', () => {
+    openOwnRowReads()
+    const a = uninstalledShutdownLatch(createFakeClock())
+    let b: ReturnType<typeof uninstalledShutdownLatch> | undefined
+    try {
+      a.service.stopAll({ allowShutdownDelivery: true })
+      const old = beginShutdownOwnRowRead('reused-key')
+      expect(old.current()).toBe(true)
+      openOwnRowReads() // No intervening full close may supply cancellation.
+      expect(old.current()).toBe(false)
+      expect(beginOwnRowRead('reused-key').current()).toBe(true)
+      b = uninstalledShutdownLatch(createFakeClock())
+      b.service.stopAll({ allowShutdownDelivery: true })
+      expect(old.current()).toBe(false)
+      expect(beginShutdownOwnRowRead('reused-key').current()).toBe(true)
+    } finally { a.dispose(); b?.dispose(); setConflictLatch(undefined); closeOwnRowReads(); openOwnRowReads() }
+  })
+
+  test('opening a composition cancels ordinary qualification immediately at clock zero', async () => {
+    openOwnRowReads()
+    const clock = createFakeClock(), old = beginOwnRowRead('ordinary-qualification')
+    let cancelledAt: number | undefined, failure: unknown, confirmations = 0
+    const pending = qualifyOwnRowRead({ state: 'pending', launch_started_at: null }, async () => {
+      confirmations++; return { state: 'waiting', launch_started_at: null }
+    }, { owner: 'ordinary-qualification', ownership: old, goes: () => true,
+      services: { clock, effectiveWaitMs: () => TYPED_SHUTDOWN_SETTLE_MS * 10 },
+    }).catch(error => { cancelledAt = clock.now(); failure = error })
+    try {
+      expect(clock.pendingCount()).toBe(1)
+      openOwnRowReads(); await clock.flush()
+      expect(cancelledAt).toBe(0)
+      expect(failure).toBeInstanceOf(OwnRowSettleCancelled)
+      expect(old.current()).toBe(false)
+      expect(confirmations).toBe(0)
+      expect(clock.now()).toBe(0)
+      expect(clock.pending()).toEqual([])
+      expect(beginOwnRowRead('new-composition-reader').current()).toBe(true)
+      await pending
+    } finally { closeOwnRowReads(); await clock.flush(); await pending; openOwnRowReads() }
+  })
+})
 
 function serverInitializer(name: string): string {
   const tree = ts.createSourceFile('server.ts', SERVER_CODE, ts.ScriptTarget.Latest, true)
@@ -4169,7 +4757,7 @@ describe('main() builds the latch re-check once, through the session manager\'s 
   const HOLD_ACTIVE: keyof typeof RestartModule = 'holdRestartActive'
   const ADD_SET: keyof ConflictLatch = 'addSetObserver'
   const ADD_FORGET: keyof ConflictLatch = 'addForgetObserver'
-  const STOP_ALL: keyof LatchRecheckController = 'stopAll'
+  const STOP_ALL: keyof LatchRecheck = 'stopAll'
   const STOP: keyof LatchRecheckController = 'stop'
   const ARM: keyof LatchRecheckController = 'arm'
   const CLOCK: keyof LatchRecheckInput = 'clock'
@@ -4181,9 +4769,16 @@ describe('main() builds the latch re-check once, through the session manager\'s 
   const IS_AT_CAP: keyof LatchRecheckInput = 'isAtCap'
   const RESET_RESTART_FAILURES: keyof LatchRecheckInput = 'resetRestartFailures'
 
-  /** The module-scope holder shutdown() stops: the one `let <name>: LatchRecheckController | undefined`, outside main(). */
+  /** The one module-scope service holder owns process read admission too. */
   function holder(): string {
-    const decls = [...SERVER_CODE.matchAll(/^let\s+(\w+)\s*:\s*LatchRecheckController\s*\|\s*undefined\s*$/gm)]
+    const decls = [...SERVER_CODE.matchAll(/^let\s+(\w+)\s*:\s*LatchRecheck\s*\|\s*undefined\s*$/gm)]
+    const tree = ts.createSourceFile('server.ts', SERVER_CODE, ts.ScriptTarget.Latest, true)
+    const imports = tree.statements.filter(ts.isImportDeclaration).flatMap(node => {
+      const names = node.importClause?.namedBindings
+      return names && ts.isNamedImports(names) && ts.isStringLiteral(node.moduleSpecifier)
+        ? names.elements.filter(spec => spec.name.text === 'LatchRecheck').map(spec => ({ source: (node.moduleSpecifier as ts.StringLiteral).text, typeOnly: spec.isTypeOnly || node.importClause!.isTypeOnly })) : []
+    })
+    expect(imports).toEqual([{ source: './session-manager.ts', typeOnly: true }])
     expect(decls).toHaveLength(1)
     expect(insideMain(decls[0]!.index!)).toBe(false)
     declaredOnce(decls[0]![1]!)
@@ -4285,13 +4880,17 @@ describe('main() builds the latch re-check once, through the session manager\'s 
     expect(indicesOf(new RegExp(`(?<![\\w.$])${name}\\b`, 'g'), SERVER_CODE)).toHaveLength(3)
   })
 
-  test('shutdown() stops every re-check timer exactly once, through the holder, with no argument, after the shutting-down flag is raised, before it first yields and before closeClient(); nothing else in server.ts stops, or arms, a re-check timer', () => {
+  test('shutdown() stops every re-check timer once with signal-only delivery admission, before its first yield and client close; other reasons fully close reads', () => {
     const [start, end] = shutdownBody(SERVER_CODE)
     const inShutdown = (offset: number) => offset > start && offset < end
     const name = holder()
-    const stops = indicesOf(new RegExp(`(?<![\\w.$])${name}\\s*\\?\\.\\s*${STOP_ALL}\\s*\\(\\s*\\)`, 'g'), SERVER_CODE)
+    const stops = indicesOf(new RegExp(`(?<![\\w.$])${name}\\s*\\?\\.\\s*${STOP_ALL}\\s*\\(`, 'g'), SERVER_CODE)
     expect(stops).toHaveLength(1)
     const at = stops[0]!
+    const args = splitTopLevel(callArguments(SERVER_CODE, at))
+    expect(args).toEqual(["{ allowShutdownDelivery: reason === 'received SIGTERM' || reason === 'received SIGINT' }"])
+    const mode = expression<(reason: string) => { allowShutdownDelivery: boolean }>(`reason => (${args[0]})`, {})
+    for (const reason of ['received SIGTERM', 'received SIGINT', 'runtime-version refusal', 'other shutdown']) expect(mode(reason)).toEqual({ allowShutdownDelivery: reason === 'received SIGTERM' || reason === 'received SIGINT' })
     expect(inShutdown(at)).toBe(true)
     const recheck = constOf(RECHECK_BUILDER)
     expect(indicesOf(new RegExp(`\\b(?:${name}|${recheck})\\s*[?!]?\\.\\s*(?:${STOP_ALL}|${STOP}|${ARM})\\s*\\(`, 'g'), SERVER_CODE)).toEqual([at])
@@ -5516,6 +6115,8 @@ describe('server.ts refuses service to a persona that is not up', () => {
       expect(binding.get(name)).toBe(name)
       expect(importSource(SERVER_CODE, name)).toBe(name === 'cancelRestartTimer' ? './restart.ts' : './registry.ts')
     }
+    expect(binding.get('requestResumeConnectionRead')).toBe('requestResumeConnectionRead')
+    expect(importSource(SERVER_CODE, 'requestResumeConnectionRead')).toBe('./session-manager.ts')
   })
 
   test('fetch routes every existing session ID before capturing identity, and unknown IDs return the exact 404 without creating a session', async () => {
@@ -5684,6 +6285,7 @@ describe('server.ts refuses service to a persona that is not up', () => {
       const effects: string[] = [], cleanup: string[] = []
       const registrations: Parameters<HandleInitializedDeps['registerSession']>[] = []
       const cancellations: Parameters<NonNullable<HandleInitializedDeps['cancelRestartTimer']>>[] = []
+      const resumeReads: Parameters<NonNullable<HandleInitializedDeps['requestResumeConnectionRead']>>[] = []
       const rootsCalls: unknown[] = [], admissionCalls: unknown[][] = []
       const closeEntered = Promise.withResolvers<void>(), closeRelease = Promise.withResolvers<void>()
       releases.push(() => closeRelease.resolve())
@@ -5749,6 +6351,7 @@ describe('server.ts refuses service to a persona that is not up', () => {
         forgetNotConnectedEpisode: () => { effects.push('forget') },
         registerMcpSessionId: (...args) => { effects.push('http-index'); initializationRegistry.registerMcpSessionId(...args) },
         cancelRestartTimer: (...args) => { effects.push('cancel'); cancellations.push(args); return false },
+        requestResumeConnectionRead: (...args) => { effects.push('resume-read'); resumeReads.push(args) },
         completePendingSessionMapping: (...args) => { effects.push('complete'); return initializationRegistry.completePendingSessionMapping(...args) },
         refusePendingSessionMapping: entry => {
           expect(entry).toBe(pending)
@@ -5767,7 +6370,7 @@ describe('server.ts refuses service to a persona that is not up', () => {
         work.push(result)
         return result
       }
-      return { config, persona: persona!, neighbour: neighbour!, lives, retiring, effects, cleanup, registrations,
+      return { config, persona: persona!, neighbour: neighbour!, lives, retiring, effects, cleanup, registrations, resumeReads,
         cancellations, rootsCalls, admissionCalls, existing, pending, stub, transport, server, deps,
         closeEntered: closeEntered.promise, releaseClose: () => closeRelease.resolve(), settled: () => settled, start }
     }
@@ -5889,7 +6492,10 @@ describe('server.ts refuses service to a persona that is not up', () => {
     test('a successful guard carries exactly the matched incarnation through registration, HTTP index, cancellation and completion, without refusal or close', async () => {
       const h = fixture()
       expect(await h.start()).toBeUndefined()
-      expect(h.effects).toEqual(['register', 'forget', 'http-index', 'cancel', 'complete'])
+      expect(h.effects).toEqual(['register', 'forget', 'http-index', 'cancel', 'complete', 'resume-read'])
+      expect(h.resumeReads).toHaveLength(1)
+      expect(h.resumeReads[0]![0]).toBe(h.persona.key)
+      expect(h.resumeReads[0]![1]!()).toBe(true)
       expect(h.registrations).toEqual([[h.persona.working_directory, h.persona.key, h.pending.pendingId, undefined, h.lives.get(h.persona.key)]])
       expect(h.cancellations).toEqual([[h.persona.key, { reason: 'session-connected' }]])
       expect(h.admissionCalls).toEqual([[{ kind: 'roots', rootsPath: h.persona.working_directory }, h.config.personas]])
@@ -5902,6 +6508,29 @@ describe('server.ts refuses service to a persona that is not up', () => {
       expect(initializationRegistry.resolveTransportForRequest(new Request('http://localhost/mcp', {
         headers: { 'mcp-session-id': h.pending.pendingId },
       }))).toBe(h.stub)
+    })
+
+    test.each(['shutdown', 'replaced', 'retiring'] as const)('the requested resume read loses its authority when the persona is %s', async change => {
+      const h = fixture()
+      await h.start()
+      const current = h.resumeReads[0]![1]!
+      expect(current()).toBe(true)
+      if (change === 'shutdown') h.deps.isShuttingDown = () => true
+      else if (change === 'replaced') h.lives.set(h.persona.key, 'new-incarnation')
+      else h.retiring.add(h.persona.key)
+      expect(current()).toBe(false)
+    })
+
+    test('a failed resume-observation request cannot undo a completed mapping', async () => {
+      const h = fixture()
+      const failure = new Error(sentinelInMessage('observation failed'))
+      h.deps.requestResumeConnectionRead = () => { throw failure }
+      expect(await h.start()).toBeUndefined()
+      expect(initializationRegistry.getSessionByPersona(h.persona.key)).toBe(h.stub)
+      expect(h.stub.connected).toBe(true)
+      expect(h.cleanup).toEqual([])
+      expect(logs).toContainEqual([resumeObservationRequestFailedLine(h.persona.key, describeThrownValue(failure))])
+      assertNoLeak(logs)
     })
 
     test('an entry absent before initialization performs no admission, promotion, cancellation or close', async () => {

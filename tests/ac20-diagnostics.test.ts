@@ -211,7 +211,7 @@ describe('scenario and original oracle wiring', () => {
     try {
       const functionText = shell.slice(shell.indexOf('real_ac20_diagnostic_readback()'), shell.indexOf('real_ac20_diagnostics_report()'))
       const script = `set -eu\nREAL_AGENT_AC20_DIAGNOSTICS=decision21c\nAC20_DIAGNOSTIC_HELPER=helper\nAC20_DIAGNOSTIC_DIR=owned\nSLACK_STATE_DIR=state\nREAL_KEY=persona\nSCENARIO_AD_SHIM_LOG=shim\n_scenario_now_ms() { printf 'clock\\n' >&2; printf '123456'; }\nbun() { printf 'bun:%s:%s:%s\\n' "$2" "$4" "$AI_CRITERION"; return ${exit}; }\nfail() { printf 'fixed-failure\\n'; exit 1; }\nai_readback() { printf 'original-oracle:%s:%s\\n' "$1" "$2"; }\n${functionText}\nreal_ac20_diagnostic_readback expected.json 2\n`
-      const result = spawnSync('bash', ['-c', script], { env: hostSafeChildEnv(home, { tools: ['bash'] }), encoding: 'utf8', timeout: 5000 })
+      const result = spawnSync('bash', ['-c', 'real_wait_delivery() { [[ "$1" == "$REAL_KEY" && "$2" == 2 && "$3" == -- ]]; shift 3; "$@"; }\n' + script], { env: hostSafeChildEnv(home, { tools: ['bash'] }), encoding: 'utf8', timeout: 5000 })
       safe([result.stdout, result.stderr]); expect(result.status).toBe(exit === 0 ? 0 : 1); expect(result.stderr).toBe('clock\n')
       expect(result.stdout).toBe(`bun:wait:123456:20\n${exit === 0 ? 'original-oracle:expected.json:2' : 'fixed-failure'}\n`)
     } finally { rmSync(home, { recursive: true, force: true }) }
@@ -428,7 +428,10 @@ test('removing diagnostic additions preserves the approved AD-state-only scenari
   // Reversing only that hunk restores the prior approved SHA-256
   // 9dd759afdd66a44f7a0b6dfcfb74e5f2309221cbaa2a7e49cef0577f36b9010b;
   // the proof's arguments, prompts, inputs and every other wait are unchanged.
-  expect(createHash('sha256').update(scenario.replace(caseGate, '').replace(waitGate, '')).digest('hex')).toBe('cb67a884f347163bee7e89593cc3c1cdbadb34f660c7970272486afe28a053e5')
+  // b.uqu Run 2: only final record scheduling/retry-status forwarding changes
+  // from cb67a884; corpus and AC15 records use the existing bounded delivery
+  // wait. All prompts, inputs and strict settled-evidence predicates remain.
+  expect(createHash('sha256').update(scenario.replace(caseGate, '').replace(waitGate, '')).digest('hex')).toBe('ccdd0e8f8830afc07d85ed5e0f43fddeb325c8b0d3199da2f210c161b28ef2c4')
 })
 
 function procStat(pid: number, state = 'S', started = '111', comm = 'native ) spaced') {

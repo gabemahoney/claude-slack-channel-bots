@@ -275,7 +275,7 @@ describe('exact matching and agent schema', () => {
 
 describe('receipt reader', () => {
   // The snapshot reader retains the original whole-queue algorithm. Compare
-  // every observation, including all records, availability and current size.
+  // every observation, including candidate detail, records, availability and size.
   function equivalentReaders(h: Awaited<ReturnType<typeof fixture>>, agent: SupportedAgent) {
     const incremental = createQueueDeliveryReceiptReader(h.queue, 'alpha')
     return {
@@ -366,6 +366,242 @@ describe('receipt reader', () => {
     expect(readers.read(1, h.row, { profile: first }).receipt).toBeUndefined()
     expect(readers.read(1, h.row, { profile: other }).receipt?.uuid).toBe('second-schema')
     expect(readers.read(1, h.row, { profile: first }).receipt).toBeUndefined()
+  })
+
+  describe('b.ehq candidate completeness', () => {
+    const beforeSend = '1969-12-31T23:59:59Z', boundary = '1970-01-01T00:00:00Z'
+    const failures = [
+      ['missing', ['missing']], ['io', ['io']], ['nonregular', ['io']], ['short-read', ['io']],
+      ['malformed', ['malformed']], ['unfinished', ['unfinished']], ['both', ['malformed', 'unfinished']],
+    ] as const
+    function damage(path: string, failure: string) {
+      if (failure === 'missing') return
+      if (failure === 'nonregular') { fs.mkdirSync(path); return }
+      fs.writeFileSync(path, failure === 'malformed' ? 'broken JSON\n'
+        : failure === 'unfinished' ? '{"unfinished":true}'
+        : failure === 'both' ? 'broken JSON\n{"unfinished":true}' : '{}\n')
+    }
+    function readerFor(path: string, failure: string, failing = () => true) {
+      return createDeliveryReceiptReader({ fs: { ...fs,
+        openSync: ((...args: any[]) => {
+          if (args[0] === path && failure === 'io' && failing()) throw Object.assign(new Error('fixture access failure'), { code: 'EACCES' })
+          return (fs.openSync as any)(...args)
+        }) as typeof fs.openSync,
+        // Only the damaged file is nonempty in short-read cases.
+        readSync: (failure === 'short-read' ? () => 0 : fs.readSync) as typeof fs.readSync,
+      } })
+    }
+
+    test.each(([
+      ['ENOENT', false, undefined], ['ENOENT', false, beforeSend],
+      ['ENOTDIR', false, undefined], ['ENOTDIR', false, beforeSend],
+      ['ENOENT', true, undefined], ['ENOENT', true, beforeSend],
+      ['ENOTDIR', true, undefined], ['ENOTDIR', true, beforeSend],
+    ] as const).map(([code, cached, recorded_at]) => [
+      `${code} ${cached ? 'cached' : 'uncached'} ${recorded_at ? 'with archive time' : 'without archive time'}`, code, cached, recorded_at,
+    ] as const))('gone history %s never vetoes or supplies stale evidence', async (_label, code, cached, recorded_at) => {
+      const h = await fixture('claude', partialReceiptText), directory = join(h.root, 'history'), prior = join(directory, 'prior.jsonl')
+      fs.mkdirSync(directory)
+      const row = { ...h.row, prior_sessions: [{ jsonl_path: prior, recorded_at }] }
+      await h.send()
+      const full = promptEntry(h.text)
+      if (cached) {
+        writeTranscript(prior, [promptEntry(partialReceiptSuffix), full])
+        expect(h.reader.read(CLAUDE_PROFILE.deliveryTranscript, row, h.item(), 1).receipt).toMatchObject({ path: prior, uuid: full.uuid })
+      }
+      if (code === 'ENOTDIR') {
+        fs.renameSync(directory, join(h.root, 'archived'))
+        fs.writeFileSync(directory, 'parent is now a file')
+      } else if (cached) fs.unlinkSync(prior)
+      for (let lap = 0; lap < 2; lap++) {
+        const observed = h.reader.read(CLAUDE_PROFILE.deliveryTranscript, row, h.item(), 1)
+        expect(observed).toMatchObject({ complete: true, records: [], receipt: undefined, partialReceipt: undefined })
+        expect(observed).toMatchObject({ candidates: [
+          { path: h.path, origins: ['current', 'sent'], required: true, basis: 'current', reasons: [] },
+          { path: prior, origins: ['prior'], required: false, basis: 'history-gone', reasons: ['missing'] },
+        ] })
+      }
+      // An earlier observation is not a durable delivery credit, even if its
+      // now-gone record's UUID appears in a genuinely readable current file.
+      h.append(full)
+      expect(h.reader.read(CLAUDE_PROFILE.deliveryTranscript, row, h.item(), 1).receipt).toMatchObject({ path: h.path, uuid: full.uuid })
+    })
+
+    const archiveCases = [
+      ['older second', beforeSend, false, 'history-before-send'],
+      ['second ends at send', boundary, false, 'history-before-send'],
+      ['absent', undefined, true, 'history-unknown'],
+      ['invalid', 'not-a-time', true, 'history-unknown'],
+      ['post-send', '1970-01-01T00:00:02Z', true, 'history-after-send'],
+      ['same second', '1970-01-01T00:00:01Z', true, 'history-after-send'],
+    ] as const
+    test.each(archiveCases.flatMap(([label, recorded_at, required, basis]) => failures.filter(([failure]) => ['io', 'malformed', 'unfinished', 'both'].includes(failure))
+      .map(([failure, reasons]) => [`${label}: ${failure}`, recorded_at, required, basis, failure, reasons] as const)))(
+      'history %s', async (_label, recorded_at, required, basis, failure, reasons) => {
+        const h = await fixture(), prior = join(h.root, 'prior.jsonl')
+        await h.send()
+        damage(prior, failure)
+        let failing = true
+        const reader = readerFor(prior, failure, () => failing)
+        const row = { ...h.row, prior_sessions: [{ jsonl_path: prior, recorded_at }] }
+        const observed = reader.read(CLAUDE_PROFILE.deliveryTranscript, row, h.item(), 1)
+        expect(observed).toMatchObject({ complete: !required, receipt: undefined })
+        expect(observed).toMatchObject({ candidates: [
+          { path: h.path, origins: ['current', 'sent'], required: true, basis: 'current', reasons: [] },
+          { path: prior, origins: ['prior'], required, basis, reasons },
+        ] })
+        expect(observed.availability).toBe(failure === 'io' ? 'unreadable' : 'not-yet-written')
+        // Repair the same candidate without restarting the reader.
+        fs.writeFileSync(prior, '')
+        failing = false
+        expect(reader.read(CLAUDE_PROFILE.deliveryTranscript, row, h.item(), 1).complete).toBe(true)
+      })
+
+    test.each(['current', 'recorded-send'] as const)('ENOTDIR on required %s remains missing and incomplete', async role => {
+      const h = await fixture(), path = join(h.path, 'not-a-directory.jsonl')
+      await h.send(0, path)
+      const row = role === 'current' ? { ...h.row, jsonl_path: path } : h.row
+      const observed = h.reader.read(CLAUDE_PROFILE.deliveryTranscript, row, h.item(), 1)
+      expect(observed.complete).toBe(false)
+      expect(observed).toMatchObject({ candidates: expect.arrayContaining([
+        { path, origins: role === 'current' ? ['current', 'sent'] : ['sent'], required: true, basis: role, reasons: ['missing'] },
+      ]) })
+    })
+
+    test.each(['malformed', 'unfinished'] as const)('excluded %s history is still searched for full receipts', async failure => {
+      const h = await fixture(), prior = join(h.root, 'prior.jsonl'), full = { ...promptEntry(h.text), timestamp: 0, uuid: 'synthetic-excluded-history-receipt' }
+      await h.send()
+      writeTranscript(prior, [full])
+      fs.appendFileSync(prior, failure === 'malformed' ? 'broken JSON\n' : '{"unfinished":true}')
+      const row = { ...h.row, prior_sessions: [{ jsonl_path: prior, recorded_at: beforeSend }] }
+      const observed = h.reader.read(CLAUDE_PROFILE.deliveryTranscript, row, h.item(), 1)
+      expect(observed).toMatchObject({ complete: true, receipt: { path: prior, offset: 0, uuid: full.uuid, at: 0 } })
+      expect(observed).toMatchObject({ candidates: expect.arrayContaining([
+        { path: prior, origins: ['prior'], required: false, basis: 'history-before-send', reasons: [failure] },
+      ]) })
+    })
+
+    test.each((['current', 'recorded-send'] as const).flatMap(role => failures.map(failure => [role, ...failure] as const)))(
+      'required %s with %s stays incomplete (%j)', async (role, failure, reasons) => {
+        const h = await fixture(), path = role === 'current' ? h.path : join(h.root, 'sent.jsonl')
+        await h.send(0, role === 'current' ? h.path : path)
+        if (role === 'current') fs.unlinkSync(path)
+        damage(path, failure)
+        const observed = readerFor(path, failure).read(CLAUDE_PROFILE.deliveryTranscript, h.row, h.item(), 1)
+        expect(observed.complete).toBe(false)
+        expect(observed.receipt).toBeUndefined()
+        expect(observed).toMatchObject({ candidates: expect.arrayContaining([
+          { path, origins: role === 'current' ? ['current', 'sent'] : ['sent'], required: true, basis: role, reasons },
+        ]) })
+      })
+
+    test.each(['current', 'recorded-send'] as const)('%s wins over pre-send prior metadata on the same path', async role => {
+      const h = await fixture(), path = role === 'current' ? h.path : join(h.root, 'sent.jsonl')
+      await h.send(0, path)
+      damage(path, 'malformed')
+      const row = { ...h.row, prior_sessions: [{ jsonl_path: path, recorded_at: beforeSend }] }
+      const observed = h.reader.read(CLAUDE_PROFILE.deliveryTranscript, row, h.item(), 1)
+      expect(observed.complete).toBe(false)
+      expect(observed).toMatchObject({ candidates: expect.arrayContaining([
+        { path, origins: role === 'current' ? ['current', 'sent', 'prior'] : ['sent', 'prior'], required: true, basis: role, reasons: ['malformed'] },
+      ]) })
+    })
+
+    test.each([
+      ['new', '1970-01-01T00:00:02Z', 'history-after-send'],
+      ['invalid', 'not-a-time', 'history-unknown'], ['absent', undefined, 'history-unknown'],
+    ] as const)('duplicate history old + %s stays required in either entry order', async (_label, recorded_at, basis) => {
+      const h = await fixture(), prior = join(h.root, 'prior.jsonl')
+      await h.send(); damage(prior, 'unfinished')
+      const entries = [{ jsonl_path: prior, recorded_at: beforeSend }, { jsonl_path: prior, recorded_at }]
+      for (const prior_sessions of [entries, [...entries].reverse()]) {
+        const observed = h.reader.read(CLAUDE_PROFILE.deliveryTranscript, { ...h.row, prior_sessions }, h.item(), 1)
+        expect(observed.complete).toBe(false)
+        expect(observed).toMatchObject({ candidates: [expect.anything(),
+          { path: prior, origins: ['prior'], required: true, basis, reasons: ['unfinished'] },
+        ] })
+      }
+    })
+
+    test('all unrefused attempts remain required and history uses the earliest effective send', async () => {
+      const h = await fixture(), old = join(h.root, 'old-send.jsonl'), prior = join(h.root, 'prior.jsonl')
+      await h.queue.append('alpha', sentRecord(1, 1, 'text', { at: 1500, session_id: 'current', transcript_path: old }))
+      await h.queue.append('alpha', sentRecord(1, 2, 'retype', { at: 3500, session_id: 'current', transcript_path: h.path }))
+      damage(prior, 'unfinished')
+      const row = { ...h.row, prior_sessions: [
+        { jsonl_path: old, recorded_at: beforeSend }, { jsonl_path: prior, recorded_at: '1970-01-01T00:00:01Z' },
+      ] }
+      const read = () => h.reader.read(CLAUDE_PROFILE.deliveryTranscript, row, h.item(), 1)
+      expect(read().complete).toBe(false)
+      expect(read()).toMatchObject({ candidates: [
+        { path: h.path, origins: ['current', 'sent'], required: true, basis: 'current', reasons: [] },
+        { path: old, origins: ['sent', 'prior'], required: true, basis: 'recorded-send', reasons: ['missing'] },
+        { path: prior, origins: ['prior'], required: true, basis: 'history-after-send', reasons: ['unfinished'] },
+      ] })
+      fs.writeFileSync(prior, '')
+      expect(read().complete).toBe(false) // The older recorded path alone vetoes.
+      damage(prior, 'unfinished')
+      fs.writeFileSync(old, '')
+      expect(read().complete).toBe(false) // Intermediate history alone vetoes.
+      fs.unlinkSync(old)
+      // Refusal removes that attempt's requirement and moves the earliest
+      // effective send beyond the archive's whole represented second.
+      await h.queue.append('alpha', refusedRecord(1, 1, 4000))
+      expect(read()).toMatchObject({ complete: true, candidates: [expect.anything(),
+        { path: old, origins: ['prior'], required: false, basis: 'history-gone', reasons: ['missing'] },
+        { path: prior, origins: ['prior'], required: false, basis: 'history-before-send', reasons: ['unfinished'] },
+      ] })
+    })
+
+    test('a refused recorded path adds no candidate or missing-reference requirement', async () => {
+      const h = await fixture()
+      await h.send(0, join(h.root, 'refused.jsonl'))
+      await h.queue.append('alpha', refusedRecord(1, 1, 1500))
+      await h.send(0, '')
+      await h.queue.append('alpha', refusedRecord(1, 2, 1600))
+      await h.send()
+      expect(h.read()).toMatchObject({ complete: true, candidates: [
+        { path: h.path, origins: ['current', 'sent'], required: true, basis: 'current', reasons: [] },
+      ] })
+    })
+
+    test.each(['current', 'sent', 'both'] as const)('empty required %s reference is incomplete despite readable alternatives', async missing => {
+      const h = await fixture(), prior = join(h.root, 'prior.jsonl')
+      writeTranscript(prior, [])
+      await h.send(0, missing === 'sent' || missing === 'both' ? '' : h.path)
+      const row = { ...h.row, jsonl_path: missing === 'current' || missing === 'both' ? '' : h.path,
+        prior_sessions: [{ jsonl_path: prior, recorded_at: beforeSend }] }
+      const observed = h.reader.read(CLAUDE_PROFILE.deliveryTranscript, row, h.item(), 1)
+      expect(observed.complete).toBe(false)
+      expect(observed).toMatchObject({ candidates: expect.arrayContaining([
+        { path: '', origins: missing === 'both' ? ['current', 'sent'] : [missing], required: true,
+          basis: missing === 'sent' ? 'recorded-send' : 'current', reasons: ['missing'] },
+      ]) })
+    })
+
+    test.each(['claude', 'codex'] as const)('%s empty required files and snapshot/incremental candidate detail agree through repair, compaction and forget', async agent => {
+      const h = await fixture(agent), recorded = join(h.root, 'sent.jsonl'), prior = join(h.root, 'prior.jsonl')
+      fs.writeFileSync(recorded, '')
+      await h.send(0, recorded)
+      const row = { ...h.row, prior_sessions: [{ jsonl_path: prior, recorded_at: boundary }] }, readers = equivalentReaders(h, agent)
+      expect(readers.read(1, row)).toMatchObject({ complete: true, candidates: [
+        { path: h.path, origins: ['current'], required: true, basis: 'current', reasons: [] },
+        { path: recorded, origins: ['sent'], required: true, basis: 'recorded-send', reasons: [] },
+        { path: prior, origins: ['prior'], required: false, basis: 'history-gone', reasons: ['missing'] },
+      ] })
+      damage(prior, 'both')
+      expect(readers.read(1, row)).toMatchObject({ complete: true, candidates: expect.arrayContaining([
+        { path: prior, origins: ['prior'], required: false, basis: 'history-before-send', reasons: ['malformed', 'unfinished'] },
+      ]) })
+      damage(recorded, 'unfinished')
+      expect(readers.read(1, row).complete).toBe(false)
+      fs.writeFileSync(recorded, '')
+      expect(readers.read(1, row).complete).toBe(true)
+      await h.queue.compact('alpha')
+      readers.read(1, row)
+      readers.forget()
+      readers.read(1, row)
+    })
   })
 
   test.each([['claude', 'text'], ['codex', 'text'], ['claude', 'enter'], ['codex', 'enter']] as const)('%s %s incremental windows and credits match full reads across other items, compaction and forget', async (agent, sendKind) => {

@@ -21,13 +21,14 @@
  *      headers and `tests/ci-durations.tsv` (ci-run.ts's planner), measured
  *      times winning;
  *   4. submits ordinary candidate shards together, one scheduler job per
- *      shard, longest first across releases. Burst-driver shards run one at
- *      a time across every release and both roles: no next burst submission
- *      until the previous burst job has ended. Waits on submitted jobs with
+ *      shard, longest first across releases. Each role's selected timing
+ *      scripts run in one exclusive 5-CPU batch, test-1 first and ACK last.
+ *      One shared slot serializes batches across releases and roles,
+ *      including queued batches. Waits on submitted jobs with
  *      `jobsched wait --timeout 20m` at a time; a shard holding a burst-driver
  *      script of a tag that splits its driver's CPU (the manifest's
- *      `burst_driver`) gets that tag's burst CPUs and `--cgroups writable`,
- *      every other shard 2 CPUs and the default read-only cgroup;
+ *      `burst_driver`) also gets `--cgroups writable`. Ordinary shards
+ *      keep 2 CPUs and the default read-only cgroup;
  *   5. as soon as a release's candidate jobs have ended, reads each job's
  *      status, run.log (the only output the scheduler returns) and
  *      result.json (its OOM facts), checks each job is this gate's, and
@@ -35,7 +36,7 @@
  *   6. only when candidate scripts (never test-1) ran and failed: builds that
  *      release's reference context (an AD release, by default the host's) and
  *      submits just those scripts and their prerequisites, sharded the same
- *      way with the same global burst isolation, and judges when they end;
+ *      way with the same invocation timing slot, and judges when they end;
  *   7. writes each release's `verdict.json` (with the kit's revision and file
  *      hashes and each job's context hash), `report.md` (with the shard
  *      choice) and `measured-durations.tsv`, then the combined verdict.
@@ -62,7 +63,7 @@
 
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 
 import {
@@ -195,6 +196,10 @@ function subsetRoots(only: readonly string[], all: readonly Script[]): Script[] 
 /** ci-run's note prefix for the tag's table, which a note about the measured times names instead as `--durations`. */
 const TABLE_NOTE_PREFIX = `duration table ${DURATION_TABLE_PATH}`
 
+/** Timing isolation follows the workload, including tags without a driver split. */
+function isTimingScript(file: string): boolean { return isAckBurstScript(file) || isBurstDriverScript(file) }
+function isTimingShard(shard: Pick<PlannedShard, 'scripts'>): boolean { return shard.scripts.some(isTimingScript) }
+
 /**
  * Every script's estimate, keyed by file name: the tag's table, then the
  * measured times entry by entry; and both tables' notes (ignored lines, a
@@ -231,18 +236,22 @@ export function planShardsWithNotes(input: PlanInput): { plan: ShardPlan; notes:
   const run = withPrerequisites([test1, ...roots], all, check.prerequisites)
   const names = sortCanonical(run.map((script) => script.fileName))
   const units = schedulingUnits(run, check.prerequisites)
-  const isolated = units.filter(unit => unit.scripts.some(script => isAckBurstScript(script.fileName)))
-  if (isolated.some(unit => unit.scripts.length !== 1)) throw new Error('ad-gate: test-31 must have only test-1 as a prerequisite')
+  const isolated = units.filter(unit => unit.scripts.some(script => isTimingScript(script.fileName)))
+  if (isolated.some(unit => unit.scripts.some(script => isAckBurstScript(script.fileName)) && unit.scripts.length !== 1)) {
+    throw new Error('ad-gate: test-31 must have only test-1 as a prerequisite')
+  }
   const ordinary = units.filter(unit => !isolated.includes(unit))
+  const timing = sortCanonical(isolated.flatMap(unit => unit.scripts.map(script => script.fileName)))
+  const timingScripts = [...timing.filter(file => !isAckBurstScript(file)), ...timing.filter(isAckBurstScript)]
   // Even --shards 1 needs a second job when both workload classes are selected.
-  const count = Math.max(1, Math.min(Math.max(1, input.shards - isolated.length), ordinary.length))
+  const count = Math.max(1, Math.min(Math.max(1, input.shards - (timing.length ? 1 : 0)), ordinary.length))
   const { estimates, notes } = scriptEstimates(input, all.map((script) => script.fileName))
   const shared = ordinary.length || !isolated.length ? assignShards(test1.fileName, estimates, ordinary, count, null) : []
-  const assignment = [...shared, ...isolated.map((unit, index) => ({
-    shard: shared.length + index + 1,
-    assigned: [test1.fileName, unit.scripts[0]!.fileName],
-    expectedSeconds: (estimates.get(test1.fileName) ?? 0) + (estimates.get(unit.scripts[0]!.fileName) ?? 0),
-  }))]
+  const assignment = [...shared, ...(timing.length ? [{
+    shard: shared.length + 1,
+    assigned: [test1.fileName, ...timingScripts],
+    expectedSeconds: [test1.fileName, ...timingScripts].reduce((sum, file) => sum + (estimates.get(file) ?? 0), 0),
+  }] : [])]
 
   const smallest = Math.min(...assignment.map((entry) => entry.expectedSeconds))
   const filterShard = input.filterRegression ? assignment.find((entry) => entry.expectedSeconds === smallest)?.shard : undefined
@@ -260,8 +269,8 @@ export function planShardsWithNotes(input: PlanInput): { plan: ShardPlan; notes:
 
 /**
  * Plans a gate run with ci-run.ts's planner: the default set (or `only`),
- * every prerequisite and test-1; test-31 alone with test-1 in an exclusive
- * job, other scheduling units placed longest first in the remaining shards.
+ * every prerequisite and test-1; one exclusive timing batch, ACK last,
+ * other scheduling units placed longest first in the remaining shards.
  * A mixed selection needs at least two jobs even when N is 1. With `filterRegression`, the shard
  * with the smallest total (lowest k on a tie) runs the filter regression.
  * Throws for N outside 1 to 6, a prerequisite header ci-run refuses, and a
@@ -296,6 +305,10 @@ export function planProblems(plan: ShardPlan): string[] {
     if (count !== 1) problems.push(`${file} is in ${count} shards, not exactly 1`)
   }
   if (plan.shards.length === 0) problems.push('the plan has no shard')
+  if (plan.shards.filter(isTimingShard).length > 1) problems.push('more than one timing batch in this release/role plan')
+  for (const shard of plan.shards) {
+    if (shard.scripts.some(isAckBurstScript) && !isAckBurstScript(shard.scripts.at(-1)!)) problems.push(`shard ${shard.shard} does not run test-31 last`)
+  }
   if (plan.shards.filter((shard) => shard.filterRegression).length > 1) problems.push('more than one shard runs the filter regression')
   return problems
 }
@@ -733,8 +746,8 @@ const SHARD_CPUS = '2'
  * the server's CPU quota apart from the SR-8 burst driver's (b.ya4).
  */
 const BURST_SHARD_CGROUPS = 'writable'
-/** The most CPUs a burst-driver shard may ask for: the scheduler's `cpus_max`. */
-export const BURST_SHARD_CPUS_MAX = 8
+/** Approved timing-batch size; historical manifest requirements cannot exceed it. */
+export const BURST_SHARD_CPUS_MAX = 5
 const SHARD_MEMORY_GIB = 4
 const SHARD_MEMORY = `${SHARD_MEMORY_GIB}g`
 const SHARD_DISK = '20g'
@@ -767,9 +780,9 @@ export function isBurstDriverShard(burstDriver: BurstDriver | null, scripts: rea
 
 /**
  * One `jobsched submit` argv per shard, the longest expected total first, the
- * lowest k on a tie. A burst-driver shard gets `--cgroups writable` and the
- * tag's burst CPUs; every other shard `--cpus 2` and the scheduler's default
- * read-only cgroup. Throws a GateError for a `burstDriver` whose pattern is
+ * lowest k on a tie. Every timing batch is exclusive at 5 CPUs; a tag with
+ * a driver split additionally gets writable cgroups. Ordinary shards keep
+ * 2 CPUs and read-only cgroups. Throws a GateError for a `burstDriver` whose pattern is
  * not the kit's own, so no script is classified by a rule other than the tag's.
  */
 export function submitCommands(settings: SubmitSettings, plan: ShardPlan): string[][] {
@@ -779,22 +792,31 @@ export function submitCommands(settings: SubmitSettings, plan: ShardPlan): strin
       `the tag classifies burst-driver scripts by /${burstDriver.pattern}/, not the kit's /${BURST_DRIVER_SCRIPTS.source}/: gate it with a kit whose scripts/ci-run.ts BURST_DRIVER_SCRIPTS is the tag's`,
     )
   }
+  if (burstDriver !== null && burstDriver.cpus > BURST_SHARD_CPUS_MAX) {
+    throw new GateError(`the tag requires ${burstDriver.cpus} CPUs, above the approved timing batch size of ${BURST_SHARD_CPUS_MAX}`)
+  }
+  if (plan.shards.filter(isTimingShard).length > 1) throw new GateError('one timing batch per release and role is required')
+  if (plan.shards.some(shard => shard.scripts.some(isAckBurstScript) && !isAckBurstScript(shard.scripts.at(-1)!))) {
+    throw new GateError('test-31 must run last in its timing batch')
+  }
   const ordered = [...plan.shards].sort((a, b) => b.expectedSeconds - a.expectedSeconds || a.shard - b.shard)
   return ordered.map((shard) => {
     const timeoutMinutes = shardTimeoutMinutes(shard.expectedSeconds)
     const injected = shard.scripts.filter((file) => settings.injectFail?.includes(file) ?? false)
     const burst = isBurstDriverShard(burstDriver, shard.scripts)
+    const timing = isTimingShard(shard)
     return [
       settings.jobsched, 'submit',
       '--context', settings.context,
       '--name', shardJobName(settings.cscbVersion, settings.role, shard.shard),
       '--channel', settings.channel,
       '--network', 'off',
-      ...(shard.scripts.some(isAckBurstScript) ? ['--exclusive'] : []),
+      ...(timing ? ['--exclusive'] : []),
       ...(burst ? ['--cgroups', BURST_SHARD_CGROUPS] : []),
-      '--cpus', burst ? String(burstDriver!.cpus) : SHARD_CPUS,
+      '--cpus', timing ? String(BURST_SHARD_CPUS_MAX) : SHARD_CPUS,
       '--memory', SHARD_MEMORY,
       '--disk', SHARD_DISK,
+      ...(timing ? ['--out-max', '1g'] : []),
       '--timeout', `${timeoutMinutes}m`,
       '--env', `GATE_FILTER=${shard.filterRegression ? 1 : 0}`,
       '--env', `GATE_DEADLINE_S=${timeoutMinutes * 60 - DEADLINE_MARGIN_SECONDS}`,
@@ -817,7 +839,11 @@ const NON_RELEASE_PASS_EXIT = 3
 
 const KIT_DIR = import.meta.dir
 const TEMPLATE_DIR = join(KIT_DIR, 'template')
-const TEMPLATE_FILES: readonly string[] = ['Dockerfile', 'entry.sh', 'filter-regression.ts', 'perm-stub-claude.sh', 'patch-client-check.py']
+const APT_HELPER = 'docker/ubuntu-apt-install.sh'
+const TEMPLATE_FILES: readonly string[] = ['Dockerfile', 'entry.sh', 'filter-regression.ts', 'perm-stub-claude.sh', 'patch-client-check.py', 'ubuntu-apt-install.sh']
+function templateSource(file: string): string {
+  return file === 'ubuntu-apt-install.sh' ? join(KIT_DIR, '../..', APT_HELPER) : join(TEMPLATE_DIR, file)
+}
 const EXECUTABLE_TEMPLATE_FILES: readonly string[] = ['entry.sh', 'perm-stub-claude.sh']
 const PREPARE_SCRIPT = join(KIT_DIR, 'prepare.sh')
 
@@ -1086,6 +1112,7 @@ interface JobStatus {
   /** The CPUs and cgroup setting (`readonly`, `writable`) the scheduler gave the job. */
   readonly cpus: number | null
   readonly cgroups: string | null
+  readonly exclusive: boolean | null
 }
 
 function numberOrNull(value: unknown): number | null {
@@ -1119,6 +1146,7 @@ function jobStatus(jobsched: string, id: string): JobStatus {
     contextSha256: stringOrNull(doc.context_sha256),
     cpus: numberOrNull(doc.cpus),
     cgroups: stringOrNull(doc.cgroups),
+    exclusive: typeof doc.exclusive === 'boolean' ? doc.exclusive : null,
   }
 }
 
@@ -1207,11 +1235,11 @@ export interface SlotReading {
 export interface ShardEstimate {
   /** Each release's candidate shard count. */
   readonly perRelease: number
-  /** releases × perRelease. */
+  /** Ordinary shards plus one batch for each release with timing work. */
   readonly jobs: number
-  /** ceil(jobs / max(free, 1)): how many shards each slot runs in turn. */
+  /** Ordinary job waves on the slots left by timing work, at least one. */
   readonly rounds: number
-  /** rounds × workSeconds / perRelease. */
+  /** Estimated completion including the invocation's serialized timing work. */
   readonly seconds: number
 }
 
@@ -1228,8 +1256,14 @@ export interface ShardChoice {
   readonly releases: number
   /** Each release's candidate shard count. */
   readonly perRelease: number
-  /** With `slots`: the estimate the count was chosen by, and the longest release's planned script time it used. */
-  readonly estimate: (ShardEstimate & { readonly workSeconds: number }) | null
+  /** With `slots`: the estimate, longest release's unique work, and serialized timing total. */
+  readonly estimate: (ShardEstimate & { readonly workSeconds: number; readonly timingSeconds?: number }) | null
+}
+
+/** Unique script work per release, with bootstrap assigned to timing when present. */
+export interface PlannedWork {
+  readonly ordinarySeconds: number
+  readonly timingSeconds: number
 }
 
 /** The fewest candidate shards a slot reading chooses: below it a release outlasts the ~45 min target. */
@@ -1237,22 +1271,39 @@ export const MIN_SLOT_SHARDS = 4
 
 /**
  * The candidate shard count, 4 to 6 per release, that finishes soonest on
- * `free` slots shared by `releases`: the least rounds × workSeconds / N with
- * rounds = ceil(releases × N / max(free, 1)), the fewer jobs on a tie. The
- * work scales every N alike, so it sizes the estimate but never changes the
- * choice; the costs are compared exactly, as rounds / N.
+ * `free` slots shared by `releases`, the fewer jobs on a tie. Numeric work
+ * retains the ordinary-only estimate for equally sized releases. A workload
+ * list models each release separately: timing batches share one slot;
+ * balanced ordinary shards share the rest. Reserving that slot until ordinary
+ * work finishes is conservative when timing finishes first. With one slot,
+ * all work is serial. Build time and repeated bootstrap overhead are excluded.
  */
-export function fastestShardCount(free: number, releases: number, workSeconds: number): ShardEstimate {
+export function fastestShardCount(free: number, releases: number, workSeconds: number | readonly PlannedWork[]): ShardEstimate {
+  const work = typeof workSeconds === 'number'
+    ? Array.from({ length: Math.max(1, releases) }, () => ({ ordinarySeconds: workSeconds, timingSeconds: 0 }))
+    : workSeconds
   const slots = Math.max(1, free)
+  const timing = work.reduce((sum, release) => sum + release.timingSeconds, 0)
+  const ordinarySlots = Math.max(1, slots - (timing > 0 ? 1 : 0))
   const estimate = (perRelease: number): ShardEstimate => {
-    const jobs = Math.max(1, releases) * perRelease
-    const rounds = Math.ceil(jobs / slots)
-    return { perRelease, jobs, rounds, seconds: (rounds * workSeconds) / perRelease }
+    const durations = work.flatMap(release => {
+      const count = release.ordinarySeconds > 0 ? perRelease - (release.timingSeconds > 0 ? 1 : 0) : 0
+      return Array.from({ length: count }, () => release.ordinarySeconds / count)
+    }).sort((a, b) => b - a)
+    const loads = Array.from({ length: Math.min(ordinarySlots, Math.max(1, durations.length)) }, () => 0)
+    for (const duration of durations) {
+      const slot = loads.indexOf(Math.min(...loads))
+      loads[slot] += duration
+    }
+    const ordinary = Math.max(...loads)
+    const jobs = durations.length + work.filter(release => release.timingSeconds > 0).length
+    const rounds = Math.max(1, Math.ceil(durations.length / ordinarySlots))
+    return { perRelease, jobs, rounds, seconds: slots === 1 ? timing + ordinary : Math.max(timing, ordinary) }
   }
   let best = estimate(MIN_SLOT_SHARDS)
   for (let perRelease = MIN_SLOT_SHARDS + 1; perRelease <= MAX_GATE_SHARDS; perRelease += 1) {
     const next = estimate(perRelease)
-    if (next.rounds * best.perRelease < best.rounds * next.perRelease) best = next
+    if (next.seconds < best.seconds - Number.EPSILON * Math.max(1, best.seconds, next.seconds)) best = next
   }
   return best
 }
@@ -1271,15 +1322,20 @@ function readSlots(jobsched: string): SlotReading {
 
 /**
  * The shard choice: `--shards` when given, else the fastest count for one
- * fresh reading of the free slots and the longest release's planned script
- * time (`workSeconds`, called only then).
+ * fresh reading of the free slots and every release's planned ordinary and
+ * timing work (`plannedWork`, called only then).
  */
-function chooseShards(options: GateOptions, releases: number, workSeconds: () => number): ShardChoice {
+function chooseShards(options: GateOptions, releases: number, plannedWork: () => readonly PlannedWork[]): ShardChoice {
   if (options.shards !== null) return { source: 'option', reading: null, releases, perRelease: options.shards, estimate: null }
   const reading = readSlots(options.jobsched)
-  const work = workSeconds()
+  const work = plannedWork()
   const estimate = fastestShardCount(reading.free, releases, work)
-  return { source: 'slots', reading, releases, perRelease: estimate.perRelease, estimate: { ...estimate, workSeconds: work } }
+  const timingSeconds = work.reduce((sum, release) => sum + release.timingSeconds, 0)
+  return { source: 'slots', reading, releases, perRelease: estimate.perRelease, estimate: {
+    ...estimate,
+    workSeconds: Math.max(...work.map(release => release.ordinarySeconds + release.timingSeconds)),
+    ...(timingSeconds > 0 ? { timingSeconds } : {}),
+  } }
 }
 
 function minutesText(seconds: number): string {
@@ -1290,20 +1346,27 @@ function minutesText(seconds: number): string {
 function describeShardChoice(choice: ShardChoice): string {
   if (choice.reading === null || choice.estimate === null) return `${choice.perRelease} candidate shards per release, from --shards`
   const { reading, estimate } = choice
+  const model = estimate.timingSeconds === undefined
+    ? `${estimate.jobs} jobs in ${estimate.rounds} round(s) of ${minutesText(estimate.workSeconds / estimate.perRelease)}`
+    : `${estimate.jobs} jobs; ${minutesText(estimate.timingSeconds)} serialized timing work, reserving one slot; ${estimate.rounds} ordinary round(s)`
   return (
     `${choice.perRelease} candidate shards per release, from ${reading.free} free scheduler slots ` +
     `(${reading.limit} slots, ${reading.active} active, ${reading.queued} queued at ${reading.readAt}) ` +
     `shared by ${choice.releases} release(s): an estimated ${minutesText(estimate.seconds)} ` +
-    `(${estimate.jobs} jobs in ${estimate.rounds} round(s) of ${minutesText(estimate.workSeconds / estimate.perRelease)}; ` +
+    `(${model}; ` +
     `the longest release plans ${minutesText(estimate.workSeconds)} of scripts), the fastest of ${MIN_SLOT_SHARDS}-${MAX_GATE_SHARDS}`
   )
 }
 
-/** A release's planned candidate script time: its whole plan in one shard, test-1 counted once. */
-function plannedWorkSeconds(run: RunContext, gate: ReleaseGate): number {
+/** Unique work from the one-ordinary-shard plan; count bootstrap once across both classes. */
+function plannedWorkSeconds(run: RunContext, gate: ReleaseGate): PlannedWork {
   const input = { ...planInputOf(gate.version.candidate.context, 1, run.measured), only: run.options.only ?? undefined, filterRegression: true }
   const plan = plannedOrGateError(() => planShards(input), `planning the candidate for claude-slack-channel-bots ${gate.cscbVersion}`)
-  return plan.shards[0]?.expectedSeconds ?? 0
+  const timingSeconds = plan.shards.filter(isTimingShard).reduce((sum, shard) => sum + shard.expectedSeconds, 0)
+  const ordinary = plan.shards.filter(shard => !isTimingShard(shard)).reduce((sum, shard) => sum + shard.expectedSeconds, 0)
+  const test1 = plan.scripts.find(file => fileNameNumber(file) === 1)!
+  const bootstrap = timingSeconds > 0 && ordinary > 0 ? scriptEstimates(input, plan.scripts).estimates.get(test1) ?? 0 : 0
+  return { ordinarySeconds: ordinary - bootstrap, timingSeconds }
 }
 
 // --- Contexts and inputs ---
@@ -1411,7 +1474,7 @@ function referenceSource(tag: string): RoleSource {
 /** Copies template files into a context, with their modes. */
 function copyTemplate(context: string, files: readonly string[]): void {
   for (const file of files) {
-    copyFileSync(join(TEMPLATE_DIR, file), join(context, file))
+    copyFileSync(templateSource(file), join(context, file))
     chmodSync(join(context, file), EXECUTABLE_TEMPLATE_FILES.includes(file) ? 0o755 : 0o644)
   }
 }
@@ -1456,7 +1519,7 @@ function readManifest(context: string): Manifest {
     throw new GateError(`the manifest ${path} has no valid burst_driver (null or {cpus, pattern}); an earlier kit's context has none: start a new --out`)
   }
   if (typeof cpus === 'number' && cpus > BURST_SHARD_CPUS_MAX) {
-    throw new GateError(`the manifest ${path} asks ${cpus} CPUs for a burst-driver shard, above the scheduler's maximum of ${BURST_SHARD_CPUS_MAX}: the tag cannot be gated on this scheduler; report it`)
+    throw new GateError(`the manifest ${path} asks ${cpus} CPUs for a burst-driver shard, above the approved timing batch size of ${BURST_SHARD_CPUS_MAX}: the tag cannot be gated with this kit; report it`)
   }
   return manifest as unknown as Manifest
 }
@@ -1581,6 +1644,10 @@ function jobProvenanceProblems(cscbVersion: string, roleName: GateRole, role: Ro
     const want = shardJobName(cscbVersion, roleName, planned.shard)
     if (status?.name !== want) problems.push(`${roleName} shard ${planned.shard}: job ${result.jobId} is named ${status?.name ?? 'nothing'}, not ${want}`)
     if (status?.contextDir !== role.context) problems.push(`${roleName} shard ${planned.shard}: job ${result.jobId} ran context ${status?.contextDir ?? 'unknown'}, not ${role.context}`)
+    if (isTimingShard(planned)) {
+      if (status?.exclusive !== true) problems.push(`${roleName} shard ${planned.shard}: timing batch exclusivity is not confirmed`)
+      if (status?.cpus !== BURST_SHARD_CPUS_MAX) problems.push(`${roleName} shard ${planned.shard}: timing batch does not have ${BURST_SHARD_CPUS_MAX} CPUs`)
+    }
   }
   const hashes = new Set(shards.map(({ status }) => status?.contextSha256 ?? null))
   if (hashes.has(null)) problems.push(`${roleName}: a job has no context_sha256`)
@@ -1613,27 +1680,27 @@ function submitOrder(submissions: readonly Submission[]): Submission[] {
   return [...submissions].sort((a, b) => b.expectedSeconds - a.expectedSeconds || a.release - b.release || a.shard - b.shard)
 }
 
-/** Ordinary work keeps its concurrency; one shared slot admits burst work.
+/** Ordinary work keeps its concurrency; one shared slot admits timing batches.
  * Read all saved roles too, including a reference not yet reconstructed on
  * resume, so a queued job is never mistaken for a free slot. */
 function submitAvailable(run: RunContext, gates: readonly ReleaseGate[], ended: ReadonlySet<string>): void {
-  let burstActive = gates.some(gate => [gate.version.candidate, gate.version.reference].some(role =>
+  let timingActive = gates.some(gate => [gate.version.candidate, gate.version.reference].some(role =>
     role?.plan?.shards.some(shard => {
       const id = role.jobs[String(shard.shard)]
-      return id !== undefined && !ended.has(id) && isBurstDriverShard(gate.candManifest.burst_driver, shard.scripts)
+      return id !== undefined && !ended.has(id) && isTimingShard(shard)
     })))
   const submissions = gates.filter(gate => gate.outcome === null).flatMap(gate => gate.candidate === null
     ? submissionsOf(gate.candCommands, gate.version.candidate, gate.version, gate.index)
     : gate.version.reference ? submissionsOf(gate.refCommands, gate.version.reference, gate.version, gate.index) : [])
-  for (const { argv, shard, role, version, release } of submitOrder(submissions)) {
+  for (const { argv, shard, role, version } of submitOrder(submissions)) {
     if (role.jobs[String(shard)] !== undefined) continue
     const scripts = role.plan!.shards.find(entry => entry.shard === shard)!.scripts
-    const burst = isBurstDriverShard(gates[release].candManifest.burst_driver, scripts)
-    if (burst && burstActive) continue
+    const timing = scripts.some(isTimingScript)
+    if (timing && timingActive) continue
     version.firstSubmitAt ??= new Date().toISOString()
     const id = submitShard(argv)
     role.jobs[String(shard)] = id
-    if (burst) burstActive = true
+    if (timing) timingActive = true
     run.save()
     say(`submitted ${argv[argv.indexOf('--name') + 1]}: ${id} (${argv.slice(argv.indexOf('--') + 1).length} scripts)`)
   }
@@ -1682,7 +1749,7 @@ interface RunContext {
 
 /** The template files whose copy in a context differs from the kit's. */
 function staleTemplateFiles(context: string): string[] {
-  return TEMPLATE_FILES.filter((file) => !existsSync(join(context, file)) || sha256File(join(context, file)) !== sha256File(join(TEMPLATE_DIR, file)))
+  return TEMPLATE_FILES.filter((file) => !existsSync(join(context, file)) || sha256File(join(context, file)) !== sha256File(templateSource(file)))
 }
 
 /**
@@ -1709,6 +1776,27 @@ function prepareRole(run: RunContext, cscbVersion: string, source: RoleSource, r
   return readManifest(role.context)
 }
 
+/** Complete runner implementations reviewed for safe ACK batching. */
+export const REVIEWED_TIMING_RUNNER_SHA256 = Object.freeze([
+  // v0.19.2-v0.19.5 and current main: tests/runner.sh:206-244 checks process
+  // identities and retires every survivor except the remembered baseline.
+  // Lines 331-334 hold the shared performance lock; 373-382 clear that baseline
+  // exception and require verified cleanup, then acquire the exclusive lock
+  // before script execution/ACK measurement at 385-395. Cleanup failure skips
+  // ACK. The guard remains held through post-script cleanup at 403-427.
+  '1632fab888035df0375b3752ee0abbb3a4af5ada73198735f4d049a6d738a5c1',
+])
+function assertAckCleanupCapability(context: string, cscbVersion: string): void {
+  let observed = 'unavailable'
+  const unsupported = (): never => { throw new GateError(`CSCB ${cscbVersion}: unsupported test-31 ACK batch; archived runner SHA-256 ${observed} is not a reviewed implementation: review the runner, then add its hash to REVIEWED_TIMING_RUNNER_SHA256`) }
+  const path = join(context, 'inputs', 'cscb-src', 'tests', 'runner.sh')
+  try {
+    if (!lstatSync(path).isFile()) return unsupported()
+    observed = createHash('sha256').update(readFileSync(path)).digest('hex')
+  } catch { return unsupported() }
+  if (!REVIEWED_TIMING_RUNNER_SHA256.includes(observed)) unsupported()
+}
+
 /**
  * Plans a role from its context into `shards` shards (fewer when it has
  * fewer units), printing the duration tables' notes, and checks the plan's
@@ -1723,6 +1811,9 @@ function planRole(
   const label = roleLabel(cscbVersion, source.role)
   const input = { ...planInputOf(role.context, shards, run.measured), only: only ?? undefined, filterRegression: source.role === 'candidate' }
   const fresh = plannedOrGateError(() => planShardsWithNotes(input), `planning the ${source.role} for claude-slack-channel-bots ${cscbVersion}`)
+  // Qualify the tag's timing runner even for a selected burst-only batch;
+  // selection changes the workload, not the supported runner contract.
+  if (fresh.plan.shards.some(isTimingShard)) assertAckCleanupCapability(role.context, cscbVersion)
   for (const note of fresh.notes) say(`${label}: ${note}`)
   if (role.plan === null || (Object.keys(role.jobs).length === 0 && canonicalJson(role.plan) !== canonicalJson(fresh.plan))) {
     if (role.plan !== null) say(`${label}: the recorded plan differs from the context's; nothing was submitted from it, so it is replanned`)
@@ -1744,7 +1835,7 @@ function planRole(
   writeWhole(join(roleDir, 'submit-commands.txt'), commands.map((argv) => argv.map(shellWord).join(' ')).join('\n') + '\n')
   say(`${label}: ${role.plan.scripts.length} scripts in ${role.plan.shards.length} shard(s)`)
   for (const shard of role.plan.shards) {
-    const burst = isBurstDriverShard(burstDriver, shard.scripts) ? `, burst driver (${burstDriver!.cpus} CPUs, cgroups ${BURST_SHARD_CGROUPS})` : ''
+    const burst = isTimingShard(shard) ? `, exclusive timing batch (${BURST_SHARD_CPUS_MAX} CPUs${isBurstDriverShard(burstDriver, shard.scripts) ? `, cgroups ${BURST_SHARD_CGROUPS}` : ''})` : ''
     say(`  s${shard.shard}: ~${shard.expectedSeconds} s${shard.filterRegression ? ', filter regression' : ''}${burst}: ${shard.scripts.join(' ')}`)
   }
   return commands
@@ -1887,8 +1978,8 @@ function printDryRun(run: RunContext, gates: readonly ReleaseGate[]): void {
   const submissions = submitOrder(gates.flatMap((gate) => submissionsOf(gate.candCommands, gate.version.candidate, gate.version, gate.index)))
   say(`dry run: ${submissions.length} candidate submit command(s) across ${gates.length} release(s), longest first; nothing is submitted:`)
   for (const { argv } of submissions) process.stdout.write(`${argv.map(shellWord).join(' ')}\n`)
-  const bursts = submissions.filter(({ argv, release }) => isBurstDriverShard(gates[release].candManifest.burst_driver, argv.slice(argv.indexOf('--') + 1)))
-  say(`burst shards run one at a time across releases and candidate/reference roles (queued jobs included): ${bursts.map(({ argv }) => argv[argv.indexOf('--name') + 1]).join(', ') || 'none in this candidate plan'}`)
+  const bursts = submissions.filter(({ argv }) => argv.slice(argv.indexOf('--') + 1).some(isTimingScript))
+  say(`exclusive timing/burst batches run one at a time across releases and candidate/reference roles (queued jobs included): ${bursts.map(({ argv }) => argv[argv.indexOf('--name') + 1]).join(', ') || 'none in this candidate plan'}`)
   say(`the reference ${run.referenceTag} runs only for candidate failures: just those scripts and their prerequisites, sharded the same way`)
 }
 
@@ -1968,7 +2059,7 @@ interface KitProvenance {
 
 /** The kit's own files: the template, prepare.sh, this driver and the ci-run planner it imports. */
 const KIT_FILES: readonly string[] = [
-  ...TEMPLATE_FILES.map((file) => `scripts/ad-gate/template/${file}`),
+  ...TEMPLATE_FILES.map((file) => file === 'ubuntu-apt-install.sh' ? APT_HELPER : `scripts/ad-gate/template/${file}`),
   'scripts/ad-gate/prepare.sh',
   'scripts/ad-gate/ad-gate.ts',
   'scripts/ci-run.ts',
@@ -2005,6 +2096,7 @@ function shardFigures(shards: readonly CollectedShard[]): unknown[] {
     scripts: planned.scripts,
     cpus: status?.cpus ?? null,
     cgroups: status?.cgroups ?? null,
+    exclusive: status?.exclusive ?? null,
     queuedSeconds: status?.queuedS ?? null,
     buildSeconds: status?.buildS ?? null,
     runSeconds: status?.runS ?? null,
@@ -2076,8 +2168,8 @@ function oomCell(oomKilled: boolean | null | undefined): string {
 
 function shardTable(shards: readonly CollectedShard[]): string[] {
   return [
-    '| shard | job | state | exit | cpus | cgroups | queued | build | run | peak memory | OOM | expected | scripts | context sha256 |',
-    '|---|---|---|---|---|---|---|---|---|---|---|---|---|---|',
+    '| shard | job | state | exit | cpus | cgroups | exclusive | queued | build | run | peak memory | OOM | expected | scripts | context sha256 |',
+    '|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|',
     ...shards.map(({ planned, result, status }) => {
       const cells = [
         `s${planned.shard}${planned.filterRegression ? ' (filter)' : ''}`,
@@ -2086,6 +2178,7 @@ function shardTable(shards: readonly CollectedShard[]): string[] {
         result.exitCode ?? '-',
         status?.cpus ?? '-',
         status?.cgroups ?? '-',
+        status?.exclusive ?? '-',
         duration(status?.queuedS ?? null),
         duration(status?.buildS ?? null),
         duration(status?.runS ?? null),
@@ -2323,7 +2416,7 @@ function runGate(invocation: Invocation): number {
 
   // Every release's candidate is prepared first, so the slots are read just before submission.
   const gates = versions.map((cscbVersion, index) => prepareRelease(run, cscbVersion, index))
-  const choice = state.shardChoice ?? chooseShards(options, versions.length, () => Math.max(...gates.map((gate) => plannedWorkSeconds(run, gate))))
+  const choice = state.shardChoice ?? chooseShards(options, versions.length, () => gates.map((gate) => plannedWorkSeconds(run, gate)))
   say(`shards: ${describeShardChoice(choice)}${state.shardChoice === null ? '' : ' (recorded; --resume reuses it)'}`)
   if (!invocation.dryRun && state.shardChoice === null) {
     state.shardChoice = choice

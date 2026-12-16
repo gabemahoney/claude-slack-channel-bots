@@ -69,6 +69,8 @@ import {
   LATCH_CASE_CONFLICTING_LABELS,
   LATCH_CASE_DIFFERENT_ID,
   LATCH_CASE_LAUNCH_START_NOT_RECORDED,
+  LATCH_CASE_RESUME_OUTCOME_UNOBSERVED,
+  resumeOutcomeUnobservedNoticeText,
   LATCH_CASE_LEFTOVER,
   LATCH_CASE_NEVER_REPORTED_IN,
   LATCH_CASE_NOT_THIS_LAUNCH,
@@ -214,6 +216,7 @@ import { MAX_LOGGED_MESSAGE_LENGTH, describeThrownValue, renderLogMessageText } 
 import {
   PERSONA_EPISODE_KIND_CONFLICT,
   PERSONA_EPISODE_KIND_LAUNCH_START_NOT_RECORDED,
+  PERSONA_EPISODE_KIND_RESUME_OUTCOME_UNOBSERVED,
   PERSONA_EPISODE_KIND_SLOW_DEAD_SESSION_RECOVERY,
   PERSONA_EPISODE_KIND_STUCK_LAUNCH,
   PERSONA_EPISODE_KIND_UNUSABLE_RECORDED_NAME,
@@ -399,6 +402,12 @@ import { confirmValues, freshStartLinesIn, startLabelsIn, startLabelsOf, type St
 // ---------------------------------------------------------------------------
 
 /** The persona latched in most cases; its own session differs from the stub's quoted one. */
+test('the unobserved resume hold notice states uncertainty and conversation retention', () => {
+  const text = resumeOutcomeUnobservedNoticeText()
+  expect(text).toBe('Connected resumes ended before agent-director was observed reporting them live. Their outcome is uncertain. Automatic recovery is held for operator resolution; the conversation is kept.')
+  assertNoLeak(text)
+})
+
 const KEY = 'alpha'
 /** A second persona. */
 const OTHER = 'beta'
@@ -1634,6 +1643,7 @@ describe('the CONFLICT notice\'s episode', () => {
     const holds = [
       [KEY, LATCH_CASE_UNUSABLE_RECORDED_NAME, PERSONA_EPISODE_KIND_UNUSABLE_RECORDED_NAME],
       [OTHER, LATCH_CASE_LAUNCH_START_NOT_RECORDED, PERSONA_EPISODE_KIND_LAUNCH_START_NOT_RECORDED],
+      ['third-persona', LATCH_CASE_RESUME_OUTCOME_UNOBSERVED, PERSONA_EPISODE_KIND_RESUME_OUTCOME_UNOBSERVED],
     ] as const
     expect(new Set(holds.map(([, latchCase]) => latchCase))).toEqual(new Set(HOLD_LATCH_CASES))
     for (const [key, latchCase] of holds) {
@@ -6684,7 +6694,9 @@ describe('the clear by hand (clear-latch): in P\'s serializer turn, one "cleared
   test('the rows cover every latch kind and case once: every CONFLICT case, unrecognised text included, the "conflicting labels" note latch, the unusable recorded name and the launch start not recorded', () => {
     expect(CLEAR_BY_HAND_ROWS.filter(([, row]) => row.record(KEY).latchCase !== row.latchCase).map(([name]) => name)).toEqual([])
     const cases = new Set(CLEAR_BY_HAND_ROWS.map(([, row]) => row.record(KEY).latchCase))
-    expect(LATCH_CASES.filter((latchCase) => latchCase !== LATCH_CASE_NEVER_REPORTED_IN && !cases.has(latchCase))).toEqual([])
+    // The operator-only resume hold has no automatic re-check row. Its
+    // serialized clear/recovery is exercised with real accounting in restart.test.
+    expect(LATCH_CASES.filter((latchCase) => latchCase !== LATCH_CASE_NEVER_REPORTED_IN && latchCase !== LATCH_CASE_RESUME_OUTCOME_UNOBSERVED && !cases.has(latchCase))).toEqual([])
     expect(CLEAR_BY_HAND_ROWS.some(([name]) => name.startsWith('the provenance_conflict note '))).toBe(true)
     expect(new Set(CLEAR_BY_HAND_ROWS.map(([, row]) => `${row.source}|${row.latchCase}`)).size).toBe(CLEAR_BY_HAND_ROWS.length)
   })

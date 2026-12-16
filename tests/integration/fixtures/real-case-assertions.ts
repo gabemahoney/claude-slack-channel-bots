@@ -570,19 +570,29 @@ export function assertSubagentProvenGone(token: string, permission: any, row: an
  * `thresholdMs` comes from the package under test (or its explicit CI override).
  */
 function assertNoStuck(log: string, key: string, thresholdMs: number, records: any[], deniedDialog?: { requestedAt: string; provenGoneAt: string }) {
-  const events = log.split('\n').flatMap(line => {
+  const events = log.split('\n').flatMap((line, index) => {
     const match = line.match(/^\[([^\]]+)\] \[slack\] (message-received|message-delivered|delivery-stuck): (.*)$/)
-    return match ? [{ at: Date.parse(match[1]!), kind: match[2], body: match[3]! }] : []
+    return match ? [{ at: Date.parse(match[1]!), kind: match[2], body: match[3]!, index }] : []
   })
   const proofAt = deniedDialog === undefined ? undefined : Date.parse(deniedDialog.provenGoneAt)
   const requestedAt = deniedDialog === undefined ? undefined : Date.parse(deniedDialog.requestedAt)
   if (deniedDialog !== undefined) check(Number.isFinite(proofAt) && Number.isFinite(requestedAt) && requestedAt! < proofAt!,
     'dialog-hold allowance has no readable AD request/proof interval')
+  const journalAcceptance = (body: string) => records.find(record => record.kind === 'accepted' && !record.compact
+    && body.includes(` source=${record.source} `) && body.includes(` ts=${JSON.stringify(record.ts)} `)
+    && body.includes(record.source === 'slack' || record.source === 'reaction'
+      ? ` chat_id=${JSON.stringify(record.channel ?? '')} ` : ` sender=${JSON.stringify(record.sender ?? '')} `))
   const progress = records.filter(record => record.kind === 'delivered' && Number.isFinite(record.at))
     .filter((record, index, all) => all.findIndex(other => other.seq === record.seq && other.part === record.part) === index)
-    .map(record => Number(record.at))
-  progress.push(...events.filter(event => event.kind === 'message-delivered' && event.body.includes(`(key=${key}) `)).map(event => event.at))
-  const noticed = new Set<string>()
+    .map(record => {
+      // Only completion reporting proves observation of these parts. Merged
+      // receipt-history order is not original append order after compaction.
+      // Its log position is a deadline, never the numeric reset time.
+      const publishedBy = events.find(event => event.kind === 'message-delivered'
+        && event.body.includes(`(key=${key}) `) && journalAcceptance(event.body)?.seq === record.seq)?.index ?? Infinity
+      return { record, publishedBy }
+    })
+  const noticed = new Map<string, { event: typeof events[number]; used: Set<typeof progress[number]> }>()
   const reasons = new Set(['held', 'state', 'marker', 'covered-held', 'receipt', 'backoff', 'not-now', 'relay-off', 'mcp',
     'queue-unwritable', 'dialog-hold', 'transcript-unreadable', 'error'])
   for (const event of events.filter(event => event.kind === 'delivery-stuck')) {
@@ -593,19 +603,38 @@ function assertNoStuck(log: string, key: string, thresholdMs: number, records: a
     const accepted = events.filter(other => other.kind === 'message-received' && other.body === identity)
     check(accepted.length === 1 && Number.isFinite(accepted[0]!.at), 'Delivery stuck item lacks one exact acceptance')
     const receivedAt = accepted[0]!.at
+    // Journal times precede durable publication and the reporter's local
+    // Head/Progress reset. Diagnostic lines can follow that reset, so they
+    // cannot tighten this necessary (never sufficient) no-early bound.
+    // Historical log-only replays retain their original diagnostic bound.
+    const journal = journalAcceptance(identity)
+    const openedAt = journal ? journal.received_at : receivedAt
+    check(Number.isFinite(openedAt), 'Delivery stuck item has no readable journal acceptance time')
     // A successor's Stall starts when the earlier Head closes, not at its old acceptance.
     const earlier = events.filter(other => other.kind === 'message-received' && (other.at < receivedAt || other.at === receivedAt && events.indexOf(other) < events.indexOf(accepted[0]!))
       && other.body.includes(`(key=${key}) `))
-    const selectedAt = Math.max(receivedAt, ...earlier.map(other => {
+    const selectedAt = Math.max(openedAt, ...earlier.map(other => {
       const close = events.find(done => done.kind === 'message-delivered' && done.body.startsWith(other.body + ' '))
-      check(close && close.at <= event.at, 'Delivery stuck names an item behind an open Head')
-      return close.at
+      const predecessor = journalAcceptance(other.body)
+      const parts = predecessor ? progress.filter(part => part.record.seq === predecessor.seq) : []
+      const closedAt = parts.length ? Math.max(...parts.map(part => part.record.at)) : close?.at
+      check(close && closedAt !== undefined && closedAt <= event.at, 'Delivery stuck names an item behind an open Head')
+      return parts.length && !parts.every(part => part.publishedBy < event.index) ? openedAt : closedAt
     }))
-    const lastProgress = Math.max(selectedAt, ...progress.filter(at => at >= selectedAt && at <= event.at))
+    const lastProgress = Math.max(selectedAt, ...progress.filter(part => part.publishedBy < event.index)
+      .map(part => part.record.at).filter(at => at >= selectedAt && at <= event.at))
     check(event.at - lastProgress >= thresholdMs, 'Delivery stuck before a full no-Progress Stall')
-    const stall = `${identity}\0${lastProgress}`
-    check(!noticed.has(stall), 'second Delivery stuck for the same item and Stall')
-    noticed.add(stall)
+    const previous = noticed.get(identity)
+    if (previous) {
+      // An unproven part may have published after the previous notice even
+      // when its timestamp is older. Allow it to explain one reset, choosing
+      // the earliest publication deadline so later gaps retain their options.
+      const reset = progress.filter(part => !previous.used.has(part) && part.publishedBy > previous.event.index
+        && part.record.at <= event.at - thresholdMs)
+        .sort((a, b) => a.publishedBy - b.publishedBy || a.record.at - b.record.at)[0]
+      check(event.at - previous.event.at >= thresholdMs && reset, 'second Delivery stuck for the same item and Stall')
+      previous.used.add(reset); previous.event = event
+    } else noticed.set(identity, { event, used: new Set() })
     const delivered = events.filter(other => other.kind === 'message-delivered' && other.body.startsWith(identity + ' '))
     check(delivered.every(other => other.at >= event.at), 'Delivery stuck names a closed item')
     if (requestedAt !== undefined && proofAt !== undefined && receivedAt >= requestedAt && receivedAt < proofAt) {
@@ -1490,9 +1519,9 @@ try {
   } else if(command==='at-least-one-duplicate') {
     check((await confirmReceipts()).duplicates>=1,'intended duplicate was not observed')
   } else if(command==='corpus-wrapper') {
-    const corpus=JSON.parse(readFileSync(arg,'utf8')), j=cumulativeJournal()
+    const corpus=JSON.parse(readFileSync(arg,'utf8')), j=cumulativeJournal(), items=workloadItems(j)
     for(const [i,row] of corpus.entries()) {
-      const accepted=j.find(r=>r.kind==='accepted'&&r.seq===i+1&&!r.compact),fixed=j.find(r=>r.kind==='fixed'&&r.seq===i+1)
+      const accepted=items[i],fixed=j.find(r=>r.kind==='fixed'&&r.seq===accepted?.seq)
       check(accepted?.channel===row.msg.chat_id&&accepted.ts===row.msg.ts,'corpus input identity changed')
       check(fixed?.parts?.length===1&&fixed.parts[0]===row.typed,'production wrapper differs for '+row.name)
     }

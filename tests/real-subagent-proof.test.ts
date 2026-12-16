@@ -8,6 +8,9 @@ import { DELIVERY_STUCK_AFTER_MS } from '../src/delivery-constants.ts'
 import { assertNoLeak } from './test-helpers/credentials.ts'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
 import { runFixture } from './test-helpers/test33-receipt-boundary.ts'
+import { makeDeliveryNoticeHarness } from './test-helpers/delivery-notices.ts'
+import { holdFirstSync } from './test-helpers/durable-io.ts'
+import { fixedRecord, deliveredRecord } from './test-helpers/delivery-queue.ts'
 
 const roots: string[] = []
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }) })
@@ -202,19 +205,28 @@ test.each([
   expect((await dialogHoldReplay(log).run()).code).toBe(1)
 })
 
-function stallReplay(options: { afterMs?: number; duplicate?: boolean; wrongItem?: boolean; progressAt?: number } = {}) {
+function stallReplay(options: { afterMs?: number; duplicate?: boolean; wrongItem?: boolean; progressAt?: number; published?: boolean } = {}) {
   const h = files({}), start = REQUESTED_MS
   const identity = 'persona="busy" (key=busy) source=slack chat_id="D0BUSY" ts="1797000043.173039" sender_id="U0BUSY"'
   const line = (at: number, kind: string, body: string) => `[${new Date(at).toISOString()}] [slack] ${kind}: ${body}`
   const after = options.afterMs ?? DELIVERY_STUCK_AFTER_MS
   const notice = line(start + after, 'delivery-stuck', `${options.wrongItem ? identity.replace('1797000043.173039', '1797000043.999999') : identity} reason=covered-held age_ms=${after} ad_wait=turn_running`)
-  const log = [line(start, 'message-received', identity), notice,
+  const predecessor = identity.replace('1797000043.173039', '1797000043.173038')
+  const log = [
+    ...(options.published ? [line(start - 1, 'message-received', predecessor)] : []),
+    line(start, 'message-received', identity),
+    ...(options.published ? [line(start + options.progressAt!, 'message-delivered',
+      `${predecessor} at=${start + options.progressAt!} wait_ms=${options.progressAt! + 1}`)] : []), notice,
     ...(options.duplicate ? [line(start + after + 1, 'delivery-stuck', `${identity} reason=covered-held age_ms=${after + 1} ad_wait=compaction`)] : [])].join('\n') + '\n'
   writeFileSync(join(h.root, 'server.log'), log)
   if (options.progressAt !== undefined) {
     mkdirSync(join(h.root, 'queue'))
     writeFileSync(join(h.root, 'queue/busy.jsonl'), [
-      { v: 1, kind: 'accepted', seq: 1, source: 'slack', channel: 'D0BUSY', ts: '1797000043.173039', user: 'U0BUSY', received_at: start },
+      ...(options.published ? [{ v: 1, kind: 'accepted', seq: 1, source: 'slack', channel: 'D0BUSY',
+        ts: '1797000043.173038', user: 'U0BUSY', received_at: start - 1 }] : []),
+      { v: 1, kind: 'accepted', seq: options.published ? 2 : 1, source: 'slack', channel: 'D0BUSY', ts: '1797000043.173039', user: 'U0BUSY', received_at: start },
+      // A preceding completion diagnostic proves this Progress was observed;
+      // neither its timestamp nor merged journal position proves that alone.
       { v: 1, kind: 'delivered', seq: 1, part: 1, at: start + options.progressAt },
     ].map(row => JSON.stringify(row)).join('\n') + '\n')
   }
@@ -231,7 +243,7 @@ test.each([
   ['early', { afterMs: DELIVERY_STUCK_AFTER_MS - 1 }, 'before a full no-Progress Stall'],
   ['duplicate in the same Stall', { duplicate: true }, 'second Delivery stuck'],
   ['another item', { wrongItem: true }, 'lacks one exact acceptance'],
-  ['part Progress less than 300 seconds ago', { progressAt: DELIVERY_STUCK_AFTER_MS - 1 }, 'before a full no-Progress Stall'],
+  ['part Progress less than 300 seconds ago', { progressAt: DELIVERY_STUCK_AFTER_MS - 1, published: true }, 'before a full no-Progress Stall'],
 ])('SR-16 permission hold rejects a report that is %s', async (_label, options, reason) => {
   const h = stallReplay(options), result = await h.run()
   expect(result.code).toBe(1)
@@ -251,6 +263,119 @@ test('SR-16 a full new Stall after durable part Progress may report again for th
   const final = h.log.replace(new Date(REQUESTED_MS + DELIVERY_STUCK_AFTER_MS * 2).toISOString(), new Date(REQUESTED_MS + DELIVERY_STUCK_AFTER_MS * 2 + 1).toISOString())
   writeFileSync(join(h.root, 'server.log'), beforeProgress + '\n' + final)
   expect(await h.run()).toMatchObject({ code: 0, err: [] })
+})
+
+// b.vz9: journal clocks precede the diagnostic lines. The initial case pins
+// the recorded 27.027 / 27.030 / 30.029 timestamps (a 2,999 ms log gap).
+const CLOCK_RACE_THRESHOLD_MS = 3000 // test-101's explicit timer override
+function clockRaceReplay(boundary: 'acceptance' | 'successor' | 'progress', early = false) {
+  const h = files({}), journalAt = Date.parse('2026-12-15T09:55:27.027Z')
+  const accepted = (seq: number, received_at: number) => ({ v: 1, kind: 'accepted', seq,
+    source: 'slack', channel: 'D0BUSY', ts: seq === 1 ? '1797328526.990741' : '1797328526.990742',
+    user: 'U0BUSY', received_at })
+  const identity = (a: ReturnType<typeof accepted>) =>
+    `persona="busy" (key=busy) source=slack chat_id="${a.channel}" ts="${a.ts}" sender_id="${a.user}"`
+  const line = (at: number, kind: string, body: string) => `[${new Date(at).toISOString()}] [slack] ${kind}: ${body}`
+  const predecessor = accepted(1, journalAt - 1000)
+  // In the Progress case, the successor arrives after durable completion but
+  // before its log line: only the late diagnostic would extend that Stall.
+  const inputAt = boundary === 'progress' ? journalAt + 1 : journalAt - 100
+  const head = boundary === 'acceptance' ? accepted(1, journalAt) : accepted(2, inputAt)
+  const bound = boundary === 'progress' ? inputAt : journalAt
+  const stuckAt = bound + CLOCK_RACE_THRESHOLD_MS + (early ? -1 : boundary === 'progress' ? 0 : 2)
+  const records: unknown[] = boundary === 'acceptance' ? [head] : [predecessor, head,
+    { v: 1, kind: 'delivered', seq: predecessor.seq, part: 1, at: journalAt }]
+  const log = [
+    ...(boundary === 'acceptance' ? [] : [line(predecessor.received_at, 'message-received', identity(predecessor))]),
+    line(boundary === 'acceptance' ? journalAt + 3 : inputAt, 'message-received', identity(head)),
+    ...(boundary === 'acceptance' ? [] : [line(journalAt + 3, 'message-delivered',
+      `${identity(predecessor)} at=${journalAt + 2} wait_ms=1002`)]),
+    line(stuckAt, 'delivery-stuck', `${identity(head)} reason=covered-held age_ms=${stuckAt - head.received_at} ad_wait=dialog`),
+  ].join('\n') + '\n'
+  mkdirSync(join(h.root, 'queue'))
+  writeFileSync(join(h.root, 'queue/busy.jsonl'), records.map(record => JSON.stringify(record)).join('\n') + '\n')
+  writeFileSync(join(h.root, 'server.log'), log)
+  writeFileSync(join(h.root, 'config.json'), JSON.stringify({ test_timer_overrides: { delivery_stuck_after_ms: CLOCK_RACE_THRESHOLD_MS } }))
+  return { ...h, log, run: () => cli(h, 'no-stuck') }
+}
+
+test.each(['acceptance', 'successor', 'progress'] as const)('b.vz9 no-stuck bounds %s before its late log line', async boundary => {
+  const h = clockRaceReplay(boundary), result = await h.run()
+  expect(result).toMatchObject({ code: 0, err: [] })
+  assertNoLeak({ log: h.log, result })
+})
+
+test.each(['acceptance', 'successor', 'progress'] as const)('b.vz9 no-stuck rejects %s one ms before the journal bound permits', async boundary => {
+  const h = clockRaceReplay(boundary, true), result = await h.run()
+  expect(result.code).toBe(1)
+  expect(result.err.join(' ')).toContain('before a full no-Progress Stall')
+  assertNoLeak({ log: h.log, result })
+})
+
+test.each([['one notice', 1, false], ['two notices', 2, false], ['one notice after compaction', 1, true]] as const)(
+  'b.vz9 replays %s across delayed part publication', async (_label, count, compact) => {
+  const held = holdFirstSync(path => path.endsWith('/alpha.jsonl'), { armed: false })
+  const n = await makeDeliveryNoticeHarness({ fs: held.io.fs })
+  const push = n.logs.push.bind(n.logs)
+  n.logs.push = (...lines) => push(...lines.map(line => `[${new Date(n.h.clock.now()).toISOString()}] ${line}`))
+  try {
+    const item = await n.accept()
+    n.reporting.received(n.alpha, item)
+    await n.queue.append(n.alpha, fixedRecord(item.accepted.seq, ['one', 'two']))
+    if (compact) {
+      await n.queue.append(n.alpha, { v: 1, kind: 'submitted', seq: item.accepted.seq, attempt: 1, part: 1,
+        at: n.h.clock.now(), caller_uuid: n.queue.callerUuid!(), delivery_request_id: 'cscb/alpha/compaction/1',
+        instance_id: 'cscb_alpha', session_id: 'compaction-session' })
+      const tail = await n.accept({ ts: '1700000000.000002', key: { chat_id: 'C0TEST001', ts: '1700000000.000002' } })
+      n.reporting.received(n.alpha, tail)
+    }
+    await n.h.clock.advance(DELIVERY_STUCK_AFTER_MS - 1)
+    held.state.armed = true
+    const append = n.queue.append(n.alpha, deliveredRecord(item.accepted.seq, n.h.clock.now()))
+    await held.reached()
+    expect(n.queue.item(n.alpha, item.accepted.seq)!.records.some(r => r.kind === 'delivered')).toBe(false)
+    await n.h.clock.advance(1)
+    expect(n.logs.filter(line => line.includes('delivery-stuck:'))).toHaveLength(1)
+    held.gate.release()
+    await append
+    await n.flush()
+    if (count === 2) await n.h.clock.advance(DELIVERY_STUCK_AFTER_MS)
+    expect(n.logs.filter(line => line.includes('delivery-stuck:'))).toHaveLength(count)
+    const replay = () => runFixture('fixtures/real-case-assertions.ts', ['no-stuck', n.root, n.alpha, join(n.root, 'shim.log'), n.root])
+    writeFileSync(join(n.root, 'server.log'), n.logs.join('\n') + '\n')
+    const result = await replay()
+    expect(result).toMatchObject({ code: 0, err: [] })
+    assertNoLeak({ log: n.logs, result })
+    if (compact) {
+      // Replay captures receipt history. Compaction normalizes acceptances;
+      // merging that history must not change the same notice's verdict.
+      await n.queue.compact(n.alpha)
+      const after = await replay()
+      expect(after).toMatchObject({ code: 0, err: [] })
+      assertNoLeak(after)
+    }
+    if (count === 2) {
+      // One ambiguous part can account for one reset, not repeated resets.
+      const last = n.logs.filter(line => line.includes('delivery-stuck:')).at(-1)!
+      const duplicate = last.replace(/^\[[^\]]+\]/, `[${new Date(n.h.clock.now() + DELIVERY_STUCK_AFTER_MS).toISOString()}]`)
+      writeFileSync(join(n.root, 'server.log'), [...n.logs, duplicate].join('\n') + '\n')
+      const rejected = await replay()
+      expect(rejected.code).toBe(1)
+      expect(rejected.err.join(' ')).toContain('second Delivery stuck')
+      assertNoLeak(rejected)
+    }
+  } finally { held.gate.release(); await n.cleanup() }
+})
+
+test('b.vz9 another persona completion cannot prove local part publication', async () => {
+  const h = stallReplay({ progressAt: DELIVERY_STUCK_AFTER_MS - 1 })
+  const other = h.log.split('\n')[0]!.replace('message-received:', 'message-delivered:').replace('(key=busy)', '(key=other)')
+    .replace(new Date(REQUESTED_MS).toISOString(), new Date(REQUESTED_MS + DELIVERY_STUCK_AFTER_MS - 1).toISOString())
+  const log = h.log.replace(/(?=^.*delivery-stuck:)/m, other + '\n')
+  writeFileSync(join(h.root, 'server.log'), log)
+  const result = await h.run()
+  expect(result).toMatchObject({ code: 0, err: [] })
+  assertNoLeak({ log, result })
 })
 
 test.each([

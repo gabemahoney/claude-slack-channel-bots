@@ -18,7 +18,7 @@ import {
   type ThreadPostIntent, type ThreadPostOutcome, type ThreadMemoryOptions, type ThreadMemoryEvent,
 } from '../../src/thread-memory.ts'
 import { createFakeClock, type FakeClock } from './fake-clock.ts'
-import { durableIo, heldStep } from './durable-io.ts'
+import { durableIo, heldStep, JOURNAL_METADATA_OPS, type ByteWrite } from './durable-io.ts'
 import { makePersona, makePersonaConfigInput } from './persona-config.ts'
 import { createThreadMemoryRetries, type ThreadMemoryRetries, type ThreadMemoryRetryEvent } from '../../src/thread-memory-retry.ts'
 import { createThreadMemoryReporting } from '../../src/thread-memory-reports.ts'
@@ -86,17 +86,24 @@ export function readThreads(dir: string, key: string = THREAD_PERSONAS.primary):
   })
 }
 
-/** `fsync` and `rename` are the callback forms journal writers wait on; the
- * `Sync` forms are what read-time quarantine and other blocking writers use. */
-export type ThreadFsOperation = 'openSync' | 'readFileSync' | 'readdirSync' | 'writeSync' | 'fsyncSync' | 'renameSync' | 'fsync' | 'rename' | 'unlinkSync' | 'ftruncateSync' | 'readSync' | 'fstatSync' | 'closeSync'
+/** Rewrites use callback byte I/O and metadata. Appends retain blocking byte
+ * writes and metadata; read-time quarantine also uses blocking durability calls.
+ * Metadata faults named with a legacy Sync suffix cover either metadata form;
+ * byte-write faults distinguish `write` (rewrite) from `writeSync` (append). */
+export type ThreadFsOperation = 'stat' | 'mkdir' | 'chmod' | 'open' | 'close' | 'unlink' | 'statSync' | 'mkdirSync' | 'chmodSync' | 'openSync' | 'readFileSync' | 'readdirSync' | 'write' | 'writeSync' | 'fsyncSync' | 'renameSync' | 'fsync' | 'rename' | 'unlinkSync' | 'ftruncateSync' | 'readSync' | 'fstatSync' | 'closeSync'
 export interface ThreadFsCall { op: string; path: string; flags?: string | number; length?: number }
 export function threadFsControls(dir: string) {
-  const calls: ThreadFsCall[] = [], descriptors = new Map<number, string>()
+  const calls: ThreadFsCall[] = []
+  const writeCalls = new WeakMap<ByteWrite, ThreadFsCall>()
+  const control = {
+    beforeWrite: (_write: ByteWrite, _call: ThreadFsCall): void => {},
+    afterWrite: (_write: ByteWrite, _written: number, _call: ThreadFsCall): void => {},
+  }
   const faults: Array<{ op: ThreadFsOperation; path: (path: string) => boolean; error: Error; left: number }> = []
   const holds: Array<{ op: ThreadFsOperation; path: (path: string) => boolean; gate: ReturnType<typeof heldStep>; reach: () => void }> = []
-  const pathOf = (arg: unknown) => typeof arg === 'number' ? descriptors.get(arg) ?? '<unknown-fd>' : String(arg)
+  const pathOf = (arg: unknown) => typeof arg === 'number' ? durable.paths.get(arg) ?? '<unknown-fd>' : String(arg)
   const check = (op: string, path: string) => {
-    const fault = faults.find(f => f.op === op && f.left > 0 && f.path(path))
+    const fault = faults.find(f => (f.op === op || JOURNAL_METADATA_OPS.some(meta => f.op === `${meta}Sync` && op === meta)) && f.left > 0 && f.path(path))
     if (fault) { fault.left--; throw fault.error }
   }
   const invoke = (op: string, args: unknown[]) => {
@@ -105,18 +112,30 @@ export function threadFsControls(dir: string) {
       ...(op === 'readSync' ? { length: args[3] as number } : {}) })
     check(op, path)
     const value = Reflect.apply(Reflect.get(fs, op), fs, args)
-    if (op === 'openSync') descriptors.set(value as number, path)
-    if (op === 'closeSync') descriptors.delete(args[0] as number)
     return value
   }
-  const durable = durableIo({ before(step) {
+  const durable = durableIo({ beforeMetadata(step) {
+    const op = step.form === 'sync' ? `${step.op}Sync` : step.op
+    calls.push({ op, path: step.path, ...(step.op === 'open' ? { flags: step.flags } : {}) })
+    check(op, step.path)
+    const hold = holds.find(h => h.op === op && h.path(step.path))
+    if (hold) { holds.splice(holds.indexOf(hold), 1); hold.reach(); return hold.gate.promise }
+  }, beforeWrite(step) {
+    const op = step.form === 'sync' ? 'writeSync' : 'write', path = pathOf(step.fd)
+    const call = { op, path, length: step.length }
+    calls.push(call); writeCalls.set(step, call)
+    check(op, path)
+    control.beforeWrite(step, call)
+  }, afterWrite(step, written) {
+    control.afterWrite(step, written, writeCalls.get(step)!)
+  }, before(step) {
     const op = step.form === 'sync' ? `${step.op}Sync` : step.op, path = step.fd === undefined ? step.path : pathOf(step.fd)
     calls.push({ op, path })
     check(op, path)
     const hold = holds.find(h => h.op === op && h.path(path))
     if (hold) { holds.splice(holds.indexOf(hold), 1); hold.reach(); return hold.gate.promise }
   } })
-  const durableOps = new Set(['fsyncSync', 'renameSync', 'fsync', 'rename'])
+  const durableOps = new Set(['writeSync', 'write', 'fsyncSync', 'renameSync', 'fsync', 'rename', ...JOURNAL_METADATA_OPS.flatMap(op => [op, `${op}Sync`])])
   // The target is the durable seam's own copy, so its mark survives a read or a spread.
   const seam = new Proxy({ ...durable.fs }, { get(target, property) {
     if (typeof property === 'string' && durableOps.has(property)) return Reflect.get(durable.fs, property)
@@ -129,14 +148,14 @@ export function threadFsControls(dir: string) {
     return (p: string) => p === path || p.startsWith(`${path}.`) || p.startsWith(join(dir, 'threads', `${key}.unreadable-`))
   }
   return {
-    fs: seam, calls, durable,
+    fs: seam, calls, durable, control,
     fail(op: ThreadFsOperation, key: string = THREAD_PERSONAS.primary, options: { times?: number; code?: string; match?: (path: string) => boolean } = {}) {
       const error = Object.assign(new Error(`fixture ${op} refused`), { code: options.code ?? 'EIO' })
       faults.push({ op, path: options.match ?? journalPaths(key), error, left: options.times ?? Infinity })
       return error
     },
-    /** Hold the next matching callback `fsync` or `rename` until released or failed; `reached` resolves when it is held. */
-    hold(op: 'fsync' | 'rename', key: string = THREAD_PERSONAS.primary, options: { match?: (path: string) => boolean } = {}) {
+    /** Hold the next matching callback durability or metadata call; `reached` resolves when it is held. */
+    hold(op: 'fsync' | 'rename' | 'stat' | 'mkdir' | 'chmod' | 'open' | 'close' | 'unlink', key: string = THREAD_PERSONAS.primary, options: { match?: (path: string) => boolean } = {}) {
       const gate = heldStep(), reached = Promise.withResolvers<void>()
       holds.push({ op, path: options.match ?? journalPaths(key), gate, reach: reached.resolve })
       return { ...gate, reached: reached.promise }
@@ -144,7 +163,7 @@ export function threadFsControls(dir: string) {
     heal() { faults.length = 0 },
     removeJournal(key: string = THREAD_PERSONAS.primary) { fs.unlinkSync(threadPath(dir, key)) },
     reset() { calls.length = 0 },
-    writes() { return calls.filter(c => ['writeSync', 'ftruncateSync', 'renameSync', 'rename', 'unlinkSync', 'mkdirSync', 'chmodSync', 'fchmodSync'].includes(c.op) || (c.op === 'openSync' && c.flags !== 'r')) },
+    writes() { return calls.filter(c => ['write', 'writeSync', 'ftruncateSync', 'renameSync', 'rename', 'unlink', 'unlinkSync', 'mkdir', 'mkdirSync', 'chmod', 'chmodSync', 'fchmodSync'].includes(c.op) || (['open', 'openSync'].includes(c.op) && c.flags !== 'r')) },
   }
 }
 

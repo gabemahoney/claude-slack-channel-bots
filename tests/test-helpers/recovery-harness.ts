@@ -136,7 +136,7 @@ import {
   type LiveRowSequenceStopReason,
   type RetiredKeyAttemptStart,
 } from '../../src/live-row-sequence.ts'
-import { decideSessionAdmission, getSessionByPersona, registerSession, unregisterSession, type SessionAdmission, type SessionEntry } from '../../src/registry.ts'
+import { decideSessionAdmission, getSessionByPersona, registerSession, unregisterSession, type SessionAdmission, type SessionAdmissionIdentity, type SessionEntry } from '../../src/registry.ts'
 import { makeSessionServer, makeTransport } from './persona-routing-harness.ts'
 import {
   _resetRestartState,
@@ -878,7 +878,7 @@ export interface RecoveryHarness {
    * Decide one MCP session whose roots working directory is `rootsPath`, as
    * `handleInitialized` decides it; see the module comment.
    */
-  admitSession(rootsPath: string): SessionAdmission
+  admitSession(identity: SessionAdmissionIdentity | string): SessionAdmission
   /** Whether the old-life wait's unclassified-error episode on held instance id `instanceId` is open (read-only). */
   oldLifeWaitUnclassifiedOpen(instanceId: string): boolean
   /**
@@ -1175,8 +1175,8 @@ export function makeRecoveryHarness(options: RecoveryHarnessOptions = {}): Recov
   // three holds are recorded in `latchEvents`; the slow-recovery and
   // stuck-launch ends are not (their effects are read through `slowRecovery`
   // and `episodes`), so a latch's events are the set, three holds and the
-  // notice. The session manager's installer comes with the other installs
-  // below.
+  // notice. The session manager installs this latch before building its
+  // re-check service, matching production's read-lifetime boundary.
   const latchEvents: RecoveryLatchEvent[] = []
   const latch = createConflictLatch({ log })
   const hold = (key: string, name: RecoveryLatchHold): void => {
@@ -1221,7 +1221,8 @@ export function makeRecoveryHarness(options: RecoveryHarnessOptions = {}): Recov
     ),
     bindConflictNotice(latch, noticeEpisodes),
   ]
-  // As main builds it, right after the notice: the latch
+  setConflictLatch(latch)
+  // As main builds it, after installing the latch: the latch
   // re-check through the session manager's one builder, over the latch, the
   // harness clock (each re-check timer tracked, so `latchRecheck.nextDueAt`
   // and `advanceToRecheck` find it), the harness's serializer (main()'s
@@ -1493,9 +1494,6 @@ export function makeRecoveryHarness(options: RecoveryHarnessOptions = {}): Recov
   setSessionNotifier((key, text) => {
     notices.push({ key, text })
   })
-  // As main() installs it, before any launch: the collision ladder latches
-  // through it and launches no latched persona.
-  setConflictLatch(latch)
   // As main installs it, before any launch: a reuse
   // spawn's ErrInvalidFlags holds the persona through it, and no held
   // persona's launch makes an agent-director call.
@@ -2314,8 +2312,8 @@ export function makeRecoveryHarness(options: RecoveryHarnessOptions = {}): Recov
     // serving connection, bring-up outcome and live applied set as the
     // relaunch gate, its line to `console.error` (`errors`), and the session
     // manager's held-directory query over the one hold set.
-    admitSession: (rootsPath) =>
-      decideSessionAdmission(rootsPath, appliedConfig().personas, {
+    admitSession: (identity) =>
+      decideSessionAdmission(identity, appliedConfig().personas, {
         isPersonaUp: createPersonaUpPredicate({ status: () => SERVING }, upQuery),
         // As handleInitialized's `describePersonaNotUpByKey`: the persona's
         // bring-up state rendered by `describePersonaNotUp`; the harness's
