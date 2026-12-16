@@ -140,6 +140,13 @@ test.each([undefined, null, 'PRIVATE CONTEXT', 42, {}])('hook evidence with nona
   assertNoLeak(result)
 })
 
+test.each(['enqueue', 'dequeue', 'remove', 'popAll', 'PRIVATE QUEUE CONTENT'])('queue operation projection: %s', operation => {
+  const result = projectClaudeFailure(entry(123, { type: 'queue-operation', operation, content: 'PRIVATE QUEUE CONTENT' }))
+  expect(result).toMatchObject({ offset: 123, operation: operation === 'PRIVATE QUEUE CONTENT' ? 'unrecognized' : operation, batch_slots: 0 })
+  expect(JSON.stringify(result)).not.toContain('PRIVATE QUEUE CONTENT')
+  assertNoLeak(result)
+})
+
 test.each(['user string', 'user blocks', 'queued string', 'queued blocks'])('%s notification retention keeps linkage only and scrubs IDs', async shape => {
   const root = mkdtempSync(join(tmpdir(), 'notification-evidence-'))
   try {

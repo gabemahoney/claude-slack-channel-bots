@@ -1356,6 +1356,21 @@ send or delivery occurred. Only after this proof, with the server stopped,
 does it release the faults under their lock and restart; including the
 receipted pre-pause turn, cumulative delivery checks remain 14, 34 and 54 items.
 
+In Test 32's covered lost-reply leg, fault consumption records rule selection
+before the real send. Before killing Claude, the scenario separately waits
+up to 180 seconds for the real call's completion and then up to 180 seconds
+for exactly one native intake of that Pair's fixed part in its original
+session. One fixture helper owns both barriers.
+
+Queue activity and AD Final
+`sent_unconfirmed` alone cannot prove intake. The shim still hides the native
+response from CSCB; its private `.results` sidecar keeps only bounded call
+identity, exit status and allow-listed AD class/reason metadata.
+
+The ordinary
+post-restart audit still requires pair-lookup recovery, no resend, no duplicate
+intake and all 34 exact FIFO receipts before latency work starts.
+
 #### Heavy inventory and invocation
 
 For the full check, use the [scheduler lanes](../docker/README.md#the-scheduler-lanes-lane-2b-and-the-heavy-run) kit: three scheduler Claude jobs

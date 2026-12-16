@@ -28,7 +28,8 @@ import { makeMultiPersonaConfig } from './test-helpers/persona-config.ts'
 import { promptEntry } from './test-helpers/working-row-panes.ts'
 import { packageReceiptAdapters, profileReceiptAdapters, auditReceipts, captureReceiptJournal, deliveryFailureEvidence, jsonLines, readTranscripts, receiptJournal, receiptProgress, reportUsage, threadLatency, threadSampleIntervals, THREAD_N2_MIN_SAMPLES, THREAD_N2_TYPING_MS, THREAD_N2_DELIVERY_MS, workloadItem, workloadItems, type ShimSend, type ThreadLatencyOptions, receiptAuditMode, durableCoveredReceipt, lastDeliveredUserTurn, personaTranscripts, readShimLog, receiptTakes, shimWords, shimCommand } from './integration/fixtures/transcript-receipts.ts'
 import { ADMISSION_ROW_MAX_REQUESTS, checkAc76Admission, connectionVersion, projectAdmissionRow, type AdmissionAdapters, type AdmissionOptions } from './integration/fixtures/ac76-admission.ts'
-import { callArgument } from './integration/fixtures/real-case-assertions.ts'
+import { callArgument, assertCoveredFaultBoundary, shimCalls } from './integration/fixtures/real-case-assertions.ts'
+import { coveredCallResults, type CoveredCallResult } from './integration/fixtures/transcript-receipts.ts'
 import { runFixture, runRealSlice, runTest33Slice, SITE_SLICES, type RealSlice, type Site, type Test33Leg, type Test33Result } from './test-helpers/test33-receipt-boundary.ts'
 
 test('package receipt adapter loads the current profile parser and exact matcher', async () => {
@@ -1415,8 +1416,173 @@ test('covered failure evidence counts submitted attempts and wrapped take-ins wi
   h.save()
   const evidence = deliveryFailureEvidence(h.options, h.entries(), h.adapters)
   expect(evidence).toMatchObject({ reason: 'open-part', sessionTakeins: 1,
+    exactMatches: [{ seq: 1, part: 1, count: 1 }],
     head: { attempts: 1, exactReceipts: 1, recentAttempts: [{ kind: 'covered' }] } })
   expect(JSON.stringify(evidence)).not.toContain('covered 0')
+})
+
+test('lost-response completion projection executes the shim producer and retains only safe metadata', async () => {
+  const h = await fixture(false), output = join(h.options.stateDir, 'native-output.json')
+  const shim = readFileSync(join(import.meta.dir, 'integration/fixtures/agent-director-shim.sh'), 'utf8')
+  const start = shim.indexOf('record_lost_reply() {'), end = shim.indexOf('\n}\n', start) + 3
+  expect(start).toBeGreaterThan(0)
+  const producer = shim.slice(start, end)
+  for (const value of [
+    { class: 'sent_unconfirmed', reason: 'wait_turn_raced', final: true, content: 'PRIVATE BODY' },
+    { class: { private: 'PRIVATE BODY' }, reason: 'PRIVATE BODY', final: 'PRIVATE BODY' },
+  ]) {
+    writeFileSync(output, JSON.stringify(value))
+    const r = Bun.spawnSync(['bash', '-c', producer + '\nlog="$1"; call_offset=123; call_start="$EPOCHREALTIME"; record_lost_reply "$2" 0',
+      'projection-control', h.shimLog, output], { env: hostSafeChildEnv(h.options.stateDir, { tools: ['bash'] }), timeout: 2000 })
+    expect({ code: r.exitCode, out: r.stdout.toString(), err: r.stderr.toString() }).toEqual({ code: 0, out: '', err: '' })
+  }
+  const raw = readFileSync(h.shimLog + '.results', 'utf8'), results = coveredCallResults(raw)
+  expect(results).toHaveLength(2)
+  expect(results[0]).toMatchObject({ exit_code: 0, final: true, result_class: 'sent_unconfirmed', reason: 'wait_turn_raced', call_offset: 123 })
+  expect(results[1]).toMatchObject({ final: null, result_class: 'unavailable', reason: 'unavailable' })
+  expect(raw).not.toContain('PRIVATE BODY')
+  expect(coveredCallResults(raw + '{"partial":')).toEqual(results)
+})
+
+async function lostReplyCaptureFixture(mode: string) {
+  const h = await fixture(false), real = join(h.options.stateDir, 'inert-real')
+  writeFileSync(real, `#!/usr/bin/python3
+import json, os, signal, socket, sys
+root, mode, prefix = sys.argv[1:]
+if mode == "hold":
+    with socket.socket(socket.AF_UNIX) as hold:
+        hold.connect(root + "/ready.sock")
+        hold.sendall((json.dumps([os.getpid(), os.getppid()]) + "\\n").encode())
+        hold.recv(1)
+        raise AssertionError("held producer released without cancellation")
+os.write(1, b'{"class":"held","reason":"turn_running","final":false,"body":"PRIVATE BODY"}\\n')
+if mode == "oversize":
+    # Eight MiB exceeds pipe capacity. A failed write must fail this producer.
+    for _ in range(128):
+        pending = memoryview(b"x" * 65536)
+        while pending:
+            pending = pending[os.write(1, pending):]
+with open(root + "/state.bin", "wb") as f:
+    f.write(b"x" * 131072)
+with open(root + "/after-output", "w") as f:
+    f.write("complete")
+with open(root + "/capture-stat.json", "w") as f:
+    info = os.stat(prefix)
+    json.dump([info.st_size, info.st_mode & 0o777], f)
+if mode == "signal":
+    os.kill(os.getpid(), signal.SIGUSR1)
+sys.exit(17)
+`, { mode: 0o700 })
+  const shim = readFileSync(join(import.meta.dir, 'integration/fixtures/agent-director-shim.sh'), 'utf8')
+  const start = shim.indexOf('record_lost_reply() {'), end = shim.indexOf('\n}\n', start) + 3
+  const action = shim.indexOf('\n    unknown-typed)')
+  expect(action).toBeGreaterThan(end)
+  const branch = shim.slice(action, shim.indexOf('if call_needs_end', action))
+  const envelope = '{"err_name":"ErrTmuxUnresponsive","err_description":"inert lost response"}\n'
+  writeFileSync(join(dirname(h.shimLog), 'agent-director-unresponsive.json'), envelope)
+  const args = ['-c', shim.slice(start, end)
+    + '\nlog="$1"; faults="$1.faults"; real="$2"; call_offset=123; call_start="$EPOCHREALTIME"; set -- "$3" "$4" "$1.faults.reply.$$.out"; action=unknown-typed\nexec 7>&1 8>&2\ncase "$action" in'
+    + branch, 'capture-control', h.shimLog, real, h.options.stateDir, mode]
+  return { ...h, args, envelope }
+}
+
+test.each(['normal', 'oversize', 'signal'])('lost-response capture drains stdout and keeps real status (%s)', async mode => {
+  const h = await lostReplyCaptureFixture(mode)
+  const r = Bun.spawnSync(['bash', ...h.args], {
+    env: hostSafeChildEnv(h.options.stateDir, { tools: ['bash'] }), timeout: 2000,
+  })
+  expect({ code: r.exitCode, out: r.stdout.toString(), err: r.stderr.toString() }).toEqual({ code: 1, out: '', err: h.envelope })
+  expect(statSync(join(h.options.stateDir, 'state.bin')).size).toBe(131072)
+  expect(readFileSync(join(h.options.stateDir, 'after-output'), 'utf8')).toBe('complete')
+  const [bytes, permissions] = JSON.parse(readFileSync(join(h.options.stateDir, 'capture-stat.json'), 'utf8'))
+  expect(bytes).toBeLessThanOrEqual(65537); expect(permissions).toBe(0o600)
+  if (mode === 'oversize') expect(bytes).toBeGreaterThanOrEqual(65536)
+  const raw = readFileSync(h.shimLog + '.results', 'utf8')
+  expect(coveredCallResults(raw)).toMatchObject([{ exit_code: mode === 'signal' ? 138 : 17, final: mode === 'oversize' ? null : false,
+    result_class: mode === 'oversize' ? 'unavailable' : 'held', reason: mode === 'oversize' ? 'unavailable' : 'turn_running' }])
+  expect(raw).not.toContain('PRIVATE BODY')
+  expect(readdirSync(dirname(h.shimLog)).some(n => n.includes('.reply.'))).toBe(false)
+})
+
+test.each(['SIGTERM', 'SIGKILL'] as const)('lost-response cancellation closes caller streams and retires children (%s)', async signal => {
+  const h = await lostReplyCaptureFixture('hold')
+  // An isolated subreaper lets the control reap the orphaned monitor too.
+  // PID handles/syscalls remain correct when /proc exposes another namespace.
+  // The socket holds the ready producer until cancellation; all waits below
+  // observe EOF or process exits. The subprocess timeout is only a hang guard.
+  const harness = `
+import ctypes, glob, json, os, selectors, signal, socket, subprocess, sys
+root, selected, *args = sys.argv[1:]
+assert ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) == 0
+ready = socket.socket(socket.AF_UNIX)
+ready.bind(root + "/ready.sock")
+ready.listen(1)
+child = subprocess.Popen(["/bin/bash", *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+handles = []
+hold = None
+try:
+    hold, _ = ready.accept()
+    with hold.makefile("rb") as message:
+        pids = json.loads(message.readline())
+    assert len(pids) == 2
+    for pid in pids:
+        os.kill(pid, 0)
+        handles.append(os.pidfd_open(pid))
+    pending = glob.glob(root + "/*.reply.*")
+    with selectors.DefaultSelector() as streams:
+        streams.register(child.stdout, selectors.EVENT_READ)
+        streams.register(child.stderr, selectors.EVENT_READ)
+        child.send_signal(getattr(signal, selected))
+        sizes = []
+        while streams.get_map():
+            for key, _ in streams.select():
+                data = os.read(key.fileobj.fileno(), 65536)
+                sizes.append(len(data))
+                if not data:
+                    streams.unregister(key.fileobj)
+        eof = not streams.get_map()
+    rc = child.wait()
+    with selectors.DefaultSelector() as exits:
+        for handle in handles:
+            exits.register(handle, selectors.EVENT_READ)
+        while exits.get_map():
+            for key, _ in exits.select():
+                exits.unregister(key.fileobj)
+    reaped = False
+    while True:
+        try:
+            os.waitpid(-1, 0)
+        except ChildProcessError:
+            reaped = True
+            break
+    print(json.dumps(dict(eof=eof, output_bytes=sum(sizes), rc=rc,
+                          reaped=reaped, pending_before=len(pending), pending_after=len(glob.glob(root + "/*.reply.*")))))
+finally:
+    if child.poll() is None:
+        child.kill()
+    child.wait()
+    for handle in handles:
+        try:
+            signal.pidfd_send_signal(handle, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        os.close(handle)
+    if hold is not None:
+        hold.close()
+    ready.close()
+    while True:
+        try:
+            os.waitpid(-1, 0)
+        except ChildProcessError:
+            break
+`
+  const r = Bun.spawnSync(['python3', '-I', '-S', '-c', harness, h.options.stateDir, signal, ...h.args], {
+    env: hostSafeChildEnv(h.options.stateDir, { tools: ['python3'] }), timeout: 4500,
+  })
+  expect({ code: r.exitCode, err: r.stderr.toString() }).toEqual({ code: 0, err: '' })
+  expect(JSON.parse(r.stdout.toString())).toMatchObject({ eof: true, output_bytes: 0, rc: signal === 'SIGTERM' ? 143 : -9,
+    reaped: true, pending_before: 1, pending_after: 0 })
+  expect(existsSync(h.shimLog + '.results')).toBe(false)
 })
 
 test('legacy record cannot borrow a documented covered take-in', async () => {
@@ -1808,6 +1974,41 @@ test('b.it1 verb reader send-fault ignores a global value spelling send-keys',as
   expect(()=>assertCoveredSendFault(h.journal,[decoy],[h.fault('unknown-typed')],'cscb_alpha')).toThrow('no matching send call')
 })
 
+test.each(['consumed-only', 'queued-only', 'exact', 'changed-text', 'duplicate', 'foreign-session', 'foreign-path',
+  'sidechain', 'before-submit', 'wrong-call', 'wrong-offset', 'partial-result', 'failed-call', 'not-final'])(
+  'test32 pre-kill fault barrier: %s', async mode => {
+    const h = await coveredReceiptFixture(1)
+    const calls = shimCalls(readShimLog(h.shimLog)), send = calls.find(c => callArgument(c, '--text'))!
+    // Fixture call IDs are normally descriptive. The completion producer uses
+    // kernel PIDs; make this owned synthetic call obey that boundary too.
+    send.pid = '123'; send.ppid = '122'
+    const faults = [{ at: send.at, pid: send.pid, words: ['send-keys', 'send_mode=steer_turn', 'unknown-typed', '1'] }]
+    const finish: CoveredCallResult = { version: 1, at: send.at + 1, started_ms: send.at, call_offset: send.offset!,
+      pid: send.pid, ppid: send.ppid, exit_code: 0, final: true, result_class: 'sent_unconfirmed', reason: 'wait_turn_raced' }
+    if (mode === 'wrong-call') finish.started_ms--
+    if (mode === 'wrong-offset') finish.call_offset++
+    if (mode === 'failed-call') finish.exit_code = 1
+    if (mode === 'not-final') { finish.final = false; finish.result_class = 'queued' }
+    const raw = JSON.stringify(finish) + (mode === 'partial-result' ? '' : '\n')
+    const results = mode === 'consumed-only' ? [] : coveredCallResults(raw)
+    let entries = h.entries()
+    if (mode === 'queued-only') entries = [{ ...entries[0]!, kind: 'other', value: { type: 'queue-operation', operation: 'enqueue',
+      sessionId: 'session', content: h.takes[0].message.content } }]
+    if (mode === 'changed-text') entries[0]!.value.message.content = entries[0]!.value.message.content.replace('covered 0', 'covered X')
+    if (mode === 'duplicate') entries.push({ ...entries[0]!, offset: entries[0]!.offset + 100 })
+    if (mode === 'foreign-session') entries[0]!.value.sessionId = 'foreign'
+    if (mode === 'foreign-path') entries[0]!.path = join(dirname(h.transcript), 'foreign.jsonl')
+    if (mode === 'sidechain') entries[0]!.value.isSidechain = true
+    if (mode === 'before-submit') entries[0]!.at = send.at - 1000
+    const run = () => assertCoveredFaultBoundary(h.rows, calls, faults, 'cscb_alpha', results, entries)
+    if (['exact', 'failed-call', 'not-final'].includes(mode)) expect(run()).toMatchObject({ seq: 1, part: 1, session_id: 'session', offset: 0, batch_slots: 1,
+      result: { result_class: mode === 'not-final' ? 'queued' : 'sent_unconfirmed', reason: 'wait_turn_raced' } })
+    else expect(run).toThrow(/finish|exact native intake/)
+    // The earlier barrier can observe call completion even while intake is
+    // absent. It never supplies a receipt or changes the final receipt audit.
+    if (mode === 'queued-only') expect(assertCoveredFaultBoundary(h.rows, calls, faults, 'cscb_alpha', results)).toMatchObject({ seq: 1 })
+  })
+
 function coveredRecoveryVerbFixture() {
   const h = coveredVerbFixture()
   const repeat = {...h.send, at: h.lookup.at + NOT_NOW_RETRY_MS[0], pid: 'repeat', ppid: 'new'}
@@ -2119,7 +2320,7 @@ function shimMatcherCase(): string {
   return text.slice(start, end)
 }
 
-async function orderFaultLeg(coverage: string | undefined, options: { coveredSend?: boolean; omitConsumption?: boolean } = {}) {
+async function orderFaultLeg(coverage: string | undefined, options: { coveredSend?: boolean; omitConsumption?: boolean; missingBoundary?: string } = {}) {
   const h = await fixture(false), requests: string[][] = []
   const text = readFileSync(join(import.meta.dir, 'integration/test-32-fmk-real-order.sh'), 'utf8')
   const start = text.indexOf('# Twenty queued items:'), end = text.indexOf('# Admit each sample', start)
@@ -2143,7 +2344,7 @@ async function orderFaultLeg(coverage: string | undefined, options: { coveredSen
     ].join('\n'),
     '}',
     'wait_until() { local message="$2"; shift 2; "$@" || fail "$message"; }',
-    'case_assert() { bridge assertion "$@" >/dev/null; case "$1" in fault) [[ "$consumed" == "$2" ]] ;; covered-send-fault) [[ "$consumed" == unknown-typed ]] ;; esac; }',
+    `case_assert() { bridge assertion "$@" >/dev/null; [[ "$1" != '${options.missingBoundary ?? 'none'}' ]] || return 1; case "$1" in fault) [[ "$consumed" == "$2" ]] ;; covered-send-fault) [[ "$consumed" == unknown-typed ]] ;; esac; }`,
     'real_kill_and_reconcile() { bridge kill "$@" >/dev/null; }',
     'start_server() { bridge restart >/dev/null; }', 'real_wait_relaunch() { bridge relaunch >/dev/null; }',
     'real_wait_delivery() { bridge delivery "$@" >/dev/null; while (( $# )) && [[ "$1" != -- ]]; do shift; done; if (( $# )); then shift; "$@"; fi; }',
@@ -2158,7 +2359,17 @@ test.each([undefined, 'not_covered', 'covered'])('test32 fault leg consumes a tr
   expect(r.requests).toContainEqual(['consumed', coverage === 'covered' ? 'unknown-typed' : 'swallow'])
   expect(r.requests).toContainEqual(['kill', 'alpha'])
   expect(r.requests.some(r => r[0] === 'delivery' && r[1] === 'alpha' && r[2] === '34')).toBe(true)
-  if (coverage === 'covered') expect(r.requests).toContainEqual(['assertion', 'covered-lost-reply-proof', '34', '0'])
+  if (coverage === 'covered') {
+    expect(r.requests).toContainEqual(['assertion', 'covered-lost-reply-proof', '34', '0'])
+    const order = r.requests.filter(r => r[0] === 'kill' || r[0] === 'assertion').map(r => r[0] === 'kill' ? 'kill' : r[1])
+    expect(order.slice(0, 4)).toEqual(['covered-send-fault', 'covered-call-finished', 'covered-pre-kill-intake', 'kill'])
+  }
+})
+
+test.each(['covered-call-finished', 'covered-pre-kill-intake'])('test32 refuses kill without %s', async missingBoundary => {
+  const r = await orderFaultLeg('covered', { missingBoundary })
+  expect(r.code).toBe(1)
+  expect(r.requests.some(r => r[0] === 'kill' || r[0] === 'restart')).toBe(false)
 })
 
 test('ordinary covered send cannot satisfy test32 legacy fault leg', async () => {

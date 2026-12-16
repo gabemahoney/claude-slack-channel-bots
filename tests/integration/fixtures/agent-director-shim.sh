@@ -113,6 +113,127 @@ call_needs_end() {
     return 0
 }
 
+# Lost-response calls keep a separate, bounded metadata record, never native
+# output. This is completion evidence, distinct from early fault consumption.
+# Bind it to the original call's offset/PID/PPID/start, not a reused PID alone.
+record_lost_reply() {
+    /usr/bin/python3 -I -S -c '
+import fcntl, json, os, selectors, signal, subprocess, sys, time
+path, output, offset, pid, ppid, started, mode, *command = sys.argv[1:]
+# No inherited duplicate of a caller pipe may outlive the shim. stdout and
+# stderr were redirected before this interpreter started; close all extra FDs.
+for fd in os.listdir("/proc/self/fd"):
+    if int(fd) > 2:
+        try:
+            os.close(int(fd))
+        except OSError:
+            pass
+classes = {"held", "queued", "delivered_confirmed", "sent_unconfirmed", "not_started"}
+reasons = {"exact_receipt", "exact_intake", "wait_turn_raced", "handed_over_not_proven", "confirmation_off", "launch_ended", "transport_uncertain", "admission_unknown", "awaiting_proof", "delivered", "confirmed",
+           "turn_running", "dialog", "compaction", "earlier_message", "handover_in_progress", "agent_starting", "route_unavailable", "readiness_unknown", "input_unresolved", "record_deleted", "conversation_replaced", "delivery_switched"}
+def record_result(rc):
+    if not offset.isdecimal() or int(offset) <= 0:
+        return
+    result = {}
+    try:
+        with open(output, "rb") as f:
+            raw = f.read(65537)
+        if len(raw) <= 65536:
+            value = json.loads(raw)
+            if isinstance(value, dict):
+                result = value
+    except (OSError, ValueError):
+        pass
+    record = dict(version=1, at=time.time_ns() // 1000000, call_offset=int(offset), pid=pid, ppid=ppid,
+                  started_ms=float(started) * 1000, exit_code=rc,
+                  final=result.get("final") if type(result.get("final")) is bool else None,
+                  result_class=result.get("class") if isinstance(result.get("class"), str) and result.get("class") in classes else "unavailable",
+                  reason=result.get("reason") if isinstance(result.get("reason"), str) and result.get("reason") in reasons else "unavailable")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    with os.fdopen(fd, "a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        f.write(json.dumps(record, separators=(",", ":")) + "\n")
+if mode != "--capture":
+    record_result(int(mode))
+    sys.exit(0)
+
+class Cancelled(BaseException):
+    pass
+def cancel(*_):
+    raise Cancelled()
+for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+    signal.signal(sig, cancel)
+child = None
+reaped = False
+try:
+    if os.getppid() != int(pid):
+        raise Cancelled()
+    parent_fd = os.pidfd_open(int(pid))
+    with selectors.DefaultSelector() as events:
+        events.register(parent_fd, selectors.EVENT_READ, "parent")
+        if events.select(0):
+            raise Cancelled()
+        os.umask(0o077)
+        with open(output, "xb") as prefix:
+            child = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                     close_fds=True, start_new_session=True)
+            child_fd = os.pidfd_open(child.pid)
+            events.register(child_fd, selectors.EVENT_READ, "child")
+            events.register(child.stdout, selectors.EVENT_READ, "stdout")
+            remaining, eof, ended = 65537, False, False
+            deadline, terminating = time.monotonic() + 180, False
+            while not (eof and ended):
+                now = time.monotonic()
+                if now >= deadline:
+                    try:
+                        os.killpg(child.pid, signal.SIGKILL if terminating else signal.SIGTERM)
+                    except ProcessLookupError:
+                        pass
+                    terminating, deadline = True, now + 5
+                ready = events.select(max(0, deadline - time.monotonic()))
+                if any(key.data == "parent" for key, _ in ready):
+                    raise Cancelled()
+                for key, _ in ready:
+                    if key.data == "child":
+                        ended = True
+                        events.unregister(child_fd)
+                    elif key.data == "stdout":
+                        data = os.read(child.stdout.fileno(), 65536)
+                        if not data:
+                            eof = True
+                            events.unregister(child.stdout)
+                        else:
+                            # Drain through EOF even after the private prefix is full.
+                            if remaining:
+                                saved = data[:remaining]
+                                prefix.write(saved)
+                                remaining -= len(saved)
+                                if remaining == 0:
+                                    prefix.flush()
+            if events.select(0) or os.getppid() != int(pid):
+                raise Cancelled()
+        rc = child.wait()
+        reaped = True
+        record_result(rc if rc >= 0 else 128 - rc)
+except Cancelled:
+    pass
+finally:
+    if child is not None and not reaped:
+        try:
+            os.killpg(child.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        child.wait(timeout=5)
+    try:
+        os.unlink(output)
+    except FileNotFoundError:
+        pass
+' "${log}.results" "$1" "${call_offset}" "$$" "${PPID}" "${call_start}" "$2" "${@:3}" > /dev/null 2>&1 &
+    # Waiting on a background child lets Bash apply a pending termination trap.
+    local monitor_pid=$!
+    wait "${monitor_pid}"
+}
+
 # Fork only: no registration acknowledgement, interpreter startup or death
 # wait in the calling shell. All observer failures leave completion unknown.
 observe_call_end() {
@@ -338,7 +459,16 @@ case "${action}" in
         printf '{"err_name":"ErrCantSend","err_description":"counted capacity refusal","err_details":{"class":"cant_send","reason":"%s","resend_safe":true,"retry_with":"new_send","limit":{"actual":2,"allowed":1}}}\n' "${action#cant-send=}" >&2
         exit 1 ;;
     delay=*) ms="${action#delay=}"; printf -v seconds '%d.%03d' "$((10#${ms}/1000))" "$((10#${ms}%1000))"; /usr/bin/sleep "${seconds}" ;;
-    unknown-typed) "${real}" "$@" >/dev/null 2>/dev/null || true ;;
+    unknown-typed)
+        # Every helper redirects both caller streams and closes extra FDs.
+        # The supervisor drains stdout, bounds its private prefix, and watches
+        # this shim through a pidfd, including when SIGKILL bypasses our traps.
+        reply="${faults}.reply.$$"
+        trap 'exit 129' HUP
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
+        record_lost_reply "${reply}.out" --capture "${real}" "$@" || true
+        trap - HUP INT TERM ;;
 esac
 if [[ "${action}" == unknown-typed || "${action}" == unknown-untyped ]]; then
     /usr/bin/cat "${log%/*}/agent-director-unresponsive.json" >&2 || exit 70

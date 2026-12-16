@@ -462,6 +462,31 @@ export function receiptTakes(entries: readonly TranscriptEntry[]): TranscriptEnt
     return e.kind === 'take-in' && e.text !== undefined ? [e] : []
   })
 }
+/** Structural slot count from the same strict recognizer as the oracle. */
+export function coveredBatchSlotCount(entry: TranscriptEntry): number { return coveredTexts(entry).length }
+
+export interface CoveredCallResult {
+  version: number; at: number; call_offset: number; pid: string; ppid: string; started_ms: number
+  exit_code: number; final: boolean | null; result_class: string; reason: string
+}
+const resultClasses = ['held', 'queued', 'delivered_confirmed', 'sent_unconfirmed', 'not_started', 'unavailable']
+const resultReasons = ['exact_receipt', 'exact_intake', 'wait_turn_raced', 'handed_over_not_proven', 'confirmation_off', 'launch_ended',
+  'transport_uncertain', 'admission_unknown', 'awaiting_proof', 'delivered', 'confirmed', 'unavailable',
+  'turn_running', 'dialog', 'compaction', 'earlier_message', 'handover_in_progress', 'agent_starting', 'route_unavailable',
+  'readiness_unknown', 'input_unresolved', 'record_deleted', 'conversation_replaced', 'delivery_switched']
+/** Never project arbitrary result fields, strings or partial sidecar records. */
+export function coveredCallResults(log: string): CoveredCallResult[] {
+  return completeShimLog(log).split('\n').filter(Boolean).flatMap(line => {
+    let r: any
+    try { r = JSON.parse(line) } catch { return [] }
+    if (r?.version !== 1 || !Number.isFinite(r.at) || !Number.isFinite(r.started_ms) || r.at < r.started_ms
+      || !Number.isSafeInteger(r.call_offset) || r.call_offset <= 0 || !/^[1-9][0-9]*$/.test(r.pid)
+      || !/^[1-9][0-9]*$/.test(r.ppid) || !Number.isSafeInteger(r.exit_code) || r.exit_code < 0 || r.exit_code > 255
+      || (r.final !== null && typeof r.final !== 'boolean') || !resultClasses.includes(r.result_class) || !resultReasons.includes(r.reason)) return []
+    return [{ version: 1, at: r.at, call_offset: r.call_offset, pid: r.pid, ppid: r.ppid, started_ms: r.started_ms,
+      exit_code: r.exit_code, final: r.final, result_class: r.result_class, reason: r.reason }]
+  })
+}
 export function coveredPart(journal: readonly any[], seq: number, part: number, delivered: any): boolean {
   return delivered?.ad !== undefined || delivered?.receipt?.path === 'agent-director:get-delivery'
     || journal.some(r => r.kind === 'submitted' && r.seq === seq && r.part === part
@@ -585,7 +610,9 @@ function coveredFailureBinding(error: CoveredReceiptAuditError, key: string, jou
       .map(r => ({ session_id: id(r.session_id, 'session'), instance_id: id(r.instance_id, 'instance'), delivery_request_id: id(r.delivery_request_id, 'request') })),
     completion: delivered ? { session_id: id(delivered.ad?.session_id, 'session'),
       path: delivered.receipt?.path === 'agent-director:get-delivery' ? 'agent-director:get-delivery' : 'other', uuid: id(delivered.receipt?.uuid, 'request') } : null,
-    candidates: candidates.map(e => ({ basename: id(basename(e.path), 'basename'), sessionId: id(e.value?.sessionId, 'session'), at: Number.isFinite(e.at) && e.at >= 0 ? e.at : null })) }
+    candidates: candidates.map(e => ({ basename: id(basename(e.path), 'basename'), sessionId: id(e.value?.sessionId, 'session'),
+      offset: Number.isSafeInteger(e.offset) && e.offset >= 0 ? e.offset : null, batch_slots: coveredBatchSlotCount(e),
+      at: Number.isFinite(e.at) && e.at >= 0 ? e.at : null })) }
 }
 /** The indices of a part's shim text sends AD refused, so nothing was typed
  * (b.88t). A send counts only when it lies inside one refused attempt's
@@ -839,7 +866,13 @@ export function deliveryFailureEvidence(options: AuditOptions, entries: readonly
   let ownEntries: TranscriptEntry[] = [], sessionEvidenceReadable = true
   try { ownEntries = personaTranscripts(options.key, journal, readFileSync(join(options.stateDir, 'server.log'), 'utf8').split('\n'), entries) } catch { sessionEvidenceReadable = false }
   const attempts = head ? journal.filter(r => (r.kind === 'sent' || r.kind === 'submitted') && r.seq === head.seq) : []
+  let callResults: CoveredCallResult[] = []
+  try { callResults = coveredCallResults(readFileSync(options.shimLog + '.results', 'utf8')) } catch { /* Optional evidence only. */ }
   return { reason, journalReadable,
+    exactMatches: accepted.flatMap(item => parts(item).map((text, index) => ({ seq: numeric(item.seq), part: index + 1,
+      count: receiptTakes(ownEntries).filter(e => e.at >= item.received_at
+        && textMatches(e, text, coveredPart(journal, item.seq, index + 1, undefined), adapters)).length }))),
+    callResults,
     binding: bindingError ? coveredFailureBinding(bindingError, options.key, journal, entries, ownEntries) : null,
     accepted: accepted.filter(r => r.reminder_for === undefined).length,
     reminders: accepted.filter(r => r.reminder_for !== undefined).length, expected: numeric(options.expectedCount), open: open.length,

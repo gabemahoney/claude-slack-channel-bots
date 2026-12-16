@@ -2,7 +2,7 @@
 import { closeSync, constants, existsSync, openSync, readFileSync, writeFileSync } from 'node:fs'
 import { basename, join, relative } from 'node:path'
 import type { TranscriptEntry } from '../integration/fixtures/transcript-receipts.ts'
-import { claudeWakePrefix, claudeWakeSuffix, claudeWakeEvent } from '../integration/fixtures/transcript-receipts.ts'
+import { claudeWakePrefix, claudeWakeSuffix, claudeWakeEvent, coveredBatchSlotCount } from '../integration/fixtures/transcript-receipts.ts'
 import { taskNotificationFields } from './native-task-notification.ts'
 
 export const AI_FAILURE_PREFIX = 'real-agent-failure-evidence: '
@@ -160,6 +160,8 @@ function attachmentMetadata(value: any) {
 export function projectClaudeFailure(entry: TranscriptEntry) {
   const v = entry.value, m = v?.message
   return boundedRecord({ stream: basename(entry.path), sidechain: entry.path.includes('/subagents/'), offset: entry.offset,
+    batch_slots: coveredBatchSlotCount(entry),
+    ...(v?.type === 'queue-operation' ? { operation: ['enqueue', 'dequeue', 'remove', 'popAll'].includes(v.operation) ? v.operation : 'unrecognized' } : {}),
     at: Number.isFinite(entry.at) ? entry.at : null, ...fields(v, identityFields), ...errorFields(v),
     origin: fields(v?.origin, ['kind', 'subkind', 'producer', 'runId']),
     toolUseResult: fields(v?.toolUseResult, ['agentId', 'status', 'isAsync', 'resolvedModel', 'canContinueAgent']),

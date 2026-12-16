@@ -169,6 +169,8 @@ esac
 for n in {1..20}; do real_dm "${REAL_LABEL}" "fault order ${n}"; done
 if [[ "${ORDER_COVERAGE}" == covered ]]; then
     wait_until 180 'covered send reply fault never applied' case_assert covered-send-fault "${FAULT_MARK}"
+    wait_until 180 'faulted covered real call finish missing before kill' case_assert covered-call-finished "${FAULT_MARK}"
+    wait_until 180 'faulted part exact native intake missing before kill' case_assert covered-pre-kill-intake "${FAULT_MARK}"
 else
     wait_until 180 'first send fault never applied' case_assert fault swallow 1
 fi

@@ -1,10 +1,11 @@
 /** Lane-1 scenario assertions, not transport or production matching (b.omv SR-14). */
 import { existsSync, readFileSync, mkdirSync, writeFileSync, rmSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { basename, join, resolve } from 'node:path'
 import type { GetResult } from 'agent-director'
 import type { TranscriptEntry } from './transcript-receipts.ts'
 import { auditReceipts, receiptAuditMode, captureReceiptJournal, durableCoveredReceipt, jsonLines, packedReceiptAdapters, personaTranscripts, readTranscripts, readShimLog, receiptJournal, receiptTakes, receiptsRecord, shimSends, shimWords, shimCommand, transcriptFiles, workloadItem, workloadItems } from './transcript-receipts.ts'
 import { assertBusyProof, emitBusyProofFailure, pollBusyProof, type BusyProofSnapshot } from './busy-proof.ts'
+import { coveredCallResults, coveredBatchSlotCount, type CoveredCallResult } from './transcript-receipts.ts'
 function check(value: unknown, reason: string): asserts value { if (!value) throw new Error(reason) }
 /** Exit status for a case whose complete receipt audit does not pass yet; its
  * own proof has not run. real_wait_delivery (receipts_pending) polls it like a
@@ -14,7 +15,7 @@ const RECEIPTS_PENDING_EXIT = 75
 class ReceiptsPending extends Error {}
 const BACKGROUND_SLEEP_EXIT = 2
 class BackgroundSleep extends Error {}
-type KeyCall = { at: number; words: string[]; pid?: string; ppid?: string }
+type KeyCall = { at: number; words: string[]; pid?: string; ppid?: string; offset?: number }
 export function callArgument(call: KeyCall, flag: string): string | undefined {
   const { args } = shimCommand(call.words), at = args.indexOf(flag)
   return at >= 0 ? args[at + 1] : args.find(word => word.startsWith(flag + '='))?.slice(flag.length + 1)
@@ -212,6 +213,29 @@ export function assertCoveredSendFault(journal: any[], calls: KeyCall[], faults:
   const text = journal.find(r => r.kind === 'fixed' && r.seq === intent.seq)?.parts?.[intent.part - 1]
   check(typeof text === 'string' && callArgument(send, '--text') === text, 'covered reply fault sent different fixed text')
   return { fault, send, intent, text }
+}
+
+/** One pre-kill barrier on the faulted part. A consumed fault, Final Result,
+ * queue activity or completed CSCB journal cannot substitute for exact intake.
+ * Keep this source in one helper until AD offers a per-message intake fact. */
+export function assertCoveredFaultBoundary(journal: any[], calls: KeyCall[], faults: KeyCall[], instance: string,
+  results: CoveredCallResult[], entries?: TranscriptEntry[]) {
+  const binding = assertCoveredSendFault(journal, calls, faults, instance)
+  const { send, intent, text, fault } = binding
+  const finished = results.filter(r => r.pid === send.pid && r.ppid === send.ppid && r.started_ms === send.at
+    && r.call_offset === send.offset && r.at >= fault.at)
+  check(finished.length === 1, 'faulted covered real call finish missing or ambiguous')
+  const result = finished[0]!
+  const pair = { caller_uuid: intent.caller_uuid, delivery_request_id: intent.delivery_request_id }
+  if (entries === undefined) return { result, seq: intent.seq, part: intent.part, ...pair }
+  check(typeof intent.session_id === 'string' && intent.session_id.length > 0, 'faulted part has no original native session')
+  const matches = receiptTakes(entries).filter(e => e.kind === 'covered-take-in' && e.text === text
+    && e.value?.sessionId === intent.session_id && basename(e.path, '.jsonl') === intent.session_id
+    && !e.path.includes('/subagents/') && Number.isFinite(e.at) && e.at >= intent.at)
+  check(matches.length === 1, 'faulted part exact native intake missing or duplicated in original session')
+  const take = matches[0]!
+  return { result, seq: intent.seq, part: intent.part, ...pair, session_id: intent.session_id,
+    offset: take.offset, uuid: take.value?.uuid, batch_slots: coveredBatchSlotCount(take) }
 }
 
 export interface CoveredProofContracts {
@@ -837,7 +861,12 @@ export function hasNewOpenSocket(records: StubSocketRecord[], label: string, bef
 
 /** The `call` lines of an agent-director shim log, or of a copy of some of them. */
 export function shimCalls(text: string): KeyCall[] {
-  return text.split('\n').filter(l => l.startsWith('call\t')).map(l => { const f=l.split('\t'); return { at:Number(f[1])*1000, pid:f[2], ppid:f[3], words:shimWords(f[5]!) } })
+  let offset = 0
+  return text.split('\n').flatMap(l => {
+    offset += Buffer.byteLength(l) + 1
+    if (!l.startsWith('call\t')) return []
+    const f=l.split('\t'); return [{ at:Number(f[1])*1000, pid:f[2], ppid:f[3], offset, words:shimWords(f[5]!) }]
+  })
 }
 function blocks(e:any):any[] { return e.value?.type==='assistant'&&Array.isArray(e.value?.message?.content)?e.value.message.content:[] }
 
@@ -1066,6 +1095,17 @@ try {
     check(readShimLog(shim!).split('\n').filter(l=>l.startsWith('fault\t')&&shimWords(l.split('\t')[5]!)[1]==='key=Enter').length>=Number(arg),'Enter fault not yet applied')
   } else if(command==='covered-send-fault') {
     assertCoveredSendFault(cumulativeJournal(),calls(),faultsSince(arg),'cscb_'+key,arg2||'unknown-typed')
+  } else if(command==='covered-call-finished'||command==='covered-pre-kill-intake') {
+    const path=shim+'.results', results=existsSync(path)?coveredCallResults(readFileSync(path,'utf8')):[]
+    const proof=assertCoveredFaultBoundary(cumulativeJournal(),calls(),faultsSince(arg),'cscb_'+key,results,
+      command==='covered-pre-kill-intake'?await entries():undefined)
+    const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+    const nativeId=(v:unknown)=>typeof v==='string'&&uuid.test(v)?v:'<withheld>'
+    console.log('recorded: '+command+' '+JSON.stringify({...proof, caller_uuid:nativeId(proof.caller_uuid),
+      delivery_request_id:typeof proof.delivery_request_id==='string'
+        && /^cscb\/[a-z0-9_]{1,49}\/(?:[0-9a-f-]{36}|[0-9a-f]{64})\/[1-9][0-9]*(?:\/retry-[1-9][0-9]*)?$/.test(proof.delivery_request_id)
+        ?proof.delivery_request_id:'<withheld>',
+      ...('session_id' in proof?{session_id:nativeId(proof.session_id),uuid:nativeId(proof.uuid)}:{})}))
   } else if(command==='covered-refusal-fault') {
     const f=faultsSince(arg).filter(f=>f.words[2]==='cant-send=held_count')
     check(f.length>=Number(arg2),'covered refusal fault not yet consumed')
