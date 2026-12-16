@@ -1,4 +1,4 @@
-FROM cscb-ci-base:v15
+FROM cscb-ci-base:v16
 
 # Refresh the checker even when the base image is cached.
 COPY --chmod=0755 docker/ad-client-check.sh /opt/agent-director/check/ad-client-check.sh

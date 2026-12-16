@@ -14,16 +14,16 @@ to run each kind safely and how the integration suite is laid out.
 
 ## Pinned AD release and uncertain-input coverage
 
-The base `cscb-ci-base:v15` pins AD runtime and client `0.20.0` independently
+The base `cscb-ci-base:v16` pins AD runtime and client `0.21.1` independently
 of the retained Phase 1 floor `0.12.0` and additional Agent Delivery serving
 floor (see [the floor reference](../docs/agent-director.md#delivery-and-reconnect-compatibility)). Runtime provenance is release commit
-`81f209ca19ee2bfb7792246739c6e34e9a08beef`, verified binary/admin/installer
+`d5a8038014ac47afd793526b777edb58aa050330`, verified binary/admin/installer
 hashes and the npm client's separate tarball hash/integrity. The legacy
 `0.17.0` fixture fetches and verifies its own installer. See [the base records](../docker/README.md#what-the-base-holds)
 and [pinned-release failure codes/recovery](../docker/README.md#pinned-agent-director-release-check).
 Every `/ci` admission and prepare recheck FAILs lookup, pin, digest or cached
-base drift without an offline path or override; candidate uses the same v15
-base. The next coordinated base bump is v15 to v16.
+base drift without an offline path or override; candidate uses the same v16
+base. The next coordinated base bump is v16 to v17.
 
 Epic 3's logical qualification runtime/client is the frozen AD RC satisfying
 the Agent Delivery floor, through `/ci --ad-candidate-dist`, while the
@@ -616,7 +616,7 @@ tests/
     test-38-fmk-real-cron.sh       # three down-persona fires in order, fire-time timestamps and non-loopback bind
     test-39-fmk-real-fidelity.sh   # Unicode body/attribute rewrites, NFD attachment/display names, paste frames, 850/1,400/1,900-byte bodies; exact receipts, no retype (a send AD refused inside its attempt's window typed nothing), one take-in per part
     test-40-fmk-real-downgrade.sh  # joint rollback to CSCB 0.18.0/AD 0.18.8 on native Claude 2.1.280; separate stores, guarded old start, candidate restore, queue/Thread Memory evidence
-    test-41-fmk-real-codex.sh      # guarded Codex 0.166.0 / published AD 0.20.0 D1 receipt-only gate: native observations, FIFO/faults,
+    test-41-fmk-real-codex.sh      # guarded Codex 0.166.0 / published AD 0.21.1 D1 receipt-only gate: native observations, FIFO/faults,
                                    # actual harness SIGKILL/recovery and trailing @/$ fidelity
     test-42-fmk-displayed-current.sh # explicit Typed delayed legacy receipt proof: raw working/displayed idle_screen; aged permissions stay check_permission;
                                    # subagent permission/Stop registered-hook stamp gap < 1000 ms; one prompt and denial closure while waiting;
@@ -2098,7 +2098,7 @@ Only the CI-image marker is substituted in the isolated child; receipt audits,
 production parsers, CLI logic and stdout/stderr remain real. These host cases
 need no container, installed package, native agent or model call.
 
-Run these controls only in the marked `cscb-ci-base:v15` image or a CI test
+Run these controls only in the marked `cscb-ci-base:v16` image or a CI test
 image derived from it (see
 `docker/README.md`), which supplies Bun, Python 3, Bash and jq. Set
 `AI_CONTROLS_PACKAGE` to the absolute `package/` directory extracted from a
@@ -2115,7 +2115,7 @@ docker run --rm --network none --memory 512m --cpus 1 --pids-limit 128 \
   --mount type=bind,src="$PWD/tests",dst=/tests,readonly \
   --mount type=bind,src="$AI_CONTROLS_PACKAGE",dst=/control/package,readonly \
   --mount type=bind,src="$PWD/node_modules",dst=/control/node_modules,readonly \
-  --entrypoint /usr/local/bin/bun cscb-ci-base:v15 \
+  --entrypoint /usr/local/bin/bun cscb-ci-base:v16 \
   /tests/real-agent/ai-readback-controls.ts
 ```
 
@@ -2466,7 +2466,7 @@ Nothing carrying a login leaves that VM or goes to the scheduler; dev2 runs
 no Codex test. The [scheduler lanes](../docker/README.md#the-scheduler-lanes-lane-2b-and-the-heavy-run) instructions explain the operator entry,
 merged verdict and keyless collab1 environment requirements.
 
-`tests/integration/test-41-fmk-real-codex.sh` is the D1 receipt-only gate implementation, discovered by `/ci`. It runs `/opt/codex/0.166.0/codex` with published AD runtime/client 0.20.0 and drives the installed packed wrapper, queue, preparation, engine and Codex receipt matcher through `tests/real-agent/codex-delivery.ts`, with injected persona readings and the existing agent-director shim. It starts no CSCB server or MCP session, passes no home/store override, and launches no production Codex persona.
+`tests/integration/test-41-fmk-real-codex.sh` is the D1 receipt-only gate implementation, discovered by `/ci`. It runs `/opt/codex/0.166.0/codex` with published AD runtime/client 0.21.1 and drives the installed packed wrapper, queue, preparation, engine and Codex receipt matcher through `tests/real-agent/codex-delivery.ts`, with injected persona readings and the existing agent-director shim. It starts no CSCB server or MCP session, passes no home/store override, and launches no production Codex persona.
 
 The tag description and scenario instructions live in `AGENTS.md`, including D1's exact sentence: “In this test there is no reply tool; answer only as the test's instructions say.” No positional/bootstrap first prompt is passed. Fixed product notices and certified fixtures remain unchanged.
 
@@ -2673,7 +2673,7 @@ See [the testing guide](../docs/testing-guide.md#real-agent-evidence-and-heavy-r
 
 #### Serving Codex Bot (Test 78)
 
-[`integration/test-78-fmk-real-codex-bot.sh`](integration/test-78-fmk-real-codex-bot.sh) runs the packed CSCB server with one real Codex Bot, one typed stub-Claude peer and fake Slack. It uses production configuration, reviewed apply, launch, delivery, MCP and relay paths on published AD 0.20.0 and Codex 0.166.0, with gpt-6.1-sol. The stub proves coexistence, routing and the Claude side of Agent Switch; existing real-Claude gates supply native Claude evidence.
+[`integration/test-78-fmk-real-codex-bot.sh`](integration/test-78-fmk-real-codex-bot.sh) runs the packed CSCB server with one real Codex Bot, one typed stub-Claude peer and fake Slack. It uses production configuration, reviewed apply, launch, delivery, MCP and relay paths on published AD 0.21.1 and Codex 0.166.0, with gpt-6.1-sol. The stub proves coexistence, routing and the Claude side of Agent Switch; existing real-Claude gates supply native Claude evidence.
 
 Only bootstrap Test 1 is an implicit prerequisite, so Test 78 is independently selectable from Test 41. It remains in discovery and the image inventory but is excluded from the implicit local full selection; the operator's combined selection runs both gates in dedicated login-bearing shards. Use [the operator procedure](../docker/README.md#commands-and-evidence), never a host-native invocation.
 
@@ -3358,7 +3358,7 @@ root, with the existing base image available (no pull/build):
     --mount "type=bind,src=$PWD/tests/runner.sh,dst=/source/runner.sh,readonly" \
     --mount "type=bind,src=$PWD/tests/runner-keep-going-controls.py,dst=/controls.py,readonly" \
     --mount "type=bind,src=$CI_CONTROL_LOCK,dst=/run/cscb-ci-performance.lock,readonly" \
-    --entrypoint /usr/bin/python3 cscb-ci-base:v15 /controls.py
+    --entrypoint /usr/bin/python3 cscb-ci-base:v16 /controls.py
 )
 ```
 
@@ -3655,7 +3655,7 @@ the combined Epic gate additionally requires operator-only Test 78 evidence.
 ### Version-specific displayed-state coverage (b.iy3)
 
 Tests 42 and 43 depend on test-1 and use fresh fmk HOME, store and tmux socket.
-Test 42 selects the image’s current runtime (committed base 0.20.0; a candidate
+Test 42 selects the image’s current runtime (committed base 0.21.1; a candidate
 overlay when one is given). Test 43 selects separately verified off-PATH
 0.17.0 through `SCENARIO_AD_START=0.17.0`, without downgrading the current store
 or changing the installed current client. Both check the default image and
@@ -4062,10 +4062,10 @@ fmk mode. Sourcing also:
   `install_ad_legacy_displayed`, which installs the separately verified
   legacy displayed-state fixture only into a fresh agent-director directory,
   using this scenario's isolated HOME, store and tmux socket. The default
-  `release` selects the image's recorded runtime (committed base 0.20.0;
+  `release` selects the image's recorded runtime (committed base 0.21.1;
   candidate overlay when one is given); a shared-mode script that sets
   `SCENARIO_AD_START` fails. Current-package candidate legs use the matching candidate
-  client; package/lock pins are 0.20.0. Test 20 separately installs verified
+  client; package/lock pins are 0.21.1. Test 20 separately installs verified
   real 0.18.8 in a fresh HOME/store for its floor refusal without changing that client;
 - writes no agent-director `config.toml`, so agent-director runs on its
   default settings. Scenarios 10, 20 (Test 23) and 24 (Test 26) are the exceptions: they
@@ -4166,7 +4166,7 @@ Each change to the install goes through one helper:
   runbook step that runs its own install command calls `reshim_ad` after it.
   A dangling admin link is checked and refused too. Test 0's
   `versioned_reshim` leg builds a private versioned runtime/admin fixture
-  from the image's release artifacts, so both the 0.20.0 base and candidate
+  from the image's release artifacts, so both the 0.21.1 base and candidate
   images exercise re-shimming this layout.
 - `swap_ad_binary <release|0.10.0|<abs-path>>` replaces only the binary behind
   the shim at the standard path (the release's, 0.10.0's, or a stand-in
@@ -4708,7 +4708,7 @@ The contract for a scenario:
 These hold for every fmk script:
 
 - It runs on the image's recorded runtime/client, with committed base pins
-  0.20.0, or a candidate overlay when one is given,
+  0.21.1, or a candidate overlay when one is given,
   unless it selects the
   0.10.0 migration fixture or the isolated 0.17.0 displayed-state fixture
   through `SCENARIO_AD_START`. It runs at
@@ -5054,7 +5054,7 @@ step; every other change replaces only the binary behind it:
 
 | Leg | Behind the shim, in order |
 |---|---|
-| set-up | the selected current runtime (committed base 0.20.0; a candidate overlay when one is given) |
+| set-up | the selected current runtime (committed base 0.21.1; a candidate overlay when one is given) |
 | 8a | 0.10.0 (`swap_ad_binary 0.10.0`), then the release |
 | 8b | the release; nothing at the standard path (`hide_ad_install` moves the shim and the binary aside, and no `agent-director` is on the server's PATH); the stand-in reporting no parseable version (`restore_ad_install_with_stand_in unparseable pass`); the release |
 | 8c | 0.10.0, then the release once the server has stopped |
@@ -5227,7 +5227,7 @@ report, no daemon running, only `version` calls through the shim since the
 start (the shim log is read whole, since the refused daemon never wrote its
 PID file), no new tmux session and no new stub record line.
 
-The committed base holds the 0.20.0 runtime and separate 0.17.0 and 0.10.0
+The committed base holds the 0.21.1 runtime and separate 0.17.0 and 0.10.0
 fixtures. The committed package pin and runtime both meet the 0.20.0 serving floor without an overlay. Future candidate runs may overlay the selected current runtime/client. Candidate package checks still enforce the native minimum, all three CSCB floors, content, hashes and runtime identity; only exact package-pin equality and version syntax are relaxed. Overlay results, even using a published dist, remain SELECTIVE/non-gate evidence; native collab1 Codex and final published gates keep their existing restrictions. Scenario
 23a still uses the stand-in reporting `<next-patch-above-floor>-rc.1`, the form
 8d's passing wrapper reports, to test prerelease comparison. That stand-in is

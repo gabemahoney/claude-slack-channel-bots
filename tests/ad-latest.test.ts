@@ -10,7 +10,7 @@ import {
   AD_FIXTURE_NEWER_VERSION, AD_FIXTURE_OTHER_COMMIT, AD_FIXTURE_OTHER_DIGEST,
   AD_FIXTURE_OTHER_VERSION, adBytes, adIntegrity, adJson, makeAdLatestFixture, treeAdSources,
 } from './test-helpers/ad-latest.ts'
-import { CI_AD_CLIENT_SHA256, CI_AD_CLIENT_INTEGRITY, CI_AD_INSTALLER_SHA256, CI_AD_RUNTIME_VERSION } from './test-helpers/agent-director-versions.ts'
+import { CI_AD_RUNTIME_VERSION, FROZEN_AD_LATEST_PINS } from './test-helpers/agent-director-versions.ts'
 import * as baseDiagnostics from '../scripts/lib/ad-latest.ts'
 
 function failure(result: AdCheckResult<unknown>, code: AdCheckCode, source?: AdCheckSource, field?: string) {
@@ -365,13 +365,12 @@ describe('pinned published AD check', () => {
       expect(clock.pendingCount()).toBe(0)
     })
 
-    test('the tree pins match canned, verified public release bytes', async () => {
+    test('frozen verified public release bytes retain their own pins independently of the current tree', async () => {
       const dir = join(import.meta.dir, 'fixtures/ad-latest')
-      const f = makeAdLatestFixture({ installer: gunzipSync(readFileSync(join(dir, 'install.sh.gz'))), tarball: readFileSync(join(dir, 'agent-director.tgz.bin')) })
-      expect(f.pins.installerSha256).toBe(CI_AD_INSTALLER_SHA256)
-      expect(f.pins.clientTarballSha256).toBe(CI_AD_CLIENT_SHA256)
-      expect(f.pins.clientIntegrity).toBe(CI_AD_CLIENT_INTEGRITY)
-      const parsed = parseAdPins(treeAdSources())
+      const f = makeAdLatestFixture({ identity: FROZEN_AD_LATEST_PINS,
+        installer: gunzipSync(readFileSync(join(dir, 'install.sh.gz'))), tarball: readFileSync(join(dir, 'agent-director.tgz.bin')) })
+      expect(f.pins).toEqual(FROZEN_AD_LATEST_PINS)
+      const parsed = parseAdPins(f.sources)
       expect(parsed.ok).toBe(true)
       if (!parsed.ok) return
       expect(await check(parsed.value, { fetchAd: f.fetchAd, clock: createFakeClock() })).toEqual({ ok: true, value: {

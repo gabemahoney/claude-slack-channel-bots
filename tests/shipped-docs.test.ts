@@ -1,6 +1,6 @@
 import { CODEX_BOTS_REQUIRED_PHRASE, CODEX_BOTS_UPGRADE_INSTRUCTION, buildBelowCodexBotsFloorMessage, FOUND_BY_RUNTIME_RECHECK } from '../src/ad-version-gate.ts'
 import { AD_BELOW_CODEX_BOTS_FLOOR } from '../src/install-check-labels.ts'
-import { PRE_CODEX_BOTS_AD_VERSION } from './test-helpers/agent-director-versions.ts'
+import { CI_AD_RUNTIME_VERSION, PRE_CODEX_BOTS_AD_VERSION } from './test-helpers/agent-director-versions.ts'
 import { CLAUDE_PROFILE, CODEX_PROFILE, SUPPORTED_AGENTS, SUPPORTED_CODEX_VERSION, CODEX_READINESS_VERSION_UNQUALIFIED_LINE, CODEX_READINESS_RESUME_GOAL_LINE, CODEX_READINESS_UNKNOWN_LINE, agentProfileFor } from '../src/agent-profiles.ts'
 import { AGENT_DELIVERY_TEMPLATE_NAMES, DEFAULT_STORE_PATH } from '../src/agent-director-client.ts'
 import { deliveryLaunchFailureNameOf, AD_ERROR_CLASS_CONFLICT, AD_ERROR_CLASS_UNAVAILABLE } from '../src/ad-error-class.ts'
@@ -12871,7 +12871,7 @@ const AGENT_DELIVERY_STOP_ROWS: readonly DocRow[] = [
   ]],
   ['joint installation checks shutdown using the still-installed bridge after confirmation', agentDeliveryUpgradeStep(3), [
     ci('disable existing autostart'), ci("use the still-installed bridge's"),
-    AGENT_DELIVERY_STOP, ci('check success'), ci(`bash <absolute path to staged v${CODEX_BOTS_FLOOR_VERSION} install.sh>`), ci('bun install -g claude-slack-channel-bots@<exact current version recorded in step 1>'),
+    AGENT_DELIVERY_STOP, ci('check success'), ci(`bash <absolute path to staged v${CI_AD_RUNTIME_VERSION} install.sh>`), ci('bun install -g claude-slack-channel-bots@<exact current version recorded in step 1>'),
   ]],
 ]
 
@@ -12940,7 +12940,7 @@ const AGENT_DELIVERY_DOC_ROWS: readonly (readonly [file: string, row: DocRow])[]
     code(CONFIG_FILE_NAME), /read[^.]*preview/i, /confirm/i, /before[^.]*upgrad/i,
     /This delivery-only confirmation keeps the bridge's Bot\/session\/Conversation unchanged/i,
     /verify `reload-applied` and every chosen value in `config\.json\.last-applied`/i,
-    ci(`Install this CSCB release and agent-director ${CODEX_BOTS_FLOOR_VERSION} together in one coordinated install step`),
+    ci(`Install this CSCB release and agent-director ${CI_AD_RUNTIME_VERSION} together in one coordinated install step`),
     /Start and verify the Bots return with their Conversations/i,
     /A missing choice refuses only that Bot/i,
     /add its own choice, read\/confirm the preview/i,
@@ -13002,7 +13002,7 @@ const AGENT_DELIVERY_PREPARE_ORDER = [
   /read[^.]*preview/i,
   /\bconfirm\b/i,
   /verify `reload-applied`/i,
-  ci(`Install this CSCB release and agent-director ${CODEX_BOTS_FLOOR_VERSION} together in one coordinated install step`),
+  ci(`Install this CSCB release and agent-director ${CI_AD_RUNTIME_VERSION} together in one coordinated install step`),
   /Start and verify the Bots return with their Conversations/i,
 ]
 
@@ -13130,7 +13130,7 @@ describe('required Agent Delivery and retained bridge documentation', () => {
     const text = passage(operatorText(RUNBOOK_DOC))
     const order = element.startsWith('bridge installation')
       ? [ci("use the still-installed compatible release's"), ci(AGENT_DELIVERY_STOP), ci('checking success'), ci('bun install -g claude-slack-channel-bots@0.19.4')]
-      : [ci("use the still-installed bridge's"), ci(AGENT_DELIVERY_STOP), ci('check success'), ci(`bash <absolute path to staged v${CODEX_BOTS_FLOOR_VERSION} install.sh>`), ci('bun install -g claude-slack-channel-bots@<exact current version recorded in step 1>')]
+      : [ci("use the still-installed bridge's"), ci(AGENT_DELIVERY_STOP), ci('check success'), ci(`bash <absolute path to staged v${CI_AD_RUNTIME_VERSION} install.sh>`), ci('bun install -g claude-slack-channel-bots@<exact current version recorded in step 1>')]
     expect(orderedTextProblems(text, order)).toEqual([])
     for (const pattern of order.slice(0, -1)) {
       const action = text.match(pattern)!
@@ -13150,7 +13150,7 @@ describe('required Agent Delivery and retained bridge documentation', () => {
       [CHANGELOG_FILE, agentDeliveryCurrentReleaseEntry, AGENT_DELIVERY_JOINT_INSTALL],
     ] as const) {
       const text = operatorText(file)
-      const edited = text.replace(item, replacement(file === RUNBOOK_DOC ? CODEX_BOTS_FLOOR_VERSION : AGENT_DELIVERY_FLOOR_VERSION))
+      const edited = text.replace(item, replacement(file === RUNBOOK_DOC ? CI_AD_RUNTIME_VERSION : AGENT_DELIVERY_FLOOR_VERSION))
       expect(edited).not.toBe(text)
       expect(docRowProblems(passage, [item], edited).length).toBeGreaterThan(0)
     }
@@ -13388,7 +13388,7 @@ describe('Agent Delivery launch documentation', () => {
 // agent-director.md supplies settings/checks, and Phase 1 remains historical.
 const CURRENT_INSTALL_ROWS: readonly DocRow[] = [
   ['stage released artifacts and distinguish new hosts from missing launcher paths', agentDeliveryUpgradeStep(1), [
-    ci("operator's go-ahead and exact current CSCB version"), code(`v${CODEX_BOTS_FLOOR_VERSION}`), code('claude-slack-channel-bots@0.19.4'),
+    ci("operator's go-ahead and exact current CSCB version"), code(`v${CI_AD_RUNTIME_VERSION}`), code('claude-slack-channel-bots@0.19.4'),
     ci('verifying release identities and availability before downtime'), ci('unavailable releases mean stop, with no RC/source substitute'),
     ci("as the workers' user, check the bot launcher's HOME/PATH"), code('$HOME/.config/agent-director/bin/agent-director'),
     ci('run `agent-director version` only when its binary is found'),
@@ -13422,14 +13422,14 @@ const CURRENT_INSTALL_ROWS: readonly DocRow[] = [
     ci('no original-install lookup or old-store backup is required'),
   ]],
   ['install the pair here and verify the launcher before restarting compatible callers', agentDeliveryUpgradeStep(3), [
-    `(https://github.com/gabemahoney/agent-director/blob/v${CODEX_BOTS_FLOOR_VERSION}/skills/install-agent-director/SKILL.md)`,
+    `(https://github.com/gabemahoney/agent-director/blob/v${CI_AD_RUNTIME_VERSION}/skills/install-agent-director/SKILL.md)`,
     ci('from a shell AD did not launch'), ci('applicable existing-install/store precautions'),
     ci('original directory/repository for an existing installation or the chosen directory for a new one'),
     ci('reviewed flags, omitting flags only as that installer directs'), ci('never copy a binary by hand'),
-    ci(`bash <absolute path to staged v${CODEX_BOTS_FLOOR_VERSION} install.sh> --from-release v${CODEX_BOTS_FLOOR_VERSION} <reviewed installer flags>`),
+    ci(`bash <absolute path to staged v${CI_AD_RUNTIME_VERSION} install.sh> --from-release v${CI_AD_RUNTIME_VERSION} <reviewed installer flags>`),
     ci('bun install -g claude-slack-channel-bots@<exact current version recorded in step 1>'),
     ci('Keep CSCB stopped between these changes'),
-    ci(`its resolved binary must report the staged ${CODEX_BOTS_FLOOR_VERSION} identity and intended`), code('config_dir'),
+    ci(`its resolved binary must report the staged ${CI_AD_RUNTIME_VERSION} identity and intended`), code('config_dir'),
     ci('fix stale PATH/hook/MCP registrations using that installer'), '(agent-director.md#sizing-the-agent-director-call-timeout)',
     ci('recorded user/HOME/tmux identity'), ci('restart only compatible callers'), ci('process start identities postdate installation'),
   ]],
@@ -13453,9 +13453,9 @@ const CURRENT_INSTALL_ORDER = [
   /use the still-installed bridge's/i, /check success/i,
   /stop all workers, callers and long-running AD processes/i,
   /independently verify process exit/i, /retain original flags\/install directory/i,
-  ci(`bash <absolute path to staged v${CODEX_BOTS_FLOOR_VERSION} install.sh> --from-release v${CODEX_BOTS_FLOOR_VERSION}`),
+  ci(`bash <absolute path to staged v${CI_AD_RUNTIME_VERSION} install.sh> --from-release v${CI_AD_RUNTIME_VERSION}`),
   /bun install -g claude-slack-channel-bots@<exact current version recorded in step 1>/i,
-  ci(`its resolved binary must report the staged ${CODEX_BOTS_FLOOR_VERSION} identity`),
+  ci(`its resolved binary must report the staged ${CI_AD_RUNTIME_VERSION} identity`),
   /restart only compatible callers/i, /before a first server start/i,
   /verify the installed package's two postinstall files exist/i, /configure personas with explicit delivery choices/i,
   /write credentials only through the operator's terminal command/i,
@@ -13513,10 +13513,10 @@ describe('round-1 current installation and re-upgrade safety', () => {
     expect(currentInstallProblems(edited).length).toBeGreaterThan(0)
   })
 
-  test.each([PHASE1_FLOOR_VERSION, PRE_AGENT_DELIVERY_AD_VERSION, AGENT_DELIVERY_FLOOR_VERSION, PRE_CODEX_BOTS_AD_VERSION])('current installer cannot regress below its floor to %s', version => {
+  test.each([PHASE1_FLOOR_VERSION, PRE_AGENT_DELIVERY_AD_VERSION, AGENT_DELIVERY_FLOOR_VERSION, PRE_CODEX_BOTS_AD_VERSION, CODEX_BOTS_FLOOR_VERSION])('current installer cannot regress from its release pin to %s', version => {
     const original = operatorText(RUNBOOK_DOC)
     const section = requiredSection(original, AGENT_DELIVERY_UPGRADE_HEADING, RUNBOOK_DOC)
-    const edited = original.replace(section, section.replaceAll(CODEX_BOTS_FLOOR_VERSION, version))
+    const edited = original.replace(section, section.replaceAll(CI_AD_RUNTIME_VERSION, version))
     expect(edited).not.toBe(original)
     expect(currentInstallProblems(edited).length).toBeGreaterThan(0)
   })

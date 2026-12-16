@@ -43,7 +43,7 @@ import {
   AD_SYSTEM_INSTALL_UNREACHABLE,
   AD_VERSION_FLOOR_UNREADABLE,
 } from '../src/install-check-labels.ts'
-import { AD_FIXTURE_NEWER_VERSION, AD_FIXTURE_OTHER_VERSION, CI_AD_CLIENT_VERSION, CI_AD_RUNTIME_VERSION, OLD_AD_VERSION, PHASE1_RC_VERSION, PRE_AGENT_DELIVERY_AD_VERSION } from './test-helpers/agent-director-versions.ts'
+import { AD_FIXTURE_NEWER_VERSION, AD_FIXTURE_OTHER_VERSION, CI_AD_CLIENT_VERSION, CI_AD_RUNTIME_VERSION, FROZEN_AD_LATEST_PINS, OLD_AD_VERSION, PHASE1_RC_VERSION, PRE_AGENT_DELIVERY_AD_VERSION } from './test-helpers/agent-director-versions.ts'
 import { UNREACHABLE_REASONS } from './test-helpers/install-check-fixtures.ts'
 import { classHeading, flat, headings, headingSlug, requiredSection, splitFences } from './test-helpers/markdown.ts'
 import { ROLLBACK_RUNBOOK_SECTION_TITLE, stepHeadingPrefix, stepNumberOf } from './test-helpers/runbooks.ts'
@@ -515,6 +515,7 @@ describe('install-cscb skill: the pinned agent-director client (hatch notes , )'
     ['the client with build metadata', `${CI_AD_CLIENT_VERSION}+build.1`],
     ['the host floor', PHASE1_FLOOR_VERSION],
     ['an older client release above the floor', AD_FIXTURE_OTHER_VERSION],
+    ['the previous approved client release', FROZEN_AD_LATEST_PINS.clientVersion],
     ['a newer client release', AD_FIXTURE_NEWER_VERSION],
     ['the release before Phase 1', OLD_AD_VERSION],
     ['an empty spec', ''],

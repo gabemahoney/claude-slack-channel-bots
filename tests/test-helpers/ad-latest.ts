@@ -35,7 +35,8 @@ export function adBaseRecord(pins: AdPins): AdBaseReleaseRecord {
 }
 
 /** Synthetic short bytes keep normal tests small. Optional bytes replay the real release. */
-export function makeAdLatestFixture(bytes: { installer?: Uint8Array; tarball?: Uint8Array; prerelease?: boolean } = {}) {
+export function makeAdLatestFixture(bytes: { installer?: Uint8Array; tarball?: Uint8Array; prerelease?: boolean;
+  identity?: Pick<AdPins, 'version' | 'commit' | 'binarySha256' | 'adminSha256' | 'clientVersion'> } = {}) {
   const installer = bytes.installer ?? adBytes('#!/bin/sh\n# canned installer, never executed\n')
   const tarball = bytes.tarball ?? adBytes('canned npm tarball bytes; no extraction or execution')
   const pins: AdPins = {
@@ -43,6 +44,7 @@ export function makeAdLatestFixture(bytes: { installer?: Uint8Array; tarball?: U
     binarySha256: CI_AD_BINARY_SHA256, adminSha256: CI_AD_ADMIN_SHA256,
     installerSha256: adHash('sha256', installer), clientVersion: CI_AD_CLIENT_VERSION,
     clientTarballSha256: adHash('sha256', tarball), clientIntegrity: adIntegrity(tarball),
+    ...bytes.identity,
   }
   const sources = treeAdSources()
   const defaults: Record<string, string> = {
