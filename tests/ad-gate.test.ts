@@ -90,7 +90,7 @@
  *   function submitCommands(settings: SubmitSettings, plan: ShardPlan): string[][]
  *     - one argv per shard, the longest `expectedSeconds` first, the lowest k on a tie:
  *       <jobsched> submit --context <ctx> --name adg-<cscbVersion>-<cand|ref>-s<k> --channel <id>
- *       --network off [--exclusive] [--cgroups writable] --cpus <5 timing, 2 ordinary>
+ *       --bot horde_dev_claude_slack_channel_bots --network off [--exclusive] [--cgroups writable] --cpus <5 timing, 2 ordinary>
  *       --memory 4g --disk 20g [--out-max 1g for timing] --timeout <ceil((2 × expectedSeconds + 1800) / 60)>m
  *       --env GATE_FILTER=<1 for the filter shard, else 0> --env GATE_DEADLINE_S=<whole seconds below the timeout>
  *       [--env GATE_INJECT_FAIL=<the injected scripts in this shard, run order, space-separated>] -- <the shard's scripts>
@@ -1122,6 +1122,7 @@ const ORDINARY_S1_ARGV = [
   '--context', SETTINGS.context,
   '--name', 'adg-9.8.7-cand-s1',
   '--channel', SETTINGS.channel,
+  '--bot', 'horde_dev_claude_slack_channel_bots',
   '--network', 'off',
   '--cpus', '2',
   '--memory', '4g',
@@ -1139,6 +1140,7 @@ function burstS2Argv(cpus: string, writable: boolean): string[] {
     '--context', SETTINGS.context,
     '--name', 'adg-9.8.7-cand-s2',
     '--channel', SETTINGS.channel,
+    '--bot', 'horde_dev_claude_slack_channel_bots',
     '--network', 'off',
     '--exclusive',
     ...(writable ? ['--cgroups', 'writable'] : []),
@@ -1758,6 +1760,9 @@ interface FakeScenario {
   readonly listOutput?: string
   /** `jobsched list` fails (exit 4). */
   readonly listFails?: boolean
+  readonly listFailsAfter?: number
+  readonly listOutputAfterSlots?: string
+  readonly otherJobs?: readonly { readonly id: string; readonly name: string; readonly bot: string; readonly exclusive: boolean; readonly state: string }[]
   /** The role whose prepared manifest gets a wrong binary sha256. */
   readonly badInputs?: 'cand' | 'ref'
   /** The role whose jobs print a manifest other than their context's. */
@@ -2299,6 +2304,8 @@ describe('the command line over a fake scheduler', () => {
     }
     const slotScenario = { scripts: SLOT_SCRIPTS, durations: SLOT_DURATIONS }
     const isolationScenario = { scripts: ISOLATION_SCRIPTS, durations: ISOLATION_DURATIONS, burstDriver: BURST_V0191, waitBatches: [] }
+    const otherExclusive = { id: 'j20261216070344-573cb7', name: 'sched-lanes-other-bursts', bot: 'horde_dev_claude_slack_channel_bots', exclusive: true, state: 'queued' }
+    const secondExclusive = { ...otherExclusive, id: 'j20261216082242-fb7193', name: 'ad-gate-other-timing', state: 'building' }
     const twoReleases = ['--cscb-version', SECOND_CSCB_VERSION]
     await Promise.all([
       ...HELPER_RESUME_CASES.map(resumedHelper),
@@ -2362,6 +2369,16 @@ describe('the command line over a fake scheduler', () => {
       once('inject-fail', { fail: { cand: [], ref: ['test-5'] } }, ['--inject-fail', 'test-5']),
       // Burst-driver shards (b.ya4).
       once('burst-isolation', isolationScenario),
+      ...['queued', 'building', 'running', 'future-state'].map(state => once(`bvan-other-${state}`, { ...isolationScenario, otherJobs: [{ ...otherExclusive, state }] })),
+      once('bvan-two-blockers', { ...isolationScenario, otherJobs: [otherExclusive, secondExclusive], waitBatches: [[otherExclusive.name], [secondExclusive.name]] }),
+      once('bvan-list-fails-timing', { ...isolationScenario, listFailsAfter: 1 }),
+      once('bvan-list-invalid-timing', { ...isolationScenario, listOutputAfterSlots: 'not json' }),
+      once('bvan-list-missing-jobs', { ...isolationScenario, listOutputAfterSlots: '{}' }),
+      ...[
+        ['records', [{ id: otherExclusive.id, error: 'private-record-error-bvan' }]],
+        ['null', null], ['object', {}], ['string', 'invalid'],
+      ].map(([name, unreadable]) => once(`bvan-list-unreadable-${name}`, { ...isolationScenario, listOutputAfterSlots: JSON.stringify({ jobs: [], unreadable }) })),
+      once('bvan-list-unreadable-empty', { ...isolationScenario, listOutputAfterSlots: '{"jobs":[],"unreadable":[]}' }),
       once('burst-isolation-reference', { ...isolationScenario, fail: { cand: ['test-44', 'test-51'], ref: ['test-44', 'test-51'] } }, twoReleases),
       once('burst-isolation-dry-run', isolationScenario, [...twoReleases, '--dry-run']),
       once('timing-null-driver', { ...isolationScenario, burstDriver: null }, twoReleases),
@@ -2536,6 +2553,63 @@ describe('the command line over a fake scheduler', () => {
     expect(run.code).toBe(3)
     expect(injectedEnv).toEqual([[expect.stringMatching(/-cand-s/), ['GATE_INJECT_FAIL=test-5-alpha.sh']]])
     expect([v.outcome, v.release, v.reference.ran, v.verdict.excused]).toEqual(['non-release-pass', false, true, ['test-5-alpha.sh']])
+  })
+
+  test.each(['queued', 'building', 'running', 'future-state'])('b.van CLI waits for the bot\'s other %s exclusive job, keeps ordinary work moving and sends --bot', state => {
+    const run = runs[`bvan-other-${state}`]
+    expect(run.code).toBe(0)
+    const firstWait = run.calls.findIndex(call => call[0] === 'wait')
+    expect(firstWait).toBeGreaterThan(-1)
+    expect(run.calls[firstWait]).toContain('j20261216070344-573cb7')
+    const beforeWait = run.calls.slice(0, firstWait).filter(call => call[0] === 'submit')
+    expect(beforeWait.length).toBeGreaterThan(0)
+    expect(beforeWait.some(call => call.includes('--exclusive'))).toBe(false)
+    expect(run.calls.slice(firstWait + 1).some(call => call[0] === 'submit' && call.includes('--exclusive'))).toBe(true)
+    const end = run.events.findIndex(event => event.event === 'end' && event.id === 'j20261216070344-573cb7')
+    const timing = run.events.findIndex(event => event.event === 'submit' && hasIsolationBurst(event.scripts))
+    expect(end).toBeGreaterThan(-1); expect(timing).toBeGreaterThan(end)
+    for (const call of run.calls.filter(call => call[0] === 'submit')) {
+      expect(call).toContain('--bot')
+      expect(call[call.indexOf('--bot') + 1]).toBe('horde_dev_claude_slack_channel_bots')
+    }
+    expect(run.stdout).toContain(`j20261216070344-573cb7 sched-lanes-other-bursts ${state}`)
+    expect(run.stdout).toContain(`adg-${CSCB_VERSION}-cand-s1`)
+  })
+
+  test('b.van CLI retains two foreign blockers until their separate waits end each job', () => {
+    const run = runs['bvan-two-blockers']
+    const first = 'j20261216070344-573cb7', second = 'j20261216082242-fb7193'
+    expect(run.code).toBe(0)
+    const waits = run.calls.map((call, index) => ({ call, index })).filter(({ call }) => call[0] === 'wait')
+    expect(waits[0]!.call).toContain(first); expect(waits[0]!.call).toContain(second)
+    expect(waits[1]!.call).not.toContain(first); expect(waits[1]!.call).toContain(second)
+    expect(run.calls.slice(0, waits[1]!.index + 1).some(call => call[0] === 'submit' && call.includes('--exclusive'))).toBe(false)
+    const firstEnd = run.events.findIndex(event => event.event === 'end' && event.id === first)
+    const secondEnd = run.events.findIndex(event => event.event === 'end' && event.id === second)
+    const timing = run.events.findIndex(event => event.event === 'submit' && hasIsolationBurst(event.scripts))
+    expect(firstEnd).toBeGreaterThan(-1); expect(secondEnd).toBeGreaterThan(firstEnd); expect(timing).toBeGreaterThan(secondEnd)
+    for (const id of [first, second]) {
+      expect(run.events.filter(event => event.event === 'end' && event.id === id)).toHaveLength(1)
+      expect(run.stdout.split('\n').filter(line => line === `ad-gate: job ${id} ended succeeded`)).toHaveLength(1)
+    }
+    const holds = run.stdout.split('\n').filter(line => line.startsWith('ad-gate: holding '))
+    expect(holds).toHaveLength(2)
+    expect(holds[1]).toContain(second); expect(holds[1]).not.toContain(first)
+  })
+
+  test('b.van CLI accepts an empty unreadable list and submits its timing batch', () => {
+    const run = runs['bvan-list-unreadable-empty']
+    expect(run.code).toBe(0)
+    expect(run.calls.filter(call => call[0] === 'submit' && call.includes('--exclusive'))).toHaveLength(1)
+  })
+
+  test.each(['fails-timing', 'invalid-timing', 'missing-jobs', 'unreadable-records', 'unreadable-null', 'unreadable-object', 'unreadable-string'])('b.van CLI list %s stops timing submission with --resume recovery', name => {
+    const run = runs[`bvan-list-${name}`]
+    expect(run.code).toBe(2)
+    expect(run.calls.some(call => call[0] === 'submit' && call.includes('--exclusive'))).toBe(false)
+    expect(run.stderr).toContain('--resume')
+    expect(run.stdout + run.stderr).not.toContain('private-record-error-bvan')
+    expect(existsSync(join(run.out, 'state.json'))).toBe(true)
   })
 
   test('a burst batch is submitted exclusive at 5 CPUs on both roles; ordinary shards retain 2 CPUs', () => {
@@ -3051,7 +3125,8 @@ describe('the command line over a fake scheduler', () => {
     const firstJobIds = run.events.filter((event) => event.event === 'submit').slice(0, beforeWait.length).map((event) => event.id)
     const namesOf = (calls: readonly (readonly string[])[]): string[] => calls.map((call) => call[call.indexOf('--name') + 1])
 
-    expect([run.code, listCalls(run), state.shardChoice?.releases]).toEqual([0, 1, 2])
+    // One slot reading, then one fresh cross-run exclusive check per batch.
+    expect([run.code, listCalls(run), state.shardChoice?.releases]).toEqual([0, 3, 2])
     expect(namesOf(submits.filter(isBurstSubmit)).map(name => name.replace(/-s\d+$/, ''))).toEqual([`adg-${CSCB_VERSION}-cand`, `adg-${SECOND_CSCB_VERSION}-cand`])
     const ordinary = submits.filter((call) => !isBurstSubmit(call))
     expect(ordinary.map(call => [optionsOf([jobsched, ...call]).get('--name')![0].replace(/-s\d+$/, ''), call.slice(call.indexOf('--') + 2)])).toEqual(

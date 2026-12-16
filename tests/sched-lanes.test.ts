@@ -19,7 +19,7 @@ import { runCollabPart } from '../scripts/sched-lanes/collab1-part.ts'
 import { makeResults } from './test-helpers/ci-run.ts'
 import { adJson, makeAdLatestFixture, AD_FIXTURE_OTHER_VERSION } from './test-helpers/ad-latest.ts'
 import { scrubDiagnosticText } from './real-agent/ai-failure-diagnostics.ts'
-import { BURST_HOSTS, BURST_HOST_MUTEX, BURST_ISOLATION, BURST_PARALLEL_LIMIT, CODEX_HOST, CODEX_MODEL, PARTS, type BurstIsolation } from '../scripts/sched-lanes/settings.ts'
+import { BOT, BURST_HOSTS, BURST_HOST_MUTEX, BURST_ISOLATION, BURST_PARALLEL_LIMIT, CODEX_HOST, CODEX_MODEL, PARTS, type BurstIsolation } from '../scripts/sched-lanes/settings.ts'
 import { assertNoLeak, fakeToken, writtenFile } from './test-helpers/credentials.ts'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
 import { runInFakeHome } from './test-helpers/fake-home-subprocess.ts'
@@ -405,6 +405,7 @@ describe('b.4uo exclusive timing batch regressions', () => {
     const batch = selectedBurst(p), canary = s.canaries[batch.key], calls: string[][] = []
     const scheduler: Scheduler = {
       ...forbiddenScheduler([]),
+      async list() { return { jobs: [] } },
       async submit(args) { calls.push(args); throw new Error('lost selected batch reply') },
     }
     const save = () => saveJson(join(output, 'jobs.json'), s)
@@ -452,6 +453,7 @@ describe('b.4uo TR-2 submission boundary matrix', () => {
     }
     const jobs = selectJobs(p), calls: string[] = [], submitted: string[][] = [], statuses = new Map<string, Status>()
     const scheduler: Scheduler = {
+      async list() { return { jobs: [] } },
       async submit(args) {
         calls.push('submit'); submitted.push(args)
         const job = jobs.find(job => args.includes(jobName(p, job)))!
@@ -664,6 +666,7 @@ describe('submit-once host lanes', () => {
     const statuses = new Map<string, Status>(), hosts = new Map<string, string>(), submissions: string[][] = []
     let failWait = false, next = 0
     const scheduler: Scheduler = {
+      async list() { return { jobs: [] } },
       async submit(args) {
         const id = `j${next++}`, option = (key: string) => args[args.indexOf(key) + 1]!
         const host = args.includes('--host') ? option('--host') : undefined
@@ -683,6 +686,60 @@ describe('submit-once host lanes', () => {
     }
     return { scheduler, submissions, statuses, interrupt: () => { failWait = true } }
   }
+  test.each(['queued', 'building', 'running', 'future-state', 'bursts-only'])('b.van waits for the bot\'s other exclusive job (%s) while ordinary jobs proceed', async mode => {
+    const s = state(), output = scratch(), f = fake(s, output)
+    if (mode === 'bursts-only') s.plan.parts = ['bursts']
+    const other = { id: 'jOTHER', name: 'another-kit-timing', bot: BOT, exclusive: true, state: (mode === 'bursts-only' ? 'queued' : mode) as string }
+    f.scheduler.list = async () => ({ jobs: [other] })
+    const submit = f.scheduler.submit, wait = f.scheduler.wait
+    const events: string[] = [], waits: string[][] = []
+    const log = spyOn(console, 'log').mockImplementation(() => {})
+    try {
+      f.scheduler.submit = async args => {
+        if (args.includes('--exclusive')) events.push(`exclusive submit after ${other.state}`)
+        return submit(args)
+      }
+      f.scheduler.wait = async ids => {
+        waits.push([...ids])
+        if (other.state !== 'succeeded') {
+          expect(f.submissions.filter(args => !args.includes('--exclusive'))).toHaveLength(mode === 'bursts-only' ? 0 : 3)
+          expect(ids).toContain(other.id)
+          other.state = 'succeeded'
+        } else await wait(ids)
+      }
+      await runJobs(output, s, f.scheduler, () => {})
+      expect(events).toEqual(['exclusive submit after succeeded'])
+      expect(waits[0]).toContain(other.id)
+      expect(log.mock.calls.flat().join('\n')).toContain(`${other.id} ${other.name}`)
+      expect(log.mock.calls.flat().join('\n')).toContain(jobName(s.plan, s.plan.jobs[0]!))
+    } finally { log.mockRestore() }
+  })
+  test.each(['failure', 'not-json', 'missing-jobs', 'bad-row', 'unreadable-records', 'unreadable-null', 'unreadable-object', 'unreadable-string'])('b.van list %s prevents exclusive submission and names --resume', async mode => {
+    const s = state(), output = scratch(), f = fake(s, output)
+    f.scheduler.list = async () => {
+      if (mode === 'failure') throw new Error('list unavailable')
+      if (mode.startsWith('unreadable-')) return { jobs: [], unreadable: mode === 'unreadable-records'
+        ? [{ id: 'jOTHER', error: 'private-record-error-bvan' }] : mode === 'unreadable-null' ? null : mode === 'unreadable-object' ? {} : 'invalid' }
+      return mode === 'not-json' ? 'not json' : mode === 'missing-jobs' ? {} : { jobs: [null] }
+    }
+    await expect(runJobs(output, s, f.scheduler, () => {})).rejects.toThrow('--resume')
+    expect(f.submissions.some(args => args.includes('--exclusive'))).toBe(false)
+    expect(s.jobs[s.plan.jobs[0]!.key]).toBeUndefined()
+  })
+  test('b.van ignores other bots, ordinary jobs and terminal states; recorded batches resume without a new list or submit', async () => {
+    const s = state(), output = scratch(), f = fake(s, output)
+    const row = { id: 'jOTHER', name: 'other', bot: BOT, exclusive: true, state: 'running' }
+    f.scheduler.list = async () => ({ unreadable: [], jobs: [
+      { ...row, bot: 'another_bot' }, { ...row, exclusive: false },
+      ...['succeeded', 'failed', 'out-of-memory', 'timed-out', 'disk-exceeded', 'cancelled', 'build-failed', 'rejected', 'infrastructure-error'].map(state => ({ ...row, state })),
+    ] })
+    f.interrupt()
+    await expect(runJobs(output, s, f.scheduler, () => {})).rejects.toThrow('interrupted')
+    expect(f.submissions.filter(args => args.includes('--exclusive'))).toHaveLength(1)
+    f.scheduler.list = async () => { throw new Error('must not list for an already recorded batch') }
+    await runJobs(output, s, f.scheduler, () => {})
+    expect(f.submissions.filter(args => args.includes('--exclusive'))).toHaveLength(1)
+  })
   test('default burst submission pins an exclusive batch to a configured burst host', async () => {
     const p = { ...plan(), parts: ['bursts'] as Plan['parts'] }, s = newState(p, 'tree', {})
     s.latestChecked = true
@@ -1594,7 +1651,7 @@ describe('retained evidence adapters', () => {
     const paths = { run_log: join(source, 'run.log'), build_log: join(source, 'build.log'), result: join(source, 'result.json') }
     writeFileSync(paths.run_log, first.runLog!); writeFileSync(paths.build_log, 'build complete')
     writeFileSync(paths.result, JSON.stringify({ oom_killed: false, oom_notes: [] }))
-    const scheduler: Scheduler = { async submit() { throw new Error('submit forbidden') }, async wait() { throw new Error('wait forbidden') }, async status() { return first.status! } }
+    const scheduler: Scheduler = { async list() { return { jobs: [] } }, async submit() { throw new Error('submit forbidden') }, async wait() { throw new Error('wait forbidden') }, async status() { return first.status! } }
     const recollect = () => collect(root, s, scheduler, root, async () => ({ code: 0, text: JSON.stringify({ id: first.id, paths,
       present: { run_log: true, build_log: true, result: true }, out_dir: out,
       artifacts: { truncated: false, skipped_unsafe_count: 0, incomplete_reason: null } }) }))
@@ -1617,7 +1674,7 @@ describe('retained evidence adapters', () => {
     writeFileSync(paths.run_log, first.runLog!); writeFileSync(paths.build_log, 'build complete')
     writeFileSync(paths.result, JSON.stringify({ oom_killed: false, oom_notes: [] }))
     writeFileSync(join(source, 'out', 'retained'), '[REDACTED:UNIT_TEST]')
-    const scheduler: Scheduler = { async submit() { throw new Error('submit forbidden') }, async wait() { throw new Error('wait forbidden') }, async status() { return first.status! } }
+    const scheduler: Scheduler = { async list() { return { jobs: [] } }, async submit() { throw new Error('submit forbidden') }, async wait() { throw new Error('wait forbidden') }, async status() { return first.status! } }
     const collected = await collect(root, s, scheduler, root, async args => {
       expect(args).toEqual(['results', '--json', first.id])
       return { code: 0, text: JSON.stringify({ id: first.id, paths, present: { run_log: true, build_log: true, result: true, container_inspect: true }, out_dir: join(source, 'out'), artifacts: { truncated: false, skipped_unsafe_count: 0, incomplete_reason: null } }) }
@@ -1746,6 +1803,7 @@ async function completeDriverFixture(editTree?: (tree: string) => void, recorded
   const collab = collabFixture(root, p); collab.m.commit = commit; collab.write()
   const calls: string[] = []
   const scheduler: Scheduler = {
+    async list() { return { jobs: [] } },
     async submit() { calls.push('submit'); throw new Error('submit forbidden') },
     async wait() { calls.push('wait'); throw new Error('wait forbidden') },
     async status(id) { calls.push('status'); return rows.find(e => e.id === id)!.status! },
@@ -1795,6 +1853,7 @@ describe('b.4uo Q-B old-plan directory refusal', () => {
     mkdirSync(join(root, 'jobs/test-44/out/runner/shard-1'), { recursive: true })
     writeFileSync(join(root, kept), 'start test-44-fmk-thread-burst.sh\nend test-44-fmk-thread-burst.sh pass 3.000\ndone\n')
     const calls: string[] = [], scheduler: Scheduler = {
+      async list() { return { jobs: [] } },
       async submit() { calls.push('submit'); throw new Error('old plan must never submit') },
       async wait() { calls.push('wait'); throw new Error('old plan must never wait') },
       async status(id) {
@@ -1855,6 +1914,7 @@ describe('derived heavy inventory regression', () => {
     const driver: typeof import('../scripts/sched-lanes/sched-lanes.ts') = await import(join(tree, 'scripts/sched-lanes/sched-lanes.ts'))
     const calls: string[] = []
     const scheduler: Scheduler = {
+      async list() { return { jobs: [] } },
       async submit() { calls.push('submit'); throw new Error('fixture forbids scheduler') },
       async status() { calls.push('status'); throw new Error('fixture forbids scheduler') },
       async wait() { calls.push('wait'); throw new Error('fixture forbids scheduler') },
@@ -2008,6 +2068,7 @@ async function candidateFixture(edit?: (tree: string, dist: string) => void, opt
   const commit = commitFixtureVariant(tree, home, 'candidate overlay')
   const driver: typeof import('../scripts/sched-lanes/sched-lanes.ts') = await import(join(tree, 'scripts/sched-lanes/sched-lanes.ts'))
   const calls: string[] = [], scheduler: Scheduler = {
+    async list() { return { jobs: [] } },
     async submit() { calls.push('submit'); throw new Error('candidate fixture forbids scheduler') },
     async status() { calls.push('status'); throw new Error('candidate fixture forbids scheduler') },
     async wait() { calls.push('wait'); throw new Error('candidate fixture forbids scheduler') },
@@ -2056,6 +2117,7 @@ async function candidateMergeFixture() {
   }
   const collab = collabFixture(output, p); collab.m.commit = p.commit; collab.write()
   const calls: string[] = [], scheduler: Scheduler = {
+    async list() { return { jobs: [] } },
     async submit() { calls.push('submit'); throw new Error('submit forbidden') },
     async wait() { calls.push('wait'); throw new Error('wait forbidden') },
     async status(id) { calls.push('status'); return rows.find(row => row.id === id)!.status! },
@@ -2320,6 +2382,7 @@ async function selectedHeavyFixture(sourceRepo = repo) {
 }
 function forbiddenScheduler(calls: string[]): Scheduler {
   return {
+    async list() { calls.push("list"); throw new Error("scheduler forbidden") },
     async submit() { calls.push('submit'); throw new Error('scheduler forbidden') },
     async status() { calls.push('status'); throw new Error('scheduler forbidden') },
     async wait() { calls.push('wait'); throw new Error('scheduler forbidden') },
@@ -2359,6 +2422,7 @@ async function selectedSubmissions(output: string, s: RunState): Promise<string[
   const rows = evidence(s.plan, output, catalog), submitted: string[][] = []
   const isolation = recordedIsolation(s), unpinned = UNPINNED_ISOLATIONS.includes(isolation)
   const scheduler: Scheduler = {
+    async list() { return { jobs: [] } },
     async submit(args) { submitted.push(args); return rows.find(row => args.includes(row.status!.name))!.id },
     async status(id) {
       const row = rows.find(row => row.id === id)!, job = catalog.find(j => j.key === row.key)!
@@ -2403,6 +2467,7 @@ async function selectiveMergeFixture(heavy = false, candidate = false) {
     }
   }
   const calls: string[] = [], scheduler: Scheduler = {
+    async list() { return { jobs: [] } },
     async submit() { calls.push('submit'); throw new Error('merge submitted') },
     async wait() { calls.push('wait'); throw new Error('merge waited') },
     async status(id) { calls.push('status'); return rows.find(row => row.id === id)!.status! },
@@ -2680,6 +2745,7 @@ describe('per-script selection regression', () => {
     const limit = 1
     let peak = 0, interrupt = true
     const scheduler: Scheduler = {
+      async list() { return { jobs: [] } },
       async submit(args) {
         const id = `selected-${submissions.length}`, option = (key: string) => args[args.indexOf(key) + 1]!
         submissions.push(args)
@@ -4021,6 +4087,7 @@ describe('terminal placement verdict', () => {
     const s = { ...newState(p, treeHash, {}), kitHash }
     saveJson(join(root, 'jobs.json'), s)
     const scheduler: Scheduler = {
+      async list() { return { jobs: [] } },
       async submit() { throw new Error('dry-run submitted') },
       async status() { throw new Error('dry-run queried') },
       async wait() { throw new Error('dry-run waited') },
@@ -4148,6 +4215,7 @@ describe('terminal placement verdict', () => {
     saveJson(join(root, 'jobs.json'), s)
     const saved = readFileSync(join(root, 'jobs.json'), 'utf8')
     const scheduler: Scheduler = {
+      async list() { return { jobs: [] } },
       async submit() { throw new Error('must never resubmit') },
       async wait() { throw new Error('all jobs are terminal') },
       async status(id) { return rows.find(e => e.id === id)!.status! },
@@ -4174,6 +4242,27 @@ describe('terminal placement verdict', () => {
   })
 })
 
+test.each(['no submissions', 'terminal ordinary jobs', 'unreadable records', 'unreadable null', 'unreadable object', 'unreadable string'])('b.van list failures stay INCOMPLETE with --resume (%s)', async mode => {
+  const f = await completeDriverFixture()
+  if (mode !== 'terminal ordinary jobs') f.s.jobs = {}
+  else delete f.s.jobs[f.p.jobs[0]!.key]
+  f.deps.scheduler.list = async () => {
+    if (mode.startsWith('unreadable ')) return { jobs: [], unreadable: mode === 'unreadable records'
+      ? [{ id: 'jOTHER', error: 'private-record-error-bvan' }] : mode === 'unreadable null' ? null : mode === 'unreadable object' ? {} : 'invalid' }
+    throw new Error('list unavailable')
+  }
+  saveJson(join(f.root, 'jobs.json'), f.s)
+  const saved = readFileSync(join(f.root, 'jobs.json'), 'utf8')
+  const result = await capturedDriver(f.root, () => execute({ commit: f.commit, output: f.root, parts: f.p.parts, resume: true, dryRun: false }, false, {}, f.deps))
+  expect(result.code).toBe(2)
+  expect(result.stdout).toContain('SCHED-LANES INCOMPLETE')
+  expect(result.stdout).toContain('--resume')
+  expect(result.stdout + result.stderr).not.toContain('private-record-error-bvan')
+  expect(f.calls).not.toContain('submit'); expect(f.calls).not.toContain('collect')
+  expect(readFileSync(join(f.root, 'jobs.json'), 'utf8')).toBe(saved)
+  expect(existsSync(join(f.root, 'verdict.json'))).toBe(false)
+})
+
 test('driver concludes only terminal submissions; interrupted runs remain resumable without a merged verdict', async () => {
   const { root, commit, p, treeHash, kitHash } = await driverFixture()
   for (const mode of ['running', 'intent', 'status-unavailable', 'merge-running', 'resume-error', 'terminal-error', 'build-failed', 'missing-collab', 'complete']) {
@@ -4193,6 +4282,7 @@ test('driver concludes only terminal submissions; interrupted runs remain resuma
     // An earlier kit's premature FAIL must not survive an INCOMPLETE result.
     writeFileSync(join(root, 'verdict.json'), '{}\n'); writeFileSync(join(root, 'report.md'), 'stale verdict\n')
     const scheduler: Scheduler = {
+      async list() { return { jobs: [] } },
       async submit() { throw new Error('must never resubmit') },
       async status(id) { if (mode === 'status-unavailable') throw new Error(fakeToken('sk-ant-', 'status-failure')); return rows.find(e => e.id === id)!.status! },
       async wait() {

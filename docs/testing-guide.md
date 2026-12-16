@@ -2060,7 +2060,10 @@ Each local workload, including native-model and burst workloads, runs in its
 own disposable-container `/ci` invocation, one at a time. Every other workload
 keeps its current lane. The AD gate runs one exclusive 5-CPU timing batch per
 CSCB release/AD role through one invocation-wide slot; queued batches hold it
-until they end.
+until they end. Both kits also hold exclusive batches while the bot has other
+live exclusive jobs, including queued, building and unknown states, and keep
+ordinary work moving. Each wait names the blockers and held batch; a scheduler
+list failure stops submission and requires `--resume` after the scheduler recovers.
 
 A default passing gate needs one timing admission; R releases
 need at most R + F, with F ≤ R reference batches for failed timing work.
