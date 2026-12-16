@@ -25,6 +25,11 @@
 # - real Claude Code (the bot Claudes answer real Slack messages), pinned by
 # CLAUDE_CODE_VERSION at 2.1.296 for typed delivery;
 #   the runner passes no override;
+# - the base's native Codex 0.166.0 at /opt/codex/0.166.0/codex, exposed
+#   through /usr/local/bin/codex for the wizard and Bot launch paths. The
+#   base's docker/install-real-codex.sh owns its installation and version;
+#   this image checks resolution and the exact version as testuser without
+#   a login or model call;
 # - `testuser` with the host's uid/gid, so the mode-600 credentials files the
 #   runner bind-mounts read-only are readable in the container;
 # - the live entrypoint and the testplan's shell helpers and pre-flight
@@ -71,6 +76,18 @@ RUN set -eux; \
     useradd -m -s /bin/bash -u "${HOST_UID}" -g "${HOST_GID}" testuser; \
     mkdir -p /home/testuser/.config /home/testuser/cscb-live; \
     chown -R "${HOST_UID}:${HOST_GID}" /home/testuser; \
+    ln -s /opt/codex/0.166.0/codex /usr/local/bin/codex; \
+    gosu testuser bash -eu -c ' \
+        export PATH="/opt/agent-director/bin:$HOME/.bun/bin:/usr/local/bin:/usr/bin:/bin"; \
+        test "$(id -un)" = testuser; \
+        test "$HOME" = /home/testuser; \
+        test "$(command -v codex)" = /usr/local/bin/codex; \
+        test "$(readlink -f /usr/local/bin/codex)" = /opt/codex/0.166.0/codex; \
+        test -x /opt/codex/0.166.0/codex; \
+        codex_version=$(codex --version 2>/dev/null); \
+        test "$codex_version" = "codex-cli 0.166.0"; \
+        printf "%s\n" "Codex live-image check: testuser /usr/local/bin/codex -> /opt/codex/0.166.0/codex; codex-cli 0.166.0"; \
+    ' || { echo "Codex live-image check failed: expected native 0.166.0 at /usr/local/bin/codex for testuser" >&2; exit 1; }; \
     chmod 0755 /usr/local/bin/cscb-live-entrypoint.sh; \
     chmod 0644 /opt/cscb-live/cscb-live-helpers.sh /opt/cscb-live/cscb-live-preflight.sh
 

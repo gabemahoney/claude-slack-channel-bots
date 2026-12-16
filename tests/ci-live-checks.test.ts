@@ -851,11 +851,11 @@ describe('the check list', () => {
   })
 
   test('--only runs the selection plus the prerequisites and the always checks', () => {
-    expect(runs(['workspace', 'claude'], ['S2'])).toEqual(['preflight', 'install', 'setup', 'S2', '1', '29a', 'teardown', 'HOST'])
+    expect(runs(['workspace', 'claude'], ['S2'])).toEqual(['preflight', 'install', 'setup', 'S2', 'GS-complete', '1', '29a', 'teardown', 'HOST'])
   })
 
   test('the setup checks, Check 1 and original-item recovery are blocking', () => {
-    expect(PLAN_CHECKS.filter((c) => c.blocking).map((c) => c.id)).toEqual(['preflight', 'install', 'setup', '1', '24-teardown'])
+    expect(PLAN_CHECKS.filter((c) => c.blocking).map((c) => c.id)).toEqual(['preflight', 'install', 'setup', 'GS-claude', 'GS-codex', '1', '24-teardown'])
   })
 
   test("Part 11's invited-channel checks run 30 to 34 in order, after every Check 28 entry and before the closing 29a and 29b", () => {
@@ -886,7 +886,7 @@ describe('the check list', () => {
     expect([at('setup-restart'), at('30')]).toEqual([lastOf28 + 1, lastOf28 + 2])
     // Without the two, the order is the one before them.
     expect(ids.filter((id) => !id.startsWith('setup-'))).toEqual([
-      'preflight', 'install', 'setup', 'S1', 'S2', 'S3', ...CHANNEL_CHECKS.map((c) => c.id),
+      'preflight', 'install', 'setup', 'S1', 'S2', 'S3', 'GS-claude', 'GS-codex', 'GS-complete', ...CHANNEL_CHECKS.map((c) => c.id),
       '14', '15', '16', 'A-DMs-on', '17', '18', '19', '20', '21', '22', '23', '24-setup', '24', '24-teardown', '25', '26', '27', '28',
       '30', '31', '32', '33', '34', 'RN1', 'RN2', 'RN3', 'RN4', 'RN5', 'RN6',
       'TH1', 'TH2', 'TH3', 'TH4', 'TH5', 'TH-restore', 'TB1', 'TB2', '29a', '29b',
@@ -901,19 +901,19 @@ describe('the check list', () => {
     for (const only of [['S2'], ['1'], ['30', '31', '32', '33', '34'], ['24'], ['28']]) {
       expect(runs(['workspace', 'claude'], only).filter((id) => id.startsWith('setup-'))).toEqual([])
     }
-    expect(runs(['workspace', 'claude'], ['setup-ready'])).toEqual(['preflight', 'install', 'setup', '1', 'setup-ready', '29a', 'teardown', 'HOST'])
-    expect(runs(['workspace', 'claude'], ['setup-restart'])).toEqual(['preflight', 'install', 'setup', '1', 'setup-restart', '29a', 'teardown', 'HOST'])
+    expect(runs(['workspace', 'claude'], ['setup-ready'])).toEqual(['preflight', 'install', 'setup', 'GS-complete', '1', 'setup-ready', '29a', 'teardown', 'HOST'])
+    expect(runs(['workspace', 'claude'], ['setup-restart'])).toEqual(['preflight', 'install', 'setup', 'GS-complete', '1', 'setup-restart', '29a', 'teardown', 'HOST'])
     // Both ids fit --only's 16-character limit.
     expect(parseArgs(['--only', 'setup-ready,setup-restart']).only).toEqual(['setup-ready', 'setup-restart'])
   })
 
   test('--only 30,31,32,33,34 runs the pre-flight, install, setup, Check 1, Checks 30 to 34, 29a, Teardown and HOST', () => {
-    expect(runs(['workspace', 'claude'], ['30', '31', '32', '33', '34'])).toEqual(['preflight', 'install', 'setup', '1', '30', '31', '32', '33', '34', '29a', 'teardown', 'HOST'])
+    expect(runs(['workspace', 'claude'], ['30', '31', '32', '33', '34'])).toEqual(['preflight', 'install', 'setup', 'GS-complete', '1', '30', '31', '32', '33', '34', '29a', 'teardown', 'HOST'])
   })
 
   test.each([['30,31'], ['30'], ['31'], ['32'], ['33'], ['34']])('--only %s runs Check 34 too, which undoes what Checks 30 to 33 leave', (only) => {
     const selected = only.split(',')
-    expect(runs(['workspace', 'claude'], selected)).toEqual(['preflight', 'install', 'setup', '1', ...selected.filter((id) => id !== '34'), '34', '29a', 'teardown', 'HOST'])
+    expect(runs(['workspace', 'claude'], selected)).toEqual(['preflight', 'install', 'setup', 'GS-complete', '1', ...selected.filter((id) => id !== '34'), '34', '29a', 'teardown', 'HOST'])
   })
 })
 
@@ -1097,14 +1097,14 @@ describe('Part 1.4 install', () => {
   test('the client-under-test check runs after the install and its trust step, and before the state check, the checksums and the skill link', async () => {
     const { scripts } = await run()
     const check = at(scripts, AD_CLIENT_CHECK)
-    const order = [at(scripts, 'bun pm -g trust'), at(scripts, '$PKG/README.md'), check, at(scripts, 'ls -A "$S"'), at(scripts, 'pkg-before.sha256'), at(scripts, 'ln -s "$PKG/skills')]
+    const order = [at(scripts, 'bun pm -g trust'), at(scripts, '$PKG/README.md'), check, at(scripts, 'ls -A "$S"'), at(scripts, 'pkg-before.sha256'), at(scripts, 'for root in ~/.claude/skills')]
     expect(order.every((i) => i >= 0)).toBe(true)
     expect(order).toEqual([...order].sort((a, b) => a - b))
   })
 
   test("the client is checked as installed: every script is one of the install steps, and none but the check names the package's client or the image's agent-director files", async () => {
     const { scripts } = await run()
-    const steps = ['env | cut', "echo 'test host'", 'bun install -g', 'echo "PKG=$PKG"', '$PKG/README.md', AD_CLIENT_CHECK, 'ls -A "$S"', 'jq -c . "$S/config.json"', 'pkg-before.sha256', 'ln -s "$PKG/skills']
+    const steps = ['env | cut', "echo 'test host'", 'bun install -g', 'echo "PKG=$PKG"', '$PKG/README.md', AD_CLIENT_CHECK, 'ls -A "$S"', 'jq -c . "$S/config.json"', 'pkg-before.sha256', 'for root in ~/.claude/skills']
     expect(scripts.map((s) => steps.filter((k) => s.includes(k)))).toEqual(steps.map((k) => [k]))
     const others = scripts.filter((s) => !s.includes(AD_CLIENT_CHECK))
     for (const touch of ['node_modules/agent-director', '/opt/agent-director', '--client']) {
@@ -3322,6 +3322,21 @@ describe("Check 30's switch-on edit (switchOnFilter), from each starting state",
 })
 
 describe('the switch is absent before Check 30', () => {
+  const names = /\b(SWITCH_KEY|SWITCH_VALUE_JQ|switchOnFilter|switchFilter)\b/
+  function guidedSwitchReadOnly(text: string): boolean {
+    for (const permitted of ["import { SWITCH_KEY } from './live-config.ts'", 'const mode = (config as any)?.[SWITCH_KEY]']) {
+      if (text.split(permitted).length !== 2) return false
+      text = text.replace(permitted, '')
+    }
+    return !names.test(text)
+  }
+
+  test('the Guided Setup switch exception permits only the one read, never an early write', () => {
+    const source = stripComments(readFileSync(join(import.meta.dir, '../ci-live/lib/guided-setup.ts'), 'utf8'))
+    expect(guidedSwitchReadOnly(source)).toBe(true)
+    expect(guidedSwitchReadOnly(source + '\nconfig[SWITCH_KEY] = "open"')).toBe(false)
+    expect(guidedSwitchReadOnly(source.replace('const mode = (config as any)?.[SWITCH_KEY]', 'const mode = (config as any)[SWITCH_KEY] = "strict"'))).toBe(false)
+  })
   test('the configuration setup writes, and D\'s entry, carry the required shared destination and no explicit mode', () => {
     const config = buildLiveConfig(DRY_RUN_IDS) as unknown as Record<string, unknown>
     expect(Object.keys(config)).not.toContain(SWITCH_KEY)
@@ -3330,7 +3345,7 @@ describe('the switch is absent before Check 30', () => {
   })
 
   // reaction-checks.ts's RN6 runs after Check 34 and restores config.json itself.
-  test("source audit: the switch's key is spelled only in live-config.ts's constant, and only invited-checks.ts and reaction-checks.ts use the switch's names", () => {
+  test("source audit: the switch's key stays canonical, with only Guided Setup's read added to the existing switch consumers", () => {
     const root = join(import.meta.dir, '..', 'ci-live')
     const files = (readdirSync(root, { recursive: true }) as string[]).filter((f) => f.endsWith('.ts') && !f.split('/').includes('node_modules'))
     expect(files.length).toBeGreaterThan(20)
@@ -3338,8 +3353,8 @@ describe('the switch is absent before Check 30', () => {
     const spelled = [...code].filter(([, c]) => c.includes(SWITCH_KEY))
     expect(spelled.map(([f]) => f)).toEqual(['lib/live-config.ts'])
     expect(spelled[0]![1].split(SWITCH_KEY).length - 1).toBe(1)
-    const names = /\b(SWITCH_KEY|SWITCH_VALUE_JQ|switchOnFilter|switchFilter)\b/
-    expect([...code].filter(([, c]) => names.test(c)).map(([f]) => f).sort()).toEqual(['checks/invited-checks.ts', 'checks/reaction-checks.ts', 'lib/live-config.ts'])
+    expect(guidedSwitchReadOnly(code.get('lib/guided-setup.ts')!)).toBe(true)
+    expect([...code].filter(([, c]) => names.test(c)).map(([f]) => f).sort()).toEqual(['checks/invited-checks.ts', 'checks/reaction-checks.ts', 'lib/guided-setup.ts', 'lib/live-config.ts'])
   })
 })
 

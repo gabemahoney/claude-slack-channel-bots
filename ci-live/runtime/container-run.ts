@@ -33,8 +33,10 @@ import { selectAgentDirectorBinary } from '../lib/agent-director-binary.ts'
 import { AGENT_DIRECTOR_BINARY_OPTION } from '../lib/args.ts'
 import { BOOT_DONE_FILE, bootProblem, bootReached, parseBootDone, type BootRecord } from '../lib/container-boot.ts'
 import { TestContainer } from '../lib/container.ts'
+import { ContainerStart } from '../lib/container-start.ts'
 import {
   BASE_IMAGE,
+  LIVE_IMAGE,
   buildImageArgs,
   buildRunArgs,
   assertSafeRunArgs,
@@ -62,6 +64,7 @@ import type { RunLog } from '../lib/log.ts'
 import { minimalChildEnv, type SpawnFn } from '../lib/proc.ts'
 import { NotRunnableError } from '../lib/secrets.ts'
 import { waitFor, realClock } from '../lib/wait.ts'
+import { assertLiveCodexMounts, assertNoCodexLoginContainers, codexLoginContainerListArgs, CODEX_LOGIN_CONTAINER_LABEL, CODEX_LOGIN_TARGET, type CodexLoginLease } from '../lib/codex-login.ts'
 
 export interface Packed {
   tarball: string
@@ -89,12 +92,7 @@ export class ContainerRun {
   readonly docker: DockerCli
   readonly name: string
   container: TestContainer | null = null
-  /** Set by `stopAndRemove`: no container is started after it. */
-  private stopping = false
-  /** A `docker run` in flight (settles when the command returns). */
-  private pendingStart: Promise<unknown> | null = null
-  /** `docker run` was attempted: the container may exist. */
-  private runAttempted = false
+  private readonly starting = new ContainerStart()
   /** The temp dir holding the staged agent-director binary while `buildImage` runs; null once removed. */
   private stageDir: string | null = null
 
@@ -146,7 +144,7 @@ export class ContainerRun {
    */
   async removeLeftovers(isLiveRunner: (pid: number) => boolean, ownerlessRemovable: boolean): Promise<void> {
     const ps = await this.docker.run(
-      ['ps', '-a', '--filter', `label=${CONTAINER_LABEL}`, '--format', `{{.Names}}\t{{.Label "${CONTAINER_OWNER_LABEL_KEY}"}}`],
+      ['ps', '-a', '--filter', `label=${CONTAINER_LABEL}`, '--filter', `label!=${CODEX_LOGIN_CONTAINER_LABEL}`, '--format', `{{.Names}}\t{{.Label "${CONTAINER_OWNER_LABEL_KEY}"}}`],
       { timeoutMs: 30_000 },
     )
     for (const line of ps.stdout.split('\n').map((s) => s.trim()).filter(Boolean)) {
@@ -228,31 +226,40 @@ export class ContainerRun {
   }
 
   /** Start the container; the Claude credentials go by name only, their values in the child env. */
-  async start(options: { tarball: string; credentialsDir: string; withClaude: boolean }): Promise<TestContainer> {
-    if (this.stopping) throw new Error('the run is stopping: no container is started')
+  async start(options: { tarball: string; credentialsDir: string; withClaude: boolean; codex?: CodexLoginLease }): Promise<TestContainer> {
     const claude = options.withClaude ? claudeChildEnv(process.env) : { childEnv: {}, names: [] }
-    const args = buildRunArgs({
-      name: this.name,
-      mounts: [
+    const mounts = [
         { source: options.tarball, target: CONTAINER_TARBALL, readOnly: true },
         { source: options.credentialsDir, target: CONTAINER_CREDENTIALS_DIR, readOnly: true },
-      ],
+        ...(options.codex ? [{ source: options.codex.source, target: CODEX_LOGIN_TARGET, readOnly: false }] : []),
+      ]
+    if (options.codex) assertLiveCodexMounts(mounts, options.codex.source)
+    const preflight = options.codex ? [() => this.assertCodexRetired(), async () => {
+      const uid = await this.docker.run(['run', '--rm', '--memory', CONTAINER_MEMORY, '--memory-swap', CONTAINER_MEMORY,
+        '--pids-limit', String(CONTAINER_PIDS_LIMIT), '--entrypoint', 'id', LIVE_IMAGE, '-u', 'testuser'], { timeoutMs: 30_000 })
+      if (uid.code !== 0 || uid.stdout.trim() !== String(process.getuid?.())) throw new Error('Codex image testuser UID does not match the runner UID')
+    }] : []
+    const args = buildRunArgs({
+      name: this.name,
+      codex: options.codex !== undefined,
+      mounts,
       secretEnvNames: claude.names,
-      plainEnv: { CSCB_LIVE_TEST_HOST: this.name },
-      labels: { [CONTAINER_OWNER_LABEL_KEY]: String(process.pid) },
+      plainEnv: { CSCB_LIVE_TEST_HOST: this.name, ...(options.codex ? { CODEX_TEST_MODEL: options.codex.model, CODEX_HOST_CONFIG_KEYS: options.codex.hostConfigKeys } : {}) },
+      labels: { [CONTAINER_OWNER_LABEL_KEY]: String(process.pid), ...(options.codex ? { 'cscb.codex-login': 'true' } : {}) },
     })
     assertSafeRunArgs(args, homedir())
     this.log.info(`container: starting ${this.name} with --memory ${CONTAINER_MEMORY} (--memory-swap the same) and --pids-limit ${CONTAINER_PIDS_LIMIT}`)
-    this.runAttempted = true
-    const started = this.docker.run(args, { timeoutMs: 120_000, extraEnv: claude.childEnv })
-    this.pendingStart = started.catch(() => undefined)
-    const r = await started
+    const r = await this.starting.start(preflight, () => this.docker.run(args, { timeoutMs: 120_000, extraEnv: claude.childEnv }))
     if (r.code !== 0) throw new Error(`docker run failed (exit ${r.code})`)
-    if (this.stopping) throw new Error('the run is stopping: the container is being removed')
     this.container = new TestContainer(this.docker, this.name)
     await this.waitBoot(1)
     this.log.info(`container: ${this.name} is up`)
     return this.container
+  }
+
+  async assertCodexRetired(): Promise<void> {
+    const r = await this.docker.run(codexLoginContainerListArgs().slice(1), { timeoutMs: 30_000 })
+    assertNoCodexLoginContainers(r.code, r.stdout)
   }
 
   /** The number of the last boot the entrypoint finished, or `null`. */
@@ -369,9 +376,7 @@ export class ContainerRun {
    * kept. Idempotent; how the container ended.
    */
   async stopAndRemove(keep: boolean, stopKept = false): Promise<ContainerEnd> {
-    this.stopping = true
-    if (this.pendingStart) await this.pendingStart
-    if (!this.runAttempted) return 'none-started'
+    if (!(await this.starting.stop())) return 'none-started'
     if (keep) {
       if (stopKept) return this.stopKeptContainer()
       this.log.info(`container: ${this.name} kept (--keep-container); remove it with docker rm -f ${this.name}`)

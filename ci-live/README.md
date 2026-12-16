@@ -46,6 +46,13 @@ exception is `hgx`, which takes a value only as an argument (see
   Without the option the runner stages the host's own agent-director
   binary, which the build refuses unless it is that release's (see "The
   live image's agent-director" in `docker/README.md`).
+- For a full run or either Guided Setup check: the host's own existing Codex
+  login and a top-level model in its selected `config.toml`. Complete sign-in
+  in your terminal before running; never transfer a login from another host.
+  The live image exposes native Codex `0.166.0` as `/usr/local/bin/codex`
+  (target `/opt/codex/0.166.0/codex`) and verifies it as `testuser` at build
+  time. The runner rebuilds `cscb-ci-live:v2` from `cscb-ci-base:v15`.
+  See [Guided Setup prerequisites](#guided-setup-prerequisites).
 
 Not there yet: the refresh token (step 1), the Claude credentials if your
 shell lacks them (step 2), the test human's browser session (step 4), and the
@@ -302,8 +309,11 @@ on `PATH`. Remove `$AD_BIN_DIR` after your last run.
 bun ci-live/run.ts --dry-run --agent-director-binary "$AD_BIN"
 ```
 
-It reads no secret, needs no Claude credentials, takes about a minute (a few
-when the image is rebuilt) and must end with `VERDICT: PASS`. It builds the
+It reads no real Codex login or config, takes no Codex lease and makes no
+model call. Its Guided Setup rows are skipped; a dry-run PASS establishes no
+native setup acceptance. It reads no secret, needs no Claude credentials,
+takes about a minute (a few when the image is rebuilt) and must end with
+`VERDICT: PASS`. It builds the
 live image with the given binary, which the runner checks by reading only
 (it must be an executable regular file, else the run exits 2 naming the
 option) and never runs on the host. A binary that is not the release's
@@ -314,8 +324,10 @@ expects. It has a lock of its own, so it can run beside a real run.
 
 ## 6. Run
 
-From the repo root of the checkout you want to test, in a tmux session (a run
-takes about 2 to 3 hours):
+From the repo root of the checkout you want to test, in a tmux session. Allow
+the existing 2–3 hours plus an estimated 30–60 minutes for the Guided Setup
+pair with warm images and a saved Slack session; this is not a measured
+full-run duration:
 
 ```sh
 bun ci-live/run.ts --agent-director-binary "$AD_BIN"
@@ -326,6 +338,11 @@ one staged in step 5 (a new shell has no `$AD_BIN`: use the path the staging
 printed). It combines with the other run flags (`--only`, `--keep-container`,
 `--clean`, `--create-apps`), never with `--provision-only` or `--stage`,
 which build no image.
+
+`--keep-container` is refused before Codex admission when either Guided
+Setup path is selected, including a full run. Omit `--clean` when retaining
+acceptance evidence. An unrelated `--only` selection does not read the
+Codex login/config, take its lease or run a native Guided Setup conversation.
 
 The first line is `RESULTS_DIR=<dir>`, the run's results directory. The run
 packs the working tree as it is on disk (the Build column marks uncommitted
@@ -354,6 +371,27 @@ and a transcript whose last tool call has no result mean a prompt nobody
 answered; with no prompt on the pane, the call was let through and never
 finished.
 
+The new `GS-claude`, `GS-codex` and `GS-complete` results appear in the
+per-check table in `results.md` and in `results.json`; they add no column to
+the testplan's Results row. Retain their wizard/Bot identities, run nonce,
+generated-instructions rule, channel/input/reply timestamps and complete
+raw-scan counts with the package commit/version and image qualification.
+The GS rows list advisory review items and both complete redacted files,
+`RESULTS_DIR/guided-claude-<nonce>-instructions.md` and
+`RESULTS_DIR/guided-codex-<nonce>-instructions.md`; retain them for MI review.
+
+Keep only the runner's safe projections and sanitized diagnostics, never
+Agent Folders, raw native transcripts or credentials. Redacted output alone
+does not prove the raw conversations were clean; an uncertified contained
+scan withholds diagnostic copies and fails cleanup.
+
+The [credential-request contract](lib/guided-setup.ts) counts credential
+questions as requests. It permits a credential request only through direct
+negation or the positive allow-list: a listed operator-entry verb, a proven
+non-negated terminal transfer destination in that request, and no affirmative
+chat destination. This bounded classifier fails closed on unusual phrasing;
+the source comment above `credentialRequests` contains the full rules.
+
 The first run installs the four apps and generates their app-level tokens. To
 see provisioning pass on its own first, run
 `bun ci-live/run.ts --provision-only`.
@@ -378,6 +416,24 @@ While a run is going:
   far with the verdict `FAIL: runner: interrupted by <signal>`, releases the
   lock and exits 1. The Notes of the results row say what the cleanup
   actually did, such as a container it could not remove.
+- **Codex retirement.** The login lease remains held through contained
+  scans, verified container removal, login postchecks and retained-output
+  scanning. Incomplete cleanup or scanning fails; a stopped container still
+  holding the login mount is not retired.
+
+  A failed cleanup retains the
+  lease until runner exit, and the survivor guard refuses the next run.
+  Raw-scan certification and diagnostic collection share one allowance:
+  15 seconds for urgent cleanup (a memory watchdog stop), 60 seconds
+  otherwise. Timeout withholds diagnostics and permanently fails
+  certification; container retirement proceeds promptly with the lease
+  still held.
+
+  Cancellation fences continuations from pending operations and
+  helper returns, preventing further Slack/native work, additional cleanup
+  operations and late success. Staged credentials are still restored when
+  the run unwinds.
+  Report the failure; do not bypass the guard or export an Agent Folder.
 - **Memory.** The container is capped at 8 GiB with no swap and 2048
   processes, and the run keeps one Chrome with a page per account, idle on
   `about:blank` between flows. Every 30 s a `watchdog:` line in `run.log`
@@ -412,6 +468,66 @@ failed stage (provisioning, the browser
 session, the image build, the container start) is a FAIL row of its own, and
 the run still writes its results and runs the HOST check and the closing
 secrecy scan.
+
+### Guided Setup prerequisites
+
+Use the [shared Codex admission, login and scratch lifecycle](../docker/README.md#codex-admission-login-and-scratch-lifecycle).
+The selected home is non-empty `CODEX_HOME`, otherwise the host's default
+Codex home. Admission projects only the model and bounded key names from
+its config, verifies a regular runner-owned mode-0600 `auth.json` and a
+matching image `testuser` UID, and takes the shared exclusive login lease.
+Only that validated file is mounted read-write; private scratch Agent
+Folders link to it. No host home or config is mounted or copied.
+
+Use the committed combined runner/image tree on the authorized Docker host;
+the current native acceptance host is `gmahoney-test2`, with its own login.
+The normal Slack/browser and Claude prerequisites above still apply. App D
+must be usable in both `d-home` and `coordination`, with no other session
+consuming it. The paths reuse D sequentially and restore its staged
+credentials between them. An existing login-labelled container, running or
+stopped, or an unverifiable survivor check refuses admission.
+
+### Run the Guided Setup pair
+
+After staging the release binary in step 5, run both paths in one invocation:
+
+```sh
+bun ci-live/run.ts --only GS-claude,GS-codex --agent-director-binary "$AD_BIN"
+```
+
+Each path installs the packed package in a fresh contained HOME and invokes
+its installed `setup-slack-channel-bots` skill, once from Claude and once
+from Codex. Codex must discover and invoke the postinstall
+`~/.agents/skills/` symlink. Missing discovery fails with the Epic 5 design-risk
+reason; never copy the skill into the prompt or substitute another root.
+
+The wizard writes the new Codex Bot's configuration and
+instructions. A separate terminal process runs the installed credentials
+command; neither chat receives tokens or performs sign-in.
+
+The new Bot must
+reply in each of D's two channels, in the input's thread, following the
+wizard-written signature rule. The runner checks its own session/input
+evidence and preserves the baseline configuration and instructions.
+
+Require PASS for both paths, `GS-complete`, Teardown, HOST and the closing
+scan, with exit 0. The instruction checks reject Recall and missing or changed
+required template sections; single-Agent sentences are advisory review items under
+[the pair contract](../docker/README.md#guided-setup-native-pair).
+
+Then have the MI review both complete retained instructions files for Agent
+neutrality, even when no advisory items are listed, and record
+SR-17.4 sign-off alongside this run's native evidence. `GS-complete` explicitly
+requires instruction review; automated PASS alone does not establish SR-17.4.
+The native pair and MI review remain operator acceptance steps; no native
+PASS is recorded here.
+
+For a path diagnostic, select `--only GS-claude` or `--only GS-codex` with
+the same binary option. Even if that path passes, `GS-complete` fails because
+the other path did not run, so exit 1 is expected. Each wizard has a
+15-minute conversation deadline and each of its two Slack replies a
+180-second limit. First-time provisioning, image building and login add to
+the pair's 30–60-minute planning estimate.
 
 ## Optional: a second account (Checks 14, 16 and 20)
 

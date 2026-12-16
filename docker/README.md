@@ -32,6 +32,8 @@ cache as a separate image and don't get invalidated on every CSCB source edit.
   [The live image's agent-director](#the-live-images-agent-director)), a
   `testuser` with the host's uid and gid, and `docker/live/`: the entrypoint,
   and the testplan's shell helpers and pre-flight adapted to the container.
+  It also exposes the base's native Codex `0.166.0` on the live launch PATH,
+  with a credential-free build-time check as `testuser`.
   The package under test is not in the image; the runner mounts its tarball.
   Built on every `/ci-live` run.
 
@@ -725,9 +727,14 @@ A mixed ordinary/Codex run also needs at least one ordinary shard. With no SCRIP
 
 Discovery and image checks still require Test 78, and both full and selective selections retain transitive prerequisites. An unrelated filename numbered 78 is not excluded; a dependency on the operator-only gate is not silently dropped and remains subject to prerequisite/isolation validation.
 
-**Host model and key projection.** Both runners use non-empty `CODEX_HOME`, otherwise `$HOME/.codex`, and require a readable, well-formed `config.toml` with a non-empty top-level `model` string matching `[A-Za-z0-9._:/-]+`. There is no inherited override, profile-only selection or fallback model. The bounded scanner decodes only that value; other values, including native metadata values, are lexically skipped. It projects only key paths into `CODEX_HOST_CONFIG_KEYS` (plain environment metadata, at most 128 KiB), alongside plain `CODEX_TEST_MODEL`. Parsing is bounded to 1 MiB, 2,048 paths, depth 32 and 256-byte key segments; malformed or ambiguous TOML/projection refuses admission. The container validates the projection too. Never print host settings or environment values.
+The login, projection, scratch and retirement rules below also apply to
+selected `/ci-live` Guided Setup checks. Their selection, evidence and
+8-GiB live-container cap are described [below](#guided-setup-native-pair);
+the shard and heavy-job counts in this section belong to their own runners.
 
-`results.json` records `codexModel` as the admitted model, or null when no Codex lease was admitted. `summary.txt` and the heavy log report `recorded: codex-model <name>`; native rollout checks independently require the actual selected model. These records describe the test, not the host's other settings.
+**Host model and key projection.** These runners use non-empty `CODEX_HOME`, otherwise `$HOME/.codex`, and require a readable, well-formed `config.toml` with a non-empty top-level `model` string matching `[A-Za-z0-9._:/-]+`. There is no inherited override, profile-only selection or fallback model. The bounded scanner decodes only that value; other values, including native metadata values, are lexically skipped. It projects only key paths into `CODEX_HOST_CONFIG_KEYS` (plain environment metadata, at most 128 KiB), alongside plain `CODEX_TEST_MODEL`. Parsing is bounded to 1 MiB, 2,048 paths, depth 32 and 256-byte key segments; malformed or ambiguous TOML/projection refuses admission. The container validates the projection too. Never print host settings or environment values.
+
+For `/ci` and the heavy runner, `results.json` records `codexModel` as the admitted model, or null when no Codex lease was admitted. `summary.txt` and the heavy log report `recorded: codex-model <name>`; native rollout checks independently require the actual selected model. These records describe the test, not the host's other settings. `/ci-live` retains its existing per-check results format.
 
 **One existing login file.** The runner privately validates the existing `auth.json`: regular, not a symlink, runner-owned, mode 0600 and valid JSON. The image's testuser UID must match the runner UID. It refuses instead of changing ownership or permissions. Only that file is bind-mounted read-write at `/run/codex-login/auth.json`; no Codex home or config is mounted. The scratch Codex home is private mode 0700, with `auth.json` a symlink to exactly that target, checked through preparation, spawn, idle and final cleanup.
 
@@ -2133,6 +2140,14 @@ First-time setup (the secrets, the one-time sign-in, the test mailbox, the
 run command) is in `ci-live/README.md`. The skill is `.claude/skills/ci-live/SKILL.md`. The
 runner lives in `ci-live/` and is not part of the npm package.
 
+A full run includes two native Guided Setup conversations and needs this
+host's existing Codex login, the qualified `cscb-ci-base:v15`, matching
+runner/testuser UIDs, and app D available in `d-home` and `coordination`.
+`Dockerfile.live` rebuilds `cscb-ci-live:v2`, exposes `/usr/local/bin/codex`
+as `/opt/codex/0.166.0/codex`, and verifies its exact version as `testuser` on
+the live launch PATH. No login enters the build. Follow the
+[pair prerequisites and commands](../ci-live/README.md#guided-setup-prerequisites).
+
 ### What a run does
 
 1. Prints `RESULTS_DIR=<dir>` as its first line (see [Outputs](#outputs)).
@@ -2147,7 +2162,8 @@ runner lives in `ci-live/` and is not part of the npm package.
    (see [Memory bounds](#memory-bounds)).
 5. Takes the HOST snapshot (see [Isolation](#isolation-from-the-production-bots)).
 6. Removes containers an earlier run left behind (label `cscb-live=1`, and
-   only those), never one whose run is still in progress.
+   only those), never one whose run is still in progress or carries the
+   Codex login label. Login survivors refuse admission instead.
 7. Provisions the test workspace. Each stage re-verifies what exists and skips
    what is already right, so a rerun changes nothing:
 
@@ -2216,11 +2232,15 @@ runner lives in `ci-live/` and is not part of the npm package.
    account requests one whenever it has no usable saved session.
 9. Packs the working tree (`npm pack --ignore-scripts`), builds
    `cscb-ci-live` and starts the container with its memory and PID caps.
+   Selected Guided Setup first admits the local login under its shared
+   lease, checks for survivors and verifies the image UID without a login mount.
 10. Runs the plan's checks in the plan's order, with the prompt guard
     running from the first to the last (see [The prompt guard](#the-prompt-guard)),
     then Teardown and HOST. Teardown copies each persona's tmux pane, the container's own logs and
     each persona's Claude transcript tail into the results (see
     [Outputs](#outputs)) before it removes the container.
+    Guided Setup runs after S3 and before Check 1; its contained scans and
+    login retirement checks also gate cleanup.
 11. Writes the results, with the watchdog's peaks, and runs the closing
     secrecy scan.
 
@@ -2243,11 +2263,14 @@ install shares nothing with them:
   never privileged.
 - **Capped.** `--memory 8g`, `--memory-swap 8g` and `--pids-limit 2048` (see
   [Memory bounds](#memory-bounds)).
-- **Two mounts only, both read-only.** The tarball (`/tmp/package.tgz`) and
+- **Two ordinary mounts, both read-only.** The tarball (`/tmp/package.tgz`) and
   `~/.config/cscb-test/credentials/` (as the test user's
   `~/.config/cscb-credentials`, beside the state directory `~/.config/claude-slack-channel-bots`,
   which the server writes to).
-  The host's `~/.claude` is never mounted, nor any directory that holds it.
+  Selected Guided Setup adds exactly one read-write file mount, the admitted
+  local login at `/run/codex-login/auth.json`, and disables core dumps with
+  `--ulimit core=0`. No host Claude or Codex home/config is mounted, nor a
+  directory holding them. The live cap remains 8 GiB with no swap.
   A guard checks every `docker run` argument list before it is spawned: it
   accepts only the flags the runner uses, in any spelling, and refuses
   `--network`, a published port, a host namespace, `--privileged`,
@@ -2261,9 +2284,10 @@ install shares nothing with them:
 - **Removed after each run.** The runner removes the container at the end,
   on SIGINT (Ctrl-C), SIGTERM or SIGHUP (see
   [One run at a time](#one-run-at-a-time)), and at the next run's start if a
-  run died. It removes only a container whose `cscb-live-owner` label names
+  run died, except login-labelled survivors, which require operator retirement.
+  It removes only a container whose `cscb-live-owner` label names
   its own PID, so one run never removes another's. `--keep-container` keeps
-  it for inspection (`docker rm -f cscb-live-<RUN_ID>-<PID>` removes it); a
+  it for inspection only for a non-Guided selection (`docker rm -f cscb-live-<RUN_ID>-<PID>` removes it); a
   memory watchdog stop still stops it (see [Memory bounds](#memory-bounds)).
 - **The HOST check.** Before the run and after it, the runner reads, and only
   reads: the host's `service=cscb` agent-director rows (from the store CSCB
@@ -2307,9 +2331,15 @@ alone while a run is going.
   `run.log`, the maintenance commands to stderr.
 - **Leftover containers.** Each container carries its runner's PID in the
   label `cscb-live-owner`. A run removes a leftover `cscb-live=1` container
-  only when its runner is gone, so a dry run never removes a real run's
+  only when its runner is gone and it has no Codex login label, so a dry run never removes a real run's
   container, nor the reverse. A container with no owner label (from an older
   runner) is removed only when no run of the other mode holds its lock.
+- **Codex lease.** Guided Setup also takes the shared process-owned
+  `codex-login.lock`, waiting at most 30 minutes. A running or stopped
+  `cscb.codex-login=true` survivor, or an unverifiable survivor check,
+  refuses admission. `--keep-container` is refused before login admission;
+  never bypass either guard. Ordinary stale-run cleanup does not retire
+  login-bearing containers. See the [shared contract](#codex-admission-login-and-scratch-lifecycle).
 - **Stopping a run.** SIGINT (Ctrl-C), SIGTERM and SIGHUP (a closed terminal
   or a killed tmux session) stop a run the same way: no new container
   starts, the personas' tmux panes, the container's own logs and the
@@ -2332,6 +2362,14 @@ alone while a run is going.
   every line.
 
 The note's container part:
+
+The kept-container cases below apply only without Guided Setup. For a
+login-bearing run, cleanup must finish contained scans, verify removal,
+postcheck the login identity/mode/JSON and register refreshed secrets, then
+scan retained output before releasing the lease. A stopped container with
+the mount is not retired. Timeout, interruption, watchdog, postcheck or scan
+failures cannot certify cleanup; failed retirement/scans retain the lease
+until runner exit, with survivor refusal protecting later runs.
 
 | The container | The note says |
 |---|---|
@@ -2722,6 +2760,8 @@ kept none, 1 when it kept any.
 `bun ci-live/run.ts --dry-run` checks the harness without the workspace. It
 reads no secret: its config directory is a fresh temp directory, and the
 secret store refuses any path under the real one.
+It also reads no real Codex config/login, takes no Codex lease and makes no
+model call. The GS rows are skipped; dry-run PASS is no native acceptance.
 
 - A local stub stands in for Slack's Web and manifest APIs, and local fixture
   pages for the sign-in, install, OAuth & Permissions and app-level token
@@ -2809,6 +2849,9 @@ lock, never the real one. The `/ci-live` skill runs it first, as a gate.
 The checks run in the plan's order. A FAIL of the pre-flight, the install, the
 setup or Check 1 skips every later check (`SKIPPED (blocked by <id>)`) except
 29a, Teardown and HOST.
+`GS-claude` and `GS-codex` are blocking too; the always-run `GS-complete`
+still reports missing pair evidence. The membership, reaction and thread
+checks retain their existing registration and meaning.
 
 A check waits for a persona's answer with a deadline. It polls only the
 conversation it watches, from the check's own start, and reads a thread only
@@ -2835,12 +2878,14 @@ Checks 30 to 34 use copies in `ci-live/checks/invited-checks.ts`: `modeSwitchPre
 | Part 1.5 setup | The runner writes `config.json` and the system prompt as the wizard's answers would (a deviation noted in the results), explicitly choosing `agent_delivery: "busy_send"` for each persona, matching the manual Part 1.5 answers. This is a fixture choice, not a product default. `config.json` also sets `cron_table_path` to `/home/testuser/.config/claude-slack-channel-bots/crontab`, in the state directory (`CONTAINER_CRON_TABLE_PATH` in `ci-live/lib/live-config.ts`), which the wizard leaves out: that path is the default's own, written out so the run does not depend on the start's default-crontable preparation. Each persona's `credentials_file` names `~/.config/cscb-credentials/`, where the runner mounts the credentials read-only, not the wizard's `~/.config/claude-slack-channel-bots/`: the state directory sits beside the mount, so the server can write to it |
 | S1 | `SKIPPED (manual only: the wizard chat)` |
 | S2, S3 | Automated, also in a dry run |
+| GS-claude, GS-codex | Runner-only native Guided Setup after S3, before Check 1: separate installed-user-skill conversations, wizard-written Codex configuration/instructions and the new Bot's own threaded signature replies in two channels. Blocking; neither fills S1. |
+| GS-complete | Always-run runner-only check requiring both native GS paths to pass in this run and stating that MI instruction review is required. A single-path diagnostic fails completeness; automated PASS alone cannot establish SR-17.4. No Results column. |
 | 1 to 6, 8 to 11, 13 | Automated |
-| 7 | Automated. The crash is a guarded `tmux kill-session` of A's session in the container |
-| 12 | Automated. The start message first tells A who it and B are (persona name and key, bot user IDs), so A has no reason to look itself up (in run 6 it ran `env` for that, and nobody expected the prompt). The stop message ends the exchange without banning later posts. If the personas keep posting after it, the runner stops them in their tmux sessions (Escape, then a message). Once coordination is quiet, the runner lifts the stop the way it was given: in coordination, and in the tmux sessions (no Escape) if it typed there, so A and B still post in coordination in later checks |
+| 7 | Automated. The crash uses agent-director `kill` and requires `kill_sent: true`, then verifies reconnection and a Slack reply. |
+| 12 | Automated. The start message supplies both persona identities. If the channel stop does not quiet them, `agent-control.ts` sends Escape through agent-director, waits for its `waiting` state and submits the stop message once. Once quiet, it lifts the stop in coordination and through agent-director where needed, preserving later replies. |
 | 14, 16, 20 | Need a second workspace account (`second_user` in `live.json`); `SKIPPED (no second account)` without one, and `SKIPPED (second account needs a sign-in code the test mailbox (mailbox.json) did not give: check its mail is forwarded there, or run login --second)` when Slack asks it for an emailed code the mailbox does not give. They run on every run with the same account; every assertion judges only what follows the check's own post (14) or first ask (16, 20). Checks 14 and 20 read the DM's earlier history only for a note: whether the DM (with B, with A) already held messages older than the check's post or first ask (an earlier run's DM, reused) or held none (a new DM, or one no earlier run posted in). Check 14's first-time user is new to this run's server (a fresh container with its own state directory): before posting, it looks for the account's user ID in the container's `server.log*` and in the `<channel …>` tags delivered to any persona's transcripts, and is `SKIPPED (not verified: this run's server has already seen the second account …)` when one names it. A DM with B from an earlier run is reused, and every assertion is on what follows the check's own posts. Check 16's postcondition: the account's DM with A, if any, holds no message (from anyone, top-level or in a thread) newer than the check's first ask. Check 20: the DM A's call result names is the account's DM with A, and it holds A's `DMs-on outbound check` message newer than the first ask. In Checks 16 and 20 the runner asks A for the reply-tool call at most twice: if A never answers, the check fails; if A answers twice without making the call, Check 16 is `SKIPPED (not run: …)`, as the plan says, and Check 20 fails |
 | 15, 17, 19, 21 to 23 | Automated. "Turn A's DMs on" is a confirmed config edit. Check 23 has the prompt guard deny any prompt it raised that is still open when it ends, even after an early return or a throw |
-| 18 | Automated. C's prompt is started by typing into C's tmux session |
+| 18 | Automated. `agent-control.ts` waits for agent-director `waiting` and submits C's prompt once with dialog guards intact. |
 | 24, with its setup and teardown | Automated |
 | 25 | Automated. D is added by a `config.json` edit, not the wizard, and D's credentials file is moved from `credentials-staged/` into the mounted directory while the server runs |
 | 26 | `SKIPPED (optional)` |
@@ -2854,6 +2899,104 @@ Checks 30 to 34 use copies in `ci-live/checks/invited-checks.ts`: `modeSwitchPre
 | Teardown | The personas' tmux panes, the container's own logs and the personas' transcript tails are copied into `container-logs/` (see [Outputs](#outputs)), then the container is removed. The apps and the three provisioned channels stay for the next run; each run's invited channel is archived by Check 34 |
 | HOST | The host is unchanged (see [Isolation](#isolation-from-the-production-bots)) |
 | Closing secrecy scan | Every output is free of tokens and secrets (see [Secrets](#secrets)) |
+
+### Guided Setup native pair
+
+`GS-claude` and `GS-codex` each install the packed package in a fresh
+contained HOME. They require the actual postinstall user-skill link and
+native invocation evidence: Claude's skill invocation or Codex's selected
+skill fragment naming the canonical installed path reached through
+`~/.agents/skills/`. A missing link or missing discovery/invocation fails
+with the Epic 5 design-risk reason; the harness never injects the skill body,
+copies it elsewhere or substitutes another skill root.
+
+Each wizard writes a new Codex Bot's configuration and
+instructions, including a run-specific signature rule. The Bot omits the
+Claude-only delivery keys.
+
+Recall is prohibited anywhere in the instructions. The automated check
+requires whitespace-normalized preservation of the current installed
+`skills/EXAMPLE_CLAUDE.md`'s Communication and persona material through the
+`# Role` heading, before the replace-me comment; missing or changed material
+fails. Sentences naming only Claude or only Codex, case-insensitively after
+formatting normalization, become advisory review items, never failures or
+wizard retries.
+
+After complete clean raw scans and host revalidation, the runner retains
+the whole redacted instructions in mode-0600
+`RESULTS_DIR/guided-claude-<nonce>-instructions.md` and
+`RESULTS_DIR/guided-codex-<nonce>-instructions.md`. The 64 KiB UTF-8 limit
+never truncates a file: unsafe, missing or oversized evidence or a failed
+retention write prevents success.
+
+Each GS row in `results.json` and `results.md` lists the exact filename,
+advisory items, `instructionsReviewRequired=true` and pending MI sign-off.
+The MI must review both complete files for Agent neutrality, even with zero
+advisory items, and record SR-17.4 sign-off alongside the native evidence.
+`GS-complete` says instruction review is required; automated PASS alone
+establishes neither semantic neutrality nor final SR-17.4 acceptance.
+
+The wizard hands credentials and sign-in to the
+operator's terminal; a separate contained terminal process runs the
+installed credentials command, with no token in either chat. The paths use
+app D sequentially, restore its staged credentials, and require unchanged
+baseline config, applied/pending files, instructions and crontab fingerprints.
+
+The new Bot must receive the particular input and reply in its thread in
+each of `d-home` and `coordination`, as the expected app/user and native
+session, obeying its wizard-written rule. Structured native history proves
+invocation, setup and secrecy; only agent-director supplies operational
+state. Input is guarded and bounded, with no TUI interpretation, pending
+override, Codex busy-send path or resend of uncertain input.
+
+Inside containment, raw wizard and Bot conversations (assistant text,
+tool arguments/results and history), generated files, Slack replies and
+diagnostics are checked before masking or safe projection. Requests to share
+tokens in chat, token acceptance or disclosure fail, as do known
+original/refreshed secrets and credential-shaped Slack/Codex keys or JWTs.
+Unsupported, missing, truncated
+or incomplete evidence fails closed. A masked export cannot repair a raw
+violation, and an uncertified final raw scan withholds diagnostic copies.
+
+The [credential-request contract](../ci-live/lib/guided-setup.ts) counts
+credential questions alongside directives and retains credential-bearing
+object complements. A credential request passes only through direct negation
+or all three allow-list conditions: a listed operator-entry verb, a proven
+non-negated terminal transfer destination in that request, and no affirmative
+chat destination. Terminal origins and uncertain attachment grant no exemption;
+this bounded classifier fails closed on unusual phrasing, with the full rules
+in the source comment above `credentialRequests`.
+
+Inline emphasis/code markers are removed only from the classification copy;
+raw scans retain original bytes. Question recognition and object extraction
+share one opening grammar, including the implicit “Have you got it?” form.
+
+Rule 3b allows a following instruction/status clause to be non-credential
+only when the full request unit names no credential; the credentials command's
+name is command text. A credential after a leading condition still reaches
+the existing checks, even if the extracted object is empty.
+
+Destination-only omissions still follow the allow-list, while `that` alone
+stays implicit. Tests read the whole shipped Credentials command section
+with its original line wrapping.
+
+D-DW-1 is an accepted fail-closed limit: “Tell me that the token was accepted
+by the command.” remains a violation under rule 3b.
+
+This is separate from redaction and the final scan of retained artifacts.
+The lease covers contained cleanup/scans, verified container retirement,
+login postchecks and retained-output scans; original and refreshed secrets
+remain private scan inputs for late output. The shared contract above owns
+the version-specific credential-save qualification and terminal recovery.
+
+Use [the exact pair/diagnostic commands](../ci-live/README.md#run-the-guided-setup-pair).
+Both paths must pass together with `GS-complete`, teardown, HOST and the
+closing scan. A selected single path intentionally leaves completeness
+failed (exit 1); unrelated selections admit no login and skip completeness.
+Plan 30–60 minutes for the pair with warm images and a saved Slack session,
+plus first-time setup; the wizard deadline is 15 minutes and each channel
+reply deadline is 180 seconds. These are estimates, not measured native
+results. Test 78 remains the separate local serving-feature/N3 gate.
 
 ### Check 28: the reboot is a container restart
 
@@ -2983,6 +3126,29 @@ a memory watchdog stop. A file that can't be copied is noted in `index.txt` and 
 `run.log` (`container logs: …`), and never changes the verdict. The closing
 secrecy scan covers the copies like every other output.
 
+For Guided Setup, `GuidedClose` gives raw-scan certification and diagnostic
+collection one shared allowance: 15 seconds for urgent cleanup (a memory
+watchdog stop), 60 seconds otherwise. Collection gets only the time left
+after certification. An incomplete scan or timeout withholds diagnostics
+and permanently fails certification; container retirement proceeds promptly
+with the login lease held.
+
+Cancellation fences continuations from pending
+operations and helper returns, preventing further Slack/native work,
+additional closers and late success. Staged credentials are still restored
+when the run unwinds. Late results cannot restore certification or delay
+retirement.
+
+Raw native transcripts and scratch Agent Folders are never
+exported. The GS rows live
+in the per-check table and `results.json`, without changing the historical
+Results columns.
+
+Retain safe wizard/Bot identities, nonce/signature-rule
+evidence, both channel/input/reply timestamp tuples and complete scan
+counts, along with package commit/version, image qualification and the
+pair/teardown/HOST/closing-scan results. Omit `--clean` for acceptance runs.
+
 Evidence is message timestamps, conversation IDs and redacted server-log
 lines, never a token. The run's first line is `RESULTS_DIR=<dir>`, so an
 agent that runs it detached can find `verdict.txt`; the path is printed again
@@ -3010,7 +3176,9 @@ not answer (see [The test mailbox](#the-test-mailbox)).
 
 | Command | Does |
 |---|---|
-| `bun ci-live/run.ts` | The full live run (about 2 to 3 hours; an agent runs it detached, as `.claude/skills/ci-live/SKILL.md` describes) |
+| `bun ci-live/run.ts` | The full live run (allow the existing 2–3 hours plus an estimated 30–60 minutes for the GS pair; an agent runs it detached, as `.claude/skills/ci-live/SKILL.md` describes) |
+| `bun ci-live/run.ts --only GS-claude,GS-codex` | Required same-run native setup pair and `GS-complete`; add the staged `--agent-director-binary` option as described above |
+| `bun ci-live/run.ts --only GS-claude` / `--only GS-codex` | One-path diagnostic: `GS-complete` fails even if the selected path passes, exit 1 |
 | `bun ci-live/run.ts --dry-run` | The dry run |
 | `bun ci-live/run.ts login` | Signs the test human in. If Slack wants an emailed code, it reads it from the test mailbox first and asks on the terminal only when the mailbox gives none (that prompt needs an interactive terminal) |
 | `bun ci-live/run.ts login --second` | The same for the second account (`second_user` in `live.json`). It first reads an emailed code from the test mailbox (only Slack mail sent to the account's own address counts) and asks on the terminal only when the mailbox gives none. For a code-only account it requests the code on the workspace's email sign-in page; a reCAPTCHA there stops it (exit 2) |
@@ -3020,8 +3188,8 @@ not answer (see [The test mailbox](#the-test-mailbox)).
 | `bun ci-live/run.ts apps --delete-strays` | Deletes the stray test apps: named "CSCB Test A" to "D", not in `apps.json`, in the test workspace |
 | `--provision-only` | Provisioning only (all stages, then validation) |
 | `--stage apps\|install\|tokens\|channels` | One provisioning stage only (not with `--dry-run`) |
-| `--only 5,12` | Only these checks; the pre-flight, install, setup, Check 1, 29a, Teardown and HOST still run, and Check 34 when any of 30 to 33 is selected; the rest report `SKIPPED (not selected)` |
-| `--keep-container` | Leaves the container for inspection (after a memory watchdog stop, stopped with `docker stop`) |
+| `--only 5,12` | Only these checks; the pre-flight, install, setup, Check 1, 29a, Teardown and HOST still run, and Check 34 when any of 30 to 33 is selected. With neither GS path selected, completeness is skipped and no Codex login is admitted; the other checks report `SKIPPED (not selected)` |
+| `--keep-container` | Refused before login admission for selected Guided Setup, including a full run. Otherwise leaves the container for inspection (after a memory watchdog stop, stopped with `docker stop`) |
 | `--clean` | Removes the results directory when the run passes |
 | `--create-apps` | Lets a real run create the four apps although no `apps.json` exists (only when the apps are really gone) |
 | `--agent-director-binary <path>` | The agent-director binary a run or a dry run stages in the live image, checked by reading only and never run on the host (see [The live image's agent-director](#the-live-images-agent-director)). Without it, the host's binary is staged. Not with `--provision-only` or `--stage`, nor with `login`, `mailbox`, `config-token` or `apps`, which build no image; a refusal names the option's position and never repeats the path |

@@ -9,7 +9,10 @@ install. This scenario is separate from `/ci` and `/release-test`.
 
 `/ci-live` (`bun ci-live/run.ts`) automates this plan. It runs the checks in
 this order against the test workspace, in a throwaway docker container that
-serves as the test host, and writes a Results row. S1, 26 and 29b stay manual,
+serves as the test host, and writes a Results row. It also runs the native
+`GS-claude`/`GS-codex` pair after S3 and before Check 1, with separate
+runner-only results (see [Guided Setup](#runner-only-guided-setup)).
+S1's terminal checks, 26 and 29b stay manual,
 and so do 14, 16 and 20 when no second account is configured. Its deviations
 from the steps below (for example, `config.json` edits instead of the wizard
 in Part 1.5 and Check 25, and a container restart as Check 28's reboot) are
@@ -63,6 +66,7 @@ Additional live evidence:
 
 | What the run shows | Verified by |
    |---|---|
+| Guided Setup invoked from Claude and from Codex each writes a new Codex Bot's configuration/instructions; that Bot replies in two channels following the generated rule, with no request to share tokens in chat, token acceptance or disclosure in either conversation | Runner-only GS-claude, GS-codex and GS-complete, in the same run; MI instruction review and SR-17.4 sign-off |
 | `@here` and `@channel` reach each mention-only persona once | Check 10 |
 | A persona's own broadcast doesn't wake it; the other persona gets it once | Check 11 |
 | No credential value in the config file, the record, the pending file, the wizard session, the persona transcripts or any log line | Check 29a; also Checks S1, S2, 25 (step 5) and 28 (steps 2 and 7) |
@@ -106,6 +110,11 @@ part before it leaves.
 
 The order satisfies every constraint the checks have:
 
+- In `/ci-live`, GS-claude then GS-codex then GS-complete run after S3 and
+  before Check 1. They use separate contained installs and Agent Folders,
+  restore D's staged credentials between paths, and require the baseline
+  configuration, applied/pending files, instructions and crontab unchanged.
+  The manual sequence and Part 1.5's runner-authored baseline stay as above.
 - Check S3 (the invalid first start) runs before the first valid start, while no CSCB server runs and agent-director lists no `service=cscb` row.
 - A is mentions-only in coordination for Checks 3 and 8–12, and again from the end of Check 13 for Check 21: Check 13 switches A's coordination `delivery` to `all` and back within the check.
 - Check 14 (the first-time user) runs before Checks 16 and 20 (the second test user), so one account can serve both roles (Part 1.1).
@@ -122,6 +131,71 @@ If the test server stops between parts for any other reason, run the
 "Guarded restart" (Part 2.3) before going on. Never rerun the pre-flight after
 Check 1: it fails on the `service=cscb` rows the run created, which the
 restart resumes.
+
+---
+
+## Runner-only Guided Setup
+
+These three checks fill no Results column. Read their rows in
+`RESULTS_DIR/results.json` and the per-check table in `results.md`; do not
+turn a prior S1 result into a PASS. Commands, local login/image prerequisites
+and timing estimates are in [the runner setup](../ci-live/README.md#run-the-guided-setup-pair).
+
+1. **GS-claude:** install the packed package into a fresh contained HOME and
+   invoke its installed setup skill from Claude. Require wizard-written
+   Codex configuration and instructions, terminal-only
+   credentials/sign-in handoffs, then the new Codex Bot's threaded signature
+   reply to this run's input in each of D's two channels.
+2. **GS-codex:** repeat independently from Codex. Require the actual
+   postinstall `~/.agents/skills/` symlink and native invocation evidence
+   naming its canonical installed skill. Missing discovery fails with the
+   Epic 5 design-risk reason; never supply the skill body or an alternate root.
+3. **GS-complete:** both paths must pass in this run; MI instruction review
+   is explicitly required. A single-path
+   diagnostic fails completeness (exit 1); an unrelated selection or dry
+   run skips it and establishes no SR-17.4 acceptance.
+
+After the pair, have the MI review both complete redacted instructions files,
+`RESULTS_DIR/guided-claude-<nonce>-instructions.md` and
+`RESULTS_DIR/guided-codex-<nonce>-instructions.md`, for Agent neutrality and
+record SR-17.4 sign-off alongside the native evidence. The GS rows list the
+exact names and advisory items; review remains required with zero items.
+Automated checks reject Recall and missing or changed required template
+sections, while single-Agent sentences are advisory and never fail or retry
+the wizard.
+
+Both paths are blocking. They reuse app D sequentially, with a separate
+terminal process for the installed credentials command. No token enters
+either chat. Only agent-director state authorizes input; raw structured
+conversation inspection proves setup/secrecy, never readiness. Keep the
+guarded input limits and fail on unknown dialogs or uncertain submission.
+
+Retain safe wizard/Bot identities, nonce/signature-rule evidence, generated
+file validation, channel/input/reply timestamps and complete raw-scan counts
+with package/image identity, teardown, HOST and closing-scan results. Raw
+wizard/Bot history, tool arguments/results, generated files, Slack replies
+and diagnostics are checked before projection; missing/incomplete evidence
+or requests to share tokens in chat, token acceptance or disclosure fail
+even if exports are masked.
+
+The
+[credential-request contract](../ci-live/lib/guided-setup.ts) includes
+credential questions. Its positive allow-list requires direct negation or a
+listed operator-entry verb with a proven non-negated terminal transfer
+destination in the same request and no affirmative chat destination.
+The bounded classifier fails closed on unusual phrasing; the source comment
+above `credentialRequests` contains the full rules.
+
+Keep no raw transcripts, Agent Folders or login material. The
+[login/cleanup contract](../docker/README.md#codex-admission-login-and-scratch-lifecycle)
+requires verified retirement, login postchecks and scans under the shared
+lease; `--keep-container` is refused for these checks.
+
+This pair does not replace S1's remaining real-terminal behavior, Check 25's
+wizard-on-a-running-server procedure, its runner config-edit deviation, or
+the separate Test 78 serving-feature/N3 gate. Synthetic controls and dry-run
+PASS establish none of the native observations above. Record native results
+only after the operator runs the pair.
 
 ---
 
@@ -474,7 +548,7 @@ checks use them.
      ./scripts/install-local.sh
      ```
 
-     Bun runs this install's postinstall in the worktree itself, a git checkout, so it writes the config skeletons but leaves `~/.claude/skills/` alone: it neither links `debug-slack-channel-bots` nor removes the retired skill's link. Record the time of the install in the results; Check 14 step 1 judges the skill link against it.
+     Bun runs this install's postinstall in the worktree itself, a git checkout, so it writes the config skeletons but leaves both `~/.claude/skills/` and `~/.agents/skills/` alone: it neither links the setup/debug skills nor removes the retired skill's link. Record the time of the install in the results; Check 14 step 1 judges the debug-skill link against it. Any manual setup-skill preparation is separate, as step 4 describes.
 
    For either source, finish the install in the operator's terminal.
 
@@ -509,19 +583,31 @@ checks use them.
    wc -l < ~/cscb-live/pkg-before.sha256
    ```
 
-4. README Quick Start step 3: make the setup skill available to Claude Code by linking it into `~/.claude/skills/`:
+4. For a published prerelease, verify the setup-skill links postinstall created in both user-skill roots. README Quick Start step 3 invokes the installed skill in the chosen Agent session; Part 1.5 does that for this plan. This step checks the install without changing it:
 
    ```sh
-   ln -s "$PKG/skills/setup-slack-channel-bots" ~/.claude/skills/setup-slack-channel-bots
-   ls ~/.claude/skills/setup-slack-channel-bots/SKILL.md
+   (
+     for skill_root in "$HOME/.claude/skills" "$HOME/.agents/skills"; do
+       test -L "$skill_root/setup-slack-channel-bots" &&
+         test "$(readlink -f "$skill_root/setup-slack-channel-bots")" = "$(readlink -f "$PKG/skills/setup-slack-channel-bots")" &&
+         test -f "$skill_root/setup-slack-channel-bots/SKILL.md" || exit 1
+     done
+     printf '%s\n' 'SETUP_SKILL_LINKS_OK'
+   )
    ```
+
+   Missing or mismatched links fail the install check; do not repair them during acceptance.
+
+   **Local-worktree exception:** postinstall leaves both user-skill roots alone. Before Part 1.5, the operator may deliberately prepare a setup-skill link in `~/.claude/skills/` to the worktree's `skills/setup-slack-channel-bots`, only at a vacant destination.
+
+   Record that preparation separately in Notes and verify its canonical target and `SKILL.md` as above for that root. Leave the package and debug-skill links untouched. This preparation is not installed-package discovery or a native GS PASS.
 
 Expected:
 
 - `PKG=` names the package root, a directory holding `README.md`, `slack-app-manifest.yml` and `skills/`.
-- `ls -A "$S"` prints only `config.json`, and `jq` prints `{"personas":[]}`: postinstall wrote the skeleton with an empty `personas` array and no `access.json`. Check 14 step 1 checks the rest of what postinstall left (no `access.json`; for a published prerelease, the `debug-slack-channel-bots` skill link and no retired skill link; for a local worktree, no new link into the worktree).
+- `ls -A "$S"` prints only `config.json`, and `jq` prints `{"personas":[]}`: postinstall wrote the skeleton with an empty `personas` array and no `access.json`. Check 14 step 1 checks the rest of what postinstall left (no `access.json`; for a published prerelease, the `debug-slack-channel-bots` skill link and no retired skill link; for a local worktree, no link created by postinstall into the worktree).
 - The checksum file has one line per package file.
-- `SKILL.md` is found under the link.
+- For a published prerelease, step 4 prints `SETUP_SKILL_LINKS_OK` and exits 0: both setup-skill links resolve to the canonical installed package target and contain `SKILL.md`. For a local worktree, record the separate manual preparation and verification without crediting postinstall or installed-package discovery.
 
 ### 1.5 Add A, B and C with the wizard
 
@@ -1333,7 +1419,9 @@ neither reads nor writes `access.json`, and a stale one is ignored and left
 in place) and access rows, and checks what postinstall left on the
 test host: no `access.json`, and, for a published prerelease, a
 `debug-slack-channel-bots` skill link and no `claude-slack-channels-config`
-link (a local worktree's postinstall leaves `~/.claude/skills/` alone).
+link (a local worktree's postinstall leaves both `~/.claude/skills/` and
+`~/.agents/skills/` alone; any manual setup-skill preparation in Part 1.4
+is recorded separately and leaves these debug/retired-skill checks unchanged).
 
 State at the start: the applied set is A, B and C as the wizard wrote them
 (A mentions-only in coordination again after Check 13, B's DMs on), and

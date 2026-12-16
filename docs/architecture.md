@@ -175,6 +175,34 @@ migration; native idle-compaction capability, Check 13's process
 continuity evidence and general diagnostic pane capture still require
 upstream support. See [Remaining agent-director dependencies](testing-guide.md#remaining-agent-director-dependencies).
 
+The live runner's `checks/guided-setup-checks.ts` registers the native
+`GS-claude`/`GS-codex` pair and always-run `GS-complete`, after S3 and before
+Check 1. Import-safe `lib/guided-run.ts` orchestrates injected container I/O;
+`guided-setup.ts`, `guided-agent.ts` and `guided-files.ts` own evidence,
+AD-only guarded control and bounded private reads/scans. The contained
+`docker/live/guided-native.ts` installs and invokes the package's user skill
+in separate HOMEs, validates wizard-written Codex configuration/instructions,
+and correlates the new Bot's two-channel replies without exporting raw
+conversations. Baseline state and D's staged credentials are restored.
+
+`ci-live/lib/codex-login.ts`, `codex-scratch.ts` and `codex-config-keys.ts`
+keep the host dependency budget: selected GS runs admit one local login
+file under the shared lease, project model/key names and validate private
+scratch folders. `main.ts`/`runtime/container-run.ts` wire UID/mount/survivor
+checks and require contained scans, verified retirement, login postchecks
+and output scans before release.
+
+`lib/guided-close.ts` shares one 15-second
+urgent or 60-second ordinary allowance between certification and diagnostic
+collection. Timeout withholds diagnostics and permanently fails certification;
+container retirement proceeds promptly while the login lease stays held.
+
+Cancellation fences continuations from pending operations and helper returns,
+preventing further Slack/native work, additional closers and late success;
+credential restoration still runs in `finally`. Raw setup/secrecy evidence is separate
+from AD readiness and from output redaction. See the [test seams](testing-guide.md#the-ci-live-runner)
+and [native pair/security contract](../docker/README.md#guided-setup-native-pair).
+
 The real-agent harness drives the packed production install in containers. AD waiting/refusals govern actions; independent transcript assertions confirm exact delivery. Automated diagnostics omit pane text; admission timeouts save an opaque AD pane file for human inspection only, never read or interpreted by the harness.
 
 Failure-only `tests/real-agent/ai-failure-diagnostics.ts` projects Claude/Codex transcript metadata before scenario cleanup. Claude assistant text and tool inputs with sensitive-key subtrees redacted and credential-bearing strings withheld whole are retained too, under shared record size/block caps and marker-only fallbacks; the [test instructions](../tests/README.md#real-claude-gate-and-heavy-legs) describe the limits. Structured errors preserve allowlisted classification, HTTP status and retry fields, nested causes and Codex error-info variants; free-text messages, bodies, headers and tokens are withheld. Notification header IDs/status survive from user content and consumed `queued_command` prompts; result/summary prose cannot supply linkage. These records survive in full-CI failure logs or the heavy runner's private `real-agent-failures.jsonl`, annotated with its job/version. They neither supply oracle answers nor initiate retries.

@@ -37,7 +37,7 @@ export const REDACTED_TOKEN = '<redacted-token>'
  * one token character. A bare prefix (`xoxb-` alone, as a rule's wording
  * names it) is left as it is.
  */
-const TOKEN_SHAPED_MASK_RE = /xox[a-z]-[A-Za-z0-9%._-]+|xapp-[A-Za-z0-9._-]+|xoxe[.-][A-Za-z0-9%._-]+/g
+const TOKEN_SHAPED_MASK_RE = /xox[a-z]-[A-Za-z0-9%._-]+|xapp-[A-Za-z0-9._-]+|xoxe[.-][A-Za-z0-9%._-]+|sk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{12,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g
 
 /**
  * Token-shaped text, for counting: a prefix followed by at least four token
@@ -46,7 +46,7 @@ const TOKEN_SHAPED_MASK_RE = /xox[a-z]-[A-Za-z0-9%._-]+|xapp-[A-Za-z0-9._-]+|xox
  * it also counts configuration tokens (`xoxe.`) and session tokens whose
  * first character after the prefix is a letter.
  */
-const TOKEN_SHAPED_COUNT_RE = /xox[a-z]-[A-Za-z0-9%][A-Za-z0-9%._-]{3,}|xapp-[A-Za-z0-9][A-Za-z0-9._-]{3,}|xoxe[.-][A-Za-z0-9][A-Za-z0-9%._-]{3,}/g
+const TOKEN_SHAPED_COUNT_RE = /xox[a-z]-[A-Za-z0-9%][A-Za-z0-9%._-]{3,}|xapp-[A-Za-z0-9][A-Za-z0-9._-]{3,}|xoxe[.-][A-Za-z0-9][A-Za-z0-9%._-]{3,}|sk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{12,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g
 
 /**
  * Shortest value `addSecret` registers. Four characters, so the six-character

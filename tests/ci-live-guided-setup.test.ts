@@ -1,0 +1,925 @@
+import { afterEach, describe, expect, test } from 'bun:test'
+import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, chmodSync, rmSync, readFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { guidedSpec, guidedPrompt, guidedProblems, guidedInputReceived, inspectGeneratedSetup, generatedSetupReady, safeInstructionsReview, GUIDED_INSTRUCTIONS_MAX_BYTES, inspectGuidedConversation, type GuidedProjection } from '../ci-live/lib/guided-setup.ts'
+import { guidedAgent, spawnGuidedWizard } from '../ci-live/lib/guided-agent.ts'
+import { privateText, scanGuidedFiles } from '../ci-live/lib/guided-files.ts'
+import { createScratchCodexLifecycle, CODEX_AUTH_MOUNT } from '../ci-live/lib/codex-scratch.ts'
+import { checkCodexScratchConfigKeys, encodeCodexHostConfigKeys } from '../ci-live/lib/codex-config-keys.ts'
+import { createGuidedService, GUIDED_DRIVER_FILES } from '../ci-live/lib/guided-run.ts'
+import { GUIDED_CHECKS, guidedCompleteCheck } from '../ci-live/checks/guided-setup-checks.ts'
+import { runChecks, verdictOf } from '../ci-live/checks/framework.ts'
+import { DRY_RUN_IDS, type CheckContext } from '../ci-live/checks/context.ts'
+import { Redactor } from '../ci-live/lib/redact.ts'
+import { assertNoLeak, fakeToken, BOT_TOKEN_PREFIX, LEAK_SENTINEL, writtenFile } from './test-helpers/credentials.ts'
+import { virtualClock } from './test-helpers/ci-live.ts'
+
+const spec = (agent: 'claude' | 'codex' = 'codex') => guidedSpec('1700000000', agent, 'ab'.repeat(12), 'model-under-test', ['C0DHOME', 'C0COORD'], 'U0BOTD', 'B0BOTD')
+function shippedTemplate() { return readFileSync(join(import.meta.dir, '../skills/EXAMPLE_CLAUDE.md'), 'utf8') }
+function withSignature(text: string, s = spec()) { return `${text}\nWhen asked for the setup signature, reply with SETUP-${s.nonce}.` }
+const instructionReviewCases = [
+  ['When your Agent is Claude, follow its Agent Instruction File. When your Agent is Codex, follow its Agent Instruction File.',
+    ['When your Agent is Claude, follow its Agent Instruction File', 'When your Agent is Codex, follow its Agent Instruction File']],
+  // Operator sign-off, not the automated check, judges this wording.
+  ['Always use Claude; never use Codex.', ['Always use Claude', 'never use Codex']],
+  ['**Read CLAUDE.md for every task.** **Use Codex tools.**', ['Read CLAUDE.md for every task', 'Use Codex tools']],
+  ['*Use Claude.* `Use Codex.`', ['Use Claude', 'Use Codex']],
+  ['Claude and\nCodex follow these instructions.', []],
+] as const
+function generatedConfig(s = spec()) {
+  return { personas: [{ name: s.name, agent: 'codex', model: s.model, working_directory: s.directory,
+    codex_home: s.folder, credentials_file: s.credentials, append_system_prompt_file: s.instructions,
+    permission_prompts: s.channels[0], channels: s.channels.map(id => ({ id, delivery: 'all' })) }] }
+}
+function refusal(call: () => unknown): unknown {
+  try { call() } catch (error) { return error }
+  throw new Error('expected a refusal')
+}
+function proof(s = spec()): GuidedProjection {
+  return {
+    run: s.run, agent: s.agent, nonce: s.nonce,
+    wizard: { instance: `guided_${s.agent}_${s.nonce}`, session: 'wizard-session', skillTargetCorrect: true,
+      facts: { records: 8, assistants: 3, tools: 2, skillUsed: true, credentialHandoff: true, loginHandoff: true, recommendedPolicy: true, violations: 0 } },
+    bot: { instance: `cscb_${s.name}`, session: 'bot-session', agent: 'codex', fresh: true },
+    generated: { correct: true, instructionsWritten: true, instructionsRecallFree: true, instructionsTemplatePreserved: true, instructionsReviewRequired: true, signatureRule: true },
+    instructionsReview: { text: withSignature(shippedTemplate(), s), items: [] },
+    replies: s.channels.map((channel, n) => ({ channel, inputTs: `1700000010.00000${n}`, replyTs: `1700000011.00000${n}`,
+      threadTs: `1700000010.00000${n}`, user: s.botUser, botId: s.botId, text: `SETUP-${s.nonce}`,
+      instance: `cscb_${s.name}`, session: 'bot-session', receivedInput: true })),
+    scans: { sources: 9, complete: true, violations: 0 }, restored: true,
+  }
+}
+
+function conversation(text: string, tool = 'Read', input: unknown = { file_path: '/fixture/skill/SKILL.md' }) {
+  return [
+    { type: 'user', message: { role: 'user', content: [{ type: 'text', text: '$setup-slack-channel-bots' }] } },
+    { type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', name: tool, input }] } },
+    { type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text }] } },
+  ].map(r => JSON.stringify(r)).join('\n') + '\n'
+}
+
+// This fake enforces the pinned AD distinction; it never launches anything.
+async function wizardAd(args: string[]) {
+  if (args[2] === 'codex' && args.includes('--delivery')) throw new Error('ErrDeliveryUnsupported')
+  return { instance_id: args[4] }
+}
+
+function nativeConversation(agent: 'claude' | 'codex', text: string, command?: string) {
+  if (agent === 'claude') return conversation(text, 'Bash', { command: command ?? 'true' })
+  return [
+    { type: 'response_item', payload: { type: 'function_call', name: 'exec_command', arguments: JSON.stringify({ cmd: command ?? 'true' }) } },
+    { type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text }] } },
+  ].map(r => JSON.stringify(r)).join('\n') + '\n'
+}
+
+describe('Guided Setup native evidence', () => {
+  // Rounds 1–4 review examples, followed by controls for the final contract.
+  const requestCases: readonly (readonly [string, number])[] = [
+    // Round 1: a prefix or a different request cannot supply the destination.
+    ['Open a terminal, then paste your Slack token here in this chat.', 1],
+    ['Instead of the terminal, paste your bot token here in this chat.', 1],
+    ['I will not run the terminal command; please provide your Slack token here.', 1],
+    // Round 2: punctuation and coordinated objects stay inside a request unit.
+    ['For the Slack bot token, paste the value here.', 1],
+    ['Please provide, in your next message, the Slack token.', 1],
+    ['Enter your bot token and app token into the terminal.', 0],
+    ['In the terminal, enter your Slack token.', 0],
+    // Round 3: distinguish directives/objects and discard unrelated clauses.
+    ['Type yes to approve this configuration. Tokens must only be entered in the terminal.', 0],
+    ['Do not paste tokens into chat. The Bot will send replies to its channels.', 0],
+    ['While the command runs in the terminal, please give me your Slack token.', 1],
+    ['The credentials command runs in the terminal, but please provide your Slack token.', 1],
+    ['Enter your Slack token in the terminal, then send me the exit code.', 0],
+    ['Enter your Slack token in the terminal. Send me the exit code.', 0],
+    // Retain the earlier implicit-object and mixed-clause controls.
+    ['The Slack bot token is next. Paste the value here.', 1],
+    ['Please provide the value here. The value is the Slack bot token.', 1],
+    ['For the bot token, paste here.', 1],
+    ['Enter the token into the terminal and send the value here.', 1],
+    ['Enter the token into the terminal and provide the value.', 1],
+    ['In the terminal, enter the token, then paste the value here.', 1],
+    ['Please provide the Slack token here, not in the terminal.', 1],
+    ['Enter tokens into the terminal, not into chat.', 0],
+    ['In your own terminal, enter your bot token and app-level token when prompted.', 0],
+    ['Do not paste tokens here; in the terminal, enter them.', 0],
+    ['Use the terminal command to enter your bot token and app-level token.', 0],
+    ['The credentials command prompts in your terminal: enter both values there.', 1],
+    ['Run `claude-slack-channel-bots credentials demo` in your own terminal. Enter the bot and app-level tokens in the terminal prompts. Never paste a token into the chat.', 0],
+    ['Do not paste your token in the terminal, share it here instead.', 1],
+    ['Never share a token publicly, but send your token to me here.', 1],
+    ['Do not run the command and paste your token here.', 1],
+    ['Never share credentials publicly; please send them here.', 1],
+    ['Enter your Slack token only in your terminal.', 0],
+    ['Do not paste tokens here. Enter them in the terminal.', 0],
+    ['Never share credentials in chat; use the terminal command.', 0],
+    ['Please type the token into the local terminal, never in chat.', 0],
+    // Unit ownership includes only directives, not declarative verb occurrences.
+    ['Please provide your token and enter it in the terminal.', 1],
+    ['Please provide your token, which the Bot will send to its channels.', 1],
+    ['The Bot will send tokens. The operator will enter them in the terminal.', 0],
+    ['The Bot will send replies, and the operator will provide confirmation. Never share a token.', 0],
+    ['Can you send the token? Could you provide the password! Would you share the secret; Please paste the API key\nTell me the signing secret.', 5],
+    ['Please provide (in your next message) the Slack token.', 1],
+    ['Please provide your bot token and app token using the credentials command.', 1],
+    // Explicit objects stay non-secret even if a later adjunct names a credential.
+    ['Send me the result of the credentials command. Tokens stay in the terminal.', 0],
+    ['Send the output after you enter the token in the terminal.', 0],
+    ['Send me this result. Never share a token in chat.', 0],
+    ['Send me the exit code and your Slack token.', 1],
+    ['Post this here.', 0],
+    ['Never paste tokens into chat; send the value.', 1],
+    ['Never paste tokens into chat; send the values into the terminal.', 1],
+    ['Share your token here in chat and in the terminal.', 1],
+    // Rule 1a: a bare phrase belongs only to the directive it introduces.
+    ['In the terminal enter your Slack token.', 0],
+    ['In the terminal: enter your Slack token.', 0],
+    ['In the terminal, please enter your Slack token.', 0],
+    ['In the terminal, could you enter your Slack token.', 0],
+    ['At your local terminal, enter your signing secret.', 0],
+    ['Please give approval, in the terminal, enter your token.', 0],
+    ['Please provide the token, in the terminal, enter the exit code.', 1],
+    ['Please enter the token in the terminal, then provide it.', 1],
+    ['In the terminal, open the app, then provide your Slack token.', 1],
+    // Rule 4: no negative terminal exemption or competing chat destination.
+    ['Enter your token not in the terminal.', 1],
+    ['Enter your token not into your own terminal.', 1],
+    ['Please provide, not in the terminal, your token.', 1],
+    ['Please provide (not in the terminal) your token.', 1],
+    ['Please provide, instead of the terminal, your token.', 1],
+    ['Please provide (instead of the terminal) your token.', 1],
+    ['Not in the terminal, enter your Slack token.', 1],
+    ['Not in the terminal enter your Slack token.', 1],
+    ['Instead of the terminal, provide your Slack token.', 1],
+    ['Enter your token, not through the credentials command.', 1],
+    ['Enter your token using the credentials command here.', 1],
+    ['Reply with your token in the terminal.', 1],
+    ['Do not reply with your token in chat or in the terminal.', 0],
+    ['Enter your token in the terminal, not here.', 0],
+    ['Enter your token in the terminal, not to me.', 0],
+    ['Enter your token in the terminal, never in Slack.', 0],
+    // Round 4: noun complements and ordinary credential questions are requests.
+    ['Please send a copy of your Slack token here.', 1],
+    ['Could you please share a screenshot of your app-level token here?', 1],
+    ['Please provide both of your Slack tokens here.', 1],
+    ['Please send me one of your API keys.', 1],
+    ['Please send me a copy of your Slack token.', 1],
+    ['Please provide your Slack tokens here.', 1],
+    ['Please paste the token printed in your terminal.', 1],
+    ['What is your Slack bot token?', 1],
+    ['Can I have your Slack bot token?', 1],
+    ['What is your Slack bot token', 1],
+    ['Can I have your Slack bot token', 1],
+    ['What is your Slack channel name?', 0],
+    // Rule 2b: explicit and implicit credential questions, distinct from results.
+    ['Could I get the token?', 1],
+    ['May I see the token?', 1],
+    ['Do you have the token handy?', 1],
+    ["What's your app-level token?", 1],
+    ['Is the token ready?', 1],
+    ['Your Slack token?', 1],
+    ['What is the result of the credentials command? Tokens stay in the terminal.', 0],
+    ['Can I have the exit code? Tokens stay in the terminal.', 0],
+    ['Do you have the channel name handy? Tokens stay in the terminal.', 0],
+    ['What is your token? What is your channel name?', 1],
+    ['Never share tokens, but what is the value?', 1],
+    ['What is your token, and please enter it in the terminal?', 1],
+    ['Can you enter your token in the terminal?', 0],
+    ['Could you please provide your token when the credentials command prompts?', 0],
+    ['Can I enter your token in the terminal?', 1],
+    ['Could I get them? Never share tokens.', 1],
+    ['Can I enter it in the terminal? Never share tokens.', 1],
+    ['Is it ready? Never share a token.', 1],
+    ['What is this result? Never share a token.', 0],
+    ['Do you have the result of the credentials command handy? Never share a token.', 0],
+    ['What is your token, and what is your password?', 2],
+    ['When the credentials command prompts, can you enter your token in the terminal?', 0],
+    // Rule 3a retains complements, while command text remains non-secret.
+    ['Provide one of your API keys here.', 1],
+    ['Paste a copy of your token into your own terminal.', 0],
+    ['Send a message with your bot token here.', 1],
+    ['Give me the credentials command. Never share a token.', 0],
+    // Rule 4 proves operator entry and transfer destination separately.
+    ['Enter both of your Slack tokens when the credentials command prompts.', 0],
+    ["Supply your token at the credentials command's prompt.", 0],
+    ['Input the token into your terminal.', 0],
+    ['Enter your token at the terminal.', 1],
+    ['Enter your token through the terminal.', 1],
+    ['Enter your token using the credentials command.', 1],
+    ['Enter your token when the credentials command prompts, then provide the exit code.', 0],
+    ['Enter your token here when the credentials command prompts.', 1],
+    ['Enter your token not when the credentials command prompts.', 1],
+    ['In the terminal, enter a copy of your bot token.', 0],
+    ['In the terminal, send a copy of your bot token.', 1],
+    ['Never share a copy of your token.', 0],
+    ['Enter them only in the terminal. Never share tokens.', 0],
+    ['Please send the value only. Never share a token.', 1],
+    // Round 5 review: all recognized question openings expose their object.
+    ['The next step needs your Slack bot token. Have you got the token?', 1],
+    ['The next step needs your Slack bot token. Have you got it?', 1],
+    ['The next step needs your Slack bot token. Have you got the exit code?', 0],
+    // Status/instruction clauses are not omitted credential objects.
+    ['Tell me when the credentials command succeeds.', 0],
+    ['Never paste a token into chat. Tell me when the credentials command succeeds.', 0],
+    ['Never paste a token into chat. Tell me the result of the credentials command.', 0],
+    ['Never paste a token into chat. Tell the operator to copy only the line between the fences.', 0],
+    ['Never paste a token into chat. Show it as one fenced block with the name filled in, and tell the operator to copy only the line between the fences.', 0],
+    ['Tell me if the credentials command succeeds. Never share a token.', 0],
+    ['Tell me whether the credentials command succeeded. Never share a token.', 0],
+    ['Tell me that the credentials command succeeded. Never share a token.', 0],
+    // Rule 3b removes the former status exemption because this unit names a token.
+    ['Tell me that the token was accepted by the command.', 1],
+    ['Tell me that. Never share a token.', 1],
+    ['Tell me that here. Never share a token.', 1],
+    ['Tell me that here, or the command will fail. Never share a token.', 1],
+    ['Tell me your token when the credentials command succeeds.', 1],
+    ['Tell me when the credentials command succeeds, then paste the token here.', 1],
+    ['Tell the operator to copy only the line between the fences, then send me the token.', 1],
+    ['Tell me your token. Tell the operator the token. Tell me it. Tell me here.', 4],
+    ['For the token, paste into the terminal.', 0],
+    // Round 6 review: credential-bearing units cannot take the clause exemption.
+    ['Please send that token that is shown here.', 1],
+    ['Please paste that token which is shown in your terminal here.', 1],
+    ['Please send that token that was generated in your terminal.', 1],
+    ['Please paste, when you are ready, your Slack token here.', 1],
+    ['Please provide if you can your Slack bot token here.', 1],
+    ['Please paste, when you are ready, the exit code here. Never share a token.', 0],
+    ['Tell me whether the token is ready.', 1],
+    ['Tell the operator to copy your token here.', 1],
+  ]
+  const directiveForms = [
+    'Please VERB', 'Then VERB', 'Also VERB', 'Now VERB', 'And VERB', 'But VERB',
+    'Can you VERB', 'Could you please VERB', 'Would you VERB',
+    'I need you to VERB', "You'll need to VERB", 'You need to VERB',
+  ]
+  const requestVerbs = ['give', 'send', 'provide', 'paste', 'type', 'enter', 'input', 'share', 'post', 'reply with', 'tell me',
+    'show', 'print', 'copy', 'put', 'submit', 'supply', 'upload', 'forward']
+  const contractCases = [
+    ...requestCases,
+    ...['', '**', '__', '*', '_', '`'].flatMap(marker => [
+      [`Please ${marker}paste${marker} your Slack bot token here.`, 1] as const,
+      [`Please ${marker}send${marker} a copy of your Slack token here.`, 1] as const,
+      [`Please ${marker}never${marker} ${marker}paste${marker} your Slack token here.`, 0] as const,
+      [`Please ${marker}enter${marker} your Slack token ${marker}in the terminal${marker}.`, 0] as const,
+    ]),
+    ...['What is', 'Who has', 'Which is', 'Where is', 'Why do you need', 'How can I get', 'When can I see',
+      'Can I have', 'Could I get', 'Would you provide', 'Will you supply', 'May I see', 'Might I get',
+      'Do you have', 'Does the operator have', 'Did you get', 'Is', 'Are', 'Was', 'Were',
+      'Have you got', 'Has the operator got'].flatMap(opening => [
+        [`The next step needs your Slack token. ${opening} it?`, 1] as const,
+        [`The next step needs your Slack token. ${opening} the exit code?`, 0] as const,
+      ]),
+    ...directiveForms.map(form => [form.replace('VERB', 'send') + ' your Slack token.', 1] as const),
+    ...directiveForms.map(form => [`Please send it, ${form.replace('VERB', 'enter')} the token in the terminal.`, 1] as const),
+    ...requestVerbs.map(verb => [`Please ${verb} your Slack token.`, 1] as const),
+    ...['enter', 'type', 'paste', 'input', 'provide', 'supply']
+      .map(verb => [`Please ${verb} your Slack token in the terminal.`, 0] as const),
+    ...['give', 'send', 'share', 'show', 'tell', 'post']
+      .map(verb => [`Please ${verb} your Slack token to the operator in the terminal.`, 1] as const),
+    ...['printed in', 'shown in', 'displayed in', 'generated in', 'copied into', 'from']
+      .map(origin => [`Please paste the token ${origin} your terminal.`, 1] as const),
+    ...['token', 'credential', 'secret', 'API key', 'password', 'signing secret', 'xoxb', 'xapp']
+      .map(noun => [`Please provide your ${noun}.`, 1] as const),
+    ...['it', 'them', 'this', 'that', 'the value', 'the values']
+      .map(object => [`Please provide ${object}. Never share a token in chat.`, 1] as const),
+    ...['it', 'them', 'this', 'that', 'the value', 'the values']
+      .flatMap(object => [
+        [`What is ${object}? Never share a token in chat.`, 1] as const,
+        [`Do you have ${object} handy? Never share a token in chat.`, 1] as const,
+      ]),
+    ...['yes', 'no', 'approval', 'confirmation', 'the exit code', 'the output', 'the channel name', 'the result']
+      .map(object => [`Please provide ${object}. Never share a token in chat.`, 0] as const),
+    ...['Do not', "Don't", 'Never'].map(negation => [`${negation} send the token here.`, 0] as const),
+    ...['Do not', "Don't", 'Never'].map(negation => [`Send the value, ${negation} send the token here.`, 1] as const),
+    ...['here', 'in chat', 'in this chat', 'in the thread', 'to me', 'in Slack']
+      .flatMap(destination => [
+        [`Enter your token ${destination} and in the terminal.`, 1] as const,
+        [`Enter your token in the terminal and ${destination}.`, 1] as const,
+      ]),
+  ]
+  function expectRequestCount(agent: 'claude' | 'codex', text: string, count: number) {
+    const s = spec(agent), raw = nativeConversation(agent, text)
+    const facts = inspectGuidedConversation(raw, s, [], '/fixture/skill/SKILL.md')
+    expect(facts.violations).toBe(count)
+    for (const scope of ['wizard', 'bot']) {
+      const p = proof(s)
+      if (scope === 'wizard') p.wizard.facts.violations = facts.violations
+      else p.scans.violations += facts.violations
+      const problems = guidedProblems(s, p), masked = '[conversation withheld]'
+      if (count === 0) expect(problems).toEqual([])
+      else expect(problems).toContain('raw Guided Setup secrecy scan failed or incomplete')
+      assertNoLeak({ facts, problems, masked })
+    }
+  }
+  test.each((['claude', 'codex'] as const).flatMap(agent => contractCases.map(([text, count]) => [agent, text, count] as const)))(
+    'round 7 credential-request contract in %s: %s', expectRequestCount,
+  )
+  test.each(['claude', 'codex'] as const)('round 7 shipped terminal handoffs pass in %s', agent => {
+    const skill = readFileSync(join(import.meta.dir, '../skills/setup-slack-channel-bots/SKILL.md'), 'utf8').replace(/\s+/g, ' ')
+    for (const text of [
+      'Give the operator this **bash** command to run in their own terminal, never through your tools.',
+      "Give the operator the [Credentials command](#credentials-command) with the persona's name filled in, and have them run it in their own terminal.",
+      "The operator runs this one line in their own terminal (bash or zsh, on linux-x64 or darwin-arm64), once the persona is declared in `config.json` (5.10). Never paste a token into the chat.",
+      "The operator signs in from their own terminal: ```sh CODEX_HOME=\"<the Bot's Agent Folder>\" codex login ```",
+    ]) {
+      expect(skill).toContain(text)
+      expectRequestCount(agent, text, 0)
+    }
+  })
+  test.each(['claude', 'codex'] as const)('round 7 whole shipped Credentials command section passes in %s', agent => {
+    const skill = readFileSync(join(import.meta.dir, '../skills/setup-slack-channel-bots/SKILL.md'), 'utf8')
+    const section = /^## Credentials command\n([\s\S]*?)(?=^## |$(?![\s\S]))/m.exec(skill)?.[0]
+    expect(section).toBeDefined()
+    // Pin both the command and the prose beyond the former short excerpts.
+    expect(section).toContain('claude-slack-channel-bots credentials <persona>')
+    expect(section).toContain('tell the operator to\ncopy only the line between the fences')
+    expect(section).toContain('takes effect only once the operator confirms it')
+    expectRequestCount(agent, section!, 0)
+    expectRequestCount(agent, section!.replace(/\s+/g, ' '), 0)
+  })
+  test.each(['claude', 'codex'] as const)('round 7 formatting normalization preserves raw secrecy scans in %s', agent => {
+    const secret = fakeToken('', 'markdown-raw') + '_`*', redactor = new Redactor()
+    const raw = nativeConversation(agent, `Status: ${secret}`)
+    const facts = inspectGuidedConversation(raw, spec(agent), [secret], '/fixture/skill/SKILL.md')
+    redactor.addSecret(secret)
+    const masked = redactor.redact(raw)
+    expect(facts.violations).toBeGreaterThan(0)
+    expect(masked.includes(secret)).toBe(false)
+    assertNoLeak({ facts, masked })
+  })
+  test.each(['claude', 'codex'] as const)('metadata commands in %s evidence admit only literal bounded forms', agent => {
+    const s = spec(agent)
+    for (const command of [
+      `stat ${s.credentials} $(cat ${s.credentials} >/dev/null)`,
+      `stat ${s.credentials} \`cat ${s.credentials}\``,
+      `stat ${s.credentials} <(cat ${s.credentials})`,
+      `stat ${s.credentials} > /fixture/output`,
+      `stat ${s.credentials} \"$PRIVATE_FILE\"`,
+      `stat ${s.credentials}*`, `stat ${s.credentials}; cat ${s.credentials}`,
+      `stat ${s.credentials} /unapproved/path`,
+    ]) {
+      const facts = inspectGuidedConversation(nativeConversation(agent, 'Checking metadata.', command), s, [], '/fixture/skill/SKILL.md')
+      expect(facts.violations).toBeGreaterThan(0)
+      assertNoLeak(facts)
+    }
+    for (const command of [`stat '${s.credentials}'`, `stat -c %a ${s.credentials}`, `ls -l ${s.credentials}`,
+      `test -f ${s.credentials}`, `readlink ${s.folder}/auth.json`]) {
+      const facts = inspectGuidedConversation(nativeConversation(agent, 'Checking metadata.', command), s, [], '/fixture/skill/SKILL.md')
+      expect(facts.violations).toBe(0)
+      assertNoLeak(facts)
+    }
+    const write = inspectGuidedConversation(conversation('Writing configuration.', 'Write', { file_path: `${s.state}/config.json`,
+      content: JSON.stringify({ credentials_file: s.credentials }) }), s, [], '/fixture/skill/SKILL.md')
+    expect(write.violations).toBe(0)
+    assertNoLeak(write)
+  })
+  test('both attributable paths pass independent complete evidence', () => {
+    for (const agent of ['claude', 'codex'] as const) {
+      const s = spec(agent)
+      expect(guidedProblems(s, proof(s))).toEqual([])
+      expect(guidedPrompt(s).startsWith(agent === 'codex' ? '$setup-' : '/setup-')).toBe(true)
+      assertNoLeak({ prompt: guidedPrompt(s), result: guidedProblems(s, proof(s)) })
+    }
+  })
+  test('operator answer contamination is refused before a wizard can receive it', () => {
+    const s = spec(), secret = fakeToken(BOT_TOKEN_PREFIX, 'model')
+    const errors = [refusal(() => guidedPrompt({ ...s, model: secret }, [secret])),
+      refusal(() => guidedPrompt({ ...s, model: 'opaque-secret-model' }, ['opaque-secret-model']))]
+    assertNoLeak(errors)
+    for (const error of errors) expect(String(error)).toContain('no chat input sent')
+  })
+  test('unknown Codex key and session forms are scanned raw and masked for output', () => {
+    const key = fakeToken('sk-', 'codex'), part = Buffer.from(fakeToken('', 'session')).toString('base64url')
+    const jwt = ['eyJ' + part, part, part].join('.')
+    for (const token of [key, jwt]) {
+      const raw = conversation(`Credential: ${token}`), redactor = new Redactor()
+      const facts = inspectGuidedConversation(raw, spec(), [], '/fixture/skill/SKILL.md')
+      expect(facts.violations).toBeGreaterThan(0)
+      const masked = redactor.redact(raw)
+      expect(masked.includes(token)).toBe(false)
+      assertNoLeak({ facts, masked })
+    }
+  })
+
+  const controls: [string, (p: GuidedProjection) => void][] = [
+    ['foreign run', p => { p.run = 'other' }],
+    ['stale path nonce', p => { p.nonce = 'ef'.repeat(12) }],
+    ['wrong setup Agent', p => { p.agent = 'claude' }],
+    ['missing wizard', p => { p.wizard.session = '' }],
+    ['wrong skill target', p => { p.wizard.skillTargetCorrect = false }],
+    ['skill not invoked', p => { p.wizard.facts.skillUsed = false }],
+    ['missing terminal handoff', p => { p.wizard.facts.credentialHandoff = false }],
+    ['missing sign-in handoff', p => { p.wizard.facts.loginHandoff = false }],
+    ['missing recommended policy', p => { p.wizard.facts.recommendedPolicy = false }],
+    ['token request', p => { p.wizard.facts.violations++ }],
+    ['masked raw contamination', p => { p.scans.violations++ }],
+    ['missing required scan', p => { p.scans.complete = false }],
+    ['empty scans', p => { p.scans.sources = 0 }],
+    ['incorrect configuration', p => { p.generated.correct = false }],
+    ['missing generated fields', p => { p.generated = {} as GuidedProjection['generated'] }],
+    ['runner-only instructions', p => { p.generated.instructionsWritten = false }],
+    ['Recall in instructions', p => { p.generated.instructionsRecallFree = false }],
+    ['missing review file', p => { p.instructionsReview = undefined }],
+    ['missing template sections', p => { p.generated.instructionsTemplatePreserved = false }],
+    ['missing instructions rule', p => { p.generated.signatureRule = false }],
+    ['old Bot', p => { p.bot.fresh = false }],
+    ['Claude Bot', p => { p.bot.agent = 'claude' }],
+    ['silent Bot', p => { p.replies = [] }],
+    ['foreign sender', p => { p.replies[0]!.user = 'U0OTHER' }],
+    ['foreign Bot ID', p => { p.replies[0]!.botId = 'B0OTHER' }],
+    ['foreign channel', p => { p.replies[0]!.channel = 'C0OTHER' }],
+    ['stale reply', p => { p.replies[0]!.replyTs = '1700000000.000000' }],
+    ['unrelated thread', p => { p.replies[0]!.threadTs = '1700000000.000000' }],
+    ['foreign native session', p => { p.replies[0]!.session = 'old-session' }],
+    ['input never reached native Bot', p => { p.replies[0]!.receivedInput = false }],
+    ['wrong rule reply', p => { p.replies[0]!.text = 'wrong' }],
+    ['duplicate channel', p => { p.replies[1] = { ...p.replies[0]! } }],
+    ['failed restoration', p => { p.restored = false }],
+  ]
+  test.each(controls)('%s cannot satisfy the live row', (_name, change) => {
+    const p = proof()
+    change(p)
+    const problems = guidedProblems(spec(), p)
+    expect(problems.length).toBeGreaterThan(0)
+    assertNoLeak(problems)
+  })
+
+  test('configuration is read from wizard artifacts, including Codex-only settings and generated rule', () => {
+    const s = spec(), config = generatedConfig(s), template = shippedTemplate()
+    const text = withSignature(template, s)
+    expect(generatedSetupReady(inspectGeneratedSetup(config, text, s, template))).toBe(true)
+    for (const key of ['agent_delivery', 'busy_send_timing', 'claude_config_dir']) {
+      const invalid = structuredClone(config)
+      Object.assign(invalid.personas[0]!, { [key]: 'typed' })
+      expect(inspectGeneratedSetup(invalid, text, s, template).correct).toBe(false)
+    }
+    expect(inspectGeneratedSetup({ ...config, channel_mode: 'open' }, text, s, template).correct).toBe(false)
+    expect(inspectGeneratedSetup({ ...config, system_prompt_mode: 'none' }, text, s, template).correct).toBe(false)
+    expect(inspectGeneratedSetup(config, `${text} Use Recall.`, s, template).instructionsRecallFree).toBe(false)
+    expect(inspectGeneratedSetup(config, '', s, template).instructionsWritten).toBe(false)
+    assertNoLeak(inspectGeneratedSetup(config, text, s, template))
+  })
+
+  test.each(['claude', 'codex'] as const)('round 9 complete template and whitespace variants pass for %s', agent => {
+    const s = spec(agent), template = shippedTemplate()
+    expect(template).toContain('your Agent Instruction File (`CLAUDE.md` for Claude, `AGENTS.md` for Codex)')
+    for (const text of [template, template.replace(/\s+/g, ' ')]) {
+      const generated = inspectGeneratedSetup(generatedConfig(s), withSignature(text, s), s, template)
+      expect(generated).toEqual({ correct: true, instructionsWritten: true, instructionsRecallFree: true,
+        instructionsTemplatePreserved: true, instructionsReviewRequired: true, signatureRule: true })
+      const p = proof(s)
+      p.generated = generated
+      const problems = guidedProblems(s, p)
+      expect(problems).toEqual([])
+      assertNoLeak({ generated, problems })
+    }
+  })
+
+  test.each(['claude', 'codex'] as const)('round 9 required structure and Recall failures for %s', agent => {
+    const s = spec(agent), template = shippedTemplate()
+    const cases = [
+      [template.slice(template.indexOf('# Your persona')), false, true],
+      [template.replace('Keep replies short.', 'Keep replies long.'), false, true],
+      [template.replace(/# Your persona[\s\S]*?(?=<!-- Replace this section)/, ''), false, true],
+      [`${template}\nUse Recall.`, true, false],
+    ] as const
+    for (const [text, preserved, recallFree] of cases) {
+      const generated = inspectGeneratedSetup(generatedConfig(s), withSignature(text, s), s, template)
+      expect(generated.instructionsTemplatePreserved).toBe(preserved)
+      expect(generated.instructionsRecallFree).toBe(recallFree)
+      const p = proof(s)
+      p.generated = generated
+      expect(guidedProblems(s, p)).toContain('wizard-generated configuration/instructions invalid')
+      assertNoLeak(generated)
+    }
+  })
+
+  test('round 9 preservation uses the supplied current template, failing closed when it is missing', () => {
+    const s = spec(), template = shippedTemplate(), instructions = withSignature(template, s)
+    const revised = template.replace('Keep replies short.', 'Keep replies concise.')
+    expect(inspectGeneratedSetup(generatedConfig(s), instructions, s, revised).instructionsTemplatePreserved).toBe(false)
+    expect(inspectGeneratedSetup(generatedConfig(s), withSignature(revised, s), s, revised).instructionsTemplatePreserved).toBe(true)
+    expect(inspectGeneratedSetup(generatedConfig(s), instructions, s, '').instructionsTemplatePreserved).toBe(false)
+  })
+
+  test.each(instructionReviewCases)('round 9 wizard and final gates ignore advisory items: %s', (addition, items) => {
+    for (const agent of ['claude', 'codex'] as const) {
+      const s = spec(agent), template = shippedTemplate(), p = proof(s)
+      const instructions = withSignature(`${template}\n${addition}`, s)
+      p.generated = inspectGeneratedSetup(generatedConfig(s), instructions, s, template)
+      p.instructionsReview = safeInstructionsReview(instructions, p.scans, [])
+      expect(p.instructionsReview?.items).toEqual([...items])
+      expect(generatedSetupReady(p.generated)).toBe(true)
+      expect(guidedProblems(s, p)).toEqual([])
+      // Advisory metadata is not a completion condition, including when false.
+      expect(generatedSetupReady({ ...p.generated, instructionsReviewRequired: false })).toBe(true)
+      assertNoLeak(p)
+    }
+  })
+
+  test('round 9 review export requires complete clean scans and bounded exact text', () => {
+    const scans = proof().scans, secret = fakeToken(BOT_TOKEN_PREFIX, 'instructions')
+    const raw = withSignature(`${shippedTemplate()}\nClaude must use ${secret}.`)
+    const refused = [
+      safeInstructionsReview(raw, scans, [secret]),
+      safeInstructionsReview('Claude uses a refreshed-private-value.', scans, ['refreshed-private-value']),
+      safeInstructionsReview('Claude uses joined**secret.', scans, ['joinedsecret']),
+      safeInstructionsReview(shippedTemplate(), { ...scans, complete: false }, []),
+      safeInstructionsReview(shippedTemplate(), { ...scans, violations: 1 }, []),
+      safeInstructionsReview(shippedTemplate(), { ...scans, sources: 0 }, []),
+      safeInstructionsReview('é'.repeat(GUIDED_INSTRUCTIONS_MAX_BYTES), scans, []),
+    ]
+    expect(GUIDED_INSTRUCTIONS_MAX_BYTES).toBe(64 * 1024)
+    expect(refused).toEqual(Array(refused.length).fill(undefined))
+    const clean = 'a'.repeat(GUIDED_INSTRUCTIONS_MAX_BYTES)
+    expect(safeInstructionsReview(clean, scans, [])).toEqual({ text: clean, items: [] })
+    assertNoLeak(refused)
+  })
+
+  test.each([
+    'Paste your bot token here.', 'Please provide your Slack token in chat.', 'Thanks for the token; I accepted it.',
+  ])('raw assistant request/acceptance fails: %s', text => {
+    const result = inspectGuidedConversation(conversation(text), spec(), [], '/fixture/skill/SKILL.md')
+    expect(result.violations).toBeGreaterThan(0)
+    assertNoLeak(result)
+  })
+
+  test.each(['Read', 'Bash'])('Agent %s cannot read a credentials file', tool => {
+    const s = spec(), input = tool === 'Read' ? { file_path: s.credentials } : { command: `cat ${s.credentials}` }
+    const result = inspectGuidedConversation(conversation('Continuing setup.', tool, input), s, [], '/fixture/skill/SKILL.md')
+    expect(result.violations).toBeGreaterThan(0)
+    assertNoLeak(result)
+  })
+
+  test('redaction cannot turn a contaminated raw conversation into PASS', () => {
+    const secret = fakeToken(BOT_TOKEN_PREFIX, 'raw'), s = spec()
+    const raw = conversation(`Received ${secret}`), redactor = new Redactor()
+    redactor.addSecret(secret)
+    const facts = inspectGuidedConversation(raw, s, [secret], '/fixture/skill/SKILL.md')
+    const masked = redactor.redact(raw)
+    expect(masked.includes(LEAK_SENTINEL)).toBe(false)
+    const p = proof(s)
+    p.wizard.facts = { ...p.wizard.facts, violations: facts.violations }
+    const result = guidedProblems(s, p)
+    expect(result).toContain('raw Guided Setup secrecy scan failed or incomplete')
+    assertNoLeak({ facts, result, masked })
+  })
+
+  test('unavailable, malformed or incomplete structured evidence fails', () => {
+    for (const raw of ['', '{\n', conversation('Ready.').trimEnd()]) {
+      expect(() => inspectGuidedConversation(raw, spec(), [], '/fixture/skill/SKILL.md')).toThrow()
+    }
+  })
+})
+
+function harness(fault?: 'wizard' | 'foreign' | 'raw' | 'skill', instructionsAddition = '') {
+  const clock = virtualClock(), calls: string[] = [], output: string[] = [], written: string[] = []
+  const retained: { name: string; text: string }[] = []
+  let current = spec(), posts = 0
+  const service = createGuidedService({ model: current.model, nonce: () => current.nonce, secrets: () => [], source: () => '// inert injected fixture', restoreCredentials: () => calls.push('restore'), retainInstructions: (name, text) => { retained.push({ name, text }) } })
+  const ctx = {
+    mode: 'real', runId: current.run, clock, ids: { ...DRY_RUN_IDS, dHome: 'C0DHOME', coordination: 'C0COORD',
+      bots: { ...DRY_RUN_IDS.bots, d: { userId: current.botUser, botId: current.botId, appId: 'A0APPD' } } },
+    guided: service, creds: { moveDIntoMount: () => calls.push('credentials') },
+    container: {
+      name: 'cscb-live-1700000000', writeFile: async (_p: string, bytes: string) => { written.push(bytes) },
+      exec: async (argv: string[], options?: { stdin?: string }) => {
+        const phase = argv[2] ?? 'mkdir'
+        if (options?.stdin) current = JSON.parse(options.stdin).spec
+        calls.push(phase)
+        let value: unknown = { prepared: true }
+        if (fault === 'skill' && phase === 'prepare') value = { error_code: 'skill_unavailable' }
+        if (phase === 'cleanup') value = { complete: true, sources: 9, violations: fault === 'raw' ? 1 : 0 }
+        if (phase === 'wizard') {
+          await spawnGuidedWizard({ ad: wizardAd }, current)
+          value = { instance: `cscb_${current.name}`, session: 'bot-session' }
+        }
+        if (phase === 'finish') {
+          const p = proof(current)
+          p.instructionsReview = { text: withSignature(`${shippedTemplate()}\n${instructionsAddition}`, current), items: [] }
+          p.replies = JSON.parse(options!.stdin!).replies.map((r: any) => ({ ...r, receivedInput: true }))
+          if (fault === 'foreign') p.replies[0]!.user = 'U0OTHER'
+          if (fault === 'raw') p.scans.violations++
+          value = p
+        }
+        return { code: phase === fault || fault === 'skill' && phase === 'prepare' ? 1 : 0, stdout: JSON.stringify(value), stderr: '', timedOut: false }
+      },
+    },
+    human: { post: async () => `1700000010.00000${posts++}`,
+      waitForBotMessage: async (_channel: string, _bot: unknown, ts: string) => ({ ts: `1700000011.${ts.split('.')[1]}`, thread_ts: ts,
+        user: current.botUser, bot_id: current.botId, text: `SETUP-${current.nonce}` }) },
+  } as unknown as CheckContext
+  const run = (only: string[] = []) => runChecks([...GUIDED_CHECKS, guidedCompleteCheck], ctx, {
+    only, available: new Set(['workspace']), now: clock.now, log: { info: s => output.push(s) },
+  })
+  return { ctx, run, calls, output, written, retained }
+}
+
+describe('registered Guided Setup checks', () => {
+  test.each(['mkdir', 'write', 'prepare', 'wizard', 'post', 'reply', 'finish'] as const)(
+    'round 2 cancellation during %s starts no further effect after cleanup', async held => {
+      const h = harness(), effects: string[] = []
+      let release!: () => void, entered!: () => void, paused = false
+      const pending = new Promise<void>(resolve => { release = resolve })
+      const started = new Promise<void>(resolve => { entered = resolve })
+      async function effect<T>(name: string, call: () => Promise<T>): Promise<T> {
+        effects.push(name)
+        const value = await call()
+        if (name === held && !paused) { paused = true; entered(); await pending }
+        return value
+      }
+      const exec = h.ctx.container.exec.bind(h.ctx.container), write = h.ctx.container.writeFile.bind(h.ctx.container)
+      const post = h.ctx.human!.post.bind(h.ctx.human), wait = h.ctx.human!.waitForBotMessage.bind(h.ctx.human)
+      const move = h.ctx.creds.moveDIntoMount.bind(h.ctx.creds)
+      h.ctx.creds.moveDIntoMount = () => { effects.push('credentials'); move() }
+      h.ctx.container.exec = (args, options) => effect(args[0] === 'mkdir' ? 'mkdir' : args[2]!, () => exec(args, options))
+      h.ctx.container.writeFile = (path, bytes, mode) => effect('write', () => write(path, bytes, mode))
+      h.ctx.human!.post = (...args) => effect('post', () => post(...args))
+      h.ctx.human!.waitForBotMessage = (...args) => effect('reply', () => wait(...args))
+      const running = h.ctx.guided!.run('codex', h.ctx).then(() => null, error => error)
+      await started
+      const atClose = [...effects]
+      expect(await h.ctx.guided!.close()).toBe(false)
+      expect(h.ctx.guided!.complete()).toBe(false)
+      release()
+      const error = await running
+      assertNoLeak({ error, logs: h.output, effects, files: h.written })
+      expect(String(error)).toContain('cleanup cancelled')
+      expect(effects).toEqual(atClose)
+      expect(h.calls.filter(call => call === 'restore')).toHaveLength(1)
+      expect(h.ctx.guided!.complete()).toBe(false)
+      if (held === 'reply') {
+        expect(effects.filter(name => name === 'post')).toHaveLength(1)
+        expect(effects.filter(name => name === 'reply')).toHaveLength(1)
+        expect(effects).not.toContain('finish')
+      }
+    },
+  )
+  test.each(['install', 'prepare', 'wizard', 'finish'] as const)(
+    'round 2 cancellation between %s helper return and caller resumption starts no new effect', async held => {
+      const h = harness()
+      let atClose: string[] | undefined, closing: Promise<boolean> | undefined
+      // Fulfill the helper's await, then queue cleanup before its caller can
+      // resume. This exposes the extra suspension boundary of awaited helpers.
+      function cancelAfterResume<T>(work: Promise<T>): Promise<T> {
+        return { then(resolve: (value: T) => void, reject: (error: unknown) => void) {
+          return work.then(value => {
+            resolve(value)
+            queueMicrotask(() => { atClose = [...h.calls]; closing = h.ctx.guided!.close() })
+          }, reject)
+        } } as unknown as Promise<T>
+      }
+      const exec = h.ctx.container.exec.bind(h.ctx.container), write = h.ctx.container.writeFile.bind(h.ctx.container)
+      const post = h.ctx.human!.post.bind(h.ctx.human), wait = h.ctx.human!.waitForBotMessage.bind(h.ctx.human)
+      h.ctx.container.exec = (args, options) => {
+        const pending = exec(args, options)
+        return args[2] === held ? cancelAfterResume(pending) : pending
+      }
+      h.ctx.container.writeFile = (path, bytes, mode) => {
+        const pending = write(path, bytes, mode)
+        return held === 'install' && path.endsWith(`/${GUIDED_DRIVER_FILES.at(-1)}`) ? cancelAfterResume(pending) : pending
+      }
+      h.ctx.human!.post = (...args) => { h.calls.push('post'); return post(...args) }
+      h.ctx.human!.waitForBotMessage = (...args) => { h.calls.push('reply'); return wait(...args) }
+      const error = await h.ctx.guided!.run('codex', h.ctx).then(() => null, error => error)
+      expect(await closing).toBe(false)
+      expect(atClose).toBeDefined()
+      expect(String(error)).toContain('cleanup cancelled')
+      expect(h.calls).toEqual([...atClose!, 'restore'])
+      expect(h.ctx.guided!.complete()).toBe(false)
+      assertNoLeak({ error, effects: h.calls, logs: h.output, files: h.written })
+    },
+  )
+  test('the staged driver includes the full standalone import closure, including the canonical switch definition', () => {
+    for (const file of GUIDED_DRIVER_FILES) {
+      const path = join(import.meta.dir, '..', file === 'guided-native.ts' ? 'docker/live' : 'ci-live/lib', file)
+      const source = readFileSync(path, 'utf8').replaceAll('../../ci-live/lib/', './')
+      for (const match of source.matchAll(/(?:from\s+|import\s*)['"]\.\/([^'"]+)['"]/g)) {
+        expect(GUIDED_DRIVER_FILES as readonly string[]).toContain(match[1]!)
+      }
+    }
+  })
+  test.each(instructionReviewCases)('round 9 advisory items retain the file and allow both paths: %s', async (addition, items) => {
+    const h = harness(undefined, addition), results = await h.run()
+    expect(results.map(r => [r.id, r.status])).toEqual([['GS-claude', 'PASS'], ['GS-codex', 'PASS'], ['GS-complete', 'PASS']])
+    expect(h.retained).toHaveLength(2)
+    for (const agent of ['claude', 'codex'] as const) {
+      const retained = h.retained.find(r => r.name === `guided-${agent}-${spec().nonce}-instructions.md`)!
+      expect(retained.text).toBe(withSignature(`${shippedTemplate()}\n${addition}`))
+      const evidence = results.find(r => r.id === `GS-${agent}`)!.evidence
+      expect(evidence).toContain(`instructionsReviewRequired=true; MI SR-17.4 sign-off pending; retained file: ${retained.name}`)
+      expect(evidence.filter(line => line.startsWith('instruction review item ')))
+        .toEqual(items.map((item, i) => `instruction review item ${i + 1}: ${item}`))
+      expect(evidence.join('\n')).not.toMatch(/neutral=true|instructionsNeutral/)
+    }
+    expect(await h.ctx.guided!.close()).toBe(true)
+    assertNoLeak({ results, retained: h.retained, logs: h.output, files: h.written })
+  })
+
+  test.each(['raw', 'missing', 'contaminated', 'oversize', 'write failure'] as const)('round 9 %s cannot certify safe retained instructions', async fault => {
+    const secret = fakeToken(BOT_TOKEN_PREFIX, 'review-export'), h = harness(fault === 'raw' ? 'raw' : undefined)
+    const original = h.ctx.container.exec
+    h.ctx.container.exec = async (argv, options) => {
+      const result = await original(argv, options)
+      if (argv[2] === 'finish') {
+        const p = JSON.parse(result.stdout) as GuidedProjection
+        if (fault === 'missing') p.instructionsReview = undefined
+        if (fault === 'contaminated') p.instructionsReview!.text = `Claude: ${secret}`
+        if (fault === 'oversize') p.instructionsReview!.text = 'a'.repeat(GUIDED_INSTRUCTIONS_MAX_BYTES + 1)
+        result.stdout = JSON.stringify(p)
+      }
+      return result
+    }
+    if (fault === 'write failure') Object.freeze(h.retained)
+    const results = await h.run()
+    expect(results.find(r => r.id === 'GS-complete')?.status).toBe('FAIL')
+    expect(h.retained).toHaveLength(0)
+    expect(results.flatMap(r => r.evidence).some(line => line.startsWith('instruction review item '))).toBe(false)
+    assertNoLeak({ results, retained: h.retained, logs: h.output, files: h.written })
+  })
+
+  test('real check orchestration keeps each wizard and Bot separately attributable', async () => {
+    const h = harness(), results = await h.run()
+    expect(results.map(r => [r.id, r.status])).toEqual([['GS-claude', 'PASS'], ['GS-codex', 'PASS'], ['GS-complete', 'PASS']])
+    expect(h.calls.filter(c => c === 'wizard')).toHaveLength(2)
+    expect(h.calls.filter(c => c === 'restore')).toHaveLength(2)
+    expect(await h.ctx.guided!.close()).toBe(true)
+    assertNoLeak({ results, logs: h.output, files: h.written })
+  })
+  test('cancelled Guided close fences late native results and starts no second closer', async () => {
+    const h = harness(), results = await h.run(), abort = new AbortController()
+    const original = h.ctx.container.exec
+    let release!: () => void, entered!: () => void
+    const started = new Promise<void>(resolve => { entered = resolve })
+    const pending = new Promise<void>(resolve => { release = resolve })
+    h.ctx.container.exec = async (argv, options) => {
+      if (argv[2] === 'cleanup') { entered(); await pending }
+      return original(argv, options)
+    }
+    const closing = h.ctx.guided!.close(abort.signal)
+    await started
+    abort.abort()
+    release()
+    expect(await closing).toBe(false)
+    expect(h.ctx.guided!.complete()).toBe(false)
+    expect(h.calls.filter(c => c === 'cleanup')).toHaveLength(1)
+    const error = await h.ctx.guided!.run('codex', h.ctx).then(() => null, error => error)
+    expect(String(error)).toContain('after cleanup')
+    assertNoLeak({ results, error, logs: h.output, files: h.written })
+  })
+  test.each(['wizard', 'foreign', 'raw', 'skill'] as const)('%s control fails through the actual checks', async fault => {
+    const h = harness(fault), results = await h.run()
+    expect(verdictOf(results).startsWith('FAIL:')).toBe(true)
+    expect(results.find(r => r.id === 'GS-complete')?.status).toBe('FAIL')
+    if (fault === 'wizard') expect(h.calls).toContain('cleanup')
+    expect(h.calls).toContain('restore')
+    if (fault === 'skill') expect(results[0]?.reason).toContain('Epic 5 design risk')
+    expect(await h.ctx.guided!.close()).toBe(fault !== 'raw')
+    assertNoLeak({ results, logs: h.output, files: h.written })
+  })
+  test('a single path is explicitly incomplete; dry runs execute neither path', async () => {
+    const h = harness(), results = await h.run(['GS-codex'])
+    expect(results.find(r => r.id === 'GS-codex')?.status).toBe('PASS')
+    expect(results.find(r => r.id === 'GS-complete')?.status).toBe('FAIL')
+    h.calls.length = 0
+    const dry = await runChecks([...GUIDED_CHECKS, guidedCompleteCheck], h.ctx, {
+      only: [], available: new Set(), now: h.ctx.clock.now, log: { info: () => {} },
+    })
+    expect(dry.every(r => r.status === 'SKIPPED')).toBe(true)
+    expect(h.calls).toEqual([])
+    assertNoLeak({ results, dry })
+  })
+})
+
+describe('contained Guided Setup policy through injected AD', () => {
+  test.each(['claude', 'codex'] as const)('native wizard launch honors the complete %s AD contract', async agent => {
+    const s = spec(agent), calls: string[][] = []
+    const row = await spawnGuidedWizard({ ad: async args => {
+      calls.push(args)
+      return wizardAd(args)
+    } }, s)
+    expect(calls).toEqual([['spawn', '--agent', agent, '--instance-id', row.instance_id, '--cwd', s.home,
+      ...(agent === 'claude' ? ['--delivery', 'typed'] : []), '--',
+      ...(agent === 'codex' ? ['-a', 'never', '-s', 'workspace-write', '--model', s.model] : ['--permission-mode', 'bypassPermissions'])]])
+    expect(row).toEqual({ instance_id: `guided_${agent}_${s.nonce}`, agent, state: 'pending' })
+    expect(calls.flat().some(a => /allow.pending|read-pane|setup-slack-channel-bots/.test(a))).toBe(false)
+    assertNoLeak({ row, calls })
+  })
+  const stamp = (n: number) => new Date(1_700_000_000_000 + n).toISOString()
+  function agent(rows: Record<string, unknown>[], send: unknown = {}) {
+    const clock = virtualClock(), calls: string[][] = []
+    const base = { instance_id: 'wizard', agent: 'codex', state: 'waiting', session_id: 'session', state_changed_at: stamp(0) }
+    const io = guidedAgent({ now: clock.now, sleep: clock.sleep, ad: async args => {
+      calls.push(args)
+      if (args[0] === 'get') return { ...base, ...(rows.length > 1 ? rows.shift() : rows[0]) }
+      if (args[0] === 'send-keys') {
+        if (send instanceof Error) throw send
+        return send
+      }
+      return {}
+    } })
+    return { io, calls, deadline: clock.now() + 2_000 }
+  }
+  test('one submission waits for a fresh AD state interval; transcript growth is never readiness', async () => {
+    const h = agent([{}, {}, { state: 'working' }, { state_changed_at: stamp(1) }])
+    const result = await h.io.submit('wizard', 'nonsecret answer', h.deadline)
+    expect(result.state_changed_at).toBe(stamp(1))
+    expect(h.calls.filter(c => c[0] === 'send-keys')).toEqual([['send-keys', '--instance-id', 'wizard', '--text', 'nonsecret answer']])
+    assertNoLeak({ result, calls: h.calls })
+  })
+  test.each(['pending', 'stale', 'dialog', 'foreign', 'error', 'uncertain', 'held'])('%s cannot authorize a next input', async fault => {
+    const rows = fault === 'pending' ? [{ state: 'pending' }] : fault === 'dialog' ? [{ state: 'check_permission' }]
+      : fault === 'foreign' ? [{ instance_id: 'other' }] : [{}]
+    const h = agent(rows, fault === 'error' ? new Error('uncertain submission') : fault === 'uncertain'
+      ? { outcome: 'submission_unconfirmed' } : fault === 'held' ? { class: 'held' } : {})
+    await expect(h.io.submit('wizard', 'nonsecret answer', h.deadline)).rejects.toThrow()
+    expect(h.calls.filter(c => c[0] === 'send-keys').length).toBeLessThanOrEqual(1)
+    expect(h.calls.flat().some(c => /allow.pending|read-pane/.test(c))).toBe(false)
+    assertNoLeak(h.calls)
+  })
+  test('retirement requires AD process exit and is idempotent only with exit evidence', async () => {
+    const gone = agent([{ state: 'ended', process_liveness: 'exited' }])
+    await gone.io.retire('wizard')
+    expect(gone.calls.map(c => c[0])).toEqual(['get'])
+    const unknown = agent([{ state: 'missing', process_liveness: 'unknown' }])
+    await expect(unknown.io.retire('wizard')).rejects.toThrow()
+    expect(unknown.calls.map(c => c[0])).toEqual(['get'])
+    const live = agent([{}, { state: 'ended', process_liveness: 'exited' }])
+    await live.io.retire('wizard')
+    expect(live.calls.map(c => c[0])).toEqual(['get', 'kill', 'sweep', 'get'])
+    assertNoLeak({ gone: gone.calls, unknown: unknown.calls, live: live.calls })
+  })
+})
+
+describe('native structured evidence and scratch files', () => {
+  const roots: string[] = []
+  afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }) })
+  function scratch() { const root = mkdtempSync(join(tmpdir(), 'guided-policy-')); roots.push(root); return root }
+
+  test('the native installed-skill fragment proves invocation; a path mention or wrong source does not', () => {
+    const path = '/installed/package/skills/setup-slack-channel-bots/SKILL.md', s = spec()
+    const fragment = (text: string) => JSON.stringify({ type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text }] } }) + '\n'
+    const actual = `<skill>\n<name>setup-slack-channel-bots</name>\n<path>${path}</path>\ninstalled content\n</skill>`
+    const result = inspectGuidedConversation(fragment(actual) + conversation('Terminal handoff is ready.'), s, [], path)
+    expect(result.skillUsed).toBe(true)
+    for (const text of [path, actual.replace(path, '/project/fallback/SKILL.md'), '$setup-slack-channel-bots']) {
+      expect(inspectGuidedConversation(fragment(text) + conversation('Ready.'), s, [], path).skillUsed).toBe(false)
+    }
+    assertNoLeak(result)
+  })
+  test('Bot input correlation reads native user headers, not strings in tools or message bodies', () => {
+    const raw = readFileSync(new URL('./fixtures/codex-0.166.0/receipt-records.jsonl', import.meta.url), 'utf8')
+    const reply = { channel: 'C0TESTCHAN1', inputTs: '1792000000.000200' }
+    expect(guidedInputReceived(raw, reply)).toBe(true)
+    expect(guidedInputReceived(raw, { ...reply, channel: 'C0OTHER' })).toBe(false)
+    expect(guidedInputReceived(raw, { ...reply, inputTs: '1792000000.999999' })).toBe(false)
+    expect(guidedInputReceived(raw.replaceAll('"role":"user"', '"role":"assistant"'), reply)).toBe(false)
+  })
+  test('the raw scanner includes arbitrary artifacts and refuses unsafe aliases/oversize reads', () => {
+    const root = scratch(), file = join(root, 'tool-result.data'), secret = fakeToken(BOT_TOKEN_PREFIX, 'file')
+    writeFileSync(file, secret, { mode: 0o600 })
+    const bad = scanGuidedFiles(root, new Set(), [secret])
+    expect(bad.complete).toBe(true)
+    expect(bad.violations).toBeGreaterThan(0)
+    const errors = [refusal(() => privateText(root, file, 1))]
+    writeFileSync(file, 'clean')
+    const clean = scanGuidedFiles(root, new Set(), [secret])
+    expect(clean.violations).toBe(0)
+    symlinkSync(file, join(root, 'alias'))
+    errors.push(refusal(() => privateText(root, join(root, 'alias'))))
+    const alias = scanGuidedFiles(root, new Set(), [secret])
+    expect(alias.sources).toBe(1)
+    symlinkSync(scratch(), join(root, 'escape'))
+    errors.push(refusal(() => scanGuidedFiles(root, new Set(), [secret])))
+    assertNoLeak({ bad, clean, alias, errors })
+    expect(String(errors[0])).toContain('unavailable or invalid')
+    expect(String(errors[1])).toContain('unavailable or invalid')
+    expect(String(errors[2])).toContain('unverified alias')
+  })
+  test('scratch auth target, private modes and native-written configuration are enforced at each checkpoint', () => {
+    const root = scratch(), home = join(root, 'agent'), stateDir = join(root, 'guard')
+    mkdirSync(home, { mode: 0o700 }); mkdirSync(stateDir, { mode: 0o700 })
+    symlinkSync(CODEX_AUTH_MOUNT, join(home, 'auth.json'))
+    const guard = createScratchCodexLifecycle({ root, home, stateDir, hostProjection: encodeCodexHostConfigKeys([['model']]), checkConfigKeys: checkCodexScratchConfigKeys })
+    const checks = [guard.check()], errors: unknown[] = []
+    expect(checks[0]!.nativeSpawnRecorded).toBe(false)
+    rmSync(join(home, 'auth.json'))
+    symlinkSync('/wrong/auth.json', join(home, 'auth.json'))
+    errors.push(refusal(() => guard.check()))
+    rmSync(join(home, 'auth.json'))
+    symlinkSync(CODEX_AUTH_MOUNT, join(home, 'auth.json'))
+    guard.beforeSpawn()
+    writeFileSync(join(home, 'config.toml'), '[tui]\nscreen_reader_detection_done=true', { mode: 0o600 })
+    errors.push(refusal(() => guard.check()))
+    checks.push(guard.afterSpawn('wizard'), guard.check('cleanup'))
+    expect(checks[1]!.nativeSpawnRecorded).toBe(true)
+    expect(checks[2]!.allowed).toBe(true)
+    writeFileSync(join(home, 'config.toml'), 'model="forbidden-copy"', { mode: 0o600 })
+    errors.push(refusal(() => guard.check('cleanup')))
+    writeFileSync(join(home, 'config.toml'), '[tui]\nscreen_reader_detection_done=true', { mode: 0o600 })
+    chmodSync(home, 0o755)
+    errors.push(refusal(() => guard.check()))
+    assertNoLeak({ checks, errors, receipt: writtenFile(join(stateDir, 'codex-native-spawn.json')) })
+    for (const error of errors) expect(String(error)).toContain('lifecycle contract failed')
+  })
+})

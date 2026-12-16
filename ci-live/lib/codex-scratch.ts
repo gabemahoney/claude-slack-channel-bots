@@ -1,0 +1,130 @@
+// Containment helper; reference: tests/real-agent/codex-guards.ts.
+/** D1 containment checks. Importing does no I/O; probes are injected. */
+import { isAbsolute, relative, resolve } from 'node:path'
+import { constants, closeSync, fstatSync, fsyncSync, lstatSync, openSync, readSync, readlinkSync, realpathSync, writeSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+
+export const CODEX_NATIVE = '/opt/codex/0.166.0/codex'
+export const CODEX_AUTH_MOUNT = '/run/codex-login/auth.json'
+export function under(root: string, path: string): boolean {
+  const part = relative(root, path)
+  return part !== '' && part !== '..' && !part.startsWith('../') && !isAbsolute(part)
+}
+
+/** Metadata only: never open the login or follow its symlink. */
+export function scratchCodexContract(home: string) {
+  const exists = (path: string) => { try { lstatSync(path); return true } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false; throw error } }
+  const auth = join(home, 'auth.json'), symlink = exists(auth) && lstatSync(auth).isSymbolicLink()
+  return { symlink, targetMatches: symlink && readlinkSync(auth) === CODEX_AUTH_MOUNT,
+    scratchConfigPresent: exists(join(home, 'config.toml')),
+    privateHome: !lstatSync(home).isSymbolicLink() && (lstatSync(home).mode & 0o777) === 0o700 }
+}
+
+type ConfigKeys = { readonly allowed: boolean; readonly keyNames: readonly string[]; readonly unknownKeyCount: number }
+export type ScratchCodexCheck = ReturnType<typeof scratchCodexContract> & ConfigKeys & { nativeSpawnRecorded: boolean }
+const scratchRefusal = () => new Error('scratch Codex auth/config lifecycle contract failed')
+
+/** The names-only checker is loaded from the installed package by the driver.
+ * A receipt is created only after a guarded spawn successfully returns. A
+ * crash before that receipt is durable fails closed if a config appeared.
+ * Receipt bytes bind the native launch to this exact private home inode;
+ * neither a config alone nor an incomplete/prepared receipt grants provenance.
+ */
+export function createScratchCodexLifecycle(options: {
+  root: string; home: string; stateDir: string; hostProjection: string | undefined
+  checkConfigKeys(text: string | undefined, hostProjection: string | undefined): ConfigKeys
+  onCheck?(checkpoint: string, check: ScratchCodexCheck): void
+}) {
+  const { root, home, stateDir } = options
+  const receipt = join(stateDir, 'codex-native-spawn.json')
+  let spawning: string | undefined
+  const exists = (path: string) => {
+    try { lstatSync(path); return true }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false; throw scratchRefusal() }
+  }
+  function directory(path: string) {
+    const stat = lstatSync(path)
+    if (!stat.isDirectory() || stat.isSymbolicLink() || (stat.mode & 0o777) !== 0o700
+      || stat.uid !== process.getuid!() || !under(root, path) || realpathSync(path) !== path) throw scratchRefusal()
+    return stat
+  }
+  function readPrivate(path: string, limit: number) {
+    const before = lstatSync(path)
+    if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1 || before.uid !== process.getuid!()
+      || (before.mode & 0o022) !== 0 || before.size > limit || !under(root, realpathSync(path))) throw scratchRefusal()
+    const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+    try {
+      const opened = fstatSync(fd)
+      if (!opened.isFile() || opened.dev !== before.dev || opened.ino !== before.ino || opened.nlink !== 1 || opened.size > limit) throw scratchRefusal()
+      const bytes = Buffer.alloc(limit + 1)
+      let length = 0
+      while (length < bytes.length) {
+        const count = readSync(fd, bytes, length, bytes.length - length, length)
+        if (!count) break
+        length += count
+      }
+      const after = lstatSync(path)
+      if (length > limit || !after.isFile() || after.isSymbolicLink() || after.dev !== opened.dev || after.ino !== opened.ino
+        || after.nlink !== 1 || !under(root, realpathSync(path))) throw scratchRefusal()
+      return new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, length))
+    } finally { closeSync(fd) }
+  }
+  function identity() {
+    if (realpathSync(root) !== root || !lstatSync(root).isDirectory()) throw scratchRefusal()
+    const stat = directory(home)
+    directory(stateDir)
+    return { version: 1, native: CODEX_NATIVE, home, device: stat.dev, inode: stat.ino }
+  }
+  function hasReceipt() {
+    const expected = identity()
+    if (!exists(receipt)) return false
+    const stat = lstatSync(receipt)
+    if ((stat.mode & 0o777) !== 0o400) throw scratchRefusal()
+    const value = JSON.parse(readPrivate(receipt, 4096))
+    if (!value || JSON.stringify(Object.keys(value).sort()) !== JSON.stringify([...Object.keys(expected), 'instance'].sort())
+      || !Object.entries(expected).every(([key, wanted]) => value[key] === wanted)
+      || typeof value.instance !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(value.instance)) throw scratchRefusal()
+    return true
+  }
+  function check(checkpoint = 'prepare', successfulSpawn = false): ScratchCodexCheck {
+    try {
+      const nativeSpawnRecorded = hasReceipt()
+      const contract = scratchCodexContract(home)
+      // Validate the environment projection even when config is absent. Do
+      // not open a preexisting config without successful native provenance.
+      let keys = options.checkConfigKeys(undefined, options.hostProjection)
+      if (contract.scratchConfigPresent) {
+        if (!nativeSpawnRecorded && !successfulSpawn) throw scratchRefusal()
+        keys = options.checkConfigKeys(readPrivate(join(home, 'config.toml'), 1024 * 1024), options.hostProjection)
+      }
+      const result = { ...contract, ...keys, nativeSpawnRecorded }
+      options.onCheck?.(checkpoint, result)
+      if (!contract.symlink || !contract.targetMatches || !contract.privateHome || !keys.allowed) throw scratchRefusal()
+      return result
+    } catch { throw scratchRefusal() }
+  }
+  return {
+    check: (checkpoint = 'prepare') => check(checkpoint),
+    beforeSpawn() { check('prespawn'); spawning = JSON.stringify(identity()) },
+    afterSpawn(instance: string) {
+      try {
+        if (!spawning || spawning !== JSON.stringify(identity()) || !/^[A-Za-z0-9_-]{1,128}$/.test(instance)) throw scratchRefusal()
+        spawning = undefined
+        check('postspawn', true)
+        if (!hasReceipt()) {
+          const bytes = Buffer.from(JSON.stringify({ ...identity(), instance }))
+          const fd = openSync(receipt, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o400)
+          try {
+            let offset = 0
+            while (offset < bytes.length) offset += writeSync(fd, bytes, offset, bytes.length - offset)
+            fsyncSync(fd)
+          } finally { closeSync(fd) }
+          const parent = openSync(stateDir, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW)
+          try { fsyncSync(parent) } finally { closeSync(parent) }
+        }
+        return check('postspawn')
+      } catch { throw scratchRefusal() }
+    },
+  }
+}
+

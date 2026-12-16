@@ -16,6 +16,7 @@ import type { Clock } from '../lib/wait.ts'
 import type { AppAction } from '../provision/apps.ts'
 import type { InstallAction } from '../provision/install.ts'
 import type { CheckPromptGuard } from './prompt-guard.ts'
+import type { GuidedService } from '../lib/guided-run.ts'
 
 export interface PersonaIds {
   userId: string
@@ -172,6 +173,7 @@ export interface SharedState {
 }
 
 export interface CheckContext {
+  guided?: GuidedService
   mode: 'real' | 'dry-run'
   runId: string
   container: ContainerExec

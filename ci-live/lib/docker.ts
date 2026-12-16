@@ -320,6 +320,7 @@ export function liveBuildFailureMessage(code: number, stderr: string): string {
 }
 
 export interface RunSpec {
+  codex?: boolean
   name: string
   image?: string
   mounts: Mount[]
@@ -337,6 +338,7 @@ export function buildRunArgs(spec: RunSpec): string[] {
   for (const [key, value] of Object.entries(spec.labels ?? {})) args.push('--label', `${key}=${value}`)
   // The caps every run has (the guard requires them): --memory-swap equal to --memory, so no swap on top.
   args.push('--memory', CONTAINER_MEMORY, '--memory-swap', CONTAINER_MEMORY, '--pids-limit', String(CONTAINER_PIDS_LIMIT))
+  if (spec.codex) args.push('--ulimit', 'core=0')
   for (const m of spec.mounts) {
     args.push('--mount', `type=bind,source=${m.source},target=${m.target}${m.readOnly ? ',readonly' : ''}`)
   }
@@ -364,7 +366,7 @@ export function realPathOrLexical(path: string): string {
 
 /** The `docker run` flags `buildRunArgs` uses; the guard refuses every other flag. */
 const RUN_BOOLEAN_FLAGS = new Set(['-d', '--detach', '--init'])
-const RUN_VALUE_FLAGS = new Set(['--name', '--hostname', '--label', '--memory', '--memory-swap', '--pids-limit', '--mount', '--env', '-e'])
+const RUN_VALUE_FLAGS = new Set(['--name', '--hostname', '--label', '--memory', '--memory-swap', '--pids-limit', '--mount', '--env', '-e', '--ulimit'])
 
 /** The resource caps every `docker run` must set, each once. */
 const RUN_LIMIT_FLAGS = ['--memory', '--memory-swap', '--pids-limit'] as const
@@ -508,6 +510,7 @@ export function assertSafeRunArgs(args: readonly string[], home: string, realPat
   const hostClaude = [...new Set([resolve(claude), realPath(claude)])]
   const limits = new Map<RunLimitFlag, number>()
   let i = 1
+  let coreLimit = false
   for (; i < args.length; i++) {
     const arg = args[i] as string
     if (!arg.startsWith('-') || arg === '-') break
@@ -529,6 +532,10 @@ export function assertSafeRunArgs(args: readonly string[], home: string, realPat
     if (value === undefined) throw new Error(`docker run ${flag} needs a value`)
     if (flag === '--mount') checkRunMount(value, hostClaude, realPath)
     if (flag === '--env' || flag === '-e') checkRunEnv(value)
+    if (flag === '--ulimit') {
+      if (coreLimit || value !== 'core=0') throw new Error('docker run permits exactly one core=0 limit')
+      coreLimit = true
+    }
     const limit = RUN_LIMIT_FLAGS.find((f) => f === flag)
     if (limit) {
       // docker lets the last of two win, so a second one could lift the cap.

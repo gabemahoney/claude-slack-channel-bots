@@ -1451,6 +1451,42 @@ describe('shellScriptCommands (the runner-wiring audit\'s bash -c collector)', (
 })
 
 describe('runner wiring (source audit of ci-live/)', () => {
+  test('Guided Setup stages only contained helpers; admission precedes launch and cleanup precedes lease release', () => {
+    const main = code('main.ts'), driver = stripComments(readFileSync(join(CI_LIVE, '../docker/live/guided-native.ts'), 'utf8'))
+    expectInOrder(main.slice(main.indexOf('async function runFull(')), [
+      'needsGuidedSetup(dry, env.options.only)', 'if (withGuided && env.options.keepContainer)',
+      'if (withGuided) {', 'admission = acquireCodexLogin(', 'await admission\n', 'started = await container.start(',
+    ])
+    expect(main).toContain("file === 'guided-native.ts' ? 'docker/live' : 'ci-live/lib'")
+    expectInOrder(main.slice(main.indexOf('const cleanup = (cause?: StopCause)')), [
+      'await collectLogs(cause?.memory === true)', 'ended.container = await container.stopAndRemove(',
+      'await admission?.catch(', 'await codex.finish({', 'await container.assertCodexRetired()',
+      'scan: async () => guidedScanComplete && scanOutputs(',
+    ])
+    expect(driver).not.toMatch(/read-pane|capture-pane|allow_pending|busy_send|kill-session/)
+    expect((driver.match(/\bBun\.spawn\(/g) ?? []).length).toBe(1)
+    expect(driver).toContain('Bun.spawn(argv, { env: nativeEnvironment(s), cwd: s.home,')
+    expect(driver).toContain("if (!existsSync('/etc/cscb-ci-image') || !process.env.CSCB_LIVE_TEST_HOST || process.getuid?.() === 0)")
+    expect(driver).toContain('state.wizard = await spawnGuidedWizard({ ad: args => ad(s, args) }, s)')
+    expect(driver).not.toContain("['spawn'")
+    expect(driver).toContain("control(s).submit(id, text, deadline)")
+    expect(driver).toContain('const skill = installedSkill(s)')
+    expect(driver).toContain('generated, instructionsReview, replies, scans, restored: baseline() === state.baseline')
+    expect(driver).toContain("readFileSync(join(pkg, 'skills/EXAMPLE_CLAUDE.md'), 'utf8')")
+    expect((driver.match(/s, installedTemplate\(s\)\)/g) ?? []).length).toBe(2)
+    expect(driver).toContain('generated && generatedSetupReady(generated) && facts.skillUsed')
+    expect(driver).not.toContain('Object.values(generated)')
+    expectInOrder(driver.slice(driver.indexOf('async function finish(')), [
+      'const scans = scan(s, secrets)', 'scans.violations += rawViolations(text, secrets)',
+      'const instructionsReview = safeInstructionsReview(instructionText, scans, secrets)',
+      'generated, instructionsReview, replies, scans',
+    ])
+    expect(main).toContain("retainInstructions: (name, text) => writeFileSync(join(env.resultsDir, name), env.redactor.redact(text), { mode: 0o600, flag: 'wx' })")
+    expect(driver).toContain('reply.receivedInput = guidedInputReceived(botText, reply)')
+    expect(driver).toContain('scans.violations += facts.violations + botFacts.violations')
+    expect(driver).not.toContain("writeFileSync(s.instructions")
+    expect(driver).not.toContain("writeFileSync(join(s.state, 'config.json')")
+  })
   test('the host environment reaches a child only through minimalChildEnv or claudeChildEnv', () => {
     const allowed = [
       /\bminimalChildEnv\(process\.env\)/g,
@@ -1467,6 +1503,15 @@ describe('runner wiring (source audit of ci-live/)', () => {
       for (const at of callsOf(text, 'SecretStore').reverse()) {
         const args = callArguments(text, at)
         if (/dryRun: false/.test(args)) text = text.replace(args, args.replace('env: process.env', 'env: <store-env>'))
+      }
+      if (rel === 'main.ts') {
+        expect((text.match(/process\.env\.CODEX_HOME/g) ?? []).length).toBe(1)
+        text = text.replace('CODEX_HOME: process.env.CODEX_HOME', 'CODEX_HOME: <login-selector>')
+      }
+      if (rel === join('lib', 'codex-login.ts')) {
+        expect(text).toContain("import { spawnSync } from 'node:child_process'")
+        expect(onlyCallArguments(text, 'spawnSync').replace(/\s+/g, ' ').trim()).toBe("'/usr/bin/flock', ['--exclusive', '--nonblock', '3'], { stdio: ['ignore', 'ignore', 'ignore', fd], env: { PATH: '/usr/bin:/bin', LANG: 'C' }, timeout: 5_000, }")
+        text = text.replace("import { spawnSync } from 'node:child_process'", '')
       }
       for (const re of allowed) text = text.replace(re, '<allowed>')
       const left = (text.match(/process\.env/g) ?? []).length
@@ -1507,7 +1552,8 @@ describe('runner wiring (source audit of ci-live/)', () => {
       const first = callArguments(text, m.index!).trim()
       return first.startsWith('[') ? /^\[\s*'([a-z]+)'/.exec(first)?.[1] : /^[A-Za-z]+/.exec(first)?.[0]
     })
-    expect([...new Set(dockerFirst)].sort()).toEqual(['args', 'buildImageArgs', 'image', 'info', 'inspect', 'logs', 'ps', 'restart', 'rm', 'stats', 'stop'])
+    expect([...new Set(dockerFirst)].sort()).toEqual(['args', 'buildImageArgs', 'codexLoginContainerListArgs', 'image', 'info', 'inspect', 'logs', 'ps', 'restart', 'rm', 'run', 'stats', 'stop'])
+    expect([...text.matchAll(/\[\s*'run'[^\]]*\]/g)].map(m => m[0].replace(/\s+/g, ' '))).toEqual(["['run', '--rm', '--memory', CONTAINER_MEMORY, '--memory-swap', CONTAINER_MEMORY, '--pids-limit', String(CONTAINER_PIDS_LIMIT), '--entrypoint', 'id', LIVE_IMAGE, '-u', 'testuser']"])
     // The watchdog's one reading: this run's container only, one sample (never a stream), in the fixed format.
     expect([...text.matchAll(/\[\s*'stats'[^\]]*\]/g)].map((m) => m[0])).toEqual(["['stats', '--no-stream', '--format', CONTAINER_STATS_FORMAT, this.name]"])
     // The one docker stop (a kept container on a memory watchdog stop): by the inspected ID, with a 10 s grace before docker kills it.
@@ -1524,6 +1570,7 @@ describe('runner wiring (source audit of ci-live/)', () => {
       return i
     }
     const rm = at("this.docker.run(['rm', '-f', name]")
+    expect(at('`label!=${CODEX_LOGIN_CONTAINER_LABEL}`')).toBeLessThan(rm)
     expect((body.match(/'rm'/g) ?? []).length).toBe(1)
     expect(at("'--filter', `label=${CONTAINER_LABEL}`")).toBeLessThan(rm)
     expect(at('if (!isLiveContainerName(name) || name === this.name) continue')).toBeLessThan(rm)
@@ -1548,7 +1595,7 @@ describe('runner wiring (source audit of ci-live/)', () => {
     }
     // One PID throughout: the name, the owner label the container starts with, and the owner an inspect must show.
     expect(bodyOf('constructor(')).toContain('this.name = containerName(runId, process.pid)')
-    expect(callArguments(text, text.indexOf('buildRunArgs('))).toContain('labels: { [CONTAINER_OWNER_LABEL_KEY]: String(process.pid) }')
+    expect(callArguments(text, text.indexOf('buildRunArgs('))).toContain("labels: { [CONTAINER_OWNER_LABEL_KEY]: String(process.pid), ...(options.codex ? { 'cscb.codex-login': 'true' } : {}) }")
     inOrder(bodyOf('private async ownership('), [
       "const r = await this.docker.run(['inspect', '--type', 'container', '--format', INSPECT_OWNER_FORMAT, this.name]",
       'return parseContainerOwnership(r, process.pid)',
@@ -1564,7 +1611,11 @@ describe('runner wiring (source audit of ci-live/)', () => {
     // No container left of ours (removed, or none there) is success; a foreign or unknown owner is not.
     inOrder(bodyOf('async remove('), ['const outcome = await this.removeOwn()', "return outcome === 'removed' || outcome === 'absent'"])
     const stop = bodyOf('async stopAndRemove(')
-    inOrder(stop, ['this.stopping = true', 'if (this.pendingStart) await this.pendingStart', 'if (!this.runAttempted) return', 'if (keep) {', 'if (stopKept) return this.stopKeptContainer()', 'await this.remove()'])
+    inOrder(stop, ["if (!(await this.starting.stop())) return 'none-started'", 'if (keep) {', 'if (stopKept) return this.stopKeptContainer()', 'await this.remove()'])
+    expect(text).toContain('private readonly starting = new ContainerStart()')
+    expect(text).toContain('const preflight = options.codex ? [() => this.assertCodexRetired(), async () => {')
+    expect(text).toContain('const r = await this.starting.start(preflight, () => this.docker.run(args, { timeoutMs: 120_000, extraEnv: claude.childEnv }))')
+    expect((text.match(/this\.docker\.run\(args/g) ?? []).length).toBe(1)
     expect(stop).not.toContain('this.docker')
     // A kept container is stopped (a memory watchdog stop) only when it is ours, by the inspected ID, as a removal is.
     inOrder(bodyOf('private async stopOwn('), ['const owner = await this.ownership()', "if (owner.kind !== 'ours') return owner.kind", "this.docker.run(['stop', '-t', String(KEPT_STOP_GRACE_S), owner.id]"])
@@ -1605,6 +1656,15 @@ describe('runner wiring (source audit of ci-live/)', () => {
           text = text.slice(0, from + at) + text.slice(from + at + DRY_RUN_NEW_SESSION.length)
           pinnedTakenOut = true
         }
+      }
+      if (rel === join('lib', 'guided-agent.ts')) {
+        expect((text.match(/\['send-keys'/g) ?? []).length).toBe(1)
+        expect(text).not.toMatch(/Bun\.|child_process|tmux|read-pane|allow_pending/)
+        expect((text.match(/\bspawn\b/g) ?? []).length).toBe(1)
+        expect(text).toContain("io.ad(['spawn', '--agent', s.agent, '--instance-id', id, '--cwd', s.home,")
+        expect(text).toContain("...(s.agent === 'claude' ? ['--delivery', 'typed'] : []), '--', ...args]")
+        expect(text).toContain("io.ad(['send-keys', '--instance-id', id, '--text', text])")
+        text = text.replace("['send-keys', '--instance-id', id, '--text', text]", '<contained-typed-input>')
       }
       if (/kill-session|send-keys|new-session|kill-server/.test(text)) failures.push(`${rel}: builds a tmux command that changes sessions`)
       if (/claude-slack-channel-bots['",\s]+(start|stop|restart)\b/.test(text)) failures.push(`${rel}: builds a CSCB start or stop`)
@@ -1768,10 +1828,19 @@ describe('runner wiring (source audit of ci-live/)', () => {
       ['maxBytes', 'dry ? DRY_RUN_CONTAINER_LOG_MAX_BYTES : CONTAINER_LOG_MAX_BYTES'],
     ])
     expect(runFull).toContain('state.containerLogs = containerLogs')
-    expectInOrder(runFull.slice(...balancedAfter(runFull, runFull.indexOf('const collectLogs = (urgent = false): Promise<void> =>'), '{', '}')), [
+    expectInOrder(runFull.slice(...balancedAfter(runFull, runFull.indexOf('const collectLogs = async (urgent = false): Promise<void> =>'), '{', '}')), [
+      'const waitMs = urgent ? CONTAINER_LOGS_URGENT_WAIT_MS : CONTAINER_LOGS_WAIT_MS',
+      'await guidedLogs.collect(waitMs)',
+      'guidedScanComplete = guidedLogs.complete()',
       'registerStubTokens(env, ws)',
-      'return containerLogs.collect(container.container, urgent ? CONTAINER_LOGS_URGENT_WAIT_MS : CONTAINER_LOGS_WAIT_MS)',
+      'return containerLogs.collect(container.container, waitMs)',
     ])
+    expect(objectProperties(runFull.slice(runFull.indexOf('{', runFull.indexOf('const guidedLogs = new GuidedClose('))))).toEqual(new Map([
+      ['close', 'signal => guided ? guided.close(signal) : Promise.resolve(true)'],
+      ['refresh', '() => codex!.refreshScanInputs()'],
+      ['collect', '(certified, waitMs) => { registerStubTokens(env, ws) return containerLogs.collect(certified ? container.container : null, waitMs) }'],
+      ['withhold', '() => containerLogs.seal()'],
+    ]))
     // The two waits are container-logs.ts's, imported and never redeclared here: 60 s, and 15 s on a memory watchdog stop.
     expect([CONTAINER_LOGS_WAIT_MS, CONTAINER_LOGS_URGENT_WAIT_MS]).toEqual([60_000, 15_000])
     const logsImport = (/^import \{([^}]*)\} from '\.\/lib\/container-logs\.ts'$/m.exec(main)?.[1] ?? '').split(',').map((s) => s.trim())
@@ -1940,9 +2009,14 @@ describe('runner wiring (source audit of ci-live/)', () => {
     const run = text.indexOf('this.docker.run(args,')
     expect(build).toBeGreaterThan(-1)
     expect([guard > build, run > guard]).toEqual([true, true])
-    // Two mounts, both read-only: the tarball and the credentials dir (no writable results mount).
+    // Two read-only mounts plus the conditional single validated login file.
     const spec = callArguments(text, build)
-    expect([spec.match(/readOnly: (true|false)/g), spec.includes('/test-results')]).toEqual([['readOnly: true', 'readOnly: true'], false])
+    const mounts = text.slice(text.indexOf('const mounts ='), text.indexOf('if (options.codex)'))
+    expect(mounts).toContain('{ source: options.tarball, target: CONTAINER_TARBALL, readOnly: true }')
+    expect(mounts).toContain('{ source: options.credentialsDir, target: CONTAINER_CREDENTIALS_DIR, readOnly: true }')
+    expect(mounts).toContain('...(options.codex ? [{ source: options.codex.source, target: CODEX_LOGIN_TARGET, readOnly: false }] : [])')
+    expectInOrder(text.slice(text.indexOf('const mounts =')), ['assertLiveCodexMounts(mounts, options.codex.source)', '() => this.assertCodexRetired()', 'uid.stdout.trim() !== String(process.getuid?.())', 'buildRunArgs({', 'assertSafeRunArgs(args, homedir())', 'this.starting.start(preflight,'])
+    expect([spec.includes('mounts,'), spec.includes('/test-results')]).toEqual([true, false])
     expect(text.includes('new DockerCli(spawn, minimalChildEnv(process.env))')).toBe(true)
     expect(runnerSources().filter((p) => /\bbuildRunArgs\(/.test(stripComments(readFileSync(p, 'utf-8')))).map((p) => relative(CI_LIVE, p)).sort()).toEqual([
       join('lib', 'docker.ts'),

@@ -6,6 +6,8 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
 
 ## Unreleased
 
+- Development only: `/ci-live` adds Claude-hosted and Codex-hosted Guided Setup paths for a new Codex Bot, with terminal-only credential/sign-in handoffs and required same-run pair evidence; native acceptance is pending. See [Guided Setup live checks](ci-live/README.md#run-the-guided-setup-pair).
+
 - Development only: add the serving Codex integration gate, `test-78-fmk-real-codex-bot.sh`, covering channel/DM delivery, Slack tools, relay, edited instructions, queued Agent Switch, per-Bot reminders, recovery and N3; native qualification remains at the merge gate. See [Test 78](tests/README.md#serving-codex-bot-test-78).
 
 - Development only: CI images move to Codex `0.166.0` and `cscb-ci-base:v15`; the native harness uses published agent-director `0.20.0` readiness before input and binds session/path evidence afterward. Capture transfer verification and final native qualification remain pending; see [Codex gate and heavy AI](tests/README.md#codex-gate-and-heavy-ai).

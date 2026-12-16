@@ -18,6 +18,7 @@ import { membershipSetupCheck, membershipSetupRestartCheck } from './membership-
 import { REACTION_CHECKS } from './reaction-checks.ts'
 import { installCheck, preflightCheck, s1Check, s2Check, s3Check, setupCheck } from './setup-checks.ts'
 import { THREAD_CHECKS } from './thread-checks.ts'
+import { GUIDED_CHECKS, guidedCompleteCheck } from './guided-setup-checks.ts'
 
 export const teardownCheck: CheckDef<CheckContext> = {
   id: 'teardown',
@@ -70,6 +71,8 @@ export const PLAN_CHECKS: CheckDef<CheckContext>[] = [
   s1Check,
   s2Check,
   s3Check,
+  ...GUIDED_CHECKS,
+  guidedCompleteCheck,
   ...CHANNEL_CHECKS,
   membershipSetupCheck,
   ...DM_CHECKS,

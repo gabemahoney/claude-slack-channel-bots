@@ -73,6 +73,9 @@ import { personaEntry } from './lib/apps-state.ts'
 import { parseArgs, UsageError, USAGE, type RunOptions } from './lib/args.ts'
 import type { BrowserDriver, BrowserStats } from './lib/browser-types.ts'
 import type { ContainerExec } from './lib/container.ts'
+import { acquireCodexLogin, LiveCodexLease, needsGuidedSetup, openCodexLock, realCodexLoginDeps, type CodexLoginLease } from './lib/codex-login.ts'
+import { createGuidedService, type GuidedService } from './lib/guided-run.ts'
+import { GuidedClose } from './lib/guided-close.ts'
 import {
   claudeProjectSlug,
   CONTAINER_CLAUDE_PROJECTS_DIR,
@@ -1244,6 +1247,12 @@ async function openSessions(ws: Workspace, log: RunLog): Promise<{ human: HumanS
 
 async function runFull(env: RunEnv, signals: SignalControl): Promise<number> {
   const dry = env.options.dryRun
+  const withGuided = needsGuidedSetup(dry, env.options.only)
+  if (withGuided && env.options.keepContainer) throw new NotRunnableError('Guided Setup refuses --keep-container: a kept container still holds the Codex login mount')
+  let codex: LiveCodexLease | undefined
+  let guided: GuidedService | undefined
+  let guidedScanComplete = false
+  let admission: Promise<CodexLoginLease> | undefined
   const mode = dry ? 'dry-run' : 'real'
   const container = new ContainerRun(bunSpawn, env.log, env.runId, REPO_ROOT, env.options.agentDirectorBinary)
   const state: RunState = {
@@ -1279,14 +1288,31 @@ async function runFull(env: RunEnv, signals: SignalControl): Promise<number> {
     maxBytes: dry ? DRY_RUN_CONTAINER_LOG_MAX_BYTES : CONTAINER_LOG_MAX_BYTES,
   })
   state.containerLogs = containerLogs
+  const guidedLogs = new GuidedClose({
+    close: signal => guided ? guided.close(signal) : Promise.resolve(true),
+    refresh: () => codex!.refreshScanInputs(),
+    collect: (certified, waitMs) => {
+      registerStubTokens(env, ws)
+      return containerLogs.collect(certified ? container.container : null, waitMs)
+    },
+    withhold: () => containerLogs.seal(),
+  })
   /**
    * Copy the container's own logs into the results, once, before it is
    * removed or stopped (every removal below awaits this first). A memory
    * watchdog stop waits for it only briefly; a failure is only logged.
    */
-  const collectLogs = (urgent = false): Promise<void> => {
+  const collectLogs = async (urgent = false): Promise<void> => {
+    const waitMs = urgent ? CONTAINER_LOGS_URGENT_WAIT_MS : CONTAINER_LOGS_WAIT_MS
+    if (codex) {
+      await guidedLogs.collect(waitMs)
+      guidedScanComplete = guidedLogs.complete()
+      return
+    }
     registerStubTokens(env, ws)
-    return containerLogs.collect(container.container, urgent ? CONTAINER_LOGS_URGENT_WAIT_MS : CONTAINER_LOGS_WAIT_MS)
+    // An uncertified raw scan withholds diagnostics; masking cannot turn it
+    // into success. The failed closing check retains the login lease.
+    return containerLogs.collect(container.container, waitMs)
   }
   // One cleanup, however many callers (the run's end and a signal): they all wait for the same work, as the first caller's cause asks.
   let cleaning: Promise<void> | null = null
@@ -1307,12 +1333,23 @@ async function runFull(env: RunEnv, signals: SignalControl): Promise<number> {
         // The container's own logs first (a memory stop waits for them only briefly), then its removal or stop.
         await collectLogs(cause?.memory === true)
         ended.container = await container.stopAndRemove(env.options.keepContainer, cause?.memory === true)
+        await admission?.catch(() => undefined)
+        let codexFailure: unknown
+        try { if (codex) await codex.finish({
+          retire: async () => {
+            if (ended.container !== 'removed' && ended.container !== 'none-started') return false
+            await container.assertCodexRetired()
+            return true
+          },
+          scan: async () => guidedScanComplete && scanOutputs([env.resultsDir], [], env.redactor.knownSecrets()).total === 0,
+        }) } catch (error) { codexFailure = error }
         if (!dry) restoreDLogged(ws, env.log)
         await chromeClosed
         await ws.close()
         ended.browserClosed = true
         if (state.packed) rmSync(state.packed.dir, { recursive: true, force: true })
         container.removeStage()
+        if (codexFailure) throw codexFailure
       } finally {
         await watchdogStopped
       }
@@ -1399,7 +1436,15 @@ async function runFull(env: RunEnv, signals: SignalControl): Promise<number> {
         state.packed = await container.pack()
         env.log.info(`package: ${state.packed.version} (${state.packed.commit})`)
         await container.buildImage()
-        started = await container.start({ tarball: state.packed.tarball, credentialsDir: ws.store.paths.credentialsDir, withClaude: !dry })
+        if (withGuided) {
+          admission = acquireCodexLogin({ env: { HOME: homedir(), CODEX_HOME: process.env.CODEX_HOME },
+            uid: process.getuid?.() ?? -1, deps: realCodexLoginDeps(openCodexLock), cancelled: () => Boolean(state.interrupted) }).then(login => {
+              codex = new LiveCodexLease(login, values => { for (const value of values) env.redactor.addSecret(value) })
+              return login
+            })
+          await admission
+        }
+        started = await container.start({ tarball: state.packed.tarball, credentialsDir: ws.store.paths.credentialsDir, withClaude: !dry, codex: codex?.login })
         // The container's first reading, at once.
         await watchdog.sample()
       } catch (err) {
@@ -1423,7 +1468,15 @@ async function runFull(env: RunEnv, signals: SignalControl): Promise<number> {
         containerPromptGuardDeps(guardTarget, { redact: (text) => env.redactor.redact(text), log: (line) => env.log.info(line), note: (line) => state.runNotes.push(line) }),
       )
       state.promptGuard = promptGuard
+      guided = codex ? createGuidedService({ model: codex.login.model, secrets: () => env.redactor.knownSecrets(),
+          nonce: () => crypto.randomUUID().replaceAll('-', '').slice(0, 24),
+          restoreCredentials: () => restoreD(ws, env.log),
+          retainInstructions: (name, text) => writeFileSync(join(env.resultsDir, name), env.redactor.redact(text), { mode: 0o600, flag: 'wx' }),
+          source: file => readFileSync(join(REPO_ROOT,
+            file === 'guided-native.ts' ? 'docker/live' : 'ci-live/lib', file), 'utf8')
+            .replaceAll('../../ci-live/lib/', './') }) : undefined
       const ctx: CheckContext = {
+        guided,
         mode,
         runId: env.runId,
         container: tc,
@@ -1479,10 +1532,14 @@ async function runFull(env: RunEnv, signals: SignalControl): Promise<number> {
     // A last reading (after one in flight), then no more: the peaks are written after the last line.
     await watchdog.sample()
     await watchdog.stop()
+    if (withGuided) {
+      try { await cleanup() } catch { record(runnerRow('codex-cleanup', 'Codex retirement and closing scan', 'Codex retirement/postcheck/scan failed; login lease retained until runner exit', Date.now())) }
+    }
     return finish(env, ws, state)
   } finally {
     signals.setActive(null)
-    await cleanup()
+    if (withGuided) await cleanup().catch(() => undefined)
+    else await cleanup()
   }
 }
 

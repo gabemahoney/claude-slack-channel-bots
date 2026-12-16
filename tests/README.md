@@ -6911,7 +6911,16 @@ either suite above:
   title deliberately does not. Keep it that way.
 - **Two ways to run it.** An operator runs it by hand, or `/ci-live`
   (`bun ci-live/run.ts`) runs it against real Slack in a throwaway container
-  that serves as the test host. `/ci-live` leaves S1, 26 and 29b to the
+  that serves as the test host. Its separate `GS-claude`/`GS-codex` pair
+  validates native installed-skill setup of a new Codex Bot; both must pass
+  together with `GS-complete`, teardown, HOST and the closing scan.
+
+  SR-17.4 also requires the MI's review of both retained instructions files
+  and sign-off alongside the native evidence.
+
+  These runner-only rows appear in `results.json` and the per-check table, without
+  adding historical Results columns. See [pair commands and prerequisites](../ci-live/README.md#run-the-guided-setup-pair).
+  `/ci-live` still leaves S1's terminal checks, 26 and 29b to the
   operator (and 14, 16 and 20 when no second account is configured);
   `docker/README.md` under "/ci-live" lists what it automates and
   how, and `ci-live/README.md` has its setup.
@@ -6935,6 +6944,22 @@ either suite above:
   its check's Expected list. A change to a check's Steps or Expected, or to
   the run order, updates the matching check in `ci-live/checks/` in the same
   edit.
+
+Guided Setup's unit evidence is synthetic, with injected I/O and scratch
+files; it establishes no native PASS. Preserve the separate local Test 78
+feature/N3 gate and the native-version qualification. Relevant suites:
+
+| Suite | Responsibility |
+|---|---|
+| `ci-live-guided-setup.test.ts` | Installed-skill, generated-config/instructions and own-session/input/reply evidence; raw secrecy despite masking, AD-only guarded input/retirement, scratch/file policy, pair completeness and D credential restoration. |
+| `ci-live-codex-login.test.ts` | Bounded model/key projection, local login ownership/mode/identity, shared lease, exact mounts, survivor refusal, refreshed-secret scans and cleanup failures; standalone parser agreement. |
+| `ci-live-checks.test.ts` | Registration/order, existing framework and baseline checks; GS adds no Results column or production AD call budget. |
+| `ci-live-docker.test.ts` | Image and host-safety source audit, selected-only login admission, keep-container refusal, UID/mount/label constraints and cleanup/scan wiring. |
+
+Retain the native pair's safe identities, nonce/signature rule, both channel
+timestamp tuples and complete scan counts with package/image identity.
+Do not archive Agent Folders, credentials or raw native transcripts; follow
+the [contained evidence boundary](../docker/README.md#guided-setup-native-pair).
 
 Test 32 measures strict/open thread-selected real-agent deliveries alongside its DM series, including concurrent shared-state writes and delayed/hung name lookups. Test 40 follows the maintained joint downgrade procedure using CSCB 0.18.0 and shared historical AD 0.18.8 assets, separate AD stores, guarded historical start and candidate/store restoration before current restart, retaining saved queue/hold evidence, shim-log continuity and preserved Thread Memory files.
 

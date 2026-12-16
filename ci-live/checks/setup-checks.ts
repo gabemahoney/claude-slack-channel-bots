@@ -97,8 +97,8 @@ export const installCheck: CheckDef<CheckContext> = {
     f.add(`package files checksummed: ${sums[0] ?? '?'}`)
     f.expect(Number(sums[0]) > 0, 'the package checksum file is empty')
 
-    // Step 4: link the setup skill.
-    const link = await run(ctx, 'ln -s "$PKG/skills/setup-slack-channel-bots" ~/.claude/skills/setup-slack-channel-bots && ls ~/.claude/skills/setup-slack-channel-bots/SKILL.md')
+    // Step 4: verify the installed postinstall links; never repair discovery.
+    const link = await run(ctx, 'for root in ~/.claude/skills ~/.agents/skills; do test -L "$root/setup-slack-channel-bots" && test "$(readlink -f "$root/setup-slack-channel-bots")" = "$(readlink -f "$PKG/skills/setup-slack-channel-bots")" && test -f "$root/setup-slack-channel-bots/SKILL.md" || exit 1; done')
     f.expect(link.code === 0, 'the setup skill link or its SKILL.md is missing')
     return f.result()
   },
