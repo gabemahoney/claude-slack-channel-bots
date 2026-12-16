@@ -99,6 +99,9 @@ export type FilterOutcome = 'pass' | 'fail' | 'skipped'
 
 const SCRIPT_OUTCOMES: readonly ScriptOutcome[] = ['pass', 'fail', 'notrun', 'unfinished']
 const FILTER_OUTCOMES: readonly FilterOutcome[] = ['pass', 'fail', 'skipped']
+const BOT = 'horde_dev_claude_slack_channel_bots'
+// jobsched list rows have no terminal flag. New states must retain the slot.
+const TERMINAL_STATES = new Set(['succeeded', 'failed', 'out-of-memory', 'timed-out', 'disk-exceeded', 'cancelled', 'build-failed', 'rejected', 'infrastructure-error'])
 
 // --- Planning ---
 
@@ -810,6 +813,7 @@ export function submitCommands(settings: SubmitSettings, plan: ShardPlan): strin
       '--context', settings.context,
       '--name', shardJobName(settings.cscbVersion, settings.role, shard.shard),
       '--channel', settings.channel,
+      '--bot', BOT,
       '--network', 'off',
       ...(timing ? ['--exclusive'] : []),
       ...(burst ? ['--cgroups', BURST_SHARD_CGROUPS] : []),
@@ -1680,10 +1684,34 @@ function submitOrder(submissions: readonly Submission[]): Submission[] {
   return [...submissions].sort((a, b) => b.expectedSeconds - a.expectedSeconds || a.release - b.release || a.shard - b.shard)
 }
 
+interface ExclusiveJob { id: string; name: string; state: string }
+interface ExclusiveHold { name: string; jobs: ExclusiveJob[] }
+
+/** Read immediately before a timing submit, excluding every saved role's IDs. */
+function otherExclusiveJobs(jobsched: string, ownIds: ReadonlySet<string>): ExclusiveJob[] {
+  try {
+    const doc = parseJsonObject(runOk([jobsched, 'list', '--json', '--limit', '0'], 'jobsched list'), "jobsched list's output")
+    if (!Array.isArray(doc.jobs)) throw new Error('Invalid list')
+    if ('unreadable' in doc && (!Array.isArray(doc.unreadable) || doc.unreadable.length !== 0)) throw new Error('Incomplete list')
+    const blockers: ExclusiveJob[] = []
+    for (const row of doc.jobs) {
+      if (typeof row !== 'object' || row === null || typeof row.id !== 'string' || !/^[A-Za-z0-9_-]+$/.test(row.id)
+        || typeof row.name !== 'string' || typeof row.state !== 'string' || !row.state
+        || (row.bot !== null && typeof row.bot !== 'string') || typeof row.exclusive !== 'boolean') throw new Error('Invalid list row')
+      if (row.bot === BOT && row.exclusive && !ownIds.has(row.id) && !TERMINAL_STATES.has(row.state)) blockers.push(row)
+    }
+    return blockers
+  } catch {
+    throw new GateError('jobsched list unavailable or invalid; exclusive job not submitted; continue with the same options and --resume')
+  }
+}
+
 /** Ordinary work keeps its concurrency; one shared slot admits timing batches.
  * Read all saved roles too, including a reference not yet reconstructed on
  * resume, so a queued job is never mistaken for a free slot. */
-function submitAvailable(run: RunContext, gates: readonly ReleaseGate[], ended: ReadonlySet<string>): void {
+function submitAvailable(run: RunContext, gates: readonly ReleaseGate[], ended: ReadonlySet<string>): ExclusiveHold[] {
+  const holds: ExclusiveHold[] = []
+  const ownIds = new Set(gates.flatMap(gate => [gate.version.candidate, gate.version.reference].flatMap(role => role ? Object.values(role.jobs) : [])))
   let timingActive = gates.some(gate => [gate.version.candidate, gate.version.reference].some(role =>
     role?.plan?.shards.some(shard => {
       const id = role.jobs[String(shard.shard)]
@@ -1697,13 +1725,22 @@ function submitAvailable(run: RunContext, gates: readonly ReleaseGate[], ended: 
     const scripts = role.plan!.shards.find(entry => entry.shard === shard)!.scripts
     const timing = scripts.some(isTimingScript)
     if (timing && timingActive) continue
+    if (timing) {
+      const jobs = otherExclusiveJobs(run.options.jobsched, ownIds)
+      if (jobs.length) {
+        holds.push({ name: argv[argv.indexOf('--name') + 1], jobs })
+        continue
+      }
+    }
     version.firstSubmitAt ??= new Date().toISOString()
     const id = submitShard(argv)
     role.jobs[String(shard)] = id
+    ownIds.add(id)
     if (timing) timingActive = true
     run.save()
     say(`submitted ${argv[argv.indexOf('--name') + 1]}: ${id} (${argv.slice(argv.indexOf('--') + 1).length} scripts)`)
   }
+  return holds
 }
 
 /** Refuses a plan whose timeouts jobsched would refuse. */
@@ -1963,12 +2000,13 @@ function runReleases(run: RunContext, gates: readonly ReleaseGate[]): void {
   for (;;) {
     submitAvailable(run, gates, ended)
     for (const gate of gates) advance(run, gate, ended)
-    submitAvailable(run, gates, ended)
-    const pending = gates.flatMap((gate) => pendingJobs(gate, ended))
+    const holds = submitAvailable(run, gates, ended)
+    const pending = [...new Set([...gates.flatMap((gate) => pendingJobs(gate, ended)), ...holds.flatMap(hold => hold.jobs.map(job => job.id))])]
     if (pending.length === 0) {
       if (gates.every((gate) => gate.outcome !== null)) return
       throw new Error('ad-gate: a release is unjudged with no job to wait on')
     }
+    if (holds.length) say(`holding ${holds.map(hold => `${hold.name} for bot's live exclusive jobs: ${hold.jobs.map(job => `${job.id} ${job.name} ${job.state}`).join(', ')}`).join('; ')}`)
     for (const id of waitOnce(run.options.jobsched, pending)) ended.add(id)
   }
 }
@@ -1979,7 +2017,7 @@ function printDryRun(run: RunContext, gates: readonly ReleaseGate[]): void {
   say(`dry run: ${submissions.length} candidate submit command(s) across ${gates.length} release(s), longest first; nothing is submitted:`)
   for (const { argv } of submissions) process.stdout.write(`${argv.map(shellWord).join(' ')}\n`)
   const bursts = submissions.filter(({ argv }) => argv.slice(argv.indexOf('--') + 1).some(isTimingScript))
-  say(`exclusive timing/burst batches run one at a time across releases and candidate/reference roles (queued jobs included): ${bursts.map(({ argv }) => argv[argv.indexOf('--name') + 1]).join(', ') || 'none in this candidate plan'}`)
+  say(`exclusive timing/burst batches run one at a time across releases and candidate/reference roles (queued jobs included), and wait for the bot's other live exclusive jobs: ${bursts.map(({ argv }) => argv[argv.indexOf('--name') + 1]).join(', ') || 'none in this candidate plan'}`)
   say(`the reference ${run.referenceTag} runs only for candidate failures: just those scripts and their prerequisites, sharded the same way`)
 }
 

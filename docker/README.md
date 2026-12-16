@@ -3120,6 +3120,8 @@ The main driver never uses SSH. The operator command uses plain
 archive to a new run directory. `--resume` on the operator command only
 collects that existing run; it never launches it again. A host-key/bastion
 failure is FAIL. Neither command changes known_hosts.
+The evidence copy uses `scp -p` so the file modes covered by the export hash
+survive any local scp protocol and umask.
 
 For local planning or transfer exceptions, the operator's
 `SCHED-LANES-COLLAB1 FAIL` line and, when writable, `collab1-failure.json`

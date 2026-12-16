@@ -126,9 +126,12 @@ be gated with this kit. See
 - **The latest CSCB release only by default.** Repeat `--cscb-version` to
   gate several releases: ordinary candidate shards run concurrently as slots
   allow; available shards are submitted longest first across releases.
-- **One timing batch per release/role, one invocation-wide slot.** A queued
-  or running batch holds the slot until it ends, across candidate/reference
+- **One timing batch per release/role, one invocation-wide slot.** A queued,
+  building or running batch holds the slot until it ends, across candidate/reference
   roles and every release. `--resume` keeps saved job IDs and slot ownership.
+  Exclusive timing batches also wait for the bot's other live exclusive jobs,
+  including queued, building and unknown states, while ordinary shards keep
+  their concurrency.
   A default passing gate has one timing admission; R releases need at most
   R + F, with F ≤ R reference batches for failed timing work.
 
@@ -169,9 +172,10 @@ downloads every input, so give the Bash call a 10-minute `timeout`.
 - The commands follow `ad-gate: dry run: <n> candidate submit command(s)
   across <R> release(s), longest first; nothing is submitted:` (one line).
 - Check the `ad-gate: exclusive timing/burst batches run one at a time across releases and
-  candidate/reference roles (queued jobs included):` notice and its shard
+  candidate/reference roles (queued jobs included), and wait for the bot's other live exclusive jobs:` notice and its shard
   names (or `none in this candidate plan`). The printed submit commands
-  include later timing batches whose submission waits for the slot.
+  include later timing batches whose submission waits for the slot and the
+  bot's other live exclusive jobs.
 - Exit 0: clean. Exit 1: `ad-gate: CSCB <v> manifest problem:` lines name
   inputs that differ from the manifest or the tag; fix them before any real
   run. Exit 2 or 64: see [Exit codes](#exit-codes).
@@ -404,11 +408,16 @@ runs. Rerun with `--resume`, or in a new `--out` when an option must change.
 
 ### The scheduler
 
+Exclusive timing batches wait for the bot's other live exclusive jobs,
+including queued, building and unknown states. Ordinary shards keep moving;
+each wait names the blocking job IDs, names and states and the held batch.
+
 | Message | What to do |
 |---|---|
 | `jobsched list's output has no summary with active_slots_limit, active_slots_used and queued: give --shards N` | The slot counts are missing or invalid. Fix the scheduler's answer and rerun with `--resume`, or use a new `--out` with `--shards N` |
 | `jobsched list's output is not JSON: <reason>` or `jobsched list's output is not a JSON object` | Fix the scheduler's answer, then rerun with `--resume`; nothing has been submitted |
 | `jobsched list failed (exit <n>): <last line>` | Fix the command's failure, then rerun with `--resume`; nothing has been submitted |
+| `jobsched list unavailable or invalid; exclusive job not submitted; continue with the same options and --resume` | The list could not be read or validated at a timing submit, so the exclusive job was not submitted. Fix the scheduler's answer, then continue with the same options and `--resume`; already submitted shards are preserved |
 | `jobsched submit refused adg-<v>-<role>-s<k> (exit <n>): …` | Fix the scheduler's reason, then rerun with `--resume`; shards already submitted are kept |
 | `jobsched status <id> failed …`, `jobsched results <id> failed …` or `jobsched wait failed …` | Rerun with `--resume` once the scheduler answers |
 | `jobsched status <id>'s output is not JSON: …` (or `is not a JSON object`), the same for `jobsched results <id>'s output` and `jobsched wait's output`, `jobsched wait's output lists no jobs`, `jobsched status <id> gave no state` or `job <id>'s run.log <path> cannot be read: <reason>` | The driver could not read the scheduler's answer: rerun with `--resume`. If it repeats, report it with the scheduler's output |

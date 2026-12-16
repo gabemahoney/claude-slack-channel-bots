@@ -5870,6 +5870,14 @@ Heavy jobs stay non-exclusive. `BURST_HOST_MUTEX` stays null because it
 cannot exclude other bots' jobs; exclusivity covers this scheduler's jobs,
 not unrelated processes or storage shared across hosts.
 
+Before every exclusive submit, both kits read `jobsched list --json` and
+wait for other live exclusive jobs of `horde_dev_claude_slack_channel_bots`,
+excluding their own saved job IDs. Only known terminal states release this
+guard; queued, building and unknown states hold it. Ordinary work continues,
+and the next scheduler wait includes the blocking IDs and logs their names,
+states and held batch. An unreadable or invalid list fails without the
+exclusive submit and leaves the run resumable with `--resume`.
+
 `sched-lanes.ts` verifies the archive, kit, contexts and plan before resume.
 It refuses old seventeen-burst-job run directories before status collection
 or report replacement; finish those with their original kit. Compatible
@@ -5883,7 +5891,9 @@ terminal build failures release the slot but fail the verdict.
 The AD gate separately merges all selected timing units into one exclusive
 5-CPU batch per release/role, test-1 first and ACK last. One invocation-wide
 slot spans candidate/reference roles and queued/saved jobs; ordinary shards
-retain their concurrency. Actual exclusivity and 5 CPUs are provenance
+retain their concurrency. Its exclusive batches also wait for the bot's other
+live exclusive jobs; every AD gate submit explicitly passes the bot name.
+Actual exclusivity and 5 CPUs are provenance
 requirements.
 
 Before timing submissions, `ad-gate.ts` hashes the complete regular archived

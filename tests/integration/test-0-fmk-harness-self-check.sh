@@ -2186,13 +2186,13 @@ fifo_stub() {
     exec {FIFO_FD}> "${fifo}"
 }
 
-# exact main-user receipt, with meaningful LFs retained.
+# Exact main-user receipts (default one), with meaningful LFs retained.
 stub_user_receipt_matches() {
-    jq -se --arg text "$2" '
+    jq -se --arg text "$2" --argjson count "${3:-1}" '
         [.[] | select(.type == "user")] as $users |
-        ($users | length) == 1 and $users[0].isSidechain == false and
-        $users[0].origin.kind == "human" and
-        $users[0].message.role == "user" and $users[0].message.content == $text
+        ($users | length) == $count and all($users[];
+            .isSidechain == false and .origin.kind == "human" and
+            .message.role == "user" and .message.content == $text)
     ' "$1" > /dev/null
 }
 
@@ -2226,15 +2226,85 @@ stub_direct_composer() {
     printf '\r' >&"${FIFO_FD}"
     wait_until 10 "${step}: CR did not write exactly one LF-preserving receipt" \
         stub_user_receipt_matches "${transcript}" "${text}"
+    # Both pause clears discard a draft; the following CR submits nothing.
+    local draft='discard this draft' expected=$(( ${#text} + 1 )) clear
+    for clear in $'\025' $'\003'; do
+        printf '%s%s\r' "${draft}" "${clear}" >&"${FIFO_FD}"
+        expected=$(( expected + ${#draft} + 2 ))
+        wait_until 10 "${step}: clear and CR bytes were not completely consumed" \
+            stub_input_consumed "${consumed}" "${expected}"
+        stub_user_receipt_matches "${transcript}" "${text}" \
+            || fail "${step}: draft clear or blank Enter wrote another user record"
+    done
+    # CSI-u arrives one byte at a time, as with the terminal's cat reader.
+    printf '%s\e[13u' "${text}" >&"${FIFO_FD}"
+    expected=$(( expected + ${#text} + 5 ))
+    wait_until 10 "${step}: CSI-u bytes were not completely consumed" \
+        stub_input_consumed "${consumed}" "${expected}"
+    stub_user_receipt_matches "${transcript}" "${text}" 2 \
+        || fail "${step}: CSI-u did not write exactly one receipt without escape bytes"
     # A blank Enter writes no second user record; the sentinel still ends it.
     printf '\r__CSCB_TEST_EXIT__\r' >&"${FIFO_FD}"
     wait "${FIFO_PID}" || rc=$?
     exec {FIFO_FD}>&-
     (( rc == 0 )) || fail "${step}: stub exited ${rc} on the sentinel"
-    stub_user_receipt_matches "${transcript}" "${text}" \
+    stub_user_receipt_matches "${transcript}" "${text}" 2 \
         || fail "${step}: blank Enter or sentinel wrote another user record"
     [[ "$(cat -- "${mark}.end")" == "${FIFO_PID}" ]] \
         || fail "${step}: sentinel did not fire exactly one SessionEnd from the worker"
+}
+
+# A real tty exercises stty/ISIG, which the FIFO checks cannot reach.
+# AD <= 0.20 sends C-u, /exit, CR; AD >= 0.21 sends C-c, /exit, CSI-u Enter.
+leg_stub_tty_pause() {
+    stub_tty_pause_case ad021 C-c csiu
+    stub_tty_pause_case ad020 C-u cr
+}
+
+stub_tty_pause_case() {
+    local name="stub-tty-$1" clear="$2" enter="$3" step="stub tty pause $1"
+    local dir mark session pane pid consumed status draft='half typed draft'
+    dir="$(make_workdir "${name}")"
+    mark="${SCENARIO_ROOT}/${name}-mark"
+    status="${SCENARIO_ROOT}/${name}.status"
+    session="${SCENARIO_TAG}_${name}"
+    stub_mode "${dir}" "${STUB_MODE_EXIT_ON_PAUSE}"
+    # The shell records the child's exact exit code because tmux 3.4 can
+    # leave pane_dead_status empty. Hook records identify the stub itself.
+    "${SCENARIO_REAL_TMUX}" new-session -d -s "${session}" -c "${dir}" -- \
+        env -u AGENT_DIRECTOR_INSTANCE_ID -u CLAUDE_CONFIG_DIR \
+        bash -c '"$1" --settings "$2"; rc=$?; printf "%s\n" "$rc" > "$3"; exit "$rc"' \
+        bash "${SCENARIO_BIN}/claude" "$(linger_settings "${mark}")" "${status}" \
+        || fail "${step}: could not start tty stub"
+    pane="$("${SCENARIO_REAL_TMUX}" display-message -p -t "=${session}:" '#{pane_id}')" \
+        || fail "${step}: no pane"
+    "${SCENARIO_REAL_TMUX}" set-option -w -t "${pane}" remain-on-exit on
+    wait_until 10 "${step}: no SessionStart" test -s "${mark}.start"
+    pid="$(cat -- "${mark}.start")"
+    [[ "${pid}" =~ ^[0-9]+$ ]] || fail "${step}: SessionStart did not identify one stub PID"
+    track_pid "${pid}"
+    consumed="${SCENARIO_BIN}/stub-claude-input-consumed.${pid}"
+    : > "${consumed}"
+    "${SCENARIO_REAL_TMUX}" send-keys -t "${pane}" -l -- "${draft}"
+    wait_until 10 "${step}: draft was not consumed" stub_input_consumed "${consumed}" "${#draft}"
+    "${SCENARIO_REAL_TMUX}" send-keys -t "${pane}" "${clear}"
+    wait_until 10 "${step}: clear byte was not consumed" \
+        stub_input_consumed "${consumed}" "$(( ${#draft} + 1 ))"
+    pid_alive "${pid}" && [[ "$("${SCENARIO_REAL_TMUX}" display-message -p -t "${pane}" '#{pane_dead}')" == 0 ]] \
+        || fail "${step}: stub died after ${clear}"
+    [[ ! -e "${mark}.end" ]] || fail "${step}: clear fired SessionEnd"
+    "${SCENARIO_REAL_TMUX}" send-keys -t "${pane}" -l -- /exit
+    if [[ "${enter}" == csiu ]]; then
+        "${SCENARIO_REAL_TMUX}" send-keys -t "${pane}" -l -- $'\e[13u'
+    else
+        "${SCENARIO_REAL_TMUX}" send-keys -t "${pane}" Enter
+    fi
+    wait_until "${STUB_RELEASE_WAIT_S}" "${step}: /exit did not exit" test -s "${status}"
+    [[ "$(cat -- "${status}")" == 0 ]] || fail "${step}: stub did not exit 0"
+    wait_until "${STUB_RELEASE_WAIT_S}" "${step}: stub PID still alive" _scenario_pid_gone "${pid}"
+    [[ "$(cat -- "${mark}.end")" == "${pid}" ]] \
+        || fail "${step}: expected exactly one SessionEnd from stub PID ${pid}"
+    "${SCENARIO_REAL_TMUX}" kill-session -t "=${session}" || fail "${step}: could not remove dead pane"
 }
 
 # linger_settings <mark>: --settings JSON whose SessionStart and SessionEnd
@@ -2344,8 +2414,9 @@ stub_direct_linger() {
 # stub_direct_exit_on_pause <step>: the stub run on a FIFO (`fifo_stub`) with
 # hooks from `linger_settings`, in a directory selected for `exit-on-pause`.
 # After report-in (SessionStart once, from the stub's own process), a C-u and
-# `/exit` line, as `pause` types it, fires SessionEnd once from the stub's own
-# process and the stub exits 0 within STUB_RELEASE_WAIT_S, writing no
+# `/exit` line (AD <= 0.20; the tty leg also checks AD >= 0.21), fires
+# SessionEnd once from the stub's own process and the stub exits 0 within
+# STUB_RELEASE_WAIT_S, writing no
 # lingering marker.
 stub_direct_exit_on_pause() {
     local step="$1" dir mark rc=0 name=stub-exit-on-pause marker
@@ -4494,6 +4565,7 @@ LEGS=(
     slack_stub_record
     harness_include_finished
     stub_direct
+    stub_tty_pause
     stub_helpers
     reconnect_contract
     repoint_refusals
