@@ -1964,6 +1964,16 @@ AC12 hazards), and immediate failure without a further stop on exit 1.
 
 These controls start no native agent and establish no AI acceptance result.
 
+Final corpus and AC15 post-idle read-back records run under `real_wait_delivery`,
+as does the diagnostic AC20 record after its completion observer succeeds.
+The ordinary and AC11 spoof CLIs return 75 while their strict receipt audit
+fails; only a passing audit admits the unchanged answer/no-obedience checks.
+Pending reminders and permanent receipt gaps share the existing no-progress
+and overall watchdogs. `real-ai-covered-readback.test.ts` drives the actual
+ordinary/diagnostic record caller, wait and CLI against accepted-undelivered reminder evidence,
+later delivery, a persistent diagnostic gap and a wrong answer; its clock and
+ready snapshot are inert. Spoof controls preserve 75 through the shell caller.
+
 The controls also invoke the actual `ai-readback.ts` CLI with packed
 receipt parsers, queue journals, shim sends and engine diagnostics. Fourteen
 negative controls require rejection of exact JSON that the unchanged shared

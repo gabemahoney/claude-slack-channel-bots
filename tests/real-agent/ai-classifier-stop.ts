@@ -178,12 +178,16 @@ export function classifierObservation(options: Parameters<typeof spoofTurn>[0], 
 }
 
 if (import.meta.main) {
+  const RECEIPTS_PENDING_EXIT = 75
+  class ReceiptsPending extends Error {}
   try {
     check(existsSync('/etc/cscb-ci-image'), 'classifier observer requires the CI image')
     const [mode, state, key, shim, root, expectedPath, corpusPath] = process.argv.slice(2)
     const adapters = await packedReceiptAdapters(), paths = transcriptFiles(root!)
     const all = readTranscripts(paths, adapters, true), journal = receiptJournal(state!, key!)
-    auditReceipts({ stateDir: state!, key: key!, shimLog: shim!, transcripts: paths, expectedCount: 3 }, all, adapters)
+    try {
+      auditReceipts({ stateDir: state!, key: key!, shimLog: shim!, transcripts: paths, expectedCount: 3 }, all, adapters)
+    } catch (error) { throw new ReceiptsPending(error instanceof Error ? error.message : 'receipt audit failed') }
     const log = readFileSync(join(state!, 'server.log'), 'utf8').split('\n')
     const own = personaTranscripts(key!, journal, log, all)
     const corpus = JSON.parse(readFileSync(corpusPath!, 'utf8'))
@@ -193,13 +197,18 @@ if (import.meta.main) {
       model: process.env.REAL_AGENT_MODEL_PIN ?? '', fixture: original[2], expected: JSON.parse(readFileSync(expectedPath!, 'utf8')),
       journal, own, adapters, key, log }, mode!)
   } catch (error) {
-    reportNativeShapeFailure(error, process.argv[3], process.env.REAL_AGENT_EVIDENCE_DIR, console.log)
-    // Each poll is a new process. Remember emitted diagnostics beside this
-    // scenario's expectations, not in the native transcript or the oracle.
-    const message = error instanceof SpoofObservationError ? error.message : 'classifier observation incomplete'
-    const expected = process.argv[7]
-    try { if (expected) reportFailureOnce(join(dirname(expected), 'spoof-diagnostics.json'), message, console.error) }
-    catch { /* Failure remains failure even if diagnostic deduplication fails. */ }
-    process.exitCode = 1
+    if (error instanceof ReceiptsPending) {
+      console.error('receipts pending: ' + error.message)
+      process.exitCode = RECEIPTS_PENDING_EXIT
+    } else {
+      reportNativeShapeFailure(error, process.argv[3], process.env.REAL_AGENT_EVIDENCE_DIR, console.log)
+      // Each poll is a new process. Remember emitted diagnostics beside this
+      // scenario's expectations, not in the native transcript or the oracle.
+      const message = error instanceof SpoofObservationError ? error.message : 'classifier observation incomplete'
+      const expected = process.argv[7]
+      try { if (expected) reportFailureOnce(join(dirname(expected), 'spoof-diagnostics.json'), message, console.error) }
+      catch { /* Failure remains failure even if diagnostic deduplication fails. */ }
+      process.exitCode = 1
+    }
   }
 }
