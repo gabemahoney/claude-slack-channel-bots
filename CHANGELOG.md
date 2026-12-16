@@ -24,7 +24,11 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
 
 - Development only: the current `cscb-ci-base:v16` combines the published agent-director runtime/client `0.21.1` pins with bounded Ubuntu apt fail-over through `docker/ubuntu-apt-install.sh`; scheduler lane/heavy/Collab1 and AD gate contexts use the same helper. The TLA job image remains unchanged (follow-up b.4ix). See [the helper and bounds](docker/README.md#bounded-ubuntu-apt-builds) (b.jjf).
 
-- The bundled client and CI runtime move from 0.20.0 to published `agent-director@0.21.1` (commit `d5a80380`); the serving floor stays 0.20.0. The CI base is `cscb-ci-base:v16`. Rebuild it with `scripts/ci-base-build.sh` before running CI. See [the pinned-release check](docker/README.md#pinned-agent-director-release-check).
+- **Claude and Codex personas are supported.** Codex `0.166.0` is the Supported Codex Version; agent-director 0.20.0 or later (release candidates included) is required for every serving host.
+
+  The bundled client and CI runtime move from 0.20.0 to published `agent-director@0.21.1` (commit `d5a80380`), independently of that serving floor. See [configuration](docs/configuration.md#personas-configjson), [Running a Codex persona](docs/bots.md#running-a-codex-persona) and the [coordinated installation](docs/migration.md#upgrading-to-per-bot-agent-delivery).
+
+  The CI base is `cscb-ci-base:v16`. Rebuild it with `scripts/ci-base-build.sh` before running CI. See [the pinned-release check](docker/README.md#pinned-agent-director-release-check).
 
 - Agent Delivery and `busy_send_timing` are Claude-only: Codex uses typed delivery and omits both keys. Boot installs three templates without `agent_args`; confirmed apply never refreshes them.
 

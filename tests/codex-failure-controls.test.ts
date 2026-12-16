@@ -24,7 +24,7 @@ import {
   ErrRelayModeOff, ErrRelayFallenBack, ErrPaneChanged, ErrPaneAnswerInProgress,
   ErrClaimTooSoon, ErrDialogMaybeOpen, ErrCodexTurnErrored, ErrInvalidDecision,
   ErrNoOpenPermissionRequest, ErrAlreadyDecided, ErrPermissionRequestNotFound, ErrAmbiguousRequest,
-  ErrStoreBusy, ErrMissingRequestToken, ErrInvalidFlags, ErrTooManyIds,
+  ErrStoreBusy, ErrMissingRequestToken, ErrInvalidFlags, ErrInvalidNotes, ErrTooManyIds,
   ErrConfigMalformed, ErrStoreOpen, ErrSchemaMismatch, ErrSchemaMigrationRequired,
   ErrOldLayout, ErrUnknownVerb, ErrJSONMarshal, ErrTrailWrite,
   ErrInternal, ErrRowChanged, ErrTemplateUnreadable,
@@ -57,7 +57,7 @@ const transport = {
   ErrRelayModeOff, ErrRelayFallenBack, ErrPaneChanged, ErrPaneAnswerInProgress,
   ErrClaimTooSoon, ErrDialogMaybeOpen, ErrCodexTurnErrored, ErrInvalidDecision,
   ErrNoOpenPermissionRequest, ErrAlreadyDecided, ErrPermissionRequestNotFound, ErrAmbiguousRequest,
-  ErrStoreBusy, ErrMissingRequestToken, ErrInvalidFlags, ErrTooManyIds,
+  ErrStoreBusy, ErrMissingRequestToken, ErrInvalidFlags, ErrInvalidNotes, ErrTooManyIds,
   ErrConfigMalformed, ErrStoreOpen, ErrSchemaMismatch, ErrSchemaMigrationRequired,
   ErrOldLayout, ErrUnknownVerb, ErrJSONMarshal, ErrTrailWrite,
   ErrInternal, ErrRowChanged, ErrTemplateUnreadable,
@@ -962,7 +962,7 @@ ErrSpawnNotPausable ErrPauseTimeout ErrListInvalidLabel ErrTemplateNameUnsafe Er
 ErrTemplateExists ErrTemplateAgentMissing ErrProbeUnsupported ErrSpawnNotResumable ErrNoSessionId ErrJsonlMissing ErrJsonlNeverWritten
 ErrRelayModeOff ErrRelayFallenBack ErrPaneChanged ErrPaneAnswerInProgress ErrClaimTooSoon ErrDialogMaybeOpen ErrCodexTurnErrored
 ErrInvalidDecision ErrNoOpenPermissionRequest ErrAlreadyDecided ErrPermissionRequestNotFound ErrAmbiguousRequest ErrStoreBusy
-ErrMissingRequestToken ErrInvalidFlags ErrTooManyIds ErrConfigMalformed ErrStoreOpen ErrSchemaMismatch ErrSchemaMigrationRequired
+ErrMissingRequestToken ErrInvalidFlags ErrInvalidNotes ErrTooManyIds ErrConfigMalformed ErrStoreOpen ErrSchemaMismatch ErrSchemaMigrationRequired
 ErrOldLayout ErrUnknownVerb ErrJSONMarshal ErrTrailWrite ErrInternal ErrRowChanged ErrTemplateUnreadable`.split(/\s+/)
 function adError(name: string): unknown {
   if (name === 'base-impostor') return Object.assign(new transport.AgentDirectorError('get', 'ErrStoreBusy', wrongValue), { name: 'ErrStoreBusy' })

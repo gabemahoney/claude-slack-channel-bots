@@ -1,6 +1,6 @@
 # Claude Slack Channel Bots
 
-A single HTTP MCP server connects Slack apps to Claude personas. Each persona has its own Slack app and identity, Claude Code instance and working directory. With `dm.enabled: true`, it can also receive direct messages.
+A single HTTP MCP server connects Slack apps to personas running on Claude Code or Codex. Each persona has its own Slack app and identity, Agent instance and working directory. With `dm.enabled: true`, it can also receive direct messages.
 
 Each persona has a saved delivery choice for each channel; in both modes, its non-off applied channel choices determine listening. Each persona's tool calls act as that persona: in strict mode only in its configured non-off channels, in open mode in any channel ID it names, where the call goes to Slack, which decides. See [Channel modes](docs/channel-modes.md) and [Configuration](docs/configuration.md).
 
@@ -51,7 +51,8 @@ Install [Bun](https://bun.sh) and check [Prerequisites](#prerequisites) first. E
 ## Prerequisites
 
 - [Bun](https://bun.sh) `>= 1.0.21` (agent-director minimum)
-- [Claude Code](https://claude.ai/code) 2.1.280 or later for the workers, installed and authenticated: CSCB's supported minimum and the version the fleet runs. The `claude` on the workers' `PATH` must be Claude Code's native binary or a wrapper that `exec`s it. See [Troubleshooting](docs/troubleshooting.md#troubleshooting) for launches that stay `pending`.
+- [Claude Code](https://claude.ai/code) 2.1.280 or later for the workers that run Claude personas, installed and authenticated: CSCB's supported minimum and the version the fleet runs. The `claude` on the workers' `PATH` must be Claude Code's native binary or a wrapper that `exec`s it. See [Troubleshooting](docs/troubleshooting.md#troubleshooting) for launches that stay `pending`.
+- Codex `0.166.0` is the Supported Codex Version for Codex workers, installed and authenticated. See [Running a Codex persona](docs/bots.md#running-a-codex-persona) for its Agent Folder and policies.
 - [`agent-director`](https://github.com/gabemahoney/agent-director) 0.20.0 or later (release candidates 0.20.0-rc.N included), **installed system-wide**, for server start and Bot Launches; the bundled client is `agent-director@0.21.1`. Follow [Upgrading to per-Bot Agent Delivery](docs/migration.md#upgrading-to-per-bot-agent-delivery) for the current pair and [Downgrading to an earlier release](docs/migration.md#downgrading-to-an-earlier-release) for its way back. Only hosts needing 0.18.x schema preparation also use [Upgrading from 0.18.x](docs/migration.md#upgrading-from-018x). Check with `bun run install-check`; a pass with a note still refuses server start. See [Checking your agent-director install](docs/agent-director.md#checking-your-agent-director-install).
 - [tmux](https://github.com/tmux/tmux) 3.2 or later, with `remain-on-exit` off. agent-director runs it; CSCB starts no tmux process. agent-director does not depend on tmux's `base-index` or `pane-base-index`, so their values don't matter.
 - Slack workspace admin access (to create and configure one Slack app per persona)
@@ -93,7 +94,7 @@ Consult [agent-director's documentation](https://github.com/gabemahoney/agent-di
 ```
 
 - `credentials_file` holds the persona's two Slack tokens. Write it with `claude-slack-channel-bots credentials planner` in your own terminal; it asks for the tokens and checks them with Slack.
-- `working_directory` must exist; the persona's Claude instance runs there.
+- `working_directory` must exist; the persona's selected Agent runs there.
 - `agent_delivery` is required on every Claude persona: choose `"typed"` or `"busy_send"`, with no default. Codex omits both `agent_delivery` and `busy_send_timing`. See [Agent Delivery](docs/configuration.md#personas-configjson) for their meanings.
 - `channels` is the shared list in both modes, each entry choosing `off`, `mentions`, `all` or `thread_hybrid`; see [Delivery values in both modes](docs/channel-modes.md#delivery-values-in-both-modes) for their meaning. Invite the persona's Slack app to each channel it should serve.
 - `permission_prompts` is where the persona's permission prompts and notices go: one of its channels, or `"dm"` with a `dm` section.
@@ -116,7 +117,7 @@ Replace the channel ID and paths with your own. [Configuration](docs/configurati
 
 [CLI Reference](docs/cli.md) has every option, output and exit code.
 
-Talk to a persona in its channels or, when its `dm.enabled` is `true`, by direct message. When its Claude instance needs a tool approved, an **Allow** / **Deny** prompt is posted to its destination, its `permission_prompts` (see [Permission Relay](docs/bots.md#permission-relay)).
+Talk to a persona in its channels or, when its `dm.enabled` is `true`, by direct message. When its Agent needs a tool approved, an **Allow** / **Deny** prompt is posted to its destination, its `permission_prompts` (see [Permission Relay](docs/bots.md#permission-relay)).
 
 CSCB durably queues accepted messages for ordered, at-least-once delivery; an unconfirmed item may appear again. The bot answers with `reply`. See [How a persona receives messages](docs/bots.md#how-a-persona-receives-messages) for Typed and Busy Send delivery, and [delivery recovery](docs/troubleshooting.md#troubleshooting) for retained input.
 

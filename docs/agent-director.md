@@ -1,6 +1,10 @@
 # agent-director
 
-CSCB requires agent-director CLI 0.20.0 or later (0.20.0-rc.N included) for server start and Bot Launches, even with only Claude Bots; its exact client pin remains `agent-director@0.21.1`. Install the compatible pair through [Upgrading to per-Bot Agent Delivery](migration.md#upgrading-to-per-bot-agent-delivery). Covered busy-send instances have additional compatibility limits below. Claude workers require Claude Code 2.1.280 or later.
+CSCB requires agent-director CLI 0.20.0 or later (0.20.0-rc.N included) for server start and Bot Launches, even with only Claude Bots; its exact bundled client pin is `agent-director@0.21.1`. Install the compatible pair through [Upgrading to per-Bot Agent Delivery](migration.md#upgrading-to-per-bot-agent-delivery).
+
+Covered busy-send instances have additional compatibility limits below. Claude workers require Claude Code 2.1.280 or later.
+
+Codex `0.166.0` is the Supported Codex Version; later agent-director-qualified versions are not automatically supported. Codex uses Typed delivery; see [Running a Codex persona](bots.md#running-a-codex-persona) for its Agent Folder and policies.
 
 CSCB runs every bot through [agent-director](https://github.com/gabemahoney/agent-director), installed system-wide. This page covers checking that install, the `install-cscb` skill that walks you through a failed check, and the agent-director settings CSCB reads.
 
@@ -19,7 +23,7 @@ With a matching busy-send client and agent-director 0.19.0 or later (release can
 
 See [Troubleshooting](troubleshooting.md#troubleshooting) for recovery symptoms and [the debug skill](../skills/debug-slack-channel-bots/SKILL.md#a-personas-instance-runs-but-isnt-connected) for refusal notices, disabled reconnects and their remedies. The debug skill also explains [startup outcomes](../skills/debug-slack-channel-bots/SKILL.md#symptom-reading-the-start-summary) and [covered delivery holds](../skills/debug-slack-channel-bots/SKILL.md#covered-delivery-is-held-or-unconfirmed).
 
-Once a release with the new queue record kinds (`submitted` and `submission-blocked`) has run, going back to an older CSCB is unsupported. There is no queue migration or replay command.
+After `submitted` and `submission-blocked` records have been used, downgrading to a CSCB release that cannot read the current queue format is unsupported, even after draining. There is no queue migration or replay workaround. See [Downgrading to an earlier release](migration.md#downgrading-to-an-earlier-release) for compatible targets and the procedure.
 
 A refused Bot keeps its identity and durable state and receives no persona-specific service reads. See [the start summary](../skills/debug-slack-channel-bots/SKILL.md#symptom-reading-the-start-summary) and [Agent Delivery refusal](../skills/debug-slack-channel-bots/SKILL.md#persona-agent-refused); separately authorized teardown and old-life cleanup remain distinct.
 

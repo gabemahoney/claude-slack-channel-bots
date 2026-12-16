@@ -10043,14 +10043,17 @@ const README_DEO_ROWS: readonly DocRow[] = [
     ci("log rotation can discard a channel's only audit line"),
     ci('After a restart, the first event from each channel a persona hears in open mode logs its line again'),
   ]],
+['introduction: both supported Agents', readmeIntroduction, [
+    ci('personas running on Claude Code or Codex'),
+  ]],
 ['introduction: a persona has its own identity and worker', readmeIntroduction, [
-    ci('Each persona has its own Slack app and identity'), ci('Claude Code instance'), ci('working directory'),
+    ci('Each persona has its own Slack app and identity'), ci('Agent instance'), ci('working directory'),
   ]],
 ['introduction: direct messages require enabled DMs', readmeIntroduction, [
     ci(`With ${code(`${DM_ENABLED}: true`)}, it can also receive direct messages`),
   ]],
 ['introduction: persona definition and conditional DMs precede channel choices', readmeIntroduction, [
-    /own Slack app and identity.*?Claude Code instance.*?working directory.*?With `dm\.enabled: true`, it can also receive direct messages.*?saved delivery choice/is,
+    /own Slack app and identity.*?Agent instance.*?working directory.*?With `dm\.enabled: true`, it can also receive direct messages.*?saved delivery choice/is,
   ]],
 ['introduction: useful Configuration and Channel modes navigation', readmeIntroduction, [
     `[Configuration](${CONFIGURATION_DOC})`, `[Channel modes](${CHANNEL_MODES_DOC})`,
@@ -10655,7 +10658,7 @@ describe('the README describes both channel modes', () => {
 
     test.each([
       ['a persona has its own identity and worker', 'own Slack app and identity', 'shared Slack app and identity'],
-      ['a persona has its own identity and worker', 'Claude Code instance', 'shared terminal'],
+      ['a persona has its own identity and worker', 'Agent instance', 'shared terminal'],
       ['a persona has its own identity and worker', 'working directory', 'workspace label'],
       ['direct messages require enabled DMs', 'With `dm.enabled: true`,', 'With `dm.enabled: false`,'],
       ['direct messages require enabled DMs', 'With `dm.enabled: true`, it can also', 'It can always'],
@@ -10674,8 +10677,24 @@ describe('the README describes both channel modes', () => {
       }
     })
 
+    test.each(['Claude Code', 'Codex'])('self-check: introduction rejects a %s-only introduction', (agent) => {
+      const row = README_DEO_ROWS.find(([name]) => name === 'introduction: both supported Agents')
+      if (row === undefined) throw new Error('no introduction supported Agents row')
+      const [, passage, required] = row
+      for (const text of [readme(), wrappedIntroduction(readme())]) {
+        expect(docRowProblems(passage, required, text)).toEqual([])
+        const edited = text.replace(rawLiteral('Claude Code or Codex'), () => agent)
+        expect(passage(edited)).not.toBe(passage(text))
+        expect(docRowProblems(passage, required, edited)).toEqual([`lacks ${String(resolveItem(required[0]!))}`])
+        // All persona, DM and channel facts remain: only Agent support was lost.
+        for (const [, otherPassage, otherRequired] of README_DEO_ROWS.filter(([name]) => name.startsWith('introduction:') && name !== row[0])) {
+          expect(docRowProblems(otherPassage, otherRequired, edited)).toEqual([])
+        }
+      }
+    })
+
     test.each([
-      'Each persona has its own Slack app and identity, Claude Code instance and working directory.',
+      'Each persona has its own Slack app and identity, Agent instance and working directory.',
       'With `dm.enabled: true`, it can also receive direct messages.',
     ])('self-check: introduction rejects "%s" moved after channel choices', (sentence) => {
       const row = README_DEO_ROWS.find(([name]) => name === 'introduction: persona definition and conditional DMs precede channel choices')
