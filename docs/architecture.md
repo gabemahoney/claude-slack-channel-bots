@@ -4467,7 +4467,9 @@ Other latch kinds retain their re-check rules; the persona's teardown or a serve
 
 The sequence:
 
-1. Flips the `shuttingDown` flag (idempotent guard: a second call while one runs is a no-op, so a signal during a re-check stop's shutdown keeps exit code 1). For signals only, calls `settleForShutdown()` synchronously to capture candidate admission and the shared deadline before cancellation erases bring-up outcomes or holds; the workers yield before any AD call. Refuses every pending session's mapping gate (`refuseAllPendingSessionMappings`); an initialization reaching its current-session check afterward refuses without promotion.
+1. Returns immediately if `shuttingDown` is already true, preserving the first call's exit code. For signals only, calls `settleForShutdown()` synchronously to capture candidate admission and the shared deadline before the flag makes personas ineligible or cancellation erases bring-up outcomes or holds. Immediately sets `shuttingDown = true` with no intervening await; candidate workers yield before any AD call, so the flag and all synchronous stops precede their AD work.
+
+   Refuses every pending session's mapping gate (`refuseAllPendingSessionMappings`); an initialization reaching its current-session check afterward refuses without promotion.
 2. Calls `stopPermissionPoller()` to stop the tick.
 3. Stops health/version/reload/cron work, live-row sequences, restart/retry/latch timers and notice episodes, cancels bring-up and destination retries, and stops keep-alive timers. The current latch service's `stopAll({ allowShutdownDelivery: true })` quiesces own-row reads for signals; other stops fully close them. Log the shutdown reason.
 4. Awaits the candidate-only settle after those synchronous stops, while MCP, Slack connections, delivery clients and queue remain available. Then fully closes own-row reads.

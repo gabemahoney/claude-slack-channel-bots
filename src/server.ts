@@ -1693,12 +1693,13 @@ let cronScheduler: CronScheduler | null = null
 
 async function shutdown(reason: string, exitCode = 0): Promise<void> {
   if (shuttingDown) return
-  shuttingDown = true
-  // Freeze candidate admission before cancellation erases bring-up outcomes
-  // and holds. The engine yields before any AD call; all synchronous stops
+  // Freeze candidate admission before the shutdown flag makes personas
+  // ineligible or cancellation erases bring-up outcomes and holds.
+  // The engine yields before any AD call; all synchronous stops
   // below complete before its candidate-only continuation can run.
   const deliverySettling = reason === 'received SIGTERM' || reason === 'received SIGINT'
     ? deliveryEngines?.settleForShutdown() : undefined
+  shuttingDown = true
   refuseAllPendingSessionMappings()
   // No new message read or intake from here; an intake already started is
   // awaited below, before preparation and the queue stop.

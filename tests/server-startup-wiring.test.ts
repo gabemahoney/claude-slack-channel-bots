@@ -115,6 +115,7 @@ import { makeEngineHarness, type EngineHarness } from './test-helpers/delivery-e
 import { inputBinding, makeInputHoldFixture } from './test-helpers/ad-input-holds.ts'
 import { buildAdInputHoldNotice } from '../src/ad-input-notices.ts'
 import { createDeliveryLifecycle } from '../src/delivery-engine.ts'
+import { buildTypedShutdownEntryLine } from '../src/delivery-shutdown.ts'
 import type { DeliveryEngineDeps } from '../src/delivery-engine.ts'
 import { makeDeliveryNoticeHarness } from './test-helpers/delivery-notices.ts'
 import { deliveredRecord, heldSlackInput, injectedInput, memoryHold, makeQueue, queuePath, reactionInput, readQueue, refusedRecord, sentRecord, slackInput } from './test-helpers/delivery-queue.ts'
@@ -344,12 +345,21 @@ test.each(['SIGTERM', 'SIGINT'])('b.63q %s shutdown awaits draft settling before
 })
 
 describe('b.63q signal-entry admission through the real bring-up controller', () => {
-  const modes = ['SIGTERM', 'SIGINT', 'not up at entry', 'InvalidFlags held', 'kill-failure held', 'live-row held', 'MCP disconnect', 'Slack disconnect', 'runtime refusal', 'cancelled retry'] as const
-  test.each([...modes])('%s retains only entry admission and live connection guards', async mode => {
+  const guards = ['not up at entry', 'refused at entry', 'removed at entry', 'latched at entry', 'InvalidFlags held', 'kill-failure held', 'live-row held', 'MCP disconnect', 'Slack disconnect', 'runtime refusal', 'cancelled retry'] as const
+  const phases = ['text-to-Enter gap', 'Enter deferred to receipt'] as const
+  const matrix = (['SIGTERM', 'SIGINT'] as const).flatMap(signal =>
+    (['claude', 'codex'] as const).flatMap(agent => phases.flatMap(phase =>
+      (['waiting', 'working through deadline'] as const).map(mode => ({ signal, agent, phase, mode })))))
+  const cases = [...matrix, ...guards.flatMap(mode => {
+    const agents = ['MCP disconnect', 'Slack disconnect', 'runtime refusal', 'cancelled retry'].includes(mode)
+      ? ['claude'] as const : ['claude', 'codex'] as const
+    return agents.map(agent => ({ signal: 'SIGTERM' as const, agent, phase: phases[1], mode }))
+  })]
+  test.each(cases)('$signal $agent $phase: $mode retains entry admission and live guards', async ({ signal, agent, phase, mode }) => {
     let wiring!: ReturnType<typeof shutdownWiring>, h!: EngineHarness
     let signalEntered = false, synchronousStopsDone = false, revivedUp = false, retryGoes = true
     let held: 'InvalidFlags held' | 'kill-failure held' | 'live-row held' | undefined
-    const trace: string[] = [], late = Promise.withResolvers<void>()
+    const trace: string[] = [], shutdownInfo: string[] = [], readStates: string[] = [], late = Promise.withResolvers<void>()
     let heldRead = false, settlingCalls = 0
     const firstShutdownCall = () => {
       expect(synchronousStopsDone).toBe(true)
@@ -358,7 +368,8 @@ describe('b.63q signal-entry admission through the real bring-up controller', ()
       expect(conn.clientFor('alpha')).toBeDefined()
       expect(h.p().connected).toBe(true)
     }
-    h = await makeEngineHarness({ keys: ['alpha', 'empty'], appendComposerText: true,
+    h = await makeEngineHarness({ keys: ['alpha', 'empty'], appendComposerText: true, configuredAgent: agent, row: { agent },
+      onShutdownInfo: line => shutdownInfo.push(line),
       isUp: key => wiring.inputs.isUp(key), isUpForShutdown: key => wiring.inputs.isUpForShutdown!(key),
       isServingForShutdown: key => wiring.inputs.isServingForShutdown!(key),
       isHeld: key => wiring.inputs.isHeld(key),
@@ -369,6 +380,8 @@ describe('b.63q signal-entry admission through the real bring-up controller', ()
           firstShutdownCall()
           if (verb !== 'get' && verb !== 'send-keys') throw new Error('unexpected shutdown AD verb')
           trace.push(verb)
+          if (verb === 'get') readStates.push(h.p().row.state)
+          else expect(readStates.at(-1)).toBe('waiting')
         }
         const result = await run(client)
         if (signalEntered && verb === 'get' && (mode === 'MCP disconnect' || mode === 'Slack disconnect')) {
@@ -377,13 +390,16 @@ describe('b.63q signal-entry admission through the real bring-up controller', ()
         return result
       },
     })
-    const conn = makeConnectionHarness([{ name: 'alpha' }], h.root, { files: true })
+    const conn = makeConnectionHarness([{ name: 'alpha', agent }], h.root, { files: true })
+    let applied: readonly PersonaConfig['personas'][number][] = conn.personas
     const controller = createPersonaBringUpController({ connections: conn.manager, clock: conn.clock, dryRun: false,
-      checkConfigDir: () => ({ ok: true }), appliedPersonas: () => conn.personas,
+      checkConfigDir: () => ({ ok: true }), appliedPersonas: () => applied,
+      isShuttingDown: () => wiring.isShuttingDown(),
       launch: async () => {}, log: line => conn.lines.push(line),
     })
     const up = createPersonaUpPredicate(conn.manager, {
-      isUp: key => revivedUp || controller.isUp(key), isApplied: key => controller.isApplied(key), isEligible: key => controller.isEligible(key),
+      isUp: key => revivedUp || controller.isUp(key), isApplied: key => controller.isApplied(key),
+      isEligible: key => applied.some(p => p.key === key && isSupportedPersona(p)),
     })
     const clearHold = (kind: typeof held) => { if (held === kind) held = undefined }
     wiring = shutdownWiring({
@@ -396,7 +412,15 @@ describe('b.63q signal-entry admission through the real bring-up controller', ()
       personaEpisodes: { close: () => clearHold('kill-failure held') },
       liveRowSequences: { async close() { clearHold('live-row held') } },
       bringUps: { cancelAll() { controller.cancelAll(); trace.push('bring-ups-cancelled') } },
-      stopAllKeepAliveTimers() { synchronousStopsDone = true; trace.push('synchronous-stops-done'); if (mode === 'not up at entry') revivedUp = true },
+      stopAllKeepAliveTimers() {
+        synchronousStopsDone = true; trace.push('synchronous-stops-done')
+        // Cancellation removes holds and can expose replacement state. None
+        // of that may admit a draft excluded at signal entry.
+        if (mode === 'not up at entry' || mode === 'refused at entry' || mode === 'removed at entry') {
+          applied = conn.personas; revivedUp = true
+        }
+        h.p().latched = false
+      },
       closeOwnRowReads: () => { trace.push('own-row-close') },
       deliveryEngines: { ...h.engine,
         settleForShutdown: () => { settlingCalls++; return h.engine.settleForShutdown() },
@@ -412,13 +436,17 @@ describe('b.63q signal-entry admission through the real bring-up controller', ()
       await h.tick(); await h.tick('empty')
       expect(h.textCalls().map(c => c.params.text)).toEqual(['signal draft\n  exact final line'])
       h.p().row.state = 'working'; h.p().autoReceipt = false
-      await h.clock.advance(ENTER_DELAY_MS)
-      expect(h.engine.snapshot('alpha')?.e.phase).toBe('receipt')
+      if (phase === 'Enter deferred to receipt') await h.clock.advance(ENTER_DELAY_MS)
+      expect(h.engine.snapshot('alpha')?.e.phase).toBe(phase === 'Enter deferred to receipt' ? 'receipt' : 'enter')
       if (mode === 'not up at entry') { controller.cancel('alpha'); expect(up('alpha')).toBe(false) }
+      if (mode === 'refused at entry') applied = conn.personas.map(p => refusePersona(p))
+      if (mode === 'removed at entry') applied = []
+      if (mode === 'refused at entry' || mode === 'removed at entry') expect(up('alpha')).toBe(false)
+      if (mode === 'latched at entry') h.p().latched = true
       if (mode === 'InvalidFlags held' || mode === 'kill-failure held' || mode === 'live-row held') held = mode
-      const offset = h.calls.length, emptyCalls = h.calls.filter(c => c.key === 'empty'), started = h.clock.now()
+      const offset = h.calls.length, emptyCalls = h.calls.filter(c => c.key === 'empty'), started = h.clock.now(), records = h.records()
       signalEntered = true
-      const reason = mode === 'runtime refusal' ? 'the runtime version re-check refused the agent-director binary (see startup-errors.log)' : `received ${mode === 'SIGINT' ? 'SIGINT' : 'SIGTERM'}`
+      const reason = mode === 'runtime refusal' ? 'the runtime version re-check refused the agent-director binary (see startup-errors.log)' : `received ${signal}`
       const exitCode = mode === 'runtime refusal' ? AD_VERSION_RECHECK_STOP_EXIT_CODE : 0
       const stopping = mode === 'cancelled retry'
         ? runWithOwnRowRecoveryScope('alpha', { owner: {}, goes: () => retryGoes }, () => wiring.run(reason, exitCode))
@@ -428,9 +456,12 @@ describe('b.63q signal-entry admission through the real bring-up controller', ()
       expect(trace).toEqual(['bring-ups-cancelled', 'synchronous-stops-done'])
       expect(h.calls).toHaveLength(offset)
       expect(controller.isUp('alpha')).toBe(false)
-      if (mode === 'not up at entry') expect(up('alpha')).toBe(true)
+      if (mode === 'not up at entry' || mode === 'refused at entry' || mode === 'removed at entry') expect(up('alpha')).toBe(true)
       else expect(up('alpha')).toBe(false)
       expect(held).toBeUndefined()
+      expect(h.p().latched).toBe(false)
+      const admitted = mode === 'waiting' || mode === 'working through deadline' || mode === 'MCP disconnect' || mode === 'Slack disconnect' || mode === 'cancelled retry'
+      expect(shutdownInfo).toEqual(mode === 'runtime refusal' ? [] : [buildTypedShutdownEntryLine(admitted ? 1 : 0)])
       await h.clock.flush()
       if (mode === 'MCP disconnect' || mode === 'Slack disconnect') {
         expect(heldRead).toBe(true)
@@ -438,22 +469,39 @@ describe('b.63q signal-entry admission through the real bring-up controller', ()
         else { await conn.manager.stop('alpha'); expect(conn.clientFor('alpha')).toBeUndefined() }
         late.resolve()
       }
-      h.p().row.state = 'waiting'
-      await h.clock.advance(DELIVERY_ROW_POLL_MS)
+      if (mode === 'working through deadline') {
+        await h.clock.advance(TYPED_SHUTDOWN_SETTLE_MS - 1)
+        expect(trace).not.toContain('exit:0')
+        expect(h.keyCalls()).toHaveLength(1)
+        await h.clock.advance(1)
+        expect(h.clock.now() - started).toBe(TYPED_SHUTDOWN_SETTLE_MS)
+      } else {
+        h.p().row.state = 'waiting'
+        await h.clock.advance(DELIVERY_ROW_POLL_MS)
+      }
       await stopping
-      const delivers = mode === 'SIGTERM' || mode === 'SIGINT' || mode === 'cancelled retry'
+      const delivers = mode === 'waiting' || mode === 'cancelled retry'
       expect(settlingCalls).toBe(mode === 'runtime refusal' ? 0 : 1)
       expect(h.keyCalls().map(c => c.params.text ?? c.params.key)).toEqual(delivers ? ['signal draft\n  exact final line', 'Enter'] : ['signal draft\n  exact final line'])
       expect(h.calls.filter(c => c.key === 'empty')).toEqual(emptyCalls)
       if (delivers) {
-        expect(h.calls.slice(offset).map(c => c.verb)).toEqual(['get', 'get', 'send-keys'])
+        expect(h.calls.slice(offset).map(c => c.verb)).toEqual(phase === 'text-to-Enter gap' ? ['get', 'send-keys'] : ['get', 'get', 'send-keys'])
+        expect(h.keyCalls().at(-1)!.params).toEqual({ instance_id: h.p().row.instance_id, key: 'Enter' })
+        expect(h.keyCalls().at(-1)!.at).toBeGreaterThanOrEqual(started + (phase === 'text-to-Enter gap' ? ENTER_DELAY_MS : DELIVERY_ROW_POLL_MS))
         expect(trace.indexOf('get')).toBeGreaterThan(trace.indexOf('synchronous-stops-done'))
         expect(trace.indexOf('own-row-close')).toBeGreaterThan(trace.lastIndexOf('send-keys'))
+      } else if (mode === 'working through deadline') {
+        expect(h.calls.slice(offset).length).toBeGreaterThan(0)
+        expect(h.calls.slice(offset).every(c => c.key === 'alpha' && c.verb === 'get')).toBe(true)
+        expect(readStates.every(state => state === 'working')).toBe(true)
       } else if (mode !== 'MCP disconnect' && mode !== 'Slack disconnect') expect(h.calls).toHaveLength(offset)
       else expect(h.calls.slice(offset).map(c => c.verb)).toEqual(['get'])
       expect(trace.at(-1)).toBe(`exit:${exitCode}`)
       expect(h.clock.now() - started).toBeLessThanOrEqual(TYPED_SHUTDOWN_SETTLE_MS)
       expect(h.queue.openCount('alpha')).toBe(2)
+      expect(h.records()).toEqual(records)
+      expect(h.queue.items('alpha').map(item => item.accepted.seq)).toEqual([1, 2])
+      expect(h.events.filter(event => event.type === 'delivered' || event.type === 'item-delivered')).toEqual([])
       expect(h.records().filter(r => ['delivered', 'refused', 'abandoned'].includes(r.kind))).toEqual([])
       expect(h.clock.pending()).toEqual([])
       expect(runWithOwnRowRecoveryScope('alpha', { owner: {}, goes: () => retryGoes }, () => ownRowRetryReadGoes('alpha'))).toBe(false)
@@ -469,7 +517,7 @@ describe('b.63q signal-entry admission through the real bring-up controller', ()
             const slack = conn.stub(conn.p('alpha'))
             assertNoLeak({ lines: conn.lines, results: conn.statuses,
               slack: { calls: slack.calls, callLog: slack.callLog, identity: slack.identity, activity: conn.slack.activity },
-              trace, calls: h.calls, events: h.events, errors: h.errors,
+              trace, shutdownInfo, calls: h.calls, events: h.events, errors: h.errors,
             })
           } finally { await h.cleanup() }
         }
@@ -2373,6 +2421,7 @@ describe('startupSessionManager runs the bring-up over the loaded persona config
     // the persona's connection with its `stop`.
     expect(props.get('connections')).toBe(constOf('createPersonaConnectionManager'))
     expect(props.get('dryRun')).toBe('isDryRun()')
+    expect(props.get('isShuttingDown')).toBe('() => shuttingDown')
     // the launch reads the applied config at call time (a
     // confirmed apply's step 1 swaps it), falling back to the start-time one.
     const loaded = loadedConfigName(SERVER_CODE)
