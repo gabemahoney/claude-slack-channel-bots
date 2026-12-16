@@ -1,9 +1,23 @@
 {
   "schemaVersion": 1,
-  "description": "Observed native record projections for synthetic test inputs. Transfer verification and final qualification are pending.",
-  "transferVerified": false,
-  "transferIssue": "b.xcp",
-  "transferVerification": null,
+  "description": "Observed native record projections for synthetic test inputs. The verified re-copy preserves every receipt byte and capture index.",
+  "transferVerified": true,
+  "transferIssue": null,
+  "transferVerification": {
+    "exportHash": "a8c70a3c53a74a322f7d28072b4f210ad2ad2b20bcb1b0bd72864c8d3dc04581",
+    "verdict": "SCHED-LANES-COLLAB1 PASS 835e19fac0539db07f1867bc31d8f160cf64301f Codex evidence validated",
+    "commit": "835e19fac0539db07f1867bc31d8f160cf64301f",
+    "method": "b.xcp-fixed collab1-part --resume re-copy with modes kept",
+    "date": "2026-12-16",
+    "remoteRun": "cscb-sched-lanes/835e19fac0539db07f1867bc31d8f160cf64301f-3b9693934a4885d9",
+    "localContentDigest": "a64093704baf84c75b6b2738f4b6ee9624b4f59d8ba0157fac0a761f867561e9",
+    "recopiedLocalContentDigest": {
+      "sha256": "9c8e0b3febfbe7334d92e6d9133aae2fae499f616c84755cbb645f9176a1e7b6",
+      "fileCount": 11,
+      "excludedHistoricalArtifact": "collab1-failure.json"
+    },
+    "evidence": "The MI reported the verbatim verdict after the fixed --resume re-copy verified the exportHash with modes preserved. The local manifest corroborates commit, PASS outcome and exportHash. Check-only regeneration matched the committed receipt bytes and all 77 capture indexes and input digests; all 11 re-copied source-file sizes and hashes match the retained entries. source.localContentDigest preserves the original 12-file extraction history, including its superseded transfer-failure artifact; recopiedLocalContentDigest excludes only that artifact."
+  },
   "source": {
     "root": "/home/horde/projects/claude-slack-channel-bots-project/.scratch/c9-resume/de-ptr6/cx-pw-capture-835e19fa",
     "commit": "835e19fac0539db07f1867bc31d8f160cf64301f",
@@ -23,9 +37,13 @@
       "exportHash": "a8c70a3c53a74a322f7d28072b4f210ad2ad2b20bcb1b0bd72864c8d3dc04581"
     },
     "outerResult": {
-      "status": "FAIL",
-      "reason": "Incomplete collab1 evidence transfer",
-      "file": "collab1-failure.json"
+      "status": "superseded",
+      "original": {
+        "status": "FAIL",
+        "reason": "Incomplete collab1 evidence transfer",
+        "file": "collab1-failure.json"
+      },
+      "supersededBy": "transferVerification"
     },
     "localContentDigest": {
       "algorithm": "sha256",
@@ -673,7 +691,7 @@
         "unknownKeyCount": 0
       }
     ],
-    "exportScanAndLoginPostchecks": "Remote manifest PASS/exportHash is reported only after runner retirement, login postchecks and scans, lease release and export allowlisting. Authentication against the complete transferred export remains pending; local content digests do not establish those remote claims."
+    "exportScanAndLoginPostchecks": "Remote manifest PASS/exportHash is reported only after runner retirement, login postchecks and scans, lease release and export allowlisting. The MI's fixed --resume re-copy verified the complete transferred export against that exportHash with modes preserved, as recorded in transferVerification; the local manifest corroborates commit, outcome and exportHash. Local content digests establish the unchanged extracted content."
   },
   "transformations": [
     "Keep original type, timestamp, payload envelope, role, content representation and text-block boundaries.",

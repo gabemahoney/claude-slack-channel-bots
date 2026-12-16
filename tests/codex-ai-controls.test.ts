@@ -597,28 +597,32 @@ describe('Codex private AI inputs', () => {
   })
 })
 
-describe('recorded Codex receipt fixture integrity (transfer verification is separate)', () => {
+describe('recorded Codex receipt fixture integrity', () => {
   const folder = join(import.meta.dir, 'fixtures/codex-0.166.0')
   const fixturePath = join(folder, 'receipt-records.jsonl'), provenancePath = join(folder, 'provenance.json')
   const fixture = readFileSync(fixturePath), provenance = JSON.parse(readFileSync(provenancePath, 'utf8'))
   const records = fixture.toString('utf8').trimEnd().split('\n').map(line => JSON.parse(line))
   const sha256 = (value: string | Buffer) => createHash('sha256').update(value).digest('hex')
 
-  test('pins the extracted bytes and local evidence digest without asserting remote transfer verification', () => {
+  test('pins the extracted bytes, historical evidence digest and verified re-copy metadata', () => {
     expect(provenance.schemaVersion).toBe(1)
     expect(provenance.source.commit).toBe('835e19fac0539db07f1867bc31d8f160cf64301f')
     expect(provenance.source.manifest.commit).toBe(provenance.source.commit)
     expect(provenance.source.manifest).toMatchObject({ laneExit: 0, heavyExit: 0, reportExit: 3, outcome: 'PASS' })
-    expect(provenance.source.outerResult).toMatchObject({ status: 'FAIL', reason: 'Incomplete collab1 evidence transfer' })
-    expect(typeof provenance.transferVerified).toBe('boolean')
-    expect(provenance.transferIssue).toBe('b.xcp')
-    if (provenance.transferVerified) {
-      // The Main Agent records the independent export verification when it
-      // clears the flag. A checksum of these few local files is not that proof.
-      expect(provenance.transferVerification).toMatchObject({ exportHash: provenance.source.manifest.exportHash,
-        localContentDigest: provenance.source.localContentDigest.sha256 })
-      expect(provenance.transferVerification.evidence).toMatch(/\S/)
-    } else expect(provenance.transferVerification).toBeNull()
+    expect(provenance.source.outerResult).toEqual({ status: 'superseded',
+      original: { status: 'FAIL', reason: 'Incomplete collab1 evidence transfer', file: 'collab1-failure.json' },
+      supersededBy: 'transferVerification' })
+    expect(provenance.transferVerified).toBe(true)
+    expect(provenance.transferIssue).toBeNull()
+    // Pin the recorded independent verification; local fixture checksums alone
+    // cannot establish the remote export's authentication or mode preservation.
+    expect(provenance.source.manifest.exportHash).toBe('a8c70a3c53a74a322f7d28072b4f210ad2ad2b20bcb1b0bd72864c8d3dc04581')
+    expect(provenance.transferVerification).toMatchObject({ exportHash: provenance.source.manifest.exportHash,
+      verdict: `SCHED-LANES-COLLAB1 PASS ${provenance.source.commit} Codex evidence validated`,
+      commit: provenance.source.commit, method: 'b.xcp-fixed collab1-part --resume re-copy with modes kept', date: '2026-12-16',
+      remoteRun: `cscb-sched-lanes/${provenance.source.commit}-3b9693934a4885d9`,
+      localContentDigest: provenance.source.localContentDigest.sha256 })
+    expect(provenance.transferVerification.evidence).toMatch(/\S/)
     expect(sha256(fixture)).toBe('2fb753adccf3b32111caa8908a858afb383463d7949bc7dd3301739da237b42a')
     expect(provenance.fixture).toMatchObject({ file: 'receipt-records.jsonl', sha256: sha256(fixture), bytes: fixture.length,
       recordCount: 169, captureCount: 77 })
@@ -634,6 +638,10 @@ describe('recorded Codex receipt fixture integrity (transfer verification is sep
     const digest = sha256(files.map(file => `${file.sha256}  ${file.path}\n`).join(''))
     expect(digest).toBe('a64093704baf84c75b6b2738f4b6ee9624b4f59d8ba0157fac0a761f867561e9')
     expect(provenance.source.localContentDigest.sha256).toBe(digest)
+    const recopiedFiles = files.filter(file => file.path !== provenance.source.outerResult.original.file)
+    expect(provenance.transferVerification.recopiedLocalContentDigest).toEqual({
+      sha256: sha256(recopiedFiles.map(file => `${file.sha256}  ${file.path}\n`).join('')),
+      fileCount: recopiedFiles.length, excludedHistoricalArtifact: 'collab1-failure.json' })
     assertNoLeak({ fixture: writtenFile(fixturePath), provenance: writtenFile(provenancePath) })
   })
 
