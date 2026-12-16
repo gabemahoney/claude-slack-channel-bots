@@ -6053,6 +6053,13 @@ the notice evidence journal retains the pre-sentinel live identity for resume.
 
 `tests/integration/fixtures/stub-claude.sh` runs only in the scenario's isolated environment. Its mode controls test input and hook timing, never CSCB readiness. AD row state and typed outcomes control CSCB progression. Test operators may answer explicit fixture dialogs; CSCB sends no startup answer.
 
+Test 0's `stub_tty_pause` leg runs the worker in a real tmux pane and checks
+both pause sequences: C-u, `/exit`, CR (AD 0.20) and C-c, `/exit`, CSI-u Enter
+(AD 0.21). Each must survive the clear, fire SessionEnd exactly once from the
+worker PID and exit 0. The FIFO composer check also requires both clears to
+discard drafts, exact multiline receipts for CR and CSI-u Enter, and one
+consumed record per byte. These checks do not depend on the image's AD version.
+
 All four timed reads converge on one post-read handler: a stored key on success
 or timeout reaches the existing composer and consumption record once, an empty
 timeout returns to timing logic, and EOF ends the worker. The deterministic
