@@ -13,7 +13,7 @@ import { jobContext, jobName, newState, placementProblem, recordedIsolation, run
 import { admitAndRun, collect, execute, hasRedaction, parseArgs, parseMergeArgs, runSchedLanes, strictLatestAd, writeVerdict } from '../scripts/sched-lanes/sched-lanes.ts'
 import { mergeVerdict, laneProblems, type Evidence } from '../scripts/sched-lanes/verdict.ts'
 import { burstIntegrityProblems } from '../scripts/sched-lanes/integrity.ts'
-import { CODEX_CI_ARGS, collectCollab, readCollabEvidence, proveCollabCommit, COLLAB_PROOF_PATHS, remoteDirectory, scanCopiedFiles, sshArgs, stageCollabKit, startCollab } from '../scripts/sched-lanes/collab1.ts'
+import { type CollabManifest, CODEX_CI_ARGS, collectCollab, readCollabEvidence, proveCollabCommit, COLLAB_PROOF_PATHS, remoteDirectory, scanCopiedFiles, sshArgs, stageCollabKit, startCollab } from '../scripts/sched-lanes/collab1.ts'
 import { buildBase, remoteFailureReason, requireKeylessEnvironment, remoteChildEnvironment, verifyModel } from '../scripts/sched-lanes/collab1-remote.ts'
 import { runCollabPart } from '../scripts/sched-lanes/collab1-part.ts'
 import { makeResults } from './test-helpers/ci-run.ts'
@@ -1489,6 +1489,59 @@ describe('clean commit and collab1 operator boundary', () => {
     expect(calls[0]!.slice(0, 2)).toEqual(['ssh', CODEX_HOST])
     expect(calls[0]![2]).toContain(remote + '/manifest.json')
     expect(calls[0]![2]).not.toContain('nohup')
+  })
+  test('collab1 collection requests the exact mode-preserving evidence copy argv', async () => {
+    const root = scratch(), fixture = join(root, 'source'), output = join(root, 'output')
+    const remote = remoteDirectory(sha, '1234567890abcdef'), calls: string[][] = []
+    mkdirSync(fixture); writeFileSync(join(fixture, 'run.log'), 'passed\n')
+    const manifest = { version: 1, commit: sha, hostname: CODEX_HOST, model: CODEX_MODEL, startedAt: '2026-12-06T00:00:00Z', endedAt: '2026-12-06T00:00:01Z', laneExit: 0, reportExit: 3, heavyExit: 0, outcome: 'PASS', reason: 'all Codex runners passed', exportHash: treeDigest(fixture) } satisfies CollabManifest
+    const result = await collectCollab({ async call(argv) {
+      calls.push(argv)
+      if (argv[0] === 'scp') cpSync(fixture, argv.at(-1)!, { recursive: true })
+      return { code: 0, text: JSON.stringify(manifest) }
+    } }, remote, output)
+    expect(result).toEqual(manifest)
+    expect(calls).toHaveLength(2)
+    expect(calls[1]).toEqual(['scp', '-r', '-p', `${CODEX_HOST}:${remote}/evidence`, join(output, 'collab1/evidence')])
+    assertNoLeak({ result, calls, output: writtenFile(output) })
+  })
+  test.each([false, true])('collab1 evidence preserves export modes under scp umask 0077 (strip -p=%s)', async stripPreserve => {
+    const root = scratch(), fixture = join(root, 'source'), output = join(root, 'output')
+    const remote = remoteDirectory(sha, '1234567890abcdef'), destination = join(output, 'collab1/evidence')
+    const files = [['lane/package/test.tgz', 0o444], ['private.log', 0o600], ['report.txt', 0o644]] as const
+    for (const [name, mode] of files) {
+      const path = join(fixture, name)
+      mkdirSync(resolve(path, '..'), { recursive: true })
+      writeFileSync(path, name + '\n'); chmodSync(path, mode)
+    }
+    const manifest = { version: 1, commit: sha, hostname: CODEX_HOST, model: CODEX_MODEL, startedAt: '2026-12-06T00:00:00Z', endedAt: '2026-12-06T00:00:01Z', laneExit: 0, reportExit: 3, heavyExit: 0, outcome: 'PASS', reason: 'all Codex runners passed', exportHash: treeDigest(fixture) } satisfies CollabManifest
+    const calls: string[][] = []
+    const collection = collectCollab({ async call(argv) {
+      calls.push(argv)
+      if (argv[0] === 'scp') {
+        const effective = stripPreserve ? argv.filter(arg => arg !== '-p') : argv
+        cpSync(fixture, effective.at(-1)!, { recursive: true })
+        // OpenSSH 9+ SFTP downloads add owner-write and apply the local umask
+        // unless -p restores the remote modes. Do not change process.umask().
+        for (const [name] of files) {
+          const mode = statSync(join(fixture, name)).mode & 0o777
+          chmodSync(join(effective.at(-1)!, name), effective.includes('-p') ? mode : (mode | 0o200) & ~0o077)
+        }
+      }
+      return { code: 0, text: JSON.stringify(manifest) }
+    } }, remote, output)
+    if (stripPreserve) {
+      await expect(collection).rejects.toThrow('Incomplete collab1 evidence transfer')
+      expect(treeDigest(destination)).not.toBe(manifest.exportHash)
+    } else {
+      expect(await collection).toEqual(manifest)
+      expect(treeDigest(destination)).toBe(manifest.exportHash)
+    }
+    for (const [name, mode] of files) {
+      expect(statSync(join(destination, name)).mode & 0o777).toBe(stripPreserve ? (mode | 0o200) & ~0o077 : mode)
+      expect(readFileSync(join(destination, name))).toEqual(readFileSync(join(fixture, name)))
+    }
+    assertNoLeak({ calls, output: writtenFile(output) })
   })
   test('failed or unconfirmed SSH never retries; model and copied secrets refuse', async () => {
     let calls = 0, caught: unknown
@@ -3414,6 +3467,8 @@ describe('extra real gate inventory regression', () => {
     expect(result).toEqual({ code: 0, stdout: 'SCHED-LANES-COLLAB1 PASS ' + f.commit + ' Codex evidence validated\n', stderr: '' })
     expect(calls).toHaveLength(5)
     expect(calls.map(args => args[0])).toEqual(['ssh', 'scp', 'ssh', 'ssh', 'scp'])
+    const record = JSON.parse(readFileSync(join(output, 'collab1-state.json'), 'utf8'))
+    expect(calls[4]).toEqual(['scp', '-r', '-p', `${CODEX_HOST}:${record.remote}/evidence`, join(output, 'collab1/evidence')])
     expect(existsSync(join(output, 'collab1-failure.json'))).toBe(false)
     expect(JSON.parse(readFileSync(join(output, 'collab1-state.json'), 'utf8')).phase).toBe('collected')
     expect(existsSync(join(output, 'jobs.json'))).toBe(false)
