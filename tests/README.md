@@ -1360,7 +1360,7 @@ plus the operator-run collab1 Codex part, with invocation counts derived from
 the commit's exported matrix constants and checked against the reviewed
 floor and archived script inventory.
 These test containers never run on dev2. The local runner below remains the
-reference and runs the Codex selection on collab1.
+reference and runs the Codex selection on gmahoney-test2.
 
 The heavy leg must pass once on the final build before this work is
 complete, and again before any release that changes the delivery path,
@@ -1963,6 +1963,16 @@ AC12 hazards), and immediate failure without a further stop on exit 1.
 
 These controls start no native agent and establish no AI acceptance result.
 
+Final corpus and AC15 post-idle read-back records run under `real_wait_delivery`,
+as does the diagnostic AC20 record after its completion observer succeeds.
+The ordinary and AC11 spoof CLIs return 75 while their strict receipt audit
+fails; only a passing audit admits the unchanged answer/no-obedience checks.
+Pending reminders and permanent receipt gaps share the existing no-progress
+and overall watchdogs. `real-ai-covered-readback.test.ts` drives the actual
+ordinary/diagnostic record caller, wait and CLI against accepted-undelivered reminder evidence,
+later delivery, a persistent diagnostic gap and a wrong answer; its clock and
+ready snapshot are inert. Spoof controls preserve 75 through the shell caller.
+
 The controls also invoke the actual `ai-readback.ts` CLI with packed
 receipt parsers, queue journals, shim sends and engine diagnostics. Fourteen
 negative controls require rejection of exact JSON that the unchanged shared
@@ -2187,7 +2197,7 @@ and its image; failed cleanup fails the run. Child process groups are
 terminated on timeout/interruption, with bounded output drain. It runs no
 scheduler work from this reference runner. The scheduler contract is the committed 2 GiB/2 CPU/3 h Claude
 job in `scripts/sched-lanes/`. Its three jobs run on scheduler test hosts;
-Codex's 4 GiB/2 CPU/2,048 PID local containers run on collab1, with no login
+Codex's 4 GiB/2 CPU/2,048 PID local containers run on gmahoney-test2, with no login
 transport. See [scheduler lanes](../docker/README.md#the-scheduler-lanes-lane-2b-and-the-heavy-run)
 for the combined gate and operator step.
 
@@ -2294,7 +2304,7 @@ integration check.
 ### Codex gate and heavy AI
 
 For the full check, these local disposable containers run only on the
-dedicated gmahoney-collab1 VM, with its own login and gpt-6.1-sol model.
+dedicated gmahoney-test2 VM, with its own login and gpt-6.1-sol model.
 Nothing carrying a login leaves that VM or goes to the scheduler; dev2 runs
 no Codex test. The [scheduler lanes](../docker/README.md#the-scheduler-lanes-lane-2b-and-the-heavy-run) instructions explain the operator entry,
 merged verdict and keyless collab1 environment requirements.
@@ -3326,8 +3336,8 @@ absent from Lane 1; historical commits without Test 75 have an empty Local list.
 |---|---|
 | Lane 1 | Scheduler no-model scripts, excluding bursts, native tests, test-13/test-47, test-75 and batch-only test-31. |
 | Lane 2a | Existing scheduler native Claude/package-install lane, including test-13 and test-47. |
-| Lane 2b | `sched-lanes`: one exclusive 5-CPU batch, test-1 then 17 bursts ascending and test-31 last; operator-run test-41 on collab1. |
-| Heavy | `sched-lanes`: commit-derived Claude invocations on scheduler hosts plus commit-derived operator-run Codex trials on collab1. |
+| Lane 2b | `sched-lanes`: one exclusive 5-CPU batch, test-1 then 17 bursts ascending and test-31 last; operator-run test-41 on gmahoney-test2. |
+| Heavy | `sched-lanes`: commit-derived Claude invocations on scheduler hosts plus commit-derived operator-run Codex trials on gmahoney-test2. |
 | Local | Test 75 in one disposable-container `/ci` invocation; see Test 75 above. |
 
 Use the [scheduler lanes](../docker/README.md#the-scheduler-lanes-lane-2b-and-the-heavy-run) instructions for submission, operator handoff,
@@ -3335,7 +3345,8 @@ resume and `merge DIR`. The main driver never uses SSH. A missing or failed
 collab1 part prevents PASS.
 
 Its runners need no Claude key, and the remote
-helper refuses any Claude environment variable or `GH_TOKEN`. Every workload
+helper refuses any Claude environment variable or exact `GH_TOKEN`; other
+`GH_TOKEN`-prefixed variables are omitted from its child environments. Every workload
 belongs to one lane, with unchanged assertions,
 trial counts and pass rules. The kit does not execute `otherLanes` entries;
 `merge DIR` alone neither runs Local Test 75 nor establishes its pass.
@@ -3352,9 +3363,11 @@ Full kit PASS requires every burst and test-31; selected runs cover only the
 requested scripts, normalized into one `sel-bursts` batch with ACK last.
 
 
-Burst isolation defaults to `exclusive-serial`, with one batch outstanding
-through queueing and execution. Other exclusive spellings remain placement
-aliases; `shared-per-host` timing submissions are refused. Scheduler evidence
+Burst isolation defaults to `exclusive-per-host`, with one batch outstanding
+through queueing and execution, pinned by `--host` to gmahoney-test or
+gmahoney-test3 and retaining `--exclusive`. The unpinned `exclusive-serial`
+and `exclusive-parallel` modes remain explicit options;
+`shared-per-host` timing submissions are refused. Scheduler evidence
 must confirm actual exclusivity at merge.
 
 Exclusivity covers this scheduler's

@@ -7,6 +7,7 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
 ## Unreleased
 
 - Added *Handover held*: one alert after a covered `handover_in_progress` wait with pending Turn Start lasts more than about 15 minutes, and a clear line afterward. Notices name the persona, hold duration, held count and human restart remedy. Optional server-wide `box_admin_channel` adds a second destination; unset keeps only the persona destination. See [Handover held](docs/troubleshooting.md#handover-held) (b.j75).
+- Release operators: the scheduler lanes' Codex part now runs on `gmahoney-test2` with that host's own login; `/ci` memory preflight falls back to the process's own cgroup when the namespace root has no `memory.max`; image builds also accept containerd manifest targets. Burst isolation now defaults to `exclusive-per-host`, pinning each exclusive batch to `gmahoney-test` or `gmahoney-test3`; unpinned modes remain explicit options. Use the operator entry and pinned SSH configuration described in [scheduler lanes](docker/README.md#the-scheduler-lanes-lane-2b-and-the-heavy-run) (b.r8k).
 
 - Release operators: scheduler bursts now run only through the exclusive batch kits. `sched-lanes` runs `test-1`, all 17 bursts and `test-31` last in one 5-CPU job; selected timing work uses `sel-bursts`. Finish old seventeen-burst-job run directories with their original kit.
 
@@ -19,6 +20,9 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
 - Release operators: `/publish prepare` now runs `SR-2.8` before Phase 1 preflight and requires an unsandboxed shell with Docker daemon access. Prepare requires the pinned base to exist; `/ci` may still build an absent base. `BASE_RECORD_READ_FAILED` now names the image, operation and cause, with distinct Docker-unreachable and "base image absent; build it" recovery; see [the pinned-release check](docker/README.md#pinned-agent-director-release-check) (b.htp).
 
 ### Fixed
+
+- Resumed conversations survive named restarts even when the connection-triggered agent-director read stays pending, is refused or arrives late. Named `clean_restart` now requires a PID-matching `server.port` and one server acknowledgement per selected bot before any stop. An acknowledgement during an outstanding resume reply applies only to that same resume on success; invalidation never exempts a later unrelated resume. Missing/refused/invalid acknowledgements or a 30-second timeout per bot stop nothing.
+- Connected resumes that end without an observed live agent-director answer count as neither success nor failure and never authorize a fresh conversation. Two ambiguous ends, or two silent ends with unresolved ambiguity, hold automatic recovery with `resume-outcome-unobserved`, keeping the conversation. The hold has no automatic re-check; after review an operator uses `clear-latch` to reset both streaks and failures before retrying. Silent-only resumes keep the two-end fresh fallback and the five-failure restart cap is unchanged. See [resumed-launch recovery](skills/debug-slack-channel-bots/SKILL.md#a-personas-resumed-launch-ends-before-it-reports-in) (b.tht).
 
 - Signal shutdown now gives already-typed queued messages one shared window of up to three seconds for a guarded Enter before connections close, including the server stop before `stop --stop-bots` and `clean_restart --server`. Unsubmitted work stays queued for receipt checks and redelivery after restart. The metadata-only `typed-shutdown-settle` lines report the attempt; shutdown waits for no whole turn (b.63q).
 

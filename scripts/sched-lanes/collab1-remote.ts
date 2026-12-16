@@ -14,6 +14,10 @@ export function requireKeylessEnvironment(env: NodeJS.ProcessEnv): void {
     throw new Error('collab1 requires all CI_ANTHROPIC_*, ANTHROPIC_* and GH_TOKEN variables unset')
   }
 }
+/** Children inherit tools and the local login home, never login-shell tokens. */
+export function remoteChildEnvironment(env: NodeJS.ProcessEnv, tmp: string): NodeJS.ProcessEnv {
+  return { PATH: env.PATH, HOME: env.HOME, TMPDIR: tmp }
+}
 export async function buildBase(root: string, tag: string, run: (argv: string[], log: string) => Promise<number>): Promise<void> {
   // Match ci-base-build.sh's uncapped build policy; only the runners cap containers.
   if (await run(['docker', 'build', '--network=host', '--progress=quiet', '-t', tag, join(root, 'kit/base')], 'base-build.log') !== 0) throw new Error('base build failed')
@@ -29,9 +33,9 @@ export async function remoteMain(root: string, commit: string, model: string): P
     reportExit: null as number | null, heavyExit: null as number | null, outcome: 'FAIL', reason: 'remote setup failed', exportHash: null as string | null }
   // No re-execution, even after a lost SSH response.
   closeSync(openSync(join(root, 'started'), 'wx', 0o600))
-  const env = { PATH: process.env.PATH, HOME: process.env.HOME, TMPDIR: join(root, 'tmp') }
+  const env = remoteChildEnvironment(process.env, join(root, 'tmp'))
   const logs = join(root, 'logs')
-  mkdirSync(env.TMPDIR, { recursive: true }); mkdirSync(logs, { recursive: true })
+  mkdirSync(env.TMPDIR!, { recursive: true }); mkdirSync(logs, { recursive: true })
   const run = async (argv: string[], log: string): Promise<number> => {
     const fd = openSync(join(logs, log), 'w', 0o600)
     try {
@@ -44,7 +48,7 @@ export async function remoteMain(root: string, commit: string, model: string): P
     // anything; silently stripping an unexpected credential is not admission.
     requireKeylessEnvironment(process.env)
     if (hostname() !== CODEX_HOST || model !== CODEX_MODEL || !/^[a-f0-9]{40}$/.test(commit)) throw new Error('remote identity/model refused')
-    // Bun 1.4.5 on collab1 satisfies the repository's engines.bun >=1.0.21.
+    // Bun 1.4.5 on the Codex host satisfies engines.bun >=1.0.21.
     if (await run(['bun', 'install', '--frozen-lockfile', '--ignore-scripts'], 'install.log') !== 0) throw new Error('dependency installation failed')
     const load = (name: string) => import(pathToFileURL(join(tree, 'scripts', name)).href)
     const ci: typeof import('../ci-run.ts') = await load('ci-run.ts')

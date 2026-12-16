@@ -152,6 +152,7 @@ import { join, resolve } from 'path'
 import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync, statSync, unlinkSync } from 'fs'
 import { spawn, spawnSync } from 'child_process'
 import { childEnv, scrubProcessEnv } from './child-env.ts'
+import { dialNamedRestart, NAMED_RESTART_WAIT_MS, namedRestartAcknowledged, namedRestartNotAcknowledgedLine } from './clean-restart-intent.ts'
 import { isProcessRunning } from './pid.ts'
 import { ABANDON_MESSAGE_COMMAND, ABANDON_MESSAGE_USAGE, ABANDON_MESSAGE_USAGE_ENTRY, ABANDON_MESSAGE_WAIT_MS,
   dialAbandonMessage, isAbandonTimestamp, abandonMessageNoServerLine, abandonMessageNotAnsweredLine,
@@ -613,6 +614,7 @@ export interface CliDeps {
    * on `now` and `sleep`. Logs nothing.
    */
   dialClearLatch: (port: number, persona: string) => Promise<ClearLatchDialAnswer>
+  dialNamedRestart: (port: number, key: string) => Promise<ClearLatchDialAnswer>
   dialAbandonMessage: (port: number, persona: string, ts: string) => Promise<ClearLatchDialAnswer>
 }
 
@@ -1969,6 +1971,22 @@ export function createCli(deps: CliDeps): CliHandlers {
     hadRefusedTargets: boolean,
   ): Promise<void> {
     console.error(CLEAN_RESTART_NAMED_BOTS_LINE)
+    const stateDir = deps.resolveStateDir()
+    const server = readServerPid(join(stateDir, 'server.pid'), deps)
+    const record = server.kind === SERVER_PID_RUNNING ? readServerPortRecord(serverPortFilePath(stateDir), server.pid, deps) : undefined
+    if (!record?.ok) {
+      fatal(namedRestartNotAcknowledgedLine())
+      return deps.exit(1)
+    }
+    // All selected personas must acknowledge before any row is stopped.
+    // This is one notification per key, never a new AD lookup or a retry loop.
+    for (const persona of personas) {
+      const outcome = await operatorRequest(() => deps.dialNamedRestart(record.record.port, persona.key), NAMED_RESTART_WAIT_MS)
+      if (outcome.kind !== 'answered' || !namedRestartAcknowledged(outcome.answer, persona.key)) {
+        fatal(namedRestartNotAcknowledgedLine())
+        return deps.exit(1)
+      }
+    }
     const teardowns = await teardownEach(personas, exit_timeout, true)
     const outcomes = teardowns.map((teardown) => teardown.outcome)
     const failed = reportTeardown(CLI_COMMAND_CLEAN_RESTART, personas, outcomes, fatal)
@@ -2340,6 +2358,7 @@ if (import.meta.main) {
       recordStartupError(classLabel, message, undefined, { logDir: resolveCliStateDir(), omitStderr: true }),
     // clear-latch's one request to 127.0.0.1, with no timeout of its own.
     dialClearLatch: (port, persona) => dialClearLatch(port, persona),
+    dialNamedRestart: (port, key) => dialNamedRestart(port, key),
     dialAbandonMessage: (port, persona, ts) => dialAbandonMessage(port, persona, ts),
   }
 

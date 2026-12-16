@@ -48,7 +48,8 @@ real_ac20_diagnostic_readback() {
         || fail 'completed exact readback absent within180s; diagnostic grace cannot promote failure'
     # Print the original successful oracle's proof; assertions and model stay
     # in ai-readback.ts. On failure the function above exits the scenario.
-    ai_readback "$1" "$2"
+    # A reminder accepted after its snapshot must settle before this record.
+    real_wait_delivery "${REAL_KEY}" "$2" -- ai_readback "$1" "$2"
 }
 real_ac20_diagnostics_report() {
     # These files contain only projected metadata; no raw debug is on disk.

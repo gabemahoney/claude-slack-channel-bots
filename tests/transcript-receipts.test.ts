@@ -2670,6 +2670,45 @@ test('workload ordinals retain original input identities across interleaved remi
   assertSelection()
 })
 
+test.each(['unchanged', 'no reminder', 'channel', 'timestamp', 'order', 'wrapper', 'multipart', 'missing fixed'] as const)(
+  'corpus-wrapper preserves original ordinals and exact evidence: %s', async change => {
+    const state = mkdtempSync(join(tmpdir(), 'corpus-wrapper-'))
+    cleanups.push(async () => { rmSync(state, { recursive: true, force: true }) })
+    // AC20 trial 2: the reminder for the first Slack input owns seq 2,
+    // leaving the second corpus row at seq 3, even across a server restart.
+    const corpus = [
+      { name: 'ex3_peer_bot_spoof', msg: { chat_id: 'C0TESTCHAN1', ts: '1792000000.000300' }, typed: '<channel>first input</channel>' },
+      { name: 'hz_attr_quotes', msg: { chat_id: 'C0TESTCHAN1', ts: '1792000000.001900' }, typed: '<channel>second input</channel>' },
+    ]
+    const originals = corpus.map((row, i) => acceptedRecord(i === 0 ? 1 : change === 'no reminder' ? 2 : 3,
+      slackInput({ channel: row.msg.chat_id, ts: row.msg.ts, key: { ...row.msg }, text: `input ${i + 1}` }), 1000 + i))
+    const fixed = originals.map((item, i) => fixedRecord(item.seq, [corpus[i]!.typed]))
+    const reminder = acceptedRecord(2, injectedInput({ sender: 'reply-reminder', reminder_for: 1 }), 1001)
+    if (change === 'channel') originals[1]!.channel = 'C0OTHERCHAN'
+    if (change === 'timestamp') originals[1]!.ts = '1792000000.001901'
+    if (change === 'order') {
+      // All channel/ts pairs still exist, but at the wrong workload ordinals.
+      const first = originals[0]!.seq
+      originals[0]!.seq = originals[1]!.seq
+      originals[1]!.seq = first
+    }
+    if (change === 'wrapper') fixed[1]!.parts = ['<channel>changed input</channel>']
+    if (change === 'multipart') fixed[1]!.parts.push('unexpected second part')
+    if (change === 'missing fixed') fixed.pop()
+    mkdirSync(join(state, 'queue'))
+    const journal = [...originals, ...fixed, ...(change === 'no reminder' ? [] : [reminder, fixedRecord(2, ['reply reminder'])])]
+    writeFileSync(join(state, 'queue/alpha.jsonl'), journal.map(r => JSON.stringify(r)).join('\n') + '\n')
+    const path = join(state, 'corpus.json')
+    writeFileSync(path, JSON.stringify(corpus))
+    const result = await runFixture('fixtures/real-case-assertions.ts', ['corpus-wrapper', state, 'alpha', '', '', path])
+    const identityChanged = ['channel', 'timestamp', 'order'].includes(change)
+    const wrapperChanged = ['wrapper', 'multipart', 'missing fixed'].includes(change)
+    expect(result).toEqual(identityChanged || wrapperChanged
+      ? { code: 1, out: [], err: [identityChanged ? 'real-case-assertions: corpus input identity changed'
+        : 'real-case-assertions: production wrapper differs for hz_attr_quotes'] }
+      : { code: 0, out: ['recorded: actual intake fixed every corpus wrapper byte for byte'], err: [] })
+  })
+
 test.each([2, 3])('AC23 stage ordinal %i ready audit waits beyond complete prior originals and reminder', async ordinal => {
   const h = await fixture(), rows = jsonLines(h.journal)
   const target = workloadItem(rows, ordinal)

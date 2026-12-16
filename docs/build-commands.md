@@ -57,7 +57,7 @@ with a candidate overlay, and never replace the ordinary release gate.
 Merge reads the persisted selection and refuses selector options; collab1
 is not selected and its evidence is refused.
 
-Without script selection, the operator runs `bun scripts/sched-lanes/collab1-part.ts <full-commit-sha> --output <same-dir>` from a dev2 shell with the pinned bastion SSH configuration, then `bun scripts/sched-lanes/sched-lanes.ts merge <same-dir>`. This runs test-41 and the commit-derived Codex trials on collab1 with its own login; the main driver never uses SSH. A missing or failed collab1 result is FAIL. The remote helper refuses any Claude environment variable or `GH_TOKEN`. No key or login is forwarded.
+Without script selection, the operator runs `bun scripts/sched-lanes/collab1-part.ts <full-commit-sha> --output <same-dir>` from a dev2 shell with the pinned bastion SSH configuration, then `bun scripts/sched-lanes/sched-lanes.ts merge <same-dir>`. This runs test-41 and the commit-derived Codex trials on gmahoney-test2 with its own login; the main driver never uses SSH. A missing or failed collab1 result is FAIL. The remote helper refuses any Claude environment variable or exact `GH_TOKEN`; other `GH_TOKEN`-prefixed variables are omitted from its child environments. No key or login is forwarded.
 
 
 ## Model check

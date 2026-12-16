@@ -1365,9 +1365,9 @@ try {
   } else if(command==='at-least-one-duplicate') {
     check((await confirmReceipts()).duplicates>=1,'intended duplicate was not observed')
   } else if(command==='corpus-wrapper') {
-    const corpus=JSON.parse(readFileSync(arg,'utf8')), j=cumulativeJournal()
+    const corpus=JSON.parse(readFileSync(arg,'utf8')), j=cumulativeJournal(), items=workloadItems(j)
     for(const [i,row] of corpus.entries()) {
-      const accepted=j.find(r=>r.kind==='accepted'&&r.seq===i+1&&!r.compact),fixed=j.find(r=>r.kind==='fixed'&&r.seq===i+1)
+      const accepted=items[i],fixed=j.find(r=>r.kind==='fixed'&&r.seq===accepted?.seq)
       check(accepted?.channel===row.msg.chat_id&&accepted.ts===row.msg.ts,'corpus input identity changed')
       check(fixed?.parts?.length===1&&fixed.parts[0]===row.typed,'production wrapper differs for '+row.name)
     }
