@@ -13,9 +13,10 @@
 # - no native Claude Code or Codex and no global root client: the real-agent
 #   scripts are not run; the earlier-CSCB downgrade fixture is the release the
 #   shipped tag's docker/Dockerfile.test.base pins, from ./inputs;
-# - every fixture comes from ./inputs (prepare.sh); the build uses the network
+# - prepared fixtures come from ./inputs (prepare.sh); the build uses the network
 #   only for apt, bun, node, cozempic and the bun installs that fill
-#   testuser's bun cache, and the container runs with none; /test-repo is
+#   testuser's bun cache. Only the shard holding test-20/75 and their dependency
+#   units runs with network access for their downloads; /test-repo is
 #   pre-installed from the same package tarball so test-1's
 #   `bun install /tmp/package.tgz` resolves offline, and test-47's install of
 #   the downgrade fixture is warmed and proved to resolve with no network;
@@ -67,7 +68,7 @@ ENV GATE_KEEP_GOING=1
 ENV GATE_DEADLINE_S=13800
 
 COPY inputs /opt/ad-gate/inputs
-COPY patch-client-check.py entry.sh filter-regression.ts perm-stub-claude.sh /opt/ad-gate/
+COPY patch-client-check.py entry.sh filter-regression.ts filter-setup.ts perm-stub-claude.sh /opt/ad-gate/
 
 # The candidate at the base image's fixed paths, and the older fixtures.
 RUN set -eu; \
@@ -207,7 +208,7 @@ RUN cd /test-repo && gosu testuser bun install /tmp/package.tgz \
 # test-47 installs the downgrade fixture with no lockfile (a `file:` dependency
 # on it in a fresh directory, `bun install --ignore-scripts`, as testuser with
 # HOME /home/testuser), so bun needs the registry's metadata for the tarball's
-# dependencies, and the job has no network. As that user and HOME, the same
+# dependencies, and ordinary shards have no network. As that user and HOME, the same
 # install runs online here and fills testuser's bun cache. testuser's global
 # bunfig then makes bun use cached metadata of any age: otherwise bun fetches
 # metadata older than the registry's max-age (minutes) again and, offline,

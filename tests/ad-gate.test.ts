@@ -22,18 +22,19 @@
  *     only?: readonly string[]        // a subset (test-<n> or file names): plans these, their prerequisites and test-1
  *     filterRegression: boolean       // whether one shard runs the permission filter regression
  *   }
- *   interface PlannedShard { shard: number; scripts: readonly string[]; expectedSeconds: number; filterRegression: boolean }
+ *   interface PlannedShard { shard: number; scripts: readonly string[]; expectedSeconds: number; filterRegression: boolean; network: 'on' | 'off' }
  *   interface ShardPlan { scripts: readonly string[]; shards: readonly PlannedShard[] }
  *   function planShardsWithNotes(input: PlanInput): { plan: ShardPlan; notes: string[] }
- *     - `scripts`: every planned file name, in canonical order; `shards`: k = 1 .. min(N, scheduling
- *       units), ordinary LPT shards plus one timing batch (test-1 first, test-31 last) and total
+ *     - `scripts`: every planned file name, in canonical order; `shards`: consecutive k, ordinary
+ *       offline LPT shards, one online shard for test-20/75 units, then one offline timing batch
+ *       (test-1 first, test-31 last); distinct classes can require more than N jobs
  *     - with `filterRegression`, exactly one shard has it: the smallest total, the lowest k on a tie
  *     - throws on a prerequisite header ci-run refuses, and on an `only` name matching no script
  *     - `notes`: ci-run's duration-table notes, the measured table's named `--durations`
  *   function planShards(input: PlanInput): ShardPlan     // planShardsWithNotes' plan
  *   function planProblems(plan: ShardPlan): string[]     // [] when every listed script but test-1 is in
  *     exactly one shard, every shard runs test-1 first and only listed scripts, once each, shards are
- *     numbered 1..n, and at most one shard runs the filter regression
+ *     numbered 1..n, at most one shard runs the filter regression, and network assignments are valid
  *
  *   // --- run.log (the only evidence the scheduler returns) ---
  *   interface ScriptLine { file: string; outcome: ScriptOutcome; seconds: number | null; reason: string | null }
@@ -79,9 +80,11 @@
  *
  *   // --- The shard count ---
  *   interface ShardEstimate { perRelease: number; jobs: number; rounds: number; seconds: number }
- *   function fastestShardCount(free: number, releases: number, workSeconds: number): ShardEstimate
+ *   function fastestShardCount(free: number, releases: number, workSeconds: number | readonly PlannedWork[]): ShardEstimate
  *     - N from 4 to 6 with the least rounds × workSeconds / N, rounds = ceil(releases × N / max(free, 1));
  *       the fewer jobs on a tie; the work sizes `seconds` but never the choice
+ *     - structured PlannedWork keeps fixed networkSeconds in one non-exclusive job, with timing
+ *       serialized separately; only ordinarySeconds is divided among the remaining estimated jobs
  *   ShardChoice (state.json `shardChoice`): { source: 'slots' | 'option'; reading: SlotReading | null;
  *     releases; perRelease; estimate: ShardEstimate & { workSeconds } | null }
  *
@@ -90,7 +93,7 @@
  *   function submitCommands(settings: SubmitSettings, plan: ShardPlan): string[][]
  *     - one argv per shard, the longest `expectedSeconds` first, the lowest k on a tie:
  *       <jobsched> submit --context <ctx> --name adg-<cscbVersion>-<cand|ref>-s<k> --channel <id>
- *       --bot horde_dev_claude_slack_channel_bots --network off [--exclusive] [--cgroups writable] --cpus <5 timing, 2 ordinary>
+ *       --bot horde_dev_claude_slack_channel_bots --network <shard.network> [--exclusive] [--cgroups writable] --cpus <5 timing, 2 ordinary>
  *       --memory 4g --disk 20g [--out-max 1g for timing] --timeout <ceil((2 × expectedSeconds + 1800) / 60)>m
  *       --env GATE_FILTER=<1 for the filter shard, else 0> --env GATE_DEADLINE_S=<whole seconds below the timeout>
  *       [--env GATE_INJECT_FAIL=<the injected scripts in this shard, run order, space-separated>] -- <the shard's scripts>
@@ -198,6 +201,17 @@ const DURATIONS = durationsText([
 
 function plan(overrides: Partial<PlanInput> = {}): ShardPlan {
   return planShards({ scripts: scriptsOf(LISTING), durations: DURATIONS, shards: 6, filterRegression: true, ...overrides })
+}
+
+/** Explicit network for hand-built plans; also typechecks against the pre-fix API. */
+function makeShard(input: Omit<PlannedShard, 'network'> & { network?: 'on' | 'off' }): PlannedShard {
+  const shard = { network: 'off' as const, ...input }
+  return shard
+}
+
+/** Missing network remains observable on pre-fix and persisted plans; never default it. */
+function networkOf(shard: PlannedShard): unknown {
+  return (shard as PlannedShard & { network?: unknown }).network
 }
 
 // --- planShards, planShardsWithNotes ---
@@ -337,8 +351,8 @@ describe('planShardsWithNotes', () => {
 const CAND: ShardPlan = {
   scripts: [f(1), f(2), f(3), f(5), f(24)],
   shards: [
-    { shard: 1, scripts: [f(1), f(24)], expectedSeconds: 1235, filterRegression: false },
-    { shard: 2, scripts: [f(1), f(2), f(3), f(5)], expectedSeconds: 46, filterRegression: true },
+    makeShard({ shard: 1, scripts: [f(1), f(24)], expectedSeconds: 1235, filterRegression: false }),
+    makeShard({ shard: 2, scripts: [f(1), f(2), f(3), f(5)], expectedSeconds: 46, filterRegression: true }),
   ],
 }
 
@@ -357,7 +371,7 @@ const UNSOUND_PLANS: readonly (readonly [string, ShardPlan, RegExp])[] = [
   ['shards numbered out of order', candWith(([a, b]) => [b, a]), /numbered out of order/],
   ['two filter shards', candWith(([a, b]) => [{ ...a, filterRegression: true }, b]), /more than one shard runs the filter regression/],
   ['no shard', candWith(() => []), /the plan has no shard/],
-  ['no test-1', { scripts: [f(24)], shards: [{ shard: 1, scripts: [f(24)], expectedSeconds: 1, filterRegression: true }] }, /the plan lists no test-1/],
+  ['no test-1', { scripts: [f(24)], shards: [makeShard({ shard: 1, scripts: [f(24)], expectedSeconds: 1, filterRegression: true })] }, /the plan lists no test-1/],
 ]
 
 describe('planProblems', () => {
@@ -615,7 +629,7 @@ function roleRun(plan: ShardPlan, specs: Readonly<Record<number, Specs>> = {}, o
 /** A reference subset plan: one shard, test-1 then `files`, no filter regression. */
 function refPlan(...files: string[]): ShardPlan {
   const scripts = [f(1), ...files]
-  return { scripts, shards: [{ shard: 1, scripts, expectedSeconds: 600, filterRegression: false }] }
+  return { scripts, shards: [makeShard({ shard: 1, scripts, expectedSeconds: 600, filterRegression: false })] }
 }
 
 const FAIL: Spec = { outcome: 'fail' }
@@ -930,9 +944,9 @@ describe('submitCommands (dry run)', () => {
     const p: ShardPlan = {
       scripts: [f(1), f(5), f(24), f(26)],
       shards: [
-        { shard: 1, scripts: [f(1), f(5)], expectedSeconds: 100, filterRegression: true },
-        { shard: 2, scripts: [f(1), f(24)], expectedSeconds: 900, filterRegression: false },
-        { shard: 3, scripts: [f(1), f(26)], expectedSeconds: 900, filterRegression: false },
+        makeShard({ shard: 1, scripts: [f(1), f(5)], expectedSeconds: 100, filterRegression: true }),
+        makeShard({ shard: 2, scripts: [f(1), f(24)], expectedSeconds: 900, filterRegression: false }),
+        makeShard({ shard: 3, scripts: [f(1), f(26)], expectedSeconds: 900, filterRegression: false }),
       ],
     }
 
@@ -977,8 +991,8 @@ describe('submitCommands (dry run)', () => {
     const p: ShardPlan = {
       scripts: [f(1), f(24), f(26)],
       shards: [
-        { shard: 1, scripts: [f(1), f(24)], expectedSeconds: 1501, filterRegression: true },
-        { shard: 2, scripts: [f(1), f(26)], expectedSeconds: 1500, filterRegression: false },
+        makeShard({ shard: 1, scripts: [f(1), f(24)], expectedSeconds: 1501, filterRegression: true }),
+        makeShard({ shard: 2, scripts: [f(1), f(26)], expectedSeconds: 1500, filterRegression: false }),
       ],
     }
 
@@ -1015,6 +1029,164 @@ const ACK = f(31)
 const OPEN_MEMBERSHIP = 'test-48-fmk-membership-load-open.sh'
 const TIMING_FILES = [THREAD_BURST, OPEN_MEMBERSHIP, MEMBERSHIP_LOAD, ACK]
 const isTiming = (name: string): boolean => TIMING_FILES.includes(name)
+
+// --- b.sms: the network class is numeric and preserves whole scheduling units ---
+
+const DELIVERY_UPGRADE = 'test-75-fmk-agent-delivery-upgrade.sh'
+const NETWORK_NAMES = [f(1), f(2), f(3), f(5), f(6), f(7), f(8), f(9), f(13), f(20), f(21), THREAD_BURST, ACK, DELIVERY_UPGRADE]
+const NETWORK_REQUIRES = { [f(3)]: 'test-2', [f(20)]: 'test-3', [f(21)]: 'test-2', [DELIVERY_UPGRADE]: 'test-6' }
+const NETWORK_DURATIONS = durationsText([[1, 10], [2, 5], [3, 7], [5, 90], [6, 11], [7, 50], [8, 40], [9, 30], [20, 100], [21, 13], [31, 5], [44, 300], [75, 200]])
+const ONLINE_FILES = [f(1), f(2), f(3), f(6), f(20), f(21), DELIVERY_UPGRADE]
+
+function networkPlan(overrides: Partial<PlanInput> = {}): ShardPlan {
+  return planShards({ scripts: scriptsOf(NETWORK_NAMES, NETWORK_REQUIRES), durations: NETWORK_DURATIONS, shards: 4, filterRegression: true, ...overrides })
+}
+
+describe('b.sms network planning', () => {
+  test.each([
+    ['default candidate', undefined, true],
+    ['selected candidate', ['test-20', 'test-21', 'test-75'], true],
+    ['reference subset', ['test-20', 'test-21', 'test-75'], false],
+  ] as const)('%s keeps both online units, transitive prerequisites and shared dependents together', (_label, only, filterRegression) => {
+    const p = networkPlan({ only, filterRegression })
+    expect(p.shards.filter(s => s.scripts.includes(f(20))).map(s => s.scripts)).toEqual([ONLINE_FILES])
+    expect(p.shards.filter(s => networkOf(s) === 'on').map(s => s.scripts)).toEqual([ONLINE_FILES])
+    expect(p.shards.find(s => networkOf(s) === 'on')!.expectedSeconds).toBe(346)
+    expect(p.shards.filter(s => networkOf(s) !== 'on').map(networkOf)).toEqual(p.shards.filter(s => networkOf(s) !== 'on').map(() => 'off'))
+    expect(sortCanonical(p.shards.flatMap(s => s.scripts.slice(1)))).toEqual(p.scripts.filter(file => file !== f(1)))
+    expect(p.shards.filter(s => s.filterRegression)).toHaveLength(filterRegression ? 1 : 0)
+    expect(p.scripts).not.toContain(f(13))
+    expect(planProblems(p)).toEqual([])
+  })
+
+  test.each([1, 2, 4, 6])('N=%d preserves ordinary allocation, one online shard, one timing batch and one smallest filter', shards => {
+    const p = networkPlan({ shards })
+    const ordinaryCount = shards <= 2 ? 1 : shards - 2
+    expect(p.shards.map(s => s.shard)).toEqual(Array.from({ length: ordinaryCount + 2 }, (_, i) => i + 1))
+    expect(p.shards.map(networkOf)).toEqual([...Array(ordinaryCount).fill('off'), 'on', 'off'])
+    expect(p.shards.map(s => s.scripts[0])).toEqual(Array(ordinaryCount + 2).fill(f(1)))
+    expect(p.shards.filter(s => s.scripts.some(isTiming)).map(s => s.scripts)).toEqual([[f(1), THREAD_BURST, ACK]])
+    expect(p.shards.at(-1)!.expectedSeconds).toBe(315)
+    expect(p.shards[ordinaryCount].scripts).toEqual(ONLINE_FILES)
+    expect(sortCanonical(p.shards.slice(0, ordinaryCount).flatMap(s => s.scripts.slice(1)))).toEqual([f(5), f(7), f(8), f(9)])
+    const smallest = [...p.shards].sort((a, b) => a.expectedSeconds - b.expectedSeconds || a.shard - b.shard)[0]
+    expect(p.shards.filter(s => s.filterRegression).map(s => s.shard)).toEqual([smallest.shard])
+    expect(p).toEqual(networkPlan({ shards, scripts: [...scriptsOf(NETWORK_NAMES, NETWORK_REQUIRES)].reverse() }))
+    expect(planProblems(p)).toEqual([])
+  })
+
+  test.each([1, 2, 4, 6])('an online-only N=%d selection stays one job, eligible for the filter', shards => {
+    const p = networkPlan({ shards, only: ['test-20', 'test-75'] })
+    expect(p.shards.map(s => [networkOf(s), s.scripts, s.filterRegression])).toEqual([
+      ['on', ONLINE_FILES.filter(file => file !== f(21)), true],
+    ])
+  })
+
+  test.each([
+    ['test-20', [f(1), f(2), f(3), f(20)], 'on'],
+    ['test-75', [f(1), f(6), DELIVERY_UPGRADE], 'on'],
+    ['test-5', [f(1), f(5)], 'off'],
+  ] as const)('a reference selecting %s adds only its prerequisites, even when both network scripts exist at the tag', (script, files, network) => {
+    const p = networkPlan({ only: [script], filterRegression: false })
+    expect(p.shards.map(s => [s.scripts, networkOf(s), s.filterRegression])).toEqual([[files, network, false]])
+    expect(p.scripts).toEqual([...files])
+  })
+
+  test('a small online shard can own the filter beside ordinary and timing work', () => {
+    const p = networkPlan({ durations: durationsText([[1, 1], [2, 1], [3, 1], [5, 50], [6, 1], [7, 40], [8, 30], [9, 20], [20, 1], [21, 1], [31, 1], [44, 100], [75, 1]]) })
+    expect(p.shards.filter(s => s.filterRegression).map(s => [networkOf(s), s.expectedSeconds, s.scripts])).toEqual([['on', 7, ONLINE_FILES]])
+  })
+
+  test.each([
+    ['older tag with test-20 but no test-75', [f(1), f(5), f(20)], [[f(1), f(20)]]],
+    ['older tag with neither', [f(1), f(5)], []],
+    ['bootstrap alone', [f(1)], []],
+    ['renamed slugs', [f(1), 'test-20-renamed.sh', 'test-75-renamed.sh'], [[f(1), 'test-20-renamed.sh', 'test-75-renamed.sh']]],
+    ['network slug on another number', [f(1), 'test-6-fmk-old-binary.sh'], []],
+  ] as const)('%s classifies only present script numbers, without body or version inference', (_label, names, online) => {
+    const p = networkPlan({ scripts: scriptsOf(names, {}), durations: null })
+    expect(p.shards.filter(s => networkOf(s) === 'on').map(s => s.scripts)).toEqual([...online])
+    expect(p.shards.map(networkOf)).toEqual(p.shards.map(s => online.some(files => files.includes(s.scripts.at(-1)!)) ? 'on' : 'off'))
+    expect(p.scripts).toEqual(sortCanonical([...names]))
+  })
+
+  test.each([['default', undefined], ['selected', ['test-75']]] as const)('a transitive prerequisite reaching excluded test-13 is refused (%s)', (_label, only) => {
+    const scripts = scriptsOf([f(1), f(13), f(20), DELIVERY_UPGRADE], { [f(20)]: 'test-13', [DELIVERY_UPGRADE]: 'test-20' })
+    expect(() => networkPlan({ scripts, only })).toThrow(new Error(`ad-gate: ${f(13)} ${NOT_RUNNABLE}`))
+  })
+
+  test.each([THREAD_BURST, ACK])('a network unit mixed with %s is refused before the ACK rule', timing => {
+    const scripts = scriptsOf([f(1), f(2), f(20), timing], { [f(20)]: 'test-2', [timing]: 'test-20' })
+    expect(() => networkPlan({ scripts })).toThrow(new Error(`ad-gate: network-dependent scheduling unit mixes with timing work: ${[f(2), f(20), timing].join(', ')}`))
+  })
+})
+
+/** Malformed persisted input crosses the real validators without changing production types. */
+function networkFixturePlan(rows: readonly { scripts: readonly string[]; network?: unknown }[]): ShardPlan {
+  return JSON.parse(JSON.stringify({
+    scripts: sortCanonical([...new Set(rows.flatMap(row => row.scripts))]),
+    shards: rows.map((row, i) => ({ shard: i + 1, expectedSeconds: 30, filterRegression: i === 0, ...row })),
+  })) as ShardPlan
+}
+
+const NETWORK_PLAN_PROBLEMS = [
+  ['missing', [{ scripts: [f(1), f(5)] }], ['shard 1 has no valid network setting']],
+  ['invalid', [{ scripts: [f(1), f(20)], network: 'ON' }], ['shard 1 has no valid network setting', 'shard 1 needs network on']],
+  ['offline network script', [{ scripts: [f(1), f(20)], network: 'off' }], ['shard 1 needs network on']],
+  ['unnecessary network', [{ scripts: [f(1), f(5)], network: 'on' }], ['shard 1 enables network without a network script']],
+  ['network plus timing', [{ scripts: [f(1), f(20), ACK], network: 'on' }], ['shard 1 mixes network and timing work']],
+  ['offline network plus timing', [{ scripts: [f(1), f(20), ACK], network: 'off' }], ['shard 1 needs network on', 'shard 1 mixes network and timing work']],
+  ['online timing without a network script', [{ scripts: [f(1), ACK], network: 'on' }], ['shard 1 enables network without a network script', 'shard 1 mixes network and timing work']],
+  ['two online shards', [{ scripts: [f(1), f(20)], network: 'on' }, { scripts: [f(1), DELIVERY_UPGRADE], network: 'on' }], ['more than one network shard in this release/role plan']],
+] as const
+
+describe('b.sms network plan validation and submission', () => {
+  test.each(NETWORK_PLAN_PROBLEMS)('planProblems diagnoses %s exactly', (_label, rows, problems) => {
+    expect(planProblems(networkFixturePlan(rows))).toEqual([...problems])
+  })
+
+  test.each(NETWORK_PLAN_PROBLEMS)('submitCommands refuses %s in a hand-built plan', (_label, rows, problems) => {
+    expect(() => submitCommands(SETTINGS, networkFixturePlan(rows))).toThrow(new Error(`the plan has invalid network assignments: ${problems.join('; ')}`))
+  })
+
+  test.each(['candidate', 'reference'] as const)('%s submission emits exactly one network flag per job and ordinary online resources', role => {
+    const p = networkPlan({ filterRegression: role === 'candidate' })
+    const commands = submitCommands({ ...SETTINGS, role, burstDriver: BURST_V0191 }, p)
+    expect(commands.map(argv => shardOf(p, argv).shard)).toEqual([...p.shards].sort((a, b) => b.expectedSeconds - a.expectedSeconds || a.shard - b.shard).map(s => s.shard))
+    for (const argv of commands) {
+      const shard = shardOf(p, argv)
+      expect(optionsOf(argv).get('--network')).toEqual([shard.scripts.includes(f(20)) ? 'on' : 'off'])
+      if (!shard.scripts.includes(f(20))) continue
+      expect(argv).not.toContain('--exclusive')
+      expect(argv).not.toContain('--cgroups')
+      expect(argv).not.toContain('--out-max')
+      expect(optionsOf(argv).get('--cpus')).toEqual(['2'])
+      expect(optionsOf(argv).get('--memory')).toEqual(['4g'])
+      expect(optionsOf(argv).get('--disk')).toEqual(['20g'])
+      expect(argv.slice(argv.indexOf('--') + 1)).toEqual(ONLINE_FILES)
+    }
+  })
+})
+
+describe('b.sms fixed online estimates', () => {
+  test.each([
+    ['online only', 6, [{ ordinarySeconds: 0, timingSeconds: 0, networkSeconds: 600 }], { perRelease: 4, jobs: 1, rounds: 1, seconds: 600 }],
+    ['online limits the ordinary lane', 4, [{ ordinarySeconds: 900, timingSeconds: 0, networkSeconds: 600 }], { perRelease: 4, jobs: 4, rounds: 1, seconds: 600 }],
+    ['timing reserves one slot beside online work', 3, [{ ordinarySeconds: 1200, timingSeconds: 100, networkSeconds: 600 }], { perRelease: 6, jobs: 6, rounds: 3, seconds: 900 }],
+    ['one slot serializes every class', 1, [{ ordinarySeconds: 800, timingSeconds: 100, networkSeconds: 600 }], { perRelease: 4, jobs: 4, rounds: 3, seconds: 1500 }],
+    ['heterogeneous releases share non-exclusive slots', 2, [{ ordinarySeconds: 0, timingSeconds: 50, networkSeconds: 600 }, { ordinarySeconds: 0, timingSeconds: 100, networkSeconds: 300 }], { perRelease: 4, jobs: 4, rounds: 2, seconds: 900 }],
+  ] as const)('%s', (_label, free, work, expected) => {
+    expect(fastestShardCount(free, work.length, work)).toEqual(expected)
+  })
+
+  test('omitting or zeroing networkSeconds preserves the numeric and existing structured estimate', () => {
+    for (const free of [0, 1, 3, 6]) {
+      const ordinary = [{ ordinarySeconds: TABLE_WORK_SECONDS, timingSeconds: 0 }]
+      expect(fastestShardCount(free, 1, ordinary)).toEqual(fastestShardCount(free, 1, TABLE_WORK_SECONDS))
+      expect(fastestShardCount(free, 1, ordinary.map(row => ({ ...row, networkSeconds: 0 })))).toEqual(fastestShardCount(free, 1, ordinary))
+    }
+  })
+})
 
 describe('one AD timing batch (b.4uo)', () => {
   test.each([1, 2, 6])('folds timing units into one batch, leaving ordinary units on LPT shards (--shards %d)', shards => {
@@ -1069,7 +1241,7 @@ describe('one AD timing batch (b.4uo)', () => {
   })
 
   test.each([THREAD_BURST, ACK])('missing middle/last result %s fails despite a PASS verdict', missing => {
-    const p: ShardPlan = { scripts: sortCanonical([f(1), THREAD_BURST, OPEN_MEMBERSHIP, ACK]), shards: [{ shard: 1, scripts: [f(1), THREAD_BURST, OPEN_MEMBERSHIP, ACK], expectedSeconds: 100, filterRegression: true }] }
+    const p: ShardPlan = { scripts: sortCanonical([f(1), THREAD_BURST, OPEN_MEMBERSHIP, ACK]), shards: [makeShard({ shard: 1, scripts: [f(1), THREAD_BURST, OPEN_MEMBERSHIP, ACK], expectedSeconds: 100, filterRegression: true })] }
     const role = roleRun(p)
     const result = role.shards[0]!
     const runLog = editLog(result.runLog!, lines => lines.filter(line => !line.startsWith(`AD-GATE-SCRIPT ${missing} `)))
@@ -1081,14 +1253,14 @@ describe('one AD timing batch (b.4uo)', () => {
 const BURST_PLAN: ShardPlan = {
   scripts: [f(1), f(5), THREAD_BURST, MEMBERSHIP_LOAD],
   shards: [
-    { shard: 1, scripts: [f(1), f(5)], expectedSeconds: 100, filterRegression: true },
-    { shard: 2, scripts: [f(1), THREAD_BURST, MEMBERSHIP_LOAD], expectedSeconds: 600, filterRegression: false },
+    makeShard({ shard: 1, scripts: [f(1), f(5)], expectedSeconds: 100, filterRegression: true }),
+    makeShard({ shard: 2, scripts: [f(1), THREAD_BURST, MEMBERSHIP_LOAD], expectedSeconds: 600, filterRegression: false }),
   ],
 }
 
 describe('AD submission boundary timing guards (TR-2)', () => {
-  const ordinary: PlannedShard = { shard: 1, scripts: [f(1), f(5)], expectedSeconds: 20, filterRegression: true }
-  const timing: PlannedShard = { shard: 2, scripts: [f(1), THREAD_BURST, ACK], expectedSeconds: 50, filterRegression: false }
+  const ordinary: PlannedShard = makeShard({ shard: 1, scripts: [f(1), f(5)], expectedSeconds: 20, filterRegression: true })
+  const timing: PlannedShard = makeShard({ shard: 2, scripts: [f(1), THREAD_BURST, ACK], expectedSeconds: 50, filterRegression: false })
   const valid: ShardPlan = { scripts: sortCanonical([f(1), f(5), THREAD_BURST, ACK]), shards: [ordinary, timing] }
 
   test('a valid partition reaches one exclusive 5-CPU batch beside ordinary work', () => {
@@ -1796,6 +1968,8 @@ interface FakeScenario {
   readonly runnerKind?: 'directory' | 'symlink' | 'unreadable'
   readonly statusCpus?: number
   readonly statusExclusive?: boolean | 'absent'
+  /** Omitted override echoes submitted argv; omitted value removes the status field. */
+  readonly statusNetwork?: { readonly role: 'cand' | 'ref'; readonly value?: unknown }
 }
 
 // Complete reviewed implementation, shipped by v0.19.2 through v0.19.5. Pin
@@ -1872,6 +2046,22 @@ const BURST_CLI_DURATIONS = durationsText([[1, 10], [2, 5], [3, 5], [5, 100], [6
 /** One timing batch (two bursts then ACK), plus three ordinary units. */
 const ISOLATION_SCRIPTS: Readonly<Record<string, string | null>> = { ...BURST_CLI_SCRIPTS, [MEMBERSHIP_LOAD]: null, [ACK]: null }
 const ISOLATION_DURATIONS = durationsText([[1, 10], [2, 5], [3, 5], [5, 100], [6, 50], [31, 5], [44, 300], [51, 200]])
+
+/** Three independent workload classes; the online unit has a transitive prerequisite. */
+const NETWORK_CLI_SCRIPTS = { ...ISOLATION_SCRIPTS, [f(20)]: 'test-3', [DELIVERY_UPGRADE]: null }
+const NETWORK_CLI_DURATIONS = durationsText([[1, 10], [2, 5], [3, 5], [5, 100], [6, 50], [20, 600], [31, 5], [44, 300], [51, 200], [75, 300]])
+const NETWORK_STATUS_CASES = (['cand', 'ref'] as const).flatMap(role => [
+  { name: `network-${role}-mismatch`, role, value: 'off', reported: 'off' },
+  { name: `network-${role}-absent`, role, value: undefined, reported: 'unknown' },
+  { name: `network-${role}-invalid-string`, role, value: 'RAW_INVALID_NETWORK_SENTINEL', reported: 'unknown' },
+  { name: `network-${role}-invalid-object`, role, value: { raw: 'RAW_INVALID_NETWORK_SENTINEL' }, reported: 'unknown' },
+] as const)
+const NETWORK_RESUME_CASES: readonly {
+  name: string; role: 'candidate' | 'reference'; submitted: boolean; invalidNetwork?: 'maybe' | null
+}[] = (['candidate', 'reference'] as const).flatMap(role => [
+  ...[false, true].map(submitted => ({ name: `network-old-${role}-${submitted ? 'submitted' : 'unsubmitted'}`, role, submitted })),
+  ...(['maybe', null] as const).map(invalidNetwork => ({ name: `network-invalid-${role}-${invalidNetwork ?? 'null'}`, role, submitted: false, invalidNetwork })),
+])
 
 /** Independent arithmetic over our fixture table, without planner helpers. */
 function isolationWork() {
@@ -2006,7 +2196,7 @@ function buildScratchKit(): string {
   for (const path of KIT_COPY) cpSync(join(REPO_ROOT, path), join(repo, path), { recursive: true })
   // Preflight resolves --only against git before prepare. The archive must
   // include timing selectors too, even when a scenario prepares fewer files.
-  for (const [fileName, requires] of Object.entries({ ...SLOT_SCRIPTS, ...ISOLATION_SCRIPTS })) writeFileSync(join(repo, 'tests', 'integration', fileName), tagScriptText(requires))
+  for (const [fileName, requires] of Object.entries({ ...SLOT_SCRIPTS, ...NETWORK_CLI_SCRIPTS })) writeFileSync(join(repo, 'tests', 'integration', fileName), tagScriptText(requires))
   writeFileSync(join(repo, 'tests', 'runner.sh'), ACK_CAPABLE_RUNNER)
   writeFileSync(join(repo, 'tests', 'ci-durations.tsv'), CLI_DURATIONS)
   // Extend inert fakes on scratch copies only; other writers own the shared fixtures.
@@ -2029,10 +2219,10 @@ ${runnerSeam}`)
     .replace("import { appendFileSync,", 'import { chmodSync, symlinkSync, appendFileSync,'))
   let schedulerSource = readFileSync(join(FIXTURE_DIR, 'fake-jobsched.ts'), 'utf8')
   for (const [from, to] of [
-    ["  readonly pendingState?: 'queued' | 'running'", "  readonly statusExclusive?: boolean | 'absent'\n  readonly statusCpus?: number\n  readonly pendingState?: 'queued' | 'running'"],
-    ['  readonly cgroups: string', '  readonly cgroups: string\n  readonly exclusive: boolean'],
-    ['    scripts,\n  }', "    scripts,\n    exclusive: options.includes('--exclusive'),\n  }"],
-    ['      cpus: job.cpus,', "      ...(scenario.statusExclusive === 'absent' ? {} : {exclusive: scenario.statusExclusive ?? job.exclusive}),\n      cpus: scenario.statusCpus ?? job.cpus,"],
+    ["  readonly pendingState?: 'queued' | 'running'", "  readonly statusExclusive?: boolean | 'absent'\n  readonly statusCpus?: number\n  readonly statusNetwork?: {role: Role; value?: unknown}\n  readonly pendingState?: 'queued' | 'running'"],
+    ['  readonly cgroups: string', '  readonly cgroups: string\n  readonly exclusive: boolean\n  readonly network?: string'],
+    ['    scripts,\n  }', "    scripts,\n    exclusive: options.includes('--exclusive'),\n    network: optionValues(options, '--network')[0],\n  }"],
+    ['      cpus: job.cpus,', "      ...(scenario.statusExclusive === 'absent' ? {} : {exclusive: scenario.statusExclusive ?? job.exclusive}),\n      network: scenario.statusNetwork?.role === job.role ? scenario.statusNetwork.value : job.network,\n      cpus: scenario.statusCpus ?? job.cpus,"],
   ]) {
     expect(schedulerSource.split(from)).toHaveLength(2)
     schedulerSource = schedulerSource.replace(from, to)
@@ -2165,6 +2355,11 @@ interface ReleaseVerdict {
   readonly kit: { readonly revision: string; readonly dirty: boolean; readonly files: Readonly<Record<string, string>> } | null
   readonly reference: { readonly ran: boolean }
   readonly verdict: GateVerdict
+  readonly jobs: Readonly<Record<'candidate' | 'reference', readonly {
+    readonly shard: number; readonly jobId: string; readonly scripts: readonly string[]
+    readonly plannedNetwork: 'on' | 'off'; readonly network: 'on' | 'off' | null
+    readonly cpus: number; readonly cgroups: string; readonly exclusive: boolean
+  }[]>>
 }
 
 function releaseVerdict(run: CliRun, cscbVersion: string = CSCB_VERSION): ReleaseVerdict {
@@ -2174,7 +2369,7 @@ function releaseVerdict(run: CliRun, cscbVersion: string = CSCB_VERSION): Releas
 /** The fields of a run's state.json these tests read. */
 interface RecordedState {
   readonly shardChoice: ShardChoice | null
-  readonly versions: Readonly<Record<string, { readonly candidate: { readonly jobs: Readonly<Record<string, string>> }; readonly reference: { readonly jobs: Readonly<Record<string, string>> } | null }>>
+  readonly versions: Readonly<Record<string, { readonly candidate: { readonly plan: ShardPlan; readonly jobs: Readonly<Record<string, string>> }; readonly reference: { readonly plan: ShardPlan; readonly jobs: Readonly<Record<string, string>> } | null }>>
 }
 
 function stateOf(run: CliRun): RecordedState {
@@ -2230,11 +2425,14 @@ function candidateContext(name: string): string {
 }
 
 /** The not-runnable reason the driver gives for test-13 and `-fmk-real-` scripts. */
-const NOT_RUNNABLE = 'cannot run in the gate: -fmk-real- scripts need a model and test-13 needs the npm registry'
+const NOT_RUNNABLE = 'cannot run in the gate: -fmk-real- scripts need a model and test-13 is excluded from this gate'
 
 describe('the command line over a fake scheduler', () => {
   const runs: Record<string, CliRun> = {}
   const runnerFixtures = new Map<string, Partial<FakeScenario>>()
+  const oldNetworkPlans = new Map<string, ShardPlan>()
+  const oldNetworkPlanFiles = new Map<string, string>()
+  const oldNetworkStateFiles = new Map<string, string>()
   let tagCommit = ''
 
   beforeAll(async () => {
@@ -2304,10 +2502,53 @@ describe('the command line over a fake scheduler', () => {
     }
     const slotScenario = { scripts: SLOT_SCRIPTS, durations: SLOT_DURATIONS }
     const isolationScenario = { scripts: ISOLATION_SCRIPTS, durations: ISOLATION_DURATIONS, burstDriver: BURST_V0191, waitBatches: [] }
+    const networkScenario = { scripts: NETWORK_CLI_SCRIPTS, durations: NETWORK_CLI_DURATIONS, burstDriver: BURST_V0191 }
+    const sharedNetworkFailure = { cand: ['test-20', 'test-75'], ref: ['test-20', 'test-75'] }
+    const resumedOldNetwork = async ({ name, role, submitted, invalidNetwork }: typeof NETWORK_RESUME_CASES[number]): Promise<void> => {
+      // Include all three classes in the reference too: invalidating one shard
+      // must leave valid siblings, rather than a single-shard special case.
+      const failed = ['test-5', 'test-20', 'test-31', 'test-75']
+      const scenario = { ...networkScenario, fail: { cand: failed, ref: failed } }
+      const dir = scenarioDir(name, { ...scenario, ...(!submitted ? { stopBeforeRoleSubmit: role === 'candidate' ? 'cand' : 'ref' } : {}) }, tagCommit)
+      runs[name] = await runGate(dir, ['--shards', '4'])
+      const state = JSON.parse(readFileSync(statePath(name), 'utf8'))
+      const recorded = state.versions[CSCB_VERSION][role]
+      expect(Object.keys(recorded.jobs).length > 0).toBe(submitted)
+      if (invalidNetwork === undefined) {
+        for (const shard of recorded.plan.shards) delete shard.network
+      } else {
+        expect(recorded.plan.shards.length).toBeGreaterThan(1)
+        const networks = recorded.plan.shards.map((shard: PlannedShard) => networkOf(shard))
+        expect(networks.every((network: unknown) => network === 'on' || network === 'off')).toBe(true)
+        recorded.plan.shards[1].network = invalidNetwork
+        expect(recorded.plan.shards.map((shard: PlannedShard) => networkOf(shard))).toEqual(networks.map((network: unknown, index: number) => index === 1 ? invalidNetwork : network))
+      }
+      oldNetworkPlans.set(name, recorded.plan)
+      const planPath = join(runs[name].out, `cscb-${CSCB_VERSION}`, role, 'plan.json')
+      oldNetworkPlanFiles.set(name, readFileSync(planPath, 'utf8'))
+      const stateText = JSON.stringify(state)
+      oldNetworkStateFiles.set(name, stateText)
+      writeFileSync(statePath(name), stateText)
+      scenarioDir(name, scenario, tagCommit)
+      runs[`${name}-resumed`] = await runGate(dir, ['--shards', '4', '--resume'])
+    }
     const otherExclusive = { id: 'j20261216070344-573cb7', name: 'sched-lanes-other-bursts', bot: 'horde_dev_claude_slack_channel_bots', exclusive: true, state: 'queued' }
     const secondExclusive = { ...otherExclusive, id: 'j20261216082242-fb7193', name: 'ad-gate-other-timing', state: 'building' }
     const twoReleases = ['--cscb-version', SECOND_CSCB_VERSION]
     await Promise.all([
+      once('network-match', networkScenario, ['--shards', '4']),
+      once('network-shared', { ...networkScenario, fail: sharedNetworkFailure }, ['--shards', '4']),
+      ...NETWORK_STATUS_CASES.map(({ name, role, value }) => once(name, {
+        ...networkScenario, fail: sharedNetworkFailure, statusNetwork: { role, value },
+      }, ['--only', 'test-20', '--only', 'test-75', '--shards', '1'])),
+      once('network-offline-mismatch', { statusNetwork: { role: 'cand', value: 'on' } }, ['--only', 'test-5', '--shards', '1']),
+      ...NETWORK_RESUME_CASES.map(resumedOldNetwork),
+      twice('network-valid-resume', { ...networkScenario, waitBatches: [], failWaitOnce: true }, ['--shards', '4']),
+      once('network-estimate-mixed', networkScenario),
+      once('network-estimate-two-releases', { ...networkScenario, slots: { limit: 4, active: 0, queued: 0 } }, twoReleases),
+      once('network-estimate-one-slot', { ...networkScenario, slots: { limit: 1, active: 0, queued: 0 } }),
+      once('network-estimate-no-timing', networkScenario, ['--only', 'test-5', '--only', 'test-20', '--only', 'test-75']),
+      once('network-estimate-only-online', networkScenario, ['--only', 'test-20', '--only', 'test-75']),
       ...HELPER_RESUME_CASES.map(resumedHelper),
       // The shard count from the free slots (engineer fix round 3).
       once('slot-choice', { ...slotScenario, slots: { limit: 6, active: 1, queued: 0 } }),
@@ -2420,6 +2661,125 @@ describe('the command line over a fake scheduler', () => {
 
   afterAll(() => {
     if (root !== '') rmSync(root, { recursive: true, force: true })
+  })
+
+  test.each(['network-match', 'network-shared'])('b.sms %s persists one online shard per role and matching scheduler provenance', name => {
+    const run = runs[name]
+    expect(run.code).toBe(0)
+    const v = releaseVerdict(run)
+    expect(v.verdict.reasons).toEqual([])
+    expect(v.verdict.excused).toEqual(name === 'network-shared' ? [f(20), DELIVERY_UPGRADE] : [])
+    const state = stateOf(run)
+    for (const role of (name === 'network-shared' ? ['candidate', 'reference'] : ['candidate']) as ('candidate' | 'reference')[]) {
+      const saved = state.versions[CSCB_VERSION][role]!
+      expect(saved.plan.shards.filter(s => networkOf(s) === 'on')).toHaveLength(1)
+      expect(v.jobs[role].filter(job => job.plannedNetwork === 'on').map(job => job.scripts)).toEqual([
+        [f(1), 'test-2-first.sh', 'test-3-second.sh', f(20), DELIVERY_UPGRADE],
+      ])
+      expect(saved.plan.shards.map(s => [s.shard, networkOf(s), networkOf(s)])).toEqual(v.jobs[role].map(job => [job.shard, job.plannedNetwork, job.network]))
+      const on = v.jobs[role].find(job => job.plannedNetwork === 'on')!
+      expect([on.cpus, on.cgroups, on.exclusive]).toEqual([2, 'readonly', false])
+      expect(JSON.parse(readFileSync(join(run.out, `cscb-${CSCB_VERSION}`, role, 'plan.json'), 'utf8'))).toEqual(saved.plan)
+      const report = readFileSync(join(run.out, `cscb-${CSCB_VERSION}`, 'report.md'), 'utf8')
+      expect(report).toContain('| exclusive | network (planned / reported) |')
+      for (const job of v.jobs[role]) {
+        const cells = report.split('\n').find(line => line.startsWith('| ') && line.includes(`| ${job.jobId} |`))!.split('|').map(cell => cell.trim())
+        expect(cells[8]).toBe(`${job.plannedNetwork} / ${job.network}`)
+        const status = JSON.parse(readFileSync(join(run.out, `cscb-${CSCB_VERSION}`, role, `shard-${job.shard}`, 'status.json'), 'utf8'))
+        expect(status.network).toBe(job.plannedNetwork)
+      }
+    }
+    const submits = run.calls.filter(call => call[0] === 'submit')
+    expect(submits.map(call => optionsOf([jobsched, ...call]).get('--network'))).toEqual(submits.map(call => [call.includes(f(20)) ? 'on' : 'off']))
+    expectBurstIsolation(run)
+  })
+
+  test.each(NETWORK_STATUS_CASES)('b.sms $name fails provenance despite shared script failures and normalizes reports', ({ name, role, reported }) => {
+    const run = runs[name]
+    expect(run.code).toBe(1)
+    const roleName = role === 'cand' ? 'candidate' : 'reference'
+    const v = releaseVerdict(run)
+    const id = stateOf(run).versions[CSCB_VERSION][roleName]!.jobs['1']
+    expect(v.verdict.reasons.map(reason => reason.detail)).toEqual([`${roleName} shard 1: job ${id} network is ${reported}, not on`])
+    expect(v.verdict.reasons.map(reason => reason.kind)).toEqual(['manifest-mismatch'])
+    expect(v.verdict.excused).toEqual([])
+    expect(v.jobs[roleName].map(job => [job.plannedNetwork, job.network])).toEqual([['on', reported === 'unknown' ? null : reported]])
+    if (role === 'cand') expect(run.prepared).toEqual(['cand'])
+    const report = readFileSync(join(run.out, `cscb-${CSCB_VERSION}`, 'report.md'), 'utf8')
+    const status = readFileSync(join(run.out, `cscb-${CSCB_VERSION}`, roleName, 'shard-1', 'status.json'), 'utf8')
+    expect(JSON.parse(status).network).toBe(reported === 'unknown' ? null : reported)
+    expect(report).toContain(`| on / ${reported} |`)
+    for (const text of [run.stdout, run.stderr, status, report, JSON.stringify(v), readFileSync(join(run.out, 'verdict.json'), 'utf8')]) {
+      expect(text).not.toContain('RAW_INVALID_NETWORK_SENTINEL')
+    }
+  })
+
+  test('b.sms an offline job reported online fails provenance too', () => {
+    const run = runs['network-offline-mismatch']
+    const id = stateOf(run).versions[CSCB_VERSION].candidate.jobs['1']
+    expect(run.code).toBe(1)
+    expect(releaseVerdict(run).verdict.reasons.map(reason => reason.detail)).toEqual([`candidate shard 1: job ${id} network is on, not off`])
+    expect(releaseVerdict(run).jobs.candidate.map(job => [job.plannedNetwork, job.network])).toEqual([['off', 'on']])
+    expect(readFileSync(join(run.out, `cscb-${CSCB_VERSION}`, 'report.md'), 'utf8')).toContain('| off / on |')
+  })
+
+  test.each([...NETWORK_RESUME_CASES])('b.sms $name refuses an old plan before replanning or submitting', ({ name, role, submitted }) => {
+    const first = runs[name]
+    const resumed = runs[`${name}-resumed`]
+    expect(first.code).toBe(submitted ? 0 : 2)
+    expect(resumed.code).toBe(2)
+    expect(resumed.stderr).toContain(`ad-gate: the ${role} plan recorded in state.json differs from the one its context gives now${submitted ? ', and jobs were submitted from it' : ''}: start a new --out\n`)
+    expect(resumed.stderr).not.toContain('(unexpected error)')
+    expect(resumed.prepared).toEqual(first.prepared)
+    expect(resumed.calls.slice(first.calls.length).filter(call => call[0] === 'submit')).toEqual([])
+    expect(resumed.events).toEqual(first.events)
+    expect(readFileSync(statePath(name), 'utf8')).toBe(oldNetworkStateFiles.get(name)!)
+    expect(stateOf(resumed).versions[CSCB_VERSION][role]!.plan).toEqual(oldNetworkPlans.get(name)!)
+    expect(readFileSync(join(resumed.out, `cscb-${CSCB_VERSION}`, role, 'plan.json'), 'utf8')).toBe(oldNetworkPlanFiles.get(name)!)
+  })
+
+  test('b.sms a valid network plan resumes an interrupted wait and submits each shard once', () => {
+    const first = runs['network-valid-resume']
+    const resumed = runs['network-valid-resume-resumed']
+    expect(first.code).toBe(2)
+    expect(first.stderr).toContain('fake jobsched: wait interrupted')
+    expect(resumed.code).toBe(0)
+    expect([...submittedNames(resumed)].sort()).toEqual([1, 2, 3, 4].map(k => `adg-${CSCB_VERSION}-cand-s${k}`))
+    expect(resumed.prepared).toEqual(['cand'])
+    expect(stateOf(resumed).versions[CSCB_VERSION].candidate.plan.shards.map(networkOf)).toEqual(['off', 'off', 'on', 'off'])
+    expect(releaseVerdict(resumed).verdict.reasons).toEqual([])
+    expectBurstIsolation(resumed)
+  })
+
+  test.each([
+    ['network-estimate-mixed', 0, { perRelease: 4, jobs: 4, rounds: 1, seconds: 910, workSeconds: 1575, timingSeconds: 515, networkSeconds: 910 }],
+    ['network-estimate-two-releases', 0, { perRelease: 4, jobs: 8, rounds: 2, seconds: 1030, workSeconds: 1575, timingSeconds: 1030, networkSeconds: 1820 }],
+    ['network-estimate-one-slot', 0, { perRelease: 4, jobs: 4, rounds: 3, seconds: 1575, workSeconds: 1575, timingSeconds: 515, networkSeconds: 910 }],
+    ['network-estimate-no-timing', 3, { perRelease: 4, jobs: 4, rounds: 1, seconds: 920, workSeconds: 1020, networkSeconds: 920 }],
+    ['network-estimate-only-online', 3, { perRelease: 4, jobs: 1, rounds: 1, seconds: 920, workSeconds: 920, networkSeconds: 920 }],
+  ] as const)('b.sms %s counts bootstrap once, retains fixed online work and reports non-exclusive rounds', (name, code, expected) => {
+    const run = runs[name]
+    expect(run.code).toBe(code)
+    expect(stateOf(run).shardChoice!.estimate).toEqual(expected)
+    for (const text of [run.stdout, readFileSync(join(run.out, `cscb-${CSCB_VERSION}`, 'report.md'), 'utf8')]) {
+      expect(text).toContain(`${(expected.networkSeconds / 60).toFixed(1)} min`)
+      expect(text).toMatch(/fixed (?:online|network) work/)
+      expect(text).toContain(`${expected.rounds} non-exclusive round(s)`)
+    }
+  })
+
+  test('b.sms the staged context carries filter-setup.ts on both candidate and reference', () => {
+    for (const role of ['candidate', 'reference']) {
+      const context = join(runs['network-shared'].out, `cscb-${CSCB_VERSION}`, role, 'context')
+      expect(existsSync(join(context, 'filter-setup.ts'))).toBe(true)
+      expect(readFileSync(join(context, 'filter-setup.ts'), 'utf8')).toBe(readFileSync(join(REPO_ROOT, 'scripts/ad-gate/template/filter-setup.ts'), 'utf8'))
+    }
+  })
+
+  test('b.sms Dockerfile copies filter-setup.ts into the same image directory as filter-regression.ts', () => {
+    const dockerfile = readFileSync(join(REPO_ROOT, 'scripts/ad-gate/template/Dockerfile'), 'utf8').replace(/\\\n/g, ' ')
+    const copies = dockerfile.split('\n').filter(line => /^COPY\s/.test(line)).map(line => line.trim().split(/\s+/))
+    expect(copies.filter(words => words.includes('filter-setup.ts')).map(words => words.at(-1))).toEqual(['/opt/ad-gate/'])
   })
 
   test('a dry run prepares and plans the candidate, reads the slots once, prints its shard choice and submit commands, and records no choice', () => {

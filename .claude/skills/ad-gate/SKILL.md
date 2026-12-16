@@ -41,7 +41,7 @@ bun scripts/ad-gate/ad-gate.ts --candidate-dist DIR --candidate-version X.Y.Z --
 | `--reference-tag vX.Y.Z` | The reference AD release. Default: the host's `agent-director version`. It must be tagged in the AD checkout and differ from the candidate's version |
 | `--cscb-version X.Y.Z` | A CSCB release to gate; repeatable. Default: npm's `latest`. Naming any replaces the default, so also name the latest release's version to keep it |
 | `--channel ID` | The Slack channel for the scheduler's job notices. Required |
-| `--shards N` | Each release's candidate shard count, 1 to 6. Default: whichever of 4–6 has the shortest estimated finish time on the scheduler's free slots at submission, shared by all releases; ties use fewer jobs. The estimate reserves one slot for serialized timing work (see [Shard choice](#shard-choice)). Overrides the slot reading. Reference subsets use N when given, otherwise up to 6 |
+| `--shards N` | Each release's requested candidate shard count, 1 to 6. Each present online shard and timing batch reserves one; offline ordinary work needs at least one more, so N=1 can need three jobs. Default: whichever of 4–6 has the shortest estimated finish time on the scheduler's free slots at submission, shared by all releases; ties use fewer jobs (see [Shard choice](#shard-choice)). Overrides the slot reading. Reference subsets use N when given, otherwise up to 6 |
 | `--out DIR` | Where the contexts, evidence and verdict go. Required. New or empty, unless `--resume`. Outside the CSCB checkout: what it holds is evidence, never tracked |
 | `--durations FILE` | Measured times (`script<TAB>seconds`, the duration table's header first), overriding the tag's `tests/ci-durations.tsv`: an earlier gate's `measured-durations.tsv` |
 | `--only SCRIPT` | Verification only: run this script (`test-<n>` or its file name), its prerequisites and test-1; repeatable. Never a release verdict |
@@ -57,7 +57,16 @@ reads a token. The AD checkout must hold the reference tag (and, for a
 candidate with no `install.sh`, its commit). `agent-director` must be on
 `PATH` only when `--reference-tag` is not given. No secret is needed: the
 driver passes no `ANTHROPIC_*` or `CI_ANTHROPIC_*` variable to any child, and
-every job runs with its network off. The job image's build uses the network
+no job receives a secret. Tests 20 and 75, with their prerequisite units and
+test-1, share one dedicated network-on shard per release/role when selected;
+every other shard, including the timing batch, has network off. Test-20
+downloads historical AD assets from GitHub; test-75 downloads published
+packages from npm and AD assets from GitHub at run time.
+
+Classification uses the explicit reviewed script-number set `{20, 75}` in
+`scripts/ad-gate/ad-gate.ts`, not filename slugs or script-content inference;
+it applies to older tags too. Test-13 stays excluded from the gate's reviewed
+set. The job image's build uses the network
 for apt, bun, node, cozempic and the bun installs that fill `testuser`'s bun
 cache, and fails unless test-47's install of the downgrade fixture then
 resolves with no network; its last line for that is `CSCB <version>
@@ -66,8 +75,9 @@ proved offline (--offline, and with the network blocked)` (see
 [The job image](../../../docker/README.md#the-job-image)).
 
 Each release/AD role with timing work has one exclusive 5-CPU batch: test-1,
-selected bursts in canonical order, then test-31 last when selected. Ordinary shards
-retain 2 CPUs and read-only cgroups. Every shard gets 4 GiB and 20 GiB disk;
+selected bursts in canonical order, then test-31 last when selected. Offline
+ordinary and online shards retain 2 CPUs and read-only cgroups. Every shard
+gets 4 GiB and 20 GiB disk;
 timing batches also request `--out-max 1g`.
 
 A burst-bearing batch gets
@@ -75,11 +85,16 @@ A burst-bearing batch gets
 
 The manifest's historical `burst_driver` CPU counts (3, 4 or 5) remain facts
 about the tag; actual timing jobs always request 5. Declarations above 5
-are refused. `report.md` and `verdict.json`'s `jobs` show actual CPUs,
-cgroups and exclusivity.
+are refused. `report.md` and `verdict.json`'s `jobs.candidate[]` and
+`jobs.reference[]` rows show actual CPUs, cgroups and exclusivity, plus planned
+and scheduler-reported network (`plannedNetwork` and `network` in JSON).
 
-Missing/unrecognized exclusivity is null/unknown;
-timing provenance requires `exclusive: true` and exactly 5 CPUs.
+Missing or unrecognized exclusivity is `null` in JSON and `-` in the Markdown
+table. Timing provenance requires `exclusive: true` and exactly 5 CPUs.
+Missing or invalid network is null in JSON and `unknown` in Markdown. Both
+roles require reported network to equal the plan; otherwise provenance fails,
+and a reference script failure cannot excuse it. These are scheduler reports,
+not independent observations of container networking.
 
 Timing qualification uses the frozen whole-file SHA-256 allowlist
 `REVIEWED_TIMING_RUNNER_SHA256` in `scripts/ad-gate/ad-gate.ts`. Its one entry,
@@ -99,8 +114,8 @@ selections need no timing qualification.
 `--cgroups writable` needs Docker Engine 28+ on the scheduler's host. On an
 older host the scheduler rejects the job after its build
 (`cgroups-unsupported`), so the gate FAILs that shard with a
-`scheduler-state` reason, `job <id> ended rejected`, and `verdict.json`'s
-`jobs[].reason` holds the scheduler's `writable cgroups require Docker
+`scheduler-state` reason, `job <id> ended rejected`, and the role's job row
+in `verdict.json` records the scheduler's `writable cgroups require Docker
 server 28.0+; version <v>`. A burst-driver shard run with a read-only cgroup
 fails its scripts' `driver-cpu` verdict as `missing`.
 
@@ -109,9 +124,9 @@ host; never drop the scripts. A writable cgroup would let a job rewrite its
 own limits, so the scheduler's supervisor stops any job that changes its
 container cgroup's own `memory.max`, `memory.swap.max`, `cpu.max` or
 `pids.max`: the job ends `failed` with outcome `cgroup-limit-changed`, its
-run is cut short, so the gate FAILs that shard, and `verdict.json`'s
-`jobs[].reason` names the change. The tag's entrypoint sets CPU quotas
-only on its child groups `shard/server` and `shard/driver`, never on the
+run is cut short, so the gate FAILs that shard, and the role's job row in
+`verdict.json` names the change in `reason`. The tag's entrypoint sets CPU quotas
+only on its child cgroups, never on the
 container's own cgroup, the only one the supervisor watches; so that
 outcome means a changed entrypoint or test wrote one of the container's
 own limit files: fix that, never the check.
@@ -146,6 +161,13 @@ be gated with this kit. See
   while other releases' jobs can keep running. It submits the reference
   under the same timing-slot rule and runs just the failed scripts and their
   prerequisites; each failure must fail there too for the gate to pass.
+- **One candidate filter regression.** It runs in the smallest estimated
+  shard, lowest number on ties; the online shard is eligible. Setup uses the
+  shipped client's resolved AD binary with `--delivery busy_send` at AD
+  0.19.0 or later, and client spawn below that version. Observation and cleanup
+  stay on the shipped client; the setup child inherits only the isolated
+  filter environment. See [The filter setup](../../../docker/README.md#the-filter-setup)
+  for bounds, sanitized failure messages and the no-retry rule.
 - **`--only` and `--inject-fail` runs are never release verdicts.** Their
   pass is `NON-RELEASE PASS`, exit 3; every verdict line, `report.md` and
   `verdict.json` (`release: false`, `nonRelease`) say so, a FAIL included.
@@ -168,7 +190,7 @@ downloads every input, so give the Bash call a 10-minute `timeout`.
 
 - Check the `ad-gate: shards:` line (see [Shard choice](#shard-choice)),
   then `ad-gate: CSCB <v> candidate: <n> scripts in <k> shard(s)` and one
-  `s<k>: ~<seconds> s[, filter regression][, exclusive timing batch (5 CPUs[, cgroups writable])]: <scripts>` per shard. Confirm test-1 first and test-31 last in the timing batch.
+  `s<k>: ~<seconds> s, network <on|off>[, filter regression][, exclusive timing batch (5 CPUs[, cgroups writable])]: <scripts>` per shard. Confirm test-1 first, only the test-20/75 unit shard online, and test-31 last in the offline timing batch.
 - The commands follow `ad-gate: dry run: <n> candidate submit command(s)
   across <R> release(s), longest first; nothing is submitted:` (one line).
 - Check the `ad-gate: exclusive timing/burst batches run one at a time across releases and
@@ -232,32 +254,43 @@ jobs count because the scheduler is FIFO. The driver chooses 4–6 candidate
 shards per release to minimise the estimated time for all releases sharing
 those slots, with fewer jobs on a tie.
 
-`fastestShardCount` counts unique ordinary plus timing work for every release,
-with bootstrap counted once. It sums timing work across releases into one
-reserved slot and balances ordinary shards on the remaining slots. With one
-effective free slot all work is serial; the estimate never falls below the
-summed timing work.
+`fastestShardCount` counts unique offline ordinary, online and timing work
+for every release. Bootstrap is counted once: in timing when present,
+otherwise online, otherwise ordinary. It sums timing work across releases
+into one reserved slot; balanced ordinary shards and each release's fixed
+online job share the remaining slots. Extra shards cannot divide online
+work. With one effective free slot all work is serial; the estimate never
+falls below the summed timing work.
 
 This is an approximate script-time estimate, excluding builds, repeated shard
 bootstraps, filter overhead, queueing and reference work. Ordinary work is
-modeled as balanced pieces, not indivisible prerequisite units or exact
-scheduler dispatch. For the real inventory, four free slots choose four
-shards and estimate 9,530 s (158.8 min) for one release or 19,060 s (317.7 min)
-for two.
+modeled as balanced pieces, without indivisible prerequisite units, their
+count cap or exact scheduler dispatch.
 
-A timing batch reserves one requested shard, and mixed `--shards 1` needs two
-jobs. Subsets include only selected roots and prerequisites, without adding
-ACK; `--durations` balances the work and sizes the estimate.
+The online shard and timing batch each reserve one requested shard; remaining
+shards take whole offline ordinary units. All three classes with N=1 or 2
+need three jobs; N=4 gives two ordinary jobs, one online job and one timing
+job when enough units exist. An online-only selection always uses one job.
+Numbering is offline ordinary first, online next, timing last.
 
-For a timing-bearing plan the slot-based log line is one line:
+Subsets include only selected roots and their whole prerequisite units,
+without adding ACK; reference subsets use the same network classification.
+`--durations` balances the work and sizes the estimate. See
+[Planning](../../../docker/README.md#planning) for the allocation formula.
+
+For a plan with online and timing work the slot-based log line is one line:
 
 ```text
-ad-gate: shards: <N> candidate shards per release, from <free> free scheduler slots (<limit> slots, <active> active, <queued> queued at <ISO time>) shared by <R> release(s): an estimated <E> min (<J> jobs; <T> min serialized timing work, reserving one slot; <K> ordinary round(s); the longest release plans <W> min of scripts), the fastest of 4-6
+ad-gate: shards: <N> candidate shards per release, from <free> free scheduler slots (<limit> slots, <active> active, <queued> queued at <ISO time>) shared by <R> release(s): an estimated <E> min (<J> jobs; <O> min fixed online work; <T> min serialized timing work, reserving one slot; <K> non-exclusive round(s); the longest release plans <W> min of scripts), the fastest of 4-6
 ```
 
-Ordinary-only plans retain `<J> jobs in <K> round(s) of <S> min` in place of
-the timing/ordinary-round detail. `estimate.timingSeconds` is optional and
-records the summed serialized timing work when present.
+Without timing, the serialized-timing clause is absent. Without online work,
+timing plans use `<J> jobs; <T> min serialized timing work, reserving one slot;
+<K> ordinary round(s)`; ordinary-only plans use `<J> jobs in <K> round(s) of
+<S> min`. Optional `estimate.timingSeconds` and `estimate.networkSeconds`
+record summed serialized timing and fixed online work respectively, omitted
+when zero. `estimate.workSeconds` is the longest release's unique total
+across all three classes.
 
 With `--shards`, it is `ad-gate: shards: <N> candidate shards per release,
 from --shards` (one line). Reusing a recorded choice adds
@@ -303,7 +336,7 @@ Each release's `<out>/cscb-<v>/verdict.json` holds the evidence:
 | `candidate.manifest`, `reference.manifest` | Every input's version and SHA-256 |
 | `manifestProblems` | Inputs, run.log manifests or job provenance that did not match |
 | `scripts` | Each planned script's outcome line per shard, on the candidate and the reference |
-| `jobs` | Per shard: job ID and name, state, exit, CPUs, cgroup setting and actual exclusivity, queue, build and run seconds, peak memory, OOM facts, context SHA-256 |
+| `jobs.candidate[]`, `jobs.reference[]` | Per shard: job ID and name, state, exit, CPUs, cgroup setting, actual exclusivity, `plannedNetwork` (`on`/`off`), scheduler-reported `network` (`on`/`off`/null), queue, build and run seconds, peak memory, OOM facts, context SHA-256 |
 | `firstSubmitAt`, `verdictAt`, `wallSeconds` | The wall time, first submit to verdict |
 
 A reason's `kind` names its rule: `manifest-mismatch`, `plan-coverage`,
@@ -317,6 +350,9 @@ and which failures the reference can excuse, is in
 inputs and kit, the shard choice, the reasons, one table row per shard and
 per script, and the manifests. For several releases it joins their reports;
 wall times are per release, from that release's first submit to its verdict.
+The shard table's `network (planned / reported)` column shows pairs such as
+`on / on` or `off / unknown`. A provenance failure reports
+`<role> shard <k>: job <id> network is <on|off|unknown>, not <on|off>`.
 
 ## Output layout
 
@@ -363,11 +399,11 @@ These come before the driver writes anything; fix the option and rerun.
 
 ### `--out` and `--resume`
 
-An `--out` from the previous fixed-default kit cannot be resumed with the
-same default options: it recorded a numeric shard count where this kit
-records no override. Keep that evidence and use a new `--out`; the refusal
-is `--resume: the options differ from the recorded run's; give the same
-options` (one line).
+Resume requires matching options and valid `on`/`off` network settings on
+every recorded shard. Old plans without those settings are refused even
+with zero submitted jobs, before any context refresh; the kit does not
+migrate or default them. Keep that evidence and use a new `--out` (see
+[A changed kit or plan](#a-changed-kit-or-plan)).
 
 | Message | What to do |
 |---|---|
@@ -390,7 +426,7 @@ runs. Rerun with `--resume`, or in a new `--out` when an option must change.
 | `npm view claude-slack-channel-bots@latest failed …` or `npm's latest claude-slack-channel-bots is …` | Check registry access, or give `--cscb-version` |
 | `claude-slack-channel-bots <version> has no tag v<version> in the kit's checkout: fetch its tags` | `git fetch --tags` in the CSCB checkout |
 | `--only <name> names no integration script of claude-slack-channel-bots <version>`, or the same for `--inject-fail` | Name a script of that release: `test-<n>` or its file name |
-| `--only <name> names <file>, which cannot run in the gate: -fmk-real- scripts need a model and test-13 needs the npm registry`, or the same for `--inject-fail` | Name another script; the gate never runs these |
+| `--only <name> names <file>, which cannot run in the gate: -fmk-real- scripts need a model and test-13 is excluded from this gate`, or the same for `--inject-fail` | Name another script; the gate never runs these |
 | `--inject-fail <name> is not a planned script` | Name a script the run plans: with `--only`, one of those scripts or their prerequisites |
 | `planning claude-slack-channel-bots <version>: <reason>` | See the planning row below |
 
@@ -399,12 +435,23 @@ runs. Rerun with `--resume`, or in a new `--out` when an option must change.
 | Message | What to do |
 |---|---|
 | `prepare.sh failed for the <role> (exit <n>): <line>; see <path>/prepare.log` | Read `prepare.log` (a download, checksum or tag failed) and fix it. Rerun with `--resume`, or in a new `--out` when an option must change. A line naming `docker/Dockerfile.test.base` is about the downgrade fixture the tag pins (see [The job image](../../../docker/README.md#the-job-image)): a SHA-256 mismatch means npm serves another tarball than the pin, so report it; a tag with no single pin (any before v0.17.0) cannot be gated. A line naming `scripts/ci-run.ts` or `docker/entrypoint.sh` means the tag's burst-driver figures (`DRIVER_CPUS`, `CPUS_PER_SHARD`, `BURST_DRIVER_SCRIPTS`, `split_driver_cpu`) are missing, repeated or disagree: that tag cannot be gated; report it |
-| `planning the <role> for claude-slack-channel-bots <version>: <reason>` | For `"<name>" names no integration script of the tag` or `<file> cannot run in the gate: …`, correct `--only` in a new `--out`. For `the tag's prerequisite headers are refused: …` or `the tag has no test-1`, that release cannot be gated: report it |
+| `planning the <role> for claude-slack-channel-bots <version>: <reason>` | For `"<name>" names no integration script of the tag`, correct `--only` in a new `--out`. `<file> cannot run in the gate: -fmk-real- scripts need a model and test-13 is excluded from this gate` also refuses excluded prerequisites; select work that does not require them, or report an ungateable release. For `the tag's prerequisite headers are refused: …` or `the tag has no test-1`, report the release |
+| `planning the <role> for claude-slack-channel-bots <version>: network-dependent scheduling unit mixes with timing work: <files>` (also under `planning claude-slack-channel-bots <version>`) | The canonical filenames identify one inseparable dependency unit. Report the unsupported selection; never split the unit, enable network on a timing batch or patch the archived tests |
+| `the plan has invalid network assignments: <problems>` | Report the invalid plan; the driver refuses submission. Problems are listed below; never default a missing setting or turn on network for unrelated work |
 | `<context> holds no inputs/cscb-src/tests/integration: prepare.sh extracted no tests from the tag`, `the manifest <path> cannot be read: <reason>`, `the manifest <path> is not JSON: <reason>`, `the manifest <path> has no <cscb\|candidate\|cscb_downgrade> block`, `the manifest <path> has no valid burst_driver (null or {cpus, pattern}); …`, `the tag script <path> cannot be read: <reason>` or `the tag duration table <path> cannot be read: <reason>` | The context is incomplete: read `prepare.log`, then start a new `--out`. A context an earlier kit prepared has no `cscb_downgrade` block or no `burst_driver` |
 | `the manifest <path> asks <n> CPUs for a burst-driver shard, above the approved timing batch size of 5: …` | The tag's declared requirement exceeds the approved batch size; a new `--out` would be refused too. Report it; do not raise the cap |
 | `CSCB <v>: unsupported test-31 ACK batch; archived runner SHA-256 <hash or unavailable> is not a reviewed implementation: …` | Use an allowlisted release, or review the complete runner and then add its hash to `REVIEWED_TIMING_RUNNER_SHA256`. Missing/non-regular/unreadable files and unknown hashes are refused; matching snippets is insufficient. Never patch archived tests or submit ACK separately |
 | `the tag classifies burst-driver scripts by /<pattern>/, not the kit's /<pattern>/: …` | The tag's `BURST_DRIVER_SCRIPTS` differs from the kit's, so the kit cannot tell its burst-driver shards: report it; gate that tag with a kit whose pattern is the tag's |
-| `shard(s) <k> would need a timeout above jobsched's 12 h: use more shards or --durations` | For ordinary work, use more shards; use `--durations` only with measured times. Extra shards cannot split the one timing batch; report an oversized timing plan rather than submit ad hoc batches |
+| `shard(s) <k> would need a timeout above jobsched's 12 h: use more shards or --durations` | For offline ordinary work, use more shards; use `--durations` only with measured times. Extra shards cannot split the online shard or timing batch; report an oversized fixed plan rather than submit ad hoc batches |
+
+Network plan problems are joined by `; ` in the submission refusal and also
+appear in plan validation:
+
+- `shard <k> has no valid network setting`
+- `shard <k> needs network on`
+- `shard <k> enables network without a network script`
+- `shard <k> mixes network and timing work`
+- `more than one network shard in this release/role plan`
 
 ### The scheduler
 
@@ -427,4 +474,5 @@ each wait names the blocking job IDs, names and states and the held batch.
 | Message | What to do |
 |---|---|
 | `the <role> plan recorded in state.json differs from the one its context gives now, and jobs were submitted from it: start a new --out` | Start a new `--out` |
+| `the <role> plan recorded in state.json differs from the one its context gives now: start a new --out` | No jobs were submitted, but the recorded plan lacks valid network settings. Start a new `--out`; do not edit or migrate the saved plan |
 | `the <role> context's <files> differ from the kit's, and jobs were submitted from it: start a new --out` | The kit changed under a running gate: start a new `--out` |
