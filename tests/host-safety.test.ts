@@ -3232,6 +3232,14 @@ function codexProcessFindings(source: string): string[] {
     "if (!under('/test-repo/node_modules', realpathSync(pkg)))", 'await prepare().catch(startupFailure)',
     "import(join(pkg, 'src/delivery-engine.ts'))", "await failureContext.adCall('client-create', () => transport.Client.create()).catch(startupFailure)"], 'guard order')
   order(body('prepare'), ["!existsSync(CODEX_AUTH_MOUNT)", "authContract('prepare')", "Bun.spawn([CODEX_NATIVE, '--version']"], 'version guard')
+  order(body('start'), ["writeFileSync(join(work, 'AGENTS.md')", 'scratchLifecycle!.beforeSpawn()',
+    "client.spawn({ agent: 'codex'", 'agent_args: codexArguments(paths.model)', 'scratchLifecycle!.afterSpawn(instance)',
+    'const ready = await waiting()'], 'prompt-free startup')
+  order(body('captureNativeRecords'), ['if (!queue) return', 'const r = await row()', "!['ended', 'missing'].includes(r.state)",
+    'const fixed = journal()', 'receipts.shimSends(receipts.readShimLog(shimLog))',
+    'readCodexCapture(codexHome, r.jsonl_path)', 'evidence.projectCodexReceiptCapture(bytes, r.session_id, inputs, Date.now())',
+    'evidence.bindCodexConversation(nativeRollouts', 'observation.redactRealObservation(text, process.env) !== text',
+    "record('receipt-projection', value)"], 'native capture boundary')
   const spawns: string[] = []
   forEachNode(sf, node => {
     if (ts.isCallExpression(node) && /^Bun\.(spawn|spawnSync)$/.test(node.expression.getText(sf))) spawns.push(compact(node.getText(sf)))
@@ -3448,6 +3456,12 @@ describe('Codex executable inventory and import safety', () => {
     ['containment removed', 'paths = codexContainment(process.env, realpathSync)', 'paths = {} as any'],
     ['packed package guard removed', "if (!under('/test-repo/node_modules', realpathSync(pkg)))", 'if (false)'],
     ['prepare removed', 'await prepare().catch(startupFailure)', 'void 0'],
+    ['startup prompt restored', 'agent_args: codexArguments(paths.model)', 'agent_args: codexArguments(paths.model, tagDescription)'],
+    ['live capture', "!['ended', 'missing'].includes(r.state)", 'false'],
+    ['unbounded raw capture', 'readCodexCapture(codexHome, r.jsonl_path)', 'readFileSync(r.jsonl_path)'],
+    ['flattened capture', 'evidence.projectCodexReceiptCapture(bytes, r.session_id, inputs, Date.now())', 'evidence.safeCodexEvents(data)'],
+    ['unbound case capture', 'evidence.bindCodexConversation(nativeRollouts', 'unreviewedBinding(nativeRollouts'],
+    ['capture redaction bypass', 'observation.redactRealObservation(text, process.env) !== text', 'false'],
     ['explicit durable successor', "r.kind === 'accepted' && r.seq === pair.successorSeq", 'true'],
     ['foreign shim parent', 'c.parent === child.pid && c.instance === instance', 'true'],
     ['Enter boundary omitted', "calls.some(c => c.key === 'Enter')", 'false'],
@@ -4511,8 +4525,7 @@ describe('static audit: slack-stub-server.ts statically imports only node: built
 
 
 test('shared registered-hook controls bind the actual row and fail closed without replay', async () => {
-  mkdirSync('/tmp/c9', { recursive: true })
-  const scratch = mkdtempSync('/tmp/c9/shared-permission-audit-'), pkg = REPO_ROOT
+  const scratch = mkdtempSync(join(tmpdir(), 'shared-permission-audit-')), pkg = REPO_ROOT
   const captured: unknown[][] = []
   const clock = createFakeClock()
   let oldLifeExited = false, oldLifeExitError = false
@@ -5312,8 +5325,7 @@ describe('displayed-states stub ends an allowed permission turn only through its
     return match[0]
   }).join('\n')
   function controls(body: string, hookRc = 0) {
-    mkdirSync('/tmp/c9', { recursive: true })
-    const root = mkdtempSync('/tmp/c9/stub-permission-turn-')
+    const root = mkdtempSync(join(tmpdir(), 'stub-permission-turn-'))
     try {
       mkdirSync(join(root, 'home'))
       writeFileSync(join(root, 'permission-hook'), `#!/bin/bash
@@ -5476,8 +5488,7 @@ display_controls`)
 function sharedShellControl(names: string[], body: string, options: {
   args?: string[]; env?: Record<string, string>; setup?: (root: string) => void
 } = {}) {
-  mkdirSync('/tmp/c9', { recursive: true })
-  const root = mkdtempSync('/tmp/c9/shared-shell-audit-')
+  const root = mkdtempSync(join(tmpdir(), 'shared-shell-audit-'))
   const source = readFileSync(SCENARIO_PATH, 'utf8')
   writeFileSync(join(root, 'scenario-source.sh'), source)
   const declarations = names.map(name => {
@@ -5545,8 +5556,7 @@ describe('shared helper scratch guards and bounded observations', () => {
     for (const helper of Object.keys(sharedEffects)) expect(HOME_CHECK_EXEMPT.get(helper)).toBeDefined()
   })
   test.each(Object.keys(sharedEffects))('%s classification cannot conceal a newly added file effect', helper => {
-    mkdirSync('/tmp/c9', { recursive: true })
-    const root = mkdtempSync('/tmp/c9/shared-effect-audit-'), copy = join(root, 'scenario.sh')
+    const root = mkdtempSync(join(tmpdir(), 'shared-effect-audit-')), copy = join(root, 'scenario.sh')
     try {
       const source = readFileSync(SCENARIO_PATH, 'utf8'), start = `${helper}() {\n`
       expect(source).toContain(start)
@@ -5565,7 +5575,7 @@ shared_stub_permission() {
 `
     for (const mode of ['valid', 'symlink', 'image']) {
       const r = sharedShellControl([...guards, helper], body + `\n${helper} "$SCENARIO_ROOT/work"`, {
-        env: { PROBE_CASE: mode }, setup(root) { if (mode === 'symlink') symlinkSync('/tmp/c9', join(root, 'stub-hooks-tmp')) },
+        env: { PROBE_CASE: mode }, setup(root) { if (mode === 'symlink') symlinkSync(tmpdir(), join(root, 'stub-hooks-tmp')) },
       })
       expect(r.status === 0).toBe(mode === 'valid')
       if (mode !== 'valid') expect(r.trace).toBe('')
@@ -5656,7 +5666,7 @@ SCENARIO_SLACK_CONTROL="$target"
         if (mode === 'parent-escape') {
           // The target's lexical path stays inside scratch; its real parent escapes.
           const script = join(root, 'declarations.sh')
-          symlinkSync('/tmp/c9', join(root, 'escape'))
+          symlinkSync(tmpdir(), join(root, 'escape'))
           writeFileSync(script, readFileSync(script, 'utf8').replace('target="$SCENARIO_ROOT/target"', 'target="$SCENARIO_ROOT/escape/target"'))
         }
       } })
@@ -5737,7 +5747,7 @@ bun() {
   })
   test.each(['outside', 'state-symlink', 'journal-symlink', 'journal-directory', 'thread-dir-symlink'])('own-post refuses %s before reading evidence', kind => {
     const result = sharedShellControl(ownNames, ownPrelude + '\nshared_wait_own_post_state alpha operation CROOM stamp unresolved', {
-      env: kind === 'outside' ? { SLACK_STATE_DIR: '/tmp/c9' } : {},
+      env: kind === 'outside' ? { SLACK_STATE_DIR: tmpdir() } : {},
       setup(root) {
         const state = join(root, 'state'), journal = join(state, 'threads/alpha.jsonl')
         if (kind === 'journal-symlink' || kind === 'journal-directory') {
@@ -5747,7 +5757,7 @@ bun() {
         }
         if (kind === 'state-symlink' || kind === 'thread-dir-symlink') {
           const path = kind === 'state-symlink' ? state : join(state, 'threads')
-          rmSync(path, { recursive: true }); symlinkSync('/tmp/c9', path)
+          rmSync(path, { recursive: true }); symlinkSync(tmpdir(), path)
         }
       },
     })
@@ -5804,7 +5814,7 @@ bun() {
         if (kind === 'request-symlink') symlinkSync(join(root, 'retained'), join(root, 'state/config.json.request'))
         if (kind === 'temporary-directory') mkdirSync(join(root, 'state/config.json.request.tmp'))
         if (kind === 'damaged-symlink') { unlinkSync(join(root, 'damaged')); symlinkSync(join(root, 'retained'), join(root, 'damaged')) }
-        if (kind === 'parent-escape') { rmSync(join(root, 'state'), { recursive: true }); symlinkSync('/tmp/c9', join(root, 'state')) }
+        if (kind === 'parent-escape') { rmSync(join(root, 'state'), { recursive: true }); symlinkSync(tmpdir(), join(root, 'state')) }
       },
     })
     expect(r.status).not.toBe(0); expect(r.trace).toBe('')

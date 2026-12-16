@@ -2835,32 +2835,32 @@ describe('the /ci images (source audit)', () => {
     return [...files].flatMap(([name, text]) => [
       ...(!FROM_CONSUMERS.includes(name) ? [`unlisted base consumer: ${name}`] : []),
       ...[...text.matchAll(/^\s*FROM\s+(?:--\S+\s+)*(cscb-ci-base:[\w.-]+)/gim)]
-        .filter(match => match[1] !== 'cscb-ci-base:v14').map(match => `${name}: ${match[1]}`),
+        .filter(match => match[1] !== 'cscb-ci-base:v15').map(match => `${name}: ${match[1]}`),
     ])
   }
 
-  test('b.bvq: every FROM consumer is discovered, including candidate, and uses v14', () => {
+  test('b.bvq: every FROM consumer is discovered, including candidate, and uses v15', () => {
     const files = discoverBaseConsumers()
     expect([...files.keys()].sort()).toEqual(FROM_CONSUMERS)
     expect(consumerProblems(files)).toEqual([])
-    expect(BASE_IMAGE).toBe('cscb-ci-base:v14')
+    expect(BASE_IMAGE).toBe('cscb-ci-base:v15')
   })
 
-  test('b.jjf: current base builders and live diagnostics agree on v14', () => {
+  test('b.jjf: current base builders and live diagnostics agree on v15', () => {
     for (const file of [CI_BASE_BUILD_STEP, 'scripts/real-agent-matrix.ts', 'ci-live/lib/docker.ts', 'docker/Dockerfile.live']) {
       const tags = repoFile(file).match(/cscb-ci-base:v[0-9]+/g) ?? []
       expect(tags.length, file).toBeGreaterThan(0)
-      expect([...new Set(tags)], file).toEqual(['cscb-ci-base:v14'])
+      expect([...new Set(tags)], file).toEqual(['cscb-ci-base:v15'])
     }
   })
 
-  test('b.bvq: discovery rejects a new unlisted consumer even on v14', () => {
+  test('b.bvq: discovery rejects a new unlisted consumer even on v15', () => {
     const files = discoverBaseConsumers()
-    files.set('docker/Dockerfile.unlisted', 'FROM cscb-ci-base:v14\n')
+    files.set('docker/Dockerfile.unlisted', 'FROM cscb-ci-base:v15\n')
     expect(consumerProblems(files)).toContain('unlisted base consumer: docker/Dockerfile.unlisted')
   })
 
-  test.each(['v9', 'v10', 'v11', 'v12', 'v13'])('b.bvq: an obsolete %s FROM is refused', tag => {
+  test.each(['v9', 'v10', 'v11', 'v12', 'v13', 'v14'])('b.bvq: an obsolete %s FROM is refused', tag => {
     const file = FROM_CONSUMERS[0]!
     expect(consumerProblems(new Map([[file, `FROM cscb-ci-base:${tag}\n`]]))).toContain(`${file}: cscb-ci-base:${tag}`)
   })
@@ -3166,8 +3166,11 @@ describe('native agent installers and contained heavy image', () => {
       '[[ "${actual%% *}" == "$version" ]]',
     ]) if (!claude.includes(fragment)) problems.push(`Claude lacks ${fragment}`)
     for (const fragment of [
-      'version=0.159.2', 'dir="/opt/codex/$version"',
+      'version=0.166.0', 'dir="/opt/codex/$version"',
       'npm pack --ignore-scripts --pack-destination "$stage" "@openai/codex@$version-linux-x64"',
+      'native="$stage/package/vendor/x86_64-unknown-linux-musl/bin/codex"',
+      'if [[ ! -f "$native" ]]; then',
+      'native="$stage/package/vendor/x86_64-unknown-linux-musl/codex/codex"',
       'file "$native" | grep -q ELF', 'install -m 0755 "$native" "$dir/codex"',
       '"$dir/codex" --version', '[[ "$actual" == "codex-cli $version" ]]',
     ]) if (!codex.includes(fragment)) problems.push(`Codex lacks ${fragment}`)
@@ -3185,7 +3188,10 @@ describe('native agent installers and contained heavy image', () => {
     ['Claude version verification omitted', 'claude', '[[ "${actual%% *}" == "$version" ]]', 'true'],
     ['Codex launcher accepted', 'codex', 'file "$native" | grep -q ELF', 'true'],
     ['Codex version verification omitted', 'codex', '[[ "$actual" == "codex-cli $version" ]]', 'true'],
+    ['Codex primary extraction layout omitted', 'codex', 'native="$stage/package/vendor/x86_64-unknown-linux-musl/bin/codex"', 'native="missing"'],
+    ['Codex fallback extraction layout omitted', 'codex', 'native="$stage/package/vendor/x86_64-unknown-linux-musl/codex/codex"', 'native="missing"'],
     ['Claude installer on host', 'claude', '[[ -e /etc/cscb-ci-image ]]', 'true'],
+    ['Codex installer on host', 'codex', '[[ -e /etc/cscb-ci-image ]]', 'true'],
     ['Codex on PATH', 'codex', 'set -euo pipefail', 'set -euo pipefail\nexport PATH=/opt/codex:$PATH'],
   ])('rejects %s', (_name, file, from, to) => {
     const changed = planted(file === 'claude' ? claude() : codex(), from!, to!)

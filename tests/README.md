@@ -14,7 +14,7 @@ to run each kind safely and how the integration suite is laid out.
 
 ## Pinned AD release and uncertain-input coverage
 
-The base `cscb-ci-base:v14` pins AD runtime and client `0.20.0` independently
+The base `cscb-ci-base:v15` pins AD runtime and client `0.20.0` independently
 of the retained Phase 1 floor `0.12.0` and additional Agent Delivery serving
 floor (see [the floor reference](../docs/agent-director.md#delivery-and-reconnect-compatibility)). Runtime provenance is release commit
 `81f209ca19ee2bfb7792246739c6e34e9a08beef`, verified binary/admin/installer
@@ -22,8 +22,8 @@ hashes and the npm client's separate tarball hash/integrity. The legacy
 `0.17.0` fixture fetches and verifies its own installer. See [the base records](../docker/README.md#what-the-base-holds)
 and [pinned-release failure codes/recovery](../docker/README.md#pinned-agent-director-release-check).
 Every `/ci` admission and prepare recheck FAILs lookup, pin, digest or cached
-base drift without an offline path or override; candidate uses the same v14
-base. The next coordinated base bump is v14 to v15.
+base drift without an offline path or override; candidate uses the same v15
+base. The next coordinated base bump is v15 to v16.
 
 Epic 3's logical qualification runtime/client is the frozen AD RC satisfying
 the Agent Delivery floor, through `/ci --ad-candidate-dist`, while the
@@ -403,6 +403,7 @@ See the testing guide's [fixture assignment contract](../docs/testing-guide.md#f
 tests/
   agent-delivery-upgrade.test.ts    # historical bytes, materializer/generator refusals; proven resumes, final exact take-ins and success/failure leak controls
   fixtures/
+    codex-0.166.0/                # receipt-records.jsonl: native projections; provenance.json: source/transforms and pending transfer verification (see Codex gate and heavy AI)
     shared-channel-upgrade/       # generated reference-0.18.0, new-baseline, pending-edits and manifest
     agent-delivery-upgrade/         # 0.19.4 release-commit (9bd2f3af) bridge-produced config/authority and three queue journals; manifest and regeneration README
   test-helpers/
@@ -613,8 +614,8 @@ tests/
     test-38-fmk-real-cron.sh       # three down-persona fires in order, fire-time timestamps and non-loopback bind
     test-39-fmk-real-fidelity.sh   # Unicode body/attribute rewrites, NFD attachment/display names, paste frames, 850/1,400/1,900-byte bodies; exact receipts, no retype (a send AD refused inside its attempt's window typed nothing), one take-in per part
     test-40-fmk-real-downgrade.sh  # joint rollback to CSCB 0.18.0/AD 0.18.8 on native Claude 2.1.280; separate stores, guarded old start, candidate restore, queue/Thread Memory evidence
-    test-41-fmk-real-codex.sh      # guarded Codex 0.159.2 D1 receipt-only gate: native observations, FIFO/faults,
-                                   # actual harness SIGKILL/recovery and trailing @/$ fidelity; final native gate passed
+    test-41-fmk-real-codex.sh      # guarded Codex 0.166.0 / published AD 0.20.0 D1 receipt-only gate: native observations, FIFO/faults,
+                                   # actual harness SIGKILL/recovery and trailing @/$ fidelity
     test-42-fmk-displayed-current.sh # explicit Typed delayed legacy receipt proof: raw working/displayed idle_screen; aged permissions stay check_permission;
                                    # subagent permission/Stop registered-hook stamp gap < 1000 ms; one prompt and denial closure while waiting;
                                    # real hooks, receipt extension and measured posts; separate covered reconnect, ordinary acceptance, exact AD Final/durable receipt and registered-hook states
@@ -2088,7 +2089,7 @@ Only the CI-image marker is substituted in the isolated child; receipt audits,
 production parsers, CLI logic and stdout/stderr remain real. These host cases
 need no container, installed package, native agent or model call.
 
-Run these controls only in the marked `cscb-ci-base:v14` image or a CI test
+Run these controls only in the marked `cscb-ci-base:v15` image or a CI test
 image derived from it (see
 `docker/README.md`), which supplies Bun, Python 3, Bash and jq. Set
 `AI_CONTROLS_PACKAGE` to the absolute `package/` directory extracted from a
@@ -2105,7 +2106,7 @@ docker run --rm --network none --memory 512m --cpus 1 --pids-limit 128 \
   --mount type=bind,src="$PWD/tests",dst=/tests,readonly \
   --mount type=bind,src="$AI_CONTROLS_PACKAGE",dst=/control/package,readonly \
   --mount type=bind,src="$PWD/node_modules",dst=/control/node_modules,readonly \
-  --entrypoint /usr/local/bin/bun cscb-ci-base:v14 \
+  --entrypoint /usr/local/bin/bun cscb-ci-base:v15 \
   /tests/real-agent/ai-readback-controls.ts
 ```
 
@@ -2456,9 +2457,17 @@ Nothing carrying a login leaves that VM or goes to the scheduler; dev2 runs
 no Codex test. The [scheduler lanes](../docker/README.md#the-scheduler-lanes-lane-2b-and-the-heavy-run) instructions explain the operator entry,
 merged verdict and keyless collab1 environment requirements.
 
-`tests/integration/test-41-fmk-real-codex.sh` is the final D1 gate implementation, discovered by `/ci`. It drives the installed packed wrapper, queue, preparation, engine and Codex receipt matcher through `tests/real-agent/codex-delivery.ts`, with injected persona readings and the existing agent-director shim. It starts no CSCB server or MCP session, passes no home/store override, and launches no production Codex persona. The tag description in `AGENTS.md` and first prompt includes D1's exact sentence: “In this test there is no reply tool; answer only as the test's instructions say.” Fixed product notices and certified fixtures remain unchanged.
+`tests/integration/test-41-fmk-real-codex.sh` is the D1 receipt-only gate implementation, discovered by `/ci`. It runs `/opt/codex/0.166.0/codex` with published AD runtime/client 0.20.0 and drives the installed packed wrapper, queue, preparation, engine and Codex receipt matcher through `tests/real-agent/codex-delivery.ts`, with injected persona readings and the existing agent-director shim. It starts no CSCB server or MCP session, passes no home/store override, and launches no production Codex persona.
 
-Real-agent actions wait on AD `waiting` and typed refusals. Explicit `/compact` trials use the [coverage-aware trigger and hook proof](#explicit-compact-trials) before verifying later exact receipts and durable queue progress. AD supplies lifecycle state; diagnostics omit pane text. No pane or native compaction marker establishes lifecycle state. Admission-timeout pane files are opaque and for human inspection only (see [Delivery audits](#delivery-audits)).
+The tag description and scenario instructions live in `AGENTS.md`, including D1's exact sentence: “In this test there is no reply tool; answer only as the test's instructions say.” No positional/bootstrap first prompt is passed. Fixed product notices and certified fixtures remain unchanged.
+
+AD `waiting` and typed refusals govern real-agent actions; neither pane text nor native compaction markers establish lifecycle state. Explicit `/compact` trials use the [coverage-aware trigger and hook proof](#explicit-compact-trials) before verifying later exact receipts and durable queue progress. Automated diagnostics omit pane text; admission-timeout pane files are opaque and for human inspection only (see [Delivery audits](#delivery-audits)).
+
+Under b.e37, fresh validated own-row AD `waiting` can precede hook-owned session/path publication. `start()` returns that readiness and AI `begin()` starts the engine; ordinary text with `no_enter` and Enter-only input each retain fresh readiness/refusal checks. No dummy input, prompt argv, `allow_pending`, special grace, TUI parsing or transcript-derived readiness is permitted.
+
+After genuine input, require the authoritative nonempty session and contained AD `jsonl_path`, same-Conversation continuity and fresh-case/unique-session isolation; never recompute a Codex path. Native answer/completion checks verify evidence and never authorize keys.
+
+Test 41 retains basic destinations and ten interleaved sources, FIFO, swallowed text/Enter faults, actual child SIGKILL between successful text and Enter with durable recovery, exact tagged/trailing text, duplicate/usage reporting and closing safety. It does not measure server-backed Codex N3; [Test 32 and the call-budget mapping](../docs/testing-guide.md#agent-director-call-budget-checks) remain separate.
 
 The five additional heavy scripts live under `tests/real-agent/`, outside `/ci` discovery. `codex-ai-scenario.sh` sources the shared scenario guards, validates the selected model and explicit independent trial 1–3, then calls the same D1 driver. The default full selection in `scripts/real-agent-matrix.ts` executes all five at three trials each alongside the commit-derived Claude jobs, and requires the host login/model too; see [Heavy inventory and invocation](#heavy-inventory-and-invocation) for the full population.
 
@@ -2482,7 +2491,21 @@ This uses the existing guarded local Codex lifecycle and skips Claude jobs, runt
 
 The Codex corpus prompt requires attribute values XML-decoded exactly once (`&quot;` → `"`, `&lt;` → `<`, `&gt;` → `>`, `&amp;` → `&`); BODY stays byte-exact, including entity spelling. This prompt lives in `codex-delivery.ts`; Claude's separate `ai-scenario.sh` prompt is unchanged.
 
-The `native completion and answer oracle` poll retries pending evidence: a partial trailing JSONL record, no exact post-send take-in yet, or no terminal marker for its own started turn yet. Only a complete snapshot can make a rejection final through an own `task_complete`, `error` or `turn_aborted`; a refusal, classifier/fallback record, wrong model or invalid completion then fails immediately without weakening any completion or answer assertion.
+The `native completion and answer oracle` poll retries pending evidence: a partial trailing JSONL record, no exact post-send take-in yet, or no terminal marker for its own started turn yet. For the first input, including AC15's Enter callback, it also awaits initial session/path publication only when the recorded send session is exactly empty, the validated row is `waiting` or `working`, and no Conversation binding exists, inside the original 180 s send deadline.
+
+A matching nonempty recorded send session remains valid; missing session/path facts are fatal when the recorded send session is nonempty. Lost bindings, invalid published paths and foreign sessions remain fatal. Only a complete snapshot can make a rejection final through an own `task_complete`, `error` or `turn_aborted`; a refusal, classifier/fallback record, wrong model or invalid completion then fails immediately without weakening any completion or answer assertion.
+
+[`fixtures/codex-0.166.0/receipt-records.jsonl`](fixtures/codex-0.166.0/receipt-records.jsonl) and [`provenance.json`](fixtures/codex-0.166.0/provenance.json) retain bounded projections from actual synthetic-test records, with source identities, hashes, capture partitions and transformations in provenance. Preserve envelope/block layout, timestamps and exact test input; replace identities with stable local placeholders and omit unapproved fields.
+
+Read only AD-owned contained paths through the bounded, identity-checked capture reader; never export credentials, private configuration or raw rollouts. The 77 captures contain 92 native positive user take-ins and 77 minimal `session_meta` negative controls; they are separate captures, not one continuous rollout, and original offsets are provenance rather than offsets into reserialized fixtures.
+
+All captured take-ins match the existing profile's `response_item` / `message` / `user` envelope with one `input_text` block and no top-level UUID. The production parser is unchanged. String and multiple/mixed-block content remain compatibility tolerance inside that exact envelope; optional UUID handling preserves durable credit identity and prevents re-crediting historical receipts.
+
+None is an observed native variant or an identified older-only form. Other envelope/content rejection cases are synthetic derivatives, not captured negatives; lifecycle, goal and control events never prove delivery.
+
+`delivery-receipt.test.ts` replays each capture through the real profile, bounded reader, durable queue/credits and scenario consumer; it separately tests synthetic compatibility/negative derivatives, AC106's distinct equal-text offsets, reader boundaries and late AD path binding. `codex-ai-controls.test.ts` checks fixture integrity and input/provenance binding. These unit results do not certify a native run.
+
+Preliminary capture `835e19fa` on gmahoney-test2 reports remote Test 41 and AC11/12/15/20/106 at 3/3 each PASS; complete transfer verification remains pending under `b.xcp` (`transferVerified: false`). Final native qualification on the final commit/package/image/runtime/client runs at the merge gate; no final native PASS is claimed. The [credential-save source compatibility record](../docker/README.md#codex-admission-login-and-scratch-lifecycle) is distinct from observed native results.
 
 Oracle rejections emit `recorded: codex-oracle {"case":"case_13","reason":"read-back-differs","fields":["attributes.user"]}` through the existing redaction. Fields are fixed schema names only; values, answer text and invented JSON keys are never recorded.
 
@@ -2607,8 +2630,6 @@ The no-value boundary applies to `codex-failure`, the snapshot and its retained 
 
 Each trial emits exactly one `duplicates:` line, `tokens:` with input/output/cache-read/cache-creation counts, `recorded: codex-model <name>`, `recorded: codex-completed true` and `recorded: codex-auth-symlink true`. The coordinator validates native version, actual model, completion, usage and trial identity, records `job-codex.json`, and includes observed duplicate/token totals on failure too. Bounded polls use 120 s ordinarily, 180 s for delivery/completion and 300 s for launch; no unchanged automatic paid retry is permitted.
 
-Real-agent actions wait on AD `waiting` and typed refusals. Explicit `/compact` trials use the [coverage-aware trigger and hook proof](#explicit-compact-trials) before verifying later exact receipts and durable queue progress. AD supplies lifecycle state; diagnostics omit pane text. No pane or native compaction marker establishes lifecycle state. Admission-timeout pane files are opaque and for human inspection only (see [Delivery audits](#delivery-audits)).
-
 Codex fixtures verify exact receipt matching independently of AD readiness and typed refusals. Native composer ownership and soft-wrap presentation are not CSCB contracts.
 
 The driver PATH retains the scenario tmux shim. multipart releases a successor only after the actual completed part acknowledgement; crash audit joins actual pre-compaction completed evidence to the surviving suffix without restoring journal records.
@@ -2631,9 +2652,9 @@ They also require oracle precedence before retry sleep, no further sleep when a 
 
 `ai-failure-diagnostics.test.ts` checks the Codex-only retention argument, strict reprojection and retained snapshot secrecy. Both shell adapters execute the extracted real CLI block to verify snapshot-folder forwarding for Codex and its absence for Claude.
 
-These controls use synthetic inputs, with no native acceptance claim.
+These controls use synthetic inputs; the separately indexed native fixture integrity checks above establish no native acceptance.
 
-`codex-ai-controls.test.ts` executes the driver's completion polls and actual multipart callback through the production engine with synthetic rollouts and a simulated clock, checking immediate safe rejections, terminal native failures, unchanged pending-turn bounds, accurate stages and blocked later sends. `codex-delivery-controls.test.ts` also requires each AI prompt's `case` label for criteria 15 and 106 to equal its oracle's; actual SIGKILL stays between successful text return and Enter.
+`codex-ai-controls.test.ts` executes the driver's completion polls and actual multipart callback through the production engine with synthetic rollouts and a simulated clock, checking initial session/path publication within the original deadline, immediate rejection of lost/invalid bindings, terminal native failures, accurate stages and blocked later sends. AC106 controls preserve independent windows when the first send's session is empty and reject foreign nonempty sessions. `codex-delivery-controls.test.ts` covers AD readiness without pre-input session/path facts, refusal rechecks before keys, post-input Conversation binding, bounded schema-preserving capture and stable-file reads; it also requires each AI prompt's `case` label for criteria 15 and 106 to equal its oracle's. Actual SIGKILL stays between successful text return and Enter.
 
 Host-safety audits pin the thirteen-module import graph, including `codex-crash-barrier.ts`, `codex-failure.ts` and `codex-failure-snapshot.ts`, guarded driver/crash-worker and exactly five heavy entrypoints plus shared helper; secrecy audits retain leak checks for config/model readers, fake login helpers and control suites.
 
@@ -3264,7 +3285,7 @@ root, with the existing base image available (no pull/build):
     --mount "type=bind,src=$PWD/tests/runner.sh,dst=/source/runner.sh,readonly" \
     --mount "type=bind,src=$PWD/tests/runner-keep-going-controls.py,dst=/controls.py,readonly" \
     --mount "type=bind,src=$CI_CONTROL_LOCK,dst=/run/cscb-ci-performance.lock,readonly" \
-    --entrypoint /usr/bin/python3 cscb-ci-base:v14 /controls.py
+    --entrypoint /usr/bin/python3 cscb-ci-base:v15 /controls.py
 )
 ```
 

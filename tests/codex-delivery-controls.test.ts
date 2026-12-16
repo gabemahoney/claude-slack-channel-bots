@@ -2,17 +2,20 @@
  * these controls perform no login access, model call or native launch. */
 import { describe, expect, test } from 'bun:test'
 import { isAdErrorInstance } from '../src/ad-error-class.ts'
-import { ErrDialogMaybeOpen, ErrInvalidFlags, ErrSendKeysWhileRelayed, ErrRelayFallenBack } from 'agent-director'
-import { mkdtempSync, mkdirSync, rmSync, symlinkSync, realpathSync, readFileSync, writeFileSync, lstatSync, linkSync, chmodSync, renameSync, existsSync, unlinkSync } from 'node:fs'
+import { ErrDialogMaybeOpen, ErrInvalidFlags, ErrSendKeysWhileRelayed, ErrRelayFallenBack, ErrSubmissionUnconfirmed } from 'agent-director'
+import { constants, mkdtempSync, mkdirSync, rmSync, symlinkSync, realpathSync, readFileSync, writeFileSync, lstatSync, linkSync, chmodSync, renameSync, existsSync, unlinkSync } from 'node:fs'
 import { join } from 'node:path'
+import { tmpdir } from 'node:os'
 import { spawnSync } from 'node:child_process'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
 import { cannedGetResult, makeStubClient } from './test-helpers/agent-director-stub.ts'
-import { codexContainment, codexArguments, configureScratchCodex, createScratchCodexLifecycle, scratchCodexContract, codexRetirementCheckpoint, CODEX_NATIVE, CODEX_AUTH_MOUNT, CODEX_NO_REPLY } from './real-agent/codex-guards.ts'
+import { codexContainment, codexArguments, configureScratchCodex, createScratchCodexLifecycle, scratchCodexContract, codexRetirementCheckpoint, readCodexCapture, under, CODEX_NATIVE, CODEX_AUTH_MOUNT, CODEX_NO_REPLY } from './real-agent/codex-guards.ts'
 import { checkCodexScratchConfigKeys, encodeCodexHostConfigKeys } from '../src/codex-config-keys.ts'
-import { completedCodexTurn, projectCodexRollout, safeCodexEvents } from './real-agent/codex-evidence.ts'
-import { assertNoLeak, fakeToken, BOT_TOKEN_PREFIX } from './test-helpers/credentials.ts'
+import { completedCodexTurn, projectCodexRollout, safeCodexEvents, bindCodexConversation, projectCodexReceiptCapture, CODEX_CAPTURE_MAX_BYTES } from './real-agent/codex-evidence.ts'
+import { assertNoLeak, fakeToken, BOT_TOKEN_PREFIX, writtenFile } from './test-helpers/credentials.ts'
 import { projectCrashProgress, publishCrashProgress, readCrashProgress, waitForCrashBoundary, type CrashProgress } from './real-agent/codex-crash-barrier.ts'
+import { shimSends, readShimLog } from './integration/fixtures/transcript-receipts.ts'
+import { redactRealObservation } from './integration/fixtures/real-observations.ts'
 
 const pinnedTransport = { ErrDialogMaybeOpen, ErrInvalidFlags, ErrSendKeysWhileRelayed, ErrRelayFallenBack }
 const session = 'synthetic-session', model = 'synthetic/model', text = 'synthetic exact input', sentAt = 1000
@@ -73,7 +76,7 @@ describe('round 3 Codex cleanup after a fatal scenario (synthetic; no native pro
 })
 
 describe('Codex driver late AD readiness (synthetic; no native process)', () => {
-  function driver(observations: Record<string, unknown>[]) {
+  function driver(observations: Record<string, unknown>[], rejection?: Error) {
     // Execute the actual poll, identity guard, launch and AI begin closure.
     // The guarded driver entrypoint is never imported or executed.
     const source = readFileSync(join(import.meta.dir, 'real-agent/codex-delivery.ts'), 'utf8')
@@ -86,11 +89,12 @@ describe('Codex driver late AD readiness (synthetic; no native process)', () => 
     expect(begin).toContain('const begin = async ')
     let at = 0, reads = 0, builds = 0
     const records: { label: string; value: any; reads: number }[] = [], checkpoints: string[] = []
+    const sends: Record<string, unknown>[] = []
     const client = makeStubClient({ getFn: ({ instance_id }) => {
       const observation = observations[Math.min(reads++, observations.length - 1)]!
       return cannedGetResult({ instance_id, agent: 'codex', labels: { tag_prompt: '1' }, relay_mode: 'on',
         cwd: '/synthetic/work', state: 'waiting', session_id: session, ...observation })
-    } })
+    }, sendKeysFn: params => { sends.push({ ...params }); if (rejection) throw rejection; return {} } })
     const program = `
       const { client, join, codexArguments, CODEX_NATIVE, Date, Bun, record, authContract, buildEngine } = deps;
       let instance, stage, lastKey, engines, aiCase, fatalOracle;
@@ -102,51 +106,69 @@ describe('Codex driver late AD readiness (synthetic; no native process)', () => 
       const tagDescription = 'synthetic instructions', queue = { items: () => [{ accepted: { seq: 7 } }] };
       const scratchLifecycle = { beforeSpawn() {}, afterSpawn() {} };
       const writeFileSync = () => {}, stopEngine = async () => {};
-      ${['poll', 'row', 'waiting', 'start'].map(extract).join('\n')}
+      ${['poll', 'row', 'waiting', 'start', 'sendWaiting'].map(extract).join('\n')}
       ${begin}
-      return { begin, sessions };
+      return { begin, sessions, sendWaiting };
     `
     const actual = new Function('deps', `with (deps) { ${new Bun.Transpiler({ loader: 'ts' }).transformSync(program)} }`)({
       failure: failureModule, failureSnapshot, ...failureModule, ...failureSnapshot, transport: pinnedTransport, isAdErrorInstance,
-      client, join, codexArguments, CODEX_NATIVE, Date: { now: () => at }, Bun: { sleep: async (ms: number) => { at += ms } },
+      client, join, codexArguments, CODEX_NATIVE, ErrSubmissionUnconfirmed, Date: { now: () => at }, Bun: { sleep: async (ms: number) => { at += ms } },
       record: (label: string, value: any) => records.push({ label, value, reads }),
       authContract: (checkpoint: string) => checkpoints.push(checkpoint), buildEngine: async () => { builds++ },
-    }) as { begin(label: string, instructions: string): Promise<number>; sessions: Set<string> }
-    return { ...actual, records, checkpoints, reads: () => reads, builds: () => builds, elapsed: () => at }
+    }) as { begin(label: string, instructions: string): Promise<number>; sessions: Set<string>; sendWaiting(params: Record<string, unknown>): Promise<unknown> }
+    return { ...actual, records, checkpoints, sends, reads: () => reads, builds: () => builds, elapsed: () => at }
   }
 
-  test.each(['already valid', 'empty then valid', 'working then waiting'])('begins only with a validated waiting session: %s', async kind => {
-    const observations = kind === 'empty then valid' ? [{ session_id: '' }, { session_id: '' }, {}]
-      : kind === 'working then waiting' ? [{ state: 'working' }, {}] : [{}]
-    const d = driver(observations)
+  test.each([undefined, '', null])('pre-input waiting needs no session/path facts: %j', async session_id => {
+    const d = driver([{ session_id, jsonl_path: undefined }])
     expect(await d.begin('case-one', 'synthetic instructions')).toBe(7)
-    expect([...d.sessions]).toEqual([session]); expect(d.builds()).toBe(1)
+    expect([...d.sessions]).toEqual([]); expect(d.reads()).toBe(1); expect(d.builds()).toBe(1)
     expect(d.checkpoints).toEqual(['postidle'])
-    expect(d.records.filter(r => r.label === 'launch').map(r => r.reads)).toEqual([observations.length])
+    expect(d.records.filter(r => r.label === 'launch')).toHaveLength(1)
+    expect(d.sends).toEqual([])
+    assertNoLeak(d.records)
   })
-  test.each(['', 123])('times out without declaring readiness or building for session %j', async session_id => {
-    const d = driver([{ session_id }])
+  test.each(['pending', 'working'])('does not admit %s as readiness', async state => {
+    const d = driver([{ state }])
     await expect(d.begin('case-one', 'synthetic instructions')).rejects.toThrow('AD waiting row: observation incomplete within bound')
-    const bound = d.records.find(r => r.label === 'bound')!
-    expect(bound.value.step).toBe('AD waiting row'); expect(d.elapsed()).toBe(bound.value.milliseconds)
-    expect([...d.sessions]).toEqual([]); expect(d.builds()).toBe(0)
-    expect(d.checkpoints).toEqual([]); expect(d.records.some(r => r.label === 'launch')).toBe(false)
+    expect(d.builds()).toBe(0); expect(d.checkpoints).toEqual([])
+    expect(d.records.some(r => r.label === 'launch')).toBe(false)
   })
-  test('rejects a foreign instance even with a nonempty waiting session', async () => {
+  test('waits for the correct AD row, with no bootstrap input', async () => {
+    const d = driver([{ state: 'pending', session_id: '' }, { session_id: '' }])
+    expect(await d.begin('case-one', 'synthetic instructions')).toBe(7)
+    expect(d.reads()).toBe(2); expect(d.elapsed()).toBe(250)
+  })
+  test('rejects a foreign row before declaring readiness', async () => {
     const d = driver([{ instance_id: 'foreign' }])
     await expect(d.begin('case-one', 'synthetic instructions')).rejects.toThrow('wrong native row identity')
-    expect(d.records).toEqual([]); expect([...d.sessions]).toEqual([]); expect(d.builds()).toBe(0)
+    expect(d.records).toEqual([]); expect(d.builds()).toBe(0)
   })
-  test.each(['', 'unvalidated-session'])('begin retains the validated row when a later read would have session %j', async session_id => {
-    const d = driver([{}, { session_id }])
-    expect(await d.begin('case-one', 'synthetic instructions')).toBe(7)
-    expect([...d.sessions]).toEqual([session]); expect(d.reads()).toBe(1); expect(d.builds()).toBe(1)
-  })
-  test('rejects a previously used conversation before building the next case', async () => {
-    const d = driver([{}])
+  test('rechecks AD before each ordinary text and Enter, without allow_pending', async () => {
+    const d = driver([{ session_id: '' }])
     await d.begin('case-one', 'synthetic instructions')
-    await expect(d.begin('case-two', 'synthetic instructions')).rejects.toThrow('AI case did not get a fresh native conversation')
-    expect([...d.sessions]).toEqual([session]); expect(d.builds()).toBe(1)
+    await d.sendWaiting({ text, no_enter: true }); await d.sendWaiting({ key: 'Enter' })
+    expect(d.reads()).toBe(3)
+    expect(d.sends).toEqual([{ instance_id: 'cscb_codex_case_one', text, no_enter: true }, { instance_id: 'cscb_codex_case_one', key: 'Enter' }])
+    assertNoLeak(d.sends)
+  })
+  test('typed refusal stops the call without retry or an Enter', async () => {
+    const rejection = new ErrDialogMaybeOpen('send-keys', 'ErrDialogMaybeOpen', 'synthetic refusal')
+    const d = driver([{ session_id: '' }], rejection)
+    await d.begin('case-one', 'synthetic instructions')
+    await expect(d.sendWaiting({ text, no_enter: true })).rejects.toBe(rejection)
+    expect(d.sends).toHaveLength(1); expect(d.reads()).toBe(2)
+  })
+  test('post-input identities are stable and unique across cases', () => {
+    const data = sample().data, history = new Map<string, typeof data>()
+    const bind = (instance: string, path: string, value = data) => bindCodexConversation(history, value, instance, path)
+    history.set(session, bind('case-one', '/contained/one'))
+    expect(bind('case-one', '/contained/one').session).toBe(session)
+    expect(() => bind('case-one', '/contained/two')).toThrow('identity changed')
+    expect(() => bind('case-one', '/contained/one', { ...data, session: 'another' })).toThrow('identity changed')
+    expect(() => bind('case-two', '/contained/two')).toThrow('reused across cases')
+    expect(() => bind('case-two', '/contained/one', { ...data, session: 'another' })).toThrow('reused across cases')
+    expect(bind('case-two', '/contained/two', { ...data, session: 'another' }).session).toBe('another')
   })
 })
 
@@ -155,7 +177,7 @@ describe('D1 crash-worker checkpoints and durable-pair boundary (synthetic; no n
     stage: 'startup', firstSeq: null, successorSeq: null, prepared: false, clientReady: false, queueReady: false,
     textStarted: false, textReturned: false, failed: false, errors: 0, error: 'none', ...patch })
   function fixture() {
-    const root = mkdtempSync('/tmp/codex-crash-control-'), checkpoint = join(root, 'progress.json'), marker = join(root, 'marker.json')
+    const root = mkdtempSync(join(tmpdir(), 'codex-crash-control-')), checkpoint = join(root, 'progress.json'), marker = join(root, 'marker.json')
     let at = 0
     const child = { pid: 321, exitCode: null as number | null, signalCode: null as string | null }
     const diagnostics: any[] = [], order: string[] = []
@@ -284,7 +306,7 @@ describe('D1 crash-worker checkpoints and durable-pair boundary (synthetic; no n
       expect(f.order).toEqual(['diagnostic', 'cleanup']); assertNoLeak(f.diagnostics)
     })
   test('checkpoint publication leaves the target absent or complete during a partial temporary write', () => {
-    const root = mkdtempSync('/tmp/codex-atomic-control-'), file = join(root, 'marker.json')
+    const root = mkdtempSync(join(tmpdir(), 'codex-atomic-control-')), file = join(root, 'marker.json')
     try {
       const source = readFileSync(join(import.meta.dir, 'real-agent/codex-crash-barrier.ts'), 'utf8')
       const declaration = source.match(/^export function publishCrashProgress[\s\S]*?^\}/m)![0].replace('export ', '')
@@ -304,7 +326,7 @@ describe('D1 crash-worker checkpoints and durable-pair boundary (synthetic; no n
     } finally { rmSync(root, { recursive: true, force: true }) }
   })
   test.each(['success', 'transport rejection', 'arbitrary error'])('actual driver text callback records %s without streams or exception text', async kind => {
-    const root = mkdtempSync('/tmp/codex-driver-checkpoint-')
+    const root = mkdtempSync(join(tmpdir(), 'codex-driver-checkpoint-'))
     try {
       const source = readFileSync(join(import.meta.dir, 'real-agent/codex-delivery.ts'), 'utf8')
       const extract = (name: string) => source.match(new RegExp(`^(?:async )?function ${name}[\\s\\S]*?^\\}`, 'm'))![0]
@@ -368,7 +390,7 @@ function shellFunction(name: string) {
 
 describe('D1 closing enforcement without a CSCB server (synthetic shell evidence)', () => {
   test.each(['integration/test-41-fmk-real-codex.sh', 'real-agent/codex-ai-scenario.sh'])('%s gives the harness the tmux shim path', file => {
-    const root = mkdtempSync('/tmp/codex-driver-path-')
+    const root = mkdtempSync(join(tmpdir(), 'codex-driver-path-'))
     try {
       const source = readFileSync(join(import.meta.dir, file), 'utf8')
       const launch = source.split('\n').find(line => line.includes('codex-delivery.ts') && /\bbun\b/.test(line))!
@@ -388,7 +410,7 @@ describe('D1 closing enforcement without a CSCB server (synthetic shell evidence
     } finally { rmSync(root, { recursive: true, force: true }) }
   })
   function closing(options: { name?: string; before?: string; after?: string; omit?: boolean; subshell?: boolean } = {}) {
-    const root = mkdtempSync('/tmp/codex-closing-'), scratch = join(root, 'scenario')
+    const root = mkdtempSync(join(tmpdir(), 'codex-closing-')), scratch = join(root, 'scenario')
     mkdirSync(scratch)
     const ad = join(scratch, 'ad.log'), tmux = join(scratch, 'tmux.log'), record = join(scratch, 'record')
     writeFileSync(ad, [
@@ -461,7 +483,7 @@ function withScratchLifecycle(run: (fixture: {
   root: string; home: string; stateDir: string; config: string; receipt: string
   checks: unknown[]; writeConfig(text: string): void; guard(projection?: string): ReturnType<typeof createScratchCodexLifecycle>
 }) => void) {
-  const root = mkdtempSync('/tmp/codex-lifecycle-'), home = join(root, '.codex'), stateDir = join(root, 'state'), checks: unknown[] = []
+  const root = mkdtempSync(join(tmpdir(), 'codex-lifecycle-')), home = join(root, '.codex'), stateDir = join(root, 'state'), checks: unknown[] = []
   try {
     mkdirSync(home, { mode: 0o700 }); mkdirSync(stateDir, { mode: 0o700 })
     // This deliberately dangling link proves guards never open login bytes.
@@ -491,6 +513,268 @@ function sample(values = rows()) {
 }
 function result(values: any[]) { const { data, window } = sample(values); return completedCodexTurn(data, window) }
 
+describe('Native receipt projections (synthetic controls; not native provenance)', () => {
+  const project = (values: any[], input = [{ text, sentAt }]) => projectCodexReceiptCapture(bytes(values), session, input, sentAt + 100)
+  function captured<T>(action: () => T): { output?: T; error?: unknown } {
+    try { return { output: action() } } catch (error) { return { error } }
+  }
+  function refused(result: { output?: unknown; error?: unknown }, message = 'Codex receipt capture unavailable or invalid') {
+    assertNoLeak(result)
+    expect(result.output).toBeUndefined()
+    expect(result.error).toBeInstanceOf(Error)
+    expect((result.error as Error).message).toBe(message)
+  }
+  test('retains actual envelopes, string/array forms, block boundaries and optional identity presence', () => {
+    const values = rows().slice(0, 1)
+    values.push(native('response_item', { type: 'message', role: 'user', id: 'private-id', turn_id: 'private-turn',
+      content: [{ type: 'input_text', text: text.slice(0, 5) }, { type: 'input_text', text: text.slice(5), id: null }] }))
+    values.push(native('event_msg', { type: 'user_message', message: text, turn_id: 'private-turn' }))
+    values.push(native('response_item', { type: 'message', role: 'user', content: text, session_id: session }))
+    const out = project(values)
+    expect(out.records.map(r => r.input)).toEqual([null, 0, 0, 0])
+    expect(out.records[1]!.record).toEqual({ type: 'response_item', timestamp: values[1]!.timestamp,
+      payload: { type: 'message', role: 'user', id: 'capture-id-1', turn_id: 'capture-id-2',
+        content: [{ type: 'input_text', text: text.slice(0, 5) }, { type: 'input_text', text: text.slice(5), id: null }] } })
+    expect(out.records[2]!.record.payload).toEqual({ type: 'user_message', message: text, turn_id: 'capture-id-2' })
+    expect(out.records[3]!.record.payload.content).toBe(text)
+    expect(out.records[3]!.record.payload.session_id).toBe('capture-session')
+    expect(out.records[0]!.record).toEqual({ type: 'session_meta', timestamp: values[0]!.timestamp, payload: { id: 'capture-session' } })
+    expect(out.windows).toEqual([{ input: 0, sentAt }])
+    expect(out.records.at(-1)!.end).toBe(bytes(values).length)
+    for (const secret of ['private-id', 'private-turn', session]) expect(JSON.stringify(out)).not.toContain(secret)
+    assertNoLeak(out)
+  })
+  test('omits unrelated native text, config, account metadata and unknown keys before output', () => {
+    const token = fakeToken(BOT_TOKEN_PREFIX), privateValue = 'private-unrelated-account-value'
+    const values = rows()
+    for (const row of values) Object.assign(row, { auth: token, cwd: privateValue, headers: { Authorization: token } })
+    for (const row of values) Object.assign(row.payload, { config: token, privateValue })
+    values[4]!.payload.content[0].text = token + privateValue
+    values[3]!.payload.content[0].privateValue = privateValue
+    values[3]!.payload.content[0].secret = token
+    const out = project(values)
+    expect(out.records).toHaveLength(2)
+    expect(out.records[1]!.record.payload.content).toEqual([{ type: 'input_text', text }])
+    expect(JSON.stringify(out)).not.toContain(privateValue)
+    const root = mkdtempSync(join(tmpdir(), 'codex-projection-'))
+    try {
+      const file = join(root, 'projection.json')
+      writeFileSync(file, JSON.stringify(out), { mode: 0o600 })
+      assertNoLeak({ writtenFile: writtenFile(file), output: out })
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  })
+  test.each(['object-text', 'empty-array', 'null-content', 'private-content', 'private-message', 'same-text'])(
+    'refuses ambiguous %s representations without retaining data or establishing take-in', kind => {
+      const token = fakeToken(BOT_TOKEN_PREFIX, 'ambiguous-native-record')
+      const content = kind === 'object-text' ? [{ type: 'input_text', text: { private: token } }]
+        : kind === 'empty-array' ? [] : kind === 'null-content' ? null : kind === 'private-content' ? token
+        : [{ type: 'input_text', text }]
+      const ambiguous = native('event_msg', { type: 'user_message', content, message: kind === 'private-message' ? token : text })
+      // Refuse even beside an independently valid take-in; silently skipping
+      // an ambiguous matching record must not authorize a partial capture.
+      for (const valid of [[], [rows()[3]]]) refused(captured(() => project([rows()[0], ...valid, ambiguous])))
+    })
+  test('malformed selected text blocks cannot be ignored beside a valid take-in', () => {
+    const malformed = native('response_item', { type: 'message', role: 'user', content: [
+      { type: 'input_text', text }, { type: 'input_text', text: { private: fakeToken(BOT_TOKEN_PREFIX) } },
+    ] })
+    refused(captured(() => project([rows()[0], rows()[3], malformed])))
+  })
+  test.each(['foreign-owner', 'missing-owner', 'duplicate-owner', 'stale', 'missing-text', 'foreign-session', 'invalid-time', 'unreviewed-block'])('refuses %s without raw diagnostics', kind => {
+    const values = rows(), token = fakeToken(BOT_TOKEN_PREFIX)
+    if (kind === 'foreign-owner') values[0]!.payload.id = token
+    if (kind === 'missing-owner') values.shift()
+    if (kind === 'duplicate-owner') values.push(values[0]!)
+    if (kind === 'stale') values[3]!.timestamp = new Date(sentAt - 1).toISOString()
+    if (kind === 'missing-text') values[3]!.payload.content[0].text = token
+    if (kind === 'foreign-session') values[3]!.payload.session_id = token
+    if (kind === 'invalid-time') values[3]!.timestamp = `${token} private time`
+    if (kind === 'unreviewed-block') values[3]!.payload.content[0].type = token
+    refused(captured(() => project(values)))
+  })
+  test.each(['partial', 'invalid-json', 'non-object'])('refuses %s as capture evidence', kind => {
+    let data = bytes(rows())
+    if (kind === 'partial') data = data.subarray(0, -1)
+    if (kind === 'invalid-json') data = Buffer.from(`${fakeToken(BOT_TOKEN_PREFIX)}\n`)
+    if (kind === 'non-object') data = Buffer.from('null\n')
+    refused(captured(() => projectCodexReceiptCapture(data, session, [{ text, sentAt }], sentAt + 100)))
+  })
+  test('serialized-byte limit refuses below the record-count cap', () => {
+    expect(CODEX_CAPTURE_MAX_BYTES).toBe(131072)
+    const longText = 'synthetic'.padEnd(16384, 'a')
+    const row = native('event_msg', { type: 'user_message', message: longText })
+    const values = [rows()[0], ...Array.from({ length: 7 }, () => row)]
+    const input = [{ text: longText, sentAt }]
+    const out = project(values, input)
+    const size = out.records.reduce((n, record) => n + Buffer.byteLength(JSON.stringify(record)) + 1, 0)
+    expect(out.records).toHaveLength(8); expect(size).toBeLessThan(CODEX_CAPTURE_MAX_BYTES)
+    values.push(row)
+    expect(values.length).toBeLessThan(512)
+    refused(captured(() => project(values, input)))
+    assertNoLeak(out)
+  })
+  test('record-count limit refuses below the serialized-byte cap', () => {
+    const row = { type: 'event_msg', timestamp: sentAt + 1, payload: { type: 'user_message', message: text } }
+    const values = [rows()[0], ...Array.from({ length: 511 }, () => row)], out = project(values)
+    const size = out.records.reduce((n, record) => n + Buffer.byteLength(JSON.stringify(record)) + 1, 0)
+    expect(out.records).toHaveLength(512)
+    expect(size + Buffer.byteLength(JSON.stringify(out.records.at(-1))) + 1).toBeLessThan(CODEX_CAPTURE_MAX_BYTES)
+    refused(captured(() => project([...values, row])))
+    assertNoLeak(out)
+  })
+  test('capture does not require production receipt or completed-turn acceptance', () => {
+    const values = [rows()[0], native('event_msg', { type: 'user_message', message: text })]
+    const output = project(values), oracle = captured(() => result(values))
+    assertNoLeak({ output, oracle })
+    expect(output.records[1]!.record.payload.message).toBe(text)
+    expect(oracle.output).toBeUndefined(); expect(oracle.error).toBeInstanceOf(Error)
+    expect((oracle.error as Error).message).toContain('no exact post-send user take-in')
+  })
+  test('fractional-millisecond shim time is retained and still rejects pre-send take-in', () => {
+    const preciseSend = sentAt + 0.125, values = rows()
+    const out = project(values, [{ text, sentAt: preciseSend }])
+    expect(out.windows).toEqual([{ input: 0, sentAt: preciseSend }])
+    values[3]!.timestamp = new Date(sentAt).toISOString()
+    refused(captured(() => project(values, [{ text, sentAt: preciseSend }])))
+    assertNoLeak(out)
+  })
+  test('every sent synthetic input needs its own native take-in', () => {
+    refused(captured(() => project(rows(), [{ text, sentAt }, { text: 'another exact input', sentAt }])))
+    const values = rows(); values[3]!.payload.role = 'assistant'
+    refused(captured(() => project(values)))
+  })
+  test.each(['valid', 'wrong-row', 'live-row', 'missing-session', 'missing-path', 'foreign-owner', 'wrong-case', 'no-send', 'unrelated-text', 'damaged'])('actual driver capture branch with %s data', async kind => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'codex-capture-driver-'))), codexHome = join(root, 'home/.codex')
+    const path = join(codexHome, 'sessions', 'rollout.jsonl'), shimLog = join(root, 'shim.log')
+    mkdirSync(join(codexHome, 'sessions'), { recursive: true })
+    const source = readFileSync(join(import.meta.dir, 'real-agent/codex-delivery.ts'), 'utf8')
+    const extract = (name: string) => source.match(new RegExp(`^async function ${name}[\\s\\S]*?^\\}`, 'm'))![0]
+    const records: unknown[] = [], token = fakeToken(BOT_TOKEN_PREFIX)
+    const own = 'cscb_codex_gate', work = join(root, 'work')
+    const value: any = { instance_id: own, agent: 'codex', labels: { tag_prompt: '1' }, relay_mode: 'on', cwd: work,
+      state: 'ended', session_id: session, jsonl_path: path }
+    if (kind === 'wrong-row') value.instance_id = token
+    if (kind === 'live-row') value.state = 'waiting'
+    if (kind === 'missing-session') value.session_id = ''
+    if (kind === 'missing-path') value.jsonl_path = ''
+    const values = [rows()[0], native('event_msg', { type: 'user_message', message: text, private: token })]
+    if (kind === 'foreign-owner') values[0]!.payload.id = token
+    if (kind === 'unrelated-text') values[1]!.payload.message = token
+    const quote = (s: string) => s.replace(/[^A-Za-z0-9_/-]/g, '\\$&')
+    writeFileSync(shimLog, kind === 'no-send' ? '' : ['call', sentAt / 1000, 20, 10, 'bun',
+      `send-keys --instance-id ${kind === 'wrong-case' ? 'cscb_codex_foreign' : own} --text ${quote(text)} --no-enter`].join('\t') + '\n')
+    writeFileSync(path, kind === 'damaged' ? token + '\n' : bytes(values))
+    try {
+      const program = `let lastRow = null, lastRollout = null;
+        ${extract('row')}\n${extract('captureNativeRecords')}\nreturn captureNativeRecords();`
+      let error: unknown
+      try {
+        await new Function('deps', `with (deps) { ${new Bun.Transpiler({ loader: 'ts' }).transformSync(program)} }`)({
+          queue: {}, instance: own, work, codexHome, shimLog, CODEX_NATIVE,
+          failure: failureModule, failureSnapshot, failureContext: failureModule.createCodexFailureContext({}, () => false),
+          client: makeStubClient({ getFn: () => cannedGetResult(value) }),
+          journal: () => [{ kind: 'fixed', parts: [text] }], receipts: { shimSends, readShimLog }, readCodexCapture,
+          evidence: { projectCodexReceiptCapture, bindCodexConversation }, nativeRollouts: new Map(),
+          Date: { now: () => sentAt + 100 }, process: { argv: ['bun', 'driver', 'gate'], env: {} }, paths: { model },
+          observation: { redactRealObservation }, record: (label: string, projection: unknown) => records.push({ label, projection }),
+        })
+      } catch (caught) { error = caught }
+      if (kind === 'valid') {
+        expect(error).toBeUndefined(); expect(records).toHaveLength(1)
+        expect(records[0]).toMatchObject({ label: 'receipt-projection', projection: { instance: own, version: 1, nativeVersion: '0.166.0',
+          records: [{ input: null }, { input: 0, record: { type: 'event_msg', payload: { type: 'user_message', message: text } } }] } })
+      } else { expect(error).toBeInstanceOf(Error); expect(records).toEqual([]) }
+      expect(error).not.toBeInstanceOf(ReferenceError)
+      assertNoLeak({ records, error })
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  })
+  test('file boundary refuses symlinks, directories, foreign files and hardlinks', () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'codex-capture-file-'))), home = join(root, 'home')
+    mkdirSync(join(home, 'sessions'), { recursive: true })
+    const path = join(home, 'sessions', 'capture.jsonl'), external = join(root, 'external')
+    try {
+      writeFileSync(path, bytes(rows()), { mode: 0o600 }); writeFileSync(external, fakeToken(BOT_TOKEN_PREFIX))
+      const output = readCodexCapture(home, path)
+      expect(output).toEqual(bytes(rows())); assertNoLeak(output)
+      const refuseFile = (file: string) => refused(captured(() => readCodexCapture(home, file)), 'Codex receipt capture file unavailable or invalid')
+      refuseFile(external); refuseFile(join(home, 'sessions'))
+      const link = join(home, 'sessions', 'link'); symlinkSync(external, link)
+      refuseFile(link)
+      linkSync(path, join(home, 'sessions', 'hardlink'))
+      refuseFile(path)
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  })
+  test.each(['valid', 'oversize', 'opened-size', 'opened-device', 'opened-inode', 'after-size', 'after-device', 'after-inode', 'final-size', 'final-mtime'])(
+    'bounded capture reader checks %s through deterministic filesystem observations', kind => {
+      const source = readFileSync(join(import.meta.dir, 'real-agent/codex-guards.ts'), 'utf8')
+      const declaration = source.match(/^export function readCodexCapture[\s\S]*?^\}/m)![0].replace(/^export /, '')
+      const raw = Buffer.from(kind === 'valid' ? 'synthetic rollout bytes' : fakeToken(BOT_TOKEN_PREFIX, 'private-rollout'))
+      const calls: string[] = []
+      const base = { size: kind === 'oversize' ? 32 * 1024 * 1024 + 1 : raw.length, dev: 7, ino: 11, nlink: 1, uid: 1000,
+        mtimeMs: 10, isFile: () => true, isSymbolicLink: () => false }
+      let stats = 0, fstats = 0
+      const stat = (phase: string) => ({ ...base,
+        size: kind === `${phase}-size` ? base.size + 1 : base.size,
+        dev: kind === `${phase}-device` ? base.dev + 1 : base.dev,
+        ino: kind === `${phase}-inode` ? base.ino + 1 : base.ino,
+        mtimeMs: kind === `${phase}-mtime` ? base.mtimeMs + 1 : base.mtimeMs,
+      })
+      const read = new Function('deps', `with (deps) { ${new Bun.Transpiler({ loader: 'ts' }).transformSync(declaration)}; return readCodexCapture; }`)({
+        join, under, constants, process: { getuid: () => 1000 }, realpathSync: (path: string) => path,
+        lstatSync: () => { calls.push('lstat'); return stat(stats++ ? 'after' : 'before') },
+        fstatSync: () => { calls.push('fstat'); return stat(fstats++ ? 'final' : 'opened') },
+        openSync: () => { calls.push('open'); return 5 }, closeSync: () => calls.push('close'),
+        readSync: (_fd: number, target: Buffer, offset: number, length: number, position: number) => {
+          calls.push('read')
+          if (kind === 'oversize') throw new Error('unexpected oversized read')
+          return raw.copy(target, offset, position, position + length)
+        },
+      }) as typeof readCodexCapture
+      const result = captured(() => read('/synthetic/home', '/synthetic/home/sessions/rollout.jsonl'))
+      assertNoLeak({ result, calls })
+      if (kind === 'valid') { expect(result.error).toBeUndefined(); expect(result.output).toEqual(raw) }
+      else refused(result, 'Codex receipt capture file unavailable or invalid')
+      if (kind === 'oversize') expect(calls).toEqual(['lstat'])
+      else if (kind.startsWith('opened-')) expect(calls).toEqual(['lstat', 'open', 'fstat', 'close'])
+      else expect(calls).toEqual(['lstat', 'open', 'fstat', 'read', 'lstat', 'fstat', 'close'])
+    })
+  test.each(['ai', 'gate', 'stop', 'kill', 'retire', 'capture', 'close', 'auth'])('actual dispatcher captures after oracle failure with %s cleanup', async leg => {
+    const source = readFileSync(join(import.meta.dir, 'real-agent/codex-delivery.ts'), 'utf8')
+    const boundary = source.lastIndexOf('\ntry {\n  const [command, file]')
+    expect(boundary).toBeGreaterThan(0)
+    const order: string[] = [], records: { label: string; value: any }[] = [], errors: string[] = []
+    const retained: unknown[] = [], privateError = new Error(fakeToken(BOT_TOKEN_PREFIX, 'native-capture-cleanup'))
+    const step = (name: string) => { order.push(name); if (leg === name) throw privateError }
+    const proc = { argv: ['bun', 'driver', leg === 'gate' ? 'gate' : 'ai', '13'], exitCode: 0 }
+    const own = 'cscb_codex_gate'
+    const client = makeStubClient({ getFn: () => cannedGetResult({ instance_id: own }),
+      killFn: () => { step('kill'); return undefined } })
+    const program = `return (async () => { ${source.slice(boundary)} })();`
+    await new Function('deps', `with (deps) { ${new Bun.Transpiler({ loader: 'ts' }).transformSync(program)} }`)({
+      process: proc, queue: {}, instance: own, liveInstances: new Set([own]), stage: 'synthetic-oracle', lastKey: null, fatalOracle: undefined,
+      ai: async () => { step('scenario'); throw privateError }, gate: async () => { step('scenario'); throw privateError },
+      retainCaughtFailure: (error: unknown) => retained.push(error),
+      failureContext: { matchingLatch: () => undefined, map: () => ({ errorClass: 'other', reason: 'oracle-rejected', detail: {} }),
+        adCall: async (verb: string, fn: () => unknown) => verb === 'close' ? step('close') : fn() },
+      crashCheckpoint: () => {}, crashProgress: { stage: 'synthetic', errors: 0 },
+      record: (label: string, value: any) => records.push({ label, value }), console: { error: (s: string) => errors.push(s), log: () => {} },
+      client, poll: async (_name: string, fn: () => unknown) => fn(), projectFailureState: () => ({ state: 'working' }),
+      join, paths: { root: '/synthetic' }, writeFileSync: () => {}, stopEngine: async () => step('stop'),
+      retired: async () => step('retire'), captureNativeRecords: async () => step('capture'), authContract: () => step('auth'),
+    })
+    expect(proc.exitCode).toBe(1); expect(retained[0]).toBe(privateError)
+    expect(records[0]!.label).toBe('failure')
+    const captureExpected = !['kill', 'retire'].includes(leg)
+    expect(order).toEqual(['scenario', 'stop', 'kill', ...(leg === 'kill' ? [] : ['retire']),
+      ...(captureExpected ? ['capture'] : []), 'close', 'auth'])
+    expect(records.at(-1)).toEqual({ label: 'capture-cleanup', value: {
+      engineStopped: leg !== 'stop', nativeRetired: captureExpected, transportClosed: leg !== 'close', authChecked: leg !== 'auth',
+    } })
+    if (leg === 'capture') expect(errors).toContain('FAIL: codex-delivery: receipt capture unavailable or invalid')
+    assertNoLeak({ records, errors })
+  })
+})
+
 describe('D1 scratch and model refusal contract', () => {
   const env = { SCENARIO_ROOT: '/tmp/synthetic-codex', HOME: '/tmp/synthetic-codex/home', TMUX_TMPDIR: '/tmp/synthetic-codex/tmux', CODEX_TEST_MODEL: model }
   test('only contained paths and the explicitly selected model are returned', () => {
@@ -506,7 +790,7 @@ describe('D1 scratch and model refusal contract', () => {
     expect(() => codexContainment({ ...env, [name as string]: value }, p => p)).toThrow()
   })
   test.each(['HOME', 'TMUX_TMPDIR'])('%s symlink escape is refused after resolution', name => {
-      const root = mkdtempSync('/tmp/codex-containment-')
+      const root = mkdtempSync(join(tmpdir(), 'codex-containment-'))
     try {
       const scratch = join(root, 'scratch'), home = join(scratch, 'home'), tmux = join(scratch, 'tmux'), outside = join(root, 'outside')
       mkdirSync(scratch); mkdirSync(outside)
@@ -514,13 +798,12 @@ describe('D1 scratch and model refusal contract', () => {
         if (kind === name) symlinkSync(outside, path!)
         else mkdirSync(path!)
       }
-      expect(() => codexContainment({ SCENARIO_ROOT: scratch, HOME: home, TMUX_TMPDIR: tmux, CODEX_TEST_MODEL: model }, realpathSync)).toThrow('escape')
+      expect(() => codexContainment({ SCENARIO_ROOT: '/tmp/virtual/scratch', HOME: '/tmp/virtual/scratch/home', TMUX_TMPDIR: '/tmp/virtual/scratch/tmux', CODEX_TEST_MODEL: model }, p => p === '/tmp' ? root : realpathSync(p.replace('/tmp/virtual', root)))).toThrow('escape')
     } finally { rmSync(root, { recursive: true, force: true }) }
   })
-  test('D1 launch carries model, update/file-store controls, sandbox, policy and first prompt', () => {
-    const prompt = `synthetic tag description\n${CODEX_NO_REPLY}`
-    const args = codexArguments(model, prompt)
-    expect(args).toEqual(['-c', `model="${model}"`, '-c', 'check_for_update_on_startup=false', '-c', 'cli_auth_credentials_store="file"', '-c', 'tui.show_tooltips=false', '-a', 'never', '-s', 'workspace-write', prompt])
+  test('D1 launch carries model, startup controls and policy with no startup prompt', () => {
+    const args = codexArguments(model)
+    expect(args).toEqual(['-c', `model="${model}"`, '-c', 'check_for_update_on_startup=false', '-c', 'cli_auth_credentials_store="file"', '-c', 'tui.show_tooltips=false', '-a', 'never', '-s', 'workspace-write'])
     expect(args.some(arg => arg.startsWith('--home') || arg.startsWith('--store-path'))).toBe(false)
     assertNoLeak(args)
   })
@@ -571,7 +854,7 @@ describe('D1 scratch preparation and disposable observation cleanup', () => {
       'const rollout = async () => { events.push("retain:rollout"); };',
       'const record = (_label, value) => records.push(value);',
       'const poll = async (_label, check) => { for (let n = 0; n < 3; n++) { const value = await check(); if (value !== undefined) return value; } throw scenarioFailure; };',
-      stop, extract('row'), extract('retired'), extract('retire'), gate, 'return gate;',
+      'async function captureNativeRecords() {}', stop, extract('row'), extract('retired'), extract('retire'), gate, 'return gate;',
     ].join('\n')
     const run = new Function('client', 'codexRetirementCheckpoint', 'liveInstances', 'events', 'records', 'scenarioFailure', 'engines', 'preparation', 'lifecycle', 'queue', 'deps',
       `with (deps) { ${new Bun.Transpiler({ loader: 'ts' }).transformSync(program)} }`)(
@@ -605,7 +888,7 @@ describe('D1 scratch preparation and disposable observation cleanup', () => {
     assertNoLeak({ events, records, error })
   })
   test.each(['absent', 'existing', 'escaped-parent', 'symlink', 'hardlink'])('%s AD config stays inside scratch', kind => {
-    const root = mkdtempSync('/tmp/codex-config-')
+    const root = mkdtempSync(join(tmpdir(), 'codex-config-'))
     try {
       const scratch = join(root, 'scratch'), home = join(scratch, 'home'), parent = join(home, '.config/agent-director')
       const outside = join(root, 'outside'), target = join(outside, 'config.toml'), config = join(parent, 'config.toml')
@@ -630,7 +913,7 @@ describe('D1 scratch preparation and disposable observation cleanup', () => {
     } finally { rmSync(root, { recursive: true, force: true }) }
   })
   test.each(['valid', 'regular-auth', 'foreign-target', 'config', 'public-home'])('%s auth contract projects only independent metadata booleans', kind => {
-    const root = mkdtempSync('/tmp/codex-contract-'), home = join(root, '.codex')
+    const root = mkdtempSync(join(tmpdir(), 'codex-contract-')), home = join(root, '.codex')
     try {
       mkdirSync(home, { mode: 0o700 })
       const auth = join(home, 'auth.json')

@@ -1,4 +1,4 @@
-/** Synthetic oracle controls only; never start a native agent or read a login. */
+/** Synthetic oracle controls and exported fixture integrity; no native launch or login access. */
 import { afterEach, describe, expect, test } from 'bun:test'
 import { createHash } from 'node:crypto'
 import { existsSync, readFileSync, mkdtempSync, rmSync } from 'node:fs'
@@ -8,10 +8,11 @@ import { join } from 'node:path'
 import { isAdErrorInstance } from '../src/ad-error-class.ts'
 import { codexAC15Body, codexAC15Message, codexAICases, codexSlackInput, tagReadback, assertCodexAnswer, assertCodexNoShell, assertCodexMultipart, assertCodexDuplicateTakeins, codexMultipartSender } from './real-agent/codex-ai.ts'
 import { projectCodexRollout, type CodexWindow } from './real-agent/codex-evidence.ts'
-import { assertNoLeak } from './test-helpers/credentials.ts'
+import { assertNoLeak, writtenFile } from './test-helpers/credentials.ts'
 import { buildTagParts } from '../src/tag-wrapper.ts'
 import * as oracle from './real-agent/codex-ai.ts'
 import * as evidence from './real-agent/codex-evidence.ts'
+import { under } from './real-agent/codex-guards.ts'
 import { makeEngineHarness, type EngineHarness } from './test-helpers/delivery-engine.ts'
 import * as transport from '../src/agent-director-errors.ts'
 import { errSubmissionUnconfirmed, makeStubCallLog, makeStubClient } from './test-helpers/agent-director-stub.ts'
@@ -83,32 +84,38 @@ function project(rows: any[] = turn()) {
 
 describe('Codex driver completion diagnostics (synthetic; no native process)', () => {
   // Execute the actual driver functions/poll body, without its guarded entrypoint.
-  function driver(kind: 'answer' | 'duplicate', data: ReturnType<typeof project> | ReturnType<typeof project>[], first = window, expectation: unknown = expected, activeCase?: string, secondWindow?: CodexWindow, submission?: { error?: unknown; settle?: Promise<void> }) {
+  function driver(kind: 'answer' | 'duplicate' | 'duplicate-from-send', data: ReturnType<typeof project> | ReturnType<typeof project>[], first = window, expectation: unknown = expected, activeCase?: string, secondWindow?: CodexWindow, submission?: { error?: unknown; settle?: Promise<void> }) {
     const source = readFileSync(new URL('./real-agent/codex-delivery.ts', import.meta.url), 'utf8')
     const extract = (name: string) => {
       const declaration = source.match(new RegExp(`^(?:async )?function ${name}[\\s\\S]*?^\\}`, 'm'))?.[0]
       if (!declaration) throw new Error(`missing driver declaration: ${name}`)
       return declaration.replaceAll("(await import('./codex-ai.ts'))", 'oracle').replaceAll("await import('./codex-ai.ts')", 'deps.oracle')
     }
-    const start = submission ? '    await sendWaiting({ text: first.text })' : "    await poll('second actual exact DM take-in and completion'"
+    const constructWindows = kind === 'duplicate-from-send'
+    const start = constructWindows ? '    const item = queue.item(key, seq), sent = item.records.find'
+      : submission ? '    await sendWaiting({ text: first.text })' : "    await poll('second actual exact DM take-in and completion'"
     expect(source.split(start)).toHaveLength(2)
-    const duplicate = source.slice(source.indexOf(start), source.indexOf('    const actual = [...receipts.shimSends'))
+    const end = constructWindows ? '    stage = `${aiCase}-accept count query`' : '    const actual = [...receipts.shimSends'
+    const duplicate = source.slice(source.indexOf(start), source.indexOf(end))
     expect(duplicate).toContain('assertCodexDuplicateTakeins')
     let at = secondWindow?.sentAt ?? 1000, reads = 0
     const started = at
     const records: { label: string; value: any }[] = []
     const order: string[] = [], calls = makeStubCallLog()
-    const client = makeStubClient({ ...calls, sendKeysFn: async () => {
+    const submitted: { instanceId: string; text: string | undefined; at: number; words: string[] }[] = [], duplicateProofs: number[][] = []
+    const client = makeStubClient({ ...calls, sendKeysFn: async params => {
       order.push('send')
       await submission?.settle
       order.push('settled')
       if (submission && 'error' in submission) throw submission.error
+      submitted.push({ instanceId: params.instance_id, text: params.text, at, words: [] })
       return {}
     } })
     const program = `
       const { oracle, evidence, data, first, record, Date, Bun, rollout, client, transport, waiting } = deps;
       const { ErrSubmissionUnconfirmed } = transport;
-      const instance = 'synthetic';
+      const instance = 'synthetic', seq = 1, shimLog = '/synthetic/shim.log';
+      const receipts = deps.receipts;
       const paths = { model: '${model}' }, AC106_CASE = 'AC106';
       let aiCase = '${activeCase ?? (kind === 'answer' ? 'AI-AC11-case_01' : 'AI-AC106')}', stage = 'ai_11_0-idle';
       let fatalOracle;
@@ -123,19 +130,25 @@ describe('Codex driver completion diagnostics (synthetic; no native process)', (
       ${['crashError', 'crashCheckpoint', 'currentFailureSnapshot', 'retainCaughtFailure'].map(extract).join('\n')}
       ${extract('poll')}
       ${extract('completedItem')}
-      ${submission ? extract('sendWaiting') : ''}
-      const run = async () => { ${kind === 'answer' ? 'return await completedItem(1, 1, deps.expected, true)' : duplicate} };
+      ${submission || constructWindows ? extract('sendWaiting') : ''}
+      const run = async () => { ${kind === 'answer' ? 'return await completedItem(1, 1, deps.expected, true)' : duplicate}
+        ${constructWindows ? 'return { first, second };' : ''} };
       return { run, surface: async () => { try { return await run() } catch (error) { ${actualScenarioCatch(source)} } }, stage: () => stage };
     `
     const actual = new Function('deps', `with (deps) { ${new Bun.Transpiler({ loader: 'ts' }).transformSync(program)} }`)({
-      oracle, evidence, data, first, expected: expectation, client, waiting: async () => { order.push('waiting') }, failure, failureSnapshot, ...failure, ...failureSnapshot, transport, isAdErrorInstance, stateDir: privateFailureState(),
+      oracle: { ...oracle, assertCodexDuplicateTakeins: (...args: Parameters<typeof oracle.assertCodexDuplicateTakeins>) => {
+        const result = oracle.assertCodexDuplicateTakeins(...args)
+        duplicateProofs.push(result.map(turn => turn.receipt.offset))
+        return result
+      } }, evidence, data, first, expected: expectation, client, waiting: async () => { order.push('waiting') }, failure, failureSnapshot, ...failure, ...failureSnapshot, transport, isAdErrorInstance, stateDir: privateFailureState(),
+      receipts: { readShimLog: () => [], shimSends: () => submitted },
       lastKey: null, process: { argv: ['bun', 'driver', 'ai'], env: {}, exitCode: 0 }, console: { error: () => {} },
       second: secondWindow ?? { session, model, offset: 0, sentAt: 1000, text: first.text },
       record: (label: string, value: any) => { assertNoLeak(value); order.push(`record:${label}`); records.push({ label, value }) },
       Date: { now: () => at }, Bun: { sleep: async (ms: number) => { at += ms } },
       rollout: async () => { order.push('proof'); return { data: Array.isArray(data) ? data[Math.min(reads++, data.length - 1)] : (reads++, data) } },
     }) as { run(): Promise<unknown>; surface(): Promise<unknown>; stage(): string }
-    return { ...actual, records, order, calls, elapsed: () => at - started, reads: () => reads }
+    return { ...actual, records, order, calls, duplicateProofs, elapsed: () => at - started, reads: () => reads }
   }
 
   describe('AC106 combined send outcome', () => {
@@ -147,6 +160,30 @@ describe('Codex driver completion diagnostics (synthetic; no native process)', (
       expect(d.calls).toEqual({ ...makeStubCallLog(), sendKeysCalls: [{ instance_id: 'synthetic', text: window.text }] })
       assertNoLeak(d.records)
     }
+
+    test.each(['', session, 'foreign-session'])('constructs duplicate windows from durable session %j through the final recheck', async durableSession => {
+      const d = driver('duplicate-from-send', [firstData, firstData, completed, completed], { ...window, session: durableSession }, expected, undefined, second)
+      let result: unknown, error: unknown
+      try { result = await d.run() } catch (caught) { error = caught }
+      assertNoLeak({ result, error, records: d.records, calls: d.calls, proofs: d.duplicateProofs })
+      if (durableSession === 'foreign-session') {
+        expect(result).toBeUndefined(); expect(error).toBeInstanceOf(Error)
+        expect((error as Error).message).toContain('two actual identical DM take-ins not established')
+        expect(d.duplicateProofs).toEqual([])
+        expect(d.records).toEqual([{ label: 'oracle', value: { case: 'AC106', reason: 'duplicate-takeins-differ', fields: ['takeins'] } }])
+        expect(d.reads()).toBe(3)
+      } else {
+        expect(error).toBeUndefined(); expect(result).toEqual({ first: window, second })
+        expect(d.duplicateProofs).toHaveLength(2)
+        expect(d.duplicateProofs[0]![0]).toBeLessThan(second.offset)
+        expect(d.duplicateProofs[0]![1]).toBeGreaterThanOrEqual(second.offset)
+        expect(d.duplicateProofs[1]).toEqual(d.duplicateProofs[0])
+        expect(d.stage()).toBe('AI-AC106-duplicate take-in recheck')
+        expect(d.reads()).toBe(4)
+      }
+      expect(d.elapsed()).toBe(250)
+      sentOnce(d)
+    })
 
     test.each(['success', 'typed keys sent'] as const)('%s waits for the one send, then requires the actual late duplicate proof', async kind => {
       let release!: () => void
@@ -395,6 +432,124 @@ describe('round 2 Codex multipart through the real engine (synthetic; no native 
   })
 })
 
+describe('AC15 first-input AD publication (synthetic; no native process)', () => {
+  const instance = 'synthetic-first-input', work = '/synthetic/work', codexHome = '/synthetic/codex'
+  const path = join(codexHome, 'sessions', 'rollout.jsonl')
+  const ready = { instance_id: instance, agent: 'codex', labels: { tag_prompt: '1' }, relay_mode: 'on', cwd: work,
+    state: 'waiting', family_state: 'waiting', transcript_status: 'no_session', session_id: '', jsonl_path: '' }
+  const published = { session_id: session, jsonl_path: path, transcript_status: 'available' }
+  const encode = (rows: any[]) => Buffer.from([{ type: 'session_meta', payload: { id: session } }, ...rows]
+    .map(row => JSON.stringify(row) + '\n').join(''))
+  const completed = encode(turn(window.text, { status: 'received' }))
+
+  async function run(options: {
+    rows: readonly Record<string, unknown>[]; bytes?: readonly Buffer[]; durableSession?: string; startAt?: number;
+    prior?: boolean; readError?: unknown; noSend?: boolean;
+  }) {
+    const source = readFileSync(new URL('./real-agent/codex-delivery.ts', import.meta.url), 'utf8')
+    const extract = (name: string) => source.match(new RegExp(`^(?:async )?function ${name}[\\s\\S]*?^\\}`, 'm'))![0]
+      .replaceAll("await import('./codex-ai.ts')", 'deps.oracle')
+    const callback = source.slice(source.indexOf('    multipartSend = oracle.codexMultipartSender'), source.indexOf('\n    try {\n      stage = `${aiCase}-accept`'))
+    expect(callback).toContain('answers.push(await completedItem')
+    let at = options.startAt ?? window.sentAt, gets = 0, reads = 0
+    const records: { label: string; value: unknown }[] = [], observedRows: unknown[] = []
+    const calls = makeStubCallLog(), nativeRollouts = new Map<string, evidence.CodexRollout>()
+    if (options.prior) nativeRollouts.set(session, { ...project(), binding: { instance, path } })
+    const client = makeStubClient({ ...calls, getFn: () => {
+      const value = { ...ready, ...options.rows[Math.min(gets++, options.rows.length - 1)] }
+      observedRows.push(failureSnapshot.projectCodexRowSummary(value, instance, work))
+      return value as any
+    } })
+    const program = `
+      const { client, instance, work, codexHome, nativeRollouts, record, Date, Bun } = deps;
+      const paths = { model: '${model}' }, key = 'synthetic', AC15_CASE = 'AC15';
+      const item = { accepted: { seq: 1 }, fixed: { parts: [deps.text] }, records: deps.sends };
+      const queue = { item: () => item, items: () => [item] };
+      const answers = [], after = 0, body = 'synthetic multipart body';
+      let fatalOracle, aiCase = 'AI-AC15', stage = 'initial', multipartSend;
+      let lastRow = null, lastRollout = null;
+      const failureContext = failure.createCodexFailureContext(transport, deps.isAdErrorInstance);
+      ${['throwFatalOracle', 'latchFatalOracle', 'currentFailureSnapshot', 'row', 'rollout', 'poll', 'completedItem'].map(extract).join('\n')}
+      ${callback}
+      return { send: params => { throwFatalOracle(); return multipartSend(params) }, answers,
+        stage: () => stage, map: error => failureContext.map(error) };
+    `
+    const actual = new Function('deps', `with (deps) { ${new Bun.Transpiler({ loader: 'ts' }).transformSync(program)} }`)({
+      client, instance, work, codexHome, nativeRollouts, evidence, oracle, failure, failureSnapshot, transport, isAdErrorInstance,
+      join, under, process: { argv: ['bun', 'driver', 'ai'] }, text: window.text,
+      sends: options.noSend ? [] : [{ kind: 'sent', part: 1, session_id: options.durableSession ?? '', transcript_size: 0, at: window.sentAt }],
+      record: (label: string, value: unknown) => { records.push({ label, value }) },
+      Date: { now: () => at }, Bun: { sleep: async (ms: number) => { at += ms } },
+      realpathSync: (value: string) => value,
+      readFileSync: () => {
+        reads++
+        if (options.readError) throw options.readError
+        const snapshots = options.bytes ?? [completed]
+        return snapshots[Math.min(reads - 1, snapshots.length - 1)]
+      },
+    })
+    await actual.send({ instance_id: instance, text: window.text, no_enter: true })
+    let error: unknown, laterError: unknown
+    try { await actual.send({ instance_id: instance, key: 'Enter' }) } catch (caught) { error = caught }
+    if (error !== undefined) {
+      try { await actual.send({ instance_id: instance, text: 'successor', no_enter: true }) } catch (caught) { laterError = caught }
+      expect(laterError).toBe(error)
+    }
+    const result = { error, laterError, diagnostic: error === undefined ? undefined : actual.map(error),
+      records, calls, observedRows, answers: actual.answers, stage: actual.stage(), gets, reads, elapsed: at - window.sentAt }
+    assertNoLeak(result)
+    // Exactly the original text and Enter: polling may neither resend nor release a successor on failure.
+    expect(calls.sendKeysCalls).toEqual([{ instance_id: instance, text: window.text, no_enter: true }, { instance_id: instance, key: 'Enter' }])
+    expect(result.stage).toBe(options.noSend ? 'initial' : 'AI-AC15-part-1-native completion and answer oracle')
+    return result
+  }
+
+  test.each(['session-first', 'path-first'] as const)('%s publication waits after the first Enter, then requires an exact completed acknowledgement', async order => {
+    // Native failure metadata supplies waiting/no_session and these two record kinds only.
+    // All content and the later successful turn here are explicitly synthetic.
+    const result = await run({ rows: [{}, order === 'session-first' ? { session_id: session } : { jsonl_path: path }, published],
+      bytes: [encode([turn()[0]!]), completed] })
+    expect(result.error).toBeUndefined()
+    expect(result.observedRows[0]).toMatchObject({ state: 'waiting', jsonlPathPresent: false, sessionIdPresent: false })
+    expect(result.answers).toHaveLength(1)
+    expect(result.answers[0].send.session).toBe(session)
+    expect(result.answers[0].answer).toBe(JSON.stringify({ status: 'received' }))
+    expect(result.gets).toBe(4); expect(result.reads).toBe(2); expect(result.elapsed).toBe(750)
+    expect(result.records.map(r => r.label)).toEqual(['rollout-model', 'completed-turn'])
+  })
+
+  test('absent publication consumes only the remaining durable-send deadline and never reads a guessed file', async () => {
+    const result = await run({ rows: [{}], startAt: window.sentAt + 179500 })
+    expect(result.diagnostic).toMatchObject({ reason: 'observation-bound-exceeded', detail: {} })
+    expect(result.elapsed).toBe(180000); expect(result.gets).toBe(2); expect(result.reads).toBe(0)
+    expect(result.answers).toEqual([])
+    expect(result.records).toEqual([{ label: 'bound', value: { step: 'native completion and answer oracle', milliseconds: 500 } }])
+  })
+
+  test.each([
+    ['foreign row', { rows: [{ instance_id: 'foreign' }] }, 'ad-row-identity-mismatch', 0],
+    ...['pending', 'ended', 'missing'].map(state => [state, { rows: [{ state }] }, 'rollout-path-unavailable', 0] as const),
+    ['known send session', { rows: [{}], durableSession: session }, 'rollout-path-unavailable', 0],
+    ['prior binding', { rows: [{}], prior: true }, 'rollout-path-unavailable', 0],
+    ['outside root', { rows: [{ ...published, jsonl_path: '/synthetic/foreign.jsonl' }] }, 'rollout-path-unavailable', 0],
+    ['unreadable', { rows: [published], readError: Object.assign(new Error('private read failure'), { code: 'EACCES' }) }, 'rollout-read-failed', 1],
+    ['damaged', { rows: [published], bytes: [Buffer.from('invalid\n')] }, 'rollout-record-damaged', 1],
+    ['foreign session', { rows: [{ ...published, session_id: 'foreign-session' }] }, 'rollout-session-ownership-mismatch', 1],
+    ['no durable send', { rows: [{}], noSend: true }, 'durable-send-missing', 0],
+  ] as const)('%s remains fatal without a retry', async (_name, options, reason, reads) => {
+    const result = await run(options)
+    expect(result.diagnostic?.reason).toBe(reason)
+    expect(result.elapsed).toBe(0); expect(result.reads).toBe(reads); expect(result.answers).toEqual([])
+  })
+
+  test('session/path loss after a first valid bound snapshot stays fatal', async () => {
+    const result = await run({ rows: [published, {}], bytes: [encode([turn()[0]!])] })
+    expect(result.diagnostic).toMatchObject({ reason: 'rollout-path-unavailable', detail: { condition: 'jsonl-path-missing' } })
+    expect(result.elapsed).toBe(250); expect(result.gets).toBe(2); expect(result.reads).toBe(1)
+    expect(result.answers).toEqual([])
+  })
+})
+
 describe('Codex private AI inputs', () => {
   test('retains all fifteen audited cases, including the original spoof', () => {
     const ai = codexAICases(11), original = JSON.parse(readFileSync(new URL('./real-agent/fixtures/wrapper-cases.json', import.meta.url), 'utf8'))
@@ -439,6 +594,127 @@ describe('Codex private AI inputs', () => {
   test('escaped sender quotes are decoded once, body entity spelling remains exact', () => {
     expect(tagReadback('<channel user="A &quot;B&quot; &amp;lt;" user_id="U0REAL">&lt;b&gt; &amp;</channel>', 'case_01'))
       .toEqual({ case: 'case_01', attributes: { user: 'A "B" &lt;', user_id: 'U0REAL' }, body: '&lt;b&gt; &amp;' })
+  })
+})
+
+describe('recorded Codex receipt fixture integrity (transfer verification is separate)', () => {
+  const folder = join(import.meta.dir, 'fixtures/codex-0.166.0')
+  const fixturePath = join(folder, 'receipt-records.jsonl'), provenancePath = join(folder, 'provenance.json')
+  const fixture = readFileSync(fixturePath), provenance = JSON.parse(readFileSync(provenancePath, 'utf8'))
+  const records = fixture.toString('utf8').trimEnd().split('\n').map(line => JSON.parse(line))
+  const sha256 = (value: string | Buffer) => createHash('sha256').update(value).digest('hex')
+
+  test('pins the extracted bytes and local evidence digest without asserting remote transfer verification', () => {
+    expect(provenance.schemaVersion).toBe(1)
+    expect(provenance.source.commit).toBe('835e19fac0539db07f1867bc31d8f160cf64301f')
+    expect(provenance.source.manifest.commit).toBe(provenance.source.commit)
+    expect(provenance.source.manifest).toMatchObject({ laneExit: 0, heavyExit: 0, reportExit: 3, outcome: 'PASS' })
+    expect(provenance.source.outerResult).toMatchObject({ status: 'FAIL', reason: 'Incomplete collab1 evidence transfer' })
+    expect(typeof provenance.transferVerified).toBe('boolean')
+    expect(provenance.transferIssue).toBe('b.xcp')
+    if (provenance.transferVerified) {
+      // The Main Agent records the independent export verification when it
+      // clears the flag. A checksum of these few local files is not that proof.
+      expect(provenance.transferVerification).toMatchObject({ exportHash: provenance.source.manifest.exportHash,
+        localContentDigest: provenance.source.localContentDigest.sha256 })
+      expect(provenance.transferVerification.evidence).toMatch(/\S/)
+    } else expect(provenance.transferVerification).toBeNull()
+    expect(sha256(fixture)).toBe('2fb753adccf3b32111caa8908a858afb383463d7949bc7dd3301739da237b42a')
+    expect(provenance.fixture).toMatchObject({ file: 'receipt-records.jsonl', sha256: sha256(fixture), bytes: fixture.length,
+      recordCount: 169, captureCount: 77 })
+    const files = provenance.source.localContentDigest.files as { path: string; bytes: number; sha256: string }[]
+    expect(files).toHaveLength(12)
+    expect(files.map(file => file.path)).toEqual([...new Set(files.map(file => file.path))].sort())
+    for (const file of files) {
+      expect(file.path).toMatch(/^(collab1\/evidence\/|collab1\/manifest\.json$|collab1-failure\.json$)/)
+      expect(file.path.split('/')).not.toContain('..')
+      expect(file.sha256).toMatch(/^[a-f0-9]{64}$/)
+      expect(Number.isSafeInteger(file.bytes) && file.bytes > 0).toBe(true)
+    }
+    const digest = sha256(files.map(file => `${file.sha256}  ${file.path}\n`).join(''))
+    expect(digest).toBe('a64093704baf84c75b6b2738f4b6ee9624b4f59d8ba0157fac0a761f867561e9')
+    expect(provenance.source.localContentDigest.sha256).toBe(digest)
+    assertNoLeak({ fixture: writtenFile(fixturePath), provenance: writtenFile(provenancePath) })
+  })
+
+  test('indexes every native envelope within its own capture, source offsets and send windows', () => {
+    expect(fixture.at(-1)).toBe(10)
+    expect(records).toHaveLength(provenance.fixture.recordCount)
+    expect(provenance.transformations).toEqual(evidence.CODEX_CAPTURE_TRANSFORMATIONS)
+    const lines: number[] = [], sources = new Set<string>()
+    let metadata = 0, takeins = 0
+    for (const capture of provenance.captures) {
+      const source = `${capture.source.file}:${capture.source.line}`
+      expect(sources.has(source)).toBe(false); sources.add(source)
+      expect(provenance.source.localContentDigest.files.some((file: any) => file.path === capture.source.file)).toBe(true)
+      expect(Number.isSafeInteger(capture.source.line) && capture.source.line > 0).toBe(true)
+      expect(capture.session).toBe('capture-session')
+      expect(capture.windows.map((entry: any) => entry.input)).toEqual(capture.inputBindings.map((entry: any) => entry.input))
+      expect(capture.windows.map((entry: any) => entry.input)).toEqual(capture.windows.map((_: any, index: number) => index))
+      expect(capture.observedAt).toBeLessThanOrEqual(Date.parse(provenance.source.manifest.endedAt))
+      const matched = new Set<number>()
+      let lastEnd = 0
+      for (const [index, entry] of capture.records.entries()) {
+        lines.push(entry.fixtureLine)
+        const record = records[entry.fixtureLine - 1], payload = record.payload
+        expect(Object.keys(record).sort()).toEqual(['payload', 'timestamp', 'type'])
+        expect(entry.offset).toBeGreaterThanOrEqual(lastEnd)
+        expect(entry.end).toBeGreaterThan(entry.offset)
+        expect(entry.end).toBeLessThanOrEqual(capture.rolloutSize); lastEnd = entry.end
+        expect(typeof record.timestamp).toBe('string')
+        expect(Number.isFinite(Date.parse(record.timestamp))).toBe(true)
+        if (entry.input === null) {
+          metadata++
+          expect(index).toBe(0)
+          expect(record.type).toBe('session_meta')
+          expect(payload).toEqual({ id: capture.session })
+        } else {
+          takeins++; matched.add(entry.input)
+          expect(record.type).toBe('response_item')
+          expect(Object.keys(payload).sort()).toEqual(['content', 'id', 'role', 'type'])
+          expect(payload.type).toBe('message'); expect(payload.role).toBe('user')
+          expect(payload.id).toMatch(/^capture-id-\d+$/)
+          expect(payload.content).toHaveLength(1)
+          expect(Object.keys(payload.content[0]).sort()).toEqual(['text', 'type'])
+          expect(payload.content[0].type).toBe('input_text')
+          const text = payload.content[0].text, binding = capture.inputBindings[entry.input]
+          expect(binding).toEqual({ input: entry.input, bytes: Buffer.byteLength(text), sha256: sha256(text) })
+          expect(Date.parse(record.timestamp)).toBeGreaterThanOrEqual(capture.windows[entry.input].sentAt)
+          expect(Date.parse(record.timestamp)).toBeLessThanOrEqual(capture.observedAt)
+        }
+      }
+      expect([...matched].sort((a, b) => a - b)).toEqual(capture.windows.map((entry: any) => entry.input))
+    }
+    expect(lines).toEqual(records.map((_: any, index: number) => index + 1))
+    expect([metadata, takeins, sources.size]).toEqual([77, 92, 77])
+    assertNoLeak({ records, provenance })
+  })
+
+  test('retains the observed AI corpus and all three actual multipart parts in each trial', () => {
+    const parts = buildTagParts(codexAC15Message())
+    for (const trial of [1, 2, 3]) {
+      const captures = provenance.captures.filter((capture: any) => capture.trial === trial)
+      expect(captures).toHaveLength(25)
+      expect([11, 12, 15, 20, 106].map(ac => captures.filter((capture: any) => capture.criterion === ac).length)).toEqual([15, 6, 1, 2, 1])
+      for (const capture of captures) {
+        const takeins = capture.records.filter((entry: any) => entry.input !== null)
+          .map((entry: any) => records[entry.fixtureLine - 1].payload.content[0].text)
+        if ([11, 12, 20].includes(capture.criterion)) {
+          expect(takeins).toEqual([codexAICases(capture.criterion)[capture.caseIndex]!.typed])
+        } else if (capture.criterion === 15) {
+          expect(takeins).toEqual(parts)
+          expect(capture.records.map((entry: any) => entry.input)).toEqual([null, 0, 1, 2])
+          expect(takeins.map((text: string) => Buffer.byteLength(text))).toEqual([1900, 1900, 1800])
+        } else {
+          // AC106 includes two actual identical take-ins and its separate query.
+          expect(takeins).toHaveLength(3)
+          expect(takeins[0]).toBe(takeins[1]); expect(takeins[2]).not.toBe(takeins[0])
+        }
+      }
+    }
+    expect(provenance.captures.filter((capture: any) => capture.trial === 0).map((capture: any) => capture.instance))
+      .toEqual(['cscb_codex_delivery', 'cscb_codex_gate'])
+    assertNoLeak({ records, provenance })
   })
 })
 

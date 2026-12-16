@@ -12,10 +12,10 @@ const MAX_DEPTH = 32
 const MAX_SEGMENT_BYTES = 256
 export type CodexConfigKeyPath = readonly string[]
 
-// Exact rust-v0.159.2 / ff6aec96948b70d94983af2641a6b67c94faeff5:
-// codex-rs/tui/src/screen_reader.rs:33-109 persists this native startup marker;
-// codex-rs/tui/src/startup_orchestration.rs:327-336 calls its initializer.
-// https://github.com/openai/codex/blob/ff6aec96948b70d94983af2641a6b67c94faeff5/codex-rs/tui/src/screen_reader.rs
+// Rechecked at rust-v0.166.0 / 6ff1e1ca3b30fc8b914720681fcf5fe62e95f856:
+// codex-rs/tui/src/screen_reader.rs:33-99 persists this native startup marker;
+// codex-rs/tui/src/startup_orchestration.rs:389-398 calls its initializer.
+// https://github.com/openai/codex/blob/6ff1e1ca3b30fc8b914720681fcf5fe62e95f856/codex-rs/tui/src/screen_reader.rs
 export const CODEX_NATIVE_CONFIG_LEAVES: readonly CodexConfigKeyPath[] = Object.freeze([
   Object.freeze(['tui', 'screen_reader_detection_done']),
 ])

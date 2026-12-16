@@ -4,8 +4,8 @@ set -euo pipefail
 [[ -e /etc/cscb-ci-image && -f /run/codex-login/auth.json ]] || exit 2
 [[ "${CODEX_TEST_MODEL:-}" =~ ^[A-Za-z0-9._:/-]+$ ]] || exit 64
 [[ -n "${CODEX_HOST_CONFIG_KEYS:-}" ]] || exit 64
-actual="$(/opt/codex/0.159.2/codex --version)"
-[[ "$actual" == 'codex-cli 0.159.2' ]] || exit 1
+actual="$(/opt/codex/0.166.0/codex --version)"
+[[ "$actual" == 'codex-cli 0.166.0' ]] || exit 1
 printf 'recorded: native Codex %s\nrecorded: codex-model %s\n' "$actual" "$CODEX_TEST_MODEL"
 [[ "$#" == 15 ]] || exit 64
 gosu testuser bun install /tmp/package.tgz > /tmp/real-agent-install.log 2>&1
@@ -51,7 +51,7 @@ try:
     valid=True
 except (ValueError,TypeError):
     pass
-result={'agent':'codex','completed':valid,'script':script,'trial':int(trial),'version':'0.159.2','model':model,'exit':int(rc),
+result={'agent':'codex','completed':valid,'script':script,'trial':int(trial),'version':'0.166.0','model':model,'exit':int(rc),
         'reported':valid,'duplicates':duplicate,'tokens':usage}
 print('real-agent-result: '+json.dumps(result,separators=(',',':')))
 if int(rc)!=0 or not valid: sys.exit(1)

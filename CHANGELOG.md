@@ -6,6 +6,8 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
 
 ## Unreleased
 
+- Development only: CI images move to Codex `0.166.0` and `cscb-ci-base:v15`; the native harness uses published agent-director `0.20.0` readiness before input and binds session/path evidence afterward. Capture transfer verification and final native qualification remain pending; see [Codex gate and heavy AI](tests/README.md#codex-gate-and-heavy-ai).
+
 - Release operators: the scheduler lanes' Codex part now runs on `gmahoney-test2` with that host's own login; `/ci` memory preflight falls back to the process's own cgroup when the namespace root has no `memory.max`; image builds also accept containerd manifest targets. Burst isolation now defaults to `exclusive-per-host`, pinning each exclusive batch to `gmahoney-test` or `gmahoney-test3`; unpinned modes remain explicit options. Use the operator entry and pinned SSH configuration described in [scheduler lanes](docker/README.md#the-scheduler-lanes-lane-2b-and-the-heavy-run) (b.r8k).
 
 - Release operators: scheduler bursts now run only through the exclusive batch kits. `sched-lanes` runs `test-1`, all 17 bursts and `test-31` last in one 5-CPU job; selected timing work uses `sel-bursts`. Finish old seventeen-burst-job run directories with their original kit.
@@ -16,9 +18,9 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
 
 - Fixed Busy Send holding a previous Typed send indefinitely because unrelated older transcripts had been removed or could no longer contain its receipt. Current and recorded-send transcripts remain required; a decided receipt records delivery or permits one covered resend. The `covered-legacy-held` log now distinguishes `receipt-incomplete` from `receipt-unavailable` and identifies incomplete candidates and reasons. See [Held legacy input](docs/troubleshooting.md#held-legacy-input) (b.ehq).
 
-- Development only: the current `cscb-ci-base:v14` combines the published agent-director runtime/client `0.20.0` pins with bounded Ubuntu apt fail-over through `docker/ubuntu-apt-install.sh`; scheduler lane/heavy/Collab1 and AD gate contexts use the same helper. The TLA job image remains unchanged (follow-up b.4ix). See [the helper and bounds](docker/README.md#bounded-ubuntu-apt-builds) (b.jjf).
+- Development only: the current `cscb-ci-base:v15` combines the published agent-director runtime/client `0.20.0` pins with bounded Ubuntu apt fail-over through `docker/ubuntu-apt-install.sh`; scheduler lane/heavy/Collab1 and AD gate contexts use the same helper. The TLA job image remains unchanged (follow-up b.4ix). See [the helper and bounds](docker/README.md#bounded-ubuntu-apt-builds) (b.jjf).
 
-- The bundled client and CI runtime now use published agent-director 0.20.0 (commit `81f209ca`); the CI base is `cscb-ci-base:v14`. Rebuild it with `scripts/ci-base-build.sh` before running CI. See [the pinned-release check](docker/README.md#pinned-agent-director-release-check).
+- The bundled client and CI runtime now use published agent-director 0.20.0 (commit `81f209ca`); the CI base is `cscb-ci-base:v15`. Rebuild it with `scripts/ci-base-build.sh` before running CI. See [the pinned-release check](docker/README.md#pinned-agent-director-release-check).
 
 - Agent Delivery and `busy_send_timing` are Claude-only: Codex uses typed delivery and omits both keys. Boot installs three templates without `agent_args`; confirmed apply never refreshes them.
 

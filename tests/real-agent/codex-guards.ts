@@ -3,13 +3,41 @@ import { isAbsolute, relative, resolve } from 'node:path'
 import { constants, closeSync, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, readSync, readlinkSync, realpathSync, writeSync, ftruncateSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 
-export const CODEX_NATIVE = '/opt/codex/0.159.2/codex'
+export const CODEX_NATIVE = '/opt/codex/0.166.0/codex'
 export const CODEX_AUTH_MOUNT = '/run/codex-login/auth.json'
 export const CODEX_NO_REPLY = "In this test there is no reply tool; answer only as the test's instructions say."
 
 export function under(root: string, path: string): boolean {
   const part = relative(root, path)
   return part !== '' && part !== '..' && !part.startsWith('../') && !isAbsolute(part)
+}
+
+/** A retired native rollout is the only capture input. Refuse path aliases,
+ * non-files, links, oversized/changing files and reads outside this scratch
+ * home before returning bytes to the in-container projection. */
+export function readCodexCapture(home: string, path: string): Buffer {
+  try {
+    const root = join(home, 'sessions'), limit = 32 * 1024 * 1024
+    if (!under(root, path) || realpathSync(path) !== path || realpathSync(root) !== root) throw new Error()
+    const before = lstatSync(path)
+    if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1 || before.uid !== process.getuid!() || before.size > limit) throw new Error()
+    const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+    try {
+      const opened = fstatSync(fd)
+      if (!opened.isFile() || opened.dev !== before.dev || opened.ino !== before.ino || opened.size !== before.size) throw new Error()
+      const bytes = Buffer.alloc(before.size)
+      let offset = 0
+      while (offset < bytes.length) {
+        const n = readSync(fd, bytes, offset, bytes.length - offset, offset)
+        if (!n) throw new Error()
+        offset += n
+      }
+      const after = lstatSync(path), final = fstatSync(fd)
+      if (!after.isFile() || after.isSymbolicLink() || after.nlink !== 1 || after.dev !== before.dev || after.ino !== before.ino
+        || final.size !== before.size || final.mtimeMs !== before.mtimeMs || after.size !== before.size || realpathSync(path) !== path) throw new Error()
+      return bytes
+    } finally { closeSync(fd) }
+  } catch { throw new Error('Codex receipt capture file unavailable or invalid') }
 }
 
 export function codexContainment(env: Record<string, string | undefined>, realpath: (path: string) => string) {
@@ -23,12 +51,14 @@ export function codexContainment(env: Record<string, string | undefined>, realpa
   return { root: actualRoot, home: actualHome, tmux: actualTmux, model }
 }
 
-export function codexArguments(model: string, description: string): string[] {
+export function codexArguments(model: string): string[] {
   if (!/^[A-Za-z0-9._:/-]+$/.test(model)) throw new Error('invalid selected Codex model')
-  // rust-v0.159.2 startup_prompts.rs:279-293: suppress optional startup
-  // tooltip counters without copying host settings or expanding file admission.
+  // rust-v0.166.0, 6ff1e1ca3b30fc8b914720681fcf5fe62e95f856:
+  // codex-rs/tui/src/app/startup_prompts.rs:273-280 returns before optional
+  // tooltip persistence. Instructions live in AGENTS.md; b.e37 readiness
+  // precedes genuine input and must not depend on a startup prompt.
   return ['-c', `model="${model}"`, '-c', 'check_for_update_on_startup=false', '-c', 'cli_auth_credentials_store="file"', '-c', 'tui.show_tooltips=false',
-    '-a', 'never', '-s', 'workspace-write', description]
+    '-a', 'never', '-s', 'workspace-write']
 }
 
 /** Only the scenario AD config is written by the harness. */

@@ -2,6 +2,7 @@
 import { CLAUDE_PROFILE, CODEX_PROFILE, agentProfileFor, type AgentProfile, type SupportedAgent } from '../src/agent-profiles.ts'
 import { afterEach, describe, expect, test } from 'bun:test'
 import { spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import * as fs from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -9,17 +10,18 @@ import type { QueueItem, SentRecord } from '../src/delivery-queue.ts'
 import { createDeliveryReceiptReader, createQueueDeliveryReceiptReader, deliveryTranscriptPath, receiptTextMatches, type DeliveryTranscriptRow } from '../src/delivery-receipt.ts'
 import { buildWrapper, type TagMessage } from '../src/tag-wrapper.ts'
 import { profileReceiptAdapters, deliveryFailureEvidence, readTranscripts } from './integration/fixtures/transcript-receipts.ts'
-import { assertNoLeak, BOT_TOKEN_PREFIX, fakeToken } from './test-helpers/credentials.ts'
+import { assertNoLeak, BOT_TOKEN_PREFIX, fakeToken, writtenFile } from './test-helpers/credentials.ts'
 import { injectedInput, makeQueue, fixedRecord, sentRecord, refusedRecord, deliveredRecord, noticedRecord } from './test-helpers/delivery-queue.ts'
 import { partialReceiptText, partialReceiptSuffix } from './test-helpers/partial-receipt.ts'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
+import { createFakeClock } from './test-helpers/fake-clock.ts'
 import { appendTranscript, codexPromptEntry, pastedText, promptEntry, queuedCommandEntry, queueOperationEntry, toolResultEntry, transcriptJsonl, writeTranscript, type TranscriptEntry } from './test-helpers/working-row-panes.ts'
 
 const cleanups: (() => Promise<void>)[] = []
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup() })
-async function fixture(agent: SupportedAgent = 'claude', text = 'one\ntwo') {
+async function fixture(agent: SupportedAgent = 'claude', text = 'one\ntwo', now?: () => number) {
   const root = fs.mkdtempSync(join(tmpdir(), 'delivery-receipt-')), path = join(root, 'current.jsonl')
-  const queue = await makeQueue(root)
+  const queue = await makeQueue(root, { now })
   cleanups.push(async () => { await queue.stop(); fs.rmSync(root, { recursive: true, force: true }) })
   fs.writeFileSync(path, '')
   const reader = createDeliveryReceiptReader()
@@ -264,12 +266,184 @@ describe('exact matching and agent schema', () => {
     const actual = CLAUDE_PROFILE.deliveryTranscript.parseRecord(entry)
     expect([actual.kind, actual.text]).toEqual([kind, text])
   })
-  test('Codex accepts user input_text blocks only', () => {
+  test('Codex synthetic compatibility: user input_text blocks only', () => {
     expect(CODEX_PROFILE.deliveryTranscript.parseRecord(codexPromptEntry('x'))).toMatchObject({ kind: 'take-in', text: 'x' })
     expect(CODEX_PROFILE.deliveryTranscript.parseRecord({ type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'a' }, { type: 'output_text', text: 'ignored' }, { type: 'input_text', text: 'b' }] } })).toMatchObject({ kind: 'take-in', text: 'ab' })
     for (const entry of [promptEntry('x'), queueOperationEntry('enqueue', 'x'), { type: 'response_item', payload: { type: 'message', role: 'assistant', content: 'x' } }]) {
       expect(CODEX_PROFILE.deliveryTranscript.parseRecord(entry).kind).toBe('other')
     }
+  })
+})
+
+describe('captured Codex receipt envelopes', () => {
+  // qh owns fixture integrity/transfer verification. Replay its projected native
+  // objects unchanged, partitioned by capture, never as one combined rollout.
+  // Scratch-file offsets below describe reserialization, not original offsets.
+  type NativeRecord = { type: string; timestamp: string; payload?: {
+    type: string; role: string; content: { type: string; text: string }[]; id: string
+  } }
+  type Capture = { script: string; trial: number; caseIndex: number | null; criterion: number | null
+    records: { fixtureLine: number; input: number | null }[]
+    inputBindings: { input: number; bytes: number; sha256: string }[] }
+  const dir = join(import.meta.dir, 'fixtures/codex-0.166.0')
+  const provenance = JSON.parse(fs.readFileSync(join(dir, 'provenance.json'), 'utf8')) as { captures: Capture[] }
+  const records: NativeRecord[] = fs.readFileSync(join(dir, 'receipt-records.jsonl'), 'utf8').trimEnd().split('\n').map(line => JSON.parse(line))
+  const captures = provenance.captures.map((capture, index) => ({ ...capture, index }))
+  const takes = (capture: Capture) => capture.records.filter(r => r.input !== null).map(ref => ({
+    record: records[ref.fixtureLine - 1]!, binding: capture.inputBindings.find(b => b.input === ref.input)!,
+  }))
+  function capturedBaseline() {
+    const capture = captures[0]
+    expect(capture).toBeDefined()
+    const record = takes(capture!)[0]?.record
+    expect(record).toBeDefined()
+    expect(typeof record!.payload?.content[0]?.text).toBe('string')
+    const text = record!.payload!.content[0]!.text
+    return { record: record!, text,
+      withContent: (content: unknown) => ({ ...record!, payload: { ...record!.payload!, content } }),
+    }
+  }
+
+  test.each(captures)('native projection $index: $script trial $trial case $caseIndex', async capture => {
+    const controls = capture.records.filter(r => r.input === null).map(ref => records[ref.fixtureLine - 1]!)
+    for (const control of controls) expect(CODEX_PROFILE.deliveryTranscript.parseRecord(control)).toEqual({ kind: 'other' })
+    for (const { record, binding } of takes(capture)) {
+      // Expected input is independently bound to the captured send by digest;
+      // no codexPromptEntry or flattened replacement supplies the envelope.
+      const expected = record.payload!.content[0]!.text
+      expect(Buffer.byteLength(expected)).toBe(binding.bytes)
+      expect(createHash('sha256').update(expected).digest('hex')).toBe(binding.sha256)
+      expect(CODEX_PROFILE.deliveryTranscript.parseRecord(record)).toEqual({ kind: 'take-in', text: expected, uuid: undefined })
+      expect(CLAUDE_PROFILE.deliveryTranscript.parseRecord(record)).toEqual({ kind: 'other' })
+      const h = await fixture('codex', expected, createFakeClock().now)
+      h.append(...controls)
+      await h.send()
+      expect(h.read().receipt).toBeUndefined()
+      const offset = fs.statSync(h.path).size
+      h.append(record)
+      const observation = h.read()
+      expect(observation).toMatchObject({ complete: true, receipt: {
+        path: h.path, offset, end: fs.statSync(h.path).size, text: expected,
+        kind: 'take-in', uuid: undefined, at: Date.parse(record.timestamp),
+      } })
+      expect(observation.records).toEqual([observation.receipt!])
+      const consumer = readTranscripts([h.path], profileReceiptAdapters(CODEX_PROFILE.deliveryTranscript, receiptTextMatches))
+      const { end: _end, ...receipt } = observation.receipt!
+      expect(consumer.filter(r => r.kind === 'take-in')).toEqual([{ ...receipt, at: Date.parse(record.timestamp), value: record }])
+      await h.queue.append('alpha', deliveredRecord(1, Date.parse(record.timestamp) + 1, {
+        receipt: { path: h.path, offset },
+      }))
+      assertNoLeak({ observation, consumer, files: writtenFile(h.root) })
+    }
+  })
+
+  // All entries below are synthetic derivatives of the first captured take-in.
+  // The capture contains no native assistant/tool/goal/control negatives beyond
+  // session_meta; putting the exact own text in these cannot prove take-in.
+  test.each<[string, (baseline: NativeRecord, text: string) => TranscriptEntry]>([
+    ['assistant', baseline => ({ ...baseline, payload: { ...baseline.payload!, role: 'assistant' } })],
+    ['tool', baseline => ({ ...baseline, payload: { ...baseline.payload!, role: 'tool' } })],
+    ['function call', (baseline, text) => ({ ...baseline, payload: { ...baseline.payload!, type: 'function_call', arguments: text } })],
+    ['event user message', (_baseline, text) => ({ type: 'event_msg', payload: { type: 'user_message', message: text } })],
+    ['goal', (_baseline, text) => ({ type: 'event_msg', payload: { type: 'goal_updated', text } })],
+    ['turn completed', (_baseline, text) => ({ type: 'event_msg', payload: { type: 'task_complete', last_agent_message: text } })],
+    ['context', baseline => ({ ...baseline, type: 'turn_context' })],
+    ['wrong top-level discriminator', baseline => ({ ...baseline, type: 'message' })],
+    ['missing payload', (_baseline, text) => ({ type: 'response_item', text })],
+  ])('synthetic unrelated %s cannot credit exact own text', async (_label, derive) => {
+    const { record: baseline, text } = capturedBaseline()
+    const record = derive(baseline, text)
+    const h = await fixture('codex', text, createFakeClock().now)
+    await h.send(); h.append(record)
+    expect(CODEX_PROFILE.deliveryTranscript.parseRecord(record)).toEqual({ kind: 'other' })
+    expect(h.read().receipt).toBeUndefined()
+    h.append(baseline)
+    expect(h.read().receipt?.text).toBe(text)
+    assertNoLeak({ observation: h.read(), files: writtenFile(h.root) })
+  })
+
+  test.each<[string, (text: string) => unknown]>([
+    ['null', () => null], ['number', () => 1], ['empty array', () => []],
+    ['output_text', text => [{ type: 'output_text', text }]],
+    ['non-string input_text', () => [{ type: 'input_text', text: 1 }]],
+  ])('synthetic unusable content %s has no matching text', async (_label, content) => {
+    const { record: baseline, text, withContent } = capturedBaseline()
+    const h = await fixture('codex', text, createFakeClock().now), record = withContent(content(text))
+    expect(CODEX_PROFILE.deliveryTranscript.parseRecord(record)).toEqual({ kind: 'take-in', text: undefined, uuid: undefined })
+    await h.send(); h.append(record)
+    expect(h.read().receipt).toBeUndefined()
+    h.append(baseline)
+    expect(h.read().receipt?.text).toBe(text)
+  })
+
+  test.each<[string, (text: string) => unknown]>([
+    ['string', text => text],
+    ['multiple blocks', text => [{ type: 'input_text', text: text.slice(0, 20) }, { type: 'input_text', text: text.slice(20) }]],
+    ['mixed blocks', text => [{ type: 'input_text', text }, { type: 'output_text', text: 'ignored' }]],
+  ])('synthetic compatibility retained by zc decision: %s', async (_label, content) => {
+    // Unobserved allowances retained by the Main Agent, never evidence that
+    // this version or the old native version emitted these shapes.
+    const { text, withContent } = capturedBaseline()
+    const h = await fixture('codex', text, createFakeClock().now)
+    await h.send(); h.append(withContent(content(text)))
+    expect(h.read().receipt?.text).toBe(text)
+  })
+
+  test.each(captures.filter(c => c.criterion === 106))('native AC106 trial $trial uses distinct offsets despite equal text', async capture => {
+    const [first, duplicate] = takes(capture).map(t => t.record)
+    const expected = first!.payload!.content[0]!.text
+    expect(duplicate!.payload!.content[0]!.text).toBe(expected)
+    const h = await fixture('codex', expected, createFakeClock().now)
+    const reader = createQueueDeliveryReceiptReader(h.queue, 'alpha')
+    const read = () => reader.read(CODEX_PROFILE.deliveryTranscript, h.row, h.item(), 1)
+    await h.send(); h.append(first!)
+    const credited = read().receipt!
+    expect(credited).toMatchObject({ offset: 0, uuid: undefined, text: expected })
+    await h.queue.append('alpha', deliveredRecord(1, Date.parse(first!.timestamp) + 1, {
+      receipt: { path: credited.path, offset: credited.offset },
+    }))
+    await h.accept(); await h.send(0)
+    // Rebuild from durable records with a window that includes the old take-in.
+    reader.forget()
+    expect(read().receipt).toBeUndefined()
+    h.append(duplicate!)
+    expect(read().receipt).toMatchObject({ offset: credited.end, uuid: undefined, text: expected })
+    assertNoLeak({ observation: read(), files: writtenFile(h.root) })
+  })
+
+  test.each(['pre-send', 'foreign path', 'unfinished', 'malformed', 'wrong tag', 'wrong paste id', 'paste'] as const)(
+    'synthetic reader boundary on native baseline: %s', async boundary => {
+      const { record: baseline, text, withContent } = capturedBaseline()
+      const h = await fixture('codex', text, createFakeClock().now), raw = transcriptJsonl([baseline])
+      if (boundary === 'pre-send') h.append(baseline)
+      if (boundary === 'foreign path') writeTranscript(join(h.root, 'unreferenced.jsonl'), [baseline])
+      await h.send()
+      if (boundary === 'unfinished') fs.appendFileSync(h.path, raw.slice(0, -1))
+      if (boundary === 'malformed') fs.appendFileSync(h.path, raw.slice(0, -2) + '\n')
+      if (boundary === 'wrong tag') h.append(withContent([{ type: 'input_text', text: text.replace('user=', 'sender=') }]))
+      if (boundary === 'wrong paste id' || boundary === 'paste') h.append(withContent([{ type: 'input_text', text:
+        boundary === 'paste' ? pastedText(text) : pastedText(text).replace('</pasted_content id="abcd">', '</pasted_content id="other">'),
+      }]))
+      const before = h.read()
+      expect(before.receipt?.text).toBe(boundary === 'paste' ? pastedText(text) : undefined)
+      if (boundary === 'unfinished' || boundary === 'malformed') expect(before.complete).toBe(false)
+      if (boundary === 'unfinished') fs.appendFileSync(h.path, '\n')
+      else if (boundary !== 'paste') h.append(baseline)
+      expect(h.read().receipt).toBeDefined()
+      assertNoLeak({ before, after: h.read(), files: writtenFile(h.root) })
+    })
+
+  test('native baseline binds only a later AD jsonl_path with canRefresh false', async () => {
+    const { record: baseline, text } = capturedBaseline()
+    const h = await fixture('codex', text, createFakeClock().now)
+    const row = { session_id: h.row.session_id, cwd: h.root }
+    expect(CODEX_PROFILE.deliveryTranscript.canRefresh).toBe(false)
+    expect(deliveryTranscriptPath(row)).toBeUndefined()
+    await h.send(0, '')
+    h.append(baseline)
+    expect(h.reader.read(CODEX_PROFILE.deliveryTranscript, row, h.item(), 1).receipt).toBeUndefined()
+    expect(h.reader.read(CODEX_PROFILE.deliveryTranscript, { ...row, jsonl_path: h.path }, h.item(), 1).receipt)
+      .toMatchObject({ path: h.path, offset: 0, text })
   })
 })
 

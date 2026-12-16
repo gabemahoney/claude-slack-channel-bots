@@ -1512,7 +1512,7 @@ describe('clean commit and collab1 operator boundary', () => {
 
 
 function laneFrom(root: string) { return JSON.parse(readFileSync(join(root, 'collab1/evidence/lane/results.json'), 'utf8')) as ci.Results }
-function collabFixture(root: string, p: Plan) {
+function collabFixture(root: string, p: Plan, codexVersion: string = codex.CODEX_VERSION) {
     const base = join(root, 'collab1'), files = join(base, 'evidence')
     mkdirSync(join(files, 'lane'), { recursive: true }); mkdirSync(join(files, 'heavy'))
     const laneJob = p.jobs.find(j => j.key === 'test-41')!
@@ -1522,7 +1522,7 @@ function collabFixture(root: string, p: Plan) {
       scripts: laneJob.scripts.map(script => ({ script, shard: 1, result: 'pass', seconds: 1, failLine: null })) })
     writeFileSync(join(files, 'lane/results.json'), ci.serializeResults(lane))
     writeFileSync(join(files, 'lane/verdict.txt'), line + '\n')
-    const rows = p.jobs.find(j => j.codex)!.codex!.invocations.map(i => ({ agent: 'codex', completed: true, script: i.script, trial: i.trial, version: codex.CODEX_VERSION,
+    const rows = p.jobs.find(j => j.codex)!.codex!.invocations.map(i => ({ agent: 'codex', completed: true, script: i.script, trial: i.trial, version: codexVersion,
       model: CODEX_MODEL, exit: 0, reported: true, duplicates: 0, tokens: { input: 1, output: 1, cache_read: 0, cache_creation: 0 } }))
     writeFileSync(join(files, 'heavy/job-codex.json'), JSON.stringify({ selection: 'codex-only', codexModel: CODEX_MODEL, packageSha256: 'b'.repeat(64), results: rows }))
     writeFileSync(join(files, 'heavy/run.log'), rows.map(r => `real-agent-result: ${JSON.stringify(r)}`).join('\n') + '\nREAL-AGENT-CODEX-VERDICT PASS real-1-1234\n')
@@ -1690,7 +1690,8 @@ async function completeDriverFixture(editTree?: (tree: string) => void, recorded
   const fixture = await driverFixture(editTree, recordedPlan), { root, p, commit, treeHash, kitHash } = fixture
   const s = { ...state(p), treeHash, kitHash, contexts: {} }, rows = evidence(p, root)
   s.jobs = Object.fromEntries(rows.map(e => [e.key, { phase: 'submitted' as const, id: e.id, host: BURST_HOSTS[0] }]))
-  const collab = collabFixture(root, p); collab.m.commit = commit; collab.write()
+  // Native evidence comes from the archived installer, not this working tree.
+  const collab = collabFixture(root, p, fixture.archived.codex.CODEX_VERSION); collab.m.commit = commit; collab.write()
   const calls: string[] = []
   const scheduler: Scheduler = {
     async submit() { calls.push('submit'); throw new Error('submit forbidden') },
@@ -2001,7 +2002,7 @@ async function candidateMergeFixture() {
     const dir = join(output, 'jobs', row.key); mkdirSync(dir, { recursive: true })
     writeFileSync(join(dir, 'build.log'), `build start\n${CANDIDATE_LINE}\nbuild complete\n`)
   }
-  const collab = collabFixture(output, p); collab.m.commit = p.commit; collab.write()
+  const collab = collabFixture(output, p, f.archived.codex.CODEX_VERSION); collab.m.commit = p.commit; collab.write()
   const calls: string[] = [], scheduler: Scheduler = {
     async submit() { calls.push('submit'); throw new Error('submit forbidden') },
     async wait() { calls.push('wait'); throw new Error('wait forbidden') },
@@ -3402,7 +3403,8 @@ describe('extra real gate inventory regression', () => {
     const driver: typeof import('../scripts/sched-lanes/collab1-part.ts') = await import(join(f.tree, 'scripts/sched-lanes/collab1-part.ts'))
     // Codex's 15 trials are unchanged by the tenth Claude gate. The existing
     // evidence factory needs only that Codex portion of the nine-gate plan.
-    const source = collabFixture(join(root, 'source'), plan())
+    const archived = await commitModules(f.tree)
+    const source = collabFixture(join(root, 'source'), plan(), archived.codex.CODEX_VERSION)
     source.m.commit = f.commit; source.write()
     const transfer = { async call(argv: string[]) {
       calls.push(argv)
@@ -3835,9 +3837,9 @@ describe('explicit merge from a sibling collab1 attempt', () => {
   })
 
   test('standalone collab1 starts in an empty sibling without jobs.json and refuses a second fresh start', async () => {
-    const { root, commit, p } = await driverFixture(), parent = scratch(), sibling = join(parent, 'attempt-2')
+    const { root, commit, p, archived } = await driverFixture(), parent = scratch(), sibling = join(parent, 'attempt-2')
     mkdirSync(sibling)
-    const source = collabFixture(root, p); source.m.commit = commit; source.write()
+    const source = collabFixture(root, p, archived.codex.CODEX_VERSION); source.m.commit = commit; source.write()
     const calls: string[][] = []
     const transfer = { async call(argv: string[]) {
       calls.push(argv)
@@ -3863,13 +3865,13 @@ describe('explicit merge from a sibling collab1 attempt', () => {
   })
 
   test('merge uses only the selected attempt, preserves attempt one, and keeps all collab1 checks', async () => {
-    const { root, commit, p, s, collab, calls, deps } = await completeDriverFixture(), parent = scratch()
+    const { root, commit, p, s, collab, calls, deps, archived } = await completeDriverFixture(), parent = scratch()
     collab.m.outcome = 'FAIL'; collab.m.laneExit = 1; collab.write()
     saveJson(join(root, 'jobs.json'), s)
     const saved = readFileSync(join(root, 'jobs.json'), 'utf8'), firstHash = treeDigest(join(root, 'collab1'))
     const { commit: proofCommit, driver } = await proofCommitFixture()
     for (const mode of ['same', 'proof', 'wrong-commit', 'wrong-proof-commit', 'digest', 'secret', 'lane-skip', 'heavy-coverage']) {
-      const sibling = join(parent, mode), chosen = collabFixture(sibling, p), proof = mode.includes('proof')
+      const sibling = join(parent, mode), chosen = collabFixture(sibling, p, archived.codex.CODEX_VERSION), proof = mode.includes('proof')
       chosen.m.commit = proof ? proofCommit : commit
       if (mode.startsWith('wrong-')) chosen.m.commit = sha
       if (mode === 'secret') writeFileSync(join(chosen.files, 'extra.log'), fakeToken('sk-ant-', 'copied-evidence'))
@@ -4078,7 +4080,7 @@ describe('terminal placement verdict', () => {
   })
 
   test.each(['short-name', 'fqdn', 'wrong-request', 'missing-request', 'wrong-remote', 'similar-prefix'])('%s remains consistent through resume, merge and proof merge', async placement => {
-    const { root, commit, p, treeHash, kitHash } = await driverFixture()
+    const { root, commit, p, treeHash, kitHash, archived } = await driverFixture()
     const s = { ...state(p), treeHash, kitHash, contexts: {} }, rows = evidence(p, root)
     s.jobs = Object.fromEntries(rows.map(e => [e.key, { phase: 'submitted' as const, id: e.id, host: BURST_HOSTS[0] }]))
     for (const row of rows) { row.status!.requested_host = BURST_HOSTS[0]; row.status!.remote_host = BURST_HOSTS[0] + '.ov-agent-farm.svc.cluster.local' }
@@ -4089,7 +4091,7 @@ describe('terminal placement verdict', () => {
     if (placement === 'wrong-remote') status.remote_host = BURST_HOSTS[1]
     if (placement === 'similar-prefix') status.remote_host = BURST_HOSTS[0] + '2.example.invalid'
     const good = placement === 'short-name' || placement === 'fqdn'
-    const collab = collabFixture(root, p)
+    const collab = collabFixture(root, p, archived.codex.CODEX_VERSION)
     saveJson(join(root, 'jobs.json'), s)
     const saved = readFileSync(join(root, 'jobs.json'), 'utf8')
     const scheduler: Scheduler = {
@@ -4120,7 +4122,7 @@ describe('terminal placement verdict', () => {
 })
 
 test('driver concludes only terminal submissions; interrupted runs remain resumable without a merged verdict', async () => {
-  const { root, commit, p, treeHash, kitHash } = await driverFixture()
+  const { root, commit, p, treeHash, kitHash, archived } = await driverFixture()
   for (const mode of ['running', 'intent', 'status-unavailable', 'merge-running', 'resume-error', 'terminal-error', 'build-failed', 'missing-collab', 'complete']) {
     const s = { ...state(p), treeHash, kitHash, contexts: {} }, rows = evidence(p, root)
     s.jobs = Object.fromEntries(rows.map(e => [e.key, { phase: 'submitted' as const, id: e.id, host: BURST_HOSTS[0] }]))
@@ -4131,7 +4133,7 @@ test('driver concludes only terminal submissions; interrupted runs remain resuma
     if (mode === 'resume-error') s.kitHash = 'different-kit'
     if (mode === 'build-failed') { first.status!.state = 'build-failed'; first.status!.build_exit_code = 22; first.status!.exit_code = null }
     rmSync(join(root, 'collab1'), { recursive: true, force: true })
-    const collab = collabFixture(root, p); collab.m.commit = commit; collab.write()
+    const collab = collabFixture(root, p, archived.codex.CODEX_VERSION); collab.m.commit = commit; collab.write()
     if (mode === 'missing-collab') rmSync(join(root, 'collab1'), { recursive: true })
     saveJson(join(root, 'jobs.json'), s)
     const saved = readFileSync(join(root, 'jobs.json'), 'utf8')

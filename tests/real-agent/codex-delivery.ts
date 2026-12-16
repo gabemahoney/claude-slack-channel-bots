@@ -9,7 +9,7 @@ if (!existsSync('/etc/cscb-ci-image')) {
   process.exit(2)
 }
 
-const { codexContainment, codexArguments, configureScratchCodex, createScratchCodexLifecycle, codexRetirementCheckpoint, CODEX_NATIVE, CODEX_AUTH_MOUNT, CODEX_NO_REPLY, under } = await import('./codex-guards.ts')
+const { codexContainment, codexArguments, configureScratchCodex, createScratchCodexLifecycle, codexRetirementCheckpoint, readCodexCapture, CODEX_NATIVE, CODEX_AUTH_MOUNT, CODEX_NO_REPLY, under } = await import('./codex-guards.ts')
 let paths: ReturnType<typeof codexContainment>
 try { paths = codexContainment(process.env, realpathSync) }
 catch { console.error('FAIL: codex-delivery: refused: scratch HOME/TMUX_TMPDIR, unset TMUX and selected model are required'); process.exit(2) }
@@ -121,11 +121,11 @@ async function prepare() {
   process.env.CODEX_HOME = codexHome
   const version = Bun.spawn([CODEX_NATIVE, '--version'], { stdout: 'pipe', stderr: 'pipe' })
   const [stdout, , exit] = await Promise.all([new Response(version.stdout).text(), new Response(version.stderr).text(), version.exited])
-  if (exit !== 0 || stdout.trim() !== 'codex-cli 0.159.2') throw failure.harnessError('native-codex-version-mismatch', {}, 'native Codex version mismatch')
+  if (exit !== 0 || stdout.trim() !== 'codex-cli 0.166.0') throw failure.harnessError('native-codex-version-mismatch', {}, 'native Codex version mismatch')
   authContract('prepare')
   // Resolve config only inside scratch; no copied host settings.
   configureScratchCodex(paths.root, paths.home)
-  console.log('recorded: codex-native {"version":"0.159.2"}')
+  console.log('recorded: codex-native {"version":"0.166.0"}')
 }
 
 function startupFailure(error?: unknown): never {
@@ -339,15 +339,15 @@ async function rollout(r = undefined as any) {
   const data = evidence.projectCodexRollout(bytes, r.session_id, summary => {
     lastRollout = { size: bytes.length, ...summary, lastRecordKind: summary.lastRecordKind === null ? null : failureSnapshot.codexRecordKind(summary.lastRecordKind) }
   })
-  nativeRollouts.set(data.session, data)
+  nativeRollouts.set(data.session, evidence.bindCodexConversation(nativeRollouts, data, instance, path))
   return { row: r, path: r.jsonl_path, data }
 }
 async function waiting() {
   return poll('AD waiting row', async () => {
     const r = await row()
-    // Fresh-case isolation needs this same row's published session identity.
-    // The rollout path is required only after delivery, not at first waiting.
-    if (r.state !== 'waiting' || typeof r.session_id !== 'string' || !r.session_id) return
+    // b.e37: native readiness precedes hook-owned session/rollout facts.
+    // Genuine input, then rollout(), supplies the conversation binding.
+    if (r.state !== 'waiting') return
     authContract('postidle')
     return r
   })
@@ -365,11 +365,12 @@ async function sendWaiting(params: Record<string, unknown>) {
     return {}
   }
 }
-async function retire(label: string) {
+async function retire(label: string, capture?: () => Promise<void>) {
   stage = `${label}-retire`; lastKey = null
   await failureContext.adCall('kill', () => client.kill({ instance_id: instance }))
   await retired(instance)
   liveInstances.delete(instance)
+  await capture?.()
   await poll('retired rollout', async () => { await rollout(); return true }, 30000, 'scenario', `${label}-retire`)
   const retiredRow = await poll('retired row state', row, 30000, 'scenario', `${label}-retire`)
   record('retired', { label, instance, method: 'kill-and-find-missing', state: retiredRow.state, retired: true })
@@ -390,11 +391,11 @@ async function start(label = 'delivery', instructions = 'For observation probes,
   liveInstances.add(instance)
   scratchLifecycle!.beforeSpawn()
   await failureContext.adCall('spawn', () => client.spawn({ agent: 'codex', cwd: work, instance_id: instance, label: ['tag_prompt=1'], relay_mode: 'on',
-    extra_env: { CODEX_HOME: codexHome }, agent_args: codexArguments(paths.model, tagDescription) }))
+    extra_env: { CODEX_HOME: codexHome }, agent_args: codexArguments(paths.model) }))
   scratchLifecycle!.afterSpawn(instance)
   stage = `${label}-idle`
   const ready = await waiting()
-  record('launch', { label, instance, agent: 'codex', version: '0.159.2', relay: 'on', tagPrompt: true, nativePath: CODEX_NATIVE, model: paths.model })
+  record('launch', { label, instance, agent: 'codex', version: '0.166.0', relay: 'on', tagPrompt: true, nativePath: CODEX_NATIVE, model: paths.model })
   return ready
 }
 async function accept(input: any) {
@@ -420,8 +421,21 @@ async function completedItem(seq: number, part?: number, expected?: unknown, noT
   if (!sent) throw failure.harnessError('durable-send-missing', {}, 'delivery has no durable send')
   const end = sent.at + 180000
   const complete = await poll(expected === undefined ? 'native completion' : 'native completion and answer oracle', async () => {
-    const current = await rollout()
-    const window = { session: sent.session_id, offset: sent.transcript_size, sentAt: sent.at, text: item.fixed.parts[target - 1], model: paths.model }
+    let current: Awaited<ReturnType<typeof rollout>>
+    try { current = await rollout() }
+    catch (error) {
+      const diagnostic = failureContext.map(error)
+      // Prompt-free readiness can precede AD's first session/path publication.
+      // AC15 observes here inside the first Enter callback, before delivery can
+      // settle. Wait only for those initial facts, within this send's deadline;
+      // a lost binding, wrong row or unusable published rollout stays fatal.
+      if (sent.session_id === '' && diagnostic.reason === 'rollout-path-unavailable'
+        && ['jsonl-path-missing', 'session-id-missing'].includes(diagnostic.detail.condition as string)
+        && (lastRow?.state === 'waiting' || lastRow?.state === 'working')
+        && ![...nativeRollouts.values()].some(prior => prior.binding?.instance === instance)) return
+      throw error
+    }
+    const window = { session: sent.session_id === '' ? current.data.session : sent.session_id, offset: sent.transcript_size, sentAt: sent.at, text: item.fixed.parts[target - 1], model: paths.model }
     const oracle = await import('./codex-ai.ts')
     try {
       const completed = evidence.observeCodexTurn(current.data, window)
@@ -434,7 +448,7 @@ async function completedItem(seq: number, part?: number, expected?: unknown, noT
     }
   }, Math.max(0, end - Date.now()))
   record('rollout-model', complete.model)
-  record('completed-turn', { session: sent.session_id, send: complete.send, receipt: complete.receipt, completion: complete.completion })
+  record('completed-turn', { session: complete.send.session, send: complete.send, receipt: complete.receipt, completion: complete.completion })
   return complete
 }
 async function observe(completionResearch = true) {
@@ -449,6 +463,35 @@ async function observe(completionResearch = true) {
 
 function journal() { return readFileSync(join(stateDir, 'queue', `${key}.jsonl`), 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line)) }
 function eventJournal() { return readFileSync(join(stateDir, 'engine-events.jsonl'), 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line)) }
+
+/** Capture after verified retirement, independently of delivery/answer oracles.
+ * Only exact synthetic fixed parts with an own-instance shim send are eligible.
+ * The runner retains/scans both login generations before exporting this log;
+ * phase-2 provenance must also verify its cleanup/postcheck/scan evidence. */
+async function captureNativeRecords() {
+  // A failure before engine construction cannot have supplied test input.
+  // No capture record means no evidence; do not probe a native home for it.
+  if (!queue) return
+  const r = await row()
+  if (!['ended', 'missing'].includes(r.state) || typeof r.session_id !== 'string' || !r.session_id || typeof r.jsonl_path !== 'string' || !r.jsonl_path) {
+    throw new Error('Codex receipt capture identity unavailable')
+  }
+  const fixed = journal().filter(item => item.kind === 'fixed').flatMap(item => item.parts)
+  const calls = receipts.shimSends(receipts.readShimLog(shimLog)).filter(call => call.instanceId === instance && fixed.includes(call.text))
+  const inputs = [...new Set(calls.map(call => call.text))].map(text => ({ text, sentAt: Math.min(...calls.filter(call => call.text === text).map(call => call.at)) }))
+  const bytes = readCodexCapture(codexHome, r.jsonl_path)
+  const capture = evidence.projectCodexReceiptCapture(bytes, r.session_id, inputs, Date.now())
+  // Bind the same authoritative identity even when the old parser never read
+  // this rollout. Projection did its own session_meta ownership validation.
+  const bound = evidence.bindCodexConversation(nativeRollouts, { session: r.session_id, size: bytes.length, incomplete: false, records: [] }, instance, r.jsonl_path)
+  if (!nativeRollouts.has(r.session_id)) nativeRollouts.set(r.session_id, bound)
+  if (!/^cscb_codex_(delivery|gate|ai_[0-9]+(?:_[0-9]+)?)$/.test(instance)) throw new Error('Codex receipt capture case unavailable')
+  const value = { instance, mode: process.argv[2] === 'ai' ? 'ai' : 'gate', trial: Number(process.env.REAL_AGENT_TRIAL ?? 0),
+    native: CODEX_NATIVE, nativeVersion: '0.166.0', model: paths.model, ...capture }
+  const text = JSON.stringify(value)
+  if (observation.redactRealObservation(text, process.env) !== text) throw new Error('Codex receipt capture redaction refused')
+  record('receipt-projection', value)
+}
 function fault(match: 'key=Enter' | 'no_enter') {
   writeFileSync(shimLog.replace(/\.log$/, '.faults'), `send-keys ${match} swallow 1\n`, { mode: 0o600 })
 }
@@ -488,7 +531,7 @@ async function gate() {
   await stopEngine()
   // This probe and the gate share a workdir. Retire its AD row before the
   // next spawn; stopping delivery alone leaves the native process alive.
-  await retire('delivery')
+  await retire('delivery', captureNativeRecords)
   await start('gate')
   await buildEngine()
   stage = 'gate-ac2'
@@ -580,15 +623,16 @@ async function ai(ac: number) {
   let duplicates = 0
   const begin = async (label: string, instructions: string) => {
     if (engines) await stopEngine()
-    const session = (await start(label, instructions)).session_id
-    if (!session || sessions.has(session)) throw failure.harnessError('ai-conversation-not-fresh', {}, 'AI case did not get a fresh native conversation')
-    sessions.add(session)
+    await start(label, instructions)
     await buildEngine()
     return queue.items(key).at(-1)?.accepted.seq ?? 0
   }
   const audit = async (after: number) => {
     stage = `${aiCase}-delivery audit`
     const current = await rollout()
+    const session = current.data.session
+    if (!session || sessions.has(session)) throw failure.harnessError('ai-conversation-not-fresh', {}, 'AI case did not get a fresh native conversation')
+    sessions.add(session)
     const actual = gateOracle.auditCodexDelivery({ journal: journal().filter(r => r.seq > after), rollout: current.data, path: current.path,
       instance, shim: receipts.readShimLog(shimLog), events: eventJournal(), key, log: readFileSync(join(stateDir, 'server.log'), 'utf8') })
     duplicates += actual.duplicates
@@ -612,7 +656,7 @@ async function ai(ac: number) {
       await completedItem(seq, 1, test.expected, test.name === 'ex3_peer_bot_spoof')
       await audit(after)
       record('ai-case', { ac, trial: Number(process.env.REAL_AGENT_TRIAL), case: test.label, fixture: test.name, completed: true })
-      await retire(`ai_${ac}_${i}`)
+      await retire(`ai_${ac}_${i}`, captureNativeRecords)
     }
   } else if (ac === 15) {
     aiCase = 'AI-AC15'
@@ -653,8 +697,9 @@ async function ai(ac: number) {
     const seq = await accept(dm('Please acknowledge this DM.', 110))
     await delivered(seq); await completedItem(seq, 1, { status: 'received' }, true); await waiting()
     const item = queue.item(key, seq), sent = item.records.find((r: any) => r.kind === 'sent' && r.part === 1)
-    const first = { session: sent.session_id, offset: sent.transcript_size, sentAt: sent.at, text: item.fixed.parts[0], model: paths.model }
-    const before = await rollout(), second = { session: before.data.session, offset: before.data.size, sentAt: Date.now(), text: first.text, model: paths.model }
+    const before = await rollout()
+    const first = { session: sent.session_id === '' ? before.data.session : sent.session_id, offset: sent.transcript_size, sentAt: sent.at, text: item.fixed.parts[0], model: paths.model }
+    const second = { session: before.data.session, offset: before.data.size, sentAt: Date.now(), text: first.text, model: paths.model }
     stage = `${aiCase}-submit second DM`
     await sendWaiting({ text: first.text })
     await poll('second actual exact DM take-in and completion', async () => {
@@ -723,6 +768,7 @@ try {
   console.error('FAIL: codex-delivery: native evidence incomplete; inspect retained safe observations')
   process.exitCode = 1
 } finally {
+  const captureCleanup = { engineStopped: false, nativeRetired: true, transportClosed: false, authChecked: false }
   // Capture AD state while rows still exist, also for cleanup failures.
   // The shell's shared failure hook emits these only if the final status fails.
   const finalStates = []
@@ -735,14 +781,23 @@ try {
   }
   try { writeFileSync(join(paths.root, 'real-final-states.jsonl'), (finalStates.length ? finalStates : [{ unavailable: true }]).map(p => JSON.stringify(p)).join('\n') + '\n', { mode: 0o600 }) }
   catch { console.error('recorded: final AD state retention unavailable') }
-  try { await stopEngine() }
+  try { await stopEngine(); captureCleanup.engineStopped = true }
   catch (error) { retainCaughtFailure(error, 'cleanup: engine stop'); console.error('FAIL: codex-delivery: engine cleanup failed'); process.exitCode = 1 }
   for (const id of liveInstances) {
-    try { await failureContext.adCall('kill', () => client.kill({ instance_id: id })); await retired(id) }
-    catch (error) { retainCaughtFailure(error, 'cleanup: native row kill'); console.error('FAIL: codex-delivery: native row cleanup failed'); process.exitCode = 1 }
+    let retiredForCapture = false
+    try {
+      await failureContext.adCall('kill', () => client.kill({ instance_id: id })); await retired(id)
+      retiredForCapture = true
+    }
+    catch (error) { captureCleanup.nativeRetired = false; retainCaughtFailure(error, 'cleanup: native row kill'); console.error('FAIL: codex-delivery: native row cleanup failed'); process.exitCode = 1 }
+    if (retiredForCapture && id === instance && ['gate', 'ai'].includes(process.argv[2] ?? '')) {
+      try { await captureNativeRecords() }
+      catch { console.error('FAIL: codex-delivery: receipt capture unavailable or invalid'); process.exitCode = 1 }
+    }
   }
-  try { await failureContext.adCall('close', () => client.close()) }
+  try { await failureContext.adCall('close', () => client.close()); captureCleanup.transportClosed = true }
   catch (error) { retainCaughtFailure(error, 'cleanup: transport close'); console.error('FAIL: codex-delivery: transport cleanup failed'); process.exitCode = 1 }
-  try { authContract('final'); console.log('recorded: codex-auth-symlink true') }
+  try { authContract('final'); captureCleanup.authChecked = true; console.log('recorded: codex-auth-symlink true') }
   catch (error) { retainCaughtFailure(error, 'cleanup: auth contract'); console.error('FAIL: codex-delivery: scratch auth/config lifecycle contract failed'); process.exitCode = 1 }
+  if (queue && ['gate', 'ai'].includes(process.argv[2] ?? '')) record('capture-cleanup', captureCleanup)
 }

@@ -23,8 +23,13 @@ export function auditCodexDelivery(options: {
   // independent reference binds that later full path to this exact session.
   const lateReference = events.some(e => e.type === 'transcript-reference' && e.key === options.key
     && e.instance === instance && e.instanceId === instance && e.sessionId === rollout.session && e.path === path)
+  // b.e37 permits an empty session at pre-input waiting. It is bound later
+  // only by this instance's reference plus its earlier waiting observation.
+  const lateSession = (send: any) => send.session_id === '' && send.transcript_path === '' && lateReference
+    && events.some(e => e.type === 'launch-first-waiting' && e.instance === instance && e.key === options.key
+      && e.sessionId === '' && Number.isFinite(e.at) && e.at <= send.at)
   const ownSend = (send: any) => typeof rollout.session === 'string' && rollout.session.length > 0
-    && typeof path === 'string' && path.length > 0 && send.session_id === rollout.session
+    && typeof path === 'string' && path.length > 0 && (send.session_id === rollout.session || lateSession(send))
     && typeof send.transcript_path === 'string' && (send.transcript_path === path || lateReference)
     && Number.isFinite(send.at) && Number.isSafeInteger(send.transcript_size) && send.transcript_size >= 0
     && (send.transcript_path !== path || send.transcript_size <= rollout.size)

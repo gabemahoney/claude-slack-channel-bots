@@ -747,8 +747,9 @@ repository, or use `docker cp` or `docker commit` on them. Never edit
 the host Codex config. If login provisioning is required, relay the
 runner’s instruction that host `codex login` provisioning is required;
 do not launch host Codex yourself. The read-write mount is intentional:
-Codex 0.159.2 refreshes by truncating/writing in place, so the host sees
-rotated tokens through the symlink. The read-write mount preserves token refresh in place; a copy or read-only
+Codex 0.166.0's public source is compatible with in-place refresh through
+the symlink; see the [pinned credential-save evidence](../../../docker/README.md#codex-admission-login-and-scratch-lifecycle).
+That source check establishes no native run verdict. A copy or read-only
 mount can leave the host with a consumed token.
 Recheck native save semantics before changing the Codex version.
 
@@ -831,7 +832,7 @@ input is set; this project's host invocation uses the CI family.
 
 ### The base image
 
-The test image is built `FROM` the base image `cscb-ci-base:v14`, the one
+The test image is built `FROM` the base image `cscb-ci-base:v15`, the one
 `docker/Dockerfile.test`'s `FROM` line names. Every admission first checks the
 GitHub release by tag `v<AD_VERSION>` (pre-release allowed, draft refused)
 and npm `agent-director/<AD_CLIENT_VERSION>` metadata under any dist-tag,

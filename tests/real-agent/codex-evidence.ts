@@ -7,7 +7,10 @@ export interface CodexRecord {
   tool?: string; failed?: boolean
   usage?: { input: number; output: number; cache_read: number; cache_creation: number }
 }
-export interface CodexRollout { session: string; size: number; incomplete: boolean; records: CodexRecord[] }
+export interface CodexRollout {
+  session: string; size: number; incomplete: boolean; records: CodexRecord[]
+  binding?: { instance: string; path: string }
+}
 const object = (v: unknown): Record<string, any> | undefined => v !== null && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, any> : undefined
 const safeId = (v: unknown): string | undefined => typeof v === 'string' && /^[A-Za-z0-9._:/-]+$/.test(v) ? v : undefined
 
@@ -134,4 +137,122 @@ export function observeCodexTurn(rollout: CodexRollout, window: CodexWindow) {
 
 export function safeCodexEvents(rollout: CodexRollout) {
   return rollout.records.map(({ offset, end, at, type, kind, session, turn, model, role, usage }) => ({ offset, end, at, type, kind, session, turn, model, role, usage }))
+}
+
+/** Bind only after genuine input publishes the authoritative session/path.
+ * A later observation may neither change a case's identity nor reuse another
+ * case's conversation. The caller owns the history; importing does no I/O. */
+export function bindCodexConversation(history: ReadonlyMap<string, CodexRollout>, data: CodexRollout, instance: string, path: string): CodexRollout {
+  if (!instance || !path || !data.session) throw new Error('Codex conversation identity unavailable')
+  for (const prior of history.values()) {
+    if (!prior.binding) continue
+    if (prior.binding.instance === instance) {
+      if (prior.session !== data.session || prior.binding.path !== path) throw new Error('Codex conversation identity changed')
+    } else if (prior.session === data.session || prior.binding.path === path) throw new Error('Codex conversation reused across cases')
+  }
+  return { ...data, binding: { instance, path } }
+}
+
+export const CODEX_CAPTURE_MAX_BYTES = 128 * 1024
+export const CODEX_CAPTURE_TRANSFORMATIONS = [
+  'Keep original type, timestamp, payload envelope, role, content representation and text-block boundaries.',
+  'Keep text only when the complete content equals an independently supplied synthetic input with an actual own-instance shim send.',
+  'Require one content or message representation; validate it once and emit that same representation. Refuse ambiguous or malformed message shapes.',
+  'Replace session, turn and other identity values with stable local placeholders; preserve presence and null.',
+  'Allow envelope type/timestamp/payload; payload type/role/content or message; text-block type/text; optional id/uuid/session_id/turn_id at each level. Omit every other key.',
+  'Allow response_item/event_msg and message/user_message; roles user/assistant/developer/system; block types input_text/output_text/text. Do not normalize text or timestamps.',
+  'Retain session_meta only as a minimal negative control with its id replaced; do not retain other unrelated records.',
+] as const
+export interface CodexCaptureInput { text: string; sentAt: number }
+
+/** Parse actual native bytes independently of both production receipt parsing
+ * and projectCodexRollout. Output is a safe projection, never reconstructed
+ * from the flattened observer. No raw bytes, arbitrary error text or private
+ * identity values escape this function, including on malformed input. */
+export function projectCodexReceiptCapture(bytes: Buffer, session: string, inputs: readonly CodexCaptureInput[], observedAt: number) {
+  const refuse: () => never = () => { throw new Error('Codex receipt capture unavailable or invalid') }
+  if (!safeId(session) || !Number.isSafeInteger(observedAt) || observedAt < 0 || bytes.length > 32 * 1024 * 1024
+    || !inputs.length || inputs.length > 128 || inputs.some(input => typeof input.text !== 'string' || !input.text.length
+      || Buffer.byteLength(input.text) > 16384 || !Number.isFinite(input.sentAt) || input.sentAt < 0 || input.sentAt > observedAt)) refuse()
+  const identities = new Map<string, string>([[session, 'capture-session']])
+  const identity = (value: unknown, name: string) => {
+    if (value === null) return null
+    if (typeof value !== 'string' || !value.length || value.length > 512) return refuse()
+    if (name === 'session_id' && value !== session) return refuse()
+    if (!identities.has(value)) identities.set(value, `capture-id-${identities.size}`)
+    return identities.get(value)!
+  }
+  const ids = (from: Record<string, any>, to: Record<string, any>) => {
+    for (const key of ['id', 'uuid', 'session_id', 'turn_id']) if (Object.hasOwn(from, key)) to[key] = identity(from[key], key)
+  }
+  const records: { offset: number; end: number; input: number | null; record: Record<string, any> }[] = []
+  const matched = new Set<number>()
+  let offset = 0, count = 0, owner = false, outputBytes = 0
+  while (offset < bytes.length) {
+    const newline = bytes.indexOf(10, offset)
+    if (newline < 0 || newline - offset > 1024 * 1024 || ++count > 100000) refuse()
+    let value: Record<string, any> | undefined
+    try { value = object(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(offset, newline)))) }
+    catch { refuse() }
+    if (!value) refuse()
+    const p = object(value.payload), end = newline + 1
+    if (!p) { if (!owner) refuse(); offset = end; continue }
+    const at = typeof value.timestamp === 'number' ? value.timestamp : typeof value.timestamp === 'string' ? Date.parse(value.timestamp) : NaN
+    let projected: Record<string, any> | undefined, input: number | null = null
+    const timestampSafe = typeof value.timestamp === 'number' && Number.isSafeInteger(value.timestamp) && value.timestamp >= 0
+      || typeof value.timestamp === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?Z$/.test(value.timestamp)
+    if (value.type === 'session_meta') {
+      if (owner || p.id !== session || !timestampSafe || !Number.isFinite(at) || at > observedAt) refuse()
+      owner = true
+      projected = { type: value.type, timestamp: value.timestamp, payload: { id: 'capture-session' } }
+    } else {
+      if (!owner) refuse()
+      const hasContent = Object.hasOwn(p, 'content'), hasMessage = Object.hasOwn(p, 'message')
+      if (hasContent && hasMessage) refuse()
+      // Select once: a fallback field must never authorize a different value
+      // at emission. Parsed JSON has no getters or subsequent mutations.
+      const selected = hasContent ? { field: 'content', value: p.content }
+        : hasMessage ? { field: 'message', value: p.message } : undefined
+      let text: string | undefined
+      if (selected) {
+        if (typeof selected.value === 'string') text = selected.value
+        else if (selected.field === 'content' && Array.isArray(selected.value) && selected.value.length
+          && selected.value.every(block => object(block) && typeof block.text === 'string')) text = selected.value.map(block => block.text).join('')
+        else if (['message', 'user_message'].includes(p.type)) refuse()
+      }
+      const index = inputs.findIndex(candidate => candidate.text === text && Number.isFinite(at) && at >= candidate.sentAt && at <= observedAt)
+      if (index >= 0) {
+        // Refuse an unreviewed matched shape instead of inventing a native
+        // envelope or retaining an arbitrary discriminator from private data.
+        if (!timestampSafe || !['response_item', 'event_msg'].includes(value.type) || !['message', 'user_message'].includes(p.type)) refuse()
+        const payload: Record<string, any> = { type: p.type }
+        if (Object.hasOwn(p, 'role')) {
+          if (!['user', 'assistant', 'developer', 'system'].includes(p.role)) refuse()
+          payload.role = p.role
+        }
+        if (typeof selected!.value === 'string') payload[selected!.field] = selected!.value
+        else payload[selected!.field] = selected!.value.map((block: Record<string, any>) => {
+          if (!['input_text', 'output_text', 'text'].includes(block.type)) return refuse()
+          const b: Record<string, any> = { type: block.type, text: block.text }
+          ids(block, b)
+          return b
+        })
+        ids(p, payload)
+        projected = { type: value.type, timestamp: value.timestamp, payload }
+        ids(value, projected)
+        input = index
+        if (value.type === 'response_item' && p.role === 'user' || value.type === 'event_msg' && p.type === 'user_message') matched.add(index)
+      }
+    }
+    if (projected) {
+      const record = { offset, end, input, record: projected }
+      outputBytes += Buffer.byteLength(JSON.stringify(record)) + 1
+      if (outputBytes > CODEX_CAPTURE_MAX_BYTES || records.length >= 512) refuse()
+      records.push(record)
+    }
+    offset = end
+  }
+  if (!owner || matched.size !== inputs.length) refuse()
+  return { version: 1, session: 'capture-session', observedAt, size: bytes.length,
+    windows: inputs.map(({ sentAt }, input) => ({ input, sentAt })), transformations: CODEX_CAPTURE_TRANSFORMATIONS, records }
 }

@@ -54,6 +54,20 @@ describe('Codex delivery gate receipt audit', () => {
     // the every-send guard after the receipt's some(send) guard has passed.
     expect(auditCodexDelivery(lateReference(retypeOnly))).toMatchObject({ items: 2, duplicates: 0 })
   })
+  test.each(['valid', 'no-waiting', 'late-waiting', 'foreign-case', 'foreign-session', 'no-reference', 'invalid-empty'])('b.e37 pre-input identity binds only from own waiting and later authoritative reference: %s', kind => {
+    const f = lateReference(), sent = f.journal[2] as any
+    sent.session_id = ''
+    const ready = { instance, key: f.key, type: 'launch-first-waiting', sessionId: '', at: 950 }
+    if (kind === 'late-waiting') ready.at = sent.at + 1
+    if (kind === 'foreign-case') ready.instance = 'cscb_foreign'
+    if (kind !== 'no-waiting') f.events.push(ready)
+    if (kind === 'foreign-session') sent.session_id = 'foreign'
+    if (kind === 'invalid-empty') sent.session_id = null
+    if (kind === 'no-reference') f.events.splice(1, 1)
+    if (kind === 'valid') expect(auditCodexDelivery(f)).toMatchObject({ items: 2, duplicates: 0 })
+    else expect(() => auditCodexDelivery(f)).toThrow()
+    assertNoLeak(f)
+  })
   test.each([false, true])('late Codex path rejects absent valid reference, retype-only=%s', retypeOnly => {
     const f = lateReference(retypeOnly); f.events.splice(1, 1)
     expect(() => auditCodexDelivery(f)).toThrow()

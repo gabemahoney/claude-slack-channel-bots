@@ -359,6 +359,33 @@ describe('Codex entrypoint trial reporting', () => {
   beforeEach(() => { root = mkdtempSync(join(tmpdir(), 'codex-trial-report-')) })
   afterEach(() => { rmSync(root, { recursive: true, force: true }) })
 
+  // Audit strings only: never execute the shell's native/container commands.
+  function nativeIdentityProblems(entrypoint: string): string[] {
+    return [
+      `actual="$(/opt/codex/${CODEX_VERSION}/codex --version)"`,
+      `[[ "$actual" == 'codex-cli ${CODEX_VERSION}' ]] || exit 1`,
+      `'version':'${CODEX_VERSION}'`,
+    ].filter(fragment => !entrypoint.includes(fragment))
+  }
+
+  test('the native probe and emitted trial version agree with the pinned installer and runner', () => {
+    const installer = readFileSync(join(import.meta.dir, '..', 'docker/install-real-codex.sh'), 'utf8')
+    expect(installer.match(/^version=(.+)$/m)?.[1]).toBe(CODEX_VERSION)
+    const entrypoint = readFileSync(join(import.meta.dir, '..', 'docker/real-agent-codex-job.sh'), 'utf8')
+    expect(nativeIdentityProblems(entrypoint)).toEqual([])
+  })
+
+  test.each([
+    `/opt/codex/${CODEX_VERSION}/codex`,
+    `codex-cli ${CODEX_VERSION}`,
+    `'version':'${CODEX_VERSION}'`,
+  ])('rejects a stale Codex job identity at %s', identity => {
+    const entrypoint = readFileSync(join(import.meta.dir, '..', 'docker/real-agent-codex-job.sh'), 'utf8')
+    const changed = entrypoint.replace(identity, identity.replace(CODEX_VERSION, '0.159.2'))
+    expect(changed).not.toBe(entrypoint)
+    expect(nativeIdentityProblems(changed)).toHaveLength(1)
+  })
+
   test.each(['valid', 'missing', 'malformed', 'incomplete'] as const)('entrypoint host-key preflight %s validates the real environment payload', kind => {
     // Run only the entrypoint's admission program against its repo module.
     // The surrounding shell/native/container commands are never executed.
@@ -811,7 +838,7 @@ describe('heavy execution with fake children', () => {
     expect(stdout).toContain('a'.repeat(64) + '\n')
     expect(stdout.some(line => line.includes('private inspect diagnostic'))).toBe(false)
     expect(calls.find(c => c.argv[1] === 'image' && c.argv[2] === 'inspect')!.argv)
-      .toEqual(['docker', 'image', 'inspect', 'cscb-ci-base:v14'])
+      .toEqual(['docker', 'image', 'inspect', 'cscb-ci-base:v15'])
     expect(calls.filter(c => c.argv[0] === 'bash')).toEqual([])
   })
 

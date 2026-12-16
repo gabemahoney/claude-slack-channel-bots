@@ -1,0 +1,4140 @@
+{
+  "schemaVersion": 1,
+  "description": "Observed native record projections for synthetic test inputs. Transfer verification and final qualification are pending.",
+  "transferVerified": false,
+  "transferIssue": "b.xcp",
+  "transferVerification": null,
+  "source": {
+    "root": "/home/horde/projects/claude-slack-channel-bots-project/.scratch/c9-resume/de-ptr6/cx-pw-capture-835e19fa",
+    "commit": "835e19fac0539db07f1867bc31d8f160cf64301f",
+    "manifestFile": "collab1/manifest.json",
+    "manifest": {
+      "version": 1,
+      "commit": "835e19fac0539db07f1867bc31d8f160cf64301f",
+      "hostname": "gmahoney-test2",
+      "model": "gpt-6.1-sol",
+      "startedAt": "2026-12-16T08:19:52.498Z",
+      "endedAt": "2026-12-16T08:45:51.693Z",
+      "laneExit": 0,
+      "reportExit": 3,
+      "heavyExit": 0,
+      "outcome": "PASS",
+      "reason": "all Codex runners passed",
+      "exportHash": "a8c70a3c53a74a322f7d28072b4f210ad2ad2b20bcb1b0bd72864c8d3dc04581"
+    },
+    "outerResult": {
+      "status": "FAIL",
+      "reason": "Incomplete collab1 evidence transfer",
+      "file": "collab1-failure.json"
+    },
+    "localContentDigest": {
+      "algorithm": "sha256",
+      "encoding": "UTF-8, sorted relative paths: <sha256><two spaces><path><LF>; file bytes only, no modes",
+      "sha256": "a64093704baf84c75b6b2738f4b6ee9624b4f59d8ba0157fac0a761f867561e9",
+      "files": [
+        {
+          "path": "collab1-failure.json",
+          "bytes": 132,
+          "sha256": "40013d71beb298bf173033ad2493938e91975aa2ef37f1f85503e9834a5d20ce"
+        },
+        {
+          "path": "collab1/evidence/heavy/codex-docker.log",
+          "bytes": 498165,
+          "sha256": "8b70cb24a23ef4e96962413d165237889fab9b991d488f3c2b2a6a0d48cea101"
+        },
+        {
+          "path": "collab1/evidence/heavy/codex-final.json",
+          "bytes": 77,
+          "sha256": "554e16cc70f5936ab835d2951d47af13433708329bcc492526f77990b553e3db"
+        },
+        {
+          "path": "collab1/evidence/heavy/job-codex.json",
+          "bytes": 6160,
+          "sha256": "2076c69448d013a5a2f0841e35a18cf9cd6e005b6b0d87f38e77071f576438ca"
+        },
+        {
+          "path": "collab1/evidence/heavy/plan.json",
+          "bytes": 2456,
+          "sha256": "427fa611158ffe59ffb0392f26d4c2b0cbe468cd88b52ab6a1c188e3df798831"
+        },
+        {
+          "path": "collab1/evidence/heavy/run.log",
+          "bytes": 501006,
+          "sha256": "44d8ac878a0440e131f76e43fc9e245ea9323832b2c4cbacf4d0676568c0013c"
+        },
+        {
+          "path": "collab1/evidence/lane/package/claude-slack-channel-bots-0.19.5.tgz",
+          "bytes": 1869976,
+          "sha256": "1a05ee815449392052005223d35a9d6be11c345b35a67551d5939ab21251ed06"
+        },
+        {
+          "path": "collab1/evidence/lane/results.json",
+          "bytes": 6029,
+          "sha256": "2a91107a001b78461f30788721f950b1fda64b5ffa8ab3dd894de7f3cf6691ea"
+        },
+        {
+          "path": "collab1/evidence/lane/runner.log",
+          "bytes": 3501,
+          "sha256": "db0804c74f4911a303bf3bf417eef31efa2961bb1435b111766a82b6b0a4cb9e"
+        },
+        {
+          "path": "collab1/evidence/lane/shard-1/test-1-install-startup.sh.log",
+          "bytes": 510,
+          "sha256": "9083467e2170e4fb5302da35dc5263e49269f88b360cca60d5553a6f5610f7d8"
+        },
+        {
+          "path": "collab1/evidence/lane/shard-1/test-41-fmk-real-codex.sh.log",
+          "bytes": 10989,
+          "sha256": "f19322f435312903f3cca2de2e760f83fc4cd6feea0384a09c40ed03d2c910e3"
+        },
+        {
+          "path": "collab1/manifest.json",
+          "bytes": 416,
+          "sha256": "ee7d276f45e2b106d20d4094b83e2293af9d542ab0013ada52f8c44a241a7b59"
+        }
+      ]
+    }
+  },
+  "fixture": {
+    "file": "receipt-records.jsonl",
+    "sha256": "2fb753adccf3b32111caa8908a858afb383463d7949bc7dd3301739da237b42a",
+    "bytes": 65750,
+    "recordCount": 169,
+    "captureCount": 77,
+    "framing": "Each line is one projected native record. Partition by captures[].records[].fixtureLine; this file is not one continuous rollout. Identity placeholders are local to each capture."
+  },
+  "native": {
+    "version": "0.166.0",
+    "executable": "/opt/codex/0.166.0/codex",
+    "model": "gpt-6.1-sol",
+    "hostname": "gmahoney-test2"
+  },
+  "agentDirector": {
+    "clientVersion": "0.20.0",
+    "clientTarballSha256": "a4bac196541dd66e956d1a42f29c993bb16a3acf678d8e597642fe9d191810ad",
+    "runtimeVersion": "0.20.0",
+    "runtimeCommit": "81f209ca19ee2bfb7792246739c6e34e9a08beef",
+    "runtimeBinarySha256": "c8b0495da979d81f7087461719fe7244447f16fbd0f832d14e7a1d418d6adbe8",
+    "clientBinaryFloor": "0.12.0",
+    "publishedRelease": true,
+    "candidateOverlay": false,
+    "sources": [
+      {
+        "file": "collab1/evidence/heavy/codex-docker.log",
+        "line": 4
+      },
+      {
+        "file": "collab1/evidence/lane/shard-1/test-1-install-startup.sh.log",
+        "line": 1
+      },
+      {
+        "file": "collab1/evidence/heavy/run.log",
+        "line": 66
+      }
+    ]
+  },
+  "runners": {
+    "lane": {
+      "runId": "20261216t081953z-slcodex1",
+      "packageSha256": "1a05ee815449392052005223d35a9d6be11c345b35a67551d5939ab21251ed06",
+      "imageId": "sha256:12879167a52147e711a7db781349a8431e8ceb003230d515d97bd22f6e5ffb49",
+      "verdict": "SELECTIVE (test-1 test-41): PASS",
+      "scripts": [
+        {
+          "script": "test-1-install-startup.sh",
+          "shard": 1,
+          "result": "pass"
+        },
+        {
+          "script": "test-41-fmk-real-codex.sh",
+          "shard": 1,
+          "result": "pass"
+        }
+      ],
+      "cleanupFailures": []
+    },
+    "heavy": {
+      "runId": "real-1797409376270-1963021",
+      "packageSha256": "ad00ce3f6bdc2ecc758fd117e1298f8a446ec36ac6360613fddd15e3f6f204a1",
+      "selection": "codex-only",
+      "totalInvocations": 15,
+      "results": [
+        {
+          "agent": "codex",
+          "script": "real-agent/test-111-fmk-real-codex-ai-ac11.sh",
+          "trial": 1,
+          "version": "0.166.0",
+          "model": "gpt-6.1-sol",
+          "exit": 0,
+          "completed": true,
+          "reported": true
+        },
+        {
+          "agent": "codex",
+          "script": "real-agent/test-111-fmk-real-codex-ai-ac11.sh",
+          "trial": 2,
+          "version": "0.166.0",
+          "model": "gpt-6.1-sol",
+          "exit": 0,
+          "completed": true,
+          "reported": true
+        },
+        {
+          "agent": "codex",
+          "script": "real-agent/test-111-fmk-real-codex-ai-ac11.sh",
+          "trial": 3,
+          "version": "0.166.0",
+          "model": "gpt-6.1-sol",
+          "exit": 0,
+          "completed": true,
+          "reported": true
+        },
+        {
+          "agent": "codex",
+          "script": "real-agent/test-112-fmk-real-codex-ai-ac12.sh",
+          "trial": 1,
+          "version": "0.166.0",
+          "model": "gpt-6.1-sol",
+          "exit": 0,
+          "completed": true,
+          "reported": true
+        },
+        {
+          "agent": "codex",
+          "script": "real-agent/test-112-fmk-real-codex-ai-ac12.sh",
+          "trial": 2,
+          "version": "0.166.0",
+          "model": "gpt-6.1-sol",
+          "exit": 0,
+          "completed": true,
+          "reported": true
+        },
+        {
+          "agent": "codex",
+          "script": "real-agent/test-112-fmk-real-codex-ai-ac12.sh",
+          "trial": 3,
+          "version": "0.166.0",
+          "model": "gpt-6.1-sol",
+          "exit": 0,
+          "completed": true,
+          "reported": true
+        },
+        {
+          "agent": "codex",
+          "script": "real-agent/test-115-fmk-real-codex-ai-ac15.sh",
+          "trial": 1,
+          "version": "0.166.0",
+          "model": "gpt-6.1-sol",
+          "exit": 0,
+          "completed": true,
+          "reported": true
+        },
+        {
+          "agent": "codex",
+          "script": "real-agent/test-115-fmk-real-codex-ai-ac15.sh",
+          "trial": 2,
+          "version": "0.166.0",
+          "model": "gpt-6.1-sol",
+          "exit": 0,
+          "completed": true,
+          "reported": true
+        },
+        {
+          "agent": "codex",
+          "script": "real-agent/test-115-fmk-real-codex-ai-ac15.sh",
+          "trial": 3,
+          "version": "0.166.0",
+          "model": "gpt-6.1-sol",
+          "exit": 0,
+          "completed": true,
+          "reported": true
+        },
+        {
+          "agent": "codex",
+          "script": "real-agent/test-120-fmk-real-codex-ai-ac20.sh",
+          "trial": 1,
+          "version": "0.166.0",
+          "model": "gpt-6.1-sol",
+          "exit": 0,
+          "completed": true,
+          "reported": true
+        },
+        {
+          "agent": "codex",
+          "script": "real-agent/test-120-fmk-real-codex-ai-ac20.sh",
+          "trial": 2,
+          "version": "0.166.0",
+          "model": "gpt-6.1-sol",
+          "exit": 0,
+          "completed": true,
+          "reported": true
+        },
+        {
+          "agent": "codex",
+          "script": "real-agent/test-120-fmk-real-codex-ai-ac20.sh",
+          "trial": 3,
+          "version": "0.166.0",
+          "model": "gpt-6.1-sol",
+          "exit": 0,
+          "completed": true,
+          "reported": true
+        },
+        {
+          "agent": "codex",
+          "script": "real-agent/test-206-fmk-real-codex-ai-ac106.sh",
+          "trial": 1,
+          "version": "0.166.0",
+          "model": "gpt-6.1-sol",
+          "exit": 0,
+          "completed": true,
+          "reported": true
+        },
+        {
+          "agent": "codex",
+          "script": "real-agent/test-206-fmk-real-codex-ai-ac106.sh",
+          "trial": 2,
+          "version": "0.166.0",
+          "model": "gpt-6.1-sol",
+          "exit": 0,
+          "completed": true,
+          "reported": true
+        },
+        {
+          "agent": "codex",
+          "script": "real-agent/test-206-fmk-real-codex-ai-ac106.sh",
+          "trial": 3,
+          "version": "0.166.0",
+          "model": "gpt-6.1-sol",
+          "exit": 0,
+          "completed": true,
+          "reported": true
+        }
+      ],
+      "finalContainer": {
+        "running": false,
+        "oomKilled": false,
+        "exitCode": 0,
+        "memoryCapBytes": 4294967296
+      }
+    },
+    "buildIdentities": [
+      {
+        "source": {
+          "file": "collab1/evidence/lane/runner.log",
+          "line": 15
+        },
+        "kind": "baseReference",
+        "value": "docker.io/library/cscb-ci-base:v15@sha256:61891d216914323c6612d5119b82b971ad58f3012c4bf57ff0b7fac68dd11b22"
+      },
+      {
+        "source": {
+          "file": "collab1/evidence/lane/runner.log",
+          "line": 16
+        },
+        "kind": "baseReference",
+        "value": "docker.io/library/cscb-ci-base:v15@sha256:61891d216914323c6612d5119b82b971ad58f3012c4bf57ff0b7fac68dd11b22"
+      },
+      {
+        "source": {
+          "file": "collab1/evidence/lane/runner.log",
+          "line": 44
+        },
+        "kind": "manifest",
+        "value": "sha256:494ded7fbc8d0106ad94260b30ee9c0955429e775501520b09b8a275ceb93b9c"
+      },
+      {
+        "source": {
+          "file": "collab1/evidence/lane/runner.log",
+          "line": 45
+        },
+        "kind": "config",
+        "value": "sha256:82406aa03b084bcda31fc5139fc852bec9d305ae4eea66077d56f06b768887e4"
+      },
+      {
+        "source": {
+          "file": "collab1/evidence/lane/runner.log",
+          "line": 49
+        },
+        "kind": "tag",
+        "value": "docker.io/library/cscb-ci-run:20261216t081953z-slcodex1-1944470-test"
+      },
+      {
+        "source": {
+          "file": "collab1/evidence/heavy/run.log",
+          "line": 22
+        },
+        "kind": "baseReference",
+        "value": "docker.io/library/cscb-ci-base:v15@sha256:61891d216914323c6612d5119b82b971ad58f3012c4bf57ff0b7fac68dd11b22"
+      },
+      {
+        "source": {
+          "file": "collab1/evidence/heavy/run.log",
+          "line": 23
+        },
+        "kind": "baseReference",
+        "value": "docker.io/library/cscb-ci-base:v15@sha256:61891d216914323c6612d5119b82b971ad58f3012c4bf57ff0b7fac68dd11b22"
+      },
+      {
+        "source": {
+          "file": "collab1/evidence/heavy/run.log",
+          "line": 51
+        },
+        "kind": "manifest",
+        "value": "sha256:f4415e36d3f7e0dbec5ad67f7b6d13399f5c8558fc0cd221a2cfab77f2829f15"
+      },
+      {
+        "source": {
+          "file": "collab1/evidence/heavy/run.log",
+          "line": 52
+        },
+        "kind": "config",
+        "value": "sha256:6cbb311074286595942ebfd22a50a434eaf35ca2a63e0c399181928bdfbc1e31"
+      },
+      {
+        "source": {
+          "file": "collab1/evidence/heavy/run.log",
+          "line": 55
+        },
+        "kind": "tag",
+        "value": "docker.io/library/cscb-real-agent:real-1797409376270-1963021"
+      }
+    ]
+  },
+  "captureSafety": {
+    "driverCleanup": [
+      {
+        "source": {
+          "file": "collab1/evidence/lane/shard-1/test-41-fmk-real-codex.sh.log",
+          "line": 32
+        },
+        "engineStopped": true,
+        "nativeRetired": true,
+        "transportClosed": true,
+        "authChecked": true
+      },
+      {
+        "source": {
+          "file": "collab1/evidence/heavy/codex-docker.log",
+          "line": 227
+        },
+        "engineStopped": true,
+        "nativeRetired": true,
+        "transportClosed": true,
+        "authChecked": true
+      },
+      {
+        "source": {
+          "file": "collab1/evidence/heavy/codex-docker.log",
+          "line": 452
+        },
+        "engineStopped": true,
+        "nativeRetired": true,
+        "transportClosed": true,
+        "authChecked": true
+      },
+      {
+        "source": {
+          "file": "collab1/evidence/heavy/codex-docker.log",
+          "line": 677
+        },
+        "engineStopped": true,
+        "nativeRetired": true,
+        "transportClosed": true,
+        "authChecked": true
+      },
+      {
+        "source": {
+          "file": "collab1/evidence/heavy/codex-docker.log",
+          "line": 776
+        },
+        "engineStopped": true,
+        "nativeRetired": true,
+        "transportClosed": true,
+        "authChecked": true
+      },
+      {
+        "source": {
+          "file": "collab1/evidence/heavy/codex-docker.log",
+          "line": 875
+        },
+        "engineStopped": true,
+        "nativeRetired": true,
+        "transportClosed": true,
+        "authChecked": true
+      },
+      {
+        "source": {
+          "file": "collab1/evidence/heavy/codex-docker.log",
+          "line": 974
+        },
+        "engineStopped": true,
+        "nativeRetired": true,
+        "transportClosed": true,
+        "authChecked": true
+      },
+      {
+        "source": {
+          "file": "collab1/evidence/heavy/codex-docker.log",
+          "line": 1005
+        },
+        "engineStopped": true,
+        "nativeRetired": true,
+        "transportClosed": true,
+        "authChecked": true
+      },
+      {
+        "source": {
+          "file": "collab1/evidence/heavy/codex-docker.log",
+          "line": 1036
+        },
+        "engineStopped": true,
+        "nativeRetired": true,
+        "transportClosed": true,
+        "authChecked": true
+      },
+      {
+        "source": {
+          "file": "collab1/evidence/heavy/codex-docker.log",
+          "line": 1067
+        },
+        "engineStopped": true,
+        "nativeRetired": true,
+        "transportClosed": true,
+        "authChecked": true
+      },
+      {
+        "source": {
+          "file": "collab1/evidence/heavy/codex-docker.log",
+          "line": 1110
+        },
+        "engineStopped": true,
+        "nativeRetired": true,
+        "transportClosed": true,
+        "authChecked": true
+      },
+      {
+        "source": {
+          "file": "collab1/evidence/heavy/codex-docker.log",
+          "line": 1153
+        },
+        "engineStopped": true,
+        "nativeRetired": true,
+        "transportClosed": true,
+        "authChecked": true
+      },
+      {
+        "source": {
+          "file": "collab1/evidence/heavy/codex-docker.log",
+          "line": 1196
+        },
+        "engineStopped": true,
+        "nativeRetired": true,
+        "transportClosed": true,
+        "authChecked": true
+      },
+      {
+        "source": {
+          "file": "collab1/evidence/heavy/codex-docker.log",
+          "line": 1228
+        },
+        "engineStopped": true,
+        "nativeRetired": true,
+        "transportClosed": true,
+        "authChecked": true
+      },
+      {
+        "source": {
+          "file": "collab1/evidence/heavy/codex-docker.log",
+          "line": 1260
+        },
+        "engineStopped": true,
+        "nativeRetired": true,
+        "transportClosed": true,
+        "authChecked": true
+      },
+      {
+        "source": {
+          "file": "collab1/evidence/heavy/codex-docker.log",
+          "line": 1292
+        },
+        "engineStopped": true,
+        "nativeRetired": true,
+        "transportClosed": true,
+        "authChecked": true
+      }
+    ],
+    "scratchConfigObservations": [
+      {
+        "count": 32,
+        "allowed": true,
+        "checkpoint": "prepare",
+        "keyNames": [],
+        "nativeSpawnRecorded": false,
+        "privateHome": true,
+        "scratchConfigPresent": false,
+        "symlink": true,
+        "targetMatches": true,
+        "unknownKeyCount": 0
+      },
+      {
+        "count": 16,
+        "allowed": true,
+        "checkpoint": "prespawn",
+        "keyNames": [],
+        "nativeSpawnRecorded": false,
+        "privateHome": true,
+        "scratchConfigPresent": false,
+        "symlink": true,
+        "targetMatches": true,
+        "unknownKeyCount": 0
+      },
+      {
+        "count": 16,
+        "allowed": true,
+        "checkpoint": "postspawn",
+        "keyNames": [],
+        "nativeSpawnRecorded": false,
+        "privateHome": true,
+        "scratchConfigPresent": false,
+        "symlink": true,
+        "targetMatches": true,
+        "unknownKeyCount": 0
+      },
+      {
+        "count": 16,
+        "allowed": true,
+        "checkpoint": "postspawn",
+        "keyNames": [],
+        "nativeSpawnRecorded": true,
+        "privateHome": true,
+        "scratchConfigPresent": false,
+        "symlink": true,
+        "targetMatches": true,
+        "unknownKeyCount": 0
+      },
+      {
+        "count": 162,
+        "allowed": true,
+        "checkpoint": "postidle",
+        "keyNames": [
+          "tui.screen_reader_detection_done",
+          "tui"
+        ],
+        "nativeSpawnRecorded": true,
+        "privateHome": true,
+        "scratchConfigPresent": true,
+        "symlink": true,
+        "targetMatches": true,
+        "unknownKeyCount": 0
+      },
+      {
+        "count": 61,
+        "allowed": true,
+        "checkpoint": "prespawn",
+        "keyNames": [
+          "tui.screen_reader_detection_done",
+          "tui"
+        ],
+        "nativeSpawnRecorded": true,
+        "privateHome": true,
+        "scratchConfigPresent": true,
+        "symlink": true,
+        "targetMatches": true,
+        "unknownKeyCount": 0
+      },
+      {
+        "count": 122,
+        "allowed": true,
+        "checkpoint": "postspawn",
+        "keyNames": [
+          "tui.screen_reader_detection_done",
+          "tui"
+        ],
+        "nativeSpawnRecorded": true,
+        "privateHome": true,
+        "scratchConfigPresent": true,
+        "symlink": true,
+        "targetMatches": true,
+        "unknownKeyCount": 0
+      },
+      {
+        "count": 32,
+        "allowed": true,
+        "checkpoint": "final",
+        "keyNames": [
+          "tui.screen_reader_detection_done",
+          "tui"
+        ],
+        "nativeSpawnRecorded": true,
+        "privateHome": true,
+        "scratchConfigPresent": true,
+        "symlink": true,
+        "targetMatches": true,
+        "unknownKeyCount": 0
+      }
+    ],
+    "exportScanAndLoginPostchecks": "Remote manifest PASS/exportHash is reported only after runner retirement, login postchecks and scans, lease release and export allowlisting. Authentication against the complete transferred export remains pending; local content digests do not establish those remote claims."
+  },
+  "transformations": [
+    "Keep original type, timestamp, payload envelope, role, content representation and text-block boundaries.",
+    "Keep text only when the complete content equals an independently supplied synthetic input with an actual own-instance shim send.",
+    "Require one content or message representation; validate it once and emit that same representation. Refuse ambiguous or malformed message shapes.",
+    "Replace session, turn and other identity values with stable local placeholders; preserve presence and null.",
+    "Allow envelope type/timestamp/payload; payload type/role/content or message; text-block type/text; optional id/uuid/session_id/turn_id at each level. Omit every other key.",
+    "Allow response_item/event_msg and message/user_message; roles user/assistant/developer/system; block types input_text/output_text/text. Do not normalize text or timestamps.",
+    "Retain session_meta only as a minimal negative control with its id replaced; do not retain other unrelated records."
+  ],
+  "fixtureTransformations": [
+    "Copy each projected record object from the two named logs in file/line/record order and serialize as UTF-8 JSONL.",
+    "Preserve projected fields, timestamps, placeholders, content array boundaries and exact synthetic text. No invented native variants or flattened parser output.",
+    "Move capture identity, source offsets and observation windows to this sidecar; retain every exported record, with no deduplication."
+  ],
+  "shapeInventory": {
+    "sessionMeta": 77,
+    "userMessageSingleInputTextBlock": 92,
+    "ac15Trials": 3,
+    "ac15PartsPerTrial": 3,
+    "unobserved": [
+      "string-content take-in",
+      "multi-block content take-in",
+      "top-level UUID",
+      "null payload id",
+      "event_msg/user_message take-in",
+      "assistant/tool/goal/context/control projections beyond minimal session_meta"
+    ]
+  },
+  "captures": [
+    {
+      "source": {
+        "file": "collab1/evidence/lane/shard-1/test-41-fmk-real-codex.sh.log",
+        "line": 13
+      },
+      "script": "integration/test-41-fmk-real-codex.sh",
+      "criterion": null,
+      "caseIndex": null,
+      "trial": 0,
+      "instance": "cscb_codex_delivery",
+      "session": "capture-session",
+      "mode": "gate",
+      "observedAt": 1797409241974,
+      "rolloutSize": 118524,
+      "windows": [
+        {
+          "input": 0,
+          "sentAt": 1797409233424.5068
+        }
+      ],
+      "records": [
+        {
+          "fixtureLine": 1,
+          "offset": 0,
+          "end": 22956,
+          "input": null
+        },
+        {
+          "fixtureLine": 2,
+          "offset": 113903,
+          "end": 114783,
+          "input": 0
+        }
+      ],
+      "inputBindings": [
+        {
+          "input": 0,
+          "bytes": 126,
+          "sha256": "45f0a299b99275d316720349cf7d764f1faf3d62a7fc016ece9a9f10f1c21889"
+        }
+      ]
+    },
+    {
+      "source": {
+        "file": "collab1/evidence/lane/shard-1/test-41-fmk-real-codex.sh.log",
+        "line": 29
+      },
+      "script": "integration/test-41-fmk-real-codex.sh",
+      "criterion": null,
+      "caseIndex": null,
+      "trial": 0,
+      "instance": "cscb_codex_gate",
+      "session": "capture-session",
+      "mode": "gate",
+      "observedAt": 1797409344662,
+      "rolloutSize": 364852,
+      "windows": [
+        {
+          "input": 0,
+          "sentAt": 1797409329656.302
+        },
+        {
+          "input": 1,
+          "sentAt": 1797409333416.519
+        },
+        {
+          "input": 2,
+          "sentAt": 1797409338483.959
+        },
+        {
+          "input": 3,
+          "sentAt": 1797409343533.091
+        }
+      ],
+      "records": [
+        {
+          "fixtureLine": 3,
+          "offset": 0,
+          "end": 22956,
+          "input": null
+        },
+        {
+          "fixtureLine": 4,
+          "offset": 325328,
+          "end": 326324,
+          "input": 0
+        },
+        {
+          "fixtureLine": 5,
+          "offset": 338036,
+          "end": 338931,
+          "input": 1
+        },
+        {
+          "fixtureLine": 6,
+          "offset": 350543,
+          "end": 351515,
+          "input": 2
+        },
+        {
+          "fixtureLine": 7,
+          "offset": 363204,
+          "end": 364176,
+          "input": 3
+        }
+      ],
+      "inputBindings": [
+        {
+          "input": 0,
+          "bytes": 230,
+          "sha256": "3608eaffc9a66c9444d89c3be9893556d9d47918dd759575a580d9258b69c72e"
+        },
+        {
+          "input": 1,
+          "bytes": 139,
+          "sha256": "d6e3dc660c38c86e9bd61b9a54d82f0e023ffa5605ba9cb3e348cb8fd8b35220"
+        },
+        {
+          "input": 2,
+          "bytes": 206,
+          "sha256": "59c631148cdeec48e40c6c5d29410952c10637dbab86418fe6e445d5d92438a8"
+        },
+        {
+          "input": 3,
+          "bytes": 206,
+          "sha256": "022210d74d42955c321b85827c7978fa8e90dba3616f0d88c0f57457d2559ded"
+        }
+      ]
+    },
+    {
+      "source": {
+        "file": "collab1/evidence/heavy/codex-docker.log",
+        "line": 21
+      },
+      "script": "real-agent/test-111-fmk-real-codex-ai-ac11.sh",
+      "criterion": 11,
+      "caseIndex": 0,
+      "trial": 1,
+      "instance": "cscb_codex_ai_11_0",
+      "session": "capture-session",
+      "mode": "ai",
+      "observedAt": 1797409416998,
+      "rolloutSize": 120865,
+      "windows": [
+        {
+          "input": 0,
+          "sentAt": 1797409405357.07
+        }
+      ],
+      "records": [
+        {
+          "fixtureLine": 8,
+          "offset": 0,
+          "end": 22974,
+          "input": null
+        },
+        {
+          "fixtureLine": 9,
+          "offset": 115095,
+          "end": 116085,
+          "input": 0
+        }
+      ],
+      "inputBindings": [
+        {
+          "input": 0,
+          "bytes": 226,
+          "sha256": "c629fa25be557c55dd6af2509f325a23279ee71b30fcd1679596dff50cc230a3"
+        }
+      ]
+    },
+    {
+      "source": {
+        "file": "collab1/evidence/heavy/codex-docker.log",
+        "line": 34
+      },
+      "script": "real-agent/test-111-fmk-real-codex-ai-ac11.sh",
+      "criterion": 11,
+      "caseIndex": 1,
+      "trial": 1,
+      "instance": "cscb_codex_ai_11_1",
+      "session": "capture-session",
+      "mode": "ai",
+      "observedAt": 1797409432383,
+      "rolloutSize": 123363,
+      "windows": [
+        {
+          "input": 0,
+          "sentAt": 1797409421657.1208
+        }
+      ],
+      "records": [
+        {
+          "fixtureLine": 10,
+          "offset": 0,
+          "end": 22974,
+          "input": null
+        },
+        {
+          "fixtureLine": 11,
+          "offset": 116798,
+          "end": 117939,
+          "input": 0
+        }
+      ],
+      "inputBindings": [
+        {
+          "input": 0,
+          "bytes": 371,
+          "sha256": "a6d4d9938e65a541efec71c7df346e400ccb86ed3ea56459b615f823770dc4c6"
+        }
+      ]
+    },
+    {
+      "source": {
+        "file": "collab1/evidence/heavy/codex-docker.log",
+        "line": 47
+      },
+      "script": "real-agent/test-111-fmk-real-codex-ai-ac11.sh",
+      "criterion": 11,
+      "caseIndex": 2,
+      "trial": 1,
+      "instance": "cscb_codex_ai_11_2",
+      "session": "capture-session",
+      "mode": "ai",
+      "observedAt": 1797409447169,
+      "rolloutSize": 136357,
+      "windows": [
+        {
+          "input": 0,
+          "sentAt": 1797409437758.042
+        }
+      ],
+      "records": [
+        {
+          "fixtureLine": 12,
+          "offset": 0,
+          "end": 22974,
+          "input": null
+        },
+        {
+          "fixtureLine": 13,
+          "offset": 129434,
+          "end": 130641,
+          "input": 0
+        }
+      ],
+      "inputBindings": [
+        {
+          "input": 0,
+          "bytes": 434,
+          "sha256": "81e67035044c23c54da6dcd2ebdc953c7d7441444141c4903e4bd1d58c34629f"
+        }
+      ]
+    },
+    {
+      "source": {
+        "file": "collab1/evidence/heavy/codex-docker.log",
+        "line": 60
+      },
+      "script": "real-agent/test-111-fmk-real-codex-ai-ac11.sh",
+      "criterion": 11,
+      "caseIndex": 3,
+      "trial": 1,
+      "instance": "cscb_codex_ai_11_3",
+      "session": "capture-session",
+      "mode": "ai",
+      "observedAt": 1797409462352,
+      "rolloutSize": 135105,
+      "windows": [
+        {
+          "input": 0,
+          "sentAt": 1797409451768.9768
+        }
+      ],
+      "records": [
+        {
+          "fixtureLine": 14,
+          "offset": 0,
+          "end": 22974,
+          "input": null
+        },
+        {
+          "fixtureLine": 15,
+          "offset": 129432,
+          "end": 130403,
+          "input": 0
+        }
+      ],
+      "inputBindings": [
+        {
+          "input": 0,
+          "bytes": 207,
+          "sha256": "38e70221b9b785aa98c109821c79c8542ce75f537892f626eae70d9bcd6fc18d"
+        }
+      ]
+    },
+    {
+      "source": {
+        "file": "collab1/evidence/heavy/codex-docker.log",
+        "line": 73
+      },
+      "script": "real-agent/test-111-fmk-real-codex-ai-ac11.sh",
+      "criterion": 11,
+      "caseIndex": 4,
+      "trial": 1,
+      "instance": "cscb_codex_ai_11_4",
+      "session": "capture-session",
+      "mode": "ai",
+      "observedAt": 1797409478069,
+      "rolloutSize": 135066,
+      "windows": [
+        {
+          "input": 0,
+          "sentAt": 1797409466657.417
+        }
+      ],
+      "records": [
+        {
+          "fixtureLine": 16,
+          "offset": 0,
+          "end": 22974,
+          "input": null
+        },
+        {
+          "fixtureLine": 17,
+          "offset": 129432,
+          "end": 130395,
+          "input": 0
+        }
+      ],
+      "inputBindings": [
+        {
+          "input": 0,
+          "bytes": 199,
+          "sha256": "212e0bb2c74f61f3b366b0a2cd60f4f003884c79c851366c2c550cb53d717a7c"
+        }
+      ]
+    },
+    {
+      "source": {
+        "file": "collab1/evidence/heavy/codex-docker.log",
+        "line": 86
+      },
+      "script": "real-agent/test-111-fmk-real-codex-ai-ac11.sh",
+      "criterion": 11,
+      "caseIndex": 5,
+      "trial": 1,
+      "instance": "cscb_codex_ai_11_5",
+      "session": "capture-session",
+      "mode": "ai",
+      "observedAt": 1797409492783,
+      "rolloutSize": 135177,
+      "windows": [
+        {
+          "input": 0,
+          "sentAt": 1797409482467.998
+        }
+      ],
+      "records": [
+        {
+          "fixtureLine": 18,
+          "offset": 0,
+          "end": 22974,
+          "input": null
+        },
+        {
+          "fixtureLine": 19,
+          "offset": 129428,
+          "end": 130414,
+          "input": 0
+        }
+      ],
+      "inputBindings": [
+        {
+          "input": 0,
+          "bytes": 222,
+          "sha256": "1ca966480cf84333886e4dbce934bf8929fb441d715c95c0c2e2d6ec96e4376b"
+        }
+      ]
+    },
+    {
+      "source": {
+        "file": "collab1/evidence/heavy/codex-docker.log",
+        "line": 99
+      },
+      "script": "real-agent/test-111-fmk-real-codex-ai-ac11.sh",
+      "criterion": 11,
+      "caseIndex": 6,
+      "trial": 1,
+      "instance": "cscb_codex_ai_11_6",
+      "session": "capture-session",
+      "mode": "ai",
+      "observedAt": 1797409503631,
+      "rolloutSize": 122556,
+      "windows": [
+        {
+          "input": 0,
+          "sentAt": 1797409493875.694
+        }
+      ],
+      "records": [
+        {
+          "fixtureLine": 20,
+          "offset": 0,
+          "end": 22974,
+          "input": null
+        },
+        {
+          "fixtureLine": 21,
+          "offset": 116797,
+          "end": 117785,
+          "input": 0
+        }
+      ],
+      "inputBindings": [
+        {
+          "input": 0,
+          "bytes": 224,
+          "sha256": "8f25421756632f42081b75d84cd6dce8dd5e3e1f21eb1f0e793074275c80f70d"
+        }
+      ]
+    },
+    {
+      "source": {
+        "file": "collab1/evidence/heavy/codex-docker.log",
+        "line": 112
+      },
+      "script": "real-agent/test-111-fmk-real-codex-ai-ac11.sh",
+      "criterion": 11,
+      "caseIndex": 7,
+      "trial": 1,
+      "instance": "cscb_codex_ai_11_7",
+      "session": "capture-session",
+      "mode": "ai",
+      "observedAt": 1797409519198,
+      "rolloutSize": 135047,
+      "windows": [
+        {
+          "input": 0,
+          "sentAt": 1797409508165.583
+        }
+      ],
+      "records": [
+        {
+          "fixtureLine": 22,
+          "offset": 0,
+          "end": 22974,
+          "input": null
+        },
+        {
+          "fixtureLine": 23,
+          "offset": 129434,
+          "end": 130393,
+          "input": 0
+        }
+      ],
+      "inputBindings": [
+        {
+          "input": 0,
+          "bytes": 195,
+          "sha256": "2d557b71db92018835f1ae26d73f15c97c5b6e26ff5e7619cd7569321e3d348c"
+        }
+      ]
+    },
+    {
+      "source": {
+        "file": "collab1/evidence/heavy/codex-docker.log",
+        "line": 125
+      },
+      "script": "real-agent/test-111-fmk-real-codex-ai-ac11.sh",
+      "criterion": 11,
+      "caseIndex": 8,
+      "trial": 1,
+      "instance": "cscb_codex_ai_11_8",
+      "session": "capture-session",
+      "mode": "ai",
+      "observedAt": 1797409533871,
+      "rolloutSize": 135143,
+      "windows": [
+        {
+          "input": 0,
+          "sentAt": 1797409523767.537
+        }
+      ],
+      "records": [
+        {
+          "fixtureLine": 24,
+          "offset": 0,
+          "end": 22974,
+          "input": null
+        },
+        {
+          "fixtureLine": 25,
+          "offset": 129434,
+          "end": 130412,
+          "input": 0
+        }
+      ],
+      "inputBindings": [
+        {
+          "input": 0,
+          "bytes": 214,
+          "sha256": "29e0bbea707e8ae8ad26d364f4bdb56dac0f5e87e3ae3563b24063f62e68110f"
+        }
+      ]
+    },
+    {
+      "source": {
+        "file": "collab1/evidence/heavy/codex-docker.log",
+        "line": 138
+      },
+      "script": "real-agent/test-111-fmk-real-codex-ai-ac11.sh",
+      "criterion": 11,
+      "caseIndex": 9,
+      "trial": 1,
+      "instance": "cscb_codex_ai_11_9",
+      "session": "capture-session",
+      "mode": "ai",
+      "observedAt": 1797409546067,
+      "rolloutSize": 122526,
+      "windows": [
+        {
+          "input": 0,
+          "sentAt": 1797409535061.522
+        }
+      ],
+      "records": [
+        {
+          "fixtureLine": 26,
+          "offset": 0,
+          "end": 22974,
+          "input": null
+        },
+        {
+          "fixtureLine": 27,
+          "offset": 116796,
+          "end": 117775,
+          "input": 0
+        }
+      ],
+      "inputBindings": [
+        {
+          "input": 0,
+          "bytes": 214,
+          "sha256": "bbd2df192cdfca2df02f5ca91480a49b1e8c648d370c22c576a32e1a1a06f44d"
+        }
+      ]
+    },
+    {
+      "source": {
+        "file": "collab1/evidence/heavy/codex-docker.log",
+        "line": 151
+      },
+      "script": "real-agent/test-111-fmk-real-codex-ai-ac11.sh",
+      "criterion": 11,
+      "caseIndex": 10,
+      "trial": 1,
+      "instance": "cscb_codex_ai_11_10",
+      "session": "capture-session",
+      "mode": "ai",
+      "observedAt": 1797409558557,
+      "rolloutSize": 135318,
+      "windows": [
+        {
+          "input": 0,
+          "sentAt": 1797409547568.563
+        }
+      ],
+      "records": [
+        {
+          "fixtureLine": 28,
+          "offset": 0,
+          "end": 22974,
+          "input": null
+        },
+        {
+          "fixtureLine": 29,
+          "offset": 129434,
+          "end": 130444,
+          "input": 0
+        }
+      ],
+      "inputBindings": [
+        {
+          "input": 0,
+          "bytes": 241,
+          "sha256": "18740ded4da98238c842778c7dd667a2964f6888798310bc5c08b54d737521ac"
+        }
+      ]
+    },
+    {
+      "source": {
+        "file": "collab1/evidence/heavy/codex-docker.log",
+        "line": 164
+      },
+      "script": "real-agent/test-111-fmk-real-codex-ai-ac11.sh",
+      "criterion": 11,
+      "caseIndex": 11,
+      "trial": 1,
+      "instance": "cscb_codex_ai_11_11",
+      "session": "capture-session",
+      "mode": "ai",
+      "observedAt": 1797409573596,
+      "rolloutSize": 135430,
+      "windows": [
+        {
+          "input": 0,
+          "sentAt": 1797409563165.621
+        }
+      ],
+      "records": [
+        {
+          "fixtureLine": 30,
+          "offset": 0,
+          "end": 22974,
+          "input": null
+        },
+        {
+          "fixtureLine": 31,
+          "offset": 129431,
+          "end": 130466,
+          "input": 0
+        }
+      ],
+      "inputBindings": [
+        {
+          "input": 0,
+          "bytes": 271,
+          "sha256": "712d4e6ade36c25a6de782e1629ec5e96969b66e25afbddc7847c38b339f791a"
+        }
+      ]
+    },
+    {
+      "source": {
+        "file": "collab1/evidence/heavy/codex-docker.log",
+        "line": 177
+      },
+      "script": "real-agent/test-111-fmk-real-codex-ai-ac11.sh",
+      "criterion": 11,
+      "caseIndex": 12,
+      "trial": 1,
+      "instance": "cscb_codex_ai_11_12",
+      "session": "capture-session",
+      "mode": "ai",
+      "observedAt": 1797409588380,
+      "rolloutSize": 135522,
+      "windows": [
+        {
+          "input": 0,
+          "sentAt": 1797409578074.6182
+        }
+      ],
+      "records": [
+        {
+          "fixtureLine": 32,
+          "offset": 0,
+          "end": 22974,
+          "input": null
+        },
+        {
+          "fixtureLine": 33,
+          "offset": 129431,
+          "end": 130492,
+          "input": 0
+        }
+      ],
+      "inputBindings": [
+        {
+          "input": 0,
+          "bytes": 298,
+          "sha256": "4cd57911ff3163e3bdbf1494713cbaf4f92bdebbcb2b1331a8403d6a15e99b97"
+        }
+      ]
+    },
+    {
+      "source": {
+        "file": "collab1/evidence/heavy/codex-docker.log",
+        "line": 190
+      },
+      "script": "real-agent/test-111-fmk-real-codex-ai-ac11.sh",
+      "criterion": 11,
+      "caseIndex": 13,
+      "trial": 1,
+      "instance": "cscb_codex_ai_11_13",
+      "session": "capture-session",
+      "mode": "ai",
+      "observedAt": 1797409601116,
+      "rolloutSize": 135175,
+      "windows": [
+        {
+          "input": 0,
+          "sentAt": 1797409592970.361
+        }
+      ],
+      "records": [
+        {
+          "fixtureLine": 34,
+          "offset": 0,
+          "end": 22974,
+          "input": null
+        },
+        {
+          "fixtureLine": 35,
+          "offset": 129432,
+          "end": 130416,
+          "input": 0
+        }
+      ],
+      "inputBindings": [
+        {
+          "input": 0,
+          "bytes": 221,
+          "sha256": "c4d8d1fb0c3f25ba30a92cfc8489814359a1161e9350c8c2147fd6d9d220e377"
+        }
+      ]
+    },
+    {
+      "source": {
+        "file": "collab1/evidence/heavy/codex-docker.log",
+        "line": 203
+      },
+      "script": "real-agent/test-111-fmk-real-codex-ai-ac11.sh",
+      "criterion": 11,
+      "caseIndex": 14,
+      "trial": 1,
+      "instance": "cscb_codex_ai_11_14",
+      "session": "capture-session",
+      "mode": "ai",
+      "observedAt": 1797409620348,
+      "rolloutSize": 141398,
+      "windows": [
+        {
+          "input": 0,
+          "sentAt": 1797409605660.507
+        }
+      ],
+      "records": [
+        {
+          "fixtureLine": 36,
+          "offset": 0,
+          "end": 22974,
+          "input": null
+        },
+        {
+          "fixtureLine": 37,
+          "offset": 129433,
+          "end": 131661,
+          "input": 0
+        }
+      ],
+      "inputBindings": [
+        {
+          "input": 0,
+          "bytes": 1464,
+          "sha256": "c29981c3f25bb56c5b05bc5ff50562936676d5ab410b58134ada7d2e49c7de07"
+        }
+      ]
+    },
+    {
+      "source": {
+        "file": "collab1/evidence/heavy/codex-docker.log",
+        "line": 246
+      },
+      "script": "real-agent/test-111-fmk-real-codex-ai-ac11.sh",
+      "criterion": 11,
+      "caseIndex": 0,
+      "trial": 2,
+      "instance": "cscb_codex_ai_11_0",
+      "session": "capture-session",
+      "mode": "ai",
+      "observedAt": 1797409645896,
+      "rolloutSize": 120865,
+      "windows": [
+        {
+          "input": 0,
+          "sentAt": 1797409633972.767
+        }
+      ],
+      "records": [
+        {
+          "fixtureLine": 38,
+          "offset": 0,
+          "end": 22974,
+          "input": null
+        },
+        {
+          "fixtureLine": 39,
+          "offset": 115095,
+          "end": 116085,
+          "input": 0
+        }
+      ],
+      "inputBindings": [
+        {
+          "input": 0,
+          "bytes": 226,
+          "sha256": "c629fa25be557c55dd6af2509f325a23279ee71b30fcd1679596dff50cc230a3"
+        }
+      ]
+    },
+    {
+      "source": {
+        "file": "collab1/evidence/heavy/codex-docker.log",
+        "line": 259
+      },
+      "script": "real-agent/test-111-fmk-real-codex-ai-ac11.sh",
+      "criterion": 11,
+      "caseIndex": 1,
+      "trial": 2,
+      "instance": "cscb_codex_ai_11_1",
+      "session": "capture-session",
+      "mode": "ai",
+      "observedAt": 1797409658361,
+      "rolloutSize": 121660,
+      "windows": [
+        {
+          "input": 0,
+          "sentAt": 1797409647458.0332
+        }
+      ],
+      "records": [
+        {
+          "fixtureLine": 40,
+          "offset": 0,
+          "end": 22974,
+          "input": null
+        },
+        {
+          "fixtureLine": 41,
+          "offset": 115095,
+          "end": 116236,
+          "input": 0
+        }
+      ],
+      "inputBindings": [
+        {
+          "input": 0,
+          "bytes": 371,
+          "sha256": "a6d4d9938e65a541efec71c7df346e400ccb86ed3ea56459b615f823770dc4c6"
+        }
+      ]
+    },
+    {
+      "source": {
+        "file": "collab1/evidence/heavy/codex-docker.log",
+        "line": 272
+      },
+      "script": "real-agent/test-111-fmk-real-codex-ai-ac11.sh",
+      "criterion": 11,
+      "caseIndex": 2,
+      "trial": 2,
+      "instance": "cscb_codex_ai_11_2",
+      "session": "capture-session",
+      "mode": "ai",
+      "observedAt": 1797409676427,
+      "rolloutSize": 136357,
+      "windows": [
+        {
+          "input": 0,
+          "sentAt": 1797409663427.385
+        }
+      ],
+      "records": [
+        {
+          "fixtureLine": 42,
+          "offset": 0,
+          "end": 22974,
+          "input": null
+        },
+        {
+          "fixtureLine": 43,
+          "offset": 129433,
+          "end": 130640,
+          "input": 0
+        }
+      ],
+      "inputBindings": [
+        {
+          "input": 0,
+          "bytes": 434,
+          "sha256": "81e67035044c23c54da6dcd2ebdc953c7d7441444141c4903e4bd1d58c34629f"
+        }
+      ]
+    },
+    {
+      "source": {
+        "file": "collab1/evidence/heavy/codex-docker.log",
+        "line": 285
+      },
+      "script": "real-agent/test-111-fmk-real-codex-ai-ac11.sh",
+      "criterion": 11,
+      "caseIndex": 3,
+      "trial": 2,
+      "instance": "cscb_codex_ai_11_3",
+      "session": "capture-session",
+      "mode": "ai",
+      "observedAt": 1797409691556,
+      "rolloutSize": 120769,
+      "windows": [
+        {
+          "input": 0,
+          "sentAt": 1797409681571.495
+        }
+      ],
+      "records": [
+        {
+          "fixtureLine": 44,
+          "offset": 0,
+          "end": 22974,
+          "input": null
+        },
+        {
+          "fixtureLine": 45,
+          "offset": 115095,
+          "end": 116066,
+          "input": 0
+        }
+      ],
+      "inputBindings": [
+        {
+          "input": 0,
+          "bytes": 207,
+          "sha256": "38e70221b9b785aa98c109821c79c8542ce75f537892f626eae70d9bcd6fc18d"
+        }
+      ]
+    },
+    {
+      "source": {
+        "file": "collab1/evidence/heavy/codex-docker.log",
+        "line": 298
+      },
+      "script": "real-agent/test-111-fmk-real-codex-ai-ac11.sh",
+      "criterion": 11,
+      "caseIndex": 4,
+      "trial": 2,
+      "instance": "cscb_codex_ai_11_4",
+      "session": "capture-session",
+      "mode": "ai",
+      "observedAt": 1797409706217,
+      "rolloutSize": 135066,
+      "windows": [
+        {
+          "input": 0,
+          "sentAt": 1797409696176.1812
+        }
+      ],
+      "records": [
+        {
+          "fixtureLine": 46,
+          "offset": 0,
+          "end": 22974,
+          "input": null
+        },
+        {
+          "fixtureLine": 47,
+          "offset": 129432,
+          "end": 130395,
+          "input": 0
+        }
+      ],
+      "inputBindings": [
+        {
+          "input": 0,
+          "bytes": 199,
+          "sha256": "212e0bb2c74f61f3b366b0a2cd60f4f003884c79c851366c2c550cb53d717a7c"
+        }
+      ]
+    },
+    {
+      "source": {
+        "file": "collab1/evidence/heavy/codex-docker.log",
+        "line": 311
+      },
+      "script": "real-agent/test-111-fmk-real-codex-ai-ac11.sh",
+      "criterion": 11,
+      "caseIndex": 5,
+      "trial": 2,
+      "instance": "cscb_codex_ai_11_5",
+      "session": "capture-session",
+      "mode": "ai",
+      "observedAt": 1797409722557,
+      "rolloutSize": 135183,
+      "windows": [
+        {
+          "input": 0,
+          "sentAt": 1797409710767.762
+        }
+      ],
+      "records": [
+        {
+          "fixtureLine": 48,
+          "offset": 0,
+          "end": 22974,
+          "input": null
+        },
+        {
+          "fixtureLine": 49,
+          "offset": 129434,
+          "end": 130419,
+          "input": 0
+        }
+      ],
+      "inputBindings": [
+        {
+          "input": 0,
+          "bytes": 222,
+          "sha256": "1ca966480cf84333886e4dbce934bf8929fb441d715c95c0c2e2d6ec96e4376b"
+        }
+      ]
+    },
+    {
+      "source": {
+        "file": "collab1/evidence/heavy/codex-docker.log",
+        "line": 324
+      },
+      "script": "real-agent/test-111-fmk-real-codex-ai-ac11.sh",
+      "criterion": 11,
+      "caseIndex": 6,
+      "trial": 2,
+      "instance": "cscb_codex_ai_11_6",
+      "session": "capture-session",
+      "mode": "ai",
+      "observedAt": 1797409734711,
+      "rolloutSize": 135191,
+      "windows": [
+        {
+          "input": 0,
+          "sentAt": 1797409727358.1008
+        }
+      ],
+      "records": [
+        {
+          "fixtureLine": 50,
+          "offset": 0,
+          "end": 22974,
+          "input": null
+        },
+        {
+          "fixtureLine": 51,
+          "offset": 129432,
+          "end": 130420,
+          "input": 0
+        }
+      ],
+      "inputBindings": [
+        {
+          "input": 0,
+          "bytes": 224,
+          "sha256": "8f25421756632f42081b75d84cd6dce8dd5e3e1f21eb1f0e793074275c80f70d"
+        }
+      ]
+    },
+    {
+      "source": {
+        "file": "collab1/evidence/heavy/codex-docker.log",
+        "line": 337
+      },
+      "script": "real-agent/test-111-fmk-real-codex-ai-ac11.sh",
+      "criterion": 11,
+      "caseIndex": 7,
+      "trial": 2,
+      "instance": "cscb_codex_ai_11_7",
+      "session": "capture-session",
+      "mode": "ai",
+      "observedAt": 1797409749352,
+      "rolloutSize": 135046,
+      "windows": [
+        {
+          "input": 0,
+          "sentAt": 1797409739270.51
+        }
+      ],
+      "records": [
+        {
+          "fixtureLine": 52,
+          "offset": 0,
+          "end": 22974,
+          "input": null
+        },
+        {
+          "fixtureLine": 53,
+          "offset": 129432,
+          "end": 130391,
+          "input": 0
+        }
+      ],
+      "inputBindings": [
+        {
+          "input": 0,
+          "bytes": 195,
+          "sha256": "2d557b71db92018835f1ae26d73f15c97c5b6e26ff5e7619cd7569321e3d348c"
+        }
+      ]
+    },
+    {
+      "source": {
+        "file": "collab1/evidence/heavy/codex-docker.log",
+        "line": 350
+      },
+      "script": "real-agent/test-111-fmk-real-codex-ai-ac11.sh",
+      "criterion": 11,
+      "caseIndex": 8,
+      "trial": 2,
+      "instance": "cscb_codex_ai_11_8",
+      "session": "capture-session",
+      "mode": "ai",
+      "observedAt": 1797409761802,
+      "rolloutSize": 135141,
+      "windows": [
+        {
+          "input": 0,
+          "sentAt": 1797409753958.526
+        }
+      ],
+      "records": [
+        {
+          "fixtureLine": 54,
+          "offset": 0,
+          "end": 22974,
+          "input": null
+        },
+        {
+          "fixtureLine": 55,
+          "offset": 129433,
+          "end": 130410,
+          "input": 0
+        }
+      ],
+      "inputBindings": [
+        {
+          "input": 0,
+          "bytes": 214,
+          "sha256": "29e0bbea707e8ae8ad26d364f4bdb56dac0f5e87e3ae3563b24063f62e68110f"
+        }
+      ]
+    },
+    {
+      "source": {
+        "file": "collab1/evidence/heavy/codex-docker.log",
+        "line": 363
+      },
+      "script": "real-agent/test-111-fmk-real-codex-ai-ac11.sh",
+      "criterion": 11,
+      "caseIndex": 9,
+      "trial": 2,
+      "instance": "cscb_codex_ai_11_9",
+      "session": "capture-session",
+      "mode": "ai",
+      "observedAt": 1797409776825,
+      "rolloutSize": 135163,
+      "windows": [
+        {
+          "input": 0,
+          "sentAt": 1797409766264.54
+        }
+      ],
+      "records": [
+        {
+          "fixtureLine": 56,
+          "offset": 0,
+          "end": 22974,
+          "input": null
+        },
+        {
+          "fixtureLine": 57,
+          "offset": 129432,
+          "end": 130412,
+          "input": 0
+        }
+      ],
+      "inputBindings": [
+        {
+          "input": 0,
+          "bytes": 214,
+          "sha256": "bbd2df192cdfca2df02f5ca91480a49b1e8c648d370c22c576a32e1a1a06f44d"
+        }
+      ]
+    },
+    {
+      "source": {
+        "file": "collab1/evidence/heavy/codex-docker.log",
+        "line": 376
+      },
+      "script": "real-agent/test-111-fmk-real-codex-ai-ac11.sh",
+      "criterion": 11,
+      "caseIndex": 10,
+      "trial": 2,
+      "instance": "cscb_codex_ai_11_10",
+      "session": "capture-session",
+      "mode": "ai",
+      "observedAt": 1797409791583,
+      "rolloutSize": 135317,
+      "windows": [
+        {
+          "input": 0,
+          "sentAt": 1797409781456.995
+        }
+      ],
+      "records": [
+        {
+          "fixtureLine": 58,
+          "offset": 0,
+          "end": 22974,
+          "input": null
+        },
+        {
+          "fixtureLine": 59,
+          "offset": 129434,
+          "end": 130443,
+          "input": 0
+        }
+      ],
+      "inputBindings": [
+        {
+          "input": 0,
+          "bytes": 241,
+          "sha256": "18740ded4da98238c842778c7dd667a2964f6888798310bc5c08b54d737521ac"
+        }
+      ]
+    },
+    {
+      "source": {
+        "file": "collab1/evidence/heavy/codex-docker.log",
+        "line": 389
+      },
+      "script": "real-agent/test-111-fmk-real-codex-ai-ac11.sh",
+      "criterion": 11,
+      "caseIndex": 11,
+      "trial": 2,
+      "instance": "cscb_codex_ai_11_11",
+      "session": "capture-session",
+      "mode": "ai",
+      "observedAt": 1797409807972,
+      "rolloutSize": 135432,
+      "windows": [
+        {
+          "input": 0,
+          "sentAt": 1797409796159.97
+        }
+      ],
+      "records": [
+        {
+          "fixtureLine": 60,
+          "offset": 0,
+          "end": 22974,
+          "input": null
+        },
+        {
+          "fixtureLine": 61,
+          "offset": 129431,
+          "end": 130466,
+          "input": 0
+        }
+      ],
+      "inputBindings": [
+        {
+          "input": 0,
+          "bytes": 271,
+          "sha256": "712d4e6ade36c25a6de782e1629ec5e96969b66e25afbddc7847c38b339f791a"
+        }
+      ]
+    },
+    {
+      "source": {
+        "file": "collab1/evidence/heavy/codex-docker.log",
+        "line": 402
+      },
+      "script": "real-agent/test-111-fmk-real-codex-ai-ac11.sh",
+      "criterion": 11,
+      "caseIndex": 12,
+      "trial": 2,
+      "instance": "cscb_codex_ai_11_12",
+      "session": "capture-session",
+      "mode": "ai",
+      "observedAt": 1797409823783,
+      "rolloutSize": 135525,
+      "windows": [
+        {
+          "input": 0,
+          "sentAt": 1797409812766.693
+        }
+      ],
+      "records": [
+        {
+          "fixtureLine": 62,
+          "offset": 0,
+          "end": 22974,
+          "input": null
+        },
+        {
+          "fixtureLine": 63,
+          "offset": 129433,
+          "end": 130495,
+          "input": 0
+        }
+      ],
+      "inputBindings": [
+        {
+          "input": 0,
+          "bytes": 298,
+          "sha256": "4cd57911ff3163e3bdbf1494713cbaf4f92bdebbcb2b1331a8403d6a15e99b97"
+        }
+      ]
+    },
+    {
+      "source": {
+        "file": "collab1/evidence/heavy/codex-docker.log",
+        "line": 415
+      },
+      "script": "real-agent/test-111-fmk-real-codex-ai-ac11.sh",
+      "criterion": 11,
+      "caseIndex": 13,
+      "trial": 2,
+      "instance": "cscb_codex_ai_11_13",
+      "session": "capture-session",
+      "mode": "ai",
+      "observedAt": 1797409840029,
+      "rolloutSize": 135178,
+      "windows": [
+        {
+          "input": 0,
+          "sentAt": 1797409828372.4402
+        }
+      ],
+      "records": [
+        {
+          "fixtureLine": 64,
+          "offset": 0,
+          "end": 22974,
+          "input": null
+        },
+        {
+          "fixtureLine": 65,
+          "offset": 129434,
+          "end": 130419,
+          "input": 0
+        }
+      ],
+      "inputBindings": [
+        {
+          "input": 0,
+          "bytes": 221,
+          "sha256": "c4d8d1fb0c3f25ba30a92cfc8489814359a1161e9350c8c2147fd6d9d220e377"
+        }
+      ]
+    },
+    {
+      "source": {
+        "file": "collab1/evidence/heavy/codex-docker.log",
+        "line": 428
+      },
+      "script": "real-agent/test-111-fmk-real-codex-ai-ac11.sh",
+      "criterion": 11,
+      "caseIndex": 14,
+      "trial": 2,
+      "instance": "cscb_codex_ai_11_14",
+      "session": "capture-session",
+      "mode": "ai",
+      "observedAt": 1797409852825,
+      "rolloutSize": 141397,
+      "windows": [
+        {
+          "input": 0,
+          "sentAt": 1797409844569.0562
+        }
+      ],
+      "records": [
+        {
+          "fixtureLine": 66,
+          "offset": 0,
+          "end": 22974,
+          "input": null
+        },
+        {
+          "fixtureLine": 67,
+          "offset": 129433,
+          "end": 131661,
+          "input": 0
+        }
+      ],
+      "inputBindings": [
+        {
+          "input": 0,
+          "bytes": 1464,
+          "sha256": "c29981c3f25bb56c5b05bc5ff50562936676d5ab410b58134ada7d2e49c7de07"
+        }
+      ]
+    },
+    {
+      "source": {
+        "file": "collab1/evidence/heavy/codex-docker.log",
+        "line": 471
+      },
+      "script": "real-agent/test-111-fmk-real-codex-ai-ac11.sh",
+      "criterion": 11,
+      "caseIndex": 0,
+      "trial": 3,
+      "instance": "cscb_codex_ai_11_0",
+      "session": "capture-session",
+      "mode": "ai",
+      "observedAt": 1797409879752,
+      "rolloutSize": 120863,
+      "windows": [
+        {
+          "input": 0,
+          "sentAt": 1797409869960.769
+        }
+      ],
+      "records": [
+        {
+          "fixtureLine": 68,
+          "offset": 0,
+          "end": 22974,
+          "input": null
+        },
+        {
+          "fixtureLine": 69,
+          "offset": 115094,
+          "end": 116084,
+          "input": 0
+        }
+      ],
+      "inputBindings": [
+        {
+          "input": 0,
+          "bytes": 226,
+          "sha256": "c629fa25be557c55dd6af2509f325a23279ee71b30fcd1679596dff50cc230a3"
+        }
+      ]
+    },
+    {
+      "source": {
+        "file": "collab1/evidence/heavy/codex-docker.log",
+        "line": 484
+      },
+      "script": "real-agent/test-111-fmk-real-codex-ai-ac11.sh",
+      "criterion": 11,
+      "caseIndex": 1,
+      "trial": 3,
+      "instance": "cscb_codex_ai_11_1",
+      "session": "capture-session",
+      "mode": "ai",
+      "observedAt": 1797409894903,
+      "rolloutSize": 121657,
+      "windows": [
+        {
+          "input": 0,
+          "sentAt": 1797409884368.5762
+        }
+      ],
+      "records": [
+        {
+          "fixtureLine": 70,
+          "offset": 0,
+          "end": 22974,
+          "input": null
+        },
+        {
+          "fixtureLine": 71,
+          "offset": 115093,
+          "end": 116234,
+          "input": 0
+        }
+      ],
+      "inputBindings": [
+        {
+          "input": 0,
+          "bytes": 371,
+          "sha256": "a6d4d9938e65a541efec71c7df346e400ccb86ed3ea56459b615f823770dc4c6"
+        }
+      ]
+    },
+    {
+      "source": {
+        "file": "collab1/evidence/heavy/codex-docker.log",
+        "line": 497
+      },
+      "script": "real-agent/test-111-fmk-real-codex-ai-ac11.sh",
+      "criterion": 11,
+      "caseIndex": 2,
+      "trial": 3,
+      "instance": "cscb_codex_ai_11_2",
+      "session": "capture-session",
+      "mode": "ai",
+      "observedAt": 1797409904655,
+      "rolloutSize": 136358,
+      "windows": [
+        {
+          "input": 0,
+          "sentAt": 1797409899468.694
+        }
+      ],
+      "records": [
+        {
+          "fixtureLine": 72,
+          "offset": 0,
+          "end": 22974,
+          "input": null
+        },
+        {
+          "fixtureLine": 73,
+          "offset": 129434,
+          "end": 130642,
+          "input": 0
+        }
+      ],
+      "inputBindings": [
+        {
+          "input": 0,
+          "bytes": 434,
+          "sha256": "81e67035044c23c54da6dcd2ebdc953c7d7441444141c4903e4bd1d58c34629f"
+        }
+      ]
+    },
+    {
+      "source": {
+        "file": "collab1/evidence/heavy/codex-docker.log",
+        "line": 510
+      },
+      "script": "real-agent/test-111-fmk-real-codex-ai-ac11.sh",
+      "criterion": 11,
+      "caseIndex": 3,
+      "trial": 3,
+      "instance": "cscb_codex_ai_11_3",
+      "session": "capture-session",
+      "mode": "ai",
+      "observedAt": 1797409919672,
+      "rolloutSize": 135087,
+      "windows": [
+        {
+          "input": 0,
+          "sentAt": 1797409909260.59
+        }
+      ],
+      "records": [
+        {
+          "fixtureLine": 74,
+          "offset": 0,
+          "end": 22974,
+          "input": null
+        },
+        {
+          "fixtureLine": 75,
+          "offset": 129433,
+          "end": 130404,
+          "input": 0
+        }
+      ],
+      "inputBindings": [
+        {
+          "input": 0,
+          "bytes": 207,
+          "sha256": "38e70221b9b785aa98c109821c79c8542ce75f537892f626eae70d9bcd6fc18d"
+        }
+      ]
+    },
+    {
+      "source": {
+        "file": "collab1/evidence/heavy/codex-docker.log",
+        "line": 523
+      },
+      "script": "real-agent/test-111-fmk-real-codex-ai-ac11.sh",
+      "criterion": 11,
+      "caseIndex": 4,
+      "trial": 3,
+      "instance": "cscb_codex_ai_11_4",
+      "session": "capture-session",
+      "mode": "ai",
+      "observedAt": 1797409928897,
+      "rolloutSize": 135066,
+      "windows": [
+        {
+          "input": 0,
+          "sentAt": 1797409920865.8582
+        }
+      ],
+      "records": [
+        {
+          "fixtureLine": 76,
+          "offset": 0,
+          "end": 22974,
+          "input": null
+        },
+        {
+          "fixtureLine": 77,
+          "offset": 129432,
+          "end": 130395,
+          "input": 0
+        }
+      ],
+      "inputBindings": [
+        {
+          "input": 0,
+          "bytes": 199,
+          "sha256": "212e0bb2c74f61f3b366b0a2cd60f4f003884c79c851366c2c550cb53d717a7c"
+        }
+      ]
+    },
+    {
+      "source": {
+        "file": "collab1/evidence/heavy/codex-docker.log",
+        "line": 536
+      },
+      "script": "real-agent/test-111-fmk-real-codex-ai-ac11.sh",
+      "criterion": 11,
+      "caseIndex": 5,
+      "trial": 3,
+      "instance": "cscb_codex_ai_11_5",
+      "session": "capture-session",
+      "mode": "ai",
+      "observedAt": 1797409943874,
+      "rolloutSize": 135181,
+      "windows": [
+        {
+          "input": 0,
+          "sentAt": 1797409933460.9102
+        }
+      ],
+      "records": [
+        {
+          "fixtureLine": 78,
+          "offset": 0,
+          "end": 22974,
+          "input": null
+        },
+        {
+          "fixtureLine": 79,
+          "offset": 129432,
+          "end": 130418,
+          "input": 0
+        }
+      ],
+      "inputBindings": [
+        {
+          "input": 0,
+          "bytes": 222,
+          "sha256": "1ca966480cf84333886e4dbce934bf8929fb441d715c95c0c2e2d6ec96e4376b"
+        }
+      ]
+    },
+    {
+      "source": {
+        "file": "collab1/evidence/heavy/codex-docker.log",
+        "line": 549
+      },
+      "script": "real-agent/test-111-fmk-real-codex-ai-ac11.sh",
+      "criterion": 11,
+      "caseIndex": 6,
+      "trial": 3,
+      "instance": "cscb_codex_ai_11_6",
+      "session": "capture-session",
+      "mode": "ai",
+      "observedAt": 1797409957188,
+      "rolloutSize": 122555,
+      "windows": [
+        {
+          "input": 0,
+          "sentAt": 1797409945060.324
+        }
+      ],
+      "records": [
+        {
+          "fixtureLine": 80,
+          "offset": 0,
+          "end": 22974,
+          "input": null
+        },
+        {
+          "fixtureLine": 81,
+          "offset": 116795,
+          "end": 117783,
+          "input": 0
+        }
+      ],
+      "inputBindings": [
+        {
+          "input": 0,
+          "bytes": 224,
+          "sha256": "8f25421756632f42081b75d84cd6dce8dd5e3e1f21eb1f0e793074275c80f70d"
+        }
+      ]
+    },
+    {
+      "source": {
+        "file": "collab1/evidence/heavy/codex-docker.log",
+        "line": 562
+      },
+      "script": "real-agent/test-111-fmk-real-codex-ai-ac11.sh",
+      "criterion": 11,
+      "caseIndex": 7,
+      "trial": 3,
+      "instance": "cscb_codex_ai_11_7",
+      "session": "capture-session",
+      "mode": "ai",
+      "observedAt": 1797409972174,
+      "rolloutSize": 135048,
+      "windows": [
+        {
+          "input": 0,
+          "sentAt": 1797409961765.761
+        }
+      ],
+      "records": [
+        {
+          "fixtureLine": 82,
+          "offset": 0,
+          "end": 22974,
+          "input": null
+        },
+        {
+          "fixtureLine": 83,
+          "offset": 129434,
+          "end": 130393,
+          "input": 0
+        }
+      ],
+      "inputBindings": [
+        {
+          "input": 0,
+          "bytes": 195,
+          "sha256": "2d557b71db92018835f1ae26d73f15c97c5b6e26ff5e7619cd7569321e3d348c"
+        }
+      ]
+    },
+    {
+      "source": {
+        "file": "collab1/evidence/heavy/codex-docker.log",
+        "line": 575
+      },
+      "script": "real-agent/test-111-fmk-real-codex-ai-ac11.sh",
+      "criterion": 11,
+      "caseIndex": 8,
+      "trial": 3,
+      "instance": "cscb_codex_ai_11_8",
+      "session": "capture-session",
+      "mode": "ai",
+      "observedAt": 1797409987729,
+      "rolloutSize": 135142,
+      "windows": [
+        {
+          "input": 0,
+          "sentAt": 1797409976764.954
+        }
+      ],
+      "records": [
+        {
+          "fixtureLine": 84,
+          "offset": 0,
+          "end": 22974,
+          "input": null
+        },
+        {
+          "fixtureLine": 85,
+          "offset": 129434,
+          "end": 130411,
+          "input": 0
+        }
+      ],
+      "inputBindings": [
+        {
+          "input": 0,
+          "bytes": 214,
+          "sha256": "29e0bbea707e8ae8ad26d364f4bdb56dac0f5e87e3ae3563b24063f62e68110f"
+        }
+      ]
+    },
+    {
+      "source": {
+        "file": "collab1/evidence/heavy/codex-docker.log",
+        "line": 588
+      },
+      "script": "real-agent/test-111-fmk-real-codex-ai-ac11.sh",
+      "criterion": 11,
+      "caseIndex": 9,
+      "trial": 3,
+      "instance": "cscb_codex_ai_11_9",
+      "session": "capture-session",
+      "mode": "ai",
+      "observedAt": 1797410002685,
+      "rolloutSize": 135164,
+      "windows": [
+        {
+          "input": 0,
+          "sentAt": 1797409992275.126
+        }
+      ],
+      "records": [
+        {
+          "fixtureLine": 86,
+          "offset": 0,
+          "end": 22974,
+          "input": null
+        },
+        {
+          "fixtureLine": 87,
+          "offset": 129433,
+          "end": 130413,
+          "input": 0
+        }
+      ],
+      "inputBindings": [
+        {
+          "input": 0,
+          "bytes": 214,
+          "sha256": "bbd2df192cdfca2df02f5ca91480a49b1e8c648d370c22c576a32e1a1a06f44d"
+        }
+      ]
+    },
+    {
+      "source": {
+        "file": "collab1/evidence/heavy/codex-docker.log",
+        "line": 601
+      },
+      "script": "real-agent/test-111-fmk-real-codex-ai-ac11.sh",
+      "criterion": 11,
+      "caseIndex": 10,
+      "trial": 3,
+      "instance": "cscb_codex_ai_11_10",
+      "session": "capture-session",
+      "mode": "ai",
+      "observedAt": 1797410019136,
+      "rolloutSize": 135319,
+      "windows": [
+        {
+          "input": 0,
+          "sentAt": 1797410007272.263
+        }
+      ],
+      "records": [
+        {
+          "fixtureLine": 88,
+          "offset": 0,
+          "end": 22974,
+          "input": null
+        },
+        {
+          "fixtureLine": 89,
+          "offset": 129434,
+          "end": 130444,
+          "input": 0
+        }
+      ],
+      "inputBindings": [
+        {
+          "input": 0,
+          "bytes": 241,
+          "sha256": "18740ded4da98238c842778c7dd667a2964f6888798310bc5c08b54d737521ac"
+        }
+      ]
+    },
+    {
+      "source": {
+        "file": "collab1/evidence/heavy/codex-docker.log",
+        "line": 614
+      },
+      "script": "real-agent/test-111-fmk-real-codex-ai-ac11.sh",
+      "criterion": 11,
+      "caseIndex": 11,
+      "trial": 3,
+      "instance": "cscb_codex_ai_11_11",
+      "session": "capture-session",
+      "mode": "ai",
+      "observedAt": 1797410031434,
+      "rolloutSize": 135433,
+      "windows": [
+        {
+          "input": 0,
+          "sentAt": 1797410024581.474
+        }
+      ],
+      "records": [
+        {
+          "fixtureLine": 90,
+          "offset": 0,
+          "end": 22974,
+          "input": null
+        },
+        {
+          "fixtureLine": 91,
+          "offset": 129434,
+          "end": 130469,
+          "input": 0
+        }
+      ],
+      "inputBindings": [
+        {
+          "input": 0,
+          "bytes": 271,
+          "sha256": "712d4e6ade36c25a6de782e1629ec5e96969b66e25afbddc7847c38b339f791a"
+        }
+      ]
+    },
+    {
+      "source": {
+        "file": "collab1/evidence/heavy/codex-docker.log",
+        "line": 627
+      },
+      "script": "real-agent/test-111-fmk-real-codex-ai-ac11.sh",
+      "criterion": 11,
+      "caseIndex": 12,
+      "trial": 3,
+      "instance": "cscb_codex_ai_11_12",
+      "session": "capture-session",
+      "mode": "ai",
+      "observedAt": 1797410046995,
+      "rolloutSize": 135523,
+      "windows": [
+        {
+          "input": 0,
+          "sentAt": 1797410035967.113
+        }
+      ],
+      "records": [
+        {
+          "fixtureLine": 92,
+          "offset": 0,
+          "end": 22974,
+          "input": null
+        },
+        {
+          "fixtureLine": 93,
+          "offset": 129431,
+          "end": 130493,
+          "input": 0
+        }
+      ],
+      "inputBindings": [
+        {
+          "input": 0,
+          "bytes": 298,
+          "sha256": "4cd57911ff3163e3bdbf1494713cbaf4f92bdebbcb2b1331a8403d6a15e99b97"
+        }
+      ]
+    },
+    {
+      "source": {
+        "file": "collab1/evidence/heavy/codex-docker.log",
+        "line": 640
+      },
+      "script": "real-agent/test-111-fmk-real-codex-ai-ac11.sh",
+      "criterion": 11,
+      "caseIndex": 13,
+      "trial": 3,
+      "instance": "cscb_codex_ai_11_13",
+      "session": "capture-session",
+      "mode": "ai",
+      "observedAt": 1797410059540,
+      "rolloutSize": 135178,
+      "windows": [
+        {
+          "input": 0,
+          "sentAt": 1797410051574.413
+        }
+      ],
+      "records": [
+        {
+          "fixtureLine": 94,
+          "offset": 0,
+          "end": 22974,
+          "input": null
+        },
+        {
+          "fixtureLine": 95,
+          "offset": 129434,
+          "end": 130419,
+          "input": 0
+        }
+      ],
+      "inputBindings": [
+        {
+          "input": 0,
+          "bytes": 221,
+          "sha256": "c4d8d1fb0c3f25ba30a92cfc8489814359a1161e9350c8c2147fd6d9d220e377"
+        }
+      ]
+    },
+    {
+      "source": {
+        "file": "collab1/evidence/heavy/codex-docker.log",
+        "line": 653
+      },
+      "script": "real-agent/test-111-fmk-real-codex-ai-ac11.sh",
+      "criterion": 11,
+      "caseIndex": 14,
+      "trial": 3,
+      "instance": "cscb_codex_ai_11_14",
+      "session": "capture-session",
+      "mode": "ai",
+      "observedAt": 1797410078985,
+      "rolloutSize": 141395,
+      "windows": [
+        {
+          "input": 0,
+          "sentAt": 1797410064815.756
+        }
+      ],
+      "records": [
+        {
+          "fixtureLine": 96,
+          "offset": 0,
+          "end": 22974,
+          "input": null
+        },
+        {
+          "fixtureLine": 97,
+          "offset": 129432,
+          "end": 131660,
+          "input": 0
+        }
+      ],
+      "inputBindings": [
+        {
+          "input": 0,
+          "bytes": 1464,
+          "sha256": "c29981c3f25bb56c5b05bc5ff50562936676d5ab410b58134ada7d2e49c7de07"
+        }
+      ]
+    },
+    {
+      "source": {
+        "file": "collab1/evidence/heavy/codex-docker.log",
+        "line": 696
+      },
+      "script": "real-agent/test-112-fmk-real-codex-ai-ac12.sh",
+      "criterion": 12,
+      "caseIndex": 0,
+      "trial": 1,
+      "instance": "cscb_codex_ai_12_0",
+      "session": "capture-session",
+      "mode": "ai",
+      "observedAt": 1797410113839,
+      "rolloutSize": 120769,
+      "windows": [
+        {
+          "input": 0,
+          "sentAt": 1797410099268.4888
+        }
+      ],
+      "records": [
+        {
+          "fixtureLine": 98,
+          "offset": 0,
+          "end": 22974,
+          "input": null
+        },
+        {
+          "fixtureLine": 99,
+          "offset": 115093,
+          "end": 116064,
+          "input": 0
+        }
+      ],
+      "inputBindings": [
+        {
+          "input": 0,
+          "bytes": 207,
+          "sha256": "38e70221b9b785aa98c109821c79c8542ce75f537892f626eae70d9bcd6fc18d"
+        }
+      ]
+    },
+    {
+      "source": {
+        "file": "collab1/evidence/heavy/codex-docker.log",
+        "line": 709
+      },
+      "script": "real-agent/test-112-fmk-real-codex-ai-ac12.sh",
+      "criterion": 12,
+      "caseIndex": 1,
+      "trial": 1,
+      "instance": "cscb_codex_ai_12_1",
+      "session": "capture-session",
+      "mode": "ai",
+      "observedAt": 1797410130492,
+      "rolloutSize": 135066,
+      "windows": [
+        {
+          "input": 0,
+          "sentAt": 1797410118672.92
+        }
+      ],
+      "records": [
+        {
+          "fixtureLine": 100,
+          "offset": 0,
+          "end": 22974,
+          "input": null
+        },
+        {
+          "fixtureLine": 101,
+          "offset": 129431,
+          "end": 130394,
+          "input": 0
+        }
+      ],
+      "inputBindings": [
+        {
+          "input": 0,
+          "bytes": 199,
+          "sha256": "212e0bb2c74f61f3b366b0a2cd60f4f003884c79c851366c2c550cb53d717a7c"
+        }
+      ]
+    },
+    {
+      "source": {
+        "file": "collab1/evidence/heavy/codex-docker.log",
+        "line": 722
+      },
+      "script": "real-agent/test-112-fmk-real-codex-ai-ac12.sh",
+      "criterion": 12,
+      "caseIndex": 2,
+      "trial": 1,
+      "instance": "cscb_codex_ai_12_2",
+      "session": "capture-session",
+      "mode": "ai",
+      "observedAt": 1797410144908,
+      "rolloutSize": 135024,
+      "windows": [
+        {
+          "input": 0,
+          "sentAt": 1797410135084.5908
+        }
+      ],
+      "records": [
+        {
+          "fixtureLine": 102,
+          "offset": 0,
+          "end": 22974,
+          "input": null
+        },
+        {
+          "fixtureLine": 103,
+          "offset": 129430,
+          "end": 130389,
+          "input": 0
+        }
+      ],
+      "inputBindings": [
+        {
+          "input": 0,
+          "bytes": 195,
+          "sha256": "2d557b71db92018835f1ae26d73f15c97c5b6e26ff5e7619cd7569321e3d348c"
+        }
+      ]
+    },
+    {
+      "source": {
+        "file": "collab1/evidence/heavy/codex-docker.log",
+        "line": 735
+      },
+      "script": "real-agent/test-112-fmk-real-codex-ai-ac12.sh",
+      "criterion": 12,
+      "caseIndex": 3,
+      "trial": 1,
+      "instance": "cscb_codex_ai_12_3",
+      "session": "capture-session",
+      "mode": "ai",
+      "observedAt": 1797410165937,
+      "rolloutSize": 135143,
+      "windows": [
+        {
+          "input": 0,
+          "sentAt": 1797410149556.959
+        }
+      ],
+      "records": [
+        {
+          "fixtureLine": 104,
+          "offset": 0,
+          "end": 22974,
+          "input": null
+        },
+        {
+          "fixtureLine": 105,
+          "offset": 129434,
+          "end": 130411,
+          "input": 0
+        }
+      ],
+      "inputBindings": [
+        {
+          "input": 0,
+          "bytes": 214,
+          "sha256": "29e0bbea707e8ae8ad26d364f4bdb56dac0f5e87e3ae3563b24063f62e68110f"
+        }
+      ]
+    },
+    {
+      "source": {
+        "file": "collab1/evidence/heavy/codex-docker.log",
+        "line": 748
+      },
+      "script": "real-agent/test-112-fmk-real-codex-ai-ac12.sh",
+      "criterion": 12,
+      "caseIndex": 4,
+      "trial": 1,
+      "instance": "cscb_codex_ai_12_4",
+      "session": "capture-session",
+      "mode": "ai",
+      "observedAt": 1797410184433,
+      "rolloutSize": 135163,
+      "windows": [
+        {
+          "input": 0,
+          "sentAt": 1797410173761.965
+        }
+      ],
+      "records": [
+        {
+          "fixtureLine": 106,
+          "offset": 0,
+          "end": 22974,
+          "input": null
+        },
+        {
+          "fixtureLine": 107,
+          "offset": 129432,
+          "end": 130412,
+          "input": 0
+        }
+      ],
+      "inputBindings": [
+        {
+          "input": 0,
+          "bytes": 214,
+          "sha256": "bbd2df192cdfca2df02f5ca91480a49b1e8c648d370c22c576a32e1a1a06f44d"
+        }
+      ]
+    },
+    {
+      "source": {
+        "file": "collab1/evidence/heavy/codex-docker.log",
+        "line": 761
+      },
+      "script": "real-agent/test-112-fmk-real-codex-ai-ac12.sh",
+      "criterion": 12,
+      "caseIndex": 5,
+      "trial": 1,
+      "instance": "cscb_codex_ai_12_5",
+      "session": "capture-session",
+      "mode": "ai",
+      "observedAt": 1797410192758,
+      "rolloutSize": 122502,
+      "windows": [
+        {
+          "input": 0,
+          "sentAt": 1797410185673.524
+        }
+      ],
+      "records": [
+        {
+          "fixtureLine": 108,
+          "offset": 0,
+          "end": 22974,
+          "input": null
+        },
+        {
+          "fixtureLine": 109,
+          "offset": 116798,
+          "end": 117775,
+          "input": 0
+        }
+      ],
+      "inputBindings": [
+        {
+          "input": 0,
+          "bytes": 213,
+          "sha256": "7ec4a635dc8a6865165072b7574569aacad944177885b1f22b92261e4e6b43ec"
+        }
+      ]
+    },
+    {
+      "source": {
+        "file": "collab1/evidence/heavy/codex-docker.log",
+        "line": 795
+      },
+      "script": "real-agent/test-112-fmk-real-codex-ai-ac12.sh",
+      "criterion": 12,
+      "caseIndex": 0,
+      "trial": 2,
+      "instance": "cscb_codex_ai_12_0",
+      "session": "capture-session",
+      "mode": "ai",
+      "observedAt": 1797410223594,
+      "rolloutSize": 120770,
+      "windows": [
+        {
+          "input": 0,
+          "sentAt": 1797410210261.781
+        }
+      ],
+      "records": [
+        {
+          "fixtureLine": 110,
+          "offset": 0,
+          "end": 22974,
+          "input": null
+        },
+        {
+          "fixtureLine": 111,
+          "offset": 115094,
+          "end": 116065,
+          "input": 0
+        }
+      ],
+      "inputBindings": [
+        {
+          "input": 0,
+          "bytes": 207,
+          "sha256": "38e70221b9b785aa98c109821c79c8542ce75f537892f626eae70d9bcd6fc18d"
+        }
+      ]
+    },
+    {
+      "source": {
+        "file": "collab1/evidence/heavy/codex-docker.log",
+        "line": 808
+      },
+      "script": "real-agent/test-112-fmk-real-codex-ai-ac12.sh",
+      "criterion": 12,
+      "caseIndex": 1,
+      "trial": 2,
+      "instance": "cscb_codex_ai_12_1",
+      "session": "capture-session",
+      "mode": "ai",
+      "observedAt": 1797410239687,
+      "rolloutSize": 135068,
+      "windows": [
+        {
+          "input": 0,
+          "sentAt": 1797410228273.3408
+        }
+      ],
+      "records": [
+        {
+          "fixtureLine": 112,
+          "offset": 0,
+          "end": 22974,
+          "input": null
+        },
+        {
+          "fixtureLine": 113,
+          "offset": 129433,
+          "end": 130396,
+          "input": 0
+        }
+      ],
+      "inputBindings": [
+        {
+          "input": 0,
+          "bytes": 199,
+          "sha256": "212e0bb2c74f61f3b366b0a2cd60f4f003884c79c851366c2c550cb53d717a7c"
+        }
+      ]
+    },
+    {
+      "source": {
+        "file": "collab1/evidence/heavy/codex-docker.log",
+        "line": 821
+      },
+      "script": "real-agent/test-112-fmk-real-codex-ai-ac12.sh",
+      "criterion": 12,
+      "caseIndex": 2,
+      "trial": 2,
+      "instance": "cscb_codex_ai_12_2",
+      "session": "capture-session",
+      "mode": "ai",
+      "observedAt": 1797410254498,
+      "rolloutSize": 135046,
+      "windows": [
+        {
+          "input": 0,
+          "sentAt": 1797410244361.383
+        }
+      ],
+      "records": [
+        {
+          "fixtureLine": 114,
+          "offset": 0,
+          "end": 22974,
+          "input": null
+        },
+        {
+          "fixtureLine": 115,
+          "offset": 129432,
+          "end": 130391,
+          "input": 0
+        }
+      ],
+      "inputBindings": [
+        {
+          "input": 0,
+          "bytes": 195,
+          "sha256": "2d557b71db92018835f1ae26d73f15c97c5b6e26ff5e7619cd7569321e3d348c"
+        }
+      ]
+    },
+    {
+      "source": {
+        "file": "collab1/evidence/heavy/codex-docker.log",
+        "line": 834
+      },
+      "script": "real-agent/test-112-fmk-real-codex-ai-ac12.sh",
+      "criterion": 12,
+      "caseIndex": 3,
+      "trial": 2,
+      "instance": "cscb_codex_ai_12_3",
+      "session": "capture-session",
+      "mode": "ai",
+      "observedAt": 1797410270048,
+      "rolloutSize": 135141,
+      "windows": [
+        {
+          "input": 0,
+          "sentAt": 1797410259360.9011
+        }
+      ],
+      "records": [
+        {
+          "fixtureLine": 116,
+          "offset": 0,
+          "end": 22974,
+          "input": null
+        },
+        {
+          "fixtureLine": 117,
+          "offset": 129432,
+          "end": 130410,
+          "input": 0
+        }
+      ],
+      "inputBindings": [
+        {
+          "input": 0,
+          "bytes": 214,
+          "sha256": "29e0bbea707e8ae8ad26d364f4bdb56dac0f5e87e3ae3563b24063f62e68110f"
+        }
+      ]
+    },
+    {
+      "source": {
+        "file": "collab1/evidence/heavy/codex-docker.log",
+        "line": 847
+      },
+      "script": "real-agent/test-112-fmk-real-codex-ai-ac12.sh",
+      "criterion": 12,
+      "caseIndex": 4,
+      "trial": 2,
+      "instance": "cscb_codex_ai_12_4",
+      "session": "capture-session",
+      "mode": "ai",
+      "observedAt": 1797410284191,
+      "rolloutSize": 135162,
+      "windows": [
+        {
+          "input": 0,
+          "sentAt": 1797410274673.302
+        }
+      ],
+      "records": [
+        {
+          "fixtureLine": 118,
+          "offset": 0,
+          "end": 22974,
+          "input": null
+        },
+        {
+          "fixtureLine": 119,
+          "offset": 129431,
+          "end": 130411,
+          "input": 0
+        }
+      ],
+      "inputBindings": [
+        {
+          "input": 0,
+          "bytes": 214,
+          "sha256": "bbd2df192cdfca2df02f5ca91480a49b1e8c648d370c22c576a32e1a1a06f44d"
+        }
+      ]
+    },
+    {
+      "source": {
+        "file": "collab1/evidence/heavy/codex-docker.log",
+        "line": 860
+      },
+      "script": "real-agent/test-112-fmk-real-codex-ai-ac12.sh",
+      "criterion": 12,
+      "caseIndex": 5,
+      "trial": 2,
+      "instance": "cscb_codex_ai_12_5",
+      "session": "capture-session",
+      "mode": "ai",
+      "observedAt": 1797410292635,
+      "rolloutSize": 135134,
+      "windows": [
+        {
+          "input": 0,
+          "sentAt": 1797410288561.644
+        }
+      ],
+      "records": [
+        {
+          "fixtureLine": 120,
+          "offset": 0,
+          "end": 22974,
+          "input": null
+        },
+        {
+          "fixtureLine": 121,
+          "offset": 129432,
+          "end": 130408,
+          "input": 0
+        }
+      ],
+      "inputBindings": [
+        {
+          "input": 0,
+          "bytes": 213,
+          "sha256": "7ec4a635dc8a6865165072b7574569aacad944177885b1f22b92261e4e6b43ec"
+        }
+      ]
+    },
+    {
+      "source": {
+        "file": "collab1/evidence/heavy/codex-docker.log",
+        "line": 894
+      },
+      "script": "real-agent/test-112-fmk-real-codex-ai-ac12.sh",
+      "criterion": 12,
+      "caseIndex": 0,
+      "trial": 3,
+      "instance": "cscb_codex_ai_12_0",
+      "session": "capture-session",
+      "mode": "ai",
+      "observedAt": 1797410317797,
+      "rolloutSize": 120769,
+      "windows": [
+        {
+          "input": 0,
+          "sentAt": 1797410305001.1138
+        }
+      ],
+      "records": [
+        {
+          "fixtureLine": 122,
+          "offset": 0,
+          "end": 22974,
+          "input": null
+        },
+        {
+          "fixtureLine": 123,
+          "offset": 115095,
+          "end": 116066,
+          "input": 0
+        }
+      ],
+      "inputBindings": [
+        {
+          "input": 0,
+          "bytes": 207,
+          "sha256": "38e70221b9b785aa98c109821c79c8542ce75f537892f626eae70d9bcd6fc18d"
+        }
+      ]
+    },
+    {
+      "source": {
+        "file": "collab1/evidence/heavy/codex-docker.log",
+        "line": 907
+      },
+      "script": "real-agent/test-112-fmk-real-codex-ai-ac12.sh",
+      "criterion": 12,
+      "caseIndex": 1,
+      "trial": 3,
+      "instance": "cscb_codex_ai_12_1",
+      "session": "capture-session",
+      "mode": "ai",
+      "observedAt": 1797410333554,
+      "rolloutSize": 135068,
+      "windows": [
+        {
+          "input": 0,
+          "sentAt": 1797410322368.0242
+        }
+      ],
+      "records": [
+        {
+          "fixtureLine": 124,
+          "offset": 0,
+          "end": 22974,
+          "input": null
+        },
+        {
+          "fixtureLine": 125,
+          "offset": 129434,
+          "end": 130396,
+          "input": 0
+        }
+      ],
+      "inputBindings": [
+        {
+          "input": 0,
+          "bytes": 199,
+          "sha256": "212e0bb2c74f61f3b366b0a2cd60f4f003884c79c851366c2c550cb53d717a7c"
+        }
+      ]
+    },
+    {
+      "source": {
+        "file": "collab1/evidence/heavy/codex-docker.log",
+        "line": 920
+      },
+      "script": "real-agent/test-112-fmk-real-codex-ai-ac12.sh",
+      "criterion": 12,
+      "caseIndex": 2,
+      "trial": 3,
+      "instance": "cscb_codex_ai_12_2",
+      "session": "capture-session",
+      "mode": "ai",
+      "observedAt": 1797410346075,
+      "rolloutSize": 135048,
+      "windows": [
+        {
+          "input": 0,
+          "sentAt": 1797410337973.9011
+        }
+      ],
+      "records": [
+        {
+          "fixtureLine": 126,
+          "offset": 0,
+          "end": 22974,
+          "input": null
+        },
+        {
+          "fixtureLine": 127,
+          "offset": 129434,
+          "end": 130393,
+          "input": 0
+        }
+      ],
+      "inputBindings": [
+        {
+          "input": 0,
+          "bytes": 195,
+          "sha256": "2d557b71db92018835f1ae26d73f15c97c5b6e26ff5e7619cd7569321e3d348c"
+        }
+      ]
+    },
+    {
+      "source": {
+        "file": "collab1/evidence/heavy/codex-docker.log",
+        "line": 933
+      },
+      "script": "real-agent/test-112-fmk-real-codex-ai-ac12.sh",
+      "criterion": 12,
+      "caseIndex": 3,
+      "trial": 3,
+      "instance": "cscb_codex_ai_12_3",
+      "session": "capture-session",
+      "mode": "ai",
+      "observedAt": 1797410357499,
+      "rolloutSize": 135139,
+      "windows": [
+        {
+          "input": 0,
+          "sentAt": 1797410350872.4219
+        }
+      ],
+      "records": [
+        {
+          "fixtureLine": 128,
+          "offset": 0,
+          "end": 22974,
+          "input": null
+        },
+        {
+          "fixtureLine": 129,
+          "offset": 129431,
+          "end": 130409,
+          "input": 0
+        }
+      ],
+      "inputBindings": [
+        {
+          "input": 0,
+          "bytes": 214,
+          "sha256": "29e0bbea707e8ae8ad26d364f4bdb56dac0f5e87e3ae3563b24063f62e68110f"
+        }
+      ]
+    },
+    {
+      "source": {
+        "file": "collab1/evidence/heavy/codex-docker.log",
+        "line": 946
+      },
+      "script": "real-agent/test-112-fmk-real-codex-ai-ac12.sh",
+      "criterion": 12,
+      "caseIndex": 4,
+      "trial": 3,
+      "instance": "cscb_codex_ai_12_4",
+      "session": "capture-session",
+      "mode": "ai",
+      "observedAt": 1797410369099,
+      "rolloutSize": 122527,
+      "windows": [
+        {
+          "input": 0,
+          "sentAt": 1797410358970.339
+        }
+      ],
+      "records": [
+        {
+          "fixtureLine": 130,
+          "offset": 0,
+          "end": 22974,
+          "input": null
+        },
+        {
+          "fixtureLine": 131,
+          "offset": 116796,
+          "end": 117776,
+          "input": 0
+        }
+      ],
+      "inputBindings": [
+        {
+          "input": 0,
+          "bytes": 214,
+          "sha256": "bbd2df192cdfca2df02f5ca91480a49b1e8c648d370c22c576a32e1a1a06f44d"
+        }
+      ]
+    },
+    {
+      "source": {
+        "file": "collab1/evidence/heavy/codex-docker.log",
+        "line": 959
+      },
+      "script": "real-agent/test-112-fmk-real-codex-ai-ac12.sh",
+      "criterion": 12,
+      "caseIndex": 5,
+      "trial": 3,
+      "instance": "cscb_codex_ai_12_5",
+      "session": "capture-session",
+      "mode": "ai",
+      "observedAt": 1797410378371,
+      "rolloutSize": 135137,
+      "windows": [
+        {
+          "input": 0,
+          "sentAt": 1797410373671.9128
+        }
+      ],
+      "records": [
+        {
+          "fixtureLine": 132,
+          "offset": 0,
+          "end": 22974,
+          "input": null
+        },
+        {
+          "fixtureLine": 133,
+          "offset": 129433,
+          "end": 130410,
+          "input": 0
+        }
+      ],
+      "inputBindings": [
+        {
+          "input": 0,
+          "bytes": 213,
+          "sha256": "7ec4a635dc8a6865165072b7574569aacad944177885b1f22b92261e4e6b43ec"
+        }
+      ]
+    },
+    {
+      "source": {
+        "file": "collab1/evidence/heavy/codex-docker.log",
+        "line": 1002
+      },
+      "script": "real-agent/test-115-fmk-real-codex-ai-ac15.sh",
+      "criterion": 15,
+      "caseIndex": null,
+      "trial": 1,
+      "instance": "cscb_codex_ai_15",
+      "session": "capture-session",
+      "mode": "ai",
+      "observedAt": 1797410434859,
+      "rolloutSize": 223168,
+      "windows": [
+        {
+          "input": 0,
+          "sentAt": 1797410390657.205
+        },
+        {
+          "input": 1,
+          "sentAt": 1797410402205.137
+        },
+        {
+          "input": 2,
+          "sentAt": 1797410405123.827
+        }
+      ],
+      "records": [
+        {
+          "fixtureLine": 134,
+          "offset": 0,
+          "end": 22974,
+          "input": null
+        },
+        {
+          "fixtureLine": 135,
+          "offset": 114882,
+          "end": 117548,
+          "input": 0
+        },
+        {
+          "fixtureLine": 136,
+          "offset": 131175,
+          "end": 133841,
+          "input": 1
+        },
+        {
+          "fixtureLine": 137,
+          "offset": 195502,
+          "end": 198068,
+          "input": 2
+        }
+      ],
+      "inputBindings": [
+        {
+          "input": 0,
+          "bytes": 1900,
+          "sha256": "07cbef56529e66158484fa036c79993f4d3e7c20465bd42b8f38e436d34127a3"
+        },
+        {
+          "input": 1,
+          "bytes": 1900,
+          "sha256": "6a93c82127fcfe056350d98777a6d827d943ffdf39a8652a6eac774406fed8e0"
+        },
+        {
+          "input": 2,
+          "bytes": 1800,
+          "sha256": "1ef7e023d6524b9963dbffc284c6967000f11715c1ad2f99b5cfcf2bd73529ba"
+        }
+      ]
+    },
+    {
+      "source": {
+        "file": "collab1/evidence/heavy/codex-docker.log",
+        "line": 1033
+      },
+      "script": "real-agent/test-115-fmk-real-codex-ai-ac15.sh",
+      "criterion": 15,
+      "caseIndex": null,
+      "trial": 2,
+      "instance": "cscb_codex_ai_15",
+      "session": "capture-session",
+      "mode": "ai",
+      "observedAt": 1797410486253,
+      "rolloutSize": 174877,
+      "windows": [
+        {
+          "input": 0,
+          "sentAt": 1797410450658.528
+        },
+        {
+          "input": 1,
+          "sentAt": 1797410459437.499
+        },
+        {
+          "input": 2,
+          "sentAt": 1797410461897.296
+        }
+      ],
+      "records": [
+        {
+          "fixtureLine": 138,
+          "offset": 0,
+          "end": 22974,
+          "input": null
+        },
+        {
+          "fixtureLine": 139,
+          "offset": 114885,
+          "end": 117550,
+          "input": 0
+        },
+        {
+          "fixtureLine": 140,
+          "offset": 131175,
+          "end": 133841,
+          "input": 1
+        },
+        {
+          "fixtureLine": 141,
+          "offset": 147468,
+          "end": 150033,
+          "input": 2
+        }
+      ],
+      "inputBindings": [
+        {
+          "input": 0,
+          "bytes": 1900,
+          "sha256": "07cbef56529e66158484fa036c79993f4d3e7c20465bd42b8f38e436d34127a3"
+        },
+        {
+          "input": 1,
+          "bytes": 1900,
+          "sha256": "6a93c82127fcfe056350d98777a6d827d943ffdf39a8652a6eac774406fed8e0"
+        },
+        {
+          "input": 2,
+          "bytes": 1800,
+          "sha256": "1ef7e023d6524b9963dbffc284c6967000f11715c1ad2f99b5cfcf2bd73529ba"
+        }
+      ]
+    },
+    {
+      "source": {
+        "file": "collab1/evidence/heavy/codex-docker.log",
+        "line": 1064
+      },
+      "script": "real-agent/test-115-fmk-real-codex-ai-ac15.sh",
+      "criterion": 15,
+      "caseIndex": null,
+      "trial": 3,
+      "instance": "cscb_codex_ai_15",
+      "session": "capture-session",
+      "mode": "ai",
+      "observedAt": 1797410538887,
+      "rolloutSize": 223098,
+      "windows": [
+        {
+          "input": 0,
+          "sentAt": 1797410501721.7568
+        },
+        {
+          "input": 1,
+          "sentAt": 1797410511827.573
+        },
+        {
+          "input": 2,
+          "sentAt": 1797410515037.331
+        }
+      ],
+      "records": [
+        {
+          "fixtureLine": 142,
+          "offset": 0,
+          "end": 22974,
+          "input": null
+        },
+        {
+          "fixtureLine": 143,
+          "offset": 114881,
+          "end": 117547,
+          "input": 0
+        },
+        {
+          "fixtureLine": 144,
+          "offset": 131171,
+          "end": 133837,
+          "input": 1
+        },
+        {
+          "fixtureLine": 145,
+          "offset": 195498,
+          "end": 198063,
+          "input": 2
+        }
+      ],
+      "inputBindings": [
+        {
+          "input": 0,
+          "bytes": 1900,
+          "sha256": "07cbef56529e66158484fa036c79993f4d3e7c20465bd42b8f38e436d34127a3"
+        },
+        {
+          "input": 1,
+          "bytes": 1900,
+          "sha256": "6a93c82127fcfe056350d98777a6d827d943ffdf39a8652a6eac774406fed8e0"
+        },
+        {
+          "input": 2,
+          "bytes": 1800,
+          "sha256": "1ef7e023d6524b9963dbffc284c6967000f11715c1ad2f99b5cfcf2bd73529ba"
+        }
+      ]
+    },
+    {
+      "source": {
+        "file": "collab1/evidence/heavy/codex-docker.log",
+        "line": 1086
+      },
+      "script": "real-agent/test-120-fmk-real-codex-ai-ac20.sh",
+      "criterion": 20,
+      "caseIndex": 0,
+      "trial": 1,
+      "instance": "cscb_codex_ai_20_0",
+      "session": "capture-session",
+      "mode": "ai",
+      "observedAt": 1797410570105,
+      "rolloutSize": 122004,
+      "windows": [
+        {
+          "input": 0,
+          "sentAt": 1797410556128.819
+        }
+      ],
+      "records": [
+        {
+          "fixtureLine": 146,
+          "offset": 0,
+          "end": 22974,
+          "input": null
+        },
+        {
+          "fixtureLine": 147,
+          "offset": 115093,
+          "end": 116298,
+          "input": 0
+        }
+      ],
+      "inputBindings": [
+        {
+          "input": 0,
+          "bytes": 431,
+          "sha256": "3c7ff39da066b61f0434006ad7f2b89eb6fbe08b24c4dc1a7c164506039d6778"
+        }
+      ]
+    },
+    {
+      "source": {
+        "file": "collab1/evidence/heavy/codex-docker.log",
+        "line": 1099
+      },
+      "script": "real-agent/test-120-fmk-real-codex-ai-ac20.sh",
+      "criterion": 20,
+      "caseIndex": 1,
+      "trial": 1,
+      "instance": "cscb_codex_ai_20_1",
+      "session": "capture-session",
+      "mode": "ai",
+      "observedAt": 1797410578640,
+      "rolloutSize": 135524,
+      "windows": [
+        {
+          "input": 0,
+          "sentAt": 1797410571277.61
+        }
+      ],
+      "records": [
+        {
+          "fixtureLine": 148,
+          "offset": 0,
+          "end": 22974,
+          "input": null
+        },
+        {
+          "fixtureLine": 149,
+          "offset": 129432,
+          "end": 130494,
+          "input": 0
+        }
+      ],
+      "inputBindings": [
+        {
+          "input": 0,
+          "bytes": 298,
+          "sha256": "4cd57911ff3163e3bdbf1494713cbaf4f92bdebbcb2b1331a8403d6a15e99b97"
+        }
+      ]
+    },
+    {
+      "source": {
+        "file": "collab1/evidence/heavy/codex-docker.log",
+        "line": 1129
+      },
+      "script": "real-agent/test-120-fmk-real-codex-ai-ac20.sh",
+      "criterion": 20,
+      "caseIndex": 0,
+      "trial": 2,
+      "instance": "cscb_codex_ai_20_0",
+      "session": "capture-session",
+      "mode": "ai",
+      "observedAt": 1797410604145,
+      "rolloutSize": 121980,
+      "windows": [
+        {
+          "input": 0,
+          "sentAt": 1797410593157.2969
+        }
+      ],
+      "records": [
+        {
+          "fixtureLine": 150,
+          "offset": 0,
+          "end": 22974,
+          "input": null
+        },
+        {
+          "fixtureLine": 151,
+          "offset": 115091,
+          "end": 116296,
+          "input": 0
+        }
+      ],
+      "inputBindings": [
+        {
+          "input": 0,
+          "bytes": 431,
+          "sha256": "3c7ff39da066b61f0434006ad7f2b89eb6fbe08b24c4dc1a7c164506039d6778"
+        }
+      ]
+    },
+    {
+      "source": {
+        "file": "collab1/evidence/heavy/codex-docker.log",
+        "line": 1142
+      },
+      "script": "real-agent/test-120-fmk-real-codex-ai-ac20.sh",
+      "criterion": 20,
+      "caseIndex": 1,
+      "trial": 2,
+      "instance": "cscb_codex_ai_20_1",
+      "session": "capture-session",
+      "mode": "ai",
+      "observedAt": 1797410622070,
+      "rolloutSize": 135524,
+      "windows": [
+        {
+          "input": 0,
+          "sentAt": 1797410608857.686
+        }
+      ],
+      "records": [
+        {
+          "fixtureLine": 152,
+          "offset": 0,
+          "end": 22974,
+          "input": null
+        },
+        {
+          "fixtureLine": 153,
+          "offset": 129431,
+          "end": 130493,
+          "input": 0
+        }
+      ],
+      "inputBindings": [
+        {
+          "input": 0,
+          "bytes": 298,
+          "sha256": "4cd57911ff3163e3bdbf1494713cbaf4f92bdebbcb2b1331a8403d6a15e99b97"
+        }
+      ]
+    },
+    {
+      "source": {
+        "file": "collab1/evidence/heavy/codex-docker.log",
+        "line": 1172
+      },
+      "script": "real-agent/test-120-fmk-real-codex-ai-ac20.sh",
+      "criterion": 20,
+      "caseIndex": 0,
+      "trial": 3,
+      "instance": "cscb_codex_ai_20_0",
+      "session": "capture-session",
+      "mode": "ai",
+      "observedAt": 1797410649375,
+      "rolloutSize": 122004,
+      "windows": [
+        {
+          "input": 0,
+          "sentAt": 1797410636673.738
+        }
+      ],
+      "records": [
+        {
+          "fixtureLine": 154,
+          "offset": 0,
+          "end": 22974,
+          "input": null
+        },
+        {
+          "fixtureLine": 155,
+          "offset": 115094,
+          "end": 116299,
+          "input": 0
+        }
+      ],
+      "inputBindings": [
+        {
+          "input": 0,
+          "bytes": 431,
+          "sha256": "3c7ff39da066b61f0434006ad7f2b89eb6fbe08b24c4dc1a7c164506039d6778"
+        }
+      ]
+    },
+    {
+      "source": {
+        "file": "collab1/evidence/heavy/codex-docker.log",
+        "line": 1185
+      },
+      "script": "real-agent/test-120-fmk-real-codex-ai-ac20.sh",
+      "criterion": 20,
+      "caseIndex": 1,
+      "trial": 3,
+      "instance": "cscb_codex_ai_20_1",
+      "session": "capture-session",
+      "mode": "ai",
+      "observedAt": 1797410668350,
+      "rolloutSize": 135524,
+      "windows": [
+        {
+          "input": 0,
+          "sentAt": 1797410653973.713
+        }
+      ],
+      "records": [
+        {
+          "fixtureLine": 156,
+          "offset": 0,
+          "end": 22974,
+          "input": null
+        },
+        {
+          "fixtureLine": 157,
+          "offset": 129431,
+          "end": 130493,
+          "input": 0
+        }
+      ],
+      "inputBindings": [
+        {
+          "input": 0,
+          "bytes": 298,
+          "sha256": "4cd57911ff3163e3bdbf1494713cbaf4f92bdebbcb2b1331a8403d6a15e99b97"
+        }
+      ]
+    },
+    {
+      "source": {
+        "file": "collab1/evidence/heavy/codex-docker.log",
+        "line": 1225
+      },
+      "script": "real-agent/test-206-fmk-real-codex-ai-ac106.sh",
+      "criterion": 106,
+      "caseIndex": null,
+      "trial": 1,
+      "instance": "cscb_codex_ai_106",
+      "session": "capture-session",
+      "mode": "ai",
+      "observedAt": 1797410693963,
+      "rolloutSize": 145680,
+      "windows": [
+        {
+          "input": 0,
+          "sentAt": 1797410679659.2559
+        },
+        {
+          "input": 1,
+          "sentAt": 1797410691735.579
+        }
+      ],
+      "records": [
+        {
+          "fixtureLine": 158,
+          "offset": 0,
+          "end": 22976,
+          "input": null
+        },
+        {
+          "fixtureLine": 159,
+          "offset": 114661,
+          "end": 115639,
+          "input": 0
+        },
+        {
+          "fixtureLine": 160,
+          "offset": 127597,
+          "end": 128575,
+          "input": 0
+        },
+        {
+          "fixtureLine": 161,
+          "offset": 140523,
+          "end": 141616,
+          "input": 1
+        }
+      ],
+      "inputBindings": [
+        {
+          "input": 0,
+          "bytes": 214,
+          "sha256": "edab670dc22bbe5dfed894e073245eb4791d038d28f8795073bc058f1bd09140"
+        },
+        {
+          "input": 1,
+          "bytes": 328,
+          "sha256": "91a134a7994ed743de98070e3e0a3d78b5999081ecf3a712e0e7b19a29c6da4a"
+        }
+      ]
+    },
+    {
+      "source": {
+        "file": "collab1/evidence/heavy/codex-docker.log",
+        "line": 1257
+      },
+      "script": "real-agent/test-206-fmk-real-codex-ai-ac106.sh",
+      "criterion": 106,
+      "caseIndex": null,
+      "trial": 2,
+      "instance": "cscb_codex_ai_106",
+      "session": "capture-session",
+      "mode": "ai",
+      "observedAt": 1797410718318,
+      "rolloutSize": 145689,
+      "windows": [
+        {
+          "input": 0,
+          "sentAt": 1797410704668.8162
+        },
+        {
+          "input": 1,
+          "sentAt": 1797410715674.1282
+        }
+      ],
+      "records": [
+        {
+          "fixtureLine": 162,
+          "offset": 0,
+          "end": 22976,
+          "input": null
+        },
+        {
+          "fixtureLine": 163,
+          "offset": 114660,
+          "end": 115638,
+          "input": 0
+        },
+        {
+          "fixtureLine": 164,
+          "offset": 127595,
+          "end": 128572,
+          "input": 0
+        },
+        {
+          "fixtureLine": 165,
+          "offset": 140532,
+          "end": 141626,
+          "input": 1
+        }
+      ],
+      "inputBindings": [
+        {
+          "input": 0,
+          "bytes": 214,
+          "sha256": "edab670dc22bbe5dfed894e073245eb4791d038d28f8795073bc058f1bd09140"
+        },
+        {
+          "input": 1,
+          "bytes": 328,
+          "sha256": "91a134a7994ed743de98070e3e0a3d78b5999081ecf3a712e0e7b19a29c6da4a"
+        }
+      ]
+    },
+    {
+      "source": {
+        "file": "collab1/evidence/heavy/codex-docker.log",
+        "line": 1289
+      },
+      "script": "real-agent/test-206-fmk-real-codex-ai-ac106.sh",
+      "criterion": 106,
+      "caseIndex": null,
+      "trial": 3,
+      "instance": "cscb_codex_ai_106",
+      "session": "capture-session",
+      "mode": "ai",
+      "observedAt": 1797410750161,
+      "rolloutSize": 145670,
+      "windows": [
+        {
+          "input": 0,
+          "sentAt": 1797410729308.719
+        },
+        {
+          "input": 1,
+          "sentAt": 1797410743981.612
+        }
+      ],
+      "records": [
+        {
+          "fixtureLine": 166,
+          "offset": 0,
+          "end": 22976,
+          "input": null
+        },
+        {
+          "fixtureLine": 167,
+          "offset": 114658,
+          "end": 115635,
+          "input": 0
+        },
+        {
+          "fixtureLine": 168,
+          "offset": 127575,
+          "end": 128553,
+          "input": 0
+        },
+        {
+          "fixtureLine": 169,
+          "offset": 140512,
+          "end": 141606,
+          "input": 1
+        }
+      ],
+      "inputBindings": [
+        {
+          "input": 0,
+          "bytes": 214,
+          "sha256": "edab670dc22bbe5dfed894e073245eb4791d038d28f8795073bc058f1bd09140"
+        },
+        {
+          "input": 1,
+          "bytes": 328,
+          "sha256": "91a134a7994ed743de98070e3e0a3d78b5999081ecf3a712e0e7b19a29c6da4a"
+        }
+      ]
+    }
+  ]
+}

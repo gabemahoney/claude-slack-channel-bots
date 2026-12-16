@@ -2,7 +2,7 @@
 # npm's platform package holds the native ELF, unlike its JS CLI launcher.
 set -euo pipefail
 [[ -e /etc/cscb-ci-image ]] || exit 2
-version=0.159.2
+version=0.166.0
 dir="/opt/codex/$version"
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
