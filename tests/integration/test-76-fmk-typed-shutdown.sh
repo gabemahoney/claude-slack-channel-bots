@@ -167,7 +167,7 @@ t76_setup() {
         --arg cfg "${HOME}/.claude" --arg evidence "${EVIDENCE}" --argjson port "${SCENARIO_PORT}" \
         '{personas:[{name:$name,working_directory:$work,credentials_file:($evidence+"/draft.credentials.json"),channels:[{id:"C0T76DRAFT",delivery:"all"}],permission_prompts:"C0T76DRAFT"},
           {name:$empty,working_directory:$peer,credentials_file:($evidence+"/empty.credentials.json"),channels:[{id:"C0T76EMPTY",delivery:"all"}],permission_prompts:"C0T76EMPTY"}]
-          |map(.+{agent_delivery:"typed",claude_config_dir:$cfg}),bind:"127.0.0.1",port:$port,
+          |map(.+{agent:"claude",agent_delivery:"typed",claude_config_dir:$cfg}),bind:"127.0.0.1",port:$port,
           health_check_interval:0,session_restart_delay:0,stop_hook_bootstrap:false,exit_timeout:5,stop_timeout:15}' | write_config
     start_server --live
     wait_until 120 'target is not an uncovered waiting row' t76_row "${ID}" waiting
