@@ -1,4 +1,4 @@
-import { requireSupportedPersona } from './test-helpers/persona-config.ts'
+import { personaInputOf, requireSupportedPersona } from './test-helpers/persona-config.ts'
 import { parseSharedChannelState } from '../src/shared-channels.ts'
 /**
  * persona-credentials-revoked.test.ts — A bot token revoked while a persona
@@ -450,7 +450,7 @@ describe('the manager wired with the per-persona serializer, as server.ts wires 
     for (const p of [A, B]) expect(await c.bringUp(p)).toMatchObject({ state: 'up' })
     const config = c.config!
     const store = createChannelDeliveryStore(makeSharedAuthority(dir, {
-      ...config, personas: config.personas.map(requireSupportedPersona).map(({ key, index, own_settings, agentStatus, refusal, ...p }) => p),
+      ...config, personas: config.personas.map(requireSupportedPersona).map(personaInputOf),
     }))
     managed = makeManagedRouting(c, dir, {
       getChannelDelivery: () => store,

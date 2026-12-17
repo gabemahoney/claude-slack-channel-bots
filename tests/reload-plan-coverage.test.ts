@@ -289,6 +289,11 @@ describe('every top-level key the loader accepts is compared', () => {
     const result = plan({ [key]: CHANGED_VALUES()[key] })
 
     expect(result.settings).toEqual([expectedSetting(key)])
+    const inherited = NEXT_LAUNCH_SETTINGS.find(setting => setting === key)
+    if (inherited !== undefined) {
+      expect(result.nextLaunch).toEqual([{ ...ALPHA_REF, own: [], inherited: [inherited] }])
+      expect(result.unchanged).toEqual([])
+    }
     expect(result.noEffectiveChange).toBe(false)
   })
 })

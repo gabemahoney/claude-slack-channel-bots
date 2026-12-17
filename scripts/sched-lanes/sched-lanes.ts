@@ -12,7 +12,7 @@ import { pathToFileURL } from 'node:url'
 import { openLockFile } from '../ci-run.ts'
 import { archiveCommit, prepareContexts, preparationEnv, snapshotCandidate, treeDigest, verifyCandidateContexts } from './context.ts'
 import { AI_SELECTION_REFUSALS, commitModules, fullCommit, inventoryCounts, makePlan, planningRefusalReason, selectedJobs, selectionMatches, selectedParts, type Modules, type Plan, type ScriptSelection } from './plan.ts'
-import { assertTimingSubmission, hasUnfinishedJobs, newState, recordedIsolation, runJobs, saveJson, submitArgs, unpinnedBursts, type RunState, type Scheduler, type Status } from './scheduler.ts'
+import { assertTimingSubmission, EXCLUSIVE_LIST_UNAVAILABLE, hasUnfinishedJobs, newState, recordedIsolation, runJobs, saveJson, SchedulerListError, submitArgs, unpinnedBursts, type RunState, type Scheduler, type Status } from './scheduler.ts'
 import { BURST_ISOLATION, JOBSCHED, type BurstIsolation } from './settings.ts'
 import { mergeVerdict, type CandidateIdentity, type Evidence, type Verdict } from './verdict.ts'
 
@@ -90,6 +90,11 @@ export async function schedulerCall(args: string[], home: string): Promise<{ cod
 }
 export function realScheduler(home: string): Scheduler {
   return {
+    async list() {
+      const result = await schedulerCall(['list', '--json', '--limit', '0'], home)
+      if (result.code !== 0) throw new Error('Scheduler list unavailable')
+      return JSON.parse(result.text) as unknown
+    },
     async submit(args) {
       const result = await schedulerCall(args, home)
       if (result.code !== 0) throw new Error(`Scheduler submit refused/failed (exit ${result.code}); intent retained`)
@@ -378,7 +383,10 @@ export async function execute(options: Options, mergeOnly = false, merge: MergeO
       return resultExit(true, selective)
     }
     let failure: string | undefined
-    try { if (!mergeOnly) await admitAndRun(output, tree, state, scheduler, save) } catch { failure = 'scheduler driver failed' }
+    try { if (!mergeOnly) await admitAndRun(output, tree, state, scheduler, save) } catch (error) {
+      if (error instanceof SchedulerListError) return reportIncomplete(output, commit, EXCLUSIVE_LIST_UNAVAILABLE, selectiveRun(state.plan), !!state.plan.candidate)
+      failure = 'scheduler driver failed'
+    }
     if (!mergeOnly && await hasUnfinishedJobs(state, scheduler)) return reportIncomplete(output, commit, failure ?? 'recorded jobs are unfinished or unconfirmed', selectiveRun(state.plan), !!state.plan.candidate)
     const proof = collab1Commit ? proveCollabCommit(repo, commit, collab1Commit, join(output, 'prepare-home')) : undefined
     const evidence = await (deps.collect ?? collect)(output, state, scheduler, schedulerHome)

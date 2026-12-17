@@ -109,6 +109,11 @@ export const COVERED_AD_RC_VERSION = `${COVERED_AD_VERSION}-rc.1`
 export const CI_AD_RUNTIME_COMMIT = 'd5a8038014ac47afd793526b777edb58aa050330'
 /** Published client identity, independent of the host compatibility floor. */
 export const CI_AD_CLIENT_VERSION = '0.21.1'
+/** The agent-director release the install guides install with this CSCB release:
+ * the bundled client's own published release. The guides keep the Agent
+ * Delivery floor (`AGENT_DELIVERY_FLOOR_VERSION`) as the minimum, and the
+ * startup refusal still names that floor in its install instruction. */
+export const INSTALL_PAIR_AD_VERSION = CI_AD_CLIENT_VERSION
 /** Unequal released identities for latest-check and exact-pin rejection controls. */
 export const AD_FIXTURE_OTHER_VERSION = '0.18.7'
 export const AD_FIXTURE_NEWER_VERSION = '0.21.2'
@@ -119,17 +124,6 @@ export const CI_AD_ADMIN_SHA256 = 'f9059682c6534588511a17cddea3b1f38e9b7f5f58a06
 export const CI_AD_INSTALLER_SHA256 = 'e0b8e966e3bcab7c2b9a05cce4321cb4c7676e49fad033e9870cdb4af45eb2ff'
 export const CI_AD_CLIENT_SHA256 = 'b490c3eceebb9675919a6c57b745237a6a414186feefad9420d35ac1c10c4847'
 export const CI_AD_CLIENT_INTEGRITY = 'sha512-gHBJKiRsH8icAUyZB/RCJg26Yw2Q6uR8rTEcnBNe60C0VD+f6O/nAzuhvqQso7Pm8N+3NLvc5HDE9UF5kQVMjA=='
-
-/** Immutable tests/fixtures/ad-latest bytes; also retained for test-0's upgrade.
- * These identities never follow CI_AD_* when the current CI pin moves. */
-export const FROZEN_AD_LATEST_PINS = Object.freeze({
-  version: '0.20.0', commit: '81f209ca19ee2bfb7792246739c6e34e9a08beef',
-  binarySha256: 'c8b0495da979d81f7087461719fe7244447f16fbd0f832d14e7a1d418d6adbe8',
-  adminSha256: 'd3fde6ecdbc7b62d7894a9cae1db44b70fa9cfbb4925904f4d6f0c07e101eea9',
-  installerSha256: '9abff0f676f1d74969b7d25518684cce7a2bc11eb7574cbe50ac9226c60d71c2',
-  clientVersion: '0.20.0', clientTarballSha256: 'a4bac196541dd66e956d1a42f29c993bb16a3acf678d8e597642fe9d191810ad',
-  clientIntegrity: 'sha512-57KmRBW1zBC6pWdbnEH8dyKtTzpTteHmeAeOUK3NQ0T/IPMcfBDqIsWBttfeJac2xsO9f9VXmDG1zXwmTk/UdQ==',
-})
 
 /** Last release with displayed values in state and aged permission prompts. */
 export const LEGACY_DISPLAYED_STATE_AD_VERSION = '0.17.0'

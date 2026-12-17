@@ -447,7 +447,7 @@ import {
   stuckLaunchAbortKillLine, stuckLaunchEpisodeEndedLine, stuckLaunchHeldText, type PendingRowRuleAnswer, type StuckLaunchAbortKillAnswer, type StuckLaunchPosterDeps
 } from '../src/pending-row.ts'
 import { _resetPollerState, stopPermissionPoller, type PollerDeps } from '../src/permission-poller.ts'
-import { _resetReactionsInForce, reactionsInForceOf, recordReactionsInForce, type ReactionsInForce } from '../src/reactions-in-force.ts'
+import { _resetReactionsInForce, reactionsInForceOf, recordReactionsInForce, type ReactionsInForce } from '../src/persona-reactions.ts'
 import {
   createPersonaBringUpController,
   type PersonaBringUpController,
@@ -25329,6 +25329,8 @@ describe('each Launch Call replaces its persona\'s Reactions In Force record wit
     async (_name, _before, site, earlier) => {
       const { h, p, b } = buildRecoveryCase()
       recordBefore(p, earlier)
+      const applied = launchedWith(h, p)
+      setDeliveryPersonaLookup(key => key === p ? applied : undefined)
       recordReactionsInForce({ key: b, ...EARLIER_REACTIONS })
       const bRecord = reactionsInForceOf(b, undefined)
       site.setup?.(h)
@@ -25350,6 +25352,8 @@ describe('each Launch Call replaces its persona\'s Reactions In Force record wit
     async (_name, form, _before, verb, earlier) => {
       const { h, p } = await timedLaunchBuild()
       recordBefore(p, earlier)
+      const applied = launchedWith(h, p)
+      setDeliveryPersonaLookup(key => key === p ? applied : undefined)
       verb.arrange(h, p)
       scriptTimedLaunch(h, p, { verb: verb.verb, reuse: verb.reuse, takesMs: TIMED_CALL_MS, end: form })
       const order = recordCallOrder(h)
@@ -25380,7 +25384,7 @@ describe('each Launch Call replaces its persona\'s Reactions In Force record wit
 
   test.each(RECORD_BEFORE)('a teardown\'s forgetLaunchCalls while P\'s first spawn is in flight wins, over %s: the call\'s return records nothing', async (_before, earlier) => {
     const { h, p } = buildRecoveryCase()
-    const before = recordBefore(p, earlier)
+    recordBefore(p, earlier)
     const hold = holdLaunchCall(h, 'spawn')
 
     const launched = viaLadder(h, launchedWith(h, p))
@@ -25390,7 +25394,7 @@ describe('each Launch Call replaces its persona\'s Reactions In Force record wit
     await launched
 
     expect(launchCallWindowOf(p)).toBeUndefined()
-    expect(reactionsInForceOf(p, undefined)).toBe(before)
+    expect(reactionsInForceOf(p, undefined)).toBeUndefined()
     expect(runningAgentOf(p)).toBeUndefined()
   })
 
@@ -25420,8 +25424,8 @@ describe('each Launch Call replaces its persona\'s Reactions In Force record wit
 // The prompt preparation's warning lines (SR-4.8) and its `Persona` (SR-5.5),
 // over the Reactions In Force site tables. The recording preparer's lines are
 // distinct per preparation, so the lines logged show which call they came
-// from; the installed persona lookup answers another object for P, so a
-// preparation given a persona looked up by key shows. One warning line per
+// from; both the launch argument and the applied lookup supply the same
+// Persona until an apply changes it. One warning line per
 // Launch through the collision-then-resume ladder and the retry spawn is
 // tests/launch-contract.test.ts's, so those two returning sites are left out.
 
@@ -25437,12 +25441,12 @@ describe('the prompt preparation of each Launch Call: its warning lines logged a
     recoveryAfterEach()
   })
 
-  /** Install the recording preparer and a persona lookup answering a copy of P's applied persona; answer the `Persona` P's launch is made with. */
+  /** Install the recording preparer and a persona lookup answering P's applied persona; answer the `Persona` P's launch is made with. */
   function prepareCase(h: RecoveryHarness, p: string): Persona {
     installRecordingPreparer()
     const lookedUp = launchedWith(h, p)
     setDeliveryPersonaLookup((key) => (key === p ? lookedUp : undefined))
-    return launchedWith(h, p)
+    return lookedUp
   }
 
   test.each(PROMPT_RETURNING_SITES)('%s returning success: the lines of the call that launched are logged once each, in order; every preparation got the call\'s Persona', async (_name, site) => {
@@ -25525,13 +25529,14 @@ describe('the prompt preparation of each Launch Call: its warning lines logged a
 
   // A change confirmed at the ladder's first preparation, so every later
   // Launch Call of the ladder and the held call itself come after it.
-  test.each(HELD_SITES)('%s held across a change of P confirmed at its first preparation: every preparation and the Reactions In Force record come from the Persona the call was made with', async (_name, site) => {
+  test.each(HELD_SITES)('%s held across a change of P confirmed at its first preparation: a later resume takes the change and a held spawn keeps its original Persona', async (_name, site) => {
     const { h, p } = buildRecoveryCase()
     const persona = launchedWith(h, p)
     const applied = new Map<string, Persona>([[p, persona]])
     setDeliveryPersonaLookup((key) => applied.get(key))
+    const appliedAtResume = launchedWith(h, p, CHANGED_REACTIONS)
     installRecordingPreparer(() => false, (n) => {
-      applied.set(p, launchedWith(h, p, CHANGED_REACTIONS))
+      applied.set(p, appliedAtResume)
       return promptWarningsOf(n)
     })
     if (site.script) h.script(site.script(h, p))
@@ -25543,8 +25548,10 @@ describe('the prompt preparation of each Launch Call: its warning lines logged a
 
     expect(await launched).toBe(site.answer)
     expect(preparedWith).toHaveLength(site.calls.length)
-    for (const prepared of preparedWith) expect(prepared).toBe(persona)
-    expect(reactionsInForceOf(p, applied.get(p))).toStrictEqual(CALL_REACTIONS)
+    // A later resume takes the entry applied during the first spawn.
+    expect(preparedWith[0]).toBe(persona)
+    if (site.held === 'resume') expect(preparedWith[1]).toBe(appliedAtResume)
+    expect(reactionsInForceOf(p, applied.get(p))).toStrictEqual(site.held === 'resume' ? CHANGED_REACTIONS : CALL_REACTIONS)
   })
 })
 

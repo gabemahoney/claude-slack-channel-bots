@@ -144,6 +144,12 @@ resolve transitive prerequisites before launching:
   batch, test-1 then 17 bursts ascending and test-31 last, plus three heavy
   Claude jobs. No ad hoc/shared burst submissions or separate ACK job;
   retain the committed caps and 3,000 ms ACK limit.
+
+  Both kits wait for the bot's other live exclusive jobs before submitting an
+  exclusive batch, including queued, building and unknown states, while
+  ordinary work keeps moving. If the scheduler list is unavailable or invalid,
+  continue with the same options and `--resume` once it recovers; already
+  submitted jobs are preserved.
 - **Collab1:** the operator entry runs test-41 and test-78 in two dedicated
   Codex shards, then the 15 heavy Codex trials, using gmahoney-test2's own login.
   The main driver reads the returned evidence and never uses SSH. Missing or

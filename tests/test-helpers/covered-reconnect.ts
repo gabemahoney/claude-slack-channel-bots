@@ -99,7 +99,7 @@ export async function runEnabledReconnectBranch(options: {
   }
   const body = new Bun.Transpiler({ loader: 'ts' }).transformSync('async function executeBranch() {\n' +
     source.slice(ownershipAt, ownershipEnd) + source.slice(currentAt, currentEnd) + '\n' +
-    helper('currentLaunchPersona') + '\n' + helper('resumeWithCurrentDelivery') + '\n' +
+    helper('currentLaunchPersona') + '\n' + helper('appliedPersonaForResume') + '\n' + helper('resumeWithCurrentDelivery') + '\n' +
     closure('skipProfile') + '\n' + closure('defer') + '\n' + source.slice(open + 1, close) + '}')
   const execute = new Function(...Object.keys(deps), body + '\nreturn executeBranch()')
   return await execute(...Object.values(deps)) as ReconnectResult

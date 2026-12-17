@@ -92,7 +92,6 @@ import {
   isSupportedPersona,
   isRefusedPersona,
   type PersonaConfig,
-  type PersonaReaction,
   type ReplySettings,
   replySettingsOf,
   agentDirectorCallTimeoutMsOf,
@@ -234,7 +233,7 @@ import { createPersonaDestinations } from './persona-destination.ts'
 import { createPersonaDestinationHold } from './persona-destination-hold.ts'
 import { createSlowRecoveryTracker } from './slow-recovery.ts'
 import { createCoveredReconnectRefusals } from './covered-reconnect-refusals.ts'
-import { createDeliveryReporting } from './delivery-notices.ts'
+import { createDeliveryReporting, createQueuedRestorationListener } from './delivery-notices.ts'
 import { createOriginalConversationPoster } from './notice-correction.ts'
 import { ABANDON_MESSAGE_ROUTE, handleAbandonMessage } from './abandon-message.ts'
 import { createSharedStateReporting } from './shared-state-reports.ts'
@@ -366,7 +365,7 @@ import { forgetFailures, isAtCap as backoffIsAtCap } from './backoff.ts'
 import { isDryRun } from './tokens.ts'
 import { checkPidConflict, writePidFile, removePidFile } from './pid.ts'
 import { createQueuedAckCallback, createDeliveryAckCallback, consumeAck, claimReactAnswer, forgetPersonaAcks } from './ack-tracker.ts'
-import { forgetReactionsInForce, reactionsInForceOf, recordReactionsInForce } from './reactions-in-force.ts'
+import { forgetReactionsInForce, reactionsInForceOf, recordReactionsInForce, type ReactionsInForce } from './persona-reactions.ts'
 import {
   openArchiveDatabase,
   createPersonaArchiveWriter,
@@ -765,6 +764,7 @@ const sessionToolDeps: SessionToolDeps = {
   assertSendable,
   getReplySettings,
   getPersona: getAppliedPersona,
+  reactionsInForce: reactionsInForceFor,
   clientFor,
   inboxDir: INBOX_DIR,
   resolveUserName: resolvePersonaUserName,
@@ -1418,6 +1418,7 @@ const personaRouting = createPersonaRouting({
     request: key => channelMembership?.request(key),
   },
   getPersonaConfig: () => personaConfig,
+  reactionsInForce: reactionsInForceFor,
   getBotIdentity: identityFor,
   queue: {
     accept: (key, input) => {
@@ -1600,26 +1601,29 @@ function getAppliedPersona(key: string): Persona | undefined {
 }
 
 /**
- * The server-wide reply chunking settings, `reply_chunk_limit` and
- * `reply_chunk_mode`, read from `personaConfig` at call time. A confirmed
- * apply keeps their start-time values (`configInEffect`), so they change only
- * at the next start. Before main resolves the start: the default chunking
- * (`replySettingsOf`). The `reply` tool's one chunking source; the reactions
- * come from each persona's Reactions In Force (`stageReactionOf`).
+ * Persona `key`'s Reactions In Force: the pair its live server-start
+ * Activation or Bring-Up recorded (`persona-reactions.ts`), else the applied
+ * persona's own Effective pair, else undefined (no reaction). The one
+ * per-persona reaction lookup: intake's queued name, the queued and delivered
+ * acknowledgement stages, and the `react`/`reply` tools' delivered name and
+ * legacy removal all read it at call time.
+ */
+function reactionsInForceFor(key: string): ReactionsInForce | undefined {
+  return reactionsInForceOf(key, getAppliedPersona(key))
+}
+
+/**
+ * The server-wide reply chunking: `reply_chunk_limit` and `reply_chunk_mode`,
+ * read from `personaConfig` at call time. A confirmed apply keeps their
+ * start-time values (`configInEffect`), so they change only at the next start.
+ * Before main resolves the start: the default chunking (`replySettingsOf`).
+ * The `reply` tool's one chunking source; reactions come from
+ * `reactionsInForceFor`.
  */
 function getReplySettings(): ReplySettings {
   return replySettingsOf(personaConfig)
 }
 
-/**
- * Persona `key`'s Queued (`queued_ack_reaction`) or Delivered
- * (`ack_reaction`) Reaction In Force: an emoji name, `false` for Off, or
- * undefined when the persona has neither a record nor an applied entry. The
- * acknowledgement stages' one lookup.
- */
-function stageReactionOf(key: string, stage: 'queued_ack_reaction' | 'ack_reaction'): PersonaReaction | undefined {
-  return reactionsInForceOf(key, getAppliedPersona(key))?.[stage]
-}
 
 // ---------------------------------------------------------------------------
 // Persona notices
@@ -3524,6 +3528,10 @@ export async function main(): Promise<void> {
   const start = reload.resolveStart()
   if (start.kind === 'refused') process.exit(1)
   personaConfig = start.config
+  // each applied persona's Reactions In Force from the start configuration's
+  // Effective values, before queue replay, any callback or any Launch Call;
+  // a confirmed apply records none itself.
+  for (const persona of start.config.personas) recordReactionsInForce(persona)
   setPersonaEligibilityQuery(personaServiceEligibility(key => getAppliedPersona(key) !== undefined, key => personaConfig?.personas.some(persona => persona.key === key) ?? false))
   reportRefusedPersonas(personaConfig.personas, line => console.error(line), recordStartupError)
   threadMemory.readAtStart()
@@ -3534,9 +3542,6 @@ export async function main(): Promise<void> {
   for (const key of deliveryQueue.keys()) if (threadMemoryWorkAllowed(key)) {
     for (const hold of deliveryQueue.unresolvedHolds(key)) threadMemory.advancePast(key, hold.arrived_at)
   }
-  // each persona's Reactions In Force from the start configuration, before
-  // any Slack connection or launch; a confirmed apply records none itself.
-  for (const persona of start.config.personas) recordReactionsInForce(persona)
   // the test-only timer override block, read once here from the
   // start-time configuration (never again: a reload does not apply a change
   // of it live). Off unless the file has the block; when any override is
@@ -4170,8 +4175,8 @@ export async function main(): Promise<void> {
     stuckAfterMs: testTimers.deliveryStuckAfterMs,
     log: line => console.error(line),
     notify: (key, text, options) => personaNotifier.notify(key, text, options),
-    queued: createQueuedAckCallback({ getReaction: key => stageReactionOf(key, 'queued_ack_reaction'), clientFor, queue: deliveryQueue! }),
-    delivered: createDeliveryAckCallback({ getReaction: key => stageReactionOf(key, 'ack_reaction'), clientFor, queue: deliveryQueue! }),
+    queued: createQueuedAckCallback({ reactionsInForce: reactionsInForceFor, clientFor, queue: deliveryQueue! }),
+    delivered: createDeliveryAckCallback({ reactionsInForce: reactionsInForceFor, clientFor, queue: deliveryQueue! }),
   })
   sharedStateReporting = createSharedStateReporting({
     episodes: noticeEpisodes, persona: getAppliedPersona,
@@ -4360,7 +4365,7 @@ export async function main(): Promise<void> {
       // Apply recovery runs once the apply's steps settle, which can be before
       // a retried bring-up reaches up. Restore retained feedback with the
       // usable client, on initial success and background retry alike.
-      (key, status) => { if (status.state === 'up') deliveryReporting?.reconcileQueued(key) },
+      createQueuedRestorationListener(() => deliveryReporting),
       (key, status) => { if (status.state === 'up' && threadMemoryWorkAllowed(key)) ownPostLookups?.kick(key) },
     ),
   })

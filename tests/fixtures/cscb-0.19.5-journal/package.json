@@ -1,0 +1,64 @@
+{
+  "name": "claude-slack-channel-bots",
+  "version": "0.19.5",
+  "description": "Run several Claude Code personas, each its own Slack app, from one server via Socket Mode",
+  "type": "module",
+  "bin": {
+    "claude-slack-channel-bots": "src/cli.ts"
+  },
+  "files": [
+    "src/*.ts",
+    "!src/*.test.ts",
+    "scripts/fixup-bun-cache.ts",
+    "scripts/install-check.ts",
+    "scripts/write-credentials.sh",
+    "slack-app-manifest.yml",
+    "README.md",
+    "docs/agent-director.md",
+    "docs/bots.md",
+    "docs/channel-modes.md",
+    "docs/cli.md",
+    "docs/configuration.md",
+    "docs/reload.md",
+    "docs/scheduled-prompts.md",
+    "docs/server-settings.md",
+    "docs/troubleshooting.md",
+    "docs/migration.md",
+    "skills/"
+  ],
+  "engines": {
+    "bun": ">=1.0.21"
+  },
+  "scripts": {
+    "tla": "bash spec/tla/ci/run_ci.sh",
+    "postinstall": "bun src/postinstall.ts && bun scripts/fixup-bun-cache.ts",
+    "start": "bun install --no-summary && bun src/server.ts",
+    "pretest": "bun scripts/fixup-bun-cache.ts && bun scripts/check-no-toplevel-mock-module.ts",
+    "check:mocks": "bun scripts/check-no-toplevel-mock-module.ts",
+    "install-check": "bun scripts/install-check.ts",
+    "test": "bun test",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.0.0",
+    "@slack/socket-mode": "^2.0.0",
+    "@slack/web-api": "^7.0.0",
+    "agent-director": "0.19.1",
+    "croner": "^10.0.1",
+    "semver": "^7.6.0",
+    "smol-toml": "1.9.0"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.0.0",
+    "@types/semver": "^7.7.1",
+    "typescript": "^5.4.0"
+  },
+  "license": "MIT",
+  "author": {
+    "name": "Gabe Mahoney"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/gabemahoney/claude-slack-channel-bots.git"
+  }
+}

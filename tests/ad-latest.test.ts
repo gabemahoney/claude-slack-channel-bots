@@ -3,15 +3,23 @@ import { describe, expect, spyOn, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { gunzipSync } from 'node:zlib'
-import { AD_BASE_RECORD_MAX_BYTES, AD_CLIENT_MAX_BYTES, AD_HTTP_TIMEOUT_MS, AD_INSTALLER_MAX_BYTES, AD_LATEST_DEADLINE_MS, AD_METADATA_MAX_BYTES, AD_GITHUB_CREDENTIAL_MISSING_REASON, AD_GITHUB_CREDENTIAL_INVALID_REASON, AD_GITHUB_CREDENTIAL_REJECTED_REASON, SECRET_MIN_LENGTH, adCredentialFailureReason, checkLatestAd, compareBaseAdRecord, fetchReleasedAd, formatAdCheckError, parseAdPins, type AdCheckCode, type AdCheckResult, type AdCheckSource, type AdPinSources, type AdHttpOptions, type AdCredentialProvider, type AdLatestDeps, type AdPins, type AdCheckError } from '../scripts/lib/ad-latest.ts'
+import {
+  AD_BASE_RECORD_MAX_BYTES, AD_CLIENT_MAX_BYTES, AD_HTTP_TIMEOUT_MS,
+  AD_INSTALLER_MAX_BYTES, AD_LATEST_DEADLINE_MS, AD_METADATA_MAX_BYTES,
+  AD_GITHUB_CREDENTIAL_MISSING_REASON, AD_GITHUB_CREDENTIAL_INVALID_REASON, AD_GITHUB_CREDENTIAL_REJECTED_REASON,
+  SECRET_MIN_LENGTH, adCredentialFailureReason, checkLatestAd, compareBaseAdRecord, fetchReleasedAd, formatAdCheckError, parseAdPins,
+  type AdCheckCode, type AdCheckResult, type AdCheckSource, type AdPinSources, type AdHttpOptions,
+  type AdCredentialProvider, type AdLatestDeps, type AdPins,
+} from '../scripts/lib/ad-latest.ts'
 import { createFakeClock } from './test-helpers/fake-clock.ts'
 import { assertNoLeak, fakeToken } from './test-helpers/credentials.ts'
 import {
   AD_FIXTURE_NEWER_VERSION, AD_FIXTURE_OTHER_COMMIT, AD_FIXTURE_OTHER_DIGEST,
   AD_FIXTURE_OTHER_VERSION, adBytes, adIntegrity, adJson, makeAdLatestFixture, treeAdSources,
 } from './test-helpers/ad-latest.ts'
-import { CI_AD_RUNTIME_VERSION, FROZEN_AD_LATEST_PINS } from './test-helpers/agent-director-versions.ts'
+import { CI_AD_CLIENT_SHA256, CI_AD_CLIENT_INTEGRITY, CI_AD_INSTALLER_SHA256, CI_AD_RUNTIME_VERSION } from './test-helpers/agent-director-versions.ts'
 import * as baseDiagnostics from '../scripts/lib/ad-latest.ts'
+import type { AdCheckError } from '../scripts/lib/ad-latest.ts'
 
 function failure(result: AdCheckResult<unknown>, code: AdCheckCode, source?: AdCheckSource, field?: string) {
   publicResult(result)
@@ -365,12 +373,13 @@ describe('pinned published AD check', () => {
       expect(clock.pendingCount()).toBe(0)
     })
 
-    test('frozen verified public release bytes retain their own pins independently of the current tree', async () => {
+    test('the tree pins match canned, verified public release bytes', async () => {
       const dir = join(import.meta.dir, 'fixtures/ad-latest')
-      const f = makeAdLatestFixture({ identity: FROZEN_AD_LATEST_PINS,
-        installer: gunzipSync(readFileSync(join(dir, 'install.sh.gz'))), tarball: readFileSync(join(dir, 'agent-director.tgz.bin')) })
-      expect(f.pins).toEqual(FROZEN_AD_LATEST_PINS)
-      const parsed = parseAdPins(f.sources)
+      const f = makeAdLatestFixture({ installer: gunzipSync(readFileSync(join(dir, 'install.sh.gz'))), tarball: readFileSync(join(dir, 'agent-director.tgz.bin')) })
+      expect(f.pins.installerSha256).toBe(CI_AD_INSTALLER_SHA256)
+      expect(f.pins.clientTarballSha256).toBe(CI_AD_CLIENT_SHA256)
+      expect(f.pins.clientIntegrity).toBe(CI_AD_CLIENT_INTEGRITY)
+      const parsed = parseAdPins(treeAdSources())
       expect(parsed.ok).toBe(true)
       if (!parsed.ok) return
       expect(await check(parsed.value, { fetchAd: f.fetchAd, clock: createFakeClock() })).toEqual({ ok: true, value: {
@@ -603,7 +612,7 @@ describe('pinned published AD access transitions', () => {
 })
 
 describe('b.htp bounded base-read diagnostics', () => {
-  const image = 'cscb-ci-base:v13'
+  const image = 'cscb-ci-base:v17'
   const immutable = `sha256:${'a'.repeat(64)}`
   const labels = [
     ['dockerfile-read', 'read docker/Dockerfile.test'],
@@ -641,7 +650,7 @@ describe('b.htp bounded base-read diagnostics', () => {
     })
   })
 
-  test.each(['FROM unrelated\nunchecked', 'cscb-ci-base:v13; echo unchecked', `sha256:${'A'.repeat(64)}`, ''])('does not echo invalid image input %j', invalidImage => {
+  test.each(['FROM unrelated\nunchecked', 'cscb-ci-base:v17; echo unchecked', `sha256:${'A'.repeat(64)}`, ''])('does not echo invalid image input %j', invalidImage => {
     expect(baseDiagnostics.AD_BASE_READ_UNRESOLVED_IMAGE).toBe('cscb-ci-base:vN (unresolved)')
     const error = baseDiagnostics.createAdBaseReadError({ image: invalidImage, operation: 'record-read', cause: 'failed' })
     expect(error.baseRead?.image).toBe('cscb-ci-base:vN (unresolved)')

@@ -572,9 +572,12 @@ accepted at the top level. Set both, one or neither. Use the maintained
 [next-launch rules](../../docs/configuration.md#next-launch-settings) for
 when a confirmed change starts a fresh Conversation.
 
-- **`queued_ack_reaction`** / **`ack_reaction`**: the persona's own queued or
-  delivered reaction, an emoji name, or `false` to turn that reaction off for
-  this persona; unset uses the server-wide value (Step 6). See
+- **`queued_ack_reaction`** / **`ack_reaction`** each accept an emoji name or
+  `false` to turn that stage off for this persona. Omission inherits the
+  corresponding server-wide value (Step 6).
+
+  Confirmation keeps the running bot and its conversation. The change takes
+  effect at the next launch or server start, whichever comes first. See
   `docs/configuration.md`'s `### Persona fields`.
 - **`stop_hook_bootstrap`**: boolean compatibility setting; `false` turns Slack
   reply reminders off for this persona, on either Agent; omitted uses the

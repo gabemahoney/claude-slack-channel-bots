@@ -1,6 +1,6 @@
 # agent-director
 
-CSCB requires agent-director CLI 0.20.0 or later (0.20.0-rc.N included) for server start and Bot Launches, even with only Claude Bots; its exact bundled client pin is `agent-director@0.21.1`. Install the compatible pair through [Upgrading to per-Bot Agent Delivery](migration.md#upgrading-to-per-bot-agent-delivery).
+CSCB requires agent-director CLI 0.20.0 or later (0.20.0-rc.N included) for server start and Bot Launches, even with only Claude Bots; its exact bundled client pin is `agent-director@0.21.1`. This CSCB release and agent-director 0.21.1 install together. Follow [Upgrading to per-Bot Agent Delivery](migration.md#upgrading-to-per-bot-agent-delivery).
 
 Covered busy-send instances have additional compatibility limits below. Claude workers require Claude Code 2.1.280 or later.
 

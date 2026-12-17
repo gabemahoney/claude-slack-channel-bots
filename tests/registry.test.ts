@@ -62,7 +62,7 @@ import {
   type PersonaReaction,
   type ReplySettings,
 } from '../src/config.ts'
-import { _resetReactionsInForce, recordReactionsInForce } from '../src/reactions-in-force.ts'
+import { _resetReactionsInForce, reactionsInForceOf, recordReactionsInForce } from '../src/persona-reactions.ts'
 import { assertSendable } from '../src/lib.ts'
 import { PERSONA_KEY_MAX_LENGTH, personaInstanceId, renderPersonaRef } from '../src/persona-identity.ts'
 import { describeThrownValue } from '../src/persona-connection-errors.ts'
@@ -312,6 +312,7 @@ function makeHarness(): Harness {
     assertSendable: (p) => assertSendable(p, stateDir, inboxDir, [credentialsFile]),
     getReplySettings: () => withServerWideReactions(REPLY_SETTINGS),
     getPersona: (key) => personas.get(key),
+    reactionsInForce: key => reactionsInForceOf(key, personas.get(key)),
     clientFor: (key) => {
       const stub = clients.get(key)
       return stub ? asWebClient(stub.web) : undefined

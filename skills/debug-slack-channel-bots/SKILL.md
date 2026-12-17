@@ -522,7 +522,11 @@ no recovery outcome. See [Message saved after retry](#message-saved-after-retry)
 - **Line:** `[slack] message-delivered: persona="<name>" (key=<key>) source=<source> chat_id="<chat>" ts="<ts>" sender_id="<sender>" at=<time> wait_ms=<ms>`
 - **Meaning:** All parts have durable delivery records, backed by transcript receipts for Typed or each part's own completing agent-director Result for Busy Send. Whole-item feedback follows those durable part completions. Typed can then advance; Busy Send successors may already be submitted.
 - **Cause:** Each part's transport-specific confirmation was durably recorded. A successful typing call or non-Final Busy Send Result alone does not produce this line.
-- **Fix:** No action is needed. For Slack work, this persona removes its original queued reaction before adding its delivered reaction in force: its own `ack_reaction`, else the top-level one (default `spinthinking`), unless a tracked successful reply or reaction suppresses it. When that is `false`, nothing is added or removed at delivery, and any queued reaction showing stays until the persona's first successful reply or reaction. A failed queued removal can leave queued visible even after delivery; see [Acknowledgement reaction missing or stuck](#symptom-acknowledgement-reaction-missing-or-stuck).
+- **Fix:** No action is needed. For Slack work, the persona normally removes its original queued reaction before adding the delivered reaction in force, its own `ack_reaction` or the top-level default (`spinthinking`). A tracked successful reply or reaction suppresses the delivered emoji.
+
+  With `ack_reaction` set to `false`, CSCB adds no delivered emoji. The queued emoji may first appear at the final receipt or on reconnect. If the persona already answered, recovery can remove its recorded queued emoji.
+
+  A failed removal can leave the queued emoji visible after delivery. See [Acknowledgement reaction missing or stuck](#symptom-acknowledgement-reaction-missing-or-stuck).
 
 ### `message-abandoned`
 
@@ -7659,7 +7663,7 @@ these four classes; see [Found while the server was running](#found-while-the-se
 
 - **Meaning:** the startup check refused the binary before any Bot Launch. This global requirement applies even when every Bot uses Claude. One fatal entry is recorded; there is no Slack notice or install-skill block. The [runtime form](#found-while-the-server-was-running) instead reports a server stop.
 - **Cause:** the binary passes the client minimum, Phase 1 and Agent Delivery floors but is below 0.20.0. Earlier floors retain their own refusals; a successful host check with a note permits installation but not server start.
-- **Fix:** follow [coordinated installation](../../docs/migration.md) for the coordinated install and restart. The required release is 0.20.0 or later, with 0.20.0-rc.N admitted by the floor. This skill changes no binary and starts no server after a refusal.
+- **Fix:** Follow [coordinated installation](../../docs/migration.md) to install agent-director 0.21.1 and verify that exact version in the launcher environment before restarting CSCB. The 0.20.0 serving floor admits 0.20.0-rc.N. This skill changes no binary and starts no server after a refusal.
 
 ### `ad-below-agent-delivery-floor`
 
@@ -8197,12 +8201,12 @@ At startup, each refusal writes a nonfatal startup diagnostic; see [`persona-age
 | `model must be a non-empty string with no control characters when set.` | both | On either supported Agent, `model` is empty or only whitespace, holds a Unicode `Cc` control character, or isn't a string (`null`, a number, a boolean, an array or an object). The value is never shown. `model`, then `effort`, then `reaction_notices` are checked after the prompt and acknowledgement-reaction keys and before the channel, `dm` and destination values, so this error comes ahead of an invalid channel ID or delivery, a non-boolean `dm.enabled` or a bad destination. Shape errors (a [removed configuration key](#removed-configuration-keys), an unknown key, `dm` not a JSON object, `channels` not an array, a `channels` entry not a JSON object) are reported first. | Use a model whose trimmed form is nonempty and has no Unicode `Cc` controls, or remove the key. Accepted text is passed as written, not trimmed; unknown names load but may fail at the selected Agent's first request. See [model recovery](#symptom-a-persona-seems-silent-after-its-model-was-set-or-changed). |
 | `effort is invalid. Allowed values are: low, medium, high, xhigh, max.` | both | A supported Claude persona's `effort` is outside this case-sensitive list or isn't a string. The value is never shown. Checked right after `model`, with shape errors first. | Choose a listed value or remove the key to leave Claude's choice. |
 | `effort is invalid. Allowed values are: none, minimal, low, medium, high, xhigh, max, ultra, persistent.` | both | A supported Codex persona's `effort` is outside this case-sensitive list or isn't a string. The same precedence and no-echo rule apply. | Choose a listed value or remove the key to leave Codex's choice. |
-| `reaction_notices must be a boolean.` | both | The supplied persona value is a string, number, `null`, array or object. The rejected value is never shown. Checked after `effort` and before channel, DM and destination values; shape errors come first. | Use JSON `true` or `false`, or remove the persona key to restore the default `true`. |
+| `reaction_notices must be a boolean.` | both | The supplied persona value is a string, number, `null`, array or object. The rejected value is never shown. Checked after effort and timing validation and before the two acknowledgement reactions and channel, DM and destination values. Shape errors come first. | Use JSON `true` or `false`, or remove the persona key to restore the default `true`. |
 | `agent is required: add "agent": "claude" or "agent": "codex". A persona started by an earlier release runs on Claude, so "agent": "claude" keeps its conversation.` | both | The entry has no `agent` key; there is no top-level form, inheritance or default. | Add `"agent": "claude"` or `"agent": "codex"` to this persona; use Claude to retain an earlier-release Claude conversation. |
 | `agent must name a supported agent: "claude", "codex".` | both | A supplied value is unsupported: wrong case, a non-string or `null` included. Agent classification follows the other entry rules. | Set this persona’s `agent` to exact `"claude"` or `"codex"`. |
 | `append_system_prompt_file must be a string when set.` | both | The persona's own prompt file is `null`, a number, a boolean, an object or an array. Any string loads, a relative one included, and is resolved as the top-level key is (`~` expanded, then made absolute). The value is never shown. Checked after `stop_hook_bootstrap` and before `system_prompt_mode`, the reaction keys and channel, DM and destination values; a malformed `dm` or `channels` shape is reported before it. | Use a path string, or remove the key to use the top-level file. |
 | `system_prompt_mode is invalid. Allowed values are: append, none.` | both | The persona's own mode is anything but `"append"` or `"none"`, `null` included. The value is never shown. Checked after `append_system_prompt_file` and before the reaction keys and channel, DM and destination values. | Use `"append"` or `"none"`, or remove the key to use the top-level mode. |
-| `queued_ack_reaction must be a non-empty string or false when set.` / `ack_reaction must be a non-empty string or false when set.` | both | The persona's own reaction is `true`, `null`, an empty or whitespace-only string, a number, an object or an array. The value is never shown. Checked after `system_prompt_mode` and before `model`, `effort`, `reaction_notices` and channel, DM and destination values, `queued_ack_reaction` first; a malformed `dm` or `channels` shape is reported before it. | Use an emoji name without colons that exists in the workspace, `false` to turn that reaction off for this persona, or remove the key to use the top-level value. |
+| `queued_ack_reaction must be a non-empty string or false when set.` / `ack_reaction must be a non-empty string or false when set.` | both | The persona's own reaction is `true`, `null`, an empty or whitespace-only string, a number, an object or an array. The value is never shown. Checked after `reaction_notices` and before channel, DM and destination values or agent refusal. CSCB checks `queued_ack_reaction` first. A malformed `dm` or `channels` shape is reported earlier. | Use an emoji name without colons that exists in the workspace, `false` to turn that reaction off for this persona, or remove the key to use the top-level value. |
 | `dm must be a JSON object, got <type>.` | both | Wrong shape. | Fix the shape. |
 | `channels must be an array, got <type>.` / `channels[<j>] must be a JSON object, got <type>.` | both | Wrong shape. | Fix the shape. |
 | `channels[<j>].id is required.` / `channels[<j>].delivery is required.` | both | A channel entry lacks a key. | Every channel needs `id` and `delivery`. |
@@ -9505,7 +9509,7 @@ An unresolved write may already be installed. Preserve authority, prepared input
 
 ### Symptom: The server refuses agent-director with `ad-below-codex-bots-floor`
 
-The start launches no Bot, or a runtime re-check stops the server nonzero. Follow the [class entry and coordinated installation](#ad-below-codex-bots-floor) to reach 0.20.0 or later before starting again; a host-check pass with a note does not admit server start.
+The start launches no Bot, or a runtime re-check stops the server nonzero. Follow the [class entry and coordinated installation](#ad-below-codex-bots-floor) to install agent-director 0.21.1 and verify that exact version in the launcher environment before starting again. A host-check pass with a note does not admit server start.
 
 ### Symptom: The server refuses agent-director with `ad-below-agent-delivery-floor`
 
@@ -9634,13 +9638,17 @@ server start, whichever comes first, so a message accepted since
 neither yet; a message accepted before keeps its original queued reaction. See
 [Acknowledgement reactions](../../docs/server-settings.md#acknowledgement-reactions).
 
-Check the persona's own entry too: its `queued_ack_reaction` or `ack_reaction`
-replaces the top-level value for that persona, and `false` there turns that
-stage off. With its `ack_reaction` `false`, the queued reaction stays after
-delivery until the persona's first reply removes it; that is expected. A message
-accepted while the persona's queued reaction was `false` never gets one, also
-after a restart or a later change. Other personas, even on the same message,
-show their own reactions.
+Check the persona's own `queued_ack_reaction` and `ack_reaction`. Each
+overrides its matching top-level value, and `false` turns that stage off.
+Other personas on the same message keep their own reactions.
+
+With `ack_reaction` set to `false`, CSCB adds no delivered emoji. The queued
+emoji may first appear at the final receipt or on reconnect and stays until
+the persona replies or reacts. If it already answered, recovery can remove
+the recorded queued emoji.
+
+A message accepted with `queued_ack_reaction` set to `false` gets no queued
+emoji, even after a restart or a later change.
 
 Slack reaction failures do not block message delivery or reply content. Failed
 queued removal keeps the delivered stage from being added beside it, so use

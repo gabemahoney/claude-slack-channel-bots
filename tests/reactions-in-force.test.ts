@@ -1,135 +1,17 @@
 /**
- * tests/reactions-in-force.test.ts — each persona's Reactions In Force
- * (src/reactions-in-force.ts): the record set, replaced and forgotten per
- * key, the one lookup (`reactionsInForceOf`) over the record and the applied
- * persona, the reset seam, the module's import safety (SR-3.1), and the
- * source check that no delivery, take-in, reply-reminder, lost-message
- * recovery or delivery-notice module reads a reaction setting (SR-3.7).
- * Each Launch Call's record is tests/session-manager.test.ts's.
+ * SR-3.7 keeps reaction settings out of delivery, take-in, reminders,
+ * lost-message recovery and notices. The record tests live in persona-reactions.test.ts.
  *
  * SPDX-License-Identifier: MIT
  */
 
-import { afterEach, describe, expect, test } from 'bun:test'
+import { describe, expect, test } from 'bun:test'
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import type { Persona } from '../src/config.ts'
-import {
-  _resetReactionsInForce,
-  forgetReactionsInForce,
-  reactionsInForceOf,
-  recordReactionsInForce,
-  type ReactionsInForce,
-} from '../src/reactions-in-force.ts'
-import { maskLiterals, runtimeSpecifiers, stripComments, wholeWord } from './test-helpers/source-audit.ts'
-
-afterEach(() => {
-  _resetReactionsInForce()
-})
+import { stripComments, wholeWord } from './test-helpers/source-audit.ts'
 
 const SRC_DIR = join(import.meta.dir, '..', 'src')
 
-/** Persona A's first record: an emoji Queued Reaction, the Delivered Reaction Off. */
-const A_FIRST: ReactionsInForce = { queued_ack_reaction: 'eyes', ack_reaction: false }
-/** Persona A's replacing record: the Queued Reaction Off, an emoji Delivered Reaction. */
-const A_REPLACED: ReactionsInForce = { queued_ack_reaction: false, ack_reaction: 'white_check_mark' }
-/** Persona B's record. */
-const B_RECORD: ReactionsInForce = { queued_ack_reaction: 'hourglass', ack_reaction: 'tada' }
-
-/** An applied persona for `key` carrying `reactions` and other `Persona` fields the record must not keep. */
-function appliedWith(key: string, reactions: ReactionsInForce): Pick<Persona, 'key' | 'name' | 'working_directory' | 'queued_ack_reaction' | 'ack_reaction'> {
-  return { key, name: `Persona ${key}`, working_directory: `/work/${key}`, ...reactions }
-}
-
-describe('the Reactions In Force record, per persona key', () => {
-  test('a record is set from the Persona\'s two Effective reactions only, and replaced by the next record for the key', () => {
-    recordReactionsInForce(appliedWith('a', A_FIRST))
-    expect(reactionsInForceOf('a', undefined)).toStrictEqual(A_FIRST)
-
-    recordReactionsInForce(appliedWith('a', A_REPLACED))
-    expect(reactionsInForceOf('a', undefined)).toStrictEqual(A_REPLACED)
-  })
-
-  test('a record is kept per key: recording, replacing or forgetting one persona\'s leaves another\'s as it was', () => {
-    recordReactionsInForce({ key: 'b', ...B_RECORD })
-    const bRecord = reactionsInForceOf('b', undefined)
-
-    recordReactionsInForce({ key: 'a', ...A_FIRST })
-    recordReactionsInForce({ key: 'a', ...A_REPLACED })
-    expect(reactionsInForceOf('b', undefined)).toBe(bRecord)
-
-    forgetReactionsInForce('a')
-    expect(reactionsInForceOf('a', undefined)).toBeUndefined()
-    expect(reactionsInForceOf('b', undefined)).toBe(bRecord)
-    expect(bRecord).toStrictEqual(B_RECORD)
-  })
-
-  test('forgetting a key with no record is silent and changes no other record', () => {
-    recordReactionsInForce({ key: 'b', ...B_RECORD })
-    const bRecord = reactionsInForceOf('b', undefined)
-
-    expect(() => forgetReactionsInForce('a')).not.toThrow()
-    forgetReactionsInForce('a')
-
-    expect(reactionsInForceOf('a', undefined)).toBeUndefined()
-    expect(reactionsInForceOf('b', undefined)).toBe(bRecord)
-  })
-
-  test('_resetReactionsInForce() leaves no record for any key', () => {
-    recordReactionsInForce({ key: 'a', ...A_FIRST })
-    recordReactionsInForce({ key: 'b', ...B_RECORD })
-
-    _resetReactionsInForce()
-
-    expect(reactionsInForceOf('a', undefined)).toBeUndefined()
-    expect(reactionsInForceOf('b', undefined)).toBeUndefined()
-  })
-})
-
-describe('reactionsInForceOf: the record, else the applied persona\'s Effective values, else undefined', () => {
-  test('a kept record answers over an applied persona carrying different values', () => {
-    recordReactionsInForce({ key: 'a', ...A_FIRST })
-
-    expect(reactionsInForceOf('a', appliedWith('a', A_REPLACED))).toStrictEqual(A_FIRST)
-  })
-
-  test.each([
-    ['emoji names', B_RECORD],
-    ['the Queued Reaction Off', A_REPLACED],
-    ['the Delivered Reaction Off', A_FIRST],
-    ['both Off', { queued_ack_reaction: false, ack_reaction: false }],
-  ] as const)('with no record, the applied persona\'s Effective values (%s), exactly the two reactions', (_what, reactions) => {
-    expect(reactionsInForceOf('a', appliedWith('a', reactions))).toStrictEqual(reactions)
-  })
-
-  test('a lookup from the applied persona records nothing: the key still has no record afterwards', () => {
-    reactionsInForceOf('a', appliedWith('a', B_RECORD))
-
-    expect(reactionsInForceOf('a', undefined)).toBeUndefined()
-  })
-
-  test('with neither a record nor an applied persona: undefined, also when another key has a record', () => {
-    recordReactionsInForce({ key: 'b', ...B_RECORD })
-
-    expect(reactionsInForceOf('a', undefined)).toBeUndefined()
-  })
-})
-
-describe('src/reactions-in-force.ts is import-safe', () => {
-  const code = maskLiterals(stripComments(readFileSync(join(SRC_DIR, 'reactions-in-force.ts'), 'utf-8')))
-
-  test('it loads no module at run time: its only import is type-only', () => {
-    expect(runtimeSpecifiers(code)).toEqual([])
-  })
-
-  test('it names no timer, process, file, network or console call, and keeps its state in one module-level Map', () => {
-    expect(code.match(/\b(?:setTimeout|setInterval|setImmediate|queueMicrotask|process|Bun|fetch|require|globalThis|console)\b/g)).toBeNull()
-    expect(code.match(/\bnew\s+Map\b/g)).toHaveLength(1)
-    expect(code.match(/^(?:let|var)\s/gm)).toBeNull()
-  })
-})
-
-// ---------------------------------------------------------------------------
 // SR-3.7: no delivery, take-in, reply-reminder, lost-message recovery or
 // delivery-notice module reads a reaction setting. A deny-list of the files
 // named here, not a glob over `src/delivery-*`: a module added later is not

@@ -261,8 +261,10 @@ cp "${EVIDENCE}/queue.jsonl" "${EVIDENCE}/at-server-exit.jsonl"
 t76_finish_stop
 bun "${PROOF}" shutdown "${EVIDENCE}" "${LIFECYCLE}" "${ID}" "${SID}" "${TS}" "${OLD_SERVER}" timeout "${SETTLE_MS}" \
     || fail 'timeout lost its bound/open original or sent Enter'
-# AD 0.19.1 refuses an uncovered working pause without typing, then the CLI
-# kills that worker. Its state read retains the conversation for real resume.
+# AD 0.21.1 refuses to pause this uncovered working row and types nothing
+# (ErrSpawnNotPausable; its C-c and /exit go only to a waiting typed row),
+# then the CLI kills that worker. Its state read retains the conversation for
+# real resume.
 wait_until 10 'killed worker did not become a finished same-session row' t76_finished
 t76_save_row killed
 # Discard ONLY consumed stub controls, never the live queue or AD store.

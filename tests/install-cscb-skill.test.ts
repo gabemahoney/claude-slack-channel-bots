@@ -43,7 +43,7 @@ import {
   AD_SYSTEM_INSTALL_UNREACHABLE,
   AD_VERSION_FLOOR_UNREADABLE,
 } from '../src/install-check-labels.ts'
-import { AD_FIXTURE_NEWER_VERSION, AD_FIXTURE_OTHER_VERSION, CI_AD_CLIENT_VERSION, CI_AD_RUNTIME_VERSION, FROZEN_AD_LATEST_PINS, OLD_AD_VERSION, PHASE1_RC_VERSION, PRE_AGENT_DELIVERY_AD_VERSION } from './test-helpers/agent-director-versions.ts'
+import { AD_FIXTURE_NEWER_VERSION, AD_FIXTURE_OTHER_VERSION, CI_AD_CLIENT_VERSION, INSTALL_PAIR_AD_VERSION, OLD_AD_VERSION, PHASE1_RC_VERSION, PRE_AGENT_DELIVERY_AD_VERSION } from './test-helpers/agent-director-versions.ts'
 import { UNREACHABLE_REASONS } from './test-helpers/install-check-fixtures.ts'
 import { classHeading, flat, headings, headingSlug, requiredSection, splitFences } from './test-helpers/markdown.ts'
 import { ROLLBACK_RUNBOOK_SECTION_TITLE, stepHeadingPrefix, stepNumberOf } from './test-helpers/runbooks.ts'
@@ -461,7 +461,7 @@ const PACKAGE_MANAGER_FORM: ForbiddenForm = (() => {
 
 /** Each `##` section the self-check puts a client install into: [section title, its heading line]. */
 const CLIENT_INSTALL_SECTIONS: [title: string, heading: string][] = [
-  [`This release and agent-director ${CI_AD_RUNTIME_VERSION}`, `## This release and agent-director ${CI_AD_RUNTIME_VERSION}\n`],
+  [`This release and agent-director ${INSTALL_PAIR_AD_VERSION}`, `## This release and agent-director ${INSTALL_PAIR_AD_VERSION}\n`],
   ['Next steps', '## Step 5 — Next steps\n'],
   ['Notes', '## Notes\n'],
 ]
@@ -515,7 +515,7 @@ describe('install-cscb skill: the pinned agent-director client (hatch notes , )'
     ['the client with build metadata', `${CI_AD_CLIENT_VERSION}+build.1`],
     ['the host floor', PHASE1_FLOOR_VERSION],
     ['an older client release above the floor', AD_FIXTURE_OTHER_VERSION],
-    ['the previous approved client release', FROZEN_AD_LATEST_PINS.clientVersion],
+    ['the previous approved client release', CODEX_BOTS_FLOOR_VERSION],
     ['a newer client release', AD_FIXTURE_NEWER_VERSION],
     ['the release before Phase 1', OLD_AD_VERSION],
     ['an empty spec', ''],
@@ -753,19 +753,19 @@ describe("install-cscb skill: the install check and its note (hatch note )", () 
 
 /** coupling statement, as the clauses' self-checks read it. */
 const COUPLING_STATEMENT =
-  `This CSCB release and agent-director ${CI_AD_RUNTIME_VERSION} are installed, and rolled back, together. ` +
+  `This CSCB release and agent-director ${INSTALL_PAIR_AD_VERSION} are installed, and rolled back, together. ` +
   'Every agent on the host, with every long-running agent-director process, is stopped before either binary change and started again after it.'
 
 /** Each clause of the coupling statement: its label, its pattern over the skill's prose, and the statement with that clause dropped. */
 const COUPLING_CLAUSES: [label: string, pattern: RegExp, without: string][] = [
   [
     'installed together',
-    new RegExp(`\\bthis (?:CSCB )?release and agent-director ${escapeRegExp(CI_AD_RUNTIME_VERSION)} are installed\\b[^.]*\\btogether\\b`, 'i'),
+    new RegExp(`\\bthis (?:CSCB )?release and agent-director ${escapeRegExp(INSTALL_PAIR_AD_VERSION)} are installed\\b[^.]*\\btogether\\b`, 'i'),
     COUPLING_STATEMENT.replace('installed, and rolled back,', 'rolled back'),
   ],
   [
     'rolled back together',
-    new RegExp(`\\bthis (?:CSCB )?release and agent-director ${escapeRegExp(CI_AD_RUNTIME_VERSION)} are\\b[^.]*\\brolled back\\b[^.]*\\btogether\\b`, 'i'),
+    new RegExp(`\\bthis (?:CSCB )?release and agent-director ${escapeRegExp(INSTALL_PAIR_AD_VERSION)} are\\b[^.]*\\brolled back\\b[^.]*\\btogether\\b`, 'i'),
     COUPLING_STATEMENT.replace('installed, and rolled back,', 'installed'),
   ],
   [
@@ -825,7 +825,7 @@ describe('install-cscb skill: the runbooks by title, their steps not repeated (h
   })
 
   test('the retained Phase 1 title is contextual and leads onward to the current procedure', () => {
-    const release = section(`This release and agent-director ${CI_AD_RUNTIME_VERSION}`)
+    const release = section(`This release and agent-director ${INSTALL_PAIR_AD_VERSION}`)
     expect(release).toContain(PHASE1_RUNBOOK_SECTION_TITLE)
     expect(release).toContain('historical or preparation pointers leading to the current procedure')
     expect(release).toContain('does not install the current pair')

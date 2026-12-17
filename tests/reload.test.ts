@@ -5109,12 +5109,13 @@ describe('a confirmed Agent Switch and Bot MCP URL change take effect at the nex
     expectNoPostNoLeak(run)
   }))
 
-  // [label, the server-wide edit, whether the Codex Bot's next Launch after the restart keeps its Conversation]
-  test.each<[string, { port?: number; bind?: string }, boolean]>([
+  // [label, the server-wide edit, whether the Codex Bot's next Launch after restart keeps its Conversation, whether the restart runs delivery]
+  test.each<[string, { port?: number; bind?: string }, boolean, boolean?]>([
+    ['an unchanged URL with delivery enabled', { bind: '0.0.0.0' }, true, true],
     ['a port change', { port: 1 }, false],
     ['a bind change that gives a different URL', { bind: '127.0.0.2' }, false],
     ['a bind spelling that gives the same URL (0.0.0.0 for 127.0.0.1)', { bind: '0.0.0.0' }, true],
-  ])('%s: confirmed, the Codex Bot still resumes on the running endpoint; after the server restarts, its next Launch compares the new URL; a Claude Bot resumes either way', async (_label, edit, kept) => withCheckedRuns(async () => {
+  ])('%s: confirmed, the Codex Bot still resumes on the running endpoint; after the server restarts, its next Launch compares the new URL; a Claude Bot resumes either way', async (_label, edit, kept, delivery = false) => withCheckedRuns(async () => {
     const codex = h.persona('Codex Bot', { agent: CODEX_PROFILE.agent })
     const claude = h.persona('Claude Bot')
     h.materialize(codex, claude)
@@ -5155,7 +5156,7 @@ describe('a confirmed Agent Switch and Bot MCP URL change take effect at the nex
 
     // the server restarts over the same owned directories: its start pass is each Bot's next Launch.
     seedBoth()
-    const second = await h.startDetecting(REAL_LAUNCH)
+    const second = await h.startDetecting({ ...REAL_LAUNCH, delivery })
     await second.ticks.tick()
     expectNoPostNoLeak(second)
     expect([second.serverConfig()!.bind, second.serverConfig()!.port]).toEqual([changed.bind, changed.port])
@@ -5166,6 +5167,46 @@ describe('a confirmed Agent Switch and Bot MCP URL change take effect at the nex
     expect(h.rowOf(codex.name)?.labels.mcp_url).toBe(urlLabelOf(kept ? running : changed))
     expect(callsSince(second, claude.name, 0)).toEqual(['spawn ErrInstanceIdCollision', 'resume ok'])
     expect(switchLines(second)).toEqual([])
+    if (delivery) expect(h.conversationOf(codex.name)?.sessionId).toBe('codex-conversation')
     expectNoPostNoLeak(second)
   }))
+})
+
+describe('reaction settings at the pending-change boundary', () => {
+  test('own and inherited reaction edits emit once per pending state, keep the overriding peer out, and apply nothing', async () => {
+    const { run, personas: [alpha, bravo, charlie], recordBytes } = await running(['alpha', 'bravo', 'charlie'])
+    const applied = run.controller.applied()
+    // Charlie keeps its old Effective value by overriding the edited default.
+    const peer = h.persona('charlie', { queued_ack_reaction: run.serverConfig()!.queued_ack_reaction })
+    for (const [index, ack_reaction] of ([false, 'own-delivered'] as const).entries()) {
+      const cp = run.checkpoint()
+      h.writeConfig({ queued_ack_reaction: 'inherited-queued', personas: [{ ...alpha!, ack_reaction }, bravo!, peer] })
+      await run.ticks.tick()
+
+      expect(h.pendingLines()).toEqual([
+        previewHeader({ inPlace: 1, settings: 1 }),
+        `${personaRef('alpha')}: ack_reaction changed: ${nextLaunchClause('ack_reaction', 'own')}.`,
+        `server-wide setting queued_ack_reaction changed: inherited by ${renderPersonaRef('alpha', h.key('alpha'))}, ${renderPersonaRef('bravo', h.key('bravo'))}; ${nextLaunchClause('queued_ack_reaction', 'top-level')}.`,
+        ...h.reviewLines(),
+      ])
+      expect(run.since(cp)).toEqual(pendingWritten())
+      expect(run.lastPreviewText()).toEqual(h.pendingLines())
+      expect(run.previewEmissionCount()).toBe(index + 1)
+      expect(run.controller.applied()).toBe(applied)
+      expect(applicationState(h.readRecord()!)).toEqual(applicationState(recordBytes))
+      expect(run.appliedConfigs).toEqual([])
+      expectNoPostNoLeak(run)
+      assertNoLeak(h.serverSideFiles(h.paths.config, alpha!.credentials_file, bravo!.credentials_file, charlie!.credentials_file))
+
+      const unchanged = run.checkpoint()
+      await run.ticks.ticks(5)
+      expect(run.since(unchanged)).toEqual(NO_RUN_ACTIVITY)
+    }
+  })
+
+  test.each(['queued_ack_reaction', 'ack_reaction'] as const)('%s rejected content stays private through detection and confirmed INVALID', async setting => {
+    await expectInvalidCandidateStaysClean(alpha => ({
+      file: configOf({ ...alpha, [setting]: { pasted: [fakeToken(BOT_TOKEN_PREFIX, setting), { value: sentinelInMessage(setting, APP_TOKEN_PREFIX) }] } }),
+    }), `personas[0] "alpha" (key=${h.key('alpha')}): ${setting} must be a non-empty string or false when set.`)
+  })
 })

@@ -41,7 +41,7 @@ import { createPersonaRouting } from '../src/persona-routing.ts'
 import { createChannelDeliveryStore } from '../src/channel-delivery.ts'
 import { makeSharedAuthority } from './test-helpers/shared-channels.ts'
 import { observedMembership } from './test-helpers/persona-routing-harness.ts'
-import { _resetReactionsInForce } from '../src/reactions-in-force.ts'
+import { _resetReactionsInForce } from '../src/persona-reactions.ts'
 import {
   createDeliveryQueue as createPreviousQueue,
   isQueueRecord as previousIsQueueRecord,
@@ -276,7 +276,7 @@ describe("0.18.1's adoption of an Off record replays here as named", () => {
 
     const adds: Array<{ channel: string; timestamp: string; name: string }> = []
     const queued = createQueuedAckCallback({
-      getReaction: () => false,
+      reactionsInForce: () => ({ queued_ack_reaction: false, ack_reaction: false }),
       queue: current,
       clientFor: () => ({
         reactions: {

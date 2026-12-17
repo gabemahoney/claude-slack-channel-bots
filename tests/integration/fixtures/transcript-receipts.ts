@@ -397,14 +397,25 @@ function receiptParts(journal: readonly any[], accepted: readonly any[]) {
 // This is test evidence, never agent state.
 export const claudeWakePrefix = '<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>\n<system-reminder>\nStop hook blocking error from command "FileChanged": '
 export const claudeWakeSuffix = '\n</system-reminder>'
-// Published AD 0.20.0 (81f209ca), docs/caller-contract.md:703-713.
-// Only these finite exact envelopes are qualified here; this supplies no
-// authority for a system-role continuation or an arbitrary SessionStart label.
-const claudeWakeHead = '<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>\n<system-reminder>\nStop hook blocking error from command "'
+// AD v0.21.1 ClaudeRewakeMode (internal/store/busy_send_capabilities.go:259-291)
+// wraps a SessionStart:startup or SessionStart:resume re-wake as the FileChanged
+// wake above, naming that hook (b.ar9 measured both on 2.1.332), and
+// claudeStartupRewakeSource (internal/hook/busy_send_claude.go:92-104) never
+// re-wakes a subagent. Real resume rows hold only this prefix, the hook's raw
+// stderr batch and the suffix, under the same origin and version rule: test-32
+// on 2.1.280 (job j20261216231251-12a96b, claude-debug-8383.log:211, offset
+// 89779) and 2.1.296 (j20261216231252-18dcae, claude-debug-8348.log:239, offset
+// 101966); test-101 on 2.1.350 (j20261216231254-ade870,
+// claude-debug-232180.log:245, offset 392396). The debug logs' "error:" and
+// "status code 2\nstderr:" text is not in the row (t3.dtm.wm.bi.xf ## Progress).
+// No real startup row exists yet: it takes the same rules, and a wrong guess
+// fails closed.
+export const claudeResumePrefix = '<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>\n<system-reminder>\nStop hook blocking error from command "SessionStart:resume": '
+export const claudeStartupPrefix = '<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>\n<system-reminder>\nStop hook blocking error from command "SessionStart:startup": '
 const claudeWakeEnvelopes = [
   ['FileChanged', claudeWakePrefix],
-  ['SessionStart:startup', claudeWakeHead + 'SessionStart:startup": '],
-  ['SessionStart:resume', claudeWakeHead + 'SessionStart:resume": '],
+  ['SessionStart:startup', claudeStartupPrefix],
+  ['SessionStart:resume', claudeResumePrefix],
 ] as const
 function claudeWakeEnvelope(text: unknown) {
   return typeof text === 'string' && text.endsWith(claudeWakeSuffix)
@@ -452,7 +463,7 @@ function coveredTexts(entry: TranscriptEntry): string[] {
   } else if (origin.producer !== 'session-task') return []
   const text = v.message.content
   const envelope = claudeWakeEnvelope(text)
-  if (!envelope) return []
+  if (!envelope || (envelope[0] !== 'FileChanged' && entry.path.includes('/subagents/'))) return []
   return coveredBatchTexts(text.slice(envelope[1].length, -claudeWakeSuffix.length))
 }
 export function receiptTakes(entries: readonly TranscriptEntry[]): TranscriptEntry[] {

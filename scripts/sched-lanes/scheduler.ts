@@ -22,11 +22,38 @@ export interface Status {
   exclusive?: boolean
 }
 export interface Scheduler {
+  list(): Promise<unknown>
   submit(argv: string[]): Promise<string>
   status(id: string): Promise<Status>
   wait(ids: string[]): Promise<void>
 }
 export type PlacementState = Pick<RunState, 'jobs' | 'hosts' | 'mutex' | 'burstIsolation'>
+
+// jobsched list rows have no terminal flag. New states must retain the slot.
+const TERMINAL_STATES = new Set(['succeeded', 'failed', 'out-of-memory', 'timed-out', 'disk-exceeded', 'cancelled', 'build-failed', 'rejected', 'infrastructure-error'])
+interface ExclusiveJob { id: string; name: string; state: string }
+export const EXCLUSIVE_LIST_UNAVAILABLE = 'Scheduler list unavailable or invalid; exclusive job not submitted'
+export class SchedulerListError extends Error {
+  constructor() { super(`${EXCLUSIVE_LIST_UNAVAILABLE}; resume with --resume`) }
+}
+
+async function otherExclusiveJobs(scheduler: Scheduler, ownIds: ReadonlySet<string>): Promise<ExclusiveJob[]> {
+  try {
+    const doc = await scheduler.list()
+    if (typeof doc !== 'object' || doc === null || !('jobs' in doc) || !Array.isArray(doc.jobs)) throw new Error('Invalid list')
+    if ('unreadable' in doc && (!Array.isArray(doc.unreadable) || doc.unreadable.length !== 0)) throw new Error('Incomplete list')
+    const blockers: ExclusiveJob[] = []
+    for (const row of doc.jobs) {
+      if (typeof row !== 'object' || row === null || typeof row.id !== 'string' || !/^[A-Za-z0-9_-]+$/.test(row.id)
+        || typeof row.name !== 'string' || typeof row.state !== 'string' || !row.state
+        || (row.bot !== null && typeof row.bot !== 'string') || typeof row.exclusive !== 'boolean') throw new Error('Invalid list row')
+      if (row.bot === BOT && row.exclusive && !ownIds.has(row.id) && !TERMINAL_STATES.has(row.state)) blockers.push(row)
+    }
+    return blockers
+  } catch {
+    throw new SchedulerListError()
+  }
+}
 
 export function recordedIsolation(state: Pick<RunState, 'burstIsolation'>): BurstIsolation {
   const mode = state.burstIsolation === undefined ? 'shared-per-host' : state.burstIsolation
@@ -139,6 +166,8 @@ export async function runJobs(output: string, state: RunState, scheduler: Schedu
   }
   const ended = new Set<string>()
   while (ended.size < selected.length) {
+    const blockers = new Map<string, ExclusiveJob>()
+    const held = new Set<string>()
     const occupied = new Set<string>()
     const active: string[] = []
     let activeBursts = 0
@@ -177,6 +206,12 @@ export async function runJobs(output: string, state: RunState, scheduler: Schedu
       if (state.jobs[job.key]) continue
       let host: string | null = null
       if (job.part === 'bursts') {
+        const others = await otherExclusiveJobs(scheduler, ids)
+        if (others.length) {
+          for (const other of others) blockers.set(other.id, other)
+          held.add(jobName(state.plan, job))
+          continue
+        }
         if (unpinned) {
           if (activeBursts >= burstLimit) continue
           activeBursts++
@@ -193,7 +228,9 @@ export async function runJobs(output: string, state: RunState, scheduler: Schedu
       record.id = id; record.phase = 'submitted'; ids.add(id); save()
       active.push(id)
     }
-    if (active.length) await scheduler.wait(active)
+    if (blockers.size) console.log(`sched-lanes: holding ${[...held].join(', ')} for bot's live exclusive jobs: ${[...blockers.values()].map(job => `${job.id} ${job.name} ${job.state}`).join(', ')}`)
+    const waiting = [...new Set([...active, ...blockers.keys()])]
+    if (waiting.length) await scheduler.wait(waiting)
     else if (ended.size !== selected.length) throw new Error('No eligible host lane')
   }
 }

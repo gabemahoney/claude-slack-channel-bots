@@ -91,7 +91,7 @@ function expectReadAndCleanup(h: ReturnType<typeof harness>): void {
 }
 
 describe('b.htp: readRealAdBaseRecord retains the failed Docker operation and cause', () => {
-  test.each(['', 'cscb-ci-base:v13', `sha256:${'A'.repeat(64)}`, 'untrusted-image\n--mount=fixture'])(
+  test.each(['', 'cscb-ci-base:v16', `sha256:${'A'.repeat(64)}`, 'untrusted-image\n--mount=fixture'])(
     'invalid immutable image ID %j never starts a child or echoes the input',
     async image => {
       const h = harness()

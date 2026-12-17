@@ -726,7 +726,7 @@ export interface PersonaConfig extends ServerSettings {
 /**
  * Server-wide reply chunking settings. They take effect at server start. The
  * acknowledgement reactions are not here: each persona's come from its
- * Reactions In Force (`reactions-in-force.ts`).
+ * Reactions In Force (`persona-reactions.ts`).
  */
 export type ReplySettings = Pick<PersonaConfig, 'reply_chunk_limit' | 'reply_chunk_mode'>
 
@@ -1608,10 +1608,6 @@ function parsePersonaEntry(
   if (ownPromptMode !== undefined) {
     checkAllowedValue(ownPromptMode, 'system_prompt_mode', ALLOWED_SYSTEM_PROMPT_MODES, style)
   }
-  const ownQueuedAck = raw['queued_ack_reaction']
-  checkPersonaReaction(ownQueuedAck, 'queued_ack_reaction', style)
-  const ownAck = raw['ack_reaction']
-  checkPersonaReaction(ownAck, 'ack_reaction', style)
   const model = raw['model']
   if (profile && model !== undefined && !profile.modelRule.accepts(model)) {
     throw ruleError(style, profile.modelRule.reason)
@@ -1628,6 +1624,10 @@ function parsePersonaEntry(
   }
   const ownReactionNotices = raw['reaction_notices']
   if (ownReactionNotices !== undefined) checkBoolean(ownReactionNotices, 'reaction_notices', style)
+  const ownQueuedAck = raw['queued_ack_reaction']
+  checkPersonaReaction(ownQueuedAck, 'queued_ack_reaction', style)
+  const ownAck = raw['ack_reaction']
+  checkPersonaReaction(ownAck, 'ack_reaction', style)
   const channels = parseChannels((raw['channels'] as Record<string, unknown>[] | undefined) ?? [], style)
   const dm = parseDm(raw['dm'] as Record<string, unknown> | undefined, style)
   const permission_prompts = parsePermissionPrompts(raw['permission_prompts'], style)

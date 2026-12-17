@@ -28,7 +28,11 @@ base. The next coordinated base bump is v17 to v18.
 Epic 3's logical qualification runtime/client is the frozen AD RC satisfying
 the Agent Delivery floor, through `/ci --ad-candidate-dist`, while the
 committed pins stayed 0.18.8 on v11; the Published-client gate moved them to
-the published 0.19.1 on v12. The frozen-RC run must prove the revised scripts'
+the published 0.19.1 on v12, and Epic `t1.dtm.wm`'s integration gate to the
+published 0.21.1 on main’s v16. The current v17 base retains those AD pins
+and uses Codex 0.166.0.
+
+The frozen-RC run must prove the revised scripts'
 assertions; retain each invocation's code/package, runtime/client and native
 identities, verdict and evidence location with the gate records. See [candidate qualification](../docs/testing-guide.md#busy-send-integration-and-candidate-ad)
 for complete-population split SELECTIVE evidence and the separate mandatory
@@ -687,6 +691,7 @@ tests/
                                    # restoration and same-Conversation refused-time FIFO receipts; gate evidence records each RC run
     test-76-fmk-typed-shutdown.sh  # Lane 1, real server/AD with stub workers: bounded Typed shutdown settling, timeout retention,
                                    # exact restart redelivery/FIFO and zero shutdown calls for the empty peer
+    test-77-fmk-persona-reactions.sh # per-persona reactions: alpha's false/false makes no reaction call; bravo's inherited queued then delivered reactions, cleared by its first correlated reply, on one shared message in strict and open mode and on its own DM
     test-78-fmk-real-codex-bot.sh  # serving Codex 0.166.0 with stub-Claude peer and fake Slack; 21 independent legs,
                                    # native receipts/tools/relay/instructions/recovery/switching and Codex N3; operator-only on gmahoney-test2
     lib/
@@ -2542,12 +2547,12 @@ Pending observations retain the 180 s bound, measured from the durable send for 
 
 #### Codex harness AD read retries
 
-Only `get` and `find-missing` rejections inside a harness `poll()` check can be retried, including the two post-retirement reads in `retire()` and cleanup's diagnostic final-state get. The allowed classes are below; citations are to agent-director 0.19.1's `docs/caller-contract.md` at commit `67c534c165e51c4a4255f7499be25e53ca16bf5c`:
+Only `get` and `find-missing` rejections inside a harness `poll()` check can be retried, including the two post-retirement reads in `retire()` and cleanup's diagnostic final-state get. The allowed classes are below; citations are to agent-director 0.21.1's `docs/caller-contract.md` at commit `d5a8038014ac47afd793526b777edb58aa050330`:
 
 | Class | Contract lines / retry basis |
 |---|---|
-| `ErrStoreBusy` | `:49-55`, `:241-249`: retry within existing call allowances; store/lock contention can fail `get` and `find-missing` reads. |
-| `ErrCallTimeout` | `:101-102`: the verb may still complete; check the row first. For a read, the next read supplies that check. |
+| `ErrStoreBusy` | `:49-55`, `:328-336`: retry within existing call allowances; store/lock contention can fail `get` and `find-missing` reads. |
+| `ErrCallTimeout` | `:109-110`: the verb may still complete; check the row first. For a read, the next read supplies that check. |
 | `ErrTmuxUnresponsive` | `:25-27`: retry with backoff and a cap; the existing poll interval and bound supply them. |
 
 `ErrTmuxKillFailed` stays fatal here: it is a `kill` result, and kill calls remain one-shot. Every other class is outside this closed read-retry policy: unknown outcomes, configuration/layout failures and refusals require their own contract handling, rather than another poll attempt.
@@ -2652,7 +2657,7 @@ Use [the runner's full admission and retirement contract](../docker/README.md#co
 
 The six synthetic Codex suites are `codex-config-keys.test.ts`, `codex-delivery-controls.test.ts`, `codex-ai-controls.test.ts`, `codex-gate-controls.test.ts`, `codex-failure-controls.test.ts` and `codex-failure-snapshot.test.ts`. They cover strict bounded child checkpoints, atomic markers, both durable pair IDs, marker-first consistent reads, diagnostics before kill, completed multipart acknowledgements and compaction-preserved FIFO evidence.
 
-`codex-failure-controls.test.ts` extracts the actual driver/helper throw sites and catch, tests the facade/unknown split across all 86 pinned AD classes with original rejection identity, oracle and global fallbacks, undefined/NaN latch selection and leak checks. Startup controls execute the real `startupFailure` before packed bindings and after facade-context installation.
+`codex-failure-controls.test.ts` extracts the actual driver/helper throw sites and catch, tests the facade/unknown split across all 87 pinned AD classes with original rejection identity, oracle and global fallbacks, undefined/NaN latch selection and leak checks. Startup controls execute the real `startupFailure` before packed bindings and after facade-context installation.
 
 Round-2 controls execute the actual waiting, completion and cleanup retirement polls: recovery and bound exhaustion for each retryable class, rollout-row and `find-missing` recovery, mixed counts, the 1000000 cap and a final not-ready result. Negative controls keep every other facade class, unknown/primitive/non-AD errors, identity mismatch, damaged records and non-read rejections immediately fatal.
 

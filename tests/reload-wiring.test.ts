@@ -539,7 +539,7 @@ describe('server.ts binds the confirmed apply\'s teardown, in-place update, cred
       getOutageFlags: './outage-state.ts',
       forgetPersonaPrompts: './permission-poller.ts',
       forgetPersonaAcks: './ack-tracker.ts',
-      forgetReactionsInForce: './reactions-in-force.ts',
+      forgetReactionsInForce: './persona-reactions.ts',
       runPersonaStorageCheck: './jsonl-persistence-check.ts',
       createUnavailableRetryController: './unavailable-retry.ts',
       UNAVAILABLE_RETRY_STOP_TORN_DOWN: './unavailable-retry.ts',

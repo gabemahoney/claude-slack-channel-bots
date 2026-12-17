@@ -9,9 +9,7 @@ import {
   type Persona,
   isSupportedPersona,
   type PersonaConfig,
-  type PersonaReaction,
 } from './config.ts'
-import { reactionsInForceOf } from './reactions-in-force.ts'
 import type { SlackBotIdentity } from './persona-slack-validation.ts'
 import type { ChannelMembership, MembershipReading } from './channel-membership.ts'
 import type { PersonaEventProvenance } from './persona-connections.ts'
@@ -63,6 +61,7 @@ import {
   type ReactionIntakePersona,
 } from './reaction-intake-diagnostics.ts'
 import { OWN_ROOT_CLOCK_SKEW_MS } from './delivery-constants.ts'
+import type { ReactionsInForce } from './persona-reactions.ts'
 import type { ThreadMemory, ThreadJoin, ThreadMemoryStampState } from './thread-memory.ts'
 import type { PostHoldResolver } from './post-holds.ts'
 import type { OwnPostJoins } from './own-post.ts'
@@ -182,17 +181,6 @@ interface IntakeRun {
 interface DecidedRetention { release?: () => void }
 type StoredResult = Extract<QueueAcceptResult, { status: 'accepted' | 'duplicate' }>
 
-/**
- * The accepted record's reaction fields for the receiving persona's Queued
- * Reaction In Force `queued`: an emoji name as `queued_ack_reaction`, Off as
- * `queued_ack_reaction_off: true` with no name key, and none when the
- * persona has no Reactions In Force.
- */
-function queuedReactionFields(queued: PersonaReaction | undefined): Pick<AcceptedInput, 'queued_ack_reaction' | 'queued_ack_reaction_off'> {
-  if (queued === false) return { queued_ack_reaction_off: true }
-  return queued === undefined ? {} : { queued_ack_reaction: queued }
-}
-
 /** Dependencies injected into `createPersonaRouting`. */
 export interface PersonaRoutingDeps {
   /** Receipt time for the Post Hold deadline, before the serial intake wait. */
@@ -230,6 +218,14 @@ export interface PersonaRoutingDeps {
   membership?: Pick<ChannelMembership, 'read' | 'hasUnresolved' | 'request'>
   /** The applied persona config, read at call time; null or undefined when there is none. */
   getPersonaConfig(): PersonaRoutingConfig | null | undefined
+  /**
+   * Persona P's Reactions In Force (production: the shared per-persona lookup,
+   * `reactionsInForceOf` over the applied persona), read by the intake
+   * decision that builds P's accepted Slack record, so the record keeps P's
+   * Queued Reaction name, or Off, as it was at acceptance. Undefined, or
+   * absent: P's own Effective `queued_ack_reaction`.
+   */
+  reactionsInForce?(key: string): ReactionsInForce | undefined
   /**
    * P's bot identity (bot user ID and bot ID; the placeholder identity in dry
    * run), or undefined when it is not known.
@@ -948,7 +944,15 @@ export function createPersonaRouting(deps: PersonaRoutingDeps): PersonaRouting {
     log(formatPersonaDiagnostic({ class: PERSONA_THREAD_STAMP_UNDECIDED, name: persona.name, key: persona.key, index: persona.index, cause: threadStampUndecidedCause(slackKey.chat_id) }))
   }
 
+  /**
+   * The receiving persona's accepted Slack record. It keeps that persona's
+   * Queued Reaction In Force as it is now, at the intake decision: the emoji
+   * name as `queued_ack_reaction`, or Off as `queued_ack_reaction_off` with no
+   * name. Nothing later (commit, preparation, a hold's release, replay)
+   * reads the setting again for this record.
+   */
   function acceptedInput(ev: Record<string, unknown>, slackKey: SlackKey, persona: Persona, via: string): AcceptedInput {
+    const queued = (deps.reactionsInForce?.(persona.key) ?? persona).queued_ack_reaction
     const stringField = (field: string) => typeof ev[field] === 'string' ? ev[field] as string : undefined
     const profile = ev['bot_profile']
     const files = Array.isArray(ev['files']) ? ev['files'].filter(f => typeof f === 'object' && f !== null).map(f => ({
@@ -958,7 +962,7 @@ export function createPersonaRouting(deps: PersonaRoutingDeps): PersonaRouting {
     })) : undefined
     return {
       source: 'slack', key: slackKey, channel: slackKey.chat_id, ts: slackKey.ts,
-      ...queuedReactionFields(reactionsInForceOf(persona.key, persona)?.queued_ack_reaction),
+      ...(queued === false ? { queued_ack_reaction_off: true as const } : { queued_ack_reaction: queued }),
       channel_type: stringField('channel_type'), thread_ts: stringField('thread_ts'), edited_ts: slackKey.edited_ts,
       user: stringField('user'), bot_id: stringField('bot_id'), username: stringField('username'),
       bot_profile_name: typeof profile === 'object' && profile !== null && 'name' in profile && typeof profile.name === 'string' ? profile.name : undefined,

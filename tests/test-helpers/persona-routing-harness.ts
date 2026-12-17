@@ -1,4 +1,5 @@
-import { supportedPersonaFor, makeMultiPersonaConfig, type PersonaSpec } from './persona-config.ts'
+import { reactionsInForceOf } from '../../src/persona-reactions.ts'
+import { personaInputOf, supportedPersonaFor, makeMultiPersonaConfig, type PersonaSpec } from './persona-config.ts'
 import { isSupportedPersona, channelModeOf, replySettingsOf, type ChannelMode, type Persona, type PersonaConfig, type PersonaConfigFs, type ReplySettings } from '../../src/config.ts'
 import { mkdtempSync } from 'node:fs'
 
@@ -53,7 +54,7 @@ import { _resetBackoffState, isAtCap, recordFailure } from '../../src/backoff.ts
 import { createPersonaUpPredicate } from '../../src/persona-start.ts'
 import type { PersonaConnectionStatus, PersonaEventProvenance } from '../../src/persona-connections.ts'
 import { _resetAckTracker, consumeAck } from '../../src/ack-tracker.ts'
-import { _resetReactionsInForce } from '../../src/reactions-in-force.ts'
+import { _resetReactionsInForce } from '../../src/persona-reactions.ts'
 import {
   archiveSlackMessage,
   createNameResolver,
@@ -478,6 +479,8 @@ export interface RoutingHarnessOptions {
   onNotify?: Readonly<Record<string, NotifyHook>>
   /** Per-name stub options, merged over the leak marker. */
   stubOptions?: Readonly<Record<string, StubSlackOptions>>
+  /** The Delivered Reaction In Force `h.reply`'s legacy acknowledgement removal reads for every persona; default Off (no Slack call). */
+  ackReaction?: string
   /** The archive DB the archive seam writes to; the seam is a no-op without one. */
   archiveDb?: Database
   /** Replaces the user-name lookup (default: `users.info` on P's client from `clientFor`, the user ID when it has none). */
@@ -988,8 +991,12 @@ export function makeRoutingHarness(
     log,
     ownPosts,
   })
-  // The reply chunking settings `h.reply` reads, as server.ts.
+  // `h.reply`'s chunking source and per-persona reaction lookup, as server.ts binds the tools'.
   const getReplySettings = (): ReplySettings => replySettingsOf(null)
+  const reactionsInForce: NonNullable<SessionToolDeps['reactionsInForce']> = key => {
+    const persona = getPersona(key)
+    return persona && { queued_ack_reaction: persona.queued_ack_reaction, ack_reaction: opts.ackReaction ?? false }
+  }
 
   async function reply(name: string, args: Record<string, unknown>): Promise<void> {
     const { persona } = byName(name)
@@ -998,6 +1005,7 @@ export function makeRoutingHarness(
       assertSendable: () => {},
       getReplySettings,
       getPersona,
+      reactionsInForce,
       clientFor: webClientFor,
       inboxDir: join(baseDir, 'inbox'),
       resolveUserName: async (_key, userId) => userId,
@@ -1189,7 +1197,7 @@ export function makeRoutingHarness(
   // its lines in `h.logs` and each write recorded before it is made.
   {
     const stateDir = opts.channelDelivery?.stateDir ?? mkdtempSync(join(baseDir, 'routing-authority-'))
-    const raw = { ...config, personas: config.personas.map(({ index, key, own_settings, agentStatus, refusal, ...persona }) => persona) }
+    const raw = { ...config, personas: config.personas.map(personaInputOf) }
     const state = readSharedState(stateDir) ?? initialSharedState(stateDir, raw)
     h.channelDelivery = createChannelDeliveryStore(opts.channelDelivery?.authority ?? createSharedChannelAuthority(sharedChannelPath(stateDir), state, {
       write(path, bytes) { h.channelDeliveryWrites.push(path); durableWriteFileSync(path, bytes) },
@@ -1273,6 +1281,7 @@ export function makeRoutingHarness(
   const receiptNow = h.resolvers ? h.resolvers.clock.now : opts.threadMemory?.monotonicNow
   const preparation = createDeliveryPreparation({ queue, clock: opts.preparationClock, clientFor: webClientFor, resolveUserName: opts.resolveUserName ?? resolveUserName })
   const routing = createPersonaRouting({
+    reactionsInForce: key => reactionsInForceOf(key, supportedPersonaFor(h.config, key)),
     membership: opts.membership,
     threadMemory: opts.threadMemory === undefined ? undefined : (key, channel, root) => {
       h.threadMemoryReads.push([key, channel, root])

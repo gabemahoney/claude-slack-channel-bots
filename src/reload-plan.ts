@@ -1549,7 +1549,7 @@ function settingLine(s: ServerSettingChange): string {
   const warnings =
     NEXT_LAUNCH_CLAUSE_GROUP[s.name] === 'prompt'
       ? inheritedPromptFileWarnings(s.inheritedBy)
-      : inheritedConfigDirWarnings(s.inheritedBy)
+      : s.name === 'claude_config_dir' ? inheritedConfigDirWarnings(s.inheritedBy) : ''
   const clause = NEXT_LAUNCH_CLAUSE_GROUP[s.name] === 'prompt'
     ? inheritedPromptClause(s.inheritedBy, earlierReleaseUnaffected)
     : nextLaunchClause(s.name, 'top-level', earlierReleaseUnaffected)

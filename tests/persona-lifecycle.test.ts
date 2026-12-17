@@ -165,7 +165,7 @@ import {
 } from '../src/persona-notifier.ts'
 import { createPersonaSerializer, type PersonaSerializer } from '../src/persona-serializer.ts'
 import type { PersonaBringUpStep } from '../src/persona-start.ts'
-import { _resetReactionsInForce, forgetReactionsInForce, reactionsInForceOf, recordReactionsInForce } from '../src/reactions-in-force.ts'
+import { _resetReactionsInForce, forgetReactionsInForce, reactionsInForceOf, recordReactionsInForce } from '../src/persona-reactions.ts'
 import type { InPlaceApplyInput } from '../src/reload-apply.ts'
 import type { InPlaceSetting } from '../src/reload-plan.ts'
 import {

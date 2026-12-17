@@ -40,6 +40,15 @@ See [The Server Reaches a Session Only Through agent-director](#the-server-reach
 
 The server starts no tmux process and reaches a session only through agent-director, and never touches agent-director's `@ad_owner` label or its per-pane `@ad_pane` label. This preserves agent-director's ownership of every session. `tests/fmk-source-audit.test.ts` enforces the [Source Invariants](#source-invariants).
 
+## Primitives over orchestration
+
+- **Ship small operations.** Each call has one effect and a clear refusal. The docs show operators how to combine calls; one user's multi-step workflow is never built into the server.
+- **Ask first whether the outside can do it.** Before a requirement makes the server wait for, sequence, settle or lock across steps, check whether the operator can do it with existing calls or with one new call. If so, ship that call plus a documented recipe.
+- **Coordinate in the server only when the outside can't do it safely**, because it needs server-internal state or atomicity. The requirement states why.
+- **New server-side coordination needs the User's approval**, recorded on its requirements, before design starts.
+- **Reuse agent-director first**: [CSCB never replicates agent-director functionality](#layering-agent-director-owns-tmux).
+- **Reviews check it.** A PRD or SRD that adds a server state machine or multi-step coordinator names the one-call alternative and why it was rejected.
+
 ## Language, modules and code quality
 
 Use strict TypeScript, Bun for runtime and tests, ES2022, ESNext modules with bundler resolution, and explicit `.ts` import extensions.
@@ -116,7 +125,13 @@ Preserve the [intake](architecture.md#durable-intake-queue), [engine](architectu
   Status and `waiting` facts describe the engine's current target, from `selectDeliveryTarget` over fresh queue facts, so an item already in flight stays reported when an earlier hold releases. Don't rebuild that target from the first open item or a stale snapshot; Delivery stuck has a separate Head projection.
 - Preserve reporting lifetimes: successful store ends store-failure; Messages waiting ends when the engine reports another item or the reported item is no longer open, never on another item's completion; durable `noticed` survives restart. Replay and deduplicate `queue.startupFindings()` after notifier wiring. Choose Messages waiting states using AD facts, never pane content.
 - Delivery stuck follows the [SR-16 Head/Progress/Stall contract](architecture.md#delivery-reporting-and-reactions), independently of the engine target. Any newly durable delivered part in the persona's queue, or the Head closing, ends the Stall and rearms reporting for a still-open Head. Only a per-path report about that Head in that Stall suppresses the generic notice; follow the linked arbitration and restart rules.
-- Ack reactions use the persona's client and original conversation/timestamp: queued after durable acceptance, delivered only after final durable receipt. Each persona's reactions come from its Reactions In Force; `reactionsInForceOf` is the only runtime lookup, and nothing else reads `queued_ack_reaction` or `ack_reaction` to decide delivery, reminders, recovery or notices. Preserve the original queued name with outstanding work across replay/config changes; the stored name wins over the Off field. An Off record is annotated and never adopted; only a record with neither field adopts the persona's current Queued Reaction In Force, durably before its first queued add, and nothing when that is Off. With the Delivered Reaction Off, the delivered stage keeps its bookkeeping without a Slack call and leaves the Queued Reaction for the first successful reply or reaction to remove; a late queued stage never downgrades an added or in-flight Delivered Reaction. Remove the actual queued stage before adding delivered; failed removal must prevent overlap. The first successful correlated reply or reaction cancels transitions synchronously and detaches cleanup from remaining reply content. Keep per-message serialization across teardown/re-add, 24-hour early-reply memory and 30-day pending/completed tracking; restart loses reply suppression. Reconcile already-reported queued work when its current persona becomes up, without repeating received logs or granting delivery permission. Slack failure never blocks FIFO or reply progress; tests reset tracker state and restore clocks.
+- Ack reactions use the persona's own client and the message's original conversation/timestamp, never another persona's: queued after durable acceptance, delivered only after final durable receipt. Read reaction names only through the per-persona Reactions In Force lookup (`persona-reactions.ts`), at call time. Slack failure never blocks FIFO or reply progress; tests reset tracker state and restore clocks.
+
+  Only an accepted record with neither queued field is unannotated: adopt it durably under the current queued name before its first queued add, writing and adding nothing while that name is Off. A name-less Off record is annotated and never adopted, and a valid name wins when both fields exist. Keep the actual name and owning client with outstanding work across replay and config changes.
+
+  Remove the actual queued stage before adding delivered; failed removal must prevent overlap. Delivered Off adds nothing and needs no client, leaving the queued stage to the first successful correlated reply or react, which cancels transitions synchronously and detaches cleanup from remaining reply content. Keep per-message serialization across teardown/re-add, 24-hour early-reply memory and 30-day pending/completed tracking; restart loses reply suppression.
+
+  Reporting passes eligible receipt facts to the tracker and reads no reaction setting; the tracker owns reaction policy, including the delivered-only, no-downgrade and answered guards on a late queued add. Reconcile already-reported queued work when its current persona becomes up, without repeating received logs. Neither late queued path calls agent-director, and no reaction grants delivery authority.
 
 ## Error Handling
 
@@ -394,6 +409,7 @@ Prioritize security, logic, missing tests, architecture, touched code quality, t
 Work is complete when it is merged to main, checks pass and documentation is updated.
 
 - Complete the assigned scope, required reviews and the checks in [docs/build-commands.md](build-commands.md); report pass/fail/not applicable and evidence. Record declined or unaddressed findings with reasons.
+- New server-side waiting, sequencing, settling or locking meets [Primitives over orchestration](#primitives-over-orchestration).
 - Update architecture, user docs, diagnostic catalogue and release notes when behavior requires them. Follow [docs/doc-writing-guide.md](doc-writing-guide.md), including shipped-text rules; keep `tests/shipped-docs.test.ts` and `tests/access-file-retired.test.ts` green. Manually check shipped texts outside their scan lists; never add an audit exemption to make text pass.
 - Commit in the working branch, include a work reference where applicable and record commit SHAs plus unresolved work. Have the changes independently reviewed and tested. Correct review findings and failed tests, then repeat the affected checks before merging. Resolve merge conflicts and verify the result.
 

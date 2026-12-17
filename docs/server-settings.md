@@ -44,7 +44,9 @@ These top-level fields apply to the whole server. Confirmed changes take effect 
 
 Each persona's reactions are its own `queued_ack_reaction` and `ack_reaction` when set, else the top-level value, chosen per key. `false` on a persona entry turns that stage off for that persona only, as `reviewer` does in the [configuration example](configuration.md#example). Two personas that receive one message each show their own reactions on it.
 
-With the delivered reaction off, the queued reaction stays after delivery until the persona's first reply removes it. With the queued reaction off, no reaction shows until delivery, then the delivered reaction until the first reply. With both off the persona's messages get no reaction at all; delivery, [Slack reply reminders](bots.md#slack-reply-reminders), recovery of lost messages and the delivery notices work as with reactions on.
+With the delivered reaction off, CSCB adds no delivered emoji. The queued emoji may first appear at the final receipt or on reconnect and stays until the persona replies or reacts. Recovery can remove the recorded queued emoji if the persona already answered.
+
+With the queued reaction off, only the delivered reaction appears, and the same cleanup applies. Turning both off preserves delivery, [Slack reply reminders](bots.md#slack-reply-reminders), lost-message recovery and delivery notices.
 
 CSCB removes the queued reaction before adding the delivered reaction. Operator abandonment leaves an existing queued reaction in place and adds no delivered reaction. Setting both names alike keeps one reaction through both stages; dropped messages, injected messages and Reaction Notices get neither, and a held thread reply gets its queued reaction only once released.
 

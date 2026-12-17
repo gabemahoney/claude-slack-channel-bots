@@ -1,6 +1,7 @@
 /** Delivery reporting consumes durable facts and never authorizes keys. */
-import { createQueueItemReader, watchQueueItems, isDeliveryStallItem, isOpenItem, itemOpenedAt, slackKeyString, type SlackKey, type QueueEvent, type QueueItem, type DeliveryQueue, type AcceptedRecord } from './delivery-queue.ts'
+import { createQueueItemReader, watchQueueItems, isClosedOnlyByDelivery, isDeliveryStallItem, isOpenItem, itemOpenedAt, slackKeyString, type SlackKey, type QueueEvent, type QueueItem, type DeliveryQueue, type AcceptedRecord } from './delivery-queue.ts'
 import type { PersonaNoticeOptions, PostedPersonaNotice } from './persona-notifier.ts'
+import type { PersonaStatusListener } from './persona-connections.ts'
 import { AD_ERROR_CLASSES, type DeliveryStallErrorClass } from './ad-error-class.ts'
 import { buildMessageAbandonedLine } from './persona-diagnostics.ts'
 import { correctPostedNotice, type OriginalConversationPoster, type NoticeCorrectionOutcome } from './notice-correction.ts'
@@ -121,7 +122,14 @@ export interface DeliveryReportingDeps {
   state(key: string): DeliveryReportState
   log(line: string): void
   notify(key: string, text: string, options?: PersonaNoticeOptions): void | Promise<unknown>
-  queued?(key: string, item: QueueItem): void | Promise<void>
+  /**
+   * The queued acknowledgement stage, for a Slack item that is open or closed
+   * only by delivery (not withdrawn, abandoned or still held); `finalReceipt`
+   * is true when it is reported with the item's final receipt, before
+   * `delivered`. Reporting reads no reaction value: the acknowledgement owner
+   * decides whether a closed item still gets one.
+   */
+  queued?(key: string, item: QueueItem, finalReceipt?: boolean): void | Promise<void>
   delivered?(key: string, item: QueueItem): void | Promise<void>
   stuckAfterMs?: number
   now?: () => number
@@ -272,7 +280,8 @@ export function createDeliveryReporting(deps: DeliveryReportingDeps) {
     if (s.items.has(seq)) s.observations.set(seq, { reason, status })
     check(key)
   }
-  function receivedItem(key: string, item: QueueItem, mode: 'live' | 'recovered' = 'live'): void {
+  /** `finalReceipt`: called from the item's final-delivery reporting, before its delivered stage. */
+  function receivedItem(key: string, item: QueueItem, mode: 'live' | 'recovered' = 'live', finalReceipt = false): void {
     if (stopped) return
     forgotten.delete(key); check(key)
     if (item.abandoned || deps.queue.item(key, item.accepted.seq)?.abandoned) return
@@ -299,7 +308,9 @@ export function createDeliveryReporting(deps: DeliveryReportingDeps) {
     // The tracker deduplicates successful stages and permits restoration/retry.
     if (recoveredQueued.has(id) && !deps.state(key).up) return
     recoveredQueued.delete(id)
-    if (item.accepted.source === 'slack' && isOpenItem(item)) protect(() => deps.queued?.(key, item))
+    // An item closed only by delivery is passed too; the acknowledgement owner
+    // decides whether it still gets its Queued Reaction.
+    if (item.accepted.source === 'slack' && (isOpenItem(item) || isClosedOnlyByDelivery(item))) protect(() => deps.queued?.(key, item, finalReceipt))
   }
   function reconcileQueued(key: string): void {
     if (stopped) return
@@ -308,7 +319,7 @@ export function createDeliveryReporting(deps: DeliveryReportingDeps) {
     // One pass when the current life becomes usable, detached from Slack and
     // delivery. Unreported intake still belongs to its normal post-ack path.
     for (const item of deps.queue.items(key)) {
-      if (received.has(`${key}:${item.accepted.seq}`) && item.accepted.source === 'slack' && isOpenItem(item)) {
+      if (received.has(`${key}:${item.accepted.seq}`) && item.accepted.source === 'slack' && (isOpenItem(item) || isClosedOnlyByDelivery(item))) {
         recoveredQueued.delete(`${key}:${item.accepted.seq}`)
         protect(() => deps.queued?.(key, item))
       }
@@ -481,7 +492,7 @@ export function createDeliveryReporting(deps: DeliveryReportingDeps) {
       if (!item.delivered || completed.has(id)) return
       deps.episodes.deliveryInputRefusals.end(key, event.seq)
       completed.add(id)
-      receivedItem(key, item)
+      receivedItem(key, item, 'live', true)
       log(MESSAGE_DELIVERED, key, identity, `at=${event.at} wait_ms=${event.waitMs}`)
       // Episodes follow the engine's reported item: they end once it is no
       // longer open, and its next waiting fact names the new target. Another
@@ -540,4 +551,16 @@ export function createDeliveryReporting(deps: DeliveryReportingDeps) {
     engineEvent: (event: DeliveryEngineEvent) => protect(() => engineEvent(event)),
     startupFindings, forget,
   }
+}
+
+/**
+ * The connection status listener that restores retained queued
+ * acknowledgements once a persona's connection is up, with its usable client:
+ * `reconcileQueued` on the reporting `reporting()` returns at that status
+ * (none yet: nothing). It retries a failed or client-less queued add,
+ * including one for an item closed only by delivery. Production composes it
+ * into the connection manager's `onStatus`; a harness uses the same listener.
+ */
+export function createQueuedRestorationListener(reporting: () => Pick<ReturnType<typeof createDeliveryReporting>, 'reconcileQueued'> | undefined): PersonaStatusListener {
+  return (key, status) => { if (status.state === 'up') reporting()?.reconcileQueued(key) }
 }

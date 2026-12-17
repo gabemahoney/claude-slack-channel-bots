@@ -1779,6 +1779,140 @@ describe('next-launch changes', () => {
     },
   )
 
+  const REACTION_SETTINGS = ['queued_ack_reaction', 'ack_reaction'] as const
+  test('reaction clauses pin own and inherited timing without a fresh conversation promise', () => {
+    for (const setting of REACTION_SETTINGS) {
+      expect(nextLaunchClause(setting, 'own')).toBe(
+        'takes effect at its next launch or the next server start, whichever comes first, instance kept',
+      )
+      expect(nextLaunchClause(setting, 'top-level')).toBe(
+        "takes effect at each one's next launch or the next server start, whichever comes first, instance kept",
+      )
+    }
+  })
+
+  test.each(REACTION_SETTINGS.flatMap((setting) => [
+    [setting, 'name to Off', 'hourglass', false],
+    [setting, 'Off to name', false, 'eyes'],
+    [setting, 'return from Off to inheritance', false, undefined],
+    [setting, 'return from name to inheritance', 'hourglass', undefined],
+    [setting, 'name preserved as written', 'eyes', ' eyes '],
+  ] as const))('%s: %s is an own change with no lifecycle or template inputs', (setting, _label, beforeValue, afterValue) => {
+    const before = edited(c => { entry(c, 'bravo')[setting] = beforeValue })
+    const after = edited(c => { entry(c, 'bravo')[setting] = afterValue })
+    const { plan, lines } = previewBetween(before, after, facts({
+      configDirProblem: () => { throw new Error('reaction-only changes must not check config directories') },
+    }))
+    expect(plan).toEqual(planWith({
+      nextLaunch: [{ ...ref('bravo', 1), own: [setting], inherited: [] }],
+      unchanged: [ref('alpha', 0), ref('charlie', 2)],
+    }))
+    expect(lines).toEqual([header({ inPlace: 1 }), `persona "bravo" (key=bravo): ${ownNextLaunchEffect([setting])}.`])
+    expect(applyStepInputs(plan, before, after)).toEqual({
+      previous: before, applied: after,
+      removed: [], added: [], destructiveOld: [], destructiveNew: [], inPlace: [],
+      credentials: [], credentialsBroken: [], refused: [],
+    })
+  })
+
+  test.each([...REACTION_SETTINGS])('%s: ownership alone makes no effective change in either direction', (setting) => {
+    const inherited = applied()
+    const own = edited(c => { entry(c, 'bravo')[setting] = inherited[setting] })
+    for (const [before, after] of [[inherited, own], [own, inherited]] as const) {
+      const { plan, lines } = previewBetween(before, after)
+      expect(plan).toEqual(planWith({ unchanged: baseRefs(), noEffectiveChange: true }))
+      expect(lines).toEqual([NO_EFFECT_LINE])
+    }
+  })
+
+  test.each([...REACTION_SETTINGS])('%s: inherited classification follows Effective values even for a newly own value', (setting) => {
+    const before = edited(c => {
+      c[setting] = 'old'
+      entry(c, 'bravo')[setting] = false
+      entry(c, 'charlie')[setting] = 'fixed'
+    })
+    const after = edited(c => {
+      c[setting] = 'new'
+      entry(c, 'alpha')[setting] = 'new'
+      entry(c, 'bravo')[setting] = 'new'
+      entry(c, 'charlie')[setting] = 'fixed'
+    })
+    expect(after.personas[0]!.own_settings[setting]).toBe(true)
+    const { plan, lines } = previewBetween(before, after)
+    expect(plan).toEqual(planWith({
+      nextLaunch: [
+        { ...ref('alpha', 0), own: [], inherited: [setting] },
+        { ...ref('bravo', 1), own: [setting], inherited: [] },
+      ],
+      unchanged: [ref('charlie', 2)],
+      settings: [{ name: setting, inheritedBy: [ref('alpha', 0)] }],
+    }))
+    expect(lines).toEqual([
+      header({ inPlace: 1, settings: 1 }),
+      `persona "bravo" (key=bravo): ${ownNextLaunchEffect([setting])}.`,
+      `server-wide setting ${setting} changed: inherited by "alpha" (key=alpha); ${nextLaunchClause(setting, 'top-level')}.`,
+    ])
+    expect(applyStepInputs(plan, before, after)).toEqual({
+      previous: before, applied: after,
+      removed: [], added: [], destructiveOld: [], destructiveNew: [], inPlace: [],
+      credentials: [], credentialsBroken: [], refused: [],
+    })
+  })
+
+  test('both reactions keep separate inherited lines and one ordered own clause with correct counts', () => {
+    const before = edited(c => {
+      entry(c, 'bravo').queued_ack_reaction = false
+      entry(c, 'bravo').ack_reaction = false
+    })
+    const after = edited(c => {
+      c.ack_reaction = 'eyes'
+      c.queued_ack_reaction = 'hourglass'
+      entry(c, 'bravo').ack_reaction = 'wave'
+      entry(c, 'bravo').queued_ack_reaction = 'wave'
+    })
+    const { plan, lines } = previewBetween(before, after)
+    const keys = ['queued_ack_reaction', 'ack_reaction'] as const
+    expect(plan).toEqual(planWith({
+      nextLaunch: [
+        { ...ref('alpha', 0), own: [], inherited: [...keys] },
+        { ...ref('bravo', 1), own: [...keys], inherited: [] },
+        { ...ref('charlie', 2), own: [], inherited: [...keys] },
+      ],
+      settings: keys.map(name => ({ name, inheritedBy: [ref('alpha', 0), ref('charlie', 2)] })),
+    }))
+    expect(lines).toEqual([
+      header({ inPlace: 1, settings: 2 }),
+      `persona "bravo" (key=bravo): ${ownNextLaunchEffect([...keys])}.`,
+      ...keys.map(setting => `server-wide setting ${setting} changed: inherited by "alpha" (key=alpha), "charlie" (key=charlie); ${nextLaunchClause(setting, 'top-level')}.`),
+    ])
+  })
+
+  test.each([...REACTION_SETTINGS])('%s: added and destructive identity changes take precedence over next-launch changes', (setting) => {
+    const work = join(root, 'new-work')
+    const { plan, lines } = preview(edited(c => {
+      c[setting] = 'hourglass'
+      entry(c, 'bravo').working_directory = work
+      entry(c, 'bravo')[setting] = false
+      c.personas.push(persona('delta', 'C0D0001', { [setting]: false }))
+    }))
+    const destructive = bravoDestructive(['working_directory'], { working_directory: work })
+    expect(plan).toEqual(planWith({
+      added: [{ ...ref('delta', 3), cannotComeUp: [] }],
+      destructive: [destructive],
+      nextLaunch: [
+        { ...ref('alpha', 0), own: [], inherited: [setting] },
+        { ...ref('charlie', 2), own: [], inherited: [setting] },
+      ],
+      settings: [{ name: setting, inheritedBy: [ref('alpha', 0), ref('charlie', 2)] }],
+    }))
+    expect(lines).toEqual([
+      header({ added: 1, destructive: 1, settings: 1 }),
+      destructiveLine(destructive),
+      'persona "delta" (key=delta) is added: it will be brought up and launched.',
+      `server-wide setting ${setting} changed: inherited by "alpha" (key=alpha), "charlie" (key=charlie); ${nextLaunchClause(setting, 'top-level')}.`,
+    ])
+  })
+
   test('a persona that left the old default for a value of its own is marked own, not an inheritor', () => {
     const { plan, lines } = preview(
       edited((c) => {

@@ -7,13 +7,13 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
 import type { GetResult } from 'agent-director'
 import { _resetAckTracker, createQueuedAckCallback, createDeliveryAckCallback, consumeAck } from '../../src/ack-tracker.ts'
 import { DEFAULT_REPLY_CHUNK_LIMIT, DEFAULT_REPLY_CHUNK_MODE, type ReplySettings } from '../../src/config.ts'
-import { createDeliveryReporting, type DeliveryReportingDeps } from '../../src/delivery-notices.ts'
+import { createDeliveryReporting, createQueuedRestorationListener, type DeliveryReportingDeps } from '../../src/delivery-notices.ts'
 import { createOriginalConversationPoster } from '../../src/notice-correction.ts'
 import { createDeliveryPreparation } from '../../src/delivery-intake.ts'
 import type { QueueItem, ReplyReminderQueue } from '../../src/delivery-queue.ts'
 import { createPersonaEventRouter } from '../../src/persona-event-router.ts'
 import { createPersonaRouting } from '../../src/persona-routing.ts'
-import { _resetReactionsInForce, reactionsInForceOf, recordReactionsInForce, type ReactionsInForce } from '../../src/reactions-in-force.ts'
+import { _resetReactionsInForce, reactionsInForceOf, recordReactionsInForce, type ReactionsInForce } from '../../src/persona-reactions.ts'
 import { createSessionServer, registerSession, unregisterSession, type SessionEntry } from '../../src/registry.ts'
 import { createReplyReminders } from '../../src/reply-reminder.ts'
 import { assertNoLeak, LEAK_SENTINEL } from './credentials.ts'
@@ -24,7 +24,7 @@ import { observedMembership } from './persona-routing-harness.ts'
 import { createChannelDeliveryStore } from '../../src/channel-delivery.ts'
 import { asWebClient, makeChannelMessage, makeDeferredWebApiCall, type DeferredWebApiCall, type StubWebClient } from './slack-stub.ts'
 
-type AckCallback = (key: string, item: QueueItem) => Promise<void>
+type AckCallback = (key: string, item: QueueItem, finalReceipt?: boolean) => Promise<void>
 export type Reactions = Partial<ReactionsInForce>
 export interface QueuedAckOptions {
   onReplyCall?: (key: string) => void | Promise<void>
@@ -117,11 +117,14 @@ export async function makeQueuedAckHarness(options: QueuedAckOptions = {}) {
   const clientFor = (key: string) => clientOverrides.get(key) ?? n.h.stub(key).web
   const unavailableClients = new Set<string>()
   const ackClientFor = (key: string) => unavailableClients.has(key) ? undefined : clientFor(key)
-  const queued = createQueuedAckCallback({ getReaction: key => inForce(key)?.queued_ack_reaction, clientFor: ackClientFor, queue: e.queue })
-  const delivered = createDeliveryAckCallback({ getReaction: key => inForce(key)?.ack_reaction, clientFor: ackClientFor, queue: e.queue })
+  const reports: Array<{ stage: 'queued' | 'delivered'; key: string; seq: number; finalReceipt?: boolean }> = []
+  const queued = createQueuedAckCallback({ reactionsInForce: inForce, clientFor: ackClientFor, queue: e.queue })
+  const delivered = createDeliveryAckCallback({ reactionsInForce: inForce, clientFor: ackClientFor, queue: e.queue })
   function watch(callback: AckCallback): AckCallback {
-    return (key, item) => {
-      const work = callback(key, item)
+    return (key, item, finalReceipt) => {
+      const stage = callback === queued ? 'queued' : 'delivered'
+      reports.push({ stage, key, seq: item.accepted.seq, ...(stage === 'queued' ? { finalReceipt: finalReceipt === true } : {}) })
+      const work = callback(key, item, finalReceipt)
       pending.add(work)
       void work.finally(() => pending.delete(work)).catch(() => {})
       return work
@@ -136,7 +139,9 @@ export async function makeQueuedAckHarness(options: QueuedAckOptions = {}) {
     queued: queuedStage, delivered: watch(delivered), now: e.clock.now,
   }
   reporting = createDeliveryReporting(deps)
+  const restoreQueued = createQueuedRestorationListener(() => reporting)
   const routing = createPersonaRouting({
+    reactionsInForce: inForce,
     getChannelDelivery: () => choices, membership,
     getPersonaConfig: () => n.config, getBotIdentity: () => ({ botUserId: 'U0BOT001', botId: 'B0BOT001' }),
     queue: e.queue, prepare: e.preparation.prepare, onReceived: (key, item) => reporting!.received(key, item),
@@ -164,7 +169,11 @@ export async function makeQueuedAckHarness(options: QueuedAckOptions = {}) {
     get reporting() { return reporting! },
     get envelopeAcks() { return envelopeAcks },
     /** The real queued-stage callback reporting calls, for a stage that runs late. */
-    queuedStage,
+    queuedStage, reports,
+    async up(key: string) {
+      restoreQueued(key, { state: 'up', identity: { botUserId: 'U0BOT001', botId: 'B0BOT001' } })
+      await e.clock.flush()
+    },
     stub: (key = 'alpha') => n.h.stub(key),
     /** Persona `key`'s Reactions In Force now. */
     inForce: (key = 'alpha') => inForce(key)!,
@@ -205,13 +214,13 @@ export async function makeQueuedAckHarness(options: QueuedAckOptions = {}) {
       await e.clock.flush()
     },
     replyReminderItems: (key = 'alpha') => (e.queue as ReplyReminderQueue).replyReminderItems(key),
-    async restartServer(recoverFirst = true) {
+    async restartServer(recoverFirst = true, beforeReopen?: (stateDir: string) => void) {
       await Promise.allSettled([...pending])
       _resetAckTracker()
       startReactions()
       reporting = createDeliveryReporting(deps)
       // Reopen the actual journal and rebuild the engine; Slack state survives.
-      await e.restartServer()
+      await e.restartServer(beforeReopen)
       if (recoverFirst) await h.recover()
       await e.clock.flush()
     },
@@ -248,7 +257,7 @@ export async function makeQueuedAckHarness(options: QueuedAckOptions = {}) {
     if (!client) {
       const server = createSessionServer(entries.get(key)!, {
         getChannelDelivery: () => choices,
-        assertSendable: () => {}, getReplySettings: () => settings,
+        assertSendable: () => {}, getReplySettings: () => settings, reactionsInForce: inForce,
         getPersona: personaKey => n.config.personas.find(p => p.key === personaKey),
         clientFor: personaKey => asWebClient(clientFor(personaKey)),
         resolveUserName: async (_key, user) => user, inboxDir: e.root,

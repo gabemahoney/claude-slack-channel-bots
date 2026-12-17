@@ -19,7 +19,7 @@ import { buildTagParts, NAME_LOOKUP_TIMEOUT_MS, tagByteLength, type TagMessage }
 import { makeEngineHarness, type EngineHarness } from './test-helpers/delivery-engine.ts'
 import { acceptedRecord, heldSlackInput, makeQueue, memoryHold, injectedInput, queuePath, reactionInput, seedQueue, slackInput } from './test-helpers/delivery-queue.ts'
 import { THREAD_ROOTS } from './test-helpers/thread-memory.ts'
-import { makeMultiPersonaConfig } from './test-helpers/persona-config.ts'
+import { personaInputOf, makeMultiPersonaConfig } from './test-helpers/persona-config.ts'
 import { asWebClient, makeChannelMessage, makeDeferredWebApiCall, makeStubSlack, type DeferredWebApiCall, type SettledWebApiOutcome, type StubSlack } from './test-helpers/slack-stub.ts'
 import { assertNoLeak, LEAK_SENTINEL, sentinelInMessage, writtenFile } from './test-helpers/credentials.ts'
 import { makeSharedAuthority } from './test-helpers/shared-channels.ts'
@@ -348,7 +348,7 @@ test.each(['slack-post-ack', 'injected', 'startup-accepted-only'] as const)('%s 
   if (source === 'slack-post-ack') {
     const config = makeMultiPersonaConfig([{ name: 'alpha', key: 'alpha' }], h.root)
     const choices = createChannelDeliveryStore(makeSharedAuthority(h.root, { ...config,
-      personas: config.personas.map(({ key, index, own_settings, agentStatus, refusal, ...persona }) => persona),
+      personas: config.personas.map(personaInputOf),
     }))
     const routing = createPersonaRouting({
       getChannelDelivery: () => choices, membership: observedMembership({ alpha: ['C0TEST001'] }),

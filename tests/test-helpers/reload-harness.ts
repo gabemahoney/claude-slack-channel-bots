@@ -9,7 +9,7 @@ import { createDeliveryQueue, type AcceptedInput, type QueueAcceptResult, type Q
 import { createDeliveryPreparation } from '../../src/delivery-intake.ts'
 import { createMemoryHoldResolver, type MemoryHoldResolver, type MemoryHoldEvent, type MemoryHoldMode } from '../../src/memory-holds.ts'
 import { createPostHoldResolver, type PostHoldResolver, type PostHoldEvent, type StoredPostHold } from '../../src/post-holds.ts'
-import { createDeliveryReporting } from '../../src/delivery-notices.ts'
+import { createDeliveryReporting, createQueuedRestorationListener } from '../../src/delivery-notices.ts'
 import { createOriginalConversationPoster } from '../../src/notice-correction.ts'
 import { setDeliveryLifecycle, _resetConfiguredPersonaQuery, _resetFindMissingMemo, _resetInFlightLaunches, _resetInvalidFlagsHold, _resetLiveRowSequenceRegistry, _resetOldLifeHolds, _resetOldLifeWaitBindings, _resetRetiredKeyStore, _resetSpawnHomeDir, _setSpawnHomeDir, buildLiveRowSequenceDeps, checkLaunchConfigDir, createOldLifeHoldEndRetry, forgetOldLifeWaits, isLiveRowSequenceRunning, isOwnRowOldLifeHeld, oldLifeHeldDirectory, personaRetryBlockCause, killPersonaInstanceForTeardown, launchSession, oldLifeHoldStep, personaConfigDirLabelValue, setConfigDirUnresolvableHook, setConfiguredPersonaQuery, setConflictLatch, setInvalidFlagsHold, setLiveRowSequenceRegistry, setOldLifeHolds, setOldLifeWaitBindings, setRetiredKeyStore, setSessionNotifier, SPAWN_ACTION_FRESH_RETIRED, spawnForPersona, startLiveRowSequence, stopLiveRowSequence, waitsOnKillFailedHold, whenLaunchSettled, type SpawnPersonaResult, setSystemPromptPreparer, setDeliveryPersonaLookup, setPersonaEligibilityQuery } from '../../src/session-manager.ts'
 import { createThreadMemory, type ThreadMemory, type ThreadMemoryEvent, type ThreadMemoryOptions } from '../../src/thread-memory.ts'
@@ -86,7 +86,7 @@ import type { JSONRPCResponse, JSONRPCError } from '@modelcontextprotocol/sdk/ty
 import { type MakeTemplateParams, type SendKeysParams, type SpawnParams } from 'agent-director'
 
 import { _resetAckTracker, consumeAck, createDeliveryAckCallback, createQueuedAckCallback, forgetPersonaAcks } from '../../src/ack-tracker.ts'
-import { _resetReactionsInForce, forgetReactionsInForce, reactionsInForceOf, recordReactionsInForce } from '../../src/reactions-in-force.ts'
+import { _resetReactionsInForce, forgetReactionsInForce, reactionsInForceOf, recordReactionsInForce } from '../../src/persona-reactions.ts'
 import { resetClientForTests, setClientForTests } from '../../src/agent-director-client.ts'
 import { createLaunchPromptPreparer, operatorPromptFileProblem } from '../../src/bot-system-prompt.ts'
 import { bindConflictNotice, createConflictLatch, type ConflictLatch } from '../../src/conflict-latch.ts'
@@ -178,6 +178,7 @@ import {
   makeStubCallLog,
   makeStubClient,
   SAMPLE_LAUNCH_START_DEFAULT,
+  type CannedGetResult,
   type FindMissingHold,
   type SpawnHold,
   type StubCallLog,
@@ -547,7 +548,9 @@ function errorName(err: unknown): string {
  * row: no CSCB path deletes one, so a torn-down persona's
  * row is kept, `ended`. `get` answers it and `status` its state (a `working`
  * row answers `waiting`, its turn over), a `pending` row's with its launch
- * start. `h.seedRow` sets or changes it.
+ * start; in a delivery run (`opts.delivery`), `get` also answers the row's
+ * life's session and transcript (`h.conversationOf`). `h.seedRow` sets or
+ * changes it.
  */
 export interface AgentDirectorRow {
   readonly state: string
@@ -600,6 +603,25 @@ interface TableRow {
   transcriptPath?: string
   labels: Record<string, string>
   launchStartedAt?: string
+}
+
+/**
+ * A persona's instance life as a delivery run's agent-director clients answer
+ * it (`h.conversationOf`): the same for its launch and delivery clients, kept
+ * across server runs; a spawn starts a new one.
+ */
+export interface AgentDirectorConversation {
+  /** The life's `session_id`: never empty, and a new life's differs. */
+  readonly sessionId: string
+  /** The life's transcript (`jsonl_path`): written once, when the life is first read, then only appended to. */
+  readonly transcript: string
+}
+
+/** One instance life the harness simulates: its conversation, and what its input box holds. */
+interface InstanceLife {
+  readonly session: string
+  readonly path: string
+  box: string
 }
 
 /**
@@ -1040,6 +1062,26 @@ export interface ReloadRunOptions {
    */
   delivery?: boolean
   /**
+   * With `delivery`: server.ts's delivery reporting (`createDeliveryReporting`)
+   * over the run's queue, episodes, notifier and clients, with both
+   * acknowledgement stages as `main()` builds them
+   * (`createQueuedAckCallback` and `createDeliveryAckCallback` over the run's
+   * `reactionsInForceFor`, `clientFor` and queue), and routed as `main()`
+   * routes it: the routing's and the preparation's receipts (`onReceived`),
+   * every queue event, every engine event (`item-delivered` reports the final
+   * receipt and the delivered stage), a teardown's `stopDelivery` (`forget`)
+   * and the run's stop (`stop`). So each stage's reaction is a real
+   * `reactions.add`/`reactions.remove` call on the persona's own Slack stub.
+   * Off by default. Thread Memory and `ackReactions` also enable reporting
+   * for queue events, routing receipts and the connection listener. Only
+   * `deliveryReporting` forwards engine events and preparation receipts.
+   * In every run with reporting, server.ts's `up` listener
+   * (`createQueuedRestorationListener`) is the only path that restores
+   * retained queued feedback, as in production (never a session's
+   * registration).
+   */
+  deliveryReporting?: boolean
+  /**
    * Bind the real lifecycle composition (`run.composition`, see
    * `RealLifecycleComposition`) behind the recorder's `teardown`,
    * `updateInPlace`, `reconnectCredentials` and `bringUp` (a recovery
@@ -1158,9 +1200,12 @@ export type ReloadRetryTimersView = Pick<UnavailableRetryController, 'view' | 'i
  * and delivery lifecycle, as server.ts binds them. Their agent-director
  * client is an isolated stub over the harness's row table, as production's
  * delivery client is its own: `get` answers the row with its life's session
- * and transcript (each spawn starts a new life, a resume keeps it), and a
- * `send-keys` Enter writes the typed text to that transcript as the agent's
- * prompt, followed by its reply: the exact receipt the engine waits for.
+ * and transcript (each spawn starts a new life, a resume keeps it), as the
+ * run's launch client's `get` does, and a `send-keys` Enter writes the typed
+ * text to that transcript as the agent's prompt, followed by its reply: the
+ * exact receipt the engine waits for. Lives are the harness's, not the run's
+ * (`h.conversationOf`): a later run's clients answer an earlier run's life's
+ * same session and append to its transcript, as after a server restart.
  */
 export interface ReloadDeliveryDriver {
   /** The text of every send of the persona's instance's input box (`send-keys` with `no_enter`), in order. */
@@ -1173,7 +1218,7 @@ export interface ReloadDeliveryDriver {
   readonly errors: readonly unknown[]
   /** Whether the run's preparation owns the persona's item `seq` now (what the engine's `prepare` guard reads). */
   owns(name: string, seq: number): boolean
-  /** The transcript of each of the persona's instance lives, oldest first. */
+  /** The transcript of each of the persona's instance lives that any delivery run of the harness read, oldest first. */
   transcripts(name: string): string[]
   /**
    * Move `run.clock` in half-poll steps, ticking each running engine, until
@@ -1405,8 +1450,9 @@ export interface ReloadRun {
   /** The persona keys of the controller's applied configuration now, in order; undefined before the start applied. */
   appliedKeys(): string[] | undefined
   /**
-   * `controller.resolveStart()`, keeping the outcome as `outcome`; an applied
-   * start records each persona's Reactions In Force from it, as `main()` does.
+   * `controller.resolveStart()`, keeping the outcome as `outcome`. An applied
+   * start records every persona's Reactions In Force from its configuration
+   * first, as main() does right after its resolution, then starts the queue.
    */
   resolveStart(): ReloadStartOutcome
   /** `controller.startDetection()`: whether it armed the tick on `run.ticks`. */
@@ -1681,6 +1727,13 @@ export interface ReloadHarness {
   ): AgentDirectorRow
   /** The persona's row in the row table now; undefined when it has none. */
   rowOf(name: string): AgentDirectorRow | undefined
+  /**
+   * The conversation of the persona's row's life now, as every delivery run's
+   * agent-director clients answer it (`opts.delivery`; see
+   * `AgentDirectorConversation`); undefined when it has no row, or no delivery
+   * run has read its row since its spawn.
+   */
+  conversationOf(name: string): AgentDirectorConversation | undefined
   /** `reloadFilePaths(<dir>/config.json)`. */
   readonly paths: ReloadFilePaths
   /** The retired-key record's path, `retiredKeysPath(stateDir)`. */
@@ -1977,6 +2030,49 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
 
   /** The agent-director row table, by instance ID: shared by every run (see `AgentDirectorRow`). */
   const rows = new Map<string, TableRow>()
+  /**
+   * Each instance life a delivery run read, by the row a spawn made (a resume
+   * keeps the row, a spawn makes a new one): shared by every run, as
+   * agent-director's row and the agent's transcript outlive a server restart.
+   * So a later run's clients answer the same life's session and append to its
+   * transcript, and only a new life writes a new one.
+   */
+  const lives = new WeakMap<TableRow, InstanceLife>()
+  /** Every life's transcript by instance ID, oldest first: shared by every run. */
+  const transcripts = new Map<string, string[]>()
+  /** Use the seeded Conversation on first read. Only a generated transcript needs an initial ended turn. */
+  function lifeOf(id: string, row: TableRow): InstanceLife {
+    let life = lives.get(row)
+    if (life === undefined) {
+      const paths = transcripts.get(id) ?? []
+      transcripts.set(id, paths)
+      const path = row.transcriptPath ?? join(root, 'transcripts', `${id}-life-${paths.length + 1}.jsonl`)
+      mkdirSync(dirname(path), { recursive: true })
+      if (row.transcriptPath === undefined) writeTranscript(path, endedTurn())
+      paths.push(path)
+      life = { session: row.sessionId ?? `${id}-session-${paths.length}`, path, box: '' }
+      lives.set(row, life)
+    }
+    return life
+  }
+  /** Both clients read the same row. A delivery run also supplies a life for unseeded fields. */
+  function rowGetResult(id: string, row: TableRow, delivery: boolean): CannedGetResult {
+    const life = delivery ? lifeOf(id, row) : undefined
+    const session = life?.session ?? row.sessionId
+    const transcript = life?.path ?? row.transcriptPath
+    const result = cannedGetResult({
+      instance_id: id,
+      state: row.state,
+      cwd: row.cwd,
+      agent: row.agent,
+      labels: { ...row.labels },
+      ...launchStartOf(row),
+      ...(session === undefined ? {} : { session_id: session }),
+      ...(transcript === undefined ? {} : { jsonl_path: transcript }),
+    })
+    if (life) result.transcript_status = 'present'
+    return result
+  }
   /** A realLaunch run installed the session manager's module seams: reset them at cleanup. */
   let launchSeamsInstalled = false
   /**
@@ -2098,10 +2194,17 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
     if (runsStoppedBeforeWrite.size > 0) {
       throw new Error('reload-harness: a run reached its stopBeforeWrite stop point; await run.stop() before building the next run')
     }
+    // A new server process keeps no Reactions In Force until its start
+    // resolves (`run.resolveStart()` records them, as main() does).
+    _resetReactionsInForce()
     const dryRun = runOpts.dryRun ?? false
     if (dryRun) process.env['SLACK_DRY_RUN'] = '1'
     else delete process.env['SLACK_DRY_RUN']
     const realLaunch = runOpts.realLaunch === true
+    const reportsDelivery = runOpts.deliveryReporting === true
+    if (reportsDelivery && runOpts.delivery !== true) {
+      throw new Error("reload-harness: opts.deliveryReporting needs opts.delivery (the delivered stage follows the engines' final receipts)")
+    }
     const realLifecycle = runOpts.realLifecycle === true || realLaunch || runOpts.threadMemory !== undefined || runOpts.sharedStateReports === true
     // With the real composition, one serializer shared by the manager, the
     // bring-up controller and the lifecycle, as server.ts shares its one.
@@ -2270,9 +2373,12 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
     const invalidFlagsHold = createInvalidFlagsHold({ log })
     bindInvalidFlagsHoldSetReaction(invalidFlagsHold, { stopRetryTimer: () => {}, episodes, log })
     // server.ts's getReplySettings: config.ts's replySettingsOf over
-    // `personaConfig` at call time, so after an apply the start's values
-    // (configInEffect). No ack reaction unless the start's config sets one.
+    // `personaConfig` at call time, so after an apply the start's chunking
+    // (configInEffect). Reactions come from `reactionsInForceFor`.
     const getReplySettings = (): ReplySettings => replySettingsOf(serverConfig())
+    // server.ts's reactionsInForceFor: the persona's recorded Reactions In
+    // Force, else the applied persona's own Effective pair, at call time.
+    const reactionsInForceFor = (key: string) => reactionsInForceOf(key, getAppliedPersona(key))
     const queueEvents: QueueEvent[] = []
     // Only opted-in runs arm queue maintenance. Its real interval callback is
     // driven by the run's fake clock, never a wall-clock timer.
@@ -2439,21 +2545,19 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
     let unsubscribeThreadMemory: (() => void) | undefined
     /** With `opts.ackReactions`: every acknowledgement stage started and not yet settled (`run.acksSettled`). */
     const ackWork = new Set<Promise<void>>()
-    const watchAck = (stage: (key: string, item: QueueItem) => Promise<void>) => (key: string, item: QueueItem): Promise<void> => {
-      const work = stage(key, item)
+    const watchAck = (stage: (key: string, item: QueueItem, finalReceipt?: boolean) => Promise<void>) => (key: string, item: QueueItem, finalReceipt?: boolean): Promise<void> => {
+      const work = stage(key, item, finalReceipt)
       ackWork.add(work)
       void work.finally(() => ackWork.delete(work)).catch(() => undefined)
       return work
     }
-    // As server.ts's stageReactionOf: the persona's Reaction In Force for the stage, read at call time.
-    const stageReactionOf = (key: string, stage: 'queued_ack_reaction' | 'ack_reaction') => reactionsInForceOf(key, getAppliedPersona(key))?.[stage]
-    const reporting = threadMemory === undefined && !runOpts.ackReactions ? undefined : createDeliveryReporting({
+    const reporting = threadMemory === undefined && !runOpts.ackReactions && !reportsDelivery ? undefined : createDeliveryReporting({
       queue, episodes, persona: getAppliedPersona,
       postOriginalNotice: createOriginalConversationPoster({ clientFor, ownPosts }),
       state: key => ({ up: !stopped && isPersonaUp(key) }), log,
       notify: (key, text) => noticeStack.notifier.notify(key, text), now: connections.clock.now,
-      queued: watchAck(createQueuedAckCallback({ queue, clientFor, getReaction: key => stageReactionOf(key, 'queued_ack_reaction') })),
-      ...(runOpts.ackReactions ? { delivered: watchAck(createDeliveryAckCallback({ queue, clientFor, getReaction: key => stageReactionOf(key, 'ack_reaction') })) } : {}),
+      queued: watchAck(createQueuedAckCallback({ reactionsInForce: reactionsInForceFor, clientFor, queue })),
+      delivered: watchAck(createDeliveryAckCallback({ reactionsInForce: reactionsInForceFor, clientFor, queue })),
     })
     // As main builds it: its lookup bounds, retries and an injected item's
     // zero-delay preparation on the run's fake clock, its reaction lines in
@@ -2473,6 +2577,8 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
       },
       onPending: (key) => engines?.wake(key),
       lookupTimeoutMs: runOpts.lookupTimeoutMs,
+      // As main binds it, with `opts.deliveryReporting` only.
+      ...(reportsDelivery ? { onReceived: (key: string, item: QueueItem) => reporting?.received(key, item) } : {}),
     })
     const memoryHoldEvents: MemoryHoldEvent[] = []
     const heldReleases: Array<{ key: string; seq: number; mode: MemoryHoldMode }> = []
@@ -2538,6 +2644,7 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
         request: key => membership?.request(key),
       },
       getPersonaConfig: appliedConfig,
+      reactionsInForce: reactionsInForceFor,
       getBotIdentity: identityFor,
       queue,
       prepare: preparation.prepare,
@@ -2615,8 +2722,10 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
       (key, status) => membershipStatus?.(key, status),
       createPersonaUpFlushListener(noticeStack.notifier, key => getAppliedPersona(key) !== undefined),
       (key, status) => bringUps.onConnectionStatus(key, status),
+      // server.ts's own listener, in its place: an `up` restores retained
+      // queued feedback with the usable client (nothing without reporting).
+      createQueuedRestorationListener(() => reporting),
       (key, status) => { if (status.state === 'up' && memoryWorkAllowed(key)) ownPostLookups?.kick(key) },
-      (key, status) => { if (status.state === 'up') reporting?.reconcileQueued(key) },
     )
 
     /**
@@ -2681,9 +2790,10 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
     let sequences: LiveRowSequenceRegistry | undefined
     const delivery = runOpts.delivery === true ? buildDelivery() : undefined
 
-    /** As main's `stopDelivery`: the key's engine and delivery lifecycle stop (nothing without `opts.delivery`). */
+    /** As main's `stopDelivery`: the key's engine, reporting (`opts.deliveryReporting`) and delivery lifecycle stop (nothing without `opts.delivery`). */
     async function stopDeliveryOf(key: string): Promise<void> {
       const stopping = engines?.forget(key)
+      if (reportsDelivery) reporting?.forget(key)
       deliveryLifecycle?.forget(key)
       await stopping
     }
@@ -2694,39 +2804,12 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
       const events: DeliveryEngineEvent[] = []
       const errors: unknown[] = []
       const keyCalls: Array<{ id: string; params: SendKeysParams }> = []
-      const transcripts = new Map<string, string[]>()
-      /** Each instance life's session and transcript, by the row a spawn made, and what its input box holds. */
-      const lives = new WeakMap<TableRow, { session: string; path: string; box: string }>()
-      function lifeOf(id: string, row: TableRow): { session: string; path: string; box: string } {
-        let life = lives.get(row)
-        if (life === undefined) {
-          const paths = transcripts.get(id) ?? []
-          transcripts.set(id, paths)
-          const path = row.transcriptPath ?? join(root, 'transcripts', `${id}-life-${paths.length + 1}.jsonl`)
-          mkdirSync(dirname(path), { recursive: true })
-          if (row.transcriptPath === undefined) writeTranscript(path, endedTurn())
-          paths.push(path)
-          life = { session: row.sessionId ?? `${id}-session-${paths.length}`, path, box: '' }
-          lives.set(row, life)
-        }
-        return life
-      }
+      // Each life (`lives`) is the harness's: this run's clients answer, and append to, what an earlier run's left.
       const client = makeStubClient({
         getFn: (params) => {
           const row = rows.get(params.instance_id)
           if (row === undefined) return errSpawnNotFound()
-          const life = lifeOf(params.instance_id, row)
-          const result = cannedGetResult({
-            instance_id: params.instance_id,
-            state: row.state,
-            cwd: row.cwd,
-            labels: { ...row.labels },
-            ...launchStartOf(row),
-            session_id: life.session,
-            jsonl_path: life.path,
-          })
-          result.transcript_status = 'present'
-          return result
+          return rowGetResult(params.instance_id, row, true)
         },
         sendKeysFn: (params) => {
           keyCalls.push({ id: params.instance_id, params: { ...params } })
@@ -2767,7 +2850,11 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
         isRestartPendingOrActive: () => false,
         scheduleRestart: (key) => void errors.push(new Error(`reload-harness: delivery asked to restart ${key}`)),
         reconnect: async (key) => void errors.push(new Error(`reload-harness: delivery asked to reconnect ${key}`)),
-        onEvent: (event) => void events.push(event),
+        // As main's `deliveryEngineEvents.emit`, with `opts.deliveryReporting`: reporting sees each event.
+        onEvent: (event) => {
+          events.push(event)
+          if (reportsDelivery) reporting?.engineEvent(event)
+        },
         onError: (_key, error) => void errors.push(error),
       })
       engines = built
@@ -2923,16 +3010,7 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
           return tracked({ verb: 'get', id }, async () => {
             agentDirector.getCalls.push(params)
             const row = rowFor(id)
-            return cannedGetResult({
-              instance_id: id,
-              state: row.state,
-              cwd: row.cwd,
-              agent: row.agent,
-              labels: { ...row.labels },
-              ...launchStartOf(row),
-              ...(row.sessionId === undefined ? {} : { session_id: row.sessionId }),
-              ...(row.transcriptPath === undefined ? {} : { jsonl_path: row.transcriptPath }),
-            })
+            return rowGetResult(id, row, runOpts.delivery === true)
           })
         },
         status(params: Parameters<typeof stub.status>[0]) {
@@ -3650,6 +3728,7 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
       },
       getReplySettings,
       getPersona: getAppliedPersona,
+      reactionsInForce: reactionsInForceFor,
       clientFor,
       inboxDir: join(root, 'inbox'),
       resolveUserName,
@@ -3682,9 +3761,9 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
         notificationsByKey.set(key, captured)
       }
       const cwd = getAppliedPersona(key)?.working_directory ?? join(root, 'sessions', key)
-      const session = registerSession(cwd, key, makeTransport(`mcp-${key}-${++sessionSeq}`), makeSessionServer(captured), controller.sharedChannels()?.incarnation(key))
-      reporting?.reconcileQueued(key)
-      return session
+      // No feedback restoration here: as in production, only the connection's
+      // `up` listener (`createQueuedRestorationListener`) restores it.
+      return registerSession(cwd, key, makeTransport(`mcp-${key}-${++sessionSeq}`), makeSessionServer(captured), controller.sharedChannels()?.incarnation(key))
     }
 
     /**
@@ -3894,6 +3973,9 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
         outcome = controller.resolveStart()
         if (outcome.kind === 'applied') {
           startConfig = outcome.config
+          // As main() records them: every persona's Reactions In Force from
+          // the start configuration's Effective values, right after the start
+          // resolves, before queue replay, any callback or any Launch Call.
           for (const persona of outcome.config.personas) recordReactionsInForce(persona)
           threadMemory?.readAtStart()
           void (threadMemory ? threadMemorySeal!.loadAtStart(threadMemory.journalFacts()).then(() => queue.start()) : queue.start()).then(queueRecovery.resolve, queueRecovery.reject)
@@ -4073,6 +4155,8 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
       sharedStateReporting?.stop()
       unsubscribeSharedStateReporting?.()
       if (threadMemory || runOpts.sharedStateReports) episodes.close()
+      // As main's shutdown, with `opts.deliveryReporting`: no stage or notice after it.
+      if (reportsDelivery) reporting?.stop()
       memoryHolds?.stop()
       postHolds?.stop()
       unsubscribePostHolds?.()
@@ -4318,6 +4402,11 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
       }
       const { launch_started_at: launchStartedAt } = launchStartOf(row)
       return launchStartedAt === undefined ? read : { ...read, launchStartedAt }
+    },
+    conversationOf(name) {
+      const row = rows.get(personaInstanceId(personaKey(name)))
+      const life = row === undefined ? undefined : lives.get(row)
+      return life === undefined ? undefined : { sessionId: life.session, transcript: life.path }
     },
     paths,
     reviewLines() {
@@ -4636,7 +4725,7 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
           _resetRegistry()
           _resetAckTracker()
         }
-        // A start and a real Launch Call record the persona's Reactions In Force.
+        // Every run's start records them, launch seams or not.
         _resetReactionsInForce()
         rmSync(root, { recursive: true, force: true })
       }

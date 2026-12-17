@@ -82,7 +82,7 @@ import {
   type StuckLaunchAbort,
 } from '../../src/pending-row.ts'
 import { _resetOutageState, clearOutageFlag, getOutageFlags, initOutageState, resetAllToHealthy, type OutageClass } from '../../src/outage-state.ts'
-import { _resetReactionsInForce } from '../../src/reactions-in-force.ts'
+import { _resetReactionsInForce } from '../../src/persona-reactions.ts'
 import type { DeliveryAdScope } from '../../src/delivery-ad-scope.ts'
 import type { PersonaLifecycleDeps } from '../../src/persona-lifecycle.ts'
 import type { PersonaConnectionStatus } from '../../src/persona-connections.ts'

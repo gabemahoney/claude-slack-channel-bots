@@ -23,6 +23,7 @@ import { buildTestTimerOverridesLine, effectiveTestTimer } from '../src/test-tim
 import { QUEUE_COMPACT_INTERVAL_MS } from '../src/delivery-queue.ts'
 import { assertSendable } from '../src/lib.ts'
 import {
+  personaInputOf,
   makeMultiPersonaConfig,
   makePersona,
   makePersonaConfig,
@@ -45,6 +46,7 @@ import { SHARED_CHANNEL_IDS, channelPopulation } from './test-helpers/shared-cha
 import { SR8_SHARED_LIST_CHANNELS, SR8_DELIVERY_CYCLE } from './test-helpers/thread-memory.ts'
 import { AGENT_PROFILES, CLAUDE_PROFILE, CODEX_PROFILE, SUPPORTED_AGENTS, agentOnlySettingReason, effortInvalidReason } from '../src/agent-profiles.ts'
 
+const REACTION_KEYS = ['queued_ack_reaction', 'ack_reaction'] as const
 const MALFORMED_CHANNEL_ID = 'D0TEST001'
 
 // ---------------------------------------------------------------------------
@@ -2577,6 +2579,186 @@ describe('loadPersonaConfig', () => {
   // and its own queued_ack_reaction / ack_reaction (an emoji name or false,
   // Off); absent, each inherits the top-level value. The top-level keys keep
   // their own rules and messages.
+    test.each(['strict', 'open'] as const)('%s resolved fixtures round-trip own reactions without pinning inherited defaults', channel_mode => {
+      const config = makeMultiPersonaConfig([
+        { name: 'inherited' },
+        { name: 'off', queued_ack_reaction: false, ack_reaction: false },
+        { name: 'equal', queued_ack_reaction: 'server_queue', ack_reaction: 'server_delivery' },
+        { name: 'mixed', queued_ack_reaction: false },
+      ], dir, { channel_mode, queued_ack_reaction: 'server_queue', ack_reaction: 'server_delivery' })
+      const input = { ...config, personas: config.personas.map(personaInputOf) }
+      for (const persona of input.personas) {
+        expect(Object.keys(persona).every(key => PERSONA_ENTRY_KEYS.includes(key as keyof PersonaInput))).toBe(true)
+      }
+      expect(input.personas[0]).not.toHaveProperty('queued_ack_reaction')
+      expect(input.personas[0]).not.toHaveProperty('ack_reaction')
+      expect(load(input).personas).toEqual(config.personas)
+
+      const changed = load({ ...input, queued_ack_reaction: 'new_queue', ack_reaction: 'new_delivery' })
+      expect(changed.personas.map(p => [p.queued_ack_reaction, p.ack_reaction, p.own_settings])).toEqual([
+        ['new_queue', 'new_delivery', { append_system_prompt_file: false, system_prompt_mode: false, queued_ack_reaction: false, ack_reaction: false }],
+        [false, false, { append_system_prompt_file: false, system_prompt_mode: false, queued_ack_reaction: true, ack_reaction: true }],
+        ['server_queue', 'server_delivery', { append_system_prompt_file: false, system_prompt_mode: false, queued_ack_reaction: true, ack_reaction: true }],
+        [false, 'new_delivery', { append_system_prompt_file: false, system_prompt_mode: false, queued_ack_reaction: true, ack_reaction: false }],
+      ])
+      assertNoLeak({ input, changed })
+    })
+
+  describe('persona acknowledgement reactions', () => {
+    const contexts = CHANNEL_MODES.flatMap(channel_mode => [false, true].map(record => ({ channel_mode, record })))
+    const sourceFor = (record: boolean) => join(dir, record ? 'config.json.last-applied' : 'config.json')
+    const parse = (input: unknown, record: boolean) => record
+      ? parsePersonaConfigBytes(Buffer.from(JSON.stringify(input)), sourceFor(true), dir, { home, record: true })
+      : load(input)
+    const rejection = (input: unknown, record: boolean): string => {
+      if (!record) return loadError(input)
+      try { parse(input, true) } catch (error) {
+        assertNoLeak(error, 'reaction record rejection')
+        return (error as Error).message
+      }
+      throw new Error('expected invalid persona reactions to reject the record')
+    }
+    const inputFor = (channel_mode: ChannelMode, overrides: Record<string, unknown>) => makePersonaConfigInput({
+      channel_mode,
+      personas: [makePersona({ name: 'neighbour' }, dir), makePersona({ name: 'Ops Bot', ...overrides } as Partial<PersonaInput>, dir)],
+    }, dir)
+    const entryError = (record: boolean, reason: string) =>
+      `loadPersonaConfig: invalid persona config in "${sourceFor(record)}": Persona config validation error: personas[1] ${renderPersonaRef('Ops Bot')}: ${reason}`
+
+    const declarations = [
+      { label: 'supported', value: 'busy_send', status: 'supported' },
+      { label: 'missing agent_delivery', value: undefined, status: 'refused' },
+      { label: 'invalid agent_delivery', value: null, status: 'refused' },
+    ] as const
+    test.each(
+      contexts.flatMap(context => declarations.flatMap(declaration => [false, true].map(custom => ({ ...context, ...declaration, custom })))),
+    )(
+      '$channel_mode, record=$record, $label, custom=$custom: independent effective reactions and exact ownership on every persona',
+      ({ channel_mode, record, value, status, custom }) => {
+        const inherited = custom
+          ? { queued_ack_reaction: 'server_queue', ack_reaction: 'server_delivery' }
+          : { queued_ack_reaction: DEFAULT_QUEUED_ACK_REACTION, ack_reaction: DEFAULT_ACK_REACTION }
+        const specs = [
+          { name: 'legacy', own: {}, effective: inherited, flags: [false, false] },
+          { name: 'queued', own: { queued_ack_reaction: 'own_queue' }, effective: { ...inherited, queued_ack_reaction: 'own_queue' }, flags: [true, false] },
+          { name: 'delivered', own: { ack_reaction: 'own_delivery' }, effective: { ...inherited, ack_reaction: 'own_delivery' }, flags: [false, true] },
+          { name: 'disabled', own: { queued_ack_reaction: false, ack_reaction: false }, effective: { queued_ack_reaction: false, ack_reaction: false }, flags: [true, true] },
+          { name: 'queue-off', own: { queued_ack_reaction: false }, effective: { ...inherited, queued_ack_reaction: false }, flags: [true, false] },
+          { name: 'delivery-off', own: { ack_reaction: false }, effective: { ...inherited, ack_reaction: false }, flags: [false, true] },
+          { name: 'equal', own: inherited, effective: inherited, flags: [true, true] },
+          // Only non-whitespace content is required, with no emoji-format restriction or trimming.
+          { name: 'spaced', own: { queued_ack_reaction: '  own queue / :name:  ', ack_reaction: '\tcustom delivered\n' }, effective: { queued_ack_reaction: '  own queue / :name:  ', ack_reaction: '\tcustom delivered\n' }, flags: [true, true] },
+        ] as const
+        const input = makePersonaConfigInput({
+          channel_mode,
+          ...(custom ? inherited : {}),
+          personas: specs.map(({ name, own }) => makePersona({ name, ...own, agent_delivery: value } as Partial<PersonaInput>, dir)),
+        }, dir)
+        const parsed = parse(input, record)
+        expect(parsed.personas.map(p => ({
+          name: p.name, agentStatus: p.agentStatus,
+          queued_ack_reaction: p.queued_ack_reaction, ack_reaction: p.ack_reaction, own_settings: p.own_settings,
+        }))).toEqual(specs.map(({ name, effective, flags }) => ({
+          name, agentStatus: status, ...effective,
+          own_settings: { append_system_prompt_file: false, system_prompt_mode: false, queued_ack_reaction: flags[0], ack_reaction: flags[1] },
+        })))
+        if (status === 'refused') expect(parsed.personas.map(p => p.refusal?.reason)).toEqual(
+          specs.map(() => value === undefined ? 'agent_delivery_missing' : 'agent_delivery_invalid'),
+        )
+        assertNoLeak(parsed)
+      },
+    )
+
+    test.each(contexts)('$channel_mode, record=$record: token-shaped nonempty reaction names remain valid', ({ channel_mode, record }) => {
+      const names = {
+        queued_ack_reaction: fakeToken(BOT_TOKEN_PREFIX, 'valid-queued-name'),
+        ack_reaction: fakeToken(APP_TOKEN_PREFIX, 'valid-delivered-name'),
+      }
+      let parsed
+      try { parsed = parse(inputFor(channel_mode, names), record) } catch (error) {
+        assertNoLeak(error, 'valid reaction name rejection')
+        throw error
+      }
+      const persona = parsed.personas[1]!
+      // Compare booleans so even a failed preservation assertion prints no fake token.
+      expect(persona.queued_ack_reaction === names.queued_ack_reaction).toBe(true)
+      expect(persona.ack_reaction === names.ack_reaction).toBe(true)
+      expect(persona.own_settings).toEqual({ append_system_prompt_file: false, system_prompt_mode: false, queued_ack_reaction: true, ack_reaction: true })
+      // Mask only this persona's two intentionally accepted names; everything
+      // else, including top-level values and the sibling, remains leak-checked.
+      assertNoLeak({ ...parsed, personas: parsed.personas.map((p, index) => index === 1
+        ? { ...p, queued_ack_reaction: '<accepted name>', ack_reaction: '<accepted name>' }
+        : p) })
+    })
+
+    // JSON omits undefined; exercise its defined-own-input boundary directly.
+    test.each(contexts)('$channel_mode, record=$record: explicit undefined inherits independently through the resolver', ({ channel_mode, record }) => {
+      const input = makePersonaConfigInput({ channel_mode, queued_ack_reaction: 'server_queue', ack_reaction: 'server_delivery', personas: [
+        makePersona({ name: 'legacy', queued_ack_reaction: undefined, ack_reaction: undefined }, dir),
+        makePersona({ name: 'queued', queued_ack_reaction: false, ack_reaction: undefined }, dir),
+        makePersona({ name: 'delivered', queued_ack_reaction: undefined, ack_reaction: false }, dir),
+      ] }, dir)
+      const parsed = resolvePersonaConfig(input, dir, home, { record })
+      expect(parsed.personas.map(p => [p.queued_ack_reaction, p.ack_reaction, p.own_settings])).toEqual([
+        ['server_queue', 'server_delivery', { append_system_prompt_file: false, system_prompt_mode: false, queued_ack_reaction: false, ack_reaction: false }],
+        [false, 'server_delivery', { append_system_prompt_file: false, system_prompt_mode: false, queued_ack_reaction: true, ack_reaction: false }],
+        ['server_queue', false, { append_system_prompt_file: false, system_prompt_mode: false, queued_ack_reaction: false, ack_reaction: true }],
+      ])
+      assertNoLeak(parsed)
+    })
+
+    const invalid: Array<[string, unknown]> = [
+      ['empty string', ''], ['whitespace only', ' \t\n'], ['null', null], ['true', true], ['number', 42],
+      ['array', [{ nested: fakeToken(BOT_TOKEN_PREFIX, 'reaction-array') }]],
+      ['object', { nested: { value: fakeToken(APP_TOKEN_PREFIX, 'reaction-object') } }],
+    ]
+    test.each(
+      contexts.flatMap(context => REACTION_KEYS.flatMap(key => invalid.map(([label, value]) => ({ ...context, key, label, value })))),
+    )(
+      '$channel_mode, record=$record: $key as $label rejects the whole configuration with only the safe indexed rule',
+      ({ channel_mode, record, key, value }) => {
+        const message = rejection(inputFor(channel_mode, { [key]: value }), record)
+        expectNamesPersona(message, 'Ops Bot')
+        expect(message).toBe(entryError(record, `${key} must be a non-empty string or false when set.`))
+      },
+    )
+
+    const earlierChecks = [
+      { label: 'channels shape', overrides: { channels: PLACEHOLDER }, named: 'channels' },
+      { label: 'dm shape', overrides: { dm: PLACEHOLDER }, named: 'dm' },
+      { label: 'model', overrides: { model: `${LEAK_SENTINEL}\u0000` }, named: 'model' },
+      { label: 'reaction_notices', overrides: { reaction_notices: PLACEHOLDER }, named: 'reaction_notices' },
+    ]
+    test.each(contexts.flatMap(context => earlierChecks.map(row => ({ ...context, ...row }))))(
+      '$channel_mode, record=$record: $label keeps precedence over both invalid reactions',
+      ({ channel_mode, record, overrides, named }) => {
+        const before = rejection(inputFor(channel_mode, overrides), record)
+        expect(before).toContain(`${named} `)
+        expect(rejection(inputFor(channel_mode, { ...overrides, queued_ack_reaction: null, ack_reaction: null }), record)).toBe(before)
+      },
+    )
+
+    test.each(contexts)('$channel_mode, record=$record: queued precedes delivered, both precede channel content and agent refusal', ({ channel_mode, record }) => {
+      for (const agent_delivery of [undefined, null]) {
+        const overrides = { agent_delivery, channels: [{ id: MALFORMED_CHANNEL_ID, delivery: 'all' }] }
+        for (const key of REACTION_KEYS) {
+          const input = inputFor(channel_mode, { ...overrides, queued_ack_reaction: false, [key]: { value: LEAK_SENTINEL } })
+          expect(rejection(input, record)).toBe(entryError(record, `${key} must be a non-empty string or false when set.`))
+        }
+        expect(rejection(inputFor(channel_mode, { ...overrides, queued_ack_reaction: null, ack_reaction: null }), record))
+          .toBe(entryError(record, 'queued_ack_reaction must be a non-empty string or false when set.'))
+        const channelError = rejection(inputFor(channel_mode, { ...overrides, queued_ack_reaction: false, ack_reaction: false }), record)
+        expect(channelError).toContain('channels[0].id ')
+        expect(channelError).not.toContain('agent_delivery')
+      }
+    })
+
+    test.each(contexts)('$channel_mode, record=$record: resolved-only own_settings cannot be supplied in JSON', ({ channel_mode, record }) => {
+      expect(rejection(inputFor(channel_mode, { own_settings: { append_system_prompt_file: false, system_prompt_mode: false, queued_ack_reaction: true, ack_reaction: true, value: LEAK_SENTINEL } }), record))
+        .toBe(entryError(record, 'unknown field(s) in the persona entry: "own_settings".'))
+    })
+  })
+
   describe('persona own-setting keys: the prompt keys and the reaction keys', () => {
     const MODE_NAME = 'Ops Bot'
     const MODE_REF = `personas[0] ${renderPersonaRef(MODE_NAME)}`

@@ -6,6 +6,12 @@ import { errCantSend, errDeliveryMissing, errDeliveryUnsupported, cannedBusyResu
 import { sentinelInMessage, assertNoLeak, writtenFile } from './test-helpers/credentials.ts'
 /** Production engine + server adapter, retained journals and authoritative AD facts. */
 import { describe, expect, test, afterEach } from 'bun:test'
+import { spawnSync } from 'node:child_process'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
+import { cancelWorkingRowWait, isLaunchInFlight, launchForLiveRowSequence, spawnForPersona, whenLaunchSettled } from '../src/session-manager.ts'
+import { createLiveRowSequenceStop } from '../src/live-row-sequence.ts'
 import { _buildReconnectSessionAdapter, _setDeliveryLifecycle } from '../src/server.ts'
 import { applyDeliveryOwnRowRead, clearNotConnectedEpisodes, readPersonaOwnRow, forgetNotConnectedEpisode, reconnectMcpWithCause, restartCapReachedNoticeText, setDeliveryPersonaLookup, startupSessionManager, launchSession, waitForWaitingAndReconnectWithCause, SPAWN_ACTION_RECONNECT_DISABLED, carriedDeadEvidenceOf, AGENT_SWITCH_WHY, MCP_URL_DIFFER_WHY, setSystemPromptPreparer } from '../src/session-manager.ts'
 import { createDeliveryAdScope } from '../src/delivery-ad-scope.ts'
@@ -739,6 +745,276 @@ describe('reconnect await-boundary ownership', () => {
       try { assertNoLeak(h.captured()) } finally { h.cleanup() }
     }
   })
+})
+
+describe('covered no-transcript reuse during another launch', () => {
+  function launchCase() {
+    const h = makeRecoveryHarness({ sessionRestartDelay: 0, healthCheckInterval: 0, harnessNow: true, resumeEnabled: false })
+    const key = h.keys[0]!, persona = personaOf(h, key)
+    const row = personaRow(h, key, { state: 'ended', busy_send: 'covered', session_id: 'covered-launch', transcript_status: 'never_written' })
+    const life = createDeliveryLifecycle({ clock: h.clock })
+    life.requestCoveredReconnect(key, 'route', row.session_id)
+    _setDeliveryLifecycle(life)
+    setDeliveryPersonaLookup(k => personaOf(h, k), () => h.config)
+    const spawn = () => spawnForPersona(persona, h.config, false)
+    const sequence = (stop = createLiveRowSequenceStop()) =>
+      launchForLiveRowSequence(persona, h.config, { kind: 'reuse', lastRead: latchRowStateRead('ended'), stop })
+    const cleanup = async () => {
+      await life.stop()
+      _setDeliveryLifecycle(undefined)
+      clearNotConnectedEpisodes()
+      try { assertNoLeak(h.captured()) } finally { h.cleanup() }
+    }
+    return { h, key, row, life, spawn, sequence, cleanup }
+  }
+
+  function overlap(nested = false) {
+    const s = launchCase()
+    const { h, key, row } = s
+    const plain = heldStep(), reuse = heldStep(), plainEntered = heldStep(), reuseEntered = heldStep()
+    let collisionRead = nested
+    h.script({
+      binaryVersion: COVERED_AD_VERSION,
+      getFn: () => {
+        // The collision ladder awaits reconnect on a waiting row. Its fresh read sees the end.
+        if (!collisionRead) return row
+        collisionRead = false
+        return { ...row, state: 'waiting' }
+      },
+      resumeFn: () => { throw errJsonlNeverWritten() },
+      spawnFn: async params => {
+        if (params.reuse_finished) {
+          reuseEntered.release()
+          await reuse.promise
+        } else {
+          if (nested) throw errInstanceIdCollision()
+          plainEntered.release()
+          await plain.promise
+        }
+        return cannedSpawnResult(row.instance_id)
+      },
+    })
+    const first = s.spawn()
+    const reconnect = nested ? undefined : plainEntered.promise.then(() => reconnectMcpWithCause(key, latchRowStateRead('ended')))
+    const cleanup = async () => {
+      plain.release()
+      reuse.release()
+      await Promise.allSettled([first, reconnect])
+      await s.cleanup()
+    }
+    return { ...s, first, reconnect, plain, reuse, reuseEntered, cleanup }
+  }
+
+  async function finishPlainFirst(s: ReturnType<typeof overlap>) {
+    await s.reuseEntered.promise
+    s.plain.release()
+    expect(await s.first).toEqual({ key: s.key, action: 'spawned' })
+    expect(isLaunchInFlight(s.key)).toBe(true)
+    s.reuse.release()
+    expect(await s.reconnect).toEqual({ outcome: 'ok' })
+  }
+
+  test('a predecessor that settled during reuse cannot absorb the next spawn or carry its cancellation forward', async () => {
+    const s = overlap()
+    try {
+      expect(cancelWorkingRowWait(s.key)).toBe(true)
+      await finishPlainFirst(s)
+      const inFlight = isLaunchInFlight(s.key)
+      const later = s.spawn()
+      const cancelled = cancelWorkingRowWait(s.key)
+      expect(await later).toEqual({ key: s.key, action: 'spawned' })
+      expect({ inFlight, cancelled, spawns: s.h.stub.calls.spawnCalls.map(p => p.reuse_finished === true) })
+        .toEqual({ inFlight: false, cancelled: true, spawns: [false, true, false] })
+      expect(isLaunchInFlight(s.key)).toBe(false)
+    } finally { await s.cleanup() }
+  })
+
+  test('reuse finishing first restores the pending launch and teardown can stop a sequence waiting on it', async () => {
+    const s = overlap()
+    try {
+      await s.reuseEntered.promise
+      s.reuse.release()
+      expect(await s.reconnect).toEqual({ outcome: 'ok' })
+      expect(isLaunchInFlight(s.key)).toBe(true)
+      const stop = createLiveRowSequenceStop()
+      const entry = s.sequence(stop)
+      await s.h.clock.flush()
+      stop.stop('teardown')
+      expect(await entry).toEqual({ key: s.key, action: 'not-launched', reason: 'stopped' })
+      expect(s.h.stub.calls.spawnCalls).toHaveLength(2)
+      expect(isLaunchInFlight(s.key)).toBe(true)
+      s.plain.release()
+      expect(await s.first).toEqual({ key: s.key, action: 'spawned' })
+      expect(isLaunchInFlight(s.key)).toBe(false)
+    } finally { await s.cleanup() }
+  })
+
+  test('a reconnect nested in the collision ladder restores its outer launch until that launch finishes', async () => {
+    const s = overlap(true)
+    try {
+      await s.reuseEntered.promise
+      const restored = whenLaunchSettled(s.key).then(() => isLaunchInFlight(s.key))
+      s.reuse.release()
+      expect(await restored).toBe(true)
+      expect(await s.first).toEqual({ key: s.key, action: 'reconnected' })
+      expect(s.h.stub.calls.resumeCalls).toHaveLength(1)
+      expect(s.h.reuseSpawns()).toHaveLength(1)
+      expect(isLaunchInFlight(s.key)).toBe(false)
+    } finally { await s.cleanup() }
+  })
+
+  // Park adapters after the upgrade check. A new adapter started once the
+  // predecessor is registered would defer before reaching status.
+  function parkedAdapters(firstReuse: 'collision' | 'success') {
+    const s = launchCase()
+    const { h, key, row } = s
+    const gate = () => ({ entered: heldStep(), done: heldStep() })
+    const plain = gate(), first = gate(), second = gate()
+    const statuses: ReturnType<typeof gate>[] = []
+    let nextStatus = 0
+    const pending: Promise<unknown>[] = []
+    let state = row.state
+    const reuses = [first, second]
+    h.script({
+      binaryVersion: COVERED_AD_VERSION,
+      getFn: () => ({ ...row, state }),
+      statusFn: () => cannedStatusResult({ state }),
+      resumeFn: () => { throw errJsonlNeverWritten() },
+      spawnFn: async params => {
+        const call = params.reuse_finished ? reuses.shift()! : plain
+        call.entered.release()
+        await call.done.promise
+        if (call === first && firstReuse === 'collision') throw errInstanceIdCollision()
+        return cannedSpawnResult(row.instance_id)
+      },
+    })
+    const status = h.stub.client.status.bind(h.stub.client)
+    h.stub.client.status = async params => {
+      const call = statuses[nextStatus++]!
+      call.entered.release()
+      await call.done.promise
+      return status(params)
+    }
+    const adapter = _buildReconnectSessionAdapter(k => personaOf(h, k))
+    async function park() {
+      const call = gate()
+      statuses.push(call)
+      const result = adapter(key)
+      pending.push(result)
+      await call.entered.promise
+      return { result, resume(next: 'ended' | 'missing') { state = next; call.done.release() } }
+    }
+    const cleanup = async () => {
+      for (const call of [plain, first, second, ...statuses]) call.done.release()
+      await Promise.allSettled(pending)
+      await s.cleanup()
+    }
+    return { ...s, park, first, second, plain, pending, cleanup }
+  }
+
+  // Straddle the sequence's result mapping and its caller's finally. Each
+  // row must work regardless of which promise's reactions run first.
+  test.each([
+    ['collision', 4], ['collision', 5], ['collision', 6],
+    ['success', 2], ['success', 3], ['success', 4],
+  ] as const)('sequence %s and covered reuse settling %i microtasks apart allow a fresh spawn', async (outcome, offset) => {
+    const s = parkedAdapters(outcome)
+    try {
+      const reconnect = await s.park()
+      const sequence = s.sequence()
+      s.pending.push(sequence)
+      await s.first.entered.promise
+      const joined = s.spawn()
+      reconnect.resume('ended')
+      await s.second.entered.promise
+      s.first.done.release()
+      for (let i = 0; i < offset; i++) await Promise.resolve()
+      s.second.done.release()
+      const { key } = s
+      expect(await sequence).toEqual(outcome === 'collision'
+        ? { key, action: 'not-launched', reason: 'reuse-collision' } : { key, action: 'spawned' })
+      expect(await joined).toEqual({ key, action: outcome === 'collision' ? 'retrying' : 'spawned' })
+      expect(await reconnect.result).toBe('success')
+      const inFlight = isLaunchInFlight(key)
+      s.plain.done.release()
+      const later = await s.spawn()
+      expect({ inFlight, later, calls: s.h.stub.calls.spawnCalls.map(p => !!p.reuse_finished) })
+        .toEqual({ inFlight: false, later: { key, action: 'spawned' }, calls: [true, true, false] })
+    } finally { await s.cleanup() }
+  })
+
+  test('two reuses finishing in registration order leave the covered plain launch joinable until it settles', async () => {
+    const s = parkedAdapters('collision')
+    try {
+      // Both parked adapters must capture the same existing reconnect run.
+      expect(s.life.beginCoveredReconnect(s.key, s.row.session_id)).toBeDefined()
+      const r1 = await s.park(), r2 = await s.park()
+      const launch = s.spawn()
+      s.pending.push(launch)
+      await s.plain.entered.promise
+      r1.resume('ended')
+      await s.first.entered.promise
+      // The observed transition frees the lease while the first reuse is pending.
+      r2.resume('missing')
+      await s.second.entered.promise
+      // Cancelling earlier would also invalidate the parked status reads.
+      expect(cancelWorkingRowWait(s.key)).toBe(true)
+      s.first.done.release()
+      expect(await r1.result).toBe('transient')
+      // The collision retired the shared run. The second reuse still
+      // finishes, but its adapter no longer owns the reconnect.
+      expect(s.life.coveredReconnectRun(s.key)).toBeUndefined()
+      s.second.done.release()
+      expect(await r2.result).toBe('transient')
+      const inFlight = isLaunchInFlight(s.key)
+      let answered = false
+      const joined = s.spawn().then(result => { answered = true; return result })
+      const cancelledAgain = cancelWorkingRowWait(s.key)
+      await s.h.clock.flush()
+      const beforeRelease = { inFlight, answered, cancelledAgain }
+      s.plain.done.release()
+      expect(await launch).toEqual({ key: s.key, action: 'spawned' })
+      const result = await joined
+      expect({ ...beforeRelease, result, calls: s.h.stub.calls.spawnCalls.map(p => !!p.reuse_finished) })
+        .toEqual({ inFlight: true, answered: false, cancelledAgain: false, result: { key: s.key, action: 'spawned' }, calls: [false, true, true] })
+      expect(isLaunchInFlight(s.key)).toBe(false)
+      const fresh = s.spawn()
+      expect(cancelWorkingRowWait(s.key)).toBe(true)
+      expect(await fresh).toEqual({ key: s.key, action: 'spawned' })
+    } finally { await s.cleanup() }
+  })
+
+  // A spin on settled promises starves even Bun's test timeout. Bound the child
+  // from the parent and require proof that the selected test ran to completion.
+  const watchdogMs = 3_000
+  const starvationCase = 'the live-row sequence completes a second reuse after overlapping launches settle'
+  test(starvationCase, async () => {
+    if (process.env['CSCB_LAUNCH_WATCHDOG_PID'] !== undefined) {
+      expect(process.env['CSCB_LAUNCH_WATCHDOG_PID']).toBe(String(process.ppid))
+      const s = overlap()
+      try {
+        await finishPlainFirst(s)
+        const result = await s.sequence()
+        expect(result).toEqual({ key: s.key, action: 'spawned' })
+        expect(s.h.reuseSpawns()).toHaveLength(2)
+        process.stdout.write('sequence completed second reuse\n')
+      } finally { await s.cleanup() }
+      return
+    }
+    const home = mkdtempSync(join(tmpdir(), 'covered-launch-'))
+    try {
+      const child = spawnSync(process.execPath, ['test', import.meta.path, '-t', starvationCase], {
+        cwd: join(import.meta.dir, '..'), timeout: watchdogMs, killSignal: 'SIGKILL', encoding: 'utf8',
+        env: hostSafeChildEnv(home, { tools: [], extras: {
+          SLACK_STATE_DIR: join(home, 'state'), TMPDIR: home, CSCB_LAUNCH_WATCHDOG_PID: String(process.pid),
+        } }),
+      })
+      expect(child.signal).toBeNull()
+      expect(child.error).toBeUndefined()
+      expect(child.status, child.stderr).toBe(0)
+      expect(child.stdout).toContain('sequence completed second reuse')
+    } finally { rmSync(home, { recursive: true, force: true }) }
+  }, watchdogMs + 2_000)
 })
 
 describe('b.6hj CR1 interrupted conditional reconnect', () => {

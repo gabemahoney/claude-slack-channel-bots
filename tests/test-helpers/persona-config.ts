@@ -109,6 +109,19 @@ export function makePersonaConfigInput(
 /** Ordinary builders produce supported personas; raw refusal cases go through the loader. */
 export type SupportedPersonaConfig = Omit<PersonaConfig, 'personas'> & { personas: Persona[] }
 
+/** File-form entry: drop resolved metadata and keep only own reaction values.
+ * The caller keeps the configuration's top-level defaults alongside it. */
+export function personaInputOf(persona: Persona): PersonaInput {
+  const { key, index, agentStatus, refusal, own_settings, append_system_prompt_file, system_prompt_mode, queued_ack_reaction, ack_reaction, ...input } = persona
+  return {
+    ...input,
+    ...(own_settings.append_system_prompt_file ? { append_system_prompt_file } : {}),
+    ...(own_settings.system_prompt_mode ? { system_prompt_mode } : {}),
+    ...(own_settings.queued_ack_reaction ? { queued_ack_reaction } : {}),
+    ...(own_settings.ack_reaction ? { ack_reaction } : {}),
+  }
+}
+
 /** Deliberate refusal fixtures go through the real parser, including its safe diagnostic. */
 export function refusedPersona(persona: Persona, declaration: 'missing' | 'invalid' = 'missing'): RefusedPersona {
   const { key, index, own_settings, agentStatus, refusal, agent_delivery, busy_send_timing, ...raw } = requireClaudePersona(persona)

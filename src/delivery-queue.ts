@@ -63,11 +63,11 @@ export interface AcceptedInput {
   /** Original queued emoji, retained with open work across configuration changes. */
   queued_ack_reaction?: string
   /**
-   * Set by intake on a Slack record when the persona's Queued Reaction In
-   * Force was Off at acceptance; this release never writes it together with
-   * `queued_ack_reaction`. Such a record never gets a Queued Reaction. One
-   * that carries a name as well (an earlier release adopted its own) replays
-   * as a named record: the name wins.
+   * Set by intake on a Slack record, with no `queued_ack_reaction`, when the
+   * receiving persona's Queued Reaction In Force was Off at acceptance. Such a
+   * record never gets a Queued Reaction and is never adopted. A record that
+   * also carries a name (an earlier release adopted its own) replays as a
+   * named record: the name wins.
    */
   queued_ack_reaction_off?: true
   /** Join saved by this acceptance until Thread Memory saves its own copy. */
@@ -198,6 +198,10 @@ export class QueueNotWithdrawable extends Error {}
 /** A preparation caller or its service eligibility ended before a write began. */
 export class QueueAppendCancelled extends Error {}
 export function isOpenItem(item: QueueItem): boolean { return !isQueueItemClosed(item) && (!item.hold || item.hold.state === 'released') }
+/** Closed only by its final receipt: delivered, never withdrawn or abandoned, and not still held. */
+export function isClosedOnlyByDelivery(item: QueueItem): boolean {
+  return item.delivered && item.withdrawn === undefined && item.abandoned === undefined && (!item.hold || item.hold.state === 'released')
+}
 /** Operator abandonment also permits the unresolved Post Hold blocking delivery. */
 export function isAbandonmentTarget(item: QueueItem): boolean {
   return isOpenItem(item) || !isQueueItemClosed(item) && item.hold?.kind === 'post' && item.hold.state === 'unresolved'
@@ -269,10 +273,9 @@ export interface DeliveryQueue {
   callerUuid?(): string
   /**
    * Adopt pre-two-stage accepted work before its first queued Slack mutation:
-   * an unannotated Slack record gets `name` written durably and returned; a
-   * named record returns its own name; a record marked
-   * `queued_ack_reaction_off` with no name returns undefined and writes
-   * nothing.
+   * a record with no name and no Off mark gets `name` written durably and
+   * returned; a named record returns its own name; a name-less record marked
+   * `queued_ack_reaction_off` returns undefined and writes nothing.
    */
   rememberQueuedReaction(key: string, seq: number, name: string): Promise<string | undefined>
   lookupSlackKey(key: string, slackKey: SlackKey): QueueAcceptResult | undefined
@@ -428,10 +431,11 @@ export function isQueueRecord(value: unknown): value is QueueRecord {
       if (r.attempt_high_watermark !== undefined && !integer(r.attempt_high_watermark)) return false
       if (r.item_id !== undefined && (!str(r.item_id) || !r.item_id)) return false
       if (r.queued_ack_reaction !== undefined && (!str(r.queued_ack_reaction) || !r.queued_ack_reaction.trim())) return false
+      // Off at acceptance: exactly `true`, on a Slack record only. With a name as well, the name wins.
+      if (r.queued_ack_reaction_off !== undefined && (r.queued_ack_reaction_off !== true || r.source !== 'slack')) return false
       if (r.thread_join !== undefined && (r.source !== 'slack' || !oneOf(['mention', 'broadcast'], r.via) || !isQueueThreadJoin(r.thread_join))) return false
       if (r.hold !== undefined && (r.source !== 'slack' || r.via !== 'thread' || r.thread_join !== undefined || !isHoldField(r.hold))) return false
       if (r.released_at !== undefined && !number(r.released_at)) return false
-      if (r.queued_ack_reaction_off !== undefined && (r.queued_ack_reaction_off !== true || r.source !== 'slack')) return false
       for (const k of ['sender', 'channel', 'channel_type', 'thread_ts', 'edited_ts', 'user', 'bot_id', 'username', 'bot_profile_name', 'via']) if (r[k] !== undefined && !str(r[k])) return false
       if (r.files !== undefined && (!Array.isArray(r.files) || !r.files.every(f => object(f) && str(f.name) && (f.mimetype === undefined || str(f.mimetype)) && (f.size === undefined || number(f.size))))) return false
       return r.source === 'slack' ? isSlackKey(r.key) && str(r.channel) && str(r.via) : timestamp(r.ts) && str(r.sender) && r.key === undefined
