@@ -125,7 +125,7 @@ Each persona needs its own credentials file before it can come up; `config.json`
 - The server never writes or copies the file and doesn't check its mode. Keep it private: `chmod 600`.
 - The file's content is checked when the persona comes up, not when `config.json` is checked. A missing or malformed file keeps only that persona down (see [Troubleshooting](troubleshooting.md#troubleshooting)).
 
-Write it in your own terminal with `claude-slack-channel-bots credentials <persona>` after declaring the persona in `config.json`. This [credentials command](../skills/setup-slack-channel-bots/SKILL.md#credentials-command) in the `setup-slack-channel-bots` wizard validates both tokens with Slack and writes mode 0600 only when both pass.
+Write it in your own terminal with `claude-slack-channel-bots credentials <persona>` after declaring the persona in `config.json`. This [credentials command](../skills/setup-slack-channel-bots/SKILL.md#credentials-command) in the `setup-slack-channel-bots` wizard validates both tokens with Slack and writes mode 0600 only when both pass; see [the CLI reference](cli.md#claude-slack-channel-bots-credentials) for piped input and its line order.
 
 To [rotate tokens](../skills/setup-slack-channel-bots/SKILL.md#rotate-a-personas-tokens), run the command again and [confirm the pending change](reload.md#confirming-a-change). Only that persona reconnects; no restart is needed.
 
@@ -147,7 +147,7 @@ Each channel entry's `delivery` applies in both modes: `off`, `mentions`, `all` 
 
 - **On:** anyone in the workspace can DM the persona's own Slack app, and that persona alone receives the DM and answers in it. The persona can also start a DM with a workspace user by passing the user's ID to `reply`, and posts there as itself.
 - **Off:** DMs to the persona's app are not delivered; the server logs one `persona-dm-dropped` line naming the persona and `dm.enabled`. The persona cannot open or read a DM, and only corrections to previously posted messages may post there. Permission prompts can still be updated, and [storage-warning recovery](../skills/debug-slack-channel-bots/SKILL.md#message-saved-after-retry) can edit its warning and post one fallback correction in the original DM.
-- **Group DMs** (DMs with more than one person) are never delivered to any persona, whatever `dm.enabled` says.
+- **Group DMs** (DMs with more than one person) are never delivered to any persona, whatever `dm.enabled` says, even when listed.
 
 `dm.contact` is the person who receives the persona’s prompts and notices when its required `permission_prompts` destination is `"dm"`, in both modes. In either mode a `"dm"` destination needs `dm.enabled: true` and a `dm.contact`. `dm.contact` gates nothing else: it doesn't limit who can DM the persona.
 

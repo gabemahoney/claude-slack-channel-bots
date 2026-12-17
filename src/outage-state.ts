@@ -295,6 +295,8 @@ function oldLifeAuthorized(key: string, call: AdCall, options?: OutageDetectionO
 
 /** Options of {@link withOutageDetection}. */
 export interface OutageDetectionOptions {
+  /** Synchronous local launch preparation, after budget admission and outside AD outcome handling. */
+  readonly onAdmitted?: () => void
   /** Explicit authorization for this removed/replaced identity, never a service bypass. */
   readonly oldLifeInstanceId?: string
   /** Independent persona delivery client; does not replace the singleton. */
@@ -854,6 +856,7 @@ export async function withOutageDetection<T>(
   const scoped = deps.deliveryScope?.current(key)
   // Budget exhaustion is a local scheduling decision, never an AD outage.
   scoped?.beforeCall()
+  options?.onAdmitted?.()
   const effectiveOptions = scoped ? { ...options, armsNothing: options?.armsNothing ?? { personaConfigured: () => true } } : options
   try {
     const answer = await fn(outageClientFor(key, options))
@@ -1216,8 +1219,9 @@ export async function withSpawnDetection<T>(
   workingDirectory: string | undefined,
   call: AdCall,
   fn: (client: Client) => Promise<T>,
+  options?: OutageDetectionOptions,
 ): Promise<T> {
-  const result = await withOutageDetection(key, workingDirectory, call, fn)
+  const result = await withOutageDetection(key, workingDirectory, call, fn, options)
   if (!ownRowRetryReadGoes(key) || !serviceEligible(key)) throw new PersonaEligibilityChanged()
   clearOutageFlag(key, 'cwd-unreachable')
   return result
