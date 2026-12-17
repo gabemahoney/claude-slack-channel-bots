@@ -875,7 +875,9 @@ export function createCoveredReconnect(options: { onlyIfWaiting?: boolean } = {}
     now?(): number
     definiteResumeFailure?(error: unknown): boolean
     connection?(): { connected: boolean } | undefined
-    pause(): Promise<unknown>; resume(): Promise<unknown>; ready(): boolean
+    /** Report native completion before a wrapper's post-call guards can reject. */
+    pause(onCompleted: () => void): Promise<unknown>
+    resume(): Promise<unknown>; ready(): boolean
     /** The initiating operation's lifetime, independent of a newer route request. */
     current?(): boolean
     onPauseRefused?(cause: string): void
@@ -919,11 +921,13 @@ export function createCoveredReconnect(options: { onlyIfWaiting?: boolean } = {}
     }
     if (!continuation.resumePending) {
       continuation.priorConnection = input.connection?.()
+      const rememberPaused = () => { continuation.resumePending = true }
       try {
-        await input.pause()
+        await input.pause(rememberPaused)
+        // Keep the completed pause even if this run must defer before resume.
+        rememberPaused()
         if (!ready()) return 'deferred'
         input.onPauseAccepted?.()
-        continuation.resumePending = true
       }
       catch (error) {
         if (!ready()) return 'deferred'
@@ -940,6 +944,9 @@ export function createCoveredReconnect(options: { onlyIfWaiting?: boolean } = {}
         input.onPauseAccepted?.()
         continuation.resumePending = true
       }
+    } else {
+      // A deferred native success still needs the guarded refusal cleanup.
+      input.onPauseAccepted?.()
     }
     row = await input.readRow()
     if (!row || !ready() || row.session_id !== session || !['ended', 'missing'].includes(row.state)) return 'deferred'

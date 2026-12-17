@@ -4138,7 +4138,11 @@ export async function reconnectMcpWithCause(
           coveredState = fresh.row.state
           return fresh.row
         },
-        pause: () => withOutageDetection(key, undefined, 'pause', client => client.pause({ instance_id: personaInstanceId(key), only_if_waiting: true }), { client }),
+        pause: onCompleted => withOutageDetection(key, undefined, 'pause', async client => {
+          const answer = await client.pause({ instance_id: personaInstanceId(key), only_if_waiting: true })
+          onCompleted()
+          return answer
+        }, { client }),
         resume: () => {
           // AD's observed end releases the old lease. Reacquire it before
           // resume and use the existing tracked launch/outage boundary.
