@@ -11,7 +11,7 @@ const { installSlackChannelBotTemplate } = await import(`${PKG}/src/agent-direct
 const { spawnForPersona, setSystemPromptPreparer, setDeliveryPersonaLookup } = await import(`${PKG}/src/session-manager.ts`)
 const { personaInstanceId, personaKey } = await import(`${PKG}/src/persona-identity.ts`)
 const { resolvePersonaConfig, resolveServerStateDir, isSupportedPersona } = await import(`${PKG}/src/config.ts`)
-const { prepareBotSystemPrompt } = await import(`${PKG}/src/bot-system-prompt.ts`)
+const { preparePersonaSystemPrompts } = await import(`${PKG}/src/bot-system-prompt.ts`)
 const { getClient } = await import(`${PKG}/src/agent-director-client.ts`)
 const PERSONA_NAME = process.env.DRIVER_PERSONA ?? 'resume_test'
 const PERSONA_CHANNEL = process.env.DRIVER_PERSONA_CHANNEL ?? 'C0RESUME1'
@@ -83,7 +83,7 @@ async function main() {
 
   // Exercise the same template and prompt preparation as the daemon.
   setDeliveryPersonaLookup((wanted: string) => personaCfg.personas.find((p: { key: string }) => p.key === wanted && isSupportedPersona(p)), () => personaCfg)
-  setSystemPromptPreparer(() => prepareBotSystemPrompt(personaCfg, resolveServerStateDir()))
+  setSystemPromptPreparer((launched: unknown) => preparePersonaSystemPrompts(launched, personaCfg, resolveServerStateDir()))
   await installSlackChannelBotTemplate(personaCfg)
 
 

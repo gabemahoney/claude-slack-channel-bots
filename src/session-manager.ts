@@ -11494,8 +11494,9 @@ export function inspectPersonaUpgrade(
 
 // fail closed before every actual launch, including a reuse and resume. The
 // preparer gets the Launch Call's one `Persona` (`launchCallWithWindow`).
-let systemPromptPreparer: ((persona: Persona) => void) | undefined
-export function setSystemPromptPreparer(prepare: ((persona: Persona) => void) | undefined): void {
+type SystemPromptPreparer = (persona: Persona) => readonly string[]
+let systemPromptPreparer: SystemPromptPreparer | undefined
+export function setSystemPromptPreparer(prepare: SystemPromptPreparer | undefined): void {
   systemPromptPreparer = prepare
 }
 class SystemPromptPreparationError extends Error {}
@@ -11712,7 +11713,8 @@ export function isCscbOwnLaunch(key: string, launchStart: unknown): boolean {
  * error reaches CSCB. Any other error leaves the window with no end. When an
  * end is recorded (the call's window still the persona's latest, after the
  * eligibility checks), the persona's Reactions In Force record is replaced
- * from `persona` (`recordReactionsInForce`); a refusal, CONFLICT,
+ * from `persona` (`recordReactionsInForce`) and this call's prompt warnings
+ * are logged. A refusal, CONFLICT,
  * `PersonaEligibilityChanged`, a failed prompt preparation, a stale window
  * and every other error leave it as it was. A
  * forced-launch seam's observer set for the persona is told how the call
@@ -11731,8 +11733,9 @@ async function launchCallWithWindow<T>(
   const { key } = persona
   if (resumeOutcomeHolds.has(key)) throw new ResumeOutcomeHeld()
   if (!ownRowRetryReadGoes(key) || !personaEligibleNow(key)) throw new PersonaEligibilityChanged()
+  let promptWarnings: readonly string[]
   try {
-    systemPromptPreparer?.(persona)
+    promptWarnings = systemPromptPreparer?.(persona) ?? []
   } catch (err) {
     reportSystemPromptFailureAtSite(key, err)
     throw new SystemPromptPreparationError('system-prompt-unwritable')
@@ -11760,7 +11763,7 @@ async function launchCallWithWindow<T>(
   } catch (err) {
     if (err instanceof PersonaEligibilityChanged || !ownRowRetryReadGoes(key) || !personaEligibleNow(key)) throw new PersonaEligibilityChanged()
     tellForcedLaunchObserver(key, { threw: true, error: err })
-    if (isLaunchTimeoutError(err, verb) && endLaunchCallWindow(key, started, LAUNCH_CALL_END_LAUNCH_TIMEOUT)) recordReactionsInForce(persona)
+    if (isLaunchTimeoutError(err, verb)) endLaunchCallWindow(persona, started, LAUNCH_CALL_END_LAUNCH_TIMEOUT, promptWarnings)
     if (isAdErrorInstance(err, ErrInstanceIdCollision)) {
       restoreLaunchRecords(key, started, keptThisLaunchRow, keptOwnLaunch)
       // A colliding probe started no launch. Preserve the resume it found,
@@ -11773,8 +11776,7 @@ async function launchCallWithWindow<T>(
   }
   if (!ownRowRetryReadGoes(key) || !personaEligibleNow(key)) throw new PersonaEligibilityChanged()
   tellForcedLaunchObserver(key, { threw: false })
-  const completed = endLaunchCallWindow(key, started, LAUNCH_CALL_END_RETURNED)
-  if (completed) recordReactionsInForce(persona)
+  const completed = endLaunchCallWindow(persona, started, LAUNCH_CALL_END_RETURNED, promptWarnings)
   // Resume success reports a launch during this call, even if it reported in
   // before the reply. Its start is a conservative bound, never an AD timestamp
   // inferred from waiting. Only the pre-call full row supplies the binding.
@@ -11893,11 +11895,21 @@ function checkThisLaunchRowOnRead(key: string, reading: ThisLaunchRowReading, la
   }
 }
 
-/** End `started`, persona `key`'s window, now, with `end`, while it is still the persona's latest. */
-function endLaunchCallWindow(key: string, started: LaunchCallWindowRecord, end: LaunchCallEnd): LaunchCallWindowRecord | undefined {
+/** Only a recorded end commits this call's reactions and prompt warnings. */
+function endLaunchCallWindow(
+  persona: Persona,
+  started: LaunchCallWindowRecord,
+  end: LaunchCallEnd,
+  promptWarnings: readonly string[],
+): LaunchCallWindowRecord | undefined {
+  const { key } = persona
   if (launchCallWindows.get(key) !== started) return
   const completed = { ...started, endMs: _now(), end }
   launchCallWindows.set(key, completed)
+  recordReactionsInForce(persona)
+  for (const line of promptWarnings) {
+    try { console.error(line) } catch { /* diagnostics cannot change the launch outcome */ }
+  }
   return completed
 }
 

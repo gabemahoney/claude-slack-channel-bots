@@ -580,14 +580,16 @@ checks the rules with it. Never set or change it here.
 
 ### Step 7 — System prompt for the personas
 
-`append_system_prompt_file` names a file appended to every persona's system
-prompt. Without one, a persona may answer in its terminal, which nobody sees,
-instead of in Slack.
+`append_system_prompt_file` names the operator instructions to append after
+CSCB’s tag description. A persona’s own file replaces the server-wide file,
+so include any Slack reply instructions the persona still needs.
 
 1. Read the template, `<package-root>/skills/EXAMPLE_CLAUDE.md`, and show it to
    the operator.
-2. Ask what the personas should do. The file is shared by every persona, so
-   keep persona-specific instructions in each working directory's `CLAUDE.md`.
+2. Ask which instructions belong in the shared default. For a different role,
+   a persona can name its own file in its `config.json` entry and keep its
+   role instructions there. Keep project instructions in the working
+   directory’s `CLAUDE.md`.
 3. Write `$STATE_DIR/system-prompt.md` from the template, keeping its
    Communication and persona sections and adapting its Role section to the
    operator's answer.
@@ -597,11 +599,12 @@ instead of in Slack.
 
 If each working directory's `CLAUDE.md` already tells its persona everything,
 including to answer through the Slack `reply` tool, the operator can set
-`"system_prompt_mode": "none"` instead: only `CLAUDE.md` is used and
-`append_system_prompt_file` is ignored. If the operator skips this step, warn
-them that personas may not answer in Slack.
+`"system_prompt_mode": "none"` to ignore `append_system_prompt_file` and
+keep CSCB’s tag description. If the operator skips this step, warn them that
+personas may answer only in their terminals, where nobody sees the reply.
 
-Both are server-wide settings (Step 10 says when they take effect).
+Each persona can override either prompt setting independently. On a running
+server, confirm changes to these keys as described in Step 10.
 
 ---
 
@@ -647,7 +650,12 @@ by hand any `PermissionRequest` entry whose `hooks[].command` ends in
 
 ### Step 10 — How the change takes effect
 
-Explain the case that matches Step 3. Link to [Reload](../../docs/reload.md).
+If only the prompt file contents changed, there is no pending change and
+no `reload-applied` line. Skip confirmation and explain the prompt timing below.
+
+For configuration or credentials changes, use the server state from Step 3
+and link to [Reload](../../docs/reload.md).
+
 Earlier-release upgrade preparation follows the maintained joint procedure;
 current-release refusal repair uses the ordinary confirmation below, without
 installing a bridge. In both cases confirm only after reviewing all current
@@ -706,26 +714,25 @@ take effect at the persona's next Launch or the next server start, whichever
 comes first. Confirmation keeps bots running and connected, with their conversations;
 a server restart also applies reactions when reconnect needs no Launch.
 
-Most other server-wide changes, such as `port`, are recorded when confirmed
-and take effect at the next server start. See `docs/reload.md`'s
-`## When next-launch and server-wide changes take effect` for these and the
-CLI timeout exceptions. `append_system_prompt_file` and `system_prompt_mode` from Step 7
-are part of the agent-director template the server registers once, at start.
-On a running server, a confirmation doesn't change that template: every
-persona, including one the same change adds, keeps launching with the system
-prompt settings the server started with. So whenever Step 7 changed anything
-on a running server, the operator waits for the `reload-applied` line, then
-runs:
+Confirmed `append_system_prompt_file` and `system_prompt_mode` changes, own or
+inherited, apply at the affected persona's next Launch with `fresh_system_prompt`
+set to `true`. A conversation started by an earlier release uses top-level
+changes then and waits for a fresh conversation for its own overrides.
+With `fresh_system_prompt` set to `false`, a resume defers changes until the
+next fresh conversation.
 
-```bash
-claude-slack-channel-bots clean_restart --server
-```
+The file in use is read at the next Launch with `fresh_system_prompt` true
+or at the next fresh conversation with it false. For a configuration edit,
+wait for `reload-applied` first.
 
-It restarts the server and relaunches every persona; conversations resume
-unless a confirmed `claude_config_dir` change, or a `model` or `effort` that
-differs from what the conversation started with, starts that persona fresh.
-The operator runs it from a terminal; you never do. Run from a bot's own
-session, it ends that session and leaves the server down.
+To bring the next Launch forward, the operator can run
+`claude-slack-channel-bots clean_restart <bot>` from a terminal.
+No `clean_restart --server` is required for prompt changes.
+A restart that resumes a conversation cannot force a fresh one.
+
+Most other server-wide changes, such as `port`, take effect at the next
+server start after confirmation. See [reload timing](../../docs/reload.md#when-next-launch-and-server-wide-changes-take-effect)
+for the CLI timeout exceptions.
 
 After the change is applied (a confirmation or a first start), confirm each
 new persona came up: `server.log` has its `persona-start` line
@@ -774,11 +781,11 @@ Report:
   skipped.
 - agent-director: installed (version) or missing.
 - settings.json orphan legacy hooks: none, or found (needs cleanup).
-- The next action from Step 10: start the server, or read and confirm
-  `config.json.pending`. On a running server where Step 7 changed
-  `append_system_prompt_file`, the system-prompt file or `system_prompt_mode`,
-  add: after `reload-applied`, run `claude-slack-channel-bots clean_restart --server`
-  from a terminal.
+- For configuration changes, give the next action from Step 10. Start the
+  server or read and confirm `config.json.pending` as appropriate. For prompt
+  file content alone there is no pending change and no `reload-applied` line.
+  Explain which changes reach each persona at the next Launch and which
+  wait for a fresh conversation (Step 10).
 - How to confirm each new persona came up (Step 10).
 
 If a persona doesn't come up or doesn't answer, point the operator to

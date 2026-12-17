@@ -2,6 +2,7 @@
 
 import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
+import { prepareBotSystemPrompt, preparePersonaSystemPrompts } from '../src/bot-system-prompt.ts'
 import {
   DEFAULT_REPLY_CHUNK_LIMIT,
   DEFAULT_REPLY_CHUNK_MODE,
@@ -25,6 +26,7 @@ import {
   indicesOf,
   insideMain,
   loadedConfigName,
+  maskLiterals,
   objectProperties,
   onlyCallArguments,
   shutdownBody,
@@ -909,21 +911,13 @@ describe('in-place consumers read the applied config onApplied swaps, at call ti
 })
 
 // ---------------------------------------------------------------------------
-// Server-wide settings keep their start-time values until the next start
+// Server-wide settings after a confirmed apply
 // ---------------------------------------------------------------------------
 
-describe('server-wide settings keep their start-time values after a confirmed apply (the server-wide row)', () => {
-  // Every consumer of a server-wide setting reads the applied config holder
-  // (at call time, as the consumers above, or once at start, as the
-  // listener's bind and port). After an apply that holder is exactly what
-  // configInEffect makes of the start-time config and the confirmed one, so
-  // no consumer can see a confirmed server-wide value before the next start,
-  // except the allow_invited_channels switch, the one server-wide setting
-  // applied in place.
-  // The acknowledgement reaction and the reply chunk settings reach their
-  // consumers (the two stage callbacks and the reply tool) through the one
-  // accessor getReplySettings, which reads the same holder at call time
-  // (pinned by the last tests of this block).
+describe('server-wide settings after a confirmed apply', () => {
+  // configInEffect keeps the holder's start-time server-wide values except
+  // for the channel mode switch. Only Shared Prompt File preparation reads
+  // the confirmed top-level prompt settings directly from the controller.
   test('configInEffect takes the confirmed persona set and allow_invited_channels switch and keeps every other server-wide setting of the start-time config', () => {
     const startTime = makePersonaConfig({ claude_config_dir: '/start/claude', box_admin_channel: 'C0START01' }, '/start-base')
     const persona = startTime.personas[0]!
@@ -982,16 +976,13 @@ describe('server-wide settings keep their start-time values after a confirmed ap
     expect(inEffect).not.toBe(applied)
   })
 
-  test('the applied config holder is written only by the start and by onApplied\'s configInEffect, and nothing reads the reload controller\'s own applied config or writes into it', () => {
+  test('only startup and onApplied replace the config holder, without mutating the underlying configs', () => {
     const { loaded, outcome, assignAt } = startResolution(SERVER_CODE)
     const writes = [...SERVER_CODE.matchAll(new RegExp(`(?<![\\w.$])${loaded}\\s*(?:[-+*/|&?]{1,2})?=(?![=>])\\s*([^\\n;]*)`, 'g'))]
     const startTime = startTimeConfig()
     const param = (controllerProps().get('onApplied') ?? '').match(/^\(?\s*(\w+)/)![1]!
     expect(writes.map((w) => w[1]!.trim()).sort()).toEqual([`${outcome}.config`, `configInEffect(${startTime}, ${param})`].sort())
     expect(writes.find((w) => w[1]!.trim() === `${outcome}.config`)!.index).toBe(assignAt)
-    // The controller's applied() carries a confirmed change's server-wide
-    // values; a consumer bound to it would apply them at once.
-    expect(indicesOf(/\.\s*applied\s*\(/g, SERVER_CODE)).toEqual([])
     // The start's config is the controller's own object until a whole-value
     // write replaces the holder, so a member write through it would change the
     // config detection compares config.json with, and that alone would be a
@@ -1002,6 +993,46 @@ describe('server-wide settings keep their start-time values after a confirmed ap
       const mutation = `\\bObject\\s*\\.\\s*(?:assign|defineProperty|defineProperties)\\s*\\(\\s*${config}\\s*[,)]|\\bdelete\\s+${config}\\b`
       expect([config, indicesOf(new RegExp(`${memberWrite}|${mutation}`, 'g'), SERVER_CODE)]).toEqual([config, []])
     }
+  })
+
+  test('only the installed prompt preparer can read the reload controller’s applied config', () => {
+    const { controller } = startResolution(SERVER_CODE)
+    const read = onlyMethodCall('applied')
+    expect(read.receiver).toBe(controller)
+    // Reject additional property access too, including aliases and writes.
+    expect(indicesOf(/\.\s*applied\b|\[\s*['"]applied['"]\s*\]/g, SERVER_CODE)).toHaveLength(1)
+    const installed = onlyCallArguments(SERVER_CODE, 'setSystemPromptPreparer').trim()
+    expect(installed).toBe('prepareSystemPrompt')
+    const declarations = indicesOf(/\bconst\s+prepareSystemPrompt\s*=/g, SERVER_CODE)
+    expect(declarations).toHaveLength(1)
+    expect(atMainTopLevel(SERVER_CODE, declarations[0]!)).toBe(true)
+    const [start, end] = balancedAfter(SERVER_CODE, declarations[0]!, '{', '}')
+    expect(read.at).toBeGreaterThan(start)
+    expect(read.at).toBeLessThan(end)
+    const body = maskLiterals(SERVER_CODE.slice(start, end))
+    expect(body.replace(/\s+/g, ' ')).toContain(`const applied = ${controller}.applied()?.config if (!applied)`)
+    expect(splitTopLevel(onlyCallArguments(body, 'prepareBotSystemPrompt'))).toEqual(['applied', 'STATE_DIR'])
+    expect(splitTopLevel(onlyCallArguments(body, 'preparePersonaSystemPrompts'))).toEqual(['persona', 'applied', 'STATE_DIR'])
+    // The binding, method, guard and two arguments exhaust every occurrence.
+    // Even a write, alias or other use of the same local would add a sixth.
+    expect(indicesOf(/\bapplied\b/g, body)).toHaveLength(5)
+  })
+
+  test.each(['startup', 'launch'])('%s preparation reads only the two top-level prompt settings', phase => {
+    const config = makePersonaConfig()
+    const reads = new Set<PropertyKey>()
+    const applied = new Proxy(Object.freeze(config), {
+      get(target, key, receiver) {
+        reads.add(key)
+        return Reflect.get(target, key, receiver)
+      },
+    })
+    // No operator path is configured and both generated writes stay in memory.
+    const io = { writeFile: () => {} }
+    const persona = config.personas[0]!
+    if (phase === 'startup') prepareBotSystemPrompt(applied, persona.working_directory, io)
+    else preparePersonaSystemPrompts(persona, applied, persona.working_directory, io)
+    expect([...reads].sort()).toEqual(['append_system_prompt_file', 'system_prompt_mode'])
   })
 
   // carry: the reply chunking must not follow a confirmed server-wide change

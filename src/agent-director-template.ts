@@ -49,7 +49,7 @@ import {
 import { getClient, AGENT_DELIVERY_TEMPLATE_NAMES } from './agent-director-client.ts'
 import { recordStartupError } from './startup-errors.ts'
 import type { AgentDelivery, PersonaConfig } from './config.ts'
-import { effectiveClaudeConfigDirs } from './persona-identity.ts'
+import { effectiveClaudeConfigDirs, personaSystemPromptPath } from './persona-identity.ts'
 import { describeLogMessage, describeThrownValue, isSafeIdentifier } from './persona-connection-errors.ts'
 import { deliveryLaunchFailureNameOf } from './ad-error-class.ts'
 
@@ -166,8 +166,8 @@ export const EFFORT_ARG_PREFIX = '--effort='
  * the two share their options. The template carries all configured memory rules;
  * an individual spawn stores only its persona's rule. Exported for direct testing.
  *
- * MCP tools without channel arguments, and one
- * mandatory appended prompt file shared by every persona.
+ * MCP tools without channel arguments, and one mandatory appended prompt
+ * file: the persona's for a spawn, the shared file for a boot template.
  *
  * Then `--model=<value>` when `startValues.model` is set and
  * `--effort=<level>` when `startValues.effort` is set, each one element
@@ -181,15 +181,17 @@ export const EFFORT_ARG_PREFIX = '--effort='
  */
 export function buildStartAgentArgs(
   config: Pick<PersonaConfig, 'mcp_config_path' | 'fresh_system_prompt' | 'personas'>,
-  startValues?: { model?: string; effort?: string; claude_config_dir?: string },
+  startValues?: { key: string; model?: string; effort?: string; claude_config_dir?: string },
 ): string[] {
   const agent_args: string[] = [
     '--mcp-config',
     config.mcp_config_path,
   ]
 
-  // the shared composed file is mandatory in every mode.
-  agent_args.push('--append-system-prompt-file', botSystemPromptPath(resolveServerStateDir()))
+  const stateDir = resolveServerStateDir()
+  agent_args.push('--append-system-prompt-file', startValues
+    ? personaSystemPromptPath(stateDir, startValues.key)
+    : botSystemPromptPath(stateDir))
 
   // AD preserves agent_args on resume, but not the template's permissions overlay.
   agent_args.push('--allowedTools', REPLY_TOOL_ALLOW_RULE, ...deriveMemoryReadAllowRules({ personas: startValues ? [startValues] : config.personas }))

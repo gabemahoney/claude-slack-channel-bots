@@ -333,6 +333,7 @@ import {
   MIN_AGENT_DIRECTOR_CALL_TIMEOUT_MS,
   PERSONA_DM_KEYS,
   PERSONA_ENTRY_KEYS,
+  PERSONA_OWN_SETTING_KEYS,
   PERSONA_TOP_LEVEL_KEYS,
   prefixRelatedKeysReason,
   resolvePersonaConfig,
@@ -393,8 +394,10 @@ import {
 import { ONSET_TEMPLATES, tmuxServerChangedOnset } from '../src/outage-state.ts'
 import { THREAD_MEMORY_LOOKUP_METHODS, type ThreadMemoryLookupMethod } from '../src/thread-memory.ts'
 import { STUCK_LAUNCH_HELD_HEAD, STUCK_LAUNCH_RELAUNCHING_HEAD } from '../src/pending-row.ts'
+import { buildOwnPromptFileWarning } from '../src/bot-system-prompt.ts'
 import { renderLogMessageText } from '../src/persona-connection-errors.ts'
 import {
+  buildDeliveryDiagnostic, SYSTEM_PROMPT_UNWRITABLE,
   channelDeliverySetCause,
   FUNGIBLE_REFUSAL_TEXTS,
   NO_STORED_CHOICE,
@@ -471,6 +474,7 @@ import {
   MODE_SWITCH_SETTING,
   modeSwitchLine,
   NEXT_LAUNCH_SETTINGS,
+  nextLaunchClause,
   NO_EFFECTIVE_CHANGE,
   PENDING_PREVIEW_TITLE,
   renderPreviewLines,
@@ -978,6 +982,8 @@ describe('README.md', () => {
       effort: 'Kept until the next launch',
       agent_delivery: 'Kept until the next launch',
       busy_send_timing: 'Kept until the next launch',
+      append_system_prompt_file: 'Kept',
+      system_prompt_mode: 'Kept',
       queued_ack_reaction: 'Kept',
       ack_reaction: 'Kept',
     }
@@ -1114,7 +1120,7 @@ describe('README.md', () => {
         [SWITCH_ROW.label, () => SWITCH_ROW],
         [SHARED_REVIEW_ROW.label, () => SHARED_REVIEW_ROW],
         [AGENT_DELIVERY_ROW.label, () => AGENT_DELIVERY_ROW],
-        ...['queued_ack_reaction', 'ack_reaction'].map(label => [label, () => {
+        ...PERSONA_OWN_SETTING_KEYS.map(label => [label, () => {
           const matches = EXPECTED.nextLaunch.filter(row => row.label === label)
           expect(matches).toHaveLength(1)
           return matches[0]!
@@ -1341,7 +1347,7 @@ describe('README.md', () => {
       test.each(EXAMPLE_HEADINGS)('every path in the example under "%s" resolves under the injected temp home or the temp config dir', (heading) => {
         const { config } = loadExample(heading)
         const paths = [
-          ...config.personas.flatMap((p) => [p.credentials_file, p.working_directory, p.claude_config_dir]),
+          ...config.personas.flatMap((p) => [p.credentials_file, p.working_directory, p.claude_config_dir, p.append_system_prompt_file]),
           ...SERVER_PATH_SETTINGS.map((setting) => config[setting]),
         ].filter((path): path is string => path !== undefined)
         expect(paths.filter((path) => !path.startsWith(`${dir}/`))).toEqual([])
@@ -4985,6 +4991,33 @@ function agentDeliveryCurrentReleaseEntry(changelog: string): string {
   return flat(entries[0])
 }
 
+const PROMPT_RELEASE_ELEMENT = 'persona prompt keys and confirmed next-launch timing appear together'
+const PROMPT_RELEASE_ITEMS = [
+  code('append_system_prompt_file'), code('system_prompt_mode'), /\bpersonas?\b/i, /\bconfirm/i,
+  /\bown\b/i, /\binherit/i, /next launch/i, /\(docs\/reload\.md(?:#[\w-]+)?\)/,
+]
+
+const PROMPT_UPGRADE_ELEMENT = 'per-persona launch files, earlier conversations and the ordered fresh-start procedure'
+const PROMPT_UPGRADE_ITEMS = [
+  /(?:each persona|per.persona|persona.s own)[^.]*prompt file[^.]*launch|launch[^.]*prompt file[^.]*each persona/i,
+  /`fresh_system_prompt`[^.]*\btrue\b[^.]*earlier release[^.]*shared prompt file/i,
+  /shared prompt file[^.]*tag description[^.]*readable[^.]*(?:server-wide|top-level)[^.]*file/i,
+  /(?:applied|confirmed) (?:top-level|server-wide) mode/i,
+  /(?:own|override)[^.]*next fresh conversation/i,
+  /\bfalse\b[^.]*(?:keep|retain)[^.]*prompt[^.]*fresh conversation/i,
+  /`resume_enabled`[^.]*\bfalse\b[^.]*preview[^.]*confirm[^.]+(?:check|verify)[^.]*`config\.json\.last-applied`/i,
+  /`config\.json\.last-applied`.*`claude-slack-channel-bots clean_restart --server`[^.]*fresh conversations/i,
+  /clean_restart --server`.*(?:restore|re-enable|set back)[^.]*`resume_enabled`[^.]*confirm[^.]*(?:server start|restart the server)/i,
+]
+
+/** Follow the feature note through publication, excluding numbered downgrade steps. */
+function promptReleaseNote(text: string): string {
+  const notes = textUnits(text).filter(unit => unit.startsWith('- ') &&
+    unit.includes(code('append_system_prompt_file')) && unit.includes(code('system_prompt_mode')))
+  const note = notes.find(unit => lacking(unit, PROMPT_RELEASE_ITEMS).length === 0)
+  return note ?? notes[0] ?? ''
+}
+
 /**
  * One row element of the release entry: its name and its check,
  * which returns the CHANGELOG text's problems (`[]` when the element holds).
@@ -5001,6 +5034,8 @@ const RELEASE_ENTRY_CHECKS: [element: string, problems: (changelog: string) => s
     ]
   }],
   [AGENT_DELIVERY_RELEASE_ELEMENT, changelog => docRowProblems(agentDeliveryReleaseEntry, AGENT_DELIVERY_RELEASE_ITEMS, changelog)],
+  [PROMPT_RELEASE_ELEMENT, text => docRowProblems(promptReleaseNote, PROMPT_RELEASE_ITEMS, text)],
+  [PROMPT_UPGRADE_ELEMENT, text => docRowProblems(promptReleaseNote, PROMPT_UPGRADE_ITEMS, text)],
   [AGENT_DELIVERY_CURRENT_RELEASE_ELEMENT, changelog => docRowProblems(agentDeliveryCurrentReleaseEntry, AGENT_DELIVERY_CURRENT_RELEASE_ITEMS, changelog)],
   ...BREAKING_NOTE.map(([part, pattern]): [string, (changelog: string) => string[]] => [
     `the breaking note: ${part}`,
@@ -5196,6 +5231,20 @@ describe('the CHANGELOG release entry, read through OPERATOR_TEXTS (list)', () =
       ...AGENT_DELIVERY_CURRENT_RELEASE_ITEMS.map((item): [string, string, (text: string) => string] => [
         AGENT_DELIVERY_CURRENT_RELEASE_ELEMENT, `current note lacking ${String(item)}`,
         text => withItemCut(text, agentDeliveryCurrentReleaseEntry, item),
+      ]),
+      ...PROMPT_RELEASE_ITEMS.map((item): [string, string, (text: string) => string] => [
+        PROMPT_RELEASE_ELEMENT, `prompt note lacking ${String(item)}`,
+        text => {
+          const note = promptReleaseNote(text)
+          expect(lacking(note, PROMPT_RELEASE_ITEMS)).toEqual([])
+          const cut = note.replace(new RegExp(typeof item === 'string' ? escapeRegExp(item) : item.source, 'gi'), 'omitted')
+          expect(cut).not.toBe(note)
+          return text.replace(rawLiteral(note), () => cut)
+        },
+      ]),
+      ...PROMPT_UPGRADE_ITEMS.map((item): [string, string, (text: string) => string] => [
+        PROMPT_UPGRADE_ELEMENT, `upgrade note lacking ${String(item)}`,
+        text => withItemCut(text, promptReleaseNote, item),
       ]),
       ...BREAKING_NOTE.map(([part]): [string, string, (text: string) => string] => [`the breaking note: ${part}`, "the breaking note dropped, as in the contract entry", breakingNote]),
       ['`access.json` is kept until rollback is no longer wanted, because the previous CSCB reads it', 'the keep sentence dropped', (text) =>
@@ -7474,6 +7523,11 @@ const READ_PANE_CHECK = `agent-director read-pane --instance-id ${PERSONA_INSTAN
  * passage and its items; titles rendered from `src/`, labels imported.
  */
 const DEBUG_SKILL_NOTICE_ROWS: readonly DocRow[] = [
+  ['pending prompt changes distinguish earlier conversations on own and inherited lines', sectionOf(DEBUG_SKILL_FILE, '### Pending changes'), [
+    () => nextLaunchClause('append_system_prompt_file', 'own'),
+    () => nextLaunchClause('system_prompt_mode', 'top-level'),
+    () => nextLaunchClause('append_system_prompt_file', 'top-level', true),
+  ]],
   ['retired persona: a removed persona\'s row is kept until expire and never resumed', sectionOf(DEBUG_SKILL_FILE, '## A persona was added or removed by a confirmed change'), [
     ci("its agent-director row is kept until agent-director's `expire` removes it"),
     ci('which is never resumed'),
@@ -8603,6 +8657,13 @@ const R55_DOWNGRADE_ROWS: readonly DocRow[] = [
     /Verify `config\.json\.last-applied`.{0,24}no longer.{0,24}either key/i, /before.{0,24}earlier loader.{0,24}either file/i,
     /Remove.{0,200}preview.{0,32}confirm.{0,80}Verify `config\.json\.last-applied`.{0,80}before.{0,24}earlier loader.{0,24}either file/i,
     /Confirm.{0,24}removal.{0,24}bridge.{0,24}only.{0,24}inputs.{0,24}already load/i, /bridge.{0,80}without timing/i,
+  ]],
+  ['Downgrading: remove persona prompt overrides, confirm and check the applied record before rollback', downgradeStep(2), [
+    /Remove[^;]*`append_system_prompt_file`[^;]*from every (?:Claude )?Bot/i,
+    /Remove[^;]*`system_prompt_mode`[^;]*from every (?:Claude )?Bot/i,
+    /from every (?:Claude )?Bot[^.]*`config\.json` edit[.;] read the pending (?:ordinary )?preview and confirm on this running/i,
+    /verify `config\.json\.last-applied` contains neither persona prompt key\b/i,
+    /never hand.edit/i, /(?:do not|never)[^.]*remove[^.]*top.level defaults/i,
   ]],
   ['Downgrading: step 3 stops bots before installing the earlier build and restoring its Claude pin', downgradeStep(3), [
     ci('disable autostart'), ci('check success'), /stop --stop-bots/,
@@ -9999,15 +10060,93 @@ const POST_HOLD_ROW = `arrival order and one in flight hold across sources; a re
 /** The R44 privacy row's element, which its reversal cases look up. */
 const PRIVACY_ROW = `privacy: undelivered and removed-persona text persists, delivered text is removed when the queue is compacted, at each start and ${COMPACTION_CADENCE}, and a message that joined a thread is kept until Thread Memory has saved that join or no longer needs it`
 
-/** Uncovered R44 facts only; marker and fixed notice rows stay above. */
+const PROMPT_TIMING_ITEMS = [
+  /`append_system_prompt_file` (?:or|and) `system_prompt_mode`(?: changes)?, own or inherited,[^.]*apply at (?:the persona's |the )?next launch/i,
+  /earlier release gets top-level changes at its next launch\b[^.]* and own changes at its next fresh conversation/i,
+  /fresh_system_prompt[^.]*false[^.]*fresh conversation/i,
+]
+const PROMPT_TIMING_EDITS = [
+  ['own or inherited', 'own only'],
+  ['top-level changes at its next launch', 'top-level changes at its next fresh conversation'],
+  ['own changes at its next fresh conversation', 'own changes at its next launch'],
+] as const
+
+const PROMPT_SELECTION = 'the tag always survives and a persona’s own file replaces the inherited obedience instructions'
+const PROMPT_OWN = /(?:a |each )?persona (?:can |may )?(?:set|choose|use|name|select)s? its own (?:operator |prompt )?file/i
+const PROMPT_INHERIT = /otherwise[,]? (?:it |the persona )?inherits? the (?:server-wide|top-level|default) (?:prompt )?file/i
+const PROMPT_REPLACE = /(?:own|persona.s) (?:prompt )?file replaces (?:the |its )?(?:default|shared|top-level|server-wide) (?:prompt )?file/i
+const OBSOLETE_UNIVERSAL_FILE = /(?:one|same|single|shared) file[^.]*every persona|file (?:is )?(?:shared by|appended to) every persona/i
+const EXAMPLE_CLAUDE = 'skills/EXAMPLE_CLAUDE.md'
+const PROMPT_SETUP = /^### Step \d+ — System prompt for the personas$/
+const OWN_WARNING = buildOwnPromptFileWarning({ name: '<name>', key: '<key>' }, '<path>')
+const WRITE_FAILURE = buildDeliveryDiagnostic(SYSTEM_PROMPT_UNWRITABLE, '<key>', 'path="<path>" code=<errno>')
+
+/** Operator guidance with in-memory omissions. Marker and fixed notice rows stay above. */
 const QUEUED_DOC_ROWS: readonly (readonly [file: string, heading: HeadingMatch | undefined, element: string, required: readonly (string | RegExp)[], example: string])[] = [
+  [CONFIGURATION_DOC, '### Next-launch settings', 'own and inherited prompt timing', PROMPT_TIMING_ITEMS,
+    'Confirmed changes to `append_system_prompt_file` or `system_prompt_mode`, own or inherited, apply at the next launch. A conversation started by an earlier release gets top-level changes at its next launch and own changes at its next fresh conversation. With `fresh_system_prompt` false wait for a fresh conversation.'],
+  [SERVER_SETTINGS_DOC, '## Server-wide settings', 'both prompt defaults have persona overrides', [
+    /\| `append_system_prompt_file` \|[^|\n]*\|[^|\n]*\|[^|\n]*persona can override the file\b/i,
+    /\| `system_prompt_mode` \|[^|\n]*\|[^|\n]*\|[^|\n]*persona can override the mode\b/i,
+    /(?:prompt (?:defaults|keys|settings)|`system_prompt_mode`)[^.;]*next launch/i,
+  ], 'Prompt defaults apply at each inheriting persona’s next Launch.\n| `append_system_prompt_file` | string | absent | Each persona can override the file. |\n| `system_prompt_mode` | string | append | Each persona can override the mode. |'],
+  [RELOAD_DOC, '## Reading the preview', 'prompt changes and nonblocking file warnings', [
+    'append_system_prompt_file', 'system_prompt_mode', /own[^.]*prompt/i, /(?:prompt|system_prompt_mode)[^.]*inherited by/i,
+    /warning[^.]*?(?:can (?:still )?confirm|allows? confirmation|(?:does not|doesn't|doesn’t) (?:block|prevent) confirmation)/i,
+    /`none`[^.]*no warning/i,
+  ], 'An own append_system_prompt_file or system_prompt_mode change and a default inherited by others. A warning allows confirmation. Mode `none` gives no warning.'],
+  [RELOAD_DOC, '## When next-launch and server-wide changes take effect', 'prompt exceptions for resumed conversations', PROMPT_TIMING_ITEMS,
+    'Confirmed `append_system_prompt_file` and `system_prompt_mode` changes, own or inherited, apply at the next launch. A conversation started by an earlier release gets top-level changes at its next launch, even on a persona with overrides, and own changes at its next fresh conversation. With `fresh_system_prompt` false wait for the next fresh conversation.'],
+  [DEBUG_SKILL_FILE, '### Persona entries', 'prompt rejections give the exact safe rules and remedies', [
+    'append_system_prompt_file must be a string when set.', 'system_prompt_mode is invalid. Allowed values are: append, none.',
+    /rejected (?:values|data)[^.]*never echoed/i,
+    /append_system_prompt_file must be a string when set\.[^|]*\|[^|]*\|[^|]*\|[^|]*(?:omit|remove|inherit)/i,
+    /system_prompt_mode is invalid\.[^|]*\|[^|]*\|[^|]*\|[^|]*(?:omit|remove|inherit)/i,
+  ], 'Rejected values are never echoed.\nappend_system_prompt_file must be a string when set. | both | Wrong type | Supply a string or omit the key.\nsystem_prompt_mode is invalid. Allowed values are: append, none. | both | Invalid mode | Choose a mode or omit it to inherit.'],
+  [DEBUG_SKILL_FILE, '### Pending changes', 'own and grouped prompt warnings, unknown checks and remedies', [
+    'but at that launch its own append_system_prompt_file', 'so its persona prompt file holds the tag description only',
+    'whether its own append_system_prompt_file can be read at that launch could not be checked',
+    'the own append_system_prompt_file of', "so each one's persona prompt file holds the tag description only",
+    /(?:group|grouped)[^.]*cause/i, /(?:added[^.]*destructive|destructive[^.]*added)/i,
+    /(?:fix|check|correct)[^.]*path/i, /no persona inherits it; any conversation started by an earlier release gets it at its next launch, instance kept/,
+  ], "but at that launch its own append_system_prompt_file does not exist, so its persona prompt file holds the tag description only. whether its own append_system_prompt_file can be read at that launch could not be checked. Warnings for the own append_system_prompt_file of inheritors are grouped by cause, so each one's persona prompt file holds the tag description only. Check the path on added and destructive lines too. no persona inherits it; any conversation started by an earlier release gets it at its next launch, instance kept."],
+  [DEBUG_SKILL_FILE, '### Unreadable persona prompt file', 'own prompt warning, no fallback, suppression and earlier conversations', [
+    '**Line:** ' + code(OWN_WARNING), '**Meaning:**', '**Cause:**', '**Fix:**',
+    /(?:no fallback|(?:does not|never) fall[s]? back) to the (?:server-wide|shared|top-level) file/i,
+    /`none`[^.]*(?:neither reads|does not read|no read)[^.]*(?:nor (?:logs|warns)|or (?:log|warn)|no warning)/i,
+    /(?:once|one warning) per launch[^.]*collision/i,
+    /earlier release[^.]*still (?:reads|uses) the shared prompt file/i,
+  ], '**Line:** ' + code(OWN_WARNING) + ' **Meaning:** No fallback to the server-wide file. `none` neither reads nor warns. One warning per launch, even after a collision. A conversation started by an earlier release still uses the Shared Prompt File. **Cause:** Unreadable file. **Fix:** Check permissions.'],
+  [DEBUG_SKILL_FILE, '### ' + code(SYSTEM_PROMPT_UNWRITABLE), 'either failed output blocks launch despite stale bytes and is retried', [
+    '**Line:** ' + code(WRITE_FAILURE), /`?path`?[^.]*persona prompt file[^.]*or[^.]*shared prompt file/i,
+    /(?:either|failed write)[^.]*(?:blocks|prevents)[^.]*launch[^.]*even if[^.]*readable/i, /(?:launch|CSCB) retr(?:ies|y)/i,
+  ], '**Line:** ' + code(WRITE_FAILURE) + ' `path` can name the Persona Prompt File or the Shared Prompt File. Either failure blocks launch even if the old file is readable. Launch retries follow backoff.'],
+  [WIZARD_FILE, PROMPT_SETUP, 'an own file replaces the shared default and can hold role instructions', [
+    PROMPT_REPLACE, /(?:shared|server-wide) default/i, /(?:own file[^.]*role|role[^.]*own file)/i, '`CLAUDE.md`',
+  ], 'An own file replaces the server-wide file. Use a shared default or put role instructions in an own file. Project instructions go in `CLAUDE.md`.'],
+  [EXAMPLE_CLAUDE, '# Role', 'the Role comment addresses just the file’s users and permits a persona-specific file', [
+    /<!--(?:(?!-->).)*personas (?:that|who) (?:use|share) this file/i, /<!--(?:(?!-->).)*(?:persona-specific|own) (?:prompt )?file/i,
+  ], '<!-- Describe the personas that use this file. A persona can use its own file. -->'],
+  [WIZARD_FILE, PROMPT_SETUP, 'prompt setup allows persona overrides', [
+    /(?:per.persona|persona[^.]*override|persona[^.]*own)/i, /(?:confirm|next launch)/i,
+  ], 'Each persona can override the defaults. Confirm a settings change on a running server.'],
+  [WIZARD_FILE, WIZARD_TAKES_EFFECT_HEADING, 'prompt config needs confirmation but a content edit alone has no reload', [
+    '`append_system_prompt_file`', '`system_prompt_mode`', /confirm[^.]*prompt[^.]*next launch|prompt[^.]*confirm[^.]*next launch/i,
+    /fresh_system_prompt[^.]*true/i, /false[^.]*fresh conversation/i,
+    /content[^.]*no pending/i, /content[^.]*?(?:no|without) [^.]*`reload-applied`/i,
+    /(?:no |without |do(?:es)? not (?:need|require) )(?:`[^`]*?)?clean_restart --server/i,
+  ], 'Confirmed `append_system_prompt_file` and `system_prompt_mode` changes apply at next Launch with `fresh_system_prompt` true. With false wait for a fresh conversation. Content alone makes no pending change and no `reload-applied` line. No `clean_restart --server` is required.'],
+  [WIZARD_FILE, /^### Step \d+ — Summary$/, 'summary separates prompt content from pending edits', [
+    /content[^.]*no (?:pending|`reload-applied`)/i, /next launch/i,
+  ], 'Prompt file content alone creates no pending change. It is read at the next Launch.'],
   [BOTS_DOC, RECEIVING_HEADING, 'CSCB types the tag; channel names and split parts are explained', [
     /CSCB[^.]*typ\w*[^.]*tag/i, '`channel_name`', /(?:name[^.]*without `#`|without `#`[^.]*name)/i,
     /`dm`/, /channel ID[^.]*(?:lookup|looked up|name)/i, /`part`[^.]*`k\/n`/,
   ], 'CSCB types one tag. `channel_name` is the name without `#`, `dm` for DMs, or the channel ID if the name lookup fails. `part` is `k/n`.'],
-  [BOTS_DOC, RECEIVING_HEADING, 'sender identity lets the shared prompt define whose instructions to follow; replies use the tool', [
+  [BOTS_DOC, RECEIVING_HEADING, 'sender identity lets the own or inherited prompt define whose instructions to follow; replies use the tool', [
     /sender[^.]*ID/i, /prompt[^.]*(?:whose|whom|obey|instructions to follow)/i, /(?:answer|repl)\w*[^.]*`reply`/i,
-  ], "Each message carries its sender's ID. The prompt defines whose instructions to follow. Bots answer through `reply`."],
+    /own (?:operator |prompt )?file/i, /inherit(?:s|ed)?[^.]*file/i,
+  ], "Each message carries its sender's ID. The persona's own prompt file or inherited file defines whose instructions to follow. Bots answer through `reply`."],
   [BOTS_DOC, RECEIVING_HEADING, 'received means stored, delivered means transcript-confirmed; an unconfirmed message may repeat', [
     /received[^.]*(?:stored|storage|queue)/i, /delivered[^.]*transcript/i, /at.least.once/i,
     /(?:unconfirmed|can(?:not|'t) confirm)[^.]*offer\w* again/i, /(?:more than once|duplicate)/i,
@@ -10061,10 +10200,14 @@ Each decision is saved before the affected reply moves on, and a failed save is 
     /Slack message[^.]*reconnect/i, /(?:`0`|zero)[^.]*(?:no reconnect|disabl\w*[^.]*reconnect)/i,
     /messages[^.]*wait[^.]*(?:reconnect|restart)/i,
   ], 'A Slack message triggers reconnect. At `0` no reconnect is made. Messages wait until reconnection or restart.'],
-  [SERVER_SETTINGS_DOC, '## Server-wide settings', 'tag instructions always survive prompt mode and one shared file supplies obedience instructions', [
+  [SERVER_SETTINGS_DOC, '## Server-wide settings', 'an unreadable prompt file warns and links to debugging', [
+    /\| `append_system_prompt_file` \|[^|]*\|[^|]*\|[^|]*(?:unreadable|cannot (?:be )?read|not readable)[^|]*warn/i,
+    /\| `append_system_prompt_file` \|[^|]*\|[^|]*\|[^|]*\]\([^)]*debug-slack-channel-bots[^)]*\)/i,
+  ], '| `append_system_prompt_file` | string | absent | An unreadable file warns. See [debug](../skills/debug-slack-channel-bots/SKILL.md). |'],
+  [SERVER_SETTINGS_DOC, '## Server-wide settings', PROMPT_SELECTION, [
     /tag description[^.]*always/i, /`system_prompt_mode`/, /`none`/,
-    /(?:one|same|single|shared) file[^.]*every persona/i, /(?:whom|whose)[^.]*(?:obey|follow)/i,
-  ], 'The tag description is always carried, with `system_prompt_mode` `none` included. One file serves every persona and defines whom to obey.'],
+    PROMPT_OWN, PROMPT_INHERIT, PROMPT_REPLACE, /(?:whom|whose)[^.]*(?:obey|follow)/i,
+  ], 'The tag description is always carried, with `system_prompt_mode` `none` included. Each persona can choose its own file. Otherwise it inherits the server-wide file. An own file replaces the server-wide file. Say whom to obey.'],
   [SERVER_SETTINGS_DOC, '## Server-wide settings', 'acknowledgement waits for the whole transcript receipt, an early reply or reaction suppresses it, and a held thread reply gets its queued reaction only once released', [
     /`ack_reaction`[^\n]*transcript[^\n]*whole message/i, /reply or reaction before delivery[^.]*suppress/i,
     /held thread reply gets its queued reaction only once released/i,
@@ -10142,14 +10285,15 @@ Each decision is saved before the affected reply moves on, and a failed save is 
 describe('R44: queued-delivery documentation', () => {
   test.each(QUEUED_DOC_ROWS)('%s: %s — %s', (file, heading, element, required) => {
     const passage = heading === undefined ? flat : sectionOf(file, heading)
-    expect({ file, element, missing: docRowProblems(passage, required, operatorText(file)) }).toEqual({ file, element, missing: [] })
+    expect({ file, element, missing: docRowProblems(passage, required, docText(file)) }).toEqual({ file, element, missing: [] })
   })
 
   // These controls remain runnable before the documentation pass: representative
   // prose is mutated in memory, never by changing a shipped file on disk.
   test.each(QUEUED_DOC_ROWS)('sensitivity: %s %s — %s', (file, heading, _element, required, example) => {
     const passage = heading === undefined ? flat : sectionOf(file, heading)
-    const text = `${heading ?? '# Example'}\n\n${example}`
+    const title = heading instanceof RegExp ? headings(docText(file)).find(h => heading.test(h.text))?.text : heading
+    const text = `${title ?? '# Example'}\n\n${example}`
     expect(docRowProblems(passage, required, text)).toEqual([])
     for (const item of required) {
       const pattern = typeof item === 'string' ? new RegExp(escapeRegExp(item), 'g') : new RegExp(item.source, `${item.flags.replace('g', '')}g`)
@@ -10160,6 +10304,12 @@ describe('R44: queued-delivery documentation', () => {
   })
 
   test.each([
+    [CONFIGURATION_DOC, 'own and inherited prompt timing', PROMPT_TIMING_EDITS],
+    [SERVER_SETTINGS_DOC, 'both prompt defaults have persona overrides', [
+      ['can override the file', 'cannot override the file'],
+      ['can override the mode', 'cannot override the mode'],
+    ]],
+    [RELOAD_DOC, 'prompt exceptions for resumed conversations', PROMPT_TIMING_EDITS],
     [BOTS_DOC, POST_HOLD_ROW, [
       [`up to ${POST_HOLD_SECONDS} seconds for the post`, `up to ${POST_HOLD_SECONDS * 10} seconds for the post`],
       ['and everything behind it waits too', 'and later items pass it'],
@@ -10207,14 +10357,37 @@ describe('R44: queued-delivery documentation', () => {
   })
 
   test.each([
+    [SERVER_SETTINGS_DOC, '## Server-wide settings', OBSOLETE_UNIVERSAL_FILE],
+    [SERVER_SETTINGS_DOC, '## Server-wide settings', /(?:missing|unreadable) file[^.]*silently skipped/i],
+    [BOTS_DOC, RECEIVING_HEADING, /use the shared prompt file to say whose/i],
+    [EXAMPLE_CLAUDE, '# Role', OBSOLETE_UNIVERSAL_FILE],
+    [WIZARD_FILE, PROMPT_SETUP, OBSOLETE_UNIVERSAL_FILE],
     [SCHEDULED_PROMPTS_DOC, '## The cron log', /`(?:delivered|no-session|http-error)`/i],
     [BOTS_DOC, '## Interject', /(?:scheduler|scheduled prompt)[^.]*POST/i],
     [DEBUG_SKILL_FILE, "### Symptom: A persona's instance waits at a startup prompt", /development.channels/i],
     [CONFIGURATION_DOC, '### Permission prompts', /(?:keep posting|until either instance takes messages)/i],
     [BOTS_DOC, RECEIVING_HEADING, OBSOLETE_SLACK_REDELIVERY],
   ] as const)('%s %s drops its obsolete delivery advice', (file, heading, obsolete) => {
-    expect(requiredSection(operatorText(file), heading, file)).not.toMatch(obsolete)
+    expect(requiredSection(docText(file), heading, file)).not.toMatch(obsolete)
   })
+
+  test.each([
+    ['can choose its own file', 'cannot choose its own file'],
+    ['Otherwise it inherits the server-wide file', 'Otherwise it receives nothing'],
+    ['own file replaces the server-wide file', 'own file stacks with the server-wide file'],
+  ])('sensitivity: the prompt row rejects reversing “%s”', (fact, reversal) => {
+    const [, , , required, example] = QUEUED_DOC_ROWS.find(row => row[2] === PROMPT_SELECTION)!
+    const changed = example.replace(fact, reversal)
+    expect(docRowProblems(flat, required, changed)).not.toEqual([])
+  })
+
+  test.each(['One file serves every persona.', 'The file is shared by every persona.'])(
+    'sensitivity: a universal file claim still fails alongside valid selection advice: %s', claim => {
+      const [, , , , example] = QUEUED_DOC_ROWS.find(row => row[2] === PROMPT_SELECTION)!
+      expect(example).not.toMatch(OBSOLETE_UNIVERSAL_FILE)
+      expect(example + ' ' + claim).toMatch(OBSOLETE_UNIVERSAL_FILE)
+    },
+  )
 
   test.each([
     'Slack redelivery adds no second queue item for only 10 minutes; keys are then forgotten.',
@@ -10333,9 +10506,9 @@ describe('R55: documented downgrade matches the executed safety barriers', () =>
 Downgrade only to a target supporting the current queue format: after \`submitted\` and \`submission-blocked\` records have been used, an older incompatible CSCB is unsupported even after draining, with no migration or replay workaround ([compatibility](agent-director.md#delivery-and-reconnect-compatibility)); follow all four phases even if configuration already fits. A state directory containing \`abandoned\` records must not be used with an incompatible release: it quarantines the abandonment and re-offers the retained message the operator locally abandoned; draining or compaction cannot make this safe, so keep abandonment records and retained history intact. Earlier releases without Reaction Notice support quarantine queued notices, which cannot be delivered there.
 
 1. **Stop sending and empty the queues:** while the current release runs, change every \`thread_hybrid\` channel to another delivery value and confirm; wait until every *Thread Memory not saved* or *Thread Memory unreadable* report has been followed by *Thread Memory recovered*; then restart once with \`claude-slack-channel-bots clean_restart --server\` to tidy the queues at start; wait until \`server.log\` shows every received item delivered or durably abandoned by the operator. Otherwise explicitly accept that remaining undelivered messages and Reaction Notices are lost on the earlier release. An item's \`message-delivered\` confirms delivery; \`message-abandoned\` confirms durable operator abandonment, not delivery; a reaction's \`reaction-received\` needs either outcome (delivery carries \`source=reaction\`) or \`reaction-withdrawn\`, which needs no delivered line.
-2. **Disable resume on the current release:** set \`resume_enabled\` to \`false\` in \`config.json\`, [confirm the pending change](reload.md#confirming-a-change), and verify \`config.json.last-applied\` holds \`resume_enabled: false\`; keep the server running until applied. Remove \`busy_send_timing\` together with \`agent_delivery\` from every Bot in the same \`config.json\` edit; read the pending preview and confirm on this running timing-capable release. Verify \`config.json.last-applied\` no longer holds either key before an earlier loader reads either file. Releases 0.19.2 and earlier refuse a configuration or record containing \`agent_delivery\`; the 0.19.4 bridge already rejects \`busy_send_timing\`. Confirm removal on the bridge only for inputs it can already load, without timing; removal makes no unsupported downgrade safe.
+2. **Disable resume on the current release:** set \`resume_enabled\` to \`false\` in \`config.json\`, [confirm the pending change](reload.md#confirming-a-change), and verify \`config.json.last-applied\` holds \`resume_enabled: false\`; keep the server running until applied. Remove \`append_system_prompt_file\` and \`system_prompt_mode\`, and remove \`busy_send_timing\` together with \`agent_delivery\` from every Bot in the same \`config.json\` edit; read the pending preview and confirm on this running timing-capable release. Verify \`config.json.last-applied\` no longer holds either key before an earlier loader reads either file. Releases 0.19.2 and earlier refuse a configuration or record containing \`agent_delivery\`; the 0.19.4 bridge already rejects \`busy_send_timing\`. Confirm removal on the bridge only for inputs it can already load, without timing; removal makes no unsupported downgrade safe.
 
-   Never hand-edit an adopted applied record. If the target release does not support \`queued_ack_reaction\`, remove it from \`config.json\`, confirm while the current server is running, and verify it is absent from \`config.json.last-applied\`. If the target release does not support \`model\` and \`effort\`, remove them from every persona that sets them, confirm while running and verify the applied record holds neither; these precautions replace no phase.
+   Never hand-edit an adopted applied record or remove supported top-level defaults. Verify \`config.json.last-applied\` contains neither persona prompt key. If the target release does not support \`queued_ack_reaction\`, remove it from \`config.json\`, confirm while the current server is running, and verify it is absent from \`config.json.last-applied\`. If the target release does not support \`model\` and \`effort\`, remove them from every persona that sets them, confirm while running and verify the applied record holds neither; these precautions replace no phase.
 3. **Stop with the bots and roll back both releases:** disable autostart, run \`claude-slack-channel-bots stop --stop-bots\` and check success; roll back agent-director and CSCB together, never CSCB alone.
 
    - **Save references:** while stopped, preserve \`config.json\`/\`config.json.last-applied\` outside the state directory as a current-format starting baseline (bridge-loadable, with neither \`agent_delivery\` nor \`busy_send_timing\`); phase 2 removed delivery choices, so it is not delivery-ready. Keep wanted per-Bot timing preferences, \`config.json.request\`, \`config.json.pending\`, \`config.json.apply\` and unconfirmed config differences separately as intent, not confirmation authority.
@@ -10360,6 +10533,16 @@ The earlier release ignores Thread Memory and leaves its files alone; it deliver
       expect(docRowProblems(passage, [item], edited).length).toBeGreaterThan(0)
     }
   })
+
+  test.each(['now contains both persona prompt keys', 'still contains one persona prompt key'])(
+    'phase 2 rejects an applied record that %s', reversal => {
+      const row = R55_DOWNGRADE_ROWS.find(([label]) => label.startsWith('Downgrading: remove persona prompt overrides'))!
+      const edited = documentedPhases.replace('contains neither persona prompt key', reversal)
+      expect(edited).not.toBe(documentedPhases)
+      expect(docRowProblems(row[1], row[2], documentedPhases)).toEqual([])
+      expect(docRowProblems(row[1], row[2], edited)).toHaveLength(1)
+    },
+  )
 
   test.each([
     ['AD restore before saving current files', 'save', 'ad'],

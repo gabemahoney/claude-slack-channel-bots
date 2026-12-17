@@ -3,7 +3,7 @@
  * Called by Test 26 in its private HOME, at settle_ms 1500 and 0.
  */
 import assert from 'node:assert/strict'
-import { appendFileSync, existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, lstatSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { join, resolve } from 'node:path'
 import { captureLiveLife, waitForLifeExit } from './ended-life.ts'
@@ -24,7 +24,8 @@ const { initOutageState } = await moduleAt('outage-state')
 const { installAdSettings, adSettleMsInEffect, adSettleWaitMsInEffect, AD_STATE_SETTLE_MAX_MS } = await moduleAt('ad-settings')
 const { personaKey, personaInstanceId } = await moduleAt('persona-identity')
 const { resolvePersonaConfig, resolveServerStateDir } = await moduleAt('config')
-const { prepareBotSystemPrompt } = await moduleAt('bot-system-prompt')
+const { preparePersonaSystemPrompts } = await moduleAt('bot-system-prompt')
+const { TAG_DESCRIPTION } = await moduleAt('tag-description')
 const { createConflictLatch, bindConflictNotice } = await moduleAt('conflict-latch')
 const { createPersonaEpisodes } = await moduleAt('persona-episodes')
 const { createDeliveryQueue } = await moduleAt('delivery-queue')
@@ -71,7 +72,7 @@ async function main() {
   assert.equal(adSettleWaitMsInEffect(), settleMs)
   sm.setDeliveryPersonaLookup((wanted: string) => wanted === key ? persona : undefined, () => config)
   sm.setConfiguredPersonaQuery((wanted: string) => wanted === key)
-  sm.setSystemPromptPreparer(() => prepareBotSystemPrompt(config, resolveServerStateDir()))
+  sm.setSystemPromptPreparer((launched: unknown) => preparePersonaSystemPrompts(launched, config, resolveServerStateDir()))
   await installSlackChannelBotTemplate(config)
 
   const notices: string[] = [], latchEvents: unknown[] = []
@@ -197,6 +198,16 @@ async function main() {
     const reportedAt = reads.find(read => ['waiting', 'working'].includes(read.state))?.completed ?? Date.now()
     lastReport = { pid: barrier.pid, hookCompletedAt, reportedAt }
     assert.equal(fresh.session_id, barrier.session_id, `${phase}: fresh read belongs to another conversation`)
+    // Use the already-qualified row, outside the timed get sequence. AD
+    // retains the original spawn arguments on ordinary and Held resumes.
+    const flag = '--append-system-prompt-file'
+    const args: string[] = fresh.agent_args
+    const path = join(process.env.SLACK_STATE_DIR!, `bot-system-prompt.${key}.md`)
+    assert.equal(fresh.instance_id, instance, `${phase}: wrong launch row`)
+    assert(args.filter(arg => arg.startsWith(flag)).length === 1 && args.includes(flag) &&
+      args[args.indexOf(flag) + 1] === path, `${phase}: expected exactly one prompt argument naming ${path}`)
+    assert(lstatSync(path).isFile() && readFileSync(path).equals(Buffer.from(TAG_DESCRIPTION)),
+      `${phase}: expected tag-only prompt at ${path}`)
     return fresh
   }
 

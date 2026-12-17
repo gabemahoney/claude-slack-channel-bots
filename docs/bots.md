@@ -93,7 +93,7 @@ If that rewrite fails, `server.log` shows a `template refresh: … failed` line.
 
 ## How a persona receives messages
 
-CSCB stores accepted messages and Reaction Notices, then delivers their text in a `<channel source="slack-channel-router" …>` tag. Every Slack message carries its sender’s ID; use the shared prompt file to say whose instructions to follow. The bot answers messages through `reply`; [Reaction Notices](#reaction-notices) need no reply.
+CSCB delivers stored messages and [Reaction Notices](#reaction-notices) in a `<channel source="slack-channel-router" …>` tag. Each Slack message carries its sender’s ID, so use the persona’s own prompt file or the inherited file to say whose instructions to follow. Bots answer messages through `reply` and need not answer Reaction Notices.
 
 The running Bot's Agent Delivery is **Typed** (`typed`), where CSCB types the tagged text into the terminal as a person would, or **Busy Send** (`busy_send`), which uses busy send to hold messages and hand them over when the Bot is ready. A covered Busy Send Bot can receive tagged messages inside agent-director hook output or a task notification; Claude Code may show this as a hook error, with a heading such as `[agent-director: message 1 of 2]`. When the contents are CSCB `<channel>` tags, the bot is told to handle them as ordinary messages. Typed is needed where Busy Send is refused, such as InferenceHub/Bedrock. See the [`agent_delivery` field reference](configuration.md#persona-fields); it is separate from each channel entry's `delivery`, which selects which messages reach the persona.
 
