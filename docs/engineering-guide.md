@@ -44,6 +44,15 @@ See [The Server Reaches a Session Only Through agent-director](#the-server-reach
 
 The server starts no tmux process and reaches a session only through agent-director, and never touches agent-director's `@ad_owner` label or its per-pane `@ad_pane` label. This preserves agent-director's ownership of every session. `tests/fmk-source-audit.test.ts` enforces the [Source Invariants](#source-invariants).
 
+## Primitives over orchestration
+
+- **Ship small operations.** Each call has one effect and a clear refusal. The docs show operators how to combine calls; one user's multi-step workflow is never built into the server.
+- **Ask first whether the outside can do it.** Before a requirement makes the server wait for, sequence, settle or lock across steps, check whether the operator can do it with existing calls or with one new call. If so, ship that call plus a documented recipe.
+- **Coordinate in the server only when the outside can't do it safely**, because it needs server-internal state or atomicity. The requirement states why.
+- **New server-side coordination needs the User's approval**, recorded on its requirements, before design starts.
+- **Reuse agent-director first**: [CSCB never replicates agent-director functionality](#layering-agent-director-owns-tmux).
+- **Reviews check it.** A PRD or SRD that adds a server state machine or multi-step coordinator names the one-call alternative and why it was rejected.
+
 ## Language, modules and code quality
 
 Use strict TypeScript, Bun for runtime and tests, ES2022, ESNext modules with bundler resolution, and explicit `.ts` import extensions.
@@ -390,6 +399,7 @@ Prioritize security, logic, missing tests, architecture, touched code quality, t
 Work is complete when it is merged to main, checks pass and documentation is updated.
 
 - Complete the assigned scope, required reviews and the checks in [docs/build-commands.md](build-commands.md); report pass/fail/not applicable and evidence. Record declined or unaddressed findings with reasons.
+- New server-side waiting, sequencing, settling or locking meets [Primitives over orchestration](#primitives-over-orchestration).
 - Update architecture, user docs, diagnostic catalogue and release notes when behavior requires them. Follow [docs/doc-writing-guide.md](doc-writing-guide.md), including shipped-text rules; keep `tests/shipped-docs.test.ts` and `tests/access-file-retired.test.ts` green. Manually check shipped texts outside their scan lists; never add an audit exemption to make text pass.
 - Commit in the working branch, include a work reference where applicable and record commit SHAs plus unresolved work. Have the changes independently reviewed and tested. Correct review findings and failed tests, then repeat the affected checks before merging. Resolve merge conflicts and verify the result.
 
