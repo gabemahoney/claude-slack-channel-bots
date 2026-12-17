@@ -6,6 +6,10 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
 
 ## Unreleased
 
+---
+
+## 0.20.0-rc.1 (2026-12-17)
+
 - Personas can set `queued_ack_reaction` and `ack_reaction` independently to a nonempty emoji name or JSON `false` (Off); omission inherits the matching top-level default. Confirmed own or inherited changes apply at the persona's next Launch or the next server start, whichever comes first, keeping the bot running and connected with its conversation at confirmation. Before downgrading to a loader without these persona keys, follow the [downgrade precaution](docs/migration.md#downgrading-to-an-earlier-release).
 
 - After a downgrade to 0.19.5, the immediately preceding release, every message this release accepted stays deliverable and replays there, including messages accepted while their persona's queued reaction was Off; 0.19.5 may add its own queued reaction to those. After upgrading again, a queued reaction 0.19.5 recorded on a message counts as that message's own, so the usual cleanup removes it. This holds for 0.19.5 only and lifts none of the queue restrictions in the [downgrade precaution](docs/migration.md#downgrading-to-an-earlier-release).
