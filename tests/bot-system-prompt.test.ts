@@ -4,9 +4,19 @@ import * as fs from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { TAG_DESCRIPTION } from '../src/tag-description.ts'
-import { botSystemPromptPath, prepareBotSystemPrompt } from '../src/bot-system-prompt.ts'
+import {
+  botSystemPromptPath, openOperatorPromptFile, operatorPromptFileProblem,
+  OPERATOR_PROMPT_FILE_NOT_REGULAR, prepareBotSystemPrompt,
+} from '../src/bot-system-prompt.ts'
+import {
+  configReadFailurePredicate, DEFAULT_PERSONA_CONFIG_FS, FILE_TOO_LARGE_CODE,
+  MAX_RELOAD_FILE_BYTES, type PersonaConfigFs,
+} from '../src/config.ts'
+import { FACT_UNKNOWN } from '../src/reload-plan.ts'
 import { makePersonaConfig } from './test-helpers/persona-config.ts'
-import { assertNoLeak } from './test-helpers/credentials.ts'
+import { assertNoLeak, LEAK_SENTINEL, sentinelInMessage } from './test-helpers/credentials.ts'
+import { runInFakeHome } from './test-helpers/fake-home-subprocess.ts'
+import { makeFifo, MKFIFO_TIMEOUT_MS, mkfifoAvailable } from './test-helpers/fifo.ts'
 
 // Fixed bytes: an independent pin, not derived from the production export.
 const FIXED_TAG = `Each message from CSCB (the Slack channel router) is delivered to this session as this tag:
@@ -24,6 +34,189 @@ const FIXED_TAG = `Each message from CSCB (the Slack channel router) is delivere
 let dir: string
 beforeEach(() => { dir = fs.mkdtempSync(join(tmpdir(), 'e4-prompt-')) })
 afterEach(() => { fs.rmSync(dir, { recursive: true, force: true }) })
+
+describe('operator prompt file', () => {
+  const privateText = 'private operator instruction'
+  const io = DEFAULT_PERSONA_CONFIG_FS
+
+  function ioError(code: unknown) {
+    return Object.assign(new Error(sentinelInMessage('prompt-io')), { code, detail: LEAK_SENTINEL })
+  }
+
+  function checkOutput(value: unknown) {
+    assertNoLeak(value)
+    expect(JSON.stringify([value]).includes(privateText)).toBe(false)
+  }
+
+  // Only the descriptor consumer should ever see prompt bytes.
+  function silent<T>(call: () => T): T {
+    const logs: unknown[][] = []
+    const spies = (['error', 'warn', 'log', 'info'] as const).map(method =>
+      spyOn(console, method).mockImplementation((...args: unknown[]) => { logs.push(args) }))
+    let result: T
+    try {
+      result = call()
+    } catch (error) {
+      checkOutput(error)
+      throw new Error('operator prompt API unexpectedly threw')
+    } finally {
+      for (const spy of spies) spy.mockRestore()
+      checkOutput(logs)
+      expect(logs).toHaveLength(0)
+    }
+    checkOutput(result)
+    return result
+  }
+
+  test.each([
+    ['empty', '', false],
+    ['ordinary', privateText, false],
+    ['above the config limit', 'a'.repeat(MAX_RELOAD_FILE_BYTES) + privateText, false],
+    ['symlink to a regular file', privateText, true],
+  ] as const)('%s is readable in full through the returned read-only descriptor', (_, content, symlink) => {
+    const file = join(dir, 'operator.md')
+    const bytes = Buffer.from(content)
+    fs.writeFileSync(file, bytes)
+    const path = symlink ? join(dir, 'link') : file
+    if (symlink) fs.symlinkSync(file, path)
+    expect(silent(() => operatorPromptFileProblem(path))).toBeUndefined()
+    const opened = silent(() => openOperatorPromptFile(path))
+    if (!opened.ok) throw new Error(opened.problem)
+    try {
+      expect(() => fs.writeSync(opened.fd, 'x')).toThrow()
+      expect(io.readFileFd(opened.fd, Infinity).equals(bytes)).toBe(true)
+    } finally { io.closeFile(opened.fd) }
+  })
+
+  test('replacing the pathname during fstat cannot redirect the checked descriptor', () => {
+    const file = join(dir, 'operator.md')
+    const replacement = join(dir, 'replacement')
+    fs.writeFileSync(file, privateText)
+    fs.writeFileSync(replacement, 'different instructions')
+    let checked: number | undefined
+    const opened = silent(() => openOperatorPromptFile(file, {
+      fstatFile(fd) {
+        const stats = io.fstatFile(fd)
+        checked = fd
+        fs.renameSync(replacement, file)
+        return stats
+      },
+    }))
+    if (!opened.ok) throw new Error(opened.problem)
+    try {
+      expect(opened.fd).toBe(checked!)
+      expect(io.readFileFd(opened.fd, Infinity).toString() === privateText).toBe(true)
+    } finally { io.closeFile(opened.fd) }
+  })
+
+  // A cleanup error follows the real close, even when the original failure was an errno.
+  function expectClosedUnread(path: string, problem?: string, fstatFile = io.fstatFile) {
+    const closed: number[] = []
+    let opened: number | undefined
+    let reads = 0
+    const overrides: Partial<PersonaConfigFs> = {
+      openFile: name => opened = io.openFile(name),
+      fstatFile,
+      readFileFd() { reads++; throw ioError('EIO') },
+      closeFile(fd) {
+        io.closeFile(fd)
+        closed.push(fd)
+        throw ioError('EBADF')
+      },
+    }
+    try {
+      if (problem === undefined) {
+        expect(silent(() => operatorPromptFileProblem(path, overrides))).toBeUndefined()
+      } else {
+        expect(silent(() => openOperatorPromptFile(path, overrides))).toEqual({ ok: false, problem })
+      }
+      expect(opened).toBeDefined()
+      expect(closed).toEqual([opened!])
+      expect(reads).toBe(0)
+    } finally {
+      if (opened !== undefined && !closed.includes(opened)) io.closeFile(opened)
+    }
+  }
+
+  test('preview closes a readable file without reading, even if cleanup fails', () => {
+    const path = join(dir, 'operator.md')
+    fs.writeFileSync(path, privateText)
+    expectClosedUnread(path)
+  })
+
+  test('directories and other non-regular descriptors are refused and closed unread', () => {
+    expect(OPERATOR_PROMPT_FILE_NOT_REGULAR).toBe('is not a regular file')
+    expectClosedUnread(dir, OPERATOR_PROMPT_FILE_NOT_REGULAR)
+    expect(silent(() => operatorPromptFileProblem(dir))).toBe(OPERATOR_PROMPT_FILE_NOT_REGULAR)
+    const path = join(dir, 'operator.md')
+    fs.writeFileSync(path, privateText)
+    expectClosedUnread(path, OPERATOR_PROMPT_FILE_NOT_REGULAR, () => ({ isFile: () => false, isDirectory: () => false }))
+  })
+
+  test.each([
+    ['safe errno', 'EIO', configReadFailurePredicate('EIO')],
+    ['malformed code', 42, FACT_UNKNOWN],
+  ] as const)('fstat failure with %s survives a second failure during close', (_, code, problem) => {
+    const path = join(dir, 'operator.md')
+    fs.writeFileSync(path, privateText)
+    expectClosedUnread(path, problem, () => { throw ioError(code) })
+  })
+
+  test.each([
+    ['missing path', undefined, configReadFailurePredicate('ENOENT')],
+    ['permission denied', (): Error => ioError('EACCES'), configReadFailurePredicate('EACCES')],
+    ['no errno', (): null => null, FACT_UNKNOWN],
+    ['unsafe errno', () => ioError('EIO ' + sentinelInMessage('unsafe')), FACT_UNKNOWN],
+    ['throwing errno getter', () => Object.defineProperty(ioError(null), 'code', { get() { throw ioError('EIO') } }), FACT_UNKNOWN],
+    ['config size code has no prompt limit', () => ioError(FILE_TOO_LARGE_CODE), FACT_UNKNOWN],
+  ] as const)('%s gives only the safe problem from both APIs', (_, error, problem) => {
+    const path = join(dir, 'missing.md')
+    const overrides = error && { openFile(): never { throw error() } }
+    expect(silent(() => openOperatorPromptFile(path, overrides))).toEqual({ ok: false, problem })
+    expect(silent(() => operatorPromptFileProblem(path, overrides))).toBe(problem)
+  })
+
+  const childTimeoutMs = 10_000
+  // Allow for FIFO creation and child termination before Bun's own test deadline.
+  const fifoTestTimeoutMs = MKFIFO_TIMEOUT_MS + childTimeoutMs + 5_000
+  test.skipIf(!mkfifoAvailable())('a writerless FIFO, including a swap just before open, is refused without blocking (requires mkfifo)', () => {
+    const fifo = join(dir, 'fifo')
+    const path = join(dir, 'operator.md')
+    makeFifo(fifo)
+    fs.writeFileSync(path, privateText)
+    // runInFakeHome throws on a signal, spawn failure or timeout.
+    const child = runInFakeHome({
+      home: dir, stateDir: join(dir, 'state'), tools: [], timeoutMs: childTimeoutMs,
+      modulePath: join(import.meta.dir, '../src/bot-system-prompt.ts'),
+      input: { fifo, path, config: join(import.meta.dir, '../src/config.ts') },
+      call: `
+        const fs = await import('node:fs')
+        const { DEFAULT_PERSONA_CONFIG_FS: io } = await import(input.config)
+        const direct = mod.operatorPromptFileProblem(input.fifo)
+        let opened, closed, reads = 0
+        const result = mod.openOperatorPromptFile(input.path, {
+          openFile(path) {
+            fs.renameSync(input.fifo, path)
+            return opened = io.openFile(path)
+          },
+          readFileFd() { reads++; throw new Error('unexpected read') },
+          closeFile(fd) { io.closeFile(fd); closed = fd },
+        })
+        if (result.ok) io.closeFile(result.fd)
+        console.log(JSON.stringify({ direct, result, reads, closed: opened !== undefined && closed === opened }))
+      `,
+    })
+    expect(child.observedHomedir).toBe(dir)
+    checkOutput(child)
+    expect(child.status).toBe(0)
+    expect(child.stderr).toBe('')
+    expect(JSON.parse(child.payloadStdout)).toEqual({
+      direct: OPERATOR_PROMPT_FILE_NOT_REGULAR,
+      result: { ok: false, problem: OPERATOR_PROMPT_FILE_NOT_REGULAR },
+      reads: 0, closed: true,
+    })
+  }, fifoTestTimeoutMs)
+})
 
 test('the shipped tag description equals the exact contract', () => {
   expect(TAG_DESCRIPTION).toBe(FIXED_TAG)

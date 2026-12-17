@@ -19,19 +19,17 @@ Every Claude persona requires its own `agent_delivery` in both modes: `"typed"` 
 A complete `config.json` in strict mode (`channel_mode` absent, the default), with three personas. Replace the channel IDs, user IDs and paths with your own.
 
 - `planner` receives every message in its home channel `C0123456789` and in the shared channel `C0555555555`. Its permission prompts and notices go to its home channel. It takes no DMs.
-- `reviewer` receives @mentions and broadcasts in the shared channel, with `off` and `thread_hybrid` choices elsewhere. It accepts DMs; its prompts and notices go by DM to contact `U0123456789`. It overrides directory/model/effort, disables [reply reminders](bots.md#slack-reply-reminders) and new [Reaction Notices](bots.md#reaction-notices), and sets both acknowledgement reactions to Off (`false`).
+- `reviewer` receives @mentions and broadcasts in the shared channel, with `off` and `thread_hybrid` choices elsewhere. It accepts DMs; its prompts and notices go by DM to contact `U0123456789`. It uses its own prompt file, overrides directory/model/effort, disables [reply reminders](bots.md#slack-reply-reminders) and new [Reaction Notices](bots.md#reaction-notices), and sets both acknowledgement reactions to Off (`false`).
 - `helpdesk` is DM-only: it is in no channel and is reached only by DM. Its prompts and notices go by DM to its contact `U0987654321`.
 
 `planner` and `helpdesk` inherit the top-level `claude_config_dir` and both reaction names; `reviewer` overrides them independently. **Custom emoji must exist in the Slack workspace before configuration**; check enabled names, including custom `spinthinking`, as [Acknowledgement reactions](server-settings.md#acknowledgement-reactions) describes.
 
 ```json
-{
-  "personas": [
+{ "personas": [
     {
       "name": "planner", "credentials_file": "~/.config/claude-slack-channel-bots/planner-credentials.json",
       "working_directory": "~/projects/alpha", "agent_delivery": "typed",
-      "channels": [{ "id": "C0123456789", "delivery": "all" }, { "id": "C0555555555", "delivery": "all" }],
-      "permission_prompts": "C0123456789"
+      "channels": [{ "id": "C0123456789", "delivery": "all" }, { "id": "C0555555555", "delivery": "all" }], "permission_prompts": "C0123456789"
     },
     {
       "name": "reviewer", "credentials_file": "~/.config/claude-slack-channel-bots/reviewer-credentials.json",
@@ -39,6 +37,7 @@ A complete `config.json` in strict mode (`channel_mode` absent, the default), wi
       "channels": [{ "id": "C0555555555", "delivery": "mentions" }, { "id": "C0666666666", "delivery": "off" }, { "id": "C0777777777", "delivery": "thread_hybrid" }],
       "dm": { "enabled": true, "contact": "U0123456789" }, "permission_prompts": "dm",
       "claude_config_dir": "~/.claude-reviewer", "model": "opus", "effort": "high", "reaction_notices": false, "stop_hook_bootstrap": false,
+      "append_system_prompt_file": "~/.config/claude-slack-channel-bots/reviewer.md", "system_prompt_mode": "append",
       "queued_ack_reaction": false, "ack_reaction": false
     },
     {
@@ -67,6 +66,8 @@ A complete `config.json` in strict mode (`channel_mode` absent, the default), wi
 | `model` | string | no | none (Claude Code chooses) | The Claude model the persona's instance starts with, such as `opus`, `opus[1m]` or a full model ID, used exactly as written. Per persona only. See [Next-launch settings](#next-launch-settings). |
 | `effort` | string | no | none (Claude Code chooses) | The effort level the persona's instance starts with: `low`, `medium`, `high`, `xhigh` or `max`. Per persona only. See [Next-launch settings](#next-launch-settings). |
 | `reaction_notices` | boolean | no | `true` | Reaction Notice switch for this persona in both modes. Persona-only, with no top-level inheritance. See [Reaction Notices](bots.md#reaction-notices). |
+| `append_system_prompt_file` | string | no | top-level file, if any | The persona’s own operator prompt file. Omit to inherit the file independently of the mode. At either level, this setting accepts any string, expands `~` using the server user’s home and resolves relative paths against the server’s working directory to give an absolute path. |
+| `system_prompt_mode` | string | no | top-level mode (`"append"` by default) | `"append"` includes the operator file when readable. `"none"` ignores it and keeps the tag description. Omit to inherit the mode independently of the file. |
 | `queued_ack_reaction` | nonempty string or `false` | no | top-level `queued_ack_reaction` (`"beehive"`) | Own queued acknowledgement emoji name or JSON `false` (Off); omission independently inherits the matching default. See [Next-launch settings](#next-launch-settings). |
 | `ack_reaction` | nonempty string or `false` | no | top-level `ack_reaction` (`"spinthinking"`) | Own delivered acknowledgement emoji name or JSON `false` (Off); omission independently inherits the matching default. See [Next-launch settings](#next-launch-settings). |
 | `agent_delivery` | string | yes | none | `"typed"` or `"busy_send"`, case-sensitive, per persona only, with no inheritance. Selecting Typed or removing this declaration also removes timing in the same edit; see below. |
@@ -76,7 +77,7 @@ With `"busy_send_timing": "next_step"` (the default), a Busy Send bot receives m
 
 For a Busy Send bot, change only `config.json`: selecting Typed or removing `agent_delivery` also removes `busy_send_timing` in the same edit before preview/confirmation. Once the whole file is valid, missing delivery refuses only that Bot. Valid delivery/timing changes apply at the next Launch (fresh start or resume), keeping its Conversation; see [reload effects](reload.md#what-a-confirmation-applies).
 
-A path is absolute, `~` or starts with `~/`. Structured configured-path fields in Slack notices, logs and previews show the full path, with `~` expanded and safe quoting and escaping, even when token-shaped. Actual credentials and untrusted failure text remain redacted, including a configured path quoted inside that text.
+Paths must be absolute, `~` or start with `~/`, except `append_system_prompt_file`. Structured configured-path fields in Slack notices, logs and previews show the full path, with `~` expanded and safe quoting and escaping, even when token-shaped. Actual credentials and untrusted failure text remain redacted, including a configured path quoted inside that text.
 
 ### Channel entries
 
@@ -163,11 +164,11 @@ Choose with [delivery values](#delivery-values) in mind: if two personas each re
 
 ### Next-launch settings
 
-`claude_config_dir` can be set on a persona or at the top level: a persona's own value wins, and the top-level value is the default for every persona without one. `model` and `effort` are set on each persona only, with no top-level value, so a persona without them inherits nothing. Once a change is confirmed, it takes effect at the persona's next launch (see [When next-launch and server-wide changes take effect](reload.md#when-next-launch-and-server-wide-changes-take-effect)).
+[Confirmed changes](reload.md#when-next-launch-and-server-wide-changes-take-effect) to `append_system_prompt_file` or `system_prompt_mode`, own or inherited, keep the instance and apply at the persona's next launch. A conversation started by an earlier release gets top-level changes at its next launch and own changes at its next fresh conversation. A resume with `fresh_system_prompt` set to `false` defers both until the next fresh conversation.
 
 **`queued_ack_reaction`** and **`ack_reaction`** changes, own or inherited, take effect at the next Launch or server start, whichever comes first; confirmation keeps the bot running and connected with its conversation. A server restart applies them even when reconnect needs no Launch. The [persona fields](#persona-fields) define inheritance and Off; [top-level defaults](server-settings.md#acknowledgement-reactions) accept nonempty strings only, so top-level `false` is invalid.
 
-**`claude_config_dir`** is the Claude config directory the persona's instance launches with (`CLAUDE_CONFIG_DIR`), so each persona can authenticate as a different Claude account. Populate each directory before the persona first launches:
+**`claude_config_dir`** defaults to the top-level value unless overridden. It sets the Claude config directory the persona's instance launches with (`CLAUDE_CONFIG_DIR`), so each persona can authenticate as a different Claude account. Populate each directory before the persona first launches:
 
 ```sh
 CLAUDE_CONFIG_DIR=~/.claude-reviewer claude auth login --claudeai
@@ -181,8 +182,7 @@ Two limits remain: a tmux server whose global environment already holds the vari
 - A persona whose `claude_config_dir` can't be resolved to a real path (for example, a symlink on its path that points to nothing) is held, receiving nothing, until the directory resolves, with no restart; `server.log` shows `persona-config-dir-unresolvable`.
 - A confirmed change to a persona's effective `claude_config_dir` makes it start a new conversation on the same instance at its next launch. Nothing is deleted: the old conversation stays in the old directory, with prior sessions retained in the same AD life.
 
-**`model`** and **`effort`** are the model and effort level the persona's instance starts with, overriding the defaults Claude Code would otherwise choose, an organisation seat's included. A key the persona doesn't set is not passed, so Claude Code chooses it as it does today.
-
+**`model`** and **`effort`** override Claude Code’s defaults per persona only. Claude Code chooses any value you omit.
 - `model` is any non-empty name with no control characters, compared exactly as written, so an alias and its full ID are different values. A name Claude Code doesn't know is accepted and the persona launches, but its requests fail until the name is corrected.
 - `effort` is one of the five levels, lower-case. An invalid value of either key is rejected naming the persona and the key (see [Load-time rules](#load-time-rules)).
 - After a confirmed change, the persona's next launch uses the new values. It starts a new conversation on the same instance unless the values then match the ones its conversation started with; nothing is deleted. Each resume keeps the values its conversation started with.
