@@ -546,6 +546,7 @@ exit ${status}
 `)
     const result = spawnSync('bash', [script], { encoding: 'utf8', env: hostSafeChildEnv(home, { tools: ['bash', 'bun', 'jq', 'rm'], extras: {
       SCENARIO_ROOT: scenario, SLACK_STATE_DIR: scenario, TEST_NAME: 'test-101-native', REAL_PERSONAS: personas, REAL_AGENT_TRIAL: '1',
+      SCENARIO_FIXTURES: resolve('tests/integration/fixtures'),
     } }) })
     const failed = status !== 0 || late
     expect(existsSync(captureMark)).toBe(failed)
@@ -630,6 +631,7 @@ exit ${status}
     const result = spawnSync('bash', [script], { encoding: 'utf8', timeout: 10000,
       env: hostSafeChildEnv(home, { tools: ['bash', 'bun', 'rm'], extras: {
         SCENARIO_ROOT: scenario, SLACK_STATE_DIR: scenario, TEST_NAME: 'test-111-codex', REAL_AGENT_TRIAL: '2', REAL_FAILURE_AGENT: 'codex',
+        SCENARIO_FIXTURES: resolve('tests/integration/fixtures'),
       } }) })
     expect(result.error).toBeUndefined()
     expect(result.status).toBe(status || (late ? 1 : 0))
