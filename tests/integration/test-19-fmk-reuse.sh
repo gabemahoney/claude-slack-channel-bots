@@ -1444,6 +1444,28 @@ t19_leg_credentials_changed() {
     t19_end_life K "${step}: the new life"
 }
 
+# Snapshot only refusal-owned invariants from ad_store_row's one-row array.
+# AD may asynchronously confirm liveness (process_evidence and observation
+# timestamps) without changing the launch. Keep this allowlist explicit so new
+# bookkeeping columns cannot turn the refusal proof into a timing race.
+t19_refusal_row_snapshot() {
+    local row
+    row="$(ad_store_row "$1")" || fail "refusal snapshot: could not read $1"
+    jq -ce '
+      ["instance_id", "agent", "state", "settled_state", "session_id", "jsonl_path",
+       "row_version", "life_number", "started_at", "ended_at", "launch_started_at",
+       "pid", "proc_starttime", "launch_token", "tmux_session_name", "tmux_socket",
+       "tmux_server_pid", "tmux_server_started", "tmux_server_starttime",
+       "pane_id", "pane_pid", "pane_starttime",
+       "launch_owner_pid", "launch_owner_starttime", "launch_owner_pidns"] as $fields
+      | if type != "array" or length != 1 then error("expected one store row") else .[0] end
+      | . as $row
+      | reduce $fields[] as $field
+          ({}; if $row | has($field) then .[$field] = $row[$field]
+               else error("missing refusal snapshot field: \($field)") end)
+    ' <<<"${row}" || fail "refusal snapshot: could not project $1"
+}
+
 # b.rdy: real candidate AD refusal through the unchanged published client.
 # This supplements the ordinary installed-provider gates. The runtime overlay
 # normally also overlays the client; the isolated package copy below deliberately
@@ -1486,8 +1508,8 @@ t19_session_in_use() {
     # The provider receives a real occupied row and emits its own error; no
     # error shim or CSCB session-state inference participates in this proof.
     ad_store_edit "UPDATE spawns SET session_id = '${sid}' WHERE instance_id = '${S_ID}'"
-    before="$(ad_store_row "${R_ID}")"
-    holder_before="$(ad_store_row "${S_ID}")"
+    before="$(t19_refusal_row_snapshot "${R_ID}")"
+    holder_before="$(t19_refusal_row_snapshot "${S_ID}")"
     pinned="${SCENARIO_ROOT}/session-in-use-pinned-package"
     mkdir "${pinned}"
     tar -C "${CSCB_PKG_DIR}" --exclude='./node_modules' -cf - . | tar -C "${pinned}" -xf -
@@ -1510,9 +1532,9 @@ t19_session_in_use() {
     for verb in get status spawn kill pause delete list; do
         [[ "$(t19_cscb_count_since "${MARK_TIME}" "${verb}")" == 0 ]] || fail "${step}: unexpected CSCB ${verb}"
     done
-    after="$(ad_store_row "${R_ID}")"
+    after="$(t19_refusal_row_snapshot "${R_ID}")"
     [[ "${after}" == "${before}" ]] || fail "${step}: refused target changed"
-    [[ "$(ad_store_row "${S_ID}")" == "${holder_before}" ]] || fail "${step}: refusal changed the holder"
+    [[ "$(t19_refusal_row_snapshot "${S_ID}")" == "${holder_before}" ]] || fail "${step}: refusal changed the holder"
     [[ "$(t19_row_state "${R_ID}")" == ended ]] || fail "${step}: target left ended"
     t19_no_session "${R_SESSION}" || fail "${step}: refusal created a target session"
     t19_has_session "${S_SESSION}" || fail "${step}: holder was stopped"
