@@ -1279,7 +1279,7 @@ describe('unavailable retry: what arms the timer', () => {
       const getFailed = new Promise<void>((resolve) => { failed = resolve })
       stopPermissionPoller()
       _resetPollerState()
-      const poller = startManualPoller({
+      const poller = startManualPoller({ serverLabelValue: h.serverLabelValue,
         getClient: () => h.stub.client as unknown as ReturnType<PollerDeps['getClient']>,
         clientFor: () => undefined,
         getPersona: (k) => h.config.personas.filter(isSupportedPersona).find((p) => p.key === k),
@@ -4973,7 +4973,7 @@ describe('unavailable retry: ENVIRONMENT arms from any verb, is never counted, i
       }
       stopPermissionPoller()
       _resetPollerState()
-      const poller = startManualPoller({
+      const poller = startManualPoller({ serverLabelValue: h.serverLabelValue,
         getClient: () => h.stub.client as unknown as ReturnType<PollerDeps['getClient']>,
         clientFor: () => undefined,
         getPersona: (k) => h.config.personas.filter(isSupportedPersona).find((p) => p.key === k),

@@ -3147,7 +3147,7 @@ printf 'RESULT=%s' "$?"`, ['jq', 'cp'])
   test.each(['clean', 'leak', 'diagnostics'])(
     'test-18 cycle retains FIFO inputs and summaries only after the leak gate: %s', mode => {
       const files = ['r.history.jsonl', 'r.transcript.jsonl', 'r.identity.json', 'r.original.jsonl', 'r.receipts.json',
-        'r.fifo-1.json', 'r.fifo-1.json.err', 'r.fifo-2.json', 'r.fifo-2.json.err']
+        'r.fifo-1.json', 'r.fifo-1.json.err', 'r.fifo-2.json', 'r.fifo-2.json.err', 'r.sessions.jsonl']
       for (const file of files) writeFileSync(join(home, file), '{}\n')
       const source = cycleSource()
       // Substitute only the container's output location; all retention and
@@ -3157,9 +3157,10 @@ printf 'RESULT=%s' "$?"`, ['jq', 'cp'])
       const output = shell(`${keep}
 ${helper('t18_cycle_leaks', source)}
 ${helper('t18_cycle_diagnostics', source)}
-CYCLE_DIR="$HOME" SCENARIO_STUB_DIR="$HOME" TEST_NAME=test-18 R_LABEL=target
+CYCLE_DIR="$HOME" SCENARIO_STUB_DIR="$HOME" TEST_NAME=test-18 R_LABEL=target R_WORK="$HOME/refused"
 require_ci_image() { :; }
 require_scenario_home() { :; }
+stub_session_sessions() { [[ "$1" == "$R_WORK" ]] || exit 1; printf '%s\\n' '{"event":"connected","session_id":"probe","pid":101}'; }
 t18_isolation_leaks() { :; }
 t18_cycle_keep_restore_trace() { :; }
 slack_stub_record_count() { printf '0'; }
@@ -3173,7 +3174,8 @@ printf 'RESULT=%s' "$?"`, ['jq', 'cp', 'mkdir'])
         expect(output).toContain('captured evidence contains token-like text')
       } else {
         expect(readdirSync(join(home, 'kept')).sort()).toEqual(files.sort())
-        for (const file of files) expect(readFileSync(join(home, 'kept', file), 'utf8')).toBe('{}\n')
+        for (const file of files) expect(readFileSync(join(home, 'kept', file), 'utf8')).toBe(file === 'r.sessions.jsonl'
+          ? '{"event":"connected","session_id":"probe","pid":101}\n' : '{}\n')
       }
     })
   test.each(['0.10.0', '0.11.0', '0.11.9', '0.12.0'])('install-stage contract for %s selects argv, SQL and result keys together', (version) => {

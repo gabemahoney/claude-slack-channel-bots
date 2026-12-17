@@ -1,5 +1,5 @@
 /** Real AD fresh/resume lifecycle and an unanswered startup hold. No native UI reads. */
-import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { homedir } from 'node:os'
 import { captureLiveLife, sessionPresent, waitForLifeExit, type EndedLife } from './ended-life.ts'
@@ -8,8 +8,8 @@ const PKG = process.env.CSCB_PKG_DIR ?? '/test-repo/node_modules/claude-slack-ch
 const { runAgentDirectorStartupGate } = await import(`${PKG}/src/agent-director-startup.ts`)
 const { initOutageState } = await import(`${PKG}/src/outage-state.ts`)
 const { installSlackChannelBotTemplate } = await import(`${PKG}/src/agent-director-template.ts`)
-const { spawnForPersona, setSystemPromptPreparer, setDeliveryPersonaLookup } = await import(`${PKG}/src/session-manager.ts`)
-const { personaInstanceId, personaKey } = await import(`${PKG}/src/persona-identity.ts`)
+const { spawnForPersona, setCscbServerLabelValue, setSystemPromptPreparer, setDeliveryPersonaLookup } = await import(`${PKG}/src/session-manager.ts`)
+const { cscbServerLabelValue, personaInstanceId, personaKey } = await import(`${PKG}/src/persona-identity.ts`)
 const { resolvePersonaConfig, resolveServerStateDir, isSupportedPersona } = await import(`${PKG}/src/config.ts`)
 const { preparePersonaSystemPrompts } = await import(`${PKG}/src/bot-system-prompt.ts`)
 const { getClient } = await import(`${PKG}/src/agent-director-client.ts`)
@@ -80,6 +80,10 @@ async function main() {
       console.error(`[driver] outage-notice persona=${key}: ${text}`)
     },
   })
+
+  const stateDir = resolveServerStateDir()
+  mkdirSync(stateDir, { recursive: true })
+  setCscbServerLabelValue(cscbServerLabelValue(realpathSync(stateDir)))
 
   // Exercise the same template and prompt preparation as the daemon.
   setDeliveryPersonaLookup((wanted: string) => personaCfg.personas.find((p: { key: string }) => p.key === wanted && isSupportedPersona(p)), () => personaCfg)
