@@ -106,6 +106,12 @@ const UNPINNED_ISOLATIONS: BurstIsolation[] = ['exclusive-parallel', 'exclusive-
 const SLOW_DRIVER_CASE_TIMEOUT_MS = 120_000 + 15_000
 // Bound only a hung completion handshake; allow setup/launch their own guards.
 const COLLAB_LAUNCH_HANDSHAKE_TIMEOUT_MS = 10_000
+// dev2: the 1,920-poll case took 22-27 ms over 50 idle runs after batching
+// its count-file write. A scheduler sibling slowed about 40x under host load;
+// allow 30 s for the child (over 10x idle), plus 5 s for termination/output,
+// assertions and cleanup so a stuck child fails before the case watchdog.
+const COLLAB_WAIT_CHILD_TIMEOUT_MS = 30_000
+const COLLAB_WAIT_CASE_TIMEOUT_MS = COLLAB_WAIT_CHILD_TIMEOUT_MS + 5_000
 test('fixture seed cleanup has a measured timeout backstop', () => {
   const source = readFileSync(import.meta.path, 'utf8')
   const cleanup = source.match(/^afterAll\(\(\) => \{\n[\s\S]*?^\}\s*(?:,\s*([A-Z_]+))?\s*\)/m)
@@ -1493,18 +1499,20 @@ describe('clean commit and collab1 operator boundary', () => {
     if (manifestAt === 0) writeFileSync(join(runDir, 'manifest.json'), manifest)
     await expect(collectCollab({ async call(argv) { calls.push(argv); return { code: 255, text: '' } } }, remote, root)).rejects.toThrow()
     // Only sleep is accelerated; execute the actual captured wait unchanged.
-    const sleep = `polls=0; sleep() { test "$1" = 15 || exit 99; polls=$((polls + 1)); printf '%s' "$polls" > polls; if test "$polls" = ${manifestAt ?? -1}; then printf '%s' '${manifest}' > '${remote}/manifest.json'; fi; }; `
+    // Record the final count once, including explicit exits, rather than doing
+    // filesystem I/O on every poll. The EXIT trap preserves the wait's status.
+    const sleep = `polls=0; trap 'printf "%s" "$polls" > polls' EXIT; sleep() { test "$1" = 15 || exit 99; polls=$((polls + 1)); if test "$polls" = ${manifestAt ?? -1}; then printf '%s' '${manifest}' > '${remote}/manifest.json'; fi; }; `
     const waited = Bun.spawnSync(['bash', '-c', sleep + calls[0]![2]!], {
-      cwd: root, env: hostSafeChildEnv(root, { tools: ['bash', 'seq', 'cat'] }), stdout: 'pipe', stderr: 'pipe', timeout: 5000,
+      cwd: root, env: hostSafeChildEnv(root, { tools: ['bash', 'seq', 'cat'] }), stdout: 'pipe', stderr: 'pipe', timeout: COLLAB_WAIT_CHILD_TIMEOUT_MS,
     })
     assertNoLeak({ calls, stdout: waited.stdout, stderr: waited.stderr })
     expect(waited.exitCode).toBe(code)
     expect(waited.stdout.toString()).toBe(code === 0 ? manifest : '')
     expect(waited.stderr.toString()).toBe('')
-    expect(existsSync(join(root, 'polls')) ? Number(readFileSync(join(root, 'polls'), 'utf8')) : 0).toBe(polls)
+    expect(readFileSync(join(root, 'polls'), 'utf8')).toBe(String(polls))
     expect(calls).toHaveLength(1)
     expect(calls[0]![2]).not.toContain('launch.log')
-  })
+  }, COLLAB_WAIT_CASE_TIMEOUT_MS)
   test.each([125, 124, 255, 1])('collab1 collection maps transport exit %s without returning remote text', async code => {
     const root = scratch(), calls: string[][] = [], token = fakeToken('', 'wait-failure')
     let caught: unknown
