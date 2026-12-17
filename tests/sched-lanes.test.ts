@@ -1513,22 +1513,22 @@ describe('clean commit and collab1 operator boundary', () => {
     assertNoLeak({ caught, calls, output: writtenFile(root) })
     expect(caught).toBeInstanceOf(Error)
     expect((caught as Error).message).toBe(code === 125
-      ? 'collab1 runner never started; read launch.log in its run directory on collab1'
+      ? 'collab1 runner never started; check launch.log in its run directory on collab1 if present, then use a new empty sibling output directory'
       : 'collab1 unreachable or unfinished; verify operator SSH host key/bastion, then resume')
     expect(calls).toHaveLength(1)
     expect(readdirSync(root)).toEqual([])
   })
-  test('collab1-part reports never-started refusal on stdout and failure.json without remote output', async () => {
+  test.each(['starting', 'started'])('collab1-part reports never-started refusal for %s on stdout and failure.json without remote output', async phase => {
     const output = scratch(), tree = join(output, 'collab1-upload/tree'), calls: string[][] = []
     mkdirSync(tree, { recursive: true })
-    const record = { commit: sha, remote: remoteDirectory(sha, '1234567890abcdef'), phase: 'started', treeHash: treeDigest(tree) }
+    const record = { commit: sha, remote: remoteDirectory(sha, '1234567890abcdef'), phase, treeHash: treeDigest(tree) }
     saveJson(join(output, 'collab1-state.json'), record)
     const token = fakeToken('', 'never-started-transport')
     const result = await capturedDriver(output, () => runCollabPart([sha, '--output', output, '--resume'], {
       async call(argv) { calls.push(argv); return { code: 125, text: token } },
     }))
     assertNoLeak({ result, calls, output: writtenFile(output) })
-    const reason = 'collab1 runner never started; read launch.log in its run directory on collab1'
+    const reason = 'collab1 runner never started; check launch.log in its run directory on collab1 if present, then use a new empty sibling output directory'
     expect(result).toEqual({ code: 1, stdout: `SCHED-LANES-COLLAB1 FAIL ${sha} ${reason}\n`, stderr: '' })
     expect(JSON.parse(readFileSync(join(output, 'collab1-failure.json'), 'utf8'))).toEqual({ commit: sha, outcome: 'FAIL', reason })
     expect(JSON.parse(readFileSync(join(output, 'collab1-state.json'), 'utf8'))).toEqual(record)
@@ -3673,7 +3673,10 @@ describe('kit refusal literal reporting', () => {
     "collab1 SSH/archive failed; check operator host-key, bastion and reachability (no retry)",
     "collab1 SCP kit failed (no retry)",
     "collab1 launch unconfirmed; resume only, never relaunch",
-    "collab1 runner never started; read launch.log in its run directory on collab1",
+    "collab1 never launched; use a new empty sibling output directory, then merge --collab1-dir",
+    "collab1-upload exists without collab1-state.json; use a new empty sibling output directory",
+    "collab1 has no recorded run to resume; use a new empty sibling output directory",
+    "collab1 runner never started; check launch.log in its run directory on collab1 if present, then use a new empty sibling output directory",
     "collab1 unreachable or unfinished; verify operator SSH host key/bastion, then resume",
     "collab1 manifest missing or malformed",
     "collab1 manifest identity differs",
@@ -3705,6 +3708,10 @@ describe('kit refusal literal reporting', () => {
     }
     expect(planApi.planningRefusalReason(reason)).toBeUndefined()
     expect(planApi.planningRefusalReason({ message: reason })).toBeUndefined()
+  })
+
+  test('rejects the obsolete unconditional launch.log refusal', () => {
+    expect(planApi.planningRefusalReason(new Error('collab1 runner never started; read launch.log in its run directory on collab1'))).toBeUndefined()
   })
 
   test.each([
@@ -3937,6 +3944,104 @@ describe('kit refusal literal reporting', () => {
   })
 })
 
+describe('b.qms collab1 pre-launch recovery', () => {
+  function expectFailure(output: string, commit: string, result: Awaited<ReturnType<typeof capturedDriver>>, reason: string) {
+    const failure = readFileSync(join(output, 'collab1-failure.json'), 'utf8')
+    assertNoLeak({ result, failure })
+    expect(result).toEqual({ code: 1, stdout: `SCHED-LANES-COLLAB1 FAIL ${commit} ${reason}\n`, stderr: '' })
+    expect(JSON.parse(failure)).toEqual({ commit, outcome: 'FAIL', reason })
+  }
+
+  async function failedStart(failedCall: 1 | 2 | 3) {
+    const output = scratch(), commit = fixtureGit(repo, output, 'rev-parse', 'HEAD')
+    const calls: string[][] = [], phases: string[] = [], token = fakeToken('', 'collab-start-failure')
+    const path = join(output, 'collab1-state.json')
+    const result = await capturedDriver(output, () => runCollabPart([commit, '--output', output], {
+      async call(argv) {
+        calls.push(argv)
+        phases.push(JSON.parse(readFileSync(path, 'utf8')).phase)
+        // Immediate canned replies only: never execute a remote shell or wait.
+        return { code: calls.length >= failedCall ? 255 : 0, text: token }
+      },
+    }))
+    const reason = failedCall === 1 ? 'collab1 SSH/archive failed; check operator host-key, bastion and reachability (no retry)'
+      : failedCall === 2 ? 'collab1 SCP kit failed (no retry)' : 'collab1 launch unconfirmed; resume only, never relaunch'
+    expectFailure(output, commit, result, reason)
+    expect(calls.map(argv => argv[0])).toEqual(['ssh', 'scp', 'ssh'].slice(0, failedCall))
+    expect(calls[0]![2]).toContain('tar -x')
+    if (failedCall === 3) expect(calls[2]![2]).toContain('nohup')
+    return { output, commit, path, phases }
+  }
+
+  test.each([['unpack', 1], ['kit SCP', 2]] as const)('%s failure leaves the runner unlaunched, including during upload', async (_name, failedCall) => {
+    const f = await failedStart(failedCall)
+    expect(JSON.parse(readFileSync(f.path, 'utf8')).phase).toBe('unlaunched')
+    expect(f.phases).toEqual(Array(failedCall).fill('unlaunched'))
+  })
+
+  test.each([
+    ['unpack plain rerun', 1, false], ['unpack resume', 1, true], ['kit SCP plain rerun', 2, false], ['kit SCP resume', 2, true],
+  ] as const)('%s refuses recovery with the sibling route and no transport', async (_name, failedCall, resume) => {
+    const f = await failedStart(failedCall), calls: string[][] = []
+    const saved = readFileSync(f.path), uploadHash = treeDigest(join(f.output, 'collab1-upload'))
+    const result = await capturedDriver(f.output, () => runCollabPart([f.commit, '--output', f.output, ...(resume ? ['--resume'] : [])], {
+      async call(argv) { calls.push(argv); return { code: 125, text: fakeToken('', 'forbidden-recovery') } },
+    }))
+    expectFailure(f.output, f.commit, result, 'collab1 never launched; use a new empty sibling output directory, then merge --collab1-dir')
+    expect(calls).toEqual([])
+    expect(readFileSync(f.path)).toEqual(saved)
+    expect(treeDigest(join(f.output, 'collab1-upload'))).toBe(uploadHash)
+  })
+
+  test('launch failure retains uncertain starting state and refuses a fresh launch', async () => {
+    const f = await failedStart(3), calls: string[][] = [], saved = readFileSync(f.path)
+    expect(JSON.parse(saved.toString()).phase).toBe('starting')
+    expect(f.phases).toEqual(['unlaunched', 'unlaunched', 'starting'])
+    const result = await capturedDriver(f.output, () => runCollabPart([f.commit, '--output', f.output], {
+      async call(argv) { calls.push(argv); return { code: 125, text: '' } },
+    }))
+    expectFailure(f.output, f.commit, result, 'collab1 already started; use --resume, never rerun')
+    expect(calls).toEqual([])
+    expect(readFileSync(f.path)).toEqual(saved)
+  })
+
+  test.each([
+    ['plain orphan upload', true, false, 'collab1-upload exists without collab1-state.json; use a new empty sibling output directory'],
+    ['resume orphan upload', true, true, 'collab1 has no recorded run to resume; use a new empty sibling output directory'],
+    ['resume empty directory', false, true, 'collab1 has no recorded run to resume; use a new empty sibling output directory'],
+  ] as const)('%s refuses locally with a fixed reason', async (_name, upload, resume, reason) => {
+    const output = scratch(), calls: string[][] = []
+    if (upload) {
+      mkdirSync(join(output, 'collab1-upload'))
+      writeFileSync(join(output, 'collab1-upload/operator-evidence'), 'keep staged evidence\n')
+    }
+    const before = upload ? treeDigest(join(output, 'collab1-upload')) : ''
+    const result = await capturedDriver(output, () => runCollabPart([sha, '--output', output, ...(resume ? ['--resume'] : [])], {
+      async call(argv) { calls.push(argv); return { code: 125, text: fakeToken('', 'orphan-transport') } },
+    }))
+    expectFailure(output, sha, result, reason)
+    expect(calls).toEqual([])
+    expect(existsSync(join(output, 'collab1-state.json'))).toBe(false)
+    if (upload) expect(treeDigest(join(output, 'collab1-upload'))).toBe(before)
+  })
+
+  test('archive failure before the state write leaves an upload that the next plain run names', async () => {
+    const output = scratch(), calls: string[][] = [], absentCommit = '0'.repeat(40)
+    const transfer = { async call(argv: string[]) { calls.push(argv); return { code: 125, text: '' } } }
+    const first = await capturedDriver(output, () => runCollabPart([absentCommit, '--output', output], transfer))
+    // The missing Git object remains a generic error: arbitrary child text is private.
+    expectFailure(output, absentCommit, first, 'collab1 preparation or transfer failed')
+    expect(existsSync(join(output, 'collab1-state.json'))).toBe(false)
+    expect(existsSync(join(output, 'collab1-upload'))).toBe(true)
+    const before = treeDigest(join(output, 'collab1-upload'))
+    const rerun = await capturedDriver(output, () => runCollabPart([absentCommit, '--output', output], transfer))
+    expectFailure(output, absentCommit, rerun, 'collab1-upload exists without collab1-state.json; use a new empty sibling output directory')
+    expect(calls).toEqual([])
+    expect(existsSync(join(output, 'collab1-state.json'))).toBe(false)
+    expect(treeDigest(join(output, 'collab1-upload'))).toBe(before)
+  })
+})
+
 describe('explicit merge from a sibling collab1 attempt', () => {
   test('directory selection accepts either option order and rejects invalid paths, aliases and duplicates', () => {
     const parent = scratch(), root = join(parent, 'run'), sibling = join(parent, 'attempt-2'), alias = join(parent, 'alias')
@@ -3955,9 +4060,17 @@ describe('explicit merge from a sibling collab1 attempt', () => {
     expect(() => parseArgs([sha, '--output', root, '--collab1-dir', sibling])).toThrow()
   })
 
-  test('standalone collab1 starts in an empty sibling without jobs.json and refuses a second fresh start', async () => {
+  test('standalone collab1 starts in an empty sibling after failed unpack, without jobs.json, and refuses a second fresh start', async () => {
     const { root, commit, p } = await driverFixture(), parent = scratch(), sibling = join(parent, 'attempt-2')
     mkdirSync(sibling)
+    const firstOutput = join(parent, 'attempt-1'), failedCalls: string[][] = []
+    const failed = await capturedDriver(firstOutput, () => runCollabPart([commit, '--output', firstOutput], {
+      async call(argv) { failedCalls.push(argv); return { code: 255, text: fakeToken('', 'first-attempt') } },
+    }))
+    expect(failed.code).toBe(1)
+    expect(failed.stdout).toContain('collab1 SSH/archive failed; check operator host-key, bastion and reachability (no retry)')
+    expect(failedCalls).toHaveLength(1)
+    const firstHash = treeDigest(firstOutput)
     const source = collabFixture(root, p); source.m.commit = commit; source.write()
     const calls: string[][] = []
     const transfer = { async call(argv: string[]) {
@@ -3980,6 +4093,7 @@ describe('explicit merge from a sibling collab1 attempt', () => {
     expect((await capturedDriver(sibling, () => runCollabPart([commit, '--output', sibling, '--resume'], transfer))).code).toBe(0)
     expect(calls).toHaveLength(6)
     expect(calls[5]![2]).not.toContain('nohup')
+    expect(treeDigest(firstOutput)).toBe(firstHash)
     assertNoLeak({ calls, state: writtenFile(join(sibling, 'collab1-state.json')), failure: writtenFile(join(sibling, 'collab1-failure.json')) })
   })
 
