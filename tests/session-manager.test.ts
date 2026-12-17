@@ -1,3 +1,5 @@
+import * as deliveryInputNotices from '../src/ad-input-notices.ts'
+import { closeOwnRowReads, openOwnRowReads } from '../src/own-row-settle.ts'
 import { confirmedPendingReads } from './test-helpers/confirmed-pending-reads.ts'
 import { createBusySendTimingStore, setBusySendTimingStore, launchedBusySendTiming } from '../src/busy-send-timing.ts'
 import { errDeliveryMissing, errDeliveryUnsupported } from './test-helpers/agent-director-stub.ts'
@@ -648,6 +650,7 @@ import {
   errNoSessionId,
   errSchemaMismatch,
   errSendKeysWhileRelayed,
+  errRelayFallenBack,
   errSpawnNotFound,
   errSpawnNotInteractive,
   errSpawnNotInteractiveLeftover,
@@ -25162,6 +25165,51 @@ describe('guard: reconnect final awaited get', () => {
 // classifier permutations remain in the existing reconnect/read tables.
 describe('production delivery error effects', () => {
   afterEach(recoveryAfterEach)
+
+  const relayHolds = [
+    ['relay-fallen-back', errRelayFallenBack, 'ErrRelayFallenBack; permission relay fell back without a recorded pane answer'],
+    ['relay-held', errSendKeysWhileRelayed, 'ErrSendKeysWhileRelayed; a permission relay hook may still answer or deliver a recorded verdict'],
+  ] as const
+
+  test.each(relayHolds)('b.x8y %s logs the exact delivery diagnosis without recovery effects', async (hold, makeError, explanation) => {
+    const { h, p, b } = buildRecoveryCase()
+    const error = Object.assign(makeError(), { errDescription: sentinelInMessage('private relay description /private/request'),
+      errDetails: { request_token: 'private-request-token', tool_input: 'private queued body' } })
+    await handleDeliveryKeyError(p, error, harnessRow(h, personaOf(h.config, p), { state: 'waiting' }))
+    expect(h.stub.callCount()).toBe(0)
+    expect(h.triggers).toEqual([])
+    expect(h.latchEvents).toEqual([])
+    expect(h.notices).toEqual([])
+    expect(h.outageNotices).toEqual([])
+    expect(h.unclassifiedErrorOpen(p)).toBe(false)
+    expect([getFailureCount(p), getFailureCount(b)]).toEqual([0, 0])
+    const expected = `[slack] delivery: send-keys refused for persona=${p} — hold=${hold} name=${explanation}; queued message kept; retrying with existing backoff`
+    expect(h.errors).toEqual([expected])
+    const builder = Reflect.get(deliveryInputNotices, 'buildDeliveryPermissionHoldLine')
+    expect(typeof builder).toBe('function')
+    expect(builder(`persona=${p}`, hold)).toBe(expected)
+    expect(builder('persona=alpha\nforged', hold)).toBe(`[slack] delivery: send-keys refused for persona=alpha forged — hold=${hold} name=${explanation}; queued message kept; retrying with existing backoff`)
+    expect(h.errors.join('\n')).not.toMatch(/private-request-token|private queued body|private\/request|reconnectMcp|UNCLASSIFIED/)
+    assertNoLeak(h.captured())
+  })
+
+  test.each(relayHolds.flatMap(row => ['ineligible', 'cancelled'].map(suppression => ({ row, suppression }))))(
+    'b.x8y $row.0 preserves $suppression suppression after a diagnosed refusal', async ({ row: [hold, makeError, explanation], suppression }) => {
+      const { h, p } = buildRecoveryCase()
+      const row = harnessRow(h, personaOf(h.config, p), { state: 'waiting' })
+      await handleDeliveryKeyError(p, makeError(), row)
+      if (suppression === 'ineligible') personaService.setPersonaEligibilityQuery(() => false)
+      else closeOwnRowReads()
+      try { await handleDeliveryKeyError(p, makeError(), row) }
+      finally { openOwnRowReads() }
+      expect(h.errors).toEqual([`[slack] delivery: send-keys refused for persona=${p} — hold=${hold} name=${explanation}; queued message kept; retrying with existing backoff`])
+      expect(h.stub.callCount()).toBe(0)
+      expect(h.triggers).toEqual([])
+      expect(h.latchEvents).toEqual([])
+      expect(h.unclassifiedErrorOpen(p)).toBe(false)
+      assertNoLeak(h.captured())
+    },
+  )
 
   test.each(['key-conflict', 'key-unusable', 'pane-conflict', 'get-unusable'] as const)('%s latches its persona with the delivery reading and leaves its sibling alone', async mode => {
     const { h, p, b } = buildRecoveryCase()

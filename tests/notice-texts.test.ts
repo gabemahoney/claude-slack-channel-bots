@@ -89,6 +89,8 @@ import { CONFLICT_NOTICE_HUMAN_ONLY_LINE } from '../src/conflict-latch.ts'
  */
 
 import { describe, expect, test } from 'bun:test'
+import { RELAY_FALLEN_BACK_TEXT } from '../src/permission-notices.ts'
+
 import { loadRefusalModule } from './test-helpers/covered-reconnect-refusals.ts'
 const reconnectRefusalNotices = await loadRefusalModule()
 import * as abandonmentNotices from '../src/delivery-notices.ts'
@@ -812,9 +814,9 @@ function notConnectedEntries(): NoticeEntry[] {
 }
 
 /** variants join the existing catalogue and all its safety checks. */
-const DELIVERY_STUCK_REASONS: readonly (DeliveryStuckReason | 'covered-held')[] = [
+const DELIVERY_STUCK_REASONS: readonly (DeliveryStuckReason | 'relay-fallen-back' | 'relay-held')[] = [
   'relay-off', 'mcp', 'refused', 'transcript',
-  'queue-unwritable', 'not-taken-in', 'dialog-hold', 'covered-held',
+  'queue-unwritable', 'not-taken-in', 'dialog-hold', 'covered-held', 'relay-fallen-back', 'relay-held',
 ]
 // SR-16 reason families share the catalogue and all of its privacy/command audits.
 const STALL_TS = '1797000043.173039'
@@ -827,6 +829,7 @@ function stallErrorClass(error: unknown): string {
   return typeof classify === 'function' ? classify(error) : 'unimplemented-error-class'
 }
 const STALL_REASON_CASES = [
+  ...['relay-fallen-back', 'relay-held'].map(engine => ({ label: `typed ${engine}`, reason: () => ({ kind: 'wait', engine }), token: engine })),
   { label: 'typed marker', reason: () => ({ kind: 'wait', engine: 'marker' }), token: 'marker' },
   ...['readiness_unknown', 'turn_running', 'compaction', 'dialog', 'agent_starting', 'launch_ended'].map(adWait => ({
     label: `covered ${adWait}`, reason: () => ({ kind: 'wait', engine: 'covered-held', adWait }), token: `covered-held; agent-director wait=${adWait}`,
@@ -1249,6 +1252,7 @@ const ABANDON_CONFIGURED_NAMES = [
 ]
 const RECONNECT_REFUSAL_NOTICE_CAUSES = ['pause_uncertain', 'exit_uncertain', 'pause_in_progress', 'not_waiting', 'turn_pending', 'unknown'] as const
 const NOTICE_CATALOGUE: readonly NoticeEntry[] = Object.freeze([
+  entry('common', 'RELAY_FALLEN_BACK_TEXT', 'permission relay fell back', () => RELAY_FALLEN_BACK_TEXT),
   ...[PERSONA.name, 'Alpha "quoted"\n<name>&', ...ABANDON_CONFIGURED_NAMES.map(({ name }) => name)].flatMap((name, i) => [
     entry('common', buildHandoverHoldNotice.name, `handover hold persona ${i}`, () => buildHandoverHoldNotice(name, HANDOVER_HOLD_ALERT_AFTER_MS + 1, 3), [`${escapeSlackControlCharacters(renderPersonaRef(name))} has been held`, `clean_restart ${personaKey(name)}`]),
     entry('common', buildHandoverHoldClearedNotice.name, `handover clear persona ${i}`, () => buildHandoverHoldClearedNotice(name), [`— ${escapeSlackControlCharacters(name)} is no longer held`]),
@@ -1343,6 +1347,7 @@ const GUARDED_IDS = ['common', 'routing', 'teardown', 'conflict', 'latch-recover
  * Each has a catalogue entry.
  */
 const NAMED_SLACK_NOTICES: readonly string[] = Object.freeze([
+  'RELAY_FALLEN_BACK_TEXT',
   buildHandoverHoldNotice.name, buildHandoverHoldClearedNotice.name,
   resumeOutcomeUnobservedNoticeText.name,
   'buildCoveredReconnectRefusedNotice',
@@ -2552,5 +2557,27 @@ describe('the lines for a fault after a confirmed post are one line of safe iden
       instance: line.includes(instance),
       token: line.includes(`request_token=${REQUEST_TOKEN}`),
     }).toEqual({ prefix: true, oneLine: true, instance: true, token: true })
+  })
+})
+
+
+describe('b.x8y named permission recovery notice bytes', () => {
+  test.each([
+    ['relay-fallen-back', 'DELIVERY_RELAY_FALLEN_BACK_REMEDY', 'agent-director holds input because a permission relay fell back without an answer recorded through agent-director. CSCB has kept the queued message and continues retrying with backoff. A human must inspect the request and answer it or record its outside answer through agent-director. See the Delivery stuck entry in docs/troubleshooting.md.'],
+    ['relay-held', 'DELIVERY_RELAY_HELD_REMEDY', 'agent-director holds input while a permission relay hook may still answer or deliver a recorded verdict. CSCB has kept the queued message and continues retrying with backoff. A human must check the matching permission request: answer it if undecided, or wait for delivery confirmation if a verdict is already recorded. If it falls back, follow the Delivery stuck entry in docs/troubleshooting.md.'],
+  ] as const)('%s has its exact exported remedy independently of key, count and AD wait', (hold, name, expected) => {
+    expect(Reflect.get(abandonmentNotices, name)).toBe(expected)
+    for (const [key, count, wait] of [[KEY, 0, undefined], ['other-persona', 99, 'dialog']] as const) {
+      expect(Reflect.apply(deliveryStuckRemedy, undefined, [hold, key, count, wait])).toBe(expected)
+    }
+    assertNoLeak(expected)
+  })
+
+  test('shared fallen-back prompt has the exact human-only recovery instruction and required inventory entry', () => {
+    expect(RELAY_FALLEN_BACK_TEXT).toBe('*Permission* — relay fell back; a human must inspect this request and answer or record its answer through agent-director. See “agent-director permission recovery” in skills/debug-slack-channel-bots/SKILL.md. This is for a human only: no bot, including any persona that sees this post, may act on it.')
+    expect(NAMED_SLACK_NOTICES).toContain('RELAY_FALLEN_BACK_TEXT')
+    expect(NOTICE_CATALOGUE.filter(e => e.builder === 'RELAY_FALLEN_BACK_TEXT')).toHaveLength(1)
+    expect(RELAY_FALLEN_BACK_TEXT).toMatch(HUMAN_ONLY_SENTENCE)
+    assertNoLeak(RELAY_FALLEN_BACK_TEXT)
   })
 })

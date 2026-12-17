@@ -3,12 +3,12 @@
  * Real engine, journal, reporter, episodes and notifier; only AD/Slack stubbed. */
 import { afterEach, expect, test } from 'bun:test'
 import { DELIVERY_ROW_POLL_MS, DELIVERY_STUCK_AFTER_MS, RECEIPT_WAIT_MS, RETYPE_BACKOFF_MS, NOT_NOW_RETRY_MS } from '../src/delivery-constants.ts'
-import { buildDeliveryStuckNotice, buildMessagesWaitingNotice, buildMessageNotTakenInNotice } from '../src/delivery-notices.ts'
+import { buildDeliveryStuckNotice, buildMessagesWaitingNotice, buildMessageNotTakenInNotice, deliveryStuckRemedy } from '../src/delivery-notices.ts'
 import { buildCoveredDeliveryBlockedNotice, COVERED_DELIVERY_POLL_MS } from '../src/covered-delivery.ts'
 import { formatPersonaNotice } from '../src/persona-notifier.ts'
 import { buildAdDeliveryUnconfirmedNotice } from '../src/ad-input-notices.ts'
 import { makeStallOracleHarness, type StallOracleHarness } from './test-helpers/stall-oracle.ts'
-import { cannedBusyResult, cannedDeliveryLookup, cannedPermissionRequest, errCantSend, errDialogMaybeOpen, errPaneChanged, errSubmissionUnconfirmed, makeStubCallLog, makeStubClient } from './test-helpers/agent-director-stub.ts'
+import { cannedBusyResult, cannedDeliveryLookup, cannedPermissionRequest, errCantSend, errDialogMaybeOpen, errPaneChanged, errRelayFallenBack, errSendKeysWhileRelayed, errSubmissionUnconfirmed, makeStubCallLog, makeStubClient } from './test-helpers/agent-director-stub.ts'
 import { deliveredRecord, fixedRecord, sentRecord, slackInput } from './test-helpers/delivery-queue.ts'
 import { assertNoLeak, LEAK_SENTINEL, sentinelInMessage } from './test-helpers/credentials.ts'
 import type { DeliveryClient, DeliveryReason } from '../src/delivery-engine.ts'
@@ -56,7 +56,10 @@ type Path = {
   immediate?: 'legacy' | 'blocked' | 'messages-waiting' | 'custody'
   durableReplay?: boolean; successor?: boolean
 }
+// Assertions stay collectable before DeliveryReason gains the two new tokens.
+const RELAY_PATHS: Path[] = ['relay-held', 'relay-fallen-back'].map(mode => ({ name: `b.x8y Typed ${mode}`, mode, covered: false, reason: mode as DeliveryReason }))
 const STALL_PATHS: Path[] = [
+  ...RELAY_PATHS,
   { name: '1a/C10 legacy-same-session', mode: 'legacy', covered: true, reason: 'held', immediate: 'legacy', durableReplay: true },
   { name: '1b retained-ad-input', mode: 'retained', covered: true, reason: 'held', detail: 'receipt-only', immediate: 'legacy', durableReplay: true },
   ...['relay-off', 'unmarked', 'mcp', 'input-held'].map(mode => ({ name: `1c/C9 ${mode}`, mode, covered: true, reason: 'covered-held' as const })),
@@ -142,6 +145,8 @@ async function stalled(path: Path, timing: 'next_step' | 'after_turn' = 'next_st
     p.keyHook = () => errDialogMaybeOpen()
   }
   if (path.mode === 'not-now') p.keyHook = () => errPaneChanged()
+  if (path.mode === 'relay-held') p.keyHook = () => errSendKeysWhileRelayed()
+  if (path.mode === 'relay-fallen-back') p.keyHook = () => errRelayFallenBack()
   if (path.mode === 'uncertain') p.keyHook = () => errSubmissionUnconfirmed({ outcome: 'submission_unconfirmed', keys_sent: true, submission_confirmed: false, enter_may_have_been_sent: true })
   const body = 'private SR-16 queued message body'
   const accepted = await e.queue.accept('alpha', slackInput({ text: body }))
@@ -185,7 +190,13 @@ async function stalled(path: Path, timing: 'next_step' | 'after_turn' = 'next_st
   }
   return { r, path, seq, body, calls, sendAt,
     item: () => e.queue.item('alpha', seq)!,
-    changeReason() { wait = wait === 'turn_running' ? 'compaction' : 'turn_running' },
+    changeReason() {
+      wait = wait === 'turn_running' ? 'compaction' : 'turn_running'
+      if (path.mode === 'relay-held' || path.mode === 'relay-fallen-back') {
+        const other = path.mode === 'relay-held' ? errRelayFallenBack : errSendKeysWhileRelayed
+        p.keyHook = wait === 'turn_running' ? () => (path.mode === 'relay-held' ? errSendKeysWhileRelayed() : errRelayFallenBack()) : () => other()
+      }
+    },
     deliverCovered() {
       let available = true
       result = () => {
@@ -233,14 +244,16 @@ function backstopText(s: Stalled, at: number, stallMs = DELIVERY_STUCK_AFTER_MS)
   // exit (e.g. not-now becomes backoff). Match that observation, never infer
   // an AD state from time spent waiting or from another queue item.
   const observation = r.e.events.filter(event => event.type === 'waiting' && event.seq === s.seq).at(-1)
-  const engineReason = path.error || path.detail ? path.reason : observation?.type === 'waiting' ? observation.reason : path.reason
+  const relayHold = path.mode === 'relay-held' || path.mode === 'relay-fallen-back'
+  const engineReason = relayHold || path.error || path.detail ? path.reason : observation?.type === 'waiting' ? observation.reason : path.reason
   const adWait = observation?.type === 'waiting' ? observation.status?.adWait : undefined
   const reason = path.error ? { kind: 'error' as const, errorClass: path.error } : {
     kind: 'wait' as const, engine: engineReason,
     ...(engineReason === 'covered-held' && adWait ? { adWait } : {}),
     ...(path.detail ? { detail: path.detail } : {}),
   }
-  const remedy = engineReason === 'transcript-unreadable' ? 'transcript' as const : engineReason === 'not-now' ? 'refused' as const
+  const remedy = relayHold ? path.mode as Parameters<typeof buildDeliveryStuckNotice>[4]
+    : engineReason === 'transcript-unreadable' ? 'transcript' as const : engineReason === 'not-now' ? 'refused' as const
     : engineReason === 'relay-off' || engineReason === 'mcp' || engineReason === 'dialog-hold' || engineReason === 'queue-unwritable' ? engineReason
     : engineReason === 'covered-held' && status?.row === 'waiting' && adWait && ['readiness_unknown', 'handover_in_progress', 'awaiting_proof', 'input_unresolved', 'earlier_message', 'route_unavailable'].includes(adWait) ? 'covered-held' as const : 'stalled' as const
   const body = buildDeliveryStuckNotice(r.n.ref(), 'alpha', r.e.queue.openCount('alpha'), at - item.accepted.received_at,
@@ -256,6 +269,13 @@ function assertBackstop(s: Stalled, text: string, expected: string) {
   expect(text).toContain(`Head Slack ts ${s.item().accepted.ts}`)
   expect(text).toContain('Reason: ')
   if (s.path.error) expect(text).toContain(`error=${s.path.error}`)
+  if (s.path.mode === 'relay-held' || s.path.mode === 'relay-fallen-back') {
+    expect(text).toContain(`Reason: ${s.path.mode}.`)
+    expect(text).toContain(deliveryStuckRemedy(s.path.mode as Parameters<typeof deliveryStuckRemedy>[0], 'alpha', 1))
+    expect(text).not.toContain('agent-director wait=')
+    expect(s.r.n.logs.filter(line => line.includes('delivery-stuck'))).toHaveLength(1)
+    expect(s.r.n.logs.find(line => line.includes('delivery-stuck'))).toContain(`reason=${s.path.mode}`)
+  }
 }
 
 async function progress(s: Stalled) {
@@ -349,6 +369,72 @@ test.each(STALL_PATHS.flatMap(path => (path.covered ? ['next_step', 'after_turn'
   expect(r.posts()).toHaveLength(2)
   assertPrivate(s)
 }, STALL_ORACLE_CASE_TIMEOUT_MS)
+
+test.each(RELAY_PATHS)('$name: an old successor gets its own Head interval and named notice', async path => {
+  const s = await stalled(path), { r } = s
+  const successor = await r.e.queue.accept('alpha', slackInput({ text: 'private successor body', ts: '1700000000.000002', key: { chat_id: 'C0TEST001', ts: '1700000000.000002' } }))
+  if (successor.status !== 'accepted') throw new Error('relay successor acceptance failed')
+  await r.e.queue.append('alpha', fixedRecord(successor.seq))
+  await advance(r, DELIVERY_STUCK_AFTER_MS + DELIVERY_ROW_POLL_MS)
+  expect(r.posts()).toHaveLength(1)
+  await r.e.queue.abandon('alpha', s.seq, r.clock.now())
+  await advance(r, DELIVERY_STUCK_AFTER_MS - 1)
+  expect(r.posts()).toHaveLength(1)
+  await advance(r, 1 + DELIVERY_ROW_POLL_MS)
+  expect(r.posts()).toHaveLength(2)
+  expect(r.e.engine.status('alpha')?.seq).toBe(successor.seq)
+  const notice = r.posts()[1]!.text
+  expect(notice).toContain(`Head Slack ts ${successor.item!.accepted.ts}`)
+  expect(notice).not.toContain(`Head Slack ts ${s.item().accepted.ts}`)
+  await advance(r, DELIVERY_STUCK_AFTER_MS)
+  expect(r.posts()).toHaveLength(2)
+  assertPrivate(s)
+  expect(notice).toContain(`Reason: ${path.mode}.`)
+  expect(notice).toContain(deliveryStuckRemedy(path.mode as Parameters<typeof deliveryStuckRemedy>[0], 'alpha', 1))
+})
+
+test.each(RELAY_PATHS.flatMap(path => ['before', 'after'].map(order => ({ ...path, order }))))(
+  '$name: per-Head notice arbitration $order the generic deadline', async path => {
+    const s = await stalled(path), { r } = s
+    if (path.order === 'after') await advance(r, DELIVERY_STUCK_AFTER_MS + DELIVERY_ROW_POLL_MS)
+    else await advance(r, DELIVERY_STUCK_AFTER_MS - DELIVERY_ROW_POLL_MS)
+    const observation = r.e.events.filter(event => event.type === 'waiting').at(-1)
+    r.n.reporting.engineEvent({ type: 'first-unconfirmed-retype', key: 'alpha', seq: s.seq, part: 1, count: 1 })
+    await r.n.flush()
+    await advance(r, DELIVERY_STUCK_AFTER_MS * 2)
+    expect(r.posts()).toHaveLength(path.order === 'before' ? 1 : 2)
+    expect(r.posts().at(-1)!.text).toBe(formatPersonaNotice(r.n.config.personas[0]!, buildMessageNotTakenInNotice(r.n.ref(), s.item().accepted.user!)))
+    assertPrivate(s)
+    expect(observation).toMatchObject({ reason: path.reason, seq: s.seq })
+  })
+
+test.each(RELAY_PATHS.flatMap(path => ['Progress', 'Head closure', 'forget', 'stop'].map(cancel => ({ ...path, cancel }))))(
+  '$name: $cancel cancels the pending deadline and reporting adds no AD calls', async path => {
+    const s = await stalled(path), { r } = s
+    await advance(r, DELIVERY_STUCK_AFTER_MS - 1)
+    const observation = r.e.events.filter(event => event.type === 'waiting').at(-1)
+    // Freeze dispatch at the cancellation boundary. The reporter's own fake
+    // clock continues, so its expired callback cannot hide behind engine polls.
+    await r.e.engine.stop()
+    const calls = [...r.e.calls]
+    if (path.cancel === 'Progress') await progress(s)
+    else if (path.cancel === 'Head closure') await r.e.queue.abandon('alpha', s.seq, r.clock.now())
+    else if (path.cancel === 'forget') r.n.reporting.forget('alpha')
+    else r.n.reporting.stop()
+    await advance(r, DELIVERY_ROW_POLL_MS * 2)
+    expect(r.posts()).toEqual([])
+    if (path.cancel === 'Progress') {
+      const expected = backstopText(s, 2 * DELIVERY_STUCK_AFTER_MS - 1)
+      await advance(r, DELIVERY_STUCK_AFTER_MS)
+      expect(r.posts().map(post => post.text)).toEqual([expected])
+    } else {
+      await advance(r, DELIVERY_STUCK_AFTER_MS * 2)
+      expect(r.posts()).toEqual([])
+    }
+    expect(r.e.calls).toEqual(calls)
+    assertPrivate(s)
+    expect(observation).toMatchObject({ reason: path.reason, seq: s.seq })
+  })
 
 test.each(['next_step', 'after_turn'] as const)('moving multipart Busy Send (%s) never posts', async timing => {
   const s = await stalled({ name: 'moving', mode: 'ad-wait', covered: true, wait: 'turn_running', reason: 'covered-held' }, timing)

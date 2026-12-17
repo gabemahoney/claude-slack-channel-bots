@@ -2347,6 +2347,243 @@ describe('Enter and at-least-once recovery', () => {
   }, 30000)
 })
 
+describe('b.x8y Typed permission hold observations', () => {
+  const holds = [
+    { reason: 'relay-held', error: errSendKeysWhileRelayed },
+    { reason: 'relay-fallen-back', error: errRelayFallenBack },
+  ]
+  async function observing(error: () => Error = errSendKeysWhileRelayed, options: Parameters<typeof makeEngineHarness>[0] = {}) {
+    const callbacks: unknown[] = []
+    const forwarded: EngineHarness['events'] = []
+    const h = await harness({ ...options, onKeyError: async (_key, error) => { callbacks.push(error) }, onEvent: event => { forwarded.push(event) } })
+    h.p().keyHook = () => error()
+    return { h, callbacks, forwarded }
+  }
+  const waits = (h: EngineHarness) => h.events.filter(event => event.type === 'waiting' || event.type === 'poll')
+
+  test.each(holds)('$reason: one callback, unchanged 30-minute refusal ladder, then receipt-backed FIFO drain', async ({ reason, error }) => {
+    const { h, callbacks, forwarded } = await observing(error)
+    await h.accept('first'); await h.accept('second')
+    await h.tick(); await h.clock.advance(30 * 60_000)
+    const expectedSeconds = [0, 5, 15, 35, 75, ...Array.from({ length: 28 }, (_, n) => 135 + n * 60)]
+    expect(h.textCalls().map(call => call.at / 1000)).toEqual(expectedSeconds)
+    expect(h.keyCalls()).toEqual(h.textCalls())
+    expect(h.textCalls().every(call => call.params.text === 'first')).toBe(true)
+    expect(h.records().filter(record => record.kind === 'refused').map(record => [record.seq, record.at / 1000])).toEqual(expectedSeconds.map(at => [1, at]))
+    expect(h.records().filter(record => record.kind === 'delivered' || record.kind === 'submitted' || record.kind === 'submission-blocked')).toEqual([])
+    expect(new Set(h.calls.map(call => call.verb))).toEqual(new Set(['get', 'send-keys']))
+    expect(h.restarts).toEqual([])
+    expect(h.queue.openCount('alpha')).toBe(2)
+    expect(forwarded).toEqual(h.events)
+    // PaneChanged is the unchanged, definitely-refused Typed lane. Compare the
+    // entire AD trace, including every get, rather than only counting sends.
+    const reference = await harness()
+    reference.p().keyHook = () => errPaneChanged()
+    await reference.accept('first'); await reference.accept('second')
+    await reference.tick(); await reference.clock.advance(30 * 60_000)
+    expect(h.calls).toEqual(reference.calls)
+    h.p().keyHook = undefined
+    await delivered(h)
+    expect(h.textCalls().slice(33).map(call => call.params.text)).toEqual(['first', 'second'])
+    expect(h.records().filter(record => record.kind === 'delivered').map(record => record.seq)).toEqual([1, 2])
+    const drained = [...h.calls]
+    await h.clock.advance(2 * 60_000)
+    expect(h.calls).toEqual(drained)
+    expect(h.clock.pendingCount()).toBe(0)
+    expect(callbacks).toHaveLength(1)
+    expect(waits(h).some(event => event.reason === reason)).toBe(true)
+  })
+
+  test.each(holds)('$reason: immediate and later waiting/poll facts keep the named cause with an empty permission list', async ({ reason, error }) => {
+    const { h, callbacks } = await observing(error)
+    await h.accept(); h.p().row.permission_requests = []
+    await h.tick()
+    const immediate = waits(h).at(-1)
+    const from = h.events.length
+    await h.clock.advance(NOT_NOW_RETRY_MS[0]! - 1)
+    const later = h.events.slice(from).filter(event => event.type === 'waiting' || event.type === 'poll')
+    expect(h.textCalls()).toHaveLength(1)
+    expect(h.engine.status('alpha')).toMatchObject({ seq: 1, row: 'waiting' })
+    expect(immediate).toMatchObject({ type: 'waiting', reason, status: { seq: 1, row: 'waiting' } })
+    expect(later.length).toBeGreaterThan(0)
+    expect(later.every(event => event.reason === reason)).toBe(true)
+    await h.clock.advance(1)
+    expect(h.textCalls()).toHaveLength(2)
+    expect(callbacks).toHaveLength(1)
+  })
+
+  test.each(holds)('$reason: an ordinary budget poll retains the hold without another key callback', async ({ reason, error }) => {
+    let budgetWait = false
+    const { h, callbacks } = await observing(error, { call: async (_key, verb, client, run) => {
+      if (budgetWait && verb === 'get') throw new DeliveryBudgetWait(DELIVERY_ROW_POLL_MS)
+      return run(client)
+    } })
+    await h.accept(); await h.tick()
+    budgetWait = true
+    await h.clock.advance(DELIVERY_ROW_POLL_MS)
+    const poll = waits(h).at(-1)
+    expect(h.keyCalls()).toHaveLength(1)
+    budgetWait = false
+    await h.until(() => h.textCalls().length === 2)
+    expect(poll).toMatchObject({ type: 'poll', reason, status: { seq: 1, row: 'waiting' } })
+    expect(callbacks).toHaveLength(1)
+  })
+
+  test('A to B to A compares the current hold rather than a lifetime set of kinds', async () => {
+    const { h, callbacks } = await observing()
+    let calls = 0
+    h.p().keyHook = () => ++calls <= 2 || calls >= 5 ? errSendKeysWhileRelayed() : errRelayFallenBack()
+    await h.accept(); await h.tick()
+    await h.until(() => h.textCalls().length === 6, 140_000)
+    expect(h.records().filter(record => record.kind === 'refused')).toHaveLength(6)
+    expect(callbacks.map(error => (error as Error).constructor.name)).toEqual([
+      errSendKeysWhileRelayed().constructor.name, errRelayFallenBack().constructor.name, errSendKeysWhileRelayed().constructor.name,
+    ])
+  })
+
+  test('another substantive refusal clears the observation and retains its per-error callback behavior', async () => {
+    const { h, callbacks } = await observing()
+    let calls = 0
+    h.p().keyHook = () => ++calls === 3 || calls === 4 ? errPaneChanged() : errSendKeysWhileRelayed()
+    await h.accept(); await h.tick()
+    await h.until(() => h.textCalls().length === 6, 140_000)
+    expect(callbacks.map(error => (error as Error).constructor.name)).toEqual([
+      errSendKeysWhileRelayed().constructor.name, errPaneChanged().constructor.name, errPaneChanged().constructor.name, errSendKeysWhileRelayed().constructor.name,
+    ])
+  })
+
+  test.each(holds)('$reason: successful text clears the hold before Enter; refused Enter preserves text until recovery Enter', async ({ reason, error }) => {
+    const { h, callbacks } = await observing(error)
+    await h.accept('exact surviving draft')
+    await h.tick(); await h.clock.advance(NOT_NOW_RETRY_MS[0]!)
+    h.p().keyHook = params => params.key === 'Enter' ? error() : undefined
+    await h.until(() => h.keyCalls().some(call => call.params.key === 'Enter'))
+    expect(h.p().box).toBe('exact surviving draft')
+    expect(h.records().filter(record => record.kind === 'refused')).toHaveLength(2)
+    const namedEnter = waits(h).some(event => event.type === 'waiting' && event.reason === reason && event.ageMs === h.keyCalls().find(call => call.params.key === 'Enter')!.at)
+    await h.until(() => h.keyCalls().filter(call => call.params.key === 'Enter').length === 2)
+    expect(h.p().box).toBe('exact surviving draft')
+    let from = h.events.length
+    h.p().keyHook = () => { from = h.events.length; return undefined }
+    await delivered(h)
+    expect(h.textCalls()).toHaveLength(3)
+    expect(h.keyCalls().map(call => call.params.key ?? 'text')).toEqual(['text', 'text', 'text', 'Enter', 'Enter', 'Enter'])
+    expect(h.events.slice(from).filter(event => event.type === 'waiting' || event.type === 'poll').some(event => event.reason === reason)).toBe(false)
+    expect(callbacks).toHaveLength(2)
+    expect(namedEnter).toBe(true)
+  })
+
+  test.each(holds)('$reason: successful recovery Enter clears the observation before the same part is retried', async ({ error }) => {
+    const { h, callbacks } = await observing(error)
+    let texts = 0, enters = 0
+    h.p().autoReceipt = false
+    h.p().keyHook = params => params.no_enter ? (++texts === 1 ? undefined : error()) : (++enters <= 2 ? error() : undefined)
+    await h.accept(); await h.tick()
+    await h.until(() => enters === 3)
+    expect(h.textCalls()).toHaveLength(1)
+    expect(h.p().box).toBe('')
+    await h.until(() => h.textCalls().length === 3)
+    expect(h.queue.openCount('alpha')).toBe(1)
+    expect(h.records().filter(record => record.kind === 'refused')).toHaveLength(2)
+    expect(callbacks).toHaveLength(2)
+  })
+
+  test.each(['target', 'part', 'instance_id', 'started_at', 'session_id', 'launch_started_at', 'same-session relaunch', 'forget', 'stop/rebuild'] as const)(
+    '%s starts a new observation, with unchanged repeats suppressed on both sides', async change => {
+      const { h, callbacks } = await observing()
+      await h.accept('first', 'alpha', change === 'part' ? ['first', 'second'] : ['first'])
+      if (change === 'target') await h.accept('second')
+      await h.tick(); await h.clock.advance(NOT_NOW_RETRY_MS[0]!)
+      const before = h.textCalls().length
+      if (change === 'target') await h.queue.abandon('alpha', 1, h.clock.now())
+      else if (change === 'part') await h.queue.append('alpha', deliveredRecord(1, h.clock.now(), { part: 1, receipt: { path: h.p().path, uuid: 'exact-first-part' } }))
+      else if (change === 'forget') await h.engine.forget('alpha')
+      else if (change === 'stop/rebuild') {
+        await h.engine.stop()
+        const stopped = [...h.calls]
+        await h.clock.advance(DELIVERY_ROW_POLL_MS * 2)
+        expect(h.calls).toEqual(stopped)
+        await h.restartServer()
+      } else if (change === 'same-session relaunch' || change === 'launch_started_at') {
+        // AD publishes launch_started_at only while pending; the stub strips
+        // it from waiting rows just as AD does. Observe the real boundary.
+        h.p().row.state = 'pending'
+        if (change === 'launch_started_at') h.p().row.launch_started_at = '1970-01-02T00:00:00.000Z'
+        await h.clock.advance(DELIVERY_ROW_POLL_MS)
+        expect(h.engine.status('alpha')?.row).toBe('pending')
+        expect(h.textCalls()).toHaveLength(before)
+        h.p().row.state = 'waiting'
+        delete h.p().row.launch_started_at
+      } else h.p().row[change] = change.endsWith('_at') ? '1970-01-02T00:00:00.000Z' : `new-${change}`
+      await h.tick()
+      await h.until(() => h.textCalls().length >= before + 2, 40_000)
+      expect(h.engine.status('alpha')).toMatchObject({ seq: change === 'target' ? 2 : 1, row: 'waiting' })
+      expect(callbacks).toHaveLength(2)
+    })
+
+  test.each(['held', 'marker', 'relay-off', 'mcp', 'check_permission', 'working'] as const)(
+    '%s reports its own gate, then the unchanged hold returns without another callback', async gate => {
+      const { h, callbacks } = await observing()
+      await h.accept(); await h.tick()
+      const p = h.p(), before = h.keyCalls().length
+      if (gate === 'held') p.held = true
+      else if (gate === 'marker') p.row.labels = {}
+      else if (gate === 'relay-off') p.row.relay_mode = 'off'
+      else if (gate === 'mcp') p.connected = false
+      else p.row.state = gate
+      await h.clock.advance(NOT_NOW_RETRY_MS[0]! + DELIVERY_ROW_POLL_MS)
+      expect(h.keyCalls()).toHaveLength(before)
+      expect(waits(h).at(-1)).toMatchObject({ reason: gate === 'check_permission' || gate === 'working' ? 'state' : gate })
+      p.held = false; p.row.labels = { tag_prompt: '1' }; p.row.relay_mode = 'on'; p.connected = true; p.row.state = 'waiting'
+      await h.until(() => h.textCalls().length > before)
+      expect(waits(h).at(-1)).toMatchObject({ reason: 'relay-held' })
+      expect(callbacks).toHaveLength(1)
+    })
+
+  test.each(['next_step', 'after_turn'] as const)('configured Busy Send %s with actual not_covered uses Typed holds', async timing => {
+    const { h, callbacks } = await observing(errRelayFallenBack, { busySendTiming: () => timing })
+    h.p().row.busy_send = 'not_covered'
+    await h.accept(); await h.tick(); await h.clock.advance(NOT_NOW_RETRY_MS[0]!)
+    expect(h.keyCalls().map(call => call.params)).toEqual(Array.from({ length: 2 }, () => ({ instance_id: 'cscb_alpha', text: 'message', no_enter: true })))
+    expect(waits(h).at(-1)).toMatchObject({ reason: 'relay-fallen-back' })
+    expect(callbacks).toHaveLength(1)
+  })
+
+  test('a new unresolved Head cannot inherit the previous target hold', async () => {
+    const { h, callbacks } = await observing()
+    await h.accept(); await h.tick(); await h.clock.advance(NOT_NOW_RETRY_MS[0]!)
+    const pending = await h.queue.accept('alpha', injectedInput({ text: 'accepted only' }))
+    if (pending.status !== 'accepted') throw new Error('accepted-only successor failed')
+    await h.queue.abandon('alpha', 1, h.clock.now())
+    const from = h.events.length
+    await h.clock.advance(DELIVERY_ROW_POLL_MS)
+    const next = h.events.slice(from).filter(event => event.type === 'waiting' || event.type === 'poll')
+    expect(next.length).toBeGreaterThan(0)
+    expect(next.every(event => event.seq === pending.seq && event.reason === 'state')).toBe(true)
+    expect(h.textCalls()).toHaveLength(2)
+    expect(callbacks).toHaveLength(1)
+  })
+
+  test('a caller without onKeyError still receives named hold facts', async () => {
+    const h = await harness()
+    await h.engine.stop()
+    await h.accept(); h.p().keyHook = () => errRelayFallenBack()
+    const lifecycle = createDeliveryLifecycle({ clock: h.clock })
+    const engine = createDeliveryEngines({ queue: h.queue, lifecycle, clock: h.clock,
+      ownRowSettle: { clock: h.clock, effectiveWaitMs: () => 0 },
+      clientFor: async key => h.client(key), instanceId: key => `cscb_${key}`,
+      persona: () => ({ cwd: h.root }), isUp: () => true, isHeld: () => false, isLatched: () => false, isConnected: () => true,
+      prepare: async () => {}, scheduleRestart: () => {}, isRestartPendingOrActive: () => false,
+      reconnect: async () => {}, onEvent: event => { h.events.push(event) },
+    })
+    try {
+      await engine.tick('alpha'); await h.clock.advance(NOT_NOW_RETRY_MS[0]!)
+      expect(h.textCalls()).toHaveLength(2)
+      expect(waits(h).at(-1)).toMatchObject({ reason: 'relay-fallen-back' })
+    } finally { await engine.stop() }
+  })
+})
+
 describe('per-keystroke refusal and storage recovery', () => {
   const refusals = [
     ['invalid flags', () => errInvalidFlags('send-keys')], ['not found', errSpawnNotFound],

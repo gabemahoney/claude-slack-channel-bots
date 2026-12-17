@@ -44,6 +44,8 @@ import { ErrInternal, ErrConfigMalformed, ErrSchemaMismatch } from 'agent-direct
  */
 
 import { afterEach, describe, expect, test } from 'bun:test'
+import * as adErrorClass from '../src/ad-error-class.ts'
+import { unavailableRetryCauseFor, UNAVAILABLE_RETRY_CAUSE_UNCLASSIFIED } from '../src/unavailable-retry.ts'
 
 import {
   AD_CALL_KILL_ROW_NOT_READ_LIVE,
@@ -188,6 +190,7 @@ import {
   errNoSessionId,
   errSchemaMismatch,
   errSendKeysWhileRelayed,
+  errRelayFallenBack,
   errSpawnNotFound,
   errSpawnNotInteractive,
   errSpawnNotInteractiveLeftover,
@@ -2377,6 +2380,49 @@ describe('native delivery refusals disclose only the fixed class name', () => {
       expect(describeAgentDirectorFailure(value)).toBe(name)
       expect(describeAdFailureForLog(value)).toBe(name)
       assertNoLeak([describeAgentDirectorFailure(value), describeAdFailureForLog(value)])
+    }
+  })
+})
+
+
+describe('b.x8y native Typed delivery permission holds', () => {
+  const holds = [
+    ['relay-fallen-back', errRelayFallenBack],
+    ['relay-held', errSendKeysWhileRelayed],
+  ] as const
+
+  test.each(holds)('%s recognises the native instance independently of details and description', (hold, makeError) => {
+    const values = [makeError(), Object.assign(makeError(), { errDescription: undefined, errDetails: undefined }), Object.assign(makeError(), {
+      errDescription: sentinelInMessage('hostile description /private/request'),
+      errDetails: { request_token: 'private-request-token', tool_input: 'private queued body' },
+    }), Object.defineProperties(makeError(), {
+      errDescription: { get() { throw new Error('description must not be inspected') } },
+      errDetails: { get() { throw new Error('details must not be inspected') } },
+    })]
+    // The local diagnosis must not alter launch/reconnect retry classification.
+    const ordinary = makeError()
+    expect(classifyAdError(ordinary).errorClass).toBe(AD_ERROR_CLASS_UNCLASSIFIED)
+    expect(unavailableRetryCauseFor(ordinary, 'send-keys')).toEqual({ kind: UNAVAILABLE_RETRY_CAUSE_UNCLASSIFIED, error: ordinary })
+    const classifyHold = Reflect.get(adErrorClass, 'deliveryPermissionHoldOf')
+    expect(typeof classifyHold).toBe('function')
+    for (const error of values) expect(classifyHold(error)).toBe(hold)
+    assertNoLeak(holds.map(([token]) => token))
+  })
+
+  test('rejects spoofed names, unknown envelopes and throwing values without throwing', () => {
+    const classifyHold = Reflect.get(adErrorClass, 'deliveryPermissionHoldOf')
+    expect(typeof classifyHold).toBe('function')
+    const hostile = new Proxy({}, { get() { throw new Error('no property reads') }, getPrototypeOf() { throw new Error('no prototype reads') } })
+    const negatives: unknown[] = [undefined, null, 1, 'ErrRelayFallenBack', hostile, errTmuxSendKeys(), errCallTimeout(),
+      ...['ErrRelayFallenBack', 'ErrSendKeysWhileRelayed'].flatMap(name => [
+        errGeneric('send-keys', name), errUnknownErrorName(name),
+        Object.assign(new Error('ordinary error'), { name, errName: name }),
+        { name, errName: name, errDetails: { request_token: 'private-request-token' } },
+      ]),
+    ]
+    for (const value of negatives) {
+      expect(() => classifyHold(value)).not.toThrow()
+      expect(classifyHold(value)).toBeUndefined()
     }
   })
 })

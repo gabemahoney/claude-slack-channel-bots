@@ -35,10 +35,11 @@ import { makeQueuedAckHarness } from './test-helpers/queued-ack.ts'
 import { handleInterject } from '../src/interject.ts'
 import { createPersonaUpPredicate } from '../src/persona-start.ts'
 import { buildAdInputOutcomeLine } from '../src/ad-input-notices.ts'
+import * as deliveryInputNotices from '../src/ad-input-notices.ts'
 import { classifyAdError, describeAdFailureForLog, submissionUnconfirmedFactsOf } from '../src/ad-error-class.ts'
 import { handleDeliveryKeyError, reconnectTransientLine } from '../src/session-manager.ts'
 import { NOT_NOW_RETRY_MS } from '../src/delivery-constants.ts'
-import { errSubmissionUnconfirmed, errSpawnNotInteractive, errSpawnNotFound, errInvalidFlags, errSendKeysWhileRelayed, errPaneChanged, errDialogMaybeOpen, cannedBusyResult, priorSessionWithoutRecordedAt } from './test-helpers/agent-director-stub.ts'
+import { errSubmissionUnconfirmed, errSpawnNotInteractive, errSpawnNotFound, errInvalidFlags, errSendKeysWhileRelayed, errRelayFallenBack, errPaneChanged, errDialogMaybeOpen, cannedBusyResult, priorSessionWithoutRecordedAt } from './test-helpers/agent-director-stub.ts'
 import { makeRecoveryHarness } from './test-helpers/recovery-harness.ts'
 import { AGENT_DELIVERY_VERSION, DEV_PLACEHOLDER_VERSION } from './test-helpers/agent-director-versions.ts'
 const runs: DeliveryNoticeHarness[] = []
@@ -212,7 +213,6 @@ describe('delivery text refusal diagnostics retain work (b.2hb)', () => {
   })
 
   test.each([
-    ['ErrSendKeysWhileRelayed', errSendKeysWhileRelayed],
     ['ErrPaneChanged', errPaneChanged],
     ['ErrDialogMaybeOpen', errDialogMaybeOpen],
   ] as const)('%s keeps its existing delivery text class line byte-identical', async (_label, makeError) => {
@@ -225,6 +225,88 @@ describe('delivery text refusal diagnostics retain work (b.2hb)', () => {
       expect(f.recovery.errors.filter(line => line === expected)).toEqual([expected])
       expect(f.lines()).toEqual([])
       expect(f.e.records().filter(r => r.kind === 'refused')).toHaveLength(1)
+    } finally { await f.cleanup() }
+  })
+
+  test('b.x8y WhileRelayed uses the delivery builder instead of the old transient class line', async () => {
+    const f = await fixture(), error = errSendKeysWhileRelayed()
+    try {
+      await f.e.accept()
+      f.e.p().keyHook = params => params.no_enter ? error : undefined
+      await f.e.tick()
+      const old = reconnectTransientLine('persona=alpha', describeAdFailureForLog(error), classifyAdError(error).errorClass)
+      expect(f.recovery.errors).not.toContain(old)
+      const builder = Reflect.get(deliveryInputNotices, 'buildDeliveryPermissionHoldLine')
+      expect(typeof builder).toBe('function')
+      expect(f.recovery.errors).toEqual([builder('persona=alpha', 'relay-held')])
+      expect(f.lines()).toEqual([])
+      expect(f.e.records().filter(r => r.kind === 'refused')).toHaveLength(1)
+    } finally { await f.cleanup() }
+  })
+
+  test.each([
+    ['relay-fallen-back', errRelayFallenBack],
+    ['relay-held', errSendKeysWhileRelayed],
+  ] as const)('b.x8y %s reports once for 30 virtual minutes, retains work and drains FIFO after release', async (hold, makeError) => {
+    const f = await fixture()
+    try {
+      const first = await f.e.accept('private first queued body')
+      const second = await f.e.accept('private second queued body')
+      const error = Object.assign(makeError(), { errDescription: sentinelInMessage('private relay description /private/request'),
+        errDetails: { request_token: 'private-request-token', tool_input: 'private tool input' } })
+      f.e.p().keyHook = params => params.no_enter ? error : undefined
+      await f.e.tick()
+      await f.e.advance(DELIVERY_STUCK_AFTER_MS - 1)
+      expect(f.r.h.allPosts()).toEqual({ alpha: [], beta: [] })
+      await f.e.advance(1)
+      const atThreshold = f.r.h.allPosts()
+      await f.e.advance(30 * 60_000 - f.e.clock.now())
+
+      expect(f.e.textCalls()).toHaveLength(33)
+      expect(f.e.records().filter(r => r.kind === 'refused')).toHaveLength(33)
+      expect(f.e.queue.openCount('alpha')).toBe(2)
+      expect(f.e.queue.openCount('beta')).toBe(0)
+      expect(f.e.records().filter(r => r.kind === 'delivered')).toEqual([])
+      expect(f.e.keyCalls().filter(call => call.params.key === 'Enter')).toEqual([])
+      expect(f.e.keyCalls('beta')).toEqual([])
+      expect(f.e.restarts).toEqual([])
+      expect(f.e.calls.every(call => ['get', 'send-keys'].includes(call.verb))).toBe(true)
+      expect(f.recovery.stub.callCount()).toBe(0)
+      expect(f.recovery.triggers).toEqual([])
+      expect(f.recovery.latchEvents).toEqual([])
+      expect(f.recovery.unclassifiedErrorOpen('alpha')).toBe(false)
+      expect(f.custody).toEqual([])
+      expect(f.e.lifecycle.inputHeld('alpha')).toBe(false)
+      expect(atThreshold.alpha).toHaveLength(1)
+      expect(f.r.h.allPosts()).toEqual(atThreshold)
+      expect(f.r.h.posts('beta')).toEqual([])
+
+      // Verify recovery/FIFO even on the unfixed baseline before asserting diagnosis.
+      f.e.p().keyHook = undefined
+      await f.e.until(() => f.e.queue.openCount('alpha') === 0)
+      expect(f.e.records().filter(r => r.kind === 'delivered').map(r => r.seq)).toEqual([first.accepted.seq, second.accepted.seq])
+      expect(f.e.textCalls()).toHaveLength(35)
+      expect(f.e.keyCalls().filter(call => call.params.key === 'Enter')).toHaveLength(2)
+      expect(f.e.keyCalls('beta')).toEqual([])
+      const callsAfterDrain = f.e.calls.length
+      await f.e.advance(DELIVERY_ROW_POLL_MS * 2)
+      expect(f.e.calls).toHaveLength(callsAfterDrain)
+
+      const observed = f.e.events.filter(event => event.type === 'waiting' || event.type === 'poll')
+      expect(observed.some(event => String(event.reason) === hold)).toBe(true)
+      const builder = Reflect.get(deliveryInputNotices, 'buildDeliveryPermissionHoldLine')
+      expect(typeof builder).toBe('function')
+      expect(f.recovery.errors).toEqual([builder('persona=alpha', hold)])
+      expect(f.recovery.errors.join('\n')).not.toMatch(/reconnectMcp|UNCLASSIFIED|private-request-token|private tool input|private queued body|private\/request/)
+      const notice = Reflect.apply(buildDeliveryStuckNotice, undefined, [f.r.ref(), 'alpha', 2,
+        DELIVERY_STUCK_AFTER_MS, hold, 0, false, undefined,
+        { ts: first.accepted.ts, stallMs: DELIVERY_STUCK_AFTER_MS, reason: { kind: 'wait', engine: hold } }])
+      expect(atThreshold).toEqual({ alpha: [noticePost('C0ALPHA01', formatPersonaNotice(f.r.config.personas[0]!, notice))], beta: [] })
+      const stuck = f.r.logs.filter(line => line.includes('delivery-stuck'))
+      expect(stuck).toHaveLength(1)
+      expect(stuck[0]).toContain(`reason=${hold}`)
+      expect(stuck[0]).toContain(`age_ms=${DELIVERY_STUCK_AFTER_MS}`)
+      assertNoLeak({ errors: f.recovery.errors, posts: atThreshold, logs: stuck })
     } finally { await f.cleanup() }
   })
 

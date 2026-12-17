@@ -1685,10 +1685,12 @@ credentials workflow, never these requests or chat.
   held notice(s) … dropped, not posted` (see
   [Other lines you may see](#other-lines-you-may-see)). A request still open
   after the restart has its prompt posted once the destination accepts posts.
-- **Answering a held request:** it can still be answered in the persona's
-  terminal. Once agent-director's relay window for the request elapses,
-  Claude asks at the persona's tmux pane (`tmux attach -t =slack_bot_<key>`).
-  A request answered there is closed, and no prompt is posted for it.
+- **Answering a held request:** a human checks the request through
+  agent-director. If its relay has fallen back, follow
+  [agent-director permission recovery](#agent-director-permission-recovery)
+  to inspect and answer it or record an outside answer. A pane answer alone
+  does not close AD's recorded request; once AD reports it resolved, no
+  pending prompt is posted for it.
 - **Not this class:** a post Slack refuses for the message itself
   (`invalid_blocks`, `msg_too_long`, `no_text`, …) holds nothing. For a
   prompt it logs
@@ -2485,6 +2487,8 @@ to check its reported state. Generic remedies point to
 | `queue-unwritable` | CSCB can't write its queue file, so it types nothing more for this persona until it can. Check the server's disk. |
 | `receipt`, `backoff` | CSCB lacks full receipt, or is spacing retries. After an unconfirmed retype, the `not-taken-in` remedy (example count 3) is: It doesn't take the message in: CSCB has typed it 3 times and keeps offering it. Attach with `tmux attach -t =slack_bot_<key>` to see why, or restart the persona's bot. Before a retype the neutral remedy applies. |
 | `dialog-hold` | agent-director won't type into it until it can prove an answered permission prompt is gone. A Codex subagent's denied prompt stays held until the bot ends; from agent-director 0.18 a Claude subagent's clears when that subagent stops. Restart the persona's bot. |
+| `relay-fallen-back` | AD refused Typed input with `ErrRelayFallenBack`: a permission relay fell back without an answer recorded through AD. CSCB keeps the message and retries with existing backoff. A human follows [agent-director permission recovery](#agent-director-permission-recovery) to inspect and answer the request or record its outside answer; recording alone does not prove the dialog gone. |
+| `relay-held` | AD refused Typed input with `ErrSendKeysWhileRelayed`: a relay hook may still answer or deliver a recorded verdict. A human checks the matching request, answers an undecided live relay or waits for confirmation of its recorded verdict. If it falls back, follow [agent-director permission recovery](#agent-director-permission-recovery). The queue and existing retries remain. |
 | `covered-held; agent-director wait=<wait>` | AD has not reported final delivery, or CSCB is not ready to submit. Only a `waiting` row with `readiness_unknown`, `handover_in_progress`, `awaiting_proof`, `input_unresolved`, `earlier_message` or `route_unavailable` uses the `covered-held` idle remedy (example wait): agent-director holds the message (wait=readiness_unknown) and the agent is idle; check `agent-director get --instance-id cscb_<key>` and agent-director's errors.log; restarting the persona's bot re-arms its wake. Never replay held work. |
 | `covered-held; agent-director wait=turn_running` | AD reports a running turn; this can be a long turn. Check its state before intervening. The neutral remedy keeps the message queued without claiming idle. |
 | `covered-held` with `dialog`, `compaction`, `agent_starting`, `launch_ended`, `none` or `unknown` wait | A prompt, lifecycle wait, absent result or unrecognized wait still qualifies. Check the AD row and its diagnostics, following the matching prompt/launch recovery; no inferred state or automatic resend. |
@@ -2492,6 +2496,12 @@ to check its reported state. Generic remedies point to
 | `state`, `state (prepare)`, `state (gate)`, `state (poll)` | Preparation, a delivery gate or a row observation has not advanced delivery. Check the persona's preparation/storage and lifecycle diagnostics; preserve the queue and report persistent failures. |
 | `marker` | AD has not supplied the required prompt marker. Check the launch/upgrade diagnostics and template compatibility; do not infer readiness from the screen. |
 | `error=<class>` | A run/read/preparation dependency threw. Only a safe AD/JavaScript error class or `unknown-error` appears, never raw error text, stack or path. Preserve the queue and investigate the matching safe server/AD diagnostics. |
+
+The relay reasons describe a retained Typed refusal for the current Head
+and launch while AD reads `waiting`; an ordinary poll or empty permission
+list does not clear it. Other delivery gates retain their own reasons.
+Covered Busy Send uses `covered-held`, including its `dialog` wait; a
+Busy Send persona using the uncovered Typed lane can show either relay reason.
 
 There is one generic notice per Head per Stall. A Head-specific covered blocked,
 held-legacy, Order Break, *Messages waiting*, `ad-delivery-unconfirmed` or *Message not taken in*
@@ -3612,10 +3622,40 @@ Those retained-item diagnostics do not carry the reconnect table's
 | `[slack] reconnectMcp: send-keys found no row for <ref>: <error> — no row has the persona's instance id (a row read, not a GONE); dead session (row-absent)` | agent-director had no row for the persona when the reconnect was typed. Nothing is posted. In the health check the `escalate-dead` line below follows, with `verdict=row-absent-at-pane-read`, and a re-probe that reads the row dead relaunches the persona with nothing killed first; at a start it is spawned again. If a leftover session holds the persona's name, the relaunch holds the persona instead (see [A persona posts a Held: tmux session conflict notice](#a-persona-posts-a-held-tmux-session-conflict-notice)). |
 | `[slack] reconnectMcp: send-keys refused for <ref>: <error> — CONFLICT case=<case>…; nothing was typed and the send-keys is not retried; transient` | agent-director would not type into the persona's session because of a session conflict. The persona is held, with nothing typed, and the reconnect is never tried again by any automatic path; a `case=not-this-launch` line adds that a leftover of an earlier launch may hold the persona's session. See [A persona posts a Held: tmux session conflict notice](#a-persona-posts-a-held-tmux-session-conflict-notice). |
 | `[slack] reconnectMcp: send-keys refused for <ref>: <error> — UNUSABLE NAME: …; nothing was typed and the send-keys is not retried; transient` | agent-director answered that the persona's recorded tmux session name can't be used. The persona is held, with nothing typed. See [A persona posts a Held: unusable tmux session name notice](#a-persona-posts-a-held-unusable-tmux-session-name-notice). |
-| `[slack] reconnectMcp: send-keys refused for <ref>: <error> — <CLASS>: transient; nothing was typed, no spawn-failure notice, nothing counted` | agent-director couldn't carry out the reconnect right now: `<CLASS>` is `UNAVAILABLE` (unreachable or timed out), `ENVIRONMENT` (tmux isn't available), `CONFIG` (it refuses its config file) or `UNCLASSIFIED` (an answer the server doesn't handle, such as `ErrSendKeysWhileRelayed`, sent while the persona waits on a permission prompt relayed to Slack). Nothing is typed, the reconnect posts no failure notice of its own, and nothing counts toward the restart limit; the persona's retries or a later health check try again. The outage itself is reported as for any other refused call: `ENVIRONMENT` posts the *tmux unavailable* (or *tmux server changed*) notice and `CONFIG` the *agent-director refuses its config file* notice at once, and an `UNAVAILABLE` or `UNCLASSIFIED` answer that keeps coming can later post *Not answering* or the *Unclassified agent-director error* notice. If it repeats, see [agent-director refuses a persona: it is retried on its own](#agent-director-refuses-a-persona-it-is-retried-on-its-own). |
+| `[slack] reconnectMcp: send-keys refused for <ref>: <error> — <CLASS>: transient; nothing was typed, no spawn-failure notice, nothing counted` | agent-director couldn't carry out the reconnect right now: `<CLASS>` is `UNAVAILABLE` (unreachable or timed out), `ENVIRONMENT` (tmux isn't available), `CONFIG` (it refuses its config file) or `UNCLASSIFIED` (an answer the server doesn't handle, such as `ErrSendKeysWhileRelayed`, sent while the persona waits on a permission prompt relayed to Slack). Nothing is typed, the reconnect posts no failure notice of its own, and nothing counts toward the restart limit; the persona's retries or a later health check try again. The outage itself is reported as for any other refused call: `ENVIRONMENT` posts the *tmux unavailable* (or *tmux server changed*) notice and `CONFIG` the *agent-director refuses its config file* notice at once, and, inside a launch or recovery attempt, an `UNAVAILABLE` or `UNCLASSIFIED` answer that keeps coming can later post *Not answering* or the *Unclassified agent-director error* notice. If it repeats, see [agent-director refuses a persona: it is retried on its own](#agent-director-refuses-a-persona-it-is-retried-on-its-own). |
 | `[slack] reconnectMcp: send-keys for <ref> answered <classification> — UNCLASSIFIED after one immediate agent-director version re-check: <answer>; transient, nothing typed` | The reconnect got `ErrInvalidFlags`, and the server checked agent-director's version once. With `stop` the server stops: see [Found while the server was running](#found-while-the-server-was-running). Otherwise it is handled as an answer the server can't classify (the line above). |
 | `[slack] reconnectMcp: <ref> is latched — no send-keys; transient, nothing typed` | The persona is held, so nothing was typed. Follow its *Held:* notice: see [A persona posts a Held: tmux session conflict notice](#a-persona-posts-a-held-tmux-session-conflict-notice) or [A persona posts a Held: unusable tmux session name notice](#a-persona-posts-a-held-unusable-tmux-session-name-notice). |
 | `[slack] spawnForPersona: the reconnect for <ref> (state=<state>) was transient: nothing was typed; <what>; no spawn-failure notice, no spawn-failed entry, nothing counted` | At a start or relaunch, the reconnect (or the wait for a `working` row before it) ended with nothing typed. `<what>` says the launch's result: `the persona is latched — answering latched` (it is held), `a version re-check decided that the server stops — answering failed, marked stopping`, or `answering retrying; the per-persona deferred-reconnect timer owns its retry` (recovery is deferred), or `answering reconnect-disabled; automatic retries for this reconnect attempt are disabled` (no timer-ownership claim). No `Spawn failure:` notice and no `spawn-failed` entry. |
+
+### Typed permission refusal lines
+
+Ordinary Typed delivery uses the following delivery-specific lines, rather
+than the reconnect transient line above. They describe AD's refusal, even
+when its row reads `waiting` and lists no permission requests. A human
+follows [Delivery stuck](../../docs/troubleshooting.md#delivery-stuck) and
+the linked [permission recovery recipe](#agent-director-permission-recovery).
+
+| Line | Meaning, cause and fix |
+|---|---|
+| `[slack] delivery: send-keys refused for persona=<key> — hold=relay-fallen-back name=ErrRelayFallenBack; permission relay fell back without a recorded pane answer; queued message kept; retrying with existing backoff` | AD holds this text or Enter because a fallen-back permission request has no answer recorded through AD. A human inspects the request and answers it or records its outside answer; a recorded answer alone does not prove the dialog gone. |
+| `[slack] delivery: send-keys refused for persona=<key> — hold=relay-held name=ErrSendKeysWhileRelayed; a permission relay hook may still answer or deliver a recorded verdict; queued message kept; retrying with existing backoff` | A relay hook may still answer or deliver its verdict. A human checks the matching request, answers an undecided live relay or waits for confirmation of a recorded verdict. If it falls back, use permission recovery. |
+
+Each current hold logs once for its target message/part and observed launch;
+a kind change logs again, including a return to the earlier kind. A matching
+successful input, another substantive refusal, target retirement/change,
+observed launch change or persona cleanup clears the observation. Ordinary
+polls and an empty permission list do not clear it.
+
+Text and Enter keep their
+existing safety rules, and every scheduled AD retry still runs with existing
+backoff; a log line never authorizes input or declares the session dead.
+
+These delivery-specific diagnoses outside a launch/recovery attempt do not
+open the *Unclassified agent-director error* episode. The separate
+*Delivery stuck* notice names `relay-fallen-back` or `relay-held` under the
+usual Head/Progress/Stall rules; changing the reason does not rearm a Stall.
+The reconnect table's unclassified episode applies inside launch/recovery
+attempts and does not promise that alert for these ordinary delivery holds.
 
 ### A persona whose instance died under a prompt
 
@@ -6771,8 +6811,8 @@ agent-director get --instance-id <id>
 | `[slack] Session refused: its working directory "<path>" is held for an old life that may still be running (instanceId="<id>"[, instanceId="<id>" …]) — registered as no persona's session until the hold ends` | A Claude session connected from a directory where an old instance (each `<id>`) may still be running, so it is registered as no persona's and disconnected, whichever persona names the directory and whether or not that persona is up. It is checked before any persona is matched. With `(the held-directory query failed: <error> — taken as held)` in place of the ids, the server could not tell and refused it to be safe: report that as a bug. Nothing to do for the session itself: once agent-director reads the old instance finished, a session from the directory is decided as usual. Check the old instance read-only with `agent-director get --instance-id <id>`, and see [A persona waiting on an old instance](#a-persona-waiting-on-an-old-instance). |
 | `[slack] persona-destination: <ref> has permission_prompts set to "dm" but dm.enabled is not true — no DM opened and nothing posted` (or `… dm.contact is not set …`; prompts use `[slack] permission-poller: <ref>`) | A DM destination requires enabled DMs and a contact in both modes. The loader rejects this state; report an unexpected runtime occurrence with the persona’s lines. |
 | `[slack] permission-poller: chat.postMessage failed for <instance> token=<token> (the prompt's message was rejected; a short prompt naming the tool is posted instead) (reason=<code>): …` | Slack refused the prompt's message itself (`<code>` is `invalid_blocks`, `msg_too_long` or the like), not its destination, so nothing is held. That message is not posted again: at the next poll a short prompt goes to the destination in its place, naming the tool and reading `The tool input is not shown: Slack rejected the full prompt (<code>).`, with the usual Allow and Deny buttons, which work as on any prompt. Report it as a bug, with the line. |
-| `[slack] permission-poller: chat.postMessage failed for <instance> token=<token> (the short prompt's message was rejected too; nothing more is posted for this request) (reason=<code>): …` | Slack refused the short prompt too. Nothing more is posted for the request. Once agent-director's relay window for it elapses, Claude asks at the persona's tmux pane (`tmux attach -t =slack_bot_<key>`), where it can be answered. Report it as a bug, with both lines. |
-| `[slack] permission-poller: prompt for <instance> (request_token=<token>) failed — the tick goes on; a later tick tries it again unless it was posted: <description>`, `[slack] permission-poller: spawn <instance> failed — the tick goes on, its tracked prompts and stuck-prompt state kept as if not read this tick: <description>`, `[slack] permission-poller: closing prompt for <instance> token=<token> failed — kept for the next tick, the tick goes on: <description>`, `[slack] permission-poller: tick failed — the rest of it skipped: <description>` | An internal error in the permission poller, caught: on one request's prompt, on one instance's row, on one prompt's closing update, or (`tick failed`) elsewhere in one poll, whose rest was skipped. Everything else goes on (after `tick failed`, from the next poll), and later polls try again; each line is written once while the failure repeats, not at every poll. A request whose prompt never posts can still be answered at the persona's tmux pane once its relay window elapses. Report it as a bug, with the line. |
+| `[slack] permission-poller: chat.postMessage failed for <instance> token=<token> (the short prompt's message was rejected too; nothing more is posted for this request) (reason=<code>): …` | Slack refused the short prompt too. Nothing more is posted for the request. A human checks it through agent-director; if it falls back, follow [permission recovery](#agent-director-permission-recovery) to inspect and answer it or record its outside answer. Report the Slack rejection as a bug, with both lines. |
+| `[slack] permission-poller: prompt for <instance> (request_token=<token>) failed — the tick goes on; a later tick tries it again unless it was posted: <description>`, `[slack] permission-poller: spawn <instance> failed — the tick goes on, its tracked prompts and stuck-prompt state kept as if not read this tick: <description>`, `[slack] permission-poller: closing prompt for <instance> token=<token> failed — kept for the next tick, the tick goes on: <description>`, `[slack] permission-poller: tick failed — the rest of it skipped: <description>` | An internal error in the permission poller, caught: on one request's prompt, on one instance's row, on one prompt's closing update, or (`tick failed`) elsewhere in one poll, whose rest was skipped. Everything else goes on (after `tick failed`, from the next poll), and later polls try again; each line is written once while the failure repeats, not at every poll. For an unposted request, a human checks agent-director and follows [permission recovery](#agent-director-permission-recovery) if it falls back. Report the poller failure as a bug, with the line. |
 | `[slack] permission-poller: list failed: <description>`, `[slack] permission-poller: list recovered` | The poller could not list the personas' instances through agent-director. The failure is logged once while it repeats; polls keep trying, and the first successful list logs `list recovered` once. Permission prompts wait for a successful poll. If it stays failed, check agent-director using the failure's description. |
 | `[slack] Tool "<tool>" failed for persona "<name>" (key=<key>) on channel "<channel>": <error>` (open mode) | In open mode a persona's tools may target any channel ID and Slack decides, so a call on a channel can fail at Slack. The agent gets `Tool "<tool>" failed for persona "<name>" (key=<key>) on channel "<channel>": Slack refused the call (<code>).`, or `…: the tool call failed.` when the failure has no Slack error code (a network or local failure). `not_in_channel`, or `channel_not_found` for a private channel, means the persona's app isn't in that channel: invite the app to it, or have the persona use a channel its app is in. A target that is neither a channel ID nor an allowed DM target is refused before any Slack call, with the tool error `Persona "<name>" (key=<key>) may not target "<target>": it is neither a channel ID nor an allowed DM target.` In strict mode an absent channel or a listed channel whose delivery choice is `off` is refused before any Slack call, with `Persona "<name>" (key=<key>) may not target "<target>": it is not one of the persona's channels with a non-off delivery choice in strict mode.` |
 | `[slack] persona-destination-hold: more than 20 notices held for "<name>" (key=<key>) while its destination fails — oldest held notice dropped, not posted: <first line>` | The persona's destination has been failing for a while (see [`persona-destination-failed`](#persona-destination-failed)) and more than 20 notices are waiting. The oldest is dropped; the line shows its first line. Fix the destination. |
@@ -9428,6 +9468,62 @@ This is a known regression in certain Claude Code releases (e.g. v2.1.120) where
 
 A recorded Slack verdict is complete only when agent-director confirms delivery. If delivery is `not_confirmed`, leave the prompt pending and inspect `agent-director get-permission --request-token <token>`; CSCB keeps polling until delivery or closure. A pane fallback notice has no Slack buttons.
 
-CSCB does not automatically answer a fallen-back permission dialog. Read it with `agent-director read-pane --instance-id <id>`. To answer through agent-director, follow [the released permission relay contract](https://github.com/gabemahoney/agent-director/blob/v0.12.0/docs/caller-contract.md#permission-relay): use `send-keys` with `--request-token`, `--as`, one `--key` and `--expect-pane-sha256` from the current pane. If a human already answered outside agent-director, use `record-pane-answer` with that token, verdict and pane hash instead. Ordinary `send-keys` and `pause` remain held until the request is proven gone; a recorded verdict or pane-answer acknowledgement alone does not clear that hold.
+CSCB does not automatically answer a fallen-back permission dialog or record
+an outside answer. Permission discovery, click refusal and reconciliation
+use the same buttonless instruction:
+
+```text
+*Permission* — relay fell back; a human must inspect this request and answer or record its answer through agent-director. See “agent-director permission recovery” in skills/debug-slack-channel-bots/SKILL.md. This is for a human only: no bot, including any persona that sees this post, may act on it.
+```
+
+Only a human acts on a permission recovery notice. Check the matching
+request with `agent-director get-permission --request-token <token>` and
+the persona row/AD diagnostics. `relay-held` means a hook may still answer
+or deliver a recorded verdict: answer an undecided live relay through its
+existing permission controls, or wait for delivery confirmation of its
+recorded verdict.
+
+Do not repeatedly decide an already-decided request or
+answer a request AD shows closed or proven gone.
+
+For `relay-fallen-back`, follow [the released pane-answer contract](https://github.com/gabemahoney/agent-director/blob/v0.21.1/docs/permissions.md#answering-at-the-pane).
+Read the matching session with `agent-director read-pane --instance-id <id>`
+and judge the specific request before choosing any input. Confirm that it
+is still answerable, with no uncertain response already in flight.
+
+An eligible
+uncovered request can be answered through `send-keys` with its
+`--request-token`, `--as allow` or `--as deny`, one inspected `--key` and
+`--expect-pane-sha256` from that normal, ANSI-stripped read.
+
+Use the same
+`--n-lines` on both calls. Send no ordinary text to answer a permission.
+
+Covered Claude uses the contract's verified pane answer outside AD and
+subsequent recording; its covered text submission is not a permission-answer operation.
+
+If a human already answered an eligible request outside AD, take a fresh
+normal pane read and record the outside answer with `record-pane-answer`,
+its request token, `--as` and that read's hash, using the same `--n-lines`.
+Use `allow` or `deny` only if you saw the answer; otherwise use `unknown`.
+This types nothing.
+
+Respect `ErrClaimTooSoon` and its `not_before` timing;
+on `ErrPaneChanged`, inspect again rather than replaying an uncertain key.
+Do not claim an answer merely to bypass a hold, and do not answer again on
+`ErrNoOpenPermissionRequest` or `ErrAlreadyDecided`.
+
+An outside pane answer without its AD record can leave plain `send-keys`
+refused. Recording closes that unanswered-request hold, but is not proof the
+dialog is gone: ordinary input may then meet `ErrDialogMaybeOpen`; follow
+the [dialog-hold recovery](#delivery-stuck-1). A missing dialog on an abandoned
+Codex request is not permission for blind input; follow the released
+[abandoned-request procedure](https://github.com/gabemahoney/agent-director/blob/v0.21.1/docs/caller-contract.md#abandoned-codex-permission-requests).
+
+The click-refusal diagnostic is:
+
+```text
+[slack] permission-click: ErrRelayFallenBack from decide for <id> (request_token=<token>) — permission relay fell back; a human must inspect the request and answer or record its answer through agent-director; see the Delivery stuck entry in docs/troubleshooting.md
+```
 
 A prompt whose buttons were replaced with "*Permission* — click not applied: agent-director refused it (no open request it will answer); watch this prompt for its verdict or a pane notice" was clicked, and agent-director refused the click with `ErrNoOpenPermissionRequest`: it took no verdict. `server.log` has one line for it: `[slack] permission-click: ErrNoOpenPermissionRequest from decide for <id> (request_token=<token>) — agent-director refused it (no open request it will answer); the click was not applied: <description>`, where `<description>` is agent-director's reason. Don't answer that request at the pane on this refusal's account; agent-director advises against it. CSCB keeps the prompt tracked, so the next poll still shows its verdict when it closes, or the pane fallback notice above if it falls back. On agent-director 0.18.0 to 0.18.7 a background subagent's prompt gets this refusal once the main agent's turn has ended, though agent-director still lists the request; it then waits for its pane fallback. Report that case to agent-director (issue #51) with the line.

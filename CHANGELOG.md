@@ -33,6 +33,10 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
 
 ### Fixed
 
+- Typed delivery now reports `relay-fallen-back` or `relay-held` when agent-director refuses input behind a permission request, with a delivery-specific log instead of a misleading reconnect diagnostic. Messages stay queued with the existing retry backoff. Fallen-back permission notices direct a human to inspect and answer or record the answer through agent-director; answering outside agent-director alone can leave delivery held.
+
+  See [Delivery stuck](docs/troubleshooting.md#delivery-stuck) and [permission recovery](skills/debug-slack-channel-bots/SKILL.md#agent-director-permission-recovery) (b.x8y).
+
 - Busy Send now warns when a missing, unreadable or malformed current or recorded-send transcript blocks a previous Typed send. Without a valid read or a full receipt, the hold will not clear on its own. Check the bot terminal, resolve any draft and, if the same head is still stuck, follow [Held legacy input](docs/troubleshooting.md#held-legacy-input) to run `abandon-message` (b.ebb).
 
 - Resumed conversations survive named restarts even when the connection-triggered agent-director read stays pending, is refused or arrives late. Named `clean_restart` now requires a PID-matching `server.port` and one server acknowledgement per selected bot before any stop. An acknowledgement during an outstanding resume reply applies only to that same resume on success; invalidation never exempts a later unrelated resume. Missing/refused/invalid acknowledgements or a 30-second timeout per bot stop nothing.

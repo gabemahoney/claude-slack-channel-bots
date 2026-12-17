@@ -1,4 +1,4 @@
-import type { SubmissionUnconfirmedFacts } from './ad-error-class.ts'
+import type { DeliveryPermissionHold, SubmissionUnconfirmedFacts } from './ad-error-class.ts'
 import type { DeliveryTextRefusal } from './delivery-engine.ts'
 import { CONFLICT_NOTICE_HUMAN_ONLY_LINE } from './conflict-latch.ts'
 import { renderPersonaRef } from './persona-identity.ts'
@@ -24,4 +24,11 @@ export function buildAdDeliveryRefusalLine(personaRef: string, kind: Exclude<Del
   const invalid = kind === 'invalid-flags'
   const name = invalid ? 'ErrInvalidFlags' : kind === 'not-interactive' ? 'ErrSpawnNotInteractive' : 'ErrSpawnNotFound'
   return `[slack] delivery: ${renderLogMessageText(personaRef)} outcome=refused step=text next=${invalid ? 'version-recheck' : 'read-before-retry'} class=${invalid ? 'UNCLASSIFIED' : 'STATE'} name=${name} — AD refused this text call; delivery retained${invalid ? '; existing version recheck and retry handling follow' : ' for existing row recheck and guarded retry'}`
+}
+/** The current call was refused; earlier text may still await Enter or a receipt. */
+export function buildDeliveryPermissionHoldLine(personaRef: string, hold: DeliveryPermissionHold): string {
+  const cause = hold === 'relay-fallen-back'
+    ? 'name=ErrRelayFallenBack; permission relay fell back without a recorded pane answer'
+    : 'name=ErrSendKeysWhileRelayed; a permission relay hook may still answer or deliver a recorded verdict'
+  return `[slack] delivery: send-keys refused for ${renderLogMessageText(personaRef)} — hold=${hold} ${cause}; queued message kept; retrying with existing backoff`
 }

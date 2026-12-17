@@ -164,6 +164,8 @@ Later messages wait until the bot takes it in or an operator abandons it. [Full 
 
 A delivery head with no progress for 300 seconds gets a notice naming its Slack timestamp and reason, once per Stall and once more if still stalled after a CSCB restart. A human follows the [reason's recovery steps and reporting rules](../skills/debug-slack-channel-bots/SKILL.md#delivery-stuck-1); that entry covers notice precedence and durable blocked-notice replay. CSCB keeps the message; the notice grants no resend authority.
 
+For `relay-fallen-back`, a human follows [agent-director permission recovery](../skills/debug-slack-channel-bots/SKILL.md#agent-director-permission-recovery) to inspect the request and answer it or record an outside answer. For `relay-held`, check the matching request: answer an undecided live relay, or wait for confirmation of a recorded verdict; if it falls back, follow that recovery recipe. A `waiting` row does not clear these holds, and recording an answer alone does not prove the dialog gone.
+
 ---
 
 ## Handover held

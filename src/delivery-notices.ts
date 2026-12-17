@@ -52,7 +52,9 @@ export function buildStorageNoticeRecoveryLine(persona: string, identity: SlackK
     `chat_id=${JSON.stringify(safe(identity.chat_id))} ts=${JSON.stringify(safe(identity.ts))} edited_ts=${JSON.stringify(identity.edited_ts === undefined ? null : safe(identity.edited_ts))}`,
     `recovery=${operation} outcome=${result.outcome}${result.outcome === 'failed' || result.outcome === 'unknown' ? ` reason=${safe(result.reason)}` : ''}`)
 }
-export type DeliveryStuckReason = 'relay-off' | 'mcp' | 'refused' | 'transcript' | 'queue-unwritable' | 'not-taken-in' | 'dialog-hold' | 'covered-held' | 'stalled'
+export type DeliveryStuckReason = 'relay-off' | 'mcp' | 'refused' | 'transcript' | 'queue-unwritable' | 'not-taken-in' | 'dialog-hold' | 'relay-fallen-back' | 'relay-held' | 'covered-held' | 'stalled'
+export const DELIVERY_RELAY_FALLEN_BACK_REMEDY = 'agent-director holds input because a permission relay fell back without an answer recorded through agent-director. CSCB has kept the queued message and continues retrying with backoff. A human must inspect the request and answer it or record its outside answer through agent-director. See the Delivery stuck entry in docs/troubleshooting.md.'
+export const DELIVERY_RELAY_HELD_REMEDY = 'agent-director holds input while a permission relay hook may still answer or deliver a recorded verdict. CSCB has kept the queued message and continues retrying with backoff. A human must check the matching permission request: answer it if undecided, or wait for delivery confirmation if a verdict is already recorded. If it falls back, follow the Delivery stuck entry in docs/troubleshooting.md.'
 export type { DeliveryStallDetail } from './delivery-engine.ts'
 export type DeliveryStallReason =
   | { kind: 'wait'; engine: DeliveryReason; adWait?: string; detail?: DeliveryStallDetail }
@@ -61,7 +63,7 @@ export interface DeliveryStallNoticeDetails { ts: string; stallMs: number; reaso
 export type DeliveryHeadNoticeKind = 'covered-blocked' | 'held-legacy' | 'messages-waiting' | 'ad-delivery-unconfirmed' | 'message-not-taken-in' | 'order-break'
 const COVERED_IDLE_WAITS = ['readiness_unknown', 'handover_in_progress', 'awaiting_proof', 'input_unresolved', 'earlier_message', 'route_unavailable']
 const AD_STALL_WAITS = [...COVERED_IDLE_WAITS, 'turn_running', 'dialog', 'compaction', 'agent_starting', 'launch_ended']
-const ENGINE_STALL_REASONS: readonly DeliveryReason[] = ['state', 'marker', 'mcp', 'relay-off', 'held', 'covered-held', 'dialog-hold', 'transcript-unreadable', 'queue-unwritable', 'not-now', 'receipt', 'backoff']
+const ENGINE_STALL_REASONS: readonly DeliveryReason[] = ['state', 'marker', 'mcp', 'relay-off', 'held', 'covered-held', 'dialog-hold', 'relay-fallen-back', 'relay-held', 'transcript-unreadable', 'queue-unwritable', 'not-now', 'receipt', 'backoff']
 function safeAdStallWait(wait?: string): string { return wait === undefined ? 'none' : AD_STALL_WAITS.includes(wait) ? wait : 'unknown' }
 export function renderDeliveryStallReason(reason: DeliveryStallReason): string {
   if (reason.kind === 'error') {
@@ -75,6 +77,8 @@ export function renderDeliveryStallReason(reason: DeliveryStallReason): string {
 export function deliveryStuckRemedy(reason: DeliveryStuckReason, key: string, count: number, adWait?: string): string {
   const attach = `\`tmux attach -t =slack_bot_${key}\``
   switch (reason) {
+    case 'relay-fallen-back': return DELIVERY_RELAY_FALLEN_BACK_REMEDY
+    case 'relay-held': return DELIVERY_RELAY_HELD_REMEDY
     case 'relay-off': return `Its permission relay is off. Restart the persona's bot.`
     case 'mcp': return `It is not connected to this server over MCP. Type \`/mcp reconnect slack-channel-router\` in its terminal, or restart the persona's bot.`
     case 'refused': return `agent-director keeps refusing to type into it. Check its state with \`agent-director get --instance-id cscb_${key}\`.`
@@ -124,7 +128,7 @@ function stuckReason(reason: DeliveryReason, status?: DeliveryStatus): DeliveryS
   if (reason === 'transcript-unreadable') return 'transcript'
   if (reason === 'not-now') return 'refused'
   if ((reason === 'receipt' || reason === 'backoff') && (status?.retypeCount ?? 0) > 0) return 'not-taken-in'
-  return ['relay-off', 'mcp', 'queue-unwritable', 'dialog-hold'].includes(reason) ? reason as DeliveryStuckReason : 'stalled'
+  return ['relay-off', 'mcp', 'queue-unwritable', 'dialog-hold', 'relay-fallen-back', 'relay-held'].includes(reason) ? reason as DeliveryStuckReason : 'stalled'
 }
 export interface DeliveryReportingDeps {
   queue: DeliveryQueue; episodes: PersonaEpisodes
