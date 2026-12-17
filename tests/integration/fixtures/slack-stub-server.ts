@@ -1774,7 +1774,7 @@ export function startSlackStub(options: SlackStubOptions): SlackStub {
           // Slack's SDK uses multipart; direct-upload clients may send raw bytes.
           let bytes: ArrayBuffer
           if (req.headers.get('content-type')?.startsWith('multipart/form-data')) {
-            const form = await req.formData(), file = form.get('file')
+            const form = await req.formData(), file = form.get('body') ?? form.get('file')
             if (!(file instanceof Blob)) return new Response('missing file', { status: 400 })
             bytes = await file.arrayBuffer()
           } else bytes = await req.arrayBuffer()

@@ -26,7 +26,9 @@
 # For each invocation the shim appends one `call` line to its log, then
 # replaces itself with the real binary beside it (`exec`): the same process
 # (PID), argv (argv[0] included), standard input, output and error, and exit
-# status. When it cannot append the line it runs nothing, prints one line to
+# status. Test 78 opts into a separate send-keys exit log: on that path
+# only, the shim waits for the real child so it can record its return code.
+# When it cannot append the call it runs nothing, prints one line to
 # standard error and exits 70, so no invocation goes unlogged.
 #
 # It reads no environment variable, since the client's version probe runs it
@@ -336,6 +338,19 @@ while (( verb_index < ${#argv[@]} )); do
     esac
 done
 call_verb="${argv[verb_index]:-}"
+# The main log and .ends still describe attempts. Test 78 creates this
+# private sidecar before startup. Join by call start, PID and PPID even
+# when calls finish out of order. Never copy text or AD output here.
+record_send_exit() {
+    local status=$?
+    { /usr/bin/flock -x 9 && printf 'send-v1\t%s\t%s\t%s\t%s\n' \
+        "${call_start}" "$$" "${PPID}" "${status}" >&9; } 9>> "${log}.send-exits" || :
+}
+track_send=0
+if [[ "${call_verb}" == send-keys && -f "${log}.send-exits" && ! -L "${log}.send-exits" ]]; then
+    track_send=1
+    trap record_send_exit EXIT
+fi
 # Explicit synthetic custody boundary, selected only by an adjacent control
 # file in a scenario HOME. No native Claude transport or TUI is simulated.
 if [[ -f "${dir}/agent-director-busy-send.json" ]]; then
@@ -506,5 +521,9 @@ if [[ "${action}" == unknown-typed || "${action}" == unknown-untyped ]]; then
 fi
 if call_needs_end "$@" && [[ "${call_offset}" =~ ^[1-9][0-9]{0,17}$ ]]; then
     observe_call_end 2> /dev/null || true
+fi
+if (( track_send )); then
+    ( exec -a "$0" "${real}" "$@" )
+    exit "$?"
 fi
 exec -a "$0" "${real}" "$@"

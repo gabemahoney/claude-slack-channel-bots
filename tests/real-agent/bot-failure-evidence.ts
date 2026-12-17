@@ -1,7 +1,7 @@
 /** Test 78 failure snapshots. Importing performs no I/O or native calls. */
 import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readSync, readdirSync, realpathSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join, relative, resolve } from 'node:path'
-import { BOT_LEGS, BOT_POLL_ID, BOT_UNKNOWN_REASON, botReasonLiteral } from '../integration/fixtures/codex-bot-records.ts'
+import { BOT_LEGS, BOT_SLACK_TOOLS, recentReasons } from '../integration/fixtures/codex-bot-records.ts'
 import { readCodexCapture } from './codex-guards.ts'
 import { projectCodexRollout } from './codex-evidence.ts'
 import { debugLogRedactor } from './real-debug-log.ts'
@@ -21,36 +21,9 @@ const SLACK_METHODS = new Set([
   'conversations.info', 'conversations.history', 'conversations.replies', 'reactions.add',
   'reactions.remove', 'files.getUploadURLExternal', 'files.completeUploadExternal',
 ])
-const SLACK_TOOLS = ['reply', 'react', 'edit_message', 'fetch_messages', 'download_attachment', 'set_channel_delivery']
 const NATIVE_TOOLS = ['exec', 'exec_command', 'write_stdin', 'apply_patch', 'shell', 'shell_command', 'update_plan',
   'request_user_input', 'list_mcp_resources', 'list_mcp_resource_templates', 'read_mcp_resource', 'tool_search']
 export const BOT_FAILURE_SUMMARY_ROWS = 512
-
-function recentReasons(text: string, failedLeg?: string) {
-  const active = new Map<string, string>()
-  const recent = new Set<string>()
-  for (const line of text.split('\n')) {
-    if (!line || line === 'ok') continue
-    const tab = line.indexOf('\t')
-    const poll = tab > 0 && BOT_POLL_ID.test(line.slice(0, tab)) ? line.slice(0, tab) : ''
-    const outcome = poll ? line.slice(tab + 1) : line
-    // Reinsert on failure to keep the newest unresolved observation last.
-    // Untagged failures share a slot that no successful poll can clear.
-    active.delete(poll)
-    if (outcome === 'ok') continue
-    const reason = botReasonLiteral(outcome)
-    active.set(poll, reason)
-    recent.delete(reason)
-    recent.add(reason)
-  }
-  const reason = [...active.values()].at(-1) ?? BOT_UNKNOWN_REASON
-  // A failed leg can end the script without a more specific exit assertion.
-  // Only the shell's closed leg name can supply that fallback.
-  if (reason === BOT_UNKNOWN_REASON && BOT_LEGS.some(name => name === failedLeg)) {
-    return { reason: 'aborted-after-failed-leg', failedLeg, recent: [...recent].slice(-5) }
-  }
-  return { reason, recent: [...recent].slice(-5) }
-}
 
 function slackSummary(text: string) {
   const rows = []
@@ -71,10 +44,10 @@ function slackSummary(text: string) {
 
 function toolName(name: unknown) {
   if (typeof name !== 'string') return 'unknown'
-  if (NATIVE_TOOLS.includes(name) || SLACK_TOOLS.includes(name)) return name
+  if (NATIVE_TOOLS.includes(name) || BOT_SLACK_TOOLS.includes(name)) return name
   for (const server of ['slack-channel-router', 'slack_channel_router', 'slack']) {
     const prefix = `mcp__${server}__`
-    if (name.startsWith(prefix) && SLACK_TOOLS.includes(name.slice(prefix.length))) return name
+    if (name.startsWith(prefix) && BOT_SLACK_TOOLS.includes(name.slice(prefix.length))) return name
   }
   return 'unknown'
 }
@@ -240,6 +213,7 @@ export async function captureBotFailureEvidence(options: {
   })
   copy(join(options.stateDir, 'server.log'), 'server.log', true)
   copy(options.shimLog, 'agent-director-shim.log', true)
+  if (existsSync(options.shimLog + '.send-exits')) copy(options.shimLog + '.send-exits', 'agent-director-shim.log.send-exits', true)
   const walk = (path: string, name: string, depth = 0) => {
     if (++visited > BOT_FAILURE_MAX_FILES || depth > 8 || bytes >= BOT_FAILURE_TOTAL_BYTES) { incomplete = true; return }
     try {

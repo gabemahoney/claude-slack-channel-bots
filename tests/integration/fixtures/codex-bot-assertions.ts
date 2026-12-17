@@ -97,12 +97,15 @@ async function main() {
     }
     const checkedSwitch = (snapshot: any, journal: any[], sends: any[]) => proof.verifySwitchDelivery({ ...snapshot,
       journal, sends, takes: switchTakes([snapshot.before, snapshot.after]) })
+    const deliveredSends = () => {
+      const log = join(paths.home, '.config/agent-director/bin/agent-director-shim.log')
+      return receipts.shimSends(read(log).toString('utf8'), read(log + '.send-exits').toString('utf8'), command === 'final')
+    }
     const observe = async () => {
       const value = await row(); remember(value)
       const bindings = json(join(dir, 'bindings.json')).map((b: any) => ({ ...b, bytes: guard.readCodexCapture(home, b.path) }))
       const journal = receipts.receiptJournal(state, key)
-      const shim = read(join(paths.home, '.config/agent-director/bin/agent-director-shim.log')).toString('utf8')
-      const sends = receipts.shimSends(shim), stubSeqs = new Set<number>()
+      const sends = deliveredSends(), stubSeqs = new Set<number>()
       // Recheck every saved switch against the current full history/transcripts.
       // Only a positively proved Claude-stub item leaves the Codex-only oracle.
       for (const agent of ['claude', 'codex']) {
@@ -330,23 +333,49 @@ async function main() {
       const { parsePermissionActionId } = await permissionActions()
       const item = target(receipts.receiptJournal(state, key), args[0]), phase = args[1], index = Number(args[2])
       const previous: any[] = index === 0 ? [] : json(toolRequests)
-      proof.requireEvidence(process.env.BOT_DIAGNOSTIC_LEG === 'tools' && previous.length === index
-        && index < proof.requestedTools(phase).length && item.source === 'slack', 'tool-permission-invalid')
+      const files = phase === 'upload' || phase === 'download'
+      proof.requireEvidence(process.env.BOT_DIAGNOSTIC_LEG === (files ? 'files' : 'tools') && previous.length === index
+        && (files || index < proof.requestedTools(phase).length) && item.source === 'slack', 'tool-permission-invalid')
       const value = await row()
-      const open = value.permission_requests.find((r: any) => !previous.some(p => p.request_token === r.request_token))
-      proof.requireEvidence(open && value.state === 'check_permission', 'permission-request-missing')
-      const request = await ad('get-permission', '--request-token', open.request_token)
-      proof.requireEvidence(request.request_token === open.request_token, 'tool-permission-invalid')
-      const click = proof.toolPermissionClick({ item, phase, records: slack(), parseAction: parsePermissionActionId }, value, request, previous)
-      writeFileSync(join(paths.root, 'bot-tool-click.json'), JSON.stringify(click), { mode: 0o600 })
-      writeFileSync(toolRequests, JSON.stringify([...previous, request]), { mode: 0o600 })
+      if (files && value.state !== 'check_permission') {
+        // A failed upload can produce a follow-up tool instead of a reply.
+        // Drain all of its prompts before surfacing the sticky failure.
+        console.log(value.state === 'waiting' && proof.unexpectedFilePrompt(phase, previous, args[3]) ? 'unexpected' : 'reply')
+      } else {
+        const open = value.permission_requests.find((r: any) => !previous.some(p => p.request_token === r.request_token))
+        proof.requireEvidence(open && value.state === 'check_permission', 'permission-request-missing')
+        const request = await ad('get-permission', '--request-token', open.request_token)
+        proof.requireEvidence(request.request_token === open.request_token, 'tool-permission-invalid')
+        const click = proof.toolPermissionClick({ item, phase, records: slack(), parseAction: parsePermissionActionId }, value, request, previous)
+        const requests = [...previous, request]
+        writeFileSync(join(paths.root, 'bot-tool-click.json'), JSON.stringify(click), { mode: 0o600 })
+        writeFileSync(toolRequests, JSON.stringify(requests), { mode: 0o600 })
+        if (files) {
+          const unexpected = proof.unexpectedFilePrompt(phase, requests, args[3])
+          if (unexpected && !proof.unexpectedFilePrompt(phase, previous, args[3]))
+            proof.recordBotAssertion(paths.root, 'files', unexpected)
+          console.log('click')
+        }
+      }
     } else if (command === 'upload' || command === 'files') {
-      const { journal, bindings, result } = await observe(), item = target(journal, args[0])
+      const phase = command === 'files' ? 'download' : 'upload'
+      const before: any[] = args[1] === '0' ? [] : json(toolRequests)
+      proof.requireEvidence(before.length === Number(args[1]), 'tool-permission-count-invalid')
+      const unexpected = proof.unexpectedFilePrompt(phase, before, args[2])
+      if (unexpected) throw new Error(unexpected)
+      const { journal, bindings, result, value } = await observe(), item = target(journal, args[0])
       const { verifyDownload, verifyUpload, digest, FILE_BYTES } = await import('./codex-bot-file-host.ts')
       const fileDir = join(dir, 'files'), records = slack(), sha256 = digest(FILE_BYTES), bytes = Buffer.byteLength(FILE_BYTES)
-      const complete = result.completions.find(c => c.seq === item.seq)!
+      const complete = result.completions.find(c => c.seq === item.seq)
+      proof.requireEvidence(complete && value.state === 'waiting' && !value.permission_requests.length
+        && !value.unproven_requests.length, 'unexpected-ad-permission')
       const native = proof.verifyNativeTools(ownNative(bindings, complete), complete.receiptAt,
-        complete.at, command === 'files' ? ['download_attachment', 'reply'] : ['reply'], complete)
+        complete.at, [...proof.requestedTools(phase), 'reply'], complete)
+      const { parsePermissionActionId } = await permissionActions()
+      const after = await Promise.all(before.map(r => ad('get-permission', '--request-token', r.request_token)))
+      const prompts = proof.verifyToolPermissions({ item, phase, attachmentTs: args[2], records, parseAction: parsePermissionActionId },
+        before, after, native, lines(join(paths.home, '.config/agent-director/ad-trail.jsonl')))
+      for (const prompt of prompts) expectOutput(prompt)
       if (command === 'files') {
         const m = json(join(fileDir, 'manifest.json'))
         verifyDownload({ sha256, bytes, path: m.path, downloads: lines(join(fileDir, 'requests.jsonl')) })
@@ -360,6 +389,8 @@ async function main() {
         expectOutput({ method: 'files.completeUploadExternal', label: key, channel: item.channel, thread: item.ts,
           fileIds: posted.file_ids, since: complete.receiptAt, until: complete.at })
       }
+    } else if (command === 'download-unavailable') {
+      throw new Error('contained-transport-unavailable')
     } else if (command === 'permission-open') {
       const value = await row(), requests = value.permission_requests ?? []
       proof.requireEvidence(value.state === 'check_permission' && requests.length === 1, 'permission-request-missing')
@@ -423,8 +454,7 @@ async function main() {
       const queued = json(join(dir, `queued-${args[0]}`)), journal = receipts.receiptJournal(state, key)
       proof.requireEvidence(queued.item.ts === args[2], 'switch-queued-input-changed')
       const snapshot = { before, after, queued, agent: args[1] }
-      const shim = read(join(paths.home, '.config/agent-director/bin/agent-director-shim.log')).toString('utf8')
-      checkedSwitch(snapshot, journal, receipts.shimSends(shim))
+      checkedSwitch(snapshot, journal, deliveredSends())
       if (after.agent === 'codex') proof.requireEvidence(after.session_id !== json(join(dir, 'before-switch-claude.json')).session_id, 'switch-revived-conversation')
       save(`switch-${args[1]}-delivery.json`, snapshot)
     } else if (command === 'recovery-mark') {
@@ -464,6 +494,11 @@ async function main() {
       console.log(`recorded: codex-bot mcp-recovery ${JSON.stringify(evidence)}`)
     } else if (command === 'leg') {
       const result = proof.safeLegResult(args[0], args[1] === '0')
+      if (result.verdict === 'FAIL') {
+        let reasons = ''
+        try { reasons = read(join(paths.root, `bot-reasons-${result.leg}.log`)).toString('utf8') } catch { /* shell-only failure */ }
+        console.error(`FAIL: codex-bot ${result.leg} ${proof.recentReasons(reasons).reason}`)
+      }
       appendFileSync(join(dir, 'legs.jsonl'), JSON.stringify(result) + '\n', { mode: 0o600 })
       console.log(`recorded: codex-bot ${result.leg} ${result.verdict}`)
     } else if (command === 'final') {
@@ -491,7 +526,10 @@ async function main() {
   } catch (error) {
     // Only fixed reasons escape; the mapper is loaded after containment.
     const reason = proof.botEvidenceFailureReason(error)
-    console.error(`FAIL: codex-bot ${reason}`); process.exitCode = 1
+    // Setup also waits on readiness before the first leg begins.
+    if (process.env.BOT_DIAGNOSTIC_POLL) console.error(`recorded: codex-bot poll ${reason}`)
+    else console.error(`FAIL: codex-bot ${reason}`)
+    process.exitCode = 1
     proof.recordBotAssertion(paths.root, process.env.BOT_DIAGNOSTIC_LEG, reason, process.env.BOT_DIAGNOSTIC_POLL)
   }
 }

@@ -720,7 +720,7 @@ tests/
                                    # real 0.12.0 ErrTmuxUnresponsive envelope used by counted unknown-outcome faults
       agent-director-unresponsive.provenance.json
                                    # captured binary/version/hash, image, command and fault setup for that envelope
-      agent-director-shim.sh       # the logging agent-director shim of fmk mode: logs each call's argv and parent, then execs the real binary beside it
+      agent-director-shim.sh       # logs fmk calls and execs the real binary, with Test 78 send exits recorded separately
       agent-director-list-refusing.sh
                                    # scenario 9's agent-director stand-in (a harness addition), swapped in behind the shim with
                                    # `swap_ad_binary <path>`: refuses `list` (no output, exit 1) and execs the release for every other verb; refuses to run
@@ -2704,7 +2704,7 @@ The [scenario helper](integration/lib/codex-bot-scenario.sh) records each of the
 |---|---|
 | `delivery-strict`, `delivery-open` | Three channel and three DM inputs per mode: ordered exact receipts/completions, queued-before-delivered reactions by authoritative stub sequence, prompt-free replies to the exact destinations and separate peer traffic. |
 | `tools` | A top-level reply, an edit of that post, a reaction on the input, history containing the post and a change to mentions. Four Allow clicks cover those non-reply calls. Restoring all takes one more Allow click, with checks for both ignored and restored intake. |
-| `files` | Native upload and attachment download, attempted independently, with matching digests/counts and contained transport evidence. |
+| `files` | Independent upload and attachment download with matching digests, byte counts and contained transport evidence. Download requires one verified Allow for `download_attachment` on the seeded message. |
 | `relay-allow`, `relay-deny` | Exact shell command shown in Slack; request token, click and delivered decision bound to the allowed or denied filesystem effect. |
 | `question` | Question in Slack and a reply to the person's answer in its thread. |
 | `schedule-interject` | Actual cron acceptance followed by interjection, with ordered native receipts/completion. |
@@ -2721,9 +2721,21 @@ Each observation checks completion, model, usage and the 180 s limit for the cur
 
 Slack timestamps identify the originating leg even after late acceptance, and reminders follow their original input. The scheduled leg owns cron and ordinary interjections. MCP recovery rechecks the specific server-restart input it uses.
 
-Every observation still checks all durable receipts, session and offset bindings, send counts, duplicates and FIFO order. After all 21 legs pass, the final audit rechecks all completions.
+Each leg checks its own fixed parts, sends, durable receipts, native session and offset bindings, attribution and FIFO order. Upload and download check their own inputs independently. A stuck earlier input can fail its owner without changing another leg's result.
+
+Duplicate detection spans all legs and counts only successful typed sends, even when an earlier receipt is missing. After all 21 legs pass, the final audit rechecks the entire history, including cross-leg FIFO and all completions.
+
+Test 78 opts into `agent-director-shim.log.send-exits` before server startup. For each `send-keys`, the shim waits for the AD child and records its exit status. Match the exit to the call by start time, shim PID and parent PID.
+
+Only exit zero counts for typed-send attribution, including Agent Switch. A pending call contributes no delivery proof, and a missing exit fails the final audit. Other scenarios continue to use the attempted calls in the main log.
 
 Only `reply` is preapproved. For `edit_message`, `react`, `fetch_messages` and each `set_channel_delivery` assignment, the tools leg checks the open AD request and its target before clicking Allow on the matching top-level prompt in `C0CODEX78`. It matches the Bot, request token, buttons, click and delivered decision to the AD trail and the tool arguments and timing for that turn.
+
+Both file turns watch for approvals while waiting for the reply. Each live CSCB router request from this Bot gets one Allow when its identity, token and buttons match a fresh top-level permission post in `C0CODEX78`. The tool can target another channel or DM, and Slack can truncate its input summary.
+
+Upload expects no prompts. Download requires exactly one `download_attachment` prompt for the seeded channel and message. Any other eligible request gets one Allow and fails the leg with `unexpected-tool-prompt:<tool>`.
+
+A first download for the wrong message or a repeat with a fresh token therefore gets one Allow and fails with `unexpected-tool-prompt:download_attachment`. The harness never retries a submitted click. It refuses foreign, stale and non-router prompts.
 
 Missing, extra or mismatched prompts and clicks fail. Only verified prompts enter the expected Slack output count. The separate shell Allow and Deny legs retain their command and effect checks.
 
@@ -2753,7 +2765,9 @@ The file fixture generates a per-run CA in private scratch and routes only `file
 
 For stub-Claude, a contained wrapper clears those trust/proxy variables and execs the unchanged canonical `stub-claude.sh` beside its unchanged `stub-mcp-session.ts`. A bounded unit control verifies both copied files and the wrapper.
 
-Upload completion records its validated destination from `channel_id`; invalid channel/thread values become fixed markers. Upload proof checks unfiltered completion records against the exact Bot/channel/thread/file ID, bytes/digest and successful own native `reply`, including its file path and destination arguments, within that call/result and completed turn. Download has its own independent verification and cannot supply the upload's time window.
+The Slack stub accepts the multipart `body` field sent by `WebClient.filesUploadV2`, the legacy `file` field and raw bytes. Upload completion records its validated destination from `channel_id` and replaces invalid channel or thread values with fixed markers.
+
+Upload proof checks unfiltered completion records against the exact Bot/channel/thread/file ID, bytes/digest and successful own native `reply`, including its file path and destination arguments, within that call/result and completed turn. Download has its own independent verification and cannot supply the upload's time window.
 
 Private HOME and the mode-0700 Agent Folder, explicit `codex_home`, exact auth symlink, native-written config provenance and final checks follow the [canonical login/scratch policy](../docker/README.md#codex-admission-login-and-scratch-lifecycle). The guarded selector applies file-login, on-request and workspace-write policy to both spawn and resume without replacing CSCB's arguments. Source changes require re-review of the `codex_bot` manifest and guarded import graph, with no host-test import of the executable observer.
 
@@ -2761,21 +2775,27 @@ Test 78 runs `assert_no_server_tmux`, `assert_no_cscb_include_finished` and `ass
 
 Usage and scratch checks run on exit; scenario cleanup retires the file host and removes its private CA/key material. No login, settings, raw transcript or Agent Folder belongs in retained artifacts.
 
-Assertion failures print `FAIL: codex-bot <reason>` using the reviewed closed
-`BOT_EVIDENCE_FAILURE_REASONS` list; unknown errors remain
-`evidence-unavailable-or-rejected`. Error messages, paths and Slack/native text
-are never interpolated into that diagnostic.
+CI takes the first line beginning with `FAIL:`. Test 78 keeps poll and
+in-leg diagnostics under `recorded:` and prints
+`FAIL: codex-bot <leg> <reason>` when a leg fails. The first failed leg
+therefore supplies the headline even when earlier polls failed and recovered.
+
+The reason comes from the same closed `BOT_EVIDENCE_FAILURE_REASONS` list
+as the snapshot. Unknown errors become `evidence-unavailable-or-rejected`.
+Diagnostics never include arbitrary error messages, paths or Slack/native text.
 
 Each failed leg retains its first snapshot under
 `/test-results/test-78-fmk-real-codex-bot.sh.evidence/<leg>/`; final script or
 cleanup failure retains `exit/` before scratch deletion. Each snapshot contains
 `codex-bot/` (including bindings and saved rows), `server.log`,
-`ad-cscb_codex78.json`, `ad-cscb_peer78.json` and `agent-director-shim.log`.
+`ad-cscb_codex78.json`, `ad-cscb_peer78.json`, `agent-director-shim.log` and
+its `.send-exits` file when present.
+
 Three additional files share the same snapshot budget.
 
 | File | Fields | Limits |
 |---|---|---|
-| `reasons.json` | `reason` is the most recent unresolved assertion failure or `evidence-unavailable-or-rejected` if none remains. The exit fallback is described below. `recent` lists distinct catalogue reasons in order of last occurrence, oldest first. | Up to five recent reasons, including recovered failures. |
+| `reasons.json` | `reason` gives priority to the first unexpected file prompt, then the most recent unresolved failure, then `evidence-unavailable-or-rejected`. See the exit fallback below. `recent` lists distinct catalogue reasons in order of last occurrence, oldest first. | Up to five recent reasons, including recovered failures. |
 | `slack-api.json` | Fake Slack `record.jsonl` API responses with `method`, `channel`, `thread_ts`, `result` (`ok` or `error`) and `textBytes` (UTF-8 byte count or null). | Latest 512 rows. Unknown methods become `unknown`. Only scenario channels and valid thread timestamps survive. |
 | `codex-tools.json` | Reviewed `tool` name or `unknown`, `approval` (`allow`, `deny` or `unknown`) and `outcome` (`ok`, `error`, `missing` or `unknown`). | Latest 512 calls from one rollout. Call IDs join results in memory only. Success alone does not prove approval. |
 
@@ -4199,12 +4219,16 @@ The agent-director shim (`fixtures/agent-director-shim.sh`):
   the real binary beside it as `agent-director.real`; the same file fronts
   agent-director-admin at the admin path, with its binary beside it as
   `agent-director-admin.real`;
-- for each invocation appends one `call` line to its log, holding the time it
-  was written (seconds since the epoch, six decimals), argv, the
-  parent's PID and the parent's command line, then execs the real binary
-  beside it, keeping the PID, argv, standard streams and exit status. When it
-  cannot append the line it runs nothing and exits 70, so no call goes
-  unlogged;
+- appends one `call` line per invocation with the timestamp (seconds since
+  the epoch, six decimals), shim PID, argv, parent PID and parent command
+  line. If that write fails, the shim runs nothing and exits 70.
+- normally execs the real binary, preserving PID, argv, standard streams
+  and exit status. Only on this path does AD's `caller_pid` match the
+  logged shim PID.
+- waits for the AD child on [Test 78](#serving-codex-bot-test-78)
+  `send-keys` calls, forwarding argv, standard streams and exit status.
+  Match each `.send-exits` entry by call start time, shim PID and parent
+  PID. A missing entry fails final verification.
 - reads no environment variable (the client's version probe runs it with cwd
   `/` and a scrubbed environment): it finds the real binary and its log from
   its own path;

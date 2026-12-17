@@ -282,14 +282,31 @@ export function shimCommand(words: readonly string[]): { verb: string | undefine
   }
   return { verb: words[at], args: words.slice(at + 1) }
 }
-export function shimSends(log: string): ShimSend[] {
-  return log.split('\n').filter(Boolean).flatMap(line => {
+/** Other gates audit attempts (including deliberate fault injection).
+ * Test 78 supplies the exit log even when empty. A call without its own
+ * completed, successful exit can never serve as delivery evidence. */
+export function shimSends(log: string, sendExits?: string, requireComplete = false): ShimSend[] {
+  const exits = new Map<string, number>()
+  if (sendExits !== undefined) {
+    for (const line of completeShimLog(sendExits).split('\n').filter(Boolean)) {
+      const match = /^send-v1\t(\d+\.\d{6}\t\d+\t\d+)\t(0|[1-9]\d{0,2})$/.exec(line)
+      if (!match || Number(match[2]) > 255 || exits.has(match[1])) throw new Error('Invalid shim send exit')
+      exits.set(match[1], Number(match[2]))
+    }
+  }
+  return completeShimLog(log).split('\n').filter(Boolean).flatMap(line => {
     const fields = line.split('\t')
     if (fields[0] !== 'call') return []
     if (fields.length !== 6) throw new Error('Malformed shim record')
     const words = shimWords(fields[5]!)
     const command = shimCommand(words), text = argument(command.args, '--text')
-    if (command.verb !== 'send-keys' || text === undefined) return []
+    if (command.verb !== 'send-keys') return []
+    if (sendExits !== undefined) {
+      const status = exits.get(fields.slice(1, 4).join('\t'))
+      if (requireComplete && status === undefined) throw new Error('Missing shim send exit')
+      if (status !== 0) return []
+    }
+    if (text === undefined) return []
     return [{ at: Number(fields[1]) * 1000, text, words, instanceId: argument(command.args, '--instance-id') }]
   })
 }

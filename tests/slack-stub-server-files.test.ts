@@ -1,5 +1,6 @@
 /** Additive fake-Slack byte transfer controls; all material is synthetic. */
 import { expect, test } from 'bun:test'
+import { ErrorCode, LogLevel, WebClient } from '@slack/web-api'
 import { spawnSync } from 'node:child_process'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -34,6 +35,47 @@ test('configured replies accept only contained synthetic file metadata, retainin
   ]) refused(() => checkedReplyFiles([{ ...file, ...update }]))
   refused(() => parseControl({ file_evidence: token }))
   assertNoLeak(parseControl(body))
+})
+
+test.each(['ok', 'invalid_auth'] as const)('filesUploadV2 checks the SDK multipart body and diagnostics on loopback, auth=%s', async auth => {
+  const root = mkdtempSync(join(tmpdir(), 'cscb-sdk-upload-')), record = join(root, 'record.jsonl')
+  try {
+    const path = join(root, 'fixture.txt')
+    writeFileSync(path, FILE_BYTES)
+    const diagnostics: unknown[][] = []
+    const capture = (...values: unknown[]) => { diagnostics.push(values) }
+    let result: Awaited<ReturnType<WebClient['filesUploadV2']>> | undefined, error: unknown
+    const stub = startSlackStub({ recordPath: record, control: { file_evidence: true, default: { auth } } })
+    try {
+      const client = new WebClient(fakeToken(BOT_TOKEN_PREFIX, 'files'), {
+        slackApiUrl: stub.apiUrl, retryConfig: { retries: 0 },
+        logger: { debug: capture, info: capture, warn: capture, error: capture,
+          setLevel() {}, getLevel: () => LogLevel.DEBUG, setName() {} },
+      })
+      result = await client.filesUploadV2({ channel_id: 'C0CODEX78', thread_ts: '1.000001',
+        file_uploads: [{ file: path, filename: 'fixture.txt' }] })
+    } catch (caught) { error = caught }
+    finally { await stub.stop() }
+    // Scan every surface before an assertion can print SDK or stub data.
+    assertNoLeak({ result, error, diagnostics, record: writtenFile(record) })
+    expect(diagnostics.length).toBeGreaterThan(0)
+    const rows = readFileSync(record, 'utf8').trim().split('\n').map(s => JSON.parse(s))
+    const uploads = rows.filter(r => r.event === 'upload')
+    const api = rows.filter(r => r.event === 'api')
+    if (auth === 'invalid_auth') {
+      expect(error instanceof Error && 'code' in error && error.code === ErrorCode.PlatformError).toBe(true)
+      expect(result === undefined).toBe(true)
+      expect(uploads).toHaveLength(0)
+      expect(api.at(-1)).toMatchObject({ method: 'files.getUploadURLExternal', answer: auth })
+      return
+    }
+    expect(error === undefined && result?.ok === true).toBe(true)
+    expect(uploads).toHaveLength(1)
+    expect(uploads[0]).toMatchObject({ byte_count: Buffer.byteLength(FILE_BYTES), sha256: digest(FILE_BYTES) })
+    expect(api.at(-1)).toMatchObject({ method: 'files.completeUploadExternal', file_ids: [uploads[0].file_id],
+      channel: 'C0CODEX78', thread_ts: '1.000001' })
+    expect(JSON.stringify(rows)).not.toContain(FILE_BYTES.trim())
+  } finally { rmSync(root, { recursive: true, force: true }) }
 })
 
 test.each([false, true])('upload records opt-in digests, opt-in=%s', async enabled => {
@@ -81,8 +123,10 @@ test.each([false, true])('upload records opt-in digests, opt-in=%s', async enabl
       const invalid = readFileSync(record, 'utf8').trim().split('\n').map(s => JSON.parse(s)).at(-1)
       expect(invalid.channel).toBe('invalid'); expect(invalid.thread_ts).toBe('invalid'); assertNoLeak(invalid)
     }
-    assertNoLeak(writtenFile(record))
-  } finally { await stub.stop(); assertNoLeak(writtenFile(record)); rmSync(root, { recursive: true, force: true }) }
+  } finally {
+    try { await stub.stop(); assertNoLeak(writtenFile(record)) }
+    finally { rmSync(root, { recursive: true, force: true }) }
+  }
 })
 
 test('file host authorizes the fixed HTTPS path without retaining a bearer or file bytes', async () => {

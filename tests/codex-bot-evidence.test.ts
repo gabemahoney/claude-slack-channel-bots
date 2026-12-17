@@ -5,13 +5,13 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { CODEX_PROFILE } from '../src/agent-profiles.ts'
-import { buildPermissionBlocks } from '../src/permission-poller.ts'
+import { buildPermissionBlocks, PROMPT_JSON_SUMMARY_MAX } from '../src/permission-poller.ts'
 import { encodePermissionActionId, parsePermissionActionId } from '../src/permission-action-id.ts'
 import { BOT_LEGS, nativeRecords, verifyBotReceipts, verifyContinuation, verifyLegs, verifyNativeTools,
   verifyPermission, verifyReactions, verifyRouting, verifySlackReply, verifyLaunchArguments, verifyToolEffects,
   verifyLongInstruction, safeLegResult, verifyMcpRecovery, lastMcpAdmission, botEvidenceFailureReason,
   verifyFreshConversation, verifyLifecycleTransition, verifyOutputPopulation, requireEvidence } from './integration/fixtures/codex-bot-records.ts'
-import { assertNoLeak, fakeToken, BOT_TOKEN_PREFIX, writtenFile } from './test-helpers/credentials.ts'
+import { assertNoLeak, fakeToken, BOT_TOKEN_PREFIX, LEAK_SENTINEL, writtenFile } from './test-helpers/credentials.ts'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
 import { runInFakeHome } from './test-helpers/fake-home-subprocess.ts'
 import * as botProof from './integration/fixtures/codex-bot-records.ts'
@@ -100,7 +100,7 @@ describe('test 78 exact native receipt and completion controls', () => {
     const seqs = (leg: string) => botProof.botCompletionSeqs(f.journal, inputs, leg)
     const later = verifyBotReceipts({ ...f, completionSeqs: seqs('n3') })
     expect(later.completions.map(c => c.seq)).toEqual([2])
-    expect(later.parts).toBe(2)
+    expect(later.parts).toBe(1)
     expect(() => verifyBotReceipts({ ...f, completionSeqs: seqs('tools') })).toThrow('native-completion-invalid')
     expect(() => verifyBotReceipts(f)).toThrow('native-completion-invalid')
     expect(() => verifyBotReceipts({ ...affected(2), completionSeqs: seqs('n3') })).toThrow('native-completion-invalid')
@@ -120,17 +120,30 @@ describe('test 78 exact native receipt and completion controls', () => {
     expect(owned('mcp-recovery', '1')).toEqual([2])
     expect(owned('mcp-recovery', '2')).toEqual([])
     expect(owned('n3')).toEqual([])
+    inputs[0].leg = inputs[1].leg = 'files'
+    expect(owned('files', '1')).toEqual([2])
     expect(() => owned('unknown')).toThrow('unknown-leg')
   })
-  test.each(['send', 'receipt', 'fifo', 'offset', 'native', 'shim'])('leg selection preserves historical %s integrity', change => {
+  test.each(['queued', 'stuck', 'send', 'receipt', 'fifo', 'offset', 'attribution'])('only the owner and final audit reject historical %s defects', change => {
     const f = fixture()
+    if (change === 'queued' || change === 'stuck') {
+      f.journal.splice(change === 'queued' ? 1 : 2, change === 'queued' ? 3 : 2)
+      f.sends.shift()
+    }
     if (change === 'send') f.journal.push(f.journal[2])
     if (change === 'receipt') f.journal.splice(3, 1)
-    if (change === 'fifo') f.journal[3].at = 2001
+    if (change === 'fifo') f.journal[3].at = 999
     if (change === 'offset') f.journal[2].transcript_size = f.journal[3].receipt.offset + 1
-    if (change === 'native') f.bindings[0].bytes = jsonl([...f.rows, f.rows[3]])
-    if (change === 'shim') f.sends.push(f.sends[0])
-    refuse(() => verifyBotReceipts({ ...f, completionSeqs: new Set([2]) }))
+    if (change === 'attribution') f.sends.shift()
+    expect(verifyBotReceipts({ ...f, completionSeqs: new Set([2]) }).completions.map(c => c.seq)).toEqual([2])
+    refuse(() => verifyBotReceipts({ ...f, completionSeqs: new Set([1]) }))
+    refuse(() => verifyBotReceipts(f))
+  })
+  test('a second successful send of a prior leg fails even with no current item or prior durable receipt', () => {
+    const f = fixture()
+    f.journal.splice(3, 1)
+    f.sends.push({ ...f.sends[0], at: 3000 })
+    for (const seqs of [[], [2]]) expect(() => verifyBotReceipts({ ...f, completionSeqs: new Set(seqs) })).toThrow('attributed-send-invalid')
   })
   const mutations: Record<string, (f: ReturnType<typeof fixture>) => void> = {
     'missing binding': f => { f.bindings = [] },
@@ -601,7 +614,8 @@ describe('same-port MCP recovery uses existing access/admission and own-turn evi
   })
 })
 
-function toolTurn(phase: 'exercise' | 'restore' = 'exercise') {
+type ExtraPrompt = boolean | 'dm' | 'long-edit'
+function toolTurn(phase: 'exercise' | 'restore' | 'download' | 'upload' = 'exercise', extra: ExtraPrompt = false) {
   const channel = 'C0CODEX78', label = 'codex78', ts = '1700000000.000001', own = '1700000000.000002'
   const stamp = (n: number) => new Date(n).toISOString()
   const assignment = { channel, delivery: phase === 'exercise' ? 'mentions' : 'all', intent: 'assignment', attempt_id: phase }
@@ -609,7 +623,12 @@ function toolTurn(phase: 'exercise' | 'restore' = 'exercise') {
     edit_message: { chat_id: channel, message_id: own, text: 'TOOLS78-EDITED' },
     react: { chat_id: channel, message_id: ts, emoji: 'white_check_mark' },
     fetch_messages: { channel }, set_channel_delivery: assignment,
-  } : { set_channel_delivery: assignment }
+  } : phase === 'restore' ? { set_channel_delivery: assignment } : {
+    ...(extra === 'dm' ? { fetch_messages: { channel: 'D0CODEX78' } }
+      : extra === 'long-edit' ? { edit_message: { chat_id: channel, message_id: own, text: 'x'.repeat(PROMPT_JSON_SUMMARY_MAX) } }
+      : extra ? { fetch_messages: { channel, thread_ts: ts } } : {}),
+    ...(phase === 'download' ? { download_attachment: { chat_id: channel, message_id: own } } : {}),
+  }
   const post = { event: 'api', method: 'chat.postMessage', label, channel, answer: 'ok' }
   const before: any[] = [], after: any[] = [], native: any[] = [], trail: any[] = [], records: any[] = []
   if (phase === 'exercise') records.push({ ...post, response_ts: own, text: 'TOOLS78-FIRST', ts: stamp(1020) })
@@ -629,7 +648,7 @@ function toolTurn(phase: 'exercise' | 'restore' = 'exercise') {
       { ...event, event: 'ad.decide.called', submitted_decision: 'allow' })
     native.push({ name, arguments: request.tool_input, at, resultAt: at + 20, output: { content: [] } })
   }
-  const turn = { item: { channel, ts, received_at: 1000 }, phase, records, parseAction: parsePermissionActionId }
+  const turn = { item: { channel, ts, received_at: 1000 }, phase, records, parseAction: parsePermissionActionId, attachmentTs: own }
   const row = { state: 'check_permission', instance_id: instance, agent: 'codex', permission_requests: structuredClone(before) }
   return { turn, row, before, after, trail, native, records,
     click: (i = 0) => botProof.toolPermissionClick(turn, row, before[i], before.slice(0, i)),
@@ -637,6 +656,56 @@ function toolTurn(phase: 'exercise' | 'restore' = 'exercise') {
 }
 
 describe('tools leg permission relay', () => {
+  test('files requires one exact download_attachment Allow, with AD delivery and complete Slack accounting', () => {
+    const f = toolTurn('download')
+    expect(f.click().interactive.actions).toEqual(f.records[1].actions)
+    const prompts = f.verify()
+    expect(prompts).toHaveLength(1)
+    verifyOutputPopulation(f.records, prompts)
+    f.after[0].delivery = 'not_confirmed'
+    expect(f.verify).toThrow('permission-decision-invalid')
+    const missing = toolTurn('download')
+    missing.before.length = 0
+    expect(missing.verify).toThrow('tool-permission-count-invalid')
+    expect(toolTurn('upload').verify()).toEqual([])
+  })
+  test.each(['upload', 'download'] as const)('files %s allows an extra CSCB request and still fails with its reviewed name', phase => {
+    const f = toolTurn(phase, true)
+    expect(f.click().interactive.actions).toEqual(f.records[1].actions)
+    if (phase === 'download') expect(f.click(1).interactive.actions).toEqual(f.records[3].actions)
+    expect(f.verify).toThrow('unexpected-tool-prompt:fetch_messages')
+    expect(botEvidenceFailureReason(new Error('unexpected-tool-prompt:fetch_messages'))).toBe('unexpected-tool-prompt:fetch_messages')
+    expect(botEvidenceFailureReason(new Error('unexpected-tool-prompt:' + LEAK_SENTINEL))).toBe(botProof.BOT_UNKNOWN_REASON)
+  })
+  test('a repeated attachment request or the wrong fixture message gets an Allow but fails the files leg', () => {
+    const f = toolTurn('download')
+    f.turn.attachmentTs = f.turn.item.ts
+    expect(f.click().interactive.actions).toEqual(f.records[1].actions)
+    expect(f.verify).toThrow('unexpected-tool-prompt:download_attachment')
+    const repeat = toolTurn('download')
+    repeat.before.push({ ...repeat.before[0], request_id: 2 })
+    expect(repeat.verify).toThrow('unexpected-tool-prompt:download_attachment')
+  })
+  test('a file click cannot make a mismatched download summary pass verification', () => {
+    const f = toolTurn('download')
+    f.records[0].blocks[0].text.text = f.before[0].tool_name + ' {}'
+    expect(f.click().interactive.actions).toEqual(f.records[1].actions)
+    expect(f.verify).toThrow('permission-destination-invalid')
+  })
+  test('files refuses unbound, foreign or non-router approval prompts', () => {
+    for (const change of ['foreign', 'shell', 'token', 'repeat', 'closed', 'stale', 'identity', 'button', 'display']) {
+      const f = toolTurn('download')
+      if (change === 'foreign') f.records[0].channel = 'C0PEER78'
+      if (change === 'shell') f.before[0].tool_name = f.row.permission_requests[0].tool_name = 'shell'
+      if (change === 'token') f.row.permission_requests[0].request_token = 'substituted'
+      if (change === 'closed') f.row.permission_requests[0].hook_alive = false
+      if (change === 'stale') f.records[0].ts = new Date(900).toISOString()
+      if (change === 'identity') f.row.permission_requests[0].request_id++
+      if (change === 'button') f.records[0].blocks[1].elements[0].action_id = encodePermissionActionId('allow', 'cscb_peer78', f.before[0].request_token)
+      if (change === 'display') f.records[0].blocks[0].text.text = 'another tool'
+      refuse(() => botProof.toolPermissionClick(f.turn, f.row, f.before[0], change === 'repeat' ? f.before : []))
+    }
+  })
   test.each(['exercise', 'restore'] as const)('%s allows each exact request once and accounts for every prompt', phase => {
     const f = toolTurn(phase)
     const outputs = f.verify()
@@ -675,6 +744,50 @@ describe('tools leg permission relay', () => {
     await run(1, 1)
     expect(files.get('requests')).toEqual(f.before.slice(0, 2))
     expect(files.get('/private/bot-tool-click.json')).toEqual(f.click(1))
+  })
+  test.each([false, true, 'dm', 'long-edit'] as const)('the files observer drains bound requests once and signals how to finish, extra=%s', async extra => {
+    const phase = typeof extra === 'string' ? 'upload' : 'download'
+    const f = toolTurn(phase, extra), files = new Map<string, any>(), actions: string[] = []
+    if (extra === 'long-edit') {
+      const summary = f.records[0].blocks[0].text.text
+      expect(summary).toContain('(truncated, ')
+      expect(summary).not.toContain(f.before[0].tool_input)
+    }
+    const root = mkdtempSync(join(tmpdir(), 'cscb-file-prompts-'))
+    try {
+      const branch = new Function('proof', 'permissionActions', 'target', 'receipts', 'state', 'key', 'args', 'json',
+        'toolRequests', 'process', 'row', 'ad', 'slack', 'writeFileSync', 'join', 'paths', 'console',
+        `return (async()=>{${observationBranch('tool-open', 'upload')}})()`)
+      const run = (index: number, leg = 'files') => branch(botProof, () => ({ parsePermissionActionId }),
+        () => ({ ...f.turn.item, source: 'slack' }), { receiptJournal: () => [] }, root, 'codex78',
+        [f.turn.item.ts, phase, String(index), f.turn.attachmentTs], (path: string) => files.get(path), 'requests',
+        { env: { BOT_DIAGNOSTIC_LEG: leg } }, () => f.row, (_: string, _flag: string, token: string) =>
+          f.before.find(r => r.request_token === token), () => f.records, (path: string, body: string) =>
+          files.set(path, JSON.parse(body)), join, { root }, { log: (action: string) => actions.push(action) })
+      await expect(run(0, 'tools')).rejects.toThrow('tool-permission-invalid')
+      for (let i = 0; i < f.before.length; i++) {
+        await run(i)
+        expect(actions[i]).toBe('click')
+        expect(files.get(join(root, 'bot-tool-click.json'))).toEqual(f.click(i))
+      }
+      await expect(run(f.before.length)).rejects.toThrow('permission-request-missing')
+      f.row.state = 'waiting'
+      f.row.permission_requests = []
+      await run(f.before.length)
+      expect(actions).toEqual([...f.before.map(() => 'click'), extra ? 'unexpected' : 'reply'])
+      if (extra) {
+        const reason = 'unexpected-tool-prompt:' + (extra === 'long-edit' ? 'edit_message' : 'fetch_messages')
+        expect(readFileSync(join(root, 'bot-reasons-files.log'), 'utf8')).toBe(reason + '\n')
+        expect(f.verify).toThrow(reason)
+        if (phase === 'upload') {
+          const click = files.get(join(root, 'bot-tool-click.json'))
+          expect(click.interactive.actions).toEqual(f.records[1].actions)
+          expect(click.interactive.channel.id).toBe('C0CODEX78')
+          checkUnexpectedUpload(root, actions, click, reason)
+        }
+      }
+      assertNoLeak({ actions, clicks: [...files.values()] })
+    } finally { rmSync(root, { recursive: true, force: true }) }
   })
   const unsafe: [string, (f: ReturnType<typeof toolTurn>) => void][] = [
     ['peer row', f => { f.row.instance_id = 'cscb_peer78' }],
@@ -786,10 +899,11 @@ test('leg runner preserves failure and continues independent legs', () => {
     const source = readFileSync(join(import.meta.dir, 'integration/lib/codex-bot-scenario.sh'), 'utf8')
     const leg = source.match(/^bot_leg\(\) \{[\s\S]*?^\}/m)![0]
     const child = spawnSync('bash', ['-c', `set -euo pipefail\n${leg}\nbot_assert() { printf '%s %s\\n' "$2" "$3"; }\nbot_retain_failure() { printf 'retained %s\\n' "$1"; }\nfirst() { false; echo FALSE_PASS; }\nsecond() { :; }\nbot_leg first first\nbot_leg second second\n`], {
-      env: hostSafeChildEnv(root, { tools: ['bash'] }), encoding: 'utf8', timeout: 3000,
+      env: hostSafeChildEnv(root, { tools: ['bash', 'sed'] }), encoding: 'utf8', timeout: 3000,
     })
     assertNoLeak({ stdout: child.stdout, stderr: child.stderr })
     expect(child.status).toBe(0); expect(child.stdout).toBe('retained first\nfirst 1\nsecond 0\n')
+    expect(child.stderr).toBe('')
   } finally { rmSync(root, { recursive: true, force: true }) }
 })
 
@@ -886,6 +1000,83 @@ bot_tools
       'reply 1 TOOLS78-DONE', 'tools 1 exercise', 'routing', 'ready', 'tool-open 3 restore 0', 'ack sent',
       'reply 3 RESTORED78', 'tools 3 restore', 'ROUTING78-RESTORED', 'routing',
     ] : ['ready', 'tool-open 1 exercise 0'])
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
+// Replay the observer's actions, exact click payload and recorded failure
+// through the real file-turn poll and submit path with an inert Slack endpoint.
+function checkUnexpectedUpload(root: string, actions: string[], click: unknown, reason: string) {
+  writeFileSync(join(root, 'bot-tool-click.json'), JSON.stringify(click), { mode: 0o600 })
+  const child = spawnSync('bash', ['-c', `set -euo pipefail
+${['bot_file_turn', 'bot_file_progress', 'bot_submit_click'].map(scenarioFunction).join('\n')}
+SCENARIO_ROOT="$HOME" SCENARIO_SLACK_STUB_URL=http://stub BOT_CHANNEL=C0CODEX78
+actions=("$@")
+bot_wait() { [[ "$1" == ready ]]; }
+bot_push() { BOT_TS=1700000000.000001; }
+bot_poll() { shift 2; for i in 1 2 3; do if "$@"; then return; fi; done; exit 17; }
+bot_assert() {
+    case "$1" in
+        tool-open) echo "\${actions[$4]}" ;;
+        upload) [[ "$3" == 1 ]] || exit 19; echo "$(< "$HOME/bot-reasons-files.log")" >&2; return 1 ;;
+        *) exit 20 ;;
+    esac
+}
+curl() {
+    [[ "$*" == *"--data-binary @$HOME/bot-tool-click.json http://stub/_push" ]] || exit 21
+    echo "$(< "$HOME/bot-tool-click.json")" >&2
+    echo sent
+}
+jq() { read -r id; echo "$id"; }
+slack_wait_one_ack() { echo "ack $1"; }
+bot_file_turn upload fixture UPLOAD78-DONE
+`, 'files', ...actions], { env: hostSafeChildEnv(root, { tools: ['bash'] }), encoding: 'utf8', timeout: 3000 })
+  assertNoLeak({ stdout: child.stdout, stderr: child.stderr })
+  expect(child.status).toBe(1)
+  expect(child.stdout).toBe('ack sent\n')
+  expect(child.stderr).toBe(JSON.stringify(click) + '\n' + reason + '\n')
+}
+
+test.each(['normal', 'extra', 'lost-ack', 'no-transport'])('files scenario services both turns without replaying a click: %s', mode => {
+  const root = mkdtempSync(join(tmpdir(), 'cscb-file-turn-'))
+  try {
+    const child = spawnSync('bash', ['-c', `set -euo pipefail
+${['bot_files', 'bot_upload', 'bot_download', 'bot_file_turn', 'bot_file_progress'].map(scenarioFunction).join('\n')}
+BOT_DIR="$HOME" SCENARIO_ROOT="$HOME" BOT_FILES_READY=${mode === 'no-transport' ? 0 : 1} BOT_CHANNEL=C0CODEX78
+fail() { echo "FAIL: $*" >&2; exit 1; }
+scenario_ts() { echo 1.000001; }
+jq() { echo /fixture; }
+mv() { :; }
+bot_wait() { [[ "$1" == ready ]]; }
+bot_push() { BOT_TS=2.000001; }
+bot_poll() { shift 2; for i in 1 2 3 4; do if "$@"; then return; fi; done; exit 17; }
+bot_submit_click() {
+    [[ "$1" == "$HOME/bot-tool-click.json" ]] || exit 19
+    echo click
+    if [[ "${mode}" == lost-ack ]]; then return 18; fi
+}
+bot_assert() {
+    case "$1" in
+        tool-open)
+            if [[ "$3" == download && "$4" == 0 ]]; then echo click
+            elif [[ "$3" == upload && "${mode}" == extra ]]; then
+                if [[ "$4" == 0 ]]; then echo click; else echo unexpected; fi
+            else echo reply; fi ;;
+        reply) echo "$3" ;;
+        upload) echo "upload $3"; [[ "${mode}" != extra ]] ;;
+        download-unavailable) echo unavailable; return 1 ;;
+        files) echo "download $3 $4"; [[ "$3" == 1 && "$4" == 1.000001 ]] ;;
+        *) exit 21 ;;
+    esac
+}
+bot_files
+`], { env: hostSafeChildEnv(root, { tools: ['bash'] }), encoding: 'utf8', timeout: 3000 })
+    assertNoLeak({ stdout: child.stdout, stderr: child.stderr })
+    expect(child.status).toBe(mode === 'normal' ? 0 : 1)
+    expect(child.stderr).toBe('')
+    const upload = mode === 'extra' ? ['click', 'upload 1'] : ['UPLOAD78-DONE', 'upload 0']
+    const download = mode === 'no-transport' ? ['unavailable'] : mode === 'lost-ack' ? ['click'] : ['click', 'FILES78-DONE', 'download 1 1.000001']
+    expect(child.stdout.trim().split('\n')).toEqual([...upload, ...download,
+      `recorded: codex-bot files upload_exit=${mode === 'extra' ? 1 : 0} download_exit=${mode === 'no-transport' ? 1 : mode === 'lost-ack' ? 18 : 0}`])
   } finally { rmSync(root, { recursive: true, force: true }) }
 })
 

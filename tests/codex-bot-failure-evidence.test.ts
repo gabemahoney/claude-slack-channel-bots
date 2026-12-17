@@ -11,7 +11,8 @@ import { redactSlackLogText } from '../src/slack-log-redaction.ts'
 import { collectCollab, remoteDirectory } from '../scripts/sched-lanes/collab1.ts'
 import { assertExportableEvidence } from '../scripts/sched-lanes/collab1-remote.ts'
 import { treeDigest } from '../scripts/sched-lanes/context.ts'
-import { checkResultsOwnership, readIntegrityEvidence, type IntegrityInputs } from '../scripts/ci-run.ts'
+import { checkResultsOwnership, firstFailLine, readIntegrityEvidence, type IntegrityInputs } from '../scripts/ci-run.ts'
+import * as proof from './integration/fixtures/codex-bot-records.ts'
 import { CODEX_HOST, CODEX_MODEL } from '../scripts/sched-lanes/settings.ts'
 import { assertNoLeak, fakeToken, BOT_TOKEN_PREFIX, LEAK_SENTINEL } from './test-helpers/credentials.ts'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
@@ -54,6 +55,8 @@ describe('closed Test 78 assertion reasons', () => {
     // host CLI's setup failures have their own closed transport diagnostic.
     reasons.add('aborted-after-failed-leg') // failure hook fallback, checked against the captured exit snapshot below
     reasons.add('evidence-unavailable-or-rejected') // shared fallback for unknown and non-assertion failures
+    for (const name of ['download_attachment', 'edit_message', 'fetch_messages', 'react', 'reply', 'set_channel_delivery'])
+      reasons.add('unexpected-tool-prompt:' + name)
     reasons.add('file-transfer-evidence-invalid'); reasons.add('upload-evidence-invalid')
     expect<string[]>([...BOT_EVIDENCE_FAILURE_REASONS]).toEqual([...reasons].sort())
     expect(new Set(BOT_EVIDENCE_FAILURE_REASONS).size).toBe(BOT_EVIDENCE_FAILURE_REASONS.length)
@@ -211,6 +214,19 @@ bot_pause_for_switch before.json
     assertNoLeak(kept)
     expect(result.incomplete).toBe(false)
     expect(JSON.parse(kept['reasons.json'])).toEqual({ reason: 'evidence-unavailable-or-rejected', recent: [] })
+  })
+  test('an unexpected file prompt survives later timeouts and the send status log stays private', async () => {
+    const f = setup(), directory = join(f.output, 'files')
+    const exits = 'send-v1\t1.000000\t20\t10\t1\n'
+    writeFileSync(f.shimLog + '.send-exits', exits)
+    recordBotAssertion(f.root, 'files', 'unexpected-tool-prompt:fetch_messages')
+    recordBotAssertion(f.root, 'files', 'ad-not-ready', '12-1')
+    recordBotAssertion(f.root, 'files', 'native-completion-invalid')
+    await captureBotFailureEvidence({ ...f.options, directory }, {})
+    const kept = tree(directory)
+    expect(JSON.parse(kept['reasons.json']).reason).toBe('unexpected-tool-prompt:fetch_messages')
+    expect(kept['agent-director-shim.log.send-exits']).toBe(exits)
+    assertNoLeak(kept)
   })
   test('a recovered poll reveals an earlier failure even after other checks succeed', async () => {
     const f = setup(), directory = join(f.output, 'files')
@@ -474,6 +490,43 @@ bot_pause_for_switch before.json
   })
 })
 
+test('CI headline is the first failed leg and its unresolved reason, never a transient poll or later cascade', () => {
+  const root = scratch()
+  const observer = readFileSync(join(fixtures, 'codex-bot-assertions.ts'), 'utf8')
+  const body = observer.split("} else if (command === 'leg') {")[1].split("} else if (command === 'final')")[0]
+  const leg = new Function('args', 'proof', 'read', 'join', 'dir', 'paths', 'appendFileSync', 'console',
+    new Bun.Transpiler({ loader: 'ts' }).transformSync(body))
+  const headlines: string[] = []
+  for (const [name, rc, reasons] of [
+    ['tools', '0', '1-1\tnative-binding-invalid\n1-1\tok\n'],
+    ['files', '1', '2-1\tad-not-ready\n2-1\tok\n2-2\tnative-completion-invalid\n'],
+    ['n3', '1', '3-1\tattributed-send-invalid\n'],
+  ]) leg([name, rc], proof, (path: string) => {
+    expect(path).toBe(join(root, 'bot-reasons-' + name + '.log'))
+    return Buffer.from(reasons)
+  }, join, root, { root }, () => {}, { log() {}, error: (s: string) => headlines.push(s) })
+  const child = spawnSync('bash', ['-c', `set -euo pipefail
+${declaration('bot_leg')}
+bot_retain_failure() { :; }
+bot_assert() { if [[ "$3" != 0 ]]; then echo "\${lines[0]}" >&2; lines=("\${lines[@]:1}"); fi; }
+lines=("$@")
+SCENARIO_FIXTURES="$HOME" BOT_DIR="$HOME"
+bun() { echo "FAIL: codex-bot-file-host contained-transport-unavailable" >&2; return 1; }
+${shell.slice(shell.indexOf('    if bun "${SCENARIO_FIXTURES}/codex-bot-file-host.ts" prepare'), shell.indexOf('    local peer_work'))}
+transient() { echo "FAIL: codex-bot native-binding-invalid" >&2; }
+failed() { echo "FAIL: timed out waiting for reply" >&2; return 1; }
+bot_leg tools transient
+bot_leg files failed
+bot_leg n3 failed
+`, 'headline', ...headlines], { env: hostSafeChildEnv(root, { tools: ['bash', 'sed'] }), encoding: 'utf8', timeout: 3000 })
+  expect(firstFailLine(child.stderr)).toBe('FAIL: codex-bot files native-completion-invalid')
+  expect(child.status).toBe(0)
+  expect(child.stderr).toContain('recorded: codex-bot-file-host contained-transport-unavailable')
+  expect(child.stderr).toContain('native-binding-invalid')
+  expect(child.stderr).toContain('FAIL: codex-bot n3 attributed-send-invalid')
+  assertNoLeak(child.stderr)
+})
+
 test('the assertion process sees only its own leg, including in nested subshells', () => {
   const root = scratch()
   const child = spawnSync('bash', ['-c', `set -euo pipefail
@@ -486,10 +539,11 @@ failed() { ( bot_assert reply ); return 7; }
 bot_leg delivery-strict failed
 bot_leg n3 failed
 bot_assert final
-`], { env: hostSafeChildEnv(root, { tools: ['bash'] }), encoding: 'utf8', timeout: 3000 })
+`], { env: hostSafeChildEnv(root, { tools: ['bash', 'sed'] }), encoding: 'utf8', timeout: 3000 })
   expect(child.status).toBe(0)
   expect(child.stdout).toBe('delivery-strict reply\nexit leg\nn3 reply\nexit leg\nexit final\n')
   assertNoLeak({ stdout: child.stdout, stderr: child.stderr })
+  expect(child.stderr).toBe('')
 })
 
 test('retries share an ID only within one wait, including sibling file checks', () => {
@@ -561,7 +615,7 @@ passed() { :; }
 bot_leg switch-codex failed
 bot_leg n3 passed
 bot_failure_exit
-`], { env: hostSafeChildEnv(root, { tools: ['bash'] }), encoding: 'utf8', timeout: 3000 })
+`], { env: hostSafeChildEnv(root, { tools: ['bash', 'sed'] }), encoding: 'utf8', timeout: 3000 })
   expect(child.status).toBe(0)
   expect(child.stdout).toBe('snapshot switch-codex\nswitch-codex 7\nn3 0\nexit after switch-codex\n')
   expect(child.stderr).toBe('recorded: codex-bot failure evidence unavailable\n')

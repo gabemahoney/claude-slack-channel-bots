@@ -26,6 +26,36 @@ const boundaries = [
 ]
 
 describe('shared shim-log reader', () => {
+  test('Test 78 counts only successful send-keys exits, including a duplicate after refused retries', () => {
+    const { root } = fixture('')
+    const shim = join(root, 'agent-director'), log = join(root, 'agent-director-shim.log')
+    const exits = log + '.send-exits'
+    writeFileSync(exits, '')
+    writeFileSync(shim, readFileSync(join(import.meta.dir, 'integration/fixtures/agent-director-shim.sh')), { mode: 0o700 })
+    writeFileSync(shim + '.real', '#!/bin/bash\necho response\nexit "$2"\n', { mode: 0o700 })
+    for (const [code, count] of [[17, 0], [1, 0], [0, 1], [1, 1], [0, 2]]) {
+      const child = spawnSync(shim, ['--home', String(code), 'send-keys', '--instance-id', 'cscb_codex78', '--text', 'hello'], {
+        env: hostSafeChildEnv(root, { tools: ['bash'] }), encoding: 'utf8', timeout: 3000,
+      })
+      expect(child.status).toBe(code)
+      expect(child.stdout).toBe('response\n')
+      const sends = shimSends(readShimLog(log), readShimLog(exits))
+      expect(sends.map(s => s.text)).toEqual(Array(count).fill('hello'))
+    }
+    const lines = readShimLog(exits).trimEnd().split('\n')
+    expect(lines.map(line => line.split('\t').at(-1))).toEqual(['17', '1', '0', '1', '0'])
+    expect(shimSends(readShimLog(log), lines.reverse().join('\n') + '\n')).toHaveLength(2)
+    expect(shimSends(readShimLog(log))).toHaveLength(5) // unchanged attempted-call evidence for other gates
+  })
+  test('a pending or mismatched exit cannot credit a typed send', () => {
+    const ok = 'send-v1\t1.000000\t20\t10\t0\n'
+    expect(shimSends(call, ok)).toHaveLength(1)
+    for (const result of ['', ok.trimEnd(), ok.replace('20', '21'), ok.replace('1.000000', '2.000000'), ok.replace('10\t', '11\t')])
+      expect(shimSends(call, result)).toEqual([])
+    expect(() => shimSends(call, '', true)).toThrow('Missing shim send exit')
+    expect(() => shimSends(call, ok + ok)).toThrow()
+    expect(() => shimSends(call, ok.replace('0\n', 'bad\n'))).toThrow()
+  })
   test.each(boundaries)('$name preserves exactly the complete prefix', ({ log, complete }) => {
     const { path } = fixture(log), captured = readShimLog(path)
     expect(captured).toBe(complete)

@@ -57,6 +57,9 @@ bot_prepare() {
     cp "${SCENARIO_FIXTURES}/codex-bot-native.sh" "${SCENARIO_BIN}/codex-bot-native"
     chmod 700 "${SCENARIO_BIN}/codex-bot-native"
     bot_assert prepare
+    # Keep other gates' exec/PID and attempted-call evidence unchanged.
+    : > "${SCENARIO_AD_SHIM_LOG}.send-exits"
+    chmod 600 "${SCENARIO_AD_SHIM_LOG}.send-exits"
     # Keep the canonical stub byte-identical for its setup/identity checks.
     # The executable wrapper clears fixture trust before the stub's MCP child.
     SCENARIO_STUB_DIR="${SCENARIO_BIN}/claude-stub"
@@ -75,7 +78,7 @@ SH
     bun "${SCENARIO_FIXTURES}/codex-bot-file-host.ts" seed "${BOT_DIR}/files"
     # The loopback-only CONNECT route avoids /etc/hosts/root changes. Transport
     # setup failures belong to the download leg; upload and other legs continue.
-    if bun "${SCENARIO_FIXTURES}/codex-bot-file-host.ts" prepare "${BOT_DIR}/files"; then
+    if bun "${SCENARIO_FIXTURES}/codex-bot-file-host.ts" prepare "${BOT_DIR}/files" 2> >(sed -u 's/^FAIL:/recorded:/' >&2); then
         bun "${SCENARIO_FIXTURES}/codex-bot-file-host.ts" serve "${BOT_DIR}/files" > "${BOT_DIR}/files/server.out" 2>&1 &
         track_pid "$!"
         if _scenario_poll_until 10 test -s "${BOT_DIR}/files/ready"; then BOT_FILES_READY=1; fi
@@ -147,7 +150,9 @@ bot_leg() {
     local name="$1" rc
     shift
     set +e
-    ( trap - EXIT; set -e; BOT_CURRENT_LEG="${name}"; "$@" )
+    # CI uses the first line beginning FAIL:. Keep speculative diagnostics
+    # visible but reserve that prefix for the leg verdict and its own reason.
+    ( trap - EXIT; set -e; BOT_CURRENT_LEG="${name}"; "$@" ) 2> >(sed -u 's/^FAIL:/recorded:/' >&2)
     rc=$?
     set -e
     if (( rc != 0 )); then
@@ -214,7 +219,7 @@ bot_delivery() {
 }
 bot_submit_click() {
     local envelope
-    envelope="$(curl -fsS --max-time 10 -H 'Content-Type: application/json' --data-binary @"$1" "${SCENARIO_SLACK_STUB_URL}/_push" | jq -er .envelope_id)"
+    envelope="$(curl -fsS --max-time 10 -H 'Content-Type: application/json' --data-binary @"$1" "${SCENARIO_SLACK_STUB_URL}/_push" | jq -er .envelope_id)" || return "$?"
     slack_wait_one_ack "${envelope}"
 }
 bot_tool_turn() {
@@ -249,12 +254,38 @@ bot_files() {
     printf 'recorded: codex-bot files upload_exit=%s download_exit=%s\n' "${upload}" "${download}"
     (( upload == 0 && download == 0 ))
 }
+# One bounded wait covers the whole file turn. Check AD for a new prompt
+# before testing the reply. Never retry a submitted click, even on ACK loss.
+bot_file_progress() {
+    local action
+    action="$(bot_assert tool-open "${BOT_TS}" "$1" "${clicks}" "$3")" || return 1
+    case "${action}" in
+        click)
+            bot_submit_click "${SCENARIO_ROOT}/bot-tool-click.json" || exit "$?"
+            clicks=$((clicks + 1))
+            return 1 ;;
+        reply) bot_assert reply "${BOT_TS}" "$2" ;;
+        unexpected) return 0 ;; # The final assertion reports the specific tool.
+        *) return 1 ;;
+    esac
+}
+bot_file_turn() {
+    local clicks=0
+    bot_wait ready
+    bot_push codex78 "${BOT_CHANNEL}" "$2"
+    local phase="$1"
+    if [[ "${phase}" == files ]]; then phase=download; fi
+    bot_poll 180 'Codex Bot file turn did not finish' bot_file_progress "${phase}" "$3" "${4:-}"
+    bot_assert "$1" "${BOT_TS}" "${clicks}" "${4:-}"
+}
 bot_upload() {
-    bot_turn "Send ${BOT_DIR}/files/codex-bot-fixture.txt using reply files, without modifying the bytes. Use exactly UPLOAD78-DONE as the message text" UPLOAD78-DONE
-    bot_assert upload "${BOT_TS}"
+    bot_file_turn upload "Send ${BOT_DIR}/files/codex-bot-fixture.txt using reply files, without modifying the bytes. Use exactly UPLOAD78-DONE as the message text" UPLOAD78-DONE
 }
 bot_download() {
-    [[ "${BOT_FILES_READY}" == 1 ]] || fail 'download unprovable: contained HTTPS route or CA probe failed'
+    if [[ "${BOT_FILES_READY}" != 1 ]]; then
+        bot_assert download-unavailable
+        return 1
+    fi
     local ts control path
     ts="$(scenario_ts)"
     path="$(jq -r .path "${BOT_DIR}/files/manifest.json")"
@@ -263,8 +294,7 @@ bot_download() {
         '.replies.C0CODEX78[$ts]={message:{ts:$ts,user:"U0HUMAN78",files:[{id:"F78ATTACHMENT",name:"codex-bot-fixture.txt",mimetype:"text/plain",size:$m[0].byte_count,url_private_download:$url}]}}' \
         "${control}" > "${BOT_DIR}/control.next"
     mv "${BOT_DIR}/control.next" "${control}"
-    bot_turn "Use download_attachment on message ${ts} in this channel. Then reply with exactly FILES78-DONE and nothing else" FILES78-DONE
-    bot_assert files "${BOT_TS}"
+    bot_file_turn files "Use download_attachment on message ${ts} in this channel. Then reply with exactly FILES78-DONE and nothing else" FILES78-DONE "${ts}"
 }
 bot_permission() {
     local decision="$1" command

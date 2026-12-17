@@ -89,13 +89,14 @@ export function nativeRecords(binding: NativeBinding, parse: ParseReceipt) {
 }
 
 /** Match by the original input, even if an earlier leg's acceptance arrives
- * late. Reminders belong to that input. Recovery reuses the one server-restart
- * input it explicitly checkpoints, without inheriting the other restart turns. */
-export function botCompletionSeqs(journal: readonly any[], inputs: readonly any[], leg: string | undefined, recoveryTs?: string) {
+ * late. Reminders follow that input. The two file turns are independent.
+ * Recovery reuses only the server-restart input it explicitly checkpoints. */
+export function botCompletionSeqs(journal: readonly any[], inputs: readonly any[], leg: string | undefined, targetTs?: string) {
   requireEvidence(BOT_LEGS.some(name => name === leg), 'unknown-leg')
   const accepted = journal.filter(r => r.kind === 'accepted' && !r.compact)
   const owned = new Set(inputs.filter(i => i.key === 'codex78' && i.accepted && (leg === 'mcp-recovery'
-    ? i.leg === 'restart-server' && i.ts === recoveryTs : i.leg === leg)).map(i => i.ts))
+    ? i.leg === 'restart-server' && i.ts === targetTs
+    : i.leg === leg && (leg !== 'files' || !targetTs || i.ts === targetTs))).map(i => i.ts))
   const seqs = new Set<number>()
   for (const item of accepted) {
     if (item.reminder_for !== undefined) continue
@@ -106,8 +107,9 @@ export function botCompletionSeqs(journal: readonly any[], inputs: readonly any[
   return seqs
 }
 
-/** Full durable history, including reminders, is mandatory. Never infer a
- * session/path from a filename: every binding was read from this Bot's AD row. */
+/** Current inputs own their receipt chain and FIFO. Across legs, count only
+ * successful typed sends for duplicate detection. The final audit omits the
+ * selection and verifies every chain, including reminders, together. */
 export function verifyBotReceipts(input: {
   instance: string; journal: readonly any[]; bindings: readonly NativeBinding[]; parse: ParseReceipt; model: string
   sends: readonly { text: string; at: number; instanceId?: string }[]
@@ -122,11 +124,23 @@ export function verifyBotReceipts(input: {
   const native = input.bindings.map(b => ({ binding: b, ...nativeRecords(b, input.parse) }))
   let previousAt = -Infinity, previousDelivered = -Infinity, parts = 0
   const used = new Set<string>(), completions: { seq: number; session: string; turn: string; startOffset: number; endOffset: number; at: number; receiptAt: number; text: string }[] = []
+  const owned = accepted.filter(item => !input.completionSeqs || input.completionSeqs.has(item.seq))
+  const attributed = (text: string, receivedAt: number) =>
+    input.sends.filter(s => s.instanceId === instance && s.text === text && s.at >= receivedAt)
+  // A historical input may still be queued or have no durable receipt. Its
+  // fixed text can nevertheless identify two successful sends, even on a leg
+  // with no inputs yet. Refused attempts never enter input.sends.
   for (const item of accepted) {
+    const fixed = journal.filter(r => r.kind === 'fixed' && r.seq === item.seq)
+    if (input.completionSeqs && !input.completionSeqs.has(item.seq)) {
+      for (const row of fixed) if (Array.isArray(row.parts)) {
+        for (const text of row.parts) requireEvidence(attributed(text, item.received_at).length <= 1, 'attributed-send-invalid')
+      }
+      continue
+    }
     requireEvidence(Number.isSafeInteger(item.seq) && Number.isFinite(item.received_at), 'acceptance-invalid')
     if (item.reminder_for !== undefined) requireEvidence(item.source === 'interject' && item.sender === 'reply-reminder'
       && accepted.some(other => other.seq === item.reminder_for && other.source === 'slack' && other.seq < item.seq), 'reminder-provenance-invalid')
-    const fixed = journal.filter(r => r.kind === 'fixed' && r.seq === item.seq)
     requireEvidence(fixed.length === 1 && Array.isArray(fixed[0].parts) && fixed[0].parts.length > 0, 'fixed-parts-missing')
     for (const [index, text] of fixed[0].parts.entries()) {
       const part = index + 1
@@ -149,12 +163,9 @@ export function verifyBotReceipts(input: {
         && done.receipt.offset === take.offset && (!done.receipt.uuid || done.receipt.uuid === take.uuid)
         && !used.has(identity) && take.offset >= sent.transcript_size
         && take.at >= previousAt && take.at >= sent.at && take.at <= done.at, 'receipt-binding-or-order-invalid')
-      const typed = input.sends.filter(s => s.instanceId === instance && s.text === text && s.at >= item.received_at)
+      const typed = attributed(text, item.received_at)
       requireEvidence(typed.length === 1 && typed[0].at >= previousDelivered && typed[0].at <= take.at, 'attributed-send-invalid')
       used.add(identity); previousAt = take.at; previousDelivered = done.at; parts++
-      // Only completion is leg-local. Historical receipts still constrain
-      // every successor's ownership, send count and FIFO order above.
-      if (input.completionSeqs && !input.completionSeqs.has(item.seq)) continue
       let complete: ReturnType<typeof completedServingTurn>
       try { complete = completedServingTurn(owner.rollout, { session: owner.binding.session,
         offset: sent.transcript_size ?? 0, sentAt: sent.at, text, model: input.model }) }
@@ -164,8 +175,8 @@ export function verifyBotReceipts(input: {
         startOffset: take.offset, endOffset: complete.completion.offset, at: complete.completion.at!, receiptAt: take.at, text: complete.answer })
     }
   }
-  return { originals: accepted.filter(a => a.reminder_for === undefined).length,
-    reminders: accepted.filter(a => a.reminder_for !== undefined).length, parts, duplicates: 0, completions }
+  return { originals: owned.filter(a => a.reminder_for === undefined).length,
+    reminders: owned.filter(a => a.reminder_for !== undefined).length, parts, duplicates: 0, completions }
 }
 
 export function verifyCodeModeHost(path: string) {
@@ -482,6 +493,7 @@ export const BOT_EVIDENCE_FAILURE_REASONS = [
   'completion-time-invalid',
   'completion-usage-missing',
   'completion-window-invalid',
+  'contained-transport-unavailable',
   'continuation-reply-missing',
   'continuation-turn-incomplete',
   'conversation-behavior-invalid',
@@ -619,6 +631,12 @@ export const BOT_EVIDENCE_FAILURE_REASONS = [
   'unexpected-native-launch-argument',
   'unexpected-output-count',
   'unexpected-slack-permission',
+  'unexpected-tool-prompt:download_attachment',
+  'unexpected-tool-prompt:edit_message',
+  'unexpected-tool-prompt:fetch_messages',
+  'unexpected-tool-prompt:react',
+  'unexpected-tool-prompt:reply',
+  'unexpected-tool-prompt:set_channel_delivery',
   'unknown-bot-assertion',
   'unknown-leg',
   'upload-evidence-invalid',
@@ -648,6 +666,35 @@ export function recordBotAssertion(root: string, leg: string | undefined, reason
 
 export function botReasonLiteral(value: unknown) {
   return BOT_EVIDENCE_FAILURE_REASONS.find(reason => reason === value) ?? BOT_UNKNOWN_REASON
+}
+
+/** Shared by the CI headline and private failure snapshot. */
+export function recentReasons(text: string, failedLeg?: string) {
+  const active = new Map<string, string>()
+  const recent = new Set<string>()
+  let unexpected: string | undefined
+  for (const line of text.split('\n')) {
+    if (!line || line === 'ok') continue
+    const tab = line.indexOf('\t')
+    const poll = tab > 0 && BOT_POLL_ID.test(line.slice(0, tab)) ? line.slice(0, tab) : ''
+    const outcome = poll ? line.slice(tab + 1) : line
+    // Reinsert on failure to keep the newest unresolved observation last.
+    // Untagged failures share a slot that no successful poll can clear.
+    active.delete(poll)
+    if (outcome === 'ok') continue
+    const reason = botReasonLiteral(outcome)
+    if (!poll && reason.startsWith('unexpected-tool-prompt:')) unexpected ??= reason
+    active.set(poll, reason)
+    recent.delete(reason)
+    recent.add(reason)
+  }
+  const reason = unexpected ?? [...active.values()].at(-1) ?? BOT_UNKNOWN_REASON
+  // A failed leg can end the script without a more specific exit assertion.
+  // Only the shell's closed leg name can supply that fallback.
+  if (reason === BOT_UNKNOWN_REASON && BOT_LEGS.some(name => name === failedLeg)) {
+    return { reason: 'aborted-after-failed-leg', failedLeg, recent: [...recent].slice(-5) }
+  }
+  return { reason, recent: [...recent].slice(-5) }
 }
 
 /** Return the matched constant, never arbitrary exception text or properties. */
@@ -776,11 +823,27 @@ export function verifyMcpRecovery(input: {
 }
 
 type ParseAction = (id: string) => { instanceId: string; requestToken: string; decision: string } | null
-type ToolTurn = { phase: string; item: { channel: string; ts: string; received_at: number }; records: readonly any[]; parseAction: ParseAction }
+type ToolTurn = { phase: string; attachmentTs?: string; item: { channel: string; ts: string; received_at: number }; records: readonly any[]; parseAction: ParseAction }
 
+export const BOT_SLACK_TOOLS = ['reply', 'react', 'edit_message', 'fetch_messages', 'download_attachment', 'set_channel_delivery']
 export function requestedTools(phase: string) {
+  if (phase === 'upload') return []
+  if (phase === 'download') return ['download_attachment']
   requireEvidence(phase === 'exercise' || phase === 'restore', 'tool-permission-invalid')
   return phase === 'exercise' ? ['edit_message', 'react', 'fetch_messages', 'set_channel_delivery'] : ['set_channel_delivery']
+}
+
+/** Only names from the router's closed catalogue can enter an error. Extra
+ * file-turn requests are answered before we fail, even if a reply never arrives. */
+export function unexpectedFilePrompt(phase: string, requests: readonly any[], attachmentTs?: string) {
+  if (phase !== 'upload' && phase !== 'download') return
+  for (const [i, request] of requests.entries()) {
+    const name = BOT_SLACK_TOOLS.find(t => request.tool_name === `${routerNamespace}__${t}`)
+    requireEvidence(name, 'tool-permission-invalid')
+    if (phase !== 'download' || i !== 0 || name !== 'download_attachment' || !attachmentTs
+      || !isDeepStrictEqual(JSON.parse(request.tool_input), { chat_id: 'C0CODEX78', message_id: attachmentTs }))
+      return botReasonLiteral(`unexpected-tool-prompt:${name}`)
+  }
 }
 
 function sameRequest(a: any, b: any) {
@@ -788,37 +851,45 @@ function sameRequest(a: any, b: any) {
     && a.tool_name === b.tool_name && a.tool_input === b.tool_input
 }
 
-/** Validate AD's precise requested action before constructing a Slack click.
- * A matching action ID alone must never authorize another tool or target. */
-function toolPermissionPrompt(turn: ToolTurn, request: any, previous: readonly any[]) {
+/** Bind a live AD request to its own Slack permission post and buttons.
+ * The tools leg also requires the exact operation before clicking. */
+function toolPermissionPrompt(turn: ToolTurn, request: any, previous: readonly any[], stage: 'click' | 'verify') {
   const { phase, item, records, parseAction } = turn
-  const name = requestedTools(phase).find(t => request?.tool_name === `${routerNamespace}__${t}`)
+  const files = phase === 'upload' || phase === 'download'
+  const name = (files ? BOT_SLACK_TOOLS : requestedTools(phase)).find(t => request?.tool_name === `${routerNamespace}__${t}`)
   // AD publishes requested_at to the second. Slack's post time below must
   // also be within the input window at millisecond precision.
   const requestedAt = Date.parse(request?.requested_at)
   requireEvidence(name && request.request_token && Number.isSafeInteger(request.request_id) && request.request_id > 0
     && requestedAt >= Math.floor(item.received_at / 1000) * 1000 && request.decision == null && request.hook_alive === true
     && item.channel === 'C0CODEX78' && !previous.some(r => r.request_token === request.request_token
-      || r.request_id === request.request_id || r.tool_name === request.tool_name), 'tool-permission-invalid')
+      || r.request_id === request.request_id || (!files && r.tool_name === request.tool_name)), 'tool-permission-invalid')
   let args: any
   try { args = JSON.parse(request.tool_input) } catch { throw new Error('tool-permission-invalid') }
   const posts = records.filter(r => r.event === 'api' && r.method === 'chat.postMessage' && Date.parse(r.ts) >= item.received_at)
-  const own = posts.filter(r => r.label === 'codex78' && r.channel === item.channel && r.thread_ts === undefined
-    && r.answer === 'ok' && r.text === 'TOOLS78-FIRST')
-  const valid = name === 'edit_message' ? own.length === 1 && !!own[0].response_ts
-      && isDeepStrictEqual(args, { chat_id: item.channel, message_id: own[0].response_ts, text: 'TOOLS78-EDITED' })
-    : name === 'react' ? isDeepStrictEqual(args, { chat_id: item.channel, message_id: item.ts, emoji: 'white_check_mark' })
-    : name === 'fetch_messages' ? args?.channel === item.channel && Object.keys(args).every(k => ['channel', 'limit'].includes(k))
-    : args?.channel === item.channel && args.intent === 'assignment' && args.delivery === (phase === 'restore' ? 'all' : 'mentions')
-      && typeof args.attempt_id === 'string' && args.attempt_id.trim() && Object.keys(args).length === 4
-  requireEvidence(valid, 'tool-permission-invalid')
+  // A file-turn operation can target a different channel and Slack can
+  // truncate its preview. Classify the full AD input in unexpectedFilePrompt.
+  if (!files) {
+    const own = posts.filter(r => r.label === 'codex78' && r.channel === item.channel && r.thread_ts === undefined
+      && r.answer === 'ok' && r.text === 'TOOLS78-FIRST')
+    const valid = name === 'edit_message' ? own.length === 1 && !!own[0].response_ts
+        && isDeepStrictEqual(args, { chat_id: item.channel, message_id: own[0].response_ts, text: 'TOOLS78-EDITED' })
+      : name === 'react' ? isDeepStrictEqual(args, { chat_id: item.channel, message_id: item.ts, emoji: 'white_check_mark' })
+      : name === 'fetch_messages' ? args?.channel === item.channel && Object.keys(args).every(k => ['channel', 'limit'].includes(k))
+      : args?.channel === item.channel && args.intent === 'assignment' && args.delivery === (phase === 'restore' ? 'all' : 'mentions')
+        && typeof args.attempt_id === 'string' && args.attempt_id.trim() && Object.keys(args).length === 4
+    requireEvidence(valid, 'tool-permission-invalid')
+  }
   const prompts = posts.filter(p => p.blocks?.some((b: any) => b.elements?.some((e: any) =>
     parseAction(e.action_id ?? '')?.requestToken === request.request_token)))
   const prompt = prompts[0]
+  // Only the files click can use a truncated preview. Every passing turn
+  // still needs the full expected input in the displayed prompt.
+  const allowPreview = files && stage === 'click'
   requireEvidence(prompts.length === 1 && prompt.label === 'codex78' && prompt.channel === item.channel
     && prompt.thread_ts === undefined && prompt.answer === 'ok' && prompt.response_ts && Date.parse(prompt.ts) >= requestedAt
     && prompt.blocks.some((b: any) => b.text?.text?.includes(request.tool_name)
-      && b.text.text.includes(JSON.stringify(args))), 'permission-destination-invalid')
+      && (allowPreview || b.text.text.includes(JSON.stringify(args)))), 'permission-destination-invalid')
   const buttons = prompt.blocks.flatMap((b: any) => b.elements ?? [])
   const buttonFor = (decision: 'allow' | 'deny') => buttons.find((b: any) => {
     const action = parseAction(b.action_id ?? '')
@@ -834,7 +905,7 @@ export function toolPermissionClick(turn: ToolTurn, row: any, request: any, prev
   requireEvidence(row.instance_id === 'cscb_codex78' && row.agent === 'codex' && row.state === 'check_permission'
     && row.permission_requests.filter((r: any) => sameRequest(r, request) && r.decision == null && r.hook_alive).length === 1,
     'permission-request-missing')
-  const { prompt, action } = toolPermissionPrompt(turn, request, previous)
+  const { prompt, action } = toolPermissionPrompt(turn, request, previous, 'click')
   return { label: prompt.label, interactive: { type: 'block_actions', user: { id: 'U0HUMAN78' }, channel: { id: prompt.channel },
     message: { ts: prompt.response_ts }, actions: [action] } }
 }
@@ -844,6 +915,8 @@ export function toolPermissionClick(turn: ToolTurn, row: any, request: any, prev
 export function verifyToolPermissions(turn: ToolTurn, before: readonly any[], after: readonly any[],
   native: readonly NativeTool[], trail: readonly any[]): ExpectedSlackOutput[] {
   const { records, item } = turn, names = requestedTools(turn.phase)
+  const unexpected = unexpectedFilePrompt(turn.phase, before, turn.attachmentTs)
+  if (unexpected) throw new Error(unexpected)
   const current = records.filter(r => Date.parse(r.ts) >= item.received_at)
   const prompts = current.filter(r => r.event === 'api' && r.method === 'chat.postMessage' && r.blocks?.some((b: any) => b.elements?.length))
   const clicks = current.filter(r => r.event === 'push' && r.event_type === 'block_actions')
@@ -854,7 +927,7 @@ export function verifyToolPermissions(turn: ToolTurn, before: readonly any[], af
   requireEvidence([before, after, prompts, clicks, hooks, decisions, calls].every(a => a.length === names.length),
     'tool-permission-count-invalid')
   return before.map((request, i) => {
-    const { name, prompt, action, args } = toolPermissionPrompt(turn, request, before.slice(0, i))
+    const { name, prompt, action, args } = toolPermissionPrompt(turn, request, before.slice(0, i), 'verify')
     const matching = calls.filter(c => c.name === name && isDeepStrictEqual(JSON.parse(c.arguments), args))
     const at = Date.parse(prompt.ts)
     requireEvidence(matching.length === 1 && at >= matching[0].at && at <= matching[0].resultAt, 'tool-permission-invalid')
