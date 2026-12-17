@@ -10,7 +10,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
-import { cancelWorkingRowWait, isLaunchInFlight, launchForLiveRowSequence, spawnForPersona, whenLaunchSettled } from '../src/session-manager.ts'
+import { _registerLaunchForTests, cancelWorkingRowWait, isLaunchInFlight, launchForLiveRowSequence, spawnForPersona, whenLaunchSettled } from '../src/session-manager.ts'
 import { createLiveRowSequenceStop } from '../src/live-row-sequence.ts'
 import { _buildReconnectSessionAdapter, _setDeliveryLifecycle } from '../src/server.ts'
 import { applyDeliveryOwnRowRead, clearNotConnectedEpisodes, forgetNotConnectedEpisode, reconnectMcpWithCause, restartCapReachedNoticeText, setDeliveryPersonaLookup, startupSessionManager, launchSession, waitForWaitingAndReconnectWithCause, SPAWN_ACTION_RECONNECT_DISABLED } from '../src/session-manager.ts'
@@ -498,6 +498,20 @@ describe('b.1w4 reconnect regression', () => {
 })
 
 describe('covered no-transcript reuse during another launch', () => {
+  async function flushLaunches(): Promise<void> {
+    for (let turn = 0; turn < 30; turn++) await Promise.resolve()
+  }
+
+  /** Bound held-call observations and cleanup without introducing real-delay polling. */
+  async function launchStep<T>(promise: Promise<T>, stage: string): Promise<T> {
+    let result: { value: T } | { error: unknown } | undefined
+    promise.then(value => { result = { value } }, error => { result = { error } })
+    for (let batch = 0; batch < 1_000 && result === undefined; batch++) await flushLaunches()
+    if (result === undefined) throw new Error(`covered launch did not settle: ${stage}`)
+    if ('error' in result) throw result.error
+    return result.value
+  }
+
   function launchCase() {
     const h = makeRecoveryHarness({ sessionRestartDelay: 0, healthCheckInterval: 0, harnessNow: true, resumeEnabled: false })
     const key = h.keys[0]!, persona = personaOf(h, key)
@@ -549,8 +563,8 @@ describe('covered no-transcript reuse during another launch', () => {
     const cleanup = async () => {
       plain.release()
       reuse.release()
-      await Promise.allSettled([first, reconnect])
-      await s.cleanup()
+      try { await launchStep(Promise.allSettled([first, reconnect]), 'overlap cleanup') }
+      finally { await launchStep(s.cleanup(), 'composition cleanup') }
     }
     return { ...s, first, reconnect, plain, reuse, reuseEntered, cleanup }
   }
@@ -581,36 +595,64 @@ describe('covered no-transcript reuse during another launch', () => {
 
   test('reuse finishing first restores the pending launch and teardown can stop a sequence waiting on it', async () => {
     const s = overlap()
+    const stop = createLiveRowSequenceStop()
+    let entry: ReturnType<typeof s.sequence> | undefined
     try {
-      await s.reuseEntered.promise
+      await launchStep(s.reuseEntered.promise, 'reuse entered')
+      entry = s.sequence(stop)
+      await flushLaunches()
       s.reuse.release()
-      expect(await s.reconnect).toEqual({ outcome: 'ok' })
+      expect(await launchStep(s.reconnect!, 'reconnect completed')).toEqual({ outcome: 'ok' })
       expect(isLaunchInFlight(s.key)).toBe(true)
-      const stop = createLiveRowSequenceStop()
-      const entry = s.sequence(stop)
-      await s.h.clock.flush()
       stop.stop('teardown')
-      expect(await entry).toEqual({ key: s.key, action: 'not-launched', reason: 'stopped' })
+      expect(await launchStep(entry, 'sequence stopped')).toEqual({ key: s.key, action: 'not-launched', reason: 'stopped' })
       expect(s.h.stub.calls.spawnCalls).toHaveLength(2)
       expect(isLaunchInFlight(s.key)).toBe(true)
       s.plain.release()
-      expect(await s.first).toEqual({ key: s.key, action: 'spawned' })
+      expect(await launchStep(s.first, 'plain completed')).toEqual({ key: s.key, action: 'spawned' })
       expect(isLaunchInFlight(s.key)).toBe(false)
-    } finally { await s.cleanup() }
+    } finally {
+      stop.stop('teardown'); s.plain.release(); s.reuse.release()
+      try { await launchStep(Promise.allSettled([entry]), 'sequence cleanup') }
+      finally { await s.cleanup() }
+    }
   })
 
-  test('a reconnect nested in the collision ladder restores its outer launch until that launch finishes', async () => {
+  test('a reconnect nested in the collision ladder drains its outer launch before the barrier resolves', async () => {
     const s = overlap(true)
+    let drained: Promise<boolean> | undefined
     try {
-      await s.reuseEntered.promise
-      const restored = whenLaunchSettled(s.key).then(() => isLaunchInFlight(s.key))
+      await launchStep(s.reuseEntered.promise, 'nested reuse entered')
+      drained = whenLaunchSettled(s.key).then(() => isLaunchInFlight(s.key))
       s.reuse.release()
-      expect(await restored).toBe(true)
-      expect(await s.first).toEqual({ key: s.key, action: 'reconnected' })
+      expect(await launchStep(drained, 'nested drain')).toBe(false)
+      expect(await launchStep(s.first, 'outer launch')).toEqual({ key: s.key, action: 'reconnected' })
       expect(s.h.stub.calls.resumeCalls).toHaveLength(1)
       expect(s.h.reuseSpawns()).toHaveLength(1)
       expect(isLaunchInFlight(s.key)).toBe(false)
-    } finally { await s.cleanup() }
+    } finally {
+      s.plain.release(); s.reuse.release()
+      try { await launchStep(Promise.allSettled([drained]), 'nested barrier cleanup') }
+      finally { await s.cleanup() }
+    }
+  })
+
+  test.each(['fulfilled', 'rejected'] as const)('b.ckq: a %s launch left registered cannot spin the drain', async outcome => {
+    const s = launchCase()
+    const promise = outcome === 'fulfilled'
+      ? Promise.resolve({ key: s.key, action: 'spawned' as const })
+      : Promise.reject(new Error('inert retained launch rejection'))
+    const release = _registerLaunchForTests(s.key, promise)
+    try {
+      await launchStep(Promise.allSettled([promise]), 'retained promise already settled')
+      await launchStep(whenLaunchSettled(s.key), 'retained registration barrier')
+      expect(isLaunchInFlight(s.key)).toBe(true) // Only its owner may remove it.
+      expect(s.h.stub.calls.spawnCalls).toEqual([])
+      expect(s.h.stub.calls.killCalls).toEqual([])
+    } finally {
+      release()
+      await launchStep(s.cleanup(), 'retained-registration cleanup')
+    }
   })
 
   // Park adapters after the upgrade check. A new adapter started once the

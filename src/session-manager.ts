@@ -11900,6 +11900,12 @@ function releaseLaunch(key: string, launch: Promise<SpawnPersonaResult>): void {
   }
 }
 
+/** Test-only seam: retain a launch registration independently of its owner's cleanup. */
+export function _registerLaunchForTests(key: string, launch: Promise<SpawnPersonaResult>): () => void {
+  registerLaunch(key, launch)
+  return () => releaseLaunch(key, launch)
+}
+
 
 export function _resetInFlightLaunches(): void {
   resumesEndedAmbiguous.clear()
@@ -11981,13 +11987,18 @@ function afterLaunchSucceeded(
 }
 
 
+/** Drain the key's launch owners, re-reading after each settlement; never spin on a retained settled owner. */
 export async function whenLaunchSettled(key: string): Promise<void> {
-  const inFlight = inFlightLaunches.get(key)
-  if (inFlight === undefined) return
-  try {
-    await inFlight
-  } catch {
-    /* the launch's own caller handles its outcome */
+  const awaited = new Set<Promise<SpawnPersonaResult>>()
+  for (;;) {
+    const inFlight = launchRegistrations.get(key)?.filter(launch => !awaited.has(launch)).at(-1)
+    if (inFlight === undefined) return
+    awaited.add(inFlight)
+    try {
+      await inFlight
+    } catch {
+      /* the launch's own caller handles its outcome */
+    }
   }
 }
 
