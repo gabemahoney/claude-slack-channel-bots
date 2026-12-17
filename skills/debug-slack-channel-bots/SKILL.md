@@ -2319,7 +2319,7 @@ A held Typed send blocks later messages. Once CSCB observes a covered row, an in
 
 For the same session, `no-observed-later-launch` means CSCB lacks saved evidence of a launch after the send. Evidence comes from a full pending row or a successful CSCB resume call started after the send with the previously read row still matching. A restart preserves saved evidence, but a status timestamp or waiting/working state alone cannot supply it.
 
-Once Busy Send runs in that later launch, CSCB keeps checking the undecided receipt. A full match records delivery, and a complete read proving absence permits one automatic resend. A read can miss a late take-in by a previous process, so this recovery can still duplicate a message.
+Once Busy Send runs in that later launch, CSCB keeps checking the undecided receipt. A full match records delivery, and a complete read within the send window proving absence permits one automatic resend. A read can miss a late take-in by a previous process, so this recovery can still duplicate a message.
 
 For legacy receipt holds, `receipt-incomplete` means an observation exists but cannot prove absence; `receipt-unavailable` means there is no observation, such as when fixed text or the receipt adapter is unavailable. Both carry `incomplete=[...]`; it is `[]` when candidate detail is unavailable. Other branches omit this field.
 
@@ -2329,11 +2329,13 @@ Each entry lists an incomplete candidate, including ignored history when another
 |---|---|
 | `path`, `origins` | Exact transcript path and merged sources: `current` (AD's current path), `sent` (an unrefused recorded send for this item/part), `prior` (AD history). An empty path with `missing` means a required reference is absent; preserve the queue and investigate the missing AD/journal reference. |
 | `required`, `basis` | `current` and `recorded-send` are always required, even when also listed as history. `history-gone` and `history-before-send` are ignored for absence. `history-unknown` and `history-after-send` remain required because archive ordering is unknown or not proven before all relevant sends. |
-| `reasons` | One or more fixed tokens: `missing` (file/path component absent), `io` (stat/read/access failure, nonregular file or short read), `malformed` (invalid JSONL line), `unfinished` (unterminated final line). Both latter reasons may appear together. Check required paths for existence, read access and complete valid JSONL; preserve damaged files for investigation. |
+| `reasons` | One or more fixed tokens: `missing` (file/path component absent), `io` (stat/read/access failure, nonregular file or short read), `malformed` (a completed invalid JSONL line ending after the send window starts, including a line straddling that start), `unfinished` (unterminated final line). Both latter reasons may appear together. Check required paths for existence, read access and a complete valid read within the send window; preserve damaged files for investigation. |
+
+The send window starts at the position saved for the first unrefused send in its own transcript. In another transcript it starts at the end previously observed when that send was first checked, or at the beginning when no end was known. Completed damage entirely before the window cannot by itself hold this send. A line straddling its start, or an unfinished tail that may gain more bytes, still can.
 
 Existing history is `history-before-send` only when every AD archive entry for its exact path has a valid `recorded_at` bound ending at or before the earliest unrefused send for this item/part. Timestamp precision is conservative: an archive recorded in the send's own whole second remains ambiguous and required, as do absent or invalid bounds. Removed history supplies no cached receipt evidence; all existing history is still searched for a full positive receipt.
 
-**Required transcript warning.** With no full matching receipt, look for a `required: true` candidate whose `basis` is `current` or `recorded-send` and whose `reasons` include `missing`, `io` or `malformed`. A missing reference qualifies, as does `malformed` together with `unfinished`.
+**Required transcript warning.** With no full matching receipt, look for a `required: true` candidate whose `basis` is `current` or `recorded-send` and whose `reasons` include `missing`, `io` or `malformed`. A missing reference qualifies, as does `malformed` within the send window, alone or together with `unfinished`.
 
 An unfinished line alone, a history-only failure or `receipt-unavailable` gets the ordinary recheck notice.
 
