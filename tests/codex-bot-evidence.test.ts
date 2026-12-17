@@ -17,6 +17,39 @@ import * as botProof from './integration/fixtures/codex-bot-records.ts'
 const instance = 'cscb_codex78', session = 'synthetic-session', path = '/private/rollout.jsonl', model = 'gpt-6.1-sol'
 const parse = CODEX_PROFILE.deliveryTranscript.parseRecord
 const jsonl = (rows: unknown[]) => Buffer.from(rows.map(r => JSON.stringify(r) + '\n').join(''))
+// Sanitized Codex 0.166.0 fixtures, openai/codex 6ff1e1ca, paths under codex-rs/.
+// core/tests/suite/rmcp_client.rs:1142-1150 (exec vs namespaced direct),
+// codex-mcp/src/tools.rs:139-146,228-234 and codex-mcp/src/mcp/mod.rs:600-616
+// (only the model-facing namespace replaces '-' with '_').
+// core/src/tools/code_mode/delegate.rs:323-334 and code-mode-protocol/src/lib.rs:60
+// (each nested id is an independent exec-UUID, not the outer call id).
+function replyRows(mode: 'item' | 'legacy' | 'direct', turn_id = 'turn-1', start = 1040, end = 1050,
+  thread_id = session, text = 'answer') {
+  const args = { chat_id: 'C0CODEX78', thread_ts: '1.000001', text }
+  const server = 'slack-channel-router', tool = 'reply', call_id = 'call-' + turn_id
+  const id = mode === 'direct' ? call_id : 'exec-95ba9892-6aa8-4d72-b620-1a355c9e70fa'
+  const invocation = { server, tool, arguments: args }, result = { content: [{ type: 'text', text: 'sent' }], isError: false }
+  const duration = { secs: 0, nanos: 1000000 }
+  // rollout/src/policy.rs:142-156,252-284 persists one of these, with
+  // core/src/mcp_tool_call.rs:1060-1104 defining id, status and result.
+  // protocol/src/protocol.rs:2930-2965,5761-5811 (legacy end and Ok wrapper).
+  const completed = mode === 'legacy' ? { type: 'mcp_tool_call_end', turn_id, call_id: id, invocation, duration, result: { Ok: result } }
+    // protocol/src/protocol.rs:2164-2177, protocol/src/items.rs:44-78,454-506.
+    : { type: 'item_completed', thread_id, turn_id, started_at_ms: start, completed_at_ms: end - 1,
+      item: { type: 'McpToolCall', id, ...invocation, status: 'completed', result, duration } }
+  const rows: any[] = [
+    { type: 'response_item', timestamp: start, payload: mode === 'direct'
+      ? { type: 'function_call', namespace: 'mcp__slack_channel_router', name: tool, call_id, arguments: JSON.stringify(args) }
+      : { type: 'custom_tool_call', name: 'exec', call_id, input: 'omitted' } },
+    { type: 'event_msg', timestamp: end - 1, payload: completed },
+    // core/src/tools/context_tests.rs:12-28,90-132 and protocol/src/models.rs:2418-2439.
+    { type: 'response_item', timestamp: end, payload: mode === 'direct'
+      ? { type: 'function_call_output', call_id, output: [{ type: 'input_text', text: 'Wall time: 0.0010 seconds\nOutput:' },
+        { type: 'input_text', text: 'sent' }] }
+      : { type: 'custom_tool_call_output', call_id, output: 'omitted' } },
+  ]
+  return rows
+}
 function fixture(toolOnly = false) {
   const rows: any[] = [{ type: 'session_meta', timestamp: 0, payload: { id: session } }]
   const journal: any[] = [], sends: { instanceId: string; at: number; text: string }[] = []
@@ -26,10 +59,7 @@ function fixture(toolOnly = false) {
       { type: 'turn_context', timestamp: at + 20, payload: { turn_id, model } })
     const receiptOffset = jsonl(rows).length
     rows.push({ type: 'response_item', timestamp: at + 30, payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text }] } },
-      ...(toolOnly ? [
-        { type: 'response_item', timestamp: at + 40, payload: { type: 'function_call', name: 'mcp__slack__reply', call_id: `call-${i}`, arguments: '{}' } },
-        { type: 'response_item', timestamp: at + 50, payload: { type: 'function_call_output', call_id: `call-${i}`, output: '{"content":[]}' } },
-      ] : [{ type: 'response_item', timestamp: at + 50, payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'OK' }] } }]),
+      ...(toolOnly ? replyRows('item', turn_id, at + 40, at + 50) : [{ type: 'response_item', timestamp: at + 50, payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'OK' }] } }]),
       { type: 'event_msg', timestamp: at + 60, payload: { type: 'token_count', info: { total_token_usage: { input_tokens: i * 10, output_tokens: i * 5, cached_input_tokens: 0 } } } },
       { type: 'event_msg', timestamp: at + 70, payload: { type: 'task_complete', turn_id } })
     journal.push({ kind: 'accepted', seq: i, source: 'slack', received_at: at - 100, channel: 'C0CODEX78', ts: `1.00000${i}` },
@@ -96,19 +126,68 @@ describe('test 78 exact native receipt and completion controls', () => {
     f.bindings[0].session = fakeToken(BOT_TOKEN_PREFIX)
     refuse(() => nativeRecords(f.bindings[0], parse))
   })
-  test('successful native tool result is required, not just a tool request', () => {
-    const f = fixture(true), raw = nativeRecords(f.bindings[0], parse).raw
-    verifyNativeTools(raw, 900, 1070, ['reply'])
-    refuse(() => verifyNativeTools(raw.filter(r => r.value.payload.type !== 'function_call_output'), 900, 1070, ['reply']))
-    refuse(() => verifyNativeTools(raw, 1100, 2000, ['reply']))
-    refuse(() => verifyNativeTools(raw, 900, 1070, ['download_attachment']))
-    const output = raw.find(r => r.value.payload.type === 'function_call_output')!
-    refuse(() => verifyNativeTools([output, ...raw.filter(r => r !== output)], 900, 1070, ['reply']))
-    refuse(() => verifyNativeTools([...raw, output], 900, 1070, ['reply']))
-    output.value.payload.output = 'unstructured success claim'
-    refuse(() => verifyNativeTools(raw, 900, 1070, ['reply']))
-    output.value.payload.output = '{"isError":true}'
-    refuse(() => verifyNativeTools(raw, 900, 1070, ['reply']))
+  test('prepare refuses an absent or non-executable Code Mode host with the fixed reason', () => {
+    const root = mkdtempSync(join(tmpdir(), 'codex-host-'))
+    try {
+      const host = join(root, 'codex-code-mode-host')
+      expect(() => botProof.verifyCodeModeHost(host)).toThrow('code-mode-host-unavailable')
+      writeFileSync(host, '', { mode: 0o600 })
+      expect(() => botProof.verifyCodeModeHost(host)).toThrow('code-mode-host-unavailable')
+      botProof.verifyCodeModeHost('/usr/bin/true')
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  })
+  test.each(['item', 'legacy', 'direct'] as const)('structured MCP reply succeeds for %s', mode => {
+    const raw = replyRows(mode).map(value => ({ at: value.timestamp, value }))
+    const outputs = verifyNativeTools(raw, 1030, 1070, ['reply'], { session, turn: 'turn-1' })
+    expect(outputs).toHaveLength(1)
+    expect(outputs[0].output.content).toEqual([{ type: 'text', text: 'sent' }])
+    expect(JSON.parse(outputs[0].arguments)).toEqual({ chat_id: 'C0CODEX78', thread_ts: '1.000001', text: 'answer' })
+  })
+  test('the tools turn must prove both the top-level post and the final threaded reply', () => {
+    const rows = replyRows('item', 'turn-1', 1040, 1050, session, 'TOOLS78-DONE')
+    const first = structuredClone(rows[1])
+    first.payload.item.id = 'exec-00466db2-1d56-4c70-a28b-65bdc426ff2b'
+    first.payload.item.arguments = { chat_id: 'C0CODEX78', text: 'TOOLS78-FIRST' }
+    rows.splice(1, 0, first)
+    const calls = verifyNativeTools(rows.map(value => ({ at: value.timestamp, value })), 1030, 1070, ['reply'], { session, turn: 'turn-1' })
+    const target = { label: 'codex78', channel: 'C0CODEX78', thread: '1.000001', since: 1030, text: 'TOOLS78-DONE' }
+    const post = { event: 'api', method: 'chat.postMessage', label: target.label, channel: target.channel,
+      answer: 'ok', ts: new Date(1045).toISOString() }
+    const records = [{ ...post, text: 'TOOLS78-FIRST' }, { ...post, thread_ts: target.thread, text: target.text }]
+    expect(botProof.verifyReplyEffects(calls, records, target)).toBe(records[1])
+    refuse(() => botProof.verifyReplyEffects(calls.slice(1), records, target))
+    refuse(() => botProof.verifyReplyEffects(calls, records.slice(1), target))
+    refuse(() => botProof.verifyReplyEffects(calls, [...records, records[1]], target))
+  })
+  const changes: [string, 'item' | 'direct' | 'legacy', (rows: any[]) => void][] = [
+    ['exec only', 'item', r => { r.splice(1, 1) }],
+    ['outer missing', 'item', r => { r.shift() }],
+    ['outer output missing', 'item', r => { r.pop() }],
+    ['unrelated custom call', 'item', r => { r[0].payload.name = 'other' }],
+    ['unrelated nested id', 'item', r => { r[1].payload.item.id = 'call-other' }],
+    ['duplicate completion', 'item', r => { r.splice(1, 0, r[1]) }],
+    ['duplicate outer output', 'item', r => { r.push(r[2]) }],
+    ['wrong turn', 'item', r => { r[1].payload.turn_id = 'other' }],
+    ['wrong session', 'item', r => { r[1].payload.thread_id = 'other' }],
+    ['failed result', 'item', r => { r[1].payload.item.status = 'failed' }],
+    ['MCP error', 'item', r => { r[1].payload.item.result.isError = true }],
+    ['foreign server', 'legacy', r => { r[1].payload.invocation.server = 'peer' }],
+    ['wrong tool', 'legacy', r => { r[1].payload.invocation.tool = 'react' }],
+    ['transport error', 'legacy', r => { r[1].payload.result = { Err: fakeToken(BOT_TOKEN_PREFIX) } }],
+    ['tool error', 'legacy', r => { r[1].payload.result.Ok.isError = true }],
+    ['direct output only', 'direct', r => { r.splice(1, 1) }],
+    ['direct without result', 'direct', r => { r.pop() }],
+    ['foreign namespace', 'direct', r => { r[0].payload.namespace = 'mcp__peer' }],
+    ['wrong direct call', 'direct', r => { r[1].payload.item.id = 'other' }],
+    ['wrong output id', 'direct', r => { r[2].payload.call_id = 'other' }],
+    ['reordered result', 'direct', r => { r.reverse() }],
+    ['mismatched arguments', 'direct', r => { r[0].payload.arguments = '{}' }],
+    ['outside turn', 'direct', r => { r[1].timestamp = 1090 }],
+  ]
+  test.each(changes)('rejects %s', (_label, mode, change) => {
+    const rows = replyRows(mode)
+    change(rows)
+    refuse(() => verifyNativeTools(rows.map(value => ({ at: value.timestamp, value })), 1030, 1070, ['reply'], { session, turn: 'turn-1' }))
   })
 })
 
@@ -405,9 +484,7 @@ function mcpFixture() {
   return { key, before, after, seq: 1, takeAt: 2130, completeAt: 2400, replyText: text,
     journal: [{ kind: 'accepted', seq: 1, source: 'slack', received_at: 2100, channel, ts: thread },
       { kind: 'delivered', seq: 1, at: 2140 }],
-    native: [{ at: 2160, value: { payload: { type: 'function_call', name: 'mcp__slack__reply', call_id: 'reply-78',
-      arguments: JSON.stringify({ chat_id: channel, thread_ts: thread, text }) } } },
-      { at: 2350, value: { payload: { type: 'function_call_output', call_id: 'reply-78', output: '{"content":[{"type":"text","text":"sent"}]}' } } }],
+    turn: 'turn-1', native: replyRows('item', 'turn-1', 2160, 2350, native.session_id, text).map(value => ({ at: value.timestamp, value })),
     slack: [{ event: 'api', method: 'chat.postMessage', label: key, channel, thread_ts: thread, text, answer: 'ok', ts: new Date(2210).toISOString() }],
   }
 }
@@ -441,6 +518,16 @@ describe('same-port MCP recovery uses existing access/admission and own-turn evi
     ['ambiguous anonymous init', 'init-unbound', f => { f.after.log = orderMcpLines(f.after.log + mcpLine(2179, '[slack] HTTP POST /mcp session=(none)')) }],
     ['missing initialized notification', 'init-order-invalid', f => { f.after.log = f.after.log.replace(mcpLine(2191, '[slack] Session "new-session" initialized'), '') }],
     ['missing successful native reply result', 'reply-missing', f => { f.native.pop() }],
+    ['unrelated native text', 'reply-missing', f => { f.native[1].value.payload.item.arguments.text = 'other' }],
+    ['foreign native channel', 'reply-missing', f => { f.native[1].value.payload.item.arguments.chat_id = 'C0PEER78' }],
+    ['unrelated native thread', 'reply-missing', f => { f.native[1].value.payload.item.arguments.thread_ts = '2.000001' }],
+    ['slack effect before request', 'reply-missing', f => { f.slack[0].ts = new Date(2159).toISOString() }],
+    ['slack effect after result', 'reply-missing', f => { f.slack[0].ts = new Date(2360).toISOString() }],
+    ['second native reply id for one post', 'reply-missing', f => {
+      const another = structuredClone(f.native[1])
+      another.value.payload.item.id = 'exec-00466db2-1d56-4c70-a28b-65bdc426ff2b'
+      f.native.splice(1, 0, another)
+    }],
     ['wrong Slack reply thread', 'reply-missing', f => { f.slack[0].thread_ts = '2.000001' }],
     ['unintended peer post in I thread', 'cross-post', f => { f.slack.push({ ...f.slack[0], label: 'peer78', text: 'unintended' }) }],
     ['reply lacks a new-session access', 'reply-session-invalid', f => { f.after.log = f.after.log.replace(mcpLine(2200, '[slack] HTTP POST /mcp session=new-session'), '') }],

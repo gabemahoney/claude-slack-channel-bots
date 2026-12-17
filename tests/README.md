@@ -14,7 +14,7 @@ to run each kind safely and how the integration suite is laid out.
 
 ## Pinned AD release and uncertain-input coverage
 
-The base `cscb-ci-base:v16` pins AD runtime and client `0.21.1` independently
+The base `cscb-ci-base:v17` pins AD runtime and client `0.21.1` independently
 of the retained Phase 1 floor `0.12.0` and additional Agent Delivery serving
 floor (see [the floor reference](../docs/agent-director.md#delivery-and-reconnect-compatibility)). Runtime provenance is release commit
 `d5a8038014ac47afd793526b777edb58aa050330`, verified binary/admin/installer
@@ -22,8 +22,8 @@ hashes and the npm client's separate tarball hash/integrity. The legacy
 `0.17.0` fixture fetches and verifies its own installer. See [the base records](../docker/README.md#what-the-base-holds)
 and [pinned-release failure codes/recovery](../docker/README.md#pinned-agent-director-release-check).
 Every `/ci` admission and prepare recheck FAILs lookup, pin, digest or cached
-base drift without an offline path or override; candidate uses the same v16
-base. The next coordinated base bump is v16 to v17.
+base drift without an offline path or override; candidate uses the same v17
+base. The next coordinated base bump is v17 to v18.
 
 Epic 3's logical qualification runtime/client is the frozen AD RC satisfying
 the Agent Delivery floor, through `/ci --ad-candidate-dist`, while the
@@ -402,6 +402,7 @@ See the testing guide's [fixture assignment contract](../docs/testing-guide.md#f
 ```text
 tests/
   codex-bot-evidence.test.ts       # serving receipt/tool/recovery oracles, native-policy guards and independent leg failures; synthetic controls only
+  codex-bot-failure-evidence.test.ts # Test 78 reasons, private snapshots, append-mode logs and failed-run collab1 transfer
   slack-stub-server-files.test.ts # opt-in upload/download evidence, loopback HTTPS trust/routing and redaction controls
   agent-delivery-upgrade.test.ts    # historical bytes, materializer/generator refusals; proven resumes, final exact take-ins and success/failure leak controls
   fixtures/
@@ -2098,7 +2099,7 @@ Only the CI-image marker is substituted in the isolated child; receipt audits,
 production parsers, CLI logic and stdout/stderr remain real. These host cases
 need no container, installed package, native agent or model call.
 
-Run these controls only in the marked `cscb-ci-base:v16` image or a CI test
+Run these controls only in the marked `cscb-ci-base:v17` image or a CI test
 image derived from it (see
 `docker/README.md`), which supplies Bun, Python 3, Bash and jq. Set
 `AI_CONTROLS_PACKAGE` to the absolute `package/` directory extracted from a
@@ -2115,7 +2116,7 @@ docker run --rm --network none --memory 512m --cpus 1 --pids-limit 128 \
   --mount type=bind,src="$PWD/tests",dst=/tests,readonly \
   --mount type=bind,src="$AI_CONTROLS_PACKAGE",dst=/control/package,readonly \
   --mount type=bind,src="$PWD/node_modules",dst=/control/node_modules,readonly \
-  --entrypoint /usr/local/bin/bun cscb-ci-base:v16 \
+  --entrypoint /usr/local/bin/bun cscb-ci-base:v17 \
   /tests/real-agent/ai-readback-controls.ts
 ```
 
@@ -2679,6 +2680,19 @@ Only bootstrap Test 1 is an implicit prerequisite, so Test 78 is independently s
 
 Unit controls and plans establish no native acceptance or measured duration. Qualification belongs to the final commit/package/image/runtime/client merge gate, which requires Test 78 even after a local full-selection PASS.
 
+The v17 base keeps the full Codex vendor tree. The stable CLI entry point
+resolves to `bin/codex` beside `bin/codex-code-mode-host`. Preparation fails
+with `code-mode-host-unavailable` if that helper is missing or cannot execute.
+
+For each reply, Test 78 checks the Slack router's structured MCP completion
+in the AD-bound turn. It accepts a legacy `mcp_tool_call_end` or a paginated
+`item_completed` carrying a completed `McpToolCall`. A direct request must
+match the namespace, name, arguments and call ID.
+
+In Code Mode, a nested call has its own ID and must fall between a single
+`exec` request and its matching output. Printed output alone cannot establish success. The Slack stub must
+independently confirm the same Bot, destination, thread, text and time window.
+
 The [scenario helper](integration/lib/codex-bot-scenario.sh) records each of these 21 legs independently; a failing leg stays failed while subsequent legs run. Setup, final evidence and cleanup failures also fail the script.
 
 | Legs | Required evidence |
@@ -2740,14 +2754,54 @@ Each failed leg retains its first snapshot under
 cleanup failure retains `exit/` before scratch deletion. Each snapshot contains
 `codex-bot/` (including bindings and saved rows), `server.log`,
 `ad-cscb_codex78.json`, `ad-cscb_peer78.json` and `agent-director-shim.log`.
-Directories/files are 0700/0600. Entries named `auth.json` or `.codex` are
-omitted at every depth so the remote credential-path refusal stays intact.
-Other credential files and TLS material become withheld markers; links are
-refused and copied content passes the existing
-debug, diagnostic and Slack redactors before writing. Each snapshot has at
-most 128 files, 1 MiB per file and 4 MiB total. Large logs retain complete tail
-lines; oversized records and unavailable observations use fixed markers and
-an incomplete-evidence diagnostic. No raw transcript or login is copied.
+Three additional files share the same snapshot budget.
+
+| File | Fields | Limits |
+|---|---|---|
+| `reasons.json` | `reason` is this leg's most recent unresolved assertion failure. `recent` lists distinct catalogue reasons in order of last occurrence, oldest first. | Up to five recent reasons, including recovered failures. |
+| `slack-api.json` | Fake Slack `record.jsonl` API responses with `method`, `channel`, `thread_ts`, `result` (`ok` or `error`) and `textBytes` (UTF-8 byte count or null). | Latest 512 rows. Unknown methods become `unknown`. Only scenario channels and valid thread timestamps survive. |
+| `codex-tools.json` | Reviewed `tool` name or `unknown`, `approval` (`allow`, `deny` or `unknown`) and `outcome` (`ok`, `error`, `missing` or `unknown`). | Latest 512 calls from one rollout. Call IDs join results in memory only. Success alone does not prove approval. |
+
+Each wait has a private ID shared by its retries. Only a successful retry
+of that wait clears its failure, so a successful download leaves a failed
+upload's reason intact. A one-shot success clears nothing.
+
+If no failure remains, `reason` is `evidence-unavailable-or-rejected`.
+Only catalogue values survive a damaged journal. Wait IDs stay in scratch.
+
+**Check the session before attributing calls to a leg.** Start with
+`ad-cscb_codex78.json`. For a Codex row, match `instance_id`, `session_id`
+and `jsonl_path` to `instance`, `session` and `path` in `codex-bot/bindings.json`.
+
+The writer uses the current Codex row when it supplies both `session_id`
+and `jsonl_path`. If the AD read fails, the row belongs to another Agent,
+or either field is missing, it tries the last entry in `codex-bot/bindings.json`.
+That entry must belong to `cscb_codex78` and the rollout must match its session.
+
+An unavailable AD row can therefore accompany a populated tool list from
+an earlier session. Compare the selected session and path with the leg's
+saved AD observations and leave calls unattributed if they cannot be matched.
+Even a matching rollout can span several legs.
+
+For either row array, `[]` means no rows were observed and
+`{"unavailable":true}` means the input was unreadable or rejected.
+The summaries omit Slack text, blocks, token hashes, tool arguments,
+output and transcript text.
+
+The runner appends the full script log separately. The shared `fmk-texts.ts`
+printer skips empty writes because Bun would truncate an append-open log.
+Test 78 also redirects configuration checks' stdout to `/dev/null`, leaving
+stderr and the check's exit status available to the scenario.
+
+Directories and files use modes 0700 and 0600 respectively. The writer
+omits `auth.json` and `.codex` at every depth to satisfy the remote
+credential-path checks, refuses links and withholds other credentials and
+TLS material. It applies the debug, diagnostic and Slack redactors before
+writing and copies no raw transcript or login.
+
+Each snapshot holds at most 128 files, 1 MiB per file and 4 MiB total.
+Large logs retain complete tail lines. Oversized records and unavailable
+observations use fixed markers and an incomplete-evidence diagnostic.
 
 The lane runner's per-shard `/test-results` bind mount keeps these artifacts.
 collab1 recursively copies the lane before reporting, scans the resulting
@@ -3383,7 +3437,7 @@ root, with the existing base image available (no pull/build):
     --mount "type=bind,src=$PWD/tests/runner.sh,dst=/source/runner.sh,readonly" \
     --mount "type=bind,src=$PWD/tests/runner-keep-going-controls.py,dst=/controls.py,readonly" \
     --mount "type=bind,src=$CI_CONTROL_LOCK,dst=/run/cscb-ci-performance.lock,readonly" \
-    --entrypoint /usr/bin/python3 cscb-ci-base:v16 /controls.py
+    --entrypoint /usr/bin/python3 cscb-ci-base:v17 /controls.py
 )
 ```
 

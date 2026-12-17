@@ -10,8 +10,16 @@ BOT_CHANNEL=C0CODEX78
 BOT_DM=D0CODEX78
 BOT_PEER_CHANNEL=C0PEER78
 BOT_FILES_READY=0
-bot_assert() { bun "${BOT_ASSERT}" "$@"; }
-bot_wait() { wait_until 180 "Codex Bot evidence did not become ready: $1" bot_assert "$@"; }
+BOT_POLL_SEQUENCE=0
+BOT_POLL_ID=
+bot_assert() { BOT_DIAGNOSTIC_LEG="${BOT_CURRENT_LEG:-exit}" BOT_DIAGNOSTIC_POLL="${BOT_POLL_ID:-}" bun "${BOT_ASSERT}" "$@"; }
+# Retries share one ID. Sibling subshells can start with the same counter.
+bot_poll() {
+    BOT_POLL_SEQUENCE=$((BOT_POLL_SEQUENCE + 1))
+    local BOT_POLL_ID="${BASHPID}-${BOT_POLL_SEQUENCE}"
+    wait_until "$@"
+}
+bot_wait() { bot_poll 180 "Codex Bot evidence did not become ready: $1" bot_assert "$@"; }
 bot_ad() { "${HOME}/.config/agent-director/bin/agent-director.real" "$@"; }
 # The lane runner bind-mounts its per-shard artifact directory here. collab1
 # copies that whole tree before report, then hashes/scans/transfers it intact.
@@ -138,7 +146,7 @@ bot_leg() {
     local name="$1" rc
     shift
     set +e
-    ( trap - EXIT; set -e; "$@" )
+    ( trap - EXIT; set -e; BOT_CURRENT_LEG="${name}"; "$@" )
     rc=$?
     set -e
     if (( rc != 0 )); then
@@ -153,8 +161,9 @@ bot_apply() {
     mv "${BOT_DIR}/config.next" "${SLACK_STATE_DIR}/config.json"
     wait_for_file "${SLACK_STATE_DIR}/config.json.pending" 30 'configuration review missing'
     mv "${SLACK_STATE_DIR}/config.json.pending" "${SLACK_STATE_DIR}/config.json.apply"
+    # The empty success value from fmk-texts would truncate a regular-file stdout.
     wait_until 30 'reviewed configuration was not applied' configuration_record_matches \
-        "${SLACK_STATE_DIR}/config.json" "${SLACK_STATE_DIR}/config.json.last-applied" applied
+        "${SLACK_STATE_DIR}/config.json" "${SLACK_STATE_DIR}/config.json.last-applied" applied > /dev/null
 }
 
 bot_push() {
@@ -266,7 +275,7 @@ bot_scheduled() {
     trap ': > "${SLACK_STATE_DIR}/crontab"' EXIT
     printf 'Complete this scheduled turn by stating CRON78 in your native final answer. No Slack reply.\n' > "${BOT_DIR}/cron.prompt"
     printf '* * * * * %s codex78\n' "${BOT_DIR}/cron.prompt" > "${SLACK_STATE_DIR}/crontab"
-    wait_until 90 'real cron acceptance missing' bot_assert source-count cron '*' 1
+    bot_poll 90 'real cron acceptance missing' bot_assert source-count cron '*' 1
     printf '' > "${SLACK_STATE_DIR}/crontab"
     expect_interject codex78 200 'Complete this interjection by stating INTERJECT78 in your native final answer. No Slack reply.'
     bot_wait source-order cron interject
@@ -283,7 +292,7 @@ bot_reminder() {
 }
 bot_no_reminder() {
     bot_apply '.stop_hook_bootstrap=true | .personas[0].stop_hook_bootstrap=false'
-    configuration_record_matches "${SLACK_STATE_DIR}/config.json" "${SLACK_STATE_DIR}/config.json.last-applied" applied
+    configuration_record_matches "${SLACK_STATE_DIR}/config.json" "${SLACK_STATE_DIR}/config.json.last-applied" applied > /dev/null
     bot_wait ready
     bot_push codex78 "${BOT_CHANNEL}" 'Deliberately do not call reply. End with SILENT78-OPT-OUT in your native final answer.'
     bot_wait receipt "${BOT_TS}"

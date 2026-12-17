@@ -1,5 +1,8 @@
 /** Test 78 acceptance oracles. Importing performs no I/O or native calls.
  * Inputs remain private; return values/errors contain only fixed labels/counts. */
+import { isDeepStrictEqual } from 'node:util'
+import { accessSync, lstatSync, appendFileSync, closeSync, constants, fstatSync, openSync } from 'node:fs'
+import { join } from 'node:path'
 import { projectCodexRollout, type CodexRollout, type CodexWindow } from '../../real-agent/codex-evidence.ts'
 
 export const BOT_LEGS = [
@@ -58,7 +61,7 @@ export function completedServingTurn(rollout: CodexRollout, window: CodexWindow)
     && turn.every(r => r.turn === undefined || r.turn === start.turn) && !turn.some(r => r.failed), 'completion-chain-invalid')
   const terminal = turn.filter(r => r.offset > receipt.offset && r.offset < completed[0].offset)
   requireEvidence(terminal.every(r => Number.isFinite(r.at) && r.at! >= receipt.at! && r.at! <= completed[0].at!), 'completion-time-invalid')
-  requireEvidence(terminal.some(r => r.role === 'assistant' || r.kind === 'function_call_output'), 'completion-output-missing')
+  requireEvidence(terminal.some(r => r.role === 'assistant' || r.kind === 'function_call_output' || r.kind === 'custom_tool_call_output'), 'completion-output-missing')
   const usage = terminal.filter(r => r.usage).at(-1)?.usage
   requireEvidence(usage && usage.input > 0 && usage.output > 0, 'completion-usage-missing')
   return { receipt, completion: completed[0], answer: terminal.filter(r => r.role === 'assistant').map(r => r.text ?? '').join('') }
@@ -99,7 +102,7 @@ export function verifyBotReceipts(input: {
     && new Set(input.bindings.map(b => b.path)).size === input.bindings.length, 'native-binding-invalid')
   const native = input.bindings.map(b => ({ binding: b, ...nativeRecords(b, input.parse) }))
   let previousAt = -Infinity, previousDelivered = -Infinity, parts = 0
-  const used = new Set<string>(), completions: { seq: number; session: string; at: number; receiptAt: number; text: string }[] = []
+  const used = new Set<string>(), completions: { seq: number; session: string; turn: string; startOffset: number; endOffset: number; at: number; receiptAt: number; text: string }[] = []
   for (const item of accepted) {
     requireEvidence(Number.isSafeInteger(item.seq) && Number.isFinite(item.received_at), 'acceptance-invalid')
     if (item.reminder_for !== undefined) requireEvidence(item.source === 'interject' && item.sender === 'reply-reminder'
@@ -135,33 +138,112 @@ export function verifyBotReceipts(input: {
       catch { throw new Error('native-completion-invalid') }
       used.add(identity); previousAt = take.at; previousDelivered = done.at; parts++
       requireEvidence(complete.receipt.offset === take.offset, 'completion-receipt-mismatch')
-      completions.push({ seq: item.seq, session: take.session, at: complete.completion.at!, receiptAt: take.at, text: complete.answer })
+      completions.push({ seq: item.seq, session: take.session, turn: complete.completion.turn!,
+        startOffset: take.offset, endOffset: complete.completion.offset, at: complete.completion.at!, receiptAt: take.at, text: complete.answer })
     }
   }
   return { originals: accepted.filter(a => a.reminder_for === undefined).length,
     reminders: accepted.filter(a => a.reminder_for !== undefined).length, parts, duplicates: 0, completions }
 }
 
-/** Native tool requests and their corresponding results inside one own turn.
- * The caller also verifies the independent Slack/production effect. */
-export function verifyNativeTools(raw: readonly { at: number; value: any }[], since: number, until: number, names: readonly string[]) {
-  requireEvidence(Number.isFinite(since) && Number.isFinite(until) && until >= since, 'tool-window-invalid')
-  const window = raw.filter(r => r.at >= since && r.at <= until), rows = window.map(r => r.value.payload)
-  const outputs: { name: string; output: any; arguments: string; at: number; resultAt: number }[] = []
-  for (const name of names) {
-    const calls = rows.filter(p => p?.type === 'function_call' && typeof p.name === 'string' && p.name.endsWith(`__${name}`))
-    requireEvidence(calls.length > 0 && new Set(calls.map(p => p.call_id)).size === calls.length, 'native-tool-result-missing')
-    for (const call of calls) {
-      const results = rows.filter(r => r?.type === 'function_call_output' && r.call_id === call.call_id)
-      requireEvidence(typeof call.call_id === 'string' && results.length === 1 && rows.indexOf(results[0]) > rows.indexOf(call)
-        && typeof results[0].output === 'string', 'native-tool-result-missing')
-      let output: any
-      try { output = JSON.parse(results[0].output) } catch { throw new Error('native-tool-result-invalid') }
-      requireEvidence(output && Array.isArray(output.content) && output.isError !== true, 'native-tool-result-invalid')
-      outputs.push({ name, output, arguments: call.arguments, at: window[rows.indexOf(call)].at, resultAt: window[rows.indexOf(results[0])].at })
+export function verifyCodeModeHost(path: string) {
+  try {
+    requireEvidence(lstatSync(path).isFile(), 'code-mode-host-unavailable')
+    accessSync(path, constants.X_OK)
+  } catch { throw new Error('code-mode-host-unavailable') }
+}
+
+const router = 'slack-channel-router'
+// Codex sanitizes the model-visible namespace but preserves the server name.
+const routerNamespace = 'mcp__slack_channel_router'
+type ToolRecord = { at: number; value: any }
+type NativeTool = { name: string; output: any; arguments: string; at: number; resultAt: number }
+
+/** Codex 0.166.0 persists either a legacy end or a completed MCP item.
+ * Only these carry the actual MCP result. A Code Mode cell has its own
+ * independent id, so bind its exec-UUID children by turn and enclosing
+ * request/output pair. Never interpret the model's code or printed output. */
+export function verifyNativeTools(raw: readonly ToolRecord[], since: number, until: number,
+  names: readonly string[], owner: { session: string; turn: string }) {
+  requireEvidence(Number.isFinite(since) && Number.isFinite(until) && until >= since && owner.turn && owner.session, 'tool-window-invalid')
+  const rows = raw.filter(r => r.at >= since && r.at <= until).map((r, index) => ({ ...r, index }))
+  const requests = new Map<string, typeof rows[number]>(), results = new Map<string, typeof rows[number]>()
+  for (const row of rows) {
+    if (row.value.type !== 'response_item') continue
+    const p = row.value.payload
+    const target = ['custom_tool_call', 'function_call'].includes(p?.type) ? requests
+      : ['custom_tool_call_output', 'function_call_output'].includes(p?.type) ? results : undefined
+    if (!target) continue
+    requireEvidence(typeof p.call_id === 'string' && p.call_id && !target.has(p.call_id), 'native-tool-result-invalid')
+    target.set(p.call_id, row)
+  }
+  const cells = [...requests.values()].filter(r => {
+    const q = r.value.payload
+    return q.type === 'custom_tool_call' && q.name === 'exec' && !q.namespace
+  })
+  const outputs: NativeTool[] = [], seen = new Set<string>()
+  for (const row of rows) {
+    const p = row.value.payload
+    if (row.value.type !== 'event_msg') continue
+    const legacy = p?.type === 'mcp_tool_call_end'
+    const call = legacy ? p.invocation : p?.type === 'item_completed' && p.item?.type === 'McpToolCall' ? p.item : undefined
+    if (!call || !names.includes(call.tool)) continue
+    const id = legacy ? p.call_id : call.id
+    requireEvidence(p.turn_id === owner.turn && (legacy || p.thread_id === owner.session)
+      && call.server === router && typeof id === 'string' && id.length > 0 && !seen.has(id), 'native-tool-result-invalid')
+    seen.add(id)
+    const output = legacy ? p.result?.Ok : call.result
+    requireEvidence((legacy ? p.result?.Err === undefined : call.status === 'completed' && !call.error)
+      && Array.isArray(output?.content) && (output.isError === undefined || output.isError === false)
+      && !output.is_error && !output.error && call.arguments && typeof call.arguments === 'object'
+      && !Array.isArray(call.arguments), 'native-tool-result-invalid')
+
+    const nested = /^exec-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id)
+    const matches = nested ? cells.filter(c => c.index < row.index && (results.get(c.value.payload.call_id)?.index ?? -1) > row.index)
+      : [requests.get(id)]
+    const request = matches[0]
+    requireEvidence(request && matches.length === 1, 'native-tool-result-missing')
+    const q = request.value.payload, paired = results.get(q.call_id)
+    requireEvidence(paired && paired.value.payload.type === (nested ? 'custom_tool_call_output' : 'function_call_output')
+      && paired.value.payload.success !== false && paired.value.payload.output != null
+      && request.index < row.index && row.index < paired.index
+      && request.at <= row.at && row.at <= paired.at, 'native-tool-result-missing')
+    if (nested) {
+      requireEvidence(!requests.has(id) && !results.has(id), 'native-tool-result-invalid')
+    } else {
+      let args: unknown
+      try { args = JSON.parse(q.arguments) } catch { throw new Error('native-tool-result-invalid') }
+      requireEvidence(q.type === 'function_call' && q.namespace === routerNamespace && q.name === call.tool
+        && isDeepStrictEqual(args, call.arguments), 'native-tool-result-invalid')
     }
+    outputs.push({ name: call.tool, output, arguments: JSON.stringify(call.arguments), at: request.at, resultAt: row.at })
+  }
+  requireEvidence(names.every(name => outputs.some(o => o.name === name)), 'native-tool-result-missing')
+  for (const request of requests.values()) {
+    const q = request.value.payload
+    if (q.type === 'function_call' && q.namespace === routerNamespace && names.includes(q.name))
+      requireEvidence(seen.has(q.call_id), 'native-tool-result-missing')
   }
   return outputs
+}
+
+export function verifyReplyEffects(calls: readonly NativeTool[], records: readonly any[], input: {
+  label: string; channel: string; thread: string; text: string; since: number
+}) {
+  const replies = calls.filter(c => c.name === 'reply')
+  // The tools exercise explicitly asks for two distinct Slack posts.
+  const expected = input.text === 'TOOLS78-DONE' ? [{ ...input, text: 'TOOLS78-FIRST', thread: null }, input] : [input]
+  requireEvidence(replies.length === expected.length, 'reply-destination-or-count-invalid')
+  return expected.map(target => {
+    const matching = replies.filter(c => {
+      const args = JSON.parse(c.arguments)
+      return args.chat_id === target.channel && (args.thread_ts ?? null) === target.thread && args.text === target.text
+    })
+    const post = verifySlackReply(records, target)
+    requireEvidence(matching.length === 1 && Date.parse(post.ts) >= matching[0].at
+      && Date.parse(post.ts) <= matching[0].resultAt, 'reply-destination-or-count-invalid')
+    return post
+  }).at(-1)
 }
 
 export function verifyToolEffects(operations: readonly any[], outputs: readonly { name: string; output: any }[], channel: string, incomingTs: string) {
@@ -229,11 +311,11 @@ export function verifyRouting(journals: Record<string, readonly any[]>, records:
 }
 
 export function verifySlackReply(records: readonly any[], input: {
-  label: string; channel: string; thread: string; text: string; since: number
+  label: string; channel: string; thread: string | null; text: string; since: number
 }) {
   const posts = records.filter(r => r.event === 'api' && r.method === 'chat.postMessage' && r.text === input.text && Date.parse(r.ts) >= input.since)
   requireEvidence(posts.length === 1 && posts[0].answer === 'ok' && posts[0].label === input.label
-    && posts[0].channel === input.channel && posts[0].thread_ts === input.thread, 'reply-destination-or-count-invalid')
+    && posts[0].channel === input.channel && (posts[0].thread_ts ?? null) === input.thread, 'reply-destination-or-count-invalid')
   return posts[0]
 }
 
@@ -368,6 +450,7 @@ export const BOT_EVIDENCE_FAILURE_REASONS = [
   'agent-switch-not-fresh',
   'allowed-probe-content-missing',
   'attributed-send-invalid',
+  'code-mode-host-unavailable',
   'completion-chain-invalid',
   'completion-input-missing',
   'completion-output-missing',
@@ -391,6 +474,7 @@ export const BOT_EVIDENCE_FAILURE_REASONS = [
   'durable-session-mismatch',
   'edit-effect-missing',
   'evidence-append-in-progress',
+  'evidence-unavailable-or-rejected',
   'exact-input-missing',
   'file-transfer-evidence-invalid',
   'fixed-parts-missing',
@@ -517,12 +601,35 @@ export const BOT_EVIDENCE_FAILURE_REASONS = [
   'usage-missing',
 ] as const
 
+export const BOT_UNKNOWN_REASON = 'evidence-unavailable-or-rejected'
+
+export const BOT_POLL_ID = /^[1-9]\d{0,9}-[1-9]\d{0,9}$/
+
+/** Only a retry in the same poll can resolve a failure. One-shot successes
+ * have nothing to clear. Never journal the assertion arguments. */
+export function recordBotAssertion(root: string, leg: string | undefined, reason: string | null, poll?: string) {
+  if (leg !== 'exit' && !BOT_LEGS.some(name => name === leg)) return
+  const prefix = poll && BOT_POLL_ID.test(poll) ? poll + '\t' : ''
+  try {
+    const fd = openSync(join(root, `bot-reasons-${leg}.log`),
+      constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o600)
+    try {
+      const stat = fstatSync(fd)
+      if (stat.isFile() && stat.nlink === 1) appendFileSync(fd, prefix + (reason === null ? 'ok' : botReasonLiteral(reason)) + '\n')
+    } finally { closeSync(fd) }
+  } catch { /* diagnostics must never change the original assertion result */ }
+}
+
+export function botReasonLiteral(value: unknown) {
+  return BOT_EVIDENCE_FAILURE_REASONS.find(reason => reason === value) ?? BOT_UNKNOWN_REASON
+}
+
 /** Return the matched constant, never arbitrary exception text or properties. */
 export function botEvidenceFailureReason(error: unknown): string {
   try {
     const message = error instanceof Error ? error.message : undefined
-    return BOT_EVIDENCE_FAILURE_REASONS.find(reason => reason === message) ?? 'evidence-unavailable-or-rejected'
-  } catch { return 'evidence-unavailable-or-rejected' }
+    return botReasonLiteral(message)
+  } catch { return BOT_UNKNOWN_REASON }
 }
 
 export type McpAccess = { kind: 'access'; at: number; line: number; session: string | null; method: string }
@@ -585,7 +692,7 @@ function mcpInitializers(events: McpLogEvent[], previous: McpLogEvent[]) {
 export function verifyMcpRecovery(input: {
   key: string; before: { server: BotServerIdentity; native: any; log: string; session: string }
   after: { server: BotServerIdentity; native: any; log: string }
-  journal: readonly any[]; seq: number; takeAt: number; completeAt: number
+  journal: readonly any[]; seq: number; turn: string; takeAt: number; completeAt: number
   native: readonly { at: number; value: any }[]; slack: readonly any[]; replyText: string
 }) {
   const { before, after, key, takeAt, completeAt } = input
@@ -623,27 +730,21 @@ export function verifyMcpRecovery(input: {
   requireEvidence(init.line > lost.line && initialized.length === 1 && initialized[0].line > init.line
     && admitted.line > initialized[0].line, 'mcp-recovery-init-order-invalid')
 
-  const native = input.native.filter(r => r.at >= takeAt && r.at <= completeAt)
-  const calls = native.filter(r => r.value.payload?.type === 'function_call' && r.value.payload.name?.endsWith('__reply'))
-  requireEvidence(calls.length === 1, 'mcp-recovery-reply-missing')
-  const call = calls[0]
-  let args: any
-  try { args = JSON.parse(call.value.payload.arguments) } catch { throw new Error('mcp-recovery-reply-missing') }
-  requireEvidence(args.chat_id === item.channel && args.thread_ts === item.ts && args.text === input.replyText, 'mcp-recovery-reply-missing')
-  try { verifyNativeTools(native, takeAt, completeAt, ['reply']) } catch { throw new Error('mcp-recovery-reply-missing') }
-  const output = native.find(r => r.value.payload?.type === 'function_call_output' && r.value.payload.call_id === call.value.payload.call_id)!
   const slack = input.slack.filter(r => Date.parse(r.ts) >= after.server.observedAt && Date.parse(r.ts) <= completeAt)
-  let post: any
-  try { post = verifySlackReply(slack, { label: key, channel: item.channel, thread: item.ts, text: input.replyText, since: call.at }) }
-  catch { throw new Error('mcp-recovery-reply-missing') }
+  let call: NativeTool, post: any
+  try {
+    const calls = verifyNativeTools(input.native, takeAt, completeAt, ['reply'], { session: after.native.session_id, turn: input.turn })
+    post = verifyReplyEffects(calls, slack, { label: key, channel: item.channel, thread: item.ts, text: input.replyText, since: takeAt })
+    call = calls[0]
+  } catch { throw new Error('mcp-recovery-reply-missing') }
   requireEvidence(!slack.some(r => r.event === 'api' && r.method === 'chat.postMessage' && r !== post
     && (r.label === key || r.thread_ts === item.ts)), 'mcp-recovery-cross-post')
   const postAt = Date.parse(post.ts)
   const request = events.filter((e): e is McpAccess => e.kind === 'access' && e.method === 'POST'
     && (e.session === old.session || e.session === admitted.session) && e.at >= call.at && e.at <= postAt).at(-1)
-  requireEvidence(request && request.session === admitted.session && request.line > admitted.line && postAt <= output.at
+  requireEvidence(request && request.session === admitted.session && request.line > admitted.line && postAt <= call.resultAt
     && !events.some(e => e.kind === 'access' && e.method === 'POST' && e.session === old.session
-      && e.line > admitted.line && e.at <= output.at), 'mcp-recovery-reply-session-invalid')
+      && e.line > admitted.line && e.at <= call.resultAt), 'mcp-recovery-reply-session-invalid')
   return { serverChanged: true, samePort: true, inputBeforeInit: true, oldSessionUsed: true,
     reinitialized: true, samePersona: true, replyOnNewSession: true }
 }

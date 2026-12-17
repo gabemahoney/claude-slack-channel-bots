@@ -5,8 +5,8 @@ import { spawnSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { join, relative } from 'node:path'
 import ts from 'typescript'
-import { BOT_EVIDENCE_FAILURE_REASONS, BOT_LEGS, botEvidenceFailureReason } from './integration/fixtures/codex-bot-records.ts'
-import { BOT_FAILURE_DIRECTORY, BOT_FAILURE_FILE_BYTES, BOT_FAILURE_TOTAL_BYTES, BOT_FAILURE_MAX_FILES, captureBotFailureEvidence } from './real-agent/bot-failure-evidence.ts'
+import { BOT_EVIDENCE_FAILURE_REASONS, BOT_LEGS, botEvidenceFailureReason, recordBotAssertion } from './integration/fixtures/codex-bot-records.ts'
+import { BOT_FAILURE_DIRECTORY, BOT_FAILURE_FILE_BYTES, BOT_FAILURE_TOTAL_BYTES, BOT_FAILURE_MAX_FILES, BOT_FAILURE_SUMMARY_ROWS, captureBotFailureEvidence } from './real-agent/bot-failure-evidence.ts'
 import { redactSlackLogText } from '../src/slack-log-redaction.ts'
 import { collectCollab, remoteDirectory } from '../scripts/sched-lanes/collab1.ts'
 import { assertExportableEvidence } from '../scripts/sched-lanes/collab1-remote.ts'
@@ -52,6 +52,7 @@ describe('closed Test 78 assertion reasons', () => {
     }
     // These two import-safe file proofs are called by the observer; the file
     // host CLI's setup failures have their own closed transport diagnostic.
+    reasons.add('evidence-unavailable-or-rejected') // shared fallback for unknown and non-assertion failures
     reasons.add('file-transfer-evidence-invalid'); reasons.add('upload-evidence-invalid')
     expect<string[]>([...BOT_EVIDENCE_FAILURE_REASONS]).toEqual([...reasons].sort())
     expect(new Set(BOT_EVIDENCE_FAILURE_REASONS).size).toBe(BOT_EVIDENCE_FAILURE_REASONS.length)
@@ -69,11 +70,19 @@ describe('closed Test 78 assertion reasons', () => {
   })
   test('the actual inner and outer CLI failure sinks use only the closed mapper', () => {
     const source = readFileSync(join(fixtures, 'codex-bot-assertions.ts'), 'utf8')
-    expect(source).toContain('FAIL: codex-bot ${proof.botEvidenceFailureReason(error)}')
+    expect(source).toContain('const reason = proof.botEvidenceFailureReason(error)')
+    expect(source).toContain('FAIL: codex-bot ${reason}')
     expect(source).toContain('FAIL: codex-bot ${botEvidenceFailureReason(error)}')
     expect(source).not.toContain('${error.message}')
+    expect(source.match(/proof\.recordBotAssertion\(.*process\.env\.BOT_DIAGNOSTIC_POLL\)/g)).toHaveLength(2)
   })
 })
+
+const jsonLines = (rows: unknown[]) => rows.map(row => JSON.stringify(row) + '\n').join('')
+const sessionHeader = { type: 'session_meta', payload: { id: 'own-session' } }
+const response = (payload: object) => ({ type: 'response_item', payload })
+const call = (id: string, name: string) => response({ type: 'function_call', name, call_id: id, arguments: LEAK_SENTINEL })
+const toolOutput = (id: string, value: unknown) => response({ type: 'function_call_output', call_id: id, output: JSON.stringify(value) })
 
 function setup() {
   const root = scratch(), stateDir = join(root, 'state-main'), bot = join(root, 'codex-bot')
@@ -83,10 +92,19 @@ function setup() {
   writeFileSync(join(stateDir, 'server.log'), 'server waiting\n')
   writeFileSync(shimLog, 'get cscb_codex78\n')
   writeFileSync(join(bot, 'bindings.json'), JSON.stringify([{ instance: 'cscb_codex78', session: 'old', path: '/private/sessions/old.jsonl' }]))
+  const home = join(root, 'home'), sessions = join(home, '.codex/sessions'), stub = join(root, 'real-slack-stub')
+  mkdirSync(sessions, { recursive: true })
+  mkdirSync(stub)
+  const rollout = join(sessions, 'rollout.jsonl'), slack = join(stub, 'record.jsonl'), reasons = join(root, 'bot-reasons-switch-codex.log')
+  writeFileSync(rollout, jsonLines([sessionHeader, call('private', 'mcp__slack-channel-router__reply'),
+    toolOutput('private', { content: [{ text: LEAK_SENTINEL }] })]))
+  writeFileSync(slack, jsonLines([{ event: 'api', method: 'chat.postMessage', answer: 'ok', channel: 'C0CODEX78',
+    thread_ts: '1700000000.000001', text: LEAK_SENTINEL }]))
+  writeFileSync(reasons, 'ad-not-ready\nagent-switch-not-fresh\nswitch-queued-input-lost\n')
   const calls: string[] = []
-  return { root, stateDir, bot, runDir, shard, output, shimLog, calls,
-    options: { root, directory: join(output, 'switch-codex'), stateDir, shimLog, redact: redactSlackLogText,
-      row: async (id: string) => { calls.push(id); return JSON.stringify({ instance_id: id, state: 'waiting', session_id: 'new', jsonl_path: '/private/sessions/new.jsonl' }) } } }
+  return { root, stateDir, bot, runDir, shard, output, shimLog, calls, rollout, slack, reasons,
+    options: { root, home, directory: join(output, 'switch-codex'), stateDir, shimLog, redact: redactSlackLogText,
+      row: async (id: string) => { calls.push(id); return JSON.stringify({ instance_id: id, state: 'waiting', agent: 'codex', session_id: 'own-session', jsonl_path: rollout }) } } }
 }
 function tree(root: string): Record<string, string> {
   const output: Record<string, string> = {}
@@ -119,6 +137,212 @@ describe('private bounded failure snapshots', () => {
     expect(existsSync(output)).toBe(false)
     assertNoLeak({ stdout: child.stdout, stderr: child.stderr })
   })
+  test('mixed files leg retains the failed upload reason after a successful download', async () => {
+    const f = setup(), directory = join(f.output, 'files')
+    // Run the real aggregation and leg labelling. Only the assertion outcomes
+    // are synthetic. Each child writes through the same private journal.
+    const observer = join(f.root, 'observer.ts')
+    writeFileSync(observer, `import { recordBotAssertion } from ${JSON.stringify(join(fixtures, 'codex-bot-records.ts'))}
+const failed = process.argv[2] === 'upload'
+recordBotAssertion(import.meta.dir, process.env.BOT_DIAGNOSTIC_LEG, failed ? 'upload-evidence-invalid' : null, process.env.BOT_DIAGNOSTIC_POLL)
+process.exitCode = failed ? 1 : 0
+`)
+    const child = spawnSync('bash', ['-c', `set -euo pipefail
+BOT_ASSERT="$1" BOT_CURRENT_LEG=files
+${shell.match(/^bot_assert\(\) .*$/m)![0]}
+${declaration('bot_files')}
+bot_upload() { bot_assert upload; }
+bot_download() { bot_assert files; }
+bot_files
+`, 'mixed', observer], { env: hostSafeChildEnv(f.root, { tools: ['bash', 'bun'] }), encoding: 'utf8', timeout: 5000 })
+    assertNoLeak({ stdout: child.stdout, stderr: child.stderr, error: child.error })
+    expect(child.status).toBe(1)
+    expect(child.stderr).toBe('')
+    expect(child.stdout).toBe('recorded: codex-bot files upload_exit=1 download_exit=0\n')
+    await captureBotFailureEvidence({ ...f.options, directory }, {})
+    const kept = tree(directory)
+    assertNoLeak(kept)
+    expect(JSON.parse(kept['reasons.json'])).toEqual({ reason: 'upload-evidence-invalid', recent: ['upload-evidence-invalid'] })
+  })
+  test('a shell failure after a one-shot success has a complete journal but no assertion failure', async () => {
+    const f = setup(), directory = join(f.output, 'files')
+    recordBotAssertion(f.root, 'files', null)
+    const result = await captureBotFailureEvidence({ ...f.options, directory }, {})
+    const kept = tree(directory)
+    assertNoLeak(kept)
+    expect(result.incomplete).toBe(false)
+    expect(JSON.parse(kept['reasons.json'])).toEqual({ reason: 'evidence-unavailable-or-rejected', recent: [] })
+  })
+  test('a recovered poll reveals an earlier failure even after other checks succeed', async () => {
+    const f = setup(), directory = join(f.output, 'files')
+    recordBotAssertion(f.root, 'files', 'ad-not-ready', '11-1')
+    recordBotAssertion(f.root, 'files', 'ad-not-waiting', '12-1')
+    recordBotAssertion(f.root, 'files', null, '12-1')
+    recordBotAssertion(f.root, 'files', null, '11-2')
+    recordBotAssertion(f.root, 'files', null)
+    await captureBotFailureEvidence({ ...f.options, directory }, {})
+    const kept = tree(directory)
+    assertNoLeak(kept)
+    expect(JSON.parse(kept['reasons.json'])).toEqual({ reason: 'ad-not-ready', recent: ['ad-not-ready', 'ad-not-waiting'] })
+  })
+  test('recovered polls, hostile failures and sibling legs cannot supply the active reason', async () => {
+    const f = setup()
+    recordBotAssertion(f.root, 'n3', 'durable-session-mismatch', '21-1')
+    recordBotAssertion(f.root, 'n3', null, '21-1')
+    recordBotAssertion(f.root, 'files', LEAK_SENTINEL, '21-1\n' + LEAK_SENTINEL)
+    recordBotAssertion(f.root, '../escape', 'ad-not-ready')
+    expect(lstatSync(join(f.root, 'bot-reasons-n3.log')).mode & 0o777).toBe(0o600)
+    expect(readFileSync(join(f.root, 'bot-reasons-files.log'), 'utf8')).toBe('evidence-unavailable-or-rejected\n')
+    const directory = join(f.output, 'n3')
+    await captureBotFailureEvidence({ ...f.options, directory }, {})
+    const kept = tree(directory)
+    expect(JSON.parse(kept['reasons.json'])).toEqual({ reason: 'evidence-unavailable-or-rejected', recent: ['durable-session-mismatch'] })
+    assertNoLeak(kept)
+  })
+  test('only the failed leg contributes its last five distinct reviewed reasons', async () => {
+    const f = setup()
+    writeFileSync(join(f.root, 'bot-reasons-n3.log'), 'native-not-idle\n')
+    writeFileSync(f.reasons, ['ad-not-ready', 'ad-not-waiting', 'agent-switch-not-fresh', 'completion-chain-invalid',
+      'completion-input-missing', 'ad-not-waiting', LEAK_SENTINEL, 'switch-queued-input-lost', 'switch-queued-input-lost',
+      'partial-' + LEAK_SENTINEL].join('\n'))
+    await captureBotFailureEvidence(f.options, {})
+    const kept = tree(f.options.directory)
+    assertNoLeak(kept)
+    expect(JSON.parse(kept['reasons.json'])).toEqual({ reason: 'switch-queued-input-lost',
+      recent: ['completion-chain-invalid', 'completion-input-missing', 'ad-not-waiting', 'evidence-unavailable-or-rejected', 'switch-queued-input-lost'] })
+    const next = join(f.output, 'files')
+    await captureBotFailureEvidence({ ...f.options, directory: next }, {})
+    expect(JSON.parse(tree(next)['reasons.json'])).toEqual({ reason: 'evidence-unavailable-or-rejected', recent: [] })
+  })
+  test('only complete stub API rows contribute destinations, result and byte count', async () => {
+    const f = setup()
+    writeFileSync(f.slack, jsonLines([
+      { event: 'push', method: 'chat.postMessage', text: LEAK_SENTINEL },
+      { event: 'api', method: 'chat.update', channel: 'D0CODEX78', answer: 'invalid_auth', text: '🔒', blocks: [LEAK_SENTINEL] },
+      { event: 'api', method: LEAK_SENTINEL, channel: LEAK_SENTINEL, thread_ts: LEAK_SENTINEL, answer: LEAK_SENTINEL },
+    ]) + '{"event":"api","text":"' + LEAK_SENTINEL)
+    const result = await captureBotFailureEvidence(f.options, {})
+    const kept = tree(f.options.directory)
+    assertNoLeak({ result, kept })
+    expect(result.incomplete).toBe(true)
+    expect(JSON.parse(kept['slack-api.json'])).toEqual([
+      { method: 'chat.update', channel: 'D0CODEX78', thread_ts: null, result: 'error', textBytes: 4 },
+      { method: 'unknown', channel: null, thread_ts: null, result: 'error', textBytes: null },
+    ])
+  })
+  test('a byte cap inside multibyte Slack text preserves the next complete API row', async () => {
+    const f = setup(), last = readFileSync(f.slack, 'utf8')
+    const suffix = '"}\n' + last
+    writeFileSync(f.slack, '{"text":"🔒' + 'x'.repeat(BOT_FAILURE_FILE_BYTES - Buffer.byteLength(suffix) - 1) + suffix)
+    const result = await captureBotFailureEvidence(f.options, {})
+    const kept = tree(f.options.directory)
+    expect(result.incomplete).toBe(true)
+    expect(JSON.parse(kept['slack-api.json'])).toHaveLength(1)
+    assertNoLeak({ result, kept })
+  })
+  test('native outcomes and decisions join by call ID without exporting IDs, arguments, results or prose', async () => {
+    const f = setup()
+    writeFileSync(f.rollout, jsonLines([sessionHeader,
+      response({ type: 'message', role: 'assistant', content: [{ text: LEAK_SENTINEL }] }),
+      call(LEAK_SENTINEL, 'mcp__slack-channel-router__reply'), call('b', 'exec_command'),
+      { type: 'event_msg', payload: { type: 'approval_decision', call_id: 'b', decision: 'deny', reason: LEAK_SENTINEL } },
+      response({ type: 'function_call_output', call_id: 'b', output: 'rejected by user ' + LEAK_SENTINEL }),
+      toolOutput(LEAK_SENTINEL, { isError: true, content: [{ text: LEAK_SENTINEL }] }),
+      response({ type: 'function_call', name: 'exec_command', approval: 'approved', call_id: 'c', arguments: LEAK_SENTINEL }),
+      { type: 'event_msg', payload: { type: 'exec_command_end', call_id: 'c', exit_code: 0, stdout: LEAK_SENTINEL } },
+      call('d', 'mcp__' + LEAK_SENTINEL + '__reply'), toolOutput('d', { private: LEAK_SENTINEL }), call('e', LEAK_SENTINEL),
+    ]))
+    await captureBotFailureEvidence(f.options, {})
+    const kept = tree(f.options.directory)
+    assertNoLeak(kept)
+    expect(JSON.parse(kept['codex-tools.json'])).toEqual([
+      { tool: 'mcp__slack-channel-router__reply', approval: 'unknown', outcome: 'error' },
+      { tool: 'exec_command', approval: 'deny', outcome: 'error' },
+      { tool: 'exec_command', approval: 'allow', outcome: 'ok' },
+      { tool: 'unknown', approval: 'unknown', outcome: 'unknown' },
+      { tool: 'unknown', approval: 'unknown', outcome: 'missing' },
+    ])
+  })
+  test('MCP lifecycle events join native calls once and withhold untrusted server names and errors', async () => {
+    const f = setup()
+    const event = (type: string, id: string, server: string, result?: object) => ({ type: 'event_msg',
+      payload: { type, call_id: id, invocation: { server, tool: 'reply', arguments: LEAK_SENTINEL }, result } })
+    writeFileSync(f.rollout, jsonLines([sessionHeader,
+      event('mcp_tool_call_begin', 'a', 'slack-channel-router'), call('a', 'mcp__slack-channel-router__reply'),
+      event('mcp_tool_call_end', 'a', 'slack-channel-router', { Ok: { content: [{ text: LEAK_SENTINEL }] } }),
+      event('mcp_tool_call_end', 'b', LEAK_SENTINEL, { Err: LEAK_SENTINEL }),
+    ]))
+    await captureBotFailureEvidence(f.options, {})
+    const kept = tree(f.options.directory)
+    assertNoLeak(kept)
+    expect(JSON.parse(kept['codex-tools.json'])).toEqual([
+      { tool: 'mcp__slack-channel-router__reply', approval: 'unknown', outcome: 'ok' },
+      { tool: 'unknown', approval: 'unknown', outcome: 'error' },
+    ])
+  })
+  test('Code Mode and namespaced MCP calls keep only reviewed names and structured outcomes', async () => {
+    // openai/codex 6ff1e1ca codex-rs/core/tests/suite/rmcp_client.rs:1142-1150,
+    // codex-mcp/src/mcp/mod.rs:600-616, protocol/src/items.rs:454-506 and core/src/mcp_tool_call.rs:1060-1104.
+    const f = setup()
+    const completed = (id: string, status: string) => ({ type: 'event_msg', payload: { type: 'item_completed',
+      item: { type: 'McpToolCall', id, server: 'slack-channel-router', tool: 'reply', status,
+        arguments: { text: LEAK_SENTINEL }, result: { content: [{ type: 'text', text: LEAK_SENTINEL }] } } } })
+    writeFileSync(f.rollout, jsonLines([sessionHeader,
+      response({ type: 'custom_tool_call', name: 'exec', call_id: 'outer', input: LEAK_SENTINEL }),
+      completed('nested', 'failed'), response({ type: 'custom_tool_call_output', call_id: 'outer', output: LEAK_SENTINEL }),
+      response({ type: 'function_call', namespace: 'mcp__slack_channel_router', name: 'reply', call_id: 'direct' }),
+      completed('direct', 'completed'),
+    ]))
+    await captureBotFailureEvidence(f.options, {})
+    const kept = tree(f.options.directory)
+    assertNoLeak(kept)
+    expect(JSON.parse(kept['codex-tools.json'])).toEqual([
+      { tool: 'exec', approval: 'unknown', outcome: 'unknown' },
+      { tool: 'mcp__slack-channel-router__reply', approval: 'unknown', outcome: 'error' },
+      { tool: 'mcp__slack-channel-router__reply', approval: 'unknown', outcome: 'ok' },
+    ])
+  })
+  test('a stub switch uses only the previously bound Codex session and distinguishes no calls from missing data', async () => {
+    const f = setup()
+    writeFileSync(join(f.bot, 'bindings.json'), JSON.stringify([{ instance: 'cscb_codex78', session: 'own-session', path: f.rollout }]))
+    writeFileSync(f.rollout, jsonLines([sessionHeader]))
+    await captureBotFailureEvidence({ ...f.options, row: async id => JSON.stringify({ instance_id: id, agent: 'claude' }) }, {})
+    const kept = tree(f.options.directory)
+    expect(JSON.parse(kept['codex-tools.json'])).toEqual([])
+    assertNoLeak(kept)
+  })
+  test.each(['wrong-session', 'hard-link', 'alias', 'foreign-path'])('unsafe rollout %s and linked Slack records fail closed', async mode => {
+    const f = setup()
+    const alt = join(f.root, 'foreign.jsonl')
+    writeFileSync(alt, jsonLines([sessionHeader, call('x', 'reply')]))
+    if (mode === 'wrong-session') writeFileSync(f.rollout, jsonLines([{ type: 'session_meta', payload: { id: LEAK_SENTINEL } }]))
+    if (mode === 'hard-link') linkSync(f.rollout, join(f.root, 'alias'))
+    if (mode === 'alias') { rmSync(f.rollout); symlinkSync(alt, f.rollout) }
+    linkSync(f.slack, join(f.root, 'linked-stub'))
+    const result = await captureBotFailureEvidence({ ...f.options, row: async id => JSON.stringify({
+      instance_id: id, agent: 'codex', session_id: 'own-session', jsonl_path: mode === 'foreign-path' ? alt : f.rollout,
+    }) }, {})
+    const kept = tree(f.options.directory)
+    expect(result.incomplete).toBe(true)
+    for (const file of ['slack-api.json', 'codex-tools.json']) expect(JSON.parse(kept[file])).toEqual({ unavailable: true })
+    assertNoLeak({ result, kept })
+  })
+  test('both projections retain bounded recent rows', async () => {
+    const f = setup()
+    expect(BOT_FAILURE_SUMMARY_ROWS).toBe(512)
+    const indexes = Array.from({ length: BOT_FAILURE_SUMMARY_ROWS + 1 }, (_, i) => i)
+    writeFileSync(f.slack, jsonLines(indexes.map(i => ({ event: 'api', method: 'chat.postMessage', text: 'a'.repeat(i), answer: 'ok' }))))
+    writeFileSync(f.rollout, jsonLines([sessionHeader, ...indexes.map(i => call(String(i), i ? 'reply' : 'edit_message'))]))
+    const result = await captureBotFailureEvidence(f.options, {})
+    const kept = tree(f.options.directory)
+    expect(result.incomplete).toBe(true)
+    const slack = JSON.parse(kept['slack-api.json']), tools = JSON.parse(kept['codex-tools.json'])
+    expect(slack).toHaveLength(BOT_FAILURE_SUMMARY_ROWS)
+    expect(slack[0].textBytes).toBe(1)
+    expect(tools).toHaveLength(BOT_FAILURE_SUMMARY_ROWS)
+    expect(tools[0].tool).toBe('reply')
+    assertNoLeak({ result, kept })
+  })
   test('both AD rows, Bot bindings, logs and credential-masked copies survive', async () => {
     const f = setup(), token = fakeToken(BOT_TOKEN_PREFIX), opaque = fakeToken(''), key = 'PRIVATE-KEY-BYTES'
     writeFileSync(join(f.stateDir, 'server.log'), `before\n${token}\nafter\n`)
@@ -129,7 +353,7 @@ describe('private bounded failure snapshots', () => {
     writeFileSync(join(f.bot, 'files/server.pem'), key)
     writeFileSync(join(f.bot, 'auth.json'), key)
     const result = await captureBotFailureEvidence({ ...f.options, row: async id => JSON.stringify({
-      instance_id: id, state: 'working', session_id: 'own-session', request_token: opaque, text: token,
+      instance_id: id, state: 'working', agent: 'codex', session_id: 'own-session', jsonl_path: f.rollout, request_token: opaque, text: token,
     }) }, { PRIVATE_SECRET: opaque })
     const kept = tree(f.options.directory)
     expect(result.incomplete).toBe(false)
@@ -207,7 +431,80 @@ describe('private bounded failure snapshots', () => {
     expect(ownership(f, 'test-41-fmk-real-codex.sh').length).toBeGreaterThan(0)
     symlinkSync(f.shimLog, join(f.options.directory, 'unsafe'))
     expect(ownership(f).length).toBeGreaterThan(0)
+    expect(() => assertExportableEvidence(f.output)).toThrow('credential path refused in evidence')
   })
+})
+
+test('the assertion process sees only its own leg, including in nested subshells', () => {
+  const root = scratch()
+  const child = spawnSync('bash', ['-c', `set -euo pipefail
+BOT_ASSERT=observer
+${shell.match(/^bot_assert\(\) .*$/m)![0]}
+${declaration('bot_leg')}
+bun() { echo "$BOT_DIAGNOSTIC_LEG $2"; }
+bot_retain_failure() { :; }
+failed() { ( bot_assert reply ); return 7; }
+bot_leg delivery-strict failed
+bot_leg n3 failed
+bot_assert final
+`], { env: hostSafeChildEnv(root, { tools: ['bash'] }), encoding: 'utf8', timeout: 3000 })
+  expect(child.status).toBe(0)
+  expect(child.stdout).toBe('delivery-strict reply\nexit leg\nn3 reply\nexit leg\nexit final\n')
+  assertNoLeak({ stdout: child.stdout, stderr: child.stderr })
+})
+
+test('retries share an ID only within one wait, including sibling file checks', () => {
+  const root = scratch()
+  const child = spawnSync('bash', ['-c', `set -euo pipefail
+BOT_ASSERT=observer
+${shell.slice(shell.indexOf('BOT_POLL_SEQUENCE=0'), shell.indexOf('bot_ad()'))}
+wait_until() { shift 2; "$@" || "$@"; }
+bun() {
+    if [[ "$2" == once ]]; then [[ -z "$BOT_DIAGNOSTIC_POLL" ]]; return; fi
+    [[ "$BOT_DIAGNOSTIC_POLL" =~ ^[1-9][0-9]*-[1-9][0-9]*$ ]] || exit 2
+    if [[ -z "$attempt" ]]; then attempt="$BOT_DIAGNOSTIC_POLL"; return 1; fi
+    [[ "$attempt" == "$BOT_DIAGNOSTIC_POLL" ]] || exit 3
+    attempt=
+    printf '%s\\n' "$BOT_DIAGNOSTIC_POLL" >> "$journal"
+}
+journal="$1" attempt=
+( bot_wait ready; bot_wait ready; bot_assert once )
+( bot_wait ready )
+`, 'polls', join(root, 'polls')], { env: hostSafeChildEnv(root, { tools: ['bash'] }), encoding: 'utf8', timeout: 3000 })
+  assertNoLeak([child.stdout, child.stderr])
+  expect(child.status).toBe(0)
+  expect(new Set(readFileSync(join(root, 'polls'), 'utf8').trim().split('\n')).size).toBe(3)
+})
+
+test('configuration checks preserve the append-mode script log across legs', () => {
+  const root = scratch(), log = join(root, 'script.log')
+  const scenario = readFileSync(join(import.meta.dir, 'integration/lib/scenario.sh'), 'utf8')
+  const check = scenario.match(/^configuration_record_matches\(\) \{[\s\S]*?^\}/m)![0]
+  // Exercise the real printer sink with the successful check's empty value.
+  const printer = readFileSync(join(fixtures, 'fmk-texts.ts'), 'utf8')
+  const sink = printer.match(/^  await Bun\.write\(Bun.stdout, value\)$/m)![0]
+  writeFileSync(join(root, 'fmk-texts.ts'), `const value = '';\n${sink}\n`)
+  const child = spawnSync('bash', ['-c', `set -euo pipefail
+SCENARIO_FIXTURES="$HOME" SLACK_STATE_DIR="$HOME" BOT_DIR="$HOME"
+${declaration('bot_apply')}
+${declaration('bot_no_reminder')}
+${check}
+require_ci_image() { :; }
+jq() { :; }
+mv() { :; }
+wait_for_file() { :; }
+wait_until() { shift 2; "$@"; }
+bot_wait() { exit 0; }
+{
+  echo delivery-strict
+  bot_apply .
+  echo reminder
+  bot_no_reminder
+} >> "$HOME/script.log" 2>&1
+`], { env: hostSafeChildEnv(root), encoding: 'utf8', timeout: 5000 })
+  expect(child.status).toBe(0)
+  expect(readFileSync(log, 'utf8')).toBe('delivery-strict\nreminder\n')
+  assertNoLeak({ stdout: child.stdout, stderr: child.stderr })
 })
 
 test('leg failures retain before recording the failed leg; retention failure cannot mask it', () => {
@@ -335,6 +632,9 @@ test('collab1 failed-run manifest hashes and transfers all retained snapshot fil
   writeFileSync(join(f.bot, 'nested/deeper/auth.json/credential.txt'), token)
   expect(() => assertExportableEvidence(f.bot)).toThrow('credential path refused in evidence')
   await captureBotFailureEvidence(f.options, {})
+  const scriptLog = 'test-78-fmk-real-codex-bot.sh.log'
+  const fullLog = 'native identity\n' + 'FAIL: codex-bot ad-not-ready\n'.repeat(3000) + 'recorded: codex-bot n3 FAIL\n'
+  writeFileSync(join(f.shard, scriptLog), fullLog)
   const remoteEvidence = join(f.root, 'remote-evidence'), output = join(f.root, 'collected')
   mkdirSync(remoteEvidence)
   cpSync(f.runDir, join(remoteEvidence, 'lane'), { recursive: true })
@@ -357,10 +657,16 @@ test('collab1 failed-run manifest hashes and transfers all retained snapshot fil
   expect(calls.filter(call => call[0] === 'scp')).toHaveLength(1)
   const destination = join(output, 'collab1/evidence')
   expect(treeDigest(destination)).toBe(manifest.exportHash)
+  expect(readFileSync(join(destination, 'lane/shard-1', scriptLog), 'utf8')).toBe(fullLog)
   const kept = join(destination, 'lane/shard-1', BOT_FAILURE_DIRECTORY, 'switch-codex')
   const retained = tree(kept)
   expect(retained).toEqual(tree(f.options.directory))
   expect(retained['codex-bot/bindings.json']).toBeDefined()
+  expect(JSON.parse(retained['reasons.json'])).toEqual({ reason: 'switch-queued-input-lost',
+    recent: ['ad-not-ready', 'agent-switch-not-fresh', 'switch-queued-input-lost'] })
+  expect(JSON.parse(retained['slack-api.json'])).toEqual([{ method: 'chat.postMessage', channel: 'C0CODEX78',
+    thread_ts: '1700000000.000001', result: 'ok', textBytes: Buffer.byteLength(LEAK_SENTINEL) }])
+  expect(JSON.parse(retained['codex-tools.json'])).toEqual([{ tool: 'mcp__slack-channel-router__reply', approval: 'unknown', outcome: 'ok' }])
   expect(retained['server.log']).toBe('server waiting\n')
   expect(retained['agent-director-shim.log']).toBe('get cscb_codex78\n')
   for (const id of ['cscb_codex78', 'cscb_peer78']) expect(JSON.parse(retained[`ad-${id}.json`]).instance_id).toBe(id)

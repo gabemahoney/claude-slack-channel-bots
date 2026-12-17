@@ -6,7 +6,7 @@ cache as a separate image and don't get invalidated on every CSCB source edit.
 
 ## Images
 
-- **`cscb-ci-base:v16`** (built from `docker/Dockerfile.test.base`) — slow base
+- **`cscb-ci-base:v17`** (built from `docker/Dockerfile.test.base`) — slow base
   layers (apt deps incl. tmux, bun, nodejs, cozempic, agent-director and native
   Claude/Codex versions). Built lazily once per host. No checkout source
   inside; published CSCB tarballs are fixtures. From the repo build context
@@ -15,7 +15,7 @@ cache as a separate image and don't get invalidated on every CSCB source edit.
   `docker/install-real-codex.sh`, and no `package.json`. What it holds is in
   [What the base holds](#what-the-base-holds).
 - **The run's test image** (built from `docker/Dockerfile.test`,
-  `FROM cscb-ci-base:v16`) — adds `docker/entrypoint.sh`, `tests/`,
+  `FROM cscb-ci-base:v17`) — adds `docker/entrypoint.sh`, `tests/`,
   `testplans/`, the `testuser` account, and the `ENTRYPOINT`. It also copies
   the current tree's `docker/ad-client-check.sh` with mode `0755` over
   `/opt/agent-director/check/ad-client-check.sh`, refreshing the checker even
@@ -24,7 +24,7 @@ cache as a separate image and don't get invalidated on every CSCB source edit.
   tags it only `cscb-ci-run:<RUN_ID>-<PID>-test`, and removes it at the run's
   end (see [The run's images and tags](#the-runs-images-and-tags)). The build
   should complete in under 10 s on a warm base.
-- **`cscb-ci-live:v2`** (built from `docker/Dockerfile.live`, `FROM cscb-ci-base:v16`)
+- **`cscb-ci-live:v2`** (built from `docker/Dockerfile.live`, `FROM cscb-ci-base:v17`)
   — the `/ci-live` image (see [/ci-live](#ci-live-the-live-slack-acceptance-run)
   below). It adds Claude Code at a pinned version with auto-update off, the
   agent-director binary the runner stages, checked against the base's
@@ -38,12 +38,12 @@ cache as a separate image and don't get invalidated on every CSCB source edit.
   Built on every `/ci-live` run.
 
 - **The candidate test image** (`docker/Dockerfile.test.candidate`,
-  `FROM cscb-ci-base:v16`) — the explicit `/ci --ad-candidate-dist` overlay.
+  `FROM cscb-ci-base:v17`) — the explicit `/ci --ad-candidate-dist` overlay.
   Its base passes the same pinned-release/provenance gate before the candidate
   is installed; its verdict remains selective and cannot satisfy a release gate.
 
 - **The heavy run's image** (`docker/Dockerfile.real-agent`,
-  `FROM cscb-ci-base:v16`) — a self-contained packed `package.tgz`, tests and
+  `FROM cscb-ci-base:v17`) — a self-contained packed `package.tgz`, tests and
   `docker/real-agent-job.sh` and `docker/real-agent-codex-job.sh`, tagged `cscb-real-agent:<run-id>` and removed
   by `scripts/real-agent-matrix.ts`. Jobs select native Claude through
   agent-director, install runtime latest inside the container when needed,
@@ -200,13 +200,19 @@ Every path is readable by every user, `testuser` included, except the global cli
 | `/opt/agent-director-0.10.0/agent-director-0.10.0.tgz` | The published agent-director 0.10.0 client, from npm |
 | `/opt/claude-slack-channel-bots-0.10.0/claude-slack-channel-bots-0.10.0.tgz` | The published pre-persona claude-slack-channel-bots 0.10.0 package, from npm |
 | `/opt/claude-code/2.1.280/claude`, `/opt/claude-code/2.1.296/claude` | Native Linux x64 Claude programs, off PATH; manifests supply SHA-256 checks, and each `--version` must match. `DISABLE_AUTOUPDATER=1` is set in the base |
-| `/opt/codex/0.166.0/codex` | Native ELF from the Codex platform npm package, off PATH; build verifies ELF type and requires `codex-cli 0.166.0`. Selected explicitly by the isolated D1 gate and local heavy harness |
+| `/opt/codex/0.166.0/` | Full `x86_64-unknown-linux-musl` vendor tree from the Codex platform npm package, including `bin/codex`, `bin/codex-code-mode-host`, `codex-resources/bwrap` and `codex-path/rg`. The stable entry point `/opt/codex/0.166.0/codex` links to `bin/codex` so the CLI can find its sibling host. |
 | `/opt/cscb-ci/install-real-agents.sh`, `/opt/cscb-ci/install-real-codex.sh` | Marked-image-only native installers; the Claude installer also supports the heavy job's resolved latest |
 | `/opt/claude-slack-channel-bots-0.18.0/claude-slack-channel-bots-0.18.0.tgz` and `release.json` | Published downgrade fixture, separate from the retained 0.10.0 fixture. Publication: `2026-10-21T08:49:18.397Z`; SHA-256: `16d102793cc62395b771c431078b4124267b3d11cb8b56e84c48e8910d096b62`. Build checks the hash/version; record includes registry provenance |
 | `/opt/cscb-ci/ubuntu-apt-install.sh` | Shared bounded Ubuntu apt build helper (`docker/ubuntu-apt-install.sh`); see [bounds and interface](#bounded-ubuntu-apt-builds) |
 | `/etc/cscb-ci-image` | The image marker (see [Image marker](#image-marker)) |
 
-It also installs `sqlite3` (the harness's store reads and edits) and `file`
+The base installer requires both Codex binaries to be regular executable ELF
+files and checks for `codex-cli 0.166.0`. The test, candidate, heavy and live
+image builds each check that the host is executable, even on a cached base.
+Models restricted to Code Mode need the host to call MCP tools such as
+`reply` in [Test 78](../tests/README.md#serving-codex-bot-test-78).
+
+The base also installs `sqlite3` (the harness's store reads and edits) and `file`
 (the install script's pre-flight) with apt. Native agent directories stay off
 PATH. Ordinary scenarios retain their stub
 `claude`; real scenarios select `[launch].claude_path` explicitly and check
@@ -350,7 +356,7 @@ git -C "$CSCB_AD_SRC_DIR" show "v$AD_VERSION:skills/install-agent-director/insta
 GH_TOKEN="$(gh auth token)" docker build --network=host \
   --secret id=gh_token,env=GH_TOKEN --progress=quiet \
   --build-context agent-director-install="$AD_INSTALL_CTX" \
-  -f docker/Dockerfile.test.base -t cscb-ci-base:v16 .
+  -f docker/Dockerfile.test.base -t cscb-ci-base:v17 .
 rm -rf "$AD_INSTALL_CTX"
 ```
 
@@ -369,8 +375,10 @@ rm -rf "$AD_INSTALL_CTX"
   `ERROR: the gh_token build secret is required`. `--progress=quiet` hides
   that message, and every other check's `ERROR:` line: rerun with
   `--progress=plain` to see which step failed and why.
-- **Check an image by counts only**, never by printing its history:
-  `docker history --no-trunc cscb-ci-base:v16 | grep -c GH_TOKEN=` prints `0`.
+- **Check for build secrets by count only.** The inspection wrapper does
+  not support `docker history`, so agents must skip this operator-only check.
+  For `cscb-ci-base:v17`, require a successful read of the full history and
+  zero matches for `GH_TOKEN=` without displaying or logging the history.
 - **Earlier tags are retired.** Nothing names `v4` or an earlier tag. Tags
   before `v4` took the token as a build-arg, so their image history held its
   value, as did every image built on them; they are removed from the hosts
@@ -545,7 +553,11 @@ relays the diagnostic verbatim and leaves recovery to the operator.
 
 ## When to bump the base image version
 
-Bump `cscb-ci-base`'s version tag (next, `v16` → `v17`) whenever you change
+On `main`, b.o7f used `cscb-ci-base:v16` for Codex `0.159.2`. To keep those
+cached images distinct, b.ptr uses `cscb-ci-base:v17` for Codex `0.166.0`
+with the [full vendor tree and host check](#what-the-base-holds).
+
+Bump `cscb-ci-base`'s version tag (next, `v17` → `v18`) whenever you change
 `docker/Dockerfile.test.base`, its pins included: the release's
 `AD_VERSION`, `AD_COMMIT`, `AD_SHA256`, `AD_ADMIN_SHA256`,
 `AD_INSTALL_SH_SHA256`, independent `AD_CLIENT_VERSION` and
@@ -570,17 +582,21 @@ every place that names it:
 1. The `FROM` lines in `docker/Dockerfile.test` and `docker/Dockerfile.test.candidate`.
 2. The `BASE_TAG` variable in `scripts/ci-base-build.sh`, the base-build
    step, and the tag wherever `.claude/skills/ci/SKILL.md` names it.
-3. The `FROM` lines in `docker/Dockerfile.live` and `docker/Dockerfile.real-agent`, and the base inspection tag in `scripts/real-agent-matrix.ts`.
+3. The `FROM` lines in `docker/Dockerfile.live` and `docker/Dockerfile.real-agent`,
+   the stale-base error in `docker/Dockerfile.live` and its copy in
+   [The live image's agent-director](#the-live-images-agent-director),
+   and the base inspection tag in `scripts/real-agent-matrix.ts`.
 4. `BASE_IMAGE` in `ci-live/lib/docker.ts`.
 5. The tag in `.claude/skills/ci-live/SKILL.md` (twice) and in
    `ci-live/README.md`'s "Where you start".
 6. The header comment and example build command in `docker/Dockerfile.test.base`.
-7. This file: the image list above, the hand build command, the
-   `docker history` check, the commands under the two "Verifying" sections
-   below, and the tags the sweep never touches under
-   [/ci: the sharded run](#ci-the-sharded-run).
-8. Active commands in `tests/README.md`, `CONTRIBUTING.md`, `docs/testing-guide.md` and test
-   expectations. Preserve historical provenance captures and intentional
+7. This guide's image list, manual build command, count-only secret check,
+   both cache checks, [sweep exclusions](#the-admission-lock-reservations-and-the-sweep) and
+   [live prerequisites](#ci-live-the-live-slack-acceptance-run).
+8. Current references in `tests/README.md`, `CONTRIBUTING.md`,
+   `docs/testing-guide.md`, test expectations and the development notes
+   under [Unreleased](../CHANGELOG.md#unreleased). Preserve the version
+   history here and in the changelog, provenance captures and intentional
    stale-base negative controls.
 
 The source audit in `tests/ci-live-docker.test.ts` fails when a tag in
@@ -631,7 +647,7 @@ the pin revision. A live-only pin change leaves `cscb-ci-base`'s tag alone.
 To simulate a fresh host, remove the base tag by its name, and nothing else:
 
 ```sh
-docker rmi cscb-ci-base:v16
+docker rmi cscb-ci-base:v17
 /ci   # with CSCB_AD_SRC_DIR set; or run the hand build above
 ```
 
@@ -643,10 +659,13 @@ build comes near it, raise an issue.
 
 ## Verifying warm-cache parity
 
-After a `/ci` run, confirm the base layers are intact:
+After a `/ci` run, record the base image ID. Run this command again after
+the test image build below and compare the IDs. If either inspection fails,
+stop the check and follow [Safe Docker inspection](../docs/testing-guide.md#safe-docker-inspection)
+without a raw fallback.
 
 ```sh
-docker history cscb-ci-base:v16
+bun scripts/safe-docker-inspect.ts docker image inspect --format '{{.Id}}' cscb-ci-base:v17
 ```
 
 Then edit a comment in (e.g.) `tests/integration/test-1-install-startup.sh`
@@ -658,10 +677,11 @@ WARM_TAG="cscb-ci-warm:$(date +%s)"
 docker build -f docker/Dockerfile.test -t "$WARM_TAG" .
 ```
 
-This should complete in seconds, and needs neither build context nor the
-token. `docker history cscb-ci-base:v16` should show the same layer IDs as
-before — proof the source edit didn't invalidate the base. Then remove the
-tag by its name:
+The build should take seconds and needs no agent-director install context
+or build token. Repeat the ID check above. Matching IDs confirm the base
+tag still points to the same image.
+
+Remove only the temporary tag by name.
 
 ```sh
 docker rmi "$WARM_TAG"
@@ -1105,7 +1125,7 @@ The sweep never touches:
 
 - anything whose owner is alive;
 - any `cscb-live=1` container, or any container without `cscb-ci=1`;
-- any other tag shape, such as `cscb-ci:latest`, `cscb-ci-base:v16`,
+- any other tag shape, such as `cscb-ci:latest`, `cscb-ci-base:v17`,
   `cscb-ci-live:v2` or a lane tag like `cscb-ci-l5:m5`;
 - an image that still has a tag, or an image with no owner label;
 - any file beside the lock but a dead owner's reservation;
@@ -2141,11 +2161,11 @@ run command) is in `ci-live/README.md`. The skill is `.claude/skills/ci-live/SKI
 runner lives in `ci-live/` and is not part of the npm package.
 
 A full run includes two native Guided Setup conversations and needs this
-host's existing Codex login, the qualified `cscb-ci-base:v16`, matching
+host's existing Codex login, `cscb-ci-base:v17`, matching
 runner/testuser UIDs, and app D available in `d-home` and `coordination`.
-`Dockerfile.live` rebuilds `cscb-ci-live:v2`, exposes `/usr/local/bin/codex`
-as `/opt/codex/0.166.0/codex`, and verifies its exact version as `testuser` on
-the live launch PATH. No login enters the build. Follow the
+`Dockerfile.live` rebuilds `cscb-ci-live:v2` and verifies as `testuser` that
+`/usr/local/bin/codex` resolves to `/opt/codex/0.166.0/bin/codex` and reports
+the exact version on the live launch PATH. No login enters the build. Follow the
 [pair prerequisites and commands](../ci-live/README.md#guided-setup-prerequisites).
 
 ### What a run does
@@ -2514,7 +2534,7 @@ against the runtime record and proves the client accepts it.
   - Anything else (a missing or malformed release record, steps 1
     (tarball) to 4 (exports), a missing check script, the check's refusal or
     usage error):
-    `ERROR: the base image's global agent-director client or its ad-client check failed (the line above names what failed): the base image cscb-ci-base:v16 predates this tree's docker/Dockerfile.test.base or docker/ad-client-check.sh; bump the base image version as the When to bump the base image version section of docker/README.md describes`.
+    `ERROR: the base image's global agent-director client or its ad-client check failed (the line above names what failed): the base image cscb-ci-base:v17 predates this tree's docker/Dockerfile.test.base or docker/ad-client-check.sh; bump the base image version as the When to bump the base image version section of docker/README.md describes`.
 
   Whichever line it is, the run reports a `container` FAIL row for the failed
   build, `docker build of the live image failed (exit N)`, followed by what

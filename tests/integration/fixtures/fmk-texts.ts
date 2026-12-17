@@ -6529,6 +6529,9 @@ async function main(argv: readonly string[]): Promise<void> {
     if (err instanceof PrinterFailure) fail(err.exitCode, `${name}: ${err.message}`)
     fail(PRINTER_FAIL_EXIT, `${name} threw: ${err instanceof Error ? err.message : String(err)}`)
   }
+  // An empty Bun.write truncates regular-file stdout, even the runner's
+  // append-open script log. A successful assertion has no bytes to emit.
+  if (value === '') process.exit(0)
   await Bun.write(Bun.stdout, value)
   process.exit(0)
 }

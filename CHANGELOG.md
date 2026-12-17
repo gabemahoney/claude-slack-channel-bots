@@ -10,7 +10,11 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
 
 - Development only: add the serving Codex integration gate, `test-78-fmk-real-codex-bot.sh`, covering channel/DM delivery, Slack tools, relay, edited instructions, queued Agent Switch, per-Bot reminders, recovery and N3; native qualification remains at the merge gate. See [Test 78](tests/README.md#serving-codex-bot-test-78).
 
-- Development only: CI images move to Codex `0.166.0` and `cscb-ci-base:v16`; the native harness uses published agent-director `0.21.1` readiness before input and binds session/path evidence afterward. Capture transfer verification and final native qualification remain pending; see [Codex gate and heavy AI](tests/README.md#codex-gate-and-heavy-ai).
+- **Development only.** On `main`, b.o7f used `cscb-ci-base:v16` with Codex `0.159.2`. For b.ptr, `cscb-ci-base:v17` installs the full Codex `0.166.0` vendor tree, including `codex-code-mode-host`, `bwrap` and `rg`. The build checks that the host is an executable ELF file because Code Mode-only models need it to call MCP tools.
+
+  When the tag is missing, `/ci` builds the base automatically through `scripts/ci-base-build.sh`. Follow the [missing-base prerequisites](docker/README.md#how-the-base-gets-the-release) and [pinned-release check](docker/README.md#pinned-agent-director-release-check).
+
+  The native harness checks published agent-director `0.21.1` readiness before input and binds session and path evidence afterward. Capture transfer verification and final native qualification remain pending. See [Codex gate and heavy AI](tests/README.md#codex-gate-and-heavy-ai).
 
 - Release operators: the scheduler lanes' Codex part now runs on `gmahoney-test2` with that host's own login; `/ci` memory preflight falls back to the process's own cgroup when the namespace root has no `memory.max`; image builds also accept containerd manifest targets. Burst isolation now defaults to `exclusive-per-host`, pinning each exclusive batch to `gmahoney-test` or `gmahoney-test3`; unpinned modes remain explicit options. Use the operator entry and pinned SSH configuration described in [scheduler lanes](docker/README.md#the-scheduler-lanes-lane-2b-and-the-heavy-run) (b.r8k).
 
@@ -22,13 +26,11 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
 
 - Fixed Busy Send holding a previous Typed send indefinitely because unrelated older transcripts had been removed or could no longer contain its receipt. Current and recorded-send transcripts remain required; a decided receipt records delivery or permits one covered resend. The `covered-legacy-held` log now distinguishes `receipt-incomplete` from `receipt-unavailable` and identifies incomplete candidates and reasons. See [Held legacy input](docs/troubleshooting.md#held-legacy-input) (b.ehq).
 
-- Development only: the current `cscb-ci-base:v16` combines the published agent-director runtime/client `0.21.1` pins with bounded Ubuntu apt fail-over through `docker/ubuntu-apt-install.sh`; scheduler lane/heavy/Collab1 and AD gate contexts use the same helper. The TLA job image remains unchanged (follow-up b.4ix). See [the helper and bounds](docker/README.md#bounded-ubuntu-apt-builds) (b.jjf).
+- **Development only.** The v17 base retains the published agent-director runtime and client pins at `0.21.1` and bounded Ubuntu apt fail-over through `docker/ubuntu-apt-install.sh`. Scheduler lane, heavy, Collab1 and AD gate contexts use the same helper. The TLA job image remains unchanged (follow-up b.4ix). See [the helper and bounds](docker/README.md#bounded-ubuntu-apt-builds) (b.jjf).
 
 - **Claude and Codex personas are supported.** Codex `0.166.0` is the Supported Codex Version; agent-director 0.20.0 or later (release candidates included) is required for every serving host.
 
   The bundled client and CI runtime move from 0.20.0 to published `agent-director@0.21.1` (commit `d5a80380`), independently of that serving floor. See [configuration](docs/configuration.md#personas-configjson), [Running a Codex persona](docs/bots.md#running-a-codex-persona) and the [coordinated installation](docs/migration.md#upgrading-to-per-bot-agent-delivery).
-
-  The CI base is `cscb-ci-base:v16`. Rebuild it with `scripts/ci-base-build.sh` before running CI. See [the pinned-release check](docker/README.md#pinned-agent-director-release-check).
 
 - Agent Delivery and `busy_send_timing` are Claude-only: Codex uses typed delivery and omits both keys. Boot installs three templates without `agent_args`; confirmed apply never refreshes them.
 

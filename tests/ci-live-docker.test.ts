@@ -153,7 +153,9 @@
  */
 
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 
@@ -2909,32 +2911,34 @@ describe('the /ci images (source audit)', () => {
     return [...files].flatMap(([name, text]) => [
       ...(!FROM_CONSUMERS.includes(name) ? [`unlisted base consumer: ${name}`] : []),
       ...[...text.matchAll(/^\s*FROM\s+(?:--\S+\s+)*(cscb-ci-base:[\w.-]+)/gim)]
-        .filter(match => match[1] !== 'cscb-ci-base:v16').map(match => `${name}: ${match[1]}`),
+        .filter(match => match[1] !== 'cscb-ci-base:v17').map(match => `${name}: ${match[1]}`),
     ])
   }
 
-  test('b.bvq: every FROM consumer is discovered, including candidate, and uses v16', () => {
+  test('b.bvq: every FROM consumer is discovered, including candidate, and uses v17', () => {
     const files = discoverBaseConsumers()
     expect([...files.keys()].sort()).toEqual(FROM_CONSUMERS)
     expect(consumerProblems(files)).toEqual([])
-    expect(BASE_IMAGE).toBe('cscb-ci-base:v16')
+    for (const file of FROM_CONSUMERS)
+      expect(dockerInstructions(file)).toContain('RUN test -x /opt/codex/0.166.0/bin/codex-code-mode-host')
+    expect(BASE_IMAGE).toBe('cscb-ci-base:v17')
   })
 
-  test('b.jjf: current base builders and live diagnostics agree on v16', () => {
+  test('b.jjf: current base builders and live diagnostics agree on v17', () => {
     for (const file of [CI_BASE_BUILD_STEP, 'scripts/real-agent-matrix.ts', 'ci-live/lib/docker.ts', 'docker/Dockerfile.live']) {
       const tags = repoFile(file).match(/cscb-ci-base:v[0-9]+/g) ?? []
       expect(tags.length, file).toBeGreaterThan(0)
-      expect([...new Set(tags)], file).toEqual(['cscb-ci-base:v16'])
+      expect([...new Set(tags)], file).toEqual(['cscb-ci-base:v17'])
     }
   })
 
-  test('b.bvq: discovery rejects a new unlisted consumer even on v16', () => {
+  test('b.bvq: discovery rejects a new unlisted consumer even on v17', () => {
     const files = discoverBaseConsumers()
-    files.set('docker/Dockerfile.unlisted', 'FROM cscb-ci-base:v16\n')
+    files.set('docker/Dockerfile.unlisted', 'FROM cscb-ci-base:v17\n')
     expect(consumerProblems(files)).toContain('unlisted base consumer: docker/Dockerfile.unlisted')
   })
 
-  test.each(['v9', 'v10', 'v11', 'v12', 'v13', 'v14', 'v15'])('b.bvq: an obsolete %s FROM is refused', tag => {
+  test.each(['v9', 'v10', 'v11', 'v12', 'v13', 'v14', 'v15', previousBaseTag().split(':')[1]])('b.bvq: an obsolete %s FROM is refused', tag => {
     const file = FROM_CONSUMERS[0]!
     expect(consumerProblems(new Map([[file, `FROM cscb-ci-base:${tag}\n`]]))).toContain(`${file}: cscb-ci-base:${tag}`)
   })
@@ -3228,7 +3232,7 @@ describe('native agent installers and contained heavy image', () => {
     const problems: string[] = []
     for (const [name, text] of [['Claude', claude], ['Codex', codex]]) {
       if (!text!.includes('[[ -e /etc/cscb-ci-image ]]')) problems.push(`${name} lacks the container refusal`)
-      if (/^\s*(?:export\s+)?PATH=|\bln\s+-s|npm\s+install\s+.*claude-code/m.test(text!)) problems.push(`${name} installs a launcher or changes PATH`)
+      if (/^\s*(?:export\s+)?PATH=|\bln\s+-s|npm\s+install\s+.*claude-code/m.test(name === 'Codex' ? text!.replace('ln -s bin/codex "$dir/codex"', '') : text!)) problems.push(`${name} installs a launcher or changes PATH`)
     }
     for (const fragment of [
       'dir="/opt/claude-code/${version}"',
@@ -3242,16 +3246,51 @@ describe('native agent installers and contained heavy image', () => {
     for (const fragment of [
       'version=0.166.0', 'dir="/opt/codex/$version"',
       'npm pack --ignore-scripts --pack-destination "$stage" "@openai/codex@$version-linux-x64"',
-      'native="$stage/package/vendor/x86_64-unknown-linux-musl/bin/codex"',
-      'if [[ ! -f "$native" ]]; then',
-      'native="$stage/package/vendor/x86_64-unknown-linux-musl/codex/codex"',
-      'file "$native" | grep -q ELF', 'install -m 0755 "$native" "$dir/codex"',
+      'vendor="$stage/package/vendor/x86_64-unknown-linux-musl"',
+      'for native in "$vendor/bin/codex" "$vendor/bin/codex-code-mode-host"; do',
+      '[[ -f "$native" && ! -L "$native" && -x "$native" ]]',
+      "file -b \"$native\" | grep -q '^ELF '", 'cp -a "$vendor/." "$dir/"', 'ln -s bin/codex "$dir/codex"',
       '"$dir/codex" --version', '[[ "$actual" == "codex-cli $version" ]]',
     ]) if (!codex.includes(fragment)) problems.push(`Codex lacks ${fragment}`)
     return problems
   }
   const claude = () => repoFile('docker/install-real-agents.sh')
   const codex = () => repoFile('docker/install-real-codex.sh')
+
+  test.each(['present', 'missing', 'not ELF', 'not executable', 'symlink'])('Codex vendor install with Code Mode host %s', state => {
+    // Only exercise the staging block against inert local ELF files. Never
+    // execute either staged file, fetch a package or touch the image prefix.
+    const root = mkdtempSync(join(tmpdir(), 'codex-vendor-'))
+    try {
+      const vendor = join(root, 'package/vendor/x86_64-unknown-linux-musl'), dir = join(root, 'installed')
+      const cli = join(vendor, 'bin/codex'), host = join(vendor, 'bin/codex-code-mode-host')
+      mkdirSync(join(vendor, 'bin'), { recursive: true })
+      mkdirSync(join(vendor, 'codex-path'))
+      writeFileSync(join(vendor, 'codex-path/rg'), 'resource')
+      copyFileSync('/usr/bin/true', cli)
+      if (state === 'symlink') symlinkSync('codex', host)
+      else if (state === 'not ELF') writeFileSync(host, '#!/bin/sh\n', { mode: 0o755 })
+      else if (state !== 'missing') {
+        copyFileSync(cli, host)
+        if (state === 'not executable') chmodSync(host, 0o644)
+      }
+      const block = codex().split(' -C "$stage"\n')[1]?.split('actual=$(')[0]
+      expect(block).toBeDefined()
+      const child = spawnSync('bash', ['-euc', 'stage=$1\ndir=$2\n' + block, 'stage', root, dir], {
+        env: hostSafeChildEnv(root, { tools: ['bash', 'mkdir', 'cp', 'ln', 'file', 'grep', 'install'] }),
+        encoding: 'utf8', timeout: 5000,
+      })
+      assertNoLeak([child.stdout, child.stderr])
+      expect(child.error).toBeUndefined()
+      expect(child.signal).toBeNull()
+      expect(child.status).toBe(state === 'present' ? 0 : 1)
+      if (state === 'present') {
+        expect(realpathSync(join(dir, 'codex'))).toBe(join(dir, 'bin/codex'))
+        expect(statSync(join(dir, 'bin/codex-code-mode-host')).mode & 0o111).toBe(0o111)
+        expect(readFileSync(join(dir, 'codex-path/rg'), 'utf8')).toBe('resource')
+      }
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  })
 
   test('installs manifest-verified native Claude and the Codex ELF, verifies their actual versions and refuses use outside a CI image', () => {
     expect(nativeProblems(claude(), codex())).toEqual([])
@@ -3260,10 +3299,10 @@ describe('native agent installers and contained heavy image', () => {
   test.each([
     ['Claude checksum omitted', 'claude', 'sha256sum --check --status', 'true'],
     ['Claude version verification omitted', 'claude', '[[ "${actual%% *}" == "$version" ]]', 'true'],
-    ['Codex launcher accepted', 'codex', 'file "$native" | grep -q ELF', 'true'],
+    ['Codex launcher accepted', 'codex', "file -b \"$native\" | grep -q '^ELF '", 'true'],
     ['Codex version verification omitted', 'codex', '[[ "$actual" == "codex-cli $version" ]]', 'true'],
-    ['Codex primary extraction layout omitted', 'codex', 'native="$stage/package/vendor/x86_64-unknown-linux-musl/bin/codex"', 'native="missing"'],
-    ['Codex fallback extraction layout omitted', 'codex', 'native="$stage/package/vendor/x86_64-unknown-linux-musl/codex/codex"', 'native="missing"'],
+    ['Codex host omitted', 'codex', ' "$vendor/bin/codex-code-mode-host"', ''],
+    ['Codex vendor tree omitted', 'codex', 'cp -a "$vendor/." "$dir/"', 'true'],
     ['Claude installer on host', 'claude', '[[ -e /etc/cscb-ci-image ]]', 'true'],
     ['Codex installer on host', 'codex', '[[ -e /etc/cscb-ci-image ]]', 'true'],
     ['Codex on PATH', 'codex', 'set -euo pipefail', 'set -euo pipefail\nexport PATH=/opt/codex:$PATH'],

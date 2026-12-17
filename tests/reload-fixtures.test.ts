@@ -1,10 +1,11 @@
 /** Execute the integration printer bodies with real package modules and scratch files. */
 import { afterEach, beforeEach, expect, test } from 'bun:test'
-import { readFileSync, writeFileSync, mkdirSync, rmSync, existsSync, symlinkSync, copyFileSync, mkdtempSync } from 'node:fs'
+import { openSync, closeSync, readFileSync, writeFileSync, mkdirSync, rmSync, existsSync, symlinkSync, copyFileSync, mkdtempSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { spawnSync } from 'node:child_process'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
+import { runInFakeHome } from './test-helpers/fake-home-subprocess.ts'
 import ts from 'typescript'
 import * as config from '../src/config.ts'
 import * as shared from '../src/shared-channels.ts'
@@ -43,6 +44,76 @@ beforeEach(async () => {
 afterEach(async () => { try { expect(run.slackPosts()).toEqual([]); assertNoLeak(run.captured()) } finally { await run.stop(); await h.cleanup() } })
 async function tick() { await run.ticks.tick(); expect(run.slackPosts()).toEqual([]); assertNoLeak(run.captured()) }
 function print(name: string, ...args: string[]) { return entries[name]!.print(args, {}) }
+
+// Exercise the shared CLI dispatcher and output operation on scratch files.
+// Select declarations only, as in the other printer audits. The image entry
+// point and native client discovery stay out of this host-side child.
+function makeSharedPrinter() {
+  const printer = join(h.root, 'printer.ts')
+  const ast = ts.createSourceFile('printer.ts', source, ts.ScriptTarget.Latest, true)
+  const wanted = new Set(['PRINTER_NAME', 'PRINTER_FAIL_EXIT', 'USAGE_EXIT', 'PrinterFailure',
+    'fail', 'usageFail', 'expectArguments', 'packageExport', 'packageFunction', 'entryValue', 'main'])
+  const cli = ast.statements.filter(node => {
+    if (ts.isImportDeclaration(node)) return node.moduleSpecifier.getText(ast).includes('node:')
+    if (ts.isFunctionDeclaration(node) || ts.isClassDeclaration(node)) return wanted.has(node.name?.text ?? '')
+    return ts.isVariableStatement(node) && wanted.has(node.declarationList.declarations[0]!.name.getText(ast))
+  }).map(node => node.getText(ast))
+  writeFileSync(printer, [...cli, declarations,
+    'const ENTRIES = { sharedConfigurationMatches, sharedReviewConsumed, sharedConfigurationValue }',
+    `const context = { importPackageModule: file => import(join(${JSON.stringify(join(import.meta.dir, '../src'))}, file)) }`,
+    'await main(process.argv.slice(2))',
+  ].join('\n'))
+  return (name: string, arg: string, stdoutFd?: number) => {
+    const child = runInFakeHome({
+      scriptPath: printer, args: [name, h.paths.config, h.paths.lastApplied, arg],
+      home: h.root, tools: [], timeoutMs: 5000, stdoutFd,
+    })
+    expect(child.observedHomedir).toBe(h.root)
+    assertNoLeak(child)
+    return child
+  }
+}
+
+test.each(['sharedConfigurationMatches', 'sharedReviewConsumed'])('shared printer preserves append-mode logs on empty success: %s', async name => {
+  const printCli = makeSharedPrinter(), log = join(h.root, 'script.log'), review = join(h.root, 'rotation.review')
+  if (name === 'sharedReviewConsumed') {
+    run.request('request'); await tick()
+    writeFileSync(review, h.readPending()!)
+    h.confirm(); await tick()
+  }
+  const head = 'earlier scenario evidence\n'
+  writeFileSync(log, head)
+  const fd = openSync(log, 'a') // Same regular-file stdout as runner.sh's >>.
+  try {
+    const child = printCli(name, name === 'sharedReviewConsumed' ? review : 'applied', fd)
+    expect(child.stderr).toBe('')
+    expect(child.status).toBe(0)
+  } finally { closeSync(fd) }
+  const retained = readFileSync(log, 'utf8')
+  assertNoLeak(retained)
+  expect(retained).toBe(head)
+})
+
+test('shared printer preserves exact non-empty stdout, failure stderr and exit codes', () => {
+  const printCli = makeSharedPrinter()
+  const value = printCli('sharedConfigurationValue', 'resume_enabled')
+  expect([value.status, value.payloadStdout, value.stderr]).toEqual([0, 'false', ''])
+  // An ignored descriptor would make the empty-output cases pass vacuously.
+  const output = join(h.root, 'value.log'), fd = openSync(output, 'a')
+  try {
+    const redirected = printCli('sharedConfigurationValue', 'resume_enabled', fd)
+    expect([redirected.status, redirected.payloadStdout, redirected.stderr]).toEqual([0, '', ''])
+  } finally { closeSync(fd) }
+  const bytes = readFileSync(output, 'utf8')
+  assertNoLeak(bytes)
+  expect(bytes).toBe('false')
+  const failure = printCli('sharedReviewConsumed', join(h.root, 'missing.review'))
+  expect([failure.status, failure.payloadStdout, failure.stderr]).toEqual([1, '',
+    'FAIL: fmk-texts: sharedReviewConsumed: the exact reviewed transaction has not been consumed\n'])
+  const usage = printCli('sharedConfigurationMatches', 'invalid')
+  expect([usage.status, usage.payloadStdout]).toEqual([64, ''])
+  expect(usage.stderr).toStartWith('FAIL: fmk-texts: comparison must be reviewed or applied; usage: ')
+})
 
 test.each([...config.DELIVERY_MODES])('integration request printer builds valid production %s intent and requires its exact current review', async delivery => {
   const state = run.controller.sharedChannels()!, persona = state.config().personas[0]!, channel = persona.channels[0]!.id

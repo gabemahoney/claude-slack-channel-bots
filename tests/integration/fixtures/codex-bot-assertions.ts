@@ -127,11 +127,11 @@ async function main() {
       const items = journal.filter(r => r.kind === 'accepted' && !r.compact && r.ts === ts)
       proof.requireEvidence(items.length === 1, 'exact-input-missing'); return items[0]
     }
-    const ownNative = (bindings: any[], complete: { session: string } | undefined) => {
+    const ownNative = (bindings: any[], complete: { session: string; startOffset: number; endOffset: number } | undefined) => {
       proof.requireEvidence(complete, 'own-turn-missing')
       const binding = bindings.find(b => b.session === complete.session)
       proof.requireEvidence(binding, 'own-turn-binding-missing')
-      return proof.nativeRecords(binding, parse).raw
+      return proof.nativeRecords(binding, parse).raw.filter(r => r.offset > complete.startOffset && r.offset < complete.endOffset)
     }
     const serverIdentity = (): import('./codex-bot-records.ts').BotServerIdentity => {
       try {
@@ -144,6 +144,7 @@ async function main() {
       } catch { throw new Error('mcp-recovery-server-identity-invalid') }
     }
     if (command === 'prepare') {
+      proof.verifyCodeModeHost(join(guard.CODEX_NATIVE, '..', 'bin', 'codex-code-mode-host'))
       const native = Bun.spawn([guard.CODEX_NATIVE, '--version'], { stdout: 'pipe', stderr: 'ignore' })
       const version = (await new Response(native.stdout).text()).trim()
       proof.requireEvidence(await native.exited === 0 && version === `codex-cli ${basename(join(guard.CODEX_NATIVE, '..'))}`, 'native-version-mismatch')
@@ -213,9 +214,9 @@ async function main() {
       proof.requireEvidence(value.state === 'waiting' && result.completions.some(c => c.seq === item.seq), 'native-completion-missing')
       if (command !== 'receipt') {
         const expected = command === 'instruction' ? json(join(dir, 'instructions.json'))[args[1]] : args[1]
-        proof.verifySlackReply(slack(), { label: key, channel: item.channel, thread: item.ts, text: expected, since: item.received_at })
         const complete = result.completions.find(c => c.seq === item.seq)!
-        proof.verifyNativeTools(ownNative(bindings, complete), complete.receiptAt, complete.at, ['reply'])
+        const replies = proof.verifyNativeTools(ownNative(bindings, complete), complete.receiptAt, complete.at, ['reply'], complete)
+        proof.verifyReplyEffects(replies, slack(), { label: key, channel: item.channel, thread: item.ts, text: expected, since: item.received_at })
         if (command === 'instruction' && !args[1].startsWith('agent'))
           proof.verifyLongInstruction(read(join(dir, args[1] === 'own-edited' ? 'own.txt' : `${args[1]}.txt`)), expected)
         expectReply(item, complete, expected)
@@ -236,8 +237,8 @@ async function main() {
       proof.verifyContinuation(before, value, args[2], post.text, args[3] === 'fresh')
       const complete = result.completions.find(c => c.seq === item.seq)
       proof.requireEvidence(complete, 'continuation-turn-incomplete')
-      proof.verifyNativeTools(ownNative(bindings, complete), complete.receiptAt, complete.at, ['reply'])
-      proof.verifySlackReply(slack(), { label: key, channel: item.channel, thread: item.ts, text: args[2], since: complete.receiptAt })
+      const replies = proof.verifyNativeTools(ownNative(bindings, complete), complete.receiptAt, complete.at, ['reply'], complete)
+      proof.verifyReplyEffects(replies, slack(), { label: key, channel: item.channel, thread: item.ts, text: args[2], since: complete.receiptAt })
       expectReply(item, complete, args[2])
     } else if (command === 'same-row') {
       const before = json(join(dir, args[0])), after = await row(args[1] ?? instance)
@@ -304,7 +305,7 @@ async function main() {
       for (const method of ['reactions.add', 'chat.update', 'conversations.history']) proof.requireEvidence(operations.some(r => r.method === method), 'slack-tool-effect-missing')
       const complete = result.completions.find(c => c.seq === item.seq)!
       const outputs = proof.verifyNativeTools(ownNative(bindings, complete), complete.receiptAt, complete.at,
-        ['reply', 'react', 'edit_message', 'fetch_messages', 'set_channel_delivery'])
+        ['reply', 'react', 'edit_message', 'fetch_messages', 'set_channel_delivery'], complete)
       proof.verifyToolEffects(operations, outputs, item.channel, item.ts)
       expectReply(item, complete, 'TOOLS78-FIRST', null)
     } else if (command === 'upload' || command === 'files') {
@@ -313,7 +314,7 @@ async function main() {
       const fileDir = join(dir, 'files'), records = slack(), sha256 = digest(FILE_BYTES), bytes = Buffer.byteLength(FILE_BYTES)
       const complete = result.completions.find(c => c.seq === item.seq)!
       const native = proof.verifyNativeTools(ownNative(bindings, complete), complete.receiptAt,
-        complete.at, command === 'files' ? ['download_attachment', 'reply'] : ['reply'])
+        complete.at, command === 'files' ? ['download_attachment', 'reply'] : ['reply'], complete)
       if (command === 'files') {
         const m = json(join(fileDir, 'manifest.json'))
         verifyDownload({ sha256, bytes, path: m.path, downloads: lines(join(fileDir, 'requests.jsonl')) })
@@ -424,7 +425,7 @@ async function main() {
       const evidence = proof.verifyMcpRecovery({ key,
         before: { ...before, log: read(join(dir, 'recovery-before.log')).toString('utf8') },
         after: { ...after, native: value, log: log.subarray(prefix.length).toString('utf8') },
-        journal, seq: item.seq, takeAt: complete[0].receiptAt, completeAt: complete[0].at,
+        journal, seq: item.seq, turn: complete[0].turn, takeAt: complete[0].receiptAt, completeAt: complete[0].at,
         native: ownNative(bindings, complete[0]), slack: slack(), replyText: 'MEMORY78-COPPER-ORBIT' })
       console.log(`recorded: codex-bot mcp-recovery ${JSON.stringify(evidence)}`)
     } else if (command === 'leg') {
@@ -451,9 +452,12 @@ async function main() {
     } else if (command === 'guard') {
       lifecycle.check('cleanup')
     } else throw new Error('unknown-bot-assertion')
+    proof.recordBotAssertion(paths.root, process.env.BOT_DIAGNOSTIC_LEG, null, process.env.BOT_DIAGNOSTIC_POLL)
   } catch (error) {
     // Only fixed reasons escape; the mapper is loaded after containment.
-    console.error(`FAIL: codex-bot ${proof.botEvidenceFailureReason(error)}`); process.exitCode = 1
+    const reason = proof.botEvidenceFailureReason(error)
+    console.error(`FAIL: codex-bot ${reason}`); process.exitCode = 1
+    proof.recordBotAssertion(paths.root, process.env.BOT_DIAGNOSTIC_LEG, reason, process.env.BOT_DIAGNOSTIC_POLL)
   }
 }
 if (import.meta.main) main().catch(async error => {

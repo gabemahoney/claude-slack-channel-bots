@@ -29,7 +29,7 @@ exception is `hgx`, which takes a value only as an argument (see
     created on the current VM through mail.tm's API, and its address is also
     in `/tmp/cscb-test-mailbox-address.txt`.
 - On the VM: docker, the `/ci` base image (check with
-  `bun scripts/safe-docker-inspect.ts docker image inspect cscb-ci-base:v16`;
+  `bun scripts/safe-docker-inspect.ts docker image inspect cscb-ci-base:v17`;
   if confirmed missing, run `/ci` once with `CSCB_AD_SRC_DIR` set: see
   `docker/README.md`; an inspection error stops the check, with no raw fallback), Google Chrome
   (`google-chrome --version`), bun, and `CSCB_AD_SRC_DIR` set to a checkout
@@ -49,9 +49,10 @@ exception is `hgx`, which takes a value only as an argument (see
 - For a full run or either Guided Setup check: the host's own existing Codex
   login and a top-level model in its selected `config.toml`. Complete sign-in
   in your terminal before running; never transfer a login from another host.
-  The live image exposes native Codex `0.166.0` as `/usr/local/bin/codex`
-  (target `/opt/codex/0.166.0/codex`) and verifies it as `testuser` at build
-  time. The runner rebuilds `cscb-ci-live:v2` from `cscb-ci-base:v16`.
+  The runner rebuilds `cscb-ci-live:v2` from `cscb-ci-base:v17` and checks
+  that `codex-code-mode-host` is executable. As `testuser`, the build verifies
+  that `/usr/local/bin/codex` resolves to `/opt/codex/0.166.0/bin/codex`
+  and reports `codex-cli 0.166.0`.
   See [Guided Setup prerequisites](#guided-setup-prerequisites).
 
 Not there yet: the refresh token (step 1), the Claude credentials if your

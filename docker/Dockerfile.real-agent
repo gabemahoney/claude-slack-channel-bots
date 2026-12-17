@@ -1,4 +1,5 @@
-FROM cscb-ci-base:v16
+FROM cscb-ci-base:v17
+RUN test -x /opt/codex/0.166.0/bin/codex-code-mode-host
 # Self-contained heavy context: the same packed production package as /ci,
 # the pinned release binary/client in the base, and all executable scenarios.
 COPY package.tgz /tmp/package.tgz

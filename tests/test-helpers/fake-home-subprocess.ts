@@ -25,6 +25,8 @@
  *   entry point. The caller asserts `observedHomedir` equals the fake home
  *   before trusting anything else the child did. `stdout` keeps the control
  *   line for existing callers; `payloadStdout` removes just that line.
+ *   With a script stdout descriptor the preload records the home separately
+ *   so no control bytes reach the descriptor. Both stdout strings are empty.
  * - `spawnSync` gets a timeout (30 s by default). A child that hangs, or is
  *   killed by any signal, throws an error naming the signal instead of
  *   blocking the run or passing unnoticed.
@@ -33,7 +35,7 @@
  */
 
 import { spawnSync } from 'node:child_process'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { hostSafeChildEnv, isRealHome } from './host-safe-env.ts'
 
@@ -58,6 +60,7 @@ interface FakeHomeModuleOptions {
   input: unknown
   scriptPath?: never
   args?: never
+  stdoutFd?: never
 }
 
 interface FakeHomeScriptOptions {
@@ -65,6 +68,8 @@ interface FakeHomeScriptOptions {
   scriptPath: string
   /** Arguments after the script path, unchanged. */
   args?: readonly string[]
+  /** Send script stdout to a caller-owned file descriptor instead of capturing it. */
+  stdoutFd?: number
   modulePath?: never
   call?: never
   input?: never
@@ -100,7 +105,7 @@ export interface FakeHomeRunResult {
   /** stdout with the helper's one homedir control line removed. */
   payloadStdout: string
   stderr: string
-  /** The child's `homedir()`, from its `HOMEDIR::` control line ('' if absent). */
+  /** The child's homedir(), observed before the entry runs. */
   observedHomedir: string
 }
 
@@ -116,12 +121,18 @@ export function runInFakeHome(opts: FakeHomeRunOptions): FakeHomeRunResult {
   // A preload observes the entry's own process before it runs, without importing
   // the entry (which would lose import.meta.main and the original argv).
   let preloadDir: string | undefined
+  let homeRecord: string | undefined
   try {
     let args: string[]
     if (opts.scriptPath !== undefined) {
       preloadDir = mkdtempSync(join(opts.home, '.fake-home-preload-'))
       const preload = join(preloadDir, 'observe-home.cjs')
-      writeFileSync(preload, observeHome)
+      if (opts.stdoutFd === undefined) {
+        writeFileSync(preload, observeHome)
+      } else {
+        homeRecord = join(preloadDir, 'observed-home')
+        writeFileSync(preload, `require('node:fs').writeFileSync(${JSON.stringify(homeRecord)}, require('node:os').homedir(), { flag: 'wx', mode: 0o600 })`)
+      }
       args = ['--preload', preload, opts.scriptPath, ...(opts.args ?? [])]
     } else {
       args = ['-e', `${observeHome}
@@ -141,6 +152,7 @@ export function runInFakeHome(opts: FakeHomeRunOptions): FakeHomeRunResult {
           ...(opts.scriptPath === undefined ? { FAKE_HOME_INPUT_JSON: JSON.stringify(opts.input) } : {}),
         },
       }),
+      stdio: opts.stdoutFd === undefined ? 'pipe' : ['ignore', opts.stdoutFd, 'pipe'],
       encoding: 'utf-8',
       timeout: timeoutMs,
     })
@@ -154,7 +166,8 @@ export function runInFakeHome(opts: FakeHomeRunOptions): FakeHomeRunResult {
     }
     const m = stdout.match(/^HOMEDIR::(.*)$/m)
     return {
-      status: res.status, stdout, stderr, observedHomedir: m ? m[1]! : '',
+      status: res.status, stdout, stderr,
+      observedHomedir: homeRecord ? readFileSync(homeRecord, 'utf8') : (m?.[1] ?? ''),
       payloadStdout: stdout.replace(/^HOMEDIR::.*\r?\n/m, ''),
     }
   } finally {
