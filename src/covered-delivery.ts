@@ -14,6 +14,7 @@ import type { CoveredReconnectRun, DeliveryRowBinding, DeliveryRowObservation } 
 import { COVERED_RECONNECT_RECONCILE_MS, NOT_NOW_RETRY_MS } from './delivery-constants.ts'
 import { meetsAdFeatureVersion } from './ad-version-gate.ts'
 import { personaInstanceId, renderPersonaRef } from './persona-identity.ts'
+import { ABANDON_MESSAGE_COMMAND } from './abandon-message.ts'
 import { isLegacyInputCustodyReason, unresolvedInputBlocks } from './ad-input-custody.ts'
 import { OwnRowSettleCancelled } from './own-row-settle.ts'
 import { parseLaunchStart } from './pending-row.ts'
@@ -56,15 +57,20 @@ export function buildCoveredRecoveryUnconfirmedNotice(persona: { key: string; na
   const ref = persona.name === undefined ? `persona=${persona.key}` : renderPersonaRef(persona.name, persona.key)
   return `:warning: Recovery for persona ${ref} is unconfirmed. CSCB has stopped automatic reconnect attempts for this conversation. Queued messages keep their delivery status. Check server.log before restarting the persona.`
 }
-export type CoveredLegacyHoldKind = 'receipt-undecided' | 'unknown-outcome'
+export type CoveredLegacyHoldKind = 'receipt-undecided' | 'required-transcript-failure' | 'unknown-outcome'
 export function buildCoveredDeliveryBlockedNotice(persona: { key: string; name?: string }, legacyTs?: string, legacyHoldKind: CoveredLegacyHoldKind = 'unknown-outcome'): string {
   const ref = persona.name === undefined ? `persona=${persona.key}` : renderPersonaRef(persona.name, persona.key)
-  if (legacyTs && legacyHoldKind === 'receipt-undecided') return `:warning: Delivery to persona ${ref} is blocked by unresolved legacy input at Slack ts ${legacyTs}. CSCB has kept the queued message and will check it again. See the held-legacy entry in docs/troubleshooting.md for recovery. ${CONFLICT_NOTICE_HUMAN_ONLY_LINE}`
-  if (legacyTs) return `:warning: Delivery to persona ${ref} is blocked by unresolved legacy input at Slack ts ${legacyTs}. CSCB has kept the queued message and will not resend it automatically. The operator must check the bot terminal and any leftover draft. See the held-legacy entry in docs/troubleshooting.md for recovery. ${CONFLICT_NOTICE_HUMAN_ONLY_LINE}`
-  return `:warning: Delivery to persona ${ref} is blocked or its hand-over is unconfirmed. CSCB has kept the queued message and will not resend it automatically. Check server.log before recovering the persona.`
+  if (!legacyTs) return `:warning: Delivery to persona ${ref} is blocked or its hand-over is unconfirmed. CSCB has kept the queued message and will not resend it automatically. Check server.log before recovering the persona.`
+  const lead = `:warning: Delivery to persona ${ref} is blocked by unresolved legacy input at Slack ts ${legacyTs}. CSCB has kept the queued message`
+  const recovery = `the held-legacy entry in docs/troubleshooting.md for recovery. ${CONFLICT_NOTICE_HUMAN_ONLY_LINE}`
+  if (legacyHoldKind === 'required-transcript-failure') return `${lead}. A required transcript is missing, unreadable or malformed. CSCB will keep checking, but without a valid read or a full receipt this hold will not clear on its own. Check the bot terminal and resolve any leftover draft. If this head is still stuck, follow ${recovery}`
+  if (legacyHoldKind === 'receipt-undecided') return `${lead} and will check it again. See ${recovery}`
+  return `${lead} and will not resend it automatically. The operator must check the bot terminal and any leftover draft. See ${recovery}`
 }
-export function buildCoveredLegacyHeldLog(item: QueueItem): string {
-  return `unresolved legacy input: covered delivery held for operator review seq=${item.accepted.seq} ts=${item.accepted.ts}`
+export function buildCoveredLegacyHeldLog(item: QueueItem, kind?: CoveredLegacyHoldKind): string {
+  const head = `seq=${item.accepted.seq} ts=${item.accepted.ts}`
+  if (kind === 'required-transcript-failure') return `unresolved legacy input: ${head} required transcript missing, unreadable or malformed. Without a valid read or full receipt, this hold will not clear on its own. Check the bot terminal, resolve any draft, then run ${ABANDON_MESSAGE_COMMAND} for this head.`
+  return `unresolved legacy input: covered delivery held for operator review ${head}`
 }
 export function buildCoveredLegacyBranchLog(input: {
   key: string; seq: number; ts: string; branch: string; candidates?: readonly ReceiptCandidateObservation[]
@@ -137,6 +143,10 @@ export interface CoveredDelivery {
   abandon(key: string, seq: number): void
   /** Latest non-final AD wait for this target's current submission, reporting only. */
   adWait(key: string, item: QueueItem, part: number): string | undefined
+  /** Persona-wide reporting: any still-held Pair with this observed AD wait,
+   * including locally blocked Pairs and differing queue/Pair orders. Unknown
+   * attempts/missing Results yield undefined unless another Pair proves a hold. */
+  handoverInProgress(key: string): boolean | undefined
   /** Reporting only: this Head's own oldest Pair, never another item's wait. */
   headAdWait(key: string, item: QueueItem): string | undefined
   forget(key: string): void
@@ -176,6 +186,9 @@ function deliveryResult(value: unknown): BusyDeliveryResult | undefined {
 }
 interface CoveredPartState { after: number; retry: number }
 interface CoveredPairState {
+  /** Reporting only: last attempted AD observation, unknown until a Result.
+   * Never used as delivery acceptance proof or to authorize a call. */
+  handover?: boolean
   after: number; uncertainAfter: number; repeatAfter: number; unknown: boolean; repeats: number; checkedEpoch: number; repeatDisabled: boolean
   wait?: string; logged: Set<string>; notified: boolean
 }
@@ -303,20 +316,28 @@ export function createCoveredDelivery(deps: {
     // complete required references/files. Gone or provably pre-send history
     // cannot veto it. Every undecided check can try the read again.
     if (observation?.receipt) return { held: false, receipt: observation.receipt, checked: true }
-    return { held: !observation?.complete, checked: true, holdKind: 'receipt-undecided',
+    const failedTranscript = !observation?.complete && observation?.candidates?.some(candidate =>
+      candidate.required && (candidate.basis === 'current' || candidate.basis === 'recorded-send') &&
+      candidate.reasons.some(reason => reason === 'missing' || reason === 'io' || reason === 'malformed'))
+    return { held: !observation?.complete, checked: true, holdKind: failedTranscript ? 'required-transcript-failure' : 'receipt-undecided',
       branch: observation ? 'receipt-incomplete' : 'receipt-unavailable', candidates: observation?.candidates }
   }
   function holdLegacy(input: CoveredLegacyObservation, kind: CoveredLegacyHoldKind = 'unknown-outcome', branch = 'unknown-outcome', candidates?: readonly ReceiptCandidateObservation[]): CoveredDeliveryAction {
     checkDeliveryCurrent(input)
-    const seen = state(input.key).legacy, id = queueItemId(input.item)
-    const branches = state(input.key).legacyBranches, branchId = id + '/' + branch
-    if (!branches.has(branchId)) {
+    const { legacy: seen, legacyBranches: branches } = state(input.key)
+    const id = queueItemId(input.item), branchId = id + '/' + branch
+    // An unfinished line can become malformed within the same receipt-incomplete
+    // branch. Refresh both the diagnostic and the operator warning once.
+    const failureId = id + '/required-transcript-failure'
+    const firstFailure = kind === 'required-transcript-failure' && !branches.has(failureId)
+    if (firstFailure) branches.add(failureId)
+    if (firstFailure || !branches.has(branchId)) {
       branches.add(branchId)
       deps.info?.(input.key, buildCoveredLegacyBranchLog({ key: input.key, seq: input.item.accepted.seq, ts: input.item.accepted.ts, branch, candidates }))
     }
-    if (!seen.has(id)) {
+    if (firstFailure || !seen.has(id)) {
       seen.add(id)
-      const reason = buildCoveredLegacyHeldLog(input.item)
+      const reason = buildCoveredLegacyHeldLog(input.item, kind)
       deps.log(input.key, reason)
       deps.notify?.(input.key, reason, input.item.accepted.ts, input.item.accepted.seq, kind)
     }
@@ -339,7 +360,14 @@ export function createCoveredDelivery(deps: {
     const refused = new Set(item.records.flatMap(r => r.kind === 'refused' ? [r.attempt] : []))
     const delivered = new Set(item.records.flatMap(r => r.kind === 'delivered' ? [r.part] : []))
     const legacy = item.records.some(r => r.kind === 'sent' && !refused.has(r.attempt) && (!('part' in r) || !delivered.has(r.part)))
-    if (legacy && (!input.row || legacyDecision({ ...input, row: input.row, part: 1 }).held)) return false
+    if (legacy) {
+      if (!input.row) return false
+      // A stopped frontier has no dispatch part. Check the first undelivered
+      // part, as the engine does when reporting the legacy hold.
+      let part = 1
+      while (delivered.has(part)) part++
+      if (legacyDecision({ ...input, row: input.row, part }).held) return false
+    }
     const intent = item.records.find((r): r is SubmittedRecord => r.kind === 'submitted' && r.attempt === block.attempt)
     if (intent) notifyOnce(input, intent, block.reason)
     else {
@@ -425,6 +453,10 @@ export function createCoveredDelivery(deps: {
   async function result(input: CoveredDeliveryStep, intent: SubmittedRecord, r: BusyDeliveryResult): Promise<CoveredDeliveryAction> {
     checkDeliveryCurrent(input)
     const s = state(input.key), id = coveredPairId(intent), p = pairState(input.key, intent)
+    // A validated new Result can end a reporting hold even if its durable
+    // delivery transition later waits/fails. This retains no acceptance proof.
+    const wait = r.wait?.reason ?? r.reason
+    p.handover = r.final ? false : !wait || wait === 'unknown' ? undefined : wait === 'handover_in_progress'
     const safeNotStarted = r.class === 'not_started' && r.final && r.resend_safe && r.retry_with === 'new_id'
     observeAuditResult(input.key, intent, r.class === 'not_started')
     if (safeNotStarted) {
@@ -468,6 +500,7 @@ export function createCoveredDelivery(deps: {
   function holdUnknown(input: CoveredDeliveryStep, intent: SubmittedRecord, reason?: string): CoveredDeliveryAction {
     checkDeliveryCurrent(input)
     const p = pairState(input.key, intent)
+    p.handover = undefined
     p.wait = undefined; p.after = deps.now() + COVERED_DELIVERY_RETRY_MS
     if (reason !== undefined) {
       p.repeatDisabled = true
@@ -490,6 +523,7 @@ export function createCoveredDelivery(deps: {
         // A pre-dispatch row observation may have revoked predecessor proof.
         if (mayRepeat(input.key, intent) !== 'yes') throw new OwnRowSettleCancelled()
         const send_mode = coveredSendMode(input)
+        p.handover = undefined
         dispatched = true; p.repeats++
         log(input, intent, buildCoveredUnknownRepeatLog(intent.delivery_request_id, p.repeats), true)
         return c.sendKeys({ instance_id: intent.instance_id, text: input.item.fixed!.parts[intent.part - 1]!, send_mode,
@@ -522,6 +556,7 @@ export function createCoveredDelivery(deps: {
     // The next attempted observation supersedes acceptance proof even if the
     // call fails. The poll cooldown cannot authorize successor dispatch.
     s.proven.delete(coveredPairId(intent))
+    p.handover = undefined
     p.wait = undefined; p.uncertainAfter = p.after = deps.now() + COVERED_DELIVERY_POLL_MS
     let found: BusyDeliveryLookup
     try {
@@ -624,6 +659,7 @@ export function createCoveredDelivery(deps: {
       const answer = await input.call('send-keys', c => {
         checkDeliveryCurrent(input)
         if (!input.ready() || !allProven(key, intent)) throw new OwnRowSettleCancelled()
+        pairState(key, intent).handover = undefined
         const send_mode = coveredSendMode(input)
         dispatched = true
         return c.sendKeys({ instance_id: intent.instance_id, text: item.fixed!.parts[part - 1]!, send_mode,
@@ -793,6 +829,16 @@ export function createCoveredDelivery(deps: {
     adWait(key) {
       const pair = pairsFor(key).find(pairNeedsCompletion)
       return pair ? state(key).pairs.get(coveredPairId(pair.intent))?.wait : undefined
+    },
+    handoverInProgress(key) {
+      const s = states.get(key)
+      let unknown = false
+      for (const pair of pairsFor(key).filter(pairHasCustody)) {
+        const observed = s?.pairs.get(coveredPairId(pair.intent))?.handover
+        if (observed === true) return true
+        if (observed === undefined) unknown = true
+      }
+      return unknown ? undefined : false
     },
     headAdWait(key, item) {
       if (coveredItemBlocked(item)) return undefined

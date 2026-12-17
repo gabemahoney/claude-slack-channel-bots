@@ -1,9 +1,13 @@
 /**
  * persona-notifier.ts — Per-persona server notices.
  *
- * Every server notice about a persona goes only to that persona's destination
+ * Ordinary server notices about a persona go to that persona's destination
  * (the channel the one destination rule names, or its DM with `dm.contact`),
- * under its identity: the post goes through the persona's own Web client, as
+ * under its identity. The long handover hold's optional box-admin copy uses
+ * that same client and shared resolver/hold with a separate retry entry.
+ * Only Handover held and its clear have this extra audience; the destination
+ * hold's notice cap remains aggregate per persona across both audiences.
+ * Every post goes through the persona's own Web client, as
  * one top-level message with no `thread_ts` and no username or icon override.
  * The destination is resolved, and a DM opened when needed, by the shared
  * destination resolver (`persona-destination.ts`) through the one destination
@@ -158,6 +162,8 @@ export { MAX_HELD_NOTICES_PER_PERSONA }
 
 /** Per-notice options. */
 export interface PersonaNoticeOptions {
+  /** Long handover hold only: a separate copy at the optional server-wide channel. */
+  boxAdmin?: boolean
   /** Joins lost only: the builder's escaped full reference or approved name
    * excerpt, budgeted together with the body. Retained with a held notice. */
   personaRef?: string
@@ -491,6 +497,7 @@ export function createPersonaNotifier(deps: PersonaNotifierDeps): PersonaNotifie
     const holdNotice: HoldNotice = {
       message: {
         text: formatPersonaNotice(persona, notice.text, notice.options),
+        ...(notice.options?.boxAdmin ? { audience: 'box-admin' as const } : {}),
         ...(notice.options?.tracking ? { tracking: {
           ...notice.options.tracking,
           onPosted: (posted: DestinationPostedMessage) => notice.options!.tracking!.onPosted({

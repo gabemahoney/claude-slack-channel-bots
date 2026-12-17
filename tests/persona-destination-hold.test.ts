@@ -183,9 +183,9 @@ beforeEach(() => {
       }
       return real.post(persona, c, message, options)
     },
-    destinationOf: (p) => real.destinationOf(p),
+    destinationOf: (p, audience) => real.destinationOf(p, audience),
     refusalOf: (p) => real.refusalOf(p),
-    settingOf: (p) => real.settingOf(p),
+    settingOf: (p, audience) => real.settingOf(p, audience),
     forget: (key) => real.forget(key),
   }
   hold = createPersonaDestinationHold({
@@ -1138,6 +1138,59 @@ describe('held-notice retries', () => {
 // ---------------------------------------------------------------------------
 
 describe(`held-notice cap (${MAX_HELD_NOTICES_PER_PERSONA} per persona)`, () => {
+  test.each([false, true])('the aggregate cap evicts the oldest across audiences (admin first=%s)', async adminFirst => {
+    inEffect = { channel_mode: 'strict', box_admin_channel: 'C0ADMIN01' }
+    stick(C, 'post', 'not_in_channel')
+    const texts = Array.from({ length: MAX_HELD_NOTICES_PER_PERSONA + 2 }, (_, i) => `mixed-${i + 1}`)
+    for (const [i, text] of texts.entries()) await hold.deliver(C, client(C), {
+      ...notice(text), message: { text, ...(Boolean(i % 2) !== adminFirst ? { audience: 'box-admin' as const } : {}) },
+    })
+    expect(logs.filter(line => line.includes('oldest held notice dropped')).map(line => line.split(': ').at(-1))).toEqual(texts.slice(0, 2))
+    expect(hold.view(C.key).heldNotices).toBe(MAX_HELD_NOTICES_PER_PERSONA)
+    unstick(C, 'post')
+    await clock.runNext()
+    expect(postedTexts(C).slice(2).sort()).toEqual(texts.slice(2).sort())
+    expect(clock.pendingCount()).toBe(0)
+    assertNoLeak({ logs, posts: posts(C) })
+  })
+
+  test('a retry in one audience cannot be evicted by newer notices in the other', async () => {
+    inEffect = { channel_mode: 'strict', box_admin_channel: 'C0ADMIN01' }
+    const retry = makeDeferredWebApiCall()
+    stub(C).script.post.push({ kind: 'platform', error: 'not_in_channel' }, retry.outcome)
+    await deliver(C, 'oldest retry')
+    await clock.runNext()
+    stick(C, 'post', 'not_in_channel')
+    const texts = Array.from({ length: MAX_HELD_NOTICES_PER_PERSONA }, (_, i) => `admin-${i + 1}`)
+    for (const text of texts) await hold.deliver(C, client(C), { ...notice(text), message: { text, audience: 'box-admin' } })
+    expect(logs.filter(line => line.includes('oldest held notice dropped')).map(line => line.split(': ').at(-1))).toEqual([texts[0]!])
+    expect(hold.view(C.key).heldNotices).toBe(MAX_HELD_NOTICES_PER_PERSONA)
+    unstick(C, 'post'); retry.settle(); await clock.flush(); await clock.runNext()
+    expect(postedTexts(C).filter(text => text === 'oldest retry')).toHaveLength(2)
+    // Two ordinary attempts and the initial admin failure precede the drain.
+    expect(postedTexts(C).slice(3).sort()).toEqual(texts.slice(1).sort())
+    expect(clock.pendingCount()).toBe(0)
+    assertNoLeak({ logs, posts: posts(C) })
+  })
+
+  test.each(['cancel', 'cancelAll', 'removed'] as const)('%s clears both audiences with one per-persona count', async operation => {
+    inEffect = { channel_mode: 'strict', box_admin_channel: 'C0ADMIN01' }
+    stick(C, 'post', 'not_in_channel')
+    await deliver(C, 'ordinary held')
+    await hold.deliver(C, client(C), { ...notice('admin held'), message: { text: 'admin held', audience: 'box-admin' } })
+    expect(hold.view(C.key).heldNotices).toBe(2)
+    const before = logs.length
+    if (operation === 'removed') { applied.delete(C.key); await clock.runNext() }
+    else if (operation === 'cancel') hold.cancel(C.key)
+    else hold.cancelAll()
+    expect(logs.slice(before)).toHaveLength(1)
+    expect(logs.at(-1)).toContain('2 held notice(s)')
+    expect(posts(C)).toHaveLength(2) // only the original failed attempts
+    expect(hold.view(C.key)).toEqual({ held: false, heldNotices: 0, nextDueAt: undefined })
+    expect(clock.pendingCount()).toBe(0)
+    assertNoLeak({ logs, posts: posts(C) })
+  })
+
   test('past the cap the oldest held notice is dropped with one line each and never posted; the rest post in order', async () => {
     stick(C, 'post', 'not_in_channel')
     const texts = Array.from({ length: MAX_HELD_NOTICES_PER_PERSONA + 2 }, (_, i) => `n${i + 1}`)

@@ -328,7 +328,7 @@ const STARTUP_ENTRY_RE = /^\[[^\]]*\] \[([^\]]*)\] (.*)$/
 
 /** Build the real persona notifier over one stub Slack per persona of `config`. */
 export function makeNotifierHarness(
-  config: Pick<PersonaConfig, 'personas'> & Partial<Pick<PersonaConfig, 'channel_mode'>>,
+  config: Pick<PersonaConfig, 'personas'> & Partial<Pick<PersonaConfig, 'channel_mode' | 'box_admin_channel'>>,
   opts: NotifierHarnessOptions = {},
 ): NotifierHarness {
   const personas = config.personas.map(requireSupportedPersona)
@@ -373,7 +373,7 @@ export function makeNotifierHarness(
     isDryRun: () => dryRun,
     log,
     ...(recorder !== undefined ? { recordStartupError: recorder } : {}),
-    getPersonaConfig: opts.getPersonaConfig ?? (() => ({ channel_mode: config.channel_mode ?? 'strict' })),
+    getPersonaConfig: opts.getPersonaConfig ?? (() => ({ channel_mode: config.channel_mode ?? 'strict', box_admin_channel: config.box_admin_channel })),
     ownPosts: opts.ownPosts,
   })
 

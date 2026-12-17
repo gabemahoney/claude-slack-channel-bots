@@ -160,6 +160,7 @@ const SHARED_TOP_LEVEL_KEYS = [
   'port',
   'session_restart_delay',
   'health_check_interval',
+  'box_admin_channel',
   'exit_timeout',
   'stop_timeout',
   'mcp_config_path',
@@ -354,6 +355,8 @@ export interface ServerSettingsInput {
   port?: number
   session_restart_delay?: number
   health_check_interval?: number
+  /** Optional Slack channel for long handover hold alerts, in addition to the persona destination. */
+  box_admin_channel?: string
   exit_timeout?: number
   stop_timeout?: number
   mcp_config_path?: string
@@ -440,6 +443,7 @@ export interface ServerSettings {
   port: number
   session_restart_delay: number
   health_check_interval: number
+  box_admin_channel?: string
   exit_timeout: number
   stop_timeout: number
   mcp_config_path: string
@@ -727,6 +731,7 @@ function applyServerDefaults(input: ServerSettingsInput, configDir: string, cron
     port: input.port ?? 3100,
     session_restart_delay: input.session_restart_delay ?? 60,
     health_check_interval: input.health_check_interval ?? 120,
+    box_admin_channel: input.box_admin_channel,
     exit_timeout: input.exit_timeout ?? 120,
     stop_timeout: input.stop_timeout ?? 30,
     mcp_config_path: input.mcp_config_path ?? '~/.claude/slack-mcp.json',
@@ -1070,6 +1075,9 @@ function checkOptionalPositiveInteger(value: unknown, key: string, style: RuleSt
  * enumerated modes.
  */
 function validateServerTimingsAndModes(config: ServerSettings, style: RuleStyle): void {
+  if (config.box_admin_channel !== undefined && (typeof config.box_admin_channel !== 'string' || !CHANNEL_ID_RE.test(config.box_admin_channel))) {
+    throw ruleError(style, `box_admin_channel must be a Slack channel ID matching ${CHANNEL_ID_RE.source} when set.`)
+  }
   checkNonNegative(config.session_restart_delay, 'session_restart_delay', style)
   checkNonNegative(config.health_check_interval, 'health_check_interval', style)
   checkNonNegative(config.exit_timeout, 'exit_timeout', style)

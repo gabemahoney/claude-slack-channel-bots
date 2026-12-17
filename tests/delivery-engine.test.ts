@@ -1,7 +1,9 @@
 import { MCP_SERVER_NAME } from '../src/config.ts'
 import type { Client, GetResult } from 'agent-director'
 import { createDeliveryAdScope } from '../src/delivery-ad-scope.ts'
-import { COVERED_WAIT_TURN_RACED_LOG } from '../src/covered-delivery.ts'
+import { buildCoveredDeliveryBlockedNotice, COVERED_WAIT_TURN_RACED_LOG, type CoveredLegacyHoldKind } from '../src/covered-delivery.ts'
+import { ABANDON_MESSAGE_COMMAND } from '../src/abandon-message.ts'
+import { describeThrownValue } from '../src/persona-connection-errors.ts'
 import { refreshDeliveryTranscript } from '../src/session-manager.ts'
 /** production executor over a durable queue and real adapters.
  * Receipt permutations and gate lifecycle live in their
@@ -30,6 +32,8 @@ import { TYPED_SHUTDOWN_LOG_PREFIX } from '../src/delivery-shutdown.ts'
 import { beginOwnRowRead, closeOwnRowReads, openOwnRowReads, quiesceOwnRowReads } from '../src/own-row-settle.ts'
 import { THREAD_CHANNELS, THREAD_ROOTS } from './test-helpers/thread-memory.ts'
 import { assertNoLeak, LEAK_SENTINEL } from './test-helpers/credentials.ts'
+import { abandonMessageTermsIn } from './test-helpers/abandon-message-terms.ts'
+import { clearLatchTermsIn } from './test-helpers/clear-latch-terms.ts'
 import { makeRecoveryHarness, personaOf, personaRow, retryNow } from './test-helpers/recovery-harness.ts'
 import { balancedAfter, onlyCallArguments, stripComments } from './test-helpers/source-audit.ts'
 import { appendTranscript, codexPromptEntry, endedTurn, promptEntry, queueOperationEntry, replyEntry, writeTranscript } from './test-helpers/working-row-panes.ts'
@@ -4286,6 +4290,10 @@ function auditLegacyDiagnostics(captured: unknown): void {
   assertNoLeak(captured)
   expect(inspect(captured, { depth: null })).not.toContain(LEGACY_RECEIPT_BODY_MARKER)
 }
+function expectNoRecoveryCommand(notice: string): void {
+  expect(clearLatchTermsIn(notice)).toEqual([])
+  expect(abandonMessageTermsIn(notice)).toEqual([])
+}
 
 describe('b.cy9 legacy input at a covered Launch', () => {
   async function legacy(session = 'old-session') {
@@ -4320,9 +4328,12 @@ describe('b.cy9 legacy input at a covered Launch', () => {
       const step = () => h.step(mode === 'item unknownSend' ? { item: { ...h.queue.item('alpha', h.seq)!, unknownSend: true } } : {})
       for (let run = 0; run < 2; run++) {
         expect(await step()).toBe('blocked')
+        expect(h.noticeDetails).toHaveLength(run + 1)
+        expect(h.logs).toHaveLength(run + 1)
         await h.advance()
         expect(await step()).toBe('blocked')
         expect(h.noticeDetails).toHaveLength(run + 1)
+        expect(h.logs).toHaveLength(run + 1)
         expect(h.noticeDetails.at(-1)).toMatchObject({ legacyTs: slackInput().ts })
         expect(h.logs.at(-1)).toContain(slackInput().ts!)
         expect(h.calls.sendKeysCalls).toEqual([])
@@ -4387,7 +4398,6 @@ describe('b.cy9 round 2 receipt decision at a covered Launch', () => {
     const notices: string[] = [], infos: string[] = [], calls = makeStubCallLog()
     const input = slackInput({ text })
     let engine: EngineHarness | undefined, adapter: BusyHarness | undefined, current = true, stopping: Promise<void> | undefined
-    const { buildCoveredDeliveryBlockedNotice } = await import('../src/covered-delivery.ts')
     const script: StubClientOptions = { ...calls, getFn: () => adShapedRow(engine!.p().row) }
     if (rig === 'engine') engine = await harness({ onInfo: (_key, message) => infos.push(message), busySendTiming: () => timing, clientFor: async () => makeStubClient(script),
       onCoveredBlocked: (key, _reason, ts, _seq, kind) => notices.push(buildCoveredDeliveryBlockedNotice({ key }, ts, kind)) })
@@ -4435,6 +4445,104 @@ describe('b.cy9 round 2 receipt decision at a covered Launch', () => {
       async next() { const r = await queue().accept('alpha', injectedInput({ text: `${LEGACY_RECEIPT_BODY_MARKER} M${++ordinal}` })); if (r.status !== 'accepted') throw Error('fixture accept'); await queue().append('alpha', fixedRecord(r.seq, [r.item!.accepted.text])); return r.seq },
     }
   }
+  function expectTranscriptWarning(notice: string, log: string, ts: string) {
+    expect(notice).toContain('will not clear on its own')
+    expect(notice).toBe(buildCoveredDeliveryBlockedNotice({ key: 'alpha' }, ts, 'required-transcript-failure'))
+    expectNoRecoveryCommand(notice)
+    expect(log).toContain(`ts=${ts}`)
+    expect(log).toMatch(/without a valid read or (?:a )?full receipt.*will not clear on its own/i)
+    expect(log).toMatch(/check the bot terminal/i)
+    expect(log.indexOf(ABANDON_MESSAGE_COMMAND)).toBeGreaterThan(log.toLowerCase().indexOf('check the bot terminal'))
+  }
+
+  function incompleteCandidates(line: string) {
+    return JSON.parse(line.match(/ incomplete=(\[.*\]) branch=receipt-incomplete$/)![1]!)
+  }
+
+  test.each(['first check', 'unfinished', 'no later launch'] as const)(
+    'engine b.ebb: malformed resumed line warns once per life (previous state: %s)', async previous => {
+      const h = await fixture('engine', 'next_step', true, previous !== 'no later launch')
+      const ts = h.item().accepted.ts, next = await h.next()
+      expect(h.item().records.find(r => r.kind === 'sent')).toMatchObject({
+        session_id: h.row.session_id, transcript_path: h.path, transcript_size: statSync(h.path).size,
+      })
+      // The resumed session writes its first line directly onto a cut JSON fragment.
+      fs.appendFileSync(h.path, `{"type":"assistant","uuid":"${LEAK_SENTINEL}","message":{"role":"assis`)
+      const resume = () => appendTranscript(h.path, [promptEntry('resumed unrelated prompt')])
+      if (previous !== 'unfinished') resume()
+      const branches = () => h.diagnostics().infos.filter(line => line.startsWith('covered-legacy-held:'))
+      const errors = h.engine!.errors
+      const earlier = previous === 'first check' ? 0 : 1
+      if (earlier) {
+        await h.step()
+        expect(h.notices()).toEqual([buildCoveredDeliveryBlockedNotice({ key: 'alpha' }, ts, 'receipt-undecided')])
+        expect(errors).toHaveLength(1)
+        expect(describeThrownValue(errors[0])).not.toContain(ABANDON_MESSAGE_COMMAND)
+        if (previous === 'unfinished') {
+          expect(incompleteCandidates(branches()[0])).toMatchObject([{ path: h.path, reasons: ['unfinished'] }])
+          resume()
+        } else {
+          expect(branches()[0]).toEndWith('branch=no-observed-later-launch')
+          await h.observePending()
+        }
+      }
+      for (let life = 1; life <= 2; life++) {
+        if (life === 2) { await h.restart(); await h.step() }
+        else await h.clock.advance(DELIVERY_ROW_POLL_MS)
+        const count = earlier + life
+        expect(h.notices()).toHaveLength(count)
+        expect(errors).toHaveLength(count)
+        expect(errors.at(-1)).toBeInstanceOf(Error)
+        const rendered = describeThrownValue(errors.at(-1))
+        expect(rendered).toContain(ABANDON_MESSAGE_COMMAND)
+        expectTranscriptWarning(h.notices().at(-1)!, rendered, ts)
+        expect(incompleteCandidates(branches().at(-1)!)).toMatchObject([
+          { path: h.path, required: true, basis: 'current', reasons: ['malformed'] },
+        ])
+        await h.clock.advance(DELIVERY_ROW_POLL_MS * 2)
+        // A change of failure reason must not start another warning episode.
+        if (life === 2) { fs.unlinkSync(h.path); await h.clock.advance(DELIVERY_ROW_POLL_MS) }
+        await h.step()
+        expect(branches()).toHaveLength(count)
+        expect(h.notices()).toHaveLength(count)
+        expect(errors).toHaveLength(count)
+        expect(h.calls.sendKeysCalls).toEqual([])
+        expect(h.records().filter(r => ['submitted', 'delivered', 'abandoned'].includes(r.kind))).toEqual([])
+        expect(h.queue().openCount('alpha')).toBe(2)
+        expect(h.queue().item('alpha', next)?.delivered).toBe(false)
+      }
+      expect(h.notices().join('\n')).not.toContain(h.path)
+      expect(inspect(h.diagnostics(), { depth: null })).not.toContain('resumed unrelated prompt')
+    })
+
+  test('engine b.ebb: malformed required history alone keeps the ordinary retry notice', async () => {
+    const h = await fixture('engine')
+    const history = join(h.engine!.root, 'unknown-bound.jsonl')
+    h.row.prior_sessions = [priorSessionWithoutRecordedAt({ session_id: 'old', jsonl_path: history })]
+    fs.writeFileSync(history, `{${LEAK_SENTINEL}\n`)
+    await h.step()
+    const line = h.diagnostics().infos.find(line => line.endsWith('branch=receipt-incomplete'))
+    expect(incompleteCandidates(line!)).toMatchObject([
+      { path: history, required: true, basis: 'history-unknown', reasons: ['malformed'] },
+    ])
+    expect(h.notices()).toEqual([buildCoveredDeliveryBlockedNotice({ key: 'alpha' }, h.item().accepted.ts, 'receipt-undecided')])
+    expect(h.engine!.errors).toHaveLength(1)
+    expect(describeThrownValue(h.engine!.errors[0])).not.toContain(ABANDON_MESSAGE_COMMAND)
+    expect(h.calls.sendKeysCalls).toEqual([])
+  })
+
+  test('engine b.ebb: a full receipt after a malformed line still delivers without warning or resend', async () => {
+    const h = await fixture('engine')
+    fs.appendFileSync(h.path, `{${LEAK_SENTINEL}\n`)
+    appendTranscript(h.path, [{ ...promptEntry(h.item().fixed!.parts[0]), uuid: 'after-damage' }])
+    await h.step()
+    expect(h.item().records.filter(r => r.kind === 'delivered')).toMatchObject([{ receipt: { path: h.path, uuid: 'after-damage' } }])
+    expect(h.calls.sendKeysCalls).toEqual([])
+    expect(h.notices()).toEqual([])
+    expect(h.engine!.errors).toEqual([])
+    expect(h.diagnostics().infos.filter(line => line.startsWith('covered-legacy-held:'))).toEqual([])
+  })
+
   for (const rig of ['adapter', 'engine'] as const) for (const timing of ['next_step', 'after_turn'] as const) {
     test.each([false, true])(`${rig} ${timing}: round 3 AD-shaped pending to waiting (received=%p)`, async received => {
       const h = await fixture(rig, timing)
@@ -4475,7 +4583,9 @@ describe('b.cy9 round 2 receipt decision at a covered Launch', () => {
         if (mode === 'earlier instance') h.row.instance_id = 'cscb_another'
         if (mode === 'before send') await h.observePending('1970-01-01T00:00:00.000Z')
         if (mode === 'restart before pending' || mode === 'earlier row') await h.restart()
-        await h.step(); await h.clock.advance(DELIVERY_ROW_POLL_MS); await h.step()
+        await h.step()
+        expect(h.notices()).toHaveLength(1)
+        await h.clock.advance(DELIVERY_ROW_POLL_MS); await h.step()
         expect(h.calls.sendKeysCalls).toEqual([])
         expect(h.item().records.filter(r => r.kind === 'submitted' || r.kind === 'delivered')).toEqual([])
         expect(h.notices()).toHaveLength(1)
@@ -4554,25 +4664,35 @@ describe('b.cy9 round 2 receipt decision at a covered Launch', () => {
         if (mode === 'released custody block') await h.queue().append('alpha', { v: 1, kind: 'submission-blocked', seq: h.seq, attempt: 1, at: 1, reason: 'ad-input-new-launch' })
       }
       if (mode === 'unknown outcome' || mode.includes('custody block')) appendTranscript(h.path, [promptEntry(h.item().fixed!.parts[0])])
-      await h.step(); await h.step()
-      expect(h.calls.sendKeysCalls).toEqual([])
-      expect(h.records().filter(r => r.kind === 'submitted')).toHaveLength(mode === 'same life fallback' ? 1 : 0)
+      // An empty reference already failed on the fixture's pending-row step.
+      // Every other qualifying failure was introduced after that observation.
+      if (mode !== 'no path') await h.step()
+      const logs = () => h.adapter?.logs ?? h.engine!.errors.map(describeThrownValue)
       expect(h.notices()).toHaveLength(1)
+      expect(logs()).toHaveLength(1)
       expect(h.notices()[0]).toContain(h.item().accepted.ts!)
       expect(h.notices()[0]).toContain('held-legacy entry in docs/troubleshooting.md')
-      expect(h.notices()[0]).not.toMatch(/abandon-message|clear-latch/)
+      expectNoRecoveryCommand(h.notices()[0]!)
       if (mode === 'unknown outcome' || mode.includes('custody block')) expect(h.notices()[0]).toContain('will not resend it automatically')
-      else { expect(h.notices()[0]).toContain('will check it again'); expect(h.notices()[0]).not.toContain('will not resend') }
+      else if (['missing', 'unreadable', 'unparseable', 'no path'].includes(mode)) {
+        expectTranscriptWarning(h.notices()[0]!, logs()[0]!, h.item().accepted.ts)
+      } else { expect(h.notices()[0]).toContain('will check it again'); expect(h.notices()[0]).not.toContain('will not resend') }
       const branch = mode === 'unknown outcome' ? 'unknown-outcome' : mode.includes('custody block') ? 'custody-block' :
         mode.includes('session') ? 'no-session' : ['same life', 'same life fallback', 'later same-life attempt', 'missing launch', 'invalid launch'].includes(mode) ? 'no-observed-later-launch' : 'receipt-incomplete'
-      const branches = h.diagnostics().infos.filter(line => line.startsWith('covered-legacy-held:') && line.endsWith('branch=' + branch))
-      expect(branches).toHaveLength(1)
+      const branches = () => h.diagnostics().infos.filter(line => line.startsWith('covered-legacy-held:') && line.endsWith('branch=' + branch))
+      expect(branches()).toHaveLength(1)
       if (branch === 'receipt-incomplete') {
         const reasons = mode === 'missing' || mode === 'no path' ? ['missing'] : mode === 'unreadable' ? ['io'] : mode === 'unparseable' ? ['malformed'] : ['unfinished']
-        expect(JSON.parse(branches[0]!.match(/ incomplete=(\[.*\]) branch=/)![1]!)).toContainEqual(expect.objectContaining({
+        expect(incompleteCandidates(branches()[0]!)).toContainEqual(expect.objectContaining({
           path: mode === 'no path' ? '' : h.path, required: true, basis: 'current', reasons,
         }))
       }
+      await h.step()
+      expect(h.notices()).toHaveLength(1)
+      expect(logs()).toHaveLength(1)
+      expect(branches()).toHaveLength(1)
+      expect(h.calls.sendKeysCalls).toEqual([])
+      expect(h.records().filter(r => r.kind === 'submitted')).toHaveLength(mode === 'same life fallback' ? 1 : 0)
       assertNoLeak(h.diagnostics())
       expect(inspect(h.diagnostics(), { depth: null })).not.toMatch(/parser-private-detail|exception-private-detail|SyntaxError|Unexpected token/)
     })
@@ -4705,31 +4825,71 @@ describe('b.cy9 round 2 receipt decision at a covered Launch', () => {
     expect(h.item().records.filter(r => r.kind === (received ? 'delivered' : 'submitted'))).toHaveLength(1)
     expect(h.notices()).toEqual([])
   })
+  async function legacyReporter(h: Awaited<ReturnType<typeof fixture>>, mode: 'incomplete' | 'io' | 'unavailable') {
+    const { createDeliveryReceiptReader, createQueueDeliveryReceiptReader } = await import('../src/delivery-receipt.ts')
+    const infos: string[] = [], logs: string[] = [], notices: string[] = []
+    const makeAdapter = () => {
+      const reader = mode === 'io' ? createDeliveryReceiptReader({ fs: { ...fs,
+        statSync: ((...args: Parameters<typeof fs.statSync>) => {
+          if (args[0] === h.path) throw Object.assign(Error(`exception-private-detail ${LEAK_SENTINEL}`), { code: 'EACCES' })
+          return fs.statSync(...args)
+        }) as typeof fs.statSync,
+      } }) : createQueueDeliveryReceiptReader(h.queue(), 'alpha')
+      return h.adapter!.module.createCoveredDelivery({ queue: h.queue(), now: h.clock.now,
+        ...(mode !== 'unavailable' ? { readLegacyReceipt: ({ row, item, part }) => reader.read('claude', row, item, part) } : {}),
+        info: (_key, message) => infos.push(message), log: (_key, message) => logs.push(message),
+        notify: (key, _reason, ts, _seq, kind) => notices.push(buildCoveredDeliveryBlockedNotice({ key }, ts, kind)),
+      })
+    }
+    legacyDiagnosticAudits.push(() => auditLegacyDiagnostics({ infos, logs, notices }))
+    return { makeAdapter, infos, logs, notices }
+  }
+
+  test('b.ebb direct report upgrades each item once for the same persona', async () => {
+    const h = await fixture('adapter', 'next_step', true, false)
+    const next = await h.next()
+    await h.queue().append('alpha', sentRecord(next, 1, 'text', {
+      at: 0, session_id: h.row.session_id, transcript_path: h.path, transcript_size: statSync(h.path).size,
+    }))
+    const { makeAdapter, notices, logs, infos } = await legacyReporter(h, 'incomplete')
+    const adapter = makeAdapter()
+    const seqs = [h.seq, next]
+    const report = (seq: number) => adapter.reportLegacyHold({
+      key: 'alpha', row: adShapedRow(h.row), item: h.queue().item('alpha', seq)!, part: 1,
+    })
+    const timestamps = seqs.map(seq => h.queue().item('alpha', seq)!.accepted.ts)
+    expect(timestamps[0]).not.toBe(timestamps[1])
+    for (const seq of seqs) expect(report(seq)).toBe(true)
+    expect(notices).toEqual(timestamps.map(ts => buildCoveredDeliveryBlockedNotice({ key: 'alpha' }, ts, 'receipt-undecided')))
+    expect(logs).toHaveLength(2)
+    expect(infos).toHaveLength(2)
+
+    fs.appendFileSync(h.path, `{${LEAK_SENTINEL}\n`)
+    await adapter.observeLegacyLaunch('alpha', { ...h.row, state: 'pending', launch_started_at: '1970-01-01T00:00:00.500Z' })
+    for (const [i, seq] of seqs.entries()) {
+      expect(report(seq)).toBe(true)
+      expect(notices).toHaveLength(3 + i)
+      expect(logs).toHaveLength(3 + i)
+      expect(infos).toHaveLength(3 + i)
+      expectTranscriptWarning(notices.at(-1)!, logs.at(-1)!, timestamps[i])
+      expect(infos.at(-1)).toContain(`seq=${seq} ts=${timestamps[i]}`)
+    }
+    for (const seq of seqs) expect(report(seq)).toBe(true)
+    expect(notices).toHaveLength(4)
+    expect(logs).toHaveLength(4)
+    expect(infos).toHaveLength(4)
+  })
+
   for (const caller of ['report', 'submission'] as const) for (const mode of ['incomplete', 'io', 'unavailable'] as const) {
     const branch = mode === 'unavailable' ? 'receipt-unavailable' : 'receipt-incomplete'
     test(`b.ehq diagnostics: ${caller} ${mode} ${branch} includes safe detail and preserves branch/process notice dedup`, async () => {
       const h = await fixture('adapter')
-      const { createCoveredDelivery, buildCoveredDeliveryBlockedNotice } = await import('../src/covered-delivery.ts')
-      const { createDeliveryReceiptReader, createQueueDeliveryReceiptReader } = await import('../src/delivery-receipt.ts')
       // Both malformed and unfinished reasons must survive; neither raw line
       // nor parser error text may cross the log/notice boundary.
       fs.appendFileSync(h.path, `{${LEAK_SENTINEL} parser-private-detail\n{"unfinished":"${LEAK_SENTINEL}`)
       const gone = join(h.adapter!.root, 'permanently-gone-history.jsonl')
       h.row.prior_sessions = [priorSessionWithoutRecordedAt({ session_id: 'prior', jsonl_path: gone })]
-      const infos: string[] = [], logs: string[] = [], notices: string[] = []
-      const makeAdapter = () => {
-        const reader = mode === 'io' ? createDeliveryReceiptReader({ fs: { ...fs,
-          statSync: ((...args: Parameters<typeof fs.statSync>) => {
-            if (args[0] === h.path) throw Object.assign(Error(`exception-private-detail ${LEAK_SENTINEL}`), { code: 'EACCES' })
-            return fs.statSync(...args)
-          }) as typeof fs.statSync,
-        } }) : createQueueDeliveryReceiptReader(h.queue(), 'alpha')
-        return createCoveredDelivery({ queue: h.queue(), now: h.clock.now,
-          ...(mode !== 'unavailable' ? { readLegacyReceipt: ({ row, item, part }) => reader.read('claude', row, item, part) } : {}),
-          info: (_key, message) => infos.push(message), log: (_key, message) => logs.push(message),
-          notify: (key, _reason, ts, _seq, kind) => notices.push(buildCoveredDeliveryBlockedNotice({ key }, ts, kind)),
-        })
-      }
+      const { makeAdapter, infos, logs, notices } = await legacyReporter(h, mode)
       let adapter = makeAdapter()
       const invoke = async () => {
         const input = { key: 'alpha', row: adShapedRow(h.row), item: h.item(), part: 1 }
@@ -4744,7 +4904,7 @@ describe('b.cy9 round 2 receipt decision at a covered Launch', () => {
         }
       }
       for (let life = 0; life < 2; life++) {
-        await invoke(); await invoke()
+        await invoke()
         const lines = infos.filter(line => line.endsWith(`branch=${branch}`))
         expect(lines).toHaveLength(life + 1)
         const detail = JSON.parse(lines.at(-1)!.match(/ incomplete=(\[.*\]) branch=/)![1]!)
@@ -4753,14 +4913,25 @@ describe('b.cy9 round 2 receipt decision at a covered Launch', () => {
           { path: gone, origins: ['prior'], required: false, basis: 'history-gone', reasons: ['missing'] },
         ])
         expect(notices).toHaveLength(life + 1)
+        expect(logs).toHaveLength(life + 1)
+        if (mode === 'unavailable') {
+          expect(notices.at(-1)).toContain('will check it again')
+          expect(logs.at(-1)).not.toContain(ABANDON_MESSAGE_COMMAND)
+        } else expectTranscriptWarning(notices.at(-1)!, logs.at(-1)!, h.item().accepted.ts)
+        await invoke()
+        expect(infos.filter(line => line.endsWith(`branch=${branch}`))).toHaveLength(life + 1)
+        expect(notices).toHaveLength(life + 1)
+        expect(logs).toHaveLength(life + 1)
         // A different branch logs once for this item, without a second notice.
         const noSession = { key: 'alpha', row: { ...adShapedRow(h.row), session_id: '' }, item: h.item(), part: 1 }
         expect(adapter.reportLegacyHold(noSession)).toBe(true)
+        expect(infos.filter(line => line.endsWith('branch=no-session'))).toHaveLength(life + 1)
         expect(adapter.reportLegacyHold(noSession)).toBe(true)
         await invoke()
         expect(infos.filter(line => line.endsWith('branch=no-session'))).toHaveLength(life + 1)
         expect(infos.filter(line => line.endsWith(`branch=${branch}`))).toHaveLength(life + 1)
         expect(notices).toHaveLength(life + 1)
+        expect(logs).toHaveLength(life + 1)
         await h.restart()
         adapter = makeAdapter()
       }
@@ -4910,7 +5081,8 @@ describe('b.cy9 round 2 receipt decision at a covered Launch', () => {
         expect(h.calls.sendKeysCalls).toEqual([])
         expect(h.records().filter(r => r.kind === 'submitted')).toEqual([])
         expect(h.notices()).toHaveLength(1)
-        expect(h.notices()[0]).toContain('will check it again')
+        if (mode === 'unfinished') expect(h.notices()[0]).toContain('will check it again')
+        else expectTranscriptWarning(h.notices()[0]!, describeThrownValue(h.engine!.errors[0]), h.item().accepted.ts)
         // Replace damaged bytes atomically; appended data cannot repair an
         // earlier malformed line. Keep this same engine/Launch throughout.
         const replacement = join(h.engine!.root, 'repaired-secondary.jsonl')
@@ -4938,7 +5110,7 @@ describe('b.cy9 round 2 receipt decision at a covered Launch', () => {
       fs.unlinkSync(h.path)
       await h.step()
       expect(h.notices()).toHaveLength(1)
-      expect(h.notices()[0]).toContain('will check it again')
+      expectTranscriptWarning(h.notices()[0]!, describeThrownValue(h.engine!.errors[0]), h.item().accepted.ts)
       expect(h.calls.sendKeysCalls).toEqual([])
       expect(h.records().filter(r => r.kind === 'submitted' || r.kind === 'delivered')).toEqual([])
       writeTranscript(h.path, endedTurn())
@@ -4983,6 +5155,72 @@ describe('b.cy9 round 2 receipt decision at a covered Launch', () => {
   }
 })
 
+
+describe('b.ebb multipart legacy reporting after recovery', () => {
+  async function multipartHold(part: number, blocked: boolean) {
+    const callbacks: { key: string; reason: string; ts?: string; seq?: number; kind?: CoveredLegacyHoldKind }[] = []
+    const h = await harness({
+      onCoveredBlocked: (key, reason, ts, seq, kind) => callbacks.push({ key, reason, ts, seq, kind }),
+    })
+    legacyDiagnosticAudits.push(() => auditLegacyDiagnostics({ callbacks, errors: h.errors }))
+    const { row, path } = h.p()
+    Object.assign(row, { busy_send: 'covered', started_at: '1970-01-01T00:00:00.000Z' })
+    const parts = [`${LEGACY_RECEIPT_BODY_MARKER} first`, `${LEGACY_RECEIPT_BODY_MARKER} second`]
+    const { seq, ts } = (await h.accept(parts.join(''), 'alpha', parts)).accepted
+    // The delivered prefix has a healthy transcript. Only the outstanding
+    // part's recorded path vetoes a resend on the later same-session launch.
+    if (part === 2) {
+      await h.queue.append('alpha', sentRecord(seq, 1, 'text', {
+        part: 1, at: 0, session_id: row.session_id, transcript_path: path, transcript_size: statSync(path).size,
+      }))
+      appendTranscript(path, [{ ...promptEntry(parts[0]), uuid: 'first-take-in' }])
+      await h.queue.append('alpha', deliveredRecord(seq, 1, { part: 1, receipt: { path, uuid: 'first-take-in' } }))
+    }
+    const recorded = join(h.root, 'outstanding-part.jsonl')
+    writeTranscript(recorded, endedTurn())
+    await h.queue.append('alpha', sentRecord(seq, part, 'text', {
+      part, at: 2, session_id: row.session_id, transcript_path: recorded, transcript_size: statSync(recorded).size,
+    }))
+    await h.queue.append('alpha', { v: 1, kind: 'legacy-launch-observed', seq, at: 3,
+      instance_id: row.instance_id, row_started_at: row.started_at, session_id: row.session_id })
+    if (blocked) await h.queue.append('alpha', { v: 1, kind: 'submission-blocked', seq, attempt: part + 1, at: 4,
+      reason: 'damaged-submission: pair unknown; automatic resend forbidden' })
+    return { h, callbacks, recorded, seq, ts }
+  }
+
+  for (const initial of ['malformed', 'unfinished'] as const) test.each([[2, true], [1, true], [2, false]] as const)(
+    `${initial} part %i with durable block=%p reports only the current legacy hold`, async (part, blocked) => {
+      const { h, callbacks, recorded, seq, ts } = await multipartHold(part, blocked)
+      fs.appendFileSync(recorded, `{"type":"assistant","uuid":"${LEAK_SENTINEL}`)
+      const resume = () => appendTranscript(recorded, [promptEntry('unrelated resumed input')])
+      if (initial === 'malformed') resume()
+      const expected: CoveredLegacyHoldKind[] = []
+      const check = () => {
+        // Include generic callbacks, whose legacy timestamp and kind are absent.
+        expect(callbacks).toEqual(expected.map(kind => ({ key: 'alpha', reason: expect.any(String), ts, seq, kind })))
+        expect(h.keyCalls()).toEqual([])
+        expect(h.records().filter(r => r.kind === 'submitted')).toEqual([])
+        expect(h.queue.openCount('alpha')).toBe(1)
+      }
+      for (let life = 0; life < 2; life++) {
+        const unfinished = life === 0 && initial === 'unfinished'
+        await h.restartServer()
+        await h.tick()
+        expected.push(unfinished ? 'receipt-undecided' : 'required-transcript-failure')
+        check()
+        await h.advance(3 * DELIVERY_ROW_POLL_MS)
+        check()
+        if (unfinished) {
+          resume()
+          await h.clock.advance(DELIVERY_ROW_POLL_MS)
+          expected.push('required-transcript-failure')
+          check()
+          await h.advance(3 * DELIVERY_ROW_POLL_MS)
+          check()
+        }
+      }
+    })
+})
 
 test('b.sj1 a durable-only covered block reports the exact blocked notice once after restart', async () => {
   const { buildCoveredDeliveryBlockedNotice } = await import('../src/covered-delivery.ts')
@@ -5048,11 +5286,13 @@ describe('b.cy9 R1 covered legacy reporting through the production engine', () =
         const custodyRecords = () => h.records().filter(r => r.kind === 'sent' || r.kind === 'submission-blocked')
         const history = custodyRecords()
         for (let run = 0; run < 2; run++) {
-          await h.tick(); await h.advance(3000)
+          await h.tick()
+          expect(notices).toHaveLength(run + 1)
+          await h.advance(3000)
           expect(notices).toEqual(Array.from({ length: run + 1 }, () => buildCoveredDeliveryBlockedNotice({ key: 'alpha' }, item.accepted.ts,
             mode === 'durable plain' ? 'receipt-undecided' : 'unknown-outcome')))
           expect(notices.at(-1)).toContain(item.accepted.ts)
-          expect(notices.at(-1)).not.toContain('abandon-message')
+          expectNoRecoveryCommand(notices.at(-1)!)
           expect(notices.at(-1)).toContain('held-legacy entry in docs/troubleshooting.md')
           expect(calls.sendKeysCalls).toEqual([])
           expect(custodyRecords()).toEqual(history)
