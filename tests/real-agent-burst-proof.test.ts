@@ -428,15 +428,74 @@ function burstLiteralMessages() {
       'coveredReceiptBindingFailure', 'coveredAuditError', 'refusedTextSends', 'auditReceipts'],
   }
   const literals = new Set<string>()
+  let shimCalls = 0
   for (const [path, names] of Object.entries(sources)) {
     const file = ts.createSourceFile(path, readFileSync(join(import.meta.dir, path), 'utf8'), ts.ScriptTarget.Latest, true)
+    // Resolve local bindings only; do not load imports or execute the helper.
+    const options: ts.CompilerOptions = { noResolve: true, noLib: true, types: [] }
+    const host = ts.createCompilerHost(options)
+    host.getSourceFile = name => name === path ? file : undefined
+    const checker = ts.createProgram([path], options, host).getTypeChecker()
     const roots = names === null ? [file] : file.statements.flatMap(statement => {
       if (ts.isFunctionDeclaration(statement) && statement.name && names.includes(statement.name.text)) return [statement as ts.Node]
       return ts.isVariableStatement(statement) ? statement.declarationList.declarations
         .filter(d => ts.isIdentifier(d.name) && names.includes(d.name.text)) : []
     })
     if (names) expect(roots).toHaveLength(names.length)
-    const visit = (node: ts.Node) => {
+    let absentParameter: ts.ParameterDeclaration | undefined
+    let absentBinding: ts.Symbol | undefined
+    const visit = (node: ts.Node, attemptsOnly = false) => {
+      if (ts.isFunctionDeclaration(node) && node.name?.text === 'shimSends') {
+        const sendExits = node.parameters[1]!
+        expect(sendExits.name.getText(file)).toBe('sendExits')
+        expect(sendExits.initializer).toBeUndefined()
+        expect(sendExits.dotDotDotToken).toBeUndefined()
+        absentParameter = sendExits
+        absentBinding = checker.getSymbolAtLocation(sendExits.name)
+        expect(absentBinding).toBeDefined()
+        // Check the entire helper before pruning, including nested functions
+        // and branches. A shadowing declaration invalidates this bounded proof.
+        const checkBinding = (candidate: ts.Node) => {
+          if (ts.isIdentifier(candidate) && candidate.text === 'sendExits') {
+            expect(checker.getSymbolAtLocation(candidate)).toBe(absentBinding)
+          }
+          ts.forEachChild(candidate, checkBinding)
+        }
+        checkBinding(node)
+        attemptsOnly = true
+      }
+      // auditReceipts uses attempted calls, without Test 78's opt-in exit log.
+      // Verify every shimSends reference in this graph is a one-argument call
+      // before excluding only branches guarded by that absent argument.
+      if (path === 'real-agent/burst-driver.ts' && ts.isIdentifier(node) && node.text === 'receipts') {
+        // The driver's receipt namespace supports dot access only. Bracket
+        // access, destructuring and aliases require a new reachability review.
+        expect(ts.isVariableDeclaration(node.parent) && node.parent.name === node
+          || ts.isPropertyAccessExpression(node.parent) && node.parent.expression === node).toBe(true)
+      }
+      if (ts.isElementAccessExpression(node) && ts.isStringLiteralLike(node.argumentExpression)) {
+        expect(node.argumentExpression.text).not.toBe('shimSends')
+      }
+      if (ts.isIdentifier(node) && node.text === 'shimSends'
+        && !(ts.isFunctionDeclaration(node.parent) && node.parent.name === node)) {
+        const callee = ts.isPropertyAccessExpression(node.parent) && node.parent.name === node ? node.parent : node
+        expect(ts.isCallExpression(callee.parent) && callee.parent.expression === callee).toBe(true)
+        expect((callee.parent as ts.CallExpression).arguments).toHaveLength(1)
+        expect((callee.parent as ts.CallExpression).arguments.some(ts.isSpreadElement)).toBe(false)
+        shimCalls++
+      }
+      if (attemptsOnly && ts.isIfStatement(node) && ts.isBinaryExpression(node.expression)
+        && node.expression.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsEqualsToken
+        && ts.isIdentifier(node.expression.left) && checker.getSymbolAtLocation(node.expression.left) === absentBinding
+        && ts.isIdentifier(node.expression.right) && node.expression.right.text === 'undefined') {
+        expect(checker.getSymbolAtLocation(node.expression.right)?.declarations ?? []).toHaveLength(0)
+        if (node.elseStatement) visit(node.elseStatement, attemptsOnly)
+        return
+      }
+      if (attemptsOnly && ts.isIdentifier(node) && node.text === 'sendExits') {
+        // A new unguarded read or write invalidates the absent-argument proof.
+        expect(node === absentParameter?.name).toBe(true)
+      }
       let reason: ts.Expression | undefined
       if (ts.isNewExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'Error') reason = node.arguments?.[0]
       if (ts.isCallExpression(node) && ts.isIdentifier(node.expression)) {
@@ -444,10 +503,11 @@ function burstLiteralMessages() {
         if (node.expression.text === 'fail') reason = node.arguments[0]
       }
       if (reason && ts.isStringLiteral(reason)) literals.add(reason.text)
-      ts.forEachChild(node, visit)
+      ts.forEachChild(node, child => visit(child, attemptsOnly))
     }
-    roots.forEach(visit)
+    roots.forEach(root => visit(root))
   }
+  expect(shimCalls).toBeGreaterThan(0)
   return literals
 }
 test('burst allowlist contains exactly the reachable fixed assertion literals', () => {
