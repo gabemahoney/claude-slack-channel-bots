@@ -48,6 +48,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
 import {
   channelModeOf,
+  DEFAULT_QUEUED_ACK_REACTION,
   DEFAULT_REPLY_CHUNK_LIMIT,
   DEFAULT_REPLY_CHUNK_MODE,
   loadPersonaConfig,
@@ -292,22 +293,35 @@ let consoleSpy: ReturnType<typeof spyOn> | undefined
 let fetchAuthorityFiles: string[] = []
 
 /**
- * The server-wide reply settings the harness's `getReplySettings` returns
- * an ack reaction set, and the config's chunking defaults.
+ * The server-wide reply settings the harness's `getReplySettings` returns:
+ * the config's chunking defaults.
  */
 const REPLY_SETTINGS: ReplySettings = {
-  ack_reaction: 'eyes',
   reply_chunk_limit: DEFAULT_REPLY_CHUNK_LIMIT,
   reply_chunk_mode: DEFAULT_REPLY_CHUNK_MODE,
 }
 
+/** The Delivered Reaction In Force the harness's `reactionsInForce` returns for every persona. */
+const ACK_REACTION = 'eyes'
+
+/** Every persona's Reactions In Force, with `ack` as the Delivered Reaction; Off when `ack` is undefined. */
+function reactionsWith(ack: string | undefined): NonNullable<SessionToolDeps['reactionsInForce']> {
+  return () => ({ queued_ack_reaction: DEFAULT_QUEUED_ACK_REACTION, ack_reaction: ack ?? false })
+}
+
+/** The reply chunking plus the Delivered Reaction (`ack_reaction`) a test may override. */
+type ToolSettings = ReplySettings & { ack_reaction: string | undefined }
+
 /**
  * The harness's session tool deps with `overrides` applied over
- * `REPLY_SETTINGS`. Pass `ack_reaction: undefined` for no reaction configured.
+ * `REPLY_SETTINGS` and `ACK_REACTION`. Pass `ack_reaction: undefined` for no
+ * reaction configured (Off).
  */
-function depsWithReplySettings(overrides: Partial<ReplySettings>): SessionToolDeps {
-  const settings: ReplySettings = { ...REPLY_SETTINGS, ...overrides }
-  return { ...h.deps, getReplySettings: () => settings }
+function depsWithReplySettings(overrides: Partial<ToolSettings>): SessionToolDeps {
+  const { ack_reaction, ...chunking } = overrides
+  const settings: ReplySettings = { ...REPLY_SETTINGS, ...chunking }
+  const ack = 'ack_reaction' in overrides ? ack_reaction : ACK_REACTION
+  return { ...h.deps, getReplySettings: () => settings, reactionsInForce: reactionsWith(ack) }
 }
 
 /**
@@ -345,6 +359,7 @@ function makeHarness(): Harness {
   const deps: SessionToolDeps = {
     assertSendable: (p) => assertSendable(p, stateDir, inboxDir, [credentialsFile]),
     getReplySettings: () => REPLY_SETTINGS,
+    reactionsInForce: reactionsWith(ACK_REACTION),
     getPersona: (key) => personas.get(key),
     clientFor: (key) => {
       const stub = clients.get(key)
@@ -4034,8 +4049,8 @@ describe('reply joins through real Thread Memory', () => {
 // Ack reaction removal
 // ---------------------------------------------------------------------------
 
-/** Register persona `p`'s session and open a client on it over `overrides` of `REPLY_SETTINGS`. */
-function openWithSettings(p: Persona, overrides: Partial<ReplySettings> = {}) {
+/** Register persona `p`'s session and open a client on it over `overrides` of `REPLY_SETTINGS` and `ACK_REACTION`. */
+function openWithSettings(p: Persona, overrides: Partial<ToolSettings> = {}) {
   return openSession(registerSession(p.working_directory, p.key, makeTransport(), makeServer()), depsWithReplySettings(overrides))
 }
 
@@ -4047,15 +4062,15 @@ function shareAlphaChannelWithBeta(): void {
 /** The one `reactions.remove` a reply to MSG_TS in A_ALL makes, with the harness's `eyes`. */
 const REMOVE_EYES = { channel: A_ALL, timestamp: MSG_TS, name: 'eyes' }
 
-// The reaction name comes from the server-wide `ack_reaction` setting through
-// the injected `getReplySettings`. The tracker is keyed by
+// The reaction name comes from the persona's Delivered Reaction In Force
+// through the injected `reactionsInForce`. The tracker is keyed by
 // (persona, conversation, ts): a reply consumes only its own
 // persona's entry and removes the reaction through its own client.
 describe('reply — ack reaction removal', () => {
-  test.each<[string, Partial<ReplySettings>, string]>([
+  test.each<[string, Partial<ToolSettings>, string]>([
     ['the harness default', {}, 'eyes'],
     ['another configured name', { ack_reaction: 'hourglass' }, 'hourglass'],
-  ])("a tracked ack is removed once, by the server-wide ack_reaction name (%s), through the persona's client; a second reply does not remove it again", async (_label, overrides, name) => {
+  ])("a tracked ack is removed once, by the persona's Delivered Reaction In Force (%s), through the persona's client; a second reply does not remove it again", async (_label, overrides, name) => {
     trackAck(h.alpha.key, A_ALL, MSG_TS)
     const session = await openWithSettings(h.alpha, overrides)
 
@@ -4081,10 +4096,10 @@ describe('reply — ack reaction removal', () => {
 
   // Each row tracks an entry for Alpha Bot, so a reply that ignored the
   // message, the missing message_id or the missing setting would remove it.
-  test.each<[string, string, Partial<ReplySettings>, Record<string, unknown>]>([
+  test.each<[string, string, Partial<ToolSettings>, Record<string, unknown>]>([
     ['an ack tracked for another message only', '1700000000.000999', {}, { chat_id: A_ALL, text: 'hi', message_id: MSG_TS }],
     ['reply without message_id', MSG_TS, {}, { chat_id: A_ALL, text: 'hi' }],
-    ['no ack_reaction configured', MSG_TS, { ack_reaction: undefined }, { chat_id: A_ALL, text: 'hi', message_id: MSG_TS }],
+    ['the Delivered Reaction In Force Off', MSG_TS, { ack_reaction: undefined }, { chat_id: A_ALL, text: 'hi', message_id: MSG_TS }],
   ])('%s → the reply posts and no reactions.remove call', async (_label, trackedTs, overrides, args) => {
     trackAck(h.alpha.key, A_ALL, trackedTs)
     const session = await openWithSettings(h.alpha, overrides)
@@ -4097,12 +4112,14 @@ describe('reply — ack reaction removal', () => {
     expect(stubOf(h.beta).callLog).toEqual([])
   })
 
-  test("two personas tracking one message: A's reply removes only A's reaction, through A's client, then B's reply removes only B's, through B's", async () => {
+  test("two personas tracking one message: A's reply removes only A's reaction, through A's client, then B's reply removes only B's own Delivered Reaction, through B's", async () => {
     shareAlphaChannelWithBeta()
     trackAck(h.alpha.key, A_ALL, MSG_TS)
     trackAck(h.beta.key, A_ALL, MSG_TS)
-    const alpha = await openWithSettings(h.alpha)
-    const beta = await openWithSettings(h.beta)
+    // One lookup for both sessions: each removal reads its own persona's key.
+    const own: SessionToolDeps['reactionsInForce'] = key => ({ queued_ack_reaction: DEFAULT_QUEUED_ACK_REACTION, ack_reaction: key === h.beta.key ? 'hourglass' : 'eyes' })
+    const alpha = await openSession(registerSession(h.alpha.working_directory, h.alpha.key, makeTransport(), makeServer()), { ...depsWithReplySettings({}), reactionsInForce: own })
+    const beta = await openSession(registerSession(h.beta.working_directory, h.beta.key, makeTransport(), makeServer()), { ...depsWithReplySettings({}), reactionsInForce: own })
 
     await alpha.call('reply', { chat_id: A_ALL, text: 'from alpha', message_id: MSG_TS })
 
@@ -4112,7 +4129,7 @@ describe('reply — ack reaction removal', () => {
     await beta.call('reply', { chat_id: A_ALL, text: 'from beta', message_id: MSG_TS })
 
     expect(stubOf(h.alpha).calls.reactionsRemove).toEqual([REMOVE_EYES])
-    expect(stubOf(h.beta).calls.reactionsRemove).toEqual([REMOVE_EYES])
+    expect(stubOf(h.beta).calls.reactionsRemove).toEqual([{ ...REMOVE_EYES, name: 'hourglass' }])
     expect(stubOf(h.beta).calls.postMessage.map((c) => c.channel)).toEqual([A_ALL])
   })
 
@@ -4163,17 +4180,21 @@ describe('reply — ack reaction removal', () => {
 
 // A react on the triggering message answers it like a correlated reply.
 describe('react — ack reaction removal', () => {
-  test("a react removes only its own persona's tracked ack, once, through its own client", async () => {
+  test.each<[string, Partial<ToolSettings>, (typeof REMOVE_EYES)[]]>([
+    ['removing its Delivered Reaction In Force', {}, [REMOVE_EYES]],
+    ['with no Slack call while its Delivered Reaction is Off', { ack_reaction: undefined }, []],
+  ])("a react answers only its own persona's tracked ack, once, through its own client, %s", async (_label, overrides, removed) => {
     shareAlphaChannelWithBeta()
     trackAck(h.alpha.key, A_ALL, MSG_TS)
     trackAck(h.beta.key, A_ALL, MSG_TS)
-    const alpha = await openWithSettings(h.alpha)
+    const alpha = await openWithSettings(h.alpha, overrides)
 
     expect((await alpha.call('react', TOOL_ARGS.react(A_ALL))).isError).toBeUndefined()
     await alpha.call('react', { ...TOOL_ARGS.react(A_ALL), emoji: 'tada' })
 
-    expect(stubOf(h.alpha).calls.reactionsRemove).toEqual([REMOVE_EYES])
+    expect(stubOf(h.alpha).calls.reactionsRemove).toEqual(removed)
     expect(stubOf(h.beta).callLog).toEqual([])
+    expect(consumeAck(h.alpha.key, A_ALL, MSG_TS)).toBe(false)
     expect(consumeAck(h.beta.key, A_ALL, MSG_TS)).toBe(true)
   })
 

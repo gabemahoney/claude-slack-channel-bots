@@ -308,7 +308,7 @@ async function preparePersona(context: ForcedCallContext): Promise<PreparedPerso
   installDeliveryLookup((wanted) => config.personas.find((entry) => entry.key === wanted && isSupportedPersona(entry)), () => config)
   const preparePrompt = await packageFunction<(config: unknown, stateDir: string) => string>(context, 'bot-system-prompt.ts', 'prepareBotSystemPrompt')
   const stateDir = await packageFunction<() => string>(context, 'config.ts', 'resolveServerStateDir')
-  const installPromptGate = await packageFunction<(prepare: (key: string) => void) => void>(context, 'session-manager.ts', 'setSystemPromptPreparer')
+  const installPromptGate = await packageFunction<(prepare: (persona: unknown) => void) => void>(context, 'session-manager.ts', 'setSystemPromptPreparer')
   installPromptGate(() => { preparePrompt(config, stateDir()) })
   return { persona, config, key }
 }

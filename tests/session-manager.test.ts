@@ -308,7 +308,7 @@ import { _resetConfigDirFs, _resetConfiguredPersonaQuery, _resetFindMissingMemo,
 import { useImmediateTypingLifecycle } from './test-helpers/legacy-typing.ts'
 useImmediateTypingLifecycle()
 
-import type { Client, GetResult, ListRow, SpawnParams, StatusResult } from 'agent-director'
+import type { Client, GetResult, SpawnParams, StatusResult } from 'agent-director'
 import { UNUSABLE_RECORDED_NAME_PHRASE } from '../src/ad-description-phrases.ts'
 import {
   AD_ERROR_CLASS_CONFIG,
@@ -668,6 +668,7 @@ import {
   errTmuxUnresponsiveAfterDuplicateSession,
   errUnknownErrorName,
   errUnusableName,
+  fullRowOverrides,
   holdFindMissing,
   holdSpawns,
   KILL_FAILED_DESCRIPTIONS,
@@ -694,6 +695,7 @@ import {
   type CannedResponse,
   type CannedRowPersona,
   type FindMissingRowPlacement,
+  type FullListRow,
   type PersonaGetResultOverrides,
   type StubClient,
   type StubClientOptions,
@@ -3761,11 +3763,11 @@ function countDeferredLines(errLog: string): number {
 }
 
 /**
- * A pre-persona row as the start sweep's `list` answers it: only the
- * `service` and `channel` labels, in `state`, with instance id `id` and the
- * tmux session that id names.
+ * A pre-persona row as a full list fixture (the start sweep's `list` answers
+ * its Light Row, a `get` of it the full row): only the `service` and `channel`
+ * labels, in `state`, with instance id `id` and the tmux session that id names.
  */
-function prePersonaRow(state: string, id = `cscb_old_${state}_C0OLD`): import('agent-director').ListRow {
+function prePersonaRow(state: string, id = `cscb_old_${state}_C0OLD`): FullListRow {
   return cannedListRow({
     instance_id: id,
     state,
@@ -3827,12 +3829,12 @@ function startupEntriesIn(log: string, classLabel: string): string[] {
 type SweepOrdinaryQuotes = Extract<KillFailureAlertContent, { version: typeof KILL_FAILURE_VERSION_ORDINARY }>['quotes']
 
 /** The start sweep's kill-failure alert entry text for `row`: `instanceId=<id> (start sweep): <text>`, the log-only closing, unescaped. */
-function sweepAlertEntry(row: import('agent-director').ListRow, content: KillFailureAlertContent): string {
+function sweepAlertEntry(row: FullListRow, content: KillFailureAlertContent): string {
   return killFailureAlertEntryText(`instanceId=${row.instance_id}`, KILL_FAILURE_CONTEXT_START_SWEEP, killFailureAlertText(content, KILL_FAILURE_CLOSING_LOG_ONLY, false))
 }
 
 /** The survivor version's `persona-kill-survivor` entry for a sweep kill of `row` whose earlier try named `survivorDescription`. */
-function sweepSurvivorEntry(row: import('agent-director').ListRow, survivorDescription: string): string {
+function sweepSurvivorEntry(row: FullListRow, survivorDescription: string): string {
   return sweepAlertEntry(row, { version: KILL_FAILURE_VERSION_SURVIVOR, session: row.tmux_session_name, survivorDescription })
 }
 
@@ -3844,7 +3846,7 @@ function sweepSurvivorEntry(row: import('agent-director').ListRow, survivorDescr
  * calls for it; none for a kill whose tries a shutdown stopped.
  */
 function sweepKillFailedEntry(
-  row: import('agent-director').ListRow,
+  row: FullListRow,
   persona: string | undefined,
   outcome: KillOutcome,
   ordinary?: SweepOrdinaryQuotes,
@@ -4081,7 +4083,7 @@ describe('reconcileOrphans: the start sweep by persona kills its live strays wit
   }
 
   /** A swept row of persona `persona` (`alpha`'s directory), id `id`, listed `state`. */
-  const sweptRow = (cfg: PersonaConfig, home: string, id: string, persona: string, state = 'waiting'): import('agent-director').ListRow =>
+  const sweptRow = (cfg: PersonaConfig, home: string, id: string, persona: string, state = 'waiting'): FullListRow =>
     cannedListRow({ instance_id: id, state, labels: { service: 'cscb', persona } }, personaOf(cfg, 'alpha'), home)
 
   test('kills, with no delete, exactly the live rows with an absent persona, a wrong instance ID or a wrong cwd, and a live pre-persona row; keeps every row; leaves correct rows alone', async () => {
@@ -4333,7 +4335,7 @@ describe('reconcileOrphans: the start sweep by persona kills its live strays wit
     /** What one stub-driven sweep did. */
     interface StubSweep {
       readonly result: Awaited<ReturnType<typeof reconcileOrphans>>
-      readonly rows: readonly import('agent-director').ListRow[]
+      readonly rows: readonly FullListRow[]
       readonly killCalls: string[]
       readonly statusCalls: string[]
       readonly deleteCalls: string[][]
@@ -4351,7 +4353,7 @@ describe('reconcileOrphans: the start sweep by persona kills its live strays wit
      * calls by instance id, the log and the startup-errors entries, leak-checked.
      */
     async function sweepListed(
-      rows: (cfg: PersonaConfig, home: string) => import('agent-director').ListRow[],
+      rows: (cfg: PersonaConfig, home: string) => FullListRow[],
       script: Pick<StubClientOptions, 'killError' | 'killResult' | 'killQueue' | 'statusQueue' | 'statusError'>,
     ): Promise<StubSweep> {
       const readLog = captureStartupErrors()
@@ -4499,7 +4501,7 @@ describe('reconcileOrphans: the start sweep by persona kills its live strays wit
     ]
 
     /** The two kinds of live stray: alpha's swept row under another instance id (named as the sweep names it), and a pre-persona row. */
-    const STRAY_ROWS: ReadonlyArray<readonly [string, (cfg: PersonaConfig, home: string) => import('agent-director').ListRow, string | undefined]> = [
+    const STRAY_ROWS: ReadonlyArray<readonly [string, (cfg: PersonaConfig, home: string) => FullListRow, string | undefined]> = [
       ['a configured persona\'s swept row', (cfg, home) => cannedListRow({ instance_id: 'cscb_alpha_old' }, personaOf(cfg, 'alpha'), home), renderPersonaRef('alpha', 'alpha')],
       ['a live pre-persona row', () => prePersonaRow('waiting'), undefined],
     ]
@@ -5029,7 +5031,7 @@ describe('reconcileOrphans: the start sweep by persona kills its live strays wit
       const findMissingCalls: import('agent-director').FindMissingParams[] = []
       const stub = installStub()
       stub.list = async () => ({ spawns: [...rows.values()] })
-      stub.get = async (params) => cannedGetResult(rows.get(params.instance_id)!)
+      stub.get = async (params) => cannedGetResult(fullRowOverrides(rows.get(params.instance_id)!))
       stub.kill = async (params) => {
         killCalls.push(params.instance_id)
         // The survivor's kill reports success while its session lives on.
@@ -5166,7 +5168,7 @@ describe('reconcileOrphans: the start sweep by persona kills its live strays wit
       expectNoNoteLatch(h)
     })
 
-    test.each<[string, Readonly<Record<string, RetiredKeySeed>>, (h: RecoveryHarness) => ListRow[], number]>([
+    test.each<[string, Readonly<Record<string, RetiredKeySeed>>, (h: RecoveryHarness) => FullListRow[], number]>([
       ['every absent key already recorded with no mark', { [LAUNCH_START_ABSENT_PERSONA_KEY]: { cause: RETIRED_KEY_CAUSE_REMOVED } }, (h) => [absentRow(h, LAUNCH_START_ABSENT_PERSONA_KEY, { state: 'ended' })], 1],
       ['no absent persona\'s row listed', { [LAUNCH_START_ABSENT_PERSONA_KEY]: { cause: RETIRED_KEY_CAUSE_REMOVED } }, (h) => [listed(h, h.keys[0]!)], 0],
     ])('nothing new to record (%s): no write, the record file byte-identical and no store line', async (_label, seeded, rows, named) => {
@@ -5223,7 +5225,7 @@ describe('reconcileOrphans: the start sweep by persona kills its live strays wit
     })
 
     // P's own row carrying the note latches P in every state, whatever its cwd.
-    test.each<[string, string, (h: RecoveryHarness) => Partial<ListRow>]>([
+    test.each<[string, string, (h: RecoveryHarness) => Partial<FullListRow>]>([
       ['in P\'s working directory', 'waiting', () => ({})],
       ['in P\'s working directory', LIVENESS_DEAD_ROW_ENDED, () => ({})],
       ['in another existing cwd', 'waiting', (h) => ({ cwd: h.home })],
@@ -5249,7 +5251,7 @@ describe('reconcileOrphans: the start sweep by persona kills its live strays wit
       ...launchStartCurrentLifeOf('list').slice(0, 1).map((row) => ({
         ...row,
         name: `${row.name}, provenance_conflict note`,
-        build: (persona: CannedRowPersona, home: string): ListRow => ({ ...row.build(persona, home), liveness_note: provenanceNote }),
+        build: (persona: CannedRowPersona, home: string): FullListRow => ({ ...row.build(persona, home), liveness_note: provenanceNote }),
       })),
     ]
 
@@ -5277,7 +5279,7 @@ describe('reconcileOrphans: the start sweep by persona kills its live strays wit
 
     // The note on a row that is not a configured persona's own latches no one.
     // Each such row is live, so with no latch the sweep kills it as today.
-    test.each<[string, (h: RecoveryHarness, p: string) => ListRow]>([
+    test.each<[string, (h: RecoveryHarness, p: string) => FullListRow]>([
       ['a row labelled P under another instance id', (h, p) => listed(h, p, { instance_id: `${personaInstanceId(p)}_old`, liveness_note: provenanceNote })],
       ['an absent persona\'s own row', (h) => absentRow(h, LAUNCH_START_ABSENT_PERSONA_KEY, { liveness_note: provenanceNote })],
       ['a pre-persona row', () => ({ ...prePersonaRow('waiting'), liveness_note: provenanceNote })],
@@ -5356,7 +5358,7 @@ describe('reconcileOrphans: the start sweep by persona kills its live strays wit
 
     // list half: a restart is two harness lifetimes
     // over the same listed row; the second starts with P unlatched.
-    test.each<[string, (h: RecoveryHarness, p: string) => ListRow, (h: RecoveryHarness, p: string) => void]>([
+    test.each<[string, (h: RecoveryHarness, p: string) => FullListRow, (h: RecoveryHarness, p: string) => void]>([
       ['carries provenance_conflict', (h, p) => listed(h, p, { liveness_note: provenanceNote }), (h, p) => expectNoteLatchedOnce(h, p, latchRowStateRead('waiting'))],
       [
         'reads pending with no launch start',
@@ -5602,7 +5604,7 @@ describe('reconcileOrphans: the start sweep by persona kills its live strays wit
     // left unkilled count as kept, and it logs one stop line and its summary.
     describe('the shutdown stop', () => {
       /** P's own row with the note (P latches), an absent persona's row (its key recorded) and B's row under another instance id (swept). */
-      function stopRows(h: RecoveryHarness, p: string, b: string): ListRow[] {
+      function stopRows(h: RecoveryHarness, p: string, b: string): FullListRow[] {
         return [
           listed(h, b, { instance_id: `${personaInstanceId(b)}_old` }),
           listed(h, p, { liveness_note: provenanceNote }),
@@ -5892,7 +5894,7 @@ describe('reconcileOrphans: the start sweep by persona kills its live strays wit
     })
 
     /** The sweep's two holds: an absent persona's live row (its kill succeeds, held by the listing) and B's row under another instance id (its kill fails, held by the failure and marked). */
-    function heldRows(h: RecoveryHarness, b: string): { absent: ListRow; bOld: ListRow } {
+    function heldRows(h: RecoveryHarness, b: string): { absent: FullListRow; bOld: FullListRow } {
       const absent = absentRow(h, LAUNCH_START_ABSENT_PERSONA_KEY)
       const bOld = listed(h, b, { instance_id: `${personaInstanceId(b)}_old`, cwd: h.home })
       h.script({ killQueue: [cannedOk(cannedKillResult(true)), ...Array.from({ length: KILL_RETRY_TRIES }, () => cannedErr<StubKillResult>(errTmuxKillFailed()))] })
@@ -9619,7 +9621,7 @@ describe('ErrJsonlMissing amnesia diagnostic + honest counters', () => {
     const stub = installAmnesia({ cfg, ...calls, getResult: {
       jsonl_path: '/ad/opaque/current-rollout.jsonl', session_id: 'current-session', cwd: CWD,
       transcript_status: 'rotated', started_at: '2026-09-20T05:00:00Z',
-      prior_sessions: [{ session_id: 'old-session', jsonl_path: '/ad/history.jsonl' }],
+      prior_sessions: [{ session_id: 'old-session', jsonl_path: '/ad/history.jsonl', recorded_at: '2026-09-20T05:30:00Z' }],
     } })
     const originalGet = stub.get.bind(stub), originalSpawn = stub.spawn.bind(stub)
     stub.get = async params => { order.push('get'); return originalGet(params) }
@@ -18985,12 +18987,12 @@ describe('resume\'s no-transcript answers go on to one reuse spawn of the same i
 
   test('AD 0.12 unmessaged same-agent reuse with rotated history diagnoses ErrJsonlMissing before reuse, preserving uncertainty', async () => {
     const { h, p } = buildRecoveryCase()
-    // The native CLI includes these history fields beyond the SDK row type.
+    // A rotated transcript: no current path, and one archived session of this life.
     const rotatedRow = {
       ...ENDED_WITH_SESSION,
       jsonl_path: undefined,
       transcript_status: 'rotated',
-      prior_sessions: [{ session_id: 'previous-session', jsonl_path: '/archived/previous.jsonl' }],
+      prior_sessions: [{ session_id: 'previous-session', jsonl_path: '/archived/previous.jsonl', recorded_at: '2026-05-24T12:30:00Z' }],
     }
     h.script({
       ...collided(h, harnessPersona(h, p), rotatedRow),

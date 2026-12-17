@@ -1,12 +1,12 @@
 # agent-director
 
-CSCB requires agent-director CLI 0.19.0 or later for server start and Bot Launches; its exact client pin is `agent-director@0.19.1`. This CSCB release and agent-director 0.19.0 install together: [Upgrading to per-Bot Agent Delivery](migration.md#upgrading-to-per-bot-agent-delivery). Covered busy-send instances have additional compatibility limits below. Workers require Claude Code 2.1.280 or later.
+CSCB requires agent-director CLI 0.19.0 or later for server start and Bot Launches; its exact client pin is `agent-director@0.21.1`. This CSCB release and agent-director 0.21.1 install together: [Upgrading to per-Bot Agent Delivery](migration.md#upgrading-to-per-bot-agent-delivery). Covered busy-send instances have additional compatibility limits below. Workers require Claude Code 2.1.280 or later.
 
 CSCB runs every bot through [agent-director](https://github.com/gabemahoney/agent-director), installed system-wide. This page covers checking that install, the `install-cscb` skill that walks you through a failed check, and the agent-director settings CSCB reads.
 
 ## Delivery and reconnect compatibility
 
-CSCB chooses delivery per persona from agent-director's `get` result. Instances with `busy_send` absent or `not_covered` support delivery and automatic reconnect with the pinned client. The bundled `agent-director@0.19.1` client also supports covered delivery when agent-director reports `busy_send: covered` and the persona is connected and ready for delivery. A successful install check does not establish covered-delivery support.
+CSCB chooses delivery per persona from agent-director's `get` result. Instances with `busy_send` absent or `not_covered` support delivery and automatic reconnect with the pinned client. The bundled `agent-director@0.21.1` client also supports covered delivery when agent-director reports `busy_send: covered` and the persona is connected and ready for delivery. A successful install check does not establish covered-delivery support.
 
 With a matching busy-send client and agent-director 0.19.0 or later (release candidates included), covered reconnect conditionally pauses the waiting persona, then resumes with explicit Agent Delivery in the same Conversation, replacing its worker once. Startup recovery, restored service after an Agent Delivery refusal and missing delivery route recovery use this path, including with `session_restart_delay: 0`.
 
@@ -24,7 +24,7 @@ A refused Bot keeps its identity and durable state and receives no persona-speci
 | This CSCB + AD without the guard | Existing behavior; that AD still permits the duplicate-session resume. |
 | Older CSCB + AD with the guard | AD refuses; CSCB remains non-destructive, but covered reconnect can reach its uncertain-outcome deadline and report `automatic reconnect disabled`. Clearing the holder later does not restart that exhausted recovery. |
 
-The guard belongs to the AD runtime executing resume, including a retained delegate; the client pin and AD version floors are unchanged. See [the debug skill](../skills/debug-slack-channel-bots/SKILL.md#resume-refused-because-another-row-records-the-session) for logs and recovery.
+The guard belongs to the AD runtime executing resume, including a retained delegate; this refusal handling needs no further client-pin or AD-floor change. See [the debug skill](../skills/debug-slack-channel-bots/SKILL.md#resume-refused-because-another-row-records-the-session) for logs and recovery.
 
 ---
 
@@ -82,7 +82,9 @@ The skill is not auto-installed by `bun install`; fetch it from CSCB's GitHub re
    /install-cscb
    ```
 
-The skill names the current joint installation, [downgrade procedure](migration.md#downgrading-to-an-earlier-release) and bundled client pin. It repeats `bun run install-check` and relays its notes exactly; it installs or upgrades nothing. The Phase 1 and Agent Delivery notes retain the distinct meanings above, and neither admits server start.
+The skill names the current joint installation, [downgrade procedure](migration.md#downgrading-to-an-earlier-release) and bundled `agent-director@0.21.1` client. It repeats `bun run install-check` and relays its notes exactly; it installs or upgrades nothing.
+
+The Phase 1 and Agent Delivery notes retain the distinct meanings above, and neither admits server start. Unknown note text stays visible for diagnosis.
 
 Missing/too-old installs and unreadable client-floor metadata end the skill.
 The first two follow the current joint procedure, including stopped-caller

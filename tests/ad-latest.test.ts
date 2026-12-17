@@ -612,7 +612,7 @@ describe('pinned published AD access transitions', () => {
 })
 
 describe('b.htp bounded base-read diagnostics', () => {
-  const image = 'cscb-ci-base:v13'
+  const image = 'cscb-ci-base:v16'
   const immutable = `sha256:${'a'.repeat(64)}`
   const labels = [
     ['dockerfile-read', 'read docker/Dockerfile.test'],
@@ -650,7 +650,7 @@ describe('b.htp bounded base-read diagnostics', () => {
     })
   })
 
-  test.each(['FROM unrelated\nunchecked', 'cscb-ci-base:v13; echo unchecked', `sha256:${'A'.repeat(64)}`, ''])('does not echo invalid image input %j', invalidImage => {
+  test.each(['FROM unrelated\nunchecked', 'cscb-ci-base:v16; echo unchecked', `sha256:${'A'.repeat(64)}`, ''])('does not echo invalid image input %j', invalidImage => {
     expect(baseDiagnostics.AD_BASE_READ_UNRESOLVED_IMAGE).toBe('cscb-ci-base:vN (unresolved)')
     const error = baseDiagnostics.createAdBaseReadError({ image: invalidImage, operation: 'record-read', cause: 'failed' })
     expect(error.baseRead?.image).toBe('cscb-ci-base:vN (unresolved)')

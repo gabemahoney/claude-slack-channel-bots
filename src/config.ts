@@ -295,6 +295,8 @@ export const PERSONA_ENTRY_KEYS: readonly (keyof PersonaInput)[] = [
   'model',
   'effort',
   'reaction_notices',
+  'queued_ack_reaction',
+  'ack_reaction',
   'agent_delivery',
   'busy_send_timing',
 ]
@@ -528,6 +530,17 @@ export interface PersonaDmInput {
   contact?: string
 }
 
+/** A persona's acknowledgement emoji name, or Off. */
+export type PersonaReaction = string | false
+
+/**
+ * Keys whose resolved values retain own/inherited provenance. The prompt
+ * settings append_system_prompt_file and system_prompt_mode join ahead of
+ * the reaction keys when added; legacy inheritance settings stay separate.
+ */
+export const PERSONA_OWN_SETTING_KEYS = ['queued_ack_reaction', 'ack_reaction'] as const
+export type PersonaOwnSettingKey = (typeof PERSONA_OWN_SETTING_KEYS)[number]
+
 /** A persona entry as written in the file. */
 export interface PersonaInput {
   /** Persona identity: a non-empty string with no format rule. */
@@ -551,6 +564,10 @@ export interface PersonaInput {
   effort?: EffortLevel
   /** Whether the persona receives Reaction Notices, in both modes: per persona only, with no top-level value. Defaults to `true`. */
   reaction_notices?: boolean
+  /** Queued acknowledgement: own emoji or Off, else the top-level value. */
+  queued_ack_reaction?: PersonaReaction
+  /** Delivered acknowledgement: own emoji or Off, else the top-level value. */
+  ack_reaction?: PersonaReaction
   /** Required Agent Delivery; never defaulted or inherited. */
   agent_delivery: AgentDelivery
   /** Busy Send only; absent means next_step. Never inherited. */
@@ -612,6 +629,12 @@ export interface PersonaFields {
   effort?: EffortLevel
   /** The persona's own `reaction_notices`, `true` when unset. Never inherited. */
   reaction_notices: boolean
+  /** Effective queued acknowledgement: own emoji or Off, else the top-level value. */
+  queued_ack_reaction: PersonaReaction
+  /** Effective delivered acknowledgement: own emoji or Off, else the top-level value. */
+  ack_reaction: PersonaReaction
+  /** True exactly when the entry defines the key, even if it equals the default. */
+  own_settings: Readonly<Record<PersonaOwnSettingKey, boolean>>
   /** Busy Send only; absent means next_step, including older records. */
   busy_send_timing?: BusySendTiming
 }
@@ -650,19 +673,20 @@ export interface PersonaConfig extends ServerSettings {
 }
 
 /**
- * Server-wide acknowledgement and reply settings. They take effect at server start.
+ * Server-wide reply chunking settings. They take effect at server start. The
+ * acknowledgement reactions are not here: each persona's come from its
+ * Reactions In Force (`persona-reactions.ts`).
  */
-export type ReplySettings = Pick<PersonaConfig, 'queued_ack_reaction' | 'ack_reaction' | 'reply_chunk_limit' | 'reply_chunk_mode'>
+export type ReplySettings = Pick<PersonaConfig, 'reply_chunk_limit' | 'reply_chunk_mode'>
 
 /**
- * The server-wide reply settings of `config`. With no
- * configuration (before the server's start resolves): no reaction and the
- * default chunking. Pure; does not mutate the input.
+ * The server-wide reply chunking settings of `config`: exactly
+ * `reply_chunk_limit` and `reply_chunk_mode`. With no configuration (before
+ * the server's start resolves): the default chunking. Pure; does not mutate
+ * the input.
  */
 export function replySettingsOf(config: PersonaConfig | null | undefined): ReplySettings {
   return {
-    queued_ack_reaction: config?.queued_ack_reaction,
-    ack_reaction: config?.ack_reaction,
     reply_chunk_limit: config?.reply_chunk_limit ?? DEFAULT_REPLY_CHUNK_LIMIT,
     reply_chunk_mode: config?.reply_chunk_mode ?? DEFAULT_REPLY_CHUNK_MODE,
   }
@@ -1228,7 +1252,7 @@ const UNCHECKED_TOP_LEVEL_PATH_KEYS = [
 ] as const
 
 /** The resolved persona configuration without its personas. */
-type PersonaServerSettings = Omit<PersonaConfig, 'personas'>
+type PersonaServerSettings = Omit<PersonaConfig, 'personas'> & Required<Pick<PersonaConfig, 'queued_ack_reaction' | 'ack_reaction'>>
 
 /**
  * Default, resolve and validate the server-wide settings of a persona-shape
@@ -1299,6 +1323,8 @@ function validatePersonaServerSettings(settings: PersonaServerSettings): void {
 interface InheritedPersonaSettings {
   claude_config_dir?: string
   stop_hook_bootstrap: boolean
+  queued_ack_reaction: string
+  ack_reaction: string
 }
 
 function isJsonObject(value: unknown): value is Record<string, unknown> {
@@ -1438,6 +1464,16 @@ function checkPersonaCrossSettings(
   }
 }
 
+/** Reaction-only value rule; rejected values never enter the diagnostic. */
+function parsePersonaReaction(
+  value: unknown,
+  setting: 'queued_ack_reaction' | 'ack_reaction',
+  style: RuleStyle,
+): PersonaReaction | undefined {
+  if (value === undefined || value === false || isNonEmptyString(value)) return value
+  throw ruleError(style, `${setting} must be a non-empty string or false when set.`)
+}
+
 /** Parse the shared channels, DMs and required destination for one persona. Trusted removal provenance comes only from the recovered authority, never submitted JSON. Errors identify settings without echoing rejected values. */
 function parsePersonaEntry(
   raw: unknown,
@@ -1478,6 +1514,8 @@ function parsePersonaEntry(
   }
   const ownReactionNotices = raw['reaction_notices']
   if (ownReactionNotices !== undefined) checkBoolean(ownReactionNotices, 'reaction_notices', style)
+  const ownQueuedReaction = parsePersonaReaction(raw['queued_ack_reaction'], 'queued_ack_reaction', style)
+  const ownAckReaction = parsePersonaReaction(raw['ack_reaction'], 'ack_reaction', style)
   const channels = parseChannels((raw['channels'] as Record<string, unknown>[] | undefined) ?? [], style)
   const dm = parseDm(raw['dm'] as Record<string, unknown> | undefined, style)
   const permission_prompts = parsePermissionPrompts(raw['permission_prompts'], style)
@@ -1498,6 +1536,12 @@ function parsePersonaEntry(
     ...(model !== undefined ? { model } : {}),
     ...(effort !== undefined ? { effort: effort as EffortLevel } : {}),
     reaction_notices: (ownReactionNotices as boolean | undefined) ?? true,
+    queued_ack_reaction: ownQueuedReaction ?? inherited.queued_ack_reaction,
+    ack_reaction: ownAckReaction ?? inherited.ack_reaction,
+    own_settings: {
+      queued_ack_reaction: ownQueuedReaction !== undefined,
+      ack_reaction: ownAckReaction !== undefined,
+    },
     ...(busySendTiming !== undefined ? { busy_send_timing: busySendTiming as BusySendTiming } : {}),
   }
   const reason = personaRefusalReason(raw)
@@ -1791,7 +1835,9 @@ export interface ResolvePersonaConfigOptions {
  *   6. each persona entry in array order, by the rules of the channel mode
  *      this configuration's own switch picks (see `parsePersonaEntry`;
  * to), inheriting the resolved top-level
- *      `claude_config_dir` and `stop_hook_bootstrap`;
+ *      `claude_config_dir`, `stop_hook_bootstrap` and acknowledgement reactions;
+ *      reaction_notices precedes queued and delivered reaction validation,
+ *      then channel content checks and finally agent refusal classification;
  * 7. the cross-persona name/key rule (see
  *      `checkUniqueNamesAndKeys`): no name or key equal to another persona's
  *      name or key;
@@ -1848,6 +1894,8 @@ export function resolvePersonaConfig(
   const inherited: InheritedPersonaSettings = {
     claude_config_dir: settings.claude_config_dir,
     stop_hook_bootstrap: settings.stop_hook_bootstrap,
+    queued_ack_reaction: settings.queued_ack_reaction,
+    ack_reaction: settings.ack_reaction,
   }
   const personas = entries.map((entry: unknown, index) => parsePersonaEntry(entry, index, inherited, home, options.removedDestination, options.resetDestination))
 

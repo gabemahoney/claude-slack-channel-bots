@@ -38,7 +38,7 @@ import { buildAdInputOutcomeLine } from '../src/ad-input-notices.ts'
 import { classifyAdError, describeAdFailureForLog, submissionUnconfirmedFactsOf } from '../src/ad-error-class.ts'
 import { handleDeliveryKeyError, reconnectTransientLine } from '../src/session-manager.ts'
 import { NOT_NOW_RETRY_MS } from '../src/delivery-constants.ts'
-import { errSubmissionUnconfirmed, errSpawnNotInteractive, errSpawnNotFound, errInvalidFlags, errSendKeysWhileRelayed, errPaneChanged, errDialogMaybeOpen, cannedBusyResult } from './test-helpers/agent-director-stub.ts'
+import { errSubmissionUnconfirmed, errSpawnNotInteractive, errSpawnNotFound, errInvalidFlags, errSendKeysWhileRelayed, errPaneChanged, errDialogMaybeOpen, cannedBusyResult, priorSessionWithoutRecordedAt } from './test-helpers/agent-director-stub.ts'
 import { makeRecoveryHarness } from './test-helpers/recovery-harness.ts'
 import { AGENT_DELIVERY_VERSION, DEV_PLACEHOLDER_VERSION } from './test-helpers/agent-director-versions.ts'
 const runs: DeliveryNoticeHarness[] = []
@@ -689,7 +689,8 @@ test.each((['memory', 'post'] as const).flatMap(kind => (['released head', 'late
   expect(r.delivered.map(d => d.item.accepted.seq)).toEqual([later.accepted.seq, head.accepted.seq])
   expect(r.queue.item(r.alpha, unresolved.accepted.seq)?.fixed).toBeUndefined()
   expect(r.queue.item(r.alpha, withdrawn.accepted.seq)?.fixed).toBeUndefined()
-  expect(r.queued).toEqual([])
+  // SR-3.8: each final receipt forwards its item's queued stage once, for the tracker to decide; no hold is forwarded.
+  expect(r.queued.map(q => [q.item.accepted.seq, q.finalReceipt])).toEqual([[later.accepted.seq, true], [head.accepted.seq, true]])
 })
 
 // SR-16 tracks the queue Head separately from the engine's in-flight receipt target.
@@ -1305,7 +1306,8 @@ describe('Reaction Items: the queue store-failure path and delivered diagnostics
     expect(r.logs).toEqual([receivedLine(r, slack), deliveredLine(slack), deliveredLine(kept)])
     expect(r.logs[2]).toContain(` source=reaction chat_id="C0ALPHA01" ts="${kept.accepted.ts}" sender_id="U0REACTOR" `)
     expect(r.delivered.map(({ item }) => item.accepted.seq)).toEqual([slack.accepted.seq, kept.accepted.seq])
-    expect(r.queued).toEqual([])
+    // SR-3.8: the Slack control's final receipt forwards its queued stage; the Reaction Item's never does.
+    expect(r.queued.map(({ item, finalReceipt }) => [item.accepted.seq, finalReceipt])).toEqual([[slack.accepted.seq, true]])
     expect(r.queue.item(r.alpha, withdrawn.accepted.seq)).toMatchObject({ withdrawn: { reason: 'conversation-unknown' }, delivered: false })
   })
 })
@@ -1502,7 +1504,7 @@ test.each([false, true])('b.eh9 an aged head reports one Stall across working an
   try {
     r = await makeDeliveryNoticeHarness({ queue: e.queue, clock: e.clock }); runs.push(r)
     const p = e.p()
-    if (gonePrior) p.row.prior_sessions = [{ jsonl_path: join(e.root, 'gone-prior.jsonl'), session_id: 'gone-prior' }]
+    if (gonePrior) p.row.prior_sessions = [priorSessionWithoutRecordedAt({ jsonl_path: join(e.root, 'gone-prior.jsonl'), session_id: 'gone-prior' })]
     p.autoReceipt = false; p.row.state = 'working'
     const item = await e.accept('hello from slack')
     e.engine.wake('alpha')

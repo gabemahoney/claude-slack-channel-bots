@@ -1,12 +1,10 @@
 # Moving between releases
 
-How to install this release over an earlier one, and how to go back. What changed in each release is in [CHANGELOG.md](../CHANGELOG.md).
-
-Busy Send bots default to `"busy_send_timing": "next_step"`, including existing bots with no timing key. To keep receiving mid-turn messages only after the turn ends, set `"busy_send_timing": "after_turn"` on each Busy Send persona, confirm the [configuration change](reload.md), then start or resume it. Its Conversation is kept.
+Release changes are in [CHANGELOG.md](../CHANGELOG.md). Busy Send bots default to `"busy_send_timing": "next_step"`, including existing bots with no timing key. For delivery only after the turn ends, set `"busy_send_timing": "after_turn"`, [confirm](reload.md), then start or resume the bot, keeping its Conversation.
 
 ## Migration
 
-For current installation, fresh hosts included, follow [Upgrading to per-Bot Agent Delivery](#upgrading-to-per-bot-agent-delivery): this CSCB and agent-director 0.19.0 install together. Only a host needing the 0.18.x schema preparation also follows [Upgrading from 0.18.x](#upgrading-from-018x). The retained switch-over and rollback runbooks cover the historical Phase 1 transition, not installation of the current pair; the npm dependency is only the client.
+For current installation, fresh hosts included, follow [Upgrading to per-Bot Agent Delivery](#upgrading-to-per-bot-agent-delivery): this CSCB and agent-director 0.21.1 install together. Only a host needing the 0.18.x schema preparation also follows [Upgrading from 0.18.x](#upgrading-from-018x). The retained switch-over and rollback runbooks cover the historical Phase 1 transition, not installation of the current pair; the npm dependency is only the client.
 
 - A periodic `agent-director find-missing` sweep is optional for CSCB recovery; [switch-over step 11](#step-11-schedule-the-daily-expire) schedules one where the host has none, as the workers' user on their tmux socket. The host's sweep schedule can be a cron entry, systemd timer or loop script; as a cron entry:
   ```cron
@@ -14,9 +12,9 @@ For current installation, fresh hosts included, follow [Upgrading to per-Bot Age
   ```
 - Install `docs/logrotate-startup-errors.conf` as `/etc/logrotate.d/claude-slack-channel-bots`, replacing `USER` with the server's OS account; update an existing snippet to `~/.config/claude-slack-channel-bots/startup-errors.log`.
 - Stop an old server before the first start that moves its state directory. Create nothing at the new location first. See [The state directory's location and its move at start](../skills/debug-slack-channel-bots/SKILL.md#the-state-directorys-location-and-its-move-at-start); with `SLACK_STATE_DIR` set, nothing moves.
-- **Enable Reaction Notices on each receiving persona's existing app.** Prefer the coding agent's [manifest export/update path](../skills/setup-slack-channel-bots/SKILL.md#update-and-reinstall-an-existing-app) with a configuration token, then reinstall the app manually. The manual fallback adds any missing `reaction_added` and `reaction_removed` bot events under **Event Subscriptions → Subscribe to bot events**, and the `mpim:read` bot scope under **OAuth & Permissions → Bot Token Scopes**, or edits the app's own manifest, then reinstalls the app. Follow the [do-not-paste warning](../skills/debug-slack-channel-bots/SKILL.md#the-message-archive-shows-channel-ids-re-install-each-app-to-gain-channelsread-and-groupsread) rather than replacing the app's manifest with [the shipped manifest](../slack-app-manifest.yml). Before the receiving persona's app has the reaction-event subscriptions in place, that persona gets no notices for reactions by people or other apps, though other personas served by this CSCB server deliberately using `react` still bring notices. `mpim:read` enables group-DM recognition, not group-DM message delivery. For new apps see [Quick Start](../README.md#quick-start); for behavior see [Reaction Notices](bots.md#reaction-notices).
+- **Enable Reaction Notices on each receiving persona's existing app.** Prefer the coding agent's [manifest export/update path](../skills/setup-slack-channel-bots/SKILL.md#update-and-reinstall-an-existing-app) with a configuration token, then reinstall manually. The manual fallback adds missing `reaction_added` and `reaction_removed` bot events and the `mpim:read` bot scope in the app's settings or its own manifest, then reinstalls; follow the [do-not-paste warning](../skills/debug-slack-channel-bots/SKILL.md#the-message-archive-shows-channel-ids-re-install-each-app-to-gain-channelsread-and-groupsread) rather than replacing its manifest with [the shipped manifest](../slack-app-manifest.yml).
 
-Server notices and already-closed permission prompts posted before the upgrade have no server-post marker, so reactions on them can bring notices as if they were the persona's own replies. Still-open old permission prompts remain excluded, and server notices and permission prompts posted after the upgrade are recognised.
+Before the receiving app has the reaction-event subscriptions, it gets no notices for reactions by people or other apps, though personas served by this CSCB server deliberately using `react` still bring notices. `mpim:read` enables group-DM recognition, not group-DM message delivery. Server notices and already-closed permission prompts posted before the upgrade have no server-post marker and their reactions can bring notices; still-open old prompts stay excluded, and new server notices/prompts are recognised (see [Reaction Notices](bots.md#reaction-notices)).
 
 ### Switching over to agent-director Phase 1
 
@@ -68,22 +66,18 @@ Disable the host's autostart for CSCB until step 10 (operator action), and recor
 #### Step 3: Stop the old CSCB with its bots
 
 With the old CSCB still installed, run its own stop:
-
 ```sh
 claude-slack-channel-bots stop --stop-bots
 ```
-
 On an existing-persona host (0.11.0 or later), this is the old package's own stop command, reading its current persona configuration and state paths. On a pre-persona host (0.10.x), this is the old version's own `stop --stop-bots`, which reads the old, pre-persona `config.json` from the old state directory, `~/.claude/channels/slack`, where the old package keeps it, since nothing new is installed before step 7. An operator arriving from a startup refusal has first reinstalled the previous CSCB (see [Arrived here from a startup refusal?](#arrived-here-from-a-startup-refusal)), so this holds for them too. From here until step 10, no bot server runs.
 
 #### Step 4: Wait for the old rows to end
 
 Run `agent-director find-missing`, then wait at most 5 minutes for every `service=cscb` row to read `ended` or `missing`:
-
 ```sh
 agent-director find-missing
 agent-director list --label service=cscb
 ```
-
 A row still live after that is handled in step 5.
 
 #### Step 5: Check for leftover sessions
@@ -98,9 +92,7 @@ As the workers' user, on the socket pinned in step 1, run a read-only `tmux ls`.
 
 #### Step 6: End the leftovers that have a row
 
-Only if step 5 found a leftover with a row. End each such leftover now, with the still-installed previous binary. After the Phase 1 install, a row from before it has no launch token or recorded socket, so no session is ever its current launch's: Phase 1's `kill` fails closed on it, and not even agent-director's option for a finished row ends its session.
-
-For each one:
+Only if step 5 found a leftover with a row. End each such leftover now, with the still-installed previous binary. After the Phase 1 install, a row from before it has no launch token or recorded socket, so no session is ever its current launch's: Phase 1's `kill` fails closed on it, and not even agent-director's option for a finished row ends its session. For each one:
 
 1. Note the session's window ids, as in step 5.
 2. With a pre-0.12 CLI, take `<id>` from the old `claude_instance_id` field returned by `agent-director list` (any extraction pipeline must read `.claude_instance_id`, not `.instance_id`), then run `agent-director kill --claude-instance-id <id>` and check its result; on an error, don't delete or respawn. These old names are an explicit migration exception while that CLI remains installed. If AD is already on 0.12.0 or later, use the returned `instance_id` and run `agent-director kill --instance-id <id>` and check its result; on an error, don't delete or respawn. Then make the gone check.
@@ -118,11 +110,9 @@ A leftover that cannot be ended this way means no Phase 1 install: take step 8's
 2. On an existing-persona host (0.11.0 or later), retain its current persona configuration and paths. On a pre-persona host (0.10.x), put the persona configuration in place as `config.json`, in the old state directory, `~/.claude/channels/slack`, which the new CLI keeps using until the new CSCB's first start.
 3. On an existing-persona host, retain its credentials files and paths. On a pre-persona host (0.10.x), write each persona's credentials file with the new CLI (see [`claude-slack-channel-bots credentials`](cli.md#claude-slack-channel-bots-credentials)), into the same directory: each `credentials_file` in the staged configuration names a path there.
 4. On an existing-persona host, retain the current crontable and `/interject` callers. On a pre-persona host (0.10.x), rewrite crontable targets and `/interject` callers to name personas, in the crontable in the same directory.
-5. Run the new install check (see [Checking your agent-director install](agent-director.md#checking-your-agent-director-install)). An older CLI is refused by the 0.12.0 client minimum, retained by the installed 0.19.1 client; do not start CSCB until step 8 installs the required CLI.
+5. Run the new install check (see [Checking your agent-director install](agent-director.md#checking-your-agent-director-install)). An older CLI is refused by the 0.12.0 client minimum, retained by the installed 0.21.1 client; do not start CSCB until step 8 installs the required CLI.
 
-On a pre-persona host (0.10.x), steps 4, 7 and 8 of [Upgrading to personas](#upgrading-to-personas) belong here. From this step the new CSCB is deployed but not started.
-
-For a host whose state has not yet moved to the current directory, **steps 7 and 8, the call-timeout edit included, must not create `~/.config/claude-slack-channel-bots`.** The credentials command makes the directory of a `credentials_file` that is missing, so a path under `~/.config/claude-slack-channel-bots` creates it. The new CSCB's first start moves the old state directory to `~/.config/claude-slack-channel-bots` in one rename when that does not exist; when it exists, the start merges the old directory into it entry by entry, and a file that differs in the two is a conflict that leaves the old directory in place.
+On a pre-persona host (0.10.x), steps 4, 7 and 8 of [Upgrading to personas](#upgrading-to-personas) belong here; from this step the new CSCB is deployed but not started. For a host whose state has not yet moved, **steps 7 and 8, the call-timeout edit included, must not create `~/.config/claude-slack-channel-bots`**: the credentials command creates a missing `credentials_file` parent directory. The first start renames the old state directory there when absent; if it exists, the start merges entry by entry, and a differing file is a conflict that leaves the old directory in place.
 
 #### Step 8: Install agent-director Phase 1
 
@@ -170,15 +160,15 @@ Every other agent on the host is started again through its launcher (operator ac
 
 #### Step 11: Schedule the daily expire
 
-Schedule a daily `agent-director expire` at the default retention, never `--older-than 0d`, as the workers' user in the tmux environment step 1 pinned (operator action). Add it to the host's sweep schedule, the one step 1's socket check names: whatever runs `agent-director find-missing` on a schedule on your host, such as a cron entry, a systemd timer or a loop script. Nothing on the host runs `expire` before this step. A host with no sweep schedule must add one now (operator action), as the workers' user in the tmux environment step 1 pinned, running both `agent-director find-missing` on a schedule ([Migration](#migration) shows it as a cron entry) and the daily `expire`.
+Schedule a daily `agent-director expire` at the default retention, never `--older-than 0d`, as the workers' user in the tmux environment step 1 pinned (operator action). Add it to the host's sweep schedule, the one step 1's socket check names: whatever runs `agent-director find-missing` on a schedule on your host, such as a cron entry, a systemd timer or a loop script. Nothing on the host runs `expire` before this step.
+
+A host with no sweep schedule must add one now (operator action), as the workers' user in the tmux environment step 1 pinned, running both `agent-director find-missing` on a schedule ([Migration](#migration) shows it as a cron entry) and the daily `expire`.
 
 The shared orchestrator prompt's "hold until after" wording goes out now (operator action).
 
 ### Rolling back the switch-over
 
-This runbook takes the host back to the previous CSCB on its previous compatible agent-director, whether agent-director Phase 1 was installed by [Switching over to agent-director Phase 1](#switching-over-to-agent-director-phase-1) or some other way. Both binaries are rolled back together.
-
-An earlier CSCB release without Reaction Notice support quarantines queued Reaction Notices; undelivered notices cannot be delivered by that release. This is separate from restoring agent-director's store below.
+This runbook takes the host back to the previous CSCB on its previous compatible agent-director, whether Phase 1 was installed by [Switching over to agent-director Phase 1](#switching-over-to-agent-director-phase-1) or another way. Both binaries are rolled back together. An earlier CSCB release without Reaction Notice support quarantines queued Reaction Notices, which cannot be delivered there.
 
 - Stop all callers before restoring the previous agent-director using the released way-back procedure in step 6: restore the retained old directory and any external store's pre-upgrade copy. Schema 9 has no SQL downgrade. Data written since the upgrade is lost; restart only callers compatible with the restored CLI, including the previous CSCB.
 - The store is shared by every agent-director user on the host. Without stopping all callers first, a restore would drop the rows of other services' workers spawned since the switch-over, leaving them running with no row.
@@ -200,7 +190,6 @@ Remove the daily `agent-director expire` run that switch-over step 11 added to t
 ```sh
 claude-slack-channel-bots stop --stop-bots
 ```
-
 The command's failure lines are described in [Precheck before stopping bots](cli.md#precheck-before-stopping-bots) and [What the command prints when a bot can't be stopped](cli.md#what-the-command-prints-when-a-bot-cant-be-stopped).
 
 - **A persona in CONFLICT.** If the command exits non-zero naming a persona in CONFLICT, a human follows "Operator actions" for that persona's session, checks the result, and runs `stop --stop-bots` again.
@@ -212,12 +201,10 @@ The command's failure lines are described in [Precheck before stopping bots](cli
 #### Step 4: Wait for the new rows to end
 
 Run `agent-director find-missing`, then wait at most 5 minutes for every `service=cscb` row, the rows of retired persona keys included, to read `ended` or `missing`:
-
 ```sh
 agent-director find-missing
 agent-director list --label service=cscb
 ```
-
 A row still live after that (for example a retired key whose kill failed, which `stop --stop-bots` does not cover) is ended by a human:
 
 1. Run `agent-director kill --instance-id <id>`, and check its result; on an error, don't delete or respawn.
@@ -264,7 +251,6 @@ Revert the shared orchestrator prompt's "hold until after" wording that switch-o
 #### Step 9: Start the previous CSCB
 
 Start the previous CSCB, then re-enable the host's autostart for CSCB (operator action), and record it in the switch-over log:
-
 ```sh
 claude-slack-channel-bots start
 ```
@@ -299,23 +285,23 @@ For a pre-persona host needing the historical Phase 1 transition, do steps 1, 2,
 
 ### Upgrading to per-Bot Agent Delivery
 
-1. **Install the 0.19.4 bridge first:** record the operator's go-ahead and exact current CSCB version; stage that package and the released AD `v0.19.0` installer/assets, verifying release identities and availability before downtime. Existing Bots also need published `claude-slack-channel-bots@0.19.4`; unavailable releases mean stop, with no RC/source substitute.
+1. **Install the 0.19.4 bridge first:** record the operator's go-ahead and exact current CSCB version; stage that package and the released AD `v0.21.1` installer/assets, verifying release identities and availability before downtime. Existing Bots also need published `claude-slack-channel-bots@0.19.4`; unavailable releases mean stop, with no RC/source substitute.
 
    - **Classify the host:** as the workers' user, check the bot launcher's HOME/PATH and preferred `$HOME/.config/agent-director/bin/agent-director`; run `agent-director version` only when its binary is found. Locate any existing installation, store or workers even without Bots, recording the resolved binary, `config_dir`, store and user/HOME/tmux identity; a missing command alone proves no fresh host.
    - **No existing Bots:** skip bridge preparation and continue at step 3; only when AD installation, state and workers are all absent is there no old-CLI reconciliation, store restore or migration to invent. A host with AD state/workers still needs step 3's existing-AD checks; resolve an absent compatible CLI before proceeding.
    - **Existing Bots:** complete only applicable [historical pre-persona/markerless](#switching-over-to-agent-director-phase-1) or [0.18.x schema preparation](#upgrading-from-018x), then disable autostart and use the still-installed compatible release's [`claude-slack-channel-bots stop --stop-bots`](cli.md#claude-slack-channel-bots-stop), checking success. Install with `bun install -g claude-slack-channel-bots@0.19.4` and run `claude-slack-channel-bots start` on its compatible AD, retaining persona keys, directories, resume settings, store and Conversations; relocate the files again if that start moves their state directory.
 2. **Prepare every Claude Bot on the running bridge:** ask for each Bot's `"agent_delivery": "typed"` or `"agent_delivery": "busy_send"` and write only `config.json` using the [configuration choices](configuration.md#personas-configjson). Read the fresh preview, [confirm](reload.md#confirming-a-change), and verify `reload-applied` and every chosen value in `config.json.last-applied` before upgrading; never hand-edit an adopted applied record. This delivery-only confirmation keeps the bridge's Bot/session/Conversation unchanged; saving or restarting confirms nothing.
-3. **Install this CSCB release and agent-director 0.19.0 together in one coordinated install step:** reconfirm the go-ahead and staged identities. Keep CSCB stopped between these changes. The following shutdown/backup checks apply only to installations, state or workers that exist:
+3. **Install this CSCB release and agent-director 0.21.1 together in one coordinated install step:** reconfirm the go-ahead and staged identities. Keep CSCB stopped between these changes. The following shutdown/backup checks apply only to installations, state or workers that exist:
 
    - **CSCB:** disable existing autostart; for Bots, use the still-installed bridge's `claude-slack-channel-bots stop --stop-bots` and check success. Stop an existing server without Bots with plain `claude-slack-channel-bots stop`, restoring its compatible CLI first if absent; skip this only when neither CSCB installation nor server exists. Back up existing stopped config/applied state, keeping unconfirmed intent separately.
    - **Existing AD installation, state or workers, even without Bots:** disable agent launchers and sweep/expiry automation; stop all workers, callers and long-running AD processes, including TypeScript clients and `agent-director serve`, through the compatible installed release's checked stop/kill procedure. Run `agent-director find-missing` and `agent-director list` to verify all affected rows are `ended` or `missing`, and independently verify process exit and no agent sessions/windows on the recorded socket; non-live rows alone prove no exit. Unresolved rows, processes or sessions mean stop, without an installer, fabricated row, SQL edit or side-by-side bypass.
    - **Existing-install backup:** retain original flags/install directory, registrations, config/templates, installation and compatible store, including external SQLite DB/WAL/SHM files where present; keep each store with its own binary version. For a genuinely new AD install, choose the working directory and flags with the released installer; no original-install lookup or old-store backup is required.
-   - **Install:** from a shell AD did not launch, follow [the released AD 0.19.0 installer](https://github.com/gabemahoney/agent-director/blob/v0.19.0/skills/install-agent-director/SKILL.md), including its applicable existing-install/store precautions; use its staged installer in the original directory/repository for an existing installation or the chosen directory for a new one. Replace the placeholders below with the recorded version/path and reviewed flags, omitting flags only as that installer directs; never copy a binary by hand.
+   - **Install:** from a shell AD did not launch, follow [the released AD 0.21.1 installer](https://github.com/gabemahoney/agent-director/blob/v0.21.1/skills/install-agent-director/SKILL.md), including its applicable existing-install/store precautions; use its staged installer in the original directory/repository for an existing installation or the chosen directory for a new one. Replace the placeholders below with the recorded version/path and reviewed flags, omitting flags only as that installer directs; never copy a binary by hand.
      ```sh
-     bash <absolute path to staged v0.19.0 install.sh> --from-release v0.19.0 <reviewed installer flags>
+     bash <absolute path to staged v0.21.1 install.sh> --from-release v0.21.1 <reviewed installer flags>
      bun install -g claude-slack-channel-bots@<exact current version recorded in step 1>
      ```
-   - **Verify:** run `agent-director version` in the launcher environment; its resolved binary must report the staged 0.19.0 identity and intended `config_dir`; fix stale PATH/hook/MCP registrations using that installer. Recheck [settings and call timeout](agent-director.md#sizing-the-agent-director-call-timeout) under the recorded user/HOME/tmux identity, then restart only compatible callers and verify their process start identities postdate installation.
+   - **Verify:** run `agent-director version` in the launcher environment; its resolved binary must report the staged 0.21.1 identity and intended `config_dir`; fix stale PATH/hook/MCP registrations using that installer. Recheck [settings and call timeout](agent-director.md#sizing-the-agent-director-call-timeout) under the recorded user/HOME/tmux identity, then restart only compatible callers and verify their process start identities postdate installation.
 4. **Start and verify the Bots return with their Conversations:** before a first server start, complete [Quick Start](../README.md#quick-start) steps 2–4 once: verify the installed package's two postinstall files exist, configure personas with explicit delivery choices, and write credentials only through the operator's terminal command. Then run `claude-slack-channel-bots start`; check every expected Bot's applied choice and actual service, comparing eligible existing Bots' `session_id`/Conversation with the bridge record; this path requires no new Conversation for those Bots.
 
    - A missing choice refuses only that Bot: add its own choice, read/confirm the preview and follow [restoration](../skills/debug-slack-channel-bots/SKILL.md#persona-agent-refused) and [reload effects](reload.md#what-a-confirmation-applies). A host check alone proves no [covered-delivery compatibility](agent-director.md#delivery-and-reconnect-compatibility); enable intended autostart, launchers and compatible sweep/daily expiry only after choices, service and applicable Conversation continuity are verified.
@@ -325,13 +311,16 @@ For a pre-persona host needing the historical Phase 1 transition, do steps 1, 2,
 Downgrade only to a target supporting the current queue format: after `submitted` and `submission-blocked` records have been used, an older incompatible CSCB is unsupported even after draining, with no migration or replay workaround ([compatibility](agent-director.md#delivery-and-reconnect-compatibility)); follow all four phases even if configuration already fits. A state directory containing `abandoned` records must not be used with an incompatible release: it quarantines the abandonment and re-offers the retained message the operator locally abandoned; draining or compaction cannot make this safe, so keep abandonment records and retained history intact. Earlier releases without Reaction Notice support quarantine queued notices, which cannot be delivered there.
 
 1. **Stop sending and empty the queues:** while the current release runs, change every `thread_hybrid` channel to another delivery value and confirm; wait until every *Thread Memory not saved* or *Thread Memory unreadable* report has been followed by *Thread Memory recovered*; then restart once with `claude-slack-channel-bots clean_restart --server` to tidy the queues at start; wait until `server.log` shows every received item delivered or durably abandoned by the operator. Otherwise explicitly accept that remaining undelivered messages and Reaction Notices are lost on the earlier release. An item's `message-delivered` confirms delivery; `message-abandoned` confirms durable operator abandonment, not delivery; a reaction's `reaction-received` needs either outcome (delivery carries `source=reaction`) or `reaction-withdrawn`, which needs no delivered line.
-2. **Disable resume on the current release:** set `resume_enabled` to `false` in `config.json`, [confirm the pending change](reload.md#confirming-a-change), and verify `config.json.last-applied` holds `resume_enabled: false`; keep the server running until applied. Remove `busy_send_timing` together with `agent_delivery` from every Bot in the same `config.json` edit; read the pending preview and confirm on this running timing-capable release. Verify `config.json.last-applied` no longer holds either key before an earlier loader reads either file. Releases 0.19.2 and earlier refuse a configuration or record containing `agent_delivery`; the 0.19.4 bridge already rejects `busy_send_timing`. Confirm removal on the bridge only for inputs it can already load, without timing; removal makes no unsupported downgrade safe.
+2. **Disable resume on the current release:** set `resume_enabled` to `false` in `config.json`, [confirm the pending change](reload.md#confirming-a-change), and verify `config.json.last-applied` holds `resume_enabled: false`; keep the server running until applied. Remove `queued_ack_reaction` and `ack_reaction`, and remove `busy_send_timing` together with `agent_delivery` from every Bot in the same `config.json` edit; read the pending preview and confirm on this running timing-capable release. For the timing/delivery pair, verify `config.json.last-applied` no longer holds either key before an earlier loader reads either file.
 
-   Never hand-edit an adopted applied record. If the target release does not support `queued_ack_reaction`, remove it from `config.json`, confirm while the current server is running, and verify it is absent from `config.json.last-applied`. If the target release does not support `model` and `effort`, remove them from every persona that sets them, confirm while running and verify the applied record holds neither; these precautions replace no phase.
+   Releases 0.19.2 and earlier refuse a configuration or record containing `agent_delivery`; the 0.19.4 bridge already rejects `busy_send_timing`. Confirm removal on the bridge only for inputs it can already load, without timing; removal makes no unsupported downgrade safe.
+
+   Never hand-edit an adopted applied record or remove supported top-level defaults as a substitute for the persona-key removal above; verify `config.json.last-applied` contains neither persona reaction key before a target without persona reaction support reads either file. If the target release does not support `queued_ack_reaction`, remove it from `config.json`, confirm while the current server is running, and verify it is absent from `config.json.last-applied`. If the target release does not support `model` and `effort`, remove them from every persona that sets them, confirm while running and verify the applied record holds neither; these precautions replace no phase.
+
 3. **Stop with the bots and roll back both releases:** disable autostart, run `claude-slack-channel-bots stop --stop-bots` and check success; roll back agent-director and CSCB together, never CSCB alone.
 
    - **Save references:** while stopped, preserve `config.json`/`config.json.last-applied` outside the state directory as a current-format starting baseline (bridge-loadable, with neither `agent_delivery` nor `busy_send_timing`); phase 2 removed delivery choices, so it is not delivery-ready. Keep wanted per-Bot timing preferences, `config.json.request`, `config.json.pending`, `config.json.apply` and unconfirmed config differences separately as intent, not confirmation authority.
-   - **Restore AD:** [remove daily expire](#step-2-remove-the-daily-expire-from-the-sweep-schedule), [reconcile rows](#step-4-wait-for-the-new-rows-to-end), [check sessions](#step-5-check-for-leftover-persona-sessions) and apply the current installation's [existing-AD shutdown/backup checks](#upgrading-to-per-bot-agent-delivery), independently verifying process exit before restoration. Use the installed release's [operator procedure](https://github.com/gabemahoney/agent-director/blob/v0.19.0/docs/operator-actions.md#going-back-to-the-previous-release) to restore the earlier CSCB's compatible AD, registrations and matching store, preserving external DB/WAL/SHM copies and later-write-loss precautions; the historical 0.12.0 directory-move recipe applies only to that transition. Keep daily expire off until successful re-upgrade, and CSCB/autostart off until phase 4; these phases replace historical rollback steps 8/9.
+   - **Restore AD:** [remove daily expire](#step-2-remove-the-daily-expire-from-the-sweep-schedule), [reconcile rows](#step-4-wait-for-the-new-rows-to-end), [check sessions](#step-5-check-for-leftover-persona-sessions) and apply the current installation's [existing-AD shutdown/backup checks](#upgrading-to-per-bot-agent-delivery), independently verifying process exit before restoration. Use the installed release's [operator procedure](https://github.com/gabemahoney/agent-director/blob/v0.21.1/docs/operator-actions.md#going-back-to-the-previous-release) to restore the earlier CSCB's compatible AD, registrations and matching store, preserving external DB/WAL/SHM copies and later-write-loss precautions; the historical 0.12.0 directory-move recipe applies only to that transition. Keep daily expire off until successful re-upgrade, and CSCB/autostart off until phase 4; these phases replace historical rollback steps 8/9.
    - **Prepare earlier CSCB:** install the earlier build, for example `bun install -g claude-slack-channel-bots@<version>`, then validate old-reference copies with `resume_enabled: false` and phase 2's precautions using that release before restoring them as `config.json`/`config.json.last-applied`. An earlier loader cannot use `channel_mode`, the shared list or `thread_hybrid`: use the [preserved upgrade references](#upgrading-from-018x), which contain no later changes; `channel-delivery.json` is stale and never read by current CSCB. Keep current request/pending/apply files out of the state directory and restore the earlier build's required Claude Code version pin before starting.
 4. **Start the earlier release fresh with channels, then restore resume:** run `claude-slack-channel-bots start`; verify every bot starts a new conversation with that release’s channels launch and no configuration load error. Only then set `resume_enabled` back to its previous value and confirm the change. After the fresh start and resume confirmation succeed, re-enable CSCB's autostart (operator action).
 
@@ -343,11 +332,9 @@ The earlier release ignores Thread Memory and leaves its files alone; it deliver
 
 ## Upgrading from pre-v0.6 (v0.5.x → v0.6.x)
 
-Remove these old relay artifacts by hand; installation does not remove them. The permission relay runs through agent-director.
-
 ### 1. Remove old relay hook files
 
-Delete `~/.claude/hooks/permission-relay.sh` and `~/.claude/hooks/ask-relay.sh` if present.
+Delete `~/.claude/hooks/permission-relay.sh` and `~/.claude/hooks/ask-relay.sh` if present; installation leaves these old files in place. The permission relay runs through agent-director.
 
 ### 2. Remove orphan settings.json hook entries
 

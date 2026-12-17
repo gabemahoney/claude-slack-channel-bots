@@ -1,4 +1,4 @@
-import { requireSupportedPersona } from './test-helpers/persona-config.ts'
+import { personaInputOf, requireSupportedPersona } from './test-helpers/persona-config.ts'
 import { createPersonaUpPredicate } from '../src/persona-start.ts'
 
 test('the up predicate checks current eligibility even with stale serving and bring-up facts', () => {
@@ -299,7 +299,7 @@ function harness(opts: Parameters<typeof makeConnectionHarness>[2] = {}): Connec
 function managedRouting(h: ConnectionHarness, opts: Parameters<typeof makeManagedRouting>[2] = {}) {
   const config = h.config!
   const store = createChannelDeliveryStore(makeSharedAuthority(dir, {
-    ...config, personas: config.personas.map(requireSupportedPersona).map(({ key, index, agentStatus, refusal, ...p }) => p),
+    ...config, personas: config.personas.map(requireSupportedPersona).map(personaInputOf),
   }))
   const managed = makeManagedRouting(h, dir, {
     getChannelDelivery: () => store,

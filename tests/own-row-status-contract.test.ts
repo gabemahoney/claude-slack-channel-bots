@@ -6,7 +6,7 @@ import { cannedStatusResult, makeStubClient, cannedOk, STATUS_RESULT_FIELDS } fr
 import { RESUME_SETTLED_WORKING_AT, settledResumeStatus } from './test-helpers/ad-settled-status.ts'
 
 test('own-row status fixtures contain only fields in the bundled AD StatusResult', () => {
-  // Read-only contract source, agent-director 0.19.1 dist/types.d.ts:656-727.
+  // Read-only contract source, agent-director 0.21.1 dist/types.d.ts:658-742.
   const path = new URL('../node_modules/agent-director/dist/types.d.ts', import.meta.url)
   const source = ts.createSourceFile(path.pathname, readFileSync(path, 'utf8'), ts.ScriptTarget.Latest, true)
   const contract = source.statements.find(node => ts.isInterfaceDeclaration(node) && node.name.text === 'StatusResult')

@@ -1,4 +1,4 @@
-# docker/Dockerfile.test.base — the /ci base image, cscb-ci-base:v13.
+# docker/Dockerfile.test.base — the /ci base image, cscb-ci-base:v16.
 #
 # Source-independent layers shared by the /ci image (docker/Dockerfile.test)
 # and the /ci-live image (docker/Dockerfile.live). From the repo build context
@@ -8,7 +8,7 @@
 #
 #   docker build --network=host --secret id=gh_token,env=GH_TOKEN \
 #     --build-context agent-director-install=<directory holding install.sh> \
-#     -f docker/Dockerfile.test.base -t cscb-ci-base:v13 .
+#     -f docker/Dockerfile.test.base -t cscb-ci-base:v16 .
 #
 # agent-director is the release pinned below (AD_VERSION, AD_COMMIT): its
 # binaries come from agent-director's GitHub release, installed by that
@@ -204,11 +204,11 @@ RUN --mount=type=secret,id=gh_token set -eu; \
 # AD_VERSION and AD_COMMIT. The build then checks that the first
 # agent-director on PATH is the release's, that no other PATH directory holds
 # one, and that no agent-director-admin is on PATH.
-ARG AD_VERSION=0.19.1
-ARG AD_COMMIT=67c534c165e51c4a4255f7499be25e53ca16bf5c
-ARG AD_SHA256=2f18e4ec4647bce5410a221b92f613455af57c0520c2c24a7d2e5f84c1ca19e6
-ARG AD_ADMIN_SHA256=acbb7b7bcaaf90d1a613dced8dc1b728f6b6e0839960d17820e12e9c02847da3
-ARG AD_INSTALL_SH_SHA256=9abff0f676f1d74969b7d25518684cce7a2bc11eb7574cbe50ac9226c60d71c2
+ARG AD_VERSION=0.21.1
+ARG AD_COMMIT=d5a8038014ac47afd793526b777edb58aa050330
+ARG AD_SHA256=e3b2238573dab4f2881578c13691d7cd0c32605a7745532a9c5eeca837fd081e
+ARG AD_ADMIN_SHA256=f9059682c6534588511a17cddea3b1f38e9b7f5f58a06e3f15466c4bf1dad98b
+ARG AD_INSTALL_SH_SHA256=e0b8e966e3bcab7c2b9a05cce4321cb4c7676e49fad033e9870cdb4af45eb2ff
 RUN --mount=type=bind,from=agent-director-install,target=/mnt/agent-director-install \
     set -eu; \
     AD_TAG="v${AD_VERSION}"; \
@@ -316,8 +316,8 @@ COPY --chmod=0755 docker/ad-client-check.sh /opt/agent-director/check/ad-client-
 # equal the tarball's, it exports the Phase 1 classes, and it pairs with the
 # release's binary first on PATH. The check's summary line is the last line
 # this layer prints.
-ARG AD_CLIENT_VERSION=0.19.1
-ARG AD_CLIENT_TGZ_SHA256=39cdaa1af2c8447797c6781f4bada1e4a10f19bc37d1b9f0a6a241442d951fde
+ARG AD_CLIENT_VERSION=0.21.1
+ARG AD_CLIENT_TGZ_SHA256=b490c3eceebb9675919a6c57b745237a6a414186feefad9420d35ac1c10c4847
 RUN set -eu; \
     AD_CHECK=/opt/agent-director/check/ad-client-check.sh; \
     CLIENT_DIR=/opt/agent-director/client; \

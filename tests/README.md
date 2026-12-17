@@ -14,21 +14,22 @@ to run each kind safely and how the integration suite is laid out.
 
 ## Pinned AD release and uncertain-input coverage
 
-The base `cscb-ci-base:v13` pins AD runtime and client `0.19.1` independently
+The base `cscb-ci-base:v16` pins AD runtime and client `0.21.1` independently
 of the retained Phase 1 floor `0.12.0` and additional Agent Delivery serving
 floor (see [the floor reference](../docs/agent-director.md#delivery-and-reconnect-compatibility)). Runtime provenance is release commit
-`67c534c165e51c4a4255f7499be25e53ca16bf5c`, verified binary/admin/installer
+`d5a8038014ac47afd793526b777edb58aa050330`, verified binary/admin/installer
 hashes and the npm client's separate tarball hash/integrity. The legacy
 `0.17.0` fixture fetches and verifies its own installer. See [the base records](../docker/README.md#what-the-base-holds)
 and [pinned-release failure codes/recovery](../docker/README.md#pinned-agent-director-release-check).
 Every `/ci` admission and prepare recheck FAILs lookup, pin, digest or cached
-base drift without an offline path or override; candidate uses the same v13
-base. The next coordinated base bump is v13 to v14.
+base drift without an offline path or override; candidate uses the same v16
+base. The next coordinated base bump is v16 to v17.
 
 Epic 3's logical qualification runtime/client is the frozen AD RC satisfying
 the Agent Delivery floor, through `/ci --ad-candidate-dist`, while the
 committed pins stayed 0.18.8 on v11; the Published-client gate moved them to
-the published 0.19.1 on v12. The frozen-RC run must prove the revised scripts'
+the published 0.19.1 on v12, and Epic `t1.dtm.wm`'s integration gate to the
+published 0.21.1 on v16. The frozen-RC run must prove the revised scripts'
 assertions; retain each invocation's code/package, runtime/client and native
 identities, verdict and evidence location with the gate records. See [candidate qualification](../docs/testing-guide.md#busy-send-integration-and-candidate-ad)
 for complete-population split SELECTIVE evidence and the separate mandatory
@@ -659,6 +660,7 @@ tests/
                                    # restoration and same-Conversation refused-time FIFO receipts; gate evidence records each RC run
     test-76-fmk-typed-shutdown.sh  # Lane 1, real server/AD with stub workers: bounded Typed shutdown settling, timeout retention,
                                    # exact restart redelivery/FIFO and zero shutdown calls for the empty peer
+    test-77-fmk-persona-reactions.sh # per-persona reactions: alpha's false/false makes no reaction call; bravo's inherited queued then delivered reactions, cleared by its first correlated reply, on one shared message in strict and open mode and on its own DM
     lib/
       membership-load.sh           # selected strict/open fault group, fresh 100,000-join cases and unchanged per-case verdicts
       shared-channel-recovery.sh   # independent production-path setup, observations and cumulative recovery closure
@@ -2001,7 +2003,7 @@ Only the CI-image marker is substituted in the isolated child; receipt audits,
 production parsers, CLI logic and stdout/stderr remain real. These host cases
 need no container, installed package, native agent or model call.
 
-Run these controls only in the marked `cscb-ci-base:v13` image or a CI test
+Run these controls only in the marked `cscb-ci-base:v16` image or a CI test
 image derived from it (see
 `docker/README.md`), which supplies Bun, Python 3, Bash and jq. Set
 `AI_CONTROLS_PACKAGE` to the absolute `package/` directory extracted from a
@@ -2018,7 +2020,7 @@ docker run --rm --network none --memory 512m --cpus 1 --pids-limit 128 \
   --mount type=bind,src="$PWD/tests",dst=/tests,readonly \
   --mount type=bind,src="$AI_CONTROLS_PACKAGE",dst=/control/package,readonly \
   --mount type=bind,src="$PWD/node_modules",dst=/control/node_modules,readonly \
-  --entrypoint /usr/local/bin/bun cscb-ci-base:v13 \
+  --entrypoint /usr/local/bin/bun cscb-ci-base:v16 \
   /tests/real-agent/ai-readback-controls.ts
 ```
 
@@ -2360,12 +2362,12 @@ Pending observations retain the 180 s bound, measured from the durable send for 
 
 #### Codex harness AD read retries
 
-Only `get` and `find-missing` rejections inside a harness `poll()` check can be retried, including the two post-retirement reads in `retire()` and cleanup's diagnostic final-state get. The allowed classes are below; citations are to agent-director 0.19.1's `docs/caller-contract.md` at commit `67c534c165e51c4a4255f7499be25e53ca16bf5c`:
+Only `get` and `find-missing` rejections inside a harness `poll()` check can be retried, including the two post-retirement reads in `retire()` and cleanup's diagnostic final-state get. The allowed classes are below; citations are to agent-director 0.21.1's `docs/caller-contract.md` at commit `d5a8038014ac47afd793526b777edb58aa050330`:
 
 | Class | Contract lines / retry basis |
 |---|---|
-| `ErrStoreBusy` | `:49-55`, `:241-249`: retry within existing call allowances; store/lock contention can fail `get` and `find-missing` reads. |
-| `ErrCallTimeout` | `:101-102`: the verb may still complete; check the row first. For a read, the next read supplies that check. |
+| `ErrStoreBusy` | `:49-55`, `:328-336`: retry within existing call allowances; store/lock contention can fail `get` and `find-missing` reads. |
+| `ErrCallTimeout` | `:109-110`: the verb may still complete; check the row first. For a read, the next read supplies that check. |
 | `ErrTmuxUnresponsive` | `:25-27`: retry with backoff and a cap; the existing poll interval and bound supply them. |
 
 `ErrTmuxKillFailed` stays fatal here: it is a `kill` result, and kill calls remain one-shot. Every other class is outside this closed read-retry policy: unknown outcomes, configuration/layout failures and refusals require their own contract handling, rather than another poll attempt.
@@ -2472,7 +2474,7 @@ Use [the runner's full admission and retirement contract](../docker/README.md#co
 
 The six synthetic Codex suites are `codex-config-keys.test.ts`, `codex-delivery-controls.test.ts`, `codex-ai-controls.test.ts`, `codex-gate-controls.test.ts`, `codex-failure-controls.test.ts` and `codex-failure-snapshot.test.ts`. They cover strict bounded child checkpoints, atomic markers, both durable pair IDs, marker-first consistent reads, diagnostics before kill, completed multipart acknowledgements and compaction-preserved FIFO evidence.
 
-`codex-failure-controls.test.ts` extracts the actual driver/helper throw sites and catch, tests the facade/unknown split across all 84 pinned AD classes with original rejection identity, oracle and global fallbacks, undefined/NaN latch selection and leak checks. Startup controls execute the real `startupFailure` before packed bindings and after facade-context installation.
+`codex-failure-controls.test.ts` extracts the actual driver/helper throw sites and catch, tests the facade/unknown split across all 87 pinned AD classes with original rejection identity, oracle and global fallbacks, undefined/NaN latch selection and leak checks. Startup controls execute the real `startupFailure` before packed bindings and after facade-context installation.
 
 Round-2 controls execute the actual waiting, completion and cleanup retirement polls: recovery and bound exhaustion for each retryable class, rollout-row and `find-missing` recovery, mixed counts, the 1000000 cap and a final not-ready result. Negative controls keep every other facade class, unknown/primitive/non-AD errors, identity mismatch, damaged records and non-read rejections immediately fatal.
 
@@ -3115,7 +3117,7 @@ root, with the existing base image available (no pull/build):
     --mount "type=bind,src=$PWD/tests/runner.sh,dst=/source/runner.sh,readonly" \
     --mount "type=bind,src=$PWD/tests/runner-keep-going-controls.py,dst=/controls.py,readonly" \
     --mount "type=bind,src=$CI_CONTROL_LOCK,dst=/run/cscb-ci-performance.lock,readonly" \
-    --entrypoint /usr/bin/python3 cscb-ci-base:v13 /controls.py
+    --entrypoint /usr/bin/python3 cscb-ci-base:v16 /controls.py
 )
 ```
 
@@ -3400,7 +3402,7 @@ continues to mean every integration script.
 ### Version-specific displayed-state coverage (b.iy3)
 
 Tests 42 and 43 depend on test-1 and use fresh fmk HOME, store and tmux socket.
-Test 42 selects the image’s current runtime (committed base 0.19.1; a candidate
+Test 42 selects the image’s current runtime (committed base 0.21.1; a candidate
 overlay when one is given). Test 43 selects separately verified off-PATH
 0.17.0 through `SCENARIO_AD_START=0.17.0`, without downgrading the current store
 or changing the installed candidate client. Both check the default image and
@@ -3806,10 +3808,10 @@ fmk mode. Sourcing also:
   `install_ad_legacy_displayed`, which installs the separately verified
   legacy displayed-state fixture only into a fresh agent-director directory,
   using this scenario's isolated HOME, store and tmux socket. The default
-  `release` selects the image's recorded runtime (committed base 0.19.1;
+  `release` selects the image's recorded runtime (committed base 0.21.1;
   candidate overlay when one is given); a shared-mode script that sets
   `SCENARIO_AD_START` fails. Current-package candidate legs use the matching candidate
-  client; package/lock pins are 0.19.1. Test 20 separately installs verified
+  client; package/lock pins are 0.21.1. Test 20 separately installs verified
   real 0.18.8 in a fresh HOME/store for its floor refusal without changing that client;
 - writes no agent-director `config.toml`, so agent-director runs on its
   default settings. Scenarios 10, 20 (Test 23) and 24 (Test 26) are the exceptions: they
@@ -3910,7 +3912,7 @@ Each change to the install goes through one helper:
   runbook step that runs its own install command calls `reshim_ad` after it.
   A dangling admin link is checked and refused too. Test 0's
   `versioned_reshim` leg builds a private versioned runtime/admin fixture
-  from the image's release artifacts, so both the 0.19.1 base and candidate
+  from the image's release artifacts, so both the 0.21.1 base and candidate
   images exercise re-shimming this layout.
 - `swap_ad_binary <release|0.10.0|<abs-path>>` replaces only the binary behind
   the shim at the standard path (the release's, 0.10.0's, or a stand-in
@@ -4452,7 +4454,7 @@ The contract for a scenario:
 These hold for every fmk script:
 
 - It runs on the image's recorded runtime/client, with committed base pins
-  0.19.1, or a candidate overlay when one is given,
+  0.21.1, or a candidate overlay when one is given,
   unless it selects the
   0.10.0 migration fixture or the isolated 0.17.0 displayed-state fixture
   through `SCENARIO_AD_START`. It runs at
@@ -4790,7 +4792,7 @@ step; every other change replaces only the binary behind it:
 
 | Leg | Behind the shim, in order |
 |---|---|
-| set-up | the selected current runtime (committed base 0.19.1; a candidate overlay when one is given) |
+| set-up | the selected current runtime (committed base 0.21.1; a candidate overlay when one is given) |
 | 8a | 0.10.0 (`swap_ad_binary 0.10.0`), then the release |
 | 8b | the release; nothing at the standard path (`hide_ad_install` moves the shim and the binary aside, and no `agent-director` is on the server's PATH); the stand-in reporting no parseable version (`restore_ad_install_with_stand_in unparseable pass`); the release |
 | 8c | 0.10.0, then the release once the server has stopped |
@@ -4960,7 +4962,7 @@ report, no daemon running, only `version` calls through the shim since the
 start (the shim log is read whole, since the refused daemon never wrote its
 PID file), no new tmux session and no new stub record line.
 
-The committed base holds the 0.19.1 runtime and separate 0.17.0 and 0.10.0
+The committed base holds the 0.21.1 runtime and separate 0.17.0 and 0.10.0
 fixtures. Candidate qualification overlays the selected current runtime/client, while
 23a still uses the stand-in reporting `<next-patch-above-floor>-rc.1`, the form
 8d's passing wrapper reports, to test prerelease comparison. That stand-in is

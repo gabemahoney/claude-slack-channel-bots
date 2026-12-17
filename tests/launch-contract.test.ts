@@ -8,17 +8,19 @@ import { spawnSync } from 'node:child_process'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
 import { join } from 'node:path'
 import type { SpawnParams } from 'agent-director'
+import { LAUNCH_TIMEOUT_FORM_CALL_TIMEOUT, LAUNCH_TIMEOUT_FORM_TMUX_UNRESPONSIVE, type LaunchTimeoutForm } from '../src/ad-error-class.ts'
 import { buildTemplateParams, EFFORT_ARG_PREFIX, MODEL_ARG_PREFIX } from '../src/agent-director-template.ts'
 import { prepareBotSystemPrompt, botSystemPromptPath } from '../src/bot-system-prompt.ts'
-import { AGENT_DELIVERY_VALUES, type AgentDelivery, type EffortLevel } from '../src/config.ts'
+import { AGENT_DELIVERY_VALUES, type AgentDelivery, type EffortLevel, type Persona, type PersonaReaction } from '../src/config.ts'
+import { _resetReactionsInForce, reactionsInForceOf, recordReactionsInForce, type ReactionsInForce } from '../src/persona-reactions.ts'
 import { LATCH_CASE_LEFTOVER, LATCH_CASE_NO_VALID_ID, LATCH_ROW_STATE_NO_ROW, latchRowStateRead, REFUSED_OPERATION_PLAIN_SPAWN, REFUSED_OPERATION_RESUME, REFUSED_OPERATION_REUSE_SPAWN, type ConflictLatchSetInput } from '../src/conflict-latch.ts'
 import { LIVENESS_DEAD_ROW_ENDED } from '../src/liveness-reading.ts'
 import { CONFIG_DIR_LABEL_PREFIX, EFFORT_LABEL_KEY, EFFORT_LABEL_PREFIX, effortLabelValue, MODEL_LABEL_KEY, MODEL_LABEL_PREFIX, modelLabelValue, PERSONA_LABEL_PREFIX, personaInstanceId, personaSpawnEnv, personaTmuxSessionName, SERVICE_LABEL } from '../src/persona-identity.ts'
 import { REPLY_TOOL_PREALLOWED_LABEL } from '../src/reply-reminder.ts'
 import { TAG_DESCRIPTION } from '../src/tag-description.ts'
-import { _forceResumeForPersona, _forceReuseSpawnForPersona, compareRowToPersona, launchSession, readPersonaOwnRow, reconnectMcpWithCause, setSystemPromptPreparer } from '../src/session-manager.ts'
-import { collided, makeRecoveryHarness, personaOf, personaRow, type RecoveryHarness, type RecoveryHarnessOptions, type RecoveryStubScript } from './test-helpers/recovery-harness.ts'
-import { cannedErr, cannedStatusResult, errInstanceIdCollision, errNoSessionId, errSpawnNotFound, type PersonaGetResultOverrides } from './test-helpers/agent-director-stub.ts'
+import { _forceResumeForPersona, _forceReuseSpawnForPersona, _resetInFlightLaunches, compareRowToPersona, forgetLaunchCalls, killPersonaInstanceForTeardown, LAUNCH_CALL_END_LAUNCH_TIMEOUT, LAUNCH_CALL_END_RETURNED, launchCallWindowOf, launchSession, readPersonaOwnRow, reconnectMcpWithCause, setSystemPromptPreparer } from '../src/session-manager.ts'
+import { collided, makeRecoveryHarness, personaOf, personaRow, scriptTimedLaunch, type RecoveryHarness, type RecoveryHarnessOptions, type RecoveryStubScript } from './test-helpers/recovery-harness.ts'
+import { cannedErr, cannedStatusResult, errInstanceIdCollision, errNoSessionId, errSpawnNotFound, errTmuxSessionConflict, type PersonaGetResultOverrides } from './test-helpers/agent-director-stub.ts'
 import { refusedPersona, type PersonaSpec } from './test-helpers/persona-config.ts'
 import { useImmediateTypingLifecycle } from './test-helpers/legacy-typing.ts'
 import { getFailureCount } from '../src/backoff.ts'
@@ -26,7 +28,7 @@ import { assertNoLeak, sentinelInMessage } from './test-helpers/credentials.ts'
 import { createDeliveryLifecycle } from '../src/delivery-lifecycle.ts'
 import { _setDeliveryLifecycle } from '../src/server.ts'
 import { makeReloadHarness, type ReloadHarness } from './test-helpers/reload-harness.ts'
-import { confirmReload, previewReload } from './test-helpers/reload-confirmation.ts'
+import { previewReload } from './test-helpers/reload-confirmation.ts'
 useImmediateTypingLifecycle()
 // SR-3.2's independent oracle: deliberately not derived from the production mapping.
 const DELIVERY_TEMPLATES: Record<AgentDelivery, string> = { busy_send: 'slack-channel-bot', typed: 'slack-channel-bot-typed' }
@@ -50,8 +52,8 @@ describe('production launch prompt gate', () => {
     if (route === 'reuse') h.config.resume_enabled = false
     const row = personaRow(h, p, { state: 'ended' })
     if (route !== 'spawn') h.script({ spawnQueue: [cannedErr(errInstanceIdCollision())], getResult: route === 'reuse' ? { ...row, session_id: '' } : { ...row, session_id: 'marked-session' } })
-    setSystemPromptPreparer(key => {
-      calls.push(key)
+    setSystemPromptPreparer(launched => {
+      calls.push(launched.key)
       prepareBotSystemPrompt(h.config, h.stateDir)
     })
     const stub = h.stub.client
@@ -92,7 +94,7 @@ describe('production launch prompt gate', () => {
     const path = botSystemPromptPath(h.stateDir)
     writeFileSync(path, 'older generated prompt')
     let broken = true
-    setSystemPromptPreparer(key => prepareBotSystemPrompt(h.config, h.stateDir, key === p && broken ? { writeFile: () => { throw Object.assign(new Error('injected write failure'), { code: 'EIO' }) } } : {}))
+    setSystemPromptPreparer(launched => prepareBotSystemPrompt(h.config, h.stateDir, launched.key === p && broken ? { writeFile: () => { throw Object.assign(new Error('injected write failure'), { code: 'EIO' }) } } : {}))
     expect(await h.launch(p)).toEqual({ key: p, action: 'retrying' })
     expect(readFileSync(path, 'utf8')).toBe('older generated prompt')
     expect(h.stub.calls.spawnCalls).toEqual([])
@@ -319,7 +321,10 @@ describe('confirmed Agent Delivery at every distinct Launch boundary', () => {
 
       async function confirm(values: readonly AgentDelivery[]): Promise<void> {
         const before = launches(), cp = run.checkpoint()
-        await (await confirmReload(reload, run, configFor(values))).applying
+        // Detection's pending file is leak checked while it exists, before the confirmation renames it and the next check applies it.
+        await previewReload(reload, run, configFor(values))
+        reload.confirm()
+        await run.ticks.tick()
         expect(run.controller.applied()!.config.personas.map(persona => persona.agent_delivery)).toEqual([...values])
         expect(run.since(cp).lifecycle).toEqual([])
         expect(run.since(cp).slackBuilds).toBe(0)
@@ -675,5 +680,455 @@ describe('Test 19 session-in-use proof', () => {
       ['wrong name', { ...valid, outcome: { ...valid.outcome, error: { ...valid.outcome.error, name: 'ErrSpawnNotResumable' } } }],
       ['extra resume', { ...valid, calls: 2 }],
     ] as const)('rejects %s', (_label, proof) => { run(proof, false) })
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Reactions In Force through every Launch Call caller (SR-3.1, SR-5.5,
+// SR-11.1). A call whose end is recorded (it returned, or ended in a launch
+// timeout) replaces the persona's record with the values of the one Persona
+// it launched with. A refused call before it, a CONFLICT, a failed prompt
+// preparation, an eligibility change and a stale window's completion record
+// nothing. Teardown forgets one key; the reset seam forgets every key. Each
+// case reads the shared lookup (as main() binds it: the record, else the
+// applied values) at every prompt preparation and every AD launch call as it
+// is made. P's prior record differs from its applied values, and its sibling
+// Q keeps a record of its own.
+// ---------------------------------------------------------------------------
+
+/** A persona's two reactions, as a record holds them. */
+function reactions(queued_ack_reaction: PersonaReaction, ack_reaction: PersonaReaction): ReactionsInForce {
+  return { queued_ack_reaction, ack_reaction }
+}
+
+/** The two reactions `values` carry. */
+function reactionsOf(values: { readonly queued_ack_reaction: PersonaReaction; readonly ack_reaction: PersonaReaction }): ReactionsInForce {
+  return reactions(values.queued_ack_reaction, values.ack_reaction)
+}
+
+/** P's applied values; P's prior record (its delivered reaction Off); Q's applied values; Q's prior record. */
+const OWN = reactions('own_queue', 'own_done')
+const PRIOR = reactions('prior_queue', false)
+const SIBLING = reactions('sibling_queue', 'sibling_done')
+const SIBLING_PRIOR = reactions('sibling_prior_queue', 'sibling_prior_done')
+
+/** Both launch-timeout forms, by their exported names. */
+const LAUNCH_TIMEOUT_FORMS: readonly LaunchTimeoutForm[] = [LAUNCH_TIMEOUT_FORM_CALL_TIMEOUT, LAUNCH_TIMEOUT_FORM_TMUX_UNRESPONSIVE]
+
+/** What the shared per-persona lookup answers for `key` now, as main() binds it (`reactionsInForceFor`): its record, else its applied entry's values. */
+function inForce(h: RecoveryHarness, key: string): ReactionsInForce | undefined {
+  return reactionsInForceOf(key, personaOf(h, key))
+}
+
+/** Persona `key`'s record alone, with no applied fallback. */
+function recordOf(key: string): ReactionsInForce | undefined {
+  return reactionsInForceOf(key, undefined)
+}
+
+/** Q then P with their applied values (`spec` on top of P's), P's record PRIOR and Q's SIBLING_PRIOR as earlier Launches left them, on the harness clock. */
+function lifetimeBuild(spec: PersonaSpec = {}): { h: RecoveryHarness; p: string; q: string } {
+  const h = buildWith([{ ...SIBLING }, { ...OWN, ...spec }], { harnessNow: true })
+  const [q, p] = h.keys as [string, string]
+  recordReactionsInForce({ key: p, ...PRIOR })
+  recordReactionsInForce({ key: q, ...SIBLING_PRIOR })
+  return { h, p, q }
+}
+
+/** A point P's Launch Calls pass: a prompt preparation, or the AD launch call that follows it. */
+type LaunchPoint = 'prepare' | 'spawn' | 'reuse' | 'resume'
+
+/** The shared lookup's answer for P at each point its Launch Calls passed, in order. */
+type PointReadings = Array<readonly [LaunchPoint, ReactionsInForce | undefined]>
+
+/**
+ * Read the shared lookup for persona `key` at each point its Launch Calls
+ * pass: at each of its prompt preparations (the preparer, which then runs
+ * `prepare` and may throw), and at each AD launch call of its instance as the
+ * call is made, inside the call's window. Install it after `holdCall`, so a
+ * held call is read as it is made rather than once released.
+ */
+function watchPoints(h: RecoveryHarness, key: string, prepare: (persona: Persona) => void = () => {}): PointReadings {
+  const readings: PointReadings = []
+  const id = personaInstanceId(key)
+  setSystemPromptPreparer(persona => {
+    if (persona.key === key) readings.push(['prepare', inForce(h, key)])
+    prepare(persona)
+  })
+  const client = h.stub.client
+  const spawn = client.spawn.bind(client), resume = client.resume.bind(client)
+  client.spawn = async params => {
+    if (params.instance_id === id) readings.push([params.reuse_finished === true ? 'reuse' : 'spawn', inForce(h, key)])
+    return spawn(params)
+  }
+  client.resume = async params => {
+    if (params.instance_id === id) readings.push(['resume', inForce(h, key)])
+    return resume(params)
+  }
+  return readings
+}
+
+/** A held AD call: `entered` settles once the call is made; the call goes on to the stub at `release()`. */
+interface HeldCall {
+  readonly entered: Promise<void>
+  release(): void
+}
+
+/** Hold persona `key`'s first `verb` call that `which` accepts (any, by default) until `release()`. */
+function holdCall(h: RecoveryHarness, verb: 'spawn' | 'resume' | 'get' | 'pause', key: string, which: (params: { readonly reuse_finished?: boolean }) => boolean = () => true): HeldCall {
+  const entered = Promise.withResolvers<void>(), released = Promise.withResolvers<void>()
+  const id = personaInstanceId(key)
+  let held = false
+  const hold = async (params: { readonly instance_id?: string; readonly reuse_finished?: boolean }): Promise<void> => {
+    if (held || params.instance_id !== id || !which(params)) return
+    held = true
+    entered.resolve()
+    await released.promise
+  }
+  const client = h.stub.client
+  switch (verb) {
+    case 'spawn': { const call = client.spawn.bind(client); client.spawn = async params => { await hold(params); return call(params) }; break }
+    case 'resume': { const call = client.resume.bind(client); client.resume = async params => { await hold(params); return call(params) }; break }
+    case 'get': { const call = client.get.bind(client); client.get = async params => { await hold(params); return call(params) }; break }
+    case 'pause': { const call = client.pause.bind(client); client.pause = async params => { await hold(params); return call(params) }; break }
+  }
+  return { entered: entered.promise, release: () => released.resolve() }
+}
+
+/** One Launch Call caller (SR-5.5) as P reaches it, and the points P's Launch Calls pass up to the end of its last call. */
+interface LifetimeRoute {
+  readonly points: readonly LaunchPoint[]
+  /** The last call's verb, as its window records it. */
+  readonly verb: 'spawn' | 'resume'
+  /** Script the answers that bring P's launch to its last call (a refused collision or a failed resume first, as the route says). */
+  arrange(h: RecoveryHarness, p: string): void
+  drive(h: RecoveryHarness, p: string): Promise<unknown>
+  /** How `scriptTimedLaunch` picks out the last call, for a route also run to a launch-timeout end. */
+  readonly timed?: { readonly verb: 'spawn' | 'resume'; readonly reuse?: boolean }
+}
+
+const LIFETIME_ROUTES: ReadonlyArray<readonly [string, LifetimeRoute]> = [
+  ['plainSpawnOutcomeAt: the ladder\'s first plain spawn', { points: ['prepare', 'spawn'], verb: 'spawn', arrange: () => {}, drive: (h, p) => h.launch(p), timed: { verb: 'spawn', reuse: false } }],
+  ['plainSpawnOutcomeAt: the retry spawn after a refused collision whose get answers ErrSpawnNotFound', {
+    points: ['prepare', 'spawn', 'prepare', 'spawn'],
+    verb: 'spawn',
+    arrange: h => h.script({ spawnQueue: [cannedErr(errInstanceIdCollision())], getQueue: [cannedErr(errSpawnNotFound())] }),
+    drive: (h, p) => h.launch(p),
+  }],
+  ['plainSpawnOutcomeAt: the spawn after a refused collision and the resume\'s ErrSpawnNotFound', {
+    points: ['prepare', 'spawn', 'prepare', 'resume', 'prepare', 'spawn'],
+    verb: 'spawn',
+    arrange: (h, p) => h.script({ ...collided(h, personaOf(h, p), finishedRow(h, p, WITH_SESSION)), resumeError: errSpawnNotFound() }),
+    drive: (h, p) => h.launch(p),
+  }],
+  ['reuseSpawnForPersona: the reuse after a refused collision (an ended row in another directory)', {
+    points: ['prepare', 'spawn', 'prepare', 'reuse'],
+    verb: 'spawn',
+    arrange: (h, p) => h.script(collided(h, personaOf(h, p), finishedRow(h, p, { cwd: h.home }))),
+    drive: (h, p) => h.launch(p),
+    timed: { verb: 'spawn', reuse: true },
+  }],
+  ['launchPrepared: the ladder\'s resume after a refused collision', {
+    points: ['prepare', 'spawn', 'prepare', 'resume'],
+    verb: 'resume',
+    arrange: (h, p) => h.script(collided(h, personaOf(h, p), finishedRow(h, p, WITH_SESSION))),
+    drive: (h, p) => h.launch(p),
+    timed: { verb: 'resume' },
+  }],
+  ['the covered reconnect\'s resume', { points: ['prepare', 'resume'], verb: 'resume', arrange: () => {}, drive: coveredResume }],
+]
+
+describe('Reactions In Force: only a recorded Launch Call end replaces the record, with the values of the Persona it launched with', () => {
+  beforeEach(() => { _resetReactionsInForce() })
+  afterEach(() => { _resetReactionsInForce() })
+
+  test.each(LIFETIME_ROUTES)('%s, returned: every point up to its end reads P\'s prior record; its end replaces it; Q keeps its own', async (_caller, route) => {
+    const { h, p, q } = lifetimeBuild()
+    route.arrange(h, p)
+    const readings = watchPoints(h, p)
+    await route.drive(h, p)
+    await h.settle()
+    expect(readings).toEqual(route.points.map(point => [point, PRIOR]))
+    expect(launchCallWindowOf(p)).toMatchObject({ verb: route.verb, end: LAUNCH_CALL_END_RETURNED })
+    expect(recordOf(p)).toEqual(OWN)
+    expect([recordOf(q), inForce(h, q)]).toEqual([SIBLING_PRIOR, SIBLING_PRIOR])
+  })
+
+  test.each(LIFETIME_ROUTES.flatMap(([caller, route]) => (route.timed === undefined ? [] : LAUNCH_TIMEOUT_FORMS.map(form => [caller, form, route, route.timed!] as const))))(
+    '%s, ended in a launch timeout (%s): every earlier point reads P\'s prior record; the timed-out call\'s end replaces it; Q keeps its own',
+    async (_caller, form, route, timed) => {
+      const { h, p, q } = lifetimeBuild()
+      route.arrange(h, p)
+      const t = scriptTimedLaunch(h, p, { ...timed, end: form })
+      h.script({ statusFn: () => (t.window()?.endMs !== undefined ? t.statusRow() : cannedStatusResult()) })
+      const readings = watchPoints(h, p)
+      await route.drive(h, p)
+      await h.settle()
+      expect(readings).toEqual(route.points.map(point => [point, PRIOR]))
+      expect(launchCallWindowOf(p)).toMatchObject({ verb: route.verb, end: LAUNCH_CALL_END_LAUNCH_TIMEOUT })
+      expect(recordOf(p)).toEqual(OWN)
+      expect([recordOf(q), inForce(h, q)]).toEqual([SIBLING_PRIOR, SIBLING_PRIOR])
+    },
+  )
+
+  test('a CONFLICT answer records no end: P keeps its prior record, Q its own', async () => {
+    const { h, p, q } = lifetimeBuild()
+    h.script({ spawnError: errTmuxSessionConflict('spawn', 'scan-leftover') })
+    const readings = watchPoints(h, p)
+    expect(await h.launch(p)).toEqual({ key: p, action: 'latched' })
+    await h.settle()
+    expect(readings).toEqual([['prepare', PRIOR], ['spawn', PRIOR]])
+    expect(launchCallWindowOf(p)).toMatchObject({ verb: 'spawn' })
+    expect(launchCallWindowOf(p)?.end).toBeUndefined()
+    expect(recordOf(p)).toEqual(PRIOR)
+    expect(recordOf(q)).toEqual(SIBLING_PRIOR)
+  })
+
+  test('a failed prompt preparation makes no AD call and records nothing', async () => {
+    const { h, p, q } = lifetimeBuild()
+    const readings = watchPoints(h, p, persona => prepareBotSystemPrompt(h.config, h.stateDir, persona.key === p ? { writeFile: () => { throw Object.assign(new Error('injected write failure'), { code: 'EIO' }) } } : {}))
+    expect(await h.launch(p)).toEqual({ key: p, action: 'retrying' })
+    expect(readings).toEqual([['prepare', PRIOR]])
+    expect([h.stub.calls.spawnCalls, h.stub.calls.resumeCalls]).toEqual([[], []])
+    expect(launchCallWindowOf(p)).toBeUndefined()
+    expect(recordOf(p)).toEqual(PRIOR)
+    expect(recordOf(q)).toEqual(SIBLING_PRIOR)
+  })
+
+  test('an eligibility change while its call is in flight (PersonaEligibilityChanged) records nothing', async () => {
+    const { h, p, q } = lifetimeBuild()
+    const original = personaOf(h, p)
+    const held = holdCall(h, 'spawn', p)
+    const readings = watchPoints(h, p)
+    const work = h.launch(p)
+    await held.entered
+    h.config.personas = h.config.personas.map(persona => (persona.key === p ? refusedPersona(original) : persona))
+    held.release()
+    expect(await work).toEqual({ key: p, action: 'deferred' })
+    await h.settle()
+    expect(readings).toEqual([['prepare', PRIOR], ['spawn', PRIOR]])
+    expect(launchCallWindowOf(p)?.end).toBeUndefined()
+    expect(recordOf(p)).toEqual(PRIOR)
+    expect(recordOf(q)).toEqual(SIBLING_PRIOR)
+  })
+
+  test('a call whose window is no longer P\'s latest when it returns (a stale window) records nothing', async () => {
+    const { h, p, q } = lifetimeBuild()
+    const held = holdCall(h, 'spawn', p)
+    const readings = watchPoints(h, p)
+    const work = h.launch(p)
+    await held.entered
+    // What P's teardown does once P's launch has settled, here while its call is in flight.
+    forgetLaunchCalls(p)
+    held.release()
+    expect((await work).action).toBe('spawned')
+    await h.settle()
+    expect(readings).toEqual([['prepare', PRIOR], ['spawn', PRIOR]])
+    expect(launchCallWindowOf(p)).toBeUndefined()
+    expect(recordOf(p)).toBeUndefined()
+    expect(inForce(h, p)).toEqual(OWN)
+    expect(recordOf(q)).toEqual(SIBLING_PRIOR)
+  })
+
+  test('teardown forgets P\'s record before its kill, and only P\'s: P\'s lookup falls back to its applied values until a relaunch records them; the reset seam forgets every record', async () => {
+    const { h, p, q } = lifetimeBuild()
+    const atKill: unknown[] = []
+    const kill = h.stub.client.kill.bind(h.stub.client)
+    h.stub.client.kill = async params => {
+      atKill.push(recordOf(p))
+      return kill(params)
+    }
+    await h.drive(killPersonaInstanceForTeardown(p, { clock: h.killRetryClock }))
+    expect(atKill).toEqual([undefined])
+    expect(recordOf(p)).toBeUndefined()
+    expect(inForce(h, p)).toEqual(OWN)
+    expect([recordOf(q), inForce(h, q)]).toEqual([SIBLING_PRIOR, SIBLING_PRIOR])
+    expect((await h.launch(p)).action).toBe('spawned')
+    await h.settle()
+    expect(recordOf(p)).toEqual(OWN)
+    _resetInFlightLaunches()
+    expect([recordOf(p), recordOf(q)]).toEqual([undefined, undefined])
+    expect(inForce(h, q)).toEqual(SIBLING)
+  })
+})
+
+
+// ---------------------------------------------------------------------------
+// One Persona per Launch Call across an applied replacement (SR-5.5). A spawn
+// keeps the Persona its params were built from for its start values (SR-5.1),
+// its prompt preparation and its record, whatever is applied while it is in
+// flight; only the delivery read at the client call is the current entry's
+// (protected above). A resume takes the applied Persona read for its own call:
+// a replacement applied before that call reaches its preparation and record,
+// and one applied after the call has started does not.
+// ---------------------------------------------------------------------------
+
+/** P's start values and reactions before an applied replacement, and after it. */
+const BEFORE = { model: 'before-test-model', effort: 'high', queued_ack_reaction: 'before_queue', ack_reaction: 'before_done' } as const
+const AFTER = { model: 'after-test-model', effort: 'low', queued_ack_reaction: 'after_queue', ack_reaction: false } as const
+
+/** A reaction-only replacement. */
+const AFTER_REACTIONS = reactionsOf(AFTER)
+
+/** The fields a case replaces in an applied entry. */
+type Replaced = Partial<Pick<Persona, 'model' | 'effort' | 'queued_ack_reaction' | 'ack_reaction' | 'agent_delivery'>>
+
+/** Replace persona `key`'s applied entry with a copy carrying `values`, as an applied configuration change does; answers the new entry. */
+function replaceApplied(h: RecoveryHarness, key: string, values: Replaced): Persona {
+  const current = personaOf(h, key)
+  h.config.personas = h.config.personas.map(persona => (persona.key === key ? { ...current, ...values } : persona))
+  return personaOf(h, key)
+}
+
+/** Every Persona persona `key`'s prompt preparations receive, in order. */
+function preparedFor(key: string): Persona[] {
+  const prepared: Persona[] = []
+  setSystemPromptPreparer(persona => {
+    if (persona.key === key) prepared.push(persona)
+  })
+  return prepared
+}
+
+/** A spawn caller, and how P's launch reaches its spawn. */
+const HELD_SPAWNS: ReadonlyArray<readonly [string, { readonly reuse: boolean; arrange(h: RecoveryHarness, p: string): void }]> = [
+  ['plainSpawnOutcomeAt (the ladder\'s first plain spawn)', { reuse: false, arrange: () => {} }],
+  ['reuseSpawnForPersona (the ladder\'s reuse of an ended row in another directory)', { reuse: true, arrange: (h, p) => h.script(collided(h, personaOf(h, p), finishedRow(h, p, { cwd: h.home }))) }],
+]
+
+describe('one Persona per Launch Call across an applied replacement (SR-5.5)', () => {
+  beforeEach(() => { _resetReactionsInForce() })
+  afterEach(() => { _resetReactionsInForce() })
+
+  test.each(HELD_SPAWNS)('%s: a replacement applied while its AD call is held reaches none of its start values, preparation or record; the next Launch takes the replacement whole', async (_caller, route) => {
+    const h = buildWith([{ ...SIBLING, model: 'sibling-test-model' }, { ...BEFORE }]), [q, p] = h.keys as [string, string]
+    recordReactionsInForce({ key: p, ...PRIOR })
+    recordReactionsInForce({ key: q, ...SIBLING_PRIOR })
+    const before = personaOf(h, p)
+    route.arrange(h, p)
+    const prepared = preparedFor(p)
+    const held = holdCall(h, 'spawn', p, params => (params.reuse_finished === true) === route.reuse)
+    const plain = expectedPlainSpawn(h, p, BEFORE)
+    const work = h.launch(p)
+    await held.entered
+    const after = replaceApplied(h, p, AFTER)
+    expect(recordOf(p)).toEqual(PRIOR)
+    held.release()
+    expect((await work).action).toBe('spawned')
+    await h.settle()
+    expect(h.stub.calls.spawnCalls).toEqual(route.reuse ? [plain, { ...plain, reuse_finished: true }] : [plain])
+    expect(prepared).toHaveLength(route.reuse ? 2 : 1)
+    for (const persona of prepared) expect(persona).toBe(before)
+    expect(recordOf(p)).toEqual(reactionsOf(BEFORE))
+    // The next Launch takes the replacement whole.
+    expect((await h.launch(p)).action).toBe('spawned')
+    await h.settle()
+    expect(h.stub.calls.spawnCalls.at(-1)).toEqual(expectedPlainSpawn(h, p, AFTER))
+    expect(prepared.at(-1)).toBe(after)
+    expect(recordOf(p)).toEqual(AFTER_REACTIONS)
+    expect(recordOf(q)).toEqual(SIBLING_PRIOR)
+  })
+
+  test('plainSpawnOutcomeAt: a replacement applied during its prompt preparation reaches only the delivery read at the client call; its start values and record stay the captured Persona\'s', async () => {
+    const h = buildWith([{ ...SIBLING }, { ...BEFORE, agent_delivery: 'busy_send' }]), [q, p] = h.keys as [string, string]
+    recordReactionsInForce({ key: q, ...SIBLING_PRIOR })
+    const before = personaOf(h, p)
+    const plain = expectedPlainSpawn(h, p, BEFORE)
+    const prepared: Persona[] = []
+    setSystemPromptPreparer(persona => {
+      if (persona.key !== p) return
+      prepared.push(persona)
+      replaceApplied(h, p, { ...AFTER, agent_delivery: 'typed' })
+    })
+    expect((await h.launch(p)).action).toBe('spawned')
+    await h.settle()
+    expect(h.stub.calls.spawnCalls).toEqual([{ ...plain, delivery: 'typed', template: DELIVERY_TEMPLATES.typed }])
+    expect(prepared).toHaveLength(1)
+    expect(prepared[0]).toBe(before)
+    expect(recordOf(p)).toEqual(reactionsOf(BEFORE))
+    expect(recordOf(q)).toEqual(SIBLING_PRIOR)
+  })
+
+  // Review R1's regression and its control.
+  test.each([
+    ['while the collision ladder\'s get is held: the following resume\'s preparation and its record take the replacement (review R1)', 'get'],
+    ['once its resume call has started: the resume keeps the Persona it read for that call', 'resume'],
+  ] as const)('launchPrepared, a reaction-only replacement applied %s', async (_when, verb) => {
+    const h = buildWith([{ ...SIBLING }, { ...OWN }]), [q, p] = h.keys as [string, string]
+    recordReactionsInForce({ key: p, ...PRIOR })
+    recordReactionsInForce({ key: q, ...SIBLING_PRIOR })
+    const before = personaOf(h, p)
+    h.script(collided(h, before, finishedRow(h, p, WITH_SESSION)))
+    const held = holdCall(h, verb, p)
+    const prepared = preparedFor(p)
+    const work = h.launch(p)
+    await held.entered
+    const after = replaceApplied(h, p, AFTER_REACTIONS)
+    held.release()
+    expect((await work).action).toBe('resumed')
+    await h.settle()
+    expect(h.stub.calls.resumeCalls).toEqual([{ instance_id: personaInstanceId(p), delivery: after.agent_delivery }])
+    // The refused plain spawn's preparation came before the change; the resume's own preparation follows the Persona the resume read.
+    expect(prepared).toHaveLength(2)
+    expect(prepared[0]).toBe(before)
+    expect(prepared[1]).toBe(verb === 'get' ? after : before)
+    expect(recordOf(p)).toEqual(verb === 'get' ? AFTER_REACTIONS : OWN)
+    expect(recordOf(q)).toEqual(SIBLING_PRIOR)
+  })
+
+  test.each([
+    ['while its pause is held, before the resume reads the applied Persona: the resume\'s preparation and its record take the replacement', 'pause'],
+    ['once its resume call has started: the resume keeps the Persona it read for that call', 'resume'],
+  ] as const)('the covered reconnect\'s resume, a reaction-only replacement applied %s', async (_when, verb) => {
+    const h = buildWith([{ ...SIBLING }, { ...OWN }]), [q, p] = h.keys as [string, string]
+    recordReactionsInForce({ key: p, ...PRIOR })
+    recordReactionsInForce({ key: q, ...SIBLING_PRIOR })
+    const before = personaOf(h, p)
+    const held = holdCall(h, verb, p)
+    const prepared = preparedFor(p)
+    const work = coveredResume(h, p)
+    await held.entered
+    const after = replaceApplied(h, p, AFTER_REACTIONS)
+    held.release()
+    await work
+    expect(h.stub.calls.resumeCalls).toHaveLength(1)
+    expect(prepared).toHaveLength(1)
+    expect(prepared[0]).toBe(verb === 'pause' ? after : before)
+    expect(recordOf(p)).toEqual(verb === 'pause' ? AFTER_REACTIONS : OWN)
+    expect(recordOf(q)).toEqual(SIBLING_PRIOR)
+  })
+
+  test('a change confirmed while the plain spawn is held: the call keeps its captured Persona; the next Launch takes the confirmed one whole; the neighbour keeps its start record', async () => {
+    const { reload, run, h, personas, top } = await confirmedRecovery()
+    const [q, p] = h.keys as [string, string]
+    const before = personaOf(h, p), started = recordOf(p), neighbour = recordOf(q)
+    // The start recorded each persona's Effective values, as main() does after resolveStart.
+    expect(started).toEqual(reactionsOf(before))
+    expect(neighbour).toEqual(reactionsOf(personaOf(h, q)))
+    const prepared = preparedFor(p)
+    const held = holdCall(h, 'spawn', p)
+    const plain = expectedPlainSpawn(h, p, before)
+    const work = h.launch(p)
+    await held.entered
+    const confirmed = { model: 'bravo-confirmed-model', effort: 'low', queued_ack_reaction: 'confirmed_queue', ack_reaction: false } as const
+    // Detection's pending file is leak checked while it exists, before the confirmation renames it and the next check applies it.
+    await previewReload(reload, run, { ...top, personas: [personas[0]!, { ...personas[1]!, ...confirmed }] })
+    reload.confirm()
+    await run.ticks.tick()
+    const after = personaOf(h, p)
+    expect(after).toMatchObject(confirmed)
+    expect(recordOf(p)).toEqual(started)
+    held.release()
+    expect((await work).action).toBe('spawned')
+    await h.settle()
+    expect(h.stub.calls.spawnCalls).toEqual([plain])
+    expect(prepared).toHaveLength(1)
+    expect(prepared[0]).toBe(before)
+    expect(recordOf(p)).toEqual(started)
+    expect((await h.launch(p)).action).toBe('spawned')
+    await h.settle()
+    expect(h.stub.calls.spawnCalls.at(-1)).toEqual(expectedPlainSpawn(h, p, confirmed))
+    expect(prepared.at(-1)).toBe(after)
+    expect(recordOf(p)).toEqual(reactionsOf(confirmed))
+    expect(recordOf(q)).toEqual(neighbour)
+    assertNoLeak(run.captured())
   })
 })

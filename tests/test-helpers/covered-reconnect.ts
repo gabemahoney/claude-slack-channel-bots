@@ -48,14 +48,15 @@ export async function runEnabledReconnectBranch(options: {
       return { kind: OWN_ROW_READ_ROW, row: fresh }
     },
     withOutageDetection: async (_key: string, _unused: unknown, _verb: string, call: (client: typeof options.client) => Promise<unknown>) => call(client),
-    launchCallWithWindow: async (_key: string, _cwd: string, _verb: string, call: (client: typeof options.client) => Promise<unknown>) => call(client),
+    launchCallWithWindow: async (_persona: Persona, _cwd: string, _verb: string, call: (client: typeof options.client) => Promise<unknown>) => call(client),
     notifyPersonaNotConnected: (...args: unknown[]) => options.notices.push(args),
     console: { error: (line: string) => options.log.push(line) },
     describeAdFailureForLog,
   }
   // Evaluate the real call-time selector/builder too; the supplied lookup is the
   // fixture's applied authority, never the row's coverage or a fixed delivery.
-  const builders = ['currentLaunchDelivery', 'callWithBusySendTiming', 'buildCurrentResumeParams'].map(name => {
+  // The resume's one Persona comes from the real `appliedPersonaForResume`.
+  const builders = ['currentLaunchDelivery', 'callWithBusySendTiming', 'buildCurrentResumeParams', 'appliedPersonaForResume'].map(name => {
     const start = source.search(new RegExp(`\\bfunction ${name}(?:<[^>]+>)?\\(`))
     if (start < 0) throw new Error(`session-manager ${name} absent`)
     const [, end] = balancedAfter(source, start, '{', '}')

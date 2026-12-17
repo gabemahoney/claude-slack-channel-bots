@@ -38,7 +38,6 @@ import { isPendingWithNoLaunchStart } from '../../src/pending-row.ts'
 
 import { realpathSync } from 'node:fs'
 
-import type { ListRow } from 'agent-director'
 import type { PersonaConfig } from '../../src/config.ts'
 import {
   OLD_LIFE_WAIT_END_HOLD_ENDED,
@@ -60,7 +59,7 @@ import {
   type OldLifeHoldWaitStart,
   type SpawnPersonaResult,
 } from '../../src/session-manager.ts'
-import { cannedGetResult, cannedListRow, type StubClientOptions } from './agent-director-stub.ts'
+import { cannedGetResult, cannedListRow, fullRowOverrides, type FullListRow, type StubClientOptions } from './agent-director-stub.ts'
 import { personaOf, recordCallOrder, type RecoveryHarness } from './recovery-harness.ts'
 
 // ---------------------------------------------------------------------------
@@ -83,17 +82,17 @@ export const PRE_PERSONA_SESSION = personaTmuxSessionName(PRE_PERSONA_ID.replace
 // The start sweep's rows and the sweep
 // ---------------------------------------------------------------------------
 
-/** Persona `key`'s own row as the start sweep's `list` gives it (its id, labels and directory; `waiting`), with `overrides`. */
-export function listed(h: RecoveryHarness, key: string, overrides: Partial<ListRow> = {}): ListRow {
+/** Persona `key`'s own row as the start sweep's `list` gives it (its id, labels and directory; `waiting`), with `overrides`, as a full list fixture. */
+export function listed(h: RecoveryHarness, key: string, overrides: Partial<FullListRow> = {}): FullListRow {
   return cannedListRow(overrides, personaOf(h, key), h.home)
 }
 
 /**
  * A row a spawn of `key`, a persona absent from the configuration, left
  * (`cscb_<key>`, labelled `key`, in the harness's first persona's working
- * directory), with `overrides`.
+ * directory), with `overrides`, as a full list fixture.
  */
-export function absentRow(h: RecoveryHarness, key: string, overrides: Partial<ListRow> = {}): ListRow {
+export function absentRow(h: RecoveryHarness, key: string, overrides: Partial<FullListRow> = {}): FullListRow {
   return cannedListRow(overrides, { ...personaOf(h, h.keys[0]!), key }, h.home)
 }
 
@@ -105,7 +104,7 @@ export interface SweepRun {
 }
 
 /** Serve live and cscb_<key> fixtures through get once, then preserve later/post-kill read scripts. */
-export function scriptSweepFullRows(h: RecoveryHarness, rows: readonly ListRow[]): void {
+export function scriptSweepFullRows(h: RecoveryHarness, rows: readonly FullListRow[]): void {
   const beforeGet = (h.stub.calls as StubClientOptions).getFn
   const full = new Map(rows.filter((row) => AGENT_DIRECTOR_LIVE_STATES.has(row.state) || (row.instance_id.startsWith(PERSONA_INSTANCE_ID_PREFIX) && row.instance_id.length > PERSONA_INSTANCE_ID_PREFIX.length)).map((row) => [row.instance_id, row]))
   const confirmed = new Set<string>()
@@ -116,7 +115,7 @@ export function scriptSweepFullRows(h: RecoveryHarness, rows: readonly ListRow[]
       if (row === undefined) return beforeGet?.(params)
       if (isPendingWithNoLaunchStart(row) && h.keys.some(key => personaInstanceId(key) === params.instance_id) && !confirmed.has(params.instance_id)) confirmed.add(params.instance_id)
       else full.delete(params.instance_id)
-      return cannedGetResult({ ...row, launch_started_at: row.launch_started_at })
+      return cannedGetResult(fullRowOverrides(row))
     },
   })
 }
@@ -128,7 +127,7 @@ export function scriptSweepFullRows(h: RecoveryHarness, rows: readonly ListRow[]
  */
 export async function sweepOver(
   h: RecoveryHarness,
-  rows: readonly ListRow[],
+  rows: readonly FullListRow[],
   config: PersonaConfig = h.config,
   isShuttingDown?: () => boolean,
 ): Promise<SweepRun> {
