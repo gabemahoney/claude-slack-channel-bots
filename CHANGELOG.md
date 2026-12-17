@@ -6,12 +6,30 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
 
 ## Unreleased
 
+---
+
+## 0.20.0-rc.2 (2026-12-17)
+
 - Each persona now has its own generated prompt file at launch. It can override `append_system_prompt_file` and `system_prompt_mode` independently. Confirmed own and inherited changes keep the instance and apply at its next launch, subject to [resume timing](docs/reload.md#when-next-launch-and-server-wide-changes-take-effect).\
   With `fresh_system_prompt` set to `true`, a conversation started by an earlier release still reads the Shared Prompt File on resume. The Shared Prompt File contains the tag description plus the readable server-wide file when the applied top-level mode is `append`. The persona’s own settings take effect at its next fresh conversation.\
   With `fresh_system_prompt` set to `false`, a resumed conversation keeps its prompt until the next fresh conversation.\
   To switch every persona now, set `resume_enabled` to `false`, preview and confirm the change, then verify the value in `config.json.last-applied`. From a terminal, run `claude-slack-channel-bots clean_restart --server` to start fresh conversations for all personas. Then restore `resume_enabled` to `true` and confirm the change for the next server start (see [server restart](docs/cli.md#clean_restart---server)).
 
 - Added *Handover held*: one alert after a covered `handover_in_progress` wait with pending Turn Start lasts more than about 15 minutes, and a clear line afterward. Notices name the persona, hold duration, held count and human restart remedy. Optional server-wide `box_admin_channel` adds a second destination; unset keeps only the persona destination. See [Handover held](docs/troubleshooting.md#handover-held) (b.j75).
+
+### Fixed
+
+- Typed delivery now reports `relay-fallen-back` or `relay-held` when agent-director refuses input behind a permission request, with a delivery-specific log instead of a misleading reconnect diagnostic. Messages stay queued with the existing retry backoff. Fallen-back permission notices direct a human to inspect and answer or record the answer through agent-director; answering outside agent-director alone can leave delivery held.
+
+  See [Delivery stuck](docs/troubleshooting.md#delivery-stuck) and [permission recovery](skills/debug-slack-channel-bots/SKILL.md#agent-director-permission-recovery) (b.x8y).
+
+- Busy Send now warns when a missing, unreadable or malformed current or recorded-send transcript blocks a previous Typed send. Without a valid read or a full receipt, the hold will not clear on its own. Check the bot terminal, resolve any draft and, if the same head is still stuck, follow [Held legacy input](docs/troubleshooting.md#held-legacy-input) to run `abandon-message` (b.ebb).
+
+- Fixed a server freeze. When a covered reconnect reused a finished agent-director session while another launch for the same persona settled first, CSCB kept treating the persona as having a launch in flight forever: later launches made no agent-director call and a live-row launch could freeze the whole server. Each launch now releases only its own in-flight registration (b.ysn).
+
+---
+
+## 0.20.0-rc.1 (2026-12-17)
 
 - Personas can set `queued_ack_reaction` and `ack_reaction` independently to a nonempty emoji name or JSON `false` (Off); omission inherits the matching top-level default. Confirmed own or inherited changes apply at the persona's next Launch or the next server start, whichever comes first, keeping the bot running and connected with its conversation at confirmation. Before downgrading to a loader without these persona keys, follow the [downgrade precaution](docs/migration.md#downgrading-to-an-earlier-release).
 
@@ -32,12 +50,6 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
 - The bundled agent-director client moves from 0.19.1 to the published `agent-director@0.21.1` (npm `latest`, GitHub release `v0.21.1`), and this CSCB release now installs together with agent-director 0.21.1: [Upgrading to per-Bot Agent Delivery](docs/migration.md#upgrading-to-per-bot-agent-delivery) stages and runs the `v0.21.1` installer. The 0.12.0 Phase 1 and 0.19.0 Agent Delivery serving floors are unchanged, so 0.19.0 stays the minimum for server start and Bot Launches. Development only: the `/ci` base is now `cscb-ci-base:v16` with agent-director runtime 0.21.1 (commit `d5a80380`), so each host rebuilds the base on its next `/ci`; see [the pinned-release check](docker/README.md#pinned-agent-director-release-check).
 
 ### Fixed
-
-- Typed delivery now reports `relay-fallen-back` or `relay-held` when agent-director refuses input behind a permission request, with a delivery-specific log instead of a misleading reconnect diagnostic. Messages stay queued with the existing retry backoff. Fallen-back permission notices direct a human to inspect and answer or record the answer through agent-director; answering outside agent-director alone can leave delivery held.
-
-  See [Delivery stuck](docs/troubleshooting.md#delivery-stuck) and [permission recovery](skills/debug-slack-channel-bots/SKILL.md#agent-director-permission-recovery) (b.x8y).
-
-- Busy Send now warns when a missing, unreadable or malformed current or recorded-send transcript blocks a previous Typed send. Without a valid read or a full receipt, the hold will not clear on its own. Check the bot terminal, resolve any draft and, if the same head is still stuck, follow [Held legacy input](docs/troubleshooting.md#held-legacy-input) to run `abandon-message` (b.ebb).
 
 - Resumed conversations survive named restarts even when the connection-triggered agent-director read stays pending, is refused or arrives late. Named `clean_restart` now requires a PID-matching `server.port` and one server acknowledgement per selected bot before any stop. An acknowledgement during an outstanding resume reply applies only to that same resume on success; invalidation never exempts a later unrelated resume. Missing/refused/invalid acknowledgements or a 30-second timeout per bot stop nothing.
 - Connected resumes that end without an observed live agent-director answer count as neither success nor failure and never authorize a fresh conversation. Two ambiguous ends, or two silent ends with unresolved ambiguity, hold automatic recovery with `resume-outcome-unobserved`, keeping the conversation. The hold has no automatic re-check; after review an operator uses `clear-latch` to reset both streaks and failures before retrying. Silent-only resumes keep the two-end fresh fallback and the five-failure restart cap is unchanged. See [resumed-launch recovery](skills/debug-slack-channel-bots/SKILL.md#a-personas-resumed-launch-ends-before-it-reports-in) (b.tht).
