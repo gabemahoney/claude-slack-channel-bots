@@ -7200,7 +7200,7 @@ The binary meets the client's minimum and the Phase 1 floor but is below the Age
 For version 0.18.8 at /test/bin/agent-director, the exact startup message is:
 
 ```text
-agent-director version 0.18.8 is below CSCB's Agent Delivery floor: this CSCB release requires agent-director 0.19.0 or later for Agent Delivery. Binary at /test/bin/agent-director; found by the startup check. This CSCB release and agent-director 0.19.0 install together; see docs/migration.md, section "Upgrading to per-Bot Agent Delivery".
+agent-director version 0.18.8 is below CSCB's Agent Delivery floor: this CSCB release requires agent-director 0.19.0 or later for Agent Delivery. Binary at /test/bin/agent-director; found by the startup check. This CSCB release and agent-director 0.21.1 install together; see docs/migration.md, section "Upgrading to per-Bot Agent Delivery".
 ```
 
 Follow [Upgrading to per-Bot Agent Delivery](../../docs/migration.md#upgrading-to-per-bot-agent-delivery): this CSCB release and agent-director 0.21.1 install together, while the message's 0.19.0 is the minimum the server accepts. A host-check pass with a note does not admit server start. This skill changes no binary and starts no server after a refusal. For a runtime stop, see [Found while the server was running](#found-while-the-server-was-running).
@@ -7269,7 +7269,7 @@ entry, right after the binary path). The Agent Delivery entry retains this
 exact ending in both forms:
 
 ```text
-This CSCB release and agent-director 0.19.0 install together; see docs/migration.md, section "Upgrading to per-Bot Agent Delivery".
+This CSCB release and agent-director 0.21.1 install together; see docs/migration.md, section "Upgrading to per-Bot Agent Delivery".
 ```
 
 For `ad-below-agent-delivery-floor`, follow

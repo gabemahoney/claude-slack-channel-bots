@@ -1453,12 +1453,13 @@ describe('a pre-fix-shaped script lacks every surface these tests assert on', ()
     const pre = phase7Order(PRE_FIX_PHASE7)
     expect(pre).toEqual(['SR-7.1', 'SR-7.2', 'SR-7.3', 'SR-7.4', 'SR-7.5'])
     expect(phase7Order(fixed).filter((s) => pre.includes(s))).toEqual(pre)
-    // Exit codes are untouched: same codes, same SR owners, no new code added.
+    // Phase 7 exit codes are unchanged; the release table also includes SR-5.5.
     const codes = fixed.match(/^#\s+(\d+)\s+SR-\d+\.\d+/gm)?.map((l) => l.trim())
     expect(codes).toEqual([
       '#   50  SR-5.2',
       '#   51  SR-5.3',
       '#   52  SR-5.4',
+      '#   53  SR-5.5',
       '#   60  SR-6.1',
       '#   70  SR-7.1',
       '#   71  SR-7.3',
