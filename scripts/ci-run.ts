@@ -14585,8 +14585,9 @@ function runDirOwnershipFailures(inputs: IntegrityInputs, runDir: EvidenceListin
  * holds only its `canary.txt`, `result.txt`, `package.sha256`,
  * `dependency-fingerprint.txt`, `docker.log` and the logs of its assigned
  * scripts, plus at most 64 named SR-8 measurement files and 64 named failure
- * queue copies per assigned burst script, each a regular file; every other
- * entry, a directory or a link included, fails naming the shard. The run directory holds only
+ * queue copies per assigned burst script, each a regular file. An assigned
+ * Test 78 may also leave its private failure-evidence tree (files/directories
+ * only). Every other top-level entry fails naming the shard. The run directory holds only
  * `status.json`, `runner.log`, the directory `package/` (whose contents are
  * not judged) and the run's shard subdirectories; every other entry fails
  * naming the run directory.
@@ -14598,7 +14599,18 @@ export function checkResultsOwnership(inputs: IntegrityInputs, evidence: Integri
     if (files.dir.kind === 'unreadable') failures.push(integrityFailure('results-ownership', `${name}'s results subdirectory could not be listed`, files.shard))
     if (files.dir.kind !== 'listed') continue
     const owned = ownedShardFileNames(inputs, files.shard)
+    const botEvidence = 'test-78-fmk-real-codex-bot.sh.evidence'
+    const hasBot = integrityAssigned(inputs, files.shard).includes('test-78-fmk-real-codex-bot.sh')
     for (const entry of files.dir.entries) {
+      // Test 78's bounded, scrubbed failure snapshots. Nested links/devices
+      // remain ownership failures; this does not admit arbitrary shard trees.
+      if (hasBot && (entry.path === botEvidence || entry.path.startsWith(`${botEvidence}/`))) {
+        const expected = entry.path === botEvidence ? ['directory'] : ['file', 'directory']
+        if (!expected.includes(entry.type) || entry.error !== null) {
+          failures.push(integrityFailure('results-ownership', `${name} holds unsafe Test 78 failure evidence`, files.shard))
+        }
+        continue
+      }
       if (entry.path.includes('/')) continue
       const shown = shownArgument(entry.path)
       if (!owned.has(entry.path)) {

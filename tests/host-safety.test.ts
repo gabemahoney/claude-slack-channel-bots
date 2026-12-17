@@ -3377,7 +3377,8 @@ describe('Codex executable inventory and import safety', () => {
   })
   test('Codex Bot reviewed inputs and native helper inventory cannot drift silently', () => {
     const files = ['integration/test-78-fmk-real-codex-bot.sh', 'integration/lib/codex-bot-scenario.sh',
-      ...['assertions.ts', 'records.ts', 'file-host.ts', 'native.sh'].map(name => `integration/fixtures/codex-bot-${name}`)]
+      ...['assertions.ts', 'records.ts', 'file-host.ts', 'native.sh'].map(name => `integration/fixtures/codex-bot-${name}`),
+      'real-agent/bot-failure-evidence.ts']
     const manifest = JSON.parse(readFileSync(join(TESTS_DIR, 'real-agent/fixtures/input-audit.json'), 'utf8')).codex_bot
     const sources = Object.fromEntries(files.map(file => [file, readFileSync(join(TESTS_DIR, file), 'utf8')]))
     const audit = (record: any, inputs: Record<string, string>): string[] => {
@@ -3393,7 +3394,7 @@ describe('Codex executable inventory and import safety', () => {
     expect(audit(manifest, sources)).toEqual([])
     const actual = filesUnder(INTEGRATION_DIR, path => /(?:\/codex-bot-[^/]+\.(?:ts|sh)|\/test-78-[^/]+\.sh)$/.test(path))
       .map(path => relative(TESTS_DIR, path)).sort()
-    expect(actual).toEqual([...files].sort())
+    expect([...actual, 'real-agent/bot-failure-evidence.ts'].sort()).toEqual([...files].sort())
     for (const change of [
       (copy: any) => { copy.sources.pop() },
       (copy: any) => { copy.sources.push(copy.sources[0]) },
@@ -3437,7 +3438,7 @@ describe('Codex executable inventory and import safety', () => {
     const expected: Record<string, string[]> = {
       'codex-bot-assertions.ts': ["'../../real-agent/codex-guards.ts'", "join(pkg, 'src/codex-config-keys.ts')",
         "'./codex-bot-records.ts'", "'./transcript-receipts.ts'", "join(pkg, 'src/agent-profiles.ts')",
-        "'./codex-bot-file-host.ts'", "join(pkg, 'src/permission-action-id.ts')", "join(pkg, 'src/permission-action-id.ts')", "join(pkg, 'src/permission-action-id.ts')"],
+        "'./codex-bot-file-host.ts'", "join(pkg, 'src/permission-action-id.ts')", "join(pkg, 'src/permission-action-id.ts')", "join(pkg, 'src/permission-action-id.ts')", "'./codex-bot-records.ts'"],
       'codex-bot-file-host.ts': ["'../../real-agent/codex-guards.ts'"],
       'codex-bot-records.ts': [],
     }
@@ -3460,9 +3461,10 @@ describe('Codex executable inventory and import safety', () => {
     const audit = (text: string) => {
       const sf = parse(text, file), failures: string[] = [], compact = (s: string) => s.replace(/\s+/g, ' ').trim()
       const entry = sf.statements.at(-1)!
-      if (compact(entry.getText(sf).replace(/^\s*\/\/.*$/gm, '')) !== compact(`if (import.meta.main) main().catch(() => {
-        console.error('FAIL: codex-bot evidence-unavailable-or-rejected'); process.exitCode = 1
-      })`)) failures.push('observation CLI dispatch changed')
+      if (compact(entry.getText(sf).replace(/^\s*\/\/.*$/gm, '')) !== compact('if (import.meta.main) main().catch(async error => {\n'
+        + "const { botEvidenceFailureReason } = await import('./codex-bot-records.ts')\n"
+        + 'console.error(`FAIL: codex-bot ${botEvidenceFailureReason(error)}`); process.exitCode = 1\n'
+        + '})')) failures.push('observation CLI dispatch changed')
       failures.push(...codexHelperFindings(file, text.slice(0, entry.getStart(sf))))
       const main = sf.statements.find(s => ts.isFunctionDeclaration(s) && s.name?.text === 'main') as ts.FunctionDeclaration | undefined
       const prefix = main?.body?.statements.slice(0, 5).map(s => compact(s.getText(sf)))

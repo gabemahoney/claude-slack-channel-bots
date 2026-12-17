@@ -502,6 +502,7 @@ test('guarded CLIs refuse a host before filesystem effects or native execution',
       assertNoLeak({ stdout: child.stdout, stderr: child.stderr })
       expect(child.observedHomedir).toBe(root); expect(child.status).toBe(1)
       expect(child.payloadStdout).toBe('')
+      if (name === 'codex-bot-assertions.ts') expect(child.stderr).toBe('FAIL: codex-bot image-required\n')
     }
   } finally { rmSync(root, { recursive: true, force: true }) }
 })
@@ -511,11 +512,11 @@ test('leg runner preserves failure and continues independent legs', () => {
   try {
     const source = readFileSync(join(import.meta.dir, 'integration/lib/codex-bot-scenario.sh'), 'utf8')
     const leg = source.match(/^bot_leg\(\) \{[\s\S]*?^\}/m)![0]
-    const child = spawnSync('bash', ['-c', `set -euo pipefail\n${leg}\nbot_assert() { printf '%s %s\\n' "$2" "$3"; }\nfirst() { false; echo FALSE_PASS; }\nsecond() { :; }\nbot_leg first first\nbot_leg second second\n`], {
+    const child = spawnSync('bash', ['-c', `set -euo pipefail\n${leg}\nbot_assert() { printf '%s %s\\n' "$2" "$3"; }\nbot_retain_failure() { printf 'retained %s\\n' "$1"; }\nfirst() { false; echo FALSE_PASS; }\nsecond() { :; }\nbot_leg first first\nbot_leg second second\n`], {
       env: hostSafeChildEnv(root, { tools: ['bash'] }), encoding: 'utf8', timeout: 3000,
     })
     assertNoLeak({ stdout: child.stdout, stderr: child.stderr })
-    expect(child.status).toBe(0); expect(child.stdout).toBe('first 1\nsecond 0\n')
+    expect(child.status).toBe(0); expect(child.stdout).toBe('retained first\nfirst 1\nsecond 0\n')
   } finally { rmSync(root, { recursive: true, force: true }) }
 })
 

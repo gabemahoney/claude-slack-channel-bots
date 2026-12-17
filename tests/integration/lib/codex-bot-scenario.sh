@@ -13,6 +13,21 @@ BOT_FILES_READY=0
 bot_assert() { bun "${BOT_ASSERT}" "$@"; }
 bot_wait() { wait_until 180 "Codex Bot evidence did not become ready: $1" bot_assert "$@"; }
 bot_ad() { "${HOME}/.config/agent-director/bin/agent-director.real" "$@"; }
+# The lane runner bind-mounts its per-shard artifact directory here. collab1
+# copies that whole tree before report, then hashes/scans/transfers it intact.
+bot_retain_failure() {
+    local name="$1" output=/test-results/test-78-fmk-real-codex-bot.sh.evidence
+    case "${name}" in
+        delivery-strict|delivery-open|tools|files|relay-allow|relay-deny|question|schedule-interject|reminder|reminder-opt-out|instructions-shared|instructions-own|instructions-agent|restart-server|restart-clean|restart-stop-start|restart-death|mcp-recovery|switch-claude|switch-codex|n3|exit) ;;
+        *) return 1 ;;
+    esac
+    [[ ! -L "${output}" ]] || return 1
+    if [[ ! -e "${output}" ]]; then mkdir -m 700 "${output}" || return 1; fi
+    [[ ! -e "${output}/${name}" ]] || return 0
+    bun "${SCENARIO_FIXTURES}/../../real-agent/bot-failure-evidence.ts" \
+        "${output}/${name}" "${SLACK_STATE_DIR}" "${SCENARIO_AD_SHIM_LOG}"
+}
+bot_failure_exit() { bot_retain_failure exit; }
 # Reuse the documented bounded live-row sequence, not a second kill policy.
 real_ad() { bot_ad "$@"; }
 real_instance() { printf 'cscb_%s\n' "$1"; }
@@ -126,6 +141,9 @@ bot_leg() {
     ( trap - EXIT; set -e; "$@" )
     rc=$?
     set -e
+    if (( rc != 0 )); then
+        bot_retain_failure "${name}" || printf 'recorded: codex-bot failure evidence unavailable\n' >&2
+    fi
     bot_assert leg "${name}" "${rc}"
 }
 
@@ -431,3 +449,7 @@ bot_n3() {
     bun "${SCENARIO_FIXTURES}/sr8-evidence.ts" windows "${TEST_NAME}" open 0 1 \
         "${BOT_DIR}/ad.tsv" "${BOT_DIR}/empty.tsv" "${BOT_DIR}/active.tsv" "${BOT_DIR}/turn-end.tsv"
 }
+
+# Register before prepare: setup, final assertions and exit-hook failures all
+# retain after cleanup's closing checks and before private scratch is removed.
+on_failure bot_failure_exit

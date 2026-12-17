@@ -456,6 +456,8 @@ async function main() {
     console.error(`FAIL: codex-bot ${proof.botEvidenceFailureReason(error)}`); process.exitCode = 1
   }
 }
-if (import.meta.main) main().catch(() => {
-  console.error('FAIL: codex-bot evidence-unavailable-or-rejected'); process.exitCode = 1
+if (import.meta.main) main().catch(async error => {
+  // This import is inert: containment failures may expose only reviewed labels.
+  const { botEvidenceFailureReason } = await import('./codex-bot-records.ts')
+  console.error(`FAIL: codex-bot ${botEvidenceFailureReason(error)}`); process.exitCode = 1
 })

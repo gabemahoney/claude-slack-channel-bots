@@ -1,5 +1,5 @@
 /** Runs only on the operator-selected dedicated VM. No credential is transported. */
-import { cpSync, existsSync, mkdirSync, openSync, closeSync, readFileSync, writeFileSync, renameSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, openSync, closeSync, readFileSync, writeFileSync, renameSync, readdirSync, lstatSync } from 'node:fs'
 import { hostname } from 'node:os'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -26,6 +26,15 @@ export function remoteFailureReason(error: unknown): string {
   // Only our fixed messages, never external output, config or token contents.
   const known = ['collab1 requires all CI_ANTHROPIC_*, ANTHROPIC_*, CI_OPENAI_*, OPENAI_* and GH_TOKEN variables unset', 'collab1 ci-run validation refused', 'Codex model must be gpt-6.1-sol; config is never edited', 'base build failed', 'secret scan refused evidence export']
   return error instanceof Error && known.includes(error.message) ? error.message : 'collab1 setup, runner or evidence failed; inspect locally'
+}
+/** The same pre-export refusal is callable by scratch-file transfer controls. */
+export function assertExportableEvidence(dir: string): void {
+  for (const name of readdirSync(dir)) {
+    const path = join(dir, name), stat = lstatSync(path)
+    if (name === 'auth.json' || name === '.codex' || stat.isSymbolicLink()) throw new Error('credential path refused in evidence')
+    if (stat.isDirectory()) assertExportableEvidence(path)
+    else if (!stat.isFile()) throw new Error('unsafe evidence type')
+  }
 }
 export async function remoteMain(root: string, commit: string, model: string): Promise<void> {
   const startedAt = new Date().toISOString(), tree = join(root, 'tree'), evidence = join(root, 'evidence')
@@ -86,16 +95,7 @@ export async function remoteMain(root: string, commit: string, model: string): P
       if (ci.secretScan(evidence, lease.secretValues(), null, ci.createRunnerLog(join(logs, 'export-scan.log'))).length) throw new Error('secret scan refused evidence export')
     } finally { lease.release() }
     // No symlink, auth file or home can be exported; only runner-owned files.
-    const files = await import('node:fs')
-    const safe = (dir: string) => {
-      for (const name of files.readdirSync(dir)) {
-        const path = join(dir, name), stat = files.lstatSync(path)
-        if (name === 'auth.json' || name === '.codex' || stat.isSymbolicLink()) throw new Error('credential path refused in evidence')
-        if (stat.isDirectory()) safe(path)
-        else if (!stat.isFile()) throw new Error('unsafe evidence type')
-      }
-    }
-    safe(evidence)
+    assertExportableEvidence(evidence)
     manifest.exportHash = treeDigest(evidence)
     manifest.outcome = manifest.laneExit === 0 && manifest.reportExit === 3 && manifest.heavyExit === 0 ? 'PASS' : 'FAIL'
     manifest.reason = manifest.outcome === 'PASS' ? 'all Codex runners passed' : 'Codex runner or report failed'

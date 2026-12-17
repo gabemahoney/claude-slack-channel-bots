@@ -2730,6 +2730,31 @@ Test 78 runs `assert_no_server_tmux`, `assert_no_cscb_include_finished` and `ass
 
 Usage and scratch checks run on exit; scenario cleanup retires the file host and removes its private CA/key material. No login, settings, raw transcript or Agent Folder belongs in retained artifacts.
 
+Assertion failures print `FAIL: codex-bot <reason>` using the reviewed closed
+`BOT_EVIDENCE_FAILURE_REASONS` list; unknown errors remain
+`evidence-unavailable-or-rejected`. Error messages, paths and Slack/native text
+are never interpolated into that diagnostic.
+
+Each failed leg retains its first snapshot under
+`/test-results/test-78-fmk-real-codex-bot.sh.evidence/<leg>/`; final script or
+cleanup failure retains `exit/` before scratch deletion. Each snapshot contains
+`codex-bot/` (including bindings and saved rows), `server.log`,
+`ad-cscb_codex78.json`, `ad-cscb_peer78.json` and `agent-director-shim.log`.
+Directories/files are 0700/0600. Entries named `auth.json` or `.codex` are
+omitted at every depth so the remote credential-path refusal stays intact.
+Other credential files and TLS material become withheld markers; links are
+refused and copied content passes the existing
+debug, diagnostic and Slack redactors before writing. Each snapshot has at
+most 128 files, 1 MiB per file and 4 MiB total. Large logs retain complete tail
+lines; oversized records and unavailable observations use fixed markers and
+an incomplete-evidence diagnostic. No raw transcript or login is copied.
+
+The lane runner's per-shard `/test-results` bind mount keeps these artifacts.
+collab1 recursively copies the lane before reporting, scans the resulting
+evidence tree and records its `exportHash`; the recursive transfer verifies
+that hash even for a failed run. The operator receives the snapshots under
+`collab1/evidence/lane/shard-N/test-78-fmk-real-codex-bot.sh.evidence/`.
+
 ### fmk scenarios
 
 The startup sweep makes one service-filtered `list`, then selected Full Row `get` enrichment for each supported, unprotected applied persona's own `cscb_<key>` instance, live or finished, before its latch/cwd verdict. A stray gets one `get` just before its own kill when a hold needs its directory; kept pre-persona rows and strays swept with no hold set get none. Unconfigured own-ID rows use light identity/state facts for retired-entry clears; their note-only diagnostics need no read. Ambiguous own-row reads retain the shared settle confirmation budget. Refused-protected rows receive no get. Sweep call counts include the selected startup reads; test-32's delivery measurement windows start after the sweep.

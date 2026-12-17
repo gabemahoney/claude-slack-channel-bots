@@ -504,6 +504,7 @@ const SOURCE_SURFACES: [RegExp, string][] = [
   [/^src\/channel-membership(?:-scan|-readiness|-evidence)?\.ts$/, 'authenticated installation and durable membership evidence, API diagnostics and operator records'],
   [/^src\/codex-config-keys\.ts$/, 'the names-only Codex config scanner and authorized top-level host model reader'],
   [/^tests\/integration\/fixtures\/codex-bot-(?:records|file-host)\.ts$/, 'Codex Bot native/Slack evidence and bearer-protected file-transfer evidence'],
+  [/^tests\/real-agent\/bot-failure-evidence\.ts$/, 'Test 78 bounded, redacted failure files and AD rows'],
   [/^src\/config\.ts$/, 'the persona config loader and record validation'],
   [/^src\/shared-channels\.ts$/, 'the durable applied configuration, source input and persona identity authority'],
   [/^src\/shared-state-reports\.ts$/, 'shared-state notice builders and reporter carry authority failure text, configured identities and paths into Slack notices and diagnostic lines'],
@@ -1579,7 +1580,8 @@ describe('no token literal under tests/ (TEST-1)', () => {
 /** Every `.ts` file under src/, repo-relative, in sorted order. */
 const SOURCE_FILES = walk(join(ROOT, 'src')).map(repoPath).filter((file) => file.endsWith('.ts'))
 const SCHED_SOURCE_FILES = walk(join(ROOT, 'scripts/sched-lanes')).map(repoPath).filter((file) => file.endsWith('.ts'))
-const CODEX_BOT_SOURCE_FILES = TEST_FILES.map(repoPath).filter(file => /^tests\/integration\/fixtures\/codex-bot-(?:records|file-host)\.ts$/.test(file))
+const CODEX_BOT_SOURCE_FILES = TEST_FILES.map(repoPath).filter(file => /^tests\/integration\/fixtures\/codex-bot-(?:records|file-host)\.ts$/.test(file)
+  || file === 'tests/real-agent/bot-failure-evidence.ts')
 
 /** Console methods whose arguments reach a log line verbatim. */
 const CONSOLE_METHODS = ['error', 'warn', 'log', 'info', 'debug']
