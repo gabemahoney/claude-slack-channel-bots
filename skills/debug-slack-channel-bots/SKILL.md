@@ -315,6 +315,11 @@ was started with, which may differ from your shell's. Releases up to 0.14.0
 kept it in `~/.claude/channels/slack`, and 0.15.0 in `~/.config/cscb`; see
 [The state directory's location and its move at start](#the-state-directorys-location-and-its-move-at-start).
 
+**Message text.** `server.log` and its rotated copies hold message text
+regardless of `message_archive_db`, including events that were not delivered.
+Protect these files; see [Message text and privacy](../../docs/server-settings.md#message-text-and-privacy)
+for the exact scope and excerpt sizes.
+
 ```sh
 STATE="${SLACK_STATE_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/claude-slack-channel-bots}"
 ls -l "$STATE"/server.log*
