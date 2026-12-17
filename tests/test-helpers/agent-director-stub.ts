@@ -2443,6 +2443,8 @@ export function stubCallCount(log: StubCallLog): number {
 
 /** The stub client `installStubSpawnPath` installed, and what it recorded. */
 export interface StubSpawnPath {
+  /** The server identity bound for this stub's spawn and start-sweep paths. */
+  readonly serverLabelValue: string
   /** Every call the stub client received, by verb. */
   readonly calls: StubCallLog
   /** The installed client; a test may wrap its verbs (e.g. `spawn`). */
@@ -2461,8 +2463,10 @@ export function installStubSpawnPath(homeDir: string): StubSpawnPath {
   _setSpawnHomeDir(homeDir)
   const stateDir = join(homeDir, 'cscb-state')
   mkdirSync(stateDir, { recursive: true })
-  setCscbServerLabelValue(cscbServerLabelValue(realpathSync(stateDir)))
+  const serverLabelValue = cscbServerLabelValue(realpathSync(stateDir))
+  setCscbServerLabelValue(serverLabelValue)
   return {
+    serverLabelValue,
     calls,
     client,
     callCount: () => stubCallCount(calls),

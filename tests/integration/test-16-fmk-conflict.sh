@@ -1250,9 +1250,9 @@ phase4_second_life() {
     for key in "${LATCH_KEYS[@]}"; do
         S19_POSTS_BEFORE[${key}]="$(post_count "${key}")"
     done
-    # A start runs the state dir's last-applied record, so the second life,
-    # which adds scenario 19's personas, starts in a state dir of its own.
-    new_state_dir second-life
+    # Fresh last-applied state admits scenario 19's added personas. Keep the
+    # canonical path so the first life's surviving rows belong to this server.
+    reset_state_dir second-life
     write_personas_config "${LIFE2_KEYS[@]}"
     LIFE2_MARK="$(ad_shim_mark)"
     LIFE2_TMUX_MARK="$(tmux_shim_mark)"

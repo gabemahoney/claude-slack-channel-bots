@@ -583,7 +583,10 @@ run_membership_load() {
         mkdir -p "${BATCH}" "${WRITES}"
         membership_profile_open
         bun "${E}" cpu-mark "${ROOT}/cpu.before" /shard/server || :
-        new_state_dir "${MODE}-${CASE_KIND}"
+        # Case teardown removes state but retains alpha/beta's finished AD rows.
+        # Recreate the first case's canonical path so their next spawn/reuse
+        # belongs to the same server, with the same fresh seed as before.
+        new_state_dir "${MODE}-${case_kinds[0]}"
         CONFIG="${SLACK_STATE_DIR}/config.json"
         # Diagnostic observers add buffered ACK/append/save rows, never verdicts.
         bun "${E}" config "${MODE}" 100000 2 "${ROOT}" "${SCENARIO_PORT}" "${COMPACT_MS}" timings | write_config
