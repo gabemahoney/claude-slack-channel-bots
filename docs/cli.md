@@ -114,24 +114,19 @@ When the connection in step 1 fails, the command prints `[slack] <command>: agen
 
 ## `claude-slack-channel-bots credentials`
 
-Writes one persona's credentials file from your terminal. The setup wizard gives you this line (see [Credentials files](configuration.md#credentials-files)):
+Writes one persona's credentials file from terminal input or piped standard input. The setup wizard gives you this line (see [Credentials files](configuration.md#credentials-files)):
 
 ```sh
 claude-slack-channel-bots credentials <persona>
 ```
 
-`<persona>` is the persona's name or its key, as `config.json` declares it; quote a name with spaces for your shell. The command reads `STATE_DIR/config.json` as it stands, not the last-applied record, so a persona you have just declared is found before you confirm anything. It needs no running server and no agent-director.
+`<persona>` is its declared name or key; quote names with spaces for your shell. The command reads `STATE_DIR/config.json` as it stands, not the last-applied record, so a just-declared persona is found before any change is confirmed; it needs no running server or agent-director.
 
-It prints `Credentials file of persona "<name>" (key=<key>): <path>`, then runs the package's `scripts/write-credentials.sh` with `bash` for that path, on your terminal:
+With piped input, send one value per line: `yes` only when the credentials file already exists, then the bot token, then the app-level token; anything except literal `yes` at the replacement prompt leaves the existing file untouched. On a terminal, an empty token answer asks again; with piped input, an empty or missing token line is an empty value and fails validation. Tokens are read bot first, then app-level, without terminal echo, and reach `curl` only on standard input; supply them locally through a private input source, never as command arguments or in chat.
 
-1. If the file exists, it asks you to type `yes` to replace it. Anything else leaves the file untouched.
-2. It asks for the bot token, then the app-level token, without echoing them. A token goes to `curl` only on its standard input, never on a command line.
-3. It checks both locally (not empty, `xoxb-` / `xapp-`, only letters, digits and dashes), then validates the bot token with Slack `auth.test` and the app token with `apps.connections.open`, printing `bot_token: ok (auth.test)` and `app_token: ok (apps.connections.open)`, or the key and Slack's error code.
-4. Only when both pass, it writes the file, a JSON object with `bot_token` and `app_token`, with mode 0600, replacing it in one step, and prints `Wrote <path> with mode 0600. bot_token and app_token both validated.`
+It prints `Credentials file of persona "<name>" (key=<key>): <path>`, then runs the package's `scripts/write-credentials.sh` with `bash` for that path. The script checks both tokens locally (nonempty, `xoxb-` / `xapp-`, letters, digits and dashes), then with Slack `auth.test` and `apps.connections.open`, printing `bot_token: ok (auth.test)` and `app_token: ok (apps.connections.open)`, or the key and Slack's error code. Only when both pass, it writes JSON with `bot_token` and `app_token` in one replacement with mode 0600 and prints `Wrote <path> with mode 0600. bot_token and app_token both validated.`
 
-It needs `bash` and `curl`. Exit codes: `0` when the file was written; `2` without exactly one persona (it prints `Usage: claude-slack-channel-bots credentials <persona name or key>`); `1` otherwise, with nothing written. A `config.json` that can't be loaded prints `credentials: cannot read the personas in <path>:` and the loader's error; a name or key no persona has prints `credentials: no persona in <path> has that name or key; declare it there first (declared: …)`, listing the declared personas. Neither asks for a token.
-
-On a running server, a new or replaced credentials file waits for confirmation like a `config.json` edit (see [Reload](reload.md#reload)).
+Needs `bash` and `curl`; exit codes are `0` when written, `2` without exactly one persona (prints `Usage: claude-slack-channel-bots credentials <persona name or key>`), and `1` otherwise, with nothing written. A configuration that cannot be loaded prints `credentials: cannot read the personas in <path>:` followed by the loader's error; an unknown name or key prints `credentials: no persona in <path> has that name or key; declare it there first (declared: …)`, listing the declared personas; neither asks for a token. On a running server, a new or replaced credentials file waits for [confirmation](reload.md#reload) like a `config.json` edit; the wizard explains [token validation failures](../skills/setup-slack-channel-bots/SKILL.md#credentials-command).
 
 ## `claude-slack-channel-bots clear-latch`
 

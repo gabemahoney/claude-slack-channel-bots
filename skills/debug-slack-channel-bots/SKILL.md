@@ -1317,9 +1317,9 @@ credentials workflow, never these requests or chat.
   - In open mode too, explicitly assign a non-off shared channel choice in `config.json` and confirm it. Selecting open mode alone does not create a choice. Only public or private channels that are not externally shared can be served in open mode. A newly verified join without a choice creates `mentions`; an existing `off` choice stays off. Listening requires current eligible membership.
   - Remove the app from the channel.
 
-  These channel choices are never for a group DM: a group DM is never served in either mode. If the ID is a group DM (someone @mentioned the persona in
+  These channel choices are never for a group DM: a group DM is never served in either mode, even when listed. If the ID is a group DM (someone @mentioned the persona in
   a multi-person DM), the line is expected: do not add that ID to any
-  persona's `channels`, because that would deliver group-DM mentions to it.
+  persona's `channels`, because listing it does not enable delivery of messages or @mentions.
 
 **Open mode** (`channel_mode` is `"open"`):
 
@@ -9219,6 +9219,20 @@ If `reply` reports an unknown outcome, the unconfirmed upload may already be in
 Slack. It stops remaining parts, reports the confirmed messages/files and advises
 checking with `fetch_messages` before resending. Check first; for another attempt,
 consider smaller files or splitting a large attachment.
+
+### Symptom: Reply refuses a file path
+
+- **Symptom:** `reply` returns one of these tool errors:
+
+  ```text
+  Blocked: cannot send files from state directory (<state dir>). Only files in inbox/ are sendable.
+  Blocked: cannot send <path> — it is a persona credentials file.
+  ```
+
+- **Cause:** Files inside the state directory (the directory holding `config.json`, including an explicit `SLACK_STATE_DIR`) are sendable only from its `inbox/`; both lexical and resolved paths are checked, so a symlink cannot bypass this boundary. `inbox-old/` is outside `inbox/`, while a sibling directory whose name merely starts with the state directory's name is outside the state directory. Persona credentials files named by the applied configuration or `config.json` on disk now are protected by resolved path, including symlinks, even inside `inbox/`.
+- **Action:** Use absolute paths to ordinary intended attachments outside the protected state directory or inside its `inbox/`; relative paths resolve from the server's working directory, not the persona's. Never send credentials or move/copy them to evade protection.
+
+The initial check runs before any Slack call and nothing is sent if any file is refused. Every file is checked again before upload; if reply text was already posted, the error says `The reply text was already posted (…)` and `none of the <n> file(s) were uploaded.` Check that text before retrying to avoid posting it twice; without posted text the suffix is `None of the <n> file(s) were uploaded.`
 
 ### Symptom: Messages in a channel no persona is configured into are not delivered
 
