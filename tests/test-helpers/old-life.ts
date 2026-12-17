@@ -46,7 +46,7 @@ import {
   type OldLifeWaitEndDecision,
   type OldLifeWaitEndKind,
 } from '../../src/old-life-wait.ts'
-import { PERSONA_INSTANCE_ID_PREFIX, personaInstanceId, personaTmuxSessionName, renderPersonaRef } from '../../src/persona-identity.ts'
+import { CSCB_SERVER_LABEL_KEY, PERSONA_INSTANCE_ID_PREFIX, personaInstanceId, personaTmuxSessionName, renderPersonaRef } from '../../src/persona-identity.ts'
 import { OLD_LIFE_HOLD_CAUSE_APPLY_STEP_1, OLD_LIFE_HOLD_CAUSE_START_SWEEP_KILL, type OldLifeHold } from '../../src/retired-keys.ts'
 import {
   OLD_LIFE_HOLD_END_NOT_RETRIED_LATCHED,
@@ -55,6 +55,7 @@ import {
   oldLifeHoldEndSettledRetryLine,
   oldLifeHoldLaunchLine,
   reconcileOrphans,
+  setCscbServerLabelValue,
   spawnForPersona,
   type OldLifeHoldWaitStart,
   type SpawnPersonaResult,
@@ -84,7 +85,8 @@ export const PRE_PERSONA_SESSION = personaTmuxSessionName(PRE_PERSONA_ID.replace
 
 /** Persona `key`'s own row as the start sweep's `list` gives it (its id, labels and directory; `waiting`), with `overrides`, as a full list fixture. */
 export function listed(h: RecoveryHarness, key: string, overrides: Partial<FullListRow> = {}): FullListRow {
-  return cannedListRow(overrides, personaOf(h, key), h.home)
+  const base = cannedListRow({}, personaOf(h, key), h.home)
+  return cannedListRow({ ...overrides, labels: overrides.labels ?? { ...base.labels, [CSCB_SERVER_LABEL_KEY]: h.serverLabelValue } }, personaOf(h, key), h.home)
 }
 
 /**
@@ -93,7 +95,8 @@ export function listed(h: RecoveryHarness, key: string, overrides: Partial<FullL
  * directory), with `overrides`, as a full list fixture.
  */
 export function absentRow(h: RecoveryHarness, key: string, overrides: Partial<FullListRow> = {}): FullListRow {
-  return cannedListRow(overrides, { ...personaOf(h, h.keys[0]!), key }, h.home)
+  const base = cannedListRow({}, { ...personaOf(h, h.keys[0]!), key }, h.home)
+  return cannedListRow({ ...overrides, labels: overrides.labels ?? { ...base.labels, [CSCB_SERVER_LABEL_KEY]: h.serverLabelValue } }, { ...personaOf(h, h.keys[0]!), key }, h.home)
 }
 
 /** What one start sweep did: its result, every stub call in order, and the record writes made and the personas latched when its first kill was sent. */
@@ -131,6 +134,7 @@ export async function sweepOver(
   config: PersonaConfig = h.config,
   isShuttingDown?: () => boolean,
 ): Promise<SweepRun> {
+  setCscbServerLabelValue(h.serverLabelValue)
   scriptSweepFullRows(h, rows)
   let atFirstKill: SweepRun['atFirstKill']
   const kill = h.stub.client.kill.bind(h.stub.client)

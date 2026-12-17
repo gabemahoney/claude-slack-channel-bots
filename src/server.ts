@@ -77,7 +77,7 @@ import { setDeliveryLifecycle, setDeliveryPersonaLookup, inspectPersonaUpgrade, 
 import type { WebClient } from '@slack/web-api'
 import { join, resolve } from 'path'
 import { fileURLToPath } from 'url'
-import { appendFileSync, mkdirSync, promises as fsPromises } from 'fs'
+import { appendFileSync, mkdirSync, realpathSync, promises as fsPromises } from 'fs'
 import { assertSendable as libAssertSendable } from './lib.ts'
 import {
   expandTilde,
@@ -98,7 +98,8 @@ import {
   type ServerSettings,
   MCP_SERVER_NAME,
 } from './config.ts'
-import { personaInstanceId, renderPersonaRef, resolvePersonaTarget } from './persona-identity.ts'
+import { cscbServerLabelValue, personaInstanceId, renderPersonaRef, resolvePersonaTarget } from './persona-identity.ts'
+import { setCscbServerLabelValue } from './session-manager.ts'
 import {
   applyOwnRowStatusStep,
   buildLatchRecheck,
@@ -3146,6 +3147,10 @@ export async function main(): Promise<void> {
   // Bun.serve). A duplicate start must fail fast without mutating shared state.
   checkPidConflict(PID_FILE)
 
+  // Capture one canonical state-directory identity for launches and list filters.
+  const serverLabelValue = cscbServerLabelValue(realpathSync(STATE_DIR))
+  setCscbServerLabelValue(serverLabelValue)
+
   // replay and compact every journal before Slack/HTTP admission.
   deliveryQueue = createDeliveryQueue({
     canMaintain: threadMemoryWorkAllowed,
@@ -4467,6 +4472,7 @@ export async function main(): Promise<void> {
     // each persona's destination through its client. It does
     // not wait for any persona: one with no client yet is skipped.
     startPermissionPoller({
+      serverLabelValue,
       isPersonaEligible: key => getAppliedPersona(key) !== undefined,
       getClient,
       clientFor,
@@ -4799,7 +4805,9 @@ export async function main(): Promise<void> {
 
   // the
   // start sweep, before any spawn. One `list` reads every
-  // `service=cscb` row in every state; then, over the whole list and before
+  // `service=cscb` row in every state; foreign server rows and unlabelled
+  // rows naming an unconfigured persona are kept without reads or effects.
+  // Over the admitted rows, before
   // any kill, the latch pass (a latched persona's own row and every row
   // labelled with it are left unkilled) and one batch record of the keys of
   // rows naming a persona absent from the applied config as retired. Each

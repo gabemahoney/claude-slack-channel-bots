@@ -1,3 +1,5 @@
+import { cscbServerLabelValue } from '../src/persona-identity.ts'
+import { _resetCscbServerLabelValue, setCscbServerLabelValue } from '../src/session-manager.ts'
 import { isSupportedPersona } from '../src/config.ts'
 import { setDeliveryPersonaLookup } from '../src/session-manager.ts'
 import { requireSupportedPersona } from './test-helpers/persona-config.ts'
@@ -330,7 +332,7 @@ afterEach(() => {
 function installAppliedLookup(getConfig: () => PersonaConfig, isApplied: (key: string) => boolean = () => true): void {
   setDeliveryPersonaLookup(key => isApplied(key) ? getConfig().personas.filter(isSupportedPersona).find(p => p.key === key) : undefined, getConfig)
 }
-afterEach(() => setDeliveryPersonaLookup(() => undefined))
+afterEach(() => { setDeliveryPersonaLookup(() => undefined); _resetCscbServerLabelValue() })
 
 function makeStubClient(options: Parameters<typeof makeBaseStubClient>[0] = {}) {
   return makeBaseStubClient({ readPaneResults: [cannedReadPaneResult(IDLE_PANE)], ...options })
@@ -2561,6 +2563,7 @@ describe('not-up guard through the real relaunch gate and adapters: no agent-dir
     rowStatus = (p) => (spawnCalls.some((s) => s.instance_id === p.instance_id) ? cannedStatusResult({ state: 'waiting' }) : cannedStatusResult({ state: 'ended' }))
     mkdirSync(b.working_directory, { recursive: true })
     _setSpawnHomeDir(dir)
+    setCscbServerLabelValue(cscbServerLabelValue(realpathSync(dir)))
 
     _setCleanExitRelaunchDelay(0.01)
     const deps = makeRealDeps()
@@ -4258,6 +4261,7 @@ describe('restart: one in-flight launch per persona', () => {
 
     _resetInFlightLaunches()
     _setSpawnHomeDir(dir)
+    setCscbServerLabelValue(cscbServerLabelValue(realpathSync(dir)))
 
   })
 
@@ -4442,6 +4446,7 @@ describe('restart: the real launch adapter uses the applied configuration', () =
     setSessionNotifier(() => {})
     _resetInFlightLaunches()
     _setSpawnHomeDir(dir)
+    setCscbServerLabelValue(cscbServerLabelValue(realpathSync(dir)))
 
   })
 
@@ -4741,6 +4746,7 @@ describe('restart: the real launch adapter uses the applied configuration', () =
     expect(spawnCalls[2]!.extra_env?.['CLAUDE_CONFIG_DIR']).toBe(newDir)
     expect(spawnCalls[2]!.label).toEqual([
       'service=cscb',
+      `cscb_server=${cscbServerLabelValue(realpathSync(dir))}`,
       'tag_prompt=1',
       REPLY_TOOL_PREALLOWED_LABEL,
       `persona=${a.key}`,
@@ -4810,6 +4816,7 @@ describe('a restart with an unresolvable claude_config_dir', () => {
     console.error = (...args: unknown[]) => { errLines.push(args.map(String).join(' ')) }
 
     _setSpawnHomeDir(dir)
+    setCscbServerLabelValue(cscbServerLabelValue(realpathSync(dir)))
     _resetInFlightLaunches()
 
     _setConfigDirFs({
@@ -5059,6 +5066,7 @@ describe('the restart kill adapter\'s lines carry no credential value', () => {
     setClientForTests(stub as unknown as Client)
     _resetInFlightLaunches()
     _setSpawnHomeDir(dir)
+    setCscbServerLabelValue(cscbServerLabelValue(realpathSync(dir)))
   })
 
   afterEach(() => {
@@ -5251,6 +5259,7 @@ describe('the restart run arms the UNAVAILABLE retry timer, and a refused relaun
     _resetInFlightLaunches()
     _resetFindMissingMemo()
     _setSpawnHomeDir(dir)
+    setCscbServerLabelValue(cscbServerLabelValue(realpathSync(dir)))
 
   })
 
@@ -6050,6 +6059,7 @@ describe('runRestartRetry reruns the restart decision without the delay gate or 
       setSessionNotifier(() => {})
       _resetInFlightLaunches()
       _setSpawnHomeDir(dir)
+      setCscbServerLabelValue(cscbServerLabelValue(realpathSync(dir)))
 
     })
 
@@ -10134,6 +10144,7 @@ describe('a read that settles a resumed launch before its hand-over: nothing cou
     setSessionNotifier(() => {})
     _resetInFlightLaunches()
     _setSpawnHomeDir(dir)
+    setCscbServerLabelValue(cscbServerLabelValue(realpathSync(dir)))
 
   })
 

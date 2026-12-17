@@ -1,7 +1,7 @@
 import type { BusyDeliveryLookup, BusyDeliveryResult, CantSendDetails, NotPausableCause } from '../../src/ad-busy-send-types.ts'
 import { cannedReadPaneResult } from './ad-results.ts'
 
-import { mkdirSync } from 'node:fs'
+import { mkdirSync, realpathSync } from 'node:fs'
 import { join } from 'node:path'
 import {
   AgentDirectorError,
@@ -86,10 +86,11 @@ import type { Persona } from '../../src/config.ts'
 import {
   PERSONA_INSTANCE_ID_PREFIX,
   PERSONA_TMUX_SESSION_PREFIX,
+  cscbServerLabelValue,
   personaInstanceId,
   personaTmuxSessionName,
 } from '../../src/persona-identity.ts'
-import { _resetInFlightLaunches, _resetSpawnHomeDir, _setSpawnHomeDir, personaConfigDirLabelValue } from '../../src/session-manager.ts'
+import { _resetCscbServerLabelValue, setCscbServerLabelValue, _resetInFlightLaunches, _resetSpawnHomeDir, _setSpawnHomeDir, personaConfigDirLabelValue } from '../../src/session-manager.ts'
 import { resetClientForTests, setClientForTests } from '../../src/agent-director-client.ts'
 import {
   ERR_SCHEMA_MISMATCH_NAME,
@@ -2458,6 +2459,9 @@ export function installStubSpawnPath(homeDir: string): StubSpawnPath {
   setClientForTests(client as unknown as Parameters<typeof setClientForTests>[0])
   mkdirSync(join(homeDir, '.claude'), { recursive: true })
   _setSpawnHomeDir(homeDir)
+  const stateDir = join(homeDir, 'cscb-state')
+  mkdirSync(stateDir, { recursive: true })
+  setCscbServerLabelValue(cscbServerLabelValue(realpathSync(stateDir)))
   return {
     calls,
     client,
@@ -2470,6 +2474,7 @@ export function resetStubSpawnPath(): void {
   _resetInFlightLaunches()
   resetClientForTests()
   _resetSpawnHomeDir()
+  _resetCscbServerLabelValue()
 }
 
 // ---------------------------------------------------------------------------

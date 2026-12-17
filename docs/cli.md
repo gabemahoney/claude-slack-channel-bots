@@ -163,7 +163,7 @@ It needs no agent-director, reads no configuration file and writes or removes no
 
 Stops CSCB's delivery of the first eligible undelivered item for an up persona, keeping its text and history permanently and letting later work proceed under the normal delivery rules. This is an operator-only last resort; there is no automatic expiry or retry limit.
 
-An unresolved Post Hold is eligible, even when the queue holds only unresolved thread holds. Unresolved Memory Holds and withdrawn holds are ineligible. The command cannot pass an earlier eligible item to reach a Post Hold.
+An unresolved Post Hold is eligible, even when the queue holds only unresolved thread holds; unresolved Memory Holds and withdrawn holds are ineligible. The command cannot pass an earlier eligible item to reach a Post Hold.
 
 **Busy Send limit:** For each eligible item agent-director already holds or whose admission is unknown, that copy may still arrive after local abandonment, even after later work. CSCB will not retype it. The durable abandonment, retained text/history and normal progress of later work still apply; abandonment does not cancel agent-director's copy.
 
@@ -177,15 +177,11 @@ Use the running persona's name or key (quote names with spaces). Copy the item's
 
 For Slack, interject and cron items, pass only the timestamp with exactly six fractional digits. If edits share a timestamp, the current eligible head takes precedence over retained older revisions.
 
-The server records the abandonment before confirming success, logs `message-abandoned`, and attempts a *Message not delivered* notice. Both notice texts say the text is kept.
+The server records the abandonment before confirming success, logs `message-abandoned`, and attempts a *Message not delivered* notice that says the text is kept. If agent-director may still hold the item, including when its admission is unknown, the notice says CSCB stopped delivering it and it may still arrive; otherwise, including when all covered submissions were definitively refused, it says the item was not delivered and an operator stopped its delivery.
 
-If agent-director may still hold the item, including when its admission is unknown, the notice says CSCB stopped delivering it and it may still arrive. Otherwise, including when all covered submissions were definitively refused, it says the item was not delivered and an operator stopped its delivery.
+Slack items get the notice in their original conversation/thread; interject/cron items use the persona's normal destination. Notice posting is best effort. An existing queued reaction stays; abandonment adds no delivered reaction or reply reminder.
 
-Slack items get the notice in their original conversation/thread; interject/cron items use the persona's normal destination. Notice posting is best effort.
-
-An existing queued reaction stays; abandonment adds no delivered reaction or reply reminder. A latched or held persona can be abandoned while up; the command does not clear its hold.
-
-One line goes to stderr; the persona argument is never echoed. Successful output names the configured persona returned by the server.
+A latched or held persona can be abandoned while up; the command does not clear its hold. One line goes to stderr naming the configured persona returned by the server on success; the persona argument is never echoed.
 
 Exit codes: `0` once abandonment is durable; `2` for missing/extra/empty arguments or an invalid timestamp; `1` for refusal or an unconfirmed result. The line identifies successful abandonment or its refusal (unknown persona/item, persona down, delivered/already-abandoned/non-head item, or an operation in flight). Nothing is abandoned on refusal.
 
@@ -198,6 +194,12 @@ The CLI makes one direct request to `127.0.0.1` at the PID-matching recorded por
 ## PID file
 
 The PID file is stored at `STATE_DIR/server.pid` (default: `~/.config/claude-slack-channel-bots/server.pid`). It is written on startup and removed on clean shutdown. A conflict check at startup prevents running two servers against the same state directory.
+
+For two servers under one Linux user, give each a distinct `SLACK_STATE_DIR` (different real directories), port and `mcp_config_path`, and distinct persona keys across both configurations. Each state directory holds its server's PID, configuration, logs and durable state; startup cleanup and permission polling skip rows explicitly owned by another server.
+
+Every server sharing the agent-director store must run a CSCB version with these ownership checks: an older server can still stop another server's bots. Startup cleanup considers a persona-labelled row without a server ownership label only when its persona is configured here; other persona rows without that label stay untouched and unrecorded as retired. Resuming a row keeps its labels; a fresh or reused launch supplies the server label.
+
+Using the same persona key in two servers is unsupported: instance IDs and tmux names are shared. The `slack-channel-bot` and `slack-channel-bot-typed` templates are also shared, with the last startup or refresh winning; separate state directories do not isolate template settings. Use separate Linux users with separate HOMEs when independent templates are needed.
 
 Beside it, `STATE_DIR/server.port` records the server's process ID and the port it actually listens on. The server writes it once it is listening and removes it on shutdown.
 

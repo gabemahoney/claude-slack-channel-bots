@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto'
+import { _resetCscbServerLabelValue, setCscbServerLabelValue } from '../src/session-manager.ts'
 import * as deliveryInputNotices from '../src/ad-input-notices.ts'
 import { closeOwnRowReads, openOwnRowReads } from '../src/own-row-settle.ts'
 import { confirmedPendingReads } from './test-helpers/confirmed-pending-reads.ts'
@@ -977,11 +979,14 @@ function recordNotice(key: string, text: string, options?: PersonaNoticeOptions)
   notices.push({ key, text, options })
 }
 
+let serverLabelValue: string
 let savedEnv: NodeJS.ProcessEnv
 
 beforeEach(() => {
   savedEnv = { ...process.env }
   fixtureDir = mkdtempSync(join(tmpdir(), 'cscb-sm-'))
+  serverLabelValue = createHash('sha256').update(realpathSync(fixtureDir), 'utf8').digest('hex').slice(0, 12)
+  setCscbServerLabelValue(serverLabelValue)
 
   // the background. Cap it short, so one left on the real
 
@@ -1017,6 +1022,7 @@ afterEach(() => {
 
   _resetOutageState()
   _resetSpawnHomeDir()
+  _resetCscbServerLabelValue()
   _resetConfigDirFs()
   _resetNotConnectedEpisodes()
 
@@ -1265,7 +1271,8 @@ function preSetAllFlags(key: string): void {
 // ---------------------------------------------------------------------------
 //
 // Spawns are keyed by persona: `cscb_<key>`, `slack_bot_<key>`, the labels
-// `service=cscb`, `persona=<key>`, `config_dir=<12 hex of the REAL effective
+// `service=cscb`, `cscb_server=<server identity>`, `persona=<key>`,
+// `config_dir=<12 hex of the REAL effective
 // claude_config_dir>` and nothing else (no `channel` label since section 6),
 // and the env `CSCB_PERSONA` / `CLAUDE_MANAGED_CHANNEL` (the key),
 // `CSCB_CRONTABLE_PATH`, `CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false` (
@@ -1322,7 +1329,7 @@ describe('spawnForPersona: fresh spawn parameters', () => {
     expect(params.instance_id).toBe(`cscb_${key}`)
     expect(params.tmux_session_name).toBe(`slack_bot_${key}`)
     expect(params.relay_mode).toBe('on')
-    expect(params.label).toEqual(['service=cscb', 'tag_prompt=1', REPLY_TOOL_PREALLOWED_LABEL, `persona=${key}`, configDirLabelFor(configDir)])
+    expect(params.label).toEqual(['service=cscb', `cscb_server=${serverLabelValue}`, 'tag_prompt=1', REPLY_TOOL_PREALLOWED_LABEL, `persona=${key}`, configDirLabelFor(configDir)])
     // The interim `channel=<key>` label is no longer written ( section 6).
     expect(params.label!.some((l) => l.startsWith('channel='))).toBe(false)
     expect(params.extra_env).toEqual({
@@ -1359,6 +1366,7 @@ describe('spawnForPersona: fresh spawn parameters', () => {
     expect('CLAUDE_CONFIG_DIR' in env).toBe(false)
     expect(spawnCalls[0].label).toEqual([
       'service=cscb',
+      `cscb_server=${serverLabelValue}`,
       'tag_prompt=1', REPLY_TOOL_PREALLOWED_LABEL,
       'persona=C',
       `config_dir=${personaConfigDirLabelValue(undefined, home)}`,
@@ -1598,6 +1606,7 @@ describe('spawnForPersona: persona identity', () => {
     expect(params.cwd).toBe('/repo/general')
     expect(params.label).toEqual([
       'service=cscb',
+      `cscb_server=${serverLabelValue}`,
       'tag_prompt=1', REPLY_TOOL_PREALLOWED_LABEL,
       'persona=C0EXAMPLE02',
       configDirLabelFor(topLevel),
@@ -1770,7 +1779,7 @@ describe('spawnForPersona: collision-then-act', () => {
     expect(spawnCalls).toHaveLength(2)
     // fresh spawn carries the original params (same persona labels / id)
     expect(spawnCalls[1].instance_id).toBe('cscb_C')
-    expect(spawnCalls[1].label).toEqual(['service=cscb', 'tag_prompt=1', REPLY_TOOL_PREALLOWED_LABEL, 'persona=C', `config_dir=${personaConfigDirLabelValue(undefined, home)}`])
+    expect(spawnCalls[1].label).toEqual(['service=cscb', `cscb_server=${serverLabelValue}`, 'tag_prompt=1', REPLY_TOOL_PREALLOWED_LABEL, 'persona=C', `config_dir=${personaConfigDirLabelValue(undefined, home)}`])
     // row was already gone — no kill and no delete of a missing row
     expect(killCalls).toHaveLength(0)
     expect(deleteCalls).toHaveLength(0)
@@ -2478,7 +2487,7 @@ describe('collision ladder: config_dir guard before resume', () => {
     } else {
       expect(result).toEqual({ key: 'C', action: 'spawned' })
       expect(calls.spawnCalls.map((call) => call.reuse_finished)).toEqual([undefined, true])
-      expect(calls.spawnCalls[1].label).toEqual(['service=cscb', 'tag_prompt=1', REPLY_TOOL_PREALLOWED_LABEL, 'persona=C', `config_dir=${expectedLabel}`])
+      expect(calls.spawnCalls[1].label).toEqual(['service=cscb', `cscb_server=${serverLabelValue}`, 'tag_prompt=1', REPLY_TOOL_PREALLOWED_LABEL, 'persona=C', `config_dir=${expectedLabel}`])
       expect(calls.spawnCalls[1].extra_env?.['CLAUDE_CONFIG_DIR']).toBe(configDir)
     }
     // A fresh spawn, not amnesia: no transcript diagnosis, record or notice.
@@ -2631,7 +2640,7 @@ describe('collision ladder: config_dir guard before resume', () => {
     expect(deleteCalls).toEqual([])
     expect(spawnCalls.map((call) => [call.instance_id, call.reuse_finished])).toEqual([['cscb_C', undefined], ['cscb_C', true]])
     expect(spawnCalls[1].extra_env?.['CLAUDE_CONFIG_DIR']).toBe(later)
-    expect(spawnCalls[1].label).toEqual(['service=cscb', 'tag_prompt=1', REPLY_TOOL_PREALLOWED_LABEL, 'persona=C', configDirLabelFor(later)])
+    expect(spawnCalls[1].label).toEqual(['service=cscb', `cscb_server=${serverLabelValue}`, 'tag_prompt=1', REPLY_TOOL_PREALLOWED_LABEL, 'persona=C', configDirLabelFor(later)])
     expect(spawnCalls[1].label).not.toContain(configDirLabelFor(earlier))
   })
 })
@@ -3261,6 +3270,7 @@ describe('next launch: the applied values at launch time (next-launch rows)', ()
     expect(second.spawnCalls[1]!.extra_env?.['CLAUDE_CONFIG_DIR']).toBe(newDir)
     expect(second.spawnCalls[1]!.label).toEqual([
       'service=cscb',
+      `cscb_server=${serverLabelValue}`,
       'tag_prompt=1', REPLY_TOOL_PREALLOWED_LABEL,
       `persona=${GUARD_KEY}`,
       `config_dir=${configDirLabelValue(join(realpathSync(realParent), 'claude-config-new'))}`,
@@ -4087,7 +4097,7 @@ describe('reconcileOrphans: the start sweep by persona kills its live strays wit
 
   /** A swept row of persona `persona` (`alpha`'s directory), id `id`, listed `state`. */
   const sweptRow = (cfg: PersonaConfig, home: string, id: string, persona: string, state = 'waiting'): FullListRow =>
-    cannedListRow({ instance_id: id, state, labels: { service: 'cscb', persona } }, personaOf(cfg, 'alpha'), home)
+    cannedListRow({ instance_id: id, state, labels: { service: 'cscb', cscb_server: serverLabelValue, persona } }, personaOf(cfg, 'alpha'), home)
 
   test('kills, with no delete, exactly the live rows with an absent persona, a wrong instance ID or a wrong cwd, and a live pre-persona row; keeps every row; leaves correct rows alone', async () => {
     const { cfg, home, betaReal } = sweepConfig()
@@ -4111,7 +4121,7 @@ describe('reconcileOrphans: the start sweep by persona kills its live strays wit
           // Pre-persona (only the interim `channel` label, no `persona` label), live: killed, kept.
           cannedListRow({ instance_id: 'cscb_legacy', labels: { service: 'cscb', channel: 'alpha' } }, alpha, home),
           // Swept: names a persona absent from the applied configuration.
-          cannedListRow({ instance_id: 'cscb_departed', labels: { tag_prompt: '1', service: 'cscb', persona: 'departed', channel: 'departed' } }, alpha, home),
+          cannedListRow({ instance_id: 'cscb_departed', labels: { tag_prompt: '1', service: 'cscb', cscb_server: serverLabelValue, persona: 'departed', channel: 'departed' } }, alpha, home),
           // Swept: right persona label, another instance ID.
           cannedListRow({ instance_id: 'cscb_alpha_old' }, alpha, home),
           // Swept: right label and instance ID, another cwd.
@@ -4176,7 +4186,7 @@ describe('reconcileOrphans: the start sweep by persona kills its live strays wit
             // Swept: the directory-broken persona's label, another instance ID.
             cannedListRow({ instance_id: 'cscb_delta_old', cwd: broken.rowCwd }, delta, home),
             // Swept: an absent persona.
-            cannedListRow({ instance_id: 'cscb_departed', labels: { tag_prompt: '1', service: 'cscb', persona: 'departed' } }, alpha, home),
+            cannedListRow({ instance_id: 'cscb_departed', labels: { tag_prompt: '1', service: 'cscb', cscb_server: serverLabelValue, persona: 'departed' } }, alpha, home),
             // Pre-persona (no persona label), live: killed, kept.
             cannedListRow({ instance_id: 'cscb_legacy', labels: { service: 'cscb' } }, alpha, home),
             // Kept: a correct row for a resolvable persona.
@@ -4619,7 +4629,7 @@ describe('reconcileOrphans: the start sweep by persona kills its live strays wit
         const spawns = [
           prePersonaRow('waiting'),
           cannedListRow({ instance_id: 'cscb_alpha_old' }, alpha, home),
-          cannedListRow({ instance_id: 'cscb_departed', labels: { tag_prompt: '1', service: 'cscb', persona: 'departed' } }, alpha, home),
+          cannedListRow({ instance_id: 'cscb_departed', labels: { tag_prompt: '1', service: 'cscb', cscb_server: serverLabelValue, persona: 'departed' } }, alpha, home),
         ]
         installStub({
           killCalls,
@@ -4674,7 +4684,7 @@ describe('reconcileOrphans: the start sweep by persona kills its live strays wit
           listResult: {
             spawns: [
               legacy,
-              cannedListRow({ instance_id: 'cscb_departed', labels: { tag_prompt: '1', service: 'cscb', persona: 'departed' } }),
+              cannedListRow({ instance_id: 'cscb_departed', labels: { tag_prompt: '1', service: 'cscb', cscb_server: serverLabelValue, persona: 'departed' } }),
             ],
           },
         })
@@ -4847,9 +4857,9 @@ describe('reconcileOrphans: the start sweep by persona kills its live strays wit
   describe('one findMissing run after the kills', () => {
     /** Every row id the default (empty) findMissing result leaves live, as the post-kill line lists them. */
     const POST_KILL_ROWS: ReadonlyArray<readonly [string, (cfg: PersonaConfig) => import('agent-director').ListRow[]]> = [
-      ['a swept row only', () => [cannedListRow({ instance_id: 'cscb_departed', labels: { tag_prompt: '1', service: 'cscb', persona: 'departed' } })]],
+      ['a swept row only', () => [cannedListRow({ instance_id: 'cscb_departed', labels: { tag_prompt: '1', service: 'cscb', cscb_server: serverLabelValue, persona: 'departed' } })]],
       ['a pre-persona row only', () => [prePersonaRow('waiting')]],
-      ['a pre-persona row and a swept row', () => [prePersonaRow('waiting'), cannedListRow({ instance_id: 'cscb_departed', labels: { tag_prompt: '1', service: 'cscb', persona: 'departed' } })]],
+      ['a pre-persona row and a swept row', () => [prePersonaRow('waiting'), cannedListRow({ instance_id: 'cscb_departed', labels: { tag_prompt: '1', service: 'cscb', cscb_server: serverLabelValue, persona: 'departed' } })]],
     ]
 
     test.each(POST_KILL_ROWS.flatMap(([label, rows]) => [
@@ -4942,7 +4952,7 @@ describe('reconcileOrphans: the start sweep by persona kills its live strays wit
       const { cfg, home } = sweepConfig()
       const noLaunchStart = { state: AGENT_DIRECTOR_PENDING_STATE, launch_started_at: undefined }
       const rows = [
-        cannedListRow({ instance_id: 'cscb_departed', labels: { tag_prompt: '1', service: 'cscb', persona: 'departed' }, ...noLaunchStart }),
+        cannedListRow({ instance_id: 'cscb_departed', labels: { tag_prompt: '1', service: 'cscb', cscb_server: serverLabelValue, persona: 'departed' }, ...noLaunchStart }),
         cannedListRow({ instance_id: 'cscb_alpha_old', ...noLaunchStart }, personaOf(cfg, 'alpha'), home),
       ]
       expect(rows.map((row) => 'launch_started_at' in row)).toEqual([false, false])
@@ -4978,8 +4988,8 @@ describe('reconcileOrphans: the start sweep by persona kills its live strays wit
           spawns: [
             prePersonaRow('ended'),
             prePersonaRow('missing'),
-            cannedListRow({ instance_id: 'cscb_departed', state: 'ended', labels: { tag_prompt: '1', service: 'cscb', persona: 'departed' } }),
-            cannedListRow({ instance_id: 'cscb_departed_old', state: 'missing', labels: { tag_prompt: '1', service: 'cscb', persona: 'departed' } }),
+            cannedListRow({ instance_id: 'cscb_departed', state: 'ended', labels: { tag_prompt: '1', service: 'cscb', cscb_server: serverLabelValue, persona: 'departed' } }),
+            cannedListRow({ instance_id: 'cscb_departed_old', state: 'missing', labels: { tag_prompt: '1', service: 'cscb', cscb_server: serverLabelValue, persona: 'departed' } }),
             cannedListRow({ instance_id: 'cscb_alpha_old', state: 'missing' }, personaOf(cfg, 'alpha'), home),
             cannedListRow({ cwd: fixtureSubdir('elsewhere'), state: 'ended' }, personaOf(cfg, 'gamma'), home),
             cannedListRow({}, personaOf(cfg, 'alpha'), home),
@@ -6485,7 +6495,7 @@ describe('an unresolvable claude_config_dir keeps the row and skips the launch',
       expect(await spawnForPersona(personaOf(cfg, 'C'), cfg)).toEqual({ key: 'C', action: 'spawned' })
     })
 
-    expect(first.spawnCalls[0]!.label).toEqual(['service=cscb', 'tag_prompt=1', REPLY_TOOL_PREALLOWED_LABEL, 'persona=C', `config_dir=${expected}`])
+    expect(first.spawnCalls[0]!.label).toEqual(['service=cscb', `cscb_server=${serverLabelValue}`, 'tag_prompt=1', REPLY_TOOL_PREALLOWED_LABEL, 'persona=C', `config_dir=${expected}`])
     expect(first.spawnCalls[0]!.extra_env?.['CLAUDE_CONFIG_DIR']).toBe(configDir)
     expect(configDirLines(errLog)).toEqual([])
 
@@ -6672,9 +6682,9 @@ describe('startupSessionManager', () => {
     // Each spawn carries its own persona's working directory and persona label.
     const byId = new Map(spawnCalls.map((p) => [p.instance_id, p]))
     expect(byId.get('cscb_alpha')!.cwd).toBe('/x/alpha')
-    expect(byId.get('cscb_alpha')!.label).toEqual(['service=cscb', 'tag_prompt=1', REPLY_TOOL_PREALLOWED_LABEL, 'persona=alpha', expect.stringMatching(/^config_dir=/)])
+    expect(byId.get('cscb_alpha')!.label).toEqual(['service=cscb', `cscb_server=${serverLabelValue}`, 'tag_prompt=1', REPLY_TOOL_PREALLOWED_LABEL, 'persona=alpha', expect.stringMatching(/^config_dir=/)])
     expect(byId.get('cscb_beta')!.cwd).toBe('/x/beta')
-    expect(byId.get('cscb_beta')!.label).toEqual(['service=cscb', 'tag_prompt=1', REPLY_TOOL_PREALLOWED_LABEL, 'persona=beta', expect.stringMatching(/^config_dir=/)])
+    expect(byId.get('cscb_beta')!.label).toEqual(['service=cscb', `cscb_server=${serverLabelValue}`, 'tag_prompt=1', REPLY_TOOL_PREALLOWED_LABEL, 'persona=beta', expect.stringMatching(/^config_dir=/)])
     // Result counts are per persona.
     expect(result.succeeded).toBe(2)
     expect(result.freshSpawned).toBe(2)
@@ -11552,7 +11562,8 @@ interface LadderSite {
 
 /** A row for `persona` in its own directory with its current labels (`cannedGetResult` in persona form), with `overrides`. */
 function harnessRow(h: RecoveryHarness, persona: Persona, overrides: PersonaGetResultOverrides): CannedGetResult {
-  return cannedGetResult(overrides, persona, h.home)
+  const row = cannedGetResult(overrides, persona, h.home)
+  return row.labels.persona ? { ...row, labels: { ...row.labels, cscb_server: h.serverLabelValue } } : row
 }
 
 /** `persona`'s row in its own directory reading `state`, with no `config_dir` label (never resumed). */
@@ -14267,6 +14278,7 @@ describe('(hatch A2): the gets leaves alone latch no one and keep their behaviou
       getResult: harnessRow(h, persona, { state: 'check_permission', liveness_note: provenanceNote, permission_requests: [cannedPermissionRequest()] }),
     })
     const ivl = startManualPoller({
+      serverLabelValue: h.serverLabelValue,
       getClient: () => h.stub.client as unknown as ReturnType<PollerDeps['getClient']>,
       clientFor: makePersonaClients((key) => (key === p ? slack : undefined)).clientFor,
       getPersona: (key) => h.config.personas.filter(isSupportedPersona).find((candidate) => candidate.key === key),
@@ -16703,6 +16715,7 @@ describe('(hatch A2): the gets leaves alone latch no one on a pending row with n
       getResult: requested,
     })
     const ivl = startManualPoller({
+      serverLabelValue: h.serverLabelValue,
       getClient: () => h.stub.client as unknown as ReturnType<PollerDeps['getClient']>,
       clientFor: makePersonaClients((key) => (key === p ? slack : undefined)).clientFor,
       getPersona: (key) => h.config.personas.filter(isSupportedPersona).find((candidate) => candidate.key === key),
