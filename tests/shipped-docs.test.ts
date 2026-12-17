@@ -11690,10 +11690,12 @@ const INPUT_AND_RESULT_DOC_CONTRACTS: Array<[string, string, string, RegExp[]]> 
     /reply text was already posted/i, /none of the[^.]*file\(s\) were uploaded/i,
   ]],
   ['b.y2q', 'docs/bots.md', '## Tools', [
-    /`ts`, `user`, `user_id`, `text`, `thread_ts` and `files`/,
+    /`ts`, `user`, `user_id`, `text`, `thread_ts`, `files` and `reactions`/,
     /display name, real name, Slack username or ID, in that order/i, /`unknown` if there is no user/i,
     /`user_id` is omitted without a user/i, /`thread_ts` is omitted when absent/i,
     /`files` is a list of `\{ name, mimetype, size \}` and is omitted when absent/i,
+    /`reactions` is a list of `\{ name, count, users \}`, one per emoji, and is omitted when the message has none/i,
+    /`users` holds the reacting user IDs when Slack returns them/i,
     /parent message, which counts toward `limit`/i, /including in a DM[^.]*first `limit` thread entries[^.]*no cursor or indication of further replies/i,
   ]],
 ]
