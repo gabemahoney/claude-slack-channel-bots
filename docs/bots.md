@@ -17,7 +17,7 @@ A fresh write needs an active current persona session and verified public or pri
 
 A successful durable application shares the [order of confirmed operator assignments](channel-modes.md#delivery-values-in-both-modes): the later success wins. It gets one assignment position and one `persona-channel-delivery-set` log line, without editing `config.json` or consuming pending operator intent. Its retained result separates the original saved/effective choice and restrictions from current facts, which may reflect a later choice or be unavailable; history never overwrites that later choice.
 
-Pending, proven not-applied and unresolved outcomes differ, and an unknown retry cannot write or prove the state unchanged. See [tool outcomes and recovery](../skills/debug-slack-channel-bots/SKILL.md#persona-channel-delivery-set).
+Pending, proven not-applied and unresolved outcomes differ, and an unknown retry cannot write or prove the state unchanged; see [tool outcomes and recovery](../skills/debug-slack-channel-bots/SKILL.md#persona-channel-delivery-set). On a host whose Claude Code permission settings don't allow the server's tools as a group (an allow rule such as `mcp__slack-channel-router`, rather than one rule per tool such as `mcp__slack-channel-router__reply`), the first `set_channel_delivery` call raises a permission prompt, in either mode (see [Permission Relay](#permission-relay)).
 
 The following target rules apply to the five Slack tools. Only `reply` takes a user ID; the other four need a channel or DM conversation ID. When `dm.enabled` ([Persona fields](configuration.md#persona-fields)) is `false`, the persona has no DM target in either mode: no tool can post in, read or open a DM.
 
@@ -29,8 +29,6 @@ Known limits of the open-mode targets:
 - For a tool call, CSCB makes no Slack call to learn whether a channel holds the persona's app, is externally shared or is a group DM. So in open mode it refuses no post, read, reaction or edit in an externally shared channel that the app belongs to, although open mode never delivers a message from such a channel.
 - The same holds in a group DM the app belongs to, except that Slack refuses reads there: the app has no `mpim:history` scope.
 - In open mode, `edit_message` on the persona's own earlier post in a channel its Slack app is not in, for example after the app was removed from the channel, is sent to Slack, and Slack accepts it.
-
-On a host whose Claude Code permission settings don't allow the server's tools as a group (an allow rule such as `mcp__slack-channel-router`, rather than one rule per tool such as `mcp__slack-channel-router__reply`), the first `set_channel_delivery` call raises a permission prompt, in either mode (see [Permission Relay](#permission-relay)).
 
 ---
 
@@ -44,9 +42,7 @@ An injected message carries no Slack conversation; say in its text where to post
 curl -X POST http://localhost:<port>/interject -H "Content-Type: application/json" -d '{"persona": "planner", "message": "Hello from a script", "sender": "my-cron-job"}'
 ```
 
-Required fields: `persona` (the persona's name or key) and `message` (the text to inject); optional `sender` labels it and defaults to `interject`. A bot can address itself with its `CSCB_PERSONA` environment variable.
-
-After durable storage it returns HTTP 200 with `{ "ok": true, "persona": "planner" }`. This acknowledges storage, not delivery; `persona` is the target persona's name, even when the request named it by key.
+Required fields: `persona` (the persona's name or key) and `message` (the text to inject); optional `sender` labels it and defaults to `interject`, and a bot can address itself with its `CSCB_PERSONA` environment variable. After durable storage it returns HTTP 200 with `{ "ok": true, "persona": "planner" }`, where `persona` is the target persona's name even when the request named it by key; this acknowledges storage, not delivery.
 
 ### Error conditions
 
@@ -85,9 +81,7 @@ Each persona's Slack app must have **interactivity enabled** with **Socket Mode*
 
 For fresh or reuse Claude launches, the agent-director template denies `AskUserQuestion` (`deny: ['AskUserQuestion']`). Bots respond to operator questions via the Slack `reply` MCP tool instead. There is no `ask-relay.sh` hook and no `/ask` HTTP endpoint.
 
-Fresh or reuse Claude launches save the exact `mcp__slack-channel-router__reply` allowance in their launch arguments, so it is retained on resume. Deny rules and managed restrictions still take priority; other tool approvals follow the existing permission relay. Template refreshes preserve this reply rule for subsequent launches.
-
-Agent-director resume does not restore the template's `AskUserQuestion` denial or memory-read allowances; only the exact reply allowance is also saved in launch arguments. Independently configured permission rules and managed restrictions still apply.
+Fresh or reuse Claude launches also save the exact `mcp__slack-channel-router__reply` allowance, the persona's own memory-read allowance and the `AskUserQuestion` denial in their launch arguments, which agent-director resume keeps. A conversation launched before an upgrade or configuration change keeps the arguments it saved then; resume does not retrofit them. Deny rules and managed restrictions still take priority, independently configured permission rules still apply, and other tool approvals follow the existing permission relay.
 
 ### Memory-directory reads
 
@@ -107,17 +101,11 @@ A confirmed change between the two values begins at the Bot's next Launch, when 
 
 A message from Slack carries a `via` attribute that says how it reached the persona; an injected message (a scheduled prompt or an `/interject` message) carries no `via`. Its free-form `user` label, even one starting with `cscb-cron:`, cannot make it look like a Slack message. Which channels a persona serves, and at which delivery, depends on the channel mode (see [Channel modes](channel-modes.md#channel-modes)).
 
-A received item is durably stored. For Typed, delivered means its complete text is confirmed in the bot's transcript; Busy Send uses each part's own agent-director hand-over result. Neither establishes whether the bot is idle or has replied.
+A received item is durably stored. For Typed, delivered means its complete text is confirmed in the bot's transcript; Busy Send uses each part's own agent-director hand-over result, and neither establishes whether the bot is idle or has replied. Delivery is at-least-once: an unconfirmed item may be offered again, so the bot may see it more than once.
 
-Delivery is at-least-once: an unconfirmed item may be offered again, so the bot may see it more than once.
+Each persona queues Slack messages, Reaction Notices, `/interject` and scheduled prompts in arrival order. Typed Bots keep one item in flight until it is confirmed delivered. Busy Send Bots hand queued items to agent-director in order without waiting for earlier deliveries: a burst sent during a turn arrives together at the next main-agent tool boundary, or at turn end with `after_turn`, within agent-director's prompt-size limit ([timing and delays](configuration.md#persona-fields)).
 
-Each persona queues Slack messages, Reaction Notices, `/interject` and scheduled prompts in arrival order. Typed Bots keep one item in flight until it is confirmed delivered.
-
-Busy Send Bots hand queued items to agent-director in order without waiting for earlier deliveries: a burst sent during a turn arrives together at the next main-agent tool boundary, or at turn end with `after_turn`, within agent-director's prompt-size limit. See [timing and delays](configuration.md#persona-fields).
-
-Reaction Notice exclusion and withdrawal apply before submission; they cannot recall an item agent-director already holds. Local operator abandonment keeps the item's text and attempts a *Message not delivered* notice; its queued reaction stays, with no delivered reaction or reply reminder.
-
-If agent-director may still hold the item, including when its admission is unknown, the notice says CSCB stopped delivering it and it may still arrive. CSCB will not retype it; see the [local abandonment limit](cli.md#claude-slack-channel-bots-abandon-message-persona-ts).
+Reaction Notice exclusion and withdrawal apply before submission; they cannot recall an item agent-director already holds. Local operator abandonment keeps the item's text and attempts a *Message not delivered* notice; any queued reaction stays, with no delivered reaction or reply reminder. If agent-director may still hold the item, including when its admission is unknown, the notice says CSCB stopped delivering it and it may still arrive, and CSCB will not retype it ([local abandonment limit](cli.md#claude-slack-channel-bots-abandon-message-persona-ts)).
 
 There is no age cutoff or automatic expiry; a thread reply can be held first, and gets its queued reaction only once released:
 
@@ -128,7 +116,7 @@ Each decision is saved before the affected reply moves on, and a failed save is 
 
 Typed delivery and its terminal reconnect wait until agent-director reports the bot is `waiting`; a refused key operation leaves the item queued for a later try. In either mode, messages and Reaction Notices wait while MCP is disconnected, trigger the configured reconnect, and are delivered once connected again.
 
-Ordinary Slack messages get two feedback stages: queued after durable storage (`beehive` by default), then delivered after the whole message is confirmed (`spinthinking` by default). CSCB removes queued before adding delivered; the first successful correlated reply or reaction clears the actual stage. Both names are configurable; see [Acknowledgement reactions](server-settings.md#acknowledgement-reactions) for the custom-emoji prerequisite and tracking limits. Reaction Notices get neither stage.
+Ordinary Slack messages get the persona's queued reaction after durable storage, then its delivered reaction in place of it once the whole message is confirmed; each persona sets its own names or turns either one Off, and otherwise inherits the top-level defaults (`beehive` and `spinthinking` unless changed). The persona's first successful `reply` or `react` answering the message clears whichever is showing, so with the delivered reaction Off the queued one stays until then; with both Off, delivery, reply reminders, lost-message recovery and delivery notices work as usual. See [Acknowledgement reactions](server-settings.md#acknowledgement-reactions) for the settings, the custom-emoji prerequisite and tracking limits; Reaction Notices get neither reaction.
 
 An ordinary message from Slack carries these tag attributes:
 

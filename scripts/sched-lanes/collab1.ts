@@ -82,7 +82,7 @@ export async function collectCollab(transfer: Transfer, remote: string, output: 
     const destination = join(output, 'collab1/evidence')
     if (existsSync(destination)) {
       if (treeDigest(destination) !== manifest.exportHash) throw new Error('Existing collab1 evidence differs; never overlay it')
-    } else if ((await transfer.call(['scp', '-r', `${CODEX_HOST}:${remote}/evidence`, destination])).code !== 0) throw new Error('collab1 SCP evidence failed')
+    } else if ((await transfer.call(['scp', '-r', '-p', `${CODEX_HOST}:${remote}/evidence`, destination])).code !== 0) throw new Error('collab1 SCP evidence failed')
     if (treeDigest(destination) !== manifest.exportHash) throw new Error('Incomplete collab1 evidence transfer')
   }
   return manifest

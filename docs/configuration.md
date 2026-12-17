@@ -6,11 +6,9 @@ The persona reference for `config.json`: every persona field, credentials files 
 
 `config.json` is read from `~/.config/claude-slack-channel-bots/config.json` by default (`$XDG_CONFIG_HOME/claude-slack-channel-bots/config.json` when `XDG_CONFIG_HOME` is an absolute path). Override the directory with `SLACK_STATE_DIR`. The server needs only this file and the credentials files it names.
 
-Each bot is a **persona**: one Slack app, one Claude instance with its own working directory, and the channels it serves. In both modes, listening follows the shared applied channel choices (see [Channel modes](channel-modes.md#channel-modes), and [Tools](bots.md#tools) for what its tools may target). Let the coding agent create one Slack app per persona from `slack-app-manifest.yml` with an app configuration token; the [setup wizard](../skills/setup-slack-channel-bots/SKILL.md#52-slack-app-create-name-avatar-install) also offers manual creation. That app gives the persona its own name and avatar in Slack.
+Each bot is a **persona**: one Slack app, one Claude instance with its own working directory, and the channels it serves. In both modes, listening follows the shared applied channel choices (see [Channel modes](channel-modes.md#channel-modes), and [Tools](bots.md#tools) for what its tools may target). Create one app per persona, with its own Slack name and avatar, through the [setup wizard](../skills/setup-slack-channel-bots/SKILL.md#52-slack-app-create-name-avatar-install).
 
-The top level holds a required `personas` array and the [server-wide settings](server-settings.md#server-wide-settings), including optional `box_admin_channel` for long handover hold alerts. Unknown keys are rejected at every level: the top level, each persona, its `dm` object and each channel entry. See [Load-time rules](#load-time-rules).
-
-The first start of an install applies the file as it stands. After that, the server runs a recorded copy, and an edit changes nothing until you confirm it; a server restart alone doesn't apply it. See [Reload](reload.md#reload), and [What a confirmation applies](reload.md#what-a-confirmation-applies) for how each kind of change is applied. Postinstall creates a skeleton with an empty persona list, `{"personas": []}`, which is valid: the server starts with no persona connected.
+The first start applies `config.json`; later starts run the recorded configuration, and edits need [confirmation](reload.md#confirming-a-change). A restart alone never applies an edit; see [What a confirmation applies](reload.md#what-a-confirmation-applies). Postinstall creates `{"personas": []}`, a valid skeleton that starts with no persona connected.
 
 Every Claude persona requires its own `agent_delivery` in both modes: `"typed"` or `"busy_send"`, case-sensitive, with no default, inheritance or top-level form. A missing or invalid value refuses only that persona; other personas run. Follow [Upgrading to per-Bot Agent Delivery](migration.md#upgrading-to-per-bot-agent-delivery) to prepare an existing installation.
 
@@ -21,10 +19,10 @@ Every Claude persona requires its own `agent_delivery` in both modes: `"typed"` 
 A complete `config.json` in strict mode (`channel_mode` absent, the default), with three personas. Replace the channel IDs, user IDs and paths with your own.
 
 - `planner` receives every message in its home channel `C0123456789` and in the shared channel `C0555555555`. Its permission prompts and notices go to its home channel. It takes no DMs.
-- `reviewer` receives only its @mentions and `@here` / `@channel` broadcasts in the shared channel. Its other channels show the `off` and `thread_hybrid` choices. It takes DMs, and its prompts and notices go by DM to its contact `U0123456789`. It has its own Claude config directory, model and effort level, and turns the [Slack reply reminders](bots.md#slack-reply-reminders) off for itself, and sets `"reaction_notices": false` to receive no new [Reaction Notices](bots.md#reaction-notices).
+- `reviewer` receives @mentions and broadcasts in the shared channel, with `off` and `thread_hybrid` choices elsewhere. It accepts DMs; its prompts and notices go by DM to contact `U0123456789`. It overrides directory/model/effort, disables [reply reminders](bots.md#slack-reply-reminders) and new [Reaction Notices](bots.md#reaction-notices), and sets both acknowledgement reactions to Off (`false`).
 - `helpdesk` is DM-only: it is in no channel and is reached only by DM. Its prompts and notices go by DM to its contact `U0987654321`.
 
-`planner` and `helpdesk` inherit the top-level `claude_config_dir`. The server-wide settings select queued/delivered reactions and reply splitting. **Custom emoji must exist in the Slack workspace before configuration**; `spinthinking` is custom. Ensure both names below are available, or choose available names; see [Acknowledgement reactions](server-settings.md#acknowledgement-reactions).
+`planner` and `helpdesk` inherit the top-level `claude_config_dir` and both reaction names; `reviewer` overrides them independently. **Custom emoji must exist in the Slack workspace before configuration**; check enabled names, including custom `spinthinking`, as [Acknowledgement reactions](server-settings.md#acknowledgement-reactions) describes.
 
 ```json
 {
@@ -40,7 +38,8 @@ A complete `config.json` in strict mode (`channel_mode` absent, the default), wi
       "working_directory": "~/projects/beta", "agent_delivery": "busy_send", "busy_send_timing": "next_step",
       "channels": [{ "id": "C0555555555", "delivery": "mentions" }, { "id": "C0666666666", "delivery": "off" }, { "id": "C0777777777", "delivery": "thread_hybrid" }],
       "dm": { "enabled": true, "contact": "U0123456789" }, "permission_prompts": "dm",
-      "claude_config_dir": "~/.claude-reviewer", "model": "opus", "effort": "high", "reaction_notices": false, "stop_hook_bootstrap": false
+      "claude_config_dir": "~/.claude-reviewer", "model": "opus", "effort": "high", "reaction_notices": false, "stop_hook_bootstrap": false,
+      "queued_ack_reaction": false, "ack_reaction": false
     },
     {
       "name": "helpdesk", "credentials_file": "~/.config/claude-slack-channel-bots/helpdesk-credentials.json",
@@ -68,12 +67,12 @@ A complete `config.json` in strict mode (`channel_mode` absent, the default), wi
 | `model` | string | no | none (Claude Code chooses) | The Claude model the persona's instance starts with, such as `opus`, `opus[1m]` or a full model ID, used exactly as written. Per persona only. See [Next-launch settings](#next-launch-settings). |
 | `effort` | string | no | none (Claude Code chooses) | The effort level the persona's instance starts with: `low`, `medium`, `high`, `xhigh` or `max`. Per persona only. See [Next-launch settings](#next-launch-settings). |
 | `reaction_notices` | boolean | no | `true` | Reaction Notice switch for this persona in both modes. Persona-only, with no top-level inheritance. See [Reaction Notices](bots.md#reaction-notices). |
+| `queued_ack_reaction` | nonempty string or `false` | no | top-level `queued_ack_reaction` (`"beehive"`) | Own queued acknowledgement emoji name or JSON `false` (Off); omission independently inherits the matching default. See [Next-launch settings](#next-launch-settings). |
+| `ack_reaction` | nonempty string or `false` | no | top-level `ack_reaction` (`"spinthinking"`) | Own delivered acknowledgement emoji name or JSON `false` (Off); omission independently inherits the matching default. See [Next-launch settings](#next-launch-settings). |
 | `agent_delivery` | string | yes | none | `"typed"` or `"busy_send"`, case-sensitive, per persona only, with no inheritance. Selecting Typed or removing this declaration also removes timing in the same edit; see below. |
 | `busy_send_timing` | string | no | `"next_step"` | Only with `agent_delivery: "busy_send"`: `"next_step"` or `"after_turn"`, case-sensitive, per persona only, with no inheritance. Remove alongside a Typed switch or delivery removal; see below. |
 
-With `"busy_send_timing": "next_step"` (the default), a Busy Send bot receives messages sent during a turn together at its next main-agent tool boundary, while the turn continues. `"after_turn"` delivers them together after the turn ends. A burst larger than agent-director's prompt-size limit spreads over following boundaries.
-
-Neither choice interrupts the turn or answers a permission prompt; an earlier held message or open dialog can delay delivery.
+With `"busy_send_timing": "next_step"` (the default), a Busy Send bot receives mid-turn messages together at its next main-agent tool boundary; `"after_turn"` waits until the turn ends. A burst larger than agent-director's prompt-size limit spreads over following boundaries. Neither choice interrupts the turn or answers a permission prompt; earlier held messages or open dialogs can delay delivery.
 
 For a Busy Send bot, change only `config.json`: selecting Typed or removing `agent_delivery` also removes `busy_send_timing` in the same edit before preview/confirmation. Once the whole file is valid, missing delivery refuses only that Bot. Valid delivery/timing changes apply at the next Launch (fresh start or resume), keeping its Conversation; see [reload effects](reload.md#what-a-confirmation-applies).
 
@@ -90,9 +89,7 @@ Channel entries supply shared choices in both modes (see [What each mode serves]
 
 ### Persona name and key
 
-The `name` identifies the persona in `config.json`, logs and targets. It isn't its Slack display name, which comes from the persona's Slack app. Any non-empty name is accepted.
-
-Logs, previews and Slack notices show the name JSON-quoted, with its key beside it, as `"planner" (key=planner)`. Inside a quoted error message (`message="…"`), token-like text is redacted, so a token-like name is redacted there too.
+The `name` identifies the persona in `config.json`, logs and targets; its Slack display name comes from the app. Logs, previews and notices show its JSON-quoted name and key, as `"planner" (key=planner)`. In quoted error messages (`message="…"`), token-like text is redacted, including token-like names.
 
 A name of 1–40 characters, all lower-case letters, digits and `_`, is its own key. Any other name gets a derived key:
 
@@ -111,9 +108,9 @@ Give the shorter name a suffix, such as `dev_main` beside `dev_2`, or `team_main
 
 ### Credentials files
 
-The wizard's setup-only app configuration token and refresh token live in `~/.config/claude-slack-channel-bots/slack_config_token` and `~/.config/claude-slack-channel-bots/slack_config_refresh_token` by default, written by its [no-echo terminal command](../skills/setup-slack-channel-bots/SKILL.md#52-slack-app-create-name-avatar-install), mode 600. CSCB's server never reads these two files. No token of any kind goes into `config.json`, a ticket or a chat.
+The wizard's setup-only app configuration token and refresh token live in `~/.config/claude-slack-channel-bots/slack_config_token` and `~/.config/claude-slack-channel-bots/slack_config_refresh_token`, written by its [no-echo terminal command](../skills/setup-slack-channel-bots/SKILL.md#52-slack-app-create-name-avatar-install), mode 600. The server never reads them; no token belongs in `config.json`, a ticket or a chat.
 
-Each persona's Slack tokens live in its own credentials file, and `config.json` names that file only by path. The file must exist with its tokens before that persona can come up. It is a JSON object with exactly two keys:
+Each persona needs its own credentials file before it can come up; `config.json` names only the path. The JSON object has exactly two keys:
 
 ```json
 {
@@ -124,15 +121,12 @@ Each persona's Slack tokens live in its own credentials file, and `config.json` 
 
 `bot_token` is the app's bot token (`xoxb-…`), shown under OAuth & Permissions once you install the app to the workspace. `app_token` is an app-level token (`xapp-…`) with the `connections:write` scope, generated under Basic Information → App-Level Tokens.
 
-- Tokens come only from these files: never put one in `config.json`, a ticket or a chat.
-- Two personas can't share a credentials file.
 - The server never writes or copies the file and doesn't check its mode. Keep it private: `chmod 600`.
 - The file's content is checked when the persona comes up, not when `config.json` is checked. A missing or malformed file keeps only that persona down (see [Troubleshooting](troubleshooting.md#troubleshooting)).
-- On a running server, a change to the file waits for confirmation like a `config.json` edit (see [Reload](reload.md#reload)).
 
-Write the file with `claude-slack-channel-bots credentials <persona>` in your own terminal, once the persona is declared in `config.json`: the [credentials command](../skills/setup-slack-channel-bots/SKILL.md#credentials-command) of the setup wizard, `setup-slack-channel-bots`. It checks both tokens with Slack and writes the file, mode 0600, only when both pass; see [`claude-slack-channel-bots credentials`](cli.md#claude-slack-channel-bots-credentials).
+Write it in your own terminal with `claude-slack-channel-bots credentials <persona>` after declaring the persona in `config.json`. This [credentials command](../skills/setup-slack-channel-bots/SKILL.md#credentials-command) in the `setup-slack-channel-bots` wizard validates both tokens with Slack and writes mode 0600 only when both pass.
 
-To rotate a persona's tokens, run the credentials command for it again (see the wizard's [Rotate a persona's tokens](../skills/setup-slack-channel-bots/SKILL.md#rotate-a-personas-tokens)), then confirm the pending change (see [Confirming a change](reload.md#confirming-a-change)). Only that persona reconnects, and no restart is needed.
+To [rotate tokens](../skills/setup-slack-channel-bots/SKILL.md#rotate-a-personas-tokens), run the command again and [confirm the pending change](reload.md#confirming-a-change). Only that persona reconnects; no restart is needed.
 
 The shipped `slack-app-manifest.yml` also grants the `lists:read` and `lists:write` bot scopes, so a bot can read and write, with its own bot token, a Slack List it has been given access to, such as one list shared by all bots. CSCB itself makes no Lists call. An app created from an earlier manifest must have both scopes added and be re-installed; until then, every Lists call fails with `missing_scope`.
 
@@ -144,14 +138,7 @@ For the reaction events, `mpim:read` and reinstall required by an existing app, 
 
 ### Delivery values
 
-Each channel entry's `delivery` applies in both modes and sets which messages in that channel reach the persona. Join defaults, membership and a persona's saved and effective choice are in [Delivery values in both modes](channel-modes.md#delivery-values-in-both-modes).
-
-- **`off`**: no channel messages.
-- **`mentions`**: only messages that @mention the persona directly, and `@here` / `@channel` broadcasts.
-- **`all`**: every message in the channel.
-- **`thread_hybrid`**: the persona's @mentions and broadcasts, plus every later message in each thread it is in (see [Threads in `thread_hybrid` channels](channel-modes.md#threads-in-thread_hybrid-channels)).
-
-Any number of personas may list the same channel, each with its own `delivery`; one persona can't list it twice. Invite each app to its channels. [How a persona receives messages](bots.md#how-a-persona-receives-messages) describes delivery.
+Each channel entry's `delivery` applies in both modes: `off`, `mentions`, `all` or `thread_hybrid`. Message selection, join defaults, membership and a persona's saved and effective choice are in [Delivery values in both modes](channel-modes.md#delivery-values-in-both-modes); see also [Threads in `thread_hybrid` channels](channel-modes.md#threads-in-thread_hybrid-channels).
 
 ### Direct messages (`dm.enabled`)
 
@@ -177,6 +164,8 @@ Choose with [delivery values](#delivery-values) in mind: if two personas each re
 ### Next-launch settings
 
 `claude_config_dir` can be set on a persona or at the top level: a persona's own value wins, and the top-level value is the default for every persona without one. `model` and `effort` are set on each persona only, with no top-level value, so a persona without them inherits nothing. Once a change is confirmed, it takes effect at the persona's next launch (see [When next-launch and server-wide changes take effect](reload.md#when-next-launch-and-server-wide-changes-take-effect)).
+
+**`queued_ack_reaction`** and **`ack_reaction`** changes, own or inherited, take effect at the next Launch or server start, whichever comes first; confirmation keeps the bot running and connected with its conversation. A server restart applies them even when reconnect needs no Launch. The [persona fields](#persona-fields) define inheritance and Off; [top-level defaults](server-settings.md#acknowledgement-reactions) accept nonempty strings only, so top-level `false` is invalid.
 
 **`claude_config_dir`** is the Claude config directory the persona's instance launches with (`CLAUDE_CONFIG_DIR`), so each persona can authenticate as a different Claude account. Populate each directory before the persona first launches:
 
@@ -204,7 +193,7 @@ Two limits remain: a tmux server whose global environment already holds the vari
 
 ### Load-time rules
 
-Before applying `config.json`, the server reports the first whole-file violation: names and keys must be unique with no key prefixes, working directories and credentials files cannot be shared, and fields must meet their type/value rules (see [Persona name and key](#persona-name-and-key)). Both modes validate `channels` and `permission_prompts`; `channel_mode` accepts only `strict` or `open`.
+Before applying `config.json`, the server reports the first whole-file violation: names and keys must be unique with no key prefixes, working directories and credentials files cannot be shared, and fields must meet their type/value rules, with unknown keys rejected at every level (see [Persona name and key](#persona-name-and-key)). Both modes validate `channels` and `permission_prompts`; `channel_mode` accepts only `strict` or `open`.
 
 Only missing or invalid persona `agent_delivery` is a per-persona refusal. Every other rule still rejects the whole file, even on a refused entry. An all-refused configuration is valid, including an applied record whose entries omit the key; the server starts with none of those personas up. See [Refused personas](../skills/debug-slack-channel-bots/SKILL.md#persona-agent-refused) for messages and fixes.
 

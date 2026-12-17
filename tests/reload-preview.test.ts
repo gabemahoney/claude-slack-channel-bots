@@ -69,6 +69,7 @@ import {
 import type { PersonaBringUpState } from '../src/persona-bringup-controller.ts'
 import type { MembershipReading } from '../src/channel-membership.ts'
 import type { ReviewedChannelEffect } from '../src/shared-channels.ts'
+import { applyStepInputs } from '../src/reload-apply.ts'
 import { credentialsReadProblem } from '../src/persona-credentials.ts'
 import {
   escapeCause,
@@ -368,6 +369,11 @@ const SENTINEL_MODEL = `claude-${LEAK_SENTINEL}`
 const ownNextLaunchEffect = (settings: Exclude<NextLaunchSetting, 'agent_delivery'>[]): string =>
   `${settings.join(', ')} changed: ${nextLaunchClause(settings[0]!, 'own')}`
 
+const REACTION_SETTINGS = ['queued_ack_reaction', 'ack_reaction'] as const
+
+/** Each inherited next-launch setting has a parsed-input preview row below. */
+const INHERITED_PREVIEW_ROWS = ['claude_config_dir', ...REACTION_SETTINGS] as const
+
 // ---------------------------------------------------------------------------
 // Added
 // ---------------------------------------------------------------------------
@@ -630,12 +636,15 @@ describe('agent_delivery next-Launch preview', () => {
       b.agent_delivery = AGENT_DELIVERY_VALUES[0]
       b.channels![1]!.delivery = 'all'
       b.model = SENTINEL_MODEL
+      b.ack_reaction = false
+      b.queued_ack_reaction = 'hourglass'
     }), bravoRotated())
     expect(changePlanCounts(plan)).toEqual(counts({ inPlace: 1, credentials: 1 }))
     expect(lines).toEqual([
       header({ inPlace: 1, credentials: 1 }),
       'persona "bravo" (key=bravo): delivery changed: applied in place immediately, instance kept; ' +
         `${ownNextLaunchEffect(['model'])}; ${agentDeliveryChangeClause('busy_send', 'typed', "'bravo'")}; ` +
+        `${ownNextLaunchEffect(['queued_ack_reaction', 'ack_reaction'])}; ` +
         `credentials file ${JSON.stringify(credentialsOf('bravo'))} changed: a new connection opens, then the old one closes, instance kept.`,
     ])
   })
@@ -1271,6 +1280,14 @@ describe('next-launch changes', () => {
     ],
     [['model'], (b) => (b.model = SENTINEL_MODEL), false, `${ownNextLaunchEffect(['model'])}.`],
     [['effort'], (b) => (b.effort = 'high'), false, `${ownNextLaunchEffect(['effort'])}.`],
+    [['queued_ack_reaction'], (b) => (b.queued_ack_reaction = 'hourglass'), false, `${ownNextLaunchEffect(['queued_ack_reaction'])}.`],
+    [['ack_reaction'], (b) => (b.ack_reaction = false), false, `${ownNextLaunchEffect(['ack_reaction'])}.`],
+    [
+      ['queued_ack_reaction', 'ack_reaction'],
+      (b) => { b.ack_reaction = false; b.queued_ack_reaction = 'hourglass' },
+      false,
+      `${ownNextLaunchEffect(['queued_ack_reaction', 'ack_reaction'])}.`,
+    ],
     [
       ['model', 'effort'],
       (b) => {
@@ -1345,31 +1362,164 @@ describe('next-launch changes', () => {
     expect(lines).toEqual([header({ inPlace: 1 }), `persona "bravo" (key=bravo): ${ownNextLaunchEffect(own)}.`])
   })
 
-  test.each<[NextLaunchSetting, (c: EditableInput) => void, boolean, string]>([
-    [
-      'claude_config_dir',
-      (c) => (c.claude_config_dir = join(root, 'claude-default-2')),
-      true,
-      "takes effect at each one's next launch, which starts fresh (the conversation is not resumed), instance kept until then.",
-    ],
-  ])(
+  test.each([...INHERITED_PREVIEW_ROWS])(
     'a changed top-level %s is one settings line listing exactly its inheritors, with no persona line',
-    (setting, mutate, dirs, effect) => {
-      const { plan, lines } = preview(edited(mutate))
+    (setting) => {
+      const before = baseInput()
+      if (setting !== 'claude_config_dir') entry(before, 'bravo')[setting] = false
+      const after = structuredClone(before)
+      after[setting] = setting === 'claude_config_dir' ? join(root, 'claude-default-2') : 'hourglass'
+      const { plan, lines } = previewBetween(parse(before), parse(after))
 
-      expect(plan.configDirsChanged).toBe(dirs)
-      expect(plan.settings).toEqual([{ name: setting, inheritedBy: [ref('alpha', 0), ref('charlie', 2)] }])
-      expect(plan.nextLaunch.map((p) => [p.key, p.own, p.inherited])).toEqual([
-        ['alpha', [], [setting]],
-        ['charlie', [], [setting]],
-      ])
+      expect(plan).toEqual(planWith({
+        nextLaunch: [
+          { ...ref('alpha', 0), own: [], inherited: [setting] },
+          { ...ref('charlie', 2), own: [], inherited: [setting] },
+        ],
+        unchanged: [ref('bravo', 1)],
+        settings: [{ name: setting, inheritedBy: [ref('alpha', 0), ref('charlie', 2)] }],
+        configDirsChanged: setting === 'claude_config_dir',
+      }))
       expect(changePlanCounts(plan)).toEqual(counts({ settings: 1 }))
       expect(lines).toEqual([
         header({ settings: 1 }),
-        `server-wide setting ${setting} changed: inherited by "alpha" (key=alpha), "charlie" (key=charlie); ${effect}`,
+        `server-wide setting ${setting} changed: inherited by "alpha" (key=alpha), "charlie" (key=charlie); ${nextLaunchClause(setting, 'top-level')}.`,
       ])
     },
   )
+
+  test('reaction clauses pin own and inherited timing without a fresh conversation promise', () => {
+    for (const setting of REACTION_SETTINGS) {
+      expect(nextLaunchClause(setting, 'own')).toBe(
+        'takes effect at its next launch or the next server start, whichever comes first, instance kept',
+      )
+      expect(nextLaunchClause(setting, 'top-level')).toBe(
+        "takes effect at each one's next launch or the next server start, whichever comes first, instance kept",
+      )
+    }
+  })
+
+  test.each(REACTION_SETTINGS.flatMap((setting) => [
+    [setting, 'name to Off', 'hourglass', false],
+    [setting, 'Off to name', false, 'eyes'],
+    [setting, 'return from Off to inheritance', false, undefined],
+    [setting, 'return from name to inheritance', 'hourglass', undefined],
+    [setting, 'name preserved as written', 'eyes', ' eyes '],
+  ] as const))('%s: %s is an own change with no lifecycle or template inputs', (setting, _label, beforeValue, afterValue) => {
+    const before = edited(c => { entry(c, 'bravo')[setting] = beforeValue })
+    const after = edited(c => { entry(c, 'bravo')[setting] = afterValue })
+    const { plan, lines } = previewBetween(before, after, facts({
+      configDirProblem: () => { throw new Error('reaction-only changes must not check config directories') },
+    }))
+    expect(plan).toEqual(planWith({
+      nextLaunch: [{ ...ref('bravo', 1), own: [setting], inherited: [] }],
+      unchanged: [ref('alpha', 0), ref('charlie', 2)],
+    }))
+    expect(lines).toEqual([header({ inPlace: 1 }), `persona "bravo" (key=bravo): ${ownNextLaunchEffect([setting])}.`])
+    expect(applyStepInputs(plan, before, after)).toEqual({
+      previous: before, applied: after,
+      removed: [], added: [], destructiveOld: [], destructiveNew: [], inPlace: [],
+      credentials: [], credentialsBroken: [], configDirsChanged: false,
+    })
+  })
+
+  test.each([...REACTION_SETTINGS])('%s: ownership alone makes no effective change in either direction', (setting) => {
+    const inherited = applied()
+    const own = edited(c => { entry(c, 'bravo')[setting] = inherited[setting] })
+    for (const [before, after] of [[inherited, own], [own, inherited]] as const) {
+      const { plan, lines } = previewBetween(before, after)
+      expect(plan).toEqual(planWith({ unchanged: baseRefs(), noEffectiveChange: true }))
+      expect(lines).toEqual([NO_EFFECT_LINE])
+    }
+  })
+
+  test.each([...REACTION_SETTINGS])('%s: inherited classification follows Effective values even for a newly own value', (setting) => {
+    const before = edited(c => {
+      c[setting] = 'old'
+      entry(c, 'bravo')[setting] = false
+      entry(c, 'charlie')[setting] = 'fixed'
+    })
+    const after = edited(c => {
+      c[setting] = 'new'
+      entry(c, 'alpha')[setting] = 'new'
+      entry(c, 'bravo')[setting] = 'new'
+      entry(c, 'charlie')[setting] = 'fixed'
+    })
+    expect(after.personas[0]!.own_settings[setting]).toBe(true)
+    const { plan, lines } = previewBetween(before, after)
+    expect(plan).toEqual(planWith({
+      nextLaunch: [
+        { ...ref('alpha', 0), own: [], inherited: [setting] },
+        { ...ref('bravo', 1), own: [setting], inherited: [] },
+      ],
+      unchanged: [ref('charlie', 2)],
+      settings: [{ name: setting, inheritedBy: [ref('alpha', 0)] }],
+    }))
+    expect(lines).toEqual([
+      header({ inPlace: 1, settings: 1 }),
+      `persona "bravo" (key=bravo): ${ownNextLaunchEffect([setting])}.`,
+      `server-wide setting ${setting} changed: inherited by "alpha" (key=alpha); ${nextLaunchClause(setting, 'top-level')}.`,
+    ])
+    expect(applyStepInputs(plan, before, after)).toEqual({
+      previous: before, applied: after,
+      removed: [], added: [], destructiveOld: [], destructiveNew: [], inPlace: [],
+      credentials: [], credentialsBroken: [], configDirsChanged: false,
+    })
+  })
+
+  test('both reactions keep separate inherited lines and one ordered own clause with correct counts', () => {
+    const before = edited(c => {
+      entry(c, 'bravo').queued_ack_reaction = false
+      entry(c, 'bravo').ack_reaction = false
+    })
+    const after = edited(c => {
+      c.ack_reaction = 'eyes'
+      c.queued_ack_reaction = 'hourglass'
+      entry(c, 'bravo').ack_reaction = 'wave'
+      entry(c, 'bravo').queued_ack_reaction = 'wave'
+    })
+    const { plan, lines } = previewBetween(before, after)
+    const keys = ['queued_ack_reaction', 'ack_reaction'] as const
+    expect(plan).toEqual(planWith({
+      nextLaunch: [
+        { ...ref('alpha', 0), own: [], inherited: [...keys] },
+        { ...ref('bravo', 1), own: [...keys], inherited: [] },
+        { ...ref('charlie', 2), own: [], inherited: [...keys] },
+      ],
+      settings: keys.map(name => ({ name, inheritedBy: [ref('alpha', 0), ref('charlie', 2)] })),
+    }))
+    expect(lines).toEqual([
+      header({ inPlace: 1, settings: 2 }),
+      `persona "bravo" (key=bravo): ${ownNextLaunchEffect([...keys])}.`,
+      ...keys.map(setting => `server-wide setting ${setting} changed: inherited by "alpha" (key=alpha), "charlie" (key=charlie); ${nextLaunchClause(setting, 'top-level')}.`),
+    ])
+  })
+
+  test.each([...REACTION_SETTINGS])('%s: added and destructive identity changes take precedence over next-launch changes', (setting) => {
+    const work = join(root, 'new-work')
+    const { plan, lines } = preview(edited(c => {
+      c[setting] = 'hourglass'
+      entry(c, 'bravo').working_directory = work
+      entry(c, 'bravo')[setting] = false
+      c.personas.push(persona('delta', 'C0D0001', { [setting]: false }))
+    }))
+    const destructive = bravoDestructive(['working_directory'], { working_directory: work })
+    expect(plan).toEqual(planWith({
+      added: [{ ...ref('delta', 3), cannotComeUp: [] }],
+      destructive: [destructive],
+      nextLaunch: [
+        { ...ref('alpha', 0), own: [], inherited: [setting] },
+        { ...ref('charlie', 2), own: [], inherited: [setting] },
+      ],
+      settings: [{ name: setting, inheritedBy: [ref('alpha', 0), ref('charlie', 2)] }],
+    }))
+    expect(lines).toEqual([
+      header({ added: 1, destructive: 1, settings: 1 }),
+      destructiveLine(destructive),
+      'persona "delta" (key=delta) is added: it will be brought up and launched.',
+      `server-wide setting ${setting} changed: inherited by "alpha" (key=alpha), "charlie" (key=charlie); ${nextLaunchClause(setting, 'top-level')}.`,
+    ])
+  })
 
   test('a persona that left the old default for a value of its own is marked own, not an inheritor', () => {
     const { plan, lines } = preview(
@@ -1483,16 +1633,13 @@ describe('next-launch changes', () => {
     expect(lines.join('\n').toLowerCase()).not.toContain(LEAK_SENTINEL.toLowerCase())
   })
 
-  test.each<[NextLaunchSetting, (c: EditableInput) => void]>([
-    [
-      'claude_config_dir',
-      (c) => {
-        c.claude_config_dir = join(root, 'claude-default-2')
-        entry(c, 'alpha').claude_config_dir = join(root, 'claude-default')
-        entry(c, 'charlie').claude_config_dir = join(root, 'claude-default')
-      },
-    ],
-  ])('a changed default %s that no persona inherits is recorded and says no instance is affected', (setting, mutate) => {
+  test.each([...INHERITED_PREVIEW_ROWS])('a changed default %s that no persona inherits is recorded and says no instance is affected', (setting) => {
+    const mutate = (c: EditableInput) => {
+      const oldDefault = applied()[setting]!
+      c[setting] = setting === 'claude_config_dir' ? join(root, 'claude-default-2') : 'hourglass'
+      for (const name of ['alpha', 'charlie']) entry(c, name)[setting] = oldDefault
+      if (setting !== 'claude_config_dir') entry(c, 'bravo')[setting] = oldDefault
+    }
     const plan = buildChangePlan(applied(), valid(edited(mutate)), facts())
     if (!plan.valid) throw new Error('expected a valid plan')
 
@@ -1603,7 +1750,7 @@ describe('a changed claude_config_dir that cannot be resolved warns, as an added
     )
   })
 
-  const modelEffortChanges: [Array<'model' | 'effort'>, (b: PersonaInput) => void][] = [
+  const nextLaunchGroupChanges: [Array<Exclude<NextLaunchSetting, 'agent_delivery' | 'claude_config_dir'>>, (b: PersonaInput) => void][] = [
     [['model'], (b) => (b.model = SENTINEL_MODEL)],
     [['effort'], (b) => (b.effort = 'high')],
     [
@@ -1611,6 +1758,16 @@ describe('a changed claude_config_dir that cannot be resolved warns, as an added
       (b) => {
         b.model = SENTINEL_MODEL
         b.effort = 'xhigh'
+      },
+    ],
+    [
+      ['model', 'effort', 'busy_send_timing', 'queued_ack_reaction', 'ack_reaction'],
+      (b) => {
+        b.ack_reaction = false
+        b.queued_ack_reaction = 'hourglass'
+        b.busy_send_timing = 'after_turn'
+        b.effort = 'high'
+        b.model = SENTINEL_MODEL
       },
     ],
   ]
@@ -1621,7 +1778,7 @@ describe('a changed claude_config_dir that cannot be resolved warns, as an added
   ]
 
   test.each(
-    modelEffortChanges.flatMap(([own, mutate]) =>
+    nextLaunchGroupChanges.flatMap(([own, mutate]) =>
       directoryAnswers.map(([label, answer, warning]) => [own, label, mutate, answer, warning] as const),
     ),
   )(
@@ -1655,7 +1812,11 @@ describe('a changed claude_config_dir that cannot be resolved warns, as an added
       expect(changePlanCounts(plan)).toEqual(counts({ inPlace: 1 }))
       expect(lines).toEqual([
         header({ inPlace: 1 }),
-        `persona "bravo" (key=bravo): ${ownNextLaunchEffect(['claude_config_dir'])}${warning}; ${ownNextLaunchEffect(own)}.`,
+        `persona "bravo" (key=bravo): ${ownNextLaunchEffect(['claude_config_dir'])}${warning}; ${[
+          own.filter(s => s === 'model' || s === 'effort'),
+          own.filter(s => s === 'busy_send_timing'),
+          own.filter(s => s === 'queued_ack_reaction' || s === 'ack_reaction'),
+        ].filter(group => group.length > 0).map(group => ownNextLaunchEffect(group)).join('; ')}.`,
       ])
     },
   )
@@ -1746,12 +1907,14 @@ describe('a changed claude_config_dir that cannot be resolved warns, as an added
     expect(lines.filter((l) => l.includes('cannot come up'))).toEqual([lines[2]])
   })
 
-  test('the top-level stop_hook_bootstrap line changed alongside never carries the claude_config_dir warning', () => {
+  test('other inherited defaults never carry the claude_config_dir warning', () => {
     const { f } = configDirFacts({ alpha: PROBLEM, charlie: PROBLEM })
     const { plan, lines } = preview(
       edited((c) => {
         c.claude_config_dir = join(root, 'claude-default-2')
         c.stop_hook_bootstrap = false
+        c.queued_ack_reaction = 'hourglass'
+        c.ack_reaction = 'eyes'
       }),
       f,
     )
@@ -1763,6 +1926,12 @@ describe('a changed claude_config_dir that cannot be resolved warns, as an added
     expect(stopHookLine).toBeDefined()
     expect(stopHookLine).not.toContain('cannot come up')
     expect(stopHookLine).not.toMatch(/next (?:launch|server start)/)
+    for (const setting of REACTION_SETTINGS) {
+      expect(plan.settings.find(s => s.name === setting)).toEqual({ name: setting, inheritedBy: baseRefs() })
+      expect(lines.find(l => l.startsWith(`server-wide setting ${setting}`))).toBe(
+        `server-wide setting ${setting} changed: inherited by "alpha" (key=alpha), "bravo" (key=bravo), "charlie" (key=charlie); ${nextLaunchClause(setting, 'top-level')}.`,
+      )
+    }
     expect(lines.find((l) => l.startsWith('server-wide setting claude_config_dir'))).toEndWith(
       `; but at that launch "alpha" (key=alpha), "charlie" (key=charlie) cannot come up: ${PROBLEM}.`,
     )
@@ -1864,7 +2033,7 @@ describe('server-wide settings', () => {
 
   // Rows: every server-wide setting only the running server reads and no persona
   // inherits (all but the CLI's two above, the call timeout, the inheritable
-  // claude_config_dir and stop_hook_bootstrap, pinned with their inheritors,
+  // next-launch defaults and stop_hook_bootstrap, pinned with their inheritors,
   // and the switch, with its own line below), and a changed value (made when
   // the test runs: paths are under its root).
   const NEXT_START_ROWS: Array<[string, () => unknown]> = [
@@ -1884,19 +2053,17 @@ describe('server-wide settings', () => {
     ['cron_table_path', () => join(root, 'other-crontab')],
     ['cron_log_path', () => join(root, 'other-cron.log')],
     ['cron_log_max_bytes', () => 1024],
-    ['queued_ack_reaction', () => 'hourglass'],
-    ['ack_reaction', () => 'eyes'],
     ['reply_chunk_limit', () => 2000],
     ['reply_chunk_mode', () => 'length'],
   ]
 
-  test('the next-start rows, the CLI\'s two, the call timeout, the two inheritable defaults and the switch are every server-wide setting (a new one needs its wording decided here)', () => {
+  test('the next-start rows, the CLI\'s two, the call timeout, the inheritable defaults and the switch are every server-wide setting (a new one needs its wording decided here)', () => {
     const covered = [
       ...NEXT_START_ROWS.map(([name]) => name),
       'stop_timeout',
       'exit_timeout',
       CALL_TIMEOUT,
-      'claude_config_dir',
+      ...INHERITED_PREVIEW_ROWS,
       'stop_hook_bootstrap',
       MODE_SWITCH_SETTING,
     ]

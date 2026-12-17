@@ -4,7 +4,7 @@ import { afterEach, describe, expect, test } from 'bun:test'
 import { DELIVERY_ROW_POLL_MS, NOT_NOW_RETRY_MS } from '../src/delivery-engine.ts'
 import { COVERED_DELIVERY_RETRY_MS } from '../src/covered-delivery.ts'
 import { createDeliveryAckCallback, forgetPersonaAcks } from '../src/ack-tracker.ts'
-import { DEFAULT_ACK_REACTION } from '../src/config.ts'
+import { DEFAULT_ACK_REACTION, DEFAULT_QUEUED_ACK_REACTION } from '../src/config.ts'
 import type { SubmittedRecord } from '../src/delivery-queue.ts'
 import { cannedDeliveryLookup, errCallTimeout } from './test-helpers/agent-director-stub.ts'
 import { makeCoveredAdSim } from './test-helpers/covered-ad-sim.ts'
@@ -75,7 +75,7 @@ describe.each(['next_step', 'after_turn'] as const)('covered burst %s', timing =
       durableAtReaction.push(h.records().flatMap(r => r.kind === 'delivered' && r.seq === 1 ? [r.part] : []))
       return addReaction(params)
     }
-    acknowledge = createDeliveryAckCallback({ getReaction: () => DEFAULT_ACK_REACTION, clientFor: () => slack.web, queue: h.queue })
+    acknowledge = createDeliveryAckCallback({ reactionsInForce: () => ({ queued_ack_reaction: DEFAULT_QUEUED_ACK_REACTION, ack_reaction: DEFAULT_ACK_REACTION }), clientFor: () => slack.web, queue: h.queue })
     const multipart = await h.queue.accept('alpha', slackInput({ text: 'multipart' }))
     if (multipart.status !== 'accepted') throw new Error('multipart Slack acceptance failed')
     await h.queue.append('alpha', { v: 1, kind: 'fixed', seq: multipart.seq, parts: ['part one', 'part two', 'part three'] })

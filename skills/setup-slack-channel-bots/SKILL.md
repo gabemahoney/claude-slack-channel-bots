@@ -561,13 +561,16 @@ Only if the operator asks, set top-level settings such as `queued_ack_reaction`,
 `docs/server-settings.md`'s `## Server-wide settings` table lists each field, its type and
 default. Write only the fields the operator sets.
 
-Before starting, check that the selected acknowledgement emoji names are available
+Before starting, check that enabled acknowledgement emoji names are available
 in each persona's Slack workspace, including when using the defaults: queued
 `beehive`, delivered `spinthinking`. **Custom emoji must exist in the Slack
 workspace before configuring them.** `spinthinking` is custom. If a name is
 unavailable, have the operator add it in Slack or choose an available name.
-Both settings require a server start after confirmation; see
-[Acknowledgement reactions](../../docs/server-settings.md#acknowledgement-reactions).
+Each persona may independently override either name with a nonempty name or
+JSON `false` (Off). Confirmed own or inherited changes take effect at that
+persona's next Launch or the next server start, whichever comes first,
+keeping its instance and conversation; see [Persona fields](../../docs/configuration.md#persona-fields)
+and [reload effects](../../docs/reload.md#what-a-confirmation-applies).
 
 The channel-mode switch, `channel_mode`, is a server-wide setting
 too, but it is set only in Step 4, which collects every persona's section and
@@ -697,6 +700,11 @@ Confirmed `stop_hook_bootstrap` changes, whether set on a persona or inherited
 from the top level, also apply immediately to reminder checks and keep the
 running session; no restart is needed. A confirmed `claude_config_dir` change
 takes effect at each affected persona's next launch.
+
+Confirmed `queued_ack_reaction` and `ack_reaction` changes, own or inherited,
+take effect at the persona's next Launch or the next server start, whichever
+comes first. Confirmation keeps bots running and connected, with their conversations;
+a server restart also applies reactions when reconnect needs no Launch.
 
 Most other server-wide changes, such as `port`, are recorded when confirmed
 and take effect at the next server start. See `docs/reload.md`'s

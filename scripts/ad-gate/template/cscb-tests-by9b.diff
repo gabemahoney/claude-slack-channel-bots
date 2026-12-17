@@ -1,0 +1,54 @@
+diff --git a/tests/integration/fixtures/stub-claude.sh b/tests/integration/fixtures/stub-claude.sh
+index 2971c435..4ac699e2 100755
+--- a/tests/integration/fixtures/stub-claude.sh
++++ b/tests/integration/fixtures/stub-claude.sh
+@@ -919,8 +919,9 @@ report_in() {
+     stub_native_ready
+ }
+ 
+-# Read raw keys so literal LF belongs to a message and CR alone submits it.
+-# C-u is the clear used by agent-director's pause path.
++# Read raw keys so literal LF belongs to a message; CR or CSI-u Enter submits.
++# AD <= 0.20 clears with C-u; AD >= 0.21 clears with C-c and submits with
++# CSI-u Enter. Accept both pause sequences.
+ composer=""
+ draw_composer() {
+     printf '%s\n' 'Listening for channel messages from: server:slack-channel-router'
+@@ -939,11 +940,12 @@ append_user_receipt() {
+ }
+ 
+ # Disable terminal translations before reporting in: a prompt answer may be
+-# queued as soon as SessionStart fires. Literal LF is text; tmux's Enter is CR.
++# queued as soon as SessionStart fires. Literal LF is text; C-c clears the
++# composer instead of signalling the foreground process group.
+ if [[ -t 0 ]]; then
+-    stty -icanon -echo -icrnl -inlcr -igncr min 1 time 0
+-    # Bash's character read re-enables ICRNL on a terminal. Read through a
+-    # pipe instead, so CR stays Enter and a literal LF stays draft content.
++    stty -icanon -echo -isig -icrnl -inlcr -igncr min 1 time 0
++    # Bash's character read re-enables ICRNL and ISIG on a terminal. Read
++    # through a pipe so CR stays Enter, LF stays text and C-c stays a byte.
+     # The forwarding child reads the original terminal and is reaped on exit.
+     exec < <(exec cat)
+     KEY_READER_PID=$!
+@@ -1247,7 +1249,7 @@ handle_key() {
+             handle_line "${submitted}"
+             (( REPORTED )) && draw_composer
+             ;;
+-        $'\025')
++        $'\025'|$'\003')
+             composer=""
+             (( REPORTED )) && draw_composer
+             ;;
+@@ -1257,6 +1259,11 @@ handle_key() {
+             ;;
+         *)
+             composer+="$1"
++            if [[ "${composer}" == *$'\e[13u' ]]; then
++                local submitted="${composer%$'\e[13u'}"
++                composer=""
++                handle_line "${submitted}"
++            fi
+             (( REPORTED )) && draw_composer
+             ;;
+     esac

@@ -1222,6 +1222,144 @@ test.each(['missing-version', 'form-a-kind-only', 'unexamined-version-kind-only'
   },
 )
 
+// t2.dtm.wm.bi: AD v0.21.1 ClaudeRewakeMode (internal/store/busy_send_capabilities.go:259-291)
+// wraps a SessionStart:resume or SessionStart:startup re-wake as the FileChanged
+// wake, naming that hook. Real runs recorded the resume form: test-32 on 2.1.280
+// and 2.1.296, test-101 on 2.1.350. Their debug logs render the hook's exit-2
+// output two ways (2.1.280 "error:\n<stderr>"; 2.1.296 and 2.1.350
+// "error: status code 2\nstderr:\n<stderr>"), but each row holds only the raw
+// stderr batch (t3.dtm.wm.bi.xf ## Progress). No real startup row exists, so
+// the startup cases reuse a resume row with only the hook name changed.
+// Independent literal, as for wakePrefix above.
+const rewakeHooks = ['SessionStart:resume', 'SessionStart:startup'] as const
+type RewakeHook = typeof rewakeHooks[number]
+const rewakePrefix = (hook: RewakeHook) =>
+  `<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>\n<system-reminder>\nStop hook blocking error from command "${hook}": `
+const resumeBatch = (texts: readonly string[]) => texts.map((text, i) => `[agent-director: message ${i + 1} of ${texts.length}]\n${text}`).join('\n\n')
+const orderPart = (n: number, ts: string) => `<channel source="slack-channel-router" chat_id="D0ORDER" channel_name="dm" message_id="${ts}" user="stub-u0order" user_id="U0ORDER" ts="${ts}" via="dm">fault order ${n}</channel>`
+const debugLogRenderings = { 'debug-log "error:" rendering': 'error:\n', 'debug-log "status code 2" rendering': 'error: status code 2\nstderr:\n' }
+// test-101's Claude Code version. Kept local: ad-version-gate.test.ts pins
+// tests/fixtures/claude-covered-versions.ts to its three declarations.
+const test101ClaudeVersion = '2.1.350'
+const resumeRows = [
+  // j20261216231251-12a96b claude-debug-8383.log:211, row offset 89779 (evidence seq 16 and 17).
+  { evidence: 'test-32 two-message', version: CLAUDE_COVERED_FORM_B_VERSION, origin: { kind: 'task-notification' },
+    sessionId: 'c19eb12e-5c9d-4e74-b3f1-b26dd5c1e910', permissionMode: 'dontAsk',
+    parts: [orderPart(2, '1797467598.036159'), orderPart(3, '1797467598.098119')] },
+  // j20261216231252-18dcae claude-debug-8348.log:239, row offset 101966.
+  { evidence: 'test-32 one-message', version: CLAUDE_COVERED_FORM_A_FIXTURE_VERSION, origin: { kind: 'task-notification', producer: 'session-task' },
+    sessionId: 'e3a14931-4b59-4cf5-b860-e91adbb67078', permissionMode: 'dontAsk', parts: [orderPart(2, '1797468097.317988')] },
+  // j20261216231254-ade870 test-101 next_step claude-debug-232180.log:245, row offset 392396 (seq 8).
+  { evidence: 'test-101 one-message', version: test101ClaudeVersion, origin: { kind: 'task-notification', producer: 'session-task' },
+    sessionId: 'a02f7782-32b7-4aef-8cd5-a1fbed6aa231', permissionMode: 'default',
+    parts: ['<channel source="slack-channel-router" chat_id="D0BUSY" channel_name="dm" message_id="1797469626.023360" user="stub-u0busy" user_id="U0BUSY" ts="1797469626.023360" via="dm">message held across busy recovery</channel>'] },
+]
+type ResumeRow = typeof resumeRows[number]
+async function rewakeReceiptFixture(row: ResumeRow, hook: RewakeHook) {
+  const h = await coveredReceiptFixture(row.parts.length, true, undefined, {
+    type: 'user', sessionId: row.sessionId, isSidechain: false, permissionMode: row.permissionMode, version: row.version,
+    origin: { ...row.origin }, message: { role: 'user', content: rewakePrefix(hook) + resumeBatch(row.parts) + wakeSuffix },
+  })
+  // Bind synthetic queue/shim evidence to the real parts without changing bytes.
+  const shellWord = (text: string) => text.replace(/[^a-zA-Z0-9]/g, c => '\\' + c)
+  let calls = readFileSync(h.shimLog, 'utf8')
+  h.rows.filter(r => r.kind === 'fixed').forEach((fixed, i) => {
+    calls = calls.replace(shellWord(fixed.parts[0]), shellWord(row.parts[i]!))
+    fixed.parts = [row.parts[i]]
+  })
+  writeFileSync(h.shimLog, calls)
+  h.save()
+  return h
+}
+
+// The origin, version and batch rules are shared, so one startup case covers its envelope.
+test.each([...resumeRows.map(row => ({ hook: rewakeHooks[0], row })), { hook: rewakeHooks[1], row: resumeRows[1]! }]
+  .map(({ hook, row }) => ({ hook, version: row.version, evidence: row.evidence, row })))(
+  '$hook receipt on Claude $version audits each exact part of the $evidence batch', async ({ hook, row }) => {
+    const h = await rewakeReceiptFixture(row, hook), count = row.parts.length
+    expect(receiptTakes(h.entries()).map(e => [e.kind, e.text])).toEqual(row.parts.map(text => ['covered-take-in', text]))
+    expect(h.audit()).toMatchObject({ items: count, duplicates: 0 })
+    expect(auditReceipts({ ...h.options, exactOneTakeIn: true }, h.entries(), h.adapters)).toMatchObject({ items: count })
+    expect(receiptProgress(h.options, h.entries(), h.adapters)).toBe(count)
+    expect(deliveryFailureEvidence(h.options, h.entries(), h.adapters).sessionTakeins).toBe(1)
+    const own = personaTranscripts('alpha', h.rows, [], h.entries())
+    expect(lastDeliveredUserTurn('alpha', h.rows, own, h.adapters)?.value.uuid).toBe(h.takes[0].uuid)
+  },
+)
+
+test.each(resumeRows)('SessionStart:resume batch after a FileChanged wake keeps the order and duplicate rules on Claude $version', async row => {
+  // As in test-32: seq 15 through the FileChanged wake, then 16 and 17 in one resume batch.
+  const h = await coveredReceiptFixture(3, false, undefined, { sessionId: row.sessionId, version: row.version, origin: { ...row.origin } })
+  const [, second, third] = h.original.map(e => e.message.content)
+  const resume = (texts: string[]) => ({ ...h.takes[2], message: { role: 'user', content: rewakePrefix('SessionStart:resume') + resumeBatch(texts) + wakeSuffix } })
+  h.takes.splice(1, 2, resume([second, third]))
+  h.save()
+  expect(h.audit()).toMatchObject({ items: 3, duplicates: 0 })
+  expect(receiptProgress(h.options, h.entries(), h.adapters)).toBe(3)
+  // A second take-in of the batch makes each of its parts a duplicate.
+  h.takes.push({ ...h.takes[1], uuid: 'duplicate', timestamp: new Date(h.now() + 10).toISOString() })
+  h.save()
+  expect(h.audit()).toMatchObject({ items: 3, duplicates: 2 })
+  expect(() => auditReceipts({ ...h.options, exactOneTakeIn: true }, h.entries(), h.adapters)).toThrow('taken in more than once')
+  // Parts out of accept order inside the batch fail.
+  h.takes.splice(1, 2, resume([third, second]))
+  h.save()
+  expect(h.audit).toThrow('Item 3 first appearance is out of accept order')
+  expect(receiptProgress(h.options, h.entries(), h.adapters)).toBe(2)
+})
+
+// Binding faults keep a recognized row that must not bind to an own delivery.
+const rewakeBindingFaults = ['foreign row session', 'foreign file basename', 'foreign completion session', 'one byte different']
+const rewakeRowFaults = [
+  'missing batch header', ...Object.keys(debugLogRenderings), 'extra separator', 'missing batch part',
+  ...['SessionStart', 'SessionStart:clear', 'SessionStart:compact', 'Stop', 'UserPromptSubmit'].map(hook => `hook ${hook}`),
+  'other summary', 'leading bytes', 'trailing bytes', 'sidechain', 'subagent path', 'meta', ...rewakeBindingFaults,
+]
+// Each sets the origin, and the version where it names one, whatever the row.
+const rewakeOriginFaults: Record<string, (take: any) => void> = {
+  'human origin': take => { take.origin = { kind: 'human' } },
+  [`producer origin on Claude ${CLAUDE_COVERED_FORM_B_VERSION}`]: take => Object.assign(take, { version: CLAUDE_COVERED_FORM_B_VERSION, origin: { kind: 'task-notification', producer: 'session-task' } }),
+  [`kind-only origin on Claude ${CLAUDE_COVERED_FORM_A_FIXTURE_VERSION}`]: take => Object.assign(take, { version: CLAUDE_COVERED_FORM_A_FIXTURE_VERSION, origin: { kind: 'task-notification' } }),
+  [`kind-only origin on Claude ${test101ClaudeVersion}`]: take => Object.assign(take, { version: test101ClaudeVersion, origin: { kind: 'task-notification' } }),
+  [`kind-only origin on unexamined Claude ${CLAUDE_COVERED_UNEXAMINED_VERSION}`]: take => Object.assign(take, { version: CLAUDE_COVERED_UNEXAMINED_VERSION, origin: { kind: 'task-notification' } }),
+  'kind-only origin without a version': take => { delete take.version; take.origin = { kind: 'task-notification' } },
+}
+async function expectRewakeFaultRejected(row: ResumeRow, hook: RewakeHook, fault: string) {
+  const h = await rewakeReceiptFixture(row, hook), take = h.takes[0]!, count = row.parts.length
+  const prefix = rewakePrefix(hook), body: string = take.message.content.slice(prefix.length, -wakeSuffix.length)
+  const wrap = (text: string) => prefix + text + wakeSuffix
+  if (fault === 'missing batch header') take.message.content = wrap(body.slice(`[agent-director: message 1 of ${count}]\n`.length))
+  if (fault in debugLogRenderings) take.message.content = wrap(debugLogRenderings[fault as keyof typeof debugLogRenderings] + body)
+  if (fault === 'extra separator') take.message.content = wrap(`${body}\n\n[agent-director: message ${count} of ${count}]\nextra`)
+  if (fault === 'missing batch part') take.message.content = wrap(body.replace(`message 1 of ${count}]`, `message 1 of ${count + 1}]`))
+  if (fault.startsWith('hook ')) take.message.content = take.message.content.replace(JSON.stringify(hook), JSON.stringify(fault.slice('hook '.length)))
+  if (fault === 'other summary') take.message.content = take.message.content.replace('<summary>Stop hook feedback</summary>', '<summary>SessionStart hook feedback</summary>')
+  if (fault === 'leading bytes') take.message.content = ' ' + take.message.content
+  if (fault === 'trailing bytes') take.message.content += ' '
+  if (fault === 'sidechain') take.isSidechain = true
+  if (fault === 'meta') take.isMeta = true
+  if (Object.hasOwn(rewakeOriginFaults, fault)) rewakeOriginFaults[fault]!(take)
+  if (fault === 'foreign row session') take.sessionId = 'foreign'
+  if (fault === 'foreign completion session') for (const r of h.rows) if (r.kind === 'delivered') r.ad.session_id = 'foreign'
+  if (fault === 'one byte different') take.message.content = take.message.content.replaceAll(' via="dm">', ' via="dM">')
+  h.save()
+  const entries = h.entries()
+  if (fault === 'subagent path') entries[0]!.path = join(dirname(h.transcript), 'subagents', `${row.sessionId}.jsonl`)
+  if (fault === 'foreign file basename') entries[0]!.path = join(dirname(h.transcript), 'foreign.jsonl')
+  expect(receiptTakes(entries).filter(e => e.kind === 'covered-take-in')).toHaveLength(rewakeBindingFaults.includes(fault) ? count : 0)
+  expect(() => auditReceipts(h.options, entries, h.adapters)).toThrow()
+  expect(receiptProgress(h.options, entries, h.adapters)).toBe(0)
+  expect(lastDeliveredUserTurn('alpha', h.rows, personaTranscripts('alpha', h.rows, [], entries), h.adapters)).toBeUndefined()
+}
+
+test.each(resumeRows.flatMap(row => rewakeRowFaults.map(fault => ({ version: row.version, row, fault }))))(
+  'SessionStart:resume receipt on Claude $version rejects $fault', ({ row, fault }) => expectRewakeFaultRejected(row, 'SessionStart:resume', fault))
+
+test.each(Object.keys(rewakeOriginFaults))('SessionStart:resume receipt rejects %s', fault => expectRewakeFaultRejected(resumeRows[0]!, 'SessionStart:resume', fault))
+
+// Startup takes resume's rules; the subagent rule is the one tied to the hook's prefix.
+test('SessionStart:startup receipt rejects a subagent path', () => expectRewakeFaultRejected(resumeRows[1]!, 'SessionStart:startup', 'subagent path'))
+
 test.each([false, true])('covered receipt audit proves 13 exact parts through documented wrapping (batch=%s)', async batched => {
   const h = await coveredReceiptFixture(13, batched)
   expect(h.audit()).toMatchObject({ items: 13, duplicates: 0 })

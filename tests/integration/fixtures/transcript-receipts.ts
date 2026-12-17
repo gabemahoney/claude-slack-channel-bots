@@ -338,6 +338,21 @@ function receiptParts(journal: readonly any[], accepted: readonly any[]) {
 // This is test evidence, never agent state.
 export const claudeWakePrefix = '<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>\n<system-reminder>\nStop hook blocking error from command "FileChanged": '
 export const claudeWakeSuffix = '\n</system-reminder>'
+// AD v0.21.1 ClaudeRewakeMode (internal/store/busy_send_capabilities.go:259-291)
+// wraps a SessionStart:startup or SessionStart:resume re-wake as the FileChanged
+// wake above, naming that hook (b.ar9 measured both on 2.1.332), and
+// claudeStartupRewakeSource (internal/hook/busy_send_claude.go:92-104) never
+// re-wakes a subagent. Real resume rows hold only this prefix, the hook's raw
+// stderr batch and the suffix, under the same origin and version rule: test-32
+// on 2.1.280 (job j20261216231251-12a96b, claude-debug-8383.log:211, offset
+// 89779) and 2.1.296 (j20261216231252-18dcae, claude-debug-8348.log:239, offset
+// 101966); test-101 on 2.1.350 (j20261216231254-ade870,
+// claude-debug-232180.log:245, offset 392396). The debug logs' "error:" and
+// "status code 2\nstderr:" text is not in the row (t3.dtm.wm.bi.xf ## Progress).
+// No real startup row exists yet: it takes the same rules, and a wrong guess
+// fails closed.
+export const claudeResumePrefix = '<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>\n<system-reminder>\nStop hook blocking error from command "SessionStart:resume": '
+export const claudeStartupPrefix = '<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>\n<system-reminder>\nStop hook blocking error from command "SessionStart:startup": '
 function coveredBatchTexts(body: string): string[] {
   if (['</system-reminder>', '&lt;/system-reminder>', '</task-notification>', '<\\/task-notification>'].some(tag => body.includes(tag))) return []
   const first = body.match(/^\[agent-director: message 1 of ([1-9]\d*)\]\n/)
@@ -375,8 +390,11 @@ function coveredTexts(entry: TranscriptEntry): string[] {
       Reflect.ownKeys(origin).length !== 1 || !Object.hasOwn(origin, 'kind')) return []
   } else if (origin.producer !== 'session-task') return []
   const text = v.message.content
-  if (!text.startsWith(claudeWakePrefix) || !text.endsWith(claudeWakeSuffix)) return []
-  return coveredBatchTexts(text.slice(claudeWakePrefix.length, -claudeWakeSuffix.length))
+  const prefix = [claudeWakePrefix, claudeResumePrefix, claudeStartupPrefix].find(p => text.startsWith(p))
+  // Like PostToolBatch, a SessionStart re-wake is never a subagent record.
+  if (!prefix || !text.endsWith(claudeWakeSuffix)
+    || (prefix !== claudeWakePrefix && entry.path.includes('/subagents/'))) return []
+  return coveredBatchTexts(text.slice(prefix.length, -claudeWakeSuffix.length))
 }
 export function receiptTakes(entries: readonly TranscriptEntry[]): TranscriptEntry[] {
   return entries.flatMap(e => {

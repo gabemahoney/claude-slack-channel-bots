@@ -452,6 +452,7 @@ import {
   resolveRealPathStrict,
   tryResolveRealPath,
 } from './config.ts'
+import { _resetReactionsInForce, forgetReactionsInForce, recordReactionsInForce } from './persona-reactions.ts'
 import { checkPersonaConfigDir, type ConfigDirCheckResult } from './persona-bringup.ts'
 import type { PersonaCheckFailure } from './persona-diagnostics.ts'
 import {
@@ -4136,7 +4137,7 @@ export async function reconnectMcpWithCause(
           // resume and use the existing tracked launch/outage boundary.
           if (life?.owner(key) === 'free') release = life.acquire(key, 'reconnect')
           if (life && !release) throw new Error('Covered reconnect lost lifecycle ownership')
-          return launchCallWithWindow(key, row.cwd, 'resume', client => callWithBusySendTiming(key, () => client.resume(buildCurrentResumeParams(key)), 'resume'))
+          return launchCallWithWindow(appliedPersonaForResume(key), row.cwd, 'resume', client => callWithBusySendTiming(key, () => client.resume(buildCurrentResumeParams(key)), 'resume'))
         },
         log: reason => console.error(`[slack] reconnect persona=${key}: ${reason}`),
         notify: () => { notifyPersonaNotConnected(key, { reason: 'auto-restart-disabled', cause: 'covered reconnect unavailable', covered: true }) },
@@ -7223,6 +7224,26 @@ function buildCurrentResumeParams(key: string): ResumeParams {
 }
 
 /**
+ * The applied `Persona` read once for one resume Launch Call, at its resume
+ * boundary: a site's `resume` (`launchPrepared`, whose site holds a persona
+ * captured before its awaited reads) and the covered reconnect's `resume`
+ * (whose caller holds none). That call's prompt preparation and Reactions In
+ * Force record use it (`launchCallWithWindow`).
+ * Without a current supported, eligible entry it throws
+ * `PersonaEligibilityChanged`, as the call's own delivery read would
+ * (`currentLaunchDelivery`), before any launch preparation.
+ */
+function appliedPersonaForResume(key: string): Persona {
+  try {
+    const current = configuredPersonaForDelivery(key)
+    if (current?.key === key && isSupportedPersona(current) && personaEligibleNow(key)) return current
+  } catch {
+    // An unavailable applied entry grants no authority to launch.
+  }
+  throw new PersonaEligibilityChanged()
+}
+
+/**
  * A kill made inside a launch or recovery attempt for the persona (the
  * live-row sequence's kills, the restart path's kill).
  */
@@ -8148,7 +8169,7 @@ export async function plainSpawnOutcomeAt<R>(site: PlainSpawnSite<R>): Promise<S
   const { key } = persona
   let launched: SpawnResult
   try {
-    launched = await launchCallWithWindow(key, persona.working_directory, 'spawn', (client) => callWithBusySendTiming(key, () => client.spawn(buildCurrentSpawnParams(key, params)), 'spawn'))
+    launched = await launchCallWithWindow(persona, persona.working_directory, 'spawn', (client) => callWithBusySendTiming(key, () => client.spawn(buildCurrentSpawnParams(key, params)), 'spawn'))
   } catch (err) {
     const promptFailure = promptFailureResult(key, err)
     if (promptFailure) return promptFailure
@@ -11439,9 +11460,10 @@ export function inspectPersonaUpgrade(
   return promise
 }
 
-// fail closed before every actual launch, including a reuse and resume.
-let systemPromptPreparer: ((key: string) => void) | undefined
-export function setSystemPromptPreparer(prepare: ((key: string) => void) | undefined): void {
+// fail closed before every actual launch, including a reuse and resume. The
+// preparer gets the Launch Call's one `Persona` (`launchCallWithWindow`).
+let systemPromptPreparer: ((persona: Persona) => void) | undefined
+export function setSystemPromptPreparer(prepare: ((persona: Persona) => void) | undefined): void {
   systemPromptPreparer = prepare
 }
 class SystemPromptPreparationError extends Error {}
@@ -11455,13 +11477,27 @@ function promptFailureResult(key: string, err: unknown): SpawnPersonaResult | un
 
 // ---------------------------------------------------------------------------
 // Launch through the common preparation and call-window path.
+/**
+ * A site's launch call (`resumeAtSite`'s `resume`) through the call window
+ * (`launchCallWithWindow`), in the working directory of the site's `persona`.
+ * A `resume` is made with the applied persona read here, once, at the resume
+ * boundary, before any prompt preparation (`appliedPersonaForResume`), never
+ * with the site's `persona`: the site captured that before its awaited reads
+ * (the collision ladder's from its first spawn attempt, held through the
+ * collision `get` and any sweep), so a change confirmed during them reaches
+ * this call's preparation and Reactions In Force record, and one confirmed
+ * after this read does not. Without a current supported, eligible applied
+ * entry it throws `PersonaEligibilityChanged` before any preparation. A
+ * `spawn` keeps `persona`, the one its parameters were built from.
+ */
 function launchPrepared<T>(
   persona: Persona,
   _ref: string,
   verb: 'spawn' | 'resume',
   call: (client: Client) => Promise<T>,
 ): Promise<T> {
-  return launchCallWithWindow(persona.key, persona.working_directory, verb, call)
+  const launched = verb === 'resume' ? appliedPersonaForResume(persona.key) : persona
+  return launchCallWithWindow(launched, persona.working_directory, verb, call)
 }
 
 // ---------------------------------------------------------------------------
@@ -11508,8 +11544,9 @@ export function launchCallWindowOf(key: string): LaunchCallWindowRecord | undefi
  * Forget persona `key`'s launch-call window, its "this launch's row"
  * record, its record of a launch whose
  * `send-keys` answered `ErrSpawnNotInteractive`, its record of CSCB's own
- * launch, and its resumed launch's record and its run of
- * resumes that ended before reporting in, as its teardown does
+ * launch, its resumed launch's record and its run of
+ * resumes that ended before reporting in, and its Reactions In Force record,
+ * as its teardown does
  * (`killPersonaInstanceForTeardown`, which runs once the persona's launch in
  * flight has settled). Silent; never throws.
  */
@@ -11520,6 +11557,9 @@ export function forgetLaunchCalls(key: string): void {
   thisLaunchRows.delete(key)
   notInteractiveLaunches.delete(key)
   ownLaunches.delete(key)
+  // a persona brought up again starts from its applied Effective reactions
+  // until its first recorded Launch Call end.
+  forgetReactionsInForce(key)
 }
 
 
@@ -11616,9 +11656,18 @@ export function isCscbOwnLaunch(key: string, launchStart: unknown): boolean {
 }
 
 /**
- * One launch call of persona `key` (`client.spawn`, plain or reuse, or
- * `client.resume`, declared as `verb`) through spawn detection
- * (`withSpawnDetection`), recording its window: a new window
+ * One launch call of `persona` (`client.spawn`, plain or reuse, or
+ * `client.resume`, declared as `verb`), made with the one `Persona` its
+ * caller holds for the call: a spawn's, the persona its start parameters
+ * were built from; a resume's, the applied persona read for that call. Its
+ * key, the system prompt preparation (`setSystemPromptPreparer`) and the
+ * Reactions In Force record come from that `Persona`, and nothing here looks
+ * a replacement persona up by key, so a change confirmed during the call
+ * cannot mix two versions of the persona in those uses. The call's current
+ * applied Agent Delivery reads at the client call (`buildCurrentSpawnParams`,
+ * `buildCurrentResumeParams`, `callWithBusySendTiming`) stay the caller's.
+ * The call goes through spawn detection (`withSpawnDetection`, with
+ * `workingDirectory`), recording its window: a new window
  * starts just before the call, on the session manager's clock (`_now`),
  * replacing the persona's earlier one, and the call forgets the persona's
  * "this launch's row" record (`thisLaunchRows`) and its record of CSCB's own
@@ -11628,23 +11677,30 @@ export function isCscbOwnLaunch(key: string, launchStart: unknown): boolean {
  * when the call returns success or, for a launch timeout
  * (`isLaunchTimeoutError`: `ErrCallTimeout`, or `ErrTmuxUnresponsive` whose
  * description carries "the session may have been created"), when the call's
- * error reaches CSCB. Any other error leaves the window with no end. A
+ * error reaches CSCB. Any other error leaves the window with no end. When an
+ * end is recorded (the call's window still the persona's latest, after the
+ * eligibility checks), the persona's Reactions In Force record is replaced
+ * from `persona` (`recordReactionsInForce`); a refusal, CONFLICT,
+ * `PersonaEligibilityChanged`, a failed prompt preparation, a stale window
+ * and every other error leave it as it was. A
  * forced-launch seam's observer set for the persona is told how the call
  * settled (`tellForcedLaunchObserver`; none is set outside those seams). The
  * call's answer or error is passed on unchanged. Every launch call goes
  * through here: every plain spawn (`plainSpawnOutcomeAt`) and a reuse spawn
- * directly, and every `resume` through `launchPrepared`.
+ * directly, every site `resume` through `launchPrepared`, and the covered
+ * reconnect's `resume`.
  */
 async function launchCallWithWindow<T>(
-  key: string,
+  persona: Persona,
   workingDirectory: string | undefined,
   verb: 'spawn' | 'resume',
   call: (client: Client) => Promise<T>,
 ): Promise<T> {
+  const { key } = persona
   if (resumeOutcomeHolds.has(key)) throw new ResumeOutcomeHeld()
   if (!ownRowRetryReadGoes(key) || !personaEligibleNow(key)) throw new PersonaEligibilityChanged()
   try {
-    systemPromptPreparer?.(key)
+    systemPromptPreparer?.(persona)
   } catch (err) {
     reportSystemPromptFailureAtSite(key, err)
     throw new SystemPromptPreparationError('system-prompt-unwritable')
@@ -11672,7 +11728,7 @@ async function launchCallWithWindow<T>(
   } catch (err) {
     if (err instanceof PersonaEligibilityChanged || !ownRowRetryReadGoes(key) || !personaEligibleNow(key)) throw new PersonaEligibilityChanged()
     tellForcedLaunchObserver(key, { threw: true, error: err })
-    if (isLaunchTimeoutError(err, verb)) endLaunchCallWindow(key, started, LAUNCH_CALL_END_LAUNCH_TIMEOUT)
+    if (isLaunchTimeoutError(err, verb) && endLaunchCallWindow(key, started, LAUNCH_CALL_END_LAUNCH_TIMEOUT)) recordReactionsInForce(persona)
     if (isAdErrorInstance(err, ErrInstanceIdCollision)) {
       restoreLaunchRecords(key, started, keptThisLaunchRow, keptOwnLaunch)
       // A colliding probe started no launch. Preserve the resume it found,
@@ -11686,6 +11742,7 @@ async function launchCallWithWindow<T>(
   if (!ownRowRetryReadGoes(key) || !personaEligibleNow(key)) throw new PersonaEligibilityChanged()
   tellForcedLaunchObserver(key, { threw: false })
   const completed = endLaunchCallWindow(key, started, LAUNCH_CALL_END_RETURNED)
+  if (completed) recordReactionsInForce(persona)
   // Resume success reports a launch during this call, even if it reported in
   // before the reply. Its start is a conservative bound, never an AD timestamp
   // inferred from waiting. Only the pre-call full row supplies the binding.
@@ -11830,6 +11887,7 @@ export function _resetInFlightLaunches(): void {
   ownLaunches.clear()
   unreportedResumes.clear()
   resumesEndedUnreported.clear()
+  _resetReactionsInForce()
   resumeConnectionObservations.clear()
   for (const wait of workingRowWaits.values()) {
     wait.cancelled = true
@@ -12573,7 +12631,7 @@ export async function reuseSpawnForPersona(
   // gets no mark at the reuse's success (`reuseSuccessAction`).
   const retiredAtStart = options.retiredAtStart ?? retiredKeyAttemptStartOf(key)
   try {
-    launched = await launchCallWithWindow(key, persona.working_directory, 'spawn', (client) => callWithBusySendTiming(key, () => client.spawn(buildCurrentSpawnParams(key, params)), 'spawn'))
+    launched = await launchCallWithWindow(persona, persona.working_directory, 'spawn', (client) => callWithBusySendTiming(key, () => client.spawn(buildCurrentSpawnParams(key, params)), 'spawn'))
   } catch (err) {
     const promptFailure = promptFailureResult(key, err)
     if (promptFailure) return promptFailure

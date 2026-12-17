@@ -40,6 +40,9 @@ interface Scenario {
   readonly slots?: { readonly limit: number; readonly active: number; readonly queued: number }
   readonly listOutput?: string
   readonly listFails?: boolean
+  readonly listFailsAfter?: number
+  readonly listOutputAfterSlots?: string
+  readonly otherJobs?: readonly { readonly id: string; readonly name: string; readonly bot: string; readonly exclusive: boolean; readonly state: string }[]
   readonly badManifestLine?: Role
   readonly failWaitOnce?: boolean
   readonly failWaitRole?: Role
@@ -87,6 +90,12 @@ function readJob(id: string): Job {
     process.exit(3)
   }
   return JSON.parse(readFileSync(jobPath(id, '.json'), 'utf8')) as Job
+}
+
+/** Completed foreign IDs survive separate waits without releasing their peers. */
+function endedForeignIds(): Set<string> {
+  const path = join(dir, 'other-jobs-ended.json')
+  return new Set(existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) as string[] : [])
 }
 
 function recordEvent(event: 'submit' | 'end', job: Job): void {
@@ -185,7 +194,8 @@ function results(id: string): void {
 }
 
 function wait(): void {
-  const ids = args.filter((arg) => /^j[0-9]{14}-[0-9a-f]{6}$/.test(arg))
+  const requested = args.filter((arg) => /^j[0-9]{14}-[0-9a-f]{6}$/.test(arg))
+  const ids = requested.filter(id => !(scenario.otherJobs ?? []).some(job => job.id === id))
   const marker = join(dir, 'wait-failed-once')
   if (scenario.failWaitOnce === true && !existsSync(marker) &&
       (scenario.failWaitRole === undefined || ids.some((id) => readJob(id).role === scenario.failWaitRole))) {
@@ -200,6 +210,17 @@ function wait(): void {
     batch = scenario.waitBatches[count]
     writeFileSync(countPath, JSON.stringify(count + 1))
   }
+  const foreignIds = endedForeignIds()
+  const otherEnded = (scenario.otherJobs ?? []).flatMap(job => {
+    if (!requested.includes(job.id)) return []
+    if (!foreignIds.has(job.id) && batch !== undefined && !batch.includes(job.name)) return []
+    if (!foreignIds.has(job.id)) {
+      foreignIds.add(job.id)
+      appendFileSync(join(dir, 'jobsched-events.jsonl'), `${JSON.stringify({ event: 'end', ...job, state: 'succeeded', scripts: [] })}\n`)
+    }
+    return [{ id: job.id, state: 'succeeded' }]
+  })
+  if (otherEnded.length) writeFileSync(join(dir, 'other-jobs-ended.json'), JSON.stringify([...foreignIds]))
   const ended = ids.map(readJob).flatMap((job) => {
     if (!job.ended && batch !== undefined && !batch.includes(job.name)) return []
     if (!job.ended) {
@@ -208,21 +229,30 @@ function wait(): void {
     }
     return [{ id: job.id, state: job.state }]
   })
-  process.stdout.write(JSON.stringify({ jobs: ended }))
+  process.stdout.write(JSON.stringify({ jobs: [...ended, ...otherEnded] }))
 }
 
 function list(): void {
-  if (scenario.listFails === true) {
+  const countPath = join(dir, 'list-count.json')
+  const count = existsSync(countPath) ? JSON.parse(readFileSync(countPath, 'utf8')) as number : 0
+  writeFileSync(countPath, JSON.stringify(count + 1))
+  if (scenario.listFails === true || (scenario.listFailsAfter !== undefined && count >= scenario.listFailsAfter)) {
     process.stderr.write('fake jobsched: list refused\n')
     process.exit(4)
+  }
+  if (count > 0 && scenario.listOutputAfterSlots !== undefined) {
+    process.stdout.write(scenario.listOutputAfterSlots)
+    return
   }
   if (scenario.listOutput !== undefined) {
     process.stdout.write(scenario.listOutput)
     return
   }
   const slots = scenario.slots ?? { limit: 6, active: 0, queued: 0 }
+  const foreignIds = endedForeignIds()
   process.stdout.write(
-    JSON.stringify({ summary: { dispatcher_running: true, active_slots_used: slots.active, active_slots_limit: slots.limit, queued: slots.queued }, jobs: [] }),
+    JSON.stringify({ summary: { dispatcher_running: true, active_slots_used: slots.active, active_slots_limit: slots.limit, queued: slots.queued },
+      jobs: (scenario.otherJobs ?? []).map(job => foreignIds.has(job.id) ? { ...job, state: 'succeeded' } : job) }),
   )
 }
 

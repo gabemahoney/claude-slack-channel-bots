@@ -14,7 +14,7 @@ import { mkdtempSync, realpathSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import type { GetResult, ListRow } from 'agent-director'
+import type { GetResult } from 'agent-director'
 import {
   CONFLICT_ANOTHER_STORE_PHRASE,
   CONFLICT_CONFLICTING_LABELS_PHRASE,
@@ -296,12 +296,14 @@ import {
   errTmuxUnresponsive,
   errUnknownErrorName,
   errUnusableName,
+  fullRowOverrides,
   holdFindMissing,
   holdSpawns,
   nonLatchingNotes,
   provenanceNote,
   unknownNote,
   type CannedRowPersona,
+  type FullListRow,
   type StubClientOptions,
   type UnusableNameFault
 } from './test-helpers/agent-director-stub.ts'
@@ -3720,7 +3722,7 @@ describe('a pending row with no launch start holds P for a human on every automa
   // design note): the sweep lists P's own row reading pending with no launch
   // start, as `main()` runs it before the start pass. Another existing cwd
   // is a row the sweep kills when P is not latched.
-  const LISTED_NO_LAUNCH_START: ReadonlyArray<readonly [string, (h: RecoveryHarness) => Partial<ListRow>]> = [
+  const LISTED_NO_LAUNCH_START: ReadonlyArray<readonly [string, (h: RecoveryHarness) => Partial<FullListRow>]> = [
     ['in P\'s working directory', () => ({})],
     ['also carrying the provenance_conflict note (the launch-start case only)', () => ({ liveness_note: provenanceNote })],
     ['in another existing cwd', (h) => ({ cwd: h.home })],
@@ -3731,7 +3733,7 @@ describe('a pending row with no launch start holds P for a human on every automa
     harnesses.push(h)
     const [p, q] = h.keys as [string, string]
     const row = cannedListRow({ state: AGENT_DIRECTOR_PENDING_STATE, launch_started_at: SAMPLE_LAUNCH_START_NONE, ...overrides(h) }, personaOf(h, p), h.home)
-    h.script({ listResult: { spawns: [cannedListRow(row, 'light')] }, getResult: cannedGetResult({ ...row, launch_started_at: row.launch_started_at }) })
+    h.script({ listResult: { spawns: [cannedListRow(row, 'light')] }, getResult: cannedGetResult(fullRowOverrides(row)) })
 
     const result = await h.drive(reconcileOrphans(h.config, h.killRetryClock))
 

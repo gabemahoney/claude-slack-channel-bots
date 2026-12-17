@@ -63,6 +63,7 @@ import type {
   MakeTemplateResult,
   PauseParams,
   PauseResult,
+  PriorSession,
   ReadPaneParams,
   ReadPaneResult,
   ResumeParams,
@@ -369,10 +370,10 @@ export const STATUS_RESULT_FIELDS = {
   tool_name: true, unchanged_minutes: true, tmux_session_name: true,
   idle_screen_availability: true, context: true, state: true, failure_reason: true,
   family_state: true, process_liveness: true, confirmations: true,
-  launch_started_at: true, agent_defaults: true, delivery: true,
+  launch_started_at: true, readiness_unavailable: true, agent_defaults: true, delivery: true,
 } satisfies Record<keyof StatusResult, true>
 
-/** AD 0.19.1 dist/types.d.ts:656-727: status has no raw-change timestamp.
+/** AD 0.21.1 dist/types.d.ts:658-742: status has no raw-change timestamp.
  * Check runtime objects too: structural typing permits a get row as an override. */
 export function assertStatusResultFields(row: Partial<StatusResult>): void {
   if (Object.hasOwn(row, 'state_changed_at')) throw new Error('status fixture carries get-only state_changed_at')
@@ -393,7 +394,7 @@ export function cannedConfirmations(): Confirmations {
 }
 
 /** Report-only defaults; callers override the row's actual lifecycle separately. */
-function cannedRowEvidence(): Pick<ListRow, 'idle_screen_availability' | 'family_state' | 'process_liveness' | 'confirmations'> {
+function cannedRowEvidence(): Pick<StatusResult, 'idle_screen_availability' | 'family_state' | 'process_liveness' | 'confirmations'> {
   return { idle_screen_availability: 'available', family_state: 'waiting', process_liveness: 'unknown', confirmations: cannedConfirmations() }
 }
 
@@ -1437,16 +1438,20 @@ function defaultRowFields(instanceId: string): {
  * start, and no row has a note, unless given. Either field given as
  * `undefined` (`SAMPLE_LAUNCH_START_NONE` for the launch start) is left out
  * of the row; a `null` launch start is shown as `null`.
+ *
+ * Without `'light'` the row is a full list fixture (`FullListRow`); with it,
+ * the Light Row a list answers (`lightRowOf`). Every row carries the empty
+ * `prompt_marker` (no outstanding prompt) unless the overrides give one.
  */
-export function cannedListRow(overrides: Partial<ListRow> & { instance_id: string }, projection?: 'light'): ListRow
-export function cannedListRow(overrides: Partial<ListRow>, persona: CannedRowPersona, home: string, projection?: 'light'): ListRow
-export function cannedListRow(overrides: Partial<ListRow>, persona?: CannedRowPersona | 'light', home?: string, projection?: 'light'): ListRow {
+export function cannedListRow(overrides: Partial<FullListRow> & { instance_id: string }): FullListRow
+export function cannedListRow(overrides: Partial<FullListRow> & { instance_id: string }, projection: 'light'): ListRow
+export function cannedListRow(overrides: Partial<FullListRow>, persona: CannedRowPersona, home: string): FullListRow
+export function cannedListRow(overrides: Partial<FullListRow>, persona: CannedRowPersona, home: string, projection: 'light'): ListRow
+export function cannedListRow(overrides: Partial<FullListRow>, persona?: CannedRowPersona | 'light', home?: string, projection?: 'light'): FullListRow | ListRow {
   if (persona === 'light' || projection === 'light') {
-    const full = typeof persona === 'object' ? cannedListRow(overrides, persona, home!) : cannedListRow(overrides as Partial<ListRow> & { instance_id: string })
-    return Object.fromEntries(Object.entries(full).filter(([key]) => [
-      'instance_id', 'state', 'displayed_state', 'parent_id', 'labels', 'agent',
-      'family_state', 'state_changed_at', 'prompt_marker', 'integration_mode',
-    ].includes(key))) as unknown as ListRow
+    return lightRowOf(typeof persona === 'object'
+      ? cannedListRow(overrides, persona, home!)
+      : cannedListRow(overrides as Partial<FullListRow> & { instance_id: string }))
   }
   if (persona) {
     if (home === undefined) throw new Error('cannedListRow: the persona form needs a home')
@@ -1457,6 +1462,7 @@ export function cannedListRow(overrides: Partial<ListRow>, persona?: CannedRowPe
       parent_id: undefined,
       state: 'waiting',
       agent: 'claude',
+      prompt_marker: { count: 0, owner_ids: [] },
       permission_requests: [],
       relay_mode: 'on',
       started_at: '2026-05-24T12:00:00Z',
@@ -1466,20 +1472,71 @@ export function cannedListRow(overrides: Partial<ListRow>, persona?: CannedRowPe
       ...overrides,
     }, overrides), PHASE1_ROW_FIELDS)
   }
+  // The no-persona overloads require `instance_id`.
+  const instanceId = overrides.instance_id as string
   return omitUndefined(withDefaultLaunchStart({
     ...cannedRowEvidence(),
+    last_turn_errored: null,
     state_changed_at: '1970-01-01T00:00:00Z',
     parent_id: undefined,
     state: 'waiting',
     agent: 'claude',
+    prompt_marker: { count: 0, owner_ids: [] },
     permission_requests: [],
     relay_mode: 'on',
-    ...defaultRowFields(overrides.instance_id as string),
+    ...defaultRowFields(instanceId),
     started_at: '2026-05-24T12:00:00Z',
     last_seen_at: '2026-05-24T12:00:00Z',
     ended_at: null,
     ...overrides,
-  } as ListRow, overrides), PHASE1_ROW_FIELDS)
+    instance_id: instanceId,
+  }, overrides), PHASE1_ROW_FIELDS)
+}
+
+/**
+ * The fields a list row carried before agent-director 0.21.1's Light Row,
+ * which 0.21.1 keeps only on `get`: 0.19.1's `ListRow` less the Light Row.
+ * `get` types them as 0.19.1's `ListRow` did, required or optional alike.
+ */
+type PreLightListField =
+  | 'last_turn_errored' | 'idle_screen_availability' | 'process_liveness' | 'confirmations'
+  | 'cwd' | 'tmux_session_name' | 'relay_mode' | 'started_at' | 'last_seen_at' | 'ended_at'
+  | 'launch_started_at' | 'liveness_unverified_since' | 'liveness_note' | 'permission_requests'
+  | 'agent_defaults'
+
+/**
+ * A full list fixture, as `cannedListRow` builds it without `'light'`: a
+ * Light Row that also carries the Full Row fields a list row had before the
+ * Light Row, typed as `get` types them. `src/` reads those fields only from
+ * `get`; the stub's unscripted `get` reuses a matching full fixture
+ * (`fullRowOverrides`), and `scriptSweepFullRows` serves its Full Row.
+ */
+export type FullListRow = ListRow & Pick<GetResult, PreLightListField>
+
+/** A row a stub `list` answers: a Light Row, or a full list fixture. */
+export type StubListRow = ListRow & Partial<Pick<GetResult, PreLightListField>>
+
+/** A stub `list` answer whose rows may be full list fixtures. */
+export type StubListResult = Omit<ListResult, 'spawns'> & { spawns: StubListRow[] }
+
+/** The Light Row agent-director 0.21.1's `list` answers for `row`: only the `ListRow` fields. */
+export function lightRowOf(row: ListRow): ListRow {
+  const { integration_mode, instance_id, parent_id, state, displayed_state, family_state, agent, labels, state_changed_at, prompt_marker } = row
+  return omitUndefined(
+    { integration_mode, instance_id, parent_id, state, displayed_state, family_state, agent, labels, state_changed_at, prompt_marker },
+    ['integration_mode', 'parent_id', 'displayed_state'],
+  )
+}
+
+/**
+ * The `cannedGetResult` overrides a full list fixture stands for: every field
+ * but the Light Row's `prompt_marker`, which `get` never carries, and its
+ * `launch_started_at` key always given, so a `pending` fixture with no launch
+ * start keeps none.
+ */
+export function fullRowOverrides(row: StubListRow): GetResultOverrides {
+  const { prompt_marker: _listOnly, ...fields } = row
+  return { ...fields, launch_started_at: row.launch_started_at }
 }
 
 /**
@@ -1531,14 +1588,41 @@ export type GetResultOverrides =
   & { instance_id: string }
   & { permission_requests?: PermissionRequestRow[] | null }
 
-/** `GetResultOverrides` for the persona form, where `instance_id` defaults to `cscb_<key>`. */
+/**
+ * `GetResultOverrides` for the persona form, where `instance_id` defaults to
+ * `cscb_<key>`. `transcript_status` stays looser than the client's type, so a
+ * case can give a status agent-director does not send (an unknown value);
+ * the builder casts it. History with no archive time comes from
+ * `priorSessionWithoutRecordedAt`.
+ */
 export type PersonaGetResultOverrides =
-  & Omit<Partial<GetResult>, 'permission_requests'>
+  & Omit<Partial<GetResult>, 'permission_requests' | 'transcript_status'>
   & { permission_requests?: PermissionRequestRow[] | null }
-  & { transcript_status?: string; prior_sessions?: { jsonl_path?: string; session_id?: string; cwd?: string; recorded_at?: string }[] }
+  & { transcript_status?: string }
 
-/** The native released-client row, with deliberate malformed fixtures cast at the builder. */
-export type CannedGetResult = GetResult & Pick<PersonaGetResultOverrides, 'transcript_status' | 'prior_sessions'>
+/**
+ * The native released-client row. Canned rows leave out eight fields
+ * agent-director 0.21.1 types as required, unless a case gives them:
+ * `row_version`, `transcript_status`, `prior_sessions`, `notes`,
+ * `outstanding_prompts`, `family_outstanding_prompts`, `last_turn_errored`
+ * and `busy_send`. That is on purpose: src treats each as absent (a missing
+ * `transcript_status` is not `present`, missing `prior_sessions` is no
+ * history, a missing `busy_send` is not covered, and it reads none of the
+ * others), so every case keeps the path it was written for. The builder
+ * casts past them, as it does past deliberate malformed fixtures.
+ */
+export type CannedGetResult = GetResult
+
+/**
+ * A `prior_sessions` entry with no `recorded_at`, for a case of history with
+ * no archive time, which CSCB never takes as pre-send (docs/architecture.md:
+ * a missing bound keeps existing history required). agent-director 0.21.1
+ * types `recorded_at` as required, so this deliberate malformed entry is cast
+ * here, at its builder.
+ */
+export function priorSessionWithoutRecordedAt(session: Omit<PriorSession, 'recorded_at'>): PriorSession {
+  return session as PriorSession
+}
 
 /**
  * Build a canned `GetResult`. Pass `permission_requests` for check_permission
@@ -1562,6 +1646,12 @@ export type CannedGetResult = GetResult & Pick<PersonaGetResultOverrides, 'trans
  * as on `cannedListRow`: a `pending` row shows `SAMPLE_LAUNCH_START_DEFAULT`
  * unless the overrides give `launch_started_at`, nothing else is set by
  * default, and either field given as `undefined` is left out.
+ *
+ * Unless the overrides give them, the row leaves out the required fields
+ * `CannedGetResult` names (`row_version`, `transcript_status`,
+ * `prior_sessions`, `notes`, `outstanding_prompts`,
+ * `family_outstanding_prompts`, `last_turn_errored` and `busy_send`),
+ * because src treats each as absent; the builder's cast covers them.
  */
 export function cannedGetResult(overrides: GetResultOverrides): CannedGetResult
 export function cannedGetResult(
@@ -1930,8 +2020,9 @@ export interface StubClientOptions {
   deleteError?: Error
   deleteCalls?: StubDeleteParams[]
 
-  // list() — rows may carry the Phase 1 fields (`cannedListRow`).
-  listResult?: ListResult
+  // list() — rows may carry the Phase 1 fields (`cannedListRow`). A
+  // `listResult` row may be a full list fixture, which the unscripted get reuses.
+  listResult?: StubListResult
   listError?: Error
   listQueue?: CannedResponse<ListResult>[]
   listCalls?: ListParams[]
@@ -2075,8 +2166,7 @@ export function makeStubClient(opts: StubClientOptions = {}): StubClient {
       const listed = opts.listResult?.spawns.find((row) => row.instance_id === params.instance_id && typeof row.cwd === 'string')
       return nextResponse('get', opts.getQueue, opts.getResult, opts.getError, cannedGetResult({
         instance_id: params.instance_id,
-        ...listed,
-        ...(listed === undefined ? {} : { launch_started_at: listed.launch_started_at }),
+        ...(listed === undefined ? {} : fullRowOverrides(listed)),
       }))
     },
     async sendKeys(params: SendKeysParams): Promise<SendKeysResult> {

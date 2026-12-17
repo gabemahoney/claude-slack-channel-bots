@@ -5714,6 +5714,69 @@ describe('reply-reminder configuration applies without relaunching', () => {
   })
 })
 
+describe('reaction-only confirmation keeps every persona undisturbed', () => {
+  test.each([
+    { own: 'queued_ack_reaction', inherited: 'ack_reaction' },
+    { own: 'ack_reaction', inherited: 'queued_ack_reaction' },
+  ] as const)('own $own Off and inherited $inherited are recorded without lifecycle or template work', async ({ own, inherited }) => {
+    const names = ['alpha', 'bravo', 'charlie']
+    const { run, personas: [alpha, bravo, charlie] } = await running([
+      'alpha', 'bravo', ['charlie', { [inherited]: 'peer-reaction' }],
+    ], { ...REAL_WITH_SESSIONS, top: { [own]: 'original-own', [inherited]: 'original-default' } }, personas => {
+      // Existing live rows suffice: confirmation needs the real lifecycle
+      // composition, but no launch, process or delivery engine.
+      for (const persona of personas) h.seedRow(persona, { state: 'waiting' })
+    })
+    const snapshot = () => Object.fromEntries(names.map(name => [name, {
+      instance: personaInstanceId(h.key(name)), row: h.rowOf(name), side: slackSideOf(run, name),
+    }]))
+    const kept = snapshot()
+    const sessions = names.map(name => run.session(name))
+    for (const name of names) {
+      expect(h.rowOf(name)?.state).toBe('waiting')
+      expect(run.session(name)).toBeDefined()
+      expect(run.isUp(name)).toBe(true)
+    }
+    const cp = run.checkpoint()
+    const callsFrom = run.composition!.calls.length
+    const adFrom = run.composition!.agentDirectorCalls.length
+    const before = run.controller.applied()
+    const top = { [own]: 'original-own', [inherited]: 'new-default' }
+    const edited = [{ ...alpha!, [own]: false }, bravo!, charlie!]
+
+    const lines = await previewConfig(run, edited, top)
+    expect(lines.filter(line => line.startsWith(`persona ${renderPersonaRef('alpha', h.key('alpha'))}: ${own} changed:`))).toHaveLength(1)
+    const defaultLines = lines.filter(line => line.startsWith(`server-wide setting ${inherited} changed:`))
+    expect(defaultLines).toHaveLength(1)
+    expect(defaultLines[0]).toContain(`inherited by ${renderPersonaRef('alpha', h.key('alpha'))}, ${renderPersonaRef('bravo', h.key('bravo'))};`)
+    expect(defaultLines[0]).not.toContain(renderPersonaRef('charlie', h.key('charlie')))
+    expect(run.controller.applied()).toBe(before)
+    expect(readAppliedPersonaConfig(h.paths.config, h.home).personas).toEqual(before!.config.personas)
+    expectNoPostNoLeak(run)
+    h.confirm()
+    await run.ticks.tick()
+
+    expect(run.since(cp).lifecycle).toEqual([])
+    expect(run.composition!.calls.slice(callsFrom)).toEqual([])
+    expect(adCallsSince(run, adFrom)).toEqual([])
+    expect(stubCallCount(run.composition!.agentDirector)).toBe(0)
+    expect(snapshot()).toEqual(kept)
+    names.forEach((name, index) => expect(run.session(name)).toBe(sessions[index]!))
+    expect(run.controller.applied()).not.toBe(before)
+    const expected = [
+      { [own]: false, [inherited]: 'new-default', own_settings: { [own]: true, [inherited]: false } },
+      { [own]: 'original-own', [inherited]: 'new-default', own_settings: { [own]: false, [inherited]: false } },
+      { [own]: 'original-own', [inherited]: 'peer-reaction', own_settings: { [own]: false, [inherited]: true } },
+    ]
+    for (const config of [run.controller.applied()!.config, run.appliedConfigs.at(-1)!, readAppliedPersonaConfig(h.paths.config, h.home)]) {
+      expect(config.personas).toMatchObject(expected)
+    }
+    expect(run.logsOf(RELOAD_APPLIED)).toHaveLength(1)
+    await expectNothingPendingAfter(run)
+    expectNoPostNoLeak(run, { files: h.serverSideFiles(h.paths.config, ...[alpha!, bravo!, charlie!].map(p => p.credentials_file)) })
+  })
+})
+
 describe('a claude_config_dir change keeps the session until the next launch', () => {
   beforeEach(useConfigDirs)
 

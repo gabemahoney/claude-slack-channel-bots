@@ -139,6 +139,11 @@ resolve transitive prerequisites before launching:
   batch, test-1 then 17 bursts ascending and test-31 last, plus three heavy
   Claude jobs. No ad hoc/shared burst submissions or separate ACK job;
   retain the committed caps and 3,000 ms ACK limit.
+  Both kits wait for the bot's other live exclusive jobs before submitting an
+  exclusive batch, including queued, building and unknown states, while
+  ordinary work keeps moving. If the scheduler list is unavailable or invalid,
+  continue with the same options and `--resume` once it recovers; already
+  submitted jobs are preserved.
 - **Collab1:** the operator entry runs test-41 and the 15 heavy Codex trials
   in local disposable containers, with that VM's own login. The main driver
   reads the returned evidence and never uses SSH. A missing collab1 result
@@ -831,7 +836,7 @@ input is set; this project's host invocation uses the CI family.
 
 ### The base image
 
-The test image is built `FROM` the base image `cscb-ci-base:v13`, the one
+The test image is built `FROM` the base image `cscb-ci-base:v16`, the one
 `docker/Dockerfile.test`'s `FROM` line names. Every admission first checks the
 GitHub release by tag `v<AD_VERSION>` (pre-release allowed, draft refused)
 and npm `agent-director/<AD_CLIENT_VERSION>` metadata under any dist-tag,
