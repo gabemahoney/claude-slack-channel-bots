@@ -1,4 +1,5 @@
 import * as sessionRefusalClassifier from '../src/ad-error-class.ts'
+import * as installedAgentDirector from 'agent-director'
 import { errSessionInUse } from './test-helpers/agent-director-stub.ts'
 import { ErrDeliveryMissing, ErrDeliveryUnsupported } from '../src/agent-director-errors.ts'
 import { ErrInternal, ErrConfigMalformed, ErrSchemaMismatch } from 'agent-director'
@@ -35,6 +36,8 @@ import { ErrInternal, ErrConfigMalformed, ErrSchemaMismatch } from 'agent-direct
  * `src/ad-error-class.ts`, the description words, the survivor pattern and
  * `survivorPids` from `src/ad-description-phrases.ts` and the cap from
  * `src/persona-connection-errors.ts`.
+ * The future-client canary also constructs a local subclass to prove that
+ * a newly declared session refusal cannot silently lose STATE handling.
  *
  * The step's re-check is either an injected recording trigger or
  * installed re-check over `makeStubResolveSystemBinary` on `createFakeClock`;
@@ -2388,6 +2391,31 @@ describe('native delivery refusals disclose only the fixed class name', () => {
 
 
 describe('b.rdy session-in-use compatibility decoder', () => {
+  /** Pure pin-upgrade check; the current 0.21.1 client has no native export. */
+  function nativeSessionInUseCanary(namespace: object): boolean {
+    const NativeError = Reflect.get(namespace, 'ErrSessionInUse')
+    if (NativeError === undefined) return true
+    if (typeof NativeError !== 'function') return false
+    const details = { session_id: 'canary-session', holder_instance_id: 'canary-holder', holder_state: 'waiting' }
+    try {
+      const error = Reflect.construct(NativeError, ['resume', 'ErrSessionInUse', 'native session refusal', details])
+      const decoded = sessionRefusalClassifier.sessionInUseDetailsOf(error)
+      return decoded?.session_id === details.session_id && decoded.holder_instance_id === details.holder_instance_id &&
+        decoded.holder_state === details.holder_state && classifyAdError(error).errorClass === AD_ERROR_CLASS_STATE
+    } catch { return false }
+  }
+
+  test('installed native ErrSessionInUse is decoded as STATE (passes while the export is absent)', () => {
+    expect(nativeSessionInUseCanary(installedAgentDirector),
+      'The pinned client now exports ErrSessionInUse: add a native branch through a src/agent-director-errors.ts re-export, like cantSendDetailsOf native/legacy handling, and preserve session details and STATE classification.',
+    ).toBe(true)
+  })
+
+  test('the native-export canary reports rejection for an unrecognised local subclass', () => {
+    class ErrSessionInUse extends AgentDirectorError {}
+    expect(nativeSessionInUseCanary({ ErrSessionInUse })).toBe(false)
+  })
+
   test.each(['base', 'unknown'] as const)('%s envelope recognises each live holder state without reading descriptions', form => {
     for (const holder_state of ['pending', 'waiting', 'working', 'ask_user', 'check_permission']) {
       const details = { session_id: 'shared-conversation', holder_instance_id: 'cscb_holder', holder_state }
