@@ -70,7 +70,7 @@ import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/
 import { prepareBotSystemPrompt, botSystemPromptPath } from './bot-system-prompt.ts'
 import { scrubProcessEnv } from './child-env.ts'
 import type { Client } from 'agent-director'
-import { createDeliveryEngines, createDeliveryLifecycle, type DeliveryEngines, type DeliveryLifecycle, type DeliveryEngineEvent } from './delivery-engine.ts'
+import { createDeliveryEngines, createDeliveryLifecycle, DeliveryBudgetWait, type DeliveryEngines, type DeliveryLifecycle, type DeliveryEngineEvent } from './delivery-engine.ts'
 import { createDeliveryAdScope } from './delivery-ad-scope.ts'
 import { buildCoveredDeliveryBlockedNotice, buildCoveredOrderBreakNotice } from './covered-delivery.ts'
 import { setDeliveryLifecycle, setDeliveryPersonaLookup, inspectPersonaUpgrade, isTagUpgradePending, hasNotConnectedEpisode, applyDeliveryOwnRowRead, handleDeliveryKeyError, handleDeliveryReadError, recoverDeliveryGone, refreshDeliveryTranscript } from './session-manager.ts'
@@ -2245,7 +2245,8 @@ export function _buildReconnectSessionAdapter(
       state = st.state
       launchStartedAt = pendingLaunchStartOf(st)
     } catch (err) {
-      if (err instanceof OwnRowSettleCancelled || !at.readOwnership!.current()) return 'transient'
+      if (!at.readOwnership!.current()) return 'transient'
+      if (err instanceof DeliveryBudgetWait || err instanceof OwnRowSettleCancelled) throw err
       // an UNUSABLE NAME answer latches the persona
       // (the own-row `status` step); nothing is typed. the
       // same step ends an old-life hold on cscb_<key> on `ErrSpawnNotFound`

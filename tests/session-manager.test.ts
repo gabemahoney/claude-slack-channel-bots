@@ -25304,6 +25304,9 @@ describe('reconnect continuation preserves partial command input', () => {
 })
 
 describe('b.6ik reconnect call-budget refusals', () => {
+  // Composer and durable/non-durable recovery controls complement the engine
+  // scheduling matrix in budget-wait-reconnect.test.ts. Direct callers receive
+  // the same local signal that the production engine owns and schedules.
   let life: DeliveryLifecycle | undefined
   afterEach(async () => {
     setSubmissionInputServices(undefined)
@@ -25318,6 +25321,7 @@ describe('b.6ik reconnect call-budget refusals', () => {
     setDeliveryLifecycle(lifecycle)
     const row = harnessRow(h, harnessPersona(h, p), { state: 'waiting' })
     const trace: { kind: string; budget: number }[] = [], submitted: string[] = []
+    const budgetWait = new DeliveryBudgetWait(NOT_NOW_RETRY_MS[0])
     let budgetCalls = 0, refuseAt = 0, refused = 0, input = ''
     h.script({
       getFn: () => { trace.push({ kind: 'get', budget: budgetCalls }); return { ...row } },
@@ -25330,8 +25334,11 @@ describe('b.6ik reconnect call-budget refusals', () => {
     })
     const run = async () => {
       const work = scope.run(p, h.stub.client as unknown as Client, () => {
-        if (++budgetCalls === refuseAt) { refused++; throw new DeliveryBudgetWait(NOT_NOW_RETRY_MS[0]) }
+        if (++budgetCalls === refuseAt) { refused++; throw budgetWait }
       }, () => reconnectMcpWithCause(p, WAITING_READ))
+      // Observe rejection while driving the fake clock; return the original
+      // promise below so callers still assert the exact scheduling signal.
+      void work.catch(() => {})
       await clock.flush(); await clock.advance(ENTER_DELAY_MS)
       return work
     }
@@ -25348,7 +25355,7 @@ describe('b.6ik reconnect call-budget refusals', () => {
       for (const key of h.keys) disk.store.load(key)
       await installRecoverySubmissionInputServices(h, disk.store)
     }
-    return { h, p, life: lifecycle, disk, run, submitted, refused: () => refused, input: () => input,
+    return { h, p, life: lifecycle, disk, run, submitted, budgetWait, refused: () => refused, input: () => input,
       keys: () => h.stub.calls.sendKeysCalls.slice(keyStart).map(params => params.text ?? params.key),
     }
   }
@@ -25365,7 +25372,7 @@ describe('b.6ik reconnect call-budget refusals', () => {
 
   test.each([false, true].map(durable => ({ durable })))('text refusal, durable=$durable: retry types and submits the complete command', async ({ durable }) => {
     const f = await budgetCase('text', durable)
-    expect((await f.run()).outcome).toBe('transient')
+    await expect(f.run()).rejects.toBe(f.budgetWait)
     expect(f.keys()).toHaveLength(0)
     expect(f.input()).toBe('')
     expect(f.submitted).toHaveLength(0)
@@ -25403,7 +25410,7 @@ describe('b.6ik reconnect call-budget refusals', () => {
   test.each([false, true].flatMap(durable => (['Enter', 'admission', 'before-text'] as const).map(boundary => ({ durable, boundary }))))(
     '$boundary refusal, durable=$durable: retry preserves only successfully typed input', async ({ durable, boundary }) => {
       const f = await budgetCase(boundary, durable), typed = boundary === 'Enter'
-      expect((await f.run()).outcome).toBe('transient')
+      await expect(f.run()).rejects.toBe(f.budgetWait)
       expect(f.keys()).toHaveLength(typed ? 1 : 0)
       expect(f.keys()).toEqual(typed ? [RECONNECT_TEXT] : [])
       expect(f.submitted).toHaveLength(0)

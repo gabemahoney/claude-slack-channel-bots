@@ -597,7 +597,7 @@ export function createCoveredDelivery(deps: {
     let fresh: GetResult | undefined
     try { fresh = await readFresh(input) } catch (error) {
       checkDeliveryCurrent(input)
-      if (error instanceof DeliveryBudgetWait) throw error
+      if (error instanceof DeliveryBudgetWait || error instanceof OwnRowSettleCancelled) throw error
       return holdUnknown(input, intent)
     }
     if (!fresh) return holdUnknown(input, intent)
@@ -926,6 +926,7 @@ export function createCoveredReconnect(options: { onlyIfWaiting?: boolean } = {}
         continuation.resumePending = true
       }
       catch (error) {
+        if (error instanceof DeliveryBudgetWait || error instanceof OwnRowSettleCancelled) throw error
         if (!ready()) return 'deferred'
         if (isInvalidFlagsError(error)) { current.disabled = true; input.log('CSCB bug: malformed covered pause; retry disabled'); return announce() }
         const cause = notPausableCauseOf(error)
@@ -943,11 +944,21 @@ export function createCoveredReconnect(options: { onlyIfWaiting?: boolean } = {}
     }
     row = await input.readRow()
     if (!row || !ready() || row.session_id !== session || !['ended', 'missing'].includes(row.state)) return 'deferred'
+    const priorReplacementLaunch = continuation.replacementLaunch, priorResumeAttempt = continuation.resumeAttempt
     continuation.replacementLaunch = undefined
-    continuation.resumeAttempt = { instance: row.instance_id, rowStartedAt: row.started_at,
+    const resumeAttempt = continuation.resumeAttempt = { instance: row.instance_id, rowStartedAt: row.started_at,
       pausedAt: row.ended_at ?? row.state_changed_at, connection: continuation.priorConnection, unknown: true }
     try { await input.resume() }
     catch (error) {
+      if (error instanceof DeliveryBudgetWait || error instanceof OwnRowSettleCancelled) {
+        // No native resume ran. Keep the accepted pause, without inventing
+        // uncertainty or overwriting a later attempt's records.
+        if (continuation.resumeAttempt === resumeAttempt) {
+          continuation.resumeAttempt = priorResumeAttempt
+          continuation.replacementLaunch = priorReplacementLaunch
+        }
+        throw error
+      }
       if (input.current?.() === false) return 'deferred'
       // A definite create failure permits a later checked resume; the caller
       // handles definite no-transcript refusals. Other errors stay unknown.
