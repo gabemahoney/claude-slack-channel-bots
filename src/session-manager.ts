@@ -2,9 +2,9 @@ import { ownRowRetryReadGoes, ownRowRetryReadScope, runWithOwnRowRecoveryScope }
 import { qualifyOwnRowRead, launchStartQualified, OwnRowSettleCancelled, cancelOwnRowSettles, cancelAllOwnRowSettles, beginOwnRowRead, openOwnRowReads, closeOwnRowReads, quiesceOwnRowReads, claimOwnRowReadService, onOwnRowReadCancelled, type OwnRowReadOwnership } from './own-row-settle.ts'
 import { captureOwnRowObservation, setOwnRowObservationLatch, type OwnRowObservation } from './own-row-observation.ts'
 import { launchWithBusySendTiming } from './busy-send-timing.ts'
-import { submissionUnconfirmedFactsOf, type SubmissionUnconfirmedFacts } from './ad-error-class.ts'
+import { deliveryPermissionHoldOf, submissionUnconfirmedFactsOf, type SubmissionUnconfirmedFacts } from './ad-error-class.ts'
 import type { AdInputHoldReading, AdInputHoldStore } from './ad-input-holds.ts'
-import { buildAdInputHoldNotice, buildAdInputOutcomeLine, buildAdInputHoldClearedLine } from './ad-input-notices.ts'
+import { buildAdInputHoldNotice, buildAdInputOutcomeLine, buildAdInputHoldClearedLine, buildDeliveryPermissionHoldLine } from './ad-input-notices.ts'
 /**
  * session-manager.ts — Library-backed startup orchestration for CSCB.
  *
@@ -3013,9 +3013,16 @@ export function applyDeliveryOwnRowRead(key: string, row: GetResult, observation
   if (!latched && row.instance_id === personaInstanceId(key)) noteTagPromptReading(key, row)
   return latched
 }
-/** Use the existing reconnect classifier for delivery call errors without
- * treating a possibly pending row as a dead session. */
+/** Diagnose known delivery holds; other errors retain reconnect handling without
+ * treating a possibly pending row as a dead session. The engine deduplicates holds. */
 export async function handleDeliveryKeyError(key: string, error: unknown, row: GetResult): Promise<void> {
+  const hold = deliveryPermissionHoldOf(error)
+  if (hold) {
+    if (ownRowRetryReadGoes(key) && personaEligibleNow(key) && beginOwnRowRead(key).current()) {
+      console.error(buildDeliveryPermissionHoldLine(keyRef(key), hold))
+    }
+    return
+  }
   if (isInvalidFlagsError(error)) { await classifyWithInvalidFlagsRecheck(error); return }
   if (isAdErrorInstance(error, ErrSpawnNotInteractive) || isAdErrorInstance(error, ErrSpawnNotFound)) return
   await reconnectAnswerTo(key, latchRowStateRead(row.state), keyRef(key), error)
