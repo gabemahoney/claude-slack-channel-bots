@@ -56,7 +56,8 @@ describe('closed Test 78 assertion reasons', () => {
     reasons.add('aborted-after-failed-leg') // failure hook fallback, checked against the captured exit snapshot below
     reasons.add('evidence-unavailable-or-rejected') // shared fallback for unknown and non-assertion failures
     for (const name of ['download_attachment', 'edit_message', 'fetch_messages', 'react', 'reply', 'set_channel_delivery'])
-      reasons.add('unexpected-tool-prompt:' + name)
+      for (const prefix of ['unexpected-tool-prompt:', 'stale-tool-prompt:']) reasons.add(prefix + name)
+    reasons.add('stale-tool-prompt:unknown')
     reasons.add('file-transfer-evidence-invalid'); reasons.add('upload-evidence-invalid')
     expect<string[]>([...BOT_EVIDENCE_FAILURE_REASONS]).toEqual([...reasons].sort())
     expect(new Set(BOT_EVIDENCE_FAILURE_REASONS).size).toBe(BOT_EVIDENCE_FAILURE_REASONS.length)
@@ -214,6 +215,82 @@ bot_pause_for_switch before.json
     assertNoLeak(kept)
     expect(result.incomplete).toBe(false)
     expect(JSON.parse(kept['reasons.json'])).toEqual({ reason: 'evidence-unavailable-or-rejected', recent: [] })
+  })
+  test.each([false, true])('over 60 s retains only bounded event kinds and timings across Conversations (slowOnly=%s)', async slowOnly => {
+    const f = setup(), old = join(f.rollout, '../old.jsonl')
+    const event = (timestamp: number, type: string, turn_id = 'turn-private') => ({
+      timestamp, type: 'event_msg', payload: { type, turn_id, text: LEAK_SENTINEL, token: fakeToken(BOT_TOKEN_PREFIX) },
+    })
+    writeFileSync(join(f.bot, 'bindings.json'), JSON.stringify([
+      { instance: 'cscb_codex78', session: 'old', path: old },
+      { instance: 'cscb_codex78', session: 'own-session', path: f.rollout },
+    ]))
+    writeFileSync(old, jsonLines([{ type: 'session_meta', payload: { id: 'old' } },
+      event(0, 'task_started'), event(70_000, 'task_complete'), // previous leg
+      event(81_000, 'task_started'), event(141_000, 'task_complete'), // exactly 60 s
+      event(142_000, 'task_started'), ...Array.from({ length: 24 }, (_, i) => event(142_001 + i, 'item_completed')),
+      event(145_000, 'token_count'), event(201_999, 'stream_error'), event(202_000, 'irrelevant-private-kind'),
+      event(202_001, 'task_complete')]))
+    writeFileSync(f.rollout, jsonLines([sessionHeader,
+      event(208_000, 'task_started'), event(209_000, 'task_complete', 'foreign'),
+      call('private', 'shell'), event(210_000, 'token_count')]) + '{"partial":"' + LEAK_SENTINEL)
+    const result = await captureBotFailureEvidence({ ...f.options, leg: { from: 80_000, until: 283_000, slowOnly } }, {})
+    expect(result.incomplete).toBe(true)
+    const kept = tree(f.options.directory), tail = JSON.parse(kept['codex-rollout-tail.json'])
+    expect(tail).toHaveLength(2)
+    expect(tail[0]).toEqual({ startedAt: 142_000, elapsedMs: 60_001, status: 'complete', events: [
+      ...Array.from({ length: 12 }, (_, i) => ({ kind: 'item_completed', afterMs: 13 + i })),
+      { kind: 'token_count', afterMs: 3000 }, { kind: 'stream_error', afterMs: 59_999 },
+      { kind: 'unknown', afterMs: 60_000 }, { kind: 'task_complete', afterMs: 60_001 },
+    ] })
+    expect(tail[1]).toEqual({ startedAt: 208_000, elapsedMs: 75_000, status: 'open', events: [
+      { kind: 'task_started', afterMs: 0 }, { kind: 'token_count', afterMs: 2000 },
+    ] })
+    if (slowOnly) {
+      expect(Object.keys(kept)).toEqual(['codex-rollout-tail.json'])
+      expect(f.calls).toEqual([])
+    } else expect(kept['reasons.json']).toBeDefined()
+    expect(kept['codex-rollout-tail.json']).not.toContain('private')
+    expect(ownership(f)).toEqual([])
+    assertExportableEvidence(f.output)
+    assertNoLeak(kept)
+  })
+  test.each(['exact', 'many-short', 'unbound', 'peer', 'linked', 'wrong-session'])('passing leg omits %s tail without creating a snapshot', async mode => {
+    const f = setup(), row = { instance: 'cscb_codex78', session: 'own-session', path: f.rollout }
+    if (mode === 'peer') row.instance = 'cscb_peer78'
+    if (mode === 'wrong-session') row.session = 'another'
+    if (mode === 'linked') linkSync(f.rollout, join(f.root, 'alias'))
+    writeFileSync(join(f.bot, 'bindings.json'), JSON.stringify(mode === 'unbound' ? [] : [row]))
+    const event = (timestamp: number, type: string) => ({ timestamp, type: 'event_msg', payload: { type, turn_id: 'turn' } })
+    writeFileSync(f.rollout, jsonLines([sessionHeader, event(1, 'task_started'),
+      event(mode === 'exact' ? 60_001 : mode === 'many-short' ? 50_001 : 62_001, 'task_complete'),
+      event(70_000, 'task_started'), event(110_000, 'turn_aborted')]))
+    const result = await captureBotFailureEvidence({ ...f.options, leg: { from: 0, until: 150_000, slowOnly: true } }, {})
+    expect(result.files).toBe(0)
+    expect(existsSync(f.options.directory)).toBe(false)
+    expect(f.calls).toEqual([])
+  })
+  test('an open stall in the current AD row survives a leg boundary and missing saved binding', async () => {
+    const f = setup()
+    writeFileSync(f.rollout, jsonLines([sessionHeader,
+      { timestamp: 1, type: 'event_msg', payload: { type: 'task_started', turn_id: 'opaque' } }]))
+    await captureBotFailureEvidence({ ...f.options, leg: { from: 20_000, until: 61_002, slowOnly: false } }, {})
+    const kept = tree(f.options.directory)
+    expect(JSON.parse(kept['codex-rollout-tail.json'])).toEqual([{ status: 'open', startedAt: 1,
+      elapsedMs: 61_001, events: [{ kind: 'task_started', afterMs: 0 }] }])
+    assertNoLeak(kept)
+  })
+  test('stale prompt reasons retain repetitions across successful retries and reject injected names', async () => {
+    const f = setup(), reason = 'stale-tool-prompt:react'
+    for (const name of [reason, reason, 'stale-tool-prompt:' + LEAK_SENTINEL, 'stale-tool-prompt:reply'])
+      recordBotAssertion(f.root, 'switch-codex', name)
+    recordBotAssertion(f.root, 'switch-codex', 'ad-not-ready', '2-1')
+    recordBotAssertion(f.root, 'switch-codex', null, '2-1')
+    await captureBotFailureEvidence(f.options, {})
+    const kept = tree(f.options.directory), result = JSON.parse(kept['reasons.json'])
+    expect(result.reason).toBe(reason)
+    expect(result.stale).toEqual([reason, reason, 'stale-tool-prompt:reply'])
+    assertNoLeak(kept)
   })
   test('an unexpected file prompt survives later timeouts and the send status log stays private', async () => {
     const f = setup(), directory = join(f.output, 'files')
@@ -507,7 +584,8 @@ test('CI headline is the first failed leg and its unresolved reason, never a tra
   }, join, root, { root }, () => {}, { log() {}, error: (s: string) => headlines.push(s) })
   const child = spawnSync('bash', ['-c', `set -euo pipefail
 ${declaration('bot_leg')}
-bot_retain_failure() { :; }
+bot_drain_failure() { :; }
+bot_retain_evidence() { :; }
 bot_assert() { if [[ "$3" != 0 ]]; then echo "\${lines[0]}" >&2; lines=("\${lines[@]:1}"); fi; }
 lines=("$@")
 SCENARIO_FIXTURES="$HOME" BOT_DIR="$HOME"
@@ -533,8 +611,9 @@ test('the assertion process sees only its own leg, including in nested subshells
 BOT_ASSERT=observer
 ${shell.match(/^bot_assert\(\) .*$/m)![0]}
 ${declaration('bot_leg')}
+bot_drain_failure() { :; }
 bun() { echo "$BOT_DIAGNOSTIC_LEG $2"; }
-bot_retain_failure() { :; }
+bot_retain_evidence() { :; }
 failed() { ( bot_assert reply ); return 7; }
 bot_leg delivery-strict failed
 bot_leg n3 failed
@@ -600,13 +679,33 @@ bot_wait() { exit 0; }
   assertNoLeak({ stdout: child.stdout, stderr: child.stderr })
 })
 
+test('a passing leg longer than a minute requests a tail only and keeps its verdict', () => {
+  const root = scratch()
+  const leg = declaration('bot_leg').replace('started="${EPOCHREALTIME/./}"', 'started=1000000')
+    .replace('ended="${EPOCHREALTIME/./}"', 'ended="$finish"')
+  const child = spawnSync('bash', ['-c', `set -euo pipefail
+${leg}
+bot_retain_evidence() { echo "snapshot $*"; }
+bot_assert() { echo "$*"; }
+finish=61000000
+bot_leg files true
+finish=61001000
+bot_leg n3 true
+`], { env: hostSafeChildEnv(root, { tools: ['bash', 'sed'] }), encoding: 'utf8', timeout: 3000 })
+  expect(child.status).toBe(0)
+  expect(child.stdout).toBe('leg files 0\nsnapshot n3 1000000 61001000 slow-only\nleg n3 0\n')
+  assertNoLeak([child.stderr, child.stdout])
+})
+
 test('leg failures retain before recording the failed leg; retention failure cannot mask it', () => {
   const root = scratch()
   const child = spawnSync('bash', ['-c', `set -euo pipefail
 ${declaration('bot_leg')}
+bot_drain_failure() { :; }
 ${shell.match(/^bot_failure_exit\(\) .*$/m)![0]}
-bot_retain_failure() {
+bot_retain_evidence() {
     if [[ "$1" == exit ]]; then printf 'exit after %s\\n' "$BOT_ABORT_AFTER_LEG"; return; fi
+    if [[ "\${4:-}" == slow-only ]]; then echo "check-tail $1"; return; fi
     printf 'snapshot %s\\n' "$1"; return 1
 }
 bot_assert() { printf '%s %s\\n' "$2" "$3"; }
@@ -617,13 +716,13 @@ bot_leg n3 passed
 bot_failure_exit
 `], { env: hostSafeChildEnv(root, { tools: ['bash', 'sed'] }), encoding: 'utf8', timeout: 3000 })
   expect(child.status).toBe(0)
-  expect(child.stdout).toBe('snapshot switch-codex\nswitch-codex 7\nn3 0\nexit after switch-codex\n')
+  expect(child.stdout).toBe('snapshot switch-codex\nswitch-codex 7\ncheck-tail n3\nn3 0\nexit after switch-codex\n')
   expect(child.stderr).toBe('recorded: codex-bot failure evidence unavailable\n')
   assertNoLeak({ stdout: child.stdout, stderr: child.stderr })
 })
 
 test('all fixed legs and final failure use the lane mount with no success-exit snapshot', () => {
-  const root = scratch(), retain = declaration('bot_retain_failure')
+  const root = scratch(), retain = declaration('bot_retain_evidence')
   expect(retain).toContain('output=/test-results/' + BOT_FAILURE_DIRECTORY)
   expect(retain).toContain('"${output}/${name}" "${SLACK_STATE_DIR}" "${SCENARIO_AD_SHIM_LOG}"')
   const pattern = retain.match(/case "\$\{name\}" in\n\s+([^\n]+)\) ;;/)![1].split('|')
@@ -634,7 +733,7 @@ test('all fixed legs and final failure use the lane mount with no success-exit s
   expect(scenario.slice(failureHooks - 50, failureHooks)).toContain('if [[ "${rc}" -ne 0 ]]')
   expect(failureHooks).toBeLessThan(scenario.indexOf('rm -rf "${SCENARIO_ROOT}"'))
   const child = spawnSync('bash', ['-c', [shell.match(/^bot_failure_exit\(\) .*$/m)![0],
-    'bot_retain_failure() { printf "%s\\n" "$1"; }', 'bot_failure_exit 1'].join('\n')], {
+    'bot_retain_evidence() { printf "%s\\n" "$1"; }', 'bot_failure_exit 1'].join('\n')], {
     env: hostSafeChildEnv(root, { tools: ['bash'] }), encoding: 'utf8', timeout: 3000,
   })
   expect(child.status).toBe(0); expect(child.stdout).toBe('exit\n')
@@ -643,18 +742,19 @@ test('all fixed legs and final failure use the lane mount with no success-exit s
 
 test('the real retention shell forwards the fixed paths and keeps prior snapshots', () => {
   const root = scratch(), output = join(root, BOT_FAILURE_DIRECTORY)
-  const retain = declaration('bot_retain_failure').replace('/test-results/' + BOT_FAILURE_DIRECTORY, output)
+  const retain = declaration('bot_retain_evidence').replace('/test-results/' + BOT_FAILURE_DIRECTORY, output)
   const child = spawnSync('bash', ['-c', [
     'set -euo pipefail', retain,
     'SCENARIO_FIXTURES="$HOME/fixtures" SLACK_STATE_DIR="$HOME/state" SCENARIO_AD_SHIM_LOG="$HOME/shim"',
     'bun() { printf "%s\\n" "$@"; mkdir -m 700 "$2"; }',
-    'bot_retain_failure switch-codex', 'bot_retain_failure switch-codex', 'bot_retain_failure exit',
-    'if bot_retain_failure unknown; then exit 9; fi',
+    'bot_retain_evidence switch-codex', 'bot_retain_evidence switch-codex', 'bot_retain_evidence exit',
+    'bot_retain_evidence files 1000000 61001000 slow-only',
+    'if bot_retain_evidence unknown; then exit 9; fi',
   ].join('\n')], { env: hostSafeChildEnv(root, { tools: ['bash', 'mkdir'] }), encoding: 'utf8', timeout: 3000 })
   expect(child.status).toBe(0)
   const forwarded = child.stdout.trim().split('\n')
-  expect(forwarded).toEqual(['switch-codex', 'exit'].flatMap(leg => [`${root}/fixtures/../../real-agent/bot-failure-evidence.ts`,
-    join(output, leg), join(root, 'state'), join(root, 'shim')]))
+  expect(forwarded).toEqual([...['switch-codex', 'exit', 'files'].flatMap(leg => [`${root}/fixtures/../../real-agent/bot-failure-evidence.ts`,
+    join(output, leg), join(root, 'state'), join(root, 'shim')]), '1000000', '61001000', 'slow-only'])
   expect(lstatSync(output).mode & 0o777).toBe(0o700)
   for (const leg of ['switch-codex', 'exit']) expect(lstatSync(join(output, leg)).mode & 0o777).toBe(0o700)
   assertNoLeak({ stdout: child.stdout, stderr: child.stderr })
@@ -669,7 +769,7 @@ test.each(['pass', 'script-failure', 'exit-hook-failure'])('actual scenario EXIT
     '_SCENARIO_BEFORE_CLEANUP_HOOKS=() _SCENARIO_STATE_DIRS=() _SCENARIO_SERVER_PIDS=() _SCENARIO_TRACKED_PIDS=()',
     '_SCENARIO_FAILURE_HOOKS=(bot_failure_exit)',
     mode === 'exit-hook-failure' ? '_SCENARIO_EXIT_HOOKS=(late_failure)' : '_SCENARIO_EXIT_HOOKS=()',
-    'late_failure() { return 1; }', 'bot_retain_failure() { printf "retained %s\\n" "$1"; }',
+    'late_failure() { return 1; }', 'bot_retain_evidence() { printf "retained %s\\n" "$1"; }',
     'trap _scenario_cleanup EXIT', mode === 'script-failure' ? 'exit 7' : 'exit 0',
   ].join('\n')], { env: hostSafeChildEnv(root, { tools: ['bash'] }), encoding: 'utf8', timeout: 3000 })
   expect(child.status).toBe(mode === 'pass' ? 0 : mode === 'script-failure' ? 7 : 1)

@@ -152,7 +152,9 @@ import { join, resolve } from 'path'
 import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync, statSync, unlinkSync } from 'fs'
 import { spawn, spawnSync } from 'child_process'
 import { childEnv, scrubProcessEnv } from './child-env.ts'
-import { dialNamedRestart, NAMED_RESTART_WAIT_MS, namedRestartAcknowledged, namedRestartNotAcknowledgedLine } from './clean-restart-intent.ts'
+import { agentProfileFor } from './agent-profiles.ts'
+import { dialNamedRestart, dialNamedRelaunch, NAMED_RESTART_WAIT_MS, NAMED_RESTART_CODEX_FALLBACK_LINE,
+  namedRestartAcknowledged, namedRestartNotAcknowledgedLine, namedRelaunchNotAcknowledgedLine } from './clean-restart-intent.ts'
 import { isProcessRunning } from './pid.ts'
 import { ABANDON_MESSAGE_COMMAND, ABANDON_MESSAGE_USAGE, ABANDON_MESSAGE_USAGE_ENTRY, ABANDON_MESSAGE_WAIT_MS,
   dialAbandonMessage, isAbandonTimestamp, abandonMessageNoServerLine, abandonMessageNotAnsweredLine,
@@ -173,6 +175,7 @@ import {
   isSupportedPersona,
   isRefusedPersona,
   type ConfiguredPersona,
+  type Persona,
   type PersonaConfig,
 } from './config.ts'
 import { resolveCliConfigPath, resolveCliStateDir } from './state-dir-migration.ts'
@@ -615,6 +618,7 @@ export interface CliDeps {
    */
   dialClearLatch: (port: number, persona: string) => Promise<ClearLatchDialAnswer>
   dialNamedRestart: (port: number, key: string) => Promise<ClearLatchDialAnswer>
+  dialNamedRelaunch: (port: number, key: string) => Promise<ClearLatchDialAnswer>
   dialAbandonMessage: (port: number, persona: string, ts: string) => Promise<ClearLatchDialAnswer>
 }
 
@@ -1160,18 +1164,29 @@ export function createCli(deps: CliDeps): CliHandlers {
    * Personas are waited for in parallel, under one deadline. The first read
    * comes at once, then one after each wait, doubling from
    * TEARDOWN_POLL_FIRST_WAIT_MS up to TEARDOWN_POLL_MAX_WAIT_MS, the last cut
-   * short at the deadline. Only `status` reads: no pause, kill, latch or
-   * write. Never throws for an agent-director answer.
+   * short at the deadline. Each persona first requests the server's restart
+   * primitive once, within this same deadline, using the existing operator
+   * request bound. No pause, kill, latch or AD write. Never throws for an
+   * agent-director answer.
    */
   async function awaitRelaunch(
     stopped: readonly { readonly persona: CliTeardownPersona; readonly outcome: TeardownStoppedOutcome; readonly launchStartBefore: number | undefined }[],
     waitMs: number,
+    port: number,
+    print: (line: string) => void,
   ): Promise<boolean[]> {
     const deadline = deps.now() + waitMs
     return Promise.all(
-      stopped.map(({ persona, outcome, launchStartBefore }) =>
-        awaitPersonaRelaunch(personaInstanceId(persona.key), outcome, launchStartBefore, deadline),
-      ),
+      stopped.map(async ({ persona, outcome, launchStartBefore }) => {
+        const request = await operatorRequest(
+          () => deps.dialNamedRelaunch(port, persona.key),
+          Math.min(NAMED_RESTART_WAIT_MS, Math.max(0, deadline - deps.now())),
+        )
+        if (request.kind !== 'answered' || !namedRestartAcknowledged(request.answer, persona.key)) {
+          print(namedRelaunchNotAcknowledgedLine(persona))
+        }
+        return awaitPersonaRelaunch(personaInstanceId(persona.key), outcome, launchStartBefore, deadline)
+      }),
     )
   }
 
@@ -1949,8 +1964,8 @@ export function createCli(deps: CliDeps): CliHandlers {
   /**
    * `clean_restart <bot>…` after its passed precheck: the teardown of
    * `personas` alone, with the server left running, so a bot's graceful
-   * `/exit` closes its MCP session and the server relaunches it on its own
-   * (its clean-exit relaunch, or its ordinary restart). No `stop` or `start`
+   * `/exit` closes its MCP session; after teardown the CLI requests the
+   * server's existing restart primitive. No `stop` or `start`
    * spawn, no answer check and no not-restarted alert. In this order:
    *   1. tear down `personas`, a poll read live after a successful pause
    *      being the bot's next life (`teardownEach`), and report it as
@@ -1962,16 +1977,17 @@ export function createCli(deps: CliDeps): CliHandlers {
    *      exit 1; with a persona not seen live, exit 1; otherwise done.
    * Every line goes through `fatal` but the progress lines, which reach only
    * `clean_restart.log`. A list naming the calling bot ends this process
-   * with that bot's session; the server still relaunches it.
+   * with that bot's session; Codex then depends on the health-check fallback.
    */
   async function restartNamedBots(
-    personas: readonly CliTeardownPersona[],
+    personas: readonly Persona[],
     exit_timeout: number,
     waitMs: number,
     fatal: (line: string) => void,
     hadRefusedTargets = false,
   ): Promise<void> {
     console.error(CLEAN_RESTART_NAMED_BOTS_LINE)
+    if (personas.some(persona => agentProfileFor(persona.agent).recoversOwnMcpSession)) fatal(NAMED_RESTART_CODEX_FALLBACK_LINE)
     const stateDir = deps.resolveStateDir()
     const server = readServerPid(join(stateDir, 'server.pid'), deps)
     const record = server.kind === SERVER_PID_RUNNING ? readServerPortRecord(serverPortFilePath(stateDir), server.pid, deps) : undefined
@@ -1996,7 +2012,7 @@ export function createCli(deps: CliDeps): CliHandlers {
       const { outcome, launchStartBefore } = teardowns[i]
       return outcome.kind === TEARDOWN_OUTCOME_STOPPED ? [{ persona, outcome, launchStartBefore }] : []
     })
-    const relaunched = await awaitRelaunch(stopped, waitMs)
+    const relaunched = await awaitRelaunch(stopped, waitMs, record.record.port, fatal)
     stopped.forEach(({ persona, outcome }, i) => fatal(cleanRestartRelaunchLineOf(persona, outcome.reason, relaunched[i], waitMs)))
 
     if (failed > 0) {
@@ -2360,6 +2376,7 @@ if (import.meta.main) {
     // clear-latch's one request to 127.0.0.1, with no timeout of its own.
     dialClearLatch: (port, persona) => dialClearLatch(port, persona),
     dialNamedRestart: (port, key) => dialNamedRestart(port, key),
+    dialNamedRelaunch: (port, key) => dialNamedRelaunch(port, key),
     dialAbandonMessage: (port, persona, ts) => dialAbandonMessage(port, persona, ts),
   }
 

@@ -603,6 +603,13 @@ export const BOT_EVIDENCE_FAILURE_REASONS = [
   'source-count-invalid',
   'source-order-invalid',
   'spawn-and-resume-evidence-missing',
+  'stale-tool-prompt:download_attachment',
+  'stale-tool-prompt:edit_message',
+  'stale-tool-prompt:fetch_messages',
+  'stale-tool-prompt:react',
+  'stale-tool-prompt:reply',
+  'stale-tool-prompt:set_channel_delivery',
+  'stale-tool-prompt:unknown',
   'state-not-private',
   'switch-automatic-restart-enabled',
   'switch-input-already-dispatched',
@@ -673,6 +680,7 @@ export function recentReasons(text: string, failedLeg?: string) {
   const active = new Map<string, string>()
   const recent = new Set<string>()
   let unexpected: string | undefined
+  const stale: string[] = []
   for (const line of text.split('\n')) {
     if (!line || line === 'ok') continue
     const tab = line.indexOf('\t')
@@ -684,10 +692,13 @@ export function recentReasons(text: string, failedLeg?: string) {
     if (outcome === 'ok') continue
     const reason = botReasonLiteral(outcome)
     if (!poll && reason.startsWith('unexpected-tool-prompt:')) unexpected ??= reason
+    if (!poll && reason.startsWith('stale-tool-prompt:')) stale.push(reason)
     active.set(poll, reason)
     recent.delete(reason)
     recent.add(reason)
   }
+  // Preserve repeated prompts as separate observations, even after a successful retry.
+  if (stale.length) return { reason: stale[0], recent: [...recent].slice(-5), stale: stale.slice(-512) }
   const reason = unexpected ?? [...active.values()].at(-1) ?? BOT_UNKNOWN_REASON
   // A failed leg can end the script without a more specific exit assertion.
   // Only the shell's closed leg name can supply that fallback.
@@ -855,21 +866,24 @@ function sameRequest(a: any, b: any) {
  * The tools leg also requires the exact operation before clicking. */
 function toolPermissionPrompt(turn: ToolTurn, request: any, previous: readonly any[], stage: 'click' | 'verify') {
   const { phase, item, records, parseAction } = turn
-  const files = phase === 'upload' || phase === 'download'
-  const name = (files ? BOT_SLACK_TOOLS : requestedTools(phase)).find(t => request?.tool_name === `${routerNamespace}__${t}`)
+  const anyRouterTool = phase === 'upload' || phase === 'download' || phase === 'stale'
+  const name = (anyRouterTool ? BOT_SLACK_TOOLS : requestedTools(phase)).find(t => request?.tool_name === `${routerNamespace}__${t}`)
   // AD publishes requested_at to the second. Slack's post time below must
   // also be within the input window at millisecond precision.
   const requestedAt = Date.parse(request?.requested_at)
-  requireEvidence(name && request.request_token && Number.isSafeInteger(request.request_id) && request.request_id > 0
+  // Unknown router operations may only enter the stale Deny path. Normal
+  // Allow clicks still require a name from the reviewed tool catalogue.
+  requireEvidence((name || (phase === 'stale' && isRouterToolRequest(request)))
+    && request.request_token && Number.isSafeInteger(request.request_id) && request.request_id > 0
     && requestedAt >= Math.floor(item.received_at / 1000) * 1000 && request.decision == null && request.hook_alive === true
     && item.channel === 'C0CODEX78' && !previous.some(r => r.request_token === request.request_token
-      || r.request_id === request.request_id || (!files && r.tool_name === request.tool_name)), 'tool-permission-invalid')
+      || r.request_id === request.request_id || (!anyRouterTool && r.tool_name === request.tool_name)), 'tool-permission-invalid')
   let args: any
   try { args = JSON.parse(request.tool_input) } catch { throw new Error('tool-permission-invalid') }
   const posts = records.filter(r => r.event === 'api' && r.method === 'chat.postMessage' && Date.parse(r.ts) >= item.received_at)
   // A file-turn operation can target a different channel and Slack can
   // truncate its preview. Classify the full AD input in unexpectedFilePrompt.
-  if (!files) {
+  if (!anyRouterTool) {
     const own = posts.filter(r => r.label === 'codex78' && r.channel === item.channel && r.thread_ts === undefined
       && r.answer === 'ok' && r.text === 'TOOLS78-FIRST')
     const valid = name === 'edit_message' ? own.length === 1 && !!own[0].response_ts
@@ -883,9 +897,9 @@ function toolPermissionPrompt(turn: ToolTurn, request: any, previous: readonly a
   const prompts = posts.filter(p => p.blocks?.some((b: any) => b.elements?.some((e: any) =>
     parseAction(e.action_id ?? '')?.requestToken === request.request_token)))
   const prompt = prompts[0]
-  // Only the files click can use a truncated preview. Every passing turn
+  // File clicks and stale denials can use a truncated preview. Every passing turn
   // still needs the full expected input in the displayed prompt.
-  const allowPreview = files && stage === 'click'
+  const allowPreview = anyRouterTool && stage === 'click'
   requireEvidence(prompts.length === 1 && prompt.label === 'codex78' && prompt.channel === item.channel
     && prompt.thread_ts === undefined && prompt.answer === 'ok' && prompt.response_ts && Date.parse(prompt.ts) >= requestedAt
     && prompt.blocks.some((b: any) => b.text?.text?.includes(request.tool_name)
@@ -896,9 +910,24 @@ function toolPermissionPrompt(turn: ToolTurn, request: any, previous: readonly a
     return b.type === 'button' && action?.decision === decision && action.instanceId === 'cscb_codex78'
       && action.requestToken === request.request_token
   })
-  const allow = buttonFor('allow')
-  requireEvidence(buttons.length === 2 && allow && buttonFor('deny'), 'permission-action-missing')
-  return { name, prompt, action: { type: 'button', action_id: allow.action_id }, args }
+  const allow = buttonFor('allow'), deny = buttonFor('deny')
+  requireEvidence(buttons.length === 2 && allow && deny, 'permission-action-missing')
+  return { name, prompt, action: { type: 'button', action_id: phase === 'stale' ? deny.action_id : allow.action_id }, args }
+}
+
+/** A late request has no current input window. Its live AD identity and own
+ * top-level permission post still have to match, including both one-shot actions. */
+export function staleToolName(request: any) {
+  return BOT_SLACK_TOOLS.find(t => request.tool_name === `${routerNamespace}__${t}`)
+}
+export function isRouterToolRequest(request: any) {
+  return typeof request?.tool_name === 'string' && request.tool_name.startsWith(`${routerNamespace}__`)
+    && request.tool_name.length > `${routerNamespace}__`.length
+}
+export function staleToolDenial(row: any, request: any, records: readonly any[], parseAction: ParseAction) {
+  const item = { channel: 'C0CODEX78', ts: '', received_at: Date.parse(request.requested_at) }
+  const click = toolPermissionClick({ item, phase: 'stale', records, parseAction }, row, request, [])
+  return { click, reason: botReasonLiteral('stale-tool-prompt:' + (staleToolName(request) ?? 'unknown')) }
 }
 
 export function toolPermissionClick(turn: ToolTurn, row: any, request: any, previous: readonly any[]) {

@@ -594,9 +594,11 @@ interface Overrides {
    */
   dialClearLatch?: CliDeps['dialClearLatch']
   dialNamedRestart?: CliDeps['dialNamedRestart']
+  dialNamedRelaunch?: CliDeps['dialNamedRelaunch']
 }
 
-import { handleNamedRestart, namedRestartNotAcknowledgedLine, NAMED_RESTART_WAIT_MS } from '../src/clean-restart-intent.ts'
+import { handleNamedRestart, handleNamedRelaunch, namedRestartNotAcknowledgedLine, namedRelaunchNotAcknowledgedLine,
+  NAMED_RESTART_WAIT_MS, NAMED_RESTART_CODEX_FALLBACK_LINE } from '../src/clean-restart-intent.ts'
 
 interface Bundle {
   deps: CliDeps
@@ -647,6 +649,7 @@ interface Bundle {
   unlinked: string[]
   /** Each `dialClearLatch` call as `[port, persona]`, in call order, the default's included. */
   dialCalls: Array<[port: number, persona: string]>
+  relaunchCalls: Array<[port: number, key: string]>
   readonly startServerCalled: boolean
 }
 
@@ -692,6 +695,7 @@ function makeDeps(o: Overrides = {}): Bundle {
   const credentialsEnvs: Bundle['credentialsEnvs'] = []
   const unlinked: string[] = []
   const dialCalls: Bundle['dialCalls'] = []
+  const relaunchCalls: Bundle['relaunchCalls'] = []
   let startServerCalled = false
   if (o.serverPid !== undefined) {
     writeFileSync(pidPath, `${o.serverPid}\n`)
@@ -833,6 +837,10 @@ function makeDeps(o: Overrides = {}): Bundle {
     },
     dialAbandonMessage: async () => { throw new Error('precondition: no command in this fixture dials abandon-message') },
     dialNamedRestart: async (port, key) => o.dialNamedRestart ? o.dialNamedRestart(port, key) : { status: 200, body: JSON.stringify({ ok: true, persona: key }) },
+    dialNamedRelaunch: async (port, key) => {
+      relaunchCalls.push([port, key])
+      return o.dialNamedRelaunch ? o.dialNamedRelaunch(port, key) : { status: 200, body: JSON.stringify({ ok: true, persona: key }) }
+    },
     dialClearLatch: async (port, persona) => {
       dialCalls.push([port, persona])
       events.push('dialClearLatch')
@@ -844,7 +852,7 @@ function makeDeps(o: Overrides = {}): Bundle {
   return {
     deps, clock, exitCodes, exitTimes, spawnCalls, daemonSpawns, logOpens, closedFds, logInits, loadPaths,
     getCalls, precheckGetCalls, stateReadCalls, stateReadCallTimes, readPaneCalls, directorCallTimes, statusCalls, pauseCalls, killCalls,
-    serverSignals, events, initClientCalls, initClientGates, configFileLoads, credentialsRuns, credentialsEnvs, unlinked, dialCalls,
+    serverSignals, events, initClientCalls, initClientGates, configFileLoads, credentialsRuns, credentialsEnvs, unlinked, dialCalls, relaunchCalls,
     get startServerCalled() { return startServerCalled },
   }
 }
@@ -2752,6 +2760,7 @@ describe('clean_restart — --server or the named bots', () => {
     expect(b.killCalls).toEqual([])
     expect(b.spawnCalls).toEqual([])
     expect(b.exitCodes).toEqual([1])
+    expect(b.relaunchCalls).toEqual([])
     expect(stderr).toContain(namedRestartNotAcknowledgedLine())
     expect(calls).toBe(failure === 'stale PID' || failure === 'no port' ? 0 : 1)
     if (failure === 'timeout') expect(b.clock.now() - start).toBe(NAMED_RESTART_WAIT_MS)
@@ -2911,6 +2920,7 @@ describe('clean_restart — --server or the named bots', () => {
     await settled(createCli(b.deps).clean_restart(['--server']))
 
     const order = b.events.filter((e) => e.startsWith('spawnSync:') || e.startsWith('pause:'))
+    expect(b.relaunchCalls).toEqual([])
     expect(order[0]).toBe('spawnSync:stop')
     expect(order.at(-1)).toBe('spawnSync:start')
     expect(order.slice(1, -1).sort()).toEqual([`pause:${callerId()}`, `pause:${otherId()}`].sort())
@@ -2945,6 +2955,99 @@ describe('clean_restart — --server or the named bots', () => {
     }
   }
 
+  test('named Codex restart schedules only after teardown and waits for a new AD life with health checks off', async () => {
+    const config = makeMultiPersonaConfig([{ name: CALLER_BOT, agent: CODEX_PROFILE.agent }], root, { health_check_interval: 0 })
+    const log: string[] = [], order: string[] = []
+    let paused = false, scheduled = false
+    const b = bundle({ config, initLogging: redirectTo(log), directorGet: async () => WAITING_ROW,
+      directorPause: async () => {
+        order.push(stderr.includes(NAMED_RESTART_CODEX_FALLBACK_LINE) ? 'warned before pause' : 'missing warning')
+        paused = true
+      },
+      teardownRead: async () => {
+        if (!paused) return WAITING_ROW
+        order.push(scheduled ? 'new life' : 'ended')
+        return scheduled ? NEXT_LIFE_PENDING_ROW : ENDED_ROW
+      },
+      dialNamedRelaunch: async (_port, key) => {
+        const answer = await handleNamedRelaunch(new Request('http://localhost', {
+          method: 'POST', body: JSON.stringify({ persona: key }),
+        }), '127.0.0.1', {
+          getPersonaConfig: () => config, isShuttingDown: () => false,
+          scheduleRestart: target => { order.push('schedule ' + target); scheduled = true },
+        })
+        return { status: answer.status, body: await answer.text() }
+      },
+    })
+    await settled(createCli(b.deps).clean_restart([CALLER_BOT]))
+    expect(order).toEqual(['warned before pause', 'ended', 'schedule ' + personaKey(CALLER_BOT), 'new life'])
+    expect(b.relaunchCalls).toEqual([[23456, personaKey(CALLER_BOT)]])
+    expect(b.exitCodes).toEqual([])
+    for (const lines of [stderr, log]) {
+      expect(lines.filter(line => line === NAMED_RESTART_CODEX_FALLBACK_LINE)).toHaveLength(1)
+      expect(lines).toContain(cleanRestartRelaunchedLine(config.personas[0]!))
+      expect(lines).not.toContain(namedRelaunchNotAcknowledgedLine(config.personas[0]!))
+    }
+    assertNoLeak({ stderr, log })
+  })
+
+  test.each(['refused', 'wrong key', 'not OK', 'malformed', 'failed', 'timeout'] as const)(
+    'post-teardown %s is reported once without retry or leaking the response, later AD evidence still counts', async failure => {
+      const log: string[] = []
+      const late = Promise.withResolvers<{ status: number; body: string }>()
+      const b = bundle({ ...rowsAfterPause(), initLogging: redirectTo(log),
+        dialNamedRelaunch: async () => {
+          if (failure === 'failed') throw new Error(sentinelInMessage('dial'))
+          if (failure === 'timeout') return late.promise
+          if (failure === 'refused' || failure === 'not OK') return {
+            status: failure === 'refused' ? 503 : 200,
+            body: JSON.stringify({ ok: failure === 'refused', persona: personaKey(OTHER_BOT), error: sentinelInMessage('refusal') }),
+          }
+          return { status: 200, body: failure === 'malformed' ? sentinelInMessage('malformed')
+            : JSON.stringify({ ok: true, persona: sentinelInMessage('wrong') }) }
+        },
+      })
+      await settled(createCli(b.deps).clean_restart([OTHER_BOT]))
+      late.resolve({ status: 200, body: JSON.stringify({ ok: true, persona: personaKey(OTHER_BOT) }) })
+      await b.clock.flush()
+      expect(b.relaunchCalls).toEqual([[23456, personaKey(OTHER_BOT)]])
+      expect(b.exitCodes).toEqual([])
+      assertNoLeak({ stderr, log, consoleErrorArgs: errorSpy.mock.calls })
+      for (const lines of [stderr, log]) {
+        expect(lines.filter(line => line === namedRelaunchNotAcknowledgedLine(personaOf(OTHER_BOT)))).toHaveLength(1)
+        expect(lines).not.toContain(namedRestartNotAcknowledgedLine())
+        expect(lines).toContain(cleanRestartRelaunchedLine(personaOf(OTHER_BOT)))
+      }
+    })
+
+  test('parallel relaunch requests share the original AD deadline even when both ACKs time out', async () => {
+    const starts: number[] = []
+    const b = bundle({ ...rowsAfterPause({ [callerId()]: [ENDED_ROW] }),
+      dialNamedRelaunch: () => {
+        starts.push(b.clock.now())
+        return new Promise(() => {})
+      },
+    })
+    // Advance virtual time only once per deadline, including concurrent waits.
+    b.deps.sleep = ms => new Promise(resolve => { b.clock.setTimeout(() => resolve(), ms) })
+    const run = settled(createCli(b.deps).clean_restart([OTHER_BOT, CALLER_BOT]))
+    await b.clock.runNext() // both teardown polls
+    const start = b.clock.now()
+    expect(starts).toEqual([start, start])
+    for (const id of [otherId(), callerId()]) expect(stateReadTimesOf(b, id)).toHaveLength(2)
+    await b.clock.advance(NAMED_RESTART_WAIT_MS)
+    expect(stateReadTimesOf(b, otherId()).at(-1)).toBe(start + NAMED_RESTART_WAIT_MS)
+    const deadline = start + cleanRestartRelaunchWaitMs(twoBots().session_restart_delay)
+    await b.clock.advanceTo(deadline)
+    await run
+    expect(b.exitTimes).toEqual([deadline])
+    expect(b.exitCodes).toEqual([1])
+    expect(b.relaunchCalls).toEqual([[23456, personaKey(OTHER_BOT)], [23456, personaKey(CALLER_BOT)]])
+    expect(stateReadTimesOf(b, callerId()).at(-1)).toBe(deadline)
+    expect(stderr).toContain(cleanRestartRelaunchedLine(personaOf(OTHER_BOT)))
+    expect(stderr).toContain(cleanRestartNotRelaunchedLine(personaOf(CALLER_BOT), deadline - start))
+  })
+
   /** The command's own lines on the terminal (the report, the relaunch lines, the last line), in order; no `[slack]` progress line. */
   const commandLines = (): string[] => stderr.filter((l) => l.startsWith(`${CLI_COMMAND_CLEAN_RESTART}: `))
 
@@ -2961,6 +3064,7 @@ describe('clean_restart — --server or the named bots', () => {
     expect(b.exitCodes).toEqual([1])
     expect(stderr).toEqual([line()])
     expect(log).toEqual([line()])
+    expect(b.relaunchCalls).toEqual([])
     expect(spawned(b)).toEqual([])
     expect(b.daemonSpawns).toEqual([])
     expect(b.serverSignals).toEqual([])
@@ -3037,6 +3141,8 @@ describe('clean_restart — --server or the named bots', () => {
     await settled(createCli(b.deps).clean_restart([CALLER_BOT, personaKey(OPS_NAME), OPS_NAME, CALLER_BOT]))
 
     expectOnePrecheckEach(b, [opsId(), callerId()])
+    expect(b.relaunchCalls).toEqual([[23456, personaKey(OPS_NAME)], [23456, personaKey(CALLER_BOT)]])
+    expect(stderr).not.toContain(NAMED_RESTART_CODEX_FALLBACK_LINE)
     expect([...b.pauseCalls].sort()).toEqual([opsId(), callerId()].sort())
     expect(b.directorCallTimes.filter(([call]) => call.endsWith(`:${otherId()}`))).toEqual([])
     expect(commandLines()).toEqual([cleanRestartRelaunchedLine(OPS_PERSONA), cleanRestartRelaunchedLine(personaOf(CALLER_BOT))])
@@ -3248,8 +3354,13 @@ describe('clean_restart — --server or the named bots', () => {
   test('a named bot the teardown could not stop, beside one it stopped: its failure line, server.log line and startup-errors entry, the other\'s relaunched line, then the last line; exit 1 with no answer check, no not-restarted alert and no start', async () => {
     const error = errCallTimeout('status')
     const rows = rowsAfterPause()
+    let beforeRelaunch: string[] = []
     const b = bundle({
       ...rows,
+      dialNamedRelaunch: async (_port, key) => {
+        beforeRelaunch = commandLines()
+        return { status: 200, body: JSON.stringify({ ok: true, persona: key }) }
+      },
       teardownRead: async (id) => {
         if (id === callerId()) throw error
         return rows.teardownRead!(id)
@@ -3258,8 +3369,10 @@ describe('clean_restart — --server or the named bots', () => {
 
     await settled(createCli(b.deps).clean_restart([CALLER_BOT, OTHER_BOT]))
 
+    expect(b.relaunchCalls).toEqual([[23456, personaKey(OTHER_BOT)]])
     const failed = failedReport(CLI_COMMAND_CLEAN_RESTART, personaOf(CALLER_BOT), error, AD_ERROR_CLASS_UNAVAILABLE)
     const last = teardownNotStoppedLine(CLI_COMMAND_CLEAN_RESTART, 1)
+    expect(beforeRelaunch).toEqual([...failed.lines])
     expect(commandLines()).toEqual([...failed.lines, cleanRestartRelaunchedLine(personaOf(OTHER_BOT)), last])
     expect(stderr.at(-1)).toBe(last)
     expect(serverLogTexts(b.clock.now())).toEqual([...failed.lines])
@@ -7075,6 +7188,7 @@ describe('agent refusal and explicit CLI target selection', () => {
       `${PRECHECK_CALL_GET}:${id}`, `${PRECHECK_CALL_READ_PANE}:${id}`,
       `${PRECHECK_CALL_GET}:${id}`, `pause:${id}`, `status:${id}`, `status:${id}`,
     ])
+    expect(b.relaunchCalls).toEqual([[23456, peer.key]])
     expect(observed).toEqual(['old-waiting', 'pause', 'ended', 'next-launch', 'exit:1'])
     expect(stderr.filter(line => line.startsWith(`${CLI_COMMAND_CLEAN_RESTART}: `))).toEqual([cleanRestartRelaunchedLine(peer)])
     expect(stderr.filter(line => line.includes(refused.refusal.message))).toHaveLength(1)

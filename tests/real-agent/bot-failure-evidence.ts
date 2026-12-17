@@ -1,4 +1,4 @@
-/** Test 78 failure snapshots. Importing performs no I/O or native calls. */
+/** Test 78 failure snapshots and slow-turn diagnostics. Importing performs no I/O or native calls. */
 import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readSync, readdirSync, realpathSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join, relative, resolve } from 'node:path'
 import { BOT_LEGS, BOT_SLACK_TOOLS, recentReasons } from '../integration/fixtures/codex-bot-records.ts'
@@ -100,17 +100,57 @@ function toolSummary(bytes: Buffer, session: string) {
   return { rows: [...calls.values()], incomplete: rollout.incomplete }
 }
 
+type LegWindow = { from: number; until: number; slowOnly: boolean }
+type Tail = {
+  startedAt: number; elapsedMs: number; status: 'complete' | 'aborted' | 'superseded' | 'open'
+  events: { kind: string; afterMs: number }[]
+}
+
+// Even syntactically valid native identifiers and event names may contain
+// secrets. Export only timings and these fixed event kinds. Never copy payloads.
+const EVENT_KINDS = new Set(['task_started', 'task_complete', 'turn_aborted', 'item_started', 'item_completed',
+  'token_count', 'user_message', 'agent_message', 'agent_reasoning', 'mcp_tool_call_begin', 'mcp_tool_call_end',
+  'exec_command_begin', 'exec_command_end', 'stream_error', 'error', 'warning', 'context_compacted'])
+
+function slowTurns(rollout: ReturnType<typeof projectCodexRollout>, window: LegWindow, latest: boolean) {
+  const tails: Tail[] = []
+  let active: { id: string; start: number; events: Tail['events'] } | undefined
+  const finish = (at: number, status: Tail['status']) => {
+    if (!active) return
+    const elapsedMs = at - active.start
+    if (elapsedMs > 60_000 && at > window.from && (status !== 'open' || latest || active.start >= window.from))
+      tails.push({ startedAt: active.start, elapsedMs, status, events: active.events })
+    active = undefined
+  }
+  for (const r of rollout.records) {
+    if (r.type !== 'event_msg' || r.at === undefined || !Number.isSafeInteger(r.at) || r.at < 0 || r.at > window.until) continue
+    if (r.kind === 'task_started') {
+      finish(r.at, 'superseded')
+      if (r.turn) active = { id: r.turn, start: r.at, events: [] }
+    }
+    if (!active || r.at < active.start || (r.turn !== undefined && r.turn !== active.id)) continue
+    active.events.push({ kind: EVENT_KINDS.has(r.kind) ? r.kind : 'unknown', afterMs: r.at - active.start })
+    if (active.events.length > 16) active.events.shift()
+    if (r.kind === 'task_complete' && r.turn === active.id) finish(r.at, 'complete')
+    if (r.kind === 'turn_aborted') finish(r.at, 'aborted')
+  }
+  finish(window.until, 'open')
+  return tails
+}
+
 /** Complete lines only when bounded: never cut a token then try to redact it.
  * No links, credential files, TLS material, native homes or raw transcripts. */
 export async function captureBotFailureEvidence(options: {
   root: string; home: string; directory: string; stateDir: string; shimLog: string
   row: (id: string) => Promise<string>; redact: (text: string) => string
+  leg?: LegWindow
 }, env: NodeJS.ProcessEnv): Promise<{ files: number; bytes: number; incomplete: boolean }> {
   const root = realpathSync(options.root), destination = resolve(options.directory)
   // The caller supplies a new snapshot, never overlays another leg or follows
   // an existing parent alias. A failed snapshot remains available to the scan.
   if (realpathSync(dirname(destination)) !== dirname(destination)) throw new Error('unsafe-evidence-destination')
-  mkdirSync(destination, { mode: 0o700 })
+  const slowOnly = options.leg?.slowOnly
+  if (!slowOnly) mkdirSync(destination, { mode: 0o700 })
   let files = 0, bytes = 0, visited = 0, incomplete = false
   const debug = debugLogRedactor(env)
   const redact = (text: string) => options.redact(scrubDiagnosticText(text.split('\n').map(debug).join('\n'), env))
@@ -167,6 +207,40 @@ export async function captureBotFailureEvidence(options: {
       else keep(name, read(source, log))
     } catch { incomplete = true; keep(name, WITHHELD) }
   }
+  // A leg may span a fresh Conversation. Read each AD-bound session once for
+  // this projection, including the current failed row if observation stopped early.
+  const retainTails = (current?: { session: string; path: string }) => {
+    const window = options.leg
+    if (!window) return
+    const home = join(options.home, '.codex'), tails: Tail[] = []
+    const sessions = new Set<string>()
+    const visit = (binding: any, latest: boolean) => {
+      try {
+        if (binding?.instance !== 'cscb_codex78' || typeof binding.session !== 'string'
+          || typeof binding.path !== 'string' || !binding.path.endsWith('.jsonl') || !underRoot(home)) throw new Error()
+        if (sessions.has(binding.session)) return
+        const rollout = projectCodexRollout(readCodexCapture(home, binding.path), binding.session)
+        sessions.add(binding.session)
+        if (rollout.incomplete) incomplete = true
+        tails.push(...slowTurns(rollout, window, latest))
+      } catch { incomplete = true }
+    }
+    if (current) visit({ ...current, instance: 'cscb_codex78' }, true)
+    try {
+      const saved = JSON.parse(read(join(root, 'codex-bot/bindings.json')))
+      if (!Array.isArray(saved) || saved.length > BOT_FAILURE_MAX_FILES) throw new Error()
+      for (const binding of saved) visit(binding, !current && binding === saved.at(-1))
+    } catch { incomplete = true }
+    if (!tails.length) return
+    if (slowOnly) mkdirSync(destination, { mode: 0o700 })
+    if (tails.length > BOT_FAILURE_SUMMARY_ROWS) incomplete = true
+    tails.sort((a, b) => a.startedAt - b.startedAt)
+    keep('codex-rollout-tail.json', JSON.stringify(tails.slice(-BOT_FAILURE_SUMMARY_ROWS)) + '\n')
+  }
+  if (slowOnly) {
+    retainTails()
+    return { files, bytes, incomplete }
+  }
   // Keep the small projections before bulk evidence. A missing assertion
   // stream (e.g. a shell failure) cannot borrow reasons from a previous leg.
   let reasons = ''
@@ -199,6 +273,7 @@ export async function captureBotFailureEvidence(options: {
         /token|secret|password|credential|authorization|cookie/i.test(key) ? '[credential field withheld]' : item) + '\n')
     } catch { incomplete = true; keep(`ad-${id}.json`, '{"unavailable":true}\n') }
   }
+  retainTails(current)
   summary('codex-tools.json', () => {
     // During the Claude switch the current row belongs to the stub. Use
     // only the last Codex binding previously recorded by the AD observer.
@@ -243,7 +318,10 @@ if (import.meta.main) {
     if (!existsSync('/etc/cscb-ci-image')) throw new Error()
     const { codexContainment, under } = await import('./codex-guards.ts')
     const paths = codexContainment(process.env, realpathSync)
-    const [directory, stateDir, shimLog] = process.argv.slice(2)
+    const [directory, stateDir, shimLog, startUs, endUs, mode] = process.argv.slice(2)
+    const leg = startUs ? { from: Math.floor(Number(startUs) / 1000), until: Math.floor(Number(endUs) / 1000),
+      slowOnly: mode === 'slow-only' } : undefined
+    if (leg && (!Number.isSafeInteger(leg.from) || !Number.isSafeInteger(leg.until) || leg.from > leg.until)) throw new Error()
     if (!directory || !stateDir || !shimLog || !under(paths.root, stateDir) || !under(paths.root, shimLog)) throw new Error()
     const pkg = realpathSync(process.env.CSCB_PKG_DIR ?? '/test-repo/node_modules/claude-slack-channel-bots')
     if (!under('/test-repo/node_modules', pkg)) throw new Error()
@@ -265,7 +343,7 @@ if (import.meta.main) {
         return Buffer.concat(chunks).toString('utf8')
       } finally { clearTimeout(timer) }
     }
-    const result = await captureBotFailureEvidence({ root: paths.root, home: paths.home, directory, stateDir, shimLog, row, redact: redactSlackLogText }, process.env)
+    const result = await captureBotFailureEvidence({ root: paths.root, home: paths.home, directory, stateDir, shimLog, leg, row, redact: redactSlackLogText }, process.env)
     if (result.incomplete) console.error('recorded: codex-bot failure evidence incomplete')
   } catch {
     console.error('recorded: codex-bot failure evidence unavailable'); process.exitCode = 1

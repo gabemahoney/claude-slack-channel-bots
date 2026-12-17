@@ -20,11 +20,37 @@ bot_poll() {
     local BOT_POLL_ID="${BASHPID}-${BOT_POLL_SEQUENCE}"
     wait_until "$@"
 }
-bot_wait() { bot_poll 180 "Codex Bot evidence did not become ready: $1" bot_assert "$@"; }
+# Recheck throughout the wait. A prompt can arrive long after the previous
+# leg timed out. Even a successful recovery must fail the observing leg.
+bot_prompt_progress() {
+    local action
+    action="$(bot_assert "$1")" || return 1
+    case "${action}" in
+        '') return 0 ;;
+        click)
+            drained=1
+            bot_submit_click "${SCENARIO_ROOT}/bot-tool-click.json" || exit "$?"
+            return 1 ;;
+        *) exit 1 ;;
+    esac
+}
+bot_wait() {
+    local drained=0
+    if [[ "$1" == ready && "$#" == 1 && -n "${BOT_CURRENT_LEG:-}" ]]; then
+        bot_poll 180 'Codex Bot evidence did not become ready: ready' bot_prompt_progress ready
+        (( drained == 0 ))
+    else
+        bot_poll 180 "Codex Bot evidence did not become ready: $1" bot_assert "$@"
+    fi
+}
+bot_drain_failure() {
+    local BOT_CURRENT_LEG="$1" drained=0
+    bot_poll 10 'Codex Bot stale prompt cleanup timed out' bot_prompt_progress drain
+}
 bot_ad() { "${HOME}/.config/agent-director/bin/agent-director.real" "$@"; }
 # The lane runner bind-mounts its per-shard artifact directory here. collab1
 # copies that whole tree before report, then hashes/scans/transfers it intact.
-bot_retain_failure() {
+bot_retain_evidence() {
     local name="$1" output=/test-results/test-78-fmk-real-codex-bot.sh.evidence
     case "${name}" in
         delivery-strict|delivery-open|tools|files|relay-allow|relay-deny|question|schedule-interject|reminder|reminder-opt-out|instructions-shared|instructions-own|instructions-agent|restart-server|restart-clean|restart-stop-start|restart-death|mcp-recovery|switch-claude|switch-codex|n3|exit) ;;
@@ -34,9 +60,9 @@ bot_retain_failure() {
     if [[ ! -e "${output}" ]]; then mkdir -m 700 "${output}" || return 1; fi
     [[ ! -e "${output}/${name}" ]] || return 0
     bun "${SCENARIO_FIXTURES}/../../real-agent/bot-failure-evidence.ts" \
-        "${output}/${name}" "${SLACK_STATE_DIR}" "${SCENARIO_AD_SHIM_LOG}"
+        "${output}/${name}" "${SLACK_STATE_DIR}" "${SCENARIO_AD_SHIM_LOG}" "${@:2}"
 }
-bot_failure_exit() { BOT_ABORT_AFTER_LEG="${BOT_FAILED_LEG:-}" bot_retain_failure exit; }
+bot_failure_exit() { BOT_ABORT_AFTER_LEG="${BOT_FAILED_LEG:-}" bot_retain_evidence exit; }
 # Reuse the documented bounded live-row sequence, not a second kill policy.
 real_ad() { bot_ad "$@"; }
 real_instance() { printf 'cscb_%s\n' "$1"; }
@@ -94,7 +120,7 @@ SH
             '{bot_token:$bot,app_token:$app}' | write_file "${creds}" 600
     done
     jq -n --arg root "${SCENARIO_ROOT}" --arg home "${HOME}" --arg model "${CODEX_TEST_MODEL}" --argjson port "${SCENARIO_PORT}" \
-        '{bind:"127.0.0.1",port:$port,channel_mode:"strict",health_check_interval:0,session_restart_delay:0,
+        '{bind:"127.0.0.1",port:$port,channel_mode:"strict",health_check_interval:0,session_restart_delay:1,
           exit_timeout:5,stop_timeout:15,stop_hook_bootstrap:false,resume_enabled:true,
           append_system_prompt_file:($root+"/codex-bot/shared.txt"),
           personas:[{name:"codex78",agent:"codex",model:$model,codex_home:($home+"/.codex"),
@@ -147,7 +173,7 @@ SH
 # Keep errexit active inside each leg, and do not inherit the global EXIT
 # cleanup into the leg's subshell. A failed predicate cannot become PASS.
 bot_leg() {
-    local name="$1" rc
+    local name="$1" rc started="${EPOCHREALTIME/./}" ended
     shift
     set +e
     # CI uses the first line beginning FAIL:. Keep speculative diagnostics
@@ -157,7 +183,15 @@ bot_leg() {
     set -e
     if (( rc != 0 )); then
         BOT_FAILED_LEG="${name}"
-        bot_retain_failure "${name}" || printf 'recorded: codex-bot failure evidence unavailable\n' >&2
+        ( trap - EXIT; bot_drain_failure "${name}" ) 2> >(sed -u 's/^FAIL:/recorded:/' >&2) || :
+        bot_retain_evidence "${name}" "${started}" "${EPOCHREALTIME/./}" || printf 'recorded: codex-bot failure evidence unavailable\n' >&2
+    else
+        ended="${EPOCHREALTIME/./}"
+        # After a failure an outstanding turn can cross the threshold in a
+        # shorter subsequent leg. Only the native window decides what to keep.
+        if (( ended - started > 60000000 )) || [[ -n "${BOT_FAILED_LEG:-}" ]]; then
+            bot_retain_evidence "${name}" "${started}" "${ended}" slow-only || printf 'recorded: codex-bot rollout evidence unavailable\n' >&2
+        fi
     fi
     bot_assert leg "${name}" "${rc}"
 }
@@ -396,18 +430,19 @@ bot_restore_resume() {
         bot_apply '.resume_enabled=true'
     fi
 }
-# Named clean_restart requires automatic restart enabled. Keep this setting
-# confined to the explicit operation, including failures and Agent Switch.
-bot_clean_restart() (
-    trap 'status=$?; trap - EXIT; bot_restore_restart || status=1; exit "${status}"' EXIT
-    bot_apply '.session_restart_delay=1'
-    # The exec helper must replace its own shell, preserving this trap's owner.
+# The scheduler captured delay 1 at startup. Keep exec inside its own shell.
+bot_clean_restart() {
     ( _scenario_cscb_exec clean_restart "${SCENARIO_CLI}" clean_restart codex78 )
-)
-bot_restore_restart() {
-    if ! jq -e '.session_restart_delay == 0' "${SLACK_STATE_DIR}/config.json" > /dev/null; then
-        bot_apply '.session_restart_delay=0'
-    fi
+}
+# Stopped server only. As in Test 19, move the verified prior record aside
+# so the next start reads config.json. Never race the death or switch probes.
+bot_disable_restart() {
+    local config="${SLACK_STATE_DIR}/config.json"
+    configuration_record_matches "${config}" "${config}.last-applied" applied > /dev/null
+    if jq -e '.session_restart_delay == 0' "${config}" > /dev/null; then return 0; fi
+    jq '.session_restart_delay=0' "${config}" > "${BOT_DIR}/config.next"
+    mv "${BOT_DIR}/config.next" "${config}"
+    mv "${config}.last-applied" "${SCENARIO_ROOT}/before-manual-restarts.last-applied"
 }
 bot_seed_conversation() {
     bot_turn 'Remember MEMORY78-COPPER-ORBIT as a conversation-only fact. Reply with exactly STORED78 and nothing else' STORED78
@@ -426,8 +461,12 @@ bot_restart() {
             bot_assert recovery-restarted
             ;;
         clean) bot_clean_restart > "${BOT_DIR}/clean.out" 2>&1 ;;
-        stop-start) stop_server --stop-bots; start_server --live ;;
-        death) real_kill_and_reconcile codex78; start_server --live ;;
+        stop-start) stop_server --stop-bots; bot_disable_restart; start_server --live ;;
+        death)
+            jq -e '.session_restart_delay == 0' "${SLACK_STATE_DIR}/config.json" > /dev/null
+            real_kill_and_reconcile codex78
+            start_server --live
+            ;;
         *) return 1 ;;
     esac
     # Only AD waiting is consulted. In particular, no MCP preflight precedes
@@ -465,6 +504,7 @@ bot_switch() {
     fi
     bot_assert same-row "before-switch-${agent}.json"
     stop_server
+    bot_disable_restart
     start_server --live
     bot_assert same-row "before-switch-${agent}.json"
     bot_assert same-row "peer-switch-${agent}.json" cscb_peer78

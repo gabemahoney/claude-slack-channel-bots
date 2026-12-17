@@ -197,9 +197,39 @@ async function main() {
     } else if (command === 'row') {
       const value = await row(args[1] ?? instance); remember(value); save(args[0], value)
       proof.requireEvidence(value.state === 'waiting', 'ad-not-waiting')
-    } else if (command === 'ready') {
+    } else if (command === 'ready' || command === 'drain') {
       const value = await row(args[0] ?? instance); remember(value)
-      proof.requireEvidence(value.state === 'waiting' && value.labels?.tag_prompt === '1', 'ad-not-ready')
+      if (value.state === 'check_permission' && value.instance_id === instance && value.agent === 'codex'
+        && proof.BOT_LEGS.some(name => name === process.env.BOT_DIAGNOSTIC_LEG)) {
+        // Leave non-router dialogs alone. A lost ACK is never a reason to
+        // repeat a click, even from the next leg or after a failed file turn.
+        const attempts = join(paths.root, 'bot-stale-attempts.jsonl')
+        const seen = new Set(existsSync(attempts) ? lines(attempts) : [])
+        if (existsSync(toolRequests)) for (const r of json(toolRequests)) seen.add(r.request_token)
+        const open = value.permission_requests.filter((r: any) => r.hook_alive === true && r.decision == null
+          && typeof r.request_token === 'string' && !seen.has(r.request_token))
+        const router = open.filter(proof.isRouterToolRequest)
+        if (router.length) {
+          const { parsePermissionActionId } = await permissionActions()
+          const records = slack()
+          // Slack may publish requests out of order. Pick a verifiable post
+          // first, then recheck the full request by token before any denial.
+          const next = router.find((r: any) => {
+            try { proof.staleToolDenial(value, r, records, parsePermissionActionId); return true }
+            catch { return false }
+          })
+          proof.requireEvidence(next, 'permission-destination-invalid')
+          const request = await ad('get-permission', '--request-token', next.request_token)
+          proof.requireEvidence(request.request_token === next.request_token, 'tool-permission-invalid')
+          const { click, reason } = proof.staleToolDenial(value, request, records, parsePermissionActionId)
+          proof.recordBotAssertion(paths.root, process.env.BOT_DIAGNOSTIC_LEG, reason)
+          writeFileSync(join(paths.root, 'bot-tool-click.json'), JSON.stringify(click), { mode: 0o600 })
+          appendFileSync(attempts, JSON.stringify(request.request_token) + '\n', { mode: 0o600 })
+          console.log('click')
+        } else if (command === 'ready') throw new Error('ad-not-ready')
+      } else if (command === 'ready') {
+        proof.requireEvidence(value.state === 'waiting' && value.labels?.tag_prompt === '1', 'ad-not-ready')
+      }
     } else if (command === 'expect-input') {
       const inputs = json(join(dir, 'inputs.json'))
       inputs.push({ key: args[0], channel: args[1], ts: args[2], accepted: args[3] !== 'no', leg: process.env.BOT_DIAGNOSTIC_LEG })
@@ -530,7 +560,8 @@ async function main() {
     if (process.env.BOT_DIAGNOSTIC_POLL) console.error(`recorded: codex-bot poll ${reason}`)
     else console.error(`FAIL: codex-bot ${reason}`)
     process.exitCode = 1
-    proof.recordBotAssertion(paths.root, process.env.BOT_DIAGNOSTIC_LEG, reason, process.env.BOT_DIAGNOSTIC_POLL)
+    // Speculative failure cleanup must not replace the leg's own diagnosis.
+    if (command !== 'drain') proof.recordBotAssertion(paths.root, process.env.BOT_DIAGNOSTIC_LEG, reason, process.env.BOT_DIAGNOSTIC_POLL)
   }
 }
 if (import.meta.main) main().catch(async error => {

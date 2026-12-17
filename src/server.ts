@@ -422,7 +422,7 @@ import {
   serverPortWriteFailedLine,
   writeServerPortRecord,
 } from './clear-latch.ts'
-import { handleNamedRestart, NAMED_RESTART_ROUTE } from './clean-restart-intent.ts'
+import { handleNamedRestart, handleNamedRelaunch, NAMED_RESTART_ROUTE, NAMED_RELAUNCH_ROUTE } from './clean-restart-intent.ts'
 import { handleTestMcpDrop, TEST_MCP_DROP_ROUTE, TEST_MCP_DROP_START_LINE } from './test-mcp-drop.ts'
 import { createCronScheduler, type CronScheduler } from './cron-scheduler.ts'
 import { repointLogging } from './logging.ts'
@@ -4619,6 +4619,17 @@ export async function main(): Promise<void> {
           getPersonaConfig: () => personaConfig,
           isShuttingDown: () => shuttingDown,
           markIntentionallyStopped: markResumeIntentionallyStopped,
+        })
+      }
+
+      if (url.pathname === NAMED_RELAUNCH_ROUTE) {
+        return handleNamedRelaunch(req, server.requestIP(req)?.address, {
+          getPersonaConfig: () => personaConfig,
+          isShuttingDown: () => shuttingDown,
+          scheduleRestart: (key) => {
+            const persona = getAppliedPersona(key)
+            if (persona) scheduleRestart(key, persona.working_directory)
+          },
         })
       }
 

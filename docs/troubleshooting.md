@@ -156,9 +156,11 @@ Covered reconnect handles a missing or never-written current transcript by bring
 
 **`clean_restart` exits 2 with `Usage:`** It needs `--server` (the server and every supported persona) or the names of the bots to restart; a bare `clean_restart` stops nothing. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-clean_restart-exits-2-with-usage).
 
+**A Codex Bot stays down after naming itself in `clean_restart`** Its pause can end the CLI before the relaunch request; expect the next health tick (every 120 s by default) plus the applicable restart delay, with no health-check fallback when disabled. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-codex-bot-stays-down-after-naming-itself-in-clean_restart).
+
 **The server and every bot are down after `clean_restart --server` run from a bot** The command ended with the bot's session before it started the server. Start it from a terminal with `claude-slack-channel-bots start`; from a bot, name only other bots. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-the-server-and-every-bot-are-down-after-clean_restart---server-run-from-a-bot).
 
-**`clean_restart <bot>…` says a bot was `not seen relaunched`** The bot was stopped, and the server relaunches it on its own schedule; its `server.log` lines say when or why not. If `session_restart_delay` was changed from `0` since the server started, the server won't relaunch it: restart the server (`clean_restart --server` from a terminal). [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-clean_restart-bot-says-a-bot-was-not-seen-relaunched).
+**`clean_restart <bot>…` says a bot was `not seen relaunched`** Check any preceding relaunch-acknowledgement warning and its `server.log` lines; scheduling may be uncertain or held. If `session_restart_delay` was changed from `0` since the server started, the server won't relaunch it: restart the server (`clean_restart --server` from a terminal). [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-clean_restart-bot-says-a-bot-was-not-seen-relaunched).
 
 **`stop --stop-bots` exits non-zero with `only the server was stopped`** The installed agent-director is below the client's own minimum, so only the server was stopped. Follow the docs/migration.md section "Switching over to agent-director Phase 1". [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-stop---stop-bots-exits-non-zero-with-only-the-server-was-stopped).
 

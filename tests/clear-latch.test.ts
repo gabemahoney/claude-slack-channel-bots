@@ -963,6 +963,7 @@ async function runClearLatch(args: readonly string[], o: CliRunOptions = {}): Pr
   }
   const deps: CliDeps = {
     dialNamedRestart: async () => { throw new Error('unexpected named restart') },
+    dialNamedRelaunch: async () => { throw new Error('unexpected named relaunch') },
     spawnSync: unused('spawnSync'),
     spawnDaemon: unused('spawnDaemon'),
     openLogAppend: unused('openLogAppend'),

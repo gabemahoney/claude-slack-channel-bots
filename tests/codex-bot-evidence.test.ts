@@ -1,7 +1,7 @@
 /** Synthetic refusal controls, never native acceptance or native execution. */
 import { describe, expect, test } from 'bun:test'
 import { spawnSync } from 'node:child_process'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { CODEX_PROFILE } from '../src/agent-profiles.ts'
@@ -313,7 +313,7 @@ test('conversation identity alone and echoing an old fact into a fresh session c
 // Extract guarded command bodies without importing/executing the observer.
 function observationBranch(command: string, next: string) {
   const text = readFileSync(join(import.meta.dir, 'integration/fixtures/codex-bot-assertions.ts'), 'utf8')
-  const marker = `} else if (command === '${command}') {`
+  const marker = command === 'ready' ? "} else if (command === 'ready' || command === 'drain') {" : `} else if (command === '${command}') {`
   const start = text.indexOf(marker) + marker.length, end = text.indexOf(`} else if (command === '${next}'`, start)
   expect(start).toBeGreaterThan(marker.length); expect(end).toBeGreaterThan(start)
   return new Bun.Transpiler({ loader: 'ts' }).transformSync(text.slice(start, end))
@@ -323,7 +323,7 @@ test('actual ready/fresh observer accepts no-session readiness, then binds first
   const before = { instance_id: instance, agent: 'codex', session_id: 'previous', jsonl_path: '/private/previous', state: 'waiting' }
   let after = { ...before, labels: { tag_prompt: '1' }, session_id: '', jsonl_path: '', transcript_status: 'no_session' }
   let completions: { seq: number; session: string }[] = []
-  const ready = new Function('row', 'remember', 'proof', 'args', `return (async()=>{${observationBranch('ready', 'expect-input')}})()`)
+  const ready = new Function('row', 'remember', 'proof', 'args', `const command = 'ready'; return (async()=>{${observationBranch('ready', 'expect-input')}})()`)
   const fresh = new Function('json', 'join', 'dir', 'args', 'observe', 'target', 'proof', `return (async()=>{${observationBranch('fresh-row', 'transition-mark')}})()`)
   const runFresh = () => fresh(() => before, join, '/private', ['before.json', '1.000001'], async () => ({ value: after, journal: [], result: { completions } }),
     () => ({ seq: 1 }), { verifyFreshConversation })
@@ -401,94 +401,47 @@ test('actual transition observer rejects successful clean_restart no-op despite 
   await invoke(f.after, [prior, ...f.launches])
 })
 
-function restartControl(root: string, omitExecSubshell = false) {
-  const source = readFileSync(join(import.meta.dir, 'integration/lib/codex-bot-scenario.sh'), 'utf8')
-  let clean = source.match(/^bot_clean_restart\(\) \([\s\S]*?^\)/m)![0]
-  const restore = source.match(/^bot_restore_restart\(\) \{[\s\S]*?^\}/m)![0]
-  const shared = readFileSync(join(import.meta.dir, 'integration/lib/scenario.sh'), 'utf8')
-  const exec = shared.match(/^_scenario_cscb_exec\(\) \{[\s\S]*?^\}/m)![0]
-  if (omitExecSubshell) {
-    const mutated = clean.replace('( _scenario_cscb_exec clean_restart "${SCENARIO_CLI}" clean_restart codex78 )',
-      '_scenario_cscb_exec clean_restart "${SCENARIO_CLI}" clean_restart codex78')
-    expect(mutated).not.toBe(clean)
-    clean = mutated
-  }
-  const config = join(root, 'config.json'), applied = join(root, 'applied.json'), calls = join(root, 'calls')
-  // applied.json is the fake apply adapter's durable setting, not a product record.
-  for (const file of [config, applied]) writeFileSync(file, '{"session_restart_delay":0}\n')
-  writeFileSync(calls, '')
-  const cli = join(root, 'inert-cli')
-  writeFileSync(cli, `#!/usr/bin/env bash
-set -euo pipefail
-[[ "$#" == 2 && "$1" == clean_restart && "$2" == codex78 ]]
-jq -e '.session_restart_delay == 1' "$SLACK_STATE_DIR/config.json" "$SLACK_STATE_DIR/applied.json" > /dev/null
-echo invoked >> "$SLACK_STATE_DIR/calls"
+test.each([0, 23])('named restart inherits the startup delay and preserves CLI status %s', status => {
+  const root = mkdtempSync(join(tmpdir(), 'cscb-bot-clean-'))
+  try {
+    const shared = readFileSync(join(import.meta.dir, 'integration/lib/scenario.sh'), 'utf8')
+    const exec = shared.match(/^_scenario_cscb_exec\(\) \{[\s\S]*?^\}/m)![0]
+    const config = join(root, 'config.json'), cli = join(root, 'inert-cli')
+    const prepare = scenarioFunction('bot_prepare')
+    expect(prepare).toContain('health_check_interval:0,session_restart_delay:1')
+    writeFileSync(config, '{"session_restart_delay":1,"resume_enabled":true}\n')
+    writeFileSync(config + '.last-applied', 'original')
+    writeFileSync(cli, `#!/usr/bin/env bash
+[[ "$#" == 2 && "$1" == clean_restart && "$2" == codex78 ]] || exit 34
 echo restarted
 exit "$RESTART_EXIT"
 `, { mode: 0o700 })
-  return {
-    run(status: number) {
-      const child = spawnSync('bash', ['-c', `set -euo pipefail
-${clean}
-${restore}
+    const child = spawnSync('bash', ['-c', `set -euo pipefail
 ${exec}
-bot_apply() {
-    local next
-    next="$(jq -c "$1" "$SLACK_STATE_DIR/config.json")"
-    printf '%s\n' "$next" > "$SLACK_STATE_DIR/config.json"
-    # An unchanged applied setting cannot produce another pending review.
-    if [[ "$next" == "$(jq -c . "$SLACK_STATE_DIR/applied.json")" ]]; then
-        echo unchanged-configuration >&2
-        return 65
-    fi
-    printf '%s\n' "$next" > "$SLACK_STATE_DIR/applied.json"
-    jq -r '"applied=" + (.session_restart_delay | tostring)' "$SLACK_STATE_DIR/applied.json"
+${scenarioFunction('bot_clean_restart')}
+${scenarioFunction('bot_disable_restart')}
+${scenarioFunction('bot_restart')}
+bot_apply() { exit 33; }
+bot_seed_conversation() { :; }; bot_assert() { :; }
+configuration_record_matches() { [[ "$(< "$2")" == original && "$3" == applied ]]; }
+stop_server() { [[ "$1" == --stop-bots ]]; echo stopped; }
+start_server() {
+    [[ "$1" == --live && ! -e "$SLACK_STATE_DIR/config.json.last-applied" ]]
+    jq -e '.session_restart_delay == 0 and .resume_enabled' "$SLACK_STATE_DIR/config.json"
+    exit 0
 }
 bot_clean_restart
-`], { cwd: root, env: hostSafeChildEnv(root, { tools: ['bash', 'jq'], extras: {
-        SLACK_STATE_DIR: root, SCENARIO_CLI: cli, SCENARIO_FMK: '0', RESTART_EXIT: String(status),
-      } }), encoding: 'utf8', timeout: 3000 })
-      assertNoLeak({ stdout: child.stdout, stderr: child.stderr, error: child.error,
-        config: writtenFile(config), applied: writtenFile(applied), calls: writtenFile(calls) })
-      expect(child.error).toBeUndefined()
-      expect(child.signal).toBeNull()
-      return child
-    },
-    settings: () => [config, applied].map(file => JSON.parse(readFileSync(file, 'utf8')).session_restart_delay),
-    calls: () => readFileSync(calls, 'utf8'),
-  }
-}
-
-test.each([0, 23])('named restart preserves CLI status %s and restores applied settings across successive calls', firstStatus => {
-  const root = mkdtempSync(join(tmpdir(), 'cscb-bot-clean-'))
-  try {
-    const control = restartControl(root)
-    // Separate shell calls preserve errexit while sharing the applied state.
-    for (const status of [firstStatus, 0, 0]) {
-      const child = control.run(status)
-      expect(child.status).toBe(status)
-      expect(control.settings()).toEqual([0, 0])
-      expect(child.stdout).toBe('applied=1\nrestarted\napplied=0\n')
-      expect(child.stderr).toBe('')
-    }
-    expect(control.calls()).toBe('invoked\n'.repeat(3))
-  } finally { rmSync(root, { recursive: true, force: true }) }
-})
-
-test.each([0, 23])('removing the exec subshell leaks the applied setting after CLI status %s and blocks the next call', status => {
-  const root = mkdtempSync(join(tmpdir(), 'cscb-bot-clean-mutant-'))
-  try {
-    const control = restartControl(root, true), child = control.run(status)
+bot_clean_restart
+bot_restart stop-start
+`], { cwd: root, env: hostSafeChildEnv(root, { tools: ['bash', 'date', 'jq', 'mv'], extras: {
+      SCENARIO_ROOT: root, BOT_DIR: root, SLACK_STATE_DIR: root, SCENARIO_CLI: cli, SCENARIO_FMK: '0', RESTART_EXIT: String(status),
+    } }), encoding: 'utf8', timeout: 3000 })
+    assertNoLeak({ stdout: child.stdout, stderr: child.stderr, error: child.error, files: writtenFile(root) })
+    expect(child.error).toBeUndefined()
     expect(child.status).toBe(status)
-    expect(control.settings()).toEqual([1, 1])
-    expect(child.stdout).toBe('applied=1\nrestarted\n')
+    expect(child.stdout).toBe(status ? 'restarted\n' : 'restarted\nrestarted\nstopped\ntrue\n')
     expect(child.stderr).toBe('')
-    const next = control.run(0)
-    expect(next.status).toBe(65)
-    expect(next.stderr).toBe('unchanged-configuration\n')
-    expect(next.stdout).toBe('applied=0\n')
-    expect(control.settings()).toEqual([0, 0])
-    expect(control.calls()).toBe('invoked\n')
+    expect(readFileSync(status ? config + '.last-applied' : join(root, 'before-manual-restarts.last-applied'), 'utf8')).toBe('original')
   } finally { rmSync(root, { recursive: true, force: true }) }
 })
 
@@ -654,6 +607,163 @@ function toolTurn(phase: 'exercise' | 'restore' | 'download' | 'upload' = 'exerc
     click: (i = 0) => botProof.toolPermissionClick(turn, row, before[i], before.slice(0, i)),
     verify: () => botProof.verifyToolPermissions(turn, before, after, native, trail) }
 }
+
+describe('stale CSCB prompts at leg boundaries', () => {
+  const observer = new Function('command', 'args', 'row', 'remember', 'proof', 'instance', 'permissionActions', 'ad',
+    'slack', 'join', 'paths', 'toolRequests', 'existsSync', 'lines', 'json', 'writeFileSync', 'appendFileSync', 'process', 'console',
+    `return (async()=>{${observationBranch('ready', 'expect-input')}})()`)
+  test.each(['drain', 'ready'])('%s denies each matching prompt once and journals each reason outside the retry', async command => {
+    const root = mkdtempSync(join(tmpdir(), 'cscb-stale-'))
+    try {
+      const f = toolTurn(), log: string[] = [], reads: string[] = []
+      const requests = join(root, 'tool-requests'), click = join(root, 'bot-tool-click.json')
+      const text = (file: string) => readFileSync(file, 'utf8')
+      const posts = f.records.filter(r => r.event === 'api')
+      let records = posts.slice(0, 1), substitute = false
+      const observe = () => observer(command, [], () => f.row, () => {}, botProof, instance, () => ({ parsePermissionActionId }),
+        (verb: string, flag: string, token: string) => {
+          expect([verb, flag]).toEqual(['get-permission', '--request-token'])
+          reads.push(token)
+          return substitute ? f.before[0] : f.before.find(r => r.request_token === token)
+        }, () => records, join, { root }, requests, existsSync,
+        (path: string) => text(path).trim().split('\n').map(line => JSON.parse(line)),
+        (path: string) => JSON.parse(text(path)), writeFileSync, appendFileSync, { env: { BOT_DIAGNOSTIC_LEG: 'files' } },
+        { log: (s: string) => log.push(s) })
+      // Already attempted by the previous turn, with an uncertain acknowledgment.
+      writeFileSync(requests, JSON.stringify(f.before.slice(0, 1)))
+      await expect(observe()).rejects.toThrow('permission-destination-invalid')
+      records = posts
+      substitute = true
+      await expect(observe()).rejects.toThrow('tool-permission-invalid')
+      substitute = false
+      expect(existsSync(click)).toBe(false)
+      // The earlier post is late. It cannot block a second, already bound prompt.
+      const order = [f.before[2], f.before[1], f.before[3]]
+      records = posts.filter(p => p !== posts[2])
+      for (const request of order) {
+        await observe()
+        records = posts
+        const action = JSON.parse(text(click)).interactive.actions[0]
+        expect(parsePermissionActionId(action.action_id)).toEqual({ decision: 'deny', instanceId: instance, requestToken: request.request_token })
+      }
+      // AD has not yet removed the rows. No replay, even from a later poll.
+      if (command === 'ready') await expect(observe()).rejects.toThrow('ad-not-ready')
+      else await observe()
+      expect(reads.slice(1)).toEqual(order.map(r => r.request_token))
+      expect(log).toEqual(['click', 'click', 'click'])
+      const reasons = text(join(root, 'bot-reasons-files.log'))
+      const expected = ['fetch_messages', 'react', 'set_channel_delivery'].map(n => 'stale-tool-prompt:' + n)
+      expect(reasons.trim().split('\n')).toEqual(expected)
+      expect(botProof.recentReasons(reasons + '1-2\tad-not-ready\n1-2\tok\n').reason).toBe(expected[0])
+      assertNoLeak({ log, reasons })
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  })
+  test.each(['unknown', 'hostile'])('%s router denial closes the request for the next leg without replay or disclosure', async mode => {
+    const root = mkdtempSync(join(tmpdir(), 'cscb-stale-'))
+    try {
+      const f = toolTurn('download'), request = f.before[0], log: string[] = [], reads: string[] = []
+      const name = mode === 'hostile' ? fakeToken(BOT_TOKEN_PREFIX) + LEAK_SENTINEL + '\nunsafe' : 'future_tool'
+      request.tool_name = 'mcp__slack_channel_router__' + name
+      f.row.permission_requests[0].tool_name = request.tool_name
+      f.records[0].blocks = buildPermissionBlocks(request.tool_name, JSON.parse(request.tool_input), instance, request.request_token)
+      const text = (file: string) => readFileSync(file, 'utf8')
+      const clickPath = join(root, 'bot-tool-click.json')
+      const observe = (command: string, leg: string) => observer(command, [], () => f.row, () => {}, botProof, instance,
+        () => ({ parsePermissionActionId }), (verb: string, flag: string, token: string) => {
+          expect([verb, flag, token]).toEqual(['get-permission', '--request-token', request.request_token])
+          reads.push(token); return request
+        }, () => f.records, join, { root }, join(root, 'tool-requests'), existsSync,
+        (path: string) => text(path).trim().split('\n').map(line => JSON.parse(line)),
+        (path: string) => JSON.parse(text(path)), writeFileSync, appendFileSync,
+        { env: { BOT_DIAGNOSTIC_LEG: leg } }, { log: (s: string) => log.push(s) })
+      // A bound unknown name is eligible only for Deny, never a file Allow.
+      expect(f.click).toThrow('tool-permission-invalid')
+      await observe('ready', 'files')
+      const click = JSON.parse(text(clickPath))
+      expect(click.interactive.actions).toEqual([{ type: 'button',
+        action_id: encodePermissionActionId('deny', instance, request.request_token) }])
+      expect(click.interactive.message.ts).toBe(f.records[0].response_ts)
+      expect(click.label).toBe('codex78')
+      // An uncertain ACK with the same request still open cannot cause replay,
+      // including during cleanup or the following leg's real readiness check.
+      await observe('drain', 'files')
+      await expect(observe('ready', 'n3')).rejects.toThrow('ad-not-ready')
+      expect(log).toEqual(['click'])
+      expect(reads).toEqual([request.request_token])
+      // The inert AD fixture closes the exact denied request, then publishes
+      // waiting. Both the old leg and the next leg now call actual readiness.
+      request.decision = 'deny'; request.hook_alive = false
+      Object.assign(f.row.permission_requests[0], request)
+      f.row.state = 'waiting'
+      Object.assign(f.row, { labels: { tag_prompt: '1' } })
+      await observe('ready', 'files')
+      await observe('ready', 'n3')
+      const reasons = text(join(root, 'bot-reasons-files.log'))
+      expect(reasons).toBe('stale-tool-prompt:unknown\n')
+      expect(botProof.recentReasons(reasons + '1-2\tok\n').reason).toBe('stale-tool-prompt:unknown')
+      expect(existsSync(join(root, 'bot-reasons-n3.log'))).toBe(false)
+      expect(log).toEqual(['click'])
+      expect(reads).toEqual([request.request_token])
+      assertNoLeak({ log, click, reasons })
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  })
+  test.each(['known', 'unknown'].flatMap(name =>
+    ['peer', 'mismatched', 'closed', 'decided', 'wrong-channel', 'wrong-deny', 'shell'].map(mode => [name, mode])))('refuses %s %s without an action', (name, mode) => {
+    const f = toolTurn('download'), open = f.row.permission_requests[0]
+    if (name === 'unknown') {
+      open.tool_name = f.before[0].tool_name = 'mcp__slack_channel_router__future_tool'
+      f.records[0].blocks = buildPermissionBlocks(open.tool_name, JSON.parse(open.tool_input), instance, open.request_token)
+    }
+    if (mode === 'peer') f.row.instance_id = 'cscb_peer78'
+    if (mode === 'mismatched') open.request_id++
+    if (mode === 'closed') open.hook_alive = false
+    if (mode === 'decided') open.decision = 'allow'
+    if (mode === 'wrong-channel') f.records[0].channel = 'C0OTHER'
+    if (mode === 'wrong-deny') f.records[0].blocks[1].elements[1].action_id = encodePermissionActionId('deny', 'cscb_peer78', open.request_token)
+    if (mode === 'shell') open.tool_name = f.before[0].tool_name = 'exec_command'
+    expect(() => botProof.staleToolDenial(f.row, f.before[0], f.records, parsePermissionActionId)).toThrow()
+  })
+  test.each(['late', 'on-failure', 'ack-lost', 'refused'])('%s fails the affected leg and checks readiness again in the next leg', mode => {
+    const root = mkdtempSync(join(tmpdir(), 'cscb-drain-'))
+    try {
+      const child = spawnSync('bash', ['-c', `set -euo pipefail
+${['bot_leg', 'bot_poll', 'bot_wait', 'bot_prompt_progress', 'bot_drain_failure'].map(scenarioFunction).join('\n')}
+BOT_POLL_SEQUENCE=0 SCENARIO_ROOT="$HOME" mode="$1"
+wait_until() { shift 2; "$@" || "$@" || "$@" || exit 55; }
+bot_assert() {
+    case "$1" in
+        leg) echo "leg $2 $3" ;;
+        ready)
+            if [[ "$BOT_CURRENT_LEG" == n3 ]]; then
+                echo 'ready n3' >&2
+                [[ -e "$HOME/click" ]] || return 1
+                return 0
+            fi
+            if [[ ! -e "$HOME/poll" ]]; then : > "$HOME/poll"; return 1; fi
+            if [[ "$mode" == refused ]]; then echo refused; elif [[ ! -e "$HOME/click" ]]; then echo click; fi ;;
+        drain) if [[ "$mode" == on-failure && ! -e "$HOME/click" ]]; then echo click; fi ;;
+    esac
+}
+bot_submit_click() {
+    [[ ! -e "$HOME/click" && "$1" == "$HOME/bot-tool-click.json" ]] || exit 32
+    : > "$HOME/click"
+    echo "click $BOT_CURRENT_LEG"
+    [[ "$mode" != ack-lost ]] || return 29
+}
+bot_retain_evidence() { [[ "$#" == 4 ]] || echo "retained $1"; }
+first() { if [[ "$mode" == on-failure ]]; then return 17; fi; bot_wait ready; echo should-not-pass; }
+bot_leg files first
+bot_leg n3 bot_wait ready
+`, 'drain', mode], { env: hostSafeChildEnv(root, { tools: ['bash', 'sed'] }), encoding: 'utf8', timeout: 3000 })
+      expect(child.status).toBe(0)
+      const rc = mode === 'on-failure' ? 17 : mode === 'ack-lost' ? 29 : 1
+      expect(child.stdout).toBe((mode === 'refused' ? '' : 'click files\n') + `retained files\nleg files ${rc}\n`
+        + (mode === 'refused' ? 'retained n3\nleg n3 55\n' : 'leg n3 0\n'))
+      expect(child.stderr).toBe('ready n3\n'.repeat(mode === 'refused' ? 3 : 1))
+      assertNoLeak([child.stdout, child.stderr])
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  })
+})
 
 describe('tools leg permission relay', () => {
   test('files requires one exact download_attachment Allow, with AD delivery and complete Slack accounting', () => {
@@ -898,7 +1008,7 @@ test('leg runner preserves failure and continues independent legs', () => {
   try {
     const source = readFileSync(join(import.meta.dir, 'integration/lib/codex-bot-scenario.sh'), 'utf8')
     const leg = source.match(/^bot_leg\(\) \{[\s\S]*?^\}/m)![0]
-    const child = spawnSync('bash', ['-c', `set -euo pipefail\n${leg}\nbot_assert() { printf '%s %s\\n' "$2" "$3"; }\nbot_retain_failure() { printf 'retained %s\\n' "$1"; }\nfirst() { false; echo FALSE_PASS; }\nsecond() { :; }\nbot_leg first first\nbot_leg second second\n`], {
+    const child = spawnSync('bash', ['-c', `set -euo pipefail\n${leg}\nbot_drain_failure() { :; }\nbot_assert() { printf '%s %s\\n' "$2" "$3"; }\nbot_retain_evidence() { [[ "$#" == 4 ]] || printf 'retained %s\\n' "$1"; }\nfirst() { false; echo FALSE_PASS; }\nsecond() { :; }\nbot_leg first first\nbot_leg second second\n`], {
       env: hostSafeChildEnv(root, { tools: ['bash', 'sed'] }), encoding: 'utf8', timeout: 3000,
     })
     assertNoLeak({ stdout: child.stdout, stderr: child.stderr })
@@ -1123,7 +1233,7 @@ test.each(['claude', 'codex'])('PM-V2-2 actual switch carries accepted undeliver
 ${scenarioFunction('bot_switch')}
 BOT_DIR="$1"; SCENARIO_ROOT="$1"; BOT_CHANNEL=C0CODEX78; BOT_ID=cscb_codex78; BOT_TS=1.000001
 bot_assert() { echo "assert $*"; }; bot_wait() { echo "wait $*"; }; bot_apply() { echo apply; }
-stop_server() { echo stop; }; start_server() { echo start; }; bot_clean_restart() { echo launch; }
+stop_server() { echo stop; }; start_server() { echo start; }; bot_disable_restart() { :; }; bot_clean_restart() { echo launch; }
 bot_pause_for_switch() { echo paused; }; bot_push() { echo queued; }; bot_peer() { echo peer; }
 bot_turn() { echo post-launch-input; }; shared_stub_notice_setup() { :; }
 bot_switch "$2"

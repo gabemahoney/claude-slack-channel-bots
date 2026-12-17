@@ -115,7 +115,7 @@ Replace the channel ID and paths with your own. [Configuration](docs/configurati
 | `claude-slack-channel-bots stop` | Stops the server. The bots keep running and are picked up by the next start. |
 | `claude-slack-channel-bots stop --stop-bots` | Stops the server, then all configured bots, including refused ones, keeping their conversations for the next start. |
 | `claude-slack-channel-bots clean_restart --server` | Restarts the server and supported bots. Conversations resume unless a [confirmed next-launch change](docs/reload.md#when-next-launch-and-server-wide-changes-take-effect) starts a persona fresh. Run it from a terminal, not from a bot. |
-| `claude-slack-channel-bots clean_restart <bot> [<bot>…]` | Restarts supported named bots; the running server relaunches them. Naming the bot you run it from takes that bot down too, and the command with it; the server relaunches it. |
+| `claude-slack-channel-bots clean_restart <bot> [<bot>…]` | Restarts supported named bots; the running server relaunches them. Naming the Bot you run it from can end the command during pause; Codex then needs the [health-check fallback](skills/debug-slack-channel-bots/SKILL.md#clean_restart-bot-the-named-bots). |
 | `claude-slack-channel-bots credentials <persona>` | Writes one persona's credentials file from your terminal. |
 | `claude-slack-channel-bots clear-latch <persona>` | Ends one persona's hold once a human has fixed its cause. |
 

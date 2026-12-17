@@ -2735,7 +2735,11 @@ Both file turns watch for approvals while waiting for the reply. Each live CSCB 
 
 Upload expects no prompts. Download requires exactly one `download_attachment` prompt for the seeded channel and message. Any other eligible request gets one Allow and fails the leg with `unexpected-tool-prompt:<tool>`.
 
-A first download for the wrong message or a repeat with a fresh token therefore gets one Allow and fails with `unexpected-tool-prompt:download_attachment`. The harness never retries a submitted click. It refuses foreign, stale and non-router prompts.
+A first download for the wrong message or a repeat with a fresh token therefore gets one Allow and fails with `unexpected-tool-prompt:download_attachment`. The harness never retries a submitted click.
+
+After a leg fails and on every poll for Bot readiness within a leg, the harness checks for late CSCB prompts. It clicks Deny once per outstanding request only when AD reports the live, undecided Codex request and its token, Bot, channel and buttons match the top-level Slack post. The check also runs while waiting for a late post to appear. It leaves foreign, closed and non-router dialogs alone.
+
+Each denial records `stale-tool-prompt:<tool>` and fails the observing leg, even if the Bot then becomes ready. The tool suffix is one of `reply`, `react`, `edit_message`, `fetch_messages`, `download_attachment` and `set_channel_delivery`. An unrecognized router tool gets the same bound one-shot Deny and fails with `stale-tool-prompt:unknown`, without disclosing its name in diagnostics. Unknown names never qualify for an Allow. A lost acknowledgment never triggers another click.
 
 Missing, extra or mismatched prompts and clicks fail. Only verified prompts enter the expected Slack output count. The separate shell Allow and Deny legs retain their command and effect checks.
 
@@ -2743,11 +2747,13 @@ The Operator signatures occur beyond byte 16,384 in UTF-8 and never in workload 
 
 The own-instructions leg checks fresh-Conversation identity only after the first real instruction input, exact receipt, completed native turn and expected instruction-derived reply. Readiness may lack a session; the completed input must belong to the newly published AD session, never the old or another Bot's session. Its temporary `resume_enabled=false` setting is restored on success or failure, preserving a failed leg and failing on restoration failure.
 
-Within `instructions-agent`, the original Agent-file turn establishes the Conversation before the gate makes file-only edits to source-only signatures in both `AGENTS.md` and the selected own Operator file; these edits create no configuration review. Instruction loading is established by explicit, verified launches: a cold resume of that same Conversation must use the edited Agent-file signature and the original Operator signature, then a fresh Conversation must use the edited Operator signature. Actual `resume_enabled` and `session_restart_delay` configuration changes retain production review/apply, and the resume-setting restoration covers failures in this extended leg.
+Within `instructions-agent`, the original Agent-file turn establishes the Conversation before the gate makes file-only edits to source-only signatures in both `AGENTS.md` and the selected own Operator file; these edits create no configuration review. Instruction loading is established by explicit, verified launches: a cold resume of that same Conversation must use the edited Agent-file signature and the original Operator signature, then a fresh Conversation must use the edited Operator signature. Changes to `resume_enabled` go through production review and apply. The leg restores that setting even on failure.
 
 Each restart saves its own AD row, observation time and exact selector-log prefix. Clean restart, stop/start and session death require a changed AD `started_at` within that transition, the same native session/path and exactly one matching own-session resume before the first native take-in; an earlier leg's resume cannot qualify. Server-only restart requires the unchanged native launch and no selector invocation in that interval.
 
-Named `clean_restart`, including the instruction-edit cold resume, temporarily enables `session_restart_delay` for the explicit operation, then restores zero on success or failure. Restoration preserves command failures and fails the leg if it cannot restore the setting; it does not enable reconnect before the server-only recovery input.
+Test 78 starts the server with `session_restart_delay: 1` and `health_check_interval: 0`. Both named `clean_restart` calls use that startup delay. A live edit would take effect only at the next server start. After teardown, the CLI requests `POST /named-restart/relaunch` and checks AD for the new launch. An acknowledgment alone cannot pass the leg. Server-only recovery still requires the same native launch and first input before MCP initialization.
+
+With the server stopped in `restart-stop-start`, the harness verifies and saves the previous applied record and sets the next startup delay to zero. Session death, both Agent Switch legs and final shutdown run with automatic restart disabled.
 
 Agent Switch separates old-life preservation from queued-restart proof. After the first restart, AD must confirm the paused old launch's same-life `ended` row with automatic restart disabled before the accepted, undispatched input is checkpointed. The second server restart lets production startup launch the selected Agent and deliver that waiting input.
 
@@ -2791,13 +2797,16 @@ cleanup failure retains `exit/` before scratch deletion. Each snapshot contains
 `ad-cscb_codex78.json`, `ad-cscb_peer78.json`, `agent-director-shim.log` and
 its `.send-exits` file when present.
 
-Three additional files share the same snapshot budget.
+These summaries share the same snapshot budget. A passing leg with a turn longer than 60 seconds retains only `codex-rollout-tail.json` under its leg directory. A long leg made up of short turns produces no tail. Timing alone does not change the verdict.
 
 | File | Fields | Limits |
 |---|---|---|
-| `reasons.json` | `reason` gives priority to the first unexpected file prompt, then the most recent unresolved failure, then `evidence-unavailable-or-rejected`. See the exit fallback below. `recent` lists distinct catalogue reasons in order of last occurrence, oldest first. | Up to five recent reasons, including recovered failures. |
+| `reasons.json` | `reason` gives priority to the first stale prompt, then the first unexpected file prompt, then the latest unresolved failure. The default is `evidence-unavailable-or-rejected`. The optional `stale` array preserves repeated prompt reasons in order. | Five most recent distinct reasons in `recent`, including recovered failures, and up to 512 stale observations. |
+| `codex-rollout-tail.json` | For each turn over 60 seconds, `startedAt` (epoch ms), `elapsedMs`, `status` (`complete`, `aborted`, `superseded` or `open`) and `events` with reviewed `kind` and `afterMs` since turn start. | Latest 512 slow turns, last 16 complete `event_msg` records per turn. Other kinds become `unknown`. |
 | `slack-api.json` | Fake Slack `record.jsonl` API responses with `method`, `channel`, `thread_ts`, `result` (`ok` or `error`) and `textBytes` (UTF-8 byte count or null). | Latest 512 rows. Unknown methods become `unknown`. Only scenario channels and valid thread timestamps survive. |
 | `codex-tools.json` | Reviewed `tool` name or `unknown`, `approval` (`allow`, `deny` or `unknown`) and `outcome` (`ok`, `error`, `missing` or `unknown`). | Latest 512 calls from one rollout. Call IDs join results in memory only. Success alone does not prove approval. |
+
+The tail uses AD-bound Codex sessions observed during the scenario, including both Conversations when a leg starts fresh. It measures each `task_started` through completion, abort, the next turn or the snapshot time for a still-open turn. A gap after the last event shows how long the rollout was silent. The tail omits raw identifiers, paths, messages, arguments and results. Unsafe or unowned rollouts are skipped.
 
 Each wait has a private ID shared by its retries. Only a successful retry
 of that wait clears its failure, so a successful download leaves a failed
