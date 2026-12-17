@@ -35,6 +35,8 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
 
 ### Fixed
 
+- Reconnect now retries after the per-persona agent-director call budget clears, including Typed input, covered resume and a fresh replacement launch. A locally blocked call produces no false refusal or unconfirmed-recovery notice, and an accepted covered pause is kept for the resume retry (b.tz7).
+
 - Typed delivery now reports `relay-fallen-back` or `relay-held` when agent-director refuses input behind a permission request, with a delivery-specific log instead of a misleading reconnect diagnostic. Messages stay queued with the existing retry backoff. Fallen-back permission notices direct a human to inspect and answer or record the answer through agent-director; answering outside agent-director alone can leave delivery held.
 
   See [Delivery stuck](docs/troubleshooting.md#delivery-stuck) and [permission recovery](skills/debug-slack-channel-bots/SKILL.md#agent-director-permission-recovery) (b.x8y).

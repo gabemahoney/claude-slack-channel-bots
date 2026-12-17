@@ -11,6 +11,9 @@
  * - Module mode takes `modulePath`, `call` and JSON `input`. Script mode takes
  *   `scriptPath` and optional `args`, executes it as the real Bun entry, and
  *   observes the same child's home through a scratch preload under `home`.
+ *   Test mode takes `testPath` and a literal `testName`, runs only that case
+ *   under this checkout's guarded root cwd, and uses SIGKILL at its timeout.
+ *   Script/test mode observes the same child's home through a scratch preload.
  *   The preload directory is removed on success, refusal or abnormal exit.
  * - The child env is a direct `hostSafeChildEnv` call (host-safe-env.ts):
  *   HOME is the fake home, PATH holds only checked `pathDirs` and directories of
@@ -34,8 +37,10 @@
 
 import { spawnSync } from 'node:child_process'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
 import { hostSafeChildEnv, isRealHome } from './host-safe-env.ts'
+import { assertNoLeak } from './credentials.ts'
 
 /** Default bound on one child run. */
 export const FAKE_HOME_SUBPROCESS_TIMEOUT_MS = 30_000
@@ -58,6 +63,8 @@ interface FakeHomeModuleOptions {
   input: unknown
   scriptPath?: never
   args?: never
+  testPath?: never
+  testName?: never
 }
 
 interface FakeHomeScriptOptions {
@@ -68,9 +75,22 @@ interface FakeHomeScriptOptions {
   modulePath?: never
   call?: never
   input?: never
+  testPath?: never
+  testName?: never
 }
 
-export type FakeHomeRunOptions = (FakeHomeModuleOptions | FakeHomeScriptOptions) & {
+interface FakeHomeTestOptions {
+  /** One explicit test file and one literal full test name, selected exactly. */
+  testPath: string
+  testName: string
+  modulePath?: never
+  call?: never
+  input?: never
+  scriptPath?: never
+  args?: never
+}
+
+export type FakeHomeRunOptions = (FakeHomeModuleOptions | FakeHomeScriptOptions | FakeHomeTestOptions) & {
   /** Launch-time HOME for the child: the test's own temp dir. */
   home: string
   /**
@@ -90,7 +110,7 @@ export type FakeHomeRunOptions = (FakeHomeModuleOptions | FakeHomeScriptOptions)
   timeoutMs?: number
   /** Run Bun with --no-install, as the cscb-ci image's fixtures do. */
   noInstall?: boolean
-  /** Child working directory; defaults to the caller's. */
+  /** Module/script working directory; test mode requires the guarded repo root. */
   cwd?: string
 }
 
@@ -109,6 +129,11 @@ export function runInFakeHome(opts: FakeHomeRunOptions): FakeHomeRunResult {
     throw new Error('runInFakeHome: home must be a temp dir, not the real home dir')
   }
   const timeoutMs = opts.timeoutMs ?? FAKE_HOME_SUBPROCESS_TIMEOUT_MS
+  // Test children always load this checkout's bunfig host-safety guard first.
+  const testCwd = resolve(import.meta.dir, '../..')
+  if (opts.testPath !== undefined && opts.cwd !== undefined && resolve(opts.cwd) !== testCwd) {
+    throw new Error('runInFakeHome: bun-test mode requires the guarded repository cwd')
+  }
   const observeHome = `
     const { homedir } = require('node:os');
     process.stdout.write('HOMEDIR::' + homedir() + '\\n');
@@ -118,11 +143,13 @@ export function runInFakeHome(opts: FakeHomeRunOptions): FakeHomeRunResult {
   let preloadDir: string | undefined
   try {
     let args: string[]
-    if (opts.scriptPath !== undefined) {
+    if (opts.scriptPath !== undefined || opts.testPath !== undefined) {
       preloadDir = mkdtempSync(join(opts.home, '.fake-home-preload-'))
       const preload = join(preloadDir, 'observe-home.cjs')
       writeFileSync(preload, observeHome)
-      args = ['--preload', preload, opts.scriptPath, ...(opts.args ?? [])]
+      args = opts.testPath !== undefined
+        ? ['test', '--preload', preload, resolve(opts.testPath), '-t', `^${opts.testName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`]
+        : ['--preload', preload, opts.scriptPath!, ...(opts.args ?? [])]
     } else {
       args = ['-e', `${observeHome}
     const input = JSON.parse(process.env.FAKE_HOME_INPUT_JSON);
@@ -131,18 +158,19 @@ export function runInFakeHome(opts: FakeHomeRunOptions): FakeHomeRunResult {
   `]
     }
     const res = spawnSync(process.execPath, opts.noInstall ? ['--no-install', ...args] : args, {
-      cwd: opts.cwd,
+      cwd: opts.testPath === undefined ? opts.cwd : testCwd,
       env: hostSafeChildEnv(opts.home, {
         tools: opts.tools ?? FAKE_HOME_CHILD_TOOLS,
         pathDirs: opts.pathDirs,
         extras: {
           ...opts.env,
           ...(opts.stateDir === undefined ? {} : { SLACK_STATE_DIR: opts.stateDir }),
-          ...(opts.scriptPath === undefined ? { FAKE_HOME_INPUT_JSON: JSON.stringify(opts.input) } : {}),
+          ...(opts.modulePath === undefined ? {} : { FAKE_HOME_INPUT_JSON: JSON.stringify(opts.input) }),
         },
       }),
       encoding: 'utf-8',
       timeout: timeoutMs,
+      killSignal: opts.testPath === undefined ? 'SIGTERM' : 'SIGKILL',
     })
     const stdout = res.stdout ?? ''
     const stderr = res.stderr ?? ''
@@ -160,4 +188,37 @@ export function runInFakeHome(opts: FakeHomeRunOptions): FakeHomeRunResult {
   } finally {
     if (preloadDir !== undefined) rmSync(preloadDir, { recursive: true, force: true })
   }
+}
+
+/** Run one registered test body in a bounded child, including its cleanup.
+ * Usage inside test/test.each: await runInFakeHomeTestCase({ testPath:
+ * import.meta.path, name: fullTestName, timeoutMs: 5000 }, async () => { ... }).
+ * Give the outer test a timeout above timeoutMs (normally another 2000 ms).
+ * The body must return only after its finally/cleanup has finished.
+ */
+export async function runInFakeHomeTestCase(
+  options: { testPath: string; name: string; timeoutMs: number },
+  body: () => Promise<void>,
+): Promise<void> {
+  const identity = JSON.stringify([resolve(options.testPath), options.name])
+  const completion = `FAKE_HOME_TEST_COMPLETED::${identity}`
+  if (process.env['FAKE_HOME_TEST_CASE'] === identity) {
+    await body()
+    process.stdout.write(`${completion}\n`)
+    return
+  }
+  const home = mkdtempSync(join(tmpdir(), 'fake-home-test-'))
+  try {
+    const result = runInFakeHome({ home, testPath: options.testPath, testName: options.name,
+      timeoutMs: options.timeoutMs, tools: [], stateDir: join(home, 'state'),
+      env: { TMPDIR: home, FAKE_HOME_TEST_CASE: identity, BUN_RUNTIME_TRANSPILER_CACHE_PATH: '0' },
+    })
+    if (result.observedHomedir !== home) throw new Error('runInFakeHomeTestCase: child did not observe its fake home')
+    assertNoLeak(result)
+    if (result.status !== 0) throw new Error(`runInFakeHomeTestCase: child exited ${result.status}\n${result.stderr}\n${result.payloadStdout}`)
+    if (!result.payloadStdout.split('\n').includes(completion)) throw new Error('runInFakeHomeTestCase: selected case did not complete')
+  } catch (error) {
+    assertNoLeak(error)
+    throw error
+  } finally { rmSync(home, { recursive: true, force: true }) }
 }

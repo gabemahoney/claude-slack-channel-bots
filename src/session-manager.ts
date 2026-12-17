@@ -423,6 +423,7 @@ import { ENTER_DELAY_MS, TYPED_RECONNECT_CONFIRM_MS, TYPED_RECONNECT_POLL_MS } f
 import { REPLY_TOOL_PREALLOWED_LABEL } from './reply-reminder.ts'
 import type { DeliveryLifecycle, ReconnectInput } from './delivery-lifecycle.ts'
 import { deliveryTextWasRefused } from './delivery-engine.ts'
+import { DeliveryBudgetWait } from './delivery-call-budget.ts'
 import { createCoveredReconnect, isCoveredRow, buildCoveredRestartNotice, buildCoveredRecoveryUnconfirmedNotice } from './covered-delivery.ts'
 import type { CoveredReconnectRefusals } from './covered-reconnect-refusals.ts'
 import { decideGate, createDeliveryPolicyState, type DeliveryReading } from './delivery-policy.ts'
@@ -2833,9 +2834,10 @@ export interface OwnRowReadSite {
  *
  * [slack] <site>: <what> for <ref>: the get settled after its caller stopped — not acted on: no latch, clear or episode end
  *
- * Never throws.
+ * Cancellation catches can recheck silently after qualification already
+ * reported the stopped caller. Never throws.
  */
-function ownRowActGoes(key: string, at: OwnRowReadSite): boolean {
+function ownRowActGoes(key: string, at: OwnRowReadSite, reportStopped = true): boolean {
   if (at.readOwnership && !at.readOwnership.current()) return false
   if (!personaEligibleNow(key) || !ownRowRetryReadGoes(key)) return false
   if (at.actGoes === undefined) return true
@@ -2845,7 +2847,7 @@ function ownRowActGoes(key: string, at: OwnRowReadSite): boolean {
   } catch {
     goes = false
   }
-  if (!goes) {
+  if (!goes && reportStopped) {
     console.error(`${ownRowReadHead(key, at)}: the get settled after its caller stopped — not acted on: no latch, clear or episode end`)
   }
   return goes
@@ -2988,6 +2990,7 @@ export function setDeliveryLifecycle(value: DeliveryLifecycle | undefined): void
 
 /** Delivery reads retain row/pane classification without opening a recovery episode. */
 export async function handleDeliveryReadError(key: string, error: unknown, verb: 'get' | 'read-pane'): Promise<void> {
+  if (error instanceof DeliveryBudgetWait || error instanceof OwnRowSettleCancelled) throw error
   if (isInvalidFlagsError(error)) { await classifyWithInvalidFlagsRecheck(error); return }
   const at = { site: 'delivery engine', what: verb }
   if (verb === 'get') { applyOwnRowStatusStep(key, { thrown: error }, at); return }
@@ -3016,6 +3019,7 @@ export function applyDeliveryOwnRowRead(key: string, row: GetResult, observation
 /** Diagnose known delivery holds; other errors retain reconnect handling without
  * treating a possibly pending row as a dead session. The engine deduplicates holds. */
 export async function handleDeliveryKeyError(key: string, error: unknown, row: GetResult): Promise<void> {
+  if (error instanceof DeliveryBudgetWait || error instanceof OwnRowSettleCancelled) throw error
   const hold = deliveryPermissionHoldOf(error)
   if (hold) {
     if (ownRowRetryReadGoes(key) && personaEligibleNow(key) && beginOwnRowRead(key).current()) {
@@ -3085,7 +3089,9 @@ export async function readPersonaOwnRow(key: string, at: OwnRowReadSite): Promis
     at.readOwnership!.check()
     if (row?.instance_id === personaInstanceId(key) && personaEligibleNow(key)) row = await qualifyPersonaOwnRowRead(key, row, read, at)
   } catch (err) {
-    if (err instanceof OwnRowSettleCancelled || !at.readOwnership!.current()) return { kind: OWN_ROW_READ_SKIPPED }
+    if (!at.readOwnership!.current()) return { kind: OWN_ROW_READ_SKIPPED }
+    if (err instanceof OwnRowSettleCancelled && !ownRowActGoes(key, at, false)) return { kind: OWN_ROW_READ_SKIPPED }
+    if (err instanceof DeliveryBudgetWait || err instanceof OwnRowSettleCancelled) throw err
     if (oldLife && !personaEligibleNow(key)) {
       if (isAdErrorInstance(err, ErrSpawnNotFound)) noteOldLifeRowRead(personaInstanceId(key), { kind: OLD_LIFE_ROW_READ_NO_ROW }, oldLifeReadName(at))
       return isAdErrorInstance(err, ErrSpawnNotFound) ? { kind: OWN_ROW_READ_ABSENT } : { kind: OWN_ROW_READ_REFUSED, error: err }
@@ -3454,7 +3460,9 @@ export async function readPersonaOwnRowStatus(key: string, at: OwnRowReadSite): 
     })
     result = await qualifyPersonaOwnRowRead(key, await read(), read, at, readSettleEvidence)
   } catch (err) {
-    if (err instanceof OwnRowSettleCancelled || !at.readOwnership!.current() || err instanceof PersonaEligibilityChanged || !personaEligibleNow(key)) return { kind: OWN_ROW_STATUS_SKIPPED }
+    if (!at.readOwnership!.current() || err instanceof PersonaEligibilityChanged || !personaEligibleNow(key)) return { kind: OWN_ROW_STATUS_SKIPPED }
+    if (err instanceof OwnRowSettleCancelled && !ownRowActGoes(key, at, false)) return { kind: OWN_ROW_STATUS_SKIPPED }
+    if (err instanceof DeliveryBudgetWait || err instanceof OwnRowSettleCancelled) throw err
     if (applyOwnRowStatusStep(key, { thrown: err }, at)) return { kind: OWN_ROW_STATUS_LATCHED, rowState: LATCH_ROW_STATE_UNREADABLE }
     return isAdErrorInstance(err, ErrSpawnNotFound)
       ? { kind: OWN_ROW_STATUS_ABSENT }
@@ -4165,6 +4173,7 @@ export async function reconnectMcpWithCause(
       }
       return defer()
     } catch (error) {
+      if (error instanceof DeliveryBudgetWait || error instanceof OwnRowSettleCancelled) throw error
       if (!ownRowRetryReadGoes(key)) return { outcome: 'transient' }
       if (error instanceof PersonaEligibilityChanged || !current()) {
         finish()
@@ -4272,6 +4281,15 @@ export async function reconnectMcpWithCause(
     life?.clearDeferred(key)
     return { outcome: 'ok' }
   } catch (err) {
+    if (err instanceof DeliveryBudgetWait || err instanceof OwnRowSettleCancelled) {
+      // A hook-blocked text was never dispatched. Retire only its own
+      // staged intent; accepted text must survive an Enter/read retry.
+      if (textCall && current() && deliveryLifecycle === life && getInput() === input) {
+        if (!clearRecord()) return holdSubmissionInput(key, unknownInputFacts())
+        clearInput()
+      }
+      throw err
+    }
     if (err instanceof PersonaEligibilityChanged || !current()) return { outcome: 'transient' }
     const facts = submissionUnconfirmedFactsOf(err, textCall ? 'text' : 'enter')
     if (facts) {
@@ -4325,9 +4343,10 @@ async function confirmTypedReconnect(
 /**
  * `reconnectMcpWithCause`'s answer to a refused `send-keys` (`err`), by
  * class (reconnect row; see `reconnectMcpWithCause`
- * for the table). Logs its one line. Never throws.
+ * for the table). Logs its one line. Local scheduling signals propagate.
  */
 async function reconnectAnswerTo(key: string, lastRead: LatchRowState, ref: string, err: unknown): Promise<ReconnectResult> {
+  if (err instanceof DeliveryBudgetWait || err instanceof OwnRowSettleCancelled) throw err
   if (err instanceof PersonaEligibilityChanged || !ownRowRetryReadGoes(key) || !personaEligibleNow(key)) return { outcome: 'transient' }
   if (submissionUnconfirmedFactsOf(err, 'text')) return { outcome: 'input-unconfirmed', facts: submissionUnconfirmedFactsOf(err, 'text')! }
   if (isInvalidFlagsError(err)) return reconnectInvalidFlagsAnswer(key, ref, err)
@@ -8525,7 +8544,8 @@ interface NoTranscriptReuseOptions {
  *     its collided answer included, which each caller handles; the
  *     diagnosis's notice is not posted for it, and a later attempt makes its
  *     own diagnosis.
- * Nothing here deletes, kills or makes a plain spawn. Never throws.
+ * Nothing here deletes, kills or makes a plain spawn. Local budget waits
+ * and ownership cancellation propagate to the delivery scheduler.
  */
 async function noTranscriptReuse(
   persona: Persona,
@@ -11675,7 +11695,9 @@ export function isCscbOwnLaunch(key: string, launchStart: unknown): boolean {
  * applied Agent Delivery reads at the client call (`buildCurrentSpawnParams`,
  * `buildCurrentResumeParams`, `callWithBusySendTiming`) stay the caller's.
  * The call goes through spawn detection (`withSpawnDetection`, with
- * `workingDirectory`), recording its window: a new window
+ * `workingDirectory`). Its synchronous admission callback prepares the
+ * prompt and updates launch records only after the scope hook succeeds;
+ * budget waits and cancellation leave those effects untouched. A new window
  * starts just before the call, on the session manager's clock (`_now`),
  * replacing the persona's earlier one, and the call forgets the persona's
  * "this launch's row" record (`thisLaunchRows`) and its record of CSCB's own
@@ -11685,7 +11707,7 @@ export function isCscbOwnLaunch(key: string, launchStart: unknown): boolean {
  * when the call returns success or, for a launch timeout
  * (`isLaunchTimeoutError`: `ErrCallTimeout`, or `ErrTmuxUnresponsive` whose
  * description carries "the session may have been created"), when the call's
- * error reaches CSCB. Any other error leaves the window with no end. When an
+ * error reaches CSCB. Any other native call error leaves the window with no end. When an
  * end is recorded (the call's window still the persona's latest, after the
  * eligibility checks), the persona's Reactions In Force record is replaced
  * from `persona` (`recordReactionsInForce`) and this call's prompt warnings
@@ -11708,34 +11730,42 @@ async function launchCallWithWindow<T>(
   const { key } = persona
   if (resumeOutcomeHolds.has(key)) throw new ResumeOutcomeHeld()
   if (!ownRowRetryReadGoes(key) || !personaEligibleNow(key)) throw new PersonaEligibilityChanged()
-  let promptWarnings: readonly string[]
-  try {
-    promptWarnings = systemPromptPreparer?.(persona) ?? []
-  } catch (err) {
-    reportSystemPromptFailureAtSite(key, err)
-    throw new SystemPromptPreparationError('system-prompt-unwritable')
+  let keptThisLaunchRow: ThisLaunchRowRecord | undefined, keptOwnLaunch: OwnLaunchRecord | undefined
+  let keptResumeObservation: ResumeConnectionObservation | undefined
+  let launchLife: DeliveryLifecycle | undefined, resumeBinding: ReturnType<DeliveryLifecycle['rowBinding']>
+  let started: LaunchCallWindowRecord | undefined
+  let promptWarnings: readonly string[] = []
+  const admitted = () => {
+    if (resumeOutcomeHolds.has(key)) throw new ResumeOutcomeHeld()
+    if (!ownRowRetryReadGoes(key) || !personaEligibleNow(key)) throw new PersonaEligibilityChanged()
+    try {
+      promptWarnings = systemPromptPreparer?.(persona) ?? []
+    } catch (err) {
+      reportSystemPromptFailureAtSite(key, err)
+      throw new SystemPromptPreparationError('system-prompt-unwritable')
+    }
+    if (!personaEligibleNow(key)) throw new PersonaEligibilityChanged()
+    deliveryLifecycle?.activate(key)
+    keptThisLaunchRow = thisLaunchRows.get(key)
+    keptOwnLaunch = ownLaunches.get(key)
+    keptResumeObservation = resumeConnectionObservations.get(key)
+    thisLaunchRows.delete(key)
+    ownLaunches.delete(key)
+    launchLife = deliveryLifecycle
+    resumeBinding = verb === 'resume' ? launchLife?.rowBinding(key) : undefined
+    started = { verb, startMs: _now() }
+    launchCallWindows.set(key, started)
+    // Only an admitted launch revokes the preceding resume observation.
+    resumeConnectionObservations.delete(key)
   }
-  if (!personaEligibleNow(key)) throw new PersonaEligibilityChanged()
-  deliveryLifecycle?.activate(key)
-  const keptThisLaunchRow = thisLaunchRows.get(key)
-  const keptOwnLaunch = ownLaunches.get(key)
-  const keptResumeObservation = resumeConnectionObservations.get(key)
-  thisLaunchRows.delete(key)
-  ownLaunches.delete(key)
-  const launchLife = deliveryLifecycle
-  const resumeBinding = verb === 'resume' ? launchLife?.rowBinding(key) : undefined
-  const started: LaunchCallWindowRecord = { verb, startMs: _now() }
-  launchCallWindows.set(key, started)
-  // A later actual launch revokes an earlier connection read, including a
-  // late response still in qualification. Its AD answer belongs to that call.
-  resumeConnectionObservations.delete(key)
   let result: T
   try {
     result = await withSpawnDetection(key, workingDirectory, verb, client => {
       if (resumeOutcomeHolds.has(key)) throw new ResumeOutcomeHeld()
       return call(client)
-    })
+    }, { onAdmitted: admitted })
   } catch (err) {
+    if (!started || err instanceof DeliveryBudgetWait || err instanceof OwnRowSettleCancelled) throw err
     if (err instanceof PersonaEligibilityChanged || !ownRowRetryReadGoes(key) || !personaEligibleNow(key)) throw new PersonaEligibilityChanged()
     tellForcedLaunchObserver(key, { threw: true, error: err })
     if (isLaunchTimeoutError(err, verb)) endLaunchCallWindow(persona, started, LAUNCH_CALL_END_LAUNCH_TIMEOUT, promptWarnings)
@@ -11751,13 +11781,13 @@ async function launchCallWithWindow<T>(
   }
   if (!ownRowRetryReadGoes(key) || !personaEligibleNow(key)) throw new PersonaEligibilityChanged()
   tellForcedLaunchObserver(key, { threw: false })
-  const completed = endLaunchCallWindow(persona, started, LAUNCH_CALL_END_RETURNED, promptWarnings)
+  const completed = endLaunchCallWindow(persona, started!, LAUNCH_CALL_END_RETURNED, promptWarnings)
   // Resume success reports a launch during this call, even if it reported in
   // before the reply. Its start is a conservative bound, never an AD timestamp
   // inferred from waiting. Only the pre-call full row supplies the binding.
   if (completed && resumeBinding && launchLife === deliveryLifecycle && result && typeof result === 'object' &&
       'instance_id' in result && result.instance_id === personaInstanceId(key) && result.instance_id === resumeBinding.instance_id) {
-    launchLife?.observeResumedLaunch(key, resumeBinding, started.startMs)
+    launchLife?.observeResumedLaunch(key, resumeBinding, started!.startMs)
   }
   return result
 }
@@ -12684,6 +12714,7 @@ export async function reuseSpawnForPersona(
   try {
     launched = await launchCallWithWindow(persona, persona.working_directory, 'spawn', (client) => callWithBusySendTiming(key, () => client.spawn(buildCurrentSpawnParams(key, params)), 'spawn'))
   } catch (err) {
+    if (err instanceof DeliveryBudgetWait || err instanceof OwnRowSettleCancelled) throw err
     const promptFailure = promptFailureResult(key, err)
     if (promptFailure) return promptFailure
     // a latch re-check's retry whose answer is definite clears
