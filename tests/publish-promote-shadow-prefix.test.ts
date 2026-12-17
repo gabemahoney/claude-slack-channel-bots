@@ -179,13 +179,29 @@ type RunBashChild = HostSafeChildEnvOptions & { tools: readonly string[] }
  * Run a bash harness with `home` as HOME and a host-safe PATH: `child.pathDirs`
  * (the test's fake-prefix or stub directories) first, then the dirs of
  * `child.tools`. Never inherits the real env.
+ *
+ * The child is SIGKILLed after RUN_BASH_TIMEOUT_MS, below Bun's default 5 s test
+ * timeout: a synchronous spawn cannot be interrupted by the test timeout, so a
+ * hung harness would otherwise hang the runner. A killed or unspawnable child
+ * throws instead of returning a status, so a timeout can never satisfy an
+ * expected non-zero exit.
  */
+const RUN_BASH_TIMEOUT_MS = 4_000
+
 function runBash(body: string, home: string, child: RunBashChild): RunResult {
   const r = spawnSync('bash', ['-c', body], {
     env: hostSafeChildEnv(home, { tools: child.tools, pathDirs: child.pathDirs, extras: child.extras }),
     encoding: 'utf-8',
+    timeout: RUN_BASH_TIMEOUT_MS,
+    killSignal: 'SIGKILL',
   })
-  return { code: r.status ?? 1, stdout: r.stdout ?? '', stderr: r.stderr ?? '' }
+  if (r.error || r.signal !== null || r.status === null) {
+    throw new Error(
+      `runBash child did not exit normally (timeout ${RUN_BASH_TIMEOUT_MS} ms): ` +
+        `error=${r.error?.message ?? 'none'} signal=${r.signal ?? 'none'}\nstderr:\n${r.stderr ?? ''}`,
+    )
+  }
+  return { code: r.status, stdout: r.stdout ?? '', stderr: r.stderr ?? '' }
 }
 
 const tmpDirs: string[] = []
