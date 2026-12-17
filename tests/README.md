@@ -2698,7 +2698,7 @@ The [scenario helper](integration/lib/codex-bot-scenario.sh) records each of the
 | Legs | Required evidence |
 |---|---|
 | `delivery-strict`, `delivery-open` | Three channel and three DM inputs per mode: ordered exact receipts/completions, queued-before-delivered reactions by authoritative stub sequence, prompt-free replies to the exact destinations and separate peer traffic. |
-| `tools` | Successful native reply, exact edit of its own post, reaction, history containing that post, and open-mode channel-delivery changes with ignored/restored intake. |
+| `tools` | A top-level reply, an edit of that post, a reaction on the input, history containing the post and a change to mentions. Four Allow clicks cover those non-reply calls. Restoring all takes one more Allow click, with checks for both ignored and restored intake. |
 | `files` | Native upload and attachment download, attempted independently, with matching digests/counts and contained transport evidence. |
 | `relay-allow`, `relay-deny` | Exact shell command shown in Slack; request token, click and delivered decision bound to the allowed or denied filesystem effect. |
 | `question` | Question in Slack and a reply to the person's answer in its thread. |
@@ -2709,6 +2709,18 @@ The [scenario helper](integration/lib/codex-bot-scenario.sh) records each of the
 | `mcp-recovery` | First input after same-port server replacement reaches the surviving Codex process before its own MCP re-initialization; exact reply through the new session. |
 | `switch-claude`, `switch-codex` | Each direction preserves the old running row across confirmation and the first server restart, then carries accepted, undelivered input through a second restart to the new Agent/session; the independent peer remains unchanged. |
 | `n3` | Test 32's attributed call stream and sliding/turn-end/empty-queue oracle for the serving Codex Bot; see [call-budget checks](../docs/testing-guide.md#agent-director-call-budget-checks). |
+
+Reply prompts separate exact text from surrounding punctuation, including generated signatures and the remembered fact. Delivery uses tokens such as `STRICT78-CHANNEL-1` and `OPEN78-DM-3`. The native arguments and Slack post must match the expected bytes exactly, preserving internal hyphens and omitting surrounding punctuation.
+
+Each observation checks completion, model, usage and the 180 s limit for the current leg's accepted inputs. A successful tool-only turn needs no final prose. A non-null error on `task_complete` fails the turn even with valid tool output and usage.
+
+Slack timestamps identify the originating leg even after late acceptance, and reminders follow their original input. The scheduled leg owns cron and ordinary interjections. MCP recovery rechecks the specific server-restart input it uses.
+
+Every observation still checks all durable receipts, session and offset bindings, send counts, duplicates and FIFO order. After all 21 legs pass, the final audit rechecks all completions.
+
+Only `reply` is preapproved. For `edit_message`, `react`, `fetch_messages` and each `set_channel_delivery` assignment, the tools leg checks the open AD request and its target before clicking Allow on the matching top-level prompt in `C0CODEX78`. It matches the Bot, request token, buttons, click and delivered decision to the AD trail and the tool arguments and timing for that turn.
+
+Missing, extra or mismatched prompts and clicks fail. Only verified prompts enter the expected Slack output count. The separate shell Allow and Deny legs retain their command and effect checks.
 
 The Operator signatures occur beyond byte 16,384 in UTF-8 and never in workload prompts; the own-file tail is checked again after each restart and return to Codex, while `AGENTS.md` supplies a distinct signature. Spawn, reuse and resume receive ordinary first input only after AD readiness, with no startup prompt, `allow_pending`, pane oracle or Codex Busy Send.
 
@@ -2758,7 +2770,7 @@ Three additional files share the same snapshot budget.
 
 | File | Fields | Limits |
 |---|---|---|
-| `reasons.json` | `reason` is this leg's most recent unresolved assertion failure. `recent` lists distinct catalogue reasons in order of last occurrence, oldest first. | Up to five recent reasons, including recovered failures. |
+| `reasons.json` | `reason` is the most recent unresolved assertion failure or `evidence-unavailable-or-rejected` if none remains. The exit fallback is described below. `recent` lists distinct catalogue reasons in order of last occurrence, oldest first. | Up to five recent reasons, including recovered failures. |
 | `slack-api.json` | Fake Slack `record.jsonl` API responses with `method`, `channel`, `thread_ts`, `result` (`ok` or `error`) and `textBytes` (UTF-8 byte count or null). | Latest 512 rows. Unknown methods become `unknown`. Only scenario channels and valid thread timestamps survive. |
 | `codex-tools.json` | Reviewed `tool` name or `unknown`, `approval` (`allow`, `deny` or `unknown`) and `outcome` (`ok`, `error`, `missing` or `unknown`). | Latest 512 calls from one rollout. Call IDs join results in memory only. Success alone does not prove approval. |
 
@@ -2766,7 +2778,12 @@ Each wait has a private ID shared by its retries. Only a successful retry
 of that wait clears its failure, so a successful download leaves a failed
 upload's reason intact. A one-shot success clears nothing.
 
-If no failure remains, `reason` is `evidence-unavailable-or-rejected`.
+A refused AD pause records `switch-pause-refused` for that switch direction.
+
+Only an `exit/` snapshot with the default `evidence-unavailable-or-rejected`
+and a recognized prior failed leg substitutes `aborted-after-failed-leg`.
+It sets `failedLeg` to the last such leg. A specific exit reason takes precedence.
+
 Only catalogue values survive a damaged journal. Wait IDs stay in scratch.
 
 **Check the session before attributing calls to a leg.** Start with

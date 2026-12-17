@@ -56,7 +56,7 @@ export function completedServingTurn(rollout: CodexRollout, window: CodexWindow)
   const contexts = turn.filter(r => r.type === 'turn_context')
   const completed = turn.filter(r => r.type === 'event_msg' && r.kind === 'task_complete')
   requireEvidence(start.turn && start.at! >= window.sentAt && contexts.length > 0 && contexts.every(r => r.model === window.model && r.at! >= window.sentAt)
-    && completed.length === 1 && completed[0].turn === start.turn && completed[0].offset > receipt.offset
+    && completed.length === 1 && !completed[0].completionError && completed[0].turn === start.turn && completed[0].offset > receipt.offset
     && completed[0].at! >= receipt.at! && completed[0].at! <= window.sentAt + 180000
     && turn.every(r => r.turn === undefined || r.turn === start.turn) && !turn.some(r => r.failed), 'completion-chain-invalid')
   const terminal = turn.filter(r => r.offset > receipt.offset && r.offset < completed[0].offset)
@@ -88,11 +88,30 @@ export function nativeRecords(binding: NativeBinding, parse: ParseReceipt) {
   return { rollout, takes, raw }
 }
 
+/** Match by the original input, even if an earlier leg's acceptance arrives
+ * late. Reminders belong to that input. Recovery reuses the one server-restart
+ * input it explicitly checkpoints, without inheriting the other restart turns. */
+export function botCompletionSeqs(journal: readonly any[], inputs: readonly any[], leg: string | undefined, recoveryTs?: string) {
+  requireEvidence(BOT_LEGS.some(name => name === leg), 'unknown-leg')
+  const accepted = journal.filter(r => r.kind === 'accepted' && !r.compact)
+  const owned = new Set(inputs.filter(i => i.key === 'codex78' && i.accepted && (leg === 'mcp-recovery'
+    ? i.leg === 'restart-server' && i.ts === recoveryTs : i.leg === leg)).map(i => i.ts))
+  const seqs = new Set<number>()
+  for (const item of accepted) {
+    if (item.reminder_for !== undefined) continue
+    if (item.source === 'slack' ? owned.has(item.ts)
+      : leg === 'schedule-interject' && ['cron', 'interject'].includes(item.source)) seqs.add(item.seq)
+  }
+  for (const item of accepted) if (seqs.has(item.reminder_for)) seqs.add(item.seq)
+  return seqs
+}
+
 /** Full durable history, including reminders, is mandatory. Never infer a
  * session/path from a filename: every binding was read from this Bot's AD row. */
 export function verifyBotReceipts(input: {
   instance: string; journal: readonly any[]; bindings: readonly NativeBinding[]; parse: ParseReceipt; model: string
   sends: readonly { text: string; at: number; instanceId?: string }[]
+  completionSeqs?: ReadonlySet<number>
 }) {
   const { journal, instance } = input
   const accepted = journal.filter(r => r.kind === 'accepted' && !r.compact).sort((a, b) => a.seq - b.seq)
@@ -128,15 +147,18 @@ export function verifyBotReceipts(input: {
       const take = hits[0], identity = `${take.path}:${take.offset}`
       requireEvidence(take.path === done.receipt.path && take.session === owner.binding.session
         && done.receipt.offset === take.offset && (!done.receipt.uuid || done.receipt.uuid === take.uuid)
-        && !used.has(identity) && take.at >= previousAt && take.at >= sent.at && take.at <= done.at, 'receipt-binding-or-order-invalid')
+        && !used.has(identity) && take.offset >= sent.transcript_size
+        && take.at >= previousAt && take.at >= sent.at && take.at <= done.at, 'receipt-binding-or-order-invalid')
       const typed = input.sends.filter(s => s.instanceId === instance && s.text === text && s.at >= item.received_at)
       requireEvidence(typed.length === 1 && typed[0].at >= previousDelivered && typed[0].at <= take.at, 'attributed-send-invalid')
-      // A model turn is independent evidence; successful typing is insufficient.
+      used.add(identity); previousAt = take.at; previousDelivered = done.at; parts++
+      // Only completion is leg-local. Historical receipts still constrain
+      // every successor's ownership, send count and FIFO order above.
+      if (input.completionSeqs && !input.completionSeqs.has(item.seq)) continue
       let complete: ReturnType<typeof completedServingTurn>
       try { complete = completedServingTurn(owner.rollout, { session: owner.binding.session,
         offset: sent.transcript_size ?? 0, sentAt: sent.at, text, model: input.model }) }
       catch { throw new Error('native-completion-invalid') }
-      used.add(identity); previousAt = take.at; previousDelivered = done.at; parts++
       requireEvidence(complete.receipt.offset === take.offset, 'completion-receipt-mismatch')
       completions.push({ seq: item.seq, session: take.session, turn: complete.completion.turn!,
         startOffset: take.offset, endOffset: complete.completion.offset, at: complete.completion.at!, receiptAt: take.at, text: complete.answer })
@@ -336,7 +358,7 @@ export function verifyDeliveryMode(mode: string, entries: readonly { ts: string;
   for (const [i, entry] of entries.entries()) {
     const route = i < 3 ? 'channel' : 'dm', channel = i < 3 ? 'C0CODEX78' : 'D0CODEX78'
     const hits = journal.filter(r => r.kind === 'accepted' && !r.compact && r.source === 'slack' && r.ts === entry.ts)
-    requireEvidence(entry.answer === `${mode}-${route}-${i % 3 + 1}` && hits.length === 1 && hits[0].channel === channel, 'delivery-mode-destination-invalid')
+    requireEvidence(entry.answer === `${mode.toUpperCase()}78-${route.toUpperCase()}-${i % 3 + 1}` && hits.length === 1 && hits[0].channel === channel, 'delivery-mode-destination-invalid')
     const done = completions.filter(c => c.seq === hits[0].seq)
     requireEvidence(done.length === 1 && hits[0].seq > previousSeq && Number.isFinite(done[0].receiptAt) && done[0].receiptAt >= previousTake,
       'delivery-mode-order-invalid')
@@ -439,6 +461,7 @@ export function verifyLifecycleTransition(input: {
 
 /** Reviewed assertion/exception literals only. New reasons need review here. */
 export const BOT_EVIDENCE_FAILURE_REASONS = [
+  'aborted-after-failed-leg',
   'acceptance-invalid',
   'accepted-history-invalid',
   'ad-completion-trail-missing',
@@ -572,6 +595,7 @@ export const BOT_EVIDENCE_FAILURE_REASONS = [
   'switch-automatic-restart-enabled',
   'switch-input-already-dispatched',
   'switch-old-life-not-ended',
+  'switch-pause-refused',
   'switch-queued-input-changed',
   'switch-queued-input-lost',
   'switch-queued-input-missing',
@@ -582,6 +606,8 @@ export const BOT_EVIDENCE_FAILURE_REASONS = [
   'switch-send-wrong-life',
   'switch-stub-binding-invalid',
   'switch-stub-receipt-invalid',
+  'tool-permission-count-invalid',
+  'tool-permission-invalid',
   'tool-window-invalid',
   'transition-before-missing',
   'transition-boundary-lost',
@@ -749,9 +775,105 @@ export function verifyMcpRecovery(input: {
     reinitialized: true, samePersona: true, replyOnNewSession: true }
 }
 
+type ParseAction = (id: string) => { instanceId: string; requestToken: string; decision: string } | null
+type ToolTurn = { phase: string; item: { channel: string; ts: string; received_at: number }; records: readonly any[]; parseAction: ParseAction }
+
+export function requestedTools(phase: string) {
+  requireEvidence(phase === 'exercise' || phase === 'restore', 'tool-permission-invalid')
+  return phase === 'exercise' ? ['edit_message', 'react', 'fetch_messages', 'set_channel_delivery'] : ['set_channel_delivery']
+}
+
+function sameRequest(a: any, b: any) {
+  return a.request_token === b?.request_token && a.request_id === b.request_id && a.requested_at === b.requested_at
+    && a.tool_name === b.tool_name && a.tool_input === b.tool_input
+}
+
+/** Validate AD's precise requested action before constructing a Slack click.
+ * A matching action ID alone must never authorize another tool or target. */
+function toolPermissionPrompt(turn: ToolTurn, request: any, previous: readonly any[]) {
+  const { phase, item, records, parseAction } = turn
+  const name = requestedTools(phase).find(t => request?.tool_name === `${routerNamespace}__${t}`)
+  // AD publishes requested_at to the second. Slack's post time below must
+  // also be within the input window at millisecond precision.
+  const requestedAt = Date.parse(request?.requested_at)
+  requireEvidence(name && request.request_token && Number.isSafeInteger(request.request_id) && request.request_id > 0
+    && requestedAt >= Math.floor(item.received_at / 1000) * 1000 && request.decision == null && request.hook_alive === true
+    && item.channel === 'C0CODEX78' && !previous.some(r => r.request_token === request.request_token
+      || r.request_id === request.request_id || r.tool_name === request.tool_name), 'tool-permission-invalid')
+  let args: any
+  try { args = JSON.parse(request.tool_input) } catch { throw new Error('tool-permission-invalid') }
+  const posts = records.filter(r => r.event === 'api' && r.method === 'chat.postMessage' && Date.parse(r.ts) >= item.received_at)
+  const own = posts.filter(r => r.label === 'codex78' && r.channel === item.channel && r.thread_ts === undefined
+    && r.answer === 'ok' && r.text === 'TOOLS78-FIRST')
+  const valid = name === 'edit_message' ? own.length === 1 && !!own[0].response_ts
+      && isDeepStrictEqual(args, { chat_id: item.channel, message_id: own[0].response_ts, text: 'TOOLS78-EDITED' })
+    : name === 'react' ? isDeepStrictEqual(args, { chat_id: item.channel, message_id: item.ts, emoji: 'white_check_mark' })
+    : name === 'fetch_messages' ? args?.channel === item.channel && Object.keys(args).every(k => ['channel', 'limit'].includes(k))
+    : args?.channel === item.channel && args.intent === 'assignment' && args.delivery === (phase === 'restore' ? 'all' : 'mentions')
+      && typeof args.attempt_id === 'string' && args.attempt_id.trim() && Object.keys(args).length === 4
+  requireEvidence(valid, 'tool-permission-invalid')
+  const prompts = posts.filter(p => p.blocks?.some((b: any) => b.elements?.some((e: any) =>
+    parseAction(e.action_id ?? '')?.requestToken === request.request_token)))
+  const prompt = prompts[0]
+  requireEvidence(prompts.length === 1 && prompt.label === 'codex78' && prompt.channel === item.channel
+    && prompt.thread_ts === undefined && prompt.answer === 'ok' && prompt.response_ts && Date.parse(prompt.ts) >= requestedAt
+    && prompt.blocks.some((b: any) => b.text?.text?.includes(request.tool_name)
+      && b.text.text.includes(JSON.stringify(args))), 'permission-destination-invalid')
+  const buttons = prompt.blocks.flatMap((b: any) => b.elements ?? [])
+  const buttonFor = (decision: 'allow' | 'deny') => buttons.find((b: any) => {
+    const action = parseAction(b.action_id ?? '')
+    return b.type === 'button' && action?.decision === decision && action.instanceId === 'cscb_codex78'
+      && action.requestToken === request.request_token
+  })
+  const allow = buttonFor('allow')
+  requireEvidence(buttons.length === 2 && allow && buttonFor('deny'), 'permission-action-missing')
+  return { name, prompt, action: { type: 'button', action_id: allow.action_id }, args }
+}
+
+export function toolPermissionClick(turn: ToolTurn, row: any, request: any, previous: readonly any[]) {
+  requireEvidence(row.instance_id === 'cscb_codex78' && row.agent === 'codex' && row.state === 'check_permission'
+    && row.permission_requests.filter((r: any) => sameRequest(r, request) && r.decision == null && r.hook_alive).length === 1,
+    'permission-request-missing')
+  const { prompt, action } = toolPermissionPrompt(turn, request, previous)
+  return { label: prompt.label, interactive: { type: 'block_actions', user: { id: 'U0HUMAN78' }, channel: { id: prompt.channel },
+    message: { ts: prompt.response_ts }, actions: [action] } }
+}
+
+/** Recheck the full, unfiltered prompt/click population for this input before
+ * admitting any prompt to the scenario-wide expected output population. */
+export function verifyToolPermissions(turn: ToolTurn, before: readonly any[], after: readonly any[],
+  native: readonly NativeTool[], trail: readonly any[]): ExpectedSlackOutput[] {
+  const { records, item } = turn, names = requestedTools(turn.phase)
+  const current = records.filter(r => Date.parse(r.ts) >= item.received_at)
+  const prompts = current.filter(r => r.event === 'api' && r.method === 'chat.postMessage' && r.blocks?.some((b: any) => b.elements?.length))
+  const clicks = current.filter(r => r.event === 'push' && r.event_type === 'block_actions')
+  const events = trail.filter(r => r.instance_id === 'cscb_codex78' && Date.parse(r.ts) >= item.received_at)
+  const hooks = events.filter(r => r.event === 'ad.hook.fired' && r.event_name === 'PermissionRequest')
+  const decisions = events.filter(r => r.event === 'ad.decide.called')
+  const calls = native.filter(c => c.name !== 'reply')
+  requireEvidence([before, after, prompts, clicks, hooks, decisions, calls].every(a => a.length === names.length),
+    'tool-permission-count-invalid')
+  return before.map((request, i) => {
+    const { name, prompt, action, args } = toolPermissionPrompt(turn, request, before.slice(0, i))
+    const matching = calls.filter(c => c.name === name && isDeepStrictEqual(JSON.parse(c.arguments), args))
+    const at = Date.parse(prompt.ts)
+    requireEvidence(matching.length === 1 && at >= matching[0].at && at <= matching[0].resultAt, 'tool-permission-invalid')
+    const clicksForPost = clicks.filter(c => c.message_ts === prompt.response_ts)
+    const click = clicksForPost[0]
+    requireEvidence(clicksForPost.length === 1 && click.label === prompt.label && click.channel === prompt.channel
+      && click.user === 'U0HUMAN78' && isDeepStrictEqual(click.actions, [action])
+      && Date.parse(click.ts) >= at && Date.parse(click.ts) <= matching[0].resultAt, 'permission-click-invalid')
+    requireEvidence(hooks.filter(h => h.request_token === request.request_token).length === 1
+      && decisions.filter(d => d.request_token === request.request_token && d.submitted_decision === 'allow').length === 1
+      && after.filter(r => sameRequest(request, r) && r.decision === 'allow' && r.delivery === 'delivered').length === 1,
+      'permission-decision-invalid')
+    return { method: 'chat.postMessage', label: prompt.label, channel: prompt.channel, thread: null, text: prompt.text, since: at, until: at }
+  })
+}
+
 export function verifyPermission(input: {
   before: any; after: any; instance: string; command: string; decision: 'allow' | 'deny'; prompt: any; click: any; effect: boolean
-  parseAction(id: string): { instanceId: string; requestToken: string; decision: string } | null
+  parseAction: ParseAction
 }) {
   const { before, after, prompt, click } = input
   requireEvidence(before?.request_token && before.request_token === after?.request_token && before.decision == null

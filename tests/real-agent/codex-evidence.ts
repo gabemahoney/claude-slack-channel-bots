@@ -4,7 +4,7 @@ import { harnessError } from './codex-failure.ts'
 export interface CodexRecord {
   offset: number; end: number; at?: number; type: string; kind: string
   session?: string; turn?: string; model?: string; role?: string; text?: string
-  tool?: string; failed?: boolean
+  tool?: string; failed?: boolean; completionError?: true
   usage?: { input: number; output: number; cache_read: number; cache_creation: number }
 }
 export interface CodexRollout {
@@ -45,6 +45,9 @@ export function projectCodexRollout(bytes: Buffer, session: string, progress?: (
     if (type === 'session_meta') r.session = owner
     if (type === 'turn_context') r.model = safeId(p?.model)
     if (/refusal|classifier|fallback|error|abort/i.test(r.kind)) r.failed = true
+    // Serving turns can succeed without prose. Preserve only the error's
+    // presence, separately from the failure kinds used by the read-back oracle.
+    if (type === 'event_msg' && p?.type === 'task_complete' && p.error != null) r.completionError = true
     if (type === 'response_item' && /(?:_call|tool_use)$/.test(r.kind)) r.tool = safeId(p?.name) ?? r.kind
     if (Array.isArray(p?.content) && p.content.some((b: any) => /^(?:tool_use|server_tool_use)$/.test(b?.type ?? ''))) r.tool = 'tool_use'
     if (Array.isArray(p?.content) && p.content.some((b: any) => b?.type === 'refusal')) r.failed = true

@@ -283,6 +283,18 @@ describe('Codex driver completion diagnostics (synthetic; no native process)', (
     expect(d.records).toEqual([{ label: 'oracle', value: { case: label, reason: 'read-back-differs', fields: ['status'] } }])
     expect(d.elapsed()).toBe(0)
   })
+  test('AC15 invalid_prompt without an answer remains a terminal invalid completion', async () => {
+    const rows = turn()
+    rows.splice(3, 1)
+    rows.at(-1)!.payload.error = { codex_error_info: 'invalid_prompt', message: 'PRIVATE ERROR' }
+    const data = project(rows)
+    expect(JSON.stringify(data)).not.toMatch(/PRIVATE ERROR|invalid_prompt/)
+    const d = driver('answer', data, window, { status: 'received' }, 'AI-AC15')
+    await expect(d.run()).rejects.toThrow('native terminal turn rejected')
+    expect(d.records).toEqual([{ label: 'oracle', value: { case: 'AC15', reason: 'native-turn-invalid', fields: ['completion'] } }])
+    expect(d.reads()).toBe(1)
+    expect(d.elapsed()).toBe(0)
+  })
   test('AC106 completed wrong count answer fails immediately', async () => {
     const d = driver('answer', project(turn(window.text, { case: 'AC106', messages: 2 })), window, { case: 'AC106', messages: 1 }, 'AI-AC106')
     await expect(d.run()).rejects.toThrow()

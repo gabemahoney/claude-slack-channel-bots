@@ -26,7 +26,7 @@ const NATIVE_TOOLS = ['exec', 'exec_command', 'write_stdin', 'apply_patch', 'she
   'request_user_input', 'list_mcp_resources', 'list_mcp_resource_templates', 'read_mcp_resource', 'tool_search']
 export const BOT_FAILURE_SUMMARY_ROWS = 512
 
-function recentReasons(text: string) {
+function recentReasons(text: string, failedLeg?: string) {
   const active = new Map<string, string>()
   const recent = new Set<string>()
   for (const line of text.split('\n')) {
@@ -43,7 +43,13 @@ function recentReasons(text: string) {
     recent.delete(reason)
     recent.add(reason)
   }
-  return { reason: [...active.values()].at(-1) ?? BOT_UNKNOWN_REASON, recent: [...recent].slice(-5) }
+  const reason = [...active.values()].at(-1) ?? BOT_UNKNOWN_REASON
+  // A failed leg can end the script without a more specific exit assertion.
+  // Only the shell's closed leg name can supply that fallback.
+  if (reason === BOT_UNKNOWN_REASON && BOT_LEGS.some(name => name === failedLeg)) {
+    return { reason: 'aborted-after-failed-leg', failedLeg, recent: [...recent].slice(-5) }
+  }
+  return { reason, recent: [...recent].slice(-5) }
 }
 
 function slackSummary(text: string) {
@@ -196,7 +202,8 @@ export async function captureBotFailureEvidence(options: {
     if (leg !== 'exit' && !BOT_LEGS.some(name => name === leg)) throw new Error()
     reasons = read(join(root, `bot-reasons-${leg}.log`), true)
   } catch { incomplete = true }
-  keep('reasons.json', JSON.stringify(recentReasons(reasons)) + '\n')
+  const failedLeg = basename(destination) === 'exit' ? env.BOT_ABORT_AFTER_LEG : undefined
+  keep('reasons.json', JSON.stringify(recentReasons(reasons, failedLeg)) + '\n')
   const summary = (name: string, project: () => unknown[]) => {
     try {
       const rows = project()

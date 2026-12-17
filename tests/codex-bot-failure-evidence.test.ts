@@ -52,6 +52,7 @@ describe('closed Test 78 assertion reasons', () => {
     }
     // These two import-safe file proofs are called by the observer; the file
     // host CLI's setup failures have their own closed transport diagnostic.
+    reasons.add('aborted-after-failed-leg') // failure hook fallback, checked against the captured exit snapshot below
     reasons.add('evidence-unavailable-or-rejected') // shared fallback for unknown and non-assertion failures
     reasons.add('file-transfer-evidence-invalid'); reasons.add('upload-evidence-invalid')
     expect<string[]>([...BOT_EVIDENCE_FAILURE_REASONS]).toEqual([...reasons].sort())
@@ -163,6 +164,44 @@ bot_files
     const kept = tree(directory)
     assertNoLeak(kept)
     expect(JSON.parse(kept['reasons.json'])).toEqual({ reason: 'upload-evidence-invalid', recent: ['upload-evidence-invalid'] })
+  })
+  test.each(['switch-claude', 'switch-codex'])('%s records a refused pause before returning the original failure', async leg => {
+    const f = setup(), directory = join(f.output, leg)
+    const observer = readFileSync(join(fixtures, 'codex-bot-assertions.ts'), 'utf8')
+    const reason = observer.match(/command === 'switch-pause-refused'\) \{\s+throw new Error\('([^']+)'\)/)?.[1]
+    expect(reason).toBe('switch-pause-refused')
+    for (const status of [0, 23]) {
+      const child = spawnSync('bash', ['-c', `set -euo pipefail
+${declaration('bot_pause_for_switch')}
+BOT_DIR="$HOME" BOT_ID=cscb_codex78
+bot_ad() { [[ "$*" == 'pause --instance-id cscb_codex78' ]] || exit 4; return ${status}; }
+bot_assert() { echo "$1"; return 1; }
+bot_wait() { echo "$*"; }
+bot_pause_for_switch before.json
+`], { env: hostSafeChildEnv(f.root, { tools: ['bash'] }), encoding: 'utf8', timeout: 3000 })
+      assertNoLeak({ stdout: child.stdout, stderr: child.stderr })
+      expect(child.status).toBe(status)
+      expect(child.stdout.trim()).toBe(status ? reason! : 'switch-stopped before.json')
+      if (status) recordBotAssertion(f.root, leg, child.stdout.trim())
+    }
+    await captureBotFailureEvidence({ ...f.options, directory }, {})
+    expect(JSON.parse(tree(directory)['reasons.json']).reason).toBe('switch-pause-refused')
+  })
+  test.each([
+    ['failed leg', 'n3', null, 'aborted-after-failed-leg'],
+    ['unclassified exit', 'tools', 'evidence-unavailable-or-rejected', 'aborted-after-failed-leg'],
+    ['specific exit', 'n3', 'unexpected-output-count', 'unexpected-output-count'],
+    ['foreign leg', LEAK_SENTINEL, null, 'evidence-unavailable-or-rejected'],
+    ['no leg', '', null, 'evidence-unavailable-or-rejected'],
+  ] as const)('exit retains only a validated fallback for %s', async (_case, leg, reason, expected) => {
+    const f = setup(), directory = join(f.output, 'exit')
+    recordBotAssertion(f.root, 'exit', reason)
+    await captureBotFailureEvidence({ ...f.options, directory }, { BOT_ABORT_AFTER_LEG: leg })
+    const kept = tree(directory)
+    assertNoLeak(kept)
+    const summary = JSON.parse(kept['reasons.json'])
+    expect(summary.reason).toBe(expected)
+    expect(summary.failedLeg).toBe(expected === 'aborted-after-failed-leg' ? leg : undefined)
   })
   test('a shell failure after a one-shot success has a complete journal but no assertion failure', async () => {
     const f = setup(), directory = join(f.output, 'files')
@@ -511,15 +550,20 @@ test('leg failures retain before recording the failed leg; retention failure can
   const root = scratch()
   const child = spawnSync('bash', ['-c', `set -euo pipefail
 ${declaration('bot_leg')}
-bot_retain_failure() { printf 'snapshot %s\\n' "$1"; return 1; }
+${shell.match(/^bot_failure_exit\(\) .*$/m)![0]}
+bot_retain_failure() {
+    if [[ "$1" == exit ]]; then printf 'exit after %s\\n' "$BOT_ABORT_AFTER_LEG"; return; fi
+    printf 'snapshot %s\\n' "$1"; return 1
+}
 bot_assert() { printf '%s %s\\n' "$2" "$3"; }
 failed() { return 7; }
 passed() { :; }
 bot_leg switch-codex failed
 bot_leg n3 passed
+bot_failure_exit
 `], { env: hostSafeChildEnv(root, { tools: ['bash'] }), encoding: 'utf8', timeout: 3000 })
   expect(child.status).toBe(0)
-  expect(child.stdout).toBe('snapshot switch-codex\nswitch-codex 7\nn3 0\n')
+  expect(child.stdout).toBe('snapshot switch-codex\nswitch-codex 7\nn3 0\nexit after switch-codex\n')
   expect(child.stderr).toBe('recorded: codex-bot failure evidence unavailable\n')
   assertNoLeak({ stdout: child.stdout, stderr: child.stderr })
 })

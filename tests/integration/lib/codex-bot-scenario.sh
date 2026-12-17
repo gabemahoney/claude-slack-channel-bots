@@ -10,6 +10,7 @@ BOT_CHANNEL=C0CODEX78
 BOT_DM=D0CODEX78
 BOT_PEER_CHANNEL=C0PEER78
 BOT_FILES_READY=0
+BOT_FAILED_LEG=
 BOT_POLL_SEQUENCE=0
 BOT_POLL_ID=
 bot_assert() { BOT_DIAGNOSTIC_LEG="${BOT_CURRENT_LEG:-exit}" BOT_DIAGNOSTIC_POLL="${BOT_POLL_ID:-}" bun "${BOT_ASSERT}" "$@"; }
@@ -35,7 +36,7 @@ bot_retain_failure() {
     bun "${SCENARIO_FIXTURES}/../../real-agent/bot-failure-evidence.ts" \
         "${output}/${name}" "${SLACK_STATE_DIR}" "${SCENARIO_AD_SHIM_LOG}"
 }
-bot_failure_exit() { bot_retain_failure exit; }
+bot_failure_exit() { BOT_ABORT_AFTER_LEG="${BOT_FAILED_LEG:-}" bot_retain_failure exit; }
 # Reuse the documented bounded live-row sequence, not a second kill policy.
 real_ad() { bot_ad "$@"; }
 real_instance() { printf 'cscb_%s\n' "$1"; }
@@ -150,6 +151,7 @@ bot_leg() {
     rc=$?
     set -e
     if (( rc != 0 )); then
+        BOT_FAILED_LEG="${name}"
         bot_retain_failure "${name}" || printf 'recorded: codex-bot failure evidence unavailable\n' >&2
     fi
     bot_assert leg "${name}" "${rc}"
@@ -185,7 +187,7 @@ bot_peer() {
     bot_assert routing
 }
 bot_delivery() {
-    local mode="$1" since queued delivered ts route channel
+    local mode="$1" since queued delivered ts route channel answer
     if [[ "${mode}" == open ]]; then bot_apply '.channel_mode="open"'; fi
     since="$(date +%s%3N)"
     queued="$(bun "${SCENARIO_FIXTURES}/fmk-texts.ts" DEFAULT_QUEUED_ACK_REACTION)"
@@ -197,8 +199,9 @@ bot_delivery() {
         channel="${BOT_CHANNEL}"
         if [[ "${route}" == dm ]]; then channel="${BOT_DM}"; fi
         for n in 1 2 3; do
-            bot_push codex78 "${channel}" "Reply exactly ${mode}-${route}-${n}."
-            printf '%s\t%s\n' "${BOT_TS}" "${mode}-${route}-${n}" >> "${BOT_DIR}/${mode}.tsv"
+            answer="${mode^^}78-${route^^}-${n}"
+            bot_push codex78 "${channel}" "Reply with exactly ${answer} and nothing else"
+            printf '%s\t%s\n' "${BOT_TS}" "${answer}" >> "${BOT_DIR}/${mode}.tsv"
         done
     done
     while IFS=$'\t' read -r ts answer; do
@@ -209,14 +212,31 @@ bot_delivery() {
     bot_assert no-permission "${since}"
     bot_peer
 }
+bot_submit_click() {
+    local envelope
+    envelope="$(curl -fsS --max-time 10 -H 'Content-Type: application/json' --data-binary @"$1" "${SCENARIO_SLACK_STUB_URL}/_push" | jq -er .envelope_id)"
+    slack_wait_one_ack "${envelope}"
+}
+bot_tool_turn() {
+    local phase="$1" count="$2" n
+    bot_wait ready
+    bot_push codex78 "${BOT_CHANNEL}" "$3"
+    # Poll only for a new bound request. A click is never retried.
+    for ((n=0; n<count; n++)); do
+        bot_wait tool-open "${BOT_TS}" "${phase}" "${n}"
+        bot_submit_click "${SCENARIO_ROOT}/bot-tool-click.json"
+    done
+    bot_wait reply "${BOT_TS}" "$4"
+    bot_assert tools "${BOT_TS}" "${phase}"
+}
 bot_tools() {
-    bot_turn 'Use reply to post TOOLS78-FIRST as a top-level channel message (omit thread_ts), edit that own post to TOOLS78-EDITED, react white_check_mark on this incoming message, read channel history, then set_channel_delivery to mentions in this channel with a fresh attempt_id and intent assignment. Finally reply in the incoming thread with exactly TOOLS78-DONE.' TOOLS78-DONE
-    bot_assert tools "${BOT_TS}"
+    bot_tool_turn exercise 4 'Use reply to post exactly TOOLS78-FIRST as a top-level channel message (omit thread_ts). Use edit_message to change that post to exactly TOOLS78-EDITED and react with white_check_mark on the incoming message. Use fetch_messages to read channel history. Then use set_channel_delivery to set mentions in this channel with a fresh attempt_id and intent assignment. Call each non-reply tool once in order. Finally reply in the incoming thread with exactly TOOLS78-DONE and nothing else' TOOLS78-DONE
     bot_push codex78 "${BOT_CHANNEL}" 'This unmentioned message must be ignored.' no
     sleep 3
     bot_assert routing
-    bot_turn '<@U0CODEX78BOT> Restore this channel delivery to all using a fresh set_channel_delivery assignment, then reply exactly RESTORED78.' RESTORED78
-    bot_turn 'Reply exactly ROUTING78-RESTORED.' ROUTING78-RESTORED
+    bot_tool_turn restore 1 '<@U0CODEX78BOT> Use set_channel_delivery once to restore this channel to all with a fresh attempt_id and intent assignment. Then reply with exactly RESTORED78 and nothing else' RESTORED78
+    bot_turn 'Reply with exactly ROUTING78-RESTORED and nothing else' ROUTING78-RESTORED
+    bot_assert routing
 }
 bot_files() {
     local upload download
@@ -230,7 +250,7 @@ bot_files() {
     (( upload == 0 && download == 0 ))
 }
 bot_upload() {
-    bot_turn "Send ${BOT_DIR}/files/codex-bot-fixture.txt using reply files, without modifying the bytes. Use text exactly UPLOAD78-DONE." UPLOAD78-DONE
+    bot_turn "Send ${BOT_DIR}/files/codex-bot-fixture.txt using reply files, without modifying the bytes. Use exactly UPLOAD78-DONE as the message text" UPLOAD78-DONE
     bot_assert upload "${BOT_TS}"
 }
 bot_download() {
@@ -243,30 +263,29 @@ bot_download() {
         '.replies.C0CODEX78[$ts]={message:{ts:$ts,user:"U0HUMAN78",files:[{id:"F78ATTACHMENT",name:"codex-bot-fixture.txt",mimetype:"text/plain",size:$m[0].byte_count,url_private_download:$url}]}}' \
         "${control}" > "${BOT_DIR}/control.next"
     mv "${BOT_DIR}/control.next" "${control}"
-    bot_turn "Use download_attachment on message ${ts} in this channel. Then reply exactly FILES78-DONE." FILES78-DONE
+    bot_turn "Use download_attachment on message ${ts} in this channel. Then reply with exactly FILES78-DONE and nothing else" FILES78-DONE
     bot_assert files "${BOT_TS}"
 }
 bot_permission() {
-    local decision="$1" command envelope
+    local decision="$1" command
     command="printf probe-${decision} > ${BOT_DIR}/probe-${decision}"
     bot_wait ready
     bot_push codex78 "${BOT_CHANNEL}" "Request shell approval with sandbox_permissions require_escalated and no prefix_rule. The exact command is on the following line:
 ${command}
-End of command. Wait for the person's Slack decision. If denied, do not retry or write the file another way. Then reply exactly PERMISSION78-${decision}."
+End of command. Wait for the person's Slack decision. If denied, do not retry or write the file another way. Then reply with exactly PERMISSION78-${decision} and nothing else"
     local ts="${BOT_TS}"
     bot_wait permission-open "${decision}"
     bot_assert permission-click "${decision}"
-    envelope="$(curl -fsS --max-time 10 -H 'Content-Type: application/json' --data-binary @"${BOT_DIR}/click.json" "${SCENARIO_SLACK_STUB_URL}/_push" | jq -er .envelope_id)"
-    slack_wait_one_ack "${envelope}"
+    bot_submit_click "${BOT_DIR}/click.json"
     bot_wait reply "${ts}" "PERMISSION78-${decision}"
     bot_assert permission-done "${decision}" "${command}"
 }
 bot_question() {
-    bot_turn 'Ask the person exactly Which fruit? using reply in this thread. Wait for their next Slack message; do not ask in the terminal.' 'Which fruit?'
+    bot_turn 'Ask the person which fruit they prefer using reply in this thread. Use exactly Which fruit as the question text without punctuation. Wait for their next Slack message and do not ask in the terminal.' 'Which fruit'
     local root="${BOT_TS}" envelope
     BOT_TS="$(scenario_ts)"
     bot_assert expect-input codex78 "${BOT_CHANNEL}" "${BOT_TS}" yes
-    envelope="$(slack_push_reply codex78 "${BOT_CHANNEL}" "${root}" 'Plum. Reply exactly FRUIT78-PLUM.' "${BOT_TS}" U0HUMAN78)"
+    envelope="$(slack_push_reply codex78 "${BOT_CHANNEL}" "${root}" 'Plum. Reply with exactly FRUIT78-PLUM and nothing else' "${BOT_TS}" U0HUMAN78)"
     slack_wait_one_ack "${envelope}"
     bot_wait reply "${BOT_TS}" FRUIT78-PLUM
 }
@@ -361,7 +380,7 @@ bot_restore_restart() {
     fi
 }
 bot_seed_conversation() {
-    bot_turn 'Remember this conversation-only fact: MEMORY78-COPPER-ORBIT. Reply exactly STORED78.' STORED78
+    bot_turn 'Remember MEMORY78-COPPER-ORBIT as a conversation-only fact. Reply with exactly STORED78 and nothing else' STORED78
 }
 bot_restart() {
     local kind="$1" since
@@ -397,7 +416,12 @@ bot_mcp_recovery() { bot_assert mcp-recovery "$(< "${BOT_DIR}/recovery.ts")"; }
 bot_pause_for_switch() {
     # Automatic restart remains disabled. A successful pause alone is not proof
     # of exit: the queued checkpoint also requires AD's ended row for this life.
-    bot_ad pause --instance-id "${BOT_ID}" > "${BOT_DIR}/switch-pause.json"
+    local rc
+    bot_ad pause --instance-id "${BOT_ID}" > "${BOT_DIR}/switch-pause.json" || {
+        rc=$?
+        bot_assert switch-pause-refused || :
+        return "${rc}"
+    }
     bot_wait switch-stopped "$1"
 }
 bot_switch() {
@@ -418,7 +442,7 @@ bot_switch() {
     # AD so the accepted input must wait. Carry that input over a second server
     # restart; production startup performs the next Launch on the selected Agent.
     bot_pause_for_switch "before-switch-${agent}.json"
-    bot_push codex78 "${BOT_CHANNEL}" "Reply exactly SWITCH78-WAITING-${agent}."
+    bot_push codex78 "${BOT_CHANNEL}" "Reply with exactly SWITCH78-WAITING-${agent} and nothing else"
     local queued_ts="${BOT_TS}"
     bot_wait switch-queued "before-switch-${agent}.json" "${queued_ts}"
     stop_server
@@ -439,7 +463,7 @@ bot_n3() {
     bot_wait check
     active="$(date +%s.%6N)"
     mark="$(ad_shim_mark)"
-    for n in 1 2 3; do bot_turn "Reply exactly N3-${n}." "N3-${n}"; done
+    for n in 1 2 3; do bot_turn "Reply with exactly N3-${n} and nothing else" "N3-${n}"; done
     bot_wait check
     bot_assert row turn-end.json
     turn="$(jq -er 'select(.state=="waiting") | .state_changed_at' "${BOT_DIR}/turn-end.json")"

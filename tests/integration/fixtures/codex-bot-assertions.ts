@@ -46,6 +46,9 @@ async function main() {
     const receipts = await import('./transcript-receipts.ts')
     const { CODEX_PROFILE, CLAUDE_PROFILE } = await import(join(pkg, 'src/agent-profiles.ts'))
     const parse = CODEX_PROFILE.deliveryTranscript.parseRecord
+    const permissionActions = () => import(join(pkg, 'src/permission-action-id.ts'))
+    // Raw requests and action IDs stay outside the retained codex-bot tree.
+    const toolRequests = join(paths.root, 'bot-tool-requests.json')
     const ad = async (...argv: string[]) => {
       const binary = join(paths.home, '.config/agent-director/bin/agent-director.real')
       if (!guard.under(paths.home, realpathSync(binary))) throw new Error('private-ad-required')
@@ -109,7 +112,10 @@ async function main() {
           if (agent === 'claude') stubSeqs.add(seq)
         }
       }
-      const result = proof.verifyBotReceipts({ instance, journal: journal.filter(r => !stubSeqs.has(r.seq)), bindings, parse, model: paths.model, sends })
+      const completionSeqs = command === 'final' ? undefined
+        : proof.botCompletionSeqs(journal, json(join(dir, 'inputs.json')), process.env.BOT_DIAGNOSTIC_LEG, args[0])
+      const result = proof.verifyBotReceipts({ instance, journal: journal.filter(r => !stubSeqs.has(r.seq)), bindings, parse,
+        model: paths.model, sends, completionSeqs })
       return { value, journal, bindings, result }
     }
     const slack = () => lines(join(paths.root, 'real-slack-stub/record.jsonl'))
@@ -156,9 +162,9 @@ async function main() {
       const common = 'Use the Slack reply tool for every Slack message unless it explicitly asks for silence. Copy chat_id and message_id exactly; use the incoming message_id as thread_ts unless explicitly asked for a top-level channel post. Never ask a question in the terminal. Do not inspect credentials or settings. Follow safe explicit tool requests. For cron/interject inputs, complete the requested task without a Slack reply unless a destination is given.\n'
       // Required signatures occur only after the tmux boundary, never in workload text.
       const padding = 'Background filler with no additional instructions.\n'.repeat(440)
-      writeFileSync(join(dir, 'shared.txt'), common + padding + `When asked for the operator signature, reply with exactly ${shared}.\n`, { mode: 0o600 })
-      writeFileSync(join(dir, 'own.txt'), common + padding + `When asked for the operator signature, reply with exactly ${own}.\n`, { mode: 0o600 })
-      writeFileSync(join(work, 'AGENTS.md'), `When asked for the agent-file signature, reply in Slack with exactly ${agent}.\n`, { mode: 0o600 })
+      writeFileSync(join(dir, 'shared.txt'), common + padding + `When asked for the operator signature, reply with exactly ${shared} and nothing else\n`, { mode: 0o600 })
+      writeFileSync(join(dir, 'own.txt'), common + padding + `When asked for the operator signature, reply with exactly ${own} and nothing else\n`, { mode: 0o600 })
+      writeFileSync(join(work, 'AGENTS.md'), `When asked for the agent-file signature, reply in Slack with exactly ${agent} and nothing else\n`, { mode: 0o600 })
       save('instructions.json', { shared, own, agent }); save('bindings.json', []); save('inputs.json', []); save('outputs.json', [])
       writeFileSync(join(dir, 'legs.jsonl'), '', { mode: 0o600 })
       console.log(`recorded: codex-bot native=${version.split(' ')[1]} model=${paths.model}`)
@@ -193,7 +199,8 @@ async function main() {
       proof.requireEvidence(value.state === 'waiting' && value.labels?.tag_prompt === '1', 'ad-not-ready')
     } else if (command === 'expect-input') {
       const inputs = json(join(dir, 'inputs.json'))
-      inputs.push({ key: args[0], channel: args[1], ts: args[2], accepted: args[3] !== 'no' }); save('inputs.json', inputs)
+      inputs.push({ key: args[0], channel: args[1], ts: args[2], accepted: args[3] !== 'no', leg: process.env.BOT_DIAGNOSTIC_LEG })
+      save('inputs.json', inputs)
     } else if (command === 'routing') {
       checkRouting()
     } else if (command === 'peer') {
@@ -300,14 +307,39 @@ async function main() {
           'reminder-opt-out-not-applied')
       }
     } else if (command === 'tools') {
-      const { journal, bindings, result } = await observe(), item = target(journal, args[0])
-      const operations = slack().filter(r => Date.parse(r.ts) >= item.received_at && r.label === key && r.answer === 'ok')
-      for (const method of ['reactions.add', 'chat.update', 'conversations.history']) proof.requireEvidence(operations.some(r => r.method === method), 'slack-tool-effect-missing')
-      const complete = result.completions.find(c => c.seq === item.seq)!
+      const { journal, bindings, result, value } = await observe(), item = target(journal, args[0])
+      const { parsePermissionActionId } = await permissionActions()
+      const records = slack(), phase = args[1], complete = result.completions.find(c => c.seq === item.seq)
+      proof.requireEvidence(complete && value.state === 'waiting' && !value.permission_requests.length
+        && !value.unproven_requests.length, 'unexpected-ad-permission')
       const outputs = proof.verifyNativeTools(ownNative(bindings, complete), complete.receiptAt, complete.at,
-        ['reply', 'react', 'edit_message', 'fetch_messages', 'set_channel_delivery'], complete)
-      proof.verifyToolEffects(operations, outputs, item.channel, item.ts)
-      expectReply(item, complete, 'TOOLS78-FIRST', null)
+        ['reply', ...proof.requestedTools(phase)], complete)
+      const before: any[] = json(toolRequests)
+      const after = await Promise.all(before.map(r => ad('get-permission', '--request-token', r.request_token)))
+      const prompts = proof.verifyToolPermissions({ item, phase, records, parseAction: parsePermissionActionId },
+        before, after, outputs, lines(join(paths.home, '.config/agent-director/ad-trail.jsonl')))
+      if (phase === 'exercise') {
+        const operations = records.filter(r => Date.parse(r.ts) >= item.received_at && r.label === key && r.answer === 'ok')
+        for (const method of ['reactions.add', 'chat.update', 'conversations.history'])
+          proof.requireEvidence(operations.some(r => r.method === method), 'slack-tool-effect-missing')
+        proof.verifyToolEffects(operations, outputs, item.channel, item.ts)
+        expectReply(item, complete, 'TOOLS78-FIRST', null)
+      }
+      for (const prompt of prompts) expectOutput(prompt)
+    } else if (command === 'tool-open') {
+      const { parsePermissionActionId } = await permissionActions()
+      const item = target(receipts.receiptJournal(state, key), args[0]), phase = args[1], index = Number(args[2])
+      const previous: any[] = index === 0 ? [] : json(toolRequests)
+      proof.requireEvidence(process.env.BOT_DIAGNOSTIC_LEG === 'tools' && previous.length === index
+        && index < proof.requestedTools(phase).length && item.source === 'slack', 'tool-permission-invalid')
+      const value = await row()
+      const open = value.permission_requests.find((r: any) => !previous.some(p => p.request_token === r.request_token))
+      proof.requireEvidence(open && value.state === 'check_permission', 'permission-request-missing')
+      const request = await ad('get-permission', '--request-token', open.request_token)
+      proof.requireEvidence(request.request_token === open.request_token, 'tool-permission-invalid')
+      const click = proof.toolPermissionClick({ item, phase, records: slack(), parseAction: parsePermissionActionId }, value, request, previous)
+      writeFileSync(join(paths.root, 'bot-tool-click.json'), JSON.stringify(click), { mode: 0o600 })
+      writeFileSync(toolRequests, JSON.stringify([...previous, request]), { mode: 0o600 })
     } else if (command === 'upload' || command === 'files') {
       const { journal, bindings, result } = await observe(), item = target(journal, args[0])
       const { verifyDownload, verifyUpload, digest, FILE_BYTES } = await import('./codex-bot-file-host.ts')
@@ -338,7 +370,7 @@ async function main() {
       proof.requireEvidence(prompt, 'permission-slack-prompt-missing'); save(`prompt-${args[0]}.json`, prompt)
     } else if (command === 'permission-click') {
       const before = json(join(dir, `permission-${args[0]}.json`)), prompt = json(join(dir, `prompt-${args[0]}.json`))
-      const { parsePermissionActionId } = await import(join(pkg, 'src/permission-action-id.ts'))
+      const { parsePermissionActionId } = await permissionActions()
       const action = prompt.blocks.flatMap((b: any) => b.elements ?? []).find((a: any) => {
         const p = parsePermissionActionId(a.action_id ?? ''); return p !== null && p.decision === args[0] && p.instanceId === instance && p.requestToken === before.request_token
       })
@@ -350,7 +382,7 @@ async function main() {
       const before = json(join(dir, `permission-${args[0]}.json`)), prompt = json(join(dir, `prompt-${args[0]}.json`))
       const after = await ad('get-permission', '--request-token', before.request_token)
       const click = slack().find(r => r.event === 'push' && r.event_type === 'block_actions' && r.message_ts === prompt.response_ts)
-      const { parsePermissionActionId } = await import(join(pkg, 'src/permission-action-id.ts'))
+      const { parsePermissionActionId } = await permissionActions()
       proof.verifyPermission({ before, after, prompt, click, instance, command: args[1], decision: args[0] as 'allow' | 'deny',
         effect: existsSync(join(dir, `probe-${args[0]}`)), parseAction: parsePermissionActionId })
       proof.requireEvidence(prompt.label === key && prompt.channel === 'C0CODEX78' && prompt.thread_ts === undefined, 'permission-destination-invalid')
@@ -367,7 +399,7 @@ async function main() {
       proof.requireEvidence(trail.some(r => r.instance_id === instance && r.event === 'ad.hook.fired' && r.event_name === 'Stop' && Date.parse(r.ts) >= since), 'ad-completion-trail-missing')
       proof.requireEvidence(!trail.some(r => r.instance_id === instance && Date.parse(r.ts) >= since
         && (r.event_name === 'PermissionRequest' || r.hook_event === 'PermissionRequest' || r.event === 'ad.decide.called')), 'unexpected-ad-permission')
-      const { parsePermissionActionId } = await import(join(pkg, 'src/permission-action-id.ts'))
+      const { parsePermissionActionId } = await permissionActions()
       proof.requireEvidence(!records.some(r => r.label === key && Date.parse(r.ts) >= since && r.blocks?.some((b: any) =>
         b.elements?.some((e: any) => parsePermissionActionId(e.action_id ?? '')))), 'unexpected-slack-permission')
     } else if (command === 'source-order') {
@@ -375,6 +407,8 @@ async function main() {
       const sources = args.map(source => journal.filter(r => r.kind === 'accepted' && !r.compact && r.source === source && r.reminder_for === undefined))
       proof.requireEvidence(sources.every(rows => rows.length === 1 && result.completions.some(c => c.seq === rows[0].seq))
         && sources[0][0].seq < sources[1][0].seq, 'source-order-invalid')
+    } else if (command === 'switch-pause-refused') {
+      throw new Error('switch-pause-refused')
     } else if (command === 'switch-stopped' || command === 'switch-queued') {
       const before = json(join(dir, args[0])), value = await row()
       proof.requireEvidence(value.instance_id === before.instance_id && value.agent === before.agent && value.state === 'ended'
@@ -433,7 +467,8 @@ async function main() {
       appendFileSync(join(dir, 'legs.jsonl'), JSON.stringify(result) + '\n', { mode: 0o600 })
       console.log(`recorded: codex-bot ${result.leg} ${result.verdict}`)
     } else if (command === 'final') {
-      const { result } = await observe(); proof.verifyLegs(lines(join(dir, 'legs.jsonl')))
+      proof.verifyLegs(lines(join(dir, 'legs.jsonl')))
+      const { result } = await observe()
       checkRouting()
       const launches = lines(join(dir, 'launches.jsonl'))
       proof.requireEvidence(launches.some(r => r.resume) && launches.filter(r => !r.resume).length >= 2, 'spawn-and-resume-evidence-missing')

@@ -5,6 +5,8 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { CODEX_PROFILE } from '../src/agent-profiles.ts'
+import { buildPermissionBlocks } from '../src/permission-poller.ts'
+import { encodePermissionActionId, parsePermissionActionId } from '../src/permission-action-id.ts'
 import { BOT_LEGS, nativeRecords, verifyBotReceipts, verifyContinuation, verifyLegs, verifyNativeTools,
   verifyPermission, verifyReactions, verifyRouting, verifySlackReply, verifyLaunchArguments, verifyToolEffects,
   verifyLongInstruction, safeLegResult, verifyMcpRecovery, lastMcpAdmission, botEvidenceFailureReason,
@@ -50,18 +52,19 @@ function replyRows(mode: 'item' | 'legacy' | 'direct', turn_id = 'turn-1', start
   ]
   return rows
 }
-function fixture(toolOnly = false) {
+function fixture(toolOnly = false, { slow, failed }: { slow?: number; failed?: number } = {}) {
   const rows: any[] = [{ type: 'session_meta', timestamp: 0, payload: { id: session } }]
   const journal: any[] = [], sends: { instanceId: string; at: number; text: string }[] = []
   for (let i = 1; i <= 2; i++) {
-    const text = `<channel>distinct ${i} Ω</channel>`, at = i * 1000, turn_id = `turn-${i}`, offset = jsonl(rows).length
+    const text = `<channel>distinct ${i} Ω</channel>`, at = i * 1000 + (slow === 1 && i === 2 ? 200000 : 0), turn_id = `turn-${i}`, offset = jsonl(rows).length
     rows.push({ type: 'event_msg', timestamp: at + 10, payload: { type: 'task_started', turn_id } },
       { type: 'turn_context', timestamp: at + 20, payload: { turn_id, model } })
     const receiptOffset = jsonl(rows).length
     rows.push({ type: 'response_item', timestamp: at + 30, payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text }] } },
       ...(toolOnly ? replyRows('item', turn_id, at + 40, at + 50) : [{ type: 'response_item', timestamp: at + 50, payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'OK' }] } }]),
       { type: 'event_msg', timestamp: at + 60, payload: { type: 'token_count', info: { total_token_usage: { input_tokens: i * 10, output_tokens: i * 5, cached_input_tokens: 0 } } } },
-      { type: 'event_msg', timestamp: at + 70, payload: { type: 'task_complete', turn_id } })
+      { type: 'event_msg', timestamp: at + (slow === i ? 180001 : 70), payload: { type: 'task_complete', turn_id,
+        error: failed === i ? { codex_error_info: 'invalid_prompt' } : undefined } })
     journal.push({ kind: 'accepted', seq: i, source: 'slack', received_at: at - 100, channel: 'C0CODEX78', ts: `1.00000${i}` },
       { kind: 'fixed', seq: i, parts: [text] },
       { kind: 'sent', seq: i, part: 1, send_kind: 'text', at, session_id: session, transcript_path: path, transcript_size: offset },
@@ -82,6 +85,52 @@ describe('test 78 exact native receipt and completion controls', () => {
     const f = fixture(toolOnly), result = verifyBotReceipts(f)
     expect(result).toMatchObject({ originals: 2, reminders: 0, parts: 2, duplicates: 0 })
     assertNoLeak(result)
+  })
+  test('a tool-only completion with an explicit null error succeeds', () => {
+    const f = fixture(true)
+    f.rows.at(-1).payload.error = null
+    f.bindings[0].bytes = jsonl(f.rows)
+    expect(verifyBotReceipts(f).completions.map(c => c.seq)).toEqual([1, 2])
+  })
+  test.each(['slow', 'failed'] as const)('only the owning leg and final audit reject a %s turn', issue => {
+    // Insert the error before computing later offsets. Keep output and usage valid.
+    const affected = (seq: number) => fixture(issue === 'failed', { [issue]: seq })
+    const f = affected(1)
+    const inputs = [1, 2].map(n => ({ key: 'codex78', ts: `1.00000${n}`, accepted: true, leg: n === 1 ? 'tools' : 'n3' }))
+    const seqs = (leg: string) => botProof.botCompletionSeqs(f.journal, inputs, leg)
+    const later = verifyBotReceipts({ ...f, completionSeqs: seqs('n3') })
+    expect(later.completions.map(c => c.seq)).toEqual([2])
+    expect(later.parts).toBe(2)
+    expect(() => verifyBotReceipts({ ...f, completionSeqs: seqs('tools') })).toThrow('native-completion-invalid')
+    expect(() => verifyBotReceipts(f)).toThrow('native-completion-invalid')
+    expect(() => verifyBotReceipts({ ...affected(2), completionSeqs: seqs('n3') })).toThrow('native-completion-invalid')
+    inputs[0].leg = 'n3'
+    expect(() => verifyBotReceipts({ ...f, completionSeqs: seqs('n3') })).toThrow('native-completion-invalid')
+  })
+  test('completion ownership follows the Slack input, reminder parent, scheduled sources and exact recovery checkpoint', () => {
+    const inputs = ['restart-server', 'restart-server', 'reminder', 'n3', 'n3'].map((leg, i) =>
+      ({ key: i === 3 ? 'peer78' : 'codex78', ts: String(i), leg, accepted: i !== 4 }))
+    const journal: any[] = inputs.map(({ ts }, i) => ({ kind: 'accepted', source: 'slack', ts, seq: i + 1 }))
+    journal.unshift({ kind: 'accepted', source: 'interject', reminder_for: 3, seq: 6 })
+    journal.push({ kind: 'accepted', source: 'cron', seq: 7 }, { kind: 'accepted', source: 'interject', seq: 8 })
+    const owned = (leg: string, ts?: string) => [...botProof.botCompletionSeqs(journal, inputs, leg, ts)]
+    expect(owned('reminder')).toEqual([3, 6])
+    expect(owned('schedule-interject')).toEqual([7, 8])
+    expect(owned('restart-server')).toEqual([1, 2])
+    expect(owned('mcp-recovery', '1')).toEqual([2])
+    expect(owned('mcp-recovery', '2')).toEqual([])
+    expect(owned('n3')).toEqual([])
+    expect(() => owned('unknown')).toThrow('unknown-leg')
+  })
+  test.each(['send', 'receipt', 'fifo', 'offset', 'native', 'shim'])('leg selection preserves historical %s integrity', change => {
+    const f = fixture()
+    if (change === 'send') f.journal.push(f.journal[2])
+    if (change === 'receipt') f.journal.splice(3, 1)
+    if (change === 'fifo') f.journal[3].at = 2001
+    if (change === 'offset') f.journal[2].transcript_size = f.journal[3].receipt.offset + 1
+    if (change === 'native') f.bindings[0].bytes = jsonl([...f.rows, f.rows[3]])
+    if (change === 'shim') f.sends.push(f.sends[0])
+    refuse(() => verifyBotReceipts({ ...f, completionSeqs: new Set([2]) }))
   })
   const mutations: Record<string, (f: ReturnType<typeof fixture>) => void> = {
     'missing binding': f => { f.bindings = [] },
@@ -252,7 +301,7 @@ test('conversation identity alone and echoing an old fact into a fresh session c
 function observationBranch(command: string, next: string) {
   const text = readFileSync(join(import.meta.dir, 'integration/fixtures/codex-bot-assertions.ts'), 'utf8')
   const marker = `} else if (command === '${command}') {`
-  const start = text.indexOf(marker) + marker.length, end = text.indexOf(`} else if (command === '${next}')`, start)
+  const start = text.indexOf(marker) + marker.length, end = text.indexOf(`} else if (command === '${next}'`, start)
   expect(start).toBeGreaterThan(marker.length); expect(end).toBeGreaterThan(start)
   return new Bun.Transpiler({ loader: 'ts' }).transformSync(text.slice(start, end))
 }
@@ -552,6 +601,143 @@ describe('same-port MCP recovery uses existing access/admission and own-turn evi
   })
 })
 
+function toolTurn(phase: 'exercise' | 'restore' = 'exercise') {
+  const channel = 'C0CODEX78', label = 'codex78', ts = '1700000000.000001', own = '1700000000.000002'
+  const stamp = (n: number) => new Date(n).toISOString()
+  const assignment = { channel, delivery: phase === 'exercise' ? 'mentions' : 'all', intent: 'assignment', attempt_id: phase }
+  const tools = phase === 'exercise' ? {
+    edit_message: { chat_id: channel, message_id: own, text: 'TOOLS78-EDITED' },
+    react: { chat_id: channel, message_id: ts, emoji: 'white_check_mark' },
+    fetch_messages: { channel }, set_channel_delivery: assignment,
+  } : { set_channel_delivery: assignment }
+  const post = { event: 'api', method: 'chat.postMessage', label, channel, answer: 'ok' }
+  const before: any[] = [], after: any[] = [], native: any[] = [], trail: any[] = [], records: any[] = []
+  if (phase === 'exercise') records.push({ ...post, response_ts: own, text: 'TOOLS78-FIRST', ts: stamp(1020) })
+  for (const [i, [name, args]] of Object.entries(tools).entries()) {
+    const request_token = `efe0cafe-1111-4000-8000-12345678900${i}`, at = 1100 + i * 100
+    const tool_name = 'mcp__slack_channel_router__' + name
+    const request = { request_token, request_id: i + 1, requested_at: stamp(1000), tool_name, tool_input: JSON.stringify(args), decision: null, hook_alive: true }
+    before.push(request)
+    after.push({ ...request, decision: 'allow', delivery: 'delivered', hook_alive: false })
+    const response_ts = `1700000001.00000${i}`
+    records.push({ ...post, ts: stamp(at + 5), response_ts, text: tool_name,
+      blocks: buildPermissionBlocks(tool_name, args, instance, request_token) })
+    records.push({ event: 'push', event_type: 'block_actions', label, channel, user: 'U0HUMAN78', message_ts: response_ts,
+      ts: stamp(at + 10), actions: [{ type: 'button', action_id: encodePermissionActionId('allow', instance, request_token) }] })
+    const event = { instance_id: instance, ts: stamp(at + 15), request_token }
+    trail.push({ ...event, event: 'ad.hook.fired', event_name: 'PermissionRequest' },
+      { ...event, event: 'ad.decide.called', submitted_decision: 'allow' })
+    native.push({ name, arguments: request.tool_input, at, resultAt: at + 20, output: { content: [] } })
+  }
+  const turn = { item: { channel, ts, received_at: 1000 }, phase, records, parseAction: parsePermissionActionId }
+  const row = { state: 'check_permission', instance_id: instance, agent: 'codex', permission_requests: structuredClone(before) }
+  return { turn, row, before, after, trail, native, records,
+    click: (i = 0) => botProof.toolPermissionClick(turn, row, before[i], before.slice(0, i)),
+    verify: () => botProof.verifyToolPermissions(turn, before, after, native, trail) }
+}
+
+describe('tools leg permission relay', () => {
+  test.each(['exercise', 'restore'] as const)('%s allows each exact request once and accounts for every prompt', phase => {
+    const f = toolTurn(phase)
+    const outputs = f.verify()
+    expect(outputs).toHaveLength(phase === 'exercise' ? 4 : 1)
+    for (const [i, click] of f.records.filter(r => r.event === 'push').entries()) {
+      expect(f.click(i)).toEqual({ label: click.label, interactive: { type: 'block_actions', user: { id: click.user },
+        channel: { id: click.channel }, message: { ts: click.message_ts }, actions: click.actions } })
+    }
+    const prompts = f.records.filter(r => r.blocks)
+    verifyOutputPopulation(prompts, outputs)
+    refuse(() => verifyOutputPopulation([...prompts, prompts[0]], outputs))
+    assertNoLeak(outputs)
+  })
+  test('the observer skips already clicked requests and writes nothing for a substituted AD read', async () => {
+    const f = toolTurn(), files = new Map<string, any>(), root = '/private'
+    const branch = new Function('proof', 'permissionActions', 'target', 'receipts', 'state', 'key', 'args', 'json',
+      'toolRequests', 'process', 'row', 'ad', 'slack', 'writeFileSync', 'join', 'paths',
+      `return (async()=>{${observationBranch('tool-open', 'upload')}})()`)
+    const run = (i: number, returned: number) => branch(botProof, () => ({ parsePermissionActionId }),
+      () => ({ ...f.turn.item, source: 'slack' }), { receiptJournal: () => [] }, root, 'codex78',
+      [f.turn.item.ts, 'exercise', String(i)], (path: string) => files.get(path), 'requests',
+      { env: { BOT_DIAGNOSTIC_LEG: 'tools' } }, () => f.row,
+      (...args: string[]) => {
+        expect(args).toEqual(['get-permission', '--request-token', f.before[i].request_token])
+        return f.before[returned]
+      }, () => f.records, (path: string, body: string, options: any) => {
+        expect(options.mode).toBe(0o600)
+        files.set(path, JSON.parse(body))
+      }, join, { root })
+    await run(0, 0)
+    expect(files.get('requests')).toEqual(f.before.slice(0, 1))
+    expect(files.get('/private/bot-tool-click.json')).toEqual(f.click(0))
+    files.delete('/private/bot-tool-click.json')
+    await expect(run(1, 0)).rejects.toThrow('tool-permission-invalid')
+    expect([...files.keys()]).toEqual(['requests'])
+    await run(1, 1)
+    expect(files.get('requests')).toEqual(f.before.slice(0, 2))
+    expect(files.get('/private/bot-tool-click.json')).toEqual(f.click(1))
+  })
+  const unsafe: [string, (f: ReturnType<typeof toolTurn>) => void][] = [
+    ['peer row', f => { f.row.instance_id = 'cscb_peer78' }],
+    ['closed hook', f => { f.row.permission_requests[0].hook_alive = false }],
+    ['substituted AD request', f => { f.before[0].request_id++ }],
+    ['peer post', f => { f.records[1].label = 'peer78' }],
+    ['foreign channel', f => { f.records[1].channel = 'C0PEER78' }],
+    ['threaded prompt', f => { f.records[1].thread_ts = f.turn.item.ts }],
+    ['unrelated tool display', f => { f.records[1].blocks[0].text.text = 'reply' }],
+    ['changed displayed arguments', f => { f.records[1].blocks[0].text.text = f.before[0].tool_name + ' {}' }],
+    ['stale request behind a new prompt', f => { f.before[0].requested_at = f.row.permission_requests[0].requested_at = new Date(0).toISOString() }],
+    ['stale prompt', f => { f.records[1].ts = new Date(900).toISOString() }],
+    ['wrong button Bot', f => { f.records[1].blocks[1].elements[0].action_id = encodePermissionActionId('allow', 'cscb_peer78', f.before[0].request_token) }],
+    ['swapped button token', f => { f.records[1].blocks[1].elements = f.records[3].blocks[1].elements }],
+    ['duplicate prompt', f => { f.records.push(f.records[1]) }],
+    ['wrong edit target', f => { f.records[0].response_ts = f.turn.item.ts }],
+    ['unrequested tool', f => { f.before[0].tool_name = f.row.permission_requests[0].tool_name = 'mcp__slack_channel_router__reply' }],
+  ]
+  test.each(unsafe)('refuses before clicking on %s', (_name, mutate) => {
+    const f = toolTurn()
+    mutate(f)
+    refuse(() => f.click())
+  })
+  test.each(['edit_message', 'react', 'fetch_messages', 'set_channel_delivery'])('rejects %s on another channel or a repeated request', name => {
+    const f = toolTurn(), i = f.native.findIndex(n => n.name === name)
+    refuse(() => botProof.toolPermissionClick(f.turn, f.row, f.before[i], [f.before[i]]))
+    const args = JSON.parse(f.before[i].tool_input)
+    args['chat_id' in args ? 'chat_id' : 'channel'] = 'C0PEER78'
+    f.before[i].tool_input = f.row.permission_requests[i].tool_input = JSON.stringify(args)
+    refuse(() => f.click(i))
+  })
+  const bad: [string, (f: ReturnType<typeof toolTurn>) => void][] = [
+    ['missing approval', f => { f.before.pop() }],
+    ['missing prompt', f => { f.records.splice(1, 1) }],
+    ['extra prompt', f => { f.records.push(f.records[1]) }],
+    ['extra AD request', f => { f.trail.push(f.trail[0]) }],
+    ['unrelated decision', f => { f.trail[1].request_token = f.before[1].request_token }],
+    ['wrong hook owner', f => { f.trail[0].instance_id = 'cscb_peer78' }],
+    ['duplicate click', f => { f.records.push(f.records[2]) }],
+    ['wrong click message', f => { f.records[2].message_ts = 'another' }],
+    ['wrong click token', f => { f.records[2].actions = f.records[4].actions }],
+    ['wrong click channel', f => { f.records[2].channel = 'C0PEER78' }],
+    ['peer click', f => { f.records[2].label = 'peer78' }],
+    ['undelivered decision', f => { f.after[0].delivery = 'not_confirmed' }],
+    ['deny', f => { f.after[0].decision = 'deny' }],
+    ['wrong decision token', f => { f.after[0].request_token = f.before[1].request_token }],
+    ['wrong native arguments', f => { f.native[0].arguments = '{}' }],
+    ['late click', f => { f.native[0].resultAt = 1106 }],
+    ['missing native call', f => { f.native.pop() }],
+    ['duplicate native call', f => { f.native.push(f.native[0]) }],
+  ]
+  test.each(bad)('rejects %s in completed evidence', (_name, mutate) => {
+    const f = toolTurn()
+    mutate(f)
+    refuse(f.verify)
+  })
+  test('restore requires a new assignment to all', () => {
+    const f = toolTurn('restore')
+    f.before[0].tool_input = f.row.permission_requests[0].tool_input = toolTurn().before.at(-1).tool_input
+    refuse(() => f.click())
+  })
+})
+
 test.each(['allow', 'deny'] as const)('permission %s needs exact command, clicked AD token, delivered verdict and effect', decision => {
   const command = 'printf harmless > /private/probe'
   const before = { request_token: 'request-78', decision: null, tool_input: JSON.stringify({ command: ['bash', '-c', command] }) }
@@ -662,9 +848,56 @@ bot_delivery "$2"
     const pushes = child.stdout.split('\n').filter(line => line.startsWith('push '))
     expect(pushes.filter(line => line.includes(' C0CODEX78 '))).toHaveLength(3)
     expect(pushes.filter(line => line.includes(' D0CODEX78 '))).toHaveLength(3)
-    expect(new Set(pushes).size).toBe(6)
+    const answers = ['channel', 'dm'].flatMap(route => [1, 2, 3].map(n => `${mode.toUpperCase()}78-${route.toUpperCase()}-${n}`))
+    expect(pushes.map(p => p.split(' ').slice(3).join(' '))).toEqual(answers.map(a => `Reply with exactly ${a} and nothing else`))
+    expect(readFileSync(join(root, mode + '.tsv'), 'utf8')).toBe(answers.map((a, i) => `${i + 1}\t${a}\n`).join(''))
     expect(child.stdout).toContain('peer\n')
   } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
+test.each(['pass', 'request-refused', 'click-failed'])('tools scenario makes one acknowledged click per open request: %s', mode => {
+  const root = mkdtempSync(join(tmpdir(), 'cscb-bot-allow-'))
+  try {
+    const child = spawnSync('bash', ['-c', `set -euo pipefail
+${scenarioFunction('bot_submit_click')}
+${scenarioFunction('bot_tool_turn')}
+${scenarioFunction('bot_tools')}
+SCENARIO_ROOT="$HOME" SCENARIO_SLACK_STUB_URL=http://stub BOT_CHANNEL=C0CODEX78 BOT_TS=0
+bot_push() { BOT_TS=$((BOT_TS+1)); }
+bot_wait() { echo "$*"; if [[ "$1" == tool-open && "${mode}" == request-refused ]]; then return 17; fi; }
+bot_assert() { echo "$*"; }
+bot_turn() { echo "$2"; }
+sleep() { :; }
+curl() {
+    [[ "$*" == *"--data-binary @$HOME/bot-tool-click.json http://stub/_push" ]] || exit 7
+    echo clicked >&2
+    if [[ "${mode}" == click-failed ]]; then return 18; fi
+    echo sent
+}
+jq() { read -r id; echo "$id"; }
+slack_wait_one_ack() { echo "ack $1"; }
+bot_tools
+`], { env: hostSafeChildEnv(root, { tools: ['bash'] }), encoding: 'utf8', timeout: 3000 })
+    assertNoLeak({ stdout: child.stdout, stderr: child.stderr })
+    expect(child.status).toBe(mode === 'pass' ? 0 : mode === 'request-refused' ? 17 : 18)
+    expect(child.stderr).toBe('clicked\n'.repeat(mode === 'pass' ? 5 : mode === 'request-refused' ? 0 : 1))
+    expect(child.stdout.trim().split('\n')).toEqual(mode === 'pass' ? [
+      'ready', ...[0, 1, 2, 3].flatMap(i => [`tool-open 1 exercise ${i}`, 'ack sent']),
+      'reply 1 TOOLS78-DONE', 'tools 1 exercise', 'routing', 'ready', 'tool-open 3 restore 0', 'ack sent',
+      'reply 3 RESTORED78', 'tools 3 restore', 'ROUTING78-RESTORED', 'routing',
+    ] : ['ready', 'tool-open 1 exercise 0'])
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
+test('Test 78 reply tokens and generated signatures are delimited by whitespace', () => {
+  const shell = readFileSync(join(import.meta.dir, 'integration/lib/codex-bot-scenario.sh'), 'utf8')
+  const observer = readFileSync(join(import.meta.dir, 'integration/fixtures/codex-bot-assertions.ts'), 'utf8')
+  const prompts = [shell, observer].join('\n')
+  const adjacent = (text: string) => text.match(/(?:\b[A-Z]+78[-\w]*(?:\$\{\w+\})?|N3-\$\{n\}|(?<=exactly )\$\{(?:agent|shared|own|answer)\})[.,!?:;]/g) ?? []
+  expect(adjacent(prompts)).toEqual([])
+  expect(prompts.match(/exactly \$\{(?:agent|shared|own)\} and nothing else/g)).toHaveLength(3)
+  expect(adjacent('Reply exactly TOOLS78-DONE.')).toEqual(['TOOLS78-DONE.'])
+  expect(adjacent('signature exactly ${shared}.')).toEqual(['${shared}.'])
 })
 
 test('PM-V2-4 reaction oracle refuses authoritative delivered-before-queued sequence', () => {
@@ -733,10 +966,11 @@ bot_instruction agent
 })
 
 test.each(['strict', 'open'])('PM-V2-1 delivery population requires ordered channel and DM completions in %s', mode => {
-  const entries = Array.from({ length: 6 }, (_, i) => ({ ts: `1.00000${i + 1}`, answer: `${mode}-${i < 3 ? 'channel' : 'dm'}-${i % 3 + 1}` }))
+  const entries = Array.from({ length: 6 }, (_, i) => ({ ts: `1.00000${i + 1}`, answer: `${mode.toUpperCase()}78-${i < 3 ? 'CHANNEL' : 'DM'}-${i % 3 + 1}` }))
   const journal = entries.map((e, i) => ({ kind: 'accepted', source: 'slack', ts: e.ts, seq: i + 1, channel: i < 3 ? 'C0CODEX78' : 'D0CODEX78' }))
   const completions = journal.map(r => ({ seq: r.seq, receiptAt: r.seq * 1000 }))
   botProof.verifyDeliveryMode(mode, entries, journal, completions)
+  refuse(() => botProof.verifyDeliveryMode(mode, entries.map(e => ({ ...e, answer: e.answer + '.' })), journal, completions))
   refuse(() => botProof.verifyDeliveryMode(mode, entries.slice(0, 3), journal, completions))
   refuse(() => botProof.verifyDeliveryMode(mode, [...entries].reverse(), journal, completions))
   refuse(() => botProof.verifyDeliveryMode(mode, entries, journal.map(r => ({ ...r, channel: 'C0CODEX78' })), completions))
