@@ -691,8 +691,8 @@ test('collab1 failed-run manifest hashes and transfers all retained snapshot fil
   const result = await collectCollab({ async call(argv) {
     calls.push(argv)
     if (argv[0] === 'scp') {
-      expect(argv.slice(0, 3)).toEqual(['scp', '-r', `${CODEX_HOST}:${remote}/evidence`])
-      cpSync(remoteEvidence, argv[3], { recursive: true })
+      expect(argv.slice(0, 4)).toEqual(['scp', '-r', '-p', `${CODEX_HOST}:${remote}/evidence`])
+      cpSync(remoteEvidence, argv[4], { recursive: true })
       return { code: 0, text: '' }
     }
     return { code: 0, text: JSON.stringify(manifest) }
