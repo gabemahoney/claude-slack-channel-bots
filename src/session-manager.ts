@@ -4614,8 +4614,8 @@ const workingRowWaits = new Map<string, WorkingRowWait>()
 /**
  * Personas whose launch in flight has not started its wait for a `working`
  * row yet, but whose teardown already cancelled it: a wait that launch
- * starts is cancelled from its first check. Forgotten when the launch settles
- * (`spawnForPersona`).
+ * starts is cancelled from its first check. Forgotten when the last live
+ * registration for the persona is released.
  */
 const cancelledLaunchWaits = new Set<string>()
 
@@ -8572,7 +8572,6 @@ async function reuseCoveredWithoutTranscript(key: string, error: AgentDirectorEr
     ready: () => ready() && !isAtCap(key, RESTART_FAILURE_CAP),
     reuse: async reuseOptions => {
       attempted = true
-      const previousLaunch = inFlightLaunches.get(key)
       const launch = runInAttempt(key, 'launch', async (attempt): Promise<SpawnPersonaResult> => {
         const reused = await reuseSpawnForPersona(persona, config, reuseOptions)
         if (isReuseSpawnCollided(reused)) {
@@ -8581,12 +8580,9 @@ async function reuseCoveredWithoutTranscript(key: string, error: AgentDirectorEr
         }
         return retryingWhenArmed(reused, attempt)
       })
-      inFlightLaunches.set(key, launch)
+      registerLaunch(key, launch)
       try { return await launch } finally {
-        if (inFlightLaunches.get(key) === launch) {
-          if (previousLaunch) inFlightLaunches.set(key, previousLaunch)
-          else { inFlightLaunches.delete(key); cancelledLaunchWaits.delete(key) }
-        }
+        releaseLaunch(key, launch)
       }
     },
   })
@@ -11882,14 +11878,39 @@ function endLaunchCallWindow(
 }
 
 
-const inFlightLaunches = new Map<string, Promise<SpawnPersonaResult>>()
+// Covered reconnects can overlap an outer launch and each other. Readers
+// join the newest live launch, but owners can finish in any order.
+const launchRegistrations = new Map<string, Promise<SpawnPersonaResult>[]>()
+const inFlightLaunches = {
+  has: (key: string) => launchRegistrations.has(key),
+  get: (key: string) => launchRegistrations.get(key)?.at(-1),
+}
+
+function registerLaunch(key: string, launch: Promise<SpawnPersonaResult>): void {
+  const live = launchRegistrations.get(key)
+  if (live) live.push(launch)
+  else launchRegistrations.set(key, [launch])
+}
+
+function releaseLaunch(key: string, launch: Promise<SpawnPersonaResult>): void {
+  const live = launchRegistrations.get(key)
+  if (!live) return
+  const index = live.indexOf(launch)
+  if (index === -1) return
+  live.splice(index, 1)
+  if (live.length === 0) {
+    launchRegistrations.delete(key)
+    // A covered predecessor may still start its cancelled working-row wait.
+    cancelledLaunchWaits.delete(key)
+  }
+}
 
 
 export function _resetInFlightLaunches(): void {
   resumesEndedAmbiguous.clear()
   resumeOutcomeHolds.clear()
   cancelAllOwnRowSettles()
-  inFlightLaunches.clear()
+  launchRegistrations.clear()
   tagUpgradeCandidates.clear()
   tagUpgradeReads.clear()
   cancelledLaunchWaits.clear()
@@ -12043,15 +12064,11 @@ export async function spawnForPersona(
   const launch = runInAttempt(key, 'launch', async (attempt) =>
     retryingWhenArmed(await runPersonaLadder(persona, config, isStartup, ref, configDirLabel, hooks, carriedIn), attempt),
   )
-  inFlightLaunches.set(key, launch)
+  registerLaunch(key, launch)
   try {
     return await launch
   } finally {
-    if (inFlightLaunches.get(key) === launch) {
-      inFlightLaunches.delete(key)
-      // a teardown's cancel of this launch's wait ends with it, and
-      cancelledLaunchWaits.delete(key)
-    }
+    releaseLaunch(key, launch)
   }
 }
 
@@ -13502,7 +13519,12 @@ export async function launchForLiveRowSequence(
       `${LIVE_ROW_SEQUENCE_LOG_PREFIX} a launch for ${ref} is in flight — the sequence's launch waits for it to settle`,
     )
   }
-  while (inFlightLaunches.has(key) && request.stop?.reason === undefined) await whenLaunchSettledOrStopped(key, request.stop)
+  while (inFlightLaunches.has(key) && request.stop?.reason === undefined) {
+    const waitingFor = inFlightLaunches.get(key)
+    await whenLaunchSettledOrStopped(key, request.stop)
+    // Defence in depth: never spin on the same settled promise. A replacement still needs its own wait.
+    if (inFlightLaunches.get(key) === waitingFor) break
+  }
   // a sequence stopped meanwhile (its teardown, shutdown, the
   // latch) makes no call; nothing is registered as in flight.
   const stoppedFor = request.stop?.reason
@@ -13519,14 +13541,14 @@ export async function launchForLiveRowSequence(
     if (result.action === LIVE_ROW_OUTCOME_NOT_LAUNCHED || isUnstoppedFailure(result)) return { key, action: SPAWN_ACTION_RETRYING }
     return result
   })
-  inFlightLaunches.set(key, asLaunch)
+  // The caller awaits the original. Observe rejection of the mapped promise
+  // even when nobody joins it, without changing the result for joiners.
+  void asLaunch.catch(() => { /* the sequence caller handles the rejection */ })
+  registerLaunch(key, asLaunch)
   try {
     return await launch
   } finally {
-    if (inFlightLaunches.get(key) === asLaunch) {
-      inFlightLaunches.delete(key)
-      cancelledLaunchWaits.delete(key)
-    }
+    releaseLaunch(key, asLaunch)
   }
 }
 
@@ -18100,7 +18122,7 @@ async function latchRecheckLaunch(
   const params = buildSpawnParams(persona, config, configDirLabelValue(configDir.realPath, spawnHomeDir()))
   endPromptRowDeferral(key)
   const launch = runInAttempt(key, 'launch', () => latchRecheckLaunchCall(call, found, ref, params, lastRead, deps.latch))
-  inFlightLaunches.set(key, launch)
+  registerLaunch(key, launch)
   try {
     const result = await launch
     // a definite answer is handled by its own class, counting
@@ -18108,10 +18130,7 @@ async function latchRecheckLaunch(
     countLaunchOutsideRestartWork(key, ref, result, `[slack] ${LATCH_RECHECK_SITE}:`)
     return result.action
   } finally {
-    if (inFlightLaunches.get(key) === launch) {
-      inFlightLaunches.delete(key)
-      cancelledLaunchWaits.delete(key)
-    }
+    releaseLaunch(key, launch)
   }
 }
 
@@ -19222,7 +19241,7 @@ async function runForcedLaunch(
   forcedLaunchObservers.set(key, observer)
   console.error(`${FORCED_LAUNCH_LOG_PREFIX} ${what} of ${ref} — no row state decides it (a test seam for tests/integration/fixtures/fmk-driver.ts)`)
   const launch = runInAttempt(key, 'launch', async (attempt) => retryingWhenArmed(await call(ref, configDirLabel), attempt))
-  inFlightLaunches.set(key, launch)
+  registerLaunch(key, launch)
   let result: SpawnPersonaResult
   let counted: boolean
   try {
@@ -19231,10 +19250,7 @@ async function runForcedLaunch(
     countLaunchOutsideRestartWork(key, ref, result, FORCED_LAUNCH_LOG_PREFIX)
   } finally {
     if (forcedLaunchObservers.get(key) === observer) forcedLaunchObservers.delete(key)
-    if (inFlightLaunches.get(key) === launch) {
-      inFlightLaunches.delete(key)
-      cancelledLaunchWaits.delete(key)
-    }
+    releaseLaunch(key, launch)
   }
   const { settled } = seen
   const base = { called: settled !== undefined, result, counted, latched: latchedAfter(result) }

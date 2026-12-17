@@ -386,9 +386,10 @@ export function expandHomePath(path: string, home: string): string {
 export type UpgradeSettingValue = string | number | boolean
 /**
  * Current top-level keys `materialize --setting` may name: the loader's
- * (src/config.ts PERSONA_TOP_LEVEL_KEYS and its test keys) less `personas`,
- * `channel_mode` and the object-valued `test_timer_overrides`. The unit suite
- * holds this list to the loader's.
+ * (src/config.ts PERSONA_TOP_LEVEL_KEYS and its test keys) less the refused
+ * settings below. Each allowed key must also exist in 0.18.0, since settings
+ * reach the interrupted variant's old applied baseline. The unit suite holds
+ * these sets to the current loader and the pinned 0.18.0 keys.
  */
 export const UPGRADE_SETTING_KEYS = [
   'bind', 'port', 'session_restart_delay', 'health_check_interval', 'exit_timeout', 'stop_timeout', 'mcp_config_path',
@@ -397,10 +398,11 @@ export const UPGRADE_SETTING_KEYS = [
   'stop_hook_bootstrap', 'cron_table_path', 'cron_log_path', 'cron_log_max_bytes',
   'queued_ack_reaction', 'ack_reaction', 'reply_chunk_limit', 'reply_chunk_mode', 'test_mcp_drop_endpoint',
 ] as const
-/** Keys `materialize --setting` refuses by name, and why: each would change what a case tests. */
+/** Keys `materialize --setting` refuses by name: case-owned, unsupported or removed settings. */
 export const UPGRADE_REFUSED_SETTINGS: Readonly<Record<string, string>> = {
   personas: 'the case sets the personas',
   channel_mode: 'the case sets the channel mode',
+  box_admin_channel: '0.18.0 does not support it',
   allow_invited_channels: 'it has been removed',
   invited: 'it has been removed',
   claude_director_poll_interval_ms: 'it has been removed (renamed agent_director_poll_interval_ms)',

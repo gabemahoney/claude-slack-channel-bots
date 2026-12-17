@@ -2322,8 +2322,16 @@ a message whose outcome is unknown.
 | `lookup-retention_expired` | Lookup retention expired. CSCB keeps its existing warning and lookup-only checks every 60 seconds. |
 | `cant_send:…: same-pair repeat refused; original outcome unknown` | A safe capacity/coverage refusal of a repeat consumes its budget and backs off. It does not prove that the original submission was refused and permits no new ID or raw-key fallback. |
 | `cant_send:…`, `final-…`, or `CSCB bug: malformed covered …` | The attempt is retained as blocked. Report repair-required or malformed calls with the log lines; unchanged retries are disabled. |
-| `unresolved legacy input: covered delivery held for operator review seq=<seq> ts=<ts>` and `covered-legacy-held: persona=<key> seq=<seq> ts=<ts> branch=<branch>` | The branch is `no-session`, `no-observed-later-launch`, `receipt-incomplete`, `receipt-unavailable`, `unknown-outcome` or `custody-block`, logged once per item/branch per process, separately from notice deduplication. Receipt branches insert `incomplete=[...]` before `branch`; see the candidate fields below. `no-observed-later-launch` means CSCB has no saved later-launch evidence for this row and conversation; it keeps the message and rechecks, including after a server restart. Evidence is either a full pending-row observation or CSCB's successful resume of a previously read row, with that resume call starting after the send and the current row still matching. A status timestamp or waiting/working alone cannot grant that evidence. A server restart preserves saved evidence; without it the hold continues. CSCB holds a typed send only while its receipt cannot be decided or its outcome is unknown. An undecided receipt (a missing reference or missing, unreadable, malformed or unfinished required transcript, unavailable receipt observation, missing session, or no later launch) is checked again; its notice says CSCB keeps the queued message and checks it again. Once Busy Send is running in a launch started after the typed send, CSCB keeps checking the undecided receipt; as soon as a check decides it, CSCB records delivery or resends once itself, without another restart or Operator action. A read can miss a late take-in by a previous process, so this receipt-based recovery can still duplicate a message. Only an unknown outcome, including retained input-custody uncertainty, needs the Operator; that notice says CSCB will not resend automatically. Keep journal/quarantine files and follow [Held legacy input](../../docs/troubleshooting.md#held-legacy-input) for the human terminal/draft check and recovery. Both notices name the Slack ts, carry the human-only footer and name no operator command. Once the covered row is observed, an input hold or lack of readiness to send does not suppress this notice. A plain send to another known session, with no unknown outcome or input-custody block, is released into covered delivery at the new Launch. |
+| `unresolved legacy input: covered delivery held for operator review seq=<seq> ts=<ts>` | CSCB rechecks an undecided receipt. For `unknown-outcome` or `custody-block`, CSCB will not resend automatically. In those two cases, preserve the journal and any quarantine files, check the terminal and resolve any draft before [reviewing the head](#abandoning-a-stuck-head). |
+| `unresolved legacy input: seq=<seq> ts=<ts> required transcript missing, unreadable or malformed.` | The Error gives recovery steps for this head. See **Required transcript warning** below. |
+| `covered-legacy-held: persona=<key> seq=<seq> ts=<ts> branch=<branch>` | Look for `no-session`, `no-observed-later-launch`, `receipt-incomplete`, `receipt-unavailable`, `unknown-outcome` or `custody-block`. Receipt branches insert `incomplete=[...]` before `branch`. |
 | `damaged-submission` | The submission identity is uncertain. Keep the journal and any quarantine file for investigation; do not replay it. |
+
+A held Typed send blocks later messages. Once CSCB observes a covered row, an input hold or lack of send readiness does not suppress the notice. A plain send to another known session with no unknown outcome or input-custody block enters covered delivery at the new Launch.
+
+For the same session, `no-observed-later-launch` means CSCB lacks saved evidence of a launch after the send. Evidence comes from a full pending row or a successful CSCB resume call started after the send with the previously read row still matching. A restart preserves saved evidence, but a status timestamp or waiting/working state alone cannot supply it.
+
+Once Busy Send runs in that later launch, CSCB keeps checking the undecided receipt. A full match records delivery, and a complete read proving absence permits one automatic resend. A read can miss a late take-in by a previous process, so this recovery can still duplicate a message.
 
 For legacy receipt holds, `receipt-incomplete` means an observation exists but cannot prove absence; `receipt-unavailable` means there is no observation, such as when fixed text or the receipt adapter is unavailable. Both carry `incomplete=[...]`; it is `[]` when candidate detail is unavailable. Other branches omit this field.
 
@@ -2337,9 +2345,19 @@ Each entry lists an incomplete candidate, including ignored history when another
 
 Existing history is `history-before-send` only when every AD archive entry for its exact path has a valid `recorded_at` bound ending at or before the earliest unrefused send for this item/part. Timestamp precision is conservative: an archive recorded in the send's own whole second remains ambiguous and required, as do absent or invalid bounds. Removed history supplies no cached receipt evidence; all existing history is still searched for a full positive receipt.
 
-CSCB rechecks required failures on its normal schedule; a repaired file or reference can let it decide and continue. Do not fabricate an empty required transcript, delete history or edit queue records to force a resend. For a persistent `receipt-unavailable`, preserve the queue and report the matching preparation/receipt diagnostics.
+**Required transcript warning.** With no full matching receipt, look for a `required: true` candidate whose `basis` is `current` or `recorded-send` and whose `reasons` include `missing`, `io` or `malformed`. A missing reference qualifies, as does `malformed` together with `unfinished`.
 
-Candidate details stay in the server log, with paths JSON-escaped (controls and non-ASCII characters are inert); they contain no message, parser or exception text. Slack notices keep their existing text and per-item/process deduplication.
+An unfinished line alone, a history-only failure or `receipt-unavailable` gets the ordinary recheck notice.
+
+The required transcript warning says CSCB keeps checking, but without a valid read or a full receipt the hold will not clear on its own. A human must check the bot terminal and resolve any leftover draft. If the reviewed head is still stuck, run [`abandon-message` for that head](#abandoning-a-stuck-head) as the server Error directs.
+
+Do not fabricate an empty required transcript, delete history or edit queue records to force a resend. For a persistent `receipt-unavailable`, preserve the queue and report the matching preparation/receipt diagnostics.
+
+**Repeat warnings.** CSCB issues one legacy notice and one Error per item per server process. If the first notice was generic, the first required transcript failure adds one more specific notice and Error, even if the branch stays `receipt-incomplete`.
+
+Further checks of the same failure stay silent, even if the reason changes. CSCB logs `covered-legacy-held` once per item and branch per process, refreshing the details once for that first failure if the branch was already logged.
+
+Candidate paths stay in the server log as escaped JSON, without message, parser or exception text. Each Slack notice names the Slack ts, points to [Held legacy input](../../docs/troubleshooting.md#held-legacy-input) and carries the human-only footer without naming an operator command.
 
 The `covered-delivery-held` info line has the prefix `[slack] delivery persona=<key>: ` and logs
 once per caller/request pair for each distinct `(class, reason, wait_reason)`
@@ -2357,20 +2375,18 @@ Pair order; a batch drains without a one-second delay between its completions.
 Final `delivered_confirmed`, or Final `sent_unconfirmed` with
 `handed_over_not_proven` / `wait_turn_raced`, records delivery and
 advances the queue after it is saved. Completion proves neither agent take-in
-nor a Slack reply; CSCB never resends that Message. A kill, agent crash/OOM,
-host restart or plain pause during a hand-over can still lose a
-Message recorded delivered. The `wait_turn_raced` info line reports that
-uncertainty; see [Other lines you may see](#other-lines-you-may-see).
+nor a Slack reply. CSCB never resends that Message.
+
+A kill, agent crash/OOM, host restart or plain pause during a hand-over can
+still lose a Message recorded delivered. The `wait_turn_raced` info line
+reports that uncertainty. See [Other lines you may see](#other-lines-you-may-see).
+
 Final `not_started` permits a new send only when AD explicitly says it is
 safe with a new ID. CSCB audits later Pairs, retires their `not_started`
 attempts and waits 60 seconds before resending in queue order. Safe capacity
-refusals back off; other refusals block. A legacy Typed send blocks successors
-while its receipt is undecided or its outcome is unknown. Once Busy Send runs
-in a launch started after the typed send, CSCB keeps checking the undecided
-receipt. A check that decides it records delivery or resends once, without
-another restart or Operator action. Only an unknown outcome needs the Operator; see
-[Held legacy input](../../docs/troubleshooting.md#held-legacy-input), including
-the residual duplicate risk of a late take-in absent from the receipt read.
+refusals back off and other refusals block.
+
+For a legacy Typed send blocking successors, follow [Held legacy input](../../docs/troubleshooting.md#held-legacy-input).
 
 Covered reply reminders wait for AD's `delivery.awaiting_turn_start` to be
 zero as well as the normal working-to-waiting observation. Missing data is
@@ -2429,6 +2445,14 @@ a restart. A warning can therefore remain unchanged if recovery was not observed
 before then or both correction attempts failed; requests already sent to Slack
 may still complete after cancellation.
 
+### Handover held
+
+- **Meaning:** `Handover held` names the persona, elapsed hold and currently held message count after a continuous `handover_in_progress` wait lasting more than about 15 minutes, while agent-director reports covered delivery and `delivery.awaiting_turn_start` greater than zero. Other waits and zero pending Turn Starts do not raise it. This is separate from **Delivery stuck**.
+- **Destinations:** The persona's notice destination and, when set, server-wide `box_admin_channel`. Both use that persona's Slack identity; invite its app to the box-admin channel. Identical channel destinations get one copy. A failed box-admin post retries independently without holding ordinary persona notices. The `persona-destination-failed` line names the failed channel and says `holding its box-admin notices and retrying with backoff`; fix the Slack error as for a normal destination.
+- **Fix (human only):** End this persona's Launch with `claude-slack-channel-bots clean_restart <persona>` (the notice supplies its key), or use `agent-director pause --instance-id cscb_<key>`, check that it ended, then `agent-director resume --instance-id cscb_<key> --delivery busy_send`. Named restart needs the running server's automatic restart enabled; with `session_restart_delay: 0`, use the agent-director steps. Keep queued messages; do not resend them.
+- **Clear:** One `Handover hold cleared` line goes to the same destination roles when the qualifying hold clears or the queue drains, only if an alert was raised. No repeat alert while the same hold continues; a later hold starts a new interval. Persona teardown and server shutdown forget the in-memory episode silently; a CSCB restart starts a new interval.
+- **Setting:** `box_admin_channel` is optional, server-wide only, and accepts a Slack channel ID starting `C` or `G`, never a channel name, user ID, `dm` or `null`. Confirm the edit and restart the server for it to take effect. Unset leaves only the persona destination.
+
 ### Delivery stuck
 
 This notice, including `covered-held`, is posted to the persona's
@@ -2480,9 +2504,12 @@ do not.
 Persona-level outage, prompt, launch, permission, working and native-prompt
 notices do not suppress this backstop. A still-stalled Head reports once more
 300 seconds after a CSCB restart, independently of historical queue age or a
-durable *Message not taken in* mark. A durable covered block or held legacy
-send instead repeats its blocked notice once at the first qualified check,
-suppressing the generic report for that Stall.
+durable *Message not taken in* mark.
+
+A durable covered block or held legacy send instead repeats its blocked
+notice once at the first qualified check, suppressing the generic report
+for that Stall. If the first check gave a generic legacy warning, the first
+required transcript failure can still trigger the more specific warning once.
 
 Slack failure retains one pending notice for destination recovery; it cannot
 arrive while Slack is unavailable.
@@ -2512,9 +2539,10 @@ the bot's terminal with `tmux attach -t =slack_bot_<key>` and resolve any leftov
 draft. CSCB cannot tell whether the old text is still in the composer, and
 abandonment does not clear it; that draft could merge with the next message.
 
-Copy the item's `ts` from its `message-not-taken-in`, `message-retyped` or
-`delivery-stuck` line in `server.log`. This identifies Slack messages and
-interject/cron items alike. Pass the timestamp alone, with six fractional digits:
+Copy the reviewed head's `ts` from the held legacy input notice or its
+`covered-legacy-held`, `message-not-taken-in`, `message-retyped` or
+`delivery-stuck` line in `server.log`. For Slack, interject and cron items
+alike, pass the timestamp alone, with six fractional digits:
 
 ```sh
 claude-slack-channel-bots abandon-message <persona> <ts>
@@ -7655,6 +7683,7 @@ This is retained provenance, not an operator-supplied exception flag; only a con
 | `claude_director_poll_interval_ms has been renamed to agent_director_poll_interval_ms …` | Old key name. | Rename it. |
 | `personas is required: an array of persona entries, which may be empty.` / `personas must be an array, got <type>.` | Missing or wrong type. | Add `"personas": [ … ]`. |
 | Server-wide type and range errors: `<key> must be a non-negative number.`, `<key> is invalid. Allowed values are: ….`, `<key> must be a boolean.`, `<key> must be a non-empty string when set.`, `<key> must be a string when set.`, `<key> must be a positive integer (>= 1) when set.`, `agent_director_poll_interval_ms must be a positive integer in [200, 3600000].`, `agent_director_call_timeout_ms must be a positive integer in [1000, 3600000].`, `cron_table_path must be a non-empty string.`, `cron_log_path must be a non-empty string.` | A server-wide setting has the wrong type or is out of range. | Correct the named key. |
+| `box_admin_channel must be a Slack channel ID matching ^[CG][A-Z0-9]+$ when set.` | The optional server-wide alert channel is not a channel ID; the rejected value is never echoed. | Set a `C…` or `G…` channel ID, or remove the field; confirm the edit and restart the server. |
 | `channel_mode is invalid. Allowed values are: strict, open.` | Unsupported channel mode. | Use `"strict"` or `"open"`; absence defaults to strict. |
 
 ### Persona entries

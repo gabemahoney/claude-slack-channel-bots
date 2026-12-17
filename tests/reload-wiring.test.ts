@@ -919,7 +919,7 @@ describe('server-wide settings after a confirmed apply', () => {
   // for the channel mode switch. Only Shared Prompt File preparation reads
   // the confirmed top-level prompt settings directly from the controller.
   test('configInEffect takes the confirmed persona set and allow_invited_channels switch and keeps every other server-wide setting of the start-time config', () => {
-    const startTime = makePersonaConfig({ claude_config_dir: '/start/claude' }, '/start-base')
+    const startTime = makePersonaConfig({ claude_config_dir: '/start/claude', box_admin_channel: 'C0START01' }, '/start-base')
     const persona = startTime.personas[0]!
     // Every server-wide setting changed (the switch turned on among them), one
     // added (append_system_prompt_file) and one dropped (claude_config_dir), and the
@@ -931,6 +931,7 @@ describe('server-wide settings after a confirmed apply', () => {
         port: 4200,
         session_restart_delay: 5,
         health_check_interval: 30,
+        box_admin_channel: 'C0APPLIED01',
         exit_timeout: 7,
         stop_timeout: 9,
         cozempic_prescription: 'aggressive',

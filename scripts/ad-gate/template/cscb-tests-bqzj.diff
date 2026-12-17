@@ -1,0 +1,92 @@
+diff --git a/tests/integration/fixtures/displayed-states.ts b/tests/integration/fixtures/displayed-states.ts
+index 5bf2b088..0ade0f2a 100644
+--- a/tests/integration/fixtures/displayed-states.ts
++++ b/tests/integration/fixtures/displayed-states.ts
+@@ -221,17 +221,31 @@ async function observeState(expected: string) {
+   evidence('get-status', { session_id: session, get: projection(row), status: projection(status) })
+   return row
+ }
++/** agent-director 0.20 (b.qzj): list rows are Light Rows with no cwd or
++ * tmux_session_name; read those of the listed rows with get-many on their ids,
++ * at most get-many's default Id Cap (20) per call. Every listed id must have a row. */
++async function listedDetails(rows: any[]): Promise<Map<string, any>> {
++  const out = new Map<string, any>()
++  const ids = rows.map(row => row.instance_id)
++  for (let i = 0; i < ids.length; i += 20) {
++    const many = capture(await raw.getMany({ instance_ids: ids.slice(i, i + 20) }))
++    assert.deepEqual(many.not_found, [], 'a listed row has no get-many record')
++    for (const row of many.spawns) out.set(row.instance_id, row)
++  }
++  return out
++}
+ async function observeList(client: any, state: string, expected: { state: string; displayed_state?: string } | null) {
+   await read()
+   const rows = capture(await client.list({ state: [state], label: ['service=cscb', `persona=${key}`] })).spawns
+   assertListStates(rows, expected)
++  const details = await listedDetails(rows)
+   for (const row of rows) {
+     assert.equal(row.instance_id, instance)
+     assert.equal(row.agent, 'claude')
+-    assert.equal(row.cwd, work)
++    assert.equal(details.get(row.instance_id)!.cwd, work)
+     assert.equal(row.labels.persona, key)
+     assert.equal(row.labels.service, 'cscb')
+-    assert.equal(row.tmux_session_name, initial.tmux_session_name)
++    assert.equal(details.get(row.instance_id)!.tmux_session_name, initial.tmux_session_name)
+   }
+   await read() // list has no session_id; bracket it with the same live get identity
+   evidence('list', { session_id: session, client: client === raw ? 'unnormalized' : 'production-normalized', filter: state,
+@@ -322,13 +336,14 @@ try {
+         if (!allowEmpty || result.spawns.length > 0) {
+           assertListStates(result.spawns, expectedState === null ? null : { state: expectedState })
+         }
++        const details = await listedDetails(result.spawns)
+         for (const row of result.spawns) {
+           assert.equal(row.instance_id, instance)
+           assert.equal(row.labels.persona, key)
+           assert.equal(row.labels.service, 'cscb')
+           assert.equal(row.agent, 'claude')
+-          assert.equal(row.cwd, work)
+-          assert.equal(row.tmux_session_name, initial.tmux_session_name)
++          assert.equal(details.get(row.instance_id)!.cwd, work)
++          assert.equal(details.get(row.instance_id)!.tmux_session_name, initial.tmux_session_name)
+         }
+         await read()
+         listDone++
+diff --git a/tests/integration/test-14-fmk-kill-fails.sh b/tests/integration/test-14-fmk-kill-fails.sh
+index 4296aa7b..cc6c2f51 100644
+--- a/tests/integration/test-14-fmk-kill-fails.sh
++++ b/tests/integration/test-14-fmk-kill-fails.sh
+@@ -782,10 +782,22 @@ t14_proc_gone() {
+ # of the stub outside tmux, such as a version probe) is no worker; one still
+ # running then fails, with its command line and its parent's.
+ t14_check_workers_have_rows() {
+-    local step="$1" min="$2" workers pid session what n=0
++    local step="$1" min="$2" workers pid session what n=0 listed sessions="" i
++    local -a ids=()
+     workers="$(t14_stub_workers)" || fail "${step}: could not read the stub workers"
+     ad_capture list
+     [[ "${AD_RC}" == 0 ]] || fail "${step}: harness list exited ${AD_RC}: $(tr '\n' ' ' < "${AD_ERR}")"
++    # agent-director 0.20 (b.qzj): list rows are Light Rows with no
++    # tmux_session_name, so read each listed row's session with get-many on
++    # the listed ids, at most get-many's default Id Cap (20) per call.
++    listed="$(jq -r '.spawns[].instance_id' "${AD_OUT}")" || fail "${step}: could not read the harness list's ids"
++    [[ -z "${listed}" ]] || mapfile -t ids <<< "${listed}"
++    for (( i = 0; i < ${#ids[@]}; i += 20 )); do
++        ad_capture get-many "${ids[@]:i:20}"
++        [[ "${AD_RC}" == 0 ]] || fail "${step}: harness get-many exited ${AD_RC}: $(tr '\n' ' ' < "${AD_ERR}")"
++        sessions+="$(jq -r '.spawns[] | .tmux_session_name // empty' "${AD_OUT}")"$'\n' \
++            || fail "${step}: could not read the listed rows' tmux sessions"
++    done
+     while read -r pid session; do
+         [[ -n "${pid}" ]] || continue
+         if [[ "${session}" == - ]]; then
+@@ -796,7 +808,7 @@ t14_check_workers_have_rows() {
+             fi
+         fi
+         n=$(( n + 1 ))
+-        jq -e --arg s "${session}" 'any(.spawns[]; .tmux_session_name == $s)' "${AD_OUT}" > /dev/null \
++        grep -qxF -- "${session}" <<< "${sessions}" \
+             || fail "${step}: stub worker ${pid} runs in session ${session}, which no row of the harness's list records"
+     done <<< "${workers}"
+     (( n >= min )) || fail "${step}: ${n} stub worker(s) found running, fewer than the ${min} the leg knows run"

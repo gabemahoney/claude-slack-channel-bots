@@ -1,0 +1,20 @@
+[
+  {
+    "sourceCommit": "dd0db0001d3d5f242af086d054ce10b5371621d0",
+    "path": "tests/integration/fixtures/stub-claude.sh",
+    "sha256": "8b4a4adf33388e77937e4c069cdd9bb942b4ce11deb92c1eeb4e5f0169ce0668",
+    "patchedSha256": "f71981f7805751368944bc9b32f2fb0f8d7b9d123a7f6d086342edbe2b1bcfe3"
+  },
+  {
+    "sourceCommit": "dd0db0001d3d5f242af086d054ce10b5371621d0",
+    "path": "tests/integration/fixtures/displayed-states.ts",
+    "sha256": "02e17d95f33fe7ab320d9aadb69c594ac6f9abf3f04149f0f1a0756853cd764b",
+    "patchedSha256": "32930312478cad2f71f47440add115bae35d9eede7e5c2f3a121716284bc81e2"
+  },
+  {
+    "sourceCommit": "dd0db0001d3d5f242af086d054ce10b5371621d0",
+    "path": "tests/integration/test-14-fmk-kill-fails.sh",
+    "sha256": "9bb182b390f6b6889a87beb8b977c4f6446949231d0469f0ffe849523cc9b415",
+    "patchedSha256": "40a6eea15bfc8912a0b7bf3452bac4985556511e549f0030f5e3caf4e62a013b"
+  }
+]

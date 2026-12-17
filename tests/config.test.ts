@@ -1311,6 +1311,24 @@ describe('loadPersonaConfig', () => {
   })
 
   describe('server-wide settings', () => {
+    test.each([undefined, 'C0ADMIN01', 'G0ADMIN01'])('optional box-admin channel accepts %s and reload records it for the next server start', channel => {
+      const start = load(makePersonaConfigInput({}, dir))
+      const next = load({ ...makePersonaConfigInput({}, dir), box_admin_channel: channel })
+      expect(next.box_admin_channel).toBe(channel)
+      expect(configInEffect(start, next).box_admin_channel).toBeUndefined()
+      const plan = buildChangePlan(start, { kind: 'valid', config: next }, { realPath: path => path, home, dryRun: true })
+      if (!plan.valid) throw new Error('expected a valid plan')
+      expect(plan.settings).toEqual(channel === undefined ? [] : [{ name: 'box_admin_channel' }])
+      assertNoLeak(next)
+    })
+
+    test.each(['', 'dm', 'U0ADMIN01', 'c0admin01', null, 0, false, [], {}, sentinelInMessage('invalid-channel')].map(value => ({ value })))('box-admin channel rejects $value without echoing it', ({ value }) => {
+      const error = loadError({ ...makePersonaConfigInput({}, dir), box_admin_channel: value })
+      expect(error).toContain('box_admin_channel must be a Slack channel ID')
+      expect(error).not.toContain('unknown top-level')
+      assertNoLeak(error)
+    })
+
     test('loaded defaults are queued beehive and delivered spinthinking', () => {
       const config = load(makePersonaConfigInput({}, dir))
       expect(config).toMatchObject({ queued_ack_reaction: 'beehive', ack_reaction: 'spinthinking' })
@@ -1356,6 +1374,7 @@ describe('loadPersonaConfig', () => {
         port: 8080,
         session_restart_delay: 5,
         health_check_interval: 30,
+        box_admin_channel: 'C0ADMIN01',
         exit_timeout: 10,
         stop_timeout: 5,
         mcp_config_path: '~/mcp.json',

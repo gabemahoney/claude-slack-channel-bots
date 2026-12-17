@@ -224,6 +224,7 @@ describe('every top-level key the loader accepts is compared', () => {
     port: 3200,
     session_restart_delay: 61,
     health_check_interval: 121,
+    box_admin_channel: 'C0ADMIN01',
     exit_timeout: 121,
     stop_timeout: 31,
     mcp_config_path: join(root, 'other-mcp.json'),
