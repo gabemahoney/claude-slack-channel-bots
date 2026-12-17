@@ -238,7 +238,7 @@ import {
   type PersonaCheckFailure,
   type PersonaDiagnosticClass,
 } from '../src/persona-diagnostics.ts'
-import { personaKey, renderPersonaRef } from '../src/persona-identity.ts'
+import { CSCB_SERVER_LABEL_KEY, personaKey, renderPersonaRef } from '../src/persona-identity.ts'
 import { createPersonaNotifier, type PersonaNotifier } from '../src/persona-notifier.ts'
 import { MAX_TIMER_DELAY_MS, createPersonaRetrySchedule } from '../src/persona-retry-schedule.ts'
 import { createPersonaSerializer, type PersonaSerialize, type PersonaSerializer } from '../src/persona-serializer.ts'
@@ -7261,8 +7261,8 @@ describe('bring-up outcomes ()', () => {
   // -------------------------------------------------------------------------
 
   /**
-   * A live row of a persona absent from the config: the sweep's control, which it kills and keeps
-   * (no delete beside).
+   * This server's live row of a persona absent from the config: the sweep's control, labelled
+   * with its server identity so the sweep kills and keeps it (no delete beside).
    */
   const ORPHAN_ID = 'cscb_gone'
   /** The rows the agent-director stub holds, by instance ID (see holdRows). */
@@ -7312,7 +7312,9 @@ describe('bring-up outcomes ()', () => {
       list: cannedListRow({ state, cwd }, persona, spawnHome(), 'light'),
       get: cannedGetResult({ state, cwd }, persona, spawnHome()),
     })
-    rows.set(ORPHAN_ID, { list: cannedListRow({ instance_id: ORPHAN_ID }, 'light'), get: cannedGetResult({ instance_id: ORPHAN_ID }) })
+    const orphan = cannedListRow({ instance_id: ORPHAN_ID }, 'light')
+    const labels = { ...orphan.labels, [CSCB_SERVER_LABEL_KEY]: ad.serverLabelValue }
+    rows.set(ORPHAN_ID, { list: { ...orphan, labels }, get: cannedGetResult({ instance_id: ORPHAN_ID, labels }) })
   }
 
   /** The agent-director calls addressing instance `id`, counted by verb; verbs with none are left out. */

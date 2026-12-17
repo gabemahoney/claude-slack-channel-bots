@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto'
+import { realpathSync } from 'node:fs'
 import { createBusySendTimingStore, openBusySendTimingStore, setBusySendTimingStore, launchedBusySendTiming } from '../src/busy-send-timing.ts'
 /** every actual launch prepares current bytes and fails closed, and every plain and reuse spawn passes its persona's own start arguments and Start Labels. */
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
@@ -227,6 +229,7 @@ function expectedPlainSpawn(h: RecoveryHarness, key: string, values: StartValues
     agent_args: expectedArgs(h, key, values),
     label: [
       SERVICE_LABEL,
+      `cscb_server=${createHash('sha256').update(realpathSync(h.stateDir), 'utf8').digest('hex').slice(0, 12)}`,
       'tag_prompt=1',
       REPLY_TOOL_PREALLOWED_LABEL,
       `${PERSONA_LABEL_PREFIX}${key}`,
@@ -299,6 +302,7 @@ const SPAWN_ROUTES: ReadonlyArray<readonly [string, SpawnRoute]> = [
   ['the forced reuse spawn', { spawns: ['reuse'], resumes: 0, drive: (h, p) => _forceReuseSpawnForPersona(personaOf(h, p), h.config) }],
   ['the forced resume\'s spawn after ErrSpawnNotFound', { spawns: ['plain'], resumes: 1, drive: (h, p) => { h.script({ resumeError: errSpawnNotFound() }); return _forceResumeForPersona(personaOf(h, p), h.config) } }],
   ['the covered reconnect\'s resume', { boundary: 'covered reconnect resume', deliveryOnly: true, spawns: [], resumes: 1, drive: coveredResume }],
+  ['the covered reconnect\'s no-transcript reuse fallback', { deliveryOnly: true, spawns: ['reuse'], resumes: 1, drive: (h, p) => { h.script({ resumeError: errNoSessionId() }); return coveredResume(h, p) } }],
 ]
 
 describe('spawn start arguments and Start Labels', () => {

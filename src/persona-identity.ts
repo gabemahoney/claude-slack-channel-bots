@@ -58,8 +58,14 @@ export const PERSONA_INSTANCE_ID_PREFIX = 'cscb_'
 /** Prefix of every persona's tmux session name. */
 export const PERSONA_TMUX_SESSION_PREFIX = 'slack_bot_'
 
-/** Label marking an agent-director row as owned by this server. */
+/** Label marking an agent-director row as belonging to CSCB. */
 export const SERVICE_LABEL = 'service=cscb'
+
+/** Label-map key identifying the CSCB server's canonical state directory. */
+export const CSCB_SERVER_LABEL_KEY = 'cscb_server'
+
+/** Length of the state-directory hash, independent of persona config labels. */
+const CSCB_SERVER_HASH_LENGTH = 12
 
 /** Label-map key of the label carrying the persona key (`persona`). */
 export const PERSONA_LABEL_KEY = 'persona'
@@ -97,6 +103,11 @@ export type StartLabelKey = typeof MODEL_LABEL_KEY | typeof EFFORT_LABEL_KEY
 
 function sha256Hex(input: string): string {
   return createHash('sha256').update(input, 'utf8').digest('hex')
+}
+
+/** Hash an already canonical absolute state-directory path, without filesystem access. */
+export function cscbServerLabelValue(canonicalStateDir: string): string {
+  return sha256Hex(canonicalStateDir).slice(0, CSCB_SERVER_HASH_LENGTH)
 }
 
 // ---------------------------------------------------------------------------

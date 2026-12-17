@@ -477,7 +477,7 @@ step_checks() {
 step_covered_restart() {
     local config before="${SCENARIO_ROOT}/covered-before.json" after="${SCENARIO_ROOT}/covered-after.json" mark target rows
     config="$(jq '.personas[0].agent_delivery="busy_send"' "${SLACK_STATE_DIR}/config.json")"
-    new_state_dir covered-restart
+    reset_state_dir covered-restart
     printf '%s\n' "${config}" | write_config
     start_server --live
     wait_for_log "$(completion_match 1)" "${START_WAIT_S}" 'covered setup did not complete'

@@ -1,3 +1,5 @@
+import { cscbServerLabelValue } from '../src/persona-identity.ts'
+import { _resetCscbServerLabelValue, setCscbServerLabelValue } from '../src/session-manager.ts'
 import { setOwnRowSettleServices } from '../src/own-row-settle.ts'
 beforeEach(() => setOwnRowSettleServices({ effectiveWaitMs: () => 0 }))
 afterEach(() => setOwnRowSettleServices())
@@ -22,7 +24,7 @@ import { _setDeliveryLifecycle } from '../src/server.ts'
 import { recoverDeliveryGone, setDeliveryPersonaLookup } from '../src/session-manager.ts'
 import { getSessionByPersona, registerSession, unregisterSession } from '../src/registry.ts'
 import { makeSessionServer, makeTransport } from './test-helpers/persona-routing-harness.ts'
-afterEach(() => setDeliveryPersonaLookup(() => undefined))
+afterEach(() => { setDeliveryPersonaLookup(() => undefined); _resetCscbServerLabelValue() })
 
 import type { Client, ClientOptions, FindMissingParams, FindMissingResult, GetParams, KillParams, ReadPaneParams, ReadPaneResult, ResumeParams, SendKeysParams, SendKeysResult, SpawnParams, StatusParams, StatusResult } from 'agent-director'
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
@@ -1730,6 +1732,7 @@ describe('_buildReconnectSessionAdapter', () => {
     // The launch resolves its unset claude_config_dir against a temp home.
     mkdirSync(join(dir, 'home', '.claude'), { recursive: true })
     _setSpawnHomeDir(join(dir, 'home'))
+    setCscbServerLabelValue(cscbServerLabelValue(realpathSync(dir)))
     const config = makeStandInPersonaConfig({ c1: {} }, dir)
     setDeliveryPersonaLookup(key => config.personas.filter(isSupportedPersona).find(p => p.key === key), () => config)
     // GONE: with nothing in flight this row escalates (i-b).
@@ -2332,6 +2335,7 @@ describe('_buildReconnectSessionAdapter', () => {
       // The launch resolves its unset claude_config_dir against a temp home.
       mkdirSync(join(dir, 'home', '.claude'), { recursive: true })
       _setSpawnHomeDir(join(dir, 'home'))
+      setCscbServerLabelValue(cscbServerLabelValue(realpathSync(dir)))
       const config = makeStandInPersonaConfig({ c1: {} }, dir)
       setDeliveryPersonaLookup(key => config.personas.filter(isSupportedPersona).find(p => p.key === key), () => config)
       const h = makeHarness({ statusState: 'check_permission', paneError: paneGone() })
@@ -4760,6 +4764,7 @@ describe('_buildKillSessionAdapter: the checked kill\'s outcome', () => {
   test('launch in flight: no kill (the skip line only); answers the guard result, even with a kill that would be refused', async () => {
     mkdirSync(join(dir, 'home', '.claude'), { recursive: true })
     _setSpawnHomeDir(join(dir, 'home'))
+    setCscbServerLabelValue(cscbServerLabelValue(realpathSync(dir)))
     const config = makeStandInPersonaConfig({ c1: {} }, dir)
     setDeliveryPersonaLookup(key => config.personas.filter(isSupportedPersona).find(p => p.key === key), () => config)
     const stub = install(errTmuxUnresponsive('kill'))

@@ -11668,3 +11668,66 @@ describe('fresh-host installation entry and return', () => {
     }
   })
 })
+
+// These are documentation contracts for existing behavior, not new runtime rules.
+const INPUT_AND_RESULT_DOC_CONTRACTS: Array<[string, string, string, RegExp[]]> = [
+  ['b.e1u', 'docs/cli.md', '## `claude-slack-channel-bots credentials`', [
+    /piped standard input/i, /one value per line: `yes` only when the credentials file already exists, then the bot token, then the app-level token/i,
+    /On a terminal, an empty token answer asks again/i, /with piped input, an empty or missing token line is an empty value and fails validation/i,
+  ]],
+  ['b.1pn', 'docs/bots.md', '## Tools', [
+    /relative paths resolve from the server's working directory, not the persona's/i,
+    /state directory[^.]*only inside `inbox\/`/i, /credentials files[^.]*applied or current configuration[^.]*symlinks/i,
+  ]],
+  ['b.1pn', 'docs/troubleshooting.md', '# Troubleshooting', [
+    /\*\*Reply refuses a file path\*\*/, /Only files in inbox\/ are sendable\./, /it is a persona credentials file\./,
+    /#symptom-reply-refuses-a-file-path/,
+  ]],
+  ['b.1pn', 'skills/debug-slack-channel-bots/SKILL.md', '### Symptom: Reply refuses a file path', [
+    /Blocked: cannot send files from state directory \(<state dir>\)\. Only files in inbox\/ are sendable\./,
+    /Blocked: cannot send <path> — it is a persona credentials file\./,
+    /lexical[^.]*resolved/i, /symlink/i, /before any Slack call[^.]*nothing is sent/i,
+    /reply text was already posted/i, /none of the[^.]*file\(s\) were uploaded/i,
+  ]],
+  ['b.y2q', 'docs/bots.md', '## Tools', [
+    /`ts`, `user`, `user_id`, `text`, `thread_ts` and `files`/,
+    /display name, real name, Slack username or ID, in that order/i, /`unknown` if there is no user/i,
+    /`user_id` is omitted without a user/i, /`thread_ts` is omitted when absent/i,
+    /`files` is a list of `\{ name, mimetype, size \}` and is omitted when absent/i,
+    /parent message, which counts toward `limit`/i, /including in a DM[^.]*first `limit` thread entries[^.]*no cursor or indication of further replies/i,
+  ]],
+]
+
+describe('documented input and result contracts', () => {
+  test.each(INPUT_AND_RESULT_DOC_CONTRACTS)('%s: %s %s', (_bug, file, heading, obligations) => {
+    const passage = requiredSection(operatorText(file), heading, file)
+    const section = flat(file === BOTS_DOC ? passage.split('\n').find(line => line.startsWith(_bug === 'b.1pn' ? '| `reply` |' : '| `fetch_messages` |')) ?? '' : passage)
+    for (const obligation of obligations) expect(section).toMatch(obligation)
+  })
+
+  test.each(INPUT_AND_RESULT_DOC_CONTRACTS)('%s: %s omission controls', (_bug, file, heading, obligations) => {
+    const passage = requiredSection(operatorText(file), heading, file)
+    const section = flat(file === BOTS_DOC ? passage.split('\n').find(line => line.startsWith(_bug === 'b.1pn' ? '| `reply` |' : '| `fetch_messages` |')) ?? '' : passage)
+    for (const obligation of obligations) {
+      expect(section).toMatch(obligation)
+      const cut = section.replace(new RegExp(obligation.source, obligation.flags + 'g'), '')
+      expect(cut).not.toBe(section)
+      expect(cut).not.toMatch(obligation)
+    }
+  })
+
+  function strictGroupDmFix(text: string): string {
+    return flat(requiredSection(text, '### `unclaimed-channel`', DEBUG_SKILL_FILE).split('**Open mode**')[0]!)
+  }
+  const groupDmNoDelivery = /even when listed[^.]*\.[\s\S]*listing it does not enable delivery of messages or @mentions/i
+  test('b.xv9: listing a group DM cannot enable message or mention delivery', () => {
+    expect(strictGroupDmFix(operatorText(DEBUG_SKILL_FILE))).toMatch(groupDmNoDelivery)
+  })
+  test('b.xv9: restoring the contradictory clause fails the contract', () => {
+    const current = strictGroupDmFix(operatorText(DEBUG_SKILL_FILE))
+    expect(current).toMatch(groupDmNoDelivery)
+    const restored = current.replace('listing it does not enable delivery of messages or @mentions', 'that would deliver group-DM mentions to it')
+    expect(restored).not.toBe(current)
+    expect(restored).not.toMatch(groupDmNoDelivery)
+  })
+})

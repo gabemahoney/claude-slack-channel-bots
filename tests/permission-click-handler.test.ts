@@ -335,7 +335,7 @@ async function runSeedTick(
     },
   })
   initOutageState({ getClient: () => getClient() as unknown as Client, notify: () => {} })
-  const ivl = startManualPoller({ getClient: getClient as never, clientFor: h.clients.clientFor, getPersona: h.getPersona, getPersonaConfig: () => null })
+  const ivl = startManualPoller({ serverLabelValue: '0123456789ab', getClient: getClient as never, clientFor: h.clients.clientFor, getPersona: h.getPersona, getPersonaConfig: () => null })
   await ivl.tick()
   return ivl.pending
 }
@@ -476,7 +476,7 @@ async function duplicatePromptScenario(opts: { dm?: boolean; moved?: boolean; re
   if (opts.retry === false) stub.script.post.push(...Array.from({ length: 4 }, () => ({ kind: 'network' as const })))
   else stub.script.post.push({ kind: 'ok', result: { ts: RETRY_COPY_TS } })
   initOutageState({ getClient: () => client as unknown as Client, notify: () => {} })
-  const ivl = startManualPoller({ getClient: () => client as unknown as Client, clientFor: h.clients.clientFor,
+  const ivl = startManualPoller({ serverLabelValue: '0123456789ab', getClient: () => client as unknown as Client, clientFor: h.clients.clientFor,
     getPersona: h.getPersona, getPersonaConfig: () => null, destinationHold: hold, emitTrail: trail.emit, log,
     isPersonaUp })
   await ivl.tick()
@@ -1111,7 +1111,7 @@ describe('handlePermissionClick — happy path', () => {
       },
     }
     initOutageState({ getClient: () => client as unknown as Client, notify: () => {} })
-    const ivl = startManualPoller({ getClient: () => client as unknown as Client, clientFor: h.clients.clientFor, getPersona: h.getPersona, getPersonaConfig: () => null })
+    const ivl = startManualPoller({ serverLabelValue: '0123456789ab', getClient: () => client as unknown as Client, clientFor: h.clients.clientFor, getPersona: h.getPersona, getPersonaConfig: () => null })
     await ivl.tick()
     const original = getLivePermission(h.instanceA, TOKEN_A)!
     const siblingEntry = getLivePermission(h.instanceA, TOKEN_B)!
@@ -1494,7 +1494,7 @@ describe('handlePermissionClick — stale click', () => {
         get: async () => cannedGetResultPlural({ state: 'check_permission', permission_requests: [TOKEN_A, TOKEN_B].map(request_token => cannedPermissionRequest({ request_token })) }, original, config.root),
       }
       initOutageState({ getClient: () => ad as unknown as Client, notify: () => {} })
-      const poller = startManualPoller({ getClient: () => ad as unknown as Client, clientFor, getPersona, getPersonaConfig: () => run!.serverConfig() })
+      const poller = startManualPoller({ serverLabelValue: '0123456789ab', getClient: () => ad as unknown as Client, clientFor, getPersona, getPersonaConfig: () => run!.serverConfig() })
       await poller.tick()
       const posted = getLivePermission(instance, TOKEN_A)!, unclicked = getLivePermission(instance, TOKEN_B)!
       expect(posted).toBeDefined(); expect(unclicked).toBeDefined()

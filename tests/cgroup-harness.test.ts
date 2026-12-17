@@ -1063,7 +1063,7 @@ test('round17 regression: real CLI CPU baseline uses the measured group, not dif
   const p = cpuCLI(), load = readFileSync(join(import.meta.dir, 'integration/lib/membership-load.sh'), 'utf8')
   const command = load.match(/^\s*bun "\$\{E\}" cpu-mark .*$/m)?.[0]
   expect(command).toBeDefined()
-  expect(load.indexOf(command!)).toBeLessThan(load.indexOf('        new_state_dir "${MODE}-${CASE_KIND}"'))
+  expect(load.indexOf(command!)).toBeLessThan(load.indexOf('        new_state_dir "${MODE}-${case_kinds[0]}"'))
   const child = shell(`E=${JSON.stringify(p.file)}; ROOT="$HOME"\n${command}`)
   expect({ status: child.status, stderr: child.stderr }).toEqual({ status: 0, stderr: '' })
   p.counters('/shard/server', 25); p.counters('/shard/harness', 1000)

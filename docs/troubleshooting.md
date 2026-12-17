@@ -1,6 +1,6 @@
 # Troubleshooting
 
-The `debug-slack-channel-bots` skill has an entry for every persona log class, every `config.json` rejection and each recovery step; run `/debug-slack-channel-bots` from Claude Code for a guided diagnosis. This page lists the common symptoms, then the server log and the startup-error log.
+The `debug-slack-channel-bots` skill has an entry for every persona log class, every `config.json` rejection and each recovery step; run `/debug-slack-channel-bots` from Claude Code for a guided diagnosis. This page lists common symptoms, then the server log and startup-error log.
 
 **A channel request or confirmation is refused** Check current intent and review the fresh preview before confirming again. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-channel-request-or-confirmation-is-refused).
 
@@ -53,6 +53,8 @@ The `debug-slack-channel-bots` skill has an entry for every persona log class, e
 **A persona receives every message in a channel** In open mode its agent set its saved choice to `all` there (a `persona-channel-delivery-set` line): ask it to switch back to `mentions`, or remove its app. In either mode, the operator can set the desired `delivery` in `config.json` and confirm; if the file already shows it, [request an explicit assignment](reload.md#editing-the-configuration). A mode switch preserves the shared choice. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-persona-receives-every-message-in-a-channel).
 
 **A bot's channel delivery change has no result, or a pending or unresolved outcome** Retry with the same `attempt_id`, channel and value and `intent: retry`, never a new identifier. A *pending* or *unresolved* outcome keeps its identifier until storage repair or reviewed repair settles it. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-a-bots-channel-delivery-change-has-no-result-or-a-pending-or-unresolved-outcome).
+
+**Reply refuses a file path** For `Only files in inbox/ are sendable.` or `it is a persona credentials file.`, choose an ordinary file outside the protected state directory or inside its `inbox/`; never send credentials. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-reply-refuses-a-file-path).
 
 **File attachment fails after a long wait** Each upload request attempt has a 30 s timeout; rate-limit waits can make the total wait longer. An upload with an unknown outcome may already be in Slack: check before resending. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-file-attachment-fails-after-a-long-wait).
 
@@ -159,7 +161,6 @@ Later messages wait until the bot takes it in or an operator abandons it. [Full 
 **Session crashes on resume with "sandbox required but unavailable"** Set `resume_enabled: false`, confirm and restart to use fresh conversations while the Claude Code regression is resolved. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#symptom-session-crashes-on-resume-with-sandbox-required-but-unavailable).
 
 ---
-
 ## Delivery stuck
 
 A delivery head with no progress for 300 seconds gets a notice naming its Slack timestamp and reason, once per Stall and once more if still stalled after a CSCB restart. A human follows the [reason's recovery steps and reporting rules](../skills/debug-slack-channel-bots/SKILL.md#delivery-stuck-1); that entry covers notice precedence and durable blocked-notice replay. CSCB keeps the message; the notice grants no resend authority.
@@ -167,13 +168,11 @@ A delivery head with no progress for 300 seconds gets a notice naming its Slack 
 For `relay-fallen-back`, a human follows [agent-director permission recovery](../skills/debug-slack-channel-bots/SKILL.md#agent-director-permission-recovery) to inspect the request and answer it or record an outside answer. For `relay-held`, check the matching request: answer an undecided live relay, or wait for confirmation of a recorded verdict; if it falls back, follow that recovery recipe. A `waiting` row does not clear these holds, and recording an answer alone does not prove the dialog gone.
 
 ---
-
 ## Handover held
 
 *Handover held* reports a Busy Send queue held continuously for more than about 15 minutes. A human runs the notice's `claude-slack-channel-bots clean_restart <persona>` for that persona, or uses agent-director pause then resume. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#handover-held).
 
 ---
-
 ## Held legacy input
 
 A held typed send blocks later messages to the persona. Follow the notice for that message's Slack timestamp.
@@ -185,7 +184,6 @@ A held typed send blocks later messages to the persona. Follow the notice for th
 Removed older history, history proven to predate the send, or completed damaged lines entirely before the send window cannot by themselves block recovery. Damage inside or straddling that window still can. See the [debug log reference](../skills/debug-slack-channel-bots/SKILL.md#covered-delivery-is-held-or-unconfirmed) for `covered-legacy-held` reasons, the send window and when a notice can repeat.
 
 ---
-
 ## Server log rotation
 
 The server daemon writes runtime output to `~/.config/claude-slack-channel-bots/server.log` (and `clean_restart.log` for the `clean_restart` subcommand). Rotation is built into CSCB, so it applies on every machine with no per-host logrotate config: when the active file crosses `CSCB_LOG_MAX_BYTES` it is rolled to `server.log.1`, the previous `.1` → `.2`, and so on up to `CSCB_LOG_KEEP` generations; the oldest is discarded. Rotated generations are not compressed. See the environment variables in [Configuration](server-settings.md#environment-variables) for the size, retention, and verbosity settings that tune this behavior.
@@ -195,7 +193,6 @@ The server daemon writes runtime output to `~/.config/claude-slack-channel-bots/
 Note this covers only `server.log` / `clean_restart.log`. `startup-errors.log` and `permission-trail.jsonl` are separate append-only files with their own retention (see below). The cron log is never rotated; `cron_log_max_bytes` caps it instead (see [The cron log](scheduled-prompts.md#the-cron-log)).
 
 ---
-
 ## Startup errors
 
 A client-admitted binary below 0.19.0, such as 0.18.8, is refused as `ad-below-agent-delivery-floor`: one fatal entry, no Bot Launch at start, or a nonzero shutdown when found at runtime. Follow [Upgrading to per-Bot Agent Delivery](migration.md#upgrading-to-per-bot-agent-delivery); a successful host check with a note does not admit server start. [Full entry](../skills/debug-slack-channel-bots/SKILL.md#ad-below-agent-delivery-floor). Releases below the client's own minimum and 0.12.0 release candidates remain `ad-system-install-too-old`; the unsupported `0.0.0-dev` placeholder remains `ad-below-phase1-floor`. [Full entries](../skills/debug-slack-channel-bots/SKILL.md#ad-below-phase1-floor).
