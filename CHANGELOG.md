@@ -26,6 +26,8 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
 
 ### Fixed
 
+- Busy Send now warns when a missing, unreadable or malformed current or recorded-send transcript blocks a previous Typed send. Without a valid read or a full receipt, the hold will not clear on its own. Check the bot terminal, resolve any draft and, if the same head is still stuck, follow [Held legacy input](docs/troubleshooting.md#held-legacy-input) to run `abandon-message` (b.ebb).
+
 - Resumed conversations survive named restarts even when the connection-triggered agent-director read stays pending, is refused or arrives late. Named `clean_restart` now requires a PID-matching `server.port` and one server acknowledgement per selected bot before any stop. An acknowledgement during an outstanding resume reply applies only to that same resume on success; invalidation never exempts a later unrelated resume. Missing/refused/invalid acknowledgements or a 30-second timeout per bot stop nothing.
 - Connected resumes that end without an observed live agent-director answer count as neither success nor failure and never authorize a fresh conversation. Two ambiguous ends, or two silent ends with unresolved ambiguity, hold automatic recovery with `resume-outcome-unobserved`, keeping the conversation. The hold has no automatic re-check; after review an operator uses `clear-latch` to reset both streaks and failures before retrying. Silent-only resumes keep the two-end fresh fallback and the five-failure restart cap is unchanged. See [resumed-launch recovery](skills/debug-slack-channel-bots/SKILL.md#a-personas-resumed-launch-ends-before-it-reports-in) (b.tht).
 
