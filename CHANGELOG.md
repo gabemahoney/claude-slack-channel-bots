@@ -6,6 +6,10 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
 
 ## Unreleased
 
+- Resume now handles AD's `ErrSessionInUse` refusal with the uncounted `session-in-use` retry cause, preserving the persona's row, conversation and queue. It never kills or attaches to the holder or starts a replacement in response. Covered reconnect defers through its existing retry owner.
+
+  This needs AD executing the session guard: older AD retains the duplicate-session defect; older CSCB paired with guarded AD remains non-destructive but covered reconnect can reach its deadline and report `automatic reconnect disabled`. The client pin and AD floors are unchanged. See [compatibility](docs/agent-director.md#resume-of-a-session-another-row-records) and [recovery](skills/debug-slack-channel-bots/SKILL.md#resume-refused-because-another-row-records-the-session).
+
 - Release operators: the scheduler lanes' Codex part now runs on `gmahoney-test2` with that host's own login; `/ci` memory preflight falls back to the process's own cgroup when the namespace root has no `memory.max`; image builds also accept containerd manifest targets. Burst isolation now defaults to `exclusive-per-host`, pinning each exclusive batch to `gmahoney-test` or `gmahoney-test3`; unpinned modes remain explicit options. Use the operator entry and pinned SSH configuration described in [scheduler lanes](docker/README.md#the-scheduler-lanes-lane-2b-and-the-heavy-run) (b.r8k).
 
 - Release operators: scheduler bursts now run only through the exclusive batch kits. `sched-lanes` runs `test-1`, all 17 bursts and `test-31` last in one 5-CPU job; selected timing work uses `sel-bursts`. Finish old seventeen-burst-job run directories with their original kit.

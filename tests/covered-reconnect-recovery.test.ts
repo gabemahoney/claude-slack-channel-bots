@@ -1,3 +1,5 @@
+import { markedSessionInUse, SESSION_IN_USE_DIAGNOSTIC_MARKERS } from './test-helpers/agent-director-stub.ts'
+import { PERSONA_EPISODE_KINDS } from '../src/persona-episodes.ts'
 import { createBusySendTimingStore, launchedBusySendTiming, setBusySendTimingStore } from '../src/busy-send-timing.ts'
 import { errCantSend, errDeliveryMissing, errDeliveryUnsupported } from './test-helpers/agent-director-stub.ts'
 import { sentinelInMessage } from './test-helpers/credentials.ts'
@@ -1464,5 +1466,95 @@ describe('Agent Delivery at the covered reconnect resume boundary', () => {
       expect(getFailureCount(key)).toBe(1)
       assertNoLeak(h.captured())
     } finally { await life.stop(); _setDeliveryLifecycle(undefined); h.cleanup() }
+  })
+})
+
+
+describe('b.rdy covered reconnect session-in-use refusal', () => {
+  test.each(['timer', 'engine', 'cancel'] as const)('%s keeps a definite pending resume and conversation custody with one owner', async owner => {
+    const f = await refusalHarness({ engine: owner !== 'timer' })
+    const key = 'alpha', sessionId = SESSION_IN_USE_DIAGNOSTIC_MARKERS.session_id
+    f.rows.set(key, { ...f.rows.get(key)!, session_id: sessionId })
+    if (f.engine) f.engine.p(key).row.session_id = sessionId
+    const original = structuredClone(f.rows.get(key)!)
+    f.setCause(undefined)
+    f.setResumeError(markedSessionInUse())
+    const expectNoRefusalReporting = () => {
+      expect(f.posts).toEqual([])
+      expect(Object.values(f.notifier.allPosts()).flat()).toEqual([])
+      expect(f.h.notices).toEqual([])
+      expect(f.h.outageNotices).toEqual([])
+      expect(f.h.episodeNotices).toEqual([])
+      expect(f.h.lostMessageNotices).toEqual([])
+      expect(f.h.startupErrors()).toEqual([])
+      expect(f.count(key)).toBe(0)
+      expect(f.open(key)).toBe(false)
+      for (const episodes of [f.episodes, f.h.episodes]) for (const kind of PERSONA_EPISODE_KINDS) {
+        expect(episodes.count(key, kind)).toBe(0)
+        expect(episodes.isOpen(key, kind)).toBe(false)
+      }
+      expect(f.h.slowRecovery.count(key)).toBe(0)
+      expect(f.h.slowRecovery.isOpen(key)).toBe(false)
+      expect(f.h.unclassifiedErrorOpen(key)).toBe(false)
+      expect(f.h.killFailureOpen(key)).toBe(false)
+      expect(f.h.latch.isLatched(key)).toBe(false)
+      // A silent-resume increment emits this diagnostic even below the
+      // fallback threshold. Check the existing observation, not private maps.
+      expect(f.h.errors.filter(line => line.includes('ended before reporting in'))).toEqual([])
+      const diagnostics = JSON.stringify([f.h.lines, f.h.errors, f.posts, f.notifier.allPosts(), f.notifier.logs, f.h.startupErrors()])
+      for (const marker of Object.values(SESSION_IN_USE_DIAGNOSTIC_MARKERS)) expect(diagnostics).not.toContain(marker)
+    }
+    if (f.engine) {
+      await f.engine.accept('retained work')
+      f.engine.engine.wake(key)
+      await f.engine.tick(key)
+    }
+    const queued = structuredClone(f.engine?.queue.items(key) ?? [])
+    if (f.engine) expect(queued).toHaveLength(1)
+    expect(await f.run(key)).toEqual({ outcome: 'transient' })
+    expect(f.h.stub.calls.pauseCalls).toEqual([{ instance_id: original.instance_id, only_if_waiting: true }])
+    expect(f.h.stub.calls.resumeCalls).toEqual([{ instance_id: original.instance_id, delivery: 'busy_send' }])
+    const run = f.life.coveredReconnectRun(key)
+    expect(run?.resumePending).toBe(true)
+    expect(run?.resumeAttempt?.unknown).toBe(false)
+    expect(run?.resumeAttempt?.reconcileBy).toBeUndefined()
+    expect(f.life.deferred(key)).toBeDefined()
+    expect(f.h.controller.isArmed(key)).toBe(false)
+    expect(getFailureCount(key)).toBe(0)
+    expect(f.rows.get(key)).toEqual({ ...original, state: 'ended' })
+    if (f.engine) expect(f.engine.queue.items(key)).toEqual(queued)
+    expect(f.h.stub.calls.spawnCalls).toEqual([])
+    expect(f.h.stub.calls.killCalls).toEqual([])
+    expect(f.h.stub.calls.deleteCalls).toEqual([])
+    expect(f.h.stub.calls.sendKeysCalls).toEqual([])
+    expect(f.h.errors.some(line => line.includes('ErrSessionInUse') || line.includes('session-in-use'))).toBe(true)
+    expectNoRefusalReporting()
+    // Settle any incorrectly registered unreported launch against the same
+    // ended row via the existing delivery observer. A refusal made no launch.
+    applyDeliveryOwnRowRead(key, f.rows.get(key)!)
+    expectNoRefusalReporting()
+    f.setResumeError(undefined)
+    if (owner === 'cancel') {
+      f.life.forget(key)
+      expect(f.life.coveredReconnectRun(key)).toBeUndefined()
+      expect(f.life.deferred(key)).toBeUndefined()
+      await f.advance(NOT_NOW_RETRY_MS[0] * 2)
+      expect(f.h.stub.calls.resumeCalls).toHaveLength(1)
+      expect(f.engine!.queue.items(key)).toEqual(queued)
+    } else {
+      await f.advance(NOT_NOW_RETRY_MS[0] - 1)
+      expect(f.h.stub.calls.resumeCalls).toHaveLength(1)
+      await f.advance(1)
+      expect(f.h.stub.calls.resumeCalls).toHaveLength(2)
+      expect(f.life.coveredReconnectRun(key)).toBeUndefined()
+      expect(f.life.deferred(key)).toBeUndefined()
+      expect(f.rows.get(key)?.session_id).toBe(original.session_id)
+      if (f.engine) expect(f.engine.queue.items(key)).toEqual(queued)
+    }
+    expect(f.h.stub.calls.pauseCalls).toHaveLength(1)
+    expect(f.h.stub.calls.spawnCalls).toEqual([])
+    expect(f.h.stub.calls.killCalls).toEqual([])
+    expect(getFailureCount(key)).toBe(0)
+    expectNoRefusalReporting()
   })
 })

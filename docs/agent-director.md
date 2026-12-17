@@ -16,6 +16,16 @@ Once a release with the new queue record kinds (`submitted` and `submission-bloc
 
 A refused Bot keeps its identity and durable state and receives no persona-specific service reads. See [the start summary](../skills/debug-slack-channel-bots/SKILL.md#symptom-reading-the-start-summary) and [Agent Delivery refusal](../skills/debug-slack-channel-bots/SKILL.md#persona-agent-refused); separately authorized teardown and old-life cleanup remain distinct.
 
+### Resume of a session another row records
+
+| Version combination | Result |
+|---|---|
+| This CSCB + AD executing the session guard | Dedicated refusal and eligible retry after the holder condition clears. |
+| This CSCB + AD without the guard | Existing behavior; that AD still permits the duplicate-session resume. |
+| Older CSCB + AD with the guard | AD refuses; CSCB remains non-destructive, but covered reconnect can reach its uncertain-outcome deadline and report `automatic reconnect disabled`. Clearing the holder later does not restart that exhausted recovery. |
+
+The guard belongs to the AD runtime executing resume, including a retained delegate; the client pin and AD version floors are unchanged. See [the debug skill](../skills/debug-slack-channel-bots/SKILL.md#resume-refused-because-another-row-records-the-session) for logs and recovery.
+
 ---
 
 ## Checking your agent-director install
@@ -49,9 +59,7 @@ while each of the eight `ErrSystemInstallUnreachable.reason` values has its
 own read-only diagnosis. A missing binary in a bot launcher's HOME/PATH does
 not prove a fresh host; the existing store and workers must be located first.
 
-The skill is NOT auto-installed by `bun install` — fetch it manually
-from CSCB's GitHub repo and place it in your local Claude skills
-folder:
+The skill is not auto-installed by `bun install`; fetch it from CSCB's GitHub repo:
 
 1. **Fetch** `SKILL.md` from:
 
@@ -74,18 +82,7 @@ folder:
    /install-cscb
    ```
 
-The skill first names the current joint installation and
-[downgrade procedure](migration.md#downgrading-to-an-earlier-release), and the
-bundled client pin, `agent-director@0.19.1`. It runs no install or upgrade
-of the client or binary.
-
-The skill calls `bun run install-check` on each iteration and relays any
-note exactly as printed, without running anything for it. It distinguishes
-the Phase 1 note (`CSCB's Phase 1 floor 0.12.0`, the server refuses until
-Phase 1 is installed) from the Agent Delivery note (`below CSCB's Agent Delivery floor`,
-the 0.19.0 requirement); ordinary 0.18.8 uses the latter, client-admitted
-`0.0.0-dev` the former. Neither admits server start; unknown note text stays
-visible for diagnosis rather than being guessed into either category.
+The skill names the current joint installation, [downgrade procedure](migration.md#downgrading-to-an-earlier-release) and bundled client pin. It repeats `bun run install-check` and relays its notes exactly; it installs or upgrades nothing. The Phase 1 and Agent Delivery notes retain the distinct meanings above, and neither admits server start.
 
 Missing/too-old installs and unreadable client-floor metadata end the skill.
 The first two follow the current joint procedure, including stopped-caller

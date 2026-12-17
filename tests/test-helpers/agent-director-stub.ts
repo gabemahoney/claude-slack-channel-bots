@@ -661,6 +661,33 @@ export function errJsonlNeverWritten(): ErrJsonlNeverWritten {
   )
 }
 
+/** Unknown resume names arrive as this base envelope with the pinned client. */
+export function errSessionInUse(
+  details: unknown = { session_id: 'shared-conversation', holder_instance_id: 'cscb_holder', holder_state: 'waiting' },
+  form: 'base' | 'unknown' = 'base',
+): AgentDirectorError {
+  const description = 'another live row records this session; no launch was made'
+  if (form === 'unknown') return new ErrUnknownErrorName('ErrSessionInUse', {
+    err_name: 'ErrSessionInUse', err_description: description, err_details: details,
+  })
+  return new AgentDirectorError('resume', 'ErrSessionInUse', description, details as Readonly<Record<string, unknown>> | null)
+}
+
+/** Ordinary text, deliberately not token-shaped: redaction must not satisfy exclusion checks. */
+export const SESSION_IN_USE_DIAGNOSTIC_MARKERS = {
+  session_id: 'rdy-private-session-marker',
+  holder_instance_id: 'rdy-private-holder-marker',
+  description: 'rdy private provider description marker',
+} as const
+
+export function markedSessionInUse(): AgentDirectorError {
+  return Object.assign(errSessionInUse({
+    session_id: SESSION_IN_USE_DIAGNOSTIC_MARKERS.session_id,
+    holder_instance_id: SESSION_IN_USE_DIAGNOSTIC_MARKERS.holder_instance_id,
+    holder_state: 'waiting',
+  }), { errDescription: SESSION_IN_USE_DIAGNOSTIC_MARKERS.description })
+}
+
 /** Build an ErrSpawnNotResumable (resume / collision-recovery). */
 export function errSpawnNotResumable(): ErrSpawnNotResumable {
   return new ErrSpawnNotResumable('resume', 'ErrSpawnNotResumable', 'row is non-terminal')

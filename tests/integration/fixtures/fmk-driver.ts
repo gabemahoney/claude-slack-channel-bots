@@ -77,6 +77,12 @@
  *
  *   resume         the package's `_forceResumeForPersona`: one `resume` of
  *                  the persona's own row whatever its state (scenario 5).
+ *   resume-session-in-use
+ *                  the same resume seam, with an observation-only wrapper
+ *                  proving the real pinned client's base error and decoded
+ *                  details. Prints SESSION_IN_USE_PROOF JSON after the usual
+ *                  outcome; the caller supplies an isolated package copy
+ *                  resolving the unchanged published dependency.
  *   reuse-spawn    the package's `_forceReuseSpawnForPersona`: one reuse
  *                  spawn (`reuse_finished`) of the persona's own id
  *                  (scenarios 8 and 25).
@@ -344,6 +350,40 @@ function forcedLaunchCall(call: keyof typeof FORCED_LAUNCH_SEAMS): ForcedCall {
   }
 }
 
+/** Observe the real pinned client's rejection while the production handler consumes it. */
+const resumeSessionInUse: ForcedCall = async (args, context) => {
+  expectNoArguments('resume-session-in-use', args)
+  const prepared = await preparePersona(context)
+  const seam = await packageFunction<(persona: unknown, config: unknown) => Promise<ForcedLaunchOutcome>>(
+    context, 'session-manager.ts', FORCED_LAUNCH_SEAMS.resume,
+  )
+  const getClient = await packageFunction<() => { resume: (...args: unknown[]) => Promise<unknown> }>(context, 'agent-director-client.ts', 'getClient')
+  const decode = await packageFunction<(error: unknown) => unknown>(context, 'ad-error-class.ts', 'sessionInUseDetailsOf')
+  const base = await packageValue(context, 'agent-director-errors.ts', 'AgentDirectorError') as { prototype: object }
+  // The copied package has no private candidate dependency; require the
+  // published client identified by its unchanged dependency pin.
+  const pkg = JSON.parse(readFileSync(join(PKG_DIR, 'package.json'), 'utf8'))
+  const installed = JSON.parse(readFileSync(join(PKG_DIR, 'node_modules/agent-director/package.json'), 'utf8'))
+  if (pkg.dependencies['agent-director'] !== installed.version) driverFail('session-in-use proof requires the exact pinned client')
+  const client = getClient(), original = client.resume
+  let caught: unknown, calls = 0
+  client.resume = async (...params) => {
+    calls++
+    try { return await original.apply(client, params) }
+    catch (error) { caught = error; throw error }
+  }
+  try {
+    const outcome = await seam(prepared.persona, prepared.config)
+    console.log(forcedLaunchLine('resume', outcome))
+    console.log('DRIVER: SESSION_IN_USE_PROOF ' + JSON.stringify({
+      clientVersion: installed.version, calls,
+      baseEnvelope: caught !== undefined && Object.getPrototypeOf(caught) === base.prototype,
+      details: decode(caught), outcome,
+    }))
+    return 0
+  } finally { client.resume = original }
+}
+
 /** The name and `unknownName` of a value a pane read's latching answer kept, for its outcome line. */
 function latchingErrorFields(value: unknown): string[] {
   const fields: string[] = []
@@ -414,6 +454,7 @@ const readPaneOtherTmuxTmpdir: ForcedCall = async (args, context) => {
 /** The forced calls, by the name the scenario passes. */
 const FORCED_CALLS: Readonly<Record<string, ForcedCall>> = {
   resume: forcedLaunchCall('resume'),
+  'resume-session-in-use': resumeSessionInUse,
   'reuse-spawn': forcedLaunchCall('reuse-spawn'),
   [OTHER_TMUX_TMPDIR_CALL]: readPaneOtherTmuxTmpdir,
 }

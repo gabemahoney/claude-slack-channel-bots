@@ -153,7 +153,10 @@ t19_persona G reuseg C0T19RSG1
 t19_persona H reuseh C0T19RSH1
 t19_persona J reusej C0T19RSJ1
 t19_persona K reusek C0T19RSK1
-ALL_PERSONAS=(E F G H J K)
+# Separate personas for the selective candidate-provider refusal proof.
+t19_persona R refusal C0T19RSR1
+t19_persona S holder C0T19RSS1
+ALL_PERSONAS=(E F G H J K R S)
 
 # H's claude_config_dir: a symlink under SCENARIO_ROOT to its first directory
 # (t19_persona's, holding `.claude.json`), re-pointed in leg H to a second
@@ -181,6 +184,8 @@ if [[ ! -e "${T19_HOME_CFG}/.claude.json" ]]; then
 fi
 J_CFG="${T19_HOME_CFG}"
 K_CFG="${T19_HOME_CFG}"
+R_CFG="${T19_HOME_CFG}"
+S_CFG="${T19_HOME_CFG}"
 
 # K's second credentials file: its own fake token pair under its own label,
 # which the Slack stub answers ok as it does every persona's.
@@ -1439,6 +1444,94 @@ t19_leg_credentials_changed() {
     t19_end_life K "${step}: the new life"
 }
 
+# b.rdy: real candidate AD refusal through the unchanged published client.
+# This supplements the ordinary installed-provider gates. The runtime overlay
+# normally also overlays the client; the isolated package copy below deliberately
+# resolves the published client, so a new native constructor cannot hide a
+# compatibility decoder defect. No source bytes are changed in that copy.
+t19_session_in_use() {
+    local step='session-in-use pinned-client pairing' sid holder_sid before after holder_before pinned out proof old_life
+    require_ci_image "${step}"
+    require_scenario_home "${step}"
+    if ! jq -e '.candidate_overlay == true' "${SCENARIO_INSTALLED_AD_RECORD}" >/dev/null; then
+        echo "${TEST_NAME}: ${step}: NOT RUN (requires candidate AD; ordinary installed-provider cases unchanged)"
+        return
+    fi
+    t19_config_for_next_start true R S
+    t19_start_and_wait 2
+    wait_until "${ROW_WAIT_S}" "${step}: target never reported" t19_row_is "${R_ID}" waiting
+    wait_until "${ROW_WAIT_S}" "${step}: holder never reported" t19_row_is "${S_ID}" waiting
+    stop_server
+    # A first message leaves a real transcript for the later successful resume.
+    stub_type_line "${R_SESSION}" 'retained shared conversation'
+    t19_row_get "${R_ID}" "${step}: target"
+    sid="$(jq -er '.session_id | select(length > 0)' "${AD_OUT}")" || fail "${step}: no target session"
+    [[ "${sid}" =~ ^[A-Za-z0-9._-]+$ ]] || fail "${step}: unsafe session fixture id"
+    old_life="${SCENARIO_ROOT}/session-in-use-old-life.json"
+    # Capture the still-live process and unique tmux ID on its recorded socket.
+    # This is harness metadata only, never a CSCB state or screen observation.
+    bun -e 'const { captureLiveLife } = await import(process.argv[2]);
+      console.log(JSON.stringify(captureLiveLife(await Bun.file(process.argv[1]).json())))' \
+      "${AD_OUT}" "${SCENARIO_FIXTURES}/ended-life.ts" >"${old_life}" \
+      || fail "${step}: could not capture the live target"
+    wait_until "${TRANSCRIPT_WAIT_S}" "${step}: target transcript not written" test -f "${R_CFG}/projects/$(LC_ALL=C sed 's/[^A-Za-z0-9-]/-/g' <<< "${R_WORK}")/${sid}.jsonl"
+    t19_end_life R "${step}: target ended"
+    bun -e 'const { waitForLifeExit } = await import(process.argv[2]);
+      await waitForLifeExit(await Bun.file(process.argv[1]).json())' \
+      "${old_life}" "${SCENARIO_FIXTURES}/ended-life.ts" \
+      || fail "${step}: target process/session did not exit before resume"
+    holder_sid="$(ad_store_peek "${S_ID}" | jq -er '.session_id | select(length > 0)')" || fail "${step}: no holder session"
+    [[ "${holder_sid}" =~ ^[A-Za-z0-9._-]+$ ]] || fail "${step}: unsafe holder fixture id"
+    # Test-owned store fixture: model a second live row's reported switch.
+    # The provider receives a real occupied row and emits its own error; no
+    # error shim or CSCB session-state inference participates in this proof.
+    ad_store_edit "UPDATE spawns SET session_id = '${sid}' WHERE instance_id = '${S_ID}'"
+    before="$(ad_store_row "${R_ID}")"
+    holder_before="$(ad_store_row "${S_ID}")"
+    pinned="${SCENARIO_ROOT}/session-in-use-pinned-package"
+    mkdir "${pinned}"
+    tar -C "${CSCB_PKG_DIR}" --exclude='./node_modules' -cf - . | tar -C "${pinned}" -xf -
+    ln -s "${SCENARIO_REPO}/node_modules" "${pinned}/node_modules"
+    out="${SCENARIO_ROOT}/session-in-use-driver.log"
+    t19_mark
+    cscb_run env CSCB_PKG_DIR="${pinned}" DRIVER_PERSONA="${R_NAME}" DRIVER_PERSONA_CHANNEL="${R_CHANNEL}" \
+        DRIVER_WORKING_DIRECTORY="${R_WORK}" DRIVER_CONFIG_PATH="${SLACK_STATE_DIR}/config.json" \
+        bun "${SCENARIO_FIXTURES}/fmk-driver.ts" resume-session-in-use >"${out}" 2>&1 \
+        || { cat "${out}"; fail "${step}: driver failed"; }
+    cat "${out}"
+    proof="$(sed -n 's/^DRIVER: SESSION_IN_USE_PROOF //p' "${out}")"
+    jq -e --arg sid "${sid}" --arg holder "${S_ID}" '
+      .calls == 1 and .baseEnvelope == true and
+      .details == {session_id:$sid, holder_instance_id:$holder, holder_state:"waiting"} and
+      .outcome.called == true and .outcome.counted == false and .outcome.latched == false and
+      .outcome.result.action == "retrying" and .outcome.error.name == "ErrSessionInUse" and .outcome.error.errorClass == "STATE"
+    ' <<<"${proof}" >/dev/null || fail "${step}: real pinned-client refusal was not dedicated, definite and uncounted"
+    [[ "$(t19_cscb_count_since "${MARK_TIME}" resume "${R_ID}")" == 1 ]] || fail "${step}: expected one target resume"
+    for verb in get status spawn kill pause delete list; do
+        [[ "$(t19_cscb_count_since "${MARK_TIME}" "${verb}")" == 0 ]] || fail "${step}: unexpected CSCB ${verb}"
+    done
+    after="$(ad_store_row "${R_ID}")"
+    [[ "${after}" == "${before}" ]] || fail "${step}: refused target changed"
+    [[ "$(ad_store_row "${S_ID}")" == "${holder_before}" ]] || fail "${step}: refusal changed the holder"
+    [[ "$(t19_row_state "${R_ID}")" == ended ]] || fail "${step}: target left ended"
+    t19_no_session "${R_SESSION}" || fail "${step}: refusal created a target session"
+    t19_has_session "${S_SESSION}" || fail "${step}: holder was stopped"
+    # Restore the holder's original session, then follow the documented retry.
+    ad_store_edit "UPDATE spawns SET session_id = '${holder_sid}' WHERE instance_id = '${S_ID}'"
+    cscb_run env CSCB_PKG_DIR="${pinned}" DRIVER_PERSONA="${R_NAME}" DRIVER_PERSONA_CHANNEL="${R_CHANNEL}" \
+        DRIVER_WORKING_DIRECTORY="${R_WORK}" DRIVER_CONFIG_PATH="${SLACK_STATE_DIR}/config.json" \
+        bun "${SCENARIO_FIXTURES}/fmk-driver.ts" resume >"${out}.retry" 2>&1 \
+        || { cat "${out}.retry"; fail "${step}: retry driver failed"; }
+    grep -F 'called=true action=resumed' "${out}.retry" >/dev/null || fail "${step}: retry did not resume"
+    wait_until "${ROW_WAIT_S}" "${step}: resumed target not waiting" t19_row_is "${R_ID}" waiting
+    [[ "$(ad_store_peek "${R_ID}" | jq -r '.session_id')" == "${sid}" ]] || fail "${step}: retry replaced the conversation"
+    [[ "$(t19_cscb_count_since "${MARK_TIME}" resume "${R_ID}")" == 2 ]] || fail "${step}: expected exactly two resumes"
+    [[ "$(t19_cscb_count_since "${MARK_TIME}" spawn)" == 0 ]] || fail "${step}: retry spawned a replacement"
+    t19_end_life R "${step}: resumed target cleanup"
+    t19_end_life S "${step}: holder cleanup"
+    echo "${TEST_NAME}: ${step}: PASS (SELECTIVE/non-gate)"
+}
+
 t19_harness_check
 # S3: resume_enabled=false (`resumeOrFreshSpawn` site).
 t19_leg E "resume_enabled=false" false disabled
@@ -1455,6 +1548,8 @@ t19_leg_removed_readded
 # S2: a messaged persona whose credentials_file path changes
 #.
 t19_leg_credentials_changed
+
+t19_session_in_use
 
 # The closing assertions.
 assert_no_server_tmux

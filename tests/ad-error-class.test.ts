@@ -1,3 +1,5 @@
+import * as sessionRefusalClassifier from '../src/ad-error-class.ts'
+import { errSessionInUse } from './test-helpers/agent-director-stub.ts'
 import { ErrDeliveryMissing, ErrDeliveryUnsupported } from '../src/agent-director-errors.ts'
 import { ErrInternal, ErrConfigMalformed, ErrSchemaMismatch } from 'agent-director'
 /**
@@ -2378,5 +2380,99 @@ describe('native delivery refusals disclose only the fixed class name', () => {
       expect(describeAdFailureForLog(value)).toBe(name)
       assertNoLeak([describeAgentDirectorFailure(value), describeAdFailureForLog(value)])
     }
+  })
+})
+
+
+describe('b.rdy session-in-use compatibility decoder', () => {
+  test.each(['base', 'unknown'] as const)('%s envelope recognises each live holder state without reading descriptions', form => {
+    for (const holder_state of ['pending', 'waiting', 'working', 'ask_user', 'check_permission']) {
+      const details = { session_id: 'shared-conversation', holder_instance_id: 'cscb_holder', holder_state }
+      const error = errSessionInUse(details, form)
+      const descriptionOwner = error instanceof ErrUnknownErrorName ? error.envelope as object : error
+      Object.defineProperty(descriptionOwner, form === 'base' ? 'errDescription' : 'err_description', {
+        get() { throw new Error('description is not a discriminator') },
+      })
+      expect(classifyAdError(error).errorClass).toBe(AD_ERROR_CLASS_STATE)
+      expect(sessionRefusalClassifier.sessionInUseDetailsOf(error)).toEqual(details)
+    }
+  })
+
+  test.each([
+    null, {}, [], 'details',
+    { holder_instance_id: 'holder', holder_state: 'waiting' },
+    { session_id: 's', holder_state: 'waiting' },
+    { session_id: 's', holder_instance_id: 'holder' },
+    { session_id: '', holder_instance_id: 'holder', holder_state: 'waiting' },
+    { session_id: 's', holder_instance_id: '', holder_state: 'waiting' },
+    { session_id: 1, holder_instance_id: 'holder', holder_state: 'waiting' },
+    { session_id: 's', holder_instance_id: false, holder_state: 'waiting' },
+    ...['ended', 'missing', 'idle_screen', 'future-state'].map(holder_state => ({ session_id: 's', holder_instance_id: 'holder', holder_state })),
+  ].map(details => ({ details })))('malformed details $details retain conservative fallback', ({ details }) => {
+    for (const form of ['base', 'unknown'] as const) {
+      const error = errSessionInUse(details, form)
+      expect(sessionRefusalClassifier.sessionInUseDetailsOf(error)).toBeUndefined()
+      expect(classifyAdError(error).errorClass).toBe(form === 'base' ? AD_ERROR_CLASS_UNCLASSIFIED : AD_ERROR_CLASS_UNAVAILABLE)
+    }
+  })
+
+  test.each(['base', 'unknown'] as const)('%s envelope requires details even when the name matches', form => {
+    const error = errSessionInUse(undefined, form)
+    if (form === 'base') Object.assign(error, { errDetails: undefined })
+    else Object.assign(error, { envelope: { err_name: 'ErrSessionInUse', err_description: 'no details' } })
+    expect(sessionRefusalClassifier.sessionInUseDetailsOf(error)).toBeUndefined()
+    expect(classifyAdError(error).errorClass).toBe(form === 'base' ? AD_ERROR_CLASS_UNCLASSIFIED : AD_ERROR_CLASS_UNAVAILABLE)
+  })
+
+  test.each([null, [], 'envelope', { err_name: 'ErrSessionInUseNearMatch' }].map(envelope => ({ envelope })))('malformed unknown-name envelope $envelope is not decoded', ({ envelope }) => {
+    const error = errSessionInUse(undefined, 'unknown')
+    Object.assign(error, { envelope })
+    expect(sessionRefusalClassifier.sessionInUseDetailsOf(error)).toBeUndefined()
+    expect(classifyAdError(error).errorClass).toBe(AD_ERROR_CLASS_UNAVAILABLE)
+  })
+
+  test('forged objects, wrong verbs and renamed declared errors are not session refusals', () => {
+    const genuine = errSessionInUse()
+    const renamed = errSpawnNotResumable(), unavailable = errCallTimeout('resume')
+    for (const error of [renamed, unavailable]) {
+      Object.assign(error, { errName: 'ErrSessionInUse', errDetails: genuine.errDetails })
+    }
+    for (const error of [
+      { ...genuine },
+      new AgentDirectorError('spawn', 'ErrSessionInUse', genuine.errDescription, genuine.errDetails),
+      new AgentDirectorError('resume', 'ErrSessionInUseNearMatch', genuine.errDescription, genuine.errDetails),
+      renamed, unavailable,
+    ]) expect(sessionRefusalClassifier.sessionInUseDetailsOf(error)).toBeUndefined()
+    expect(classifyAdError(renamed).errorClass).toBe(AD_ERROR_CLASS_STATE)
+    expect(classifyAdError(unavailable).errorClass).toBe(AD_ERROR_CLASS_UNAVAILABLE)
+  })
+
+  test.each(['unknownName', 'err_name'])('unknown envelope requires an exact %s with valid details', field => {
+    const error = errSessionInUse(undefined, 'unknown') as ErrUnknownErrorName
+    Object.assign(field === 'unknownName' ? error : error.envelope as object, { [field]: 'ErrSessionInUseNearMatch' })
+    expect(sessionRefusalClassifier.sessionInUseDetailsOf(error)).toBeUndefined()
+    expect(classifyAdError(error).errorClass).toBe(AD_ERROR_CLASS_UNAVAILABLE)
+  })
+
+  test.each(['verb', 'errName', 'errDetails', 'session_id', 'holder_instance_id', 'holder_state', 'envelope', 'unknownName'])('throwing %s is never decoded or allowed to escape', field => {
+    const error = errSessionInUse(undefined, ['envelope', 'unknownName'].includes(field) ? 'unknown' : 'base')
+    const target = ['session_id', 'holder_instance_id', 'holder_state'].includes(field) ? error.errDetails! : error
+    Object.defineProperty(target, field, { get() { throw new Error('hostile getter') } })
+    expect(() => sessionRefusalClassifier.sessionInUseDetailsOf(error)).not.toThrow()
+    expect(sessionRefusalClassifier.sessionInUseDetailsOf(error)).toBeUndefined()
+    expect(() => classifyAdError(error)).not.toThrow()
+  })
+
+  test.each(['err_name', 'err_details', 'session_id', 'holder_instance_id', 'holder_state'])('throwing nested unknown-envelope %s never escapes', field => {
+    const details = { session_id: 's', holder_instance_id: 'holder', holder_state: 'waiting' }
+    const envelope = { err_name: 'ErrSessionInUse', err_details: details }
+    Object.defineProperty(['err_name', 'err_details'].includes(field) ? envelope : details, field, {
+      get() { throw new Error('hostile nested getter') },
+    })
+    const error = errSessionInUse(undefined, 'unknown')
+    Object.assign(error, { envelope })
+    expect(() => sessionRefusalClassifier.sessionInUseDetailsOf(error)).not.toThrow()
+    expect(sessionRefusalClassifier.sessionInUseDetailsOf(error)).toBeUndefined()
+    expect(() => classifyAdError(error)).not.toThrow()
   })
 })

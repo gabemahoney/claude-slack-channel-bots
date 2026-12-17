@@ -514,6 +514,9 @@ export const LIVE_ROW_NOT_LAUNCHED_SPAWN_COLLISION = 'spawn-collision'
  * Nothing is counted; the end arms the lost-race cause.
  */
 export const LIVE_ROW_NOT_LAUNCHED_NOT_RESUMABLE = 'not-resumable'
+
+/** Another live row records the session; only the sequence's finish arms retry. */
+export const LIVE_ROW_NOT_LAUNCHED_SESSION_IN_USE = 'session-in-use'
 /**
  * Not launched: the `resume` answered `ErrSpawnNotResumable` and the re-read
  * found the row `pending`, a launch in progress (no second
@@ -550,6 +553,7 @@ export type LiveRowSequenceNotLaunchedReason =
   | typeof LIVE_ROW_NOT_LAUNCHED_REUSE_COLLISION
   | typeof LIVE_ROW_NOT_LAUNCHED_SPAWN_COLLISION
   | typeof LIVE_ROW_NOT_LAUNCHED_NOT_RESUMABLE
+  | typeof LIVE_ROW_NOT_LAUNCHED_SESSION_IN_USE
   | typeof LIVE_ROW_NOT_LAUNCHED_NOT_RESUMABLE_PENDING
   | typeof LIVE_ROW_NOT_LAUNCHED_NOT_RESUMABLE_LATCHED
   | typeof LIVE_ROW_NOT_LAUNCHED_NOT_APPLIED
@@ -728,12 +732,16 @@ export const LIVE_ROW_ARM_COLLISION = 'collision'
  */
 export const LIVE_ROW_ARM_LOST_RACE = 'spawn-not-resumable-lost-race'
 
+/** Same label as UNAVAILABLE_RETRY_CAUSE_SESSION_IN_USE, without its effectful imports. */
+export const LIVE_ROW_ARM_SESSION_IN_USE = 'session-in-use'
+
 /** Which retry cause an end arms with; the dependency builder maps it to the retry controller's label, the same string. */
 export type LiveRowSequenceArmCause =
   | typeof LIVE_ROW_ARM_NOT_JUDGED
   | typeof LIVE_ROW_ARM_ENDED
   | typeof LIVE_ROW_ARM_COLLISION
   | typeof LIVE_ROW_ARM_LOST_RACE
+  | typeof LIVE_ROW_ARM_SESSION_IN_USE
 
 /** What every outcome carries: the counts, and the cause it armed (absent when it armed nothing). */
 interface OutcomeCounts {
@@ -1424,6 +1432,9 @@ export async function runLiveRowSequence(
       case LIVE_ROW_OUTCOME_NOT_LAUNCHED:
         if (body.notLaunched === LIVE_ROW_NOT_LAUNCHED_REUSE_COLLISION || body.notLaunched === LIVE_ROW_NOT_LAUNCHED_SPAWN_COLLISION) {
           return latchedNow() ? undefined : LIVE_ROW_ARM_COLLISION
+        }
+        if (body.notLaunched === LIVE_ROW_NOT_LAUNCHED_SESSION_IN_USE) {
+          return latchedNow() ? undefined : LIVE_ROW_ARM_SESSION_IN_USE
         }
         if (body.notLaunched === LIVE_ROW_NOT_LAUNCHED_NOT_RESUMABLE) {
           return latchedNow() ? undefined : LIVE_ROW_ARM_LOST_RACE
