@@ -4,7 +4,10 @@
  *
  * A persona's required `permission_prompts` selects one common destination
  * in strict and open modes, read through `personaDestinationOf` at each
- * attempt. A channel destination stays that channel even after verified
+ * attempt. Only Handover held and its clear may additionally select the
+ * optional server-wide box_admin_channel through the same resolver/client.
+ * That copy has an independent destination-hold retry entry; the aggregate
+ * per-persona notice cap is unchanged. A channel destination stays that channel even after verified
  * removal from the shared list. A `dm` destination uses the persona's own
  * client and configured `dm.contact`, obtained with
  * `conversations.open` on the persona's own client (Slack returns the existing
@@ -119,7 +122,8 @@ export type DmDestinationRefusal = 'dm_disabled' | 'no_dm_contact'
  * The common setting that names a persona's destination
  * (`destinationSettingOf`).
  */
-export type DestinationSetting = typeof DECLARATIVE_DESTINATION_SETTING
+export type DestinationSetting = typeof DECLARATIVE_DESTINATION_SETTING | 'box_admin_channel'
+export type DestinationAudience = 'box-admin'
 
 /** The Slack call that failed. */
 export type DestinationStep = 'conversations.open' | 'chat.postMessage'
@@ -216,6 +220,8 @@ export interface DestinationMessageTracking {
 /** The message to post: a top-level message, with no username or icon override. */
 export interface DestinationMessage {
   text: string
+  /** Only the long handover hold's additional server-wide copy. */
+  audience?: DestinationAudience
   blocks?: unknown[]
   tracking?: DestinationMessageTracking
 }
@@ -225,7 +231,7 @@ export interface DestinationMessage {
  * The common destination rule reads only the persona's `permission_prompts`;
  * it does not depend on this mode or on configuration availability.
  */
-export type DestinationConfig = Pick<ServerSettings, 'channel_mode'> | null | undefined
+export type DestinationConfig = Pick<ServerSettings, 'channel_mode' | 'box_admin_channel'> | null | undefined
 
 /** Dependencies injected into `createPersonaDestinations`. */
 export interface PersonaDestinationsDeps {
@@ -271,7 +277,7 @@ export interface PersonaDestinations {
    * The persona's destination now (`personaDestinationOf`): what a `post` called at the same
    * moment posts to.
    */
-  destinationOf(persona: PersonaDestinationFields): string
+  destinationOf(persona: PersonaDestinationFields, audience?: DestinationAudience): string
   /**
    * Why the persona's `dm` destination would be refused now
    * (`dmDestinationRefusal` over the configuration in effect at this call),
@@ -283,7 +289,7 @@ export interface PersonaDestinations {
    * (`destinationSettingOf`): the one a line naming the destination `destinationOf`
    * gives at the same moment names. Read through `destinationSettingFrom`.
    */
-  settingOf(persona: PersonaDestinationFields): DestinationSetting
+  settingOf(persona: PersonaDestinationFields, audience?: DestinationAudience): DestinationSetting
   /** Drop the persona's cached DM conversation (and any in-flight open's claim to the cache). */
   forget(personaKey: string): void
 }
@@ -322,8 +328,9 @@ export function destinationSettingOf(): DestinationSetting {
 export function destinationSettingFrom(
   destinations: Pick<PersonaDestinations, 'settingOf'>,
   persona: PersonaDestinationFields,
+  audience?: DestinationAudience,
 ): DestinationSetting {
-  return destinations.settingOf(persona)
+  return destinations.settingOf(persona, audience)
 }
 
 /**
@@ -417,7 +424,8 @@ export function createPersonaDestinations(deps: PersonaDestinationsDeps): Person
   const clock = deps.clock ?? SYSTEM_PERSONA_CONNECTION_CLOCK
   const dmCache = new Map<string, DmCacheEntry>()
 
-  function destinationOf(persona: PersonaDestinationFields): string {
+  function destinationOf(persona: PersonaDestinationFields, audience?: DestinationAudience): string {
+    if (audience === 'box-admin') return deps.getPersonaConfig()?.box_admin_channel ?? 'unset'
     return personaDestinationOf(persona)
   }
 
@@ -425,7 +433,8 @@ export function createPersonaDestinations(deps: PersonaDestinationsDeps): Person
     return dmDestinationRefusal(deps.getPersonaConfig(), persona)
   }
 
-  function settingOf(persona: PersonaDestinationFields): DestinationSetting {
+  function settingOf(persona: PersonaDestinationFields, audience?: DestinationAudience): DestinationSetting {
+    if (audience === 'box-admin') return 'box_admin_channel'
     return destinationSettingOf()
   }
 
@@ -503,7 +512,11 @@ export function createPersonaDestinations(deps: PersonaDestinationsDeps): Person
     if (message.tracking?.signal.aborted) return { outcome: 'cancelled' }
     // One read of the configuration in effect for the whole attempt.
     const config = deps.getPersonaConfig()
-    const destination = resolvePersonaDestination(persona)
+    // An unset or identical additional channel consumes this copy without
+    // posting twice. Held copies resolve the current applied setting again.
+    const admin = message.audience === 'box-admin' ? config?.box_admin_channel : undefined
+    if (message.audience === 'box-admin' && (!admin || admin === personaDestinationOf(persona))) return { outcome: 'cancelled' }
+    const destination: PersonaDestination = admin ? { kind: 'channel', channelId: admin } : resolvePersonaDestination(persona)
     let channelId: string
     // The cache entry the post used, so a stale-conversation failure drops
     // that entry only, never a newer one.

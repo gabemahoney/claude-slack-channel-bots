@@ -244,6 +244,8 @@ describe('start sweep consumes narrowed Light Rows, never dropped fields from Li
 import type { PersonaConfigInput } from '../src/config.ts'
 import { createSharedChannelAuthority } from '../src/shared-channels.ts'
 import { assertNoLeak, BOT_TOKEN_PREFIX, fakeToken, writtenFile } from './test-helpers/credentials.ts'
+import { abandonMessageTermsIn } from './test-helpers/abandon-message-terms.ts'
+import { clearLatchTermsIn } from './test-helpers/clear-latch-terms.ts'
 import { createFakeClock } from './test-helpers/fake-clock.ts'
 import { isProcessStopped } from './test-helpers/descendant-exit.ts'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
@@ -2225,7 +2227,7 @@ describe('b.r6d C5 C6 production notice and shutdown wiring', () => {
     const { buildCoveredDeliveryBlockedNotice } = await import('../src/covered-delivery.ts')
     const run = new Function('key', 'personaNotifier', 'buildCoveredDeliveryBlockedNotice', 'getAppliedPersona', 'legacyTs', 'seq', 'deliveryReporting', 'legacyHoldKind', body)
     const configured = { key: 'support_key', name: 'Support "primary"' }
-    for (const persona of [configured, undefined]) for (const ts of [undefined, '1797000043.173039']) for (const seq of [undefined, 37]) for (const kind of [undefined, 'receipt-undecided', 'unknown-outcome'] as const) {
+    for (const persona of [configured, undefined]) for (const ts of [undefined, '1797000043.173039']) for (const seq of [undefined, 37]) for (const kind of [undefined, 'receipt-undecided', 'required-transcript-failure', 'unknown-outcome'] as const) {
       const posted: string[] = [], marked: unknown[][] = []
       run(configured.key, { notify: (key: string, text: string) => { expect(key).toBe(configured.key); posted.push(text) } }, buildCoveredDeliveryBlockedNotice, () => persona, ts, seq,
         { noticePosted: (...args: unknown[]) => marked.push(args) }, kind)
@@ -2233,7 +2235,9 @@ describe('b.r6d C5 C6 production notice and shutdown wiring', () => {
       expect(posted).toEqual([buildCoveredDeliveryBlockedNotice(persona ?? { key: configured.key }, ts, kind)])
       if (ts) expect(posted[0]).toContain('held-legacy entry in docs/troubleshooting.md')
       if (ts && kind === 'receipt-undecided') { expect(posted[0]).toContain('will check it again'); expect(posted[0]).not.toContain('will not resend') }
-      expect(posted[0]).not.toMatch(/abandon[-_\s]*message|clear[-_\s]*latch/i)
+      if (ts && kind === 'required-transcript-failure') expect(posted[0]).toContain('will not clear on its own')
+      expect(clearLatchTermsIn(posted[0]!)).toEqual([])
+      expect(abandonMessageTermsIn(posted[0]!)).toEqual([])
       assertNoLeak({ posted, marked })
     }
   })

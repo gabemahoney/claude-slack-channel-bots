@@ -2041,6 +2041,7 @@ describe('server-wide settings', () => {
     ['port', () => 3200],
     ['session_restart_delay', () => 61],
     ['health_check_interval', () => 121],
+    ['box_admin_channel', () => 'C0ADMIN01'],
     ['mcp_config_path', () => join(root, 'other-mcp.json')],
     ['append_system_prompt_file', () => join(root, 'prompt.md')],
     ['cozempic_prescription', () => 'gentle'],

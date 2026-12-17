@@ -53,12 +53,19 @@
  *   reported by a re-derived item also ends the episode, and the held notices
  *   are then attempted at once, in order, with no wait for a timer.
  *
- * Every attempt resolves the persona, its client and its destination at that
+ * Ordinary prompts/notices share one retry entry per persona. Only the
+ * Handover held onset/clear copies use a separate box-admin entry, resolved
+ * from box_admin_channel through the same resolver. Both entries share the
+ * unchanged aggregate MAX_HELD_NOTICES_PER_PERSONA cap; the oldest notice
+ * not being attempted in either entry is evicted. Each retains its own retry
+ * schedule, so a failed box-admin copy cannot block ordinary notices.
+ *
+ * Every attempt resolves the persona, its client and its audience's destination at that
  * moment (`getPersona`, `clientFor`, the resolver), never from a value
  * captured when the notice was held or the episode opened, so a destination
  * or contact changed while a notice waits is honoured. Every destination this
- * module names or compares comes from the one destination rule
- * (`personaDestinationOf`) over the
+ * module names or compares comes from the shared resolver: normally
+ * `personaDestinationOf`, or the narrow box-admin exception above, over the
  * configuration in effect, asked of the resolver (`destinations.destinationOf`)
  * for the persona of that attempt in the same step as its post, together with the setting in force that names it
  * (`destinationSettingFrom`). So after a confirmed switch
@@ -110,7 +117,7 @@
  * line and never posted. Prompts are never queued here, so the cap never
  * drops a prompt.
  *
- * Timers: a persona's timer exists only while it has held notices and is
+ * Timers: each audience's timer exists only while it has held notices and is
  * waiting for its retry; re-derived items compare the clock with the due
  * time, so a hold used only by the poller never creates a timer. Every timer
  * callback catches its own errors. `cancel(key)` drops the persona's held
@@ -129,8 +136,9 @@
  * calls retain their default retry policy. Definite platform errors reach
  * the hold directly. Unknown notices must never enter destination backoff.
  *
- * Per persona: each persona has its own entry, schedule, FIFO,
- * timer and in-flight guard; nothing spans two personas, so one persona's
+ * Per persona/audience: each entry has its own schedule, FIFO,
+ * timer and in-flight guard, with the shared per-persona cap; nothing spans
+ * two personas, so one persona's
  * episode never delays, holds or logs for another.
  *
  * Pure module: no module-scope state, no I/O of its own and
@@ -148,6 +156,7 @@ import {
   MISSING_SCOPE_ERROR,
   destinationSettingFrom,
   safeFailureCode,
+  type DestinationAudience,
   type DestinationFailure,
   type DestinationMessage,
   type DestinationPostOptions,
@@ -288,7 +297,7 @@ export interface PersonaDestinationHold {
   cancel(key: string): void
   /** Cancel every persona (shutdown): one `shutting down` line per persona that had notices held. */
   cancelAll(): void
-  /** The persona's hold as it is now. */
+  /** Aggregate persona view across audiences; nextDueAt is the earliest retry. */
   view(key: string): PersonaDestinationHoldView
 }
 
@@ -344,9 +353,11 @@ interface QueuedNotice {
   unwatch?: () => void
 }
 
-/** Everything the hold keeps for one persona. Nothing here is shared with another persona. */
+/** One persona/audience retry entry. Ordinary prompts/notices share the default
+ * entry; box-admin copies cannot block it. Neither entry spans personas. */
 interface HoldEntry {
   readonly key: string
+  readonly id: string
   readonly schedule: PersonaRetrySchedule
   episode: OpenEpisode | undefined
   /**
@@ -418,7 +429,7 @@ export function destinationFailedCause(at: NamedDestination, failure: Destinatio
     ? ` — the Slack app lacks the ${DM_OPEN_SCOPE} scope: re-install the app with ${DM_OPEN_SCOPE} to grant it`
     : ''
   return `${failure.step} failed for ${destinationField(at)} with error ${code}${scope}; ` +
-    'holding its permission prompts and notices and retrying with backoff'
+    (at.setting === 'box_admin_channel' ? 'holding its box-admin notices and retrying with backoff' : 'holding its permission prompts and notices and retrying with backoff')
 }
 
 /**
@@ -455,11 +466,12 @@ export function createPersonaDestinationHold(deps: PersonaDestinationHoldDeps): 
   const entries = new Map<string, HoldEntry>()
   let nextSeq = 0
 
-  function entryFor(key: string): HoldEntry {
-    let entry = entries.get(key)
+  function entryFor(key: string, audience?: DestinationAudience): HoldEntry {
+    const id = audience === 'box-admin' ? `${key}\u0000box-admin` : key
+    let entry = entries.get(id)
     if (!entry) {
       entry = {
-        key,
+        key, id,
         schedule: createPersonaRetrySchedule(),
         episode: undefined,
         generation: 0,
@@ -473,14 +485,14 @@ export function createPersonaDestinationHold(deps: PersonaDestinationHoldDeps): 
         name: undefined,
         lookupFailing: false,
       }
-      entries.set(key, entry)
+      entries.set(id, entry)
     }
     return entry
   }
 
   /** False once the entry was cancelled (and possibly replaced): its late outcomes change nothing. */
   function isCurrent(entry: HoldEntry): boolean {
-    return entries.get(entry.key) === entry
+    return entries.get(entry.id) === entry
   }
 
   function isHeld(entry: HoldEntry): boolean {
@@ -495,10 +507,10 @@ export function createPersonaDestinationHold(deps: PersonaDestinationHoldDeps): 
    * step as the resolver's `post` that follows, so they name the destination
    * that post resolves, in the mode in force at that moment.
    */
-  function attemptDestination(persona: Persona): NamedDestination {
+  function attemptDestination(persona: Persona, message: DestinationMessage): NamedDestination {
     return {
-      setting: destinationSettingFrom(deps.destinations, persona),
-      destination: deps.destinations.destinationOf(persona),
+      setting: destinationSettingFrom(deps.destinations, persona, message.audience),
+      destination: deps.destinations.destinationOf(persona, message.audience),
     }
   }
 
@@ -656,14 +668,23 @@ export function createPersonaDestinationHold(deps: PersonaDestinationHoldDeps): 
       signal.addEventListener('abort', cancel, { once: true })
       queued.unwatch = () => signal.removeEventListener('abort', cancel)
     }
-    if (entry.notices.length <= MAX_HELD_NOTICES_PER_PERSONA) return
-    const oldest = entry.notices[0] === entry.attempting ? 1 : 0
-    const [dropped] = entry.notices.splice(oldest, 1)
-    dropped?.unwatch?.()
+    enforcePersonaCap(entry.key, persona)
+  }
+
+  function enforcePersonaCap(key: string, persona: Pick<Persona, 'name' | 'key'>): void {
+    let count = 0, oldest: { entry: HoldEntry; notice: QueuedNotice } | undefined
+    for (const entry of entries.values()) if (entry.key === key) {
+      count += entry.notices.length
+      const notice = entry.notices.find(queued => queued !== entry.attempting)
+      if (notice && (!oldest || notice.seq < oldest.notice.seq)) oldest = { entry, notice }
+    }
+    if (count <= MAX_HELD_NOTICES_PER_PERSONA || !oldest) return
+    removeQueued(oldest.entry, oldest.notice)
+    if (oldest.entry.notices.length === 0) clearTimer(oldest.entry)
     deps.log(
       `[slack] persona-destination-hold: more than ${MAX_HELD_NOTICES_PER_PERSONA} notices held for ` +
         `${renderPersonaRef(persona.name, persona.key)} while its destination fails — oldest held notice dropped, ` +
-        `not posted: ${dropped!.notice.summary}`,
+        `not posted: ${oldest.notice.notice.summary}`,
     )
   }
 
@@ -775,7 +796,7 @@ export function createPersonaDestinationHold(deps: PersonaDestinationHoldDeps): 
         let at: NamedDestination
         let result: DestinationPostResult
         try {
-          at = attemptDestination(persona)
+          at = attemptDestination(persona, queued.notice.message)
           result = await deps.destinations.post(persona, client, queued.notice.message, NOTICE_POST)
         } finally {
           entry.inFlight = false
@@ -806,9 +827,8 @@ export function createPersonaDestinationHold(deps: PersonaDestinationHoldDeps): 
   }
 
   function dropForUnappliedPersona(entry: HoldEntry): void {
-    const count = entry.notices.length
-    // Removed before the line, so a throwing logger cannot leave it to be retried at once.
-    remove(entry.key)
+    // Remove both audiences before logging; no second retry can report or post.
+    const count = removePersona(entry.key)?.dropped ?? 0
     deps.log(
       `[slack] persona-destination-hold: persona=${entry.key} is no longer applied — ` +
         `${count} held notice(s) dropped, not posted`,
@@ -837,7 +857,7 @@ export function createPersonaDestinationHold(deps: PersonaDestinationHoldDeps): 
         let at: NamedDestination | undefined
         let result: DestinationPostResult | undefined
         try {
-          at = attemptDestination(persona)
+          at = attemptDestination(persona, message)
           result = await deps.destinations.post(persona, client, message, options)
           return result
         } finally {
@@ -860,7 +880,7 @@ export function createPersonaDestinationHold(deps: PersonaDestinationHoldDeps): 
 
   async function deliver(persona: Persona, client: DestinationSlackClient, notice: HoldNotice): Promise<void> {
     if (notice.message.tracking?.signal.aborted) return
-    const entry = entryFor(persona.key)
+    const entry = entryFor(persona.key, notice.message.audience)
     nextSeq += 1
     const queued: QueuedNotice = { seq: nextSeq, notice, failed: false }
     if (entry.episode !== undefined || entry.notices.length > 0 || entry.draining) {
@@ -869,7 +889,7 @@ export function createPersonaDestinationHold(deps: PersonaDestinationHoldDeps): 
       return
     }
     const started = entry.generation
-    const at = attemptDestination(persona)
+    const at = attemptDestination(persona, notice.message)
     // A channel post is issued now unless the resolver must wait for its own-post intent.
     const result = await deps.destinations.post(persona, client, notice.message, NOTICE_POST)
     if (!isCurrent(entry) || notice.message.tracking?.signal.aborted) return
@@ -907,26 +927,37 @@ export function createPersonaDestinationHold(deps: PersonaDestinationHoldDeps): 
     deps.log(`[slack] persona-destination-hold: ${why} — ${dropped} held notice(s) for ${ref} dropped, not posted`)
   }
 
+  function removePersona(key: string): { name: string | undefined; dropped: number } | undefined {
+    let dropped = 0, name: string | undefined
+    for (const entry of [...entries.values()]) if (entry.key === key) {
+      const gone = remove(entry.id)
+      if (gone) { dropped += gone.dropped; name ??= gone.name }
+    }
+    return dropped ? { name, dropped } : undefined
+  }
+
   function cancel(key: string): void {
-    const gone = remove(key)
+    const gone = removePersona(key)
     if (gone) logDropped('hold cancelled', key, gone.name, gone.dropped)
   }
 
   function cancelAll(): void {
-    for (const key of [...entries.keys()]) {
-      const gone = remove(key)
+    for (const key of new Set([...entries.values()].map(entry => entry.key))) {
+      const gone = removePersona(key)
       if (gone) logDropped('shutting down', key, gone.name, gone.dropped)
     }
   }
 
   function view(key: string): PersonaDestinationHoldView {
-    const entry = entries.get(key)
-    if (!entry) return { held: false, heldNotices: 0, nextDueAt: undefined }
-    return {
-      held: entry.episode !== undefined,
-      heldNotices: entry.notices.length,
-      nextDueAt: entry.episode !== undefined ? entry.dueAt : undefined,
+    let held = false, heldNotices = 0, nextDueAt: number | undefined
+    for (const entry of entries.values()) if (entry.key === key) {
+      heldNotices += entry.notices.length
+      if (entry.episode) {
+        held = true
+        nextDueAt = Math.min(nextDueAt ?? entry.dueAt, entry.dueAt)
+      }
     }
+    return { held, heldNotices, nextDueAt }
   }
 
   return { begin, deliver, cancel, cancelAll, view }
