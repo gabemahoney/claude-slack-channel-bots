@@ -97,6 +97,12 @@ export const AI_SELECTION_REFUSALS = {
   unknown: 'Unknown AI criterion selection',
   planner: 'Commit lacks compatible AI-criteria selection',
 } as const
+export const COLLAB_RECOVERY_REFUSALS = {
+  unlaunched: 'collab1 never launched; use a new empty sibling output directory, then merge --collab1-dir',
+  orphanUpload: 'collab1-upload exists without collab1-state.json; use a new empty sibling output directory',
+  noRun: 'collab1 has no recorded run to resume; use a new empty sibling output directory',
+  neverStarted: 'collab1 runner never started; check launch.log in its run directory on collab1 if present, then use a new empty sibling output directory',
+} as const
 const HEAVY_REFUSALS = {
   constants: 'Heavy inventory constants drift',
   floor: 'Heavy reviewed inventory floor missing',
@@ -141,12 +147,12 @@ const PLANNING_REFUSALS = [
   'Invalid burst isolation mode', 'Codex jobs belong on collab1, never the scheduler', 'Unsupported non-GiB committed memory cap',
   'Unpinned burst cannot request a host', 'Burst has no assigned host', 'Missing persisted burst canary',
   // Operator and local collab1 checks, never a prefix match on remote text.
+  ...Object.values(COLLAB_RECOVERY_REFUSALS),
   'invalid arguments', 'collab1 archived tree changed', 'collab1 resume identity differs',
   'collab1 already started; use --resume, never rerun', 'collab1 returned another commit',
   'collab1 proof requires two commits', 'Invalid collab1 run identity',
   'collab1 SSH/archive failed; check operator host-key, bastion and reachability (no retry)',
   'collab1 SCP kit failed (no retry)', 'collab1 launch unconfirmed; resume only, never relaunch',
-  'collab1 runner never started; read launch.log in its run directory on collab1',
   'collab1 unreachable or unfinished; verify operator SSH host key/bastion, then resume',
   'collab1 manifest missing or malformed', 'collab1 manifest identity differs', 'collab1 export hash missing',
   'Existing collab1 evidence differs; never overlay it', 'collab1 SCP evidence failed', 'Incomplete collab1 evidence transfer',

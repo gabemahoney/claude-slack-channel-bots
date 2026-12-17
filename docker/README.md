@@ -3226,17 +3226,45 @@ bun scripts/sched-lanes/sched-lanes.ts merge /absolute/run-dir
 
 The main driver never uses SSH. The operator command uses plain
 `ssh gmahoney-test2` and `scp`, with no host-key options, and streams a clean
-archive to a new run directory. `--resume` on the operator command only
-collects that existing run; it never launches it again. A host-key/bastion
+archive to a new run directory.
+
+`--resume` only collects an existing attempt
+whose launch may have run; it never launches a runner. A host-key/bastion
 failure is FAIL. Neither command changes known_hosts.
+
 The evidence copy uses `scp -p` so the file modes covered by the export hash
 survive any local scp protocol and umask.
+
+`collab1-state.json` records these phases:
+
+| Phase | Meaning and next action |
+|---|---|
+| `unlaunched` | Saved before archive unpack; retained through kit upload. No runner launch was attempted. Plain rerun and `--resume` refuse locally; use the sibling-directory recipe below. |
+| `starting` | Saved immediately before the launch SSH call. Launch is uncertain, including after a lost reply; use `--resume` to collect only. |
+| `started` | Launch SSH call succeeded; use `--resume` to collect the existing run. |
+| `collected` | Collection and evidence validation finished; this phase alone does not mean PASS. `--resume` may collect the same run again. |
 
 For local planning or transfer exceptions, the operator's
 `SCHED-LANES-COLLAB1 FAIL` line and, when writable, `collab1-failure.json`
 use the same exact refusal list, with `collab1 preparation or transfer failed`
 for unmatched errors. These failures exit 1. If the failure file cannot be
 saved, the line adds `; failure report could not be saved`.
+
+The fixed recovery refusals are:
+
+| Condition | Exact reason |
+|---|---|
+| Plain rerun or `--resume` with `unlaunched` | `collab1 never launched; use a new empty sibling output directory, then merge --collab1-dir` |
+| Plain run with an upload directory and no state file | `collab1-upload exists without collab1-state.json; use a new empty sibling output directory` |
+| `--resume` with no state file | `collab1 has no recorded run to resume; use a new empty sibling output directory` |
+| Collection reports that the runner never started | `collab1 runner never started; check launch.log in its run directory on collab1 if present, then use a new empty sibling output directory` |
+
+For every pre-launch dead end, including archive preparation, SSH/unpack or
+kit-upload failure, interrupted upload, an orphan upload directory or missing
+state, preserve the attempt and follow the sibling-directory recipe below,
+then `merge --collab1-dir`. For the never-started refusal, check the remote
+`launch.log` only if present, then follow that same recipe. Never restart an
+attempt in place or remove its state/upload evidence to bypass a refusal.
 
 The remote parent and each run directory are mode 0700. Archive extraction
 and the runner use an explicit `umask 022`, retaining checkout modes (0644
@@ -3257,13 +3285,18 @@ bun scripts/sched-lanes/sched-lanes.ts merge /absolute/run-dir --collab1-dir /ab
 
 `--collab1-dir` selects only that directory's `collab1/` evidence. It never
 falls back to the scheduler directory's `collab1/`, or overwrites or removes
-the first attempt. The selected directory must exist, be absolute and differ
+the first attempt.
+
+The selected directory must exist, be absolute and differ
 from the scheduler directory (including through a symlink). All manifest,
 commit, digest, secret-scan and coverage checks still apply. Both verdict and
-report record the selected `collab1/` path. Without the option, merge uses
+report record the selected `collab1/` path.
+
+Without the option, merge uses
 the scheduler directory's `collab1/` as usual. An existing
-`collab1-state.json` still refuses a fresh operator start; `--resume` only
-collects that attempt.
+`collab1-state.json` refuses a fresh operator start. `--resume` collects only
+an attempt in `starting`, `started` or `collected`; `unlaunched` refuses
+without SSH/SCP and requires the new empty sibling directory above.
 
 Test-1 plus test-41 and `--codex-only` require no Claude key or judge.
 The remote helper refuses before running any child if its login-shell

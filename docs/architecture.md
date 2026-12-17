@@ -6028,6 +6028,15 @@ driver's preparation/resume, outer failure and merge-dispatch catches,
 collab1 operator/evidence catches and coverage/selection verdict wrapper
 share this list, including the six fixed proof-path mismatch messages.
 
+`COLLAB_RECOVERY_REFUSALS` contributes four complete literals to that list:
+unlaunched rerun/resume, orphan upload, missing-state resume and never-started
+collection. The operator's stdout failure line and `collab1-failure.json`
+use the [exact recovery reasons and sibling-directory procedure](../docker/README.md#the-scheduler-lanes-lane-2b-and-the-heavy-run).
+
+All four lead to a new empty sibling output directory, then
+`merge --collab1-dir`; none authorizes an in-place restart. The never-started
+reason advises checking remote `launch.log` only if present.
+
 Unmatched preparation errors use `preparation/resume failed`; the collab1
 operator uses `collab1 preparation or transfer failed`, its evidence wrapper
 uses `incomplete evidence`, and merge dispatch uses `invalid merge directory`.
@@ -6092,10 +6101,28 @@ this boundary never consumes raw Docker inspection.
 `collab1-part.ts` is a separate operator-only SSH/SCP entry. Its remote
 helper runs the reference test-41 and Codex-only runners sequentially with
 collab1's own login and model, preserving their lease and integrity checks.
+
+The operator durably saves `unlaunched` before archive unpack and retains it
+through kit SCP. `startCollab` calls its synchronous `beforeLaunch` callback
+to durably save `starting` immediately before dispatching launch SSH; a failed
+save prevents dispatch. Successful launch saves `started`, and completed
+collection and evidence validation save `collected`, even for a FAIL verdict.
+
+An `unlaunched` record rejects both fresh start and resume before transport
+or archived-tree checks. Fresh start also rejects an orphan `collab1-upload/`;
+resume without a recorded run refuses locally. These dead ends preserve the
+state/upload evidence and require the new empty sibling-directory procedure
+linked above, followed by `merge --collab1-dir`.
+
+`starting` means an uncertain launch and permits collection-only resume,
+including for records written by older kits. A lost launch reply never
+authorizes relaunch; `started` and `collected` also resume by collection only.
+
 It builds the base without resource caps as `/ci` does; the reference runners
 retain their container run caps.
 It refuses any Claude credential/routing variable or GH_TOKEN; no login
 leaves the VM. `collab1.ts` validates the copied manifest, results and scans.
+
 `merge --collab1-dir` reads a separate attempt's `collab1/` only, records that
 path and preserves the scheduler directory's original collab1 evidence.
 The main driver only reads that evidence and never performs SSH.
