@@ -85,9 +85,9 @@ Fresh or reuse Claude launches also save the exact `mcp__slack-channel-router__r
 
 ### Memory-directory reads
 
-On fresh or reuse Claude launches, the template also pre-allows each persona to read its own persistent-memory directory, subject to deny rules and managed restrictions. One `Read(//<config-dir>/projects/*/memory/**)` rule is derived per distinct Claude config directory across your personas (a persona's own `claude_config_dir`, the top-level `claude_config_dir`, or the `~/.claude` default). The rules follow the applied personas: when a confirmed change alters the set of config directories, the server rewrites them.
+On fresh or reuse Claude launches, the shared templates pre-allow each persona to read the persistent-memory directories of every persona in the applied configuration without a prompt, subject to deny rules and managed restrictions. One `Read(//<config-dir>/projects/*/memory/**)` rule is derived per distinct Claude config directory across your personas (a persona's own `claude_config_dir`, the top-level `claude_config_dir`, or the `~/.claude` default). The rules follow the applied personas: when a confirmed change alters the set of config directories, the server rewrites them.
 
-If that rewrite fails, `server.log` shows a `template refresh: … failed` line. Until the directories change again or the server restarts, a persona using a new directory may need permission to read its memory notes, depending on independently configured rules. The rule is scoped to `projects/*/memory/**` only — never the config-dir root, which holds live credentials — so it never pre-authorizes credential reads.
+If that rewrite fails, `server.log` shows a `template refresh: … failed` line and the affected template keeps its previous rules until the directories change again or the server restarts. Fresh or reuse launches still save their own persona's memory-read allowance; reading another persona's memory notes in a newly added config directory may need permission, depending on independently configured rules, with deny rules and managed restrictions still taking priority. The rule is scoped to `projects/*/memory/**` only — never the config-dir root, which holds live credentials — so it never pre-authorizes credential reads.
 
 ---
 

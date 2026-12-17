@@ -1518,11 +1518,11 @@ On any probe failure, the gate closes the Client, records the operator-readable 
 
 AskUserQuestion is denied in both agent-director Templates (`deny: ['AskUserQuestion']`): the tool is unavailable to every CSCB-spawned bot.
 
-Both Templates carry the same narrow `allow` list pre-authorizing bot reads of their own persistent-memory directories. The rules are **derived per config** by `deriveMemoryReadAllowRules(personaConfig, home?)` rather than hardcoded.
+Both Templates carry the same narrow `allow` list pre-authorizing each bot launched fresh or with reuse to read every applied persona’s persistent-memory directory without a prompt, subject to deny rules and managed restrictions; each spawn’s own saved `--allowedTools` carries only its persona’s memory-read rule. The rules are **derived per config** by `deriveMemoryReadAllowRules(personaConfig, home?)` rather than hardcoded.
 
 Each applied persona contributes its effective `claude_config_dir` (its own, else the top-level one, already resolved on the persona) — the directory `session-manager.ts` `buildSpawnParams` exports as `CLAUDE_CONFIG_DIR` at spawn. A persona with none contributes the expected Claude Code default `<home>/.claude` (`resolveClaudeConfigDir`, home read at call time; the existing tmux-global and saved-row limits are under [Environment Variables](#environment-variables)), and a config with no personas still gets the default-dir rule. The set comes from `effectiveClaudeConfigDirs` (`persona-identity.ts`), the rule the reload plan's `configDirsChanged` shares: the distinct dirs are de-duplicated and sorted, and one rule is emitted per dir:
 
-```
+```text
 Read(//<abs-config-dir>/projects/*/memory/**)
 ```
 
@@ -3946,7 +3946,7 @@ Apply step 5 addresses both `slack-channel-bot` and `slack-channel-bot-typed` th
 
 **Memory-read rules only.** Refresh uses each Template's own retained boot parameter snapshot (`params` in `InstalledTemplates.templates`), replacing only `allow` with the reply-tool rule and newly derived memory-read rules, plus `overwrite: true`. Both retain their own `delivery`, `name`, `agent`, `agent_args`, labels, denial and relay settings; server-wide arguments are not rebuilt from the new configuration. Memory rules keep the narrow `projects/*/memory/**` scope, never a config-dir root; refresh belongs to no persona and does not go through its serializer.
 
-**Non-fatal partial refresh.** Both refreshes are attempted even if one fails; either failure is non-fatal, with one outcome line naming each Template. No startup error or notice is raised, no persona is disturbed, and remaining apply steps and later ticks run; a new directory may still need memory-read permission where its Template's write failed.
+**Non-fatal partial refresh.** Both refreshes are attempted even if one fails; either failure is non-fatal, with one outcome line naming each Template. No startup error or notice is raised, no persona is disturbed, and remaining apply steps and later ticks run. Reads of other personas' memory notes in newly added config directories may need permission if the shared Template refresh failed; fresh or reuse spawns still save their own persona's memory-read allowance, subject to deny rules, managed restrictions and independently configured rules.
 
 Aggregate success requires both to succeed. There is no pair transaction, rollback or new retry loop: a failed Template keeps its previous rules until the directory set changes again or the server restarts.
 

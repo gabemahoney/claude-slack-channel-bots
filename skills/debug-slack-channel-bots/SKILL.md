@@ -8349,9 +8349,15 @@ A failed write logs
 `[slack] template refresh: refreshing the agent-director template '<name>' failed (<detail>); its memory-read rules stay as last installed until the config directories change again or the server restarts`.
 Both refreshes are attempted even if one fails; either failure is non-fatal.
 The lines name the affected Template, and one success does not mean the pair
-succeeded. The change is still applied and later apply steps run; no persona
-is disturbed, but one using a new directory may need memory-read permission
-if its Template's write failed. There is no pair rollback. Nothing retries the rewrite: a later confirmed change that alters the
+succeeded.
+
+The change is still applied and later apply steps run; no persona
+is disturbed. Fresh or reuse launches still save their own persona's
+memory-read allowance in their launch arguments. If a Template's write fails,
+reads of other personas' memory in newly added config directories may need
+permission because that Template keeps its previous shared rules.
+
+There is no pair rollback. Nothing retries the rewrite: a later confirmed change that alters the
 set of directories again, or a server restart, rewrites the rules. If the
 failure repeats, check that agent-director is reachable (see
 [Listing instances](#listing-instances)).
