@@ -1733,12 +1733,16 @@ kit is development-only; none of it is in the npm package.
 | `scripts/ad-gate/template/Dockerfile` | The job image (see [The job image](#the-job-image)) |
 | `scripts/ad-gate/template/entry.sh` | The job's entry point: the filter regression, then the tag's `tests/runner.sh` on the shard's scripts, then the lines the driver reads |
 | `scripts/ad-gate/template/filter-regression.ts`, `perm-stub-claude.sh` | The permission filter regression and its stub `claude`: a real candidate row held in a fallen-back permission request past the default 30 s must still be listed by the shipped CSCB's prompt query |
+| `scripts/ad-gate/template/filter-setup.ts` | Sets up the filter row through the pinned client's resolved binary with `--delivery busy_send` at AD 0.19.0 or later, or through that client below 0.19.0; staged and hashed with the other template files |
 | `scripts/ad-gate/template/patch-client-check.py` | Adapts the tag's `ad-client-check.sh` to the candidate binary beside CSCB's own pinned client |
+| `scripts/ad-gate/template/patch-gate-fixtures.py` | Applies the reviewed fixture diffs to copied tests by content and requires the pause-key postcheck |
+| `scripts/ad-gate/template/cscb-tests-by9b.diff`, `cscb-tests-bqzj.diff` | Reviewed stub pause-key and get-many fixture fixes, restricted to the three files named under [The job image](#the-job-image) |
 
 - **The scripts.** Every `tests/integration/test-*.sh` at the release's tag
   `v<X.Y.Z>`, except the `-fmk-real-` scripts, which need a model key, and
-  test-13, whose switch-over installs from the npm registry while the jobs
-  have no network: 33 scripts at v0.18.6. The tag's own `tests/runner.sh`
+  test-13, whose switch-over remains outside the gate's reviewed set.
+  The image applies only the reviewed fixture adaptations below to its copied
+  tests; unsupported fixture content fails the build. The tag's own `tests/runner.sh`
   and `docker/entrypoint.sh` run them against that version's npm package and
   the candidate binary.
 - **The roles.** The candidate always; the reference, an earlier AD release,
@@ -1765,8 +1769,9 @@ one job:
   HOME, `/home/testuser`, with one `server.pid` path, and the scripts share
   fixed ports (the MCP server's `127.0.0.1:3100`). Two shards in one
   container would collide on both.
-- **No way around them.** The tests come from the release tag and cannot
-  change, and the scheduler offers no PID or mount namespace option.
+- **No way around them.** The tag's runner and isolation rules stay unchanged
+  by the reviewed fixture adaptations, and the scheduler offers no PID or
+  mount namespace option.
 - **The 8-CPU job cap.** One job gets at most 8 CPUs; six concurrent
   ordinary 2-CPU shards use 12 across their jobs.
 
@@ -1783,37 +1788,62 @@ one verdict.
   `--durations` table win, entry by entry.
 - Every shard runs test-1 first. A prerequisite unit goes whole into one
   shard, so test-2 and test-3 stay together; test-42 and test-43 need only
-  test-1. Timing units form one batch; ordinary units go longest first into
-  the ordinary shard with the smallest total. The same inputs give the same plan.
-- `--shards N` overrides the count, from 1 to 6. Otherwise, after preparing
+  test-1. Shared prerequisites and their selected dependents stay in that unit;
+  no script other than test-1 is duplicated across shards.
+- Network classification uses the explicit reviewed script-number set
+  `NETWORK_SCRIPT_NUMBERS = {20, 75}`: test-20 downloads historical AD assets
+  from GitHub; test-75 downloads published packages from npm and AD assets
+  from GitHub at run time. This applies to every tag by number, regardless of
+  filename slug or whether an older script body downloads anything.
+
+  All units containing either number share one dedicated `--network on`
+  shard, with test-1 first. Every other shard, including the timing batch,
+  uses `--network off`. A unit that also contains timing work is refused;
+  an excluded script reached through prerequisites is refused too. Test-13
+  remains excluded. Candidate and reference subsets use the same rules.
+- Shard numbers run from offline ordinary assignments, to the online shard
+  when present, to the timing batch when present. Ordinary units go longest
+  first into the ordinary shard with the smallest total; online scripts run
+  in canonical order. The same inputs give the same plan.
+- `--shards N` sets the requested count, from 1 to 6. Each present online
+  shard and timing batch reserves one of N. With O offline ordinary units,
+  W online shards (0 or 1) and T timing batches (0 or 1), the ordinary count
+  is `min(O, max(1, N-W-T))` when O is positive, otherwise zero.
+
+  With all three classes, N=1 or 2 needs three jobs; N=4 gives two ordinary
+  jobs, one online job and one timing job when enough ordinary units exist.
+  Online-only work uses one job for any N; test-1 alone uses one offline job.
+  Without an override, after preparing
   every candidate and just before submission, the driver reads
   `jobsched list --json --limit 1` once. Free slots are
   `max(0, active_slots_limit − active_slots_used − queued)`: queued jobs
   take slots first because the scheduler is FIFO.
 - `fastestShardCount` compares 4–6 shards per release, choosing fewer jobs
-  on a tie. It counts unique ordinary plus timing script work, with test-1
-  bootstrap counted once and attributed to timing when both classes exist.
+  on a tie. It counts unique ordinary, online and timing script work, with
+  test-1 bootstrap counted once: in timing when present, otherwise online,
+  otherwise ordinary.
 
-  Timing work is summed across releases into one reserved slot; balanced
-  ordinary shards use the remaining slots. With one effective free slot,
+  Timing work is summed across releases into one reserved slot. Balanced
+  ordinary shards and each release's fixed online job share the remaining
+  slots; extra shards do not divide online work. With one effective free slot,
   all work runs serially; with more, the estimate is the greater of timing
-  and ordinary completion, never less than the summed timing work.
+  and non-exclusive completion, never less than the summed timing work.
 
   This is an approximate script-time estimate: it excludes builds, repeated
   shard bootstraps, filter overhead, queueing and reference work. It balances
-  ordinary pieces rather than simulating indivisible prerequisite units or
-  scheduler dispatch. For the real inventory, four free slots choose four
-  shards and estimate 9,530 s for one release or 19,060 s for two.
+  ordinary pieces rather than simulating indivisible prerequisite units,
+  their count cap or scheduler dispatch.
 - The choice, slot reading and estimate go in `state.json`'s `shardChoice`,
   the log and `report.md`; `estimate.timingSeconds`, when present, records
-  summed serialized timing work. `--resume` reuses a recorded choice without
+  summed serialized timing work, and `estimate.networkSeconds` records summed
+  fixed online work (omitted when zero). The choice text includes fixed online
+  work and non-exclusive rounds when it exists. `--resume` reuses a recorded choice without
   rereading slots. A dry run reads and prints the choice without recording
   it, so a real `--resume` after it reads slots again at submission.
 - One exclusive 5-CPU timing batch per release/role runs test-1, bursts in
   canonical order, then test-31 last. Timing classification follows the
   workload even when the historical manifest has no driver split. This
-  reserves one requested shard; a mixed selection with `--shards 1` needs
-  two jobs.
+  reserves one requested shard and always has network off.
 
   ACK-only runs use one exclusive 5-CPU job.
 - Before any candidate submission, the driver checks every timing candidate's
@@ -1833,19 +1863,71 @@ one verdict.
   that review and hash update. Never patch an archived runner or split ACK
   into another job.
 - The filter regression runs in exactly one candidate shard: the one with
-  the smallest expected total, the lowest k on a tie.
+  the smallest expected total, the lowest k on a tie; the online shard is eligible.
 - A subset (a reference run, or `--only`) plans the named scripts, their
   prerequisites and test-1; it does not add unselected bursts or ACK. Reference
   subsets use `--shards` when given,
   otherwise up to six shards, and have no filter regression.
-- Each plan is checked for coverage before it is submitted and again when
-  the evidence is judged.
+- Each plan records `network: "on"` or `"off"` per shard and is checked for
+  coverage and valid network assignments before submission and when the
+  evidence is judged. Refusal messages and recovery are in the
+  [gate skill](../.claude/skills/ad-gate/SKILL.md#after-preparesh).
+
+### The filter setup
+
+The regression uses CSCB's shipped, pinned client for binary discovery,
+observations and cleanup. For AD 0.19.0 or later, `filter-setup.ts` spawns
+through that client's absolute `binaryPath` with `--delivery busy_send`,
+so setup also works with older clients that omit delivery when serializing.
+Below 0.19.0 it uses the client's `spawn` without delivery.
+
+The binary call inherits only `entry.sh`'s isolated filter environment. It
+has a 30-second timeout and a 1 MiB output bound, requires exit 0 and a JSON
+object with a nonempty `instance_id`, and never retries or switches paths.
+All get/list/kill/close calls remain on the pinned client.
+
+Setup failures appear as `FILTER-REGRESSION FAIL: setup: Error: <message>`;
+the adapter never includes captured child output or environment in them.
+Without a returned ID, teardown of the isolated job cleans up any launch.
+
+| Condition | Message |
+|---|---|
+| Invalid binary version | `filter setup: candidate binary version must be plain X.Y.Z` |
+| Invalid timeout override | `filter setup: spawn timeout must be a positive safe integer` |
+| Missing or relative resolved binary path | `filter setup: resolved binary path must be absolute` |
+| Timeout | `filter setup: binary spawn timed out` |
+| Output exceeds the bound | `filter setup: binary spawn output exceeded its limit` |
+| Child cannot start | `filter setup: binary spawn could not start` |
+| No exit status | `filter setup: binary spawn terminated without an exit code` |
+| Nonzero exit | `filter setup: binary spawn exited with status <N>` |
+| Invalid JSON | `filter setup: binary spawn returned invalid JSON` |
+| Missing, empty or invalid ID on either path | `filter setup: spawn returned no nonempty instance_id` |
+| Client spawn rejects | `filter setup: client spawn failed` |
 
 ### The job image
 
 The template's `Dockerfile` mirrors the `/ci` image at the tag
 (`docker/Dockerfile.test.base` and `docker/Dockerfile.test`), except:
 
+- **Reviewed fixture adaptations.** In both AD roles, immediately after copying
+  the tagged tests to `/tests`, `patch-gate-fixtures.py` applies only the
+  checked-in b.y9b/b.qzj diffs to `tests/integration/fixtures/stub-claude.sh`,
+  `tests/integration/fixtures/displayed-states.ts` and
+  `tests/integration/test-14-fmk-kill-fails.sh`. This is the only reviewed
+  exception to the archived-test patch ban; the input archive, package,
+  client pin and timing runner remain unchanged.
+
+  Both complete diffs are preflighted before either is written. Forward-only
+  applicability means apply; reverse-only means already present; neither or
+  both means refuse. Content selects the action, not the version label;
+  unknown, incomplete or conflicting forms fail the image build.
+
+  Reverse checks verify the resolved patches, then a mandatory source
+  postcheck verifies the stub's ISIG-off reader, C-u/C-c composer clearing
+  and CSI-u Enter submission through `handle_line`, even when both patches
+  were already present. Missing or ambiguous handlers fail the build;
+  comments cannot satisfy the check. Never patch the timing runner or split
+  ACK into another job.
 - The candidate's binary, admin tool and `install.sh` take
   `/opt/agent-director`'s paths, and its `release.json` names them beside
   CSCB's own pinned client. The build fails unless the binary reports the
@@ -1897,8 +1979,10 @@ The template's `Dockerfile` mirrors the `/ci` image at the tag
   otherwise need the network use the cache, which a job without network
   could never reach.
 - The build uses the network only for apt, bun, node, cozempic and the two
-  warming installs (test-1's and test-47's); the job runs with
-  `--network off`. Nothing reads or receives a credential.
+  warming installs (test-1's and test-47's). At run time, only the dedicated
+  test-20/75 unit shard has network access; every other shard stays offline.
+  No job receives a secret, and the driver passes no `ANTHROPIC_*` or
+  `CI_ANTHROPIC_*` variable to any child.
 - It writes the [image marker](#image-marker), so the tag's runner and
   scripts run there.
 
@@ -1907,9 +1991,17 @@ The template's `Dockerfile` mirrors the `/ci` image at the tag
 Each shard is one job:
 
 ```text
-jobsched submit --context <ctx> --name adg-<cscb version>-<cand|ref>-s<k> --channel <id> --network off [--exclusive] [--cgroups writable] --cpus <2|5> --memory 4g --disk 20g [--out-max 1g] --timeout <m>m --env GATE_FILTER=<0|1> --env GATE_DEADLINE_S=<s> [--env GATE_INJECT_FAIL=<files>] -- <the shard's scripts>
+jobsched submit --context <ctx> --name adg-<cscb version>-<cand|ref>-s<k> --channel <id> --network <on|off> [--exclusive] [--cgroups writable] --cpus <2|5> --memory 4g --disk 20g [--out-max 1g] --timeout <m>m --env GATE_FILTER=<0|1> --env GATE_DEADLINE_S=<s> [--env GATE_INJECT_FAIL=<files>] -- <the shard's scripts>
 ```
 
+- **Network.** Submission uses the shard's planned setting. The online shard
+  is non-exclusive, with 2 CPUs and read-only cgroups, like offline ordinary
+  shards. `verdict.json`'s `jobs.candidate[]` and `jobs.reference[]` rows record
+  `plannedNetwork` and scheduler-reported `network`; `report.md` shows
+  `network (planned / reported)`, such as `on / on` or `off / unknown`.
+  Missing or invalid reports become null in JSON and `unknown` in Markdown;
+  either fails provenance, as does a mismatch in either direction. These are
+  scheduler reports, not independent observations of container networking.
 - **Timing batches.** Each gets `--exclusive --cpus 5 --memory 4g --disk 20g`
   and `--out-max 1g`, including ACK-only work and tags without a driver split.
   A burst-bearing batch additionally gets `--cgroups writable` when the
@@ -1929,8 +2021,8 @@ jobsched submit --context <ctx> --name adg-<cscb version>-<cand|ref>-s<k> --chan
   `report.md` and `verdict.json`'s `jobs` record actual CPUs, cgroups and
   exclusivity. Every timing result requires exactly 5 CPUs and actual
   `exclusive: true`; false, missing or unrecognized exclusivity fails
-  provenance. Missing/unrecognized values are null in JSON and unknown in
-  the Markdown report.
+  provenance. Missing or unrecognized exclusivity is `null` in JSON and `-`
+  in the Markdown table.
 
   The job has no `--init` (the scheduler offers none), so
   `entry.sh` must stay PID 1 and start the tag's `entrypoint.sh` as a
@@ -1941,8 +2033,8 @@ jobsched submit --context <ctx> --name adg-<cscb version>-<cand|ref>-s<k> --chan
   scheduler's supervisor watches the container cgroup's own `memory.max`,
   `memory.swap.max`, `cpu.max` and `pids.max` and stops a job that changes
   one: it ends `failed` with outcome `cgroup-limit-changed` and its run is
-  cut short, so the gate FAILs that shard, and `verdict.json`'s
-  `jobs[].reason` names the change. The tag's entrypoint sets CPU quotas
+  cut short, so the gate FAILs that shard, and the role's `jobs` row in
+  `verdict.json` records the change in `reason`. The tag's entrypoint sets CPU quotas
   only on its child groups (`shard/server`, `shard/driver` and, in the
   current layout, `shard/harness`), never on the
   container's own cgroup, the only one the supervisor watches; so that
@@ -2093,18 +2185,35 @@ incomplete reference run never becomes a pass.
   tool's version and the installed files' digests, and proves test-47's
   install of the downgrade fixture resolves with no network (see
   [The job image](#the-job-image)).
+- **Fixture evidence.** The job's `build.log` records
+  `patch-gate-fixtures: CSCB <version>: <b.y9b|b.qzj>: applied` or
+  `already present`, then `patch-gate-fixtures: CSCB <version>: pause postcheck passed`.
+  The manifest's `tests_commit` still identifies the original archive;
+  `verdict.json`'s kit hashes identify the patcher and both exact diff assets.
+
+  A failure prints `ERROR: patch-gate-fixtures: CSCB <version>: <patch/stage>: <cause>`
+  in `build.log` (preflight, apply, verification or pause postcheck).
+  Review unsupported fixture content; do not skip the adaptation or weaken
+  its checks. This is an image-build failure, never an excusable script failure.
 - **After the run,** each job's `ad-gate: manifest:` line must equal its
   context's manifest. Each job's name (`adg-<v>-<cand|ref>-s<k>`) and
   context directory must be its shard's and its role's, and every job of a
-  role must report the same, present `context_sha256`. A timing batch must
+  role must report the same, present `context_sha256`. Both roles must report
+  network equal to the plan; an absent, invalid or mismatched setting fails
+  provenance and cannot be excused by a reference script failure. The detail
+  is `<role> shard <k>: job <id> network is <on|off|unknown>, not <on|off>`.
+  A timing batch must
   also report `exclusive: true` and exactly 5 CPUs.
 - **`verdict.json` records** the kit's revision, whether its files differ
   from it, the SHA-256 of each template file, `prepare.sh`, the driver and
   `scripts/ci-run.ts`, and each job's `context_sha256`.
 - **`--resume`** needs the recorded options and recomputes each plan from
   its context. It refuses a changed plan or template once a job was
-  submitted from it, and submits no recorded shard again: each job ID is
-  recorded as its shard is submitted.
+  submitted from it. A recorded plan without valid per-shard network settings
+  is refused even with zero jobs, before refreshing its context; use a new
+  `--out`, because the kit does not migrate or default those settings.
+  It submits no recorded shard again: each job ID is recorded as its shard
+  is submitted.
 
 ## /ci-live: the live Slack acceptance run
 

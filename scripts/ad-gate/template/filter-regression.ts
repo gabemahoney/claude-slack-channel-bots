@@ -15,6 +15,7 @@
 // Last line: FILTER-REGRESSION PASS: … or FILTER-REGRESSION FAIL: …; exit 0 or 1.
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { spawnFilterRow } from './filter-setup.ts'
 
 const CLIENT_DIR = '/test-repo/node_modules/agent-director'
 const { Client } = await import(join(CLIENT_DIR, 'dist/index.js'))
@@ -57,7 +58,7 @@ type Read = { at: number, listed: boolean, listError?: string, state?: string, d
 let id = ''
 let outcome: { pass: boolean, why: string } | undefined
 try {
-  const spawned = await client.spawn({ cwd: work, agent: 'claude', relay_mode: 'on', label: ['service=cscb', 'persona=adgate'] })
+  const spawned = await spawnFilterRow(client, work)
   id = spawned.instance_id
   say(`spawned ${id} (relay on, label service=cscb)`)
   await waitFor('the row to report in (waiting)', 90000, async () => {
