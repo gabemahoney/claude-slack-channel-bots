@@ -39,6 +39,11 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
 
   See [Delivery stuck](docs/troubleshooting.md#delivery-stuck) and [permission recovery](skills/debug-slack-channel-bots/SKILL.md#agent-director-permission-recovery) (b.x8y).
 
+- Startup refusals, runtime stops and install-check host notes now name agent-director 0.21.1 as this CSCB release's install pair, independently of the unchanged 0.19.0 Agent Delivery floor. Follow [Upgrading to per-Bot Agent Delivery](docs/migration.md#upgrading-to-per-bot-agent-delivery) (b.41e).
+- Release operators: `/publish promote` now creates a GitHub release after pushing the tag, using the prepared commit's version section in `CHANGELOG.md` and an install-pair line from its pinned agent-director client. Final versions use `--latest`; prereleases use `--prerelease`; existing releases are skipped.
+
+  Before any push or publish, promote requires `gh` on PATH, valid version/notes/pin metadata in the prepared commit and one supported github.com push destination for origin; release lookup/create explicitly target that repository. GitHub release failure exits 53 and preserves the manifest for an operator retry; tag-push recovery also reruns promote. See the [release process](CONTRIBUTING.md#what-happens-during-a-release) (b.41e).
+
 - Busy Send now warns when a missing, unreadable or malformed current or recorded-send transcript blocks a previous Typed send. Without a valid read or a full receipt, the hold will not clear on its own. Check the bot terminal, resolve any draft and, if the same head is still stuck, follow [Held legacy input](docs/troubleshooting.md#held-legacy-input) to run `abandon-message` (b.ebb).
 
 - Resumed conversations survive named restarts even when the connection-triggered agent-director read stays pending, is refused or arrives late. Named `clean_restart` now requires a PID-matching `server.port` and one server acknowledgement per selected bot before any stop. An acknowledgement during an outstanding resume reply applies only to that same resume on success; invalidation never exempts a later unrelated resume. Missing/refused/invalid acknowledgements or a 30-second timeout per bot stop nothing.
