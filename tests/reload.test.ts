@@ -73,15 +73,19 @@ import { recoveryHash } from '../src/shared-recovery.ts'
 
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, readdirSync, rmSync, statSync, symlinkSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 
 import { SET_CHANNEL_DELIVERY_TOOL } from '../src/channel-delivery.ts'
 import { DurableWriteUnsyncedError } from '../src/atomic-write.ts'
+import { operatorPromptFileProblem, OPERATOR_PROMPT_FILE_NOT_REGULAR } from '../src/bot-system-prompt.ts'
+import { describeThrownValue } from '../src/persona-connection-errors.ts'
 import { errnoSuffix } from '../src/persona-credentials.ts'
 import {
+  ALLOWED_SYSTEM_PROMPT_MODES,
   buildAgentDeliveryInvalidReason,
   channelModeOf,
+  configReadFailurePredicate,
   DEFAULT_PERSONA_CONFIG_FS,
   parsePersonaConfigBytes,
   prePersonaConversionMessage,
@@ -103,6 +107,7 @@ import {
   PERSONA_CREDENTIALS_REFUSED,
 } from '../src/persona-diagnostics.ts'
 import {
+  OPERATOR_PROMPT_FILE_CHECK_FAILURE,
   RELOAD_APPLIED,
   RELOAD_INVALID,
   RELOAD_NOOP,
@@ -4293,6 +4298,237 @@ async function expectInvalidCandidateStaysClean(
   expect(run.since(later)).toEqual(NO_RUN_ACTIVITY)
   return run
 }
+
+describe('operator prompt files at the pending-change boundary', () => {
+  function expectNoLifecycleOrSlack(activity: ReloadRunActivity): void {
+    expect(activity.lifecycle).toEqual([])
+    expect(activity.slackBuilds).toBe(0)
+    expect(activity.slackCalls).toEqual([])
+  }
+
+  test('an own file shared by mode inheritors is checked once per tick, without reading or binding its contents to the review', async () => {
+    const shared = join(h.root, 'shared.md')
+    const peer = join(h.root, 'peer.md')
+    const top = join(h.root, 'default.md')
+    const personas = [
+      h.persona('alpha'), h.persona('bravo', { append_system_prompt_file: shared }),
+      h.persona('charlie', { system_prompt_mode: 'append', append_system_prompt_file: peer }), h.persona('delta'),
+    ]
+    h.materialize(...personas)
+    const initial = { personas, append_system_prompt_file: top, system_prompt_mode: 'none' }
+    h.writeRecord(initial)
+    h.writeConfig(initial)
+    const checks: string[] = []
+    let reads = 0
+    let fail = false
+    const run = await h.startDetecting({
+      operatorPromptFileProblem(path) {
+        checks.push(path)
+        if (fail) throw new Error(sentinelInMessage('prompt-check'))
+        return operatorPromptFileProblem(path, {
+          readFileFd() { reads++; throw new Error('preview must not read prompt bytes') },
+        })
+      },
+    })
+    const clean = () => {
+      expectNoPostNoLeak(run)
+      assertNoLeak(h.serverSideFiles(h.paths.config, shared, ...personas.map(p => p.credentials_file)))
+    }
+    await run.ticks.tick()
+    expect(checks).toEqual([])
+    const before = run.controller.applied()
+    const cp = run.checkpoint()
+    const edited = [{ ...personas[0]!, append_system_prompt_file: shared }, ...personas.slice(1)]
+    const confirmed = h.writeConfig({ ...initial, system_prompt_mode: 'append', personas: edited })
+    await run.ticks.tick()
+
+    // Delta inherits only the default file, and Charlie overrides the mode.
+    const refs = ['alpha', 'bravo', 'delta'].map(name => renderPersonaRef(name, h.key(name)))
+    const own = `${personaRef('alpha')}: append_system_prompt_file changed: ${nextLaunchClause('append_system_prompt_file', 'own')}`
+    const inherited = `server-wide setting system_prompt_mode changed: inherited by ${refs.join(', ')}; ${nextLaunchClause('system_prompt_mode', 'top-level')}`
+    const counts = { inPlace: 1, settings: 1 }
+    const lines = h.pendingLines()!
+    expect(lines[0]).toBe(previewHeader(counts))
+    expect(lines[1]).toStartWith(own)
+    expect(lines[1]).toContain(configReadFailurePredicate('ENOENT'))
+    expect(lines[2]).toStartWith(inherited)
+    expect(lines[2]).toContain(`${refs.slice(0, 2).join(', ')} ${configReadFailurePredicate('ENOENT')}`)
+    expect(run.since(cp)).toEqual(pendingWritten())
+    expect(run.lastPreviewText()).toEqual(lines)
+    expect(checks.splice(0)).toEqual([shared])
+    const fingerprint = h.pendingFingerprint()
+    expect(fingerprint).toBeDefined()
+    clean()
+
+    // Readability changes just the preview. A content edit changes neither the
+    // preview nor the fingerprint, even as the two successful checks coalesce.
+    const readable = run.checkpoint()
+    writeFileSync(shared, `private prompt ${LEAK_SENTINEL}`)
+    await run.ticks.tick()
+    expect(checks.splice(0)).toEqual([shared])
+    expect(run.since(readable)).toEqual({ ...NO_RUN_ACTIVITY, writes: [{ path: h.paths.pending, ok: true }] })
+    expect(h.pendingLines()).toEqual([previewHeader(counts), `${own}.`, `${inherited}.`, ...h.reviewLines()])
+    clean()
+    const quiet = run.checkpoint()
+    writeFileSync(shared, `replacement text ${LEAK_SENTINEL}`)
+    await run.ticks.ticks(2)
+    expect(checks.splice(0)).toEqual([shared, shared])
+    expect(run.since(quiet)).toEqual(NO_RUN_ACTIVITY)
+    expect(h.pendingFingerprint()).toBe(fingerprint)
+    expect(run.previewEmissionCount()).toBe(1)
+    expect(run.controller.applied()).toBe(before)
+    clean()
+
+    // Failure is new at confirmation. Its safe diagnostic proves the new
+    // result reached the planner, and revalidation must reuse that check.
+    fail = true
+    const apply = run.checkpoint()
+    h.confirm()
+    await run.ticks.tick()
+    expect(checks.splice(0)).toEqual([shared])
+    const [what, cause] = OPERATOR_PROMPT_FILE_CHECK_FAILURE
+    expect(run.since(apply).logs).toEqual([
+      expect.stringContaining(`[slack] reload: cannot check ${what}: ${describeThrownValue(cause)}`),
+      appliedLogged(counts),
+    ])
+    expectNoLifecycleOrSlack(run.since(apply))
+    expect(sourceBytesOf(h.readRecord()!)).toEqual(confirmed)
+    expect(run.appliedConfigs).toHaveLength(1)
+    expect(h.applyExists()).toBe(false)
+    expect(h.pendingExists()).toBe(false)
+    clean()
+
+    const contentOnly = run.checkpoint()
+    writeFileSync(shared, `after confirmation ${LEAK_SENTINEL}`)
+    await run.ticks.ticks(3)
+    expect(checks).toEqual([])
+    expect(reads).toBe(0)
+    expect(run.since(contentOnly)).toEqual(NO_RUN_ACTIVITY)
+    expect(run.previewEmissionCount()).toBe(1)
+    expect(h.pendingExists()).toBe(false)
+    clean()
+  })
+
+  test('confirmation checks the reviewed path and the post-apply preview checks only the later eligible edit', async () => {
+    const checks: string[] = []
+    const { run, personas: [alpha, bravo, charlie] } = await running(['alpha', 'bravo', 'charlie'], {
+      operatorPromptFileProblem(path) {
+        checks.push(path)
+        return operatorPromptFileProblem(path)
+      },
+    })
+    const original = join(h.root, 'first.md')
+    const later = join(h.root, 'later.md')
+    const peer = { ...charlie!, append_system_prompt_file: join(h.root, 'peer.md') }
+    const reviewed = { ...alpha!, append_system_prompt_file: original }
+    const cp = run.checkpoint()
+    const bytes = h.writeConfig(configOf(reviewed, bravo!, peer))
+    await run.ticks.tick()
+    expect(checks.splice(0).sort()).toEqual([original, peer.append_system_prompt_file].sort())
+    expect(run.since(cp)).toEqual(pendingWritten())
+    expect(run.lastPreviewText()).toEqual(h.pendingLines())
+    expect(h.pendingHeader()).toBe(previewHeader({ inPlace: 2 }))
+    expectNoPostNoLeak(run)
+    run.beforeApplySteps(() => {
+      h.writeConfig(configOf(
+        { ...reviewed, append_system_prompt_file: later },
+        { ...bravo!, system_prompt_mode: 'none', append_system_prompt_file: join(h.root, 'disabled.md') },
+        { ...peer, ack_reaction: 'changed' },
+      ))
+    })
+    const apply = run.checkpoint()
+    h.confirm()
+    await run.ticks.tick()
+    expect(checks.splice(0)).toEqual([original, peer.append_system_prompt_file, later])
+    expect(sourceBytesOf(h.readRecord()!)).toEqual(bytes)
+    expect(run.controller.applied()!.config.personas[0]!.append_system_prompt_file).toBe(original)
+    expect(run.appliedConfigs).toHaveLength(1)
+    expectNoLifecycleOrSlack(run.since(apply))
+    expect(run.since(apply).logs).toEqual([appliedLogged({ inPlace: 2 }), ...loggedPreview()])
+    expect(h.pendingHeader()).toBe(previewHeader({ inPlace: 3 }))
+    expect(h.pendingLines()![1]).toContain(configReadFailurePredicate('ENOENT'))
+    expect(run.previewEmissionCount()).toBe(2)
+    expect(run.lastPreviewText()).toEqual(h.pendingLines())
+    const quiet = run.checkpoint()
+    await run.ticks.tick()
+    expect(checks).toEqual([later])
+    expect(run.since(quiet)).toEqual(NO_RUN_ACTIVITY)
+    expectNoPostNoLeak(run)
+  })
+
+  test('the default checker warns on destructive and added lines without starting either persona', async () => {
+    const { run, personas: [alpha] } = await running(['alpha'])
+    const moved = { ...alpha!, working_directory: join(h.root, 'moved'), append_system_prompt_file: h.home }
+    h.makeWorkingDirectory(moved)
+    const added = h.preparePersona('bravo', {}, { append_system_prompt_file: join(h.root, 'missing.md') })
+    const cp = run.checkpoint()
+    h.writeConfig(configOf(moved, added))
+    await run.ticks.ticks(2)
+    expect(h.pendingHeader()).toBe(previewHeader({ destructive: 1, added: 1 }))
+    const lines = h.pendingLines()!
+    expect(lines[1]).toStartWith(destructiveLine('alpha', 'working_directory', moved.working_directory).slice(0, -1))
+    expect(lines[1]).toContain(OPERATOR_PROMPT_FILE_NOT_REGULAR)
+    expect(lines[2]).toStartWith(addedLine('bravo').slice(0, -1))
+    expect(lines[2]).toContain(configReadFailurePredicate('ENOENT'))
+    expect(run.since(cp)).toEqual(pendingWritten())
+    expect(run.lastPreviewText()).toEqual(lines)
+    expect(run.previewEmissionCount()).toBe(1)
+    expectNoPostNoLeak(run)
+    assertNoLeak(h.serverSideFiles(h.paths.config, moved.credentials_file, added.credentials_file))
+  })
+
+  test.skipIf(!mkfifoAvailable())('an own FIFO warns and still applies without blocking either tick (skipped where mkfifo is unavailable)', () => {
+    const { result, stderr } = runHarnessInChild<{
+      lines: string[]
+      pending: string
+      preview: ReloadRunActivity
+      apply: ReloadRunActivity
+      applied: boolean
+      posts: unknown[]
+    }>(`
+      const { assertNoLeak } = await import(${JSON.stringify(join(import.meta.dir, 'test-helpers', 'credentials.ts'))})
+      const alpha = h.preparePersona('alpha', {})
+      h.writeConfig({ personas: [alpha] })
+      const run = await h.startDetecting()
+      await run.ticks.tick()
+      const fifo = h.root + '/own.fifo'
+      h.makeFifo(fifo)
+      const cp = run.checkpoint()
+      h.writeConfig({ personas: [{ ...alpha, append_system_prompt_file: fifo }] })
+      await run.ticks.tick()
+      const lines = h.pendingLines()
+      const preview = run.since(cp)
+      const clean = () => assertNoLeak(run.captured({ files: h.serverSideFiles(h.paths.config, alpha.credentials_file) }))
+      clean()
+      const apply = run.checkpoint()
+      h.confirm()
+      await run.ticks.tick()
+      clean()
+      console.log(JSON.stringify({
+        lines, pending: h.paths.pending, preview, apply: run.since(apply), posts: run.slackPosts(),
+        applied: run.controller.applied().config.personas[0].append_system_prompt_file === fifo && !h.pendingExists() && !h.applyExists(),
+      }))
+    `)
+    assertNoLeak({ result, stderr })
+    expect(result.lines[0]).toBe(previewHeader({ inPlace: 1 }))
+    expect(result.lines[1]).toStartWith(`${personaRef('alpha')}: append_system_prompt_file changed:`)
+    expect(result.lines[1]).toContain(OPERATOR_PROMPT_FILE_NOT_REGULAR)
+    expect(result.preview.logs).toEqual(loggedPreview(result.lines, true, result.pending))
+    expectNoLifecycleOrSlack(result.preview)
+    expectNoLifecycleOrSlack(result.apply)
+    expect(result.posts).toEqual([])
+    expect(result.applied).toBe(true)
+  }, 15_000)
+
+  test.each([
+    { key: 'system_prompt_mode', value: () => fakeToken(BOT_TOKEN_PREFIX, 'bad-mode'), rule: `is invalid. Allowed values are: ${ALLOWED_SYSTEM_PROMPT_MODES.join(', ')}.` },
+    { key: 'append_system_prompt_file', value: () => ({ pasted: [sentinelInMessage('bad-file', APP_TOKEN_PREFIX)] }), rule: 'must be a string when set.' },
+  ])('rejected $key stays private through detection and confirmed INVALID', async ({ key, value, rule }) => {
+    await expectInvalidCandidateStaysClean(alpha => ({
+      file: configOf({ ...alpha, [key]: value() }),
+    }), `personas[0] "alpha" (key=${h.key('alpha')}): ${key} ${rule}`)
+  })
+})
 
 describe('reaction settings at the pending-change boundary', () => {
   test('own and inherited reaction edits emit once per pending state, keep the overriding peer out, and apply nothing', async () => {

@@ -2854,12 +2854,12 @@ jq --argjson end_cursor 3 '{"end": $end_cursor}'
 
   // Take the actual command ending at its diagnostic/output anchor, without
   // sourcing the integration script or copying the jq predicate into this test.
-  const commandBefore = (anchor: string) => {
-    const text = source(), end = text.indexOf(anchor)
+  const commandBefore = (anchor: string, text = source()) => {
+    const end = text.indexOf(anchor)
     expect(end).toBeGreaterThan(0)
     const start = text.lastIndexOf('jq ', end)
     expect(start).toBeGreaterThan(0)
-    return text.slice(start, end).replace(/\s*>\s*\/dev\/null\s*\\?\s*$/, '').trim()
+    return text.slice(start, end).replace(/\\\s*$/, '').replace(/>\s*\/dev\/null\s*$/, '').trim()
   }
   const execute = (command: string, assignments: string, records: unknown[] = []) => spawnSync('/bin/bash', [
     '--noprofile', '--norc', '-c', `${assignments}\n${command}`,
@@ -2877,6 +2877,100 @@ jq --argjson end_cursor 3 '{"end": $end_cursor}'
     expect(result.status).toBe(passes ? 0 : 1)
     expect(result.stdout.trim()).toBe(String(passes))
   }
+
+  describe('Persona prompt launch records (Tests 0, 4 and 49)', () => {
+    const script = (name: string) => readFileSync(join(import.meta.dir, 'integration', name), 'utf8')
+    const modelScript = () => script('test-49-fmk-model-effort.sh')
+    const flag = '--append-system-prompt-file'
+    const path = '/inert/state dir/bot-system-prompt.primary.md'
+    const shared = '/inert/state dir/bot-system-prompt.md'
+    const good = { instance_id: 'primary-id', cwd: '/inert/work dir', argv: ['--model', 'fixture', flag, path, '--verbose'] }
+    const foreign = { ...good, instance_id: 'other-id' }
+    const elsewhere = { ...good, cwd: '/inert/other' }
+    // Feed JSONL on stdin in place of each locked log. The synthetic cwd
+    // already represents the resolved path, so no filesystem lookup is needed.
+    const baseBindings = () => `set -o pipefail
+realpath() { printf '%s' "$3"; }
+id='${good.instance_id}'; INSTANCE="$id"; id_var=id
+DRV_WORK='${good.cwd}'; DRIVER_WORKING_DIRECTORY="$DRV_WORK"; real=DRV_WORK
+prompt='${path}'; PROMPT="$prompt"; shared='${shared}'
+launches=-; LAUNCHES=-`
+
+    // commandBefore asserts on the source. Extract only what each running case uses.
+    const driverChecks = () => ({
+      reuse: commandBefore('|| fail "${step}: expected one launch naming only', script('test-0-fmk-harness-self-check.sh')),
+      resume: commandBefore('|| fail "expected fresh, resumed and held-startup launches', script('test-4-resume-dialog.sh')),
+      bindings: baseBindings(),
+    })
+    const promptBindings = (model: string) => {
+      const promptArgs = commandBefore('\n}', model.slice(model.indexOf('t49_prompt_args() {')))
+      return `${baseBindings()}\nt49_prompt_args() { ${promptArgs}; }`
+    }
+    const launchCheck = () => {
+      const model = modelScript()
+      const byInstance = commandBefore('|| fail "${step}: ${p} needs its own instance', model)
+      const launch = promptBindings(model) + '\nIFS= read -r record'
+      return { byInstance, launch }
+    }
+
+    test.each([
+      ['valid separate option', good.argv, true],
+      ['shared path', [flag, shared], false],
+      ['missing option', ['--verbose', path], false],
+      ['missing value', [flag], false],
+      ['non-adjacent value', [flag, '--verbose', path], false],
+      ['duplicate option', [flag, path, flag, path], false],
+      ['equals option', [`${flag}=${path}`], false],
+      ['extra equals option', [flag, path, `${flag}=${shared}`], false],
+    ] as const)('sole persona argument: %s', (_label, argv, passes) => {
+      const row = { ...good, argv }
+      const { reuse, resume, bindings } = driverChecks()
+      expectPredicate(reuse, bindings, [foreign, row], passes)
+      expectPredicate(resume, bindings, [good, row, good], passes)
+      const { byInstance, launch } = launchCheck()
+      expectPredicate(byInstance, launch, [row], passes)
+    })
+    test.each([
+      ['wrong instance', foreign], ['wrong cwd', elsewhere],
+    ] as const)('Tests 0 and 4 reject %s even with correct argv', (_label, row) => {
+      const { reuse, resume, bindings } = driverChecks()
+      expectPredicate(reuse, bindings, [row], false)
+      expectPredicate(resume, bindings, [good, row, good], false)
+    })
+    test('Test 0 needs one matching instance and Test 4 needs exactly three launches', () => {
+      const { reuse, resume, bindings } = driverChecks()
+      expectPredicate(reuse, bindings, [], false)
+      expectPredicate(reuse, bindings, [good, good], false)
+      expectPredicate(resume, bindings, [good, good], false)
+      expectPredicate(resume, bindings, [good, good, good, good], false)
+    })
+    test('Test 49 selects only records in the resolved cwd', () => {
+      const byCwd = commandBefore('|| fail "could not read ${LAUNCHES}"', modelScript())
+      const result = execute(byCwd, baseBindings(), [elsewhere, good])
+      expect(result.error).toBeUndefined()
+      expect(result.signal).toBeNull()
+      expect(result.stderr).toBe('')
+      expect(result.status).toBe(0)
+      expect(JSON.parse(result.stdout)).toEqual([good])
+    })
+    test('Test 49 rejects a foreign instance before its valid argv reaches the predicate', () => {
+      const { byInstance, launch } = launchCheck()
+      const result = execute(byInstance, launch, [foreign])
+      expect(result.error).toBeUndefined()
+      expect(result.signal).toBeNull()
+      expect(result.stderr).toBe('')
+      expect(result.status).toBe(4) // jq -e select emitted no result
+      expect(result.stdout).toBe('')
+    })
+    test('Test 49 boot Templates require Shared even when a persona path would pass at launch', () => {
+      const model = modelScript()
+      const boot = commandBefore('|| fail "boot: Template lacks the sole shared prompt argument"', model)
+      const bindings = promptBindings(model)
+      expectPredicate(boot, bindings + `\nargs=(${flag} "$shared")`, [], true)
+      expectPredicate(boot, bindings + `\nargs=(${flag} "$prompt")`, [], false)
+    })
+  })
+
   test('isolation accepts unrelated WebSocket traffic and target non-WebSocket records', () => {
     expectPredicate(commandBefore("|| fail 'isolation: refused identity had WebSocket activity'"), 'R_LABEL=refused', [
       { label: 'peer', event: 'ws-open' }, { label: 'refused', event: 'api' },

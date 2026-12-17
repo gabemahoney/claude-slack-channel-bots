@@ -5777,6 +5777,86 @@ describe('reaction-only confirmation keeps every persona undisturbed', () => {
   })
 })
 
+describe('prompt-only confirmation keeps every persona undisturbed', () => {
+  beforeEach(useConfigDirs)
+
+  test('own and inherited file and mode edits change the recorded choices but keep every conversation, session and connection', async () => {
+    const oldFile = join(h.root, 'old.md')
+    const ownFile = join(h.root, 'own.md')
+    const newFile = join(h.root, 'new.md')
+    const peerFile = join(h.root, 'peer.md')
+    const { run, personas: [alpha, bravo, charlie] } = await running([
+      'alpha', 'bravo', ['charlie', { append_system_prompt_file: peerFile, system_prompt_mode: 'none' }],
+    ], { ...REAL_DELIVERY, top: { system_prompt_mode: 'none', append_system_prompt_file: oldFile } }, personas => {
+      // The stub supplies a session ID on reading each existing row at startup.
+      for (const persona of personas) h.seedRow(persona, { state: 'ended' })
+    })
+    const names = ['alpha', 'bravo', 'charlie']
+    const snapshot = () => names.map(name => ({
+      instance: personaInstanceId(h.key(name)), row: h.rowOf(name), conversation: h.conversationOf(name),
+      side: slackSideOf(run, name),
+    }))
+    const kept = snapshot()
+    const connections = names.map(name => ({
+      name, session: run.session(name), socket: run.stub(name).socket, client: run.connections.clientFor(h.key(name)),
+    }))
+    for (const { row, conversation } of kept) {
+      expect(row?.state).toBe('waiting')
+      expect(conversation?.sessionId).toBeDefined()
+    }
+    const cp = run.checkpoint()
+    const callsFrom = run.composition!.calls.length
+    const adFrom = run.composition!.agentDirectorCalls.length
+    const stubCalls = stubCallCount(run.composition!.agentDirector)
+    const effective = (file: string, mode: string, ownFile: boolean, ownMode: boolean) => ({
+      append_system_prompt_file: file, system_prompt_mode: mode,
+      own_settings: { append_system_prompt_file: ownFile, system_prompt_mode: ownMode },
+    })
+
+    // Alpha first sets its file and inherits the mode, then does the reverse.
+    // Bravo inherits both throughout and Charlie overrides both throughout.
+    for (const { edit, file, expected } of [
+      { edit: { append_system_prompt_file: ownFile }, file: oldFile, expected: effective(ownFile, 'append', true, false) },
+      { edit: { system_prompt_mode: 'none' }, file: newFile, expected: effective(newFile, 'none', false, true) },
+    ]) {
+      const before = run.controller.applied()!
+      const top = { system_prompt_mode: 'append', append_system_prompt_file: file }
+      const lines = await previewConfig(run, [{ ...alpha!, ...edit }, bravo!, charlie!], top)
+      expect(lines[1]).toStartWith(`persona ${renderPersonaRef('alpha', h.key('alpha'))}:`)
+      expect(lines[2]).toStartWith('server-wide setting ')
+      expect(lines[2]).toContain(renderPersonaRef('bravo', h.key('bravo')))
+      expect(lines[2]).not.toContain(renderPersonaRef('charlie', h.key('charlie')))
+      expect(run.controller.applied()).toBe(before)
+      expect(readAppliedPersonaConfig(h.paths.config, h.home).personas).toEqual(before.config.personas)
+      expectNoPostNoLeak(run)
+      h.confirm()
+      await run.ticks.tick()
+      await expectNothingPendingAfter(run)
+
+      expect(run.controller.applied()).not.toBe(before)
+      for (const config of [run.controller.applied()!.config, run.appliedConfigs.at(-1)!, readAppliedPersonaConfig(h.paths.config, h.home)]) {
+        expect(config).toMatchObject(top)
+        expect(config.personas).toMatchObject([expected, effective(file, 'append', false, false), effective(peerFile, 'none', true, true)])
+      }
+      expect(run.since(cp).lifecycle).toEqual([])
+      expect(run.composition!.calls.slice(callsFrom)).toEqual([])
+      expect(adCallsSince(run, adFrom)).toEqual([])
+      expect(stubCallCount(run.composition!.agentDirector)).toBe(stubCalls)
+      expect(snapshot()).toEqual(kept)
+      for (const { name, session, socket, client } of connections) {
+        expect(run.isUp(name)).toBe(true)
+        expect(session?.connected).toBe(true)
+        expect(run.session(name)).toBe(session)
+        expect(run.stub(name).socket).toBe(socket)
+        expect(client).toBeDefined()
+        expect(run.connections.clientFor(h.key(name))).toBe(client)
+      }
+      expectNoPostNoLeak(run, { files: h.serverSideFiles(h.paths.config, alpha!.credentials_file, bravo!.credentials_file, charlie!.credentials_file) })
+    }
+    expect(run.logsOf(RELOAD_APPLIED)).toHaveLength(2)
+  })
+})
+
 describe('a claude_config_dir change keeps the session until the next launch', () => {
   beforeEach(useConfigDirs)
 

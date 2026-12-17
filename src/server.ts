@@ -67,10 +67,10 @@ import { createPostHoldResolver, type PostHoldResolver, type PostHoldClock, type
 import { recoverQueuedJoins } from './thread-join-recovery.ts'
 import { createThreadMemorySeal, type ThreadMemorySeal, type ThreadMemorySealEvent } from './thread-memory-seal.ts'
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js'
-import { prepareBotSystemPrompt, botSystemPromptPath } from './bot-system-prompt.ts'
+import { botSystemPromptPath, prepareBotSystemPrompt, preparePersonaSystemPrompts, SystemPromptWriteError } from './bot-system-prompt.ts'
 import { scrubProcessEnv } from './child-env.ts'
 import type { Client } from 'agent-director'
-import { createDeliveryEngines, createDeliveryLifecycle, type DeliveryEngines, type DeliveryLifecycle, type DeliveryEngineEvent } from './delivery-engine.ts'
+import { createDeliveryEngines, createDeliveryLifecycle, DeliveryBudgetWait, type DeliveryEngines, type DeliveryLifecycle, type DeliveryEngineEvent } from './delivery-engine.ts'
 import { createDeliveryAdScope } from './delivery-ad-scope.ts'
 import { buildCoveredDeliveryBlockedNotice, buildCoveredOrderBreakNotice } from './covered-delivery.ts'
 import { setDeliveryLifecycle, setDeliveryPersonaLookup, inspectPersonaUpgrade, isTagUpgradePending, hasNotConnectedEpisode, applyDeliveryOwnRowRead, handleDeliveryKeyError, handleDeliveryReadError, recoverDeliveryGone, refreshDeliveryTranscript } from './session-manager.ts'
@@ -2246,7 +2246,8 @@ export function _buildReconnectSessionAdapter(
       state = st.state
       launchStartedAt = pendingLaunchStartOf(st)
     } catch (err) {
-      if (err instanceof OwnRowSettleCancelled || !at.readOwnership!.current()) return 'transient'
+      if (!at.readOwnership!.current()) return 'transient'
+      if (err instanceof DeliveryBudgetWait || err instanceof OwnRowSettleCancelled) throw err
       // an UNUSABLE NAME answer latches the persona
       // (the own-row `status` step); nothing is typed. the
       // same step ends an old-life hold on cscb_<key> on `ErrSpawnNotFound`
@@ -3533,18 +3534,23 @@ export async function main(): Promise<void> {
       threadMemory?.setCompactionObserver(undefined)
     }
   }
-  // startup failure is local; every launch retries the write and fails closed.
-  // A launch passes its Launch Call's one Persona, whose config dir the
-  // legacy reply-hook cleanup uses; the server-start preparation has none.
-  const prepareSystemPrompt = (persona: Persona | 'server-start'): void => {
+  // The shared file follows confirmed top-level edits even for a Launch Call
+  // whose Persona was captured before the edit. Startup writes only that file.
+  const prepareSystemPrompt = (persona: Persona | 'server-start'): readonly string[] => {
     const key = persona === 'server-start' ? persona : persona.key
     try {
-      if (personaConfig === null) throw new Error('persona configuration unavailable')
-      if (persona !== 'server-start') removeLegacyReplyHooks([persona.claude_config_dir])
-      prepareBotSystemPrompt(personaConfig, STATE_DIR)
+      const applied = reload.applied()?.config
+      if (!applied) throw new Error('persona configuration unavailable')
+      if (persona === 'server-start') {
+        prepareBotSystemPrompt(applied, STATE_DIR)
+        return []
+      }
+      removeLegacyReplyHooks([persona.claude_config_dir])
+      return preparePersonaSystemPrompts(persona, applied, STATE_DIR)
     } catch (err) {
+      const path = err instanceof SystemPromptWriteError ? err.path : botSystemPromptPath(STATE_DIR)
       const code = redactSlackLogText(queueErrorCode(err))
-      console.error(buildDeliveryDiagnostic(SYSTEM_PROMPT_UNWRITABLE, key, `path=${JSON.stringify(botSystemPromptPath(STATE_DIR))} code=${code}`))
+      console.error(buildDeliveryDiagnostic(SYSTEM_PROMPT_UNWRITABLE, key, `path=${JSON.stringify(path)} code=${code}`))
       throw err
     }
   }

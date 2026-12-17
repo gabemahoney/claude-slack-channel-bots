@@ -1065,6 +1065,8 @@ export interface ReloadRunOptions {
     key: string,
     state: (key: string) => PersonaBringUpState | undefined,
   ) => PersonaBringUpState | undefined
+  /** Observe or fail an own prompt file check. Omit for the controller's real opener. */
+  operatorPromptFileProblem?: ReloadControllerDeps['operatorPromptFileProblem']
   /** The controller's apply step 2–6 bodies (`ApplyStepSlots`); unbound by default, so a step does nothing. */
   applySteps?: ApplyStepSlots
   /** Also called with every configuration the controller's `onApplied` is told (after `run.appliedConfigs` records it). */
@@ -3638,6 +3640,7 @@ export function makeReloadHarness(opts: ReloadHarnessOptions = {}): ReloadHarnes
       slackClientFactory: connections.slack.factory,
       home,
       configFs: runOpts.configFs,
+      operatorPromptFileProblem: runOpts.operatorPromptFileProblem,
       applySteps: runOpts.applySteps,
       onApplied: (config) => {
         appliedConfigs.push(config)

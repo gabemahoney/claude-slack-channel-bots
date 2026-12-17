@@ -300,7 +300,10 @@ describe('buildStartAgentArgs', () => {
       const templateArgs = buildTemplateParams(cfg).agent_args
       expect(templateArgs).toEqual([...base, ...tail])
       expect(buildStartAgentArgs(cfg)).toEqual(templateArgs!)
-      expect(buildStartAgentArgs(cfg, cfg.personas[0]!)).toEqual([...base, ...elements, ...tail])
+      const persona = cfg.personas[0]!
+      const spawn = [...base]
+      spawn[spawn.indexOf('--append-system-prompt-file') + 1] = join(resolveServerStateDir(), `bot-system-prompt.${persona.key}.md`)
+      expect(buildStartAgentArgs(cfg, persona)).toEqual([...spawn, ...elements, ...tail])
     },
   )
 })
@@ -673,7 +676,11 @@ describe('paired Template readiness and independent failures', () => {
     const pair = buildTemplatePairParams(makePersonaConfig({}, baseDir))
     expect(pair.typed).toEqual({ ...pair.busy_send, name: 'slack-channel-bot-typed', delivery: 'typed' })
     expect(pair.busy_send.name).toBe('slack-channel-bot'); expect(pair.busy_send.delivery).toBe('busy_send')
-    for (const params of Object.values(pair)) for (const field of ['send_mode', 'confirmed_delivery', 'confirm_from_transcripts', 'extra_env']) expect(Object.hasOwn(params, field)).toBe(false)
+    for (const params of Object.values(pair)) {
+      expect(params.agent_args!.filter(arg => arg === '--append-system-prompt-file')).toHaveLength(1)
+      expect(params.agent_args![params.agent_args!.indexOf('--append-system-prompt-file') + 1]).toBe(join(resolveServerStateDir(), 'bot-system-prompt.md'))
+      for (const field of ['send_mode', 'confirmed_delivery', 'confirm_from_transcripts', 'extra_env']) expect(Object.hasOwn(params, field)).toBe(false)
+    }
   })
 
   test('boot cannot resolve while the second installation is held', async () => {

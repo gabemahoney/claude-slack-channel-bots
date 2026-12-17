@@ -300,15 +300,15 @@ async function preparePersona(context: ForcedCallContext): Promise<PreparedPerso
   const installDeliveryLookup = await packageFunction<(lookup: (key: string) => unknown, config: () => unknown) => void>(context, 'session-manager.ts', 'setDeliveryPersonaLookup')
   const isSupportedPersona = await packageFunction<(entry: unknown) => boolean>(context, 'config.ts', 'isSupportedPersona')
   installDeliveryLookup((wanted) => config.personas.find((entry) => entry.key === wanted && isSupportedPersona(entry)), () => config)
-  const preparePrompt = await packageFunction<(config: unknown, stateDir: string) => string>(context, 'bot-system-prompt.ts', 'prepareBotSystemPrompt')
+  const preparePersonaSystemPrompts = await packageFunction<(persona: unknown, config: unknown, stateDir: string) => readonly string[]>(context, 'bot-system-prompt.ts', 'preparePersonaSystemPrompts')
   const stateDir = await packageFunction<() => string>(context, 'config.ts', 'resolveServerStateDir')
   const serverDirectory = stateDir()
   mkdirSync(serverDirectory, { recursive: true })
   const serverLabelValue = await packageFunction<(canonicalStateDir: string) => string>(context, 'persona-identity.ts', 'cscbServerLabelValue')
   const installServerLabel = await packageFunction<(value: string) => void>(context, 'session-manager.ts', 'setCscbServerLabelValue')
   installServerLabel(serverLabelValue(realpathSync(serverDirectory)))
-  const installPromptGate = await packageFunction<(prepare: (persona: unknown) => void) => void>(context, 'session-manager.ts', 'setSystemPromptPreparer')
-  installPromptGate(() => { preparePrompt(config, stateDir()) })
+  const installPromptGate = await packageFunction<(prepare: (persona: unknown) => readonly string[]) => void>(context, 'session-manager.ts', 'setSystemPromptPreparer')
+  installPromptGate(launched => preparePersonaSystemPrompts(launched, config, stateDir()))
   return { persona, config, key }
 }
 

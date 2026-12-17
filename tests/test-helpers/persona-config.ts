@@ -11,6 +11,7 @@ import {
   DEFAULT_REPLY_CHUNK_LIMIT,
   DEFAULT_REPLY_CHUNK_MODE,
   DM_DESTINATION,
+  PERSONA_OWN_SETTING_KEYS,
   isSupportedPersona,
   parsePersonaConfigBytes,
   type ConfiguredPersona,
@@ -70,24 +71,22 @@ export function requireSupportedPersona(persona: ConfiguredPersona | undefined):
   return persona
 }
 
-/** File-form entry: drop resolved metadata and keep only own reaction values.
+/** File-form entry: drop resolved metadata and keep only own prompt and reaction values.
  * The caller keeps the configuration's top-level defaults alongside it. */
 export function personaInputOf(persona: Persona): PersonaInput {
-  const { key, index, agentStatus, refusal, own_settings, queued_ack_reaction, ack_reaction, ...input } = persona
-  return {
-    ...input,
-    ...(own_settings.queued_ack_reaction ? { queued_ack_reaction } : {}),
-    ...(own_settings.ack_reaction ? { ack_reaction } : {}),
+  const { key, index, agentStatus, refusal, own_settings, ...input } = persona
+  for (const setting of PERSONA_OWN_SETTING_KEYS) {
+    if (!own_settings[setting]) delete input[setting]
   }
+  return input
 }
 
 /** Deliberate refusal fixtures go through the real parser, including its safe diagnostic. */
 export function refusedPersona(persona: Persona, declaration: 'missing' | 'invalid' = 'missing'): RefusedPersona {
-  const { index, own_settings, queued_ack_reaction, ack_reaction } = persona
+  const { index, own_settings } = persona
   const { agent_delivery, ...raw } = personaInputOf(persona)
   const config = parsePersonaConfigBytes(JSON.stringify({
-    ...(!own_settings.queued_ack_reaction ? { queued_ack_reaction } : {}),
-    ...(!own_settings.ack_reaction ? { ack_reaction } : {}),
+    ...Object.fromEntries(PERSONA_OWN_SETTING_KEYS.filter(key => !own_settings[key]).map(key => [key, persona[key]])),
     personas: [{
       ...raw,
       ...(declaration === 'invalid' ? { agent_delivery: null } : {}),
@@ -102,6 +101,7 @@ export function makePersonaConfig(overrides?: Partial<SupportedPersonaConfig>, b
 export function makePersonaConfig(overrides: Partial<PersonaConfig>, baseDir?: string): PersonaConfig
 export function makePersonaConfig(overrides: Partial<PersonaConfig> = {}, baseDir: string = tmpdir()): PersonaConfig {
   const input = makePersona({}, baseDir)
+  const promptMode = overrides.system_prompt_mode ?? 'append'
   const persona: Persona = {
     agentStatus: 'supported',
     agent_delivery: input.agent_delivery,
@@ -115,9 +115,11 @@ export function makePersonaConfig(overrides: Partial<PersonaConfig> = {}, baseDi
     dm: { enabled: false },
     stop_hook_bootstrap: true,
     reaction_notices: true,
+    ...(overrides.append_system_prompt_file !== undefined ? { append_system_prompt_file: overrides.append_system_prompt_file } : {}),
+    system_prompt_mode: promptMode,
     queued_ack_reaction: overrides.queued_ack_reaction ?? DEFAULT_QUEUED_ACK_REACTION,
     ack_reaction: overrides.ack_reaction ?? DEFAULT_ACK_REACTION,
-    own_settings: { queued_ack_reaction: false, ack_reaction: false },
+    own_settings: { append_system_prompt_file: false, system_prompt_mode: false, queued_ack_reaction: false, ack_reaction: false },
   }
   return {
     personas: [persona],
@@ -129,7 +131,6 @@ export function makePersonaConfig(overrides: Partial<PersonaConfig> = {}, baseDi
     stop_timeout: 30,
     mcp_config_path: join(baseDir, 'slack-mcp.json'),
     cozempic_prescription: 'standard',
-    system_prompt_mode: 'append',
     fresh_system_prompt: true,
     resume_enabled: true,
     stop_hook_bootstrap: true,
@@ -143,6 +144,7 @@ export function makePersonaConfig(overrides: Partial<PersonaConfig> = {}, baseDi
     reply_chunk_mode: DEFAULT_REPLY_CHUNK_MODE,
     channel_mode: 'strict',
     ...overrides,
+    system_prompt_mode: promptMode,
   }
 }
 
@@ -174,15 +176,20 @@ export function makeMultiPersonaConfig(
       stop_hook_bootstrap: base.stop_hook_bootstrap,
       reaction_notices: true,
       ...spec,
+      append_system_prompt_file: spec.append_system_prompt_file ?? base.append_system_prompt_file,
+      system_prompt_mode: spec.system_prompt_mode ?? base.system_prompt_mode,
       queued_ack_reaction: spec.queued_ack_reaction ?? base.queued_ack_reaction ?? DEFAULT_QUEUED_ACK_REACTION,
       ack_reaction: spec.ack_reaction ?? base.ack_reaction ?? DEFAULT_ACK_REACTION,
       own_settings: spec.own_settings ?? {
+        append_system_prompt_file: spec.append_system_prompt_file !== undefined,
+        system_prompt_mode: spec.system_prompt_mode !== undefined,
         queued_ack_reaction: spec.queued_ack_reaction !== undefined,
         ack_reaction: spec.ack_reaction !== undefined,
       },
     }
     if (claudeConfigDir !== undefined) persona.claude_config_dir = claudeConfigDir
     else delete persona.claude_config_dir
+    if (persona.append_system_prompt_file === undefined) delete persona.append_system_prompt_file
     return persona
   })
   for (const field of ['name', 'key'] as const) {
@@ -202,12 +209,17 @@ export function makeStandInPersonaConfig(
   overrides: Partial<Omit<PersonaConfig, 'personas'>> = {},
 ): SupportedPersonaConfig {
   return makeMultiPersonaConfig(
-    Object.entries(personas).map(([id, spec]): PersonaSpec => ({
-      name: id,
-      key: id,
-      channels: [{ id, delivery: 'all' as const }], permission_prompts: id,
-      ...spec,
-    })),
+    Object.entries(personas).map(([key, spec]): PersonaSpec => {
+      // Launch fixtures use lowercase keys. Keep their Slack channel IDs
+      // uppercase, including for legacy callers that supply the ID as the key.
+      const id = key.toUpperCase()
+      return {
+        name: key,
+        key,
+        channels: [{ id, delivery: 'all' }], permission_prompts: id,
+        ...spec,
+      }
+    }),
     baseDir,
     overrides,
   )

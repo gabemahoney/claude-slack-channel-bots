@@ -86,6 +86,7 @@ import {
   makePersonaConfig,
   makePersonaConfigInput,
   personaInputOf,
+  refusedPersona,
   writeConfigFile,
 } from './test-helpers/persona-config.ts'
 import {
@@ -99,12 +100,17 @@ import {
   writeCredentialsFile,
 } from './test-helpers/credentials.ts'
 import { makeFifo, mkfifoAvailable } from './test-helpers/fifo.ts'
+import { runInFakeHome } from './test-helpers/fake-home-subprocess.ts'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
 import { SHARED_CHANNEL_IDS, channelPopulation } from './test-helpers/shared-channels.ts'
 import { SR8_SHARED_LIST_CHANNELS, SR8_DELIVERY_CYCLE } from './test-helpers/thread-memory.ts'
 
 const MALFORMED_CHANNEL_ID = 'D0TEST001'
 const REACTION_KEYS = ['queued_ack_reaction', 'ack_reaction'] as const
+const promptRules = {
+  append_system_prompt_file: 'append_system_prompt_file must be a string when set.',
+  system_prompt_mode: 'system_prompt_mode is invalid. Allowed values are: append, none.',
+}
 
 // ---------------------------------------------------------------------------
 // expandTilde()
@@ -305,6 +311,8 @@ describe('loadPersonaConfig', () => {
       // Fixed values: makePersonaConfig takes each default from the same constant.
       expect(config.agent_director_poll_interval_ms).toBe(1000)
       expect(config.agent_director_call_timeout_ms).toBe(60000)
+      expect(config.system_prompt_mode).toBe('append')
+      expect(config.append_system_prompt_file).toBeUndefined()
     })
 
     test('a mentions channel loads', () => {
@@ -1422,8 +1430,16 @@ describe('loadPersonaConfig', () => {
     })
 
     test.each([
+      ['append_system_prompt_file', { value: LEAK_SENTINEL }],
+      ['system_prompt_mode', PLACEHOLDER],
+    ] as const)('top-level %s retains its validation rule', (key, value) => {
+      expect(loadError({ ...makePersonaConfigInput({}, dir), [key]: value })).toBe(
+        `loadPersonaConfig: invalid persona config in "${join(dir, 'config.json')}": Persona config validation error: ${promptRules[key]}`,
+      )
+    })
+
+    test.each([
       ['cozempic_prescription', PLACEHOLDER, 'cozempic_prescription'],
-      ['system_prompt_mode', PLACEHOLDER, 'system_prompt_mode'],
       ['stop_hook_bootstrap', PLACEHOLDER, 'stop_hook_bootstrap'],
       ['mcp_config_path', 42, 'mcp_config_path'],
       ['claude_config_dir', '   ', 'claude_config_dir'],
@@ -1969,29 +1985,61 @@ describe('loadPersonaConfig', () => {
       assertNoLeak({ input, actual, expected })
     })
 
-    test.each(['strict', 'open'] as const)('%s resolved fixtures round-trip own reactions without pinning inherited defaults', channel_mode => {
+    test('an undefined top-level prompt mode defaults to append for the loader and inheriting fixture persona', () => {
+      const overrides = { system_prompt_mode: undefined }
+      const spec = { name: 'inherited' }
+      const input = makePersonaConfigInput({ ...overrides, personas: [makePersona(spec, dir)] }, dir)
+      const loaded = resolvePersonaConfig(input, dir, home)
+      const fixture = makeMultiPersonaConfig([spec], dir, overrides)
+      assertNoLeak({ loaded, fixture })
+      expect(loaded.system_prompt_mode).toBe('append')
+      expect(loaded.personas[0]!.system_prompt_mode).toBe('append')
+      expect(loaded.personas[0]!.own_settings.system_prompt_mode).toBe(false)
+      expect(fixture.system_prompt_mode).toBe(loaded.system_prompt_mode)
+      expect(loaded.personas).toEqual(fixture.personas)
+    })
+
+    test.each(['strict', 'open'] as const)('%s resolved fixtures round-trip own prompts and reactions without pinning inherited defaults', channel_mode => {
+      const serverFile = join(dir, 'server.md')
+      const ownFile = join(dir, 'own.md')
+      const newFile = join(dir, 'new.md')
       const config = makeMultiPersonaConfig([
-        { name: 'inherited' },
-        { name: 'off', queued_ack_reaction: false, ack_reaction: false },
-        { name: 'equal', queued_ack_reaction: 'server_queue', ack_reaction: 'server_delivery' },
-        { name: 'mixed', queued_ack_reaction: false },
-      ], dir, { channel_mode, queued_ack_reaction: 'server_queue', ack_reaction: 'server_delivery' })
+        { name: 'inherited', append_system_prompt_file: undefined, system_prompt_mode: undefined },
+        { name: 'off', system_prompt_mode: 'append', queued_ack_reaction: false, ack_reaction: false },
+        { name: 'equal', append_system_prompt_file: serverFile, system_prompt_mode: 'none', queued_ack_reaction: 'server_queue', ack_reaction: 'server_delivery' },
+        { name: 'mixed', append_system_prompt_file: ownFile, queued_ack_reaction: false },
+      ], dir, {
+        channel_mode, append_system_prompt_file: serverFile, system_prompt_mode: 'none',
+        queued_ack_reaction: 'server_queue', ack_reaction: 'server_delivery',
+      })
       const input = { ...config, personas: config.personas.map(personaInputOf) }
       for (const persona of input.personas) {
         expect(Object.keys(persona).every(key => PERSONA_ENTRY_KEYS.includes(key as keyof PersonaInput))).toBe(true)
       }
       expect(input.personas[0]).not.toHaveProperty('queued_ack_reaction')
       expect(input.personas[0]).not.toHaveProperty('ack_reaction')
-      expect(load(input).personas).toEqual(config.personas)
+      expect(input.personas[0]).not.toHaveProperty('append_system_prompt_file')
+      expect(input.personas[0]).not.toHaveProperty('system_prompt_mode')
+      const loaded = load(input)
+      expect(loaded.personas).toEqual(config.personas)
 
-      const changed = load({ ...input, queued_ack_reaction: 'new_queue', ack_reaction: 'new_delivery' })
-      expect(changed.personas.map(p => [p.queued_ack_reaction, p.ack_reaction, p.own_settings])).toEqual([
-        ['new_queue', 'new_delivery', { queued_ack_reaction: false, ack_reaction: false }],
-        [false, false, { queued_ack_reaction: true, ack_reaction: true }],
-        ['server_queue', 'server_delivery', { queued_ack_reaction: true, ack_reaction: true }],
-        [false, 'new_delivery', { queued_ack_reaction: true, ack_reaction: false }],
+      const changed = load({
+        ...input, append_system_prompt_file: newFile, system_prompt_mode: 'append',
+        queued_ack_reaction: 'new_queue', ack_reaction: 'new_delivery',
+      })
+      expect(changed.personas.map(p => [p.append_system_prompt_file, p.system_prompt_mode, p.queued_ack_reaction, p.ack_reaction, p.own_settings])).toEqual([
+        [newFile, 'append', 'new_queue', 'new_delivery', { append_system_prompt_file: false, system_prompt_mode: false, queued_ack_reaction: false, ack_reaction: false }],
+        [newFile, 'append', false, false, { append_system_prompt_file: false, system_prompt_mode: true, queued_ack_reaction: true, ack_reaction: true }],
+        [serverFile, 'none', 'server_queue', 'server_delivery', { append_system_prompt_file: true, system_prompt_mode: true, queued_ack_reaction: true, ack_reaction: true }],
+        [ownFile, 'append', false, 'new_delivery', { append_system_prompt_file: true, system_prompt_mode: false, queued_ack_reaction: true, ack_reaction: false }],
       ])
-      assertNoLeak({ input, changed })
+      const refused = config.personas.map(p => refusedPersona(p))
+      const missing = load({ ...input, personas: input.personas.map(p => ({ ...p, agent_delivery: undefined })) })
+      for (const [index, p] of refused.entries()) {
+        const { append_system_prompt_file, system_prompt_mode, own_settings } = missing.personas[index]!
+        expect(p).toMatchObject({ append_system_prompt_file, system_prompt_mode, own_settings })
+      }
+      assertNoLeak({ input, loaded, changed, refused, missing })
     })
 
     test('a valid configuration above 64 KiB retains all 1000 channel preferences', () => {
@@ -2364,7 +2412,7 @@ describe('loadPersonaConfig', () => {
     })
   })
 
-  describe('persona acknowledgement reactions', () => {
+  describe('persona prompts and acknowledgement reactions', () => {
     const contexts = CHANNEL_MODES.flatMap(channel_mode => [false, true].map(record => ({ channel_mode, record })))
     const sourceFor = (record: boolean) => join(dir, record ? 'config.json.last-applied' : 'config.json')
     const parse = (input: unknown, record: boolean) => record
@@ -2373,10 +2421,11 @@ describe('loadPersonaConfig', () => {
     const rejection = (input: unknown, record: boolean): string => {
       if (!record) return loadError(input)
       try { parse(input, true) } catch (error) {
-        assertNoLeak(error, 'reaction record rejection')
+        assertNoLeak(error, 'persona setting record rejection')
+        expect((error as Error).message).not.toContain(PLACEHOLDER)
         return (error as Error).message
       }
-      throw new Error('expected invalid persona reactions to reject the record')
+      throw new Error('expected invalid persona settings to reject the record')
     }
     const inputFor = (channel_mode: ChannelMode, overrides: Record<string, unknown>) => makePersonaConfigInput({
       channel_mode,
@@ -2390,6 +2439,53 @@ describe('loadPersonaConfig', () => {
       { label: 'missing agent_delivery', value: undefined, status: 'refused' },
       { label: 'invalid agent_delivery', value: null, status: 'refused' },
     ] as const
+    test.each(contexts.flatMap(context => declarations.map(declaration => ({ ...context, ...declaration }))))(
+      '$channel_mode, record=$record, $label: prompt file and mode inherit independently, even when an own value equals the default',
+      ({ channel_mode, record, value, status }) => {
+        const serverFile = join(home, 'server.md')
+        const specs = [
+          { name: 'inherited' },
+          { name: 'file', append_system_prompt_file: '~/sub/../own.md' },
+          { name: 'mode', system_prompt_mode: 'append' },
+          { name: 'equal', append_system_prompt_file: serverFile, system_prompt_mode: 'none' },
+        ]
+        const parsed = parse(makePersonaConfigInput({
+          channel_mode, append_system_prompt_file: '~/server.md', system_prompt_mode: 'none',
+          personas: specs.map(spec => makePersona({ ...spec, agent_delivery: value } as Partial<PersonaInput>, dir)),
+        }, dir), record)
+        assertNoLeak(parsed)
+        expect(parsed.personas.map(p => [p.name, p.agentStatus, p.append_system_prompt_file, p.system_prompt_mode, p.own_settings])).toEqual([
+          ['inherited', status, serverFile, 'none', { append_system_prompt_file: false, system_prompt_mode: false, queued_ack_reaction: false, ack_reaction: false }],
+          ['file', status, join(home, 'own.md'), 'none', { append_system_prompt_file: true, system_prompt_mode: false, queued_ack_reaction: false, ack_reaction: false }],
+          ['mode', status, serverFile, 'append', { append_system_prompt_file: false, system_prompt_mode: true, queued_ack_reaction: false, ack_reaction: false }],
+          ['equal', status, serverFile, 'none', { append_system_prompt_file: true, system_prompt_mode: true, queued_ack_reaction: false, ack_reaction: false }],
+        ])
+      },
+    )
+
+    test('empty, whitespace and relative prompt files resolve from the working directory like top-level paths', () => {
+      const cwd = realpathSync(mkdtempSync(join(dir, 'cwd-')))
+      const paths = ['', '   ', 'prompts/../extra file.md', '~', '~other/file']
+      const config = makePersonaConfigInput({
+        append_system_prompt_file: paths[2],
+        personas: paths.map((append_system_prompt_file, i) => makePersona({ name: `bot${i}`, append_system_prompt_file }, dir)),
+      }, dir)
+      const result = runInFakeHome({
+        home, cwd, tools: [], stateDir: dir, modulePath: join(import.meta.dir, '..', 'src', 'config.ts'),
+        input: { path: writeConfigFile(dir, config), home },
+        call: 'console.log(JSON.stringify(mod.loadPersonaConfig(input.path, input.home)))',
+      })
+      expect(result.observedHomedir).toBe(home)
+      assertNoLeak(result)
+      expect(result.status).toBe(0)
+      const parsed: ReturnType<typeof load> = JSON.parse(result.payloadStdout)
+      expect(parsed.append_system_prompt_file).toBe(join(cwd, 'extra file.md'))
+      expect(parsed.personas.map(p => p.append_system_prompt_file)).toEqual([
+        cwd, join(cwd, '   '), parsed.append_system_prompt_file, home, join(cwd, '~other/file'),
+      ])
+      expect(parsed.personas.every(p => p.own_settings.append_system_prompt_file)).toBe(true)
+    })
+
     test.each(
       contexts.flatMap(context => declarations.flatMap(declaration => [false, true].map(custom => ({ ...context, ...declaration, custom })))),
     )(
@@ -2415,12 +2511,14 @@ describe('loadPersonaConfig', () => {
           personas: specs.map(({ name, own }) => makePersona({ name, ...own, agent_delivery: value } as Partial<PersonaInput>, dir)),
         }, dir)
         const parsed = parse(input, record)
+        expect(parsed.personas[0]).not.toHaveProperty('append_system_prompt_file')
+        expect(parsed.personas[0]!.system_prompt_mode).toBe('append')
         expect(parsed.personas.map(p => ({
           name: p.name, agentStatus: p.agentStatus,
           queued_ack_reaction: p.queued_ack_reaction, ack_reaction: p.ack_reaction, own_settings: p.own_settings,
         }))).toEqual(specs.map(({ name, effective, flags }) => ({
           name, agentStatus: status, ...effective,
-          own_settings: { queued_ack_reaction: flags[0], ack_reaction: flags[1] },
+          own_settings: { append_system_prompt_file: false, system_prompt_mode: false, queued_ack_reaction: flags[0], ack_reaction: flags[1] },
         })))
         if (status === 'refused') expect(parsed.personas.map(p => p.refusal?.reason)).toEqual(
           specs.map(() => value === undefined ? 'agent_delivery_missing' : 'agent_delivery_invalid'),
@@ -2429,57 +2527,74 @@ describe('loadPersonaConfig', () => {
       },
     )
 
-    test.each(contexts)('$channel_mode, record=$record: token-shaped nonempty reaction names remain valid', ({ channel_mode, record }) => {
+    test.each(contexts)('$channel_mode, record=$record: token-shaped paths and reaction names remain valid even with prompts disabled', ({ channel_mode, record }) => {
       const names = {
+        append_system_prompt_file: join(dir, fakeToken(BOT_TOKEN_PREFIX, 'valid-file')),
+        system_prompt_mode: 'none',
         queued_ack_reaction: fakeToken(BOT_TOKEN_PREFIX, 'valid-queued-name'),
         ack_reaction: fakeToken(APP_TOKEN_PREFIX, 'valid-delivered-name'),
       }
       let parsed
       try { parsed = parse(inputFor(channel_mode, names), record) } catch (error) {
-        assertNoLeak(error, 'valid reaction name rejection')
+        assertNoLeak(error, 'valid prompt or reaction rejection')
         throw error
       }
       const persona = parsed.personas[1]!
       // Compare booleans so even a failed preservation assertion prints no fake token.
+      expect(persona.append_system_prompt_file === names.append_system_prompt_file).toBe(true)
+      expect(persona.system_prompt_mode).toBe('none')
       expect(persona.queued_ack_reaction === names.queued_ack_reaction).toBe(true)
       expect(persona.ack_reaction === names.ack_reaction).toBe(true)
-      expect(persona.own_settings).toEqual({ queued_ack_reaction: true, ack_reaction: true })
-      // Mask only this persona's two intentionally accepted names; everything
+      expect(persona.own_settings).toEqual({ append_system_prompt_file: true, system_prompt_mode: true, queued_ack_reaction: true, ack_reaction: true })
+      // Mask only this persona's intentionally accepted path and names; everything
       // else, including top-level values and the sibling, remains leak-checked.
       assertNoLeak({ ...parsed, personas: parsed.personas.map((p, index) => index === 1
-        ? { ...p, queued_ack_reaction: '<accepted name>', ack_reaction: '<accepted name>' }
+        ? { ...p, append_system_prompt_file: '<accepted path>', queued_ack_reaction: '<accepted name>', ack_reaction: '<accepted name>' }
         : p) })
     })
 
     // JSON omits undefined; exercise its defined-own-input boundary directly.
     test.each(contexts)('$channel_mode, record=$record: explicit undefined inherits independently through the resolver', ({ channel_mode, record }) => {
-      const input = makePersonaConfigInput({ channel_mode, queued_ack_reaction: 'server_queue', ack_reaction: 'server_delivery', personas: [
-        makePersona({ name: 'legacy', queued_ack_reaction: undefined, ack_reaction: undefined }, dir),
-        makePersona({ name: 'queued', queued_ack_reaction: false, ack_reaction: undefined }, dir),
-        makePersona({ name: 'delivered', queued_ack_reaction: undefined, ack_reaction: false }, dir),
-      ] }, dir)
+      const input = makePersonaConfigInput({
+        channel_mode, append_system_prompt_file: '~/shared.md', system_prompt_mode: 'none',
+        queued_ack_reaction: 'server_queue', ack_reaction: 'server_delivery', personas: [
+          makePersona({ name: 'legacy', append_system_prompt_file: undefined, system_prompt_mode: undefined, queued_ack_reaction: undefined, ack_reaction: undefined }, dir),
+          makePersona({ name: 'queued', append_system_prompt_file: undefined, system_prompt_mode: 'append', queued_ack_reaction: false, ack_reaction: undefined }, dir),
+          makePersona({ name: 'delivered', append_system_prompt_file: '~/own.md', system_prompt_mode: undefined, queued_ack_reaction: undefined, ack_reaction: false }, dir),
+        ],
+      }, dir)
       const parsed = resolvePersonaConfig(input, dir, home, { record })
-      expect(parsed.personas.map(p => [p.queued_ack_reaction, p.ack_reaction, p.own_settings])).toEqual([
-        ['server_queue', 'server_delivery', { queued_ack_reaction: false, ack_reaction: false }],
-        [false, 'server_delivery', { queued_ack_reaction: true, ack_reaction: false }],
-        ['server_queue', false, { queued_ack_reaction: false, ack_reaction: true }],
+      expect(parsed.personas.map(p => [p.append_system_prompt_file, p.system_prompt_mode, p.queued_ack_reaction, p.ack_reaction, p.own_settings])).toEqual([
+        [join(home, 'shared.md'), 'none', 'server_queue', 'server_delivery', { append_system_prompt_file: false, system_prompt_mode: false, queued_ack_reaction: false, ack_reaction: false }],
+        [join(home, 'shared.md'), 'append', false, 'server_delivery', { append_system_prompt_file: false, system_prompt_mode: true, queued_ack_reaction: true, ack_reaction: false }],
+        [join(home, 'own.md'), 'none', 'server_queue', false, { append_system_prompt_file: true, system_prompt_mode: false, queued_ack_reaction: false, ack_reaction: true }],
       ])
       assertNoLeak(parsed)
     })
 
-    const invalid: Array<[string, unknown]> = [
-      ['empty string', ''], ['whitespace only', ' \t\n'], ['null', null], ['true', true], ['number', 42],
-      ['array', [{ nested: fakeToken(BOT_TOKEN_PREFIX, 'reaction-array') }]],
-      ['object', { nested: { value: fakeToken(APP_TOKEN_PREFIX, 'reaction-object') } }],
+    const nonStrings: Array<[string, unknown]> = [
+      ['null', null], ['true', true], ['number', 42],
+      ['array', [{ nested: fakeToken(BOT_TOKEN_PREFIX, 'setting-array') }]],
+      ['object', { nested: { value: fakeToken(APP_TOKEN_PREFIX, 'setting-object') } }],
     ]
+    const invalid: Array<[string, unknown]> = [['empty string', ''], ['whitespace only', ' \t\n'], ...nonStrings]
+    const invalidMode: Array<[string, unknown]> = [
+      ...invalid, ['false', false], ['uppercase', 'NONE'], ['padded', ' append '],
+      ['unknown', PLACEHOLDER], ['token-shaped', fakeToken(APP_TOKEN_PREFIX, 'invalid-mode')],
+    ]
+    const invalidFile: Array<[string, unknown]> = [...nonStrings, ['false', false]]
     test.each(
-      contexts.flatMap(context => REACTION_KEYS.flatMap(key => invalid.map(([label, value]) => ({ ...context, key, label, value })))),
+      contexts.flatMap(context => [
+        ...invalidFile.map(([label, value]) => ({ key: 'append_system_prompt_file', label, value, rule: promptRules.append_system_prompt_file })),
+        ...invalidMode.map(([label, value]) => ({ key: 'system_prompt_mode', label, value, rule: promptRules.system_prompt_mode })),
+        ...REACTION_KEYS.flatMap(key => invalid.map(([label, value]) => ({ key, label, value, rule: `${key} must be a non-empty string or false when set.` }))),
+      ].map(row => ({ ...context, ...row }))),
     )(
       '$channel_mode, record=$record: $key as $label rejects the whole configuration with only the safe indexed rule',
-      ({ channel_mode, record, key, value }) => {
+      ({ channel_mode, record, key, value, rule }) => {
         const message = rejection(inputFor(channel_mode, { [key]: value }), record)
         expectNamesPersona(message, 'Ops Bot')
-        expect(message).toBe(entryError(record, `${key} must be a non-empty string or false when set.`))
+        expect(message).toBe(entryError(record, rule))
       },
     )
 
@@ -2490,17 +2605,23 @@ describe('loadPersonaConfig', () => {
       { label: 'reaction_notices', overrides: { reaction_notices: PLACEHOLDER }, named: 'reaction_notices' },
     ]
     test.each(contexts.flatMap(context => earlierChecks.map(row => ({ ...context, ...row }))))(
-      '$channel_mode, record=$record: $label keeps precedence over both invalid reactions',
+      '$channel_mode, record=$record: $label keeps precedence over invalid prompts and reactions',
       ({ channel_mode, record, overrides, named }) => {
         const before = rejection(inputFor(channel_mode, overrides), record)
         expect(before).toContain(`${named} `)
-        expect(rejection(inputFor(channel_mode, { ...overrides, queued_ack_reaction: null, ack_reaction: null }), record)).toBe(before)
+        expect(rejection(inputFor(channel_mode, {
+          ...overrides, append_system_prompt_file: null, system_prompt_mode: null, queued_ack_reaction: null, ack_reaction: null,
+        }), record)).toBe(before)
       },
     )
 
-    test.each(contexts)('$channel_mode, record=$record: queued precedes delivered, both precede channel content and agent refusal', ({ channel_mode, record }) => {
+    test.each(contexts)('$channel_mode, record=$record: file, mode, queued, delivered, channel content, then agent refusal', ({ channel_mode, record }) => {
       for (const agent_delivery of [undefined, null]) {
         const overrides = { agent_delivery, channels: [{ id: MALFORMED_CHANNEL_ID, delivery: 'all' }] }
+        const invalidMode = { ...overrides, system_prompt_mode: PLACEHOLDER, queued_ack_reaction: null }
+        expect(rejection(inputFor(channel_mode, { ...invalidMode, append_system_prompt_file: [LEAK_SENTINEL] }), record))
+          .toBe(entryError(record, promptRules.append_system_prompt_file))
+        expect(rejection(inputFor(channel_mode, invalidMode), record)).toBe(entryError(record, promptRules.system_prompt_mode))
         for (const key of REACTION_KEYS) {
           const input = inputFor(channel_mode, { ...overrides, queued_ack_reaction: false, [key]: { value: LEAK_SENTINEL } })
           expect(rejection(input, record)).toBe(entryError(record, `${key} must be a non-empty string or false when set.`))
@@ -2514,7 +2635,9 @@ describe('loadPersonaConfig', () => {
     })
 
     test.each(contexts)('$channel_mode, record=$record: resolved-only own_settings cannot be supplied in JSON', ({ channel_mode, record }) => {
-      expect(rejection(inputFor(channel_mode, { own_settings: { queued_ack_reaction: true, ack_reaction: true, value: LEAK_SENTINEL } }), record))
+      expect(rejection(inputFor(channel_mode, { own_settings: {
+        append_system_prompt_file: true, system_prompt_mode: true, queued_ack_reaction: true, ack_reaction: true, value: LEAK_SENTINEL,
+      } }), record))
         .toBe(entryError(record, 'unknown field(s) in the persona entry: "own_settings".'))
     })
   })

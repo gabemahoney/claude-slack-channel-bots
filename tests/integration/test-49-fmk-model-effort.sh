@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Scenario: per-persona `model` and `effort` (b.fx2 SR-8.5), in fmk mode: real
+# Scenario: per-persona model, effort (b.fx2 SR-8.5) and prompt files (b.o7f), real
 # agent-director launches of the stub Claude, on the scenario's own HOME,
 # agent-director install and store, tmux server and shims.
 #
@@ -17,6 +17,9 @@
 #       Its effort is the last of EFFORT_LEVELS.
 #   P1  `effort` only, the first of EFFORT_LEVELS.
 #   P0  neither.
+# P2 has its own operator file. P1 and P0 inherit the server file. On each
+# launch, bind the stub's argv to the persona and compare the file byte for
+# byte. Both boot Templates still point at the shared file.
 #
 # Legs, in order:
 #   Fresh launch: a live start. Each row reads `waiting`, and its one launch
@@ -94,7 +97,7 @@
 # RESTART_DELAY_S itself.
 #
 # Every CSCB value matched comes from fixtures/fmk-texts.ts on the installed
-# package: MODEL_ARG_PREFIX and EFFORT_ARG_PREFIX
+# package: TAG_DESCRIPTION, MODEL_ARG_PREFIX and EFFORT_ARG_PREFIX
 # (src/agent-director-template.ts), EFFORT_LEVELS (src/config.ts),
 # freshStartLine (src/live-row-sequence.ts), personaInstanceId,
 # PENDING_FILE_SUFFIX, APPLY_FILE_SUFFIX, reloadAppliedLogLine,
@@ -180,6 +183,42 @@ fi
 # The stub's per-launch record (fixtures/stub-claude.sh), beside the stub.
 LAUNCHES="${SCENARIO_BIN}/stub-claude-launches.jsonl"
 
+# Keep output private through teardown, including on failure. Check the
+# operator markers in addition to the harness's ordinary fake-token scan.
+T49_OUTPUT="${SCENARIO_ROOT}/scenario.out"
+exec {T49_PUBLIC_OUT}>&1 {T49_PUBLIC_ERR}>&2
+t49_publish() {
+    local rc=0 files
+    shopt -s nullglob
+    files=("${T49_OUTPUT}" "${SCENARIO_AD_SHIM_LOG}" "${SCENARIO_TMUX_SHIM_LOG}"
+        "${SLACK_STATE_DIR}"/server.log* "${SLACK_STATE_DIR}"/startup-errors.log*
+        "${SCENARIO_ROOT}"/clean_restart-*.out "${SCENARIO_ROOT}"/slack-stub/*
+        "${SCENARIO_BIN}"/stub-claude-launch* "${SCENARIO_BIN}"/stub-mcp-session.log*)
+    grep -aFq 'T49_PRIVATE_' "${files[@]}" || rc=$?
+    if [[ "${rc}" != 1 || "$(count_token_like "${files[@]}")" != 0 ]]; then
+        echo "FAIL: ${TEST_NAME}: unsafe or unreadable launch evidence, output withheld" >&"${T49_PUBLIC_ERR}"
+        return 1
+    fi
+    cat "${T49_OUTPUT}" >&"${T49_PUBLIC_OUT}" || return 1
+    if [[ "$1" != 0 && -f "${SLACK_STATE_DIR}/server.log" ]]; then
+        tail -n "${SCENARIO_LOG_TAIL_LINES}" "${SLACK_STATE_DIR}/server.log" >&"${T49_PUBLIC_ERR}"
+    fi
+}
+on_exit t49_publish
+exec > "${T49_OUTPUT}" 2>&1
+
+T49_TAG="${SCENARIO_ROOT}/tag-description"
+bun "${T49_PRINTER}" TAG_DESCRIPTION > "${T49_TAG}" || fail "setup: could not print TAG_DESCRIPTION"
+T49_OWN="${SCENARIO_ROOT}/own.md"
+T49_DEFAULT="${SCENARIO_ROOT}/default.md"
+# Change bytes without changing config so a stale file fails on relaunch.
+t49_inputs() {
+    printf 'T49_PRIVATE_own_%s\n' "$1" | write_file "${T49_OWN}" 600
+    if [[ "$1" != next ]]; then
+        printf 'T49_PRIVATE_default_%s\n' "$1" | write_file "${T49_DEFAULT}" 600
+    fi
+}
+
 # P2's two model values, built from the scenario tag.
 P2_MODEL_ONE="--settings=${SCENARIO_TAG}-no-such-model"
 P2_MODEL_TWO="--settings=${SCENARIO_TAG}-another-model"
@@ -241,13 +280,15 @@ done
 # t49_persona_json <prefix>: one persona entry, with `model` and `effort`
 # only when the persona sets them.
 t49_persona_json() {
-    local n="$1_NAME" l="$1_LABEL" w="$1_WORK" ch="$1_CHANNEL" m="$1_MODEL" e="$1_EFFORT"
+    local n="$1_NAME" l="$1_LABEL" w="$1_WORK" ch="$1_CHANNEL" m="$1_MODEL" e="$1_EFFORT" own=""
+    [[ "$1" != P2 ]] || own="${T49_OWN}"
     jq -nc --arg name "${!n}" --arg creds "${CREDS_DIR}/${!l}.json" --arg work "${!w}" --arg cfg "${T49_CFG}" \
-        --arg channel "${!ch}" --arg model "${!m}" --arg effort "${!e}" \
+        --arg channel "${!ch}" --arg model "${!m}" --arg effort "${!e}" --arg own "${own}" \
         '{name: $name, agent_delivery:"busy_send",credentials_file: $creds, working_directory: $work, claude_config_dir: $cfg,
           channels: [{id: $channel, delivery: "all"}], permission_prompts: $channel}
          + (if $model == "" then {} else {model: $model} end)
-         + (if $effort == "" then {} else {effort: $effort} end)' \
+         + (if $effort == "" then {} else {effort: $effort} end)
+         + (if $own == "" then {} else {append_system_prompt_file: $own} end)' \
         || fail "setup: could not build $1's persona entry"
 }
 
@@ -261,6 +302,8 @@ t49_write_config() {
     write_config << EOF
 {
   "personas": [${joined}],
+  "system_prompt_mode": "append",
+  "append_system_prompt_file": "${T49_DEFAULT}",
   "bind": "127.0.0.1",
   "port": ${SCENARIO_PORT},
   "health_check_interval": 0,
@@ -381,12 +424,53 @@ t49_check_counts() {
     done
 }
 
+# Accept only a single, separate flag and its exact next argument. Also
+# reject a second --append-system-prompt-file=... spelling.
+t49_prompt_args() {
+    jq -e --arg path "$1" --arg flag --append-system-prompt-file '
+        map(select(startswith($flag))) == [$flag] and .[index($flag) + 1] == $path
+    ' > /dev/null
+}
+
+t49_prompt_bytes() {
+    [[ -f "$2" && ! -L "$2" ]] || fail "$1: missing regular prompt file $2"
+    { cat "${T49_TAG}" && printf '\n\n' && cat "$3"; } | cmp -s - "$2" \
+        || fail "$1: unexpected prompt content in $2"
+}
+
+# The paired check owns boot names, delivery choices and server lifetimes.
+# Decode each recorded make-template call's repeated --agent-args values.
+t49_boot_prompts() {
+    local calls line i args count=0 shared="${SLACK_STATE_DIR}/bot-system-prompt.md"
+    assert_paired_boot_templates
+    calls="$(cscb_ad_calls_between "${MARK_AD}" - make-template)" || exit 1
+    while IFS= read -r line; do
+        _scenario_split_line "${line}" && _scenario_decode_words || fail "boot: unreadable Template call"
+        args=()
+        for i in "${!_L_WORDS[@]}"; do
+            [[ "${_L_WORDS[i]}" != --agent-args ]] || args+=("${_L_WORDS[i+1]}")
+        done
+        jq -nc --args '$ARGS.positional' -- "${args[@]}" | t49_prompt_args "${shared}" \
+            || fail "boot: Template lacks the sole shared prompt argument"
+        count=$(( count + 1 ))
+    done <<< "${calls}"
+    [[ "${count}" == 2 ]] || fail "boot: expected two Template calls, found ${count}"
+    t49_prompt_bytes boot "${shared}" "${T49_DEFAULT}"
+}
+
 # t49_check_launch <step> <prefix> <record> <resume-sid|"">: the record
 # carries exactly the persona's model and effort elements, nothing that
 # splits a value from its option, and `--resume <resume-sid>` (or no
 # `--resume` element at all when <resume-sid> is empty).
 t49_check_launch() {
     local step="$1" p="$2" record="$3" sid="$4" m_var="${2}_MODEL" e_var="${2}_EFFORT" model effort want n bare
+    local key_var="${2}_KEY" id_var="${2}_ID" prompt source="${T49_DEFAULT}"
+    prompt="${SLACK_STATE_DIR}/bot-system-prompt.${!key_var}.md"
+    [[ "${p}" != P2 ]] || source="${T49_OWN}"
+    # t49_launches_of already selected this record by resolved cwd.
+    jq -ce --arg id "${!id_var}" 'select(.instance_id == $id) | .argv' <<< "${record}" | t49_prompt_args "${prompt}" \
+        || fail "${step}: ${p} needs its own instance and exactly one prompt argument naming ${prompt}"
+    t49_prompt_bytes "${step}: ${p}" "${prompt}" "${source}"
     model="${!m_var}"
     effort="${!e_var}"
     want=0
@@ -559,6 +643,7 @@ t49_start_and_wait() {
     before="$(count_log "${m}")"
     start_server --live
     wait_for_count "${m}" "$(( before + 1 ))" "${START_WAIT_S}" "the start pass never completed"
+    t49_boot_prompts
 }
 
 # ---------------------------------------------------------------------------
@@ -568,6 +653,7 @@ t49_start_and_wait() {
 t49_fresh_leg() {
     local step="fresh launch" p
     t49_mark
+    t49_inputs fresh
     t49_write_config
     t49_start_and_wait
     for p in "${ALL_PERSONAS[@]}"; do
@@ -586,6 +672,7 @@ t49_resume_leg() {
     local step="$1" how="$2" p id_var pane ended
     t49_mark
     t49_check_counts "${step}: before"
+    t49_inputs "${how}"
     case "${how}" in
         dies)
             for p in "${ALL_PERSONAS[@]}"; do
@@ -659,9 +746,11 @@ t49_change_leg() {
     echo "${TEST_NAME}: ${step}: ${P2_ID} kept its session ${old_sid} for ${HOLD_S}s after the apply"
 
     step="next launch"
+    t49_inputs next
     t49_clean_restart "${step}" P2
     EXPECT_LAUNCHES[P2]=$(( EXPECT_LAUNCHES[P2] + 1 ))
     t49_relaunched "${step}" P2 fresh
+    t49_prompt_bytes "${step}" "${SLACK_STATE_DIR}/bot-system-prompt.md" "${T49_DEFAULT}"
     t49_check_counts "${step}"
     n="$(t49_fresh_lines_after P2 both)"
     [[ "${n}" == 1 ]] || { echo "  | expected: ${FRESH_FORMS[P2.both]}" >&2; fail "${step}: ${n} Fresh-Start Line(s) for P2's model and effort after the change's mark, not 1"; }
@@ -680,7 +769,8 @@ t49_change_leg() {
     done
     [[ -f "${old_jsonl}" ]] || fail "${step}: P2's old transcript ${old_jsonl} is gone"
     for p in P1 P0; do
-        local id_var="${p}_ID"
+        local id_var="${p}_ID" key_var="${p}_KEY"
+        t49_prompt_bytes "${step}: ${p}" "${SLACK_STATE_DIR}/bot-system-prompt.${!key_var}.md" "${T49_DEFAULT}"
         sid="$(t49_row_field "${!id_var}" session_id "${step}")" || exit 1
         [[ "${sid}" == "${SID[${p}]}" ]] || fail "${step}: ${!id_var}'s session is ${sid}, not ${SID[${p}]}"
         t49_row_is "${!id_var}" waiting || fail "${step}: ${!id_var} no longer reads waiting"

@@ -100,6 +100,14 @@ function aliasFindings(publishText: string): string[] {
 }
 
 describe('the promote exit codes agree across the script and both skills', () => {
+  test('SR-5.5 reserves exit 53 for GitHub release failure in the header and both skills', () => {
+    expect(headerEntries(header, 'SR-5.5')).toEqual([{ code: 53, text: expect.stringContaining('SR-5.5') }])
+    for (const rows of [promoteRows, publishSkillPromoteRows(publishSkill)]) {
+      expect(rowsFor(rows, 53)).toEqual([expect.stringMatching(/^\|\s*53\s*\|\s*SR-5\.5\s*\|/)])
+    }
+    expect(SCRIPT_CODES).toContain(53)
+  })
+
   test("the script's header and /publish promote's exit table list exactly the codes the script exits with, SR-7.1's once each", () => {
     expect({ header: headerExitCodes(header).sort((a, b) => a - b), promoteSkill: codesOf(promoteRows) }).toEqual({
       header: SCRIPT_CODES,

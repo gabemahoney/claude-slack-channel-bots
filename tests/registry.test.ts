@@ -4621,6 +4621,21 @@ describe('reply — chunking by the server-wide settings', () => {
 // ---------------------------------------------------------------------------
 
 describe('tool list and instructions', () => {
+  test('b.1pn: offered reply files description explains protected paths', async () => {
+    const { client } = await openPersonaSession(h.alpha)
+    const { tools } = await client.listTools()
+    const description = (tools.find(t => t.name === 'reply')!.inputSchema.properties!.files as { description: string }).description
+    expect(description).toContain("relative paths resolve from the server's working directory")
+    expect(description).toContain('State-directory files outside inbox/')
+    expect(description).toContain('persona credentials files named by the applied or current configuration')
+    expect(description).toContain('including through symlinks')
+  })
+  test('b.y2q: offered history description explains fields and unpaged thread bounds', async () => {
+    const { client } = await openPersonaSession(h.alpha)
+    const { tools } = await client.listTools()
+    const description = tools.find(t => t.name === 'fetch_messages')!.description!
+    for (const phrase of ['ts, user, user_id, text, thread_ts and files', 'name, mimetype and size', 'Absent fields are omitted', 'parent, which counts toward limit', 'including in a DM', 'no continuation indicator', 'ignoring cursor', 'unknown without a user']) expect(description).toContain(phrase)
+  })
   // six tools, the five Slack tools with their inputs and
   // `set_channel_delivery` with `channel` and `delivery`, both required.
   test('lists exactly the six tools with their inputs and required inputs unchanged; no tool name, description or input schema text carries reload wording', async () => {

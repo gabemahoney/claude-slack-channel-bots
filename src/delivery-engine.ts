@@ -754,7 +754,7 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
   async function keyError(key: string, s: State, error: unknown, textCall: boolean): Promise<void> {
     const ownership = operations.getStore()!.ownership
     ownership.check()
-    if (error instanceof DeliveryBudgetWait) throw error
+    if (error instanceof DeliveryBudgetWait || error instanceof OwnRowSettleCancelled) throw error
     const row = s.row!
     const facts = submissionUnconfirmedFactsOf(error, textCall ? 'text' : 'enter')
     if (facts) {
@@ -855,6 +855,10 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
     }
     try {
       ownership.check()
+      // A budget-blocked reconnect owns this persona's next call boundary.
+      // Wakes cannot replace its deadline with an ordinary row poll.
+      const reconnectDelay = life.deferred(key)?.delayMs
+      if (reconnectDelay !== undefined && reconnectDelay > 0) { nextDelay = reconnectDelay; return }
       s.reportRunObserved = false
       if (!s.reportWait) poll(key, s, 'state')
       const stallHead = s.queue.items.get(s.queue.stallOpen[0]!)
@@ -931,6 +935,7 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
             if (coveredAction !== 'legacy') {
               if ((!deps.isConnected(key) || life.coveredReconnect(key) || life.coveredReconnectRun(key)) && life.deferred(key)?.due && !s.recoveringReconnect) await life.retryReconnect(key)
               ownership.check()
+              nextDelay = life.deferred(key)?.delayMs ?? nextDelay
               if (headPreparationPending && coveredAction === 'waiting') { poll(key, s, 'state', 'prepare'); return }
               wait(key, s, coveredAction === 'blocked' ? 'held' : coveredAction === 'waiting' ? 'covered-held' : 'receipt'); return
             }
@@ -1110,6 +1115,7 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
           // Let the enclosing attempt continue instead of joining its promise.
           if (!s.recoveringReconnect) await life.retryReconnect(key)
           ownership.check()
+          nextDelay = life.deferred(key)?.delayMs ?? nextDelay
           break
         }
         if (action === 'stopAbsent') { release(s); wait(key, s, 'state'); break }
@@ -1492,7 +1498,11 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
       if (deps.isUp?.(key) === false) { life.defer(key); return }
       try {
         await deps.reconnect(key, client, () => { ownership.check(); if (!life.active(key)) throw new OwnRowSettleCancelled(); budget(key)() })
-      } catch (error) { if (ownership.current() && !(error instanceof OwnRowSettleCancelled)) throw error }
+      } catch (error) {
+        if (!ownership.current() || error instanceof OwnRowSettleCancelled) return
+        if (error instanceof DeliveryBudgetWait) { life.defer(key, error.delayMs); return }
+        throw error
+      }
     })
   })
   return api

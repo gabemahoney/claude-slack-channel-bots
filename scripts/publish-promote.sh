@@ -5,12 +5,13 @@
 # Reads .publish-state.json (written by publish-prepare.sh), verifies the
 # repo's local state still matches what prepare produced, then executes the
 # remote-side-effect half of the release: push commit → npm publish → push
-# tag → poll registry → sanitize globals → reinstall → verify.
+# tag → GitHub release → poll registry → sanitize globals → reinstall → verify.
 #
 # Idempotent where possible: if the commit is already on origin/main, the
 # push is skipped; if the version is already on npm AND its dist.shasum
 # matches the manifest's tarball_sha1, the publish is skipped; if the tag is
-# already pushed, the tag push is skipped. The post-install + verify always
+# already pushed, the tag push is skipped; an existing GitHub release is
+# skipped too. The post-install + verify always
 # runs (operator may have run promote from a different machine where the
 # global install isn't current).
 #
@@ -22,6 +23,7 @@
 #   50  SR-5.2  git push origin main failed
 #   51  SR-5.3  npm publish failed (or version exists with mismatched content)
 #   52  SR-5.4  git push tag failed
+#   53  SR-5.5  GitHub release creation failed
 #   60  SR-6.1  registry did not surface new version within 10 minutes
 #   70  SR-7.1  sanitize-global.sh failed
 #   71  SR-7.3  post-publish bun install -g failed
@@ -143,13 +145,53 @@ if [ "${TAG_SHA}" != "${COMMIT_SHA}" ]; then
   sr_exit 1
 fi
 
-# Verify package.json version matches manifest's next_version.
-if ! PKG_VERSION="$(node -p "require('./package.json').version")"; then
-  echo "promote (precondition): 'node -p \"require('./package.json').version\"' failed reading ${REPO_ROOT}/package.json. The file is missing, malformed, or has no .version field. Operator recovery (the LLM driving /publish promote MUST NOT execute these commands itself): have the operator run 'cat ${REPO_ROOT}/package.json | jq .version' to inspect; if the working tree has drifted, delete ${MANIFEST} and rerun '/publish prepare ${BUMP_KIND}'." >&2
+# Release metadata comes from the prepared commit, preserving operator edits.
+if ! PREPARED_PACKAGE_JSON="$(git show "${COMMIT_SHA}:package.json")"; then
+  echo "promote (precondition): cannot read package.json from the prepared commit ${COMMIT_SHA}. Operator recovery: inspect the prepared commit and manifest, then restore a consistent prepared release before rerunning '/publish promote'. Nothing has been pushed or published by this run; the manifest is preserved." >&2
+  sr_exit 1
+fi
+if ! PKG_VERSION="$(jq -er '.version | select(type == "string" and length > 0)' <<< "${PREPARED_PACKAGE_JSON}")"; then
+  echo "promote (precondition): package.json in the prepared commit has no readable version. Operator recovery: inspect the prepared release and rerun '/publish prepare ${BUMP_KIND}' with valid metadata. Nothing has been pushed or published by this run; the manifest is preserved." >&2
   sr_exit 1
 fi
 if [ "${PKG_VERSION}" != "${NEXT_VERSION}" ]; then
-  echo "promote (precondition): manifest next_version is ${NEXT_VERSION} but package.json on disk is at ${PKG_VERSION}. The working tree drifted from the prepared state. Operator recovery (the LLM driving /publish promote MUST NOT edit package.json): delete .publish-state.json and rerun '/publish prepare ${BUMP_KIND}'." >&2
+  echo "promote (precondition): manifest next_version is ${NEXT_VERSION} but the prepared commit's package.json is at ${PKG_VERSION}. Operator recovery: inspect the inconsistent manifest and rerun '/publish prepare ${BUMP_KIND}' from a consistent release. Nothing has been pushed or published by this run; the manifest is preserved." >&2
+  sr_exit 1
+fi
+
+# GitHub release inputs must be available before any push or publish.
+if ! command -v gh >/dev/null 2>&1; then
+  echo "promote (precondition): gh is missing from PATH. Operator recovery: install the GitHub CLI and authenticate it for this repository, then rerun '/publish promote'. Nothing has been pushed or published by this run; the manifest is preserved." >&2
+  sr_exit 1
+fi
+if ! RELEASE_CHANGELOG="$(git show "${COMMIT_SHA}:CHANGELOG.md" | awk -v version="${NEXT_VERSION}" '
+  /^## / {
+    if (found) finished = 1
+    if ($2 == version) found = 1
+  }
+  found && !finished { print }
+  END { if (!found) exit 1 }
+')"; then
+  echo "promote (precondition): CHANGELOG.md in the prepared commit is missing or unreadable, or has no exact version section for ${NEXT_VERSION}. Operator recovery: inspect the prepared release and rerun '/publish prepare ${BUMP_KIND}' with the version section present. Nothing has been pushed or published by this run; the manifest is preserved." >&2
+  sr_exit 1
+fi
+if ! AD_CLIENT_PIN="$(jq -er '.dependencies["agent-director"] | select(type == "string" and length > 0)' <<< "${PREPARED_PACKAGE_JSON}")"; then
+  echo "promote (precondition): package.json in the prepared commit has no readable agent-director client pin for the GitHub release's install pair. Operator recovery: inspect the prepared release and rerun '/publish prepare ${BUMP_KIND}' with a valid client pin. Nothing has been pushed or published by this run; the manifest is preserved." >&2
+  sr_exit 1
+fi
+
+# Bind gh to origin's push destination, including an explicit pushurl. Multiple
+# push destinations are refused: one GitHub release cannot represent them all.
+if ! ORIGIN_URL="$(git remote get-url --push --all origin)"; then
+  echo "promote (precondition): cannot read origin's push destination. Operator recovery: configure origin for the intended github.com repository, then rerun '/publish promote'. Nothing has been pushed or published by this run; the manifest is preserved." >&2
+  sr_exit 1
+fi
+GITHUB_REPO=''
+if [[ "${ORIGIN_URL}" =~ ^(https://github[.]com/|git@github[.]com:|ssh://git@github[.]com/)([A-Za-z0-9-]+/[A-Za-z0-9_.-]+)/?$ ]]; then
+  GITHUB_REPO="${BASH_REMATCH[2]%.git}"
+fi
+if [[ -z "${GITHUB_REPO}" || "${GITHUB_REPO}" == */ || "${GITHUB_REPO##*/}" == . || "${GITHUB_REPO##*/}" == .. ]]; then
+  echo "promote (precondition): origin must have one github.com repository as its push destination (HTTPS, git@github.com:owner/repo, or ssh://git@github.com/owner/repo). Operator recovery: configure the intended origin push URL, then rerun '/publish promote'. Nothing has been pushed or published by this run; the manifest is preserved." >&2
   sr_exit 1
 fi
 
@@ -175,9 +217,8 @@ fi
 # the right gh config to find the token for the org. If $HOME/.config/gh-<org>
 # exists we use it; otherwise fall through to gh-personal; otherwise leave
 # GH_CONFIG_DIR untouched (host doesn't use routing).
-ORIGIN_URL="$(git remote get-url origin 2>/dev/null || true)"
-if [[ "${ORIGIN_URL}" =~ ^https://github.com/([^/]+)/ ]]; then
-  ORG="${BASH_REMATCH[1]}"
+if [[ "${ORIGIN_URL}" == https://github.com/* ]]; then
+  ORG="${GITHUB_REPO%%/*}"
   for candidate in "$HOME/.config/gh-${ORG}" "$HOME/.config/gh-personal"; do
     if [ -d "${candidate}" ]; then
       export GH_CONFIG_DIR="${candidate}"
@@ -192,7 +233,7 @@ fi
 # Conservative: if remote main is a different SHA (including a descendant we
 # weren't expecting), we still attempt the push — a non-fast-forward push will
 # fail loudly with the operator-recovery prose below.
-REMOTE_MAIN_SHA="$(git ls-remote origin refs/heads/main 2>/dev/null | awk '{print $1}' || true)"
+REMOTE_MAIN_SHA="$(git ls-remote "${ORIGIN_URL}" refs/heads/main 2>/dev/null | awk '{print $1}' || true)"
 if [ "${REMOTE_MAIN_SHA}" = "${COMMIT_SHA}" ]; then
   echo "SR-5.2 (push commit): origin/main is already at ${COMMIT_SHA} — skipping push (idempotent)."
 else
@@ -224,14 +265,42 @@ else
 fi
 
 # SR-5.4 — push the version tag to origin, idempotent.
-REMOTE_TAG_SHA="$(git ls-remote origin "refs/tags/${TAG_NAME}" 2>/dev/null | awk '{print $1}' || true)"
+REMOTE_TAG_SHA="$(git ls-remote "${ORIGIN_URL}" "refs/tags/${TAG_NAME}" 2>/dev/null | awk '{print $1}' || true)"
 if [ -n "${REMOTE_TAG_SHA}" ]; then
   echo "SR-5.4 (push tag): origin already has tag ${TAG_NAME} — skipping push (idempotent)."
 else
   if ! git push origin "${TAG_NAME}"; then
-    echo "SR-5.4 (push tag): 'git push origin ${TAG_NAME}' failed. State: npm HAS v${NEXT_VERSION} and origin/main HAS the release commit; only the git tag is missing. Operator recovery (the LLM driving /publish promote MUST NOT push the tag itself): have the operator resolve the push issue and run 'git push origin ${TAG_NAME}' manually, then delete ${MANIFEST}. Do NOT rerun /publish promote unless the operator has confirmed the tag is still missing on origin — the release is otherwise complete." >&2
+    echo "SR-5.4 (push tag): 'git push origin ${TAG_NAME}' failed. State: npm HAS v${NEXT_VERSION} and origin/main HAS the release commit; the tag push has not completed and the GitHub release step has not run. The manifest at ${MANIFEST} is preserved. Operator recovery (the LLM driving /publish promote MUST NOT push the tag itself): have the operator resolve the push issue and rerun '/publish promote' to finish the tag and GitHub release steps; already-completed steps are skipped on retry." >&2
     sr_exit 52
   fi
+fi
+
+# SR-5.5 — create the GitHub release after its tag is on origin, idempotent.
+if GH_HOST=github.com gh release view "${TAG_NAME}" --repo "${GITHUB_REPO}" >/dev/null 2>&1; then
+  echo "SR-5.5 (GitHub release): ${TAG_NAME} already has a GitHub release — skipping creation (idempotent)."
+else
+  github_release_failed() {
+    echo "SR-5.5 (GitHub release): could not create the GitHub release for ${TAG_NAME}. State: npm HAS v${NEXT_VERSION}; origin/main HAS the release commit and origin HAS the tag. The manifest at ${MANIFEST} is preserved. Operator recovery (the LLM driving /publish promote MUST NOT create or edit a release itself): have the operator resolve the GitHub CLI/authentication or release-notes failure, then rerun '/publish promote'. Existing push, npm publish, tag and GitHub release steps are skipped on retry; no rollback of the published npm version or tag is needed." >&2
+    sr_exit 53
+  }
+  if ! RELEASE_NOTES_FILE="$(mktemp "${TMPDIR:-/tmp}/cscb-release-notes.XXXXXX")"; then
+    github_release_failed
+  fi
+  if ! printf '%s\n\nInstall pair: claude-slack-channel-bots %s + agent-director %s\n' \
+    "${RELEASE_CHANGELOG}" "${NEXT_VERSION}" "${AD_CLIENT_PIN}" > "${RELEASE_NOTES_FILE}"; then
+    rm -f "${RELEASE_NOTES_FILE}" || true
+    github_release_failed
+  fi
+  RELEASE_FLAG=--latest
+  if [[ "${NEXT_VERSION}" == *-* ]]; then
+    RELEASE_FLAG=--prerelease
+  fi
+  if ! GH_HOST=github.com gh release create "${TAG_NAME}" --repo "${GITHUB_REPO}" --verify-tag --title "${TAG_NAME}" \
+    --notes-file "${RELEASE_NOTES_FILE}" "${RELEASE_FLAG}"; then
+    rm -f "${RELEASE_NOTES_FILE}" || true
+    github_release_failed
+  fi
+  rm -f "${RELEASE_NOTES_FILE}" || true
 fi
 
 # SR-6.1 — poll npm registry until v${NEXT_VERSION} is visible.
@@ -728,7 +797,7 @@ fi
 
 # SR-9.1 — success summary (the terminal output on every successful run)
 NPM_URL="https://www.npmjs.com/package/claude-slack-channel-bots/v/${NEXT_VERSION}"
-GITHUB_TAG_URL="https://github.com/gabemahoney/claude-slack-channel-bots/releases/tag/${TAG_NAME}"
+GITHUB_TAG_URL="https://github.com/${GITHUB_REPO}/releases/tag/${TAG_NAME}"
 
 # Manifest cleanup: the release is committed to the world; the manifest's
 # job is done. If anything post-success fails later (e.g. operator interrupts

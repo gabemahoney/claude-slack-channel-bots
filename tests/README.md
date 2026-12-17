@@ -407,6 +407,7 @@ tests/
     test-2-dryrun-spawn-skip.sh # persona load line, per-persona dry-run spawn skip, /interject 404 and 503
     test-3-cozempic-restart.sh # cozempic probe, stop --stop-bots per persona, clean restart
     test-4-resume-dialog.sh        # AD row/refusal and lifecycle recovery scenario; startup dialogs receive no CSCB answer
+                                   # Fresh, resumed and unanswered startup records match the instance, directory and sole persona path. Check the final tag-only file.
     test-5-two-personas.sh # , dry run: two personas (one with a derived key) each log their own persona-start and cwd; /interject by name and key
     test-6-missing-working-dir.sh # , dry run: a missing working dir, and a dangling claude_config_dir symlink, hold a persona down with no repeated line; each comes up once its dir exists
     test-7-dm-settings.sh # , dry run: DMs switch and `dm` prompt destinations load; six invalid DM settings refuse the start
@@ -419,6 +420,7 @@ tests/
                                    # (agent-director's exec-form `command` read verbatim, CSCB's shell-form Stop hook by its first word); agent-director's run the user's agent-director install,
                                    # the reply guard runs the installed package's script
     test-0-fmk-harness-self-check.sh # Isolated harness, multi-file completion response, typed fault/receipt controls, AD state progression, original early MCP reply/unmatched refusal and native reconnect timer cancellation
+                                   # After reuse-spawn accounting, wait for AD waiting and check one matching worker record, persona path and tag-only file.
     test-13-fmk-switch-over.sh # legs A, B and C, fmk mode on agent-director 0.10.0: fmk scenario 1, the switch-over. From a
                                    # pre-persona 0.10.0 fleet (the published CSCB 0.10.0 on agent-director's 0.10.0 client, two channels seeded by
                                    # `seed_prepersona_fleet`, no server started), it follows the maintained switch-over runbook, steps 1 to 11 once each, read from the
@@ -531,6 +533,7 @@ tests/
     test-25-fmk-pre-trust.sh       # pre-trust diagnostics; default/custom config-dir env isolation
     test-26-fmk-timing-settings.sh # S explicitly Typed for the stopping window; other personas keep Busy Send and all timing bounds
                                    # Manual start holds only the initial launch; after its single Enter/report assertion, future launches use at-once.
+                                   # At settle_ms 1500 and 0, check the stored persona path and tag-only file after timed spawn, resume and Held resume reads.
     test-27-fmk-unusable-name.sh # HO §7 scenario 25, fmk: an unusable recorded name latches with no tmux call; after the harness's delete it clears and comes up fresh
                                    # Set-up: in the first life persona `unusable` (U) reaches `waiting`; the harness types the stub's exit sentinel into its
                                    # pane (a human quitting Claude Code), so the row ends; then `stop --stop-bots`. With the server stopped, scenario
@@ -612,6 +615,8 @@ tests/
     test-48-fmk-membership-load-open.sh # open mode: first/later hung membership pages, retries and idle repair at 100,000 joins per persona
     test-49-fmk-model-effort.sh    # per-persona model and effort: each launch's `--model=`/`--effort=` elements whole; resume kept across a death,
                                    # clean_restart and stop/start; a changed value starts a fresh conversation with one Fresh-Start Line, the old kept
+                                   # All 13 launches check the persona path and exact prompt bytes (P2 own file, P1 and P0 inherited), with edits across
+                                   # resumes and a fresh P2 relaunch preserving its peers. Both boot Templates name only the Shared Prompt File.
     test-50-reaction-notices.sh    # shared mode, live against the Slack stub, two personas from the first start: Reaction Notices typed and receipted exactly
                                    # (Tool Posts in a listed, threaded, DM and mentions-only conversation), FIFO with ordinary items while alpha is held
                                    # (displayed-states hooks), dedupe across a restart, no acknowledgement or Reply Reminder, react on a delivered

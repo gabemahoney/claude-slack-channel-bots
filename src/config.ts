@@ -280,6 +280,12 @@ export const PERSONA_TOP_LEVEL_KEYS: readonly string[] = [
   ...PERSONA_ONLY_SERVER_KEYS,
 ]
 
+/** Keys whose resolved values retain own/inherited provenance, in validation order. */
+export const PERSONA_OWN_SETTING_KEYS = [
+  'append_system_prompt_file', 'system_prompt_mode', 'queued_ack_reaction', 'ack_reaction',
+] as const
+export type PersonaOwnSettingKey = (typeof PERSONA_OWN_SETTING_KEYS)[number]
+
 /**
  * Keys allowed in a persona entry. Both modes validate the same channels
  * and required permission destination; removed keys are always rejected.
@@ -296,8 +302,7 @@ export const PERSONA_ENTRY_KEYS: readonly (keyof PersonaInput)[] = [
   'model',
   'effort',
   'reaction_notices',
-  'queued_ack_reaction',
-  'ack_reaction',
+  ...PERSONA_OWN_SETTING_KEYS,
   'agent_delivery',
   'busy_send_timing',
 ]
@@ -537,14 +542,6 @@ export interface PersonaDmInput {
 /** A persona's acknowledgement emoji name, or Off. */
 export type PersonaReaction = string | false
 
-/**
- * Keys whose resolved values retain own/inherited provenance. The prompt
- * settings append_system_prompt_file and system_prompt_mode join ahead of
- * the reaction keys when added; legacy inheritance settings stay separate.
- */
-export const PERSONA_OWN_SETTING_KEYS = ['queued_ack_reaction', 'ack_reaction'] as const
-export type PersonaOwnSettingKey = (typeof PERSONA_OWN_SETTING_KEYS)[number]
-
 /** A persona entry as written in the file. */
 export interface PersonaInput {
   /** Persona identity: a non-empty string with no format rule. */
@@ -568,6 +565,9 @@ export interface PersonaInput {
   effort?: EffortLevel
   /** Whether the persona receives Reaction Notices, in both modes: per persona only, with no top-level value. Defaults to `true`. */
   reaction_notices?: boolean
+  /** Operator prompt file and mode each default independently to the top-level value. */
+  append_system_prompt_file?: string
+  system_prompt_mode?: string
   /** Queued acknowledgement: own emoji or Off, else the top-level value. */
   queued_ack_reaction?: PersonaReaction
   /** Delivered acknowledgement: own emoji or Off, else the top-level value. */
@@ -633,6 +633,10 @@ export interface PersonaFields {
   effort?: EffortLevel
   /** The persona's own `reaction_notices`, `true` when unset. Never inherited. */
   reaction_notices: boolean
+  /** Effective absolute operator prompt path, absent if neither scope sets it. */
+  append_system_prompt_file?: string
+  /** Effective operator prompt mode (`append` or `none`). */
+  system_prompt_mode: string
   /** Effective queued acknowledgement: own emoji or Off, else the top-level value. */
   queued_ack_reaction: PersonaReaction
   /** Effective delivered acknowledgement: own emoji or Off, else the top-level value. */
@@ -1033,9 +1037,13 @@ function checkNonNegative(value: number, key: string, style: RuleStyle): void {
   if (value < 0) throw ruleError(style, `${key} must be a non-negative number.`)
 }
 
-function checkAllowedValue(value: unknown, key: string, allowed: readonly string[], style: RuleStyle): void {
+function checkAllowedValue(value: unknown, key: string, allowed: readonly string[], style: RuleStyle): asserts value is string {
   if (allowed.includes(value as string)) return
   throw ruleError(style, `${key} is invalid. Allowed values are: ${allowed.join(', ')}.`)
+}
+
+function checkOptionalString(value: unknown, key: string, style: RuleStyle): asserts value is string | undefined {
+  if (value !== undefined && typeof value !== 'string') throw ruleError(style, `${key} must be a string when set.`)
 }
 
 /** A string that is non-empty after trimming. */
@@ -1279,10 +1287,7 @@ function resolvePersonaServerSettings(
   env: NodeJS.ProcessEnv,
 ): PersonaServerSettings {
   for (const key of UNCHECKED_TOP_LEVEL_PATH_KEYS) {
-    const value = parsed[key]
-    if (value !== undefined && typeof value !== 'string') {
-      throw ruleError(PERSONA_RULE_STYLE, `${key} must be a string when set.`)
-    }
+    checkOptionalString(parsed[key], key, PERSONA_RULE_STYLE)
   }
   const input = parsed as Partial<PersonaConfigInput>
   const withDefaults = applyServerDefaults(input, configDir, resolveDefaultCronTablePath(configDir, home, env))
@@ -1331,6 +1336,8 @@ function validatePersonaServerSettings(settings: PersonaServerSettings): void {
 interface InheritedPersonaSettings {
   claude_config_dir?: string
   stop_hook_bootstrap: boolean
+  append_system_prompt_file?: string
+  system_prompt_mode: string
   queued_ack_reaction: string
   ack_reaction: string
 }
@@ -1522,6 +1529,11 @@ function parsePersonaEntry(
   }
   const ownReactionNotices = raw['reaction_notices']
   if (ownReactionNotices !== undefined) checkBoolean(ownReactionNotices, 'reaction_notices', style)
+  const ownPromptFile = raw['append_system_prompt_file']
+  checkOptionalString(ownPromptFile, 'append_system_prompt_file', style)
+  const promptFile = ownPromptFile === undefined ? inherited.append_system_prompt_file : resolve(expandTildeWith(ownPromptFile, home))
+  const ownPromptMode = raw['system_prompt_mode']
+  if (ownPromptMode !== undefined) checkAllowedValue(ownPromptMode, 'system_prompt_mode', ALLOWED_SYSTEM_PROMPT_MODES, style)
   const ownQueuedReaction = parsePersonaReaction(raw['queued_ack_reaction'], 'queued_ack_reaction', style)
   const ownAckReaction = parsePersonaReaction(raw['ack_reaction'], 'ack_reaction', style)
   const channels = parseChannels((raw['channels'] as Record<string, unknown>[] | undefined) ?? [], style)
@@ -1544,9 +1556,13 @@ function parsePersonaEntry(
     ...(model !== undefined ? { model } : {}),
     ...(effort !== undefined ? { effort: effort as EffortLevel } : {}),
     reaction_notices: (ownReactionNotices as boolean | undefined) ?? true,
+    ...(promptFile !== undefined ? { append_system_prompt_file: promptFile } : {}),
+    system_prompt_mode: ownPromptMode ?? inherited.system_prompt_mode,
     queued_ack_reaction: ownQueuedReaction ?? inherited.queued_ack_reaction,
     ack_reaction: ownAckReaction ?? inherited.ack_reaction,
     own_settings: {
+      append_system_prompt_file: ownPromptFile !== undefined,
+      system_prompt_mode: ownPromptMode !== undefined,
       queued_ack_reaction: ownQueuedReaction !== undefined,
       ack_reaction: ownAckReaction !== undefined,
     },
@@ -1841,10 +1857,9 @@ export interface ResolvePersonaConfigOptions {
  *   4. `personas` present and an array (it may be empty);
  * 5. server-wide settings defaulted and validated, including `channel_mode`;
  *   6. each persona entry in array order, by the rules of the channel mode
- *      this configuration's own switch picks (see `parsePersonaEntry`;
- * to), inheriting the resolved top-level
- *      `claude_config_dir`, `stop_hook_bootstrap` and acknowledgement reactions;
- *      reaction_notices precedes queued and delivered reaction validation,
+ *      this configuration's own switch picks (see `parsePersonaEntry`),
+ *      inheriting the resolved directory, reminder, prompt and reaction settings;
+ *      reaction_notices precedes prompt file, mode, queued and delivered reaction validation,
  *      then channel content checks and finally agent refusal classification;
  * 7. the cross-persona name/key rule (see
  *      `checkUniqueNamesAndKeys`): no name or key equal to another persona's
@@ -1902,6 +1917,8 @@ export function resolvePersonaConfig(
   const inherited: InheritedPersonaSettings = {
     claude_config_dir: settings.claude_config_dir,
     stop_hook_bootstrap: settings.stop_hook_bootstrap,
+    append_system_prompt_file: settings.append_system_prompt_file,
+    system_prompt_mode: settings.system_prompt_mode,
     queued_ack_reaction: settings.queued_ack_reaction,
     ack_reaction: settings.ack_reaction,
   }
@@ -2312,8 +2329,12 @@ export function configFileReadFailureMessage(configPath: string, code: string | 
 const SAFE_ERRNO_CODE_RE = /^E[A-Z0-9]+$/
 
 /** The `code` of an errno-style error when it is a safe errno identifier. */
-function readErrnoCode(err: unknown): string | undefined {
+export function readErrnoCode(err: unknown): string | undefined {
   if (typeof err !== 'object' || err === null) return undefined
-  const code = (err as { code?: unknown }).code
-  return typeof code === 'string' && SAFE_ERRNO_CODE_RE.test(code) ? code : undefined
+  try {
+    const code = (err as { code?: unknown }).code
+    return typeof code === 'string' && SAFE_ERRNO_CODE_RE.test(code) ? code : undefined
+  } catch {
+    return undefined // A throwing getter supplies no safe code.
+  }
 }

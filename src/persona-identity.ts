@@ -23,7 +23,7 @@
 
 import { createHash } from 'node:crypto'
 import { homedir } from 'node:os'
-import { resolve } from 'node:path'
+import { join, resolve } from 'node:path'
 
 // ---------------------------------------------------------------------------
 // Persona key constants
@@ -190,6 +190,12 @@ export function resolvePersonaTarget<P extends { name: string; key: string }>(
 // ---------------------------------------------------------------------------
 // Derived identifiers
 // ---------------------------------------------------------------------------
+
+/** Stable across launches, including for keys with a full-length hashed stem. */
+export function personaSystemPromptPath(stateDir: string, key: string): string {
+  if (typeof key !== 'string' || !PERSONA_KEY_RE.test(key)) throw new Error('Invalid persona key for system prompt')
+  return join(stateDir, `bot-system-prompt.${key}.md`)
+}
 
 /** agent-director `instance_id` for a persona key: `cscb_<key>`. */
 export function personaInstanceId(key: string): string {
