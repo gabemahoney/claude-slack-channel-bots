@@ -286,6 +286,7 @@ import {
   DEV_PLACEHOLDER_VERSION,
 } from './test-helpers/agent-director-versions.ts'
 import { CLEAR_LATCH_TERMS, clearLatchTermsIn } from './test-helpers/clear-latch-terms.ts'
+import { abandonMessageTermsIn } from './test-helpers/abandon-message-terms.ts'
 import {
   CONFLICT_CASE_ROWS,
   cscbOwnLineForbiddenIn,
@@ -769,8 +770,9 @@ function notConnectedVariants(): readonly (readonly [label: string, notice: NotC
   ]
 }
 
+const LEGACY_HOLD_KINDS = ['receipt-undecided', 'required-transcript-failure', 'unknown-outcome'] as const
 describe('b.r6d C5/T3 covered notice identity', () => {
-  test.each(['receipt-undecided', 'unknown-outcome'] as const)('b.sj1 legacy hold %s pins Head identity and recovery guide without a command', kind => {
+  test.each([...LEGACY_HOLD_KINDS])('b.sj1 legacy hold %s pins Head identity and recovery guide without a command', kind => {
     const ts = '1797000043.173039'
     const text = buildCoveredDeliveryBlockedNotice(PERSONA, ts, kind)
     expect(text).toContain(ts)
@@ -779,11 +781,14 @@ describe('b.r6d C5/T3 covered notice identity', () => {
     if (kind === 'receipt-undecided') {
       expect(text).toBe(`:warning: Delivery to persona ${renderPersonaRef(PERSONA.name, KEY)} is blocked by unresolved legacy input at Slack ts ${ts}. CSCB has kept the queued message and will check it again. See the held-legacy entry in docs/troubleshooting.md for recovery. ${CONFLICT_NOTICE_HUMAN_ONLY_LINE}`)
       expect(text).not.toContain('will not resend')
+    } else if (kind === 'required-transcript-failure') {
+      expect(text).toBe(`:warning: Delivery to persona ${renderPersonaRef(PERSONA.name, KEY)} is blocked by unresolved legacy input at Slack ts ${ts}. CSCB has kept the queued message. A required transcript is missing, unreadable or malformed. CSCB will keep checking, but without a valid read or a full receipt this hold will not clear on its own. Check the bot terminal and resolve any leftover draft. If this head is still stuck, follow the held-legacy entry in docs/troubleshooting.md for recovery. ${CONFLICT_NOTICE_HUMAN_ONLY_LINE}`)
     } else {
       expect(text).toBe(`:warning: Delivery to persona ${renderPersonaRef(PERSONA.name, KEY)} is blocked by unresolved legacy input at Slack ts ${ts}. CSCB has kept the queued message and will not resend it automatically. The operator must check the bot terminal and any leftover draft. See the held-legacy entry in docs/troubleshooting.md for recovery. ${CONFLICT_NOTICE_HUMAN_ONLY_LINE}`)
     }
     expect(text).toMatch(HUMAN_ONLY_SENTENCE)
-    expect(text).not.toMatch(/abandon[-_ ]?message|clear[-_ ]?latch/i)
+    expect(clearLatchTermsIn(text)).toEqual([])
+    expect(abandonMessageTermsIn(text)).toEqual([])
     assertNoLeak(text)
   })
   test.each([buildCoveredRestartNotice, buildCoveredDeliveryBlockedNotice, buildCoveredRecoveryUnconfirmedNotice])('%s uses configured rendered identity and key-only fallback', builder => {
@@ -1290,7 +1295,7 @@ const NOTICE_CATALOGUE: readonly NoticeEntry[] = Object.freeze([
     entry('common', builder.name, 'quoted control-character name', () => builder({ key: KEY, name: 'Alpha "quoted"\nname' })),
   ]),
   ...[PERSONA, { key: KEY }, { key: KEY, name: 'Alpha "quoted"\nname' }].flatMap((persona, index) =>
-    (['receipt-undecided', 'unknown-outcome'] as const).map(kind =>
+    LEGACY_HOLD_KINDS.map(kind =>
       entry('common', buildCoveredDeliveryBlockedNotice.name, `legacy hold ${kind} persona ${index}`,
         () => buildCoveredDeliveryBlockedNotice(persona, '1797000043.173039', kind)))),
   ...deliveryEntries(),

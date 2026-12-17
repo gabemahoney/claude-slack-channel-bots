@@ -14,6 +14,7 @@ import type { CoveredReconnectRun, DeliveryRowBinding, DeliveryRowObservation } 
 import { COVERED_RECONNECT_RECONCILE_MS, NOT_NOW_RETRY_MS } from './delivery-constants.ts'
 import { meetsAdFeatureVersion } from './ad-version-gate.ts'
 import { personaInstanceId, renderPersonaRef } from './persona-identity.ts'
+import { ABANDON_MESSAGE_COMMAND } from './abandon-message.ts'
 import { isLegacyInputCustodyReason, unresolvedInputBlocks } from './ad-input-custody.ts'
 import { OwnRowSettleCancelled } from './own-row-settle.ts'
 import { parseLaunchStart } from './pending-row.ts'
@@ -56,15 +57,20 @@ export function buildCoveredRecoveryUnconfirmedNotice(persona: { key: string; na
   const ref = persona.name === undefined ? `persona=${persona.key}` : renderPersonaRef(persona.name, persona.key)
   return `:warning: Recovery for persona ${ref} is unconfirmed. CSCB has stopped automatic reconnect attempts for this conversation. Queued messages keep their delivery status. Check server.log before restarting the persona.`
 }
-export type CoveredLegacyHoldKind = 'receipt-undecided' | 'unknown-outcome'
+export type CoveredLegacyHoldKind = 'receipt-undecided' | 'required-transcript-failure' | 'unknown-outcome'
 export function buildCoveredDeliveryBlockedNotice(persona: { key: string; name?: string }, legacyTs?: string, legacyHoldKind: CoveredLegacyHoldKind = 'unknown-outcome'): string {
   const ref = persona.name === undefined ? `persona=${persona.key}` : renderPersonaRef(persona.name, persona.key)
-  if (legacyTs && legacyHoldKind === 'receipt-undecided') return `:warning: Delivery to persona ${ref} is blocked by unresolved legacy input at Slack ts ${legacyTs}. CSCB has kept the queued message and will check it again. See the held-legacy entry in docs/troubleshooting.md for recovery. ${CONFLICT_NOTICE_HUMAN_ONLY_LINE}`
-  if (legacyTs) return `:warning: Delivery to persona ${ref} is blocked by unresolved legacy input at Slack ts ${legacyTs}. CSCB has kept the queued message and will not resend it automatically. The operator must check the bot terminal and any leftover draft. See the held-legacy entry in docs/troubleshooting.md for recovery. ${CONFLICT_NOTICE_HUMAN_ONLY_LINE}`
-  return `:warning: Delivery to persona ${ref} is blocked or its hand-over is unconfirmed. CSCB has kept the queued message and will not resend it automatically. Check server.log before recovering the persona.`
+  if (!legacyTs) return `:warning: Delivery to persona ${ref} is blocked or its hand-over is unconfirmed. CSCB has kept the queued message and will not resend it automatically. Check server.log before recovering the persona.`
+  const lead = `:warning: Delivery to persona ${ref} is blocked by unresolved legacy input at Slack ts ${legacyTs}. CSCB has kept the queued message`
+  const recovery = `the held-legacy entry in docs/troubleshooting.md for recovery. ${CONFLICT_NOTICE_HUMAN_ONLY_LINE}`
+  if (legacyHoldKind === 'required-transcript-failure') return `${lead}. A required transcript is missing, unreadable or malformed. CSCB will keep checking, but without a valid read or a full receipt this hold will not clear on its own. Check the bot terminal and resolve any leftover draft. If this head is still stuck, follow ${recovery}`
+  if (legacyHoldKind === 'receipt-undecided') return `${lead} and will check it again. See ${recovery}`
+  return `${lead} and will not resend it automatically. The operator must check the bot terminal and any leftover draft. See ${recovery}`
 }
-export function buildCoveredLegacyHeldLog(item: QueueItem): string {
-  return `unresolved legacy input: covered delivery held for operator review seq=${item.accepted.seq} ts=${item.accepted.ts}`
+export function buildCoveredLegacyHeldLog(item: QueueItem, kind?: CoveredLegacyHoldKind): string {
+  const head = `seq=${item.accepted.seq} ts=${item.accepted.ts}`
+  if (kind === 'required-transcript-failure') return `unresolved legacy input: ${head} required transcript missing, unreadable or malformed. Without a valid read or full receipt, this hold will not clear on its own. Check the bot terminal, resolve any draft, then run ${ABANDON_MESSAGE_COMMAND} for this head.`
+  return `unresolved legacy input: covered delivery held for operator review ${head}`
 }
 export function buildCoveredLegacyBranchLog(input: {
   key: string; seq: number; ts: string; branch: string; candidates?: readonly ReceiptCandidateObservation[]
@@ -310,20 +316,28 @@ export function createCoveredDelivery(deps: {
     // complete required references/files. Gone or provably pre-send history
     // cannot veto it. Every undecided check can try the read again.
     if (observation?.receipt) return { held: false, receipt: observation.receipt, checked: true }
-    return { held: !observation?.complete, checked: true, holdKind: 'receipt-undecided',
+    const failedTranscript = !observation?.complete && observation?.candidates?.some(candidate =>
+      candidate.required && (candidate.basis === 'current' || candidate.basis === 'recorded-send') &&
+      candidate.reasons.some(reason => reason === 'missing' || reason === 'io' || reason === 'malformed'))
+    return { held: !observation?.complete, checked: true, holdKind: failedTranscript ? 'required-transcript-failure' : 'receipt-undecided',
       branch: observation ? 'receipt-incomplete' : 'receipt-unavailable', candidates: observation?.candidates }
   }
   function holdLegacy(input: CoveredLegacyObservation, kind: CoveredLegacyHoldKind = 'unknown-outcome', branch = 'unknown-outcome', candidates?: readonly ReceiptCandidateObservation[]): CoveredDeliveryAction {
     checkDeliveryCurrent(input)
-    const seen = state(input.key).legacy, id = queueItemId(input.item)
-    const branches = state(input.key).legacyBranches, branchId = id + '/' + branch
-    if (!branches.has(branchId)) {
+    const { legacy: seen, legacyBranches: branches } = state(input.key)
+    const id = queueItemId(input.item), branchId = id + '/' + branch
+    // An unfinished line can become malformed within the same receipt-incomplete
+    // branch. Refresh both the diagnostic and the operator warning once.
+    const failureId = id + '/required-transcript-failure'
+    const firstFailure = kind === 'required-transcript-failure' && !branches.has(failureId)
+    if (firstFailure) branches.add(failureId)
+    if (firstFailure || !branches.has(branchId)) {
       branches.add(branchId)
       deps.info?.(input.key, buildCoveredLegacyBranchLog({ key: input.key, seq: input.item.accepted.seq, ts: input.item.accepted.ts, branch, candidates }))
     }
-    if (!seen.has(id)) {
+    if (firstFailure || !seen.has(id)) {
       seen.add(id)
-      const reason = buildCoveredLegacyHeldLog(input.item)
+      const reason = buildCoveredLegacyHeldLog(input.item, kind)
       deps.log(input.key, reason)
       deps.notify?.(input.key, reason, input.item.accepted.ts, input.item.accepted.seq, kind)
     }
@@ -346,7 +360,14 @@ export function createCoveredDelivery(deps: {
     const refused = new Set(item.records.flatMap(r => r.kind === 'refused' ? [r.attempt] : []))
     const delivered = new Set(item.records.flatMap(r => r.kind === 'delivered' ? [r.part] : []))
     const legacy = item.records.some(r => r.kind === 'sent' && !refused.has(r.attempt) && (!('part' in r) || !delivered.has(r.part)))
-    if (legacy && (!input.row || legacyDecision({ ...input, row: input.row, part: 1 }).held)) return false
+    if (legacy) {
+      if (!input.row) return false
+      // A stopped frontier has no dispatch part. Check the first undelivered
+      // part, as the engine does when reporting the legacy hold.
+      let part = 1
+      while (delivered.has(part)) part++
+      if (legacyDecision({ ...input, row: input.row, part }).held) return false
+    }
     const intent = item.records.find((r): r is SubmittedRecord => r.kind === 'submitted' && r.attempt === block.attempt)
     if (intent) notifyOnce(input, intent, block.reason)
     else {

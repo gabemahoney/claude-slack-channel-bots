@@ -174,11 +174,13 @@ A delivery head with no progress for 300 seconds gets a notice naming its Slack 
 
 ## Held legacy input
 
-A previous typed send is held only while its receipt cannot be decided or its outcome is unknown. For an undecided receipt, the notice says CSCB keeps the message and checks it again. Once Busy Send is running in a launch started after the typed send, CSCB keeps checking the undecided receipt. As soon as a check decides it, CSCB records delivery or resends once itself, without another restart or Operator action. A receipt can miss a late take-in by a previous bot process, so this recovery can still duplicate a message.
+A held typed send blocks later messages to the persona. Follow the notice for that message's Slack timestamp.
 
-Removed older history, or history proven to predate the send, does not itself block the decision. A missing or incomplete required conversation transcript keeps the receipt undecided; see the [debug log reference](../skills/debug-slack-channel-bots/SKILL.md#covered-delivery-is-held-or-unconfirmed) for `covered-legacy-held` branches, candidate reasons and recovery.
+- If the notice says CSCB will check again and gives no transcript warning, the receipt can still resolve automatically. Once Busy Send runs in a launch started after the send, CSCB rechecks the receipt and records delivery or resends once when the evidence is conclusive. A late take-in by the previous bot process can escape the check and cause a duplicate.
+- If a required transcript from the current session or recorded send is missing, unreadable or malformed, CSCB keeps checking but warns that the hold will not clear on its own without a valid read or a full receipt. Check the bot terminal and resolve any leftover draft. If the same head is still stuck, run [`abandon-message` for that head](../skills/debug-slack-channel-bots/SKILL.md#abandoning-a-stuck-head).
+- For an unknown outcome, including retained input-custody uncertainty, CSCB will not resend automatically. Check the terminal and resolve any draft before deciding whether to [stop local delivery](../skills/debug-slack-channel-bots/SKILL.md#abandoning-a-stuck-head). CSCB cannot check or clear the draft.
 
-Only an unknown outcome, including retained input-custody uncertainty, needs the Operator; its notice says CSCB will not resend automatically. Check the terminal and resolve any leftover draft first, then use `abandon-message` for the reviewed head if stopping local delivery is appropriate. Follow the [full procedure, command arguments and uncertain-answer checks](../skills/debug-slack-channel-bots/SKILL.md#abandoning-a-stuck-head); CSCB cannot check or clear the draft.
+Removed older history or history proven to predate the send cannot by itself block recovery. See the [debug log reference](../skills/debug-slack-channel-bots/SKILL.md#covered-delivery-is-held-or-unconfirmed) for `covered-legacy-held` reasons and when a notice can repeat.
 
 ---
 
