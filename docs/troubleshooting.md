@@ -178,10 +178,10 @@ For `relay-fallen-back`, a human follows [agent-director permission recovery](..
 A held typed send blocks later messages to the persona. Follow the notice for that message's Slack timestamp.
 
 - If the notice says CSCB will check again and gives no transcript warning, the receipt can still resolve automatically. Once Busy Send runs in a launch started after the send, CSCB rechecks the receipt and records delivery or resends once when the evidence is conclusive. A late take-in by the previous bot process can escape the check and cause a duplicate.
-- If a required transcript from the current session or recorded send is missing, unreadable or malformed, CSCB keeps checking but warns that the hold will not clear on its own without a valid read or a full receipt. Check the bot terminal and resolve any leftover draft. If the same head is still stuck, run [`abandon-message` for that head](../skills/debug-slack-channel-bots/SKILL.md#abandoning-a-stuck-head).
+- If a required transcript from the current session or recorded send is missing or unreadable, or has invalid JSONL within the send window, CSCB keeps checking but warns that the hold will not clear on its own without a valid read or a full receipt. Check the bot terminal and resolve any leftover draft. If the same head is still stuck, run [`abandon-message` for that head](../skills/debug-slack-channel-bots/SKILL.md#abandoning-a-stuck-head).
 - For an unknown outcome, including retained input-custody uncertainty, CSCB will not resend automatically. Check the terminal and resolve any draft before deciding whether to [stop local delivery](../skills/debug-slack-channel-bots/SKILL.md#abandoning-a-stuck-head). CSCB cannot check or clear the draft.
 
-Removed older history or history proven to predate the send cannot by itself block recovery. See the [debug log reference](../skills/debug-slack-channel-bots/SKILL.md#covered-delivery-is-held-or-unconfirmed) for `covered-legacy-held` reasons and when a notice can repeat.
+Removed older history, history proven to predate the send, or completed damaged lines entirely before the send window cannot by themselves block recovery. Damage inside or straddling that window still can. See the [debug log reference](../skills/debug-slack-channel-bots/SKILL.md#covered-delivery-is-held-or-unconfirmed) for `covered-legacy-held` reasons, the send window and when a notice can repeat.
 
 ---
 ## Server log rotation

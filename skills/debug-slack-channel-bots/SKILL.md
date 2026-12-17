@@ -2258,13 +2258,19 @@ a duplicate, but never authorizes a blind retype without those checks.
 
 ### Covered delivery is held or unconfirmed
 
-A notice saying recovery is unconfirmed means an uncertain resume could not be
-verified within one minute. The persona may already be connected and delivering;
+A notice saying recovery is unconfirmed means an actual resume call had an
+uncertain outcome that could not be verified within one minute. The persona may already be connected and delivering;
 CSCB stops automatic reconnect checks and further pause/resume attempts for that
 conversation. Keep the queue and check `server.log` before restarting the persona;
 later delivery-route results or another connection do not clear this stop.
 Submitted messages keep their original delivery identity and are never replayed
 merely because reconnect verification stopped.
+
+A local call-budget wait before resume leaves the accepted pause in place and
+retries automatically when the budget allows; it starts no one-minute
+verification window and raises no unconfirmed-recovery notice. A budget wait
+before the fresh replacement launch also keeps recovery pending. Keep the
+queue; these waits need no operator action.
 
 Read the persona's own capability with:
 
@@ -2333,7 +2339,7 @@ A held Typed send blocks later messages. Once CSCB observes a covered row, an in
 
 For the same session, `no-observed-later-launch` means CSCB lacks saved evidence of a launch after the send. Evidence comes from a full pending row or a successful CSCB resume call started after the send with the previously read row still matching. A restart preserves saved evidence, but a status timestamp or waiting/working state alone cannot supply it.
 
-Once Busy Send runs in that later launch, CSCB keeps checking the undecided receipt. A full match records delivery, and a complete read proving absence permits one automatic resend. A read can miss a late take-in by a previous process, so this recovery can still duplicate a message.
+Once Busy Send runs in that later launch, CSCB keeps checking the undecided receipt. A full match records delivery, and a complete read within the send window proving absence permits one automatic resend. A read can miss a late take-in by a previous process, so this recovery can still duplicate a message.
 
 For legacy receipt holds, `receipt-incomplete` means an observation exists but cannot prove absence; `receipt-unavailable` means there is no observation, such as when fixed text or the receipt adapter is unavailable. Both carry `incomplete=[...]`; it is `[]` when candidate detail is unavailable. Other branches omit this field.
 
@@ -2343,11 +2349,13 @@ Each entry lists an incomplete candidate, including ignored history when another
 |---|---|
 | `path`, `origins` | Exact transcript path and merged sources: `current` (AD's current path), `sent` (an unrefused recorded send for this item/part), `prior` (AD history). An empty path with `missing` means a required reference is absent; preserve the queue and investigate the missing AD/journal reference. |
 | `required`, `basis` | `current` and `recorded-send` are always required, even when also listed as history. `history-gone` and `history-before-send` are ignored for absence. `history-unknown` and `history-after-send` remain required because archive ordering is unknown or not proven before all relevant sends. |
-| `reasons` | One or more fixed tokens: `missing` (file/path component absent), `io` (stat/read/access failure, nonregular file or short read), `malformed` (invalid JSONL line), `unfinished` (unterminated final line). Both latter reasons may appear together. Check required paths for existence, read access and complete valid JSONL; preserve damaged files for investigation. |
+| `reasons` | One or more fixed tokens: `missing` (file/path component absent), `io` (stat/read/access failure, nonregular file or short read), `malformed` (a completed invalid JSONL line ending after the send window starts, including a line straddling that start), `unfinished` (unterminated final line). Both latter reasons may appear together. Check required paths for existence, read access and a complete valid read within the send window; preserve damaged files for investigation. |
+
+The send window starts at the position saved for the first unrefused send in its own transcript. In another transcript it starts at the end previously observed when that send was first checked, or at the beginning when no end was known. Completed damage entirely before the window cannot by itself hold this send. A line straddling its start, or an unfinished tail that may gain more bytes, still can.
 
 Existing history is `history-before-send` only when every AD archive entry for its exact path has a valid `recorded_at` bound ending at or before the earliest unrefused send for this item/part. Timestamp precision is conservative: an archive recorded in the send's own whole second remains ambiguous and required, as do absent or invalid bounds. Removed history supplies no cached receipt evidence; all existing history is still searched for a full positive receipt.
 
-**Required transcript warning.** With no full matching receipt, look for a `required: true` candidate whose `basis` is `current` or `recorded-send` and whose `reasons` include `missing`, `io` or `malformed`. A missing reference qualifies, as does `malformed` together with `unfinished`.
+**Required transcript warning.** With no full matching receipt, look for a `required: true` candidate whose `basis` is `current` or `recorded-send` and whose `reasons` include `missing`, `io` or `malformed`. A missing reference qualifies, as does `malformed` within the send window, alone or together with `unfinished`.
 
 An unfinished line alone, a history-only failure or `receipt-unavailable` gets the ordinary recheck notice.
 
@@ -6190,7 +6198,7 @@ grep -h -E 'persona-episodes: persona=ops_bot unclassified-error |unavailable-re
 | `[slack] health-check: persona=<key> has its tmux-unavailable outage raised with no retry timer — arming one` | The persona's *tmux unavailable* or *tmux server changed* notice still holds, a health check found it not running, still starting or disconnected, and nothing was retrying it (its earlier retries stopped: it wasn't up at a retry, its relaunch was declined, or the retry failed internally). The health check starts the retries; `[slack] unavailable-retry: persona=<key> armed (environment) — first retry in 30 s` follows. The health check itself still restarts and reconnects nothing. | Nothing; the retries take over. If the persona isn't up, the first retry stops with `the persona is not up; its bring-up owns it`: follow its class line (see [Persona diagnostic classes](#persona-diagnostic-classes)). For tmux itself, see **tmux isn't available** above and **It never clears** below. |
 | `[slack] Session relaunch refused for persona=<key> — not counted; its UNAVAILABLE retry timer owns the persona` | A relaunch was refused by agent-director. It doesn't count toward the restart limit; the retries above take over. | Nothing. |
 | `[slack] <step>: <call> refused for "<name>" (key=<key>): <error> — no spawn-failure notice; nothing more is called` | While the persona was being launched, agent-director refused a call (`<call>` names it, such as `spawn`, `resume`, `kill`, `delete`, `collision get` or `findMissing sweep`), or couldn't report the persona's state (`ErrJsonlMissing diagnosis get`: the read of the persona's old row before bringing it up fresh after a missing transcript). An `<error>` naming `ErrConfigMalformed` is agent-director refusing its config file (see **agent-director refuses its config file** above); one the server can't classify, such as an `ErrInternal`, a store agent-director can't open or `ErrSystemInstallDisappeared`, is covered under **agent-director returns an error the server can't classify** above. The launch stops there with no `Spawn failure:` notice, no `spawn-failed` entry and nothing counted; nothing is deleted, killed or launched after it. After `ErrJsonlMissing diagnosis get` there is also no `jsonl-diagnosis-inconclusive` entry and no uncertainty warning to the persona: nothing was diagnosed. The retries above take over. A reconnect that agent-director can't carry out right now logs its own line instead, `reconnectMcp: send-keys refused for <ref>: <error> — <CLASS>: transient; …` (see [A row that reads `working` while the instance sits idle](#a-row-that-reads-working-while-the-instance-sits-idle)): nothing is typed or counted, and the retries above take over the same way. A refused `findMissing sweep` on the restart path logs `escalate-dead: findMissing sweep refused for persona=<key>: <error> — …` (after its `escalate-dead:` line) or `reconnectSession: prompt row: findMissing sweep refused for persona=<key>: <error> — …`: the restart does nothing more this time (nothing is checked again, stopped or relaunched, and no notice is posted). After a `findMissing sweep` that succeeded, `<step>: post-sweep get refused for <persona>: <error> — …` means the server's follow-up read of the persona's own row failed (it comes after the sweep's `one get of each configured persona's own row` line, which shows that persona as `refused (<error>)`); the persona's launch or restart stops the same way. A `reconnectMcp: send-keys refused` line naming `ErrSpawnNotInteractive` and saying `dead session (row-not-interactive)` is not a refusal: the restart or the launch decides what happens to the persona next. | Nothing. If it keeps happening, see **It never clears** below. |
-| `[slack] reuseSpawnForPersona: reuse spawn refused for "<name>" (key=<key>): <error> — no spawn-failure notice; nothing more is called` | agent-director refused the spawn that brings the persona up fresh on its own instance id (after a resume that found no conversation, or a replacement's launch): it can't act right now, tmux isn't available, it refuses its config file, or an error the server can't classify (an `ErrInvalidFlags` after a version re-check that let the server run on ends `<error>` with `(after one immediate agent-director version re-check: <answer>)`). Nothing else is launched, killed or deleted, no `Spawn failure:` notice is posted and nothing is counted; the retries above take over. | Nothing. If it keeps happening, see **It never clears** below. |
+| `[slack] reuseSpawnForPersona: reuse spawn refused for "<name>" (key=<key>): <error> — no spawn-failure notice; nothing more is called` | A local call-budget wait before the launch emits no refusal line or follow-up check; recovery retries automatically without disabling reconnect. This line means agent-director refused the spawn that brings the persona up fresh on its own instance id (after a resume that found no conversation, or a replacement's launch): it can't act right now, tmux isn't available, it refuses its config file, or an error the server can't classify (an `ErrInvalidFlags` after a version re-check that let the server run on ends `<error>` with `(after one immediate agent-director version re-check: <answer>)`). Nothing else is launched, killed or deleted, no `Spawn failure:` notice is posted and nothing is counted; the retries above take over. | Nothing. If it keeps happening, see **It never clears** below. |
 | `[slack] spawnForPersona: collision get failed for "<name>" (key=<key>): <error> — nothing more is called`, `[slack] spawnForPersona: ErrJsonlMissing diagnosis get failed for "<name>" (key=<key>): <error> — nothing more is called` | Not expected: a read of the persona's row during a launch failed with an error the server neither refuses nor recognises. The launch stops there (after the `ErrJsonlMissing diagnosis get`, nothing is diagnosed or launched), with no `Spawn failure:` notice and no `spawn-failed` entry. | Report it as a bug, with the persona's lines. |
 | `[slack] unavailable-retry: persona=<key> retry <n> — rerunning its recovery` | Retry `<n>` runs: it reads the persona's state, then attempts recovery. Uncovered instances can reconnect; covered instances use conditional reconnect with the matching client and binary, or retain the persona-restart fallback. | Nothing. |
 | `[slack] unavailable-retry: persona=<key> retry <n> (pending-only) — reading its row` | Retry `<n>` runs after a launch, or while the instance is still starting: it only reads the persona's state (and, when it is still starting, makes one more logical row read with the [settle qualification](#a-persona-posts-a-held-launch-start-not-recorded-notice) to tell whether it is the persona's own launch), and types nothing and launches nothing. | Nothing. |
@@ -7262,7 +7270,7 @@ The binary meets the client's minimum and the Phase 1 floor but is below the Age
 For version 0.18.8 at /test/bin/agent-director, the exact startup message is:
 
 ```text
-agent-director version 0.18.8 is below CSCB's Agent Delivery floor: this CSCB release requires agent-director 0.19.0 or later for Agent Delivery. Binary at /test/bin/agent-director; found by the startup check. This CSCB release and agent-director 0.19.0 install together; see docs/migration.md, section "Upgrading to per-Bot Agent Delivery".
+agent-director version 0.18.8 is below CSCB's Agent Delivery floor: this CSCB release requires agent-director 0.19.0 or later for Agent Delivery. Binary at /test/bin/agent-director; found by the startup check. This CSCB release and agent-director 0.21.1 install together; see docs/migration.md, section "Upgrading to per-Bot Agent Delivery".
 ```
 
 Follow [Upgrading to per-Bot Agent Delivery](../../docs/migration.md#upgrading-to-per-bot-agent-delivery): this CSCB release and agent-director 0.21.1 install together, while the message's 0.19.0 is the minimum the server accepts. A host-check pass with a note does not admit server start. This skill changes no binary and starts no server after a refusal. For a runtime stop, see [Found while the server was running](#found-while-the-server-was-running).
@@ -7331,7 +7339,7 @@ entry, right after the binary path). The Agent Delivery entry retains this
 exact ending in both forms:
 
 ```text
-This CSCB release and agent-director 0.19.0 install together; see docs/migration.md, section "Upgrading to per-Bot Agent Delivery".
+This CSCB release and agent-director 0.21.1 install together; see docs/migration.md, section "Upgrading to per-Bot Agent Delivery".
 ```
 
 For `ad-below-agent-delivery-floor`, follow

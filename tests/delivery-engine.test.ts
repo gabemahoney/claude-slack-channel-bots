@@ -4631,7 +4631,7 @@ describe('b.cy9 legacy input at a covered Launch', () => {
 })
 
 describe('b.cy9 round 2 receipt decision at a covered Launch', () => {
-  async function fixture(rig: 'adapter' | 'engine', timing: 'next_step' | 'after_turn' = 'next_step', recordedPath = true, observe = true, text = `${LEGACY_RECEIPT_BODY_MARKER} M1`) {
+  async function fixture(rig: 'adapter' | 'engine', timing: 'next_step' | 'after_turn' = 'next_step', recordedPath = true, observe = true, text = `${LEGACY_RECEIPT_BODY_MARKER} M1`, beforeSend = '') {
     const notices: string[] = [], infos: string[] = [], calls = makeStubCallLog()
     const input = slackInput({ text })
     let engine: EngineHarness | undefined, adapter: BusyHarness | undefined, current = true, stopping: Promise<void> | undefined
@@ -4643,6 +4643,7 @@ describe('b.cy9 round 2 receipt decision at a covered Launch', () => {
     const row = engine?.p().row ?? adapter!.row
     const path = engine?.p().path ?? join(adapter!.root, 'legacy-session.jsonl')
     writeTranscript(path, endedTurn())
+    if (beforeSend) fs.appendFileSync(path, beforeSend)
     Object.assign(row, { busy_send: 'covered', session_id: 'legacy-session', jsonl_path: recordedPath ? path : '', transcript_status: 'present' })
     delete row.launch_started_at
     const accepted = engine ? await engine.queue.accept('alpha', input) : undefined
@@ -4695,6 +4696,93 @@ describe('b.cy9 round 2 receipt decision at a covered Launch', () => {
   function incompleteCandidates(line: string) {
     return JSON.parse(line.match(/ incomplete=(\[.*\]) branch=receipt-incomplete$/)![1]!)
   }
+
+  const preWindowDamage = `{${LEAK_SENTINEL} parser-private-detail α🙂\n{}\n`
+  const preWindowCut = `{"type":"assistant","uuid":"${LEAK_SENTINEL}","message":`
+  for (const rig of ['engine', 'adapter'] as const) for (const timing of ['next_step', 'after_turn'] as const) {
+    test.each(['P0', 'P1', 'P2', 'P3', 'P4'] as const)(`b.8ss ${rig} ${timing} %s keeps resend and receipt custody`, async variant => {
+      const prefix = variant === 'P1' || variant === 'P2' ? preWindowDamage : variant === 'P4' ? preWindowCut : ''
+      const h = await fixture(rig, timing, true, true, undefined, prefix)
+      if (variant === 'P3') fs.appendFileSync(h.path, preWindowDamage)
+      if (variant === 'P2' || variant === 'P4') appendTranscript(h.path, [{ ...promptEntry(h.item().fixed!.parts[0]), uuid: 'b8ss-own-receipt' }])
+      const ad = h.simulator()
+      if (variant === 'P3' || variant === 'P4') {
+        const next = await h.next()
+        for (let life = 0; life < 2; life++) {
+          await h.step()
+          const line = h.diagnostics().infos.filter(line => line.endsWith('branch=receipt-incomplete')).at(-1)!
+          expect(incompleteCandidates(line)).toContainEqual(expect.objectContaining({ path: h.path, required: true, reasons: ['malformed'] }))
+          expect(h.notices().at(-1)).toBe(buildCoveredDeliveryBlockedNotice({ key: 'alpha' }, h.item().accepted.ts, 'required-transcript-failure'))
+          expect(h.calls.sendKeysCalls).toEqual([])
+          expect(h.records().filter(r => r.kind === 'submitted' || r.kind === 'delivered')).toEqual([])
+          expect(h.queue().item('alpha', next)!.delivered).toBe(false)
+          fs.appendFileSync(h.path, '{}\n')
+          if (life === 0) await h.restart()
+        }
+        return
+      }
+      await h.step()
+      expect(h.calls.sendKeysCalls).toHaveLength(variant === 'P2' ? 0 : 1)
+      if (variant === 'P2') {
+        expect(h.item().records.filter(r => r.kind === 'delivered')).toMatchObject([{ receipt: { uuid: 'b8ss-own-receipt' } }])
+        expect(h.item().records.filter(r => r.kind === 'submitted')).toEqual([])
+      } else {
+        const intent = h.item().records.find(r => r.kind === 'submitted')!
+        expect(intent).toBeDefined()
+        // Restart with the intent already durable: reconcile its Pair, never
+        // mint another resend ID or return to legacy text/Enter.
+        await h.restart(); await h.step()
+        expect(h.item().records.filter(r => r.kind === 'submitted')).toEqual([intent])
+        expect(h.calls.sendKeysCalls).toHaveLength(1)
+        ad.release()
+        await h.clock.advance(DELIVERY_ROW_POLL_MS * 2); await h.step()
+        expect(h.item().delivered).toBe(true)
+        expect(h.item().records.filter(r => r.kind === 'delivered')).toHaveLength(1)
+        expect(h.calls.sendKeysCalls).toHaveLength(1)
+      }
+      expect(h.notices()).toEqual([])
+      expect(h.diagnostics().infos.filter(line => line.startsWith('covered-legacy-held:'))).toEqual([])
+      expect(h.calls.sendKeysCalls.every(call => call.confirmed_delivery === true && call.delivery_request_id && !call.key && !call.no_enter)).toBe(true)
+      assertNoLeak(h.diagnostics())
+    })
+  }
+
+  for (const caller of ['report', 'submission'] as const) test(`b.8ss ${caller} diagnostics omit pre-window damage while another candidate holds`, async () => {
+    const h = await fixture('adapter', 'next_step', true, true, undefined, preWindowDamage)
+    const history = join(h.adapter!.root, 'unfinished-history.jsonl')
+    fs.writeFileSync(history, '{"unfinished":')
+    h.row.prior_sessions = [priorSessionWithoutRecordedAt({ session_id: 'prior', jsonl_path: history })]
+    const { makeAdapter, infos, logs, notices } = await legacyReporter(h, 'incomplete')
+    const adapter = makeAdapter()
+    const invoke = async () => {
+      const input = { key: 'alpha', row: adShapedRow(h.row), item: h.item(), part: 1 }
+      if (caller === 'report') expect(adapter.reportLegacyHold(input)).toBe(true)
+      else expect(await adapter.step({ ...input, row: { ...input.row, session_id: 'different-session' },
+        readRow: async () => adShapedRow(h.row), ready: () => true, client: async () => h.adapter!.client,
+        call: (_verb, run) => run(h.adapter!.client), delivered: () => { throw Error('unexpected legacy delivery') },
+      })).toBe('blocked')
+    }
+    await invoke()
+    expect(incompleteCandidates(infos.at(-1)!)).toEqual([
+      { path: history, origins: ['prior'], required: true, basis: 'history-unknown', reasons: ['unfinished'] },
+    ])
+    expect(notices).toEqual([buildCoveredDeliveryBlockedNotice({ key: 'alpha' }, h.item().accepted.ts, 'receipt-undecided')])
+    await invoke()
+    expect(infos).toHaveLength(1); expect(logs).toHaveLength(1); expect(notices).toHaveLength(1)
+    // New in-window damage still upgrades this same branch once.
+    fs.appendFileSync(h.path, preWindowDamage)
+    await invoke()
+    expect(incompleteCandidates(infos.at(-1)!)).toEqual([
+      { path: h.path, origins: ['current', 'sent'], required: true, basis: 'current', reasons: ['malformed'] },
+      { path: history, origins: ['prior'], required: true, basis: 'history-unknown', reasons: ['unfinished'] },
+    ])
+    expectTranscriptWarning(notices.at(-1)!, logs.at(-1)!, h.item().accepted.ts)
+    await invoke()
+    expect(infos).toHaveLength(2); expect(logs).toHaveLength(2); expect(notices).toHaveLength(2)
+    expect(h.calls.sendKeysCalls).toEqual([])
+    assertNoLeak({ infos, logs, notices })
+    expect(inspect({ infos, logs, notices }, { depth: null })).not.toContain('parser-private-detail')
+  })
 
   test.each(['first check', 'unfinished', 'no later launch'] as const)(
     'engine b.ebb: malformed resumed line warns once per life (previous state: %s)', async previous => {
@@ -5310,7 +5398,9 @@ describe('b.cy9 round 2 receipt decision at a covered Launch', () => {
       if (pathKind === 'recorded') await h.queue().append('alpha', sentRecord(h.seq, 2, 'text', { at: 0, session_id: h.row.session_id, transcript_path: secondary, transcript_size: 0 }))
       if ((mode === 'missing' || mode === 'io') && fs.existsSync(secondary)) fs.unlinkSync(secondary)
       if (mode === 'io') fs.mkdirSync(secondary)
-      if (mode === 'malformed') fs.writeFileSync(secondary, '{broken\n')
+      // Keep damage inside the first send's window on the current path;
+      // replacing its longer prefix with a short broken line would predate it.
+      if (mode === 'malformed') fs.appendFileSync(secondary, '{broken\n')
       if (mode === 'unfinished') fs.writeFileSync(secondary, '{"unfinished":')
       if (mode === 'complete') writeTranscript(secondary, endedTurn())
       await h.step()
@@ -5394,9 +5484,12 @@ describe('b.cy9 round 2 receipt decision at a covered Launch', () => {
 
 
 describe('b.ebb multipart legacy reporting after recovery', () => {
-  async function multipartHold(part: number, blocked: boolean) {
+  async function multipartHold(part: number, blocked: boolean, beforeSend = '', timing: 'next_step' | 'after_turn' = 'next_step') {
     const callbacks: { key: string; reason: string; ts?: string; seq?: number; kind?: CoveredLegacyHoldKind }[] = []
+    const calls = makeStubCallLog()
+    const script: StubClientOptions = { ...calls, getFn: () => adShapedRow(h.p().row) }
     const h = await harness({
+      ...(beforeSend ? { clientFor: async () => makeStubClient(script), busySendTiming: () => timing } : {}),
       onCoveredBlocked: (key, reason, ts, seq, kind) => callbacks.push({ key, reason, ts, seq, kind }),
     })
     legacyDiagnosticAudits.push(() => auditLegacyDiagnostics({ callbacks, errors: h.errors }))
@@ -5415,6 +5508,7 @@ describe('b.ebb multipart legacy reporting after recovery', () => {
     }
     const recorded = join(h.root, 'outstanding-part.jsonl')
     writeTranscript(recorded, endedTurn())
+    if (beforeSend) fs.appendFileSync(recorded, beforeSend)
     await h.queue.append('alpha', sentRecord(seq, part, 'text', {
       part, at: 2, session_id: row.session_id, transcript_path: recorded, transcript_size: statSync(recorded).size,
     }))
@@ -5422,8 +5516,27 @@ describe('b.ebb multipart legacy reporting after recovery', () => {
       instance_id: row.instance_id, row_started_at: row.started_at, session_id: row.session_id })
     if (blocked) await h.queue.append('alpha', { v: 1, kind: 'submission-blocked', seq, attempt: part + 1, at: 4,
       reason: 'damaged-submission: pair unknown; automatic resend forbidden' })
-    return { h, callbacks, recorded, seq, ts }
+    return { h, callbacks, recorded, seq, ts, calls, script }
   }
+
+  test.each(['next_step', 'after_turn'] as const)('b.8ss multipart %s releases only the outstanding part after old damage', async timing => {
+    const { h, callbacks, seq, calls, script } = await multipartHold(2, false, '{old broken α🙂\n{}\n', timing)
+    const next = (await h.accept('multipart successor')).accepted.seq
+    const ad = makeCoveredAdSim({ row: () => h.p().row, now: h.clock.now })
+    script.sendKeysFn = ad.sendKeysFn; script.getDeliveryFn = ad.getDeliveryFn
+    await h.tick()
+    expect(h.records().filter(r => r.kind === 'submitted').map(r => [r.seq, r.part])).toEqual([[seq, 2], [next, 1]])
+    expect(h.records().filter(r => r.kind === 'delivered').map(r => [r.seq, r.part])).toEqual([[seq, 1]])
+    expect(calls.sendKeysCalls).toHaveLength(2)
+    await h.restartServer(); await h.tick()
+    expect(calls.sendKeysCalls).toHaveLength(2)
+    if (timing === 'after_turn') ad.turnEnd(); else ad.boundary()
+    await h.advance(DELIVERY_ROW_POLL_MS * 2)
+    expect(h.records().filter(r => r.kind === 'delivered').map(r => [r.seq, r.part])).toEqual([[seq, 1], [seq, 2], [next, 1]])
+    expect(h.queue.openCount('alpha')).toBe(0)
+    expect(calls.sendKeysCalls).toHaveLength(2)
+    expect(callbacks).toEqual([]); expect(h.errors).toEqual([])
+  })
 
   for (const initial of ['malformed', 'unfinished'] as const) test.each([[2, true], [1, true], [2, false]] as const)(
     `${initial} part %i with durable block=%p reports only the current legacy hold`, async (part, blocked) => {

@@ -317,6 +317,16 @@ async function settled(p: Promise<unknown>): Promise<boolean> {
   return done
 }
 
+/** Bound launch-probe gates and cleanup by continuation turns, without a real timer. */
+async function launchProbeStep<T>(promise: Promise<T>, stage: string): Promise<T> {
+  let result: { value: T } | { error: unknown } | undefined
+  promise.then(value => { result = { value } }, error => { result = { error } })
+  for (let batch = 0; batch < 1_000 && result === undefined; batch++) await flush()
+  if (result === undefined) throw new Error(`launch probe did not settle: ${stage}`)
+  if ('error' in result) throw result.error
+  return result.value
+}
+
 /** Poll in 1 ms steps (2 s cap) until `cond` holds: only for the restart module's real timer. */
 async function until(cond: () => boolean): Promise<void> {
   for (let waited = 0; !cond(); waited++) {
@@ -5355,5 +5365,128 @@ describe('persona teardown serialization', () => {
       expect(r.h.clock.pendingCount()).toBe(0)
       assertNoLeak({ lines: r.h.lines, teardown: r.f.lines })
     })
+  })
+})
+
+describe('b.ckq: teardown drains overlapping covered launches', () => {
+  const cases = (['adapter-first', 'launch-first'] as const).flatMap(entry =>
+    (['reuse-first', 'plain-first'] as const).flatMap(order =>
+      (['removal', 'destructive'] as const).map(change => ({ entry, order, change }))))
+
+  test.each(cases)('$entry, $order, $change: no kill until both launches settle', async ({ entry, order, change }) => {
+    const sm = await import('../src/session-manager.ts')
+    const server = await import('../src/server.ts')
+    const { createDeliveryLifecycle } = await import('../src/delivery-lifecycle.ts')
+    const { heldStep } = await import('./test-helpers/durable-io.ts')
+    const { cannedSpawnResult, errJsonlNeverWritten } = await import('./test-helpers/agent-director-stub.ts')
+    const { COVERED_AD_VERSION } = await import('./test-helpers/agent-director-versions.ts')
+    const { personaRow } = await import('./test-helpers/recovery-harness.ts')
+    const h = makeRecoveryHarness({ sessionRestartDelay: 0, healthCheckInterval: 0, harnessNow: true, resumeEnabled: false })
+    const [key, peer] = h.keys as [string, string]
+    const persona = personaOf(h, key)
+    const life = createDeliveryLifecycle({ clock: h.clock })
+    const row = personaRow(h, key, { state: 'ended', busy_send: 'covered', session_id: 'covered-launch', transcript_status: 'never_written' })
+    const plain = heldStep(), reuse = heldStep(), plainEntered = heldStep(), reuseEntered = heldStep()
+    const resume = heldStep(), resumeEntered = heldStep(), waitEntered = heldStep()
+    const inFlightAtKill: boolean[] = []
+    const pending: Promise<unknown>[] = []
+    let first: Promise<unknown> | undefined, reconnect: Promise<unknown> | undefined
+    let plainDone = false, teardownDone = false
+    life.requestCoveredReconnect(key, 'route', row.session_id)
+    server._setDeliveryLifecycle(life)
+    sm.setDeliveryPersonaLookup(k => personaOf(h, k), () => h.config)
+    h.controller.arm(peer, { kind: UNAVAILABLE_RETRY_CAUSE_UNAVAILABLE })
+    const peerDue = h.controller.view(peer)!.dueAt
+    h.script({ binaryVersion: COVERED_AD_VERSION, getFn: () => row,
+      statusFn: () => cannedStatusResult({ state: row.state }),
+      resumeFn: async () => {
+        resumeEntered.release()
+        await resume.promise
+        throw errJsonlNeverWritten()
+      },
+      spawnFn: async params => {
+        if (params.reuse_finished) { reuseEntered.release(); await reuse.promise }
+        else { plainEntered.release(); await plain.promise }
+        return cannedSpawnResult(row.instance_id)
+      },
+    })
+    const launchPlain = () => {
+      first = sm.spawnForPersona(persona, h.config, true).then(value => { plainDone = true; return value })
+      pending.push(first)
+    }
+    try {
+      if (entry === 'adapter-first') {
+        reconnect = server._buildReconnectSessionAdapter(k => personaOf(h, k))(key)
+        pending.push(reconnect)
+        await launchProbeStep(resumeEntered.promise, 'adapter resume entered')
+        expect(sm.isLaunchInFlight(key)).toBe(false)
+        launchPlain()
+        await launchProbeStep(plainEntered.promise, 'plain launch entered')
+      } else {
+        // Lower-level order: the production adapter itself defers when L is already registered.
+        launchPlain()
+        await launchProbeStep(plainEntered.promise, 'plain launch entered')
+        reconnect = sm.reconnectMcpWithCause(key, latchRowStateRead('ended'))
+        pending.push(reconnect)
+        await launchProbeStep(resumeEntered.promise, 'direct reconnect resume entered')
+      }
+      resume.release()
+      await launchProbeStep(reuseEntered.promise, 'reuse launch entered')
+      const deps = h.teardownDeps()
+      const f = makeFixture({ overrides: { ...deps,
+        stopDelivery: k => life.forget(k),
+        whenLaunchSettled: k => {
+          const waiting = deps.whenLaunchSettled(k)
+          waitEntered.release()
+          return waiting
+        },
+        killInstance: k => {
+          inFlightAtKill.push(sm.isLaunchInFlight(k))
+          return deps.killInstance(k)
+        },
+      } })
+      if (change === 'removal') h.remove(key)
+      else f.applied.push(persona) // The old half retains its applied key until teardown finishes.
+      const teardown = f.lifecycle.teardown(persona).then(() => { teardownDone = true })
+      pending.push(teardown)
+      await launchProbeStep(waitEntered.promise, 'teardown launch barrier entered')
+      expect(h.stub.calls.killCalls).toHaveLength(0)
+      await launchProbeStep(sm.whenLaunchSettled(peer), 'unrelated persona barrier')
+
+      if (order === 'reuse-first') {
+        reuse.release()
+        await launchProbeStep(reconnect!, 'reconnect settled first')
+        expect(plainDone).toBe(false)
+      } else {
+        plain.release()
+        await launchProbeStep(first!, 'plain launch settled first')
+      }
+      for (let batch = 0; batch < 5; batch++) await flush()
+      expect(sm.isLaunchInFlight(key)).toBe(true)
+      expect(h.stub.calls.killCalls).toHaveLength(0)
+      expect(teardownDone).toBe(false)
+
+      plain.release(); reuse.release()
+      await launchProbeStep(Promise.all(pending), 'launches and teardown complete')
+      expect(plainDone).toBe(true)
+      expect(sm.isLaunchInFlight(key)).toBe(false)
+      expect(inFlightAtKill).toEqual([false])
+      expect(h.stub.calls.killCalls).toHaveLength(1)
+      expect(h.stub.calls.spawnCalls.map(params => params.reuse_finished === true)).toEqual([false, true])
+      expect(h.controller.isArmed(key)).toBe(false)
+      expect(h.controller.view(peer)!.dueAt).toBe(peerDue)
+      expect(h.controller.armedKeys()).toEqual([peer])
+    } finally {
+      resume.release(); plain.release(); reuse.release()
+      try {
+        await launchProbeStep(Promise.allSettled(pending), 'cleanup of launched operations')
+        await launchProbeStep(life.stop(), 'delivery lifecycle stop')
+        assertNoLeak(h.captured())
+      } finally {
+        server._setDeliveryLifecycle(undefined)
+        sm.clearNotConnectedEpisodes()
+        h.cleanup()
+      }
+    }
   })
 })
