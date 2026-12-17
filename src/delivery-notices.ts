@@ -5,14 +5,15 @@ import type { PersonaStatusListener } from './persona-connections.ts'
 import { AD_ERROR_CLASSES, type DeliveryStallErrorClass } from './ad-error-class.ts'
 import { buildMessageAbandonedLine } from './persona-diagnostics.ts'
 import { correctPostedNotice, type OriginalConversationPoster, type NoticeCorrectionOutcome } from './notice-correction.ts'
-import type { DeliveryEngineEvent, DeliveryReason, DeliveryStatus, DeliveryStallDetail } from './delivery-engine.ts'
+import type { DeliveryEngineEvent, DeliveryReason, DeliveryStatus, DeliveryStallDetail, CoveredDeliveryStatus } from './delivery-engine.ts'
 import type { PersonaEpisodes } from './persona-episodes.ts'
 import { buildAdInputOutcomeLine, buildAdDeliveryRefusalLine } from './ad-input-notices.ts'
 import { CONFLICT_NOTICE_HUMAN_ONLY_LINE } from './conflict-latch.ts'
 import { DELIVERY_ROW_POLL_MS, DELIVERY_STUCK_AFTER_MS } from './delivery-constants.ts'
 import { escapeSlackControlCharacters } from './slack-text-escape.ts'
 import { redactSlackLogText } from './slack-log-redaction.ts'
-import { renderPersonaRef } from './persona-identity.ts'
+import { personaKey, renderPersonaRef } from './persona-identity.ts'
+import { runOutsideAttempts } from './unavailable-retry.ts'
 import { MESSAGE_NOT_SAVED, MESSAGE_RECEIVED, MESSAGE_DELIVERED, MESSAGE_RETYPED, MESSAGE_NOT_TAKEN_IN, MESSAGE_PARTIAL_RECEIPT, DELIVERY_STUCK, QUEUE_RECORD_UNREADABLE, QUEUE_UNWRITABLE, QUEUE_KEPT, deliveryIdentity, buildDeliveryDiagnostic, queueErrorCode, type DeliveryDiagnosticClass } from './persona-diagnostics.ts'
 
 export { DELIVERY_DIAGNOSTIC_CLASSES, MESSAGE_NOT_SAVED, MESSAGE_RECEIVED, MESSAGE_DELIVERED, MESSAGE_RETYPED, MESSAGE_NOT_TAKEN_IN, MESSAGE_PARTIAL_RECEIPT, DELIVERY_STUCK, MESSAGES_WAITING, QUEUE_RECORD_UNREADABLE, QUEUE_UNWRITABLE, QUEUE_KEPT, SYSTEM_PROMPT_UNWRITABLE, deliveryIdentity, buildDeliveryDiagnostic, queueErrorCode } from './persona-diagnostics.ts'
@@ -21,6 +22,16 @@ const slack = (text: string): string => escapeSlackControlCharacters(safe(text))
 export function deliveryAge(ageMs: number): string {
   const seconds = Math.max(0, Math.floor(ageMs / 1000))
   return seconds < 60 ? `${seconds}s` : seconds < 3600 ? `${Math.floor(seconds / 60)}m` : `${Math.floor(seconds / 3600)}h ${Math.floor(seconds % 3600 / 60)}m`
+}
+/** Strictly more than fifteen minutes, sampled by existing delivery polls. */
+export const HANDOVER_HOLD_ALERT_AFTER_MS = 15 * 60_000
+export function buildHandoverHoldNotice(persona: string, ageMs: number, count: number): string {
+  // The derived key is also a CLI target and needs no shell escaping.
+  const restart = `claude-slack-channel-bots clean_restart ${personaKey(persona)}`
+  return `:warning: *Handover held* — ${escapeSlackControlCharacters(renderPersonaRef(persona))} has been held by agent-director for ${deliveryAge(ageMs)}; ${count} message(s) are held. End this persona's Launch with \`${restart}\`, or use agent-director pause then resume for this persona. ${CONFLICT_NOTICE_HUMAN_ONLY_LINE}`
+}
+export function buildHandoverHoldClearedNotice(persona: string): string {
+  return `:white_check_mark: *Handover hold cleared* — ${escapeSlackControlCharacters(persona)} is no longer held for handover.`
 }
 /** The one permitted dispatch excerpt, at first actual Slack typing. */
 export function buildDeliveryDispatchLine(persona: string, accepted: AcceptedRecord): string {
@@ -41,7 +52,9 @@ export function buildStorageNoticeRecoveryLine(persona: string, identity: SlackK
     `chat_id=${JSON.stringify(safe(identity.chat_id))} ts=${JSON.stringify(safe(identity.ts))} edited_ts=${JSON.stringify(identity.edited_ts === undefined ? null : safe(identity.edited_ts))}`,
     `recovery=${operation} outcome=${result.outcome}${result.outcome === 'failed' || result.outcome === 'unknown' ? ` reason=${safe(result.reason)}` : ''}`)
 }
-export type DeliveryStuckReason = 'relay-off' | 'mcp' | 'refused' | 'transcript' | 'queue-unwritable' | 'not-taken-in' | 'dialog-hold' | 'covered-held' | 'stalled'
+export type DeliveryStuckReason = 'relay-off' | 'mcp' | 'refused' | 'transcript' | 'queue-unwritable' | 'not-taken-in' | 'dialog-hold' | 'relay-fallen-back' | 'relay-held' | 'covered-held' | 'stalled'
+export const DELIVERY_RELAY_FALLEN_BACK_REMEDY = 'agent-director holds input because a permission relay fell back without an answer recorded through agent-director. CSCB has kept the queued message and continues retrying with backoff. A human must inspect the request and answer it or record its outside answer through agent-director. See the Delivery stuck entry in docs/troubleshooting.md.'
+export const DELIVERY_RELAY_HELD_REMEDY = 'agent-director holds input while a permission relay hook may still answer or deliver a recorded verdict. CSCB has kept the queued message and continues retrying with backoff. A human must check the matching permission request: answer it if undecided, or wait for delivery confirmation if a verdict is already recorded. If it falls back, follow the Delivery stuck entry in docs/troubleshooting.md.'
 export type { DeliveryStallDetail } from './delivery-engine.ts'
 export type DeliveryStallReason =
   | { kind: 'wait'; engine: DeliveryReason; adWait?: string; detail?: DeliveryStallDetail }
@@ -50,7 +63,7 @@ export interface DeliveryStallNoticeDetails { ts: string; stallMs: number; reaso
 export type DeliveryHeadNoticeKind = 'covered-blocked' | 'held-legacy' | 'messages-waiting' | 'ad-delivery-unconfirmed' | 'message-not-taken-in' | 'order-break'
 const COVERED_IDLE_WAITS = ['readiness_unknown', 'handover_in_progress', 'awaiting_proof', 'input_unresolved', 'earlier_message', 'route_unavailable']
 const AD_STALL_WAITS = [...COVERED_IDLE_WAITS, 'turn_running', 'dialog', 'compaction', 'agent_starting', 'launch_ended']
-const ENGINE_STALL_REASONS: readonly DeliveryReason[] = ['state', 'marker', 'mcp', 'relay-off', 'held', 'covered-held', 'dialog-hold', 'transcript-unreadable', 'queue-unwritable', 'not-now', 'receipt', 'backoff']
+const ENGINE_STALL_REASONS: readonly DeliveryReason[] = ['state', 'marker', 'mcp', 'relay-off', 'held', 'covered-held', 'dialog-hold', 'relay-fallen-back', 'relay-held', 'transcript-unreadable', 'queue-unwritable', 'not-now', 'receipt', 'backoff']
 function safeAdStallWait(wait?: string): string { return wait === undefined ? 'none' : AD_STALL_WAITS.includes(wait) ? wait : 'unknown' }
 export function renderDeliveryStallReason(reason: DeliveryStallReason): string {
   if (reason.kind === 'error') {
@@ -64,6 +77,8 @@ export function renderDeliveryStallReason(reason: DeliveryStallReason): string {
 export function deliveryStuckRemedy(reason: DeliveryStuckReason, key: string, count: number, adWait?: string): string {
   const attach = `\`tmux attach -t =slack_bot_${key}\``
   switch (reason) {
+    case 'relay-fallen-back': return DELIVERY_RELAY_FALLEN_BACK_REMEDY
+    case 'relay-held': return DELIVERY_RELAY_HELD_REMEDY
     case 'relay-off': return `Its permission relay is off. Restart the persona's bot.`
     case 'mcp': return `It is not connected to this server over MCP. Type \`/mcp reconnect slack-channel-router\` in its terminal, or restart the persona's bot.`
     case 'refused': return `agent-director keeps refusing to type into it. Check its state with \`agent-director get --instance-id cscb_${key}\`.`
@@ -113,7 +128,7 @@ function stuckReason(reason: DeliveryReason, status?: DeliveryStatus): DeliveryS
   if (reason === 'transcript-unreadable') return 'transcript'
   if (reason === 'not-now') return 'refused'
   if ((reason === 'receipt' || reason === 'backoff') && (status?.retypeCount ?? 0) > 0) return 'not-taken-in'
-  return ['relay-off', 'mcp', 'queue-unwritable', 'dialog-hold'].includes(reason) ? reason as DeliveryStuckReason : 'stalled'
+  return ['relay-off', 'mcp', 'queue-unwritable', 'dialog-hold', 'relay-fallen-back', 'relay-held'].includes(reason) ? reason as DeliveryStuckReason : 'stalled'
 }
 export interface DeliveryReportingDeps {
   queue: DeliveryQueue; episodes: PersonaEpisodes
@@ -171,6 +186,36 @@ export function createDeliveryReporting(deps: DeliveryReportingDeps) {
     if (heads.get(key) === seq) return
     heads.delete(key); if (seq !== undefined) heads.set(key, seq)
     deps.episodes.end(key, 'messages-waiting')
+  }
+  function endHandoverHold(key: string): void {
+    if (deps.episodes.hasPosted(key, 'handover-hold')) {
+      const name = deps.persona(key)?.name ?? key
+      const text = buildHandoverHoldClearedNotice(name)
+      runOutsideAttempts(() => {
+        deps.episodes.post(key, 'handover-hold', text, 'cleared')
+        deps.episodes.post(key, 'handover-hold', text, 'box-admin-cleared', { boxAdmin: true })
+      })
+    }
+    deps.episodes.end(key, 'handover-hold')
+  }
+  function observeHandoverHold(key: string, status?: CoveredDeliveryStatus): void {
+    // Missing facts (e.g. a read error) neither prove a clear nor raise an
+    // alert. No reporting timer or additional AD read is introduced.
+    if (!status) return
+    if (status.covered === false || status.handoverInProgress === false || status.awaitingTurnStart === 0) {
+      endHandoverHold(key)
+      return
+    }
+    if (status.covered !== true || status.handoverInProgress !== true || !((status.awaitingTurnStart ?? 0) > 0)) return
+    if (deps.episodes.begin(key, 'handover-hold') === 'closed') return
+    const episode = deps.episodes.view(key, 'handover-hold')!
+    const duration = deps.episodes.clock.now() - episode.startedAt
+    if (duration <= HANDOVER_HOLD_ALERT_AFTER_MS || deps.episodes.hasPosted(key, 'handover-hold')) return
+    const text = buildHandoverHoldNotice(deps.persona(key)?.name ?? key, duration, deps.queue.openCount(key))
+    runOutsideAttempts(() => {
+      deps.episodes.post(key, 'handover-hold', text)
+      deps.episodes.post(key, 'handover-hold', text, 'box-admin', { boxAdmin: true })
+    })
   }
   function resetStall(key: string, s: Stall, head: number | undefined, at: number): void {
     if (s.timer !== undefined) clock.clearTimeout(s.timer)
@@ -254,6 +299,8 @@ export function createDeliveryReporting(deps: DeliveryReportingDeps) {
   function check(key: string): void {
     const s = enroll(key)
     if (!s) return
+    // Queue emptiness, not absence of a Stall Head, clears the persona hold.
+    if (deps.queue.openCount(key) === 0) endHandoverHold(key)
     const item = refreshStall(key, s)
     if (!item) {
       if (s.timer !== undefined) clock.clearTimeout(s.timer)
@@ -440,6 +487,7 @@ export function createDeliveryReporting(deps: DeliveryReportingDeps) {
   function engineEvent(event: DeliveryEngineEvent): void {
     const key = event.key
     if (stopped || forgotten.has(key)) return
+    if (event.type === 'covered-status') { observeHandoverHold(key, event.status); return }
     if (event.type === 'error') { observeStall(key, event.seq, { kind: 'error', errorClass: event.errorClass }); return }
     if (event.type === 'poll') { observeStall(key, event.seq, { kind: 'wait', engine: event.reason, ...(event.detail ? { detail: event.detail } : {}), ...(event.status?.adWait ? { adWait: event.status.adWait } : {}) }, event.status); return }
     if (event.type === 'waiting') observeStall(key, event.seq, { kind: 'wait', engine: event.reason, ...(event.status?.adWait ? { adWait: event.status.adWait } : {}) }, event.status)
@@ -526,6 +574,7 @@ export function createDeliveryReporting(deps: DeliveryReportingDeps) {
   }
   function forget(key: string): void {
     forgotten.add(key); forgetStall(key)
+    deps.episodes.end(key, 'handover-hold')
     move(key)
     deps.episodes.deliveryInputRefusals.end(key)
     for (const warning of storageWarnings.get(key) ?? []) warning.dispose()

@@ -163,6 +163,7 @@ import {
 import { ErrSpawnNotFound, ErrSystemInstallDisappeared } from './agent-director-errors.ts'
 import { withOutageDetection } from './outage-state.ts'
 import { encodePermissionActionId } from './permission-action-id.ts'
+import { RELAY_FALLEN_BACK_TEXT } from './permission-notices.ts'
 import {
   describeSlackCallFailure,
   describeThrownValue,
@@ -1970,7 +1971,7 @@ function buildVerdictRendering(tag: VerdictTag): { text: string; blocks: unknown
   let text: string
   switch (tag) {
     case 'relay_fallen_back':
-      text = '*Permission* — relay window elapsed; answer this prompt at the session\'s tmux pane'
+      text = RELAY_FALLEN_BACK_TEXT
       break
     case 'operator_allow':
       text = '*Permission* — Allowed'

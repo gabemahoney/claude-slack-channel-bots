@@ -211,6 +211,7 @@ import {
   type PollerDeps,
 } from '../src/permission-poller.ts'
 import { _resetTrailFdForTests } from '../src/permission-trail.ts'
+import { RELAY_FALLEN_BACK_TEXT } from '../src/permission-notices.ts'
 import { describeThrownValue } from '../src/persona-connection-errors.ts'
 import {
   createPersonaDestinations,
@@ -235,13 +236,16 @@ import {
   cannedGetPermissionResponse,
   cannedGetResult,
   cannedListRow,
+  cannedOk,
   cannedPermissionRequest,
   cannedTwoRowPluralProjection,
   defaultCannedRowCwd,
   errGeneric,
   errPermissionRequestNotFound,
   errSpawnNotFound,
+  makeStubCallLog,
   makeStubClient,
+  stubCallCount,
   type CannedGetResult,
 } from './test-helpers/agent-director-stub.ts'
 import { makeMultiPersonaConfig, makePersona, makePersonaConfigInput } from './test-helpers/persona-config.ts'
@@ -3029,41 +3033,58 @@ async function seedAndClose(opts: {
 
 describe('newly-closed reconciliation + verdict rendering', () => {
   test.each([
-    ['not_confirmed', 'none', null, 'waiting for agent delivery confirmation'],
-    ['fallen_back', 'none', null, 'answer this prompt at the session'],
-    ['fallen_back', 'intent', null, 'answer this prompt at the session'],
+    ['not_confirmed', 'none', null, '*Permission* — verdict recorded; waiting for agent delivery confirmation'],
+    ['fallen_back', 'none', null, RELAY_FALLEN_BACK_TEXT],
+    ['fallen_back', 'intent', null, RELAY_FALLEN_BACK_TEXT],
   ] as const)('0.12 a newly discovered %s request (%s) posts a notice without buttons and resolves later', async (delivery, pane_answer, reason, notice) => {
     const initial = cannedPermissionRequest({ request_token: TOKEN_A, delivery, pane_answer, decision: 'allow', decision_reason: reason })
+    const awaitingDelivery = delivery === 'not_confirmed'
     let closed = false
-    const getPermissionCalls: GetPermissionParams[] = []
-    const ivl = startPoller(() => ({
-      list: async () => ({ spawns: [checkPermRow()] }),
-      get: async () => getResult(closed ? [] : [initial]),
-      getPermission: async (params: GetPermissionParams) => {
-        getPermissionCalls.push(params)
-        return closed
-          ? cannedGetPermissionResponse({ request_token: TOKEN_A, delivery: delivery === 'fallen_back' ? 'fallen_back' : 'delivered', pane_answer: delivery === 'fallen_back' ? 'sent' : 'none', decision_reason: delivery === 'fallen_back' ? 'pane' : null })
-          : cannedGetPermissionResponse({ ...initial, decision_reason: reason })
-      },
-    }), { log: () => {} })
+    const calls = makeStubCallLog()
+    const { getPermissionCalls } = calls
+    const client = makeStubClient({
+      ...calls,
+      listResult: { spawns: [checkPermRow()] },
+      getFn: () => getResult(closed ? [] : [initial]),
+      getPermissionQueue: [
+        ...(awaitingDelivery ? Array.from({ length: 2 }, () => cannedOk(cannedGetPermissionResponse({ ...initial, decision_reason: reason }))) : []),
+        cannedOk(cannedGetPermissionResponse({ request_token: TOKEN_A, delivery: delivery === 'fallen_back' ? 'fallen_back' : 'delivered', pane_answer: delivery === 'fallen_back' ? 'sent' : 'none', decision_reason: delivery === 'fallen_back' ? 'pane' : null })),
+      ],
+    })
+    const ivl = startPoller(() => client, { log: () => {} })
     await ivl.tick()
     expect(posts(stubA)).toHaveLength(1)
-    expect(posts(stubA)[0]!.text).toContain(notice)
-    expect(JSON.stringify(posts(stubA)[0]!.blocks)).not.toContain('"type":"actions"')
+    expect(posts(stubA)[0]!.text).toBe(notice)
+    expect(posts(stubA)[0]!.blocks).toEqual([{ type: 'section', text: { type: 'mrkdwn', text: notice } }])
     expect(updates(stubA)).toEqual([])
-    expect(getLivePermission(INSTANCE_A, TOKEN_A)).toBeDefined()
+    expect(getLivePermission(INSTANCE_A, TOKEN_A)).toMatchObject({ handled: false })
+    expect(getPermissionCalls).toEqual(awaitingDelivery ? [{ request_token: TOKEN_A }] : [])
+    // An unresolved fallback remains tracked and does not restore buttons or
+    // cause another post while AD still projects the same request.
+    await ivl.tick()
+    expect(posts(stubA)).toHaveLength(1)
+    expect(updates(stubA)).toEqual([])
+    expect(getLivePermission(INSTANCE_A, TOKEN_A)).toMatchObject({ handled: false })
+    expect(getPermissionCalls).toEqual(Array.from({ length: awaitingDelivery ? 2 : 0 }, () => ({ request_token: TOKEN_A })))
     closed = true
     await ivl.tick()
-    expect(getPermissionCalls.at(-1)).toEqual({ request_token: TOKEN_A })
+    expect(getPermissionCalls).toEqual(Array.from({ length: awaitingDelivery ? 3 : 1 }, () => ({ request_token: TOKEN_A })))
     expect(updates(stubA).map((c) => c.text)).toEqual(['*Permission* — Allowed'])
     expect(getLivePermission(INSTANCE_A, TOKEN_A)).toBeUndefined()
     expect(slackCalls(stubB, stubD)).toBe(0)
+    expect(calls.listCalls).toHaveLength(3)
+    expect(calls.getCalls).toEqual(Array.from({ length: 3 }, () => ({ instance_id: INSTANCE_A })))
+    // A fallen-back request still present in the row requires no reconciliation
+    // read; only its closure does. A not_confirmed verdict already awaits delivery.
+    // Neither path adds a pane read, decide, input, or record-answer operation.
+    expect(stubCallCount(calls)).toBe(awaitingDelivery ? 9 : 7)
+    assertNoLeak({ calls: stubA.calls, getPermissionCalls })
   })
 
   test.each([
     ['confirmed allow', { delivery: 'delivered', decision: 'allow', decision_reason: null }, '*Permission* — Allowed'],
     ['timeout deny', { delivery: 'delivered', decision: 'deny', decision_reason: 'timeout' }, '⏱ *Permission* — Timed out'],
-    ['fallback pane', { delivery: 'fallen_back', decision: 'allow', pane_answer: 'none' }, '*Permission* — relay window elapsed; answer this prompt at the session\'s tmux pane'],
+    ['fallback pane', { delivery: 'fallen_back', decision: 'allow', pane_answer: 'none' }, RELAY_FALLEN_BACK_TEXT],
   ] as const)('0.12 recorded verdict remains pending until %s', async (_name, final, text) => {
     const pending = cannedGetPermissionResponse({ delivery: 'not_confirmed', decision: 'allow' })
     const queue = [pending, pending, cannedGetPermissionResponse(final)]
@@ -3075,6 +3096,8 @@ describe('newly-closed reconciliation + verdict rendering', () => {
     await ivl.tick()
     expect(getPermissionCalls).toEqual(Array.from({ length: 3 }, () => ({ request_token: token })))
     expect(updates(stubA).map((c) => c.text)).toEqual([text])
+    expect(updates(stubA)[0]!.blocks).toEqual([{ type: 'section', text: { type: 'mrkdwn', text } }])
+    expectNoMetadata(updates(stubA)[0]!)
     expect(slackCalls(stubB, stubD)).toBe(0)
     expect(getLivePermission(INSTANCE_A, token) !== undefined).toBe(final.delivery === 'fallen_back')
   })

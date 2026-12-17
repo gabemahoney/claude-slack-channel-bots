@@ -10,7 +10,7 @@ import { createQueueItemReader, isDeliveryStallItem, isOpenItem, isQueueItemClos
 import { createQueueDeliveryReceiptReader, effectiveSends, type DeliveryReceiptReader, type ReceiptObservation } from './delivery-receipt.ts'
 import { type DeliveryLifecycle, type DeliveryClock, systemDeliveryClock, NOT_NOW_RETRY_MS } from './delivery-lifecycle.ts'
 import { decideEngine, decideGate, firstSendGate, recoveryEnterGate, latestDeliveryAttempt, retypeGate, selectDeliveryTarget, NO_DELIVERY_PAIR, createDeliveryReading, createDeliveryPolicyState, type DeliveryPair, type DeliveryPolicyEngine, type DeliveryPolicyKnowledge, type DeliveryReading, type DeliveryTimer } from './delivery-policy.ts'
-import { deliveryStallErrorClassOf, type DeliveryStallErrorClass, submissionUnconfirmedFactsOf, type SubmissionUnconfirmedFacts, classifyAdError, isAdErrorInstance, classifyWithInvalidFlagsRecheck, type AdCall } from './ad-error-class.ts'
+import { deliveryPermissionHoldOf, type DeliveryPermissionHold, deliveryStallErrorClassOf, type DeliveryStallErrorClass, submissionUnconfirmedFactsOf, type SubmissionUnconfirmedFacts, classifyAdError, isAdErrorInstance, classifyWithInvalidFlagsRecheck, type AdCall } from './ad-error-class.ts'
 import { ErrInvalidFlags, ErrSpawnNotFound, ErrSpawnNotInteractive, ErrSendKeysWhileRelayed, ErrRelayFallenBack, ErrDialogMaybeOpen, ErrPaneChanged, ErrSystemInstallDisappeared } from './agent-director-errors.ts'
 import { ENTER_DELAY_MS, TYPED_SHUTDOWN_SETTLE_MS, RECEIPT_WAIT_MS, RETYPE_BACKOFF_MS, DELIVERY_ROW_POLL_MS } from './delivery-constants.ts'
 import type { DeliveryAgent } from './delivery-receipt.ts'
@@ -28,7 +28,7 @@ export { createDeliveryLifecycle, NOT_NOW_RETRY_MS } from './delivery-lifecycle.
 export type { DeliveryLifecycle, DeliveryClock } from './delivery-lifecycle.ts'
 
 export * from './delivery-constants.ts'
-export type DeliveryReason = 'state' | 'marker' | 'mcp' | 'relay-off' | 'held' | 'covered-held' | 'dialog-hold' | 'transcript-unreadable' | 'queue-unwritable' | 'not-now' | 'receipt' | 'backoff'
+export type DeliveryReason = 'state' | 'marker' | 'mcp' | 'relay-off' | 'held' | 'covered-held' | 'dialog-hold' | 'relay-fallen-back' | 'relay-held' | 'transcript-unreadable' | 'queue-unwritable' | 'not-now' | 'receipt' | 'backoff'
 export type DeliveryStallDetail = 'prepare' | 'receipt-only' | 'gate' | 'poll'
 /** Reporting only; never an input to delivery policy or permission to type. */
 export interface PartialReceiptEvidence { part: number; expectedBytes: number; receivedBytes: number }
@@ -41,10 +41,17 @@ export interface DeliveryStatus {
   adWait?: string
   partialReceipt?: PartialReceiptEvidence
 }
+/** Persona-wide AD custody facts, independent of the target and Stall Head. */
+export interface CoveredDeliveryStatus {
+  covered?: boolean
+  awaitingTurnStart?: number
+  handoverInProgress: boolean | undefined
+}
 export type DeliveryTextRefusal =
   | { readonly kind: 'not_started'; readonly facts: Extract<SubmissionUnconfirmedFacts, { kind: 'not_started' }> }
   | { readonly kind: 'not-interactive' | 'row-absent' | 'invalid-flags' }
 export type DeliveryEngineEvent =
+  | { type: 'covered-status'; key: string; status: CoveredDeliveryStatus }
   | { type: 'poll'; key: string; seq: number; reason: DeliveryReason; detail?: DeliveryStallDetail; status?: DeliveryStatus }
   | { type: 'error'; key: string; seq: number; errorClass: DeliveryStallErrorClass }
   | { type: 'input-target-changed'; key: string; seq: number; part: number }
@@ -231,6 +238,8 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
   const clock = deps.clock ?? systemDeliveryClock, life = deps.lifecycle, constants = deps.constants
   const ms = (name: 'ENTER_DELAY_MS' | 'RECEIPT_WAIT_MS', fallback: number): number => constants?.[name] ?? fallback
   interface State {
+    /** Reporting only: never read by delivery policy, gates or retry scheduling. */
+    permissionHold?: { kind: DeliveryPermissionHold; seq: number; part: number; row: Pick<GetResult, 'instance_id' | 'started_at' | 'session_id' | 'launch_started_at'> }
     reportWait?: { reason: DeliveryReason; detail?: DeliveryStallDetail }; reportError?: DeliveryStallErrorClass; reportErrorSeq?: number; reportRunObserved?: boolean
     notifiedCustody: Set<string>; queueHeld?: boolean
     queue: ReturnType<typeof createQueueSummary>; noticesInitialized: boolean
@@ -304,7 +313,15 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
   function checkOperation(key: string): void { if (!operationCurrent(key)) throw new OwnRowSettleCancelled() }
   const typed = new Set<string>()
   const reportedPartials = new Set<string>()
-  function emit(event: DeliveryEngineEvent): void { try { void Promise.resolve(deps.onEvent?.(event)).catch(() => {}) } catch {} }
+  function emit(event: DeliveryEngineEvent): void {
+    const s = states.get(event.key), hold = s?.permissionHold
+    if (s && hold && (
+      event.type === 'input-target-changed' && (event.seq !== hold.seq || event.part !== hold.part) ||
+      event.type === 'input-call-succeeded' && event.seq === hold.seq && event.part === hold.part ||
+      (event.type === 'item-delivered' || event.type === 'item-abandoned') && event.seq === hold.seq
+    )) s.permissionHold = undefined
+    try { void Promise.resolve(deps.onEvent?.(event)).catch(() => {}) } catch {}
+  }
   function budget(key: string): DeliveryCallBudget { let b = budgets.get(key); if (!b) { b = createDeliveryCallBudget(clock.now); budgets.set(key, b) }; return b }
   function create(key: string): State {
     let queue = summaries.get(key)
@@ -369,7 +386,15 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
   function stallReason(s: State, facts: DeliveryStatus | undefined, reason: DeliveryReason): DeliveryReason {
     const head = facts && s.queue.items.get(facts.seq)
     if (head && coveredItemBlocked(head)) return 'held'
-    return facts?.adWait ? 'covered-held' : reason
+    if (facts?.adWait) return 'covered-held'
+    const hold = s.permissionHold
+    if ((reason === 'not-now' || reason === 'backoff') && hold && facts?.seq === hold.seq && facts.row === 'waiting' &&
+        s.e.target[0] === hold.seq && s.e.target[1] === hold.part && samePermissionHoldLaunch(hold, s.row)) return hold.kind
+    return reason
+  }
+  function samePermissionHoldLaunch(hold: NonNullable<State['permissionHold']>, row?: GetResult): boolean {
+    return !!row && hold.row.instance_id === row.instance_id && hold.row.started_at === row.started_at &&
+      hold.row.session_id === row.session_id && hold.row.launch_started_at === row.launch_started_at
   }
   function resetPartialLaunch(key: string, s: State): void {
     // AD's observed transition excludes earlier sends even when a resumed
@@ -386,10 +411,23 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
     reportedPartials.add(identity)
     emit({ type: 'partial-receipt', key, ...s.partialReceipt })
   }
+  function reportCoveredStatus(key: string, s: State): void {
+    // Only existing row/Pair knowledge: this report makes no AD call and
+    // must precede every Head-specific guard, error or missing-Head return.
+    if (!s.row) return
+    emit({ type: 'covered-status', key, status: {
+      covered: s.row.busy_send === undefined ? undefined : isCoveredRow(s.row), awaitingTurnStart: s.row.delivery?.awaiting_turn_start,
+      handoverInProgress: covered.handoverInProgress(key),
+    } })
+  }
   function wait(key: string, s: State, reason: DeliveryReason): void {
+    reportCoveredStatus(key, s)
     const facts = stallStatus(key, s)
+    const baseReason = reason
     reason = stallReason(s, facts, reason)
-    s.reportWait = { reason }; s.reportRunObserved = true
+    // Keep the underlying wait so the reporting observation can clear without
+    // leaving its derived diagnosis cached in a later ordinary poll.
+    s.reportWait = { reason: reason === s.permissionHold?.kind ? baseReason : reason }; s.reportRunObserved = true
     // An adapter cooldown is not evidence that a local dispatch failure has
     // recovered. Retain its safe diagnosis until a substantive result/exit.
     if (reason !== 'covered-held' || facts?.adWait || facts?.seq !== s.reportErrorSeq) s.reportError = undefined
@@ -402,6 +440,7 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
     s.reportRunObserved = true
     if (reason) s.reportWait = { reason, ...(detail ? { detail } : {}) }
     try {
+      reportCoveredStatus(key, s)
       refreshQueue(s)
       const stallHead = s.queue.items.get(s.queue.stallOpen[0]!)
       // No delivery executor exists behind a Post Hold. Reporting observes its
@@ -487,6 +526,7 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
       const partialLaunch = JSON.stringify([row.session_id, row.launch_started_at])
       if (s.partialLaunch !== undefined && s.partialLaunch !== partialLaunch) resetPartialLaunch(key, s)
       s.partialLaunch = partialLaunch
+      if (s.permissionHold && !samePermissionHoldLaunch(s.permissionHold, row)) s.permissionHold = undefined
       s.row = row
       covered.observeRow(key, row)
       if (row.instance_id === deps.instanceId(key)) {
@@ -718,6 +758,7 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
     const row = s.row!
     const facts = submissionUnconfirmedFactsOf(error, textCall ? 'text' : 'enter')
     if (facts) {
+      s.permissionHold = undefined
       if (textCall && facts.kind === 'not_started') emit({ type: 'input-refused', key, seq: s.e.target[0], part: s.e.target[1], refusal: { kind: 'not_started', facts } })
       let savedUncertainty = false
       if (facts.kind !== 'not_started') {
@@ -767,7 +808,15 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
       // Report before InvalidFlags' existing version re-check can stop us.
       if (kind) emit({ type: 'input-refused', key, seq: s.e.target[0], part: s.e.target[1], refusal: { kind } })
     }
-    await deps.onKeyError?.(key, error, row)
+    const hold = deliveryPermissionHoldOf(error), previous = s.permissionHold
+    const repeatedHold = hold !== undefined && previous?.kind === hold && previous.seq === s.e.target[0] &&
+      previous.part === s.e.target[1] && samePermissionHoldLaunch(previous, row)
+    s.permissionHold = hold ? { kind: hold, seq: s.e.target[0], part: s.e.target[1], row: {
+      instance_id: row.instance_id, started_at: row.started_at, session_id: row.session_id, launch_started_at: row.launch_started_at,
+    } } : undefined
+    // Known relay holds use this callback only for diagnosis. Suppressing a
+    // duplicate report changes no AD call, durable refusal or retry deadline.
+    if (!repeatedHold) await deps.onKeyError?.(key, error, row)
     checkOperation(key)
     if (isAdErrorInstance(error, ErrInvalidFlags) && !deps.onKeyError) await classifyWithInvalidFlagsRecheck(error)
     checkOperation(key)
@@ -1408,6 +1457,7 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
     const s = states.get(key)
     if (s) {
       s.draft = undefined
+      s.permissionHold = undefined
       resetPartialLaunch(key, s)
       s.relaunch = true
       if (row.state === 'pending' || (row.session_id !== undefined && row.session_id !== s.gone?.row.session_id)) s.gone = undefined

@@ -77,6 +77,7 @@ import {
 import { isSupportedPersona, type Persona } from './config.ts'
 import { withOutageDetection } from './outage-state.ts'
 import { parsePermissionActionId, type PermissionDecision } from './permission-action-id.ts'
+import { buildRelayFallenBackClickDiagnostic, RELAY_FALLEN_BACK_TEXT } from './permission-notices.ts'
 import { describeSlackCallFailure } from './persona-connection-errors.ts'
 import { classifySlackError } from './persona-destination.ts'
 import { personaInstanceId, renderPersonaRef } from './persona-identity.ts'
@@ -156,15 +157,9 @@ function buildDecisionBlocks(decision: PermissionDecision): unknown[] {
 
 /**
  * message body for a click AD refused with `ErrRelayFallenBack`. The
- * request's relay window elapsed before the click landed, so Claude already
- * fell back to asking at its own tmux pane and AD will not record a verdict
- * nothing would read. The session is alive and unharmed; only THIS prompt is
- * no longer answerable from Slack, so the rendering strips the now-inert
- * buttons and says where the answer has to be given instead.
+ * relay hook can no longer deliver the click. Strip the inert buttons and
+ * direct a human to inspect and answer or record the request through AD.
  */
-const RELAY_FALLEN_BACK_TEXT =
-  '*Permission* — relay window elapsed; answer this prompt at the session\'s tmux pane'
-
 function buildRelayFallenBackBlocks(): unknown[] {
   return [
     {
@@ -446,19 +441,12 @@ export async function handlePermissionClick(
       }
       return true
     }
-    // the relay window for this request elapsed before the click landed.
-    // AD refuses the verdict because Claude has already fallen back to asking
-    // at its own tmux pane. Nothing is broken and nothing is retryable here —
-    // re-deciding would fail identically, and killing or respawning the session
-    // would destroy a healthy session over one un-relayed prompt. The only
-    // useful action is to tell the operator loudly that their click did NOT
-    // land and where the prompt now lives.
+    // AD could not deliver this verdict through the relay. Do not repeat the
+    // decision or infer a dialog from it; human inspection/recording is needed.
     if (err instanceof ErrRelayFallenBack) {
       logDeps(
         deps,
-        `[slack] permission-click: ErrRelayFallenBack from decide for ${instanceId} ` +
-          `(request_token=${requestToken}) — relay window elapsed; the prompt must be ` +
-          `answered at the session's tmux pane`,
+        buildRelayFallenBackClickDiagnostic(instanceId, requestToken),
       )
       // This refusal is not an applied verdict; later AD reconciliation may
       // still replace the fallback rendering on every known copy.

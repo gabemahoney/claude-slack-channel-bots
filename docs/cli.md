@@ -173,9 +173,9 @@ An unresolved Post Hold is eligible, even when the queue holds only unresolved t
 claude-slack-channel-bots abandon-message <persona> <ts>
 ```
 
-Use the persona's name or key in the running configuration (quote names with spaces). Copy `ts="<ts>"` from that item's `message-not-taken-in`, `message-retyped` or `delivery-stuck` line in `server.log`, for Slack, interject and cron items alike.
+Use the running persona's name or key (quote names with spaces). Copy the item's `ts` from the [held legacy input](troubleshooting.md#held-legacy-input) notice or its `covered-legacy-held`, `message-not-taken-in`, `message-retyped` or `delivery-stuck` line in `server.log`.
 
-The argument is the timestamp alone, with exactly six fractional digits. Edits can share a timestamp: a matching current eligible head takes precedence over retained older revisions.
+For Slack, interject and cron items, pass only the timestamp with exactly six fractional digits. If edits share a timestamp, the current eligible head takes precedence over retained older revisions.
 
 The server records the abandonment before confirming success, logs `message-abandoned`, and attempts a *Message not delivered* notice. Both notice texts say the text is kept.
 
