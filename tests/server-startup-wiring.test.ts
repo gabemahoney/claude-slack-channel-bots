@@ -1,3 +1,6 @@
+import { botSystemPromptPath, SystemPromptWriteError } from '../src/bot-system-prompt.ts'
+import { buildDeliveryDiagnostic, queueErrorCode, SYSTEM_PROMPT_UNWRITABLE } from '../src/persona-diagnostics.ts'
+import { redactSlackLogText } from '../src/slack-log-redaction.ts'
 import { isSupportedPersona, isRefusedPersona } from '../src/config.ts'
 import { startStallAttribution, testSyncWorkStart } from '../src/test-stall-attribution.ts'
 import { createChannelMembership } from '../src/channel-membership.ts'
@@ -173,6 +176,99 @@ function expression<T>(code: string, bindings: Record<string, unknown>): T {
   const js = ts.transpileModule(`const callback = (${code});`, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None } }).outputText
   return new Function(...Object.keys(bindings), `${js}\nreturn callback;`)(...Object.values(bindings)) as T
 }
+
+describe('system prompt preparation installed before launch', () => {
+  test('the daemon binds its real callback to the supplied Persona and the latest applied top-level config', () => {
+    const code = SERVER_CODE, start = startResolution(code)
+    for (const name of ['preparePersonaSystemPrompts', 'prepareBotSystemPrompt', 'botSystemPromptPath', 'SystemPromptWriteError']) {
+      expect(importSource(code, name)).toBe('./bot-system-prompt.ts')
+    }
+    expect(importSource(code, 'setSystemPromptPreparer')).toBe('./session-manager.ts')
+    expect(importSource(code, 'removeLegacyReplyHooks')).toBe('./legacy-reply-hook-cleanup.ts')
+    expect(importSource(code, 'redactSlackLogText')).toBe('./slack-log-redaction.ts')
+    for (const name of ['queueErrorCode', 'buildDeliveryDiagnostic', 'SYSTEM_PROMPT_UNWRITABLE']) {
+      expect(importSource(code, name)).toBe('./persona-diagnostics.ts')
+    }
+    const install = code.indexOf('setSystemPromptPreparer(')
+    expect(atMainTopLevel(code, install)).toBe(true)
+    expect(install).toBeGreaterThan(start.assignAt)
+    expect(onlyCallArguments(code, 'setSystemPromptPreparer')).toBe('prepareSystemPrompt')
+    expect(code.slice(install, start.bringUpAt)).toMatch(/^setSystemPromptPreparer\(prepareSystemPrompt\)\s*try\s*\{\s*prepareSystemPrompt\('server-start'\)\s*\}\s*catch\s*\{\s*\}/)
+    const declaration = code.indexOf('const prepareSystemPrompt = ')
+    expect(declaration).toBeGreaterThan(start.assignAt)
+    expect(declaration).toBeLessThan(install)
+    const [, end] = balancedAfter(code, declaration, '{', '}')
+    const callback = code.slice(code.indexOf('=', declaration) + 1, end + 1)
+    expect(splitTopLevel(onlyCallArguments(callback, 'prepareBotSystemPrompt'))).toEqual(['applied', 'STATE_DIR'])
+    expect(onlyCallArguments(callback, 'redactSlackLogText')).toBe('queueErrorCode(err)')
+    // Evaluate only the installed arrow. Startup uses the immediate-warning writer.
+    const boot = { mode: 'boot' }, latest = { mode: 'latest' }, supplied = { key: 'alpha', claude_config_dir: 'captured-dir' }
+    const stateDir = 'fixture-state', calls: unknown[] = [], errors: unknown[] = []
+    const warnings = ['deferred own warning', 'deferred server warning']
+    let config = boot, error: unknown
+    const prepare = expression<(persona: typeof supplied | 'server-start') => readonly string[]>(callback, {
+      [start.controller]: { applied: () => ({ config }) }, STATE_DIR: stateDir,
+      prepareBotSystemPrompt: (...args: unknown[]) => calls.push(['startup', ...args]),
+      removeLegacyReplyHooks: (dirs: string[]) => calls.push(['cleanup', dirs]),
+      preparePersonaSystemPrompts: (...args: unknown[]) => {
+        calls.push(['launch', ...args])
+        if (error) throw error
+        return warnings
+      },
+      SystemPromptWriteError, botSystemPromptPath, queueErrorCode, redactSlackLogText, buildDeliveryDiagnostic, SYSTEM_PROMPT_UNWRITABLE,
+      console: { error: (...args: unknown[]) => errors.push(...args) },
+    })
+    expect(prepare('server-start')).toEqual([])
+    config = latest
+    expect(prepare(supplied)).toBe(warnings)
+    expect(calls).toEqual([['startup', boot, stateDir], ['cleanup', [supplied.claude_config_dir]], ['launch', supplied, latest, stateDir]])
+    expect(errors).toEqual([])
+    const path = join(stateDir, 'bot-system-prompt.alpha.md')
+    const cause = Object.assign(new Error(sentinelInMessage('write')), { path: 'untrusted', code: 'EIO' })
+    const typed = new SystemPromptWriteError(path, cause)
+    for (const failure of [typed, Object.assign(new Error('other'), { path: 'untrusted', code: 'EIO' })]) {
+      error = failure
+      let caught: unknown
+      try { prepare(supplied) } catch (err) { caught = err }
+      expect(caught).toBe(failure)
+      assertNoLeak(caught)
+    }
+    assertNoLeak({ calls, errors, typed })
+    expect(errors).toEqual([path, botSystemPromptPath(stateDir)].map(failed =>
+      buildDeliveryDiagnostic(SYSTEM_PROMPT_UNWRITABLE, supplied.key, `path=${JSON.stringify(failed)} code=EIO`)))
+  })
+
+  test.each(['driver', 'settle-window', 'fmk-driver'])('%s passes through the installed preparer’s warnings before its first launch', fixture => {
+    const code = stripComments(readFileSync(join(SRC_DIR, '../tests/integration/fixtures', fixture + '.ts'), 'utf8'))
+    const forced = fixture === 'fmk-driver', settle = fixture === 'settle-window'
+    if (forced) {
+      expect(code).toMatch(/const preparePersonaSystemPrompts = await packageFunction<[^\n]+>\(context, 'bot-system-prompt\.ts', 'preparePersonaSystemPrompts'\)/)
+      expect(code).toMatch(/const installPromptGate = await packageFunction<[^\n]+>\(context, 'session-manager\.ts', 'setSystemPromptPreparer'\)/)
+      expect(code).toMatch(/const prepared = await preparePersona\(context\)[\s\S]*?await seam\(prepared\.persona, prepared\.config\)/)
+    } else if (settle) {
+      expect(code).toContain("const sm = await moduleAt('session-manager')")
+      expect(code).toContain("const { preparePersonaSystemPrompts } = await moduleAt('bot-system-prompt')")
+    } else {
+      expect(code).toMatch(/const \{[^}]*\bsetSystemPromptPreparer\b[^}]*\} = await import\(`\$\{PKG\}\/src\/session-manager\.ts`\)/)
+      expect(code).toContain('const { preparePersonaSystemPrompts } = await import(`${PKG}/src/bot-system-prompt.ts`)')
+    }
+    const installs = indicesOf(forced ? /\binstallPromptGate\s*\(/g : /\bsetSystemPromptPreparer\s*\(/g, code)
+    expect(installs).toHaveLength(1)
+    const install = installs[0]!
+    const first = forced ? code.indexOf('return { persona, config, key }') : code.indexOf('spawnForPersona(')
+    expect(install).toBeLessThan(first)
+    if (settle) expect(code.slice(install - 3, install)).toBe('sm.')
+    if (forced) {
+      const [from, to] = balancedAfter(code, code.indexOf('async function preparePersona('), '{', '}')
+      expect(install).toBeGreaterThan(from)
+      expect(first).toBeLessThan(to)
+    }
+    const input = fixture === 'driver' ? 'personaCfg' : 'config'
+    const dir = forced ? 'stateDir()' : 'resolveServerStateDir()'
+    expect(callArguments(code, install).trim()).toBe(`${forced ? 'launched' : '(launched: unknown)'} => preparePersonaSystemPrompts(launched, ${input}, ${dir})`)
+    expect(splitTopLevel(onlyCallArguments(code, 'preparePersonaSystemPrompts'))).toEqual(['launched', input, dir])
+  })
+})
 
 /** The start's per-key recovery step, a module-scope function shared with a journal loaded after start. */
 const START_RECOVERY_STEP = 'recoverQueueKeyAtStart'

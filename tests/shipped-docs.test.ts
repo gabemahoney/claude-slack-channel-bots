@@ -394,8 +394,10 @@ import {
 import { ONSET_TEMPLATES, tmuxServerChangedOnset } from '../src/outage-state.ts'
 import { THREAD_MEMORY_LOOKUP_METHODS, type ThreadMemoryLookupMethod } from '../src/thread-memory.ts'
 import { STUCK_LAUNCH_HELD_HEAD, STUCK_LAUNCH_RELAUNCHING_HEAD } from '../src/pending-row.ts'
+import { buildOwnPromptFileWarning } from '../src/bot-system-prompt.ts'
 import { renderLogMessageText } from '../src/persona-connection-errors.ts'
 import {
+  buildDeliveryDiagnostic, SYSTEM_PROMPT_UNWRITABLE,
   channelDeliverySetCause,
   FUNGIBLE_REFUSAL_TEXTS,
   NO_STORED_CHOICE,
@@ -4995,6 +4997,19 @@ const PROMPT_RELEASE_ITEMS = [
   /\bown\b/i, /\binherit/i, /next launch/i, /\(docs\/reload\.md(?:#[\w-]+)?\)/,
 ]
 
+const PROMPT_UPGRADE_ELEMENT = 'per-persona launch files, earlier conversations and the ordered fresh-start procedure'
+const PROMPT_UPGRADE_ITEMS = [
+  /(?:each persona|per.persona|persona.s own)[^.]*prompt file[^.]*launch|launch[^.]*prompt file[^.]*each persona/i,
+  /`fresh_system_prompt`[^.]*\btrue\b[^.]*earlier release[^.]*shared prompt file/i,
+  /shared prompt file[^.]*tag description[^.]*readable[^.]*(?:server-wide|top-level)[^.]*file/i,
+  /(?:applied|confirmed) (?:top-level|server-wide) mode/i,
+  /(?:own|override)[^.]*next fresh conversation/i,
+  /\bfalse\b[^.]*(?:keep|retain)[^.]*prompt[^.]*fresh conversation/i,
+  /`resume_enabled`[^.]*\bfalse\b[^.]*preview[^.]*confirm[^.]+(?:check|verify)[^.]*`config\.json\.last-applied`/i,
+  /`config\.json\.last-applied`.*`claude-slack-channel-bots clean_restart --server`[^.]*fresh conversations/i,
+  /clean_restart --server`.*(?:restore|re-enable|set back)[^.]*`resume_enabled`[^.]*confirm[^.]*(?:server start|restart the server)/i,
+]
+
 /** Follow the feature note through publication, excluding numbered downgrade steps. */
 function promptReleaseNote(text: string): string {
   const notes = textUnits(text).filter(unit => unit.startsWith('- ') &&
@@ -5020,6 +5035,7 @@ const RELEASE_ENTRY_CHECKS: [element: string, problems: (changelog: string) => s
   }],
   [AGENT_DELIVERY_RELEASE_ELEMENT, changelog => docRowProblems(agentDeliveryReleaseEntry, AGENT_DELIVERY_RELEASE_ITEMS, changelog)],
   [PROMPT_RELEASE_ELEMENT, text => docRowProblems(promptReleaseNote, PROMPT_RELEASE_ITEMS, text)],
+  [PROMPT_UPGRADE_ELEMENT, text => docRowProblems(promptReleaseNote, PROMPT_UPGRADE_ITEMS, text)],
   [AGENT_DELIVERY_CURRENT_RELEASE_ELEMENT, changelog => docRowProblems(agentDeliveryCurrentReleaseEntry, AGENT_DELIVERY_CURRENT_RELEASE_ITEMS, changelog)],
   ...BREAKING_NOTE.map(([part, pattern]): [string, (changelog: string) => string[]] => [
     `the breaking note: ${part}`,
@@ -5225,6 +5241,10 @@ describe('the CHANGELOG release entry, read through OPERATOR_TEXTS (list)', () =
           expect(cut).not.toBe(note)
           return text.replace(rawLiteral(note), () => cut)
         },
+      ]),
+      ...PROMPT_UPGRADE_ITEMS.map((item): [string, string, (text: string) => string] => [
+        PROMPT_UPGRADE_ELEMENT, `upgrade note lacking ${String(item)}`,
+        text => withItemCut(text, promptReleaseNote, item),
       ]),
       ...BREAKING_NOTE.map(([part]): [string, string, (text: string) => string] => [`the breaking note: ${part}`, "the breaking note dropped, as in the contract entry", breakingNote]),
       ['`access.json` is kept until rollback is no longer wanted, because the previous CSCB reads it', 'the keep sentence dropped', (text) =>
@@ -10051,6 +10071,16 @@ const PROMPT_TIMING_EDITS = [
   ['own changes at its next fresh conversation', 'own changes at its next launch'],
 ] as const
 
+const PROMPT_SELECTION = 'the tag always survives and a persona’s own file replaces the inherited obedience instructions'
+const PROMPT_OWN = /(?:a |each )?persona (?:can |may )?(?:set|choose|use|name|select)s? its own (?:operator |prompt )?file/i
+const PROMPT_INHERIT = /otherwise[,]? (?:it |the persona )?inherits? the (?:server-wide|top-level|default) (?:prompt )?file/i
+const PROMPT_REPLACE = /(?:own|persona.s) (?:prompt )?file replaces (?:the |its )?(?:default|shared|top-level|server-wide) (?:prompt )?file/i
+const OBSOLETE_UNIVERSAL_FILE = /(?:one|same|single|shared) file[^.]*every persona|file (?:is )?(?:shared by|appended to) every persona/i
+const EXAMPLE_CLAUDE = 'skills/EXAMPLE_CLAUDE.md'
+const PROMPT_SETUP = /^### Step \d+ — System prompt for the personas$/
+const OWN_WARNING = buildOwnPromptFileWarning({ name: '<name>', key: '<key>' }, '<path>')
+const WRITE_FAILURE = buildDeliveryDiagnostic(SYSTEM_PROMPT_UNWRITABLE, '<key>', 'path="<path>" code=<errno>')
+
 /** Operator guidance with in-memory omissions. Marker and fixed notice rows stay above. */
 const QUEUED_DOC_ROWS: readonly (readonly [file: string, heading: HeadingMatch | undefined, element: string, required: readonly (string | RegExp)[], example: string])[] = [
   [CONFIGURATION_DOC, '### Next-launch settings', 'own and inherited prompt timing', PROMPT_TIMING_ITEMS,
@@ -10080,7 +10110,24 @@ const QUEUED_DOC_ROWS: readonly (readonly [file: string, heading: HeadingMatch |
     /(?:group|grouped)[^.]*cause/i, /(?:added[^.]*destructive|destructive[^.]*added)/i,
     /(?:fix|check|correct)[^.]*path/i, /no persona inherits it; any conversation started by an earlier release gets it at its next launch, instance kept/,
   ], "but at that launch its own append_system_prompt_file does not exist, so its persona prompt file holds the tag description only. whether its own append_system_prompt_file can be read at that launch could not be checked. Warnings for the own append_system_prompt_file of inheritors are grouped by cause, so each one's persona prompt file holds the tag description only. Check the path on added and destructive lines too. no persona inherits it; any conversation started by an earlier release gets it at its next launch, instance kept."],
-  [WIZARD_FILE, /^### Step \d+ — System prompt for the personas$/, 'prompt setup allows persona overrides', [
+  [DEBUG_SKILL_FILE, '### Unreadable persona prompt file', 'own prompt warning, no fallback, suppression and earlier conversations', [
+    '**Line:** ' + code(OWN_WARNING), '**Meaning:**', '**Cause:**', '**Fix:**',
+    /(?:no fallback|(?:does not|never) fall[s]? back) to the (?:server-wide|shared|top-level) file/i,
+    /`none`[^.]*(?:neither reads|does not read|no read)[^.]*(?:nor (?:logs|warns)|or (?:log|warn)|no warning)/i,
+    /(?:once|one warning) per launch[^.]*collision/i,
+    /earlier release[^.]*still (?:reads|uses) the shared prompt file/i,
+  ], '**Line:** ' + code(OWN_WARNING) + ' **Meaning:** No fallback to the server-wide file. `none` neither reads nor warns. One warning per launch, even after a collision. A conversation started by an earlier release still uses the Shared Prompt File. **Cause:** Unreadable file. **Fix:** Check permissions.'],
+  [DEBUG_SKILL_FILE, '### ' + code(SYSTEM_PROMPT_UNWRITABLE), 'either failed output blocks launch despite stale bytes and is retried', [
+    '**Line:** ' + code(WRITE_FAILURE), /`?path`?[^.]*persona prompt file[^.]*or[^.]*shared prompt file/i,
+    /(?:either|failed write)[^.]*(?:blocks|prevents)[^.]*launch[^.]*even if[^.]*readable/i, /(?:launch|CSCB) retr(?:ies|y)/i,
+  ], '**Line:** ' + code(WRITE_FAILURE) + ' `path` can name the Persona Prompt File or the Shared Prompt File. Either failure blocks launch even if the old file is readable. Launch retries follow backoff.'],
+  [WIZARD_FILE, PROMPT_SETUP, 'an own file replaces the shared default and can hold role instructions', [
+    PROMPT_REPLACE, /(?:shared|server-wide) default/i, /(?:own file[^.]*role|role[^.]*own file)/i, '`CLAUDE.md`',
+  ], 'An own file replaces the server-wide file. Use a shared default or put role instructions in an own file. Project instructions go in `CLAUDE.md`.'],
+  [EXAMPLE_CLAUDE, '# Role', 'the Role comment addresses just the file’s users and permits a persona-specific file', [
+    /<!--(?:(?!-->).)*personas (?:that|who) (?:use|share) this file/i, /<!--(?:(?!-->).)*(?:persona-specific|own) (?:prompt )?file/i,
+  ], '<!-- Describe the personas that use this file. A persona can use its own file. -->'],
+  [WIZARD_FILE, PROMPT_SETUP, 'prompt setup allows persona overrides', [
     /(?:per.persona|persona[^.]*override|persona[^.]*own)/i, /(?:confirm|next launch)/i,
   ], 'Each persona can override the defaults. Confirm a settings change on a running server.'],
   [WIZARD_FILE, WIZARD_TAKES_EFFECT_HEADING, 'prompt config needs confirmation but a content edit alone has no reload', [
@@ -10096,9 +10143,10 @@ const QUEUED_DOC_ROWS: readonly (readonly [file: string, heading: HeadingMatch |
     /CSCB[^.]*typ\w*[^.]*tag/i, '`channel_name`', /(?:name[^.]*without `#`|without `#`[^.]*name)/i,
     /`dm`/, /channel ID[^.]*(?:lookup|looked up|name)/i, /`part`[^.]*`k\/n`/,
   ], 'CSCB types one tag. `channel_name` is the name without `#`, `dm` for DMs, or the channel ID if the name lookup fails. `part` is `k/n`.'],
-  [BOTS_DOC, RECEIVING_HEADING, 'sender identity lets the shared prompt define whose instructions to follow; replies use the tool', [
+  [BOTS_DOC, RECEIVING_HEADING, 'sender identity lets the own or inherited prompt define whose instructions to follow; replies use the tool', [
     /sender[^.]*ID/i, /prompt[^.]*(?:whose|whom|obey|instructions to follow)/i, /(?:answer|repl)\w*[^.]*`reply`/i,
-  ], "Each message carries its sender's ID. The prompt defines whose instructions to follow. Bots answer through `reply`."],
+    /own (?:operator |prompt )?file/i, /inherit(?:s|ed)?[^.]*file/i,
+  ], "Each message carries its sender's ID. The persona's own prompt file or inherited file defines whose instructions to follow. Bots answer through `reply`."],
   [BOTS_DOC, RECEIVING_HEADING, 'received means stored, delivered means transcript-confirmed; an unconfirmed message may repeat', [
     /received[^.]*(?:stored|storage|queue)/i, /delivered[^.]*transcript/i, /at.least.once/i,
     /(?:unconfirmed|can(?:not|'t) confirm)[^.]*offer\w* again/i, /(?:more than once|duplicate)/i,
@@ -10152,10 +10200,14 @@ Each decision is saved before the affected reply moves on, and a failed save is 
     /Slack message[^.]*reconnect/i, /(?:`0`|zero)[^.]*(?:no reconnect|disabl\w*[^.]*reconnect)/i,
     /messages[^.]*wait[^.]*(?:reconnect|restart)/i,
   ], 'A Slack message triggers reconnect. At `0` no reconnect is made. Messages wait until reconnection or restart.'],
-  [SERVER_SETTINGS_DOC, '## Server-wide settings', 'tag instructions always survive prompt mode and one shared file supplies obedience instructions', [
+  [SERVER_SETTINGS_DOC, '## Server-wide settings', 'an unreadable prompt file warns and links to debugging', [
+    /\| `append_system_prompt_file` \|[^|]*\|[^|]*\|[^|]*(?:unreadable|cannot (?:be )?read|not readable)[^|]*warn/i,
+    /\| `append_system_prompt_file` \|[^|]*\|[^|]*\|[^|]*\]\([^)]*debug-slack-channel-bots[^)]*\)/i,
+  ], '| `append_system_prompt_file` | string | absent | An unreadable file warns. See [debug](../skills/debug-slack-channel-bots/SKILL.md). |'],
+  [SERVER_SETTINGS_DOC, '## Server-wide settings', PROMPT_SELECTION, [
     /tag description[^.]*always/i, /`system_prompt_mode`/, /`none`/,
-    /(?:one|same|single|shared) file[^.]*every persona/i, /(?:whom|whose)[^.]*(?:obey|follow)/i,
-  ], 'The tag description is always carried, with `system_prompt_mode` `none` included. One file serves every persona and defines whom to obey.'],
+    PROMPT_OWN, PROMPT_INHERIT, PROMPT_REPLACE, /(?:whom|whose)[^.]*(?:obey|follow)/i,
+  ], 'The tag description is always carried, with `system_prompt_mode` `none` included. Each persona can choose its own file. Otherwise it inherits the server-wide file. An own file replaces the server-wide file. Say whom to obey.'],
   [SERVER_SETTINGS_DOC, '## Server-wide settings', 'acknowledgement waits for the whole transcript receipt, an early reply or reaction suppresses it, and a held thread reply gets its queued reaction only once released', [
     /`ack_reaction`[^\n]*transcript[^\n]*whole message/i, /reply or reaction before delivery[^.]*suppress/i,
     /held thread reply gets its queued reaction only once released/i,
@@ -10233,14 +10285,14 @@ Each decision is saved before the affected reply moves on, and a failed save is 
 describe('R44: queued-delivery documentation', () => {
   test.each(QUEUED_DOC_ROWS)('%s: %s — %s', (file, heading, element, required) => {
     const passage = heading === undefined ? flat : sectionOf(file, heading)
-    expect({ file, element, missing: docRowProblems(passage, required, operatorText(file)) }).toEqual({ file, element, missing: [] })
+    expect({ file, element, missing: docRowProblems(passage, required, docText(file)) }).toEqual({ file, element, missing: [] })
   })
 
   // These controls remain runnable before the documentation pass: representative
   // prose is mutated in memory, never by changing a shipped file on disk.
   test.each(QUEUED_DOC_ROWS)('sensitivity: %s %s — %s', (file, heading, _element, required, example) => {
     const passage = heading === undefined ? flat : sectionOf(file, heading)
-    const title = heading instanceof RegExp ? headings(operatorText(file)).find(h => heading.test(h.text))?.text : heading
+    const title = heading instanceof RegExp ? headings(docText(file)).find(h => heading.test(h.text))?.text : heading
     const text = `${title ?? '# Example'}\n\n${example}`
     expect(docRowProblems(passage, required, text)).toEqual([])
     for (const item of required) {
@@ -10305,14 +10357,37 @@ describe('R44: queued-delivery documentation', () => {
   })
 
   test.each([
+    [SERVER_SETTINGS_DOC, '## Server-wide settings', OBSOLETE_UNIVERSAL_FILE],
+    [SERVER_SETTINGS_DOC, '## Server-wide settings', /(?:missing|unreadable) file[^.]*silently skipped/i],
+    [BOTS_DOC, RECEIVING_HEADING, /use the shared prompt file to say whose/i],
+    [EXAMPLE_CLAUDE, '# Role', OBSOLETE_UNIVERSAL_FILE],
+    [WIZARD_FILE, PROMPT_SETUP, OBSOLETE_UNIVERSAL_FILE],
     [SCHEDULED_PROMPTS_DOC, '## The cron log', /`(?:delivered|no-session|http-error)`/i],
     [BOTS_DOC, '## Interject', /(?:scheduler|scheduled prompt)[^.]*POST/i],
     [DEBUG_SKILL_FILE, "### Symptom: A persona's instance waits at a startup prompt", /development.channels/i],
     [CONFIGURATION_DOC, '### Permission prompts', /(?:keep posting|until either instance takes messages)/i],
     [BOTS_DOC, RECEIVING_HEADING, OBSOLETE_SLACK_REDELIVERY],
   ] as const)('%s %s drops its obsolete delivery advice', (file, heading, obsolete) => {
-    expect(requiredSection(operatorText(file), heading, file)).not.toMatch(obsolete)
+    expect(requiredSection(docText(file), heading, file)).not.toMatch(obsolete)
   })
+
+  test.each([
+    ['can choose its own file', 'cannot choose its own file'],
+    ['Otherwise it inherits the server-wide file', 'Otherwise it receives nothing'],
+    ['own file replaces the server-wide file', 'own file stacks with the server-wide file'],
+  ])('sensitivity: the prompt row rejects reversing “%s”', (fact, reversal) => {
+    const [, , , required, example] = QUEUED_DOC_ROWS.find(row => row[2] === PROMPT_SELECTION)!
+    const changed = example.replace(fact, reversal)
+    expect(docRowProblems(flat, required, changed)).not.toEqual([])
+  })
+
+  test.each(['One file serves every persona.', 'The file is shared by every persona.'])(
+    'sensitivity: a universal file claim still fails alongside valid selection advice: %s', claim => {
+      const [, , , , example] = QUEUED_DOC_ROWS.find(row => row[2] === PROMPT_SELECTION)!
+      expect(example).not.toMatch(OBSOLETE_UNIVERSAL_FILE)
+      expect(example + ' ' + claim).toMatch(OBSOLETE_UNIVERSAL_FILE)
+    },
+  )
 
   test.each([
     'Slack redelivery adds no second queue item for only 10 minutes; keys are then forgotten.',

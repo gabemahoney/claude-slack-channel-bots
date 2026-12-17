@@ -587,12 +587,26 @@ evidence may no longer qualify after restart.
 - **Cause:** A configuration change removed that key while work was open.
 - **Fix:** Restore the same persona key to deliver its retained queue. A different key does not inherit the items.
 
+### Unreadable persona prompt file
+
+- **Line:** `[slack] system prompt: persona "<name>" (key=<key>) append_system_prompt_file not readable; its persona prompt file holds the tag description only: <path>`
+- **Meaning:** In `append` mode CSCB wrote only the tag description to this persona’s generated file. It never falls back to the server-wide file. A conversation started by an earlier release still uses the Shared Prompt File when it rereads its prompt.
+- **Cause:** The persona’s own file is missing, isn’t a regular file or can’t be read by the server. CSCB warns once per launch, even after a collision and retry. Mode `none` neither reads this persona’s own file nor warns about it.
+- **Fix:** Check the path and the server user’s read access. Restore the file or [confirm a corrected setting](#confirming-a-pending-change), then check [when the conversation picks it up](#next-launch-and-server-wide-settings).
+
+### Unreadable server-wide prompt file
+
+- **Line:** `[slack] template: append_system_prompt_file not readable, omitting flag: <path>`
+- **Meaning:** CSCB omits the unreadable operator text from each generated file that needs it. Despite “omitting flag”, the launch still uses `--append-system-prompt-file` and the tag description.
+- **Cause:** The server-wide path is missing, isn’t a regular file or can’t be read. CSCB can warn at server start and once per unreadable path per launch, even if the launching persona overrides the file, because CSCB also prepares the Shared Prompt File.
+- **Fix:** Check the top-level path and the server user’s read access. Restore the file or [confirm the corrected default](#confirming-a-pending-change).
+
 ### `system-prompt-unwritable`
 
-- **Line:** `[slack] system-prompt-unwritable: persona="<name>" (key=<key>) path="<path>" code=<errno>`
-- **Meaning:** CSCB cannot write the shared bot system prompt, so this persona is not launched.
-- **Cause:** The state directory or its disk cannot be written.
-- **Fix:** Check the named file, state directory permissions, mount and free space. Launch retries follow the existing backoff; other personas continue.
+- **Line:** `[slack] system-prompt-unwritable: persona=<key> path="<path>" code=<errno>`
+- **Meaning:** `path` names the generated Persona Prompt File or Shared Prompt File. Either write failure blocks this persona’s launch even if an older file is readable. At server startup, `persona=server-start` means the initial Shared Prompt File write failed and startup continues.
+- **Cause:** The server could not write or replace the named file. `code` gives the filesystem error code or `unknown`.
+- **Fix:** Check the state directory’s permissions, mount and free space. Launch retries follow the usual backoff, and other personas can still launch if their writes succeed.
 
 ### `persona-thread-stamp-undecided`
 

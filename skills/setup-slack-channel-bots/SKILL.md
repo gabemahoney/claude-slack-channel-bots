@@ -580,14 +580,16 @@ checks the rules with it. Never set or change it here.
 
 ### Step 7 — System prompt for the personas
 
-`append_system_prompt_file` names a file appended to every persona's system
-prompt. Without one, a persona may answer in its terminal, which nobody sees,
-instead of in Slack.
+`append_system_prompt_file` names the operator instructions to append after
+CSCB’s tag description. A persona’s own file replaces the server-wide file,
+so include any Slack reply instructions the persona still needs.
 
 1. Read the template, `<package-root>/skills/EXAMPLE_CLAUDE.md`, and show it to
    the operator.
-2. Ask what the personas should do. The file is shared by every persona, so
-   keep persona-specific instructions in each working directory's `CLAUDE.md`.
+2. Ask which instructions belong in the shared default. For a different role,
+   a persona can name its own file in its `config.json` entry and keep its
+   role instructions there. Keep project instructions in the working
+   directory’s `CLAUDE.md`.
 3. Write `$STATE_DIR/system-prompt.md` from the template, keeping its
    Communication and persona sections and adapting its Role section to the
    operator's answer.
@@ -597,9 +599,9 @@ instead of in Slack.
 
 If each working directory's `CLAUDE.md` already tells its persona everything,
 including to answer through the Slack `reply` tool, the operator can set
-`"system_prompt_mode": "none"` instead: only `CLAUDE.md` is used and
-`append_system_prompt_file` is ignored. If the operator skips this step, warn
-them that personas may not answer in Slack.
+`"system_prompt_mode": "none"` to ignore `append_system_prompt_file` and
+keep CSCB’s tag description. If the operator skips this step, warn them that
+personas may answer only in their terminals, where nobody sees the reply.
 
 Each persona can override either prompt setting independently. On a running
 server, confirm changes to these keys as described in Step 10.

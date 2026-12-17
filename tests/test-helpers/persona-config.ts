@@ -209,12 +209,17 @@ export function makeStandInPersonaConfig(
   overrides: Partial<Omit<PersonaConfig, 'personas'>> = {},
 ): SupportedPersonaConfig {
   return makeMultiPersonaConfig(
-    Object.entries(personas).map(([id, spec]): PersonaSpec => ({
-      name: id,
-      key: id,
-      channels: [{ id, delivery: 'all' as const }], permission_prompts: id,
-      ...spec,
-    })),
+    Object.entries(personas).map(([key, spec]): PersonaSpec => {
+      // Launch fixtures use lowercase keys. Keep their Slack channel IDs
+      // uppercase, including for legacy callers that supply the ID as the key.
+      const id = key.toUpperCase()
+      return {
+        name: key,
+        key,
+        channels: [{ id, delivery: 'all' }], permission_prompts: id,
+        ...spec,
+      }
+    }),
     baseDir,
     overrides,
   )

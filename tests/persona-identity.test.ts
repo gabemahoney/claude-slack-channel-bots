@@ -46,6 +46,7 @@ import {
   personaKey,
   personaLabels,
   personaSpawnEnv,
+  personaSystemPromptPath,
   personaTmuxSessionName,
   quotedPersonaSessionName,
   renderPersonaRef,
@@ -166,6 +167,25 @@ describe('fit constraints', () => {
 // ---------------------------------------------------------------------------
 
 describe('derived identifiers', () => {
+  test.each([
+    ['ops_bot', 'bot-system-prompt.ops_bot.md'],
+    ['!!!', 'bot-system-prompt.e84c538e.md'],
+    ['Release Coordinator For The Platform Team', 'bot-system-prompt.release_coordinator_for_the_platform_tea_14d20503.md'],
+  ])('the prompt path keeps the full key for %p', (name, filename) => {
+    const state = makeTempDir()
+    const key = personaKey(name)
+    const path = join(state, filename)
+    expect(personaSystemPromptPath(state, key)).toBe(path)
+    mkdirSync(path)
+    expect(personaSystemPromptPath(state, key)).toBe(path)
+  })
+
+  test.each(['', 'Ops', 'a-b', '../other', 'a/b', 'a\nb', 'a'.repeat(PERSONA_KEY_MAX_LENGTH + 1)])(
+    'the prompt path rejects an invalid key %p', key => {
+      expect(() => personaSystemPromptPath(makeTempDir(), key)).toThrow('Invalid persona key')
+    },
+  )
+
   test('instance ID is cscb_<key> and tmux name is slack_bot_<key>', () => {
     expect(personaInstanceId('ops_bot_5e2526f3')).toBe('cscb_ops_bot_5e2526f3')
     expect(personaTmuxSessionName('ops_bot_5e2526f3')).toBe('slack_bot_ops_bot_5e2526f3')

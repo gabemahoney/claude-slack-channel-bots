@@ -44,10 +44,12 @@ cp "${FIXTURES}/stub-claude.sh" "${STUB_BIN_DIR}/claude"
 chmod +x "${STUB_BIN_DIR}/claude"
 export PATH="${STUB_BIN_DIR}:${PATH}"
 
-# The stub records each launch's argument list, one line per launch, in this
-# file beside it; start from none so only this run's launches are read.
+# Start with empty launch records and a fresh state directory so no earlier
+# generated file can satisfy the prompt assertion.
 LAUNCH_ARGS_FILE="${STUB_BIN_DIR}/stub-claude-launch-args"
-rm -f "${LAUNCH_ARGS_FILE}"
+LAUNCHES="${STUB_BIN_DIR}/stub-claude-launches.jsonl"
+rm -f "${LAUNCH_ARGS_FILE}" "${LAUNCHES}"
+DRIVER_STATE_DIR="$(mktemp -d "${STUB_BIN_DIR}/state.XXXXXX")"
 
 command -v claude >/dev/null 2>&1 \
     || fail "stub claude not resolvable on PATH after install"
@@ -64,6 +66,7 @@ git -C "${DRIVER_WORKING_DIRECTORY}" init -q 2>/dev/null || true
 # shown on failure; keep stdout (DRIVER: markers) for the phase asserts.
 set +e
 CSCB_PKG_DIR="${PKG_DIR}" \
+SLACK_STATE_DIR="${DRIVER_STATE_DIR}" \
 DRIVER_STUB_MODES_FILE="${STUB_BIN_DIR}/stub-claude-modes" \
 DRIVER_PERSONA="${DRIVER_PERSONA}" \
 DRIVER_PERSONA_CHANNEL="${DRIVER_PERSONA_CHANNEL}" \
@@ -95,10 +98,20 @@ done
 SESSION_ID="$(sed -n 's/^DRIVER: SESSION_ID //p' /tmp/test-4-driver.out)"
 [[ "${SESSION_ID}" =~ ^[a-f0-9-]{36}$ ]] || fail "missing fresh session identity"
 
-# 4. Both launches carried `--system-prompt-snapshot off` (the template
-#    installed from a config without `fresh_system_prompt`): the stub recorded
-#    one line per launch, the fresh one then the resumed one (phase 2's
-#    `resumed` result), and each holds the two words adjacent, in that order.
+# All three launches carry the snapshot pair and replay the same persona
+# argument. Check whole elements in the JSON record, independent of quoting.
+# The fixture's name is already in key form.
+PROMPT="${DRIVER_STATE_DIR}/bot-system-prompt.${DRIVER_PERSONA}.md"
+INSTANCE="$(bun "${FIXTURES}/fmk-texts.ts" personaInstanceId "${DRIVER_PERSONA}")"
+jq -se --arg id "${INSTANCE}" --arg cwd "$(realpath -e -- "${DRIVER_WORKING_DIRECTORY}")" \
+    --arg path "${PROMPT}" --arg flag --append-system-prompt-file '
+    length == 3 and all(.[]; .instance_id == $id and .cwd == $cwd and
+      (.argv | map(select(startswith($flag))) == [$flag] and .[index($flag) + 1] == $path))
+' "${LAUNCHES}" > /dev/null || fail "expected fresh, resumed and held-startup launches naming only ${PROMPT}"
+[[ -f "${PROMPT}" && ! -L "${PROMPT}" ]] && \
+    bun "${FIXTURES}/fmk-texts.ts" TAG_DESCRIPTION | cmp -s - "${PROMPT}" \
+    || fail "missing or incorrect tag-only prompt at ${PROMPT}"
+
 test -f "${LAUNCH_ARGS_FILE}" \
     || fail "launch arguments: the stub recorded no launch (${LAUNCH_ARGS_FILE} is absent)"
 LAUNCH_COUNT="$(wc -l < "${LAUNCH_ARGS_FILE}")"
