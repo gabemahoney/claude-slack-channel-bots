@@ -1735,11 +1735,14 @@ kit is development-only; none of it is in the npm package.
 | `scripts/ad-gate/template/filter-regression.ts`, `perm-stub-claude.sh` | The permission filter regression and its stub `claude`: a real candidate row held in a fallen-back permission request past the default 30 s must still be listed by the shipped CSCB's prompt query |
 | `scripts/ad-gate/template/filter-setup.ts` | Sets up the filter row through the pinned client's resolved binary with `--delivery busy_send` at AD 0.19.0 or later, or through that client below 0.19.0; staged and hashed with the other template files |
 | `scripts/ad-gate/template/patch-client-check.py` | Adapts the tag's `ad-client-check.sh` to the candidate binary beside CSCB's own pinned client |
+| `scripts/ad-gate/template/patch-gate-fixtures.py` | Applies the reviewed fixture diffs to copied tests by content and requires the pause-key postcheck |
+| `scripts/ad-gate/template/cscb-tests-by9b.diff`, `cscb-tests-bqzj.diff` | Reviewed stub pause-key and get-many fixture fixes, restricted to the three files named under [The job image](#the-job-image) |
 
 - **The scripts.** Every `tests/integration/test-*.sh` at the release's tag
   `v<X.Y.Z>`, except the `-fmk-real-` scripts, which need a model key, and
-  test-13, whose switch-over remains outside the gate's reviewed set:
-  33 scripts at v0.18.6. The tag's own `tests/runner.sh`
+  test-13, whose switch-over remains outside the gate's reviewed set.
+  The image applies only the reviewed fixture adaptations below to its copied
+  tests; unsupported fixture content fails the build. The tag's own `tests/runner.sh`
   and `docker/entrypoint.sh` run them against that version's npm package and
   the candidate binary.
 - **The roles.** The candidate always; the reference, an earlier AD release,
@@ -1766,8 +1769,9 @@ one job:
   HOME, `/home/testuser`, with one `server.pid` path, and the scripts share
   fixed ports (the MCP server's `127.0.0.1:3100`). Two shards in one
   container would collide on both.
-- **No way around them.** The tests come from the release tag and cannot
-  change, and the scheduler offers no PID or mount namespace option.
+- **No way around them.** The tag's runner and isolation rules stay unchanged
+  by the reviewed fixture adaptations, and the scheduler offers no PID or
+  mount namespace option.
 - **The 8-CPU job cap.** One job gets at most 8 CPUs; six concurrent
   ordinary 2-CPU shards use 12 across their jobs.
 
@@ -1905,6 +1909,25 @@ Without a returned ID, teardown of the isolated job cleans up any launch.
 The template's `Dockerfile` mirrors the `/ci` image at the tag
 (`docker/Dockerfile.test.base` and `docker/Dockerfile.test`), except:
 
+- **Reviewed fixture adaptations.** In both AD roles, immediately after copying
+  the tagged tests to `/tests`, `patch-gate-fixtures.py` applies only the
+  checked-in b.y9b/b.qzj diffs to `tests/integration/fixtures/stub-claude.sh`,
+  `tests/integration/fixtures/displayed-states.ts` and
+  `tests/integration/test-14-fmk-kill-fails.sh`. This is the only reviewed
+  exception to the archived-test patch ban; the input archive, package,
+  client pin and timing runner remain unchanged.
+
+  Both complete diffs are preflighted before either is written. Forward-only
+  applicability means apply; reverse-only means already present; neither or
+  both means refuse. Content selects the action, not the version label;
+  unknown, incomplete or conflicting forms fail the image build.
+
+  Reverse checks verify the resolved patches, then a mandatory source
+  postcheck verifies the stub's ISIG-off reader, C-u/C-c composer clearing
+  and CSI-u Enter submission through `handle_line`, even when both patches
+  were already present. Missing or ambiguous handlers fail the build;
+  comments cannot satisfy the check. Never patch the timing runner or split
+  ACK into another job.
 - The candidate's binary, admin tool and `install.sh` take
   `/opt/agent-director`'s paths, and its `release.json` names them beside
   CSCB's own pinned client. The build fails unless the binary reports the
@@ -2162,6 +2185,16 @@ incomplete reference run never becomes a pass.
   tool's version and the installed files' digests, and proves test-47's
   install of the downgrade fixture resolves with no network (see
   [The job image](#the-job-image)).
+- **Fixture evidence.** The job's `build.log` records
+  `patch-gate-fixtures: CSCB <version>: <b.y9b|b.qzj>: applied` or
+  `already present`, then `patch-gate-fixtures: CSCB <version>: pause postcheck passed`.
+  The manifest's `tests_commit` still identifies the original archive;
+  `verdict.json`'s kit hashes identify the patcher and both exact diff assets.
+
+  A failure prints `ERROR: patch-gate-fixtures: CSCB <version>: <patch/stage>: <cause>`
+  in `build.log` (preflight, apply, verification or pause postcheck).
+  Review unsupported fixture content; do not skip the adaptation or weaken
+  its checks. This is an image-build failure, never an excusable script failure.
 - **After the run,** each job's `ad-gate: manifest:` line must equal its
   context's manifest. Each job's name (`adg-<v>-<cand|ref>-s<k>`) and
   context directory must be its shard's and its role's, and every job of a

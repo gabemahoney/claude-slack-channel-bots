@@ -1371,6 +1371,251 @@ describe('submitCommands: burst-driver shards (b.ya4)', () => {
 
 const REPO_ROOT = join(import.meta.dir, '..')
 
+const FIXTURE_ADAPTATIONS = ['patch-gate-fixtures.py', 'cscb-tests-by9b.diff', 'cscb-tests-bqzj.diff'] as const
+const GATE_TEMPLATE = join(REPO_ROOT, 'scripts/ad-gate/template')
+const HISTORICAL_FIXTURES = join(import.meta.dir, 'fixtures/ad-gate/cscb-0.19.5')
+const HISTORICAL_PATHS = [
+  'tests/integration/fixtures/stub-claude.sh',
+  'tests/integration/fixtures/displayed-states.ts',
+  'tests/integration/test-14-fmk-kill-fails.sh',
+] as const
+// Independent oracle from the reviewed defect-3 design, not the patcher's output.
+const PATCHED_FIXTURE_HASHES = [
+  'f71981f7805751368944bc9b32f2fb0f8d7b9d123a7f6d086342edbe2b1bcfe3',
+  '32930312478cad2f71f47440add115bae35d9eede7e5c2f3a121716284bc81e2',
+  '40a6eea15bfc8912a0b7bf3452bac4985556511e549f0030f5e3caf4e62a013b',
+]
+
+function requireFixtureAdaptations(): void {
+  for (const asset of FIXTURE_ADAPTATIONS) {
+    expect(existsSync(join(GATE_TEMPLATE, asset)), `b.sms missing fixture adaptation: ${asset}`).toBe(true)
+  }
+}
+
+describe('b.sms defect 3 archived gate fixtures', () => {
+  function withArchive(run: (dir: string, copied: string) => void): void {
+    const dir = mkdtempSync(join(tmpdir(), 'ad-gate-fixtures-'))
+    try {
+      mkdirSync(join(dir, 'home'))
+      cpSync(HISTORICAL_FIXTURES, join(dir, 'archive'), { recursive: true })
+      cpSync(join(dir, 'archive'), join(dir, 'copied'), { recursive: true })
+      writeFileSync(join(dir, 'copied/tests/unrelated.txt'), 'leave this alone\n')
+      run(dir, join(dir, 'copied'))
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }
+
+  function snapshot(base: string): (string | null)[] {
+    return [...HISTORICAL_PATHS, 'tests/unrelated.txt'].map(path =>
+      existsSync(join(base, path)) ? readFileSync(join(base, path), 'utf8') : null)
+  }
+
+  function patch(dir: string, copied: string, version = '0.19.5', diffs = FIXTURE_ADAPTATIONS.slice(1).map(name => join(GATE_TEMPLATE, name))) {
+    // Explicit absence failure: refusal cases must not pass on Python's ENOENT.
+    requireFixtureAdaptations()
+    const result = Bun.spawnSync([join(resolveToolDir('python3')!, 'python3'), '-I', join(GATE_TEMPLATE, FIXTURE_ADAPTATIONS[0]), join(copied, 'tests'), version, ...diffs], {
+      cwd: copied,
+      env: hostSafeChildEnv(join(dir, 'home'), { tools: ['git', 'python3'], extras: { GIT_CONFIG_NOSYSTEM: '1' } }),
+      stdout: 'pipe', stderr: 'pipe', timeout: 2_000,
+    })
+    expect(result.signalCode ?? null).toBeNull()
+    return { code: result.exitCode, log: result.stdout.toString() + result.stderr.toString() }
+  }
+
+  function gitApply(dir: string, copied: string, diff: string, check?: 'forward' | 'reverse'): void {
+    const result = Bun.spawnSync([join(resolveToolDir('git')!, 'git'), 'apply', '-p1', ...(check ? ['--check'] : []), ...(check === 'reverse' ? ['--reverse'] : []), diff], {
+      cwd: copied,
+      env: hostSafeChildEnv(join(dir, 'home'), { tools: ['git'], extras: { GIT_CONFIG_NOSYSTEM: '1' } }),
+      stdout: 'pipe', stderr: 'pipe', timeout: 2_000,
+    })
+    expect(result.exitCode, result.stderr.toString()).toBe(0)
+  }
+
+  function reviewedBytes(copied: string): void {
+    expect(HISTORICAL_PATHS.map(path => createHash('sha256').update(readFileSync(join(copied, path))).digest('hex'))).toEqual(PATCHED_FIXTURE_HASHES)
+  }
+
+  function prepareFixed(dir: string, copied: string): void {
+    requireFixtureAdaptations()
+    for (const asset of FIXTURE_ADAPTATIONS.slice(1)) gitApply(dir, copied, join(GATE_TEMPLATE, asset))
+    reviewedBytes(copied)
+  }
+
+  test('historical fixtures retain their recorded source identity and bytes', () => {
+    const manifest = JSON.parse(readFileSync(join(HISTORICAL_FIXTURES, 'manifest.json'), 'utf8'))
+    expect(manifest.map((file: { path: string }) => file.path)).toEqual([...HISTORICAL_PATHS])
+    for (const file of manifest) {
+      expect(file.sourceCommit).toBe('dd0db0001d3d5f242af086d054ce10b5371621d0')
+      expect(createHash('sha256').update(readFileSync(join(HISTORICAL_FIXTURES, file.path))).digest('hex')).toBe(file.sha256)
+    }
+    expect(manifest.map((file: { patchedSha256: string }) => file.patchedSha256)).toEqual(PATCHED_FIXTURE_HASHES)
+  })
+
+  test('patches v0.19.5 gate fixtures to the reviewed fixes', () => withArchive((dir, copied) => {
+    const original = snapshot(join(dir, 'archive'))
+    const result = patch(dir, copied)
+    expect(result.code, result.log).toBe(0)
+    expect(result.log).toMatch(/applied/i)
+    expect(result.log).toMatch(/pause/i)
+    reviewedBytes(copied)
+    expect(snapshot(join(dir, 'archive'))).toEqual(original)
+    expect(readFileSync(join(copied, 'tests/unrelated.txt'), 'utf8')).toBe('leave this alone\n')
+  }))
+
+  test.each(['different-version', 'already-fixed', 'mixed'] as const)('selects fixture patches by content and is idempotent: %s', form => withArchive((dir, copied) => {
+    requireFixtureAdaptations()
+    if (form === 'already-fixed') prepareFixed(dir, copied)
+    if (form === 'mixed') gitApply(dir, copied, join(GATE_TEMPLATE, 'cscb-tests-bqzj.diff'))
+    const before = snapshot(copied)
+    const version = form === 'different-version' ? '9.8.7' : '0.19.5'
+    const first = patch(dir, copied, version)
+    expect(first.code, first.log).toBe(0)
+    reviewedBytes(copied)
+    if (form === 'already-fixed') expect(snapshot(copied)).toEqual(before)
+    if (form !== 'different-version') expect(first.log).toMatch(/already present/i)
+    if (form === 'mixed') expect(first.log).toMatch(/applied/i)
+    const fixed = snapshot(copied)
+    const second = patch(dir, copied, version)
+    expect(second.code, second.log).toBe(0)
+    expect(second.log).toMatch(/already present/i)
+    expect(snapshot(copied)).toEqual(fixed)
+  }))
+
+  test.each(['damaged-bqzj', 'missing-stub', 'missing-details', 'missing-diff', 'partial-bqzj'] as const)(
+    'refuses unknown or partially patched fixtures before writing: %s', form => withArchive((dir, copied) => {
+      requireFixtureAdaptations()
+      const diffs = FIXTURE_ADAPTATIONS.slice(1).map(name => join(GATE_TEMPLATE, name))
+      if (form === 'partial-bqzj') {
+        gitApply(dir, copied, diffs[1])
+        cpSync(join(dir, 'archive', HISTORICAL_PATHS[2]), join(copied, HISTORICAL_PATHS[2]))
+      }
+      if (form === 'damaged-bqzj') writeFileSync(join(copied, HISTORICAL_PATHS[1]), '// unsupported fixture\n')
+      if (form === 'missing-stub') rmSync(join(copied, HISTORICAL_PATHS[0]))
+      if (form === 'missing-details') rmSync(join(copied, HISTORICAL_PATHS[1]))
+      if (form === 'missing-diff') diffs[1] = join(dir, 'missing-bqzj.diff')
+      const before = snapshot(copied)
+      const result = patch(dir, copied, '0.19.5', diffs)
+      expect(result.code, result.log).not.toBe(0)
+      expect(result.log).toContain('0.19.5')
+      expect(result.log).toMatch(form === 'missing-stub' ? /(?:b\.y9b|by9b|stub)/i : /(?:b\.qzj|bqzj|displayed-states)/i)
+      expect(snapshot(copied)).toEqual(before)
+    }),
+  )
+
+  test('refuses ambiguous patch applicability before writing either patch', () => withArchive((dir, copied) => {
+    requireFixtureAdaptations()
+    const path = HISTORICAL_PATHS[1]
+    const context = ['// ambiguity context 1', '// ambiguity context 2', '// ambiguity context 3']
+    const block = (marker: string) => [...context, `// ${marker}`, ...context].join('\n') + '\n'
+    const start = readFileSync(join(copied, path), 'utf8').split('\n').length + 1
+    // Both sides occur in the file, so either direction can independently
+    // replace its own block. The real stub patch still needs applying.
+    appendFileSync(join(copied, path), '\n' + block('before') + '\n' + block('after'))
+    const ambiguous = join(dir, 'ambiguous-bqzj.diff')
+    const contextDiff = context.map(line => ' ' + line).join('\n')
+    writeFileSync(ambiguous, `diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n@@ -${start},7 +${start},7 @@\n${contextDiff}\n-// before\n+// after\n${contextDiff}\n`)
+    const by9b = join(GATE_TEMPLATE, 'cscb-tests-by9b.diff')
+    const before = snapshot(copied)
+    gitApply(dir, copied, ambiguous, 'forward')
+    gitApply(dir, copied, ambiguous, 'reverse')
+    gitApply(dir, copied, by9b, 'forward')
+    const result = patch(dir, copied, '0.19.5', [by9b, ambiguous])
+    expect(result.code, result.log).not.toBe(0)
+    expect(result.log).toContain('0.19.5')
+    expect(result.log).toMatch(/b\.qzj.*preflight.*ambiguous/i)
+    expect(snapshot(copied)).toEqual(before)
+  }))
+
+  // These independent diffs only add a first-line comment. Their reverse
+  // checks remain valid after breaking a pause handler: a preflight refusal
+  // cannot substitute for the mandatory postcheck.
+  function postcheckDiff(copied: string, paths: readonly string[], destination: string): void {
+    let diff = ''
+    for (const path of paths) {
+      const text = readFileSync(join(copied, path), 'utf8')
+      const lines = text.split('\n')
+      const first = lines[0]
+      const context = lines.slice(1, 4).map(line => ' ' + line).join('\n')
+      const marker = '# fixture postcheck marker'
+      diff += `diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n@@ -1,4 +1,5 @@\n ${first}\n+${marker}\n${context}\n`
+      writeFileSync(join(copied, path), text.replace(first + '\n', first + '\n' + marker + '\n'))
+    }
+    writeFileSync(destination, diff)
+  }
+
+  test.each([
+    ['ISIG', 'stty -icanon -echo -isig ', 'stty -icanon -echo '],
+    ['shared clear', "$'\\025'|$'\\003')", "$'\\025')"],
+    ['shared composer clear', "$'\\025'|$'\\003')\n            composer=\"\"", "$'\\025'|$'\\003')\n            :"],
+    ['CSI-u recognition', '*$\'\\e[13u\'', '*$\'\\e[14u\''],
+    ['CSI-u composer clear', '                composer=""\n                handle_line', '                :\n                handle_line'],
+    ['CSI-u submission', '                handle_line "${submitted}"', '                : "${submitted}"'],
+  ])('checks pause handling even when no patch is needed: %s', (_name, from, to) => withArchive((dir, copied) => {
+    prepareFixed(dir, copied)
+    const diffs = [join(dir, 'by9b.diff'), join(dir, 'bqzj.diff')]
+    postcheckDiff(copied, HISTORICAL_PATHS.slice(0, 1), diffs[0])
+    postcheckDiff(copied, HISTORICAL_PATHS.slice(1), diffs[1])
+    const good = patch(dir, copied, '0.19.5', diffs)
+    expect(good.code, good.log).toBe(0)
+    expect(good.log).toMatch(/already present/i)
+    const stub = join(copied, HISTORICAL_PATHS[0])
+    const text = readFileSync(stub, 'utf8')
+    expect(text.split(from)).toHaveLength(2)
+    // The old spelling remains in comments: source checks must establish
+    // active handlers, not match inert text somewhere else in the fixture.
+    writeFileSync(stub, text.replace(from, to) + '\n' + from.split('\n').map(line => '# ' + line).join('\n') + '\n')
+    for (const diff of diffs) gitApply(dir, copied, diff, 'reverse')
+    const before = snapshot(copied)
+    const result = patch(dir, copied, '0.19.5', diffs)
+    expect(result.code, result.log).not.toBe(0)
+    expect(result.log).toContain('0.19.5')
+    expect(result.log).toMatch(/pause|postcheck/i)
+    expect(snapshot(copied)).toEqual(before)
+  }))
+
+  function probePause(dir: string, copied: string, sequence: string) {
+    const probeRoot = join(dir, 'pty')
+    mkdirSync(join(probeRoot, 'home'), { recursive: true })
+    const probeTmp = join(probeRoot, 'tmp')
+    mkdirSync(probeTmp)
+    // The Python fixture owns its process group and bounded cleanup. An outer
+    // kill timeout would strand the real bash reader and its cat child.
+    const result = Bun.spawnSync([join(resolveToolDir('python3')!, 'python3'), '-I', join(import.meta.dir, 'fixtures/ad-gate/stub-pause.py'), probeRoot, join(copied, HISTORICAL_PATHS[0]), sequence], {
+      env: hostSafeChildEnv(join(probeRoot, 'home'), { tools: ['bash', 'jq', 'cat', 'rm', 'mkdir', 'sed', 'sha256sum', 'date', 'stat', 'mv', 'stty'], extras: { TMPDIR: probeTmp } }),
+      stdout: 'pipe', stderr: 'pipe',
+    })
+    expect(result.exitCode, result.stderr.toString()).toBe(0)
+    return JSON.parse(result.stdout.toString())
+  }
+
+  // Measured at 50–65 ms locally; backstop exceeds patcher's 2 s limit,
+  // Python's 3 s observation deadline and two 1 s cleanup bounds.
+  const PAUSE_PROBE_CASE_MS = 8_000
+  for (const sequence of ['cc-csi', 'cu-cr'] as const) {
+    test(`staged gate stub survives clear and exits on Enter: ${sequence}`, () => withArchive((dir, copied) => {
+      const result = patch(dir, copied)
+      expect(result.code, result.log).toBe(0)
+      reviewedBytes(copied)
+      const observed = probePause(dir, copied, sequence)
+      expect(observed).toMatchObject({ sequence, draftConsumed: true, clearConsumed: true, aliveAfterClear: true, exitCode: 0, sessionEnds: 1 })
+      expect(observed.sessionEndParents).toEqual([observed.pid])
+    }), PAUSE_PROBE_CASE_MS)
+  }
+
+  test('unpatched historical negative control dies on C-c before SessionEnd', () => withArchive((dir, copied) => {
+    const observed = probePause(dir, copied, 'historical-cc')
+    expect(observed).toMatchObject({ sequence: 'historical-cc', draftConsumed: true, exitCode: -2, sessionEnds: 0 })
+    expect(observed.sessionEndParents).toEqual([])
+  }), PAUSE_PROBE_CASE_MS)
+
+  test('unpatched historical control still exits using C-u and CR', () => withArchive((dir, copied) => {
+    const observed = probePause(dir, copied, 'cu-cr')
+    expect(observed).toMatchObject({ clearConsumed: true, aliveAfterClear: true, exitCode: 0, sessionEnds: 1 })
+    expect(observed.sessionEndParents).toEqual([observed.pid])
+  }), PAUSE_PROBE_CASE_MS)
+})
+
 // --- patch-client-check.py's supported release forms ---
 
 describe('patch-client-check.py', () => {
@@ -2780,6 +3025,109 @@ describe('the command line over a fake scheduler', () => {
     const dockerfile = readFileSync(join(REPO_ROOT, 'scripts/ad-gate/template/Dockerfile'), 'utf8').replace(/\\\n/g, ' ')
     const copies = dockerfile.split('\n').filter(line => /^COPY\s/.test(line)).map(line => line.trim().split(/\s+/))
     expect(copies.filter(words => words.includes('filter-setup.ts')).map(words => words.at(-1))).toEqual(['/opt/ad-gate/'])
+  })
+
+  test('b.sms defect 3 stages and hashes fixture adaptations for both roles', () => {
+    const run = runs['network-shared']
+    expect(run.code).toBe(0)
+    for (const role of ['candidate', 'reference']) {
+      const context = join(run.out, `cscb-${CSCB_VERSION}`, role, 'context')
+      for (const asset of FIXTURE_ADAPTATIONS) {
+        expect(existsSync(join(context, asset)), `${role} context missing ${asset}`).toBe(true)
+        const expected = readFileSync(join(GATE_TEMPLATE, asset))
+        expect(readFileSync(join(context, asset))).toEqual(expected)
+        expect(releaseVerdict(run).kit?.files[`scripts/ad-gate/template/${asset}`]).toBe(createHash('sha256').update(expected).digest('hex'))
+      }
+    }
+  })
+
+  test('b.sms defect 3 Dockerfile copies all fixture adaptation assets', () => {
+    const dockerfile = readFileSync(join(GATE_TEMPLATE, 'Dockerfile'), 'utf8').replace(/\\\n/g, ' ')
+    const copies = dockerfile.split('\n').filter(line => /^COPY\s/.test(line)).map(line => line.trim().split(/\s+/))
+    for (const asset of FIXTURE_ADAPTATIONS) {
+      expect(copies.filter(words => words.includes(asset)).map(words => words.at(-1)), `Docker COPY missing ${asset}`).toEqual(['/opt/ad-gate/'])
+    }
+  })
+
+  test.each([{ patchExit: 0 }, { patchExit: 37 }])('b.sms defect 3 Docker RUN patches the copied tests with the manifest version and fails closed (patch exit $patchExit)', ({ patchExit }) => {
+    const dockerfile = readFileSync(join(GATE_TEMPLATE, 'Dockerfile'), 'utf8').replace(/\\\n/g, ' ')
+    const run = dockerfile.split('\n').find(line => line.startsWith('RUN ') && line.includes('cp -a "${SRC}/tests" /tests;'))!
+    expect(run).toMatch(/^RUN set -eu;/)
+    expect(run, 'Docker RUN has no fixture adaptation call').toContain('/opt/ad-gate/patch-gate-fixtures.py')
+    const sandbox = mkdtempSync(join(tmpdir(), 'ad-gate-docker-fixtures-'))
+    try {
+      // Execute the actual RUN body with shell-builtin stand-ins. No Docker,
+      // image paths, system users or package files are read or changed.
+      const script = `
+record() { printf '%s' "$1"; shift; printf '|%s' "$@"; printf '\\n'; }
+cp() { record cp "$@"; }
+mkdir() { record mkdir "$@"; }
+chmod() { :; }
+touch() { :; }
+useradd() { :; }
+chown() { :; }
+jq() {
+  [[ "$#" == 3 && ( "$1" == -r || "$1" == -er ) && "$2" == '.cscb.version' && "$3" == /opt/ad-gate/inputs/manifest.json ]] || return 64
+  printf '%s\\n' 8.7.6
+}
+python3() { record patch "$@"; return ${patchExit}; }
+${run.slice(4)}
+`
+      const result = Bun.spawnSync([join(resolveToolDir('bash')!, 'bash'), '-c', script], {
+        env: hostSafeChildEnv(sandbox, { tools: [] }), stdout: 'pipe', stderr: 'pipe', timeout: 2_000,
+      })
+      expect(result.exitCode, result.stderr.toString()).toBe(patchExit)
+      const events = result.stdout.toString().trim().split('\n')
+      const copied = events.indexOf('cp|-a|/opt/ad-gate/inputs/cscb-src/tests|/tests')
+      expect(copied).toBeGreaterThanOrEqual(0)
+      expect(events[copied + 1]).toBe('patch|/opt/ad-gate/patch-gate-fixtures.py|/tests|8.7.6|/opt/ad-gate/cscb-tests-by9b.diff|/opt/ad-gate/cscb-tests-bqzj.diff')
+      if (patchExit === 0) expect(events[copied + 2]).toBe('mkdir|-p|/test-repo')
+      else expect(events).toHaveLength(copied + 2)
+    } finally {
+      rmSync(sandbox, { recursive: true, force: true })
+    }
+  })
+
+  // Each asset independently crosses both sides of the submission boundary;
+  // roles alternate across the four conditions instead of a larger product.
+  const adaptationResumeCases = FIXTURE_ADAPTATIONS.flatMap(asset => [
+    { asset, kind: 'missing', submitted: false, role: 'candidate' },
+    { asset, kind: 'changed', submitted: false, role: 'reference' },
+    { asset, kind: 'missing', submitted: true, role: 'reference' },
+    { asset, kind: 'changed', submitted: true, role: 'candidate' },
+  ] as const)
+  test.each(adaptationResumeCases)('b.sms defect 3 $asset $role/$kind (submitted: $submitted) refreshes or refuses resume', async ({ asset, kind, submitted, role }) => {
+    requireFixtureAdaptations()
+    const name = `adaptation-${asset}-${kind}-${submitted}`
+    const roleKey = role === 'candidate' ? 'cand' : 'ref'
+    const fail = { cand: ['test-5'], ref: ['test-5'] }
+    const dir = scenarioDir(name, { fail, ...(!submitted ? { stopBeforeRoleSubmit: roleKey } : {}) }, tagCommit)
+    const first = await runGate(dir, ['--shards', '1'])
+    expect(first.code, first.stderr).toBe(submitted ? 0 : 2)
+    expect(Object.keys(stateOf(first).versions[CSCB_VERSION][role]!.jobs).length > 0).toBe(submitted)
+    const context = join(first.out, `cscb-${CSCB_VERSION}`, role, 'context')
+    const assetPath = join(context, asset)
+    expect(existsSync(assetPath)).toBe(true)
+    const inputs = readFileSync(join(context, 'inputs/manifest.json'))
+    if (kind === 'missing') rmSync(assetPath)
+    else writeFileSync(assetPath, '# changed fixture adaptation\n')
+    scenarioDir(name, { fail }, tagCommit)
+    const resumed = await runGate(dir, ['--shards', '1', '--resume'])
+    expect(readFileSync(join(context, 'inputs/manifest.json'))).toEqual(inputs)
+    expect(resumed.prepared.filter(preparedRole => preparedRole === roleKey)).toEqual(first.prepared.filter(preparedRole => preparedRole === roleKey))
+    if (submitted) {
+      expect(resumed.code).toBe(2)
+      expect(resumed.stderr).toContain(`the ${role} context's ${asset} differ from the kit's, and jobs were submitted from it: start a new --out`)
+      expect(resumed.events).toEqual(first.events)
+      expect(resumed.calls.filter(call => call[0] === 'submit')).toEqual(first.calls.filter(call => call[0] === 'submit'))
+      if (kind === 'missing') expect(existsSync(assetPath)).toBe(false)
+      else expect(readFileSync(assetPath, 'utf8')).toBe('# changed fixture adaptation\n')
+    } else {
+      expect(resumed.code, resumed.stderr).toBe(0)
+      expect(resumed.stdout).toContain(`refreshing ${asset} from the kit; nothing was submitted from this context`)
+      expect(readFileSync(assetPath)).toEqual(readFileSync(join(GATE_TEMPLATE, asset)))
+      expect(resumed.events.filter(event => event.event === 'submit' && event.name.includes(`-${roleKey}-`)).length).toBeGreaterThan(0)
+    }
   })
 
   test('a dry run prepares and plans the candidate, reads the slots once, prints its shard choice and submit commands, and records no choice', () => {

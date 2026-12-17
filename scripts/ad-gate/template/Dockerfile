@@ -8,6 +8,8 @@
 # - release.json names the candidate binary as version/commit and CSCB's own
 #   pinned client as client_version/client_tarball; ad-client-check.sh is
 #   patched to match (patch-client-check.py);
+# - the copied tests receive the reviewed b.y9b pause-key and b.qzj list-row
+#   adaptations (patch-gate-fixtures.py); unknown fixture forms fail the build;
 # - the build fails unless the binary reports the manifest's expected version
 #   and, when the manifest records one, a commit starting with its commit;
 # - no native Claude Code or Codex and no global root client: the real-agent
@@ -68,7 +70,7 @@ ENV GATE_KEEP_GOING=1
 ENV GATE_DEADLINE_S=13800
 
 COPY inputs /opt/ad-gate/inputs
-COPY patch-client-check.py entry.sh filter-regression.ts filter-setup.ts perm-stub-claude.sh /opt/ad-gate/
+COPY patch-client-check.py patch-gate-fixtures.py cscb-tests-by9b.diff cscb-tests-bqzj.diff entry.sh filter-regression.ts filter-setup.ts perm-stub-claude.sh /opt/ad-gate/
 
 # The candidate at the base image's fixed paths, and the older fixtures.
 RUN set -eu; \
@@ -189,6 +191,7 @@ RUN set -eu; \
     SRC=/opt/ad-gate/inputs/cscb-src; \
     cp "${SRC}/docker/entrypoint.sh" /usr/local/bin/entrypoint.sh; \
     cp -a "${SRC}/tests" /tests; \
+    python3 /opt/ad-gate/patch-gate-fixtures.py /tests "$(jq -er '.cscb.version' /opt/ad-gate/inputs/manifest.json)" /opt/ad-gate/cscb-tests-by9b.diff /opt/ad-gate/cscb-tests-bqzj.diff; \
     mkdir -p /test-repo; \
     cp -a "${SRC}/testplans" /test-repo/testplans; \
     chmod +x /usr/local/bin/entrypoint.sh /tests/runner.sh /tests/integration/*.sh; \

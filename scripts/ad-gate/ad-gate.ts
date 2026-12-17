@@ -898,7 +898,7 @@ const NON_RELEASE_PASS_EXIT = 3
 const KIT_DIR = import.meta.dir
 const TEMPLATE_DIR = join(KIT_DIR, 'template')
 const APT_HELPER = 'docker/ubuntu-apt-install.sh'
-const TEMPLATE_FILES: readonly string[] = ['Dockerfile', 'entry.sh', 'filter-regression.ts', 'filter-setup.ts', 'perm-stub-claude.sh', 'patch-client-check.py', 'ubuntu-apt-install.sh']
+const TEMPLATE_FILES: readonly string[] = ['Dockerfile', 'entry.sh', 'filter-regression.ts', 'filter-setup.ts', 'perm-stub-claude.sh', 'patch-client-check.py', 'patch-gate-fixtures.py', 'cscb-tests-by9b.diff', 'cscb-tests-bqzj.diff', 'ubuntu-apt-install.sh']
 function templateSource(file: string): string {
   return file === 'ubuntu-apt-install.sh' ? join(KIT_DIR, '../..', APT_HELPER) : join(TEMPLATE_DIR, file)
 }

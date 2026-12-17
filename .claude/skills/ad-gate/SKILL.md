@@ -21,6 +21,17 @@ on the scheduler. Why the kit is built this way, its resources, the verdict
 rules and the job contract are in
 [`docker/README.md`'s The AD release gate](../../../docker/README.md#the-ad-release-gate).
 
+Both roles' images use `patch-gate-fixtures.py` with the checked-in
+`cscb-tests-by9b.diff` and `cscb-tests-bqzj.diff` template assets. This narrow
+reviewed exception to the archived-test patch ban affects only the copied
+stub, displayed-states fixture and test-14; [The job image](../../../docker/README.md#the-job-image)
+names their exact paths and checks.
+
+Content selects each complete diff, not the version label; unknown or partial
+forms fail the build. A pause-key source postcheck is mandatory even when
+both fixes are already present. The input archive, package, client pin and
+timing runner stay unchanged.
+
 Run every command from a clean checkout of CSCB `main` that holds the release
 tags (`git fetch --tags` first). The driver reads the tested release's tests
 from tag `v<X.Y.Z>` in its own checkout, and `verdict.json` records the kit's
@@ -106,7 +117,8 @@ batch`, the version and observed hash (`unavailable` when no hash can be read).
 Review the complete runner implementation before adding its hash; matching
 snippets is insufficient. A maintained unit test pins the repo's runner hash
 to the allowlist, so every PR changing `tests/runner.sh` requires runner review
-and a hash update. Never patch archived tests or split ACK into another job.
+and a hash update. Apart from the reviewed fixture diffs, never patch archived
+tests; never patch the timing runner or split ACK into another job.
 
 This qualification also applies to burst-only selections; ordinary-only
 selections need no timing qualification.
@@ -354,6 +366,16 @@ The shard table's `network (planned / reported)` column shows pairs such as
 `on / on` or `off / unknown`. A provenance failure reports
 `<role> shard <k>: job <id> network is <on|off|unknown>, not <on|off>`.
 
+For fixture adaptation evidence, read the job's `build.log`: each b.y9b/b.qzj
+patch reports `applied` or `already present`, followed by `pause postcheck passed`.
+The kit hashes in `verdict.json` identify the patcher and both diff assets;
+the manifest's `tests_commit` continues to identify the original archive.
+
+`ERROR: patch-gate-fixtures: CSCB <version>: <patch/stage>: <cause>` names a
+preflight, apply, verification or pause-postcheck failure. It fails the image
+build and cannot be excused by a reference script failure; review the
+unsupported content rather than skipping the adaptation or weakening checks.
+
 ## Output layout
 
 ```text
@@ -436,11 +458,11 @@ runs. Rerun with `--resume`, or in a new `--out` when an option must change.
 |---|---|
 | `prepare.sh failed for the <role> (exit <n>): <line>; see <path>/prepare.log` | Read `prepare.log` (a download, checksum or tag failed) and fix it. Rerun with `--resume`, or in a new `--out` when an option must change. A line naming `docker/Dockerfile.test.base` is about the downgrade fixture the tag pins (see [The job image](../../../docker/README.md#the-job-image)): a SHA-256 mismatch means npm serves another tarball than the pin, so report it; a tag with no single pin (any before v0.17.0) cannot be gated. A line naming `scripts/ci-run.ts` or `docker/entrypoint.sh` means the tag's burst-driver figures (`DRIVER_CPUS`, `CPUS_PER_SHARD`, `BURST_DRIVER_SCRIPTS`, `split_driver_cpu`) are missing, repeated or disagree: that tag cannot be gated; report it |
 | `planning the <role> for claude-slack-channel-bots <version>: <reason>` | For `"<name>" names no integration script of the tag`, correct `--only` in a new `--out`. `<file> cannot run in the gate: -fmk-real- scripts need a model and test-13 is excluded from this gate` also refuses excluded prerequisites; select work that does not require them, or report an ungateable release. For `the tag's prerequisite headers are refused: …` or `the tag has no test-1`, report the release |
-| `planning the <role> for claude-slack-channel-bots <version>: network-dependent scheduling unit mixes with timing work: <files>` (also under `planning claude-slack-channel-bots <version>`) | The canonical filenames identify one inseparable dependency unit. Report the unsupported selection; never split the unit, enable network on a timing batch or patch the archived tests |
+| `planning the <role> for claude-slack-channel-bots <version>: network-dependent scheduling unit mixes with timing work: <files>` (also under `planning claude-slack-channel-bots <version>`) | The canonical filenames identify one inseparable dependency unit. Report the unsupported selection; never split the unit, enable network on a timing batch or change archived dependency declarations to bypass this refusal |
 | `the plan has invalid network assignments: <problems>` | Report the invalid plan; the driver refuses submission. Problems are listed below; never default a missing setting or turn on network for unrelated work |
 | `<context> holds no inputs/cscb-src/tests/integration: prepare.sh extracted no tests from the tag`, `the manifest <path> cannot be read: <reason>`, `the manifest <path> is not JSON: <reason>`, `the manifest <path> has no <cscb\|candidate\|cscb_downgrade> block`, `the manifest <path> has no valid burst_driver (null or {cpus, pattern}); …`, `the tag script <path> cannot be read: <reason>` or `the tag duration table <path> cannot be read: <reason>` | The context is incomplete: read `prepare.log`, then start a new `--out`. A context an earlier kit prepared has no `cscb_downgrade` block or no `burst_driver` |
 | `the manifest <path> asks <n> CPUs for a burst-driver shard, above the approved timing batch size of 5: …` | The tag's declared requirement exceeds the approved batch size; a new `--out` would be refused too. Report it; do not raise the cap |
-| `CSCB <v>: unsupported test-31 ACK batch; archived runner SHA-256 <hash or unavailable> is not a reviewed implementation: …` | Use an allowlisted release, or review the complete runner and then add its hash to `REVIEWED_TIMING_RUNNER_SHA256`. Missing/non-regular/unreadable files and unknown hashes are refused; matching snippets is insufficient. Never patch archived tests or submit ACK separately |
+| `CSCB <v>: unsupported test-31 ACK batch; archived runner SHA-256 <hash or unavailable> is not a reviewed implementation: …` | Use an allowlisted release, or review the complete runner and then add its hash to `REVIEWED_TIMING_RUNNER_SHA256`. Missing/non-regular/unreadable files and unknown hashes are refused; matching snippets is insufficient. Never patch the archived runner or submit ACK separately |
 | `the tag classifies burst-driver scripts by /<pattern>/, not the kit's /<pattern>/: …` | The tag's `BURST_DRIVER_SCRIPTS` differs from the kit's, so the kit cannot tell its burst-driver shards: report it; gate that tag with a kit whose pattern is the tag's |
 | `shard(s) <k> would need a timeout above jobsched's 12 h: use more shards or --durations` | For offline ordinary work, use more shards; use `--durations` only with measured times. Extra shards cannot split the online shard or timing batch; report an oversized fixed plan rather than submit ad hoc batches |
 
