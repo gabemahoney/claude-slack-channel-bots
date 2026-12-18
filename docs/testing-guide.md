@@ -143,7 +143,7 @@ Each source module has a corresponding test file under `tests/`. Every `tests/*.
 | Source | Test File | What It Tests |
 |--------|-----------|---------------|
 | delivery-engine.ts, covered-delivery.ts, delivery-notices.ts, persona-destination.ts, persona-destination-hold.ts | handover-hold.test.ts | Long handover threshold, per-persona episodes, unknown/error observation retention, clear/rearm, ordinary and box-admin destinations, isolated retries/privacy, unchanged Delivery stuck, and real engine blocked/released-Memory-Head controls before/after onset under both Busy Send timings, using production timers on the shared fake clock. No AD calls are added. |
-| docker/ubuntu-apt-install.sh | ubuntu-apt-install.test.ts | Real helper with real setsid/timeout and inert apt-get/curl/dpkg on a restricted child PATH and scratch Ubuntu root: rolling apt-file progress, failure/stall rotation, shared total budget, optional network caps, separate download/local install and configure limits, mirror+file priorities, source/list refresh and archive retention, third-party repositories, validation and production defaults. Child-only controlled monotonic clocks and fixture-only sleep adapters pin stall defaults/window boundaries; separate real-clock/sleep cases cover TERM/KILL group cleanup. No network, Docker or host apt. |
+| docker/ubuntu-apt-install.sh | ubuntu-apt-install.test.ts | Real helper with real setsid/timeout and inert apt-get/curl/dpkg on a restricted child PATH and scratch Ubuntu root: rolling apt-file progress, failure/stall rotation, shared total budget, optional network caps, separate download/local install and configure limits, mirror+file priorities, source/list refresh and archive retention, third-party repositories, clock/stdin independence, validation and production defaults. Child-only controlled stat clocks and fixture-only sleep adapters pin stall defaults/window boundaries; separate real-clock/sleep cases cover TERM/KILL group cleanup. No network, Docker or host apt. |
 | delivery-queue.ts, delivery-notices.ts | stall-journal-recovery.test.ts | Queue publication survives journal replacement after a late successful read or damaged replay, beside an ordinary-load control. Durable part Progress without any engine event rearms the second full Stall; exact notices, deduplication, destination/sibling isolation, privacy and timer cleanup remain checked. |
 | delivery-engine.ts, delivery-queue.ts, delivery-notices.ts, covered-delivery.ts | stall-oracle.test.ts | SR-16 standing stall-path table over the real engine, journal, reporter, episodes and notifier, with scripted AD/Slack and a shared fake clock. Covers Typed and both Busy Send timings, never-early once-per-Stall notices, Head-owned reasons, durable Progress rearming, arbitration, restart replay, destination retention, privacy and cleanup; withdrawn Post and Memory Holds never become the Head or post a notice; new stall paths join the table. |
 | `busy-send-timing.ts`, config and covered delivery | `busy-send-timing.test.ts` | Allowed timing values and scope, older records, both send sites/modes, best-effort launched selection, nonblocking record failure/recovery, read-only custody reconciliation and persona isolation |
@@ -708,7 +708,13 @@ grace and group-cleanup assertions.
 
 Child-only controlled monotonic clocks and fixture-only sleep adapters pin
 the production stall defaults and window boundaries without long waits.
+The hooks supply forked readers with `/proc/self/stat` field-22 ticks at a
+pinned `CLK_TCK=1000`, including a process name with spaces and `)`.
 Those cases still use real process groups and filesystem size traversal.
+
+Cover successful installs with unreadable `/proc/uptime` and with closed,
+unreadable or `/dev/null` stdin. A failed clock stat read must exit 2 with
+`clock-read-failed` before commands or scratch-root changes.
 
 Cover sustained progress, zero growth, sub-floor trickles and
 burst expiry in the rolling apt-file window; total budget across mirrors and

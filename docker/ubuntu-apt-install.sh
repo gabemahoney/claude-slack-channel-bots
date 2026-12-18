@@ -11,11 +11,24 @@ set -euo pipefail
 invalid() { printf 'CSCB-APT result=invalid reason=%s\n' "$1" >&2; exit 2; }
 trap 'invalid local-setup-failed' ERR
 
-# Linux uptime is monotonic, including when the wall clock is corrected.
+# Use a fresh subshell's kernel procfs start time as a monotonic clock:
+# /proc/uptime can be virtualized and unreadable in build containers.
+clk_tck=$(getconf CLK_TCK) || invalid clock-read-failed
+[[ $clk_tck =~ ^[1-9][0-9]*$ && ${#clk_tck} -le 19 ]] || invalid clock-read-failed
+[[ ${#clk_tck} -lt 19 || $clk_tck < 9223372036854775808 ]] || invalid clock-read-failed
 clock() {
-    local uptime rest
-    read -r uptime rest < /proc/uptime || invalid clock-read-failed
-    now=$(( ${uptime%.*} * 100 + 10#${uptime#*.} ))
+    now=$(
+        IFS= read -r stat < /proc/self/stat || exit 1
+        [[ $stat == *') '* ]] || exit 1
+        # comm can contain spaces and parentheses; field 3 follows its last ).
+        stat=${stat##*) }
+        read -r -a fields <<< "$stat" || exit 1
+        ticks=${fields[19]-}
+        [[ $ticks =~ ^(0|[1-9][0-9]*)$ && ${#ticks} -le 17 ]] || exit 1
+        # Refuse overflow before converting field 22's clock ticks to 1/100 s.
+        ((ticks <= 92233720368547758)) || exit 1
+        printf '%s\n' "$((ticks * 100 / clk_tck))"
+    ) || invalid clock-read-failed
 }
 clock
 started=$now

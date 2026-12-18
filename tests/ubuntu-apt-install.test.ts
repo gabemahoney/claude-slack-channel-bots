@@ -57,6 +57,27 @@ interface OwnedProcess { pid: number; hostPid: number; pgid: number; groupHostPi
 const GROUP_CHILD_BACKSTOP_MS = 10_000
 const GROUP_CASE_BACKSTOP_MS = 12_000
 
+// Ordinary successful installs measured below 0.4 s here. Leave the existing
+// 4 s child hang limit plus 1 s for output/assertions in each new clock/fd case.
+const CLOCK_CHILD_BACKSTOP_MS = 4_000
+const CLOCK_CASE_BACKSTOP_MS = 5_000
+
+// The pinned 1000 Hz rate deliberately differs from centiseconds. Field 2
+// contains spaces and ')' so a clock parser must find the closing comm, rather
+// than counting whitespace fields from the beginning of a stat record. Only
+// forked clock readers are intercepted: the parent's own stat during a group
+// liveness scan must retain its real process identity and state.
+const controlledClockRead = String.raw`
+read_controlled_clock() {
+  local stamp=$1
+  shift
+  local whole fraction ticks
+  IFS=. builtin read -r whole fraction <<< "$stamp"
+  ticks=$(( (10#$whole * 100 + 10#$fraction) * 10 ))
+  builtin read "$@" <<< "$BASHPID (clock ) fixture) S 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 $ticks 0"
+}
+`
+
 // Only the command boundaries are fake. Bash executes the canonical helper's
 // loop, filesystem operations and pipefail pipeline unchanged. No stub fetches
 // anything or runs apt. Snapshots precede each command's simulated side effects.
@@ -190,7 +211,7 @@ describe('bounded Ubuntu apt helper with inert command boundaries', () => {
     // PATH has only these explicit file utilities and our inert network/apt/
     // dpkg commands. Process supervision, clocks and file utilities are real.
     // No real package manager, network or daemon tools are reachable.
-    for (const tool of ['bash', 'sh', 'setsid', 'sleep', 'cat', 'mkdir', 'rm', 'find', 'sed', 'grep', 'date', 'awk', 'tr', 'head', 'cut', 'mv', 'cp', 'touch', 'basename', 'dirname']) {
+    for (const tool of ['bash', 'sh', 'setsid', 'sleep', 'getconf', 'cat', 'mkdir', 'rm', 'find', 'sed', 'grep', 'date', 'awk', 'tr', 'head', 'cut', 'mv', 'cp', 'touch', 'basename', 'dirname']) {
       const executable = Bun.which(tool)
       if (!executable) throw new Error(`missing fixture file utility: ${tool}`)
       symlinkSync(executable, join(bin, tool))
@@ -242,14 +263,30 @@ describe('bounded Ubuntu apt helper with inert command boundaries', () => {
     }
   }
 
-  interface RunOptions { args?: string[]; env?: Record<string, string>; defaults?: boolean; stallDefaults?: boolean; backstopMs?: number }
+  interface RunOptions { args?: string[]; env?: Record<string, string>; defaults?: boolean; stallDefaults?: boolean; backstopMs?: number; stdinMode?: 'closed' | 'unreadable' | 'null' }
 
   function run(plan: Plan = {}, options: RunOptions = {}) {
     expect(existsSync(helper), `missing bounded apt helper: ${helper}`).toBe(true)
     writeFileSync(join(scratch, 'plan.json'), JSON.stringify(plan))
     // Instant fixtures have no descendants that outlive their command.
-    const child = Bun.spawnSync([join(bin, 'setsid'), join(bin, 'bash'), helper, ...(options.args ?? ['install', 'python3'])], {
-      cwd: scratch, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe', timeout: 4_000,
+    const command = [join(bin, 'bash'), helper, ...(options.args ?? ['install', 'python3'])]
+    // Set the actual inherited descriptor, rather than assuming Bun's ignore
+    // option closes it (it normally supplies /dev/null). Probe the descriptor
+    // in a subshell so even the probe cannot alter the helper's input state.
+    const setupStdin = String.raw`
+case $1 in
+  closed) exec 0<&-; [[ ! -e /proc/self/fd/0 ]] || exit 98 ;;
+  unreadable) exec 0< "$APT_TEST_DIR"; [[ /proc/self/fd/0 -ef "$APT_TEST_DIR" ]] || exit 98 ;;
+  null) exec 0< /dev/null; [[ /proc/self/fd/0 -ef /dev/null ]] || exit 98 ;;
+esac
+if (builtin read -r probe) 2> "$APT_TEST_DIR/stdin-probe-error"; then exit 97; fi
+builtin printf '%s\n' "$1" > "$APT_TEST_DIR/stdin-mode"
+shift
+exec "$@"
+`
+    const child = Bun.spawnSync([join(bin, 'setsid'), ...(options.stdinMode
+      ? [join(bin, 'bash'), '-c', setupStdin, 'stdin-fixture', options.stdinMode, ...command] : command)], {
+      cwd: scratch, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe', timeout: options.backstopMs ?? CLOCK_CHILD_BACKSTOP_MS,
       env: hostSafeChildEnv(join(scratch, 'home'), { tools: [], pathDirs: [bin], extras: {
         SLACK_STATE_DIR: join(scratch, 'home/state'), APT_TEST_DIR: scratch, CSCB_APT_ROOT: root,
         ...(options.defaults ? {} : { CSCB_APT_MIRRORS: mirrors.join(' '), ...bounds }),
@@ -309,9 +346,15 @@ describe('bounded Ubuntu apt helper with inert command boundaries', () => {
     return Number(call.argv[command - 1]!.replace(/s$/, ''))
   }
 
+  function pinClockTicks() {
+    rmSync(join(bin, 'getconf'))
+    writeFileSync(join(bin, 'getconf'), `#!${join(bin, 'bash')}\n[[ $# == 1 && $1 == CLK_TCK ]] || exit 99\nprintf '1000\\n'\n`, { mode: 0o700 })
+  }
+
   function controlledWindow(samples: { time: string; bytes: number; release?: boolean }[]) {
-    writeFileSync(join(scratch, 'window-clock'), '100.00 0.00\n')
-    writeFileSync(join(scratch, 'window-cleanup-clock'), `${(Number(samples.at(-1)!.time) + 6).toFixed(2)} 0.00\n`)
+    pinClockTicks()
+    writeFileSync(join(scratch, 'window-clock'), '100.00\n')
+    writeFileSync(join(scratch, 'window-cleanup-clock'), `${(Number(samples.at(-1)!.time) + 6).toFixed(2)}\n`)
     writeFileSync(join(scratch, 'window-plan.json'), JSON.stringify(samples))
     const hook = join(scratch, 'window-hook.sh')
     // Freeze the helper's actual clock device until the targeted inert command
@@ -319,19 +362,21 @@ describe('bounded Ubuntu apt helper with inert command boundaries', () => {
     // A child-only timer adapter advances ticks without a 30-second wall wait.
     // After TERM, advance beyond cleanup grace and freeze the sampling plan;
     // the separate real-clock group tests cover the actual five-second grace.
-    writeFileSync(hook, String.raw`
+    writeFileSync(hook, controlledClockRead + String.raw`
 read() {
-  if [[ /proc/self/fd/0 -ef /proc/uptime ]]; then
-    builtin read "$@" < "$APT_TEST_DIR/window-clock"
+  if [[ $BASHPID != $$ && /proc/self/fd/0 -ef /proc/self/stat ]]; then
+    local stamp
+    builtin read -r stamp < "$APT_TEST_DIR/window-clock"
+    read_controlled_clock "$stamp" "$@"
   else
     builtin read "$@"
   fi
 }
 kill() {
   if [[ $1 == -TERM && -e "$APT_TEST_DIR/window-ready" && ! -e "$APT_TEST_DIR/window-stopped" ]]; then
-    local stamp rest
-    builtin read -r stamp rest < "$APT_TEST_DIR/window-cleanup-clock"
-    builtin printf '%s %s\n' "$stamp" "$rest" > "$APT_TEST_DIR/window-clock"
+    local stamp
+    builtin read -r stamp < "$APT_TEST_DIR/window-cleanup-clock"
+    builtin printf '%s\n' "$stamp" > "$APT_TEST_DIR/window-clock"
     builtin printf stopped > "$APT_TEST_DIR/window-stopped"
   fi
   builtin kill "$@"
@@ -350,7 +395,7 @@ if (existsSync(join(dir, 'window-ready')) && !existsSync(join(dir, 'window-stopp
   const archives = join(process.env.CSCB_APT_ROOT, 'var/cache/apt/archives/partial')
   mkdirSync(archives, { recursive: true })
   writeFileSync(join(archives, 'controlled-growth'), Buffer.alloc(sample.bytes, 'x'))
-  writeFileSync(join(dir, 'window-clock'), sample.time + ' 0.00\n')
+  writeFileSync(join(dir, 'window-clock'), sample.time + '\n')
   appendFileSync(trace, JSON.stringify(sample) + '\n')
   if (sample.release) writeFileSync(join(dir, 'window-release'), 'release')
 }
@@ -691,17 +736,18 @@ if (existsSync(join(dir, 'window-ready')) && !existsSync(join(dir, 'window-stopp
 
   test('budget expires during baseline sampling before any phase command launches', () => {
     const hook = join(scratch, 'baseline-clock.sh')
+    pinClockTicks()
     // Control only reads from the monotonic-clock device. Ordinary read calls
     // (os-release, find output) still use the builtin. Traversal advances the
     // clock beyond TOTAL, so host scheduling and filesystem speed cannot race
     // the initial budget check or change the elapsed result.
-    writeFileSync(hook, String.raw`
+    writeFileSync(hook, controlledClockRead + String.raw`
 read() {
-  if [[ /proc/self/fd/0 -ef /proc/uptime ]]; then
+  if [[ $BASHPID != $$ && /proc/self/fd/0 -ef /proc/self/stat ]]; then
     if [[ -e "$APT_TEST_DIR/baseline-sampled" ]]; then
-      builtin read "$@" <<< '102.00 0.00'
+      read_controlled_clock '102.00' "$@"
     else
-      builtin read "$@" <<< '100.00 0.00'
+      read_controlled_clock '100.00' "$@"
     fi
   else
     builtin read "$@"
@@ -976,6 +1022,60 @@ kill() {
         : [[entry.name, readFileSync(path, 'utf8')]]
     }))
   }
+
+  function failClockRead(source: 'uptime' | 'stat') {
+    const hook = join(scratch, 'fail-clock-read.sh')
+    const path = source === 'uptime' ? '/proc/uptime' : '/proc/self/stat'
+    // Fail only the selected file when read puts it on fd 0. Ordinary reads
+    // (including os-release and pipeline output) keep their builtin behavior.
+    writeFileSync(hook, `
+read() {
+  if [[ /proc/self/fd/0 -ef ${path} ]]; then
+    builtin printf attempted > "$APT_TEST_DIR/clock-read-attempt"
+    builtin printf 'read: read error: 0: Input/output error\\n' >&2
+    return 1
+  fi
+  builtin read "$@"
+}
+`)
+    return { BASH_ENV: hook, CSCB_APT_MIRRORS: mirrors[0]! }
+  }
+
+  function expectPlainInstall(result: { code: number; output: string }) {
+    expect(result.code, result.output).toBe(0)
+    expect(result.output).not.toContain('result=invalid')
+    expectAttempts(result.output, 1, mirrors.slice(0, 1))
+    expect(calls().filter(call => call.kind !== 'timeout').map(call => call.phase)).toEqual(['update', 'configure', 'install', 'local'])
+    expectPhaseArgv()
+    expect(result.output).toContain(`CSCB-APT attempt=1 mirror=${mirrors[0]} result=success\n`)
+  }
+
+  test('unreadable /proc/uptime is never read and a plain install succeeds', () => {
+    const result = run({}, { env: failClockRead('uptime') })
+    expectPlainInstall(result)
+    expect(existsSync(join(scratch, 'clock-read-attempt'))).toBe(false)
+  }, CLOCK_CASE_BACKSTOP_MS)
+
+  test('failed own /proc/self/stat clock read refuses before any scratch-root mutation', () => {
+    const before = rootSnapshot()
+    const result = run({}, { env: failClockRead('stat') })
+    expect(result.code, result.output).toBe(2)
+    expect(existsSync(join(scratch, 'clock-read-attempt'))).toBe(true)
+    expect(result.output).toContain('read: read error: 0: Input/output error\n')
+    expect(result.output).toContain('CSCB-APT result=invalid reason=clock-read-failed\n')
+    expect(calls()).toEqual([])
+    expect(rootSnapshot()).toEqual(before)
+  }, CLOCK_CASE_BACKSTOP_MS)
+
+  test.each(['closed', 'unreadable', 'null'] as const)('plain install succeeds with %s stdin', stdinMode => {
+    const result = run({}, { stdinMode, env: { CSCB_APT_MIRRORS: mirrors[0]! } })
+    expect(readFileSync(join(scratch, 'stdin-mode'), 'utf8')).toBe(`${stdinMode}\n`)
+    const probeError = readFileSync(join(scratch, 'stdin-probe-error'), 'utf8')
+    if (stdinMode === 'null') expect(probeError).toBe('')
+    else expect(probeError).toMatch(stdinMode === 'closed' ? /Bad file descriptor/ : /Is a directory/)
+    expectPlainInstall(result)
+  }, CLOCK_CASE_BACKSTOP_MS)
+
   test.each(invalidBounds)('rejects %s=%j before apt', (name, value) => {
     const before = rootSnapshot()
     const result = run({}, { env: { [name!]: value! } })

@@ -172,7 +172,11 @@ from `1` through `2147483647`, without leading zeros or a suffix (for example,
 `30`, not `030`, `30s`, `0` or `1.5`). An explicitly empty optional cap is
 invalid. Invalid bounds exit 2 before filesystem changes.
 
-The monotonic total clock starts at helper entry and never resets between
+The monotonic clock samples a freshly forked subshell's start time from
+`/proc/self/stat` field 22, converting ticks to centiseconds with
+`getconf CLK_TCK`. It reads neither `/proc/uptime` nor inherited stdin.
+
+The total budget starts at helper entry and never resets between
 phases or mirrors. Budget expiry takes precedence over phase failure, cap
 or stall and starts no further phase or mirror. Each invocation has a 540 s
 ceiling plus at most 5 s termination grace and 1 s exit verification.
@@ -226,10 +230,10 @@ duplicate failed record; budget expiry emits no `attempts=` terminal record.
 `elapsed` is integer seconds at expiry observation, before group cleanup.
 
 Invalid arguments/configuration or local setup exits 2. Supervisor refusal
-causes `clock-read-failed`, `progress-read-failed` and `phase-stop-failed`
-mean the clock, byte sampling or group-exit verification failed; fix that
-environment failure before retrying. A live group surviving verification
-refuses the next mirror.
+causes are `clock-read-failed` (a failed or invalid clock stat read or
+`getconf CLK_TCK` result), `progress-read-failed` (byte sampling) and
+`phase-stop-failed` (group-exit verification); fix that environment failure
+before retrying. A live group surviving verification refuses the next mirror.
 
 See [the opt-in live fixture](../tests/README.md#live-apt-fail-over-probe)
 for runtime evidence and its limits.
