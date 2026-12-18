@@ -14,7 +14,7 @@ to run each kind safely and how the integration suite is laid out.
 
 ## Pinned AD release and uncertain-input coverage
 
-The base `cscb-ci-base:v17` pins Bun `1.4.4` and AD runtime and client `0.21.1` independently
+The base `cscb-ci-base:v18` pins Bun `1.4.4` and AD runtime and client `0.21.1` independently
 of the retained Phase 1 floor `0.12.0` and additional Agent Delivery serving
 floor (see [the floor reference](../docs/agent-director.md#delivery-and-reconnect-compatibility)). Runtime provenance is release commit
 `d5a8038014ac47afd793526b777edb58aa050330`, verified binary/admin/installer
@@ -22,8 +22,8 @@ hashes and the npm client's separate tarball hash/integrity. The legacy
 `0.17.0` fixture fetches and verifies its own installer. See [the base records](../docker/README.md#what-the-base-holds)
 and [pinned-release failure codes/recovery](../docker/README.md#pinned-agent-director-release-check).
 Every `/ci` admission and prepare recheck FAILs lookup, pin, digest or cached
-base drift without an offline path or override; candidate uses the same v17
-base. The next coordinated base bump is v17 to v18.
+base drift without an offline path or override; candidate uses the same v18
+base. The next coordinated base bump is v18 to v19.
 
 Epic 3's logical qualification runtime/client is the frozen AD RC satisfying
 the Agent Delivery floor, through `/ci --ad-candidate-dist`, while the
@@ -100,19 +100,26 @@ probe even though the run command is `/bin/true`. Retain the complete build
 log, job ID, helper digest and each scenario's verdict/elapsed time; if wait
 expires, wait again for a terminal result.
 
-The kit checks a good-mirror control, 404 → silent → real-mirror rotation
-(two update timeouts before attempt 3 succeeds), and 404 → real per-file
-fall-through within attempt 1 with a fresh package. Its README defines the
-separate elapsed windows, outer watchdogs and evidence assertions; use those
-rather than a single build-time threshold.
+This cap-driven compatibility probe checks a good-mirror control,
+404 → silent → real-mirror rotation (two explicit update-cap timeouts before
+attempt 3 succeeds), and 404 → real per-file fall-through within attempt 1
+with a fresh package. The stall window exceeds the optional update/download
+caps; each winning attempt must reach configure, download-only install and
+install-local in order. Its README defines the separate elapsed windows,
+outer watchdogs and evidence assertions; use those rather than a single
+build-time threshold.
 
-The Main Agent ran job `j20261214194247-f9f1bd` successfully with helper
+Separate progress/stall and slow-mirror evidence is
+needed for the production watchdog and its invocation budget.
+
+Historical evidence: the Main Agent ran job `j20261214194247-f9f1bd` successfully with helper
 SHA-256 `f73c2def1a7d4ce690425420e7864d7d0ecf0e0062567dac65f6a8b80e4ccff0`:
 control 7 s, rotation 67 s (update exit 124 on attempts 1 and 2, success on
 attempt 3), and per-file fall-through 6 s inside attempt 1. This proves those
-live paths for that helper and mirror at that time; it supplies no `/ci` or
-TLA certification, install-error fallback proof, or guarantee that every
-public mirror is healthy or the production budgets fit every package set.
+live paths for that helper and mirror at that time; it does not validate the
+current watchdog or production budget. It supplies no `/ci` or TLA
+certification, install-error fallback proof, or guarantee that every public
+mirror is healthy or the production budgets fit every package set.
 
 ## Running the unit suite
 
@@ -2014,7 +2021,7 @@ Only the CI-image marker is substituted in the isolated child; receipt audits,
 production parsers, CLI logic and stdout/stderr remain real. These host cases
 need no container, installed package, native agent or model call.
 
-Run these controls only in the marked `cscb-ci-base:v17` image or a CI test
+Run these controls only in the marked `cscb-ci-base:v18` image or a CI test
 image derived from it (see
 `docker/README.md`), which supplies Bun, Python 3, Bash and jq. Set
 `AI_CONTROLS_PACKAGE` to the absolute `package/` directory extracted from a
@@ -2031,7 +2038,7 @@ docker run --rm --network none --memory 512m --cpus 1 --pids-limit 128 \
   --mount type=bind,src="$PWD/tests",dst=/tests,readonly \
   --mount type=bind,src="$AI_CONTROLS_PACKAGE",dst=/control/package,readonly \
   --mount type=bind,src="$PWD/node_modules",dst=/control/node_modules,readonly \
-  --entrypoint /usr/local/bin/bun cscb-ci-base:v17 \
+  --entrypoint /usr/local/bin/bun cscb-ci-base:v18 \
   /tests/real-agent/ai-readback-controls.ts
 ```
 
@@ -3128,7 +3135,7 @@ root, with the existing base image available (no pull/build):
     --mount "type=bind,src=$PWD/tests/runner.sh,dst=/source/runner.sh,readonly" \
     --mount "type=bind,src=$PWD/tests/runner-keep-going-controls.py,dst=/controls.py,readonly" \
     --mount "type=bind,src=$CI_CONTROL_LOCK,dst=/run/cscb-ci-performance.lock,readonly" \
-    --entrypoint /usr/bin/python3 cscb-ci-base:v17 /controls.py
+    --entrypoint /usr/bin/python3 cscb-ci-base:v18 /controls.py
 )
 ```
 

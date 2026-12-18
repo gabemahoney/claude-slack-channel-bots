@@ -7,12 +7,14 @@ case "$scenario" in
     rotation)
         mirrors="http://127.0.0.1:18080/404 http://127.0.0.1:18080/stalled $real"
         package=file
-        watchdog=230
+        total=310
+        watchdog=325
         ;;
     per-file)
         mirrors="http://127.0.0.1:18080/404 $real"
         package=ed
-        watchdog=150
+        total=240
+        watchdog=255
         ;;
     *) echo 'unknown apt fixture scenario' >&2; exit 2 ;;
 esac
@@ -39,6 +41,8 @@ test -f "$logs/ready"
 SECONDS=0
 if CSCB_APT_MIRRORS="$mirrors" CSCB_APT_UPDATE_SECONDS=30 \
    CSCB_APT_INSTALL_SECONDS=90 CSCB_APT_HTTP_SECONDS=90 \
+   CSCB_APT_LOCAL_SECONDS=30 CSCB_APT_TOTAL_SECONDS="$total" \
+   CSCB_APT_STALL_SECONDS=180 CSCB_APT_STALL_BYTES=262144 \
    timeout -k 5s "${watchdog}s" bash /opt/cscb-ci/ubuntu-apt-install.sh \
    install --no-install-recommends "$package" > "$logs/helper.log" 2>&1; then
     status=0
@@ -49,4 +53,4 @@ elapsed=$SECONDS
 cat "$logs/helper.log" "$logs/mirror.log"
 test "$status" -eq 0
 dpkg-query -W -f='${Status}\n' "$package" | grep -qx 'install ok installed'
-python3 /opt/apt-failover/verify.py "$scenario" "$elapsed" 30 90 --logs "$logs"
+python3 /opt/apt-failover/verify.py "$scenario" "$elapsed" 30 90 30 --logs "$logs"

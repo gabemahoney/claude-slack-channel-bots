@@ -9,15 +9,29 @@ const mirrors = ['http://first.invalid:8080/ubuntu', 'https://second.invalid/ubu
 const bounds = {
   CSCB_APT_UPDATE_SECONDS: '17', CSCB_APT_INSTALL_SECONDS: '29',
   CSCB_APT_SETUP_SECONDS: '37', CSCB_APT_HTTP_SECONDS: '7',
+  CSCB_APT_STALL_SECONDS: '30', CSCB_APT_STALL_BYTES: '262144',
+  CSCB_APT_TOTAL_SECONDS: '540', CSCB_APT_LOCAL_SECONDS: '240',
 }
+interface Activity {
+  durationMs: number
+  controlled?: boolean
+  bytes?: number
+  burst?: number
+  stopWritingMs?: number
+  archive?: boolean
+  stubbornGrandchild?: boolean
+  code?: number
+}
+type Step = number | Activity
 interface Plan {
-  update?: number[]
-  install?: number[]
-  configure?: number[]
-  curl?: number[]
+  update?: Step[]
+  install?: Step[]
+  local?: Step[]
+  configure?: Step[]
+  curl?: Step[]
   setupExit?: number[]
-  setupTimeout?: number[]
   interruptNodejs?: boolean
+  saveArchives?: boolean
 }
 interface Call {
   kind: 'timeout' | 'apt-get' | 'curl' | 'dpkg'
@@ -27,8 +41,21 @@ interface Call {
   mirrorList: string
   config: Record<string, string>
   lists: Record<string, string>
+  archives: Record<string, string>
   interrupted: boolean
+  at: number
+  pid: number
+  pgid: number
+  livePids: number[]
+  stallOverrides: { seconds: string | null; bytes: string | null }
 }
+interface OwnedProcess { pid: number; hostPid: number; pgid: number; groupHostPid: number; start: string; groupStart?: string }
+
+// A forced group shutdown needs S (1 s) + the product's 5 s TERM grace.
+// On this host the unchanged helper hits our 10 s child backstop; reserve 2 s
+// more for output and finally cleanup. Only escalation cases use this timeout.
+const GROUP_CHILD_BACKSTOP_MS = 10_000
+const GROUP_CASE_BACKSTOP_MS = 12_000
 
 // Only the command boundaries are fake. Bash executes the canonical helper's
 // loop, filesystem operations and pipefail pipeline unchanged. No stub fetches
@@ -36,9 +63,26 @@ interface Call {
 const dispatcher = String.raw`
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { hostSafeChildEnv } from '${resolve(import.meta.dir, 'test-helpers/host-safe-env.ts')}'
 const dir = process.env.APT_TEST_DIR
 const root = process.env.CSCB_APT_ROOT
 const [kind, ...argv] = process.argv.slice(2)
+const rawStat = readFileSync('/proc/self/stat', 'utf8')
+const stat = rawStat.split(') ').at(-1).split(' ')
+// /proc can be mounted from an ancestor PID namespace. Read identities there,
+// but use the innermost NSpgid (like process.pid) when signalling our children.
+const status = readFileSync('/proc/self/status', 'utf8')
+const localGroup = status.split('\n').find(line => line.startsWith('NSpgid:'))?.trim().split(/\s+/).at(-1)
+const owned = { pid: process.pid, hostPid: Number(rawStat.split(' ')[0]),
+  pgid: Number(localGroup ?? stat[2]), groupHostPid: Number(stat[2]), start: stat[19] }
+try { owned.groupStart = readFileSync('/proc/' + owned.groupHostPid + '/stat', 'utf8').split(') ').at(-1).split(' ')[19] } catch {}
+appendFileSync(join(dir, 'pids.jsonl'), JSON.stringify(owned) + '\n')
+if (kind === 'heartbeat') {
+  process.on('SIGTERM', () => {})
+  writeFileSync(join(dir, 'grandchild-ready'), JSON.stringify(owned))
+  setInterval(() => appendFileSync(join(dir, 'heartbeat'), Date.now() + '\n'), 50)
+  await new Promise(() => {})
+}
 const plan = JSON.parse(readFileSync(join(dir, 'plan.json'), 'utf8'))
 const log = join(dir, 'calls.jsonl')
 const previous = existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse) : []
@@ -50,7 +94,7 @@ function files(base, prefix = '') {
       : [[name, readFileSync(join(base, entry.name), 'utf8')]]
   }))
 }
-const phase = kind === 'apt-get' ? (argv.includes('setup-prerequisite') ? 'prerequisite' : argv.includes('update') ? 'update' : 'install')
+const phase = kind === 'apt-get' ? (argv.includes('setup-prerequisite') ? 'prerequisite' : argv.includes('update') ? 'update' : argv.includes('--no-download') ? 'local' : 'install')
   : kind === 'dpkg' ? 'configure' : kind === 'curl' || argv[3] === 'bash' ? 'setup' : 'timeout'
 const sources = files(join(root, 'etc/apt/sources.list.d'))
 if (existsSync(join(root, 'etc/apt/sources.list'))) sources['sources.list'] = readFileSync(join(root, 'etc/apt/sources.list'), 'utf8')
@@ -58,18 +102,53 @@ const mirrorPath = join(root, 'etc/apt/mirrors/ubuntu.list')
 const mirrorList = existsSync(mirrorPath) ? readFileSync(mirrorPath, 'utf8') : ''
 const interruptedPath = join(dir, 'dpkg-interrupted')
 const interrupted = existsSync(interruptedPath)
-appendFileSync(log, JSON.stringify({ kind, phase, argv, sources, mirrorList,
-  interrupted, config: files(join(root, 'etc/apt/apt.conf.d')), lists: files(join(root, 'var/lib/apt/lists')) }) + '\n')
+const livePids = readFileSync(join(dir, 'pids.jsonl'), 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse).filter(entry => {
+  try {
+    const fields = readFileSync('/proc/' + entry.hostPid + '/stat', 'utf8').split(') ').at(-1).split(' ')
+    return fields[19] === entry.start && fields[0] !== 'Z'
+  } catch { return false }
+}).map(entry => entry.pid)
+appendFileSync(log, JSON.stringify({ kind, phase, argv, sources, mirrorList, at: Date.now(), ...owned,
+  stallOverrides: { seconds: process.env.CSCB_APT_STALL_SECONDS ?? null, bytes: process.env.CSCB_APT_STALL_BYTES ?? null },
+  interrupted, livePids, config: files(join(root, 'etc/apt/apt.conf.d')), lists: files(join(root, 'var/lib/apt/lists')),
+  archives: files(join(root, 'var/cache/apt/archives')) }) + '\n')
 const index = previous.filter(call => call.kind === kind && call.phase === phase).length
-if (kind === 'timeout') process.exit(phase === 'setup' ? plan.setupTimeout?.[index] ?? 0 : 0)
+if (kind === 'timeout') process.exit(0)
+const step = plan[kind === 'curl' ? 'curl' : phase]?.[index] ?? 0
+if (typeof step === 'object') {
+  if (step.controlled) {
+    writeFileSync(join(dir, 'window-ready'), 'ready')
+    while (!existsSync(join(dir, 'window-release'))) await Bun.sleep(1)
+  }
+  if (step.stubbornGrandchild) {
+    process.on('SIGTERM', () => {})
+    Bun.spawn([process.execPath, join(dir, 'dispatch.mjs'), 'heartbeat'], {
+      cwd: dir, stdin: 'ignore', stdout: 'ignore', stderr: 'ignore',
+      env: hostSafeChildEnv(join(dir, 'grandchild-home'), { tools: [], pathDirs: [join(dir, 'bin')], extras: {
+        SLACK_STATE_DIR: join(dir, 'grandchild-home/state'), APT_TEST_DIR: dir, CSCB_APT_ROOT: root,
+      } }),
+    })
+    while (!existsSync(join(dir, 'grandchild-ready'))) await Bun.sleep(10)
+  }
+  const base = join(root, step.archive ? 'var/cache/apt/archives/partial' : 'var/lib/apt/lists/partial')
+  mkdirSync(base, { recursive: true })
+  const target = join(base, 'progress-' + process.pid)
+  if (step.burst) appendFileSync(target, Buffer.alloc(step.burst, 'b'))
+  const start = performance.now()
+  while (performance.now() - start < step.durationMs) {
+    if (step.bytes && performance.now() - start < (step.stopWritingMs ?? Infinity)) appendFileSync(target, Buffer.alloc(step.bytes, 'x'))
+    await Bun.sleep(Math.min(100, Math.max(1, step.durationMs - (performance.now() - start))))
+  }
+  appendFileSync(join(dir, 'completed-activities.jsonl'), JSON.stringify({ pid: process.pid, phase }) + '\n')
+}
+const code = typeof step === 'number' ? step : step.code ?? 0
 if (kind === 'dpkg') {
-  const code = plan.configure?.[index] ?? 0
   if (code === 0) rmSync(interruptedPath, { force: true })
   process.exit(code)
 }
 if (phase === 'prerequisite') process.exit(interrupted ? 100 : 0)
 if (kind === 'curl') {
-  if (plan.curl?.[index]) process.exit(plan.curl[index])
+  if (code) process.exit(code)
   // The inert downloaded script leaves a third-party repository, as NodeSource
   // does. It runs in the real receiving bash, inside the helper's timeout call.
   const prerequisite = plan.interruptNodejs ? 'apt-get install -y setup-prerequisite || exit $?\n' : ''
@@ -77,12 +156,17 @@ if (kind === 'curl') {
 } else {
   mkdirSync(join(root, 'var/lib/apt/lists/partial'), { recursive: true })
   writeFileSync(join(root, 'var/lib/apt/lists/partial', 'stale-' + previous.length), 'from this apt attempt')
-  if (plan.interruptNodejs && phase === 'install' && argv.includes('nodejs') && !existsSync(join(dir, 'interrupted-once'))) {
+  if (plan.saveArchives && phase === 'install') {
+    mkdirSync(join(root, 'var/cache/apt/archives/partial'), { recursive: true })
+    writeFileSync(join(root, 'var/cache/apt/archives/saved.deb'), 'completed download')
+    writeFileSync(join(root, 'var/cache/apt/archives/partial/saved.deb'), 'partial download')
+  }
+  if (plan.interruptNodejs && (phase === 'local' || (phase === 'install' && !argv.includes('--download-only'))) && argv.includes('nodejs') && !existsSync(join(dir, 'interrupted-once'))) {
     writeFileSync(interruptedPath, 'dpkg was interrupted by the first nodejs installation')
     writeFileSync(join(dir, 'interrupted-once'), 'first install returned 137')
     process.exit(137)
   }
-  process.exit(plan[phase]?.[index] ?? 0)
+  process.exit(code)
 }
 `
 
@@ -97,14 +181,16 @@ describe('bounded Ubuntu apt helper with inert command boundaries', () => {
     }
     mkdirSync(bin)
     mkdirSync(join(scratch, 'home'))
+    mkdirSync(join(scratch, 'grandchild-home'))
     writeFileSync(join(root, 'etc/os-release'), 'ID=ubuntu\nVERSION_CODENAME=jammy\n')
     writeFileSync(join(root, 'etc/apt/sources.list'), 'deb http://stock.invalid/ubuntu jammy main\n')
     writeFileSync(join(root, 'var/lib/apt/lists/old-index'), 'old mirror metadata')
     writeFileSync(join(root, 'var/lib/apt/lists/partial/old-partial'), 'incomplete metadata')
     writeFileSync(join(scratch, 'dispatch.mjs'), dispatcher)
     // PATH has only these explicit file utilities and our inert network/apt/
-    // timeout/dpkg commands. No real package manager, network or daemon tools.
-    for (const tool of ['bash', 'sh', 'cat', 'mkdir', 'rm', 'find', 'sed', 'grep', 'date', 'awk', 'tr', 'head', 'cut', 'mv', 'cp', 'touch', 'basename', 'dirname']) {
+    // dpkg commands. Process supervision, clocks and file utilities are real.
+    // No real package manager, network or daemon tools are reachable.
+    for (const tool of ['bash', 'sh', 'setsid', 'sleep', 'cat', 'mkdir', 'rm', 'find', 'sed', 'grep', 'date', 'awk', 'tr', 'head', 'cut', 'mv', 'cp', 'touch', 'basename', 'dirname']) {
       const executable = Bun.which(tool)
       if (!executable) throw new Error(`missing fixture file utility: ${tool}`)
       symlinkSync(executable, join(bin, tool))
@@ -112,22 +198,57 @@ describe('bounded Ubuntu apt helper with inert command boundaries', () => {
     for (const kind of ['apt-get', 'curl', 'timeout', 'dpkg']) {
       const invoke = `"${process.execPath}" "$APT_TEST_DIR/dispatch.mjs" ${kind} "$@"`
       writeFileSync(join(bin, kind), `#!${join(bin, 'bash')}\n${kind === 'timeout'
-        ? `if ${invoke}; then\n  shift 3\n  exec "$@"\nelse\n  exit $?\nfi`
+        ? `${invoke}\nexec "${Bun.which('timeout')!}" "$@"`
         : `exec ${invoke}`}\n`, { mode: 0o700 })
     }
   })
 
-  afterEach(() => rmSync(scratch, { recursive: true, force: true }))
+  afterEach(() => {
+    cleanup()
+    rmSync(scratch, { recursive: true, force: true })
+  })
 
   function calls(): Call[] {
     const log = join(scratch, 'calls.jsonl')
     return existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line)) : []
   }
 
-  function run(plan: Plan = {}, options: { args?: string[]; env?: Record<string, string>; defaults?: boolean } = {}) {
+  function processState(pid: number) {
+    try {
+      const fields = readFileSync(`/proc/${pid}/stat`, 'utf8').split(') ').at(-1)!.split(' ')
+      return { state: fields[0], pgid: Number(fields[2]), start: fields[19] }
+    } catch { return undefined }
+  }
+
+  function ownedProcesses(): OwnedProcess[] {
+    const path = join(scratch, 'pids.jsonl')
+    return existsSync(path) ? readFileSync(path, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line)) : []
+  }
+
+  function cleanup() {
+    // Guard every signal by the recorded start identity. All groups here were
+    // created beneath our outer setsid; never signal the test runner's group.
+    for (const entry of ownedProcesses().reverse()) {
+      if (entry.groupStart && processState(entry.groupHostPid)?.start === entry.groupStart) {
+        try { process.kill(-entry.pgid, 'SIGKILL') } catch {}
+      }
+      const current = processState(entry.hostPid)
+      if (current?.start === entry.start) {
+        if (current.pgid === entry.groupHostPid) {
+          try { process.kill(-entry.pgid, 'SIGKILL') } catch {}
+        }
+        try { process.kill(entry.pid, 'SIGKILL') } catch {}
+      }
+    }
+  }
+
+  interface RunOptions { args?: string[]; env?: Record<string, string>; defaults?: boolean; stallDefaults?: boolean; backstopMs?: number }
+
+  function run(plan: Plan = {}, options: RunOptions = {}) {
     expect(existsSync(helper), `missing bounded apt helper: ${helper}`).toBe(true)
     writeFileSync(join(scratch, 'plan.json'), JSON.stringify(plan))
-    const child = Bun.spawnSync([join(bin, 'bash'), helper, ...(options.args ?? ['install', 'python3'])], {
+    // Instant fixtures have no descendants that outlive their command.
+    const child = Bun.spawnSync([join(bin, 'setsid'), join(bin, 'bash'), helper, ...(options.args ?? ['install', 'python3'])], {
       cwd: scratch, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe', timeout: 4_000,
       env: hostSafeChildEnv(join(scratch, 'home'), { tools: [], pathDirs: [bin], extras: {
         SLACK_STATE_DIR: join(scratch, 'home/state'), APT_TEST_DIR: scratch, CSCB_APT_ROOT: root,
@@ -139,8 +260,112 @@ describe('bounded Ubuntu apt helper with inert command boundaries', () => {
     return { code: child.exitCode, output: child.stdout.toString() + child.stderr.toString() }
   }
 
+  async function timed(plan: Plan, options: RunOptions = {}) {
+    writeFileSync(join(scratch, 'plan.json'), JSON.stringify(plan))
+    const start = performance.now()
+    const child = Bun.spawn([join(bin, 'setsid'), join(bin, 'bash'), helper, ...(options.args ?? ['install', 'python3'])], {
+      cwd: scratch, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe', timeout: options.backstopMs ?? 4_000,
+      env: hostSafeChildEnv(join(scratch, 'home'), { tools: [], pathDirs: [bin], extras: {
+        SLACK_STATE_DIR: join(scratch, 'home/state'), APT_TEST_DIR: scratch, CSCB_APT_ROOT: root,
+        CSCB_APT_MIRRORS: mirrors.join(' '),
+        ...(options.stallDefaults ? {} : { CSCB_APT_STALL_SECONDS: '1', CSCB_APT_STALL_BYTES: '1024' }),
+        CSCB_APT_TOTAL_SECONDS: '20', CSCB_APT_LOCAL_SECONDS: '10', CSCB_APT_HTTP_SECONDS: '7',
+        ...options.env,
+      } }),
+    })
+    // Drain concurrently; a buggy helper can exit with a pipe-holding orphan.
+    // Finally cleanup closes those writers before waiting for pipe EOF.
+    const stdout = new Response(child.stdout).text()
+    const stderr = new Response(child.stderr).text()
+    try {
+      const code = await child.exited
+      // Cleanup only after collecting product observations in the caller.
+      const elapsedMs = performance.now() - start
+      const liveAtExit = ownedProcesses().filter(entry => {
+        const current = processState(entry.hostPid)
+        return current?.start === entry.start && current.state !== 'Z'
+      })
+      cleanup()
+      const [out, err] = await Promise.all([stdout, stderr])
+      expect(child.signalCode ?? null, out + err).toBeNull()
+      return { code, stdout: out, stderr: err, output: out + err, elapsedMs, liveAtExit }
+    } finally {
+      if (child.exitCode === null) child.kill('SIGKILL')
+      cleanup()
+    }
+  }
+
   function mirrorOrder(call: Call) {
     return call.mirrorList.trimEnd().split('\n').map(line => line.split('\t')[0]!)
+  }
+
+  function completedActivities(): number[] {
+    const path = join(scratch, 'completed-activities.jsonl')
+    return existsSync(path) ? readFileSync(path, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line).pid) : []
+  }
+
+  function timeoutSeconds(call: Call) {
+    const command = call.argv.findIndex(arg => ['apt-get', 'dpkg', 'bash', 'sh'].includes(arg))
+    return Number(call.argv[command - 1]!.replace(/s$/, ''))
+  }
+
+  function controlledWindow(samples: { time: string; bytes: number; release?: boolean }[]) {
+    writeFileSync(join(scratch, 'window-clock'), '100.00 0.00\n')
+    writeFileSync(join(scratch, 'window-cleanup-clock'), `${(Number(samples.at(-1)!.time) + 6).toFixed(2)} 0.00\n`)
+    writeFileSync(join(scratch, 'window-plan.json'), JSON.stringify(samples))
+    const hook = join(scratch, 'window-hook.sh')
+    // Freeze the helper's actual clock device until the targeted inert command
+    // is ready. Each real find traversal then publishes one scheduled sample.
+    // A child-only timer adapter advances ticks without a 30-second wall wait.
+    // After TERM, advance beyond cleanup grace and freeze the sampling plan;
+    // the separate real-clock group tests cover the actual five-second grace.
+    writeFileSync(hook, String.raw`
+read() {
+  if [[ /proc/self/fd/0 -ef /proc/uptime ]]; then
+    builtin read "$@" < "$APT_TEST_DIR/window-clock"
+  else
+    builtin read "$@"
+  fi
+}
+kill() {
+  if [[ $1 == -TERM && -e "$APT_TEST_DIR/window-ready" && ! -e "$APT_TEST_DIR/window-stopped" ]]; then
+    local stamp rest
+    builtin read -r stamp rest < "$APT_TEST_DIR/window-cleanup-clock"
+    builtin printf '%s %s\n' "$stamp" "$rest" > "$APT_TEST_DIR/window-clock"
+    builtin printf stopped > "$APT_TEST_DIR/window-stopped"
+  fi
+  builtin kill "$@"
+}
+`)
+    writeFileSync(join(scratch, 'window-sample.mjs'), String.raw`
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+const dir = process.env.APT_TEST_DIR
+if (existsSync(join(dir, 'window-ready')) && !existsSync(join(dir, 'window-stopped'))) {
+  const trace = join(dir, 'window-samples.jsonl')
+  const count = existsSync(trace) ? readFileSync(trace, 'utf8').trim().split('\n').length : 0
+  const plan = JSON.parse(readFileSync(join(dir, 'window-plan.json'), 'utf8'))
+  const sample = plan[count]
+  if (!sample) throw new Error('unexpected extra sample')
+  const archives = join(process.env.CSCB_APT_ROOT, 'var/cache/apt/archives/partial')
+  mkdirSync(archives, { recursive: true })
+  writeFileSync(join(archives, 'controlled-growth'), Buffer.alloc(sample.bytes, 'x'))
+  writeFileSync(join(dir, 'window-clock'), sample.time + ' 0.00\n')
+  appendFileSync(trace, JSON.stringify(sample) + '\n')
+  if (sample.release) writeFileSync(join(dir, 'window-release'), 'release')
+}
+`)
+    const find = Bun.which('find')!, sleep = Bun.which('sleep')!
+    rmSync(join(bin, 'find'))
+    writeFileSync(join(bin, 'find'), `#!${join(bin, 'bash')}\n"${process.execPath}" "$APT_TEST_DIR/window-sample.mjs" || exit $?\nexec "${find}" "$@"\n`, { mode: 0o700 })
+    rmSync(join(bin, 'sleep'))
+    writeFileSync(join(bin, 'sleep'), `#!${join(bin, 'bash')}\nif [[ $1 == 1 ]]; then\n  until [[ -e "$APT_TEST_DIR/window-ready" ]]; do "${sleep}" 0.005; done\n  exec "${sleep}" 0.01\nfi\nexec "${sleep}" "$@"\n`, { mode: 0o700 })
+    return { BASH_ENV: hook }
+  }
+
+  function windowSamples() {
+    const path = join(scratch, 'window-samples.jsonl')
+    return existsSync(path) ? readFileSync(path, 'utf8').trim().split('\n').map(line => JSON.parse(line)) : []
   }
 
   function expectSources(call: Call, first: string, codename = 'jammy', configured = mirrors) {
@@ -165,7 +390,7 @@ describe('bounded Ubuntu apt helper with inert command boundaries', () => {
 
   function expectSequence(expected: [number, string][]) {
     const apt = aptCalls()
-    expect(apt.map(call => [mirrors.indexOf(mirrorOrder(call)[0]!) + 1, call.phase])).toEqual(expected)
+    expect(apt.filter(call => call.phase !== 'local').map(call => [mirrors.indexOf(mirrorOrder(call)[0]!) + 1, call.phase])).toEqual(expected)
     for (const call of apt) {
       expectSources(call, mirrorOrder(call)[0]!)
       if (call.phase === 'update') {
@@ -186,51 +411,23 @@ describe('bounded Ubuntu apt helper with inert command boundaries', () => {
     })
   }
 
-  function expectTimeouts(configured = true) {
-    const all = calls()
-    const timeouts = all.filter(call => call.kind === 'timeout')
-    expect(timeouts.length).toBeGreaterThan(0)
-    for (const call of timeouts) {
-      expect(call.argv.slice(0, 2)).toEqual(['-k', '5s'])
-      expect(call.argv[2]).toMatch(/^[1-9]\d*s?$/)
-      const seconds = call.argv[2]!.replace(/s$/, '')
-      if (call.argv[3] === 'apt-get') {
-        expect(call.argv.slice(3)).toEqual(['apt-get', '--error-on=any', 'update'])
-        if (configured) expect(seconds).toBe(bounds.CSCB_APT_UPDATE_SECONDS)
-      } else if (call.argv[3] === 'sh') {
-        expect(call.argv.slice(3, 7)).toEqual(['sh', '-ec', 'trap "" TERM; dpkg --configure -a; apt-get install -y "$@"', 'sh'])
-        expect(call.argv.length).toBeGreaterThanOrEqual(8)
-        if (configured) expect(seconds).toBe(bounds.CSCB_APT_INSTALL_SECONDS)
-      } else {
-        expect(call.argv.slice(3, 7)).toEqual(['bash', '-o', 'pipefail', '-ec'])
-        expect(call.argv).toHaveLength(8)
-        expect(call.argv[7]).toMatch(/^trap "" TERM; dpkg --configure -a; curl\s+-fsSL\s+https:\/\/deb\.nodesource\.com\/setup_20\.x\s*\|\s*bash\s+-$/)
-        if (configured) expect(seconds).toBe(bounds.CSCB_APT_SETUP_SECONDS)
+  function expectPhaseArgv(packages = ['python3']) {
+    const all = calls().filter(call => call.kind !== 'timeout')
+    for (const [index, call] of all.entries()) {
+      if (call.kind === 'dpkg') expect(call.argv).toEqual(['--configure', '-a'])
+      if (call.kind === 'curl') {
+        expect(call.argv).toEqual(['-fsSL', 'https://deb.nodesource.com/setup_20.x'])
+        expect(all[index - 1]?.kind).toBe('dpkg')
       }
-    }
-    // A direct unbounded apt/curl call cannot hide beside a bounded call.
-    for (let i = 0; i < all.length; i++) {
-      const call = all[i]!
-      if (call.kind === 'apt-get') {
-        if (call.phase === 'prerequisite') {
-          expect(all[i - 1]?.kind).toBe('curl')
-          expect(all.slice(0, i).filter(entry => entry.kind === 'timeout').at(-1)?.argv[3]).toBe('bash')
-        } else if (call.phase === 'update') {
-          expect(all[i - 1]?.kind).toBe('timeout')
-          expect(all[i - 1]!.argv.slice(3)).toEqual(['apt-get', ...call.argv])
-        } else {
-          expect(all[i - 1]?.kind).toBe('dpkg')
-          expect(all[i - 2]?.kind).toBe('timeout')
-          expect(all[i - 2]!.argv.slice(7)).toEqual(call.argv.slice(2))
-        }
-      } else if (call.kind === 'dpkg') {
-        expect(call.argv).toEqual(['--configure', '-a'])
-        expect(all[i - 1]?.kind).toBe('timeout')
-        expect(['sh', 'bash']).toContain(all[i - 1]?.argv[3])
-      } else if (call.kind === 'curl') {
-        expect(all[i - 1]?.kind).toBe('dpkg')
-        expect(all[i - 2]?.kind).toBe('timeout')
-        expect(all[i - 2]?.argv[3]).toBe('bash')
+      if (call.kind !== 'apt-get' || call.phase === 'prerequisite') continue
+      if (call.phase === 'update') expect(call.argv).toEqual(['--error-on=any', 'update'])
+      if (call.phase === 'install') {
+        expect(all[index - 1]?.kind).toBe('dpkg')
+        expect(call.argv).toEqual(['install', '-y', '--download-only', ...packages])
+      }
+      if (call.phase === 'local') {
+        expect(all[index - 1]?.phase).toBe('install')
+        expect(call.argv).toEqual(['install', '-y', '--no-download', ...packages])
       }
     }
   }
@@ -240,7 +437,7 @@ describe('bounded Ubuntu apt helper with inert command boundaries', () => {
     expect(result.code, result.output).toBe(0)
     expectSequence([[1, 'update'], [2, 'update'], [3, 'update'], [3, 'install']])
     expectAttempts(result.output, 3)
-    expectTimeouts()
+    expectPhaseArgv()
     const wins = result.output.split('\n').filter(line => line.startsWith('CSCB-APT ') && /\bresult=success\b/.test(line))
     expect(wins).toHaveLength(1)
     expect(wins[0]).toContain(`mirror=${mirrors[2]}`)
@@ -254,8 +451,9 @@ describe('bounded Ubuntu apt helper with inert command boundaries', () => {
     const apt = expectSequence([[1, 'update'], [1, 'install'], [2, 'update'], [2, 'install'], [3, 'update'], [3, 'install']])
     expectAttempts(result.output, 3)
     expect(calls().filter(call => call.kind === 'dpkg')).toHaveLength(3)
-    for (const call of apt.filter(call => call.phase === 'install')) expect(call.argv).toEqual(['install', '-y', ...packages])
-    expectTimeouts()
+    for (const call of apt.filter(call => call.phase === 'install')) expect(call.argv).toEqual(['install', '-y', '--download-only', ...packages])
+    expect(apt.filter(call => call.phase === 'local').map(call => call.argv)).toEqual([['install', '-y', '--no-download', ...packages]])
+    expectPhaseArgv(packages)
   })
 
   test('first mirror success stops immediately and leaves its sources/config in place', () => {
@@ -263,7 +461,7 @@ describe('bounded Ubuntu apt helper with inert command boundaries', () => {
     expect(result.code, result.output).toBe(0)
     expectSequence([[1, 'update'], [1, 'install']])
     expectAttempts(result.output, 1)
-    expectTimeouts()
+    expectPhaseArgv()
     const last = aptCalls().at(-1)!
     const config = Object.values(last.config).join('\n')
     expect(config).toMatch(/Acquire::Retries\s+"0"\s*;/)
@@ -280,7 +478,7 @@ describe('bounded Ubuntu apt helper with inert command boundaries', () => {
       : [[1, 'update'], [1, 'install'], [2, 'update'], [2, 'install'], [3, 'update'], [3, 'install']])
     expectAttempts(result.output, 3)
     expect(result.output).toMatch(/CSCB-APT result=exhausted attempts=3\b/)
-    expectTimeouts()
+    expectPhaseArgv()
   })
 
   test.each(['update', 'install'] as const)('kill-after 137 at %s advances to the next mirror', phase => {
@@ -289,7 +487,7 @@ describe('bounded Ubuntu apt helper with inert command boundaries', () => {
     expectSequence(phase === 'update' ? [[1, 'update'], [2, 'update'], [2, 'install']]
       : [[1, 'update'], [1, 'install'], [2, 'update'], [2, 'install']])
     expectAttempts(result.output, 2)
-    expectTimeouts()
+    expectPhaseArgv()
   })
 
   test.each([1, 2, 4])('attempt count follows %i configured mirrors, with full priority rotation', count => {
@@ -304,7 +502,7 @@ describe('bounded Ubuntu apt helper with inert command boundaries', () => {
     })
     expectAttempts(result.output, count, configured)
     expect(result.output).toContain(`result=exhausted attempts=${count}`)
-    expectTimeouts()
+    expectPhaseArgv()
   })
 
   test('dpkg recovery failure advances without install; next attempt recovers before installing', () => {
@@ -313,7 +511,7 @@ describe('bounded Ubuntu apt helper with inert command boundaries', () => {
     expectSequence([[1, 'update'], [2, 'update'], [2, 'install']])
     expect(calls().filter(call => call.kind === 'dpkg')).toHaveLength(2)
     expectAttempts(result.output, 2)
-    expectTimeouts()
+    expectPhaseArgv()
   })
 
   test('noble deb822 stock source is removed; third-party list survives a second call', () => {
@@ -326,7 +524,7 @@ describe('bounded Ubuntu apt helper with inert command boundaries', () => {
       const result = run()
       expect(result.code, result.output).toBe(0)
     }
-    expect(aptCalls()).toHaveLength(4)
+    expect(aptCalls()).toHaveLength(6)
     for (const call of aptCalls()) {
       expectSources(call, mirrors[0]!, 'noble')
       expect(call.sources['ubuntu.sources']).toBeUndefined()
@@ -339,21 +537,21 @@ describe('bounded Ubuntu apt helper with inert command boundaries', () => {
   test.each([
     ['curl failure', { curl: [22, 0] }],
     ['downloaded setup failure', { setupExit: [100, 0] }],
-    ['whole setup timeout', { setupTimeout: [124, 0] }],
-    ['whole setup kill-after', { setupTimeout: [137, 0] }],
+    ['setup exit 124', { setupExit: [124, 0] }],
+    ['setup exit 137', { setupExit: [137, 0] }],
   ] satisfies [string, Plan][])('nodesource-20: %s retries the next mirror under one bounded pipeline', (_name, plan) => {
     const result = run(plan, { args: ['nodesource-20'] })
     expect(result.code, result.output).toBe(0)
     expectSequence([[2, 'update'], [2, 'install']])
     expectAttempts(result.output, 2)
-    const setup = calls().filter(call => call.kind === 'timeout' && call.argv[3] === 'bash')
+    const setup = calls().filter(call => call.kind === 'curl')
     expect(setup).toHaveLength(2)
     setup.forEach((call, index) => {
       expectSources(call, mirrors[index]!)
       expect(call.lists).toEqual({})
     })
-    expect(aptCalls().at(-1)!.argv).toEqual(['install', '-y', 'nodejs'])
-    expectTimeouts()
+    expect(aptCalls().at(-1)!.argv).toEqual(['install', '-y', '--no-download', 'nodejs'])
+    expectPhaseArgv(['nodejs'])
     for (const call of calls().filter(call => call.kind === 'curl')) expect(call.argv).toEqual(['-fsSL', 'https://deb.nodesource.com/setup_20.x'])
   })
 
@@ -363,7 +561,7 @@ describe('bounded Ubuntu apt helper with inert command boundaries', () => {
     expectSequence([[1, 'update'], [1, 'install'], [2, 'update'], [2, 'install']])
     expectAttempts(result.output, 2)
     const all = calls()
-    const recoveries = all.filter((call, index) => call.kind === 'dpkg' && all[index - 1]?.argv[3] === 'bash')
+    const recoveries = all.filter((call, index) => call.kind === 'dpkg' && all.slice(index + 1).find(entry => entry.kind !== 'timeout')?.kind === 'curl')
     // The second setup starts with interrupted dpkg. Only the bounded recovery
     // removes that state; an unrecovered prerequisite would refuse with 100.
     expect(recoveries.map(call => call.interrupted)).toEqual([false, true])
@@ -372,10 +570,10 @@ describe('bounded Ubuntu apt helper with inert command boundaries', () => {
     for (const call of prerequisites) expect(call.argv).toEqual(['install', '-y', 'setup-prerequisite'])
     expect(existsSync(join(scratch, 'interrupted-once'))).toBe(true)
     expect(existsSync(join(scratch, 'dpkg-interrupted'))).toBe(false)
-    expectTimeouts()
+    expectPhaseArgv(['nodejs'])
   })
 
-  test('defaults try MIT, kernel.org, then Ubuntu over http, with positive wall and HTTP bounds', () => {
+  test('defaults try MIT, kernel.org, then Ubuntu over http, with bounded phases and HTTP bounds', () => {
     const result = run({ update: [100, 124, 0] }, { defaults: true })
     expect(result.code, result.output).toBe(0)
     const updates = aptCalls().filter(call => call.phase === 'update')
@@ -384,7 +582,7 @@ describe('bounded Ubuntu apt helper with inert command boundaries', () => {
     ]
     expect(updates.map(call => mirrorOrder(call)[0])).toEqual(defaults)
     expectAttempts(result.output, 3, defaults)
-    expect(aptCalls()).toHaveLength(4)
+    expect(aptCalls()).toHaveLength(5)
     for (const [index, call] of updates.entries()) {
       expectSources(call, defaults[index]!, 'jammy', defaults)
       expect(call.argv).toEqual(['--error-on=any', 'update'])
@@ -397,40 +595,366 @@ describe('bounded Ubuntu apt helper with inert command boundaries', () => {
     expect(http).not.toBeNull()
     const https = /Acquire::https::Timeout\s+"([1-9]\d*)"\s*;/.exec(config)
     expect(https?.[1]).toBe(http![1])
-    expectTimeouts(false)
+    expectPhaseArgv()
   })
 
-  test('production defaults keep the three-attempt apt allocation at 390 + 540 = 930 seconds', () => {
-    const base = run({}, { defaults: true })
-    expect(base.code, base.output).toBe(0)
-    const baseCalls = calls()
-    const node = run({}, { args: ['nodesource-20'], defaults: true })
-    expect(node.code, node.output).toBe(0)
-    const groups = [baseCalls, calls().slice(baseCalls.length)]
-    const timed = groups.map(group => group.filter(call => call.kind === 'timeout'))
-    const approved = { update: 30, install: 90, setup: 45, http: 10 }
-    const seconds = (arg: string) => Number(arg.replace(/s$/, ''))
-    expect(timed.map(group => group.map(call => seconds(call.argv[2]!)))).toEqual([
-      [approved.update, approved.install], [approved.setup, approved.update, approved.install],
-    ])
-    const allocations = timed.map(group => {
-      const attempts = mirrorOrder(group[0]!).length
-      expect(attempts).toBe(3)
-      return attempts * group.reduce((sum, call) => sum + seconds(call.argv[2]!) + seconds(call.argv[1]!), 0)
-    })
-    expect(allocations).toEqual([390, 540])
-    expect(allocations.reduce((sum, budget) => sum + budget, 0)).toBe(930)
-    for (const group of groups) {
-      const config = Object.values(group[0]!.config).join('\n')
-      for (const protocol of ['http', 'https']) {
-        const match = new RegExp(`Acquire::${protocol}::Timeout\\s+"([1-9]\\d*)"\\s*;`).exec(config)
-        expect(Number(match?.[1])).toBe(approved.http)
+  test.each(['install', 'nodesource-20'])('%s production defaults use total/local ceilings, with optional network caps absent', mode => {
+    const result = run({}, { defaults: true, args: mode === 'install' ? ['install', 'python3'] : ['nodesource-20'] })
+    expect(result.code, result.output).toBe(0)
+    const all = calls()
+    // Observe effective command limits; do not pin timeout flags or shell text.
+    // Literal >30/>90 s completion is covered by the scheduled slow-mirror repro.
+    const limits = all.filter(call => call.kind === 'timeout').map(timeoutSeconds)
+    const expected = mode === 'install' ? ['network', 'local', 'network', 'local']
+      : ['local', 'network', 'network', 'local', 'network', 'local']
+    expect(limits).toHaveLength(expected.length)
+    for (const [index, kind] of expected.entries()) {
+      if (kind === 'local') {
+        expect(limits[index]).toBeGreaterThan(239)
+        expect(limits[index]).toBeLessThanOrEqual(240)
+      }
+      else {
+        expect(limits[index]).toBeGreaterThan(530)
+        expect(limits[index]).toBeLessThanOrEqual(540)
       }
     }
-    expect(groups[1]!.filter(call => call.kind === 'apt-get').map(call => call.phase)).toEqual(['update', 'install'])
-    expect(aptCalls().at(-1)!.argv).toEqual(['install', '-y', 'nodejs'])
-    expectTimeouts(false)
+    const config = Object.values(aptCalls()[0]!.config).join('\n')
+    for (const protocol of ['http', 'https']) expect(config).toContain(`Acquire::${protocol}::Timeout "10";`)
+    expectPhaseArgv(mode === 'install' ? ['python3'] : ['nodejs'])
   })
+
+  test.each([0, 262143, 262144])('production stall defaults apply a full 30-second window and 262144-byte floor: growth=%i', async growth => {
+    const samples = [
+      { time: '129.00', bytes: 0 },
+      { time: '130.00', bytes: growth },
+      { time: '131.00', bytes: growth, release: true },
+    ]
+    const result = await timed({ update: [{ durationMs: 0, controlled: true }] }, {
+      stallDefaults: true,
+      env: { ...controlledWindow(samples), CSCB_APT_TOTAL_SECONDS: '100', CSCB_APT_MIRRORS: mirrors[0]! },
+    })
+    expect(calls().filter(call => call.kind !== 'timeout').map(call => call.stallOverrides)).not.toHaveLength(0)
+    for (const call of calls()) expect(call.stallOverrides).toEqual({ seconds: null, bytes: null })
+    expectAttempts(result.output, 1, mirrors.slice(0, 1))
+    if (growth < 262144) {
+      expect(result.code, result.output).toBe(1)
+      expect(windowSamples()).toEqual(samples.slice(0, 2))
+      expect(result.output).toContain(`CSCB-APT attempt=1 phase=update result=stalled bytes_window=${growth} seconds=30\n`)
+      expect(result.stderr).toBe('CSCB-APT result=exhausted attempts=1\n')
+      expect(completedActivities()).toEqual([])
+    } else {
+      expect(result.code, result.output).toBe(0)
+      expect(windowSamples()).toEqual(samples)
+      expect(result.output).not.toMatch(/result=(stalled|failed)/)
+      expect(completedActivities()).toContain(aptCalls()[0]!.pid)
+      expectPhaseArgv()
+    }
+    expect(result.liveAtExit).toEqual([])
+  })
+
+  test('install splits update, recovery, download and local install with identical package argv', () => {
+    const packages = ['--no-install-recommends', 'python3', 'libexample=1.2.3', 'package:amd64']
+    const result = run({}, { args: ['install', ...packages] })
+    expect(result.code, result.output).toBe(0)
+    expect(calls().filter(call => call.kind !== 'timeout').map(call => call.phase)).toEqual(['update', 'configure', 'install', 'local'])
+    expect(result.output.split('\n').filter(line => /mirror=.* phase=/.test(line)).map(line => /phase=([a-z-]+)/.exec(line)![1])).toEqual(['update', 'configure', 'install', 'install-local'])
+    expectPhaseArgv(packages)
+    expect(result.output).not.toContain('--ignore-missing')
+  })
+
+  test('nodesource-20 recovers before setup, discards setup lists, then downloads and installs nodejs locally', () => {
+    const result = run({ interruptNodejs: false }, { args: ['nodesource-20'] })
+    expect(result.code, result.output).toBe(0)
+    expect(calls().filter(call => call.kind !== 'timeout').map(call => call.phase)).toEqual(['configure', 'setup', 'update', 'configure', 'install', 'local'])
+    expect(result.output.split('\n').filter(line => /mirror=.* phase=/.test(line)).map(line => /phase=([a-z-]+)/.exec(line)![1])).toEqual(['configure', 'setup', 'update', 'configure', 'install', 'install-local'])
+    expect(aptCalls()[0]!.lists).toEqual({})
+    expectPhaseArgv(['nodejs'])
+  })
+
+  test.each([
+    ['install', { update: [100, 0] }, 'update'],
+    ['nodesource-20 setup refusal', { curl: [22, 0] }, 'configure'],
+    ['nodesource-20 initial configure refusal', { configure: [100, 0] }, 'configure'],
+  ] satisfies [string, Plan, string][])('%s logs order exactly once on each attempt\'s first phase', (mode, plan, phase) => {
+    const result = run(plan, { args: mode === 'install' ? ['install', 'python3'] : ['nodesource-20'] })
+    expect(result.code, result.output).toBe(0)
+    expectAttempts(result.output, 2)
+    for (const attempt of [1, 2]) {
+      const starts = result.output.split('\n').filter(line => line.startsWith(`CSCB-APT attempt=${attempt} mirror=`) && /\bphase=/.test(line))
+      expect(starts[0]).toContain(`phase=${phase} order=`)
+      expect(starts.filter(line => /\border=/.test(line))).toEqual([starts[0]!])
+    }
+    if (mode.endsWith('configure refusal')) {
+      expect(calls().filter(call => call.kind !== 'timeout' && mirrorOrder(call)[0] === mirrors[0]).map(call => call.kind)).toEqual(['dpkg'])
+    }
+  })
+
+  test('budget expires during baseline sampling before any phase command launches', () => {
+    const hook = join(scratch, 'baseline-clock.sh')
+    // Control only reads from the monotonic-clock device. Ordinary read calls
+    // (os-release, find output) still use the builtin. Traversal advances the
+    // clock beyond TOTAL, so host scheduling and filesystem speed cannot race
+    // the initial budget check or change the elapsed result.
+    writeFileSync(hook, String.raw`
+read() {
+  if [[ /proc/self/fd/0 -ef /proc/uptime ]]; then
+    if [[ -e "$APT_TEST_DIR/baseline-sampled" ]]; then
+      builtin read "$@" <<< '102.00 0.00'
+    else
+      builtin read "$@" <<< '100.00 0.00'
+    fi
+  else
+    builtin read "$@"
+  fi
+}
+`)
+    const find = Bun.which('find')!
+    rmSync(join(bin, 'find'))
+    writeFileSync(join(bin, 'find'), `#!${join(bin, 'bash')}\nprintf sampled > "$APT_TEST_DIR/baseline-sampled"\nexec "${find}" "$@"\n`, { mode: 0o700 })
+    const result = run({}, { env: { BASH_ENV: hook, CSCB_APT_TOTAL_SECONDS: '1' } })
+    expect(result.code, result.output).toBe(1)
+    expect(existsSync(join(scratch, 'baseline-sampled'))).toBe(true)
+    expect(calls()).toEqual([])
+    expect(result.output).toBe('CSCB-APT result=exhausted reason=budget elapsed=2\n')
+  })
+
+  test('failed downloads clear only lists; completed and partial archives survive rotation', () => {
+    const result = run({ install: [100, 0], saveArchives: true })
+    expect(result.code, result.output).toBe(0)
+    expectAttempts(result.output, 2)
+    const second = aptCalls().filter(call => call.phase === 'update')[1]!
+    expect(second.lists).toEqual({})
+    expect(second.archives).toEqual({ 'saved.deb': 'completed download', 'partial/saved.deb': 'partial download' })
+    expect(aptCalls().filter(call => call.phase === 'local')).toHaveLength(1)
+    expectPhaseArgv()
+  })
+
+  test.each(['update', 'install', 'setup'] as const)('%s with sustained progress lasts beyond S without an optional wall cap', async phase => {
+    const activity = { durationMs: 2200, bytes: 8192, archive: phase === 'install' }
+    const result = await timed({ [phase === 'setup' ? 'curl' : phase]: [activity] }, { args: phase === 'setup' ? ['nodesource-20'] : undefined })
+    expect(result.code, result.output).toBe(0)
+    expect(result.elapsedMs).toBeGreaterThanOrEqual(2200)
+    expect(result.output).not.toMatch(/result=(stalled|failed)/)
+    expectAttempts(result.output, 1)
+    expectPhaseArgv(phase === 'setup' ? ['nodejs'] : ['python3'])
+    // A short case proves several complete stall windows, not literal 30/90 s.
+    // The defaults case observes effective caps; the scheduled repro is long.
+  })
+
+  function expectStall(output: string, phase: string, floor: number) {
+    const records = output.split('\n').filter(line => line.includes(`phase=${phase} result=stalled`))
+    expect(records).toHaveLength(1)
+    expect(records[0]).toMatch(new RegExp(`^CSCB-APT attempt=1 phase=${phase} result=stalled bytes_window=\\d+ seconds=1$`))
+    expect(output).not.toMatch(new RegExp(`^CSCB-APT attempt=1 phase=${phase} result=failed\\b`, 'm'))
+    const bytes = Number(/bytes_window=(\d+)/.exec(records[0]!)![1])
+    expect(bytes).toBeLessThan(floor)
+    return bytes
+  }
+
+  test.each(['update', 'install', 'setup'] as const)('%s with zero growth stalls after the full window and rotates', async phase => {
+    const samples = [
+      { time: '100.99', bytes: 0 },
+      { time: '101.00', bytes: 0 },
+      { time: '101.01', bytes: 0, release: true },
+    ]
+    const result = await timed({ [phase === 'setup' ? 'curl' : phase]: [{ durationMs: 0, controlled: true }, 0] }, {
+      args: phase === 'setup' ? ['nodesource-20'] : undefined, env: controlledWindow(samples),
+    })
+    expect(result.code, result.output).toBe(0)
+    expect(expectStall(result.output, phase, 1024)).toBe(0)
+    expectAttempts(result.output, 2)
+    const commands = calls().filter(call => call.kind === (phase === 'setup' ? 'curl' : 'apt-get') && call.phase === phase)
+    expect(commands).toHaveLength(2)
+    // A live command survives the 0.99-second sample and is stopped at 1.00.
+    // No elapsed assertion depends on when the dispatcher or parent ran.
+    expect(windowSamples()).toEqual(samples.slice(0, 2))
+    expect(completedActivities()).not.toContain(commands[0]!.pid)
+    expect(result.liveAtExit).toEqual([])
+  })
+
+  test('a trickle below the byte floor stalls and rotates', async () => {
+    const result = await timed({ update: [{ durationMs: 2400, bytes: 32 }, 0] }, { env: { CSCB_APT_STALL_BYTES: '4096' } })
+    expect(result.code, result.output).toBe(0)
+    expect(expectStall(result.output, 'update', 4096)).toBeGreaterThan(0)
+    expectAttempts(result.output, 2)
+  })
+
+  test('the rolling window forgets an initial burst and preexisting cache bytes', async () => {
+    mkdirSync(join(root, 'var/cache/apt/archives'), { recursive: true })
+    writeFileSync(join(root, 'var/cache/apt/archives/cached.deb'), Buffer.alloc(262144))
+    const result = await timed({ update: [{ durationMs: 2800, burst: 262144 }, 0] })
+    expect(result.code, result.output).toBe(0)
+    expect(expectStall(result.output, 'update', 1024)).toBe(0)
+    expectAttempts(result.output, 2)
+    expect(completedActivities()).not.toContain(aptCalls()[0]!.pid)
+  })
+
+  function expectBudget(result: Awaited<ReturnType<typeof timed>>, total: number) {
+    expect(result.code, result.output).toBe(1)
+    const terminal = result.stderr.trim().split('\n').filter(line => line.startsWith('CSCB-APT result=exhausted'))
+    expect(terminal).toHaveLength(1)
+    expect(terminal[0]).toMatch(/^CSCB-APT result=exhausted reason=budget elapsed=\d+(?:\.\d+)?$/)
+    const elapsed = Number(/elapsed=([\d.]+)/.exec(terminal[0]!)![1])
+    expect(elapsed).toBeGreaterThanOrEqual(total)
+    expect(result.elapsedMs).toBeGreaterThanOrEqual(total * 1000)
+    // GNU timeout enforces the product deadline independently of scheduling
+    // of this parent or the helper's later budget-observation log.
+    const limits = calls().filter(call => call.kind === 'timeout').map(timeoutSeconds)
+    expect(limits.length).toBeGreaterThan(0)
+    for (const seconds of limits) {
+      expect(seconds).toBeGreaterThan(0)
+      expect(seconds).toBeLessThanOrEqual(total)
+    }
+    const lastActivity = calls().filter(call => call.kind !== 'timeout').at(-1)!
+    expect(completedActivities()).not.toContain(lastActivity.pid)
+    expect(result.output).not.toContain('attempts=')
+    expect(result.output).not.toContain('result=stalled')
+    expect(result.liveAtExit).toEqual([])
+  }
+
+  test.each(['update', 'install', 'setup'] as const)('total ceiling interrupts progressing %s without a next mirror', async phase => {
+    const result = await timed({ [phase === 'setup' ? 'curl' : phase]: [{ durationMs: 3200, bytes: 8192, archive: phase === 'install' }] }, {
+      args: phase === 'setup' ? ['nodesource-20'] : undefined, env: { CSCB_APT_TOTAL_SECONDS: '2' },
+    })
+    expectBudget(result, 2)
+    expectAttempts(result.output, 1)
+    const writes = calls().find(call => call.phase === phase && call.kind !== 'timeout')!
+    const directory = phase === 'install' ? 'var/cache/apt/archives/partial' : 'var/lib/apt/lists/partial'
+    expect(readFileSync(join(root, directory, `progress-${writes.pid}`)).length).toBeGreaterThan(1024)
+  })
+
+  test('total clock spans attempts instead of resetting on rotation', async () => {
+    const result = await timed({ update: [{ durationMs: 1100, bytes: 8192, code: 100 }, { durationMs: 1800, bytes: 8192 }] }, { env: { CSCB_APT_TOTAL_SECONDS: '2' } })
+    expectBudget(result, 2)
+    expectAttempts(result.output, 2)
+    expect(aptCalls().filter(call => call.phase === 'update')).toHaveLength(2)
+    expect(aptCalls().filter(call => call.phase === 'install')).toEqual([])
+  })
+
+  test.each(['configure', 'local'] as const)('total clock spans network and %s local work', async phase => {
+    const result = await timed({ update: [{ durationMs: 1100, bytes: 8192 }], [phase]: [{ durationMs: 1800 }] }, { env: { CSCB_APT_TOTAL_SECONDS: '2' } })
+    expectBudget(result, 2)
+    expectAttempts(result.output, 1)
+    expect(calls().filter(call => call.kind !== 'timeout').map(call => call.phase)).toContain(phase)
+  })
+
+  test.each(['configure', 'local'] as const)('%s is local: no writes for longer than S still succeeds', async phase => {
+    const result = await timed({ [phase]: [{ durationMs: 1500 }] })
+    expect(result.code, result.output).toBe(0)
+    expect(result.elapsedMs).toBeGreaterThanOrEqual(1500)
+    expect(result.output).not.toMatch(/result=(stalled|failed)/)
+    expect(calls().filter(call => call.kind !== 'timeout').map(call => call.phase)).toEqual(['update', 'configure', 'install', 'local'])
+    expectPhaseArgv()
+  })
+
+  test.each(['configure', 'local'] as const)('%s LOCAL cap times out and rotates even without a progress verdict', async phase => {
+    const result = await timed({ [phase]: [{ durationMs: 2400 }, 0] }, { env: { CSCB_APT_LOCAL_SECONDS: '1' } })
+    expect(result.code, result.output).toBe(0)
+    expect(result.output).toMatch(new RegExp(`attempt=1 phase=${phase === 'local' ? 'install-local' : phase} result=failed exit=(124|137)\\b`))
+    expect(result.output).not.toContain('result=stalled')
+    expectAttempts(result.output, 2)
+    const firstOrder = calls().filter(call => call.kind !== 'timeout' && mirrorOrder(call)[0] === mirrors[0]).map(call => call.phase)
+    expect(firstOrder).toEqual(phase === 'configure' ? ['update', 'configure'] : ['update', 'configure', 'install', 'local'])
+  })
+
+  test.each(['update', 'install', 'setup'] as const)('explicit %s cap still rotates a progressing phase', async phase => {
+    const result = await timed({ [phase === 'setup' ? 'curl' : phase]: [{ durationMs: 2400, bytes: 8192 }, 0] }, {
+      args: phase === 'setup' ? ['nodesource-20'] : undefined,
+      env: { CSCB_APT_STALL_SECONDS: '10', [`CSCB_APT_${phase.toUpperCase()}_SECONDS`]: '1' },
+    })
+    expect(result.code, result.output).toBe(0)
+    expect(result.output).toMatch(new RegExp(`attempt=1 phase=${phase} result=failed exit=(124|137)\\b`))
+    expect(result.output).not.toContain('result=stalled')
+    expectAttempts(result.output, 2)
+    expect(calls().filter(call => call.kind === 'timeout').map(timeoutSeconds)).toContain(1)
+    const first = calls().find(call => call.kind === (phase === 'setup' ? 'curl' : 'apt-get') && call.phase === phase)!
+    expect(completedActivities()).not.toContain(first.pid)
+    expectPhaseArgv(phase === 'setup' ? ['nodejs'] : ['python3'])
+  })
+
+  test('all mirrors stalled exhausts the attempt count with exit 1', async () => {
+    const result = await timed({ update: [{ durationMs: 2300 }, { durationMs: 2300 }] }, { env: { CSCB_APT_MIRRORS: mirrors.slice(0, 2).join(' ') } })
+    expect(result.code, result.output).toBe(1)
+    expectAttempts(result.output, 2, mirrors.slice(0, 2))
+    expect(result.output.match(/result=stalled bytes_window=0 seconds=1/g)).toHaveLength(2)
+    expect(result.stderr).toMatch(/^CSCB-APT result=exhausted attempts=2\n$/)
+  })
+
+  test.each(['stall', 'budget', 'cap'] as const)('%s kills a TERM-ignoring group before any next mirror starts', async reason => {
+    const result = await timed({ update: [{ durationMs: 20000, stubbornGrandchild: true }, 0] }, {
+      backstopMs: GROUP_CHILD_BACKSTOP_MS,
+      env: reason === 'budget' ? { CSCB_APT_TOTAL_SECONDS: '1', CSCB_APT_STALL_SECONDS: '10' }
+        : reason === 'cap' ? { CSCB_APT_UPDATE_SECONDS: '1', CSCB_APT_STALL_SECONDS: '10' } : {},
+    })
+    expect(existsSync(join(scratch, 'grandchild-ready')), result.output).toBe(true)
+    const grandchild: OwnedProcess = JSON.parse(readFileSync(join(scratch, 'grandchild-ready'), 'utf8'))
+    const updates = aptCalls().filter(call => call.phase === 'update')
+    expect(grandchild.pgid).toBe(updates[0]!.pgid)
+    const beats = readFileSync(join(scratch, 'heartbeat'), 'utf8').trim().split('\n').map(Number)
+    expect(beats.length).toBeGreaterThan(5)
+    expect(result.liveAtExit).toEqual([])
+    // Check observations retained before harness cleanup, so finally cannot
+    // make a broken product cleanup pass. TERM is ignored through the grace.
+    expect(beats.at(-1)! - updates[0]!.at).toBeGreaterThanOrEqual(5000)
+    if (reason === 'budget') {
+      expect(result.code, result.output).toBe(1)
+      expect(result.stderr).toMatch(/result=exhausted reason=budget elapsed=/)
+      expect(result.output).not.toContain('attempts=')
+      expectAttempts(result.output, 1)
+    } else {
+      expect(result.code, result.output).toBe(0)
+      expectAttempts(result.output, 2)
+      expect(updates).toHaveLength(2)
+      expect(updates[1]!.at).toBeGreaterThan(beats.at(-1)!)
+      expect(updates[1]!.livePids).not.toContain(grandchild.pid)
+      if (reason === 'stall') expect(expectStall(result.output, 'update', 1024)).toBe(0)
+      else expect(result.output).toMatch(/phase=update result=failed exit=(124|137)\b/)
+      expectPhaseArgv()
+    }
+  }, GROUP_CASE_BACKSTOP_MS)
+
+  test('phase-stop-failed refuses the next mirror when group KILL cannot stop a live writer', async () => {
+    const hook = join(scratch, 'refuse-kill.sh')
+    // Simulate failure of this helper's KILL boundary only. TERM, liveness
+    // checks and the real same-group heartbeat remain intact. Keep real GNU
+    // timeout, but defer its independent KILL beyond the test's own backstop:
+    // otherwise that second signal path can hide the helper KILL failure.
+    // Our 10 s backstop and Node cleanup remain independent of both hooks.
+    // Measured here: 7.06 s for S + TERM grace + failed-exit verification.
+    writeFileSync(hook, String.raw`
+kill() {
+  if [[ $1 == -KILL ]]; then
+    printf '%s\n' "$*" >> "$APT_TEST_DIR/withheld-kill"
+    return 0
+  fi
+  builtin kill "$@"
+}
+`)
+    writeFileSync(join(bin, 'timeout'), [
+      `#!${join(bin, 'bash')}`,
+      `"${process.execPath}" "$APT_TEST_DIR/dispatch.mjs" timeout "$@"`,
+      'args=()',
+      'while (($#)); do',
+      '  case $1 in',
+      '    -k) args+=(-k 30s); shift 2 ;;',
+      '    *) args+=("$1"); shift ;;',
+      '  esac',
+      'done',
+      `exec "${Bun.which('timeout')!}" ` + '"${args[@]}"',
+      '',
+    ].join('\n'), { mode: 0o700 })
+    const result = await timed({ update: [{ durationMs: 20000, stubbornGrandchild: true }, 0] }, {
+      backstopMs: GROUP_CHILD_BACKSTOP_MS, env: { BASH_ENV: hook },
+    })
+    expect(result.code, result.output).toBe(2)
+    expect(result.stderr).toBe('CSCB-APT result=invalid reason=phase-stop-failed\n')
+    expectAttempts(result.output, 1)
+    expect(aptCalls().map(call => call.phase)).toEqual(['update'])
+    const grandchild: OwnedProcess = JSON.parse(readFileSync(join(scratch, 'grandchild-ready'), 'utf8'))
+    expect(result.liveAtExit.map(entry => entry.pid)).toContain(grandchild.pid)
+    expect(readFileSync(join(scratch, 'withheld-kill'), 'utf8')).toBe(`-KILL -- -${grandchild.pgid}\n`)
+    expect(result.output).not.toContain('attempts=')
+  }, GROUP_CASE_BACKSTOP_MS)
 
   test.each([
     ['', 'empty mirror list'], ['  \t ', 'whitespace-only mirror list'],
@@ -444,11 +968,36 @@ describe('bounded Ubuntu apt helper with inert command boundaries', () => {
     expect(readFileSync(join(root, 'etc/apt/sources.list'), 'utf8')).toBe('deb http://stock.invalid/ubuntu jammy main\n')
   })
 
-  const invalidBounds = Object.keys(bounds).flatMap(name => ['', '0', '-1', '1.5', '12s', 'nope'].map(value => [name, value]))
+  const invalidBounds = Object.keys(bounds).flatMap(name => ['', '0', '-1', '01', '1.5', '12s', 'nope', '999999999999999999999999999999999999999'].map(value => [name, value]))
+  function rootSnapshot(base = root): Record<string, string | null> {
+    return Object.fromEntries(readdirSync(base, { withFileTypes: true }).flatMap(entry => {
+      const path = join(base, entry.name)
+      return entry.isDirectory() ? [[entry.name + '/', null], ...Object.entries(rootSnapshot(path)).map(([name, value]) => [entry.name + '/' + name, value])]
+        : [[entry.name, readFileSync(path, 'utf8')]]
+    }))
+  }
   test.each(invalidBounds)('rejects %s=%j before apt', (name, value) => {
+    const before = rootSnapshot()
     const result = run({}, { env: { [name!]: value! } })
     expect(result.code, result.output).toBe(2)
     expect(calls()).toEqual([])
+    expect(rootSnapshot()).toEqual(before)
+  })
+
+  test.each(['CSCB_APT_STALL_SECONDS', 'CSCB_APT_STALL_BYTES'])('%s accepts the maximum bound 2147483647', name => {
+    const result = run({}, { env: { [name]: '2147483647' } })
+    expect(result.code, result.output).toBe(0)
+    expectAttempts(result.output, 1)
+    expectPhaseArgv()
+  })
+
+  test.each(['CSCB_APT_STALL_SECONDS', 'CSCB_APT_STALL_BYTES'])('%s rejects 2147483648 before any mutation', name => {
+    const before = rootSnapshot()
+    const result = run({}, { env: { [name]: '2147483648' } })
+    expect(result.code, result.output).toBe(2)
+    expect(result.output).toBe('CSCB-APT result=invalid reason=invalid-bound\n')
+    expect(calls()).toEqual([])
+    expect(rootSnapshot()).toEqual(before)
   })
 
   test('rejects a non-Ubuntu os-release before apt', () => {
