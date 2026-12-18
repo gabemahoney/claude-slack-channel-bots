@@ -45,8 +45,9 @@
  *    end, whose notice texts carry agent-director's CONFLICT and
  *    unusable-name answers, the pending-row rule, whose lines quote
  *    the lap's and the run's agent-director outcomes, the clear-latch
- *    route, whose clear-failed line carries a clear by hand's rejection, and
- * the stored-choice store, whose record holds each
+ *    route, whose clear-failed line carries a clear by hand's rejection,
+ *    the named restart request, retired-key record and handoff outcome
+ *    logs, and the stored-choice store, whose record holds each
  *    persona's declaration, a credentials file's path among them, and which
  *    logs its read and write failures), a value import of one
  *    of the `HELPER_SURFACES` helpers (the token builders and sentinel, the
@@ -524,6 +525,9 @@ const SOURCE_SURFACES: [RegExp, string][] = [
   [/^src\/slack-log-redaction\.ts$/, 'the Slack log redactor, whose input can hold tokens and URLs'],
   [/^src\/reaction-log-fields\.ts$/, 'the shared reaction log renderer, whose fields can hold Slack tokens and URLs and whose persona references carry configured names'],
   [/^src\/reload[\w-]*\.ts$/, 'the reload controller, preview or apply'],
+  [/^src\/clean-restart-intent\.ts$/, 'the named restart handler, which reads operator input and logs described failures when marking a stop'],
+  [/^src\/retired-keys\.ts$/, 'the retired-key record, which stores operator-supplied handoff identities and reports read and write failures'],
+  [/^src\/handoff-outcome\.ts$/, 'the handoff outcome renderer and sink, which send redacted request and agent IDs to clean_restart.log and server.log'],
   // The modules the raw-error sweep touched whose output carries an agent-director or Slack failure's text (now
   // kept, redacted) to a log, a startup error, a Slack post or an MCP tool result ( carry, section 0).
   [/^src\/registry\.ts$/, "the MCP registry, whose tool results carry a Slack call's failure text back to the session"],
@@ -933,6 +937,13 @@ function checked(failures: string[], label: string): string[] {
 
 const TOUCHING = SUITES.filter((file) => touchReasons(file).length > 0)
 
+/** Apply the same rejection rule to real suites and in-memory omissions. */
+function missingLeakCheck(file: string, code: string): string[] {
+  if (file in EXEMPT || callsAssertNoLeak(file, code)) return []
+  const [reason] = touchReasonsOf(file, code)
+  return reason === undefined ? [] : [`${file}: never calls assertNoLeak, yet ${reason}`]
+}
+
 /** Matches of `expect(<path>.attachOriginalToWebAPIRequestError).toBe(false)`, capturing `<path>`. */
 const ATTACH_ORIGINAL_FALSE = /\bexpect\(\s*([\w$.?]+)\.attachOriginalToWebAPIRequestError\s*\)\s*\.toBe\(\s*false\s*\)/g
 
@@ -994,9 +1005,7 @@ describe('every suite that touches config, credentials or reload calls assertNoL
   })
 
   test('each touching suite, bar the exemptions, imports assertNoLeak from the credentials helper and calls it', () => {
-    const failures = TOUCHING.filter((file) => !(file in EXEMPT) && !callsAssertNoLeak(file)).map(
-      (file) => `${file}: never calls assertNoLeak, yet ${touchReasons(file)[0]}`,
-    )
+    const failures = TOUCHING.flatMap((file) => missingLeakCheck(file, codeOf(file)))
     expect(checked(failures, 'touching-suite failures')).toEqual([])
   })
 
@@ -1355,8 +1364,11 @@ describe('every suite that touches config, credentials or reload calls assertNoL
     expect(callsAssertNoLeak(suite, withoutCalls)).toBe(false)
   })
 
-  // Authenticated observations and operator reporting can carry failure text.
+  // Stored operator input, authenticated observations and reporting can carry sensitive text.
   test.each([
+    ['src/clean-restart-intent.ts', 'handleNamedRestart', 'NAMED_RESTART_ROUTE', 'NamedRestartDeps', 'tests/clean-restart-intent.test.ts'],
+    ['src/retired-keys.ts', 'parseRetiredKeys', 'RETIRED_KEYS_HANDOFF_FORMAT_VERSION', 'RetiredKeyStore', 'tests/retired-keys.test.ts'],
+    ['src/handoff-outcome.ts', 'handoffNotAppliedLine', 'HANDOFF_NOT_APPLIED_PREFIX', 'HandoffOutcomeSink', 'tests/handoff-outcome.test.ts'],
     ['src/thread-memory.ts', 'classifyMetadataFailure', 'THREAD_MEMORY_LOOKUP_METHODS', 'MetadataFailure', 'tests/thread-memory.test.ts'],
     ['src/own-post-lookup.ts', 'createOwnPostLookups', 'OWN_POST_LOOKUP_PAGE_LIMIT', 'OwnPostLookupsDeps', 'tests/own-post-lookup.test.ts'],
     ['src/thread-memory-reports.ts', 'createThreadMemoryReporting', 'THREAD_MEMORY_DIAGNOSTIC_CLASSES', 'ThreadMemoryLoss', 'tests/thread-memory-reports.test.ts'],
@@ -1368,15 +1380,22 @@ describe('every suite that touches config, credentials or reload calls assertNoL
     expect(SOURCE_SURFACES.filter(([re]) => re.test(module))).toHaveLength(1)
     expect(touchReasonsOf(suite, `import { ${fn} } from '../${module}'`)).toHaveLength(1)
     expect(touchReasonsOf(suite, `import { ${fn} as used } from '../${module}'`)).toHaveLength(1)
+    expect(touchReasonsOf(suite, `import * as api from '../${module}'`)).toHaveLength(1)
+    expect(touchReasonsOf(suite, `const api = await import('../${module}')`)).toHaveLength(1)
     if (constant !== undefined) expect(touchReasonsOf(suite, `import { ${constant} } from '../${module}'`)).toEqual([])
     expect(touchReasonsOf(suite, `import type { ${type} } from '../${module}'`)).toEqual([])
+    expect(touchReasonsOf(suite, `import { type ${type} } from '../${module}'`)).toEqual([])
+    expect(touchReasonsOf(suite, `import type * as api from '../${module}'`)).toEqual([])
     const touching = SUITES.filter((file) => touchReasons(file).some((r) => r.includes(module)))
     expect(touching.map((file) => [file, callsAssertNoLeak(file), file in EXEMPT])).toEqual(touching.map((file) => [file, true, false]))
   })
 
-  test('the state stores/reporters, own-post and file-completion modules are touched today, and a suite without its assertNoLeak calls fails the rule', () => {
+  test('the request, store, reporting and observation suites touch their modules and fail the rule without their assertNoLeak calls', () => {
     const touched = (module: string) => SUITES.filter((file) => touchReasons(file).some((r) => r.includes(module)))
     for (const [suite, module] of [
+      ['tests/clean-restart-intent.test.ts', 'src/clean-restart-intent.ts'],
+      ['tests/retired-keys.test.ts', 'src/retired-keys.ts'],
+      ['tests/handoff-outcome.test.ts', 'src/handoff-outcome.ts'],
       ['tests/thread-memory.test.ts', 'src/thread-memory.ts'],
       ['tests/own-post-lookup.test.ts', 'src/own-post-lookup.ts'],
       ['tests/thread-memory-reports.test.ts', 'src/thread-memory-reports.ts'],
@@ -1389,6 +1408,7 @@ describe('every suite that touches config, credentials or reload calls assertNoL
       const withoutCalls = codeOf(suite).replace(/(?<![\w.$])assertNoLeak\s*\(/g, 'void (')
       expect(touchReasonsOf(suite, withoutCalls).some((r) => r.includes(module))).toBe(true)
       expect(callsAssertNoLeak(suite, withoutCalls)).toBe(false)
+      expect(checked(missingLeakCheck(suite, withoutCalls), suite)).toHaveLength(1)
     }
   })
 

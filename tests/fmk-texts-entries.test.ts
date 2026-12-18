@@ -84,6 +84,8 @@ import * as threadMemorySeal from '../src/thread-memory-seal.ts'
 import * as threadMemory from '../src/thread-memory.ts'
 import * as crontable from '../src/crontable.ts'
 import * as config from '../src/config.ts'
+import * as cleanRestartIntent from '../src/clean-restart-intent.ts'
+import * as coveredDelivery from '../src/covered-delivery.ts'
 import * as conflictLatch from '../src/conflict-latch.ts'
 import * as deliveryDecision from '../src/delivery-decision.ts'
 import * as deliveryConstants from '../src/delivery-constants.ts'
@@ -112,6 +114,7 @@ import * as reloadReview from '../src/reload-review.ts'
 import * as reloadFingerprint from '../src/reload-fingerprint.ts'
 import * as replyReminder from '../src/reply-reminder.ts'
 import * as restart from '../src/restart.ts'
+import * as retiredKeys from '../src/retired-keys.ts'
 import * as rowReadRules from '../src/row-read-rules.ts'
 import * as serverPost from '../src/server-post.ts'
 import * as sessionManager from '../src/session-manager.ts'
@@ -124,6 +127,8 @@ import * as unavailableRetry from '../src/unavailable-retry.ts'
 import { assertNoLeak, writtenFile, fakeToken, BOT_TOKEN_PREFIX } from './test-helpers/credentials.ts'
 import { makePersona, makePersonaConfigInput } from './test-helpers/persona-config.ts'
 import { initialSharedState } from './test-helpers/shared-channels.ts'
+import { handoffBindingFor, writeRetiredKeysRecord } from './test-helpers/retired-keys.ts'
+import { CI_AD_RUNTIME_VERSION, DEV_UNPARSEABLE_VERSION } from './test-helpers/agent-director-versions.ts'
 
 const REPO_ROOT = join(import.meta.dir, '..')
 const SRC_DIR = join(REPO_ROOT, 'src')
@@ -341,6 +346,9 @@ const MODULES: Readonly<Record<string, Readonly<Record<string, unknown>>>> = {
   'agent-director-template.ts': agentDirectorTemplate,
   'ad-settings.ts': adSettings,
   'ad-version-gate.ts': adVersionGate,
+  'clean-restart-intent.ts': cleanRestartIntent,
+  'covered-delivery.ts': coveredDelivery,
+  'retired-keys.ts': retiredKeys,
   'backoff.ts': backoff,
   'channel-delivery.ts': channelDelivery,
   'channel-membership-readiness.ts': channelMembershipReadiness,
@@ -978,6 +986,99 @@ async function sharedPrinterControl(run: (fixture: {
     rmSync(scratch, { recursive: true, force: true })
   }
 }
+
+test('Test 72 HTTP facts use the installed route, feature comparator and refusal exports', () => sharedPrinterControl(async ({ printer }) => {
+  const print = printer.entryValue
+  for (const name of ['NAMED_RESTART_ROUTE', 'NAMED_RESTART_WAIT_MS', 'HANDOFF_RESTART_INVALID_SOURCE_REASON',
+    'HANDOFF_RESTART_VERSION_REASON', 'HANDOFF_RESTART_RESUME_DISABLED_REASON', 'HANDOFF_RESTART_RETIRED_KEY_REASON'] as const) {
+    expect(await print(name, [])).toBe(String(cleanRestartIntent[name]))
+  }
+  const floor = coveredDelivery.RESUME_FROM_MIN_VERSION
+  expect(await print('RESUME_FROM_MIN_VERSION', [])).toBe(floor)
+  const below = CI_AD_RUNTIME_VERSION
+  for (const version of [below, floor, `${floor}-rc.1`, DEV_UNPARSEABLE_VERSION]) {
+    expect(await print('resumeFromSupported', [version])).toBe(String(adVersionGate.meetsAdFeatureVersion(version, floor)))
+  }
+  expect(await print('resumeFromSupported', [below])).toBe('false')
+  expect(await print('resumeFromSupported', [`${floor}-rc.1`])).toBe('true')
+  const key = 'target', agent = 'source'
+  for (const [kind, expected] of [
+    ['ordinary', { persona: key }], ['handoff', { persona: key, from_agent: agent }],
+    ['malformed-agent', { persona: key, from_agent: false }], ['missing-key', {}],
+  ] as const) expect(JSON.parse(await print('namedRestartRequest', [kind, key, agent]))).toEqual(expected)
+  expect(await print('namedRestartRequest', ['invalid-json', key, agent])).toBe('{')
+  for (const [entry, args] of [
+    ['resumeFromSupported', []], ['namedRestartRequest', ['unknown', key, agent]],
+    ['namedRestartRequest', ['handoff', key]], ['namedRestartAnswerPredicate', ['unknown']],
+    ['namedRestartBindingPredicate', ['unknown']], ['namedRestartStoredFacts', []],
+    ['agentDeliveryFreshArgvPredicate', ['unexpected']],
+  ] as Array<[string, string[]]>) await expect(print(entry, args)).rejects.toMatchObject({ exitCode: 64 })
+}))
+
+test('Test 72 executes the actual jq answer/binding/Launch predicates, accepting exact facts and rejecting near misses', () => sharedPrinterControl(async ({ printer, scratch, evidence }) => {
+  const home = join(scratch, 'jq-home')
+  mkdirSync(home)
+  const key = 'target', agent = 'source', request = '01234567-89ab-4cde-8fab-0123456789ab', reason = cleanRestartIntent.HANDOFF_RESTART_VERSION_REASON
+  const check = async (entry: string, kind: string | null, good: unknown, bad: unknown[]) => {
+    const predicate = await printer.entryValue(entry, kind === null ? [] : [kind])
+    for (const [value, accepted] of [[good, true], ...bad.map(value => [value, false])] as Array<[unknown, boolean]>) {
+      const run = spawnSync('jq', ['-e', '--arg', 'key', key, '--arg', 'agent', agent,
+        '--arg', 'request', request, '--arg', 'reason', reason, predicate], {
+        input: JSON.stringify(value), encoding: 'utf8', timeout: 1000,
+        env: hostSafeChildEnv(home, { tools: ['jq'] }),
+      })
+      evidence.value({ stdout: run.stdout, stderr: run.stderr, error: run.error })
+      expect(run.error).toBeUndefined()
+      expect(run.stderr).toBe('')
+      expect(run.status).toBe(accepted ? 0 : 1)
+    }
+  }
+  const ordinary = { ok: true, persona: key }
+  const handoff = { ...ordinary, from_agent: agent, request_id: request }
+  await check('namedRestartAnswerPredicate', 'ordinary', ordinary, [{ ...ordinary, persona: 'peer' }, { ...ordinary, from_agent: agent }, { ok: false, persona: key }, null])
+  await check('namedRestartAnswerPredicate', 'refused', { error: reason }, [{ error: 'different' }, { error: reason, from_agent: agent }, ordinary, []])
+  await check('namedRestartAnswerPredicate', 'handoff', handoff, [ordinary, { ...handoff, from_agent: 'peer' },
+    { ...handoff, persona: 'peer' }, { ...handoff, request_id: 'not-a-uuid' }, { ...handoff, request_id: null },
+    { ...handoff, request_id: request.replace('-4cde-', '-0cde-') }, { ...handoff, extra: true }, null])
+  const stored = { retired: false, handoffs: 1, binding: { ...handoffBindingFor('ack', 1000, 20), fromAgent: agent, requestId: request } }
+  await check('namedRestartBindingPredicate', 'present', stored, [
+    { ...stored, handoffs: 2 }, { ...stored, retired: true },
+    { ...stored, binding: { ...stored.binding, requestId: 'other' } },
+    { ...stored, binding: { ...stored.binding, fromAgent: 'peer' } },
+    { ...stored, binding: { ...stored.binding, windowMs: 0 } },
+    { ...stored, binding: { ...stored.binding, acknowledgedAt: null } },
+  ])
+  await check('namedRestartBindingPredicate', 'absent', { retired: false, handoffs: 0, binding: null }, [stored, { retired: false, handoffs: 1, binding: null }])
+  await check('namedRestartBindingPredicate', 'retired', { retired: true, handoffs: 0, binding: null }, [stored, { retired: false, handoffs: 0, binding: null }])
+  await check('agentDeliveryFreshArgvPredicate', null, { argv: ['--model', 'fixture-model'] }, [
+    { argv: ['--resume', request] }, { argv: [`--resume=${request}`] }, { argv: ['--resume'] },
+    { argv: ['--resume='] }, { argv: [null] }, { argv: null },
+  ])
+}))
+
+test('Test 72 observes production-written binding/retirement facts without opening a live store', () => sharedPrinterControl(async ({ printer, evidence }) => {
+  const state = mkdtempSync(join(tmpdir(), 't72-record-')), key = 'target'
+  const path = retiredKeys.retiredKeysPath(state)
+  try {
+    const read = async () => JSON.parse(await printer.entryValue('namedRestartStoredFacts', [path, key]))
+    expect(await read()).toEqual({ retired: false, binding: null, handoffs: 0 })
+    const binding = handoffBindingFor('ack', 1000, 20)
+    writeRetiredKeysRecord(state, {}, new Map([[key, binding]]))
+    const bytes = readFileSync(path)
+    expect(await read()).toEqual({ retired: false, binding, handoffs: 1 })
+    expect(readFileSync(path)).toEqual(bytes)
+    expect(JSON.parse(await printer.entryValue('namedRestartStoredFacts', [path, 'peer']))).toEqual({ retired: false, binding: null, handoffs: 1 })
+    evidence.files(path)
+    writeRetiredKeysRecord(state, { [key]: { cause: retiredKeys.RETIRED_KEY_CAUSE_REMOVED } })
+    expect(await read()).toEqual({ retired: true, binding: null, handoffs: 0 })
+    evidence.files(path)
+    const invalid = JSON.parse(readFileSync(path, 'utf8'))
+    invalid.version = -1
+    writeFileSync(path, JSON.stringify(invalid))
+    await expect(read()).rejects.toMatchObject({ exitCode: 1, message: 'named restart record is invalid' })
+    evidence.files(path)
+  } finally { rmSync(state, { recursive: true, force: true }) }
+}))
 
 test('SR-8 printer entries print the current package exports', () => sharedPrinterControl(async ({ printer, scratch }) => {
   const path = join(scratch, 'configured state', testMeasurements.TEST_MEASUREMENTS_FILE_NAME)

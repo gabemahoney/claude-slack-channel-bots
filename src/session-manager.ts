@@ -765,6 +765,7 @@ import {
   type OldLifeHoldSet,
   type RetiredKeyStore,
 } from './retired-keys.ts'
+import { reportHandoffDiscards, type HandoffOutcomeSink } from './handoff-outcome.ts'
 import {
   RETRY_BLOCK_LAUNCH,
   RETRY_BLOCK_LIVE_ROW_SEQUENCE,
@@ -9214,8 +9215,7 @@ async function resumeOrFreshSpawn(
   const blocker = findResumePointBlocker({
     ...beforeHistory,
     ambiguityHold,
-    unreportedResumeFallback:
-      !ambiguityHold && endedInARow >= UNREPORTED_RESUME_FALLBACK_AFTER && (resumesEndedAmbiguous.get(key) ?? 0) === 0,
+    unreportedResumeFallback: !ambiguityHold && unreportedResumeFallbackAtCount(key, endedInARow),
   })
   if (blocker?.kind === 'ambiguity-hold') return { key, action: 'latched' }
   if (blocker?.kind === 'unreported-resume-fallback') {
@@ -9586,7 +9586,8 @@ const unreportedResumes = new Map<string, UnreportedResume>()
 /**
  * Per persona key, how many silent resumes ended in the unresolved
  * transcript streak. Ambiguous outcomes do not erase this count. The ladder compares it with
- * `UNREPORTED_RESUME_FALLBACK_AFTER` before a `resume`. Forgotten when a read
+ * `UNREPORTED_RESUME_FALLBACK_AFTER` before a `resume`, through the same
+ * memory-only predicate as handoff admission. Forgotten when a read
  * finds the row live out of `pending`, at a plain or reuse spawn's success (a
  * fresh life, on a new transcript), at the persona's teardown
  * (`forgetLaunchCalls`) and by `_resetInFlightLaunches`.
@@ -9594,6 +9595,21 @@ const unreportedResumes = new Map<string, UnreportedResume>()
 const resumesEndedUnreported = new Map<string, number>()
 const resumesEndedAmbiguous = new Map<string, number>()
 const resumeOutcomeHolds = new Set<string>()
+
+/** Keep the ladder's threshold check before its unresolved-ambiguity read. */
+function unreportedResumeFallbackAtCount(key: string, endedInARow: number): boolean {
+  return endedInARow >= UNREPORTED_RESUME_FALLBACK_AFTER && (resumesEndedAmbiguous.get(key) ?? 0) === 0
+}
+
+/**
+ * Memory-only handoff admission fact: silent history selects a fresh fallback.
+ * An ambiguity hold instead selects the ladder's held branch, never a handoff
+ * refusal. Reading this fact observes no row and changes no resume history.
+ */
+export function unreportedResumeFallbackFor(key: string): boolean {
+  const endedInARow = resumesEndedUnreported.get(key) ?? 0
+  return !resumeOutcomeHolds.has(key) && unreportedResumeFallbackAtCount(key, endedInARow)
+}
 
 /** Explicit operator reset, never a synthetic launch success. */
 function forgetResumeHistory(key: string): void {
@@ -16202,7 +16218,7 @@ function startSweepSkippedRowOf(
 }
 
 
-function recordAbsentPersonaKeys(keys: readonly string[]): number {
+function recordAbsentPersonaKeys(keys: readonly string[], handoffOutcomeSink?: HandoffOutcomeSink): number {
   if (keys.length === 0) return 0
   const store = retiredKeyStore
   if (store === undefined) {
@@ -16213,7 +16229,8 @@ function recordAbsentPersonaKeys(keys: readonly string[]): number {
     return 0
   }
   try {
-    store.record(keys.map((key) => ({ key, cause: RETIRED_KEY_CAUSE_ABSENT_AT_START })))
+    const recorded = store.record(keys.map((key) => ({ key, cause: RETIRED_KEY_CAUSE_ABSENT_AT_START })))
+    reportHandoffDiscards(handoffOutcomeSink, recorded.removedHandoffs)
   } catch (err) {
     console.error(
       `${SWEEP_LOG_PREFIX}: recording the keys of absent personas' rows as retired failed: ${describeThrownValue(err)}; nothing is recorded`,
@@ -16352,6 +16369,7 @@ export async function reconcileOrphans(
   personaConfig: PersonaConfig,
   clock: KillRetryWait = KILL_RETRY_SYSTEM_CLOCK,
   isShuttingDown: () => boolean = () => false,
+  handoffOutcomeSink?: HandoffOutcomeSink,
 ): Promise<OrphanReconcileResult> {
   if (isDryRun()) {
     console.error('[slack] dry-run: skipping orphan reconciliation')
@@ -16425,7 +16443,7 @@ export async function reconcileOrphans(
     return key !== undefined && personasByKey.has(key) ? [[key, row] as const] : []
   }))
   const context: StartSweepRowContext = { latched, uncertain, ownedRows, personasByKey, home: spawnHomeDir(), deferredLogged: new Set<string>() }
-  const recordedAsRetired = recordAbsentPersonaKeys(absentKeys)
+  const recordedAsRetired = recordAbsentPersonaKeys(absentKeys, handoffOutcomeSink)
   // Begin known persona holds after recording. Strays' listing holds begin
   // beside their lazy Full Row read just before their own kill. Kept latched
   // strays with an eligible hold report the unknown directory without a get.

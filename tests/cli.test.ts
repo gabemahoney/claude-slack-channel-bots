@@ -405,7 +405,7 @@ import { makeRecoveryHarness, personaRow as harnessRow } from './test-helpers/re
 import { onFirstCall, startLabelsOf } from './test-helpers/start-values.ts'
 import { treeSnapshot } from './test-helpers/tree-snapshot.ts'
 import { reloadTermsIn } from './test-helpers/reload-terms.ts'
-import { writeRetiredKeysRecord } from './test-helpers/retired-keys.ts'
+import { handoffBindingFor, writeRetiredKeysRecord } from './test-helpers/retired-keys.ts'
 import {
   balancedAfter,
   callArguments,
@@ -2794,6 +2794,17 @@ describe(NAMED_RESTART_SUITE, () => {
         }), '127.0.0.1', {
           getPersonaConfig: () => twoBots(), isShuttingDown: () => false,
           markIntentionallyStopped: key => { marked.push(key) },
+          getBinaryVersion: () => { throw new Error('ordinary restart queried version') },
+          getHandoffSettings: () => { throw new Error('ordinary restart queried handoff settings') },
+          isRetiredKey: () => { throw new Error('ordinary restart queried retirement') },
+          unreportedResumeFallbackFor: () => { throw new Error('ordinary restart queried fallback') },
+          handoffStore: {
+            handoffBinding: () => undefined,
+            putHandoffBinding: () => { throw new Error('ordinary restart put a binding') },
+            removeHandoffBinding: () => { throw new Error('empty slot was removed') },
+          },
+          handoffOutcomeSink: () => { throw new Error('empty slot emitted an outcome') },
+          now: () => { throw new Error('empty slot queried handoff time') },
         })
         return { status: answer.status, body: await answer.text() }
       },
@@ -7463,22 +7474,30 @@ const runActing = (run: (b: Bundle) => Promise<void>, b: Bundle): Promise<void> 
 
 describe('no CLI command writes the retired-key record', () => {
   /** What could build a store or write the record; typed against the module, so a rename fails the typecheck. */
-  const WRITING_NAMES: ReadonlyArray<keyof typeof RetiredKeysModule> = [
+  const WRITING_NAMES: ReadonlyArray<keyof typeof RetiredKeysModule | keyof RetiredKeysModule.RetiredKeyStore> = [
     'loadRetiredKeyStore',
     'readRetiredKeysAtStart',
     'serializeRetiredKeys',
+    'parseRetiredKeys',
+    'retiredKeysPath',
+    'RETIRED_KEYS_FILE_NAME',
+    'retiredReviewRecovery',
+    'restoreReviewedRetirement',
+    'putHandoffBinding',
+    'removeHandoffBinding',
+    'discardHandoffBindingsAtStart',
   ]
 
   /**
    * The record: the Ops persona's key with its mark set (its row, which the
    * stub reports live, would clear the entry on a server read), and
-   * a key with no mark. Answers the file's bytes.
+   * a key with no mark and a separate live handoff. Answers the file's bytes.
    */
   function seedRecord(): Uint8Array {
     writeRetiredKeysRecord(stateDir, {
       [personaKey(OPS_NAME)]: { cause: RETIRED_KEY_CAUSE_DESTRUCTIVE_MODIFY, mark: true },
       [personaKey('Retired Bot')]: { cause: RETIRED_KEY_CAUSE_REMOVED },
-    })
+    }, new Map([[personaKey('Live Bot'), handoffBindingFor('live', 0)]]))
     return new Uint8Array(readFileSync(retiredKeysPath(stateDir)))
   }
 
@@ -7494,10 +7513,13 @@ describe('no CLI command writes the retired-key record', () => {
     expectActed(acting, readsRows)
     const path = retiredKeysPath(stateDir)
     if (before === null) expect(existsSync(path)).toBe(false)
-    else expect(new Uint8Array(readFileSync(path)) as Uint8Array).toEqual(before)
+    else {
+      assertNoLeak(writtenFile(path))
+      expect(new Uint8Array(readFileSync(path)) as Uint8Array).toEqual(before)
+    }
   })
 
-  test('src/cli.ts names no store factory, start read or serialiser of the record module, so it imports none (static)', () => {
+  test('src/cli.ts names no retired-key loader, file, serializer, recovery writer or handoff mutation (static)', () => {
     const code = stripComments(readFileSync(CLI_SOURCE, 'utf-8'))
     for (const name of WRITING_NAMES) expect([name, indicesOf(new RegExp(`\\b${name}\\b`, 'g'), code)]).toEqual([name, []])
   })

@@ -1,8 +1,7 @@
 /**
- * retired-keys.ts — The retired-key record: which
- * persona keys are retired, so that no launch resumes a life a removal or a
- * destructive modify retired, and whether each retired key's new life has
- * begun.
+ * retired-keys.ts — The retired-key record also holds Handoff Bindings.
+ * Retirement prevents resuming a life that a removal or destructive change
+ * retired. A mark identifies a retired key whose new life has begun.
  *
  * Where. The file `retired-keys.json` ({@link RETIRED_KEYS_FILE_NAME})
  * in the server's state directory (`resolveServerStateDir()`,
@@ -14,11 +13,20 @@
  * entry. It survives a server restart: a new store over the same directory
  * reads what an earlier one wrote.
  *
- * Format. A UTF-8 JSON object, `version` (integer 1) and `keys`,
- * one entry per retired key: `retired_at` (RFC 3339 UTC, ending in `Z`),
+ * Format. With no binding the writer emits the original UTF-8 JSON object
+ * with `version` (1) and `keys`. Each retired key has `retired_at` (RFC 3339
+ * UTC, ending in `Z`),
  * `cause` ({@link RETIRED_KEY_CAUSES}) and `new_life_begun_at` (such a
  * timestamp, or `null` while the key's row, if any, is the old life).
- * {@link serializeRetiredKeys} writes it; {@link parseRetiredKeys} reads it,
+ * Version 2 adds the required `handoffs` object, one entry per bound key:
+ * `from_agent` and `request_id` (non-empty strings), `acknowledged_at` (the
+ * same UTC format) and `window_ms` (a positive safe integer). The window
+ * runs from acknowledgement inclusive to that time plus the stored duration
+ * exclusive. A future acknowledgement counts as past the window. No timer
+ * expires a binding. A key in both sections invalidates the whole file.
+ * Empty `handoffs` loads unchanged and the next write without bindings uses v1.
+ *
+ * {@link serializeRetiredKeys} writes both formats. {@link parseRetiredKeys} reads them
  * strictly: every field is required with its type, only `new_life_begun_at`
  * may be `null`, a field the format does not name is refused at either level,
  * and a key is any non-empty string (the start sweep records the keys of
@@ -34,32 +42,42 @@
  * The store ({@link loadRetiredKeyStore}). Every primitive is synchronous,
  * so a record, rewrite and restore stretch cannot interleave with a mark or a
  * clear. Every write writes the whole record held in memory, atomically and
- * durably (`durableWriteFileSync`, `src/atomic-write.ts`), and the record in
- * memory changes only once that write succeeded. A write that fails (a rename
- * whose directory could not be synced included) leaves the record in memory
- * as it was, and an unsynced rename has the previous bytes written back, best
- * effort. Two changes are held in memory for the server's life instead, each
- * flagged unwritten until a later write that succeeds carries it: the keys of
- * a failed batch recorded with the `absent-at-start` cause, and a
- * failed mark. Its users:
+ * durably (`durableWriteFileSync`, `src/atomic-write.ts`). An unsynced
+ * rename attempts to put the previous file back. A failed put refuses the
+ * acknowledgement, marks no stop and keeps the previous binding in memory.
+ * If the rename landed and rollback also failed, the new binding is on
+ * disk. A restart before the next successful write can act on it within
+ * its window. That write carries the correction from memory, along with
+ * all held binding removals, failed `absent-at-start` retirements and failed
+ * marks. Other failed retirement changes leave retirement memory unchanged.
+ *
+ * A failed binding removal still takes effect in memory, so it cannot be
+ * used again here. A restart before a successful write can revive it.
+ * `heldHandoffChanges` tracks both kinds of correction separately from
+ * `isHeldInMemory`. Stopping never discards a binding. At start, one batch
+ * discards unconfigured and out-of-window bindings before the start pass.
+ * A matching key and request ID remove one binding without risking a newer
+ * request. Retirement removes a binding in the same write, even on restore.
+ * Snapshots and reviewed recovery evidence cover retirements only.
+ *
+ * Retirement users:
  *   - `record` (a batch, one write) and `restore`: the apply's step 1 and its
- * undo, and the start sweep (`absent-at-start`,
- *). Recording a key already recorded clears its mark; one with no
- *     mark is left as it is and writes nothing, unless it is held only in
- * memory, which makes the batch write;
+ *     undo, and the start sweep (`absent-at-start`). Recording an already
+ *     retired key clears its mark. An unmarked key needs no rewrite unless
+ *     held only in memory or losing a binding.
  *   - `isHeldInMemory`: the apply's step 1, which writes the record for a
- * persona it brings up whose key is held only in memory;
- * - `mark`: a reuse spawn that began the key's new life;
+ *     persona it brings up whose key is held only in memory.
+ *   - `mark`: a reuse spawn that began the key's new life.
  *   - `clear`: the session manager's shared own-row reads
  *     (`readPersonaOwnRow`, `applyOwnRowStatusStep`) and the persona
  *     teardown kill's read between its tries (`readTeardownKillRow`), on the
  *     row-read rule's clear decision for a marked key's row read live other
- * than `pending`;
- * - `isRecorded`, `isMarked` and `entry`: the launch rule, the
- * row-read rule and the old-life hold;
+ *     than `pending`.
+ *   - `isRecorded`, `isMarked` and `entry`: the launch rule, the
+ *     row-read rule and the old-life hold.
  *   - `recordGeneration`: a launch attempt, read when it starts and at its
  *     reuse spawn's success, so that a key recorded while the attempt was in
- * flight gets no mark.
+ *     flight gets no mark.
  *
  * The record generation. Each key has an in-memory count of the `record`
  * calls that named it in this store's life, every one counted: a batch that
@@ -72,15 +90,18 @@
  * again in between, which the record itself cannot show when a re-record of
  * an unmarked key leaves it as it was.
  *
- * Log lines, one per change of the record and one per failed
- * write, to the injected log (a throwing log is swallowed). They name the
- * file, the keys and the cause or action, and carry no file content, no
- * parser text and no token:
+ * Retirement operations log each change or failed write to the injected log
+ * (a throwing log is swallowed). Binding operations return a failure line
+ * for their caller to log once, and log successful flushes of held changes.
+ * Callers report discarded bindings separately through the outcome sink.
+ * Store lines identify the file and action without exposing file contents,
+ * parser text or tokens.
  *
  *   [slack] retired-keys: recorded persona=<key> (cause=<cause>), … in "<path>" …
  *   [slack] retired-keys: persona=<key> marked: its new life has begun …
  *   [slack] retired-keys: persona=<key> entry cleared from "<path>"[ on <read>] …
- *   [slack] retired-keys: restored the record held before the apply …
+ *   [slack] retired-keys: restored the retired keys held before the apply …
+ *   [slack] retired-keys: updated handoffs in "<path>" …
  *   [slack] retired-keys: cannot <action> …
  *
  * The old-life holds ({@link createOldLifeHoldSet}). An old
@@ -128,6 +149,15 @@ import {
   resolveServerStateDir,
   type PersonaConfigFs,
 } from './config.ts'
+import {
+  isHandoffBindingInWindow,
+  type HandoffBinding,
+  type HandoffBindingPutResult,
+  type HandoffBindingRecord,
+  type HandoffBindingRemoveResult,
+  type HandoffBindingsStartupResult,
+  type HandoffDiscard,
+} from './handoff-binding.ts'
 import { jsonSyntaxErrorOffset, positionAt } from './json-position.ts'
 import { describeThrownValue, renderLogMessageText } from './persona-connection-errors.ts'
 import { errnoSuffix } from './persona-credentials.ts'
@@ -141,8 +171,10 @@ import { recordStartupError } from './startup-errors.ts'
 /** The record's file name, in the server's state directory. */
 export const RETIRED_KEYS_FILE_NAME = 'retired-keys.json'
 
-/** The format version this server reads and writes. */
+/** The keys-only format, also used for reviewed retirement evidence. */
 export const RETIRED_KEYS_FORMAT_VERSION = 1
+/** The record format with a required handoffs section. */
+export const RETIRED_KEYS_HANDOFF_FORMAT_VERSION = 2
 
 /** A removed persona's key (a renamed persona's old key included), recorded at the apply's step 1. */
 export const RETIRED_KEY_CAUSE_REMOVED = 'removed'
@@ -202,11 +234,12 @@ export type RetiredKeyRecord = ReadonlyMap<string, RetiredKeyEntry>
 
 /**
  * The record's bytes: UTF-8 JSON, two-space indented with a final newline,
- * `version` then `keys`, the keys in sorted order and each entry's fields in
+ * `version` then `keys` then (only with bindings) `handoffs`, each section
+ * in sorted key order and each entry's fields in
  * the format's order. Pure: the same record always gives the same bytes. The
  * one writer of the format; a test writes a record only through it.
  */
-export function serializeRetiredKeys(record: RetiredKeyRecord): Uint8Array {
+export function serializeRetiredKeys(record: RetiredKeyRecord, handoffs?: HandoffBindingRecord): Uint8Array {
   // Object.fromEntries defines each key as an own property, `__proto__` included.
   const keys = Object.fromEntries(
     [...record.keys()].sort().map((key) => {
@@ -214,7 +247,22 @@ export function serializeRetiredKeys(record: RetiredKeyRecord): Uint8Array {
       return [key, { retired_at: entry.retiredAt, cause: entry.cause, new_life_begun_at: entry.newLifeBegunAt }]
     }),
   )
-  return new TextEncoder().encode(JSON.stringify({ version: RETIRED_KEYS_FORMAT_VERSION, keys }, null, 2) + '\n')
+  const wire = !handoffs?.size
+    ? { version: RETIRED_KEYS_FORMAT_VERSION, keys }
+    : {
+        version: RETIRED_KEYS_HANDOFF_FORMAT_VERSION,
+        keys,
+        handoffs: Object.fromEntries([...handoffs.keys()].sort().map((key) => {
+          const binding = handoffs.get(key)!
+          return [key, {
+            from_agent: binding.fromAgent,
+            request_id: binding.requestId,
+            acknowledged_at: binding.acknowledgedAt,
+            window_ms: binding.windowMs,
+          }]
+        })),
+      }
+  return new TextEncoder().encode(JSON.stringify(wire, null, 2) + '\n')
 }
 
 /**
@@ -223,13 +271,15 @@ export function serializeRetiredKeys(record: RetiredKeyRecord): Uint8Array {
  * column 1"). The problem carries no file content and no parser text.
  */
 export type RetiredKeysParseResult =
-  | { readonly ok: true; readonly record: RetiredKeyRecord }
+  | { readonly ok: true; readonly record: RetiredKeyRecord; readonly handoffs: HandoffBindingRecord }
   | { readonly ok: false; readonly problem: string }
 
 /** The fields of the top level, in the format's order. */
 const TOP_LEVEL_FIELDS: readonly string[] = ['version', 'keys']
+const HANDOFF_TOP_LEVEL_FIELDS = [...TOP_LEVEL_FIELDS, 'handoffs']
 /** The fields of an entry, in the format's order. */
 const ENTRY_FIELDS: readonly string[] = ['retired_at', 'cause', 'new_life_begun_at']
+const HANDOFF_FIELDS = ['from_agent', 'request_id', 'acknowledged_at', 'window_ms'] as const
 
 /** An RFC 3339 UTC timestamp written with `T` and `Z`, fraction optional. */
 const RFC3339_UTC_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?Z$/
@@ -267,14 +317,15 @@ function hasOnlyFields(fields: readonly string[], expected: readonly string[]): 
 
 /**
  * Parse and validate the record's bytes, strictly: valid UTF-8 (a
- * byte order mark is refused), a JSON object with exactly `version` (the
- * integer 1) and `keys` (an object); each key a non-empty string; each entry
- * an object with exactly `retired_at` (an RFC 3339 UTC timestamp ending in
- * `Z`), `cause` (one of {@link RETIRED_KEY_CAUSES}) and `new_life_begun_at`
- * (such a timestamp, or `null`). A failure names the first problem, an entry
- * by its position in `keys`, never by its key. Pure; never throws.
+ * byte order mark is refused) and both sections as described above.
+ * A failure names an entry by its position, never by its key or contents.
  */
 export function parseRetiredKeys(bytes: Uint8Array): RetiredKeysParseResult {
+  return parseRecord(bytes, false)
+}
+
+/** Reviewed retirement evidence admits only v1, even when a v2 handoffs section is empty. */
+function parseRecord(bytes: Uint8Array, keysOnly: boolean): RetiredKeysParseResult {
   const fail = (problem: string): RetiredKeysParseResult => ({ ok: false, problem })
   let text: string
   try {
@@ -292,12 +343,13 @@ export function parseRetiredKeys(bytes: Uint8Array): RetiredKeysParseResult {
     return fail(`is not valid JSON at line ${line}, column ${column}`)
   }
   if (!isJsonObject(parsed)) return fail('is invalid: its top level is not a JSON object')
-  if (!hasOnlyFields(Object.keys(parsed), TOP_LEVEL_FIELDS)) {
+  const withHandoffs = !keysOnly && parsed['version'] === RETIRED_KEYS_HANDOFF_FORMAT_VERSION
+  if (!hasOnlyFields(Object.keys(parsed), withHandoffs ? HANDOFF_TOP_LEVEL_FIELDS : TOP_LEVEL_FIELDS)) {
     return fail('is invalid: it has a top-level field the format does not name')
   }
   if (!Object.hasOwn(parsed, 'version')) return fail('is invalid: it has no `version`')
-  if (parsed['version'] !== RETIRED_KEYS_FORMAT_VERSION) {
-    return fail(`is invalid: its \`version\` is not ${RETIRED_KEYS_FORMAT_VERSION}`)
+  if (!withHandoffs && parsed['version'] !== RETIRED_KEYS_FORMAT_VERSION) {
+    return fail('is invalid: its `version` is unsupported')
   }
   if (!Object.hasOwn(parsed, 'keys')) return fail('is invalid: it has no `keys`')
   const keys = parsed['keys']
@@ -316,7 +368,49 @@ export function parseRetiredKeys(bytes: Uint8Array): RetiredKeysParseResult {
       newLifeBegunAt: entry['new_life_begun_at'] as string | null,
     })
   }
-  return { ok: true, record }
+  const handoffs = new Map<string, HandoffBinding>()
+  if (withHandoffs) {
+    const problem = readHandoffs(parsed, record, handoffs)
+    if (problem) return fail(`is invalid: ${problem}`)
+  }
+  return { ok: true, record, handoffs }
+}
+
+function readHandoffs(parsed: Record<string, unknown>, record: RetiredKeyRecord, handoffs: Map<string, HandoffBinding>): string | undefined {
+  if (!Object.hasOwn(parsed, 'handoffs')) return 'it has no `handoffs`'
+  const section = parsed['handoffs']
+  if (!isJsonObject(section)) return 'its `handoffs` is not a JSON object'
+  let position = 0
+  for (const [key, value] of Object.entries(section)) {
+    const label = `entry ${++position} of \`handoffs\``
+    if (!key) return `${label} has an empty key`
+    if (record.has(key)) return `${label} has a key also present in \`keys\``
+    if (!isJsonObject(value)) return `${label} is not a JSON object`
+    if (!hasOnlyFields(Object.keys(value), HANDOFF_FIELDS)) return `${label} has a field the format does not name`
+    for (const field of HANDOFF_FIELDS) {
+      if (!Object.hasOwn(value, field)) return `${label} has no \`${field}\``
+    }
+    const binding = {
+      fromAgent: value['from_agent'],
+      requestId: value['request_id'],
+      acknowledgedAt: value['acknowledged_at'],
+      windowMs: value['window_ms'],
+    }
+    const problem = bindingProblem(binding)
+    if (problem) return `${label} ${problem}`
+    handoffs.set(key, Object.freeze(binding as HandoffBinding))
+  }
+  return undefined
+}
+
+function bindingProblem(binding: Record<keyof HandoffBinding, unknown>): string | undefined {
+  if (typeof binding.fromAgent !== 'string' || !binding.fromAgent) return 'needs a non-empty `from_agent` string'
+  if (typeof binding.requestId !== 'string' || !binding.requestId) return 'needs a non-empty `request_id` string'
+  if (!isRfc3339UtcTimestamp(binding.acknowledgedAt)) return 'needs an RFC 3339 UTC `acknowledged_at` ending in Z'
+  if (typeof binding.windowMs !== 'number' || !Number.isSafeInteger(binding.windowMs) || binding.windowMs <= 0) {
+    return 'needs a positive safe integer `window_ms`'
+  }
+  return undefined
 }
 
 /** What is wrong with one entry, as the predicate after "entry <n> of `keys`", or undefined when it is valid. */
@@ -389,7 +483,7 @@ export interface RetiredKeyStoreDeps {
   remove?: RetiredKeysRemover
   /** The read's file-system calls (`readPersonaConfigBytes`'s seam); unset ones are the real file system's. */
   readFs?: Partial<PersonaConfigFs>
-  /** The clock for `retired_at` and `new_life_begun_at`, in milliseconds since the epoch; `Date.now` by default. */
+  /** Wall clock for retirement, marks and teardown discards, in epoch milliseconds. Defaults to Date.now. */
   now?: () => number
 }
 
@@ -400,8 +494,8 @@ export interface RetiredKeyToRecord {
 }
 
 /**
- * The record held in memory at one moment, unwritten changes included, for
- * {@link RetiredKeyStore.restore}. Opaque to callers.
+ * Retirement entries and unwritten retirement changes for {@link RetiredKeyStore.restore}.
+ * Never snapshots bindings or their held changes.
  */
 export interface RetiredKeysSnapshot {
   readonly entries: RetiredKeyRecord
@@ -423,13 +517,13 @@ export function validateRetiredReviewRecovery(value: unknown): asserts value is 
       !value['keys'].every(key => typeof key === 'string' && !!key) || new Set(value['keys']).size !== value['keys'].length ||
       typeof value['beforeBase64'] !== 'string') throw new Error('Invalid reviewed retirement recovery.')
   const bytes = Buffer.from(value['beforeBase64'], 'base64')
-  const parsed = parseRetiredKeys(bytes)
+  const parsed = parseRecord(bytes, true)
   if (bytes.toString('base64') !== value['beforeBase64'] || !parsed.ok ||
       [...parsed.record.keys()].some(key => !(value['keys'] as string[]).includes(key))) throw new Error('Invalid reviewed retirement recovery.')
 }
-export function restoreReviewedRetirement(store: RetiredKeyStore, recovery: RetiredReviewRecovery): RetiredKeysRestoreOutcome {
+export function restoreReviewedRetirement(store: RetiredKeyStore, recovery: RetiredReviewRecovery): RetiredKeysRestoreResult {
   validateRetiredReviewRecovery(recovery)
-  const parsed = parseRetiredKeys(Buffer.from(recovery.beforeBase64, 'base64'))
+  const parsed = parseRecord(Buffer.from(recovery.beforeBase64, 'base64'), true)
   if (!parsed.ok) throw new Error('Invalid reviewed retirement recovery.')
   const current = store.snapshot()
   const entries = new Map(current.entries)
@@ -452,10 +546,11 @@ export const RETIRED_KEYS_WRITE_FAILED = 'failed'
 /** A restore of an empty record removed the file (or found it absent). */
 export const RETIRED_KEYS_REMOVED = 'removed'
 
-/** What a batch record did, and the record in memory before it, for a restore. */
+/** A batch's outcome, prior retirements and newly discarded handoffs. */
 export interface RetiredKeysRecordResult {
   readonly outcome: typeof RETIRED_KEYS_WRITTEN | typeof RETIRED_KEYS_UNCHANGED | typeof RETIRED_KEYS_WRITE_FAILED
   readonly snapshot: RetiredKeysSnapshot
+  readonly removedHandoffs: readonly HandoffDiscard[]
 }
 
 /** What a mark or a clear did. */
@@ -471,10 +566,23 @@ export type RetiredKeysRestoreOutcome =
   | typeof RETIRED_KEYS_REMOVED
   | typeof RETIRED_KEYS_WRITE_FAILED
 
+export interface RetiredKeysRestoreResult {
+  readonly outcome: RetiredKeysRestoreOutcome
+  readonly removedHandoffs: readonly HandoffDiscard[]
+}
+
 /** One server's retired-key record. Every member is synchronous and never throws, but `record` on an invalid key or cause. */
 export interface RetiredKeyStore {
   /** The record's file. */
   readonly path: string
+  /** An immutable reading. Expiry is judged at use or discard, never on read. */
+  handoffBinding(key: string): HandoffBinding | undefined
+  /** Only a committed write replaces the live binding. The caller logs any failureLine once. */
+  putHandoffBinding(key: string, binding: HandoffBinding): HandoffBindingPutResult
+  /** A matching request leaves memory even when persistence fails. */
+  removeHandoffBinding(key: string, requestId: string): HandoffBindingRemoveResult
+  /** Judge all bindings at one instant against every configured key, including refused personas. */
+  discardHandoffBindingsAtStart(configuredKeys: ReadonlySet<string>, nowMs: number): HandoffBindingsStartupResult
   /** Whether `key` is recorded (in memory, a key held only in memory included). */
   isRecorded(key: string): boolean
   /** Whether `key` is recorded with its "new life has begun" mark set (a mark held only in memory included). */
@@ -503,10 +611,10 @@ export interface RetiredKeyStore {
    * (`retired_at` now, the cause, no mark); a recorded key whose mark is set
    * gets the mark cleared, `retired_at` now and the new cause; a recorded key
    * with no mark is left as it is. A batch that changes nothing writes nothing,
-   * unless one of its keys is held only in memory. A failed write leaves the
-   * record in memory as it was, except that the keys it recorded with the
-   * `absent-at-start` cause stay recorded, held only in memory.
-   * Answers the outcome and the record before the batch. Throws a `RangeError`
+   * unless one of its keys is held only in memory. Even on failure the store
+   * removes and returns every named binding and keeps `absent-at-start`
+   * retirements in memory. Also returns the prior retirement snapshot.
+   * Throws a `RangeError`
    * on an empty key or an unknown cause, before any change. Every key of a
    * batch that does not throw has its record generation increased by one,
    * whatever the outcome ({@link RetiredKeyStore.recordGeneration}).
@@ -525,15 +633,15 @@ export interface RetiredKeyStore {
    * which read cleared it, and the one line the clear logs carries it.
    */
   clear(key: string, onRead?: string): RetiredKeysChangeOutcome
-  /** The record in memory now, unwritten changes included. */
+  /** Retirement state only, unwritten changes included. */
   snapshot(): RetiredKeysSnapshot
   /**
-   * Put `snapshot` back: write it, keys and marks held only in memory
-   * included, or, when it is empty, remove the file durably, writing an empty
-   * record when the remove fails. A failure leaves the record in memory as it
-   * is now, so the keys it could not remove stay retired.
+   * Put retirements back and remove any binding for a restored retirement.
+   * Leave all other live bindings alone. Remove the file durably only when
+   * both sections are empty, writing an empty record if the remove fails.
+   * A failure keeps current retirements and holds the binding removals.
    */
-  restore(snapshot: RetiredKeysSnapshot): RetiredKeysRestoreOutcome
+  restore(snapshot: RetiredKeysSnapshot): RetiredKeysRestoreResult
 }
 
 /** What {@link loadRetiredKeyStore} answers. */
@@ -547,11 +655,11 @@ export type RetiredKeysLoadOutcome =
     }
 
 /** What one write did, for the caller's log line. */
-type WriteAttempt = { readonly ok: true } | { readonly ok: false; readonly detail: string }
+type WriteAttempt = { readonly ok: true } | { readonly ok: false; readonly detail: string; readonly newRecordOnDisk?: boolean }
 
 /** A key as a log line shows it: `persona=<key>`, the key JSON-quoted unless it is a persona key. */
-function keyRef(key: string): string {
-  return `persona=${PERSONA_KEY_RE.test(key) ? key : JSON.stringify(key)}`
+export function retiredKeyRef(key: string): string {
+  return `persona=${holdKeyText(key)}`
 }
 
 /**
@@ -572,7 +680,7 @@ export function retiredKeysRecordedLine(described: string, file: string, carried
  * [slack] retired-keys: persona=<key> marked: its new life has begun, in "<path>"[; it carries …]
  */
 export function retiredKeysMarkedLine(key: string, file: string, carried: string): string {
-  return `${RETIRED_KEYS_LOG_PREFIX} ${keyRef(key)} marked: its new life has begun, in ${file}${carried}`
+  return `${RETIRED_KEYS_LOG_PREFIX} ${retiredKeyRef(key)} marked: its new life has begun, in ${file}${carried}`
 }
 
 /**
@@ -582,7 +690,7 @@ export function retiredKeysMarkedLine(key: string, file: string, carried: string
  * [slack] retired-keys: persona=<key> entry cleared from "<path>"[ on <read>][; it carries …]
  */
 export function retiredKeysClearedLine(key: string, file: string, onRead: string | undefined, carried: string): string {
-  return `${RETIRED_KEYS_LOG_PREFIX} ${keyRef(key)} entry cleared from ${file}${onReadSuffix(onRead)}${carried}`
+  return `${RETIRED_KEYS_LOG_PREFIX} ${retiredKeyRef(key)} entry cleared from ${file}${onReadSuffix(onRead)}${carried}`
 }
 
 /** ` on <read>` for a clear's `onRead`, when given and not empty, else nothing. Pure. */
@@ -620,7 +728,7 @@ export function retiredKeyWrittenText(key: string, cause: string, as: RetiredKey
       : as === RETIRED_KEY_WRITTEN_HELD
         ? ', held only in memory'
         : ''
-  return `${keyRef(key)} (cause=${cause}${note})`
+  return `${retiredKeyRef(key)} (cause=${cause}${note})`
 }
 
 /**
@@ -632,25 +740,52 @@ export function retiredKeyWrittenText(key: string, cause: string, as: RetiredKey
  */
 export function retiredKeysCarriedSuffix(keys: Iterable<string>): string {
   const held = [...new Set(keys)].sort()
-  return held.length === 0 ? '' : `; it carries the changes held only in memory for ${held.map(keyRef).join(', ')}`
+  return held.length === 0 ? '' : `; it carries the changes held only in memory for ${held.map(retiredKeyRef).join(', ')}`
 }
 
 /**
  * The line of a recording whose write failed:
  * `described` as for {@link retiredKeysRecordedLine}, `detail` what the
  * write did (its errno and what the file holds), `heldInMemory` the
- * `absent-at-start` keys the server now holds as retired in memory (none:
- * the record in memory is unchanged). Pure.
+ * `absent-at-start` keys now held as retired. Binding removals are
+ * held independently of the retirement cause.
  *
  * [slack] retired-keys: cannot record <keys> in "<path>"<detail>; this server holds persona=<key>[, …] as retired in memory for its life, and the next write of the record that succeeds carries them
  * [slack] retired-keys: cannot record <keys> in "<path>"<detail>; the record in memory is unchanged
  */
-export function retiredKeysCannotRecordLine(described: string, file: string, detail: string, heldInMemory: readonly string[]): string {
+export function retiredKeysCannotRecordLine(
+  described: string, file: string, detail: string, heldInMemory: readonly string[], removedHandoffs: readonly HandoffDiscard[] = [],
+): string {
   const inMemory =
     heldInMemory.length > 0
-      ? `this server holds ${heldInMemory.map(keyRef).join(', ')} as retired in memory for its life, and the next write of the record that succeeds carries them`
-      : 'the record in memory is unchanged'
-  return `${RETIRED_KEYS_LOG_PREFIX} cannot record ${described} in ${file}${detail}; ${inMemory}`
+      ? `this server holds ${heldInMemory.map(retiredKeyRef).join(', ')} as retired in memory for its life, and the next write of the record that succeeds carries them`
+      : removedHandoffs.length ? 'retirements in memory are unchanged' : 'the record in memory is unchanged'
+  return `${RETIRED_KEYS_LOG_PREFIX} cannot record ${described} in ${file}${detail}; ${inMemory}${heldRemovalsSuffix(removedHandoffs)}`
+}
+
+/** Failure detail is always fixed store text and safe errno codes, never a thrown message. */
+export const HANDOFF_REMOVALS_HELD = '; binding removals are held in memory until the next successful write'
+
+function heldRemovalsSuffix(removed: readonly HandoffDiscard[]): string {
+  return removed.length ? HANDOFF_REMOVALS_HELD : ''
+}
+
+export function retiredKeysCannotPutHandoffLine(key: string, file: string, detail: string): string {
+  return `${RETIRED_KEYS_LOG_PREFIX} cannot save a handoff for ${retiredKeyRef(key)} in ${file}${detail}; acknowledgement refused, binding unchanged in memory`
+}
+
+export function retiredKeysCannotRemoveHandoffLine(key: string, file: string, detail: string): string {
+  return `${RETIRED_KEYS_LOG_PREFIX} cannot remove the handoff for ${retiredKeyRef(key)} from ${file}${detail}${HANDOFF_REMOVALS_HELD}`
+}
+
+export function retiredKeysCannotDiscardHandoffsAtStartLine(file: string, detail?: string): string {
+  const why = detail === undefined ? ': invalid startup inputs, no bindings changed' : detail + HANDOFF_REMOVALS_HELD
+  return `${RETIRED_KEYS_LOG_PREFIX} cannot discard handoffs at start in ${file}${why}`
+}
+
+/** A binding write logs only when it also flushes previously held changes. */
+export function retiredKeysHandoffsCarriedLine(file: string, carried: string): string {
+  return `${RETIRED_KEYS_LOG_PREFIX} updated handoffs in ${file}${carried}`
 }
 
 /**
@@ -660,7 +795,7 @@ export function retiredKeysCannotRecordLine(described: string, file: string, det
  */
 export function retiredKeysCannotMarkLine(key: string, file: string, detail: string): string {
   return (
-    `${RETIRED_KEYS_LOG_PREFIX} cannot mark ${keyRef(key)} in ${file}${detail}; this server holds its mark in memory, ` +
+    `${RETIRED_KEYS_LOG_PREFIX} cannot mark ${retiredKeyRef(key)} in ${file}${detail}; this server holds its mark in memory, ` +
     'and its next launch decision writes it again'
   )
 }
@@ -673,50 +808,49 @@ export function retiredKeysCannotMarkLine(key: string, file: string, detail: str
  */
 export function retiredKeysCannotClearLine(key: string, file: string, onRead: string | undefined, detail: string): string {
   return (
-    `${RETIRED_KEYS_LOG_PREFIX} cannot clear ${keyRef(key)} from ${file}${onReadSuffix(onRead)}${detail}; the entry stays, and the next ` +
+    `${RETIRED_KEYS_LOG_PREFIX} cannot clear ${retiredKeyRef(key)} from ${file}${onReadSuffix(onRead)}${detail}; the entry stays, and the next ` +
     'qualifying read clears it again'
   )
 }
 
 /**
- * The restore line when the record held before the apply
- * was written back to `file`. Pure.
+ * The restore line when prior retirements were written to `file`. Pure.
  *
- * [slack] retired-keys: restored the record held before the apply in "<path>"
+ * [slack] retired-keys: restored the retired keys held before the apply in "<path>"
  */
 export function retiredKeysRestoredLine(file: string): string {
-  return `${RETIRED_KEYS_LOG_PREFIX} restored the record held before the apply in ${file}`
+  return `${RETIRED_KEYS_LOG_PREFIX} restored the retired keys held before the apply in ${file}`
 }
 
 /**
- * The restore line when the record held before the apply
- * was empty and the file was removed; `unsyncedErrno`, when given (the
+ * The restore line when both sections were empty and the file was removed.
+ * `unsyncedErrno`, when given (the
  * remove's errno suffix, possibly empty), says its directory could not be
  * synced. Pure.
  *
- * [slack] retired-keys: restored the record held before the apply: it was empty, so "<path>" was removed
- * [slack] retired-keys: restored the record held before the apply: it was empty, so "<path>" was removed, but its directory could not be synced<errno>, so it may reappear after a crash
+ * [slack] retired-keys: restored the retired keys held before the apply: the record is empty, so "<path>" was removed
+ * [slack] retired-keys: restored the retired keys held before the apply: the record is empty, so "<path>" was removed, but its directory could not be synced<errno>, so it may reappear after a crash
  */
 export function retiredKeysRestoredEmptyRemovedLine(file: string, unsyncedErrno?: string): string {
   if (unsyncedErrno === undefined) {
-    return `${RETIRED_KEYS_LOG_PREFIX} restored the record held before the apply: it was empty, so ${file} was removed`
+    return `${RETIRED_KEYS_LOG_PREFIX} restored the retired keys held before the apply: the record is empty, so ${file} was removed`
   }
   return (
-    `${RETIRED_KEYS_LOG_PREFIX} restored the record held before the apply: it was empty, so ${file} was removed, but its ` +
+    `${RETIRED_KEYS_LOG_PREFIX} restored the retired keys held before the apply: the record is empty, so ${file} was removed, but its ` +
     `directory could not be synced${unsyncedErrno}, so it may reappear after a crash`
   )
 }
 
 /**
- * The restore line when the record held before the apply
- * was empty, removing `file` failed (`removeDetail`, its errno suffix) and an
+ * The restore line when both sections were empty,
+ * removing `file` failed (`removeDetail`, its errno suffix) and an
  * empty record was written in its place. Pure.
  *
- * [slack] retired-keys: restored the record held before the apply: it was empty, and removing "<path>" failed<errno>, so an empty record was written
+ * [slack] retired-keys: restored the retired keys held before the apply: the record is empty, and removing "<path>" failed<errno>, so an empty record was written
  */
 export function retiredKeysRestoredEmptyWrittenLine(file: string, removeDetail: string): string {
   return (
-    `${RETIRED_KEYS_LOG_PREFIX} restored the record held before the apply: it was empty, and removing ${file} failed` +
+    `${RETIRED_KEYS_LOG_PREFIX} restored the retired keys held before the apply: the record is empty, and removing ${file} failed` +
     `${removeDetail}, so an empty record was written`
   )
 }
@@ -726,11 +860,11 @@ export function retiredKeysRestoredEmptyWrittenLine(file: string, removeDetail: 
  * `file` failed (`removeDetail`) and so did writing an empty record
  * (`writeDetail`). Pure.
  *
- * [slack] retired-keys: cannot restore the record held before the apply: removing "<path>" failed<errno>, and writing an empty record failed<detail>; the keys it holds stay retired
+ * [slack] retired-keys: cannot restore the retired keys held before the apply: removing "<path>" failed<errno>, and writing an empty record failed<detail>; the keys it holds stay retired
  */
 export function retiredKeysCannotRestoreEmptyLine(file: string, removeDetail: string, writeDetail: string): string {
   return (
-    `${RETIRED_KEYS_LOG_PREFIX} cannot restore the record held before the apply: removing ${file} failed${removeDetail}, and ` +
+    `${RETIRED_KEYS_LOG_PREFIX} cannot restore the retired keys held before the apply: removing ${file} failed${removeDetail}, and ` +
     `writing an empty record failed${writeDetail}; the keys it holds stay retired`
   )
 }
@@ -739,12 +873,12 @@ export function retiredKeysCannotRestoreEmptyLine(file: string, removeDetail: st
  * The failed restore line of a record that is not empty,
  * `detail` what the write did. Pure.
  *
- * [slack] retired-keys: cannot restore the record held before the apply in "<path>"<detail>; the keys it could not remove stay retired
+ * [slack] retired-keys: cannot restore the retired keys held before the apply in "<path>"<detail>; the keys it could not remove stay retired
  */
-export function retiredKeysCannotRestoreLine(file: string, detail: string): string {
+export function retiredKeysCannotRestoreLine(file: string, detail: string, removedHandoffs: readonly HandoffDiscard[] = []): string {
   return (
-    `${RETIRED_KEYS_LOG_PREFIX} cannot restore the record held before the apply in ${file}${detail}; the keys it ` +
-    'could not remove stay retired'
+    `${RETIRED_KEYS_LOG_PREFIX} cannot restore the retired keys held before the apply in ${file}${detail}; the keys it ` +
+    'could not remove stay retired' + heldRemovalsSuffix(removedHandoffs)
   )
 }
 
@@ -760,8 +894,7 @@ function safeLog(log: (line: string) => void, line: string): void {
 /**
  * Load the record at `stateDir` and build the store over it: read once, through the config reader's non-blocking
  * open-then-fstat rule, whole, with no size cap (`uncapped`): only the server
- * writes the record and entries leave it only by a clear or a restore, so a
- * record grown past the readers' 64 KiB cap is still one the server wrote
+ * writes the record. A record grown past the readers' 64 KiB cap is still one the server wrote
  * and must not stop the next start. A missing file is an empty record and writes
  * nothing; a file that cannot be read, parsed or validated answers
  * `unreadable` with the refusal text, and no store. Logs nothing.
@@ -782,18 +915,21 @@ export function loadRetiredKeyStore(stateDir: string, deps: RetiredKeyStoreDeps)
     bytes = null
   }
   let entries: RetiredKeyRecord = new Map()
+  let handoffs: HandoffBindingRecord = new Map()
   if (bytes !== null) {
     const parsed = parseRetiredKeys(bytes)
     if (!parsed.ok) return unreadable(parsed.problem)
     entries = parsed.record
+    handoffs = parsed.handoffs
   }
-  return { kind: 'loaded', store: createRetiredKeyStore(path, entries, bytes, deps) }
+  return { kind: 'loaded', store: createRetiredKeyStore(path, entries, handoffs, bytes, deps) }
 }
 
-/** The store over `path`, whose file holds `initialBytes` (null: no file), parsed as `initial`. */
+/** Both sections and the exact prior bytes at `path` (null for a missing file). */
 function createRetiredKeyStore(
   path: string,
   initial: RetiredKeyRecord,
+  initialHandoffs: HandoffBindingRecord,
   initialBytes: Uint8Array | null,
   deps: RetiredKeyStoreDeps,
 ): RetiredKeyStore {
@@ -802,8 +938,11 @@ function createRetiredKeyStore(
   const now = deps.now ?? Date.now
   const file = JSON.stringify(path)
 
-  /** The record in memory. Replaced, never mutated, so a snapshot shares it safely. */
-  let entries: RetiredKeyRecord = initial
+  /** Replace maps on write so snapshots and earlier readings stay valid. */
+  let entries = initial
+  let handoffs = initialHandoffs
+  /** Disk may still contain a removed binding or the candidate of a refused put. */
+  const heldHandoffChanges = new Set<string>()
   /** Keys recorded by a failed `absent-at-start` batch that no write has carried yet. */
   let heldKeys: ReadonlySet<string> = new Set()
   /** Keys whose mark a failed mark write set, that no write has carried yet. */
@@ -815,14 +954,16 @@ function createRetiredKeyStore(
 
   const timestamp = (): string => new Date(now()).toISOString()
 
-  /** ` carrying <keys> held only in memory` when a write carries held changes, else nothing. */
+  /** Capture before a successful whole write clears all three sets. */
   function carriedSuffix(): string {
-    return retiredKeysCarriedSuffix([...heldKeys, ...heldMarks])
+    return retiredKeysCarriedSuffix([...heldKeys, ...heldMarks, ...heldHandoffChanges])
   }
 
-  /** The record in memory becomes `next`, all of it written. */
-  function committed(next: RetiredKeyRecord): void {
+  /** Publish both sections together. */
+  function committed(next: RetiredKeyRecord, nextHandoffs: HandoffBindingRecord): void {
     entries = next
+    handoffs = nextHandoffs
+    heldHandoffChanges.clear()
     heldKeys = new Set()
     heldMarks = new Set()
   }
@@ -848,20 +989,122 @@ function createRetiredKeyStore(
     }
   }
 
-  /** Write `next` whole, durably. On failure, the file is as it was where it can be. */
-  function writeWhole(next: RetiredKeyRecord): WriteAttempt {
-    const bytes = serializeRetiredKeys(next)
+  /** Publish on durable success only. An unsynced rename attempts to restore the exact prior bytes. */
+  function writeWhole(next: RetiredKeyRecord, nextHandoffs: HandoffBindingRecord = handoffs): WriteAttempt {
+    let bytes: Uint8Array
+    try {
+      bytes = serializeRetiredKeys(next, nextHandoffs)
+    } catch {
+      return { ok: false, detail: ': the record could not be encoded; the file is unchanged' }
+    }
     try {
       write(path, bytes)
       fileBytes = bytes
+      committed(next, nextHandoffs)
       return { ok: true }
     } catch (err) {
       if (!(err instanceof DurableWriteUnsyncedError)) {
         return { ok: false, detail: `${errnoSuffix(err)}; the file is unchanged` }
       }
       const restored = writeBack(fileBytes, bytes)
-      return { ok: false, detail: `: the new record was written but its directory could not be synced${errnoSuffix(err)}; ${restored}` }
+      return {
+        ok: false,
+        // writeBack retains this exact byte array only if restoring the prior image failed.
+        newRecordOnDisk: fileBytes === bytes,
+        detail: `: the new record was written but its directory could not be synced${errnoSuffix(err)}; ${restored}`,
+      }
     }
+  }
+
+  /** Write a candidate that removes bindings. Unlike a put, removal takes
+   * effect in memory on either outcome, even if retirement itself fails. */
+  function writeRemoving(next: RetiredKeyRecord, removals: readonly string[]): WriteAttempt {
+    if (!removals.length) return writeWhole(next)
+    const remaining = new Map(handoffs)
+    for (const key of removals) remaining.delete(key)
+    const attempt = writeWhole(next, remaining)
+    if (!attempt.ok) {
+      handoffs = remaining
+      for (const key of removals) heldHandoffChanges.add(key)
+    }
+    return attempt
+  }
+
+  function putHandoffBinding(key: string, binding: HandoffBinding): HandoffBindingPutResult {
+    const failed = (detail: string): HandoffBindingPutResult => ({
+      outcome: RETIRED_KEYS_WRITE_FAILED,
+      failureLine: retiredKeysCannotPutHandoffLine(typeof key === 'string' ? key : '', file, detail),
+    })
+    if (typeof key !== 'string' || !key) return failed(': invalid persona key')
+    if (entries.has(key)) return failed(': the key is retired')
+    // Copy just the four fields once, so a caller cannot change them after validation.
+    let candidate: HandoffBinding
+    try {
+      const { fromAgent, requestId, acknowledgedAt, windowMs } = binding
+      candidate = Object.freeze({ fromAgent, requestId, acknowledgedAt, windowMs })
+    } catch {
+      return failed(': invalid binding')
+    }
+    if (bindingProblem(candidate)) return failed(': invalid binding')
+    const previous = handoffs.get(key)
+    const carried = carriedSuffix()
+    const attempt = writeWhole(entries, new Map(handoffs).set(key, candidate))
+    if (!attempt.ok) {
+      if (attempt.newRecordOnDisk) heldHandoffChanges.add(key)
+      return failed(attempt.detail)
+    }
+    if (carried) safeLog(deps.log, retiredKeysHandoffsCarriedLine(file, carried))
+    return { outcome: RETIRED_KEYS_WRITTEN, previous }
+  }
+
+  function removeHandoffBinding(key: string, requestId: string): HandoffBindingRemoveResult {
+    const removed = handoffs.get(key)
+    if (!removed || removed.requestId !== requestId) return { outcome: RETIRED_KEYS_UNCHANGED }
+    const carried = carriedSuffix()
+    const attempt = writeRemoving(entries, [key])
+    if (!attempt.ok) {
+      return { outcome: RETIRED_KEYS_WRITE_FAILED, removed, failureLine: retiredKeysCannotRemoveHandoffLine(key, file, attempt.detail) }
+    }
+    if (carried) safeLog(deps.log, retiredKeysHandoffsCarriedLine(file, carried))
+    return { outcome: RETIRED_KEYS_WRITTEN, removed }
+  }
+
+  function discardHandoffBindingsAtStart(configuredKeys: ReadonlySet<string>, at: number): HandoffBindingsStartupResult {
+    const discarded: HandoffDiscard[] = []
+    const invalid = (): HandoffBindingsStartupResult => ({
+      outcome: RETIRED_KEYS_WRITE_FAILED, discarded: [], failureLine: retiredKeysCannotDiscardHandoffsAtStartLine(file),
+    })
+    if (!Number.isFinite(at)) return invalid()
+    try {
+      for (const [key, binding] of handoffs) {
+        const configured = configuredKeys.has(key)
+        if (configured && isHandoffBindingInWindow(binding, at)) continue
+        discarded.push({ key, binding, at, reason: configured ? 'past-window' : 'key-not-configured-at-start' })
+      }
+    } catch {
+      // A failed membership lookup must not publish a partial cleanup.
+      return invalid()
+    }
+    if (!discarded.length) return { outcome: RETIRED_KEYS_UNCHANGED, discarded }
+    const carried = carriedSuffix()
+    const attempt = writeRemoving(entries, discarded.map(d => d.key))
+    if (!attempt.ok) {
+      return { outcome: RETIRED_KEYS_WRITE_FAILED, discarded, failureLine: retiredKeysCannotDiscardHandoffsAtStartLine(file, attempt.detail) }
+    }
+    if (carried) safeLog(deps.log, retiredKeysHandoffsCarriedLine(file, carried))
+    return { outcome: RETIRED_KEYS_WRITTEN, discarded }
+  }
+
+  /** The retirement decision and every discard in its batch share one clock reading. */
+  function tornDownBindings(keys: Iterable<string>, at?: number): HandoffDiscard[] {
+    const removed: HandoffDiscard[] = []
+    for (const key of keys) {
+      const binding = handoffs.get(key)
+      if (!binding) continue
+      at ??= now()
+      removed.push({ key, binding, reason: 'persona-state-torn-down', at })
+    }
+    return removed
   }
 
   function snapshot(): RetiredKeysSnapshot {
@@ -874,13 +1117,16 @@ function createRetiredKeyStore(
       if (!isRetiredKeyCause(cause)) throw new RangeError('retired-keys: a key to record needs a known cause')
     }
     // every recording of a key counts, a re-record that writes nothing included.
-    for (const key of new Set(batch.map(({ key }) => key))) generations.set(key, (generations.get(key) ?? 0) + 1)
-    const before = snapshot()
+    const keys = new Set(batch.map(({ key }) => key))
+    for (const key of keys) generations.set(key, (generations.get(key) ?? 0) + 1)
+    const at = now()
+    const retiredAt = new Date(at).toISOString()
+    const removedHandoffs = tornDownBindings(keys, at)
+    const result = { snapshot: snapshot(), removedHandoffs }
     const next = new Map(entries)
     const changed: RetiredKeyToRecord[] = []
     // What the line says of each key the batch writes: changed, or held only in memory and written now.
     const writing: string[] = []
-    const at = timestamp()
     for (const { key, cause } of batch) {
       const existing = next.get(key)
       if (existing !== undefined && existing.newLifeBegunAt === null) {
@@ -890,19 +1136,18 @@ function createRetiredKeyStore(
         }
         continue
       }
-      next.set(key, { retiredAt: at, cause, newLifeBegunAt: null })
+      next.set(key, { retiredAt, cause, newLifeBegunAt: null })
       changed.push({ key, cause })
       writing.push(retiredKeyWrittenText(key, cause, existing !== undefined ? RETIRED_KEY_WRITTEN_MARK_CLEARED : RETIRED_KEY_WRITTEN_NEW))
     }
-    if (writing.length === 0) return { outcome: RETIRED_KEYS_UNCHANGED, snapshot: before }
+    if (!writing.length && !removedHandoffs.length) return { outcome: RETIRED_KEYS_UNCHANGED, ...result }
 
     const described = [...new Set(writing)].join(', ')
     const carried = carriedSuffix()
-    const attempt = writeWhole(next)
+    const attempt = writeRemoving(next, removedHandoffs.map(d => d.key))
     if (attempt.ok) {
-      committed(next)
       safeLog(deps.log, retiredKeysRecordedLine(described, file, carried))
-      return { outcome: RETIRED_KEYS_WRITTEN, snapshot: before }
+      return { outcome: RETIRED_KEYS_WRITTEN, ...result }
     }
 
     // the keys of a failed `absent-at-start` recording stay recorded, held only in memory.
@@ -918,8 +1163,8 @@ function createRetiredKeyStore(
       heldKeys = new Set([...heldKeys, ...held])
       heldMarks = keptMarks
     }
-    safeLog(deps.log, retiredKeysCannotRecordLine(described, file, attempt.detail, held))
-    return { outcome: RETIRED_KEYS_WRITE_FAILED, snapshot: before }
+    safeLog(deps.log, retiredKeysCannotRecordLine(described, file, attempt.detail, held, removedHandoffs))
+    return { outcome: RETIRED_KEYS_WRITE_FAILED, ...result }
   }
 
   function mark(key: string): RetiredKeysChangeOutcome {
@@ -931,7 +1176,6 @@ function createRetiredKeyStore(
     const carried = carriedSuffix()
     const attempt = writeWhole(next)
     if (attempt.ok) {
-      committed(next)
       safeLog(deps.log, retiredKeysMarkedLine(key, file, carried))
       return RETIRED_KEYS_WRITTEN
     }
@@ -949,7 +1193,6 @@ function createRetiredKeyStore(
     const carried = carriedSuffix()
     const attempt = writeWhole(next)
     if (attempt.ok) {
-      committed(next)
       safeLog(deps.log, retiredKeysClearedLine(key, file, onRead, carried))
       return RETIRED_KEYS_WRITTEN
     }
@@ -957,49 +1200,49 @@ function createRetiredKeyStore(
     return RETIRED_KEYS_WRITE_FAILED
   }
 
-  /** Restore an empty record: remove the file, or write an empty record when the remove fails. */
-  function restoreEmpty(): RetiredKeysRestoreOutcome {
+  /** Both sections are empty. Fall back to writing v1 if unlink fails. */
+  function restoreEmpty(carried: string): RetiredKeysRestoreOutcome {
     const empty: RetiredKeyRecord = new Map()
-    let removeDetail: string
+    let unsynced: string | undefined
     try {
       remove(path)
-      fileBytes = null
-      committed(empty)
-      safeLog(deps.log, retiredKeysRestoredEmptyRemovedLine(file))
-      return RETIRED_KEYS_REMOVED
     } catch (err) {
-      if (err instanceof DurableUnlinkUnsyncedError) {
-        fileBytes = null
-        committed(empty)
-        safeLog(deps.log, retiredKeysRestoredEmptyRemovedLine(file, errnoSuffix(err)))
-        return RETIRED_KEYS_REMOVED
+      if (!(err instanceof DurableUnlinkUnsyncedError)) {
+        const attempt = writeWhole(empty)
+        if (!attempt.ok) {
+          safeLog(deps.log, retiredKeysCannotRestoreEmptyLine(file, errnoSuffix(err), attempt.detail))
+          return RETIRED_KEYS_WRITE_FAILED
+        }
+        safeLog(deps.log, retiredKeysRestoredEmptyWrittenLine(file, errnoSuffix(err)) + carried)
+        return RETIRED_KEYS_WRITTEN
       }
-      removeDetail = errnoSuffix(err)
+      unsynced = errnoSuffix(err)
     }
-    const attempt = writeWhole(empty)
-    if (attempt.ok) {
-      committed(empty)
-      safeLog(deps.log, retiredKeysRestoredEmptyWrittenLine(file, removeDetail))
-      return RETIRED_KEYS_WRITTEN
-    }
-    safeLog(deps.log, retiredKeysCannotRestoreEmptyLine(file, removeDetail, attempt.detail))
-    return RETIRED_KEYS_WRITE_FAILED
+    fileBytes = null
+    committed(empty, handoffs)
+    safeLog(deps.log, retiredKeysRestoredEmptyRemovedLine(file, unsynced) + carried)
+    return RETIRED_KEYS_REMOVED
   }
 
-  function restore(target: RetiredKeysSnapshot): RetiredKeysRestoreOutcome {
-    if (target.entries.size === 0) return restoreEmpty()
-    const attempt = writeWhole(target.entries)
+  function restore(target: RetiredKeysSnapshot): RetiredKeysRestoreResult {
+    const carried = carriedSuffix()
+    if (!target.entries.size && !handoffs.size) return { outcome: restoreEmpty(carried), removedHandoffs: [] }
+    const removedHandoffs = tornDownBindings(target.entries.keys())
+    const attempt = writeRemoving(target.entries, removedHandoffs.map(d => d.key))
     if (attempt.ok) {
-      committed(target.entries)
-      safeLog(deps.log, retiredKeysRestoredLine(file))
-      return RETIRED_KEYS_WRITTEN
+      safeLog(deps.log, retiredKeysRestoredLine(file) + carried)
+      return { outcome: RETIRED_KEYS_WRITTEN, removedHandoffs }
     }
-    safeLog(deps.log, retiredKeysCannotRestoreLine(file, attempt.detail))
-    return RETIRED_KEYS_WRITE_FAILED
+    safeLog(deps.log, retiredKeysCannotRestoreLine(file, attempt.detail, removedHandoffs))
+    return { outcome: RETIRED_KEYS_WRITE_FAILED, removedHandoffs }
   }
 
   return {
     path,
+    handoffBinding: (key) => handoffs.get(key),
+    putHandoffBinding,
+    removeHandoffBinding,
+    discardHandoffBindingsAtStart,
     isRecorded: (key) => entries.has(key),
     isMarked: (key) => (entries.get(key)?.newLifeBegunAt ?? null) !== null,
     isHeldInMemory: (key) => heldKeys.has(key),

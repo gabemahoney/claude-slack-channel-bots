@@ -1438,6 +1438,19 @@
  *                                 prompt button's action_id
  *   REPLY_REMINDER_TEXT           src/reply-reminder.ts, the reply reminder's text
  *
+ * Test 72 HTTP acknowledgement entries:
+ *   NAMED_RESTART_ROUTE, NAMED_RESTART_WAIT_MS and HANDOFF_RESTART_*_REASON
+ *     (INVALID_SOURCE, VERSION, RESUME_DISABLED, RETIRED_KEY) come from
+ *     clean-restart-intent.ts; RESUME_FROM_MIN_VERSION from covered-delivery.ts.
+ *   resumeFromSupported <runtime-version>: the installed feature comparator.
+ *   namedRestartRequest <ordinary|handoff|malformed-agent|missing-key|invalid-json> <key> <from-agent>
+ *   namedRestartAnswerPredicate <ordinary|handoff|refused>: exact jq wire check.
+ *   namedRestartStoredFacts <retired-record-path> <key>: read-only production
+ *     parse, projecting retired/binding/handoffs (count), no live store opened.
+ *   namedRestartBindingPredicate <present|absent|retired>: jq over those facts.
+ *   agentDeliveryFreshArgvPredicate: jq requiring no native --resume argument
+ *     for the disabled-resume setup's replacement Launches.
+ *
  * An entry is one `Entry` in `ENTRIES`: its argument synopsis, the export it
  * prints and a `print` function from its arguments to the value. Constants
  * use `constantEntry`; a builder entry checks its own arguments with
@@ -1610,6 +1623,83 @@ const agentDeliveryTemplate: Entry = {
     // names remain owned by production; this printer never duplicates them.
     const build = await packageFunction<(config: object) => Record<string, { name: string }>>(context, 'agent-director-template.ts', 'buildTemplatePairParams')
     return builtString('AGENT_DELIVERY_TEMPLATE_NAMES', build({ personas: [], mcp_config_path: '' })[choice].name)
+  },
+}
+
+const agentDeliveryFreshArgvPredicate: Entry = {
+  synopsis: '',
+  async print(args) {
+    expectArguments('agentDeliveryFreshArgvPredicate', args, [])
+    return '.argv | type=="array" and all(.[]; type=="string" and .!="--resume" and (startswith("--resume=")|not))'
+  },
+}
+
+// Test 72's HTTP-only admission observations. These entries never call AD or
+// invoke the handler to manufacture its expected answer. The installed
+// comparator owns feature admission; the wire predicates pin the public shape.
+const resumeFromSupported: Entry = {
+  synopsis: '<runtime-version>',
+  async print(args, context) {
+    expectArguments('resumeFromSupported', args, ['runtime-version'])
+    const floor = await packageString(context, 'covered-delivery.ts', 'RESUME_FROM_MIN_VERSION')
+    const meets = await packageFunction<typeof import('../../../src/ad-version-gate.ts').meetsAdFeatureVersion>(context, 'ad-version-gate.ts', 'meetsAdFeatureVersion')
+    return String(meets(args[0], floor))
+  },
+}
+const namedRestartRequest: Entry = {
+  synopsis: '<ordinary|handoff|malformed-agent|missing-key|invalid-json> <key> <from-agent>',
+  async print(args) {
+    expectArguments('namedRestartRequest', args, ['kind', 'key', 'from-agent'])
+    const [kind, persona, from_agent] = args
+    switch (kind) {
+      case 'ordinary': return JSON.stringify({ persona })
+      case 'handoff': return JSON.stringify({ persona, from_agent })
+      case 'malformed-agent': return JSON.stringify({ persona, from_agent: false })
+      case 'missing-key': return '{}'
+      case 'invalid-json': return '{'
+      default: return usageFail('namedRestartRequest: unknown request kind')
+    }
+  },
+}
+const namedRestartAnswerPredicate: Entry = {
+  synopsis: '<ordinary|handoff|refused>',
+  async print(args) {
+    expectArguments('namedRestartAnswerPredicate', args, ['kind'])
+    switch (args[0]) {
+      case 'ordinary': return '. == {ok:true,persona:$key}'
+      case 'refused': return '. == {error:$reason}'
+      case 'handoff': return 'type=="object" and keys==["from_agent","ok","persona","request_id"] and .ok==true and .persona==$key and .from_agent==$agent and (.request_id|type=="string" and test("^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"))'
+      default: return usageFail('namedRestartAnswerPredicate: unknown answer kind')
+    }
+  },
+}
+const namedRestartStoredFacts: Entry = {
+  synopsis: '<retired-record-path> <key>',
+  async print(args, context) {
+    expectArguments('namedRestartStoredFacts', args, ['retired-record-path', 'key'])
+    // Read-only disk observation, never a second live store or a fixture write.
+    const parse = await packageFunction<typeof import('../../../src/retired-keys.ts').parseRetiredKeys>(context, 'retired-keys.ts', 'parseRetiredKeys')
+    let bytes: Buffer
+    try { bytes = readFileSync(args[0]) }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return JSON.stringify({ retired: false, binding: null, handoffs: 0 })
+      throw new PrinterFailure('named restart record cannot be read', PRINTER_FAIL_EXIT)
+    }
+    const parsed = parse(bytes)
+    if (!parsed.ok) throw new PrinterFailure('named restart record is invalid', PRINTER_FAIL_EXIT)
+    return JSON.stringify({ retired: parsed.record.has(args[1]), binding: parsed.handoffs.get(args[1]) ?? null, handoffs: parsed.handoffs.size })
+  },
+}
+const namedRestartBindingPredicate: Entry = {
+  synopsis: '<present|absent|retired>',
+  async print(args) {
+    expectArguments('namedRestartBindingPredicate', args, ['kind'])
+    switch (args[0]) {
+      case 'absent': return '.binding==null and .handoffs==0'
+      case 'retired': return '.retired==true and .binding==null and .handoffs==0'
+      case 'present': return '.retired==false and .handoffs==1 and .binding.fromAgent==$agent and .binding.requestId==$request and (.binding.acknowledgedAt|type=="string" and length>0) and (.binding.windowMs|type=="number" and .>0)'
+      default: return usageFail('namedRestartBindingPredicate: unknown binding kind')
+    }
   },
 }
 
@@ -6269,6 +6359,19 @@ const ENTRIES: Readonly<Record<string, Entry>> = joinEntryTables({
   AD_BELOW_AGENT_DELIVERY_FLOOR: constantEntry('install-check-labels.ts', 'AD_BELOW_AGENT_DELIVERY_FLOOR'),
   buildBelowAgentDeliveryFloorMessage: belowAgentDeliveryFloorMessage,
   AGENT_DELIVERY_TEMPLATE_NAMES: agentDeliveryTemplate,
+  agentDeliveryFreshArgvPredicate,
+  NAMED_RESTART_ROUTE: constantEntry('clean-restart-intent.ts', 'NAMED_RESTART_ROUTE'),
+  NAMED_RESTART_WAIT_MS: constantEntry('clean-restart-intent.ts', 'NAMED_RESTART_WAIT_MS'),
+  RESUME_FROM_MIN_VERSION: constantEntry('covered-delivery.ts', 'RESUME_FROM_MIN_VERSION'),
+  HANDOFF_RESTART_INVALID_SOURCE_REASON: constantEntry('clean-restart-intent.ts', 'HANDOFF_RESTART_INVALID_SOURCE_REASON'),
+  HANDOFF_RESTART_VERSION_REASON: constantEntry('clean-restart-intent.ts', 'HANDOFF_RESTART_VERSION_REASON'),
+  HANDOFF_RESTART_RESUME_DISABLED_REASON: constantEntry('clean-restart-intent.ts', 'HANDOFF_RESTART_RESUME_DISABLED_REASON'),
+  HANDOFF_RESTART_RETIRED_KEY_REASON: constantEntry('clean-restart-intent.ts', 'HANDOFF_RESTART_RETIRED_KEY_REASON'),
+  resumeFromSupported,
+  namedRestartRequest,
+  namedRestartAnswerPredicate,
+  namedRestartStoredFacts,
+  namedRestartBindingPredicate,
   preAgentDeliveryRelease,
   preAgentDeliveryClientIntegrity,
   AD_BELOW_PHASE1_FLOOR: constantEntry('install-check-labels.ts', 'AD_BELOW_PHASE1_FLOOR'),
