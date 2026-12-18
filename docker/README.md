@@ -3085,6 +3085,51 @@ advisory items, and record SR-17.4 sign-off alongside the native evidence.
 `GS-complete` says instruction review is required; automated PASS alone
 establishes neither semantic neutrality nor final SR-17.4 acceptance.
 
+Native phase failures use this reason shape, followed by a state-retention
+or withholding notice:
+
+```text
+Guided Setup <phase> failed at <step> (turn <turn>/<turnLimit>; wizard AD state <state>; skillUsed=<value>; credentialHandoff=<value>; loginHandoff=<value>; recommendedPolicy=<value>; generatedSetupReady=<value>); raw output withheld
+```
+
+The turn limit is 12. Readiness values are `true`, `false` or `unknown`;
+`false` identifies a fact not yet established. AD states are `pending`,
+`waiting`, `working`, `ask_user`, `check_permission`, `ended` or `missing`,
+from the last identity-checked structured row. Missing, malformed,
+unrecognized or secret-matching metadata becomes `unknown`.
+
+Step codes record the driver's control-flow checkpoint:
+
+| Codes | Checkpoint |
+| --- | --- |
+| `prepare`, `prepare-install`, `prepare-trust` | Scenario preparation, package installation and postinstall trust |
+| `skill`, `wizard-spawn`, `wizard-turn` | Installed skill verification, wizard launch and current conversation turn |
+| `wizard-deadline`, `turn-limit`, `not-ready` | Waiting deadline, exhausted turns and readiness not yet established |
+| `token-boundary` | Conversation secrecy check |
+| `credentials-terminal`, `credentials-file`, `wizard-summary` | Terminal credentials command, private credentials file check and final wizard summary |
+| `server-start`, `bot-waiting`, `bot-agent` | Server start, waiting for the Bot and checking its Agent |
+| `finish`, `cleanup` | Final evidence collection and cleanup |
+
+Before cleanup, success and failure paths attempt to retain
+`RESULTS_DIR/guided-<agent>-<nonce>-state.json` (`agent` is `claude` or
+`codex`), mode 600 and at most 8 KiB. It holds only phase, step, turn/limit,
+wizard AD state, readiness flags, wizard/Bot instance and session IDs and AD
+states, and timestamps. It contains no raw state file, error, pane or
+transcript text. Both container and host validate and scan the projection
+for known secrets and token shapes before and after redaction; a finding
+withholds it even if masking could hide the value.
+
+Unavailable, invalid or oversized exports are also withheld, as is state
+whose refreshed secret set cannot be collected inside containment. The
+result reports `retained state file: <filename>` or
+`Guided Setup state projection withheld: unavailable, invalid or scan finding`;
+a failed write reports `Guided Setup state projection withheld: write failed`.
+Existing files are never overwritten. Failure to retain state prevents a
+path from passing, and the closing results scan includes retained state.
+Thrown failures also record the notice in run notes. The installed-skill
+design-risk reason stays unchanged; host-operation failures use
+`Guided Setup host operation failed; raw output withheld` plus the notice.
+
 The wizard hands credentials and sign-in to the
 operator's terminal; a separate contained terminal process runs the
 installed credentials command, with no token in either chat. The paths use

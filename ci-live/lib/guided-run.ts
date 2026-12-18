@@ -1,9 +1,23 @@
 import type { ContainerExec } from './container.ts'
 import type { CheckContext } from '../checks/context.ts'
 import { guidedSpec, guidedPrompt, guidedProblems, safeInstructionsReview, GUIDED_TIMEOUT_MS, type GuidedProjection, type GuidedReply, type SetupAgent } from './guided-setup.ts'
+import { guidedFailureReason, readGuidedState, type GuidedPhase } from './guided-diagnostics.ts'
+import { writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 
-export const GUIDED_DRIVER_FILES = ['guided-native.ts', 'guided-setup.ts', 'guided-agent.ts', 'guided-files.ts', 'codex-scratch.ts', 'codex-config-keys.ts', 'redact.ts', 'live-config.ts', 'personas.ts'] as const
+export const GUIDED_DRIVER_FILES = ['guided-native.ts', 'guided-setup.ts', 'guided-agent.ts', 'guided-files.ts', 'guided-diagnostics.ts', 'codex-scratch.ts', 'codex-config-keys.ts', 'redact.ts', 'live-config.ts', 'personas.ts'] as const
 export const GUIDED_DRIVER_DIR = '/home/testuser/cscb-live/guided-driver'
+
+/** Used by main and exercised over real scratch files by the unit tests. */
+export function guidedStateSink(resultsDir: string) {
+  return (name: string, text: string): void => {
+    if (!/^guided-(?:claude|codex)-[a-f0-9]{24}-state\.json$/.test(name)) throw new Error('Guided Setup state filename refused')
+    writeFileSync(join(resultsDir, name), text, { mode: 0o600, flag: 'wx' })
+  }
+}
+class DriverFailure extends Error {
+  constructor(readonly phase: GuidedPhase, readonly skillUnavailable = false) { super('Guided Setup native phase failed') }
+}
 
 export interface GuidedService {
   run(agent: SetupAgent, ctx: CheckContext): Promise<{ problems: string[]; evidence: string[] }>
@@ -20,6 +34,7 @@ export function createGuidedService(options: {
   nonce(): string
   restoreCredentials(): void
   retainInstructions(name: string, text: string): void
+  retainState(name: string, text: string): void
 }): GuidedService {
   const passed = new Set<SetupAgent>()
   const closers: (() => Promise<any>)[] = []
@@ -66,20 +81,50 @@ export function createGuidedService(options: {
       if (ctx.mode !== 'real' || !ctx.human) throw new Error('Guided Setup requires the real test workspace')
       const spec = guidedSpec(ctx.runId, agent, options.nonce(), options.model, [ctx.ids.dHome, ctx.ids.coordination], ctx.ids.bots.d.userId, ctx.ids.bots.d.botId)
       guidedPrompt(spec, options.secrets()) // refusal before any container or chat operation
-      const native = async (phase: string, replies?: GuidedReply[]) => {
+      let snapshot: any, stateNotice: string | undefined
+      const stateName = `guided-${agent}-${spec.nonce}-state.json`
+      const retainState = () => {
+        if (stateNotice) return stateNotice
+        const text = readGuidedState(snapshot?.stateProjection, options.secrets())
+        stateNotice = 'Guided Setup state projection withheld: unavailable, invalid or scan finding'
+        if (text) {
+          try { options.retainState(stateName, text); stateNotice = `retained state file: ${stateName}` }
+          catch { stateNotice = 'Guided Setup state projection withheld: write failed' }
+        }
+        return stateNotice
+      }
+      const parse = (text: string) => {
+        try { const v = JSON.parse(text); return v && typeof v === 'object' && !Array.isArray(v) ? v : undefined }
+        catch { return undefined }
+      }
+      const recoverSnapshot = async () => {
+        try {
+          checkOpen()
+          const r = await ctx.container.exec(['bun', `${GUIDED_DRIVER_DIR}/guided-native.ts`, 'diagnostics'], {
+            stdin: JSON.stringify({ spec, secrets: options.secrets() }), timeoutMs: 15_000,
+          })
+          checkOpen()
+          if (r.code === 0 && !r.timedOut) snapshot = parse(r.stdout)
+        } catch { /* no raw transport or native error leaves this boundary */ }
+      }
+      const native = async (phase: GuidedPhase, replies?: GuidedReply[]) => {
         checkOpen()
-        const result = await ctx.container.exec(['bun', `${GUIDED_DRIVER_DIR}/guided-native.ts`, phase], {
-          stdin: JSON.stringify({ spec, secrets: options.secrets(), replies }), timeoutMs: GUIDED_TIMEOUT_MS + 240_000,
-        })
+        if (phase !== 'cleanup') snapshot = undefined
+        let result
+        try {
+          result = await ctx.container.exec(['bun', `${GUIDED_DRIVER_DIR}/guided-native.ts`, phase], {
+            stdin: JSON.stringify({ spec, secrets: options.secrets(), replies }), timeoutMs: GUIDED_TIMEOUT_MS + 240_000,
+          })
+        } catch { checkOpen(); throw new DriverFailure(phase) }
         checkOpen()
+        const value = parse(result.stdout)
+        if (phase !== 'cleanup' && !result.timedOut) snapshot = value
         // Neither stdout nor stderr from a failed native operation is echoed.
         if (result.code !== 0 || result.timedOut) {
-          let code: unknown
-          try { code = JSON.parse(result.stdout).error_code } catch { /* no raw field may enter an error */ }
-          if (code === 'skill_unavailable') throw new Error('Installed user skill discovery/invocation unavailable (Epic 5 design risk)')
-          throw new Error(`Guided Setup ${phase} failed; raw output withheld`)
+          throw new DriverFailure(phase, value?.error_code === 'skill_unavailable')
         }
-        try { return JSON.parse(result.stdout) } catch { throw new Error('Guided Setup returned no structured evidence') }
+        if (!value) throw new DriverFailure(phase)
+        return value
       }
       running = true
       let finished = false
@@ -113,12 +158,15 @@ export function createGuidedService(options: {
         // Refreshed secrets were checked inside containment before export.
         projection.instructionsReview = safeInstructionsReview(projection.instructionsReview?.text, projection.scans, options.secrets())
         const problems = guidedProblems(spec, projection)
+        const stateEvidence = retainState()
+        if (!stateEvidence.startsWith('retained state file:')) problems.push(stateEvidence)
         const review = projection.instructionsReview
         const retainedName = `guided-${agent}-${spec.nonce}-instructions.md`
         if (review) options.retainInstructions(retainedName, review.text)
         if (problems.length === 0) passed.add(agent)
         return { problems, evidence: [
           `Guided Setup ${agent}: run=${spec.run}; nonce=${spec.nonce}`,
+          stateEvidence,
           ...(review ? [
             `instructionsReviewRequired=true; MI SR-17.4 sign-off pending; retained file: ${retainedName}`,
             ...review.items.map((item, i) => `instruction review item ${i + 1}: ${item}`),
@@ -131,6 +179,17 @@ export function createGuidedService(options: {
             ...projection.replies.map(r => `channel=${r.channel}; input=${r.inputTs}; reply=${r.replyTs}`),
           ]),
         ] }
+      } catch (error) {
+        if (cancelled) throw error
+        if (!snapshot) await recoverSnapshot()
+        checkOpen()
+        const notice = retainState() // Always before cleanup can overwrite state.json.
+        ctx.runNotes.push(`Guided Setup ${agent}: ${notice}`)
+        if (error instanceof DriverFailure) {
+          if (error.skillUnavailable) throw new Error('Installed user skill discovery/invocation unavailable (Epic 5 design risk)')
+          throw new Error(`${guidedFailureReason(error.phase, snapshot?.diagnostics, options.secrets())}; ${notice}`)
+        }
+        throw new Error(`Guided Setup host operation failed; raw output withheld; ${notice}`)
       } finally {
         // Preserve the originating failure (including the design-risk code).
         // close() must still certify cleanup/scans before the lease can end.

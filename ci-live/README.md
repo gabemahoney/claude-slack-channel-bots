@@ -386,6 +386,12 @@ raw-scan counts with the package commit/version and image qualification.
 The GS rows list advisory review items and both complete redacted files,
 `RESULTS_DIR/guided-claude-<nonce>-instructions.md` and
 `RESULTS_DIR/guided-codex-<nonce>-instructions.md`; retain them for MI review.
+Success and failure paths also attempt to retain the mode-600, at-most-8-KiB
+`RESULTS_DIR/guided-<agent>-<nonce>-state.json`. GS evidence or failure run
+notes name the file or explain withholding. It contains only validated
+progress, readiness, identities, AD states and timestamps; see
+[failure diagnostics and state retention](../docker/README.md#guided-setup-native-pair)
+for the fields and scan/retention rules.
 
 Keep only the runner's safe projections and sanitized diagnostics, never
 Agent Folders, raw native transcripts or credentials. Redacted output alone
@@ -531,7 +537,11 @@ PASS is recorded here.
 
 For a path diagnostic, select `--only GS-claude` or `--only GS-codex` with
 the same binary option. Even if that path passes, `GS-complete` fails because
-the other path did not run, so exit 1 is expected. Each wizard has a
+the other path did not run, so exit 1 is expected. Native phase failure
+reasons name the step, turn/limit, last wizard AD state and five readiness
+flags; use the [step-code reference](../docker/README.md#guided-setup-native-pair)
+to interpret them and locate the retained state projection. Raw output is
+withheld. Each wizard has a
 15-minute conversation deadline and each of its two Slack replies a
 180-second limit. First-time provisioning, image building and login add to
 the pair's 30–60-minute planning estimate.

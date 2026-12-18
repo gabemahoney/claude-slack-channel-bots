@@ -74,7 +74,7 @@ import { parseArgs, UsageError, USAGE, type RunOptions } from './lib/args.ts'
 import type { BrowserDriver, BrowserStats } from './lib/browser-types.ts'
 import type { ContainerExec } from './lib/container.ts'
 import { acquireCodexLogin, LiveCodexLease, needsGuidedSetup, openCodexLock, realCodexLoginDeps, type CodexLoginLease } from './lib/codex-login.ts'
-import { createGuidedService, type GuidedService } from './lib/guided-run.ts'
+import { createGuidedService, guidedStateSink, type GuidedService } from './lib/guided-run.ts'
 import { GuidedClose } from './lib/guided-close.ts'
 import {
   claudeProjectSlug,
@@ -1472,6 +1472,7 @@ async function runFull(env: RunEnv, signals: SignalControl): Promise<number> {
           nonce: () => crypto.randomUUID().replaceAll('-', '').slice(0, 24),
           restoreCredentials: () => restoreD(ws, env.log),
           retainInstructions: (name, text) => writeFileSync(join(env.resultsDir, name), env.redactor.redact(text), { mode: 0o600, flag: 'wx' }),
+          retainState: guidedStateSink(env.resultsDir),
           source: file => readFileSync(join(REPO_ROOT,
             file === 'guided-native.ts' ? 'docker/live' : 'ci-live/lib', file), 'utf8')
             .replaceAll('../../ci-live/lib/', './') }) : undefined

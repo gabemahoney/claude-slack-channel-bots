@@ -1452,7 +1452,173 @@ describe('shellScriptCommands (the runner-wiring audit\'s bash -c collector)', (
   })
 })
 
+/** Native execution is container-only. Audit its actual syntax nodes, not
+ * comments or matching text elsewhere, and exercise this audit with mutations
+ * of in-memory source copies below. Shared projection behavior is tested live
+ * through the injected host service in ci-live-guided-setup.test.ts. */
+function guidedNativeDiagnosticProblems(source: string): string[] {
+  const sf = ts.createSourceFile('guided-native.ts', stripComments(source), ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
+  const problems: string[] = []
+  const compact = (s: string) => s.replace(/\s+/g, ' ').trim()
+  const text = (node: ts.Node | undefined) => node ? compact(node.getText(sf)) : ''
+  function descendants(root: ts.Node | undefined): ts.Node[] {
+    const out: ts.Node[] = []
+    const visit = (node: ts.Node) => { out.push(node); ts.forEachChild(node, visit) }
+    if (root) visit(root)
+    return out
+  }
+  const body = (name: string) => sf.statements.find((n): n is ts.FunctionDeclaration => ts.isFunctionDeclaration(n) && n.name?.text === name)?.body
+  const exact = (label: string, node: ts.Node | undefined, expected: string) => {
+    if (text(node) !== compact(expected)) problems.push(label)
+  }
+  const event = (node: ts.Node) => {
+    if (ts.isCallExpression(node)) {
+      if (text(node.expression) === 'checkpoint' && node.arguments[1] && ts.isStringLiteral(node.arguments[1])) return `checkpoint:${node.arguments[1].text}`
+      if (text(node.expression) === 'command' && node.arguments[1] && ts.isArrayLiteralExpression(node.arguments[1])) {
+        return 'command:' + node.arguments[1].elements.slice(0, 2).map(n => ts.isStringLiteral(n) ? n.text : text(n)).join(' ')
+      }
+      if (text(node.expression) === 'spawnGuidedWizard') return 'spawnGuidedWizard'
+      if (text(node.expression) === 'submitWizard' && node.arguments[3] && ts.isStringLiteral(node.arguments[3])) return 'submitWizard:summary'
+    }
+    return text(node)
+  }
+  function sequence(label: string, root: ts.Node | undefined, wanted: string[]) {
+    const nodes = descendants(root)
+    let at = -1
+    for (const expected of wanted) {
+      const next = nodes.findIndex((node, i) => i > at && event(node) === compact(expected))
+      if (next < 0) { problems.push(label); return }
+      at = next
+    }
+  }
+  const main = body('guidedNativeMain')
+  const operation = main?.statements.find(ts.isTryStatement)
+  const evidence = descendants(main).find((n): n is ts.VariableDeclaration => ts.isVariableDeclaration(n) && text(n.name) === 'evidence')?.initializer
+  exact('refreshed-secret export gate', evidence, `() => {
+    const diagnostics = guidedFailureMetadata({ ...state, wizardState: state?.wizard?.state }, input.secrets)
+    try {
+      if (contained && state) return guidedDiagnosticExport(state, collectSecrets(input.secrets))
+    } catch { }
+    return { diagnostics, stateProjection: undefined }
+  }`)
+  exact('native failure envelope', operation?.catchClause?.block, `{
+    throw new NativeFailure(error instanceof Error && error.message === SKILL_UNAVAILABLE ? 'skill_unavailable' : 'operation_failed', evidence())
+  }`)
+  const failureClass = sf.statements.find((n): n is ts.ClassDeclaration => ts.isClassDeclaration(n) && n.name?.text === 'NativeFailure')
+  exact('failure envelope fields', failureClass, `class NativeFailure extends Error {
+    constructor(readonly error_code: 'skill_unavailable' | 'operation_failed', readonly evidence: ReturnType<typeof guidedDiagnosticExport>) {
+      super('Guided Setup contained operation failed; no raw output exported')
+    }
+  }`)
+  const entry = sf.statements.find((n): n is ts.IfStatement => ts.isIfStatement(n) && text(n.expression) === 'import.meta.main')
+  const entryTry = entry && ts.isBlock(entry.thenStatement) ? entry.thenStatement.statements.find(ts.isTryStatement) : undefined
+  exact('executable failure response', entryTry?.catchClause?.block, `{
+    console.log(JSON.stringify({ error: 'Guided Setup contained operation failed; no raw output exported',
+      error_code: error instanceof NativeFailure ? error.error_code : 'operation_failed',
+      ...(error instanceof NativeFailure ? error.evidence : {}) }))
+    process.exitCode = 1
+  }`)
+  sequence('executable dispatch', entryTry?.tryBlock, ["guidedNativeMain(process.argv[2] ?? '', input)", 'console.log(JSON.stringify(result))'])
+  const control = body('control')?.statements.find(ts.isReturnStatement)?.expression
+  const controlOptions = control && ts.isCallExpression(control) && text(control.expression) === 'guidedAgent' ? control.arguments[0] : undefined
+  const observer = controlOptions && ts.isObjectLiteralExpression(controlOptions)
+    ? controlOptions.properties.find((n): n is ts.PropertyAssignment => ts.isPropertyAssignment(n) && text(n.name) === 'observe')?.initializer : undefined
+  exact('AD observation persistence', observer, `row => {
+    if (!state) return
+    if (row.instance_id === \`guided_\${s.agent}_\${s.nonce}\`) state.wizard = row
+    else if (row.instance_id === \`cscb_\${s.name}\`) state.bot = row
+    else return
+    save(state)
+  }`)
+  exact('checkpoint persistence', body('checkpoint'), '{ state.step = step save(state) }')
+  exact('saved state image', body('save'), `{
+    state.updatedAt = new Date().toISOString()
+    writeFileSync(join(dirname(state.spec.home), 'state.json'), JSON.stringify(state), { mode: 0o600 })
+  }`)
+  exact('observed waiting', body('waiting'), '{ return control(s, state).waiting(id, deadline) }')
+  exact('observed retirement', body('retire'), '{ if (r) await control(s, state).retire(r.instance_id) }')
+  exact('observed submission deadline', body('submitWizard'), `{
+    try { return await control(s, state).submit(id, text, deadline) }
+    catch (error) {
+      if (error instanceof GuidedWaitingDeadline) checkpoint(state, 'wizard-deadline')
+      throw error
+    }
+  }`)
+  sequence('prepare checkpoints', body('prepare'), [
+    'checkpoint:prepare', "prepareFolder(s, s.folder, 'bot')", 'checkpoint:prepare-install', 'command:bun install',
+    'checkpoint:prepare-trust', 'command:bun pm', 'checkpoint:skill', 'installedSkill(s)', 'checkpoint:prepare',
+  ])
+  sequence('wizard checkpoints and facts', body('wizard'), [
+    'checkpoint:wizard-spawn', 'spawnGuidedWizard', 'save(state)',
+    'state.turn = turn + 1', 'checkpoint:wizard-turn', 'submitWizard(s, state, id, text, deadline)', 'state.wizard = after', 'save(state)',
+    'inspect(s, state, secrets)', "for (const key of ['skillUsed', 'credentialHandoff', 'loginHandoff', 'recommendedPolicy'] as const) state.readiness[key] = facts[key]",
+    "if (facts.violations) { checkpoint(state, 'token-boundary'); throw safeFailure() }",
+    'state.readiness.generatedSetupReady = !!generated && generatedSetupReady(generated)', 'save(state)', 'checkpoint:not-ready',
+    "if (!skillUsed) { checkpoint(state, 'skill'); throw new Error(SKILL_UNAVAILABLE) }",
+    "if (!state.wizardReady) { checkpoint(state, 'turn-limit'); throw safeFailure() }",
+    'checkpoint:credentials-terminal', 'command:python3 -c', 'checkpoint:credentials-file', 'lstatSync(s.credentials)',
+    'checkpoint:wizard-summary', 'submitWizard:summary', 'save(state)', 'checkpoint:server-start', 'command:claude-slack-channel-bots start',
+    'checkpoint:bot-waiting', 'waiting(s, `cscb_${s.name}`, Date.now() + 180_000, state)', 'checkpoint:bot-agent',
+    "if (bot.agent !== 'codex') throw safeFailure()", 'state.bot = bot', 'save(state)',
+  ])
+  sequence('saved state recovery', operation?.tryBlock, [
+    "state = JSON.parse(privateText(dirname(s.home), join(dirname(s.home), 'state.json'))) as NativeState",
+    "if (JSON.stringify(state.spec) !== JSON.stringify(s)) { state = undefined; throw safeFailure() }",
+    "if (commandName === 'diagnostics') return evidence()", 'state.phase = commandName as GuidedPhase',
+  ])
+  for (const [phase, wanted] of [
+    ['prepare', ["phase: 'prepare'", "step: 'prepare'", 'turn: 0', 'turnLimit: GUIDED_TURN_LIMIT', 'prepare(s, state)', 'save(state)', 'return { prepared: true, ...evidence() }']],
+    ['wizard', ['checkpoint:wizard-spawn', 'wizard(s, state, collectSecrets(input.secrets))', 'evidence()']],
+    ['finish', ['checkpoint:finish', 'finish(s, state, input.secrets, input.replies ?? [])', 'evidence()']],
+    ['cleanup', ['checkpoint:cleanup', 'command:claude-slack-channel-bots stop', 'retire(s, state.bot, state)', 'retire(s, state.wizard, state)']],
+  ] as const) {
+    const branch = operation?.tryBlock.statements.find((n): n is ts.IfStatement => ts.isIfStatement(n) && text(n.expression) === `commandName === '${phase}'`)
+    sequence(`${phase} dispatch checkpoint`, branch?.thenStatement, [...wanted])
+  }
+  return problems
+}
+
 describe('runner wiring (source audit of ci-live/)', () => {
+  const nativeSource = () => readFileSync(join(CI_LIVE, '../docker/live/guided-native.ts'), 'utf8')
+  test('native diagnostics connect recorded state and refreshed-secret refusal to the failed executable response', () => {
+    expect(guidedNativeDiagnosticProblems(nativeSource())).toEqual([])
+  })
+  test.each([
+    ['executable evidence forwarding', '...(error instanceof NativeFailure ? error.evidence : {})', '', 'executable failure response'],
+    ['executable error code forwarding', 'error_code: error instanceof NativeFailure ? error.error_code :', "error_code: true ? 'operation_failed' :", 'executable failure response'],
+    ['failure envelope evidence', ": 'operation_failed', evidence())", ": 'operation_failed', {})", 'native failure envelope'],
+    ['failure envelope skill code', "? 'skill_unavailable' : 'operation_failed', evidence())", "? 'operation_failed' : 'operation_failed', evidence())", 'native failure envelope'],
+    ['constructor evidence property', 'readonly evidence: ReturnType', 'evidence: ReturnType', 'failure envelope fields'],
+    ['checkpoint disk persistence', 'state.step = step\n  save(state)', 'state.step = step', 'checkpoint persistence'],
+    ['checkpoint recorded step', 'state.step = step\n  save(state)', 'save(state)', 'checkpoint persistence'],
+    ['current state serialization', "'state.json'), JSON.stringify(state)", "'state.json'), JSON.stringify({})", 'saved state image'],
+    ['AD observer persistence', 'else return\n    save(state)', 'else return', 'AD observation persistence'],
+    ['AD observer row assignment', 'state.wizard = row', 'state.wizard = undefined', 'AD observation persistence'],
+    ['AD observer supplied to controller', 'return guidedAgent({', 'return unobservedAgent({', 'AD observation persistence'],
+    ['submission observer connection', 'control(s, state).submit(id, text, deadline)', 'control(s).submit(id, text, deadline)', 'observed submission deadline'],
+    ['refreshed-secret read', 'guidedDiagnosticExport(state, collectSecrets(input.secrets))', 'guidedDiagnosticExport(state, input.secrets)', 'refreshed-secret export gate'],
+    ['unreadable-secret refusal', 'return { diagnostics, stateProjection: undefined }', 'return guidedDiagnosticExport(state, input.secrets)', 'refreshed-secret export gate'],
+    ['turn checkpoint order', "state.turn = turn + 1\n    checkpoint(state, 'wizard-turn')", "checkpoint(state, 'wizard-turn')\n    state.turn = turn + 1", 'wizard checkpoints and facts'],
+    ['readiness persistence', 'state.readiness.generatedSetupReady = !!generated && generatedSetupReady(generated)\n    save(state)',
+      'state.readiness.generatedSetupReady = !!generated && generatedSetupReady(generated)', 'wizard checkpoints and facts'],
+    ['readiness fact population', "['skillUsed', 'credentialHandoff', 'loginHandoff', 'recommendedPolicy'] as const", "['skillUsed', 'credentialHandoff', 'recommendedPolicy'] as const", 'wizard checkpoints and facts'],
+    ['saved state recovery', "if (commandName === 'diagnostics') return evidence()", "if (commandName === 'diagnostics') return {}", 'saved state recovery'],
+  ])('native diagnostics audit rejects removed or broken %s', (_name, from, to, finding) => {
+    expect(guidedNativeDiagnosticProblems(planted(nativeSource(), from!, to!))).toContain(finding!)
+  })
+  test.each([
+    ['prepare', 'prepare checkpoints'], ['prepare-install', 'prepare checkpoints'], ['prepare-trust', 'prepare checkpoints'], ['skill', 'prepare checkpoints'],
+    ['wizard-spawn', 'wizard checkpoints and facts'], ['wizard-turn', 'wizard checkpoints and facts'], ['wizard-deadline', 'observed submission deadline'],
+    ['token-boundary', 'wizard checkpoints and facts'], ['not-ready', 'wizard checkpoints and facts'], ['turn-limit', 'wizard checkpoints and facts'],
+    ['credentials-terminal', 'wizard checkpoints and facts'], ['credentials-file', 'wizard checkpoints and facts'], ['wizard-summary', 'wizard checkpoints and facts'],
+    ['server-start', 'wizard checkpoints and facts'], ['bot-waiting', 'wizard checkpoints and facts'], ['bot-agent', 'wizard checkpoints and facts'],
+    ['finish', 'finish dispatch checkpoint'], ['cleanup', 'cleanup dispatch checkpoint'],
+  ])('native diagnostics audit rejects a %s checkpoint replaced by comment or string text', (step, finding) => {
+    const call = `checkpoint(state, '${step}')`
+    for (const replacement of [`/* ${call} */`, JSON.stringify(call)]) {
+      expect(guidedNativeDiagnosticProblems(planted(nativeSource(), call, replacement))).toContain(finding!)
+    }
+  })
   test('Guided Setup stages only contained helpers; admission precedes launch and cleanup precedes lease release', () => {
     const main = code('main.ts'), driver = stripComments(readFileSync(join(CI_LIVE, '../docker/live/guided-native.ts'), 'utf8'))
     expectInOrder(main.slice(main.indexOf('async function runFull(')), [
@@ -1471,7 +1637,7 @@ describe('runner wiring (source audit of ci-live/)', () => {
     expect(driver).toContain("if (!existsSync('/etc/cscb-ci-image') || !process.env.CSCB_LIVE_TEST_HOST || process.getuid?.() === 0)")
     expect(driver).toContain('state.wizard = await spawnGuidedWizard({ ad: args => ad(s, args) }, s)')
     expect(driver).not.toContain("['spawn'")
-    expect(driver).toContain("control(s).submit(id, text, deadline)")
+    expect(driver).toContain("control(s, state).submit(id, text, deadline)")
     expect(driver).toContain('const skill = installedSkill(s)')
     expect(driver).toContain('generated, instructionsReview, replies, scans, restored: baseline() === state.baseline')
     expect(driver).toContain("readFileSync(join(pkg, 'skills/EXAMPLE_CLAUDE.md'), 'utf8')")
@@ -1484,6 +1650,7 @@ describe('runner wiring (source audit of ci-live/)', () => {
       'generated, instructionsReview, replies, scans',
     ])
     expect(main).toContain("retainInstructions: (name, text) => writeFileSync(join(env.resultsDir, name), env.redactor.redact(text), { mode: 0o600, flag: 'wx' })")
+    expect(main).toContain('retainState: guidedStateSink(env.resultsDir)')
     expect(driver).toContain('reply.receivedInput = guidedInputReceived(botText, reply)')
     expect(driver).toContain('scans.violations += facts.violations + botFacts.violations')
     expect(driver).not.toContain("writeFileSync(s.instructions")

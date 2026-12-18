@@ -1,13 +1,14 @@
 import { afterEach, describe, expect, test } from 'bun:test'
-import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, chmodSync, rmSync, readFileSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, chmodSync, rmSync, readFileSync, statSync, readdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { guidedSpec, guidedPrompt, guidedProblems, guidedInputReceived, inspectGeneratedSetup, generatedSetupReady, safeInstructionsReview, GUIDED_INSTRUCTIONS_MAX_BYTES, inspectGuidedConversation, type GuidedProjection } from '../ci-live/lib/guided-setup.ts'
-import { guidedAgent, spawnGuidedWizard } from '../ci-live/lib/guided-agent.ts'
+import { guidedSpec, guidedPrompt, guidedProblems, guidedInputReceived, inspectGeneratedSetup, generatedSetupReady, safeInstructionsReview, GUIDED_INSTRUCTIONS_MAX_BYTES, GUIDED_TURN_LIMIT, inspectGuidedConversation, type GuidedProjection } from '../ci-live/lib/guided-setup.ts'
+import { guidedAgent, spawnGuidedWizard, GuidedWaitingDeadline } from '../ci-live/lib/guided-agent.ts'
 import { privateText, scanGuidedFiles } from '../ci-live/lib/guided-files.ts'
 import { createScratchCodexLifecycle, CODEX_AUTH_MOUNT } from '../ci-live/lib/codex-scratch.ts'
 import { checkCodexScratchConfigKeys, encodeCodexHostConfigKeys } from '../ci-live/lib/codex-config-keys.ts'
-import { createGuidedService, GUIDED_DRIVER_FILES } from '../ci-live/lib/guided-run.ts'
+import { createGuidedService, guidedStateSink, GUIDED_DRIVER_FILES } from '../ci-live/lib/guided-run.ts'
+import { guidedDiagnosticExport, GUIDED_STEPS, GUIDED_AD_STATES, GUIDED_READINESS, GUIDED_STATE_MAX_BYTES } from '../ci-live/lib/guided-diagnostics.ts'
 import { GUIDED_CHECKS, guidedCompleteCheck } from '../ci-live/checks/guided-setup-checks.ts'
 import { runChecks, verdictOf } from '../ci-live/checks/framework.ts'
 import { DRY_RUN_IDS, type CheckContext } from '../ci-live/checks/context.ts'
@@ -596,13 +597,23 @@ describe('Guided Setup native evidence', () => {
   })
 })
 
-function harness(fault?: 'wizard' | 'foreign' | 'raw' | 'skill', instructionsAddition = '') {
+function diagnosticState(s = spec(), step = 'wizard-turn', phase = 'wizard') {
+  const stamp = '2026-12-18T10:00:00.000Z'
+  return { phase, step, turn: 7, turnLimit: GUIDED_TURN_LIMIT,
+    wizard: { instance_id: `guided_${s.agent}_${s.nonce}`, session_id: 'wizard-session', state: 'working', state_changed_at: stamp },
+    bot: { instance_id: `cscb_${s.name}`, session_id: 'bot-session', state: 'waiting', state_changed_at: stamp },
+    readiness: { skillUsed: true, credentialHandoff: true, loginHandoff: false, recommendedPolicy: true, generatedSetupReady: false },
+    startedAt: stamp, updatedAt: stamp }
+}
+
+function harness(fault?: 'wizard' | 'foreign' | 'raw' | 'skill', instructionsAddition = '', stateDir?: string) {
   const clock = virtualClock(), calls: string[] = [], output: string[] = [], written: string[] = []
-  const retained: { name: string; text: string }[] = []
+  const retained: { name: string; text: string }[] = [], states: { name: string; text: string }[] = [], secrets: string[] = []
   let current = spec(), posts = 0
-  const service = createGuidedService({ model: current.model, nonce: () => current.nonce, secrets: () => [], source: () => '// inert injected fixture', restoreCredentials: () => calls.push('restore'), retainInstructions: (name, text) => { retained.push({ name, text }) } })
+  const service = createGuidedService({ model: current.model, nonce: () => current.nonce, secrets: () => secrets, source: () => '// inert injected fixture', restoreCredentials: () => calls.push('restore'), retainInstructions: (name, text) => { retained.push({ name, text }) },
+    retainState: (name, text) => { if (stateDir) guidedStateSink(stateDir)(name, text); states.push({ name, text }); calls.push('retain-state') } })
   const ctx = {
-    mode: 'real', runId: current.run, clock, ids: { ...DRY_RUN_IDS, dHome: 'C0DHOME', coordination: 'C0COORD',
+    mode: 'real', runId: current.run, clock, runNotes: [], ids: { ...DRY_RUN_IDS, dHome: 'C0DHOME', coordination: 'C0COORD',
       bots: { ...DRY_RUN_IDS.bots, d: { userId: current.botUser, botId: current.botId, appId: 'A0APPD' } } },
     guided: service, creds: { moveDIntoMount: () => calls.push('credentials') },
     container: {
@@ -626,6 +637,8 @@ function harness(fault?: 'wizard' | 'foreign' | 'raw' | 'skill', instructionsAdd
           if (fault === 'raw') p.scans.violations++
           value = p
         }
+        if (phase !== 'cleanup') value = { ...value as object, ...guidedDiagnosticExport(diagnosticState(current,
+          phase === 'wizard' ? 'wizard-turn' : phase, phase), secrets) }
         return { code: phase === fault || fault === 'skill' && phase === 'prepare' ? 1 : 0, stdout: JSON.stringify(value), stderr: '', timedOut: false }
       },
     },
@@ -636,8 +649,268 @@ function harness(fault?: 'wizard' | 'foreign' | 'raw' | 'skill', instructionsAdd
   const run = (only: string[] = []) => runChecks([...GUIDED_CHECKS, guidedCompleteCheck], ctx, {
     only, available: new Set(['workspace']), now: clock.now, log: { info: s => output.push(s) },
   })
-  return { ctx, run, calls, output, written, retained }
+  return { ctx, run, calls, output, written, retained, states, secrets }
 }
+
+describe('Guided Setup safe failure diagnostics', () => {
+  const roots: string[] = []
+  afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }) })
+  function scratch() { const root = mkdtempSync(join(tmpdir(), 'guided-diagnostics-')); roots.push(root); return root }
+  function wizardFailure(h: ReturnType<typeof harness>, change: (value: any) => void) {
+    const exec = h.ctx.container.exec
+    h.ctx.container.exec = async (args, options) => {
+      const r = await exec(args, options)
+      if (args[2] === 'wizard') {
+        const value = JSON.parse(r.stdout)
+        change(value)
+        return { ...r, code: 1, stdout: JSON.stringify(value) }
+      }
+      return r
+    }
+  }
+  async function failure(h: ReturnType<typeof harness>) {
+    const error = await h.ctx.guided!.run('codex', h.ctx).then(() => undefined, error => error)
+    expect(error).toBeInstanceOf(Error)
+    assertNoLeak({ error, states: h.states, logs: h.output, notes: h.ctx.runNotes })
+    return error as Error
+  }
+
+  test.each([...GUIDED_STEPS])('fixed step %s reaches the actual check failure reason', async step => {
+    const h = harness()
+    wizardFailure(h, value => { Object.assign(value, guidedDiagnosticExport(diagnosticState(spec(), step), [])) })
+    const results = await h.run(['GS-codex'])
+    const reason = results.find(r => r.id === 'GS-codex')!.reason
+    expect(reason).toContain(`failed at ${step} (turn 7/${GUIDED_TURN_LIMIT}; wizard AD state working;`)
+    expect(reason).toContain('skillUsed=true; credentialHandoff=true; loginHandoff=false; recommendedPolicy=true; generatedSetupReady=false')
+    expect(h.states).toHaveLength(1)
+    assertNoLeak({ results, states: h.states, logs: h.output })
+  })
+  test.each([...GUIDED_AD_STATES])('only structured AD state %s supplies the reason', async state => {
+    const h = harness()
+    wizardFailure(h, value => { value.diagnostics.wizardState = state })
+    expect((await failure(h)).message).toContain(`wizard AD state ${state};`)
+  })
+  test('malformed state fields become unknown while bounded AD timestamps survive', async () => {
+    const h = harness()
+    wizardFailure(h, value => {
+      value.stateProjection = JSON.stringify({ ...diagnosticState(), wizardState: 'idle_screen', step: 'invented', turn: -1,
+        readiness: { skillUsed: 'true' }, startedAt: '2026-02-31T00:00:00Z', updatedAt: 'private timestamp text',
+        wizard: { instance_id: 'a'.repeat(129), session_id: 'raw error text', state: 'idle_screen', launch_started_at: '2026-12-18T10:00:00.123456789Z', state_changed_at: 'invalid' } })
+    })
+    await failure(h)
+    const value = JSON.parse(h.states[0]!.text)
+    expect(value).toMatchObject({ step: 'unknown', turn: 'unknown', wizardState: 'unknown', startedAt: 'unknown', updatedAt: 'unknown',
+      wizard: { instance_id: 'unknown', session_id: 'unknown', state: 'unknown', state_changed_at: 'unknown', launch_started_at: '2026-12-18T10:00:00.123456789Z' } })
+    for (const key of GUIDED_READINESS) expect(value.readiness[key]).toBe('unknown')
+  })
+  test('a known secret matching the fixed vocabulary is still withheld', async () => {
+    const h = harness()
+    wizardFailure(h, value => {
+      h.secrets.push('wizard-turn', 'working')
+      value.diagnostics = { ...value.diagnostics, step: 'wizard-turn', wizardState: 'working' }
+      value.stateProjection = JSON.stringify({ ...diagnosticState(), wizardState: 'working' })
+    })
+    const error = await failure(h)
+    expect(error.message).toContain('failed at unknown')
+    expect(error.message).toContain('wizard AD state unknown')
+    expect(error.message).not.toContain('wizard-turn')
+    expect(error.message).not.toContain('working')
+    expect(h.states).toEqual([])
+  })
+  test.each([
+    undefined, null, [], 'raw failure text',
+    { step: 'wizard-turn\nraw failure', turn: '7', turnLimit: '12', wizardState: 'idle_screen', readiness: { skillUsed: 'true' } },
+    { step: {}, turn: -1, turnLimit: 0, wizardState: {}, readiness: [] },
+    { step: false, turn: 1.5, turnLimit: false, wizardState: null, readiness: null },
+    { step: 'toString', turn: GUIDED_TURN_LIMIT + 1, turnLimit: GUIDED_TURN_LIMIT + 1, wizardState: 'constructor', readiness: { skillUsed: 1 } },
+  ])('unknown or malformed failure metadata becomes unknown (%#)', async diagnostics => {
+    const h = harness()
+    wizardFailure(h, value => { value.diagnostics = diagnostics })
+    const error = await failure(h)
+    expect(h.calls).not.toContain('diagnostics')
+    expect(error.message).toContain('failed at unknown (turn unknown/unknown; wizard AD state unknown;')
+    for (const key of GUIDED_READINESS) expect(error.message).toContain(`${key}=unknown`)
+    expect(error.message).not.toContain('raw failure')
+  })
+  test.each(['success', 'failure'] as const)('retains a real private state file on %s before cleanup', async outcome => {
+    const root = scratch(), h = harness(outcome === 'failure' ? 'wizard' : undefined, '', root)
+    if (outcome === 'failure') await failure(h)
+    else expect((await h.ctx.guided!.run('codex', h.ctx)).problems).toEqual([])
+    const name = `guided-codex-${spec().nonce}-state.json`, path = join(root, name)
+    expect(readdirSync(root)).toEqual([name])
+    expect(statSync(path).mode & 0o777).toBe(0o600)
+    const beforeCleanup = readFileSync(path, 'utf8'), value = JSON.parse(beforeCleanup)
+    expect(value.phase).toBe(outcome === 'failure' ? 'wizard' : 'finish')
+    expect(value.step).toBe(outcome === 'failure' ? 'wizard-turn' : 'finish')
+    expect(value.wizard).toMatchObject({ instance_id: `guided_codex_${spec().nonce}`, session_id: 'wizard-session', state: 'working' })
+    expect(Buffer.byteLength(beforeCleanup)).toBeLessThanOrEqual(GUIDED_STATE_MAX_BYTES)
+    expect(await h.ctx.guided!.close()).toBe(true)
+    expect(h.calls.indexOf('retain-state')).toBeLessThan(h.calls.indexOf('cleanup'))
+    expect(readFileSync(path, 'utf8')).toBe(beforeCleanup)
+    assertNoLeak({ files: writtenFile(root), states: h.states })
+  })
+  test('raw errors, pane, transcript and extra state fields never enter exported or retained evidence', async () => {
+    const root = scratch(), h = harness('wizard', '', root), raw = 'private unstructured diagnostics', secret = fakeToken(BOT_TOKEN_PREFIX, 'extra-state')
+    const state = { ...diagnosticState(), error: raw, stdout: secret, stderr: raw, pane: raw, transcript: raw, spec: { credentials: secret } }
+    const projected = guidedDiagnosticExport(state, [secret])
+    wizardFailure(h, value => { Object.assign(value, projected, { error: raw, stdout: secret, stderr: raw, pane: raw }) })
+    const error = await failure(h)
+    expect(projected.stateProjection).toBeDefined()
+    expect(JSON.stringify({ projected, states: h.states, error: error.message })).not.toContain(raw)
+    const kept = JSON.parse(h.states[0]!.text)
+    expect(Object.keys(kept).sort()).toEqual(['phase', 'step', 'turn', 'turnLimit', 'wizardState', 'readiness', 'wizard', 'bot', 'startedAt', 'updatedAt'].sort())
+    assertNoLeak({ projected, error, states: h.states, files: writtenFile(root) })
+  })
+  test.each(['known-secret', 'token-shape'] as const)('%s finding withholds the projection at both boundaries', async kind => {
+    const secret = kind === 'known-secret' ? LEAK_SENTINEL : fakeToken(BOT_TOKEN_PREFIX, 'state')
+    const known = kind === 'known-secret' ? [secret] : []
+    const state = diagnosticState()
+    state.wizard.session_id = secret
+    const native = guidedDiagnosticExport(state, known)
+    expect(native.stateProjection).toBeUndefined()
+    const root = scratch(), h = harness(undefined, '', root)
+    h.secrets.push(...known)
+    wizardFailure(h, value => {
+      value.diagnostics = { step: secret, turn: secret, turnLimit: secret, wizardState: secret, readiness: { skillUsed: secret } }
+      value.stateProjection = JSON.stringify({ ...state, wizardState: 'working' })
+    })
+    const error = await failure(h)
+    expect(error.message).toContain('failed at unknown (turn unknown/unknown; wizard AD state unknown;')
+    expect(error.message).toContain('state projection withheld')
+    expect(h.states).toEqual([])
+    expect(readdirSync(root)).toEqual([])
+    assertNoLeak({ native, error, files: writtenFile(root) })
+  })
+  test.each(['oversize', 'malformed', 'scan', 'write', 'absent', 'non-string object', 'non-string number', 'non-string null',
+    'JSON null', 'JSON array', 'JSON string', 'JSON number', 'JSON boolean'] as const)('%s state failure cannot certify a successful run', async fault => {
+    const root = scratch(), h = harness(undefined, '', root), secret = fakeToken(BOT_TOKEN_PREFIX, 'success-state')
+    const exec = h.ctx.container.exec
+    h.ctx.container.exec = async (args, options) => {
+      const r = await exec(args, options)
+      if (args[2] === 'finish') {
+        const v = JSON.parse(r.stdout)
+        const rejected: Record<string, unknown> = { absent: undefined, 'non-string object': {}, 'non-string number': 7, 'non-string null': null,
+          'JSON null': 'null', 'JSON array': '[]', 'JSON string': '"private state text"', 'JSON number': '7', 'JSON boolean': 'false' }
+        v.stateProjection = fault in rejected ? rejected[fault]
+          : fault === 'oversize' ? ' '.repeat(GUIDED_STATE_MAX_BYTES + 1) : fault === 'malformed' ? '{'
+            : fault === 'scan' ? JSON.stringify({ ...JSON.parse(v.stateProjection), bot: { session_id: secret } }) : v.stateProjection
+        r.stdout = JSON.stringify(v)
+      }
+      return r
+    }
+    const existing = join(root, `guided-codex-${spec().nonce}-state.json`)
+    if (fault === 'write') writeFileSync(existing, 'prior state', { mode: 0o600 })
+    const result = await h.ctx.guided!.run('codex', h.ctx)
+    expect(result.problems.some(p => p.includes('state projection withheld'))).toBe(true)
+    expect(result.evidence.some(p => p.includes('state projection withheld'))).toBe(true)
+    expect(h.ctx.guided!.complete()).toBe(false)
+    expect(h.states).toEqual([])
+    expect(h.calls).not.toContain('retain-state')
+    if (fault !== 'write') expect(readdirSync(root)).toEqual([])
+    else expect(readFileSync(existing, 'utf8')).toBe('prior state')
+    assertNoLeak({ result, files: writtenFile(root), states: h.states })
+  })
+  test.each([
+    ['timeout', 'success'], ['malformed', 'success'], ['transport', 'success'],
+    ['timeout', 'refused'], ['timeout', 'timed out'], ['timeout', 'malformed'], ['timeout', 'throwing'],
+  ] as const)('%s native failure with %s diagnostics recovery stays safe through cleanup', async (fault, recovery) => {
+    const root = scratch(), h = harness(undefined, '', root), exec = h.ctx.container.exec, secret = fakeToken(BOT_TOKEN_PREFIX, 'transport')
+    const raw = 'private recovery failure text'
+    h.ctx.container.exec = async (args, options) => {
+      if (args[2] === 'wizard') {
+        h.calls.push('wizard')
+        if (fault === 'transport') throw new Error(secret)
+        return { code: 1, stdout: secret, stderr: secret, timedOut: fault === 'timeout' }
+      }
+      if (args[2] === 'diagnostics') {
+        h.calls.push('diagnostics')
+        expect(options?.timeoutMs).toBe(15_000)
+        if (recovery === 'throwing') throw new Error(`${raw}: ${secret}`)
+        // Refused/timed-out reads carry otherwise usable evidence, so ignoring
+        // either transport guard would wrongly retain it and reveal its state.
+        return { code: recovery === 'refused' ? 1 : 0,
+          stdout: recovery === 'malformed' ? `${raw}: ${secret}` : JSON.stringify({
+            ...guidedDiagnosticExport(diagnosticState(spec(), 'wizard-deadline'), []), error: `${raw}: ${secret}`,
+          }), stderr: `${raw}: ${secret}`, timedOut: recovery === 'timed out' }
+      }
+      return exec(args, options)
+    }
+    const error = await failure(h)
+    if (recovery === 'success') {
+      expect(error.message).toContain(`failed at wizard-deadline (turn 7/${GUIDED_TURN_LIMIT}; wizard AD state working;`)
+      expect(h.calls.slice(-4)).toEqual(['diagnostics', 'retain-state', 'cleanup', 'restore'])
+      expect(h.states).toHaveLength(1)
+    } else {
+      expect(error.message).toContain('Guided Setup wizard failed at unknown (turn unknown/unknown; wizard AD state unknown;')
+      for (const key of GUIDED_READINESS) expect(error.message).toContain(`${key}=unknown`)
+      expect(error.message).toContain('state projection withheld: unavailable, invalid or scan finding')
+      expect(h.ctx.runNotes).toEqual(['Guided Setup codex: Guided Setup state projection withheld: unavailable, invalid or scan finding'])
+      expect(h.calls.slice(-3)).toEqual(['diagnostics', 'cleanup', 'restore'])
+      expect(h.calls).not.toContain('retain-state')
+      expect(h.states).toEqual([])
+      expect(readdirSync(root)).toEqual([])
+    }
+    for (const name of ['prepare', 'wizard', 'diagnostics', 'cleanup', 'restore']) expect(h.calls.filter(c => c === name)).toHaveLength(1)
+    expect(JSON.stringify({ error: error.message, states: h.states, notes: h.ctx.runNotes })).not.toContain(raw)
+    expect(h.ctx.guided!.complete()).toBe(false)
+    assertNoLeak({ error, states: h.states, notes: h.ctx.runNotes, logs: h.output, files: writtenFile(root) })
+  })
+  test('late diagnostics after cancellation cannot retain state or start another container operation', async () => {
+    const root = scratch(), h = harness(undefined, '', root), exec = h.ctx.container.exec
+    let entered!: () => void, release!: () => void
+    const started = new Promise<void>(resolve => { entered = resolve })
+    const pending = new Promise<void>(resolve => { release = resolve })
+    h.ctx.container.exec = async (args, options) => {
+      if (args[2] === 'wizard') {
+        h.calls.push('wizard')
+        return { code: 1, stdout: '', stderr: '', timedOut: true }
+      }
+      if (args[2] === 'diagnostics') {
+        h.calls.push('diagnostics')
+        entered()
+        await pending
+        return { code: 0, stdout: JSON.stringify(guidedDiagnosticExport(diagnosticState(), [])), stderr: '', timedOut: false }
+      }
+      return exec(args, options)
+    }
+    const running = h.ctx.guided!.run('codex', h.ctx).then(() => undefined, error => error)
+    await started
+    const atClose = [...h.calls]
+    try { expect(await h.ctx.guided!.close()).toBe(false) } finally { release() }
+    const error = await running
+    expect(error).toBeInstanceOf(Error)
+    expect(error.message).toContain('cleanup cancelled')
+    expect(h.calls).toEqual([...atClose, 'restore'])
+    expect(h.calls.filter(c => c === 'diagnostics')).toHaveLength(1)
+    expect(h.calls).not.toContain('cleanup')
+    expect(h.ctx.guided!.complete()).toBe(false)
+    expect(h.ctx.runNotes).toEqual([])
+    expect(h.states).toEqual([])
+    expect(readdirSync(root)).toEqual([])
+    assertNoLeak({ error, states: h.states, notes: h.ctx.runNotes, logs: h.output, files: writtenFile(root) })
+  })
+  test('skill_unavailable retains its exact design-risk message', async () => {
+    const h = harness('skill'), error = await failure(h)
+    expect(error.message).toBe('Installed user skill discovery/invocation unavailable (Epic 5 design risk)')
+    expect(h.states).toHaveLength(1)
+  })
+  test('skill_unavailable still reports withheld state in the run notes', async () => {
+    const h = harness('skill'), exec = h.ctx.container.exec
+    h.ctx.container.exec = async (args, options) => {
+      const r = await exec(args, options)
+      if (args[2] === 'prepare') {
+        const value = JSON.parse(r.stdout)
+        value.stateProjection = JSON.stringify({ ...diagnosticState(), wizard: { session_id: fakeToken(BOT_TOKEN_PREFIX, 'skill-state') } })
+        r.stdout = JSON.stringify(value)
+      }
+      return r
+    }
+    const error = await failure(h)
+    expect(error.message).toBe('Installed user skill discovery/invocation unavailable (Epic 5 design risk)')
+    expect(h.ctx.runNotes).toEqual(['Guided Setup codex: Guided Setup state projection withheld: unavailable, invalid or scan finding'])
+    expect(h.states).toEqual([])
+  })
+})
 
 describe('registered Guided Setup checks', () => {
   test.each(['mkdir', 'write', 'prepare', 'wizard', 'post', 'reply', 'finish'] as const)(
@@ -830,10 +1103,10 @@ describe('contained Guided Setup policy through injected AD', () => {
     assertNoLeak({ row, calls })
   })
   const stamp = (n: number) => new Date(1_700_000_000_000 + n).toISOString()
-  function agent(rows: Record<string, unknown>[], send: unknown = {}) {
+  function agent(rows: Record<string, unknown>[], send: unknown = {}, observe?: (row: any) => void) {
     const clock = virtualClock(), calls: string[][] = []
     const base = { instance_id: 'wizard', agent: 'codex', state: 'waiting', session_id: 'session', state_changed_at: stamp(0) }
-    const io = guidedAgent({ now: clock.now, sleep: clock.sleep, ad: async args => {
+    const io = guidedAgent({ now: clock.now, sleep: clock.sleep, observe, ad: async args => {
       calls.push(args)
       if (args[0] === 'get') return { ...base, ...(rows.length > 1 ? rows.shift() : rows[0]) }
       if (args[0] === 'send-keys') {
@@ -850,6 +1123,18 @@ describe('contained Guided Setup policy through injected AD', () => {
     expect(result.state_changed_at).toBe(stamp(1))
     expect(h.calls.filter(c => c[0] === 'send-keys')).toEqual([['send-keys', '--instance-id', 'wizard', '--text', 'nonsecret answer']])
     assertNoLeak({ result, calls: h.calls })
+  })
+  test.each(['deadline', 'permission', 'foreign'] as const)('last diagnostic AD observation survives %s refusal', async fault => {
+    const observed: any[] = []
+    const last = fault === 'deadline' ? { state: 'working' } : fault === 'permission' ? { state: 'check_permission' } : { instance_id: 'foreign', state: 'working' }
+    const h = agent([{}, last], {}, row => observed.push(row))
+    const error = await h.io.submit('wizard', 'nonsecret answer', h.deadline).then(() => undefined, error => error)
+    expect(error).toBeInstanceOf(fault === 'deadline' ? GuidedWaitingDeadline : Error)
+    expect(observed.at(-1)?.state).toBe(fault === 'deadline' ? 'working' : fault === 'permission' ? 'check_permission' : 'waiting')
+    expect(observed.every(row => row.instance_id === 'wizard')).toBe(true)
+    expect(h.calls.filter(c => c[0] === 'send-keys')).toHaveLength(1)
+    expect(h.calls.flat().some(c => /read-pane|allow.pending/.test(c))).toBe(false)
+    assertNoLeak({ error, observed, calls: h.calls })
   })
   test.each(['pending', 'stale', 'dialog', 'foreign', 'error', 'uncertain', 'held'])('%s cannot authorize a next input', async fault => {
     const rows = fault === 'pending' ? [{ state: 'pending' }] : fault === 'dialog' ? [{ state: 'check_permission' }]

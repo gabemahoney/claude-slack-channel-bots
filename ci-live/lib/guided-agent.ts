@@ -17,6 +17,10 @@ export interface GuidedAgentIO {
   ad(args: string[]): Promise<any>
   now(): number
   sleep(ms: number): Promise<void>
+  observe?(row: GuidedRow): void
+}
+export class GuidedWaitingDeadline extends Error {
+  constructor() { super('Guided Setup agent-director waiting deadline exceeded') }
 }
 const refusal = () => new Error('Guided Setup agent-director operation refused or unverified')
 
@@ -36,6 +40,7 @@ export function guidedAgent(io: GuidedAgentIO) {
   async function get(id: string): Promise<GuidedRow> {
     const r = await io.ad(['get', '--instance-id', id])
     if (r?.instance_id !== id) throw refusal()
+    io.observe?.(r)
     return r
   }
   async function waiting(id: string, deadline: number, previous?: GuidedRow): Promise<GuidedRow> {
@@ -47,7 +52,7 @@ export function guidedAgent(io: GuidedAgentIO) {
         && Number.isFinite(Date.parse(r.state_changed_at ?? '')) && Date.parse(r.state_changed_at!) > Date.parse(previous.state_changed_at ?? '')))) return r
       await io.sleep(Math.min(500, deadline - io.now()))
     }
-    throw new Error('Guided Setup agent-director waiting deadline exceeded')
+    throw new GuidedWaitingDeadline()
   }
   return {
     get, waiting,
