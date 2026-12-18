@@ -1,4 +1,4 @@
-import { afterEach, expect, spyOn, test } from 'bun:test'
+import { afterEach, beforeEach, expect, spyOn, test } from 'bun:test'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -10,6 +10,7 @@ import { acceptedRecord, deliveredRecord, fixedRecord, heldSlackInput, memoryHol
 import { joinRecord, seedThreads, threadHeader, threadJoin } from './test-helpers/thread-memory.ts'
 import { COMPACTION_JOIN, COMPACTION_PUMP_LIMIT, compactionProbe, compactionSlack, compactionTurn } from './test-helpers/delivery-queue-compaction.ts'
 import { durableIo, heldStep } from './test-helpers/durable-io.ts'
+import { assertNoLeak, writtenFile } from './test-helpers/credentials.ts'
 
 type Queue = ReturnType<typeof createDeliveryQueue>
 /** Evaluate only the real retention adapters; importing server.ts is unnecessary. */
@@ -34,17 +35,41 @@ function retentionAdapters() {
     const retained = (${retained}), current = (${current});
     return { retained, current, set(memory, queue) { threadMemory = memory; deliveryQueue = queue } };`,
   { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None } }).outputText
-  return new Function(js)() as {
+  const actual = new Function(js)() as {
     retained: NonNullable<DeliveryQueueOptions['threadJoinSaved']>
     current(key: string): () => boolean
     set(memory: ThreadMemory | undefined, queue: Queue | undefined): void
   }
+  const calls: unknown[] = []
+  captured.push({ retentionCalls: calls })
+  return { ...actual, retained(key: string) {
+    const saved = actual.retained(key)
+    return (channel: string, fact: Parameters<typeof saved>[1]) => {
+      const result = saved(channel, fact)
+      calls.push({ key, channel, fact, result })
+      return result
+    }
+  } }
 }
 
 const roots: string[] = [], queues: Queue[] = []
+const captured: unknown[] = [], consoleOutput: unknown[][] = [], restoreConsole: Array<() => void> = []
+beforeEach(() => {
+  for (const method of ['log', 'warn', 'error', 'info', 'debug'] as const) {
+    const spy = spyOn(console, method).mockImplementation((...args: unknown[]) => { consoleOutput.push(args) })
+    restoreConsole.push(() => spy.mockRestore())
+  }
+})
 afterEach(async () => {
-  await Promise.all(queues.splice(0).map(queue => queue.stop()))
-  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true })
+  try { await Promise.all(queues.splice(0).map(queue => queue.stop())) }
+  finally {
+    try { assertNoLeak({ consoleOutput, captured, journals: roots.map(root => writtenFile(root)) }) }
+    finally {
+      for (const restore of restoreConsole.splice(0)) restore()
+      consoleOutput.length = 0; captured.length = 0
+      for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true })
+    }
+  }
 })
 
 async function fixture(holdCount: number, closedCount: number, reuse = true,
@@ -58,10 +83,13 @@ async function fixture(holdCount: number, closedCount: number, reuse = true,
   const adapters = retentionAdapters()
   let enabled = false, maintain = false, builds = 0, entries = 0, queries = 0, sliceBuilds = 0, sliceQueries = 0
   const buildsByKey = new Map<string, number>()
+  const queueEvents: unknown[] = [], memoryEvents: unknown[] = []
+  captured.push({ queueEvents, memoryEvents })
   let ready = true, stamp: ReturnType<Parameters<typeof createThreadMemory>[0]['stamp']>
   const memory = createThreadMemory({ stateDir, appliedKeys: () => [], markerKeys: () => [],
     authorityReady: () => ready, stamp: () => stamp, threadHybridChannels: () => [],
     setCreated: () => ({ kind: 'saved' }), clearCreated: () => ({ kind: 'saved' }),
+    onEvent: event => { memoryEvents.push(event) },
     heldStamps(key) {
       const holds = queue.memoryHoldStamps!(key)
       if (enabled) { builds++; entries += holds.length; sliceBuilds++; buildsByKey.set(key, (buildsByKey.get(key) ?? 0) + 1) }
@@ -69,6 +97,7 @@ async function fixture(holdCount: number, closedCount: number, reuse = true,
     },
   })
   const queue = createDeliveryQueue({ stateDir, now: () => 1000, canMaintain: () => maintain, ...options,
+    onEvent: event => { queueEvents.push(event) },
     threadJoinSaved(key) {
       if (!enabled) return () => false // Preserve closed evidence during setup's load/compaction.
       const saved = adapters.retained(key)
@@ -348,6 +377,7 @@ test('cancellation at the charged-build yield stops retention queries and preser
   try {
     const h = await fixture(4096, 1024, true, { fs: io.fs }), queue = h.queue
     const bytes = readFileSync(queuePath(h.stateDir)), item = queue.item('alpha', 1), closed = queue.item('alpha', 4097)
+    captured.push({ beforeCancellationJournal: bytes })
     const reader = createQueueItemReader(queue, 'alpha'), initial = reader(), count = queue.openCount('alpha')
     expect(initial.reset).toBe(true)
     probe.arm()
