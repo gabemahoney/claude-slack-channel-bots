@@ -22,7 +22,7 @@ import { createMemoryHoldResolver } from '../src/memory-holds.ts'
 import { createDeliveryQueue as createMainDeliveryQueue, isQueueRecord as isMainQueueRecord } from './fixtures/main-delivery-queue/delivery-queue.ts'
 import { QueueAppendCancelled, type QueueAcceptDecision } from '../src/delivery-queue.ts'
 import { createQueueItemReader, watchQueueItems } from '../src/delivery-queue.ts'
-import { COMPACTION_JOIN, COMPACTION_PUMP_LIMIT, COMPACTION_TIME, compactionControlRecords, compactionProbe, compactionSlack, compactionWorkCounter, largeCompactionRecords, pumpCompactionPreparation } from './test-helpers/delivery-queue-compaction.ts'
+import { COMPACTION_JOIN, COMPACTION_TIME, compactionControlRecords, compactionProbe, compactionSlack, compactionWorkCounter, largeCompactionRecords, pumpCompactionPreparation } from './test-helpers/delivery-queue-compaction.ts'
 import * as compactionHelpers from './test-helpers/delivery-queue-compaction.ts'
 import compactionGolden from './fixtures/delivery-queue-compaction-golden.json'
 
@@ -4266,12 +4266,13 @@ describe('b.wp5 queue compaction preparation', () => {
 
   test('preparation pump bounds a preparation that keeps yielding', async () => {
     const probe = compactionProbe()
+    const limit = 16 // Prove the exact per-call bound without exhausting the fixture-sized default.
     let running = true, resumed = 0, work: Promise<void> | undefined
     try {
       probe.arm()
       work = (async () => { while (running) { await yieldToEventLoop(); resumed++ } })()
-      await expect(pumpCompactionPreparation(probe, work)).rejects.toThrow('compaction preparation yield limit exceeded')
-      expect(resumed).toBe(COMPACTION_PUMP_LIMIT)
+      await expect(pumpCompactionPreparation(probe, work, undefined, limit)).rejects.toThrow('compaction preparation yield limit exceeded')
+      expect(resumed).toBe(limit)
       expect(probe.paused).toBe(true)
     } finally { running = false; probe.restore(); await work }
   })

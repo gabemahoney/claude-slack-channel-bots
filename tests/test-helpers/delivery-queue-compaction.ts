@@ -52,8 +52,10 @@ export function largeCompactionRecords(): QueueRecord[] {
 const nativeImmediate = globalThis.setImmediate
 export const compactionTurn = () => new Promise<void>(resolve => nativeImmediate(resolve))
 /** Maximum probe-held preparation continuations released by one pump.
+ * Current fixtures need at most 919 releases, unchanged by extra native turns;
+ * 4096 is the next power of two above four times that measured maximum.
  * Native I/O waits never consume this deterministic work budget. */
-export const COMPACTION_PUMP_LIMIT = 32768
+export const COMPACTION_PUMP_LIMIT = 4096
 
 /** Observe the real journal entry, and hold only preparation's existing event-loop
  * yields. Test pumps bypass the spy. Disk work and journal durability stay real. */
@@ -107,12 +109,12 @@ export function compactionProbe() {
  * assertion/cancellation; otherwise the bound counts only released yields.
  * Actual I/O is awaited on work, with Bun's case timeout as the hang guard. */
 export async function pumpCompactionPreparation(probe: ReturnType<typeof compactionProbe>, work: Promise<unknown>,
-  paused: () => void | boolean | Promise<void | boolean> = () => {}) {
+  paused: () => void | boolean | Promise<void | boolean> = () => {}, limit = COMPACTION_PUMP_LIMIT) {
   let released = 0
   for (;;) {
     const step = await probe.next(work)
     if (step !== 'paused') { await work; return }
-    if (released === COMPACTION_PUMP_LIMIT) throw new Error('compaction preparation yield limit exceeded')
+    if (released === limit) throw new Error('compaction preparation yield limit exceeded')
     if (await paused() === false) return
     probe.release(); released++
   }
