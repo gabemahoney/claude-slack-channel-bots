@@ -294,7 +294,8 @@ exec "$@"
       } }),
     })
     expect(child.signalCode ?? null).toBeNull()
-    return { code: child.exitCode, output: child.stdout.toString() + child.stderr.toString() }
+    const stdout = child.stdout.toString(), stderr = child.stderr.toString()
+    return { code: child.exitCode, stdout, stderr, output: stdout + stderr }
   }
 
   async function timed(plan: Plan, options: RunOptions = {}) {
@@ -926,11 +927,15 @@ read() {
     expect(result.stderr).toMatch(/^CSCB-APT result=exhausted attempts=2\n$/)
   })
 
-  test.each(['stall', 'budget', 'cap'] as const)('%s kills a TERM-ignoring group before any next mirror starts', async reason => {
+  test.each(['stall', 'budget', 'cap'] as const)('%s kills a TERM-ignoring group before any next mirror starts (stop recovers from two failed post-KILL clock reads)', async reason => {
     const result = await timed({ update: [{ durationMs: 20000, stubbornGrandchild: true }, 0] }, {
       backstopMs: GROUP_CHILD_BACKSTOP_MS,
-      env: reason === 'budget' ? { CSCB_APT_TOTAL_SECONDS: '1', CSCB_APT_STALL_SECONDS: '10' }
-        : reason === 'cap' ? { CSCB_APT_UPDATE_SECONDS: '1', CSCB_APT_STALL_SECONDS: '10' } : {},
+      env: {
+        ...failClockRead('stat', { stopCaller: reason === 'budget' ? 'budget' : 'watch_phase', afterKill: true, failures: 2 }),
+        CSCB_APT_MIRRORS: mirrors.slice(0, 2).join(' '),
+        ...(reason === 'budget' ? { CSCB_APT_TOTAL_SECONDS: '1', CSCB_APT_STALL_SECONDS: '10' }
+          : reason === 'cap' ? { CSCB_APT_UPDATE_SECONDS: '1', CSCB_APT_STALL_SECONDS: '10' } : {}),
+      },
     })
     expect(existsSync(join(scratch, 'grandchild-ready')), result.output).toBe(true)
     const grandchild: OwnedProcess = JSON.parse(readFileSync(join(scratch, 'grandchild-ready'), 'utf8'))
@@ -944,12 +949,14 @@ read() {
     expect(beats.at(-1)! - updates[0]!.at).toBeGreaterThanOrEqual(5000)
     if (reason === 'budget') {
       expect(result.code, result.output).toBe(1)
-      expect(result.stderr).toMatch(/result=exhausted reason=budget elapsed=/)
-      expect(result.output).not.toContain('attempts=')
-      expectAttempts(result.output, 1)
+      expect(result.stderr.split('\n').filter(line => line.startsWith('CSCB-APT'))).toEqual([
+        expect.stringMatching(/^CSCB-APT result=exhausted reason=budget elapsed=\d+$/),
+      ])
+      expectAttempts(result.output, 1, mirrors.slice(0, 2))
+      expect(aptCalls().map(call => call.phase)).toEqual(['update'])
     } else {
       expect(result.code, result.output).toBe(0)
-      expectAttempts(result.output, 2)
+      expectAttempts(result.output, 2, mirrors.slice(0, 2))
       expect(updates).toHaveLength(2)
       expect(updates[1]!.at).toBeGreaterThan(beats.at(-1)!)
       expect(updates[1]!.livePids).not.toContain(grandchild.pid)
@@ -957,6 +964,10 @@ read() {
       else expect(result.output).toMatch(/phase=update result=failed exit=(124|137)\b/)
       expectPhaseArgv()
     }
+    expect(Number(readFileSync(join(scratch, 'clock-read-attempt'), 'utf8'))).toBeGreaterThan(2)
+    expect(result.stderr.match(/read: read error/g)).toHaveLength(2)
+    expect(result.output).not.toContain('clock-read-failed')
+    expect(result.output).not.toContain('attempts=')
   }, GROUP_CASE_BACKSTOP_MS)
 
   test('phase-stop-failed refuses the next mirror when group KILL cannot stop a live writer', async () => {
@@ -1023,19 +1034,70 @@ kill() {
     }))
   }
 
-  function failClockRead(source: 'uptime' | 'stat') {
+  function failClockRead(source: 'uptime' | 'stat', options: {
+    context?: 'cleanup' | 'live-phase'
+    stopCaller?: 'budget' | 'watch_phase' | 'run_phase' | 'cleanup'
+    afterKill?: boolean
+    signalOnLivePhase?: boolean
+    failures?: number
+  } = {}) {
     const hook = join(scratch, 'fail-clock-read.sh')
     const path = source === 'uptime' ? '/proc/uptime' : '/proc/self/stat'
     // Fail only the selected file when read puts it on fd 0. Ordinary reads
-    // (including os-release and pipeline output) keep their builtin behavior.
+    // (including os-release, pipeline output and parent group scans) stay real.
+    // A scratch counter survives the fresh clock subshells; function ancestry
+    // places the fault without depending on read counts elsewhere or timing.
     writeFileSync(hook, `
 read() {
-  if [[ /proc/self/fd/0 -ef ${path} ]]; then
-    builtin printf attempted > "$APT_TEST_DIR/clock-read-attempt"
-    builtin printf 'read: read error: 0: Input/output error\\n' >&2
-    return 1
+  if [[ $BASHPID != $$ && /proc/self/fd/0 -ef ${path} ]]; then
+    local context=${options.context ?? 'any'} target=${options.stopCaller ?? 'any'} count=0 frame previous= stop_caller= cleaning=0
+    # IFS is empty for the product's stat read, so inspect array elements,
+    # not FUNCNAME[*] (which would concatenate names without separators).
+    for frame in "\${FUNCNAME[@]}"; do
+      if [[ $previous == stop_phase && -z $stop_caller ]]; then stop_caller=$frame; fi
+      if [[ $frame == cleanup ]]; then cleaning=1; fi
+      previous=$frame
+    done
+    # The existing heartbeat fixture proves a live descendant is ready before
+    # this child-only boundary hook asks the helper to take its real TERM trap.
+    if ((${options.signalOnLivePhase ? 1 : 0})) && [[ -n \${phase_pid-} && -e "$APT_TEST_DIR/grandchild-ready" && ! -e "$APT_TEST_DIR/signal-requested" ]]; then
+      builtin printf requested > "$APT_TEST_DIR/signal-requested"
+      builtin kill -TERM "$$"
+    fi
+    case $context in
+      cleanup) ((cleaning)) || { builtin read "$@"; return $?; } ;;
+      live-phase) [[ -n \${phase_pid-} ]] || { builtin read "$@"; return $?; } ;;
+    esac
+    [[ $target == any || $stop_caller == "$target" ]] || { builtin read "$@"; return $?; }
+    if ((${options.afterKill ? 1 : 0})) && [[ ! -e "$APT_TEST_DIR/group-killed" ]]; then
+      builtin read "$@"; return $?
+    fi
+    if [[ -e "$APT_TEST_DIR/clock-read-attempt" ]]; then
+      builtin read -r count < "$APT_TEST_DIR/clock-read-attempt"
+    fi
+    count=$((count + 1))
+    builtin printf '%s\\n' "$count" > "$APT_TEST_DIR/clock-read-attempt"
+    if ((count <= ${options.failures ?? 2147483647})); then
+      builtin printf 'read: read error: 0: Input/output error\\n' >&2
+      return 1
+    fi
   fi
   builtin read "$@"
+}
+kill() {
+  # Observe cleanup's signal attempt before the runner's independent teardown.
+  # Forward it unchanged; a recorded KILL is not proof of verified exit.
+  if [[ $BASHPID == $$ && $# == 3 && $1 == -KILL && $2 == -- ]]; then
+    builtin printf '%s\\n' "$3" > "$APT_TEST_DIR/group-killed"
+    local frame
+    for frame in "\${FUNCNAME[@]}"; do
+      if [[ $frame == cleanup ]]; then
+        builtin printf '%s %s %s\\n' "$1" "$2" "$3" >> "$APT_TEST_DIR/cleanup-group-kills"
+        break
+      fi
+    done
+  fi
+  builtin kill "$@"
 }
 `)
     return { BASH_ENV: hook, CSCB_APT_MIRRORS: mirrors[0]! }
@@ -1065,7 +1127,76 @@ read() {
     expect(result.output).toContain('CSCB-APT result=invalid reason=clock-read-failed\n')
     expect(calls()).toEqual([])
     expect(rootSnapshot()).toEqual(before)
+    expect(readFileSync(join(scratch, 'clock-read-attempt'), 'utf8')).toBe('1\n')
+    expect(result.stderr.split('\n').filter(line => line.startsWith('CSCB-APT'))).toEqual([
+      'CSCB-APT clock-read-failed step=stat-read status=11 attempts=1',
+      'CSCB-APT result=invalid reason=clock-read-failed',
+    ])
   }, CLOCK_CASE_BACKSTOP_MS)
+
+  test('residual-descendant stop recovers from two failed post-KILL clock reads', async () => {
+    // The existing activity can exit immediately while its stubborn heartbeat
+    // remains in the group, driving run_phase's direct residual cleanup.
+    const result = await timed({ update: [{ durationMs: 0, stubbornGrandchild: true }] }, {
+      backstopMs: GROUP_CHILD_BACKSTOP_MS,
+      env: failClockRead('stat', { stopCaller: 'run_phase', afterKill: true, failures: 2 }),
+    })
+    expectPlainInstall(result)
+    expect(completedActivities()).toContain(aptCalls()[0]!.pid)
+    expect(Number(readFileSync(join(scratch, 'clock-read-attempt'), 'utf8'))).toBeGreaterThan(2)
+    expect(result.stderr.match(/read: read error/g)).toHaveLength(2)
+    expect(result.output).not.toMatch(/result=(stalled|failed)/)
+    const grandchild: OwnedProcess = JSON.parse(readFileSync(join(scratch, 'grandchild-ready'), 'utf8'))
+    const configure = calls().find(call => call.kind === 'dpkg')!
+    expect(configure.livePids).not.toContain(grandchild.pid)
+    expect(result.liveAtExit).toEqual([])
+  }, GROUP_CASE_BACKSTOP_MS)
+
+  test('signal-exit cleanup stop recovers from two failed post-KILL clock reads', async () => {
+    const result = await timed({ update: [{ durationMs: 20000, stubbornGrandchild: true }] }, {
+      backstopMs: GROUP_CHILD_BACKSTOP_MS,
+      env: { ...failClockRead('stat', { stopCaller: 'cleanup', afterKill: true, signalOnLivePhase: true, failures: 2 }), CSCB_APT_STALL_SECONDS: '10' },
+    })
+    expect(result.code, result.output).toBe(143)
+    expect(existsSync(join(scratch, 'signal-requested'))).toBe(true)
+    expect(Number(readFileSync(join(scratch, 'clock-read-attempt'), 'utf8'))).toBeGreaterThan(2)
+    expect(result.stderr.match(/read: read error/g)).toHaveLength(2)
+    expect(result.output).not.toContain('clock-read-failed')
+    expect(result.output).not.toMatch(/result=(success|exhausted)/)
+    expect(aptCalls().map(call => call.phase)).toEqual(['update'])
+    expect(result.liveAtExit).toEqual([])
+  }, GROUP_CASE_BACKSTOP_MS)
+
+  test.each(['success', 'exhaustion', 'budget'] as const)('cleanup preserves finished %s when clock reads would fail persistently', async outcome => {
+    const result = await timed(outcome === 'success' ? {} : { update: outcome === 'budget' ? [{ durationMs: 3200, bytes: 8192 }] : [100] }, {
+      env: { ...failClockRead('stat', { context: 'cleanup' }), ...(outcome === 'budget' ? { CSCB_APT_TOTAL_SECONDS: '1', CSCB_APT_STALL_SECONDS: '10' } : {}) },
+    })
+    expect(result.code, result.output).toBe(outcome === 'success' ? 0 : 1)
+    if (outcome === 'success') expectPlainInstall(result)
+    else if (outcome === 'exhaustion') expect(result.stderr).toBe('CSCB-APT result=exhausted attempts=1\n')
+    else expect(result.stderr).toMatch(/^CSCB-APT result=exhausted reason=budget elapsed=\d+\n$/)
+    expect(result.output).not.toContain('result=invalid')
+    expect(existsSync(join(scratch, 'clock-read-attempt'))).toBe(false)
+    expectAttempts(result.output, 1, mirrors.slice(0, 1))
+    expect(result.liveAtExit).toEqual([])
+  })
+
+  test('persistent live-phase clock failure refuses once and preserves that status through cleanup', async () => {
+    const result = await timed({ update: [{ durationMs: 20000, stubbornGrandchild: true }] }, {
+      env: { ...failClockRead('stat', { context: 'live-phase' }), CSCB_APT_STALL_SECONDS: '10' },
+    })
+    expect(result.code, result.output).toBe(2)
+    expect(result.stderr.split('\n').filter(line => line.startsWith('CSCB-APT result='))).toEqual([
+      'CSCB-APT result=invalid reason=clock-read-failed',
+    ])
+    expect(result.stderr).toContain('CSCB-APT clock-read-failed step=stat-read status=11 attempts=4\n')
+    expect(Number(readFileSync(join(scratch, 'clock-read-attempt'), 'utf8'))).toBe(8)
+    expect(aptCalls().map(call => call.phase)).toEqual(['update'])
+    const kills = join(scratch, 'cleanup-group-kills')
+    expect(existsSync(kills) ? readFileSync(kills, 'utf8') : '').toBe(`-KILL -- -${aptCalls()[0]!.pgid}\n`)
+    expect(result.output).not.toContain('result=exhausted')
+    expect(result.output).not.toContain('result=success')
+  })
 
   test.each(['closed', 'unreadable', 'null'] as const)('plain install succeeds with %s stdin', stdinMode => {
     const result = run({}, { stdinMode, env: { CSCB_APT_MIRRORS: mirrors[0]! } })
