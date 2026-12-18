@@ -927,11 +927,15 @@ read() {
     expect(result.stderr).toMatch(/^CSCB-APT result=exhausted attempts=2\n$/)
   })
 
-  test.each(['stall', 'budget', 'cap'] as const)('%s kills a TERM-ignoring group before any next mirror starts', async reason => {
+  test.each(['stall', 'budget', 'cap'] as const)('%s kills a TERM-ignoring group before any next mirror starts (stop recovers from two failed post-KILL clock reads)', async reason => {
     const result = await timed({ update: [{ durationMs: 20000, stubbornGrandchild: true }, 0] }, {
       backstopMs: GROUP_CHILD_BACKSTOP_MS,
-      env: reason === 'budget' ? { CSCB_APT_TOTAL_SECONDS: '1', CSCB_APT_STALL_SECONDS: '10' }
-        : reason === 'cap' ? { CSCB_APT_UPDATE_SECONDS: '1', CSCB_APT_STALL_SECONDS: '10' } : {},
+      env: {
+        ...failClockRead('stat', { stopCaller: reason === 'budget' ? 'budget' : 'watch_phase', afterKill: true, failures: 2 }),
+        CSCB_APT_MIRRORS: mirrors.slice(0, 2).join(' '),
+        ...(reason === 'budget' ? { CSCB_APT_TOTAL_SECONDS: '1', CSCB_APT_STALL_SECONDS: '10' }
+          : reason === 'cap' ? { CSCB_APT_UPDATE_SECONDS: '1', CSCB_APT_STALL_SECONDS: '10' } : {}),
+      },
     })
     expect(existsSync(join(scratch, 'grandchild-ready')), result.output).toBe(true)
     const grandchild: OwnedProcess = JSON.parse(readFileSync(join(scratch, 'grandchild-ready'), 'utf8'))
@@ -945,12 +949,14 @@ read() {
     expect(beats.at(-1)! - updates[0]!.at).toBeGreaterThanOrEqual(5000)
     if (reason === 'budget') {
       expect(result.code, result.output).toBe(1)
-      expect(result.stderr).toMatch(/result=exhausted reason=budget elapsed=/)
-      expect(result.output).not.toContain('attempts=')
-      expectAttempts(result.output, 1)
+      expect(result.stderr.split('\n').filter(line => line.startsWith('CSCB-APT'))).toEqual([
+        expect.stringMatching(/^CSCB-APT result=exhausted reason=budget elapsed=\d+$/),
+      ])
+      expectAttempts(result.output, 1, mirrors.slice(0, 2))
+      expect(aptCalls().map(call => call.phase)).toEqual(['update'])
     } else {
       expect(result.code, result.output).toBe(0)
-      expectAttempts(result.output, 2)
+      expectAttempts(result.output, 2, mirrors.slice(0, 2))
       expect(updates).toHaveLength(2)
       expect(updates[1]!.at).toBeGreaterThan(beats.at(-1)!)
       expect(updates[1]!.livePids).not.toContain(grandchild.pid)
@@ -958,6 +964,10 @@ read() {
       else expect(result.output).toMatch(/phase=update result=failed exit=(124|137)\b/)
       expectPhaseArgv()
     }
+    expect(Number(readFileSync(join(scratch, 'clock-read-attempt'), 'utf8'))).toBeGreaterThan(2)
+    expect(result.stderr.match(/read: read error/g)).toHaveLength(2)
+    expect(result.output).not.toContain('clock-read-failed')
+    expect(result.output).not.toContain('attempts=')
   }, GROUP_CASE_BACKSTOP_MS)
 
   test('phase-stop-failed refuses the next mirror when group KILL cannot stop a live writer', async () => {
@@ -1024,7 +1034,13 @@ kill() {
     }))
   }
 
-  function failClockRead(source: 'uptime' | 'stat', options: { context?: 'budget-stop' | 'cleanup' | 'live-phase'; failures?: number } = {}) {
+  function failClockRead(source: 'uptime' | 'stat', options: {
+    context?: 'cleanup' | 'live-phase'
+    stopCaller?: 'budget' | 'watch_phase' | 'run_phase' | 'cleanup'
+    afterKill?: boolean
+    signalOnLivePhase?: boolean
+    failures?: number
+  } = {}) {
     const hook = join(scratch, 'fail-clock-read.sh')
     const path = source === 'uptime' ? '/proc/uptime' : '/proc/self/stat'
     // Fail only the selected file when read puts it on fd 0. Ordinary reads
@@ -1034,17 +1050,28 @@ kill() {
     writeFileSync(hook, `
 read() {
   if [[ $BASHPID != $$ && /proc/self/fd/0 -ef ${path} ]]; then
-    local context=${options.context ?? 'any'} count=0 frame stopping=0 budgeting=0 cleaning=0
+    local context=${options.context ?? 'any'} target=${options.stopCaller ?? 'any'} count=0 frame previous= stop_caller= cleaning=0
     # IFS is empty for the product's stat read, so inspect array elements,
     # not FUNCNAME[*] (which would concatenate names without separators).
     for frame in "\${FUNCNAME[@]}"; do
-      case $frame in stop_phase) stopping=1 ;; budget) budgeting=1 ;; cleanup) cleaning=1 ;; esac
+      if [[ $previous == stop_phase && -z $stop_caller ]]; then stop_caller=$frame; fi
+      if [[ $frame == cleanup ]]; then cleaning=1; fi
+      previous=$frame
     done
+    # The existing heartbeat fixture proves a live descendant is ready before
+    # this child-only boundary hook asks the helper to take its real TERM trap.
+    if ((${options.signalOnLivePhase ? 1 : 0})) && [[ -n \${phase_pid-} && -e "$APT_TEST_DIR/grandchild-ready" && ! -e "$APT_TEST_DIR/signal-requested" ]]; then
+      builtin printf requested > "$APT_TEST_DIR/signal-requested"
+      builtin kill -TERM "$$"
+    fi
     case $context in
-      budget-stop) ((stopping && budgeting)) || { builtin read "$@"; return $?; } ;;
       cleanup) ((cleaning)) || { builtin read "$@"; return $?; } ;;
       live-phase) [[ -n \${phase_pid-} ]] || { builtin read "$@"; return $?; } ;;
     esac
+    [[ $target == any || $stop_caller == "$target" ]] || { builtin read "$@"; return $?; }
+    if ((${options.afterKill ? 1 : 0})) && [[ ! -e "$APT_TEST_DIR/group-killed" ]]; then
+      builtin read "$@"; return $?
+    fi
     if [[ -e "$APT_TEST_DIR/clock-read-attempt" ]]; then
       builtin read -r count < "$APT_TEST_DIR/clock-read-attempt"
     fi
@@ -1061,6 +1088,7 @@ kill() {
   # Observe cleanup's signal attempt before the runner's independent teardown.
   # Forward it unchanged; a recorded KILL is not proof of verified exit.
   if [[ $BASHPID == $$ && $# == 3 && $1 == -KILL && $2 == -- ]]; then
+    builtin printf '%s\\n' "$3" > "$APT_TEST_DIR/group-killed"
     local frame
     for frame in "\${FUNCNAME[@]}"; do
       if [[ $frame == cleanup ]]; then
@@ -1106,26 +1134,36 @@ kill() {
     ])
   }, CLOCK_CASE_BACKSTOP_MS)
 
-  test('budget stop recovers from two failed clock reads before stopping the group', async () => {
-    const result = await timed({ update: [{ durationMs: 20000, stubbornGrandchild: true }, 0] }, {
+  test('residual-descendant stop recovers from two failed post-KILL clock reads', async () => {
+    // The existing activity can exit immediately while its stubborn heartbeat
+    // remains in the group, driving run_phase's direct residual cleanup.
+    const result = await timed({ update: [{ durationMs: 0, stubbornGrandchild: true }] }, {
       backstopMs: GROUP_CHILD_BACKSTOP_MS,
-      env: { ...failClockRead('stat', { context: 'budget-stop', failures: 2 }), CSCB_APT_TOTAL_SECONDS: '1', CSCB_APT_STALL_SECONDS: '10' },
+      env: failClockRead('stat', { stopCaller: 'run_phase', afterKill: true, failures: 2 }),
     })
-    expect(result.code, result.output).toBe(1)
-    expect(result.stderr.split('\n').filter(line => line.startsWith('CSCB-APT'))).toEqual([
-      expect.stringMatching(/^CSCB-APT result=exhausted reason=budget elapsed=\d+$/),
-    ])
+    expectPlainInstall(result)
+    expect(completedActivities()).toContain(aptCalls()[0]!.pid)
+    expect(Number(readFileSync(join(scratch, 'clock-read-attempt'), 'utf8'))).toBeGreaterThan(2)
+    expect(result.stderr.match(/read: read error/g)).toHaveLength(2)
+    expect(result.output).not.toMatch(/result=(stalled|failed)/)
+    const grandchild: OwnedProcess = JSON.parse(readFileSync(join(scratch, 'grandchild-ready'), 'utf8'))
+    const configure = calls().find(call => call.kind === 'dpkg')!
+    expect(configure.livePids).not.toContain(grandchild.pid)
+    expect(result.liveAtExit).toEqual([])
+  }, GROUP_CASE_BACKSTOP_MS)
+
+  test('signal-exit cleanup stop recovers from two failed post-KILL clock reads', async () => {
+    const result = await timed({ update: [{ durationMs: 20000, stubbornGrandchild: true }] }, {
+      backstopMs: GROUP_CHILD_BACKSTOP_MS,
+      env: { ...failClockRead('stat', { stopCaller: 'cleanup', afterKill: true, signalOnLivePhase: true, failures: 2 }), CSCB_APT_STALL_SECONDS: '10' },
+    })
+    expect(result.code, result.output).toBe(143)
+    expect(existsSync(join(scratch, 'signal-requested'))).toBe(true)
     expect(Number(readFileSync(join(scratch, 'clock-read-attempt'), 'utf8'))).toBeGreaterThan(2)
     expect(result.stderr.match(/read: read error/g)).toHaveLength(2)
     expect(result.output).not.toContain('clock-read-failed')
-    expect(result.output).not.toContain('attempts=')
-    expectAttempts(result.output, 1, mirrors.slice(0, 1))
+    expect(result.output).not.toMatch(/result=(success|exhausted)/)
     expect(aptCalls().map(call => call.phase)).toEqual(['update'])
-    const grandchild: OwnedProcess = JSON.parse(readFileSync(join(scratch, 'grandchild-ready'), 'utf8'))
-    const update = aptCalls()[0]!
-    expect(grandchild.pgid).toBe(update.pgid)
-    const beats = readFileSync(join(scratch, 'heartbeat'), 'utf8').trim().split('\n').map(Number)
-    expect(beats.at(-1)! - update.at).toBeGreaterThanOrEqual(5000)
     expect(result.liveAtExit).toEqual([])
   }, GROUP_CASE_BACKSTOP_MS)
 
