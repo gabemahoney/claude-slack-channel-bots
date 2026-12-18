@@ -4,33 +4,67 @@
 # Network phases rotate on failure or <256 KiB growth over a 30s window.
 # Download packages separately from local dpkg/install work (240s per phase).
 # Each invocation has a 540s total ceiling, plus at most 5s to kill its group.
-# Allow 1s after KILL to verify exit: two invocations + the measured 572s
-# whole-build allowance take <=1664s, below 1800s. Override bounds for probes.
+# Allow 1s after KILL to verify exit and reserve 1s for boundary clock retries:
+# two invocations + the measured 572s whole-build allowance take <=1666s,
+# below 1800s. Override bounds for probes.
 set -euo pipefail
 
-invalid() { printf 'CSCB-APT result=invalid reason=%s\n' "$1" >&2; exit 2; }
+invalid() {
+    # EXIT cleanup cannot replace an outcome or emit another terminal result.
+    [[ ! -v cleanup_status ]] || exit "$cleanup_status"
+    printf 'CSCB-APT result=invalid reason=%s\n' "$1" >&2
+    exit 2
+}
 trap 'invalid local-setup-failed' ERR
+
+clock_failure() {
+    printf 'CSCB-APT clock-read-failed step=%s status=%s attempts=%s\n' "$1" "$2" "$3" >&2
+    # Cleanup must still signal the group when its clock is unusable.
+    [[ ! -v cleanup_status ]] || return 1
+    invalid clock-read-failed
+}
 
 # Use a fresh subshell's kernel procfs start time as a monotonic clock:
 # /proc/uptime can be virtualized and unreadable in build containers.
-clk_tck=$(getconf CLK_TCK) || invalid clock-read-failed
-[[ $clk_tck =~ ^[1-9][0-9]*$ && ${#clk_tck} -le 19 ]] || invalid clock-read-failed
-[[ ${#clk_tck} -lt 19 || $clk_tck < 9223372036854775808 ]] || invalid clock-read-failed
+clk_tck=$(getconf CLK_TCK) || clock_failure getconf-clk-tck "$?" 1
+[[ $clk_tck =~ ^[1-9][0-9]*$ && ${#clk_tck} -le 19 ]] || clock_failure clk-tck-format 1 1
+[[ ${#clk_tck} -lt 19 || $clk_tck < 9223372036854775808 ]] || clock_failure clk-tck-overflow 1 1
 clock() {
-    now=$(
-        IFS= read -r stat < /proc/self/stat || exit 1
-        [[ $stat == *') '* ]] || exit 1
-        # comm can contain spaces and parentheses; field 3 follows its last ).
-        stat=${stat##*) }
-        read -r -a fields <<< "$stat" || exit 1
-        ticks=${fields[19]-}
-        [[ $ticks =~ ^(0|[1-9][0-9]*)$ && ${#ticks} -le 17 ]] || exit 1
-        # Refuse overflow before converting field 22's clock ticks to 1/100 s.
-        ((ticks <= 92233720368547758)) || exit 1
-        printf '%s\n' "$((ticks * 100 / clk_tck))"
-    ) || invalid clock-read-failed
+    local tries=${1-4} attempt rc step
+    # A healthy sample never sleeps. Retries consume the original deadlines;
+    # 150ms total requested delay lets a brief read/reap failure settle.
+    local -a pauses=(0.01 0.04 0.1)
+    for ((attempt = 1; attempt <= tries; attempt++)); do
+        if now=$(
+            IFS= read -r stat < /proc/self/stat || exit 11
+            [[ $stat == *') '* ]] || exit 12
+            # comm can contain spaces and parentheses; field 3 follows its last ).
+            stat=${stat##*) }
+            read -r -a fields <<< "$stat" || exit 13
+            ticks=${fields[19]-}
+            [[ $ticks =~ ^(0|[1-9][0-9]*)$ && ${#ticks} -le 17 ]] || exit 14
+            # Refuse overflow before converting field 22's ticks to 1/100 s.
+            ((ticks <= 92233720368547758)) || exit 15
+            printf '%s\n' "$((ticks * 100 / clk_tck))" || exit 16
+        ); then
+            return 0
+        else
+            rc=$?
+        fi
+        case $rc in
+            11) step=stat-read ;; 12) step=stat-delimiter ;;
+            13) step=stat-fields ;; 14) step=stat-ticks ;;
+            15) step=stat-overflow ;; 16) step=clock-output ;;
+            *) step=command-substitution ;;
+        esac
+        if ((attempt < tries)); then
+            sleep "${pauses[attempt - 1]}" || { clock_failure retry-sleep "$?" "$attempt"; return 1; }
+        fi
+    done
+    clock_failure "$step" "$rc" "$tries"
 }
-clock
+# Startup refuses immediately, before any command or scratch-root mutation.
+clock 1
 started=$now
 
 mirrors=${CSCB_APT_MIRRORS-'http://mirrors.mit.edu/ubuntu http://mirrors.edge.kernel.org/ubuntu http://archive.ubuntu.com/ubuntu'}
@@ -140,22 +174,22 @@ stop_phase() {
     if [[ -n $phase_pid ]]; then
         # timeout already sends TERM at its deadline. A second TERM can make
         # GNU timeout escalate immediately instead of allowing its 5s grace.
-        clock
+        clock || return 1
         if ((now < phase_deadline)); then
             kill -TERM -- "-$phase_pid" 2>/dev/null || :
         fi
         while kill -0 -- "-$phase_pid" 2>/dev/null; do
-            clock
+            clock || return 1
             ((now < until)) || break
             sleep 0.05
         done
         kill -KILL -- "-$phase_pid" 2>/dev/null || :
         # Signal delivery precedes process exit. Wait for live writers to stop
         # before reporting completion or giving the next mirror their files.
-        clock
+        clock || return 1
         local reaped_by=$((now + 100))
         while kill -0 -- "-$phase_pid" 2>/dev/null && group_running; do
-            clock
+            clock || return 1
             if ((now >= reaped_by)); then
                 trap - EXIT
                 invalid phase-stop-failed
@@ -167,8 +201,21 @@ stop_phase() {
     fi
 }
 cleanup() {
-    clock
-    stop_phase "$((now + 500))"
+    local cleanup_status=$?
+    trap - EXIT ERR
+    cancel_tick
+    # Normal terminal paths already verified and cleared the phase. A broken
+    # clock after that must not replace success/exhaustion with a refusal.
+    if [[ -n $phase_pid ]]; then
+        if clock && stop_phase "$((now + 500))"; then
+            :
+        else
+            # No stale-time arithmetic or unbounded wait after clock refusal.
+            # Signal the whole group; GNU timeout also retains its -k backstop.
+            kill -KILL -- "-$phase_pid" 2>/dev/null || :
+        fi
+    fi
+    exit "$cleanup_status"
 }
 trap cleanup EXIT
 trap 'exit 130' INT

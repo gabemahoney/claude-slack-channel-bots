@@ -176,15 +176,26 @@ The monotonic clock samples a freshly forked subshell's start time from
 `/proc/self/stat` field 22, converting ticks to centiseconds with
 `getconf CLK_TCK`. It reads neither `/proc/uptime` nor inherited stdin.
 
+Startup takes one sample and refuses immediately on failure, before changing
+sources or running a phase. Later samples try at most four times, pausing
+0.01, 0.04 and 0.1 s between failures (0.15 s total requested delay per sample).
+A recovered sample emits no extra diagnostic and never resets a deadline.
+
 The total budget starts at helper entry and never resets between
 phases or mirrors. Budget expiry takes precedence over phase failure, cap
 or stall and starts no further phase or mirror. Each invocation has a 540 s
 ceiling plus at most 5 s termination grace and 1 s exit verification.
 
+Retries consume those same deadlines; reserve another 1 s for samples at
+their boundaries, including the post-KILL sample that starts verification
+and a final budget check. The retry delays in those four boundary samples
+total at most 0.6 s; the 1 s reserve rounds up that allowance. These are
+requested-delay allowances, not bounds on OS scheduling or filesystem I/O.
+
 Every current kit calls the helper at most twice. Successful builds since
 2026-12-14T20:20Z took at most 572 s in total, apt included; using that whole
 build as a conservative allowance for other work gives
-`2 × (540 + 5 + 1) + 572 = 1664 s`, **136 s below the 1800 s build cap**.
+`2 × (540 + 5 + 1 + 1) + 572 = 1666 s`, **134 s below the 1800 s build cap**.
 
 Overrides change this allocation. The scheduler's per-job image cleanup
 usually removes the apt layer, so this budget assumes no cache reuse.
@@ -222,6 +233,7 @@ CSCB-APT attempt=N phase=P result=stalled bytes_window=B seconds=S
 CSCB-APT attempt=N mirror=M result=success
 CSCB-APT result=exhausted attempts=N
 CSCB-APT result=exhausted reason=budget elapsed=E
+CSCB-APT clock-read-failed step=STEP status=RC attempts=N
 CSCB-APT result=invalid reason=CAUSE
 ```
 
@@ -229,11 +241,40 @@ Success exits 0; exhaustion or budget expiry exits 1. A stall emits no
 duplicate failed record; budget expiry emits no `attempts=` terminal record.
 `elapsed` is integer seconds at expiry observation, before group cleanup.
 
+A finished result keeps its exit status through EXIT cleanup, which needs no
+clock once its phase has stopped.
+
+An unfinished phase's cleanup retries its
+clock too; if that still fails, it sends group KILL without another wait or
+terminal result. Its fixed step diagnostic remains on stderr, the original
+exit status is kept, and no next mirror starts. GNU timeout's original
+deadline and `-k 5s` escalation remain an independent termination backstop
+while that supervisor is alive; this clockless fallback does not verify exit.
+
 Invalid arguments/configuration or local setup exits 2. Supervisor refusal
 causes are `clock-read-failed` (a failed or invalid clock stat read or
 `getconf CLK_TCK` result), `progress-read-failed` (byte sampling) and
 `phase-stop-failed` (group-exit verification); fix that environment failure
 before retrying. A live group surviving verification refuses the next mirror.
+
+Clock refusal adds the `clock-read-failed step=...` stderr line before the
+unchanged invalid result. `status` is the child's step code (11 through 16
+for `stat-read` through `clock-output`), the observed command/substitution
+status, or 1 for invalid clock-rate values. `attempts` is the number of
+samples tried (one at startup, at most four later).
+
+The closed step names are `getconf-clk-tck`, `clk-tck-format`,
+`clk-tck-overflow`, `stat-read`, `stat-delimiter`, `stat-fields`, `stat-ticks`,
+`stat-overflow`, `clock-output`, `command-substitution` and `retry-sleep`.
+
+The stat steps distinguish the read, comm delimiter, array parse, tick
+validation and conversion-overflow guard; `clock-output` is the numeric
+output step. An unrecognized substitution status is `command-substitution`,
+without attributing it to a particular child step.
+
+`retry-sleep` names a
+failed pause and reports the number of samples already attempted. Cleanup
+can add its own step diagnostic, but never a second terminal result.
 
 See [the opt-in live fixture](../tests/README.md#live-apt-fail-over-probe)
 for runtime evidence and its limits.
