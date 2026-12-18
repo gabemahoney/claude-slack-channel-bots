@@ -120,12 +120,18 @@ export async function readCollabEvidence(output: string, plan: Plan, modules: Mo
     const jobs = CODEX_GATE_SCRIPTS.map(script => plan.jobs.find(j => j.executor === 'collab1' && !j.codex && j.scripts[1] === script))
     if (!lane.ok) throw new Error('collab1 lane results malformed')
     const r = lane.value
-    const scripts = modules.ci.sortCanonical([...new Set(jobs.flatMap(j => j?.scripts ?? []))])
+    const shardIds = new Set(r.shards.map(s => s.shard))
     if (r.codexModel !== CODEX_MODEL || r.failures.length || r.cleanupFailures.length || r.skippedChecks.length || r.invocation.faults.length || !r.invocation.selective
       || JSON.stringify(r.invocation.args) !== JSON.stringify(CODEX_CI_ARGS)
-      || jobs.some(j => !j) || JSON.stringify(r.scripts.map(s => s.script)) !== JSON.stringify(scripts) || r.scripts.some(s => s.result !== 'pass')
+      || jobs.some(j => !j) || r.scripts.some(s => s.result !== 'pass' || !shardIds.has(s.shard))
       || r.shardCount.requested !== 2 || r.shardCount.effective !== 2 || r.shardCount.admitted !== 2 || r.shardCount.started !== 2
-      || r.shards.length !== 2 || new Set(r.shards.map(s => s.shard)).size !== 2
+      || r.shards.length !== 2 || shardIds.size !== 2
+      // Each shard runs its own test-1 before its assigned Codex test.
+      || r.scripts.length !== r.shards.reduce((total, shard) => total + shard.assigned.length, 0)
+      || r.shards.some(shard => {
+        const scripts = r.scripts.filter(row => row.shard === shard.shard).map(row => row.script)
+        return JSON.stringify(scripts) !== JSON.stringify(shard.assigned)
+      })
       || jobs.some(job => {
         const shards = r.shards.filter(s => JSON.stringify(s.assigned) === JSON.stringify(job!.scripts))
         return shards.length !== 1 || !shards[0]!.endedNormally || r.scripts.find(s => s.script === job!.scripts[1])?.shard !== shards[0]!.shard

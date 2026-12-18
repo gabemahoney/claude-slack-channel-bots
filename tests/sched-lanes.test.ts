@@ -1651,12 +1651,12 @@ function laneFrom(root: string) { return JSON.parse(readFileSync(join(root, 'col
 function collabFixture(root: string, p: Plan, codexVersion: string = codex.CODEX_VERSION) {
     const base = join(root, 'collab1'), files = join(base, 'evidence')
     mkdirSync(join(files, 'lane'), { recursive: true }); mkdirSync(join(files, 'heavy'))
-    const laneJobs = ['test-41', 'test-78'].map(key => p.jobs.find(j => j.key === key)!)
+    // ci-run's fr20 lane assigns the longer bot gate to shard 1.
+    const laneJobs = ['test-78', 'test-41'].map(key => p.jobs.find(j => j.key === key)!)
     const line = 'SELECTIVE (test-1 test-41 test-78): PASS'
-    const scripts = ci.sortCanonical([...new Set(laneJobs.flatMap(job => job.scripts))])
     const lane = makeResults({ runId: '20261206t000000z-unit0001', pid: 1234, codexModel: CODEX_MODEL,
       invocation: { args: CODEX_CI_ARGS, selective: true, faults: [] }, verdict: line,
-      scripts: scripts.map(script => ({ script, shard: script === 'test-78-fmk-real-codex-bot.sh' ? 2 : 1, result: 'pass', seconds: 1, failLine: null })),
+      scripts: laneJobs.flatMap((job, i) => job.scripts.map(script => ({ script, shard: i + 1, result: 'pass' as const, seconds: 1, failLine: null }))),
       shardCount: { requested: 2, effective: 2, admitted: 2, started: 2, reasons: [] },
       shards: laneJobs.map((job, i) => ({ shard: i + 1, assigned: job.scripts, expectedSeconds: job.expectedSeconds, limitMinutes: job.timeoutMinutes,
         endedNormally: true, end: 'normal', seconds: 2, anonPeak: { bytes: 1, pageCacheBytes: 0, mark: null }, peakPids: 1,
@@ -1664,8 +1664,10 @@ function collabFixture(root: string, p: Plan, codexVersion: string = codex.CODEX
         packageSha256: 'b'.repeat(64), dependencyFingerprint: 'c'.repeat(64), imageId: 'sha256:' + 'd'.repeat(64), inspection: null, inspectionError: null })) })
     writeFileSync(join(files, 'lane/results.json'), ci.serializeResults(lane))
     writeFileSync(join(files, 'lane/verdict.txt'), line + '\n')
-    mkdirSync(join(files, 'lane/shard-2'))
-    writeFileSync(join(files, 'lane/shard-2/test-78-fmk-real-codex-bot.sh.log'), `recorded: codex-bot native=${codexVersion} model=${CODEX_MODEL}\n`)
+    const bot = lane.scripts.find(row => row.script === 'test-78-fmk-real-codex-bot.sh')!
+    const botDirectory = join(files, 'lane', `${ci.SHARD_DIR_PREFIX}${bot.shard}`)
+    mkdirSync(botDirectory)
+    writeFileSync(ci.shardScriptLogPath(botDirectory, bot.script), `recorded: codex-bot native=${codexVersion} model=${CODEX_MODEL}\n`)
     const rows = p.jobs.find(j => j.codex)!.codex!.invocations.map(i => ({ agent: 'codex', completed: true, script: i.script, trial: i.trial, version: codexVersion,
       model: CODEX_MODEL, exit: 0, reported: true, duplicates: 0, tokens: { input: 1, output: 1, cache_read: 0, cache_creation: 0 } }))
     writeFileSync(join(files, 'heavy/job-codex.json'), JSON.stringify({ selection: 'codex-only', codexModel: CODEX_MODEL, packageSha256: 'b'.repeat(64), results: rows }))
@@ -1677,7 +1679,7 @@ function collabFixture(root: string, p: Plan, codexVersion: string = codex.CODEX
 }
 
 describe('retained evidence adapters', () => {
-  test.each(['old-selection', 'missing', 'duplicate', 'extra', 'failed', 'notrun', 'malformed', 'wrong-shard', 'shared-shard', 'missing-bootstrap',
+  test.each(['old-selection', 'missing', 'duplicate', 'extra', 'deduplicated', 'reordered', 'unknown-shard', 'failed', 'notrun', 'malformed', 'wrong-shard', 'shared-shard', 'missing-bootstrap',
     'unfinished-shard', 'reduced-admission', 'cleanup', 'skipped', 'wrong-commit', 'wrong-model', 'wrong-version', 'old-verdict',
     'bot-version', 'bot-model', 'bot-identity-duplicate', 'bot-log-missing', 'json-verdict'] as const)
     ('keyless test-78 evidence rejects %s and fails the combined verdict', async damage => {
@@ -1690,10 +1692,16 @@ describe('retained evidence adapters', () => {
       if (damage === 'missing') changed.scripts.pop()
       if (damage === 'duplicate') changed.scripts.push({ ...newGate })
       if (damage === 'extra') changed.scripts.push({ ...newGate, script: 'test-999-fmk-extra.sh' })
+      if (damage === 'deduplicated') changed.scripts = ci.sortCanonical([...new Set(lane.scripts.map(row => row.script))])
+        .map(script => ({ ...lane.scripts.find(row => row.script === script)! }))
+      // Exchange gate rows across shards, leaving the same four rows but
+      // putting shard 2's gate before its own bootstrap.
+      if (damage === 'reordered') [changed.scripts[1], changed.scripts[3]] = [changed.scripts[3], changed.scripts[1]]
+      if (damage === 'unknown-shard') newGate.shard = 3
       if (damage === 'failed') newGate.result = 'fail'
       if (damage === 'notrun') newGate.result = 'notrun'
       if (damage === 'malformed') delete newGate.result
-      if (damage === 'wrong-shard') newGate.shard = 1
+      if (damage === 'wrong-shard') newGate.shard = 2
       if (damage === 'shared-shard') { changed.shards[0].assigned.push(gate.script); changed.shards.pop() }
       if (damage === 'missing-bootstrap') changed.shards[1].assigned.shift()
       if (damage === 'unfinished-shard') changed.shards[1].endedNormally = false
@@ -1707,7 +1715,7 @@ describe('retained evidence adapters', () => {
         heavy.results[0].version = '0.0.1'; writeFileSync(path, JSON.stringify(heavy))
       }
       if (damage === 'old-verdict') writeFileSync(join(fixture.files, 'lane/verdict.txt'), 'SELECTIVE (test-1 test-41): PASS\n')
-      const botLog = join(fixture.files, 'lane/shard-2/test-78-fmk-real-codex-bot.sh.log')
+      const botLog = ci.shardScriptLogPath(join(fixture.files, 'lane', `${ci.SHARD_DIR_PREFIX}${gate.shard}`), gate.script)
       if (damage === 'bot-version') writeFileSync(botLog, `recorded: codex-bot native=0.0.1 model=${CODEX_MODEL}\n`)
       if (damage === 'bot-model') writeFileSync(botLog, `recorded: codex-bot native=${codex.CODEX_VERSION} model=wrong\n`)
       if (damage === 'bot-identity-duplicate') writeFileSync(botLog, readFileSync(botLog, 'utf8').repeat(2))
@@ -1722,9 +1730,13 @@ describe('retained evidence adapters', () => {
       assertNoLeak({ collab, verdict, files: writtenFile(join(root, 'collab1')) })
     })
 
-  test('complete keyless two-gate evidence passes while heavy retains exactly 15 trials', async () => {
+  test('fr20-shaped two-shard evidence passes while heavy retains exactly 15 trials', async () => {
     const root = scratch(), p = plan()
     const fixture = collabFixture(root, p), collab = await readCollabEvidence(root, p, modules, repo)
+    expect(laneFrom(root).scripts.map(({ script, shard }) => [script, shard])).toEqual([
+      ['test-1-install-startup.sh', 1], ['test-78-fmk-real-codex-bot.sh', 1],
+      ['test-1-install-startup.sh', 2], ['test-41-fmk-real-codex.sh', 2],
+    ])
     expect(CODEX_CI_ARGS).toEqual(['--shards', '2', 'test-41-fmk-real-codex.sh', 'test-78-fmk-real-codex-bot.sh'])
     expect(collab.problems).toEqual([]); expect(collab.results).toHaveLength(15)
     expect(mergeVerdict(root, p, evidence(p, root), modules, collab, identity(p)).outcome).toBe('PASS')
