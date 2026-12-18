@@ -34,17 +34,19 @@
  *    made and nothing under that home is read beyond the probe's lstat,
  *    realpath and readlink of the paths the rules name (none at all for a
  *    home that is or lies lexically under the real home);
- * 2. makes a new, empty `mkdtempSync` HOME directly under the OS temp
+ * 2. checks `bunTestFloorRefusal(Bun.version)` before any setup; an
+ *    unsupported runtime writes one prerequisite line and exits 78;
+ * 3. makes a new, empty `mkdtempSync` HOME directly under the OS temp
  *    directory (`osTempDir()`), named with `PRELOAD_HOME_PREFIX`. It is never
  *    removed: Bun's test runner fires no `exit` or `beforeExit` listener, and
  *    a child may still be using it when the run ends, so each run leaves one
  *    such directory in the OS temp directory;
- * 3. takes the process's one fenced `TMUX_TMPDIR` directory from
+ * 4. takes the process's one fenced `TMUX_TMPDIR` directory from
  *    `childTmuxTmpDir()` (the inherited one when the run was started with a
  *    valid one, else a new `CHILD_TMUX_TMPDIR_PREFIX` directory directly under
  *    the OS temp directory; never removed, a child may still be running tmux).
  *    `hostSafeChildEnv` hands the same directory to every child;
- * 4. computes the redirected variables with the shared, side-effect-free
+ * 5. computes the redirected variables with the shared, side-effect-free
  *    `preloadRedirectedEnv(process.env, home, tmuxTmpDir)` (see its doc in
  *    `host-safe-env.ts`: `HOME`, the cleaned `PATH`, `TMUX_TMPDIR`,
  *    `SLACK_STATE_DIR` and `XDG_CONFIG_HOME` under the new HOME; `TMUX`,
@@ -60,7 +62,7 @@
  *    directory (a run started from a bot's session can inherit its
  *    persona's) that Claude Code, a hook or any code honouring it would read
  *    and write;
- * 5. runs the shared `preloadCheckFailures` on the result (the same check the
+ * 6. runs the shared `preloadCheckFailures` on the result (the same check the
  *    host-safety test runs on the live environment) and throws, failing the
  *    run before any test file loads, when it reports anything. The message
  *    names the failed checks (`PRELOAD_CHECK` labels) and HOME, and never
@@ -97,6 +99,7 @@ import {
   LIVE_LAUNCH_HOME_PROBE,
   PRELOAD_ENV_NAMES,
   PRELOAD_HOME_PREFIX,
+  bunTestFloorRefusal,
   childTmuxTmpDir,
   launchHomeRefusal,
   launchHomeRefusalMessage,
@@ -113,6 +116,12 @@ for (const launchHome of launchTimeHomes()) {
     process.stderr.write(`${launchHomeRefusalMessage(refusal, launchHome)}\n`)
     process.exit(LAUNCH_HOME_REFUSED_EXIT_CODE)
   }
+}
+
+const bunRefusal = bunTestFloorRefusal(Bun.version)
+if (bunRefusal !== null) {
+  process.stderr.write(`${bunRefusal}\n`)
+  process.exit(78)
 }
 
 const home = mkdtempSync(join(osTempDir(), PRELOAD_HOME_PREFIX))

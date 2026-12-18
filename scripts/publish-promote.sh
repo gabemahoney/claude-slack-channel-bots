@@ -479,9 +479,9 @@ cscb_shadow_report() {
     printf 'The resolved path is outside the canonical prefix but does not look like another bun global prefix (a symlink farm pointing into a repo checkout does this). Manual remediation (the LLM driving /publish promote MUST NOT execute these commands itself) — remove whatever owns the path above, then:\n'
   fi
   printf '    ln -sfn %s/bin/claude-slack-channel-bots %s\n' "${BUN_PREFIX}" "${on_path}"
-  printf 'On bun >= 1.1, run bun pm -g untrusted; only if untrusted lists claude-slack-channel-bots, run:\n'
+  printf 'CSCB requires Bun >=1.4.1; see README.md, Prerequisites. Run bun pm -g untrusted; only if untrusted lists claude-slack-channel-bots, run:\n'
   printf '    bun pm -g trust claude-slack-channel-bots\n'
-  printf 'The "0 scripts ran ... already trusted" exit 1 is harmless; on bun 1.0.x these subcommands report "unknown command". A trust refusal is never a rollback trigger. The files on disk are the only pass criterion: config.json in the state directory and ~/.claude/slack-mcp.json. If either is missing, run:\n'
+  printf 'Trust is optional. The "0 scripts ran ... already trusted" exit 1 is harmless. A trust refusal is never a rollback trigger. The files on disk are the only pass criterion: config.json in the state directory and ~/.claude/slack-mcp.json. If either is missing, run:\n'
   printf '%s\n' '    (cd "${BUN_INSTALL:-$HOME/.bun}/install/global/node_modules/claude-slack-channel-bots" && bun run postinstall)'
   printf 'Then re-check both files.\n'
   printf '    command -v claude-slack-channel-bots   # must now resolve under %s/\n' "${GLOBAL_DIR}"
@@ -668,7 +668,7 @@ if [ "${SR74B_TRUSTED}" != "1" ]; then
   # $HOME subshell for the same reason every other `bun -g` site has one:
   # bun must not resolve the repo's package.json during a global operation.
   (cd "$HOME" && bun pm -g trust claude-slack-channel-bots) || \
-    echo "SR-7.4b (postinstall trust): trust returned non-zero. The '0 scripts ran ... already trusted' exit 1 is harmless; bun 1.0.x reports 'unknown command'. Neither is a rollback trigger. Continuing — the artifact check below is the gate." >&2
+    echo "SR-7.4b (postinstall trust): trust returned non-zero. CSCB requires Bun >=1.4.1; see README.md, Prerequisites. Trust is optional; the '0 scripts ran ... already trusted' exit 1 is harmless and never a rollback trigger. Continuing — the artifact check below is the gate." >&2
 fi
 
 SR74B_MISSING=()

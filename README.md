@@ -14,9 +14,9 @@ Install [Bun](https://bun.sh) and check [Prerequisites](#prerequisites) first. E
 
 2. **Ensure the postinstall files exist:**
 
-   On bun ≥ 1.1, run `bun pm -g untrusted` and run `bun pm -g trust claude-slack-channel-bots` only if it lists the package. Trust is optional; the files on disk are the only pass criterion.
+   With supported Bun, run `bun pm -g untrusted` and run `bun pm -g trust claude-slack-channel-bots` only if it lists the package. Trust is optional; the files on disk are the only pass criterion.
 
-   The `0 scripts ran … already trusted` exit 1 is harmless and never a rollback trigger. On bun 1.0.x, both subcommands report `unknown command`; skip them.
+   The `0 scripts ran … already trusted` exit 1 is harmless and never a rollback trigger.
 
    If `config.json` or `~/.claude/slack-mcp.json` is missing, run:
 
@@ -54,7 +54,7 @@ Install [Bun](https://bun.sh) and check [Prerequisites](#prerequisites) first. E
 
 ## Prerequisites
 
-- [Bun](https://bun.sh) `>= 1.0.21` (agent-director minimum)
+- [Bun](https://bun.sh) `>= 1.4.1` (CSCB minimum)
 - [Claude Code](https://claude.ai/code) 2.1.280 or later for the workers, installed and authenticated: CSCB's supported minimum and the version the fleet runs. The `claude` on the workers' `PATH` must be Claude Code's native binary or a wrapper that `exec`s it. See [Troubleshooting](docs/troubleshooting.md#troubleshooting) for launches that stay `pending`.
 - [`agent-director`](https://github.com/gabemahoney/agent-director) 0.19.0 or later, **installed system-wide**, for server start and Bot Launches; install agent-director 0.21.1 with this release, the release of its bundled client `agent-director@0.21.1`. Follow [Upgrading to per-Bot Agent Delivery](docs/migration.md#upgrading-to-per-bot-agent-delivery) for the current pair and [Downgrading to an earlier release](docs/migration.md#downgrading-to-an-earlier-release) for its way back. Only hosts needing 0.18.x schema preparation also use [Upgrading from 0.18.x](docs/migration.md#upgrading-from-018x). Check with `bun run install-check`; a pass with a note still refuses server start. See [Checking your agent-director install](docs/agent-director.md#checking-your-agent-director-install).
 - [tmux](https://github.com/tmux/tmux) 3.2 or later, with `remain-on-exit` off. agent-director runs it; CSCB starts no tmux process. agent-director does not depend on tmux's `base-index` or `pane-base-index`, so their values don't matter.

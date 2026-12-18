@@ -14,7 +14,7 @@ to run each kind safely and how the integration suite is laid out.
 
 ## Pinned AD release and uncertain-input coverage
 
-The base `cscb-ci-base:v16` pins AD runtime and client `0.21.1` independently
+The base `cscb-ci-base:v17` pins Bun `1.4.4` and AD runtime and client `0.21.1` independently
 of the retained Phase 1 floor `0.12.0` and additional Agent Delivery serving
 floor (see [the floor reference](../docs/agent-director.md#delivery-and-reconnect-compatibility)). Runtime provenance is release commit
 `d5a8038014ac47afd793526b777edb58aa050330`, verified binary/admin/installer
@@ -22,8 +22,8 @@ hashes and the npm client's separate tarball hash/integrity. The legacy
 `0.17.0` fixture fetches and verifies its own installer. See [the base records](../docker/README.md#what-the-base-holds)
 and [pinned-release failure codes/recovery](../docker/README.md#pinned-agent-director-release-check).
 Every `/ci` admission and prepare recheck FAILs lookup, pin, digest or cached
-base drift without an offline path or override; candidate uses the same v16
-base. The next coordinated base bump is v16 to v17.
+base drift without an offline path or override; candidate uses the same v17
+base. The next coordinated base bump is v17 to v18.
 
 Epic 3's logical qualification runtime/client is the frozen AD RC satisfying
 the Agent Delivery floor, through `/ci --ad-candidate-dist`, while the
@@ -115,6 +115,10 @@ TLA certification, install-error fallback proof, or guarantee that every
 public mirror is healthy or the production budgets fit every package set.
 
 ## Running the unit suite
+
+Use Bun >=1.4.1 (tested on 1.4.4), jq 1.6 or 1.7.x, and Bash 5.1 or 5.2 (jammy and noble). These jq and Bash versions are development/test expectations. The native-jq cases in `fmk-source-audit.test.ts` select expectations for jq 1.6 or 1.7.x and fail with the prerequisite when jq is missing or another version is found.
+
+After checking the launch HOME, the host-safety preload refuses Bun below 1.4.1 with one stderr message and exit 78, before any test file loads.
 
 Run `bun test` with a scratch HOME and state directory, and with the token
 environment variables, `CSCB_PERSONA` and `CLAUDE_CONFIG_DIR` unset, so nothing
@@ -2008,7 +2012,7 @@ Only the CI-image marker is substituted in the isolated child; receipt audits,
 production parsers, CLI logic and stdout/stderr remain real. These host cases
 need no container, installed package, native agent or model call.
 
-Run these controls only in the marked `cscb-ci-base:v16` image or a CI test
+Run these controls only in the marked `cscb-ci-base:v17` image or a CI test
 image derived from it (see
 `docker/README.md`), which supplies Bun, Python 3, Bash and jq. Set
 `AI_CONTROLS_PACKAGE` to the absolute `package/` directory extracted from a
@@ -2025,7 +2029,7 @@ docker run --rm --network none --memory 512m --cpus 1 --pids-limit 128 \
   --mount type=bind,src="$PWD/tests",dst=/tests,readonly \
   --mount type=bind,src="$AI_CONTROLS_PACKAGE",dst=/control/package,readonly \
   --mount type=bind,src="$PWD/node_modules",dst=/control/node_modules,readonly \
-  --entrypoint /usr/local/bin/bun cscb-ci-base:v16 \
+  --entrypoint /usr/local/bin/bun cscb-ci-base:v17 \
   /tests/real-agent/ai-readback-controls.ts
 ```
 
@@ -3122,7 +3126,7 @@ root, with the existing base image available (no pull/build):
     --mount "type=bind,src=$PWD/tests/runner.sh,dst=/source/runner.sh,readonly" \
     --mount "type=bind,src=$PWD/tests/runner-keep-going-controls.py,dst=/controls.py,readonly" \
     --mount "type=bind,src=$CI_CONTROL_LOCK,dst=/run/cscb-ci-performance.lock,readonly" \
-    --entrypoint /usr/bin/python3 cscb-ci-base:v16 /controls.py
+    --entrypoint /usr/bin/python3 cscb-ci-base:v17 /controls.py
 )
 ```
 

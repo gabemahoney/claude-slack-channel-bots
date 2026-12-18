@@ -12,6 +12,8 @@ none: the repo has no linter or formatter configured; `bun run check:mocks` runs
 
 ## Unit tests
 
+Use Bun >=1.4.1 (tested on 1.4.4), jq 1.6 or 1.7.x, and Bash 5.1 or 5.2 (jammy and noble). These jq and Bash versions are development/test expectations. The native-jq tests name the required versions if jq is missing or unsupported.
+
 `bun test`, with a fresh scratch HOME and `SLACK_STATE_DIR` as required by [the test instructions](../tests/README.md#running-the-unit-suite).
 
 ## Fast checks

@@ -9027,6 +9027,7 @@ Fatal classes you may see:
 - `ad-below-agent-delivery-floor` — a client-admitted binary, such as 0.18.8, is below the required 0.19.0 Agent Delivery floor. One fatal startup/runtime entry names the joint install; no Bot Launch at start. See [`ad-below-agent-delivery-floor`](#ad-below-agent-delivery-floor).
 - `ad-below-phase1-floor` — the released client admitted the unsupported development placeholder `0.0.0-dev`, which CSCB's numeric floor refuses (older/malformed resolved values are defensive injected/stale-client cases); the line appends no skill block. See [`ad-below-phase1-floor`](#ad-below-phase1-floor).
 - `ad-system-install-unreachable` — agent-director was discovered but the probe could not execute it (e.g. permission bits, broken symlink, runtime crash). The log line surfaces AD's supplied `err.reason` value verbatim (one of `not-executable`, `not-a-regular-file`, `probe-timeout`, `probe-nonzero-exit`, `probe-killed-by-signal`, `unparseable-version`, `spawn-failed`, `other`), says to diagnose with the install-cscb skill, names the docs/migration.md section "Switching over to agent-director Phase 1" and appends the manual-skill-install instructions block.
+- `cscb-bun-version-too-old` — the running Bun is below CSCB's supported minimum or its version cannot be verified. Server start stops before constructing an agent-director client or connecting to Slack. Install Bun >=1.4.1 and retry the start.
 - `ad-bun-version-too-old` — agent-director needs Bun `>= 1.0.21`. Upgrade Bun.
 - `ad-client-construct` — `Client.create()` failed with an error other than the `ad-system-install-*` ones; the line gives its detail. Check the install with the `install-cscb` skill, then retry.
 - `ad-shim-missing-get-permission` — the installed `agent-director` TS shim's `Client` does not expose `getPermission`. The npm-published package is out of sync with the system-installed binary. Check the agent-director npm package installed with CSCB; see the docs/migration.md section "Switching over to agent-director Phase 1".
@@ -9097,15 +9098,16 @@ The start launches no Bot, or a runtime re-check stops the server nonzero. Follo
 
 ### Symptom: Installation fails or launches stay pending
 
-Install Bun before installing CSCB: its install and start scripts require
-Bun, including when the package is installed through npm. An npm install
+Install Bun >=1.4.1 before installing CSCB, as required by
+[Prerequisites](../../README.md#prerequisites): its install and start scripts
+need Bun even when the package is installed through npm. An npm install
 without Bun fails during postinstall.
 
 If a global Bun install created no skeleton configuration, have the operator follow this recovery in their terminal.
 
-On bun ≥ 1.1, run `bun pm -g untrusted` and run `bun pm -g trust claude-slack-channel-bots` only if it lists the package. Trust is optional; the files on disk are the only pass criterion.
+Run `bun pm -g untrusted` and run `bun pm -g trust claude-slack-channel-bots` only if it lists the package. Trust is optional; the files on disk are the only pass criterion.
 
-The `0 scripts ran … already trusted` exit 1 is harmless and never a rollback trigger. On bun 1.0.x, both subcommands report `unknown command`; skip them.
+The `0 scripts ran … already trusted` exit 1 is harmless and never a rollback trigger.
 
 If `config.json` or `~/.claude/slack-mcp.json` is missing, run:
 

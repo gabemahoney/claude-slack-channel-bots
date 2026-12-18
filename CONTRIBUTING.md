@@ -2,6 +2,8 @@
 
 For working on CSCB itself. Project guides live in [docs/](docs/): [engineering](docs/engineering-guide.md), [build commands](docs/build-commands.md), [testing](docs/testing-guide.md), [test review](docs/test-review-guide.md), [documentation writing](docs/doc-writing-guide.md) and [user documentation](docs/user-docs-guide.md).
 
+Development and unit tests require Bun >=1.4.1 (tested on 1.4.4), jq 1.6 or 1.7.x, and Bash 5.1 or 5.2 (Ubuntu jammy and noble). These jq and Bash versions are development/test expectations; see [Running the unit suite](tests/README.md#running-the-unit-suite) for isolation and early-refusal checks.
+
 ## Installing from a local worktree
 
 To install the version of CSCB sitting in your working copy (so the globally-linked `claude-slack-channel-bots` binary runs your local sources), use the helper script rather than `bun install -g .`:
@@ -184,9 +186,9 @@ Skill-link convenience is not a server prerequisite.
 
 The state directory is `SLACK_STATE_DIR` when it is set, else `~/.config/claude-slack-channel-bots`. Until the server's first start moves the old directories, the check may use an old one instead: `~/.config/cscb` first, then `~/.claude/channels/slack`. It uses that old directory while a live server's `server.pid` is there, or while it holds the real `config.json` (or a `server.pid`) and the new default holds none.
 
-On bun ≥ 1.1, run `bun pm -g untrusted` and run `bun pm -g trust claude-slack-channel-bots` only if it lists the package. Trust is optional; the files on disk are the only pass criterion.
+With supported Bun, run `bun pm -g untrusted` and run `bun pm -g trust claude-slack-channel-bots` only if it lists the package. Trust is optional; the files on disk are the only pass criterion.
 
-The `0 scripts ran … already trusted` exit 1 is harmless and never a rollback trigger. On bun 1.0.x, both subcommands report `unknown command`; skip them.
+The `0 scripts ran … already trusted` exit 1 is harmless and never a rollback trigger.
 
 If `config.json` or `~/.claude/slack-mcp.json` is missing, run:
 
@@ -229,7 +231,7 @@ Every failure path in `/publish` emits a diagnostic identifying the failing SR s
 | npm registry is non-canonical (would publish to the wrong registry) | `SR-2.4a (preflight)` | `npm config set registry https://registry.npmjs.org/` (or confirm intent — e.g., this is deliberately a fork), rerun. |
 | `bun pm whoami` fails (no bun identity for the post-publish `bun install -g`, SR-7.3) | `SR-2.4b (preflight)` | `bun pm login` (note: bun's auth is separate from npm's; both must be in place), rerun. |
 | Host's agent-director binary not found, its version cannot be read (no version, a version the client's strict rule cannot parse, or the client could not reach the binary), or it is below the installed agent-director client's minimum; or that minimum cannot be read (no client installed, or its `version-floor.json` missing or unparseable); or `scripts/ad-version-check.ts` did not run to completion | `SR-2.5 (preflight)` (exit 15) | Follow the diagnostic's operator recovery in [Switching over to agent-director Phase 1](docs/migration.md#switching-over-to-agent-director-phase-1), including [The publishing host](docs/migration.md#the-publishing-host) and its current-install link; installation belongs to the operator, then rerun. An unreadable client minimum names `min_binary_version` in `agent-director/dist/version-floor.json` and what was found; SR-2.2 has already installed what `bun.lock` pins, so rerunning as is will not change it: report the output verbatim and assess the installed agent-director client before any rerun. When the check did not run to completion, report its output verbatim; the check's state is indeterminate, so do not rerun until the operator has assessed. |
-| `/ci` not runnable or non-PASS | `SR-2.7 (/ci gate)` | Start Docker / supply `CI_ANTHROPIC_*` as the `/ci` skill requires / on a host without `cscb-ci-base:v16`, export `CSCB_AD_SRC_DIR` (see `docker/README.md`'s "How the base gets the release"), or fix the integration regression, then rerun. |
+| `/ci` not runnable or non-PASS | `SR-2.7 (/ci gate)` | Start Docker / supply `CI_ANTHROPIC_*` as the `/ci` skill requires / on a host without `cscb-ci-base:v17`, export `CSCB_AD_SRC_DIR` (see `docker/README.md`'s "How the base gets the release"), or fix the integration regression, then rerun. |
 | Pinned AD release lookup, runtime/client pin, Docker access, required base presence or base identity failure | `SR-2.8 (pinned agent-director release)` (exit 16) | Follow [the sign-in fallback setup and cause-specific recovery](docker/README.md#pinned-agent-director-release-check): Docker-unreachable requires an unsandboxed shell with Docker access; absent base requires a build. Phase 1 has not run and no version mutation occurred. |
 | Bump / pack / scratch-install / smoke failure | `SR-3.1` or `SR-4.x` | Working tree is rolled back automatically. Investigate the upstream error, then rerun. |
 | `CHANGELOG.md` has no `## Unreleased` heading, or its rewrite to the release's heading failed (`date -u` or `node` failed) | `SR-3.1 (changelog)` (exit 20) | Working tree is rolled back automatically (`package.json`, `bun.lock` and `CHANGELOG.md`). With no heading, put this release's notes under an `## Unreleased` heading as the file's first `##` entry, commit that to main, then rerun. Otherwise investigate the error above, then rerun. |
