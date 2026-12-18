@@ -39,15 +39,15 @@
  * lifecycle operations (the start bring-up pass, and the apply's per-step
  * operations), the tick driver, the dry-run flag, the held credentials
  * digests and bring-up states, and the Slack client factory that later work binds
- * (applying a confirmed change). The start resolution records no retired
- * key. It keeps the applied bytes and configuration in memory.
+ * (applying a confirmed change). Start resolution may complete or undo
+ * a reviewed retirement. It keeps the applied bytes and configuration in memory.
  * `readAppliedPersonaConfig` is the CLI's read-only resolver over the same
  * rules.
  *
  * Importable without side effects: importing it creates no
  * timer or Slack client, reads no file or environment variable and logs
- * nothing. No line it logs carries a token or file content. Its output goes
- * to the server log only, never to Slack.
+ * nothing. No line it logs carries a token or file content. Reload lines go
+ * to the server log. Discards also go to clean_restart.log through the shared sink.
  *
  * SPDX-License-Identifier: MIT
  */
@@ -166,6 +166,7 @@ import {
   retiredReviewRecovery,
   restoreReviewedRetirement,
 } from './retired-keys.ts'
+import { reportHandoffDiscards, type HandoffOutcomeSink } from './handoff-outcome.ts'
 
 export { RELOAD_INVALID, RELOAD_PREVIEW } from './reload-plan.ts'
 export { RELOAD_APPLIED, RELOAD_NOOP, RELOAD_STALE_CONFIRMATION } from './reload-apply.ts'
@@ -188,8 +189,7 @@ export const RELOAD_RECORD_WRITE_FAILED = 'reload-record-write-failed'
 /**
  * How the restore went, in the `reload-record-write-failed` line of a failed
  * write of the retired-key record at step 1: the restore
- * succeeded. True whether the restore wrote the record held before the apply
- * back or wrote a key held only in memory to the file for the first time.
+ * succeeded, including any prior retirements held only in memory.
  */
 export const RELOAD_RETIRED_KEYS_RESTORED =
   'the retired-key record holds what this server held as retired before this apply'
@@ -199,34 +199,16 @@ export const RELOAD_RETIRED_KEYS_RESTORED =
  * the restore failed too.
  */
 export const RELOAD_RETIRED_KEYS_RESTORE_FAILED =
-  'putting the retired-key record back to what it held before this apply failed too, so a key this apply ' +
+  'restoring the retirements held before this apply failed too, so a key this apply ' +
   'recorded that reached the file stays retired'
 
-/**
- * What a failed rewrite's `reload-record-write-failed` line adds once step 1
- * wrote the retired-key record and putting it back succeeded,
- * for the record at `path` (quoted as JSON in the line):
- *
- * ; the retired-key record "<path>" is put back to what it held before this apply: the keys this apply recorded are removed again, and keys recorded before it stay
- */
+/** Restore only retirements. A discarded handoff stays discarded even when the apply fails. */
 export function reloadRetiredKeysPutBackClause(path: string): string {
-  return (
-    `; the retired-key record ${JSON.stringify(path)} is put back to what it held before this apply: the keys this apply ` +
-    'recorded are removed again, and keys recorded before it stay'
-  )
+  return `; restored the retirements held before this apply in ${JSON.stringify(path)}`
 }
 
-/**
- * What the same line adds when putting the record at `path` back failed
- *
- *
- * ; putting the retired-key record "<path>" back to what it held before this apply failed, so the keys this apply recorded stay retired
- */
 export function reloadRetiredKeysPutBackFailedClause(path: string): string {
-  return (
-    `; putting the retired-key record ${JSON.stringify(path)} back to what it held before this apply failed, so the keys this ` +
-    'apply recorded stay retired'
-  )
+  return `; restoring the retirements held before this apply in ${JSON.stringify(path)} failed, so newly recorded keys stay retired`
 }
 
 /** Startup refusal when establishing the shared authority fails. Echoes only safe errno, never error text. */
@@ -499,13 +481,15 @@ export interface ReloadControllerDeps {
   /**
    * The server's retired-key store (`src/retired-keys.ts`):
    * production passes the one store `main()` loaded at start. A confirmed
-   * apply's step 1 records through it, and restores it after a failed
-   * rewrite of the last-applied record. Its
+   * apply's step 1 records through it, and restores retirements only
+   * after a failed rewrite of the last-applied record. Its
    * writes must reach the disk through the same writer as `write`: production
    * builds it with the default `durableWriteFileSync`, the default of `write`
    * too, and a test builds it over the writer (and delete) it gives here.
    */
   retiredKeys: RetiredKeyStore
+  /** The server's one sink for startup recovery and confirmed apply. */
+  handoffOutcomeSink?: HandoffOutcomeSink
   /** The read/write adapter over this controller's recovered authority. It owns only the in-memory retiring-session guard; configuration and identity application use one atomic authority write. */
   channelDelivery: () => ChannelDeliveryStore
   /** Stop the retired key's delivery and reminder workers after durable
@@ -1686,7 +1670,8 @@ export function createReloadController(deps: ReloadControllerDeps): ReloadContro
     if (interrupted) {
       for (const key of interrupted.recovery.keys) retirementRecoveryKeys.add(key)
       const restored = restoreReviewedRetirement(deps.retiredKeys, interrupted.recovery)
-      if (restored === RETIRED_KEYS_WRITE_FAILED || rejectReviewAttempt(sharedChannels, interrupted.fingerprint).kind !== 'applied') {
+      reportHandoffDiscards(deps.handoffOutcomeSink, restored.removedHandoffs)
+      if (restored.outcome === RETIRED_KEYS_WRITE_FAILED || rejectReviewAttempt(sharedChannels, interrupted.fingerprint).kind !== 'applied') {
         if (starting) for (const key of retirementRecoveryKeys) withheldAtStart.add(key)
         if (!recoveryReported) deps.log(reviewRecoveryLine('unresolved'))
         recoveryReported = true
@@ -1724,7 +1709,7 @@ export function createReloadController(deps: ReloadControllerDeps): ReloadContro
     if (!selection.ok && selection.source === 'record') {
       const recovery = runStartupRecovery({ paths, home: deps.home, configFs: deps.configFs, credentialsFs: deps.credentialsFs,
         dryRun: deps.dryRun, now: deps.now, boundary: deps.reviewSession, write, remove: deps.remove ?? durableUnlinkSync,
-        retiredKeys: deps.retiredKeys, log: deps.log })
+        retiredKeys: deps.retiredKeys, handoffOutcomeSink: deps.handoffOutcomeSink, log: deps.log })
       if (recovery === 'activated') {
         repairActivated = true
         selection = selectConfiguration(paths, deps.home, deps.configFs)
@@ -1774,8 +1759,8 @@ export function createReloadController(deps: ReloadControllerDeps): ReloadContro
 
   /**
    * What a failed rewrite's `reload-record-write-failed` line adds once step 1
-   * wrote the retired-key record: the record put back to what
-   * it held before the apply (`reloadRetiredKeysPutBackClause`), or, when that
+   * wrote the retired-key record: the prior retirements restored
+   * (`reloadRetiredKeysPutBackClause`), or, when that
    * restore failed, that the keys this apply recorded stay retired
    * (`reloadRetiredKeysPutBackFailedClause`).
    */
@@ -1917,13 +1902,15 @@ export function createReloadController(deps: ReloadControllerDeps): ReloadContro
     }
     const failAttempt = (): string => {
       const restore = recovery ? restoreReviewedRetirement(store, recovery) : undefined
-      const rejected = restore !== RETIRED_KEYS_WRITE_FAILED ? rejectReviewAttempt(sharedChannels!, review.fingerprint) : undefined
+      if (restore) reportHandoffDiscards(deps.handoffOutcomeSink, restore.removedHandoffs)
+      const rejected = restore?.outcome !== RETIRED_KEYS_WRITE_FAILED ? rejectReviewAttempt(sharedChannels!, review.fingerprint) : undefined
       if (recovery && rejected?.kind !== 'applied') for (const key of recovery.keys) retirementRecoveryKeys.add(key)
-      if (restore === RETIRED_KEYS_WRITE_FAILED) setRetiring(channelDelivery, batch.map(entry => entry.key), true)
-      return restore === undefined ? '' : retiredKeysRestoredClause(store, restore)
+      if (restore?.outcome === RETIRED_KEYS_WRITE_FAILED) setRetiring(channelDelivery, batch.map(entry => entry.key), true)
+      return restore === undefined ? '' : retiredKeysRestoredClause(store, restore.outcome)
     }
     const recorded = batch.length === 0 ? undefined : store.record(batch)
-    if (recorded !== undefined && recorded.outcome === RETIRED_KEYS_WRITE_FAILED) {
+    if (recorded) reportHandoffDiscards(deps.handoffOutcomeSink, recorded.removedHandoffs)
+    if (recorded?.outcome === RETIRED_KEYS_WRITE_FAILED) {
       const restored = failAttempt()
       deps.log(reloadSharedAuthorityApplyFailedLine(paths.lastApplied, 'failed', sharedChannels.failure, restored))
       reportFailed('retired-keys', sharedChannels.failure)

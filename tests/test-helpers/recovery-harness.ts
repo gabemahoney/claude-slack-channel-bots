@@ -329,6 +329,7 @@ import { makeMultiPersonaConfig, type PersonaSpec } from './persona-config.ts'
 import { makeNotifierStack } from './persona-notifier.ts'
 import { launchStartText, type PendingRowModel } from './pending-row-model.ts'
 import { makeChannelMessage, makeStubSlack, type StubSlack } from './slack-stub.ts'
+import { createHandoffOutcomeSink } from '../../src/handoff-outcome.ts'
 import { writeRetiredKeysRecord, type RetiredKeySeed } from './retired-keys.ts'
 
 /** Clock flushes `advance` waits at most for the in-flight retry runs, before and after each firing. */
@@ -1409,13 +1410,15 @@ export function makeRecoveryHarness(options: RecoveryHarnessOptions = {}): Recov
     retiredKeyWrites.push({ path, ok: true })
   }
   if (options.retiredKeys !== undefined) writeRetiredKeysRecord(stateDir, options.retiredKeys(keys))
-  const retiredKeysStart = readRetiredKeysAtStart(stateDir, { log: (line) => console.error(line), write: writeRetiredKeys })
+  const retirementLog = (line: string) => console.error(line)
+  const retiredKeysStart = readRetiredKeysAtStart(stateDir, { log: retirementLog, write: writeRetiredKeys, now: clock.now })
   if (retiredKeysStart.kind !== 'loaded') {
     releaseRecoveryAmbient(ambient)
     rmSync(root, { recursive: true, force: true })
     throw new Error('recovery harness: the retired-key record the case seeded cannot be read')
   }
   const retiredKeys = retiredKeysStart.store
+  const handoffOutcomeSink = createHandoffOutcomeSink({ stateDir, log: retirementLog, now: clock.now })
   // As main builds it, right after the store: the one
   // old-life hold set, in memory only, its lines to `console.error` (so to
   // `errors`), directories compared by the production real-path resolver.
@@ -2256,7 +2259,7 @@ export function makeRecoveryHarness(options: RecoveryHarnessOptions = {}): Recov
     markOldLifeKillFailed: (instanceId) => oldLifeHolds.markKillFailed(instanceId),
     // As main runs it: over the applied configuration, on
     // the kill-retry clock, its shutdown query the shutting-down flag.
-    startSweep: (isShuttingDown = () => shuttingDown) => drive(reconcileOrphans(appliedConfig(), killRetryClock, isShuttingDown)),
+    startSweep: (isShuttingDown = () => shuttingDown) => drive(reconcileOrphans(appliedConfig(), killRetryClock, isShuttingDown, handoffOutcomeSink)),
     versionRecheck(initial = { version: AGENT_DELIVERY_VERSION }) {
       // As main() installs it: one re-check, never two (a leftover install
       // would answer the triggers instead of this one).

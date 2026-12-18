@@ -5635,11 +5635,10 @@ a server label whose persona is no longer configured here, is skipped and
 creates no retirement entry. Adding back a key recorded this way starts it
 fresh, as above. See
 [A server start's clean-up of old instances](#a-server-starts-clean-up-of-old-instances)
-for ownership checks and skipped-row recovery. Read-only checks are the
-record itself and the start's lines for it:
+for ownership checks and skipped-row recovery. Use the start's log lines
+to check retirement without displaying saved handoff IDs.
 
 ```sh
-cat "$STATE/retired-keys.json"
 grep -h -E 'retired-keys: (recorded|cannot record) .*cause=absent-at-start|reconcileOrphans: (no retired-key store is installed|recording the keys of absent personas)' "$STATE"/server.log.* "$STATE"/server.log 2>/dev/null | sort
 ```
 
@@ -5656,7 +5655,7 @@ grep -h -E 'retired-keys: (recorded|cannot record) .*cause=absent-at-start|recon
 | `[slack] retired-keys: writing the held mark of persona=<key> again failed: <error>; this server still reads it as marked` | An internal error writing that mark again. Report it as a bug, with the persona's lines. |
 | `[slack] retired-keys: persona=<key> entry cleared from "<path>" on its row read <state> with its mark set (<site>: <what>)` | The server read the persona's new session running, so the key is no longer retired. `<site>: <what>` names the read, such as `persona teardown kill: status read between tries` for a teardown's read of the row between its kill tries, `reconcileOrphans: status read between kill tries` for a start's read of a stale instance's row between its kill tries, or `reconcileOrphans: start sweep list` for a start's listing. Normal. |
 | `[slack] retired-keys: recorded persona=<key> (cause=absent-at-start), … in "<path>"` | A server start recorded these keys as retired: each names a persona not in the applied configuration whose instance passed startup ownership checks with this server's label. A key already recorded with its new life begun shows `, its "new life has begun" mark cleared` inside its parentheses; one already recorded with no mark is left as it is and not named. Normal. |
-| `[slack] retired-keys: cannot record persona=<key> (cause=absent-at-start), … in "<path>"<detail>; this server holds persona=<key>, … as retired in memory for its life, and the next write of the record that succeeds carries them` | The state directory couldn't be written at a start (`<detail>` names the error). The start goes on. The running server still treats those keys as retired, so a persona added back with one starts fresh, and the confirmed change that adds it writes the record first. The next start records them again. Fix the state directory (permissions, free space). |
+| `[slack] retired-keys: cannot record persona=<key> (cause=absent-at-start), … in "<path>"<detail>; this server holds persona=<key>, … as retired in memory for its life, and the next write of the record that succeeds carries them` | The start continues despite a write failure. The server treats these keys as retired, so adding one back writes the record first and starts it fresh. The next start checks for absent keys again. Fix state-directory permissions or free space. If the line adds `; binding removals are held in memory until the next successful write`, check [Handoff Binding](#handoff-binding) before restarting. |
 | `[slack] reconcileOrphans: no retired-key store is installed, so the keys of absent personas' rows are not recorded as retired: <keys>`, `[slack] reconcileOrphans: recording the keys of absent personas' rows as retired failed: <error>; nothing is recorded` | An internal error: a start recorded none of these keys, so a persona added back with one of them may resume its old conversation. Report it as a bug, with the start's lines. |
 | `[slack] reconnectSession: persona=<key> is <state> and its key is retired with no new life begun — not typing /mcp reconnect into its old life; the live-row sequence replaces it (start answered <answer>); deferring` | The health check or a restart found the retired persona's old session still running. Nothing is typed into it; it is ended and a new conversation starts (the `live-row-sequence` lines under [Other lines you may see](#other-lines-you-may-see) follow). Normal. |
 | `[slack] live-row-sequence: "<name>" (key=<key>): its key is retired, so the sequence carries the retired-key flag and ends in a reuse spawn, never a resume` | Replacing the persona's old session ends in a new conversation, never the old one. Normal. |
@@ -8835,9 +8834,9 @@ Repair never retries an unknown or proven-not-applied assignment, and finite Sla
 
 ### The retired-key record can't be read or is invalid
 
-The server keeps the persona keys it holds as retired in `retired-keys.json`,
-in the state directory beside `config.json.last-applied`. Only the server
-writes it; it is absent until a key is first recorded. Never edit it.
+The server stores retired persona keys and [Handoff Bindings](#handoff-binding)
+in `retired-keys.json` beside `config.json.last-applied`. Never edit this file
+because the server writes both sections together.
 
 - **Line:** `[<timestamp>] [retired-keys-unreadable] The retired-key record "<path>" <problem>, so the server does not start: it never guesses which persona keys are retired. Moving the file aside (for example, renaming it) lets the server start, at the cost that the keys it held are no longer retired, so a persona whose key it held may resume the conversation of the life that was retired.`
   The same line is in `startup-errors.log` and `server.log`.
@@ -8847,24 +8846,86 @@ writes it; it is absent until a key is first recorded. Never edit it.
     socket or device, which is never read;
   - `is not valid UTF-8`, or `is not valid JSON at line <L>, column <C>`: the
     file was edited or damaged;
-  - `is invalid: …`: the JSON breaks a rule of the format (a missing or
-    unknown field, a `version` other than 1, a cause or time it doesn't
-    accept); an entry is named by its position in `keys`, never by its key.
+  - `is invalid: …` identifies a field or an entry by position in `keys` or
+    `handoffs`. Version 1 permits only `version` and `keys`. Version 2 also
+    requires a `handoffs` object, which can be empty. An unknown version,
+    missing or extra field, invalid cause, time, ID or window, or a key in
+    both sections invalidates the whole record.
 - **Effect:** The server exits 1 before it records the configuration,
   writes its PID file, connects to Slack or launches anything. The start
   never guesses which keys are retired.
-- **Fix:** If it can't be read, make it a readable regular file and start
-  again; the record is kept. Otherwise, with the operator's say-so, move it
-  aside and start:
+- **Fix:** Restore read access to the regular file first to keep its state.
+  For a rollback, follow [Migration](../../docs/migration.md#migration).
+  For a damaged record, explain the cost below and get the operator's
+  approval before moving it aside. Choose an unused backup name to preserve
+  earlier evidence, then start again after the move.
 
   ```sh
   STATE="${SLACK_STATE_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/claude-slack-channel-bots}"
-  mv "$STATE/retired-keys.json" "$STATE/retired-keys.json.moved-aside"
+  mv -i "$STATE/retired-keys.json" "$STATE/retired-keys.json.moved-aside"
   ```
 
-- **Cost:** The keys the moved file held are no longer retired, so a persona
-  whose key it held may resume the conversation of the life that was retired.
-  Keep the moved file for the operator to read.
+- **Cost:** Moving the file aside loses every saved binding and retirement
+  for this start. A persona may resume its retired conversation. Keep the
+  moved file for recovery.
+
+---
+
+## Handoff Binding
+
+A Handoff Binding saves a one-time request for a persona to resume the
+successor agent's conversation. Match `request_id` in the state directory's
+`clean_restart.log` and `server.log` because requests can share a successor.
+Rotation, write failure or an abrupt stop can lose a line.
+
+```text
+[slack] handoff not applied: request_id="<id>" persona=<key> from_agent="<agent id>" — <reason>
+```
+
+This reports a discard. Check agent-director for the persona's actual conversation.
+
+| Reason | What to check before requesting another handoff |
+|---|---|
+| `key not configured at start` | The applied configuration omitted this key. Check the persona's current key and confirm any pending addition. |
+| `persona state torn down` | Removal, retirement or a destructive change ended the binding. Check which persona now owns the key, even if the change later failed. |
+| `past its Binding Window of <N> ms` | The server reached the end of the stored interval or its clock moved before acknowledgement. Check the clock and restart delays. This reason takes precedence over either cause above. |
+
+The window starts at acknowledgement and lasts for the teardown bound plus
+the relaunch wait set then. A stop preserves the binding without extending
+that window.
+
+### Handoff writes in `server.log`
+
+Check free space, state-directory permissions and directory sync before
+retrying. Read the failure detail before restarting because disk and memory
+may disagree.
+
+| Line after `[slack] retired-keys:` | Effect and next step |
+|---|---|
+| `cannot save a handoff for persona=<key> in "<path>"<detail>; acknowledgement refused, binding unchanged in memory` | The server marked no intentional stop. For `invalid persona key`, `the key is retired` or `invalid binding`, verify the persona and request before retrying. |
+| `cannot remove the handoff for persona=<key> from "<path>"<detail>` or `cannot discard handoffs at start in "<path>"<detail>` | With `; binding removals are held in memory until the next successful write`, this server has dropped the bindings. Restarting sooner may revive them within their windows. Report `invalid startup inputs, no bindings changed` as a bug. |
+| `cannot record <keys> in "<path>"<detail>; retirements in memory are unchanged` | The binding-removal suffix means the bindings are gone despite the failed retirement. For `absent-at-start`, see [Added again or renamed back](#added-again-or-renamed-back) for the separate retirement rule. |
+| `updated handoffs in "<path>"; it carries the changes held only in memory for persona=<key>` | No retry needed. This suffix names the keys whose pending changes the write saved. |
+
+`putting the previous state back failed too<errno>, so the file holds the new record`
+means the rename succeeded but directory sync and rollback failed. After a
+refused save, memory keeps the prior binding and the next successful record
+write removes or replaces the stray disk binding. A restart before then
+can act on the refused request within its window.
+
+The server tracks these corrections and failed removals in memory only
+(`heldHandoffChanges`). The `isHeldInMemory` check covers retirement alone.
+
+### Retirement recovery
+
+`restored the retired keys held before the apply in "<path>"` and the reload
+clause `restored the retirements held before this apply in "<path>"` cover
+retirements only. Recovery keeps unrelated bindings, discards bindings for
+keys retired again and never restores discarded requests.
+
+- `cannot restore the retired keys held before the apply in "<path>"<detail>; the keys it could not remove stay retired` may also carry the binding-removal suffix. The reload line says `restoring the retirements held before this apply in "<path>" failed, so newly recorded keys stay retired`. Follow [reload recovery](#reload-review-recovery) before confirming another change.
+- `restored the retired keys held before the apply: the record is empty, so "<path>" was removed` means both sections were empty. If it adds `but its directory could not be synced<errno>, so it may reappear after a crash`, check storage before restarting.
+- `the record is empty, and removing "<path>" failed<errno>, so an empty record was written` also completes recovery. If you see `cannot restore the retired keys held before the apply: removing "<path>" failed<errno>, and writing an empty record failed<detail>; the keys it holds stay retired`, fix storage and follow [reload recovery](#reload-review-recovery).
 
 ---
 

@@ -7,7 +7,7 @@ import { createChannelMembership } from '../src/channel-membership.ts'
 import { createMembershipScanner, membershipConnectionListener } from '../src/channel-membership-scan.ts'
 import { createMembershipReadiness } from '../src/channel-membership-readiness.ts'
 import { makeSharedAuthority } from './test-helpers/shared-channels.ts'
-import { makePersonaConfigInput, makePersona, makeMultiPersonaConfig, refusedPersona } from './test-helpers/persona-config.ts'
+import { makePersonaConfigInput, makePersona, makeMultiPersonaConfig, refusedPersona, requireSupportedPersona } from './test-helpers/persona-config.ts'
 import { makeNotifierHarness } from './test-helpers/persona-notifier.ts'
 import { personaInstanceId, renderPersonaRef } from '../src/persona-identity.ts'
 
@@ -110,7 +110,10 @@ import type * as RestartModule from '../src/restart.ts'
 import type { RestartDeps } from '../src/restart.ts'
 import type * as RetiredKeysModule from '../src/retired-keys.ts'
 import type { OldLifeHoldSet } from '../src/retired-keys.ts'
-import { RETIRED_KEYS_FILE_NAME } from '../src/retired-keys.ts'
+import { durableWriteFileSync } from '../src/atomic-write.ts'
+import { createHandoffOutcomeSink, handoffNotAppliedLine, reportHandoffDiscards } from '../src/handoff-outcome.ts'
+import { handoffBindingFor, handoffLines, readHandoffBindings, writeRetiredKeysRecord } from './test-helpers/retired-keys.ts'
+import { readRetiredKeysAtStart, RETIRED_KEYS_FILE_NAME } from '../src/retired-keys.ts'
 import type * as ServerModule from '../src/server.ts'
 import { _buildHandleInitialized, createInputHoldLoader, type HandleInitializedDeps, type RestartDisconnectedPersonaDeps, type TmuxUnavailableRetryDeps } from '../src/server.ts'
 import type * as SessionManagerModule from '../src/session-manager.ts'
@@ -2313,6 +2316,118 @@ describe('main() reads the retired-key record once, behind no branch, after the 
       .map(([path]) => path)
     expect(builders).toEqual(['src/server.ts'])
   })
+})
+
+describe('the loaded store and the one handoff outcome sink at startup', () => {
+  test('the sink is local to main and shared by resolution, cleanup and the shutdown-aware orphan sweep', () => {
+    const factory = 'createHandoffOutcomeSink'
+    const sink = constOf(factory)
+    const at = onlyCallOf(factory)
+    const start = startResolution(SERVER_CODE)
+    declaredOnce(sink)
+    expect(importSource(SERVER_CODE, factory)).toBe('./handoff-outcome.ts')
+    expect(importSource(SERVER_CODE, 'reportHandoffDiscards')).toBe('./handoff-outcome.ts')
+    expect(atMainTopLevel(SERVER_CODE, at)).toBe(true)
+    expect(at).toBeGreaterThan(onlyCallOf('readRetiredKeysAtStart'))
+    expect(at).toBeLessThan(start.createAt)
+    const props = onlyCallProps(factory)
+    expect(props.get('stateDir')).toBe('STATE_DIR')
+    expect(props.get('log')).toMatch(/^\(?(\w+)\)? => console\.error\(\1\)$/)
+    expect(onlyCallProps('createReloadController').get('handoffOutcomeSink')).toBe(sink)
+    expect(onlyCallArgs('reconcileOrphans')).toEqual([start.loaded, KILL_RETRY_PRODUCTION_CLOCK, '() => shuttingDown', sink])
+    expect(onlyCallArgs('reportHandoffDiscards')[0]).toBe(sink)
+    const cleanup = onlyCallOf('discardHandoffBindingsAtStart')
+    expect(cleanup).toBeGreaterThan(start.assignAt)
+    for (const later of [onlyCallOf('setPersonaEligibilityQuery'), onlyCallOf('reconcileOrphans'), start.bringUpAt]) {
+      expect(cleanup).toBeLessThan(later)
+    }
+    const shutdown = SERVER_CODE.slice(...shutdownBody(SERVER_CODE))
+    expect(shutdown).not.toMatch(/\b(?:removeHandoffBinding|discardHandoffBindingsAtStart|reportHandoffDiscards|handoffOutcomeSink)\b/)
+  })
+
+  test.each(['normal', 'write failed', 'throwing sink', 'dry run', 'stopping', 'stop during cleanup'])(
+    'run the actual post-resolution cleanup before eligibility and replay — %s',
+    mode => {
+      const stateDir = mkdtempSync(join(tmpdir(), 'handoff-start-'))
+      try {
+        const config: PersonaConfig = makeMultiPersonaConfig(['peer', 'refused', 'future', 'expired'].map(name => ({ name })), stateDir)
+        config.personas[1] = refusedPersona(requireSupportedPersona(config.personas[1]!))
+        const clock = createFakeClock({ start: 100 })
+        const at = clock.now()
+        const bindings = new Map([
+          ['peer', handoffBindingFor('peer', at)], ['refused', handoffBindingFor('refused', at)],
+          ['expired', handoffBindingFor('expired', at - 1, 1)], ['future', handoffBindingFor('future', at + 1)],
+          ['gone', handoffBindingFor('gone', at, 1)],
+        ])
+        writeRetiredKeysRecord(stateDir, {}, bindings)
+        const logs: string[] = []
+        const log = (line: string) => { logs.push(line) }
+        const writes: Uint8Array[] = []
+        const failure = Object.assign(new Error(sentinelInMessage('cleanup')), { code: 'EIO' })
+        const loaded = readRetiredKeysAtStart(stateDir, {
+          log, now: clock.now, write: (path, bytes) => {
+            writes.push(bytes)
+            if (mode === 'write failed' && writes.length === 1) throw failure
+            durableWriteFileSync(path, bytes)
+          },
+        })
+        if (loaded.kind !== 'loaded') throw new Error('valid mixed record refused')
+        const store = loaded.store
+        const sink = createHandoffOutcomeSink({ stateDir, log, now: clock.now })
+        const start = startResolution(SERVER_CODE)
+        const [, end] = balancedAfter(SERVER_CODE, onlyCallOf('recordReactionsInForce'), '(', ')')
+        const block = SERVER_CODE.slice(end + 1, onlyCallOf('setPersonaEligibilityQuery'))
+        const storeName = onlyCallProps('createReloadController').get('retiredKeys')!
+        const sinkName = constOf('createHandoffOutcomeSink')
+        let reads = 0, batches = 0
+        let failureLine: string | undefined
+        const cleanup = store.discardHandoffBindingsAtStart
+        store.discardHandoffBindingsAtStart = (keys, time) => {
+          batches++
+          const result = cleanup(keys, time)
+          failureLine = result.failureLine
+          return result
+        }
+        const run = expression<() => boolean | undefined>(`() => {
+          let shuttingDown = stopping
+          const ` + sinkName + ` = line => {
+            sink(line)
+            if (shutdownOnLine) shuttingDown = true
+            if (throwOnLine) throw new Error('outcome unavailable')
+          }
+          ` + block + `
+          return true
+        }`, {
+          [start.outcome]: { config }, [storeName]: store, reportHandoffDiscards, sink,
+          console: { error: log }, Date: { now: () => at + reads++ },
+          isDryRun: () => mode === 'dry run', stopping: mode === 'stopping',
+          shutdownOnLine: mode === 'stop during cleanup', throwOnLine: mode === 'throwing sink',
+        })
+        const continued = run()
+        const skipped = mode === 'dry run' || mode === 'stopping'
+        expect(continued).toBe(mode === 'stopping' || mode === 'stop during cleanup' ? undefined : true)
+        expect([reads, batches, writes.length]).toEqual(skipped ? [0, 0, 0] : [1, 1, 1])
+        const lines = skipped ? [] : ['expired', 'future', 'gone'].map(key =>
+          handoffNotAppliedLine(key, bindings.get(key)!, key === 'gone' ? 'key-not-configured-at-start' : 'past-window', at))
+        expect(failureLine !== undefined).toBe(mode === 'write failed')
+        const failureLines = failureLine === undefined ? [] : [failureLine]
+        expect(logs).toEqual([...failureLines, ...lines])
+        expect(handoffLines(stateDir)).toEqual(lines)
+        const kept = new Map([...bindings].filter(([key]) => key === 'peer' || key === 'refused'))
+        for (const key of bindings.keys()) expect(store.handoffBinding(key)).toEqual((skipped ? bindings : kept).get(key))
+        expect(readHandoffBindings(stateDir)).toEqual(skipped || failureLines.length ? bindings : kept)
+        if (failureLines.length) {
+          expect(store.putHandoffBinding('peer', kept.get('peer')!).outcome).toBe('written')
+          expect(readHandoffBindings(stateDir)).toEqual(kept)
+          expect(handoffLines(stateDir)).toEqual(lines)
+          expect(logs.filter(line => lines.includes(line) || failureLines.includes(line))).toEqual([...failureLines, ...lines])
+        }
+        assertNoLeak({ logs, writes, files: writtenFile(stateDir) })
+      } finally {
+        rmSync(stateDir, { recursive: true, force: true })
+      }
+    },
+  )
 })
 
 // ---------------------------------------------------------------------------

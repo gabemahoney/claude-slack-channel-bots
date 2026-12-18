@@ -823,7 +823,8 @@ import {
   type TimedLaunch
 } from './test-helpers/recovery-harness.ts'
 import { observeLaunchCalls } from './test-helpers/launch-calls.ts'
-import { readRetiredKeysRecord, retiredKeysRecordOf, RFC3339_UTC, type RetiredKeySeed } from './test-helpers/retired-keys.ts'
+import { HANDOFF_NOT_APPLIED_PREFIX, handoffNotAppliedLine } from '../src/handoff-outcome.ts'
+import { handoffBindingFor, handoffLines, readHandoffBindings, readRetiredKeysRecord, retiredKeysRecordOf, RFC3339_UTC, type RetiredKeySeed } from './test-helpers/retired-keys.ts'
 import {
   makeDeferredConnect,
   makeStubSlack,
@@ -4038,6 +4039,55 @@ describe('reconcileOrphans: Light Rows get their sweep details from Full Rows', 
     const line = startSweepHoldUnavailableLine(full.instance_id)
     expect(h.errors.filter((value) => value === `[slack] reconcileOrphans: ${line}`)).toHaveLength(1)
     expect(h.startupErrors().filter((value) => value.includes(`[${ORPHAN_CLEANUP_LABEL}] ${line}`))).toHaveLength(1)
+  })
+
+  test.each(['written', 'held', 'shutdown'])('an absent persona loses its handoff before the sweep kill (%s)', async mode => {
+    const { h, p } = buildRecoveryCase()
+    const peer = harnessRow(h, harnessPersona(h, p), { state: 'waiting' })
+    const gone = harnessRow(h, harnessPersona(h, p), {
+      instance_id: personaInstanceId('departed'), state: 'waiting', labels: { service: 'cscb', persona: 'departed' },
+    })
+    h.script({
+      listResult: { spawns: [peer, gone].map(row => cannedListRow(row, 'light')) },
+      getFn: ({ instance_id }) => instance_id === peer.instance_id ? peer : gone,
+    })
+    const binding = handoffBindingFor('departed', h.clock.now())
+    const kept = handoffBindingFor(p, h.clock.now())
+    expect(h.retiredKeys.putHandoffBinding('departed', binding).outcome).toBe('written')
+    expect(h.retiredKeys.putHandoffBinding(p, kept).outcome).toBe('written')
+    if (mode === 'held') h.failRetiredKeyWrites()
+    const at = h.clock.now()
+    const line = handoffNotAppliedLine('departed', binding, 'persona-state-torn-down', at)
+    const kill = h.stub.client.kill.bind(h.stub.client)
+    let atKill: string[] | undefined
+    h.stub.client.kill = params => {
+      atKill = handoffLines(h.stateDir)
+      return kill(params)
+    }
+    const order = recordCallOrder(h)
+    const stopped = mode === 'shutdown'
+    expect(await h.startSweep(() => stopped)).toEqual(sweepResult(stopped
+      ? { listed: 2, kept: 2 }
+      : { listed: 2, kept: 1, killed: 1, recordedAsRetired: 1 }))
+    expect(order).toEqual(stopped ? ['list'] : ['list', 'get', 'get', 'kill', 'findMissing'])
+    expect(h.stub.calls.killCalls).toEqual(stopped ? [] : [{ instance_id: gone.instance_id }])
+    expect(h.stub.calls.getCalls).toEqual(stopped ? [] : [peer, gone].map(row => ({ instance_id: row.instance_id })))
+    expect(atKill).toEqual(stopped ? undefined : [line])
+    expect(h.retiredKeys.handoffBinding(p)).toEqual(kept)
+    expect(h.retiredKeys.handoffBinding('departed')).toEqual(stopped ? binding : undefined)
+    expect(h.retiredKeys.isHeldInMemory('departed')).toBe(mode === 'held')
+    expect(h.retiredKeys.entry('departed')?.cause).toBe(stopped ? undefined : RETIRED_KEY_CAUSE_ABSENT_AT_START)
+    expect(h.retiredKeyWrites.slice(2)).toEqual(stopped ? [] : [{ path: h.retiredKeys.path, ok: mode === 'written' }])
+    expect(retiredKeyLinesIn(h.errors)).toHaveLength(stopped ? 0 : 1)
+    expect(readHandoffBindings(h.stateDir)?.get('departed')).toEqual(mode === 'written' ? undefined : binding)
+    if (mode === 'held') {
+      expect(h.retiredKeys.mark('departed')).toBe(RETIRED_KEYS_WRITTEN)
+      expect(readHandoffBindings(h.stateDir)).toEqual(new Map([[p, kept]]))
+    }
+    expect(h.errors.filter(value => value.startsWith(HANDOFF_NOT_APPLIED_PREFIX))).toEqual(stopped ? [] : [line])
+    expect(handoffLines(h.stateDir)).toEqual(stopped ? [] : [line])
+    expect(h.episodeNotices).toEqual([])
+    expect(h.startupErrors()).toEqual([])
   })
 
   test.each(['ended', 'missing'])('a finished %s unconfigured cscb_<key> stray needs no Full Row verdict or hold and gets no get', async (state) => {

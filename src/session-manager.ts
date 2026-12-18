@@ -763,6 +763,7 @@ import {
   type OldLifeHoldSet,
   type RetiredKeyStore,
 } from './retired-keys.ts'
+import { reportHandoffDiscards, type HandoffOutcomeSink } from './handoff-outcome.ts'
 import {
   RETRY_BLOCK_LAUNCH,
   RETRY_BLOCK_LIVE_ROW_SEQUENCE,
@@ -16393,7 +16394,7 @@ function startSweepSkippedRowOf(
 }
 
 
-function recordAbsentPersonaKeys(keys: readonly string[]): number {
+function recordAbsentPersonaKeys(keys: readonly string[], handoffOutcomeSink?: HandoffOutcomeSink): number {
   if (keys.length === 0) return 0
   const store = retiredKeyStore
   if (store === undefined) {
@@ -16404,7 +16405,8 @@ function recordAbsentPersonaKeys(keys: readonly string[]): number {
     return 0
   }
   try {
-    store.record(keys.map((key) => ({ key, cause: RETIRED_KEY_CAUSE_ABSENT_AT_START })))
+    const recorded = store.record(keys.map((key) => ({ key, cause: RETIRED_KEY_CAUSE_ABSENT_AT_START })))
+    reportHandoffDiscards(handoffOutcomeSink, recorded.removedHandoffs)
   } catch (err) {
     console.error(
       `${SWEEP_LOG_PREFIX}: recording the keys of absent personas' rows as retired failed: ${describeThrownValue(err)}; nothing is recorded`,
@@ -16543,6 +16545,7 @@ export async function reconcileOrphans(
   personaConfig: PersonaConfig,
   clock: KillRetryWait = KILL_RETRY_SYSTEM_CLOCK,
   isShuttingDown: () => boolean = () => false,
+  handoffOutcomeSink?: HandoffOutcomeSink,
 ): Promise<OrphanReconcileResult> {
   if (isDryRun()) {
     console.error('[slack] dry-run: skipping orphan reconciliation')
@@ -16616,7 +16619,7 @@ export async function reconcileOrphans(
     return key !== undefined && personasByKey.has(key) ? [[key, row] as const] : []
   }))
   const context: StartSweepRowContext = { latched, uncertain, ownedRows, personasByKey, home: spawnHomeDir(), deferredLogged: new Set<string>() }
-  const recordedAsRetired = recordAbsentPersonaKeys(absentKeys)
+  const recordedAsRetired = recordAbsentPersonaKeys(absentKeys, handoffOutcomeSink)
   // Begin known persona holds after recording. Strays' listing holds begin
   // beside their lazy Full Row read just before their own kill. Kept latched
   // strays with an eligible hold report the unknown directory without a get.

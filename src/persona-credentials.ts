@@ -64,6 +64,7 @@ import { closeSync, constants as fsConstants, fstatSync, openSync, realpathSync 
 import {
   MAX_RELOAD_FILE_BYTES,
   MAX_RELOAD_FILE_SIZE_TEXT,
+  readErrnoCode,
   readFdAtMost,
   resolveRealPath,
   type Persona,
@@ -99,9 +100,6 @@ const REDACTED = '[redacted]'
 
 /** errno codes meaning the path does not exist (ENOTDIR: an ancestor is not a directory). */
 const MISSING_PATH_CODES: ReadonlySet<string> = new Set(['ENOENT', 'ENOTDIR'])
-
-/** An errno code that is safe to echo: `E` plus upper-case letters and digits. */
-const ERRNO_CODE_RE = /^E[A-Z0-9]+$/
 
 /**
  * Any whitespace (`\s`, which includes U+2028/U+2029) or control character
@@ -255,8 +253,8 @@ export function isMissingPathError(err: unknown): boolean {
 
 /** ` (<code>)` for an echo-safe errno code, otherwise nothing. */
 export function errnoSuffix(err: unknown): string {
-  const code = errnoCode(err)
-  return code !== undefined && ERRNO_CODE_RE.test(code) ? ` (${code})` : ''
+  const code = readErrnoCode(err)
+  return code !== undefined ? ` (${code})` : ''
 }
 
 /**
