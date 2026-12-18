@@ -74,9 +74,11 @@ If either file is missing, the block prints a stderr WARNING naming the missing 
 
 Operator recovery:
 
-On bun ≥ 1.1, run `bun pm -g untrusted` and run `bun pm -g trust claude-slack-channel-bots` only if it lists the package. Trust is optional; the files on disk are the only pass criterion.
+Use Bun >=1.4.1 as required by [Prerequisites](../../../README.md#prerequisites), because the server refuses older runtimes.
 
-The `0 scripts ran … already trusted` exit 1 is harmless and never a rollback trigger. On bun 1.0.x, both subcommands report `unknown command`; skip them.
+Run `bun pm -g untrusted` and run `bun pm -g trust claude-slack-channel-bots` only if it lists the package. Trust is optional; the files on disk are the only pass criterion.
+
+The `0 scripts ran … already trusted` exit 1 is harmless and never a rollback trigger.
 
 If `config.json` or `~/.claude/slack-mcp.json` is missing, run:
 

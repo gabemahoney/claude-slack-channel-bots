@@ -1,3 +1,5 @@
+import * as sessionInUseRetry from '../src/unavailable-retry.ts'
+import { errSessionInUse } from './test-helpers/agent-director-stub.ts'
 import { readPersonaOwnRow, readPersonaOwnRowStatus } from '../src/session-manager.ts'
 import { setOwnRowSettleServices } from '../src/own-row-settle.ts'
 import { isSupportedPersona } from '../src/config.ts'
@@ -8948,4 +8950,37 @@ test('a stopped retry owns no delayed missing-start confirmation or latch', asyn
     setOwnRowSettleServices()
     try { assertNoLeak(h.captured()) } finally { h.cleanup() }
   }
+})
+
+
+describe('b.rdy session-in-use retry cause', () => {
+  test('pin: dedicated cause is session-in-use', () => {
+    expect(sessionInUseRetry.UNAVAILABLE_RETRY_CAUSE_SESSION_IN_USE).toBe('session-in-use')
+  })
+
+  test('a scheduled retry resumes the retained conversation after its holder clears, without replacement or failure accounting', async () => {
+    const h = (harness = makeRecoveryHarness(RETRY_TIMER_ONLY))
+    const [key, peer] = h.keys as [string, string]
+    h.script({ ...collided(h, personaOf(h, key), { state: LIVENESS_DEAD_ROW_ENDED, session_id: 'shared-conversation' }),
+      resumeQueue: [cannedErr(errSessionInUse())],
+    })
+    expect(await h.launch(key)).toEqual({ key, action: SPAWN_ACTION_RETRYING })
+    expect(callCounts(h)).toEqual({ spawnCalls: 1, getCalls: 1, resumeCalls: 1 })
+    expectArmedOnce(h, key, sessionInUseRetry.UNAVAILABLE_RETRY_CAUSE_SESSION_IN_USE)
+    expect(getFailureCount(key)).toBe(0)
+    expectUntouched(h, peer)
+    h.script({
+      statusResult: cannedStatusResult({ state: LIVENESS_DEAD_ROW_ENDED }),
+      statusFn: params => params.instance_id === personaInstanceId(key) && h.stub.calls.resumeCalls.length > 1 ? cannedStatusResult({ state: 'waiting' }) : undefined,
+      spawnQueue: [cannedErr(errInstanceIdCollision())],
+    })
+    await retryNow(h, key)
+    expect(h.attempts).toEqual([expect.objectContaining({ key, retry: 1, mode: UNAVAILABLE_RETRY_MODE_FULL, causes: [sessionInUseRetry.UNAVAILABLE_RETRY_CAUSE_SESSION_IN_USE] })])
+    expect(h.stub.calls.resumeCalls).toEqual(Array.from({ length: 2 }, () => ({ instance_id: personaInstanceId(key), delivery: 'busy_send' })))
+    expect(h.reuseSpawns()).toEqual([])
+    expect(h.stub.calls.killCalls).toEqual([])
+    expect(h.stub.calls.deleteCalls).toEqual([])
+    expect(getFailureCount(key)).toBe(0)
+    expect([h.notices, h.episodeNotices, h.startupErrors()]).toEqual([[], [], []])
+  })
 })

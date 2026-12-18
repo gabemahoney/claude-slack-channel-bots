@@ -29,10 +29,10 @@ exception is `hgx`, which takes a value only as an argument (see
     created on the current VM through mail.tm's API, and its address is also
     in `/tmp/cscb-test-mailbox-address.txt`.
 - On the VM: docker, the `/ci` base image (check with
-  `bun scripts/safe-docker-inspect.ts docker image inspect cscb-ci-base:v16`;
+  `bun scripts/safe-docker-inspect.ts docker image inspect cscb-ci-base:v17`;
   if confirmed missing, run `/ci` once with `CSCB_AD_SRC_DIR` set: see
   `docker/README.md`; an inspection error stops the check, with no raw fallback), Google Chrome
-  (`google-chrome --version`), bun, and `CSCB_AD_SRC_DIR` set to a checkout
+  (`google-chrome --version`), Bun >=1.4.1 (tested on 1.4.4), and `CSCB_AD_SRC_DIR` set to a checkout
   of agent-director's source tree holding the tag of the release the base
   pins (`ARG AD_VERSION` in `docker/Dockerfile.test.base`, `v0.21.1`). A run
   takes its agent-director binary explicitly: the release's
@@ -73,7 +73,7 @@ A VM reboot can loosen these modes: at boot the pod's `fsGroup` re-applies
 its group to the files. After a reboot, check the modes with the `stat`
 above before a run.
 
-The base pins runtime and client `0.21.1`; the runtime's peeled release commit
+The base pins Bun `1.4.4` and runtime and client `0.21.1`; the runtime's peeled release commit
 is `d5a8038014ac47afd793526b777edb58aa050330`. The client pin is independent
 of the unchanged host floor `0.12.0`. A `/ci` admission must pass the
 [pinned-release and cached-base check](../docker/README.md#pinned-agent-director-release-check):

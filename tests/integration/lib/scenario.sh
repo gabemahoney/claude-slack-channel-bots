@@ -53,10 +53,10 @@
 # - installs an EXIT trap that stops every server the scenario started, kills
 #   every process it registered with `track_pid`, in fmk mode stops the
 #   scenario's tmux server and runs the closing enforcement (see "Closing
-#   assertions"), runs the `on_exit` hooks, prints the tail of each state
-#   dir's server.log when the script failed, and removes SCENARIO_ROOT. The
-#   trap signals only a process that is still the scenario's own (see "PIDs"
-#   below).
+#   assertions"), runs the `on_exit` hooks, prints bounded redacted server
+#   and original AD shim log blocks on failure unless SCENARIO_LOG_TAIL_LINES=0,
+#   and removes SCENARIO_ROOT. The trap signals only a process that is still
+#   the scenario's own (see "PIDs" below).
 #
 # fmk mode. Sourcing also:
 # - exports HOME as SCENARIO_HOME, `$SCENARIO_ROOT/home`, so no step reads or
@@ -1506,7 +1506,7 @@ SCENARIO_STOP_CLI_S=90
 # Bound on the burst-shard broker client, in seconds.
 SCENARIO_START_CLI_S=90
 
-# Lines of each server.log the trap prints when the script failed.
+# 0 withholds generic failure evidence; checked hooks may read this as a line count.
 SCENARIO_LOG_TAIL_LINES=40
 
 # The separator between a matcher's fragments (ASCII unit separator).
@@ -1940,12 +1940,14 @@ _scenario_cleanup() {
         for hook in ${_SCENARIO_FAILURE_HOOKS[@]+"${_SCENARIO_FAILURE_HOOKS[@]}"}; do
             ( "${hook}" "${rc}" ) || echo 'recorded: failure retention unavailable' >&2
         done
-        for dir in ${_SCENARIO_STATE_DIRS[@]+"${_SCENARIO_STATE_DIRS[@]}"}; do
-            [[ -f "${dir}/server.log" ]] || continue
-            echo "--- ${TEST_NAME}: last ${SCENARIO_LOG_TAIL_LINES} lines of ${dir}/server.log ---" >&2
-            # Indented, so no dumped line can pass for the runner's FAIL line.
-            tail -n "${SCENARIO_LOG_TAIL_LINES}" "${dir}/server.log" | sed 's/^/  | /' >&2
-        done
+        # The collector emits only bounded, masked logs. Hide startup/runtime
+        # stderr too: collection failure must not leak raw diagnostics or change rc.
+        if [[ "${SCENARIO_LOG_TAIL_LINES:-40}" != 0 && -n "${SCENARIO_ROOT:-}" && -d "${SCENARIO_ROOT}" ]]; then
+            bun "${SCENARIO_FIXTURES:-}/failure-evidence.ts" "${SCENARIO_ROOT}" \
+                "${_SCENARIO_REAL_AD_SHIM_LOG-${SCENARIO_AD_SHIM_LOG:-}}" "${SLACK_STATE_DIR:-}" \
+                ${_SCENARIO_STATE_DIRS[@]+"${_SCENARIO_STATE_DIRS[@]}"} >&2 2>/dev/null \
+                || echo '  | [failure evidence incomplete: collector unavailable]' >&2
+        fi
     fi
     if [[ -n "${SCENARIO_ROOT:-}" && -d "${SCENARIO_ROOT}" ]]; then
         rm -rf "${SCENARIO_ROOT}"

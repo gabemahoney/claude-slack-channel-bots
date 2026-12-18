@@ -25,7 +25,7 @@ import {
   type AdVersionRecheck,
 } from '../src/ad-version-gate.ts'
 import { resetClientForTests } from '../src/agent-director-client.ts'
-import { runAgentDirectorStartupGate } from '../src/agent-director-startup.ts'
+import { CSCB_BUN_VERSION_TOO_OLD, cscbBunTooOldMessage, runAgentDirectorStartupGate } from '../src/agent-director-startup.ts'
 import { KILL_OUTCOME_KILLED, describeKillOutcome, killOutcomeOf } from '../src/checked-kill.ts'
 import {
   CLEAN_RESTART_NOT_RESTARTED_LABEL,
@@ -290,6 +290,26 @@ function onlyEntry(dir: string, classLabel: string): string {
   expect(entries.map((entry) => entry.classLabel)).toEqual([classLabel])
   return entries[0]!.text
 }
+
+test.each(['1.3.12', '1.4.0'])('CSCB Bun %s: real writer persists exactly one refusal before AD construction', async bunVersion => {
+  const exits: number[] = []
+  let constructions = 0
+  try {
+    await expect(runAgentDirectorStartupGate(makePassingGateDeps({
+      bunVersion,
+      createClient: async () => { constructions++; return makeStubClient({ binaryVersion: AGENT_DELIVERY_VERSION }) },
+      recordStartupError: recorderInto(logDir),
+      exit: code => { exits.push(code); throw new Error(`exit(${code})`) },
+    }))).rejects.toThrow('exit(1)')
+    expect(constructions).toBe(0)
+    expect(exits).toEqual([1])
+    expect(onlyEntry(logDir, CSCB_BUN_VERSION_TOO_OLD)).toBe(cscbBunTooOldMessage(bunVersion))
+    const written = readFileSync(join(logDir, LOG_NAME), 'utf8')
+    expect(linesOf(written)).toHaveLength(1)
+    expect(written).toMatch(/^\[\d{4}-\d{2}-\d{2}T/)
+    assertNoLeak(written)
+  } finally { resetClientForTests() }
+})
 
 /** Fails unless `text` holds every one of `named` and none of `absent`. */
 function expectNames(text: string, named: readonly string[], absent: readonly string[] = []): void {

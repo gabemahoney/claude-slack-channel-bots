@@ -428,6 +428,46 @@ const CLASS_BY_ERROR_CLASS: ReadonlyArray<readonly [AdErrorConstructor, AdErrorC
 // Classifier
 // ---------------------------------------------------------------------------
 
+/** Validated facts from the pinned client's undeclared resume-refusal envelope. */
+export interface SessionInUseDetails {
+  readonly session_id: string
+  readonly holder_instance_id: string
+  /** Validated raw live state; displayed and terminal states are refused. */
+  readonly holder_state: string
+}
+
+/**
+ * Decode only the exact undeclared session refusal on resume. Native classes
+ * retain their meaning even if renamed; descriptions and holder identifiers
+ * confer no authority to act on another row. Pure and never throws.
+ */
+export function sessionInUseDetailsOf(value: unknown): SessionInUseDetails | undefined {
+  try {
+    if (!isAgentDirectorError(value)) return undefined
+    let details: unknown
+    if (Object.getPrototypeOf(value) === AgentDirectorError.prototype) {
+      if (readProp(value, 'verb') !== 'resume' || readProp(value, 'errName') !== 'ErrSessionInUse') return undefined
+      details = readProp(value, 'errDetails')
+    } else if (isAdErrorInstance(value, ErrUnknownErrorName)) {
+      const envelope = readProp(value, 'envelope')
+      if (typeof envelope !== 'object' || envelope === null || Array.isArray(envelope)) return undefined
+      if (readProp(value, 'unknownName') !== 'ErrSessionInUse' || readProp(envelope, 'err_name') !== 'ErrSessionInUse') return undefined
+      details = readProp(envelope, 'err_details')
+    } else return undefined
+    if (typeof details !== 'object' || details === null || Array.isArray(details)) return undefined
+    const session_id = readProp(details, 'session_id')
+    const holder_instance_id = readProp(details, 'holder_instance_id')
+    const holder_state = readProp(details, 'holder_state')
+    if (typeof session_id !== 'string' || session_id.length === 0 ||
+        typeof holder_instance_id !== 'string' || holder_instance_id.length === 0) return undefined
+    switch (holder_state) {
+      case 'pending': case 'waiting': case 'working': case 'ask_user': case 'check_permission':
+        return { session_id, holder_instance_id, holder_state }
+      default: return undefined
+    }
+  } catch { return undefined }
+}
+
 /** What {@link classifyAdError} answers for one thrown value. */
 export interface AdErrorClassification {
   /** The value's class. */
@@ -455,6 +495,7 @@ export function classifyAdError(value: unknown): AdErrorClassification {
     if (!isAgentDirectorError(value)) return { errorClass: AD_ERROR_CLASS_UNAVAILABLE }
     if (isAdErrorInstance(value, ErrSubmissionUnconfirmed)) return { errorClass: AD_ERROR_CLASS_STATE }
     if (cantSendDetailsOf(value)) return { errorClass: AD_ERROR_CLASS_STATE }
+    if (sessionInUseDetailsOf(value)) return { errorClass: AD_ERROR_CLASS_STATE }
     if (isAdErrorInstance(value, ErrUnknownErrorName)) {
       return classifyUnknownName(readProp(value, 'unknownName'), readProp(readProp(value, 'envelope'), 'err_description'))
     }

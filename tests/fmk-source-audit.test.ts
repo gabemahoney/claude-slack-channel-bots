@@ -2697,6 +2697,24 @@ function jqKeywordFindings(file: string, source: string): string[] {
   return findings
 }
 
+// Read once: native compiler outcomes differ, while the audit's jq 1.6
+// portability policy stays the same on both verified host versions.
+const hostJqVersion = (() => {
+  const result = spawnSync('jq', ['--version'], {
+    encoding: 'utf8', timeout: 2000,
+    env: hostSafeChildEnv(process.env.HOME!, { tools: ['jq'] }),
+  })
+  const requirement = 'jq prerequisite: these tests require verified jq 1.6 or jq 1.7.x'
+  if (result.error || result.signal || result.status !== 0 || result.stderr !== '') {
+    throw new Error(`${requirement}; cannot execute jq --version (${result.error?.message ?? result.signal ?? `exit ${result.status}`}). Install jq before running these tests.`)
+  }
+  const version = result.stdout.trim()
+  if (!/^jq-1\.(?:6|7(?:\.\d+)?)$/.test(version)) {
+    throw new Error(`${requirement}; found ${JSON.stringify(version)}.`)
+  }
+  return version
+})()
+
 describe('shell jq keyword audit and Test 18 executable programs', () => {
   let home: string
   const source = () => readFileSync(join(import.meta.dir, 'integration/test-18-fmk-wedged.sh'), 'utf8')
@@ -2749,14 +2767,20 @@ jq --argjson end_cursor 3 '{"end": $end_cursor}'
   // Independent inventory: the generated binding/reference matrix cannot
   // establish completeness if its own input table loses a reserved token.
   test.each('as import include module def if then elif else end and or reduce foreach try catch label break'.split(' '))(
-    'host jq rejects reserved variable %s and the audit catches it', name => {
+    'host jq has the version-specific outcome for reserved variable %s and the audit catches it', name => {
       const command = `jq -n --arg ${name} value '$${name}'`
       const result = execute(command, '')
       expect(result.error).toBeUndefined()
       expect(result.signal).toBeNull()
-      expect(result.status).toBe(3)
-      expect(result.stderr).toContain('syntax error')
-      expect(result.stdout).toBe('')
+      if (hostJqVersion === 'jq-1.6') {
+        expect(result.status).toBe(3)
+        expect(result.stderr).toContain('syntax error')
+        expect(result.stdout).toBe('')
+      } else {
+        expect(result.status).toBe(0)
+        expect(result.stderr).toBe('')
+        expect(result.stdout).toBe('"value"\n')
+      }
       expect(jqKeywordFindings('control.sh', command)).toEqual([
         `control.sh: jq-keyword-binding: --arg ${name}`,
         `control.sh: jq-keyword-reference: $${name}`,
@@ -2790,38 +2814,42 @@ jq --argjson end_cursor 3 '{"end": $end_cursor}'
   // jq as well as the audit. Only the synthetic input redirect is substituted.
   const binding = 'control.sh: jq-keyword-binding: --arg label'
   const reference = 'control.sh: jq-keyword-reference: $label'
-  test.each<readonly [string, string, string[], number, string]>([
-    ['input redirect before options', "jq -e < fixture --arg label v '$label'", [binding, reference], 3, ''],
-    ['quoted executable', "'jq' -n --arg label v '$label'", [binding, reference], 3, ''],
-    ['escaped executable', "j\\q -n --arg label v '$label'", [binding, reference], 3, ''],
-    ['continued executable', "jq\\\n -n --arg label v '$label'", [binding, reference], 3, ''],
-    ['inline shell comment', "true # jq --arg label v '$label'", [], 0, ''],
-    ['quoted echo text', `echo " jq --arg label v '$label'"`, [], 0, " jq --arg label v ''\n"],
-    ['args before program', "jq -n --args '$label'", [reference], 3, ''],
-    ['jsonargs before program', "jq -n --jsonargs '$label'", [reference], 3, ''],
-    ['args after program', "jq -n '.' --args label", [], 0, 'null\n'],
-    ['jsonargs after program', `jq -n '.' --jsonargs '"label"'`, [], 0, 'null\n'],
-    ['positional string containing binding text', "jq -n '$ARGS.positional' --args -- '--arg label $label'", [], 0, '[\n  "--arg label $label"\n]\n'],
-    ['program before data boundary', "jq -n '$label' -- ignored", [reference], 3, ''],
-    ['double dash data boundary', "jq -n '$ARGS.positional' --args -- --arg label '$label'", [], 0, '[\n  "--arg",\n  "label",\n  "$label"\n]\n'],
-    ['nested interpolation', String.raw`jq -n '"value=\((1) + $label)"'`, [reference], 3, ''],
-    ['multiline interpolation', `jq -n '"value=\\(\n(1) + $label\n)"'`, [reference], 3, ''],
-    ['nested string interpolation', String.raw`jq -n '"outer=\("inner=\($label)")"'`, [reference], 3, ''],
-    ['escaped backslash', String.raw`jq -n '"\\($label)"'`, [], 0, '"\\\\($label)"\n'],
-    ['odd backslash parity', String.raw`jq -n '"\\\($label)"'`, [reference], 3, ''],
-    ['jq inline comment', "jq -n '. # $label\n'", [], 0, 'null\n'],
-    ['comment inside interpolation', `jq -n '"value=\\((1) # $end\n + $label)"'`, [reference], 3, ''],
-    ['string data inside interpolation', String.raw`jq -n '"value=\("$label")"'`, [], 0, '"value=$label"\n'],
-  ])('round 2 boundary: %s', (_name, command, findings, status, stdout) => {
+  // Columns retain jq 1.6's status/stdout; the final column gives jq 1.7's
+  // status/stdout/diagnostic, or undefined when both versions agree.
+  test.each<readonly [string, string, string[], number, string, (readonly [number, string, string]) | undefined]>([
+    ['input redirect before options', "jq -e < fixture --arg label v '$label'", [binding, reference], 3, '', [0, '"v"\n', '']],
+    ['quoted executable', "'jq' -n --arg label v '$label'", [binding, reference], 3, '', [0, '"v"\n', '']],
+    ['escaped executable', "j\\q -n --arg label v '$label'", [binding, reference], 3, '', [0, '"v"\n', '']],
+    ['continued executable', "jq\\\n -n --arg label v '$label'", [binding, reference], 3, '', [0, '"v"\n', '']],
+    ['inline shell comment', "true # jq --arg label v '$label'", [], 0, '', undefined],
+    ['quoted echo text', `echo " jq --arg label v '$label'"`, [], 0, " jq --arg label v ''\n", undefined],
+    ['args before program', "jq -n --args '$label'", [reference], 3, '', [3, '', '$label is not defined']],
+    ['jsonargs before program', "jq -n --jsonargs '$label'", [reference], 3, '', [3, '', '$label is not defined']],
+    ['args after program', "jq -n '.' --args label", [], 0, 'null\n', undefined],
+    ['jsonargs after program', `jq -n '.' --jsonargs '"label"'`, [], 0, 'null\n', undefined],
+    ['positional string containing binding text', "jq -n '$ARGS.positional' --args -- '--arg label $label'", [], 0, '[\n  "--arg label $label"\n]\n', undefined],
+    ['program before data boundary', "jq -n '$label' -- ignored", [reference], 3, '', [3, '', '$label is not defined']],
+    ['double dash data boundary', "jq -n '$ARGS.positional' --args -- --arg label '$label'", [], 0, '[\n  "--arg",\n  "label",\n  "$label"\n]\n', undefined],
+    ['nested interpolation', String.raw`jq -n '"value=\((1) + $label)"'`, [reference], 3, '', [3, '', '$label is not defined']],
+    ['multiline interpolation', `jq -n '"value=\\(\n(1) + $label\n)"'`, [reference], 3, '', [3, '', '$label is not defined']],
+    ['nested string interpolation', String.raw`jq -n '"outer=\("inner=\($label)")"'`, [reference], 3, '', [3, '', '$label is not defined']],
+    ['escaped backslash', String.raw`jq -n '"\\($label)"'`, [], 0, '"\\\\($label)"\n', undefined],
+    ['odd backslash parity', String.raw`jq -n '"\\\($label)"'`, [reference], 3, '', [3, '', '$label is not defined']],
+    ['jq inline comment', "jq -n '. # $label\n'", [], 0, 'null\n', undefined],
+    ['comment inside interpolation', `jq -n '"value=\\((1) # $end\n + $label)"'`, [reference], 3, '', [3, '', '$label is not defined']],
+    ['string data inside interpolation', String.raw`jq -n '"value=\("$label")"'`, [], 0, '"value=$label"\n', undefined],
+  ])('round 2 boundary: %s', (_name, command, findings, status, stdout, jq17) => {
     writeFileSync(join(home, 'fixture'), '{}\n')
     expect(jqKeywordFindings('control.sh', command)).toEqual(findings)
     const result = execute(command.replace('< fixture', `< '${join(home, 'fixture')}'`), '')
     expect(result.error).toBeUndefined()
     expect(result.signal).toBeNull()
-    expect(result.status).toBe(status)
-    expect(result.stdout).toBe(stdout)
-    if (status === 0) expect(result.stderr).toBe('')
-    else expect(result.stderr).toContain('unexpected label')
+    const [expectedStatus, expectedStdout, diagnostic] = hostJqVersion !== 'jq-1.6' && jq17
+      ? jq17 : [status, stdout, status === 0 ? '' : 'unexpected label']
+    expect(result.status).toBe(expectedStatus)
+    expect(result.stdout).toBe(expectedStdout)
+    if (diagnostic === '') expect(result.stderr).toBe('')
+    else expect(result.stderr).toContain(diagnostic)
   })
 
   test.each(['--arg', '--argjson', '--slurpfile', '--rawfile'])(
@@ -4618,6 +4646,69 @@ ${leg.slice(editStart, leg.indexOf('\n', apply))}`, ['jq'])
     expect(authority.config().personas).toEqual([preview])
     expect(authority.sourceBytes()).toEqual(bytes)
     assertNoLeak(authority.snapshot())
+  })
+  // Execute only the extracted snapshot helper against inert store JSON. Never
+  // source the integration harness or start AD/tmux on the development host.
+  const refusalRow = {
+    instance_id: 'fixture-row', agent: 'claude', state: 'waiting', settled_state: 'waiting',
+    session_id: 'shared-session', jsonl_path: '/fixture/shared.jsonl', row_version: 7,
+    life_number: 2, started_at: '2026-12-17T00:00:00Z', ended_at: null,
+    launch_started_at: null, pid: 123, proc_starttime: '456', launch_token: '0123456789abcdef',
+    tmux_session_name: 'fixture-session', tmux_socket: '/fixture/tmux', tmux_server_pid: 101,
+    tmux_server_started: 1000, tmux_server_starttime: '111', pane_id: '%1', pane_pid: 122,
+    pane_starttime: '455', launch_owner_pid: null, launch_owner_starttime: null, launch_owner_pidns: null,
+  }
+  const refusalSource = () => readFileSync(join(import.meta.dir, 'integration/test-19-fmk-reuse.sh'), 'utf8')
+  const compareRefusalRows = (before: unknown, after: unknown): string => {
+    writeFileSync(join(home, 'before.json'), JSON.stringify(before))
+    writeFileSync(join(home, 'after.json'), JSON.stringify(after))
+    return shell(`${helper('t19_refusal_row_snapshot', refusalSource())}
+ad_store_row() { cat "$HOME/$1.json"; }
+fail() { exit 1; }
+before="$(t19_refusal_row_snapshot before)" || exit 1
+after="$(t19_refusal_row_snapshot after)" || exit 1
+[[ "$before" == "$after" ]]
+printf '%s' "$?"`, ['jq', 'cat'])
+  }
+  test.each(['ended', 'waiting'])('test-19 refusal snapshot tolerates asynchronous bookkeeping on %s rows', state => {
+    const before = [{ ...refusalRow, state, settled_state: state, process_evidence: null,
+      liveness_unverified_since: null, observation_checked_at: 1000 }]
+    const after = [{ ...before[0], process_evidence: '{"confirmed_at":2000}',
+      liveness_unverified_since: '2026-12-17T00:00:02Z', observation_checked_at: 2000,
+      future_bookkeeping_column: 'new observation' }]
+    expect(compareRefusalRows(before, before)).toBe('0')
+    expect(compareRefusalRows(before, after)).toBe('0')
+  })
+  test.each(Object.keys(refusalRow))('test-19 refusal snapshot catches a changed %s', field => {
+    const before = [refusalRow]
+    const previous = (refusalRow as Record<string, unknown>)[field]
+    const changed = typeof previous === 'number' ? previous + 1 : previous === null ? 'new-value' : `${previous}-changed`
+    expect(compareRefusalRows(before, [{ ...refusalRow, [field]: changed }])).toBe('1')
+  })
+  test.each([
+    ['absent', []], ['duplicate', [refusalRow, refusalRow]],
+    ['incomplete', [{ ...refusalRow, row_version: undefined }]],
+  ] as const)(
+    'test-19 refusal snapshot fails closed on an %s store row', (_label, rows) => {
+      writeFileSync(join(home, 'row.json'), JSON.stringify(rows))
+      const output = shell(`${helper('t19_refusal_row_snapshot', refusalSource())}
+ad_store_row() { cat "$HOME/row.json"; }
+fail() { exit 1; }
+(t19_refusal_row_snapshot fixture) >/dev/null 2>&1
+printf '%s' "$?"`, ['jq', 'cat'])
+      expect(output).toBe('1')
+    },
+  )
+  test('test-19 uses refusal snapshots for both the target and holder comparisons', () => {
+    const leg = helper('t19_session_in_use', refusalSource())
+    for (const statement of [
+      'before="$(t19_refusal_row_snapshot "${R_ID}")"',
+      'holder_before="$(t19_refusal_row_snapshot "${S_ID}")"',
+      'after="$(t19_refusal_row_snapshot "${R_ID}")"',
+      '[[ "${after}" == "${before}" ]]',
+      '[[ "$(t19_refusal_row_snapshot "${S_ID}")" == "${holder_before}" ]]',
+    ]) expect(leg).toContain(statement)
+    expect(leg).not.toContain('$(ad_store_row ')
   })
   test.each([
     ['valid', { session_id: 'new', prior_sessions: [{ session_id: 'old', jsonl_path: '/archived' }] }, true],
@@ -8149,7 +8240,7 @@ ${body}`], { encoding: 'utf8', timeout: 2000, env: hostSafeChildEnv(root, { tool
 
 // Execute Test 72's own jq programs and complete peer observer; no scenario,
 // worker, image marker or native client is started by these inert controls.
-describe('Test 72 Agent Delivery jq 1.6 predicates', () => {
+describe('Test 72 Agent Delivery predicates on verified host jq', () => {
   const source = readFileSync(join(import.meta.dir, 'integration/test-72-fmk-agent-delivery.sh'), 'utf8')
   const helper = (name: string) => {
     const matches = [...source.matchAll(new RegExp(`^${name}\\(\\) \\{[\\s\\S]*?^\\}`, 'gm'))]
@@ -8173,9 +8264,9 @@ describe('Test 72 Agent Delivery jq 1.6 predicates', () => {
     '--arg', 'key', row.labels.persona, '--arg', 'coverage', row.busy_send, '--arg', 'cwd', row.cwd,
     '--arg', 'sid', row.session_id, filter], { input: JSON.stringify(value), encoding: 'utf8', timeout: 2000,
     env: hostSafeChildEnv(home, { tools: ['jq'] }) })
-  test('jq executable is the required 1.6', () => {
-    const result = spawnSync('jq', ['--version'], { encoding: 'utf8', timeout: 2000, env: hostSafeChildEnv(home, { tools: ['jq'] }) })
-    expect(result.status).toBe(0); expect(result.stdout.trim()).toBe('jq-1.6')
+  test('jq executable is verified jq 1.6 or jq 1.7.x', () => {
+    expect(hostJqVersion, `jq prerequisite: require verified jq 1.6 or jq 1.7.x; found ${hostJqVersion}`)
+      .toMatch(/^jq-1\.(?:6|7(?:\.\d+)?)$/)
   })
   test.each([
     ['valid row', ready, row, true],

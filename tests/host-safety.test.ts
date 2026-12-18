@@ -1495,6 +1495,98 @@ describe('static audit: the preload refuses before anything else', () => {
   })
 })
 
+describe('static audit: Bun floor follows HOME admission before test setup', () => {
+  function floorOrderProblems(source: string): string[] {
+    const sf = parse(source)
+    const statements = sf.statements.filter(statement => !ts.isImportDeclaration(statement))
+    const calls: ts.CallExpression[] = []
+    forEachNode(sf, node => { if (ts.isCallExpression(node)) calls.push(node) })
+    const floorCalls = calls.filter(call => call.expression.getText(sf) === 'bunTestFloorRefusal')
+    if (floorCalls.length !== 1) return ['expected exactly one Bun floor decision']
+    const floor = floorCalls[0]!
+    const problems: string[] = []
+    if (floor.arguments.length !== 1 || floor.arguments[0]!.getText(sf) !== 'Bun.version') problems.push('floor does not check Bun.version')
+    const loop = statements[0]
+    if (loop === undefined || !ts.isForOfStatement(loop) || floor.getStart(sf) < loop.end) problems.push('floor precedes HOME admission')
+
+    // A direct top-level initializer executes now; a nested call may never execute.
+    const decision = statements[1]
+    const declaration = decision !== undefined && ts.isVariableStatement(decision)
+      && (decision.declarationList.flags & ts.NodeFlags.Const) !== 0
+      && decision.declarationList.declarations.length === 1 ? decision.declarationList.declarations[0] : undefined
+    if (declaration?.initializer !== floor || !ts.isIdentifier(declaration.name)) {
+      problems.push('floor is not a direct top-level const initializer immediately after HOME admission')
+      return problems
+    }
+    const resultName = declaration.name.text
+    const isResult = (node: ts.Node): boolean => ts.isIdentifier(node) && node.text === resultName
+    const refusal = statements[2]
+    const condition = refusal !== undefined && ts.isIfStatement(refusal) ? refusal.expression : undefined
+    if (refusal === undefined || !ts.isIfStatement(refusal) || refusal.elseStatement !== undefined
+      || condition === undefined || !ts.isBinaryExpression(condition)
+      || condition.operatorToken.kind !== ts.SyntaxKind.ExclamationEqualsEqualsToken
+      || !isResult(condition.left) || condition.right.kind !== ts.SyntaxKind.NullKeyword) {
+      problems.push('decision is not immediately followed by its non-null refusal branch')
+      return problems
+    }
+    const body = ts.isBlock(refusal.thenStatement) ? refusal.thenStatement.statements : []
+    const callOf = (statement: ts.Statement | undefined): ts.CallExpression | undefined => statement !== undefined
+      && ts.isExpressionStatement(statement) && ts.isCallExpression(statement.expression) ? statement.expression : undefined
+    const write = callOf(body[0]), exit = callOf(body[1])
+    const message = write?.arguments[0]
+    const writesMessage = message !== undefined && (isResult(message)
+      || (ts.isBinaryExpression(message) && message.operatorToken.kind === ts.SyntaxKind.PlusToken
+        && isResult(message.left) && ts.isStringLiteral(message.right) && message.right.text === '\n')
+      || (ts.isTemplateExpression(message) && message.head.text === '' && message.templateSpans.length === 1
+        && isResult(message.templateSpans[0]!.expression) && message.templateSpans[0]!.literal.text === '\n'))
+    if (write?.expression.getText(sf) !== 'process.stderr.write' || write.arguments.length !== 1 || !writesMessage) problems.push('refusal does not write its message directly to stderr')
+    if (exit?.expression.getText(sf) !== 'process.exit' || exit.arguments.length !== 1
+      || !ts.isNumericLiteral(exit.arguments[0]!) || exit.arguments[0]!.text !== '78') problems.push('refusal does not exit 78 immediately after stderr')
+    if (body.length !== 2) problems.push('refusal contains setup or other work')
+    return problems
+  }
+
+  const home = 'for (const home of launchTimeHomes()) { checkHome(home) }'
+  const floor = 'const refusal = bunTestFloorRefusal(Bun.version)'
+  const write = "process.stderr.write(refusal + '\\n')"
+  const exit = 'process.exit(78)'
+  const branch = `if (refusal !== null) { ${write}; ${exit} }`
+  const setup = "const home = mkdtempSync('/tmp/fixture-')"
+  const source = (decision = floor, refusal = branch): string => `${home}\n${decision}\n${refusal}\n${setup}`
+
+  test.each([
+    ['missing', source('')],
+    ['before HOME admission', `${floor}\n${home}\n${branch}\n${setup}`],
+    ['after making a directory', `${home}\n${setup}\n${floor}\n${branch}`],
+    ['after environment redirection', `${home}\npreloadRedirectedEnv()\n${floor}\n${branch}\n${setup}`],
+    ['wrong version', source(floor.replace('Bun.version', "'1.4.4'"))],
+    ['duplicate decisions', `${source()}\nbunTestFloorRefusal(Bun.version)`],
+    ['inside an uncalled function', source('function neverCalled() { return bunTestFloorRefusal(Bun.version) }')],
+    ['inside a never-taken branch', source(`if (false) { ${floor} }`)],
+    ['missing refusal branch', source(floor, '')],
+    ['inverted refusal branch', source(floor, branch.replace('!==', '==='))],
+    ['missing stderr write', source(floor, `if (refusal !== null) { ${exit} }`)],
+    ['wrong stderr message', source(floor, branch.replace(write, "process.stderr.write('unrelated')"))],
+    ['missing exit', source(floor, `if (refusal !== null) { ${write} }`)],
+    ['wrong exit code', source(floor, branch.replace('exit(78)', 'exit(1)'))],
+    ['setup before refusal', source(floor, `preloadRedirectedEnv()\n${branch}`)],
+    ['setup within refusal', source(floor, `if (refusal !== null) { ${setup}; ${write}; ${exit} }`)],
+  ] as const)('flags a floor decision %s', (_label, text) => {
+    expect(floorOrderProblems(text).length).toBeGreaterThan(0)
+  })
+
+  test.each([
+    ['a string concatenation', source()],
+    ['a template literal and another result name', source().replaceAll('refusal', 'reason').replace("reason + '\\n'", '`${reason}\\n`')],
+  ])('allows HOME admission, decision and enforced refusal before setup: %s', (_label, text) => {
+    expect(floorOrderProblems(text!)).toEqual([])
+  })
+
+  test('current preload checks Bun.version and enforces refusal immediately after the HOME refusal loop', () => {
+    expect(floorOrderProblems(readFileSync(PRELOAD_PATH, 'utf8'))).toEqual([])
+  })
+})
+
 describe('static audit: the guard loads nothing that runs before the refusal', () => {
   const flagged: [label: string, rule: RegExp, source: string][] = [
     ['in the preload, a side-effect import of a src/ module', PRELOAD_LOADS, "import '../../src/config.ts'"],

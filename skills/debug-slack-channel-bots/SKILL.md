@@ -315,6 +315,11 @@ was started with, which may differ from your shell's. Releases up to 0.14.0
 kept it in `~/.claude/channels/slack`, and 0.15.0 in `~/.config/cscb`; see
 [The state directory's location and its move at start](#the-state-directorys-location-and-its-move-at-start).
 
+**Message text.** `server.log` and its rotated copies hold message text
+regardless of `message_archive_db`, including events that were not delivered.
+Protect these files; see [Message text and privacy](../../docs/server-settings.md#message-text-and-privacy)
+for the exact scope and excerpt sizes.
+
 ```sh
 STATE="${SLACK_STATE_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/claude-slack-channel-bots}"
 ls -l "$STATE"/server.log*
@@ -3364,6 +3369,10 @@ agent-director delivery route recover this way even at
 `session_restart_delay: 0`. Messages already held by agent-director keep
 their original identity across resume and are not resent.
 
+If resume reports `ErrSessionInUse`, covered reconnect defers without another
+pause and keeps its conversation and queued work. Follow
+[the session-in-use remedy](#resume-refused-because-another-row-records-the-session).
+
 If resume instead reports `ErrNoSessionId`, `ErrJsonlNeverWritten` or
 `ErrJsonlMissing`, nothing was launched: CSCB brings up the same persona fresh
 on its existing instance id. `ErrJsonlMissing` first runs the usual diagnosis
@@ -5901,6 +5910,36 @@ At startup and before launches, CSCB removes recognized retired CSCB hook comman
 
 ---
 
+## Resume refused because another row records the session
+
+The `ErrSessionInUse` refusal means another live agent-director row records
+the persona's session. The log includes `another live row records this session;
+session-in-use, nothing launched or counted`, followed by one of:
+
+| Log ending | Retry owner |
+|---|---|
+| `the retry timer is armed` | Ordinary persona retry, cause `session-in-use`. |
+| `the retry timer could not be armed` | Current eligibility or a hold prevents arming; resolve that condition too. |
+| `the sequence ends without its launch` | The live-row sequence ends and owns the eligible retry. |
+| `covered reconnect is deferred` | Covered reconnect's existing lifecycle or delivery retry. It does not repeat the pause. |
+
+CSCB keeps the persona's row, session and queue. It counts no launch failure
+and does not kill, reuse, start fresh, delete or attach to the other row in
+response. A prior tmux-conflict latch clears before the eligible retry is armed.
+
+Wait until the other row no longer records this session as live. If it needs
+intervention, have its owner finish or switch that conversation normally;
+keep both rows.
+
+Never automatically kill the holder or remove its row to force a retry. The next eligible retry can resume once the condition clears.
+
+With older CSCB paired with guarded AD, covered reconnect can instead report
+`automatic reconnect disabled` after its uncertain-outcome deadline. Clearing
+the holder alone does not restart that exhausted recovery: after resolving
+the holder, follow [the unconfirmed-recovery guidance](#covered-delivery-is-held-or-unconfirmed).
+
+---
+
 ## agent-director refuses a persona: it is retried on its own
 
 When agent-director refuses the calls that bring a persona back (it is
@@ -6781,7 +6820,7 @@ agent-director get --instance-id <id>
 | `[slack] live-row-sequence: <ref>: step 6: <resume\|reuse> — <reason>` | The old instance is gone, and the server launches the persona again: `resume` keeps its conversation (`the row has a session id and the persona keeps its conversation`); `reuse` starts it fresh under the same instance id, with `<reason>` one of `the key is retired`, `the persona does not keep its conversation`, `there is no row`, `the row has no session id`, `the persona is not in the applied configuration`, `resume_enabled is false`, `the row's cwd differs from the persona's working directory`, `the row's config_dir label is missing or differs` or `the row's model or effort differs from the persona's`. Nothing. |
 | `[slack] live-row-sequence: <ref>: launched (<resume\|reuse>; result=<result>) — runs=<n> kills=<n> judged=<n>; no cause armed by the sequence; the launch's success arms the pending-only watch (pending-row)` | The end line of a replacement whose launch succeeded: the new instance is watched while it starts, as after any launch (`unavailable-retry: persona=<key> armed in pending-only mode (pending-row) …`, unless the persona's retries were already waiting). `no retry timer armed` in its place: the launch reconnected or did nothing. Nothing. |
 | `[slack] live-row-sequence: <ref>: the launch failed (<resume\|reuse>; result=<result>[, refused][, stopping]) — runs=<n> kills=<n> judged=<n>; <armed>` | The replacement's launch did not succeed (`<result>` `failed`, `deferred`, `latched` or `held`; `held`: see [A persona posts a Cannot launch notice](#a-persona-posts-a-cannot-launch-notice)). Nothing more is called. `<armed>` is `the retry timer armed (sequence-ended-without-launch)`: the persona is retried later; `the retry timer armed by the launch (pending-only)`: the launch failed with `ErrTmuxSessionCreate`, `ErrDeliveryMissing` or `ErrDeliveryUnsupported` and started the persona's retries itself, in pending-only mode; or `no retry timer armed` when the launch held the persona, the server is stopping, or the persona's teardown or the server's shutdown stopped the replacement. Follow the launch's own lines just before it. |
-| `[slack] live-row-sequence: <ref>: not launched (<resume\|reuse>; <why>) — runs=<n> kills=<n> judged=<n>; the retry timer armed (<cause>)` | No launch was made. `<why>`: `not-resumable` (agent-director said the instance can't be resumed and the row was then not found starting; the line ends `the retry timer armed (spawn-not-resumable-lost-race)`), `not-resumable-pending` (the same, but the row was starting again), `not-applied` (the persona left the configuration), `reuse-collision` (the `reuse` launch found the instance id's row live again, so nothing was launched and nothing is counted; the line ends `the retry timer armed (collision)`), `stopped` (the persona was held, or its teardown or the server's shutdown began, while the launch waited for another launch of it; the line then ends `no retry timer armed`: follow the *Held:* entry if one was posted) or `capped` (the persona reached the restart limit while the replacement ran, after its `not launching … — the persona reached the restart cap while its sequence ran` line; the line ends `no retry timer armed`: see [A persona's resumed launch ends before it reports in](#a-personas-resumed-launch-ends-before-it-reports-in)). `<cause>` is `collision` for `reuse-collision`, `spawn-not-resumable-lost-race` for `not-resumable` and `sequence-ended-without-launch` otherwise; the line ends `no retry timer armed` instead when the persona is held. The persona's retries start, except for `stopped` and `capped`; for a persona no longer in the configuration they stop at their first retry, with no call. Nothing; for `capped`, restart the server to retry the persona once the cause of its failed launches is fixed. |
+| `[slack] live-row-sequence: <ref>: not launched (<resume\|reuse>; <why>) — runs=<n> kills=<n> judged=<n>; the retry timer armed (<cause>)` | No launch was made or counted; `<why>` is `session-in-use` (another row records the session), `not-resumable` (the resume lost a race), `not-resumable-pending` (the row is starting again), `not-applied` (the persona left the configuration), `reuse-collision` or `spawn-collision` (the row turned live), `stopped` (held, teardown or shutdown), or `capped` (the restart limit was reached while the replacement ran). `<cause>` is `session-in-use` for that refusal, `collision` for either collision, `spawn-not-resumable-lost-race` for `not-resumable`, and `sequence-ended-without-launch` otherwise; `stopped`, `capped` or a held persona instead end with `no retry timer armed`, and a removed persona's retries stop at their first check without a call. For `session-in-use`, follow [Resume refused because another row records the session](#resume-refused-because-another-row-records-the-session); for `capped`, fix the [failed resumed launches](#a-personas-resumed-launch-ends-before-it-reports-in) before restarting the server; otherwise follow the preceding launch lines or any *Held:* notice. |
 | `[slack] live-row-sequence: <ref>: the row is finished (no launch) — runs=<n> kills=<n> judged=<n>; no retry timer armed` | The no-launch form ended with the old instance's row finished. Nothing. |
 | `[slack] live-row-sequence: <ref>: stopped at step <3\|4>: a run did not judge the pending row; no alert, no further kill, nothing counted — runs=<n> kills=<n> judged=<n>; the retry timer armed (sequence-not-judged)` | The end line after a `not judged` check (above): the old instance is still starting. The persona's retries start, followed by `[slack] unavailable-retry: persona=<key> armed (sequence-not-judged) — first retry in 30 s` (no line when they were already running). Nothing: the server retries on its own. |
 | `[slack] live-row-sequence: <ref>: aborted at step <1\|4> by the kill's class <class>[ (the persona latched)] — runs=<n> kills=<n> judged=<n>; <armed>` | The kill did not succeed (`<class>`: `UNAVAILABLE`, `CONFLICT`, `UNUSABLE_NAME`, `CONFIG`, `ENVIRONMENT` or `UNCLASSIFIED`). Nothing is launched over the old instance. With ` (the persona latched)` the persona is held (its *Held:* notice follows) and nothing is retried; otherwise it is retried later. A *Kill failed* notice may come with it. Follow the *Held:* entry, or the *Kill failed* entry, the persona's notice names. |
@@ -6817,7 +6856,7 @@ agent-director get --instance-id <id>
 | `[slack] Restart for persona=<key> goes no further <where> — its live-row sequence runs; nothing more is called for it, nothing recorded (sequence-waiting)` | A restart was under way when the server began replacing the persona's old instance (a launch found its row still running but could not keep it), so the restart stopped there: nothing more is checked, killed or launched, and the replacement decides the outcome. `<where>` is `after its liveness probe`, `after its escalate-dead reconnect`, `after its re-probe`, `before its relaunch decision`, `before its launch` or `after its launch`. A retry comes back later, its line naming `live-row-sequence-waiting`. Nothing. |
 | `[slack] live-row-sequence: <ref>: no sequence registry is installed — nothing started` | Seen only in tests and development runs; a running server always has its registry. Report it as a bug if a running server logs it. |
 | `[slack] stopping the live-row sequences on shutdown failed: <error>` | An internal error while the server was stopping; the shutdown went on. Report it as a bug if it repeats. |
-| `[slack] unavailable-retry: persona=<key> armed (sequence-not-judged) — first retry in 30 s`, `… armed (sequence-ended-without-launch) — first retry in 30 s` | A replacement ended without launching the persona (not judged, or any other end above), so its retries start. Never counted toward the restart limit. Nothing: the server retries on its own. |
+| `[slack] unavailable-retry: persona=<key> armed (sequence-not-judged) — first retry in 30 s`, `… armed (sequence-ended-without-launch) — first retry in 30 s` | A replacement ended without launching the persona (not judged, or an end assigned the default cause above), so its retries start. Never counted toward the restart limit. Nothing: the server retries on its own. |
 | `[slack] Relaunching session for persona=<key> cwd="<path>" — kill: none` | A restart relaunches the persona after agent-director reported its row ended, missing or absent. The launch checks the current row before acting. | Nothing. |
 | `[slack] Session for persona=<key> ended cleanly (agent-director reads its row ended) — relaunching now instead of in <N>s` | The persona's session exited cleanly (a `/exit`, which `agent-director pause` sends), so its restart runs about 3 s after the disconnect instead of after `session_restart_delay`. `Relaunching session for persona=<key>` follows. Normal. |
 | `[slack] Clean-exit check for persona=<key>: <why> — the full <N>s restart delay stands` | About 3 s after a restart was scheduled, the server checked whether the session had ended cleanly. It hadn't, so the restart waits its full delay. `<why>` is `its row does not read ended (<reading>)`, where `<reading>` is `dead: the row missing` (a crash or a kill), `dead: no row (ErrSpawnNotFound)`, `live` (the session still runs, as before a reconnect), `pending`, `unknown` or another dead reading; or what stopped the check before its read (`<gate> — no liveness read`: the persona latched, held on `ErrInvalidFlags` or not up, the server shutting down, `the persona's consecutive launch failure count is <n>` when a launch of the persona failed while the check waited, or `a restart work is already active for the persona` when a restart was already under way), or `the check failed: <error>`. Normal after a crash or before a reconnect. After an `agent-director pause`, a `live` reading means agent-director hadn't recorded the exit yet; the persona comes back at the full delay. |
@@ -8344,9 +8383,15 @@ A failed write logs
 `[slack] template refresh: refreshing the agent-director template '<name>' failed (<detail>); its memory-read rules stay as last installed until the config directories change again or the server restarts`.
 Both refreshes are attempted even if one fails; either failure is non-fatal.
 The lines name the affected Template, and one success does not mean the pair
-succeeded. The change is still applied and later apply steps run; no persona
-is disturbed, but one using a new directory may need memory-read permission
-if its Template's write failed. There is no pair rollback. Nothing retries the rewrite: a later confirmed change that alters the
+succeeded.
+
+The change is still applied and later apply steps run; no persona
+is disturbed. Fresh or reuse launches still save their own persona's
+memory-read allowance in their launch arguments. If a Template's write fails,
+reads of other personas' memory in newly added config directories may need
+permission because that Template keeps its previous shared rules.
+
+There is no pair rollback. Nothing retries the rewrite: a later confirmed change that alters the
 set of directories again, or a server restart, rewrites the rules. If the
 failure repeats, check that agent-director is reachable (see
 [Listing instances](#listing-instances)).
@@ -9016,6 +9061,7 @@ Fatal classes you may see:
 - `ad-below-agent-delivery-floor` — a client-admitted binary, such as 0.18.8, is below the required 0.19.0 Agent Delivery floor. One fatal startup/runtime entry names the joint install; no Bot Launch at start. See [`ad-below-agent-delivery-floor`](#ad-below-agent-delivery-floor).
 - `ad-below-phase1-floor` — the released client admitted the unsupported development placeholder `0.0.0-dev`, which CSCB's numeric floor refuses (older/malformed resolved values are defensive injected/stale-client cases); the line appends no skill block. See [`ad-below-phase1-floor`](#ad-below-phase1-floor).
 - `ad-system-install-unreachable` — agent-director was discovered but the probe could not execute it (e.g. permission bits, broken symlink, runtime crash). The log line surfaces AD's supplied `err.reason` value verbatim (one of `not-executable`, `not-a-regular-file`, `probe-timeout`, `probe-nonzero-exit`, `probe-killed-by-signal`, `unparseable-version`, `spawn-failed`, `other`), says to diagnose with the install-cscb skill, names the docs/migration.md section "Switching over to agent-director Phase 1" and appends the manual-skill-install instructions block.
+- `cscb-bun-version-too-old` — the running Bun is below CSCB's supported minimum or its version cannot be verified. Server start stops before constructing an agent-director client or connecting to Slack. Install Bun >=1.4.1 and retry the start.
 - `ad-bun-version-too-old` — agent-director needs Bun `>= 1.0.21`. Upgrade Bun.
 - `ad-client-construct` — `Client.create()` failed with an error other than the `ad-system-install-*` ones; the line gives its detail. Check the install with the `install-cscb` skill, then retry.
 - `ad-shim-missing-get-permission` — the installed `agent-director` TS shim's `Client` does not expose `getPermission`. The npm-published package is out of sync with the system-installed binary. Check the agent-director npm package installed with CSCB; see the docs/migration.md section "Switching over to agent-director Phase 1".
@@ -9086,15 +9132,16 @@ The start launches no Bot, or a runtime re-check stops the server nonzero. Follo
 
 ### Symptom: Installation fails or launches stay pending
 
-Install Bun before installing CSCB: its install and start scripts require
-Bun, including when the package is installed through npm. An npm install
+Install Bun >=1.4.1 before installing CSCB, as required by
+[Prerequisites](../../README.md#prerequisites): its install and start scripts
+need Bun even when the package is installed through npm. An npm install
 without Bun fails during postinstall.
 
 If a global Bun install created no skeleton configuration, have the operator follow this recovery in their terminal.
 
-On bun ≥ 1.1, run `bun pm -g untrusted` and run `bun pm -g trust claude-slack-channel-bots` only if it lists the package. Trust is optional; the files on disk are the only pass criterion.
+Run `bun pm -g untrusted` and run `bun pm -g trust claude-slack-channel-bots` only if it lists the package. Trust is optional; the files on disk are the only pass criterion.
 
-The `0 scripts ran … already trusted` exit 1 is harmless and never a rollback trigger. On bun 1.0.x, both subcommands report `unknown command`; skip them.
+The `0 scripts ran … already trusted` exit 1 is harmless and never a rollback trigger.
 
 If `config.json` or `~/.claude/slack-mcp.json` is missing, run:
 

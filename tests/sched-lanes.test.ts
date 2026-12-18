@@ -1048,6 +1048,18 @@ describe('fail-closed merge', () => {
 })
 
 describe('contained entries and clean image recipe', () => {
+  test('scheduler base, lane and heavy recipes preserve the tested Bun install and version assertion', () => {
+    const read = (file: string) => readFileSync(join(repo, file), 'utf8')
+    const base = read('docker/Dockerfile.test.base'), lane = read('docker/Dockerfile.test')
+    for (const recipe of [baseDockerfile(base), imageDockerfile(base, lane, null, sha), imageDockerfile(base, lane, read('docker/Dockerfile.real-agent'), sha)]) {
+      const code = recipe.replace(/^\s*#.*$/gm, '').replace(/\\\n/g, ' ')
+      expect(code.match(/^ARG BUN_VERSION=.*$/gm)).toEqual(['ARG BUN_VERSION=1.4.4'])
+      const install = code.split('\n').filter(line => /^RUN /.test(line) && line.includes('https://bun.sh/install'))
+      expect(install).toHaveLength(1)
+      expect(install[0]).toContain('bash -s "bun-v${BUN_VERSION}"')
+      expect(install[0]).toMatch(/(?:test|\[)\s+"\$\(bun --version\)"\s+=\s+"\$\{BUN_VERSION\}"/)
+    }
+  })
   test('collab1 base builds uncapped with ci-base-build networking and progress; failure stays a safe reason', async () => {
     const root = scratch(), calls: { argv: string[]; log: string }[] = []
     const run = async (argv: string[], log: string) => { calls.push({ argv, log }); return 0 }

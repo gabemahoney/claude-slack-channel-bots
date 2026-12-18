@@ -1373,6 +1373,16 @@ const REPO_ROOT = join(import.meta.dir, '..')
 
 const FIXTURE_ADAPTATIONS = ['patch-gate-fixtures.py', 'cscb-tests-by9b.diff', 'cscb-tests-bqzj.diff'] as const
 const GATE_TEMPLATE = join(REPO_ROOT, 'scripts/ad-gate/template')
+
+test('the AD gate template installs the tested Bun pin and asserts the installed version', () => {
+  const recipe = readFileSync(join(GATE_TEMPLATE, 'Dockerfile'), 'utf8').replace(/^\s*#.*$/gm, '').replace(/\\\n/g, ' ')
+  expect(recipe.match(/^ARG BUN_VERSION=.*$/gm)).toEqual(['ARG BUN_VERSION=1.4.4'])
+  const install = recipe.split('\n').filter(line => /^RUN /.test(line) && line.includes('https://bun.sh/install'))
+  expect(install).toHaveLength(1)
+  expect(install[0]).toContain('bash -s "bun-v${BUN_VERSION}"')
+  expect(install[0]).toMatch(/(?:test|\[)\s+"\$\(bun --version\)"\s+=\s+"\$\{BUN_VERSION\}"/)
+})
+
 const HISTORICAL_FIXTURES = join(import.meta.dir, 'fixtures/ad-gate/cscb-0.19.5')
 const HISTORICAL_PATHS = [
   'tests/integration/fixtures/stub-claude.sh',
@@ -3670,6 +3680,9 @@ ${run.slice(4)}
       expect(readFileSync(join(context, APT_CONTEXT_HELPER))).toEqual(readFileSync(join(repo, APT_HELPER)))
       expect(statSync(join(context, APT_CONTEXT_HELPER)).mode & 0o777).toBe(0o644)
       const dockerfile = readFileSync(join(context, 'Dockerfile'), 'utf8')
+      expect(dockerfile).toContain('ARG BUN_VERSION=1.4.4')
+      expect(dockerfile).toContain('bash -s "bun-v${BUN_VERSION}"')
+      expect(dockerfile).toMatch(/(?:test|\[)\s+"\$\(bun --version\)"\s+=\s+"\$\{BUN_VERSION\}"/)
       expect(dockerfile).toContain(`COPY ${APT_CONTEXT_HELPER} /opt/cscb-ci/ubuntu-apt-install.sh`)
       expect(dockerfile).toContain('bash /opt/cscb-ci/ubuntu-apt-install.sh install')
       expect(dockerfile).toContain('bash /opt/cscb-ci/ubuntu-apt-install.sh nodesource-20')

@@ -6,6 +6,13 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
 
 ## Unreleased
 
+- Resume now handles AD's `ErrSessionInUse` refusal with the uncounted `session-in-use` retry cause, preserving the persona's row, conversation and queue. It never kills or attaches to the holder or starts a replacement in response. Covered reconnect defers through its existing retry owner.
+
+  This needs AD executing the session guard: older AD retains the duplicate-session defect; older CSCB paired with guarded AD remains non-destructive but covered reconnect can reach its deadline and report `automatic reconnect disabled`. This refusal handling needs no further client-pin or AD-floor change. See [compatibility](docs/agent-director.md#resume-of-a-session-another-row-records) and [recovery](skills/debug-slack-channel-bots/SKILL.md#resume-refused-because-another-row-records-the-session).
+
+- **Breaking:** CSCB requires Bun >=1.4.1. Server start refuses an older runtime with `cscb-bun-version-too-old`; upgrade Bun in the server launcher environment before starting. On Bun 1.3.x, a Slack post can be resent and malformed Codex config TOML is accepted. See [Prerequisites](README.md#prerequisites) (b.gkj).
+- Development: the host-safety preload refuses `bun test` on Bun below 1.4.1 with exit 78, after its HOME check. Unit tests support jq 1.6 or 1.7.x and Bash 5.1 or 5.2; native-jq expectations follow the verified host version and name the prerequisite for missing or unsupported jq. The CI base moves to `cscb-ci-base:v17`, and it and the AD-gate template pin Bun 1.4.4. See [Running the unit suite](tests/README.md#running-the-unit-suite) (b.gkj).
+
 - Each persona now has its own generated prompt file at launch. It can override `append_system_prompt_file` and `system_prompt_mode` independently. Confirmed own and inherited changes keep the instance and apply at its next launch, subject to [resume timing](docs/reload.md#when-next-launch-and-server-wide-changes-take-effect).\
   With `fresh_system_prompt` set to `true`, a conversation started by an earlier release still reads the Shared Prompt File on resume. The Shared Prompt File contains the tag description plus the readable server-wide file when the applied top-level mode is `append`. The persona’s own settings take effect at its next fresh conversation.\
   With `fresh_system_prompt` set to `false`, a resumed conversation keeps its prompt until the next fresh conversation.\
@@ -31,7 +38,7 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
 
 - Release operators: `/publish prepare` now runs `SR-2.8` before Phase 1 preflight and requires an unsandboxed shell with Docker daemon access. Prepare requires the pinned base to exist; `/ci` may still build an absent base. `BASE_RECORD_READ_FAILED` now names the image, operation and cause, with distinct Docker-unreachable and "base image absent; build it" recovery; see [the pinned-release check](docker/README.md#pinned-agent-director-release-check) (b.htp).
 
-- The bundled agent-director client moves from 0.19.1 to the published `agent-director@0.21.1` (npm `latest`, GitHub release `v0.21.1`), and this CSCB release now installs together with agent-director 0.21.1: [Upgrading to per-Bot Agent Delivery](docs/migration.md#upgrading-to-per-bot-agent-delivery) stages and runs the `v0.21.1` installer. The 0.12.0 Phase 1 and 0.19.0 Agent Delivery serving floors are unchanged, so 0.19.0 stays the minimum for server start and Bot Launches. Development only: the `/ci` base is now `cscb-ci-base:v16` with agent-director runtime 0.21.1 (commit `d5a80380`), so each host rebuilds the base on its next `/ci`; see [the pinned-release check](docker/README.md#pinned-agent-director-release-check).
+- The bundled agent-director client moves from 0.19.1 to the published `agent-director@0.21.1` (npm `latest`, GitHub release `v0.21.1`), and this CSCB release now installs together with agent-director 0.21.1: [Upgrading to per-Bot Agent Delivery](docs/migration.md#upgrading-to-per-bot-agent-delivery) stages and runs the `v0.21.1` installer. The 0.12.0 Phase 1 and 0.19.0 Agent Delivery serving floors are unchanged, so 0.19.0 stays the minimum for server start and Bot Launches. Development only: the `/ci` base is now `cscb-ci-base:v17` with agent-director runtime 0.21.1 (commit `d5a80380`), so each host rebuilds the base on its next `/ci`; see [the pinned-release check](docker/README.md#pinned-agent-director-release-check).
 
 ### Fixed
 

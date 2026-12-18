@@ -1,3 +1,5 @@
+import * as sessionInUseOutage from '../src/outage-state.ts'
+import * as sessionInUseRetry from '../src/unavailable-retry.ts'
 /**
  * outage-state.test.ts — contract §Test plan cases 1-24, plus the
  * tests/getclient-allowlist.txt static audit (case 22) and the
@@ -3621,6 +3623,18 @@ describe('the latch re-check\'s no-information scope at the wrappers and the sit
     expect(getOutageFlags(P1).size).toBe(0)
   })
 
+  test('b.rdy session-in-use reporter arms its dedicated cause once without an outage or unclassified episode', async () => {
+    const r = makeScopeHarness()
+    const run = await outsideRecheck(LAUNCH_IN_RECHECK, () => sessionInUseOutage.reportSessionInUseAtSite(P1))
+    expect(run.result).toBe(true)
+    expect(r.arms.map(a => [a.key, a.kind])).toEqual([[P1, sessionInUseRetry.UNAVAILABLE_RETRY_CAUSE_SESSION_IN_USE]])
+    expect(r.pendingArms).toEqual([])
+    expect(r.starts).toEqual([])
+    expect(r.reports).toEqual([])
+    expect(r.emissions).toEqual([])
+    expect(getOutageFlags(P1).size).toBe(0)
+  })
+
   /** The site entries that arm, start or report for P, and the reporting point called directly: `[name, entry, answers whether it armed]`. */
   const SITE_ENTRIES: ReadonlyArray<readonly [string, () => unknown, boolean]> = [
     ['reportAgentDirectorError, the liveness adapter\'s bare status answering ErrCallTimeout', () => reportAgentDirectorError(P1, errCallTimeout('status'), 'status'), false],
@@ -3634,6 +3648,7 @@ describe('the latch re-check\'s no-information scope at the wrappers and the sit
     }, true],
     ['reportReuseCollisionAtSite', () => reportReuseCollisionAtSite(P1), true],
     ['reportLostRaceAtSite', () => reportLostRaceAtSite(P1), true],
+    ['reportSessionInUseAtSite (b.rdy)', () => sessionInUseOutage.reportSessionInUseAtSite(P1), true],
     ['armPendingOnlyAfterLaunchFailure', () => armPendingOnlyAfterLaunchFailure(P1), true],
     ['armPendingOnlyForPendingRow', () => armPendingOnlyForPendingRow(P1), true],
   ]
