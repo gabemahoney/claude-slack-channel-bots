@@ -15,7 +15,7 @@ export interface HandoffBinding {
 export type HandoffBindingRecord = ReadonlyMap<string, HandoffBinding>
 
 /** The trigger for a discard. Only the outcome renderer gives expiry precedence. */
-export type HandoffNotAppliedReason = 'past-window' | 'key-not-configured-at-start' | 'persona-state-torn-down'
+export type HandoffNotAppliedReason = 'past-window' | 'key-not-configured-at-start' | 'persona-state-torn-down' | 'replaced' | 'cleared'
 
 export interface HandoffDiscard {
   readonly key: string

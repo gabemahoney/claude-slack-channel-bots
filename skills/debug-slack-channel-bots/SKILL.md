@@ -7284,7 +7284,7 @@ and `<s>` is the wait in seconds.
 | `clean_restart: no server is running, so nothing would relaunch the named bots; nothing was stopped. Run clean_restart --server from a terminal (not from a bot's session), or start, instead` (exit 1) | `STATE_DIR/server.pid` is absent or stale, read as `stop` reads it. | With the operator's say-so, `claude-slack-channel-bots start`, which brings up supported bots, or `clean_restart --server` from a terminal. |
 | `clean_restart: session_restart_delay is 0, so the server would not relaunch the named bots; nothing was stopped. Run clean_restart --server from a terminal (not from a bot's session) instead` (exit 1) | Auto-restart is off in the applied configuration, so a stopped bot would stay down. | With the operator's say-so, `clean_restart --server` from a terminal. For the list form later, set a non-zero `session_restart_delay`, confirm the change, and restart the server: the running server keeps the value it started with. |
 | `[slack] clean_restart: the running server did not acknowledge the named restart; no bots were stopped` (exit 1) | The running PID/port could not be verified, or one selected key's request failed, was refused, timed out or returned an invalid ACK. No selected row was paused or killed by this command. | Check the running server and its PID-matching `server.port`, its loopback listener and `server.log`, then retry. No response body or argument is printed. |
-| `[slack] named restart notification for persona "<name>" (key=<key>) failed: <failure>` (server log) | The server could not mark the current resume because of an internal error and returned HTTP 500. | Report the sanitized failure with surrounding lines; the CLI stops nothing without ACK. |
+| `[slack] named restart notification for persona "<name>" (key=<key>) failed: <failure>` (server log) | The notification failed internally and returned fixed HTTP 500. If a Handoff Binding was saved before marking the stop failed, it stays recorded: a later launch within its window may use it despite the missing ACK. No rollback or extra discard line follows; an earlier binding's replacement line stands. | Report the sanitized failure with surrounding lines. The CLI stops nothing without ACK; check agent-director for the persona's actual conversation before requesting another handoff. |
 | `clean_restart: <bot> was relaunched by the server` | The bot was stopped and its row reads live again. | Nothing. |
 | `clean_restart: <bot> was stopped but not seen relaunched within <s> s; the server relaunches it on its own schedule: see server.log` (exit 1) | The bot was stopped, but its row did not read live within the wait: its relaunch waits the full, possibly backed-off, delay, or something holds it. | Read its lines in `server.log` (`grep -F '(key=<key>)'`): a hold or *Cannot launch* notice, a bring-up retry, or a launch failure. Follow that entry. Otherwise wait for the server's relaunch; don't start the bot by hand. If `session_restart_delay` was changed from `0` since the server started, the server won't relaunch it: restart the server (`clean_restart --server` from a terminal). This is a known limitation: the command reads the last-applied record, while the running server keeps its start-time value. |
 | `clean_restart: <bot> was not running, so nothing was stopped; the server has launched it since` | The bot had no instance or a finished one, so the teardown stopped nothing, and it reads live now. | Nothing. |
@@ -7298,6 +7298,22 @@ grep -h -E 'teardownBots|clean_restart' "$STATE"/clean_restart.log | tail -n 60
 grep -h -F '(key=<key>)' "$STATE"/server.log | tail -n 40
 agent-director get --instance-id cscb_<key>
 ```
+
+### Handoff Restart server refusals
+
+For a quoted server refusal, use its reason below. An older server's
+unsupported ACK acknowledges no handoff. The server checks these facts in
+order after its ordinary request checks, without calling AD or stopping a
+bot. See the write-failure entry before retrying a failed save.
+
+| Server reason | Cause and next step |
+|---|---|
+| `Invalid from_agent: expected a nonempty string` (HTTP 400) | The field was present but empty or not a string. Supply a nonempty agent ID for a handoff, or omit the field for an ordinary Named Restart. |
+| `Handoff Restart requires agent-director 0.22.0 or later` (HTTP 409) | The server's cached client version does not meet the feature floor; `0.22.0-rc.N` qualifies. Ask the operator to arrange a compatible installation and server restart through [Checking your agent-director install](../../docs/agent-director.md#checking-your-agent-director-install); this skill changes no binary. |
+| `Handoff Restart is unavailable because resume_enabled is false in the running server` (HTTP 409) | The setting in effect disables resume. If the operator wants resume enabled, confirm that configuration change and restart the server, because the running server keeps this setting's start-time value. |
+| `Handoff Restart is unavailable because the persona key is recorded as retired` (HTTP 409) | The recorded retirement still applies, even if its new-life mark is set. Follow [Added again or renamed back](#added-again-or-renamed-back) and let the server observe the new life before retrying; do not edit the record. |
+| `Handoff Restart is unavailable because silent unreported resumes select a fresh fallback` (HTTP 409) | Follow [A persona's resumed launch ends before it reports in](#a-personas-resumed-launch-ends-before-it-reports-in) and let ordinary recovery resolve that history before retrying. An ambiguity hold alone does not cause this refusal. |
+| `Could not save the Handoff Binding; acknowledgement refused` (HTTP 500) | The save failed: no new binding was installed in memory, the earlier one stays, and the CLI has no authorization to stop anything. Follow [Handoff writes in server.log](#handoff-writes-in-serverlog) for storage remedies and the disk qualification before retrying or restarting. |
 
 ## The server refuses the agent-director binary at start
 
@@ -8876,7 +8892,8 @@ because the server writes both sections together.
 A Handoff Binding saves a one-time request for a persona to resume the
 successor agent's conversation. Match `request_id` in the state directory's
 `clean_restart.log` and `server.log` because requests can share a successor.
-Rotation, write failure or an abrupt stop can lose a line.
+Both appends are best effort; rotation, write failure or an abrupt stop can
+lose a line without changing the operation.
 
 ```text
 [slack] handoff not applied: request_id="<id>" persona=<key> from_agent="<agent id>" — <reason>
@@ -8888,7 +8905,9 @@ This reports a discard. Check agent-director for the persona's actual conversati
 |---|---|
 | `key not configured at start` | The applied configuration omitted this key. Check the persona's current key and confirm any pending addition. |
 | `persona state torn down` | Removal, retirement or a destructive change ended the binding. Check which persona now owns the key, even if the change later failed. |
-| `past its Binding Window of <N> ms` | The server reached the end of the stored interval or its clock moved before acknowledgement. Check the clock and restart delays. This reason takes precedence over either cause above. |
+| `replaced by a later Handoff Restart` | The line's request ID and agent ID belong to the old request. Follow the later request instead. |
+| `cleared by an ordinary Named Restart` | The line identifies the old handoff; request another handoff only if that is still intended. |
+| `past its Binding Window of <N> ms` | The server reached the end of the stored interval or its clock moved before acknowledgement. Check the clock and restart delays. This reason takes precedence over every discard cause above, including replacement and clear, and names the old binding's stored window. |
 
 The window starts at acknowledgement and lasts for the teardown bound plus
 the relaunch wait set then. A stop preserves the binding without extending
@@ -8903,7 +8922,7 @@ may disagree.
 | Line after `[slack] retired-keys:` | Effect and next step |
 |---|---|
 | `cannot save a handoff for persona=<key> in "<path>"<detail>; acknowledgement refused, binding unchanged in memory` | The server marked no intentional stop. For `invalid persona key`, `the key is retired` or `invalid binding`, verify the persona and request before retrying. |
-| `cannot remove the handoff for persona=<key> from "<path>"<detail>` or `cannot discard handoffs at start in "<path>"<detail>` | With `; binding removals are held in memory until the next successful write`, this server has dropped the bindings. Restarting sooner may revive them within their windows. Report `invalid startup inputs, no bindings changed` as a bug. |
+| `cannot remove the handoff for persona=<key> from "<path>"<detail>` or `cannot discard handoffs at start in "<path>"<detail>` | With `; binding removals are held in memory until the next successful write`, this server has dropped the bindings, but disk may still contain them. An ordinary Named Restart still marks and answers as usual after a failed clear. Restarting before a successful write may revive them within their windows. Report `invalid startup inputs, no bindings changed` as a bug. |
 | `cannot record <keys> in "<path>"<detail>; retirements in memory are unchanged` | The binding-removal suffix means the bindings are gone despite the failed retirement. For `absent-at-start`, see [Added again or renamed back](#added-again-or-renamed-back) for the separate retirement rule. |
 | `updated handoffs in "<path>"; it carries the changes held only in memory for persona=<key>` | No retry needed. This suffix names the keys whose pending changes the write saved. |
 

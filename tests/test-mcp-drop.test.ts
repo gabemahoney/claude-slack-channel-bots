@@ -157,6 +157,7 @@ describe('test-only drop handler', () => {
 
 /** The complete production HTTP callback, including its ordinary 404/MCP paths. */
 function listener(start: PersonaConfig) {
+  const unexpectedHandoffRead = () => { throw new Error('fault route read a named-restart dependency') }
   return evaluate<{ fetch(req: Request, peer?: string | null): Promise<Response>; apply(next: PersonaConfig): void }>(`
     let personaConfig = start;
     ${startup.getText(source)}
@@ -170,6 +171,9 @@ function listener(start: PersonaConfig) {
     start, console: { error: (line: string) => logs.push(line) },
     TEST_MCP_DROP_ROUTE, TEST_MCP_DROP_START_LINE, handleTestMcpDrop, MEMBERSHIP_READINESS_ROUTE, ABANDON_MESSAGE_ROUTE,
     NAMED_RESTART_ROUTE, shuttingDown: false, markResumeIntentionallyStopped,
+    getClient: unexpectedHandoffRead, retiredKeyReadingOf: unexpectedHandoffRead,
+    unreportedResumeFallbackFor: unexpectedHandoffRead,
+    retiredKeys: undefined, handoffOutcomeSink: unexpectedHandoffRead,
     handleNamedRestart: (...args: Parameters<typeof handleNamedRestart>) => {
       namedRestartCalls++
       return handleNamedRestart(...args)

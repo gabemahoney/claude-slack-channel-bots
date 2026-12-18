@@ -2760,6 +2760,17 @@ describe('clean_restart — --server or the named bots', () => {
         }), '127.0.0.1', {
           getPersonaConfig: () => twoBots(), isShuttingDown: () => false,
           markIntentionallyStopped: key => { marked.push(key) },
+          getBinaryVersion: () => { throw new Error('ordinary restart queried version') },
+          getHandoffSettings: () => { throw new Error('ordinary restart queried handoff settings') },
+          isRetiredKey: () => { throw new Error('ordinary restart queried retirement') },
+          unreportedResumeFallbackFor: () => { throw new Error('ordinary restart queried fallback') },
+          handoffStore: {
+            handoffBinding: () => undefined,
+            putHandoffBinding: () => { throw new Error('ordinary restart put a binding') },
+            removeHandoffBinding: () => { throw new Error('empty slot was removed') },
+          },
+          handoffOutcomeSink: () => { throw new Error('empty slot emitted an outcome') },
+          now: () => { throw new Error('empty slot queried handoff time') },
         })
         return { status: answer.status, body: await answer.text() }
       },

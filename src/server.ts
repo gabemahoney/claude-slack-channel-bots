@@ -149,6 +149,7 @@ import {
   readPersonaRowState,
   requestResumeConnectionRead,
   markResumeIntentionallyStopped,
+  unreportedResumeFallbackFor,
   reconcileOrphans,
   retryPendingRowStep,
   runPendingRowRuleAtRetry,
@@ -4575,10 +4576,21 @@ export async function main(): Promise<void> {
       }
 
       if (url.pathname === NAMED_RESTART_ROUTE) {
+        // Admission uses cached facts and personaConfig's configInEffect
+        // settings. The handler writes through the installed store before
+        // marking; it makes no AD call and reads no fresh applied record.
         return handleNamedRestart(req, server.requestIP(req)?.address, {
           getPersonaConfig: () => personaConfig,
           isShuttingDown: () => shuttingDown,
           markIntentionallyStopped: markResumeIntentionallyStopped,
+          getBinaryVersion: () => getClient().binaryVersion,
+          getHandoffSettings: () => personaConfig!,
+          isRetiredKey: key => retiredKeyReadingOf(key).recorded,
+          unreportedResumeFallbackFor,
+          handoffStore: retiredKeys,
+          handoffOutcomeSink,
+          now: Date.now,
+          log: line => console.error(line),
         })
       }
 

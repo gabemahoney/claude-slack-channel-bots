@@ -32,6 +32,8 @@ export function handoffNotAppliedLine(
     case 'past-window': return lead + `past its Binding Window of ${binding.windowMs} ms`
     case 'key-not-configured-at-start': return lead + 'key not configured at start'
     case 'persona-state-torn-down': return lead + 'persona state torn down'
+    case 'replaced': return lead + 'replaced by a later Handoff Restart'
+    case 'cleared': return lead + 'cleared by an ordinary Named Restart'
   }
 }
 

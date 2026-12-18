@@ -71,12 +71,14 @@ t72_mark() {
     for choice in typed busy_send; do COLLISIONS[${choice}]="$(t72_collision_count "${choice}")"; done
 }
 t72_check() {
-    local leg="$1" choice="$2" kind="$3" row sid calls pos at ppid verb id args launches=0 probes=0 record word words=()
+    local leg="$1" choice="$2" kind="$3" row sid calls pos at ppid verb id args launches=0 probes=0 record word reuse predicate words=()
     wait_until 150 "${leg}: ${choice} not live/connected with its coverage" t72_ready "${choice}"
     ad_capture get --instance-id "${ID[${choice}]}"
     (( AD_RC == 0 )) || fail 'authoritative get failed'
     row="$(cat "${AD_OUT}")"; sid="$(jq -r .session_id <<< "${row}")"
-    if [[ "${kind}" != fresh ]]; then
+    if [[ "${kind}" == replace ]]; then
+        [[ -n "${SID[${choice}]}" && "${sid}" != "${SID[${choice}]}" ]] || fail "${leg}: conversation was not replaced"
+    elif [[ "${kind}" != fresh ]]; then
         [[ -n "${SID[${choice}]}" && "${sid}" == "${SID[${choice}]}" ]] || fail "${leg}: conversation changed"
     fi
     calls="$(ad_cscb_calls "${ID[${choice}]}" "${MARK}" -)"
@@ -88,24 +90,31 @@ t72_check() {
             [[ " ${args} " == *" --template ${TEMPLATE[${choice}]} "* ]] || fail "${leg}: wrong Template"
         fi
         # The collision ladder's refused plain spawn is not a worker Launch.
-        # Bound it separately; actual worker count and native --resume below
-        # still forbid any fresh fallback, including one followed by resume.
+        # Bound it separately. Only the resume-disabled start expects a reuse
+        # Launch; every ordinary retention leg still forbids fresh fallback.
         if [[ "${verb}" == spawn && "${kind}" != fresh ]]; then
             _scenario_eval_words words "${args}" || fail "${leg}: cannot decode collision probe arguments"
+            reuse=false
             for word in "${words[@]}"; do
                 case "${word}" in
-                    --reuse-finished|--reuse-finished=*) fail "${leg}: reuse collision probe" ;;
+                    --reuse-finished|--reuse-finished=*) reuse=true ;;
                 esac
             done
-            [[ "${probes}" == 0 && "${launches}" == 0 ]] \
-                || fail "${leg}: extra/reuse/out-of-order collision probe"
-            probes=$(( probes + 1 ))
-            printf 'recorded: Agent Delivery collision probe leg=%s bot=%s caller=%s at=%s delivery=%s\n' \
-                "${leg}" "${ID[${choice}]}" "${ppid}" "${at}" "${choice}"
-            continue
+            if [[ "${reuse}" == true ]]; then
+                [[ "${kind}" == replace && "${probes}" == 1 && "${launches}" == 0 ]] \
+                    || fail "${leg}: unexpected/repeated/out-of-order reuse Launch"
+            else
+                [[ "${probes}" == 0 && "${launches}" == 0 ]] \
+                    || fail "${leg}: extra/out-of-order collision probe"
+                probes=$(( probes + 1 ))
+                printf 'recorded: Agent Delivery collision probe leg=%s bot=%s caller=%s at=%s delivery=%s\n' \
+                    "${leg}" "${ID[${choice}]}" "${ppid}" "${at}" "${choice}"
+                continue
+            fi
         fi
         launches=$(( launches + 1 ))
         if [[ "${kind}" == resume ]]; then [[ "${verb}" == resume ]] || fail "${leg}: fresh fallback"; fi
+        if [[ "${kind}" == replace ]]; then [[ "${verb}" == spawn ]] || fail "${leg}: resumed with resume disabled"; fi
         printf 'recorded: Agent Delivery Launch leg=%s bot=%s caller=%s at=%s verb=%s delivery=%s template=%s\n' \
             "${leg}" "${ID[${choice}]}" "${ppid}" "${at}" "${verb}" "${choice}" \
             "$(if [[ "${verb}" == spawn ]]; then printf '%s' "${TEMPLATE[${choice}]}"; else printf '%s' '-'; fi)"
@@ -120,7 +129,10 @@ t72_check() {
     fi
     [[ "$(t72_count "${choice}")" == "${COUNT[${choice}]}" ]] || fail "${leg}: unexpected worker launch count"
     record="$(flock -s "${LAUNCHES}" jq -sc --arg id "${ID[${choice}]}" '[.[]|select(.instance_id==$id)]|last' "${LAUNCHES}")"
-    if [[ "${kind}" != fresh && !( "${kind}" == reconnect && "${choice}" == typed ) ]]; then
+    if [[ "${kind}" == replace ]]; then
+        predicate="$(bun "${PRINTER}" agentDeliveryFreshArgvPredicate)"
+        jq -e "${predicate}" <<< "${record}" >/dev/null || fail "${leg}: replacement stub used --resume"
+    elif [[ "${kind}" != fresh && !( "${kind}" == reconnect && "${choice}" == typed ) ]]; then
         jq -e --arg sid "${sid}" '.argv as $a | [range(0;$a|length) as $i |
           if $a[$i]=="--resume" then $a[$i+1] elif ($a[$i]|startswith("--resume=")) then ($a[$i]|ltrimstr("--resume=")) else empty end]==[$sid]' \
             <<< "${record}" >/dev/null || fail "${leg}: stub was not resumed into the same session"
@@ -162,11 +174,148 @@ t72_peer_unchanged() {
     [[ "$(t72_peer_mcp "${peer}")" == "${old_mcp}" ]] || fail 'named restart changed its peer MCP connection'
 }
 
+ACK_ROOT="${SCENARIO_ROOT}/ack"
+mkdir -p "${ACK_ROOT}"
+ACK_ROUTE="$(bun "${PRINTER}" NAMED_RESTART_ROUTE)"
+ACK_WAIT_MS="$(bun "${PRINTER}" NAMED_RESTART_WAIT_MS)"
+RETIRED_RECORD="$(bun "${PRINTER}" retiredKeysPath "${SLACK_STATE_DIR}")"
+RUNTIME_VERSION="$(jq -er .version "${SCENARIO_INSTALLED_AD_RECORD}")"
+RUNTIME_CANDIDATE="$(jq -r '.candidate_overlay // false' "${SCENARIO_INSTALLED_AD_RECORD}")"
+CLIENT_VERSION="$(jq -er .client_version "${SCENARIO_INSTALLED_AD_RECORD}")"
+HANDOFF_SUPPORTED="$(bun "${PRINTER}" resumeFromSupported "${RUNTIME_VERSION}")"
+[[ "${RUNTIME_CANDIDATE}" != true || "${HANDOFF_SUPPORTED}" == true ]] \
+    || fail 'Test 72 candidate must qualify for the Handoff Restart acceptance path'
+ACK_INVALID_SOURCE="$(bun "${PRINTER}" HANDOFF_RESTART_INVALID_SOURCE_REASON)"
+ACK_VERSION="$(bun "${PRINTER}" HANDOFF_RESTART_VERSION_REASON)"
+ACK_DISABLED="$(bun "${PRINTER}" HANDOFF_RESTART_RESUME_DISABLED_REASON)"
+ACK_RETIRED="$(bun "${PRINTER}" HANDOFF_RESTART_RETIRED_KEY_REASON)"
+
+t72_ack_leaks() {
+    local files=() file
+    for file in "${ACK_ROOT}"/*; do [[ ! -f "${file}" ]] || files+=("${file}"); done
+    [[ ${#files[@]} == 0 || "$(count_token_like "${files[@]}")" == 0 ]] || fail 'ACK evidence contains token-like output (withheld)'
+}
+on_exit t72_ack_leaks
+
+# All active observations are outside the two request-only shim cuts. Capture
+# both deliveries, native worker/MCP identities and the server's PID/start pair.
+t72_ack_identity() {
+    local choice pid mcp
+    pid="$(server_pid)"
+    pid_alive "${pid}" || fail 'ACK server is not alive'
+    printf 'server %s %s\n' "${pid}" "$(_scenario_proc_starttime "${pid}")"
+    for choice in typed busy_send; do
+        ad_capture get --instance-id "${ID[${choice}]}"
+        (( AD_RC == 0 )) || fail 'ACK identity get failed'
+        jq -c '{instance_id,session_id,state,busy_send,launch_started_at}' "${AD_OUT}"
+        printf 'launches %s %s\n' "${choice}" "$(t72_count "${choice}")"
+        mcp="$(t72_peer_mcp "${choice}")" || fail 'ACK baseline lacks MCP identity'
+        printf '%s\n' "${mcp}"
+        pid="$(jq -r .latest.pid <<< "${mcp}")"
+        printf 'worker-start %s\n' "$(_scenario_proc_starttime "${pid}")"
+    done
+}
+t72_record_digest() {
+    if [[ -e "${RETIRED_RECORD}" ]]; then sha256sum "${RETIRED_RECORD}"; else printf 'absent\n'; fi
+}
+t72_binding() {
+    local kind="$1" choice="$2" agent="$3" request="${4:--}" facts predicate
+    facts="$(bun "${PRINTER}" namedRestartStoredFacts "${RETIRED_RECORD}" "${KEY[${choice}]}")"
+    predicate="$(bun "${PRINTER}" namedRestartBindingPredicate "${kind}")"
+    jq -e --arg agent "${agent}" --arg request "${request}" "${predicate}" <<< "${facts}" > /dev/null \
+        || fail "ACK ${kind}: unexpected stored binding"
+}
+t72_ack_quiescent() {
+    local round count line poll_pid
+    # Keep the production permission-poll interval unchanged. Let a first
+    # tick reconcile freshly connected/removed rows, then issue the request
+    # just after the next periodic list has completed. These observer waits
+    # are outside the measured window; any call inside it still fails.
+    for round in 1 2; do
+        count="$(cscb_ad_count list)"
+        line="$(wait_for_cscb_ad_call "${count}" 30 'ACK permission poll did not complete' list)"
+        _scenario_split_line "${line}"
+        poll_pid="${_L_PID}"
+        wait_until 30 'ACK permission list still running' _scenario_pid_gone "${poll_pid}"
+    done
+}
+t72_ack() {
+    local leg="$1" choice="$2" kind="$3" answer="$4" status="$5" reason="${6:--}"
+    local peer=typed agent body predicate before after code digest request old_peer old_mcp
+    [[ "${choice}" != typed ]] || peer=busy_send
+    # A distinct already-running peer is the source fixture; admission must
+    # neither probe nor interrupt it, regardless of its delivery.
+    agent="${ID[${peer}]}"
+    body="$(bun "${PRINTER}" namedRestartRequest "${kind}" "${KEY[${choice}]}" "${agent}")"
+    predicate="$(bun "${PRINTER}" namedRestartAnswerPredicate "${answer}")"
+    t72_ack_identity > "${ACK_ROOT}/${leg}.before"
+    old_peer="$(t72_count "${peer}")"
+    old_mcp="$(t72_peer_mcp "${peer}")"
+    digest="$(t72_record_digest)"
+    t72_ack_quiescent
+    before="$(ad_shim_mark)"
+    code="$(curl -sS --max-time "$(( ACK_WAIT_MS / 1000 ))" -X POST -H 'Content-Type: application/json' \
+        --data-binary "${body}" -o "${ACK_ROOT}/${leg}.answer" -w '%{http_code}' \
+        "http://127.0.0.1:${SCENARIO_PORT}${ACK_ROUTE}")" || fail "${leg}: HTTP transport failed"
+    after="$(ad_shim_mark)"
+    # Empty verb and no target fragments include global, peer and server calls.
+    # A target-only ad_cscb_calls projection would miss those regressions.
+    [[ "$(cscb_ad_count_between "${before}" "${after}" '')" == 0 ]] || fail "${leg}: ACK made an AD call"
+    [[ "${code}" == "${status}" ]] || fail "${leg}: unexpected HTTP status ${code}"
+    t72_ack_leaks
+    jq -e --arg key "${KEY[${choice}]}" --arg agent "${agent}" --arg reason "${reason}" \
+        "${predicate}" "${ACK_ROOT}/${leg}.answer" > /dev/null || fail "${leg}: unexpected HTTP answer"
+    t72_ack_identity > "${ACK_ROOT}/${leg}.after"
+    cmp -s "${ACK_ROOT}/${leg}.before" "${ACK_ROOT}/${leg}.after" || fail "${leg}: ACK changed a worker, MCP or server lifetime"
+    MARK="${before}"
+    t72_peer_unchanged "${peer}" "${old_peer}" "${old_mcp}"
+    case "${answer}" in
+        refused) [[ "$(t72_record_digest)" == "${digest}" ]] || fail "${leg}: refusal changed the record" ;;
+        handoff)
+            request="$(jq -r .request_id "${ACK_ROOT}/${leg}.answer")"
+            t72_binding present "${choice}" "${agent}" "${request}" ;;
+        ordinary) t72_binding absent "${choice}" "${agent}" ;;
+    esac
+    printf 'recorded: Named Restart ACK leg=%s delivery=%s status=%s ad_calls=0 identities=unchanged store=%s\n' \
+        "${leg}" "${choice}" "${status}" "${answer}"
+}
+t72_ack_pair() {
+    local choice
+    for choice in typed busy_send; do
+        t72_ack "ordinary-${choice}" "${choice}" ordinary ordinary 200
+        t72_ack "missing-key-${choice}" "${choice}" missing-key refused 400 'Missing or invalid persona key'
+        t72_ack "invalid-json-${choice}" "${choice}" invalid-json refused 400 'Invalid JSON'
+        t72_ack "malformed-agent-${choice}" "${choice}" malformed-agent refused 400 "${ACK_INVALID_SOURCE}"
+        if [[ "${HANDOFF_SUPPORTED}" == true ]]; then
+            t72_ack "handoff-${choice}" "${choice}" handoff handoff 200
+            # A refusal with an existing binding must preserve its exact bytes.
+            t72_ack "held-malformed-${choice}" "${choice}" malformed-agent refused 400 "${ACK_INVALID_SOURCE}"
+            # Clear the unspent binding before any existing lifecycle leg.
+            t72_ack "clear-${choice}" "${choice}" ordinary ordinary 200
+        else
+            t72_ack "below-floor-${choice}" "${choice}" handoff refused 409 "${ACK_VERSION}"
+        fi
+    done
+    printf 'recorded: Named Restart ACK runtime=%s client=%s candidate=%s handoff_supported=%s\n' \
+        "${RUNTIME_VERSION}" "${CLIENT_VERSION}" "${RUNTIME_CANDIDATE}" "${HANDOFF_SUPPORTED}"
+}
+t72_applied() {
+    [[ ! -e "${SLACK_STATE_DIR}/config.json.apply" ]] && \
+        configuration_record_matches "${SLACK_STATE_DIR}/config.json" "${SLACK_STATE_DIR}/config.json.last-applied" applied
+}
+t72_confirm() {
+    wait_for_file "${SLACK_STATE_DIR}/config.json.pending" 30 'ACK fixture preview missing'
+    confirm_reload_with_marks 'ACK fixture apply' "${SLACK_STATE_DIR}/config.json" \
+        wait_until 30 'ACK fixture did not apply' t72_applied
+    wait_until 30 'ACK fixture preview not cleared' test ! -e "${SLACK_STATE_DIR}/config.json.pending"
+}
+
 t72_mark
 start_server --live
 t72_pair fresh fresh
 # Boot Template calls lie outside every delivery window and never enlarge N3.
 assert_paired_boot_templates
+t72_ack_pair
 t72_mark
 stop_server --stop-bots
 start_server --live
@@ -190,6 +339,38 @@ t72_mark
 stop_server
 start_server --live
 t72_pair server-restart reconnect
+if [[ "${HANDOFF_SUPPORTED}" == true ]]; then
+    # resume_enabled is a start-time setting. Confirm its saved value, then
+    # start a new server with ended workers so both deliveries prove the
+    # disabled-resume replacement path. All baselines precede the ACK cuts.
+    jq '.resume_enabled=false' "${SLACK_STATE_DIR}/config.json" | write_config
+    t72_confirm
+    t72_mark
+    stop_server --stop-bots
+    start_server --live
+    t72_pair resume-disabled-start replace
+    for choice in typed busy_send; do
+        t72_ack "resume-disabled-${choice}" "${choice}" handoff refused 409 "${ACK_DISABLED}"
+        t72_ack "disabled-ordinary-${choice}" "${choice}" ordinary ordinary 200
+    done
+    jq '.resume_enabled=true' "${SLACK_STATE_DIR}/config.json" | write_config
+    t72_confirm
+    t72_mark
+    stop_server --stop-bots
+    start_server --live
+    t72_pair resume-restored-start resume
+    # Obtain retirement through the real confirmed removal, then re-add the
+    # same key with an unavailable directory so no new life clears retirement.
+    # Never write the installed store behind the running server.
+    cp "${SLACK_STATE_DIR}/config.json" "${ACK_ROOT}/both-personas.json"
+    jq '.personas |= .[1:]' "${SLACK_STATE_DIR}/config.json" | write_config
+    t72_confirm
+    jq --arg missing "${SCENARIO_ROOT}/unavailable-typed-work" '.personas[0].working_directory=$missing' \
+        "${ACK_ROOT}/both-personas.json" | write_config
+    t72_confirm
+    t72_binding retired typed "${ID[busy_send]}"
+    t72_ack retired-key typed handoff refused 409 "${ACK_RETIRED}"
+fi
 stop_server --stop-bots
 assert_paired_boot_templates
 assert_no_server_tmux

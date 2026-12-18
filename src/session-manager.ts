@@ -9401,7 +9401,7 @@ async function resumeOrFreshSpawn(
   // is, so the next attempt makes the reuse again, not a resume.
   const endedInARow = resumesEndedUnreported.get(key) ?? 0
   if (resumeOutcomeHolds.has(key)) return { key, action: 'latched' }
-  if (endedInARow >= UNREPORTED_RESUME_FALLBACK_AFTER && (resumesEndedAmbiguous.get(key) ?? 0) === 0) {
+  if (unreportedResumeFallbackAtCount(key, endedInARow)) {
     console.error(unreportedResumeFallbackLine(ref, endedInARow))
     return reuseFinishedRow(run, UNREPORTED_RESUME_REUSE_WHAT, () =>
       reuseSpawnForPersona(persona, config, { isStartup, lastRead, retiredAtStart: run.retiredAtStart }),
@@ -9774,7 +9774,8 @@ const unreportedResumes = new Map<string, UnreportedResume>()
 /**
  * Per persona key, how many silent resumes ended in the unresolved
  * transcript streak. Ambiguous outcomes do not erase this count. The ladder compares it with
- * `UNREPORTED_RESUME_FALLBACK_AFTER` before a `resume`. Forgotten when a read
+ * `UNREPORTED_RESUME_FALLBACK_AFTER` before a `resume`, through the same
+ * memory-only predicate as handoff admission. Forgotten when a read
  * finds the row live out of `pending`, at a plain or reuse spawn's success (a
  * fresh life, on a new transcript), at the persona's teardown
  * (`forgetLaunchCalls`) and by `_resetInFlightLaunches`.
@@ -9782,6 +9783,21 @@ const unreportedResumes = new Map<string, UnreportedResume>()
 const resumesEndedUnreported = new Map<string, number>()
 const resumesEndedAmbiguous = new Map<string, number>()
 const resumeOutcomeHolds = new Set<string>()
+
+/** Keep the ladder's threshold check before its unresolved-ambiguity read. */
+function unreportedResumeFallbackAtCount(key: string, endedInARow: number): boolean {
+  return endedInARow >= UNREPORTED_RESUME_FALLBACK_AFTER && (resumesEndedAmbiguous.get(key) ?? 0) === 0
+}
+
+/**
+ * Memory-only handoff admission fact: silent history selects a fresh fallback.
+ * An ambiguity hold instead selects the ladder's held branch, never a handoff
+ * refusal. Reading this fact observes no row and changes no resume history.
+ */
+export function unreportedResumeFallbackFor(key: string): boolean {
+  const endedInARow = resumesEndedUnreported.get(key) ?? 0
+  return !resumeOutcomeHolds.has(key) && unreportedResumeFallbackAtCount(key, endedInARow)
+}
 
 /** Explicit operator reset, never a synthetic launch success. */
 function forgetResumeHistory(key: string): void {
