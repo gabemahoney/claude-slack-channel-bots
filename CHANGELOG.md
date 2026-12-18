@@ -6,6 +6,10 @@ Release notes for `claude-slack-channel-bots`. The version number and date of ea
 
 ## Unreleased
 
+- Resume now handles AD's `ErrSessionInUse` refusal with the uncounted `session-in-use` retry cause, preserving the persona's row, conversation and queue. It never kills or attaches to the holder or starts a replacement in response. Covered reconnect defers through its existing retry owner.
+
+  This needs AD executing the session guard: older AD retains the duplicate-session defect; older CSCB paired with guarded AD remains non-destructive but covered reconnect can reach its deadline and report `automatic reconnect disabled`. This refusal handling needs no further client-pin or AD-floor change. See [compatibility](docs/agent-director.md#resume-of-a-session-another-row-records) and [recovery](skills/debug-slack-channel-bots/SKILL.md#resume-refused-because-another-row-records-the-session).
+
 - **Breaking:** CSCB requires Bun >=1.4.1. Server start refuses an older runtime with `cscb-bun-version-too-old`; upgrade Bun in the server launcher environment before starting. On Bun 1.3.x, a Slack post can be resent and malformed Codex config TOML is accepted. See [Prerequisites](README.md#prerequisites) (b.gkj).
 - Development: the host-safety preload refuses `bun test` on Bun below 1.4.1 with exit 78, after its HOME check. Unit tests support jq 1.6 or 1.7.x and Bash 5.1 or 5.2; native-jq expectations follow the verified host version and name the prerequisite for missing or unsupported jq. The CI base moves to `cscb-ci-base:v17`, and it and the AD-gate template pin Bun 1.4.4. See [Running the unit suite](tests/README.md#running-the-unit-suite) (b.gkj).
 

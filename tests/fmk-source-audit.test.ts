@@ -4647,6 +4647,69 @@ ${leg.slice(editStart, leg.indexOf('\n', apply))}`, ['jq'])
     expect(authority.sourceBytes()).toEqual(bytes)
     assertNoLeak(authority.snapshot())
   })
+  // Execute only the extracted snapshot helper against inert store JSON. Never
+  // source the integration harness or start AD/tmux on the development host.
+  const refusalRow = {
+    instance_id: 'fixture-row', agent: 'claude', state: 'waiting', settled_state: 'waiting',
+    session_id: 'shared-session', jsonl_path: '/fixture/shared.jsonl', row_version: 7,
+    life_number: 2, started_at: '2026-12-17T00:00:00Z', ended_at: null,
+    launch_started_at: null, pid: 123, proc_starttime: '456', launch_token: '0123456789abcdef',
+    tmux_session_name: 'fixture-session', tmux_socket: '/fixture/tmux', tmux_server_pid: 101,
+    tmux_server_started: 1000, tmux_server_starttime: '111', pane_id: '%1', pane_pid: 122,
+    pane_starttime: '455', launch_owner_pid: null, launch_owner_starttime: null, launch_owner_pidns: null,
+  }
+  const refusalSource = () => readFileSync(join(import.meta.dir, 'integration/test-19-fmk-reuse.sh'), 'utf8')
+  const compareRefusalRows = (before: unknown, after: unknown): string => {
+    writeFileSync(join(home, 'before.json'), JSON.stringify(before))
+    writeFileSync(join(home, 'after.json'), JSON.stringify(after))
+    return shell(`${helper('t19_refusal_row_snapshot', refusalSource())}
+ad_store_row() { cat "$HOME/$1.json"; }
+fail() { exit 1; }
+before="$(t19_refusal_row_snapshot before)" || exit 1
+after="$(t19_refusal_row_snapshot after)" || exit 1
+[[ "$before" == "$after" ]]
+printf '%s' "$?"`, ['jq', 'cat'])
+  }
+  test.each(['ended', 'waiting'])('test-19 refusal snapshot tolerates asynchronous bookkeeping on %s rows', state => {
+    const before = [{ ...refusalRow, state, settled_state: state, process_evidence: null,
+      liveness_unverified_since: null, observation_checked_at: 1000 }]
+    const after = [{ ...before[0], process_evidence: '{"confirmed_at":2000}',
+      liveness_unverified_since: '2026-12-17T00:00:02Z', observation_checked_at: 2000,
+      future_bookkeeping_column: 'new observation' }]
+    expect(compareRefusalRows(before, before)).toBe('0')
+    expect(compareRefusalRows(before, after)).toBe('0')
+  })
+  test.each(Object.keys(refusalRow))('test-19 refusal snapshot catches a changed %s', field => {
+    const before = [refusalRow]
+    const previous = (refusalRow as Record<string, unknown>)[field]
+    const changed = typeof previous === 'number' ? previous + 1 : previous === null ? 'new-value' : `${previous}-changed`
+    expect(compareRefusalRows(before, [{ ...refusalRow, [field]: changed }])).toBe('1')
+  })
+  test.each([
+    ['absent', []], ['duplicate', [refusalRow, refusalRow]],
+    ['incomplete', [{ ...refusalRow, row_version: undefined }]],
+  ] as const)(
+    'test-19 refusal snapshot fails closed on an %s store row', (_label, rows) => {
+      writeFileSync(join(home, 'row.json'), JSON.stringify(rows))
+      const output = shell(`${helper('t19_refusal_row_snapshot', refusalSource())}
+ad_store_row() { cat "$HOME/row.json"; }
+fail() { exit 1; }
+(t19_refusal_row_snapshot fixture) >/dev/null 2>&1
+printf '%s' "$?"`, ['jq', 'cat'])
+      expect(output).toBe('1')
+    },
+  )
+  test('test-19 uses refusal snapshots for both the target and holder comparisons', () => {
+    const leg = helper('t19_session_in_use', refusalSource())
+    for (const statement of [
+      'before="$(t19_refusal_row_snapshot "${R_ID}")"',
+      'holder_before="$(t19_refusal_row_snapshot "${S_ID}")"',
+      'after="$(t19_refusal_row_snapshot "${R_ID}")"',
+      '[[ "${after}" == "${before}" ]]',
+      '[[ "$(t19_refusal_row_snapshot "${S_ID}")" == "${holder_before}" ]]',
+    ]) expect(leg).toContain(statement)
+    expect(leg).not.toContain('$(ad_store_row ')
+  })
   test.each([
     ['valid', { session_id: 'new', prior_sessions: [{ session_id: 'old', jsonl_path: '/archived' }] }, true],
     ['resumed old', { session_id: 'old', prior_sessions: [{ session_id: 'old' }] }, false],
