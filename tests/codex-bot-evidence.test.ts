@@ -5,6 +5,13 @@ import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSyn
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { CODEX_PROFILE } from '../src/agent-profiles.ts'
+import { isQueueRecord } from '../src/delivery-queue.ts'
+import { buildMessagesWaitingNotice } from '../src/delivery-notices.ts'
+import { formatPersonaNotice } from '../src/persona-notifier.ts'
+import { renderPersonaRef } from '../src/persona-identity.ts'
+import { deliveredRecord, fixedRecord, makeQueue, sentRecord, slackInput } from './test-helpers/delivery-queue.ts'
+import { cannedGetResult } from './test-helpers/agent-director-stub.ts'
+import { makeMultiPersonaConfig } from './test-helpers/persona-config.ts'
 import { buildPermissionBlocks, PROMPT_JSON_SUMMARY_MAX } from '../src/permission-poller.ts'
 import { encodePermissionActionId, parsePermissionActionId } from '../src/permission-action-id.ts'
 import { BOT_LEGS, nativeRecords, verifyBotReceipts, verifyContinuation, verifyLegs, verifyNativeTools,
@@ -314,7 +321,9 @@ test('conversation identity alone and echoing an old fact into a fresh session c
 // Extract guarded command bodies without importing/executing the observer.
 function observationBranch(command: string, next: string) {
   const text = readFileSync(join(import.meta.dir, 'integration/fixtures/codex-bot-assertions.ts'), 'utf8')
-  const marker = command === 'ready' ? "} else if (command === 'ready' || command === 'drain') {" : `} else if (command === '${command}') {`
+  const marker = command === 'ready' ? "} else if (command === 'ready' || command === 'drain') {"
+    : command === 'switch-checkpoint' ? "} else if (command === 'switch-stopped' || command === 'switch-queued' || command === 'switch-checkpoint') {"
+    : `} else if (command === '${command}') {`
   const start = text.indexOf(marker) + marker.length, end = text.indexOf(`} else if (command === '${next}'`, start)
   expect(start).toBeGreaterThan(marker.length); expect(end).toBeGreaterThan(start)
   return new Bun.Transpiler({ loader: 'ts' }).transformSync(text.slice(start, end))
@@ -407,12 +416,13 @@ test('server-only restart keeps the native launch and allows no selector launch'
 
 // Run the scenario's actual marked call filter against a recorded process lifetime.
 // Only the Bun handoff is intercepted. No live process discovery or AD invocation.
-function transitionResumeCalls(before: unknown, shim: string, kind: string) {
+function transitionCalls(before: unknown, shim: string, kind: string, command = 'transition') {
   const root = mkdtempSync(join(tmpdir(), 'cscb-bot-resumes-'))
   try {
-    writeFileSync(join(root, 'before.json'), JSON.stringify(before))
+    writeFileSync(join(root, command === 'switch' ? 'queued-before.json' : 'before.json'), JSON.stringify(before))
     writeFileSync(join(root, 'shim'), shim)
-    writeFileSync(join(root, 'processes'), 'proc\tserver\t456\t77\t1.050000\tserver\ngone\t456\t77\t1.110000\n')
+    const end = command === 'switch' ? '2.800000' : '1.110000'
+    writeFileSync(join(root, 'processes'), `proc\tserver\t456\t77\t1.050000\tserver\ngone\t456\t77\t${end}\n`)
     const shared = readFileSync(join(import.meta.dir, 'integration/lib/scenario.sh'), 'utf8')
     const helpers = ['_scenario_to_us', '_scenario_record_load', '_scenario_role_at', '_scenario_split_line',
       '_scenario_eval_words', '_scenario_decode_words', '_scenario_ad_verb', '_scenario_shim_diagnostic',
@@ -426,9 +436,10 @@ require_ci_image() { :; }; require_scenario_home() { :; }; fail() { exit 17; }
 SCENARIO_ROOT="$HOME"; SCENARIO_FMK=1; SCENARIO_AD_SHIM_LOG="$HOME/shim"
 SCENARIO_CSCB_RECORD="$HOME/processes"; _SCENARIO_REAL_CSCB_RECORD="$HOME/unused"
 BOT_DIR="$HOME"; BOT_ASSERT=observer
-bun() { [[ "$1" == observer && "$2" == transition && "$#" == 6 ]] || exit 18; cat "$6"; }
-bot_assert transition before.json 1.000001 "$1"
-`, 'observer-test', kind], {
+expected="$2"
+bun() { [[ "$1" == observer && "$2" == "$expected" && "$#" == 6 ]] || exit 18; cat "$6"; }
+bot_assert "$2" before.json 1.000001 "$1"
+`, 'observer-test', kind, command], {
       env: hostSafeChildEnv(root, { tools: ['bash', 'jq', 'wc', 'tr', 'mkdir', 'mktemp', 'sed', 'cat'] }),
       encoding: 'utf8', timeout: 3000,
     })
@@ -459,7 +470,7 @@ test('actual transition observer checks marked prefixes, CSCB caller lifetime, A
   const invoke = (suffix: Partial<typeof rows>, previous = prefix, completed = session, kind = 'clean') => {
     const read = (name: keyof typeof rows) => Buffer.concat([previous[name], suffix[name] ?? Buffer.alloc(0)])
     const shim = read('shim').toString(), key = kind + '\n' + shim
-    if (!filtered.has(key)) filtered.set(key, transitionResumeCalls(before, shim, kind))
+    if (!filtered.has(key)) filtered.set(key, transitionCalls(before, shim, kind))
     return branch(() => before, join, '/private', ['before.json', '1.000001', kind, 'calls'],
       async () => ({ value: f.after, journal: [], result: { completions: [{ seq: 1, session: completed, receiptAt: f.takeAt, at: f.until }] } }),
       () => ({ seq: 1 }), botProof, transitionFiles, (name: keyof typeof rows | 'calls') =>
@@ -1325,7 +1336,11 @@ test.each(['claude', 'codex'])('PM-V2-2 actual switch carries accepted undeliver
   try {
     const child = spawnSync('bash', ['-c', `set -euo pipefail
 ${scenarioFunction('bot_switch')}
-BOT_DIR="$1"; SCENARIO_ROOT="$1"; BOT_CHANNEL=C0CODEX78; BOT_ID=cscb_codex78; BOT_TS=1.000001
+BOT_DIR="$1"; SCENARIO_ROOT="$1"; BOT_CHANNEL=C0CODEX78; BOT_ID=cscb_codex78; BOT_KEY=codex78; BOT_TS=1.000001
+completion_match() { echo "completed-$1"; }; count_log() { [[ "$1" == completed-2 ]]; echo 7; }
+wait_for_count() { echo "startup $1 $2"; }
+slack_post_mark() { echo marked >&2; echo 31; }
+slack_wait_messages_waiting() { echo "notice $*" >&2; echo observed; }
 bot_assert() { echo "assert $*"; }; bot_wait() { echo "wait $*"; }; bot_apply() { echo apply; }
 stop_server() { echo stop; }; start_server() { echo start; }; bot_disable_restart() { :; }; bot_clean_restart() { echo launch; }
 bot_pause_for_switch() { echo paused; }; bot_push() { echo queued; }; bot_peer() { echo peer; }
@@ -1338,9 +1353,12 @@ bot_switch "$2"
     const queue = child.stdout.indexOf('queued\n'), stopped = child.stdout.indexOf('stop\n', queue), restart = child.stdout.indexOf('start\n', stopped)
     expect(queue).toBeGreaterThan(child.stdout.indexOf('paused\n'))
     expect(stopped).toBeGreaterThan(queue); expect(restart).toBeGreaterThan(stopped)
-    expect(child.stdout.slice(stopped, restart)).toContain(`assert switch-queued before-switch-${agent}.json 1.000001`)
+    expect(child.stdout.slice(stopped, restart)).toContain(`assert switch-checkpoint before-switch-${agent}.json 1.000001 31 observed`)
+    expect(child.stderr).toBe('marked\nnotice codex78 C0CODEX78 31 codex78 codex78 1\n')
+    expect(child.stdout).toContain(`start\nstartup completed-2 8\nassert same-row peer-switch-${agent}.json cscb_peer78\nassert same-row before-switch-${agent}.json\npaused\n`)
     expect(child.stdout.indexOf('wait switch ', restart)).toBeGreaterThan(restart)
-    expect(child.stdout).toContain('peer\n')
+    expect(child.stdout.indexOf('peer\n')).toBeGreaterThan(child.stdout.indexOf('wait switch ', restart))
+    expect(child.stdout.includes('wait reply 1.000001 SWITCH78-WAITING-codex')).toBe(agent === 'codex')
   } finally { rmSync(root, { recursive: true, force: true }) }
 })
 
@@ -1386,24 +1404,250 @@ function switchFixture(agent: string) {
   const after = { ...before, agent, session_id: 'new-session', jsonl_path: '/private/new', started_at: new Date(400).toISOString() }
   const text = 'queued switch input', receipt = { path: after.jsonl_path, offset: 50, uuid: 'receipt-one' }
   return { before, after, queued: structuredClone(queued), agent,
+    launch: { calledAt: 360, returnedAt: 420, typed: [{ at: 500, enterAt: 550 }] },
     journal: [item, { kind: 'fixed', seq: 1, parts: [text] },
       { kind: 'sent', seq: 1, part: 1, send_kind: 'text', at: 500, session_id: after.session_id, transcript_path: after.jsonl_path, transcript_size: 0 },
-      { kind: 'delivered', seq: 1, part: 1, at: 700, receipt }],
+      { kind: 'delivered', seq: 1, part: 1, at: 700, receipt }] as any[],
     takes: [{ session: after.session_id, path: after.jsonl_path, text, at: 600, offset: 50, uuid: 'receipt-one' }],
     sends: [{ instanceId: instance, text, at: 500 }] }
 }
 
+function switchLaunchFixture(agent: string) {
+  const f = switchFixture(agent), ref = '"codex78" (key=codex78)'
+  const command = (time: string, pid: number, args: string) => `call\t${time}\t${pid}\t456\tcscb\t--store-path store ${args}\n`
+  const spawn = `spawn --instance-id ${instance} --agent ${agent}`
+  const initial = command('1.200000', 121, spawn), reuse = command('1.980000', 122, spawn + ' --reuse-finished')
+  const send = command('2.500000', 123, `send-keys --instance-id ${instance} --text queued\\ switch\\ input --no-enter`)
+  const enter = command('2.550000', 124, `send-keys --instance-id ${instance} --key Enter`)
+  const shim = initial + reuse + send + enter
+  const time = (ms: number) => new Date(ms).toISOString()
+  const returnedAt = agent === 'codex' ? 1998 : 2035
+  const server = [
+    `[${time(1210)}] [slack] spawnForPersona: ErrInstanceIdCollision for ${ref} — fetching current state`,
+    `[${time(returnedAt)}] [slack] reuseSpawnForPersona: reuse-spawned ${ref} instanceId=${instance} — a fresh conversation on its own id`,
+  ]
+  const move = { instance_id: instance, event: 'ad.spawn.reused', source: 'ad_spawn', prior_state: 'ended',
+    archived_session_id: f.before.session_id, ts: time(returnedAt - 5) }
+  const selector = { instance, resume: false, session: null, at: 2100 }
+  const exits = receipts.shimSendExits('send-v1\t2.500000\t123\t456\t0\nsend-v1\t2.550000\t124\t456\t0\n')
+  const input = { agent, before: f.before, queued: { ...f.queued, observedAt: 1086 }, serverPid: 456,
+    server, trail: [move], selectors: agent === 'codex' ? [selector] : [], exits }
+  const check = (change: Partial<typeof input> = {}, calls = shim, suffix = calls) => botProof.verifySwitchLaunch({
+    ...input, ...change, calls: botProof.markedCalls(suffix.trimEnd().split('\n'), calls, s => receipts.shimCommand(receipts.shimWords(s))),
+  })
+  return { check, initial, reuse, send, enter, shim, move, selector, server, exits, input, returnedAt }
+}
+
+test.each(['claude', 'codex'])('switch to %s pairs the stopped prefix with only the new server’s own successful reuse', agent => {
+  const { check, initial, reuse, send, enter, shim, move, selector, server, exits, returnedAt } = switchLaunchFixture(agent)
+  const filtered = (suffix: string) => transitionCalls({ shimLines: 1 }, reuse + suffix, agent, 'switch').toString()
+  const result = check({}, filtered(shim), shim)
+  expect(result).toEqual({ calledAt: 1980, returnedAt, typed: [{ at: 2500, enterAt: 2550 }] })
+  const foreign = shim.replace(reuse, reuse.replace('\t456\t', '\t987\t'))
+  refuse(() => check({}, filtered(foreign), foreign))
+  refuse(() => check({}, filtered(shim.slice(initial.length + reuse.length)), shim))
+  refuse(() => check({}, shim, initial + send + enter))
+  for (const calls of [
+    shim.replace(reuse, ''), shim.replace(reuse, reuse + reuse), shim.replace(reuse, reuse + initial),
+    shim.replace(reuse, reuse.replace('1.980000', '1.010000')), shim.replace(reuse, reuse.replace(instance, 'cscb_peer78')),
+    shim.replace(reuse, reuse.replace(`--agent ${agent}`, '--agent foreign')), shim.replace(' --reuse-finished', ''),
+    shim.replace('--reuse-finished', '--reuse-finished=false'), shim.replace(reuse, reuse + reuse.replace('spawn ', 'resume ')),
+    shim.replace('--reuse-finished', '--reuse-finished false'), shim.replace('--no-enter', '--no-enter false'),
+    shim.replace('--key Enter', '--key Enter --no-enter'),
+    shim.replace(send, ''), shim.replace(enter, ''), shim.replace(send, send + send), shim.replace(enter, enter + enter),
+    shim.replace(send, send.replace('--no-enter', '')), shim.replace('--key Enter', '--key Escape'),
+    initial + send + reuse + enter, initial + reuse + enter + send,
+  ]) refuse(() => check({}, calls))
+  for (const change of [
+    { serverPid: 987 }, { server: [] }, { server: server.slice(1) }, { server: [server[0], server[1], server[1]] },
+    { server: [server[0], server[1].replace('reuse-spawned', 'failed')] },
+    { server: [server[0], server[1].replace(instance, 'cscb_peer78')] },
+    ...[1900, 2501].map(at => ({ server: [server[0], server[1].replace(/\[.*?\]/, `[${new Date(at).toISOString()}]`)] })),
+    { trail: [] }, { trail: [move, move] }, { trail: [{ ...move, archived_session_id: 'other' }] },
+    ...['ad.resume.moved_to_pending', 'ad.resume.restored', 'ad.spawn.reuse_restored'].map(event => ({ trail: [move, { ...move, event }] })),
+    { selectors: [{ ...selector, resume: true }] }, { selectors: [selector, selector] },
+    ...[...exits.keys()].map(id => ({ exits: new Map(exits).set(id, 1) })),
+  ]) refuse(() => check(change))
+  assertNoLeak(result)
+})
+
+test.each(['claude', 'codex'])('switch observer to %s requires intact stopped evidence and saves only a fresh delivery', async agent => {
+  const f = switchFixture(agent), launch = switchLaunchFixture(agent), item = f.queued.item
+  const before = `before-switch-${agent}.json`, queued = 'queued-' + before
+  const files: Record<string, any> = { 'config.json': { session_restart_delay: 0 }, [before]: f.before, [queued]: f.queued }
+  const transitionFiles = { selectors: 'selectors', trail: 'trail', shim: 'shim', server: 'server' }
+  const prefix = Buffer.from('earlier\n')
+  const logs: Record<string, Buffer> = Object.fromEntries([...Object.values(transitionFiles), 'shim.send-exits'].map(k => [k, prefix]))
+  const save = (name: string, value: unknown) => { files[name] = structuredClone(value) }
+  const read = (name: string) => logs[name]
+  const observer = (command: string, next: string, extra: Record<string, unknown>) => {
+    const context = { command, proof: botProof, dir: '.', state: '.', join, json: (name: string) => files[name],
+      transitionFiles, save, read, ...extra }
+    return new Function(...Object.keys(context), `return (async()=>{${observationBranch(command, next)}})()`)(...Object.values(context))
+  }
+  const label = 'codex78', channel = item.channel, id = { seq: 3, label, channel, ts: '2.000001' }
+  const text = formatPersonaNotice({ name: label, key: label },
+    buildMessagesWaitingNotice(renderPersonaRef(label), 1, 0, 'down with automatic restarts off'))
+  const outputs: unknown[] = []
+  await observer('switch-checkpoint', 'switch', {
+    args: [before, item.ts, '1', JSON.stringify(id)], row: () => f.queued.row, ownJournal: () => [item],
+    Date: { now: () => 1086 }, existsSync: () => false, expectOutput: (v: unknown) => outputs.push(v),
+    slack: () => [{ seq: 2, label, channel, event: 'push', event_type: 'message', event_ts: item.ts },
+      { ...id, event: 'api', method: 'chat.postMessage', ts: new Date(250).toISOString(), response_ts: id.ts,
+        text, answer: 'ok', status: 200, args_token_like: false }],
+  })
+  expect(outputs).toEqual([{ method: 'chat.postMessage', label, channel, thread: null, text, since: 250, until: 250 }])
+  expect(files[queued].shimLines).toBe(1)
+  const suffix = { selectors: jsonl(launch.input.selectors), trail: jsonl([launch.move]), shim: Buffer.from(launch.shim),
+    server: Buffer.from(launch.server.join('\n') + '\n'),
+    'shim.send-exits': Buffer.from([...launch.exits.keys()].map(id => `send-v1\t${id}\t0\n`).join('')) }
+  for (const [name, bytes] of Object.entries(suffix)) logs[name] = Buffer.concat([prefix, bytes])
+  logs.calls = transitionCalls(files[queued], logs.shim.toString(), agent, 'switch')
+  const after = { ...f.after, started_at: new Date(agent === 'claude' ? 2000 : 1000).toISOString() }
+  f.journal[2].at = 2400
+  f.journal[3].at = 2700
+  const run = () => observer('switch', 'recovery-mark', {
+    args: [before, agent, item.ts, 'calls'], receipts, serverIdentity: () => ({ pid: 456 }), row: () => after,
+    remember: () => {}, ownJournal: () => f.journal,
+    deliveredSends: () => receipts.shimSends(launch.shim, suffix['shim.send-exits'].toString(), true),
+    checkedSwitch: (snapshot: any, journal: any[], sends: any[]) => botProof.verifySwitchDelivery({
+      ...snapshot, journal, sends, takes: [{ ...f.takes[0], at: 2600 }],
+    }, isQueueRecord),
+  })
+  if (agent === 'codex') {
+    files['before-switch-claude.json'] = after
+    await expect(run()).rejects.toThrow('switch-revived-conversation')
+    files['before-switch-claude.json'] = { session_id: 'original-codex' }
+  }
+  for (const name of Object.keys(suffix)) {
+    logs[name][0] ^= 1
+    await expect(run()).rejects.toThrow('transition-boundary-lost')
+    logs[name][0] ^= 1
+  }
+  const delivered = `switch-${agent}-delivery.json`
+  expect(files[delivered]).toBeUndefined()
+  await run()
+  expect(files[delivered].launch).toEqual(launch.check())
+  assertNoLeak({ files, outputs })
+})
+
+test('both peer audits and final routing count the two queued-switch notices and only the Codex reply', () => {
+  const label = 'codex78', channel = 'C0CODEX78'
+  const records: any[] = [], inputs: any[] = [], outputs: botProof.ExpectedSlackOutput[] = []
+  const journals = { codex78: [] as any[], peer78: [] as any[] }
+  const route = () => verifyRouting(journals, records, inputs, outputs)
+  const accept = (key: keyof typeof journals, channel: string, ts: string, received_at: number) => {
+    inputs.push({ key, channel, ts, accepted: true })
+    const item = { kind: 'accepted', seq: journals[key].length + 1, source: 'slack', channel, ts, received_at }
+    journals[key].push(item)
+    return item
+  }
+  for (const [i, agent] of ['claude', 'codex'].entries()) {
+    const mark = records.length, received = 1000 + 100 * i, at = received + 1
+    const item = accept(label, channel, `1700000000.00000${i + 1}`, received)
+    const push = { event: 'push', event_type: 'message', event_ts: item.ts, seq: mark + 1, label, channel }
+    const text = formatPersonaNotice({ name: label, key: label },
+      buildMessagesWaitingNotice(renderPersonaRef(label), 1, 0, 'down with automatic restarts off'))
+    const post = { seq: mark + 2, event: 'api', method: 'chat.postMessage', label, channel, answer: 'ok',
+      status: 200, args_token_like: false, text, ts: new Date(at).toISOString(), response_ts: `1700000001.00000${i + 1}` }
+    records.push(push, post)
+    const identity = { seq: post.seq, label, channel, ts: post.response_ts }
+    const queued = { item, observedAt: at + 1, row: {}, records: [item] }
+    expect(route).toThrow('unexpected-output-count')
+    const register = (rows: any[], id = identity) => botProof.switchWaitingOutput(queued, rows, mark, id)
+    const output = register(records)
+    expect(output).toEqual({ method: 'chat.postMessage', label, channel, thread: null, text, since: at, until: at })
+    outputs.push(output)
+    const prior = records.slice(0, mark)
+    for (const rows of [[push], [push, post, { ...post, seq: post.seq + 1 }], [post, push],
+      [{ ...push, event_ts: 'other' }, post], [push, { ...post, channel: 'C0PEER78' }], [push, { ...post, label: 'peer78' }],
+      [push, { ...post, answer: 'error' }], [push, { ...post, thread_ts: item.ts }], [push, { ...post, ts: new Date(received - 1).toISOString() }]])
+      refuse(() => register([...prior, ...rows]))
+    refuse(() => register(records, { ...identity, ts: '9.999999' }))
+    if (agent === 'codex') {
+      const reply = { ...post, seq: post.seq + 1, thread_ts: item.ts, text: 'SWITCH78-WAITING-codex', ts: new Date(at + 5).toISOString() }
+      records.push(reply)
+      expect(route).toThrow('unexpected-output-count')
+      const expected = { label, channel, thread: item.ts, text: reply.text, since: at + 4 }
+      verifySlackReply(records, expected)
+      outputs.push({ ...expected, method: 'chat.postMessage', until: at + 6 })
+    }
+    accept('peer78', 'C0PEER78', `1700000002.00000${i + 1}`, at + 10)
+    route()
+  }
+  route()
+  expect(outputs).toHaveLength(3)
+  for (const post of records.filter(r => r.event === 'api')) {
+    const old = post.text
+    post.text = 'x'.repeat(old.length)
+    expect(route).toThrow('output-destination-or-count-invalid')
+    post.text = old
+  }
+  assertNoLeak({ records, outputs, journals })
+})
+
+// The two fr19 starts straddled a UTC second and fell in the checkpoint
+// second respectively. Native offsets and times are controlled here.
+test.each(['claude', 'codex'])('replayed switch into %s survives opt-out and compacted receipt history', async agent => {
+  const dir = mkdtempSync(join(tmpdir(), 'cscb-switch-replay-')), key = 'codex78'
+  const f = switchFixture(agent), text = f.takes[0].text
+  const channel = 'C0CODEX78', ts = '1700000000.000001'
+  const observedAt = 1086, start = agent === 'codex' ? 1000 : 2000
+  const after = { ...f.after, started_at: new Date(start).toISOString() }
+  const original = await makeQueue(dir, { now: () => 1050 })
+  try {
+    await original.accept(key, slackInput({ channel, ts, key: { chat_id: channel, ts }, text }))
+    await original.append(key, fixedRecord(1, [text]))
+    const queued = botProof.verifySwitchQueued(f.before, f.queued.row, receipts.receiptJournal(dir, key), ts, observedAt)
+    await original.stop()
+    const recovered = await makeQueue(dir, { now: () => 2701 })
+    try {
+      expect(recovered.openCount(key)).toBe(1)
+      expect(recovered.item(key, 1)?.fixed?.parts).toEqual([text])
+      const take = { ...f.takes[0], at: 2600 }
+      await recovered.append(key, sentRecord(1, 1, 'text', { at: 2400,
+        session_id: agent === 'codex' ? '' : after.session_id, transcript_path: agent === 'codex' ? '' : after.jsonl_path }))
+      await recovered.append(key, deliveredRecord(1, 2700, { receipt: { path: take.path, offset: take.offset } }))
+      const launch = switchLaunchFixture(agent).check()
+      const check = (journal: any[]) => botProof.verifySwitchDelivery({ ...f, journal, after, queued, launch,
+        takes: [take], sends: [{ instanceId: instance, text, at: 2500 }] }, isQueueRecord)
+      const candidate = receipts.receiptJournal(dir, key)
+      expect(candidate.filter(r => r.kind === 'reply-reminder').map(r => r.state)).toEqual(['observed'])
+      expect(check(candidate)).toBe(1)
+      const persona = makeMultiPersonaConfig([{ name: key }], dir).personas[0]!
+      const row = cannedGetResult({ state: 'waiting', session_id: after.session_id }, persona, dir)
+      expect(await recovered.observeReplyReminders(key, row, 'unused', false, () => true)).toEqual([])
+      const cancelled = receipts.receiptJournal(dir, key)
+      expect(cancelled.filter(r => r.kind === 'reply-reminder').map(r => r.state)).toEqual(['observed', 'cancelled'])
+      expect(check(cancelled)).toBe(1)
+      await recovered.compact(key)
+      const compacted = receipts.receiptJournal(dir, key)
+      expect(compacted.filter(r => r.compact).map(r => r.compact)).toEqual(['key', 'allocation'])
+      expect(check(compacted)).toBe(1)
+      assertNoLeak({ queued, candidate, cancelled, compacted })
+    } finally { await recovered.stop() }
+  } finally { await original.stop(); rmSync(dir, { recursive: true, force: true }) }
+})
+
 test.each(['claude', 'codex'])('PM-V2-2 queued switch into %s refuses loss, replay and old-life receipt proof', agent => {
   const f = switchFixture(agent)
-  expect(botProof.verifySwitchDelivery(f)).toBe(1)
+  expect(botProof.verifySwitchDelivery(f, isQueueRecord)).toBe(1)
   const recovered = structuredClone(f)
   Object.assign(recovered.journal[0], { attempt_high_watermark: 1 })
-  expect(botProof.verifySwitchDelivery(recovered)).toBe(1)
-  recovered.journal.push(Object.assign({}, recovered.journal[0], { compact: 'key' }))
-  expect(botProof.verifySwitchDelivery(recovered)).toBe(1)
+  expect(botProof.verifySwitchDelivery(recovered, isQueueRecord)).toBe(1)
+  recovered.journal.push({ v: 1, kind: 'accepted', seq: 1, compact: 'allocation' })
+  expect(botProof.verifySwitchDelivery(recovered, isQueueRecord)).toBe(1)
   for (const change of [
     (c: any) => { c.queued = undefined },
     (c: any) => { c.queued.records.push(c.journal[2]) },
+    (c: any) => { c.queued.records.push({ ...c.journal[0], compact: 'allocation' }) },
+    (c: any) => { c.queued.records.push({ ...c.journal[1], parts: ['other'] }) },
+    (c: any) => { c.queued.records.push({ v: 1, kind: 'reply-reminder', seq: 1, state: 'observed', at: 250 }) },
+    (c: any) => { c.journal.push({ v: 1, kind: 'reply-reminder', seq: 1, state: 'unknown', at: 720 }) },
+    (c: any) => { c.journal.push({ v: 1, kind: 'reply-reminder', seq: 1, state: 'observed', delivery_attempts: [0], at: 720 }) },
+    (c: any) => { c.journal.push({ v: 1, kind: 'unexpected', seq: 1 }) },
+    (c: any) => { c.journal.push({ ...c.journal[0], source: 'interject', sender: 'reply-reminder', reminder_for: 1 }) },
+    (c: any) => { c.journal.push({ ...c.journal[0], compact: 'allocation' }) },
     (c: any) => { c.queued.row.state = 'waiting' },
     (c: any) => { c.journal[0].channel = 'C0PEER78' },
     (c: any) => { c.journal.splice(3, 1) },
@@ -1413,6 +1657,13 @@ test.each(['claude', 'codex'])('PM-V2-2 queued switch into %s refuses loss, repl
     (c: any) => { c.takes[0].session = c.before.session_id; c.takes[0].path = c.before.jsonl_path },
     (c: any) => { c.after.started_at = c.before.started_at },
     (c: any) => { c.after.session_id = c.before.session_id },
+    (c: any) => { c.after.jsonl_path = c.before.jsonl_path },
+    (c: any) => { c.after.started_at = new Date(-1000).toISOString() },
+    (c: any) => { c.launch.calledAt = c.queued.observedAt - 1 },
+    (c: any) => { c.launch.returnedAt = c.sends[0].at + 1 },
+    (c: any) => { c.journal[3].receipt.offset++ },
+    (c: any) => { c.journal[3].receipt.path = c.before.jsonl_path },
+    (c: any) => { c.sends = [] },
     (c: any) => { c.after.instance_id = 'cscb_peer78' },
     (c: any) => { c.journal[2].session_id = c.before.session_id },
     (c: any) => { delete c.journal[2].session_id },
@@ -1420,7 +1671,7 @@ test.each(['claude', 'codex'])('PM-V2-2 queued switch into %s refuses loss, repl
     (c: any) => { c.sends[0].at = 250 },
     (c: any) => { c.sends.push(c.sends[0]) },
   ]) {
-    const copy = structuredClone(f); change(copy); refuse(() => botProof.verifySwitchDelivery(copy))
+    const copy = structuredClone(f); change(copy); refuse(() => botProof.verifySwitchDelivery(copy, isQueueRecord))
   }
   assertNoLeak(f)
 })
@@ -1598,7 +1849,9 @@ test('after a private empty stop-start, death and both switches run independentl
   try {
     const child = spawnSync('bash', ['-c', `set -euo pipefail
 ${['bot_restart', 'bot_switch'].map(scenarioFunction).join('\n')}
-BOT_DIR="$HOME"; BOT_CHANNEL=C0CODEX78; BOT_TS=1.000001; SLACK_STATE_DIR="$HOME"
+BOT_DIR="$HOME"; BOT_CHANNEL=C0CODEX78; BOT_KEY=codex78; BOT_TS=1.000001; SLACK_STATE_DIR="$HOME"
+completion_match() { echo done; }; count_log() { echo 1; }; wait_for_count() { :; }
+slack_post_mark() { echo 1; }; slack_wait_messages_waiting() { echo identity; }
 server=running; bots=2; retained=0
 _scenario_harness_tmux() { [[ "$1" == --private ]]; retained=1; }
 stop_server() {

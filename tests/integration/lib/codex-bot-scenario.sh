@@ -14,13 +14,15 @@ BOT_FAILED_LEG=
 BOT_POLL_SEQUENCE=0
 BOT_POLL_ID=
 bot_assert() {
-    if [[ "$1" == transition ]]; then
+    if [[ "$1" == transition || "$1" == switch ]]; then
         # Use the same prefix as the byte/digest check. Keep raw argv out of
         # the retained bot directory and pass only a private path to Bun.
-        local from calls
-        from="$(jq -er '.shimLines | numbers' "${BOT_DIR}/$2" 2>/dev/null)" || return 1
-        calls="$(mktemp "${SCENARIO_ROOT}/bot-resumes.XXXXXX")" || return 1
-        cscb_ad_calls_between "${from}" - resume > "${calls}" 2>/dev/null || return 1
+        local from calls mark="$2" verb=resume
+        # Switches need the collision, reuse and typed calls in physical order.
+        if [[ "$1" == switch ]]; then mark="queued-$2"; verb=''; fi
+        from="$(jq -er '.shimLines | numbers' "${BOT_DIR}/${mark}" 2>/dev/null)" || return 1
+        calls="$(mktemp "${SCENARIO_ROOT}/bot-calls.XXXXXX")" || return 1
+        cscb_ad_calls_between "${from}" - "${verb}" > "${calls}" 2>/dev/null || return 1
         set -- "$@" "${calls}"
     fi
     BOT_DIAGNOSTIC_LEG="${BOT_CURRENT_LEG:-exit}" BOT_DIAGNOSTIC_POLL="${BOT_POLL_ID:-}" bun "${BOT_ASSERT}" "$@"
@@ -568,7 +570,7 @@ bot_pause_for_switch() {
     bot_wait switch-stopped "$1"
 }
 bot_switch() {
-    local agent="$1"
+    local agent="$1" startup completed mark notice
     bot_assert row "before-switch-${agent}.json"
     bot_assert row "peer-switch-${agent}.json" cscb_peer78
     if [[ "${agent}" == claude ]]; then
@@ -579,18 +581,23 @@ bot_switch() {
     bot_assert same-row "before-switch-${agent}.json"
     stop_server
     bot_disable_restart
+    startup="$(completion_match 2)"
+    completed="$(count_log "${startup}")"
     start_server --live
-    bot_assert same-row "before-switch-${agent}.json"
+    wait_for_count "${startup}" "$((completed + 1))" 150 'switch restart did not complete'
     bot_assert same-row "peer-switch-${agent}.json" cscb_peer78
+    bot_assert same-row "before-switch-${agent}.json"
     # After proving the old life survives confirmation/restart, end it through
     # AD so the accepted input must wait. Carry that input over a second server
     # restart; production startup performs the next Launch on the selected Agent.
     bot_pause_for_switch "before-switch-${agent}.json"
+    mark="$(slack_post_mark)"
     bot_push codex78 "${BOT_CHANNEL}" "Reply with exactly SWITCH78-WAITING-${agent} and nothing else"
     local queued_ts="${BOT_TS}"
     bot_wait switch-queued "before-switch-${agent}.json" "${queued_ts}"
+    notice="$(slack_wait_messages_waiting "${BOT_KEY}" "${BOT_CHANNEL}" "${mark}" "${BOT_KEY}" "${BOT_KEY}" 1)"
     stop_server
-    bot_assert switch-queued "before-switch-${agent}.json" "${queued_ts}"
+    bot_assert switch-checkpoint "before-switch-${agent}.json" "${queued_ts}" "${mark}" "${notice}"
     start_server --live
     bot_wait ready
     bot_wait switch "before-switch-${agent}.json" "${agent}" "${queued_ts}"

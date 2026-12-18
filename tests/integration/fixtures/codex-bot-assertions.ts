@@ -101,8 +101,8 @@ async function main() {
       }
       return takes
     }
-    const checkedSwitch = (snapshot: any, journal: any[], sends: any[]) => proof.verifySwitchDelivery({ ...snapshot,
-      journal, sends, takes: switchTakes([snapshot.before, snapshot.after]) })
+    const checkedSwitch = async (snapshot: any, journal: any[], sends: any[]) => proof.verifySwitchDelivery({ ...snapshot,
+      journal, sends, takes: switchTakes([snapshot.before, snapshot.after]) }, await receipts.packedQueueRecordValidator(pkg))
     const transitionFiles = {
       selectors: join(dir, 'launches.jsonl'),
       trail: join(paths.home, '.config/agent-director/ad-trail.jsonl'),
@@ -123,7 +123,7 @@ async function main() {
       for (const agent of ['claude', 'codex']) {
         const file = join(dir, `switch-${agent}-delivery.json`)
         if (existsSync(file)) {
-          const seq = checkedSwitch(json(file), journal, sends)
+          const seq = await checkedSwitch(json(file), journal, sends)
           if (agent === 'claude') stubSeqs.add(seq)
         }
       }
@@ -311,18 +311,16 @@ async function main() {
       expectReply(item, complete, args[2])
     } else if (command === 'same-row') {
       const before = json(join(dir, args[0])), after = await row(args[1] ?? instance)
-      proof.requireEvidence(before.session_id && before.session_id === after.session_id && before.agent === after.agent
-        && before.started_at === after.started_at, 'running-agent-replaced-before-launch')
+      proof.requireEvidence(before.instance_id === after.instance_id && before.session_id && before.session_id === after.session_id
+        && before.agent === after.agent && before.started_at === after.started_at && before.jsonl_path === after.jsonl_path
+        && after.state === 'waiting', 'running-agent-replaced-before-launch')
     } else if (command === 'fresh-row') {
       const before = json(join(dir, args[0])), { value, journal, result } = await observe(), item = target(journal, args[1])
       proof.verifyFreshConversation(before, value, result.completions.find(c => c.seq === item.seq))
     } else if (command === 'transition-mark') {
       const value = await row(); remember(value)
       proof.requireEvidence(value.state === 'waiting' && value.session_id, 'transition-before-missing')
-      const shim = read(transitionFiles.shim)
-      const marks = Object.fromEntries(Object.entries(transitionFiles).map(([name, file]) =>
-        [name, proof.transitionMark(name === 'shim' ? shim : read(file))]))
-      save(args[0], { ...value, marks, shimLines: shim.toString('utf8').split('\n').length - 1, observedAt: Date.now() })
+      save(args[0], { ...value, ...proof.transitionBoundary(transitionFiles, read), observedAt: Date.now() })
     } else if (command === 'edit-instructions') {
       const value = await row(), before = json(join(dir, 'before-instruction-edits.json'))
       proof.requireEvidence(value.agent === 'codex' && value.state === 'waiting' && value.session_id
@@ -359,17 +357,10 @@ async function main() {
       // cscb_ad_calls_between joins each PPID and timestamp to a CSCB lifetime.
       // Check its output against the marked bytes without collapsing repeated calls.
       const shim = suffix('shim'), calls = read(args[3]).toString('utf8')
-      proof.requireEvidence(!calls || calls.endsWith('\n'), 'transition-boundary-lost')
-      let next = 0
-      const resumeCalls = calls.split('\n').filter(Boolean).flatMap(line => {
-        const index = shim.indexOf(line, next), fields = line.split('\t')
-        proof.requireEvidence(index >= 0 && fields[0] === 'call' && fields.length === 6, 'transition-boundary-lost')
-        next = index + 1
-        const call = receipts.shimCommand(receipts.shimWords(fields[5]))
-        const id = call.args.indexOf('--instance-id')
-        const targetId = id >= 0 ? call.args[id + 1] : call.args.find(arg => arg.startsWith('--instance-id='))?.slice(14)
+      const resumeCalls = proof.markedCalls(shim, calls, text => receipts.shimCommand(receipts.shimWords(text))).flatMap(call => {
+        const targetId = call.option('--instance-id')
         proof.requireEvidence(call.verb === 'resume' && targetId, 'transition-boundary-lost')
-        return targetId === instance ? [Number(fields[1]) * 1000] : []
+        return targetId === instance ? [call.at] : []
       })
       const successes = suffix('server').flatMap(line => {
         const match = /^\[([^\]]+)\] \[slack\] spawnForPersona: resumed "codex78" \(key=codex78\)$/.exec(line)
@@ -526,21 +517,35 @@ async function main() {
         && sources[0][0].seq < sources[1][0].seq, 'source-order-invalid')
     } else if (command === 'switch-pause-refused') {
       throw new Error('switch-pause-refused')
-    } else if (command === 'switch-stopped' || command === 'switch-queued') {
+    } else if (command === 'switch-stopped' || command === 'switch-queued' || command === 'switch-checkpoint') {
       const before = json(join(dir, args[0])), value = await row()
       proof.requireEvidence(value.instance_id === before.instance_id && value.agent === before.agent && value.state === 'ended'
         && value.session_id === before.session_id && value.started_at === before.started_at, 'switch-old-life-not-ended')
       proof.requireEvidence(json(join(state, 'config.json')).session_restart_delay === 0, 'switch-automatic-restart-enabled')
-      if (command === 'switch-queued') {
+      if (command !== 'switch-stopped') {
         const queued = proof.verifySwitchQueued(before, value, ownJournal(), args[1], Date.now())
-        save(`queued-${args[0]}`, queued)
+        const file = `queued-${args[0]}`
+        if (command === 'switch-queued') save(file, queued)
+        else {
+          proof.requireEvidence(!existsSync(join(state, 'server.pid')), 'transition-boundary-lost')
+          proof.requireEvidence(JSON.stringify(json(join(dir, file)).item) === JSON.stringify(queued.item), 'switch-queued-input-changed')
+          expectOutput(proof.switchWaitingOutput(queued, slack(), Number(args[2]), JSON.parse(args[3])))
+          const boundary = proof.transitionBoundary({ ...transitionFiles, exits: transitionFiles.shim + '.send-exits' }, read)
+          save(file, { ...queued, ...boundary, observedAt: Date.now() })
+        }
       }
     } else if (command === 'switch') {
       const before = json(join(dir, args[0])), after = await row(); remember(after)
       const queued = json(join(dir, `queued-${args[0]}`)), journal = ownJournal()
       proof.requireEvidence(queued.item.ts === args[2], 'switch-queued-input-changed')
-      const snapshot = { before, after, queued, agent: args[1] }
-      checkedSwitch(snapshot, journal, deliveredSends())
+      const suffix = (name: keyof typeof transitionFiles) => proof.transitionSuffix(read(transitionFiles[name]), queued.marks[name])
+      const calls = proof.markedCalls(suffix('shim'), read(args[3]).toString('utf8'), text => receipts.shimCommand(receipts.shimWords(text)))
+      const exits = proof.transitionSuffix(read(transitionFiles.shim + '.send-exits'), queued.marks.exits)
+      const launch = proof.verifySwitchLaunch({ before, agent: args[1], queued, serverPid: serverIdentity().pid, calls,
+        exits: receipts.shimSendExits(exits.join('\n') + '\n'), server: suffix('server'), trail: suffix('trail').map(line => JSON.parse(line)),
+        selectors: suffix('selectors').map(line => proof.botSelector(JSON.parse(line))) })
+      const snapshot = { before, after, queued, agent: args[1], launch }
+      await checkedSwitch(snapshot, journal, deliveredSends())
       if (after.agent === 'codex') proof.requireEvidence(after.session_id !== json(join(dir, 'before-switch-claude.json')).session_id, 'switch-revived-conversation')
       save(`switch-${args[1]}-delivery.json`, snapshot)
     } else if (command === 'recovery-mark') {

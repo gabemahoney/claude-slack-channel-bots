@@ -1,7 +1,8 @@
 /** Test 78 failure snapshots and slow-turn diagnostics. Importing performs no I/O or native calls. */
 import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readSync, readdirSync, realpathSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join, relative, resolve } from 'node:path'
-import { BOT_LEGS, BOT_SLACK_TOOLS, botAssertionState, botSelector, botReadinessReason, recentReasons } from '../integration/fixtures/codex-bot-records.ts'
+import { BOT_LEGS, BOT_SLACK_TOOLS, botAssertionState, botSelector, botReadinessReason, botShimOptions, recentReasons } from '../integration/fixtures/codex-bot-records.ts'
+import { shimCommand, shimWords } from '../integration/fixtures/transcript-receipts.ts'
 import { readCodexCapture } from './codex-guards.ts'
 import { projectCodexRollout } from './codex-evidence.ts'
 import { debugLogRedactor } from './real-debug-log.ts'
@@ -39,6 +40,14 @@ export function botJournalSummary(journal: readonly any[]) {
     if (record.instance_id !== undefined && record.instance_id !== 'cscb_codex78') continue
     const row: Record<string, string | number> = {}
     if (record.kind !== undefined) row.kind = JOURNAL_KINDS.has(record.kind) ? record.kind : 'unknown'
+    if (row.kind === 'accepted' && record.compact !== undefined) {
+      if (['key', 'reaction-key', 'allocation'].includes(record.compact)) row.compact = record.compact
+      else incomplete = true
+    }
+    if (row.kind === 'reply-reminder' && record.state !== undefined) {
+      if (['observed', 'replied', 'cancelled', 'nudged'].includes(record.state)) row.state = record.state
+      else incomplete = true
+    }
     for (const key of ['seq', 'part', 'attempt']) {
       if (record[key] === undefined) continue
       if (Number.isSafeInteger(record[key]) && record[key] >= (key === 'seq' ? 0 : 1)) row[key] = record[key]
@@ -55,7 +64,7 @@ export function botJournalSummary(journal: readonly any[]) {
 }
 
 type JournalObservation = { line: number } & (ReturnType<typeof botJournalSummary> | { unavailable: true })
-// This envelope stays private. Only the selected observation's five-field rows
+// This envelope stays private. Only the selected observation's projected rows
 // leave scratch, after its assertion is independently checked as unresolved.
 function journalObservations(value: unknown): JournalObservation[] {
   const object = (v: any) => v !== null && typeof v === 'object' && !Array.isArray(v)
@@ -92,6 +101,29 @@ export function botJournalObservations(reasons: string, previous: unknown, journ
     bounded.push(entry); bytes += length
   }
   return { observations: bounded.sort((a, b) => a.line - b.line) }
+}
+
+/** Decode the original quoted words before redaction can break quoting.
+ * These are attempted calls, never proof of caller ownership or success. */
+function launchSummary(log: string) {
+  const rows = []
+  for (const line of log.split('\n')) {
+    const fields = line.split('\t')
+    if (fields[0] !== 'call') continue
+    if (fields.length !== 6) throw new Error()
+    const { verb, args } = shimCommand(shimWords(fields[5]))
+    if (verb !== 'spawn' && verb !== 'resume') continue
+    const { option, flag } = botShimOptions(args)
+    const instance = option('--instance-id'), agent = verb === 'spawn' ? option('--agent') : undefined
+    const reuse = flag('--reuse-finished')
+    const atUs = Number(fields[1].replace('.', '')), pid = Number(fields[2]), parent = Number(fields[3])
+    if (!/^\d+\.\d{6}$/.test(fields[1]) || ![atUs, pid, parent].every(n => Number.isSafeInteger(n) && n > 0)
+      || (instance !== 'cscb_codex78' && instance !== 'cscb_peer78')
+      || (verb === 'spawn' && agent !== 'codex' && agent !== 'claude')
+      || (reuse && verb !== 'spawn')) throw new Error()
+    rows.push({ atUs, pid, parent, instance, verb, agent, reuse })
+  }
+  return rows
 }
 
 function slackSummary(text: string) {
@@ -393,7 +425,13 @@ export async function captureBotFailureEvidence(options: {
     return result.rows
   })
   copy(join(options.stateDir, 'server.log'), 'server.log', true)
-  copy(options.shimLog, 'agent-director-shim.log', true)
+  let shim: string | undefined
+  try { shim = read(options.shimLog, true) } catch { incomplete = true }
+  keep('agent-director-shim.log', shim ?? WITHHELD)
+  summary('launch-summary.json', () => {
+    if (shim === undefined) throw new Error()
+    return launchSummary(shim)
+  })
   if (existsSync(options.shimLog + '.send-exits')) copy(options.shimLog + '.send-exits', 'agent-director-shim.log.send-exits', true)
   const walk = (path: string, name: string, depth = 0) => {
     if (++visited > BOT_FAILURE_MAX_FILES || depth > 8 || bytes >= BOT_FAILURE_TOTAL_BYTES) { incomplete = true; return }

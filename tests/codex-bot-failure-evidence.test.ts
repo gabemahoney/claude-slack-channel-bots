@@ -191,6 +191,46 @@ try { checkRouting() } catch (error) { return { error, journal: observedJournal 
 }
 
 describe('private bounded failure snapshots', () => {
+  test('switch evidence retains only known compact and reminder enums, and launch identities without argv', async () => {
+    const f = setup()
+    const journal = [
+      { kind: 'accepted', seq: 45, compact: 'key', state: LEAK_SENTINEL },
+      { kind: 'reply-reminder', seq: 45, state: 'observed', session_id: LEAK_SENTINEL },
+      { kind: 'reply-reminder', seq: 45, state: 'cancelled', compact: LEAK_SENTINEL },
+      { kind: 'accepted', seq: 45, compact: 'allocation' },
+    ]
+    writeFileSync(join(f.bot, 'journal-switch-codex.json'), JSON.stringify(botJournalObservations(readFileSync(f.reasons, 'utf8'), undefined, journal)))
+    const privateArg = 'private-argument'
+    const line = (pid: number, command: string) => `call\t1797570960.980319\t${pid}\t99\tbun\t--store-path store ${command}\n`
+    writeFileSync(f.shimLog, line(81, `spawn --agent claude --instance-id cscb_codex78 --reuse-finished --extra-env $'PRIVATE=${privateArg}\\n' -- --agent other`)
+      + line(82, 'resume --instance-id=cscb_peer78') + line(83, 'get --instance-id cscb_codex78'))
+    const result = await captureBotFailureEvidence(f.options, {})
+    const kept = tree(f.options.directory)
+    expect(result.incomplete).toBe(false)
+    expect(JSON.parse(kept['journal-summary.json'])).toEqual([
+      { kind: 'accepted', seq: 45, compact: 'key' }, { kind: 'reply-reminder', seq: 45, state: 'observed' },
+      { kind: 'reply-reminder', seq: 45, state: 'cancelled' }, { kind: 'accepted', seq: 45, compact: 'allocation' },
+    ])
+    expect(JSON.parse(kept['launch-summary.json'])).toEqual([
+      { atUs: 1797570960980319, pid: 81, parent: 99, verb: 'spawn', agent: 'claude', instance: 'cscb_codex78', reuse: true },
+      { atUs: 1797570960980319, pid: 82, parent: 99, verb: 'resume', instance: 'cscb_peer78', reuse: false },
+    ])
+    expect(kept['launch-summary.json']).not.toContain(privateArg)
+    const invalid = botJournalSummary([{ kind: 'accepted', compact: LEAK_SENTINEL }, { kind: 'reply-reminder', state: LEAK_SENTINEL }])
+    expect(invalid).toEqual({ rows: [{ kind: 'accepted' }, { kind: 'reply-reminder' }], incomplete: true })
+    assertNoLeak({ kept, result, invalid })
+  })
+  test.each(['--instance-id unknown --agent claude', '--instance-id cscb_codex78 --agent foreign',
+    '--instance-id cscb_codex78 --agent claude --agent codex', "--instance-id cscb_codex78 --agent claude $'unterminated"])(
+    'malformed launch is unavailable without a partial projection, %s', async args => {
+      const f = setup()
+      writeFileSync(f.shimLog, `call\t1.000000\t2\t3\tbun\tspawn ${args}\n`)
+      const result = await captureBotFailureEvidence(f.options, {})
+      const kept = tree(f.options.directory)
+      expect(result.incomplete).toBe(true)
+      expect(JSON.parse(kept['launch-summary.json'])).toEqual({ unavailable: true })
+      assertNoLeak({ result, kept })
+    })
   test.each(['routing', 'shell'])('resolved poll cannot supply a later %s failure snapshot', async mode => {
     const f = setup(), snapshot = join(f.bot, 'journal-switch-codex.json')
     writeFileSync(f.reasons, '')

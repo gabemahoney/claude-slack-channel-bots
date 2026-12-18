@@ -310,8 +310,8 @@ export interface ExpectedSlackOutput {
 }
 
 /** All message posts and completed file shares, not a text/thread-filtered
- * subset. Each expected effect comes from an asserted own turn or AD-bound
- * permission prompt; no generic server-notice or peer-output exemption. */
+ * subset. Each expected effect comes from an asserted own turn, AD-bound
+ * permission prompt or the exact waiting post of a queued switch. */
 export function verifyOutputPopulation(records: readonly any[], expected: readonly ExpectedSlackOutput[]) {
   const posts = records.filter(r => r.event === 'api' && ['chat.postMessage', 'files.completeUploadExternal'].includes(r.method))
   requireEvidence(posts.length === expected.length, 'unexpected-output-count')
@@ -378,6 +378,25 @@ export function verifyDeliveryMode(mode: string, entries: readonly { ts: string;
 }
 
 export interface SwitchQueued { row: any; item: any; observedAt: number; records: any[] }
+/** The shared waiting-notice matcher returns the successful root post's
+ * identity. Bind it to this push and retain exactly its observed payload/time. */
+export function switchWaitingOutput(queued: SwitchQueued, records: readonly any[], mark: number, identity: any): ExpectedSlackOutput {
+  const { item, observedAt } = queued, label = 'codex78', channel = 'C0CODEX78'
+  const episode = records.filter(r => r.seq > mark)
+  const pushes = episode.filter(r => r.event === 'push')
+  const posts = episode.filter(r => r.event === 'api' && r.method === 'chat.postMessage')
+  const push = pushes[0], post = posts[0], at = Date.parse(post?.ts)
+  requireEvidence(Number.isSafeInteger(mark) && mark >= 0 && item.channel === channel
+    && pushes.length === 1 && push.event_type === 'message' && push.label === label && push.channel === channel && push.event_ts === item.ts
+    && posts.length === 1 && episode.indexOf(push) < episode.indexOf(post) && push.seq < post.seq
+    && identity?.label === label && identity.channel === channel && post.seq === identity.seq
+    && typeof identity.ts === 'string' && /^\d+\.\d+$/.test(identity.ts) && post.response_ts === identity.ts
+    && post.label === label && post.channel === channel && post.thread_ts === undefined && post.status === 200
+    && post.answer === 'ok' && post.args_token_like === false && typeof post.text === 'string' && post.text.length > 0
+    && at >= item.received_at && at <= observedAt, 'switch-waiting-notice-invalid')
+  return { method: 'chat.postMessage', label, channel, thread: null, text: post.text, since: at, until: at }
+}
+
 export function verifySwitchQueued(before: any, row: any, journal: readonly any[], ts: string, at: number): SwitchQueued {
   requireEvidence(before?.instance_id && row?.instance_id === before.instance_id && row.agent === before.agent
     && row.session_id && row.session_id === before.session_id && row.started_at === before.started_at && row.state === 'ended', 'switch-old-life-not-ended')
@@ -386,8 +405,10 @@ export function verifySwitchQueued(before: any, row: any, journal: readonly any[
     && Number.isFinite(at) && Number.isFinite(items[0].received_at) && items[0].received_at <= at,
     'switch-queued-input-missing')
   const item = items[0]
-  requireEvidence(journal.filter(r => r.seq === item.seq).every(r => ['accepted', 'fixed'].includes(r.kind)), 'switch-input-already-dispatched')
-  return { row, item, observedAt: at, records: journal.filter(r => r.seq === item.seq) }
+  const records = journal.filter(r => r.seq === item.seq)
+  requireEvidence(records.every(r => ['accepted', 'fixed'].includes(r.kind))
+    && records.filter(r => r.kind === 'accepted' && !r.compact).length === 1, 'switch-input-already-dispatched')
+  return { row, item, observedAt: at, records }
 }
 
 /** Both Agent directions use the same durable/typed receipt contract. Native
@@ -395,28 +416,41 @@ export function verifySwitchQueued(before: any, row: any, journal: readonly any[
  * the approved Claude stub proves exact structured take-in and AD waiting. */
 export function verifySwitchDelivery(input: {
   before: any; after: any; queued: SwitchQueued; agent: string; journal: readonly any[];
+  launch: ReturnType<typeof verifySwitchLaunch>
   takes: readonly NativeTake[]; sends: readonly { text: string; at: number; instanceId?: string }[]
-}) {
-  const { before, after, queued, journal, takes, sends } = input
+}, isQueueRecord: (record: unknown) => boolean) {
+  const { before, after, queued, journal, takes, sends, launch } = input
   // Recovery may add the queue's attempt watermark; receiptJournal uses the
   // same normalization. Every original identity/payload field must survive.
   const acceptance = (item: any) => JSON.stringify({ ...item, attempt_high_watermark: undefined })
   requireEvidence(queued?.item && queued?.row, 'switch-queued-proof-missing')
   const retained = verifySwitchQueued(before, queued.row, queued.records, queued.item.ts, queued.observedAt)
   requireEvidence(acceptance(retained.item) === acceptance(queued.item), 'switch-queued-input-changed')
+  requireEvidence(retained.records.every(r => r.kind !== 'accepted' || r.compact === undefined || isQueueRecord(r)),
+    'switch-queued-input-changed')
+  // AD persists whole seconds. The insertion interval must intersect the
+  // independently proved reuse call/return, even in the checkpoint second.
   const start = Date.parse(after?.started_at ?? '')
   requireEvidence(['claude', 'codex'].includes(input.agent) && after.agent === input.agent && before.agent !== after.agent
     && after.state === 'waiting' && before.instance_id === after.instance_id && before.session_id && after.session_id
     && before.session_id !== after.session_id && before.jsonl_path !== after.jsonl_path && after.jsonl_path
-    && Number.isFinite(start) && start >= queued.observedAt && after.started_at !== before.started_at, 'agent-switch-not-fresh')
+    && Number.isFinite(start) && after.started_at !== before.started_at && launch?.calledAt >= queued.observedAt
+    && launch.calledAt < start + 1000 && start <= launch.returnedAt && launch.calledAt < launch.returnedAt + 1, 'agent-switch-not-fresh')
   const accepted = journal.filter(r => r.kind === 'accepted' && !r.compact && r.seq === queued.item.seq)
   requireEvidence(accepted.length === 1 && acceptance(accepted[0]) === acceptance(queued.item), 'switch-queued-input-changed')
-  const records = journal.filter(r => r.seq === queued.item.seq && !(r.kind === 'accepted' && r.compact)), fixed = records.filter(r => r.kind === 'fixed')
+  const records = journal.filter(r => r.seq === queued.item.seq).filter(r => {
+    if (r.kind !== 'reply-reminder' && !(r.kind === 'accepted' && r.compact !== undefined)) return true
+    requireEvidence(isQueueRecord(r), 'switch-queued-input-lost')
+    return false
+  })
+  const fixed = records.filter(r => r.kind === 'fixed')
+  const saved = retained.records.filter(r => r.kind === 'fixed')
   requireEvidence(records.every(r => ['accepted', 'fixed', 'sent', 'delivered'].includes(r.kind))
     && fixed.length === 1 && Array.isArray(fixed[0].parts) && fixed[0].parts.length > 0
+    && (!saved.length || (saved.length === 1 && JSON.stringify(saved[0].parts) === JSON.stringify(fixed[0].parts)))
     && fixed[0].parts.every((p: unknown) => typeof p === 'string' && p.length > 0)
-    && records.length === 2 + fixed[0].parts.length * 2, 'switch-queued-input-lost')
-  let previous = queued.observedAt
+    && launch.typed.length === fixed[0].parts.length && records.length === 2 + fixed[0].parts.length * 2, 'switch-queued-input-lost')
+  let previous = Math.max(queued.observedAt, launch.returnedAt)
   for (const [index, text] of fixed[0].parts.entries()) {
     const part = index + 1, sent = records.filter(r => r.kind === 'sent' && r.part === part), done = records.filter(r => r.kind === 'delivered' && r.part === part)
     const hits = takes.filter(t => t.text === text && t.at >= queued.item.received_at)
@@ -429,7 +463,8 @@ export function verifySwitchDelivery(input: {
       && Number.isFinite(d.at) && d.at >= take.at && Number.isSafeInteger(take.offset) && take.offset >= s.transcript_size
       && d.receipt?.path === take.path && d.receipt?.offset === take.offset && (!d.receipt.uuid || d.receipt.uuid === take.uuid), 'switch-receipt-wrong-life')
     const typed = sends.filter(s => s.instanceId === after.instance_id && s.text === text && s.at >= queued.item.received_at)
-    requireEvidence(typed.length === 1 && typed[0].at >= start && typed[0].at <= take.at, 'switch-send-wrong-life')
+    requireEvidence(typed.length === 1 && typed[0].at === launch.typed[index].at && typed[0].at >= s.at
+      && typed[0].at <= take.at && launch.typed[index].enterAt < take.at + 1, 'switch-send-wrong-life')
     previous = d.at
   }
   return queued.item.seq as number
@@ -469,11 +504,95 @@ export function transitionMark(bytes: Buffer) {
   requireEvidence(bytes.length === 0 || bytes.at(-1) === 10, 'transition-boundary-lost')
   return { size: bytes.length, sha256: new Bun.CryptoHasher('sha256').update(bytes).digest('hex') }
 }
+export function transitionBoundary(files: Record<string, string> & { shim: string }, read: (path: string) => Buffer) {
+  const shim = read(files.shim)
+  const marks = Object.fromEntries(Object.entries(files).map(([name, file]) =>
+    [name, transitionMark(name === 'shim' ? shim : read(file))]))
+  return { marks, shimLines: shim.toString('utf8').split('\n').length - 1 }
+}
 export function transitionSuffix(bytes: Buffer, mark: ReturnType<typeof transitionMark>) {
   requireEvidence(Number.isSafeInteger(mark?.size) && mark.size >= 0 && mark.size <= bytes.length
     && transitionMark(bytes.subarray(0, mark.size)).sha256 === mark.sha256
     && (bytes.length === 0 || bytes.at(-1) === 10), 'transition-boundary-lost')
   return bytes.subarray(mark.size).toString('utf8').split('\n').filter(Boolean)
+}
+
+/** Ignore native arguments after the separator and reject ambiguous options. */
+export function botShimOptions(args: string[]) {
+  const options = args.includes('--') ? args.slice(0, args.indexOf('--')) : args
+  const option = (name: string) => {
+    const hits = options.flatMap((word, i) => word === name ? [options[i + 1]] : word.startsWith(name + '=') ? [word.slice(name.length + 1)] : [])
+    requireEvidence(!hits.length || (hits.length === 1 && hits[0]), 'transition-boundary-lost')
+    return hits[0]
+  }
+  const flag = (name: string) => {
+    const hits = options.filter(w => w === name || w.startsWith(name + '='))
+    const next = options[options.indexOf(name) + 1]
+    requireEvidence(!hits.length || (hits.length === 1 && hits[0] === name && (next === undefined || next.startsWith('--'))),
+      'transition-boundary-lost')
+    return hits.length === 1
+  }
+  return { option, flag }
+}
+
+/** Match the provenance filter's lines back to this exact append window.
+ * Preserve order and multiplicity, including when commands are identical. */
+export function markedCalls(shim: string[], calls: string, decode: (text: string) => { verb?: string; args: string[] }) {
+  requireEvidence(!calls || calls.endsWith('\n'), 'transition-boundary-lost')
+  let next = 0
+  return calls.split('\n').filter(Boolean).map(line => {
+    const index = shim.indexOf(line, next), fields = line.split('\t')
+    requireEvidence(index >= 0 && fields[0] === 'call' && fields.length === 6, 'transition-boundary-lost')
+    next = index + 1
+    const { verb, args } = decode(fields[5])
+    return { verb, ...botShimOptions(args), at: Number(fields[1]) * 1000, parent: Number(fields[3]), exitId: fields.slice(1, 4).join('\t') }
+  })
+}
+
+/** One startup collision on the ended row, then the selected same-ID reuse.
+ * AD emits reused even on a later failure, so require CSCB's post-return
+ * success as well. Only times, never the shim argv, survive in the proof. */
+export function verifySwitchLaunch(input: {
+  before: any; agent: string; queued: SwitchQueued; serverPid: number; calls: ReturnType<typeof markedCalls>
+  server: string[]; trail: any[]; selectors: any[]; exits: Map<string, number>
+}) {
+  const { before, agent, queued, serverPid, server, trail, selectors, exits } = input
+  const id = before.instance_id, ref = '"codex78" (key=codex78)'
+  const calls = input.calls.filter(c => ['spawn', 'resume', 'send-keys'].includes(c.verb ?? '') && c.option('--instance-id') === id)
+  const [initial, reuse, ...sends] = calls
+  requireEvidence(id === 'cscb_codex78' && Number.isSafeInteger(serverPid) && serverPid > 0
+    && calls.every(c => c.parent === serverPid && c.at >= queued.observedAt)
+    && initial?.verb === 'spawn' && initial.option('--agent') === agent && !initial.flag('--reuse-finished')
+    && reuse?.verb === 'spawn' && reuse.option('--agent') === agent && reuse.flag('--reuse-finished')
+    && sends.length > 0 && sends.length % 2 === 0 && sends.every(c => c.verb === 'send-keys' && exits.get(c.exitId) === 0),
+    'switch-launch-invalid')
+  const outcomes = server.flatMap(line => {
+    const m = /^\[([^\]]+)\] \[slack\] (.*)$/.exec(line)
+    if (!m) return []
+    const body = m[2], at = Date.parse(m[1])
+    if (body === `spawnForPersona: ErrInstanceIdCollision for ${ref} — fetching current state`) return [{ kind: 'collision', at }]
+    if (body.startsWith(`reuseSpawnForPersona: reuse-spawned ${ref} instanceId=${id} — `)) return [{ kind: 'reuse', at }]
+    if (body === `spawnForPersona: resumed ${ref}` || body === `spawnForPersona: spawned ${ref} instanceId=${id}`) return [{ kind: 'other', at }]
+    return []
+  })
+  const changes = trail.filter(r => r.instance_id === id &&
+    ['ad.resume.moved_to_pending', 'ad.resume.restored', 'ad.spawn.reused', 'ad.spawn.reuse_restored', 'ad.spawn.created'].includes(r.event))
+  const move = changes[0], calledAt = reuse.at, returnedAt = outcomes[1]?.at
+  requireEvidence(outcomes.length === 2 && outcomes[0].kind === 'collision' && outcomes[1].kind === 'reuse'
+    && initial.at < outcomes[0].at + 1 && outcomes[0].at <= calledAt && initial.at < calledAt
+    && changes.length === 1 && move.event === 'ad.spawn.reused' && move.source === 'ad_spawn'
+    && move.prior_state === 'ended' && move.archived_session_id === before.session_id
+    && calledAt < Date.parse(move.ts) + 1 && Date.parse(move.ts) <= returnedAt && returnedAt < sends[0].at
+    && selectors.length === (agent === 'codex' ? 1 : 0)
+    && selectors.every(s => !s.resume && s.instance === id && s.at + 1 > calledAt && s.at <= sends[0].at), 'switch-launch-invalid')
+  const typed = []
+  for (let i = 0; i < sends.length; i += 2) {
+    const text = sends[i], enter = sends[i + 1]
+    requireEvidence(text.flag('--no-enter') && text.option('--text') && !text.option('--key')
+      && enter.option('--key') === 'Enter' && !enter.option('--text') && !enter.flag('--no-enter') && text.at < enter.at, 'switch-send-wrong-life')
+    typed.push({ at: text.at, enterAt: enter.at })
+  }
+  return { calledAt, returnedAt, typed }
 }
 
 export function verifyLifecycleTransition(input: {
@@ -658,6 +777,7 @@ export const BOT_EVIDENCE_FAILURE_REASONS = [
   'stop-start-server-missing',
   'switch-automatic-restart-enabled',
   'switch-input-already-dispatched',
+  'switch-launch-invalid',
   'switch-old-life-not-ended',
   'switch-pause-refused',
   'switch-queued-input-changed',
@@ -670,6 +790,7 @@ export const BOT_EVIDENCE_FAILURE_REASONS = [
   'switch-send-wrong-life',
   'switch-stub-binding-invalid',
   'switch-stub-receipt-invalid',
+  'switch-waiting-notice-invalid',
   'tool-permission-count-invalid',
   'tool-permission-invalid',
   'tool-window-invalid',

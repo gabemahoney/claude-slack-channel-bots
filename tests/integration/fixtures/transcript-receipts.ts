@@ -41,6 +41,14 @@ export async function packedReceiptAdapters(pkg = process.env.CSCB_PKG_DIR ?? '/
     throw new Error('Unsupported package receipt module')
   })
 }
+/** Switch evidence uses the installed queue's durable schema, behind the
+ * same image boundary as the native receipt adapters. */
+export async function packedQueueRecordValidator(pkg: string): Promise<(record: unknown) => boolean> {
+  if (!existsSync('/etc/cscb-ci-image')) throw new Error('transcript-receipts requires the CI image')
+  const { isQueueRecord } = await import(join(resolve(pkg), 'src/delivery-queue.ts'))
+  if (typeof isQueueRecord !== 'function') throw new Error('Package queue validator is unavailable')
+  return isQueueRecord
+}
 export function jsonLines(path: string): any[] {
   return readFileSync(path, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line))
 }
@@ -282,18 +290,21 @@ export function shimCommand(words: readonly string[]): { verb: string | undefine
   }
   return { verb: words[at], args: words.slice(at + 1) }
 }
+export function shimSendExits(sendExits: string) {
+  const exits = new Map<string, number>()
+  for (const line of completeShimLog(sendExits).split('\n').filter(Boolean)) {
+    const match = /^send-v1\t(\d+\.\d{6}\t\d+\t\d+)\t(0|[1-9]\d{0,2})$/.exec(line)
+    if (!match || Number(match[2]) > 255 || exits.has(match[1])) throw new Error('Invalid shim send exit')
+    exits.set(match[1], Number(match[2]))
+  }
+  return exits
+}
 /** Other gates audit attempts (including deliberate fault injection).
  * Test 78 supplies the exit log even when empty. A call without its own
  * completed, successful exit can never serve as delivery evidence. */
 export function shimSends(log: string, sendExits?: string, requireComplete = false): ShimSend[] {
-  const exits = new Map<string, number>()
-  if (sendExits !== undefined) {
-    for (const line of completeShimLog(sendExits).split('\n').filter(Boolean)) {
-      const match = /^send-v1\t(\d+\.\d{6}\t\d+\t\d+)\t(0|[1-9]\d{0,2})$/.exec(line)
-      if (!match || Number(match[2]) > 255 || exits.has(match[1])) throw new Error('Invalid shim send exit')
-      exits.set(match[1], Number(match[2]))
-    }
-  }
+  let exits = new Map<string, number>()
+  if (sendExits !== undefined) exits = shimSendExits(sendExits)
   return completeShimLog(log).split('\n').filter(Boolean).flatMap(line => {
     const fields = line.split('\t')
     if (fields[0] !== 'call') return []
