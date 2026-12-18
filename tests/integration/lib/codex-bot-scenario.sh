@@ -198,10 +198,10 @@ bot_leg() {
 
 bot_apply() {
     local expression="$1"
-    jq "${expression}" "${SLACK_STATE_DIR}/config.json" > "${BOT_DIR}/config.next"
-    mv "${BOT_DIR}/config.next" "${SLACK_STATE_DIR}/config.json"
-    wait_for_file "${SLACK_STATE_DIR}/config.json.pending" 30 'configuration review missing'
-    mv "${SLACK_STATE_DIR}/config.json.pending" "${SLACK_STATE_DIR}/config.json.apply"
+    jq "${expression}" "${SLACK_STATE_DIR}/config.json" > "${BOT_DIR}/config.next" || return "$?"
+    mv "${BOT_DIR}/config.next" "${SLACK_STATE_DIR}/config.json" || return "$?"
+    wait_for_file "${SLACK_STATE_DIR}/config.json.pending" 30 'configuration review missing' || return "$?"
+    mv "${SLACK_STATE_DIR}/config.json.pending" "${SLACK_STATE_DIR}/config.json.apply" || return "$?"
     # The empty success value from fmk-texts would truncate a regular-file stdout.
     wait_until 30 'reviewed configuration was not applied' configuration_record_matches \
         "${SLACK_STATE_DIR}/config.json" "${SLACK_STATE_DIR}/config.json.last-applied" applied > /dev/null
@@ -268,7 +268,7 @@ bot_tool_turn() {
     bot_wait reply "${BOT_TS}" "$4"
     bot_assert tools "${BOT_TS}" "${phase}"
 }
-bot_tools() {
+bot_tools_body() {
     bot_tool_turn exercise 4 'Use reply to post exactly TOOLS78-FIRST as a top-level channel message (omit thread_ts). Use edit_message to change that post to exactly TOOLS78-EDITED and react with white_check_mark on the incoming message. Use fetch_messages to read channel history. Then use set_channel_delivery to set mentions in this channel with a fresh attempt_id and intent assignment. Call each non-reply tool once in order. Finally reply in the incoming thread with exactly TOOLS78-DONE and nothing else' TOOLS78-DONE
     bot_push codex78 "${BOT_CHANNEL}" 'This unmentioned message must be ignored.' no
     sleep 3
@@ -276,6 +276,20 @@ bot_tools() {
     bot_tool_turn restore 1 '<@U0CODEX78BOT> Use set_channel_delivery once to restore this channel to all with a fresh attempt_id and intent assignment. Then reply with exactly RESTORED78 and nothing else' RESTORED78
     bot_turn 'Reply with exactly ROUTING78-RESTORED and nothing else' ROUTING78-RESTORED
     bot_assert routing
+}
+bot_tools() {
+    local rc
+    set +e
+    ( trap - EXIT; set -e; bot_tools_body )
+    rc=$?
+    set -e
+    if (( rc != 0 )); then
+        # The tool can have saved mentions before a later oracle fails. Restore
+        # through reviewed configuration so independent later legs receive input.
+        ( trap - EXIT; set -e; bot_apply '.personas[0].channels[0].delivery="all"' ) || \
+            printf 'recorded: codex-bot routing restoration failed\n' >&2
+    fi
+    return "${rc}"
 }
 bot_files() {
     local upload download

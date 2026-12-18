@@ -1,7 +1,7 @@
 /** Test 78 failure snapshots and slow-turn diagnostics. Importing performs no I/O or native calls. */
 import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readSync, readdirSync, realpathSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join, relative, resolve } from 'node:path'
-import { BOT_LEGS, BOT_SLACK_TOOLS, recentReasons } from '../integration/fixtures/codex-bot-records.ts'
+import { BOT_LEGS, BOT_SLACK_TOOLS, botAssertionState, recentReasons } from '../integration/fixtures/codex-bot-records.ts'
 import { readCodexCapture } from './codex-guards.ts'
 import { projectCodexRollout } from './codex-evidence.ts'
 import { debugLogRedactor } from './real-debug-log.ts'
@@ -24,6 +24,75 @@ const SLACK_METHODS = new Set([
 const NATIVE_TOOLS = ['exec', 'exec_command', 'write_stdin', 'apply_patch', 'shell', 'shell_command', 'update_plan',
   'request_user_input', 'list_mcp_resources', 'list_mcp_resource_templates', 'read_mcp_resource', 'tool_search']
 export const BOT_FAILURE_SUMMARY_ROWS = 512
+
+const JOURNAL_KINDS = new Set(['accepted', 'fixed', 'sent', 'submitted', 'submission-blocked', 'refused',
+  'delivered', 'legacy-launch-observed', 'reply-reminder', 'noticed', 'abandoned', 'withdrawn',
+  'released', 'hold-withdrawn', 'parked'])
+
+/** The caller supplies codex78's observed journal, never a combined persona history.
+ * Keep physical order and duplicate intents; no text, identity or path leaves it. */
+export function botJournalSummary(journal: readonly any[]) {
+  const rows: Record<string, string | number>[] = []
+  let incomplete = false
+  for (const record of journal) {
+    if (!record || typeof record !== 'object' || Array.isArray(record)) { incomplete = true; continue }
+    if (record.instance_id !== undefined && record.instance_id !== 'cscb_codex78') continue
+    const row: Record<string, string | number> = {}
+    if (record.kind !== undefined) row.kind = JOURNAL_KINDS.has(record.kind) ? record.kind : 'unknown'
+    for (const key of ['seq', 'part', 'attempt']) {
+      if (record[key] === undefined) continue
+      if (Number.isSafeInteger(record[key]) && record[key] >= (key === 'seq' ? 0 : 1)) row[key] = record[key]
+      else incomplete = true
+    }
+    if (record.send_kind !== undefined) {
+      if (['text', 'enter', 'retype'].includes(record.send_kind)) row.send_kind = record.send_kind
+      else incomplete = true
+    }
+    rows.push(row)
+    if (rows.length > BOT_FAILURE_SUMMARY_ROWS) { rows.shift(); incomplete = true }
+  }
+  return { rows, incomplete }
+}
+
+type JournalObservation = { line: number } & (ReturnType<typeof botJournalSummary> | { unavailable: true })
+// This envelope stays private. Only the selected observation's five-field rows
+// leave scratch, after its assertion is independently checked as unresolved.
+function journalObservations(value: unknown): JournalObservation[] {
+  const object = (v: any) => v !== null && typeof v === 'object' && !Array.isArray(v)
+  if (!object(value) || Object.keys(value as object).some(key => key !== 'observations')) throw new Error()
+  const rows = (value as any).observations
+  if (!Array.isArray(rows) || rows.length > BOT_FAILURE_SUMMARY_ROWS) throw new Error()
+  const seen = new Set<number>()
+  for (const row of rows) {
+    if (!object(row) || !Number.isSafeInteger(row.line) || row.line < 1 || seen.has(row.line)) throw new Error()
+    seen.add(row.line)
+    if (row.unavailable === true && Object.keys(row).every(key => ['line', 'unavailable'].includes(key))) continue
+    if (Object.keys(row).some(key => !['line', 'rows', 'incomplete'].includes(key))
+      || !Array.isArray(row.rows) || row.rows.length > BOT_FAILURE_SUMMARY_ROWS || typeof row.incomplete !== 'boolean') throw new Error()
+  }
+  return rows
+}
+
+/** Call only after recording the assertion failure. A later failed write cannot
+ * make an earlier line's snapshot authoritative for the new failure. */
+export function botJournalObservations(reasons: string, previous: unknown, journal: readonly any[] | undefined) {
+  if (!reasons.endsWith('\n')) throw new Error()
+  const state = botAssertionState(reasons), line = reasons.split('\n').length - 1
+  if (!state.unresolved.has(line)) throw new Error()
+  const entries = previous === undefined ? [] : journalObservations(previous)
+  const observations = entries.filter(row => row.line !== line && state.unresolved.has(row.line))
+  observations.push({ line, ...(journal === undefined ? { unavailable: true as const } : botJournalSummary(journal)) })
+  // Keep the headline's sticky observation even when other failures fill the cap.
+  const selected = observations.find(row => row.line === state.selected?.line)
+  const bounded: JournalObservation[] = []
+  let bytes = Buffer.byteLength('{"observations":[]}')
+  for (const entry of [...(selected ? [selected] : []), ...observations.filter(row => row !== selected).reverse()]) {
+    const length = Buffer.byteLength(JSON.stringify(entry)) + 1
+    if (bounded.length >= BOT_FAILURE_SUMMARY_ROWS || bytes + length > BOT_FAILURE_FILE_BYTES) continue
+    bounded.push(entry); bytes += length
+  }
+  return { observations: bounded.sort((a, b) => a.line - b.line) }
+}
 
 function slackSummary(text: string) {
   const rows = []
@@ -160,7 +229,17 @@ export async function captureBotFailureEvidence(options: {
   }
   const keep = (name: string, text: string) => {
     if (files >= BOT_FAILURE_MAX_FILES || bytes >= BOT_FAILURE_TOTAL_BYTES) { incomplete = true; return }
-    text = redact(text)
+    // Redacting encoded JSON can consume the backslash before a closing quote.
+    // Scrub decoded strings (including keys) and only then serialize them.
+    const structured = (value: any): any => typeof value === 'string' ? redact(value)
+      : Array.isArray(value) ? value.map(structured)
+      : value && typeof value === 'object' ? Object.fromEntries(Object.entries(value).map(([key, item]) =>
+        [redact(key), /token|secret|password|credential|authorization|cookie/i.test(key) ? '[credential field withheld]' : structured(item)]))
+      : value
+    if (name.endsWith('.json') && text !== WITHHELD && text !== '[credential material withheld]\n') {
+      try { text = JSON.stringify(structured(JSON.parse(text))) + (text.endsWith('\n') ? '\n' : '') }
+      catch { text = WITHHELD; incomplete = true }
+    } else text = redact(text)
     const length = Buffer.byteLength(text)
     if (length > BOT_FAILURE_FILE_BYTES || bytes + length > BOT_FAILURE_TOTAL_BYTES) { text = WITHHELD; incomplete = true }
     if (bytes + Buffer.byteLength(text) > BOT_FAILURE_TOTAL_BYTES) return
@@ -259,6 +338,27 @@ export async function captureBotFailureEvidence(options: {
     } catch { incomplete = true; keep(name, '{"unavailable":true}\n') }
   }
   summary('slack-api.json', () => slackSummary(read(join(root, 'real-slack-stub/record.jsonl'), true)))
+  summary('journal-summary.json', () => {
+    const leg = basename(destination)
+    if (leg !== 'exit' && !BOT_LEGS.some(name => name === leg)) throw new Error()
+    // Prefer the exact receipt observation that failed, before cleanup or queue
+    // compaction. Shell failures without an observation use the current own file.
+    const saved = join(root, `codex-bot/journal-${leg}.json`)
+    // lstat distinguishes genuine absence from dangling or otherwise unsafe
+    // entries. Never substitute live evidence for an invalid existing snapshot.
+    let present = true
+    try { lstatSync(saved) } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') present = false; else throw error }
+    const observations = present ? journalObservations(JSON.parse(read(saved))) : []
+    const assertionText = read(join(root, `bot-reasons-${leg}.log`))
+    if (assertionText && !assertionText.endsWith('\n')) throw new Error()
+    const selected = botAssertionState(assertionText).selected
+    const observation = selected && observations.find(row => row.line === selected.line)
+    if (selected && (!observation || 'unavailable' in observation)) throw new Error()
+    const projected = observation && 'rows' in observation ? botJournalSummary(observation.rows)
+      : botJournalSummary(read(join(options.stateDir, 'queue/codex78.jsonl')).split('\n').filter(Boolean).map(line => JSON.parse(line)))
+    if (projected.incomplete || observation && 'incomplete' in observation && observation.incomplete) incomplete = true
+    return projected.rows
+  })
   let current: { session: string; path: string } | undefined
   for (const id of ['cscb_codex78', 'cscb_peer78']) {
     try {
@@ -269,8 +369,7 @@ export async function captureBotFailureEvidence(options: {
       if (id === 'cscb_codex78' && value.agent === 'codex' && value.session_id && value.jsonl_path) {
         current = { session: value.session_id, path: value.jsonl_path }
       }
-      keep(`ad-${id}.json`, JSON.stringify(value, (key, item) =>
-        /token|secret|password|credential|authorization|cookie/i.test(key) ? '[credential field withheld]' : item) + '\n')
+      keep(`ad-${id}.json`, JSON.stringify(value) + '\n')
     } catch { incomplete = true; keep(`ad-${id}.json`, '{"unavailable":true}\n') }
   }
   retainTails(current)
@@ -301,6 +400,7 @@ export async function captureBotFailureEvidence(options: {
           // The remote export validator refuses these basenames regardless of
           // contents. Omit the entire entry before inspecting or copying it.
           if (entry === 'auth.json' || entry === '.codex') continue
+          if (['exit', ...BOT_LEGS].some(leg => entry === `journal-${leg}.json`)) continue
           if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(entry) || redact(entry) !== entry) { incomplete = true; continue }
           walk(join(path, entry), `${name}/${entry}`, depth + 1)
           if (visited >= BOT_FAILURE_MAX_FILES) { incomplete = true; break }

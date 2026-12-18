@@ -675,13 +675,15 @@ export function botReasonLiteral(value: unknown) {
   return BOT_EVIDENCE_FAILURE_REASONS.find(reason => reason === value) ?? BOT_UNKNOWN_REASON
 }
 
-/** Shared by the CI headline and private failure snapshot. */
-export function recentReasons(text: string, failedLeg?: string) {
-  const active = new Map<string, string>()
+/** Private observation positions let journal evidence follow the same unresolved
+ * assertions as the headline. Positions and poll identifiers are never exported. */
+export function botAssertionState(text: string) {
+  type Observation = { line: number; reason: string }
+  const active = new Map<string, Observation>()
   const recent = new Set<string>()
-  let unexpected: string | undefined
-  const stale: string[] = []
-  for (const line of text.split('\n')) {
+  let unexpected: Observation | undefined
+  const stale: Observation[] = []
+  for (const [index, line] of text.split('\n').entries()) {
     if (!line || line === 'ok') continue
     const tab = line.indexOf('\t')
     const poll = tab > 0 && BOT_POLL_ID.test(line.slice(0, tab)) ? line.slice(0, tab) : ''
@@ -691,21 +693,30 @@ export function recentReasons(text: string, failedLeg?: string) {
     active.delete(poll)
     if (outcome === 'ok') continue
     const reason = botReasonLiteral(outcome)
-    if (!poll && reason.startsWith('unexpected-tool-prompt:')) unexpected ??= reason
-    if (!poll && reason.startsWith('stale-tool-prompt:')) stale.push(reason)
-    active.set(poll, reason)
+    const observation = { line: index + 1, reason }
+    if (!poll && reason.startsWith('unexpected-tool-prompt:')) unexpected ??= observation
+    if (!poll && reason.startsWith('stale-tool-prompt:')) stale.push(observation)
+    active.set(poll, observation)
     recent.delete(reason)
     recent.add(reason)
   }
+  const selected = stale[0] ?? unexpected ?? [...active.values()].at(-1)
+  const unresolved = new Map([...active.values(), ...(unexpected ? [unexpected] : []), ...stale].map(value => [value.line, value]))
+  return { selected, unresolved, recent: [...recent].slice(-5), stale }
+}
+
+/** Shared by the CI headline and private failure snapshot. */
+export function recentReasons(text: string, failedLeg?: string) {
+  const { selected, recent, stale } = botAssertionState(text)
   // Preserve repeated prompts as separate observations, even after a successful retry.
-  if (stale.length) return { reason: stale[0], recent: [...recent].slice(-5), stale: stale.slice(-512) }
-  const reason = unexpected ?? [...active.values()].at(-1) ?? BOT_UNKNOWN_REASON
+  if (stale.length) return { reason: stale[0]!.reason, recent, stale: stale.slice(-512).map(value => value.reason) }
+  const reason = selected?.reason ?? BOT_UNKNOWN_REASON
   // A failed leg can end the script without a more specific exit assertion.
   // Only the shell's closed leg name can supply that fallback.
   if (reason === BOT_UNKNOWN_REASON && BOT_LEGS.some(name => name === failedLeg)) {
-    return { reason: 'aborted-after-failed-leg', failedLeg, recent: [...recent].slice(-5) }
+    return { reason: 'aborted-after-failed-leg', failedLeg, recent }
   }
-  return { reason, recent: [...recent].slice(-5) }
+  return { reason, recent }
 }
 
 /** Return the matched constant, never arbitrary exception text or properties. */

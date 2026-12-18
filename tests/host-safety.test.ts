@@ -3438,7 +3438,8 @@ describe('Codex executable inventory and import safety', () => {
     const expected: Record<string, string[]> = {
       'codex-bot-assertions.ts': ["'../../real-agent/codex-guards.ts'", "join(pkg, 'src/codex-config-keys.ts')",
         "'./codex-bot-records.ts'", "'./transcript-receipts.ts'", "join(pkg, 'src/agent-profiles.ts')",
-        "join(pkg, 'src/permission-action-id.ts')", "'./codex-bot-file-host.ts'", "'./codex-bot-records.ts'"],
+        "join(pkg, 'src/permission-action-id.ts')", "'./codex-bot-file-host.ts'",
+        "'../../real-agent/bot-failure-evidence.ts'", "'./codex-bot-records.ts'"],
       'codex-bot-file-host.ts': ["'../../real-agent/codex-guards.ts'"],
       'codex-bot-records.ts': [],
     }

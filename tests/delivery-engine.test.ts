@@ -2494,6 +2494,130 @@ describe('durable FIFO and send sequence', () => {
     assertNoLeak([h.calls, h.events, h.errors, h.records()])
   })
 
+  test.each((['claude', 'codex'] as const).flatMap(agent =>
+    (['working', 'waiting'] as const).map(lastRead => [agent, lastRead] as const)))(
+    '%s first session binding preserves the delayed receipt wait with last read %s', async (agent, lastRead) => {
+    const h = await harness({ row: { agent, session_id: '', jsonl_path: '' } }), p = h.p()
+    p.autoReceipt = false
+    const parts = ['late binding part one', 'late binding part two']
+    await h.accept('multipart late binding', 'alpha', parts)
+    await h.accept('binding FIFO successor')
+    await start(h); await h.advance(ENTER_DELAY_MS)
+    const enteredAt = h.keyCalls()[1]!.at
+    await h.advance(RECEIPT_WAIT_MS / 2)
+    let bindingReads = 0
+    p.row = { ...p.row, session_id: 'published-session', jsonl_path: p.path }
+    // Replay fr17: observation and recovery gate say waiting; only the
+    // final key guard may say working. Still-waiting also must not press Enter.
+    p.getHook = () => { p.row.state = ++bindingReads >= 3 ? lastRead : 'waiting' }
+    await h.advance(DELIVERY_ROW_POLL_MS * 2)
+    expect(bindingReads).toBeGreaterThan(0)
+    expect(h.clock.now() - enteredAt).toBeLessThan(RECEIPT_WAIT_MS)
+    expect(h.records().filter(r => r.kind === 'sent')).toEqual([
+      expect.objectContaining({ seq: 1, part: 1, send_kind: 'text', attempt: 1 }),
+    ])
+    expect(h.keyCalls().map(c => c.params.key ?? c.params.text)).toEqual([parts[0], 'Enter'])
+    expect(h.queue.openCount('alpha')).toBe(2)
+    appendTranscript(p.path, [(agent === 'codex' ? codexPromptEntry : promptEntry)(parts[0]!)])
+    p.getHook = undefined; p.row.state = 'waiting'; p.autoReceipt = true
+    await delivered(h)
+    expect(h.keyCalls().map(c => c.params.key ?? c.params.text)).toEqual([
+      parts[0], 'Enter', parts[1], 'Enter', 'binding FIFO successor', 'Enter',
+    ])
+    expect(h.records().filter(r => r.kind === 'sent')).toEqual([
+      [1, 1, 1], [1, 2, 2], [2, 1, 1],
+    ].map(([seq, part, attempt]) => expect.objectContaining({ seq, part, send_kind: 'text', attempt })))
+    expect(h.records().filter(r => r.kind === 'delivered')).toHaveLength(3)
+    expect(h.events.filter(e => e.type === 'item-delivered').map(e => e.seq)).toEqual([1, 2])
+    expect(h.restarts).toEqual([]); expect(h.errors).toEqual([])
+    assertNoLeak([h.calls, h.events, h.errors, h.records()])
+  })
+
+  test.each(['claude', 'codex'] as const)('%s first session binding retains the ordinary no-receipt recovery deadline', async agent => {
+    const h = await harness({ row: { agent, session_id: '', jsonl_path: '' } }), p = h.p()
+    p.autoReceipt = false
+    await h.accept('missing late receipt'); await start(h); await h.advance(ENTER_DELAY_MS)
+    const enteredAt = h.keyCalls()[1]!.at
+    await h.advance(RECEIPT_WAIT_MS / 2)
+    p.row = { ...p.row, session_id: 'published-session', jsonl_path: p.path }
+    await h.advance(RECEIPT_WAIT_MS / 2 - 1)
+    expect(h.keyCalls().map(c => c.params.key ?? c.params.text)).toEqual(['missing late receipt', 'Enter'])
+    await h.until(() => h.keyCalls().length === 3)
+    expect(h.keyCalls()[2]!.params.key).toBe('Enter')
+    expect(h.keyCalls()[2]!.at - enteredAt).toBeGreaterThanOrEqual(RECEIPT_WAIT_MS)
+    expect(h.keyCalls()[2]!.at - enteredAt).toBeLessThan(RECEIPT_WAIT_MS + DELIVERY_ROW_POLL_MS * 2)
+    expect(h.records().filter(r => r.kind === 'sent')).toEqual([
+      expect.objectContaining({ send_kind: 'text' }), expect.objectContaining({ send_kind: 'enter' }),
+    ])
+    await h.until(() => h.textCalls().length === 2)
+    expect(h.keyCalls().map(c => c.params.key ?? c.params.text)).toEqual(['missing late receipt', 'Enter', 'Enter', 'missing late receipt'])
+    expect(h.keyCalls()[3]!.at - h.keyCalls()[2]!.at).toBeGreaterThanOrEqual(RETYPE_BACKOFF_MS[0]!)
+    expect(h.queue.openCount('alpha')).toBe(1)
+    expect(h.restarts).toEqual([]); expect(h.errors).toEqual([])
+    assertNoLeak([h.calls, h.events, h.errors, h.records()])
+  })
+
+  test.each(['claude', 'codex'] as const)('%s first session binding preserves a working receipt extension', async agent => {
+    const h = await harness({ row: { agent, session_id: '', jsonl_path: '' } }), p = h.p()
+    p.autoReceipt = false
+    await h.accept('working through binding'); await start(h); await h.advance(ENTER_DELAY_MS)
+    p.row.state = 'working'
+    await h.advance(DELIVERY_ROW_POLL_MS)
+    p.row = { ...p.row, session_id: 'published-session', jsonl_path: p.path }
+    await h.advance(RECEIPT_WAIT_MS * 2)
+    expect(h.keyCalls().map(c => c.params.key ?? c.params.text)).toEqual(['working through binding', 'Enter'])
+    p.row.state = 'waiting'
+    await h.advance(DELIVERY_ROW_POLL_MS)
+    const waitingAt = h.clock.now()
+    await h.advance(RECEIPT_WAIT_MS - DELIVERY_ROW_POLL_MS - 1)
+    expect(h.records().filter(r => r.kind === 'sent')).toHaveLength(1)
+    await h.until(() => h.keyCalls().length === 3)
+    expect(h.keyCalls()[2]!.params.key).toBe('Enter')
+    expect(h.keyCalls()[2]!.at - waitingAt).toBeGreaterThanOrEqual(RECEIPT_WAIT_MS - DELIVERY_ROW_POLL_MS)
+    expect(h.keyCalls()[2]!.at - waitingAt).toBeLessThan(RECEIPT_WAIT_MS + DELIVERY_ROW_POLL_MS)
+    expect(h.errors).toEqual([])
+    assertNoLeak([h.calls, h.events, h.errors, h.records()])
+  })
+
+  test('a shared first binding ahead of the engine row cache retains receipt custody', async () => {
+    const h = await harness({ row: { agent: 'codex', session_id: '', jsonl_path: '' } }), p = h.p()
+    p.autoReceipt = false
+    await h.accept('shared first binding'); await start(h); await h.advance(ENTER_DELAY_MS)
+    const bound = { ...p.row, session_id: 'published-session', jsonl_path: p.path }
+    h.lifecycle.observeRow('alpha', bound)
+    await h.advance(1) // engine still has its own cached empty-session reading
+    expect(h.keyCalls()).toHaveLength(2)
+    p.row = bound
+    await h.advance(DELIVERY_ROW_POLL_MS * 2)
+    expect(h.records().filter(r => r.kind === 'sent')).toHaveLength(1)
+    expect(h.keyCalls()).toHaveLength(2)
+    appendTranscript(p.path, [codexPromptEntry('shared first binding')])
+    await delivered(h)
+    expect(h.records().filter(r => r.kind === 'sent')).toHaveLength(1)
+    expect(h.keyCalls()).toHaveLength(2)
+    expect(h.errors).toEqual([])
+  })
+
+  test.each(['nonempty-session', 'pending-launch', 'changed-start'] as const)(
+    'real replacement %s still resets receipt recovery after an early session change', async replacement => {
+    const h = await harness({ row: { session_id: replacement === 'nonempty-session' ? 'old-session' : '' } }), p = h.p()
+    p.autoReceipt = false
+    await h.accept('replacement recovery'); await start(h); await h.advance(ENTER_DELAY_MS)
+    const enteredAt = h.keyCalls()[1]!.at
+    await h.advance(DELIVERY_ROW_POLL_MS)
+    if (replacement === 'pending-launch') h.lifecycle.observeRow('alpha', { ...p.row, state: 'pending' })
+    p.row = { ...p.row, session_id: 'replacement-session',
+      ...(replacement === 'changed-start' ? { started_at: 'replacement-start' } : {}) }
+    await h.until(() => h.keyCalls().length === 3)
+    expect(h.keyCalls().map(c => c.params.key ?? c.params.text)).toEqual(['replacement recovery', 'Enter', 'Enter'])
+    expect(h.keyCalls()[2]!.at - enteredAt).toBeLessThan(RECEIPT_WAIT_MS)
+    expect(h.records().filter(r => r.kind === 'sent')).toEqual([
+      expect.objectContaining({ send_kind: 'text' }), expect.objectContaining({ send_kind: 'enter' }),
+    ])
+    expect(h.queue.openCount('alpha')).toBe(1)
+    expect(h.errors).toEqual([])
+  })
+
   test.each((['healed', 'late-file', 'refused', 'teardown'] as const).flatMap(outcome => [false, true].map(restarted => [outcome, restarted] as const)))(
     'provisional running Claude/configured Codex: %s uses the shared sweep (server restart=%s)', async (outcome, restarted) => {
     const scope = createDeliveryAdScope()

@@ -31,6 +31,8 @@ An unconfirmed durable own send becomes eligible for a persisted recovery Enter 
 
 Relaunch observations use AD row transitions into `pending`, `ended` or `missing`, or a changed session ID. Same-session resumes remain visible through AD row transitions. New engine instances start with a recovery check. `MaxLaunches` bounds environment exploration through existing fault counts (`BotLifeCount`); delivery cannot observe a synthetic launch counter or a launch-settle timer. `RestartSafetyView` retains the relaunch flag and frozen observation where future decisions consume them. Native compaction is not an action or lifecycle input. Durable queue compaction is a distinct journal rename/finish operation.
 
+Runtime first publication of an existing session is distinct from replacement: for Claude and Codex uncovered Typed delivery, a qualified empty-to-populated binding on the same live AD instance/start preserves an open receipt wait, including its working extension and retry spacing, while revoking the old lease. The model starts with an actual session and has no separate first-publication action; `AdRelaunch` and `BotLife` represent replacement or a lifecycle boundary. The runtime's matching receipt reading adopts that first ID without taking the model's relaunch reset; model semantics are unchanged.
+
 Reconnect records input intent before text. Partial or uncertain input resumes with Enter alone; definite text refusal clears intent. Pending control input blocks delivery keys and retains lifecycle retry ownership even after MCP connects. Launch/session changes, terminal or absent rows, teardown and shutdown cancel intent and delayed keys.
 
 ### Holds and queue positions

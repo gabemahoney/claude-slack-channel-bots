@@ -863,7 +863,7 @@ Status uses the selected part for optional `partialReceipt` evidence. Covered `a
 
 Agent-director owns readiness. First sends, retypes, recovery Enter and reconnect text/Enter require a fresh AD `waiting` row. Existing non-screen guards remain: applied/up persona, lifecycle lease, latch/holds, relay, `tag_prompt=1`, launch/session identity, and profile-satisfied MCP policy for normal delivery text (below); recovery Enter may run while MCP is disconnected.
 
-A `working` row never gains typing permission from a transcript, elapsed time or pane. Launch settle delay, separate text-to-Enter delay and queue retry timing remain transport policy.
+A `working` row never gains typing permission from a transcript, elapsed time or pane. Separate text-to-Enter delay and queue retry timing remain transport policy.
 
 | Boundary | Current responsibility |
 |---|---|
@@ -944,6 +944,10 @@ Partial evidence is reconstructed from durable sends and readable transcripts af
 
 The `receiptWorking` extension belongs to the unconfirmed part. A successful durable `delivered` append clears it and its receipt deadline before advancing to the next part or FIFO head; a failed append preserves the extension until its retry succeeds. Observing a new launch also clears the old extension. The next eligible part therefore uses fresh AD `waiting` without inheriting the previous part's receipt delay.
 
+For both Claude and Codex bots using uncovered Typed delivery, the first empty-to-populated session ID during an open receipt wait preserves that wait when AD identifies the same live row by instance and `started_at`, with no intervening `pending`/`ended`/`missing` boundary, conflicting identity or pending relaunch/restart. The engine keeps the original deadline, working extension, recovery-attempt identity and retry spacing; first binding alone journals no recovery Enter and sends no extra key. A delayed exact receipt completes the part normally; absent a receipt, ordinary recovery follows the retained wait and guards.
+
+The binding still revokes the old typing lease and invalidates drafts. The engine adopts the session only when its own receipt reading matches the binding's instance, start and session, even if a shared lifecycle observation arrived first. Changes between nonempty session IDs and genuine lifecycle boundaries retain normal relaunch recovery.
+
 **Retries and recovery.** In typed delivery, when the first refusal of an item/part's spell is a validated structured `not_started` (`keys_sent: false`, Enter not sent, `next: read-before-retry`), the next text call waits `DELIVERY_ROW_POLL_MS` (about 1 s), with the AD reread and all normal guards still required. This one short retry spends no `NOT_NOW_RETRY_MS` ladder slot; further refusals wait 5/10/20/40/60 s, then 60 s indefinitely.
 
 Refused error classes and Enter refusals retain the ladder; a spell begun by a refused class stays on it even if a later refusal is `not_started`. The short-retry allowance resets with the ladder on a new item/part target, an observed launch, accepted text or operator abandonment; ordinary wakes and working-to-waiting observations do not reset it. Each spell adds at most one extra `sent`/`refused` pair and AD call over the capped ladder; the N3 call cap and all SR-8 budgets remain unchanged.
@@ -1014,7 +1018,9 @@ These facts release custody into normal receipt/AD-guarded recovery; they do not
 
 `ad-input-notices.ts` reports outcome/step/next and validated state without raw details or message/draft text. The shared persona episodes own `ad-input-unconfirmed` and `ad-delivery-unconfirmed`, preserving destination/teardown/log-only rules. New-launch release ends the control episode; durable item delivery ends the retained-delivery episode. No spawn-failure notice is posted for uncertainty.
 
-Launch IDs track server-start identity and authoritative observed launch/session changes. Native compaction causes no lifecycle transition. `forget` cancels persona execution/leases/timers while retaining the journal; `stop` cancels key pauses and awaits running work before client close and queue drain. Calls retain the per-persona sliding budget; empty queues make no delivery calls except independently deferred reconnects.
+Server restart begins recovery from durable queue facts. During a live run, recovery follows authoritative AD lifecycle/session observations and the [qualified first-binding exception above](#per-persona-delivery-engine). Native compaction causes no lifecycle transition.
+
+`forget` cancels persona execution/leases/timers while retaining the journal; `stop` cancels key pauses and awaits running work before client close and queue drain. Calls retain the per-persona sliding budget; empty queues make no delivery calls except independently deferred reconnects.
 
 **Events.** Engine events report launch observation/first waiting, receipt-backed delivery, partial evidence, retypes, first unconfirmed retype, waiting reason with the reported target's status, and missing marker. The server wires them into reporting, reactions and upgrade observation. Events carry no pane classifications or inferred idle/compaction facts.
 
@@ -1231,7 +1237,7 @@ The central `PersonaEpisodes.deliveryInputRefusals` log-only adapter owns the `d
 
 `message-partial-receipt` adds `part`, `expected_bytes` and `received_bytes` to the existing persona/delivery identity, ending `typed but cut off; full text remains queued`. Lengths count the fixed part and matched suffix in UTF-8, excluding unwrapped transcript paste framing; no fragment, transcript path or UUID is logged. The engine emits once per persona/item/part/receipt identity (UUID, else path plus offset) in its lifetime; replay can emit reconstructed evidence once again in a new process.
 
-`delivery-launch-observed` and `delivery-launch-first-waiting` are JSON diagnostics with `key`, `session_id` and `at`, without message text or an invented launch identifier. They report AD relaunch evidence and the first shared waiting observation.
+`delivery-launch-observed` and `delivery-launch-first-waiting` are JSON diagnostics with `key`, `session_id` and `at`, without message text or an invented launch identifier. They report AD lifecycle/session observations and the first shared waiting observation. A same-row first session binding can emit both lines while preserving an open receipt wait; the lines alone do not establish a relaunch or recovery reset.
 
 Ordinary new delivery notices pass through the persona notifier to its configured destination under its own identity. Storage-warning edits and their one fallback use the warning's original place and identity, even after a destination change or DMs are turned off, as described below. Explicit abandonment of a Slack item is the other original-conversation exception.
 
@@ -1346,7 +1352,7 @@ Covered ordering follows the separate [SR-15 contract](#dual-delivery-and-reconn
 | Engine/gate choices | `delivery-policy.ts`; conformance replays both decisions and FIFO targets. |
 | Durable acceptance, sends, refusals and receipts | Typed queue/engine/receipt suites retain no-loss, one-in-flight and receipt-backed advance checks: FIFO passes unresolved Memory Holds, blocks at unresolved Post Holds, and delivers released holds from their original positions after any Typed item already in flight. Covered burst/custody suites separately check submission behind Proven Pairs and each part's own completing AD Result; a released Memory Hold is handed over after every Pair already in AD. |
 | Recovery Enter | `recordRecoveryEnter`, durable `send_kind: enter`, AD waiting/backoff and a receipt wait before full retype. |
-| Relaunch observation | AD transitions into `pending`/`ended`/`missing` or changed `session_id`, through `delivery-lifecycle.ts`; no synthetic identity or settle timer. |
+| Relaunch observation | AD transitions into `pending`/`ended`/`missing` or changed `session_id`, through `delivery-lifecycle.ts`; no synthetic identity or settle timer. A qualified same-live-row first binding preserves an open receipt wait as described above; a replacement resets recovery. |
 | Typing guards | AD `waiting`, persona/lifecycle/marker/relay/MCP/holds and typed AD refusals. |
 | Reconnect | Persona lease, fresh AD guards and engine/timer retry ownership. |
 | Queue compaction | Durable journal rename/finish remains independent of native agent compaction. |

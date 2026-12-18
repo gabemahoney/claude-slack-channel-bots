@@ -42,8 +42,14 @@ async function main() {
   // First launch watcher holds beforeSpawn across actual production startup.
   if (command !== 'watch-launch') lifecycle.check(command)
   const proof: typeof import('./codex-bot-records.ts') = await import('./codex-bot-records.ts')
+  let observedJournal: any[] | undefined
   try {
     const receipts = await import('./transcript-receipts.ts')
+    const ownJournal = () => {
+      observedJournal = undefined
+      observedJournal = receipts.receiptJournal(state, key)
+      return observedJournal
+    }
     const { CODEX_PROFILE, CLAUDE_PROFILE } = await import(join(pkg, 'src/agent-profiles.ts'))
     const parse = CODEX_PROFILE.deliveryTranscript.parseRecord
     const permissionActions = () => import(join(pkg, 'src/permission-action-id.ts'))
@@ -104,7 +110,7 @@ async function main() {
     const observe = async () => {
       const value = await row(); remember(value)
       const bindings = json(join(dir, 'bindings.json')).map((b: any) => ({ ...b, bytes: guard.readCodexCapture(home, b.path) }))
-      const journal = receipts.receiptJournal(state, key)
+      const journal = ownJournal()
       const sends = deliveredSends(), stubSeqs = new Set<number>()
       // Recheck every saved switch against the current full history/transcripts.
       // Only a positively proved Claude-stub item leaves the Codex-only oracle.
@@ -130,7 +136,7 @@ async function main() {
     }
     const expectReply = (item: any, complete: { receiptAt: number; at: number }, text: string, thread: string | null = item.ts) =>
       expectOutput({ method: 'chat.postMessage', label: key, channel: item.channel, thread, text, since: complete.receiptAt, until: complete.at })
-    const checkRouting = () => proof.verifyRouting(Object.fromEntries(['codex78', 'peer78'].map(k => [k, receipts.receiptJournal(state, k)])),
+    const checkRouting = () => proof.verifyRouting(Object.fromEntries(['codex78', 'peer78'].map(k => [k, k === key ? ownJournal() : receipts.receiptJournal(state, k)])),
       slack(), json(join(dir, 'inputs.json')), json(join(dir, 'outputs.json')))
     const target = (journal: any[], ts: string) => {
       const items = journal.filter(r => r.kind === 'accepted' && !r.compact && r.ts === ts)
@@ -324,7 +330,7 @@ async function main() {
       proof.verifyLifecycleTransition({ before, after: value, since: before.observedAt, until: complete.at, takeAt: complete.receiptAt,
         kind: args[2], launches: launches.slice(before.launches.length) })
     } else if (command === 'source-count') {
-      const journal = receipts.receiptJournal(state, key)
+      const journal = ownJournal()
       proof.requireEvidence(journal.filter(r => r.kind === 'accepted' && !r.compact && r.source === args[0]
         && (args[1] === '*' || r.sender === args[1])).length === Number(args[2]), 'source-count-invalid')
     } else if (command === 'reminders') {
@@ -361,7 +367,7 @@ async function main() {
       for (const prompt of prompts) expectOutput(prompt)
     } else if (command === 'tool-open') {
       const { parsePermissionActionId } = await permissionActions()
-      const item = target(receipts.receiptJournal(state, key), args[0]), phase = args[1], index = Number(args[2])
+      const item = target(ownJournal(), args[0]), phase = args[1], index = Number(args[2])
       const previous: any[] = index === 0 ? [] : json(toolRequests)
       const files = phase === 'upload' || phase === 'download'
       proof.requireEvidence(process.env.BOT_DIAGNOSTIC_LEG === (files ? 'files' : 'tools') && previous.length === index
@@ -476,12 +482,12 @@ async function main() {
         && value.session_id === before.session_id && value.started_at === before.started_at, 'switch-old-life-not-ended')
       proof.requireEvidence(json(join(state, 'config.json')).session_restart_delay === 0, 'switch-automatic-restart-enabled')
       if (command === 'switch-queued') {
-        const queued = proof.verifySwitchQueued(before, value, receipts.receiptJournal(state, key), args[1], Date.now())
+        const queued = proof.verifySwitchQueued(before, value, ownJournal(), args[1], Date.now())
         save(`queued-${args[0]}`, queued)
       }
     } else if (command === 'switch') {
       const before = json(join(dir, args[0])), after = await row(); remember(after)
-      const queued = json(join(dir, `queued-${args[0]}`)), journal = receipts.receiptJournal(state, key)
+      const queued = json(join(dir, `queued-${args[0]}`)), journal = ownJournal()
       proof.requireEvidence(queued.item.ts === args[2], 'switch-queued-input-changed')
       const snapshot = { before, after, queued, agent: args[1] }
       checkedSwitch(snapshot, journal, deliveredSends())
@@ -562,6 +568,20 @@ async function main() {
     process.exitCode = 1
     // Speculative failure cleanup must not replace the leg's own diagnosis.
     if (command !== 'drain') proof.recordBotAssertion(paths.root, process.env.BOT_DIAGNOSTIC_LEG, reason, process.env.BOT_DIAGNOSTIC_POLL)
+    // Bind the projection after the reason is durable. Success resolves only its
+    // own poll in that history; a missing replacement stays explicitly unknown.
+    const leg = process.env.BOT_DIAGNOSTIC_LEG
+    if (command !== 'drain' && (leg === 'exit' || proof.BOT_LEGS.some(name => name === leg))) {
+      try {
+        const { botJournalObservations } = await import('../../real-agent/bot-failure-evidence.ts')
+        const file = join(dir, `journal-${leg}.json`)
+        let present = true
+        try { lstatSync(file) }
+        catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') present = false; else throw error }
+        const previous = present ? json(file) : undefined
+        save(`journal-${leg}.json`, botJournalObservations(read(join(paths.root, `bot-reasons-${leg}.log`)).toString('utf8'), previous, observedJournal))
+      } catch { /* missing or mismatched evidence fails closed at retention */ }
+    }
   }
 }
 if (import.meta.main) main().catch(async error => {

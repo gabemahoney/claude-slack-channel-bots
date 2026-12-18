@@ -20,6 +20,48 @@ function harness() {
 }
 
 describe('AD relaunch observations and typing leases', () => {
+  test('same-row first binding supplies identity while revoking the old lease', () => {
+    const { life } = harness()
+    const events: unknown[] = []
+    life.setRelaunchObserver((key, row, binding) => events.push({ key, row, binding }))
+    const initial = { state: 'waiting', instance_id: 'cscb_alpha', started_at: 'original-start', session_id: '' }
+    const oldLease = life.acquire('alpha', 'delivery')!
+    life.observeRow('alpha', initial)
+    life.observeRow('alpha', { state: 'working' }) // status has no row identity
+    const bound = { ...initial, session_id: 'published-session' }
+    life.observeRow('alpha', bound)
+    expect(events).toEqual([{ key: 'alpha', row: bound, binding: {
+      instance_id: initial.instance_id, started_at: initial.started_at, session_id: bound.session_id,
+    } }])
+    expect(life.owner('alpha')).toBe('free')
+    expect(life.hasWaited('alpha')).toBe(true)
+    const replacementLease = life.acquire('alpha', 'reconnect')!
+    oldLease()
+    expect(life.owner('alpha')).toBe('reconnect')
+    replacementLease()
+    life.observeRow('alpha', bound)
+    expect(events).toHaveLength(1)
+  })
+
+  test.each(['pending', 'ended', 'missing', 'instance', 'start', 'incomplete', 'nonempty'] as const)(
+    '%s evidence cannot qualify as a same-row first binding', change => {
+    const { life } = harness()
+    const events: unknown[] = []
+    life.setRelaunchObserver((_key, _row, binding) => events.push(binding))
+    const initial = { state: 'waiting', instance_id: 'cscb_alpha', started_at: 'original-start', session_id: change === 'nonempty' ? 'old-session' : '' }
+    life.acquire('alpha', 'delivery')
+    life.observeRow('alpha', initial)
+    if (['pending', 'ended', 'missing'].includes(change)) life.observeRow('alpha', { ...initial, state: change })
+    if (change === 'incomplete') life.observeRow('alpha', { state: 'waiting', session_id: '' })
+    life.observeRow('alpha', { ...initial, session_id: 'replacement-session',
+      ...(change === 'instance' ? { instance_id: 'cscb_replacement' } : {}),
+      ...(change === 'start' ? { started_at: 'replacement-start' } : {}),
+    })
+    expect(events.length).toBeGreaterThan(0)
+    expect(events.every(binding => binding === undefined)).toBe(true)
+    expect(life.owner('alpha')).toBe('free')
+  })
+
   test.each(['pending', 'ended', 'missing'])('entry into %s resets readiness and reports relaunch once, per persona', state => {
     const { life } = harness()
     const events: unknown[] = []

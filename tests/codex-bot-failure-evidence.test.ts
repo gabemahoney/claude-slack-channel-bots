@@ -6,13 +6,14 @@ import { tmpdir } from 'node:os'
 import { join, relative } from 'node:path'
 import ts from 'typescript'
 import { BOT_EVIDENCE_FAILURE_REASONS, BOT_LEGS, botEvidenceFailureReason, recordBotAssertion } from './integration/fixtures/codex-bot-records.ts'
-import { BOT_FAILURE_DIRECTORY, BOT_FAILURE_FILE_BYTES, BOT_FAILURE_TOTAL_BYTES, BOT_FAILURE_MAX_FILES, BOT_FAILURE_SUMMARY_ROWS, captureBotFailureEvidence } from './real-agent/bot-failure-evidence.ts'
+import { BOT_FAILURE_DIRECTORY, BOT_FAILURE_FILE_BYTES, BOT_FAILURE_TOTAL_BYTES, BOT_FAILURE_MAX_FILES, BOT_FAILURE_SUMMARY_ROWS, botJournalSummary, botJournalObservations, captureBotFailureEvidence } from './real-agent/bot-failure-evidence.ts'
 import { redactSlackLogText } from '../src/slack-log-redaction.ts'
 import { collectCollab, remoteDirectory } from '../scripts/sched-lanes/collab1.ts'
 import { assertExportableEvidence } from '../scripts/sched-lanes/collab1-remote.ts'
 import { treeDigest } from '../scripts/sched-lanes/context.ts'
 import { checkResultsOwnership, firstFailLine, readIntegrityEvidence, type IntegrityInputs } from '../scripts/ci-run.ts'
 import * as proof from './integration/fixtures/codex-bot-records.ts'
+import { receiptJournal } from './integration/fixtures/transcript-receipts.ts'
 import { CODEX_HOST, CODEX_MODEL } from '../scripts/sched-lanes/settings.ts'
 import { assertNoLeak, fakeToken, BOT_TOKEN_PREFIX, LEAK_SENTINEL } from './test-helpers/credentials.ts'
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
@@ -93,6 +94,8 @@ function setup() {
   const root = scratch(), stateDir = join(root, 'state-main'), bot = join(root, 'codex-bot')
   const runDir = join(root, 'lane'), shard = join(runDir, 'shard-1'), output = join(shard, BOT_FAILURE_DIRECTORY)
   for (const dir of [stateDir, bot, output]) mkdirSync(dir, { recursive: true, mode: 0o700 })
+  mkdirSync(join(stateDir, 'queue'))
+  writeFileSync(join(stateDir, 'queue/codex78.jsonl'), '')
   const shimLog = join(root, 'agent-director-shim.log')
   writeFileSync(join(stateDir, 'server.log'), 'server waiting\n')
   writeFileSync(shimLog, 'get cscb_codex78\n')
@@ -106,6 +109,7 @@ function setup() {
   writeFileSync(slack, jsonLines([{ event: 'api', method: 'chat.postMessage', answer: 'ok', channel: 'C0CODEX78',
     thread_ts: '1700000000.000001', text: LEAK_SENTINEL }]))
   writeFileSync(reasons, 'ad-not-ready\nagent-switch-not-fresh\nswitch-queued-input-lost\n')
+  writeFileSync(join(bot, 'journal-switch-codex.json'), JSON.stringify(botJournalObservations(readFileSync(reasons, 'utf8'), undefined, [])))
   const calls: string[] = []
   return { root, stateDir, bot, runDir, shard, output, shimLog, calls, rollout, slack, reasons,
     options: { root, home, directory: join(output, 'switch-codex'), stateDir, shimLog, redact: redactSlackLogText,
@@ -131,7 +135,223 @@ const ownership = (f: ReturnType<typeof setup>, script = 'test-78-fmk-real-codex
   return checkResultsOwnership(input, readIntegrityEvidence(f.runDir, [1]))
 }
 
+async function observerOutcome(f: ReturnType<typeof setup>, options: {
+  journal?: any[]; poll?: string; reason?: string; saveFails?: 'before' | 'during'; command?: string
+}) {
+  const output: string[] = [], processControl = { env: { BOT_DIAGNOSTIC_LEG: 'switch-codex', BOT_DIAGNOSTIC_POLL: options.poll }, exitCode: 0 }
+  const source = readFileSync(join(fixtures, 'codex-bot-assertions.ts'), 'utf8')
+  const catchBody = source.match(/^  } catch \(error\) \{([\s\S]*?)^  }\n}/m)![1]
+    .replace("await import('../../real-agent/bot-failure-evidence.ts')", 'helpers')
+  const success = source.slice(source.lastIndexOf('    proof.recordBotAssertion', source.indexOf('\n  } catch (error) {')), source.indexOf('\n  } catch (error) {'))
+  const run = new Function('return ' + ts.transpile(`(async function(proof, observedJournal, save, paths, command, error, process, console, helpers, dir, read, json, join, lstatSync) {
+${options.reason === undefined ? success : catchBody}
+})`, { target: ts.ScriptTarget.ESNext, module: ts.ModuleKind.ESNext }))()
+  await run(proof, options.journal, (name: string, value: unknown) => {
+    if (options.saveFails === 'before') throw new Error(LEAK_SENTINEL)
+    if (options.saveFails === 'during') { writeFileSync(join(f.bot, name), '{'); throw new Error(LEAK_SENTINEL) }
+    writeFileSync(join(f.bot, name), JSON.stringify(value))
+  }, { root: f.root }, options.command ?? 'reply', new Error(options.reason), processControl,
+  { error: (line: string) => output.push(line) }, { botJournalObservations }, f.bot, readFileSync,
+  (file: string) => JSON.parse(readFileSync(file, 'utf8')), join, lstatSync)
+  assertNoLeak({ output, processControl })
+  return { output, processControl }
+}
+
+function routingObservation(f: ReturnType<typeof setup>) {
+  const source = ts.createSourceFile('observer.ts', readFileSync(join(fixtures, 'codex-bot-assertions.ts'), 'utf8'), ts.ScriptTarget.Latest, true)
+  const declarations = new Map<string, string>()
+  const visit = (node: ts.Node) => {
+    if (ts.isVariableDeclaration(node) && ['ownJournal', 'checkRouting'].includes(node.name.getText(source)))
+      declarations.set(node.name.getText(source), 'const ' + node.getText(source))
+    ts.forEachChild(node, visit)
+  }
+  visit(source)
+  expect(declarations.size).toBe(2)
+  const run = new Function('return ' + ts.transpile(`(function(receipts, state, key, proof, slack, json, dir, join) {
+let observedJournal
+${declarations.get('ownJournal')}
+${declarations.get('checkRouting')}
+try { checkRouting() } catch (error) { return { error, journal: observedJournal } }
+})`, { target: ts.ScriptTarget.ESNext, module: ts.ModuleKind.ESNext }))()
+  return run({ receiptJournal }, f.stateDir, 'codex78', { verifyRouting() { throw new Error('unexpected-output-count') } }, () => [], () => [], f.bot, join)
+}
+
 describe('private bounded failure snapshots', () => {
+  test.each(['routing', 'shell'])('resolved poll cannot supply a later %s failure snapshot', async mode => {
+    const f = setup(), snapshot = join(f.bot, 'journal-switch-codex.json')
+    writeFileSync(f.reasons, '')
+    writeFileSync(snapshot, '{"observations":[]}')
+    const old = [{ kind: 'sent', seq: 1, attempt: 1, part: 1, send_kind: 'text', text: LEAK_SENTINEL }]
+    await observerOutcome(f, { poll: '1-1', journal: old, reason: 'duplicate-or-uncertain-send' })
+    const recovered = await observerOutcome(f, { poll: '1-1' })
+    expect(recovered.processControl.exitCode).toBe(0)
+    const current = [{ kind: 'sent', seq: 2, attempt: 3, part: 1, send_kind: 'enter', text: LEAK_SENTINEL }]
+    writeFileSync(join(f.stateDir, 'queue/codex78.jsonl'), jsonLines(current))
+    if (mode === 'routing') {
+      writeFileSync(join(f.stateDir, 'queue/peer78.jsonl'), '')
+      const observation = routingObservation(f)
+      expect(observation.error.message).toBe('unexpected-output-count')
+      expect(observation.journal).toEqual(current)
+      const failed = await observerOutcome(f, { command: 'routing', journal: observation.journal, reason: observation.error.message })
+      expect(failed.processControl.exitCode).toBe(1)
+      // Collection must retain the failed routing observation, not this later queue.
+      writeFileSync(join(f.stateDir, 'queue/codex78.jsonl'), jsonLines(old))
+    }
+    const result = await captureBotFailureEvidence(f.options, {})
+    const kept = tree(f.options.directory)
+    expect(JSON.parse(kept['journal-summary.json'])).toEqual(botJournalSummary(current).rows)
+    expect(result.incomplete).toBe(false)
+    expect(JSON.parse(kept['reasons.json']).reason).toBe(mode === 'routing' ? 'unexpected-output-count' : proof.BOT_UNKNOWN_REASON)
+    expect(kept['codex-bot/journal-switch-codex.json']).toBeUndefined()
+    assertNoLeak({ result, kept })
+  })
+  test.each(['before', 'during'] as const)('failed replacement save %s writing cannot reuse an earlier failure snapshot', async saveFails => {
+    const f = setup()
+    const old = [{ kind: 'sent', seq: 1, attempt: 1, part: 1 }]
+    await observerOutcome(f, { poll: '1-1', journal: old, reason: 'duplicate-or-uncertain-send' })
+    const failed = await observerOutcome(f, { journal: [{ kind: 'sent', seq: 2, attempt: 2 }], reason: 'unexpected-output-count', saveFails })
+    expect(failed.processControl.exitCode).toBe(1)
+    await captureBotFailureEvidence(f.options, {})
+    const kept = tree(f.options.directory)
+    expect(JSON.parse(kept['reasons.json']).reason).toBe('unexpected-output-count')
+    expect(JSON.parse(kept['journal-summary.json'])).toEqual({ unavailable: true })
+    assertNoLeak(kept)
+  })
+  test('resolving one poll keeps another sticky failure and its own observed journal', async () => {
+    const f = setup()
+    const sticky = [{ kind: 'sent', seq: 7, part: 1, attempt: 4 }]
+    await observerOutcome(f, { journal: sticky, reason: 'stale-tool-prompt:reply' })
+    await observerOutcome(f, { poll: '2-1', journal: [{ kind: 'sent', seq: 8 }], reason: 'ad-not-ready' })
+    await observerOutcome(f, { poll: '2-1' })
+    await captureBotFailureEvidence(f.options, {})
+    const kept = tree(f.options.directory)
+    expect(JSON.parse(kept['reasons.json']).reason).toBe('stale-tool-prompt:reply')
+    expect(JSON.parse(kept['journal-summary.json'])).toEqual(sticky)
+    assertNoLeak(kept)
+  })
+  test.each([false, true])('private observation bounds keep the selected sticky failure and newest snapshot (large rows=%s)', large => {
+    const rows = Array.from({ length: large ? BOT_FAILURE_SUMMARY_ROWS : 1 }, (_, i) => ({ kind: 'sent', seq: i, part: 1, attempt: 1, send_kind: 'text' }))
+    const reasons = 'stale-tool-prompt:reply\n' + Array.from({ length: BOT_FAILURE_SUMMARY_ROWS }, (_, i) => `${i + 1}-1\tad-not-ready\n`).join('')
+    const previous = { observations: Array.from({ length: BOT_FAILURE_SUMMARY_ROWS }, (_, i) => ({ line: i + 1, rows, incomplete: false })) }
+    const result = botJournalObservations(reasons, previous, rows)
+    expect(result.observations.length).toBeLessThanOrEqual(BOT_FAILURE_SUMMARY_ROWS)
+    expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThanOrEqual(BOT_FAILURE_FILE_BYTES)
+    expect(result.observations[0]!.line).toBe(1)
+    expect(result.observations.at(-1)!.line).toBe(BOT_FAILURE_SUMMARY_ROWS + 1)
+    assertNoLeak(result)
+  })
+  test('a genuinely absent snapshot with no unresolved assertion permits the live own-queue fallback', async () => {
+    const f = setup()
+    rmSync(join(f.bot, 'journal-switch-codex.json'))
+    writeFileSync(f.reasons, '1-1\tad-not-ready\n1-1\tok\n')
+    const rows = [{ kind: 'sent', seq: 3, part: 1, attempt: 2 }]
+    writeFileSync(join(f.stateDir, 'queue/codex78.jsonl'), jsonLines(rows))
+    const result = await captureBotFailureEvidence(f.options, {})
+    const kept = tree(f.options.directory)
+    expect(JSON.parse(kept['journal-summary.json'])).toEqual(rows)
+    expect(result.incomplete).toBe(false)
+    assertNoLeak({ result, kept })
+  })
+  test.each([false, true])('the actual observer catch retains the failed journal without replacing its verdict (save fails=%s)', async saveFails => {
+    const f = setup()
+    const rows = [{ kind: 'sent', seq: 1, part: 1, send_kind: 'text', attempt: 1, text: LEAK_SENTINEL },
+      { kind: 'sent', seq: 1, part: 1, send_kind: 'enter', attempt: 2, path: LEAK_SENTINEL }]
+    const { output, processControl } = await observerOutcome(f, { journal: rows, poll: '1-1', reason: 'duplicate-or-uncertain-send', saveFails: saveFails ? 'before' : undefined })
+    expect(processControl.exitCode).toBe(1)
+    expect(output).toEqual(['recorded: codex-bot poll duplicate-or-uncertain-send'])
+    expect(readFileSync(f.reasons, 'utf8')).toContain('duplicate-or-uncertain-send')
+    if (!saveFails) expect(JSON.parse(readFileSync(join(f.bot, 'journal-switch-codex.json'), 'utf8')).observations.at(-1)).toEqual({ line: 4, ...botJournalSummary(rows) })
+    await captureBotFailureEvidence(f.options, {})
+    const kept = tree(f.options.directory)
+    expect(JSON.parse(kept['journal-summary.json'])).toEqual(saveFails ? { unavailable: true } : botJournalSummary(rows).rows)
+    expect(kept['codex-bot/journal-switch-codex.json']).toBeUndefined()
+    assertNoLeak({ output, processControl, kept })
+  })
+  test('the failing observation retains ordered duplicate intents and only closed journal fields', async () => {
+    const f = setup(), duplicate = { kind: 'sent', seq: 1, part: 1, send_kind: 'enter', attempt: 2 }
+    const journal = [
+      { kind: 'accepted', seq: 1, text: LEAK_SENTINEL, files: [LEAK_SENTINEL] },
+      { kind: 'sent', seq: 1, part: 1, send_kind: 'text', attempt: 1, transcript_path: LEAK_SENTINEL },
+      { ...duplicate, session_id: LEAK_SENTINEL }, { ...duplicate, instance_id: 'cscb_codex78' },
+      { kind: 'delivered', seq: 1, part: 1, receipt: { path: LEAK_SENTINEL } },
+      { ...duplicate, instance_id: 'cscb_peer78' },
+      { kind: LEAK_SENTINEL, seq: -1, part: 0, attempt: 1.5, send_kind: LEAK_SENTINEL, [LEAK_SENTINEL]: LEAK_SENTINEL },
+      { kind: 'sent', seq: Number.MAX_SAFE_INTEGER + 1, part: '1', attempt: null },
+    ]
+    const observed = botJournalSummary(journal)
+    expect(observed.incomplete).toBe(true)
+    writeFileSync(join(f.bot, 'journal-switch-codex.json'), JSON.stringify(botJournalObservations(readFileSync(f.reasons, 'utf8'), undefined, journal)))
+    // Later queue compaction and the sibling's file cannot replace the failure.
+    writeFileSync(join(f.stateDir, 'queue/codex78.jsonl'), jsonLines([{ kind: 'accepted', seq: 99 }]))
+    writeFileSync(join(f.stateDir, 'queue/peer78.jsonl'), LEAK_SENTINEL)
+    const result = await captureBotFailureEvidence(f.options, {})
+    const kept = tree(f.options.directory), summary = JSON.parse(kept['journal-summary.json'])
+    expect(summary).toEqual([{ kind: 'accepted', seq: 1 },
+      { kind: 'sent', seq: 1, part: 1, send_kind: 'text', attempt: 1 }, duplicate, duplicate,
+      { kind: 'delivered', seq: 1, part: 1 }, { kind: 'unknown' }, { kind: 'sent' }])
+    expect(result.incomplete).toBe(true)
+    expect(Buffer.byteLength(kept['journal-summary.json'])).toBeLessThanOrEqual(BOT_FAILURE_FILE_BYTES)
+    assertNoLeak({ result, kept, observed })
+  })
+  test('a journal tail is bounded without sorting or deduplicating physical records', async () => {
+    const f = setup(), rows = Array.from({ length: BOT_FAILURE_SUMMARY_ROWS + 2 }, (_, i) => ({ kind: 'sent', seq: i % 2,
+      attempt: i + 1, part: 1, send_kind: 'retype', text: LEAK_SENTINEL }))
+    rmSync(join(f.bot, 'journal-switch-codex.json'))
+    writeFileSync(f.reasons, '')
+    writeFileSync(join(f.stateDir, 'queue/codex78.jsonl'), jsonLines(rows))
+    const result = await captureBotFailureEvidence(f.options, {})
+    const kept = tree(f.options.directory), projected = JSON.parse(kept['journal-summary.json'])
+    expect(projected).toHaveLength(BOT_FAILURE_SUMMARY_ROWS)
+    expect(projected.map((r: any) => r.attempt)).toEqual(rows.slice(2).map(r => r.attempt))
+    expect(projected.map((r: any) => r.seq)).toEqual(rows.slice(2).map(r => r.seq))
+    expect(result.incomplete).toBe(true)
+    expect(Buffer.byteLength(kept['journal-summary.json'])).toBeLessThanOrEqual(BOT_FAILURE_FILE_BYTES)
+    assertNoLeak({ result, kept })
+  })
+  test.each(['malformed', 'oversized', 'linked', 'alias', 'missing', 'partial', 'bad-saved',
+    'null', 'false', 'zero', 'empty-string', 'array', 'dangling-saved'])('journal %s evidence is unavailable rather than raw or borrowed', async mode => {
+    const f = setup(), path = join(f.stateDir, 'queue/codex78.jsonl')
+    const saved = join(f.bot, 'journal-switch-codex.json')
+    rmSync(saved)
+    writeFileSync(f.reasons, '')
+    writeFileSync(path, mode === 'oversized' ? 'x'.repeat(BOT_FAILURE_FILE_BYTES + 1) : mode === 'malformed' ? LEAK_SENTINEL
+      : jsonLines([{ kind: 'sent', seq: 1, part: 1, attempt: 1, send_kind: 'text', text: LEAK_SENTINEL }]))
+    if (mode === 'linked') linkSync(path, join(f.root, 'journal-link'))
+    if (mode === 'alias') { rmSync(path); symlinkSync(f.slack, path) }
+    if (mode === 'missing') rmSync(path)
+    if (mode === 'partial') writeFileSync(path, '{"text":"' + LEAK_SENTINEL)
+    if (mode === 'bad-saved') writeFileSync(saved, '{"observations":null}')
+    if (mode === 'null') writeFileSync(saved, 'null')
+    if (mode === 'false') writeFileSync(saved, 'false')
+    if (mode === 'zero') writeFileSync(saved, '0')
+    if (mode === 'empty-string') writeFileSync(saved, '""')
+    if (mode === 'array') writeFileSync(saved, '[]')
+    if (mode === 'dangling-saved') symlinkSync(join(f.root, 'absent-snapshot'), saved)
+    const result = await captureBotFailureEvidence(f.options, {})
+    const kept = tree(f.options.directory)
+    expect(JSON.parse(kept['journal-summary.json'])).toEqual({ unavailable: true })
+    expect(result.incomplete).toBe(true)
+    assertNoLeak({ result, kept })
+  })
+  test('initial and current AD exports redact decoded strings before JSON serialization', async () => {
+    const f = setup(), url = 'https://example.invalid/' + LEAK_SENTINEL
+    const details = { notes: [url + '"quoted"\\tail', 'line\n"quoted"\\tail'], nested: { endpoint: url + '\\"' },
+      password: fakeToken(''), [fakeToken(BOT_TOKEN_PREFIX)]: url }
+    writeFileSync(join(f.bot, 'initial-row.json'), JSON.stringify({ instance_id: 'cscb_codex78', ...details }))
+    const result = await captureBotFailureEvidence({ ...f.options, row: async id => JSON.stringify({
+      instance_id: id, agent: 'codex', session_id: 'own-session', jsonl_path: f.rollout, ...details,
+    }) }, {})
+    const kept = tree(f.options.directory)
+    for (const name of ['codex-bot/initial-row.json', 'ad-cscb_codex78.json', 'ad-cscb_peer78.json']) {
+      const parsed = JSON.parse(kept[name])
+      expect(parsed.instance_id).toBe(name.includes('peer') ? 'cscb_peer78' : 'cscb_codex78')
+      expect(parsed.notes).toEqual(details.notes.map(redactSlackLogText))
+      expect(parsed.nested.endpoint).toBe(redactSlackLogText(details.nested.endpoint))
+      expect(parsed.password).toBe('[credential field withheld]')
+    }
+    expect(result.incomplete).toBe(false)
+    assertNoLeak({ result, kept })
+  })
   test('retention CLI refuses the host before output, AD or source access', () => {
     const root = scratch(), output = join(root, 'must-not-exist')
     const child = runInFakeHome({ home: root, scriptPath: join(import.meta.dir, 'real-agent/bot-failure-evidence.ts'),
@@ -677,6 +897,68 @@ bot_wait() { exit 0; }
   expect(child.status).toBe(0)
   expect(readFileSync(log, 'utf8')).toBe('delivery-strict\nreminder\n')
   assertNoLeak({ stdout: child.stdout, stderr: child.stderr })
+})
+
+test.each([
+  ['exercise', 23, 0, 1], ['routing', 31, 0, 1], ['restore', 37, 0, 1],
+  ['cleanup', 31, 58, 1], ['success', 0, 0, 0],
+] as const)('tools %s keeps its verdict through reviewed routing restoration and the next leg', (mode, toolsExit, nextExit, finalExit) => {
+  const root = scratch(), state = join(root, 'state'), bot = join(root, 'bot')
+  mkdirSync(state); mkdirSync(bot)
+  const initial = { personas: [{ name: 'codex78', channels: [{ id: 'C0CODEX78', delivery: 'all' }] }] }
+  writeFileSync(join(state, 'config.json'), JSON.stringify(initial))
+  writeFileSync(join(state, 'config.json.last-applied'), JSON.stringify(initial))
+  const child = spawnSync('bash', ['-c', `set -euo pipefail
+${declaration('bot_tools_body')}
+${declaration('bot_tools')}
+${declaration('bot_apply')}
+${declaration('bot_leg')}
+SLACK_STATE_DIR="$1/state" BOT_DIR="$1/bot" BOT_CHANNEL=C0CODEX78 mode="$2" failed=0
+choice() { jq -r '.personas[0].channels[0].delivery' "$SLACK_STATE_DIR/config.json.last-applied"; }
+bot_tool_turn() {
+    if [[ "$1" == exercise ]]; then
+        jq '.personas[0].channels[0].delivery="mentions"' "$SLACK_STATE_DIR/config.json" > "$SLACK_STATE_DIR/config.json.last-applied"
+        if [[ "$mode" == exercise ]]; then return 23; fi
+    else
+        if [[ "$mode" == restore ]]; then return 37; fi
+        cp "$SLACK_STATE_DIR/config.json" "$SLACK_STATE_DIR/config.json.last-applied"
+    fi
+}
+bot_push() { :; }
+sleep() { :; }
+bot_turn() { [[ "$(choice)" == all ]]; }
+bot_assert() {
+    case "$1" in
+        routing) if [[ "$mode" == routing || "$mode" == cleanup ]]; then [[ "$(choice)" == all ]] || return 31; fi ;;
+        leg) echo "$2 $3"; if (( $3 != 0 )); then failed=1; fi ;;
+        final) (( failed == 0 )) ;;
+    esac
+}
+wait_for_file() {
+    echo reviewed-restore
+    if [[ "$mode" == cleanup ]]; then return 59; fi
+    cp "$SLACK_STATE_DIR/config.json" "$1"
+}
+configuration_record_matches() { cmp "$1" "$2"; }
+wait_until() {
+    shift 2
+    cp "$SLACK_STATE_DIR/config.json.apply" "$SLACK_STATE_DIR/config.json.last-applied"
+    "$@"
+}
+bot_drain_failure() { :; }
+bot_retain_evidence() { :; }
+next() { [[ "$(choice)" == all ]] || return 58; }
+bot_leg tools bot_tools
+bot_leg next next
+bot_assert final
+`, 'routing', root, mode], { env: hostSafeChildEnv(root, { tools: ['bash', 'sed', 'jq', 'mv', 'cp', 'cmp'] }), encoding: 'utf8', timeout: 3000 })
+  expect(child.error).toBeUndefined()
+  expect(child.status).toBe(finalExit)
+  expect(child.stdout).toBe(`${mode === 'success' ? '' : 'reviewed-restore\n'}tools ${toolsExit}\nnext ${nextExit}\n`)
+  expect(child.stderr).toBe(mode === 'cleanup' ? 'recorded: codex-bot routing restoration failed\n' : '')
+  expect(JSON.parse(readFileSync(join(state, 'config.json.last-applied'), 'utf8')).personas[0].channels[0].delivery)
+    .toBe(mode === 'cleanup' ? 'mentions' : 'all')
+  assertNoLeak({ stdout: child.stdout, stderr: child.stderr, error: child.error })
 })
 
 test('a passing leg longer than a minute requests a tail only and keeps its verdict', () => {

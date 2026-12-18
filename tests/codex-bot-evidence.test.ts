@@ -833,7 +833,7 @@ describe('tools leg permission relay', () => {
     const f = toolTurn(), files = new Map<string, any>(), root = '/private'
     const branch = new Function('proof', 'permissionActions', 'target', 'receipts', 'state', 'key', 'args', 'json',
       'toolRequests', 'process', 'row', 'ad', 'slack', 'writeFileSync', 'join', 'paths',
-      `return (async()=>{${observationBranch('tool-open', 'upload')}})()`)
+      `const ownJournal = () => receipts.receiptJournal(state, key); return (async()=>{${observationBranch('tool-open', 'upload')}})()`)
     const run = (i: number, returned: number) => branch(botProof, () => ({ parsePermissionActionId }),
       () => ({ ...f.turn.item, source: 'slack' }), { receiptJournal: () => [] }, root, 'codex78',
       [f.turn.item.ts, 'exercise', String(i)], (path: string) => files.get(path), 'requests',
@@ -867,7 +867,7 @@ describe('tools leg permission relay', () => {
     try {
       const branch = new Function('proof', 'permissionActions', 'target', 'receipts', 'state', 'key', 'args', 'json',
         'toolRequests', 'process', 'row', 'ad', 'slack', 'writeFileSync', 'join', 'paths', 'console',
-        `return (async()=>{${observationBranch('tool-open', 'upload')}})()`)
+        `const ownJournal = () => receipts.receiptJournal(state, key); return (async()=>{${observationBranch('tool-open', 'upload')}})()`)
       const run = (index: number, leg = 'files') => branch(botProof, () => ({ parsePermissionActionId }),
         () => ({ ...f.turn.item, source: 'slack' }), { receiptJournal: () => [] }, root, 'codex78',
         [f.turn.item.ts, phase, String(index), f.turn.attachmentTs], (path: string) => files.get(path), 'requests',
@@ -1085,12 +1085,14 @@ test.each(['pass', 'request-refused', 'click-failed'])('tools scenario makes one
     const child = spawnSync('bash', ['-c', `set -euo pipefail
 ${scenarioFunction('bot_submit_click')}
 ${scenarioFunction('bot_tool_turn')}
+${scenarioFunction('bot_tools_body')}
 ${scenarioFunction('bot_tools')}
 SCENARIO_ROOT="$HOME" SCENARIO_SLACK_STUB_URL=http://stub BOT_CHANNEL=C0CODEX78 BOT_TS=0
 bot_push() { BOT_TS=$((BOT_TS+1)); }
 bot_wait() { echo "$*"; if [[ "$1" == tool-open && "${mode}" == request-refused ]]; then return 17; fi; }
 bot_assert() { echo "$*"; }
 bot_turn() { echo "$2"; }
+bot_apply() { [[ "$1" == '.personas[0].channels[0].delivery="all"' ]]; }
 sleep() { :; }
 curl() {
     [[ "$*" == *"--data-binary @$HOME/bot-tool-click.json http://stub/_push" ]] || exit 7

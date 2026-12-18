@@ -2350,53 +2350,14 @@ input is sent to that life after the proof.
 Only the hazard’s own reply reminder may share its session: at most one
 accepted `interject` from `reply-reminder`, with `reminder_for` equal to the
 hazard’s durable sequence, a later sequence and acceptance at or after hazard
-delivery. Only that item’s sent rows are exempt from session reuse.
-
-Its journal `fixed.parts` supplies the authoritative wrapper text; each allowed
-reminder take-in must match it through the packed matcher (including native
-`pasted_content`), follow the hazard receipt in time and physical offset, and
-be no earlier than reminder acceptance. A reminder take-in other than its own
-durable receipt also needs a bound native send window for that reminder part.
-Every other fixture wrapper, message identity, reminder or foreign channel
-context still fails; history checks remain.
-
-Settlement uses the latest `reply-reminder` fact in physical live-queue order,
-falling back to cumulative evidence if absent there. `replied`, `cancelled`,
-`nudged` and `observed` with `row_state: waiting` settle; `nudged` additionally
-requires its accepted reminder and complete delivery evidence.
-
-Other `observed`
-states, or no reminder fact for a Slack hazard, remain pending. An observed
-waiting row requires a new working observation to arm a reminder; the scenario
-sends no further input before stopping that life, and the next life cancels
-the old candidate. Settlement never skips the audit of an accepted reminder.
-
-The CLI exits 75 with `receipts pending: ` for receipt-audit failures,
-unsettled reminders, incomplete final native/queue/server-log records, or
-queue/journal/log changes during the audit. It retries from fresh snapshots;
-a tolerated incomplete prefix cannot prove isolation.
-
-Complete malformed
-records and isolation failures exit 1. Only exit 0 appends one proof to
-`isolation-sessions.jsonl`; the wait retries 75 and propagates 1 immediately
-under its existing delivery watchdogs.
-
-#### AI fresh-session isolation
-
-`ai-scenario.sh` runs the isolation CLI after each isolated case’s completed
-read-back and idle check, as the assertion after `--` in `real_wait_delivery`.
-The wait must pass before the next `stop_server` or isolated case; no further
-input is sent to that life after the proof.
-
-Only the hazard’s own reply reminder may share its session: at most one
-accepted `interject` from `reply-reminder`, with `reminder_for` equal to the
-hazard’s durable sequence, a later sequence and acceptance at or after hazard
 delivery. Only that item’s sent/submitted rows are exempt from session reuse.
 
 Its journal `fixed.parts` supplies the authoritative wrapper text; each allowed
 reminder take-in must match it through the packed matcher (including native
 `pasted_content`) or the exact covered view, follow the hazard receipt in time
 and physical offset, and be no earlier than reminder acceptance.
+For Typed delivery, a reminder take-in other than its own durable receipt
+also needs a bound native send window for that reminder part.
 Every other fixture wrapper, message identity, reminder or foreign channel
 context still fails; applicable copy/send binding and history checks remain.
 
@@ -2700,6 +2661,8 @@ independently confirm the same Bot, destination, thread, text and time window.
 
 The [scenario helper](integration/lib/codex-bot-scenario.sh) records each of these 21 legs independently; a failing leg stays failed while subsequent legs run. Setup, final evidence and cleanup failures also fail the script.
 
+If the `tools` leg fails, it attempts to restore channel delivery to `all` through reviewed configuration before later legs run. It returns the original failure status even if restoration succeeds; restoration failure adds `recorded: codex-bot routing restoration failed` and can leave later legs affected. Successful tools legs retain their normal permission-checked restoration without an extra configuration apply.
+
 | Legs | Required evidence |
 |---|---|
 | `delivery-strict`, `delivery-open` | Three channel and three DM inputs per mode: ordered exact receipts/completions, queued-before-delivered reactions by authoritative stub sequence, prompt-free replies to the exact destinations and separate peer traffic. |
@@ -2802,9 +2765,14 @@ These summaries share the same snapshot budget. A passing leg with a turn longer
 | File | Fields | Limits |
 |---|---|---|
 | `reasons.json` | `reason` gives priority to the first stale prompt, then the first unexpected file prompt, then the latest unresolved failure. The default is `evidence-unavailable-or-rejected`. The optional `stale` array preserves repeated prompt reasons in order. | Five most recent distinct reasons in `recent`, including recovered failures, and up to 512 stale observations. |
+| `journal-summary.json` | Present fields from `kind`, `seq`, `part`, `send_kind` and `attempt` only, in physical journal order, preserving duplicate intents. Integers are validated and kind/send values use closed vocabularies; explicit foreign-instance rows are excluded. | Latest 512 rows from the saved observation belonging to the currently selected unresolved assertion. If no assertion remains unresolved, use the current codex78 queue. |
 | `codex-rollout-tail.json` | For each turn over 60 seconds, `startedAt` (epoch ms), `elapsedMs`, `status` (`complete`, `aborted`, `superseded` or `open`) and `events` with reviewed `kind` and `afterMs` since turn start. | Latest 512 slow turns, last 16 complete `event_msg` records per turn. Other kinds become `unknown`. |
 | `slack-api.json` | Fake Slack `record.jsonl` API responses with `method`, `channel`, `thread_ts`, `result` (`ok` or `error`) and `textBytes` (UTF-8 byte count or null). | Latest 512 rows. Unknown methods become `unknown`. Only scenario channels and valid thread timestamps survive. |
 | `codex-tools.json` | Reviewed `tool` name or `unknown`, `approval` (`allow`, `deny` or `unknown`) and `outcome` (`ok`, `error`, `missing` or `unknown`). | Latest 512 calls from one rollout. Call IDs join results in memory only. Success alone does not prove approval. |
+
+Journal observations are bound to the assertion history used to select the failure reason. A successful retry resolves only its own wait; its old snapshot cannot replace another unresolved failure's evidence.
+
+A missing, rejected or evicted snapshot for the selected assertion produces unavailable evidence, as does any existing invalid or unsafe saved entry, including falsy JSON roots and dangling links. A genuinely absent saved file permits current-queue fallback only when no assertion remains unresolved. Bounded private observation envelopes stay in scratch; only revalidated summary rows are exported.
 
 The tail uses AD-bound Codex sessions observed during the scenario, including both Conversations when a leg starts fresh. It measures each `task_started` through completion, abort, the next turn or the snapshot time for a still-open turn. A gap after the last event shows how long the rollout was silent. The tail omits raw identifiers, paths, messages, arguments and results. Unsafe or unowned rollouts are skipped.
 
@@ -2834,7 +2802,7 @@ an earlier session. Compare the selected session and path with the leg's
 saved AD observations and leave calls unattributed if they cannot be matched.
 Even a matching rollout can span several legs.
 
-For either row array, `[]` means no rows were observed and
+For a row-array summary, `[]` means no rows were observed and
 `{"unavailable":true}` means the input was unreadable or rejected.
 The summaries omit Slack text, blocks, token hashes, tool arguments,
 output and transcript text.
@@ -2849,6 +2817,12 @@ omits `auth.json` and `.codex` at every depth to satisfy the remote
 credential-path checks, refuses links and withholds other credentials and
 TLS material. It applies the debug, diagnostic and Slack redactors before
 writing and copies no raw transcript or login.
+
+Copied AD JSON, including `codex-bot/initial-row.json` and current
+`ad-cscb_codex78.json` / `ad-cscb_peer78.json`, is decoded before redacting
+string values and keys, then serialized again so escaped URLs cannot break
+JSON syntax. Credential fields are withheld; rejected or oversized inputs
+retain fixed unavailable markers instead of raw data.
 
 Each snapshot holds at most 128 files, 1 MiB per file and 4 MiB total.
 Large logs retain complete tail lines. Oversized records and unavailable

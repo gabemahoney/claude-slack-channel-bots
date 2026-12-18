@@ -1375,6 +1375,12 @@ The full inventory and invocation are in [tests/README.md](../tests/README.md#re
 
 The separate [Test 78 serving reference](../tests/README.md#serving-codex-bot-test-78) covers all 21 serving legs and their native/stub evidence, including same-port MCP recovery from existing logs and native ordering. Both Codex integration gates are excluded from Claude discovery/version multiplication; the 15 Codex heavy trials are unchanged. Plans and synthetic controls establish neither a native PASS nor measured timing.
 
+Test 78 retains failed-leg evidence before cleanup, including shim send exits and `journal-summary.json`: at most 512 ordered rows containing only present `kind`, `seq`, `part`, `send_kind` and `attempt` fields, preserving duplicate intents. Select the saved observation bound to the currently selected unresolved assertion; a successful retry resolves only its own wait, and current codex78 queue fallback is allowed only when no assertion remains unresolved. Missing, rejected or evicted selected snapshots and existing invalid or unsafe saved entries report unavailable evidence, including falsy JSON roots and dangling links; private observation envelopes never leave scratch.
+
+Copied initial and current AD JSON exports redact decoded strings and keys before serialization, preserving JSON syntax while withholding credential fields; existing private modes, containment and byte/file limits still apply.
+
+After a failed `tools` leg, restore channel delivery to `all` through the existing reviewed configuration path before subsequent legs. Preserve the original failure status even on successful restoration; a failed restoration adds a fixed diagnostic and may still affect later legs. The synthetic `codex-bot-failure-evidence.test.ts` controls cover these paths, journal order/multiplicity and escaped-URL JSON exports; they establish no native qualification.
+
 For the full check they run through the scheduler kit; the explicit local Docker matrix remains the reference runner. Frozen-RC qualification uses the contained scratch scheduler kit below and must retain each invocation's identity, verdict and evidence. No real bot, agent-director or tmux may run on the host or in the unit suite.
 
 Use only the run's API credentials, supplied at runtime; every full `/ci` run and release makes real model calls. Claude has no subscription/OAuth fallback. Codex uses only the existing host login through the separately guarded local file mount described below.

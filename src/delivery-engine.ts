@@ -8,7 +8,7 @@ import type { Client, GetResult, SendKeysParams } from 'agent-director'
 import type { AbandonResult, DeliveryQueue, QueueItem, QueueRecord, SentRecord } from './delivery-queue.ts'
 import { createQueueItemReader, isDeliveryStallItem, isOpenItem, isQueueItemClosed, itemOpenedAt } from './delivery-queue.ts'
 import { createQueueDeliveryReceiptReader, effectiveSends, type DeliveryReceiptReader, type ReceiptObservation } from './delivery-receipt.ts'
-import { type DeliveryLifecycle, type DeliveryClock, type CoveredReconnectRequest, type CoveredReconnectRun, systemDeliveryClock, NOT_NOW_RETRY_MS } from './delivery-lifecycle.ts'
+import { type DeliveryLifecycle, type DeliveryClock, type DeliveryRowBinding, type CoveredReconnectRequest, type CoveredReconnectRun, systemDeliveryClock, NOT_NOW_RETRY_MS } from './delivery-lifecycle.ts'
 import { decideEngine, decideGate, firstSendGate, recoveryEnterGate, latestDeliveryAttempt, retypeGate, selectDeliveryTarget, NO_DELIVERY_PAIR, createDeliveryReading, createDeliveryPolicyState, type DeliveryPair, type DeliveryPolicyEngine, type DeliveryPolicyKnowledge, type DeliveryReading, type DeliveryTimer } from './delivery-policy.ts'
 import { deliveryStallErrorClassOf, type DeliveryStallErrorClass, submissionUnconfirmedFactsOf, type SubmissionUnconfirmedFacts, classifyAdError, isAdErrorInstance, classifyWithInvalidFlagsRecheck, type AdCall } from './ad-error-class.ts'
 import { ErrInvalidFlags, ErrSpawnNotFound, ErrSpawnNotInteractive, ErrSendKeysWhileRelayed, ErrRelayFallenBack, ErrDialogMaybeOpen, ErrPaneChanged, ErrSystemInstallDisappeared } from './agent-director-errors.ts'
@@ -282,7 +282,8 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
     notifiedCustody: Set<string>; queueHeld?: boolean
     queue: ReturnType<typeof createQueueSummary>; noticesInitialized: boolean
     e: DeliveryPolicyEngine; reading: DeliveryReading; row?: GetResult; receipt?: ReceiptObservation; receiptConfirmation?: () => void
-    reader: DeliveryReceiptReader; receiptTarget?: DeliveryPair; receiptAttempt?: number; deadlines: Partial<Record<DeliveryTimer, number>>; budget: DeliveryCallBudget
+    reader: DeliveryReceiptReader; receiptTarget?: DeliveryPair; receiptAttempt?: number; receiptBinding?: DeliveryRowBinding
+    deadlines: Partial<Record<DeliveryTimer, number>>; budget: DeliveryCallBudget
     rowAt: number; notNowStep: number; shortNotNowUsed: boolean; retryStep: number; appendRetryStep: number; lastSeq?: number; lastPart?: number; transcriptReference?: string
     partialReceipt?: PartialReceiptEvidence & { seq: number }; partialLaunch?: string; partialAfterAttempts: Map<number, number>
     draft?: { seq: number; part: number; attempt: number; row: GetResult; enterAfter: number; up: boolean }
@@ -733,6 +734,15 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
     const records = [
       ...(receipt.receipt ? [{ kind: 'take-in', text }] : []),
     ]
+    // A shared lifecycle read can see the first binding before our own get.
+    // Adopt it with this receipt reading, never with a cached empty row.
+    const binding = s.receiptBinding
+    if (binding && row.session_id) {
+      if (row.instance_id === binding.instance_id && row.started_at === binding.started_at && row.session_id === binding.session_id) {
+        s.e.sessionSeen = row.session_id
+      }
+      s.receiptBinding = undefined
+    }
     s.reading = { row: row.state, relay: row.relay_mode === 'on', marker: row.labels?.tag_prompt === '1', mcp: policyMcpSatisfied(row, deps.isConnected(key)), up: deps.isUp(key), latched: deps.isLatched(key), held: deps.isHeld(key), readable: receipt.availability !== 'unreadable', receipts: receipt.receipt ? [records.length] : [], relaunch: s.relaunch, session: row.session_id, gate: life.owner(key), offset: 0, records }
     if (s.restarted === true) s.reading.held = true
     return true
@@ -1477,13 +1487,22 @@ export function createDeliveryEngines(deps: DeliveryEngineDeps): DeliveryEngines
       if (pendingLaunchWrites.get(key) === saving) pendingLaunchWrites.delete(key)
     })
   })
-  life.setRelaunchObserver((key, row) => {
+  life.setRelaunchObserver((key, row, firstBinding) => {
     if (quiescing) { revokeShutdownDraft(key); return }
     const s = states.get(key)
     if (s) {
       s.draft = undefined
       resetPartialLaunch(key, s)
-      s.relaunch = true
+      // The lease was revoked even for a late session ID. Only an open
+      // receipt wait on that same live row survives, including AD working.
+      const waiting = s.receiptWorking || (s.e.phase === 'receipt' && (s.deadlines.receipt ?? 0) > clock.now())
+      if (firstBinding && waiting && !s.relaunch && !s.restarted && s.e.sessionSeen === '') {
+        release(s)
+        s.receiptBinding = firstBinding
+      } else {
+        s.receiptBinding = undefined
+        s.relaunch = true
+      }
       if (row.state === 'pending' || (row.session_id !== undefined && row.session_id !== s.gone?.row.session_id)) s.gone = undefined
       s.restarted = !!s.gone
       if (!s.busy) { release(s); schedule(key, s, 1) }

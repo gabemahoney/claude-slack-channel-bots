@@ -14,6 +14,7 @@ export const systemDeliveryClock: DeliveryClock = {
 export type TypingOwner = 'delivery' | 'reconnect'
 export interface DeliveryRowObservation { state: string; instance_id?: string; started_at?: string; session_id?: string; launch_started_at?: string | null }
 export interface DeliveryRowBinding { readonly instance_id: string; readonly started_at: string; readonly session_id: string }
+type RelaunchObserver = (key: string, row: DeliveryRowObservation, firstBinding?: DeliveryRowBinding) => void
 export type DeliveryLaunchObservation =
   | { readonly source: 'pending'; readonly row: DeliveryRowObservation }
   | { readonly source: 'resume-returned'; readonly binding: DeliveryRowBinding; readonly startedAfter: number }
@@ -55,7 +56,7 @@ export interface DeliveryLifecycle {
   rowBinding(key: string): DeliveryRowBinding | undefined
   observeResumedLaunch(key: string, binding: DeliveryRowBinding, startedAfter: number): void
   setLaunchObserver(callback: (key: string, observation: DeliveryLaunchObservation) => void): void
-  setRelaunchObserver(callback: (key: string, row: DeliveryRowObservation) => void): void
+  setRelaunchObserver(callback: RelaunchObserver): void
   setFirstWaitingObserver(callback: (key: string, row: DeliveryRowObservation) => void): void
   matchesRow(key: string, row: DeliveryRowObservation): boolean
   hasWaited(key: string): boolean
@@ -82,15 +83,34 @@ export function createDeliveryLifecycle(options: {
   onError?: (error: unknown) => void
 }): DeliveryLifecycle {
   const clock = options.clock ?? systemDeliveryClock
-  interface State { rowBinding?: DeliveryRowBinding; coveredRun?: CoveredReconnectRun; covered?: CoveredReconnectRequest & { done?: boolean }; inputHeld?: boolean; state?: string; session?: string; launchStartedAt?: string | null; waited: boolean; owner: TypingOwner | 'free'; lease?: object; running: boolean; disabled?: boolean; deferred?: { dueAt: number }; timer?: unknown; reconnecting?: Promise<void>; reconnectInput?: ReconnectInput }
+  interface State {
+    // null means conflicting or incomplete identity while the session was empty.
+    unboundRow?: Pick<DeliveryRowBinding, 'instance_id' | 'started_at'> | null
+    rowBinding?: DeliveryRowBinding; coveredRun?: CoveredReconnectRun; covered?: CoveredReconnectRequest & { done?: boolean }; inputHeld?: boolean; state?: string; session?: string; launchStartedAt?: string | null; waited: boolean; owner: TypingOwner | 'free'; lease?: object; running: boolean; disabled?: boolean; deferred?: { dueAt: number }; timer?: unknown; reconnecting?: Promise<void>; reconnectInput?: ReconnectInput
+  }
   const states = new Map<string, State>()
   let stopped = false, reconnect: ((key: string) => Promise<void>) | undefined, recovery: ((key: string) => Promise<boolean>) | undefined
   let launchObserver: ((key: string, observation: DeliveryLaunchObservation) => void) | undefined
-  let relaunchObserver: ((key: string, row: DeliveryRowObservation) => void) | undefined
+  let relaunchObserver: RelaunchObserver | undefined
   let firstWaitingObserver: ((key: string, row: DeliveryRowObservation) => void) | undefined
   const pauses = new Map<unknown, () => void>()
   function state(key: string): State { let s = states.get(key); if (!s) { s = { waited: false, owner: 'free', running: false }; states.set(key, s) }; return s }
   function cancel(s: State): void { if (s.timer !== undefined) clock.clearTimeout(s.timer); s.timer = undefined }
+  // A live status carries no identity. Keep the original empty-session row
+  // across those reads, but never bridge a launch boundary or a replacement.
+  function observeFirstBinding(s: State, row: DeliveryRowObservation, boundary: boolean): DeliveryRowBinding | undefined {
+    if (boundary) { s.unboundRow = undefined; return }
+    if (row.session_id === undefined) return
+    const prior = s.unboundRow
+    const sameRow = !!prior && prior.instance_id === row.instance_id && prior.started_at === row.started_at
+    if (row.session_id !== '') {
+      s.unboundRow = undefined
+      return sameRow ? s.rowBinding : undefined
+    }
+    if (prior === undefined && row.instance_id && row.started_at) {
+      s.unboundRow = { instance_id: row.instance_id, started_at: row.started_at }
+    } else if (!sameRow) s.unboundRow = null
+  }
   function retireRun(s: State): void {
     const run = s.coveredRun
     s.coveredRun = undefined
@@ -175,7 +195,9 @@ export function createDeliveryLifecycle(options: {
         s.coveredRun.replacementLaunch = { instance: row.instance_id, rowStartedAt: row.started_at, startedAt: row.launch_started_at }
       }
       if (row.state === 'pending') launchObserver?.(key, { source: 'pending', row })
-      const changed = (['pending', 'ended', 'missing'].includes(row.state) && row.state !== s.state) ||
+      const boundary = ['pending', 'ended', 'missing'].includes(row.state)
+      const firstBinding = observeFirstBinding(s, row, boundary)
+      const changed = (boundary && row.state !== s.state) ||
         (s.session !== undefined && row.session_id !== undefined && row.session_id !== s.session)
       if (changed) {
         s.waited = false; s.reconnectInput = undefined
@@ -187,7 +209,7 @@ export function createDeliveryLifecycle(options: {
       if (row.session_id !== undefined) s.session = row.session_id
       if (row.launch_started_at !== undefined) s.launchStartedAt = row.launch_started_at
       if (row.state === 'waiting') s.waited = true
-      if (changed) relaunchObserver?.(key, row)
+      if (changed) relaunchObserver?.(key, row, firstBinding)
       if (firstWaiting) firstWaitingObserver?.(key, row)
       if (row.state === 'ended' || row.state === 'missing') {
         // An expected pause releases its typing lease above, but its resume still owns the retry.
@@ -212,6 +234,9 @@ export function createDeliveryLifecycle(options: {
     acquire(key, owner) {
       const s = state(key)
       if (stopped || s.disabled || s.inputHeld || s.owner !== 'free' || (owner === 'delivery' && s.reconnectInput)) return undefined
+      // Delivery revalidates the row before keys. A conflicting empty ID
+      // from before this attempt must not disqualify that fresh reading.
+      if (owner === 'delivery') s.unboundRow = undefined
       const release = () => { if (s.lease === release) { s.owner = 'free'; s.lease = undefined } }
       s.owner = owner; s.lease = release
       return release
@@ -240,7 +265,7 @@ export function createDeliveryLifecycle(options: {
     },
     setRecovery(callback) { recovery = callback },
     recoverBeforeReconnect: key => recovery?.(key) ?? Promise.resolve(true),
-    forget(key) { const s = state(key); retireRun(s); s.covered = undefined; s.disabled = true; s.rowBinding = undefined; cancel(s); s.deferred = undefined; s.reconnectInput = undefined; s.running = false; s.lease = undefined; s.owner = 'free' },
+    forget(key) { const s = state(key); retireRun(s); s.covered = undefined; s.disabled = true; s.rowBinding = undefined; s.unboundRow = undefined; cancel(s); s.deferred = undefined; s.reconnectInput = undefined; s.running = false; s.lease = undefined; s.owner = 'free' },
     // Shutdown delivery keeps its lease until its bounded Enter opportunity
     // ends. Reconnects have no such authority; their engine scopes are revoked.
     quiesceReconnects() { reconnect = undefined; for (const s of states.values()) { cancel(s); s.deferred = undefined; s.reconnecting = undefined } },
