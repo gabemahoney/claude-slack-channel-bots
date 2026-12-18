@@ -2367,8 +2367,12 @@ _scenario_harness_tmux() {
     read -r pid socket <<< "${out}"
     [[ "${pid}" =~ ^[1-9][0-9]*$ && "${socket}" == "${TMUX_TMPDIR}"/* && -S "${socket}" ]] \
         || fail 'invalid harness tmux server identity'
-    read -r group < "/proc/${pid}/cgroup" || fail 'cannot read harness tmux placement'
-    [[ "${group}" == 0::/shard/harness ]] || fail 'tmux server is not harness-born'
+    # Test 78 also holds its own server across an empty interval. Burst
+    # placement still applies unconditionally on the broker path.
+    if [[ "${1:-}" != --private || -p /run/cscb-burst-driver-server/requests ]]; then
+        read -r group < "/proc/${pid}/cgroup" || fail 'cannot read harness tmux placement'
+        [[ "${group}" == 0::/shard/harness ]] || fail 'tmux server is not harness-born'
+    fi
     st="$(_scenario_proc_starttime "${pid}")"
     [[ "${st}" =~ ^[0-9]+$ ]] || fail 'cannot read harness tmux start identity'
     printf '%s\t%s\t%s\n' "${pid}" "${st}" "${socket}" > "${SCENARIO_ROOT}/harness-tmux"

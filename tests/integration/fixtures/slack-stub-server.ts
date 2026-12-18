@@ -913,6 +913,9 @@ export function parseControl(value: unknown): StubControl {
       !isObject(entry) || Object.keys(entry).some(key => !['channel', 'message'].includes(key)) ||
       typeof entry.channel !== 'string' || !/^[CDG][A-Z0-9]+$/.test(entry.channel) || !isObject(entry.message) ||
       typeof entry.message.ts !== 'string' || !/^\d+\.\d{1,6}$/.test(entry.message.ts)))) throw new Error('control.history.messages is invalid')
+    if (value.file_evidence === true && Array.isArray(history.messages)) {
+      for (const { message } of history.messages) if (message.files !== undefined) checkedReplyFiles(message.files)
+    }
     control.history = structuredClone(history) as StubHistory
   }
   if (value.socket_closes !== undefined) {

@@ -103,6 +103,12 @@ async function main() {
     }
     const checkedSwitch = (snapshot: any, journal: any[], sends: any[]) => proof.verifySwitchDelivery({ ...snapshot,
       journal, sends, takes: switchTakes([snapshot.before, snapshot.after]) })
+    const transitionFiles = {
+      selectors: join(dir, 'launches.jsonl'),
+      trail: join(paths.home, '.config/agent-director/ad-trail.jsonl'),
+      shim: join(paths.home, '.config/agent-director/bin/agent-director-shim.log'),
+      server: join(state, 'server.log'),
+    }
     const deliveredSends = () => {
       const log = join(paths.home, '.config/agent-director/bin/agent-director-shim.log')
       return receipts.shimSends(read(log).toString('utf8'), read(log + '.send-exits').toString('utf8'), command === 'final')
@@ -184,8 +190,8 @@ async function main() {
       // Used by the executable selector, before every native version/spawn/resume.
       if (!(args.length === 1 && args[0] === '--version')) {
         const launch = proof.verifyLaunchArguments(args, key)
-        appendFileSync(join(dir, 'launches.jsonl'), JSON.stringify({ at: Date.now(), instance, ...launch,
-          session: launch.resume ? args[1] : null, argv: args }) + '\n', { mode: 0o600 })
+        const selector = proof.botSelector({ at: Date.now(), instance, ...launch, session: launch.resume ? args[1] : null })
+        appendFileSync(transitionFiles.selectors, JSON.stringify(selector) + '\n', { mode: 0o600 })
       }
       process.stdout.write(guard.CODEX_NATIVE)
     } else if (command === 'watch-launch') {
@@ -200,6 +206,17 @@ async function main() {
         await Bun.sleep(200)
       }
       throw new Error('native-launch-unobserved')
+    } else if (command === 'instruction-blocked') {
+      throw new Error('instruction-baseline-unverified')
+    } else if (command === 'stopped') {
+      const own = await row(), peer = await row('cscb_peer78')
+      const serverPresent = args[0] === 'true'
+      save('stop-start.json', { serverPresent, readiness: proof.botReadinessReason(own.readiness_unavailable) })
+      proof.requireEvidence(serverPresent, 'stop-start-server-missing')
+      const before = json(join(dir, 'before-stop-start.json'))
+      proof.requireEvidence(args[1] === 'true' && own.agent === 'codex' && own.session_id && own.session_id === before.session_id
+        && own.started_at === before.started_at && peer.agent === 'claude'
+        && [own, peer].every(r => r.state === 'ended' || r.state === 'missing'), 'stop-start-bots-not-stopped')
     } else if (command === 'row') {
       const value = await row(args[1] ?? instance); remember(value); save(args[0], value)
       proof.requireEvidence(value.state === 'waiting', 'ad-not-waiting')
@@ -234,6 +251,12 @@ async function main() {
           console.log('click')
         } else if (command === 'ready') throw new Error('ad-not-ready')
       } else if (command === 'ready') {
+        if (value.readiness_unavailable !== undefined) {
+          const reason = proof.botReadinessReason(value.readiness_unavailable)
+          if (reason === 'resume_goal') throw new Error('ad-readiness-resume-goal')
+          if (reason === 'version_unqualified') throw new Error('ad-readiness-version-unqualified')
+          throw new Error('ad-readiness-unknown')
+        }
         proof.requireEvidence(value.state === 'waiting' && value.labels?.tag_prompt === '1', 'ad-not-ready')
       }
     } else if (command === 'expect-input') {
@@ -296,7 +319,10 @@ async function main() {
     } else if (command === 'transition-mark') {
       const value = await row(); remember(value)
       proof.requireEvidence(value.state === 'waiting' && value.session_id, 'transition-before-missing')
-      save(args[0], { ...value, launches: lines(join(dir, 'launches.jsonl')), observedAt: Date.now() })
+      const shim = read(transitionFiles.shim)
+      const marks = Object.fromEntries(Object.entries(transitionFiles).map(([name, file]) =>
+        [name, proof.transitionMark(name === 'shim' ? shim : read(file))]))
+      save(args[0], { ...value, marks, shimLines: shim.toString('utf8').split('\n').length - 1, observedAt: Date.now() })
     } else if (command === 'edit-instructions') {
       const value = await row(), before = json(join(dir, 'before-instruction-edits.json'))
       proof.requireEvidence(value.agent === 'codex' && value.state === 'waiting' && value.session_id
@@ -325,10 +351,32 @@ async function main() {
       signatures.own = signatures['own-edited']; signatures.agent = signatures['agent-edited']; save('instructions.json', signatures)
     } else if (command === 'transition') {
       const before = json(join(dir, args[0])), { value, journal, result } = await observe(), item = target(journal, args[1])
-      const complete = result.completions.find(c => c.seq === item.seq), launches = lines(join(dir, 'launches.jsonl'))
-      proof.requireEvidence(complete && JSON.stringify(launches.slice(0, before.launches.length)) === JSON.stringify(before.launches), 'transition-boundary-lost')
+      const complete = result.completions.find(c => c.seq === item.seq)
+      proof.requireEvidence(complete && before.marks, 'transition-boundary-lost')
+      const suffix = (name: keyof typeof transitionFiles) => proof.transitionSuffix(read(transitionFiles[name]), before.marks[name])
+      const launches = suffix('selectors').map(line => proof.botSelector(JSON.parse(line)))
+      const trail = suffix('trail').map(line => JSON.parse(line))
+      // cscb_ad_calls_between joins each PPID and timestamp to a CSCB lifetime.
+      // Check its output against the marked bytes without collapsing repeated calls.
+      const shim = suffix('shim'), calls = read(args[3]).toString('utf8')
+      proof.requireEvidence(!calls || calls.endsWith('\n'), 'transition-boundary-lost')
+      let next = 0
+      const resumeCalls = calls.split('\n').filter(Boolean).flatMap(line => {
+        const index = shim.indexOf(line, next), fields = line.split('\t')
+        proof.requireEvidence(index >= 0 && fields[0] === 'call' && fields.length === 6, 'transition-boundary-lost')
+        next = index + 1
+        const call = receipts.shimCommand(receipts.shimWords(fields[5]))
+        const id = call.args.indexOf('--instance-id')
+        const targetId = id >= 0 ? call.args[id + 1] : call.args.find(arg => arg.startsWith('--instance-id='))?.slice(14)
+        proof.requireEvidence(call.verb === 'resume' && targetId, 'transition-boundary-lost')
+        return targetId === instance ? [Number(fields[1]) * 1000] : []
+      })
+      const successes = suffix('server').flatMap(line => {
+        const match = /^\[([^\]]+)\] \[slack\] spawnForPersona: resumed "codex78" \(key=codex78\)$/.exec(line)
+        return match ? [Date.parse(match[1])] : []
+      })
       proof.verifyLifecycleTransition({ before, after: value, since: before.observedAt, until: complete.at, takeAt: complete.receiptAt,
-        kind: args[2], launches: launches.slice(before.launches.length) })
+        kind: args[2], completedSession: complete.session, launches, trail, resumeCalls, successes })
     } else if (command === 'source-count') {
       const journal = ownJournal()
       proof.requireEvidence(journal.filter(r => r.kind === 'accepted' && !r.compact && r.source === args[0]
@@ -414,7 +462,9 @@ async function main() {
       for (const prompt of prompts) expectOutput(prompt)
       if (command === 'files') {
         const m = json(join(fileDir, 'manifest.json'))
-        verifyDownload({ sha256, bytes, path: m.path, downloads: lines(join(fileDir, 'requests.jsonl')) })
+        const requests = join(fileDir, 'requests.jsonl')
+        proof.requireEvidence(existsSync(requests), 'download-request-log-missing')
+        verifyDownload({ sha256, bytes, path: m.path, downloads: lines(requests) })
         const inbox = join(state, 'inbox')
         const walk = (folder: string): string[] => readdirSync(folder, { withFileTypes: true }).flatMap(d => d.isDirectory() ? walk(join(folder, d.name)) : [join(folder, d.name)])
         proof.requireEvidence(walk(inbox).some(path => digest(read(path)) === sha256), 'downloaded-content-missing')

@@ -115,6 +115,20 @@ function setup() {
     options: { root, home, directory: join(output, 'switch-codex'), stateDir, shimLog, redact: redactSlackLogText,
       row: async (id: string) => { calls.push(id); return JSON.stringify({ instance_id: id, state: 'waiting', agent: 'codex', session_id: 'own-session', jsonl_path: rollout }) } } }
 }
+test('selector JSONL and saved marks project launch identity without escaped URLs or raw arguments', async () => {
+  const f = setup(), fields = { at: 1000, instance: 'cscb_codex78', resume: false, session: null }
+  const rows = [fields, { ...fields, at: 2000, resume: true, session: 'own-session' }]
+  const launches = rows.map(row => ({ ...row, argv: ['--config=url="https://private.invalid/path"', 'private-argument'] }))
+  writeFileSync(join(f.bot, 'launches.jsonl'), jsonLines(launches))
+  writeFileSync(join(f.bot, 'before-clean.json'), JSON.stringify({ launches }))
+  const result = await captureBotFailureEvidence(f.options, {})
+  const kept = tree(f.options.directory)
+  assertNoLeak(kept)
+  expect(result.incomplete).toBe(false)
+  expect(kept['codex-bot/launches.jsonl'].trimEnd().split('\n').map(line => JSON.parse(line))).toEqual(rows)
+  expect(JSON.parse(kept['codex-bot/before-clean.json']).launches).toEqual(rows)
+})
+
 function tree(root: string): Record<string, string> {
   const output: Record<string, string> = {}
   const walk = (dir: string) => {
@@ -374,7 +388,7 @@ process.exitCode = failed ? 1 : 0
 `)
     const child = spawnSync('bash', ['-c', `set -euo pipefail
 BOT_ASSERT="$1" BOT_CURRENT_LEG=files
-${shell.match(/^bot_assert\(\) .*$/m)![0]}
+${declaration('bot_assert')}
 ${declaration('bot_files')}
 bot_upload() { bot_assert upload; }
 bot_download() { bot_assert files; }
@@ -829,7 +843,7 @@ test('the assertion process sees only its own leg, including in nested subshells
   const root = scratch()
   const child = spawnSync('bash', ['-c', `set -euo pipefail
 BOT_ASSERT=observer
-${shell.match(/^bot_assert\(\) .*$/m)![0]}
+${declaration('bot_assert')}
 ${declaration('bot_leg')}
 bot_drain_failure() { :; }
 bun() { echo "$BOT_DIAGNOSTIC_LEG $2"; }

@@ -1,7 +1,7 @@
 /** Synthetic refusal controls, never native acceptance or native execution. */
 import { describe, expect, test } from 'bun:test'
 import { spawnSync } from 'node:child_process'
-import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { CODEX_PROFILE } from '../src/agent-profiles.ts'
@@ -15,6 +15,7 @@ import { assertNoLeak, fakeToken, BOT_TOKEN_PREFIX, LEAK_SENTINEL, writtenFile }
 import { hostSafeChildEnv } from './test-helpers/host-safe-env.ts'
 import { runInFakeHome } from './test-helpers/fake-home-subprocess.ts'
 import * as botProof from './integration/fixtures/codex-bot-records.ts'
+import * as receipts from './integration/fixtures/transcript-receipts.ts'
 
 const instance = 'cscb_codex78', session = 'synthetic-session', path = '/private/rollout.jsonl', model = 'gpt-6.1-sol'
 const parse = CODEX_PROFILE.deliveryTranscript.parseRecord
@@ -370,35 +371,121 @@ bot_instruction own
 
 function transitionFixture(kind = 'clean') {
   const before = { instance_id: instance, agent: 'codex', session_id: session, jsonl_path: path, started_at: new Date(500).toISOString(), state: 'waiting' }
-  return { before, after: { ...before, started_at: new Date(1200).toISOString() }, kind, since: 1000, takeAt: 1500, until: 1800,
-    launches: [{ at: 1250, instance, resume: true, session }] }
+  return { before, after: { ...before }, kind, since: 1000, takeAt: 1500, until: 1800, completedSession: session,
+    launches: [{ at: 1250, instance, resume: true, session }], resumeCalls: [1100], successes: [1200],
+    trail: [{ event: 'ad.resume.moved_to_pending', instance_id: instance, session_id: session, source: 'ad_resume',
+      prior_state: 'ended', ts: new Date(1150).toISOString() }] }
 }
 test.each(['clean', 'stop-start', 'death'])('%s requires its own new launch and matching cold resume', kind => {
   const f = transitionFixture(kind); verifyLifecycleTransition(f)
-  for (const change of [{ started_at: f.before.started_at }, { started_at: new Date(900).toISOString() },
+  for (const change of [{ started_at: new Date(1200).toISOString() }, { started_at: new Date(900).toISOString() },
     { session_id: 'other' }, { instance_id: 'cscb_peer78' }]) refuse(() => verifyLifecycleTransition({ ...f, after: { ...f.after, ...change } }))
-  for (const launches of [[], [{ ...f.launches[0], at: 900 }], [{ ...f.launches[0], instance: 'cscb_peer78' }],
+  for (const launches of [[], [{ ...f.launches[0], at: 900 }], [{ ...f.launches[0], at: 1501 }], [{ ...f.launches[0], instance: 'cscb_peer78' }],
     [{ ...f.launches[0], session: 'other' }], [{ ...f.launches[0], resume: false }], [...f.launches, ...f.launches]]) {
     refuse(() => verifyLifecycleTransition({ ...f, launches }))
   }
+  const move = f.trail[0]
+  for (const trail of [[], [move, move], [{ ...move, instance_id: 'cscb_peer78' }], [{ ...move, session_id: 'other' }],
+    [{ ...move, source: 'other' }], [{ ...move, ts: new Date(1099).toISOString() }], [{ ...move, ts: new Date(1201).toISOString() }],
+    ...['ad.resume.restored', 'ad.spawn.reused', 'ad.spawn.reuse_restored'].map(event => [move, { ...move, event }])]) {
+    refuse(() => verifyLifecycleTransition({ ...f, trail }))
+  }
+  for (const changes of [{ completedSession: 'other' }, { resumeCalls: [] }, { resumeCalls: [1100, 1120] },
+    { successes: [] }, { successes: [1150, 1200] }, { successes: [1600] }]) {
+    refuse(() => verifyLifecycleTransition({ ...f, ...changes }))
+  }
+  verifyLifecycleTransition({ ...f, trail: [move, { ...move, instance_id: 'cscb_peer78' }] })
   assertNoLeak(f)
 })
 test('server-only restart keeps the native launch and allows no selector launch', () => {
-  const f = transitionFixture('server'); f.after = { ...f.before }; f.launches = []
+  const cold = transitionFixture('server'), f = { ...cold, launches: [], resumeCalls: [], successes: [], trail: [] }
   verifyLifecycleTransition(f)
-  refuse(() => verifyLifecycleTransition({ ...f, after: { ...f.after, started_at: new Date(1200).toISOString() } }))
+  for (const changes of [{ after: { ...f.after, started_at: new Date(1200).toISOString() } },
+    { launches: cold.launches }, { trail: cold.trail }, { resumeCalls: cold.resumeCalls }, { successes: cold.successes }])
+    refuse(() => verifyLifecycleTransition({ ...f, ...changes }))
 })
-test('actual transition observer rejects successful clean_restart no-op despite another leg resume', async () => {
-  const f = transitionFixture(), prior = { ...f.launches[0], at: 800 }
-  const before = { ...f.before, observedAt: f.since, launches: [prior] }
-  const branch = new Function('json', 'join', 'dir', 'args', 'observe', 'target', 'lines', 'proof',
+
+// Run the scenario's actual marked call filter against a recorded process lifetime.
+// Only the Bun handoff is intercepted. No live process discovery or AD invocation.
+function transitionResumeCalls(before: unknown, shim: string, kind: string) {
+  const root = mkdtempSync(join(tmpdir(), 'cscb-bot-resumes-'))
+  try {
+    writeFileSync(join(root, 'before.json'), JSON.stringify(before))
+    writeFileSync(join(root, 'shim'), shim)
+    writeFileSync(join(root, 'processes'), 'proc\tserver\t456\t77\t1.050000\tserver\ngone\t456\t77\t1.110000\n')
+    const shared = readFileSync(join(import.meta.dir, 'integration/lib/scenario.sh'), 'utf8')
+    const helpers = ['_scenario_to_us', '_scenario_record_load', '_scenario_role_at', '_scenario_split_line',
+      '_scenario_eval_words', '_scenario_decode_words', '_scenario_ad_verb', '_scenario_shim_diagnostic',
+      '_scenario_read_log', '_scenario_query_prep', '_scenario_cscb_ad_scan', 'cscb_ad_calls',
+      '_scenario_log_mark', 'ad_shim_mark', '_scenario_ad_window', 'cscb_ad_calls_between']
+      .map(name => shared.match(new RegExp(`^${name}\\(\\) \\{[\\s\\S]*?^\\}`, 'm'))![0])
+    const child = spawnSync('bash', ['-c', `set -euo pipefail
+${helpers.join('\n')}
+${scenarioFunction('bot_assert')}
+require_ci_image() { :; }; require_scenario_home() { :; }; fail() { exit 17; }
+SCENARIO_ROOT="$HOME"; SCENARIO_FMK=1; SCENARIO_AD_SHIM_LOG="$HOME/shim"
+SCENARIO_CSCB_RECORD="$HOME/processes"; _SCENARIO_REAL_CSCB_RECORD="$HOME/unused"
+BOT_DIR="$HOME"; BOT_ASSERT=observer
+bun() { [[ "$1" == observer && "$2" == transition && "$#" == 6 ]] || exit 18; cat "$6"; }
+bot_assert transition before.json 1.000001 "$1"
+`, 'observer-test', kind], {
+      env: hostSafeChildEnv(root, { tools: ['bash', 'jq', 'wc', 'tr', 'mkdir', 'mktemp', 'sed', 'cat'] }),
+      encoding: 'utf8', timeout: 3000,
+    })
+    assertNoLeak({ stdout: child.stdout, stderr: child.stderr, error: child.error })
+    expect(child.status).toBe(0)
+    return Buffer.from(child.stdout)
+  } finally { rmSync(root, { recursive: true, force: true }) }
+}
+
+test('actual transition observer checks marked prefixes, CSCB caller lifetime, AD success and the bound completion', async () => {
+  const f = transitionFixture()
+  const transitionFiles = { selectors: 'selectors', trail: 'trail', shim: 'shim', server: 'server' }
+  const rows = {
+    selectors: jsonl(f.launches), trail: jsonl(f.trail),
+    shim: Buffer.from('call\t1.100000\t123\t456\tcscb\t--store-path store resume --instance-id cscb_codex78\n'),
+    server: Buffer.from('[1970-01-01T00:00:01.200Z] [slack] spawnForPersona: resumed "codex78" (key=codex78)\n'),
+  }
+  const prefix = { ...rows, selectors: jsonl([{ ...f.launches[0], at: 800 }]) }
+  const mark = new Function('row', 'remember', 'proof', 'args', 'save', 'transitionFiles', 'read',
+    `return (async()=>{${observationBranch('transition-mark', 'edit-instructions')}})()`)
+  let before: any
+  await mark(async () => f.before, () => {}, botProof, ['before.json'], (_: string, v: any) => { before = v },
+    transitionFiles, (name: keyof typeof rows) => prefix[name])
+  before.observedAt = f.since
+  const branch = new Function('json', 'join', 'dir', 'args', 'observe', 'target', 'proof', 'transitionFiles', 'read', 'receipts', 'instance',
     `return (async()=>{${observationBranch('transition', 'source-count')}})()`)
-  const invoke = (after: typeof f.after, launches: typeof f.launches) => branch(() => before, join, '/private', ['before.json', '1.000001', 'clean'],
-    async () => ({ value: after, journal: [], result: { completions: [{ seq: 1, receiptAt: f.takeAt, at: f.until }] } }),
-    () => ({ seq: 1 }), () => launches, { requireEvidence, verifyLifecycleTransition })
-  await expect(invoke(f.before, [prior])).rejects.toThrow('native-relaunch-missing')
-  await expect(invoke(f.after, [prior])).rejects.toThrow('transition-resume-missing')
-  await invoke(f.after, [prior, ...f.launches])
+  const filtered = new Map<string, Buffer>()
+  const invoke = (suffix: Partial<typeof rows>, previous = prefix, completed = session, kind = 'clean') => {
+    const read = (name: keyof typeof rows) => Buffer.concat([previous[name], suffix[name] ?? Buffer.alloc(0)])
+    const shim = read('shim').toString(), key = kind + '\n' + shim
+    if (!filtered.has(key)) filtered.set(key, transitionResumeCalls(before, shim, kind))
+    return branch(() => before, join, '/private', ['before.json', '1.000001', kind, 'calls'],
+      async () => ({ value: f.after, journal: [], result: { completions: [{ seq: 1, session: completed, receiptAt: f.takeAt, at: f.until }] } }),
+      () => ({ seq: 1 }), botProof, transitionFiles, (name: keyof typeof rows | 'calls') =>
+        name === 'calls' ? filtered.get(key) : read(name), receipts, instance)
+  }
+  await invoke(rows)
+  // A convincing command name cannot establish caller identity, even on a recycled PID.
+  const unrelated = Buffer.from(rows.shim.toString().replace('123\t456', '321\t987'))
+  const afterExit = Buffer.from(rows.shim.toString().replace('1.100000', '1.120000'))
+  const second = Buffer.from(rows.shim.toString().replace('1.100000\t123', '1.105000\t124'))
+  for (const shim of [unrelated, afterExit, Buffer.concat([rows.shim, second])])
+    await expect(invoke({ ...rows, shim })).rejects.toThrow('native-relaunch-missing')
+  await invoke({ ...rows, shim: Buffer.concat([unrelated, rows.shim]) })
+  await invoke({ shim: unrelated }, prefix, session, 'server')
+  await expect(invoke({ shim: rows.shim }, prefix, session, 'server')).rejects.toThrow('server-restarted-native-launch')
+  await expect(invoke({})).rejects.toThrow('native-relaunch-missing')
+  await expect(invoke(rows, prefix, 'foreign')).rejects.toThrow('transition-conversation-changed')
+  for (const name of Object.keys(rows) as (keyof typeof rows)[]) {
+    await expect(invoke({ ...rows, [name]: undefined })).rejects.toThrow(name === 'selectors' ? 'transition-resume-missing' : 'native-relaunch-missing')
+    await expect(invoke(rows, { ...prefix, [name]: Buffer.from('tampered\n') })).rejects.toThrow('transition-boundary-lost')
+  }
+  for (const name of ['server', 'shim'] as const) {
+    const foreign = Buffer.from(rows[name].toString().replaceAll('codex78', 'peer78'))
+    await expect(invoke({ ...rows, [name]: foreign })).rejects.toThrow('native-relaunch-missing')
+    await invoke({ ...rows, [name]: Buffer.concat([foreign, rows[name]]) })
+  }
 })
 
 test.each([0, 23])('named restart inherits the startup delay and preserves CLI status %s', status => {
@@ -423,6 +510,7 @@ ${scenarioFunction('bot_disable_restart')}
 ${scenarioFunction('bot_restart')}
 bot_apply() { exit 33; }
 bot_seed_conversation() { :; }; bot_assert() { :; }
+_scenario_harness_tmux() { [[ "$1" == --private ]]; }; bot_stopped() { :; }
 configuration_record_matches() { [[ "$(< "$2")" == original && "$3" == applied ]]; }
 stop_server() { [[ "$1" == --stop-bots ]]; echo stopped; }
 start_server() {
@@ -461,6 +549,10 @@ test('composed routing audits every post, including explicit tools, permission a
     verifyRouting(journals, rows, inputs, expected)
   }
   check(records)
+  for (const [bytes, thread_ts] of [[35, '2.000001'], [501, null]] as const) {
+    const extra = { ...records[0], text: 'x'.repeat(bytes), thread_ts }
+    expect(() => check([...records, extra])).toThrow('unexpected-output-count')
+  }
   for (const extra of [{ ...records[0], text: 'unintended', channel: 'C0PEER78', thread_ts: null },
     { ...records[0], text: 'unintended', thread_ts: '2.000001' }, { ...records[0], label: 'peer78', thread_ts: null },
     { ...records[0], text: 'unintended', thread_ts: null }]) refuse(() => check([...records, extra]))
@@ -1259,12 +1351,15 @@ test('PM-V2-3 instruction scenario exercises source edits after the established 
 ${scenarioFunction('bot_instruction')}
 BOT_CHANNEL=C0CODEX78; BOT_TS=1.000001
 bot_push() { echo input; }; bot_wait() { echo "proved $*"; }
+stop_server() { [[ "$#" == 0 ]]; echo stopped; }; start_server() { [[ "$1" == --live ]]; echo started; }
+bot_assert() { echo "$*"; }
 bot_instruction_edits() { echo edits; }
 bot_instruction agent
 `], { env: hostSafeChildEnv(root, { tools: ['bash'] }), encoding: 'utf8', timeout: 3000 })
     assertNoLeak({ stdout: child.stdout, stderr: child.stderr, error: child.error })
     expect(child.error).toBeUndefined(); expect(child.signal).toBeNull(); expect(child.status).toBe(0)
-    expect(child.stdout).toBe('input\nproved instruction 1.000001 agent\nedits\n')
+    expect(child.stdout.trim().split('\n')).toEqual(['transition-mark before-instruction-server.json', 'stopped', 'started',
+      'proved ready', 'input', 'proved instruction 1.000001 agent', 'transition before-instruction-server.json 1.000001 server', 'edits'])
   } finally { rmSync(root, { recursive: true, force: true }) }
 })
 
@@ -1360,8 +1455,9 @@ test.each(['pass', 'unchanged-apply', 'skip-resume', 'skip-fresh'] as const)('PM
     if (mode === 'skip-resume') body = body.replace('    bot_clean_restart >', '    : >')
     if (mode === 'skip-fresh') body = body.replace("bot_apply '.resume_enabled=false'", ':')
     const child = spawnSync('bash', ['-c', `set -euo pipefail
+${scenarioFunction('bot_instruction')}
 ${body}
-BOT_DIR="$1"; BOT_CHANNEL=C0CODEX78; BOT_TS=1.000001; phase=original; resume=true
+BOT_DIR="$1"; BOT_CHANNEL=C0CODEX78; BOT_TS=1.000001; phase=original; resume=true; startup=false; stopped=no
 bot_restore_resume() { if [[ "$resume" != true ]]; then bot_apply '.resume_enabled=true'; fi; [[ "$resume" == true ]] && echo restored; }
 # File-only edits do not create a pending review. Model the applied value so
 # an unchanged apply fails instead of silently bypassing the production wait.
@@ -1371,19 +1467,28 @@ bot_apply() {
     if [[ "$next" == "$resume" ]]; then echo unchanged-apply-no-review >&2; return 65; fi
     resume="$next"
 }
-bot_clean_restart() { phase=resumed; }
-stop_server() { :; }; start_server() { if [[ "$resume" == false ]]; then phase=fresh; fi; }
+bot_clean_restart() { if [[ "$startup" == true ]]; then phase=resumed; else phase=fresh; fi; }
+stop_server() { if [[ "$*" == --stop-bots ]]; then stopped=all; else stopped=server; fi; }
+start_server() {
+    startup="$resume"
+    if [[ "$stopped" == all ]]; then [[ "$startup" == false ]]; phase=fresh; else [[ "$phase" == original && "$startup" == true ]]; fi
+}
 bot_push() { :; }
 bot_wait() {
     if [[ "$1" == instruction ]]; then
-        case "$3" in agent-edited|own-resumed) [[ "$phase" == resumed ]];; own-edited) [[ "$phase" == fresh ]];; *) return 1;; esac
+        case "$3" in agent) [[ "$phase" == original ]]; return;; agent-edited|own-resumed) [[ "$phase" == resumed ]];; own-edited) [[ "$phase" == fresh ]];; *) return 1;; esac
         echo "$3"
     fi
 }
 bot_assert() {
-    case "$1" in transition|instruction-session) [[ "$phase" == resumed ]];; fresh-row|adopt-instructions) [[ "$phase" == fresh ]];; *) :;; esac
+    case "$1" in
+        transition) if [[ "$4" == server ]]; then [[ "$phase" == original && "$startup" == true ]]; else [[ "$phase" == resumed ]]; fi ;;
+        instruction-session) [[ "$phase" == resumed ]];;
+        fresh-row|adopt-instructions) [[ "$phase" == fresh ]];;
+        *) :;;
+    esac
 }
-bot_instruction_edits
+bot_instruction agent
 `, 'control', root], { env: hostSafeChildEnv(root, { tools: ['bash'] }), encoding: 'utf8', timeout: 3000 })
     assertNoLeak({ stdout: child.stdout, stderr: child.stderr, error: child.error, files: writtenFile(root) })
     expect(child.error).toBeUndefined(); expect(child.signal).toBeNull(); expect(child.status).toBe(mode === 'pass' ? 0 : mode === 'unchanged-apply' ? 65 : 1)
@@ -1391,6 +1496,130 @@ bot_instruction_edits
     if (mode === 'unchanged-apply') expect(child.stdout).toBe('restored\n')
     expect(child.stderr).toBe(mode === 'unchanged-apply' ? 'unchanged-apply-no-review\n' : '')
     expect(child.stdout.trim().split('\n').at(-1)).toBe('restored')
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
+test('failed edited Agent proof never adopts a signature and blocks dependent probes without stopping N3', () => {
+  const root = mkdtempSync(join(tmpdir(), 'cscb-bot-edit-failure-'))
+  try {
+    const child = spawnSync('bash', ['-c', `set -euo pipefail
+${['bot_leg', 'bot_instruction_edits'].map(scenarioFunction).join('\n')}
+BOT_DIR="$HOME"; BOT_CHANNEL=C0CODEX78; BOT_TS=1.000001
+bot_restore_resume() { echo restored; }
+bot_clean_restart() { :; }; bot_push() { :; }; bot_wait() { :; }
+bot_drain_failure() { :; }; bot_retain_evidence() { :; }
+bot_assert() {
+    case "$1" in
+        edit-instructions) echo edited ;;
+        transition) return 1 ;;
+        adopt-instructions) echo unsafe-adoption ;;
+        instruction-blocked) echo blocked; return 1 ;;
+        leg) echo "$2 $3" ;;
+    esac
+}
+bot_leg instructions-agent bot_instruction_edits
+bot_leg restart-server echo unsafe-probe
+bot_leg n3 echo independent
+`], { env: hostSafeChildEnv(root, { tools: ['bash', 'sed'] }), encoding: 'utf8', timeout: 3000 })
+    assertNoLeak({ stdout: child.stdout, stderr: child.stderr, error: child.error })
+    expect(child.status).toBe(0)
+    expect(child.stdout.trim().split('\n')).toEqual(['edited', 'restored', 'instructions-agent 1', 'blocked', 'restart-server 1', 'independent', 'n3 0'])
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
+test('stop-start records only server presence and a closed reason, and both AD rows must have stopped', async () => {
+  const before = transitionFixture().before, peer = { agent: 'claude', state: 'missing' }
+  const branch = new Function('row', 'args', 'save', 'json', 'join', 'dir', 'proof',
+    `return (async()=>{${observationBranch('stopped', 'row')}})()`)
+  let saved: unknown
+  const run = (present: boolean, own = 'ended', other = 'missing', empty = true) =>
+    branch(async (id?: string) => id ? { ...peer, state: other } : { ...before, state: own, readiness_unavailable: LEAK_SENTINEL },
+      [String(present), String(empty)], (_: string, value: unknown) => { saved = value }, () => before, join, '/private', botProof)
+  await run(true)
+  assertNoLeak(saved)
+  expect(saved).toEqual({ serverPresent: true, readiness: 'unknown' })
+  await expect(run(false)).rejects.toThrow('stop-start-server-missing')
+  await expect(run(true, 'ended', 'missing', false)).rejects.toThrow('stop-start-bots-not-stopped')
+  await expect(run(true, 'waiting')).rejects.toThrow('stop-start-bots-not-stopped')
+  await expect(run(true, 'ended', 'working')).rejects.toThrow('stop-start-bots-not-stopped')
+  const ready = new Function('row', 'remember', 'proof', 'args', `const command = 'ready'; return (async()=>{${observationBranch('ready', 'expect-input')}})()`)
+  for (const state of ['pending', 'waiting']) {
+    const row = { ...before, state, labels: { tag_prompt: '1' }, readiness_unavailable: 'resume_goal' }
+    await expect(ready(async () => row, () => {}, botProof, [instance])).rejects.toThrow('ad-readiness-resume-goal')
+  }
+})
+
+test('guarded private tmux setup retains the empty server identity and cleanup targets its socket', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'cscb-empty-')), socket = join(root, 'tmux/tmux-1/default')
+  mkdirSync(join(root, 'tmux/tmux-1'), { recursive: true })
+  // A scratch socket and a command double exercise the actual shell guards
+  // and cleanup path without launching tmux or accessing an agent.
+  const stub = Bun.serve({ unix: socket, fetch: () => new Response('') })
+  try {
+    const shared = readFileSync(join(import.meta.dir, 'integration/lib/scenario.sh'), 'utf8')
+    const helpers = ['_scenario_harness_tmux', '_scenario_tmux_check', '_scenario_tmux', '_scenario_stop_tmux']
+      .map(name => shared.match(new RegExp(`^${name}\\(\\) \\{[\\s\\S]*?^\\}`, 'm'))![0])
+    const child = spawnSync('bash', ['-c', `set -euo pipefail
+${helpers.join('\n')}
+${scenarioFunction('bot_stopped')}
+SCENARIO_ROOT="$HOME"; SCENARIO_REAL_TMUX=fake_tmux; SCENARIO_FMK=1; SCENARIO_TMUX_STOP_S=3
+TMUX_TMPDIR="$HOME/tmux"; fixtureSocket="$TMUX_TMPDIR/tmux-1/default"; fixtureTicks=111; fixtureSessions=two
+require_ci_image() { :; }; require_scenario_home() { :; }; fail() { exit 17; }
+_scenario_proc_starttime() { [[ "$1" == 4321 ]]; echo "$fixtureTicks"; }
+fake_tmux() {
+    case "$1" in
+        start-server)
+            [[ "$*" == 'start-server ; set-option -s exit-empty off ; display-message -p #{pid} #{socket_path}' ]] || exit 21
+            echo "4321 $fixtureSocket" ;;
+        display-message) echo "4321 $fixtureSocket" ;;
+        list-sessions) echo "$fixtureSessions" ;;
+        -S) [[ "$2" == "$fixtureSocket" && "$3" == kill-server ]] || exit 22; reaped=yes ;;
+        *) exit 23 ;;
+    esac
+}
+timeout() { [[ "$1" == 3 ]]; shift; "$@"; }
+_scenario_poll_until() { [[ "$2" == _scenario_tmux_gone && "$reaped" == yes ]]; }
+bot_assert() { echo "$*"; }
+_scenario_harness_tmux --private
+bot_stopped
+fixtureSessions=''; bot_stopped
+fixtureTicks=112; bot_stopped
+fixtureTicks=111; reaped=no; _scenario_stop_tmux; echo "$reaped"
+`], { env: hostSafeChildEnv(root, { tools: ['bash', 'find'] }), encoding: 'utf8', timeout: 3000 })
+    assertNoLeak({ stdout: child.stdout, stderr: child.stderr, error: child.error, files: writtenFile(join(root, 'harness-tmux')) })
+    expect(child.status).toBe(0)
+    expect(child.stdout).toBe('stopped true false\nstopped true true\nstopped false false\nyes\n')
+    expect(child.stderr).toBe('')
+  } finally { await stub.stop(true); rmSync(root, { recursive: true, force: true }) }
+})
+
+test('after a private empty stop-start, death and both switches run independently', () => {
+  const root = mkdtempSync(join(tmpdir(), 'cscb-bot-stop-start-'))
+  try {
+    const child = spawnSync('bash', ['-c', `set -euo pipefail
+${['bot_restart', 'bot_switch'].map(scenarioFunction).join('\n')}
+BOT_DIR="$HOME"; BOT_CHANNEL=C0CODEX78; BOT_TS=1.000001; SLACK_STATE_DIR="$HOME"
+server=running; bots=2; retained=0
+_scenario_harness_tmux() { [[ "$1" == --private ]]; retained=1; }
+stop_server() {
+    if [[ "$*" == --stop-bots ]]; then bots=0; if [[ "$retained" == 0 ]]; then server=gone; fi; fi
+}
+bot_stopped() { [[ "$bots" == 0 && "$server" == running ]]; echo empty; }
+start_server() { [[ "$server" == running ]]; bots=2; }
+bot_seed_conversation() { [[ "$bots" == 2 ]]; }
+bot_assert() { if [[ "$1" == transition ]]; then echo "$4"; fi; }
+bot_wait() { if [[ "$1" == switch ]]; then echo "$3"; fi; }
+bot_disable_restart() { :; }; bot_peer() { :; }; bot_push() { :; }; jq() { :; }
+bot_pause_for_switch() { :; }; bot_apply() { :; }
+real_kill_and_reconcile() { [[ "$1" == codex78 ]]; echo killed; }
+bot_restart stop-start
+bot_restart death
+bot_switch claude
+bot_switch codex
+`], { env: hostSafeChildEnv(root, { tools: ['bash', 'date'] }), encoding: 'utf8', timeout: 3000 })
+    assertNoLeak({ stdout: child.stdout, stderr: child.stderr, error: child.error })
+    expect(child.status).toBe(0)
+    expect(child.stdout).toBe('empty\nstop-start\nkilled\ndeath\nclaude\ncodex\n')
   } finally { rmSync(root, { recursive: true, force: true }) }
 })
 

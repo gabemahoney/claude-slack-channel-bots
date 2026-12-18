@@ -449,25 +449,63 @@ export function verifyFreshConversation(before: any, after: any, complete: { ses
     && after.state === 'waiting' && complete?.session === after.session_id, 'fresh-conversation-missing')
 }
 
+/** Only the validated selector identity belongs in diagnostics. */
+export function botSelector(value: any) {
+  const { at, instance, resume, session } = value
+  requireEvidence(Number.isSafeInteger(at) && at > 0 && instance === 'cscb_codex78'
+    && typeof resume === 'boolean' && (resume ? typeof session === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(session) : session === null),
+    'transition-resume-missing')
+  return { at, instance, resume, session }
+}
+
+export function botReadinessReason(value: unknown) {
+  if (value === undefined) return null
+  return value === 'version_unqualified' || value === 'resume_goal' ? value : 'unknown'
+}
+
+// Mark bytes, not just counts or timestamps. Neither the AD trail nor the
+// command line log belongs in the saved row.
+export function transitionMark(bytes: Buffer) {
+  requireEvidence(bytes.length === 0 || bytes.at(-1) === 10, 'transition-boundary-lost')
+  return { size: bytes.length, sha256: new Bun.CryptoHasher('sha256').update(bytes).digest('hex') }
+}
+export function transitionSuffix(bytes: Buffer, mark: ReturnType<typeof transitionMark>) {
+  requireEvidence(Number.isSafeInteger(mark?.size) && mark.size >= 0 && mark.size <= bytes.length
+    && transitionMark(bytes.subarray(0, mark.size)).sha256 === mark.sha256
+    && (bytes.length === 0 || bytes.at(-1) === 10), 'transition-boundary-lost')
+  return bytes.subarray(mark.size).toString('utf8').split('\n').filter(Boolean)
+}
+
 export function verifyLifecycleTransition(input: {
-  before: any; after: any; since: number; until: number; takeAt: number; kind: string
+  before: any; after: any; since: number; until: number; takeAt: number; kind: string; completedSession: string
   launches: readonly { at: number; instance: string; resume: boolean; session: string | null }[]
+  trail: readonly any[]; resumeCalls: readonly number[]; successes: readonly number[]
 }) {
-  const { before, after, since, until, takeAt, kind } = input
-  requireEvidence(['server', 'clean', 'stop-start', 'death'].includes(kind) && Number.isFinite(since) && since <= takeAt && takeAt <= until,
-    'transition-window-invalid')
-  requireEvidence(before.instance_id && before.instance_id === after.instance_id && before.agent === 'codex' && after.agent === 'codex'
-    && before.session_id && before.session_id === after.session_id && before.jsonl_path === after.jsonl_path && after.state === 'waiting', 'transition-conversation-changed')
-  const launches = input.launches.filter(r => r.at >= since && r.at <= until)
+  const { before, after, since, until, takeAt, kind, launches, resumeCalls, successes } = input
+  requireEvidence(['server', 'clean', 'stop-start', 'death'].includes(kind) && [since, takeAt, until].every(Number.isFinite)
+    && since <= takeAt && takeAt <= until, 'transition-window-invalid')
+  // started_at identifies the row insertion. Only a fresh replacement changes it.
+  requireEvidence(before.instance_id === 'cscb_codex78' && before.instance_id === after.instance_id
+    && before.agent === 'codex' && after.agent === 'codex' && before.state === 'waiting' && after.state === 'waiting'
+    && before.session_id && before.session_id === after.session_id && input.completedSession === before.session_id
+    && before.jsonl_path && before.jsonl_path === after.jsonl_path && before.started_at === after.started_at
+    && Date.parse(before.started_at) <= since, 'transition-conversation-changed')
+  const events = input.trail.filter(r => r.instance_id === before.instance_id &&
+    ['ad.resume.moved_to_pending', 'ad.resume.restored', 'ad.spawn.reused', 'ad.spawn.reuse_restored'].includes(r.event))
   if (kind === 'server') {
-    requireEvidence(before.started_at && before.started_at === after.started_at && launches.length === 0, 'server-restarted-native-launch')
-  } else {
-    const start = Date.parse(after.started_at ?? '')
-    requireEvidence(before.started_at && before.started_at !== after.started_at && Number.isFinite(start) && start >= since && start <= takeAt,
-      'native-relaunch-missing')
-    requireEvidence(launches.length === 1 && launches[0].instance === after.instance_id && launches[0].resume === true
-      && launches[0].session === before.session_id && launches[0].at <= takeAt, 'transition-resume-missing')
+    requireEvidence(!launches.length && !events.length && !resumeCalls.length && !successes.length, 'server-restarted-native-launch')
+    return
   }
+  // AD emits moved_to_pending even on some failures. Require the CSCB
+  // post-return success for the sole call. Trail timestamps round down to ms.
+  const move = events[0], call = resumeCalls[0], success = successes[0]
+  requireEvidence(events.length === 1 && move.event === 'ad.resume.moved_to_pending' && move.source === 'ad_resume'
+    && move.session_id === before.session_id && ['ended', 'missing'].includes(move.prior_state)
+    && resumeCalls.length === 1 && successes.length === 1 && since <= call && call < Date.parse(move.ts) + 1
+    && Date.parse(move.ts) <= success && success <= takeAt, 'native-relaunch-missing')
+  requireEvidence(launches.length === 1 && launches[0].instance === after.instance_id && launches[0].resume === true
+    && launches[0].session === before.session_id && launches[0].at >= Math.floor(call) && launches[0].at <= takeAt,
+    'transition-resume-missing')
 }
 
 /** Reviewed assertion/exception literals only. New reasons need review here. */
@@ -479,6 +517,9 @@ export const BOT_EVIDENCE_FAILURE_REASONS = [
   'ad-not-ready',
   'ad-not-waiting',
   'ad-observation-failed',
+  'ad-readiness-resume-goal',
+  'ad-readiness-unknown',
+  'ad-readiness-version-unqualified',
   'ad-row-binding-invalid',
   'ad-trail-missing',
   'agent-switch-not-fresh',
@@ -503,6 +544,7 @@ export const BOT_EVIDENCE_FAILURE_REASONS = [
   'delivery-mode-destination-invalid',
   'delivery-mode-order-invalid',
   'delivery-mode-population-invalid',
+  'download-request-log-missing',
   'downloaded-content-missing',
   'duplicate-or-uncertain-send',
   'durable-receipt-missing-or-duplicate',
@@ -517,6 +559,7 @@ export const BOT_EVIDENCE_FAILURE_REASONS = [
   'history-content-missing',
   'history-request-missing',
   'image-required',
+  'instruction-baseline-unverified',
   'instruction-edit-conversation-missing',
   'instruction-edit-source-missing',
   'instruction-resumed-conversation-missing',
@@ -611,6 +654,8 @@ export const BOT_EVIDENCE_FAILURE_REASONS = [
   'stale-tool-prompt:set_channel_delivery',
   'stale-tool-prompt:unknown',
   'state-not-private',
+  'stop-start-bots-not-stopped',
+  'stop-start-server-missing',
   'switch-automatic-restart-enabled',
   'switch-input-already-dispatched',
   'switch-old-life-not-ended',

@@ -2,7 +2,7 @@
 import { expect, test } from 'bun:test'
 import { ErrorCode, LogLevel, WebClient } from '@slack/web-api'
 import { spawnSync } from 'node:child_process'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { checkedReplyFiles, parseControl, startSlackStub } from './integration/fixtures/slack-stub-server.ts'
@@ -13,7 +13,7 @@ import { runInFakeHome } from './test-helpers/fake-home-subprocess.ts'
 import { verifyOutputPopulation } from './integration/fixtures/codex-bot-records.ts'
 
 const path = `/cscb-fixture/${'a'.repeat(32)}/fixture.txt`
-const file = { id: 'F78ATTACHMENT', name: 'fixture.txt', mimetype: 'text/plain', size: Buffer.byteLength(FILE_BYTES), url_private_download: `https://files.slack.com${path}` }
+const file = { id: 'F78ATTACHMENT', name: 'fixture.txt', mimetype: 'text/plain' as const, size: Buffer.byteLength(FILE_BYTES), url_private_download: `https://files.slack.com${path}` }
 const body = { replies: { C0CODEX78: { '1.000001': { message: { ts: '1.000001', user: 'U0HUMAN78', files: [file] } } } } }
 function refused(fn: () => unknown) {
   let error: unknown
@@ -33,6 +33,8 @@ test('configured replies accept only contained synthetic file metadata, retainin
     { url_private_download: token }, { url_private_download: undefined },
     { authorization: token }, { name: '../fixture.txt' }, { id: token }, { size: -1 }, { size: 1048577 }, { mimetype: 'application/json' },
   ]) refused(() => checkedReplyFiles([{ ...file, ...update }]))
+  refused(() => parseControl({ file_evidence: true, history: { messages: [{ channel: 'C0CODEX78',
+    message: { ts: '1.000001', files: [{ ...file, url_private_download: 'https://other.invalid' + path }] } }] } }))
   refused(() => parseControl({ file_evidence: token }))
   assertNoLeak(parseControl(body))
 })
@@ -78,9 +80,33 @@ test.each(['ok', 'invalid_auth'] as const)('filesUploadV2 checks the SDK multipa
   } finally { rmSync(root, { recursive: true, force: true }) }
 })
 
-test.each([false, true])('upload records opt-in digests, opt-in=%s', async enabled => {
+test.each(['legacy', 'digests', 'history'])('upload and exact attachment lookup, mode=%s', async mode => {
+  const enabled = mode !== 'legacy'
   const root = mkdtempSync(join(tmpdir(), 'cscb-upload-')), record = join(root, 'record.jsonl')
-  const stub = startSlackStub({ recordPath: record, control: { ...body, file_evidence: enabled, default: { auth: 'ok' } } as any })
+  const prior = { ts: '0.999999', text: 'earlier' }
+  let control = parseControl({ ...body, file_evidence: enabled, default: { auth: 'ok' } })
+  if (mode === 'history') {
+    try {
+      mkdirSync(join(root, 'real-slack-stub')); mkdirSync(join(root, 'files'))
+      const config = join(root, 'real-slack-stub/control.json')
+      writeFileSync(config, JSON.stringify({ default: { auth: 'ok' }, file_evidence: true,
+        history: { messages: [{ channel: 'C0CODEX78', message: prior }] } }))
+      writeFileSync(join(root, 'files/manifest.json'), JSON.stringify({ path, byte_count: file.size }))
+      const source = readFileSync(join(import.meta.dir, 'integration/lib/codex-bot-scenario.sh'), 'utf8')
+      const download = source.match(/^bot_download\(\) \{[\s\S]*?^\}/m)![0]
+      const child = spawnSync('bash', ['-c', `set -euo pipefail
+${download}
+BOT_DIR="$HOME"; SCENARIO_ROOT="$HOME"; BOT_FILES_READY=1; BOT_CHANNEL=C0CODEX78
+scenario_ts() { echo 1.000001; }
+bot_file_turn() { [[ "$1" == files && "$4" == 1.000001 ]]; }
+bot_download
+`], { env: hostSafeChildEnv(root, { tools: ['bash', 'jq', 'mv'] }), encoding: 'utf8', timeout: 3000 })
+      assertNoLeak({ stdout: child.stdout, stderr: child.stderr, error: child.error, files: writtenFile(root) })
+      expect(child.status).toBe(0)
+      control = parseControl(JSON.parse(readFileSync(config, 'utf8')))
+    } catch (error) { rmSync(root, { recursive: true, force: true }); throw error }
+  }
+  const stub = startSlackStub({ recordPath: record, control })
   const token = fakeToken(BOT_TOKEN_PREFIX, 'files')
   const api = async (method: string, fields: Record<string, string>) => {
     const response = await fetch(stub.apiUrl + method, { method: 'POST', headers: { authorization: `Bearer ${token}` }, body: new URLSearchParams(fields) })
@@ -88,7 +114,14 @@ test.each([false, true])('upload records opt-in digests, opt-in=%s', async enabl
   }
   try {
     const reply = await api('conversations.replies', { channel: 'C0CODEX78', ts: '1.000001' })
-    expect(reply.messages[0].files).toEqual([file])
+    if (mode === 'history') {
+      const expected = { ts: '1.000001', user: 'U0HUMAN78', files: [{ ...file, name: 'codex-bot-fixture.txt' }] }
+      expect(control.replies?.C0CODEX78?.['1.000001']).toEqual({ message: expected })
+      expect(reply.messages).toEqual([expected])
+      for (const [channel, ts] of [['C0PEER78', '1.000001'], ['C0CODEX78', '1.000002']])
+        expect((await api('conversations.replies', { channel, ts })).messages).toEqual([])
+      expect((await api('conversations.replies', { channel: 'C0CODEX78', ts: prior.ts })).messages).toEqual([prior])
+    } else expect(reply.messages[0].files).toEqual([file])
     const post = await api('chat.postMessage', { channel: 'C0CODEX78', text: 'own-post' })
     await api('chat.update', { channel: 'C0CODEX78', ts: post.ts, text: 'own-edit' })
     const edited = readFileSync(record, 'utf8').trim().split('\n').map(s => JSON.parse(s)).find(r => r.method === 'chat.update')
@@ -99,7 +132,8 @@ test.each([false, true])('upload records opt-in digests, opt-in=%s', async enabl
       const form = new FormData(); form.set('file', new Blob([FILE_BYTES]), 'fixture.txt')
       const uploaded = await fetch(start.upload_url, { method: 'POST', body: multipart ? form : FILE_BYTES })
       expect(uploaded.status).toBe(200)
-      const complete = await api('files.completeUploadExternal', { channel_id: 'C0CODEX78', thread_ts: '1.000001', files: JSON.stringify([{ id: start.file_id, title: 'fixture.txt' }]) })
+      const uploadThread = mode === 'history' ? '1.000002' : '1.000001'
+      const complete = await api('files.completeUploadExternal', { channel_id: 'C0CODEX78', thread_ts: uploadThread, files: JSON.stringify([{ id: start.file_id, title: 'fixture.txt' }]) })
       assertNoLeak(complete)
       expect(complete.ok).toBe(true)
       const rows = readFileSync(record, 'utf8').trim().split('\n').map(s => JSON.parse(s))
@@ -109,7 +143,7 @@ test.each([false, true])('upload records opt-in digests, opt-in=%s', async enabl
       if (enabled) {
         expect(upload.byte_count).toBe(Buffer.byteLength(FILE_BYTES)); expect(upload.sha256).toBe(digest(FILE_BYTES))
         expect(completed.file_ids).toEqual([start.file_id])
-        expect(completed.channel).toBe('C0CODEX78'); expect(completed.thread_ts).toBe('1.000001')
+        expect(completed.channel).toBe('C0CODEX78'); expect(completed.thread_ts).toBe(uploadThread)
       } else {
         expect(upload.byte_count).toBeUndefined(); expect(upload.sha256).toBeUndefined(); expect(completed.file_ids).toBeUndefined()
         expect(completed.channel).toBeUndefined()

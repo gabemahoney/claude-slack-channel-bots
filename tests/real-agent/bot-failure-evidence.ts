@@ -1,7 +1,7 @@
 /** Test 78 failure snapshots and slow-turn diagnostics. Importing performs no I/O or native calls. */
 import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readSync, readdirSync, realpathSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join, relative, resolve } from 'node:path'
-import { BOT_LEGS, BOT_SLACK_TOOLS, botAssertionState, recentReasons } from '../integration/fixtures/codex-bot-records.ts'
+import { BOT_LEGS, BOT_SLACK_TOOLS, botAssertionState, botSelector, botReadinessReason, recentReasons } from '../integration/fixtures/codex-bot-records.ts'
 import { readCodexCapture } from './codex-guards.ts'
 import { projectCodexRollout } from './codex-evidence.ts'
 import { debugLogRedactor } from './real-debug-log.ts'
@@ -234,9 +234,16 @@ export async function captureBotFailureEvidence(options: {
     const structured = (value: any): any => typeof value === 'string' ? redact(value)
       : Array.isArray(value) ? value.map(structured)
       : value && typeof value === 'object' ? Object.fromEntries(Object.entries(value).map(([key, item]) =>
-        [redact(key), /token|secret|password|credential|authorization|cookie/i.test(key) ? '[credential field withheld]' : structured(item)]))
+        [redact(key), /token|secret|password|credential|authorization|cookie/i.test(key) ? '[credential field withheld]'
+          : key === 'readiness_unavailable' ? botReadinessReason(item)
+          : key === 'launches' && Array.isArray(item) ? structured(item.map(botSelector)) : structured(item)]))
       : value
-    if (name.endsWith('.json') && text !== WITHHELD && text !== '[credential material withheld]\n') {
+    if (name === 'codex-bot/launches.jsonl' && text !== WITHHELD) {
+      try {
+        if (!text.endsWith('\n')) throw new Error()
+        text = text.slice(0, -1).split('\n').map(line => JSON.stringify(structured(botSelector(JSON.parse(line)))) + '\n').join('')
+      } catch { text = WITHHELD; incomplete = true }
+    } else if (name.endsWith('.json') && text !== WITHHELD && text !== '[credential material withheld]\n') {
       try { text = JSON.stringify(structured(JSON.parse(text))) + (text.endsWith('\n') ? '\n' : '') }
       catch { text = WITHHELD; incomplete = true }
     } else text = redact(text)

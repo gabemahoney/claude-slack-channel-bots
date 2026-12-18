@@ -13,7 +13,18 @@ BOT_FILES_READY=0
 BOT_FAILED_LEG=
 BOT_POLL_SEQUENCE=0
 BOT_POLL_ID=
-bot_assert() { BOT_DIAGNOSTIC_LEG="${BOT_CURRENT_LEG:-exit}" BOT_DIAGNOSTIC_POLL="${BOT_POLL_ID:-}" bun "${BOT_ASSERT}" "$@"; }
+bot_assert() {
+    if [[ "$1" == transition ]]; then
+        # Use the same prefix as the byte/digest check. Keep raw argv out of
+        # the retained bot directory and pass only a private path to Bun.
+        local from calls
+        from="$(jq -er '.shimLines | numbers' "${BOT_DIR}/$2" 2>/dev/null)" || return 1
+        calls="$(mktemp "${SCENARIO_ROOT}/bot-resumes.XXXXXX")" || return 1
+        cscb_ad_calls_between "${from}" - resume > "${calls}" 2>/dev/null || return 1
+        set -- "$@" "${calls}"
+    fi
+    BOT_DIAGNOSTIC_LEG="${BOT_CURRENT_LEG:-exit}" BOT_DIAGNOSTIC_POLL="${BOT_POLL_ID:-}" bun "${BOT_ASSERT}" "$@"
+}
 # Retries share one ID. Sibling subshells can start with the same counter.
 bot_poll() {
     BOT_POLL_SEQUENCE=$((BOT_POLL_SEQUENCE + 1))
@@ -178,11 +189,24 @@ bot_leg() {
     set +e
     # CI uses the first line beginning FAIL:. Keep speculative diagnostics
     # visible but reserve that prefix for the leg verdict and its own reason.
-    ( trap - EXIT; set -e; BOT_CURRENT_LEG="${name}"; "$@" ) 2> >(sed -u 's/^FAIL:/recorded:/' >&2)
+    (
+        trap - EXIT; set -e; BOT_CURRENT_LEG="${name}"
+        # The edit can leave disk, expectations and the running session on
+        # different signatures. Never use a failed probe as the next baseline.
+        case "${name}" in
+            instructions-agent|restart-*|mcp-recovery|switch-*)
+                if [[ "${BOT_INSTRUCTIONS_BLOCKED:-0}" == 1 ]]; then
+                    bot_assert instruction-blocked
+                    exit 1
+                fi ;;
+        esac
+        "$@"
+    ) 2> >(sed -u 's/^FAIL:/recorded:/' >&2)
     rc=$?
     set -e
     if (( rc != 0 )); then
         BOT_FAILED_LEG="${name}"
+        case "${name}" in instructions-own|instructions-agent) BOT_INSTRUCTIONS_BLOCKED=1 ;; esac
         ( trap - EXIT; bot_drain_failure "${name}" ) 2> >(sed -u 's/^FAIL:/recorded:/' >&2) || :
         bot_retain_evidence "${name}" "${started}" "${EPOCHREALTIME/./}" || printf 'recorded: codex-bot failure evidence unavailable\n' >&2
     else
@@ -338,8 +362,10 @@ bot_download() {
     ts="$(scenario_ts)"
     path="$(jq -r .path "${BOT_DIR}/files/manifest.json")"
     control="${SCENARIO_ROOT}/real-slack-stub/control.json"
-    jq --arg ts "${ts}" --arg url "https://files.slack.com${path}" --slurpfile m "${BOT_DIR}/files/manifest.json" \
-        '.replies.C0CODEX78[$ts]={message:{ts:$ts,user:"U0HUMAN78",files:[{id:"F78ATTACHMENT",name:"codex-bot-fixture.txt",mimetype:"text/plain",size:$m[0].byte_count,url_private_download:$url}]}}' \
+    jq --arg ts "${ts}" --arg channel "${BOT_CHANNEL}" --arg url "https://files.slack.com${path}" --slurpfile m "${BOT_DIR}/files/manifest.json" \
+        '{ts:$ts,user:"U0HUMAN78",files:[{id:"F78ATTACHMENT",name:"codex-bot-fixture.txt",mimetype:"text/plain",size:$m[0].byte_count,url_private_download:$url}]} as $attachment
+         | .replies[$channel][$ts]={message:$attachment}
+         | .history.messages += [{channel:$channel,message:$attachment}]' \
         "${control}" > "${BOT_DIR}/control.next"
     mv "${BOT_DIR}/control.next" "${control}"
     bot_file_turn files "Use download_attachment on message ${ts} in this channel. Then reply with exactly FILES78-DONE and nothing else" FILES78-DONE "${ts}"
@@ -409,11 +435,22 @@ bot_instruction() {
         start_server --live
         bot_wait ready
     fi
-    if [[ "${kind}" == agent ]]; then prompt='Please give the agent-file signature.'; fi
+    if [[ "${kind}" == agent ]]; then
+        # The own leg restored the reviewed setting. Only a server start
+        # makes it effective. Bind this restart to the original Agent turn.
+        bot_assert transition-mark before-instruction-server.json
+        stop_server
+        start_server --live
+        bot_wait ready
+        prompt='Please give the agent-file signature.'
+    fi
     bot_push codex78 "${BOT_CHANNEL}" "${prompt}"
     bot_wait instruction "${BOT_TS}" "${kind}"
     if [[ "${kind}" == own ]]; then bot_assert fresh-row before-instructions.json "${BOT_TS}"; fi
-    if [[ "${kind}" == agent ]]; then bot_instruction_edits; fi
+    if [[ "${kind}" == agent ]]; then
+        bot_assert transition before-instruction-server.json "${BOT_TS}" server
+        bot_instruction_edits
+    fi
 }
 bot_instruction_edits() {
     trap 'status=$?; trap - EXIT; bot_restore_resume || status=1; exit "${status}"' EXIT
@@ -461,6 +498,23 @@ bot_disable_restart() {
 bot_seed_conversation() {
     bot_turn 'Remember MEMORY78-COPPER-ORBIT as a conversation-only fact. Reply with exactly STORED78 and nothing else' STORED78
 }
+# Check the same private server after teardown, without starting a replacement.
+# Only the presence flag crosses into retained diagnostics.
+bot_stopped() {
+    require_ci_image bot_stopped
+    require_scenario_home bot_stopped
+    _scenario_tmux_check bot_stopped
+    local pid ticks socket identity sessions present=false empty=false
+    IFS=$'\t' read -r pid ticks socket < "${SCENARIO_ROOT}/harness-tmux"
+    if [[ "${pid}" =~ ^[1-9][0-9]*$ && "${socket}" == "${TMUX_TMPDIR}"/* && -S "${socket}" ]] &&
+        [[ "$(_scenario_proc_starttime "${pid}")" == "${ticks}" ]] &&
+        identity="$(_scenario_tmux display-message -p '#{pid} #{socket_path}')" &&
+        [[ "${identity}" == "${pid} ${socket}" ]]; then
+        present=true
+        if sessions="$(_scenario_tmux list-sessions -F '#{session_id}')" && [[ -z "${sessions}" ]]; then empty=true; fi
+    fi
+    bot_assert stopped "${present}" "${empty}"
+}
 bot_restart() {
     local kind="$1" since
     bot_seed_conversation
@@ -475,7 +529,13 @@ bot_restart() {
             bot_assert recovery-restarted
             ;;
         clean) bot_clean_restart > "${BOT_DIR}/clean.out" 2>&1 ;;
-        stop-start) stop_server --stop-bots; bot_disable_restart; start_server --live ;;
+        stop-start)
+            _scenario_harness_tmux --private
+            stop_server --stop-bots
+            bot_disable_restart
+            bot_stopped
+            start_server --live
+            ;;
         death)
             jq -e '.session_restart_delay == 0' "${SLACK_STATE_DIR}/config.json" > /dev/null
             real_kill_and_reconcile codex78
