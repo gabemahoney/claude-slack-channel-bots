@@ -492,6 +492,21 @@ export function hostSafeChildEnv(home: string, options: HostSafeChildEnvOptions 
 // The bun test preload guard: its redirect and its check
 // ---------------------------------------------------------------------------
 
+/** Kept separate from src/ so the preload loads no application modules. */
+export const TEST_BUN_MINIMUM = '1.4.1'
+
+/** The test-runtime prerequisite; no filesystem or environment access. */
+export function bunTestFloorRefusal(version: string): string | null {
+  try {
+    if (/^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$(?![\s\S])/.test(version)
+      && typeof Bun.semver?.satisfies === 'function'
+      && Bun.semver.satisfies(version, `>=${TEST_BUN_MINIMUM}`)) return null
+  } catch {
+    // An unavailable or rejecting comparator cannot admit an unknown runtime.
+  }
+  return `bun test: refusing to start: requires Bun >=${TEST_BUN_MINIMUM}; running ${JSON.stringify(version)}. Install a supported Bun; see tests/README.md "Running the unit suite".`
+}
+
 /** The variables the preload guard sets or unsets, and nothing else. */
 export const PRELOAD_ENV_NAMES = Object.freeze(['HOME', 'PATH', 'TMUX', 'TMUX_PANE', 'TMUX_TMPDIR', 'SLACK_STATE_DIR', 'CLAUDE_CONFIG_DIR', 'XDG_CONFIG_HOME'] as const)
 

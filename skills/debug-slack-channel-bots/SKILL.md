@@ -315,6 +315,11 @@ was started with, which may differ from your shell's. Releases up to 0.14.0
 kept it in `~/.claude/channels/slack`, and 0.15.0 in `~/.config/cscb`; see
 [The state directory's location and its move at start](#the-state-directorys-location-and-its-move-at-start).
 
+**Message text.** `server.log` and its rotated copies hold message text
+regardless of `message_archive_db`, including events that were not delivered.
+Protect these files; see [Message text and privacy](../../docs/server-settings.md#message-text-and-privacy)
+for the exact scope and excerpt sizes.
+
 ```sh
 STATE="${SLACK_STATE_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/claude-slack-channel-bots}"
 ls -l "$STATE"/server.log*
@@ -8378,9 +8383,15 @@ A failed write logs
 `[slack] template refresh: refreshing the agent-director template '<name>' failed (<detail>); its memory-read rules stay as last installed until the config directories change again or the server restarts`.
 Both refreshes are attempted even if one fails; either failure is non-fatal.
 The lines name the affected Template, and one success does not mean the pair
-succeeded. The change is still applied and later apply steps run; no persona
-is disturbed, but one using a new directory may need memory-read permission
-if its Template's write failed. There is no pair rollback. Nothing retries the rewrite: a later confirmed change that alters the
+succeeded.
+
+The change is still applied and later apply steps run; no persona
+is disturbed. Fresh or reuse launches still save their own persona's
+memory-read allowance in their launch arguments. If a Template's write fails,
+reads of other personas' memory in newly added config directories may need
+permission because that Template keeps its previous shared rules.
+
+There is no pair rollback. Nothing retries the rewrite: a later confirmed change that alters the
 set of directories again, or a server restart, rewrites the rules. If the
 failure repeats, check that agent-director is reachable (see
 [Listing instances](#listing-instances)).
@@ -9050,6 +9061,7 @@ Fatal classes you may see:
 - `ad-below-agent-delivery-floor` — a client-admitted binary, such as 0.18.8, is below the required 0.19.0 Agent Delivery floor. One fatal startup/runtime entry names the joint install; no Bot Launch at start. See [`ad-below-agent-delivery-floor`](#ad-below-agent-delivery-floor).
 - `ad-below-phase1-floor` — the released client admitted the unsupported development placeholder `0.0.0-dev`, which CSCB's numeric floor refuses (older/malformed resolved values are defensive injected/stale-client cases); the line appends no skill block. See [`ad-below-phase1-floor`](#ad-below-phase1-floor).
 - `ad-system-install-unreachable` — agent-director was discovered but the probe could not execute it (e.g. permission bits, broken symlink, runtime crash). The log line surfaces AD's supplied `err.reason` value verbatim (one of `not-executable`, `not-a-regular-file`, `probe-timeout`, `probe-nonzero-exit`, `probe-killed-by-signal`, `unparseable-version`, `spawn-failed`, `other`), says to diagnose with the install-cscb skill, names the docs/migration.md section "Switching over to agent-director Phase 1" and appends the manual-skill-install instructions block.
+- `cscb-bun-version-too-old` — the running Bun is below CSCB's supported minimum or its version cannot be verified. Server start stops before constructing an agent-director client or connecting to Slack. Install Bun >=1.4.1 and retry the start.
 - `ad-bun-version-too-old` — agent-director needs Bun `>= 1.0.21`. Upgrade Bun.
 - `ad-client-construct` — `Client.create()` failed with an error other than the `ad-system-install-*` ones; the line gives its detail. Check the install with the `install-cscb` skill, then retry.
 - `ad-shim-missing-get-permission` — the installed `agent-director` TS shim's `Client` does not expose `getPermission`. The npm-published package is out of sync with the system-installed binary. Check the agent-director npm package installed with CSCB; see the docs/migration.md section "Switching over to agent-director Phase 1".
@@ -9120,15 +9132,16 @@ The start launches no Bot, or a runtime re-check stops the server nonzero. Follo
 
 ### Symptom: Installation fails or launches stay pending
 
-Install Bun before installing CSCB: its install and start scripts require
-Bun, including when the package is installed through npm. An npm install
+Install Bun >=1.4.1 before installing CSCB, as required by
+[Prerequisites](../../README.md#prerequisites): its install and start scripts
+need Bun even when the package is installed through npm. An npm install
 without Bun fails during postinstall.
 
 If a global Bun install created no skeleton configuration, have the operator follow this recovery in their terminal.
 
-On bun ≥ 1.1, run `bun pm -g untrusted` and run `bun pm -g trust claude-slack-channel-bots` only if it lists the package. Trust is optional; the files on disk are the only pass criterion.
+Run `bun pm -g untrusted` and run `bun pm -g trust claude-slack-channel-bots` only if it lists the package. Trust is optional; the files on disk are the only pass criterion.
 
-The `0 scripts ran … already trusted` exit 1 is harmless and never a rollback trigger. On bun 1.0.x, both subcommands report `unknown command`; skip them.
+The `0 scripts ran … already trusted` exit 1 is harmless and never a rollback trigger.
 
 If `config.json` or `~/.claude/slack-mcp.json` is missing, run:
 

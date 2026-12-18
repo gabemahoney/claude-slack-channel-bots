@@ -4161,8 +4161,8 @@ export async function reconnectMcpWithCause(
           return answer
         }, { client }),
         resume: () => {
-          // AD's observed end releases the old lease. Reacquire it before
-          // resume and use the existing tracked launch/outage boundary.
+          // The current covered run keeps its lease across its pause's end.
+          // Preserve the free-owner fallback and the tracked launch/outage boundary.
           if (life?.owner(key) === 'free') release = life.acquire(key, 'reconnect')
           if (life && !release) throw new Error('Covered reconnect lost lifecycle ownership')
           return launchCallWithWindow(appliedPersonaForResume(key), row.cwd, 'resume', client => callWithBusySendTiming(key, () => client.resume(buildCurrentResumeParams(key)), 'resume'))

@@ -4,7 +4,7 @@
 
 | Kind | Where | Run by |
 |---|---|---|
-| Unit suite | `tests/*.test.ts`, `tests/integration/session-leader.test.ts` | `bun test`, on a dev box |
+| Unit suite | `tests/*.test.ts`, `tests/integration/*.test.ts` | `bun test`, on a dev box |
 | Docker integration suite | `tests/integration/test-*.sh`, `tests/runner.sh`, `tests/ci-durations.tsv`, `docker/` | `/ci`: the host runner `scripts/ci-run.ts` builds the run's own test image (a run-private tag, pinned by its image ID) and runs the scripts in up to 6 shard containers from it |
 | Real-agent heavy leg | `tests/real-agent/`, `scripts/real-agent-matrix.ts` | Explicit local Docker matrix run; separate from `/ci` |
 | Live acceptance plan | `testplans/live-acceptance.md` | an operator, by hand, on a test host and test Slack workspace; or `/ci-live` (`ci-live/`), in a throwaway container against the test workspace |
@@ -14,7 +14,7 @@ to run each kind safely and how the integration suite is laid out.
 
 ## Pinned AD release and uncertain-input coverage
 
-The base `cscb-ci-base:v16` pins AD runtime and client `0.21.1` independently
+The base `cscb-ci-base:v17` pins Bun `1.4.4` and AD runtime and client `0.21.1` independently
 of the retained Phase 1 floor `0.12.0` and additional Agent Delivery serving
 floor (see [the floor reference](../docs/agent-director.md#delivery-and-reconnect-compatibility)). Runtime provenance is release commit
 `d5a8038014ac47afd793526b777edb58aa050330`, verified binary/admin/installer
@@ -22,8 +22,8 @@ hashes and the npm client's separate tarball hash/integrity. The legacy
 `0.17.0` fixture fetches and verifies its own installer. See [the base records](../docker/README.md#what-the-base-holds)
 and [pinned-release failure codes/recovery](../docker/README.md#pinned-agent-director-release-check).
 Every `/ci` admission and prepare recheck FAILs lookup, pin, digest or cached
-base drift without an offline path or override; candidate uses the same v16
-base. The next coordinated base bump is v16 to v17.
+base drift without an offline path or override; candidate uses the same v17
+base. The next coordinated base bump is v17 to v18.
 
 Epic 3's logical qualification runtime/client is the frozen AD RC satisfying
 the Agent Delivery floor, through `/ci --ad-candidate-dist`, while the
@@ -115,6 +115,10 @@ TLA certification, install-error fallback proof, or guarantee that every
 public mirror is healthy or the production budgets fit every package set.
 
 ## Running the unit suite
+
+Use Bun >=1.4.1 (tested on 1.4.4), jq 1.6 or 1.7.x, and Bash 5.1 or 5.2 (jammy and noble). These jq and Bash versions are development/test expectations. The native-jq cases in `fmk-source-audit.test.ts` select expectations for jq 1.6 or 1.7.x and fail with the prerequisite when jq is missing or another version is found.
+
+After checking the launch HOME, the host-safety preload refuses Bun below 1.4.1 with one stderr message and exit 78, before any test file loads.
 
 Run `bun test` with a scratch HOME and state directory, and with the token
 environment variables, `CSCB_PERSONA` and `CLAUDE_CONFIG_DIR` unset, so nothing
@@ -739,6 +743,8 @@ tests/
                                    # without the image marker /etc/cscb-ci-image and loads the package and the step reader only after that check
     .shellcheckrc                  # lets shellcheck follow `source lib/scenario.sh` without -x
     bunfig.toml                    # loads the host-safety preload guard for a bun test started here
+    failure-evidence.test.ts       # host-safe cleanup-trap evidence controls, not run by runner.sh
+    harness-observations.test.ts   # host-safe extracted harness controls, not run by runner.sh
     session-leader.test.ts         # bun test, not run by runner.sh
   ci-durations.tsv                 # the duration table: each script's expected seconds, by number form; balances the shards and sets their limits
                                    # (see The duration table)
@@ -2008,7 +2014,7 @@ Only the CI-image marker is substituted in the isolated child; receipt audits,
 production parsers, CLI logic and stdout/stderr remain real. These host cases
 need no container, installed package, native agent or model call.
 
-Run these controls only in the marked `cscb-ci-base:v16` image or a CI test
+Run these controls only in the marked `cscb-ci-base:v17` image or a CI test
 image derived from it (see
 `docker/README.md`), which supplies Bun, Python 3, Bash and jq. Set
 `AI_CONTROLS_PACKAGE` to the absolute `package/` directory extracted from a
@@ -2025,7 +2031,7 @@ docker run --rm --network none --memory 512m --cpus 1 --pids-limit 128 \
   --mount type=bind,src="$PWD/tests",dst=/tests,readonly \
   --mount type=bind,src="$AI_CONTROLS_PACKAGE",dst=/control/package,readonly \
   --mount type=bind,src="$PWD/node_modules",dst=/control/node_modules,readonly \
-  --entrypoint /usr/local/bin/bun cscb-ci-base:v16 \
+  --entrypoint /usr/local/bin/bun cscb-ci-base:v17 \
   /tests/real-agent/ai-readback-controls.ts
 ```
 
@@ -3122,7 +3128,7 @@ root, with the existing base image available (no pull/build):
     --mount "type=bind,src=$PWD/tests/runner.sh,dst=/source/runner.sh,readonly" \
     --mount "type=bind,src=$PWD/tests/runner-keep-going-controls.py,dst=/controls.py,readonly" \
     --mount "type=bind,src=$CI_CONTROL_LOCK,dst=/run/cscb-ci-performance.lock,readonly" \
-    --entrypoint /usr/bin/python3 cscb-ci-base:v16 /controls.py
+    --entrypoint /usr/bin/python3 cscb-ci-base:v17 /controls.py
 )
 ```
 
@@ -3534,7 +3540,8 @@ a leak-check line naming the scenario exit status, releases the closing capture
 to stderr, then releases driver stdout/stderr to the runner log.
 
 A leak-check failure withholds both raw closing diagnostics and driver evidence;
-these scenarios also disable the generic server-log tail. The driver's exit
+these scenarios also set `SCENARIO_LOG_TAIL_LINES=0` to withhold generic failure
+evidence, leaving publication to their checked exit hook. The driver's exit
 handler captures diagnostics on assertion failure or timeout too; all temporary
 captures are removed with the scenario root by existing cleanup.
 
@@ -3769,8 +3776,63 @@ Sourcing it, in both modes:
   (a kill-server on every tmux socket under `SCENARIO_ROOT`, then SIGKILL for
   any of its tmux processes left; one still running fails the run) and runs
   the closing enforcement (see Closing assertions); then runs the `on_exit`
-  hooks, prints the tail of each `server.log` when the script failed, and
+  hooks, emits bounded masked failure evidence when the script failed unless
+  `SCENARIO_LOG_TAIL_LINES=0`, and
   removes the scratch root.
+
+Failure evidence. After exit and failure hooks, before deleting the root,
+`fixtures/failure-evidence.ts` writes delimited log blocks to the failing
+script's stderr unless `SCENARIO_LOG_TAIL_LINES=0`. Passing scripts add nothing;
+collection never changes the script's exit status.
+
+`SCENARIO_LOG_TAIL_LINES` defaults to 40: 0 withholds the generic collector,
+and any other value enables it without changing its byte/line bounds below.
+The number remains the tail length for Test 49's checked publish hook, which
+uses `tail -n`; it does not set a tail length for the generic collector.
+Displayed-state scenarios and Tests 74–77 use 0 and publish their own evidence
+through checked exit hooks.
+
+With stderr still connected to the runner, blocks stay in its existing
+`<script>.log` in `/ci` shard results; scheduler lanes copy that directory to
+`/out/runner/shard-1/` and print failed-script logs into the job's `run.log`.
+No scenario-root archive, new result file or ownership entry is created.
+
+When a scenario redirects stderr into a private capture, cleanup writes there
+instead, so generic collector blocks do not reach the runner log automatically.
+Its checked exit hook controls publication; a capture published before the
+collector runs does not include those later blocks and is deleted with the root.
+
+- Each distinct registered state directory shares a 4 MiB recent-byte read
+  allowance across `server.log` and numeric `server.log.1`, `.2`, … rotations,
+  current generation first, then rotations in ascending numeric order.
+  A partially selected file contributes its tail, with the boundary line
+  conservatively withheld even if the cut happens to fall on a line boundary.
+- The original `agent-director-shim.log` has its own 4 MiB allowance. The
+  current registered `SLACK_STATE_DIR` has first priority, then that shim,
+  then the other registered states in reverse registration order. Without
+  a registered current state, the newest registered state goes first.
+- All emitted blocks together are capped at 16 MiB per failed script,
+  including framing, indentation and markers. These windows cannot promise
+  arbitrarily old history, and the script cap can omit older states.
+- Only complete UTF-8 lines up to 64 KiB including their newline are emitted;
+  the redacted line is checked against the same bound. Oversized, invalid,
+  unterminated or cut boundary lines are withheld whole. Explicit truncation,
+  skip and incomplete markers report omitted bytes/generations, unsafe or
+  unavailable sources and collector failure.
+
+The collector reads only regular, single-link log files through no-follow
+directory/file descriptors beneath `SCENARIO_ROOT`; it reads no credentials
+or configuration files and exports no environment. The shared
+`tests/real-agent/real-debug-log.ts` masker withholds credential-header lines
+and masks token-shaped text, HTTP/WebSocket URLs and inherited secret-named
+environment values before output. Missing or unsafe sources never fall back
+to raw tails; startup/runtime stderr is suppressed and collector failure
+prints a fixed incomplete marker.
+
+This is diagnostic-only evidence, independent of the heavy runner's private
+evidence retention and native-debug metadata. Host-safe controls in
+`integration/failure-evidence.test.ts` exercise the actual cleanup trap with
+inert stop helpers and bounded child deadlines.
 
 fmk mode. Sourcing also:
 

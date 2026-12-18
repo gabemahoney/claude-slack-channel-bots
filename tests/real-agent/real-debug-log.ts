@@ -5,14 +5,46 @@ import { open, rename, writeFile, type FileHandle } from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
 
 const MAX_LINE_BYTES = 64 * 1024
+interface SensitiveSpan { start: number; end: number; replacement: string }
+
+/** Union original-line matches, so masking one value cannot expose another's tail. */
+function maskSensitiveSpans(line: string, spans: SensitiveSpan[]): string {
+  spans.sort((a, b) => a.start - b.start || b.end - a.end)
+  const merged: SensitiveSpan[] = []
+  for (const span of spans) {
+    const last = merged.at(-1)
+    if (last && span.start < last.end) {
+      if (span.end > last.end) { last.end = span.end; last.replacement = '[redacted]' }
+    } else merged.push(span)
+  }
+  const parts: string[] = []
+  let start = 0
+  for (const span of merged) {
+    parts.push(line.slice(start, span.start), span.replacement)
+    start = span.end
+  }
+  return parts.join('') + line.slice(start)
+}
+
 export function debugLogRedactor(env: Record<string, string | undefined>) {
   const secrets = [...new Set(Object.entries(env)
     .filter(([name, value]) => /KEY|TOKEN|SECRET|PASSWORD|AUTH|CREDENTIAL/i.test(name) && value)
     .flatMap(([, value]) => [value!, JSON.stringify(value).slice(1, -1)]))].sort((a, b) => b.length - a.length)
   return (line: string): string => {
     if (/authorization|x-api-key|cookie/i.test(line)) return '[credential header withheld]'
-    for (const secret of secrets) line = line.split(secret).join('[redacted]')
-    return line.replace(/(?:xox[a-z]-|xapp-|sk-ant-)[A-Za-z0-9_-]+/g, '[redacted]')
+    const spans: SensitiveSpan[] = []
+    for (const match of line.matchAll(/(?:xox[a-z]-|xapp-|sk-ant-)[A-Za-z0-9_-]+/g)) {
+      spans.push({ start: match.index!, end: match.index! + match[0].length, replacement: '[redacted]' })
+    }
+    for (const match of line.matchAll(/(?:https?|wss?):\/\/[^\s"'`<>]+/gi)) {
+      spans.push({ start: match.index!, end: match.index! + match[0].length, replacement: '[redacted URL]' })
+    }
+    for (const secret of secrets) {
+      for (let start = line.indexOf(secret); start >= 0; start = line.indexOf(secret, start + 1)) {
+        spans.push({ start, end: start + secret.length, replacement: '[redacted]' })
+      }
+    }
+    return maskSensitiveSpans(line, spans)
   }
 }
 

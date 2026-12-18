@@ -2,7 +2,8 @@
  * agent-director-startup.ts — startup gate for the agent-director
  * library dependency.
  *
- * Runs the boot sequence the contract requires before any other CSCB work:
+ * The server-only wrapper first refuses an unsupported Bun runtime. It then
+ * runs the agent-director boot sequence, after the server's state migration:
  *
  *   1. import { Client } from 'agent-director'   — covered at module load
  *      time; module-not-found surfaces as a top-level import error caught
@@ -104,6 +105,26 @@ import {
 // Constants
 // ---------------------------------------------------------------------------
 
+/** CSCB's supported Bun runtime, independent of agent-director's minimum. */
+export const CSCB_BUN_MINIMUM = '1.4.1'
+export const CSCB_BUN_VERSION_TOO_OLD = 'cscb-bun-version-too-old'
+
+/** Bun's comparator is permissive: admit only stable SemVer with valid metadata. */
+export function isSupportedBunVersion(version: string): boolean {
+  if (!/^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$(?![\s\S])/.test(version)) return false
+  try {
+    return typeof Bun.semver?.satisfies === 'function'
+      && Bun.semver.satisfies(version, `>=${CSCB_BUN_MINIMUM}`)
+  } catch {
+    return false
+  }
+}
+
+/** One startup diagnostic; the running version cannot add another log line. */
+export function cscbBunTooOldMessage(running: string): string {
+  return `CSCB requires Bun >=${CSCB_BUN_MINIMUM}; running ${JSON.stringify(running)}. Install Bun >=${CSCB_BUN_MINIMUM} (https://bun.sh) and retry.`
+}
+
 /** Where AD persists its store; tilde-expanded for the same-user stat probe. */
 const AD_STATE_DB_PATH = join(os.homedir(), '.config/agent-director', 'state.db')
 
@@ -198,6 +219,8 @@ function readAdDistSource(): string | Error {
 // ---------------------------------------------------------------------------
 
 export interface StartupGateDeps {
+  /** Running Bun version for the server-only admission check; defaults to Bun.version. */
+  bunVersion?: string
   /**
    * Async factory that resolves to a constructed Client. Production injects
    * `Client.create`; tests inject `makeStubCreateClient({...})` from
@@ -673,12 +696,19 @@ export async function runStartupGate(
  * `recordStartupError` call (the server-log line and the startup-errors entry).
  *
  * Tests should call `runStartupGate(...)` directly so they can inspect the
- * raw outcome without mocking `exit`.
+ * raw AD outcome without mocking `exit`; the Bun refusal belongs only to
+ * this server wrapper, before any client construction.
  */
 export async function runAgentDirectorStartupGate(
   deps?: Partial<StartupGateDeps>,
 ): Promise<{ client: unknown; adVersion: string }> {
   const d = mergeDeps(deps)
+  const bunVersion = d.bunVersion ?? Bun.version
+  if (!isSupportedBunVersion(bunVersion)) {
+    d.recordStartupError(CSCB_BUN_VERSION_TOO_OLD, cscbBunTooOldMessage(bunVersion))
+    d.exit(1)
+    return { client: null, adVersion: '' }
+  }
   const outcome = await runStartupGate(deps)
   if (!outcome.ok) {
     d.recordStartupError(outcome.classLabel, outcome.message)

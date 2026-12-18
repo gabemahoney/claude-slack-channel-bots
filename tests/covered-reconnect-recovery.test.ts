@@ -27,12 +27,231 @@ import { latchRowStateRead } from '../src/conflict-latch.ts'
 import { registerSession, unregisterSession } from '../src/registry.ts'
 import { makeEngineHarness, type EngineHarness } from './test-helpers/delivery-engine.ts'
 import { expectPendingOnlyWatch, makeRecoveryHarness, personaOf, personaRow, recordCallOrder, retryNow, retryWaitMs } from './test-helpers/recovery-harness.ts'
-import { cannedBusyResult, cannedDeliveryLookup, cannedSpawnResult, cannedStatusResult, errCallTimeout, errCwdNotFound, errInstanceIdCollision, errInvalidFlags, errJsonlMissing, errJsonlNeverWritten, errNoSessionId, errSpawnNotPausableExitUncertain, errTmuxSessionConflict, errTmuxSessionCreate } from './test-helpers/agent-director-stub.ts'
+import { cannedBusyResult, cannedDeliveryLookup, cannedSpawnResult, cannedStatusResult, errCallTimeout, errCwdNotFound, errInstanceIdCollision, errInvalidFlags, errJsonlMissing, errJsonlNeverWritten, errNoSessionId, errSpawnNotPausable, errSpawnNotPausableExitUncertain, errTmuxSessionConflict, errTmuxSessionCreate } from './test-helpers/agent-director-stub.ts'
 import { PRE_AGENT_DELIVERY_AD_VERSION, COVERED_AD_VERSION } from './test-helpers/agent-director-versions.ts'
 import { makeTransport, makeSessionServer } from './test-helpers/persona-routing-harness.ts'
 import { assertNoLeak, writtenFile } from './test-helpers/credentials.ts'
 import { heldStep, holdFirstSync } from './test-helpers/durable-io.ts'
 import { makeCoveredAdSim, type CoveredAdSim } from './test-helpers/covered-ad-sim.ts'
+import { createPersonaBringUpController } from '../src/persona-bringup-controller.ts'
+import { checkLaunchConfigDir, readPersonaOwnRow } from '../src/session-manager.ts'
+import { PersonaSlackTokens } from '../src/persona-credentials.ts'
+import { makeConnectionHarness } from './test-helpers/persona-connection-harness.ts'
+import { makeDeferredWebApiCall } from './test-helpers/slack-stub.ts'
+import { APP_TOKEN_PREFIX, BOT_TOKEN_PREFIX, fakeToken, writeCredentialsFile } from './test-helpers/credentials.ts'
+import { injectedInput } from './test-helpers/delivery-queue.ts'
+import { dirname, relative } from 'node:path'
+
+describe('b.k9t covered reconnect keeps its current lease', () => {
+  // All controlled AD/Slack waits are microtask-only and finite. The normal
+  // Bun case timeout also bounds the harness's real scratch-journal I/O.
+  async function step<T>(work: Promise<T>, stage: string): Promise<T> {
+    let result: { value: T } | { error: unknown } | undefined
+    work.then(value => { result = { value } }, error => { result = { error } })
+    for (let turn = 0; turn < 30_000 && !result; turn++) await Promise.resolve()
+    if (!result) throw new Error(`b.k9t controlled step did not settle: ${stage}`)
+    if ('error' in result) throw result.error
+    return result.value
+  }
+
+  const windows = ['completed pause', 'pause in flight', 'pause_in_progress', 'pause_uncertain', 'exit_uncertain', 'genuine end during pause'] as const
+  const cases = windows.flatMap(window => (window === 'genuine end during pause' ? ['ended'] as const : ['ended', 'missing'] as const)
+    .map(endedState => ({ window, endedState })))
+  test.each(cases)('$window: confirmed credentials change resumes once despite $endedState and a queued engine tick', async ({ window, endedState }) => {
+    const holdPause = window === 'pause in flight' || window === 'genuine end during pause'
+    const refusal = window === 'pause_in_progress' || window === 'pause_uncertain' || window === 'exit_uncertain' ? window : undefined
+    const h = makeRecoveryHarness({ personas: [{}], harnessNow: true })
+    const key = h.keys[0]!, persona = personaOf(h, key)
+    const root = dirname(h.home)
+    const conn = makeConnectionHarness([persona], root, { files: true })
+    const postPause = heldStep(), postPauseEntered = heldStep(), resume = heldStep(), resumeEntered = heldStep()
+    const pause = heldStep(), pauseEntered = heldStep()
+    const preparation = heldStep(), preparationEntered = heldStep()
+    const auth = makeDeferredWebApiCall()
+    let engine: EngineHarness | undefined
+    const preparedOwners: string[] = []
+    let paused = false, postPauseRead = false
+    let reconnectLease: (() => void) | undefined
+    let launch: ReturnType<typeof h.launch> | undefined
+    let changing: ReturnType<ReturnType<typeof createPersonaBringUpController>['changeCredentials']> | undefined
+    let row = personaRow(h, key, { state: 'waiting', busy_send: 'covered', session_id: 'k9t-kept-conversation' })
+    const bringup = createPersonaBringUpController({
+      dryRun: false, clock: h.clock, log: line => h.lines.push(line), checkConfigDir: checkLaunchConfigDir,
+      connections: { ...conn.connections, status: conn.manager.status, stop: conn.manager.stop },
+      appliedPersonas: () => h.config.personas,
+      onLeftUp: () => { unregisterSession(key); engine!.p(key).connected = false },
+      launch: () => { launch = h.launch(key); return launch },
+    })
+    conn.onStatus = (k, status) => bringup.onConnectionStatus(k, status)
+    h.script({ binaryVersion: COVERED_AD_VERSION,
+      spawnFn: () => { throw errInstanceIdCollision() },
+      getFn: () => row,
+      statusFn: () => cannedStatusResult({ state: row.state }),
+      pauseFn: async params => {
+        expect(params).toEqual({ instance_id: row.instance_id, only_if_waiting: true })
+        // In the genuine-end control AD is still waiting when pause starts;
+        // the test delivers the independent end while this call is held.
+        if (window !== 'genuine end during pause') row = { ...row, state: 'ended' }
+        paused = true
+        if (holdPause) { pauseEntered.release(); await pause.promise }
+        if (refusal) throw refusal === 'exit_uncertain' ? errSpawnNotPausableExitUncertain() : errSpawnNotPausable('pause', refusal)
+        return {}
+      },
+      resumeFn: async () => {
+        resumeEntered.release(); await resume.promise
+        row = { ...row, state: 'waiting' }
+        registerSession(persona.working_directory, key, makeTransport('k9t-resumed'), makeSessionServer([]))
+        engine!.p(key).connected = true
+        return { instance_id: row.instance_id }
+      },
+    })
+    const get = h.stub.client.get.bind(h.stub.client)
+    h.stub.client.get = async params => {
+      if (paused && !postPauseRead && !holdPause) {
+        postPauseRead = true
+        if (refusal) {
+          // Deliver the dead row through the production shared own-row reader
+          // while the refusal branch's first get is still outstanding. No
+          // resumePending assignment has run, and its ready() check is next.
+          row = { ...row, state: endedState }
+          await readPersonaOwnRow(key, { site: 'reconnect', what: 'concurrent refusal-row observation' })
+        }
+        postPauseEntered.release()
+        await postPause.promise
+      }
+      return get(params)
+    }
+    try {
+      engine = await makeEngineHarness({ keys: [key], clock: h.clock, clientFor: async () => h.stub.client,
+        onRow: applyDeliveryOwnRowRead, scheduleRestart,
+        // A real accepted Head still awaiting preparation keeps the engine's
+        // acquired lease observable, without a fake acquire or engine policy.
+        prepare: () => { preparedOwners.push(engine!.lifecycle.owner(key)); preparationEntered.release(); return preparation.promise },
+      })
+      const life = engine.lifecycle
+      const acquire = life.acquire.bind(life)
+      life.acquire = (k, owner) => {
+        const lease = acquire(k, owner)
+        if (k === key && owner === 'reconnect' && !reconnectLease) reconnectLease = lease
+        return lease
+      }
+      _setDeliveryLifecycle(life); setDeliveryPersonaLookup(k => personaOf(h, k), () => h.config)
+      life.observeRow(key, row)
+      expect(await step(bringup.bringUp(persona, h.config.personas), 'initial Slack bring-up')).toMatchObject({ outcome: 'up' })
+      registerSession(persona.working_directory, key, makeTransport('k9t-before'), makeSessionServer([]))
+      const accepted = await engine.queue.accept(key, injectedInput({ text: 'queued during credentials recovery' }))
+      expect(accepted.status).toBe('accepted')
+
+      const next = new PersonaSlackTokens(fakeToken(BOT_TOKEN_PREFIX, 'k9t-next-bot'), fakeToken(APP_TOKEN_PREFIX, 'k9t-next-app'))
+      conn.slack.addCredentials(key, 'confirmed-change', next, { authTest: [auth.outcome] })
+      writeCredentialsFile(root, relative(root, persona.credentials_file), { bot_token: next.botToken, app_token: next.appToken })
+      changing = bringup.changeCredentials(persona, h.config.personas, conn.manager)
+      // Refuse the old connection while the confirmed replacement is held,
+      // then let the real status listener start the bring-up launch.
+      conn.stub(persona).script.connect.push({ kind: 'platform', error: 'invalid_auth' })
+      conn.stub(persona).socket.drop()
+      await step(conn.clock.flush(), 'old connection refusal')
+      expect(bringup.state(key)?.outcome).toBe('broken')
+      auth.settle()
+      expect(await step(changing, 'confirmed credentials swap')).toEqual({ kind: 'swapped', cameBackUp: true })
+      await step(holdPause ? pauseEntered.promise : postPauseEntered.promise, `${window} boundary entered`)
+      expect(h.lines.some(line => line.includes('up after its confirmed credentials change'))).toBe(true)
+      expect(life.coveredReconnectRun(key)?.resumePending === true).toBe(window === 'completed pause')
+      expect(reconnectLease).toBeDefined()
+      if (window === 'genuine end during pause') expect(row.state).toBe('waiting')
+
+      // Any own-row reader can publish this fact before reconnect's held get.
+      row = { ...row, state: endedState }
+      applyDeliveryOwnRowRead(key, row)
+      const tick = engine.tick(key)
+      await step(Promise.race([tick, preparationEntered.promise]), 'engine tick reached lease boundary')
+      const ownerDuringTick = life.owner(key)
+      const exactLeaseDuringTick = life.ownsLease(key, reconnectLease)
+      pause.release(); postPause.release()
+      // Baseline returns transient here; fixed code reaches the held resume.
+      await step(Promise.race([launch!, resumeEntered.promise]), 'resume or reconnect outcome')
+      expect({ ownerDuringTick, exactLeaseDuringTick, resumes: h.stub.calls.resumeCalls.length })
+        .toEqual({ ownerDuringTick: 'reconnect', exactLeaseDuringTick: true, resumes: 1 })
+      expect(life.owner(key)).toBe('reconnect')
+      expect(life.ownsLease(key, reconnectLease)).toBe(true)
+      expect(preparedOwners).toEqual([])
+      // A second dead-state transition while the resume call is outstanding
+      // is still this run's own paused Conversation.
+      row = { ...row, state: endedState === 'ended' ? 'missing' : 'ended' }
+      applyDeliveryOwnRowRead(key, row)
+      await step(engine.tick(key), 'engine tick during pending resume')
+      expect(life.owner(key)).toBe('reconnect')
+      expect(life.ownsLease(key, reconnectLease)).toBe(true)
+      expect(preparedOwners).toEqual([])
+      expect(h.stub.calls.sendKeysCalls).toEqual([])
+      resume.release()
+      expect(await step(launch!, 'credentials launch completed')).toEqual({ key, action: 'reconnected' })
+      expect(h.stub.calls.resumeCalls).toEqual([{ instance_id: row.instance_id, delivery: persona.agent_delivery }])
+      expect(row.session_id).toBe('k9t-kept-conversation')
+      expect(h.stub.calls.pauseCalls).toHaveLength(1)
+      expect(h.stub.calls.spawnCalls).toHaveLength(1)
+      expect(life.coveredReconnectRun(key)).toBeUndefined()
+      expect(life.deferred(key)).toBeUndefined()
+      expect(h.restartAsks).toEqual([])
+      expect(h.controller.isArmed(key)).toBe(false)
+      expect(h.errors.filter(line => line.includes('Scheduling restart'))).toEqual([])
+      expect(h.clock.pending().filter(timer => timer.delayMs === NOT_NOW_RETRY_MS[0])).toEqual([])
+      preparation.release(); await step(tick, 'queued tick completed')
+
+      // Once resume returned, an ordinary subsequent end must revoke leases.
+      life.observeRow(key, row)
+      const release = life.acquire(key, 'reconnect')!
+      expect(release).toBeDefined()
+      applyDeliveryOwnRowRead(key, { ...row, state: 'ended' })
+      expect(life.owner(key)).toBe('free')
+      expect(life.ownsLease(key, release)).toBe(false)
+      await step(engine.tick(key), 'engine proceeds after genuine end')
+      expect(preparedOwners).toEqual(['delivery'])
+    } finally {
+      if (!auth.settled) auth.settle()
+      pause.release(); postPause.release(); resume.release(); preparation.release()
+      if (changing) await step(changing, 'cleanup credentials swap')
+      if (launch) await step(launch, 'cleanup launch')
+      bringup.cancelAll(); await step(conn.manager.stopAll(), 'cleanup Slack')
+      assertNoLeak([h.captured(), conn.lines, conn.statuses, engine?.errors])
+      await engine?.cleanup(); _setDeliveryLifecycle(undefined); unregisterSession(key); h.cleanup()
+      expect(h.clock.pendingCount()).toBe(0)
+      expect(conn.clock.pendingCount()).toBe(0)
+    }
+  })
+
+  test.each(['different session', 'resume returned', 'retired run'] as const)('%s end releases the reconnect lease for queued delivery', async boundary => {
+    const preparedOwners: string[] = []
+    const engine = await makeEngineHarness({ prepare: async key => { preparedOwners.push(engine.lifecycle.owner(key)) } })
+    const life = engine.lifecycle, key = 'alpha', row = { ...engine.p(key).row, busy_send: 'covered' as const }
+    try {
+      life.observeRow(key, row)
+      const run = life.beginCoveredReconnect(key, row.session_id)!
+      run.resumePending = true
+      let release = life.acquire(key, 'reconnect')!
+      if (boundary === 'resume returned') {
+        // A+ also protects resumePending=false before pause returns. Model
+        // actual successful completion: retire the run and release its lease,
+        // then prove a later unrelated lease is invalidated by a genuine end.
+        run.resumePending = false
+        life.finishCoveredReconnectRun(key, run)
+        release()
+        release = life.acquire(key, 'reconnect')!
+      }
+      if (boundary === 'retired run') life.finishCoveredReconnectRun(key, run)
+      Object.assign(engine.p(key).row, row, { state: 'ended', ...(boundary === 'different session' ? { session_id: 'independent-conversation' } : {}) })
+      life.observeRow(key, engine.p(key).row)
+      expect(life.owner(key)).toBe('free')
+      expect(life.ownsLease(key, release)).toBe(false)
+      expect(life.coveredReconnectRun(key)).toBeUndefined()
+      // A real engine tick can now take the free lease to prepare its Head.
+      expect((await engine.queue.accept(key, injectedInput({ text: 'ordinary queued work' }))).status).toBe('accepted')
+      await engine.tick()
+      expect(preparedOwners).toEqual(['delivery'])
+      expect(life.owner(key)).toBe('free')
+    } finally { await engine.cleanup() }
+  })
+})
 
 function expectOwnPairReceipts(engine: EngineHarness, key: string, ad: CoveredAdSim) {
   for (const message of ad.admissions.filter(message => message.result.class === 'delivered_confirmed')) {
@@ -531,7 +750,7 @@ describe('covered no-transcript reuse during another launch', () => {
       clearNotConnectedEpisodes()
       try { assertNoLeak(h.captured()) } finally { h.cleanup() }
     }
-    return { h, key, row, spawn, sequence, cleanup }
+    return { h, key, row, life, spawn, sequence, cleanup }
   }
 
   function overlap(nested = false) {
@@ -695,13 +914,13 @@ describe('covered no-transcript reuse during another launch', () => {
       statuses.push(call)
       const result = adapter(key)
       pending.push(result)
-      await call.entered.promise
+      await launchStep(call.entered.promise, 'adapter status entered')
       return { result, resume(next: 'ended' | 'missing') { state = next; call.done.release() } }
     }
     const cleanup = async () => {
       for (const call of [plain, first, second, ...statuses]) call.done.release()
-      await Promise.allSettled(pending)
-      await s.cleanup()
+      try { await launchStep(Promise.allSettled(pending), 'parked adapters cleanup') }
+      finally { await launchStep(s.cleanup(), 'parked composition cleanup') }
     }
     return { ...s, park, first, second, plain, pending, cleanup }
   }
@@ -737,40 +956,51 @@ describe('covered no-transcript reuse during another launch', () => {
     } finally { await s.cleanup() }
   })
 
-  test('two reuses finishing in registration order leave the covered plain launch joinable until it settles', async () => {
+  test('two overlapping reuses across covered-run retirement leave the plain launch joinable until it settles', async () => {
     const s = parkedAdapters('collision')
     try {
-      const r1 = await s.park(), r2 = await s.park()
+      const r1 = await launchStep(s.park(), 'first adapter parked'), r2 = await launchStep(s.park(), 'second adapter parked')
       const launch = s.spawn()
       s.pending.push(launch)
-      await s.plain.entered.promise
+      await launchStep(s.plain.entered.promise, 'plain launch entered')
       r1.resume('ended')
-      await s.first.entered.promise
-      // The observed transition frees the lease while the first reuse is pending.
+      await launchStep(s.first.entered.promise, 'first reuse entered')
+      // A+ keeps the current covered run's exact lease across dead-row reads.
+      // Explicitly retire that run; the next observation may then invalidate
+      // its lease while its already-registered reuse launch remains pending.
+      const retired = s.life.coveredReconnectRun(s.key)!
+      expect(retired).toBeDefined()
+      expect(s.life.owner(s.key)).toBe('reconnect')
+      s.life.finishCoveredReconnectRun(s.key, retired)
+      expect(s.life.coveredReconnectRun(s.key)).toBeUndefined()
       r2.resume('missing')
-      await s.second.entered.promise
+      await launchStep(s.second.entered.promise, 'second reuse entered after retirement')
+      expect(s.life.coveredReconnectRun(s.key)).toBeDefined()
+      expect(s.life.coveredReconnectRun(s.key)).not.toBe(retired)
       // Cancelling earlier would also invalidate the parked status reads.
       expect(cancelWorkingRowWait(s.key)).toBe(true)
       s.first.done.release()
-      expect(await r1.result).toBe('transient')
+      expect(await launchStep(r1.result, 'retired reconnect completed')).toBe('transient')
       s.second.done.release()
-      expect(await r2.result).toBe('success')
+      expect(await launchStep(r2.result, 'second reconnect completed')).toBe('success')
       const inFlight = isLaunchInFlight(s.key)
       let answered = false
       const joined = s.spawn().then(result => { answered = true; return result })
+      s.pending.push(joined)
       const cancelledAgain = cancelWorkingRowWait(s.key)
-      await s.h.clock.flush()
+      await launchStep(s.h.clock.flush(), 'joined launch remains pending')
       const beforeRelease = { inFlight, answered, cancelledAgain }
       s.plain.done.release()
-      expect(await launch).toEqual({ key: s.key, action: 'spawned' })
-      const result = await joined
+      expect(await launchStep(launch, 'plain launch completed')).toEqual({ key: s.key, action: 'spawned' })
+      const result = await launchStep(joined, 'joined plain launch completed')
       expect({ ...beforeRelease, result, calls: s.h.stub.calls.spawnCalls.map(p => !!p.reuse_finished) })
         .toEqual({ inFlight: true, answered: false, cancelledAgain: false, result: { key: s.key, action: 'spawned' }, calls: [false, true, true] })
       expect(isLaunchInFlight(s.key)).toBe(false)
       const fresh = s.spawn()
+      s.pending.push(fresh)
       expect(cancelWorkingRowWait(s.key)).toBe(true)
-      expect(await fresh).toEqual({ key: s.key, action: 'spawned' })
-    } finally { await s.cleanup() }
+      expect(await launchStep(fresh, 'fresh launch after overlap')).toEqual({ key: s.key, action: 'spawned' })
+    } finally { await launchStep(s.cleanup(), 'two-reuse cleanup') }
   })
 
   // A spin on settled promises starves even Bun's test timeout. Bound the child

@@ -100,6 +100,8 @@ On any non-zero exit, the scripts print an `SR-X.Y` diagnostic with an
 
 ## Phase 2 — Remove the `file:` install and install from the registry
 
+Use Bun >=1.4.1 for the current CSCB release; check the server launcher uses it too. See [Prerequisites](../README.md#prerequisites).
+
 `/publish promote` already performs this switchover as its final steps
 (sanitize globals → remove any pre-existing install → `bun install -g
 claude-slack-channel-bots@<version>` → verify). Prefer letting promote do it.
@@ -139,8 +141,8 @@ you to reinstall by hand.
 
 3. **Ensure the two postinstall files exist.** Bun can block the installed
    package's lifecycle scripts, leaving the skeleton files missing.
-   On bun ≥ 1.1, trust is an optional way to run a blocked postinstall;
-   the direct-run fallback below works on every supported bun.
+   With supported Bun, trust is an optional way to run a blocked postinstall;
+   the direct-run fallback below is also available.
 
    Snapshot the two files the postinstall scaffolds **before** this check, so you
    can prove afterwards whether it created them and whether it left existing ones
@@ -160,7 +162,7 @@ you to reinstall by hand.
    scaffolds into whichever one holds it. Snapshot that file instead, and expect
    no new `~/.config/claude-slack-channel-bots/config.json` there.
 
-   On bun ≥ 1.1, check for blocked scripts:
+   Check for blocked scripts:
 
    ```sh
    bun pm -g untrusted
@@ -172,7 +174,7 @@ you to reinstall by hand.
    bun pm -g trust claude-slack-channel-bots
    ```
 
-   An exit 1 with `0 scripts ran. The following packages are already trusted, don't have scripts to run, or don't exist:` is harmless: nothing was left to run. Its list also includes ` - trust` and ` - claude-slack-channel-bots`. On bun 1.0.x, both subcommands report `unknown command`; skip them and use the fallback below.
+   An exit 1 with `0 scripts ran. The following packages are already trusted, don't have scripts to run, or don't exist:` is harmless: nothing was left to run. Its list also includes ` - trust` and ` - claude-slack-channel-bots`.
 
    The `-g` flag targets the global install; run from an arbitrary directory the
    non-`-g` form errors with `No package.json was found`. `bun pm -g trust` adds
@@ -182,7 +184,7 @@ you to reinstall by hand.
    skill into `~/.claude/skills/`. Without the files, a later `start` fails
    with the cryptic `missing prerequisite: config.json`.
 
-   If `config.json` or `slack-mcp.json` is still absent, on any bun version run:
+   If `config.json` or `slack-mcp.json` is still absent, run:
 
    ```sh
    (cd "${BUN_INSTALL:-$HOME/.bun}/install/global/node_modules/claude-slack-channel-bots" && bun run postinstall)
@@ -322,18 +324,18 @@ not touch the running daemon).
    bun install -g file:/path/to/claude-slack-channel-bots
    ```
 
-2. **Ensure the two postinstall files exist.** On bun ≥ 1.1, optionally check
-   for blocked scripts and run trust only if `untrusted` lists the package:
+2. **Ensure the two postinstall files exist.** With supported Bun, optionally
+   check for blocked scripts and run trust only if `untrusted` lists the package:
 
    ```sh
-   bun pm -g untrusted        # bun ≥ 1.1; only if claude-slack-channel-bots is listed:
+   bun pm -g untrusted        # only if claude-slack-channel-bots is listed:
    bun pm -g trust claude-slack-channel-bots
    ```
 
    (The `-g` flag targets the global install; the non-`-g` form errors with
    `No package.json was found` when run from an arbitrary directory.)
 
-   The `0 scripts ran … already trusted` exit 1 (including the ` - trust` line) is harmless and never a `## Rollback` trigger. On bun 1.0.x, both subcommands report `unknown command`; skip them.
+   The `0 scripts ran … already trusted` exit 1 (including the ` - trust` line) is harmless and never a `## Rollback` trigger.
 
    The files on disk are the only pass criterion. If `config.json` or `~/.claude/slack-mcp.json` is missing, run the fallback and re-check:
 

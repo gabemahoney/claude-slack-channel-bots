@@ -61,6 +61,10 @@ import { fileURLToPath } from 'node:url'
 import {
   runStartupGate,
   runAgentDirectorStartupGate,
+  CSCB_BUN_MINIMUM,
+  CSCB_BUN_VERSION_TOO_OLD,
+  cscbBunTooOldMessage,
+  isSupportedBunVersion,
   buildPersonaClient,
   buildPersonaClientOrExit,
   createDeliveryClientFactory,
@@ -131,6 +135,27 @@ import { INSTALL_OR_REMOVAL_FORMS, UPGRADE_FORMS } from './test-helpers/upgrade-
 // ---------------------------------------------------------------------------
 // Helpers for sub-cases
 // ---------------------------------------------------------------------------
+
+describe('CSCB supported Bun versions', () => {
+  test.each([
+    ['1.3.12', false], ['1.3.14', false], ['1.4.0', false],
+    ['1.4.1', true], ['1.4.4', true], ['1.5.0', true], ['2.0.0', true],
+    ['1.04.1', false], ['01.4.1', false], ['1.4.01', false],
+    ['1.4.1+.', false], ['1.4.1+a..b', false], ['1.4.1+ ', false],
+    ['1.4.4+abc.1', true],
+    ['', false], ['not-a-version', false], ['1.4', false],
+  ] as const)('%j supported=%s', (version, supported) => {
+    expect(isSupportedBunVersion(version)).toBe(supported)
+  })
+
+  test('CSCB diagnostic is distinct from AD and names the running version and required floor on one line', () => {
+    expect(CSCB_BUN_VERSION_TOO_OLD).toBe('cscb-bun-version-too-old')
+    const message = cscbBunTooOldMessage('1.3.12')
+    expect(message).toContain('1.3.12')
+    expect(message).toContain(`>=${CSCB_BUN_MINIMUM}`)
+    expect(message).not.toMatch(/[\r\n]/)
+  })
+})
 
 /**
  * Build the dep-injection points that every sub-case needs to override:
@@ -1460,6 +1485,30 @@ describe('runAgentDirectorStartupGate', () => {
       throw new ExitCalled(code)
     },
   }
+
+  test.each(['1.3.12', '1.4.0'])('CSCB Bun %s refuses before constructing an AD client', async bunVersion => {
+    let constructions = 0
+    await expect(runAgentDirectorStartupGate(makePassingGateDeps({
+      bunVersion,
+      createClient: async () => { constructions++; return makeStubClient({ binaryVersion: AGENT_DELIVERY_VERSION }) },
+      ...capture,
+    }))).rejects.toBeInstanceOf(ExitCalled)
+    expect(constructions).toBe(0)
+    expect(exits).toEqual([1])
+    expect(records).toEqual([{ classLabel: CSCB_BUN_VERSION_TOO_OLD, message: cscbBunTooOldMessage(bunVersion) }])
+  })
+
+  test.each(['1.4.1', '1.4.4'])('CSCB Bun %s preserves the passing AD startup gate', async bunVersion => {
+    let constructions = 0
+    const client = makeStubClient({ binaryVersion: AGENT_DELIVERY_VERSION })
+    const result = await runAgentDirectorStartupGate(makePassingGateDeps({
+      bunVersion, createClient: async () => { constructions++; return client }, ...capture,
+    }))
+    expect(result).toEqual({ client, adVersion: AGENT_DELIVERY_VERSION })
+    expect(constructions).toBe(1)
+    expect(records).toEqual([])
+    expect(exits).toEqual([])
+  })
 
   test('DEV_PLACEHOLDER_VERSION → one record naming the floor label and both versions, one non-zero exit', async () => {
     await expect(
