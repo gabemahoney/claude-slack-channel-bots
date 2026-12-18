@@ -2,7 +2,9 @@
  * No scenario is sourced, no native process is launched, and clocks are fake. */
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { spawnSync } from 'node:child_process'
+import * as fs from 'node:fs'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { isDeepStrictEqual } from 'node:util'
 import { dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import ts from 'typescript'
@@ -367,6 +369,49 @@ const polling = [
 
 const test29 = source('test-29-invited-channels.sh')
 const receiptPrinter = test29EvidencePrinter()
+// Run the printer's actual snapshot entry, parser and merger in-process, with
+// only package discovery redirected to this checkout. Never run its image CLI.
+const compactionSnapshot = (() => {
+  const ast = ts.createSourceFile('printer.ts', source('fixtures/fmk-texts.ts'), ts.ScriptTarget.Latest, true)
+  const names = ['packageExport', 'packageFunction', 'PrinterFailure', 'PRINTER_FAIL_EXIT',
+    'SHARED_EVIDENCE_BYTES', 'sharedFileType', 'sharedEvidenceBytes', 'sharedLines',
+    'evidenceAssert', 'sharedAccepts', 'sharedAcceptanceRank', 'sharedAcceptanceBody',
+    'sharedHoldTransition', 'sharedMergeQueueRecords', 'sharedQueueRecords', 'sharedQueueSnapshot']
+  const declarations = ast.statements.filter(n => ts.isFunctionDeclaration(n) || ts.isClassDeclaration(n)
+    ? names.includes(n.name?.text ?? '')
+    : ts.isVariableStatement(n) && n.declarationList.declarations.some(d => names.includes(d.name.getText(ast))))
+  if (declarations.length !== names.length) throw new Error('missing snapshot printer declarations')
+  const js = ts.transpileModule(declarations.map(n => n.getText(ast)).join('\n'), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022 },
+  }).outputText
+  const deps = { openSync: fs.openSync, closeSync: fs.closeSync, fstatSync: fs.fstatSync,
+    readSync: fs.readSync, constants: fs.constants, isDeepStrictEqual,
+    fail: (_code: number, reason: string) => { throw new Error(reason) } }
+  const print = new Function(...Object.keys(deps), js + '\nreturn sharedQueueSnapshot.print;')(...Object.values(deps)) as
+    (paths: string[], context: { importPackageModule: (name: string) => Promise<unknown> }) => Promise<string>
+  return (paths: string[]) => print(paths, { importPackageModule: name => import(join(import.meta.dir, '../src', name)) })
+})()
+async function test29CompactionArchives(files: Record<string, string>) {
+  const root = mkdtempSync(join(tmpdir(), 'test29-compaction-archive-'))
+  try {
+    const archives: Record<string, string> = {}
+    for (const key of ['alpha', 'bravo']) {
+      const current = join(root, 'current.jsonl'), prior = join(root, 'prior.jsonl')
+      writeFileSync(current, files[`state/queue/${key}.jsonl`]!)
+      // test29EvidencePrinter appends a newline after the entry's own newline.
+      writeFileSync(prior, await compactionSnapshot([current]) + '\n')
+      writeFileSync(current, files[`compacted/${key}.jsonl`]!)
+      archives[`queue-evidence-${key}.jsonl`] = await compactionSnapshot([current, prior]) + '\n'
+    }
+    return archives
+  } finally { rmSync(root, { recursive: true, force: true }) }
+}
+// gmahoney-dev2: first restart max 981 ms idle (10 round-2 runs), 3897 ms with
+// 2 CPUs + 6 hogs (5 round-1 runs); leave 5 s above shell()'s 10 s child limit.
+const TEST29_FIRST_RESTART_TIMEOUT_MS = 15_000
+// gmahoney-dev2: second restart max 802 ms idle (10 runs), 3088 ms with
+// 2 CPUs + 6 hogs (5 runs); leave 5 s above shell()'s 10 s child limit.
+const TEST29_SECOND_RESTART_TIMEOUT_MS = 15_000
 const queueControls = [
   'export SCENARIO_ROOT SLACK_STATE_DIR="$HOME/state"', 'SCENARIO_FIXTURES="$HOME"',
   'mkdir -p "$SLACK_STATE_DIR/queue"', 'require_ci_image() { :; }',
@@ -483,8 +528,9 @@ describe('retained timing regressions', () => {
     expect(result.stderr).toBe('FAIL: reader-control: evidence reader failed\n')
     expect(result.stdout).toBe('')
   })
-  test('test-29 compaction preserves both consumer drains and diagnostics across restart', async () => {
+  test('test-29 compaction preserves both consumer drains and diagnostics across first restart', async () => {
     const fixture = await test29CompactionFixture()
+    const archives = await test29CompactionArchives(fixture.files)
     const result = shell([
       polling, queueControls, ...fixture.bindings,
       'DELIVERY_IDLE_WAIT_S=2', 'DELIVERY_MAX_WAIT_S=8',
@@ -496,6 +542,28 @@ describe('retained timing regressions', () => {
       'cat "$HOME/compacted/bravo.jsonl" > "$SLACK_STATE_DIR/queue/bravo.jsonl"',
       'wait_queue_drained "$ALPHA_DIR"', 'wait_queue_drained "$BRAVO_DIR"',
       'queue_drain_snapshot after-restart',
+      'printf "clock="; cat "$HOME/clock"',
+    ].join('\n'), { ...fixture.files, 'fmk-texts.ts': receiptPrinter }, root => {
+      for (const [file, bytes] of Object.entries(archives)) {
+        expect(readFileSync(join(root, file), 'utf8').replaceAll(root, TEST29_ROOT)).toBe(bytes)
+      }
+    })
+    expect(result.status).toBe(0)
+    expect(result.stderr).toBe('')
+    const snapshots = result.stdout.split('\n').filter(line => line.startsWith('{')).map(line => JSON.parse(line))
+    // Two personas, each with a two-part Slack original and a cron original.
+    expect(snapshots).toEqual(Array(4).fill({ accepted: 2, complete: true, progress: 3,
+      incomplete: 0, first_incomplete: [], incomplete_items_omitted: 0 }))
+    expect(result.stdout).toEndWith('clock=0\n')
+    expect(result.stdout).not.toContain(fixture.body)
+  }, TEST29_FIRST_RESTART_TIMEOUT_MS)
+
+  test('test-29 compaction preserves both consumer drains and diagnostics across second restart', async () => {
+    const fixture = await test29CompactionFixture()
+    const archives = await test29CompactionArchives(fixture.files)
+    const result = shell([
+      polling, queueControls, ...fixture.bindings,
+      'DELIVERY_IDLE_WAIT_S=2', 'DELIVERY_MAX_WAIT_S=8',
       // Retain another completed original without losing the first archive.
       'for key in alpha bravo; do',
       '  cat "$HOME/next-work/$key.jsonl" > "$SLACK_STATE_DIR/queue/$key.jsonl"',
@@ -505,20 +573,15 @@ describe('retained timing regressions', () => {
       'done',
       'queue_drain_snapshot after-second-restart',
       'printf "clock="; cat "$HOME/clock"',
-    ].join('\n'), { ...fixture.files, 'fmk-texts.ts': receiptPrinter })
+    ].join('\n'), { ...fixture.files, ...archives, 'fmk-texts.ts': receiptPrinter })
     expect(result.status).toBe(0)
     expect(result.stderr).toBe('')
     const snapshots = result.stdout.split('\n').filter(line => line.startsWith('{')).map(line => JSON.parse(line))
-    // Two personas, each with a two-part Slack original and a cron original.
-    expect(snapshots).toEqual([
-      ...Array(4).fill({ accepted: 2, complete: true, progress: 3,
-        incomplete: 0, first_incomplete: [], incomplete_items_omitted: 0 }),
-      ...Array(2).fill({ accepted: 3, complete: true, progress: 4,
-        incomplete: 0, first_incomplete: [], incomplete_items_omitted: 0 }),
-    ])
+    expect(snapshots).toEqual(Array(2).fill({ accepted: 3, complete: true, progress: 4,
+      incomplete: 0, first_incomplete: [], incomplete_items_omitted: 0 }))
     expect(result.stdout).toEndWith('clock=0\n')
     expect(result.stdout).not.toContain(fixture.body)
-  })
+  }, TEST29_SECOND_RESTART_TIMEOUT_MS)
 
   test.each([
     ['absent-history', 'original workload unavailable'],
@@ -2819,33 +2882,63 @@ describe('SR-8 additional cases (synthetic evidence only)', () => {
     const asked = records.some(r => r.seq > 8 && r.label === 'beta' && r.cursor === '')
     expect(run.stdout).toBe([`rc=${rc}`, ...(asked ? ['complete beta-key /route'] : []), ''].join('\n'))
   })
+  function cliArgs(root: string, command: string, args: string[], files: Record<string, string>, recipients: number) {
+    const dir = join(root, 'tests/integration/fixtures'), marker = join(root, 'image')
+    mkdirSync(dir, { recursive: true }); mkdirSync(join(root, 'tests/test-helpers'), { recursive: true })
+    writeFileSync(marker, '')
+    writeFileSync(join(dir, 'sr8-evidence.ts'), source('fixtures/sr8-evidence.ts').replace("existsSync('/etc/cscb-ci-image')", `existsSync(${JSON.stringify(marker)})`))
+    writeFileSync(join(dir, 'sr8-attribution.ts'), source('fixtures/sr8-attribution.ts'))
+    writeFileSync(join(dir, 'transcript-receipts.ts'), source('fixtures/transcript-receipts.ts'))
+    mkdirSync(join(root, 'tests/fixtures'), { recursive: true })
+    writeFileSync(join(root, 'tests/fixtures/claude-covered-versions.ts'), readFileSync(join(import.meta.dir, 'fixtures/claude-covered-versions.ts')))
+    writeFileSync(join(root, 'tests/test-helpers/thread-populations.ts'), readFileSync(join(import.meta.dir, 'test-helpers/thread-populations.ts')))
+    // Only the package-value printer is substituted. The actual command
+    // dispatcher, file readers, verdicts, formatting and exit path execute.
+    const values = { THREAD_REPLY_HOLD_MS, THREAD_MEMORY_CHANGED_WHILE_STOPPED, THREAD_MEMORY_JOINS_LOST, MEMBERSHIP_STORAGE_FAILED,
+      MEMBERSHIP_INVENTORY_INCOMPLETE, MEMBERSHIP_INVENTORY_COMPLETE, MEMBERSHIP_REQUEST_TIMEOUT_MS, MEMBERSHIP_ATTEMPT_TIMEOUT_MS,
+      MEMBERSHIP_RETRY_MAX_MS, membershipRetryDelay: membershipRetryDelay(0), buildThreadMemoryChangedWhileStoppedLine: 'unused-first-phase' }
+    writeFileSync(join(dir, 'fmk-texts.ts'), `const values=${JSON.stringify(values)}; console.log(values[process.argv[2]]);`)
+    for (const [name, bytes] of Object.entries(files)) { const path = join(root, name); mkdirSync(dirname(path), { recursive: true }); writeFileSync(path, bytes) }
+    return [join(dir, 'sr8-evidence.ts'), command, ...(command === 'seal' ? ['measured'] : []),
+      'test-cli', 'strict', '100000', String(recipients), ...args.map(arg => arg.startsWith('@/') ? join(root, arg.slice(2)) : arg)]
+  }
+  function checkCLIResult<T extends { error?: unknown, signal: unknown, stdout: string, stderr: string }>(child: T): T {
+    expect(child.error).toBeUndefined(); expect(child.signal).toBeNull()
+    assertNoLeak({ stdout: child.stdout, stderr: child.stderr })
+    expect(child.stderr).toBe('')
+    return child
+  }
   function cli(command: string, args: string[], files: Record<string, string> = {}, recipients = 2) {
     const root = mkdtempSync(join(tmpdir(), 'sr8-case-cli-'))
     try {
-      const dir = join(root, 'tests/integration/fixtures'), marker = join(root, 'image')
-      mkdirSync(dir, { recursive: true }); mkdirSync(join(root, 'tests/test-helpers'), { recursive: true })
-      writeFileSync(marker, '')
-      writeFileSync(join(dir, 'sr8-evidence.ts'), source('fixtures/sr8-evidence.ts').replace("existsSync('/etc/cscb-ci-image')", `existsSync(${JSON.stringify(marker)})`))
-      writeFileSync(join(dir, 'sr8-attribution.ts'), source('fixtures/sr8-attribution.ts'))
-      writeFileSync(join(dir, 'transcript-receipts.ts'), source('fixtures/transcript-receipts.ts'))
-      mkdirSync(join(root, 'tests/fixtures'), { recursive: true })
-      writeFileSync(join(root, 'tests/fixtures/claude-covered-versions.ts'), readFileSync(join(import.meta.dir, 'fixtures/claude-covered-versions.ts')))
-      writeFileSync(join(root, 'tests/test-helpers/thread-populations.ts'), readFileSync(join(import.meta.dir, 'test-helpers/thread-populations.ts')))
-      // Only the package-value printer is substituted. The actual command
-      // dispatcher, file readers, verdicts, formatting and exit path execute.
-      const values = { THREAD_REPLY_HOLD_MS, THREAD_MEMORY_CHANGED_WHILE_STOPPED, THREAD_MEMORY_JOINS_LOST, MEMBERSHIP_STORAGE_FAILED,
-        MEMBERSHIP_INVENTORY_INCOMPLETE, MEMBERSHIP_INVENTORY_COMPLETE, MEMBERSHIP_REQUEST_TIMEOUT_MS, MEMBERSHIP_ATTEMPT_TIMEOUT_MS,
-        MEMBERSHIP_RETRY_MAX_MS, membershipRetryDelay: membershipRetryDelay(0), buildThreadMemoryChangedWhileStoppedLine: 'unused-first-phase' }
-      writeFileSync(join(dir, 'fmk-texts.ts'), `const values=${JSON.stringify(values)}; console.log(values[process.argv[2]]);`)
-      for (const [name, bytes] of Object.entries(files)) { const path = join(root, name); mkdirSync(dirname(path), { recursive: true }); writeFileSync(path, bytes) }
-      const child = spawnSync(process.execPath, [join(dir, 'sr8-evidence.ts'), command, ...(command === 'seal' ? ['measured'] : []),
-        'test-cli', 'strict', '100000', String(recipients), ...args.map(arg => arg.startsWith('@/') ? join(root, arg.slice(2)) : arg)],
-      { env: hostSafeChildEnv(root, { extras: { SCENARIO_ROOT: root } }), encoding: 'utf8', timeout: 3000 })
-      expect(child.error).toBeUndefined(); expect(child.signal).toBeNull()
-      assertNoLeak({ stdout: child.stdout, stderr: child.stderr })
-      expect(child.stderr).toBe('')
-      return child
+      return checkCLIResult(spawnSync(process.execPath, cliArgs(root, command, args, files, recipients),
+        { env: hostSafeChildEnv(root, { extras: { SCENARIO_ROOT: root } }), encoding: 'utf8', timeout: 3000 }))
     } finally { rmSync(root, { recursive: true, force: true }) }
+  }
+  async function cliAsync(command: string, args: string[], files: Record<string, string>, recipients = 2) {
+    const root = mkdtempSync(join(tmpdir(), 'sr8-case-cli-'))
+    try {
+      let error: unknown
+      const child = Bun.spawn([process.execPath, ...cliArgs(root, command, args, files, recipients)], {
+        env: hostSafeChildEnv(root, { extras: { SCENARIO_ROOT: root } }),
+        stdout: 'pipe', stderr: 'pipe', timeout: 3000, maxBuffer: 1024 * 1024,
+        onExit: (_child, _code, _signal, exitError) => { error = exitError },
+      })
+      try {
+        const [status, stdout, stderr] = await Promise.all([
+          child.exited, new Response(child.stdout).text(), new Response(child.stderr).text(),
+        ])
+        return checkCLIResult({ status, stdout, stderr, error, signal: child.signalCode })
+      } finally {
+        if (child.exitCode === null && child.signalCode === null) child.kill()
+        await child.exited
+      }
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  }
+  async function completeCLI<T>(runs: Promise<T>[]): Promise<T[]> {
+    // Reap both children before surfacing a failure from either one.
+    const results = await Promise.allSettled(runs)
+    return results.map(result => { if (result.status === 'rejected') throw result.reason; return result.value })
   }
   const noFile = '@/absent'
   test.each([
@@ -2992,7 +3085,7 @@ describe('SR-8 additional cases (synthetic evidence only)', () => {
     const unknown = run([{ v: 1, kind: 'unreviewed', key, at_mono_ms: 1 }])
     expect(unknown.status).toBe(1); expect(unknown.stdout.split('\n').filter(l => l.includes(' store ')).every(l => l.endsWith('verdict=missing'))).toBe(true)
   })
-  test('CLI check proves each recipient\'s Thread Memory compaction from its measurement file, inside the burst\'s server-clock store span only', () => {
+  function threadCompactionCLI() {
     const keys = sr8Personas(2), [alpha, beta] = keys as [string, string], { ledger } = pendingBurst(keys, channel, [])
     const accepted = ledger.filter(i => i.phase !== 'dropped')
     // Server clock: the burst's 4,000 acceptance stores span 1000..5000. The stub's
@@ -3003,23 +3096,37 @@ describe('SR-8 additional cases (synthetic evidence only)', () => {
         acks: [{ ack_mono_ms: 9_000_001 + n, connection_id: 'socket' }] }))),
       'e/compactions.jsonl': jsonl(keys.map(k => ({ key: k, kind: 'queue', before: '1:1', after: '1:2', inside: true }))) }
     for (const k of keys) files[`e/${k}.queue.jsonl`] = jsonl(accepted.flatMap((i, n) => i.key === k ? [{ kind: 'accepted', channel: i.channel, ts: i.ts, seq: n + 1 }] : []))
-    const run = (measured: string[], mark = 0) => {
-      const out = cli('check', ['@/e', '@/measurements', String(mark), '0', '1'], { ...files, measurements: measured.map(l => `${l}\n`).join('') }).stdout.trim().split('\n')
+    const run = async (measured: string[], mark = 0) => {
+      const child = await cliAsync('check', ['@/e', '@/measurements', String(mark), '0', '1'], { ...files, measurements: measured.map(l => `${l}\n`).join('') })
+      const out = child.stdout.trim().split('\n')
       return { compaction: out.filter(l => l.startsWith('recorded: sr8 compaction ')),
         others: out.filter(l => !l.startsWith('recorded: sr8 compaction ') && !l.startsWith('recorded: sr8 summary ')) }
     }
     const line = (stats: string, verdict: string) => [`recorded: sr8 compaction scenario=test-cli mode=strict population=100000 recipients=2 ${stats} limit=inside-burst verdict=${verdict}`]
     const startup = keys.map(k => compactionLine(k, 10, 900, 'rewritten')), alphaRewrite = compactionLine(alpha, 1500, 1600, 'rewritten')
     const skips = [compactionLine(alpha, 2000, 2100, 'skipped'), compactionLine(beta, 3000, 3100, 'skipped')]
-    const plain = run(stores), pass = run([...startup, ...stores, alphaRewrite, ...skips, compactionLine(beta, 4000, 4999, 'rewritten')])
+    return { run, line, stores, startup, alphaRewrite, skips, beta }
+  }
+  test('CLI check proves each recipient\'s Thread Memory compaction from its measurement file, inside the burst\'s server-clock store span only', async () => {
+    const { run, line, stores, startup, alphaRewrite, skips, beta } = threadCompactionCLI()
+    const [plain, pass] = await completeCLI([
+      run(stores), run([...startup, ...stores, alphaRewrite, ...skips, compactionLine(beta, 4000, 4999, 'rewritten')]),
+    ])
     expect(plain.compaction).toEqual(line('samples=2 required=4 queue=2 threads=0 rewritten=0 skipped=0 outside=0 window_ms=4000', 'missing'))
     expect(pass.compaction).toEqual(line('samples=4 required=4 queue=2 threads=2 rewritten=2 skipped=2 outside=2 window_ms=4000', 'pass'))
     expect(pass.others).toEqual(plain.others)
+  })
+  test('CLI check rejects Thread Memory compaction outside the server-clock span or before the byte mark', async () => {
+    const { run, line, stores, startup, alphaRewrite, skips, beta } = threadCompactionCLI()
+    const [outside, beforeMark] = await completeCLI([
+      run([...startup, ...stores, alphaRewrite, ...skips, compactionLine(beta, 9_000_100, 9_000_200, 'rewritten')]),
+      run([alphaRewrite, ...stores, ...skips, compactionLine(beta, 4000, 4999, 'rewritten')], alphaRewrite.length + 1),
+    ])
     // beta's rewrite inside the stub's push-to-ACK span is outside the server's: beta only skipped.
-    expect(run([...startup, ...stores, alphaRewrite, ...skips, compactionLine(beta, 9_000_100, 9_000_200, 'rewritten')]).compaction)
+    expect(outside.compaction)
       .toEqual(line('samples=3 required=4 queue=2 threads=1 rewritten=1 skipped=2 outside=3 window_ms=4000', 'fail'))
     // Entries before the byte mark are not read: alpha's rewrite precedes it.
-    expect(run([alphaRewrite, ...stores, ...skips, compactionLine(beta, 4000, 4999, 'rewritten')], alphaRewrite.length + 1).compaction)
+    expect(beforeMark.compaction)
       .toEqual(line('samples=3 required=4 queue=2 threads=1 rewritten=1 skipped=2 outside=0 window_ms=4000', 'fail'))
   })
   test('CLI seal passes the printer lost-join marker into the measured verdict', () => {
@@ -4865,62 +4972,7 @@ globalThis.fetch = async (_url, init) => {
         + ` limit=>=${roots} verdict=${kept ? 'pass' : 'fail'}`
     }))
   }))
-  test.each([false, true])('fault CLI declares plan-derived dependencies and sends both waves without withheld ACKs (tail release=%p)', withTail => withCLI((root, cli) => {
-    const e = composed(), batch = join(root, 'batches'), out = join(root, 'e'), state = join(root, 'state')
-    mkdirSync(batch); mkdirSync(join(state, 'queue'), { recursive: true })
-    const payloads = e.plan.items.map(i => ({ label: i.key, event: { channel: i.channel, ts: i.ts, user: i.sender, ...(i.root === '-' ? {} : { thread_ts: i.root }) } }))
-    for (const phase of ['roots', 'replies', 'dropped', 'held']) writeFileSync(join(batch, `${phase}.batch.jsonl`), lines(payloads.filter((_, n) => e.plan.items[n].phase === phase)))
-    const planned = e.plan.items.filter(i => i.key === e.plan.key && i.phase !== 'held').map(i => [i.phase, i.channel, i.ts, i.root, '-'].join('\t')).join('\n') + '\n'
-    writeFileSync(join(root, 'plan.tsv'), planned); writeFileSync(join(root, 'stub'), ''); writeFileSync(join(root, 'measurements'), '')
-    expect(cli('fault-plan', [batch, join(root, 'plan.tsv'), 'hang', '1', '1', out]).status).toBe(0)
-    const declared = JSON.parse(readFileSync(join(out, 'fault-plan.json'), 'utf8')).plan
-    expect(declared.items.map((i: any) => i.dependent)).toEqual(e.plan.items.map(i => i.dependent))
-    expect(existsSync(join(root, 'tail-release'))).toBe(false)
-    expect(cli('fault-burst', [out, 'http://127.0.0.1:1', join(root, 'stub'), state, join(root, 'measurements'), '0', '100',
-      ...(withTail ? [join(root, 'tail-release')] : [])]).status).toBe(0)
-    if (withTail) {
-      const tail = e.plan.items.filter(i => i.phase === 'replies' && i.key !== e.plan.key && !i.dependent).slice(-SR8_FAULT_TAIL_ITEMS)
-      const trace = readFileSync(join(root, 'tail-trace'), 'utf8').trim().split('\n').map(l => JSON.parse(l))
-      expect(tail).toHaveLength(SR8_FAULT_TAIL_ITEMS)
-      expect(trace[0]).toEqual({ event: 'release', pushed: e.plan.items.length - tail.length })
-      expect(trace.slice(1)).toEqual(tail.map(i => ({ event: 'tail', ordinal: i.ordinal, released: true })))
-    }
-    const ledger = readFileSync(join(out, 'fault-ledger.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l))
-    expect(ledger).toHaveLength(e.plan.items.length)
-    expect(ledger[0].ordinal).toBe(e.plan.items.find(i => i.phase === 'held')!.ordinal)
-    const pending = cli('fault-pending', [out]); expect(pending.status).toBe(0)
-    expect(String(pending.stdout).trim().split('\n')).toHaveLength(e.plan.items.filter(i => i.dependent).length)
-    expect(cli('fault-ids', [out]).status).toBe(0)
-    expect(cli('fault-body', [out, '0']).status).toBe(0)
-    expect(cli('fault-replayed', [out, '0', 'new-envelope']).status).toBe(0)
-    expect(cli('fault-replayed', [out, '0', 'new-envelope']).status).toBe(64)
-    // The retained original has not been replaced by the replay mapping.
-    const final = readFileSync(join(out, 'fault-ledger.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l))
-    expect(final.filter(l => l.ordinal === 0)).toHaveLength(2)
-    const control = JSON.parse(readFileSync(join(out, 'fault-plan.json'), 'utf8'))
-    for (const i of control.plan.items) i.dependent = false
-    writeFileSync(join(out, 'fault-plan.json'), JSON.stringify(control))
-    writeFileSync(join(root, 'measurements'), '')
-    writeFileSync(join(state, 'queue', `${e.plan.keys[1]}.jsonl`), '')
-    const healthy = join(root, 'healthy')
-    expect(cli('burst', [batch, 'http://127.0.0.1:1', join(root, 'stub'), state, healthy, '100', join(root, 'measurements'), '0']).status).toBe(0)
-    const ordinary = readFileSync(join(healthy, 'burst.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l))
-    expect(ordinary[0].phase).toBe('held')
-    expect(ordinary.filter(i => i.phase === 'roots')).toHaveLength(2 * SR8_BURST_JOINS)
-    rmSync(join(batch, 'held.batch.jsonl'))
-    expect(cli('burst', [batch, 'http://127.0.0.1:1', join(root, 'stub'), state, join(root, 'healthy-no-held'), '100']).status).toBe(0)
-    // The CPU profile's wave marks, only under SR8_PROFILE_DIR (none above); the
-    // script marks `end`. A fresh plan, stub, queues and measurements.
-    expect(readdirSync(join(root, 'profile'))).toEqual([])
-    writeFileSync(join(root, 'profile-on'), '')
-    writeFileSync(join(batch, 'held.batch.jsonl'), lines(payloads.filter((_, n) => e.plan.items[n].phase === 'held')))
-    rmSync(join(state, 'queue'), { recursive: true }); mkdirSync(join(state, 'queue'))
-    writeFileSync(join(root, 'stub'), ''); writeFileSync(join(root, 'measurements'), '')
-    const profiled = join(root, 'profiled')
-    expect(cli('fault-plan', [batch, join(root, 'plan.tsv'), 'hang', '1', '1', profiled]).status).toBe(0)
-    expect(cli('fault-burst', [profiled, 'http://127.0.0.1:1', join(root, 'stub'), state, join(root, 'measurements'), '0', '100']).status).toBe(0)
-    expect(readFileSync(join(root, 'profile/waves'), 'utf8')).toBe('held\nroots\nreplies-drops\n')
-  }, `
+  const faultCLITransport = `
 // Synthetic transport only in this copied CLI. No server or network is used.
 // The profile opt-in is set only when the test asks.
 { const base = resolve(import.meta.dir, '../../..'); mkdirSync(join(base, 'profile'), { recursive: true });
@@ -4956,7 +5008,89 @@ globalThis.fetch = async (_url, init) => {
   }
   return Response.json({ok:true,envelope_id:id});
 };
-`))
+`
+  function faultCLIInputs(root: string) {
+    const e = composed(), batch = join(root, 'batches'), out = join(root, 'e'), state = join(root, 'state')
+    mkdirSync(batch); mkdirSync(join(state, 'queue'), { recursive: true })
+    const payloads = e.plan.items.map(i => ({ label: i.key, event: { channel: i.channel, ts: i.ts, user: i.sender, ...(i.root === '-' ? {} : { thread_ts: i.root }) } }))
+    for (const phase of ['roots', 'replies', 'dropped', 'held']) writeFileSync(join(batch, `${phase}.batch.jsonl`), lines(payloads.filter((_, n) => e.plan.items[n].phase === phase)))
+    const planned = e.plan.items.filter(i => i.key === e.plan.key && i.phase !== 'held').map(i => [i.phase, i.channel, i.ts, i.root, '-'].join('\t')).join('\n') + '\n'
+    writeFileSync(join(root, 'plan.tsv'), planned); writeFileSync(join(root, 'stub'), ''); writeFileSync(join(root, 'measurements'), '')
+    return { e, batch, out, state }
+  }
+  // Idle med/max: 503/601 ms (no tail), 526/588 ms (tail) on gmahoney-dev2.
+  // Seven sequential cli children each allow 3000 ms; add 5 s for setup,
+  // assertions and output after a kill, with at least 10x host-load headroom.
+  const FAULT_CLI_WAVES_TIMEOUT_MS = 7 * 3000 + 5000
+  // Idle med/max: 493/515 ms on gmahoney-dev2. Three sequential cli children
+  // each allow 3000 ms, plus the same setup/assertion/kill-output margin.
+  const FAULT_CLI_HEALTHY_TIMEOUT_MS = 3 * 3000 + 5000
+  // Idle median ~331-335 ms, usual max 392 ms, retained max 656 ms on
+  // gmahoney-dev2. Two sequential cli children each allow 3000 ms, plus
+  // the same setup/assertion/kill-output margin.
+  const FAULT_CLI_PROFILE_TIMEOUT_MS = 2 * 3000 + 5000
+  test.each([false, true])('fault CLI declares plan-derived dependencies and sends both waves without withheld ACKs (tail release=%p)', withTail => withCLI((root, cli) => {
+    const { e, batch, out, state } = faultCLIInputs(root)
+    expect(cli('fault-plan', [batch, join(root, 'plan.tsv'), 'hang', '1', '1', out]).status).toBe(0)
+    const declared = JSON.parse(readFileSync(join(out, 'fault-plan.json'), 'utf8')).plan
+    expect(declared.items.map((i: any) => i.dependent)).toEqual(e.plan.items.map(i => i.dependent))
+    expect(existsSync(join(root, 'tail-release'))).toBe(false)
+    expect(cli('fault-burst', [out, 'http://127.0.0.1:1', join(root, 'stub'), state, join(root, 'measurements'), '0', '100',
+      ...(withTail ? [join(root, 'tail-release')] : [])]).status).toBe(0)
+    if (withTail) {
+      const tail = e.plan.items.filter(i => i.phase === 'replies' && i.key !== e.plan.key && !i.dependent).slice(-SR8_FAULT_TAIL_ITEMS)
+      const trace = readFileSync(join(root, 'tail-trace'), 'utf8').trim().split('\n').map(l => JSON.parse(l))
+      expect(tail).toHaveLength(SR8_FAULT_TAIL_ITEMS)
+      expect(trace[0]).toEqual({ event: 'release', pushed: e.plan.items.length - tail.length })
+      expect(trace.slice(1)).toEqual(tail.map(i => ({ event: 'tail', ordinal: i.ordinal, released: true })))
+    }
+    const ledger = readFileSync(join(out, 'fault-ledger.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l))
+    expect(ledger).toHaveLength(e.plan.items.length)
+    expect(ledger[0].ordinal).toBe(e.plan.items.find(i => i.phase === 'held')!.ordinal)
+    const pending = cli('fault-pending', [out]); expect(pending.status).toBe(0)
+    expect(String(pending.stdout).trim().split('\n')).toHaveLength(e.plan.items.filter(i => i.dependent).length)
+    expect(cli('fault-ids', [out]).status).toBe(0)
+    expect(cli('fault-body', [out, '0']).status).toBe(0)
+    expect(cli('fault-replayed', [out, '0', 'new-envelope']).status).toBe(0)
+    expect(cli('fault-replayed', [out, '0', 'new-envelope']).status).toBe(64)
+    // The retained original has not been replaced by the replay mapping.
+    const final = readFileSync(join(out, 'fault-ledger.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l))
+    expect(final.filter(l => l.ordinal === 0)).toHaveLength(2)
+    // Unprofiled fault children leave no wave marks.
+    expect(readdirSync(join(root, 'profile'))).toEqual([])
+  }, faultCLITransport), FAULT_CLI_WAVES_TIMEOUT_MS)
+  test('fault CLI healthy burst control sends held roots first and supports no held batch', () => withCLI((root, cli) => {
+    const { e, batch, out, state } = faultCLIInputs(root)
+    expect(cli('fault-plan', [batch, join(root, 'plan.tsv'), 'hang', '1', '1', out]).status).toBe(0)
+    const control = JSON.parse(readFileSync(join(out, 'fault-plan.json'), 'utf8'))
+    for (const i of control.plan.items) i.dependent = false
+    writeFileSync(join(out, 'fault-plan.json'), JSON.stringify(control))
+    writeFileSync(join(root, 'measurements'), '')
+    writeFileSync(join(state, 'queue', `${e.plan.keys[1]}.jsonl`), '')
+    const healthy = join(root, 'healthy')
+    expect(cli('burst', [batch, 'http://127.0.0.1:1', join(root, 'stub'), state, healthy, '100', join(root, 'measurements'), '0']).status).toBe(0)
+    const ordinary = readFileSync(join(healthy, 'burst.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l))
+    expect(ordinary[0].phase).toBe('held')
+    expect(ordinary.filter(i => i.phase === 'roots')).toHaveLength(2 * SR8_BURST_JOINS)
+    rmSync(join(batch, 'held.batch.jsonl'))
+    expect(cli('burst', [batch, 'http://127.0.0.1:1', join(root, 'stub'), state, join(root, 'healthy-no-held'), '100']).status).toBe(0)
+    // Unprofiled children leave no wave marks.
+    expect(readdirSync(join(root, 'profile'))).toEqual([])
+  }, faultCLITransport), FAULT_CLI_HEALTHY_TIMEOUT_MS)
+  test('fault CLI CPU profile records wave marks only when opted in', () => withCLI((root, cli) => {
+    const { e, batch, out, state } = faultCLIInputs(root)
+    // The copied transport ACKs every item using the healthy control plan in
+    // e/, independently of the profiled CLI's freshly generated fault plan.
+    const control = { plan: e.plan }
+    for (const i of control.plan.items) i.dependent = false
+    mkdirSync(out)
+    writeFileSync(join(out, 'fault-plan.json'), JSON.stringify(control))
+    writeFileSync(join(root, 'profile-on'), '')
+    const profiled = join(root, 'profiled')
+    expect(cli('fault-plan', [batch, join(root, 'plan.tsv'), 'hang', '1', '1', profiled]).status).toBe(0)
+    expect(cli('fault-burst', [profiled, 'http://127.0.0.1:1', join(root, 'stub'), state, join(root, 'measurements'), '0', '100']).status).toBe(0)
+    expect(readFileSync(join(root, 'profile/waves'), 'utf8')).toBe('held\nroots\nreplies-drops\n')
+  }, faultCLITransport), FAULT_CLI_PROFILE_TIMEOUT_MS)
   test('burst probes lead the second wave inside the burst, and pending-post refuses its burst-free form', () => withCLI((root, cli) => {
     const batch = join(root, 'batches'), out = join(root, 'e'), keys = sr8Personas(2)
     mkdirSync(batch); writeFileSync(join(root, 'stub'), '')
@@ -5172,17 +5306,6 @@ globalThis.fetch = async (_url, init) => {
     const off = JSON.parse(plain.stdout), on = JSON.parse(timed.stdout)
     expect(off[TEST_MEASUREMENTS_KEY]).toBe(true); expect(Object.hasOwn(off, TEST_MEASUREMENT_TIMINGS_KEY)).toBe(false)
     expect(on).toEqual({ ...off, [TEST_MEASUREMENT_TIMINGS_KEY]: true })
-    // Every population/mode/recipient combination used by test-44 has base
-    // attribution without enabling the extra per-event observers. Membership
-    // cases use this same generator at population 100000 / two recipients.
-    for (const c of sr8Combinations()) {
-      const child = spawnSync(process.execPath, [join(dir, 'sr8-evidence.ts'), 'config', c.mode, String(c.population), String(c.recipients), join(root, 'people'), '4100', '250'],
-        { env: hostSafeChildEnv(root, { extras: { SCENARIO_ROOT: root } }), encoding: 'utf8', timeout: 3000 })
-      expect(child.status).toBe(0)
-      const config = JSON.parse(child.stdout)
-      expect(config[TEST_MEASUREMENTS_KEY]).toBe(true)
-      expect(Object.hasOwn(config, TEST_MEASUREMENT_TIMINGS_KEY)).toBe(false)
-    }
     expect(config('other').status).not.toBe(0); expect(config('timings', 'timings').status).not.toBe(0)
     // Membership-load enables per-event timings; test-44 enables them only for diagnostics. Executable switch
     // controls live with the profile lifecycle controls in cpu-profile.test.ts.
@@ -5190,6 +5313,20 @@ globalThis.fetch = async (_url, init) => {
     expect(shells.filter(f => /\(timings\)|\bconfig\b.*\btimings\b/.test(source(f))).sort()).toEqual(['lib/membership-load.sh', 'test-44-fmk-thread-burst.sh'])
     const test44 = source('test-44-fmk-thread-burst.sh')
     expect(test44).toContain('if [[ "${CSCB_TEST_DIAGNOSTICS:-}" == 1 && "${CASE}" == burst ]]; then\n    # The server\'s diagnostic ack/append/save rows, read only by observe below.\n    config_args+=(timings)\nfi\nbun "${SR8}" config "${config_args[@]}" | write_config\n')
+  }))
+  // Every population/mode/recipient combination used by test-44 has base
+  // attribution without enabling the extra per-event observers. Membership
+  // cases use this same generator at population 100000 / two recipients.
+  test.each(sr8Combinations())('config keeps diagnostic timings off for SR8 combination %j', c => withCLI(root => {
+    const dir = join(root, 'tests/integration/fixtures')
+    writeFileSync(join(dir, 'fmk-texts.ts'), `console.log(${JSON.stringify({ TEST_MEASUREMENTS_KEY, TEST_MEASUREMENT_TIMINGS_KEY,
+      testTimerOverridesBlock: '{"queue_compact_interval_ms":250}' })}[process.argv[2]]);`)
+    const child = spawnSync(process.execPath, [join(dir, 'sr8-evidence.ts'), 'config', c.mode, String(c.population), String(c.recipients), join(root, 'people'), '4100', '250'],
+      { env: hostSafeChildEnv(root, { extras: { SCENARIO_ROOT: root } }), encoding: 'utf8', timeout: 3000 })
+    expect(child.status).toBe(0)
+    const config = JSON.parse(child.stdout)
+    expect(config[TEST_MEASUREMENTS_KEY]).toBe(true)
+    expect(Object.hasOwn(config, TEST_MEASUREMENT_TIMINGS_KEY)).toBe(false)
   }))
 })
 
