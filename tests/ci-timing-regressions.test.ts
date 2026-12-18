@@ -4865,62 +4865,7 @@ globalThis.fetch = async (_url, init) => {
         + ` limit=>=${roots} verdict=${kept ? 'pass' : 'fail'}`
     }))
   }))
-  test.each([false, true])('fault CLI declares plan-derived dependencies and sends both waves without withheld ACKs (tail release=%p)', withTail => withCLI((root, cli) => {
-    const e = composed(), batch = join(root, 'batches'), out = join(root, 'e'), state = join(root, 'state')
-    mkdirSync(batch); mkdirSync(join(state, 'queue'), { recursive: true })
-    const payloads = e.plan.items.map(i => ({ label: i.key, event: { channel: i.channel, ts: i.ts, user: i.sender, ...(i.root === '-' ? {} : { thread_ts: i.root }) } }))
-    for (const phase of ['roots', 'replies', 'dropped', 'held']) writeFileSync(join(batch, `${phase}.batch.jsonl`), lines(payloads.filter((_, n) => e.plan.items[n].phase === phase)))
-    const planned = e.plan.items.filter(i => i.key === e.plan.key && i.phase !== 'held').map(i => [i.phase, i.channel, i.ts, i.root, '-'].join('\t')).join('\n') + '\n'
-    writeFileSync(join(root, 'plan.tsv'), planned); writeFileSync(join(root, 'stub'), ''); writeFileSync(join(root, 'measurements'), '')
-    expect(cli('fault-plan', [batch, join(root, 'plan.tsv'), 'hang', '1', '1', out]).status).toBe(0)
-    const declared = JSON.parse(readFileSync(join(out, 'fault-plan.json'), 'utf8')).plan
-    expect(declared.items.map((i: any) => i.dependent)).toEqual(e.plan.items.map(i => i.dependent))
-    expect(existsSync(join(root, 'tail-release'))).toBe(false)
-    expect(cli('fault-burst', [out, 'http://127.0.0.1:1', join(root, 'stub'), state, join(root, 'measurements'), '0', '100',
-      ...(withTail ? [join(root, 'tail-release')] : [])]).status).toBe(0)
-    if (withTail) {
-      const tail = e.plan.items.filter(i => i.phase === 'replies' && i.key !== e.plan.key && !i.dependent).slice(-SR8_FAULT_TAIL_ITEMS)
-      const trace = readFileSync(join(root, 'tail-trace'), 'utf8').trim().split('\n').map(l => JSON.parse(l))
-      expect(tail).toHaveLength(SR8_FAULT_TAIL_ITEMS)
-      expect(trace[0]).toEqual({ event: 'release', pushed: e.plan.items.length - tail.length })
-      expect(trace.slice(1)).toEqual(tail.map(i => ({ event: 'tail', ordinal: i.ordinal, released: true })))
-    }
-    const ledger = readFileSync(join(out, 'fault-ledger.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l))
-    expect(ledger).toHaveLength(e.plan.items.length)
-    expect(ledger[0].ordinal).toBe(e.plan.items.find(i => i.phase === 'held')!.ordinal)
-    const pending = cli('fault-pending', [out]); expect(pending.status).toBe(0)
-    expect(String(pending.stdout).trim().split('\n')).toHaveLength(e.plan.items.filter(i => i.dependent).length)
-    expect(cli('fault-ids', [out]).status).toBe(0)
-    expect(cli('fault-body', [out, '0']).status).toBe(0)
-    expect(cli('fault-replayed', [out, '0', 'new-envelope']).status).toBe(0)
-    expect(cli('fault-replayed', [out, '0', 'new-envelope']).status).toBe(64)
-    // The retained original has not been replaced by the replay mapping.
-    const final = readFileSync(join(out, 'fault-ledger.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l))
-    expect(final.filter(l => l.ordinal === 0)).toHaveLength(2)
-    const control = JSON.parse(readFileSync(join(out, 'fault-plan.json'), 'utf8'))
-    for (const i of control.plan.items) i.dependent = false
-    writeFileSync(join(out, 'fault-plan.json'), JSON.stringify(control))
-    writeFileSync(join(root, 'measurements'), '')
-    writeFileSync(join(state, 'queue', `${e.plan.keys[1]}.jsonl`), '')
-    const healthy = join(root, 'healthy')
-    expect(cli('burst', [batch, 'http://127.0.0.1:1', join(root, 'stub'), state, healthy, '100', join(root, 'measurements'), '0']).status).toBe(0)
-    const ordinary = readFileSync(join(healthy, 'burst.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l))
-    expect(ordinary[0].phase).toBe('held')
-    expect(ordinary.filter(i => i.phase === 'roots')).toHaveLength(2 * SR8_BURST_JOINS)
-    rmSync(join(batch, 'held.batch.jsonl'))
-    expect(cli('burst', [batch, 'http://127.0.0.1:1', join(root, 'stub'), state, join(root, 'healthy-no-held'), '100']).status).toBe(0)
-    // The CPU profile's wave marks, only under SR8_PROFILE_DIR (none above); the
-    // script marks `end`. A fresh plan, stub, queues and measurements.
-    expect(readdirSync(join(root, 'profile'))).toEqual([])
-    writeFileSync(join(root, 'profile-on'), '')
-    writeFileSync(join(batch, 'held.batch.jsonl'), lines(payloads.filter((_, n) => e.plan.items[n].phase === 'held')))
-    rmSync(join(state, 'queue'), { recursive: true }); mkdirSync(join(state, 'queue'))
-    writeFileSync(join(root, 'stub'), ''); writeFileSync(join(root, 'measurements'), '')
-    const profiled = join(root, 'profiled')
-    expect(cli('fault-plan', [batch, join(root, 'plan.tsv'), 'hang', '1', '1', profiled]).status).toBe(0)
-    expect(cli('fault-burst', [profiled, 'http://127.0.0.1:1', join(root, 'stub'), state, join(root, 'measurements'), '0', '100']).status).toBe(0)
-    expect(readFileSync(join(root, 'profile/waves'), 'utf8')).toBe('held\nroots\nreplies-drops\n')
-  }, `
+  const faultCLITransport = `
 // Synthetic transport only in this copied CLI. No server or network is used.
 // The profile opt-in is set only when the test asks.
 { const base = resolve(import.meta.dir, '../../..'); mkdirSync(join(base, 'profile'), { recursive: true });
@@ -4956,7 +4901,89 @@ globalThis.fetch = async (_url, init) => {
   }
   return Response.json({ok:true,envelope_id:id});
 };
-`))
+`
+  function faultCLIInputs(root: string) {
+    const e = composed(), batch = join(root, 'batches'), out = join(root, 'e'), state = join(root, 'state')
+    mkdirSync(batch); mkdirSync(join(state, 'queue'), { recursive: true })
+    const payloads = e.plan.items.map(i => ({ label: i.key, event: { channel: i.channel, ts: i.ts, user: i.sender, ...(i.root === '-' ? {} : { thread_ts: i.root }) } }))
+    for (const phase of ['roots', 'replies', 'dropped', 'held']) writeFileSync(join(batch, `${phase}.batch.jsonl`), lines(payloads.filter((_, n) => e.plan.items[n].phase === phase)))
+    const planned = e.plan.items.filter(i => i.key === e.plan.key && i.phase !== 'held').map(i => [i.phase, i.channel, i.ts, i.root, '-'].join('\t')).join('\n') + '\n'
+    writeFileSync(join(root, 'plan.tsv'), planned); writeFileSync(join(root, 'stub'), ''); writeFileSync(join(root, 'measurements'), '')
+    return { e, batch, out, state }
+  }
+  // Idle med/max: 503/601 ms (no tail), 526/588 ms (tail) on gmahoney-dev2.
+  // Seven sequential cli children each allow 3000 ms; add 5 s for setup,
+  // assertions and output after a kill, with at least 10x host-load headroom.
+  const FAULT_CLI_WAVES_TIMEOUT_MS = 7 * 3000 + 5000
+  // Idle med/max: 493/515 ms on gmahoney-dev2. Three sequential cli children
+  // each allow 3000 ms, plus the same setup/assertion/kill-output margin.
+  const FAULT_CLI_HEALTHY_TIMEOUT_MS = 3 * 3000 + 5000
+  // Idle median ~331-335 ms, usual max 392 ms, retained max 656 ms on
+  // gmahoney-dev2. Two sequential cli children each allow 3000 ms, plus
+  // the same setup/assertion/kill-output margin.
+  const FAULT_CLI_PROFILE_TIMEOUT_MS = 2 * 3000 + 5000
+  test.each([false, true])('fault CLI declares plan-derived dependencies and sends both waves without withheld ACKs (tail release=%p)', withTail => withCLI((root, cli) => {
+    const { e, batch, out, state } = faultCLIInputs(root)
+    expect(cli('fault-plan', [batch, join(root, 'plan.tsv'), 'hang', '1', '1', out]).status).toBe(0)
+    const declared = JSON.parse(readFileSync(join(out, 'fault-plan.json'), 'utf8')).plan
+    expect(declared.items.map((i: any) => i.dependent)).toEqual(e.plan.items.map(i => i.dependent))
+    expect(existsSync(join(root, 'tail-release'))).toBe(false)
+    expect(cli('fault-burst', [out, 'http://127.0.0.1:1', join(root, 'stub'), state, join(root, 'measurements'), '0', '100',
+      ...(withTail ? [join(root, 'tail-release')] : [])]).status).toBe(0)
+    if (withTail) {
+      const tail = e.plan.items.filter(i => i.phase === 'replies' && i.key !== e.plan.key && !i.dependent).slice(-SR8_FAULT_TAIL_ITEMS)
+      const trace = readFileSync(join(root, 'tail-trace'), 'utf8').trim().split('\n').map(l => JSON.parse(l))
+      expect(tail).toHaveLength(SR8_FAULT_TAIL_ITEMS)
+      expect(trace[0]).toEqual({ event: 'release', pushed: e.plan.items.length - tail.length })
+      expect(trace.slice(1)).toEqual(tail.map(i => ({ event: 'tail', ordinal: i.ordinal, released: true })))
+    }
+    const ledger = readFileSync(join(out, 'fault-ledger.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l))
+    expect(ledger).toHaveLength(e.plan.items.length)
+    expect(ledger[0].ordinal).toBe(e.plan.items.find(i => i.phase === 'held')!.ordinal)
+    const pending = cli('fault-pending', [out]); expect(pending.status).toBe(0)
+    expect(String(pending.stdout).trim().split('\n')).toHaveLength(e.plan.items.filter(i => i.dependent).length)
+    expect(cli('fault-ids', [out]).status).toBe(0)
+    expect(cli('fault-body', [out, '0']).status).toBe(0)
+    expect(cli('fault-replayed', [out, '0', 'new-envelope']).status).toBe(0)
+    expect(cli('fault-replayed', [out, '0', 'new-envelope']).status).toBe(64)
+    // The retained original has not been replaced by the replay mapping.
+    const final = readFileSync(join(out, 'fault-ledger.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l))
+    expect(final.filter(l => l.ordinal === 0)).toHaveLength(2)
+    // Unprofiled fault children leave no wave marks.
+    expect(readdirSync(join(root, 'profile'))).toEqual([])
+  }, faultCLITransport), FAULT_CLI_WAVES_TIMEOUT_MS)
+  test('fault CLI healthy burst control sends held roots first and supports no held batch', () => withCLI((root, cli) => {
+    const { e, batch, out, state } = faultCLIInputs(root)
+    expect(cli('fault-plan', [batch, join(root, 'plan.tsv'), 'hang', '1', '1', out]).status).toBe(0)
+    const control = JSON.parse(readFileSync(join(out, 'fault-plan.json'), 'utf8'))
+    for (const i of control.plan.items) i.dependent = false
+    writeFileSync(join(out, 'fault-plan.json'), JSON.stringify(control))
+    writeFileSync(join(root, 'measurements'), '')
+    writeFileSync(join(state, 'queue', `${e.plan.keys[1]}.jsonl`), '')
+    const healthy = join(root, 'healthy')
+    expect(cli('burst', [batch, 'http://127.0.0.1:1', join(root, 'stub'), state, healthy, '100', join(root, 'measurements'), '0']).status).toBe(0)
+    const ordinary = readFileSync(join(healthy, 'burst.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l))
+    expect(ordinary[0].phase).toBe('held')
+    expect(ordinary.filter(i => i.phase === 'roots')).toHaveLength(2 * SR8_BURST_JOINS)
+    rmSync(join(batch, 'held.batch.jsonl'))
+    expect(cli('burst', [batch, 'http://127.0.0.1:1', join(root, 'stub'), state, join(root, 'healthy-no-held'), '100']).status).toBe(0)
+    // Unprofiled children leave no wave marks.
+    expect(readdirSync(join(root, 'profile'))).toEqual([])
+  }, faultCLITransport), FAULT_CLI_HEALTHY_TIMEOUT_MS)
+  test('fault CLI CPU profile records wave marks only when opted in', () => withCLI((root, cli) => {
+    const { e, batch, out, state } = faultCLIInputs(root)
+    // The copied transport ACKs every item using the healthy control plan in
+    // e/, independently of the profiled CLI's freshly generated fault plan.
+    const control = { plan: e.plan }
+    for (const i of control.plan.items) i.dependent = false
+    mkdirSync(out)
+    writeFileSync(join(out, 'fault-plan.json'), JSON.stringify(control))
+    writeFileSync(join(root, 'profile-on'), '')
+    const profiled = join(root, 'profiled')
+    expect(cli('fault-plan', [batch, join(root, 'plan.tsv'), 'hang', '1', '1', profiled]).status).toBe(0)
+    expect(cli('fault-burst', [profiled, 'http://127.0.0.1:1', join(root, 'stub'), state, join(root, 'measurements'), '0', '100']).status).toBe(0)
+    expect(readFileSync(join(root, 'profile/waves'), 'utf8')).toBe('held\nroots\nreplies-drops\n')
+  }, faultCLITransport), FAULT_CLI_PROFILE_TIMEOUT_MS)
   test('burst probes lead the second wave inside the burst, and pending-post refuses its burst-free form', () => withCLI((root, cli) => {
     const batch = join(root, 'batches'), out = join(root, 'e'), keys = sr8Personas(2)
     mkdirSync(batch); writeFileSync(join(root, 'stub'), '')
