@@ -525,7 +525,7 @@ const SOURCE_SURFACES: [RegExp, string][] = [
   [/^src\/slack-log-redaction\.ts$/, 'the Slack log redactor, whose input can hold tokens and URLs'],
   [/^src\/reaction-log-fields\.ts$/, 'the shared reaction log renderer, whose fields can hold Slack tokens and URLs and whose persona references carry configured names'],
   [/^src\/reload[\w-]*\.ts$/, 'the reload controller, preview or apply'],
-  [/^src\/clean-restart-intent\.ts$/, 'the named restart handler, which reads operator input and logs described failures when marking a stop'],
+  [/^src\/clean-restart-intent\.ts$/, 'the named restart handler, which reads operator input and logs described failures when marking a stop, and the named-restart transport, which carries untrusted agent IDs and raw replies while the handoff parser returns a refusal reason for the CLI to redact'],
   [/^src\/retired-keys\.ts$/, 'the retired-key record, which stores operator-supplied handoff identities and reports read and write failures'],
   [/^src\/handoff-outcome\.ts$/, 'the handoff outcome renderer and sink, which send redacted request and agent IDs to clean_restart.log and server.log'],
   // The modules the raw-error sweep touched whose output carries an agent-director or Slack failure's text (now
@@ -541,7 +541,6 @@ const SOURCE_SURFACES: [RegExp, string][] = [
   [/^src\/health-check\.ts$/, 'the health check, whose lines carry agent-director failure text'],
   [/^src\/cli\.ts$/, 'the CLI, which loads the config and logs agent-director failure text'],
   [/^src\/cli-teardown\.ts$/, 'CLI precheck, teardown and handoff diagnostics carry agent-director failures, operator-supplied IDs and server refusals to the terminal and clean_restart.log'],
-  [/^src\/clean-restart-intent\.ts$/, 'the named-restart transport carries untrusted agent IDs and raw replies, and the handoff parser returns a refusal reason for the CLI to redact'],
   [/^src\/agent-director-template\.ts$/, "the template install and refresh, whose lines and startup error carry agent-director failure text"],
   [/^src\/ad-error-class\.ts$/, "the agent-director error classifier, whose reported message carries agent-director failure text (an error's description) to log lines"],
   [/^src\/ad-settings\.ts$/, "the agent-director settings reader, which reads agent-director's config.toml and logs a refused read's reason"],
