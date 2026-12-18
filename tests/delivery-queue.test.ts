@@ -22,7 +22,8 @@ import { createMemoryHoldResolver } from '../src/memory-holds.ts'
 import { createDeliveryQueue as createMainDeliveryQueue, isQueueRecord as isMainQueueRecord } from './fixtures/main-delivery-queue/delivery-queue.ts'
 import { QueueAppendCancelled, type QueueAcceptDecision } from '../src/delivery-queue.ts'
 import { createQueueItemReader, watchQueueItems } from '../src/delivery-queue.ts'
-import { COMPACTION_JOIN, COMPACTION_PUMP_LIMIT, COMPACTION_TIME, compactionControlRecords, compactionProbe, compactionSlack, compactionTurn, compactionWorkCounter, largeCompactionRecords } from './test-helpers/delivery-queue-compaction.ts'
+import { COMPACTION_JOIN, COMPACTION_PUMP_LIMIT, COMPACTION_TIME, compactionControlRecords, compactionProbe, compactionSlack, compactionWorkCounter, largeCompactionRecords, pumpCompactionPreparation } from './test-helpers/delivery-queue-compaction.ts'
+import * as compactionHelpers from './test-helpers/delivery-queue-compaction.ts'
 import compactionGolden from './fixtures/delivery-queue-compaction-golden.json'
 
 let dir: string
@@ -4253,19 +4254,92 @@ describe('b.wp5 queue compaction preparation', () => {
     expect(q.startupFindings()).toEqual([])
     return q
   }
-  async function pumpUntil(done: () => boolean, step: () => void | Promise<void> = () => {}) {
-    for (let turn = 0; turn < COMPACTION_PUMP_LIMIT && !done(); turn++) { await step(); await compactionTurn() }
+  /** Every held preparation yield is visited; disk waits use the work promise. */
+  async function pumpPreparation(probe: ReturnType<typeof compactionProbe>, work: Promise<unknown>, done: () => boolean,
+    paused: () => void | Promise<void> = () => {}) {
+    await pumpCompactionPreparation(probe, work, paused)
     expect(done()).toBe(true)
-  }
-  /** Every actual preparation yield is individually held and released. */
-  async function pumpPreparation(probe: ReturnType<typeof compactionProbe>, done: () => boolean, paused: () => void | Promise<void> = () => {}) {
-    await pumpUntil(done, async () => {
-      if (probe.paused) { await paused(); probe.release() }
-    })
   }
   const finish = (work: Promise<void>, state: { done: boolean; error?: unknown }) => work.then(
     () => { state.done = true }, error => { state.error = error; state.done = true },
   )
+
+  test('preparation pump bounds a preparation that keeps yielding', async () => {
+    const probe = compactionProbe()
+    let running = true, resumed = 0, work: Promise<void> | undefined
+    try {
+      probe.arm()
+      work = (async () => { while (running) { await yieldToEventLoop(); resumed++ } })()
+      await expect(pumpCompactionPreparation(probe, work)).rejects.toThrow('compaction preparation yield limit exceeded')
+      expect(resumed).toBe(COMPACTION_PUMP_LIMIT)
+      expect(probe.paused).toBe(true)
+    } finally { running = false; probe.restore(); await work }
+  })
+
+  test('preparation pump awaits a deferred native fsync callback without spending preparation turns', async () => {
+    const probe = compactionProbe()
+    const fsyncReached = Promise.withResolvers<void>(), workJoined = Promise.withResolvers<void>(), pollAttempted = Promise.withResolvers<void>()
+    let armed = false, deferred = false, delivered = false, held = false, joined = false, released = 0, releasedAtHold = 0, polls = 0
+    let release: (() => void) | undefined, work: Promise<void> | undefined, pumping: Promise<void> | undefined
+    const turn = compactionHelpers.compactionTurn
+    const poll = spyOn(compactionHelpers, 'compactionTurn').mockImplementation(() => {
+      if (held) { polls++; pollAttempted.resolve() }
+      return turn()
+    })
+    const io = durableIo({ base: { ...fs, fsync(fd: number, callback: (error: NodeJS.ErrnoException | null) => void) {
+      if (!armed || deferred || !fs.fstatSync(fd).isFile()) { fs.fsync(fd, callback); return }
+      deferred = true
+      fs.fsync(fd, error => {
+        if (!armed) { callback(error); return }
+        let done = false
+        release = () => { if (done) return; done = true; delivered = true; held = false; callback(error) }
+        held = true; releasedAtHold = released; fsyncReached.resolve()
+      })
+    } } as typeof fs })
+    try {
+      const q = await loadFixture(largeCompactionRecords(), { fs: io.fs })
+      const state = { done: false }
+      armed = true; probe.arm(); work = finish(q.compact('alpha'), state)
+      // A transparent promise-compatible observer records joining the actual
+      // pending rewrite. Await must use its then method, not Promise's native
+      // fast path. The original poller ignores this work argument entirely.
+      const observed: Promise<void> = {
+        then(resolve, reject) {
+          if (probe.writing) { joined = true; workJoined.resolve() }
+          return work!.then(resolve, reject)
+        },
+        catch: reject => work!.catch(reject),
+        finally: callback => work!.finally(callback),
+        [Symbol.toStringTag]: 'Promise',
+      }
+      pumping = pumpPreparation(probe, observed, () => state.done, () => { released++ })
+      await Promise.race([fsyncReached.promise, pumping])
+      expect(held).toBe(true)
+      // Delivery stays held until this scheduling oracle has run. A slower
+      // poll cannot release I/O and turn the broken poller into a passing case.
+      await Promise.race([workJoined.promise, pollAttempted.promise, pumping])
+      expect(polls).toBe(0)
+      expect(joined).toBe(true)
+      expect(released).toBe(releasedAtHold)
+      expect(delivered).toBe(false)
+      expect(state.done).toBe(false)
+      release!()
+      await pumping
+      expect(state).not.toHaveProperty('error')
+      expect(released).toBeGreaterThan(0)
+      expect(deferred).toBe(true)
+      expect(delivered).toBe(true)
+      expect(probe.images).toHaveLength(1)
+      const bytes = fs.readFileSync(queuePath(dir))
+      expect(bytes).toEqual(Buffer.concat(probe.images[0]!.chunks))
+      expect(q.items('alpha')).toHaveLength(4096)
+      expect(io.paths.size).toBe(0)
+      assertNoLeak({ bytes })
+    } finally {
+      armed = false; release?.(); probe.restore(); poll.mockRestore()
+      await work; await pumping?.catch(() => {}); await io.idle()
+    }
+  })
 
   test('a peer acceptance started during large selection is durable before alpha enters rewrite', async () => {
     const probe = compactionProbe()
@@ -4288,7 +4362,7 @@ describe('b.wp5 queue compaction preparation', () => {
       startPeer = true
       probe.arm(() => { peerDoneAtRewrite = peerDone })
       work = finish(q.compact('alpha'), state)
-      await pumpPreparation(probe, () => state.done, async () => {
+      await pumpPreparation(probe, work, () => state.done, async () => {
         // A fixed microtask allowance lets the independent append finish while
         // alpha is paused at its own yield, without giving alpha extra work.
         for (let i = 0; i < 64; i++) await Promise.resolve()
@@ -4307,7 +4381,7 @@ describe('b.wp5 queue compaction preparation', () => {
       const q = await loadFixture(largeCompactionRecords())
       const state = { done: false }
       probe.arm(); work = finish(q.compact('alpha'), state)
-      await pumpPreparation(probe, () => state.done)
+      await pumpPreparation(probe, work, () => state.done)
       expect(state).not.toHaveProperty('error')
       expect(probe.images).toHaveLength(1)
       const image = probe.images[0]!, bytes = fs.readFileSync(queuePath(dir))
@@ -4339,7 +4413,7 @@ describe('b.wp5 queue compaction preparation', () => {
       const q = await loadFixture([record])
       const state = { done: false }
       probe.arm(); work = finish(q.compact('alpha'), state)
-      await pumpPreparation(probe, () => state.done)
+      await pumpPreparation(probe, work, () => state.done)
       expect(state).not.toHaveProperty('error')
       expect(probe.images).toHaveLength(1)
       const chunks = probe.images[0]!.chunks
@@ -4361,7 +4435,7 @@ describe('b.wp5 queue compaction preparation', () => {
       counter = compactionWorkCounter()
       const state = { done: false }
       probe.arm(); work = finish(q.compact('alpha'), state)
-      await pumpPreparation(probe, () => state.done)
+      await pumpPreparation(probe, work, () => state.done)
       counter.restore()
       expect(state).not.toHaveProperty('error')
       const selection = counter.samples.filter(sample => sample.phase === 'queue-compact-selection')
@@ -4399,7 +4473,7 @@ describe('b.wp5 queue compaction preparation', () => {
       const reader = createQueueItemReader(q, 'alpha'); reader()
       const state = { done: false }
       phase = ''; probe.arm(); work = finish(q.compact('alpha', () => alive), state)
-      await pumpPreparation(probe, () => state.done, () => {
+      await pumpPreparation(probe, work, () => state.done, () => {
         if (phase === 'queue-compact-stringify') { alive = false; cancelledDuringEncoding = true }
       })
       expect(state).not.toHaveProperty('error')
@@ -4454,7 +4528,7 @@ describe('b.wp5 queue compaction preparation', () => {
       saved = initialSaved; lookups = 0
       const state = { done: false }
       probe.arm(); work = finish(q.compact('alpha'), state)
-      await pumpPreparation(probe, () => state.done, () => {
+      await pumpPreparation(probe, work, () => state.done, () => {
         if (!changed && lookups) { saved = !saved; changed = true }
       })
       expect(state).not.toHaveProperty('error')
@@ -4479,7 +4553,7 @@ describe('b.wp5 queue compaction preparation', () => {
       const reader = createQueueItemReader(q, 'alpha'); reader()
       const state = { done: false }
       probe.arm(); work = finish(q.compact('alpha', () => alive), state)
-      await pumpPreparation(probe, () => state.done, () => { alive = false; cancelled = true })
+      await pumpPreparation(probe, work, () => state.done, () => { alive = false; cancelled = true })
       expect(state).not.toHaveProperty('error')
       if (cancelled) {
         expect(probe.images).toEqual([])
@@ -4491,7 +4565,7 @@ describe('b.wp5 queue compaction preparation', () => {
   })
 
   test.each(['accept', 'hold', 'reminder', 'publication', 'stop', 'write-failure'] as const)('complete indexes and serialized facts survive %s racing every preparation yield', async race => {
-    const probe = compactionProbe(), gate = heldStep()
+    const probe = compactionProbe(), gate = heldStep(), durabilityReached = Promise.withResolvers<void>()
     let holding = false, failWrite = false, atDurability = false, badSnapshot = false, notifications = 0
     let queued = false, work: Promise<void> | undefined, raced: Promise<unknown> | undefined
     let unwatch: (() => void) | undefined
@@ -4499,7 +4573,7 @@ describe('b.wp5 queue compaction preparation', () => {
     const io = durableIo({ beforeWrite(write) {
       if (failWrite && write.path.endsWith('.tmp')) throw new Error('EIO compaction preparation control')
     }, before(step) {
-      if (holding && step.op === 'fsync' && step.path.endsWith('.tmp')) { atDurability = true; return gate.promise }
+      if (holding && step.op === 'fsync' && step.path.endsWith('.tmp')) { atDurability = true; durabilityReached.resolve(); return gate.promise }
     } })
     try {
       const records = compactionControlRecords(true)
@@ -4530,16 +4604,16 @@ describe('b.wp5 queue compaction preparation', () => {
       holding = true; probe.arm(); work = finish(q.compact('alpha'), state)
       // Before-fix has no preparation yields; fall back to the durability hold
       // for unchanged atomicity controls. With slicing, visit EVERY yield.
-      await pumpUntil(() => state.done || atDurability, () => {
-        if (probe.paused) { check(); enqueue(); probe.release() }
+      await pumpPreparation(probe, Promise.race([work, durabilityReached.promise]), () => state.done || atDurability, () => {
+        check(); enqueue()
       })
       if (atDurability) { check(); enqueue() }
       expect(badSnapshot).toBe(false)
       expect(fs.readFileSync(queuePath(dir))).toEqual(beforeBytes)
       if (race === 'write-failure' && atDurability) gate.fail(new Error('EIO compaction preparation control'))
       else gate.release()
-      await pumpUntil(() => state.done)
       await work
+      expect(state.done).toBe(true)
       if (race === 'write-failure') {
         expect(String(state.error)).toContain('EIO compaction preparation control')
         expect(q.items('alpha')).toEqual(before)

@@ -51,7 +51,8 @@ export function largeCompactionRecords(): QueueRecord[] {
 
 const nativeImmediate = globalThis.setImmediate
 export const compactionTurn = () => new Promise<void>(resolve => nativeImmediate(resolve))
-/** A finite scheduler watchdog, not an elapsed-time/product performance bound. */
+/** Maximum probe-held preparation continuations released by one pump.
+ * Native I/O waits never consume this deterministic work budget. */
 export const COMPACTION_PUMP_LIMIT = 32768
 
 /** Observe the real journal entry, and hold only preparation's existing event-loop
@@ -59,6 +60,8 @@ export const COMPACTION_PUMP_LIMIT = 32768
 export function compactionProbe() {
   let armed = false, writing = false
   const pending: Array<() => void> = []
+  let changed = Promise.withResolvers<void>()
+  const notify = () => { const previous = changed; changed = Promise.withResolvers<void>(); previous.resolve() }
   const images: Array<{ path: string; chunks: readonly Uint8Array[]; chunked: boolean }> = []
   let onRewrite: (() => void) | undefined
   const create = journal.createDurableJournal
@@ -66,26 +69,52 @@ export function compactionProbe() {
     const actual = create(options)
     return { ...actual,
       rewrite(...args: Parameters<typeof actual.rewrite>) {
-        if (armed) { writing = true; images.push({ path: args[0], chunks: [args[1]], chunked: false }); onRewrite?.() }
+        if (armed) { writing = true; images.push({ path: args[0], chunks: [args[1]], chunked: false }); notify(); onRewrite?.() }
         return actual.rewrite(...args)
       },
       rewriteChunks(...args: Parameters<typeof actual.rewriteChunks>) {
-        if (armed) { writing = true; images.push({ path: args[0], chunks: args[1], chunked: true }); onRewrite?.() }
+        if (armed) { writing = true; images.push({ path: args[0], chunks: args[1], chunked: true }); notify(); onRewrite?.() }
         return actual.rewriteChunks(...args)
       },
     }
   })
   const immediate = spyOn(globalThis, 'setImmediate').mockImplementation(((callback: (...args: unknown[]) => void, ...args: unknown[]) => {
     if (!armed || writing) return nativeImmediate(callback, ...args)
-    return nativeImmediate(() => { if (armed) pending.push(() => callback(...args)); else callback(...args) })
+    return nativeImmediate(() => { if (armed) { pending.push(() => callback(...args)); notify() } else callback(...args) })
   }) as typeof setImmediate)
   return {
     images,
     get paused() { return pending.length > 0 },
     get writing() { return writing },
+    async next(work: Promise<unknown>): Promise<'paused' | 'writing' | 'done'> {
+      for (;;) {
+        const notification = changed.promise
+        if (pending.length) return 'paused'
+        if (writing) return 'writing'
+        if (!armed) { await work; return 'done' }
+        // Includes load/rollback I/O before the first preparation yield.
+        const event = await Promise.race([notification.then(() => 'changed'), work.then(() => 'done')])
+        if (event === 'done') return 'done'
+      }
+    },
     arm(beforeRewrite?: () => void) { armed = true; writing = false; images.length = 0; onRewrite = beforeRewrite },
     release() { pending.shift()?.() },
-    restore() { armed = false; for (const resume of pending.splice(0)) resume(); immediate.mockRestore(); factory.mockRestore() },
+    restore() { armed = false; for (const resume of pending.splice(0)) resume(); notify(); immediate.mockRestore(); factory.mockRestore() },
+  }
+}
+
+/** Visit each held yield. A false callback leaves that yield held for an
+ * assertion/cancellation; otherwise the bound counts only released yields.
+ * Actual I/O is awaited on work, with Bun's case timeout as the hang guard. */
+export async function pumpCompactionPreparation(probe: ReturnType<typeof compactionProbe>, work: Promise<unknown>,
+  paused: () => void | boolean | Promise<void | boolean> = () => {}) {
+  let released = 0
+  for (;;) {
+    const step = await probe.next(work)
+    if (step !== 'paused') { await work; return }
+    if (released === COMPACTION_PUMP_LIMIT) throw new Error('compaction preparation yield limit exceeded')
+    if (await paused() === false) return
+    probe.release(); released++
   }
 }
 

@@ -1011,6 +1011,7 @@ describe('chunk-list rewrite', () => {
    * are delivered manually, so its idle() deliberately tracks metadata alone. */
   function callbackWrites() {
     const r = recordingFs()
+    let nextWrite = Promise.withResolvers<void>()
     const calls: Array<{
       bytes: Uint8Array; offset: number; length: number; snapshot: Buffer<ArrayBuffer>; done: boolean
       finish: (limit?: number, error?: Error) => number
@@ -1031,6 +1032,7 @@ describe('chunk-list rewrite', () => {
           },
         }
         calls.push(call)
+        const notification = nextWrite; nextWrite = Promise.withResolvers<void>(); notification.resolve()
         if (automatic) queueMicrotask(() => call.finish())
       },
     } as typeof fs
@@ -1039,9 +1041,16 @@ describe('chunk-list rewrite', () => {
       await r.io.idle()
       await new Promise<void>(resolve => immediate(resolve))
     }
-    async function until(predicate: () => boolean) {
-      for (let turnNumber = 0; turnNumber < 128 && !predicate(); turnNumber++) await turn()
-      expect(predicate(), 'rewrite reached the next manually driven boundary within 128 turns').toBe(true)
+    async function until(predicate: () => boolean, work: Promise<unknown>) {
+      for (;;) {
+        const notification = nextWrite.promise
+        if (predicate()) break
+        // Opening/syncing between callbacks can take any number of turns.
+        // Stop on a real callback or operation completion, never a spin cap.
+        const completed = await Promise.race([notification.then(() => false), work.then(() => true)])
+        if (completed) break
+      }
+      expect(predicate(), 'rewrite reached the next manually driven boundary').toBe(true)
     }
     return { r, seam, calls, turn, until, completedBytes: () => completedBytes,
       release() { automatic = true; for (const call of calls) call.finish() },
@@ -1066,7 +1075,7 @@ describe('chunk-list rewrite', () => {
     rewriting.catch(() => {})
     try {
       for (let index = 0; index < pieceCount + 1; index++) {
-        await h.until(() => h.calls.length > index)
+        await h.until(() => h.calls.length > index, rewriting)
         const call = h.calls[index]!, before = h.completedBytes(), yieldCount = yields.length
         expect(call.length).toBeLessThanOrEqual(size)
         expect(Buffer.from(call.bytes.subarray(call.offset, call.offset + call.length)))
@@ -1110,7 +1119,7 @@ describe('chunk-list rewrite', () => {
     const outcome = rewriting.then(() => undefined, failure => failure)
     try {
       for (let index = 0; index < 4; index++) {
-        await h.until(() => h.calls.length > index)
+        await h.until(() => h.calls.length > index, rewriting)
         const call = h.calls[index]!
         await h.turn()
         expect(Buffer.from(call.bytes)).toEqual(call.snapshot)
@@ -1143,18 +1152,18 @@ describe('chunk-list rewrite', () => {
     try {
       // Complete each borrowed first piece, then hold alpha's first assembled
       // piece across every subsequent beta piece and its own short-write retry.
-      await alpha.until(() => alpha.calls.length === 1); alpha.calls[0]!.finish()
-      await beta.until(() => beta.calls.length === 1); beta.calls[0]!.finish()
-      await alpha.until(() => alpha.calls.length === 2)
+      await alpha.until(() => alpha.calls.length === 1, rewritingA); alpha.calls[0]!.finish()
+      await beta.until(() => beta.calls.length === 1, rewritingB); beta.calls[0]!.finish()
+      await alpha.until(() => alpha.calls.length === 2, rewritingA)
       const held = alpha.calls[1]!
       held.finish(size - 13)
-      await alpha.until(() => alpha.calls.length === 3)
+      await alpha.until(() => alpha.calls.length === 3, rewritingA)
       const retry = alpha.calls[2]!
       expect(retry.bytes).toBe(held.bytes)
       expect(retry.offset).toBe(size - 13); expect(retry.length).toBe(13)
       const betaPieces = Math.ceil(b.image.length / size)
       for (let index = 1; index < betaPieces; index++) {
-        await beta.until(() => beta.calls.length > index)
+        await beta.until(() => beta.calls.length > index, rewritingB)
         const call = beta.calls[index]!
         expect(call.bytes.buffer).not.toBe(retry.bytes.buffer)
         expect(Buffer.from(retry.bytes)).toEqual(retry.snapshot)

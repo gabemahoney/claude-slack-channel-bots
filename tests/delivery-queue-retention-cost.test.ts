@@ -8,7 +8,7 @@ import { createThreadMemory, type ThreadMemory } from '../src/thread-memory.ts'
 import * as attribution from '../src/test-stall-attribution.ts'
 import { acceptedRecord, deliveredRecord, fixedRecord, heldSlackInput, memoryHold, queuePath, seedQueue, unknownRootPostHold } from './test-helpers/delivery-queue.ts'
 import { joinRecord, seedThreads, threadHeader, threadJoin } from './test-helpers/thread-memory.ts'
-import { COMPACTION_JOIN, COMPACTION_PUMP_LIMIT, compactionProbe, compactionSlack, compactionTurn } from './test-helpers/delivery-queue-compaction.ts'
+import { COMPACTION_JOIN, COMPACTION_PUMP_LIMIT, compactionProbe, compactionSlack, compactionTurn, pumpCompactionPreparation } from './test-helpers/delivery-queue-compaction.ts'
 import { durableIo, heldStep } from './test-helpers/durable-io.ts'
 import { assertNoLeak, writtenFile } from './test-helpers/credentials.ts'
 
@@ -382,12 +382,9 @@ test('cancellation at the charged-build yield stops retention queries and preser
     expect(initial.reset).toBe(true)
     probe.arm()
     pending = queue.compact('alpha', () => alive).then(() => { done = true })
-    for (let turn = 0; turn < COMPACTION_PUMP_LIMIT && !done; turn++) {
-      await compactionTurn()
-      if (!probe.paused) continue
-      if (h.counts().builds > 0) { reached = true; alive = false; break }
-      probe.release()
-    }
+    await pumpCompactionPreparation(probe, pending, () => {
+      if (h.counts().builds > 0) { reached = true; alive = false; return false }
+    })
     expect(reached).toBe(true)
     expect(probe.paused).toBe(true)
     const queries = h.counts().queries
@@ -395,10 +392,7 @@ test('cancellation at the charged-build yield stops retention queries and preser
     probe.release()
     // A missing cancellation check must fail the work-cessation assertion,
     // while the finite pump still drains the mutant for reliable teardown.
-    for (let turn = 0; turn < COMPACTION_PUMP_LIMIT && !done; turn++) {
-      await compactionTurn()
-      if (probe.paused) probe.release()
-    }
+    await pumpCompactionPreparation(probe, pending)
     expect(done).toBe(true)
     await pending
     expect(h.counts().queries).toBe(queries)
