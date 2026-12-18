@@ -3,7 +3,7 @@
  * Called by Test 26 in its private HOME, at settle_ms 1500 and 0.
  */
 import assert from 'node:assert/strict'
-import { appendFileSync, existsSync, lstatSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { join, resolve } from 'node:path'
 import { captureLiveLife, waitForLifeExit } from './ended-life.ts'
@@ -22,7 +22,7 @@ const { installSlackChannelBotTemplate } = await moduleAt('agent-director-templa
 const { getClient, closeClient } = await moduleAt('agent-director-client')
 const { initOutageState } = await moduleAt('outage-state')
 const { installAdSettings, adSettleMsInEffect, adSettleWaitMsInEffect, AD_STATE_SETTLE_MAX_MS } = await moduleAt('ad-settings')
-const { personaKey, personaInstanceId } = await moduleAt('persona-identity')
+const { cscbServerLabelValue, personaKey, personaInstanceId } = await moduleAt('persona-identity')
 const { resolvePersonaConfig, resolveServerStateDir } = await moduleAt('config')
 const { preparePersonaSystemPrompts } = await moduleAt('bot-system-prompt')
 const { TAG_DESCRIPTION } = await moduleAt('tag-description')
@@ -70,6 +70,9 @@ async function main() {
   installAdSettings({ home: () => process.env.HOME, log: () => {} })
   assert.equal(adSettleMsInEffect(), settleMs, 'production settings reader did not read this scenario config')
   assert.equal(adSettleWaitMsInEffect(), settleMs)
+  const stateDir = resolveServerStateDir()
+  mkdirSync(stateDir, { recursive: true })
+  sm.setCscbServerLabelValue(cscbServerLabelValue(realpathSync(stateDir)))
   sm.setDeliveryPersonaLookup((wanted: string) => wanted === key ? persona : undefined, () => config)
   sm.setConfiguredPersonaQuery((wanted: string) => wanted === key)
   sm.setSystemPromptPreparer((launched: unknown) => preparePersonaSystemPrompts(launched, config, resolveServerStateDir()))

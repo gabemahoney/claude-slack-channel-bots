@@ -1043,10 +1043,11 @@ t18_cycle_keep_fifo_evidence() {
     require_ci_image t18_cycle_keep_fifo_evidence
     require_scenario_home t18_cycle_keep_fifo_evidence
     [[ -n "${CYCLE_DIR:-}" ]] || return 0
+    stub_session_sessions "${R_WORK}" > "${CYCLE_DIR}/r.sessions.jsonl"
     t18_cycle_leaks
     local output=/test-results/test-18-cycle-fifo file
     mkdir -p "${output}"
-    for file in r.history.jsonl r.transcript.jsonl r.identity.json r.original.jsonl r.receipts.json; do
+    for file in r.history.jsonl r.transcript.jsonl r.identity.json r.original.jsonl r.receipts.json r.sessions.jsonl; do
         [[ ! -f "${CYCLE_DIR}/${file}" ]] || cp -- "${CYCLE_DIR}/${file}" "${output}/${file}"
     done
     for file in "${CYCLE_DIR}"/r.fifo-*.json "${CYCLE_DIR}"/r.fifo-*.json.err; do
@@ -1069,7 +1070,7 @@ t18_cycle_keep_restore_trace() {
 }
 
 t18_cycle_section() {
-    local restore_clause refuse_clause old_peer from refused_from restore_from to calls
+    local restore_clause refuse_clause old_peer old_refused from refused_from restore_from to calls
     local discovery_from ready_from
     local first second text n code envelope ts peer_text spawn_count collision collision_before
     local started="${EPOCHREALTIME/,/.}"
@@ -1092,8 +1093,11 @@ t18_cycle_section() {
     jq '.personas[0].agent_delivery="busy_send"' "${SLACK_STATE_DIR}/config.json" | write_config
     t18_cycle_review setup "${restore_clause}"
     discovery_from="$(ad_shim_mark)"
+    # The isolation probe may have left a connected record before its refusal.
+    old_refused="$(t18_cycle_mcp "${R_WORK}")" || old_refused=''
     t18_cycle_confirm setup
-    wait_until "${START_WAIT_S}" 'cycle: initially refused target never gained MCP service' t18_cycle_new_mcp "${R_WORK}" ''
+    wait_until "${START_WAIT_S}" 'cycle: initially refused target never gained MCP service' \
+        t18_cycle_new_mcp "${R_WORK}" "$(jq -r .session_id <<< "${old_refused}")"
     wait_until "${ROW_WAIT_S}" 'cycle: target did not report waiting' t18_row_is "${R_ID}" waiting
     wait_membership_complete "${R_NAME}"
     ready_from="$(ad_shim_mark)"

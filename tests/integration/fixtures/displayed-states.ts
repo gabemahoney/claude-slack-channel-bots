@@ -330,7 +330,7 @@ try {
   let listDone = 0
   function start(client: any, expectedState: string | null = 'check_permission', allowEmpty = false) {
     poller._resetPollerState()
-    poller.startPermissionPoller({ getClient: () => ({
+    poller.startPermissionPoller({ serverLabelValue: identity.cscbServerLabelValue(realpathSync(process.env.SLACK_STATE_DIR!)), getClient: () => ({
       async list(params: any) {
         const result = capture(await client.list(params))
         if (!allowEmpty || result.spawns.length > 0) {

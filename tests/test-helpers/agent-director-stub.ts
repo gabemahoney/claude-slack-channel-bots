@@ -1,7 +1,7 @@
 import type { BusyDeliveryLookup, BusyDeliveryResult, CantSendDetails, NotPausableCause } from '../../src/ad-busy-send-types.ts'
 import { cannedReadPaneResult } from './ad-results.ts'
 
-import { mkdirSync } from 'node:fs'
+import { mkdirSync, realpathSync } from 'node:fs'
 import { join } from 'node:path'
 import {
   AgentDirectorError,
@@ -86,10 +86,11 @@ import type { Persona } from '../../src/config.ts'
 import {
   PERSONA_INSTANCE_ID_PREFIX,
   PERSONA_TMUX_SESSION_PREFIX,
+  cscbServerLabelValue,
   personaInstanceId,
   personaTmuxSessionName,
 } from '../../src/persona-identity.ts'
-import { _resetInFlightLaunches, _resetSpawnHomeDir, _setSpawnHomeDir, personaConfigDirLabelValue } from '../../src/session-manager.ts'
+import { _resetCscbServerLabelValue, setCscbServerLabelValue, _resetInFlightLaunches, _resetSpawnHomeDir, _setSpawnHomeDir, personaConfigDirLabelValue } from '../../src/session-manager.ts'
 import { resetClientForTests, setClientForTests } from '../../src/agent-director-client.ts'
 import {
   ERR_SCHEMA_MISMATCH_NAME,
@@ -2442,6 +2443,8 @@ export function stubCallCount(log: StubCallLog): number {
 
 /** The stub client `installStubSpawnPath` installed, and what it recorded. */
 export interface StubSpawnPath {
+  /** The server identity bound for this stub's spawn and start-sweep paths. */
+  readonly serverLabelValue: string
   /** Every call the stub client received, by verb. */
   readonly calls: StubCallLog
   /** The installed client; a test may wrap its verbs (e.g. `spawn`). */
@@ -2458,7 +2461,12 @@ export function installStubSpawnPath(homeDir: string): StubSpawnPath {
   setClientForTests(client as unknown as Parameters<typeof setClientForTests>[0])
   mkdirSync(join(homeDir, '.claude'), { recursive: true })
   _setSpawnHomeDir(homeDir)
+  const stateDir = join(homeDir, 'cscb-state')
+  mkdirSync(stateDir, { recursive: true })
+  const serverLabelValue = cscbServerLabelValue(realpathSync(stateDir))
+  setCscbServerLabelValue(serverLabelValue)
   return {
+    serverLabelValue,
     calls,
     client,
     callCount: () => stubCallCount(calls),
@@ -2470,6 +2478,7 @@ export function resetStubSpawnPath(): void {
   _resetInFlightLaunches()
   resetClientForTests()
   _resetSpawnHomeDir()
+  _resetCscbServerLabelValue()
 }
 
 // ---------------------------------------------------------------------------

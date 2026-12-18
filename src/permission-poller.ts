@@ -38,7 +38,9 @@
  *   1. list({label:['service=cscb']}) (finished rows excluded by AD).
  *      A conflict-latched persona is read only when list reports
  *      check_permission, preserving the original discovery boundary.
- *   2. For each row, resolve the persona from its `persona` label; a row with
+ *   2. Skip explicitly foreign server labels without discovery, wedge or
+ *      closing effects. For other rows, resolve the persona from its
+ *      `persona` label; a row with
  *      no label, or one naming no applied persona, is logged and skipped.
  *      Get once on first sighting or a change to listed state/state_changed_at,
  *      every tick in check_permission or with a tracked open request (including
@@ -187,7 +189,7 @@ import {
   type HoldAttempt,
   type PersonaDestinationHold,
 } from './persona-destination-hold.ts'
-import { PERSONA_LABEL_KEY, personaInstanceId, renderPersonaRef } from './persona-identity.ts'
+import { CSCB_SERVER_LABEL_KEY, PERSONA_LABEL_KEY, personaInstanceId, renderPersonaRef } from './persona-identity.ts'
 import { formatPersonaNotice, notifySafely, type PersonaNotifier } from './persona-notifier.ts'
 import { emitTrail as defaultEmitTrail } from './permission-trail.ts'
 import type {
@@ -277,6 +279,8 @@ export type PollerDeps = PollerOwnDeps & PersonaDestinationsSource
 
 /** The poller's injection points other than its destination resolver (`PollerDeps`). */
 interface PollerOwnDeps {
+  /** Identity derived once from this server's canonical state directory. */
+  serverLabelValue: string
   /** Returns the agent-director Client singleton. */
   getClient: () => {
     list: (params: import('agent-director').ListParams) => Promise<import('agent-director').ListResult>
@@ -1256,6 +1260,13 @@ async function runTick(deps: PollerDeps): Promise<void> {
       // a throw while handling this row, outside its requests, is caught
       // below; the tick goes on with the next row.
       try {
+        // A tracked prompt must not fall into closure reconciliation merely
+        // because its row is now explicitly outside this server's scope.
+        if (Object.hasOwn(row.labels, CSCB_SERVER_LABEL_KEY) && row.labels[CSCB_SERVER_LABEL_KEY] !== deps.serverLabelValue) {
+          nonConformingInstanceIds.add(row.instance_id)
+          wedgeSkippedThisTick.add(row.instance_id)
+          continue
+        }
         const resolved = resolveRowPersona(deps, row)
         if (resolved.kind === 'not_applied') {
           // The spawn's requests may still be open in agent-director: exempt its

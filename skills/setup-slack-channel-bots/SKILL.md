@@ -815,7 +815,7 @@ have the operator type it instead.
 It finds the persona by name or key in `config.json` as it stands, prints the
 persona and the path of its `credentials_file`, and runs the package's
 credentials script (`scripts/write-credentials.sh`) for that file, on the
-operator's terminal. A persona `config.json` doesn't declare, or a
+operator's terminal or with piped standard input. A persona `config.json` doesn't declare, or a
 `config.json` that can't be loaded, stops it before anything is asked. The
 script:
 
@@ -823,8 +823,9 @@ script:
   then that `curl` is installed, before asking anything.
 - If the file already exists, asks for `yes` to replace it. Anything else, an
   empty answer included, exits non-zero and leaves the file untouched.
-- Reads the bot token, then the app-level token, without echo. An empty
-  answer (a stray Enter) asks again.
+- Reads the bot token, then the app-level token, without terminal echo.
+  On a terminal an empty token answer asks again; with piped standard input an empty or missing token line fails validation.
+- With piped input, send one value per line: `yes` only when the credentials file already exists, then the bot token, then the app-level token. Use a private local input source, never token values in command arguments or chat; see [the CLI reference](../../docs/cli.md#claude-slack-channel-bots-credentials).
 - Checks that neither is empty, that `bot_token` starts with `xoxb-` and
   `app_token` with `xapp-`, and that each holds only letters, digits and
   dashes. A failure names the key and the rule, and nothing is sent to Slack.

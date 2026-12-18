@@ -231,7 +231,10 @@ import { buildAdInputHoldNotice, buildAdInputOutcomeLine, buildAdInputHoldCleare
  * The start sweep (`reconcileOrphans`,
  *) makes one `list` of every `service=cscb` row in every state; a
  * list failure records `orphan-cleanup-list-failed` and the sweep does
- * nothing more. Over the whole list, before any kill, it applies the shared
+ * nothing more. Foreign server rows and unlabelled rows naming an
+ * unconfigured persona are kept without reads or effects; pre-persona
+ * rows retain their existing cleanup. Over the admitted rows, before any
+ * kill, it applies the shared
  * own-row read's act step to each row whose id is a key's own, so a
  * configured persona whose own row carries `provenance_conflict` or reads
  * `pending` with no launch start latches (once per episode, after a restart
@@ -240,7 +243,7 @@ import { buildAdInputHoldNotice, buildAdInputOutcomeLine, buildAdInputHoldCleare
  * every row labelled with it are then left unkilled for the whole pass,
  * whatever else the sweep would decide for them.
  * Next, in one write before the first kill, it records as retired the key
- * of every listed row labelled with a persona absent from the applied
+ * of every admitted row labelled with a persona absent from the applied
  * configuration, with the cause `absent-at-start`;
  * a failed write leaves the file as it was while the store holds those keys
  * in memory, and the sweep goes on. That batch record precedes every kill.
@@ -457,6 +460,7 @@ import { _resetReactionsInForce, forgetReactionsInForce, recordReactionsInForce 
 import { checkPersonaConfigDir, type ConfigDirCheckResult } from './persona-bringup.ts'
 import type { PersonaCheckFailure } from './persona-diagnostics.ts'
 import {
+  CSCB_SERVER_LABEL_KEY,
   CONFIG_DIR_LABEL_PREFIX,
   EFFORT_LABEL_KEY,
   MODEL_LABEL_KEY,
@@ -7130,6 +7134,23 @@ function deferIfConfigDirUnresolvable(persona: Persona): SpawnPersonaResult | un
  */
 let _spawnHomeDir: string | undefined
 
+/** Server identity captured after startup resolves the real state directory. */
+let cscbServerLabel: string | undefined
+
+export function setCscbServerLabelValue(value: string): void {
+  cscbServerLabel = value
+}
+
+/** Test-only seam: require the next composition to bind its own identity. */
+export function _resetCscbServerLabelValue(): void {
+  cscbServerLabel = undefined
+}
+
+function requireCscbServerLabelValue(): string {
+  if (cscbServerLabel === undefined) throw new Error('CSCB server identity has not been initialized')
+  return cscbServerLabel
+}
+
 /** Test-only seam: resolve the spawn `config_dir` label against `home`. */
 export function _setSpawnHomeDir(home: string): void {
   _spawnHomeDir = home
@@ -7167,6 +7188,8 @@ function spawnHomeDir(): string {
  * as configured and is absent when none is; the `config_dir` label is
  * `configDirLabel`, the hash of its real path from the launch's pre-launch
  * check (`checkLaunchConfigDir`), never of its lexical path.
+ * The `cscb_server` label is the server's startup-captured state-directory
+ * identity, shared by every plain/reuse spawn and the start-sweep filter.
  * The executable entries scrub the starter's selector; existing tmux globals
  * and a resume's saved environment remain outside that scrub.
  *
@@ -7213,6 +7236,7 @@ function buildSpawnParams(persona: Persona, config: PersonaConfig, configDirLabe
     agent_args: buildStartAgentArgs(config, persona),
     label: [
       SERVICE_LABEL,
+      `${CSCB_SERVER_LABEL_KEY}=${requireCscbServerLabelValue()}`,
       'tag_prompt=1', // every plain and reuse spawn.
       REPLY_TOOL_PREALLOWED_LABEL,
       `${PERSONA_LABEL_PREFIX}${key}`,
@@ -16306,6 +16330,37 @@ function absentPersonaKeysOf(rows: readonly SweepLightRow[], personasByKey: Read
   return [...keys]
 }
 
+export type StartSweepSkippedRowInput =
+  | { instanceId: string; reason: 'foreign-server' }
+  | { instanceId: string; reason: 'legacy-unconfigured-persona'; personaKey: string }
+
+/** A safe, log-only explanation of why the list row is outside this sweep. */
+export function startSweepSkippedRowLine(input: StartSweepSkippedRowInput): string {
+  const id = JSON.stringify(renderLogMessageText(input.instanceId))
+  const detail = input.reason === 'foreign-server'
+    ? `instanceId=${id}: another server's row`
+    : `instanceId=${id} persona=${JSON.stringify(renderLogMessageText(input.personaKey))}: no server label and persona not configured here`
+  return `${SWEEP_LOG_PREFIX}: skipping row ${detail} — left unread, unkilled and unrecorded`
+}
+
+/** Labels establish cleanup scope only; they never establish agent state. */
+function startSweepSkippedRowOf(
+  row: SweepLightRow,
+  serverLabelValue: string,
+  configuredByKey: ReadonlyMap<string, ConfiguredPersona>,
+): StartSweepSkippedRowInput | undefined {
+  if (Object.hasOwn(row.labels, CSCB_SERVER_LABEL_KEY)) {
+    return row.labels[CSCB_SERVER_LABEL_KEY] === serverLabelValue
+      ? undefined : { instanceId: row.instance_id, reason: 'foreign-server' }
+  }
+  const personaKey = row.labels[PERSONA_LABEL_KEY]
+  if (personaKey && !configuredByKey.has(personaKey)) {
+    return { instanceId: row.instance_id, reason: 'legacy-unconfigured-persona', personaKey }
+  }
+  // Builds predating persona labels retain their checked cleanup policy.
+  return undefined
+}
+
 
 function recordAbsentPersonaKeys(keys: readonly string[]): number {
   if (keys.length === 0) return 0
@@ -16331,7 +16386,7 @@ function recordAbsentPersonaKeys(keys: readonly string[]): number {
 /**
  * The start sweep (amended by the contract,
  *), run by `main()` before any bring-up. It deletes no row: every
- * row is read, live strays are killed with the result checked, finished rows
+ * admitted row is read, live strays are killed with the result checked, finished rows
  * are never killed, and pre-persona and absent-persona rows are kept and
  * never resumed until agent-director's `expire` removes them. In this order:
  *
@@ -16340,7 +16395,10 @@ function recordAbsentPersonaKeys(keys: readonly string[]): number {
  *      entry and returns at once: nothing is latched, recorded, cleared or
  *      killed, no findMissing run follows and no summary line is logged; the
  *      start pass goes on.
- *   2. The latch pass over the whole list, before any kill
+ *      Before any row read or effect, foreign server labels and unlabelled
+ *      rows naming an unconfigured persona are skipped, counted kept and
+ *      protected from post-run gets. Pre-persona cleanup stays unchanged.
+ *   2. The latch pass over the admitted rows, before any kill
  *      (`latchFromListedRows`): each row whose id is a key's own goes
  *      through the shared own-row read's act step at
  *      `START_SWEEP_LIST_SITE`, so a configured persona whose own row
@@ -16354,7 +16412,7 @@ function recordAbsentPersonaKeys(keys: readonly string[]): number {
  *      and the directory-broken deferral, a `cwd` or `config_dir` other
  * than the persona's included; those rows are
  *      counted in `leftForLatch`.
- *   3. One batch record, before the first kill, of the key of every listed
+ *   3. One batch record, before the first kill, of the key of every admitted
  *      row, in any state, labelled with a persona absent from
  *      `personaConfig`, with the cause `absent-at-start`
  * (`recordAbsentPersonaKeys`); the keys are
@@ -16460,6 +16518,7 @@ export async function reconcileOrphans(
     return emptySweepResult()
   }
 
+  const serverLabelValue = requireCscbServerLabelValue()
   const client = getClient()
   let listed: SweepLightRow[]
   try {
@@ -16485,6 +16544,11 @@ export async function reconcileOrphans(
   }
   const records: SweepRowRecord[] = []
 
+  if (sweepStopsAtShutdown(pass)) {
+    for (const row of listed) records.push({ row, disposition: SWEEP_ROW_KEPT })
+    return endStartSweep(pass, records, 0)
+  }
+
   const configuredByKey = new Map(personaConfig.personas.map(p => [p.key, p]))
   const personasByKey = new Map(personaConfig.personas.filter(isSupportedPersona).map(p => [p.key, p]))
   const refusedKeys = new Set(personaConfig.personas.filter(isRefusedPersona).map(p => p.key))
@@ -16492,18 +16556,23 @@ export async function reconcileOrphans(
     ...[...refusedKeys].map(personaInstanceId),
     ...listed.filter(row => startSweepLatchOf(row, refusedKeys) !== undefined).map(row => row.instance_id),
   ])
+  for (const row of listed) {
+    const skipped = startSweepSkippedRowOf(row, serverLabelValue, configuredByKey)
+    if (skipped === undefined) continue
+    protectedIds.add(row.instance_id)
+    if (!sweepStopsAtShutdown(pass)) console.error(startSweepSkippedRowLine(skipped))
+  }
   for (const row of listed) if (protectedIds.has(row.instance_id)) records.push({ row, disposition: SWEEP_ROW_KEPT })
   const rows = await readStartSweepRows(pass, listed.filter(row => !protectedIds.has(row.instance_id)), personasByKey)
 
-  // a shutdown begun by the time the list returns means no
-  // latch, no record write and no kill; every row counts as kept.
+  // Enrichment may have awaited a shutdown: no later latch, write or kill.
   if (sweepStopsAtShutdown(pass)) {
     for (const row of rows) records.push({ row, disposition: SWEEP_ROW_KEPT })
     return endStartSweep(pass, records, 0)
   }
 
   // every latch and record decision is made over the
-  // whole list before the first kill.
+  // admitted rows before the first kill.
   const absentKeys = absentPersonaKeysOf(rows, configuredByKey)
   const latched = latchFromListedRows(rows, personasByKey, new Set(absentKeys))
   const uncertain = new Set<string>()
