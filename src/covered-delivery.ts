@@ -25,6 +25,8 @@ import { coveredPairs, coveredPairId, coveredCanComplete, coveredFrontier, cover
 /** Conditional pause additionally requires the matching client and binary. */
 export const COVERED_RECONNECT_ONLY_IF_WAITING = true
 export const COVERED_RECONNECT_MIN_VERSION = '0.19.0'
+/** Resume From is gated per handoff, independently of the startup floors. */
+export const RESUME_FROM_MIN_VERSION = '0.22.0'
 export const COVERED_ROUTE_RECONNECT_LOG = 'route_unavailable: requesting conditional covered reconnect'
 export function supportsCoveredReconnect(client: BusySendClient & { binaryVersion?: string }): boolean {
   return typeof client.getDelivery === 'function' && meetsAdFeatureVersion(client.binaryVersion, COVERED_RECONNECT_MIN_VERSION)

@@ -39,7 +39,8 @@
  *    lines and record carry agent-director's CONFLICT description, the kill
  *    modules (the checked kill, its bounded retry and the kill-failure
  *    alert's texts), the read-pane outcome, the CLI precheck's verdict and
- *    failure lines, the persona routing, the live-row sequence, whose step
+ *    failure lines, handoff diagnostics and named-restart transport, the
+ *    persona routing, the live-row sequence, whose step
  *    lines carry agent-director failure text, the old-life wait's round
  *    end, whose notice texts carry agent-director's CONFLICT and
  *    unusable-name answers, the pending-row rule, whose lines quote
@@ -535,7 +536,8 @@ const SOURCE_SURFACES: [RegExp, string][] = [
   [/^src\/persona-destination[\w-]*\.ts$/, "the destination resolver and hold, which open DMs through a persona's client and describe Slack failures"],
   [/^src\/health-check\.ts$/, 'the health check, whose lines carry agent-director failure text'],
   [/^src\/cli\.ts$/, 'the CLI, which loads the config and logs agent-director failure text'],
-  [/^src\/cli-teardown\.ts$/, "the CLI teardown commands' pure pieces, whose precheck failure lines and teardown verdicts and outcomes carry agent-director failure text (described, redacted) to the terminal and clean_restart.log"],
+  [/^src\/cli-teardown\.ts$/, 'CLI precheck, teardown and handoff diagnostics carry agent-director failures, operator-supplied IDs and server refusals to the terminal and clean_restart.log'],
+  [/^src\/clean-restart-intent\.ts$/, 'the named-restart transport carries untrusted agent IDs and raw replies, and the handoff parser returns a refusal reason for the CLI to redact'],
   [/^src\/agent-director-template\.ts$/, "the template install and refresh, whose lines and startup error carry agent-director failure text"],
   [/^src\/ad-error-class\.ts$/, "the agent-director error classifier, whose reported message carries agent-director failure text (an error's description) to log lines"],
   [/^src\/ad-settings\.ts$/, "the agent-director settings reader, which reads agent-director's config.toml and logs a refused read's reason"],
@@ -1296,20 +1298,40 @@ describe('every suite that touches config, credentials or reload calls assertNoL
     expect(touching.map((file) => [file, callsAssertNoLeak(file), file in EXEMPT])).toEqual(touching.map((file) => [file, true, false]))
   })
 
-  // a precheck failure line, and a teardown verdict or outcome, carries the described
-  // agent-director failure to the terminal and clean_restart.log.
-  test('src/cli-teardown.ts is a source surface: its verdict and line builders touch, its constants and types alone do not, and every suite that touches it leak-checks with no exemption', () => {
-    const suite = 'tests/cli-teardown.test.ts'
-    expect(SOURCE_SURFACES.some(([re]) => re.test('src/cli-teardown.ts'))).toBe(true)
-    expect(touchReasonsOf(suite, "import { precheckVerdictOf } from '../src/cli-teardown.ts'").length).toBe(1)
-    expect(touchReasonsOf(suite, "import { precheckFailureLine as line } from '../src/cli-teardown.ts'").length).toBe(1)
-    expect(touchReasonsOf(suite, "import { pauseVerdictOf, stateReadVerdictOf, teardownErrorReportOf } from '../src/cli-teardown.ts'").length).toBe(3)
-    expect(touchReasonsOf(suite, "import { PRECHECK_TRIES, PRECHECK_TRY_SPACING_MS } from '../src/cli-teardown.ts'")).toEqual([])
-    expect(touchReasonsOf(suite, "import type { PrecheckVerdict } from '../src/cli-teardown.ts'")).toEqual([])
-    expect(touchReasons(suite).some((r) => r.includes('src/cli-teardown.ts'))).toBe(true)
-    const touching = SUITES.filter((file) => touchReasons(file).some((r) => r.includes('src/cli-teardown.ts')))
+  test.each([
+    [
+      'cli-teardown',
+      ['precheckVerdictOf', 'precheckFailureLine', 'pauseVerdictOf', 'stateReadVerdictOf', 'teardownErrorReportOf',
+        'handoffGetBoundMs', 'handoffRefusalLine', 'handoffRequestLine', 'handoffServerRefusalLine'],
+      'PRECHECK_TRIES, PRECHECK_TRY_SPACING_MS, CLEAN_RESTART_FROM_AGENT_FLAG, HANDOFF_NOT_SUPPORTED_LINE',
+      ['PrecheckVerdict', 'HandoffRefusal'],
+    ],
+    [
+      'clean-restart-intent',
+      ['dialNamedRestart', 'parseHandoffAnswer', 'namedRestartAcknowledged', 'namedRestartNotAcknowledgedLine', 'namedRestartIntentFailedLine', 'handleNamedRestart'],
+      'NAMED_RESTART_ROUTE, NAMED_RESTART_WAIT_MS',
+      ['HandoffAnswer'],
+    ],
+  ] as const)('%s functions require leak checks without exemptions, constants and types alone do not', (name, functions, constants, types) => {
+    const module = `src/${name}.ts`
+    const suite = `tests/${name}.test.ts`
+    expect(SOURCE_SURFACES.filter(([re]) => re.test(module))).toHaveLength(1)
+    const imports = (clause: string) => touchReasonsOf(suite, `import ${clause} from '../${module}'`)
+    expect(imports(`{ ${functions.join(', ')} }`)).toEqual(functions.map(fn => expect.stringContaining(`imports ${fn} from ${module}:`)))
+    for (const fn of functions) expect(imports(`{ ${fn} as use }`)).toHaveLength(1)
+    expect(imports('* as restart')).toHaveLength(1)
+    expect(touchReasonsOf(suite, `const restart = await import('../${module}')`)).toHaveLength(1)
+    expect(imports(`{ ${constants} }`)).toEqual([])
+    expect(imports(`type { ${types.join(', ')} }`)).toEqual([])
+    expect(imports(`{ type ${types.join(', type ')} }`)).toEqual([])
+    expect(imports('type * as restart')).toEqual([])
+
+    const touching = SUITES.filter((file) => touchReasons(file).some((r) => r.includes(module)))
     expect(touching).toContain(suite)
     expect(touching.map((file) => [file, callsAssertNoLeak(file), file in EXEMPT])).toEqual(touching.map((file) => [file, true, false]))
+    const withoutCalls = codeOf(suite).replace(/(?<![\w.$])assertNoLeak\s*\(/g, 'void (')
+    expect(touchReasonsOf(suite, withoutCalls).some(r => r.includes(module))).toBe(true)
+    expect(callsAssertNoLeak(suite, withoutCalls)).toBe(false)
   })
 
   // the stored-choice store's record holds each persona's declaration (a credentials file's path,
@@ -1898,8 +1920,19 @@ describe("a caught error's text reaches a log line under src/ only redacted (sec
     expect(counts.every((n) => n > 0)).toBe(true)
   })
 
+  test('the raw-error scan reaches handoff dispatch, check failures and the shared server refusal exit', () => {
+    const calls = logCalls(codeOf('src/cli.ts')).map(({ call }) => call)
+    const sinks = [
+      /^console\.error\(\s*handoffRequestLine\s*\(/,
+      /^fatal\(\s*handoffRefusalLine\s*\(/,
+      /^fatal\(\s*approval\.line\s*\)/,
+    ]
+    expect(sinks.filter(sink => !calls.some(call => sink.test(call)))).toEqual([])
+  })
+
   test.each<[string, string, string[]]>([
     ['a caught error as an argument', "try { f() } catch (err) { console.error('x:', err) }", ['passes a caught error as a log argument']],
+    ['a caught error on the CLI fatal path', 'try { f() } catch (err) { fatal(err.message) }', ["reads a caught error's message or stack"]],
     ['a caught error interpolated', 'try { f() } catch (err) { log(`x: ${err}`) }', ['interpolates a caught error']],
     ["a caught error's message", 'try { f() } catch (failure) { deps.log(`x: ${failure.message}`) }', ["reads a caught error's message or stack"]],
     ['String(err)', 'try { f() } catch (err) { log(`x: ${String(err)}`) }', ['passes a caught error to a function that is not a describer (e.g. String(err))']],

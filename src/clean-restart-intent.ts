@@ -8,17 +8,52 @@ import { renderPersonaRef } from './persona-identity.ts'
 export const NAMED_RESTART_ROUTE = '/named-restart'
 export const NAMED_RESTART_WAIT_MS = 30_000
 
-export function dialNamedRestart(port: number, key: string, request?: ClearLatchRequest): Promise<ClearLatchDialAnswer> {
-  return dialPersonaOperator(port, NAMED_RESTART_ROUTE, key, request)
+/** One POST. An ordinary restart sends only the key, including for the persona's own ID. */
+export function dialNamedRestart(
+  port: number,
+  key: string,
+  request?: ClearLatchRequest,
+  fromAgent?: string,
+): Promise<ClearLatchDialAnswer> {
+  return dialPersonaOperator(port, NAMED_RESTART_ROUTE, key, request, fromAgent)
 }
 
-/** Only an exact applied key in a successful acknowledgment authorizes the CLI's stop. Pure. */
+/** An ordinary restart needs only success and the exact applied key. Pure. */
 export function namedRestartAcknowledged(answer: ClearLatchDialAnswer, key: string): boolean {
   if (answer.status !== 200) return false
   try {
     const body = JSON.parse(answer.body)
     return body !== null && body.ok === true && body.persona === key
   } catch { return false }
+}
+
+/** The server mints a lowercase UUIDv4 with crypto.randomUUID() for each handoff. */
+const HANDOFF_REQUEST_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
+
+export type HandoffAnswer =
+  | { kind: 'accepted'; requestId: string }
+  | { kind: 'refused'; reason: string }
+  | { kind: 'unsupported' }
+
+/**
+ * Only a complete echo authorizes a handoff stop. A key-only 200 may be
+ * from an older server. Return only the correlation ID or the refusal
+ * reason for the CLI's safe renderer, never the response body.
+ */
+export function parseHandoffAnswer(answer: ClearLatchDialAnswer, key: string, fromAgent: string): HandoffAnswer {
+  if (typeof answer?.body !== 'string' || typeof answer.status !== 'number') return { kind: 'unsupported' }
+  let body: unknown
+  try { body = JSON.parse(answer.body) } catch { return { kind: 'unsupported' } }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return { kind: 'unsupported' }
+  const { ok, persona, from_agent, request_id, error } = body as Record<string, unknown>
+  if (answer.status !== 200) {
+    return typeof error === 'string' && error.trim() !== ''
+      ? { kind: 'refused', reason: error }
+      : { kind: 'unsupported' }
+  }
+  if (ok !== true || persona !== key || from_agent !== fromAgent ||
+      typeof request_id !== 'string' || !HANDOFF_REQUEST_ID.test(request_id)) return { kind: 'unsupported' }
+  return { kind: 'accepted', requestId: request_id }
 }
 
 /** Never repeats a request argument or a server response. Pure. */

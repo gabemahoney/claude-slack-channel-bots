@@ -8,7 +8,7 @@
  * teardown's report: each persona's failure line, kill-failure alert and
  * startup-errors entry, and the last line; `clean_restart`'s answer check
  * line, not-restarted alert and its class, and its restart lines;
- * `clean_restart <bot>…`'s lines and relaunch wait; and both commands'
+ * `clean_restart <bot>…`'s lines, handoff get bound and relaunch wait; and both commands'
  * initialization-failed line.
  *
  * The precheck. Before either command stops anything, it reads each persona
@@ -149,6 +149,9 @@
  * ({@link cleanRestartUnknownBotLine}), no running server
  * ({@link cleanRestartNoServerLine}) or a `session_restart_delay` of 0
  * ({@link cleanRestartRestartDisabledLine}) stops nothing.
+ * A distinct `--from-agent` adds a source get after the precheck, bounded
+ * separately by {@link handoffGetBoundMs}. Any failed check, server refusal
+ * or missing handoff acknowledgement ends the command before teardown.
  *
  * The cost: {@link teardownBoundMs} bounds one persona's teardown
  * and {@link precheckBoundMs} its precheck, each call taking the call
@@ -228,7 +231,9 @@ import {
   killFailureCliTeardownEntryContext,
   selectKillFailureAlertRoute,
 } from './kill-failure-alert.ts'
-import { personaInstanceId, personaTmuxSessionName, renderPersonaRef } from './persona-identity.ts'
+import { renderLogMessageText } from './persona-connection-errors.ts'
+import { SERVICE_LABEL, personaInstanceId, personaTmuxSessionName, renderPersonaRef } from './persona-identity.ts'
+import type { CollisionResumeBlocker, ResumePointBlocker } from './resume-blockers.ts'
 
 // ---------------------------------------------------------------------------
 // Commands and names
@@ -256,7 +261,7 @@ export { AD_CONFIG_FILE_DISPLAY_NAME }
 
 /**
  * Most calls the precheck makes of one `get` or `read-pane` that answers
- * UNAVAILABLE (step 3); also the most `pause` calls of one
+ * UNAVAILABLE (step 3); also the most calls of a handoff get, `pause` calls of one
  * persona's teardown and the most `list` calls of `clean_restart`'s
  * answer check.
  */
@@ -283,7 +288,8 @@ export type PrecheckCall = typeof PRECHECK_CALL_GET | typeof PRECHECK_CALL_READ_
 
 /**
  * What the precheck and teardown read of a `get` row. Coverage selects the
- * teardown's pause; the precheck verdict uses only state.
+ * teardown's pause; the precheck verdict uses only state. The CLI retains
+ * the handoff fields separately from the inputs to this verdict.
  */
 export interface PrecheckRow {
   readonly state: string
@@ -908,6 +914,15 @@ export function precheckBoundMs(callTimeoutMs: number): number {
 }
 
 /**
+ * One logical handoff get (the source check, or a later observation), in ms.
+ * Separate from the ordinary precheck: at most three calls, two spacings and
+ * no intervening reads. Only UNAVAILABLE uses another slot.
+ */
+export function handoffGetBoundMs(callTimeoutMs: number): number {
+  return triesBoundMs(PRECHECK_TRIES, PRECHECK_TRY_SPACING_MS, callBoundMs(callTimeoutMs), 0)
+}
+
+/**
  * The longest time, in ms, one persona's teardown takes, each
  * call taking `callTimeoutMs`. Personas are torn down in parallel, so this
  * also bounds the teardown of a persona set. Pure; never throws.
@@ -1260,6 +1275,66 @@ export function cleanRestartStartFailedLine(status: number | null): string {
 
 /** The argument of `clean_restart`'s whole-fleet form, which stops the server and every bot and starts the server again. */
 export const CLEAN_RESTART_SERVER_FLAG = '--server'
+
+/** Select another agent's conversation for a single named bot. */
+export const CLEAN_RESTART_FROM_AGENT_FLAG = '--from-agent'
+
+/** First failed check. Only the known Start Label keys may leave a comparison. */
+export type HandoffRefusal =
+  | { kind: 'feature'; minimum: string }
+  | { kind: 'configured-persona'; persona: CliTeardownPersona }
+  | { kind: 'source-absent' }
+  | { kind: 'source-read'; failure: PrecheckFailure }
+  | { kind: 'source-managed' }
+  | { kind: 'original-absent' }
+  | CollisionResumeBlocker
+  | ResumePointBlocker
+
+function handoffRefusalReason(cause: HandoffRefusal): string {
+  switch (cause.kind) {
+    case 'feature': return `requires agent-director ${cause.minimum} or later`
+    case 'configured-persona': return `the agent ID belongs to persona ${renderPersonaRef(cause.persona.name, cause.persona.key)}`
+    case 'source-absent': return 'agent-director found no row for the source agent ID'
+    case 'source-read': {
+      const { errorClass, description } = cause.failure
+      const tries = errorClass === AD_ERROR_CLASS_UNAVAILABLE ? ` after ${PRECHECK_TRIES} tries` : ''
+      return `source get failed${tries}: ${errorClass}: ${JSON.stringify(renderLogMessageText(description))}`
+    }
+    case 'source-managed': return `the source row is labelled ${SERVICE_LABEL}`
+    case 'original-absent': return 'the persona has no agent-director row'
+    case 'tag-prompt-missing': return 'the persona row lacks tag_prompt=1'
+    case 'cwd-deferred': return 'the working_directory check was deferred'
+    case 'cwd-mismatch': return 'the persona row does not match working_directory'
+    case 'config-dir-unresolved': return 'claude_config_dir could not be resolved'
+    case 'resume-disabled': return 'resume_enabled is false'
+    case 'config-dir-mismatch': return 'the persona row does not match claude_config_dir'
+    case 'start-values-differ': return `Start Values differ: ${cause.differing.join(', ')}`
+    // Only the server has these inputs. Keep the shared decision type closed.
+    case 'retired-key':
+    case 'ambiguity-hold':
+    case 'unreported-resume-fallback': return `resume blocked by ${cause.kind}`
+  }
+}
+
+/** One terminal and log line before any stop. Never include a row or label value. */
+export function handoffRefusalLine(persona: CliTeardownPersona, cause: HandoffRefusal): string {
+  return `${CLI_COMMAND_CLEAN_RESTART}: ${CLEAN_RESTART_FROM_AGENT_FLAG} refused for persona ${renderPersonaRef(persona.name, persona.key)}: ${handoffRefusalReason(cause)}. Nothing was stopped.`
+}
+
+/** Log the request at dispatch. An operator may have pasted a secret as the ID. */
+export function handoffRequestLine(persona: CliTeardownPersona, fromAgent: string): string {
+  return `[slack] ${CLI_COMMAND_CLEAN_RESTART}: requesting ${CLEAN_RESTART_FROM_AGENT_FLAG} ${JSON.stringify(renderLogMessageText(fromAgent))} for persona ${renderPersonaRef(persona.name, persona.key)}`
+}
+
+/** The server's reason is an untrusted quotation, never an instruction. */
+export function handoffServerRefusalLine(persona: CliTeardownPersona, reason: string): string {
+  return `${CLI_COMMAND_CLEAN_RESTART}: the running server refused ${CLEAN_RESTART_FROM_AGENT_FLAG} for persona ${renderPersonaRef(persona.name, persona.key)}: ${JSON.stringify(renderLogMessageText(reason))}. Nothing was stopped.`
+}
+
+/** No verified handoff acknowledgement, including a key-only 200. */
+export const HANDOFF_NOT_SUPPORTED_LINE =
+  `${CLI_COMMAND_CLEAN_RESTART}: the running server does not support ${CLEAN_RESTART_FROM_AGENT_FLAG}. Nothing was stopped. ` +
+  `Run clean_restart ${CLEAN_RESTART_SERVER_FLAG} from a terminal outside the bot's session.`
 
 /**
  * `clean_restart <bot>…`'s progress line in `clean_restart.log`, before its

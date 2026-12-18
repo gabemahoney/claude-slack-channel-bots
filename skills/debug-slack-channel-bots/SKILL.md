@@ -251,10 +251,10 @@ Whoever runs this skill (the operator, or a Claude session acting for one):
    line. A persona broken by its credentials whose app was fixed on Slack's
    side, with nothing pending? See
    [Fixed on Slack's side, same tokens](#fixed-on-slacks-side-same-tokens).
-10. **`stop --stop-bots` or `clean_restart` printed `nothing was stopped`
-    and exited 1?** Its precheck failed and the server and every bot still
-    run. See
+10. **`stop --stop-bots` or `clean_restart` stopped nothing and exited 1?**
+    For an initialization or precheck failure, see
     [A precheck failed: nothing was stopped](#a-precheck-failed-nothing-was-stopped).
+    For a line naming `--from-agent`, see [Handoff restart refusals](#handoff-restart-refusals).
     `stop --stop-bots` printed `only the server was stopped` and exited 1?
     The installed agent-director is too old for the client. See
     [The two CLI commands on an old binary](#the-two-cli-commands-on-an-old-binary).
@@ -6754,7 +6754,7 @@ agent-director get --instance-id <id>
 | Line | Meaning |
 |---|---|
 | `[slack] teardownBots: no spawn row for persona "<name>" (key=<key>) — skipping`, `[slack] teardownBots: persona "<name>" (key=<key>) already terminal (state=<state>) — skipping` | `stop --stop-bots` or `clean_restart` found no instance for the persona, or a finished one: it counts as stopped. On the terminal for `stop --stop-bots`, in `clean_restart.log` for `clean_restart`. Nothing. |
-| `[slack] teardownBots: Warning: pause was not fenced for persona "<name>" (key=<key>) (instance="cscb_<key>"); a message being handed over at that moment may not arrive` | Emitted once for a covered bot when `not_waiting` / `turn_pending` refusals select plain-pause fallback, naming the bot and instance: the fallback cannot fence its hand-overs. A retried plain pause does not repeat it. Uncovered, pending or unknown-coverage rows start with plain pause silently; an `agent_not_covered` refusal also switches silently because there is no covered hand-over to fence. On stderr for `stop --stop-bots`, in `clean_restart.log` for either restart form. A concurrent hand-over can be lost even if CSCB records delivery; it is not automatically resent. An older, unknown or unparseable version starts with plain pause and emits no fallback warning. This warning adds no Slack post or startup-error class. |
+| `[slack] teardownBots: Warning: pause was not fenced for persona "<name>" (key=<key>) (instance="cscb_<key>"); a message being handed over at that moment may not arrive` | Emitted once for a covered bot when `not_waiting` / `turn_pending` refusals select plain-pause fallback, naming the bot and instance: the fallback cannot fence its hand-overs. A retried plain pause does not repeat it. Uncovered, pending or unknown-coverage rows start with plain pause silently; an `agent_not_covered` refusal also switches silently because there is no covered hand-over to fence. On stderr for `stop --stop-bots`, in `clean_restart.log` for every restart form. A concurrent hand-over can be lost even if CSCB records delivery; it is not automatically resent. An older, unknown or unparseable version starts with plain pause and emits no fallback warning. This warning adds no Slack post or startup-error class. |
 | `[slack] delivery persona=<key>: wait_turn_raced: hand-over is unconfirmed; the agent may not have taken it in; CSCB records it delivered and will not resend it automatically` | Info in `server.log`: the hand-over is unconfirmed. CSCB records this Final as delivered without proving take-in or blocking delivery. CSCB does not resend it. Failed or blocked hand-overs keep their error logging. |
 | `[slack] teardownBots: pause failed for persona "<name>" (key=<key>) — escalating to kill: <description>` | The pause was refused for a reason that leads on to the force-kill (the session already gone, the bot still launching, a pause timeout, exhausted shared pause slots, or an answer the teardown gives no other meaning). Nothing: the force-kill's lines follow. |
 | `[slack] teardownBots: persona "<name>" (key=<key>) exited cleanly in <ms>ms`, `[slack] teardownBots: persona "<name>" (key=<key>) force-killed after <ms>ms` | The persona was stopped, after its pause or by the force-kill (after a refused pause, or at `exit_timeout`; `clean_restart <bot>…` never force-kills after a successful pause). Nothing. |
@@ -6762,7 +6762,7 @@ agent-director get --instance-id <id>
 | `[slack] <command>: could not append a line to server.log: <error>` | `stop --stop-bots` or `clean_restart` could not append one of its report lines to `server.log` (for example, the state directory isn't writable). For `stop --stop-bots` the line is on the terminal; for `clean_restart` it is in `clean_restart.log` only. The print, `startup-errors.log` and the exit status are unchanged. Check the state directory's permissions and free space. |
 | `[slack] clean_restart: agent-director answer check: list try <n> of 3 failed: <CLASS>: <description>` (`clean_restart.log`) | `clean_restart --server` could not stop a persona and is checking that agent-director answers before it starts the server again; this try failed. After 3 failed tries the server is not started and `clean-restart-not-restarted` is recorded. See [`stop --stop-bots` or `clean_restart` could not stop a persona](#stop---stop-bots-or-clean_restart-could-not-stop-a-persona). |
 | `[slack] clean_restart: agent-director answers — starting server after the failed teardown` (`clean_restart.log`) | The check answered, so `clean_restart --server` starts the server even though a persona could not be stopped. Read `server.log` for the new start. |
-| `[slack] clean_restart: restarting the named bots; the server keeps running and relaunches them` (`clean_restart.log`) | `clean_restart <bot>…` passed its checks and precheck and is stopping the named bots. Nothing. See [`clean_restart <bot>…`: the named bots](#clean_restart-bot-the-named-bots). |
+| `[slack] clean_restart: restarting the named bots; the server keeps running and relaunches them` (`clean_restart.log`) | `clean_restart <bot>…` passed its checks. This line precedes the server's acknowledgement, so it does not show that any bot stopped. See [`clean_restart <bot>…`: the named bots](#clean_restart-bot-the-named-bots). |
 | `[slack] teardownBots: persona "<name>" (key=<key>) reads live <ms>ms after a successful pause, which ended its old life — this is its next life; it is left running` (`clean_restart.log`) | `clean_restart <bot>…`: the pause ended the bot, and the running server has already relaunched it. The bot counts as stopped and is not killed. Nothing. |
 | `[slack] teardownBots: persona "<name>" (key=<key>) reads a new launch start <ms>ms after the pause — its old life ended; its next life is left running` | A poll after the pause shows a launch other than the one before it: the old life ended and a new one was launched. The persona counts as stopped and is not killed. On the terminal for `stop --stop-bots`, in `clean_restart.log` for `clean_restart`. Nothing. |
 | `[slack] teardownBots: persona "<name>" (key=<key>) reads a new launch start between kill tries — its old life ended; no further kill: its next life is left running` | Between force-kill tries, the persona's row shows a new launch: the old life ended, so no further kill is made. It follows the kill tries' own stop line ("the caller's keep-going check answered false…"). On the terminal for `stop --stop-bots`, in `clean_restart.log` for `clean_restart`. Nothing. |
@@ -6943,10 +6943,10 @@ anything. Selection uses the last-applied record (else `config.json`):
 `clean_restart --server` selects supported personas, and named restart selects
 only supported named bots. A refused-only named selection prints the shared
 [refusal message](#persona-agent-refused) and exits 1 before connecting.
-Otherwise they connect, then for each selected persona
-read its instance `cscb_<key>` and, when it is
-running, one line of its screen. A persona with no instance or a finished
-one is skipped. When the check fails, the command stops nothing and exits 1.
+Otherwise they connect and read each selected persona's instance, `cscb_<key>`.
+For a live row they ask agent-director for a one-line pane read and discard
+the text. Missing and finished rows skip that probe. A [handoff](#handoff-restart-refusals)
+keeps the original lookup for its later checks. When the check fails, the command stops nothing and exits 1.
 
 - **Lines:** one line per persona it could not check, in configuration
   order, then the closing line:
@@ -7229,21 +7229,22 @@ are described under
 
 ## `clean_restart <bot>…`: the named bots
 
-`clean_restart` needs one of two forms: `clean_restart --server` (stop the
-server and supported bots, then start the server) or
-`clean_restart <bot name or key> [<bot name or key>…]` (restart only those
-bots; the server keeps running and relaunches them). The list form, in
-order: loads the configuration as `--server` does and finds each name (a
-bot named twice counts once; configuration order); prints each refused target's shared message and excludes it from all further work; needs a running server
-and a `session_restart_delay` other than `0`; connects to agent-director
-and runs the precheck over supported named bots only
-([A precheck failed: nothing was stopped](#a-precheck-failed-nothing-was-stopped));
-checks the PID-matching `server.port` and obtains one acknowledgement from
-the running server for every supported selected key, then tears those bots down as under
-[`stop --stop-bots` or `clean_restart` could not stop a persona](#stop---stop-bots-or-clean_restart-could-not-stop-a-persona);
-then waits for each stopped bot to read live again. It never stops the
-server, starts nothing, makes no post-teardown AD answer check and raises no
-`clean-restart-not-restarted`.
+Run `clean_restart --server` from a terminal because it stops the server
+and supported bots before restarting the server. With `clean_restart <bot name or key> [<bot name or key>…]`,
+the running server relaunches the supported named bots.
+For one bot, `clean_restart <bot name or key> --from-agent <agent id>` requests
+the source agent's latest conversation. The bot keeps its own agent ID.
+Its own ID (`cscb_<key>`) gives an ordinary named restart and skips all handoff checks.
+
+A named restart resolves names and keys in the applied configuration, counts
+duplicates once and processes bots in configuration order. It excludes refused
+targets, requires a running server and a nonzero `session_restart_delay`, then
+runs the [precheck](#a-precheck-failed-nothing-was-stopped) on supported targets.
+A distinct source adds [handoff checks](#handoff-restart-refusals) before the
+server request. Only after acknowledgement does the CLI
+[tear down the bots](#stop---stop-bots-or-clean_restart-could-not-stop-a-persona)
+and wait for relaunch. The CLI skips the server restart, its agent-director
+answer check and the `clean-restart-not-restarted` alert.
 
 - **ACK before stop:** one direct loopback request per selected key, in configuration order, with a 30-second wait bound each; all must acknowledge before any pause/kill. Missing/stale `server.port`, refusal, wrong/malformed ACK, failed connection or timeout exits 1 and stops no bot. The server must listen on `127.0.0.1` (or `0.0.0.0`); proxy settings are ignored.
 - **One-record exemption:** while a resume reply is outstanding, ACK marks that current call, ahead of any older record, and transfers the mark only to that same call's record on success. Otherwise it marks the current unsettled resume, if any. Refusal, teardown/reset or a superseding launch drops the early mark, so the next unrelated resume is not exempt. A marked record's terminal end changes neither streak nor restart failures; a live AD answer still counts normally. A command terminated after ACK, including inside its selected bot, can leave at most one launch end per acknowledged persona uncounted; there is no finish/cancel exchange or expiry hold, and it does not clear an existing outcome hold.
@@ -7262,17 +7263,18 @@ server, starts nothing, makes no post-teardown AD answer check and raises no
   delay. A force-killed bot counts as relaunched only after a read of its
   row as finished or absent, then a live one, or a live read with a new
   launch start.
-- **Where:** every line below but the first is on the terminal (stderr)
-  and in `clean_restart.log`. The teardown's own lines go where they go
-  under `--server`.
+- **Where:** the usage line goes only to stderr. The other CLI results in
+  this table go to stderr and `clean_restart.log`. Teardown lines go where
+  they go under `--server`.
 - **Refused targets:** the exact full [refusal message](#persona-agent-refused) goes to the terminal and `clean_restart.log`, without a new wrapper. Supported named peers still restart, but any refused target makes the exit 1. Refused-only selection exits before the server/restart-delay checks or agent-director initialization; it never reports `not seen relaunched` for that target.
 - **Exit:** `0` only when no target is refused and every named bot was seen live again; `2` for
   the usage line; `1` otherwise. After a bot that could not be stopped,
   the relaunch lines come first, then the `could not stop <N> persona(s)`
   last line.
-- **Calling bot:** a list naming the bot it runs from ends the command with
-  that bot's session. The server still relaunches the bot; nothing is
-  printed about it. `--server` run from a bot is worse:
+- **Calling bot:** if you name your own bot, even with `--from-agent`, the
+  command ends when your session stops. Use a separate terminal to see the
+  result because the server handles relaunch after the command ends.
+  Never run `--server` inside a bot because it stops the server first. See
   [The server and every bot are down after `clean_restart --server` run from a bot](#symptom-the-server-and-every-bot-are-down-after-clean_restart---server-run-from-a-bot).
 
 `<bot>` below is `persona "<name>" (key=<key>), session "slack_bot_<key>"`,
@@ -7280,25 +7282,71 @@ and `<s>` is the wait in seconds.
 
 | Line | Meaning and cause | Fix |
 |---|---|---|
-| `Usage: claude-slack-channel-bots clean_restart --server, or claude-slack-channel-bots clean_restart <bot name or key> [<bot name or key>…]` (terminal only, exit 2) | No argument, `--server` with anything else, any other argument starting with `-`, or an empty argument. Nothing was loaded or stopped. | Run it again with one form. After an upgrade, from a terminal: `--server`. From a bot, name only other bots. |
+| `Usage: claude-slack-channel-bots clean_restart --server, claude-slack-channel-bots clean_restart <bot name or key> [<bot name or key>…], or claude-slack-channel-bots clean_restart <bot name or key> --from-agent <agent id>` (exit 2) | Missing, empty or misplaced arguments, an unknown flag, or anything alongside `--server`. Nothing was loaded or stopped. | Use one form above. Put `--from-agent` after exactly one bot and supply one agent ID. Naming the same bot twice counts as two arguments here. For a name starting with `-`, use the key. |
 | `clean_restart: argument <n> names no persona in the running configuration (declared: <personas>); nothing was stopped` (exit 1) | The `<n>`th argument is no persona's name or key in the configuration the server runs (the last-applied record, else `config.json`). It is never repeated, in case a token was typed there; `<personas>` is `none` when none is declared. | Use a name or key from the list; quote a name with spaces. |
 | `clean_restart: no server is running, so nothing would relaunch the named bots; nothing was stopped. Run clean_restart --server from a terminal (not from a bot's session), or start, instead` (exit 1) | `STATE_DIR/server.pid` is absent or stale, read as `stop` reads it. | With the operator's say-so, `claude-slack-channel-bots start`, which brings up supported bots, or `clean_restart --server` from a terminal. |
 | `clean_restart: session_restart_delay is 0, so the server would not relaunch the named bots; nothing was stopped. Run clean_restart --server from a terminal (not from a bot's session) instead` (exit 1) | Auto-restart is off in the applied configuration, so a stopped bot would stay down. | With the operator's say-so, `clean_restart --server` from a terminal. For the list form later, set a non-zero `session_restart_delay`, confirm the change, and restart the server: the running server keeps the value it started with. |
-| `[slack] clean_restart: the running server did not acknowledge the named restart; no bots were stopped` (exit 1) | The running PID/port could not be verified, or one selected key's request failed, was refused, timed out or returned an invalid ACK. No selected row was paused or killed by this command. | Check the running server and its PID-matching `server.port`, its loopback listener and `server.log`, then retry. No response body or argument is printed. |
+| `[slack] clean_restart: the running server did not acknowledge the named restart; no bots were stopped` (exit 1) | An ordinary named restart could not verify the running PID/port, or one selected key's request failed, was refused, timed out or returned an invalid ACK. No selected row was paused or killed by this command. | Check the running server and its PID-matching `server.port`, its loopback listener and `server.log`, then retry. No response body or argument is printed. |
 | `[slack] named restart notification for persona "<name>" (key=<key>) failed: <failure>` (server log) | The server could not mark the current resume because of an internal error and returned HTTP 500. | Report the sanitized failure with surrounding lines; the CLI stops nothing without ACK. |
 | `clean_restart: <bot> was relaunched by the server` | The bot was stopped and its row reads live again. | Nothing. |
 | `clean_restart: <bot> was stopped but not seen relaunched within <s> s; the server relaunches it on its own schedule: see server.log` (exit 1) | The bot was stopped, but its row did not read live within the wait: its relaunch waits the full, possibly backed-off, delay, or something holds it. | Read its lines in `server.log` (`grep -F '(key=<key>)'`): a hold or *Cannot launch* notice, a bring-up retry, or a launch failure. Follow that entry. Otherwise wait for the server's relaunch; don't start the bot by hand. If `session_restart_delay` was changed from `0` since the server started, the server won't relaunch it: restart the server (`clean_restart --server` from a terminal). This is a known limitation: the command reads the last-applied record, while the running server keeps its start-time value. |
 | `clean_restart: <bot> was not running, so nothing was stopped; the server has launched it since` | The bot had no instance or a finished one, so the teardown stopped nothing, and it reads live now. | Nothing. |
 | `clean_restart: <bot> was not running, so nothing was stopped, and was not seen launched within <s> s; the server launches it on its own schedule: see server.log` (exit 1) | As above, but not live within the wait. | As for `not seen relaunched`. |
 
-Read-only checks:
+For read-only checks, replace `<key>` with the persona key and limit the
+agent-director output to the fields you need because the row contains private data.
 
 ```sh
 STATE="${SLACK_STATE_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/claude-slack-channel-bots}"
 grep -h -E 'teardownBots|clean_restart' "$STATE"/clean_restart.log | tail -n 60
 grep -h -F '(key=<key>)' "$STATE"/server.log | tail -n 40
-agent-director get --instance-id cscb_<key>
+agent-director get --instance-id 'cscb_<key>' | jq '{state, session_id}'
 ```
+
+### Handoff restart refusals
+
+Use the source agent's agent-director ID with `--from-agent` because a
+conversation ID cannot identify its row. After the [named restart precheck](#a-precheck-failed-nothing-was-stopped),
+the first failed handoff check prints this line on stderr and in the state
+directory's `clean_restart.log`. The command exits 1 before it sends a
+restart request or stops anything.
+
+```text
+clean_restart: --from-agent refused for persona "<name>" (key=<key>): <cause>. Nothing was stopped.
+```
+
+| `<cause>` in check order | What happened and what to do |
+|---|---|
+| `requires agent-director 0.22.0 or later` | The version is too old or unreadable. Ask the operator to verify the installation and upgrade if needed. A `0.22.0-rc.N` candidate meets this check. |
+| `the agent ID belongs to persona "<name>" (key=<key>)` | That ID is configured for another persona, even if refused. Use the intended independent agent's ID. |
+| `agent-director found no row for the source agent ID` | Check the ID against the one agent-director returned at launch. |
+| `source get failed: <CLASS>: "<description>"` | This error ends the read immediately. Use the [class remedies](#a-precheck-failed-nothing-was-stopped) or report an unfamiliar class to the operator. |
+| `source get failed after 3 tries: UNAVAILABLE: "<description>"` | Only `UNAVAILABLE` retries, 2 s apart. Check [agent-director availability](#agent-director-cant-report-a-personas-state) and [the call timeout](#the-call-timeout). |
+| `the source row is labelled service=cscb` | The source belongs to CSCB, even on another server or after removal from the configuration. Choose an independent agent. |
+| `the persona has no agent-director row` | The precheck found no original instance to resume. Check the persona's launch in `server.log`. |
+| `the persona row lacks tag_prompt=1` | Its launch lacks the required prompt marker. Have the operator review a fresh start before attempting a handoff. |
+| `the working_directory check was deferred` | The working directory is unresolved and the recorded path is missing or also unresolved and different. Restore access so the paths can be compared. |
+| `the persona row does not match working_directory` | Check the recorded path, mounts and symlinks because the applied directory has no matching path on the row. |
+| `claude_config_dir could not be resolved` | Restore access to the account folder as under [persona-config-dir-unresolvable](#persona-config-dir-unresolvable). |
+| `resume_enabled is false` | The bot would start fresh. Ask the operator to enable resuming and follow [server-wide settings](#next-launch-and-server-wide-settings) to put the change into effect. |
+| `the persona row does not match claude_config_dir` | The account folder changed or its label is absent. Verify the intended account before accepting a fresh start. |
+| `Start Values differ: <keys>` | The recorded conversation's `model`, `effort` or both (`model, effort`) differ from the applied settings. Review [next-launch settings](#next-launch-and-server-wide-settings) with the operator because the change calls for a fresh start. |
+
+This line in `clean_restart.log` records dispatch. Only agent-director can
+decide at relaunch whether the source conversation can resume.
+
+```text
+[slack] clean_restart: requesting --from-agent "<agent id>" for persona "<name>" (key=<key>)
+```
+
+Either line below means exit 1 without a stop and goes to stderr and
+`clean_restart.log`. Treat the quoted agent ID, description and server reason
+as untrusted even though the CLI redacts and limits them.
+
+| Line | What happened and what to do |
+|---|---|
+| `clean_restart: the running server refused --from-agent for persona "<name>" (key=<key>): "<reason>". Nothing was stopped.` | Check the server's stated reason against its configuration and `server.log`. |
+| `clean_restart: the running server does not support --from-agent. Nothing was stopped. Run clean_restart --server from a terminal outside the bot's session.` | Check the PID, `server.port` and loopback connection because a missing, late or malformed reply also gives this line. The CLI needs HTTP 200, `ok: true`, the exact persona key and source ID, and a UUIDv4 request ID. If an older server acknowledged only the key, run `claude-slack-channel-bots clean_restart --server` with the operator's approval from a separate terminal to load the upgrade. |
 
 ## The server refuses the agent-director binary at start
 
@@ -9519,11 +9567,14 @@ After the shared version-aware pause and bounded plain fallback, a bot that does
 
 ### Symptom: `clean_restart` or `stop --stop-bots` exits non-zero with `nothing was stopped`
 
-The precheck failed, so the server and every bot keep running. Fix the cause each `precheck failed for persona` line names, then re-run the command. See [A precheck failed: nothing was stopped](#a-precheck-failed-nothing-was-stopped). For `clean_restart <bot>…`, a line naming an argument, no running server or `session_restart_delay is 0` is one line saying `nothing was stopped`: see [`clean_restart <bot>…`: the named bots](#clean_restart-bot-the-named-bots).
+For `precheck failed for persona`, follow the [precheck remedy](#a-precheck-failed-nothing-was-stopped)
+because the command could not check the bot. For a single refusal line, see
+[the named bots](#clean_restart-bot-the-named-bots) or [handoff restart refusals](#handoff-restart-refusals).
 
 ### Symptom: `clean_restart` exits 2 with `Usage:`
 
-`clean_restart` was run with no argument, `--server` beside anything else, another argument starting with `-`, or an empty argument. Nothing was loaded or stopped. Run it again as `clean_restart --server` (the server and every bot, from a terminal) or `clean_restart <bot name or key> [<bot name or key>…]` (only those bots; the server keeps running). See [`clean_restart <bot>…`: the named bots](#clean_restart-bot-the-named-bots).
+Nothing was loaded or stopped. Check the [usage line](#clean_restart-bot-the-named-bots)
+because `--server` must stand alone and `--from-agent` needs exactly one bot and one agent ID.
 
 ### Symptom: The server and every bot are down after `clean_restart --server` run from a bot
 

@@ -39,7 +39,8 @@
  *   proxy the case holds that answers nothing and counts each connection
  *   (`holdResettingListener`, below), restored in `finally`. The same holder
  *   keeps a stopped server's released port, so the command's "cannot reach"
- *   run never dials a port another process may have taken.
+ *   run never dials a port another process may have taken. The named restart
+ *   dial shares this transport. Its wire and interleaving cases reuse `fakeHttp`.
  *
  * Every value compared (the route, the log lines, the causes, the cap, the
  * command's lines and wait) comes from src/; the response bodies are the
@@ -59,6 +60,7 @@ import { createServer as createTcpServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 
+import { dialNamedRestart, NAMED_RESTART_ROUTE, namedRestartAcknowledged, parseHandoffAnswer } from '../src/clean-restart-intent.ts'
 import {
   CLEAR_LATCH_USAGE,
   CLEAR_LATCH_USAGE_ENTRY,
@@ -1447,6 +1449,100 @@ function fakeHttp(throwing?: unknown): {
     },
   }
 }
+
+describe('named restart over the shared loopback transport', () => {
+  const sourceA = 'Source-"é"'
+  const sourceB = 'source-b'
+  const idA = 'e8f0106c-67e0-42f1-b5e5-002b08141d5a'
+  const idB = 'f0957f00-48a3-4300-a21b-b37fba26b311'
+
+  function expectOnePost(http: ReturnType<typeof fakeHttp>, payload: { persona: string; from_agent?: string }) {
+    const sent = Buffer.from(JSON.stringify(payload))
+    expect(http.calls.length).toBe(1)
+    const { options, ended } = http.calls[0]!
+    assertNoLeak(options)
+    expect(options).toEqual({
+      host: CLEAR_LATCH_DIAL_HOST, port: RECORD_PORT, path: NAMED_RESTART_ROUTE, method: 'POST', agent: false,
+      headers: { 'Content-Type': 'application/json', 'Content-Length': sent.byteLength },
+    })
+    expect(ended.length).toBe(1)
+    expect(sent.equals(ended[0] as Uint8Array)).toBe(true)
+  }
+
+  test('ordinary restart keeps the injected request in slot three and sends only the key', async () => {
+    const http = fakeHttp()
+    const pending = dialNamedRestart(RECORD_PORT, A_KEY, http.requestFn)
+    const response = http.respond(200)
+    response.emit('data', JSON.stringify({ ok: true, persona: A_KEY }))
+    response.emit('end')
+    const answer = await pending
+    assertNoLeak(answer)
+    expect(namedRestartAcknowledged(answer, A_KEY)).toBe(true)
+    expectOnePost(http, { persona: A_KEY })
+  })
+
+  test.each([
+    [409, { error: 'already pending' }, { kind: 'refused', reason: 'already pending' }],
+    [200, { ok: true, persona: A_KEY, from_agent: sourceA, request_id: idA }, { kind: 'accepted', requestId: idA }],
+  ] as const)('a handoff with a split %i reply cannot borrow its peer’s acknowledgement', async (status, body, expected) => {
+    const first = fakeHttp(), second = fakeHttp()
+    const a = dialNamedRestart(RECORD_PORT, A_KEY, first.requestFn, sourceA)
+    const b = dialNamedRestart(RECORD_PORT, B_KEY, second.requestFn, sourceB)
+    const text = JSON.stringify(body)
+    const partial = first.respond(status)
+    partial.emit('data', text.slice(0, -1))
+    const success = second.respond(200)
+    success.emit('data', JSON.stringify({ ok: true, persona: B_KEY, from_agent: sourceB, request_id: idB }))
+    success.emit('end')
+    const peer = await b
+    partial.emit('data', text.slice(-1))
+    partial.emit('end')
+    const own = await a
+    const accepted = parseHandoffAnswer(peer, B_KEY, sourceB)
+    const result = parseHandoffAnswer(own, A_KEY, sourceA)
+    const mismatched = parseHandoffAnswer(peer, A_KEY, sourceA)
+    assertNoLeak({ own, peer, accepted, result, mismatched })
+    expect(accepted).toEqual({ kind: 'accepted', requestId: idB })
+    expect(result).toEqual(expected)
+    expect(mismatched).toEqual({ kind: 'unsupported' })
+    expectOnePost(first, { persona: A_KEY, from_agent: sourceA })
+    expectOnePost(second, { persona: B_KEY, from_agent: sourceB })
+  })
+
+  test('a thrown request rejects the handoff without retrying', async () => {
+    const failure = new Error('connection refused')
+    let attempts = 0
+    const dial = dialNamedRestart(RECORD_PORT, A_KEY, () => { attempts++; throw failure }, sourceA)
+    const result = await dial.catch((err: unknown) => err)
+    assertNoLeak(result)
+    expect(result).toBe(failure)
+    expect(attempts).toBe(1)
+  })
+
+  test('an abort before end rejects even complete ACK bytes, and a late end cannot answer the next dial', async () => {
+    const source = fakeToken(BOT_TOKEN_PREFIX, 'mistyped-source')
+    const lost = fakeHttp(), next = fakeHttp()
+    const a = dialNamedRestart(RECORD_PORT, A_KEY, lost.requestFn, source)
+    const response = lost.respond(200)
+    response.emit('data', JSON.stringify({ ok: true, persona: A_KEY, from_agent: source, request_id: idA }))
+    response.emit('aborted')
+    const failure = await a.catch((err: unknown) => err)
+    assertNoLeak(failure)
+    expect(failure).toBeInstanceOf(Error)
+
+    const b = dialNamedRestart(RECORD_PORT, A_KEY, next.requestFn, source)
+    response.emit('end')
+    const refusal = next.respond(503)
+    refusal.emit('data', '{"error":"shutting down"}')
+    refusal.emit('end')
+    const answer = await b
+    const result = parseHandoffAnswer(answer, A_KEY, source)
+    assertNoLeak({ answer, result })
+    expect(result).toEqual({ kind: 'refused', reason: 'shutting down' })
+    expectOnePost(lost, { persona: A_KEY, from_agent: source })
+    expectOnePost(next, { persona: A_KEY, from_agent: source })
+  })
+})
 
 describe('dialClearLatch: the production dial', () => {
   /** A persona argument whose UTF-8 byte length differs from its length in characters. */

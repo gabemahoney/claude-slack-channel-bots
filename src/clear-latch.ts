@@ -293,14 +293,18 @@ export function dialClearLatch(
   return dialPersonaOperator(port, CLEAR_LATCH_ROUTE, persona, requestFn)
 }
 
-/** Shared loopback-only transport for operator routes with a persona body. Logs nothing. */
+/**
+ * Shared loopback-only transport. Only a named handoff supplies fromAgent.
+ * Keep the request injection in its original position. Logs nothing.
+ */
 export function dialPersonaOperator(
   port: number,
   route: string,
   persona: string,
   requestFn: ClearLatchRequest = (options, onResponse) => httpRequest(options, onResponse),
+  fromAgent?: string,
 ): Promise<ClearLatchDialAnswer> {
-  const body = Buffer.from(JSON.stringify({ persona }), 'utf-8')
+  const body = Buffer.from(JSON.stringify(fromAgent === undefined ? { persona } : { persona, from_agent: fromAgent }), 'utf-8')
   return new Promise<ClearLatchDialAnswer>((resolve, reject) => {
     let req: ClientRequest
     try {
